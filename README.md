@@ -15,11 +15,16 @@ While we finish the final compiler cleanup for open source, five pure-Blood, zer
 
 | Tool | Drop-in for | Headline benchmark | Install |
 |---|---|---|---|
-| **[`bgrep`](https://blood-lang.org/bgrep)** | `rg` / `grep` | Faster than ripgrep on multi-core search, with pure-Blood `-z` decompression | `curl -fsSL https://blood-lang.org/install-bgrep.sh \| sh` |
+| **[`bgrep`](https://blood-lang.org/bgrep)** | `rg` | Faster than ripgrep on multi-core search, with pure-Blood `-z` decompression | `curl -fsSL https://blood-lang.org/install-bgrep.sh \| sh` |
 | **[`bfd`](https://blood-lang.org/bfd)** | `fd` | **1.88× faster** than `fd`, **3.58× less RAM** | `curl -fsSL https://blood-lang.org/install-bfd.sh \| sh` |
 | **[`bdu`](https://blood-lang.org/bdu)** | `du` / `dua` / `dust` | **1.12× faster** than `dua`, **12.6× less RAM** than `dust` | `curl -fsSL https://blood-lang.org/install-bdu.sh \| sh` |
 | **[`bjq`](https://blood-lang.org/bjq)** | `jq` / `jaq` | **7.28× faster** than `jaq` (**14.96×** on NDJSON) | `curl -fsSL https://blood-lang.org/install-bjq.sh \| sh` |
 | **[`bawk`](https://blood-lang.org/bawk)** | `gawk` / `mawk` | **3.04× faster** than the fastest rival | `curl -fsSL https://blood-lang.org/install-bawk.sh \| sh` |
+
+**Migrating from `grep`?** `bgrep` uses ripgrep-style flags: `-E` sets the
+encoding and `-r` replaces matched text in the output. Neither flag means what
+it does in `grep` (`--extended-regexp` and `--recursive`, respectively). Review
+existing `grep` commands before substituting `bgrep`.
 
 ### Install all five with Homebrew (macOS arm64 & Linux)
 
