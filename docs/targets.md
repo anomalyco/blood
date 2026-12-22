@@ -40,8 +40,8 @@ The compiler reads every target from `TARGET_PROFILES` in
 
 - `staticlib` works only for arm64 Apple and Linux ELF (glibc/musl) targets.
 - Linux glibc cross-builds: if Clang lacks a sysroot, set `BLOOD_CC` to a wrapper named `clang` or `<triple>-clang` (no `.sh` suffix) passing `--target=<triple> --sysroot=<dir>` (optional `-B<gcc-dir>`).
-- Linux musl isolates `c_sources` via `-nostdlibinc -isystem` (`musl-dev`, native musl, or `BLOOD_MUSL_SYSROOT`); `--emit ir` is host-free.
+- Linux musl isolates `c_sources`/`.S` via `-nostdlibinc -isystem` (`musl-dev`/native/`BLOOD_MUSL_SYSROOT`); `--emit ir` is host-free except `.S` (`clang -E`).
 - Apple app targets (iOS, Mac Catalyst, tvOS, visionOS, watchOS) emit only `staticlib` and `ir`.
 - `dylib` (`--emit dylib`) is a hot-reload image paired with a native `--export-rt` host built by the same Blood version.
 - WebAssembly links (`exe`, `cdylib`; not `ir`) need `wasm32` Clang and `wasm-ld`; on macOS, `brew install llvm lld` or set `BLOOD_CC`/`BLOOD_WASM_LD`.
-- See [`guide/ffi.md`](guide/ffi.md) for C library, Apple SDK and WebAssembly details, and [`windows-bootstrap.md`](windows-bootstrap.md) for Windows builds.
+- See [`guide/ffi.md`](guide/ffi.md) for C, Apple SDK and Wasm details, and [`windows-bootstrap.md`](windows-bootstrap.md) for Windows.
