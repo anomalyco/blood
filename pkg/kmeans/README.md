@@ -1,4 +1,4 @@
-# `kmeans`
+# kmeans
 
 k-means clustering over row-major `f32` or `f64` samples, in pure Blood: no FFI, no `unsafe`. The
 work is spread over `std.tasks.Tasks`, so the package declares `caps: [.Scheduler]`. It covers what
