@@ -62,7 +62,7 @@ Blood's own packages always match your compiler, so `csv@ref`, `--tag`, `--branc
 
 ## Compiler version
 
-`toolchain: "X.Y.Z"` pins the compiler (no `v`; very old versions are refused). It goes in `workspace.blood`, or in `package.blood` if there's no workspace. `blood` looks for it in the folder you're in and the ones above, switches to that version before it loads the project, and downloads it if you don't have it.
+`toolchain: "X.Y.Z"` pins the compiler (no `v`; if the pin is too old, the error names the oldest version allowed). It goes in `workspace.blood`, or in `package.blood` if there's no workspace. `blood` looks for it in the folder you're in and the ones above, switches to that version before it loads the project, and downloads it if you don't have it.
 
 ```sh
 blood toolchain use X.Y.Z      # write the pin
