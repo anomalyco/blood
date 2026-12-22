@@ -1673,6 +1673,9 @@ static uint32_t blood_android_map_mods(int32_t meta) {
 static void blood_android_dispatch_key(
     BloodAndroidHost *host, const AInputEvent *ev, uint32_t kind, int32_t wire_key) {
     uint32_t mods = blood_android_map_mods(AKeyEvent_getMetaState(ev));
+    if (kind == BLOOD_ANDROID_EV_KEY && AKeyEvent_getRepeatCount(ev) > 0) {
+        mods |= UI_MOD_REPEAT;
+    }
     int32_t scan_code = AKeyEvent_getScanCode(ev);
     uint64_t now_ns = blood_android_event_ns(AKeyEvent_getEventTime(ev));
     (void)blood_android_dispatch_pinned(
@@ -1686,11 +1689,15 @@ static int blood_android_handle_back(BloodAndroidHost *host, const AInputEvent *
     int32_t action = AKeyEvent_getAction(ev);
     if (action == AKEY_EVENT_ACTION_DOWN) {
         if (AKeyEvent_getRepeatCount(ev) == 0) {
+            uint64_t qgen = host->input_queue_gen;
             host->key_handled = false;
+            host->back_captured = false;
             if (deliver) {
                 blood_android_dispatch_key(host, ev, BLOOD_ANDROID_EV_KEY, UI_KEY_ESCAPE);
             }
-            host->back_captured = host->key_handled;
+            if (host->input_queue != NULL && host->input_queue_gen == qgen && !host->trapped) {
+                host->back_captured = host->key_handled;
+            }
         }
         return host->back_captured ? 1 : 0;
     }
@@ -1792,6 +1799,9 @@ static int blood_android_on_input(int fd, int events, void *data) {
         host = blood_android_input_valid(token, queue, qgen);
         if (host == NULL) return 0;
         if (pre != 0) {
+            if (is_back && AKeyEvent_getAction(ev) == AKEY_EVENT_ACTION_UP) {
+                host->back_captured = false;
+            }
             if (is_back_up) {
                 blood_android_note_back_dismiss(host);
             }
@@ -2044,6 +2054,7 @@ static void blood_android_on_destroy(ANativeActivity *activity) {
         ANativeWindow_release(old_win);
     }
     AInputQueue *queue = host->input_queue;
+    host->back_captured = false;
     if (queue != NULL) {
         host->input_queue = NULL;
         blood_android_next_gen(&host->input_queue_gen);
@@ -2160,6 +2171,7 @@ static void blood_android_on_input_queue_created(ANativeActivity *activity, AInp
     if (host->input_queue != NULL && host->input_queue != queue) {
         AInputQueue *old_queue = host->input_queue;
         host->input_queue = NULL;
+        host->back_captured = false;
         blood_android_next_gen(&host->input_queue_gen);
         blood_android_finish_pending_input(host, old_queue);
         AInputQueue_detachLooper(old_queue);
@@ -2168,6 +2180,7 @@ static void blood_android_on_input_queue_created(ANativeActivity *activity, AInp
             return;
         }
     }
+    host->back_captured = false;
     blood_android_next_gen(&host->input_queue_gen);
     host->input_queue = queue;
     if (host->looper == NULL) {
@@ -2192,6 +2205,7 @@ static void blood_android_on_input_queue_destroyed(ANativeActivity *activity, AI
         blood_android_pin(host);
         if (queue != NULL && host->input_queue == queue) {
             host->input_queue = NULL;
+            host->back_captured = false;
             blood_android_next_gen(&host->input_queue_gen);
             blood_android_finish_pending_input(host, queue);
         }
