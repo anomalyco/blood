@@ -10,7 +10,7 @@
 // Direct single-pass HarfBuzz/FreeType/Fontconfig measurement whenever those headers are in the
 // include path (every real desktop Linux build). When -DUI_LINUX_HAS_TEXT=1 is forced without
 // those headers (e.g. headerless ui_text_shape mock unit tests), the fallback path below is used.
-#if UI_LINUX_HAS_TEXT && defined(__has_include)
+#if !defined(UI_LINUX_MEASURE_DIRECT_HB) && UI_LINUX_HAS_TEXT && defined(__has_include)
 #  if __has_include(<fontconfig/fontconfig.h>) && __has_include(<ft2build.h>) && \
       __has_include(<hb.h>) && __has_include(<hb-ft.h>)
 #    define UI_LINUX_MEASURE_DIRECT_HB 1
@@ -21,6 +21,7 @@
 #endif
 
 #if UI_LINUX_HAS_WGPU && UI_LINUX_MEASURE_DIRECT_HB
+static void ui_measure_register_text(const UiText *t);
 static void ui_measure_note_face(const UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight, bool registered);
 static void ui_measure_forget_text(const UiText *t);
 #endif
@@ -851,6 +852,9 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
         ui_gpu_destroy(g);
         return NULL;
     }
+#if UI_LINUX_MEASURE_DIRECT_HB
+    ui_measure_register_text(g->text);
+#endif
     return g;
 }
 
@@ -2090,18 +2094,126 @@ static uint64_t ui_measure_fnv1a(const uint8_t *bytes, size_t len) {
 
 #define MEASURE_WIDTH_CAP       1024u
 #define MEASURE_WIDTH_MAX_BYTES 96u
+#define MEASURE_OWNER_CAP       256u
+_Static_assert((MEASURE_WIDTH_CAP & (MEASURE_WIDTH_CAP - 1u)) == 0u, "MEASURE_WIDTH_CAP must be power of two");
+
+typedef struct {
+    uint64_t owner_id;
+    uint64_t hash;
+    float    width_pt;
+    uint32_t px_q4;
+    uint32_t scale_bits;
+    uint16_t size_milli;
+    uint8_t  face;
+    uint8_t  len;
+    bool     used;
+    uint8_t  bytes[MEASURE_WIDTH_MAX_BYTES];
+} MeasureWidthEntry;
 
 typedef struct {
     const UiText *owner;
-    uint64_t      hash;
-    float         width_pt;
-    uint32_t      px_q4;
-    uint16_t      size_milli;
-    uint8_t       face;
-    uint8_t       len;
-    bool          used;
-    uint8_t       bytes[MEASURE_WIDTH_MAX_BYTES];
-} MeasureWidthEntry;
+    uint64_t      id;
+    uint64_t      last_use;
+} MeasureOwner;
+
+typedef struct {
+    MeasureOwner entries[MEASURE_OWNER_CAP];
+    uint32_t     count;
+    uint32_t     last_ix;
+    uint64_t     next_id;
+    uint64_t     clock;
+} MeasureOwnerTable;
+
+static uint32_t ui_measure_scale_bits(float sc) {
+    uint32_t bits = 0u;
+    memcpy(&bits, &sc, sizeof(bits));
+    return bits;
+}
+
+static uint64_t ui_measure_owner_id(MeasureOwnerTable *tab, const UiText *t) {
+    if (tab->last_ix < tab->count && tab->entries[tab->last_ix].owner == t) {
+        tab->entries[tab->last_ix].last_use = ++tab->clock;
+        return tab->entries[tab->last_ix].id;
+    }
+    uint32_t cold = 0u;
+    for (uint32_t i = 0u; i < tab->count; i++) {
+        MeasureOwner *e = &tab->entries[i];
+        if (e->owner == t) {
+            e->last_use = ++tab->clock;
+            tab->last_ix = i;
+            return e->id;
+        }
+        if (e->last_use < tab->entries[cold].last_use) cold = i;
+    }
+    uint32_t dst = tab->count < MEASURE_OWNER_CAP ? tab->count++ : cold;
+    uint64_t id = ++tab->next_id;
+    if (id == 0uLL) id = ++tab->next_id;
+    tab->entries[dst] = (MeasureOwner){
+        .owner = t,
+        .id = id,
+        .last_use = ++tab->clock,
+    };
+    tab->last_ix = dst;
+    return id;
+}
+
+static uint64_t ui_measure_width_hash(
+    uint64_t owner_id, const uint8_t *text, size_t text_len,
+    uint32_t px_q4, uint32_t scale_bits, uint16_t size_milli, uint8_t face
+) {
+    uint64_t wh = ui_measure_fnv1a(text, text_len);
+    wh = (wh ^ (uint64_t)text_len) * 1099511628211uLL;
+    for (uint32_t b = 0u; b < 8u; b++) {
+        wh = (wh ^ ((owner_id >> (b * 8u)) & 0xFFuLL)) * 1099511628211uLL;
+    }
+    for (uint32_t b = 0u; b < 4u; b++) {
+        wh = (wh ^ (((uint64_t)px_q4 >> (b * 8u)) & 0xFFuLL)) * 1099511628211uLL;
+    }
+    for (uint32_t b = 0u; b < 4u; b++) {
+        wh = (wh ^ (((uint64_t)scale_bits >> (b * 8u)) & 0xFFuLL)) * 1099511628211uLL;
+    }
+    wh = (wh ^ (uint64_t)(size_milli & 0xFFu)) * 1099511628211uLL;
+    wh = (wh ^ (uint64_t)(size_milli >> 8u)) * 1099511628211uLL;
+    wh = (wh ^ (uint64_t)face) * 1099511628211uLL;
+    wh = (wh ^ (wh >> 30)) * 0xbf58476d1ce4e5b9uLL;
+    wh = (wh ^ (wh >> 27)) * 0x94d049bb133111ebuLL;
+    wh ^= wh >> 31;
+    return wh == 0uLL ? 1uLL : wh;
+}
+
+static uint32_t ui_measure_width_slot(uint64_t wh) {
+    return (uint32_t)(wh ^ (wh >> 32)) & (MEASURE_WIDTH_CAP - 1u);
+}
+
+static bool ui_measure_width_matches(
+    const MeasureWidthEntry *we, uint64_t owner_id, uint64_t wh,
+    uint32_t px_q4, uint32_t scale_bits, uint16_t size_milli, uint8_t face,
+    const uint8_t *text, size_t text_len
+) {
+    return text_len <= MEASURE_WIDTH_MAX_BYTES &&
+           we->used && we->owner_id == owner_id && we->hash == wh &&
+           we->px_q4 == px_q4 && we->scale_bits == scale_bits &&
+           we->size_milli == size_milli && we->face == face &&
+           we->len == (uint8_t)text_len && memcmp(we->bytes, text, text_len) == 0;
+}
+
+static void ui_measure_width_store(
+    MeasureWidthEntry *we, uint64_t owner_id, uint64_t wh, float width_pt,
+    uint32_t px_q4, uint32_t scale_bits, uint16_t size_milli, uint8_t face,
+    const uint8_t *text, size_t text_len
+) {
+    if (text_len > MEASURE_WIDTH_MAX_BYTES) return;
+    we->owner_id = owner_id;
+    we->hash = wh;
+    we->width_pt = width_pt;
+    we->px_q4 = px_q4;
+    we->scale_bits = scale_bits;
+    we->size_milli = size_milli;
+    we->face = face;
+    we->len = (uint8_t)text_len;
+    memcpy(we->bytes, text, text_len);
+    we->used = true;
+}
 
 #if UI_LINUX_MEASURE_DIRECT_HB
 UI_LINUX_DEP_LIB("harfbuzz");
@@ -2156,6 +2268,7 @@ typedef struct {
     MeasureRegFace    reg_faces[MEASURE_REG_CAP];
     MeasureSizedFont  fonts[MEASURE_FONT_CAP];
     uint64_t          clock;
+    MeasureOwnerTable owners;
     MeasureWidthEntry widths[MEASURE_WIDTH_CAP];
 } UiMeasureCtx;
 
@@ -2315,18 +2428,50 @@ static MeasureSizedFont *ui_measure_get_sized_locked(const MeasureFaceFile *ff, 
 }
 
 #if UI_LINUX_HAS_WGPU
-static void ui_measure_clear_widths_for_locked(const UiText *t) {
+static uint64_t ui_measure_owner_find(const MeasureOwnerTable *tab, const UiText *t) {
+    if (tab->last_ix < tab->count && tab->entries[tab->last_ix].owner == t) {
+        return tab->entries[tab->last_ix].id;
+    }
+    for (uint32_t i = 0u; i < tab->count; i++) {
+        if (tab->entries[i].owner == t) return tab->entries[i].id;
+    }
+    return 0uLL;
+}
+
+static uint64_t ui_measure_owner_forget(MeasureOwnerTable *tab, const UiText *t) {
+    for (uint32_t i = 0u; i < tab->count; i++) {
+        if (tab->entries[i].owner == t) {
+            uint64_t id = tab->entries[i].id;
+            tab->count--;
+            if (i < tab->count) tab->entries[i] = tab->entries[tab->count];
+            memset(&tab->entries[tab->count], 0, sizeof(tab->entries[tab->count]));
+            tab->last_ix = MEASURE_OWNER_CAP;
+            return id;
+        }
+    }
+    return 0uLL;
+}
+
+static void ui_measure_clear_widths_for_locked(uint64_t owner_id) {
+    if (owner_id == 0uLL) return;
     for (uint32_t i = 0; i < MEASURE_WIDTH_CAP; i++) {
-        if (g_measure.widths[i].used && g_measure.widths[i].owner == t) {
+        if (g_measure.widths[i].used && g_measure.widths[i].owner_id == owner_id) {
             g_measure.widths[i].used = false;
         }
     }
 }
 
+static void ui_measure_register_text(const UiText *t) {
+    if (!t) return;
+    pthread_mutex_lock(&g_measure_mu);
+    (void)ui_measure_owner_id(&g_measure.owners, t);
+    pthread_mutex_unlock(&g_measure_mu);
+}
+
 static void ui_measure_note_face(const UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight, bool registered) {
     if (!t || face < UI_FACE_USER || face >= UI_FACE_SLOTS) return;
     pthread_mutex_lock(&g_measure_mu);
-    ui_measure_clear_widths_for_locked(t);
+    ui_measure_clear_widths_for_locked(ui_measure_owner_find(&g_measure.owners, t));
     uint32_t slot = MEASURE_REG_CAP;
     uint32_t free_ix = MEASURE_REG_CAP;
     for (uint32_t i = 0; i < MEASURE_REG_CAP; i++) {
@@ -2364,7 +2509,7 @@ static void ui_measure_note_face(const UiText *t, uint32_t face, const uint8_t *
 static void ui_measure_forget_text(const UiText *t) {
     if (!t) return;
     pthread_mutex_lock(&g_measure_mu);
-    ui_measure_clear_widths_for_locked(t);
+    ui_measure_clear_widths_for_locked(ui_measure_owner_forget(&g_measure.owners, t));
     for (uint32_t i = 0; i < MEASURE_REG_CAP; i++) {
         if (g_measure.reg_faces[i].used && g_measure.reg_faces[i].owner == t) {
             memset(&g_measure.reg_faces[i], 0, sizeof(g_measure.reg_faces[i]));
@@ -2391,25 +2536,19 @@ float ui_text_measure(
     bool custom_family = family != NULL && family_len > 0 && family_len < MEASURE_PATH_CAP &&
                          memchr(family, 0, (size_t)family_len) == NULL;
 
+    uint32_t scale_bits = ui_measure_scale_bits(sc);
+    uint64_t owner_id = 0uLL;
     uint64_t wh = 0uLL;
     uint32_t wslot = 0u;
     bool cacheable = !custom_family && text_len <= MEASURE_WIDTH_MAX_BYTES;
-    if (cacheable) {
-        wh = ui_measure_fnv1a(text, (size_t)text_len);
-        wh = (wh ^ (uint64_t)(uintptr_t)t) * 1099511628211uLL;
-        wh = (wh ^ px_q4) * 1099511628211uLL;
-        wh = (wh ^ size_milli) * 1099511628211uLL;
-        wh = (wh ^ face) * 1099511628211uLL;
-        if (wh == 0uLL) wh = 1uLL;
-        wslot = (uint32_t)(wh ^ (wh >> 32)) & (MEASURE_WIDTH_CAP - 1u);
-    }
 
     pthread_mutex_lock(&g_measure_mu);
     if (cacheable) {
+        owner_id = face >= UI_FACE_USER ? ui_measure_owner_id(&g_measure.owners, t) : 0uLL;
+        wh = ui_measure_width_hash(owner_id, text, (size_t)text_len, px_q4, scale_bits, size_milli, face);
+        wslot = ui_measure_width_slot(wh);
         const MeasureWidthEntry *we = &g_measure.widths[wslot];
-        if (we->used && we->owner == t && we->hash == wh && we->px_q4 == px_q4 &&
-            we->size_milli == size_milli && we->face == face && we->len == (uint8_t)text_len &&
-            memcmp(we->bytes, text, (size_t)text_len) == 0) {
+        if (ui_measure_width_matches(we, owner_id, wh, px_q4, scale_bits, size_milli, face, text, (size_t)text_len)) {
             float cached = we->width_pt;
             pthread_mutex_unlock(&g_measure_mu);
             return cached;
@@ -2479,16 +2618,10 @@ float ui_text_measure(
     }
     float out_pt = w_px > 0.0 ? (float)(w_px / (double)sc) : 0.0f;
     if (cacheable) {
-        MeasureWidthEntry *we = &g_measure.widths[wslot];
-        we->owner = t;
-        we->hash = wh;
-        we->width_pt = out_pt;
-        we->px_q4 = px_q4;
-        we->size_milli = size_milli;
-        we->face = face;
-        we->len = (uint8_t)text_len;
-        memcpy(we->bytes, text, (size_t)text_len);
-        we->used = true;
+        ui_measure_width_store(
+            &g_measure.widths[wslot], owner_id, wh, out_pt,
+            px_q4, scale_bits, size_milli, face, text, (size_t)text_len
+        );
     }
     pthread_mutex_unlock(&g_measure_mu);
     return out_pt;
@@ -2499,6 +2632,7 @@ float ui_text_measure(
 // Fontconfig headers (e.g. mock ui_text_shape outside-judge tests). Real desktop builds always use
 // the direct single-pass HarfBuzz measurer above.
 static MeasureWidthEntry g_mock_widths[MEASURE_WIDTH_CAP] = { 0 };
+static MeasureOwnerTable g_mock_owners = { 0 };
 
 static uint32_t ui_linux_utf8_scalars(const uint8_t *s, uint64_t len) {
     uint32_t n = 0;
@@ -2575,20 +2709,16 @@ float ui_text_measure(
         face = UI_FACE_MONO;
     }
     uint32_t px_q4 = ui_linux_px_q4(size_milli, sc);
+    uint32_t scale_bits = ui_measure_scale_bits(sc);
+    uint64_t owner_id = 0uLL;
     uint64_t wh = 0uLL;
     uint32_t wslot = 0u;
     if (text_len <= MEASURE_WIDTH_MAX_BYTES) {
-        wh = ui_measure_fnv1a(text, (size_t)text_len);
-        wh = (wh ^ (uint64_t)(uintptr_t)t) * 1099511628211uLL;
-        wh = (wh ^ px_q4) * 1099511628211uLL;
-        wh = (wh ^ size_milli) * 1099511628211uLL;
-        wh = (wh ^ face) * 1099511628211uLL;
-        if (wh == 0uLL) wh = 1uLL;
-        wslot = (uint32_t)(wh ^ (wh >> 32)) & (MEASURE_WIDTH_CAP - 1u);
+        owner_id = ui_measure_owner_id(&g_mock_owners, t);
+        wh = ui_measure_width_hash(owner_id, text, (size_t)text_len, px_q4, scale_bits, size_milli, face);
+        wslot = ui_measure_width_slot(wh);
         const MeasureWidthEntry *we = &g_mock_widths[wslot];
-        if (we->used && we->owner == t && we->hash == wh && we->px_q4 == px_q4 &&
-            we->size_milli == size_milli && we->face == face && we->len == (uint8_t)text_len &&
-            memcmp(we->bytes, text, (size_t)text_len) == 0) {
+        if (ui_measure_width_matches(we, owner_id, wh, px_q4, scale_bits, size_milli, face, text, (size_t)text_len)) {
             return we->width_pt;
         }
     }
@@ -2613,16 +2743,10 @@ float ui_text_measure(
         }
     }
     if (text_len <= MEASURE_WIDTH_MAX_BYTES) {
-        MeasureWidthEntry *we = &g_mock_widths[wslot];
-        we->owner = t;
-        we->hash = wh;
-        we->width_pt = out_pt;
-        we->px_q4 = px_q4;
-        we->size_milli = size_milli;
-        we->face = face;
-        we->len = (uint8_t)text_len;
-        memcpy(we->bytes, text, (size_t)text_len);
-        we->used = true;
+        ui_measure_width_store(
+            &g_mock_widths[wslot], owner_id, wh, out_pt,
+            px_q4, scale_bits, size_milli, face, text, (size_t)text_len
+        );
     }
     return out_pt;
 }
