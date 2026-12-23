@@ -233,7 +233,7 @@ test "wait_register stops once a source or concurrent cancel claims the waiter" 
         let firing_a = s.core + WAIT_CORE_FIRING;
         std.rt.atomic_store_at<u32>(claim_a, 0u32, Ordering.SeqCst);
         let srcs: Vec<WaitSource> = [a, b, c];
-        let armed_end = wait_register(mut s, srcs.view_of(), claim_a, firing_a);
+        let armed_end = wait_register(mut s, srcs.view_of(), 0);
         assert armed_end == 1u64;
         let sa = match io_slot_find_kind(s, a, WAIT_KIND_INBOX) { .Some(v) => v, .None => { assert false; 0u64 } };
         let sb = match io_slot_find_kind(s, b, WAIT_KIND_INBOX) { .Some(v) => v, .None => { assert false; 0u64 } };
@@ -246,7 +246,7 @@ test "wait_register stops once a source or concurrent cancel claims the waiter" 
         assert !s.rows[sa].armed;
         // Pre-cancelled claim skips all registrations and returns 0.
         std.rt.atomic_store_at<u32>(claim_a, WAIT_TAG_CANCEL, Ordering.SeqCst);
-        assert wait_register(mut s, srcs.view_of(), claim_a, firing_a) == 0u64;
+        assert wait_register(mut s, srcs.view_of(), 0) == 0
         assert !s.rows[sa].armed && !s.rows[sb].armed && !s.rows[sc].armed;
         assert wt_close(move s);
     }
@@ -428,38 +428,140 @@ test "remove_chan hands back an item a parked wait took through a hand-off" {
     }
 }
 
-test "wait_any on a pipe wakes when another thread writes it, beside an idle inbox" {
-    if !(std.os.linux() || std.os.target_os() == 1u8) || chan_fibers_on() { return }
-    provide { std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let ends = WtFdPair { read_fd: -1, write_fd: -1 };
-        let made = provide { WtPipeSys } { WtPipeSys.pipe(mut ends)? };
-        assert made == 0;
-        let wfd = ends.write_fd;
-        let rfd = std.os.from_raw(ends.read_fd);
-        let s = IoSlot.new();
-        let ib = s.inbox();
-        let io = wt_io(mut s, rfd.borrow());
-        let (w, d) = scope {
-            let t = fork {
-                wt_nap(20u64 * WT_MS);
-                // The fork body is emitted on its own, so it carries the target guard too.
-                if std.os.linux() || std.os.target_os() == 1u8 {
-                    let _ = try { provide { WtPipeSys } { WtPipeSys.pipe_write(wfd, WtByte { byte: 1u8 }, 1u64)? } } catch { std.os.Errno { .. } => -1i64 };
+priv layer CountingPoll: std.sys.Poll needs { std.sys.Poll, WtBatchGate } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let _ = WtBatchGate.begin_wait(timeout_ns is .Some(0))
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+@derive(Copy)
+priv enum MixedWake { Send, Signal, Cancel, Write, Close }
+
+/// A channel sender may hold an unrelated lock, even with lockdep enabled.
+priv fn send_under_lock(ch: Channel<u64>) {
+    let m = Mutex.new<u64>(99)
+    let sent = m.with { mut item => ch.try_send(item).is_ok() }
+    let _ = Mutex.into_inner(move m)
+    assert sent
+}
+
+priv fn mixed_wake_round(mut s: IoSlot, sources: [WaitSource], page: u64, wake: MixedWake, ch: Channel<u64>, sig: InboxSignal, wfd: i32) -> u64 needs { std.sys.Poll, std.tasks.Tasks } {
+    scope {
+        let tok = std.tasks.scope_token()
+        let t = fork {
+            if wt_until_parked(page, 3) {
+                match wake {
+                    .Send => send_under_lock(ch),
+                    .Signal => { let _ = sig.signal() },
+                    .Cancel => tok.cancel(),
+                    .Close => ch.close(),
+                    .Write => {
+                        if std.os.linux() || std.os.target() is .MacOs {
+                            let written: i64 = try {
+                                provide { WtPipeSys } { WtPipeSys.pipe_write(wfd, WtByte { byte: 1 }, 1)? }
+                            } catch { std.os.Errno { .. } => -1 }
+                            assert written == 1
+                        }
+                    },
                 }
-            };
-            let t0 = wait_clock_ns();
-            let w = wt_wait(mut s, [ib, io], .Some(t0 + 30u64 * WT_SEC));
-            let d = wait_clock_ns() - t0;
-            let _ = std.tasks.Task.join(move t);
-            (w, d)
-        };
-        let removed = wt_remove(mut s, io);
-        let closed = wt_close(move s);
-        let rraw = std.os.into_raw(move rfd);
-        let a = provide { WtPipeSys } { WtPipeSys.pipe_close(rraw)? };
-        let b = provide { WtPipeSys } { WtPipeSys.pipe_close(wfd)? };
-        assert io.is_valid() && w == 1u64 && d < 10u64 * WT_SEC;
-        assert removed && closed && a == 0 && b == 0;
+            }
+        }
+        let start = wait_clock_ns()
+        let w = wt_wait(mut s, sources, .Some(start + 5 * WT_SEC))
+        let took = wait_clock_ns() - start
+        t.join_ok()
+        assert took < WT_SEC
+        w
+    }
+}
+
+test "wait_any sleeps through an idle pipe and channel and wakes on send, close, signal, cancellation or pipe input" {
+    if !(std.os.linux() || std.os.target() is .MacOs) || chan_fibers_on() { return }
+    provide { std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks, WtBatchStore } {
+        let ends = WtFdPair { read_fd: -1, write_fd: -1 }
+        let made = provide { WtPipeSys } { WtPipeSys.pipe(mut ends)? }
+        assert made == 0
+        let wfd = ends.write_fd
+        let rfd = std.os.from_raw(ends.read_fd)
+        let page = wt_page()
+        let s = IoSlot.new()
+        assert std.rt.io_slot_bind(mut s, page, 3)
+        let io = wt_io(mut s, rfd.borrow())
+        assert io.is_valid()
+        let ch = Channel.unbounded<u64>()
+        let r = receiver_clone_at<u64>(ch.ptr)
+        let c = s.chan(r)
+        let cs = c.source()
+        let ib = s.inbox()
+        let sig = wt_sig(s, ib)
+
+        provide { CountingPoll } {
+            for _ in 0..3 {
+                let deadline = wait_clock_ns() + 100 * WT_MS
+                assert wt_wait(mut s, [io, cs], .Some(deadline)) == WT_NONE
+                assert wait_clock_ns() >= deadline
+                if WtBatchGate.snapshot().waits > 0 { break }
+            }
+            let calls = WtBatchGate.snapshot().waits
+            assert calls > 0 && calls < 8
+        }
+        // A wake that arrived as a previous poll ended must not cause a backoff nap.
+        let late = try {
+            let w = s.poller.waker(std.sys.WAKE_TOKEN)?
+            w.wake()
+            w.release()
+            io_slot_poll(mut s, .Some(0))?
+        } catch { std.sys.IoError { .. } => WT_IOERR }
+        assert late == 0
+        // The test provider rejects a system queue. Failure must also unlink every source.
+        provide { std.sys.Poll.Test } {
+            assert wt_wait(mut s, [io, cs, ib], .None) == WT_IOERR
+        }
+        assert !s.rows[wait_source_slot(ib)].armed
+        assert wt_firing(s) == 0
+        assert ch.try_send(7).is_ok()
+        assert ch.len() == 1
+        assert wt_recv(mut s, c) == 7
+        let wakes: [MixedWake; 5] = [.Send, .Signal, .Cancel, .Write, .Close]
+        for wake in wakes {
+            let winner = mixed_wake_round(mut s, [io, cs, ib], page, wake, ch, sig, wfd)
+            assert wt_firing(s) == 0
+            match wake {
+                .Send => {
+                    assert winner == 1
+                    assert wt_held(s, cs)
+                    assert wt_recv(mut s, c) == 99
+                },
+                .Signal => {
+                    assert winner == 2
+                    assert wt_wait(mut s, [ib], .Some(0)) == WT_NONE
+                },
+                .Cancel => assert winner == WT_CANCELLED,
+                .Write => {
+                    assert winner == 0
+                    let byte: [u8; 1] = [0]
+                    let n: u64 = try { provide { std.os.Libc } { rfd.read(mut byte)? } } catch { std.os.Errno { .. } => 0 }
+                    assert n == 1
+                },
+                .Close => {
+                    assert winner == 1
+                    assert wt_recv(mut s, c) == WT_CANCELLED
+                },
+            }
+        }
+        assert s.remove_chan(move c) is .None
+        Receiver.release(move r)
+        Channel.release(move ch)
+        InboxSignal.release(move sig)
+        assert wt_remove(mut s, io)
+        assert wt_close(move s)
+        std.rt.cell_free(page)
+        let rraw = std.os.into_raw(move rfd)
+        let a = provide { WtPipeSys } { WtPipeSys.pipe_close(rraw)? }
+        let b = provide { WtPipeSys } { WtPipeSys.pipe_close(wfd)? }
+        assert a == 0 && b == 0
     }
 }
 
@@ -681,7 +783,7 @@ test "after a trap-unwind poison of a wait round, a send keeps its item queued i
         let claim_a = s.core;
         let firing_a = s.core + WAIT_CORE_FIRING;
         std.rt.atomic_store_at<u32>(claim_a, 0u32, Ordering.SeqCst);
-        let armed_end = wait_register(mut s, [cs], claim_a, firing_a);
+        let armed_end = wait_register(mut s, [cs], 0);
         assert armed_end == 1u64;
         assert chan_wait_load(s.rows[wait_source_slot(cs)].cell).linked == CHAN_WAIT_LINKED;
         // What `@__blood_export_unwind` does to the round's node when a trap skips the teardown:

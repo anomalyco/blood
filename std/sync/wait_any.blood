@@ -11,7 +11,8 @@
 /// [[InboxSignal]] claims through the inbox's own link, both claim-before-wake with a pin on the
 /// slot's shared `firing` word. With no descriptor in the list, the waiter parks on `claim` itself,
 /// so a claim that lands after the last readiness check changes the word the park compares and the
-/// wake is never lost. Every terminal state (won, timed out, cancelled) unlinks every registration
+/// wake is never lost. With descriptors the claim wakes the poller and the next scan chooses
+/// among all ready sources. Every terminal state unlinks every registration
 /// and waits for `firing == 0` before the round returns, so no firer can touch the slot's nodes,
 /// item slots or words once `wait_any` has returned.
 ///
@@ -52,13 +53,12 @@ priv const WAIT_TAG_CANCEL: u32 = 4u32;
 priv const WAIT_TAG_FIRST: u64 = 3u64;
 /// `IoSlot.core`: `claim: u32` at `+0`, `firing: u32` at `+4`, and the private lock pair a round's
 /// trap-unwind node names (`state: u32` at `+8`, `owner: u64` at `+16`; never locked, only
-/// poisoned by an unwind of a leaked slot).
-priv const WAIT_CORE_BYTES: u64 = 24u64;
+/// poisoned by an unwind of a leaked slot). Mixed waits pin a Waker at `+24`.
+priv const WAIT_CORE_WAKER: u64 = 24
 priv const WAIT_CORE_FIRING: u64 = 4u64;
 priv const WAIT_CORE_ULOCK: u64 = 8u64;
 priv const WAIT_CORE_UOWNER: u64 = 16u64;
-/// How long one kernel wait lasts when the list mixes descriptors with inboxes or channels: their
-/// claims wake a futex, not the readiness queue, so the waiter re-checks them this often.
+/// Backoff for unrelated ready descriptors and fallback for queues without a wake channel.
 priv const WAIT_IO_SLICE_NS: u64 = 1_000_000u64;
 /// The longest virtual-time nap under VM fibers before a timed waiter re-checks its claim (an
 /// untimed one parks on it).
@@ -131,8 +131,10 @@ priv fn wait_claim(claim_a: u64, tag: u32) -> bool {
 ///   ready answers `None` at once.
 /// - With no descriptor in the list the waiter parks on its claim word, so every inbox signal,
 ///   channel send or close and native cancel wakes it at once. A list with a descriptor waits in
-///   the slot's [[std.sys.Poller]] instead; inboxes and channels beside a descriptor are then
-///   re-checked every [[WAIT_IO_SLICE_NS]] (1 ms), and a cancelled scope ends the kernel wait.
+///   the slot's [[std.sys.Poller]] instead. Inboxes and channels wake the system queue through
+///   its [[std.sys.Waker]] channel. A non-system queue or one that cannot open a wake channel
+///   falls back to checking those sources every [[WAIT_IO_SLICE_NS]] (1 ms). A provider
+///   wrapping a system queue must return from `wait` on its wake events.
 ///   Readiness the queue reports for a descriptor outside the list is latched for later; while
 ///   only such descriptors are ready the waiter naps a slice between polls instead of spinning.
 /// - A slot bound to a pool worker (`std.rt.io_slot_bind`) has its `parked` bit set around every
@@ -160,8 +162,13 @@ pub fn wait_any(mut s: IoSlot, sources: [WaitSource], deadline_ns: Option<u64>) 
         if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED { fail std.tasks.Cancelled {} }
         return .None
     }
+    // Inside an `@export` frame: a trap that skips the teardown bumps `claim` off `0` (see the
+    // file comment), so nothing reaches the abandoned registrations afterwards.
+    let unode = mutex_unwind_node_waking(s.core + WAIT_CORE_ULOCK, s.core + WAIT_CORE_UOWNER, s.core, 0);
+    let utok = if unode.depth != 0 { std.rt.mutex_unwind_enter(mutex_unwind_node_addr(unode)) } else { MUTEX_UNWIND_SKIP };
+    defer std.rt.mutex_unwind_leave(utok);
     let out = if scan.io {
-        wait_polling(mut s, sources, deadline_ns, scan.futexy, scan.due, scan.has_now, scan.now)?
+        wait_polling(mut s, sources, deadline_ns, scan)?
     } else {
         wait_parked(mut s, sources, deadline_ns, scan.futexy, scan.due_i, scan.due)
     };
@@ -295,27 +302,68 @@ priv fn wait_min_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     }
 }
 
+priv fn wait_reset(claim_a: u64) {
+    shared_check_live(std.rt.atomic_load_at<u32>(claim_a + WAIT_CORE_FIRING, .Acquire) == 0)
+    std.rt.atomic_store_at<u32>(claim_a, 0, .SeqCst)
+}
+
+/// Registration checks readiness under each source lock. A later claim leaves the
+/// poller signalled even if it races the last check before entering the kernel.
+priv fn wait_mixed_poll(mut s: IoSlot, sources: [WaitSource], poll_cell: u64, until: Option<u64>, cap: Option<u64>) -> u64 needs { std.sys.Poll } fails { std.sys.IoError } {
+    let claim_a = s.core
+    wait_reset(claim_a)
+    let end = wait_register(mut s, sources, poll_cell)
+    defer {
+        // Seal the round even on a poll error. The next scan arbitrates all ready
+        // sources in list order; signals stay pending and hand-offs stay in their arms.
+        let _ = wait_claim(claim_a, WAIT_TAG_TIMEOUT)
+        if end > 0 { wait_teardown(mut s, sources, end, claim_a + WAIT_CORE_FIRING) }
+    }
+    if std.rt.atomic_load_at<u32>(claim_a, .Acquire) != 0 || std.tasks.scope_cancelled() { return 0 }
+    let span: Option<u64> = if until is .Some(u) { .Some(u.saturating_sub(wait_clock_ns())) } else { .None }
+    io_slot_poll(mut s, wait_min_opt(span, cap))?
+}
+
+/// Drop the pin only after the last access to the slot's claim or poller.
+priv fn wait_fire(claim_a: u64, firing_a: u64, poll_cell: u64) {
+    if poll_cell != 0 {
+        shared_view_at<std.sys.Waker>(poll_cell).wake()
+    } else {
+        std.rt.wake_all_u32(claim_a)
+    }
+    let _ = std.rt.atomic_fetch_sub_at<u32>(firing_a, 1, .Release)
+}
+
 /// A list with a descriptor: probe every source, then wait in the slot's readiness queue until
-/// the earliest timer or deadline (one [[WAIT_IO_SLICE_NS]] slice at a time when `sliced`), latch
-/// what it reports, and repeat. A full batch of events for descriptors outside the list is
-/// followed at once by more non-waiting polls (enough to cover every registration twice) before
-/// the deadline is judged. A poll that then reported only such descriptors makes the next round
-/// nap one slice and poll without waiting, so a level-ready descriptor nobody waits on cannot turn
-/// this into a spin, and readiness arriving during the nap is still seen before the deadline is
-/// judged. Under VM fibers every poll is non-blocking and the nap advances virtual time.
-/// On WASM, which cannot block, it polls once without waiting. Nothing is registered with another
-/// thread, so failing out of the kernel wait leaves nothing behind.
-priv fn wait_polling(mut s: IoSlot, sources: [WaitSource], dl: Option<u64>, sliced: bool, due: Option<u64>, has_now0: bool, now0: u64) -> WaitOutcome needs { std.sys.Poll } fails { std.sys.IoError } {
+/// the earliest timer or deadline, latch what it reports, and repeat. A full batch of events
+/// for descriptors outside the list is followed at once by more non-waiting polls (enough
+/// to cover every registration twice) before the deadline is judged. A poll that then reported
+/// only such descriptors makes the next round nap one slice and poll without waiting, so a
+/// level-ready descriptor nobody waits on cannot spin. Readiness arriving during the nap is
+/// still seen before the deadline is judged. Under VM fibers every poll is non-blocking and
+/// the nap advances virtual time. On WASM, which cannot block, it polls once without waiting.
+priv fn wait_polling(mut s: IoSlot, sources: [WaitSource], dl: Option<u64>, scan: WaitScan) -> WaitOutcome needs { std.sys.Poll } fails { std.sys.IoError } {
     let wasm = std.os.target_os() == 3u8;
     let fibers = chan_fibers_on();
-    let until = wait_min_opt(due, dl);
+    let poll_cell: u64 = if scan.futexy && !wasm && !fibers && s.poller.is_system() {
+        try {
+            let w = slot_waker(mut s.poller)?
+            let addr = s.core + WAIT_CORE_WAKER
+            std.rt.cell_store_at<std.sys.Waker>(addr, move w)
+            addr
+        } catch { std.sys.IoError { .. } => 0 }
+    } else { 0 }
+    defer {
+        if poll_cell != 0 { std.sys.Waker.release(move std.rt.cell_load_at<std.sys.Waker>(poll_cell)) }
+    }
+    let until = wait_min_opt(scan.due, dl);
     let need_clock = until is .Some;
     loop (polled: bool = false, idle: bool = false) {
         // Cancellation first, so a signal sent after the cancel stays pending for a later wait. The
         // state read here also picks the kernel wait's cap below.
         let st = std.rt.cancel_scope_state();
         if st == std.rt.CANCEL_SCOPE_CANCELLED { break WaitOutcome.Cancelled }
-        let now = if !need_clock { 0u64 } else if polled || !has_now0 { wait_clock_ns() } else { now0 };
+        let now: u64 = if !need_clock { 0 } else if polled || !scan.has_now { wait_clock_ns() } else { scan.now };
         if polled && wait_scan_now(mut s, sources, dl, need_clock, now).ready is .Some(i) {
             if i == WAIT_READY_CANCELLED { break WaitOutcome.Cancelled }
             break WaitOutcome.Won { i }
@@ -326,20 +374,20 @@ priv fn wait_polling(mut s: IoSlot, sources: [WaitSource], dl: Option<u64>, slic
             if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED { break WaitOutcome.Cancelled }
             break WaitOutcome.TimedOut
         }
-        let span: Option<u64> = if wasm { .Some(0u64) } else if until is .Some(u) { .Some(if u > now { u - now } else { 0u64 }) } else { .None };
-        let slice: u64 = if span is .Some(rem) && rem < WAIT_IO_SLICE_NS { rem } else { WAIT_IO_SLICE_NS };
-        if idle {
-            // Nap (bounded by the deadline), then poll without waiting below.
-            io_slot_set_parked(s, true);
-            wait_nap(s.core, slice);
-            io_slot_set_parked(s, false);
+        let cap: Option<u64> = if st == std.rt.CANCEL_SCOPE_LIVE { .Some(WAIT_CANCEL_RECHECK_NS) } else { .None }
+        let first = if !idle && poll_cell != 0 {
+            wait_mixed_poll(mut s, sources, poll_cell, until, cap)?
+        } else {
+            let span: Option<u64> = if wasm { .Some(0) } else if until is .Some(u) { .Some(u.saturating_sub(now)) } else { .None }
+            let slice = if span is .Some(rem) && rem < WAIT_IO_SLICE_NS { rem } else { WAIT_IO_SLICE_NS }
+            if idle {
+                io_slot_set_parked(s, true)
+                wait_nap(s.core, slice)
+                io_slot_set_parked(s, false)
+            }
+            let bound: Option<u64> = if idle || fibers { .Some(0) } else if scan.futexy { .Some(slice) } else { wait_min_opt(span, cap) }
+            io_slot_poll(mut s, bound)?
         }
-        // In a live native scope a kernel wait is bounded by [[WAIT_CANCEL_RECHECK_NS]], so a Poll
-        // provider that does not end its wait on cancellation (as `Poll.Live` does) still lets the
-        // scope check above run.
-        let cap: Option<u64> = if st == std.rt.CANCEL_SCOPE_LIVE { .Some(WAIT_CANCEL_RECHECK_NS) } else { .None };
-        let bound: Option<u64> = if idle || fibers { .Some(0u64) } else if sliced { .Some(slice) } else { wait_min_opt(span, cap) };
-        let first = io_slot_poll(mut s, bound)?;
         // A full batch of other descriptors may hide one of ours behind it. One slot of a kernel
         // batch may have gone to the queue's own internal wake, which a poll does not report.
         // Query the active `Poll` provider (512 on Linux `Poll.Live`, 64 default elsewhere),
@@ -381,13 +429,7 @@ priv fn wait_nap(claim_a: u64, ns: u64) {
 priv fn wait_parked(mut s: IoSlot, sources: [WaitSource], dl: Option<u64>, futexy: bool, due_i: u64, due: Option<u64>) -> WaitOutcome {
     let claim_a = s.core;
     let firing_a = s.core + WAIT_CORE_FIRING;
-    shared_check_live(std.rt.atomic_load_at<u32>(firing_a, Ordering.Acquire) == 0u32);
-    std.rt.atomic_store_at<u32>(claim_a, 0u32, Ordering.SeqCst);
-    // Inside an `@export` frame: a trap that skips the teardown bumps `claim` off `0` (see the
-    // file comment), so nothing reaches the abandoned registrations afterwards.
-    let unode = mutex_unwind_node_waking(s.core + WAIT_CORE_ULOCK, s.core + WAIT_CORE_UOWNER, claim_a, 0u64);
-    let utok = if unode.depth != 0u64 { std.rt.mutex_unwind_enter(mutex_unwind_node_addr(unode)) } else { MUTEX_UNWIND_SKIP };
-    defer std.rt.mutex_unwind_leave(utok);
+    wait_reset(claim_a)
     // The cancel node sets `claim`'s cancel bit and wakes it. This `defer` unregisters it (waiting
     // out any fire still waking it) after the teardown below, before the round returns.
     let node = std.rt.cancel_wait_futex_node(claim_a);
@@ -397,7 +439,7 @@ priv fn wait_parked(mut s: IoSlot, sources: [WaitSource], dl: Option<u64>, futex
         let _ = wait_claim(claim_a, WAIT_TAG_CANCEL);
         return WaitOutcome.Cancelled
     }
-    let armed_end = if futexy { wait_register(mut s, sources, claim_a, firing_a) } else { 0u64 };
+    let armed_end: u64 = if futexy { wait_register(mut s, sources, 0) } else { 0 }
     wait_block(s, claim_a, dl, due_i, due);
     // Only linked inbox/channel rows increment `firing_a`; the cancel node unregisters via `defer`.
     if armed_end > 0u64 { wait_teardown(mut s, sources, armed_end, firing_a) }
@@ -432,7 +474,8 @@ priv fn wait_give_back(s: IoSlot, src: WaitSource) {
 /// Links each inbox and channel in `sources` to the waiter (each row once, however often the list
 /// names it), stopping once `claim_a` is observed non-zero. A registration that finds its source
 /// ready claims the waiter itself. Returns the exclusive upper index of armed entries (`0` if none).
-priv fn wait_register(mut s: IoSlot, sources: [WaitSource], claim_a: u64, firing_a: u64) -> u64 {
+priv fn wait_register(mut s: IoSlot, sources: [WaitSource], poll_cell: u64) -> u64 {
+    let claim_a = s.core
     let armed_end: u64 = 0u64;
     for i in 0u64..sources.len() {
         if std.rt.atomic_load_at<u32>(claim_a, Ordering.Acquire) != 0u32 { break }
@@ -444,9 +487,9 @@ priv fn wait_register(mut s: IoSlot, sources: [WaitSource], claim_a: u64, firing
                 s.rows[slot] = q;
                 armed_end = i + 1u64;
                 if r.kind == WAIT_KIND_INBOX {
-                    inbox_link(r.cell, claim_a, firing_a, wait_tag(i))
+                    inbox_link(r.cell, claim_a, poll_cell, wait_tag(i))
                 } else {
-                    chan_arm_link(r.cell, claim_a, firing_a, wait_tag(i))
+                    chan_arm_link(r.cell, claim_a, poll_cell, wait_tag(i))
                 }
             }
         }
@@ -563,18 +606,18 @@ priv fn chan_arm_ready(arm: u64) -> bool {
     })
 }
 
-/// Registers the arm on its channel for one round: a fresh node (claim and wake word `claim_a`,
-/// pin `firing_a`, `tag`), then, under the channel lock, a claim if an item is queued or the
+/// Registers the arm on its channel for one round: a fresh node (claim word `claim_a`,
+/// optional poll wake cell, `tag`), then, under the channel lock, a claim if an item is queued or the
 /// channel closed (the item stays queued), else a link at the waiter tail unless the waiter is
 /// already claimed. An arm that holds an item is never linked (a second hand-off would overwrite
 /// it); it claims at once.
-priv fn chan_arm_link(arm: u64, claim_a: u64, firing_a: u64, tag: u32) {
+priv fn chan_arm_link(arm: u64, claim_a: u64, poll_cell: u64, tag: u32) {
     if std.rt.atomic_load_at<u32>(arm + ARM_HELD, Ordering.Acquire) != 0u32 {
         let _ = wait_claim(claim_a, tag);
         return
     }
     let slot_a = chan_wait_load(arm).slot_a;
-    std.rt.cell_store_at<ChanWait>(arm, chan_wait_node(claim_a, firing_a, slot_a, claim_a, tag));
+    std.rt.cell_store_at<ChanWait>(arm, chan_wait_node(claim_a, claim_a + WAIT_CORE_FIRING, slot_a, poll_cell, tag));
     chan_with_lock<u8, ()>(arm_addrs(arm), |move q: ChanQueue<u8>| -> (ChanQueue<u8>, ()) {
         let n = chan_wait_load(arm);
         shared_check_live(n.linked == CHAN_WAIT_IDLE && n.next == 0u64 && n.prev == 0u64);
