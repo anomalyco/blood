@@ -433,7 +433,7 @@ static StrokeInst dash(float x, float y) {
 static TriInst corner(float x, float y) {
     return (TriInst){ .a = { x, y }, .b = { x + 16, y }, .c = { x, y + 16 },
                       .ink_a = { 1, 1, 1, 1 }, .ink_b = { 1, 1, 1, 1 }, .ink_c = { 1, 1, 1, 1 },
-                      .meta = { UINT32_MAX, 0, 0, 0 } };
+                      .meta = { UI_NO_CLIP, 0, 0, 0 } };
 }
 
 // Whether a w x h frame of the 128x64 window is lit at a point.
