@@ -67,8 +67,8 @@ printf 'enabled = true\n' | btoml --tagged
 
 Exit **0** on success or a closed output pipe, **1** for a missing key (`--get`, `--del` without
 `--if-exists`), `fmt --check` mismatch, or invalid TOML in `--tagged` decoder mode (matching the
-`toml-test` decoder contract; `--tagged --get` and `--tagged --check` still exit **2** on
-malformed input so missing keys and check failures stay distinct), **2** for other malformed input,
-type conflicts, bad arguments, or I/O failure. Errors go to stderr.
+`toml-test` decoder contract; `--tagged --get` keeps missing keys (**1**) distinct from malformed
+input (**2**), while `--tagged --check` keeps `--check`'s exit **2**), **2** for other malformed
+input, type conflicts, bad arguments, or I/O failure. Errors go to stderr.
 In `config.toml:2:7: expected a value (byte 18)`, line and column are one-based;
 the byte offset is zero-based and includes the original line endings.
