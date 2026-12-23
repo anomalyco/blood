@@ -1072,6 +1072,39 @@ pkg/ui/symws/item_tests.blood
 pkg/ui/symws_tests.blood
 EOF
 
+# Direct unit checks for tools/workspace-manifest.sh: reject NUL bytes, invalid UTF-8, and >16 MiB inputs.
+wm_rc=0
+(
+  . "$repo/tools/workspace-manifest.sh"
+  if printf 'Workspace\000junk\n{\n' | is_workspace_manifest_stream; then
+    exit 11
+  fi
+  if printf '\377Workspace { members: [] }\n' | is_workspace_manifest_stream; then
+    exit 12
+  fi
+  if printf 'Workspace { members: [] }\n\364\220\200\200' | is_workspace_manifest_stream; then
+    exit 13
+  fi
+  if printf 'Workspace { members: [] }\n\370\210\200\200\200' | is_workspace_manifest_stream; then
+    exit 14
+  fi
+  if printf 'Workspace { members: [] }\n\355\240\200' | is_workspace_manifest_stream; then
+    exit 15
+  fi
+  if { printf 'Workspace { members: [] }\n'; dd if=/dev/zero bs=65536 count=257 2>/dev/null | tr '\000' ' '; } | is_workspace_manifest_stream; then
+    exit 16
+  fi
+) || wm_rc=$?
+if [ "$wm_rc" -eq 0 ]; then
+  pass=$((pass + 1))
+  printf 'ok   workspace-manifest.sh rejects NUL bytes, invalid UTF-8, and oversized (>16 MiB) inputs
+'
+else
+  fail=$((fail + 1))
+  printf 'FAIL workspace-manifest.sh NUL / invalid-UTF-8 / >16 MiB guard (rc=%s)
+' "$wm_rc" >&2
+fi
+
 # 29. Editing only compiler/drive/session/resident.blood selects daemon_tests and state_tests.
 init_repo r29
 put_file r29 compiler/drive/session/resident.blood 'fn resident() -> u32 { 1 }'
