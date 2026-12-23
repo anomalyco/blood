@@ -658,13 +658,30 @@ printf '%s\n' "$err30c" | grep -q "exists and is not a directory" || { echo "FAI
 
 # 31. macOS with GNU-style mv on PATH (accepts -Tf, rejects -h) installs and upgrades atomically
 mkdir -p "$tmp/bin31" "$tmp/mac-fixture"
-real_mv=$(command -v mv)
-real_uname=$(command -v uname)
-if [ "$(uname -s)" = "Darwin" ]; then
-  host_mv_flag="-hf"
+if [ "$(uname -s)" = "Darwin" ] && [ -x /bin/mv ]; then
+  real_mv=/bin/mv
 else
-  host_mv_flag="-Tf"
+  real_mv=$(command -v mv)
 fi
+real_uname=$(command -v uname)
+host_mv_flag=""
+for _f31 in -Tf -hf; do
+  rm -rf -- "$tmp/probe31"
+  mkdir -p -- "$tmp/probe31/d"
+  : > "$tmp/probe31/f"
+  ln -s -- d "$tmp/probe31/dst"
+  ln -s -- f "$tmp/probe31/src"
+  if "$real_mv" "$_f31" -- "$tmp/probe31/src" "$tmp/probe31/dst" >/dev/null 2>&1 \
+    && [ ! -L "$tmp/probe31/src" ] \
+    && [ -L "$tmp/probe31/dst" ] \
+    && [ -f "$tmp/probe31/dst" ] \
+    && [ ! -L "$tmp/probe31/d/src" ]; then
+    host_mv_flag=$_f31
+    break
+  fi
+done
+rm -rf -- "$tmp/probe31"
+[ -n "$host_mv_flag" ] || { echo "FAIL: host mv ($real_mv) supports neither -Tf nor -hf" >&2; exit 1; }
 cat > "$tmp/bin31/uname" <<UNAME31
 #!/bin/sh
 case "\$*" in
@@ -676,6 +693,7 @@ esac
 UNAME31
 cat > "$tmp/bin31/mv" <<MV31
 #!/bin/sh
+printf '%s\n' "\$*" >> "\$MV31_LOG"
 case "\${1:-}" in
   -h|-hf|-fh)
     echo "mv: invalid option -- 'h'" >&2
@@ -697,16 +715,29 @@ cp "$arch99" "$arch99_mac"
 cp "$arch100" "$arch100_mac"
 printf '%s  blood-0.0.99-macos-arm64.tar.gz\n%s  blood-0.0.100-macos-arm64.tar.gz\n' \
   "$(sha_of "$arch99_mac")" "$(sha_of "$arch100_mac")" > "$tmp/mac-fixture/SHA256SUMS.txt"
-PATH="$tmp/bin31:$PATH" HOME="$fake_home" \
+: > "$tmp/mv31.log"
+MV31_LOG="$tmp/mv31.log" PATH="$tmp/bin31:$PATH" HOME="$fake_home" \
   sh "$INSTALLER" --version 0.0.99 --root "$tmp/r31" --archive "$arch99_mac" --checksums "$tmp/mac-fixture/SHA256SUMS.txt" >/dev/null
 [ "$(readlink "$tmp/r31/default")" = "toolchains/v0.0.99" ] || { echo "FAIL: GNU mv on Darwin failed initial default symlink" >&2; exit 1; }
 [ "$(readlink "$tmp/r31/bin/blood")" = "../default/blood" ] || { echo "FAIL: GNU mv on Darwin failed bin/blood symlink" >&2; exit 1; }
-PATH="$tmp/bin31:$PATH" HOME="$fake_home" \
+probe31_1=$(grep -c '^-Tf -- .*/p/src ' "$tmp/mv31.log" || true)
+[ "$probe31_1" -eq 1 ] || { echo "FAIL: expected exactly 1 -Tf probe on initial install, got $probe31_1: $(cat "$tmp/mv31.log")" >&2; exit 1; }
+grep -q "^-Tf -- .*/link $tmp/r31/bin/blood\$" "$tmp/mv31.log" || { echo "FAIL: -Tf was not used for bin/blood: $(cat "$tmp/mv31.log")" >&2; exit 1; }
+grep -q "^-Tf -- .*/link $tmp/r31/bin/blood-dev\$" "$tmp/mv31.log" || { echo "FAIL: -Tf was not used for bin/blood-dev: $(cat "$tmp/mv31.log")" >&2; exit 1; }
+grep -q "^-Tf -- .*/link $tmp/r31/default\$" "$tmp/mv31.log" || { echo "FAIL: -Tf was not used for default: $(cat "$tmp/mv31.log")" >&2; exit 1; }
+! grep -q '^-hf ' "$tmp/mv31.log" || { echo "FAIL: unexpected -hf invocation after -Tf succeeded: $(cat "$tmp/mv31.log")" >&2; exit 1; }
+: > "$tmp/mv31.log"
+MV31_LOG="$tmp/mv31.log" PATH="$tmp/bin31:$PATH" HOME="$fake_home" \
   sh "$INSTALLER" --version 0.0.100 --root "$tmp/r31" --archive "$arch100_mac" --checksums "$tmp/mac-fixture/SHA256SUMS.txt" >/dev/null
 [ "$(readlink "$tmp/r31/default")" = "toolchains/v0.0.100" ] || { echo "FAIL: GNU mv on Darwin failed upgrade default symlink" >&2; exit 1; }
 [ ! -e "$tmp/r31/toolchains/v0.0.99/link" ] && [ ! -L "$tmp/r31/toolchains/v0.0.99/link" ] || { echo "FAIL: GNU mv on Darwin left stray link in v0.0.99" >&2; exit 1; }
 leftover31=$(find "$tmp/r31" -name '.tc-link.*')
 [ -z "$leftover31" ] || { echo "FAIL: GNU mv on Darwin left .tc-link.* behind: $leftover31" >&2; exit 1; }
+probe31_2=$(grep -c '^-Tf -- .*/p/src ' "$tmp/mv31.log" || true)
+[ "$probe31_2" -eq 1 ] || { echo "FAIL: expected exactly 1 -Tf probe on upgrade, got $probe31_2: $(cat "$tmp/mv31.log")" >&2; exit 1; }
+grep -q "^-Tf -- .*/link $tmp/r31/bin/blood\$" "$tmp/mv31.log" || { echo "FAIL: -Tf was not used for upgrade bin/blood: $(cat "$tmp/mv31.log")" >&2; exit 1; }
+grep -q "^-Tf -- .*/link $tmp/r31/default\$" "$tmp/mv31.log" || { echo "FAIL: -Tf was not used for upgrade default: $(cat "$tmp/mv31.log")" >&2; exit 1; }
+! grep -q '^-hf ' "$tmp/mv31.log" || { echo "FAIL: unexpected -hf invocation on upgrade: $(cat "$tmp/mv31.log")" >&2; exit 1; }
 
 # 32. mv without -T and with -h acting as --help (exit 0 without moving) falls back cleanly to ln -sfn
 mkdir -p "$tmp/bin32"
@@ -737,4 +768,113 @@ PATH="$tmp/bin32:$PATH" HOME="$fake_home" \
 leftover32=$(find "$tmp/r32" -name '.tc-link.*')
 [ -z "$leftover32" ] || { echo "FAIL: fallback ln -sfn left .tc-link.* behind: $leftover32" >&2; exit 1; }
 
-echo "ok: install_sh_test (32/32)"
+# 33. Nested-staging concurrent publish race (complete+match succeeds; incomplete, mismatch, or symlink dies)
+mkdir -p "$tmp/bin33"
+cat > "$tmp/bin33/mv" <<MV33
+#!/bin/sh
+if [ "\${1:-}" = "--" ] && [ \$# -eq 3 ]; then
+  case "\$2" in
+    */.stage-0.0.99.*)
+      case "\$3" in
+        */toolchains/v0.0.99)
+          case "\${MV33_MODE:-}" in
+            complete)
+              mkdir -p "\$3/std-store"
+              printf '#!/bin/sh\necho "blood 0.0.99"\n' > "\$3/blood"
+              chmod +x "\$3/blood"
+              printf 'k2\n' > "\$3/std-store/sysroot.k2"
+              printf 'anomalyco/blood\n' > "\$3/.source-repo"
+              : > "\$3/.concurrent-winner"
+              ;;
+            incomplete)
+              mkdir -p "\$3"
+              ;;
+            mismatch)
+              mkdir -p "\$3/std-store"
+              printf '#!/bin/sh\necho "blood 0.0.99"\n' > "\$3/blood"
+              chmod +x "\$3/blood"
+              printf 'k2\n' > "\$3/std-store/sysroot.k2"
+              printf 'other-org/blood\n' > "\$3/.source-repo"
+              ;;
+            symlink)
+              ln -s "\$MV33_VICTIM" "\$3"
+              ;;
+          esac
+          ;;
+      esac
+      ;;
+  esac
+fi
+exec "$real_mv" "\$@"
+MV33
+chmod +x "$tmp/bin33/mv"
+
+out33a=$(MV33_MODE=complete PATH="$tmp/bin33:$PATH" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.99 --root "$tmp/r33a" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt")
+printf '%s\n' "$out33a" | grep -q "was installed concurrently at" || { echo "FAIL: 33a missing concurrent install message: $out33a" >&2; exit 1; }
+[ -f "$tmp/r33a/toolchains/v0.0.99/.concurrent-winner" ] || { echo "FAIL: 33a wiped concurrent winner" >&2; exit 1; }
+[ "$(readlink "$tmp/r33a/default")" = "toolchains/v0.0.99" ] || { echo "FAIL: 33a did not update default symlink" >&2; exit 1; }
+leftover33a=$(find "$tmp/r33a/toolchains" -name '.stage-*' -o -name '.install-*.lock.d')
+[ -z "$leftover33a" ] || { echo "FAIL: 33a left staging/lock behind: $leftover33a" >&2; exit 1; }
+
+rc33b=0
+err33b=$(MV33_MODE=incomplete PATH="$tmp/bin33:$PATH" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.99 --root "$tmp/r33b" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" 2>&1) || rc33b=$?
+[ "$rc33b" -ne 0 ] || { echo "FAIL: 33b succeeded despite incomplete concurrent publish" >&2; exit 1; }
+printf '%s\n' "$err33b" | grep -q "concurrent installation raced while publishing" || { echo "FAIL: 33b wrong diagnostic: $err33b" >&2; exit 1; }
+leftover33b=$(find "$tmp/r33b/toolchains" -name '.stage-*' -o -name '.install-*.lock.d')
+[ -z "$leftover33b" ] || { echo "FAIL: 33b left staging/lock behind: $leftover33b" >&2; exit 1; }
+
+rc33c=0
+err33c=$(MV33_MODE=mismatch PATH="$tmp/bin33:$PATH" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.99 --root "$tmp/r33c" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" 2>&1) || rc33c=$?
+[ "$rc33c" -ne 0 ] || { echo "FAIL: 33c succeeded despite provenance mismatch in concurrent publish" >&2; exit 1; }
+printf '%s\n' "$err33c" | grep -q "concurrent installation raced while publishing" || { echo "FAIL: 33c wrong diagnostic: $err33c" >&2; exit 1; }
+leftover33c=$(find "$tmp/r33c/toolchains" -name '.stage-*' -o -name '.install-*.lock.d')
+[ -z "$leftover33c" ] || { echo "FAIL: 33c left staging/lock behind: $leftover33c" >&2; exit 1; }
+
+mkdir -p "$tmp/r33d-victim"
+: > "$tmp/r33d-victim/keep"
+rc33d=0
+err33d=$(MV33_MODE=symlink MV33_VICTIM="$tmp/r33d-victim" PATH="$tmp/bin33:$PATH" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.99 --root "$tmp/r33d" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" 2>&1) || rc33d=$?
+[ "$rc33d" -ne 0 ] || { echo "FAIL: 33d succeeded despite symlink race on target_dir" >&2; exit 1; }
+printf '%s\n' "$err33d" | grep -q "concurrent installation raced while publishing" || { echo "FAIL: 33d wrong diagnostic: $err33d" >&2; exit 1; }
+[ -f "$tmp/r33d-victim/keep" ] || { echo "FAIL: 33d modified symlink target directory" >&2; exit 1; }
+[ ! -e "$tmp/r33d/default" ] && [ ! -L "$tmp/r33d/default" ] || { echo "FAIL: 33d updated default symlink on symlink race" >&2; exit 1; }
+[ ! -e "$tmp/r33d/toolchains/.install-0.0.99.lock.d" ] || { echo "FAIL: 33d left lock behind" >&2; exit 1; }
+
+# 34. swap_tmp is cleaned up if mv fails after probing succeeds
+mkdir -p "$tmp/bin34"
+cat > "$tmp/bin34/mv" <<MV34
+#!/bin/sh
+printf '%s\n' "\$*" >> "\$MV34_LOG"
+case "\$*" in
+  *"/p/src "*)
+    if [ "\${1:-}" = "$host_mv_flag" ]; then
+      exec "$real_mv" "\$@"
+    fi
+    exit 1
+    ;;
+  -Tf\ *|-hf\ *)
+    echo "mv: simulated swap failure" >&2
+    exit 1
+    ;;
+  *)
+    exec "$real_mv" "\$@"
+    ;;
+esac
+MV34
+chmod +x "$tmp/bin34/mv"
+: > "$tmp/mv34.log"
+rc34=0
+err34=$(MV34_LOG="$tmp/mv34.log" PATH="$tmp/bin34:$PATH" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.99 --root "$tmp/r34" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" 2>&1) || rc34=$?
+[ "$rc34" -ne 0 ] || { echo "FAIL: 34 succeeded despite mv failure" >&2; exit 1; }
+printf '%s\n' "$err34" | grep -q "simulated swap failure" || { echo "FAIL: 34 wrong diagnostic: $err34" >&2; exit 1; }
+grep -q '/p/src ' "$tmp/mv34.log" || { echo "FAIL: 34 probe did not run" >&2; exit 1; }
+grep -q " $tmp/r34/bin/blood\$" "$tmp/mv34.log" || { echo "FAIL: 34 swap mv did not run" >&2; exit 1; }
+leftover34=$(find "$tmp/r34" -name '.tc-link.*')
+[ -z "$leftover34" ] || { echo "FAIL: 34 left swap_tmp .tc-link.* behind after mv failure: $leftover34" >&2; exit 1; }
+
+echo "ok: install_sh_test (34/34)"
