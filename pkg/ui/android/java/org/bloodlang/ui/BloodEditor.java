@@ -62,7 +62,7 @@ final class BloodEditor extends EditText {
     }
 
     @Override public boolean onKeyDown(int code, KeyEvent event) {
-        if (code == KeyEvent.KEYCODE_ENTER && (action != 3 || event.isCtrlPressed())) {
+        if ((code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER) && (action != 3 || event.isCtrlPressed())) {
             if (event.getRepeatCount() == 0) submit();
             return true;
         }
@@ -83,6 +83,9 @@ final class BloodEditor extends EditText {
         super.onSelectionChanged(start, end);
         publish();
     }
+
+    long fieldId() { return field; }
+    boolean password() { return kind == 2; }
 
     private void publish() {
         if (field == 0 || updating || getSelectionStart() < 0 || getSelectionEnd() < 0) return;

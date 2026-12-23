@@ -130,14 +130,23 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         screen.offset(xy[0], xy[1]);
         info.setBoundsInScreen(screen);
         info.setVisibleToUser(host.isShown());
+        String value = n.value;
         if (n.role == 8) {
+            BloodEditor editor = host.editor;
+            if (editor.fieldId() == n.key) {
+                info.setPassword(editor.password());
+                if (!editor.password()) {
+                    value = editor.getText().toString();
+                    info.setTextSelection(editor.getSelectionStart(), editor.getSelectionEnd());
+                }
+            }
             info.setHintText(n.label);
-            info.setShowingHintText(n.value.isEmpty());
-            if (n.value.isEmpty()) info.setText(n.label);
+            info.setShowingHintText(value.isEmpty());
+            if (value.isEmpty()) info.setText(n.label);
         } else {
             info.setContentDescription(n.label);
         }
-        if (!n.value.isEmpty()) info.setText(n.value);
+        if (!value.isEmpty()) info.setText(value);
         info.setEnabled((n.flags & 8) == 0);
         info.setHeading(n.role == 5);
         info.setSelected((n.flags & 4) != 0);

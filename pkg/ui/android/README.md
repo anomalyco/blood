@@ -18,7 +18,7 @@ Pure-Blood Android surface driver (`namespace ui.android`; `caps: []`) pairing `
 
 ## Embedding in an Activity
 
-Compile `java/org/bloodlang/ui/BloodView.java` with the app (compile SDK 30+,
+Compile `java/org/bloodlang/ui/*.java` with the app (compile SDK 30+,
 minimum 28). With R8 use `-keep class org.bloodlang.ui.BloodView { native <methods>; }`.
 
 Use the native host manifest below without `bootstrap_android.c`. Add

@@ -25,6 +25,7 @@ import android.widget.OverScroller;
 import android.view.KeyEvent;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayDeque;
 import java.util.List;
 import java.util.concurrent.FutureTask;
 
@@ -35,7 +36,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private static native void close(long token);
     private static native boolean window(long token, Surface surface, int w, int h, float scale);
     private static native int event(long token, int kind, int mods, int a, int b, long ns, byte[] text);
-    private final BloodEditor editor;
+    final BloodEditor editor;
     private static native byte[] readerState(long token);
     private static native byte[] editorState(long token);
     private static native byte[] save(long token);
@@ -109,6 +110,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         thread.start();
         worker = new Handler(thread.getLooper());
         reader.attach();
+        if (getRootView().findFocus() == null) requestFocus();
         applyIcons();
         requestApplyInsets();
     }
@@ -183,6 +185,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         });
         worker.getLooper().quitSafely();
         reader.detach();
+        pendingKeys.clear();
+        changingFocus = false;
         worker = null;
         ready = visible = inFlight = false;
         super.onDetachedFromWindow();
@@ -287,16 +291,39 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         send(kind, 0, a, b, System.nanoTime(), data);
     }
 
+    // Tab changes Blood's focus on the render thread. Hold subsequent keys until
+    // a frame that includes the Tab installs the new Editable on this thread.
+    private final ArrayDeque<KeyEvent> pendingKeys = new ArrayDeque<>();
+    private boolean changingFocus;
+
     void tab(boolean reverse) {
-        send(7, reverse ? 2 : 0, 9, KeyEvent.KEYCODE_TAB, System.nanoTime(), null);
+        navigate(reverse ? 2 : 0, System.nanoTime());
+    }
+
+    private void navigate(int mods, long time) {
+        changingFocus = true;
+        send(7, mods, 9, KeyEvent.KEYCODE_TAB, time, null);
+        requestFrame();
+    }
+
+    private void resumeKeys() {
+        changingFocus = false;
+        while (!changingFocus && !pendingKeys.isEmpty()) dispatchKeyEvent(pendingKeys.removeFirst());
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
+        if (changingFocus) {
+            pendingKeys.addLast(new KeyEvent(e));
+            return true;
+        }
         int code = e.getKeyCode();
         int key;
         switch (code) {
             case KeyEvent.KEYCODE_TAB: key = 9; break;
             case KeyEvent.KEYCODE_ESCAPE: key = 27; break;
+            case KeyEvent.KEYCODE_DPAD_CENTER:
+            case KeyEvent.KEYCODE_BUTTON_A:
+            case KeyEvent.KEYCODE_NUMPAD_ENTER:
             case KeyEvent.KEYCODE_ENTER: key = 13; break;
             case KeyEvent.KEYCODE_SPACE: key = 32; break;
             case KeyEvent.KEYCODE_DPAD_UP: key = 63232; break;
@@ -309,6 +336,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         int mods = (e.isMetaPressed() ? 1 : 0) | (e.isShiftPressed() ? 2 : 0)
                 | (e.isAltPressed() ? 4 : 0) | (e.isCtrlPressed() ? 8 : 0)
                 | (e.getRepeatCount() > 0 ? 16 : 0);
+        if (key == 9 && e.getAction() == KeyEvent.ACTION_DOWN) {
+            navigate(mods, e.getEventTime() * 1000000L);
+            return true;
+        }
         send(e.getAction() == KeyEvent.ACTION_UP ? 18 : 7, mods, key, code, e.getEventTime() * 1000000L, null);
         return true;
     }
@@ -348,6 +379,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private void drawFrame(long ns) {
         scheduled = pending = false;
         inFlight = true;
+        boolean afterTab = changingFocus;
         Handler owner = worker;
         owner.post(() -> {
             if (visible && ready) advanceFling(ns);
@@ -360,6 +392,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 if (worker != owner) return;
                 if (visible && ready) {
                     editor.sync(state, density, font);
+                    if (afterTab) resumeKeys();
                     if (tree != null) reader.update(tree, density);
                 }
                 inFlight = false;
