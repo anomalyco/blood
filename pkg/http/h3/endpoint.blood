@@ -393,22 +393,49 @@ pub fn Client.drive_once(
 }
 
 /// Pops the next raw HTTP/3 `Event` (for streaming or custom event-loop callers).
+///
+/// Do not mix `next_event` with `recv_response` on the same stream; mixing still keeps stream
+/// tracking bounded and clears buffered partial responses on terminal events.
 pub fn Client.next_event(mut c: Client) -> Option<Event> {
     let ev = c.state.next_event()
     if ev is .Some(e) {
-        match e {
-            .Headers { stream_id, fin } => {
-                if fin { let _ = c.active_streams.remove(stream_id.raw()) }
-            }
-            .Data { stream_id, fin } => {
-                if fin { let _ = c.active_streams.remove(stream_id.raw()) }
-            }
-            .Finished { stream_id } => { let _ = c.active_streams.remove(stream_id.raw()) }
-            .StreamReset { stream_id, .. } => { let _ = c.active_streams.remove(stream_id.raw()) }
-            _ => ()
-        }
+        client_note_raw_event(e, mut c.active_streams, mut c.partials)
     }
     ev
+}
+
+priv fn client_note_raw_event(
+    ev: Event,
+    mut active_streams: std.SecureMap<u64, u8>,
+    mut partials: std.SecureMap<u64, PartialResponse>,
+) {
+    match ev {
+        .Headers { stream_id, fin } => {
+            if fin {
+                let raw = stream_id.raw()
+                let _ = active_streams.remove(raw)
+                let _ = partials.remove(raw)
+            }
+        }
+        .Data { stream_id, fin } => {
+            if fin {
+                let raw = stream_id.raw()
+                let _ = active_streams.remove(raw)
+                let _ = partials.remove(raw)
+            }
+        }
+        .Finished { stream_id } => {
+            let raw = stream_id.raw()
+            let _ = active_streams.remove(raw)
+            let _ = partials.remove(raw)
+        }
+        .StreamReset { stream_id, .. } => {
+            let raw = stream_id.raw()
+            let _ = active_streams.remove(raw)
+            let _ = partials.remove(raw)
+        }
+        _ => ()
+    }
 }
 
 /// Returns a consumed `Event.Data` buffer to this client's bounded recycle pool.
@@ -659,112 +686,146 @@ pub fn Client.send_request(
     sid
 }
 
+priv fn client_fold_event(
+    move ev: Event,
+    max_body: u64,
+    mut state: State,
+    mut active_streams: std.SecureMap<u64, u8>,
+    mut partials: std.SecureMap<u64, PartialResponse>,
+    mut completed: std.SecureMap<u64, Response>,
+    mut oversized_streams: std.SecureMap<u64, u8>,
+    mut reset_streams: std.SecureMap<u64, u64>,
+) -> bool {
+    match move ev {
+        .Headers { stream_id, headers, fin } => {
+            let raw = stream_id.raw()
+            if !active_streams.contains(raw) { return false }
+            let status: u16 = 0u16
+            let expected_cl: Option<u64> = .None
+            let clean: Vec<Header> = if headers.len() > 1u64 {
+                Vec.with_capacity(headers.len() - 1u64)
+            } else {
+                []
+            }
+            for h in headers {
+                if h.name == ":status" {
+                    status = parse_status_code(h.value) ?? 0u16
+                } else {
+                    if h.name == "content-length" {
+                        if (try parse_content_length(h.value)) is .Ok(v) {
+                            expected_cl = .Some(v)
+                        }
+                    }
+                    clean.push(h.clone())
+                }
+            }
+            if fin {
+                let _ = partials.remove(raw)
+                if active_streams.remove(raw) is .Some(_) {
+                    completed.insert(raw, Response { status, headers: move clean })
+                }
+            } else {
+                partials.insert(raw, PartialResponse { status, expected_cl, headers: move clean })
+            }
+        }
+        .Data { stream_id, data, fin } => {
+            let raw = stream_id.raw()
+            if partials.remove(raw) is .Some(p) {
+                if data.len() > max_body || p.body.len() > max_body - data.len() {
+                    state.recycle_buf(move data)
+                    state.cancel_stream(stream_id, ERR_EXCESSIVE_LOAD)
+                    if active_streams.remove(raw) is .Some(_) && oversized_streams.len() < CLIENT_MAX_TRACKED_STREAMS {
+                        oversized_streams.insert(raw, 1u8)
+                    }
+                    return true
+                }
+                let next_len = p.body.len() + data.len()
+                if p.body.len() == 0u64 && fin {
+                    // Single-chunk response body: zero-copy ownership move
+                    p.body = move data
+                } else {
+                    if next_len >= CL_RESERVE_THRESHOLD {
+                        if p.expected_cl is .Some(cl) {
+                            if cl <= max_body && cl <= CL_RESERVE_MAX && p.body.cap() < cl {
+                                p.body.reserve(cl - p.body.len())
+                            }
+                        }
+                    }
+                    p.body.push_bytes(data.view_of())
+                    state.recycle_buf(move data)
+                }
+                if fin {
+                    if active_streams.remove(raw) is .Some(_) {
+                        completed.insert(raw, Response {
+                            status: p.status,
+                            headers: move p.headers,
+                            body: move p.body,
+                            trailers: move p.trailers,
+                        })
+                    }
+                } else {
+                    partials.insert(raw, move p)
+                }
+            } else {
+                state.recycle_buf(move data)
+                if fin {
+                    let _ = active_streams.remove(raw)
+                }
+            }
+        }
+        .Trailers { stream_id, trailers } => {
+            let raw = stream_id.raw()
+            if partials.remove(raw) is .Some(p) {
+                p.trailers = move trailers
+                partials.insert(raw, move p)
+            }
+        }
+        .Finished { stream_id } => {
+            let raw = stream_id.raw()
+            let was_active = active_streams.remove(raw) is .Some(_)
+            if partials.remove(raw) is .Some(p) && was_active {
+                completed.insert(raw, Response {
+                    status: p.status,
+                    headers: move p.headers,
+                    body: move p.body,
+                    trailers: move p.trailers,
+                })
+            }
+        }
+        .StreamReset { stream_id, error_code } => {
+            let raw = stream_id.raw()
+            let _ = partials.remove(raw)
+            if active_streams.remove(raw) is .Some(_) && !oversized_streams.contains(raw) {
+                reset_streams.insert(raw, error_code)
+            }
+        }
+        _ => ()
+    }
+    false
+}
+
 priv fn Client.fold_response_events(mut c: Client) -> bool {
     let max_body = c.state.config().max_body_size
     let canceled = false
     while c.state.next_event() is .Some(ev) {
         match move ev {
-            .Headers { stream_id, headers, fin } => {
-                let raw = stream_id.raw()
-                if !c.active_streams.contains(raw) { continue }
-                let status: u16 = 0u16
-                let expected_cl: Option<u64> = .None
-                let clean: Vec<Header> = if headers.len() > 1u64 {
-                    Vec.with_capacity(headers.len() - 1u64)
-                } else {
-                    []
-                }
-                for h in headers {
-                    if h.name == ":status" {
-                        status = parse_status_code(h.value) ?? 0u16
-                    } else {
-                        if h.name == "content-length" {
-                            if (try parse_content_length(h.value)) is .Ok(v) {
-                                expected_cl = .Some(v)
-                            }
-                        }
-                        clean.push(h.clone())
-                    }
-                }
-                if fin {
-                    let _ = c.active_streams.remove(raw)
-                    c.completed.insert(raw, Response { status, headers: move clean })
-                } else {
-                    c.partials.insert(raw, PartialResponse { status, expected_cl, headers: move clean })
-                }
-            }
-            .Data { stream_id, data, fin } => {
-                let raw = stream_id.raw()
-                if c.partials.remove(raw) is .Some(p) {
-                    if data.len() > max_body || p.body.len() > max_body - data.len() {
-                        c.state.recycle_buf(move data)
-                        c.state.cancel_stream(stream_id, ERR_EXCESSIVE_LOAD)
-                        if c.active_streams.remove(raw) is .Some(_) && c.oversized_streams.len() < CLIENT_MAX_TRACKED_STREAMS {
-                            c.oversized_streams.insert(raw, 1u8)
-                        }
-                        canceled = true
-                    } else {
-                        let next_len = p.body.len() + data.len()
-                        if p.body.len() == 0u64 && fin {
-                            // Single-chunk response body: zero-copy ownership move
-                            p.body = move data
-                        } else {
-                            if next_len >= CL_RESERVE_THRESHOLD {
-                                if p.expected_cl is .Some(cl) {
-                                    if cl <= max_body && cl <= CL_RESERVE_MAX && p.body.cap() < cl {
-                                        p.body.reserve(cl - p.body.len())
-                                    }
-                                }
-                            }
-                            p.body.push_bytes(data.view_of())
-                            c.state.recycle_buf(move data)
-                        }
-                        if fin {
-                            let _ = c.active_streams.remove(raw)
-                            c.completed.insert(raw, Response {
-                                status: p.status,
-                                headers: move p.headers,
-                                body: move p.body,
-                                trailers: move p.trailers,
-                            })
-                        } else {
-                            c.partials.insert(raw, move p)
-                        }
-                    }
-                } else {
-                    c.state.recycle_buf(move data)
-                }
-            }
-            .Trailers { stream_id, trailers } => {
-                let raw = stream_id.raw()
-                if c.partials.remove(raw) is .Some(p) {
-                    p.trailers = move trailers
-                    c.partials.insert(raw, move p)
-                }
-            }
-            .Finished { stream_id } => {
-                let raw = stream_id.raw()
-                let _ = c.active_streams.remove(raw)
-                if c.partials.remove(raw) is .Some(p) {
-                    c.completed.insert(raw, Response {
-                        status: p.status,
-                        headers: move p.headers,
-                        body: move p.body,
-                        trailers: move p.trailers,
-                    })
-                }
-            }
-            .StreamReset { stream_id, error_code } => {
-                let raw = stream_id.raw()
-                let _ = c.partials.remove(raw)
-                if c.active_streams.remove(raw) is .Some(_) && !c.oversized_streams.contains(raw) {
-                    c.reset_streams.insert(raw, error_code)
-                }
-            }
             .Closed { is_application, code } => {
                 c.record_closed(is_application, code, "HTTP/3 connection closed")
             }
-            _ => ()
+            other => {
+                if client_fold_event(
+                    move other,
+                    max_body,
+                    mut c.state,
+                    mut c.active_streams,
+                    mut c.partials,
+                    mut c.completed,
+                    mut c.oversized_streams,
+                    mut c.reset_streams,
+                ) {
+                    canceled = true
+                }
+            }
         }
     }
     canceled
