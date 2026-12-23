@@ -42,7 +42,8 @@ No capabilities required, no FFI (`caps: []`).
     zero-copy over `[u8]`), `write_stream`, `write_stream_with`, `read_stream`, `read_stream_with`
   - **File format (Feather v2):** `FileWriter`, `FileReader` (`num_batches`, `read_batch`,
     `read_batch_layout`), `write_file`, `write_file_with`, `read_file`, `read_file_with`
-  - **Options:** `IpcWriteOptions` (`alignment: 8 | 64` — other values coerce to `8`, `compression: .None | .Lz4Frame | .Zstd`),
+  - **Options:** `IpcWriteOptions` (`alignment: 8 | 64` (other values coerce to `8`),
+    `compression: .None | .Lz4Frame | .Zstd`),
     `IpcReadOptions` (`max_message_bytes`, `max_decompressed_bytes`)
 
 ## Scope & Limitations
@@ -55,8 +56,9 @@ No capabilities required, no FFI (`caps: []`).
   `Error.InvalidHeader`.
 - **Zero-copy `BatchLayout`:** Applies to uncompressed flat columns; compressed or nested/dictionary
   batches use owned `next_batch` / `read_batch`.
-- **Delta dictionaries:** `isDelta: true` concatenation supports primitive, boolean, fixed-size
-  binary, and binary/UTF-8 (including large) dictionary values; nested delta dictionaries fail
-  closed with `Error.UnsupportedType`.
+- **Delta dictionaries:** `isDelta: true` concatenation onto an existing dictionary supports
+  primitive, boolean, fixed-size binary, and binary/UTF-8 (including large) dictionary values;
+  concatenating `Null` or nested (including dictionary-valued) values fails closed with
+  `Error.UnsupportedType`.
 - **Compute scope:** Provides core scan, reduction, predicate, and filter kernels for flat columns;
   nested filter/take, hash joins, and sorting are outside this package.
