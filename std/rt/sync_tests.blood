@@ -12942,13 +12942,35 @@ priv fn idle_poll_wait_task(
     let _ = try std.sys.Poll.close(mut p)
 }
 
-priv fn idle_poll_await_rescue_page(timeout_ms: u64) -> u64 {
+/// Waits for compute-pool startup (`POOL_IDLE`/`POOL_STARTING` -> running/none) and rescue state
+/// `2`. Returns `(page, 1)` when rescue is active, `(0, 1)` when this host is ineligible for a
+/// rescue thread (`POOL_NONE` or tight thread budget), or `(0, code)` on timeout.
+priv fn idle_poll_await_rescue_ready(timeout_ms: u64, base_err: u64) -> (u64, u64) {
+    let page: u64 = 0
     for _i in 0..timeout_ms {
-        let page = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire)
-        if page != 0 { return page }
+        let p = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire)
+        if p != 0 {
+            let st = std.rt.atomic_load_at<u32>(p + POOL_STATE_OFF, .Acquire)
+            if st != POOL_IDLE && st != POOL_STARTING {
+                page = p
+                break
+            }
+        }
         pr2937_sleep_ms(1)
     }
-    0
+    if page == 0 { return (0, base_err) }
+    if std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, .Acquire) != POOL_RUNNING
+        || !pool_rescue_budget_ok(page)
+    {
+        return (0, 1)
+    }
+    if pr2937_await_u64(page + POOL_RESCUE_STATE_OFF, 2, timeout_ms) { return (page, 1) }
+    if std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, .Acquire) != POOL_RUNNING
+        || !pool_rescue_budget_ok(page)
+    {
+        return (0, 1)
+    }
+    (0, base_err + 1)
 }
 
 priv fn idle_poll_await_clotmon_state(page: u64, want: u32, timeout_ms: u64) -> bool {
@@ -12968,17 +12990,9 @@ priv fn idle_poll_quiet_observer(
     defer std.sync.Shared.release_atomic(move w_ref)
     defer std.sync.Shared.release_atomic(move r_ref)
     defer std.sync.Shared.with(s_ref, { a => a.store(1, .Release) })
-    let page = idle_poll_await_rescue_page(3000)
+    let (page, ready_code) = idle_poll_await_rescue_ready(3000, 40)
     if page == 0 {
-        std.sync.Shared.with(r_ref, { a => a.store(40, .Release) })
-        return
-    }
-    if !pool_rescue_budget_ok(page) {
-        std.sync.Shared.with(r_ref, { a => a.store(1, .Release) })
-        return
-    }
-    if !pr2937_await_u64(page + POOL_RESCUE_STATE_OFF, 2, 3000) {
-        std.sync.Shared.with(r_ref, { a => a.store(41, .Release) })
+        std.sync.Shared.with(r_ref, { a => a.store(ready_code, .Release) })
         return
     }
     if !idle_poll_await_clotmon_state(page, CLOTMON_STATE_BACKOFF, 3000) {
@@ -13050,9 +13064,11 @@ priv fn idle_poll_quiet_rescue_child() {
 
 priv fn disarmed_resume_busy_observer(
     gate_a: u64,
+    move p_ref: std.sync.Shared<std.sync.Atomic<u64>>,
     move s_ref: std.sync.Shared<std.sync.Atomic<u64>>,
     move r_ref: std.sync.Shared<std.sync.Atomic<u64>>,
 ) {
+    defer std.sync.Shared.release_atomic(move p_ref)
     defer std.sync.Shared.release_atomic(move s_ref)
     defer std.sync.Shared.release_atomic(move r_ref)
     defer {
@@ -13060,30 +13076,37 @@ priv fn disarmed_resume_busy_observer(
         std.rt.atomic_store_at<u32>(gate_a, 1, .SeqCst)
         std.rt.wake_one_u32(gate_a)
     }
-    let page = idle_poll_await_rescue_page(3000)
+    let (page, ready_code) = idle_poll_await_rescue_ready(3000, 50)
     if page == 0 {
-        std.sync.Shared.with(r_ref, { a => a.store(50, .Release) })
+        std.sync.Shared.with(r_ref, { a => a.store(ready_code, .Release) })
         return
     }
-    if !pool_rescue_budget_ok(page) {
-        std.sync.Shared.with(r_ref, { a => a.store(1, .Release) })
-        return
+    // Wait until the worker has surrendered its token via enter_blocking and Clotmon disarms.
+    let parked = false
+    for _i in 0..3000 {
+        if std.sync.Shared.with(p_ref, { a => a.load(.Acquire) }) == 1 {
+            parked = true
+            break
+        }
+        pr2937_sleep_ms(1)
     }
-    if !pr2937_await_u64(page + POOL_RESCUE_STATE_OFF, 2, 3000) {
-        std.sync.Shared.with(r_ref, { a => a.store(51, .Release) })
-        return
-    }
-    // Wait for tickless blocked worker to let Clotmon disarm completely.
-    if !idle_poll_await_clotmon_state(page, CLOTMON_STATE_DISARMED, 3000) {
+    if !parked || !idle_poll_await_clotmon_state(page, CLOTMON_STATE_DISARMED, 3000) {
         std.sync.Shared.with(r_ref, { a => a.store(52, .Release) })
+        return
+    }
+    // Advance past the initial 230 +- 23 ms controller epoch while DISARMED so waking the worker
+    // deterministically hits the post-disarm CPU baseline -> BACKOFF -> ARMED_IDLE path.
+    pr2937_sleep_ms(300)
+    if std.rt.atomic_load_at<u32>(page + POOL_CLOTMON_ARMED_OFF, .SeqCst) != CLOTMON_STATE_DISARMED {
+        std.sync.Shared.with(r_ref, { a => a.store(55, .Release) })
         return
     }
     let gen_disarmed = std.rt.atomic_load_at<u32>(page + POOL_RESCUE_GEN_OFF, .SeqCst)
     // Wake the single worker in place (exit_blocking -> pool_p_retake, zero enqueueing).
     std.rt.atomic_store_at<u32>(gate_a, 1, .SeqCst)
     std.rt.wake_one_u32(gate_a)
-    // Clotmon must wake from DISARMED, observe sustained CPU, exit BACKOFF, and resume
-    // normal ~230 ms monitoring (`CLOTMON_STATE_ARMED_IDLE`).
+    // Clotmon must wake from DISARMED, enter BACKOFF for its baseline slice, then observe
+    // sustained CPU, exit BACKOFF, and resume normal ~230 ms monitoring (`CLOTMON_STATE_ARMED_IDLE`).
     let woke = false
     for _i in 0..1000 {
         if std.rt.atomic_load_at<u32>(page + POOL_RESCUE_GEN_OFF, .SeqCst) != gen_disarmed {
@@ -13092,9 +13115,12 @@ priv fn disarmed_resume_busy_observer(
         }
         pr2937_sleep_ms(1)
     }
+    let entered_backoff = idle_poll_await_clotmon_state(page, CLOTMON_STATE_BACKOFF, 1000)
     let resumed = idle_poll_await_clotmon_state(page, CLOTMON_STATE_ARMED_IDLE, 3000)
     let code: u64 = if !woke {
         53
+    } else if !entered_backoff {
+        56
     } else if !resumed {
         54
     } else {
@@ -13105,21 +13131,26 @@ priv fn disarmed_resume_busy_observer(
 
 priv fn disarmed_resume_busy_child() {
     let gate_a = r5_zero_buf(8)
+    let parked = std.sync.Shared.new_atomic<u64>(0)
     let stop = std.sync.Shared.new_atomic<u64>(0)
     let result = std.sync.Shared.new_atomic<u64>(0)
     provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
         scope {
             let obs = fork {
+                let p_ref = parked.share()
                 let s_ref = stop.share()
                 let r_ref = result.share()
-                disarmed_resume_busy_observer(gate_a, move s_ref, move r_ref)
+                disarmed_resume_busy_observer(gate_a, move p_ref, move s_ref, move r_ref)
             }
             provide { std.sys.Host, std.tasks.PoolTasks } {
                 scope {
                     let worker = fork {
+                        let p_ref = parked.share()
                         let s_ref = stop.share()
+                        defer std.sync.Shared.release_atomic(move p_ref)
                         defer std.sync.Shared.release_atomic(move s_ref)
                         let tok = enter_blocking(.Readiness)
+                        std.sync.Shared.with(p_ref, { a => a.store(1, .Release) })
                         while std.rt.atomic_load_at<u32>(gate_a, .SeqCst) == 0 {
                             std.rt.park_u32(gate_a, 0)
                         }
@@ -13140,6 +13171,7 @@ priv fn disarmed_resume_busy_child() {
         }
     }
     let code = std.sync.Shared.with(result, { a => a.load(.Acquire) })
+    std.sync.Shared.release_atomic(move parked)
     std.sync.Shared.release_atomic(move stop)
     std.sync.Shared.release_atomic(move result)
     rt_free(gate_a)
@@ -13226,7 +13258,7 @@ test "idle telemetry gate, backoff, and rescue wake invariants keep timed waits 
         assert (st_unit & 127) == 0 && ((st_unit >> 8) & 255) == 0
 
         // Live end-to-end: timed Poll.wait tasks hold rescue in BACKOFF with zero peer nudges,
-        // and a tickless disarmed worker resuming busy CPU without enqueueing re-arms sampling.
+        // and a tickless disarmed worker resuming busy CPU without enqueueing enters BACKOFF and re-arms sampling.
         let st_quiet = provide { std.r#test.TrapChild } {
             std.r#test.run_child({ => idle_poll_quiet_rescue_child() })?
         }
