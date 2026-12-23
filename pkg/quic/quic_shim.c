@@ -492,6 +492,15 @@ void *blood_quic_tls_client_new(
         SSL_CTX_set_verify(ctx->ssl_ctx, SSL_VERIFY_NONE, NULL);
     }
 
+    ctx->alpn_wire = (uint8_t *)malloc(alpn_len);
+    if (!ctx->alpn_wire) {
+        bq_set_err(err_buf, err_cap, err_len, "out of memory");
+        SSL_CTX_free(ctx->ssl_ctx);
+        free(ctx);
+        return NULL;
+    }
+    memcpy(ctx->alpn_wire, alpn_wire, alpn_len);
+    ctx->alpn_wire_len = alpn_len;
     return ctx;
 }
 
@@ -685,6 +694,8 @@ typedef struct {
     uint32_t is_server;
     uint32_t handshake_completed;
     uint32_t closed_event_emitted;
+    uint32_t rng_failed;
+    uint32_t alpn_failed;
     uint64_t max_tx_udp_payload_size;
     uint64_t max_stream_tx_buf;
     uint64_t next_dgram_id;
@@ -1019,12 +1030,42 @@ static ngtcp2_conn *bq_get_conn_cb(ngtcp2_crypto_conn_ref *conn_ref) {
     return c->conn;
 }
 
+static int bq_client_alpn_matches(const bq_conn *c) {
+    if (!c->tls_ctx || !c->tls_ctx->alpn_wire) return 0;
+    const unsigned char *selected = NULL;
+    unsigned int selected_len = 0;
+    SSL_get0_alpn_selected(c->ssl, &selected, &selected_len);
+    if (!selected || selected_len == 0) return 0;
+
+    const uint8_t *wire = c->tls_ctx->alpn_wire;
+    size_t wire_len = c->tls_ctx->alpn_wire_len;
+    size_t off = 0;
+    while (off < wire_len) {
+        size_t proto_len = wire[off++];
+        if (proto_len > wire_len - off) return 0;
+        if (proto_len == (size_t)selected_len && memcmp(wire + off, selected, proto_len) == 0) {
+            return 1;
+        }
+        off += proto_len;
+    }
+    return 0;
+}
+
+static int32_t bq_transport_error(const bq_conn *c) {
+    if (c->rng_failed) return BQ_ERR_INTERNAL;
+    if (c->alpn_failed) return BQ_ERR_TLS;
+    return BQ_OK;
+}
+
 static void bq_rand_cb(uint8_t *dest, size_t destlen, const ngtcp2_rand_ctx *rand_ctx) {
-    (void)rand_ctx;
     if (destlen == 0) return;
     if (RAND_bytes(dest, (int)destlen) != 1) {
-        /* The callback cannot report errors: never continue with predictable randomness. */
-        abort();
+        /* ngtcp2 uses this callback for non-cryptographic random values. */
+        memset(dest, 0, destlen);
+        if (rand_ctx && rand_ctx->native_handle) {
+            bq_conn *c = (bq_conn *)rand_ctx->native_handle;
+            c->rng_failed = 1;
+        }
     }
 }
 
@@ -1059,6 +1100,10 @@ static int bq_remove_cid_cb(ngtcp2_conn *conn, const ngtcp2_cid *cid, void *user
 static int bq_handshake_completed_cb(ngtcp2_conn *conn, void *user_data) {
     (void)conn;
     bq_conn *c = (bq_conn *)user_data;
+    if (!c->is_server && !bq_client_alpn_matches(c)) {
+        c->alpn_failed = 1;
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
     if (!c->handshake_completed) {
         c->handshake_completed = 1;
         bq_push_event(c, BQ_EV_HANDSHAKE_COMPLETED, -1, 0, 0);
@@ -1633,6 +1678,7 @@ void *blood_quic_conn_client_new(
         blood_quic_conn_free(c);
         return NULL;
     }
+    settings.rand_ctx.native_handle = c;
 
     ngtcp2_path path;
     path.local.addr = (struct sockaddr *)&c->local_ss;
@@ -1655,6 +1701,11 @@ void *blood_quic_conn_client_new(
     );
     if (rv != 0) {
         bq_set_err(err_buf, err_cap, err_len, ngtcp2_strerror(rv));
+        blood_quic_conn_free(c);
+        return NULL;
+    }
+    if (c->rng_failed) {
+        bq_set_err(err_buf, err_cap, err_len, "RAND_bytes failed");
         blood_quic_conn_free(c);
         return NULL;
     }
@@ -1693,6 +1744,14 @@ void *blood_quic_conn_server_new(
     }
     if (hd.version != NGTCP2_PROTO_VER_V1) {
         bq_set_err(err_buf, err_cap, err_len, "unsupported QUIC version");
+        return NULL;
+    }
+    if (hd.type != NGTCP2_PKT_INITIAL) {
+        bq_set_err(err_buf, err_cap, err_len, "new server connection requires a client Initial packet");
+        return NULL;
+    }
+    if (hd.dcid.datalen < 8u) {
+        bq_set_err(err_buf, err_cap, err_len, "client Initial DCID must be at least 8 bytes");
         return NULL;
     }
 
@@ -1740,6 +1799,7 @@ void *blood_quic_conn_server_new(
         blood_quic_conn_free(c);
         return NULL;
     }
+    settings.rand_ctx.native_handle = c;
     params.original_dcid = hd.dcid;
     params.original_dcid_present = 1;
 
@@ -1767,6 +1827,11 @@ void *blood_quic_conn_server_new(
         blood_quic_conn_free(c);
         return NULL;
     }
+    if (c->rng_failed) {
+        bq_set_err(err_buf, err_cap, err_len, "RAND_bytes failed");
+        blood_quic_conn_free(c);
+        return NULL;
+    }
     ngtcp2_conn_set_tls_native_handle(c->conn, c->ossl_ctx);
     if (cfg->keep_alive_ns > 0) {
         ngtcp2_conn_set_keep_alive_timeout(c->conn, cfg->keep_alive_ns);
@@ -1776,6 +1841,11 @@ void *blood_quic_conn_server_new(
     ngtcp2_pkt_info pi;
     memset(&pi, 0, sizeof(pi));
     int read_rv = ngtcp2_conn_read_pkt(c->conn, &path, &pi, initial_pkt, initial_len, now_ns);
+    if (bq_transport_error(c) != BQ_OK) {
+        bq_set_err(err_buf, err_cap, err_len, c->rng_failed ? "RAND_bytes failed" : "client ALPN verification failed");
+        blood_quic_conn_free(c);
+        return NULL;
+    }
     if (read_rv != 0) {
         bq_set_err(err_buf, err_cap, err_len, ngtcp2_strerror(read_rv));
         blood_quic_conn_free(c);
@@ -1808,6 +1878,7 @@ int32_t blood_quic_conn_read_pkt(
     if (!c || !c->conn || !pkt || pkt_len == 0 || !local || !remote) {
         return BQ_ERR_INVALID_ARG;
     }
+    if (bq_transport_error(c) != BQ_OK) return bq_transport_error(c);
 
     struct sockaddr_storage lss, rss;
     socklen_t llen = 0, rlen = 0;
@@ -1831,6 +1902,7 @@ int32_t blood_quic_conn_read_pkt(
     ngtcp2_conn_get_conn_info2(c->conn, &ci_before);
 
     int rv = ngtcp2_conn_read_pkt(c->conn, &path, &pi, pkt, pkt_len, now_ns);
+    if (bq_transport_error(c) != BQ_OK) return bq_transport_error(c);
     if (rv == NGTCP2_ERR_DISCARD_PKT) {
         return BQ_ERR_DISCARD;
     }
@@ -2081,7 +2153,13 @@ int32_t blood_quic_conn_write_pkt(
 ) {
     bq_conn *c = (bq_conn *)ptr;
     if (!c || !c->conn || !out || !written_out) return BQ_ERR_INVALID_ARG;
+    *written_out = 0;
+    if (bq_transport_error(c) != BQ_OK) return bq_transport_error(c);
     int32_t rv = bq_write_one_pkt(c, out, out_cap, now_ns, written_out, NULL);
+    if (bq_transport_error(c) != BQ_OK) {
+        *written_out = 0;
+        return bq_transport_error(c);
+    }
     if (rv == BQ_OK && *written_out > 0) {
         ngtcp2_conn_update_pkt_tx_time(c->conn, now_ns);
     }
@@ -2107,6 +2185,7 @@ int32_t blood_quic_conn_write_batch(
     }
     *pkts_out = 0;
     *bytes_out = 0;
+    if (bq_transport_error(c) != BQ_OK) return bq_transport_error(c);
     if (max_pkts == 0) return BQ_OK;
 
     size_t used = 0;
@@ -2126,6 +2205,7 @@ int32_t blood_quic_conn_write_batch(
             &w,
             want_remote ? &pkt_remote : NULL
         );
+        if (bq_transport_error(c) != BQ_OK) rv = bq_transport_error(c);
         if (rv != BQ_OK) {
             if (count > 0) {
                 ngtcp2_conn_update_pkt_tx_time(c->conn, now_ns);
@@ -2159,7 +2239,9 @@ uint64_t blood_quic_conn_expiry(void *ptr) {
 int32_t blood_quic_conn_handle_expiry(void *ptr, uint64_t now_ns) {
     bq_conn *c = (bq_conn *)ptr;
     if (!c || !c->conn) return BQ_ERR_INVALID_ARG;
+    if (bq_transport_error(c) != BQ_OK) return bq_transport_error(c);
     int rv = ngtcp2_conn_handle_expiry(c->conn, now_ns);
+    if (bq_transport_error(c) != BQ_OK) return bq_transport_error(c);
     if (rv == NGTCP2_ERR_IDLE_CLOSE || rv == NGTCP2_ERR_HANDSHAKE_TIMEOUT) {
         if (!c->closed_event_emitted) {
             c->closed_event_emitted = 1;
@@ -2184,6 +2266,7 @@ int32_t blood_quic_conn_close(
         return BQ_ERR_INVALID_ARG;
     }
     *written_out = 0;
+    if (bq_transport_error(c) != BQ_OK) return bq_transport_error(c);
     if (ngtcp2_conn_in_draining_period2(c->conn)) {
         return BQ_OK;
     }
@@ -2205,6 +2288,10 @@ int32_t blood_quic_conn_close(
         &ccerr,
         now_ns
     );
+    if (bq_transport_error(c) != BQ_OK) {
+        *written_out = 0;
+        return bq_transport_error(c);
+    }
     if (nwrite < 0) {
         return bq_map_ngtcp2_err((int)nwrite);
     }
@@ -2915,6 +3002,7 @@ int32_t blood_quic_conn_recv_udp_batch(
     bq_conn *c = (bq_conn *)ptr;
     if (fd < 0 || !c || !c->conn || !local || !read_out) return BQ_ERR_INVALID_ARG;
     *read_out = 0;
+    if (bq_transport_error(c) != BQ_OK) return bq_transport_error(c);
     if (max_pkts == 0) return BQ_OK;
     if (max_pkts > BQ_UDP_BATCH_MAX) max_pkts = BQ_UDP_BATCH_MAX;
 
@@ -2957,6 +3045,7 @@ int32_t blood_quic_conn_recv_udp_batch(
         path.remote.addrlen = rlen;
         path.user_data = NULL;
         int rv = ngtcp2_conn_read_pkt(c->conn, &path, &pi, c->rx_slab + i * 2048u, lens[i], now_ns);
+        if (bq_transport_error(c) != BQ_OK) return bq_transport_error(c);
         if (rv == 0) {
             (*read_out)++;
         } else if (rv == NGTCP2_ERR_DISCARD_PKT) {
