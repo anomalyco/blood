@@ -97,15 +97,33 @@ static bool linux_is_resize_synthetic(uint64_t host, const LinuxShell *s) {
     return val;
 }
 
-// Caller holds s->mu.
-static void linux_patch_synthetic_resize_locked(uint64_t host, LinuxShell *s) {
-    if (!s || !linux_is_resize_synthetic(host, s)) return;
-    for (uint32_t idx = s->head; idx != s->tail; idx = (idx + 1u) % INBOX_CAP) {
-        if (s->inbox[idx].kind == EV_RESIZE && s->inbox[idx].mods == 0u) {
-            s->inbox[idx].a = (int32_t)(s->w_pt * 16u);
-            s->inbox[idx].b = (int32_t)(s->h_pt * 16u);
-            break;
-        }
+static bool ring_has_resize(const HostEvent *ring, uint32_t head, uint32_t tail) {
+    for (uint32_t i = head; i != tail; i = (i + 1u) % INBOX_CAP) {
+        if (ring[i].kind == EV_RESIZE) return true;
+    }
+    return false;
+}
+
+static void stamp_ring_resizes(HostEvent *ring, uint32_t head, uint32_t tail, int32_t a, int32_t b) {
+    for (uint32_t i = head; i != tail; i = (i + 1u) % INBOX_CAP) {
+        if (ring[i].kind != EV_RESIZE) continue;
+        ring[i].a = a;
+        ring[i].b = b;
+    }
+}
+
+// Gives every queued resize the newest size, so the last one delivered carries it whichever
+// queue goes first.
+static void stamp_resizes_locked(LinuxShell *s, int32_t a, int32_t b) {
+    stamp_ring_resizes(s->inbox, s->head, s->tail, a, b);
+    stamp_ring_resizes(s->posts.ring, s->posts.head, s->posts.tail, a, b);
+}
+
+// With resizes in one queue alone, each keeps its own size.
+static void order_resize_locked(LinuxShell *s, HostEvent ev) {
+    if (ring_has_resize(s->inbox, s->head, s->tail)
+        && ring_has_resize(s->posts.ring, s->posts.head, s->posts.tail)) {
+        stamp_resizes_locked(s, ev.a, ev.b);
     }
 }
 
@@ -189,11 +207,16 @@ static bool push_ring_locked(HostEvent *ring, uint32_t head, uint32_t *tail, Hos
 }
 
 static bool push_core_locked(LinuxShell *s, HostEvent ev) {
-    if (!push_ring_locked(s->inbox, s->head, &s->tail, ev)) return false;
+    bool queued = push_ring_locked(s->inbox, s->head, &s->tail, ev);
 #if UI_LINUX_HAS_SHELL
-    if (ev.kind == EV_RESIZE && ev.mods == 0u) linux_clear_resize_synthetic(s);
+    if (ev.kind == EV_RESIZE) {
+        // The window has this size even when the event finds no room, so none queued may keep an older one.
+        if (!queued) stamp_resizes_locked(s, ev.a, ev.b);
+        else order_resize_locked(s, ev);
+        if (ev.mods == 0u) linux_clear_resize_synthetic(s);
+    }
 #endif
-    return true;
+    return queued;
 }
 
 static bool push_locked(LinuxShell *s, HostEvent ev) {
@@ -221,15 +244,14 @@ static bool repaint_live_locked(const LinuxShell *s) {
         && s->w_pt > 0u && s->h_pt > 0u;
 }
 
-static bool repaint_ready_locked(const LinuxShell *s) {
-    return repaint_live_locked(s) && ui_shell_core_is_visible(&s->core);
+// Caller holds s->mu. A queued resize that stands in for a repaint follows the window's size too.
+static void linux_patch_synthetic_resize_locked(uint64_t host, LinuxShell *s) {
+    if (!s || !(repaint_live_locked(s) || linux_is_resize_synthetic(host, s))) return;
+    stamp_resizes_locked(s, (int32_t)(s->w_pt * 16u), (int32_t)(s->h_pt * 16u));
 }
 
-static bool ring_has_resize(const HostEvent *ring, uint32_t head, uint32_t tail) {
-    for (uint32_t i = head; i != tail; i = (i + 1u) % INBOX_CAP) {
-        if (ring[i].kind == EV_RESIZE) return true;
-    }
-    return false;
+static bool repaint_ready_locked(const LinuxShell *s) {
+    return repaint_live_locked(s) && ui_shell_core_is_visible(&s->core);
 }
 
 static bool resize_queued_locked(const LinuxShell *s) {
@@ -256,7 +278,8 @@ static bool post_locked(LinuxShell *s, HostEvent ev) {
     if ((ev.kind == EV_QUIT && p->quit_pending) || !push_ring_locked(p->ring, p->head, &p->tail, ev)) {
         if (ev.kind != EV_QUIT) return false;
         ui_inbox_latch_quit(&p->quit_pending, &p->quit_pending_mods, &p->quit_pending_ns, ev.mods, ev.t_ns);
-    } else if (ev.kind == EV_RESIZE && ev.mods == 0u) {
+    } else if (ev.kind == EV_RESIZE) {
+        order_resize_locked(s, ev);
         linux_clear_resize_synthetic(s);
     }
     sync_post_lead_locked(s);
@@ -460,6 +483,7 @@ UI_LINUX_INTERNAL void ui_linux_request_repaint(LinuxShell *s) {
     if (!atomic_load_explicit(&s->dead, memory_order_acquire) && ui_shell_core_is_visible(&s->core)) {
         wake = !s->repaint_pending && s->w_pt > 0u && s->h_pt > 0u;
         s->repaint_pending = true;
+        if (repaint_live_locked(s)) stamp_resizes_locked(s, (int32_t)(s->w_pt * 16u), (int32_t)(s->h_pt * 16u));
     }
     pthread_mutex_unlock(&s->mu);
     if (wake) signal_wake(s);
@@ -1049,22 +1073,18 @@ static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
         }
         if (popped.kind == EV_RESIZE) {
             if (popped.mods == 0u) linux_clear_resize_synthetic(s);
-            if (repaint_live_locked(s)) {
-                popped.a = (int32_t)(s->w_pt * 16u);
-                popped.b = (int32_t)(s->h_pt * 16u);
-                s->repaint_pending = resize_queued_locked(s);
-            }
+            if (repaint_live_locked(s)) s->repaint_pending = resize_queued_locked(s);
         }
         ev_buf[written++] = popped;
     }
     written = ui_inbox_finish_drain_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, s->head, s->tail, ev_buf, written, ev_cap);
     if (s->quit_pending) (void)flush_quit_locked(s);
-    if (s->repaint_pending) {
+    if (s->repaint_pending && !(repaint_live_locked(s) && resize_queued_locked(s))) {
         written = linux_finish_drain_repaint(
             &s->repaint_pending,
             atomic_load_explicit(&s->dead, memory_order_acquire),
             ui_shell_core_is_visible(&s->core),
-            s->w_pt, s->h_pt, s->head == s->tail && !resize_queued_locked(s),
+            s->w_pt, s->h_pt, s->head == s->tail,
             ev_buf, written, ev_cap, mono_ns()
         );
     }
