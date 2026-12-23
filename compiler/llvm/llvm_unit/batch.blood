@@ -106,7 +106,7 @@ pub fn emit_fn_unit_in_batch(mut batch: UnitShardBatch, self_sym: UnitFnSyms, mo
         put_batch_fail_exit(mut batch.e.memo.syms, batch.callees[r])
         if batch.callees[r].clean_buf_params != 0 { callee_clean.insert(batch.callees[r].def, batch.callees[r].clean_buf_params) }
         if batch.callees[r].with_capacity_empty { callee_with_cap.push(batch.callees[r].def) }
-        if batch.input.optimized && batch.callees[r].switch_arm_inline && !batch.callees[r].cold { callee_switch_inline.push(batch.callees[r].def) }
+        if batch.input.optimized && batch.callees[r].switch_arm_inline && !batch.callees[r].cold && !fn_sym_is_crypto_or_tls(unit_sym_text(batch.callees[r].syms.fn_sym)) { callee_switch_inline.push(batch.callees[r].def) }
     }
     let fn_at = fn_row(batch.e.memo.abi.functions, self_def) ?? fail BodyGap { reason: "a shard batch lost its stub of def ${self_def.to_u64()}" }
     // The unit's own row, escape answers and effect are its own unit's, never its callee record's.
@@ -314,35 +314,78 @@ pub const SWITCH_ARM_INLINE_MAX_WEIGHT: u64 = LEAF_TIER2_MAX_WOPS
 /// `alwaysinline` inside arms of a large `Switch`.
 pub const SWITCH_ARM_INLINE_HINT_MAX_WEIGHT: u64 = 128u64
 
-/// Whether `f` is a small, non-looping, non-recursive helper eligible for call-site `alwaysinline`
+/// Whether `fn_sym` belongs to `std.crypto` or `pkg/tls` (`@blood$std.crypto.*`,
+/// `@blood$tls_tls.*`, `@blood$tls.*`, or private helpers under those namespaces), where
+/// constant-time helpers (such as `std.crypto.ct_carry_u64`) must never receive heuristic
+/// large-switch call-site `alwaysinline`.
+pub fn fn_sym_is_crypto_or_tls(fn_sym: str) -> bool {
+    fn_sym.starts_with("@blood$$std.crypto.")
+        || fn_sym.contains(".std.crypto.")
+        || fn_sym.starts_with("@blood$$tls_tls.")
+        || fn_sym.contains(".tls_tls.")
+        || fn_sym.starts_with("@blood$$tls.")
+        || fn_sym.contains(".tls.")
+}
+
+/// Whether `f` is a small, non-looping, call-free leaf helper eligible for call-site `alwaysinline`
 /// inside arms of a large `Switch` (issue #1308). Excludes `@cold`, `@inline(never)`,
 /// `@inline(always)` (already forced on its definition), `@target_feature`, `signal_safe`,
-/// budgeted functions, loops, self-recursion, and functions containing a large switch.
+/// budgeted functions, loops, any outbound call (`calls_out` — preventing both direct and mutual
+/// recursion cycles as well as transitive `alwaysinline` chains), constant-time / crypto barrier
+/// ops (`BlackBox`, `VolatileZero`, `CarryArith`, `Crypto*`), and functions containing a large
+/// switch.
 pub fn body_switch_arm_inline(f: BirFunction) -> bool {
     if f.cold || f.inline_never || f.always_inline || f.target_features != 0u16 || f.signal_safe || f.budget is Option.Some {
         return false
     }
     let cap: u64 = if f.inline_hint { SWITCH_ARM_INLINE_HINT_MAX_WEIGHT } else { SWITCH_ARM_INLINE_MAX_WEIGHT }
     if leaf_weight(f) > cap { return false }
-    if leaf_has_loop(f) { return false }
+    if calls_out(f) || leaf_has_loop(f) { return false }
     for bi in 0..f.blocks.len() {
         let blk = f.blocks[bi]
         if blk.term is BirTerminator.Switch { cases, .. } && cases.len() >= SWITCH_COLD_ARMS_MIN {
             return false
         }
         for ii in 0..blk.insts.len() {
-            if blk.insts[ii].op is BirOp.Call { callee, .. } && callee == f.def {
-                return false
+            match blk.insts[ii].op {
+                BirOp.BlackBox { .. }
+                | BirOp.VolatileZero { .. }
+                | BirOp.CarryArith { .. }
+                | BirOp.CryptoSha256Blocks { .. }
+                | BirOp.CryptoAesCtrXor { .. }
+                | BirOp.CryptoGhashBlocks { .. }
+                | BirOp.CryptoSha512Blocks { .. }
+                | BirOp.CryptoSha1Blocks { .. } => return false
+                _ => ()
             }
         }
     }
     true
 }
 
+/// Whether `blk` constructs and returns a non-`Ok` (`variant_idx != 0`) error variant of `f`'s
+/// result enum `fail_def` (`fail <err>` path inside a fallible function).
+priv fn block_returns_fail_variant(blk: BirBlock, fail_def: u32, ret_reg: u32) -> bool {
+    let cur = ret_reg
+    let n = blk.insts.len()
+    for i in 0..n {
+        match blk.insts[n - 1u64 - i].op {
+            BirOp.Copy { dst, src } if dst == cur => cur = src
+            BirOp.MakeEnum { dst, enum_hash, variant_idx, .. } if dst == cur => {
+                return enum_hash == fail_def && variant_idx != 0u32
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
 /// Returns the set of BIR block IDs belonging exclusively to arms of a large `Switch`
 /// (`cases.len() >= SWITCH_COLD_ARMS_MIN`) inside `f`, excluding post-switch join blocks, default
-/// arms, trap blocks, and cold weighted error/trap branches (`1:10000`). Returns an empty set in
-/// a single linear scan without allocating when `f` has no large `Switch`.
+/// arms, trap/interrupt blocks, blocks that can only reach a trap/interrupt or `fail` error
+/// return, unweighted C errno failure edges (`errno_guard`), and cold weighted error/trap branches
+/// (`1:10000`). Returns an empty set in a single linear scan without allocating when `f` has no
+/// large `Switch`.
 pub fn large_switch_arm_blocks(f: BirFunction) -> Set<u32> {
     let nb = f.blocks.len()
     let has_large = for bi in 0..nb {
@@ -355,25 +398,68 @@ pub fn large_switch_arm_blocks(f: BirFunction) -> Set<u32> {
     let blk_idx = Map.with_capacity<u32, u64>(nb)
     for bi in 0..nb { blk_idx.insert(f.blocks[bi].id, bi) }
 
-    // Record distinct predecessor block IDs per block.
+    // Record distinct predecessor block IDs (and predecessor indices) per block.
     let preds: Vec<Vec<u32>> = [Vec.new<u32>() for _ in 0..nb]
+    let pred_idxs: Vec<Vec<u64>> = [Vec.new<u64>() for _ in 0..nb]
     for bi in 0..nb {
         let src = f.blocks[bi].id
         match f.blocks[bi].term {
             BirTerminator.Jump { target } => {
-                if blk_idx.lookup(target) is Option.Some(ti) && !preds[ti].contains(src) { preds[ti].push(src) }
+                if blk_idx.lookup(target) is Option.Some(ti) && !preds[ti].contains(src) {
+                    preds[ti].push(src); pred_idxs[ti].push(bi)
+                }
             }
             BirTerminator.Branch { then_bb, else_bb, .. } => {
-                if blk_idx.lookup(then_bb) is Option.Some(ti) && !preds[ti].contains(src) { preds[ti].push(src) }
-                if blk_idx.lookup(else_bb) is Option.Some(ei) && !preds[ei].contains(src) { preds[ei].push(src) }
+                if blk_idx.lookup(then_bb) is Option.Some(ti) && !preds[ti].contains(src) {
+                    preds[ti].push(src); pred_idxs[ti].push(bi)
+                }
+                if blk_idx.lookup(else_bb) is Option.Some(ei) && !preds[ei].contains(src) {
+                    preds[ei].push(src); pred_idxs[ei].push(bi)
+                }
             }
             BirTerminator.Switch { cases, default_bb, .. } => {
                 for c in cases {
-                    if blk_idx.lookup(c.block) is Option.Some(ci) && !preds[ci].contains(src) { preds[ci].push(src) }
+                    if blk_idx.lookup(c.block) is Option.Some(ci) && !preds[ci].contains(src) {
+                        preds[ci].push(src); pred_idxs[ci].push(bi)
+                    }
                 }
-                if blk_idx.lookup(default_bb) is Option.Some(di) && !preds[di].contains(src) { preds[di].push(src) }
+                if blk_idx.lookup(default_bb) is Option.Some(di) && !preds[di].contains(src) {
+                    preds[di].push(src); pred_idxs[di].push(bi)
+                }
             }
             _ => ()
+        }
+    }
+
+    // Reverse reachability from non-error `Return` blocks: any block that can only reach `Trap`,
+    // `Interrupt`, or a `fail` error-variant `Return` is excluded as a cold error/failure path.
+    let fail_def: Option<u32> = match f.fails {
+        Option.Some(fen) => Option.Some(fen.def)
+        Option.None => Option.None
+    }
+    let reaches_ok: Vec<bool> = Vec.filled(nb, false)
+    let ok_work: Vec<u64> = Vec.new()
+    for bi in 0..nb {
+        if f.blocks[bi].term is BirTerminator.Return { value, .. } {
+            let is_err_ret = match fail_def {
+                Option.Some(fd) => block_returns_fail_variant(f.blocks[bi], fd, value)
+                Option.None => false
+            }
+            if !is_err_ret {
+                reaches_ok[bi] = true
+                ok_work.push(bi)
+            }
+        }
+    }
+    let oi: u64 = 0u64
+    while oi < ok_work.len() {
+        let cur = ok_work[oi]
+        oi += 1u64
+        for pi in pred_idxs[cur] {
+            if !reaches_ok[pi] {
+                reaches_ok[pi] = true
+                ok_work.push(pi)
+            }
         }
     }
 
@@ -394,7 +480,7 @@ pub fn large_switch_arm_blocks(f: BirFunction) -> Set<u32> {
             if tid == default_bb || arms.contains(tid) { continue }
             if (hits.lookup(tid) ?? 0u64) >= max_shared { continue }
             let Option.Some(ti) = blk_idx.lookup(tid) else { continue }
-            if f.blocks[ti].term is BirTerminator.Trap { continue }
+            if !reaches_ok[ti] { continue }
             if preds[ti].len() == 1u64 && preds[ti][0] == sw_id {
                 let _ = arms.insert(tid)
                 work.push(ti)
@@ -403,7 +489,9 @@ pub fn large_switch_arm_blocks(f: BirFunction) -> Set<u32> {
     }
 
     // Propagate into non-cold arm-local sub-blocks whose predecessors all lie inside `arms`
-    // (capped at <= 2 predecessors so post-switch merge blocks are never included).
+    // (capped at <= 2 predecessors so post-switch merge blocks are never included), skipping
+    // weighted cold edges (1:10000), unweighted C errno failure edges (`errno_guard`), and blocks
+    // that only reach `Trap`/`Interrupt`/`fail`.
     let wi: u64 = 0u64
     while wi < work.len() {
         let u = work[wi]
@@ -411,10 +499,10 @@ pub fn large_switch_arm_blocks(f: BirFunction) -> Set<u32> {
         let cands: Vec<u32> = Vec.new()
         match f.blocks[u].term {
             BirTerminator.Jump { target } => cands.push(target)
-            BirTerminator.Branch { then_bb, else_bb, weights } => {
+            BirTerminator.Branch { cond, then_bb, else_bb, weights } => {
                 let (then_cold, else_cold): (bool, bool) = match weights {
                     Option.Some(w) => (w.then_ppm.to_u64() * 10u64 < w.else_ppm.to_u64(), w.else_ppm.to_u64() * 10u64 < w.then_ppm.to_u64())
-                    Option.None => (false, false)
+                    Option.None => (errno_guard(f.blocks[u].insts, cond), false)
                 }
                 if !then_cold { cands.push(then_bb) }
                 if !else_cold { cands.push(else_bb) }
@@ -424,7 +512,7 @@ pub fn large_switch_arm_blocks(f: BirFunction) -> Set<u32> {
         for tid in cands {
             if arms.contains(tid) { continue }
             let Option.Some(ti) = blk_idx.lookup(tid) else { continue }
-            if f.blocks[ti].term is BirTerminator.Trap { continue }
+            if !reaches_ok[ti] { continue }
             if preds[ti].len() == 0u64 || preds[ti].len() > 2u64 { continue }
             let all_in_arms = for pid in preds[ti] {
                 if !arms.contains(pid) { break false }

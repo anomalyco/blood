@@ -652,3 +652,160 @@ test "issue 1308: body_switch_arm_inline, large_switch_arm_blocks, and call-site
     let ir_dev = emit_fn_unit(UnitInput { optimized: false, ..inp_opt })?
     assert !ir_dev.contains("alwaysinline")
 }
+
+/// Issue #1308 R2 P1 #1 regression: mutual recursion (`ping` <-> `pong`), constant-time barrier
+/// ops (`BlackBox`, `VolatileZero`, `CarryArith`), and `std.crypto`/`pkg/tls` symbols (including
+/// pure-bitwise `@inline` `std.crypto.ct_carry_u64`) never receive large-switch `alwaysinline`.
+test "issue 1308: mutual recursion, BlackBox/VolatileZero/CarryArith, and std.crypto/tls symbols stay unannotated" {
+    // 1. Mutual recursion: ping calls pong (def 2), pong calls ping (def 1) -> calls_out rejects both.
+    let ping = sw1308_noop_fn(1u32, 1u64)
+    ping.blocks[0].insts[0] = quiet_inst(BirOp.Call { dst: 0u32, callee: 2u32, args: [] })
+    let pong = sw1308_noop_fn(2u32, 1u64)
+    pong.blocks[0].insts[0] = quiet_inst(BirOp.Call { dst: 0u32, callee: 1u32, args: [] })
+    assert !body_switch_arm_inline(ping)
+    assert !body_switch_arm_inline(pong)
+
+    // 2. Constant-time / crypto barrier ops are rejected even on tiny single-block helpers.
+    let bb_f = sw1308_noop_fn(1u32, 2u64)
+    bb_f.blocks[0].insts[1] = quiet_inst(BirOp.BlackBox { dst: 1u32, ty: 0u32, src: 0u32 })
+    assert !body_switch_arm_inline(bb_f)
+    let vz_f = sw1308_noop_fn(1u32, 2u64)
+    vz_f.blocks[0].insts[1] = quiet_inst(BirOp.VolatileZero { place: BirPlace { root: 0u32, projections: [] } })
+    assert !body_switch_arm_inline(vz_f)
+    let ca_f = sw1308_noop_fn(1u32, 2u64)
+    ca_f.blocks[0].insts[1] = quiet_inst(BirOp.CarryArith { dst: 1u32, scalar: BirScalar.U64, op: BirCarryOp.Add, lhs: 0u32, rhs: 0u32, carry: 0u32 })
+    assert !body_switch_arm_inline(ca_f)
+
+    // 3. Namespace guard excludes std.crypto (e.g. ct_carry_u64) and pkg/tls symbols.
+    let ct_sym_text = "@blood$$std.crypto.ct_carry_u64$$0123456789abcdef0123456789abcdef"
+    assert fn_sym_is_crypto_or_tls(ct_sym_text)
+    assert fn_sym_is_crypto_or_tls("@blood$$priv.ct.std.crypto.ct_eq16$$0123456789abcdef0123456789abcdef")
+    assert fn_sym_is_crypto_or_tls("@blood$$tls_tls.rsa_below$$0123456789abcdef0123456789abcdef")
+    assert !fn_sym_is_crypto_or_tls("@blood$$repro1308_inline.read$$0123456789abcdef0123456789abcdef")
+
+    // 4. End-to-end emit_fn_unit: a std.crypto.ct_carry_u64 callee inside a 60-arm switch stays
+    //    unannotated even if `switch_arm_inline` were set, while a normal leaf gets `alwaysinline`.
+    let m = empty_module()
+    m.refs = [tcallee(0x1308_10), tcallee(0x1308_11), tcallee(0x1308_12), tcallee(0x1308_13)]
+    m.types = [
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },
+        BirTypeNode.Scalar { scalar: BirScalar.U8 },
+        BirTypeNode.Bool,
+    ]
+    m.functions.push(BirFunctionEntry { def: 0u32, function: sw1308_switch_caller(60u64) })
+    m.functions.push(BirFunctionEntry { def: 1u32, function: sw1308_noop_fn(1u32, 4u64) })
+    m.functions.push(BirFunctionEntry { def: 2u32, function: sw1308_noop_fn(2u32, 4u64) })
+    m.functions.push(BirFunctionEntry { def: 3u32, function: sw1308_noop_fn(3u32, 4u64) })
+    let wire = BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+    let inp = ir_probe_unit(wire, [])?
+    let ct_sym = unit_sym(ct_sym_text)?
+    for ci in 0..inp.callees.len() {
+        if inp.callees[ci].def == 1u32 { inp.callees[ci].switch_arm_inline = true }
+        if inp.callees[ci].def == 2u32 {
+            inp.callees[ci].syms.fn_sym = ct_sym.clone()
+            inp.callees[ci].switch_arm_inline = true
+        }
+    }
+    let ir = emit_fn_unit(inp)?
+    assert !ir.contains("$ct_sym_text() alwaysinline")
+    assert ir.contains("$ct_sym_text()\n")
+}
+
+/// Issue #1308 R2 P1 #2 regression: unweighted error/failure/errno/trap branches inside a 50+-arm
+/// switch (a `fail <err>` variant return, a C `errno_guard` branch, and a trap-only path) are
+/// excluded from `large_switch_arm_blocks` so cold failure helpers never get call-site
+/// `alwaysinline`, while the arm's hot `Ok` path still receives it.
+test "issue 1308: unweighted fail, errno, and trap-only branches inside large switch stay out of alwaysinline" {
+    let n_arms: u64 = 52u64
+    let cases: Vec<BirSwitchCase> = Vec.with_capacity(n_arms)
+    let blocks: Vec<BirBlock> = Vec.new()
+    let reg_types: Vec<u32> = [1u32, 2u32, 0u32, 3u32, 3u32, 0u32, 4u32, 2u32, 0u32, 0u32, 0u32, 0u32, 3u32]
+    // Block IDs:
+    //   0 = switch, 1..52 = arms
+    //   100 = default, 101 = join (returns Ok variant 0 of result enum def 4)
+    //   200 = unweighted fail_prep -> 201 = fail_ret (MakeEnum variant 1 + Return)
+    //   202 = hot ok_sub (reaches join 101)
+    //   203 = unweighted C errno failure block (even though it recovers to join 101!)
+    //   204 = hot C ok block (reaches join 101)
+    //   205 = unweighted trap_prep -> 206 = Trap
+    //   207 = hot non-trap block (reaches join 101)
+    let def_bb: u32 = 100u32
+    let join_bb: u32 = 101u32
+    let fail_prep_bb: u32 = 200u32
+    let fail_ret_bb: u32 = 201u32
+    let ok_sub_bb: u32 = 202u32
+    let errno_bb: u32 = 203u32
+    let c_ok_bb: u32 = 204u32
+    let trap_prep_bb: u32 = 205u32
+    let trap_bb: u32 = 206u32
+    let non_trap_bb: u32 = 207u32
+
+    for k in 0u64..n_arms {
+        cases.push(BirSwitchCase { case: k, block: (k + 1u64).to_u32() })
+    }
+    blocks.push(quiet_block(0u32, [quiet_inst(BirOp.Const { dst: 0u32, value: BirLiteral.Scalar { scalar: BirScalar.U8, bits: 0u64 } })], BirTerminator.Switch { discr: 0u32, discr_ty: BirScalar.U8, cases, default_bb: def_bb }))
+    for k in 0u64..n_arms {
+        let bid = (k + 1u64).to_u32()
+        if k == 0u64 {
+            // Unweighted `if err != 0 { fail_helper(); fail Err } else { ok_helper() }`.
+            blocks.push(quiet_block(
+                bid,
+                [quiet_inst(BirOp.Const { dst: 1u32, value: BirLiteral.Bool { value: false } })],
+                BirTerminator.Branch { cond: 1u32, then_bb: fail_prep_bb, else_bb: ok_sub_bb, weights: Option.None },
+            ))
+        } else if k == 1u64 {
+            // Unweighted C errno guard (`dst < 0` on a CCall with `errno: Some`).
+            let csig = CSignature { symbol: "read", kind: FfiKind.Plain, params: [], ret: CRet.Int { scalar: BirScalar.I32 }, errno: true, variadic_from: Option.None, callbacks: [] }
+            blocks.push(quiet_block(
+                bid,
+                [
+                    quiet_inst(BirOp.CCall { dst: 6u32, sig: csig, args: [], errno: Option.Some(0u32) }),
+                    quiet_inst(BirOp.Binary { dst: 7u32, operand_ty: 4u32, op: BirBinOp.Lt, lhs: 6u32, rhs: 6u32 }),
+                ],
+                BirTerminator.Branch { cond: 7u32, then_bb: errno_bb, else_bb: c_ok_bb, weights: Option.None },
+            ))
+        } else if k == 2u64 {
+            // Unweighted trap-only branch (`if bad { trap_helper(); trap } else { ok_helper() }`).
+            blocks.push(quiet_block(
+                bid,
+                [quiet_inst(BirOp.Const { dst: 1u32, value: BirLiteral.Bool { value: false } })],
+                BirTerminator.Branch { cond: 1u32, then_bb: trap_prep_bb, else_bb: non_trap_bb, weights: Option.None },
+            ))
+        } else {
+            blocks.push(quiet_block(bid, [quiet_inst(BirOp.Call { dst: 2u32, callee: 1u32, args: [] })], BirTerminator.Jump { target: join_bb }))
+        }
+    }
+    blocks.push(quiet_block(def_bb, [], BirTerminator.Jump { target: join_bb }))
+    blocks.push(quiet_block(
+        join_bb,
+        [quiet_inst(BirOp.MakeEnum { dst: 3u32, enum_hash: 4u32, variant_idx: 0u32, fields: [] })],
+        BirTerminator.Return { value: 3u32, origin: Option<u32>.None },
+    ))
+    blocks.push(quiet_block(fail_prep_bb, [quiet_inst(BirOp.Call { dst: 5u32, callee: 2u32, args: [] })], BirTerminator.Jump { target: fail_ret_bb }))
+    blocks.push(quiet_block(
+        fail_ret_bb,
+        [quiet_inst(BirOp.MakeEnum { dst: 4u32, enum_hash: 4u32, variant_idx: 1u32, fields: [] })],
+        BirTerminator.Return { value: 4u32, origin: Option<u32>.None },
+    ))
+    blocks.push(quiet_block(ok_sub_bb, [quiet_inst(BirOp.Call { dst: 8u32, callee: 1u32, args: [] })], BirTerminator.Jump { target: join_bb }))
+    blocks.push(quiet_block(errno_bb, [quiet_inst(BirOp.Call { dst: 9u32, callee: 2u32, args: [] })], BirTerminator.Jump { target: join_bb }))
+    blocks.push(quiet_block(c_ok_bb, [quiet_inst(BirOp.Call { dst: 10u32, callee: 1u32, args: [] })], BirTerminator.Jump { target: join_bb }))
+    blocks.push(quiet_block(trap_prep_bb, [quiet_inst(BirOp.Call { dst: 11u32, callee: 2u32, args: [] })], BirTerminator.Jump { target: trap_bb }))
+    blocks.push(quiet_block(trap_bb, [], BirTerminator.Trap { kind: BirTrapKind.AssertionFailed, origin: Option<u32>.None }))
+    blocks.push(quiet_block(non_trap_bb, [quiet_inst(BirOp.Call { dst: 12u32, callee: 1u32, args: [] })], BirTerminator.Jump { target: join_bb }))
+
+    let res_enum = BirEnumDef { def: 4u32, variants: [BirVariantDef { name: "Ok", fields: [], field_ranges: [] }, BirVariantDef { name: "Err", fields: [], field_ranges: [] }], group: [] }
+    let f = BirFunction {
+        def: 0u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: 3u32, slots: [], reg_types, blocks,
+        uses_arena: false, fails: Option.Some(res_enum), wired: [], needs: [], call_caps: [],
+    }
+    let arms = large_switch_arm_blocks(f)
+    // Hot arm sub-blocks ARE included:
+    assert arms.contains(ok_sub_bb) && arms.contains(c_ok_bb) && arms.contains(non_trap_bb)
+    // Unweighted fail, C errno, and trap-only paths are ALL excluded:
+    assert !arms.contains(fail_prep_bb) && !arms.contains(fail_ret_bb)
+    assert !arms.contains(errno_bb)
+    assert !arms.contains(trap_prep_bb) && !arms.contains(trap_bb)
+    assert !arms.contains(def_bb) && !arms.contains(join_bb)
+}
