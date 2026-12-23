@@ -2,7 +2,6 @@ package blood.ui;
 
 import android.content.Context;
 import android.os.Build;
-import android.content.res.TypedArray;
 import android.graphics.Rect;
 import android.graphics.Region;
 import android.os.Bundle;
@@ -41,7 +40,7 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
     static final int TICK = 1, RESIZE = 2, MOVE = 3, DOWN = 4, UP = 5, SCROLL = 6, KEY = 7, BLUR = 12, FOCUS = 13,
             PREEDIT = 15, COMMIT = 16, A11Y_ACTION = 17, DRAG_START = 20;
     private static final int KEY_ENTER = 13, KEY_ESCAPE = 27;
-    private static final long WANTS_FRAME = 1, WANTS_KEYBOARD = 2, HANDLED = 8, GRABBED = 16,
+    private static final long WANTS_FRAME = 1, HANDLED = 8, GRABBED = 16,
             RETRY = 1L << 32, NODES = 1L << 33, TRAPPED = 1L << 34, LOST = 1L << 35, SPEECH = 1L << 36;
     private static final long LIGHT_BACKGROUND = 32, DARK_BACKGROUND = 64;
     private static final int ROLE_HEADING = 5, ROLE_TEXT_FIELD = 8, ROLE_SWITCH = 9;
@@ -56,7 +55,6 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
     }
 
     private final SurfaceView surface;
-    private Field editor;
     private final float density;
     private final int slop, minFling, maxFling;
     private final OverScroller fling;
@@ -68,7 +66,6 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
     private final HashMap<Long, Integer> virtualIds = new HashMap<>();
     private LinkedHashMap<Integer, Node> nodes = new LinkedHashMap<>();
     private long ptr;
-    private Node plainField;
     private byte[] restored;
     private boolean ready, framePosted, stopped;
     private int width, height, pointer = -1, gesture, flingY, a11yFocus = View.NO_ID, a11yHover = View.NO_ID;
@@ -85,7 +82,7 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
         fling = new OverScroller(context);
         accessibility = context.getSystemService(AccessibilityManager.class);
         surface = new SurfaceView(context);
-        // The nodes hang from the surface, beside the editor, so no view has both real and virtual children.
+        // The surface owns virtual nodes; the parent owns real editors.
         surface.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
         surface.setAccessibilityDelegate(new AccessibilityDelegate() {
             private final Tree tree = new Tree();
@@ -158,31 +155,12 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
         super.onDetachedFromWindow();
     }
 
-    /** The Android field shown over the focused Blood field; style it to match the app. */
-    public final EditText getEditor() {
-        if (editor != null) return editor;
-        editor = new Field();
-        editor.setVisibility(GONE);
-        editor.configureInput(0);
-        editor.setPadding(0, 0, 0, 0);
-        // Blood still paints the field below us, including its caret and placeholder.
-        TypedArray colors = getContext().obtainStyledAttributes(new int[]{android.R.attr.colorBackground});
-        editor.setBackgroundColor(colors.getColor(0, 0) | 0xff000000);
-        colors.recycle();
-        editor.setOnEditorActionListener((v, action, event) -> {
-            if (event != null && event.getAction() != KeyEvent.ACTION_DOWN) return true;
-            send(KEY, 0, KEY_ENTER, 0, null);
-            return true;
-        });
-        addView(editor, new LayoutParams(0, 0));
-        return editor;
-    }
-
     /** Offers Back to the app as Escape. Returns whether the app used it. */
     public final boolean onBack() { return (send(KEY, 0, KEY_ESCAPE, 0, null) & HANDLED) != 0; }
 
     /** Stops frames while the activity is not visible. */
     public final void setStopped(boolean stop) {
+        if (stop && pending != null) flushEdit();
         stopped = stop;
         if (stop) unpost(); else if (ready) resize();
     }
@@ -210,6 +188,7 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
     }
 
     @Override public void surfaceDestroyed(SurfaceHolder holder) {
+        if (pending != null) flushEdit();
         ready = false;
         unpost();
         if (ptr != 0) nSurface(ptr, null, 0, 0, 0);
@@ -224,10 +203,28 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
 
     private int fixed(float px) { return Math.round(px / density * 16); }
 
+    // Each Blood event can present a frame. Rendering every character blocks
+    // input dispatch until Android starts dropping queued keys as stale.
+    private Field pending;
+    private final Runnable deliverEdit = this::flushEdit;
+    private final Runnable quietEdit = this::flushEdit;
+
+    private void flushEdit() {
+        removeCallbacks(quietEdit);
+        removeCallbacks(deliverEdit);
+        Field f = pending;
+        pending = null;
+        Editable s = f.getText();
+        boolean composing = BaseInputConnection.getComposingSpanStart(s) >= 0;
+        send(composing ? PREEDIT : COMMIT, 0, f.getSelectionStart(), f.getSelectionEnd(), s.toString().getBytes(StandardCharsets.UTF_8));
+        if (!fling.isFinished()) postFrame();
+    }
+
     private long send(int kind, int mods, int a, int b, byte[] data) { return send(kind, mods, a, b, System.nanoTime(), data); }
 
     private long send(int kind, int mods, int a, int b, long now, byte[] data) {
         if (!ready) return 0;
+        if (pending != null) flushEdit();
         boolean calm = Settings.Global.getFloat(getContext().getContentResolver(), Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f;
         for (Field f : fields.values()) f.placed = false;
         long r = nEvent(ptr, kind, mods, a, b, now, calm, accessibility.isEnabled(), data);
@@ -245,18 +242,6 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
             return !f.placed;
         });
         if ((r & NODES) != 0) readNodes(nNodes(ptr));
-        // Plain v.field has no Editor.measure call. Reuse the same Field machinery.
-        if ((r & WANTS_KEYBOARD) != 0 && plainField != null && !fields.containsKey(plainField.id)) {
-            getEditor();
-            if (a11yFocus == plainField.virtualId) a11yFocus = View.NO_ID;
-            editor.value(plainField.value, plainField.label);
-            editor.setVisibility(VISIBLE);
-            Rect bounds = plainField.bounds;
-            place(editor, bounds.left, bounds.top, bounds.width(), bounds.height(), true);
-        } else if (editor != null && editor.active) {
-            focus(editor, false);
-            editor.setVisibility(GONE);
-        }
         if ((r & SPEECH) != 0 && accessibility.isEnabled()) {
             announceForAccessibility(new String(nSpeech(ptr), StandardCharsets.UTF_8));
         }
@@ -296,6 +281,7 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
 
     @Override public void doFrame(long now) {
         framePosted = false;
+        if (pending != null) return; // Delivering the edit resumes frame requests.
         if (fling.computeScrollOffset()) {
             int dy = fling.getCurrY() - flingY;
             flingY = fling.getCurrY();
@@ -362,6 +348,11 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
                 size, getResources().getDisplayMetrics()) / density;
     }
 
+    // Some IMEs report the same press as an action and a synthetic Enter,
+    // even after the first callback has transferred focus to another field.
+    private long lastEnter;
+    private boolean lastWasKey;
+
     // Keep the same native layout, typeface and baseline on both sides of a focus change.
     private final class Field extends EditText implements TextWatcher {
         boolean placed, active, updating, message, returnSends;
@@ -374,6 +365,21 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
             setFocusableInTouchMode(true);
             setSaveEnabled(false);
             addTextChangedListener(this);
+            setOnEditorActionListener((v, action, event) -> {
+                if (message) return false;
+                if (!active || (event != null && (event.getAction() != KeyEvent.ACTION_DOWN || event.getRepeatCount() != 0)))
+                    return true;
+                long now = android.os.SystemClock.uptimeMillis();
+                boolean key = event != null;
+                if (key != lastWasKey && now - lastEnter < ViewConfiguration.getTapTimeout()) {
+                    lastEnter = 0;
+                    return true;
+                }
+                lastEnter = now;
+                lastWasKey = key;
+                send(KEY, 0, KEY_ENTER, 0, null);
+                return true;
+            });
             setOnKeyListener((v, code, e) -> {
                 if (!message || (code != KeyEvent.KEYCODE_ENTER && code != KeyEvent.KEYCODE_NUMPAD_ENTER)
                         || (e.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) != 0) return false;
@@ -404,10 +410,19 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
 
         @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
         @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
+        @Override protected void onSelectionChanged(int start, int end) {
+            super.onSelectionChanged(start, end);
+            if (message && active && !updating && start >= 0 && end >= 0) afterTextChanged(getText());
+        }
+
         @Override public void afterTextChanged(Editable s) {
             if (updating || !active) return;
-            boolean composing = BaseInputConnection.getComposingSpanStart(s) >= 0;
-            send(composing ? PREEDIT : COMMIT, 0, 0, 0, s.toString().getBytes(StandardCharsets.UTF_8));
+            if (pending == null) postDelayed(deliverEdit, 500);
+            else removeCallbacks(quietEdit);
+            pending = this;
+            // Keep native typing immediate; let a key burst drain before
+            // remeasuring the draft and presenting another app frame.
+            postDelayed(quietEdit, 60);
         }
 
         void value(String text, String label) {
@@ -420,16 +435,11 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
             updating = false;
         }
 
-        void configureInput(int kind) {
-            message = kind == 1;
-            int type = InputType.TYPE_CLASS_TEXT;
+        void configureInput(int type) {
+            message = (type & InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0;
             int flags = EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN;
-            if (kind == 2) {
-                type |= InputType.TYPE_TEXT_VARIATION_PASSWORD | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+            if ((type & InputType.TYPE_MASK_VARIATION) == InputType.TYPE_TEXT_VARIATION_PASSWORD)
                 flags |= EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
-            } else if (kind == 3) type |= InputType.TYPE_TEXT_VARIATION_URI;
-            else type |= InputType.TYPE_TEXT_FLAG_CAP_SENTENCES | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT;
-            if (message) type |= InputType.TYPE_TEXT_FLAG_MULTI_LINE;
             setImeOptions(flags);
             if (getInputType() != type) {
                 setSingleLine(!message);
@@ -488,14 +498,24 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
         return (lines * f.getLineHeight() + f.getPaddingTop() + f.getPaddingBottom()) / density;
     }
 
-    private void placeEditor(long id, float x, float y, float w, float h, boolean focus) {
+    private void placeEditor(long id, float x, float y, float w, float h, int action, int caret) {
         Field f = fields.get(id);
         if (f == null) return;
         f.placed = true;
-        place(f, Math.round(x * density), Math.round(y * density), Math.round(w * density), Math.round(h * density), focus);
-    }
-
-    private void place(Field f, int left, int top, int width, int height, boolean focus) {
+        if (caret >= 0 && caret <= f.length()) {
+            f.updating = true;
+            f.setSelection(caret);
+            f.updating = false;
+        }
+        if (action != 0 && !f.message) {
+            int options = (f.getImeOptions() & ~EditorInfo.IME_MASK_ACTION) | action;
+            if (options != f.getImeOptions()) {
+                f.setImeOptions(options);
+                if (f.active) getContext().getSystemService(InputMethodManager.class).restartInput(f);
+            }
+        }
+        int left = Math.round(x * density), top = Math.round(y * density);
+        int width = Math.round(w * density), height = Math.round(h * density);
         LayoutParams p = (LayoutParams) f.getLayoutParams();
         if (animations > 0 && f.isLaidOut() && p.leftMargin == left && p.width == width && p.height == height) {
             // Insets arrive after layout. Animate only the editor and commit
@@ -511,7 +531,7 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
                 f.setLayoutParams(p);
             }
         }
-        focus(f, focus);
+        focus(f, action != 0);
     }
 
     private void focus(Field f, boolean focus) {
@@ -532,6 +552,7 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
     @Override protected Parcelable onSaveInstanceState() {
         Bundle b = new Bundle();
         b.putParcelable("view", super.onSaveInstanceState());
+        if (pending != null) flushEdit();
         b.putByteArray("blood", ptr != 0 ? nSnapshot(ptr) : restored);
         return b;
     }
@@ -551,8 +572,6 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
 
     private void readNodes(byte[] raw) {
         ByteBuffer b = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
-        long focusId = b.getLong(0);
-        plainField = null;
         int count = b.getInt(8), text = 16 + count * NODE_BYTES;
         LinkedHashMap<Integer, Node> next = new LinkedHashMap<>(count);
         for (int i = 0; i < count; i++) {
@@ -572,7 +591,6 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
                 n.limit = Math.round(b.getInt(at + 52) * density / 16);
             }
             if (fields.containsKey(n.id)) continue;
-            if (n.id == focusId && n.role == ROLE_TEXT_FIELD) plainField = n;
             int parent = virtualIds.getOrDefault(b.getLong(at + 8), View.NO_ID);
             n.parent = next.containsKey(parent) ? parent : View.NO_ID;
             next.put(n.virtualId, n);
@@ -606,7 +624,7 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
         boolean opaque = super.gatherTransparentRegion(region);
         // A translated editor can move outside the previous transparent-region hole
         // before the next layout. Keep the window composited while it is present.
-        if (region == null || (fields.isEmpty() && (editor == null || !editor.active) && a11yFocus == View.NO_ID)) return opaque;
+        if (region == null || (fields.isEmpty() && a11yFocus == View.NO_ID)) return opaque;
         int[] at = new int[2];
         getLocationInWindow(at);
         region.op(at[0], at[1], at[0] + getWidth(), at[1] + getHeight(), Region.Op.DIFFERENCE);
@@ -650,7 +668,7 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
             AccessibilityNodeInfo info = AccessibilityNodeInfo.obtain(surface, id);
             if (id == HOST_VIEW_ID) surface.onInitializeAccessibilityNodeInfo(info);
             for (Node child : nodes.values()) {
-                if (child.parent != id || (child == plainField && editor != null && editor.active)) continue;
+                if (child.parent != id) continue;
                 info.addChild(surface, child.virtualId);
             }
             if (id == HOST_VIEW_ID) return info;

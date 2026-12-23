@@ -130,6 +130,10 @@ sides of a focus change. Provide `ui.AndroidViewHost` for these calls. In each e
    each visible field. Omitted fields are removed. Native children draw above
    the surface; omit them when a modal covers the field.
 
+Use a measured editor for each editable slot. The View has no shared editor.
+Blood chooses Next when another writable field follows in declaration order
+and Done on the last field. Both send KEY_ENTER; the app moves focus or submits.
+
 `INPUT_MESSAGE` grows to six lines and scrolls internally. Soft Return inserts
 a newline. Hardware Ctrl/Meta+Enter sends KEY_ENTER, Shift+Enter inserts a newline,
 and plain Enter follows `return_sends` (default false). `INPUT_URL` and
@@ -143,7 +147,7 @@ The stock `NativeActivity` has no native hook for virtual accessibility nodes, s
 It adds:
 
 - one virtual node for each visible Blood node, with its text, role, state, bounds and click action, scrolling, and speech from `Window.a11y_announce`
-- a real `EditText` over the focused field, so suggestions, composition, selection handles and the clipboard work
+- a real `EditText` for each placed field, so suggestions, composition, selection handles and the clipboard work
 - fling, Back through `onBack()`, saved state, and a new renderer after device loss
 
 Build the View and its Blood library together. The first movement past Android
@@ -199,7 +203,7 @@ setContentView(new blood.ui.BloodView(this));
 ```
 
 For edge-to-edge content, tell `BloodView` what is behind the status and navigation bars.
-Return `surface.requests(editor_bytes, dirty) | ui.android.REQ_LIGHT_BACKGROUND` for
+Return `surface.requests(0, dirty) | ui.android.REQ_LIGHT_BACKGROUND` for
 dark icons, or use `ui.android.REQ_DARK_BACKGROUND` for light icons. Omit both flags
 to keep the current window appearance. The flags do not change the bar colours or layout.
 
@@ -214,3 +218,19 @@ CC="/path/to/ndk/toolchains/llvm/prebuilt/<host-tag>/bin/aarch64-linux-android28
 blood check pkg/ui/android/
 blood test pkg/ui/android/
 ```
+
+### Burst input
+
+The Android text watcher batches replacement values on the UI queue before
+entering Blood, since even one event can present a whole frame. Native edits
+remain visible immediately. The host delivers after 60 ms of quiet or 500 ms
+of continuous typing, and flushes before another input or a state save.
+To regress this, focus a multiline field while the app is drawing, send one
+180-character string with `adb shell input text`, then blur and compare the
+entire value. Check logcat for InputDispatcher dropping stale events.
+
+The View host passes Android's UTF-16 selection as a/b on events 15 and 16.
+Use selection_byte on the accompanying UTF-8 value. Message editors also
+send selection changes without edits. After insertion, place_editor_at
+accepts a one-time UTF-16 caret. Android delivers these positions through
+EditText.onSelectionChanged, a framework override that requires Java.

@@ -151,19 +151,9 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_a11y_update(uint64_t h, const A11yNode *n
     // After the tree, `Surface.frame` sends the focused field again as a lone node with no area, for
     // hosts that keep the editor state natively. Here the tree already has its value.
     if (count == 1u && nodes[0].role == UI_A11Y_ROLE_TEXT_FIELD && nodes[0].w == 0.0f && nodes[0].h == 0.0f) return 1u;
-    // The IME also needs the focused field. Otherwise skip comparison, copying and JNI delivery.
     if (!s->accessible) {
-        bool editing = false;
-        for (size_t i = 0; focus != 0 && i < count; i++) {
-            if (nodes[i].id == focus && nodes[i].role == UI_A11Y_ROLE_TEXT_FIELD) {
-                editing = true;
-                break;
-            }
-        }
-        if (!editing) {
-            s->nodes_len = 0;
-            return 1u;
-        }
+        s->nodes_len = 0;
+        return 1u;
     }
     size_t body = (size_t)count * sizeof *nodes, len = 16u + body + (size_t)n;
     uint32_t head[2] = { (uint32_t)count, (uint32_t)n };
@@ -328,10 +318,10 @@ BLOOD_ANDROID_EXPORT float blood_ui_android_editor(uint64_t h, uint64_t id, cons
     return height;
 }
 
-BLOOD_ANDROID_EXPORT uint64_t blood_ui_android_place(uint64_t h, uint64_t id, float x, float y, float w, float height, uint64_t focus) {
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_android_place(uint64_t h, uint64_t id, float x, float y, float w, float height, uint64_t action, int32_t caret) {
     BloodViewHost *s = active(h);
     if (!s || !s->view) return 0;
-    (*s->env)->CallVoidMethod(s->env, s->view, g_place, (jlong)id, x, y, w, height, (jboolean)focus);
+    (*s->env)->CallVoidMethod(s->env, s->view, g_place, (jlong)id, x, y, w, height, (jint)action, (jint)caret);
     return 1;
 }
 
@@ -379,7 +369,7 @@ BLOOD_ANDROID_EXPORT jint blood_android_view_onload(JavaVM *vm) {
     if (cls == NULL || (*env)->RegisterNatives(env, cls, k_natives, sizeof k_natives / sizeof k_natives[0]) != JNI_OK) return JNI_ERR;
     g_sp = (*env)->GetMethodID(env, cls, "sp", "(F)F");
     g_editor = (*env)->GetMethodID(env, cls, "measureEditor", "(J[B[B[B[B)F");
-    g_place = (*env)->GetMethodID(env, cls, "placeEditor", "(JFFFFZ)V");
+    g_place = (*env)->GetMethodID(env, cls, "placeEditor", "(JFFFFII)V");
     if (!g_sp || !g_editor || !g_place) return JNI_ERR;
     (*env)->DeleteLocalRef(env, cls);
     if (g_has_ops && g_ops.on_activity_create != NULL) g_ops.on_activity_create(vm);
