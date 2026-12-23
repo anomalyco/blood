@@ -1,6 +1,6 @@
 // Precompiled Vulkan 1.1 SPIR-V binaries for the Android quad renderer.
 //
-// Regenerate from pkg/ui/android/host/ with the Android NDK shader tools:
+// Regenerate from pkg/ui/android/host/ with glslc 2026.4 and spirv-val:
 //   glslc --target-env=vulkan1.1 -O shaders/quad.vert -o quad.vert.spv
 //   glslc --target-env=vulkan1.1 -O shaders/quad.frag -o quad.frag.spv
 //   spirv-val --target-env vulkan1.1 quad.vert.spv
