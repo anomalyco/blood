@@ -1988,3 +1988,202 @@ test "drive test_runner: link_objects_staged purges ThinLTO cache after stack-fr
         assert link_test_exclusive_probe_code(lock_b)? == 0
     }
 }
+
+priv const LETEST_PT_GNU_STACK: u32 = 0x6474_E551u32
+priv const LETEST_PT_GNU_RELRO: u32 = 0x6474_E552u32
+priv const LETEST_PF_X: u32 = 1u32
+priv const LETEST_PF_W: u32 = 2u32
+
+/// Parse `path` as a 64-bit little-endian `EM_X86_64` ELF image, return the count of `PT_LOAD`
+/// segments with `p_filesz == 0 && p_memsz > 0`, and assert all ELF security invariants:
+/// `>= 2` `PT_LOAD` segments, `p_memsz >= p_filesz`, zero `RWE` (`PF_W | PF_X`) segments,
+/// `PT_GNU_RELRO` present (`p_memsz > 0`), and `PT_GNU_STACK` present and non-executable.
+priv fn letest_check_elf64_phdrs(path: str) -> Option<u64> needs { std.os.Libc } fails { std.sys.IoError } {
+    let raw = provide { std.sys.SystemFs } { std.sys.Fs.read(path)? }
+    let .Some(elf) = binfmt.parse_elf64(raw.view_of()) else { return Option.None }
+    assert elf.ehdr.e_machine == binfmt.EM_X86_64
+    assert elf.ehdr.e_type == binfmt.ET_DYN || elf.ehdr.e_type == binfmt.ET_EXEC
+    let loads: u64 = 0u64
+    let bss_only_loads: u64 = 0u64
+    let has_relro = false
+    let has_nx_stack = false
+    for ph in elf.phdrs {
+        assert (ph.p_flags & (LETEST_PF_W | LETEST_PF_X)) != (LETEST_PF_W | LETEST_PF_X)
+        if ph.p_type == binfmt.PT_LOAD {
+            loads += 1u64
+            assert ph.p_memsz >= ph.p_filesz
+            if ph.p_filesz == 0u64 && ph.p_memsz > 0u64 {
+                bss_only_loads += 1u64
+            }
+        } else if ph.p_type == LETEST_PT_GNU_RELRO {
+            assert ph.p_memsz > 0u64
+            has_relro = true
+        } else if ph.p_type == LETEST_PT_GNU_STACK {
+            assert (ph.p_flags & LETEST_PF_X) == 0u32
+            has_nx_stack = true
+        }
+    }
+    assert loads >= 2u64
+    assert has_relro
+    assert has_nx_stack
+    Option.Some(bss_only_loads)
+}
+
+test "elf_rosetta_data_anchor_bytes encodes a valid retained x86-64 ELF64 .data object for image kinds only" {
+    for kind in [LinkKind.Executable, LinkKind.HostExport, LinkKind.Dylib, LinkKind.CDylib] {
+        assert elf_rosetta_data_anchor_needed(LINUX_X64, kind)
+        assert elf_rosetta_data_anchor_needed(LINUX_X64_MUSL, kind)
+        assert !elf_rosetta_data_anchor_needed(LINUX_ARM64, kind)
+        assert !elf_rosetta_data_anchor_needed(MACOS_ARM64, kind)
+        assert !elf_rosetta_data_anchor_needed(WINDOWS_X64, kind)
+        assert !elf_rosetta_data_anchor_needed(WASM32_UNKNOWN, kind)
+    }
+    assert !elf_rosetta_data_anchor_needed(LINUX_X64, LinkKind.StaticLib)
+    assert !elf_rosetta_data_anchor_needed(LINUX_X64_MUSL, LinkKind.StaticLib)
+
+    let bytes = elf_rosetta_data_anchor_bytes()
+    assert bytes.len() == 480u64
+    assert bytes.byte(7u64) == 3u8 // EI_OSABI = ELFOSABI_GNU
+    let parsed = binfmt.parse_elf64(bytes.view_of()) ?? return assert false
+    assert parsed.ehdr.e_type == binfmt.ET_REL
+    assert parsed.ehdr.e_machine == binfmt.EM_X86_64
+    assert parsed.ehdr.e_phnum == 0u16
+    assert parsed.shdrs.len() == 5u64
+    // [1] .data.__blood_rosetta: SHT_PROGBITS (1), SHF_WRITE | SHF_ALLOC | SHF_GNU_RETAIN (0x0020_0003), 1 byte == 1u8.
+    let s_data = parsed.shdrs[1u64]
+    assert s_data.sh_type == 1u32 && s_data.sh_flags == 0x0020_0003u64 && s_data.sh_size == 1u64
+    assert bytes.byte(s_data.sh_offset) == 1u8
+    // [2] .note.GNU-stack: non-executable (flags == 0), size == 0.
+    let s_stack = parsed.shdrs[2u64]
+    assert s_stack.sh_type == 1u32 && s_stack.sh_flags == 0u64 && s_stack.sh_size == 0u64
+    // [3] .symtab: SHT_SYMTAB (2), 1 null local entry (`sh_info == 1`, `sh_size == 24`), zero global symbols.
+    let s_sym = parsed.shdrs[3u64]
+    assert s_sym.sh_type == 2u32 && s_sym.sh_size == 24u64 && s_sym.sh_info == 1u32 && s_sym.sh_entsize == 24u64
+}
+
+test "link_objects_with eliminates bss-only PT_LOAD segments on Linux x86-64 across zero-data, hello, ThinLTO, and CDylib links" {
+    if !std.os.linux() || !(physical_host_target().arch() is compiler.TargetArch.X86_64) { return }
+    provide { std.os.Libc, std.sys.Host } {
+        let cc = cc_program()
+        if !link_cc_is_clang(cc) || (link_elf_lld() is LinkLld.Absent) { return }
+        let names: Vec<str> = ["BLOOD_DIRECT_LD", "BLOOD_USE_MOLD"]
+        let saved = letest_save_env(names)
+        defer { letest_restore_env(names, saved) }
+        host_setenv("BLOOD_USE_MOLD", "0")
+
+        let dir = scratch_work_dir("elf-rosetta-bss-955")?
+        defer { std.os.remove_all(dir) ?? () }
+
+        // 1. Zero-`.data` + 8 KiB `.bss` freestanding `_start` object (`-nostartfiles` reproduces
+        //    the glibc-2.28 / musl zero-`.data` CRT layout even on modern glibc hosts).
+        let zero_src = "$dir/zero_data.c"
+        let zero_obj = "$dir/zero_data.o"
+        letest_write(
+            zero_src,
+            "static volatile char big_bss[8192];\nvoid _start(void) {\n    big_bss[0] = 7;\n    big_bss[8191] = 9;\n    __asm__ volatile(\"mov $231, %%eax; xor %%edi, %%edi; syscall\" ::: \"eax\", \"edi\");\n}\n",
+        )?
+        let c_zero = std.sys.command(cc)
+        for a in ["-O2", "-fPIE", "-fno-stack-protector", "-ffunction-sections", "-fdata-sections", "-c", zero_src, "-o", zero_obj.clone()] {
+            std.sys.arg(mut c_zero, a)
+        }
+        assert exit_code(std.sys.Process.run_status(c_zero)?.status) == 0u32
+
+        // Prove the baseline `ld.lld` hazard: linking `zero_obj` without Blood's `.data` anchor
+        // emits a trailing `.bss`-only `PT_LOAD` (`p_filesz == 0 && p_memsz > 0`).
+        let lld_flag = link_lld_driver_flag(link_elf_lld()) ?? return assert false
+        let raw_unfixed = "$dir/raw_unfixed"
+        let c_raw = std.sys.command(cc)
+        for a in [lld_flag, "-pie", "-nostartfiles", "-Wl,--gc-sections,-z,relro,-z,now,--build-id=none", zero_obj.clone(), "-o", raw_unfixed.clone()] {
+            std.sys.arg(mut c_raw, a)
+        }
+        assert exit_code(std.sys.Process.run_status(c_raw)?.status) == 0u32
+        assert (letest_check_elf64_phdrs(raw_unfixed)? ?? 0u64) >= 1u64
+
+        // Now link the exact same `zero_obj` through `link_objects_with` (Release + Dev) and verify
+        // zero `.bss`-only `PT_LOAD` segments, preserved RELRO + NX stack, zero RWE, and exit 0.
+        for (idx, purpose) in [(0u64, EmitPurpose.Dev), (1u64, EmitPurpose.Release)] {
+            let bin = "$dir/zero_fixed_$idx"
+            let r = link_objects_with(
+                LinkPlan { objects: [zero_obj.clone()], out_path: bin.clone(), purpose, target: LINUX_X64, kind: LinkKind.Executable },
+                LinkInputs { ld_flags: ["-nostartfiles"] },
+                cc,
+            )?
+            assert r.bin_path == bin && r.objects == 1u64
+            assert letest_check_elf64_phdrs(bin)? == Option.Some(0u64)
+            assert exit_code(std.sys.Process.run_status(std.sys.command(bin))?.status) == 0u32
+        }
+
+        // Also link `zero_obj` as a standalone `CDylib` (`-shared` + `--gc-sections` + `--version-script`):
+        // zero `.bss`-only `PT_LOAD` segments and zero leaked anchor symbols.
+        let cdylib_out = "$dir/libzero.so"
+        let _ = link_objects_with(
+            LinkPlan {
+                objects: [zero_obj],
+                out_path: cdylib_out.clone(),
+                purpose: EmitPurpose.Release,
+                target: LINUX_X64,
+                kind: LinkKind.CDylib,
+                export_symbols: Option.Some([]),
+            },
+            LinkInputs {},
+            cc,
+        )?
+        assert letest_check_elf64_phdrs(cdylib_out)? == Option.Some(0u64)
+
+        // 2. Hosted `main` executable with zero `.data` + `.bss` across Direct `ld.lld`
+        //    (`BLOOD_DIRECT_LD=1`), Clang driver (`BLOOD_DIRECT_LD=0`), Dev, Release, and ThinLTO.
+        let hello_src = "$dir/hello_bss.c"
+        let hello_obj = "$dir/hello_bss.o"
+        let hello_lto_obj = "$dir/hello_bss_lto.o"
+        letest_write(
+            hello_src,
+            "static volatile unsigned char scratch_bss[12288];\nint main(void) {\n    scratch_bss[0] = 4;\n    scratch_bss[12287] = 2;\n    return (scratch_bss[0] + scratch_bss[12287] == 6) ? 0 : 1;\n}\n",
+        )?
+        let c_hello = std.sys.command(cc)
+        for a in ["-O2", "-fPIE", "-ffunction-sections", "-fdata-sections", "-c", hello_src.clone(), "-o", hello_obj.clone()] {
+            std.sys.arg(mut c_hello, a)
+        }
+        assert exit_code(std.sys.Process.run_status(c_hello)?.status) == 0u32
+
+        let c_lto = std.sys.command(cc)
+        for a in ["-O2", "-fPIE", "-flto=thin", "-ffunction-sections", "-fdata-sections", "-c", hello_src, "-o", hello_lto_obj.clone()] {
+            std.sys.arg(mut c_lto, a)
+        }
+        assert exit_code(std.sys.Process.run_status(c_lto)?.status) == 0u32
+
+        for (tag, direct_val, purpose) in [
+            ("direct_dev", "1", EmitPurpose.Dev),
+            ("direct_rel", "1", EmitPurpose.Release),
+            ("driver_dev", "0", EmitPurpose.Dev),
+            ("driver_rel", "0", EmitPurpose.Release),
+        ] {
+            host_setenv("BLOOD_DIRECT_LD", direct_val)
+            let bin = "$dir/hello_$tag"
+            let r = link_objects_with(
+                LinkPlan { objects: [hello_obj.clone()], out_path: bin.clone(), purpose, target: LINUX_X64, kind: LinkKind.Executable },
+                LinkInputs {},
+                cc,
+            )?
+            assert r.bin_path == bin && r.objects == 1u64
+            assert letest_check_elf64_phdrs(bin)? == Option.Some(0u64)
+            assert exit_code(std.sys.Process.run_status(std.sys.command(bin))?.status) == 0u32
+        }
+
+        let bin_lto = "$dir/hello_thinlto"
+        let r_lto = link_objects_with(
+            LinkPlan {
+                objects: [hello_lto_obj],
+                out_path: bin_lto.clone(),
+                purpose: EmitPurpose.Release,
+                target: LINUX_X64,
+                kind: LinkKind.Executable,
+                knobs: LinkKnobs { lto: LtoMode.Thin },
+            },
+            LinkInputs {},
+            cc,
+        )?
+        assert r_lto.bin_path == bin_lto && r_lto.objects == 1u64
+        assert letest_check_elf64_phdrs(bin_lto)? == Option.Some(0u64)
+        assert exit_code(std.sys.Process.run_status(std.sys.command(bin_lto))?.status) == 0u32
+    }
+}

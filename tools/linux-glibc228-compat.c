@@ -15,6 +15,19 @@
 #include <spawn.h>
 #include <stddef.h>
 
+#if defined(__x86_64__)
+/*
+ * Rosetta 2 traps with `rosetta error: bss_size overflow` when `ld.lld` emits a
+ * post-RELRO `RW` `PT_LOAD` segment with `p_filesz == 0 && p_memsz > 0` at a
+ * mid-page virtual address (#955), which occurs when the glibc 2.28 sysroot's
+ * GCC `crtbeginS.o` places `__dso_handle` in `.data.rel.ro` and leaves `.data`
+ * empty. Retaining 1 byte in `.data` keeps `p_filesz >= 1` even when a pre-fix
+ * seed compiler links the release `blood` binary.
+ */
+__attribute__((used, retain, section(".data.__blood_rosetta")))
+static unsigned char blood_rosetta_data_anchor = 1;
+#endif
+
 typedef int (*blood_addchdir_fn)(posix_spawn_file_actions_t *, const char *);
 
 int __wrap_posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *actions,
