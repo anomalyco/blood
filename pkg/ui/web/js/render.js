@@ -389,11 +389,12 @@ function createQuadPainter(ctx, frame, data, fbClipCount, field, pointerFocus, s
         }
       }
       // Canvas multiplies shadow alpha by fill alpha, so cast clear-fill shadows from an offscreen opaque path.
-      const clearShadow = hasShadow && half(p + QUAD.fill + 6) <= 0.001
+      const clearShadow = hasShadow && finiteNonNeg(half(p + QUAD.fill + 6)) === 0
       const shadowShift = clearShadow ? Math.ceil(Math.max(0, x) + w + blur * 4 + 64) + 4096 : 0
+      const skipShadowFill = clearShadow && (x - shadowShift + w >= 0 || !Number.isFinite(shadowShift * scale))
       ctx.beginPath()
-      ctx.roundRect(x - shadowShift, y, w, h, radii)
-      if (hasShadow) {
+      ctx.roundRect(skipShadowFill ? x : x - shadowShift, y, w, h, radii)
+      if (hasShadow && !skipShadowFill) {
         ctx.save()
         try {
           if (clearShadow) ctx.fillStyle = '#000'
@@ -410,7 +411,7 @@ function createQuadPainter(ctx, frame, data, fbClipCount, field, pointerFocus, s
           ctx.beginPath()
           ctx.roundRect(x, y, w, h, radii)
         }
-      } else {
+      } else if (!hasShadow) {
         ctx.fill()
       }
       if (strokeStyle) {

@@ -522,7 +522,7 @@ function assertRestoredPaint(ctx) {
 }
 
 {
-  // A clear fill casts its shadow from an opaque offscreen path without moving the visible stroke.
+  // A clear fill casts its shadow offscreen without moving the visible stroke at fractional DPRs.
   const buf = new ArrayBuffer(STRIDE.quad)
   writeQuad(buf, 0, {
     rect: [20, 10, 40, 24],
@@ -533,25 +533,68 @@ function assertRestoredPaint(ctx) {
     secondInk: [0, 1, 0, 1],
     shadow: [8, 4, 0, 0.5],
   })
+  for (const scale of [1.5, 2.25]) {
+    const q = makeFakeCtx()
+    drawQuads2d(q.ctx, { quads: new Uint8Array(buf), count: 1, clips: null, clipCount: 0 }, 100, 80, scale)
+    assert.equal(q.ops.length, 2)
+    assert.equal(q.ops[0].op, 'fill')
+    const rx = q.ops[0].x
+    assert.ok(rx + 40 < 0)
+    assert.equal(rx + q.ops[0].shadowOffsetX / scale, 20)
+    assert.equal(q.ops[0].fillStyle, '#000')
+    assert.equal(q.ops[0].shadowColor, 'rgba(0,0,0,0.5)')
+    assert.equal(q.ops[0].shadowBlur, 8 * scale)
+    assert.equal(q.ops[0].shadowOffsetY, 4 * scale)
+    assert.equal(q.ops[1].op, 'stroke')
+    assert.equal(q.ops[1].x, 20)
+    assert.equal(q.ops[1].shadowBlur, 0)
+    assert.deepEqual(q.clips, [
+      { kind: 'rect', rect: [0, 0, 100, 80], radii: null },
+      { kind: 'roundRect', rect: [20, 10, 40, 24], radii: [4, 6, 8, 10] },
+    ])
+  }
+}
+
+{
+  // Clear-shadow detection matches color(): exact zero, NaN, and Infinity are transparent.
+  for (const [alpha, clear] of [[0, true], [0.0009, false], [0.0011, false], [NaN, true], [Infinity, true]]) {
+    const buf = new ArrayBuffer(STRIDE.quad)
+    writeQuad(buf, 0, {
+      rect: [20, 10, 40, 24],
+      fill: [0, 0, 0, alpha],
+      shadow: [8, 4, 0, 0.5],
+    })
+    const q = makeFakeCtx()
+    drawQuads2d(q.ctx, { quads: new Uint8Array(buf), count: 1, clips: null, clipCount: 0 }, 100, 80, 2)
+    assert.equal(q.ops.length, 1)
+    const fill = q.ops[0]
+    assert.equal(fill.fillStyle, clear ? '#000' : `rgba(0,0,0,${decodeHalf(encodeHalf(alpha))})`)
+    if (clear) {
+      assert.ok(fill.x + 40 < 0)
+      assert.equal(fill.x + fill.shadowOffsetX / 2, 20)
+    } else {
+      assert.equal(fill.x, 20)
+      assert.equal(fill.shadowOffsetX, 0)
+    }
+  }
+}
+
+{
+  // A clear-shadow caster that rounds back onscreen is skipped without moving its stroke.
+  const buf = new ArrayBuffer(STRIDE.quad)
+  writeQuad(buf, 0, {
+    rect: [1e20, 10, 40, 24],
+    border: [1, 0, 0, 0],
+    fill: [0, 0, 0, 0],
+    secondInk: [0, 1, 0, 1],
+    shadow: [8, 4, 0, 0.5],
+  })
   const q = makeFakeCtx()
-  drawQuads2d(q.ctx, { quads: new Uint8Array(buf), count: 1, clips: null, clipCount: 0 }, 100, 80, 2)
-  const off = Math.ceil(Math.max(0, 20) + 40 + 8 * 4 + 64) + 4096
-  assert.equal(q.ops.length, 2)
-  assert.equal(q.ops[0].op, 'fill')
-  assert.equal(q.ops[0].x, 20 - off)
-  assert.ok(q.ops[0].x + 40 <= -4096)
-  assert.equal(q.ops[0].fillStyle, '#000')
-  assert.equal(q.ops[0].shadowColor, 'rgba(0,0,0,0.5)')
-  assert.equal(q.ops[0].shadowBlur, 16)
-  assert.equal(q.ops[0].shadowOffsetX, off * 2)
-  assert.equal(q.ops[0].shadowOffsetY, 8)
-  assert.equal(q.ops[1].op, 'stroke')
-  assert.equal(q.ops[1].x, 20)
-  assert.equal(q.ops[1].shadowBlur, 0)
-  assert.deepEqual(q.clips, [
-    { kind: 'rect', rect: [0, 0, 100, 80], radii: null },
-    { kind: 'roundRect', rect: [20, 10, 40, 24], radii: [4, 6, 8, 10] },
-  ])
+  drawQuads2d(q.ctx, { quads: new Uint8Array(buf), count: 1, clips: null, clipCount: 0 }, 100, 80, 1.5)
+  assert.equal(q.ops.length, 1)
+  assert.equal(q.ops[0].op, 'stroke')
+  assert.equal(q.ops[0].x, Math.fround(1e20))
+  assert.equal(q.ops[0].shadowBlur, 0)
 }
 
 {
