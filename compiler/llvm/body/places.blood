@@ -1020,6 +1020,77 @@ pub fn ty_may_have_padding(m: BirModule, mut memo: AbiMemo, ty: u32, depth: u32)
     ty_may_have_padding_seen(m, mut memo, ty, depth, mut seen, mut spill)
 }
 
+priv fn vec_cast_to_f32_src(m: BirModule, fe: FnEmitter, kind: BirCastKind, src_ty: u32, dst_ty: u32) -> Option<(BirCastKind, BirScalar)> {
+    if src_ty.to_u64() >= m.types.len() || dst_ty.to_u64() >= m.types.len() { return .None }
+    if !(m.types[dst_ty.to_u64()] is .Scalar { scalar: .F32 }) { return .None }
+    match (kind, m.types[src_ty.to_u64()]) {
+        (.IntToFloatSigned, .Scalar { scalar: .I32 }) => .Some((kind, .I32))
+        (.IntToFloatUnsigned, .Scalar { scalar: .U32 }) => .Some((kind, .U32))
+        (.FloatExtend, .Scalar { scalar: .F16 }) if !fe.monotonic_contracts => .Some((kind, .F16))
+        _ => .None
+    }
+}
+
+/// Fold an `[f32; N]` (`N` in `{4, 8, 16}`) built element-by-element from same-block `i32`/`u32`
+/// `IntToFloat{Signed,Unsigned}` or `f16` `FloatExtend` casts into one vector conversion
+/// (`sitofp`/`uitofp`/`fpext` to `<N x float>`).
+///
+/// Emitting the vector conversion directly lets `InstCombine` fold `insertelement(extractelement)`
+/// back to the source vector and keeps WebAssembly SIMD128 selection out of LLVM 23's
+/// `WebAssemblyISelLowering::LowerConvertLow` bug (`llvm/llvm-project#129786`), which turns a
+/// `v4f32` `BUILD_VECTOR` of 4 lane-extracted `sitofp`/`uitofp`/`fpext` conversions into an
+/// unselectable `v4f32 = WebAssemblyISD::{CONVERT_LOW_S,CONVERT_LOW_U,PROMOTE_LOW}` node.
+priv fn maybe_push_vec_cast_to_f32_array(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, elems: Vec<u32>) -> bool {
+    let dty = body_reg_ty(c, dst)
+    if dty.to_u64() >= m.types.len() { return false }
+    let .Array { elem, len } = m.types[dty.to_u64()] else { return false }
+    if len < 4 || len > 16 || !lane_is_pow2(len) || len.to_u64() != elems.len() { return false }
+    if elem.to_u64() >= m.types.len() || !(m.types[elem.to_u64()] is .Scalar { scalar: .F32 }) { return false }
+    let .Some(pos) = fe.at else { return false }
+    let bi = pos.block
+    if bi.to_u64() >= c.f.blocks.len() || c.f.blocks[bi.to_u64()].id != bi { return false }
+    let insts = c.f.blocks[bi.to_u64()].insts
+
+    let srcs: Vec<u32> = Vec.with_capacity(elems.len())
+    let want: Option<(BirCastKind, BirScalar)> = .None
+    for k in 0..elems.len() {
+        let r = elems[k]
+        if reg_is_dest_field(fe, r, dst, k) { return false }
+        let .Some(cast_pos) = lane_prior_def_cached(c.f, mut fe.lane_defs, fe.at, r) else { return false }
+        let .Cast { dst: cdst, src_ty, dst_ty, kind, src } = insts[cast_pos.index].op else { return false }
+        if cdst != r { return false }
+        let .Some((ck, sc)) = vec_cast_to_f32_src(m, fe, kind, src_ty, dst_ty) else { return false }
+        match want {
+            .None => { want = .Some((ck, sc)) }
+            .Some((_, prev_sc)) => if prev_sc != sc { return false }
+        }
+        if src.to_u64() >= fe.frame.regs.len() || fe.frame.regs[src.to_u64()].len() == 0 { return false }
+        if lane_prior_def_cached(c.f, mut fe.lane_defs, fe.at, src) is .Some(src_pos) && src_pos.index > cast_pos.index {
+            return false
+        }
+        srcs.push(src)
+    }
+
+    let .Some((kind, src_sc)) = want else { return false }
+    let src_sc_text = llvm_scalar(src_sc)
+    let n = fresh_tmp(mut fe)
+    let svt = lane_ty_text("<", ">", src_sc_text, len)
+    let fvt = lane_ty_text("<", ">", "float", len)
+    let prev = "poison"
+    for k in 0..srcs.len() {
+        let cur = "%vci_${n}_${k}"
+        out.push("  "); out.push(cur); out.push(" = insertelement "); out.push(svt); out.push(" "); out.push(prev)
+        out.push(", "); out.push(src_sc_text); out.push(" "); out.push(fe.frame.regs[srcs[k].to_u64()]); out.push(", i32 "); out.push_u64(k)
+        push_inst_end(mut out, fe)
+        prev = cur
+    }
+    let fv = ir_id("%vcf_", n)
+    emit_cast(mut out, fe, kind, src_sc, CastOperands { sty: svt, dty: fvt, s: prev, d: fv })
+    let da = type_size_align(m, mut memo.abi, dty).align
+    store_lane_vec(mut out, fe, dst, fvt, fv, da)
+    true
+}
+
 pub fn push_fields(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, regs: Vec<u32>, prefix: str) fails { BodyGap } {
     let dty = body_reg_ty(c, dst)
     for i in 0..regs.len() {
@@ -1177,7 +1248,9 @@ pub fn push_place_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mu
         BirOp.CheckBounds { place, index } => push_check_bounds(mut out, mut fe, ctx, mut memo, place, index)?
         BirOp.SwapPlaces { a, b } => push_swap_places(mut out, mut fe, ctx, mut memo, a, b)?
         BirOp.ReadRecTag { dst, enum_hash, place } => push_read_rec_tag(mut out, mut fe, ctx, mut memo, dst, enum_hash, place)?
-        BirOp.MakeTuple { dst, ty: _, elems } => push_fields(mut out, mut fe, c, m, mut memo, dst, elems, "mtf")?
+        .MakeTuple { dst, elems, .. } => if !maybe_push_vec_cast_to_f32_array(mut out, mut fe, c, m, mut memo, dst, elems) {
+            push_fields(mut out, mut fe, c, m, mut memo, dst, elems, "mtf")?
+        }
         BirOp.MakeStruct { dst, struct_hash: _, fields } => push_make_struct(mut out, mut fe, ctx, mut memo, dst, fields)?
         BirOp.MakeArrayRepeat { dst, elem_ty: _, len, elem } => push_make_array_repeat(mut out, mut fe, ctx, mut memo, dst, len, elem)?
         _ => fail BodyGap { reason: "place emitter received a foreign op" }
