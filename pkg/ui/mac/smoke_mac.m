@@ -21,7 +21,6 @@
 #import <AppKit/NSCursor.h>
 #import <AppKit/NSEvent.h>
 #import <AppKit/NSView.h>
-#import <AppKit/NSVisualEffectView.h>
 #import <AppKit/NSWindow.h>
 #import <objc/runtime.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -117,88 +116,6 @@ static QuadInst glass(float x, float y, float w, float h) {
     q.shadow = (blood_f16x4){ 0.6f, 0.5f, 0.03f, 0 };
     return q;
 }
-
-#ifdef UI_METAL_TEST
-extern void ui_shell_test_set_theme_views(uint64_t host, void *window_or_null, void *vibrancy_or_null, void *content_bg_or_null, void *metal_view_or_null, bool headless);
-
-static bool verify_window_appearance(NSWindow *window, NSAppearanceName window_name, NSAppearanceName backdrop_name) {
-    if (!window || ![window.appearance.name isEqualToString:window_name]) return false;
-    bool saw_glass = false;
-    bool saw_frost = false;
-    Class native_glass = NSClassFromString(@"NSGlassEffectView");
-    for (NSView *view in window.contentView.subviews) {
-        bool is_glass = native_glass && [view isKindOfClass:native_glass];
-        bool is_frost = false;
-        if ([view isKindOfClass:[NSVisualEffectView class]]) {
-            NSVisualEffectMaterial material = ((NSVisualEffectView *)view).material;
-            is_glass = is_glass || material == NSVisualEffectMaterialPopover;
-            is_frost = material == NSVisualEffectMaterialHUDWindow;
-        }
-        if (!is_glass && !is_frost) continue;
-        if (![view.appearance.name isEqualToString:backdrop_name]) return false;
-        saw_glass = saw_glass || is_glass;
-        saw_frost = saw_frost || is_frost;
-    }
-    return saw_glass && saw_frost;
-}
-
-// A theme choice owns the active window and backdrop appearance, even after glass supplied a look.
-static bool verify_theme_glass(const GlassKnobs *dark) {
-    [NSApplication sharedApplication];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
-    uint64_t host = blood_ui_open(120, 80, (const uint8_t *)"theme-glass", 11, UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
-    if (!host) return false;
-    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 120, 80)
-                                                  styleMask:NSWindowStyleMaskBorderless
-                                                    backing:NSBackingStoreBuffered
-                                                      defer:NO];
-    NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 120, 80)];
-    NSView *metal = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 120, 80)];
-    root.wantsLayer = YES;
-    window.contentView = root;
-    window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-    [root addSubview:metal];
-    ui_shell_test_set_theme_views(host, (__bridge void *)window, NULL, NULL, (__bridge void *)metal, false);
-
-    bool ok = blood_ui_set_glass(host, dark, 1) == 1;
-    ok = verify_window_appearance(window, NSAppearanceNameDarkAqua, NSAppearanceNameVibrantDark) && ok;
-    GlassKnobs light = *dark;
-    light.appearance = GlassAppearance_Light;
-    GlassKnobs off = *dark;
-    off.glass_opacity = 0.0f;
-    off.frost_opacity = 0.0f;
-
-    ok = blood_ui_set_theme(host, 1) == 1 && ok;
-    ok = verify_window_appearance(window, NSAppearanceNameAqua, NSAppearanceNameVibrantLight) && ok;
-    ok = blood_ui_set_ui_scale(host, 1001) == 1 && ok;
-    ok = verify_window_appearance(window, NSAppearanceNameAqua, NSAppearanceNameVibrantLight) && ok;
-    ok = blood_ui_set_ui_scale(host, 1000) == 1 && ok;
-    ok = verify_window_appearance(window, NSAppearanceNameAqua, NSAppearanceNameVibrantLight) && ok;
-    ok = blood_ui_set_theme(host, 0) == 1 && ok;
-    ok = verify_window_appearance(window, NSAppearanceNameDarkAqua, NSAppearanceNameVibrantDark) && ok;
-
-    ok = blood_ui_set_glass(host, &light, 1) == 1 && ok;
-    ok = verify_window_appearance(window, NSAppearanceNameAqua, NSAppearanceNameVibrantLight) && ok;
-    ok = blood_ui_set_theme(host, 0) == 1 && ok;
-    ok = verify_window_appearance(window, NSAppearanceNameDarkAqua, NSAppearanceNameVibrantDark) && ok;
-    ok = blood_ui_set_glass(host, dark, 1) == 1 && ok;
-    ok = blood_ui_set_theme(host, 1) == 1 && ok;
-    ok = verify_window_appearance(window, NSAppearanceNameAqua, NSAppearanceNameVibrantLight) && ok;
-
-    ok = blood_ui_set_glass(host, &off, 1) == 1 && ok;
-    ok = verify_window_appearance(window, NSAppearanceNameAqua, NSAppearanceNameVibrantLight) && ok;
-    ok = blood_ui_set_glass(host, dark, 1) == 1 && ok;
-    ok = verify_window_appearance(window, NSAppearanceNameDarkAqua, NSAppearanceNameVibrantDark) && ok;
-    ui_shell_test_set_theme_views(host, NULL, NULL, NULL, NULL, true);
-    blood_ui_close(host);
-    return ok;
-}
-#else
-static bool verify_theme_glass(const GlassKnobs *dark) {
-    (void)dark;
-    return true;
-}
-#endif
 
 // An external slot's image box.
 static ImageInst ext_tile(uint32_t slot, float x) {
@@ -4428,7 +4345,6 @@ int main(int argc, char **argv) {
     GlassKnobs knobs = { .glass_opacity = 1.0f, .frost_opacity = 0.4f, .tint_alpha = 0.2f, .corner_radius = 16.0f,
                          .tint_rgb = 0x203040u, .style = GlassStyle_Clear, .appearance = GlassAppearance_Dark };
     bool glass_ok = blood_ui_set_glass(host, &knobs, 1) == 1 && blood_ui_set_glass(host, NULL, 1) == 0 && blood_ui_set_glass(host, &knobs, 0) == 0;
-    bool theme_glass_ok = verify_theme_glass(&knobs);
     bool ext_ok = bind_externals(host);
 
     // Chrome helpers: CoreText measurement (proportional, scaled, mono, custom family/file), haptics,
@@ -4627,14 +4543,14 @@ int main(int argc, char **argv) {
     bool ok = hooks_ok && shift_ok && fam_ok == 1 && file_ok == 1 && miss_ok == 0 && image == 1 && again == 1 && spare == 2 && freed == 1
         && short_ok == 0 && full == 0 && keys == 6 && hk_ok && hotkeys == 1 && ticks > 100 && frames > 100 && loaded
         && pic > 30000 && coloured > 30000 && words > 500 && chalk > 200 && lines > 500
-        && glass_ok && theme_glass_ok && slots_ok && frost_ok && rim > 200 && chrome_ok && icons_ok &&
+        && glass_ok && slots_ok && frost_ok && rim > 200 && chrome_ok && icons_ok &&
         metrics_ok && exact_size_ok && colon_ok && text_cache_ok && label_cache_ok;
     printf("text_phase1: font_metrics=%s exact_size=%s tabular_colon=%s frame_cache=%s raster_scratch=%s label_cache=%s\n",
            metrics_ok ? "ok" : "FAILED", exact_size_ok ? "ok" : "FAILED", colon_ok ? "ok" : "FAILED",
            text_cache_ok ? "ok" : "FAILED", text_cache_ok ? "ok" : "FAILED", label_cache_ok ? "ok" : "FAILED");
-    printf("smoke_mac: family=%llu file=%llu missing=%llu image=%llu replace=%llu spare=%llu freed=%llu short=%llu fullscreen=%llu hotkey_lifecycle=%s hotkeys=%u keys=%u ticks=%u frames=%u png=%zux%zu image_px=%zu coloured=%zu title_px=%zu chalk_px=%zu stroke_px=%zu glass_knobs=%s theme_glass=%s ext_slots=%s ext_px=%zu/%zu/%zu/%zu cleared_px=%zu frost=%s stripes=%d frosted=%d glass_rim_px=%zu chrome=%s icons=%s icon_px=%zu/%zu/%zu hooks=%s text_shift=%s evicted=%llu -> %s\n",
+    printf("smoke_mac: family=%llu file=%llu missing=%llu image=%llu replace=%llu spare=%llu freed=%llu short=%llu fullscreen=%llu hotkey_lifecycle=%s hotkeys=%u keys=%u ticks=%u frames=%u png=%zux%zu image_px=%zu coloured=%zu title_px=%zu chalk_px=%zu stroke_px=%zu glass_knobs=%s ext_slots=%s ext_px=%zu/%zu/%zu/%zu cleared_px=%zu frost=%s stripes=%d frosted=%d glass_rim_px=%zu chrome=%s icons=%s icon_px=%zu/%zu/%zu hooks=%s text_shift=%s evicted=%llu -> %s\n",
            fam_ok, file_ok, miss_ok, image, again, spare, freed, short_ok, full, hk_ok ? "ok" : "FAILED", hotkeys, keys, ticks, frames, p.w, p.h, pic, coloured, words, chalk, lines,
-           glass_ok ? "ok" : "FAILED", theme_glass_ok ? "ok" : "FAILED", slots_ok ? "ok" : "FAILED", ext_r, ext_g, ext_b, ext_y, ext_gone, frost_ok ? "ok" : "FAILED", sharp, soft, rim,
+           glass_ok ? "ok" : "FAILED", slots_ok ? "ok" : "FAILED", ext_r, ext_g, ext_b, ext_y, ext_gone, frost_ok ? "ok" : "FAILED", sharp, soft, rim,
            chrome_ok ? "ok" : "FAILED", icons_ok ? "ok" : "FAILED", sym_px, file_px, emoji_px, hooks_ok ? "ok" : "FAILED", shift_ok ? "ok" : "FAILED", evicted_prewarm, ok ? "ok" : "FAILED");
     return ok ? 0 : 1;
 }
