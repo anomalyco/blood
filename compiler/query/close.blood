@@ -1490,16 +1490,43 @@ fn cohort_ensure_dev_rows<R: blood_core.Reads + FrontReads>(mut ctx: R, reach: R
     }
 }
 
-/// Whether a bound `target.runtime` root requires host execution (clock, argv, uncaught-failure
-/// printf helpers, or an unrecognized helper outside `RT_HELPERS`).
+/// Whether a bound `target.runtime` root requires host execution when called directly by a
+/// taped test. Reuses `is_vm_safe_boundary` so only VM-intercepted runtime helpers (such as
+/// `std.rt.rt_alloc` and `std.rt.rt_free` among `RT_HELPERS`) pass; normal Blood syntax lowers
+/// to BIR ops rather than direct helper calls, so every other explicit `target.runtime` edge
+/// (clocks, argv, `print_*`, direct `str_*`/`buf_*`/`arena_*`, or unknown helpers) fails closed
+/// for `vm_safe` while leaving `uses_fibers` / `fiber_case` unchanged.
 priv fn is_host_runtime_root(name: str) -> bool {
-    match blood.link.rt_need_of(name) {
-        .Some(need) => blood.link.rt_need_reads_host(need) || blood.link.rt_is_print_need(need)
-        .None => true
+    !is_vm_safe_boundary(compiler.symbol_hash(compiler.public_symbol(name)))
+}
+
+/// Whether a single BIR instruction inside a `UNIT_FLAG_PROCESS` body cannot run safely in the
+/// BIR VM (`blood.eval`): direct `CCall` (including unrewritten `RT_MARKERS` such as `blood_arg`
+/// whose `UNIT_FLAG_CCALL` is skipped in `stage_unit` before `rt_args` rewrites them),
+/// `PerfCounter.NowNs` (rewritten to `std.rt.monotonic_ns` by `rt_args`), `PerfCounter.HeapBytes`
+/// (unconditional VM `Gap`), and every `BirOpFamily.Gap` instruction outside the explicit
+/// VM-supported allowlist (`LaneGet`, the four `clk.rt.program`-backed 64-bit `rt_*` ops,
+/// `RtTrap`, and `RtBindBorrow`). Matching `PerfCounter` exhaustively and defaulting on
+/// `BirOpFamily.Gap` keeps future host ops fail-closed (and rejects `MonotonicNs`, `WallNs`,
+/// `HostIo`, `RtStateGet`/`RtStateSet`, and all 11 unsupported `rt_raw` ops including
+/// `RtStrFromParts` / `RtMemmove` / `RtAtomicAddI64` / `RtStrParts` / `RtSliceFromParts` /
+/// `RtJobParts` / `RtLoadU8` / `RtStoreU8` / `RtMemcpy` / `RtMemcmp` / `RtSlicePtr`).
+priv fn bir_op_blocks_vm_safe(op: compiler.BirOp) -> bool {
+    match op {
+        compiler.BirOp.CCall { .. } => true
+        compiler.BirOp.PerfCounter { counter, .. } => match counter {
+            compiler.PerfCounter.Steps | compiler.PerfCounter.HeapAllocs | compiler.PerfCounter.BufferCopies => false
+            compiler.PerfCounter.NowNs | compiler.PerfCounter.HeapBytes => true
+        }
+        compiler.BirOp.LaneGet { .. }
+        | compiler.BirOp.RtLoadU64 { .. } | compiler.BirOp.RtStoreU64 { .. }
+        | compiler.BirOp.RtAtomicLoadU64 { .. } | compiler.BirOp.RtAtomicStoreU64 { .. }
+        | compiler.BirOp.RtTrap { .. } | compiler.BirOp.RtBindBorrow { .. } => false
+        _ => compiler.bir_op_family(op) is compiler.BirOpFamily.Gap
     }
 }
 
-/// Whether a `UNIT_FLAG_PROCESS` unit's checked body holds a host-only op the VM cannot run.
+/// Whether a `UNIT_FLAG_PROCESS` unit's checked body holds an op the BIR VM cannot run safely.
 priv fn unit_has_vm_host_op<R: blood_core.Reads>(mut ctx: R, memo: blood.Hash, key: DevKey) -> bool fails { blood_core.ReadFault } {
     let body = decode_answer<InstanceBody>(required(mut ctx, .Output(output_key(key.instance(), .CheckedUnit)))?)?
     if body.id != memo { fail blood_core.ReadFault.Inconsistent }
@@ -1508,14 +1535,26 @@ priv fn unit_has_vm_host_op<R: blood_core.Reads>(mut ctx: R, memo: blood.Hash, k
     let f = try { blood.link.decode_unit_body(lu)? } catch {
         blood.Unsupported { .. } | std.Malformed { .. } => return true
     }
+    let has_atomic_addr = false
+    let has_rt_cell_addr = false
+    let has_rt_u64 = false
     for blk in f.blocks {
         for inst in blk.insts {
-            if inst.op is compiler.BirOp.MonotonicNs { .. } | compiler.BirOp.WallNs { .. } | compiler.BirOp.HostIo { .. } {
-                return true
+            if bir_op_blocks_vm_safe(inst.op) { return true }
+            match inst.op {
+                compiler.BirOp.AtomicAddr { .. } => { has_atomic_addr = true }
+                compiler.BirOp.RtCellAddr { .. } => { has_rt_cell_addr = true }
+                compiler.BirOp.RtLoadU64 { .. } | compiler.BirOp.RtStoreU64 { .. }
+                | compiler.BirOp.RtAtomicLoadU64 { .. } | compiler.BirOp.RtAtomicStoreU64 { .. } => { has_rt_u64 = true }
+                _ => ()
             }
         }
     }
-    false
+    // `eval_rt_addr_cell` accepts only VM-managed `RtCellAddr` / `RtAlloc` addresses, not
+    // `AtomicAddr` (`id + 1`, high word 0). Reject 64-bit `rt_*` memory ops in a
+    // `UNIT_FLAG_PROCESS` unit unless backed by `RtCellAddr` without `AtomicAddr` (e.g.
+    // `std.rt.tls_get`/`tls_set`), failing closed on helpers such as `std.rt.str_cap`.
+    has_rt_u64 && (has_atomic_addr || !has_rt_cell_addr)
 }
 
 /// Whether any reachable non-runtime unit from `root` holds a host-only op the VM cannot run.
@@ -1544,6 +1583,10 @@ priv fn root_reaches_vm_host_op<R: blood_core.Reads>(mut ctx: R, root: blood.Has
     false
 }
 
+/// Per-root VM and fiber flags for linked test cases. `host_op_keys` holds only
+/// `UNIT_FLAG_PROCESS` units, so trusted `std` `UNIT_FLAG_RUN_DEPENDENT` helpers such as
+/// `std.sort` and `std.slice` that guard raw pointer ops behind `std.perf.steps() == 0` are never
+/// rejected here.
 fn linked_vm_flags_many<R: blood_core.Reads>(mut ctx: R, units: Vec<DevRow>, summaries: Map<CloseNode, UnitSummary>, target: CloseTarget, roots: Vec<blood.Hash>, want_vm_safe: Vec<bool>, extra: Map<blood.Hash, Vec<blood.Hash>>) -> Vec<VmCaseFlags> fails { blood_core.ReadFault } {
     if want_vm_safe.len() != roots.len() { fail blood_core.ReadFault.Inconsistent }
     let has_fiber = for row in units { if fiber_hook(row.id) { break true } } else { false }
