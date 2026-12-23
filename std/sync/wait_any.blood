@@ -3,9 +3,8 @@
 /// `with_timeout`, `recv_timeout`, `race` and a typed `select` build on.
 ///
 /// Waiter protocol. The slot's heap `claim` word is the waiter state: `0` is idle, and the first
-/// source to compare-and-set it `0 -> tag` wins, so exactly one source wins a round. A tag is
-/// `w << 1`, where `w` is [[WAIT_TAG_TIMEOUT]], [[WAIT_TAG_CANCEL]] or a source's index in the
-/// caller's list plus [[WAIT_TAG_FIRST]]; bit 0 is the cancel bit a scope's native cancel fire adds
+/// source to compare-and-set it `0 -> tag` wins, so exactly one source wins a round. The tag is
+/// [[WAIT_TAG_RECHECK]], [[WAIT_TAG_CANCEL]] or a source's [[wait_tag]]. Bit 0 is the cancel bit a scope adds
 /// through a futex wait node armed on the same word (`std.rt.cancel_wait_futex_node`). A send or
 /// close on a watched channel claims through the [[ChanWait]] receive-waiter hooks, and an
 /// [[InboxSignal]] claims through the inbox's own link, both claim-before-wake with a pin on the
@@ -48,7 +47,8 @@ priv const WAIT_SLOT_LIMIT: u64 = 0x4000_0000u64;
 priv const WAIT_SOURCES_MAX: u64 = 0x3FFF_FFF0u64;
 
 /// The `claim` word's tags. A source at index `i` claims `(i + WAIT_TAG_FIRST) << 1`.
-priv const WAIT_TAG_TIMEOUT: u32 = 2u32;
+/// A deadline or mixed wake ends the round without selecting a source.
+priv const WAIT_TAG_RECHECK: u32 = 2
 priv const WAIT_TAG_CANCEL: u32 = 4u32;
 priv const WAIT_TAG_FIRST: u64 = 3u64;
 /// `IoSlot.core`: `claim: u32` at `+0`, `firing: u32` at `+4`, and the private lock pair a round's
@@ -63,11 +63,14 @@ priv const WAIT_IO_SLICE_NS: u64 = 1_000_000u64;
 /// The longest virtual-time nap under VM fibers before a timed waiter re-checks its claim (an
 /// untimed one parks on it).
 priv const WAIT_FIBER_SLICE_NS: u64 = 1_000_000u64;
-/// The longest kernel wait inside a live native scope before the waiter re-checks cancellation.
-priv const WAIT_CANCEL_RECHECK_NS: u64 = 1_000_000_000u64;
+/// Recheck cancellation or a mixed claim even if its kernel wake failed.
+priv const WAIT_RECHECK_NS: u64 = 1_000_000_000
+
+/// Mixed claims only wake the next scan. During backoff they wake the claim word (cell 0).
+@derive(Copy) priv enum WaitMode { Direct, Mixed(u64) }
 
 /// How a wait round ended.
-@derive(Copy) priv enum WaitOutcome { Won { i: u32 }, TimedOut, Cancelled }
+@derive(Copy) priv enum WaitOutcome { Won { i: u32 }, NoWinner, Cancelled }
 
 /// The handle that names no source.
 pub fn WaitSource.none() -> WaitSource { WaitSource { raw: 0u64 } }
@@ -134,7 +137,8 @@ priv fn wait_claim(claim_a: u64, tag: u32) -> bool {
 ///   the slot's [[std.sys.Poller]] instead. Inboxes and channels wake the system queue through
 ///   its [[std.sys.Waker]] channel. A non-system queue or one that cannot open a wake channel
 ///   falls back to checking those sources every [[WAIT_IO_SLICE_NS]] (1 ms). A provider
-///   wrapping a system queue must return from `wait` on its wake events.
+///   wrapping a system queue must return from `wait` on its wake events. A mixed wait
+///   rechecks at least once a second in case signalling the kernel channel fails.
 ///   Readiness the queue reports for a descriptor outside the list is latched for later; while
 ///   only such descriptors are ready the waiter naps a slice between polls instead of spinning.
 /// - A slot bound to a pool worker (`std.rt.io_slot_bind`) has its `parked` bit set around every
@@ -170,12 +174,12 @@ pub fn wait_any(mut s: IoSlot, sources: [WaitSource], deadline_ns: Option<u64>) 
     let out = if scan.io {
         wait_polling(mut s, sources, deadline_ns, scan)?
     } else {
-        wait_parked(mut s, sources, deadline_ns, scan.futexy, scan.due_i, scan.due)
+        wait_parked(mut s, sources, deadline_ns, scan)
     };
     match out {
-        WaitOutcome.Won { i } => .Some(i),
-        WaitOutcome.TimedOut => .None,
-        WaitOutcome.Cancelled => fail std.tasks.Cancelled {},
+        .Won { i } => .Some(i),
+        .NoWinner => .None,
+        .Cancelled => fail std.tasks.Cancelled {},
     }
 }
 
@@ -312,11 +316,11 @@ priv fn wait_reset(claim_a: u64) {
 priv fn wait_mixed_poll(mut s: IoSlot, sources: [WaitSource], poll_cell: u64, until: Option<u64>, cap: Option<u64>) -> u64 needs { std.sys.Poll } fails { std.sys.IoError } {
     let claim_a = s.core
     wait_reset(claim_a)
-    let end = wait_register(mut s, sources, poll_cell)
+    let end = wait_register(mut s, sources, .Mixed(poll_cell))
     defer {
         // Seal the round even on a poll error. The next scan arbitrates all ready
         // sources in list order; signals stay pending and hand-offs stay in their arms.
-        let _ = wait_claim(claim_a, WAIT_TAG_TIMEOUT)
+        let _ = wait_claim(claim_a, WAIT_TAG_RECHECK)
         if end > 0 { wait_teardown(mut s, sources, end, claim_a + WAIT_CORE_FIRING) }
         wait_poll_release(poll_cell)
     }
@@ -325,7 +329,7 @@ priv fn wait_mixed_poll(mut s: IoSlot, sources: [WaitSource], poll_cell: u64, un
     io_slot_poll(mut s, wait_min_opt(span, cap))?
 }
 
-/// Drop the pin only after the last access to the slot's claim or poller.
+/// Drop the pin only after the last access to the slot's claim or retained wake cell.
 priv fn wait_fire(claim_a: u64, firing_a: u64, poll_cell: u64) {
     if poll_cell != 0 {
         wait_poll_wake(poll_cell)
@@ -353,29 +357,27 @@ priv fn wait_polling(mut s: IoSlot, sources: [WaitSource], dl: Option<u64>, scan
         // Cancellation first, so a signal sent after the cancel stays pending for a later wait. The
         // state read here also picks the kernel wait's cap below.
         let st = std.rt.cancel_scope_state();
-        if st == std.rt.CANCEL_SCOPE_CANCELLED { break WaitOutcome.Cancelled }
+        if st == std.rt.CANCEL_SCOPE_CANCELLED { break .Cancelled }
         let now: u64 = if !need_clock { 0 } else if polled || !scan.has_now { wait_clock_ns() } else { scan.now };
         if polled && wait_scan_now(mut s, sources, dl, need_clock, now).ready is .Some(i) {
-            if i == WAIT_READY_CANCELLED { break WaitOutcome.Cancelled }
-            break WaitOutcome.Won { i }
+            if i == WAIT_READY_CANCELLED { break .Cancelled }
+            break .Won { i }
         }
         let expired = match dl { .Some(d) => now >= d, .None => false };
         if expired || (wasm && polled) {
             // A cancel that landed since the check above still beats the deadline.
-            if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED { break WaitOutcome.Cancelled }
-            break WaitOutcome.TimedOut
+            if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED { break .Cancelled }
+            break .NoWinner
         }
-        let cap: Option<u64> = if st == std.rt.CANCEL_SCOPE_LIVE { .Some(WAIT_CANCEL_RECHECK_NS) } else { .None }
+        let cap: Option<u64> = if mixed || st == std.rt.CANCEL_SCOPE_LIVE { .Some(WAIT_RECHECK_NS) } else { .None }
         let poll_cell: u64 = if mixed && !idle && s.poller.is_system() { wait_poll_cell(mut s.poller) } else { 0 }
         if !idle && poll_cell == 0 { mixed = false }
         let first = if idle && mixed {
             // An unrelated level-ready fd would end another blocking poll immediately.
             // Park on the claim for the backoff, then let the scan choose in list order.
             let retry = wait_clock_ns().saturating_add(WAIT_IO_SLICE_NS)
-            match wait_parked(mut s, sources, wait_min_opt(until, .Some(retry)), true, 0, .None) {
-                .Won { i } => wait_give_back(s, sources[i.to_u64()]),
-                .Cancelled => break WaitOutcome.Cancelled,
-                .TimedOut => {},
+            if wait_parked(mut s, sources, wait_min_opt(until, .Some(retry)), scan) is .Cancelled {
+                break .Cancelled
             }
             io_slot_poll(mut s, .Some(0))?
         } else if poll_cell != 0 {
@@ -428,8 +430,8 @@ priv fn wait_nap(claim_a: u64, ns: u64) {
     std.rt.park_point(claim_a, cur, .Some(ns));
 }
 
-/// A list without a descriptor: one round of register, park, tear down.
-priv fn wait_parked(mut s: IoSlot, sources: [WaitSource], dl: Option<u64>, futexy: bool, due_i: u64, due: Option<u64>) -> WaitOutcome {
+/// Park on the claim word for a direct wait or a mixed wait's bounded backoff.
+priv fn wait_parked(mut s: IoSlot, sources: [WaitSource], dl: Option<u64>, scan: WaitScan) -> WaitOutcome {
     let claim_a = s.core;
     let firing_a = s.core + WAIT_CORE_FIRING;
     wait_reset(claim_a)
@@ -440,24 +442,25 @@ priv fn wait_parked(mut s: IoSlot, sources: [WaitSource], dl: Option<u64>, futex
     let st = std.rt.cancel_scope_state();
     if st == std.rt.CANCEL_SCOPE_CANCELLED || (st == std.rt.CANCEL_SCOPE_LIVE && !std.rt.cancel_poll_arm(node)) {
         let _ = wait_claim(claim_a, WAIT_TAG_CANCEL);
-        return WaitOutcome.Cancelled
+        return .Cancelled
     }
-    let armed_end: u64 = if futexy { wait_register(mut s, sources, 0) } else { 0 }
-    wait_block(s, claim_a, dl, due_i, due);
+    let mode: WaitMode = if scan.io { .Mixed(0) } else { .Direct }
+    let armed_end: u64 = if scan.futexy { wait_register(mut s, sources, mode) } else { 0 }
+    wait_block(s, claim_a, dl, scan.due_i, scan.due)
     // Only linked inbox/channel rows increment `firing_a`; the cancel node unregisters via `defer`.
     if armed_end > 0u64 { wait_teardown(mut s, sources, armed_end, firing_a) }
     match wait_decode(std.rt.atomic_load_at<u32>(claim_a, Ordering.Acquire)) {
-        WaitOutcome.Won { i } => {
+        .Won { i } => {
             // A cancel that overlapped the win or the timeout (say two cancels of the scope, the
             // later returning before the earlier bumps `claim`) still wins, as on the polling path: the inbox
             // signal goes back to pending, and a handed-off item stays held in its source.
             if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED {
                 wait_give_back(s, sources[i.to_u64()]);
-                WaitOutcome.Cancelled
-            } else { WaitOutcome.Won { i } }
+                .Cancelled
+            } else { .Won { i } }
         }
-        WaitOutcome.TimedOut => if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED { WaitOutcome.Cancelled } else { WaitOutcome.TimedOut },
-        WaitOutcome.Cancelled => WaitOutcome.Cancelled,
+        .NoWinner => if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED { .Cancelled } else { .NoWinner },
+        .Cancelled => .Cancelled,
     }
 }
 
@@ -477,8 +480,9 @@ priv fn wait_give_back(s: IoSlot, src: WaitSource) {
 /// Links each inbox and channel in `sources` to the waiter (each row once, however often the list
 /// names it), stopping once `claim_a` is observed non-zero. A registration that finds its source
 /// ready claims the waiter itself. Returns the exclusive upper index of armed entries (`0` if none).
-priv fn wait_register(mut s: IoSlot, sources: [WaitSource], poll_cell: u64) -> u64 {
+priv fn wait_register(mut s: IoSlot, sources: [WaitSource], mode: WaitMode) -> u64 {
     let claim_a = s.core
+    let poll_cell: u64 = match mode { .Direct => 0, .Mixed(cell) => cell }
     let armed_end: u64 = 0u64;
     for i in 0u64..sources.len() {
         if std.rt.atomic_load_at<u32>(claim_a, Ordering.Acquire) != 0u32 { break }
@@ -489,10 +493,11 @@ priv fn wait_register(mut s: IoSlot, sources: [WaitSource], poll_cell: u64) -> u
                 q.armed = true;
                 s.rows[slot] = q;
                 armed_end = i + 1u64;
+                let tag = if mode is .Direct { wait_tag(i) } else { WAIT_TAG_RECHECK }
                 if r.kind == WAIT_KIND_INBOX {
-                    inbox_link(r.cell, claim_a, poll_cell, wait_tag(i))
+                    inbox_link(r.cell, claim_a, poll_cell, tag)
                 } else {
-                    chan_arm_link(r.cell, claim_a, poll_cell, wait_tag(i))
+                    chan_arm_link(r.cell, claim_a, poll_cell, tag)
                 }
             }
         }
@@ -514,13 +519,13 @@ priv fn wait_block(s: IoSlot, claim_a: u64, dl: Option<u64>, due_i: u64, due: Op
         let span: Option<u64> = if until is .Some(u) {
             let now = wait_clock_ns();
             if u <= now {
-                let _ = wait_claim(claim_a, if due_wins { wait_tag(due_i) } else { WAIT_TAG_TIMEOUT });
+                let _ = wait_claim(claim_a, if due_wins { wait_tag(due_i) } else { WAIT_TAG_RECHECK })
                 continue
             }
             .Some(u - now)
         } else { .None };
         if std.os.target_os() == 3u8 {
-            let _ = wait_claim(claim_a, WAIT_TAG_TIMEOUT);
+            let _ = wait_claim(claim_a, WAIT_TAG_RECHECK)
             continue
         }
         io_slot_set_parked(s, true);
@@ -574,9 +579,9 @@ priv fn wait_teardown(mut s: IoSlot, sources: [WaitSource], end: u64, firing_a: 
 
 priv fn wait_decode(claim: u32) -> WaitOutcome {
     let w = (claim >> 1u32).to_u64();
-    if w >= WAIT_TAG_FIRST { WaitOutcome.Won { i: (w - WAIT_TAG_FIRST).to_u32() } }
-    else if w == (WAIT_TAG_TIMEOUT >> 1u32).to_u64() { WaitOutcome.TimedOut }
-    else { WaitOutcome.Cancelled }
+    if w >= WAIT_TAG_FIRST { .Won { i: (w - WAIT_TAG_FIRST).to_u32() } }
+    else if w == (WAIT_TAG_RECHECK >> 1).to_u64() { .NoWinner }
+    else { .Cancelled }
 }
 
 // ---- Channel arms: the ChanWait hooks without the item type ----
