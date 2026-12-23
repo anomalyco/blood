@@ -40,7 +40,7 @@ rules:
 
 ## Bounded Decoding & RFC 8949 Compliance
 
-`Options` governs decoding and validation policy (stateless `Decoder` `next`/`for_each`/typed readers enforce per-event fields plus `max_bytes` in `Decoder.new` and `allow_trailing` in `expect_end`; `Decoder.skip` enforces container and map-key policy on one item; `validate`, `Doc`, `decode_with`, and `StreamDecoder` enforce the full policy):
+`Options` governs decoding and validation policy (`Decoder.new` checks `max_bytes`, `expect_end` checks `allow_trailing`, and `Decoder` `next`/`for_each`/typed readers enforce `max_items`, `max_string_bytes` including assembled indefinite strings in `bytes`/`text`, `allow_indefinite`, and `require_canonical`, omitting `max_depth`, map-key ordering/uniqueness, and container framing; `Decoder.skip` enforces container and map-key policy on one item; `validate`, `Doc`, `decode_with`, and `StreamDecoder` enforce the full policy):
 
 | Field | Default (`Options.standard()`) | `Options.deterministic()` |
 | --- | --- | --- |
