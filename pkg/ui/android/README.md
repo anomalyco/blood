@@ -139,7 +139,7 @@ Return `surface.requests(editor_bytes, dirty) | ui.android.REQ_LIGHT_BACKGROUND`
 dark icons, or use `ui.android.REQ_DARK_BACKGROUND` for light icons. Omit both flags
 to keep the current window appearance. The flags do not change the bar colours or layout.
 
-The View reports system and keyboard insets as they change. Read `ui.android.view_insets(handle)` on resize. For a bottom dock, use the largest of the bar, cutout and keyboard insets.
+The View reports system and keyboard insets as they change. Provide `ui.AndroidViewHost` and read `ui.android.view_insets(handle)` on resize. For a bottom dock, use the largest of the bar, cutout and keyboard insets.
 
 Not covered yet: hardware keys other than Back and nested nodes (the tree is flat, in reading order).
 
