@@ -6,18 +6,27 @@
 /// [[StaticReply.close]], [[StaticReply.write_head]], [[StaticReply.into_response]], and
 /// [[serve_file]].
 ///
-/// Containment uses only `std.sys.Fs` (zero `unsafe`). Under [[SymlinkPolicy.Forbid]], the root
-/// and every intermediate segment are checked with `Fs.stat_os` (`lstat`) and the leaf is opened
-/// with `OpenHow.ReadNonBlockNoFollow` before verifying `Fs.stat_fd` is `FileKind.File`. Under
-/// [[SymlinkPolicy.WithinRoot]], paths are canonicalized with `Fs.resolve`, checked against the
-/// canonical root with `std.path.is_under_in`, opened with `ReadNonBlockNoFollow`, and verified
-/// against `Stat.file_id()` (when available on the active filesystem; best-effort when both
-/// `stat_os` and `stat_fd` omit a file ID). On Windows, prefix containment also verifies exact
-/// casing or matching directory `file_id` so per-directory case sensitivity cannot escape to a
-/// case-distinct sibling directory. Residual caveat: until `std.sys.Fs` provides handle-relative
-/// traversal (`open_at` / Windows equivalent), swapping an intermediate directory for a symlink
-/// (POSIX) or symlink/junction/reparse point (Windows) between inspection and opening leaves a
-/// TOCTOU window.
+/// **Security precondition:** `root` must be a trusted directory tree whose directories cannot be
+/// concurrently swapped for symbolic links, junctions, or reparse points by untrusted writers
+/// while serving. This module uses only `std.sys.Fs` (zero `unsafe`, no `std.os.Libc`), which is
+/// path-based and does not yet expose handle-relative traversal (`open_at` with `O_NOFOLLOW` and
+/// `O_DIRECTORY`, or a Windows handle-relative equivalent). Neither [[SymlinkPolicy.Forbid]] nor
+/// [[SymlinkPolicy.WithinRoot]] can defeat concurrent untrusted replacement of an intermediate
+/// directory (or `root` / an ancestor): both `stat_os`/`resolve` and `open_os` resolve paths
+/// separately and can observe a file outside `root` if a directory changes between calls. Closing
+/// that intermediate-directory TOCTOU requires adding handle-relative traversal to `std.sys.Fs` in
+/// a follow-up.
+///
+/// Within a trusted directory tree:
+/// - [[SymlinkPolicy.Forbid]] checks `root` and every intermediate segment with `Fs.stat_os`
+///   (`lstat`), opens the leaf with `OpenHow.ReadNonBlockNoFollow`, checks `Fs.stat_fd` is
+///   `FileKind.File`, and verifies `Stat.file_id()` matches `stat_os` (when available; asymmetric
+///   presence is rejected, and both-absent is best-effort). This rejects static symlinks and
+///   trailing-symlink swaps.
+/// - [[SymlinkPolicy.WithinRoot]] canonicalizes `root` and the candidate with `Fs.resolve`, checks
+///   containment with `std.path.is_under_in` (plus Windows exact-casing or matching directory
+///   `file_id` against per-directory case-sensitive siblings), and then applies the same
+///   `ReadNonBlockNoFollow`, `FileKind.File`, and `Stat.file_id()` verification for static trees.
 namespace http
 
 /// Outcome of evaluating RFC 9110 §13.2.2 request preconditions.
@@ -50,19 +59,40 @@ pub enum ByteRangeResult {
     Ignore,
 }
 
-/// How [[open_static_file]] and [[serve_file]] treat symbolic links.
+/// How [[open_static_file]] and [[serve_file]] treat symbolic links inside a trusted `root` tree.
+///
+/// **Hard security precondition:** both variants require `root` to be a trusted directory tree
+/// whose directories cannot be concurrently swapped for symlinks, junctions, or reparse points by
+/// untrusted writers while serving. Because `std.sys.Fs` lacks handle-relative directory opens
+/// (`open_at` + `O_NOFOLLOW` / `O_DIRECTORY`), neither variant prevents an intermediate directory
+/// swap between `stat_os`/`resolve` and `open_os` from reaching a file outside `root`.
 @derive(std.Eq, std.Show, Copy)
 pub enum SymlinkPolicy {
+    /// Rejects symlinks at `root`, every intermediate segment (`stat_os`), and the leaf
+    /// (`OpenHow.ReadNonBlockNoFollow` plus `FileKind.File` and `Stat.file_id()` verification).
+    /// Blocks static symlinks and trailing-symlink swaps, but does not prevent concurrent
+    /// intermediate-directory replacement by untrusted writers.
     Forbid,
+    /// Follows symlinks whose `Fs.resolve` target stays under the canonical `root`, then opens
+    /// the resolved path with `OpenHow.ReadNonBlockNoFollow` and checks `FileKind.File` and
+    /// `Stat.file_id()` parity. Intended for static trees; does not prevent concurrent
+    /// intermediate-directory replacement by untrusted writers.
     WithinRoot,
 }
 
 /// Per-call options for [[open_static_file]] and [[serve_file]].
+///
+/// Callers must still uphold the trusted-root precondition documented on [[SymlinkPolicy]]:
+/// `symlinks` restricts static trees (and trailing-symlink swaps) and cannot defeat concurrent
+/// untrusted directory-to-symlink/junction/reparse-point swaps until `std.sys.Fs` adds
+/// handle-relative traversal (`open_at`).
 pub struct FileOptions {
     pub index: Option<str> = .Some("index.html"),
     pub cache_control: Option<str> = .None,
     pub symlinks: SymlinkPolicy = .Forbid,
     pub redirect_trailing_slash: bool = true,
+    /// Byte ceiling enforced by [[serve_file]] (and forwarded to [[StaticReply.into_response]]) on
+    /// both `GET` and `HEAD`; selections larger than this return `413 Content Too Large`.
     pub max_buffered_bytes: u64 = 16_777_216u64,
     pub nosniff: bool = true,
     pub sniff_content_type: bool = true,
@@ -134,16 +164,22 @@ pub fn format_date(t: std.time.Timestamp) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
-/// Builds a strong RFC 9110 `ETag` (`"<len_hex>-<sec_hex>-<nsec_hex>"`) from file length and
-/// modification timestamp, omitting inode/device numbers (strong so `If-Range` works without
-/// hashing the file). Uses floor division so pre-1970 negative timestamps format cleanly without
-/// unsigned wrap (prefixed with `-`). Callers that replace files in place with identical length
-/// and preserved timestamps should supply a content-digest validator instead.
+/// Builds a weak RFC 9110 `ETag` (`W/"<len_hex>-<sec_hex>-<nsec_hex>"`) from file length and
+/// modification timestamp, omitting inode/device numbers. The tag is weak because `len` plus
+/// `mtime` is not a proven strong validator: an in-place same-size replacement within the same
+/// timestamp tick or coarser filesystem granularity can change bytes without changing metadata.
+/// `If-None-Match` (weak comparison) still yields `304 Not Modified`, while `If-Match` and
+/// `If-Range` (strong comparison, RFC 9110 §8.8.3.2, §13.1.1, §13.1.5) reject a weak `file_etag`
+/// (`If-Match` returns `412` unless `*`; `If-Range` falls back to a full `200 OK`). Uses floor
+/// division so pre-1970 negative timestamps format cleanly without unsigned wrap (prefixed with
+/// `-`). Callers needing strong `If-Match` or `If-Range` validation must supply a proven strong
+/// content-digest validator (such as SHA-256) directly to [[check_conditions]] or
+/// [[if_range_matches]].
 pub fn file_etag(len: u64, modified: std.time.Timestamp) -> str {
     let sec: i64 = std.i64.div_floor(modified.ns, STATIC_NS_PER_SEC)
     let nsec: u64 = std.i64.rem_floor(modified.ns, STATIC_NS_PER_SEC).to_u64()
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
-    out.push_byte('"')
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(34u64)
+    out.push_str("W/\"")
     out.push_hex(len, 0u64, std.enc.Case.Lower)
     out.push_byte('-')
     if sec < 0i64 {
@@ -158,7 +194,7 @@ pub fn file_etag(len: u64, modified: std.time.Timestamp) -> str {
     try {
         std.bytes.Bytes.into_str(move out)?
     } catch {
-        std.Malformed { .. } => "\"0-0-0\"",
+        std.Malformed { .. } => "W/\"0-0-0\"",
     }
 }
 
@@ -485,13 +521,22 @@ pub fn parse_byte_range(header: str, size: u64) -> ByteRangeResult {
     }
 }
 
-/// Evaluates an RFC 9110 §13.1.5 `If-Range` header against `modified` and `etag`.
+/// Evaluates an RFC 9110 §13.1.5 `If-Range` header against `etag` (ignoring `modified`).
 ///
-/// Accepts either a strong `ETag` match (rejecting weak `W/` tags) or an exact IMF-fixdate match
-/// against [[format_date]] of `modified`. Callers requiring strict RFC 9110 §8.8.2.2 weak-date
-/// rejection when a file may change multiple times within one second should pass an `ETag` or
-/// verify `modified` precedes the origination time by at least one second.
+/// Accepts only a strong `ETag` match where both `header` and `etag` are valid strong entity-tags
+/// (weak `W/` rejected on either side, no trailing bytes) with identical opaque-tag bytes.
+/// Because [[file_etag]] emits weak tags (`W/"..."`), [[open_static_file]] declines `If-Range` and
+/// serves a full `200 OK`; direct callers passing a proven strong entity-tag (such as a content
+/// digest) still match.
+///
+/// HTTP-date `If-Range` values always return `false`: under RFC 9110 §8.8.2.2 and §13.1.5, an
+/// origin server may only treat `Last-Modified` as a strong validator when it can guarantee the
+/// representation did not change more than once within the second covered by that timestamp (not
+/// merely by comparing `Last-Modified` against a later wall-clock `Date`, since a file fetched at
+/// `12:00:00.100` and replaced at `12:00:00.900` shares the same second even when resumed at
+/// `12:00:05`). Filesystem metadata alone cannot establish that guarantee.
 pub fn if_range_matches(header: str, modified: Option<std.time.Timestamp>, etag: Option<str>) -> bool {
+    let _ = modified
     let hb: [u8] = header
     let v0: u64 = 0u64
     let v1: u64 = 0u64
@@ -506,9 +551,7 @@ pub fn if_range_matches(header: str, modified: Option<std.time.Timestamp>, etag:
         let .Some((cw, cos, coe, cnext)) = parse_entity_tag(cb, 0u64, cb.len()) else { return false }
         !cw && cnext == cb.len() && std.bytes.eq(hb[os..oe], cb[cos..coe])
     } else {
-        let .Some(mod_ts) = modified else { return false }
-        let expected: str = format_date(mod_ts)
-        std.bytes.eq(hb[v0..v1], expected)
+        false
     }
 }
 
@@ -747,14 +790,31 @@ priv fn trim_root_os(root: std.path.OsPath) -> std.path.OsPath {
     trim_root_os_in(root, std.path.host_flavor())
 }
 
+priv fn file_ids_compatible(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    match (a.file_id(), b.file_id()) {
+        (.Some(aid), .Some(bid)) => aid == bid,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+priv fn open_regular_verified(path: std.path.OsPath, pre_st: std.sys.Stat) -> Option<(std.os.Fd, std.sys.Stat)> needs { std.sys.Fs } {
+    if !(pre_st.kind is .File) { return .None }
+    let .Some((file, fd_st)) = open_regular_nofollow(path) else { return .None }
+    if !file_ids_compatible(pre_st, fd_st) {
+        std.sys.Fs.close_quiet(move file)
+        return .None
+    }
+    .Some((move file, fd_st))
+}
+
 priv fn open_forbid_file(path: std.path.OsPath) -> Option<(std.os.Fd, std.sys.Stat)> needs { std.sys.Fs } {
     let st: std.sys.Stat = try {
         std.sys.Fs.stat_os(path)?
     } catch {
         std.sys.IoError { .. } => return .None,
     }
-    if !(st.kind is .File) { return .None }
-    open_regular_nofollow(path)
+    open_regular_verified(path, st)
 }
 
 priv fn open_regular_nofollow(path: std.path.OsPath) -> Option<(std.os.Fd, std.sys.Stat)> needs { std.sys.Fs } {
@@ -843,7 +903,7 @@ priv fn open_forbid(
         },
         .File => {
             if requires_dir { return .Missing }
-            match open_regular_nofollow(leaf_path) {
+            match open_regular_verified(leaf_path, leaf_st) {
                 .Some((file, stat)) => .Opened { file, stat, name: leaf_name },
                 .None => .Missing,
             }
@@ -853,28 +913,7 @@ priv fn open_forbid(
 }
 
 priv fn open_verified_resolved(resolved: str) -> Option<(std.os.Fd, std.sys.Stat)> needs { std.sys.Fs } {
-    let os_path: std.path.OsPath = std.path.OsPath.from_str(resolved)
-    let pre_st: std.sys.Stat = try {
-        std.sys.Fs.stat_os(os_path)?
-    } catch {
-        std.sys.IoError { .. } => return .None,
-    }
-    if !(pre_st.kind is .File) { return .None }
-    let .Some((file, fd_st)) = open_regular_nofollow(os_path) else { return .None }
-    match (pre_st.file_id(), fd_st.file_id()) {
-        (.Some(pid), .Some(fid)) => {
-            if fid != pid {
-                std.sys.Fs.close_quiet(move file)
-                return .None
-            }
-        },
-        (.None, .None) => {},
-        _ => {
-            std.sys.Fs.close_quiet(move file)
-            return .None
-        },
-    }
-    .Some((move file, fd_st))
+    open_forbid_file(std.path.OsPath.from_str(resolved))
 }
 
 /// On Windows, `is_under_in` folds ASCII case; verify that the matched root prefix is either
@@ -1084,23 +1123,43 @@ priv fn with_utf8_charset(bare: str) -> str {
     }
 }
 
+priv fn head_sized_copy(move res: Response) -> Response {
+    let Response { status, content_type, headers, body } = move res
+    let n: u64 = body.len()
+    let head_body: Body = if n > 0u64 { Body.SizedEmpty(n) } else { Body.Empty }
+    Response { status, content_type, headers, body: head_body }
+}
+
 priv fn plain_status_reply(status: u16, is_head: bool) -> Response {
-    if is_head { Response.empty(status) } else { Response.status(status) }
+    let res: Response = Response.status(status)
+    if is_head { head_sized_copy(move res) } else { res }
 }
 
 /// Resolves and opens `raw_path` beneath `root` for `req`, returning either a ready-to-send
 /// control response (`304`, `308`, `404`, `405`, `412`, `416`, `500`) or `StaticReply.File`
 /// holding a verified regular-file descriptor and exact byte range metadata.
 ///
+/// **Hard security precondition:** `root` must be a trusted directory tree whose directories
+/// cannot be concurrently swapped for symlinks, junctions, or reparse points by untrusted writers
+/// while serving (see [[SymlinkPolicy]]).
+///
 /// `raw_path` must be the raw, undecoded sub-path (matching `req.path()` / `req.param()`): each
 /// `/`-separated segment is percent-decoded once via `std.url.decode_segment`. Directory listings
-/// are never generated. `Range` headers are applied only to `GET` (ignored on `HEAD` per
-/// RFC 9110 §14.2). `Content-Type` is derived from the requested filename (or configured `index`),
-/// not a resolved symlink target (known `text/*` extensions append `; charset=utf-8` without
-/// reading the body for BOMs), falling back to `std.mime.sniff` (`scriptable: false`) on
-/// unknown extensions (omitting `; charset=utf-8` on sniffed UTF-16 BOMs). Does not require
-/// `std.sys.Clock`, so future filesystem modification times
-/// are not clamped to message origination time.
+/// are never generated. `ETag` values are produced by [[file_etag]] (weak `W/"..."`), so
+/// `If-None-Match` still yields `304`, `If-Match` matches only `*`, and `If-Range` (whether weak
+/// entity-tag, strong entity-tag, or HTTP-date, which cannot be proven strong under RFC 9110
+/// §8.8.2.2 from filesystem metadata alone) falls back to a full `200 OK`; plain `Range` without
+/// `If-Range` still yields `206 Partial Content` on `GET`
+/// (`Range` is ignored on `HEAD` per RFC 9110 §14.2). `Content-Type` is derived from the requested
+/// filename (or configured `index`), not a resolved symlink target (known `text/*` extensions
+/// append `; charset=utf-8` without reading the body for BOMs), falling back to `std.mime.sniff`
+/// (`scriptable: false`) on unknown extensions (omitting `; charset=utf-8` on sniffed UTF-16
+/// BOMs). `304 Not Modified` returns `Response.empty(304)` so `Content-Type` is omitted on the
+/// wire by [[write_response]] and `Exchange`. On `HEAD`, control replies with a representation
+/// (`308`, `404`, `412`, `416`, `500`) carry [[Body.SizedEmpty]] matching the equivalent `GET`
+/// `Content-Length` and `Content-Type` with zero buffered bytes, and must be serialized under
+/// `BodyMode.HeadOnly` (or `Exchange` `HEAD` handling). Does not require `std.sys.Clock`, so
+/// future filesystem modification times are not clamped to message origination time.
 pub fn open_static_file(
     root: std.path.OsPath,
     raw_path: str,
@@ -1164,11 +1223,8 @@ priv fn open_static_finalize(
     match check_conditions(req.wire(), rx, .Some(modified), .Some(etag.clone())) {
         .PreconditionFailed => {
             std.sys.Fs.close_quiet(move file)
-            let res: Response = if is_head {
-                Response.empty(412u16)
-            } else {
-                Response.text(412u16, "Precondition Failed\n")
-            }
+            let base: Response = Response.text(412u16, "Precondition Failed\n")
+            let res: Response = if is_head { head_sized_copy(move base) } else { base }
             return .Reply(move res)
         },
         .NotModified => {
@@ -1213,11 +1269,8 @@ priv fn open_static_finalize(
                     .Unsatisfiable => {
                         std.sys.Fs.close_quiet(move file)
                         let cr: str = "bytes */${total_len}"
-                        let res: Response = if is_head {
-                            Response.empty(416u16)
-                        } else {
-                            Response.text(416u16, "Range Not Satisfiable\n")
-                        }
+                        let base: Response = Response.text(416u16, "Range Not Satisfiable\n")
+                        let res: Response = if is_head { head_sized_copy(move base) } else { base }
                         return .Reply(res.with_header("Content-Range", cr))
                     },
                     .None | .Ignore => {},
@@ -1406,17 +1459,17 @@ priv fn file_into_response(
     if !file_slice_matches_head(head, offset, len) {
         return plain_status_reply(500u16, head.is_head)
     }
-    if head.is_head {
-        return build_file_response(head, Body.Empty)
-    }
     if len > max_bytes {
-        return Response.status(413u16)
+        return plain_status_reply(413u16, head.is_head)
+    }
+    if offset > std.sys.MAX_FILE_LEN || len > std.sys.MAX_FILE_LEN - offset {
+        return plain_status_reply(500u16, head.is_head)
     }
     if len == 0u64 {
         return build_file_response(head, Body.Empty)
     }
-    if offset > std.sys.MAX_FILE_LEN || len > std.sys.MAX_FILE_LEN - offset {
-        return Response.status(500u16)
+    if head.is_head {
+        return build_file_response(head, Body.SizedEmpty(len))
     }
     let init_cap: u64 = if len < STATIC_INIT_CAP { len } else { STATIC_INIT_CAP }
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(init_cap)
@@ -1438,12 +1491,16 @@ priv fn file_into_response(
 
 /// Consumes `r` (closing any open descriptor) and converts it into a buffered [[Response]].
 ///
-/// For `GET`, returns `413 Content Too Large` when the selected byte count exceeds `max_bytes`,
-/// and `500 Internal Server Error` if the file shrinks mid-read or fails to read. For `HEAD`,
-/// skips reading file bytes and returns `Body.Empty` — note that [[write_response]] currently
-/// derives `Content-Length` from `body.as_bytes().len()`, so callers needing an exact `HEAD`
-/// `Content-Length` or zero-copy streaming should call [[open_static_file]] and
-/// [[StaticReply.write_head]] directly.
+/// For both `GET` and `HEAD`, returns `413 Content Too Large` when the selected byte count exceeds
+/// `max_bytes` (so `HEAD` matches `GET`'s status selection). For `GET`, returns `500 Internal
+/// Server Error` if the file shrinks mid-read or fails to read. For `HEAD`, skips reading file
+/// bytes and returns `Body.Empty` when `len == 0` or `Body.SizedEmpty(len)` when `len > 0` (and
+/// returns `Body.SizedEmpty` on `413`/`500` matching `GET`'s declared `Content-Length` and
+/// `Content-Type`), so [[write_response]] under `BodyMode.HeadOnly` and `Exchange` `HEAD`
+/// responses emit the exact `Content-Length` without reading or sending body bytes. Serializing a
+/// non-zero `Body.SizedEmpty` as a full body (`BodyMode.Full`) fails closed with `500 Internal
+/// Server Error` and `Content-Length: 0`. Callers that need zero-copy streaming or files larger
+/// than `max_bytes` should call [[open_static_file]] and [[StaticReply.write_head]] directly.
 pub fn StaticReply.into_response(move r: StaticReply, max_bytes: u64) -> Response needs { std.sys.Fs } {
     match move r {
         .Reply(res) => res,
@@ -1452,7 +1509,11 @@ pub fn StaticReply.into_response(move r: StaticReply, max_bytes: u64) -> Respons
 }
 
 /// Serves a static file beneath `root` for `req` into a buffered [[Response]], capped at
-/// `options.max_buffered_bytes`.
+/// `options.max_buffered_bytes` on both `GET` and `HEAD`.
+///
+/// **Hard security precondition:** `root` must be a trusted directory tree whose directories
+/// cannot be concurrently swapped for symlinks, junctions, or reparse points by untrusted writers
+/// while serving (see [[SymlinkPolicy]]).
 pub fn serve_file(
     root: std.path.OsPath,
     raw_path: str,
