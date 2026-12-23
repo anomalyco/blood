@@ -62,9 +62,10 @@ priv struct ThreadBasicInfo {
     suspend_count: i32 = 0,
     sleep_s: i32 = 0,
 }
-/// `THREAD_BASIC_INFO`, and its size in 32-bit words.
+/// `THREAD_BASIC_INFO`, its size in 32-bit words, and `TH_STATE_RUNNING` in its `run_state`.
 priv const DARWIN_THREAD_BASIC_INFO: i32 = 3;
 priv const DARWIN_THREAD_BASIC_INFO_WORDS: u32 = 10;
+priv const DARWIN_THREAD_RUNNING: i32 = 1;
 
 /// `pthread_attr_*` on an attribute block the caller owns: thread-safe.
 @target(os = "linux", os = "macos")
@@ -288,8 +289,9 @@ priv const ST_CPU_CLOCK: u64 = 24;
 /// slot holding a token ([[pool_sample_holders]]).
 priv const ST_MOVES: u64 = 32;
 priv const ST_CPU_NS: u64 = 40;
-/// The CPU time from which a token holder counts as awake between two samples (200 ms or more). One
-/// turn on a CPU is longer, so a thread that computes is only below it when it got no turn at all.
+/// The CPU time from which a token holder counts as awake between two samples (200 ms or more). A thread
+/// that computes stays below it only when a busy machine gives it no turn, and then it is ready to run
+/// ([[thread_is_ready]]).
 priv const POOL_AWAKE_CPU_NS: u64 = 2_000_000;
 priv const POOL_INJ_POLL_TICK: u64 = 61;
 /// Maximum extra same-scope jobs [[pool_inj_take_batch_on]] moves into an idle detached worker's
@@ -3118,21 +3120,47 @@ priv fn thread_cpu_ns(clock: u64) -> u64 {
         let rc: i32 = provide { std.rt.RtSys } { std.rt.RtSys.clock_gettime(clock.to_u32().to_i32(), mut ts) };
         if rc != 0 { 0u64 } else { ts.sec.to_u64() * 1_000_000_000u64 + ts.nsec.to_u64() }
     } else if os == 1u8 {
-        let info = ThreadBasicInfo {};
-        let words: u32 = DARWIN_THREAD_BASIC_INFO_WORDS;
-        let rc: i32 = provide { ThreadClockSys } {
-            ThreadClockSys.basic_info(clock.to_u32(), DARWIN_THREAD_BASIC_INFO, mut info, mut words)
-        };
-        if rc != 0 { return 0u64 }
+        let info: ThreadBasicInfo = darwin_thread_info(clock);
         (info.user_s + info.system_s).to_u64() * 1_000_000_000u64 + (info.user_us + info.system_us).to_u64() * 1_000u64
     } else {
         0u64
     }
 }
 
+/// What Darwin says about the thread with Mach port `port`: nothing but zeroes once it is gone.
+priv fn darwin_thread_info(port: u64) -> ThreadBasicInfo {
+    let info = ThreadBasicInfo {};
+    if std.os.target_os() == 1u8 {
+        let words: u32 = DARWIN_THREAD_BASIC_INFO_WORDS;
+        let rc: i32 = provide { ThreadClockSys } {
+            ThreadClockSys.basic_info(port.to_u32(), DARWIN_THREAD_BASIC_INFO, mut info, mut words)
+        };
+        if rc != 0 { return ThreadBasicInfo {} }
+    }
+    info
+}
+
+/// Whether the thread with CPU clock `clock` is running, or would be if the machine had a CPU for it.
+/// `false` when nobody can say.
+@overflow(wrap)
+priv fn thread_is_ready(clock: u64) -> bool {
+    if clock == 0u64 { return false }
+    let os: u8 = std.os.target_os();
+    if os == 0u8 {
+        // Above its three low bits a thread's clock id is the complement of the kernel's thread id.
+        let tid: i32 = (clock.to_u32().to_i32() >> 3) ^ -1;
+        // `tid (name) state ..`, where the name may hold any character.
+        let stat: str = provide { std.os.Libc } { std.sys.telemetry_read_small("/proc/self/task/$tid/stat") };
+        let name_end: u64 = stat.rfind(")") ?? return false;
+        name_end + 2u64 < stat.len() && stat.byte(name_end + 2u64) == 'R'
+    } else {
+        os == 1u8 && darwin_thread_info(clock).run_state == DARWIN_THREAD_RUNNING
+    }
+}
+
 /// Samples every token holder on `page`. Answers how many are stalled: since the last sample they
 /// ended no job and took no token. And how many of those are asleep, in a call the runtime was not told
-/// about: they also used next to no CPU. Only the rescue thread calls it.
+/// about: they also used next to no CPU, and are not waiting for one. Only the rescue thread calls it.
 @overflow(wrap)
 priv fn pool_sample_holders(page: u64) -> (u64, u64) {
     let stalled: u64 = 0;
@@ -3144,11 +3172,13 @@ priv fn pool_sample_holders(page: u64) -> (u64, u64) {
             if held == 0u64 { break }
             let st: u64 = pool_stats_at(page, (ci << 6u64) + held.trailing_zeros());
             let moves: u64 = pool_ld(st + ST_COMPLETED) + pool_ld(st + ST_TAKEN);
-            let cpu: u64 = thread_cpu_ns(pool_ld(st + ST_CPU_CLOCK));
+            let clock: u64 = pool_ld(st + ST_CPU_CLOCK);
+            let cpu: u64 = thread_cpu_ns(clock);
             if moves == pool_ld(st + ST_MOVES) {
                 stalled = stalled + 1u64;
                 let before: u64 = pool_ld(st + ST_CPU_NS);
-                if cpu != 0u64 && before != 0u64 && cpu - before < POOL_AWAKE_CPU_NS { asleep = asleep + 1u64 }
+                let idle: bool = cpu != 0u64 && before != 0u64 && cpu - before < POOL_AWAKE_CPU_NS;
+                if idle && !thread_is_ready(clock) { asleep = asleep + 1u64 }
             }
             std.rt.atomic_store_at<u64>(st + ST_MOVES, moves, std.sync.Ordering.Relaxed);
             std.rt.atomic_store_at<u64>(st + ST_CPU_NS, cpu, std.sync.Ordering.Relaxed);
@@ -3171,6 +3201,15 @@ priv fn pool_lent_due(page: u64, target: u64, lent: u64, starved: bool) -> u64 {
     let (stalled, asleep) = pool_sample_holders(page);
     let due: u64 = std.num.min(asleep, sub_sat_u64(stalled + 1u64, target));
     if starved || due < lent { due } else { lent }
+}
+
+/// Puts on loan what [[pool_lent_due]] says. The rescue thread's next pass, asked for here, puts a new
+/// token to use; one that is no longer on loan goes back at a job boundary ([[pool_p_over]]).
+priv fn pool_lend(page: u64, target: u64, lent: u64, starved: bool) {
+    let due: u64 = pool_lent_due(page, target, lent, starved);
+    if due == lent { return () }
+    std.rt.atomic_store_at<u64>(page + POOL_LENT_OFF, due, std.sync.Ordering.SeqCst);
+    if due > lent { std.rt.atomic_store_at<u32>(page + POOL_RESCUE_NEEDED_OFF, 1, std.sync.Ordering.SeqCst) }
 }
 
 /// Slot `me` just took a token with a `SeqCst` RMW: counts it for [[pool_sample_holders]] and makes
@@ -3434,17 +3473,17 @@ priv fn pool_rescue_loop(page: u64) {
             // suspending it would let `pool_p_handoff` wake/spawn past `pool_width`.
             // Blocking waits release `P` synchronously via `enter_blocking` / `pool_wait`.
             // A carrier in a call the runtime was not told about keeps its `P` too, so the pool lends
-            // another ([[pool_lent_due]]). The next pass, asked for here, puts it to use; one that
-            // ended is given back at a job boundary ([[pool_p_over]]).
+            // another.
             let target: u64 = pool_target_on(page);
             let lent: u64 = pool_ld(page + POOL_LENT_OFF);
-            let due: u64 = if p_held < target {
-                0
+            if p_held < target {
+                if lent != 0 { std.rt.atomic_store_at<u64>(page + POOL_LENT_OFF, 0, std.sync.Ordering.SeqCst) }
             } else if sampled_ctl {
-                pool_lent_due(page, target, lent, queued && p_held >= target + lent)
-            } else { lent };
-            if due != lent { std.rt.atomic_store_at<u64>(page + POOL_LENT_OFF, due, std.sync.Ordering.SeqCst) }
-            if due > lent { std.rt.atomic_store_at<u32>(page + POOL_RESCUE_NEEDED_OFF, 1, std.sync.Ordering.SeqCst) }
+                let starved: bool = queued && p_held >= target + lent;
+                if rt_try_run(rt_job_parts_fn(|| -> () { pool_lend(page, target, lent, starved) })) != 0 {
+                    unwind_recover_self_locks(page, pool_tid())
+                }
+            }
             let ka_enc: u64 = pool_keepalive_encode(tick.keepalive_ns);
             if ka_enc != last_ka_enc {
                 std.rt.atomic_store_at<u64>(page + POOL_KEEPALIVE_NS_OFF, ka_enc, std.sync.Ordering.Release);
