@@ -37,6 +37,7 @@ extern "C" {
 #define BLOOD_ANDROID_EV_COMMIT      16u
 #define BLOOD_ANDROID_EV_A11Y_ACTION 17u
 #define BLOOD_ANDROID_EV_KEY_UP      18u
+#define BLOOD_ANDROID_EV_DRAG_START  20u  // BloodView: first sample past touch slop
 
 // Request bitfield returned by blood_android_event (matching ui.android.Surface.requests).
 // Bits 8..31 carry the active editor's UTF-8 byte budget (0 closes the IME session).

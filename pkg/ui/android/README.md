@@ -146,6 +146,38 @@ It adds:
 - a real `EditText` over the focused field, so suggestions, composition, selection handles and the clipboard work
 - fling, Back through `onBack()`, saved state, and a new renderer after device loss
 
+Build the View and its Blood library together. The first movement past Android
+touch slop sends event 20 through `ui.android.route` or `route_with`. Blood uses
+the captured control to choose drag or scroll. The View keeps MotionEvent history
+in VelocityTracker and advances OverScroller on the display clock.
+
+Blood supplies the native input type and the virtual node's action mask (bytes
+58–59 in the Android projection). The View applies each batch directly. Calling
+each setter via JNI would add a crossing per property and require raw object
+handles in the layout code. Android delivers text changes, animation progress
+and accessibility queries through framework callbacks.
+
+Blood projects visible parents in declaration order and routes accessibility page
+actions to the scroll container ID. The View bridge passes the existing node buffer
+through unchanged. Android requires an AccessibilityNodeProvider subclass for node
+queries and actions; the JNI bindings call existing methods but cannot implement
+that callback class. Scroll events include the current and maximum Y in pixels.
+The node extras expose these as `blood.scrollY` and `blood.maxScrollY`; Android's
+RangeInfo would make TalkBack announce the container as a progress bar.
+
+### Checking with TalkBack
+
+With a heading, a disabled button, a checked switch and a native field on
+screen, try both swipe navigation and touch exploration. Check the state in
+speech and the focus rectangle on screen. Swipe past the last visible row of
+a narrow nested list: the next row should appear without moving the outer page.
+Explore the field and check for a single edit box. Double-tap a button to open
+a full-page overlay and verify that the covered controls leave the tree. When
+the focused dismiss button disappears, focus should return to a visible node.
+A tree dump alone cannot verify hover routing, actual speech or the rectangle.
+
+### Linking the View host
+
 The app library exports the same four `AndroidApp.h` functions. In `c_sources`, list `android/host/view_host.c` instead of `android/host/native_activity.c`. A Blood `cdylib` hides C symbols, so forward `JNI_OnLoad` from the app, and add it and `blood_android_view_onload` to `ffi.symbols`:
 
 ```blood
@@ -172,8 +204,6 @@ dark icons, or use `ui.android.REQ_DARK_BACKGROUND` for light icons. Omit both f
 to keep the current window appearance. The flags do not change the bar colours or layout.
 
 The View reports system and keyboard insets as they change. Provide `ui.AndroidViewHost` and read `ui.android.view_insets(handle)` on resize. For a bottom dock, use the largest of the bar, cutout and keyboard insets.
-
-Not covered yet: hardware keys other than Back and nested nodes (the tree is flat, in reading order).
 
 ## Check & test
 

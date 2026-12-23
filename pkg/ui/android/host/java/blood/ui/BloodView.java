@@ -2,33 +2,18 @@ package blood.ui;
 
 import android.content.Context;
 import android.os.Build;
-import android.view.DisplayCutout;
-import android.view.WindowInsets;
-import android.view.WindowInsetsAnimation;
 import android.content.res.TypedArray;
 import android.graphics.Rect;
 import android.graphics.Region;
 import android.os.Bundle;
-import android.os.Parcel;
 import android.os.Parcelable;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
-import android.view.Choreographer;
-import android.view.KeyEvent;
-import android.view.MotionEvent;
-import android.view.SurfaceHolder;
-import android.view.SurfaceView;
-import android.view.VelocityTracker;
-import android.view.View;
-import android.view.WindowInsetsController;
-import android.view.ViewConfiguration;
-import android.view.accessibility.AccessibilityEvent;
-import android.view.accessibility.AccessibilityManager;
-import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.*;
+import android.view.accessibility.*;
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction;
-import android.view.accessibility.AccessibilityNodeProvider;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
@@ -39,7 +24,7 @@ import android.widget.OverScroller;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.HashMap;
 import java.util.List;
 
@@ -54,19 +39,18 @@ import java.util.List;
 public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Choreographer.FrameCallback {
     /** Wire events, see AndroidApp.h. */
     static final int TICK = 1, RESIZE = 2, MOVE = 3, DOWN = 4, UP = 5, SCROLL = 6, KEY = 7, BLUR = 12, FOCUS = 13,
-            PREEDIT = 15, COMMIT = 16, A11Y_ACTION = 17;
+            PREEDIT = 15, COMMIT = 16, A11Y_ACTION = 17, DRAG_START = 20;
     private static final int KEY_ENTER = 13, KEY_ESCAPE = 27;
     private static final long WANTS_FRAME = 1, WANTS_KEYBOARD = 2, HANDLED = 8, GRABBED = 16,
             RETRY = 1L << 32, NODES = 1L << 33, TRAPPED = 1L << 34, LOST = 1L << 35, SPEECH = 1L << 36;
     private static final long LIGHT_BACKGROUND = 32, DARK_BACKGROUND = 64;
-    private static final int ROLE_GROUP = 0, ROLE_GRID = 1, ROLE_SCROLL_VIEW = 2, ROLE_LIST = 3, ROLE_HEADING = 5,
-            ROLE_BUTTON = 7, ROLE_TEXT_FIELD = 8, ROLE_SWITCH = 9;
+    private static final int ROLE_HEADING = 5, ROLE_TEXT_FIELD = 8, ROLE_SWITCH = 9;
     private static final int CHECKED = 1, SELECTED = 4, DISABLED = 8;
     private static final int NODE_BYTES = 64;
 
     private static final class Node {
         long id;
-        int virtualId, role, flags;
+        int virtualId, parent, role, flags, actions, offset, limit;
         final Rect bounds = new Rect();
         String label, value;
     }
@@ -77,18 +61,17 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
     private final int slop, minFling, maxFling;
     private final OverScroller fling;
     private final AccessibilityManager accessibility;
-    private final Tree tree = new Tree();
     private final AccessibilityManager.AccessibilityStateChangeListener stateListener = enabled -> {
         // A service may attach while Blood is idle. Request a fresh layout before its first query.
         if (enabled) resize();
     };
     private final HashMap<Long, Integer> virtualIds = new HashMap<>();
-    private List<Node> nodes = new ArrayList<>();
+    private LinkedHashMap<Integer, Node> nodes = new LinkedHashMap<>();
     private long ptr;
     private Node plainField;
     private byte[] restored;
-    private boolean ready, framePosted, stopped, dragging, grabbed, sliding;
-    private int width, height, pointer = -1, flingY, a11yFocus = View.NO_ID, a11yHover = View.NO_ID;
+    private boolean ready, framePosted, stopped;
+    private int width, height, pointer = -1, gesture, flingY, a11yFocus = View.NO_ID, a11yHover = View.NO_ID;
     private float downX, downY, lastY;
     private VelocityTracker velocity;
 
@@ -105,6 +88,7 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
         // The nodes hang from the surface, beside the editor, so no view has both real and virtual children.
         surface.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
         surface.setAccessibilityDelegate(new AccessibilityDelegate() {
+            private final Tree tree = new Tree();
             @Override public AccessibilityNodeProvider getAccessibilityNodeProvider(View host) { return tree; }
         });
         surface.getHolder().addCallback(this);
@@ -327,71 +311,48 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
     // Touch.
 
     @Override public boolean onTouchEvent(MotionEvent e) {
-        float x = e.getX(), y = e.getY();
-        switch (e.getActionMasked()) {
-            case MotionEvent.ACTION_DOWN:
-                boolean stoppedFling = !fling.isFinished();
-                fling.forceFinished(true);
-                pointer = e.getPointerId(0);
-                downX = x;
-                downY = lastY = y;
-                dragging = stoppedFling;
-                velocity = VelocityTracker.obtain();
-                velocity.addMovement(e);
-                sliding = false;
-                grabbed = !dragging && (send(DOWN, 0, fixed(x), fixed(y), null) & GRABBED) != 0;
-                return true;
-            case MotionEvent.ACTION_MOVE: {
-                int i = e.findPointerIndex(pointer);
-                if (i < 0) return true;
-                velocity.addMovement(e);
-                x = e.getX(i);
-                y = e.getY(i);
-                if (!dragging && !sliding && Math.hypot(x - downX, y - downY) > slop) {
-                    getParent().requestDisallowInterceptTouchEvent(true);
-                    // Sideways on a control with on_drag moves the control; anything else scrolls.
-                    sliding = grabbed && Math.abs(x - downX) > Math.abs(y - downY);
-                    dragging = !sliding;
-                    if (dragging) send(BLUR, 0, fixed(downX), fixed(downY), null);
-                }
-                if (sliding) send(MOVE, 0, fixed(x), fixed(y), null);
-                if (dragging && y != lastY) send(SCROLL, 0, 0, fixed(y - lastY), null);
-                lastY = y;
-                return true;
-            }
-            case MotionEvent.ACTION_POINTER_UP:
-                if (e.getPointerId(e.getActionIndex()) != pointer) return true;
-                // The tracked finger left: end the gesture here. Falls through.
-            case MotionEvent.ACTION_UP: {
-                if (pointer < 0) return true;
-                if (dragging) {
-                    velocity.computeCurrentVelocity(1000, maxFling);
-                    int v = (int) velocity.getYVelocity(pointer);
-                    if (Math.abs(v) > minFling) {
-                        flingY = 0;
-                        fling.fling(0, 0, 0, v, 0, 0, Integer.MIN_VALUE, Integer.MAX_VALUE);
-                        postFrame();
-                    }
-                } else {
-                    send(UP, 0, fixed(x), fixed(y), null);
-                }
-                endTouch();
-                return true;
-            }
-            case MotionEvent.ACTION_CANCEL:
-                if (pointer >= 0) send(BLUR, 0, fixed(downX), fixed(downY), null);
-                endTouch();
-                return true;
-            default:
-                return true;
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            pointer = e.getPointerId(0);
+            downX = e.getX();
+            downY = lastY = e.getY();
+            gesture = fling.isFinished() ? DOWN : SCROLL;
+            fling.forceFinished(true);
+            velocity = VelocityTracker.obtain();
+            velocity.addMovement(e);
+            if (gesture == DOWN) send(DOWN, 0, fixed(downX), fixed(downY), null);
+            return true;
         }
-    }
-
-    private void endTouch() {
+        if (pointer < 0) return true;
+        int i = e.findPointerIndex(pointer);
+        if (action == MotionEvent.ACTION_MOVE && i >= 0) {
+            velocity.addMovement(e);
+            float x = e.getX(i), y = e.getY(i);
+            if (gesture == DOWN && Math.hypot(x - downX, y - downY) > slop) {
+                getParent().requestDisallowInterceptTouchEvent(true);
+                gesture = (send(DRAG_START, 0, fixed(x), fixed(y), null) & GRABBED) != 0 ? MOVE : SCROLL;
+            } else if (gesture == MOVE) send(MOVE, 0, fixed(x), fixed(y), null);
+            if (gesture == SCROLL && y != lastY) send(SCROLL, 0, 0, fixed(y - lastY), null);
+            lastY = y;
+            return true;
+        }
+        if (action == MotionEvent.ACTION_CANCEL) {
+            send(BLUR, 0, fixed(downX), fixed(downY), null);
+        } else if (action == MotionEvent.ACTION_UP || (action == MotionEvent.ACTION_POINTER_UP && i == e.getActionIndex())) {
+            if (gesture == SCROLL) {
+                velocity.computeCurrentVelocity(1000, maxFling);
+                int v = (int) velocity.getYVelocity(pointer);
+                if (Math.abs(v) > minFling) {
+                    flingY = 0;
+                    fling.fling(0, 0, 0, v, 0, 0, Integer.MIN_VALUE, Integer.MAX_VALUE);
+                    postFrame();
+                }
+            } else if (i >= 0) send(UP, 0, fixed(e.getX(i)), fixed(e.getY(i)), null);
+        } else return true;
         pointer = -1;
-        dragging = grabbed = sliding = false;
-        if (velocity != null) velocity.recycle();
+        velocity.recycle();
         velocity = null;
+        return true;
     }
 
     private final HashMap<Long, Field> fields = new HashMap<>();
@@ -593,7 +554,7 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
         long focusId = b.getLong(0);
         plainField = null;
         int count = b.getInt(8), text = 16 + count * NODE_BYTES;
-        List<Node> next = new ArrayList<>(count);
+        LinkedHashMap<Integer, Node> next = new LinkedHashMap<>(count);
         for (int i = 0; i < count; i++) {
             int at = 16 + i * NODE_BYTES;
             Node n = new Node();
@@ -605,23 +566,23 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
             n.value = new String(raw, text + b.getInt(at + 40), b.getInt(at + 44), StandardCharsets.UTF_8);
             n.role = raw[at + 56];
             n.flags = raw[at + 57];
+            n.actions = b.getShort(at + 58);
+            if ((n.actions & (AccessibilityNodeInfo.ACTION_SCROLL_FORWARD | AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)) != 0) {
+                n.offset = Math.round(b.getInt(at + 48) * density / 16);
+                n.limit = Math.round(b.getInt(at + 52) * density / 16);
+            }
             if (fields.containsKey(n.id)) continue;
             if (n.id == focusId && n.role == ROLE_TEXT_FIELD) plainField = n;
-            next.add(n);
+            int parent = virtualIds.getOrDefault(b.getLong(at + 8), View.NO_ID);
+            n.parent = next.containsKey(parent) ? parent : View.NO_ID;
+            next.put(n.virtualId, n);
+        }
+        if (a11yFocus != View.NO_ID && !next.containsKey(a11yFocus)) {
+            announce(a11yFocus, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED);
+            a11yFocus = View.NO_ID;
         }
         nodes = next;
-        if (accessibility.isEnabled()) {
-            AccessibilityEvent e = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
-            e.setContentChangeTypes(AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE);
-            e.setSource(surface);
-            e.setPackageName(getContext().getPackageName());
-            requestSendAccessibilityEvent(surface, e);
-        }
-    }
-
-    private Node node(int virtualId) {
-        for (Node n : nodes) if (n.virtualId == virtualId) return n;
-        return null;
+        if (accessibility.isEnabled()) surface.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
     }
 
     private void announce(int virtualId, int type) {
@@ -629,8 +590,11 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
         AccessibilityEvent e = AccessibilityEvent.obtain(type);
         e.setSource(surface, virtualId);
         e.setPackageName(getContext().getPackageName());
-        Node n = node(virtualId);
-        if (n != null) e.getText().add(n.label);
+        Node n = nodes.get(virtualId);
+        if (n != null && type == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
+            e.setScrollY(n.offset);
+            e.setMaxScrollY(n.limit);
+        } else if (n != null) e.getText().add(n.label);
         requestSendAccessibilityEvent(surface, e);
         // The window, not Blood, draws the frame around the focused node: see gatherTransparentRegion.
         requestLayout();
@@ -659,7 +623,7 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
         }
         int at = View.NO_ID;
         if (e.getActionMasked() != MotionEvent.ACTION_HOVER_EXIT) {
-            for (Node n : nodes) if (n.bounds.contains((int) e.getX(), (int) e.getY())) at = n.virtualId;
+            for (Node n : nodes.values()) if (!n.label.isEmpty() && n.bounds.contains((int) e.getX(), (int) e.getY())) at = n.virtualId;
         }
         if (at != a11yHover) {
             int old = a11yHover;
@@ -670,34 +634,27 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
         return true;
     }
 
-    private static String className(int role) {
-        switch (role) {
-            case ROLE_GROUP: return "android.view.ViewGroup";
-            case ROLE_GRID: return "android.widget.GridView";
-            case ROLE_SCROLL_VIEW: return "android.widget.ScrollView";
-            case ROLE_LIST: return "android.widget.ListView";
-            case ROLE_BUTTON: return "android.widget.Button";
-            case ROLE_TEXT_FIELD: return "android.widget.EditText";
-            case ROLE_SWITCH: return "android.widget.Switch";
-            default: return "android.widget.TextView";
-        }
-    }
+    // Indexed by UI_A11Y_ROLE_* in ui_host_abi.h.
+    private static final String[] CLASSES = {
+        "android.view.ViewGroup", "android.widget.GridView", "android.widget.ScrollView", "android.widget.ListView",
+        "android.widget.TextView", "android.widget.TextView", "android.widget.TextView", "android.widget.Button",
+        "android.widget.EditText", "android.widget.Switch", "android.view.ViewGroup", "android.view.View"
+    };
 
     private final class Tree extends AccessibilityNodeProvider {
+        private android.widget.Switch labels;
+
         @Override public AccessibilityNodeInfo createAccessibilityNodeInfo(int id) {
-            if (id == HOST_VIEW_ID) {
-                AccessibilityNodeInfo info = AccessibilityNodeInfo.obtain(surface);
-                surface.onInitializeAccessibilityNodeInfo(info);
-                info.setScrollable(true);
-                info.addAction(AccessibilityAction.ACTION_SCROLL_FORWARD);
-                info.addAction(AccessibilityAction.ACTION_SCROLL_BACKWARD);
-                for (Node n : nodes) if (n != plainField || editor == null || !editor.active) info.addChild(surface, n.virtualId);
-                return info;
-            }
-            Node n = node(id);
-            if (n == null) return null;
+            Node n = nodes.get(id);
+            if (id != HOST_VIEW_ID && n == null) return null;
             AccessibilityNodeInfo info = AccessibilityNodeInfo.obtain(surface, id);
-            info.setParent(surface);
+            if (id == HOST_VIEW_ID) surface.onInitializeAccessibilityNodeInfo(info);
+            for (Node child : nodes.values()) {
+                if (child.parent != id || (child == plainField && editor != null && editor.active)) continue;
+                info.addChild(surface, child.virtualId);
+            }
+            if (id == HOST_VIEW_ID) return info;
+            info.setParent(surface, n.parent);
             info.setPackageName(getContext().getPackageName());
             info.setText(n.role == ROLE_TEXT_FIELD && !n.value.isEmpty() ? n.value : n.label);
             if (n.role == ROLE_TEXT_FIELD) info.setHintText(n.label);
@@ -705,38 +662,44 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
                 if (android.os.Build.VERSION.SDK_INT >= 30) info.setStateDescription(n.value);
                 else info.setText(n.label + ", " + n.value);
             }
-            info.setClassName(className(n.role));
+            info.setClassName(n.role >= 0 && n.role < CLASSES.length ? CLASSES[n.role] : "android.view.View");
+            if (n.limit > 0) {
+                info.setScrollable(true);
+                // RangeInfo turns a scroll view into a spoken progress bar.
+                info.getExtras().putInt("blood.scrollY", n.offset);
+                info.getExtras().putInt("blood.maxScrollY", n.limit);
+            }
             info.setHeading(n.role == ROLE_HEADING);
-            info.setCheckable(n.role == ROLE_SWITCH);
+            info.setCheckable(n.role == ROLE_SWITCH || (n.flags & CHECKED) != 0);
             info.setChecked((n.flags & CHECKED) != 0);
+            if (n.role == ROLE_SWITCH && n.value.isEmpty() && Build.VERSION.SDK_INT >= 30) {
+                if (labels == null) labels = new android.widget.Switch(getContext());
+                info.setStateDescription(info.isChecked() ? labels.getTextOn() : labels.getTextOff());
+            }
             info.setSelected((n.flags & SELECTED) != 0);
             info.setEnabled((n.flags & DISABLED) == 0);
             info.setVisibleToUser(isShown());
-            info.setFocusable(true);
+            info.setFocusable(!n.label.isEmpty() || !n.value.isEmpty());
             int[] at = new int[2];
             getLocationOnScreen(at);
             Rect r = new Rect(n.bounds);
             r.offset(at[0], at[1]);
             info.setBoundsInScreen(r);
-            if (n.role == ROLE_BUTTON || n.role == ROLE_SWITCH || n.role == ROLE_TEXT_FIELD) {
-                info.setClickable(true);
-                if (info.isEnabled()) info.addAction(AccessibilityAction.ACTION_CLICK);
-            }
+            info.setClickable((n.actions & AccessibilityNodeInfo.ACTION_CLICK) != 0);
+            if (info.isEnabled()) info.addAction(n.actions);
             info.setAccessibilityFocused(id == a11yFocus);
             info.addAction(id == a11yFocus ? AccessibilityAction.ACTION_CLEAR_ACCESSIBILITY_FOCUS : AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS);
             return info;
         }
 
+        @Override public AccessibilityNodeInfo findFocus(int focus) {
+            return focus == AccessibilityNodeInfo.FOCUS_ACCESSIBILITY && a11yFocus != View.NO_ID
+                    ? createAccessibilityNodeInfo(a11yFocus) : null;
+        }
+
         @Override public boolean performAction(int id, int action, Bundle args) {
-            if (id == HOST_VIEW_ID) {
-                if (action != AccessibilityNodeInfo.ACTION_SCROLL_FORWARD && action != AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) {
-                    return surface.performAccessibilityAction(action, args);
-                }
-                send(MOVE, 0, fixed(width / 2f), fixed(height / 2f), null);
-                send(SCROLL, 0, 0, fixed(action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD ? -height / 3f : height / 3f), null);
-                return true;
-            }
-            Node n = node(id);
+            if (id == HOST_VIEW_ID) return surface.performAccessibilityAction(action, args);
+            Node n = nodes.get(id);
             if (n == null) return false;
             switch (action) {
                 case AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS:
@@ -749,10 +712,15 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
                     a11yFocus = View.NO_ID;
                     announce(id, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED);
                     return true;
+                case AccessibilityNodeInfo.ACTION_SCROLL_FORWARD:
+                case AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD:
                 case AccessibilityNodeInfo.ACTION_CLICK:
-                    if ((n.flags & DISABLED) != 0) return false;
-                    send(A11Y_ACTION, n.role == ROLE_TEXT_FIELD ? 2 : 1, (int) n.id, (int) (n.id >> 32), null);
-                    announce(id, AccessibilityEvent.TYPE_VIEW_CLICKED);
+                    if ((n.flags & DISABLED) != 0 || (n.actions & action) == 0) return false;
+                    boolean click = action == AccessibilityNodeInfo.ACTION_CLICK;
+                    int mod = click ? (n.role == ROLE_TEXT_FIELD ? 2 : 1)
+                            : (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD ? 4 : 5);
+                    send(A11Y_ACTION, mod, (int)n.id, (int)(n.id >> 32), null);
+                    announce(id, click ? AccessibilityEvent.TYPE_VIEW_CLICKED : AccessibilityEvent.TYPE_VIEW_SCROLLED);
                     return true;
                 default:
                     return false;
