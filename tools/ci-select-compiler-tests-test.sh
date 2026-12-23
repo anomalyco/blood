@@ -1072,37 +1072,72 @@ pkg/ui/symws/item_tests.blood
 pkg/ui/symws_tests.blood
 EOF
 
-# Direct unit checks for tools/workspace-manifest.sh: reject NUL bytes, invalid UTF-8, and >16 MiB inputs.
+# Direct unit checks for tools/workspace-manifest.sh: bounds (16 MiB exact accept vs +1 reject),
+# NUL bytes, strict RFC 3629 UTF-8 (including valid multibyte at EOF and invalid bytes after head),
+# streaming performance on 1 MiB single-line and 50k-line inputs, and has_symlink_parent_under.
 wm_rc=0
 (
   . "$repo/tools/workspace-manifest.sh"
-  if printf 'Workspace\000junk\n{\n' | is_workspace_manifest_stream; then
+  # 1. Exact 16_777_216 bytes accepted; 16_777_217 bytes rejected.
+  hdr='Workspace { members: [] }
+'
+  hdr_len=${#hdr}
+  exact_pad=$((16777216 - hdr_len))
+  if ! { printf '%s' "$hdr"; dd if=/dev/zero bs=65536 count=256 2>/dev/null | tr '\000' ' ' | head -c "$exact_pad"; } | is_workspace_manifest_stream; then
+    exit 10
+  fi
+  if { printf '%s' "$hdr"; dd if=/dev/zero bs=65536 count=257 2>/dev/null | tr '\000' ' '; } | is_workspace_manifest_stream; then
     exit 11
   fi
-  if printf '\377Workspace { members: [] }\n' | is_workspace_manifest_stream; then
+  # 2. NUL bytes rejected (both mid-head and after head).
+  if printf 'Workspace\000junk\n{\n' | is_workspace_manifest_stream; then
     exit 12
   fi
-  if printf 'Workspace { members: [] }\n\364\220\200\200' | is_workspace_manifest_stream; then
+  if printf 'Workspace {\000' | is_workspace_manifest_stream; then
     exit 13
   fi
-  if printf 'Workspace { members: [] }\n\370\210\200\200\200' | is_workspace_manifest_stream; then
+  # 3. Valid multibyte UTF-8 at EOF accepted; invalid UTF-8 rejected.
+  if ! printf 'Workspace { members: [] }\n// \364\217\277\277\355\237\277' | is_workspace_manifest_stream; then
     exit 14
   fi
-  if printf 'Workspace { members: [] }\n\355\240\200' | is_workspace_manifest_stream; then
+  if printf '\377Workspace { members: [] }\n' | is_workspace_manifest_stream; then
     exit 15
   fi
-  if { printf 'Workspace { members: [] }\n'; dd if=/dev/zero bs=65536 count=257 2>/dev/null | tr '\000' ' '; } | is_workspace_manifest_stream; then
+  if printf 'Workspace { members: [] }\n\364\220\200\200' | is_workspace_manifest_stream; then
     exit 16
   fi
+  if printf 'Workspace { members: [] }\n\370\210\200\200\200' | is_workspace_manifest_stream; then
+    exit 17
+  fi
+  if printf 'Workspace { members: [] }\n\355\240\200' | is_workspace_manifest_stream; then
+    exit 18
+  fi
+  # 4. Streaming linear-time checks: 1 MiB single line (Workspace & source) and 50k lines.
+  if ! { printf 'Workspace { members: ["'; dd if=/dev/zero bs=1024 count=1024 2>/dev/null | tr '\000' 'a'; printf '"] }\n'; } | is_workspace_manifest_stream; then
+    exit 19
+  fi
+  if { printf 'namespace repro; // '; dd if=/dev/zero bs=1024 count=1024 2>/dev/null | tr '\000' 'a'; printf '\n'; } | is_workspace_manifest_stream; then
+    exit 20
+  fi
+  if ! awk 'BEGIN { print "Workspace { members: ["; for (i = 0; i < 50000; i++) print "  \"pkg/m" i "\","; print "] }" }' | is_workspace_manifest_stream; then
+    exit 21
+  fi
+  # 5. has_symlink_parent_under fails closed on leading `/` and `..` segments as well as symlinks.
+  hsp_dir="$tmp/hsp_check"
+  mkdir -p "$hsp_dir/real/sub"
+  ln -s "$hsp_dir/real" "$hsp_dir/link"
+  if ! has_symlink_parent_under "$hsp_dir" "/abs/workspace.blood"; then exit 22; fi
+  if ! has_symlink_parent_under "$hsp_dir" "../outside/workspace.blood"; then exit 23; fi
+  if ! has_symlink_parent_under "$hsp_dir" "real/../outside/workspace.blood"; then exit 24; fi
+  if ! has_symlink_parent_under "$hsp_dir" "link/workspace.blood"; then exit 25; fi
+  if has_symlink_parent_under "$hsp_dir" "real/sub/workspace.blood"; then exit 26; fi
 ) || wm_rc=$?
 if [ "$wm_rc" -eq 0 ]; then
   pass=$((pass + 1))
-  printf 'ok   workspace-manifest.sh rejects NUL bytes, invalid UTF-8, and oversized (>16 MiB) inputs
-'
+  printf 'ok   workspace-manifest.sh streaming bounds, NUL, strict UTF-8, and confinement guards\n'
 else
   fail=$((fail + 1))
-  printf 'FAIL workspace-manifest.sh NUL / invalid-UTF-8 / >16 MiB guard (rc=%s)
-' "$wm_rc" >&2
+  printf 'FAIL workspace-manifest.sh streaming/confinement guard (rc=%s)\n' "$wm_rc" >&2
 fi
 
 # 29. Editing only compiler/drive/session/resident.blood selects daemon_tests and state_tests.

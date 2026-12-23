@@ -13,72 +13,61 @@ workspace_manifest_bom=$(printf '\357\273\277')
 workspace_manifest_ws=' \t\n\013\014\r'
 workspace_manifest_max_bytes=16777216
 
-# Shared AWK UTF-8 / prefix / trivia / head classifier reused by `is_workspace_manifest_stream`
-# and `tools/lint-ratchet.sh`'s `manifest-loaded.awk`.
+# Shared AWK UTF-8 / streaming head / prefix-trivia classifier reused by
+# `is_workspace_manifest_stream` and `tools/lint-ratchet.sh`'s `manifest-loaded.awk`.
 workspace_manifest_prefix_awk='
-BEGIN {
-    for (wm_o = 1; wm_o < 256; wm_o++) {
-        wm_ord[sprintf("%c", wm_o)] = wm_o
+function wm_valid_utf8_line(s) {
+    if (s !~ /[\200-\377]/) return 1
+    gsub(/([\001-\177]+|[\302-\337][\200-\277]|\340[\240-\277][\200-\277]|[\341-\354\356-\357][\200-\277][\200-\277]|\355[\200-\237][\200-\277]|\360[\220-\277][\200-\277][\200-\277]|[\361-\363][\200-\277][\200-\277][\200-\277]|\364[\200-\217][\200-\277][\200-\277])+/, "", s)
+    return s == ""
+}
+
+function wm_feed_line(raw, is_first,    nseg, si, segs, seg) {
+    if (is_first && bom != "" && substr(raw, 1, length(bom)) == bom) {
+        raw = substr(raw, length(bom) + 1)
     }
-}
-
-function wm_is_cont(b) {
-    return b >= 128 && b <= 191
-}
-
-function wm_valid_utf8(buf,    len, i, b0, b1, b2, b3) {
-    len = length(buf)
-    i = 1
-    while (i <= len) {
-        b0 = wm_ord[substr(buf, i, 1)] + 0
-        if (b0 >= 1 && b0 <= 127) {
-            i++
-        } else if (b0 >= 194 && b0 <= 223) {
-            if (i + 1 > len) return 0
-            b1 = wm_ord[substr(buf, i + 1, 1)] + 0
-            if (!wm_is_cont(b1)) return 0
-            i += 2
-        } else if (b0 == 224) {
-            if (i + 2 > len) return 0
-            b1 = wm_ord[substr(buf, i + 1, 1)] + 0
-            b2 = wm_ord[substr(buf, i + 2, 1)] + 0
-            if (b1 < 160 || b1 > 191 || !wm_is_cont(b2)) return 0
-            i += 3
-        } else if ((b0 >= 225 && b0 <= 236) || b0 == 238 || b0 == 239) {
-            if (i + 2 > len) return 0
-            b1 = wm_ord[substr(buf, i + 1, 1)] + 0
-            b2 = wm_ord[substr(buf, i + 2, 1)] + 0
-            if (!wm_is_cont(b1) || !wm_is_cont(b2)) return 0
-            i += 3
-        } else if (b0 == 237) {
-            if (i + 2 > len) return 0
-            b1 = wm_ord[substr(buf, i + 1, 1)] + 0
-            b2 = wm_ord[substr(buf, i + 2, 1)] + 0
-            if (b1 < 128 || b1 > 159 || !wm_is_cont(b2)) return 0
-            i += 3
-        } else if (b0 == 240) {
-            if (i + 3 > len) return 0
-            b1 = wm_ord[substr(buf, i + 1, 1)] + 0
-            b2 = wm_ord[substr(buf, i + 2, 1)] + 0
-            b3 = wm_ord[substr(buf, i + 3, 1)] + 0
-            if (b1 < 144 || b1 > 191 || !wm_is_cont(b2) || !wm_is_cont(b3)) return 0
-            i += 4
-        } else if (b0 >= 241 && b0 <= 243) {
-            if (i + 3 > len) return 0
-            b1 = wm_ord[substr(buf, i + 1, 1)] + 0
-            b2 = wm_ord[substr(buf, i + 2, 1)] + 0
-            b3 = wm_ord[substr(buf, i + 3, 1)] + 0
-            if (!wm_is_cont(b1) || !wm_is_cont(b2) || !wm_is_cont(b3)) return 0
-            i += 4
-        } else if (b0 == 244) {
-            if (i + 3 > len) return 0
-            b1 = wm_ord[substr(buf, i + 1, 1)] + 0
-            b2 = wm_ord[substr(buf, i + 2, 1)] + 0
-            b3 = wm_ord[substr(buf, i + 3, 1)] + 0
-            if (b1 < 128 || b1 > 143 || !wm_is_cont(b2) || !wm_is_cont(b3)) return 0
-            i += 4
-        } else {
-            return 0
+    if (index(raw, "\r") > 0) {
+        nseg = split(raw, segs, "\r")
+    } else {
+        nseg = 1
+        segs[1] = raw
+    }
+    for (si = 1; si <= nseg && wm_state < 3; si++) {
+        seg = segs[si]
+        if (is_first && si == 1 && substr(seg, 1, 2) == "#!") {
+            continue
+        }
+        while (wm_state < 3 && seg != "") {
+            sub(/^[ \t\013\014]+/, "", seg)
+            if (seg == "" || substr(seg, 1, 2) == "//") break
+            if (wm_state == 0) {
+                if (substr(seg, 1, 1) == ".") {
+                    wm_state = 1
+                    seg = substr(seg, 2)
+                } else if (seg ~ /^Workspace([^A-Za-z0-9_]|$)/) {
+                    wm_state = 2
+                    seg = substr(seg, 10)
+                } else {
+                    wm_state = -1
+                    return 0
+                }
+            } else if (wm_state == 1) {
+                if (seg ~ /^Workspace([^A-Za-z0-9_]|$)/) {
+                    wm_state = 2
+                    seg = substr(seg, 10)
+                } else {
+                    wm_state = -1
+                    return 0
+                }
+            } else if (wm_state == 2) {
+                if (substr(seg, 1, 1) == "{") {
+                    wm_state = 3
+                    break
+                } else {
+                    wm_state = -1
+                    return 0
+                }
+            }
         }
     }
     return 1
@@ -122,26 +111,16 @@ function wm_strip_prefix(buf,    len, i, ch) {
     }
     return buf
 }
-
-function wm_has_workspace_head(buf,    body, len, i) {
-    body = wm_strip_prefix(buf)
-    len = length(body)
-    i = wm_skip_trivia(body, len, 1)
-    if (i <= len && substr(body, i, 1) == ".") {
-        i = wm_skip_trivia(body, len, i + 1)
-    }
-    if (substr(body, i, 9) != "Workspace") return 0
-    i += 9
-    if (i <= len && substr(body, i, 1) ~ /[A-Za-z0-9_]/) return 0
-    i = wm_skip_trivia(body, len, i)
-    return (i <= len && substr(body, i, 1) == "{")
-}
 '
 
-# Returns 0 if any parent directory component of relative path REL under DIR is a symlink.
+# Returns 0 if REL escapes DIR (leading `/` or `..` segment) or any parent directory component of
+# relative path REL under DIR is a symlink.
 has_symlink_parent_under() {
     _hsp_dir=$1
     _hsp_rel=$2
+    case $_hsp_rel in
+        /* | .. | ../* | */.. | */../*) return 0 ;;
+    esac
     _hsp_cur=''
     _hsp_rest=${_hsp_rel%/*}
     [ "$_hsp_rest" != "$_hsp_rel" ] || return 1
@@ -174,11 +153,15 @@ is_workspace_manifest_stream() {
         if [ "$_wm_n" -le "$workspace_manifest_max_bytes" ]; then
             _wm_no_nul=$(LC_ALL=C tr -d '\000' < "$_wm_tmp" | wc -c | tr -d ' \t\n')
             if [ "$_wm_no_nul" -eq "$_wm_n" ]; then
-                if LC_ALL=C awk -v bom="$workspace_manifest_bom" -v ws="$workspace_manifest_ws" "
+                if LC_ALL=C awk -v bom="$workspace_manifest_bom" "
 $workspace_manifest_prefix_awk
-{ buf = buf \$0 \"\\n\" }
+BEGIN { wm_state = 0; wm_bad = 0 }
+{
+    if (!wm_valid_utf8_line(\$0)) { wm_bad = 1; exit 1 }
+    if (wm_state < 3 && !wm_feed_line(\$0, NR == 1)) { wm_bad = 1; exit 1 }
+}
 END {
-    if (wm_valid_utf8(buf) && wm_has_workspace_head(buf)) exit 0
+    if (!wm_bad && wm_state == 3) exit 0
     exit 1
 }
 " < "$_wm_tmp"; then

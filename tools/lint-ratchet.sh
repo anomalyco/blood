@@ -302,8 +302,7 @@ has_dot_segment() {
 # Manifest evaluator shared by `workspace.blood` (`mode=workspace`) and `package.blood`
 # (`mode=package`), mirroring `pkg_decode` and `pkg_workspace_decode` in
 # `compiler/drive_core/workspace/manifest/parse.blood` (which decode `blood.parse_data_expr` output).
-printf '%s
-' "$workspace_manifest_prefix_awk" > "$tmp/manifest-loaded.awk"
+printf '%s\n' "$workspace_manifest_prefix_awk" > "$tmp/manifest-loaded.awk"
 cat >> "$tmp/manifest-loaded.awk" <<'AWK_EOF'
 function glob_match(pat, text,    pn, tn, pi, ti, star, match_at) {
     pn = length(pat)
@@ -380,11 +379,13 @@ function read_str_list(pos, prefix,    n, p) {
 }
 
 {
+    if (mode == "workspace" && wm_state < 3 && !wm_bad) {
+        if (!wm_feed_line($0, NR == 1)) wm_bad = 1
+    }
     buf = buf $0 "\n"
 }
 
 END {
-    raw_buf = buf
     buf = wm_strip_prefix(buf)
     len = length(buf)
     i = 1
@@ -420,7 +421,7 @@ END {
     }
 
     if (mode == "workspace") {
-        if (!wm_has_workspace_head(raw_buf)) {
+        if (wm_bad || wm_state != 3) {
             print "lint-ratchet: workspace.blood must start with Workspace { or .Workspace {" > "/dev/stderr"
             exit 2
         }
@@ -538,7 +539,8 @@ END {
 }
 AWK_EOF
 
-# Returns 0 if DIR/workspace.blood exists and parsed, 1 if absent; dies (exit 2) on error.
+# Returns 0 if DIR/workspace.blood exists as a regular file and parsed, 1 if absent or a
+# directory; dies (exit 2) on symlink, non-regular entry, or parse error.
 load_ws_patterns() {
     _dir=$1
     _out=$2
@@ -554,7 +556,7 @@ load_ws_patterns() {
     fi
     [ -f "$_dir/workspace.blood" ] || return 1
     if ! is_regular_workspace_manifest "$_dir/workspace.blood"; then
-        die "failed to parse $_dir/workspace.blood (must be valid UTF-8 <= 16 MiB starting with Workspace { or .Workspace {)"
+        die "failed to parse $_dir/workspace.blood (must be NUL-free valid UTF-8 <= 16 MiB starting with Workspace { or .Workspace {)"
     fi
     _ws_rc=0
     LC_ALL=C awk -v mode=workspace -v bom="$workspace_manifest_bom" -v ws="$workspace_manifest_ws" -f "$tmp/manifest-loaded.awk" "$_dir/workspace.blood" > "$_out" || _ws_rc=$?
