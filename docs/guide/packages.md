@@ -21,7 +21,7 @@ Package {
 }
 ```
 
-Only `name` is required.
+Only `name` is required. `blood run` and `blood build` also need `entry`, unless you name the function: `blood run app.main`.
 
 - **Sources:** `.Blood` is one of Blood's own packages, fetched from its repository at the version that matches your compiler. `.Path { path: "../shared" }` is a workspace member's folder, relative to this one; with no `source`, the member is found by name. `.Git { url, tag | branch | rev, path? }` is a repository (`path` picks a subfolder). `package.lock` pins the exact contents.
 - **Capabilities:** leave `caps` out and the package may use whatever its `needs` add up to. Set it to allow only some of `.Fs .Net .Process .Env .Stdio .Tty .Clock .Random .Db .Scheduler`; `[]` allows none. Tests here also get `test_caps`. For a workspace dependency, your `caps` and its `Dep.caps` must both cover what it declares and passes on (in `test_deps`, your `test_caps` count too).
