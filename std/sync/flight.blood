@@ -38,7 +38,10 @@
 ///   `std.tasks.scope_cancelled()` and return `Result.Err(...)` early), and whatever `Result`
 ///   `work` returns is published to both the leader and any independently scoped followers. Parked
 ///   waiters are different: cancelling a waiter's scope ends an unresolved wait with
-///   `std.tasks.Cancelled` without disturbing the leader or other followers, subject to the 20 ms
+///   `std.tasks.Cancelled` without cancelling the leader or other followers (on trackable native
+///   waits, cancelling one waiter bumps and wakes the shared `done.wake` word via
+///   [[std.rt.park_cancel]], so sibling waiters on the same key may wake spuriously and re-park),
+///   subject to the 20 ms
 ///   polling slice (`WAIT_FLAG_EXPORT_CANCEL_SLICE_NS`) when cancellation is not wait-node
 ///   trackable (such as inside an `@export` frame); observed poison takes precedence over both
 ///   completion and cancellation, and observed completion takes precedence over cancellation.
@@ -1247,23 +1250,11 @@ priv fn flight_call_poll_status<V: std.Portable + std.Shareable, E: std.Portable
 
 /// Poison-aware equivalent of [[WaitFlag.wait_armed]] for a live trackable native task scope.
 ///
-/// Parks on `f.wake` while it reads `seq`, arming and disarming a cancel futex wait node on every
-/// round (mirroring `WaitFlag.park_armed` in `wait_flag.blood`). Returns `false` once the calling
-/// thread's scope is cancelled.
-priv fn flight_park_armed(f: WaitFlag, seq: u32) -> bool {
-    let addr: u64 = atomic_addr_of(f.wake)
-    let node = std.rt.cancel_wait_futex_node(addr)
-    if !std.rt.cancel_poll_arm(node) { return false }
-    defer std.rt.cancel_wait_unregister(node)
-    std.rt.park_point(addr, seq, .None)
-    true
-}
-
-/// Poison-aware equivalent of `WaitFlag.wait_armed` for a live trackable native task scope.
-///
 /// Reads `done.wake` and sets `WAIT_FLAG_HAS_WAKE` via [[wait_flag_wake_seq]], checks
-/// `done.state` (`SeqCst`) and then `poison` (`Acquire`), and parks via [[flight_park_armed]]
-/// (which arms and disarms the cancel futex wait node every round).
+/// `done.state` (`SeqCst`) and then `poison` (`Acquire`), and parks via [[std.rt.park_cancel]]
+/// on `done.wake` (arming and disarming a cancel futex wait node every round rather than enrolling
+/// on `WaitFlag`'s per-waiter `line`, because `@__blood_mutex_unwind` can bump and wake at most
+/// two fixed wake words: `done.state` and `done.wake`).
 priv fn flight_wait_armed<V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
     st: CallState<V, E>,
 ) -> FlightWaitStatus {
@@ -1272,7 +1263,7 @@ priv fn flight_wait_armed<V: std.Portable + std.Shareable, E: std.Portable + std
         let ds: u32 = st.done.state.load(Ordering.SeqCst)
         if flight_call_state_is_poisoned<V, E>(st) { return .Poisoned }
         if (ds & WAIT_FLAG_SET) != 0u32 { return .Ready }
-        if !flight_park_armed(st.done, seq) {
+        if !std.rt.park_cancel(atomic_addr_of(st.done.wake), seq, .None) {
             return match flight_call_poll_status<V, E>(st) {
                 .Some(s) => s,
                 .None => .Cancelled,
@@ -1447,7 +1438,9 @@ priv fn flight_await_call<K: std.Portable, V: std.Portable + std.Shareable, E: s
 /// cooperative: `work` runs to completion (it may observe `std.tasks.scope_cancelled()` and return
 /// `Result.Err(...)` early), and whatever `Result` `work` returns is published to both the leader
 /// and any independently scoped followers. By contrast, cancelling a parked waiter's scope ends an
-/// unresolved wait with `std.tasks.Cancelled` without disturbing the leader or other followers,
+/// unresolved wait with `std.tasks.Cancelled` without cancelling the leader or other followers
+/// (on trackable native waits, cancelling one waiter bumps and wakes the shared `done.wake` word via
+/// [[std.rt.park_cancel]], so sibling waiters on the same key may wake spuriously and re-park),
 /// subject to the 20 ms polling slice when cancellation is not wait-node trackable (for example
 /// inside an `@export` frame). Observed poison wins over completion and cancellation, and observed
 /// completion wins over cancellation. When `mutex_unwind_depth() != 0`, a candidate `CallState` is
@@ -1573,47 +1566,5 @@ pub fn SingleFlight.run_cloned<K: std.Eq + std.Hash + std.Portable, V: std.Clone
     move key: K,
     work: () -> std.Result<V, E>,
 ) -> std.Result<V, E> fails { std.tasks.Cancelled } {
-    loop (cur_key: K = move key) {
-        if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED {
-            fail std.tasks.Cancelled {}
-        }
-        let unwind_node = mutex_unwind_blank()
-        let depth: u64 = mutex_unwind_depth()
-        let (cand_call, unwind_tok): (Option<Shared<CallState<V, E>>>, u64) = if depth != 0u64 {
-            flight_alloc_and_arm_call<V, E>(mutex_unwind_node_addr(unwind_node), depth)
-        } else {
-            (Option<Shared<CallState<V, E>>>.None, MUTEX_UNWIND_SKIP)
-        }
-        let step = flight_claim_step<K, V, E>(sf, move cur_key, move cand_call, unwind_tok)
-        match move step {
-            .Lead { lead, retired, unused_call } => {
-                let pending: Option<FlightLead<K, V, E>> = .Some(move lead)
-                defer flight_drop_pending_lead<K, V, E>(move pending)
-                flight_drop_empty_call<V, E>(move unused_call)
-                flight_drop_slot<K, V, E>(move retired)
-                let outcome: std.Result<V, E> = work()
-                let active: Option<FlightLead<K, V, E>> = move pending
-                pending = .None
-                match move active {
-                    .Some(finished) => return flight_unwrap_result<V, E>(flight_finish_lead<K, V, E>(move finished, move outcome)),
-                    .None => fail std.tasks.Cancelled {},
-                }
-            },
-            .Wait { slot_idx, key_hash, gen, call, key: retry_key, retired, unused_call } => {
-                std.rt.mutex_unwind_leave(unwind_tok)
-                flight_drop_opt_call<V, E>(move unused_call)
-                flight_drop_slot<K, V, E>(move retired)
-                match flight_await_call<K, V, E>(sf.inner, slot_idx, key_hash, gen, move call)? {
-                    .Some(res) => return flight_unwrap_result<V, E>(move res),
-                    .None => continue(move retry_key),
-                }
-            },
-            .Cancelled { retired, unused_call } => {
-                std.rt.mutex_unwind_leave(unwind_tok)
-                flight_drop_opt_call<V, E>(move unused_call)
-                flight_drop_slot<K, V, E>(move retired)
-                fail std.tasks.Cancelled {}
-            },
-        }
-    }
+    flight_unwrap_result(sf.run_shared(move key) { work() }?)
 }
