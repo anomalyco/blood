@@ -163,6 +163,9 @@ pub const POOL_DEEP_PARKED_OFF: u64 = 37504;
 /// and the global count in one atomic CAS with no intermediate busy state (immune to step-budget or
 /// `@export` traps mid-transition). Isolated on its own 128-byte cache line (`37632..37760`).
 pub const POOL_P_MASK_OFF: u64 = 37632;
+/// Tokens on loan beyond `POOL_TARGET_OFF` ([[clotmon_lent_tokens]]). Written only by the rescue
+/// thread; shares the token mask's line because every reader loads both.
+priv const POOL_LENT_OFF: u64 = 37640;
 /// Active detached workers (`slot >= 1`) currently scanning for work (never incremented by slot 0).
 /// Throttled by `2 * searching < target`; isolated on its own 128-byte cache line (`37760..37888`).
 priv const POOL_SEARCHING_OFF: u64 = 37760;
@@ -194,9 +197,10 @@ priv const POOL_KEEPALIVE_NS_OFF: u64 = 38040;
 /// Shares the cold `38016..38144` line.
 priv const POOL_WIDTH_PROBE_OFF: u64 = 38048;
 /// Per-slot 128-byte cache-line-isolated relaxed telemetry/state lines (`64 * 128 = 8192 B`,
-/// `38144..46336`, inside `POOL_PAGE_BYTES = 49152`). Written solely by the owning slot with
-/// relaxed stores (zero atomic RMWs). Offset `8` holds `ST_COMPLETED` (reserving `0` and `16..128`
-/// so each slot stays isolated on its own 128-byte cache line).
+/// `38144..46336`, inside `POOL_PAGE_BYTES = 49152`). Written with relaxed stores (zero atomic RMWs).
+/// Offset `8` holds `ST_COMPLETED`, written solely by the owning slot, and `16` holds `ST_SAMPLED`,
+/// written solely by the rescue thread (reserving `0` and `24..128` so each slot stays isolated on its
+/// own 128-byte cache line).
 pub const POOL_SLOT_STATS_OFF: u64 = 38144;
 pub const POOL_SLOT_STATS_STRIDE: u64 = 128;
 /// Contiguous count of initialized 64-slot chunks (`1..=POOL_MAX_CHUNKS`), sitting on its own
@@ -249,6 +253,8 @@ priv const CH_EXEC_LIVES_OFF: u64 = 17408u64;
 priv const CH_SLOT_STATS_OFF: u64 = 33792u64;
 priv const POOL_CHUNK_BYTES: u64 = 41984u64;
 priv const ST_COMPLETED: u64 = 8;
+/// What `ST_COMPLETED` was at the rescue thread's last sample ([[pool_stalled_holders]]).
+priv const ST_SAMPLED: u64 = 16;
 priv const POOL_INJ_POLL_TICK: u64 = 61;
 /// Maximum extra same-scope jobs [[pool_inj_take_batch_on]] moves into an idle detached worker's
 /// empty stamped deque under one `INJ_LOCK_OFF` hold (marked with [[JOB_PAY_MIGRATED_BIT]]).
@@ -1857,6 +1863,14 @@ priv fn pool_target_on(page: u64) -> u64 {
     if t != 0 { t } else { std.rt.atomic_load_at<u64>(page + POOL_WIDTH_OFF, std.sync.Ordering.Acquire) }
 }
 
+/// How many tokens may be held on `page`: the target plus what is on loan. [[pool_width]] answers the
+/// target alone, so no program ever sizes itself by a loan that goes back.
+@inline
+@overflow(wrap)
+priv fn pool_p_limit_on(page: u64) -> u64 {
+    pool_target_on(page) + std.rt.atomic_load_at<u64>(page + POOL_LENT_OFF, std.sync.Ordering.Acquire)
+}
+
 /// Wrapping 64-bit addition for generation counters updated inside `@overflow(trap)` helpers.
 @inline
 @overflow(wrap)
@@ -2003,7 +2017,7 @@ priv fn pool_slot_holds_p_seqcst(page: u64, slot: u64) -> bool {
 /// Runnable tokens no thread holds on `page`.
 @overflow(wrap)
 priv fn pool_p_free(page: u64) -> u64 {
-    sub_sat_u64(pool_target_on(page), pool_p_held_seqcst(page))
+    sub_sat_u64(pool_p_limit_on(page), pool_p_held_seqcst(page))
 }
 
 @overflow(wrap)
@@ -2081,13 +2095,14 @@ priv fn pool_spawn_room_on(page: u64, target: u64, spawned: u64, width: u64) -> 
     room
 }
 
-/// Whether more tokens are held on `page` than its target allows (threads back from blocks).
+/// Whether more tokens are held on `page` than its limit allows (threads back from blocks, or a loan
+/// that ended).
 @overflow(trap)
 priv fn pool_p_over(page: u64) -> bool {
-    pool_p_held_acq(page) > pool_target_on(page)
+    pool_p_held_acq(page) > pool_p_limit_on(page)
 }
 
-/// Slot `me` takes a token while fewer than the target are held. Single-CAS on [[POOL_P_MASK_OFF]]
+/// Slot `me` takes a token while fewer than the limit are held. Single-CAS on [[POOL_P_MASK_OFF]]
 /// while only inline chunk 0 is active; once overflow chunks exist, uses a lock-free `SeqCst`
 /// publish-then-count (the last concurrent claimer observes every prior holder's bit and backs off
 /// whenever `held > target`, keeping zero separate counter and zero trap-leak window).
@@ -2097,7 +2112,7 @@ priv fn pool_p_take(page: u64, me: u64) -> bool {
     let ci: u64 = me >> 6u64;
     let bit_i: u64 = me & 63u64;
     let bit: u64 = 1u64 << bit_i;
-    let target: u64 = pool_target_on(page);
+    let target: u64 = pool_p_limit_on(page);
     let cleared: bool = false;
     if ci == 0u64 && std.rt.atomic_load_at<u64>(page + POOL_CHUNKS_ACTIVE_OFF, std.sync.Ordering.Acquire) <= 1u64 {
         let ma: u64 = page + POOL_P_MASK_OFF;
@@ -2882,7 +2897,7 @@ priv fn pool_rescue_replace_dead(page: u64) {
         return ()
     }
     if pool_live_detached_count_on(page, sp) + 1 >= sp { return () }
-    if pool_spawn_room_on(page, pool_target_on(page), sp, w) == 0 || pool_need_spawn_on(page, sp) == 0 { return () }
+    if pool_spawn_room_on(page, pool_p_limit_on(page), sp, w) == 0 || pool_need_spawn_on(page, sp) == 0 { return () }
     let _ = pool_try_spawn_replacement_guarded(page, true)
 }
 
@@ -2981,6 +2996,28 @@ priv fn pool_stats_completed_total(page: u64) -> u64 {
         }
     }
     sum
+}
+
+/// How many token holders on `page` ended no job since the last call. Only the rescue thread calls it.
+@overflow(wrap)
+priv fn pool_stalled_holders(page: u64) -> u64 {
+    let stalled: u64 = 0;
+    for ci: u64 in 0u64..pool_chunk_count(page) {
+        let ch: u64 = if ci == 0u64 { page } else { pool_chunk_at(page, ci) };
+        if ch == 0u64 { continue }
+        let base: u64 = ch + (if ci == 0u64 { POOL_SLOT_STATS_OFF } else { CH_SLOT_STATS_OFF });
+        let held: u64 = pool_ld(page_mask_word_at(page, POOL_P_MASK_OFF, CH_P_MASK_OFF, ci));
+        for si: u64 in 0u64..POOL_SLOTS {
+            let st: u64 = base + si * POOL_SLOT_STATS_STRIDE;
+            let done: u64 = pool_ld(st + ST_COMPLETED);
+            if done != pool_ld(st + ST_SAMPLED) {
+                std.rt.atomic_store_at<u64>(st + ST_SAMPLED, done, std.sync.Ordering.Relaxed)
+            } else if ((held >> si) & 1u64) != 0u64 {
+                stalled = stalled + 1u64
+            }
+        }
+    }
+    stalled
 }
 
 /// Wakes the rescue thread when Clotmon is explicitly disarmed (`CLOTMON_STATE_DISARMED`) on the
@@ -3114,6 +3151,7 @@ priv fn pool_rescue_loop(page: u64) {
     cm_cfg.ctl.mode = CtlMode.ObserveOnly;
     let clotmon: ClotmonState = ClotmonState.new(cm_cfg, page_gen);
     let prev_snap = std.sys.TelemetrySnapshot {};
+    let prev_obs = ClotmonObs {};
     let has_prev = false;
     let mem_pressure = false;
     let single_core_quota = false;
@@ -3164,6 +3202,9 @@ priv fn pool_rescue_loop(page: u64) {
             if sampled_ctl && width_probe {
                 std.rt.atomic_store_at<u32>(page + POOL_WIDTH_PROBE_OFF, 0u32, std.sync.Ordering.SeqCst)
             }
+            let lent: u64 = pool_ld(page + POOL_LENT_OFF);
+            // Below the target a token is free without a loan.
+            let next_lent: u64 = if p_held < pool_target_on(page) { 0 } else { lent };
             let tick: ClotmonTick = if sampled_ctl {
                 let ok_a: u64 = snap_box;
                 let trap: u8 = rt_try_run(rt_job_parts_fn(|| -> () {
@@ -3213,6 +3254,10 @@ priv fn pool_rescue_loop(page: u64) {
                         1
                     } else { 0 };
                     std.rt.atomic_store_at<u64>(page + POOL_SPIN_SUPPRESS_OFF, suppress, std.sync.Ordering.Release);
+                    let slots: u64 = std.rt.atomic_load_at<u64>(page + POOL_WIDTH_OFF, std.sync.Ordering.Acquire);
+                    let stalled: u64 = pool_stalled_holders(page);
+                    next_lent = clotmon_lent_tokens(lent, stalled, pool_target_on(page), slots, prev_obs, prev_snap, obs, cur);
+                    prev_obs = move obs;
                     prev_snap = move cur;
                     has_prev = true;
                     t
@@ -3231,6 +3276,15 @@ priv fn pool_rescue_loop(page: u64) {
             // suspension, so Clotmon never takes `P` from a running carrier: clearing `P` without
             // suspending it would let `pool_p_handoff` wake/spawn past `pool_width`.
             // Blocking waits release `P` synchronously via `enter_blocking` / `pool_wait`.
+            // A carrier in a call the runtime was not told about keeps its `P` too. While every `P`
+            // may sit in such calls, the pool lends one more instead ([[clotmon_lent_tokens]]); a
+            // loan that ended is given back at a job boundary ([[pool_p_over]]).
+            if next_lent != lent {
+                std.rt.atomic_store_at<u64>(page + POOL_LENT_OFF, next_lent, std.sync.Ordering.SeqCst);
+                if next_lent > lent && rt_try_run(rt_job_parts_fn(|| -> () { pool_p_handoff(page) })) != 0 {
+                    unwind_recover_self_locks(page, pool_tid())
+                }
+            }
             let ka_enc: u64 = pool_keepalive_encode(tick.keepalive_ns);
             if ka_enc != last_ka_enc {
                 std.rt.atomic_store_at<u64>(page + POOL_KEEPALIVE_NS_OFF, ka_enc, std.sync.Ordering.Release);
@@ -3405,6 +3459,7 @@ priv fn pool_rescue_main(page: u64) -> u64 {
         std.rt.atomic_store_at<u32>(page + POOL_CLOTMON_ARMED_OFF, 0, std.sync.Ordering.SeqCst);
         std.rt.atomic_store_at<u32>(page + POOL_WIDTH_PROBE_OFF, 0, std.sync.Ordering.SeqCst);
         std.rt.atomic_store_at<u64>(page + POOL_SPIN_SUPPRESS_OFF, 0, std.sync.Ordering.SeqCst);
+        std.rt.atomic_store_at<u64>(page + POOL_LENT_OFF, 0, std.sync.Ordering.SeqCst);
         // Stay alive in state 2 running minimal reaping/replacement/deferred-spawn until pool
         // shutdown (`POOL_RESCUE_STATE_OFF != 2`) or clean return; exiting on a trap cap would
         // leave channel receivers and mutex contenders parked on independent futexes without a
@@ -3424,6 +3479,7 @@ priv fn pool_rescue_main(page: u64) -> u64 {
     std.rt.atomic_store_at<u32>(page + POOL_CLOTMON_ARMED_OFF, 0, std.sync.Ordering.SeqCst);
     std.rt.atomic_store_at<u32>(page + POOL_WIDTH_PROBE_OFF, 0, std.sync.Ordering.SeqCst);
     std.rt.atomic_store_at<u64>(page + POOL_SPIN_SUPPRESS_OFF, 0, std.sync.Ordering.SeqCst);
+    std.rt.atomic_store_at<u64>(page + POOL_LENT_OFF, 0, std.sync.Ordering.SeqCst);
     std.rt.atomic_store_at<u64>(page + POOL_RESCUE_TID_OFF, 0, std.sync.Ordering.SeqCst);
     std.rt.atomic_store_at<u64>(page + POOL_RESCUE_STATE_OFF, 0, std.sync.Ordering.SeqCst);
     pool_rescue_wake_parked_waiters(page);
@@ -4294,7 +4350,7 @@ priv fn pool_ensure_first_worker_on(page: u64) -> bool {
 @overflow(wrap)
 priv fn pool_need_wake_after_seqcst(page: u64) -> bool {
     std.rt.atomic_load_at<u32>(page + POOL_CLOTMON_ARMED_OFF, std.sync.Ordering.SeqCst) == CLOTMON_STATE_DISARMED
-        || pool_p_held_seqcst(page) < pool_target_on(page)
+        || pool_p_held_seqcst(page) < pool_p_limit_on(page)
         || std.rt.atomic_load_at<u64>(page + POOL_SPAWN_RETRY_NS_OFF, std.sync.Ordering.Acquire) != 0
 }
 
@@ -4319,7 +4375,7 @@ priv fn pool_wake_or_spawn_on(page: u64, tag: u32, try_spawn: bool) {
     let owner_a: u64 = page + POOL_SPAWN_OWNER_OFF;
     loop (iter: u64 = 0) {
         let held0: u64 = pool_p_held_acq(page);
-        let target0: u64 = pool_target_on(page);
+        let target0: u64 = pool_p_limit_on(page);
         let may_rec: bool = if is_root { pool_spawn_may_recover(page) } else { false };
         if held0 >= target0 && !may_rec { break }
         // An active detached searcher (`slot >= 1`) scans all root tags and wakes a peer on `1 -> 0`
@@ -4345,10 +4401,10 @@ priv fn pool_wake_or_spawn_on(page: u64, tag: u32, try_spawn: bool) {
         if !is_root { break }
         let eff_target: u64 = if may_rec {
             let bt: u64 = std.rt.atomic_load_at<u64>(page + POOL_BASE_TARGET_OFF, std.sync.Ordering.Acquire);
-            let ct: u64 = pool_target_on(page);
+            let ct: u64 = pool_p_limit_on(page);
             if bt > ct { bt } else { ct }
         } else {
-            pool_target_on(page)
+            pool_p_limit_on(page)
         };
         let width: u64 = std.rt.atomic_load_at<u64>(page + POOL_WIDTH_OFF, std.sync.Ordering.Acquire);
         let spawned: u64 = std.rt.atomic_load_at<u64>(page + POOL_SPAWNED_OFF, std.sync.Ordering.SeqCst);
@@ -4394,7 +4450,7 @@ priv fn pool_wake_or_spawn_on(page: u64, tag: u32, try_spawn: bool) {
         let failed = false;
         let recovered = false;
         if slot < lim_w {
-            let cur_t: u64 = pool_target_on(page);
+            let cur_t: u64 = pool_p_limit_on(page);
             let spawn_t: u64 = if probing && base_target > cur_t { base_target } else { cur_t };
             let want_n: u64 = pool_need_spawn_on(page, slot);
             let budget_room: u64 = shared_budget_room_on(page);
@@ -4566,6 +4622,7 @@ priv fn pool_start_init_body(page: u64, cpus: u64, quota_cpus: u64, budget: u64,
         }
     } else { false };
     std.rt.atomic_store_at<u64>(page + POOL_P_MASK_OFF, 0, std.sync.Ordering.SeqCst);
+    pool_st(page + POOL_LENT_OFF, 0);
     let width: u64 = if slot0_ok { cap } else { 1 };
     let base_target: u64 = if slot0_ok { std.num.min(base_want, cap) } else { 1 };
     let target: u64 = if slot0_ok { std.num.min(want, cap) } else { 1 };
