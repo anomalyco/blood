@@ -7,6 +7,7 @@ priv const RX_INIT_CAP: u64 = 4096
 priv const READ_CHUNK_SINGLE: u64 = 8192
 priv const READ_CHUNK_PIPE: u64 = 16_384
 priv const COMPACT_THRESHOLD: u64 = 8192
+priv const MAX_QUEUED_PUSH_BYTES: u64 = 16_777_216u64
 
 /// Linear Redis client connection. Must be closed with [[Client.close]].
 pub linear struct Client {
@@ -18,6 +19,7 @@ pub linear struct Client {
     priv tape: RespTape,
     priv pushes: std.VecDeque<Vec<Value>>,
     priv max_queued_pushes: u64,
+    priv queued_push_bytes: u64,
     priv dropped_pushes: u64,
     priv protocol: Protocol,
     priv server_version: str,
@@ -43,12 +45,12 @@ pub fn Client.client_id(c: Client) -> i64 { c.client_id }
 /// Number of buffered out-of-band RESP3 push frames awaiting consumption.
 pub fn Client.queued_pushes(c: Client) -> u64 { c.pushes.len() }
 
-/// Number of out-of-band RESP3 push frames evicted because `max_queued_pushes` was full.
+/// Number of out-of-band RESP3 push frames dropped because the queue count or byte limit was reached.
 pub fn Client.dropped_pushes(c: Client) -> u64 { c.dropped_pushes }
 
 /// Pops the oldest queued out-of-band RESP3 push frame without performing I/O.
 pub fn Client.pop_push(mut c: Client) -> Option<Vec<Value>> {
-    c.pushes.pop_front()
+    push_inbox_pop(mut c)
 }
 
 /// Closes the underlying TCP/TLS socket cleanly.
@@ -62,6 +64,7 @@ pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll } {
         tape: _,
         pushes: _,
         max_queued_pushes: _,
+        queued_push_bytes: _,
         dropped_pushes: _,
         protocol: _,
         server_version: _,
@@ -74,15 +77,177 @@ pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll } {
     transport_close(move transport, closed)
 }
 
+@derive(Copy)
+priv struct ValueBytePath {
+    priv parent: u64,
+    priv selector: u64,
+}
+
+priv fn value_child_at(value: Value, selector: u64) -> Option<view Value> {
+    match value {
+        .Array(items) | .Set(items) | .Push(items) => {
+            if selector < items.len() { .Some(items[selector]) } else { .None }
+        }
+        .Map(entries) => {
+            let idx: u64 = selector / 2u64
+            if idx >= entries.len() { return .None }
+            if (selector & 1u64) == 0u64 { .Some(entries[idx].key) } else { .Some(entries[idx].value) }
+        }
+        .Attributed(wrapped) => {
+            let base: u64 = 0u64
+            for i in 0..wrapped.len() {
+                if selector == base { return .Some(wrapped[i].value) }
+                base += 1u64
+                let attrs = wrapped[i].attrs.view_of()
+                for j in 0..attrs.len() {
+                    if selector == base { return .Some(attrs[j].key) }
+                    if selector == base + 1u64 { return .Some(attrs[j].value) }
+                    base += 2u64
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn value_at_path(
+    root: Value,
+    root_items: [Value],
+    root_is_items: bool,
+    paths: [ValueBytePath],
+    path_id: u64,
+) -> Option<view Value> {
+    if path_id == 0u64 { return .Some(root) }
+    let selectors: Vec<u64> = []
+    let cur_id: u64 = path_id
+    while cur_id > 0u64 {
+        selectors.push(paths[cur_id].selector)
+        cur_id = paths[cur_id].parent
+    }
+    let cur: view Value = root
+    let i: u64 = selectors.len()
+    while i > 0u64 {
+        i -= 1u64
+        let selector: u64 = selectors[i]
+        let next: Option<view Value> = if root_is_items && i == selectors.len() - 1u64 {
+            if selector < root_items.len() { .Some(root_items[selector]) } else { .None }
+        } else {
+            value_child_at(cur, selector)
+        }
+        let .Some(v) = next else { return .None }
+        cur = v
+    }
+    .Some(cur)
+}
+
+priv fn estimate_value_child(
+    value: Value,
+    parent: u64,
+    selector: u64,
+    mut paths: Vec<ValueBytePath>,
+    mut pending: Vec<u64>,
+    mut total: u64,
+) {
+    total = total.saturating_add(32u64)
+    match value {
+        .SimpleString(s) | .BigNumber(s) => total = total.saturating_add(s.len()),
+        .SimpleError(err) | .BulkError(err) => total = total.saturating_add(err.raw.len()),
+        .Bulk(bytes) => total = total.saturating_add(bytes.len()),
+        .Verbatim(text) => total = total.saturating_add(text.raw_bytes().len()),
+        .Array(_) | .Set(_) | .Push(_) | .Map(_) | .Attributed(_) => {
+            paths.push(ValueBytePath { parent, selector })
+            pending.push(paths.len() - 1u64)
+        }
+        _ => (),
+    }
+}
+
+priv fn estimate_value_paths(
+    root: Value,
+    root_items: [Value],
+    root_is_items: bool,
+    mut paths: Vec<ValueBytePath>,
+    mut pending: Vec<u64>,
+    mut total: u64,
+) -> u64 {
+    while pending.try_pop() is .Some(path_id) {
+        let .Some(value) = value_at_path(root, root_items, root_is_items, paths.view_of(), path_id) else { continue }
+        match value {
+            .Array(items) | .Set(items) | .Push(items) => {
+                for i in 0..items.len() {
+                    estimate_value_child(items[i], path_id, i, mut paths, mut pending, mut total)
+                }
+            }
+            .Map(entries) => {
+                for i in 0..entries.len() {
+                    total = total.saturating_add(64u64)
+                    estimate_value_child(entries[i].key, path_id, i * 2u64, mut paths, mut pending, mut total)
+                    estimate_value_child(entries[i].value, path_id, i * 2u64 + 1u64, mut paths, mut pending, mut total)
+                }
+            }
+            .Attributed(wrapped) => {
+                let base: u64 = 0u64
+                for i in 0..wrapped.len() {
+                    estimate_value_child(wrapped[i].value, path_id, base, mut paths, mut pending, mut total)
+                    base += 1u64
+                    let attrs = wrapped[i].attrs.view_of()
+                    for j in 0..attrs.len() {
+                        total = total.saturating_add(64u64)
+                        estimate_value_child(attrs[j].key, path_id, base, mut paths, mut pending, mut total)
+                        estimate_value_child(attrs[j].value, path_id, base + 1u64, mut paths, mut pending, mut total)
+                        base += 2u64
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    total
+}
+
+/// Iteratively estimates the materialized footprint of a RESP value, including every nested node.
+priv fn estimate_value_bytes(value: Value) -> u64 {
+    let paths: Vec<ValueBytePath> = [ValueBytePath { parent: 0u64, selector: 0u64 }]
+    let pending: Vec<u64> = [0u64]
+    let total: u64 = 32u64
+    estimate_value_paths(value, [], false, mut paths, mut pending, mut total)
+}
+
+priv fn estimate_push_bytes(items: [Value]) -> u64 {
+    let paths: Vec<ValueBytePath> = [ValueBytePath { parent: 0u64, selector: 0u64 }]
+    let pending: Vec<u64> = []
+    let total: u64 = 32u64
+    for i in 0..items.len() {
+        estimate_value_child(items[i], 0u64, i, mut paths, mut pending, mut total)
+    }
+    estimate_value_paths(.Null, items, true, mut paths, mut pending, mut total)
+}
+
+priv fn push_inbox_pop(mut c: Client) -> Option<Vec<Value>> {
+    let old_bytes: u64 = match c.pushes.front() {
+        .Some(oldest) => estimate_push_bytes(oldest.view_of()),
+        .None => 0u64,
+    }
+    let out: Option<Vec<Value>> = c.pushes.pop_front()
+    if out is .Some(_) {
+        c.queued_push_bytes -= old_bytes
+    }
+    out
+}
+
 priv fn push_inbox_record(mut c: Client, move items: Vec<Value>) {
-    if c.max_queued_pushes == 0 {
+    let entry_bytes: u64 = estimate_push_bytes(items)
+    if c.max_queued_pushes == 0 || entry_bytes > MAX_QUEUED_PUSH_BYTES {
         c.dropped_pushes += 1
         return
     }
-    while c.pushes.len() >= c.max_queued_pushes {
-        let _ = c.pushes.pop_front()
+    while c.pushes.len() >= c.max_queued_pushes ||
+          c.queued_push_bytes.saturating_add(entry_bytes) > MAX_QUEUED_PUSH_BYTES {
+        let _ = push_inbox_pop(mut c)
         c.dropped_pushes += 1
     }
+    c.queued_push_bytes += entry_bytes
     c.pushes.push_back(move items)
 }
 
@@ -149,7 +314,7 @@ priv fn client_flush_tx_deadline(mut c: Client, deadline_ns: u64) needs { std.sy
         transport_write_all(mut c.transport, c.tx.view_of(), deadline_ns)?
         .Ok(())
     } catch { err => .Err(err) }
-    c.tx.clear()
+    c.tx.zeroize()
     if res is .Err(err) {
         c.closed = true
         fail err
@@ -239,7 +404,7 @@ priv fn client_read_reply_value(mut c: Client, deadline_ns: u64) -> Value needs 
 /// Reads the next out-of-band RESP3 Push frame (returning immediately if one is already queued,
 /// or waiting for incoming server frames in Pub/Sub mode).
 pub fn Client.next_push(mut c: Client) -> Vec<Value> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    if c.pushes.pop_front() is .Some(items) {
+    if push_inbox_pop(mut c) is .Some(items) {
         return items
     }
     client_ensure_open(c)?
@@ -266,6 +431,7 @@ priv fn make_client_raw(move transport: Transport, config: Config) -> Client {
         tape: RespTape.new(),
         pushes: std.VecDeque.new<Vec<Value>>(),
         max_queued_pushes: config.max_queued_pushes,
+        queued_push_bytes: 0,
         dropped_pushes: 0,
         protocol: config.protocol,
         server_version: "",
