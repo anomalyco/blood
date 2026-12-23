@@ -283,7 +283,7 @@ in_scope_raw() {
 
 is_manifest_file() {
     case $1 in
-        package.blood | */package.blood | workspace.blood | */workspace.blood) return 0 ;;
+        package.blood | */package.blood | workspace.blood) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -416,6 +416,10 @@ END {
     }
 
     if (mode == "workspace") {
+        if (ntok < 3 || tk[1] != "W" || tv[1] != "Workspace" || tk[2] != "{") {
+            print "lint-ratchet: workspace.blood must start with Workspace {" > "/dev/stderr"
+            exit 2
+        }
         found_members = 0
         list_n["members"] = 0
         depth = 0
@@ -556,6 +560,14 @@ is_loaded_file_at() {
         load_reject_reason=unloaded
         return 1
     fi
+    case $_p in
+        */workspace.blood)
+            if [ -f "$_dir/$_p" ] && awk -v mode=workspace -f "$tmp/manifest-loaded.awk" "$_dir/$_p" >/dev/null 2>&1; then
+                load_reject_reason=unloaded
+                return 1
+            fi
+            ;;
+    esac
     _member=''
     _best_len=0
     if [ "$_has_file" -eq 0 ]; then
@@ -565,6 +577,32 @@ is_loaded_file_at() {
             [ -n "$_pat" ] || continue
             _cand_m=''
             case $_pat in
+                '**' | *'/**')
+                    _prefix=''
+                    [ "$_pat" != '**' ] && _prefix=${_pat%/**}
+                    _walk_d=${_p%/*}
+                    while [ -n "$_walk_d" ] && [ "$_walk_d" != "$_p" ]; do
+                        if [ -n "$_prefix" ] && [ "$_walk_d" = "$_prefix" ]; then
+                            break
+                        fi
+                        _in_pre=0
+                        if [ -z "$_prefix" ]; then
+                            _in_pre=1
+                        else
+                            case "$_walk_d" in
+                                "$_prefix"/*) _in_pre=1 ;;
+                            esac
+                        fi
+                        if [ "$_in_pre" -eq 1 ] && ! has_dot_segment "$_walk_d" && [ -f "$_dir/$_walk_d/package.blood" ]; then
+                            _cand_m=$_walk_d
+                            break
+                        fi
+                        case $_walk_d in
+                            */*) _walk_d=${_walk_d%/*} ;;
+                            *) _walk_d='' ;;
+                        esac
+                    done
+                    ;;
                 *'/*')
                     _prefix=${_pat%/*}
                     case $_p in
