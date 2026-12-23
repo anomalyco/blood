@@ -963,10 +963,14 @@ put_file r28 pkg/ui/sub/inner/bar.blood 'fn bar() -> u32 { 1 }'
 put_file r28 pkg/ui/sub_bar_tests.blood 'test "t" {}'
 put_file r28 pkg/ui/sub_tests.blood 'test "t" {}'
 put_file r28 pkg/ui/bar_tests.blood 'test "t" {}'
-put_file r28 pkg/ui/ws/workspace.blood 'name "ws"'
+put_file r28 pkg/ui/ws/workspace.blood 'Workspace { members: [] }'
 put_file r28 pkg/ui/ws/item.blood 'fn item() -> u32 { 1 }'
 put_file r28 pkg/ui/ws/item_tests.blood 'test "t" {}'
 put_file r28 pkg/ui/ws_tests.blood 'test "t" {}'
+put_file r28 pkg/ui/modws/workspace.blood 'namespace ui.modws; fn ws() -> u32 { 1 }'
+put_file r28 pkg/ui/modws/item.blood 'fn item() -> u32 { 1 }'
+put_file r28 pkg/ui/modws/item_tests.blood 'test "t" {}'
+put_file r28 pkg/ui/modws_tests.blood 'test "t" {}'
 commit_all r28 base
 put_file r28 compiler/emit/native/dev.blood 'fn dev() -> u32 { 2 }'
 commit_all r28 edit-emit-dev
@@ -1039,6 +1043,12 @@ put_file r28 pkg/ui/ws/item.blood 'fn item() -> u32 { 2 }'
 commit_all r28 edit-pkg-ui-ws-item
 check_select r28 "folded source: workspace boundary stops ancestor prefix lookup" HEAD~1 HEAD 0 <<'EOF'
 pkg/ui/ws/item_tests.blood
+EOF
+put_file r28 pkg/ui/modws/item.blood 'fn item() -> u32 { 2 }'
+commit_all r28 edit-pkg-ui-modws-item
+check_select r28 "folded source: Blood source workspace.blood does not stop ancestor prefix lookup" HEAD~1 HEAD 0 <<'EOF'
+pkg/ui/modws/item_tests.blood
+pkg/ui/modws_tests.blood
 EOF
 
 # 29. Editing only compiler/drive/session/resident.blood selects daemon_tests and state_tests.
