@@ -1,4 +1,4 @@
-# `parquet` — Read-only Apache Parquet in Blood
+# parquet
 
 Pure-Blood, byte-slice Apache Parquet columnar reader (`namespace parquet`) with Thrift
 TCompactProtocol metadata decoding, row-group statistics pruning, and bounded allocation guards.
@@ -34,6 +34,11 @@ Other entry points over `[u8]`:
 - `parquet.sum_column_slice(file, meta, col_idx)` — exact 128-bit signed sum (`I128`), non-null count, and null count for `INT32` / `INT64` columns.
 - `parquet.stats_column_slice(file, meta, col_idx)` — exact count, nulls, and min/max across `INT32`, `INT64`, `DOUBLE`, and `BYTE_ARRAY` columns.
 - `parquet.row_group_can_match(meta, rg_idx, preds)` / `parquet.stats_can_match(st, num_rows, leaf, pred)` — conservative row-group pruning checks.
+
+For unsigned integer columns, sums and comparisons use the full unsigned value.
+Integer predicate literals are signed 64-bit values. For non-null unsigned values,
+`has_uint` marks exact `min_uint` and `max_uint` bounds. The signed fields
+`min_int` and `max_int` are also available (`has_int`) when both bounds fit in `i64`.
 
 ## Modules
 
