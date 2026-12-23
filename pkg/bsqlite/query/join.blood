@@ -722,6 +722,9 @@ priv fn expr_has_src_ge(q: Query, t: TableRef, e: ExprId, min_src: u64, depth: u
         }
         .SetTest(x) => {
             if x.kind is .RowListIn(_, 0) { return false }
+            if x.kind is .DeferredErr(_) && x.id == std.u32.MAX {
+                return expr_has_src_ge(q, t, x.probe, min_src, depth + 1)
+            }
             let .Some((base, cnt, visit_probe)) = set_test_children(q, x) else { return true }
             if visit_probe && expr_has_src_ge(q, t, x.probe, min_src, depth + 1) { return true }
             for i in 0..cnt {
@@ -773,31 +776,79 @@ priv struct PinnedGuardExpr {
     priv has_facts: bool,
 }
 
-priv fn pin_guard_expr(mut q: Query, id: ExprId, repl: ExprNode, mut pinned: Vec<PinnedGuardExpr>) {
-    let idx: u64 = id.raw.to_u64()
-    if idx >= q.exprs.len() { return }
-    let has_facts: bool = idx < q.facts.len()
-    let facts: ExprFacts = if has_facts { q.facts[idx] } else { ExprFacts {} }
-    pinned.push(PinnedGuardExpr { id, node: q.exprs[idx], facts, has_facts })
-    q.exprs[idx] = repl
-    if has_facts { q.facts[idx] = ExprFacts {} }
+/// Conservative 2x-slack per-element byte charges covering `Vec` doubling growth
+/// for guard pins and temporary `RowListCmp` projection shadows.
+priv const PIN_EXPR_BYTES: u64 = 256
+priv const SHADOW_NODE_BYTES: u64 = 256
+priv const SHADOW_ARG_BYTES: u64 = 8
+priv const SHADOW_SET_BYTES: u64 = 1280
+
+/// Per-vector counts of temporary guard-shadow elements appended to `Query`.
+/// Tracked separately as live (active recursion frames) and high-water mark
+/// (since `truncate` retains backing buffers until the join exits).
+@derive(Copy, Eq)
+priv struct PinHwm {
+    priv nodes: u64 = 0,
+    priv args: u64 = 0,
+    priv sets: u64 = 0,
+}
+
+priv fn pin_hwm_delta(live: u64, hwm: u64, count: u64, unit: u64) -> Option<(u64, u64, u64)> {
+    if count > std.u64.MAX - live { return .None }
+    let next_live: u64 = live + count
+    let next_hwm: u64 = if next_live > hwm { next_live } else { hwm }
+    let added: u64 = next_hwm - hwm
+    if added > std.u64.MAX / unit { return .None }
+    .Some((next_live, next_hwm, added * unit))
 }
 
 priv struct PinnedGuardState {
     priv exprs: Vec<PinnedGuardExpr> = [],
-    priv orig_exprs: u64,
-    priv orig_facts: u64,
-    priv orig_args: u64,
-    priv orig_sets: u64,
+    priv orig_exprs: u64 = 0,
+    priv orig_facts: u64 = 0,
+    priv orig_args: u64 = 0,
+    priv orig_sets: u64 = 0,
+    priv one_id: Option<ExprId> = .None,
+    priv budget: u64 = 0,
+    priv charged: u64 = 0,
+    priv vec_charged: u64 = 0,
+    priv q_hwm_bytes: u64 = 0,
+    priv q_live: PinHwm = PinHwm {},
+    priv q_hwm: PinHwm = PinHwm {},
 }
 
-priv fn new_pinned_guards(q: Query) -> PinnedGuardState {
+priv fn new_pinned_guards(q: Query, budget: u64, q_live: PinHwm, q_hwm: PinHwm) -> PinnedGuardState {
     PinnedGuardState {
         orig_exprs: q.exprs.len(),
         orig_facts: q.facts.len(),
         orig_args: q.args.len(),
         orig_sets: q.sets.len(),
+        budget,
+        q_live,
+        q_hwm,
     }
+}
+
+priv fn pin_charge_vec(mut pinned: PinnedGuardState, need: u64) fails { Error } {
+    if need > pinned.budget || pinned.charged > pinned.budget - need { fail Error.ResourceLimit }
+    pinned.charged += need
+    pinned.vec_charged += need
+}
+
+priv fn push_pinned_expr(mut q: Query, id: ExprId, repl: ExprNode, mut pinned: PinnedGuardState) {
+    let idx: u64 = id.raw.to_u64()
+    if idx >= q.exprs.len() { return }
+    let has_facts: bool = idx < q.facts.len()
+    let facts: ExprFacts = if has_facts { q.facts[idx] } else { ExprFacts {} }
+    pinned.exprs.push(PinnedGuardExpr { id, node: q.exprs[idx], facts, has_facts })
+    q.exprs[idx] = repl
+    if has_facts { q.facts[idx] = ExprFacts {} }
+}
+
+priv fn pin_guard_expr(mut q: Query, id: ExprId, repl: ExprNode, mut pinned: PinnedGuardState) fails { Error } {
+    if id.raw.to_u64() >= q.exprs.len() { return }
+    pin_charge_vec(mut pinned, PIN_EXPR_BYTES)?
+    push_pinned_expr(mut q, id, repl, mut pinned)
 }
 
 priv fn restore_pinned_guards(mut q: Query, pinned: PinnedGuardState) {
@@ -882,7 +933,9 @@ priv fn eval_row_cmp_guard_parts(mut q: Query, t: TableRef, ce: ExprId, op: u8, 
         if !pass2 { skipped_prior = true }
         return true
     }
+    let arg_cnt: u64 = w * 2
     let cloned: bool = false
+    let shadow_sid: u32 = 0
     let row: RowView = tuple_view(tuple, t, [])
     for j in 0..w {
         let ae: ExprId = q.args[base + j]
@@ -920,28 +973,72 @@ priv fn eval_row_cmp_guard_parts(mut q: Query, t: TableRef, ce: ExprId, op: u8, 
         if !(res is .Int(1)) { return false }
         if is_nd {
             if !in_proj && !cloned {
-                pin_guard_expr(mut q, ae, ExprNode { kind: ExprKind.Lit(Val.Int(1)) }, mut pinned.exprs)
-                pin_guard_expr(mut q, be, ExprNode { kind: ExprKind.Lit(Val.Int(1)) }, mut pinned.exprs)
+                pin_guard_expr(mut q, ae, ExprNode { kind: ExprKind.Lit(Val.Int(1)) }, mut pinned)?
+                pin_guard_expr(mut q, be, ExprNode { kind: ExprKind.Lit(Val.Int(1)) }, mut pinned)?
             } else {
                 // Operand aliases a SELECT-list node (< q.projected); shadow the RowListCmp at `ce`
                 // without mutating the projection AST (truncated back in `restore_pinned_guards`).
+                // Reuse one immutable literal-one ExprId per frame and charge cumulative shadow growth
+                // against the active retained-memory budget before allocating.
+                let need_node: u64 = if pinned.one_id is .None { 1 } else { 0 }
+                let new_base: u64 = q.args.len()
+                let new_sid: u64 = q.sets.len()
+                let one_idx: u64 = q.exprs.len()
+                if need_node == 1 && (one_idx > std.u32.MAX_U64 || q.facts.len() != one_idx) {
+                    fail Error.ResourceLimit
+                }
+                if !cloned && (arg_cnt > std.u32.MAX_U64 || new_base > std.u32.MAX_U64 - arg_cnt || new_sid > std.u32.MAX_U64) {
+                    fail Error.ResourceLimit
+                }
+                let .Some((nn_live, nn_hwm, dn_bytes)) = pin_hwm_delta(pinned.q_live.nodes, pinned.q_hwm.nodes, need_node, SHADOW_NODE_BYTES) else {
+                    fail Error.ResourceLimit
+                }
+                let (na_live, na_hwm, da_bytes): (u64, u64, u64) = if !cloned {
+                    let .Some(got) = pin_hwm_delta(pinned.q_live.args, pinned.q_hwm.args, arg_cnt, SHADOW_ARG_BYTES) else { fail Error.ResourceLimit }
+                    got
+                } else { (pinned.q_live.args, pinned.q_hwm.args, 0u64) }
+                let (ns_live, ns_hwm, ds_bytes): (u64, u64, u64) = if !cloned {
+                    let .Some(got) = pin_hwm_delta(pinned.q_live.sets, pinned.q_hwm.sets, 1, SHADOW_SET_BYTES) else { fail Error.ResourceLimit }
+                    got
+                } else { (pinned.q_live.sets, pinned.q_hwm.sets, 0u64) }
+                let dv_bytes: u64 = if !cloned { PIN_EXPR_BYTES } else { 0u64 }
+                let rem: u64 = pinned.budget - pinned.charged
+                if dn_bytes > rem || da_bytes > rem - dn_bytes ||
+                    ds_bytes > rem - dn_bytes - da_bytes ||
+                    dv_bytes > rem - dn_bytes - da_bytes - ds_bytes {
+                    fail Error.ResourceLimit
+                }
+                let dq_bytes: u64 = dn_bytes + da_bytes + ds_bytes
+                pinned.charged += dq_bytes + dv_bytes
+                pinned.vec_charged += dv_bytes
+                pinned.q_hwm_bytes += dq_bytes
+                pinned.q_live = PinHwm { nodes: nn_live, args: na_live, sets: ns_live }
+                pinned.q_hwm = PinHwm { nodes: nn_hwm, args: na_hwm, sets: ns_hwm }
+                let one_id: ExprId = match pinned.one_id {
+                    .Some(id) => id,
+                    .None => {
+                        let id = ExprId { raw: one_idx.to_u32() }
+                        q.exprs.push(ExprNode { kind: ExprKind.Lit(Val.Int(1)) })
+                        q.facts.push(ExprFacts {})
+                        pinned.one_id = .Some(id)
+                        id
+                    }
+                }
                 if !cloned {
-                    let new_base: u64 = q.args.len()
-                    let new_sid: u64 = q.sets.len()
-                    if new_base > std.u32.MAX_U64 - w * 2 || new_sid > std.u32.MAX_U64 { fail Error.ResourceLimit }
-                    for m in 0..(w * 2) { q.args.push(q.args[base + m]) }
+                    q.args.reserve(arg_cnt)
+                    for m in 0..arg_cnt { q.args.push(q.args[base + m]) }
+                    let probe0: ExprId = q.args[new_base]
                     q.sets.push(empty_row_membership(new_base.to_u32(), w.to_u32()))
-                    pin_guard_expr(mut q, ce, ExprNode { kind: ExprKind.SetTest(SetTest { probe: ExprId { raw: 0 }, id: new_sid.to_u32(), kind: TestKind.RowListCmp(op) }) }, mut pinned.exprs)
+                    shadow_sid = new_sid.to_u32()
+                    push_pinned_expr(mut q, ce, ExprNode { kind: ExprKind.SetTest(SetTest { probe: probe0, id: shadow_sid, kind: TestKind.RowListCmp(op) }) }, mut pinned)
                     base = new_base
                     cloned = true
                 }
-                let one_idx: u64 = q.exprs.len()
-                if one_idx > std.u32.MAX_U64 { fail Error.ResourceLimit }
-                let one_id = ExprId { raw: one_idx.to_u32() }
-                q.exprs.push(ExprNode { kind: ExprKind.Lit(Val.Int(1)) })
-                q.facts.push(ExprFacts {})
                 q.args[base + j] = one_id
                 q.args[base + w + j] = one_id
+                if j == 0 {
+                    q.exprs[ce.raw].kind = ExprKind.SetTest(SetTest { probe: one_id, id: shadow_sid, kind: TestKind.RowListCmp(op) })
+                }
             }
         }
     }
@@ -994,7 +1091,7 @@ priv fn eval_tvf_pre_guards(mut q: Query, t: TableRef, lvl: u64, e: ExprId, tupl
         if skipped_prior && guard_expr_may_fail(q, ce, t.cols, 0) { continue }
         if !eval_pred_fast(q, t, ce, tuple, mut tmp)? { return false }
         if is_nd {
-            pin_guard_expr(mut q, ce, ExprNode { kind: ExprKind.Truth(true) }, mut pinned.exprs)
+            pin_guard_expr(mut q, ce, ExprNode { kind: ExprKind.Truth(true) }, mut pinned)?
         }
     }
     true
