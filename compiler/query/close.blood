@@ -1491,7 +1491,9 @@ fn cohort_ensure_dev_rows<R: blood_core.Reads + FrontReads>(mut ctx: R, reach: R
 }
 
 /// Whether a bound `target.runtime` root requires host execution when called directly by a
-/// taped test. Reuses `is_vm_safe_boundary` so only VM-intercepted runtime helpers (such as
+/// taped test. Reuses `is_vm_safe_boundary`, which covers only the VM-safe entries of
+/// `RT_PROCESS_BOUNDARIES` (excluding fiber-only boundaries such as `park_u32_timeout`,
+/// `pool_scope_link`, and `scope_unlink_linked`), so only VM-intercepted runtime helpers (such as
 /// `std.rt.rt_alloc` and `std.rt.rt_free` among `RT_HELPERS`) pass; normal Blood syntax lowers
 /// to BIR ops rather than direct helper calls, so every other explicit `target.runtime` edge
 /// (clocks, argv, `print_*`, direct `str_*`/`buf_*`/`arena_*`, or unknown helpers) fails closed
@@ -1526,7 +1528,29 @@ priv fn bir_op_blocks_vm_safe(op: compiler.BirOp) -> bool {
     }
 }
 
+priv fn bump_u8(mut m: Map<u32, u8>, k: u32) {
+    let prev = match m.get_cloned(k) {
+        Option.Some(count) => count
+        Option.None => 0u8
+    }
+    let next = if prev >= 2u8 { 2u8 } else { prev + 1u8 }
+    m.insert(k, next)
+}
+
+/// Mirrors `eval_rt_trap`: a trap code is VM-safe when its fatal flag masks to a 1-based index
+/// into `compiler.TRAPS` with a `BirTrapKind`.
+priv fn rt_trap_code_safe(raw: u64) -> bool {
+    let mask = (0xFFu8 ^ std.rt.TRAP_FLAG_FATAL).to_u64()
+    let code = if raw <= 0xFFu64 { raw & mask } else { raw }
+    code >= 1u64 && code <= compiler.TRAPS.len() && compiler.TRAPS[code - 1u64].kind is Option.Some
+}
+
 /// Whether a `UNIT_FLAG_PROCESS` unit's checked body holds an op the BIR VM cannot run safely.
+/// Besides the op allowlist in `bir_op_blocks_vm_safe`, this checks intra-procedural provenance:
+/// each 64-bit `rt_*` memory op's base must come from a single-definition `RtCellAddr`/`RtAlloc`
+/// (possibly forwarded through single-def `Copy` or a single-write unaliased `Local`/`Temp` slot),
+/// and each `RtTrap`'s `kind` must be a single-definition `Const` naming a `compiler.TRAPS` entry
+/// with a VM `BirTrapKind` (matching `eval_rt_trap`).
 priv fn unit_has_vm_host_op<R: blood_core.Reads>(mut ctx: R, memo: blood.Hash, key: DevKey) -> bool fails { blood_core.ReadFault } {
     let body = decode_answer<InstanceBody>(required(mut ctx, .Output(output_key(key.instance(), .CheckedUnit)))?)?
     if body.id != memo { fail blood_core.ReadFault.Inconsistent }
@@ -1535,26 +1559,144 @@ priv fn unit_has_vm_host_op<R: blood_core.Reads>(mut ctx: R, memo: blood.Hash, k
     let f = try { blood.link.decode_unit_body(lu)? } catch {
         blood.Unsupported { .. } | std.Malformed { .. } => return true
     }
-    let has_atomic_addr = false
-    let has_rt_cell_addr = false
     let has_rt_u64 = false
+    let has_rt_trap = false
     for blk in f.blocks {
         for inst in blk.insts {
             if bir_op_blocks_vm_safe(inst.op) { return true }
             match inst.op {
-                compiler.BirOp.AtomicAddr { .. } => { has_atomic_addr = true }
-                compiler.BirOp.RtCellAddr { .. } => { has_rt_cell_addr = true }
                 compiler.BirOp.RtLoadU64 { .. } | compiler.BirOp.RtStoreU64 { .. }
                 | compiler.BirOp.RtAtomicLoadU64 { .. } | compiler.BirOp.RtAtomicStoreU64 { .. } => { has_rt_u64 = true }
+                compiler.BirOp.RtTrap { .. } => { has_rt_trap = true }
                 _ => ()
             }
         }
     }
-    // `eval_rt_addr_cell` accepts only VM-managed `RtCellAddr` / `RtAlloc` addresses, not
-    // `AtomicAddr` (`id + 1`, high word 0). Reject 64-bit `rt_*` memory ops in a
-    // `UNIT_FLAG_PROCESS` unit unless backed by `RtCellAddr` without `AtomicAddr` (e.g.
-    // `std.rt.tls_get`/`tls_set`), failing closed on helpers such as `std.rt.str_cap`.
-    has_rt_u64 && (has_atomic_addr || !has_rt_cell_addr)
+    if !has_rt_u64 && !has_rt_trap { return false }
+    let def_count = Map.new<u32, u8>()
+    for blk in f.blocks {
+        for inst in blk.insts {
+            let (d0, d1) = compiler.op_defs(inst.op)
+            if d0 is Option.Some(d) { bump_u8(mut def_count, d) }
+            if d1 is Option.Some(d) { bump_u8(mut def_count, d) }
+        }
+    }
+    if has_rt_trap {
+        let const_u64 = Map.new<u32, u64>()
+        for blk in f.blocks {
+            for inst in blk.insts {
+                if inst.op is compiler.BirOp.Const { dst, value } {
+                    if value is compiler.BirLiteral.Scalar { bits, .. } {
+                        if def_count.get_cloned(dst) == Option.Some(1u8) { const_u64.insert(dst, bits) }
+                    }
+                }
+            }
+        }
+        for blk in f.blocks {
+            for inst in blk.insts {
+                if inst.op is compiler.BirOp.RtTrap { kind, .. } {
+                    let .Some(raw) = const_u64.get_cloned(kind) else { return true }
+                    if !rt_trap_code_safe(raw) { return true }
+                }
+            }
+        }
+    }
+    if has_rt_u64 {
+        let local_slots = Set.new<u32>()
+        for slot in f.slots {
+            match slot.kind {
+                compiler.BirSlotKind.Local | compiler.BirSlotKind.Temp => { let _ = local_slots.insert(slot.id) }
+                _ => ()
+            }
+        }
+        let safe_regs = Set.new<u32>()
+        let tainted_slots = Set.new<u32>()
+        let slot_writes = Map.new<u32, u8>()
+        let stores: Vec<(u32, u32)> = []
+        let loads: Vec<(u32, u32)> = []
+        let copies: Vec<(u32, u32)> = []
+        let writes: Vec<u32> = []
+        let loc = compiler.LocalOperands { defs: Vec.new(), reads: Vec.new(), slots: Vec.new(), writes: Vec.new(), places: Vec.new() }
+        for blk in f.blocks {
+            for inst in blk.insts {
+                writes.clear()
+                compiler.op_push_writes(inst.op, mut writes)
+                for w in writes {
+                    if local_slots.contains(w) { bump_u8(mut slot_writes, w) }
+                }
+                loc.defs.clear()
+                loc.reads.clear()
+                loc.slots.clear()
+                loc.writes.clear()
+                compiler.BirIds.push_locals(inst.op, mut loc)
+                let whole_slot = match inst.op {
+                    compiler.BirOp.LoadPlace { place, .. } => place.projections.len() == 0
+                    compiler.BirOp.StorePlace { place, .. } => place.projections.len() == 0
+                    compiler.BirOp.DropSlot { .. } => true
+                    _ => false
+                }
+                if !whole_slot {
+                    for s in loc.slots {
+                        if local_slots.contains(s) { let _ = tainted_slots.insert(s) }
+                    }
+                }
+                match inst.op {
+                    compiler.BirOp.Copy { dst, src } => {
+                        if def_count.get_cloned(dst) == Option.Some(1u8) { copies.push((dst, src)) }
+                    }
+                    compiler.BirOp.StorePlace { place, src } => {
+                        if place.projections.len() == 0 { stores.push((place.root, src)) }
+                    }
+                    compiler.BirOp.LoadPlace { dst, place } => {
+                        if place.projections.len() == 0 && def_count.get_cloned(dst) == Option.Some(1u8) {
+                            loads.push((dst, place.root))
+                        }
+                    }
+                    compiler.BirOp.RtCellAddr { dst, .. } => {
+                        if def_count.get_cloned(dst) == Option.Some(1u8) { let _ = safe_regs.insert(dst) }
+                    }
+                    compiler.BirOp.RtAlloc { dst, .. } => {
+                        if def_count.get_cloned(dst) == Option.Some(1u8) { let _ = safe_regs.insert(dst) }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        let slot_src = Map.new<u32, u32>()
+        for i in 0..stores.len() {
+            let (slot, src) = stores[i]
+            if local_slots.contains(slot) && !tainted_slots.contains(slot) && slot_writes.get_cloned(slot) == Option.Some(1u8) {
+                slot_src.insert(slot, src)
+            }
+        }
+        for i in 0..loads.len() {
+            let (dst, root) = loads[i]
+            if slot_src.get_cloned(root) is Option.Some(src) { copies.push((dst, src)) }
+        }
+        let changed = true
+        while changed {
+            changed = false
+            for i in 0..copies.len() {
+                let (dst, src) = copies[i]
+                if safe_regs.contains(src) && !safe_regs.contains(dst) {
+                    let _ = safe_regs.insert(dst)
+                    changed = true
+                }
+            }
+        }
+        for blk in f.blocks {
+            for inst in blk.insts {
+                match inst.op {
+                    compiler.BirOp.RtLoadU64 { base, .. } | compiler.BirOp.RtStoreU64 { base, .. }
+                    | compiler.BirOp.RtAtomicLoadU64 { base, .. } | compiler.BirOp.RtAtomicStoreU64 { base, .. } => {
+                        if !safe_regs.contains(base) { return true }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Whether any reachable non-runtime unit from `root` holds a host-only op the VM cannot run.
@@ -1577,7 +1719,7 @@ priv fn root_reaches_vm_host_op<R: blood_core.Reads>(mut ctx: R, root: blood.Has
             if hit { return true }
         }
         for child in node.callees {
-            if !runtime.contains(child) { work.push(child) }
+            if !runtime.contains(child) && !is_guarded_park_timeout_edge(node.id, child, nodes) { work.push(child) }
         }
     }
     false
@@ -1586,7 +1728,8 @@ priv fn root_reaches_vm_host_op<R: blood_core.Reads>(mut ctx: R, root: blood.Has
 /// Per-root VM and fiber flags for linked test cases. `host_op_keys` holds only
 /// `UNIT_FLAG_PROCESS` units, so trusted `std` `UNIT_FLAG_RUN_DEPENDENT` helpers such as
 /// `std.sort` and `std.slice` that guard raw pointer ops behind `std.perf.steps() == 0` are never
-/// rejected here.
+/// rejected here. Audited `AUDITED_VM_HOST_OP_SYMS` (`is_audited_vm_host_op_helper`) bypass the
+/// intra-procedural body check while their callees remain traversed.
 fn linked_vm_flags_many<R: blood_core.Reads>(mut ctx: R, units: Vec<DevRow>, summaries: Map<CloseNode, UnitSummary>, target: CloseTarget, roots: Vec<blood.Hash>, want_vm_safe: Vec<bool>, extra: Map<blood.Hash, Vec<blood.Hash>>) -> Vec<VmCaseFlags> fails { blood_core.ReadFault } {
     if want_vm_safe.len() != roots.len() { fail blood_core.ReadFault.Inconsistent }
     let has_fiber = for row in units { if fiber_hook(row.id) { break true } } else { false }
@@ -1616,7 +1759,7 @@ fn linked_vm_flags_many<R: blood_core.Reads>(mut ctx: R, units: Vec<DevRow>, sum
         }
         nodes.insert(row.memo, FiberNode { id: row.id, ccall, callees })
         if has_tape && !ccall && (summary.flags.bits & UNIT_FLAG_PROCESS) != 0u8 &&
-            !runtime.contains(row.memo) && !(row.id is .Symbol { sym } && is_vm_safe_boundary(sym)) {
+            !runtime.contains(row.memo) && !(row.id is .Symbol { sym } && (is_vm_safe_boundary(sym) || is_audited_vm_host_op_helper(sym))) {
             host_op_keys.insert(row.memo, row.key)
         }
     }
