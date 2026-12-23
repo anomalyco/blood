@@ -287,18 +287,16 @@ static bool vk_pick_pre_transform(
     return false;
 }
 
-// On VK_KHR_android_surface, concrete currentExtent is in logical window coordinates and
-// must be swapped into panel-physical coordinates when preTransform rotates by 90/270 deg.
+// Match the window size used for layout, even if currentExtent still reports the
+// previous size. A quarter-turn pre-transform swaps the buffer axes.
 static VkExtent2D vk_pick_extent(
     const VkSurfaceCapabilitiesKHR *caps, VkSurfaceTransformFlagBitsKHR transform,
     uint32_t width_px, uint32_t height_px) {
-    bool have_cur = caps->currentExtent.width != UINT32_MAX && caps->currentExtent.height != UINT32_MAX;
-    uint32_t log_w = have_cur ? caps->currentExtent.width : width_px;
-    uint32_t log_h = have_cur ? caps->currentExtent.height : height_px;
-    if (log_w == 0u || log_h == 0u) return (VkExtent2D){ 0u, 0u };
+    if (!width_px || !height_px || !caps->currentExtent.width || !caps->currentExtent.height)
+        return (VkExtent2D){ 0u, 0u };
     bool swap_axes = vk_transform_swaps_axes(transform);
-    uint32_t phys_w = swap_axes ? log_h : log_w;
-    uint32_t phys_h = swap_axes ? log_w : log_h;
+    uint32_t phys_w = swap_axes ? height_px : width_px;
+    uint32_t phys_h = swap_axes ? width_px : height_px;
     return (VkExtent2D){
         vk_clamp_u32(phys_w, caps->minImageExtent.width, caps->maxImageExtent.width),
         vk_clamp_u32(phys_h, caps->minImageExtent.height, caps->maxImageExtent.height),

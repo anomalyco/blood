@@ -2493,6 +2493,19 @@ static int run_renderer_tests(void) {
     CHECK(r_on.scale == 2.5f && r_on.width_px == 96u && r_on.height_px == 48u);
     CHECK(r_on.swapchain_dirty == true);
 
+    // The surface still reports the previous square size during a window resize.
+    VkSurfaceCapabilitiesKHR caps = {
+        .currentExtent = {64u, 64u},
+        .minImageExtent = {1u, 1u},
+        .maxImageExtent = {4096u, 4096u},
+    };
+    VkExtent2D size = vk_pick_extent(&caps, VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+                                     r_on.width_px, r_on.height_px);
+    CHECK(size.width == 96u && size.height == 48u);
+    size = vk_pick_extent(&caps, VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR,
+                          r_on.width_px, r_on.height_px);
+    CHECK(size.width == 48u && size.height == 96u);
+
     // 10. Resize while text_disabled does not update text scale.
     scale_before = g_set_scale_calls;
     blood_vk_resize(&r, 128u, 256u, 2.0f);
