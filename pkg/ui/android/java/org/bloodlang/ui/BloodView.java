@@ -22,6 +22,7 @@ import android.view.WindowInsetsController;
 import android.widget.FrameLayout;
 import android.widget.OverScroller;
 
+import android.view.KeyEvent;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.List;
@@ -29,10 +30,13 @@ import java.util.concurrent.FutureTask;
 
 /** Load the application's Blood library before constructing this view. */
 public final class BloodView extends FrameLayout implements SurfaceHolder.Callback {
-    private static native long open(byte[] state);
+    private static native long open(Context context, byte[] state);
+    private static native android.graphics.Typeface typeface(long token, int face);
     private static native void close(long token);
     private static native boolean window(long token, Surface surface, int w, int h, float scale);
     private static native int event(long token, int kind, int mods, int a, int b, long ns, byte[] text);
+    private final BloodEditor editor;
+    private static native byte[] editorState(long token);
     private static native byte[] save(long token);
 
     private static final int TICK = 1, RESIZE = 2, MOVE = 3, DOWN = 4, UP = 5, SCROLL = 6;
@@ -72,6 +76,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         SurfaceView canvas = new SurfaceView(context);
         canvas.getHolder().addCallback(this);
         addView(canvas, LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT);
+        editor = new BloodEditor(this);
+        addView(editor, 1, 1);
         setFocusableInTouchMode(true);
         if (Build.VERSION.SDK_INT >= 30) observeAnimations();
     }
@@ -112,7 +118,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         ready = true;
         owner.post(() -> {
             cancelTouch(System.nanoTime());
-            if (token == 0) token = open(state);
+            if (token == 0) token = open(getContext(), state);
             configured = window(token, surface, w, h, d);
             if (!configured) {
                 post(() -> { if (worker == owner) ready = false; });
@@ -219,7 +225,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         ByteBuffer data = ByteBuffer.allocate(64).order(ByteOrder.LITTLE_ENDIAN);
         if (Build.VERSION.SDK_INT >= 30) putEdges(data, current);
         else putLegacyEdges(data, current);
-        send(EDGES, 0, 0, 0, System.nanoTime(), data.array());
+        int fontScale = Math.round(getResources().getConfiguration().fontScale * 1000);
+        send(EDGES, 0, fontScale, 0, System.nanoTime(), data.array());
     }
 
     private void putLegacyEdges(ByteBuffer data, WindowInsets current) {
@@ -248,6 +255,35 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         data.putInt(dp(insets.left)).putInt(dp(insets.top)).putInt(dp(insets.right)).putInt(dp(insets.bottom));
     }
 
+    void editorEvent(int kind, int a, int b, byte[] data) {
+        send(kind, 0, a, b, System.nanoTime(), data);
+    }
+
+    void tab(boolean reverse) {
+        send(7, reverse ? 2 : 0, 9, KeyEvent.KEYCODE_TAB, System.nanoTime(), null);
+    }
+
+    @Override public boolean dispatchKeyEvent(KeyEvent e) {
+        int code = e.getKeyCode();
+        int key;
+        switch (code) {
+            case KeyEvent.KEYCODE_TAB: key = 9; break;
+            case KeyEvent.KEYCODE_ESCAPE: key = 27; break;
+            case KeyEvent.KEYCODE_ENTER: key = 13; break;
+            case KeyEvent.KEYCODE_SPACE: key = 32; break;
+            case KeyEvent.KEYCODE_DPAD_UP: key = 63232; break;
+            case KeyEvent.KEYCODE_DPAD_DOWN: key = 63233; break;
+            case KeyEvent.KEYCODE_DPAD_LEFT: key = 63234; break;
+            case KeyEvent.KEYCODE_DPAD_RIGHT: key = 63235; break;
+            default: return super.dispatchKeyEvent(e);
+        }
+        if (editor.hasFocus() && key != 9 && key != 27) return super.dispatchKeyEvent(e);
+        int mods = (e.isMetaPressed() ? 1 : 0) | (e.isShiftPressed() ? 2 : 0)
+                | (e.isAltPressed() ? 4 : 0) | (e.isCtrlPressed() ? 8 : 0)
+                | (e.getRepeatCount() > 0 ? 16 : 0);
+        send(e.getAction() == KeyEvent.ACTION_UP ? 18 : 7, mods, key, code, e.getEventTime() * 1000000L, null);
+        return true;
+    }
     private int dp(float px) { return Math.round(16 * px / density); }
 
     private void send(int kind, int mods, int a, int b, long ns, byte[] bytes) {
@@ -289,8 +325,11 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             if (visible && ready) advanceFling(ns);
             boolean moving = !fling.isFinished();
             int flags = visible && ready && configured ? event(token, TICK, 0, 0, 0, ns, null) : 0;
+            byte[] state = (flags & 2) != 0 ? editorState(token) : null;
+            android.graphics.Typeface font = state == null ? null : typeface(token, state[68] & 255);
             post(() -> {
                 if (worker != owner) return;
+                if (visible && ready) editor.sync(state, density, font);
                 inFlight = false;
                 if (pending || (flags & FRAME) != 0 || moving) requestFrame();
             });

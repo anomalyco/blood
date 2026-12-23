@@ -3,7 +3,7 @@
 #include <android/native_window_jni.h>
 #include "vulkan_android.h"
 
-static jlong view_open(JNIEnv *env, jclass cls, jbyteArray state) {
+static jlong view_open(JNIEnv *env, jclass cls, jobject context, jbyteArray state) {
     (void)cls;
     BloodAndroidHost *s = calloc(1, sizeof(*s));
     if (!s) return 0;
@@ -23,6 +23,7 @@ static jlong view_open(JNIEnv *env, jclass cls, jbyteArray state) {
         free(s);
         return 0;
     }
+    s->fonts.context = (*env)->NewGlobalRef(env, context);
     return (jlong)s->frame_token;
 }
 
@@ -37,12 +38,13 @@ static void view_release_window(BloodAndroidHost *s) {
 }
 
 static void view_close(JNIEnv *env, jclass cls, jlong token) {
-    (void)env;
     (void)cls;
     BloodAndroidHost *s = blood_android_host_from_token(token);
     if (!s) return;
     blood_android_slot_release(token);
     view_release_window(s);
+    blood_android_fonts_close(&s->fonts, env);
+    (*env)->DeleteGlobalRef(env, s->fonts.context);
     blood_android_pin(s);
     s->destroy_pending = true;
     (void)blood_android_unpin(s);
@@ -70,6 +72,7 @@ static jboolean view_window(JNIEnv *env, jclass cls, jlong token, jobject surfac
             view_release_window(s);
             return JNI_FALSE;
         }
+        if (s->renderer_ops.set_fonts) s->renderer_ops.set_fonts(s->renderer, &s->fonts);
         s->renderer_ops.set_images(s->renderer, &s->images);
     }
     s->width_px = width;
@@ -114,21 +117,40 @@ static jint view_event(JNIEnv *env, jclass cls, jlong token, jint kind, jint mod
     return (jint)flags;
 }
 
-static jbyteArray view_save(JNIEnv *env, jclass cls, jlong token) {
-    (void)cls;
+extern uint64_t blood_android_editor(uint64_t, uint8_t *, uint64_t) __attribute__((weak));
+
+static jbyteArray view_bytes(JNIEnv *env, jlong token, uint64_t (*read)(uint64_t, uint8_t *, uint64_t)) {
+    if (!read) return NULL;
     BloodAndroidHost *s = blood_android_host_from_token(token);
     if (!s || s->trapped) return NULL;
-    uint64_t size = blood_android_snapshot(s->handle, NULL, 0);
-    if (!size || size > BLOOD_ANDROID_MAX_SNAPSHOT_BYTES) return NULL;
+    uint64_t size = read(s->handle, NULL, 0);
+    if (!size || size > (read == blood_android_snapshot ? BLOOD_ANDROID_MAX_SNAPSHOT_BYTES : INT32_MAX)) return NULL;
     uint8_t *data = malloc(size);
     if (!data) return NULL;
     jbyteArray state = NULL;
-    if (blood_android_snapshot(s->handle, data, size) == size) {
+    if (read(s->handle, data, size) == size) {
         state = (*env)->NewByteArray(env, (jsize)size);
         if (state) (*env)->SetByteArrayRegion(env, state, 0, (jsize)size, (const jbyte *)data);
     }
     free(data);
     return state;
+}
+
+static jbyteArray view_save(JNIEnv *env, jclass cls, jlong token) {
+    (void)cls;
+    return view_bytes(env, token, blood_android_snapshot);
+}
+
+static jbyteArray view_editor(JNIEnv *env, jclass cls, jlong token) {
+    (void)cls;
+    return view_bytes(env, token, blood_android_editor);
+}
+
+static jobject view_typeface(JNIEnv *env, jclass cls, jlong token, jint face) {
+    (void)cls;
+    BloodAndroidHost *s = blood_android_host_from_token(token);
+    if (!s || face < 0 || face > 255 || !s->fonts.slots[face]) return NULL;
+    return (*env)->NewLocalRef(env, s->fonts.slots[face]->typeface);
 }
 
 int32_t blood_android_register_view(uint64_t java_vm) {
@@ -138,10 +160,12 @@ int32_t blood_android_register_view(uint64_t java_vm) {
     jclass cls = (*env)->FindClass(env, "org/bloodlang/ui/BloodView");
     if (!cls) return JNI_ERR;
     const JNINativeMethod methods[] = {
-        {"open", "([B)J", view_open},
+        {"open", "(Landroid/content/Context;[B)J", view_open},
+        {"typeface", "(JI)Landroid/graphics/Typeface;", view_typeface},
         {"close", "(J)V", view_close},
         {"window", "(JLandroid/view/Surface;IIF)Z", view_window},
         {"event", "(JIIIIJ[B)I", view_event},
+        {"editorState", "(J)[B", view_editor},
         {"save", "(J)[B", view_save},
     };
     if ((*env)->RegisterNatives(env, cls, methods, sizeof(methods) / sizeof(methods[0])) != JNI_OK)

@@ -1183,7 +1183,8 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_font(
     uint64_t host, uint64_t face, const uint8_t *path, uint64_t len, uint64_t style) {
     BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
     if (!s) return 0;
-    bool ok = s->activity && blood_android_font_asset(&s->fonts, s->activity->clazz, face, path, len, style);
+    jobject context = s->activity ? s->activity->clazz : s->fonts.context;
+    bool ok = blood_android_font_asset(&s->fonts, context, face, path, len, style);
     (void)blood_android_unpin(s);
     return ok;
 }

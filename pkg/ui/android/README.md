@@ -173,3 +173,37 @@ CC="/path/to/ndk/toolchains/llvm/prebuilt/<host-tag>/bin/aarch64-linux-android28
 blood check pkg/ui/android/
 blood test pkg/ui/android/
 ```
+
+## Native text fields
+
+Keep a `ui.android.Editor` per editable value in the model. Set its keyboard
+(Text, Message, Password, Link or Number), action (Done, Send, Next or Newline)
+and style. Scale size and line height from their base values by
+`ev.a.to_f32() / 1000.0` on `EV_EDGES` to follow Android's text setting. For a
+Message, set `max_height`; the editor scrolls past that height.
+
+```blood
+let spec = s.entry.spec(mut v, ui.Style {})
+v.field("entry", "Message", s.entry.display(), spec) { move value => .Changed { value: move value } }
+```
+
+In the event callback, pass the field id, event and payload to
+`model.entry.receive(id, ev, text)` before normal routing. Invalidate the
+scene on true. On `EV_SUBMIT`, check the id and revision in the first two
+little-endian u64s of the payload, then use the model's current value.
+`ev.a` is 0 for Done, 1 for Next, 2 for Send or 3 for Ctrl+Enter on a
+newline field. Next also sends Tab. Call `entry.set(move value, anchor, caret)`
+for app changes, including clears. Positions are UTF-8 byte offsets. Replacing
+the model directly can let late composing updates overwrite an app change.
+
+On a tick call `surface.step(model, handle)`, then `surface.overlay(id)` for
+the focused editor, then `surface.show(handle)`. Pass 1 as the editor budget
+to `surface.requests` when overlay returns true. Export
+`blood_android_editor(handle: u64, mut out: [u8]) -> u64` like the snapshot
+callback, returning `model.entry.write(surface, id, mut out)`. The host
+queries the size first. Return zero if there is no active field.
+
+Save draft text, selection and focus in the app snapshot. Restore focus with
+`scene.input(mut model, .Focus { id })` once the field is laid out. Avoid
+saving passwords. Android handles composition, selection handles and clipboard
+shortcuts in the focused field. The Activity keeps its own Back callbacks.
