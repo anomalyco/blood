@@ -107,6 +107,8 @@ struct UiGpu {
     // Instances that fit each buffer and its CPU copy, and the largest storage buffer a shader may read.
     uint32_t            quad_cap, tri_cap, stroke_cap;
     uint64_t            max_storage;
+    // The widest and tallest texture the device makes.
+    uint32_t            max_dim;
     bool                short_reported, upload_reported;
     // The swapchain's own format, and the sRGB format the pipelines draw through views of it.
     WGPUTextureFormat   surface_fmt;
@@ -338,8 +340,8 @@ bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx) {
 // Sizes the swapchain (windowed) or the offscreen target (headless) to the window in pixels.
 static bool configure_targets(UiGpu *g) {
     float fw = roundf((float)g->width_pt * g->scale), fh = roundf((float)g->height_pt * g->scale);
-    uint32_t pw = !(fw >= 1.0f) ? 1u : (fw > (float)MAX_IMAGE_DIM ? MAX_IMAGE_DIM : (uint32_t)fw);
-    uint32_t ph = !(fh >= 1.0f) ? 1u : (fh > (float)MAX_IMAGE_DIM ? MAX_IMAGE_DIM : (uint32_t)fh);
+    uint32_t pw = !(fw >= 1.0f) ? 1u : (fw > (float)g->max_dim ? g->max_dim : (uint32_t)fw);
+    uint32_t ph = !(fh >= 1.0f) ? 1u : (fh > (float)g->max_dim ? g->max_dim : (uint32_t)fh);
     if (g->headless) {
         if (g->target_tex && g->px_w == pw && g->px_h == ph) return true;
         if (g->target_view) wgpuTextureViewRelease(g->target_view);
@@ -552,6 +554,7 @@ static bool make_resources(UiGpu *g) {
     WGPULimits lim = WGPU_LIMITS_INIT;
     if (wgpuDeviceGetLimits(g->device, &lim) != WGPUStatus_Success) return false;
     g->max_storage = lim.maxStorageBufferBindingSize < lim.maxBufferSize ? lim.maxStorageBufferBindingSize : lim.maxBufferSize;
+    g->max_dim = lim.maxTextureDimension2D;
     g->quad_cap = INITIAL_QUADS;
     g->tri_cap = INITIAL_TRIS;
     g->stroke_cap = INITIAL_STROKES;
@@ -679,7 +682,13 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     adapter_wait_release(aw);
     if (!g->adapter) { ui_gpu_destroy(g); return NULL; }
 
+    // A device allows textures up to 8192 pixels a side unless asked for more.
+    WGPULimits lim = WGPU_LIMITS_INIT;
+    if (wgpuAdapterGetLimits(g->adapter, &lim) != WGPUStatus_Success) { ui_gpu_destroy(g); return NULL; }
+    WGPULimits want = WGPU_LIMITS_INIT;
+    want.maxTextureDimension2D = lim.maxTextureDimension2D < MAX_IMAGE_DIM ? lim.maxTextureDimension2D : MAX_IMAGE_DIM;
     WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT;
+    ddesc.requiredLimits = &want;
     ddesc.uncapturedErrorCallbackInfo.callback = on_error;
     DeviceWait *dw = calloc(1, sizeof(*dw));
     if (!dw) { ui_gpu_destroy(g); return NULL; }
@@ -762,7 +771,7 @@ static uint32_t image_index(uint32_t id) {
 }
 
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h) {
-    if (!g || !g->device || !rgba || w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) return 0;
+    if (!g || !g->device || !rgba || w == 0 || h == 0 || w > g->max_dim || h > g->max_dim) return 0;
     if ((uint64_t)w * (uint64_t)h * 4u > len) return 0;
     uint32_t slot;
     if (image == 0) {
@@ -784,8 +793,11 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
     td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
     td.size = (WGPUExtent3D){ w, h, 1 };
     td.format = WGPUTextureFormat_RGBA8UnormSrgb;
+    bool failed = false;
+    push_scopes(g);
     Image im = { .tex = wgpuDeviceCreateTexture(g->device, &td) };
-    if (!im.tex) return 0;
+    pop_scopes(g, &failed);
+    if (failed || !im.tex) { drop_image(&im); return 0; }
     WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
     dst.texture = im.tex;
     WGPUTexelCopyBufferLayout lay = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
@@ -1046,7 +1058,7 @@ uint64_t ui_gpu_render_scene(
     if (!g->device || !configure_targets(g)) return 0;
     bool sidebar = isfinite(sidebar_w_pt) && sidebar_w_pt > 0.0f;
     reserve_frame(g, (quads ? (uint64_t)quad_count : 0u) + sidebar, tris ? tri_count : 0u, strokes ? stroke_count : 0u);
-    ui_text_begin_frame(g->text);
+    bool fresh = ui_text_begin_frame(g->text);
 
     uint32_t base_mask[UI_BAND_MASK_WORDS] = { 0 };
     uint32_t ov_mask[UI_BAND_MASK_WORDS] = { 0 };
@@ -1159,34 +1171,40 @@ uint64_t ui_gpu_render_scene(
         ui_band_mask_or(ov_mask, ov_g_mask);
     }
 
-    uint32_t cn = fb_cn;
     uint32_t base_g_first[UI_MAX_DRAW_BAND + 1u];
     uint32_t base_g_count[UI_MAX_DRAW_BAND + 1u];
     uint32_t ov_g_first[UI_MAX_DRAW_BAND + 1u];
     uint32_t ov_g_count[UI_MAX_DRAW_BAND + 1u];
-    // Shape caller TextRuns before lowered icon runs so caller text always keeps MAX_GLYPHS
-    // priority; draw_layer emits the icon glyph ranges ahead of caller glyphs in each band.
-    const TextRun *caller_runs = runs ? (runs + ic_prefix) : NULL;
-    uint32_t caller_rn = run_count - ic_prefix;
-    uint32_t base_g = shape_layer_glyphs(g->text, caller_runs, caller_rn, text_bytes, text_len, false,
-        g->glyphs, 0u, g->clips, &cn, fb_cn, base_max_band, base_g_mask,
-        base_max_band ? base_g_first : NULL, base_max_band ? base_g_count : NULL);
-    uint32_t ov_g = shape_layer_glyphs(g->text, caller_runs, caller_rn, text_bytes, text_len, true,
-        g->glyphs, base_g, g->clips, &cn, fb_cn, ov_max_band, ov_g_mask,
-        ov_max_band ? ov_g_first : NULL, ov_max_band ? ov_g_count : NULL);
     uint32_t base_ig_first[UI_MAX_DRAW_BAND + 1u];
     uint32_t base_ig_count[UI_MAX_DRAW_BAND + 1u];
     uint32_t ov_ig_first[UI_MAX_DRAW_BAND + 1u];
     uint32_t ov_ig_count[UI_MAX_DRAW_BAND + 1u];
-    uint32_t base_ig = 0u, ov_ig = 0u;
-    if (ic_prefix > 0u && runs) {
-        base_ig = shape_layer_glyphs(g->text, runs, ic_prefix, text_bytes, text_len, false,
-            g->glyphs, base_g + ov_g, g->clips, &cn, fb_cn, base_max_band, base_ig_mask,
-            base_max_band ? base_ig_first : NULL, base_max_band ? base_ig_count : NULL);
-        ov_ig = shape_layer_glyphs(g->text, runs, ic_prefix, text_bytes, text_len, true,
-            g->glyphs, base_g + ov_g + base_ig, g->clips, &cn, fb_cn, ov_max_band, ov_ig_mask,
-            ov_max_band ? ov_ig_first : NULL, ov_max_band ? ov_ig_count : NULL);
-    }
+    // Shape caller TextRuns before lowered icon runs so caller text always keeps MAX_GLYPHS
+    // priority; draw_layer emits the icon glyph ranges ahead of caller glyphs in each band.
+    const TextRun *caller_runs = runs ? (runs + ic_prefix) : NULL;
+    uint32_t caller_rn = run_count - ic_prefix;
+    uint32_t cn, base_g, ov_g, base_ig, ov_ig;
+    // When earlier frames' glyphs leave no room for this one's, start the atlas over and shape the
+    // whole frame again: nothing of it is uploaded yet. A frame too big for an empty atlas draws
+    // what fits, since another try would end the same way.
+    do {
+        cn = fb_cn;
+        base_g = shape_layer_glyphs(g->text, caller_runs, caller_rn, text_bytes, text_len, false,
+            g->glyphs, 0u, g->clips, &cn, fb_cn, base_max_band, base_g_mask,
+            base_max_band ? base_g_first : NULL, base_max_band ? base_g_count : NULL);
+        ov_g = shape_layer_glyphs(g->text, caller_runs, caller_rn, text_bytes, text_len, true,
+            g->glyphs, base_g, g->clips, &cn, fb_cn, ov_max_band, ov_g_mask,
+            ov_max_band ? ov_g_first : NULL, ov_max_band ? ov_g_count : NULL);
+        base_ig = ov_ig = 0u;
+        if (ic_prefix > 0u && runs) {
+            base_ig = shape_layer_glyphs(g->text, runs, ic_prefix, text_bytes, text_len, false,
+                g->glyphs, base_g + ov_g, g->clips, &cn, fb_cn, base_max_band, base_ig_mask,
+                base_max_band ? base_ig_first : NULL, base_max_band ? base_ig_count : NULL);
+            ov_ig = shape_layer_glyphs(g->text, runs, ic_prefix, text_bytes, text_len, true,
+                g->glyphs, base_g + ov_g + base_ig, g->clips, &cn, fb_cn, ov_max_band, ov_ig_mask,
+                ov_max_band ? ov_ig_first : NULL, ov_max_band ? ov_ig_count : NULL);
+        }
+    } while (!fresh && (fresh = ui_text_begin_frame(g->text)));
     uint32_t gn = base_g + ov_g + base_ig + ov_ig;
     uint32_t upload_cn = cn;
     if (cn < g->prev_clip_count) {

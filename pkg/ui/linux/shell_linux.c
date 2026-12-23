@@ -400,7 +400,7 @@ UI_LINUX_INTERNAL float effective_scale(const LinuxShell *s) {
 static uint32_t gpu_px_for_pt(uint32_t pt, float es) {
     float f = roundf((float)pt * es);
     if (!(f >= 1.0f)) return 1u;
-    if (f > 8192.0f) return 8192u;
+    if (f > 16384.0f) return 16384u;
     return (uint32_t)f;
 }
 
@@ -433,10 +433,10 @@ static void compute_wayland_gpu_dims(
         gw = snap_pt_for_buffer_scale(gw, px_scale, ubs);
         gh = snap_pt_for_buffer_scale(gh, px_scale, ubs);
         if (gpu_px_for_pt(gw, px_scale) % ubs != 0u || gpu_px_for_pt(gh, px_scale) % ubs != 0u) {
-            // Near-integer fractional ui_scale (e.g. 1.015x) or 8192 % 3 != 0 can lack a nearby
+            // Near-integer fractional ui_scale (e.g. 1.015x) or 16384 % 3 != 0 can lack a nearby
             // multiple; fall back to exact integer buffer_scale so swapchain px is always divisible
             // by want_bs without resizing the Wayland surface by 2x.
-            uint32_t max_pt = 8192u / ubs;
+            uint32_t max_pt = 16384u / ubs;
             gw = w_pt < 1u ? 1u : (w_pt > max_pt ? max_pt : w_pt);
             gh = h_pt < 1u ? 1u : (h_pt > max_pt ? max_pt : h_pt);
             out_es = (float)want_bs;
