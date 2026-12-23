@@ -212,6 +212,11 @@ pub fn ImportSites.context(sites: ImportSites, name: blood_core.DefName) -> Opti
     .Some(blood.diag.StoreSpanContext { path: site.path.clone(), item_text, smap, anchor: sites.anchors.get_cloned(site.lineage), pres })
 }
 
+priv fn ImportSites.path_of(sites: ImportSites, name: blood_core.DefName) -> Option<str> {
+    let site = sites.names.get_view(name) ?? return .None
+    .Some(site.path.clone())
+}
+
 fn restore_sites(mut sites: ImportSites, lib: QueryStd, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, workers: u64, packages: Map<blood.PackageId, str>) {
     let cand = lib.stage(delta, rule, workers) ?? return
     if cand.faults.len() != 0 { return }
@@ -689,6 +694,1254 @@ priv fn query_derive_origin(mut cs: blood.query.QuerySession, sites: ImportSites
     .Some(QueryDeriveOrigin { show_target: target, anchor_ctx })
 }
 
+/// What kind of binder shadows a visible package or namespace, so the hint names the right fix.
+@derive(Copy)
+priv enum ShadowBinder { Param, Local, RefinedSelf }
+
+/// Intrinsic candidate metadata cached per `DefId` across failing definitions (caller-independent).
+/// `PrivateAnchor(id)` points at the text-bearing primary derive marker in the derive file of a
+/// private generated companion, so cold, warm, and presentation-restored checks all recover its
+/// declaring file (matching both inline `@derive` and detached `@derive impl`).
+@derive(Copy)
+priv enum ShadowCandidateKind {
+    Unnameable
+    TestPublic
+    TestPrivate
+    MarkerPublic
+    Public
+    Private
+    PrivateAnchor(blood_core.DefId)
+}
+
+/// Whether an absolute match hides a package (`DefName.pkg`), a top-level namespace, or is
+/// `Blocked` (a folded companion, or an exact entry whose `ShadowReach` is `Blocked`, intercepts
+/// before any fallback).
+@derive(Copy)
+priv enum ShadowTopMatch { None, Namespace, Package, Blocked }
+
+/// Result of probing lexical-relative candidates: `Namespace` hides a child namespace, `Blocked`
+/// means a folded companion, or an exact entry whose `ShadowReach` is `Blocked`, intercepts
+/// before any fallback, and `None` means relative lookup misses.
+@derive(Copy)
+priv enum ShadowRelHit { None, Namespace, Blocked }
+
+/// Whether candidate matching requires an exact declaration, a namespace prefix, or a strict
+/// dotted descendant (used for synthesized two-segment `std.testing` / `std.test` aliases).
+@derive(Copy)
+priv enum ShadowMatchMode { Exact, Prefix, StrictDescendant }
+
+/// Visibility policy for a reachability check: `PublicOnly` (for `testing_alias` and non-root
+/// bare prelude checks), `AnyReachable` (qualified lookup: public or same-file private), or
+/// `SamePkgUnqual` (unqualified bare lookup: public, same-file private, or same-package private
+/// declared directly in `lex_ns`; folded private companions stay file-only).
+@derive(Copy)
+priv enum ShadowVisPolicy { PublicOnly, AnyReachable, SamePkgUnqual }
+
+/// Visibility tier of a reachable catalog entry, so qualified lookup gives `Public` entries
+/// precedence over same-file `Private` entries (matching `compiler/ingest/bind.blood`).
+/// `Blocked` marks an otherwise visible entry that cannot be offered as a hint target yet still
+/// intercepts exact lookup fallback: realm-refused entries (such as `std.rt` outside the std
+/// realm) and visible bound-but-unnameable items (undotted `Test` items and public derive markers).
+@derive(Copy)
+priv enum ShadowReach { None, Private, Public, Blocked }
+
+/// Whether offering a qualified path (`, or write ...`) resolves unambiguously to the hidden target.
+@derive(Copy)
+priv enum ShadowQualAdvice { Suggest, Omit }
+
+/// Diagnostic shape probed for a shadowed package or namespace receiver.
+/// `.DotCall(.None)` covers builtin `.copy()`/`.clone()` diagnostics whose member name is recovered from `open_dots`.
+priv enum ShadowProbeKind { Field(str), DotCall(Option<str>) }
+
+priv struct QueryShadowProbe {
+    priv expr_id: u32
+    priv kind: ShadowProbeKind
+}
+
+/// Indexed admitted catalog for namespace-bucketed shadow hint lookups within one verdict.
+priv struct ShadowCatalogIndex {
+    priv entries: Vec<blood_core.DefEntry>
+    priv by_first_seg: Map<str, u32>
+    priv buckets: Vec<Vec<u32>>
+    /// Single-segment root-namespace entries (`dn.ns.is_empty() && !dn.label.contains(".")`)
+    /// checked by `query_prelude_base`.
+    priv root_singles: Map<str, Vec<u32>>
+}
+
+/// Caller metadata shared across shadow probes for one failing definition.
+priv struct ShadowCallerCtx {
+    priv def_name: blood_core.DefName
+    priv path: str
+    priv lex_ns: str
+    priv bind_ns: str
+    priv self_full: Option<str>
+    priv is_priv: bool
+    priv std_realm: bool
+}
+
+/// Active-scope facts at the shadowed receiver expression.
+@derive(Copy)
+priv struct ShadowScopeFacts {
+    priv lex_head_shadowed: bool
+    priv outer_same_name: bool
+    priv type_param_same_name: bool
+    priv rename_blocked: bool
+}
+
+priv fn query_is_ident_path(s: str) -> bool {
+    if s.is_empty() { return false }
+    let start = 0
+    loop {
+        let dot = std.text.find_byte_in(s, start, s.len(), '.')
+        if !blood.codec.nominal_ident_ok(s[start..dot]) { return false }
+        if dot == s.len() { return true }
+        start = dot + 1
+    }
+}
+
+priv fn query_path_matches_target(full: str, target: str) -> bool {
+    full == target || (full.len() > target.len() && full.starts_with(target) && full.byte(target.len()) == '.')
+}
+
+priv fn query_first_seg(s: str) -> str {
+    for i in 0..s.len() {
+        if s.byte(i) == '.' { return s[0..i].clone() }
+    }
+    s.clone()
+}
+
+/// Binding namespace of a full declared path (everything before the last `.`, or empty).
+priv fn query_parent_ns(full: str) -> str {
+    let last_dot: Option<u64> = .None
+    for i in 0..full.len() {
+        if full.byte(i) == '.' { last_dot = .Some(i) }
+    }
+    match last_dot {
+        .Some(pos) => full[0..pos].clone()
+        .None => ""
+    }
+}
+
+/// Recover the lexical namespace from `ctx.item_text[0..ctx.smap.prefix_bytes]`, matching
+/// `fb_ns_prefix` (`namespace <escaped>;\n`, or empty for the root namespace).
+priv fn query_lexical_ns(ctx: blood.diag.StoreSpanContext, fallback_ns: str) -> str {
+    let pfx_len = ctx.smap.prefix_bytes.to_u64()
+    if pfx_len == 0 { return "" }
+    if pfx_len > ctx.item_text.len() || !std.text.is_char_boundary(ctx.item_text, pfx_len) {
+        return fallback_ns.clone()
+    }
+    let pfx = ctx.item_text[0..pfx_len]
+    let head = "namespace "
+    let tail = ";\n"
+    if !pfx.starts_with(head) || !pfx.ends_with(tail) || pfx.len() <= head.len() + tail.len() {
+        return fallback_ns.clone()
+    }
+    let body = ctx.item_text[head.len()..pfx_len - tail.len()].clone()
+    normalize_raw_ident_path(body)
+}
+
+priv fn query_shadow_diag_probe(d: blood.Diag) -> Option<QueryShadowProbe> {
+    let .Expr { id: expr_id } = d.site else { return .None }
+    match d.code {
+        .UnknownField => {
+            if blood.unknown_field_is_variant(d) || blood.unknown_field_is_non_receiver(d) { return .None }
+            let word = blood.diag.hint_word(d)
+            if !blood.codec.nominal_ident_ok(word) { return .None }
+            .Some(QueryShadowProbe { expr_id, kind: .Field(word) })
+        }
+        .DotCall => {
+            if blood.diag.dot_call_is_owner_missing(d) { return .None }
+            let word = blood.diag.hint_word(d)
+            if blood.codec.nominal_ident_ok(word) {
+                .Some(QueryShadowProbe { expr_id, kind: .DotCall(.Some(word)) })
+            } else if blood.check.is_builtin_copy_diag(word) {
+                .Some(QueryShadowProbe { expr_id, kind: .DotCall(.None) })
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Walk chained companion stubs to the primary derive marker, whose own binding carries text and
+/// the derive file's path in `sites.names` for both inline `@derive` and detached `@derive impl`.
+priv fn query_companion_anchor_id(
+    mut cs: blood.query.QuerySession,
+    primary_id: blood_core.DefId,
+) -> Option<blood_core.DefId> needs { std.sys.Fs } {
+    let cur = primary_id
+    let seen = Set.new<blood_core.DefId>()
+    let _ = seen.insert(cur)
+    for _ in 0..QUERY_DERIVE_ORIGIN_CAP {
+        let .Some(member) = query_member_opt(mut cs, cur) else { return .None }
+        if blood.query.member_companion_stub(member) is .Some((_, next_primary, _)) {
+            if !seen.insert(next_primary) { return .None }
+            cur = next_primary
+            continue
+        }
+        return .Some(cur)
+    }
+    .None
+}
+
+/// Intrinsic candidate reachability metadata cached per `DefId` (independent of caller).
+priv fn query_candidate_kind(
+    mut cs: blood.query.QuerySession,
+    id: blood_core.DefId,
+    mut meta_cache: Map<blood_core.DefId, ShadowCandidateKind>,
+) -> ShadowCandidateKind needs { std.sys.Fs } {
+    if meta_cache.get_cloned(id) is .Some(hit) { return hit }
+    let kind: ShadowCandidateKind = match cs.form(id) {
+        .None => .Unnameable
+        .Some(content) => {
+            let bytes = content.form.view_of()
+            let is_priv = blood.query.form_is_private(bytes)
+            match blood.query.form_nameability(bytes) {
+                .Unnameable => .Unnameable
+                .TestItem => if is_priv { .TestPrivate } else { .TestPublic }
+                .Nameable => if is_priv { .Private } else { .Public }
+                .ImplForm => match query_member_opt(mut cs, id) {
+                    .Some(m) if m.sidecar.owner is .Marker => match blood.query.member_companion_stub(m) {
+                        .Some((out_kind, primary_id, _)) if !(out_kind is .Impl) => if is_priv {
+                            match query_companion_anchor_id(mut cs, primary_id) {
+                                .Some(anchor_id) => .PrivateAnchor(anchor_id)
+                                .None => .Private
+                            }
+                        } else {
+                            .Public
+                        }
+                        _ => if is_priv { .Unnameable } else { .MarkerPublic }
+                    }
+                    _ => .Unnameable
+                }
+            }
+        }
+    }
+    meta_cache.insert(id, kind)
+    kind
+}
+
+/// Classify a matched catalog entry's reachability from `caller` under `vis_policy`:
+/// plain `Impl` items are unnameable (`.None`); visible undotted `Test` items, public derive
+/// markers, and realm-refused `std.rt` entries return `.Blocked` (intercepting fallback without
+/// emitting a hint); `pub` items return `.Public`; `priv` items return `.Private` according to
+/// `vis_policy`.
+priv fn query_entry_reach(
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    entry: blood_core.DefEntry,
+    full: str,
+    caller: ShadowCallerCtx,
+    vis_policy: ShadowVisPolicy,
+    mut meta_cache: Map<blood_core.DefId, ShadowCandidateKind>,
+) -> ShadowReach needs { std.sys.Fs } {
+    let base: ShadowReach = match query_candidate_kind(mut cs, entry.id, mut meta_cache) {
+        .Unnameable => .None
+        .TestPublic => if entry.name.label.contains(".") { .None } else { .Blocked }
+        .TestPrivate => if entry.name.label.contains(".") {
+            .None
+        } else {
+            match vis_policy {
+                .SamePkgUnqual => if entry.name.pkg == caller.def_name.pkg && entry.name.ns == caller.lex_ns {
+                    .Blocked
+                } else {
+                    .None
+                }
+                .PublicOnly | .AnyReachable => .None
+            }
+        }
+        .MarkerPublic => .Blocked
+        .Public => .Public
+        .Private => match vis_policy {
+            .PublicOnly => .None
+            .SamePkgUnqual => if entry.name.pkg == caller.def_name.pkg
+                && (entry.name.ns == caller.lex_ns
+                    || (sites.path_of(entry.name) is .Some(decl_path) && decl_path == caller.path)) {
+                .Private
+            } else {
+                .None
+            }
+            .AnyReachable => if entry.name.pkg == caller.def_name.pkg
+                && sites.path_of(entry.name) is .Some(decl_path)
+                && decl_path == caller.path {
+                .Private
+            } else {
+                .None
+            }
+        }
+        .PrivateAnchor(anchor_id) => match vis_policy {
+            .PublicOnly => .None
+            .SamePkgUnqual => if entry.name.pkg == caller.def_name.pkg
+                && (entry.name.ns == caller.lex_ns
+                    || (cs.binding(anchor_id) is .Some(anchor_name)
+                        && sites.path_of(anchor_name) is .Some(decl_path)
+                        && decl_path == caller.path)) {
+                .Private
+            } else {
+                .None
+            }
+            .AnyReachable => if entry.name.pkg == caller.def_name.pkg
+                && cs.binding(anchor_id) is .Some(anchor_name)
+                && sites.path_of(anchor_name) is .Some(decl_path)
+                && decl_path == caller.path {
+                .Private
+            } else {
+                .None
+            }
+        }
+    }
+    if !(base is .None) && !caller.std_realm && query_path_matches_target(full, "std.rt") {
+        return .Blocked
+    }
+    base
+}
+
+priv fn query_ensure_shadow_index(
+    mut cs: blood.query.QuerySession,
+    mut cache: Option<ShadowCatalogIndex>,
+) needs { std.sys.Fs } {
+    if cache is .Some(_) { return }
+    let entries = cs.catalog_entries()
+    let by_first_seg = Map.new<str, u32>()
+    let buckets: Vec<Vec<u32>> = []
+    let root_singles = Map.new<str, Vec<u32>>()
+    for i in 0..entries.len() {
+        let dn = entries[i].name
+        let seg = if !dn.ns.is_empty() {
+            query_first_seg(dn.ns)
+        } else if dn.label.contains(".") {
+            query_first_seg(dn.label)
+        } else {
+            if !dn.label.is_empty() {
+                let list = root_singles.get_cloned_str(dn.label) ?? []
+                list.push(i.to_u32())
+                root_singles.insert(dn.label.clone(), move list)
+            }
+            continue
+        }
+        if by_first_seg.get_cloned_str(seg) is .Some(bi) {
+            buckets[bi.to_u64()].push(i.to_u32())
+        } else {
+            let bi = buckets.len().to_u32()
+            buckets.push([i.to_u32()])
+            by_first_seg.insert(move seg, bi)
+        }
+    }
+    cache = .Some(ShadowCatalogIndex { entries, by_first_seg, buckets, root_singles })
+}
+
+priv fn query_target_matches(full: str, target: str, mode: ShadowMatchMode) -> bool {
+    match mode {
+        .Exact => full == target
+        .Prefix => query_path_matches_target(full, target)
+        .StrictDescendant => full.len() > target.len() && full.starts_with(target) && full.byte(target.len()) == '.'
+    }
+}
+
+priv fn query_join_segs(segs: [str], count: u64) -> str {
+    let out = segs[0].clone()
+    for i in 1..count {
+        out.push(".")
+        out.push(segs[i])
+    }
+    out
+}
+
+priv fn query_testing_alias_for(target: str, mode: ShadowMatchMode) -> Option<(str, ShadowMatchMode)> {
+    if blood.testing_alias(target) is .Some(aliased) { return .Some((aliased, mode)) }
+    if mode is .Prefix {
+        if target == "std.testing" { return .Some(("std.test", .StrictDescendant)) }
+        if target == "std.test" { return .Some(("std.testing", .StrictDescendant)) }
+    }
+    .None
+}
+
+priv fn query_probe_rel_hit(
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    index: ShadowCatalogIndex,
+    caller: ShadowCallerCtx,
+    rel_ns: str,
+    rel_target: str,
+    mode: ShadowMatchMode,
+    mut meta_cache: Map<blood_core.DefId, ShadowCandidateKind>,
+) -> ShadowRelHit needs { std.sys.Fs } {
+    let lex_head = query_first_seg(caller.lex_ns)
+    let .Some(bi) = index.by_first_seg.get_cloned_str(lex_head) else { return .None }
+    let ns_alias: Option<(str, ShadowMatchMode)> = if lex_head == "std" {
+        query_testing_alias_for(rel_ns, .Prefix)
+    } else {
+        .None
+    }
+    let target_alias: Option<(str, ShadowMatchMode)> = if lex_head == "std" {
+        query_testing_alias_for(rel_target, mode)
+    } else {
+        .None
+    }
+    let pub_direct_blocked = false
+    let pub_alias_ns = false
+    let pub_alias_blocked = false
+    let priv_ns = false
+    let priv_blocked = false
+    for idx in index.buckets[bi.to_u64()] {
+        let entry = index.entries[idx.to_u64()]
+        let dn = entry.name
+        let direct_ns = !dn.ns.is_empty() && query_path_matches_target(dn.ns, rel_ns)
+        let alias_ns = !dn.ns.is_empty() && ns_alias is .Some((na, _)) && query_path_matches_target(dn.ns, na)
+        let full = blood.declared_join(dn.ns, dn.label)
+        if !query_is_ident_path(full) { continue }
+        let direct = query_target_matches(full, rel_target, mode)
+        let via_alias = !direct && target_alias is .Some((ta, amode)) && query_target_matches(full, ta, amode)
+        if !direct && !via_alias { continue }
+        let vis_policy: ShadowVisPolicy = if direct { .AnyReachable } else { .PublicOnly }
+        let is_ns = (direct && direct_ns) || (via_alias && alias_ns)
+        match query_entry_reach(mut cs, sites, entry, full, caller, vis_policy, mut meta_cache) {
+            .None => ()
+            .Blocked => if mode is .Exact {
+                if direct { return .Blocked }
+                if via_alias { pub_alias_blocked = true }
+            }
+            .Public => if direct {
+                if is_ns { return .Namespace }
+                if mode is .Exact { return .Blocked }
+                pub_direct_blocked = true
+            } else if is_ns {
+                pub_alias_ns = true
+            } else {
+                pub_alias_blocked = true
+            }
+            .Private => if is_ns { priv_ns = true } else { priv_blocked = true }
+        }
+    }
+    if pub_direct_blocked {
+        .Blocked
+    } else if pub_alias_ns {
+        .Namespace
+    } else if pub_alias_blocked {
+        .Blocked
+    } else if priv_ns {
+        .Namespace
+    } else if priv_blocked {
+        .Blocked
+    } else {
+        .None
+    }
+}
+
+priv fn query_probe_top_hit(
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    index: ShadowCatalogIndex,
+    caller: ShadowCallerCtx,
+    binder: str,
+    top_target: str,
+    mode: ShadowMatchMode,
+    mut meta_cache: Map<blood_core.DefId, ShadowCandidateKind>,
+) -> ShadowTopMatch needs { std.sys.Fs } {
+    let .Some(bi) = index.by_first_seg.get_cloned_str(binder) else { return .None }
+    let alias: Option<(str, ShadowMatchMode)> = if binder == "std" {
+        query_testing_alias_for(top_target, mode)
+    } else {
+        .None
+    }
+    let pub_direct_match: ShadowTopMatch = .None
+    let pub_direct_blocked = false
+    let pub_alias_match: ShadowTopMatch = .None
+    let pub_alias_blocked = false
+    let priv_match: ShadowTopMatch = .None
+    let priv_blocked = false
+    for idx in index.buckets[bi.to_u64()] {
+        let entry = index.entries[idx.to_u64()]
+        let dn = entry.name
+        if pub_direct_match is .Namespace && dn.pkg != binder { continue }
+        let full = blood.declared_join(dn.ns, dn.label)
+        if !query_is_ident_path(full) { continue }
+        let direct = query_target_matches(full, top_target, mode)
+        let via_alias = !direct && alias is .Some((at, amode)) && query_target_matches(full, at, amode)
+        if !direct && !via_alias { continue }
+        let vis_policy: ShadowVisPolicy = if direct { .AnyReachable } else { .PublicOnly }
+        match query_entry_reach(mut cs, sites, entry, full, caller, vis_policy, mut meta_cache) {
+            .None => ()
+            .Blocked => if mode is .Exact {
+                if direct { return .Blocked }
+                if via_alias { pub_alias_blocked = true }
+            }
+            .Public => if direct {
+                if dn.ns.is_empty() {
+                    if mode is .Exact { return .Blocked }
+                    pub_direct_blocked = true
+                } else if dn.pkg == binder {
+                    return .Package
+                } else {
+                    pub_direct_match = .Namespace
+                }
+            } else if dn.ns.is_empty() {
+                pub_alias_blocked = true
+            } else if dn.pkg == binder {
+                pub_alias_match = .Package
+            } else if pub_alias_match is .None {
+                pub_alias_match = .Namespace
+            }
+            .Private => if dn.ns.is_empty() {
+                priv_blocked = true
+            } else if dn.pkg == binder {
+                priv_match = .Package
+            } else if priv_match is .None {
+                priv_match = .Namespace
+            }
+        }
+    }
+    if !(pub_direct_match is .None) {
+        pub_direct_match
+    } else if pub_direct_blocked {
+        .Blocked
+    } else if !(pub_alias_match is .None) {
+        pub_alias_match
+    } else if pub_alias_blocked {
+        .Blocked
+    } else if !(priv_match is .None) {
+        priv_match
+    } else if priv_blocked {
+        .Blocked
+    } else {
+        .None
+    }
+}
+
+priv fn query_render_shadow_msg(
+    binder: str,
+    binder_kind: ShadowBinder,
+    scope: ShadowScopeFacts,
+    target_path: str,
+    rel_ns: Option<str>,
+    qual_advice: ShadowQualAdvice,
+    top_match: ShadowTopMatch,
+) -> Option<str> {
+    let disp_binder = match binder_kind {
+        .RefinedSelf => binder.clone()
+        .Param | .Local => blood.print.escape_ident(binder)
+    }
+    let base = match binder_kind {
+        .Param => "the parameter"
+        .Local => "a local binding"
+        .RefinedSelf => "the refined value"
+    }
+    // When renaming cannot reach the hidden path (implicit refined `self`, or implicit trait `Self`
+    // on a 2-segment `Self.m(..)` call without type arguments), offer only a valid qualification.
+    if scope.rename_blocked {
+        if rel_ns is .Some(ns) && qual_advice is .Suggest {
+            let disp_ns = blood.print.escape_path(ns)
+            let disp_rel = blood.print.escape_path(target_path)
+            return .Some("`$disp_binder` here is $base, which hides namespace `$disp_ns`: write `$disp_rel`")
+        }
+        return .None
+    }
+    let (article, fix) = if scope.outer_same_name && scope.type_param_same_name {
+        (
+            "$base (shadowing an outer `$disp_binder` and type parameter `$disp_binder`)",
+            "rename all `$disp_binder` bindings and type parameter `$disp_binder`",
+        )
+    } else if scope.outer_same_name {
+        ("$base (shadowing an outer `$disp_binder`)", "rename all `$disp_binder` bindings")
+    } else if scope.type_param_same_name {
+        let noun = match binder_kind {
+            .Param => "the parameter"
+            .Local | .RefinedSelf => "the local"
+        }
+        (
+            "$base (and type parameter `$disp_binder` shares the name)",
+            "rename $noun and type parameter `$disp_binder`",
+        )
+    } else {
+        match binder_kind {
+            .Param => ("the parameter", "rename the parameter")
+            .Local | .RefinedSelf => ("a local binding", "rename the local")
+        }
+    }
+    if rel_ns is .Some(ns) {
+        let disp_ns = blood.print.escape_path(ns)
+        let disp_rel = blood.print.escape_path(target_path)
+        if qual_advice is .Suggest {
+            return .Some("`$disp_binder` here is $article, which hides namespace `$disp_ns`: $fix, or write `$disp_rel`")
+        }
+        return .Some("`$disp_binder` here is $article, which hides namespace `$disp_ns`: $fix to reach `$disp_rel`")
+    }
+    let kind = if top_match is .Package { "package" } else { "namespace" }
+    let disp_top = blood.print.escape_path(target_path)
+    .Some("`$disp_binder` here is $article, which hides $kind `$disp_binder`: $fix to reach `$disp_top`")
+}
+
+/// Whether any catalog entry with exact full path `target` is reachable under `vis_policy`, or
+/// any public entry at its `blood.testing_alias` spelling (always checked with `.PublicOnly`) is
+/// reachable (used by `query_prelude_base` to detect bare declarations that block prelude expansion).
+priv fn query_bare_target_exists(
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    index: ShadowCatalogIndex,
+    caller: ShadowCallerCtx,
+    target: str,
+    vis_policy: ShadowVisPolicy,
+    mut meta_cache: Map<blood_core.DefId, ShadowCandidateKind>,
+) -> bool needs { std.sys.Fs } {
+    let head = query_first_seg(target)
+    let .Some(bi) = index.by_first_seg.get_cloned_str(head) else { return false }
+    let alias = blood.testing_alias(target)
+    for idx in index.buckets[bi.to_u64()] {
+        let entry = index.entries[idx.to_u64()]
+        let full = blood.declared_join(entry.name.ns, entry.name.label)
+        let direct = full == target
+        let via_alias = !direct && alias is .Some(at) && full == at
+        if !direct && !via_alias { continue }
+        let policy: ShadowVisPolicy = if direct { vis_policy } else { .PublicOnly }
+        if !(query_entry_reach(mut cs, sites, entry, full, caller, policy, mut meta_cache) is .None) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `binder` expands through `std_prelude` (mirroring `prelude_prefix_allowed` in
+/// `compiler/resolve/names.blood`: not shadowed by a bare declaration in `lex_ns` including
+/// same-package sibling privates, in `bind_ns` when the caller is public, or in root).
+priv fn query_prelude_base(
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    index: ShadowCatalogIndex,
+    caller: ShadowCallerCtx,
+    binder: str,
+    mut meta_cache: Map<blood_core.DefId, ShadowCandidateKind>,
+) -> Option<str> needs { std.sys.Fs } {
+    if binder == "std" { return .None }
+    let pbase = blood.resolve.std_prelude().get_cloned_str(binder) ?? return .None
+    if !caller.lex_ns.is_empty() {
+        let lex_bare = "${caller.lex_ns}.$binder"
+        if query_bare_target_exists(mut cs, sites, index, caller, lex_bare, .SamePkgUnqual, mut meta_cache) {
+            return .None
+        }
+    }
+    if !caller.is_priv && !caller.bind_ns.is_empty() && caller.bind_ns != caller.lex_ns {
+        let bind_bare = "${caller.bind_ns}.$binder"
+        if query_bare_target_exists(mut cs, sites, index, caller, bind_bare, .AnyReachable, mut meta_cache) {
+            return .None
+        }
+    }
+    if index.root_singles.get_cloned_str(binder) is .Some(ids) {
+        let root_policy: ShadowVisPolicy = if caller.lex_ns.is_empty() { .SamePkgUnqual } else { .PublicOnly }
+        for idx in ids {
+            let entry = index.entries[idx.to_u64()]
+            if !(query_entry_reach(mut cs, sites, entry, binder, caller, root_policy, mut meta_cache) is .None) {
+                return .None
+            }
+        }
+    }
+    .Some(pbase)
+}
+
+/// Whether qualifying the relative match with `caller.lex_ns` is unambiguous across the matched
+/// head and every longer written suffix in `segs` (checking deeper relative lookup at every length
+/// and prelude expansion of `caller.lex_ns`'s head segment at strictly longer suffixes).
+priv fn query_rel_qual_advice(
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    index: ShadowCatalogIndex,
+    caller: ShadowCallerCtx,
+    scope: ShadowScopeFacts,
+    segs: [str],
+    matched_len: u64,
+    mut meta_cache: Map<blood_core.DefId, ShadowCandidateKind>,
+) -> ShadowQualAdvice needs { std.sys.Fs } {
+    if scope.lex_head_shadowed { return .Omit }
+    let lex_head = query_first_seg(caller.lex_ns)
+    if lex_head == "std" { return .Suggest }
+    let deeper_ns = "${caller.lex_ns}.$lex_head"
+    let lex_prelude = query_prelude_base(mut cs, sites, index, caller, lex_head, mut meta_cache)
+    for len in matched_len..=segs.len() {
+        let suffix = query_join_segs(segs, len)
+        let deeper_target = "${caller.lex_ns}.${caller.lex_ns}.$suffix"
+        if !(query_probe_rel_hit(mut cs, sites, index, caller, deeper_ns, deeper_target, .Exact, mut meta_cache) is .None) {
+            return .Omit
+        }
+        if len > matched_len && lex_prelude is .Some(pbase) {
+            let lex_rest = caller.lex_ns[lex_head.len()..caller.lex_ns.len()]
+            let p_target = "$pbase$lex_rest.$suffix"
+            let p_head = query_first_seg(pbase)
+            if !(query_probe_top_hit(mut cs, sites, index, caller, p_head, p_target, .Exact, mut meta_cache) is .None) {
+                return .Omit
+            }
+        }
+    }
+    .Suggest
+}
+
+priv fn query_format_shadow_hint(
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    index: ShadowCatalogIndex,
+    caller: ShadowCallerCtx,
+    owner_scope: ShadowOwnerScope,
+    segs: [str],
+    min_len: u64,
+    fallback_mode: ShadowMatchMode,
+    binder_kind: ShadowBinder,
+    scope: ShadowScopeFacts,
+    mut meta_cache: Map<blood_core.DefId, ShadowCandidateKind>,
+) -> Option<str> needs { std.sys.Fs } {
+    let binder = segs[0]
+    let rel_ns: Option<str> = if !caller.lex_ns.is_empty() && binder != "std" {
+        .Some("${caller.lex_ns}.$binder")
+    } else {
+        .None
+    }
+    let prelude_base = query_prelude_base(mut cs, sites, index, caller, binder, mut meta_cache)
+
+    // Match `lookup_segs_hit` and `probe_head_pair`: longest written head first (always including
+    // the failing member at `min_len`); own identity (`SelfRef`) precedes lexical-relative lookup,
+    // which precedes absolute lookup, which precedes prelude-prefix expansion.
+    for step in 0..(segs.len() - min_len + 1) {
+        let len = segs.len() - step
+        let top_target = query_join_segs(segs, len)
+        if !(owner_scope is .TraitDefault) && caller.self_full is .Some(sf) && sf == top_target {
+            if caller.def_name.ns.is_empty() { return .None }
+            match query_probe_top_hit(mut cs, sites, index, caller, binder, top_target, .Exact, mut meta_cache) {
+                .Package => return query_render_shadow_msg(binder, binder_kind, scope, top_target, .None, .Omit, .Package)
+                .Namespace => return query_render_shadow_msg(binder, binder_kind, scope, top_target, .None, .Omit, .Namespace)
+                .Blocked => return .None
+                .None => ()
+            }
+        }
+        if rel_ns is .Some(ns) {
+            let rel_target = "${caller.lex_ns}.$top_target"
+            match query_probe_rel_hit(mut cs, sites, index, caller, ns, rel_target, .Exact, mut meta_cache) {
+                .Namespace => {
+                    let advice = query_rel_qual_advice(mut cs, sites, index, caller, scope, segs, len, mut meta_cache)
+                    return query_render_shadow_msg(binder, binder_kind, scope, rel_target, .Some(ns.clone()), advice, .None)
+                }
+                .Blocked => return .None
+                .None => ()
+            }
+        }
+        match query_probe_top_hit(mut cs, sites, index, caller, binder, top_target, .Exact, mut meta_cache) {
+            .Package => return query_render_shadow_msg(binder, binder_kind, scope, top_target, .None, .Omit, .Package)
+            .Namespace => return query_render_shadow_msg(binder, binder_kind, scope, top_target, .None, .Omit, .Namespace)
+            .Blocked => return .None
+            .None => ()
+        }
+        if prelude_base is .Some(pbase) {
+            let tail = top_target[binder.len()..top_target.len()]
+            let p_target = "$pbase$tail"
+            let p_head = query_first_seg(pbase)
+            if !(query_probe_top_hit(mut cs, sites, index, caller, p_head, p_target, .Exact, mut meta_cache) is .None) {
+                return .None
+            }
+        }
+    }
+
+    // Fall back to a namespace-prefix match only for `UnknownField` chains with no exact hit;
+    // never suggest a bare namespace prefix as a standalone expression (`.Omit`).
+    if fallback_mode is .Prefix {
+        let top_target = query_join_segs(segs, 2)
+        if rel_ns is .Some(ns) {
+            let rel_target = "${caller.lex_ns}.$top_target"
+            match query_probe_rel_hit(mut cs, sites, index, caller, ns, rel_target, .Prefix, mut meta_cache) {
+                .Namespace => {
+                    return query_render_shadow_msg(binder, binder_kind, scope, rel_target, .Some(ns.clone()), .Omit, .None)
+                }
+                .Blocked => return .None
+                .None => ()
+            }
+        }
+        match query_probe_top_hit(mut cs, sites, index, caller, binder, top_target, .Prefix, mut meta_cache) {
+            .Package => return query_render_shadow_msg(binder, binder_kind, scope, top_target, .None, .Omit, .Package)
+            .Namespace => return query_render_shadow_msg(binder, binder_kind, scope, top_target, .None, .Omit, .Namespace)
+            .Blocked | .None => ()
+        }
+    }
+    .None
+}
+
+/// Whether a 2-segment dot call lacks explicit type arguments and can therefore be intercepted by a
+/// same-named generic type parameter in `resolve_dot_owner`.
+@derive(Copy)
+priv enum ShadowTypeParamRisk { Applicable, Exempt }
+
+/// Enclosing definition kind facts that can block rename advice (trait default `Self` or refined `self`).
+@derive(Copy)
+priv enum ShadowOwnerScope { Plain, TraitDefault, Refined }
+
+/// Byte bounds `(lo, hi)` of expression `eidx` within `ctx.item_text`, if valid, non-empty,
+/// and on UTF-8 character boundaries.
+priv fn query_expr_source_bounds(ctx: blood.diag.StoreSpanContext, eidx: u64) -> Option<(u64, u64)> {
+    if eidx >= ctx.smap.expr_spans.len() { return .None }
+    let blood.ingest.ExprSpan { rel_lo, len: span_len } = ctx.smap.expr_spans[eidx]
+    if span_len == 0 { return .None }
+    let body_lo = ctx.smap.prefix_bytes.to_u64()
+    if body_lo > ctx.item_text.len() || !std.text.is_char_boundary(ctx.item_text, body_lo) { return .None }
+    let lo = body_lo + rel_lo.to_u64()
+    let hi = lo + span_len.to_u64()
+    if lo >= hi
+        || hi > ctx.item_text.len()
+        || !std.text.is_char_boundary(ctx.item_text, lo)
+        || !std.text.is_char_boundary(ctx.item_text, hi) {
+        return .None
+    }
+    .Some((lo, hi))
+}
+
+/// Whether expression `eidx` starts with the `let` keyword (user-written `let` bindings) rather
+/// than a desugared synthetic `Let` (`__fmtN`, `__tagN`, `list_N`, `_list_N`).
+priv fn query_expr_starts_with_let(ctx: blood.diag.StoreSpanContext, eidx: u64) -> bool {
+    let .Some((lo, hi)) = query_expr_source_bounds(ctx, eidx) else { return false }
+    let src = ctx.item_text[lo..hi]
+    let bs: [u8] = src
+    let start = blood.lex_skip_trivia(bs, 0)
+    let rest = src[start..src.len()]
+    if !rest.starts_with("let") { return false }
+    if rest.len() == 3 { return true }
+    let next = rest.byte(3)
+    !(std.text.is_ascii_alnum(next) || next == '_')
+}
+
+/// Whether the written source span of expression `eidx` starts with `binder` (or `r#$binder`),
+/// allowing parentheses (which have no AST node in Blood) and lexer trivia, followed by `.`, while
+/// rejecting block receivers (`{ xml }.parse()` / `{ xml.sub }.run()`).
+priv fn query_expr_starts_with_binder_dot(ctx: blood.diag.StoreSpanContext, eidx: u64, binder: str) -> bool {
+    let .Some((lo, hi)) = query_expr_source_bounds(ctx, eidx) else { return false }
+    let src = ctx.item_text[lo..hi]
+    let bs: [u8] = src
+    let n = src.len()
+    let at: u64 = 0
+    loop {
+        at = blood.lex_skip_trivia(bs, at)
+        if at < n && src.byte(at) == '(' {
+            at += 1
+            continue
+        }
+        break
+    }
+    let rest = src[at..n]
+    let after: u64 = if rest.starts_with("r#") && rest.len() > 2 && rest[2..rest.len()].starts_with(binder) {
+        at + 2 + binder.len()
+    } else if rest.starts_with(binder) {
+        at + binder.len()
+    } else {
+        return false
+    }
+    if after < n {
+        let next = src.byte(after)
+        if std.text.is_ascii_alnum(next) || next == '_' { return false }
+    }
+    let dot_at = after
+    loop {
+        dot_at = blood.lex_skip_trivia(bs, dot_at)
+        if dot_at < n && src.byte(dot_at) == ')' {
+            dot_at += 1
+            continue
+        }
+        break
+    }
+    dot_at < n && src.byte(dot_at) == '.'
+}
+
+priv fn query_def_has_post(d: blood.Def) -> bool {
+    match d.kind {
+        .Fn { func } => !func.post.is_empty()
+        .Layer { ops, .. } | .Impl { ops, .. } => {
+            for op in ops { if !op.func.post.is_empty() { break true } } else { false }
+        }
+        _ => false
+    }
+}
+
+priv fn query_collect_item_post_binders(
+    surf: blood.Surface,
+    it: blood.SurfaceItem,
+    mut out: Vec<(u32, u32, str)>,
+) {
+    for c in it.contracts {
+        if c.promise && c.cond.index() < surf.exprs.len() {
+            let e = surf.exprs[c.cond.index()]
+            if e.kind is .Closure { params, .. }
+                && params.len() == 1
+                && blood.codec.nominal_ident_ok(params[0].name) {
+                out.push((e.span.lo, e.span.hi, params[0].name.clone()))
+            }
+        }
+    }
+}
+
+/// Recover `ensures { name => ... }` postcondition result binder spans `(rel_lo, rel_hi, name)`
+/// relative to `body_lo` so postcondition binders participate in receiver and scope checks.
+priv fn query_post_binders(ctx: blood.diag.StoreSpanContext, d: blood.Def) -> Vec<(u32, u32, str)> {
+    if !query_def_has_post(d) { return [] }
+    let body_lo = ctx.smap.prefix_bytes.to_u64()
+    if body_lo > ctx.item_text.len() || !std.text.is_char_boundary(ctx.item_text, body_lo) { return [] }
+    let .Some(surf) = (try blood.parse(ctx.item_text[body_lo..ctx.item_text.len()])).ok() else { return [] }
+    let out: Vec<(u32, u32, str)> = []
+    for it in surf.items { query_collect_item_post_binders(surf, it, mut out) }
+    for it in surf.members { query_collect_item_post_binders(surf, it, mut out) }
+    out
+}
+
+priv fn query_post_binder_at(binders: [(u32, u32, str)], rel_lo: u32) -> Option<str> {
+    for (lo, hi, name) in binders {
+        if rel_lo >= lo && rel_lo < hi { return .Some(name.clone()) }
+    }
+    .None
+}
+
+priv fn query_span_in_ranges(ranges: [(u32, u32)], rel_lo: u32) -> bool {
+    for (lo, hi) in ranges {
+        if rel_lo >= lo && rel_lo < hi { return true }
+    }
+    false
+}
+
+/// Mark every expression on the base projection chain of a mutable place (following only `base`
+/// through `.Field`, `.Index`, and `.ByteSlice`, never index or slice bounds) so read-only
+/// namespace constants are never suggested for assignment targets, `mut` arguments, or `for .. in mut`
+/// sources.
+priv fn query_mark_place(d: blood.Def, root: u64, mut out: Set<u64>) {
+    let cur = root
+    while cur < d.exprs.len() && out.insert(cur) {
+        cur = match d.exprs[cur] {
+            .Field { base, .. } | .Index { base, .. } | .ByteSlice { base, .. } => base.id
+            _ => return
+        }
+    }
+}
+
+priv fn query_active_scope_facts(
+    ctx: blood.diag.StoreSpanContext,
+    synth_slots: Set<u32>,
+    recv_id: u64,
+    slot: Option<u32>,
+    binder: str,
+    binder_kind: ShadowBinder,
+    lex_head: str,
+    post_binder: Option<str>,
+    type_param_risk: ShadowTypeParamRisk,
+    owner_scope: ShadowOwnerScope,
+) -> ShadowScopeFacts {
+    let lex_head_shadowed = false
+    let outer_same_name = false
+    let refined_slot0_active = false
+    if recv_id < ctx.smap.scopes.expr.len() {
+        let cur = ctx.smap.scopes.expr[recv_id]
+        let guard = ctx.smap.scopes.parent.len() + 1
+        while cur != std.u32.MAX && guard > 0 {
+            guard -= 1
+            let ci = cur.to_u64()
+            if ci < ctx.pres.locals.len() && !synth_slots.contains(cur) {
+                let lname = ctx.pres.locals[ci]
+                if !lex_head.is_empty() && lname == lex_head { lex_head_shadowed = true }
+                if slot != .Some(cur) && lname == binder { outer_same_name = true }
+                if cur == 0 && owner_scope is .Refined && lname == binder { refined_slot0_active = true }
+            }
+            if ci >= ctx.smap.scopes.parent.len() { break }
+            cur = ctx.smap.scopes.parent[ci]
+        }
+    } else if !lex_head.is_empty() {
+        for li in 0..ctx.pres.locals.len() {
+            if !synth_slots.contains(li.to_u32()) && ctx.pres.locals[li] == lex_head {
+                lex_head_shadowed = true
+                break
+            }
+        }
+    }
+    if post_binder is .Some(pb) {
+        if !lex_head.is_empty() && pb == lex_head { lex_head_shadowed = true }
+        if slot is .Some(_) && pb == binder { outer_same_name = true }
+    }
+    let type_param_same_name = if type_param_risk is .Applicable {
+        for tp in ctx.pres.type_params {
+            if tp == binder { break true }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    let trait_self_intercepts = match (type_param_risk, owner_scope) {
+        (.Applicable, .TraitDefault) => binder == "Self"
+        _ => false
+    }
+    let rename_blocked = trait_self_intercepts || binder_kind is .RefinedSelf || refined_slot0_active
+    ShadowScopeFacts { lex_head_shadowed, outer_same_name, type_param_same_name, rename_blocked }
+}
+
+priv fn query_collect_shadow_hints(
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    id: blood_core.DefId,
+    probes: Vec<QueryShadowProbe>,
+    mut index_cache: Option<ShadowCatalogIndex>,
+    mut meta_cache: Map<blood_core.DefId, ShadowCandidateKind>,
+    mut ctx: blood.diag.StoreSpanContext,
+) needs { std.sys.Fs } {
+    if ctx.pres.locals.is_empty() && !ctx.item_text.contains("ensures") { return }
+    let .Some(member) = query_member_opt(mut cs, id) else { return }
+    let open_dots = Map.new<u32, str>()
+    for op in member.form.open {
+        if op is .DotCall { expr, member: dot_m } {
+            open_dots.insert(expr, dot_m.clone())
+        }
+    }
+    let .Some(d_def) = (try blood.ingest.hydrate_slot_def(member.form, member.targets)).ok() else { return }
+    let post_binders = query_post_binders(ctx, d_def)
+    if ctx.pres.locals.is_empty() && post_binders.is_empty() { return }
+    let fuel = (d_def.exprs.len() + d_def.pats.len()) * 8 + 1024
+    let .Some(pres_tbl) = blood.scoped_pres_locals(d_def, 512, fuel) else { return }
+    let param_slots = Set.new<u32>()
+    let synth_slots = Set.new<u32>()
+    if d_def.kind is .Layer { params, ops, .. } {
+        for pi in 0..params.len() { let _ = param_slots.insert(pi.to_u32()) }
+        for oi in 0..ops.len() {
+            if pres_tbl.op_base_at(oi) is .Some(base) {
+                for pi in 0..ops[oi].func.params.len() {
+                    let _ = param_slots.insert(base + pi.to_u32())
+                }
+            }
+        }
+    }
+    let field_parent = Map.new<u64, (u64, str)>()
+    let dot_call_parent = Map.new<u64, (u64, str)>()
+    let place_targets = Set.new<u64>()
+    for ei in 0..d_def.exprs.len() {
+        match d_def.exprs[ei] {
+            .Closure { closure } => {
+                for pi in 0..closure.params.len() {
+                    if pres_tbl.binder_at(ei, pi) is .Some(sl) {
+                        let _ = param_slots.insert(sl)
+                    }
+                }
+            }
+            .Let { .. } => {
+                if !query_expr_starts_with_let(ctx, ei) && pres_tbl.expr_at(ei) is .Some(sl) {
+                    let _ = synth_slots.insert(sl)
+                }
+            }
+            .Assign { place, .. } => {
+                query_mark_place(d_def, place.id, mut place_targets)
+            }
+            .Field { base, field } => {
+                field_parent.insert(base.id, (ei, field.clone()))
+            }
+            .Call { has_member, args, .. } => {
+                for arg in args {
+                    if arg.convention is .Inout {
+                        query_mark_place(d_def, arg.value.id, mut place_targets)
+                    }
+                }
+                if !has_member && !args.is_empty() {
+                    if open_dots.get_cloned(ei.to_u32()) is .Some(dot_m) {
+                        dot_call_parent.insert(args[0].value.id, (ei, move dot_m))
+                    }
+                }
+            }
+            .CallClosure { args, .. } => {
+                for arg in args {
+                    if arg.convention is .Inout {
+                        query_mark_place(d_def, arg.value.id, mut place_targets)
+                    }
+                }
+            }
+            .For { each } => {
+                if each.source is .Seq { access: .Inout, seq } {
+                    query_mark_place(d_def, seq.id, mut place_targets)
+                }
+            }
+            _ => ()
+        }
+    }
+    let lex_ns = query_lexical_ns(ctx, member.name.ns)
+    let lex_head = query_first_seg(lex_ns)
+    let full_decl = blood.declared_join(member.name.ns, member.name.label)
+    let bind_ns = if d_def.kind is .Test { lex_ns.clone() } else { query_parent_ns(full_decl) }
+    let std_realm = blood.resolve.in_std_realm_trusted(lex_ns, bind_ns, ctx.path, .Some(member.trust))
+    let trait_body_spans: Vec<(u32, u32)> = []
+    if d_def.kind is .Trait { defaults: .Some(methods), .. } {
+        for b in methods.bodies {
+            let bid = b.body.id
+            if bid < ctx.smap.expr_spans.len() {
+                let blood.ingest.ExprSpan { rel_lo, len: blen } = ctx.smap.expr_spans[bid]
+                if blen > 0 { trait_body_spans.push((rel_lo, rel_lo + blen)) }
+            }
+        }
+    }
+    let is_priv = member.visibility is .Private
+    let base_allow_self = d_def.kind is .Fn | .Struct | .Enum | .Trait
+    let self_full: Option<str> = if base_allow_self && !is_priv {
+        .Some(full_decl)
+    } else {
+        .None
+    }
+    let caller = ShadowCallerCtx {
+        def_name: member.name,
+        path: ctx.path.clone(),
+        lex_ns,
+        bind_ns,
+        self_full,
+        is_priv,
+        std_realm,
+    }
+    for probe in probes {
+        if ctx.expr_hints.contains(probe.expr_id) { continue }
+        let eidx = probe.expr_id.to_u64()
+        if eidx >= d_def.exprs.len() { continue }
+        let (base_id, tail_seg, is_field_probe, type_args_empty): (u64, str, bool, bool) = match probe.kind {
+            .Field(word) => {
+                let .Field { base, field } = d_def.exprs[eidx] else { continue }
+                if field != word { continue }
+                (base.id, word.clone(), true, false)
+            }
+            .DotCall(word_opt) => {
+                let .Call { has_member, type_args, args, .. } = d_def.exprs[eidx] else { continue }
+                if has_member || args.is_empty() { continue }
+                let member_name: str = match word_opt {
+                    .Some(w) => w.clone()
+                    .None => match open_dots.get_cloned(probe.expr_id) {
+                        .Some(dm) if blood.codec.nominal_ident_ok(dm) => dm
+                        _ => continue
+                    }
+                }
+                (args[0].value.id, member_name, false, type_args.is_empty())
+            }
+        }
+        let recv_id = base_id
+        let rev_mid_fields: Vec<str> = []
+        let rev_mid_ids: Vec<u64> = []
+        let down_guard = d_def.exprs.len()
+        while down_guard > 0 && recv_id < d_def.exprs.len() {
+            down_guard -= 1
+            let .Field { base, field } = d_def.exprs[recv_id] else { break }
+            if !blood.codec.nominal_ident_ok(field) { break }
+            rev_mid_fields.push(field.clone())
+            rev_mid_ids.push(recv_id)
+            recv_id = base.id
+        }
+        if recv_id >= d_def.exprs.len() { continue }
+        let raw_is_param = match d_def.exprs[recv_id] {
+            .Param => true
+            .Local => false
+            _ => continue
+        }
+        let post_binder: Option<str> = if !post_binders.is_empty() && eidx < ctx.smap.expr_spans.len() {
+            query_post_binder_at(post_binders.view_of(), ctx.smap.expr_spans[eidx].rel_lo)
+        } else {
+            .None
+        }
+        let slot_opt = pres_tbl.expr_at(recv_id)
+        let owner_scope: ShadowOwnerScope = match d_def.kind {
+            .Trait => if eidx < ctx.smap.expr_spans.len()
+                && query_span_in_ranges(trait_body_spans.view_of(), ctx.smap.expr_spans[eidx].rel_lo) {
+                .TraitDefault
+            } else {
+                .Plain
+            }
+            .Refined => .Refined
+            _ => .Plain
+        }
+        let (binder, binder_kind): (str, ShadowBinder) = match slot_opt {
+            .Some(slot) => {
+                if synth_slots.contains(slot) || slot.to_u64() >= ctx.pres.locals.len() { continue }
+                let bname = ctx.pres.locals[slot.to_u64()].clone()
+                let bkind: ShadowBinder = if owner_scope is .Refined && slot == 0 {
+                    .RefinedSelf
+                } else if raw_is_param || param_slots.contains(slot) {
+                    .Param
+                } else {
+                    .Local
+                }
+                (bname, bkind)
+            }
+            .None => match post_binder {
+                .Some(pb) if !raw_is_param => (pb.clone(), .Local)
+                _ => continue
+            }
+        }
+        if !blood.codec.nominal_ident_ok(binder) { continue }
+        if !query_expr_starts_with_binder_dot(ctx, eidx, binder) { continue }
+        let mid_ok = for fid in rev_mid_ids {
+            if !query_expr_starts_with_binder_dot(ctx, fid, binder) { break false }
+        } else {
+            true
+        }
+        if !mid_ok { continue }
+        query_ensure_shadow_index(mut cs, mut index_cache)
+        let .Some(index) = index_cache else { continue }
+        let segs: Vec<str> = [binder.clone()]
+        for k in 0..rev_mid_fields.len() {
+            segs.push(rev_mid_fields[rev_mid_fields.len() - 1 - k].clone())
+        }
+        segs.push(tail_seg)
+        let fallback_mode: ShadowMatchMode = if is_field_probe && rev_mid_fields.is_empty() {
+            .Prefix
+        } else {
+            .Exact
+        }
+        let type_param_risk: ShadowTypeParamRisk = if !is_field_probe && rev_mid_fields.is_empty() && type_args_empty {
+            .Applicable
+        } else {
+            .Exempt
+        }
+        if is_field_probe {
+            let cur = eidx
+            let guard = d_def.exprs.len()
+            let chain_broken = false
+            while guard > 0 {
+                guard -= 1
+                let .Some((next_id, next_field)) = field_parent.get_cloned(cur) else { break }
+                if !blood.codec.nominal_ident_ok(next_field) { break }
+                if !query_expr_starts_with_binder_dot(ctx, next_id, binder) {
+                    chain_broken = true
+                    break
+                }
+                segs.push(move next_field)
+                cur = next_id
+            }
+            if place_targets.contains(cur) { continue }
+            if !chain_broken && dot_call_parent.get_cloned(cur) is .Some((call_id, dot_m))
+                && blood.codec.nominal_ident_ok(dot_m) {
+                if query_expr_starts_with_binder_dot(ctx, call_id, binder) {
+                    segs.push(move dot_m)
+                } else {
+                    chain_broken = true
+                }
+            }
+            if chain_broken || segs.len() <= 2 { fallback_mode = .Exact }
+        }
+        let scope = query_active_scope_facts(
+            ctx,
+            synth_slots,
+            recv_id,
+            slot_opt,
+            binder,
+            binder_kind,
+            lex_head,
+            post_binder,
+            type_param_risk,
+            owner_scope,
+        )
+        let min_len = rev_mid_fields.len() + 2
+        if query_format_shadow_hint(
+            mut cs,
+            sites,
+            index,
+            caller,
+            owner_scope,
+            segs.view_of(),
+            min_len,
+            fallback_mode,
+            binder_kind,
+            scope,
+            mut meta_cache,
+        ) is .Some(hint) {
+            ctx.expr_hints.insert(probe.expr_id, move hint)
+        }
+    }
+}
+
 priv fn query_derive_hint(target_name: str, expand_only: bool) -> str {
     if target_name == "" { return "" }
     if expand_only {
@@ -725,6 +1978,7 @@ fn query_issue_contexts(mut cs: blood.query.QuerySession, sites: ImportSites) ->
     let tried_keys: Vec<Set<u64>> = []
     let entry_stage_rank: Vec<u8> = []
     let want_origins: Vec<Set<blood.NominalOrigin>> = []
+    let want_shadows: Vec<Vec<QueryShadowProbe>> = []
     let entry_at = Map.new<blood_core.DefId, u64>()
     let skipped = Set.new<blood_core.DefId>()
     for issue in issues {
@@ -795,6 +2049,7 @@ fn query_issue_contexts(mut cs: blood.query.QuerySession, sites: ImportSites) ->
                     entry_stage_rank.push(0u8)
                 }
                 want_origins.push(Set.new<blood.NominalOrigin>())
+                want_shadows.push([])
                 entry_at.insert(id, idx)
                 idx
             }
@@ -828,6 +2083,9 @@ fn query_issue_contexts(mut cs: blood.query.QuerySession, sites: ImportSites) ->
                     }
                 }
             }
+            if !entry_is_derived[at] && query_shadow_diag_probe(diag) is .Some(probe) {
+                want_shadows[at].push(move probe)
+            }
             if record_deep {
                 for arg in diag.args {
                     match arg {
@@ -853,9 +2111,22 @@ fn query_issue_contexts(mut cs: blood.query.QuerySession, sites: ImportSites) ->
             }
         }
     }
+    let index_cache: Option<ShadowCatalogIndex> = .None
+    let meta_cache = Map.new<blood_core.DefId, ShadowCandidateKind>()
     for i in 0..entries.len() {
         if want_origins[i].len() != 0u64 {
             query_collect_unshared_origins(mut cs, mut cache, ids[i], own_tables[i].view_of(), mut want_origins[i], mut entries[i].origins)
+        }
+        if !want_shadows[i].is_empty() {
+            query_collect_shadow_hints(
+                mut cs,
+                sites,
+                ids[i],
+                want_shadows[i],
+                mut index_cache,
+                mut meta_cache,
+                mut entries[i],
+            )
         }
     }
     let out = Map.with_capacity<blood_core.DefId, blood.diag.DiagSpanContext>(entries.len())
