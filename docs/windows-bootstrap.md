@@ -9,7 +9,8 @@ program: no MinGW, no POSIX layer, no C shims.
 | Desktop apps with `pkg/ui`, the full test suites, the C ABI proofs | Passed on an earlier compiler. Not run again since its store was rewritten. |
 | Windows on ARM64 | Cross-compiles and passes the ABI checks. Never run on real hardware. |
 
-Releases up to `v0.0.18` have no Windows archive, so you build it yourself.
+If the [latest release](https://github.com/anomalyco/blood/releases/latest) has a `windows-x86_64.zip`,
+[install that](#install-it). Otherwise, build Blood yourself.
 
 ## What you need
 
@@ -24,7 +25,7 @@ Releases up to `v0.0.18` have no Windows archive, so you build it yourself.
 - **A checkout with LF line endings and no symlinks:**
 
   ```powershell
-  git clone -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false <repository-url> blood
+  git clone -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false https://github.com/anomalyco/blood.git
   ```
 
 ## Build it from source
@@ -35,7 +36,7 @@ The first compiler comes from a machine that already runs Blood.
 
    ```sh
    blood load .
-   blood build blood.drive.main --emit ir --target x86_64-pc-windows-msvc -o ir-win
+   blood build blood.drive.main --emit-ir --target x86_64-pc-windows-msvc -o ir-win
    ```
 
 2. Copy `ir-win` to Windows. In a Developer PowerShell for Visual Studio, build the first compiler.
@@ -46,23 +47,22 @@ The first compiler comes from a machine that already runs Blood.
    $seed = (Resolve-Path .\ir-win\blood0.exe).Path
    ```
 
-3. In a checkout on Windows, use it to build the real one and its standard library:
+3. In a checkout on Windows, use it to build the real compiler, `bdev`, and its standard library:
 
    ```powershell
    & $seed load .
    & $seed build blood.drive.main -o .\blood.exe
    .\blood.exe build --std-store .\std-store
    $env:BLOOD_STD_STORE = (Resolve-Path .\std-store).Path
+   .\blood.exe build bdev.main -o .\bdev.exe
    $env:PATH = (Get-Location).Path + ';' + $env:PATH
    ```
 
 `blood` now works in this window from any directory.
 
-To check that the compiler reproduces itself, build `blood-dev` and run three more stages. The last
-two must match:
+To check that the compiler reproduces itself, run three more stages. The last two must match:
 
 ```powershell
-.\blood.exe build bdev.main -o .\bdev.exe
 .\bdev.exe bootstrap --seed .\blood.exe --out-dir .\target\bootstrap
 ```
 
