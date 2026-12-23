@@ -3,7 +3,7 @@
 /// [[SingleFlight.run_shared]] runs `work` for a key nobody is busy with. Whoever asks for that key before
 /// `work` returns waits, and gets the same outcome. Nothing is kept: the next call runs its `work` again.
 ///
-/// - **Same key inside `work`:** such a call waits for itself for ever.
+/// - **Same key inside `work`:** such a call waits for itself forever, unless [[SingleFlight.forget]] came first.
 /// - **Failure:** answer `.Err` to give everyone the error. A `fail` or `?` that leaves the block ends only
 ///   this caller, and one of those who wait runs its own `work` next.
 /// - **Cancel:** a caller whose scope is cancelled fails with [[std.tasks.Cancelled]] instead of starting or
@@ -46,7 +46,10 @@ impl std.Hash for FlightName {
 }
 
 /// Coalesces concurrent calls for the same key `K` into one run that produces a `V` or an `E`.
-pub struct SingleFlight<K, V, E> { priv flying: Shared<Mutex<Map<FlightName, ()>>> }
+pub struct SingleFlight<K, V, E> {
+    // A map, because a set cannot search by a hash ([[std.Map.find]]).
+    priv flying: Shared<Mutex<Map<FlightName, ()>>>,
+}
 
 /// An empty table.
 pub fn SingleFlight.new<K: std.Eq + std.Hash + std.Portable + std.Shareable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>() -> SingleFlight<K, V, E> {
@@ -64,7 +67,7 @@ pub fn SingleFlight.release<K, V, E>(move sf: SingleFlight<K, V, E>) {
     Shared.release_mutex(move flying)
 }
 
-/// How many keys are being worked on.
+/// How many keys are being worked on. A run that was lost to a trap counts until the next call for its key.
 pub fn SingleFlight.in_flight<K, V, E>(sf: SingleFlight<K, V, E>) -> u64 {
     sf.flying.with_mutex { mut names => names.len() }
 }
@@ -75,15 +78,13 @@ pub fn SingleFlight.forget<K: std.Eq + std.Hash + std.Portable + std.Shareable, 
     let hash: u64 = key.hash()
     // A block that captures a `K` cannot run under the lock, so hold what may match and compare outside.
     let held: Vec<u64> = []
-    sf.flying.with_mutex { mut names =>
-        for name in names.keys_view() { if name.hash == hash { held.push(shared_inc(name.at)) } }
-    }
+    sf.flying.with_mutex { mut names => flight_hold(names, hash, mut held) }
     let found = false
     for at in held {
         let flight = shared_alias_raw<Flight<K, V, E>>(at)
-        let f = flight_at<K, V, E>(at)
-        if f.inner.key == key { found = flight_strike<K, V, E>(sf.flying, flight) }
-        flight_release<K, V, E>(move flight)
+        let f = Flight.at<K, V, E>(at)
+        if f.inner.key == key { found = sf.unlist(flight) }
+        Flight.release(move flight)
     }
     found
 }
@@ -98,16 +99,16 @@ pub fn SingleFlight.run_shared<K: std.Eq + std.Hash + std.Portable + std.Shareab
     move key: K,
     work: () -> Result<V, E>,
 ) -> Result<Shared<V>, Shared<E>> fails { std.tasks.Cancelled } {
-    let mine = flight_new<K, V, E>(move key)
-    defer flight_release<K, V, E>(move mine)
+    let mine = Flight.new<K, V, E>(move key)
+    defer Flight.release(move mine)
     let node = mutex_unwind_blank()
-    let armed = flight_arm<K, V, E>(mine, node)
+    let armed = Flight.arm(mine, node)
     defer std.rt.mutex_unwind_leave(armed)
-    match move flight_board<K, V, E>(sf.flying, mine)? {
+    match move sf.join(mine)? {
         .Some(outcome) => move outcome,
         .None => {
-            errdefer flight_give_up<K, V, E>(sf.flying, mine)
-            flight_land<K, V, E>(sf.flying, mine, work())
+            errdefer sf.give_up(mine)
+            sf.land(mine, work())
         },
     }
 }
@@ -119,74 +120,151 @@ pub fn SingleFlight.run_cloned<K: std.Eq + std.Hash + std.Portable + std.Shareab
     move key: K,
     work: () -> Result<V, E>,
 ) -> Result<V, E> fails { std.tasks.Cancelled } {
-    let mine = flight_new<K, V, E>(move key)
-    defer flight_release<K, V, E>(move mine)
+    // As in `run_shared`: a block cannot be passed on to another function that takes one.
+    let mine = Flight.new<K, V, E>(move key)
+    defer Flight.release(move mine)
     let node = mutex_unwind_blank()
-    let armed = flight_arm<K, V, E>(mine, node)
+    let armed = Flight.arm(mine, node)
     defer std.rt.mutex_unwind_leave(armed)
-    match move flight_board<K, V, E>(sf.flying, mine)? {
-        .Some(outcome) => flight_own<V, E>(move outcome),
+    match move sf.join(mine)? {
+        .Some(outcome) => flight_own(move outcome),
         .None => {
-            errdefer flight_give_up<K, V, E>(sf.flying, mine)
-            flight_own<V, E>(flight_land<K, V, E>(sf.flying, mine, work()))
+            errdefer sf.give_up(mine)
+            flight_own(sf.land(mine, work()))
         },
     }
 }
 
-priv fn flight_new<K: std.Eq + std.Hash + std.Portable + std.Shareable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(move key: K) -> Shared<Flight<K, V, E>> {
+/// Lists `mine` and answers `.None`, so the caller leads. When its key is taken, waits for that flight's
+/// outcome instead.
+priv fn SingleFlight.join<K: std.Eq + std.Hash + std.Portable + std.Shareable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(sf: SingleFlight<K, V, E>, mine: Shared<Flight<K, V, E>>) -> Option<Result<Shared<V>, Shared<E>>> fails { std.tasks.Cancelled } {
+    let name = Flight.name(mine)
+    loop {
+        if std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+        let at = sf.flying.with_mutex { mut names => flight_claim<K, V, E>(mut names, name) }
+        if at == 0 { return .None }
+        match move Flight.wait(shared_alias_raw<Flight<K, V, E>>(at))? {
+            .Some(outcome) => return .Some(move outcome),
+            .None => (),
+        }
+    }
+}
+
+/// Takes `flight` off the table. Returns whether it was still listed.
+priv fn SingleFlight.unlist<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(sf: SingleFlight<K, V, E>, flight: Shared<Flight<K, V, E>>) -> bool {
+    let name = Flight.name(flight)
+    sf.flying.with_mutex { mut names => names.remove(name) is .Some(_) }
+}
+
+/// Takes the leader's flight off the table and hands `outcome` to everyone who waits for it.
+priv fn SingleFlight.land<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(sf: SingleFlight<K, V, E>, mine: Shared<Flight<K, V, E>>, move outcome: Result<V, E>) -> Result<Shared<V>, Shared<E>> {
+    let own: Result<Shared<V>, Shared<E>> = match move outcome {
+        .Ok(value) => .Ok(Shared.new(move value)),
+        .Err(error) => .Err(Shared.new(move error)),
+    }
+    let _ = sf.unlist(mine)
+    // Nobody finds the flight any more, so whoever waits for it holds it by now.
+    if mine.strong_count() > 1 { Flight.end_as(mine, .Landed { outcome: flight_share(own) }) }
+    move own
+}
+
+/// Takes the leader's flight off the table without an outcome: `work` failed out of its block.
+priv fn SingleFlight.give_up<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(sf: SingleFlight<K, V, E>, mine: Shared<Flight<K, V, E>>) {
+    let _ = sf.unlist(mine)
+    Flight.end_as(mine, .GaveUp)
+}
+
+priv fn Flight.new<K: std.Eq + std.Hash + std.Portable + std.Shareable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(move key: K) -> Shared<Flight<K, V, E>> {
     let hash: u64 = key.hash()
     Shared.new(Flight { key: move key, hash, end: Mutex.new(FlightEnd<V, E>.Open), wake: Atomic.new<u32>(0) })
 }
 
 /// The flight in the box at `at`, which the caller holds or the locked table lists.
 @inline
-priv fn flight_at<K, V, E>(at: u64) -> view SharedWrap<Flight<K, V, E>> from {} {
+priv fn Flight.at<K, V, E>(at: u64) -> view SharedWrap<Flight<K, V, E>> from {} {
     shared_view_at<SharedWrap<Flight<K, V, E>>>(at + std.rt.shared_off_for(shared_align_of<Flight<K, V, E>>()))
+}
+
+priv fn Flight.name<K, V, E>(flight: Shared<Flight<K, V, E>>) -> FlightName {
+    let f = Flight.at<K, V, E>(flight.ptr)
+    FlightName { hash: f.inner.hash, at: flight.ptr }
 }
 
 /// The word that those who wait sleep on.
 @inline
-priv fn flight_bell<K, V, E>(flight: Flight<K, V, E>) -> u64 { atomic_addr_of(flight.wake) }
+priv fn Flight.bell<K, V, E>(flight: Flight<K, V, E>) -> u64 { atomic_addr_of(flight.wake) }
 
 /// From here on a trap that unwinds this `@export` frame loses the flight: it poisons `end` and wakes
 /// everyone who waits. Returns what [[std.rt.mutex_unwind_leave]] takes to end that.
-priv fn flight_arm<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(mine: Shared<Flight<K, V, E>>, node: MutexUnwindNode) -> u64 {
+priv fn Flight.arm<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(mine: Shared<Flight<K, V, E>>, node: MutexUnwindNode) -> u64 {
     let depth = mutex_unwind_depth()
     if depth == 0 { return MUTEX_UNWIND_SKIP }
-    let f = flight_at<K, V, E>(mine.ptr)
+    let f = Flight.at<K, V, E>(mine.ptr)
     let (state_a, owner_a, _, _) = mutex_addrs_id(f.inner.end)
-    sync_unwind_link_waking(mutex_unwind_node_addr(node), state_a, owner_a, flight_bell<K, V, E>(f.inner), depth)
+    sync_unwind_link_waking(mutex_unwind_node_addr(node), state_a, owner_a, Flight.bell(f.inner), depth)
 }
 
-/// Lists `mine`, or waits for the flight that has its key already. `.None` makes the caller the leader.
-priv fn flight_board<K: std.Eq + std.Hash + std.Portable + std.Shareable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(flying: Shared<Mutex<Map<FlightName, ()>>>, mine: Shared<Flight<K, V, E>>) -> Option<Result<Shared<V>, Shared<E>>> fails { std.tasks.Cancelled } {
-    let name = flight_name<K, V, E>(mine)
-    loop {
-        if std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
-        let at = flying.with_mutex { mut names => flight_enter<K, V, E>(mut names, name) }
-        if at == 0 { return .None }
-        match move flight_wait<K, V, E>(shared_alias_raw<Flight<K, V, E>>(at))? {
-            .Landed { outcome } => return .Some(move outcome),
-            .Open | .GaveUp => (),
+/// Waits for the end of `flight` and gives that handle back. `.None` when its leader gave up. Traps when
+/// the flight was lost.
+priv fn Flight.wait<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(move flight: Shared<Flight<K, V, E>>) -> Option<Result<Shared<V>, Shared<E>>> fails { std.tasks.Cancelled } {
+    defer Flight.release(move flight)
+    let f = Flight.at<K, V, E>(flight.ptr)
+    let bell = Flight.bell(f.inner)
+    loop (waits: bool = true) {
+        let seen: u32 = std.rt.atomic_load_at<u32>(bell, .SeqCst)
+        let end: FlightEnd<V, E> = f.inner.end.with { mut end =>
+            match end {
+                .Open => .Open,
+                .Landed { outcome } => .Landed { outcome: flight_share(outcome) },
+                .GaveUp => .GaveUp,
+            }
         }
+        match move end {
+            .Open => if !waits { fail std.tasks.Cancelled {} },
+            .Landed { outcome } => return .Some(move outcome),
+            .GaveUp => return .None,
+        }
+        // On Wasm nobody else runs who could end the wait.
+        continue(std.os.target_os() < 3 && std.rt.park_cancel(bell, seen, .None))
     }
 }
 
-priv fn flight_name<K, V, E>(flight: Shared<Flight<K, V, E>>) -> FlightName {
-    FlightName { hash: flight_at<K, V, E>(flight.ptr).inner.hash, at: flight.ptr }
+/// Ends `mine` as `end` and wakes everyone who waits for it.
+priv fn Flight.end_as<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(mine: Shared<Flight<K, V, E>>, move end: FlightEnd<V, E>) {
+    let f = Flight.at<K, V, E>(mine.ptr)
+    let open = f.inner.end.with { mut now => std.mem.replace(mut now, move end) }
+    FlightEnd.release(move open)
+    let bell = Flight.bell(f.inner)
+    let _ = std.rt.atomic_fetch_add_at<u32>(bell, 1, .SeqCst)
+    std.rt.wake_all_u32(bell)
 }
 
-/// Lists `mine` and answers `0`. When its key is taken, answers that flight instead, held once more.
+priv fn Flight.release<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(move flight: Shared<Flight<K, V, E>>) {
+    Shared.release_with(move flight) { move f =>
+        let Flight { key: _, hash: _, end, wake: _ } = move f
+        FlightEnd.release(Mutex.into_inner(move end))
+    }
+}
+
+priv fn FlightEnd.release<V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(move end: FlightEnd<V, E>) {
+    match move end {
+        .Landed { outcome: .Ok(value) } => Shared.release(move value),
+        .Landed { outcome: .Err(error) } => Shared.release(move error),
+        .Open | .GaveUp => (),
+    }
+}
+
+/// Claims the key for `mine` and answers `0`, or answers the flight that has it, held once more.
 @overflow(wrap)
-priv fn flight_enter<K: std.Eq + std.Hash + std.Portable + std.Shareable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(mut names: Map<FlightName, ()>, mine: FlightName) -> u64 {
-    let own = flight_at<K, V, E>(mine.at)
+priv fn flight_claim<K: std.Eq + std.Hash + std.Portable + std.Shareable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(mut names: Map<FlightName, ()>, mine: FlightName) -> u64 {
+    let own = Flight.at<K, V, E>(mine.at)
     let i: u64 = names.find(mine.hash) { name =>
-        let f = flight_at<K, V, E>(name.at)
+        let f = Flight.at<K, V, E>(name.at)
         f.inner.key == own.inner.key
     } ?? std.u64.MAX
     if i != std.u64.MAX {
         let theirs = names.keys_view()[i]
-        let f = flight_at<K, V, E>(theirs.at)
+        let f = Flight.at<K, V, E>(theirs.at)
         if !f.inner.end.is_poisoned() { return shared_inc(theirs.at) }
         let _ = names.remove(theirs)
     }
@@ -194,77 +272,16 @@ priv fn flight_enter<K: std.Eq + std.Hash + std.Portable + std.Shareable, V: std
     0
 }
 
-/// Waits for the end of `flight`, and gives that handle back. Traps when the flight was lost.
-priv fn flight_wait<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(move flight: Shared<Flight<K, V, E>>) -> FlightEnd<V, E> fails { std.tasks.Cancelled } {
-    defer flight_release<K, V, E>(move flight)
-    let f = flight_at<K, V, E>(flight.ptr)
-    let bell = flight_bell<K, V, E>(f.inner)
-    loop (waits: bool = true) {
-        let seen: u32 = std.rt.atomic_load_at<u32>(bell, .SeqCst)
-        let end: FlightEnd<V, E> = f.inner.end.with { mut end =>
-            match end {
-                .Open => .Open,
-                .Landed { outcome } => .Landed { outcome: flight_share<V, E>(outcome) },
-                .GaveUp => .GaveUp,
-            }
-        }
-        match move end {
-            .Open => if !waits { fail std.tasks.Cancelled {} },
-            ended => return move ended,
-        }
-        // On Wasm nobody else runs who could end the wait.
-        continue(std.os.target_os() < 3 && std.rt.park_cancel(bell, seen, .None))
-    }
+/// Collects every listed flight whose key hashes to `hash`, each held once more.
+@overflow(wrap)
+priv fn flight_hold(names: Map<FlightName, ()>, hash: u64, mut held: Vec<u64>) {
+    let _ = names.find(hash) { name =>
+        held.push(shared_inc(name.at))
+        false
+    } ?? 0
 }
 
-/// Takes `flight` off the table. Returns whether it was still listed.
-priv fn flight_strike<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(flying: Shared<Mutex<Map<FlightName, ()>>>, flight: Shared<Flight<K, V, E>>) -> bool {
-    let name = flight_name<K, V, E>(flight)
-    flying.with_mutex { mut names => names.remove(name) is .Some(_) }
-}
-
-/// Takes the leader's flight off the table and hands `outcome` to everyone who waits for it.
-priv fn flight_land<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(flying: Shared<Mutex<Map<FlightName, ()>>>, mine: Shared<Flight<K, V, E>>, move outcome: Result<V, E>) -> Result<Shared<V>, Shared<E>> {
-    let own: Result<Shared<V>, Shared<E>> = match move outcome {
-        .Ok(value) => .Ok(Shared.new(move value)),
-        .Err(error) => .Err(Shared.new(move error)),
-    }
-    let _ = flight_strike<K, V, E>(flying, mine)
-    // Nobody finds the flight any more, so whoever waits for it holds it by now.
-    if mine.strong_count() > 1 { flight_end<K, V, E>(mine, .Landed { outcome: flight_share<V, E>(own) }) }
-    move own
-}
-
-/// Takes the leader's flight off the table without an outcome: `work` failed out of its block.
-priv fn flight_give_up<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(flying: Shared<Mutex<Map<FlightName, ()>>>, mine: Shared<Flight<K, V, E>>) {
-    let _ = flight_strike<K, V, E>(flying, mine)
-    flight_end<K, V, E>(mine, .GaveUp)
-}
-
-priv fn flight_end<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(mine: Shared<Flight<K, V, E>>, move end: FlightEnd<V, E>) {
-    let f = flight_at<K, V, E>(mine.ptr)
-    let open = f.inner.end.with { mut now => std.mem.replace(mut now, move end) }
-    flight_drop<V, E>(move open)
-    let bell = flight_bell<K, V, E>(f.inner)
-    let _ = std.rt.atomic_fetch_add_at<u32>(bell, 1, .SeqCst)
-    std.rt.wake_all_u32(bell)
-}
-
-priv fn flight_release<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(move flight: Shared<Flight<K, V, E>>) {
-    Shared.release_with(move flight) { move f =>
-        let Flight { key: _, hash: _, end, wake: _ } = move f
-        flight_drop<V, E>(Mutex.into_inner(move end))
-    }
-}
-
-priv fn flight_drop<V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(move end: FlightEnd<V, E>) {
-    match move end {
-        .Landed { outcome: .Ok(value) } => Shared.release<V>(move value),
-        .Landed { outcome: .Err(error) } => Shared.release<E>(move error),
-        .Open | .GaveUp => (),
-    }
-}
-
+/// One more handle on the same value or error.
 priv fn flight_share<V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(outcome: Result<Shared<V>, Shared<E>>) -> Result<Shared<V>, Shared<E>> {
     match outcome {
         .Ok(value) => .Ok(value.share()),
@@ -272,10 +289,11 @@ priv fn flight_share<V: std.Portable + std.Shareable, E: std.Portable + std.Shar
     }
 }
 
+/// The value or error itself in exchange for a handle on it.
 priv fn flight_own<V: std.Clone + std.Portable + std.Shareable, E: std.Clone + std.Portable + std.Shareable>(move outcome: Result<Shared<V>, Shared<E>>) -> Result<V, E> {
     match move outcome {
-        .Ok(value) => .Ok(flight_take<V>(move value)),
-        .Err(error) => .Err(flight_take<E>(move error)),
+        .Ok(value) => .Ok(flight_take(move value)),
+        .Err(error) => .Err(flight_take(move error)),
     }
 }
 
