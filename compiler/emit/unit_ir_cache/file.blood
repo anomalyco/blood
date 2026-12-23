@@ -61,6 +61,15 @@ priv fn emit_scan_snapshot_id(meta: std.sys.Stat) -> Option<ScanSnapshotId> {
     })
 }
 
+/// Snapshot identity for an open `CStat`, requiring a single link (`std.sys.stat_nlink(st) == 1`)
+/// so unlinked (`0`) and hard-linked (`> 1`) inodes are never matched or appended in place.
+/// On Windows, `std.sys.win_fill_cstat_from_info` maps `nlink == 0` to `1`, so hard links
+/// (`> 1`) are rejected while unlinked/delete-pending handles still need a Windows-side check.
+priv fn emit_scan_cstat_snapshot_id(st: std.sys.CStat) -> Option<ScanSnapshotId> {
+    if std.sys.stat_nlink(st) != 1 { return .None }
+    emit_scan_snapshot_id(std.sys.stat_meta(st))
+}
+
 priv fn emit_scan_open_bounded(path: str, max_bytes: u64) -> Option<(std.os.Fd, std.sys.CStat, u64)> needs { std.os.Libc } {
     let (fd, st, file_len) = emit_open_regular_file(path)?
     if file_len < EMIT_SCAN_FILE_HEADER_LEN || file_len > max_bytes {
@@ -71,14 +80,15 @@ priv fn emit_scan_open_bounded(path: str, max_bytes: u64) -> Option<(std.os.Fd, 
 }
 
 /// Read `file_len` bytes from `fd` (opened with initial stat `st0`) and re-`fstat` once.
-/// Returns `(Some(snapshot), raw)` only when both stats yield the same non-zero `ScanSnapshotId`;
-/// otherwise returns `(None, raw)` so callers can still decode rows while refusing to append
-/// against an unverified or concurrently modified snapshot.
+/// Returns `(Some(snapshot), raw)` only when both stats are single-link (`stat_nlink == 1`) and
+/// yield the same non-zero `ScanSnapshotId`; otherwise returns `(None, raw)` so callers can still
+/// decode rows while refusing to append against an unverified, hard-linked, unlinked, or
+/// concurrently modified snapshot.
 priv fn emit_scan_read_fd_stable(fd: std.os.Fd, st0: std.sys.CStat, file_len: u64) -> Option<(Option<ScanSnapshotId>, Vec<u8>)> needs { std.os.Libc } {
     let raw = emit_scan_read_fd_exact(fd.raw, 0u64, file_len) ?? return Option.None
-    let snap0 = emit_scan_snapshot_id(std.sys.stat_meta(st0))
-    let snap1: Option<ScanSnapshotId> = try { emit_scan_snapshot_id(std.sys.stat_meta(fd.fstat()?)) } catch {
-        std.os.Errno { .. } => Option.None
+    let snap0 = emit_scan_cstat_snapshot_id(st0)
+    let snap1: Option<ScanSnapshotId> = try { emit_scan_cstat_snapshot_id(fd.fstat()?) } catch {
+        std.os.Errno { .. } => .None
     }
     let stable: Option<ScanSnapshotId> = match (snap0, snap1) {
         (Option.Some(a), Option.Some(b)) if a == b => Option.Some(a)
@@ -397,9 +407,10 @@ priv fn emit_scan_read_file_exact(path: str, max_bytes: u64) -> Option<(Option<S
 }
 
 /// Load the framed table at `path` and retain `ScanLoadedMeta` when the entire file passed strict
-/// framing, BLAKE3, unpack, and key-index verification and has a stable, non-zero snapshot
-/// identity. A subsequent partial-miss save can append directly under `flock` after matching
-/// `ScanSnapshotId`, falling back to full inspection on concurrent modification or absent file IDs.
+/// framing, BLAKE3, unpack, and key-index verification and has a stable, single-link, non-zero
+/// snapshot identity. A subsequent partial-miss save can append directly under `flock` after
+/// matching `ScanSnapshotId`, falling back to full inspection on concurrent modification,
+/// hard-linked or unlinked inodes, or absent file IDs.
 /// Never writes to disk.
 priv fn emit_scan_file_load_verified(path: str) -> ScanLoadedTable needs { std.os.Libc } {
     let empty = ScanLoadedTable { rows: Map.new<blood.Hash, CachedUnitScan>(), meta: Option.None }
@@ -493,7 +504,7 @@ priv fn emit_scan_read_candidate(path: str, incoming_len: u64, max_bytes: u64) -
     let (fd, st0, file_len) = emit_scan_open_bounded(path, max_bytes)?
     let raw_fd: i32 = fd.raw
     defer { std.os.close_quiet(move fd) }
-    if emit_scan_snapshot_id(std.sys.stat_meta(st0)) is Option.None { return Option.None }
+    if emit_scan_cstat_snapshot_id(st0) is .None { return .None }
     // Reuse one scratch buffer across the header probe; every valid frame needs `body_len >= 8`,
     // so the 41-byte header and its leading 8-byte count read together in one `read_at`.
     let probe_hdr_len = EMIT_SCAN_FRAME_HEADER_LEN + 8u64
@@ -589,10 +600,7 @@ priv fn emit_scan_inspect_verified(path: str, incoming_len: u64, max_bytes: u64,
 priv fn emit_scan_file_same_snapshot(path: str, expected: ScanSnapshotId) -> bool needs { std.os.Libc } {
     match emit_open_regular_file(path) {
         Option.Some { value: (fd, st, _) } => {
-            let ok = match emit_scan_snapshot_id(std.sys.stat_meta(st)) {
-                Option.Some(got) => got == expected
-                Option.None => false
-            }
+            let ok = emit_scan_cstat_snapshot_id(st) == .Some(expected)
             std.os.close_quiet(move fd)
             ok
         }
@@ -617,14 +625,10 @@ priv fn emit_scan_file_append(path: str, expected: ScanSnapshotId, frame: [u8]) 
     let st: std.sys.CStat = try { fd.fstat()? } catch {
         std.os.Errno { .. } => return ScanAppendResult.Err
     }
-    // Verify flock landed on the exact verified regular file snapshot before appending
-    // (guards against appending after a concurrent append, replace, or metadata/timestamp change;
-    // never a cache-hit check).
-    let same = match emit_scan_snapshot_id(std.sys.stat_meta(st)) {
-        Option.Some(got) => got == expected
-        Option.None => false
-    }
-    if !same { return ScanAppendResult.Stale }
+    // Verify flock landed on the exact single-link regular file snapshot before appending
+    // (guards against appending after a concurrent append, replace/unlink, hard link, or
+    // metadata/timestamp change; never a cache-hit check).
+    if emit_scan_cstat_snapshot_id(st) != .Some(expected) { return .Stale }
     try {
         std.os.write_all(fd, frame)?
         ScanAppendResult.Ok
