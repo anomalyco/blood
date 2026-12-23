@@ -213,7 +213,7 @@ static bool push_core_locked(LinuxShell *s, HostEvent ev) {
         // The window has this size even when the event finds no room, so none queued may keep an older one.
         if (!queued) stamp_resizes_locked(s, ev.a, ev.b);
         else order_resize_locked(s, ev);
-        if (ev.mods == 0u) linux_clear_resize_synthetic(s);
+        linux_clear_resize_synthetic(s);
     }
 #endif
     return queued;
@@ -1016,18 +1016,8 @@ static inline uint64_t linux_finish_drain_repaint(
     if (!ev_buf && written > 0u) return written;
     int32_t cur_a = (int32_t)(w_pt * 16u);
     int32_t cur_b = (int32_t)(h_pt * 16u);
-    bool have_resize = false;
-    if (ev_buf) {
-        for (uint64_t i = 0u; i < written; i++) {
-            if (ev_buf[i].kind == EV_RESIZE) {
-                ev_buf[i].a = cur_a;
-                ev_buf[i].b = cur_b;
-                have_resize = true;
-            }
-        }
-    }
     if (ring_empty) {
-        if (have_resize || !visible) {
+        if (!visible) {
             *pending = false;
         } else if (ev_buf && written < ev_cap) {
             ev_buf[written++] = (HostEvent){
