@@ -3,7 +3,7 @@
 Standalone interactive terminal application (`bterm.main`, `namespace bterm`) hosting
 [`pkg/ui/terminal`](../../pkg/ui/terminal/) in native `pkg/ui` windows with multi-window,
 multi-tab, and resizable split-pane layouts, TOML configuration with live hot-reload and
-Ghostty import, 15 built-in themes, custom monospace font family and metric tuning, native
+Ghostty import, 42 built-in themes, custom monospace font family and metric tuning, native
 glass/opacity support, command palette, tabbed settings modal, close confirmations, optional
 drop-down Quick Terminal with global hotkey, real monospace font measurement, clipboard
 copy/paste (with configurable terminal-initiated clipboard write policy), IME preedit/cursor updates, accessibility
@@ -38,7 +38,7 @@ blood build --dev bterm.main -o /tmp/bterm
 - `--auth-env <var>` — Read the HTTP `Authorization` header value from `<var>` (requires `--ws`)
 - `--allow-insecure` — Allow cleartext `ws://` (and `http://` resize) with `--ws`
 - `--allow-private-ips` — Allow loopback/private IP addresses with `--ws`
-- `--cmd <command>` — Run a shell command instead of the default/login shell
+- `--cmd <command>` — Run a non-empty shell command instead of the default/login shell (empty exits `2`)
 - `--dir <path>` — Start the shell in the given working directory
 - `--config <path>` — Load and save TOML configuration at `<path>` (interactive and `--demo`; ignored by `--ws` and non-demo `--screenshot`)
 - `--dark` / `--light` — Override the configured theme with Blood Dark or Blood Light
@@ -54,14 +54,16 @@ blood build --dev bterm.main -o /tmp/bterm
 |---|---|---|
 | `args.blood` | `dm_` | Pure CLI parser, `VERSION`, `--auth-env` validator/resolver, and local-reveal/shell helpers |
 | `notif.blood` | `dm_` | Pure chunked `OSC 99` notification reassembly buffer |
-| `themes.blood` | `bt_` | Pure 15-theme catalog, `#RRGGBB` parser, and `light:`/`dark:` resolver |
+| `themes.blood` | `bt_` | Pure 42-theme catalog, `#RRGGBB` parser, and `light:`/`dark:` resolver |
 | `layout.blood` | `ly_` | Pure arena-backed split-tree and tab workspace state machine keyed by stable IDs |
 | `config.blood` | `cfg_` | Pure TOML config parser, comment-preserving editor, renderer, and Ghostty importer |
 | `config_io.blood` | `cio_` | Filesystem persistence, atomic writes, change-polling reload, and Ghostty config discovery |
 | `redact.blood` | `dm_` | Auth-header zeroization, stdio helpers, URL redaction, and HTTP/WS error formatting |
 | `keymap.blood` | `km_` | Platform default bindings, user overrides, `HostEvent` matching, macOS hotkey mapping, and command-palette index/filter |
+| `cli_cmds.blood` | `bt_` / `cli_` | Pure Ghostty-style `+` CLI info command parser and formatters (pending wiring into `args.blood`/`main.blood`) |
 | `transport.blood` | `dm_` / `bt_` | Local PTY / remote WebSocket transport lifecycle, `OSC 7` CWD decoding, and shell-integration setup |
 | `chrome.blood` | `bt_` / `ch_` | Pure declarative window chrome, tab bar, split view, command palette, settings modal, toasts, and confirm dialog |
+| `inspector.blood` | `bt_insp_` | Pure Terminal Inspector snapshot model and overlay drawer (pending wiring into `main.blood`) |
 | `worker.blood` | `dm_` / `bt_` | Single-pane threaded PTY worker (`dm_local_worker`) and multiplexed multi-pane PTY worker (`bt_mux_worker_main`) |
 | `main.blood` | `dm_` / `bt_` | `bterm.main` entry point, multi-window/tab/split app host (`bt_run_app`), and single-pane host (`dm_run_single`) |
 
@@ -92,7 +94,10 @@ blood build --dev bterm.main -o /tmp/bterm
 - **Exit behavior:** in the multi-pane host, a pane whose child exits with status `0` closes
   automatically (closing its tab if last, its window if last, and exiting when no windows remain).
   Non-zero exits keep the pane open with an inline status banner until `Enter`, `Space`, or the
-  close-pane shortcut.
+  close-pane shortcut. When started with `--cmd <command>` and that initial command exits on its
+  own (interactive or headless `--screenshot`), `bterm` propagates its exit code (`128 + signal`
+  for signals `1..=127`, `1` for unknown or out-of-range non-zero codes) once closed; screenshot
+  write failures exit `1`, and killing a still-running command on close or settle exits `0`.
 - **Remote resize & auth (`--ws`):** on initial connect and debounced resize, `bterm` sends a
   best-effort 250 ms HTTP `PUT /api/pty/:ptyID` (when `pty_update_url_from_ws` matches) sharing
   `--allow-insecure` / `--allow-private-ips`. Pass `--auth-env <var>` to forward the exact HTTP

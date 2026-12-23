@@ -10,6 +10,7 @@
 #if UI_LINUX_HAS_SHELL
 #include "third_party/xdg-shell-client-protocol.h"
 #include "third_party/xdg-decoration-unstable-v1-client-protocol.h"
+#include "third_party/cursor-shape-v1-client-protocol.h"
 #if UI_LINUX_HAS_TEXT_INPUT
 #include "third_party/text-input-unstable-v3-client-protocol.h"
 #endif
@@ -43,6 +44,7 @@
 #  define UI_LINUX_HAS_XRANDR 0
 #endif
 #include <xkbcommon/xkbcommon.h>
+#include <xkbcommon/xkbcommon-compose.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
 #ifndef UI_LINUX_A11Y_ENABLED
@@ -123,6 +125,7 @@ typedef struct LinuxShell {
     struct wl_compositor *wl_comp;
     uint32_t              wl_comp_ver;
     int32_t               wl_buffer_scale;
+    bool                  wl_scale_pending; // a new buffer scale waits for a buffer that fits it
     struct xdg_wm_base   *xdg_base;
     struct zxdg_decoration_manager_v1 *deco_mgr;
     struct zxdg_toplevel_decoration_v1 *deco;
@@ -130,12 +133,20 @@ typedef struct LinuxShell {
     uint32_t              wl_seat_ver;
     struct wl_keyboard   *wl_kbd;
     struct wl_pointer    *wl_ptr;
+    struct wp_cursor_shape_manager_v1 *cur_mgr;
+    struct wp_cursor_shape_device_v1 *cur_dev;
+    uint32_t              cur_kind;
+    uint32_t              ptr_serial;
+    bool                  ptr_inside;
+    bool                  ptr_down;
     struct wl_output     *wl_out[MAX_OUTPUTS];
     int32_t               out_x[MAX_OUTPUTS];
     int32_t               out_y[MAX_OUTPUTS];
     int32_t               out_w_px[MAX_OUTPUTS];
     int32_t               out_h_px[MAX_OUTPUTS];
     int32_t               out_scale[MAX_OUTPUTS];
+    uint32_t              out_name[MAX_OUTPUTS];
+    bool                  out_shows[MAX_OUTPUTS]; // the window is on this output
     uint32_t              out_n;
     uint32_t              active_out;
     bool                  has_active_out;
@@ -166,6 +177,8 @@ typedef struct LinuxShell {
     struct xkb_context   *xkb_ctx;
     struct xkb_keymap    *xkb_map;
     struct xkb_state     *xkb_st;
+    struct xkb_compose_state *compose; // NULL without a Compose table: keys then type as they are
+    bool                  compose_held; // the last key went into a sequence, so its repeats type nothing
     int32_t               rep_rate;
     int32_t               rep_delay_ms;
     bool                  rep_active;
@@ -173,9 +186,11 @@ typedef struct LinuxShell {
     uint64_t              rep_next_ns;
 
     // X11
+    xcb_colormap_t    x11_argb_colormap;
     xcb_connection_t *xcb;
     xcb_window_t      xwin;
     xcb_window_t      xroot;
+    bool              x11_positioned;
     uint16_t          xscr_w, xscr_h;
     xcb_atom_t        wm_protocols, wm_delete, net_state, net_full, net_above, net_workarea;
     uint32_t          x11_last_rel_time;
@@ -227,6 +242,16 @@ typedef struct LinuxShell {
     UiImeCommitQueue ime_commits;
 #endif
 
+    bool      theme_light;
+
+    // Reusable per-shell scratch buffers for lowering IconRun entries into TextRuns.
+    TextRun  *icon_runs;
+    size_t    icon_runs_cap;
+    uint8_t  *icon_text;
+    size_t    icon_text_cap;
+    ClipRect *icon_clips;
+    size_t    icon_clips_cap;
+
     // Headless telemetry: frames by kind, and GPU submit samples (microseconds).
     uint32_t  paint_n, relayout_n, rebuild_n;
     uint64_t  gpu_us[BENCH_MAX];
@@ -250,7 +275,7 @@ UI_LINUX_INTERNAL void     ui_linux_request_repaint(LinuxShell *s);
 UI_LINUX_INTERNAL void     drain_wake(LinuxShell *s);
 UI_LINUX_INTERNAL void     set_focus(LinuxShell *s, bool on);
 UI_LINUX_INTERNAL int32_t  clamp_fp16(double v);
-UI_LINUX_INTERNAL void     push_point(LinuxShell *s, uint32_t kind, double x_pt, double y_pt);
+UI_LINUX_INTERNAL void     push_point(LinuxShell *s, uint32_t kind, uint32_t mods, double x_pt, double y_pt);
 UI_LINUX_INTERNAL float    ui_scale_of(const LinuxShell *s);
 UI_LINUX_INTERNAL float    effective_scale(const LinuxShell *s);
 UI_LINUX_INTERNAL void     ui_linux_wayland_gpu_dims(LinuxShell *s, float es, uint32_t *gw_out, uint32_t *gh_out, float *es_out);
@@ -258,6 +283,7 @@ UI_LINUX_INTERNAL void     resize_gpu_for_shell(LinuxShell *s);
 UI_LINUX_INTERNAL void     set_size(LinuxShell *s, uint32_t w, uint32_t h);
 UI_LINUX_INTERNAL void     shell_die(LinuxShell *s);
 UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st);
+UI_LINUX_INTERNAL void     compose_reset(LinuxShell *s);
 UI_LINUX_INTERNAL void     key_down(LinuxShell *s, uint32_t key);
 UI_LINUX_INTERNAL void     key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat);
 UI_LINUX_INTERNAL void     key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat);
@@ -277,6 +303,7 @@ UI_LINUX_INTERNAL bool     wayland_frame_ready(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_set_title(LinuxShell *s);
+UI_LINUX_INTERNAL uint64_t wayland_set_cursor(LinuxShell *s, uint32_t kind);
 UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMetrics *out);
 #if UI_LINUX_HAS_TEXT_INPUT
 UI_LINUX_INTERNAL uint64_t wayland_sync_ime_cursor(LinuxShell *s, UiImeCursor next);
@@ -284,6 +311,8 @@ UI_LINUX_INTERNAL uint64_t wayland_sync_ime_cursor(LinuxShell *s, UiImeCursor ne
 
 // X11/XCB backend (x11_linux.c).
 UI_LINUX_INTERNAL void     configure_x11_window_size(LinuxShell *s);
+UI_LINUX_INTERNAL bool     x11_panel_origin(LinuxShell *s, float *xy);
+UI_LINUX_INTERNAL bool     x11_set_panel_origin(LinuxShell *s, float x, float y);
 UI_LINUX_INTERNAL void     sync_x11_min_size(LinuxShell *s);
 UI_LINUX_INTERNAL bool     open_x11(LinuxShell *s);
 UI_LINUX_INTERNAL void     teardown_x11(LinuxShell *s);
