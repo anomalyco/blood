@@ -21,19 +21,37 @@ priv fn stat_worker_component(file: str, follow_symlinks: bool) -> std.sys.Stat 
     st
 }
 
+priv fn hash_worker_component(mut key: std.hash.Blake3, label: str, st: std.sys.Stat) {
+    hash_input(mut key, label)
+    hash_input(mut key, st.inode)
+    hash_input(mut key, st.len)
+    hash_input(mut key, "${st.modified}")
+}
+
+/// Stat `DEV_DYLIB` beneath verified private `0700` directory `root` via `open_private_dir`
+/// and `open_regular_at` so the descriptor is checked without following symlinks.
+priv fn stat_worker_dylib(
+    root: str,
+) -> std.sys.Stat needs { std.os.Libc, std.sys.Fs } fails { blood.dev.BackendFault } {
+    let dir = open_private_dir(root)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let fd = open_regular_at(dir, DEV_DYLIB)?
+    defer std.os.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? fail io_fault("stat worker component")
+    if !(st.kind is std.sys.FileKind.File) {
+        fail io_fault("worker component is not a regular file")
+    }
+    st
+}
+
 priv fn worker_path_for(exe: str, root: str, quiet: bool, one_shot: bool) -> str needs { std.os.Libc, std.sys.Fs } fails { blood.dev.BackendFault } {
     // Replacing either executable or provider retires its worker even when
     // the path was reused. Edits confined to the arm64 image reuse the PID.
     let key = std.hash.Blake3.derive_key("blood.dev.arm64.worker.v3")
     hash_input(mut key, quiet)
     if one_shot { hash_input(mut key, "one-shot") }
-    for (file, follow) in [(exe.clone(), true), ("$root/$DEV_DYLIB", false)] {
-        let st = stat_worker_component(file, follow)?
-        hash_input(mut key, file)
-        hash_input(mut key, st.inode)
-        hash_input(mut key, st.len)
-        hash_input(mut key, "${st.modified}")
-    }
+    hash_worker_component(mut key, exe, stat_worker_component(exe, true)?)
+    hash_worker_component(mut key, "$root/$DEV_DYLIB", stat_worker_dylib(root)?)
     let dir = worker_dir()?
     let name = std.enc.hex_32(key.finish())
     "$dir/$name"
@@ -461,7 +479,7 @@ priv enum ReserveResult {
 /// `Declined` means no commit byte left the client and no test body ran, so a
 /// caller may fall back to the standalone signed executable when JIT mode is
 /// not required. `Failed` means the commit byte may have been delivered (or
-/// the normalized image rpath was empty/root, or acquiring `.jobs.lock` failed); never retry.
+/// the normalized image rpath was invalid, or acquiring `.jobs.lock` failed); never retry.
 pub enum RunWorkerResult {
     Ran(blood.dev.WorkerOutputs),
     Declined(str),
@@ -565,16 +583,26 @@ priv fn batch_reply_limit_ms(cases: Vec<blood.dev.WorkerCase>) -> i32 {
 /// Briefly re-acquire `lock_path` after a post-commit failure to unlink `path` only if it still
 /// matches `expected_ino` (so a stalled worker cannot remove a successor spawned after `.jobs.lock`
 /// was released).
+/// Open and exclusively lock `lock_path` beneath its verified private `0700` parent directory
+/// via `open_runtime_lock_bounded` (pass `0u64` for one non-blocking attempt).
+priv fn open_jobs_lock(
+    lock_path: str,
+    timeout_ms: u64,
+) -> std.os.Fd needs { std.os.Libc, std.sys.Fs } fails { blood.dev.BackendFault } {
+    if !is_clean_abs_posix(lock_path) { fail io_fault("invalid worker lock path") }
+    let parent = std.path.parent_in(.Posix, lock_path) ?? ""
+    let leaf = std.path.file_name_in(.Posix, lock_path) ?? ""
+    if parent.is_empty() || leaf.is_empty() { fail io_fault("invalid worker lock path") }
+    let parent_dir = open_private_dir(parent)?
+    defer std.os.DirFd.close_quiet(move parent_dir)
+    open_runtime_lock_bounded(parent_dir, leaf, timeout_ms)?
+}
+
 priv fn retire_endpoint_under_lock(lock_path: str, path: str, expected_ino: u64) needs { std.os.Libc, std.sys.Fs } {
     if !(std.os.target() is .Linux | .MacOs) { return }
-    let lock = std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow) ?? return
-    // Non-blocking: if another submitter already holds `.jobs.lock`, it is
-    // actively probing or replacing the endpoint, so skip rather than stalling
-    // reporting of an already-failed or expired post-commit reply.
-    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_err() {
-        std.sys.Fs.close(move lock) ?? ()
-        return
-    }
+    // Non-blocking (`0u64`): if another submitter already holds `.jobs.lock`, it is actively
+    // probing or replacing the endpoint, so skip rather than stalling error reporting.
+    let lock = open_jobs_lock(lock_path, 0u64) ?? return
     let _ = blood.dev.unlink_if_inode(path, expected_ino)
     release_jobs_lock(move lock)
 }
@@ -598,10 +626,12 @@ priv fn await_committed_reply(
     blood.dev.worker_results(reply)
 }
 
-/// Trim a worker rpath's trailing slashes and reject the empty and root-only paths.
+/// Trim trailing slashes from a worker rpath and require a clean non-root absolute POSIX path
+/// shorter than `MAX_WORKER_RPATH_BYTES` with no NUL, empty, `.`, or `..` segments.
 priv fn normalize_worker_rpath(raw: str) -> Option<str> {
+    if raw.len() >= MAX_WORKER_RPATH_BYTES { return .None }
     let clean = blood.dev.strip_trailing_slashes(raw)
-    if clean == "" || clean == "/" { .None } else { .Some(clean) }
+    if is_clean_abs_posix(clean) { .Some(clean) } else { .None }
 }
 
 /// Submit a test batch to the resident Darwin ARM64 worker, preserving the
@@ -634,19 +664,14 @@ pub fn run_worker_checked(image: JitImage, cmds: Vec<std.sys.Command>, width: u6
             .Err(e) => return .Declined(blood.dev.fault_text(e))
         }
         let lock_path = "$rpath.jobs.lock"
-        let lock = match (try std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow)) {
-            .Ok(fd) => fd
-            .Err(std.sys.IoError { kind, .. }) => return .Declined("open worker lock: $kind")
-        }
-        match blood.dev.lock_exclusive_bounded(lock, JOBS_LOCK_WAIT_MS) {
-            .Acquired => ()
-            .TimedOut => {
-                std.sys.Fs.close(move lock) ?? ()
-                return .Declined("worker lock busy")
-            }
-            .Failed(kind) => {
-                std.sys.Fs.close(move lock) ?? ()
-                return .Failed(io_fault("worker lock: $kind"))
+        let lock = match (try open_jobs_lock(lock_path, JOBS_LOCK_WAIT_MS)) {
+            .Ok(fd) => move fd
+            .Err(err) => match err {
+                .Io(msg) if msg == "lock provider cache: timed out" => {
+                    return .Declined("worker lock busy")
+                }
+                .Io(msg) if msg == "lock provider cache" => return .Failed(.Io(msg))
+                other => return .Declined(blood.dev.fault_text(other))
             }
         }
         let reserved = match reserve_worker(exe, path, batch, quiet, idle_ms) {
