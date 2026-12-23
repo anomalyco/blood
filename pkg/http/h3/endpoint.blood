@@ -8,6 +8,27 @@ namespace http.h3
 priv const CL_RESERVE_THRESHOLD: u64 = 65_536u64
 priv const CL_RESERVE_MAX: u64 = 16_777_216u64
 
+/// Maximum combined number of tracked client streams (`active_streams`, `completed`,
+/// `oversized_streams`, and `reset_streams`) allowed before `send_*` rejects new requests
+/// until earlier streams are drained via `recv_response`, `cancel_stream`, or `next_event`.
+priv const CLIENT_MAX_TRACKED_STREAMS: u64 = 4_096u64
+
+/// Returns whether `active + completed + oversized + reset >= limit` without overflowing `u64`.
+priv fn client_tracked_streams_at_limit(
+    active: u64,
+    completed: u64,
+    oversized: u64,
+    reset: u64,
+    limit: u64,
+) -> bool {
+    if active >= limit { return true }
+    let rem1 = limit - active
+    if completed >= rem1 { return true }
+    let rem2 = rem1 - completed
+    if oversized >= rem2 { return true }
+    reset >= rem2 - oversized
+}
+
 priv fn u64_vec_contains(v: Vec<u64>, x: u64) -> bool {
     for item in v {
         if item == x { return true }
@@ -30,11 +51,11 @@ pub linear struct Client {
     priv qcli: quic.Client,
     priv state: State,
     priv rx_buf: std.bytes.Bytes,
-    priv partials: Map<u64, PartialResponse>,
-    priv completed: Map<u64, Response>,
-    priv reset_streams: Map<u64, u64>,
-    priv oversized_streams: Map<u64, u8>,
-    priv active_streams: Map<u64, u8>,
+    priv partials: std.SecureMap<u64, PartialResponse>,
+    priv completed: std.SecureMap<u64, Response>,
+    priv reset_streams: std.SecureMap<u64, u64>,
+    priv oversized_streams: std.SecureMap<u64, u8>,
+    priv active_streams: std.SecureMap<u64, u8>,
     priv conn_closed: Option<(bool, u64, str)>,
 }
 
@@ -43,7 +64,8 @@ pub fn Client.connect(
     remote: std.sys.SocketAddr,
     quic_config: quic.ClientConfig,
     h3_config: Config,
-) -> Client needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+) -> Client needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { Error } {
+    let hash_key = h3_random_sip_key()?
     let qcli = quic.Client.connect(remote, quic_config) catch { e => fail map_quic_err(e) }
 
     let alpn = qcli.negotiated_alpn()
@@ -54,13 +76,13 @@ pub fn Client.connect(
 
     let cli = Client {
         qcli: move qcli,
-        state: State.new(.Client, h3_config),
+        state: State.with_key(hash_key, .Client, h3_config),
         rx_buf: std.bytes.Bytes.with_capacity(RX_CHUNK_BYTES),
-        partials: Map.new(),
-        completed: Map.new(),
-        reset_streams: Map.new(),
-        oversized_streams: Map.new(),
-        active_streams: Map.new(),
+        partials: std.SecureMap.with_key<u64, PartialResponse>(hash_key),
+        completed: std.SecureMap.with_key<u64, Response>(hash_key),
+        reset_streams: std.SecureMap.with_key<u64, u64>(hash_key),
+        oversized_streams: std.SecureMap.with_key<u64, u8>(hash_key),
+        active_streams: std.SecureMap.with_key<u64, u8>(hash_key),
         conn_closed: .None,
     }
     errdefer cli.destroy()
@@ -121,6 +143,18 @@ priv fn Client.ensure_open_draining(mut c: Client) needs { quic.Native, std.sys.
         let _ = c.apply_actions()
     }
     c.ensure_open()?
+}
+
+priv fn Client.ensure_stream_capacity(c: Client) fails { Error } {
+    if client_tracked_streams_at_limit(
+        c.active_streams.len(),
+        c.completed.len(),
+        c.oversized_streams.len(),
+        c.reset_streams.len(),
+        CLIENT_MAX_TRACKED_STREAMS,
+    ) {
+        fail Error.InvalidState { detail: "too many tracked HTTP/3 streams awaiting completion" }
+    }
 }
 
 priv fn drain_buf_to_qcli(
@@ -394,6 +428,7 @@ pub fn Client.send_headers(
 ) -> quic.StreamId needs { quic.Native, std.sys.Net, std.sys.Clock } fails { Error } {
     c.ensure_open_draining()?
     let _ = validate_request_headers(headers, peer_connect_protocol_enabled(c.state))?
+    c.ensure_stream_capacity()?
     let sid = c.qcli.open_bidi_stream() catch { e => fail map_quic_err(e) }
     match c.state.peer_goaway_id() {
         .Some(gid) => {
@@ -496,6 +531,7 @@ pub fn Client.send_request_bytes(
 ) -> quic.StreamId needs { quic.Native, std.sys.Net, std.sys.Clock } fails { Error } {
     c.ensure_open_draining()?
     validate_request_parts(target, headers)?
+    c.ensure_stream_capacity()?
     let sid = c.qcli.open_bidi_stream() catch { e => fail map_quic_err(e) }
     match c.state.peer_goaway_id() {
         .Some(gid) => {
@@ -565,6 +601,7 @@ pub fn Client.send_request(
     }
     validate_request_parts(target, req.headers)?
     validate_trailers(req.trailers)?
+    c.ensure_stream_capacity()?
     let sid = c.qcli.open_bidi_stream() catch { e => fail map_quic_err(e) }
     match c.state.peer_goaway_id() {
         .Some(gid) => {
@@ -662,8 +699,9 @@ priv fn Client.fold_response_events(mut c: Client) -> bool {
                     if data.len() > max_body || p.body.len() > max_body - data.len() {
                         c.state.recycle_buf(move data)
                         c.state.cancel_stream(stream_id, ERR_EXCESSIVE_LOAD)
-                        let _ = c.active_streams.remove(raw)
-                        c.oversized_streams.insert(raw, 1u8)
+                        if c.active_streams.remove(raw) is .Some(_) && c.oversized_streams.len() < CLIENT_MAX_TRACKED_STREAMS {
+                            c.oversized_streams.insert(raw, 1u8)
+                        }
                         canceled = true
                     } else {
                         let next_len = p.body.len() + data.len()
@@ -900,7 +938,7 @@ pub fn Client.destroy(move c: Client) needs { quic.Native, std.sys.Net, std.sys.
 pub linear struct Server {
     priv qsrv: quic.Server,
     priv config: Config,
-    priv conns: Map<u64, State>,
+    priv conns: std.SecureMap<u64, State>,
     priv pending_drain: Vec<u64> = [],
     priv rx_buf: std.bytes.Bytes,
     priv qevents: Vec<quic.ServerEvent>,
@@ -913,12 +951,13 @@ pub fn Server.bind(
     local: std.sys.SocketAddr,
     quic_config: quic.ServerConfig,
     h3_config: Config,
-) -> Server needs { quic.Native, std.sys.Net, std.sys.Poll } fails { Error } {
+) -> Server needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let conns_key = h3_random_sip_key()?
     let qsrv = quic.Server.bind(local, quic_config) catch { e => fail map_quic_err(e) }
     Server {
         qsrv: move qsrv,
         config: h3_config.clone(),
-        conns: Map.new(),
+        conns: std.SecureMap.with_key<u64, State>(conns_key),
         pending_drain: [],
         rx_buf: std.bytes.Bytes.with_capacity(RX_CHUNK_BYTES),
         qevents: Vec.with_capacity(32u64),
@@ -1165,12 +1204,12 @@ priv fn Server.open_missing_local_streams(
     }
 }
 
-priv fn Server.ensure_conn_state(mut s: Server, conn_id: u64) -> State needs { quic.Native } {
+priv fn Server.ensure_conn_state(mut s: Server, conn_id: u64) -> State needs { quic.Native, std.sys.Random } fails { Error } {
     if s.conns.remove(conn_id) is .Some(st) {
         s.open_missing_local_streams(conn_id, mut st)
         return st
     }
-    let st = State.new(.Server, s.config)
+    let st = State.new(.Server, s.config)?
     s.open_missing_local_streams(conn_id, mut st)
     st
 }
@@ -1190,7 +1229,7 @@ priv fn batch_has_stream_reset(batch: Vec<quic.ServerEvent>, cid: u64, sid: quic
 pub fn Server.drive_once(
     mut s: Server,
     timeout_ms: u64,
-) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { Error } {
     let had_closed: bool = s.flush_pending_conns(true)
     let wait_ms: u64 = if had_closed { 0u64 } else { timeout_ms }
     s.qsrv.drive_once(wait_ms) catch { e => fail map_quic_err(e) }
@@ -1222,7 +1261,14 @@ pub fn Server.drive_once(
                         }
                     }
                 }
-                let st = s.ensure_conn_state(conn_id)
+                let st = match (try s.ensure_conn_state(conn_id)) {
+                    .Ok(st) => st
+                    .Err(_) => {
+                        match (try s.qsrv.close_conn(conn_id, ERR_INTERNAL_ERROR, "failed to seed HTTP/3 connection state")) { _ => () }
+                        closed_conns.push(conn_id)
+                        continue
+                    }
+                }
                 let closed = s.drain_conn_state(conn_id, mut st, false)
                 if closed {
                     closed_conns.push(conn_id)
