@@ -8,17 +8,23 @@ namespace http.h3
 priv const CL_RESERVE_THRESHOLD: u64 = 65_536u64
 priv const CL_RESERVE_MAX: u64 = 16_777_216u64
 
-/// Maximum combined number of tracked client streams (`active_streams`, `completed`,
-/// `oversized_streams`, and `reset_streams`) allowed before `send_*` rejects new requests
-/// until earlier streams are drained via `recv_response`, `cancel_stream`, or `next_event`.
+/// Maximum combined number of tracked client streams across `active_streams`, `completed`,
+/// `oversized_streams`, `reset_streams`, and `pending_tx` (outstanding flow-controlled uploads)
+/// allowed before `send_*` rejects new requests until earlier streams are drained via
+/// `recv_response`, `cancel_stream`, or `next_event`. Early response completion does not free a
+/// slot while `pending_tx` still holds queued upload data for a stream (until drained, stopped,
+/// reset, or closed). A stream present in both a response map and `pending_tx` counts once, so
+/// live distinct streams plus queued upload-only streams stay bounded by `4_096`.
 priv const CLIENT_MAX_TRACKED_STREAMS: u64 = 4_096u64
 
-/// Returns whether `active + completed + oversized + reset >= limit` without overflowing `u64`.
+/// Returns whether `active + completed + oversized + reset + pending_tx >= limit` without
+/// overflowing `u64`.
 priv fn client_tracked_streams_at_limit(
     active: u64,
     completed: u64,
     oversized: u64,
     reset: u64,
+    pending_tx: u64,
     limit: u64,
 ) -> bool {
     if active >= limit { return true }
@@ -26,7 +32,47 @@ priv fn client_tracked_streams_at_limit(
     if completed >= rem1 { return true }
     let rem2 = rem1 - completed
     if oversized >= rem2 { return true }
-    reset >= rem2 - oversized
+    let rem3 = rem2 - oversized
+    if reset >= rem3 { return true }
+    pending_tx >= rem3 - reset
+}
+
+/// Returns whether the combined distinct tracked client stream set across `active_streams`,
+/// `completed`, `oversized_streams`, `reset_streams`, and `pending_tx` has reached `limit`.
+///
+/// Uses an O(1) fast path before scanning `pending_tx`, then counts only `pending_tx` entries not
+/// already present in the four response maps so a stream with both a response entry and queued
+/// upload data counts once.
+priv fn client_stream_capacity_full(
+    active_streams: std.SecureMap<u64, u8>,
+    completed: std.SecureMap<u64, Response>,
+    oversized_streams: std.SecureMap<u64, u8>,
+    reset_streams: std.SecureMap<u64, u64>,
+    pending_tx: std.SecureMap<u64, PendingTx>,
+    limit: u64,
+) -> bool {
+    let active = active_streams.len()
+    let done = completed.len()
+    let oversized = oversized_streams.len()
+    let reset = reset_streams.len()
+    if client_tracked_streams_at_limit(active, done, oversized, reset, 0u64, limit) {
+        return true
+    }
+    let pending = pending_tx.len()
+    if !client_tracked_streams_at_limit(active, done, oversized, reset, pending, limit) {
+        return false
+    }
+    let extra_pending: u64 = 0u64
+    for raw in pending_tx.keys_view() {
+        if !active_streams.contains(raw)
+            && !completed.contains(raw)
+            && !oversized_streams.contains(raw)
+            && !reset_streams.contains(raw)
+        {
+            extra_pending += 1u64
+        }
+    }
+    client_tracked_streams_at_limit(active, done, oversized, reset, extra_pending, limit)
 }
 
 priv fn u64_vec_contains(v: Vec<u64>, x: u64) -> bool {
@@ -146,11 +192,12 @@ priv fn Client.ensure_open_draining(mut c: Client) needs { quic.Native, std.sys.
 }
 
 priv fn Client.ensure_stream_capacity(c: Client) fails { Error } {
-    if client_tracked_streams_at_limit(
-        c.active_streams.len(),
-        c.completed.len(),
-        c.oversized_streams.len(),
-        c.reset_streams.len(),
+    if client_stream_capacity_full(
+        c.active_streams,
+        c.completed,
+        c.oversized_streams,
+        c.reset_streams,
+        c.state.pending_tx,
         CLIENT_MAX_TRACKED_STREAMS,
     ) {
         fail Error.InvalidState { detail: "too many tracked HTTP/3 streams awaiting completion" }
@@ -887,7 +934,20 @@ pub fn Client.recv_response(
     }
 }
 
-/// Sends `req` and waits up to `timeout_ms` for the full `Response`.
+/// Returns whether `Client.request` should cancel `sid` after `recv_response` fails with `e`.
+///
+/// Skips streams already removed and cancelled by the state machine (`StreamReset`, `Closed`, and
+/// `ProtocolError` with `ERR_EXCESSIVE_LOAD`) so no duplicate `RESET_STREAM` is emitted.
+priv fn client_request_should_cancel(e: Error) -> bool {
+    match e {
+        .Closed { .. } | .StreamReset { .. } => false,
+        .ProtocolError { code, .. } => code != ERR_EXCESSIVE_LOAD,
+        _ => true,
+    }
+}
+
+/// Sends `req` and waits up to `timeout_ms` for the full `Response`, cancelling the stream on
+/// timeout or recoverable error so it does not stay tracked.
 pub fn Client.request(
     mut c: Client,
     req: Request,
@@ -895,7 +955,7 @@ pub fn Client.request(
 ) -> Response needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
     let sid = c.send_request(req)?
     let resp = c.recv_response(sid, timeout_ms) catch { e => {
-        if e is .Timeout {
+        if client_request_should_cancel(e) {
             c.cancel_stream(sid, ERR_REQUEST_CANCELLED)
         }
         fail e
