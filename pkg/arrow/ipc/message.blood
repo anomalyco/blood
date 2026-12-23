@@ -9,14 +9,18 @@ priv const FB_MSG_RECORD_BATCH: u8 = 3u8
 
 /// Default safety limit for a single IPC message metadata header (64 MiB).
 pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 67_108_864u64
-/// Default safety limit for a single decompressed IPC buffer (256 MiB).
-/// For dictionary batches, this also caps total retained dictionary bytes, cumulative
-/// delta-concatenation work, and cumulative materialized wire/decompressed buffer bytes
-/// during decode. Each batch's decode budget is drawn from the remaining dictionary/delta-work
-/// headroom after accounting for other retained dictionaries (and, for delta batches, the
-/// existing dictionary's minimum retained bytes minus merge slack), so explicit all-valid
-/// bitmaps, trailing `Buffer.length` padding, null-slot payload bytes, cloned nested field
-/// metadata, timestamp timezones, and referenced inner dictionary copies count against that
+/// Default safety limit (256 MiB) for materialized IPC data under `IpcReadOptions`.
+/// Caps cumulative materialized wire/decompressed buffer bytes and cloned referenced dictionary
+/// copies per `RecordBatch` in `decode_record_batch_ipc`, `StreamReader.next_batch`, and
+/// `FileReader.read_batch`, and across all `RecordBatch`es returned together by `read_stream`,
+/// `read_stream_with`, `read_file`, and `read_file_with`. Separately, for dictionary batches this
+/// caps total retained dictionary bytes, cumulative delta-concatenation work, and cumulative
+/// materialized wire/decompressed buffer bytes during decode. Each dictionary batch's decode
+/// budget is drawn from the remaining
+/// dictionary/delta-work headroom after accounting for other retained dictionaries (and, for delta
+/// batches, the existing dictionary's minimum retained bytes minus merge slack), so explicit
+/// all-valid bitmaps, trailing `Buffer.length` padding, null-slot payload bytes, cloned nested
+/// field metadata, timestamp timezones, and referenced inner dictionary copies count against that
 /// remaining headroom.
 pub const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 268_435_456u64
 
@@ -44,13 +48,17 @@ pub struct IpcWriteOptions {
 @derive(Copy, Eq, Show)
 pub struct IpcReadOptions {
     pub max_message_bytes: u64 = DEFAULT_MAX_MESSAGE_BYTES
-    /// Maximum decompressed buffer bytes; for dictionary batches also caps total retained
-    /// dictionary bytes, cumulative delta-concatenation work, and cumulative materialized
-    /// wire/decompressed buffer bytes during decode. Each batch's decode budget is drawn from
-    /// the remaining dictionary/delta-work headroom after accounting for other retained
-    /// dictionaries (and, for delta batches, the existing dictionary's minimum retained bytes
-    /// minus merge slack), so explicit all-valid bitmaps, trailing `Buffer.length` padding,
-    /// null-slot payload bytes, cloned nested field metadata, timestamp timezones, and
+    /// Maximum materialized wire/decompressed buffer bytes and cloned referenced dictionary copies
+    /// per `RecordBatch` (`decode_record_batch_ipc`, `StreamReader.next_batch`,
+    /// `FileReader.read_batch`), or cumulatively across all `RecordBatch`es returned together by
+    /// `read_stream`, `read_stream_with`, `read_file`, and `read_file_with`. Separately, for
+    /// dictionary batches this also caps total retained dictionary bytes, cumulative
+    /// delta-concatenation work, and cumulative materialized wire/decompressed buffer bytes
+    /// during decode; each dictionary batch's decode
+    /// budget is drawn from the remaining dictionary/delta-work headroom after accounting for
+    /// other retained dictionaries (and, for delta batches, the existing dictionary's minimum
+    /// retained bytes minus merge slack), so explicit all-valid bitmaps, trailing `Buffer.length`
+    /// padding, null-slot payload bytes, cloned nested field metadata, timestamp timezones, and
     /// referenced inner dictionary copies count against that remaining headroom.
     pub max_decompressed_bytes: u64 = DEFAULT_MAX_DECOMPRESSED_BYTES
 }
@@ -682,6 +690,59 @@ priv fn read_ipc_buffer_desc(
     let len: u64 = len_i.to_u64()
     if off > body_len || len > body_len - off { fail Error.InvalidBuffer }
     (off, len)
+}
+
+/// Reject overlapping non-empty half-open `[start, end)` spans with `overlap_err`.
+/// Callers must pass spans with `start < end` (omit `start == end` when zero-length aliasing is
+/// permitted).
+priv fn validate_non_overlapping_spans(overlap_err: Error, mut spans: Vec<(u64, u64)>) fails { Error } {
+    if spans.len() <= 1u64 { return }
+    let sorted: bool = for i in 1u64..spans.len() {
+        if spans[i].0 < spans[i - 1u64].0 { break false }
+    } else {
+        true
+    }
+    if !sorted {
+        spans.sort_by { a, b =>
+            if a.0 < b.0 { .Less }
+            else if a.0 > b.0 { .Greater }
+            else if a.1 < b.1 { .Less }
+            else if a.1 > b.1 { .Greater }
+            else { .Equal }
+        }
+    }
+    for i in 1u64..spans.len() {
+        if spans[i].0 < spans[i - 1u64].1 { fail overlap_err }
+    }
+}
+
+/// Validate that every `Buffer` descriptor in `buf_bytes` lies within `body_len` and that no two
+/// non-empty (`len > 0`) descriptors overlap. Zero-length descriptors may share offsets.
+/// Takes a zero-allocation single pass when non-empty descriptors are already in ascending order.
+priv fn validate_non_overlapping_buffers(buf_bytes: [u8], buf_count: u64, body_len: u64) fails { Error }
+    requires buf_count <= buf_bytes.len() / 16u64
+{
+    let prev_end: u64 = 0u64
+    let idx: u64 = 0u64
+    let in_order: bool = for _ in 0u64..buf_count {
+        let (off, len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut idx, body_len)?
+        if len > 0u64 {
+            if off < prev_end { break false }
+            prev_end = off + len
+        }
+    } else {
+        true
+    }
+    if in_order { return }
+    let spans: Vec<(u64, u64)> = Vec.with_capacity(buf_count)
+    let scan_idx: u64 = 0u64
+    for _ in 0u64..buf_count {
+        let (off, len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut scan_idx, body_len)?
+        if len > 0u64 {
+            spans.push((off, off + len))
+        }
+    }
+    validate_non_overlapping_spans(.InvalidBuffer, mut spans)?
 }
 
 priv const MAX_DECOMPRESS_PREALLOC: u64 = 65_536u64
@@ -1385,7 +1446,9 @@ priv fn decode_array_ipc(
     }
 }
 
-/// Decode a `RecordBatch` table + body into an owned `RecordBatch`.
+/// Decode a `RecordBatch` table + body into an owned `RecordBatch`, enforcing a per-batch
+/// cumulative `options.max_decompressed_bytes` budget across materialized buffers and cloned
+/// referenced dictionary values, and rejecting overlapping non-empty `Buffer` descriptors.
 pub fn decode_record_batch_ipc(
     schema: Schema,
     rb_tbl: FbTable,
@@ -1394,7 +1457,7 @@ pub fn decode_record_batch_ipc(
     mut scratch: IpcDecompressScratch,
     dicts: [DictEntry]
 ) -> RecordBatch fails { Error } {
-    let no_budget: Option<u64> = .None
+    let batch_budget: Option<u64> = .Some(options.max_decompressed_bytes)
     decode_record_batch_ipc_with_budget(
         schema,
         rb_tbl,
@@ -1402,7 +1465,7 @@ pub fn decode_record_batch_ipc(
         options,
         mut scratch,
         dicts,
-        mut no_budget,
+        mut batch_budget,
     )?
 }
 
@@ -1421,6 +1484,7 @@ priv fn decode_record_batch_ipc_with_budget(
     let comp: IpcCompression = decode_body_compression(rb_tbl)?
     let .Some((node_bytes, node_count)) = rb_tbl.get_struct_vec(6u64, 16u64)? else { fail Error.InvalidBatch }
     let .Some((buf_bytes, buf_count)) = rb_tbl.get_struct_vec(8u64, 16u64)? else { fail Error.InvalidBatch }
+    validate_non_overlapping_buffers(buf_bytes, buf_count, body.len())?
 
     let node_idx: u64 = 0u64
     let buf_idx: u64 = 0u64
@@ -2130,6 +2194,8 @@ priv fn concat_two_arrays(a: Array, b: Array, max_bytes: u64) -> Array fails { E
 // Zero-Copy BatchLayout Decoding (Uncompressed Flat Batches)
 // ---------------------------------------------------------------------------
 
+/// Decode an uncompressed flat `RecordBatch` into a zero-copy `BatchLayout` referencing
+/// `ipc_bytes`, rejecting overlapping non-empty `Buffer` descriptors.
 pub fn decode_batch_layout_ipc(
     schema: Schema,
     rb_tbl: FbTable,
@@ -2151,6 +2217,7 @@ pub fn decode_batch_layout_ipc(
     }
     let .Some((node_bytes, node_count)) = rb_tbl.get_struct_vec(6u64, 16u64)? else { fail Error.InvalidBatch }
     let .Some((buf_bytes, buf_count)) = rb_tbl.get_struct_vec(8u64, 16u64)? else { fail Error.InvalidBatch }
+    validate_non_overlapping_buffers(buf_bytes, buf_count, body_len)?
 
     let node_idx: u64 = 0u64
     let buf_idx: u64 = 0u64
