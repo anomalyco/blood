@@ -5,21 +5,28 @@
 /// borrow it directly across `scope { fork { ... } }`, duplicate a handle with
 /// [[SingleFlight.share]], and consume every handle with [[SingleFlight.release]].
 ///
-/// Internally, an unseeded `std.Map<K, u32>` indexes a generational slot arena
-/// (`Vec<Option<FlightSlot<V, E>>>` + `free_slots: Vec<u32>`) because `std.Map` requires
-/// discardable values and `Shared<CallState<V, E>>` is `linear`. Each slot carries a monotonic
-/// `gen: u64`, and leader removal verifies **both** `slot.gen == lead.gen` and the live
+/// Internally, an unseeded `std.Map<u64, u32>` maps each key's hash (`std.Hash.hash`) to the head
+/// of an intrusive bucket chain (`FLIGHT_NO_SLOT`-terminated) inside a generational slot arena
+/// (`Vec<Option<FlightSlot<K, V, E>>>` + `free_slots: Vec<u32>`). Storing `K` directly inside the
+/// slot arena accepts ownership of each leader's key without requiring `K: Clone` or duplicating
+/// the key for the hash index, while accommodating
+/// `linear` `Shared<CallState<V, E>>` payloads (which `std.Map` cannot hold directly). Each slot
+/// carries a monotonic `gen: u64`, and leader removal verifies `slot.gen == lead.gen`, the live
 /// allocation identity (`std.rt.shared_raw_ptr`) of the leader's still-retained
-/// `Shared<CallState<V, E>>`, eliminating ABA even across `u64` generation wrap. Calling
-/// [[SingleFlight.forget]] lets a newer leader run without being evicted or overwritten when the
-/// older leader finishes.
+/// `Shared<CallState<V, E>>`, and `slot.key_hash == lead.key_hash`, eliminating ABA even across
+/// `u64` generation wrap. Calling [[SingleFlight.forget]] lets a newer leader run without being
+/// evicted or overwritten when the older leader finishes.
+///
+/// Both successful (`V`) and error (`E`) outcomes are stored in `CallState` as `Shared<V>` and
+/// `Shared<E>` so [[SingleFlight.run_shared]] requires no `Clone` bounds on `K`, `V`, or `E`.
 ///
 /// The internal table mutex is never held while executing `work`, waiting on [[WaitFlag]],
-/// cloning values or errors, or dropping `CallState` / `Shared<V>` handles.
+/// cloning values or errors, or dropping `K`, `CallState`, `Shared<V>`, or `Shared<E>` handles.
 ///
 /// Caveats and contracts:
-/// - **Non-reentrant per key:** calling `run` or `run_shared` for a key from inside `work` for
-///   that same key deadlocks (call [[SingleFlight.forget]] first if an entry must be replaced).
+/// - **Non-reentrant per key:** calling `run_cloned` or `run_shared` for a key from inside `work`
+///   for that same key deadlocks (call [[SingleFlight.forget]] first if an entry must be
+///   replaced).
 /// - **Key hashing and equality:** inherits `std.Map`'s unseeded hashing (not HashDoS-resistant
 ///   for adversarial attacker-controlled keys). `K`'s `Eq` and `Hash` implementations execute
 ///   while holding the table mutex; they must be deterministic, consistent (equal keys produce
@@ -27,14 +34,19 @@
 ///   conflicts with callers holding those locks across `SingleFlight` calls.
 /// - **Traps are not recoverable flight failures:** zero-leak and waiter-wake guarantees apply to
 ///   structured exits (`Ok`, `Err`, cancellation, and abandonment via `defer`) only. Because
-///   runtime traps skip `defer`, a trap escaping `work` (or a key trait method) that is caught by
-///   an enclosing `@export` recovery boundary permanently leaks the leader's retained `Shared`
-///   handles (`FlightInner` and `CallState`), leaves the key tracked until forgotten, and
-///   permanently strands any waiters already attached to that flight (unless their own task
-///   scopes are cancelled). Calling [[SingleFlight.forget]] afterward detaches the key for future
-///   callers but cannot reclaim leaked leader handles or wake waiters on the detached call.
-///   Report failures via `Result.Err` rather than trapping.
+///   runtime traps skip `defer`, a trap escaping `work` that is caught by an enclosing `@export`
+///   recovery boundary permanently leaks the leader's retained `Shared` handles (`FlightInner` and
+///   `CallState`), leaves the key tracked until forgotten, and permanently strands any waiters
+///   already attached to that flight (unless their own task scopes are cancelled); calling
+///   [[SingleFlight.forget]] afterward detaches the key for future callers but cannot reclaim
+///   leaked leader handles or wake waiters on the detached call. A trap escaping `K`'s `Hash` or
+///   `Eq` happens while holding the table mutex (before or during bucket lookup), triggering
+///   mutex unwind-poisoning rather than a recoverable `forget`. Report failures via `Result.Err`
+///   rather than trapping.
 namespace std.sync;
+
+/// Sentinel terminating intrusive hash-bucket chains in [[FlightState]].
+priv const FLIGHT_NO_SLOT: u32 = std.u32.MAX;
 
 /// Shared synchronization and outcome state for one in-flight execution.
 ///
@@ -44,19 +56,23 @@ namespace std.sync;
 ///   signaling waiters to re-claim.
 priv struct CallState<V, E> {
     priv done: WaitFlag,
-    priv outcome: Mutex<Option<Result<Shared<V>, E>>>,
+    priv outcome: Mutex<Option<Result<Shared<V>, Shared<E>>>>,
 }
 
-/// One occupied entry in the slot arena, stamped with a monotonic generation.
-priv struct FlightSlot<V, E> {
+/// One occupied entry in the slot arena, linked into its `key_hash` bucket and stamped with a
+/// monotonic generation.
+priv struct FlightSlot<K, V, E> {
+    priv key: K,
+    priv key_hash: u64,
+    priv next: u32,
     priv gen: u64,
     priv call: Shared<CallState<V, E>>,
 }
 
 /// Mutable table protected by [[FlightInner]]'s mutex.
 priv struct FlightState<K, V, E> {
-    priv index: Map<K, u32>,
-    priv slots: Vec<Option<FlightSlot<V, E>>>,
+    priv index: Map<u64, u32>,
+    priv slots: Vec<Option<FlightSlot<K, V, E>>>,
     priv free_slots: Vec<u32>,
     priv next_gen: u64,
 }
@@ -69,15 +85,15 @@ priv struct FlightInner<K, V, E> {
 /// Linear token returned to the caller elected to execute `work` for a key.
 priv struct FlightLead<K, V, E> {
     priv inner: Shared<FlightInner<K, V, E>>,
-    priv key: K,
     priv slot_idx: u32,
+    priv key_hash: u64,
     priv gen: u64,
     priv call: Shared<CallState<V, E>>,
 }
 
 /// Result returned from inside [[FlightInner]]'s mutex when claiming a key.
 priv enum FlightClaimRaw<V, E> {
-    Lead { slot_idx: u32, gen: u64, call: Shared<CallState<V, E>> },
+    Lead { slot_idx: u32, key_hash: u64, gen: u64, call: Shared<CallState<V, E>> },
     Wait(Shared<CallState<V, E>>),
     Cancelled,
 }
@@ -112,82 +128,184 @@ priv fn flight_next_gen(mut counter: u64) -> u64 {
     counter
 }
 
-/// Releases any `Shared<V>` stored inside an optional call outcome.
-priv fn flight_drop_outcome<V: std.Portable + std.Shareable, E: std.Portable>(
-    move outcome: Option<Result<Shared<V>, E>>,
+/// Releases any `Shared<V>` or `Shared<E>` stored inside an optional call outcome.
+priv fn flight_drop_outcome<V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
+    move outcome: Option<Result<Shared<V>, Shared<E>>>,
 ) {
     match move outcome {
         .Some(res) => match move res {
             .Ok(val) => Shared.release<V>(move val),
-            .Err(_) => (),
+            .Err(err) => Shared.release<E>(move err),
         },
         .None => (),
     }
 }
 
 /// Releases one reference to a [[CallState]], explicitly closing its [[Mutex]], [[WaitFlag]], and
-/// stored `Shared<V>` on the last reference.
-priv fn flight_release_call<V: std.Portable + std.Shareable, E: std.Portable>(
+/// stored `Shared<V>` or `Shared<E>` on the last reference.
+priv fn flight_release_call<V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
     move call: Shared<CallState<V, E>>,
 ) {
     Shared.release_with<CallState<V, E>>(move call) { move st =>
         let CallState { done, outcome } = move st
-        let res = Mutex.into_inner<Option<Result<Shared<V>, E>>>(move outcome)
+        let res = Mutex.into_inner<Option<Result<Shared<V>, Shared<E>>>>(move outcome)
         WaitFlag.close(move done)
         flight_drop_outcome<V, E>(move res)
     }
 }
 
 /// Releases one optional arena slot outside any mutex.
-priv fn flight_drop_slot<V: std.Portable + std.Shareable, E: std.Portable>(
-    move slot: Option<FlightSlot<V, E>>,
+priv fn flight_drop_slot<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
+    move slot: Option<FlightSlot<K, V, E>>,
 ) {
     match move slot {
         .Some(entry) => {
-            let FlightSlot { gen: _, call } = move entry
+            let FlightSlot { key: _, key_hash: _, next: _, gen: _, call } = move entry
             flight_release_call<V, E>(move call)
         },
         .None => (),
     }
 }
 
+/// Consumes an `Option<FlightSlot>` known to be `.None` (traps closed before touching any live
+/// slot or key, avoiding `is` probes that require copyable payloads on generic `K`).
+@inline
+priv fn flight_drop_empty_slot<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
+    move slot: Option<FlightSlot<K, V, E>>,
+) {
+    match move slot {
+        .None => (),
+        .Some(entry) => {
+            flight_check_invariant(false)
+            let FlightSlot { key: _, key_hash: _, next: _, gen: _, call } = move entry
+            flight_release_call<V, E>(move call)
+        },
+    }
+}
+
 /// Releases one reference to a [[FlightInner]], draining any remaining arena slots on the last
 /// reference.
-priv fn flight_release_inner<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+priv fn flight_release_inner<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
     move inner: Shared<FlightInner<K, V, E>>,
 ) {
     Shared.release_with<FlightInner<K, V, E>>(move inner) { move inn =>
         let FlightInner { state } = move inn
         let st = Mutex.into_inner<FlightState<K, V, E>>(move state)
         let FlightState { index: _, slots, free_slots: _, next_gen: _ } = move st
-        Vec.drain_with<Option<FlightSlot<V, E>>>(move slots) { move slot =>
-            flight_drop_slot<V, E>(move slot)
+        Vec.drain_with<Option<FlightSlot<K, V, E>>>(move slots) { move slot =>
+            flight_drop_slot<K, V, E>(move slot)
         }
     }
 }
 
 /// Swaps `replacement` into `place` and returns its previous value, supporting linear payloads.
 @inline
-priv fn flight_swap_slot<V, E>(mut place: Option<FlightSlot<V, E>>, move replacement: Option<FlightSlot<V, E>>) -> Option<FlightSlot<V, E>> {
-    let old: Option<FlightSlot<V, E>> = move place
+priv fn flight_swap_slot<K, V, E>(
+    mut place: Option<FlightSlot<K, V, E>>,
+    move replacement: Option<FlightSlot<K, V, E>>,
+) -> Option<FlightSlot<K, V, E>> {
+    let old: Option<FlightSlot<K, V, E>> = move place
+    place = move replacement
+    move old
+}
+
+/// Swaps `replacement` into an optional key slot and returns its previous value.
+@inline
+priv fn flight_swap_key<K>(mut place: Option<K>, move replacement: Option<K>) -> Option<K> {
+    let old: Option<K> = move place
     place = move replacement
     move old
 }
 
 /// Swaps `replacement` into an outcome slot and returns its previous value.
 @inline
-priv fn flight_swap_outcome<V, E>(mut place: Option<Result<Shared<V>, E>>, move replacement: Option<Result<Shared<V>, E>>) -> Option<Result<Shared<V>, E>> {
-    let old: Option<Result<Shared<V>, E>> = move place
+priv fn flight_swap_outcome<V, E>(
+    mut place: Option<Result<Shared<V>, Shared<E>>>,
+    move replacement: Option<Result<Shared<V>, Shared<E>>>,
+) -> Option<Result<Shared<V>, Shared<E>>> {
+    let old: Option<Result<Shared<V>, Shared<E>>> = move place
     place = move replacement
     move old
+}
+
+/// Updates the `next` link of an occupied arena slot in place.
+priv fn flight_bucket_set_next<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
+    mut st: FlightState<K, V, E>,
+    slot_idx: u32,
+    new_next: u32,
+) {
+    let idx: u64 = slot_idx.to_u64()
+    flight_check_invariant(slot_idx != FLIGHT_NO_SLOT && idx < st.slots.len())
+    match flight_swap_slot<K, V, E>(mut st.slots[idx], .None) {
+        .Some(slot) => {
+            let FlightSlot { key, key_hash, next: _, gen, call } = move slot
+            let updated = FlightSlot<K, V, E> { key: move key, key_hash, next: new_next, gen, call: move call }
+            flight_drop_empty_slot<K, V, E>(flight_swap_slot<K, V, E>(mut st.slots[idx], .Some(move updated)))
+        },
+        .None => flight_check_invariant(false),
+    }
+}
+
+/// Links `prev` (or the head entry for `key_hash` when `prev == FLIGHT_NO_SLOT`) to `next`,
+/// removing the bucket from `st.index` when it becomes empty.
+priv fn flight_bucket_relink<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
+    mut st: FlightState<K, V, E>,
+    key_hash: u64,
+    prev: u32,
+    next: u32,
+) {
+    if prev == FLIGHT_NO_SLOT {
+        if next == FLIGHT_NO_SLOT {
+            let _ = st.index.remove(key_hash)
+        } else {
+            st.index.insert(key_hash, next)
+        }
+    } else {
+        flight_bucket_set_next<K, V, E>(mut st, prev, next)
+    }
+}
+
+/// Walks the intrusive bucket starting at `head` looking for `key` with hash `key_hash`,
+/// returning its slot index or `FLIGHT_NO_SLOT` if absent.
+priv fn flight_bucket_find<K: std.Eq + std.Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
+    mut st: FlightState<K, V, E>,
+    key_hash: u64,
+    head: u32,
+    key: K,
+) -> u32 {
+    let cur: u32 = head
+    let steps: u64 = 0u64
+    let limit: u64 = st.slots.len()
+    while cur != FLIGHT_NO_SLOT {
+        flight_check_invariant(steps < limit)
+        steps += 1u64
+        let idx: u64 = cur.to_u64()
+        flight_check_invariant(idx < limit)
+        let (matched, next): (bool, u32) = match flight_swap_slot<K, V, E>(mut st.slots[idx], .None) {
+            .Some(slot) => {
+                flight_check_invariant(slot.key_hash == key_hash)
+                let eq: bool = std.Eq.eq(slot.key, key)
+                let nxt: u32 = slot.next
+                flight_drop_empty_slot<K, V, E>(flight_swap_slot<K, V, E>(mut st.slots[idx], .Some(move slot)))
+                (eq, nxt)
+            },
+            .None => {
+                flight_check_invariant(false)
+                (false, FLIGHT_NO_SLOT)
+            },
+        }
+        if matched { return cur }
+        cur = next
+    }
+    FLIGHT_NO_SLOT
 }
 
 /// Inline `Mutex` guard scoped to `std/sync/flight.blood` internals.
 ///
 /// Mirrors [[Mutex.with]]'s lock, lockdep, and `@export` unwind-poisoning protocol without a
 /// `from { body }` callback ceiling, allowing `flight.blood`'s internal generic closures to move
-/// owned/linear values (`Option<FlightSlot<V, E>>`, `Option<Result<Shared<V>, E>>`) out of the
-/// mutex without adding a `std.Storable` bound or dropping live handles while locked.
+/// owned/linear values (`Option<FlightSlot<K, V, E>>`, `Option<Result<Shared<V>, Shared<E>>>`)
+/// out of the mutex without adding a `std.Storable` bound or dropping live handles while locked.
 ///
 /// Invariant for all private callers in this file: `body` must return only owned values (never a
 /// `view` borrowed from the mutex payload).
@@ -206,10 +324,10 @@ priv fn flight_with_mutex<T: ?Discard + std.Portable, R: ?Discard>(m: view Mutex
 }
 
 /// Creates a new empty [[SingleFlight]].
-pub fn SingleFlight.new<K: std.Eq + std.Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable>() -> SingleFlight<K, V, E> {
+pub fn SingleFlight.new<K: std.Eq + std.Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>() -> SingleFlight<K, V, E> {
     let state = FlightState<K, V, E> {
-        index: Map.new<K, u32>(),
-        slots: Vec.new_linear<Option<FlightSlot<V, E>>>(),
+        index: Map.new<u64, u32>(),
+        slots: Vec.new_linear<Option<FlightSlot<K, V, E>>>(),
         free_slots: Vec.new<u32>(),
         next_gen: 0u64,
     }
@@ -223,7 +341,7 @@ pub fn SingleFlight.new<K: std.Eq + std.Hash + std.Portable, V: std.Portable + s
 
 /// Returns another handle to the same [[SingleFlight]]. Release every handle with
 /// [[SingleFlight.release]].
-pub fn SingleFlight.share<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+pub fn SingleFlight.share<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
     sf: SingleFlight<K, V, E>,
 ) -> SingleFlight<K, V, E> {
     SingleFlight<K, V, E> {
@@ -233,18 +351,21 @@ pub fn SingleFlight.share<K: std.Portable, V: std.Portable + std.Shareable, E: s
 
 /// Releases one handle to `sf`. The last handle frees the internal table and releases any
 /// remaining call handles.
-pub fn SingleFlight.release<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+pub fn SingleFlight.release<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
     move sf: SingleFlight<K, V, E>,
 ) {
     let SingleFlight { inner } = move sf
     flight_release_inner<K, V, E>(move inner)
 }
 
-priv fn flight_inner_in_flight<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+priv fn flight_inner_in_flight<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
     inn: FlightInner<K, V, E>,
 ) -> u64 {
     flight_with_mutex<FlightState<K, V, E>, u64>(inn.state) { mut st =>
-        st.index.len()
+        let total: u64 = st.slots.len()
+        let free: u64 = st.free_slots.len()
+        flight_check_invariant(free <= total)
+        total - free
     }
 }
 
@@ -252,7 +373,7 @@ priv fn flight_inner_in_flight<K: std.Portable, V: std.Portable + std.Shareable,
 ///
 /// Keys detached via [[SingleFlight.forget]] are no longer counted even if their earlier leader
 /// is still running.
-pub fn SingleFlight.in_flight<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+pub fn SingleFlight.in_flight<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
     sf: SingleFlight<K, V, E>,
 ) -> u64 {
     Shared.with<FlightInner<K, V, E>, u64>(sf.inner) { inn =>
@@ -260,28 +381,57 @@ pub fn SingleFlight.in_flight<K: std.Portable, V: std.Portable + std.Shareable, 
     }
 }
 
-priv fn flight_inner_forget<K: std.Eq + std.Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+priv fn flight_inner_forget<K: std.Eq + std.Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
     inn: FlightInner<K, V, E>,
     key: K,
-) -> Option<FlightSlot<V, E>> {
-    flight_with_mutex<FlightState<K, V, E>, Option<FlightSlot<V, E>>>(inn.state) { mut st =>
-        match st.index.remove(key) {
-            .Some(slot_idx) => {
-                let idx: u64 = slot_idx.to_u64()
-                flight_check_invariant(idx < st.slots.len())
-                match flight_swap_slot<V, E>(mut st.slots[idx], .None) {
-                    .Some(slot) => {
-                        st.free_slots.push(slot_idx)
-                        .Some(move slot)
-                    },
-                    .None => {
-                        flight_check_invariant(false)
-                        .None
-                    },
-                }
-            },
-            .None => .None,
+) -> Option<FlightSlot<K, V, E>> {
+    flight_with_mutex<FlightState<K, V, E>, Option<FlightSlot<K, V, E>>>(inn.state) { mut st =>
+        let h: u64 = std.Hash.hash(key)
+        let prev: u32 = FLIGHT_NO_SLOT
+        let cur: u32 = match st.index.lookup(h) {
+            .Some(hd) => hd,
+            .None => FLIGHT_NO_SLOT,
         }
+        let steps: u64 = 0u64
+        let limit: u64 = st.slots.len()
+        let removed: Option<FlightSlot<K, V, E>> = .None
+        let found: bool = false
+        while cur != FLIGHT_NO_SLOT {
+            flight_check_invariant(steps < limit)
+            steps += 1u64
+            let idx: u64 = cur.to_u64()
+            flight_check_invariant(idx < limit)
+            let next: u32 = match flight_swap_slot<K, V, E>(mut st.slots[idx], .None) {
+                .Some(slot) => {
+                    flight_check_invariant(slot.key_hash == h)
+                    let nxt: u32 = slot.next
+                    if std.Eq.eq(slot.key, key) {
+                        flight_check_invariant(nxt != cur)
+                        if prev != FLIGHT_NO_SLOT {
+                            flight_check_invariant(nxt != prev)
+                        }
+                        flight_bucket_relink<K, V, E>(mut st, h, prev, nxt)
+                        st.free_slots.push(cur)
+                        flight_drop_empty_slot<K, V, E>(flight_swap_slot<K, V, E>(mut removed, .Some(move slot)))
+                        found = true
+                        FLIGHT_NO_SLOT
+                    } else {
+                        flight_drop_empty_slot<K, V, E>(flight_swap_slot<K, V, E>(mut st.slots[idx], .Some(move slot)))
+                        nxt
+                    }
+                },
+                .None => {
+                    flight_check_invariant(false)
+                    FLIGHT_NO_SLOT
+                },
+            }
+            if found {
+                break
+            }
+            prev = cur
+            cur = next
+        }
+        move removed
     }
 }
 
@@ -291,56 +441,92 @@ priv fn flight_inner_forget<K: std.Eq + std.Hash + std.Portable, V: std.Portable
 /// Returns `true` if `key` was actively tracked and removed, or `false` if absent. Existing
 /// waiters stay attached to the detached flight and still receive its outcome, and when the
 /// detached leader finishes it will not disturb any newer flight for `key`.
-pub fn SingleFlight.forget<K: std.Eq + std.Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+pub fn SingleFlight.forget<K: std.Eq + std.Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
     sf: SingleFlight<K, V, E>,
     key: K,
 ) -> bool {
-    let removed: Option<FlightSlot<V, E>> = Shared.with<FlightInner<K, V, E>, Option<FlightSlot<V, E>>>(sf.inner) { inn =>
+    let removed: Option<FlightSlot<K, V, E>> = Shared.with<FlightInner<K, V, E>, Option<FlightSlot<K, V, E>>>(sf.inner) { inn =>
         flight_inner_forget<K, V, E>(inn, key)
     }
     match move removed {
         .Some(slot) => {
-            let FlightSlot { gen: _, call } = move slot
-            flight_release_call<V, E>(move call)
+            flight_drop_slot<K, V, E>(.Some(move slot))
             true
         },
         .None => false,
     }
 }
 
-priv fn flight_inner_remove_slot<K: std.Eq + std.Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+priv fn flight_inner_remove_slot<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
     inn: FlightInner<K, V, E>,
-    key: K,
     slot_idx: u32,
+    key_hash: u64,
     gen: u64,
     call_ptr: u64,
-) -> Option<FlightSlot<V, E>> {
-    flight_with_mutex<FlightState<K, V, E>, Option<FlightSlot<V, E>>>(inn.state) { mut st =>
+) -> Option<FlightSlot<K, V, E>> {
+    flight_with_mutex<FlightState<K, V, E>, Option<FlightSlot<K, V, E>>>(inn.state) { mut st =>
         let idx: u64 = slot_idx.to_u64()
-        if idx < st.slots.len() {
-            match flight_swap_slot<V, E>(mut st.slots[idx], .None) {
+        if slot_idx != FLIGHT_NO_SLOT && idx < st.slots.len() {
+            match flight_swap_slot<K, V, E>(mut st.slots[idx], .None) {
                 .Some(slot) => {
-                    let same_call: bool = slot.gen == gen && std.rt.shared_raw_ptr<CallState<V, E>>(slot.call) == call_ptr
+                    let same_call: bool = slot.gen == gen
+                        && std.rt.shared_raw_ptr<CallState<V, E>>(slot.call) == call_ptr
                     if same_call {
-                        let mapped_ok: bool = match st.index.lookup(key) {
-                            .Some(mapped) => mapped == slot_idx,
-                            .None => false,
-                        }
-                        if mapped_ok {
-                            let _ = st.index.remove(key)
-                            st.free_slots.push(slot_idx)
-                            .Some(move slot)
-                        } else {
-                            // Never remove an unrelated key or recycle `slot_idx` if `K`'s `Eq`/`Hash`
-                            // violated the map/arena bijection.
-                            let empty = flight_swap_slot<V, E>(mut st.slots[idx], .Some(move slot))
-                            flight_drop_slot<V, E>(move empty)
+                        if slot.key_hash != key_hash {
+                            flight_drop_empty_slot<K, V, E>(flight_swap_slot<K, V, E>(mut st.slots[idx], .Some(move slot)))
                             flight_check_invariant(false)
                             .None
+                        } else {
+                            let slot_next: u32 = slot.next
+                            let prev: u32 = FLIGHT_NO_SLOT
+                            let cur: u32 = match st.index.lookup(key_hash) {
+                                .Some(hd) => hd,
+                                .None => FLIGHT_NO_SLOT,
+                            }
+                            let found: bool = false
+                            let steps: u64 = 0u64
+                            let limit: u64 = st.slots.len()
+                            while cur != FLIGHT_NO_SLOT {
+                                flight_check_invariant(steps < limit)
+                                steps += 1u64
+                                if cur == slot_idx {
+                                    found = true
+                                    break
+                                }
+                                let cidx: u64 = cur.to_u64()
+                                flight_check_invariant(cidx < limit)
+                                let next: u32 = match flight_swap_slot<K, V, E>(mut st.slots[cidx], .None) {
+                                    .Some(other) => {
+                                        flight_check_invariant(other.key_hash == key_hash)
+                                        let nxt: u32 = other.next
+                                        flight_drop_empty_slot<K, V, E>(flight_swap_slot<K, V, E>(mut st.slots[cidx], .Some(move other)))
+                                        nxt
+                                    },
+                                    .None => {
+                                        flight_check_invariant(false)
+                                        FLIGHT_NO_SLOT
+                                    },
+                                }
+                                prev = cur
+                                cur = next
+                            }
+                            if found {
+                                flight_check_invariant(slot_next != slot_idx)
+                                if prev != FLIGHT_NO_SLOT {
+                                    flight_check_invariant(slot_next != prev)
+                                }
+                                flight_bucket_relink<K, V, E>(mut st, key_hash, prev, slot_next)
+                                st.free_slots.push(slot_idx)
+                                .Some(move slot)
+                            } else {
+                                // Never recycle `slot_idx` if it is missing from its `key_hash` bucket.
+                                flight_drop_empty_slot<K, V, E>(flight_swap_slot<K, V, E>(mut st.slots[idx], .Some(move slot)))
+                                flight_check_invariant(false)
+                                .None
+                            }
                         }
                     } else {
-                        let empty = flight_swap_slot<V, E>(mut st.slots[idx], .Some(move slot))
-                        flight_drop_slot<V, E>(move empty)
+                        flight_drop_empty_slot<K, V, E>(flight_swap_slot<K, V, E>(mut st.slots[idx], .Some(move slot)))
                         .None
                     }
                 },
@@ -352,76 +538,113 @@ priv fn flight_inner_remove_slot<K: std.Eq + std.Hash + std.Portable, V: std.Por
     }
 }
 
-/// Removes `(key, slot_idx)` from `inner` only if `slots[slot_idx]` still holds `gen` **and** the
-/// exact live `call_ptr` allocation identity, and `index[key] == slot_idx`. Returns the detached
-/// slot so the caller releases its `Shared<CallState>` outside the mutex.
+/// Removes `slot_idx` from `inner` only if `slots[slot_idx]` still holds `gen`, the exact live
+/// `call_ptr` allocation identity, and `key_hash`, and unlinks it from `index[key_hash]`. Returns
+/// the detached slot so the caller releases its `Shared<CallState>` and drops its `K` outside the
+/// mutex.
 ///
 /// The caller must hold a live `Shared<CallState<V, E>>` for `call_ptr` across this call so the
 /// allocation identity cannot be freed and reused meanwhile.
-priv fn flight_remove_slot<K: std.Eq + std.Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+priv fn flight_remove_slot<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
     inner: Shared<FlightInner<K, V, E>>,
-    key: K,
     slot_idx: u32,
+    key_hash: u64,
     gen: u64,
     call_ptr: u64,
-) -> Option<FlightSlot<V, E>> {
-    Shared.with<FlightInner<K, V, E>, Option<FlightSlot<V, E>>>(inner) { inn =>
-        flight_inner_remove_slot<K, V, E>(inn, key, slot_idx, gen, call_ptr)
+) -> Option<FlightSlot<K, V, E>> {
+    Shared.with<FlightInner<K, V, E>, Option<FlightSlot<K, V, E>>>(inner) { inn =>
+        flight_inner_remove_slot<K, V, E>(inn, slot_idx, key_hash, gen, call_ptr)
     }
 }
 
-priv fn flight_inner_claim<K: std.Eq + std.Hash + std.Clone + std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+priv fn flight_inner_claim<K: std.Eq + std.Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
     inn: FlightInner<K, V, E>,
-    key: K,
-) -> (FlightClaimRaw<V, E>, Option<FlightSlot<V, E>>) {
-    flight_with_mutex<FlightState<K, V, E>, (FlightClaimRaw<V, E>, Option<FlightSlot<V, E>>)>(inn.state) { mut st =>
-        match st.index.lookup(key) {
-            .Some(slot_idx) => {
-                let idx: u64 = slot_idx.to_u64()
-                flight_check_invariant(idx < st.slots.len())
-                match flight_swap_slot<V, E>(mut st.slots[idx], .None) {
-                    .Some(slot) => {
-                        let dup = Shared.share<CallState<V, E>>(slot.call)
-                        let empty = flight_swap_slot<V, E>(mut st.slots[idx], .Some(move slot))
-                        (FlightClaimRaw<V, E>.Wait(move dup), move empty)
-                    },
-                    .None => {
-                        // Fail closed rather than silently reusing a slot that may still sit in `free_slots`.
-                        flight_check_invariant(false)
-                        (FlightClaimRaw<V, E>.Cancelled, .None)
-                    },
-                }
-            },
+    mut key_slot: Option<K>,
+) -> (FlightClaimRaw<V, E>, Option<FlightSlot<K, V, E>>) {
+    flight_with_mutex<FlightState<K, V, E>, (FlightClaimRaw<V, E>, Option<FlightSlot<K, V, E>>)>(inn.state) { mut st =>
+        match flight_swap_key<K>(mut key_slot, .None) {
             .None => {
-                // Re-check cancellation under the table mutex immediately before electing a new
-                // leader so a caller cancelled while waiting for the mutex does not start `work`.
-                if std.tasks.scope_cancelled() {
+                flight_check_invariant(false)
+                (FlightClaimRaw<V, E>.Cancelled, .None)
+            },
+            .Some(key) => {
+                let h: u64 = std.Hash.hash(key)
+                let old_head: u32 = match st.index.lookup(h) {
+                    .Some(hd) => hd,
+                    .None => FLIGHT_NO_SLOT,
+                }
+                let found_idx: u32 = if old_head != FLIGHT_NO_SLOT {
+                    flight_bucket_find<K, V, E>(mut st, h, old_head, key)
+                } else {
+                    FLIGHT_NO_SLOT
+                }
+                if found_idx != FLIGHT_NO_SLOT {
+                    let idx: u64 = found_idx.to_u64()
+                    flight_check_invariant(idx < st.slots.len())
+                    match flight_swap_slot<K, V, E>(mut st.slots[idx], .None) {
+                        .Some(slot) => {
+                            let dup = Shared.share<CallState<V, E>>(slot.call)
+                            let empty = flight_swap_slot<K, V, E>(mut st.slots[idx], .Some(move slot))
+                            let _ = flight_swap_key<K>(mut key_slot, .Some(move key))
+                            (FlightClaimRaw<V, E>.Wait(move dup), move empty)
+                        },
+                        .None => {
+                            // Fail closed rather than silently reusing a slot that may still sit in `free_slots`.
+                            flight_check_invariant(false)
+                            let _ = flight_swap_key<K>(mut key_slot, .Some(move key))
+                            (FlightClaimRaw<V, E>.Cancelled, .None)
+                        },
+                    }
+                } else if std.tasks.scope_cancelled() {
+                    // Re-check cancellation under the table mutex immediately before electing a new
+                    // leader so a caller cancelled while waiting for the mutex does not start `work`.
+                    let _ = flight_swap_key<K>(mut key_slot, .Some(move key))
                     (FlightClaimRaw<V, E>.Cancelled, .None)
                 } else {
                     let gen: u64 = flight_next_gen(mut st.next_gen)
                     let call = Shared.new<CallState<V, E>>(CallState<V, E> {
                         done: WaitFlag.new(),
-                        outcome: Mutex.new<Option<Result<Shared<V>, E>>>(.None),
+                        outcome: Mutex.new<Option<Result<Shared<V>, Shared<E>>>>(.None),
                     })
                     let table_call = Shared.share<CallState<V, E>>(call)
-                    let (slot_idx, prev): (u32, Option<FlightSlot<V, E>>) = match (try st.free_slots.pop()) {
+                    let (slot_idx, prev): (u32, Option<FlightSlot<K, V, E>>) = match (try st.free_slots.pop()) {
                         .Ok(reused) => {
-                            let old = flight_swap_slot<V, E>(
-                                mut st.slots[reused.to_u64()],
-                                .Some(FlightSlot<V, E> { gen, call: move table_call }),
+                            let ridx: u64 = reused.to_u64()
+                            flight_check_invariant(reused != FLIGHT_NO_SLOT && ridx < st.slots.len())
+                            let old = flight_swap_slot<K, V, E>(
+                                mut st.slots[ridx],
+                                .Some(FlightSlot<K, V, E> {
+                                    key: move key,
+                                    key_hash: h,
+                                    next: old_head,
+                                    gen,
+                                    call: move table_call,
+                                }),
                             )
-                            flight_check_invariant(old is .None)
-                            (reused, move old)
+                            match move old {
+                                .None => (reused, .None),
+                                .Some(stray) => {
+                                    flight_check_invariant(false)
+                                    (reused, .Some(move stray))
+                                },
+                            }
                         },
                         .Err(_) => {
                             let len: u64 = st.slots.len()
-                            flight_check_invariant(len <= std.u32.MAX.to_u64())
-                            st.slots.push_linear(.Some(FlightSlot<V, E> { gen, call: move table_call }))
+                            flight_check_invariant(len < FLIGHT_NO_SLOT.to_u64())
+                            st.slots.push_linear(.Some(FlightSlot<K, V, E> {
+                                key: move key,
+                                key_hash: h,
+                                next: old_head,
+                                gen,
+                                call: move table_call,
+                            }))
                             (len.to_u32(), .None)
                         },
                     }
-                    st.index.insert(key.clone(), slot_idx)
-                    (FlightClaimRaw<V, E>.Lead { slot_idx, gen, call: move call }, move prev)
+                    flight_check_invariant(old_head != slot_idx)
+                    st.index.insert(h, slot_idx)
+                    (FlightClaimRaw<V, E>.Lead { slot_idx, key_hash: h, gen, call: move call }, move prev)
                 }
             },
         }
@@ -430,39 +653,48 @@ priv fn flight_inner_claim<K: std.Eq + std.Hash + std.Clone + std.Portable, V: s
 
 /// Joins an existing in-flight call for `key` or installs a new one and returns a [[FlightLead]].
 ///
-/// Fails with `std.tasks.Cancelled` if the calling native task scope is already cancelled (checked
-/// before acquiring the table mutex and re-checked under the mutex immediately before electing a
-/// new leader).
-priv fn flight_claim<K: std.Eq + std.Hash + std.Clone + std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+/// Transfers ownership of `key` into the arena when electing a leader and returns it untouched on
+/// `Wait` without requiring `K: Clone`. Fails with `std.tasks.Cancelled` if the calling native task
+/// scope is already cancelled (checked before acquiring the table mutex and re-checked under the
+/// mutex immediately before electing a new leader).
+priv fn flight_claim<K: std.Eq + std.Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
     sf: SingleFlight<K, V, E>,
     move key: K,
 ) -> FlightClaim<K, V, E> fails { std.tasks.Cancelled } {
     if std.tasks.scope_cancelled() {
         fail std.tasks.Cancelled {}
     }
-    let (raw, stray): (FlightClaimRaw<V, E>, Option<FlightSlot<V, E>>) =
-        Shared.with<FlightInner<K, V, E>, (FlightClaimRaw<V, E>, Option<FlightSlot<V, E>>)>(sf.inner) { inn =>
-            flight_inner_claim<K, V, E>(inn, key)
+    let key_slot: Option<K> = .Some(move key)
+    let (raw, stray): (FlightClaimRaw<V, E>, Option<FlightSlot<K, V, E>>) =
+        Shared.with<FlightInner<K, V, E>, (FlightClaimRaw<V, E>, Option<FlightSlot<K, V, E>>)>(sf.inner) { inn =>
+            flight_inner_claim<K, V, E>(inn, mut key_slot)
         }
-    flight_drop_slot<V, E>(move stray)
+    flight_drop_slot<K, V, E>(move stray)
     match move raw {
-        .Lead { slot_idx, gen, call } => FlightClaim<K, V, E>.Lead(FlightLead<K, V, E> {
+        .Lead { slot_idx, key_hash, gen, call } => FlightClaim<K, V, E>.Lead(FlightLead<K, V, E> {
             inner: Shared.share<FlightInner<K, V, E>>(sf.inner),
-            key: move key,
             slot_idx,
+            key_hash,
             gen,
             call: move call,
         }),
-        .Wait(call) => FlightClaim<K, V, E>.Wait { call: move call, key: move key },
+        .Wait(call) => match move key_slot {
+            .Some(retry_key) => FlightClaim<K, V, E>.Wait { call: move call, key: move retry_key },
+            .None => {
+                flight_release_call<V, E>(move call)
+                flight_check_invariant(false)
+                fail std.tasks.Cancelled {}
+            },
+        },
         .Cancelled => fail std.tasks.Cancelled {},
     }
 }
 
-priv fn flight_call_store_and_notify<V: std.Portable + std.Shareable, E: std.Portable>(
+priv fn flight_call_store_and_notify<V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
     st: CallState<V, E>,
-    mut incoming: Option<Result<Shared<V>, E>>,
-) -> Option<Result<Shared<V>, E>> {
-    let replaced = flight_with_mutex<Option<Result<Shared<V>, E>>, Option<Result<Shared<V>, E>>>(st.outcome) { mut slot =>
+    mut incoming: Option<Result<Shared<V>, Shared<E>>>,
+) -> Option<Result<Shared<V>, Shared<E>>> {
+    let replaced = flight_with_mutex<Option<Result<Shared<V>, Shared<E>>>, Option<Result<Shared<V>, Shared<E>>>>(st.outcome) { mut slot =>
         let val = flight_swap_outcome<V, E>(mut incoming, .None)
         flight_swap_outcome<V, E>(mut slot, move val)
     }
@@ -472,12 +704,12 @@ priv fn flight_call_store_and_notify<V: std.Portable + std.Shareable, E: std.Por
 
 /// Stores `outcome` into `call` and notifies all parked waiters, dropping any previous value
 /// outside `call`'s mutex.
-priv fn flight_publish_outcome<V: std.Portable + std.Shareable, E: std.Portable>(
+priv fn flight_publish_outcome<V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
     call: Shared<CallState<V, E>>,
-    move outcome: Result<Shared<V>, E>,
+    move outcome: Result<Shared<V>, Shared<E>>,
 ) {
-    let incoming: Option<Result<Shared<V>, E>> = .Some(move outcome)
-    let prev: Option<Result<Shared<V>, E>> = Shared.with<CallState<V, E>, Option<Result<Shared<V>, E>>>(call) { st =>
+    let incoming: Option<Result<Shared<V>, Shared<E>>> = .Some(move outcome)
+    let prev: Option<Result<Shared<V>, Shared<E>>> = Shared.with<CallState<V, E>, Option<Result<Shared<V>, Shared<E>>>>(call) { st =>
         flight_call_store_and_notify<V, E>(st, mut incoming)
     }
     flight_drop_outcome<V, E>(move incoming)
@@ -487,15 +719,15 @@ priv fn flight_publish_outcome<V: std.Portable + std.Shareable, E: std.Portable>
 /// Completes a [[FlightLead]]: detaches the slot first (so waking waiters see `in_flight` updated
 /// and any immediate retry starts a new flight), publishes `outcome` when waiters remain, and
 /// releases every internal handle outside the table mutex before returning.
-priv fn flight_finish_lead<K: std.Eq + std.Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Clone + std.Portable>(
+priv fn flight_finish_lead<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
     move lead: FlightLead<K, V, E>,
     move outcome: Result<V, E>,
-) -> Result<Shared<V>, E> {
-    let FlightLead { inner, key, slot_idx, gen, call } = move lead
+) -> Result<Shared<V>, Shared<E>> {
+    let FlightLead { inner, slot_idx, key_hash, gen, call } = move lead
     let call_ptr: u64 = std.rt.shared_raw_ptr<CallState<V, E>>(call)
-    let table_slot = flight_remove_slot<K, V, E>(inner, key, slot_idx, gen, call_ptr)
+    let table_slot = flight_remove_slot<K, V, E>(inner, slot_idx, key_hash, gen, call_ptr)
     flight_release_inner<K, V, E>(move inner)
-    flight_drop_slot<V, E>(move table_slot)
+    flight_drop_slot<K, V, E>(move table_slot)
 
     // Once detached from the table (closing the only acquisition path) and `table_slot` is
     // dropped, a `strong_count` of 1 (Acquire, synchronizing with waiters' Release decrements)
@@ -504,7 +736,7 @@ priv fn flight_finish_lead<K: std.Eq + std.Hash + std.Portable, V: std.Portable 
         flight_release_call<V, E>(move call)
         return match move outcome {
             .Ok(val) => .Ok(Shared.new<V>(move val)),
-            .Err(err) => .Err(move err),
+            .Err(err) => .Err(Shared.new<E>(move err)),
         }
     }
 
@@ -517,26 +749,27 @@ priv fn flight_finish_lead<K: std.Eq + std.Hash + std.Portable, V: std.Portable 
             .Ok(move shared_v)
         },
         .Err(err) => {
-            let for_waiters: E = err.clone()
+            let shared_e: Shared<E> = Shared.new<E>(move err)
+            let for_waiters: Shared<E> = Shared.share<E>(shared_e)
             flight_publish_outcome<V, E>(call, .Err(move for_waiters))
             flight_release_call<V, E>(move call)
-            .Err(move err)
+            .Err(move shared_e)
         },
     }
 }
 
 /// Abandons an unfinished [[FlightLead]], detaching the slot first and waking any waiters with
 /// `outcome == .None` so they re-claim.
-priv fn flight_drop_pending_lead<K: std.Eq + std.Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+priv fn flight_drop_pending_lead<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
     move pending: Option<FlightLead<K, V, E>>,
 ) {
     match move pending {
         .Some(lead) => {
-            let FlightLead { inner, key, slot_idx, gen, call } = move lead
+            let FlightLead { inner, slot_idx, key_hash, gen, call } = move lead
             let call_ptr: u64 = std.rt.shared_raw_ptr<CallState<V, E>>(call)
-            let table_slot = flight_remove_slot<K, V, E>(inner, key, slot_idx, gen, call_ptr)
+            let table_slot = flight_remove_slot<K, V, E>(inner, slot_idx, key_hash, gen, call_ptr)
             flight_release_inner<K, V, E>(move inner)
-            flight_drop_slot<V, E>(move table_slot)
+            flight_drop_slot<K, V, E>(move table_slot)
             Shared.with<CallState<V, E>, ()>(call) { st =>
                 WaitFlag.notify_all(st.done)
             }
@@ -546,29 +779,31 @@ priv fn flight_drop_pending_lead<K: std.Eq + std.Hash + std.Portable, V: std.Por
     }
 }
 
-/// Reads and duplicates the published outcome from a notified [[CallState]].
-priv fn flight_read_outcome<V: std.Portable + std.Shareable, E: std.Clone + std.Portable>(
+/// Reads and shares the published outcome from a notified [[CallState]], dropping any stray slot
+/// outside the mutex.
+priv fn flight_read_outcome<V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
     st: CallState<V, E>,
-) -> Option<Result<Shared<V>, E>> {
-    flight_with_mutex<Option<Result<Shared<V>, E>>, Option<Result<Shared<V>, E>>>(st.outcome) { mut slot =>
+) -> Option<Result<Shared<V>, Shared<E>>> {
+    let (out, stray) = flight_with_mutex<Option<Result<Shared<V>, Shared<E>>>, (Option<Result<Shared<V>, Shared<E>>>, Option<Result<Shared<V>, Shared<E>>>)>(st.outcome) { mut slot =>
         let taken = flight_swap_outcome<V, E>(mut slot, .None)
-        let (out, restored): (Option<Result<Shared<V>, E>>, Option<Result<Shared<V>, E>>) = match move taken {
+        let (out, restored): (Option<Result<Shared<V>, Shared<E>>>, Option<Result<Shared<V>, Shared<E>>>) = match move taken {
             .Some(res) => match move res {
                 .Ok(val) => {
                     let dup = Shared.share<V>(val)
                     (.Some(.Ok(move dup)), .Some(.Ok(move val)))
                 },
                 .Err(err) => {
-                    let dup = err.clone()
+                    let dup = Shared.share<E>(err)
                     (.Some(.Err(move dup)), .Some(.Err(move err)))
                 },
             },
             .None => (.None, .None),
         }
         let stray = flight_swap_outcome<V, E>(mut slot, move restored)
-        flight_drop_outcome<V, E>(move stray)
-        move out
+        (move out, move stray)
     }
+    flight_drop_outcome<V, E>(move stray)
+    move out
 }
 
 /// Waits for `call` to finish, respecting scope cancellation.
@@ -577,9 +812,9 @@ priv fn flight_read_outcome<V: std.Portable + std.Shareable, E: std.Clone + std.
 /// waiter fails with `std.tasks.Cancelled`. On WASM, where `wait_cancel` cannot block on an unset
 /// flag, an unresolved waiter also receives `std.tasks.Cancelled`. Returns `.None` if the leader
 /// abandoned the flight without publishing an outcome.
-priv fn flight_await_call<V: std.Portable + std.Shareable, E: std.Clone + std.Portable>(
+priv fn flight_await_call<V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
     move call: Shared<CallState<V, E>>,
-) -> Option<Result<Shared<V>, E>> fails { std.tasks.Cancelled } {
+) -> Option<Result<Shared<V>, Shared<E>>> fails { std.tasks.Cancelled } {
     defer flight_release_call<V, E>(move call)
     let woke: bool = Shared.with<CallState<V, E>, bool>(call) { st =>
         if WaitFlag.wait_cancel(st.done, .None) { true } else { WaitFlag.is_set(st.done) }
@@ -587,19 +822,19 @@ priv fn flight_await_call<V: std.Portable + std.Shareable, E: std.Clone + std.Po
     if !woke {
         fail std.tasks.Cancelled {}
     }
-    Shared.with<CallState<V, E>, Option<Result<Shared<V>, E>>>(call) { st =>
+    Shared.with<CallState<V, E>, Option<Result<Shared<V>, Shared<E>>>>(call) { st =>
         flight_read_outcome<V, E>(st)
     }
 }
 
 /// Executes `work` once for `key`, coalescing concurrent callers and returning a zero-copy
-/// `Shared<V>` handle inside `Result` (each caller must release an `.Ok` handle with
-/// [[Shared.release]]).
+/// `Shared<V>` or `Shared<E>` handle inside `Result` (each caller must release the returned
+/// `.Ok` or `.Err` handle with [[Shared.release]]).
 ///
-/// Does not require `V: Clone`. Returns `Result<Shared<V>, E>` rather than `fails { E }` because
-/// `v0.0.19` `fails` rows require concrete, non-generic nominal error types (matching
-/// `std.tasks.all_n`, `std.tasks.race_n_ok`, and `std.tasks.Task.join`). Cancellation stays
-/// distinct in `fails { std.tasks.Cancelled }` and is never collapsed into `E`.
+/// Does not require `Clone` on `K`, `V`, or `E`. Returns `Result<Shared<V>, Shared<E>>` rather
+/// than `fails { E }` because `v0.0.19` `fails` rows require concrete, non-generic nominal error
+/// types (matching `std.tasks.all_n`, `std.tasks.race_n_ok`, and `std.tasks.Task.join`).
+/// Cancellation stays distinct in `fails { std.tasks.Cancelled }` and is never collapsed into `E`.
 ///
 /// Marked `@inline` so `work` can call ambient `needs` services in the caller's scope (closures
 /// inside `fork { ... }` may still need hoisting to a named `fn`).
@@ -611,11 +846,11 @@ priv fn flight_await_call<V: std.Portable + std.Shareable, E: std.Clone + std.Po
 /// completed outcome is returned. On WASM, where `WaitFlag.wait_cancel` cannot block on an unset
 /// flag, an unresolved waiter fails `std.tasks.Cancelled` even if `scope_cancelled()` is `false`.
 @inline
-pub fn SingleFlight.run_shared<K: std.Eq + std.Hash + std.Clone + std.Portable, V: std.Portable + std.Shareable, E: std.Clone + std.Portable>(
+pub fn SingleFlight.run_shared<K: std.Eq + std.Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable + std.Shareable>(
     sf: SingleFlight<K, V, E>,
     move key: K,
     work: () -> std.Result<V, E>,
-) -> std.Result<Shared<V>, E> fails { std.tasks.Cancelled } {
+) -> std.Result<Shared<V>, Shared<E>> fails { std.tasks.Cancelled } {
     loop (cur_key: K = move key) {
         match flight_claim<K, V, E>(sf, move cur_key)? {
             .Lead(lead) => {
@@ -639,45 +874,52 @@ pub fn SingleFlight.run_shared<K: std.Eq + std.Hash + std.Clone + std.Portable, 
     }
 }
 
-/// Clones the payload of a live `Shared<V>` without passing through [[Shared.with]]'s
+/// Clones the payload of a live `Shared<T>` without passing through [[Shared.with]]'s
 /// `from { f }` escape ceiling.
 ///
-/// The caller must retain its owning `Shared<V>` until after this function returns
-/// ([[flight_unwrap_result]] consumes it via [[Shared.release]] only afterward). In Blood,
+/// The caller must retain its owning `Shared<T>` until after this function returns
+/// ([[flight_unwrap_shared]] consumes it via [[Shared.release]] only afterward). In Blood,
 /// `std.Clone` is a compiler-derived deep structural copy with no hidden reference counting, so
-/// `clone()` yields an independent `V` that does not borrow `s`'s heap box.
-priv fn flight_clone_shared<V: std.Clone + std.Portable + std.Shareable>(s: Shared<V>) -> V {
-    let addr: u64 = std.rt.shared_raw_ptr<V>(s) + std.rt.shared_off_for(shared_align_of<V>())
-    let v: view SharedWrap<V> = shared_view_at<SharedWrap<V>>(addr)
+/// `clone()` yields an independent `T` that does not borrow `s`'s heap box.
+priv fn flight_clone_shared<T: std.Clone + std.Portable + std.Shareable>(s: Shared<T>) -> T {
+    let addr: u64 = std.rt.shared_raw_ptr<T>(s) + std.rt.shared_off_for(shared_align_of<T>())
+    let v: view SharedWrap<T> = shared_view_at<SharedWrap<T>>(addr)
     v.inner.clone()
 }
 
 /// Unwraps `shared` without cloning when uniquely owned, cloning and releasing otherwise.
-priv fn flight_unwrap_result<V: std.Clone + std.Portable + std.Shareable, E: std.Portable>(
-    move res: Result<Shared<V>, E>,
-) -> Result<V, E> {
-    match move res {
-        .Ok(shared) => match Shared.try_unwrap<V>(move shared) {
-            .Ok(val) => .Ok(move val),
-            .Err(other) => {
-                let copy: V = flight_clone_shared<V>(other)
-                Shared.release<V>(move other)
-                .Ok(move copy)
-            },
+priv fn flight_unwrap_shared<T: std.Clone + std.Portable + std.Shareable>(move shared: Shared<T>) -> T {
+    match Shared.try_unwrap<T>(move shared) {
+        .Ok(val) => move val,
+        .Err(other) => {
+            let copy: T = flight_clone_shared<T>(other)
+            Shared.release<T>(move other)
+            move copy
         },
-        .Err(err) => .Err(move err),
     }
 }
 
-/// Executes `work` once for `key`, coalescing concurrent callers and returning an owned `V` inside
-/// `Result`.
+/// Unwraps both branches of `res` without cloning when uniquely owned, cloning and releasing
+/// otherwise.
+priv fn flight_unwrap_result<V: std.Clone + std.Portable + std.Shareable, E: std.Clone + std.Portable + std.Shareable>(
+    move res: Result<Shared<V>, Shared<E>>,
+) -> Result<V, E> {
+    match move res {
+        .Ok(shared) => .Ok(flight_unwrap_shared<V>(move shared)),
+        .Err(shared) => .Err(flight_unwrap_shared<E>(move shared)),
+    }
+}
+
+/// Executes `work` once for `key`, coalescing concurrent callers and returning an owned `V` or `E`
+/// inside `Result`.
 ///
-/// Unwraps the internal `Shared<V>` without cloning via [[Shared.try_unwrap]] when uncontended
-/// (or when this caller is the last to observe it), cloning only when other callers still hold a
-/// reference. Marked `@inline` so `work` can call ambient `needs` services in the caller's scope.
-/// See [[SingleFlight.run_shared]] for cancellation, WASM, and `Result` return semantics.
+/// Does not require `K: Clone`. Unwraps the internal `Shared<V>` or `Shared<E>` without cloning
+/// via [[Shared.try_unwrap]] when uncontended (or when this caller is the last to observe it),
+/// cloning only when other callers still hold a reference. Marked `@inline` so `work` can call
+/// ambient `needs` services in the caller's scope. See [[SingleFlight.run_shared]] for
+/// cancellation, WASM, and `Result` return semantics.
 @inline
-pub fn SingleFlight.run<K: std.Eq + std.Hash + std.Clone + std.Portable, V: std.Clone + std.Portable + std.Shareable, E: std.Clone + std.Portable>(
+pub fn SingleFlight.run_cloned<K: std.Eq + std.Hash + std.Portable, V: std.Clone + std.Portable + std.Shareable, E: std.Clone + std.Portable + std.Shareable>(
     sf: SingleFlight<K, V, E>,
     move key: K,
     work: () -> std.Result<V, E>,
