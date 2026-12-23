@@ -1713,3 +1713,554 @@ test "Loading state lock and LoadingCall tolerate contention inside cancelled sc
     let (il, ae, fl, af) = loading_slot_counts(c)
     assert il == 0u64 && ae == 0u64 && fl == 0u64 && af == 0u64
 }
+priv fn assert_stale_flush_before_eviction(
+    c: Loading<str, u64, LoadErr>,
+    a_hold: std.sync.Shared<u64>,
+    calls: std.sync.Atomic<u64>,
+    s: std.sync.WaitFlag,
+    r: std.sync.WaitFlag,
+) {
+    assert read_shared_u64_ref(a_hold) == 100u64
+    assert std.sync.Shared.strong_count<u64>(a_hold) == 2u64
+    // Failed refresh at t = 25: stale_until = 30, next_refresh_ns = 70.
+    assert get_u64_err_code(c, "A", 25u64, 503u64, calls, s, r) == 100u64
+    assert calls.load(std.sync.Ordering.Acquire) == 2u64
+    assert std.sync.Shared.strong_count<u64>(a_hold) == 2u64
+
+    // Do NOT read A before inserting competing weight-3 key B at t = 35.
+    let b_val: u64 = try {
+        unwrap_shared_result(move c.get_weighted("B", 35u64) { _k =>
+            let _ = calls.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            std.Result<(u64, u64), LoadErr>.Ok((200u64, 3u64))
+        }?)
+    } catch { std.tasks.Cancelled {} => 9999u64 }
+    assert b_val == 200u64
+    assert calls.load(std.sync.Ordering.Acquire) == 3u64
+    // Expired Shared<V> for A was dropped immediately and A shrank to weight 1 so both fit (1 + 3 <= 4).
+    assert std.sync.Shared.strong_count<u64>(a_hold) == 1u64
+    let (il, ae, fl, af) = loading_slot_counts(c)
+    assert il == 2u64 && ae == 2u64 && fl == 0u64 && af == 0u64
+    assert loading_pending_len(c) == 0u64
+
+    // Reading A at t = 40 returns preserved Err(503) with zero new load calls.
+    assert get_u64_no_load(c, "A", 40u64, 999u64, calls) == 10503u64
+    assert calls.load(std.sync.Ordering.Acquire) == 3u64
+    let st_a = c.stats()
+    assert st_a.hits_negative == 1u64
+    let fresh_before: u64 = st_a.hits_fresh
+
+    // Reading B at t = 40 hits the cached value.
+    assert get_u64_no_load(c, "B", 40u64, 999u64, calls) == 200u64
+    assert calls.load(std.sync.Ordering.Acquire) == 3u64
+    assert c.stats().hits_fresh == fresh_before + 1u64
+
+    // Reading A at t = 70 triggers a fresh load and succeeds.
+    assert get_u64_no_load(c, "A", 70u64, 300u64, calls) == 300u64
+    assert calls.load(std.sync.Ordering.Acquire) == 4u64
+    assert_slots_balanced(c)
+}
+
+test "Loading flushes due stale-to-negative transitions before eviction (LRU and TinyLFU)" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let _ = std.tasks.Tasks.width()
+    }
+    let fs = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move fs)
+    let fr = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move fr)
+    fr.notify_all()
+
+    let c_lru = must_loading<str, u64, LoadErr>(LoadingConfig {
+        max_entries: 0u64,
+        max_weight: 4u64,
+        policy: Policy.Lru,
+        ttl_ns: 10u64,
+        stale_ns: 20u64,
+        retry_ns: 45u64,
+    })
+    defer c_lru.release()
+    let lru_calls = std.sync.Atomic.new<u64>(0u64)
+    defer { let _ = std.sync.Atomic.into_inner<u64>(move lru_calls) }
+    let lru_opt: Option<std.sync.Shared<u64>> = try {
+        let r_a = c_lru.get_weighted("A", 0u64) { _k =>
+            let _ = lru_calls.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            std.Result<(u64, u64), LoadErr>.Ok((100u64, 4u64))
+        }?
+        match move r_a {
+            .Ok(sv) => .Some(move sv),
+            .Err(_) => .None,
+        }
+    } catch { std.tasks.Cancelled {} => .None }
+    let .Some(lru_hold) = move lru_opt else {
+        assert false
+        return
+    }
+    defer std.sync.Shared.release<u64>(move lru_hold)
+    assert_stale_flush_before_eviction(c_lru, lru_hold, lru_calls, fs, fr)
+
+    let c_tiny = must_loading<str, u64, LoadErr>(LoadingConfig {
+        max_entries: 0u64,
+        max_weight: 4u64,
+        policy: Policy.TinyLfu,
+        ttl_ns: 10u64,
+        stale_ns: 20u64,
+        retry_ns: 45u64,
+    })
+    defer c_tiny.release()
+    let tiny_calls = std.sync.Atomic.new<u64>(0u64)
+    defer { let _ = std.sync.Atomic.into_inner<u64>(move tiny_calls) }
+    let tiny_opt: Option<std.sync.Shared<u64>> = try {
+        let r_a = c_tiny.get_weighted("A", 0u64) { _k =>
+            let _ = tiny_calls.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            std.Result<(u64, u64), LoadErr>.Ok((100u64, 4u64))
+        }?
+        match move r_a {
+            .Ok(sv) => .Some(move sv),
+            .Err(_) => .None,
+        }
+    } catch { std.tasks.Cancelled {} => .None }
+    let .Some(tiny_hold) = move tiny_opt else {
+        assert false
+        return
+    }
+    defer std.sync.Shared.release<u64>(move tiny_hold)
+    assert_stale_flush_before_eviction(c_tiny, tiny_hold, tiny_calls, fs, fr)
+
+    // When a due weight-0 entry precedes a due weight-4 entry in the heap, shrinking runs first
+    // so growing 0 -> 1 does not evict the weight-4 entry before it shrinks to 1.
+    let cz = must_loading<str, u64, LoadErr>(LoadingConfig {
+        max_entries: 4u64,
+        max_weight: 4u64,
+        policy: Policy.Lru,
+        ttl_ns: 10u64,
+        stale_ns: 20u64,
+        retry_ns: 45u64,
+    })
+    defer cz.release()
+    let zcalls = std.sync.Atomic.new<u64>(0u64)
+    defer { let _ = std.sync.Atomic.into_inner<u64>(move zcalls) }
+    let _ = try { unwrap_shared_result(move cz.get_weighted("A", 0u64) { _k => .Ok((1u64, 0u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    let _ = try { unwrap_shared_result(move cz.get_weighted("B", 2u64) { _k => .Ok((2u64, 4u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    let s = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move s)
+    let r = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move r)
+    r.notify_all()
+    assert get_u64_err_code(cz, "A", 25u64, 501u64, zcalls, s, r) == 1u64
+    assert get_u64_err_code(cz, "B", 25u64, 502u64, zcalls, s, r) == 2u64
+    assert zcalls.load(std.sync.Ordering.Acquire) == 2u64
+    let c_val: u64 = try {
+        unwrap_shared_result(move cz.get_weighted("C", 35u64) { _k =>
+            let _ = zcalls.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            std.Result<(u64, u64), LoadErr>.Ok((3u64, 2u64))
+        }?)
+    } catch { std.tasks.Cancelled {} => 9999u64 }
+    assert c_val == 3u64
+    let (zil, zae, zfl, zaf) = loading_slot_counts(cz)
+    assert zil == 3u64 && zae == 3u64 && zfl == 0u64 && zaf == 0u64
+    assert get_u64_no_load(cz, "A", 40u64, 999u64, zcalls) == 10501u64
+    assert get_u64_no_load(cz, "B", 40u64, 999u64, zcalls) == 10502u64
+    assert zcalls.load(std.sync.Ordering.Acquire) == 3u64
+}
+
+test "Loading compacts pending stale-to-negative heap and purges past-backoff entries" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let _ = std.tasks.Tasks.width()
+    }
+    let s = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move s)
+    let r = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move r)
+    r.notify_all()
+
+    // Repeatedly fail refreshes and invalidate before stale_until: heap stays strictly bounded.
+    let cc = must_loading<str, u64, LoadErr>(LoadingConfig {
+        max_entries: 4u64,
+        ttl_ns: 10u64,
+        stale_ns: 20u64,
+        retry_ns: 45u64,
+    })
+    defer cc.release()
+    let ccalls = std.sync.Atomic.new<u64>(0u64)
+    defer { let _ = std.sync.Atomic.into_inner<u64>(move ccalls) }
+    for _i in 0u64..100u64 {
+        assert get_u64_no_load(cc, "k", 0u64, 10u64, ccalls) == 10u64
+        assert get_u64_err_code(cc, "k", 25u64, 503u64, ccalls, s, r) == 10u64
+        cc.invalidate("k")
+    }
+    assert loading_pending_len(cc) <= 24u64
+    let (cil, cae, cfl, caf) = loading_slot_counts(cc)
+    assert cil == 0u64 && cae == 0u64 && cfl == 0u64 && caf == 0u64
+
+    // Live pending entry survives compaction across dead invalidations and still flushes at t = 35.
+    let cl = must_loading<str, u64, LoadErr>(LoadingConfig {
+        max_entries: 0u64,
+        max_weight: 4u64,
+        ttl_ns: 10u64,
+        stale_ns: 20u64,
+        retry_ns: 45u64,
+    })
+    defer cl.release()
+    let lcalls = std.sync.Atomic.new<u64>(0u64)
+    defer { let _ = std.sync.Atomic.into_inner<u64>(move lcalls) }
+    let _ = try { unwrap_shared_result(move cl.get_weighted("live", 0u64) { _k => .Ok((1u64, 3u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    assert get_u64_err_code(cl, "live", 25u64, 505u64, lcalls, s, r) == 1u64
+    for _i in 0u64..60u64 {
+        assert get_u64_no_load(cl, "churn", 0u64, 2u64, lcalls) == 2u64
+        assert get_u64_err_code(cl, "churn", 25u64, 506u64, lcalls, s, r) == 2u64
+        cl.invalidate("churn")
+    }
+    assert loading_pending_len(cl) <= 32u64
+    let _ = try { unwrap_shared_result(move cl.get_weighted("big", 35u64) { _k => .Ok((3u64, 3u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    let (lil, lae, lfl, laf) = loading_slot_counts(cl)
+    assert lil == 2u64 && lae == 2u64 && lfl == 0u64 && laf == 0u64
+    assert get_u64_no_load(cl, "live", 40u64, 999u64, lcalls) == 10505u64
+    assert get_u64_no_load(cl, "big", 40u64, 999u64, lcalls) == 3u64
+
+    // Past-next_refresh_ns flush: A (weight 4, stale_until = 30, next_refresh_ns = 70) is purged
+    // cleanly when inserting B (weight 4) at t = 75 without reading A first.
+    let cp = must_loading<str, u64, LoadErr>(LoadingConfig {
+        max_entries: 0u64,
+        max_weight: 4u64,
+        ttl_ns: 10u64,
+        stale_ns: 20u64,
+        retry_ns: 45u64,
+    })
+    defer cp.release()
+    let pcalls = std.sync.Atomic.new<u64>(0u64)
+    defer { let _ = std.sync.Atomic.into_inner<u64>(move pcalls) }
+    let pa_opt: Option<std.sync.Shared<u64>> = try {
+        let r_pa = cp.get_weighted("A", 0u64) { _k =>
+            let _ = pcalls.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            std.Result<(u64, u64), LoadErr>.Ok((11u64, 4u64))
+        }?
+        match move r_pa {
+            .Ok(sv) => .Some(move sv),
+            .Err(_) => .None,
+        }
+    } catch { std.tasks.Cancelled {} => .None }
+    let .Some(pa_hold) = move pa_opt else {
+        assert false
+        return
+    }
+    defer std.sync.Shared.release<u64>(move pa_hold)
+    assert std.sync.Shared.strong_count<u64>(pa_hold) == 2u64
+    assert get_u64_err_code(cp, "A", 25u64, 507u64, pcalls, s, r) == 11u64
+    assert pcalls.load(std.sync.Ordering.Acquire) == 2u64
+    let pb_val: u64 = try {
+        unwrap_shared_result(move cp.get_weighted("B", 75u64) { _k =>
+            let _ = pcalls.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            std.Result<(u64, u64), LoadErr>.Ok((22u64, 4u64))
+        }?)
+    } catch { std.tasks.Cancelled {} => 9999u64 }
+    assert pb_val == 22u64
+    assert std.sync.Shared.strong_count<u64>(pa_hold) == 1u64
+    let (pil, pae, pfl, paf) = loading_slot_counts(cp)
+    assert pil == 1u64 && pae == 1u64 && pfl == 0u64 && paf == 0u64
+    assert loading_pending_len(cp) == 0u64
+    assert get_u64_no_load(cp, "B", 76u64, 999u64, pcalls) == 22u64
+    assert pcalls.load(std.sync.Ordering.Acquire) == 3u64
+    assert cp.stats().hits_negative == 0u64
+    assert get_u64_no_load(cp, "A", 76u64, 33u64, pcalls) == 33u64
+    assert pcalls.load(std.sync.Ordering.Acquire) == 4u64
+    assert_slots_balanced(cp)
+}
+test "Loading eager flush preserves LRU order and does not resurrect evicted zero-weight entries" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let _ = std.tasks.Tasks.width()
+    }
+    let s = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move s)
+    let r = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move r)
+    r.notify_all()
+
+    // Case 1: Entries-only LRU — eager flush of A at t = 31 must NOT promote A ahead of B.
+    let ce = must_loading<str, u64, LoadErr>(LoadingConfig {
+        max_entries: 2u64,
+        max_weight: 0u64,
+        policy: Policy.Lru,
+        ttl_ns: 10u64,
+        stale_ns: 20u64,
+        retry_ns: 50u64,
+    })
+    defer ce.release()
+    let ecalls = std.sync.Atomic.new<u64>(0u64)
+    defer { let _ = std.sync.Atomic.into_inner<u64>(move ecalls) }
+    assert get_u64_no_load(ce, "A", 0u64, 1u64, ecalls) == 1u64
+    assert get_u64_err_code(ce, "A", 11u64, 501u64, ecalls, s, r) == 1u64
+    assert get_u64_no_load(ce, "B", 25u64, 2u64, ecalls) == 2u64
+    assert get_u64_no_load(ce, "C", 31u64, 3u64, ecalls) == 3u64
+    assert ecalls.load(std.sync.Ordering.Acquire) == 4u64
+    let (eil, eae, efl, eaf) = loading_slot_counts(ce)
+    assert eil == 2u64 && eae == 2u64 && efl == 0u64 && eaf == 0u64
+    // B and C remain cached; A (LRU tail) was evicted.
+    assert get_u64_no_load(ce, "B", 32u64, 999u64, ecalls) == 2u64
+    assert get_u64_no_load(ce, "C", 32u64, 999u64, ecalls) == 3u64
+    assert ecalls.load(std.sync.Ordering.Acquire) == 4u64
+    assert ce.stats().hits_negative == 0u64
+    assert get_u64_no_load(ce, "A", 32u64, 99u64, ecalls) == 99u64
+    assert ecalls.load(std.sync.Ordering.Acquire) == 5u64
+    assert_slots_balanced(ce)
+
+    // Case 2: Weighted + max_entries LRU — shrinking A (4 -> 1) in place must NOT promote A ahead of B.
+    let cw = must_loading<str, u64, LoadErr>(LoadingConfig {
+        max_entries: 2u64,
+        max_weight: 10u64,
+        policy: Policy.Lru,
+        ttl_ns: 10u64,
+        stale_ns: 20u64,
+        retry_ns: 50u64,
+    })
+    defer cw.release()
+    let wcalls = std.sync.Atomic.new<u64>(0u64)
+    defer { let _ = std.sync.Atomic.into_inner<u64>(move wcalls) }
+    let _ = try { unwrap_shared_result(move cw.get_weighted("A", 0u64) { _k => .Ok((1u64, 4u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    assert get_u64_err_code(cw, "A", 11u64, 501u64, wcalls, s, r) == 1u64
+    let _ = try { unwrap_shared_result(move cw.get_weighted("B", 25u64) { _k => .Ok((2u64, 4u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    let _ = try { unwrap_shared_result(move cw.get_weighted("C", 31u64) { _k => .Ok((3u64, 4u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    assert get_u64_no_load(cw, "B", 32u64, 999u64, wcalls) == 2u64
+    assert get_u64_no_load(cw, "C", 32u64, 999u64, wcalls) == 3u64
+    assert wcalls.load(std.sync.Ordering.Acquire) == 1u64
+    assert cw.stats().hits_negative == 0u64
+    assert_slots_balanced(cw)
+
+    // Case 3: Multiple zero-weight deferred growths — when growing A (0 -> 1) evicts older B,
+    // deferred B must NOT be resurrected to displace Y (and X/Y stay cached because A is not promoted).
+    let cz = must_loading<str, u64, LoadErr>(LoadingConfig {
+        max_entries: 5u64,
+        max_weight: 2u64,
+        policy: Policy.Lru,
+        ttl_ns: 10u64,
+        stale_ns: 20u64,
+        retry_ns: 50u64,
+    })
+    defer cz.release()
+    let zcalls = std.sync.Atomic.new<u64>(0u64)
+    defer { let _ = std.sync.Atomic.into_inner<u64>(move zcalls) }
+    let _ = try { unwrap_shared_result(move cz.get_weighted("A", 0u64) { _k => .Ok((1u64, 0u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    let _ = try { unwrap_shared_result(move cz.get_weighted("B", 1u64) { _k => .Ok((2u64, 0u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    assert get_u64_err_code(cz, "B", 12u64, 502u64, zcalls, s, r) == 2u64
+    assert get_u64_err_code(cz, "A", 13u64, 501u64, zcalls, s, r) == 1u64
+    let _ = try { unwrap_shared_result(move cz.get_weighted("X", 25u64) { _k => .Ok((10u64, 1u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    let _ = try { unwrap_shared_result(move cz.get_weighted("Y", 26u64) { _k => .Ok((20u64, 1u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    // LRU order (oldest first): B, A, X, Y. Total weight = 2.
+    let _ = try { unwrap_shared_result(move cz.get_weighted("C", 32u64) { _k => .Ok((30u64, 0u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    let (zil, zae, zfl, zaf) = loading_slot_counts(cz)
+    assert zil == 3u64 && zae == 3u64 && zfl == 0u64 && zaf == 0u64
+    assert get_u64_no_load(cz, "X", 33u64, 999u64, zcalls) == 10u64
+    assert get_u64_no_load(cz, "Y", 33u64, 999u64, zcalls) == 20u64
+    assert get_u64_no_load(cz, "C", 33u64, 999u64, zcalls) == 30u64
+    assert zcalls.load(std.sync.Ordering.Acquire) == 2u64
+    assert cz.stats().hits_negative == 0u64
+    let b_reload: u64 = try {
+        unwrap_shared_result(move cz.get_weighted("B", 33u64) { _k =>
+            let _ = zcalls.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            std.Result<(u64, u64), LoadErr>.Ok((200u64, 0u64))
+        }?)
+    } catch { std.tasks.Cancelled {} => 9999u64 }
+    assert b_reload == 200u64
+    assert zcalls.load(std.sync.Ordering.Acquire) == 3u64
+    assert cz.stats().hits_negative == 0u64
+    assert_slots_balanced(cz)
+
+    // Case 4: Multiple zero-weight deferred growths when A is NOT the tail (LRU: X, A, B, Y):
+    // growing A (0 -> 1) evicts X; growing B (0 -> 1) evicts A; B (negative), Y, C stay cached.
+    let cz2 = must_loading<str, u64, LoadErr>(LoadingConfig {
+        max_entries: 5u64,
+        max_weight: 2u64,
+        policy: Policy.Lru,
+        ttl_ns: 10u64,
+        stale_ns: 20u64,
+        retry_ns: 50u64,
+    })
+    defer cz2.release()
+    let z2calls = std.sync.Atomic.new<u64>(0u64)
+    defer { let _ = std.sync.Atomic.into_inner<u64>(move z2calls) }
+    let _ = try { unwrap_shared_result(move cz2.get_weighted("A", 0u64) { _k => .Ok((1u64, 0u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    let _ = try { unwrap_shared_result(move cz2.get_weighted("B", 1u64) { _k => .Ok((2u64, 0u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    let _ = try { unwrap_shared_result(move cz2.get_weighted("X", 2u64) { _k => .Ok((10u64, 1u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    assert get_u64_err_code(cz2, "A", 12u64, 501u64, z2calls, s, r) == 1u64
+    assert get_u64_err_code(cz2, "B", 13u64, 502u64, z2calls, s, r) == 2u64
+    let _ = try { unwrap_shared_result(move cz2.get_weighted("Y", 25u64) { _k => .Ok((20u64, 1u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    // LRU order (oldest first): X, A, B, Y. Note X expires at t = 32, so check at t = 31 (X still live!).
+    let _ = try { unwrap_shared_result(move cz2.get_weighted("C", 31u64) { _k => .Ok((30u64, 0u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    let (z2il, z2ae, z2fl, z2af) = loading_slot_counts(cz2)
+    assert z2il == 3u64 && z2ae == 3u64 && z2fl == 0u64 && z2af == 0u64
+    assert get_u64_no_load(cz2, "B", 31u64, 999u64, z2calls) == 10502u64
+    assert get_u64_no_load(cz2, "Y", 31u64, 999u64, z2calls) == 20u64
+    assert get_u64_no_load(cz2, "C", 31u64, 999u64, z2calls) == 30u64
+    assert z2calls.load(std.sync.Ordering.Acquire) == 2u64
+    assert cz2.stats().hits_negative == 1u64
+    assert_slots_balanced(cz2)
+}
+priv fn loading_test_win_budget<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    c: Loading<K, V, E>,
+) -> (u64, u64) {
+    let st: LoadingState<K, V, E> = loading_lock<K, V, E>(c)
+    let out: (u64, u64) = (st.index.seg_weight[0], st.index.win_max_weight)
+    loading_unlock<K, V, E>(c, move st)
+    out
+}
+
+priv fn loading_test_sketch_est<K: Eq + Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    c: Loading<K, V, E>,
+    key: K,
+) -> u8 {
+    let st: LoadingState<K, V, E> = loading_lock<K, V, E>(c)
+    let est: u8 = sketch_estimate(st.index.sketch, loading_key_m32<K>(key))
+    loading_unlock<K, V, E>(c, move st)
+    est
+}
+
+priv fn loading_test_key_seg<K: Eq + Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    c: Loading<K, V, E>,
+    key: K,
+) -> u8 {
+    let st: LoadingState<K, V, E> = loading_lock<K, V, E>(c)
+    let slot: u32 = cache_probe<K, u32>(st.index, key, loading_key_m32<K>(key))
+    let seg: u8 = if slot == NO_SLOT { 255u8 } else { st.index.slots.get(slot.to_u64()).seg }
+    loading_unlock<K, V, E>(c, move st)
+    seg
+}
+
+test "Loading u64.MAX overflow grow, lazy TinyLFU non-resurrection, window budget, and sketch parity" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let _ = std.tasks.Tasks.width()
+    }
+    let s = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move s)
+    let r = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move r)
+    r.notify_all()
+
+    // 1. u64.MAX LRU: zero-weight A at LRU tail is evicted instead of newer max-weight B.
+    let cm = must_loading<str, u64, LoadErr>(LoadingConfig {
+        max_entries: 3u64,
+        max_weight: std.u64.MAX,
+        policy: Policy.Lru,
+        ttl_ns: 10u64,
+        stale_ns: 20u64,
+        retry_ns: 50u64,
+    })
+    defer cm.release()
+    let mcalls = std.sync.Atomic.new<u64>(0u64)
+    defer { let _ = std.sync.Atomic.into_inner<u64>(move mcalls) }
+    let _ = try { unwrap_shared_result(move cm.get_weighted("A", 0u64) { _k => .Ok((1u64, 0u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    assert get_u64_err_code(cm, "A", 12u64, 501u64, mcalls, s, r) == 1u64
+    let _ = try { unwrap_shared_result(move cm.get_weighted("B", 25u64) { _k => .Ok((2u64, std.u64.MAX)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    let _ = try { unwrap_shared_result(move cm.get_weighted("C", 31u64) { _k => .Ok((3u64, 0u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    let (mil, mae, mfl, maf) = loading_slot_counts(cm)
+    assert mil == 2u64 && mae == 2u64 && mfl == 0u64 && maf == 0u64
+    assert get_u64_no_load(cm, "B", 32u64, 999u64, mcalls) == 2u64
+    assert get_u64_no_load(cm, "C", 32u64, 999u64, mcalls) == 3u64
+    assert mcalls.load(std.sync.Ordering.Acquire) == 1u64
+    assert cm.stats().hits_negative == 0u64
+    let a_reload: u64 = try {
+        unwrap_shared_result(move cm.get_weighted("A", 32u64) { _k =>
+            let _ = mcalls.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            std.Result<(u64, u64), LoadErr>.Ok((99u64, 0u64))
+        }?)
+    } catch { std.tasks.Cancelled {} => 9999u64 }
+    assert a_reload == 99u64
+    assert mcalls.load(std.sync.Ordering.Acquire) == 2u64
+    assert cm.stats().hits_negative == 0u64
+    assert_slots_balanced(cm)
+
+    // 2. Lazy zero-weight conversion under TinyLFU: when flush grows A (0 -> 1) and X (Window,
+    // weight 0) loses admission to hot B (Probation, weight 100), X returns its cached error on
+    // the triggering read but is NOT resurrected into the cache.
+    let ct = must_loading<str, u64, LoadErr>(LoadingConfig {
+        max_entries: 16u64,
+        max_weight: 100u64,
+        policy: Policy.TinyLfu,
+        ttl_ns: 10u64,
+        stale_ns: 20u64,
+        retry_ns: 50u64,
+    })
+    defer ct.release()
+    let tcalls = std.sync.Atomic.new<u64>(0u64)
+    defer { let _ = std.sync.Atomic.into_inner<u64>(move tcalls) }
+    let _ = try { unwrap_shared_result(move ct.get_weighted("A", 0u64) { _k => .Ok((1u64, 0u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    let _ = try { unwrap_shared_result(move ct.get_weighted("B", 10u64) { _k => .Ok((2u64, 100u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    for _i in 0u64..6u64 {
+        assert get_u64_no_load(ct, "B", 11u64, 999u64, tcalls) == 2u64
+    }
+    // Insert X at t = 13 (stays in Window, weight 0, stale_until = 43) and fail at t = 24 (backoff = 74).
+    let _ = try { unwrap_shared_result(move ct.get_weighted("X", 13u64) { _k => .Ok((3u64, 0u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    assert get_u64_err_code(ct, "X", 24u64, 502u64, tcalls, s, r) == 3u64
+    // Refresh B at t = 25 so B stays live through t = 55 in Probation (weight 100 > prot_max_weight).
+    let _ = try { unwrap_shared_result(move ct.get_weighted("B", 25u64) { _k => .Ok((22u64, 100u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    // Fail A at t = 26 after B's refresh (promotes A to Protected, leaving B sole Probation entry; stale_until = 30, backoff = 76).
+    assert get_u64_err_code(ct, "A", 26u64, 501u64, tcalls, s, r) == 1u64
+    assert loading_test_key_seg(ct, "A") == SEG_PROTECTED
+    assert loading_test_key_seg(ct, "B") == SEG_PROBATION
+    assert loading_test_key_seg(ct, "X") == SEG_WINDOW
+    assert loading_test_sketch_est(ct, "B") > loading_test_sketch_est(ct, "X") + 1u8
+    // Triggering read of X at t = 44 returns Err(502), but X was evicted during A's growth and stays absent.
+    assert get_u64_no_load(ct, "X", 44u64, 999u64, tcalls) == 10502u64
+    assert ct.stats().hits_negative == 1u64
+    assert loading_test_key_seg(ct, "X") == 255u8
+    assert loading_test_key_seg(ct, "A") != 255u8
+    let (til, tae, tfl, taf) = loading_slot_counts(ct)
+    assert til == 1u64 && tae == 1u64 && tfl == 0u64 && taf == 0u64
+    assert get_u64_no_load(ct, "X", 45u64, 333u64, tcalls) == 333u64
+    assert ct.stats().hits_negative == 1u64
+    assert_slots_balanced(ct)
+
+    // 3. TinyLFU Window normalization when expiry purge alone resolves global over-capacity.
+    let cb = must_loading<str, u64, LoadErr>(LoadingConfig {
+        max_entries: 200u64,
+        max_weight: 200u64,
+        policy: Policy.TinyLfu,
+        ttl_ns: 10u64,
+        stale_ns: 20u64,
+        retry_ns: 10u64,
+    })
+    defer cb.release()
+    let bcalls = std.sync.Atomic.new<u64>(0u64)
+    defer { let _ = std.sync.Atomic.into_inner<u64>(move bcalls) }
+    let _ = try { unwrap_shared_result(move cb.get_weighted("B", 0u64) { _k => .Ok((1u64, 198u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    let _ = try { unwrap_shared_result(move cb.get_weighted("A", 1u64) { _k => .Ok((2u64, 0u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    let _ = try { unwrap_shared_result(move cb.get_weighted("C", 20u64) { _k => .Ok((3u64, 2u64)) }?) } catch { std.tasks.Cancelled {} => 0u64 }
+    assert loading_test_key_seg(cb, "A") == SEG_WINDOW
+    assert loading_test_key_seg(cb, "C") == SEG_WINDOW
+    assert get_u64_err_code(cb, "A", 29u64, 501u64, bcalls, s, r) == 2u64
+    // At t = 31: B is expired (30), A is due (31) and grows 0 -> 1; C's retry (41) <= stale (50)
+    // so loading_record_err does not issue an index put of C after flushing.
+    assert get_u64_err_code(cb, "C", 31u64, 502u64, bcalls, s, r) == 3u64
+    let (win_w, win_max) = loading_test_win_budget(cb)
+    assert win_w <= win_max
+    assert_slots_balanced(cb)
+
+    // 4. TinyLFU sketch parity: eager-then-read vs lazy-on-read contribute identical sketch counts.
+    let c_eager = must_loading<str, u64, LoadErr>(LoadingConfig {
+        max_entries: 16u64,
+        policy: Policy.TinyLfu,
+        ttl_ns: 10u64,
+        stale_ns: 20u64,
+        retry_ns: 50u64,
+    })
+    defer c_eager.release()
+    let c_lazy = must_loading<str, u64, LoadErr>(LoadingConfig {
+        max_entries: 16u64,
+        policy: Policy.TinyLfu,
+        ttl_ns: 10u64,
+        stale_ns: 20u64,
+        retry_ns: 50u64,
+    })
+    defer c_lazy.release()
+    let p_calls = std.sync.Atomic.new<u64>(0u64)
+    defer { let _ = std.sync.Atomic.into_inner<u64>(move p_calls) }
+    assert get_u64_no_load(c_eager, "A", 0u64, 1u64, p_calls) == 1u64
+    assert get_u64_err_code(c_eager, "A", 12u64, 501u64, p_calls, s, r) == 1u64
+    assert get_u64_no_load(c_lazy, "A", 0u64, 1u64, p_calls) == 1u64
+    assert get_u64_err_code(c_lazy, "A", 12u64, 501u64, p_calls, s, r) == 1u64
+    // Eager flush via unrelated insert B, then read A; lazy read A directly.
+    assert get_u64_no_load(c_eager, "B", 35u64, 2u64, p_calls) == 2u64
+    assert get_u64_no_load(c_eager, "A", 36u64, 999u64, p_calls) == 10501u64
+    assert get_u64_no_load(c_lazy, "A", 35u64, 999u64, p_calls) == 10501u64
+    assert loading_test_sketch_est(c_eager, "A") == loading_test_sketch_est(c_lazy, "A")
+    assert_slots_balanced(c_eager)
+    assert_slots_balanced(c_lazy)
+}
