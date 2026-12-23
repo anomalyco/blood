@@ -1244,6 +1244,11 @@ priv struct ScalarCtx {
     priv need_bool: bool = false
 }
 
+/// Whether `ctx` carries an operator constraint that enriches an untyped-literal hint.
+priv fn scalar_ctx_has_hint(ctx: ScalarCtx) -> bool {
+    ctx.need_signed || ctx.need_int
+}
+
 @derive(Copy)
 priv struct ScalarPeerFacts {
     priv need_signed: bool = false
@@ -1565,6 +1570,26 @@ priv enum ExprPred {
     FactsOpaque
 }
 
+/// Two-namespace disjunctive predicates accepted by `expr_pred_eval` / `expr_pred_eval_budgeted`.
+@derive(Copy)
+priv enum TwoNsPred {
+    Fallthrough
+    FactsOpaque
+}
+
+/// Result of a budgeted predicate evaluation: `.HardFail` reports an active back-edge cycle or
+/// budget exhaustion, distinct from an ordinary `.False` answer.
+@derive(Copy)
+priv enum PredResult { False, True, HardFail }
+
+@derive(Copy)
+priv enum PredWalkStep {
+    Enter { id: u64 }
+    Leave { id: u64 }
+    EnterBody { id: u64 }
+    LeaveBody { id: u64 }
+}
+
 @derive(Copy, Eq, std.Hash)
 priv struct EpochNodeKey { priv id: u64, priv epoch: u64 }
 
@@ -1572,12 +1597,16 @@ priv struct EpochNodeKey { priv id: u64, priv epoch: u64 }
 priv struct LetOpenDone { priv open: bool, priv body_epoch: u64 }
 
 @derive(Copy)
+priv enum OpenLitOrigin { Result, LoopBody }
+
 priv struct LetInitFrame {
     priv id: u64
-    priv from_body: bool
+    priv origin: OpenLitOrigin
     priv outer_epoch: u64
     priv body_epoch: u64
     priv saved_binds: u64
+    priv saved_open_binds: u64
+    priv saved_shadows: u64
     priv saved_stack: u64
     priv saved_trail: u64
 }
@@ -1588,14 +1617,41 @@ priv enum OpenLitWalkStep {
     Leave { id: u64 }
     LeaveLet { id: u64, prev_epoch: u64 }
     FinishLetInit
+    PushShadow { from: u64, count: u64 }
+    PopShadow
     EnterBody { id: u64 }
     PushBodyLet { id: u64, is_open: bool, body_epoch: u64 }
     LeaveBodyLet { id: u64, prev_epoch: u64 }
     LeaveBody { id: u64 }
 }
 
-/// Expand one `Main` node for `expr_pred_eval`, returning `.Some(val)` when decided immediately,
-/// else `.None` after pushing child dependencies into `main_out` and `sub_out`.
+/// Bundled state for the iterative `scalar_open_lit_expr_in` traversal.
+priv struct OpenLitWalk {
+    priv done_state: Set<EpochNodeKey> = Set.new()
+    priv done_body: Set<EpochNodeKey> = Set.new()
+    priv let_done: Map<EpochNodeKey, LetOpenDone> = Map.new()
+    priv active: SparseIdTable<OpenLitVisit>
+    priv active_body: SparseIdTable<OpenLitVisit>
+    priv let_active: SparseIdTable<OpenLitVisit>
+    priv active_trail: Vec<(OpenLitOrigin, u64)> = []
+    priv inner_binds: Vec<(str, bool)> = []
+    priv open_bind_count: u64 = 0
+    priv has_outer_open_lit: bool = false
+    priv bind_pool: Vec<str> = []
+    priv shadow_frames: Vec<(u64, u64)> = []
+    priv lbm: LoopBodyMemo
+    priv let_frames: Vec<LetInitFrame> = []
+    priv stack: Vec<OpenLitWalkStep> = []
+    priv kids: Vec<std.meta.Expr> = []
+    priv unindexed_built: bool = false
+    priv unindexed_lets: Set<u32> = Set.new()
+    priv cur_epoch: u64 = 0
+    priv next_epoch: u64 = 1
+    priv steps_left: u64 = 0
+}
+
+/// Expand one `Main` node for `expr_pred_eval_core`, returning `.Some(val)` when decided
+/// immediately, else `.None` after pushing child dependencies into `main_out` and `sub_out`.
 priv fn expr_pred_main_edges(
     env: Env,
     kind: ExprPred,
@@ -1633,65 +1689,82 @@ priv fn expr_pred_main_edges(
     }
 }
 
-/// Budgeted single-namespace predicate evaluation sharing `steps_left` and propagating cycles or
-/// budget exhaustion through `hard_fail`.
-priv fn expr_pred_eval_one_budgeted(
+/// Budgeted single-namespace `.HasBreak` predicate sharing `steps_left` and returning
+/// `PredResult.HardFail` on active back-edge cycles or budget exhaustion.
+priv fn expr_has_break_budgeted(
     env: Env,
-    kind: ExprPred,
     root: std.meta.Expr,
-    mut main_memo: SparseIdTable<BoolMemo>,
+    mut hb_memo: SparseIdTable<BoolMemo>,
     mut steps_left: u64,
-    mut hard_fail: bool,
-) -> bool {
+) -> PredResult {
     let sub_unused: SparseIdTable<BoolMemo> = SparseIdTable { limit: 0 }
-    expr_pred_eval_budgeted(env, kind, root, mut main_memo, mut sub_unused, mut steps_left, mut hard_fail)
+    expr_pred_eval_core(env, .HasBreak, root, mut hb_memo, mut sub_unused, mut steps_left)
 }
 
-/// Evaluate a disjunctive 2-namespace boolean predicate (`ExprPred`) over `env.d.exprs` in one
+/// Budgeted two-namespace predicate evaluation (`.Fallthrough` or `.FactsOpaque`) sharing
+/// `steps_left` and returning `PredResult.HardFail` on active back-edge cycles or budget exhaustion.
+priv fn expr_pred_eval_budgeted(
+    env: Env,
+    kind: TwoNsPred,
+    root: std.meta.Expr,
+    mut main_memo: SparseIdTable<BoolMemo>,
+    mut sub_memo: SparseIdTable<BoolMemo>,
+    mut steps_left: u64,
+) -> PredResult {
+    let ep: ExprPred = match kind {
+        .Fallthrough => .Fallthrough
+        .FactsOpaque => .FactsOpaque
+    }
+    expr_pred_eval_core(env, ep, root, mut main_memo, mut sub_memo, mut steps_left)
+}
+
+/// Evaluate a disjunctive 2-namespace boolean predicate (`TwoNsPred`) over `env.d.exprs` in one
 /// post-order memoized pass (O(V + E) over its visited subgraph). Never caches `.False` for any
 /// node whose evaluation depended on an unfinished active back-edge, preventing cycle cache taint,
 /// while skipping already-visited nodes within one invocation.
 priv fn expr_pred_eval(
     env: Env,
-    kind: ExprPred,
+    kind: TwoNsPred,
     root: std.meta.Expr,
     mut main_memo: SparseIdTable<BoolMemo>,
     mut sub_memo: SparseIdTable<BoolMemo>,
 ) -> bool {
     let budget: u64 = env.d.exprs.len() * 64 + 64
-    let hard_fail = false
-    expr_pred_eval_budgeted(env, kind, root, mut main_memo, mut sub_memo, mut budget, mut hard_fail)
+    match expr_pred_eval_budgeted(env, kind, root, mut main_memo, mut sub_memo, mut budget) {
+        .True | .HardFail => true
+        .False => false
+    }
 }
 
-/// Budgeted core for `expr_pred_eval`, charging stack pops and child-edge enumeration against
-/// `steps_left` and setting `hard_fail = true` on active back-edge cycles or budget exhaustion.
-priv fn expr_pred_eval_budgeted(
+/// Budgeted core for predicate evaluation, charging stack pops and child-edge enumeration against
+/// `steps_left` and returning `PredResult.HardFail` on active back-edge cycles or budget exhaustion.
+priv fn expr_pred_eval_core(
     env: Env,
     kind: ExprPred,
     root: std.meta.Expr,
     mut main_memo: SparseIdTable<BoolMemo>,
     mut sub_memo: SparseIdTable<BoolMemo>,
     mut steps_left: u64,
-    mut hard_fail: bool,
-) -> bool {
+) -> PredResult {
     let n = env.d.exprs.len()
     let cycle_default = match kind {
         .Fallthrough | .FactsOpaque => true
         .HasBreak => false
     }
-    if root.id >= n { return cycle_default }
+    if root.id >= n { return if cycle_default { .True } else { .False } }
     match sparse_id_get(main_memo, root.id) ?? .Unknown {
-        .True => return true
-        .False => return false
+        .True => return .True
+        .False => return .False
         .Unknown => ()
     }
     let active_main: SparseIdTable<OpenLitVisit> = SparseIdTable { limit: n }
     let active_sub: SparseIdTable<OpenLitVisit> = SparseIdTable { limit: n }
-    let stack: Vec<OpenLitWalkStep> = [.Enter { id: root.id }]
+    let stack: Vec<PredWalkStep> = [.Enter { id: root.id }]
     let main_kids: Vec<std.meta.Expr> = []
     let sub_kids: Vec<std.meta.Expr> = []
+    let hard_fail = false
     while stack.len() > 0 {
-        if steps_left == 0 { hard_fail = true; return cycle_default }
+        if steps_left == 0 { return .HardFail }
         steps_left -= 1
         let step = stack.pop() ?? break
         match step {
@@ -1699,7 +1772,7 @@ priv fn expr_pred_eval_budgeted(
                 sparse_id_set(mut active_main, id, .Done)
                 if !((sparse_id_get(main_memo, id) ?? .Unknown) is .Unknown) { continue }
                 let edge_cost = scalar_node_edge_cost(env.d.exprs[id])
-                if edge_cost > steps_left { hard_fail = true; return cycle_default }
+                if edge_cost > steps_left { return .HardFail }
                 steps_left -= edge_cost
                 main_kids.truncate(0)
                 sub_kids.truncate(0)
@@ -1748,7 +1821,7 @@ priv fn expr_pred_eval_budgeted(
                     .Unseen => ()
                 }
                 let edge_cost = scalar_node_edge_cost(env.d.exprs[id])
-                if edge_cost > steps_left { hard_fail = true; return cycle_default }
+                if edge_cost > steps_left { return .HardFail }
                 steps_left -= edge_cost
                 main_kids.truncate(0)
                 sub_kids.truncate(0)
@@ -1773,7 +1846,7 @@ priv fn expr_pred_eval_budgeted(
                 sparse_id_set(mut active_sub, id, .Done)
                 if !((sparse_id_get(sub_memo, id) ?? .Unknown) is .Unknown) { continue }
                 let edge_cost = scalar_node_edge_cost(env.d.exprs[id])
-                if edge_cost > steps_left { hard_fail = true; return cycle_default }
+                if edge_cost > steps_left { return .HardFail }
                 steps_left -= edge_cost
                 sub_kids.truncate(0)
                 let br_val = loop_break_scan_children(env.d.exprs[id], mut sub_kids)
@@ -1817,7 +1890,7 @@ priv fn expr_pred_eval_budgeted(
                     .Unseen => ()
                 }
                 let edge_cost = scalar_node_edge_cost(env.d.exprs[id])
-                if edge_cost > steps_left { hard_fail = true; return cycle_default }
+                if edge_cost > steps_left { return .HardFail }
                 steps_left -= edge_cost
                 sub_kids.truncate(0)
                 let br_val = loop_break_scan_children(env.d.exprs[id], mut sub_kids)
@@ -1836,13 +1909,13 @@ priv fn expr_pred_eval_budgeted(
                     }
                 }
             }
-            .LeaveLet { .. } | .PushBodyLet { .. } | .LeaveBodyLet { .. } | .FinishLetInit => ()
         }
     }
+    if hard_fail { return .HardFail }
     match sparse_id_get(main_memo, root.id) ?? .Unknown {
-        .True => true
-        .False => false
-        .Unknown => cycle_default
+        .True => .True
+        .False => .False
+        .Unknown => if cycle_default { .True } else { .False }
     }
 }
 
@@ -1957,10 +2030,21 @@ priv fn scalar_open_lit_non_loop_children(
     }
 }
 
-/// Whether local `name` resolves (respecting inner `let` bindings in `inner_binds` before falling
-/// back to `scope` via `local_opt`) to an unbound scalar literal inference variable (`IntLit` or
-/// `FloatLit`), so mixed calls like `min(min(2, move x), n)` and `min({ let x = 1; min(2, move x) }, n)`
-/// defer cleanly while respecting inner shadowing in both directions.
+/// Whether local `local_id` holds an unbound scalar literal inference variable (`IntLit` or `FloatLit`).
+priv fn scalar_local_id_is_open_lit(mut s: State, local_id: u32) -> bool {
+    let lid = local_id.to_u64()
+    if lid >= s.b.g.locals.rows.len() { return false }
+    let lt = s.b.g.locals.rows[lid].ty
+    let .Some(root) = elab_open_head_var(mut s, lt) else { return false }
+    let ri = blood.Ordinal.index(root)
+    ri < s.elab.inf.slots.len()
+        && s.elab.inf.slots[ri] is .Unbound { kind: .IntLit { .. } | .FloatLit { .. }, .. }
+}
+
+/// Whether local `name` resolves (respecting inner bindings in `inner_binds` before falling back to
+/// `scope` via `local_opt`) to an unbound scalar literal inference variable (`IntLit` or `FloatLit`),
+/// so mixed calls like `min(min(2, move x), n)` and `min({ let x = 1; min(2, move x) }, n)` defer
+/// cleanly while respecting inner shadowing from `let`, patterns, conditions, and loop binders.
 priv fn scalar_local_is_open_lit(
     mut s: State,
     scope: [Binding],
@@ -1973,13 +2057,7 @@ priv fn scalar_local_is_open_lit(
         if inner_binds[j].0 == name { return inner_binds[j].1 }
     }
     let .Some(local_id) = local_opt(scope, name) else { return false }
-    let lid = local_id.to_u64()
-    if lid >= s.b.g.locals.rows.len() { return false }
-    let lt = s.b.g.locals.rows[lid].ty
-    let .Some(root) = elab_open_head_var(mut s, lt) else { return false }
-    let ri = blood.Ordinal.index(root)
-    ri < s.elab.inf.slots.len()
-        && s.elab.inf.slots[ri] is .Unbound { kind: .IntLit { .. } | .FloatLit { .. }, .. }
+    scalar_local_id_is_open_lit(mut s, local_id)
 }
 
 /// O(1) upper bound on the number of child expressions enumerated by
@@ -2001,119 +2079,306 @@ priv fn scalar_node_edge_cost(node: std.meta.ExprNode) -> u64 {
     }
 }
 
+@derive(Copy)
+priv enum CondBindSense { True, False }
+
+priv fn scalar_walk_has_open_bind(w: OpenLitWalk) -> bool {
+    w.has_outer_open_lit || w.open_bind_count > 0
+}
+
+priv fn scalar_charge_edges(mut w: OpenLitWalk, node: std.meta.ExprNode) -> bool {
+    let edge_cost = scalar_node_edge_cost(node)
+    if edge_cost > w.steps_left { return false }
+    w.steps_left -= edge_cost
+    true
+}
+
+/// Append all variable names bound by pattern `pat` into `w.bind_pool`, charging pops and child
+/// pattern edges against `w.steps_left`. Returns `false` on budget exhaustion.
+priv fn scalar_collect_pat_binds(env: Env, pat: std.meta.Pat, mut w: OpenLitWalk) -> bool {
+    let np = env.d.pats.len()
+    if pat.id >= np { return true }
+    let seen: SparseIdTable<OpenLitVisit> = SparseIdTable { limit: np }
+    let pstack: Vec<std.meta.Pat> = [pat]
+    while pstack.len() > 0 {
+        if w.steps_left == 0 { return false }
+        w.steps_left -= 1
+        let cur = pstack.pop() ?? break
+        if cur.id >= np { continue }
+        if (sparse_id_get(seen, cur.id) ?? .Unseen) is .Done { continue }
+        sparse_id_set(mut seen, cur.id, .Done)
+        match env.d.pats[cur.id] {
+            .Bind { name } => w.bind_pool.push(name.clone())
+            .Variant { fields, .. } | .Struct { fields, .. } => {
+                if fields.len() > w.steps_left { return false }
+                w.steps_left -= fields.len()
+                for f in fields { pstack.push(f.pat) }
+            }
+            .Tuple { items } => {
+                if items.len() > w.steps_left { return false }
+                w.steps_left -= items.len()
+                for it in items { pstack.push(it) }
+            }
+            .Or { alts } => {
+                if alts.len() > w.steps_left { return false }
+                w.steps_left -= alts.len()
+                for a in alts { pstack.push(a) }
+            }
+            .Slice { prefix, rest, suffix } => {
+                let cost = prefix.len() + suffix.len()
+                if cost > w.steps_left { return false }
+                w.steps_left -= cost
+                for p in prefix { pstack.push(p) }
+                if rest is .Some(.Bind { name }) { w.bind_pool.push(name.clone()) }
+                for p in suffix { pstack.push(p) }
+            }
+            _ => ()
+        }
+    }
+    true
+}
+
+/// Flatten a `&&` (`.True`) or `||` (`.False`) condition tree rooted at `root` into left-to-right
+/// leaf operands in one O(L) pass. Distinguishes `.Visiting` (true cycle -> `false`) from `.Done`
+/// (shared DAG node -> skip) and charges every step against `w.steps_left`.
+priv fn scalar_flatten_cond_leaves(
+    env: Env,
+    root: std.meta.Expr,
+    sense: CondBindSense,
+    mut w: OpenLitWalk,
+    mut leaves: Vec<std.meta.Expr>,
+) -> bool {
+    let ne = env.d.exprs.len()
+    if root.id >= ne { return true }
+    let seen: SparseIdTable<OpenLitVisit> = SparseIdTable { limit: ne }
+    let cstack: Vec<(bool, u64)> = [(false, root.id)]
+    while cstack.len() > 0 {
+        if w.steps_left == 0 { return false }
+        w.steps_left -= 1
+        let (leaving, id) = cstack.pop() ?? break
+        if leaving {
+            sparse_id_set(mut seen, id, .Done)
+            continue
+        }
+        if id >= ne { continue }
+        match sparse_id_get(seen, id) ?? .Unseen {
+            .Visiting => return false
+            .Done => continue
+            .Unseen => ()
+        }
+        sparse_id_set(mut seen, id, .Visiting)
+        cstack.push((true, id))
+        let split: Option<(std.meta.Expr, std.meta.Expr)> = match (sense, env.d.exprs[id]) {
+            (.True, .Binary { op: .And, lhs, rhs }) | (.False, .Binary { op: .Or, lhs, rhs }) => .Some((lhs, rhs))
+            _ => .None
+        }
+        match split {
+            .Some((lhs, rhs)) => {
+                cstack.push((false, rhs.id))
+                cstack.push((false, lhs.id))
+            }
+            .None => leaves.push(std.meta.Expr { id })
+        }
+    }
+    true
+}
+
+/// Collect pattern bindings exported by condition leaf `leaf` on its truthy (`e is P`) or falsy
+/// (`!(e is P)`) edge, matching `condition` / `condition_false` in `pattern/refutable.blood`.
+priv fn scalar_collect_cond_leaf_binds(
+    env: Env,
+    leaf: std.meta.Expr,
+    sense: CondBindSense,
+    mut w: OpenLitWalk,
+) -> bool {
+    let ne = env.d.exprs.len()
+    if leaf.id >= ne { return true }
+    match sense {
+        .True => match env.d.exprs[leaf.id] {
+            .Is { pattern, .. } => scalar_collect_pat_binds(env, pattern, mut w)
+            _ => true
+        }
+        .False => match env.d.exprs[leaf.id] {
+            .Unary { op: .Not, operand } if operand.id < ne => match env.d.exprs[operand.id] {
+                .Is { pattern, .. } => scalar_collect_pat_binds(env, pattern, mut w)
+                _ => true
+            }
+            _ => true
+        }
+    }
+}
+
+/// Append all variable names bound on the truthy side of condition `cond` (`is` patterns and `&&`
+/// chains, matching `condition_if`) into `w.bind_pool`. Returns `false` on cycle or budget exhaustion.
+priv fn scalar_collect_cond_binds(env: Env, cond: std.meta.Expr, mut w: OpenLitWalk) -> bool {
+    let leaves: Vec<std.meta.Expr> = []
+    if !scalar_flatten_cond_leaves(env, cond, .True, mut w, mut leaves) { return false }
+    for leaf in leaves {
+        if !scalar_collect_cond_leaf_binds(env, leaf, .True, mut w) { return false }
+    }
+    true
+}
+
+/// Schedule a condition chain (`&&` or `||`) in `.EnterBody` in one O(L) pass without rescanning
+/// left prefixes, propagating each leaf's bindings to all subsequent leaves and optional `then_branch`.
+priv fn scalar_schedule_body_cond_chain(
+    env: Env,
+    mut w: OpenLitWalk,
+    root: std.meta.Expr,
+    sense: CondBindSense,
+    then_opt: Option<std.meta.Expr>,
+) -> bool {
+    let leaves: Vec<std.meta.Expr> = []
+    if !scalar_flatten_cond_leaves(env, root, sense, mut w, mut leaves) { return false }
+    let nl = leaves.len()
+    if nl == 0 {
+        if then_opt is .Some(tb) { w.stack.push(.EnterBody { id: tb.id }) }
+        return true
+    }
+    let ranges: Vec<(u64, u64)> = []
+    let shadow_count: u64 = 0
+    let bind_limit = if then_opt is .Some(_) { nl } else { nl - 1 }
+    if scalar_walk_has_open_bind(w) {
+        for i in 0..bind_limit {
+            let from = w.bind_pool.len()
+            if !scalar_collect_cond_leaf_binds(env, leaves[i], sense, mut w) { return false }
+            let count = w.bind_pool.len() - from
+            ranges.push((from, count))
+            if count > 0 { shadow_count += 1 }
+        }
+    }
+    for _ in 0..shadow_count { w.stack.push(.PopShadow) }
+    if then_opt is .Some(tb) {
+        w.stack.push(.EnterBody { id: tb.id })
+        if ranges.len() == nl && ranges[nl - 1].1 > 0 {
+            w.stack.push(.PushShadow { from: ranges[nl - 1].0, count: ranges[nl - 1].1 })
+        }
+    }
+    let i = nl
+    while i > 0 {
+        i -= 1
+        w.stack.push(.EnterBody { id: leaves[i].id })
+        if i > 0 && i - 1 < ranges.len() && ranges[i - 1].1 > 0 {
+            w.stack.push(.PushShadow { from: ranges[i - 1].0, count: ranges[i - 1].1 })
+        }
+    }
+    true
+}
+
+/// Schedule `first_step` (and optional `second_step`) wrapped in `.PushShadow`/`.PopShadow` when
+/// `w.bind_pool[from..]` is non-empty.
+priv fn scalar_push_shadowed(
+    mut w: OpenLitWalk,
+    first_step: OpenLitWalkStep,
+    second_step: Option<OpenLitWalkStep>,
+    from: u64,
+) {
+    let count = w.bind_pool.len() - from
+    if count > 0 {
+        w.stack.push(.PopShadow)
+        w.stack.push(first_step)
+        if second_step is .Some(s2) { w.stack.push(s2) }
+        w.stack.push(.PushShadow { from, count })
+    } else {
+        w.stack.push(first_step)
+        if second_step is .Some(s2) { w.stack.push(s2) }
+    }
+}
+
 priv fn scalar_push_let_cont(
     env: Env,
+    mut w: OpenLitWalk,
     let_id: u64,
-    from_body: bool,
+    origin: OpenLitOrigin,
     is_open: bool,
     body_epoch: u64,
-    mut cur_epoch: u64,
-    mut active: SparseIdTable<OpenLitVisit>,
-    mut active_body: SparseIdTable<OpenLitVisit>,
-    mut active_trail: Vec<(bool, u64)>,
-    mut inner_binds: Vec<(str, bool)>,
-    mut stack: Vec<OpenLitWalkStep>,
 ) {
     let .Let { name, value, body, .. } = env.d.exprs[let_id] else { return }
-    let prev_epoch = cur_epoch
-    if from_body {
-        sparse_id_set(mut active_body, let_id, .Visiting)
-        active_trail.push((true, let_id))
-        stack.push(.LeaveBodyLet { id: let_id, prev_epoch })
-        stack.push(.EnterBody { id: body.id })
-        stack.push(.PushBodyLet { id: let_id, is_open, body_epoch })
-        stack.push(.EnterBody { id: value.id })
-    } else {
-        sparse_id_set(mut active, let_id, .Visiting)
-        active_trail.push((false, let_id))
-        cur_epoch = body_epoch
-        inner_binds.push((name.clone(), is_open))
-        stack.push(.LeaveLet { id: let_id, prev_epoch })
-        stack.push(.Enter { id: body.id })
+    let prev_epoch = w.cur_epoch
+    match origin {
+        .LoopBody => {
+            sparse_id_set(mut w.active_body, let_id, .Visiting)
+            w.active_trail.push((.LoopBody, let_id))
+            w.stack.push(.LeaveBodyLet { id: let_id, prev_epoch })
+            w.stack.push(.EnterBody { id: body.id })
+            w.stack.push(.PushBodyLet { id: let_id, is_open, body_epoch })
+            w.stack.push(.EnterBody { id: value.id })
+        }
+        .Result => {
+            sparse_id_set(mut w.active, let_id, .Visiting)
+            w.active_trail.push((.Result, let_id))
+            w.cur_epoch = body_epoch
+            w.inner_binds.push((name.clone(), is_open))
+            if is_open { w.open_bind_count += 1 }
+            w.stack.push(.LeaveLet { id: let_id, prev_epoch })
+            w.stack.push(.Enter { id: body.id })
+        }
     }
 }
 
 /// O(1) `open_let` lookup that builds a sparse `Set<u32>` index once on demand when `open` is
 /// unindexed (e.g. drafts with expression IDs >= 65536).
-priv fn scalar_is_open_let(
-    open: OpenSet,
-    id: u32,
-    mut unindexed_built: bool,
-    mut unindexed_lets: Set<u32>,
-) -> bool {
+priv fn scalar_is_open_let(open: OpenSet, id: u32, mut w: OpenLitWalk) -> bool {
     if open.indexed { return open_let(open, id) }
-    if !unindexed_built {
-        unindexed_built = true
+    if !w.unindexed_built {
+        w.unindexed_built = true
         for entry in open.entries {
-            if entry is .LetType { expr } { let _ = unindexed_lets.insert(expr) }
+            if entry is .LetType { expr } { let _ = w.unindexed_lets.insert(expr) }
         }
     }
-    unindexed_lets.contains(id)
+    w.unindexed_lets.contains(id)
 }
 
-/// Handle entering a `.Let` node from either `.Enter` (`from_body: false`) or `.EnterBody`
-/// (`from_body: true`). Returns `false` on cycle detection.
+/// Handle entering a `.Let` node from either `.Result` or `.LoopBody`. Returns `false` on cycle detection.
 priv fn scalar_enter_let(
     env: Env,
+    mut w: OpenLitWalk,
     id: u64,
     value: std.meta.Expr,
-    from_body: bool,
-    mut cur_epoch: u64,
-    mut next_epoch: u64,
-    mut unindexed_built: bool,
-    mut unindexed_lets: Set<u32>,
-    mut let_active: SparseIdTable<OpenLitVisit>,
-    mut let_done: Map<EpochNodeKey, LetOpenDone>,
-    mut let_frames: Vec<LetInitFrame>,
-    mut active: SparseIdTable<OpenLitVisit>,
-    mut active_body: SparseIdTable<OpenLitVisit>,
-    mut active_trail: Vec<(bool, u64)>,
-    mut inner_binds: Vec<(str, bool)>,
-    mut stack: Vec<OpenLitWalkStep>,
+    origin: OpenLitOrigin,
 ) -> bool {
-    if (sparse_id_get(let_active, id) ?? .Unseen) is .Visiting { return false }
-    let key = EpochNodeKey { id, epoch: cur_epoch }
-    if let_done.get_cloned(key) is .Some(done) {
-        scalar_push_let_cont(
-            env, id, from_body, done.open, done.body_epoch,
-            mut cur_epoch, mut active, mut active_body, mut active_trail, mut inner_binds, mut stack,
-        )
+    if (sparse_id_get(w.let_active, id) ?? .Unseen) is .Visiting { return false }
+    let key = EpochNodeKey { id, epoch: w.cur_epoch }
+    if w.let_done.get_cloned(key) is .Some(done) {
+        scalar_push_let_cont(env, mut w, id, origin, done.open, done.body_epoch)
         return true
     }
     if value.id == id { return false }
-    let body_epoch = next_epoch
-    next_epoch += 1
-    if !scalar_is_open_let(env.open, id.to_u32(), mut unindexed_built, mut unindexed_lets) {
-        let_done.insert(key, LetOpenDone { open: false, body_epoch })
-        scalar_push_let_cont(
-            env, id, from_body, false, body_epoch,
-            mut cur_epoch, mut active, mut active_body, mut active_trail, mut inner_binds, mut stack,
-        )
+    let body_epoch = w.next_epoch
+    w.next_epoch += 1
+    if !scalar_is_open_let(env.open, id.to_u32(), mut w) {
+        w.let_done.insert(key, LetOpenDone { open: false, body_epoch })
+        scalar_push_let_cont(env, mut w, id, origin, false, body_epoch)
         return true
     }
-    let_frames.push(LetInitFrame {
+    w.let_frames.push(LetInitFrame {
         id,
-        from_body,
-        outer_epoch: cur_epoch,
+        origin,
+        outer_epoch: w.cur_epoch,
         body_epoch,
-        saved_binds: inner_binds.len(),
-        saved_stack: stack.len(),
-        saved_trail: active_trail.len(),
+        saved_binds: w.inner_binds.len(),
+        saved_open_binds: w.open_bind_count,
+        saved_shadows: w.shadow_frames.len(),
+        saved_stack: w.stack.len(),
+        saved_trail: w.active_trail.len(),
     })
-    sparse_id_set(mut let_active, id, .Visiting)
-    stack.push(.FinishLetInit)
-    stack.push(.Enter { id: value.id })
+    sparse_id_set(mut w.let_active, id, .Visiting)
+    w.stack.push(.FinishLetInit)
+    w.stack.push(.Enter { id: value.id })
     true
 }
 
 /// Whether `root` is a bare/open-local or result-linked compound untyped scalar literal expression
 /// that should defer to an open generic or `Self` slot so later arguments or fields can fix its
 /// type. Fully iterative (zero native recursion, one shared `inner_binds` stack without per-let
-/// cloning), memoized per `(id, epoch)`, and bounded by a shared O(n) step and child-edge budget
-/// (excluding linear lexical `scope` lookups and callee signature resolution). Returns `false` on
-/// budget exhaustion or cyclic graphs along traversed edges (including traversed open `let`
-/// initializer cycles; annotated `let` initializers are skipped for binding-openness inference but
-/// still traversed during loop-body break discovery).
+/// cloning), tracking shadowing from `let`, pattern arms (`match`/`try`/`let pat`/`for`),
+/// refutable `is` conditions (`&&` and negated `||`), and `loop` initializers (skipping binder
+/// collection when no open-literal local is visible). Memoized per `(id, epoch)` and bounded by a
+/// shared O(n + |pats|) step and child-edge budget (excluding linear `inner_binds`/`scope` lookups, callee
+/// signature resolution, and the one-time O(|open.entries|) unindexed-open-set build). Returns
+/// `false` on budget exhaustion or cyclic graphs along traversed edges (including traversed open
+/// `let` initializer cycles; annotated `let` initializers are skipped for binding-openness inference
+/// but still traversed during loop-body break discovery).
 priv fn scalar_open_lit_expr_in(env: Env, mut s: State, scope: [Binding], root: std.meta.Expr) -> bool {
     let n = env.d.exprs.len()
     if root.id >= n { return false }
@@ -2121,151 +2386,216 @@ priv fn scalar_open_lit_expr_in(env: Env, mut s: State, scope: [Binding], root: 
     if env.d.exprs[root.id] is .Local { name } {
         return scalar_local_is_open_lit(mut s, scope, [], name)
     }
-    let done_state: Set<EpochNodeKey> = Set.new()
-    let done_body: Set<EpochNodeKey> = Set.new()
-    let let_done: Map<EpochNodeKey, LetOpenDone> = Map.new()
-    let active: SparseIdTable<OpenLitVisit> = SparseIdTable { limit: n }
-    let active_body: SparseIdTable<OpenLitVisit> = SparseIdTable { limit: n }
-    let let_active: SparseIdTable<OpenLitVisit> = SparseIdTable { limit: n }
-    let active_trail: Vec<(bool, u64)> = []
-    let inner_binds: Vec<(str, bool)> = []
-    let lbm = LoopBodyMemo {
-        ft: SparseIdTable { limit: n },
-        bft: SparseIdTable { limit: n },
-        hb: SparseIdTable { limit: n },
+    let has_outer_open_lit: bool = for b in scope {
+        if scalar_local_id_is_open_lit(mut s, b.local) { break true }
+    } else { false }
+    let w = OpenLitWalk {
+        active: SparseIdTable { limit: n },
+        active_body: SparseIdTable { limit: n },
+        let_active: SparseIdTable { limit: n },
+        has_outer_open_lit,
+        lbm: LoopBodyMemo {
+            ft: SparseIdTable { limit: n },
+            bft: SparseIdTable { limit: n },
+            hb: SparseIdTable { limit: n },
+        },
+        stack: [.Enter { id: root.id }],
+        steps_left: (n + env.d.pats.len()) * 64 + 64,
     }
-    let let_frames: Vec<LetInitFrame> = []
-    let stack: Vec<OpenLitWalkStep> = [.Enter { id: root.id }]
-    let kids: Vec<std.meta.Expr> = []
-    let unindexed_built = false
-    let unindexed_lets: Set<u32> = Set.new()
-    let cur_epoch: u64 = 0
-    let next_epoch: u64 = 1
-    let steps_left: u64 = n * 64 + 64
-    while stack.len() > 0 {
-        if steps_left == 0 { return false }
-        steps_left -= 1
-        let step = stack.pop() ?? break
+    while w.stack.len() > 0 {
+        if w.steps_left == 0 { return false }
+        w.steps_left -= 1
+        let step = w.stack.pop() ?? break
         let fail_open = false
         match step {
             .Leave { id } => {
-                sparse_id_set(mut active, id, .Unseen)
-                let _ = (try active_trail.pop()).ok()
-                let _ = done_state.insert(EpochNodeKey { id, epoch: cur_epoch })
+                sparse_id_set(mut w.active, id, .Unseen)
+                let _ = (try w.active_trail.pop()).ok()
+                let _ = w.done_state.insert(EpochNodeKey { id, epoch: w.cur_epoch })
             }
             .LeaveLet { id, prev_epoch } => {
-                let _ = (try inner_binds.pop()).ok()
-                cur_epoch = prev_epoch
-                sparse_id_set(mut active, id, .Unseen)
-                let _ = (try active_trail.pop()).ok()
-                let _ = done_state.insert(EpochNodeKey { id, epoch: cur_epoch })
+                if (try w.inner_binds.pop()).ok() is .Some((_, true)) && w.open_bind_count > 0 {
+                    w.open_bind_count -= 1
+                }
+                w.cur_epoch = prev_epoch
+                sparse_id_set(mut w.active, id, .Unseen)
+                let _ = (try w.active_trail.pop()).ok()
+                let _ = w.done_state.insert(EpochNodeKey { id, epoch: w.cur_epoch })
             }
             .FinishLetInit => {
-                let .Some(frame) = (try let_frames.pop()).ok() else { return false }
-                cur_epoch = frame.outer_epoch
-                sparse_id_set(mut let_active, frame.id, .Unseen)
-                let_done.insert(
+                let .Some(frame) = (try w.let_frames.pop()).ok() else { return false }
+                w.cur_epoch = frame.outer_epoch
+                sparse_id_set(mut w.let_active, frame.id, .Unseen)
+                w.let_done.insert(
                     EpochNodeKey { id: frame.id, epoch: frame.outer_epoch },
                     LetOpenDone { open: true, body_epoch: frame.body_epoch },
                 )
-                scalar_push_let_cont(
-                    env, frame.id, frame.from_body, true, frame.body_epoch,
-                    mut cur_epoch, mut active, mut active_body, mut active_trail, mut inner_binds, mut stack,
-                )
+                scalar_push_let_cont(env, mut w, frame.id, frame.origin, true, frame.body_epoch)
+            }
+            .PushShadow { from, count } => {
+                if count > w.steps_left { return false }
+                w.steps_left -= count
+                w.shadow_frames.push((w.inner_binds.len(), w.cur_epoch))
+                for bi in from..(from + count) {
+                    w.inner_binds.push((w.bind_pool[bi].clone(), false))
+                }
+                w.cur_epoch = w.next_epoch
+                w.next_epoch += 1
+            }
+            .PopShadow => {
+                let .Some((saved_binds, prev_epoch)) = (try w.shadow_frames.pop()).ok() else { return false }
+                w.inner_binds.truncate(saved_binds)
+                w.cur_epoch = prev_epoch
             }
             .PushBodyLet { id, is_open, body_epoch } => {
                 if env.d.exprs[id] is .Let { name, .. } {
-                    inner_binds.push((name.clone(), is_open))
-                    cur_epoch = body_epoch
+                    w.inner_binds.push((name.clone(), is_open))
+                    if is_open { w.open_bind_count += 1 }
+                    w.cur_epoch = body_epoch
                 }
             }
             .LeaveBodyLet { id, prev_epoch } => {
-                let _ = (try inner_binds.pop()).ok()
-                cur_epoch = prev_epoch
-                sparse_id_set(mut active_body, id, .Unseen)
-                let _ = (try active_trail.pop()).ok()
-                let _ = done_body.insert(EpochNodeKey { id, epoch: cur_epoch })
+                if (try w.inner_binds.pop()).ok() is .Some((_, true)) && w.open_bind_count > 0 {
+                    w.open_bind_count -= 1
+                }
+                w.cur_epoch = prev_epoch
+                sparse_id_set(mut w.active_body, id, .Unseen)
+                let _ = (try w.active_trail.pop()).ok()
+                let _ = w.done_body.insert(EpochNodeKey { id, epoch: w.cur_epoch })
             }
             .LeaveBody { id } => {
-                sparse_id_set(mut active_body, id, .Unseen)
-                let _ = (try active_trail.pop()).ok()
-                let _ = done_body.insert(EpochNodeKey { id, epoch: cur_epoch })
+                sparse_id_set(mut w.active_body, id, .Unseen)
+                let _ = (try w.active_trail.pop()).ok()
+                let _ = w.done_body.insert(EpochNodeKey { id, epoch: w.cur_epoch })
             }
             .Enter { id } => {
                 if id >= n {
                     fail_open = true
-                } else if (sparse_id_get(active, id) ?? .Unseen) is .Visiting {
+                } else if (sparse_id_get(w.active, id) ?? .Unseen) is .Visiting {
                     return false
                 } else {
-                    let key = EpochNodeKey { id, epoch: cur_epoch }
-                    if done_state.contains(key) {
+                    let key = EpochNodeKey { id, epoch: w.cur_epoch }
+                    if w.done_state.contains(key) {
                         ()
                     } else if scalar_bare(env, std.meta.Expr { id }) {
-                        let _ = done_state.insert(key)
+                        let _ = w.done_state.insert(key)
                     } else if env.d.exprs[id] is .Local { name } {
-                        if scalar_local_is_open_lit(mut s, scope, inner_binds.view_of(), name) {
-                            let _ = done_state.insert(key)
+                        if scalar_local_is_open_lit(mut s, scope, w.inner_binds.view_of(), name) {
+                            let _ = w.done_state.insert(key)
                         } else {
                             fail_open = true
                         }
                     } else {
                         match env.d.exprs[id] {
                             .Let { value, .. } => {
-                                if !scalar_enter_let(
-                                    env, id, value, false, mut cur_epoch, mut next_epoch,
-                                    mut unindexed_built, mut unindexed_lets,
-                                    mut let_active, mut let_done, mut let_frames,
-                                    mut active, mut active_body, mut active_trail, mut inner_binds, mut stack,
-                                ) {
-                                    return false
-                                }
+                                if !scalar_enter_let(env, mut w, id, value, .Result) { return false }
                             }
-                            .TailLoop { body, .. } => {
-                                let pred_hard_fail = false
-                                let has_br = expr_pred_eval_one_budgeted(
-                                    env, .HasBreak, body, mut lbm.hb, mut steps_left, mut pred_hard_fail,
-                                )
-                                if pred_hard_fail { return false }
-                                let can_ft = if has_br {
-                                    expr_pred_eval_budgeted(
-                                        env, .Fallthrough, body, mut lbm.ft, mut lbm.bft,
-                                        mut steps_left, mut pred_hard_fail,
-                                    )
-                                } else {
-                                    false
+                            .Destructure { pattern, body, .. } => {
+                                if !scalar_charge_edges(mut w, env.d.exprs[id]) { return false }
+                                sparse_id_set(mut w.active, id, .Visiting)
+                                w.active_trail.push((.Result, id))
+                                w.stack.push(.Leave { id })
+                                let from = w.bind_pool.len()
+                                if scalar_walk_has_open_bind(w) {
+                                    if !scalar_collect_pat_binds(env, pattern, mut w) { return false }
                                 }
-                                if pred_hard_fail { return false }
-                                if !has_br || can_ft {
+                                scalar_push_shadowed(mut w, .Enter { id: body.id }, .None, from)
+                            }
+                            .If { cond, then_branch, else_branch } => {
+                                if !scalar_charge_edges(mut w, env.d.exprs[id]) { return false }
+                                sparse_id_set(mut w.active, id, .Visiting)
+                                w.active_trail.push((.Result, id))
+                                w.stack.push(.Leave { id })
+                                w.stack.push(.Enter { id: else_branch.id })
+                                let from = w.bind_pool.len()
+                                if scalar_walk_has_open_bind(w) {
+                                    if !scalar_collect_cond_binds(env, cond, mut w) { return false }
+                                }
+                                scalar_push_shadowed(mut w, .Enter { id: then_branch.id }, .None, from)
+                            }
+                            .Match { arms, .. } => {
+                                if !scalar_charge_edges(mut w, env.d.exprs[id]) { return false }
+                                if arms.len() == 0 {
                                     fail_open = true
                                 } else {
-                                    sparse_id_set(mut active, id, .Visiting)
-                                    active_trail.push((false, id))
-                                    stack.push(.Leave { id })
-                                    stack.push(.EnterBody { id: body.id })
+                                    sparse_id_set(mut w.active, id, .Visiting)
+                                    w.active_trail.push((.Result, id))
+                                    w.stack.push(.Leave { id })
+                                    let i = arms.len()
+                                    while i > 0 {
+                                        i -= 1
+                                        let from = w.bind_pool.len()
+                                        if scalar_walk_has_open_bind(w) {
+                                            if !scalar_collect_pat_binds(env, arms[i].pat, mut w) { return false }
+                                        }
+                                        scalar_push_shadowed(mut w, .Enter { id: arms[i].body.id }, .None, from)
+                                    }
+                                }
+                            }
+                            .Try { body, arms, .. } => {
+                                if !scalar_charge_edges(mut w, env.d.exprs[id]) { return false }
+                                sparse_id_set(mut w.active, id, .Visiting)
+                                w.active_trail.push((.Result, id))
+                                w.stack.push(.Leave { id })
+                                let i = arms.len()
+                                while i > 0 {
+                                    i -= 1
+                                    let from = w.bind_pool.len()
+                                    if scalar_walk_has_open_bind(w) {
+                                        if !scalar_collect_pat_binds(env, arms[i].pat, mut w) { return false }
+                                    }
+                                    scalar_push_shadowed(mut w, .Enter { id: arms[i].body.id }, .None, from)
+                                }
+                                w.stack.push(.Enter { id: body.id })
+                            }
+                            .TailLoop { inits, body } => {
+                                match expr_has_break_budgeted(env, body, mut w.lbm.hb, mut w.steps_left) {
+                                    .HardFail => return false
+                                    .False => { fail_open = true }
+                                    .True => match expr_pred_eval_budgeted(
+                                        env, .Fallthrough, body, mut w.lbm.ft, mut w.lbm.bft, mut w.steps_left,
+                                    ) {
+                                        .HardFail => return false
+                                        .True => { fail_open = true }
+                                        .False => {
+                                            sparse_id_set(mut w.active, id, .Visiting)
+                                            w.active_trail.push((.Result, id))
+                                            w.stack.push(.Leave { id })
+                                            let from = w.bind_pool.len()
+                                            if scalar_walk_has_open_bind(w) && inits.len() > 0 {
+                                                if inits.len() > w.steps_left { return false }
+                                                w.steps_left -= inits.len()
+                                                for init in inits { w.bind_pool.push(init.name.clone()) }
+                                            }
+                                            scalar_push_shadowed(mut w, .EnterBody { id: body.id }, .None, from)
+                                        }
+                                    }
                                 }
                             }
                             .For { each } => match each.else_body {
                                 .Some(eb) => {
-                                    sparse_id_set(mut active, id, .Visiting)
-                                    active_trail.push((false, id))
-                                    stack.push(.Leave { id })
-                                    stack.push(.Enter { id: eb.id })
-                                    stack.push(.EnterBody { id: each.body.id })
+                                    sparse_id_set(mut w.active, id, .Visiting)
+                                    w.active_trail.push((.Result, id))
+                                    w.stack.push(.Leave { id })
+                                    w.stack.push(.Enter { id: eb.id })
+                                    let from = w.bind_pool.len()
+                                    if scalar_walk_has_open_bind(w) {
+                                        if !scalar_collect_pat_binds(env, each.binder, mut w) { return false }
+                                    }
+                                    scalar_push_shadowed(mut w, .EnterBody { id: each.body.id }, .None, from)
                                 }
                                 .None => { fail_open = true }
                             }
                             _ => {
-                                let edge_cost = scalar_node_edge_cost(env.d.exprs[id])
-                                if edge_cost > steps_left { return false }
-                                steps_left -= edge_cost
-                                kids.truncate(0)
-                                if !scalar_open_lit_non_loop_children(env, env.d.exprs[id], mut kids) {
+                                if !scalar_charge_edges(mut w, env.d.exprs[id]) { return false }
+                                w.kids.truncate(0)
+                                if !scalar_open_lit_non_loop_children(env, env.d.exprs[id], mut w.kids) {
                                     fail_open = true
                                 } else {
-                                    sparse_id_set(mut active, id, .Visiting)
-                                    active_trail.push((false, id))
-                                    stack.push(.Leave { id })
-                                    for ch in kids { stack.push(.Enter { id: ch.id }) }
+                                    sparse_id_set(mut w.active, id, .Visiting)
+                                    w.active_trail.push((.Result, id))
+                                    w.stack.push(.Leave { id })
+                                    for ch in w.kids { w.stack.push(.Enter { id: ch.id }) }
                                 }
                             }
                         }
@@ -2275,56 +2605,136 @@ priv fn scalar_open_lit_expr_in(env: Env, mut s: State, scope: [Binding], root: 
             .EnterBody { id } => {
                 if id >= n {
                     fail_open = true
-                } else if (sparse_id_get(active_body, id) ?? .Unseen) is .Visiting {
+                } else if (sparse_id_get(w.active_body, id) ?? .Unseen) is .Visiting {
                     return false
                 } else {
-                    let key = EpochNodeKey { id, epoch: cur_epoch }
-                    if done_body.contains(key) {
+                    let key = EpochNodeKey { id, epoch: w.cur_epoch }
+                    if w.done_body.contains(key) {
                         ()
-                    } else if env.d.exprs[id] is .Let { value, .. } {
-                        if !scalar_enter_let(
-                            env, id, value, true, mut cur_epoch, mut next_epoch,
-                            mut unindexed_built, mut unindexed_lets,
-                            mut let_active, mut let_done, mut let_frames,
-                            mut active, mut active_body, mut active_trail, mut inner_binds, mut stack,
-                        ) {
-                            return false
-                        }
                     } else {
-                        let edge_cost = scalar_node_edge_cost(env.d.exprs[id])
-                        if edge_cost > steps_left { return false }
-                        steps_left -= edge_cost
-                        sparse_id_set(mut active_body, id, .Visiting)
-                        active_trail.push((true, id))
-                        stack.push(.LeaveBody { id })
-                        kids.truncate(0)
-                        if loop_break_scan_children(env.d.exprs[id], mut kids) is .Some(bval) {
-                            stack.push(.Enter { id: bval.id })
+                        match env.d.exprs[id] {
+                            .Let { value, .. } => {
+                                if !scalar_enter_let(env, mut w, id, value, .LoopBody) { return false }
+                            }
+                            .Destructure { value, else_body, pattern, body, .. } => {
+                                if !scalar_charge_edges(mut w, env.d.exprs[id]) { return false }
+                                sparse_id_set(mut w.active_body, id, .Visiting)
+                                w.active_trail.push((.LoopBody, id))
+                                w.stack.push(.LeaveBody { id })
+                                let from = w.bind_pool.len()
+                                if scalar_walk_has_open_bind(w) {
+                                    if !scalar_collect_pat_binds(env, pattern, mut w) { return false }
+                                }
+                                scalar_push_shadowed(mut w, .EnterBody { id: body.id }, .None, from)
+                                if else_body is .Some(eb) { w.stack.push(.EnterBody { id: eb.id }) }
+                                w.stack.push(.EnterBody { id: value.id })
+                            }
+                            .If { cond, then_branch, else_branch } => {
+                                if !scalar_charge_edges(mut w, env.d.exprs[id]) { return false }
+                                sparse_id_set(mut w.active_body, id, .Visiting)
+                                w.active_trail.push((.LoopBody, id))
+                                w.stack.push(.LeaveBody { id })
+                                w.stack.push(.EnterBody { id: else_branch.id })
+                                if !scalar_schedule_body_cond_chain(env, mut w, cond, .True, .Some(then_branch)) {
+                                    return false
+                                }
+                            }
+                            .Binary { op: .And, .. } => {
+                                if !scalar_charge_edges(mut w, env.d.exprs[id]) { return false }
+                                sparse_id_set(mut w.active_body, id, .Visiting)
+                                w.active_trail.push((.LoopBody, id))
+                                w.stack.push(.LeaveBody { id })
+                                if !scalar_schedule_body_cond_chain(env, mut w, std.meta.Expr { id }, .True, .None) {
+                                    return false
+                                }
+                            }
+                            .Binary { op: .Or, .. } => {
+                                if !scalar_charge_edges(mut w, env.d.exprs[id]) { return false }
+                                sparse_id_set(mut w.active_body, id, .Visiting)
+                                w.active_trail.push((.LoopBody, id))
+                                w.stack.push(.LeaveBody { id })
+                                if !scalar_schedule_body_cond_chain(env, mut w, std.meta.Expr { id }, .False, .None) {
+                                    return false
+                                }
+                            }
+                            .Match { scrutinee, arms } => {
+                                if !scalar_charge_edges(mut w, env.d.exprs[id]) { return false }
+                                sparse_id_set(mut w.active_body, id, .Visiting)
+                                w.active_trail.push((.LoopBody, id))
+                                w.stack.push(.LeaveBody { id })
+                                let i = arms.len()
+                                while i > 0 {
+                                    i -= 1
+                                    let from = w.bind_pool.len()
+                                    if scalar_walk_has_open_bind(w) {
+                                        if !scalar_collect_pat_binds(env, arms[i].pat, mut w) { return false }
+                                    }
+                                    let guard_step: Option<OpenLitWalkStep> = if arms[i].has_guard {
+                                        .Some(.EnterBody { id: arms[i].guard.id })
+                                    } else {
+                                        .None
+                                    }
+                                    scalar_push_shadowed(mut w, .EnterBody { id: arms[i].body.id }, guard_step, from)
+                                }
+                                w.stack.push(.EnterBody { id: scrutinee.id })
+                            }
+                            .Try { body, arms, .. } => {
+                                if !scalar_charge_edges(mut w, env.d.exprs[id]) { return false }
+                                sparse_id_set(mut w.active_body, id, .Visiting)
+                                w.active_trail.push((.LoopBody, id))
+                                w.stack.push(.LeaveBody { id })
+                                let i = arms.len()
+                                while i > 0 {
+                                    i -= 1
+                                    let from = w.bind_pool.len()
+                                    if scalar_walk_has_open_bind(w) {
+                                        if !scalar_collect_pat_binds(env, arms[i].pat, mut w) { return false }
+                                    }
+                                    let guard_step: Option<OpenLitWalkStep> = if arms[i].has_guard {
+                                        .Some(.EnterBody { id: arms[i].guard.id })
+                                    } else {
+                                        .None
+                                    }
+                                    scalar_push_shadowed(mut w, .EnterBody { id: arms[i].body.id }, guard_step, from)
+                                }
+                                w.stack.push(.EnterBody { id: body.id })
+                            }
+                            _ => {
+                                if !scalar_charge_edges(mut w, env.d.exprs[id]) { return false }
+                                sparse_id_set(mut w.active_body, id, .Visiting)
+                                w.active_trail.push((.LoopBody, id))
+                                w.stack.push(.LeaveBody { id })
+                                w.kids.truncate(0)
+                                if loop_break_scan_children(env.d.exprs[id], mut w.kids) is .Some(bval) {
+                                    w.stack.push(.Enter { id: bval.id })
+                                }
+                                for ch in w.kids { w.stack.push(.EnterBody { id: ch.id }) }
+                            }
                         }
-                        for ch in kids { stack.push(.EnterBody { id: ch.id }) }
                     }
                 }
             }
         }
         if fail_open {
-            let .Some(frame) = (try let_frames.pop()).ok() else { return false }
-            while active_trail.len() > frame.saved_trail {
-                let (is_body, tid) = active_trail.pop() ?? break
-                if is_body { sparse_id_set(mut active_body, tid, .Unseen) }
-                else { sparse_id_set(mut active, tid, .Unseen) }
+            let .Some(frame) = (try w.let_frames.pop()).ok() else { return false }
+            while w.active_trail.len() > frame.saved_trail {
+                let (orig, tid) = w.active_trail.pop() ?? break
+                match orig {
+                    .LoopBody => sparse_id_set(mut w.active_body, tid, .Unseen)
+                    .Result => sparse_id_set(mut w.active, tid, .Unseen)
+                }
             }
-            inner_binds.truncate(frame.saved_binds)
-            stack.truncate(frame.saved_stack)
-            cur_epoch = frame.outer_epoch
-            sparse_id_set(mut let_active, frame.id, .Unseen)
-            let_done.insert(
+            w.inner_binds.truncate(frame.saved_binds)
+            w.open_bind_count = frame.saved_open_binds
+            w.shadow_frames.truncate(frame.saved_shadows)
+            w.stack.truncate(frame.saved_stack)
+            w.cur_epoch = frame.outer_epoch
+            sparse_id_set(mut w.let_active, frame.id, .Unseen)
+            w.let_done.insert(
                 EpochNodeKey { id: frame.id, epoch: frame.outer_epoch },
                 LetOpenDone { open: false, body_epoch: frame.body_epoch },
             )
-            scalar_push_let_cont(
-                env, frame.id, frame.from_body, false, frame.body_epoch,
-                mut cur_epoch, mut active, mut active_body, mut active_trail, mut inner_binds, mut stack,
-            )
+            scalar_push_let_cont(env, mut w, frame.id, frame.origin, false, frame.body_epoch)
         }
     }
     true
@@ -2401,7 +2811,7 @@ priv fn scalar_open_lit_facts(
     peers: [(std.meta.Expr, std.meta.Expr)],
     op_ctx: ScalarCtx,
 ) -> Option<ScalarPeerFacts> {
-    if peers.len() == 0 && !op_ctx.need_signed && !op_ctx.need_int { return .None }
+    if peers.len() == 0 && !scalar_ctx_has_hint(op_ctx) { return .None }
     let n = env.d.exprs.len()
     let facts = ScalarPeerFacts { need_signed: op_ctx.need_signed, need_int: op_ctx.need_int }
     let seen: SparseIdTable<OpenLitVisit> = SparseIdTable { limit: n }
