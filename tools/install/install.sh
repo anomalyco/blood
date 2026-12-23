@@ -240,6 +240,27 @@ download_asset() {
   die "could not download $file from release $tag of $r (tried curl and gh release download)"
 }
 
+probe_mv_swap_flag() {
+  probe_base=$1
+  mv_swap_flag="ln"
+  for cand in -Tf -hf; do
+    rm -rf "$probe_base/p"
+    mkdir -p "$probe_base/p/d"
+    : > "$probe_base/p/f"
+    ln -s d "$probe_base/p/dst"
+    ln -s f "$probe_base/p/src"
+    if mv "$cand" "$probe_base/p/src" "$probe_base/p/dst" >/dev/null 2>&1 \
+      && [ ! -L "$probe_base/p/src" ] \
+      && [ -L "$probe_base/p/dst" ] \
+      && [ -f "$probe_base/p/dst" ] \
+      && [ ! -L "$probe_base/p/d/src" ]; then
+      mv_swap_flag=$cand
+      break
+    fi
+  done
+  rm -rf "$probe_base/p"
+}
+
 swap_symlink() {
   target=$1
   link_path=$2
@@ -248,17 +269,23 @@ swap_symlink() {
   if [ -e "$link_path" ] && [ ! -L "$link_path" ]; then
     die "refusing to overwrite existing non-symlink $link_path"
   fi
-  tdir=$(mktemp -d "$parent/.tc-link.XXXXXX")
-  ln -s "$target" "$tdir/link"
-  if [ "$(uname -s)" = "Darwin" ]; then
-    mv -hf "$tdir/link" "$link_path"
-  elif mv -Tf "$tdir/link" "$link_path" 2>/dev/null; then
-    :
-  else
-    rm -f "$tdir/link"
-    ln -sfn "$target" "$link_path"
+  if [ -z "${mv_swap_flag:-}" ] || [ "$mv_swap_flag" != "ln" ]; then
+    tdir=$(mktemp -d "$parent/.tc-link.XXXXXX")
+    swap_tmp=$tdir
+    if [ -z "${mv_swap_flag:-}" ]; then
+      probe_mv_swap_flag "$tdir"
+    fi
   fi
-  rmdir "$tdir" 2>/dev/null || rm -rf "$tdir"
+  if [ "$mv_swap_flag" = "ln" ]; then
+    ln -sfn "$target" "$link_path"
+  else
+    ln -s "$target" "$tdir/link"
+    mv "$mv_swap_flag" "$tdir/link" "$link_path"
+  fi
+  if [ -n "${swap_tmp:-}" ]; then
+    rmdir "$swap_tmp" 2>/dev/null || rm -rf "$swap_tmp"
+    swap_tmp=""
+  fi
 }
 
 normalize_root_tail() {
@@ -385,22 +412,24 @@ main() {
 
   dl_tmp=""
   stage_tmp=""
+  swap_tmp=""
   list_tmp=""
   verb_tmp=""
   tar_tmp=""
   lock_dir=""
+  mv_swap_flag=""
   cleanup() {
     rc=$?
     for f in "$list_tmp" "$verb_tmp" "$tar_tmp"; do
       [ -n "$f" ] && rm -f "$f" 2>/dev/null || :
     done
-    for d in "$dl_tmp" "$stage_tmp"; do
+    for d in "$dl_tmp" "$stage_tmp" "$swap_tmp"; do
       if [ -n "$d" ] && [ ! -L "$d" ] && [ -d "$d" ]; then
         find -P "$d" -type d -exec chmod u+w {} + 2>/dev/null || :
         rm -rf "$d" 2>/dev/null || :
       fi
     done
-    if [ -n "$lock_dir" ] && [ -d "$lock_dir" ]; then
+    if [ -n "$lock_dir" ] && [ ! -L "$lock_dir" ] && [ -d "$lock_dir" ]; then
       rmdir "$lock_dir" 2>/dev/null || :
     fi
     return "$rc"
@@ -480,9 +509,14 @@ main() {
     chmod 0755 "$stage_tmp"
 
     # Serialize publication per version using an atomic POSIX mkdir lock.
-    want_lock="$root/toolchains/.install-$ver.lock"
+    # Uses a distinct .lock.d directory so it does not collide with the compiler's
+    # persistent regular flock file at .install-<ver>.lock.
+    want_lock="$root/toolchains/.install-$ver.lock.d"
     tries=0
     while ! mkdir "$want_lock" 2>/dev/null; do
+      if [ -L "$want_lock" ] || { [ -e "$want_lock" ] && [ ! -d "$want_lock" ]; }; then
+        die "install lock path $want_lock exists and is not a directory"
+      fi
       tries=$((tries + 1))
       if [ "$tries" -ge 300 ]; then
         die "timed out waiting for install lock $want_lock (remove if stale)"
@@ -498,9 +532,20 @@ main() {
         find -P "$target_dir" -type d -exec chmod u+w {} + 2>/dev/null || :
         rm -rf "$target_dir"
       fi
+      stage_base=${stage_tmp##*/}
       mv "$stage_tmp" "$target_dir"
       stage_tmp=""
-      say "Installed blood $ver to $target_dir"
+      if [ -e "$target_dir/$stage_base" ] || [ -L "$target_dir/$stage_base" ]; then
+        find -P "$target_dir/$stage_base" -type d -exec chmod u+w {} + 2>/dev/null || :
+        rm -rf "$target_dir/$stage_base" 2>/dev/null || :
+        if is_install_complete "$target_dir" && is_provenance_match "$target_dir" "$repo"; then
+          say "blood $ver was installed concurrently at $target_dir"
+        else
+          die "concurrent installation raced while publishing $target_dir; please retry"
+        fi
+      else
+        say "Installed blood $ver to $target_dir"
+      fi
     fi
     rmdir "$lock_dir" 2>/dev/null || :
     lock_dir=""

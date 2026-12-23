@@ -249,7 +249,7 @@ err14=$(PATH="$tmp/bin14:$PATH" HOME="$fake_home" sh "$INSTALLER" --repo example
 printf '%s\n' "$err14" | grep -q "returned error: 403" || { echo "FAIL: curl stderr was swallowed: $err14" >&2; exit 1; }
 
 # 15. SIGINT during lock wait exits 130, stops executing, and cleans up staging/temp files
-mkdir -p "$tmp/bin15" "$tmp/tmp15" "$tmp/r15/toolchains/.install-0.0.99.lock"
+mkdir -p "$tmp/bin15" "$tmp/tmp15" "$tmp/r15/toolchains/.install-0.0.99.lock.d"
 cat > "$tmp/bin15/sleep" <<'SLEEP15'
 #!/bin/sh
 kill -INT "$PPID"
@@ -261,7 +261,7 @@ PATH="$tmp/bin15:$PATH" TMPDIR="$tmp/tmp15" HOME="$fake_home" \
   sh "$INSTALLER" --version 0.0.99 --root "$tmp/r15" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" >/dev/null 2>&1 || rc15=$?
 [ "$rc15" -eq 130 ] || { echo "FAIL: expected exit 130 on SIGINT, got $rc15" >&2; exit 1; }
 [ ! -e "$tmp/r15/toolchains/v0.0.99" ] || { echo "FAIL: continued installing after SIGINT" >&2; exit 1; }
-[ -d "$tmp/r15/toolchains/.install-0.0.99.lock" ] || { echo "FAIL: removed lock it did not own" >&2; exit 1; }
+[ -d "$tmp/r15/toolchains/.install-0.0.99.lock.d" ] || { echo "FAIL: removed lock it did not own" >&2; exit 1; }
 leftover=$(find "$tmp/r15/toolchains" -name '.stage-*' && find "$tmp/tmp15" \( -name 'blood-tar*' -o -name 'blood-install*' \))
 [ -z "$leftover" ] || { echo "FAIL: left temp/staging files after SIGINT: $leftover" >&2; exit 1; }
 
@@ -628,4 +628,113 @@ printf '%s  blood-0.0.92-%s.tar.gz\n' "$(sha_of "$arch29_ok")" "$host" > "$tmp/S
 [ "$(readlink "$tmp/r28/default")" = "toolchains/v0.0.92" ] || { echo "FAIL: valid env-isolated smoke install failed" >&2; exit 1; }
 [ ! -e "$tmp/r28/toolchains/v0.0.92/.smoke.err" ] || { echo "FAIL: left .smoke.err in published toolchain" >&2; exit 1; }
 
-echo "ok: install_sh_test (29/29)"
+# 30. Leftover compiler flock file (.install-<ver>.lock) does not block install.sh; non-dir .lock.d fails fast
+mkdir -p "$tmp/r30/toolchains" "$tmp/bin30"
+: > "$tmp/r30/toolchains/.install-0.0.99.lock"
+cat > "$tmp/bin30/sleep" <<'SLEEP30'
+#!/bin/sh
+echo "FAIL: sleep should not be called" >&2
+exit 99
+SLEEP30
+chmod +x "$tmp/bin30/sleep"
+PATH="$tmp/bin30:$PATH" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.99 --root "$tmp/r30" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" >/dev/null
+[ -x "$tmp/r30/toolchains/v0.0.99/blood" ] || { echo "FAIL: blocked by leftover .install-0.0.99.lock file" >&2; exit 1; }
+[ -f "$tmp/r30/toolchains/.install-0.0.99.lock" ] && [ ! -L "$tmp/r30/toolchains/.install-0.0.99.lock" ] || { echo "FAIL: disturbed compiler flock file" >&2; exit 1; }
+[ ! -e "$tmp/r30/toolchains/.install-0.0.99.lock.d" ] || { echo "FAIL: left .install-0.0.99.lock.d behind" >&2; exit 1; }
+mkdir -p "$tmp/r30b/toolchains" "$tmp/r30c/toolchains" "$tmp/r30c-target"
+: > "$tmp/r30b/toolchains/.install-0.0.99.lock.d"
+rc30b=0
+err30b=$(PATH="$tmp/bin30:$PATH" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.99 --root "$tmp/r30b" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" 2>&1) || rc30b=$?
+[ "$rc30b" -ne 0 ] || { echo "FAIL: succeeded despite non-directory .lock.d" >&2; exit 1; }
+printf '%s\n' "$err30b" | grep -q "exists and is not a directory" || { echo "FAIL: wrong non-dir lock.d diagnostic: $err30b" >&2; exit 1; }
+ln -s "$tmp/r30c-target" "$tmp/r30c/toolchains/.install-0.0.99.lock.d"
+rc30c=0
+err30c=$(PATH="$tmp/bin30:$PATH" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.99 --root "$tmp/r30c" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" 2>&1) || rc30c=$?
+[ "$rc30c" -ne 0 ] || { echo "FAIL: succeeded despite symlinked .lock.d" >&2; exit 1; }
+printf '%s\n' "$err30c" | grep -q "exists and is not a directory" || { echo "FAIL: wrong symlink lock.d diagnostic: $err30c" >&2; exit 1; }
+
+# 31. macOS with GNU-style mv on PATH (accepts -Tf, rejects -h) installs and upgrades atomically
+mkdir -p "$tmp/bin31" "$tmp/mac-fixture"
+real_mv=$(command -v mv)
+real_uname=$(command -v uname)
+if [ "$(uname -s)" = "Darwin" ]; then
+  host_mv_flag="-hf"
+else
+  host_mv_flag="-Tf"
+fi
+cat > "$tmp/bin31/uname" <<UNAME31
+#!/bin/sh
+case "\$*" in
+  -sm) printf 'Darwin arm64\n' ;;
+  -s) printf 'Darwin\n' ;;
+  -m) printf 'arm64\n' ;;
+  *) exec "$real_uname" "\$@" ;;
+esac
+UNAME31
+cat > "$tmp/bin31/mv" <<MV31
+#!/bin/sh
+case "\${1:-}" in
+  -h|-hf|-fh)
+    echo "mv: invalid option -- 'h'" >&2
+    exit 1
+    ;;
+  -Tf|-fT)
+    shift
+    exec "$real_mv" $host_mv_flag "\$@"
+    ;;
+  *)
+    exec "$real_mv" "\$@"
+    ;;
+esac
+MV31
+chmod +x "$tmp/bin31/uname" "$tmp/bin31/mv"
+arch99_mac="$tmp/mac-fixture/blood-0.0.99-macos-arm64.tar.gz"
+arch100_mac="$tmp/mac-fixture/blood-0.0.100-macos-arm64.tar.gz"
+cp "$arch99" "$arch99_mac"
+cp "$arch100" "$arch100_mac"
+printf '%s  blood-0.0.99-macos-arm64.tar.gz\n%s  blood-0.0.100-macos-arm64.tar.gz\n' \
+  "$(sha_of "$arch99_mac")" "$(sha_of "$arch100_mac")" > "$tmp/mac-fixture/SHA256SUMS.txt"
+PATH="$tmp/bin31:$PATH" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.99 --root "$tmp/r31" --archive "$arch99_mac" --checksums "$tmp/mac-fixture/SHA256SUMS.txt" >/dev/null
+[ "$(readlink "$tmp/r31/default")" = "toolchains/v0.0.99" ] || { echo "FAIL: GNU mv on Darwin failed initial default symlink" >&2; exit 1; }
+[ "$(readlink "$tmp/r31/bin/blood")" = "../default/blood" ] || { echo "FAIL: GNU mv on Darwin failed bin/blood symlink" >&2; exit 1; }
+PATH="$tmp/bin31:$PATH" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.100 --root "$tmp/r31" --archive "$arch100_mac" --checksums "$tmp/mac-fixture/SHA256SUMS.txt" >/dev/null
+[ "$(readlink "$tmp/r31/default")" = "toolchains/v0.0.100" ] || { echo "FAIL: GNU mv on Darwin failed upgrade default symlink" >&2; exit 1; }
+[ ! -e "$tmp/r31/toolchains/v0.0.99/link" ] && [ ! -L "$tmp/r31/toolchains/v0.0.99/link" ] || { echo "FAIL: GNU mv on Darwin left stray link in v0.0.99" >&2; exit 1; }
+leftover31=$(find "$tmp/r31" -name '.tc-link.*')
+[ -z "$leftover31" ] || { echo "FAIL: GNU mv on Darwin left .tc-link.* behind: $leftover31" >&2; exit 1; }
+
+# 32. mv without -T and with -h acting as --help (exit 0 without moving) falls back cleanly to ln -sfn
+mkdir -p "$tmp/bin32"
+cat > "$tmp/bin32/mv" <<MV32
+#!/bin/sh
+case "\${1:-}" in
+  -Tf|-fT)
+    echo "mv: illegal option -- T" >&2
+    exit 1
+    ;;
+  -hf|-fh|-h)
+    echo "usage: mv source target"
+    exit 0
+    ;;
+  *)
+    exec "$real_mv" "\$@"
+    ;;
+esac
+MV32
+chmod +x "$tmp/bin32/mv"
+PATH="$tmp/bin32:$PATH" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.99 --root "$tmp/r32" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" >/dev/null
+[ "$(readlink "$tmp/r32/default")" = "toolchains/v0.0.99" ] || { echo "FAIL: fallback ln -sfn failed initial default symlink" >&2; exit 1; }
+PATH="$tmp/bin32:$PATH" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.100 --root "$tmp/r32" --archive "$arch100" --checksums "$tmp/SHA256SUMS.txt" >/dev/null
+[ "$(readlink "$tmp/r32/default")" = "toolchains/v0.0.100" ] || { echo "FAIL: fallback ln -sfn failed upgrade default symlink" >&2; exit 1; }
+[ ! -e "$tmp/r32/toolchains/v0.0.99/link" ] && [ ! -L "$tmp/r32/toolchains/v0.0.99/link" ] || { echo "FAIL: fallback ln -sfn left stray link in v0.0.99" >&2; exit 1; }
+leftover32=$(find "$tmp/r32" -name '.tc-link.*')
+[ -z "$leftover32" ] || { echo "FAIL: fallback ln -sfn left .tc-link.* behind: $leftover32" >&2; exit 1; }
+
+echo "ok: install_sh_test (32/32)"
