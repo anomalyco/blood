@@ -959,13 +959,15 @@ static CTFontRef get_font_locked(UiMetal *m, uint16_t size_milli, uint8_t face) 
         // CoreText's fixed-pitch UI font resolves to Menlo on macOS, so use it only as a fallback.
         // CTFontCreateWithName never answers NULL for a name it lacks: it substitutes another face.
         system_face = true;
+        @autoreleasepool {
 #if TARGET_OS_IOS
-        UIFont *mono = [UIFont monospacedSystemFontOfSize:pt weight:UIFontWeightRegular];
-        if (mono) base = (__bridge_retained CTFontRef)mono;
+            UIFont *mono = [UIFont monospacedSystemFontOfSize:pt weight:UIFontWeightRegular];
+            if (mono) base = (__bridge_retained CTFontRef)mono;
 #else
-        NSFont *mono = [NSFont monospacedSystemFontOfSize:pt weight:NSFontWeightRegular];
-        if (mono) base = (__bridge_retained CTFontRef)mono;
+            NSFont *mono = [NSFont monospacedSystemFontOfSize:pt weight:NSFontWeightRegular];
+            if (mono) base = (__bridge_retained CTFontRef)mono;
 #endif
+        }
         if (!base) base = CTFontCreateUIFontForLanguage(kCTFontUIFontUserFixedPitch, pt, NULL);
         if (!base) base = CTFontCreateWithName(CFSTR("Menlo-Regular"), pt, NULL);
     } else if (face == FACE_LIGHT) {
@@ -1242,7 +1244,8 @@ static uint16_t txb_size_milli(float size_pt) {
 }
 
 // CoreText ascent, descent (positive), leading and cap height in points of slot `face` at
-// exactly `size_pt`, from the same CTFont TextRun drawing uses. No Objective-C objects.
+// exactly `size_pt`, from the same CTFont TextRun drawing uses (unbound FACE_MONO drains its own
+// autorelease pool on a cache miss).
 bool ui_metal_font_metrics(UiMetal *m, float size_pt, uint32_t face, float out[4]) {
     if (!m || !out) return false;
     uint16_t sm = txb_size_milli(size_pt);

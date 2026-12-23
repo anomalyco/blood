@@ -910,8 +910,8 @@ static bool verify_system_mono(void) {
     float wi = ui_metal_measure_text(m, narrow, sizeof(narrow) - 1u, 14.0f, 4u, NULL, 0);
     float ww = ui_metal_measure_text(m, wide, sizeof(wide) - 1u, 14.0f, 4u, NULL, 0);
     float wm = ui_metal_measure_text(m, modifiers, sizeof(modifiers) - 1u, 14.0f, 4u, NULL, 0);
-    bool sf_mono = named && (strncmp(name, ".AppleSystemUIFontMonospaced", 28u) == 0 || strstr(name, "SFMono") != NULL);
-    bool ok = sf_mono && strcmp(name, "Menlo-Regular") != 0 &&
+    bool sf_mono = named && (strcmp(name, ".AppleSystemUIFontMonospaced-Regular") == 0 || strcmp(name, "SFMono-Regular") == 0);
+    bool ok = sf_mono &&
               isfinite(wi) && wi > 0.0f && fabsf(wi - ww) <= 0.01f &&
               isfinite(wm) && wm > 0.0f && fabsf(wm * 2.0f - wi) <= 0.01f;
     if (!ok) fprintf(stderr, "system_mono failed: name=%s iiii=%f WWWW=%f modifiers=%f\n", name, wi, ww, wm);
