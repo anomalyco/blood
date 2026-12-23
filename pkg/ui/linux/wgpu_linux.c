@@ -60,6 +60,32 @@ typedef struct {
     WGPUBindGroup   group;
 } Image;
 
+// Refcounted device-lost latch shared by UiGpu and async wait states (DeviceWait, MapWait) whose
+// WGPUDevice or WGPUBuffer can outlive UiGpu and still hold a cloned ErrorSink. wgpu-native v29
+// invokes deviceLostCallbackInfo 0..N times while any handle is live and never on normal drop, so
+// the callback only sets `lost` and owns no ref; each handle-holder releases its GPU handle first.
+typedef struct {
+    atomic_uint refs;
+    atomic_bool lost;
+} DeviceLost;
+
+static DeviceLost *device_lost_retain(DeviceLost *dl) {
+    if (dl) atomic_fetch_add_explicit(&dl->refs, 1u, memory_order_relaxed);
+    return dl;
+}
+
+static void device_lost_release(DeviceLost *dl) {
+    if (dl && atomic_fetch_sub_explicit(&dl->refs, 1u, memory_order_acq_rel) == 1u) {
+        free(dl);
+    }
+}
+
+static void on_device_lost(WGPUDevice const *d, WGPUDeviceLostReason reason, WGPUStringView msg, void *u1, void *u2) {
+    (void)d; (void)reason; (void)msg; (void)u2;
+    DeviceLost *dl = (DeviceLost *)u1;
+    if (dl) atomic_store_explicit(&dl->lost, true, memory_order_release);
+}
+
 struct UiGpu {
     UiLinuxPostPass     post_next;
     void               *post_ctx;
@@ -105,7 +131,8 @@ struct UiGpu {
     uint64_t            max_buffer;
     // The widest and tallest texture the device makes.
     uint32_t            max_dim;
-    bool                short_reported, upload_reported, device_lost;
+    bool                short_reported, upload_reported;
+    DeviceLost         *device_lost;
     // The swapchain's own format, and the sRGB format the pipelines draw through views of it.
     WGPUTextureFormat   surface_fmt;
     WGPUTextureFormat   view_fmt;
@@ -186,11 +213,13 @@ typedef struct {
     atomic_uint refs;
     atomic_bool done;
     WGPUDevice  device;
+    DeviceLost *lost;
 } DeviceWait;
 
 static void device_wait_release(DeviceWait *w) {
     if (atomic_fetch_sub_explicit(&w->refs, 1u, memory_order_acq_rel) == 1u) {
         if (w->device) wgpuDeviceRelease(w->device);
+        device_lost_release(w->lost);
         free(w);
     }
 }
@@ -220,6 +249,7 @@ typedef struct {
     WGPUMapAsyncStatus status;
     // Owned buffer transferred to callback if the caller times out while map is still pending.
     WGPUBuffer         buf;
+    DeviceLost        *lost;
 } MapWait;
 
 static void map_wait_release(MapWait *w) {
@@ -228,6 +258,7 @@ static void map_wait_release(MapWait *w) {
             if (w->status == WGPUMapAsyncStatus_Success) wgpuBufferUnmap(w->buf);
             wgpuBufferRelease(w->buf);
         }
+        device_lost_release(w->lost);
         free(w);
     }
 }
@@ -327,6 +358,17 @@ bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx) {
     return true;
 }
 
+static bool is_device_lost(const UiGpu *g) {
+    return g && g->device_lost && atomic_load_explicit(&g->device_lost->lost, memory_order_acquire);
+}
+
+static void mark_device_lost(UiGpu *g) {
+    if (g && g->device_lost) atomic_store_explicit(&g->device_lost->lost, true, memory_order_release);
+}
+
+// wgpu-native v29 wraps DeviceError::Lost inside outer queue/buffer/command errors via
+// #[error(transparent)], which fails ErrorSink's direct downcast_ref::<DeviceError>() check so the
+// failure arrives in the error scope instead of deviceLostCallbackInfo. Match that text too.
 static bool msg_is_device_lost(WGPUStringView msg) {
     static const char needle[] = "device is lost";
     const size_t nlen = sizeof(needle) - 1u;
@@ -347,7 +389,7 @@ static void on_scope(WGPUPopErrorScopeStatus st, WGPUErrorType type, WGPUStringV
     if (st != WGPUPopErrorScopeStatus_Success || type != WGPUErrorType_NoError) {
         *(bool *)u1 = true;
         UiGpu *g = (UiGpu *)u2;
-        if (g && msg_is_device_lost(msg)) g->device_lost = true;
+        if (g && msg_is_device_lost(msg)) mark_device_lost(g);
     }
 }
 
@@ -367,11 +409,12 @@ static void pop_scopes(UiGpu *g, bool *failed) {
     pop.userdata2 = g;
     wgpuDevicePopErrorScope(g->device, pop);
     wgpuDevicePopErrorScope(g->device, pop);
+    if (is_device_lost(g)) *failed = true;
 }
 
 // Sizes the swapchain (windowed) or the offscreen target (headless) to the window in pixels.
 static bool configure_targets(UiGpu *g) {
-    if (g->device_lost) return false;
+    if (is_device_lost(g)) return false;
     float fw = roundf((float)g->width_pt * g->scale), fh = roundf((float)g->height_pt * g->scale);
     uint32_t pw = !(fw >= 1.0f) ? 1u : (fw > (float)g->max_dim ? g->max_dim : (uint32_t)fw);
     uint32_t ph = !(fh >= 1.0f) ? 1u : (fh > (float)g->max_dim ? g->max_dim : (uint32_t)fh);
@@ -532,10 +575,13 @@ static void *reserve_instances(UiGpu *g, WGPUBuffer *buf, uint32_t *cap, uint64_
 static void reserve_frame(UiGpu *g, uint64_t quads, uint64_t tris, uint64_t strokes) {
     void *items = reserve_instances(g, &g->quad_buf, &g->quad_cap, quads, sizeof(QuadInst));
     if (items) { free(g->quads); g->quads = items; }
+    if (is_device_lost(g)) return;
     items = reserve_instances(g, &g->tri_buf, &g->tri_cap, tris, sizeof(TriInst));
     if (items) { free(g->tris); g->tris = items; }
+    if (is_device_lost(g)) return;
     items = reserve_instances(g, &g->stroke_buf, &g->stroke_cap, strokes, sizeof(StrokeInst));
     if (items) { free(g->strokes); g->strokes = items; }
+    if (is_device_lost(g)) return;
     if (!g->short_reported && (quads > g->quad_cap || tris > g->tri_cap || strokes > g->stroke_cap)) {
         g->short_reported = true;
         fprintf(stderr, "ui wgpu: a frame is too large to draw whole: room for %u of %llu quads, %u of %llu triangles, %u of %llu strokes\n",
@@ -568,7 +614,7 @@ static bool upload_instances(UiGpu *g, WGPUCommandEncoder enc, WGPUBuffer dst, c
     uint8_t *mapped;
     WGPUBuffer staging = make_staging(g, size, &mapped);
     if (!staging) {
-        if (!g->upload_reported) {
+        if (!is_device_lost(g) && !g->upload_reported) {
             g->upload_reported = true;
             fprintf(stderr, "ui wgpu: no memory to upload a frame's %s: drawing it without them\n", what);
         }
@@ -735,13 +781,21 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     }
     WGPULimits want = WGPU_LIMITS_INIT;
     want.maxTextureDimension2D = lim.maxTextureDimension2D < UI_MAX_IMAGE_DIM ? lim.maxTextureDimension2D : UI_MAX_IMAGE_DIM;
-    WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT;
-    ddesc.requiredLimits = &want;
-    ddesc.uncapturedErrorCallbackInfo.callback = on_error;
     DeviceWait *dw = calloc(1, sizeof(*dw));
     if (!dw) { ui_gpu_destroy(g); return NULL; }
+    g->device_lost = calloc(1, sizeof(*g->device_lost));
+    if (!g->device_lost) { free(dw); ui_gpu_destroy(g); return NULL; }
+    atomic_init(&g->device_lost->refs, 1u);
+    atomic_init(&g->device_lost->lost, false);
     atomic_init(&dw->refs, 2u);
     atomic_init(&dw->done, false);
+    dw->lost = device_lost_retain(g->device_lost);
+    WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT;
+    ddesc.requiredLimits = &want;
+    ddesc.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
+    ddesc.deviceLostCallbackInfo.callback = on_device_lost;
+    ddesc.deviceLostCallbackInfo.userdata1 = g->device_lost;
+    ddesc.uncapturedErrorCallbackInfo.callback = on_error;
     WGPURequestDeviceCallbackInfo dci = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
     dci.mode = WGPUCallbackMode_AllowSpontaneous;
     dci.callback = on_device;
@@ -775,9 +829,12 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
 }
 
 void ui_gpu_enable_transparency(UiGpu *g) {
-    if (g->panel_alpha_mode != WGPUCompositeAlphaMode_Auto) g->alpha_mode = g->panel_alpha_mode;
-    // A resize may have configured the swapchain already: the next frame does it again.
-    g->surface_ok = false;
+    if (!g) return;
+    if (g->panel_alpha_mode != WGPUCompositeAlphaMode_Auto && g->alpha_mode != g->panel_alpha_mode) {
+        g->alpha_mode = g->panel_alpha_mode;
+        // A resize may have configured the swapchain already: the next frame does it again.
+        g->surface_ok = false;
+    }
 }
 
 uint32_t ui_gpu_max_dim(const UiGpu *g) {
@@ -833,7 +890,7 @@ static bool fill_texture(UiGpu *g, WGPUTexture tex, const uint8_t *rgba, uint32_
     bool failed = false;
     push_scopes(g);
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g->device, NULL);
-    if (!enc) failed = true;
+    if (!enc || is_device_lost(g)) failed = true;
     for (uint32_t y = 0, rows; !failed && y < h; y += rows) {
         rows = h - y < step ? h - y : step;
         uint8_t *mapped;
@@ -852,10 +909,10 @@ static bool fill_texture(UiGpu *g, WGPUTexture tex, const uint8_t *rgba, uint32_
         wgpuCommandEncoderCopyBufferToTexture(enc, &src, &dst, &ext);
         wgpuBufferRelease(staging);
     }
-    WGPUCommandBuffer cb = (failed || g->device_lost) ? NULL : wgpuCommandEncoderFinish(enc, NULL);
+    WGPUCommandBuffer cb = (failed || is_device_lost(g)) ? NULL : wgpuCommandEncoderFinish(enc, NULL);
     if (enc) wgpuCommandEncoderRelease(enc);
     pop_scopes(g, &failed);
-    bool ok = cb && !failed && !g->device_lost;
+    bool ok = cb && !failed && !is_device_lost(g);
     // Submitting now, not with the next frame, also frees what finished uploads held while a covered
     // window draws nothing.
     if (ok) wgpuQueueSubmit(g->queue, 1, &cb);
@@ -864,7 +921,7 @@ static bool fill_texture(UiGpu *g, WGPUTexture tex, const uint8_t *rgba, uint32_
 }
 
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h) {
-    if (!g || !g->device || g->device_lost || !rgba || w == 0 || h == 0 || w > g->max_dim || h > g->max_dim) return 0;
+    if (!g || !g->device || is_device_lost(g) || !rgba || w == 0 || h == 0 || w > g->max_dim || h > g->max_dim) return 0;
     if ((uint64_t)w * (uint64_t)h * 4u > len) return 0;
     uint32_t slot;
     if (image == 0) {
@@ -1083,12 +1140,35 @@ void ui_gpu_set_icon_run_prefix(UiGpu *g, uint32_t count) {
     if (g) g->icon_run_prefix = count;
 }
 
+// Probes whether g->device is lost when a surface call failed without firing deviceLostCallbackInfo.
+// Creates and immediately releases an unfinished encoder (0 command buffers) under error scopes.
+static bool probe_device_lost(UiGpu *g) {
+    if (is_device_lost(g)) return true;
+    bool failed = false;
+    push_scopes(g);
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g->device, NULL);
+    if (enc) wgpuCommandEncoderRelease(enc);
+    pop_scopes(g, &failed);
+    return is_device_lost(g);
+}
+
+// Releasing an unpresented swapchain texture calls surface_discard, which aborts in wgpu-native
+// when the parent device is lost; release the view and skip the texture release once lost (the
+// intentionally abandoned handle is never called or dropped again, so its ErrorSink cannot fire).
+static void release_unpresented_frame(const UiGpu *g, WGPUTextureView view, WGPUTexture frame_tex) {
+    if (g->headless) return;
+    if (view) wgpuTextureViewRelease(view);
+    if (frame_tex && !is_device_lost(g)) wgpuTextureRelease(frame_tex);
+}
+
 // The view this frame draws into: the offscreen target, or the swapchain's next texture. Retries
 // once after reconfiguring when the swapchain reports Outdated or Lost.
 static WGPUTextureView acquire(UiGpu *g, WGPUTexture *frame_tex) {
     *frame_tex = NULL;
+    if (is_device_lost(g)) return NULL;
     if (g->headless) return g->target_view;
     for (int attempt = 0; attempt < 2; attempt++) {
+        if (is_device_lost(g)) return NULL;
         WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
         wgpuSurfaceGetCurrentTexture(g->surface, &st);
         if (st.status == WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal ||
@@ -1101,9 +1181,18 @@ static WGPUTextureView acquire(UiGpu *g, WGPUTexture *frame_tex) {
             vd.dimension = WGPUTextureViewDimension_2D;
             vd.mipLevelCount = 1;
             vd.arrayLayerCount = 1;
-            return wgpuTextureCreateView(st.texture, &vd);
+            bool failed = false;
+            push_scopes(g);
+            WGPUTextureView view = wgpuTextureCreateView(st.texture, &vd);
+            pop_scopes(g, &failed);
+            if (failed || !view) {
+                if (view) wgpuTextureViewRelease(view);
+                return NULL;
+            }
+            return view;
         }
-        if (st.texture) wgpuTextureRelease(st.texture);
+        if (st.texture && !probe_device_lost(g)) wgpuTextureRelease(st.texture);
+        if (is_device_lost(g)) return NULL;
         if (st.status == WGPUSurfaceGetCurrentTextureStatus_Outdated ||
             st.status == WGPUSurfaceGetCurrentTextureStatus_Lost) {
             g->surface_ok = false;
@@ -1135,9 +1224,10 @@ uint64_t ui_gpu_render_scene(
     uint32_t ic_prefix = g->icon_run_prefix;
     g->icon_run_prefix = 0u;
     if (ic_prefix > run_count) ic_prefix = run_count;
-    if (!g->device || g->device_lost || !configure_targets(g)) return 0;
+    if (!g->device || is_device_lost(g) || !configure_targets(g)) return 0;
     bool sidebar = isfinite(sidebar_w_pt) && sidebar_w_pt > 0.0f;
     reserve_frame(g, (quads ? (uint64_t)quad_count : 0u) + sidebar, tris ? tri_count : 0u, strokes ? stroke_count : 0u);
+    if (is_device_lost(g)) return 0;
     bool fresh = ui_text_begin_frame(g->text);
 
     uint32_t base_mask[UI_BAND_MASK_WORDS] = { 0 };
@@ -1292,23 +1382,13 @@ uint64_t ui_gpu_render_scene(
         upload_cn = g->prev_clip_count;
     }
 
-    if (g->device_lost) return 0;
+    if (is_device_lost(g)) return 0;
     uint64_t t0 = now_ns();
-    WGPUTexture frame_tex = NULL;
-    WGPUTextureView view = acquire(g, &frame_tex);
-    if (!view) {
-        if (frame_tex) wgpuTextureRelease(frame_tex);
-        return 0;
-    }
 
+    // Scope the fixed-size QueueWrite calls before acquiring a surface texture or encoder: OOM or
+    // device loss here leaves the queue unusable, so latch device_lost and stop early.
     bool failed = false;
     push_scopes(g);
-    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g->device, NULL);
-    if (!enc) {
-        pop_scopes(g, &failed);
-        if (!g->headless) { wgpuTextureViewRelease(view); wgpuTextureRelease(frame_tex); }
-        return 0;
-    }
     uint32_t dy0 = 0, dy1 = 0;
     if (ui_text_take_dirty(g->text, &dy0, &dy1)) {
         WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
@@ -1325,12 +1405,40 @@ uint64_t ui_gpu_render_scene(
     if (in_n) wgpuQueueWriteBuffer(g->queue, g->image_buf, 0, g->imgs, (size_t)in_n * sizeof(ImageInst));
     if (gn) wgpuQueueWriteBuffer(g->queue, g->glyph_buf, 0, g->glyphs, (size_t)gn * sizeof(GlyphInst));
     if (upload_cn) wgpuQueueWriteBuffer(g->queue, g->clip_buf, 0, g->clips, (size_t)upload_cn * sizeof(ClipRect));
+    pop_scopes(g, &failed);
+    if (failed) {
+        mark_device_lost(g);
+        return 0;
+    }
     g->prev_clip_count = cn;
+
+    WGPUTexture frame_tex = NULL;
+    WGPUTextureView view = acquire(g, &frame_tex);
+    if (!view) {
+        release_unpresented_frame(g, NULL, frame_tex);
+        return 0;
+    }
+
+    failed = false;
+    push_scopes(g);
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g->device, NULL);
+    if (!enc || is_device_lost(g)) {
+        if (enc) wgpuCommandEncoderRelease(enc);
+        pop_scopes(g, &failed);
+        release_unpresented_frame(g, view, frame_tex);
+        return 0;
+    }
     // After the small fixed-size writes above, which cannot fail safely, so these never starve them.
     const StrokeInst *s_src = strokes_sorted ? strokes : g->strokes;
     if (qn && !upload_instances(g, enc, g->quad_buf, g->quads, (size_t)qn * sizeof(QuadInst), "quads")) base_q = ov_q = 0u;
     if (tn && !upload_instances(g, enc, g->tri_buf, g->tris, (size_t)tn * sizeof(TriInst), "triangles")) base_t = ov_t = 0u;
     if (sn && !upload_instances(g, enc, g->stroke_buf, s_src, (size_t)sn * sizeof(StrokeInst), "strokes")) base_s = ov_s = 0u;
+    if (is_device_lost(g)) {
+        wgpuCommandEncoderRelease(enc);
+        pop_scopes(g, &failed);
+        release_unpresented_frame(g, view, frame_tex);
+        return 0;
+    }
 
     bool transparent = g->alpha_mode == WGPUCompositeAlphaMode_Premultiplied ||
                        g->alpha_mode == WGPUCompositeAlphaMode_Inherit;
@@ -1347,7 +1455,7 @@ uint64_t ui_gpu_render_scene(
     if (!rp) {
         wgpuCommandEncoderRelease(enc);
         pop_scopes(g, &failed);
-        if (!g->headless) { wgpuTextureViewRelease(view); wgpuTextureRelease(frame_tex); }
+        release_unpresented_frame(g, view, frame_tex);
         return 0;
     }
     wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);
@@ -1365,32 +1473,43 @@ uint64_t ui_gpu_render_scene(
         ov_max_band ? ov_g_first : NULL, ov_max_band ? ov_g_count : NULL);
     wgpuRenderPassEncoderEnd(rp);
     wgpuRenderPassEncoderRelease(rp);
-    if (g->post_next) {
+    if (g->post_next && !is_device_lost(g)) {
         UiLinuxPostPass fn = g->post_next;
         void *ctx = g->post_ctx;
         g->post_next = NULL;
         g->post_ctx = NULL;
         fn(ctx, g->device, enc, g->target_tex, g->px_w, g->px_h);
     }
-    WGPUCommandBuffer cb = g->device_lost ? NULL : wgpuCommandEncoderFinish(enc, NULL);
+    WGPUCommandBuffer cb = is_device_lost(g) ? NULL : wgpuCommandEncoderFinish(enc, NULL);
     wgpuCommandEncoderRelease(enc);
     pop_scopes(g, &failed);
-    if (!cb || failed || g->device_lost) {
+    if (!cb || failed || is_device_lost(g)) {
         if (cb) wgpuCommandBufferRelease(cb);
-        if (!g->headless) { wgpuTextureViewRelease(view); wgpuTextureRelease(frame_tex); }
+        release_unpresented_frame(g, view, frame_tex);
         return 0;
     }
     wgpuQueueSubmit(g->queue, 1, &cb);
     wgpuCommandBufferRelease(cb);
     bool presented = true;
     if (!g->headless) {
-        presented = wgpuSurfacePresent(g->surface) == WGPUStatus_Success;
-        if (!presented) g->surface_ok = false;
-        wgpuTextureViewRelease(view);
-        wgpuTextureRelease(frame_tex);
+        if (is_device_lost(g)) {
+            presented = false;
+            g->surface_ok = false;
+            release_unpresented_frame(g, view, frame_tex);
+        } else {
+            presented = wgpuSurfacePresent(g->surface) == WGPUStatus_Success;
+            if (!presented) {
+                g->surface_ok = false;
+                // wgpuSurfacePresent returns Error without firing deviceLostCallbackInfo on a lost
+                // device; probe before releasing an unpresented texture so surface_discard cannot abort.
+                (void)probe_device_lost(g);
+            }
+            wgpuTextureViewRelease(view);
+            if (presented || !is_device_lost(g)) wgpuTextureRelease(frame_tex);
+        }
     }
     uint64_t t1 = now_ns();
-    wgpuDevicePoll(g->device, g->headless, NULL);
+    if (!is_device_lost(g)) wgpuDevicePoll(g->device, g->headless, NULL);
     return present_elapsed_us(presented, t0, t1);
 }
 
@@ -1632,6 +1751,7 @@ static bool ensure_readback_buf(UiGpu *g, uint64_t stage_total) {
 
 // Reads `rows` rows of the headless target, from row y, into dst as tight BGRA.
 static bool read_rows(UiGpu *g, uint8_t *dst, uint32_t y, uint32_t rows) {
+    if (is_device_lost(g)) return false;
     uint32_t bpr = copy_row_bytes(g->px_w);
     uint64_t stage_total = (uint64_t)bpr * rows;
     if (!ensure_readback_buf(g, stage_total)) return false;
@@ -1639,7 +1759,7 @@ static bool read_rows(UiGpu *g, uint8_t *dst, uint32_t y, uint32_t rows) {
     push_scopes(g);
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g->device, NULL);
     WGPUCommandBuffer cb = NULL;
-    if (enc) {
+    if (enc && !is_device_lost(g)) {
         WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
         src.texture = g->target_tex;
         src.origin.y = y;
@@ -1649,11 +1769,11 @@ static bool read_rows(UiGpu *g, uint8_t *dst, uint32_t y, uint32_t rows) {
         cpy.layout.rowsPerImage = rows;
         WGPUExtent3D ext = { g->px_w, rows, 1 };
         wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &cpy, &ext);
-        cb = wgpuCommandEncoderFinish(enc, NULL);
-        wgpuCommandEncoderRelease(enc);
+        if (!is_device_lost(g)) cb = wgpuCommandEncoderFinish(enc, NULL);
     }
+    if (enc) wgpuCommandEncoderRelease(enc);
     pop_scopes(g, &failed);
-    bool ok = cb && !failed && !g->device_lost;
+    bool ok = cb && !failed && !is_device_lost(g);
     if (ok) wgpuQueueSubmit(g->queue, 1, &cb);
     if (cb) wgpuCommandBufferRelease(cb);
     if (!ok) { drop_readback_buf(g); return false; }
@@ -1663,15 +1783,16 @@ static bool read_rows(UiGpu *g, uint8_t *dst, uint32_t y, uint32_t rows) {
     atomic_init(&mw->refs, 2u);
     atomic_init(&mw->done, false);
     mw->buf = g->readback_buf;
+    mw->lost = device_lost_retain(g->device_lost);
     WGPUBufferMapCallbackInfo mci = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
     mci.mode = WGPUCallbackMode_AllowSpontaneous;
     mci.callback = on_map;
     mci.userdata1 = mw;
     wgpuBufferMapAsync(g->readback_buf, WGPUMapMode_Read, 0, (size_t)stage_total, mci);
-    wgpuDevicePoll(g->device, true, NULL);
-    for (int i = 0; i < 64 && !atomic_load_explicit(&mw->done, memory_order_acquire); i++) {
+    if (!is_device_lost(g)) wgpuDevicePoll(g->device, true, NULL);
+    for (int i = 0; i < 64 && !atomic_load_explicit(&mw->done, memory_order_acquire) && !is_device_lost(g); i++) {
         wgpuInstanceProcessEvents(g->instance);
-        if (!atomic_load_explicit(&mw->done, memory_order_acquire)) {
+        if (!atomic_load_explicit(&mw->done, memory_order_acquire) && !is_device_lost(g)) {
             wgpuDevicePoll(g->device, true, NULL);
         }
     }
@@ -1722,7 +1843,7 @@ static bool read_rows(UiGpu *g, uint8_t *dst, uint32_t y, uint32_t rows) {
 }
 
 uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
-    if (!g || !g->device || g->device_lost || !g->headless || !g->target_tex || g->px_w == 0 || g->px_h == 0) return 0uLL;
+    if (!g || !g->device || is_device_lost(g) || !g->headless || !g->target_tex || g->px_w == 0 || g->px_h == 0) return 0uLL;
     if (dst_cap == 0uLL) {
         return ((uint64_t)g->px_w << 32) | (uint64_t)g->px_h;
     }
@@ -1742,7 +1863,7 @@ uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
 }
 
 bool ui_gpu_save_png(UiGpu *g, const char *path) {
-    if (!g || !g->headless || !g->target_tex || !path || g->px_w == 0 || g->px_h == 0) return false;
+    if (!g || is_device_lost(g) || !g->headless || !g->target_tex || !path || g->px_w == 0 || g->px_h == 0) return false;
     uint64_t tight_bpr = (uint64_t)g->px_w * 4uLL;
     if ((uint64_t)g->px_h > UINT64_MAX / tight_bpr) return false;
     uint64_t total = tight_bpr * (uint64_t)g->px_h;
@@ -1786,7 +1907,7 @@ bool ui_gpu_save_png(UiGpu *g, const char *path) {
 void ui_gpu_destroy(UiGpu *g) {
     if (!g) return;
     // Let every submitted frame finish before its buffers and textures go away.
-    if (g->device && !g->device_lost) wgpuDevicePoll(g->device, true, NULL);
+    if (g->device && !is_device_lost(g)) wgpuDevicePoll(g->device, true, NULL);
     // The swapchain is the device's and the queue's: unconfigure it before either is released, or
     // wgpu destroys a surface that still points at them.
     if (g->surface && g->surface_configured) wgpuSurfaceUnconfigure(g->surface);
@@ -1820,6 +1941,8 @@ void ui_gpu_destroy(UiGpu *g) {
     if (g->device) wgpuDeviceRelease(g->device);
     if (g->adapter) wgpuAdapterRelease(g->adapter);
     if (g->surface) wgpuSurfaceRelease(g->surface);
+    device_lost_release(g->device_lost);
+    g->device_lost = NULL;
     if (g->instance) release_instance();
     free(g);
 }
