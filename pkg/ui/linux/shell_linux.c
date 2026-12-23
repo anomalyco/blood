@@ -221,6 +221,13 @@ static bool repaint_ready_locked(const LinuxShell *s) {
         && ui_shell_core_is_visible(&s->core) && s->w_pt > 0u && s->h_pt > 0u;
 }
 
+static bool resize_queued_locked(const LinuxShell *s) {
+    for (uint32_t i = s->head; i != s->tail; i = (i + 1u) % INBOX_CAP) {
+        if (s->inbox[i].kind == EV_RESIZE) return true;
+    }
+    return false;
+}
+
 // With no shell event waiting, every queued post is older than the next one to arrive.
 // Runs on posting threads too, so it reads only what s->mu guards.
 static void sync_post_lead_locked(LinuxShell *s) {
@@ -999,6 +1006,8 @@ static inline uint64_t linux_finish_drain_repaint(
 
 // Posts older than the first waiting shell event (or repaint) go before it. After that the
 // two queues take turns, so neither a busy producer nor a busy compositor starves the other.
+// A repaint that a full buffer left behind waits for the shell events already queued, then goes
+// ahead of newer ones. A queued resize repaints too, so it keeps its place and goes instead.
 static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
     uint64_t written = 0;
     pthread_mutex_lock(&s->mu);
@@ -1009,10 +1018,22 @@ static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
         HostEvent popped;
         if (post && (s->posts.lead > 0u || !(shell_event || repaint_ready_locked(s)))) {
             popped = pop_post_locked(s);
+        } else if (s->repaint_turn == 1u && repaint_ready_locked(s) && !resize_queued_locked(s)) {
+            written = linux_finish_drain_repaint(
+                &s->repaint_pending, false, true, s->w_pt, s->h_pt, true, ev_buf, written, ev_cap, mono_ns()
+            );
+            s->posts.lead = 1u;
+            continue;
         } else if (shell_event) {
             popped = s->inbox[s->head];
             s->head = (s->head + 1u) % INBOX_CAP;
             s->posts.lead = 1u;
+            if (s->repaint_turn > 1u) s->repaint_turn--;
+            if (popped.kind == EV_RESIZE && repaint_ready_locked(s)) {
+                popped.a = (int32_t)(s->w_pt * 16u);
+                popped.b = (int32_t)(s->h_pt * 16u);
+                s->repaint_pending = resize_queued_locked(s);
+            }
         } else {
             break;
         }
@@ -1030,6 +1051,9 @@ static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
             ev_buf, written, ev_cap, mono_ns()
         );
     }
+    uint32_t turn = 1u + (s->tail + INBOX_CAP - s->head) % INBOX_CAP;
+    if (!s->repaint_pending) s->repaint_turn = 0u;
+    else if (s->repaint_turn == 0u || s->repaint_turn > turn) s->repaint_turn = turn;
     sync_post_lead_locked(s);
     pthread_mutex_unlock(&s->mu);
     return written;

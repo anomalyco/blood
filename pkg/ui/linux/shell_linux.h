@@ -207,6 +207,8 @@ typedef struct LinuxShell {
     // Latched by X11 expose/map and Wayland frame_done on skipped frames; drained as EV_RESIZE
     // with the current dimensions.
     bool              repaint_pending;
+    // Zero until a full poll leaves the repaint behind, then one more than the inbox events ahead of it.
+    uint32_t          repaint_turn; // guarded by mu
     bool              x11_has_xkb;
     bool              x11_mods_valid;
     bool              x11_mods_dirty;
