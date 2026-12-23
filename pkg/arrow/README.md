@@ -26,8 +26,8 @@ No capabilities required, no FFI (`caps: []`).
 - **Schema & Batches:** `DataType`, `TimeUnit`, `DictKeyType`, `Field`, `MetadataEntry`, `Schema`
   (`index_of`, `project`, `validate`), `RecordBatch` (`new`, `with_row_count`, `new_empty`,
   `column`, `column_by_name`, `project`, zero-copy `into_slice` (O(columns) with column-vector
-  allocation when all-valid or all-null, plus O(len) per partially null column), compact
-  `slice`), `BatchLayout`
+  allocation across top-level and nested structs, plus O(len) per partially null column
+  including nested struct children), compact `slice`), `BatchLayout`
 - **Arrays & Builders:** `Array`, `NullArray`, `BooleanArray`, `PrimitiveArray`, `BinaryArray`,
   `FixedSizeBinaryArray`, `ListArray`, `FixedSizeListArray`, `StructArray`, `DictionaryArray`,
   `PrimitiveView`, `BoolView`, `BinaryView`, `FixedSizeBinaryView`, typed builders
