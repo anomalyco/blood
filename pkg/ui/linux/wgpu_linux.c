@@ -426,9 +426,10 @@ static WGPUCommandEncoder create_encoder_checked(UiGpu *g) {
     return NULL;
 }
 
-// Probes whether g->device is lost (or unable to create an encoder) when a surface call failed
-// without firing deviceLostCallbackInfo. Creates and immediately releases an unfinished encoder
-// (0 command buffers) under error scopes, conservatively latching device_lost on any error.
+// Probes whether g->device is lost (or unable to create an encoder) proactively before a fatal
+// surface call or after one failed without firing deviceLostCallbackInfo. Creates and immediately
+// releases an unfinished encoder (0 command buffers) under error scopes, conservatively latching
+// device_lost on any error.
 static bool probe_device_lost(UiGpu *g) {
     if (is_device_lost(g)) return true;
     WGPUCommandEncoder enc = create_encoder_checked(g);
@@ -1427,8 +1428,8 @@ uint64_t ui_gpu_render_scene(
     if (upload_cn) wgpuQueueWriteBuffer(g->queue, g->clip_buf, 0, g->clips, (size_t)upload_cn * sizeof(ClipRect));
     pop_scopes(g, &failed);
     if (failed) {
-        mark_device_lost(g);
         release_unpresented_frame(g, view, frame_tex);
+        mark_device_lost(g);
         return 0;
     }
     g->prev_clip_count = cn;
