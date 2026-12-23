@@ -90,6 +90,10 @@ case $target_os in
   *) die "invalid --os value: $target_os (expected any, linux, macos, or windows)" ;;
 esac
 
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=tools/workspace-manifest.sh
+. "$script_dir/workspace-manifest.sh"
+
 [ $# -ge 1 ] && [ -n "$1" ] || { usage >&2; exit 2; }
 [ $# -le 2 ] || die "too many arguments"
 if [ $# -eq 2 ] && [ -z "$2" ]; then
@@ -417,50 +421,13 @@ covered() {
   esac
   return 1
 }
-utf8_bom=$(printf '\357\273\277')
-
 is_git_workspace_manifest() {
-  git cat-file blob "$head:$1" 2>/dev/null | awk -v bom="$utf8_bom" '
-    { buf = buf $0 "\n" }
-    END {
-      if (bom != "" && substr(buf, 1, length(bom)) == bom) buf = substr(buf, length(bom) + 1)
-      len = length(buf)
-      i = 1
-      while (i <= len) {
-        c = substr(buf, i, 1)
-        if (c == " " || c == "\t" || c == "\n" || c == "\r") { i++; continue }
-        if (c == "/" && i < len && substr(buf, i + 1, 1) == "/") {
-          i += 2
-          while (i <= len) {
-            ch = substr(buf, i, 1)
-            if (ch == "\n" || ch == "\r") { i++; break }
-            i++
-          }
-          continue
-        }
-        break
-      }
-      if (substr(buf, i, 9) != "Workspace") exit 1
-      i += 9
-      if (i <= len && substr(buf, i, 1) ~ /[A-Za-z0-9_]/) exit 1
-      while (i <= len) {
-        c = substr(buf, i, 1)
-        if (c == " " || c == "\t" || c == "\n" || c == "\r") { i++; continue }
-        if (c == "/" && i < len && substr(buf, i + 1, 1) == "/") {
-          i += 2
-          while (i <= len) {
-            ch = substr(buf, i, 1)
-            if (ch == "\n" || ch == "\r") { i++; break }
-            i++
-          }
-          continue
-        }
-        break
-      }
-      if (i <= len && substr(buf, i, 1) == "{") exit 0
-      exit 1
-    }
-  '
+  _mode=$(git ls-tree "$head" -- "$1" 2>/dev/null | awk 'NR == 1 { print $1 }')
+  case $_mode in
+    100644 | 100755) ;;
+    *) return 1 ;;
+  esac
+  git cat-file blob "$head:$1" 2>/dev/null | is_workspace_manifest_stream
 }
 
 pick() {
@@ -599,10 +566,10 @@ while IFS= read -r f; do
           case $parent in
             pkg|apps|.|"") break ;;
           esac
-          if grep -qxF "$cur/package.blood" "$tmp/tree"; then
+          if grep -qxF -e "$cur/package.blood" "$tmp/tree"; then
             break
           fi
-          if grep -qxF "$cur/workspace.blood" "$tmp/tree" && is_git_workspace_manifest "$cur/workspace.blood"; then
+          if grep -qxF -e "$cur/workspace.blood" "$tmp/tree" && is_git_workspace_manifest "$cur/workspace.blood"; then
             break
           fi
           cur_base=${cur##*/}

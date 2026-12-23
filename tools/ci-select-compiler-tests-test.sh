@@ -971,6 +971,16 @@ put_file r28 pkg/ui/modws/workspace.blood 'namespace ui.modws; fn ws() -> u32 { 
 put_file r28 pkg/ui/modws/item.blood 'fn item() -> u32 { 1 }'
 put_file r28 pkg/ui/modws/item_tests.blood 'test "t" {}'
 put_file r28 pkg/ui/modws_tests.blood 'test "t" {}'
+mkdir -p "$tmp/r28/pkg/ui/wsdot"
+printf '\357\273\277#!/usr/bin/env blood\r// note\r\013\014. \013Workspace\014{ members: [] }\r' > "$tmp/r28/pkg/ui/wsdot/workspace.blood"
+put_file r28 pkg/ui/wsdot/item.blood 'fn item() -> u32 { 1 }'
+put_file r28 pkg/ui/wsdot/item_tests.blood 'test "t" {}'
+put_file r28 pkg/ui/wsdot_tests.blood 'test "t" {}'
+mkdir -p "$tmp/r28/pkg/ui/symws"
+ln -s 'Workspace { members: [] }' "$tmp/r28/pkg/ui/symws/workspace.blood"
+put_file r28 pkg/ui/symws/item.blood 'fn item() -> u32 { 1 }'
+put_file r28 pkg/ui/symws/item_tests.blood 'test "t" {}'
+put_file r28 pkg/ui/symws_tests.blood 'test "t" {}'
 commit_all r28 base
 put_file r28 compiler/emit/native/dev.blood 'fn dev() -> u32 { 2 }'
 commit_all r28 edit-emit-dev
@@ -1049,6 +1059,17 @@ commit_all r28 edit-pkg-ui-modws-item
 check_select r28 "folded source: Blood source workspace.blood does not stop ancestor prefix lookup" HEAD~1 HEAD 0 <<'EOF'
 pkg/ui/modws/item_tests.blood
 pkg/ui/modws_tests.blood
+EOF
+put_file r28 pkg/ui/wsdot/item.blood 'fn item() -> u32 { 2 }'
+commit_all r28 edit-pkg-ui-wsdot-item
+check_select r28 "folded source: BOM + #! + VT/FF + .Workspace manifest stops ancestor prefix lookup" HEAD~1 HEAD 0 <<'EOF'
+pkg/ui/wsdot/item_tests.blood
+EOF
+put_file r28 pkg/ui/symws/item.blood 'fn item() -> u32 { 2 }'
+commit_all r28 edit-pkg-ui-symws-item
+check_select r28 "folded source: git symlink 120000 workspace.blood does not stop ancestor prefix lookup" HEAD~1 HEAD 0 <<'EOF'
+pkg/ui/symws/item_tests.blood
+pkg/ui/symws_tests.blood
 EOF
 
 # 29. Editing only compiler/drive/session/resident.blood selects daemon_tests and state_tests.

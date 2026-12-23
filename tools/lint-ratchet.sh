@@ -198,6 +198,11 @@ if [ -z "$head_json_in" ]; then
     blood_bin=$(CDPATH='' cd -- "$(dirname -- "$blood_bin")" && pwd)/$(basename -- "$blood_bin")
 fi
 
+ratchet_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=tools/workspace-manifest.sh
+. "$ratchet_dir/workspace-manifest.sh"
+utf8_bom=$workspace_manifest_bom
+
 repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || die "not inside a git repository"
 cd "$repo_root"
 repo_root=$(pwd -P)
@@ -281,17 +286,11 @@ in_scope_raw() {
     in_scope "${_raw#./}"
 }
 
-utf8_bom=$(printf '\357\273\277')
-
 is_manifest_file() {
     case $1 in
         package.blood | */package.blood | workspace.blood) return 0 ;;
         *) return 1 ;;
     esac
-}
-
-is_regular_workspace_manifest() {
-    [ -f "$1" ] && [ ! -L "$1" ] && awk -v mode=is-workspace -v bom="$utf8_bom" -f "$tmp/manifest-loaded.awk" "$1" >/dev/null 2>&1
 }
 
 has_dot_segment() {
@@ -389,9 +388,17 @@ END {
     }
     len = length(buf)
     i = 1
+    if (i + 1 <= len && substr(buf, i, 2) == "#!") {
+        i += 2
+        while (i <= len) {
+            ch = substr(buf, i, 1)
+            if (ch == "\n" || ch == "\r") { i++; break }
+            i++
+        }
+    }
     while (i <= len) {
         c = substr(buf, i, 1)
-        if (c == " " || c == "\t" || c == "\n" || c == "\r") {
+        if (index(ws, c) > 0) {
             i++
         } else if (c == "/" && i < len && substr(buf, i + 1, 1) == "/") {
             i += 2
@@ -414,26 +421,22 @@ END {
             }
             if (!closed) bad_syntax = 1
             emit("S", s)
-        } else if (c == "{" || c == "}" || c == "[" || c == "]" || c == ":" || c == ",") {
+        } else if (c == "{" || c == "}" || c == "[" || c == "]" || c == ":" || c == "," || c == ".") {
             emit(c, c); i++
         } else {
             w = c; i++
             while (i <= len) {
                 ch = substr(buf, i, 1)
-                if (index(" \t\n\r{}[]:,\"/", ch) > 0) break
+                if (index(ws "{}[]:.,\"/", ch) > 0) break
                 w = w ch; i++
             }
             emit("W", w)
         }
     }
 
-    if (mode == "is-workspace") {
-        if (ntok >= 2 && tk[1] == "W" && tv[1] == "Workspace" && tk[2] == "{") exit 0
-        exit 2
-    }
-
     if (mode == "workspace") {
-        if (ntok < 3 || tk[1] != "W" || tv[1] != "Workspace" || tk[2] != "{") {
+        ws_head = (ntok >= 1 && tk[1] == ".") ? 2 : 1
+        if (ntok < ws_head + 2 || tk[ws_head] != "W" || tv[ws_head] != "Workspace" || tk[ws_head + 1] != "{") {
             print "lint-ratchet: workspace.blood must start with Workspace {" > "/dev/stderr"
             exit 2
         }
@@ -556,9 +559,12 @@ load_ws_patterns() {
     _dir=$1
     _out=$2
     : > "$_out"
+    if [ -L "$_dir/workspace.blood" ]; then
+        die "refusing symlinked workspace manifest: $_dir/workspace.blood"
+    fi
     [ -f "$_dir/workspace.blood" ] || return 1
     _ws_rc=0
-    awk -v mode=workspace -v bom="$utf8_bom" -f "$tmp/manifest-loaded.awk" "$_dir/workspace.blood" > "$_out" || _ws_rc=$?
+    awk -v mode=workspace -v bom="$utf8_bom" -v ws="$workspace_manifest_ws" -f "$tmp/manifest-loaded.awk" "$_dir/workspace.blood" > "$_out" || _ws_rc=$?
     if [ "$_ws_rc" -ne 0 ]; then
         die "failed to parse $_dir/workspace.blood (awk exit $_ws_rc)"
     fi
@@ -674,7 +680,7 @@ is_loaded_file_at() {
     fi
     _awk_rc=0
     _verdict=$(awk -v mode=package -v cand="$_p" -v member_dir="$_member" -v load_base="$_load_base" \
-        -v bom="$utf8_bom" -f "$tmp/manifest-loaded.awk" "$_manifest") || _awk_rc=$?
+        -v bom="$utf8_bom" -v ws="$workspace_manifest_ws" -f "$tmp/manifest-loaded.awk" "$_manifest") || _awk_rc=$?
     if [ "$_awk_rc" -ne 0 ]; then
         die "failed to evaluate $_manifest for $_p (awk exit $_awk_rc)"
     fi
