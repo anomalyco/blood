@@ -40,6 +40,8 @@ typedef struct BloodViewHost {
     size_t nodes_len, nodes_cap, speech_len;
     uint32_t width, height;
     float scale;
+    // Physical pixels: bars, cutout, keyboard and text scale.
+    float insets[13];
     uint8_t speech[SPEECH_CAP];  // the last `blood_ui_a11y_announce` of this event
     bool accessible, nodes_changed, retry, lost;
 } BloodViewHost;
@@ -101,7 +103,17 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_window_display(uint64_t h, DisplayMetrics
     if (s == NULL || out == NULL || cap < 1u || s->width == 0u || s->height == 0u || !(s->scale > 0.0f)) return 0u;
     DisplayMetrics dm = { 0 };
     dm.frame = (blood_f32x4){ 0.0f, 0.0f, (float)s->width / s->scale, (float)s->height / s->scale };
-    dm.visible = dm.frame;
+    for (int i = 0; i < 4; ++i) {
+        float edge = s->insets[i];
+        if (s->insets[i + 4] > edge) edge = s->insets[i + 4];
+        if (s->insets[i + 8] > edge) edge = s->insets[i + 8];
+        dm.safe_insets[i] = edge / s->scale;
+    }
+    dm.visible = (blood_f32x4){ dm.safe_insets[0], dm.safe_insets[1],
+        dm.frame[2] - dm.safe_insets[0] - dm.safe_insets[2],
+        dm.frame[3] - dm.safe_insets[1] - dm.safe_insets[3] };
+    if (dm.visible[2] < 0) dm.visible[2] = 0;
+    if (dm.visible[3] < 0) dm.visible[3] = 0;
     dm.scale = s->scale;
     dm.flags = UI_DISPLAY_IS_PRIMARY | UI_DISPLAY_TOP_LEFT_ORIGIN;
     memcpy(out, &dm, sizeof dm);
@@ -229,6 +241,23 @@ JNI(jboolean, nSurface)(JNIEnv *env, jclass cls, jlong ptr, jobject surface, jin
     return s->renderer != NULL;
 }
 
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_android_insets(uint64_t h, float *out, uint64_t count) {
+    BloodViewHost *s = active(h);
+    if (!s || !out || count < 13 || !(s->scale > 0)) return 0;
+    for (int i = 0; i < 12; ++i) out[i] = s->insets[i] / s->scale;
+    out[12] = s->insets[12] > 0 ? s->insets[12] : 1;
+    return 13;
+}
+
+JNI(void, nInsets)(JNIEnv *env, jclass cls, jlong ptr, jint l, jint t, jint r, jint b,
+                   jint cl, jint ct, jint cr, jint cb, jint il, jint it, jint ir, jint ib, jfloat font) {
+    (void)env;
+    (void)cls;
+    BloodViewHost *s = (BloodViewHost *)(intptr_t)ptr;
+    float values[] = { l, t, r, b, cl, ct, cr, cb, il, it, ir, ib, font };
+    memcpy(s->insets, values, sizeof values);
+}
+
 JNI(jlong, nEvent)(JNIEnv *env, jclass cls, jlong ptr, jint kind, jint mods, jint a, jint b, jlong now_ns,
                    jboolean reduce_motion, jboolean accessible, jbyteArray text) {
     (void)cls;
@@ -290,6 +319,7 @@ BLOOD_ANDROID_EXPORT jint blood_android_view_onload(JavaVM *vm) {
         { "nOpen", "([B)J", (void *)nOpen },
         { "nClose", "(J)V", (void *)nClose },
         { "nSurface", "(JLandroid/view/Surface;IIF)Z", (void *)nSurface },
+        { "nInsets", "(JIIIIIIIIIIIIF)V", (void *)nInsets },
         { "nEvent", "(JIIIIJZZ[B)J", (void *)nEvent },
         { "nNodes", "(J)[B", (void *)nNodes },
         { "nSnapshot", "(J)[B", (void *)nSnapshot },

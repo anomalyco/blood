@@ -1,6 +1,10 @@
 package blood.ui;
 
 import android.content.Context;
+import android.os.Build;
+import android.view.DisplayCutout;
+import android.view.WindowInsets;
+import android.view.WindowInsetsAnimation;
 import android.content.res.TypedArray;
 import android.graphics.Rect;
 import android.graphics.Region;
@@ -129,6 +133,56 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
             }
         });
         addView(editor, new LayoutParams(0, 0));
+        if (Build.VERSION.SDK_INT >= 30) watchInsets();
+    }
+
+    private WindowInsets insets;
+    private int animations;
+
+    private void watchInsets() {
+        setWindowInsetsAnimationCallback(new WindowInsetsAnimation.Callback(
+                WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+            @Override public void onPrepare(WindowInsetsAnimation a) { animations++; }
+            @Override public WindowInsets onProgress(WindowInsets i, List<WindowInsetsAnimation> running) {
+                applyInsets(i);
+                return i;
+            }
+            @Override public void onEnd(WindowInsetsAnimation a) {
+                if (--animations == 0 && getRootWindowInsets() != null) applyInsets(getRootWindowInsets());
+            }
+        });
+    }
+
+    @Override public WindowInsets onApplyWindowInsets(WindowInsets i) {
+        // The platform delivers final bounds before the first animation frame.
+        if (animations == 0) applyInsets(i);
+        return i;
+    }
+
+    private void applyInsets(WindowInsets i) {
+        if (i.equals(insets)) return;
+        insets = i;
+        if (ready) resize();
+    }
+
+    private void publishInsets() {
+        WindowInsets i = insets;
+        if (i == null) return;
+        float font = getResources().getConfiguration().fontScale;
+        if (Build.VERSION.SDK_INT >= 30) {
+            android.graphics.Insets bars = i.getInsets(WindowInsets.Type.systemBars());
+            android.graphics.Insets cut = i.getInsets(WindowInsets.Type.displayCutout());
+            android.graphics.Insets ime = i.getInsets(WindowInsets.Type.ime());
+            nInsets(ptr, bars.left, bars.top, bars.right, bars.bottom, cut.left, cut.top, cut.right,
+                    cut.bottom, ime.left, ime.top, ime.right, ime.bottom, font);
+        } else {
+            DisplayCutout c = i.getDisplayCutout();
+            int bottom = i.getSystemWindowInsetBottom(), nav = Math.min(bottom, i.getStableInsetBottom());
+            nInsets(ptr, i.getSystemWindowInsetLeft(), i.getSystemWindowInsetTop(), i.getSystemWindowInsetRight(), nav,
+                    c == null ? 0 : c.getSafeInsetLeft(), c == null ? 0 : c.getSafeInsetTop(),
+                    c == null ? 0 : c.getSafeInsetRight(), c == null ? 0 : c.getSafeInsetBottom(),
+                    0, 0, 0, bottom > nav ? bottom : 0, font);
+        }
     }
 
     @Override protected void onAttachedToWindow() {
@@ -181,7 +235,12 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
         if (ptr != 0) nSurface(ptr, null, 0, 0, 0);
     }
 
-    private void resize() { send(RESIZE, 0, fixed(width), fixed(height), null); }
+    @Override protected void onConfigurationChanged(android.content.res.Configuration config) {
+        super.onConfigurationChanged(config);
+        if (ready) resize();
+    }
+
+    private void resize() { publishInsets(); send(RESIZE, 0, fixed(width), fixed(height), null); }
 
     private int fixed(float px) { return Math.round(px / density * 16); }
 
@@ -551,6 +610,8 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
     private static native long nOpen(byte[] snapshot);
     private static native void nClose(long ptr);
     private static native boolean nSurface(long ptr, android.view.Surface surface, int w, int h, float scale);
+    private static native void nInsets(long ptr, int l, int t, int r, int b, int cl, int ct, int cr, int cb,
+                                       int il, int it, int ir, int ib, float fontScale);
     private static native long nEvent(long ptr, int kind, int mods, int a, int b, long nowNs, boolean reduceMotion, boolean accessible, byte[] text);
     private static native byte[] nNodes(long ptr);
     private static native byte[] nSnapshot(long ptr);
