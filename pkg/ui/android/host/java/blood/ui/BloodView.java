@@ -1,6 +1,7 @@
 package blood.ui;
 
 import android.content.Context;
+import android.content.res.TypedArray;
 import android.graphics.Rect;
 import android.graphics.Region;
 import android.os.Bundle;
@@ -107,7 +108,11 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
         editor.setVisibility(GONE);
         editor.setSingleLine(true);
         editor.setPadding(0, 0, 0, 0);
-        editor.setBackground(null);
+        // Blood still paints the field below us, including its caret and placeholder.
+        // Cover it while editing. Apps can match their own field color via getEditor().
+        TypedArray colors = context.obtainStyledAttributes(new int[]{android.R.attr.colorBackground});
+        editor.setBackgroundColor(colors.getColor(0, 0) | 0xff000000);
+        colors.recycle();
         editor.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT);
         editor.setOnEditorActionListener((v, action, event) -> {
             if (event != null && event.getAction() != KeyEvent.ACTION_DOWN) return true;
