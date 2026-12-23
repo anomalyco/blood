@@ -28,6 +28,7 @@ static void ui_measure_forget_text(const UiText *t);
 #if UI_LINUX_HAS_WGPU
 UI_LINUX_DEP_LIB("wgpu_native");
 #include <math.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,6 +51,10 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 // Image ids are 1..MAX_IMAGES; 0 names none.
 #define MAX_IMAGES      256u
 #define MAX_IMAGE_DIM   16384u
+// Image bytes that may wait for a frame's submit before an upload submits on its own, and what each
+// upload counts beyond its pixels, for the texture and buffer it makes.
+#define MAX_UNSUBMITTED (16uLL * 1024uLL * 1024uLL)
+#define UPLOAD_OVERHEAD (64uLL * 1024uLL)
 
 // One uploaded image: its texture and the bind group image_fs reads it through. Releasing them
 // while a submitted frame still reads them is safe: wgpu keeps a resource alive for its work.
@@ -92,6 +97,7 @@ struct UiGpu {
     WGPUSampler         linear;
     WGPUBindGroup       frame_bg;
     Image               images[MAX_IMAGES + UI_MAX_EXTERNAL];
+    uint64_t            unsubmitted;
     // Headless: the offscreen target every frame draws into and save_png reads.
     WGPUTexture         target_tex;
     WGPUTextureView     target_view;
@@ -101,6 +107,7 @@ struct UiGpu {
     WGPUTextureFormat   surface_fmt;
     WGPUTextureFormat   view_fmt;
     WGPUCompositeAlphaMode alpha_mode;
+    WGPUCompositeAlphaMode panel_alpha_mode;
     bool                surface_ok;
     bool                surface_configured;
     bool                headless;
@@ -269,6 +276,12 @@ static WGPUBuffer make_buffer(UiGpu *g, WGPUBufferUsage usage, uint64_t size) {
     return wgpuDeviceCreateBuffer(g->device, &bd);
 }
 
+// Every submit also sends the queued writes and frees what earlier, finished submits still held.
+static void submit(UiGpu *g, size_t count, const WGPUCommandBuffer *cbs) {
+    wgpuQueueSubmit(g->queue, count, cbs);
+    g->unsubmitted = 0;
+}
+
 static WGPUTextureFormat srgb_of(WGPUTextureFormat f) {
     if (f == WGPUTextureFormat_BGRA8Unorm) return WGPUTextureFormat_BGRA8UnormSrgb;
     if (f == WGPUTextureFormat_RGBA8Unorm) return WGPUTextureFormat_RGBA8UnormSrgb;
@@ -276,8 +289,8 @@ static WGPUTextureFormat srgb_of(WGPUTextureFormat f) {
 }
 
 // Picks the swapchain format (an sRGB one, or an 8-bit one drawn through an sRGB view of it) and
-// an opaque alpha mode, before any pipeline is made for that format.
-static void choose_surface_format(UiGpu *g) {
+// the supported alpha modes before any pipeline is made for that format.
+static void choose_surface_format(UiGpu *g, UiSurfaceKind kind) {
     WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
     if (wgpuSurfaceGetCapabilities(g->surface, g->adapter, &caps) != WGPUStatus_Success) return;
     WGPUTextureFormat pick = WGPUTextureFormat_Undefined;
@@ -293,8 +306,18 @@ static void choose_surface_format(UiGpu *g) {
         g->view_fmt = srgb_of(pick);
     }
     g->alpha_mode = WGPUCompositeAlphaMode_Auto;
+    g->panel_alpha_mode = WGPUCompositeAlphaMode_Auto;
     for (size_t i = 0; i < caps.alphaModeCount; i++) {
-        if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Opaque) { g->alpha_mode = WGPUCompositeAlphaMode_Opaque; break; }
+        WGPUCompositeAlphaMode mode = caps.alphaModes[i];
+        if (mode == WGPUCompositeAlphaMode_Opaque) g->alpha_mode = mode;
+        // Vulkan on X11 often exposes only Opaque and Inherit. Inherit lets
+        // the compositor use the ARGB visual's premultiplied pixels.
+        if (mode == WGPUCompositeAlphaMode_Premultiplied) {
+            g->panel_alpha_mode = mode;
+        } else if (kind == UI_SURFACE_XCB && mode == WGPUCompositeAlphaMode_Inherit &&
+                   g->panel_alpha_mode == WGPUCompositeAlphaMode_Auto) {
+            g->panel_alpha_mode = mode;
+        }
     }
     wgpuSurfaceCapabilitiesFreeMembers(caps);
 }
@@ -447,6 +470,33 @@ static bool make_resources(UiGpu *g) {
     return g->frame_bg && g->quads && g->glyphs && g->clips && g->imgs;
 }
 
+// Every window shares one instance, released with the last of them: NVIDIA's Vulkan driver (620.73.04)
+// calls a null pointer when a window presents after another window's instance is gone.
+static pthread_mutex_t g_instance_mu = PTHREAD_MUTEX_INITIALIZER;
+static WGPUInstance    g_instance;
+static uint32_t        g_instance_refs;
+
+static WGPUInstance acquire_instance(void) {
+    pthread_mutex_lock(&g_instance_mu);
+    if (!g_instance) {
+        WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+        g_instance = wgpuCreateInstance(&idesc);
+    }
+    WGPUInstance instance = g_instance;
+    if (instance) g_instance_refs++;
+    pthread_mutex_unlock(&g_instance_mu);
+    return instance;
+}
+
+static void release_instance(void) {
+    pthread_mutex_lock(&g_instance_mu);
+    if (--g_instance_refs == 0u) {
+        wgpuInstanceRelease(g_instance);
+        g_instance = NULL;
+    }
+    pthread_mutex_unlock(&g_instance_mu);
+}
+
 UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
     UiGpu *g = calloc(1, sizeof(UiGpu));
     if (!g) return NULL;
@@ -457,8 +507,7 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     g->surface_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
     g->view_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
 
-    WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
-    g->instance = wgpuCreateInstance(&idesc);
+    g->instance = acquire_instance();
     if (!g->instance) { free(g); return NULL; }
     if (!g->headless) {
         WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
@@ -537,14 +586,20 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     if (!g->device) { ui_gpu_destroy(g); return NULL; }
     g->queue = wgpuDeviceGetQueue(g->device);
 
-    if (!g->headless) choose_surface_format(g);
+    if (!g->headless) choose_surface_format(g, surf->kind);
     g->text = ui_text_create(g->scale);
-    if (!g->queue || !g->text || !make_pipelines(g) || !make_resources(g) || !configure_targets(g)) {
+    // Windowed targets are configured on first render, after the shell has
+    // selected the compositing mode. Headless readback needs its target now.
+    if (!g->queue || !g->text || !make_pipelines(g) || !make_resources(g) || (g->headless && !configure_targets(g))) {
         fprintf(stderr, "ui wgpu: could not build the renderer\n");
         ui_gpu_destroy(g);
         return NULL;
     }
     return g;
+}
+
+void ui_gpu_enable_transparency(UiGpu *g) {
+    if (g->panel_alpha_mode != WGPUCompositeAlphaMode_Auto) g->alpha_mode = g->panel_alpha_mode;
 }
 
 void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
@@ -601,6 +656,10 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
         slot = image_index(image);
         if (slot == UINT32_MAX) return 0;
     }
+    // A covered window draws nothing, so no frame submits: without one, wgpu keeps every replaced
+    // texture and its staged pixels.
+    uint64_t cost = (((uint64_t)w * 4u + 255u) & ~255uLL) * h + UPLOAD_OVERHEAD;
+    if (g->unsubmitted && g->unsubmitted + cost > MAX_UNSUBMITTED) submit(g, 0, NULL);
     // A new texture every upload: the one a submitted frame still reads is never written.
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
@@ -615,6 +674,7 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
     lay.rowsPerImage = h;
     WGPUExtent3D ext = { w, h, 1 };
     wgpuQueueWriteTexture(g->queue, &dst, rgba, (size_t)w * h * 4u, &lay, &ext);
+    g->unsubmitted += cost;
     im.view = wgpuTextureCreateView(im.tex, NULL);
     WGPUBindGroupEntry be[2];
     memset(be, 0, sizeof(be));
@@ -1053,12 +1113,14 @@ uint64_t ui_gpu_render_scene(
     if (upload_cn) wgpuQueueWriteBuffer(g->queue, g->clip_buf, 0, g->clips, (size_t)upload_cn * sizeof(ClipRect));
     g->prev_clip_count = cn;
 
-    // The opaque backing the Mac window keeps behind its content (sRGB 22, 22, 24).
+    bool transparent = g->alpha_mode == WGPUCompositeAlphaMode_Premultiplied ||
+                       g->alpha_mode == WGPUCompositeAlphaMode_Inherit;
     WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
     ca.view = view;
     ca.loadOp = WGPULoadOp_Clear;
     ca.storeOp = WGPUStoreOp_Store;
-    ca.clearValue = g->post_next ? (WGPUColor){0} : (WGPUColor){ srgb_to_lin(22), srgb_to_lin(22), srgb_to_lin(24), 1.0 };
+    ca.clearValue = (transparent || g->post_next) ? (WGPUColor){0}
+        : (WGPUColor){ srgb_to_lin(22), srgb_to_lin(22), srgb_to_lin(24), 1.0 };
     WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
     rpd.colorAttachmentCount = 1;
     rpd.colorAttachments = &ca;
@@ -1097,7 +1159,7 @@ uint64_t ui_gpu_render_scene(
         if (!g->headless) { wgpuTextureViewRelease(view); wgpuTextureRelease(frame_tex); }
         return 0;
     }
-    wgpuQueueSubmit(g->queue, 1, &cb);
+    submit(g, 1, &cb);
     wgpuCommandBufferRelease(cb);
     bool presented = true;
     if (!g->headless) {
@@ -1367,7 +1429,7 @@ uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
     wgpuCommandEncoderRelease(enc);
     if (!cb) { drop_readback_buf(g); return 0uLL; }
-    wgpuQueueSubmit(g->queue, 1, &cb);
+    submit(g, 1, &cb);
     wgpuCommandBufferRelease(cb);
 
     MapWait *mw = calloc(1, sizeof(*mw));
@@ -1511,20 +1573,20 @@ void ui_gpu_destroy(UiGpu *g) {
     if (g->device) wgpuDeviceRelease(g->device);
     if (g->adapter) wgpuAdapterRelease(g->adapter);
     if (g->surface) wgpuSurfaceRelease(g->surface);
-    if (g->instance) wgpuInstanceRelease(g->instance);
+    if (g->instance) release_instance();
     free(g);
 }
 
 #else
 #include <errno.h>
-#include <stdio.h>
 
 UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
     (void)surf; (void)width_pt; (void)height_pt; (void)scale;
-    fprintf(stderr, "ui linux: built without webgpu headers; wgpu renderer unavailable\n");
     errno = ENOSYS;
     return NULL;
 }
+
+void ui_gpu_enable_transparency(UiGpu *g) { (void)g; }
 
 void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
     (void)g; (void)width_pt; (void)height_pt; (void)scale;

@@ -274,6 +274,7 @@ UI_LINUX_INTERNAL void drain_wake(LinuxShell *s) {
 
 // Keyboard focus reaching or leaving the window, sent once per change as the Mac's key-window events.
 UI_LINUX_INTERNAL void set_focus(LinuxShell *s, bool on) {
+    compose_reset(s);
     if (s->focused == on) return;
     s->focused = on;
     push(s, (HostEvent){ .kind = on ? EV_FOCUS : EV_BLUR, .t_ns = mono_ns() });
@@ -287,8 +288,8 @@ UI_LINUX_INTERNAL int32_t clamp_fp16(double v) {
     return (int32_t)llround(scaled);
 }
 
-UI_LINUX_INTERNAL void push_point(LinuxShell *s, uint32_t kind, double x_pt, double y_pt) {
-    push(s, (HostEvent){ .kind = kind, .a = clamp_fp16(x_pt), .b = clamp_fp16(y_pt), .t_ns = mono_ns() });
+UI_LINUX_INTERNAL void push_point(LinuxShell *s, uint32_t kind, uint32_t mods, double x_pt, double y_pt) {
+    push(s, (HostEvent){ .kind = kind, .mods = mods, .a = clamp_fp16(x_pt), .b = clamp_fp16(y_pt), .t_ns = mono_ns() });
 }
 
 UI_LINUX_INTERNAL float ui_scale_of(const LinuxShell *s) {
@@ -357,6 +358,7 @@ static void wayland_gpu_dims(LinuxShell *s, float es, uint32_t *gw_out, uint32_t
     if (s->wl_surf && s->wl_comp_ver >= 3u && s->wl_buffer_scale != want_bs) {
         wl_surface_set_buffer_scale(s->wl_surf, want_bs);
         s->wl_buffer_scale = want_bs;
+        s->wl_scale_pending = true;
     }
 }
 
@@ -475,6 +477,7 @@ static int32_t named_key_code(xkb_keysym_t sym) {
 }
 
 UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st) {
+    if (!st) return 0u;
     uint32_t m = 0;
     if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0) m |= MOD_PRIMARY;
     if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0) m |= MOD_SHIFT;
@@ -484,9 +487,73 @@ UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st) {
 }
 
 static uint64_t toggle_fullscreen(LinuxShell *s);
+static void push_text(LinuxShell *s, uint32_t ch, uint32_t mods, uint64_t ts);
+
+// Dead keys and Compose sequences, from the locale's Compose table. EV_TEXT is Unicode in every
+// locale, so C and POSIX, like a locale with no table, use the en_US.UTF-8 one.
+static void compose_open(LinuxShell *s) {
+    if (!s->xkb_ctx || s->compose) return;
+    const char *loc = getenv("LC_ALL");
+    if (!loc || !loc[0]) loc = getenv("LC_CTYPE");
+    if (!loc || !loc[0]) loc = getenv("LANG");
+    struct xkb_compose_table *table = NULL;
+    if (loc && loc[0] && strcmp(loc, "C") != 0 && strcmp(loc, "POSIX") != 0) {
+        table = xkb_compose_table_new_from_locale(s->xkb_ctx, loc, XKB_COMPOSE_COMPILE_NO_FLAGS);
+    }
+    if (!table) table = xkb_compose_table_new_from_locale(s->xkb_ctx, "en_US.UTF-8", XKB_COMPOSE_COMPILE_NO_FLAGS);
+    if (!table) return;
+    s->compose = xkb_compose_state_new(table, XKB_COMPOSE_STATE_NO_FLAGS);
+    xkb_compose_table_unref(table);
+}
+
+static void compose_close(LinuxShell *s) {
+    if (s->compose) xkb_compose_state_unref(s->compose);
+    s->compose = NULL;
+    s->compose_held = false;
+}
+
+// Drops an open sequence. compose_held stays, so a key still down keeps its repeats silent.
+UI_LINUX_INTERNAL void compose_reset(LinuxShell *s) {
+    if (s->compose) xkb_compose_state_reset(s->compose);
+}
+
+// Feeds one pressed key to the Compose state; true when a sequence took it. A key that breaks a
+// sequence types nothing, as in Xlib.
+static bool compose_key(LinuxShell *s, xkb_keysym_t sym, uint32_t mods, bool is_repeat, uint64_t ts) {
+    if (!s->compose) return false;
+    if (is_repeat) return s->compose_held;
+    // Shift, AltGr and the other modifiers are ignored here and leave the sequence open.
+    if (xkb_compose_state_feed(s->compose, sym) == XKB_COMPOSE_FEED_IGNORED) return false;
+    if ((mods & (MOD_PRIMARY | MOD_ALT | MOD_SUPER)) != 0) {
+        compose_reset(s);
+        s->compose_held = false;
+        return false;
+    }
+    enum xkb_compose_status status = xkb_compose_state_get_status(s->compose);
+    if (status == XKB_COMPOSE_COMPOSED) {
+        char out[256];
+        int need = xkb_compose_state_get_utf8(s->compose, out, sizeof(out));
+        size_t len = need > 0 ? strnlen(out, sizeof(out)) : 0u;
+        len = ui_utf8_clamp((const uint8_t *)out, len, len);
+        for (size_t i = 0u; i < len; i++) {
+            if (((uint8_t)out[i] & 0xC0u) == 0x80u) continue;
+            push_text(s, ui_utf8_scalar_at((const uint8_t *)out, len, i), mods, ts);
+        }
+    }
+    if (status == XKB_COMPOSE_COMPOSED || status == XKB_COMPOSE_CANCELLED) compose_reset(s);
+    s->compose_held = status != XKB_COMPOSE_NOTHING;
+    return s->compose_held;
+}
 
 static inline uint32_t linux_key_event_mods(uint32_t mods, bool is_repeat) {
     return is_repeat ? (mods | MOD_REPEAT) : mods;
+}
+
+// Typed text: a character that is not text on the wire is dropped.
+static void push_text(LinuxShell *s, uint32_t ch, uint32_t mods, uint64_t ts) {
+    if (ch >= 32u && ch != 127u && (ch < 0xD800u || ch > 0xDFFFu) && (ch < 0xF700u || ch > 0xF8FFu) && ch <= 0x10FFFFu) {
+        push(s, (HostEvent){ .kind = EV_TEXT, .mods = mods, .b = (int32_t)ch, .t_ns = ts });
+    }
 }
 
 // One resolved keysym (with its Unicode scalar for plain text, or 0) as a HostEvent.
@@ -495,6 +562,7 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
     uint32_t mods = xkb_mods(s->xkb_st);
     uint32_t ev_mods = linux_key_event_mods(mods, is_repeat);
     uint64_t ts = mono_ns();
+    if (compose_key(s, sym, mods, is_repeat, ts)) return;
     int32_t named = named_key_code(sym);
     // The chords the shell owns, as the Mac's menu bar owns Quit and Enter Full Screen, run here
     // and nowhere else.
@@ -511,11 +579,8 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
         if (ch >= 'A' && ch <= 'Z') ch += 32u;
         if (ch >= 32u && ch < 0xF700u) push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = (int32_t)ch, .t_ns = ts });
     } else {
-        // Typed text: the character with Shift and Alt applied; a key that types nothing is not text.
-        uint32_t ch = text_ch;
-        if (ch >= 32u && ch != 127u && (ch < 0xD800u || ch > 0xDFFFu) && (ch < 0xF700u || ch > 0xF8FFu) && ch <= 0x10FFFFu) {
-            push(s, (HostEvent){ .kind = EV_TEXT, .mods = ev_mods, .b = (int32_t)ch, .t_ns = ts });
-        }
+        // The character with Shift and Alt applied; a key that types nothing is not text.
+        push_text(s, text_ch, ev_mods, ts);
     }
 }
 
@@ -620,6 +685,14 @@ uint64_t blood_linux_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t
 // Opens the window; with UI_WINDOW_START_HIDDEN it stays unmapped (no buffer reaches a Wayland
 // surface, no map request an X11 one) until blood_linux_set_visible(host, 1).
 uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
+#if !UI_LINUX_HAS_WGPU
+    // Report the missing renderer before a display connection can mask it.
+    fputs("ui linux: built without the wgpu-native v29 renderer; rebuild with webgpu/webgpu.h "
+          "and webgpu/wgpu.h on the include path. For a custom prefix use a BLOOD_CC wrapper "
+          "(see pkg/ui/README.md).\n", stderr);
+    errno = ENOSYS;
+    return 0;
+#endif
     LinuxShell *s = calloc(1, sizeof(LinuxShell));
     if (!s) return 0;
     uint64_t base_kind = kind & UI_WINDOW_KIND_MASK;
@@ -678,6 +751,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
         s->gpu = ui_gpu_create(NULL, s->w_pt, s->h_pt, s->scale);
         ok = s->gpu != NULL;
     } else {
+        if (!s->no_key) compose_open(s);
         const char *wl = getenv("WAYLAND_DISPLAY");
         const char *x = getenv("DISPLAY");
         ok = (wl && wl[0] && open_wayland(s)) || (x && x[0] && open_x11(s));
@@ -686,6 +760,9 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
     if (!ok) {
         destroy_shell(s, false);
         return 0uLL;
+    }
+    if (s->is_panel && (s->kind == UI_SURFACE_WAYLAND || s->x11_argb_colormap)) {
+        ui_gpu_enable_transparency(s->gpu);
     }
     uint64_t handle = ui_host_table_alloc(&g_shells, s);
     if (handle == 0uLL) {
@@ -1451,6 +1528,7 @@ static uint64_t present_scene(
     linux_oob_filter_free(&oob_owned);
     // No frame, no commit: the compositor will never answer this request.
     if (us == 0 && s->kind == UI_SURFACE_WAYLAND) wayland_drop_frame(s);
+    if (us > 0) s->wl_scale_pending = false;
     if (s->kind == UI_SURFACE_WAYLAND && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) {
         shell_die(s);
     }
@@ -1601,6 +1679,7 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
     ui_gpu_destroy(s->gpu);
     teardown_wayland(s);
     teardown_x11(s);
+    compose_close(s);
     if (s->xkb_ctx) xkb_context_unref(s->xkb_ctx);
     if (s->wake_fds[0] >= 0) close(s->wake_fds[0]);
     if (s->wake_fds[1] >= 0) close(s->wake_fds[1]);
@@ -1636,6 +1715,11 @@ uint64_t blood_ui_capabilities(void) {
 #endif
 #if UI_LINUX_HAS_WGPU
     uint64_t caps = UI_CAP_UI_SCALE;
+    // Before open, only an X11-only session guarantees positioning. Window.open
+    // also probes the selected backend in case Wayland falls back to X11.
+    const char *wl = getenv("WAYLAND_DISPLAY");
+    const char *x = getenv("DISPLAY");
+    if (x && *x && !(wl && *wl)) caps |= UI_CAP_PANEL_ORIGIN;
     // UI_CAP_A11Y stays gated off until a real org.a11y.Bus AT-SPI2 adapter with object
     // registration and siiva{sv} signals is wired (UI_LINUX_A11Y_ENABLED == 0).
 #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
@@ -1694,6 +1778,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
     if (s->gpu) (void)ui_gpu_post_next(s->gpu, NULL, NULL);
     if (s->kind == UI_SURFACE_HEADLESS) s->custom_headless = true;
     s->rep_active = false;
+    compose_reset(s);
 #if UI_LINUX_HAS_TEXT_INPUT
     s->ime_preedit_len = 0u;
     s->ime_preedit[0] = '\0';
@@ -1825,6 +1910,7 @@ uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
     if (kind > UI_CURSOR_RESIZE_NS) return 0u;
     BORROW_SHELL(s, host);
     if (!s || s->dead) return 0u;
+    if (s->kind == UI_SURFACE_WAYLAND) return wayland_set_cursor(s, kind);
     return s->kind == UI_SURFACE_HEADLESS ? 1u : 0u;
 }
 
@@ -2008,11 +2094,22 @@ uint64_t blood_ui_evict_icon(uint64_t host, const uint8_t *key, uint64_t key_len
 uint64_t blood_ui_haptic(uint64_t host, uint64_t kind) { (void)host; (void)kind; return 0u; }
 uint64_t blood_ui_set_screen_share_private(uint64_t host, uint64_t hidden) { (void)host; (void)hidden; return 0u; }
 uint64_t blood_ui_set_dock_icon_visible(uint64_t host, uint64_t visible) { (void)host; (void)visible; return 0u; }
-uint64_t blood_ui_panel_has_key_focus(uint64_t host) { (void)host; return 0u; }
-uint64_t blood_ui_panel_origin(uint64_t host, float *xy_out, uint64_t xy_cap) {
-    (void)host; (void)xy_out; (void)xy_cap; return 0u;
+uint64_t blood_ui_panel_has_key_focus(uint64_t host) {
+    BORROW_SHELL(s, host);
+    return s && !s->dead && s->kind == UI_SURFACE_XCB && s->is_panel
+        && ui_shell_core_is_visible(&s->core) && s->focused;
 }
-uint64_t blood_ui_set_panel_origin(uint64_t host, float x, float y) { (void)host; (void)x; (void)y; return 0u; }
+
+uint64_t blood_ui_panel_origin(uint64_t host, float *xy_out, uint64_t xy_cap) {
+    BORROW_SHELL(s, host);
+    return s && !s->dead && s->kind == UI_SURFACE_XCB && xy_out && xy_cap >= 2
+        && x11_panel_origin(s, xy_out);
+}
+
+uint64_t blood_ui_set_panel_origin(uint64_t host, float x, float y) {
+    BORROW_SHELL(s, host);
+    return s && !s->dead && s->kind == UI_SURFACE_XCB && x11_set_panel_origin(s, x, y);
+}
 uint64_t blood_ui_hide_to_app(uint64_t host, int32_t target_pid) { (void)host; (void)target_pid; return 0u; }
 int32_t  blood_ui_launch_prev_pid(uint64_t host) { (void)host; return 0; }
 uint64_t blood_ui_reload_shaders(uint64_t host, const uint8_t *msl_src, uint64_t msl_len) {
