@@ -40,11 +40,11 @@ rules:
 
 ## Bounded Decoding & RFC 8949 Compliance
 
-`Options` governs every decoder entry point:
+`Options` governs decoding and validation policy (stateless `Decoder` `next`/`for_each`/typed readers enforce per-event fields plus `max_bytes` in `Decoder.new` and `allow_trailing` in `expect_end`; `Decoder.skip` enforces container and map-key policy on one item; `validate`, `Doc`, `decode_with`, and `StreamDecoder` enforce the full policy):
 
 | Field | Default (`Options.standard()`) | `Options.deterministic()` |
 | --- | --- | --- |
-| `max_bytes` | `16_777_216` (16 MiB) | `16_777_216` |
+| `max_bytes` (slice cap; cumulative decoded cap in `StreamDecoder` and default `try_push` `max_buffer_bytes`, while `push` does not cap buffered bytes) | `16_777_216` (16 MiB) | `16_777_216` |
 | `max_depth` | `64` | `64` |
 | `max_items` | `1_048_576` | `1_048_576` |
 | `max_string_bytes` | `16_777_216` (16 MiB) | `16_777_216` |
