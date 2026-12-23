@@ -4722,7 +4722,7 @@ static id<MTLLibrary> source_library(id<MTLDevice> dev, const char *msl_src, siz
     // Older SDKs do not declare mathMode or MTLMathModeSafe, even when the deployment target
     // and running OS support them.
 #if (TARGET_OS_IOS && defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 180000) \
-    || (!TARGET_OS_IOS && defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000)
+    || (TARGET_OS_OSX && defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000)
     if (@available(macOS 15.0, iOS 18.0, *)) {
         opts.mathMode = MTLMathModeSafe;
     } else
