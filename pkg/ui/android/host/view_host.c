@@ -17,6 +17,7 @@
 #include "../AndroidApp.h"
 #include "android_renderer.h"
 #include "image_store.h"
+#include "text_android.h"
 
 #define LOG_TAG "BloodView"
 #define JNI(ret, name) static ret JNICALL name
@@ -32,6 +33,9 @@
 
 typedef struct BloodViewHost {
     uint64_t handle;
+    // Local JNI references, valid only inside nEvent.
+    JNIEnv *env;
+    jobject view;
     ANativeWindow *window;
     BloodAndroidRenderer *renderer;
     BloodAndroidRendererOps ops;
@@ -46,6 +50,7 @@ typedef struct BloodViewHost {
     bool accessible, nodes_changed, retry, lost;
 } BloodViewHost;
 
+static jmethodID g_sp, g_editor, g_place;
 static BloodAndroidRendererOps g_ops;
 static bool g_has_ops;
 static BloodViewHost *g_active;
@@ -258,9 +263,8 @@ JNI(void, nInsets)(JNIEnv *env, jclass cls, jlong ptr, jint l, jint t, jint r, j
     memcpy(s->insets, values, sizeof values);
 }
 
-JNI(jlong, nEvent)(JNIEnv *env, jclass cls, jlong ptr, jint kind, jint mods, jint a, jint b, jlong now_ns,
+JNI(jlong, nEvent)(JNIEnv *env, jobject view, jlong ptr, jint kind, jint mods, jint a, jint b, jlong now_ns,
                    jboolean reduce_motion, jboolean accessible, jbyteArray text) {
-    (void)cls;
     BloodViewHost *s = (BloodViewHost *)(intptr_t)ptr;
     if (g_active != NULL || s->renderer == NULL) return 0;
     jsize n = text != NULL ? (*env)->GetArrayLength(env, text) : 0;
@@ -268,10 +272,14 @@ JNI(jlong, nEvent)(JNIEnv *env, jclass cls, jlong ptr, jint kind, jint mods, jin
     s->retry = s->lost = s->nodes_changed = false;
     s->accessible = accessible == JNI_TRUE;
     s->speech_len = 0u;
+    s->env = env;
+    s->view = view;
     g_active = s;
     uint32_t req = blood_android_event(s->handle, (uint32_t)kind, (uint32_t)mods, a, b, (uint64_t)now_ns,
                                        reduce_motion == JNI_TRUE, (const uint8_t *)p, p != NULL ? (size_t)n : 0u);
     g_active = NULL;
+    s->view = NULL;
+    s->env = NULL;
     if (p != NULL) (*env)->ReleaseByteArrayElements(env, text, p, JNI_ABORT);
     if (blood_last_trap_code() != 0) {
         __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, "Frame failed: %s", blood_last_trap_msg());
@@ -285,6 +293,46 @@ static jbyteArray bytes_of(JNIEnv *env, const uint8_t *p, size_t n) {
     jbyteArray out = (*env)->NewByteArray(env, (jsize)n);
     if (out != NULL && n > 0u) (*env)->SetByteArrayRegion(env, out, 0, (jsize)n, (const jbyte *)p);
     return out;
+}
+
+BLOOD_ANDROID_EXPORT float blood_ui_android_sp(uint64_t h, float sp) {
+    BloodViewHost *s = active(h);
+    if (!s || !s->view) return sp;
+    return (*s->env)->CallFloatMethod(s->env, s->view, g_sp, sp);
+}
+
+BLOOD_ANDROID_EXPORT float blood_ui_android_editor(uint64_t h, uint64_t id, const float *metrics, uint64_t nm,
+        const uint32_t *style, uint64_t ns, const uint8_t *text, uint64_t nt, const uint8_t *hint, uint64_t nh) {
+    BloodViewHost *s = active(h);
+    if (!s || !s->view || nm != 9 || ns != 8 || nt > INT32_MAX || nh > INT32_MAX) return 0;
+    JNIEnv *env = s->env;
+    // Convert logical distances to pixels and tracking to em for Android.
+    float px[9];
+    for (int i = 0; i < 9; ++i) px[i] = metrics[i] * s->scale;
+    px[3] = metrics[1] > 0 ? metrics[3] / metrics[1] : 0;
+    uint32_t android_style[9];
+    memcpy(android_style, style, 8 * sizeof *style);
+    uint32_t face = style[2] < BLOOD_TEXT_FACE_SLOTS ? style[2] : 0;
+    android_style[2] = (uint32_t)k_face_weights[face];
+    android_style[8] = blood_android_face_mono(face);
+    jbyteArray m = bytes_of(env, (const uint8_t *)px, sizeof px);
+    jbyteArray colors = bytes_of(env, (const uint8_t *)android_style, sizeof android_style);
+    jbyteArray value = bytes_of(env, text, nt);
+    jbyteArray label = bytes_of(env, hint, nh);
+    if (!m || !colors || !value || !label) return 0;
+    float height = (*env)->CallFloatMethod(env, s->view, g_editor, (jlong)id, m, colors, value, label);
+    (*env)->DeleteLocalRef(env, m);
+    (*env)->DeleteLocalRef(env, colors);
+    (*env)->DeleteLocalRef(env, value);
+    (*env)->DeleteLocalRef(env, label);
+    return height;
+}
+
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_android_place(uint64_t h, uint64_t id, float x, float y, float w, float height, uint64_t focus) {
+    BloodViewHost *s = active(h);
+    if (!s || !s->view) return 0;
+    (*s->env)->CallVoidMethod(s->env, s->view, g_place, (jlong)id, x, y, w, height, (jboolean)focus);
+    return 1;
 }
 
 JNI(jbyteArray, nNodes)(JNIEnv *env, jclass cls, jlong ptr) {
@@ -329,6 +377,10 @@ BLOOD_ANDROID_EXPORT jint blood_android_view_onload(JavaVM *vm) {
     if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) return JNI_ERR;
     jclass cls = (*env)->FindClass(env, "blood/ui/BloodView");
     if (cls == NULL || (*env)->RegisterNatives(env, cls, k_natives, sizeof k_natives / sizeof k_natives[0]) != JNI_OK) return JNI_ERR;
+    g_sp = (*env)->GetMethodID(env, cls, "sp", "(F)F");
+    g_editor = (*env)->GetMethodID(env, cls, "measureEditor", "(J[B[B[B[B)F");
+    g_place = (*env)->GetMethodID(env, cls, "placeEditor", "(JFFFFZ)V");
+    if (!g_sp || !g_editor || !g_place) return JNI_ERR;
     (*env)->DeleteLocalRef(env, cls);
     if (g_has_ops && g_ops.on_activity_create != NULL) g_ops.on_activity_create(vm);
     return JNI_VERSION_1_6;

@@ -104,6 +104,38 @@ The dynamic symbol table contains `ANativeActivity_onCreate`. Android `cdylib`s 
 
 `bootstrap_android.c` registers `blood_android_vulkan_renderer_ops()` during `dlopen`, and `ANativeActivity_onCreate` forwards `activity->vm` automatically. For custom registration, omit that source and call `blood_android_vulkan_set_jvm(vm)` and `blood_android_set_renderer_ops(...)`. Without `bootstrap_android.c` or a manual call, the host uses the inert headless fallback.
 
+## Native text fields in BloodView
+
+For a growing editor, use a stable field ID and the same native text layout on both
+sides of a focus change. Provide `ui.AndroidViewHost` for these calls. In each event callback:
+
+1. Replace the focused field's model string with the **entire** UTF-8 payload on
+   both PREEDIT and COMMIT, including empty strings. Keep newlines. Invalidate on
+   changes. A Send button can replace the string with an empty one.
+2. Before layout, read `ui.android.view_insets(handle)`. Reserve `bottom()` for
+   the keyboard or navigation area. RESIZE carries animation updates on API 30+
+   and system font changes. Use an edge-to-edge activity with `fontScale` in
+   configChanges for live changes. Set windowSoftInputMode to adjustNothing on API 30+
+   so the system does not also pan the window. On older Android use adjustResize.
+3. Multiply design size and line height by `ui.android.font_factor(handle, size)`
+   once, per design size. Use the resulting dp values for layout, drawing and
+   `ui.android.Editor`. Android applies its sp curve here. Density still converts
+   logical dp to pixels. Supply ARGB colors and the field's padding, radius and face.
+4. Call `spec.measure(handle, id, width, value, label)`. Give a `v.field` with
+   empty label and value that width and the returned height, capped to available
+   space. Ignore its simple-field callback. Invalidate when dimensions change.
+   The empty slot handles focus; the real EditText owns text and accessibility.
+   Keep the slot background the same as the surrounding surface for rounded corners.
+5. Immediately after `surface.frame`, call `surface.place_editor(handle, id)` for
+   each visible field. Omitted fields are removed. Native children draw above
+   the surface; omit them when a modal covers the field.
+
+`INPUT_MESSAGE` grows to six lines and scrolls internally. Soft Return inserts
+a newline. Hardware Ctrl/Meta+Enter sends KEY_ENTER, Shift+Enter inserts a newline,
+and plain Enter follows `return_sends` (default false). `INPUT_URL` and
+`INPUT_PASSWORD` select URI and masked input. Passwords ask the IME to disable
+suggestions and personalized learning. Cursor tint requires API 29.
+
 ## Accessibility and embedding in a View
 
 The stock `NativeActivity` has no native hook for virtual accessibility nodes, so `native_activity.c` drops them. If the app needs TalkBack, use `BloodView`, which also lets the surface sit in any activity, dialog or overlay window. It needs Android 9 (API 28), compile SDK 30 or newer and a Java class in the APK (`android:hasCode` must not be `false`).
