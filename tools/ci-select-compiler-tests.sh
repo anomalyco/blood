@@ -32,7 +32,7 @@
 # manifest is well-formed; exits 2 on error.
 #
 # Left out for inferred suites (source -> sibling, package-root test, or manifest-triggered host
-# test), because another grades.yml step already runs them; directly edited test files are always
+# test), because another ci.yml step already runs them; directly edited test files are always
 # emitted so PR-touched runs them with `--all-reaching` and exercises downstream callers of shared
 # test helpers: the focused set in compiler-tests (compiler/query/, compiler/store_v2/,
 # compiler/dev_arm64/, query_v2_tests, strict_tests, std/core_tests), the Linux x64 stack
