@@ -66,6 +66,15 @@
 _Static_assert(sizeof(uintptr_t) >= sizeof(uint64_t), "frame token requires 64-bit uintptr_t");
 _Static_assert(UI_MAX_WINDOWS >= 1u, "UI_MAX_WINDOWS must be >= 1");
 _Static_assert(UI_MAX_WINDOWS <= 0xFFFFu, "UI_MAX_WINDOWS must be <= 0xFFFF");
+_Static_assert(BLOOD_ANDROID_REQ_DRAGGING == 16u, "BLOOD_ANDROID_REQ_DRAGGING must be bit 4 (16u)");
+_Static_assert(
+    (BLOOD_ANDROID_REQ_DRAGGING &
+     (BLOOD_ANDROID_REQ_WANTS_FRAME | BLOOD_ANDROID_REQ_WANTS_KEYBOARD |
+      BLOOD_ANDROID_REQ_SNAPSHOT | BLOOD_ANDROID_REQ_HANDLED)) == 0u,
+    "BLOOD_ANDROID_REQ_DRAGGING must not overlap bits 0..3");
+_Static_assert(
+    BLOOD_ANDROID_REQ_DRAGGING < (1u << BLOOD_ANDROID_EDITOR_BYTES_SHIFT),
+    "BLOOD_ANDROID_REQ_DRAGGING must fit below editor byte budget shift");
 
 typedef struct BloodAndroidRetiredNode {
     BloodAndroidRenderer           *renderer;
