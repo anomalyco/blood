@@ -51,11 +51,6 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 #define MAX_IMAGE_INSTS 1024u
 // Image ids are 1..MAX_IMAGES; 0 names none.
 #define MAX_IMAGES      256u
-#define MAX_IMAGE_DIM   16384u
-// Image bytes that may wait for a frame's submit before an upload submits on its own, and what each
-// upload counts beyond its pixels, for the texture and buffer it makes.
-#define MAX_UNSUBMITTED (16uLL * 1024uLL * 1024uLL)
-#define UPLOAD_OVERHEAD (64uLL * 1024uLL)
 
 // One uploaded image: its texture and the bind group image_fs reads it through. Releasing them
 // while a submitted frame still reads them is safe: wgpu keeps a resource alive for its work.
@@ -98,7 +93,6 @@ struct UiGpu {
     WGPUSampler         linear;
     WGPUBindGroup       frame_bg;
     Image               images[MAX_IMAGES + UI_MAX_EXTERNAL];
-    uint64_t            unsubmitted;
     // Headless: the offscreen target every frame draws into and save_png reads.
     WGPUTexture         target_tex;
     WGPUTextureView     target_view;
@@ -107,9 +101,11 @@ struct UiGpu {
     // Instances that fit each buffer and its CPU copy, and the largest storage buffer a shader may read.
     uint32_t            quad_cap, tri_cap, stroke_cap;
     uint64_t            max_storage;
+    // The largest buffer the device makes.
+    uint64_t            max_buffer;
     // The widest and tallest texture the device makes.
     uint32_t            max_dim;
-    bool                short_reported, upload_reported;
+    bool                short_reported, upload_reported, device_lost;
     // The swapchain's own format, and the sRGB format the pipelines draw through views of it.
     WGPUTextureFormat   surface_fmt;
     WGPUTextureFormat   view_fmt;
@@ -283,12 +279,6 @@ static WGPUBuffer make_buffer(UiGpu *g, WGPUBufferUsage usage, uint64_t size) {
     return wgpuDeviceCreateBuffer(g->device, &bd);
 }
 
-// Every submit also sends the queued writes and frees what earlier, finished submits still held.
-static void submit(UiGpu *g, size_t count, const WGPUCommandBuffer *cbs) {
-    wgpuQueueSubmit(g->queue, count, cbs);
-    g->unsubmitted = 0;
-}
-
 static WGPUTextureFormat srgb_of(WGPUTextureFormat f) {
     if (f == WGPUTextureFormat_BGRA8Unorm) return WGPUTextureFormat_BGRA8UnormSrgb;
     if (f == WGPUTextureFormat_RGBA8Unorm) return WGPUTextureFormat_RGBA8UnormSrgb;
@@ -337,8 +327,51 @@ bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx) {
     return true;
 }
 
+static bool msg_is_device_lost(WGPUStringView msg) {
+    static const char needle[] = "device is lost";
+    const size_t nlen = sizeof(needle) - 1u;
+    if (!msg.data || msg.length < nlen) return false;
+    for (size_t i = 0; i + nlen <= msg.length; i++) {
+        size_t j = 0;
+        for (; j < nlen; j++) {
+            char c = msg.data[i + j];
+            if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+            if (c != needle[j]) break;
+        }
+        if (j == nlen) return true;
+    }
+    return false;
+}
+
+static void on_scope(WGPUPopErrorScopeStatus st, WGPUErrorType type, WGPUStringView msg, void *u1, void *u2) {
+    if (st != WGPUPopErrorScopeStatus_Success || type != WGPUErrorType_NoError) {
+        *(bool *)u1 = true;
+        UiGpu *g = (UiGpu *)u2;
+        if (g && msg_is_device_lost(msg)) g->device_lost = true;
+    }
+}
+
+// wgpu returns a handle even when it could not make the object, and submitting one aborts; only the
+// error scopes tell. It may report running out of memory as either kind.
+static void push_scopes(UiGpu *g) {
+    wgpuDevicePushErrorScope(g->device, WGPUErrorFilter_Validation);
+    wgpuDevicePushErrorScope(g->device, WGPUErrorFilter_OutOfMemory);
+}
+
+// Sets *failed if anything since push_scopes failed. wgpu-native answers each pop before it returns.
+static void pop_scopes(UiGpu *g, bool *failed) {
+    WGPUPopErrorScopeCallbackInfo pop = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
+    pop.mode = WGPUCallbackMode_AllowSpontaneous;
+    pop.callback = on_scope;
+    pop.userdata1 = failed;
+    pop.userdata2 = g;
+    wgpuDevicePopErrorScope(g->device, pop);
+    wgpuDevicePopErrorScope(g->device, pop);
+}
+
 // Sizes the swapchain (windowed) or the offscreen target (headless) to the window in pixels.
 static bool configure_targets(UiGpu *g) {
+    if (g->device_lost) return false;
     float fw = roundf((float)g->width_pt * g->scale), fh = roundf((float)g->height_pt * g->scale);
     uint32_t pw = !(fw >= 1.0f) ? 1u : (fw > (float)g->max_dim ? g->max_dim : (uint32_t)fw);
     uint32_t ph = !(fh >= 1.0f) ? 1u : (fh > (float)g->max_dim ? g->max_dim : (uint32_t)fh);
@@ -350,10 +383,18 @@ static bool configure_targets(UiGpu *g) {
         td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding;
         td.size = (WGPUExtent3D){ pw, ph, 1 };
         td.format = g->view_fmt;
+        bool failed = false;
+        push_scopes(g);
         g->target_tex = wgpuDeviceCreateTexture(g->device, &td);
         g->target_view = g->target_tex ? wgpuTextureCreateView(g->target_tex, NULL) : NULL;
+        pop_scopes(g, &failed);
         g->px_w = pw; g->px_h = ph;
-        return g->target_view != NULL;
+        if (!failed && g->target_view) return true;
+        if (g->target_view) wgpuTextureViewRelease(g->target_view);
+        if (g->target_tex) wgpuTextureRelease(g->target_tex);
+        g->target_view = NULL;
+        g->target_tex = NULL;
+        return false;
     }
     if (g->surface_ok && g->px_w == pw && g->px_h == ph) return true;
     WGPUSurfaceConfiguration cfg = WGPU_SURFACE_CONFIGURATION_INIT;
@@ -446,28 +487,6 @@ static WGPUBindGroup make_frame_group(UiGpu *g) {
     return wgpuDeviceCreateBindGroup(g->device, &bgd);
 }
 
-static void on_scope(WGPUPopErrorScopeStatus st, WGPUErrorType type, WGPUStringView msg, void *u1, void *u2) {
-    (void)msg; (void)u2;
-    if (st != WGPUPopErrorScopeStatus_Success || type != WGPUErrorType_NoError) *(bool *)u1 = true;
-}
-
-// wgpu returns a handle even when it could not make the object, and submitting one aborts; only the
-// error scopes tell. It may report running out of memory as either kind.
-static void push_scopes(UiGpu *g) {
-    wgpuDevicePushErrorScope(g->device, WGPUErrorFilter_Validation);
-    wgpuDevicePushErrorScope(g->device, WGPUErrorFilter_OutOfMemory);
-}
-
-// Sets *failed if anything since push_scopes failed. wgpu-native answers each pop before it returns.
-static void pop_scopes(UiGpu *g, bool *failed) {
-    WGPUPopErrorScopeCallbackInfo pop = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
-    pop.mode = WGPUCallbackMode_AllowSpontaneous;
-    pop.callback = on_scope;
-    pop.userdata1 = failed;
-    wgpuDevicePopErrorScope(g->device, pop);
-    wgpuDevicePopErrorScope(g->device, pop);
-}
-
 // Doubles the storage buffer in *buf until `need` instances fit, points the frame's bind group at it
 // and returns a CPU copy of the same size, which the caller owns. Returns NULL with nothing changed
 // when they already fit or there is no memory; past the device's limit it grows as far as that.
@@ -524,11 +543,11 @@ static void reserve_frame(UiGpu *g, uint64_t quads, uint64_t tris, uint64_t stro
     }
 }
 
-// Records a copy of a frame's instances into dst, ahead of the pass that draws them. False when there
-// is no memory for it: the caller must not draw them, and the first such frame says so.
-// wgpuQueueWriteBuffer cannot do this. It allocates the same staging memory, but running out there
-// loses the device, and wgpu-native aborts on the next submit.
-static bool upload_instances(UiGpu *g, WGPUCommandEncoder enc, WGPUBuffer dst, const void *items, size_t size, const char *what) {
+// A buffer to copy from and the memory to fill it through, or NULL when there is no memory for it. The
+// caller unmaps it before the copy and releases it. wgpuQueueWriteBuffer and wgpuQueueWriteTexture
+// allocate the same staging memory, but running out there loses the device, and wgpu-native aborts on
+// the next submit.
+static WGPUBuffer make_staging(UiGpu *g, uint64_t size, uint8_t **mapped) {
     WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
     bd.usage = WGPUBufferUsage_MapWrite | WGPUBufferUsage_CopySrc;
     bd.size = size;
@@ -537,24 +556,49 @@ static bool upload_instances(UiGpu *g, WGPUCommandEncoder enc, WGPUBuffer dst, c
     push_scopes(g);
     WGPUBuffer staging = wgpuDeviceCreateBuffer(g->device, &bd);
     pop_scopes(g, &failed);
-    void *mapped = staging && !failed ? wgpuBufferGetMappedRange(staging, 0, size) : NULL;
-    if (mapped) {
-        memcpy(mapped, items, size);
-        wgpuBufferUnmap(staging);
-        wgpuCommandEncoderCopyBufferToBuffer(enc, staging, 0, dst, 0, size);
-    } else if (!g->upload_reported) {
-        g->upload_reported = true;
-        fprintf(stderr, "ui wgpu: no memory to upload a frame's %s: drawing it without them\n", what);
-    }
+    *mapped = staging && !failed ? wgpuBufferGetMappedRange(staging, 0, (size_t)size) : NULL;
+    if (*mapped) return staging;
     if (staging) wgpuBufferRelease(staging);
-    return mapped != NULL;
+    return NULL;
+}
+
+// Records a copy of a frame's instances into dst, ahead of the pass that draws them. False when there
+// is no memory for it: the caller must not draw them, and the first such frame says so.
+static bool upload_instances(UiGpu *g, WGPUCommandEncoder enc, WGPUBuffer dst, const void *items, size_t size, const char *what) {
+    uint8_t *mapped;
+    WGPUBuffer staging = make_staging(g, size, &mapped);
+    if (!staging) {
+        if (!g->upload_reported) {
+            g->upload_reported = true;
+            fprintf(stderr, "ui wgpu: no memory to upload a frame's %s: drawing it without them\n", what);
+        }
+        return false;
+    }
+    memcpy(mapped, items, size);
+    wgpuBufferUnmap(staging);
+    wgpuCommandEncoderCopyBufferToBuffer(enc, staging, 0, dst, 0, size);
+    wgpuBufferRelease(staging);
+    return true;
+}
+
+// Bytes a row of w pixels takes in a buffer that wgpu copies to or from a texture.
+static uint32_t copy_row_bytes(uint32_t w) {
+    return (w * 4u + 255u) & ~255u;
+}
+
+// How many of `rows` such rows fit one buffer: 0 when not even one does.
+static uint32_t copy_rows(const UiGpu *g, uint32_t row_bytes, uint32_t rows) {
+    uint64_t fit = g->max_buffer / row_bytes;
+    return fit < rows ? (uint32_t)fit : rows;
 }
 
 static bool make_resources(UiGpu *g) {
     WGPULimits lim = WGPU_LIMITS_INIT;
     if (wgpuDeviceGetLimits(g->device, &lim) != WGPUStatus_Success) return false;
     g->max_storage = lim.maxStorageBufferBindingSize < lim.maxBufferSize ? lim.maxStorageBufferBindingSize : lim.maxBufferSize;
+    g->max_buffer = lim.maxBufferSize;
     g->max_dim = lim.maxTextureDimension2D;
+    if (g->max_dim < UI_ATLAS_DIM) return false;
     g->quad_cap = INITIAL_QUADS;
     g->tri_cap = INITIAL_TRIS;
     g->stroke_cap = INITIAL_STROKES;
@@ -684,9 +728,13 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
 
     // A device allows textures up to 8192 pixels a side unless asked for more.
     WGPULimits lim = WGPU_LIMITS_INIT;
-    if (wgpuAdapterGetLimits(g->adapter, &lim) != WGPUStatus_Success) { ui_gpu_destroy(g); return NULL; }
+    if (wgpuAdapterGetLimits(g->adapter, &lim) != WGPUStatus_Success) {
+        fprintf(stderr, "ui wgpu: could not read the adapter's limits\n");
+        ui_gpu_destroy(g);
+        return NULL;
+    }
     WGPULimits want = WGPU_LIMITS_INIT;
-    want.maxTextureDimension2D = lim.maxTextureDimension2D < MAX_IMAGE_DIM ? lim.maxTextureDimension2D : MAX_IMAGE_DIM;
+    want.maxTextureDimension2D = lim.maxTextureDimension2D < UI_MAX_IMAGE_DIM ? lim.maxTextureDimension2D : UI_MAX_IMAGE_DIM;
     WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT;
     ddesc.requiredLimits = &want;
     ddesc.uncapturedErrorCallbackInfo.callback = on_error;
@@ -728,6 +776,12 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
 
 void ui_gpu_enable_transparency(UiGpu *g) {
     if (g->panel_alpha_mode != WGPUCompositeAlphaMode_Auto) g->alpha_mode = g->panel_alpha_mode;
+    // A resize may have configured the swapchain already: the next frame does it again.
+    g->surface_ok = false;
+}
+
+uint32_t ui_gpu_max_dim(const UiGpu *g) {
+    return g ? g->max_dim : UI_MAX_IMAGE_DIM;
 }
 
 void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
@@ -770,8 +824,47 @@ static uint32_t image_index(uint32_t id) {
     return id && id <= MAX_IMAGES ? id - 1 : UINT32_MAX;
 }
 
+// Copies tight RGBA rows into a w by h texture, through as many staging buffers as the device's
+// largest one calls for. False, with nothing submitted, when there is no memory for them.
+static bool fill_texture(UiGpu *g, WGPUTexture tex, const uint8_t *rgba, uint32_t w, uint32_t h) {
+    size_t row = (size_t)w * 4u;
+    uint32_t bpr = copy_row_bytes(w), step = copy_rows(g, bpr, h);
+    if (step == 0u) return false;
+    bool failed = false;
+    push_scopes(g);
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g->device, NULL);
+    if (!enc) failed = true;
+    for (uint32_t y = 0, rows; !failed && y < h; y += rows) {
+        rows = h - y < step ? h - y : step;
+        uint8_t *mapped;
+        WGPUBuffer staging = make_staging(g, (uint64_t)bpr * rows, &mapped);
+        if (!staging) { failed = true; break; }
+        for (uint32_t r = 0; r < rows; r++) memcpy(mapped + (size_t)r * bpr, rgba + (size_t)(y + r) * row, row);
+        wgpuBufferUnmap(staging);
+        WGPUTexelCopyBufferInfo src = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+        src.buffer = staging;
+        src.layout.bytesPerRow = bpr;
+        src.layout.rowsPerImage = rows;
+        WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        dst.texture = tex;
+        dst.origin.y = y;
+        WGPUExtent3D ext = { w, rows, 1 };
+        wgpuCommandEncoderCopyBufferToTexture(enc, &src, &dst, &ext);
+        wgpuBufferRelease(staging);
+    }
+    WGPUCommandBuffer cb = (failed || g->device_lost) ? NULL : wgpuCommandEncoderFinish(enc, NULL);
+    if (enc) wgpuCommandEncoderRelease(enc);
+    pop_scopes(g, &failed);
+    bool ok = cb && !failed && !g->device_lost;
+    // Submitting now, not with the next frame, also frees what finished uploads held while a covered
+    // window draws nothing.
+    if (ok) wgpuQueueSubmit(g->queue, 1, &cb);
+    if (cb) wgpuCommandBufferRelease(cb);
+    return ok;
+}
+
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h) {
-    if (!g || !g->device || !rgba || w == 0 || h == 0 || w > g->max_dim || h > g->max_dim) return 0;
+    if (!g || !g->device || g->device_lost || !rgba || w == 0 || h == 0 || w > g->max_dim || h > g->max_dim) return 0;
     if ((uint64_t)w * (uint64_t)h * 4u > len) return 0;
     uint32_t slot;
     if (image == 0) {
@@ -784,10 +877,6 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
         slot = image_index(image);
         if (slot == UINT32_MAX) return 0;
     }
-    // A covered window draws nothing, so no frame submits: without one, wgpu keeps every replaced
-    // texture and its staged pixels.
-    uint64_t cost = (((uint64_t)w * 4u + 255u) & ~255uLL) * h + UPLOAD_OVERHEAD;
-    if (g->unsubmitted && g->unsubmitted + cost > MAX_UNSUBMITTED) submit(g, 0, NULL);
     // A new texture every upload: the one a submitted frame still reads is never written.
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
@@ -796,17 +885,7 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
     bool failed = false;
     push_scopes(g);
     Image im = { .tex = wgpuDeviceCreateTexture(g->device, &td) };
-    pop_scopes(g, &failed);
-    if (failed || !im.tex) { drop_image(&im); return 0; }
-    WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-    dst.texture = im.tex;
-    WGPUTexelCopyBufferLayout lay = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
-    lay.bytesPerRow = w * 4u;
-    lay.rowsPerImage = h;
-    WGPUExtent3D ext = { w, h, 1 };
-    wgpuQueueWriteTexture(g->queue, &dst, rgba, (size_t)w * h * 4u, &lay, &ext);
-    g->unsubmitted += cost;
-    im.view = wgpuTextureCreateView(im.tex, NULL);
+    im.view = im.tex ? wgpuTextureCreateView(im.tex, NULL) : NULL;
     WGPUBindGroupEntry be[2];
     memset(be, 0, sizeof(be));
     be[0].binding = 0; be[0].textureView = im.view;
@@ -814,7 +893,8 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bgd.layout = g->image_bgl; bgd.entryCount = 2; bgd.entries = be;
     im.group = im.view ? wgpuDeviceCreateBindGroup(g->device, &bgd) : NULL;
-    if (!im.group) { drop_image(&im); return 0; }
+    pop_scopes(g, &failed);
+    if (failed || !im.group || !fill_texture(g, im.tex, rgba, w, h)) { drop_image(&im); return 0; }
     drop_image(&g->images[slot]);
     g->images[slot] = im;
     return image ? image : slot + 1;
@@ -1055,7 +1135,7 @@ uint64_t ui_gpu_render_scene(
     uint32_t ic_prefix = g->icon_run_prefix;
     g->icon_run_prefix = 0u;
     if (ic_prefix > run_count) ic_prefix = run_count;
-    if (!g->device || !configure_targets(g)) return 0;
+    if (!g->device || g->device_lost || !configure_targets(g)) return 0;
     bool sidebar = isfinite(sidebar_w_pt) && sidebar_w_pt > 0.0f;
     reserve_frame(g, (quads ? (uint64_t)quad_count : 0u) + sidebar, tris ? tri_count : 0u, strokes ? stroke_count : 0u);
     bool fresh = ui_text_begin_frame(g->text);
@@ -1212,6 +1292,7 @@ uint64_t ui_gpu_render_scene(
         upload_cn = g->prev_clip_count;
     }
 
+    if (g->device_lost) return 0;
     uint64_t t0 = now_ns();
     WGPUTexture frame_tex = NULL;
     WGPUTextureView view = acquire(g, &frame_tex);
@@ -1220,8 +1301,11 @@ uint64_t ui_gpu_render_scene(
         return 0;
     }
 
+    bool failed = false;
+    push_scopes(g);
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g->device, NULL);
     if (!enc) {
+        pop_scopes(g, &failed);
         if (!g->headless) { wgpuTextureViewRelease(view); wgpuTextureRelease(frame_tex); }
         return 0;
     }
@@ -1262,6 +1346,7 @@ uint64_t ui_gpu_render_scene(
     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
     if (!rp) {
         wgpuCommandEncoderRelease(enc);
+        pop_scopes(g, &failed);
         if (!g->headless) { wgpuTextureViewRelease(view); wgpuTextureRelease(frame_tex); }
         return 0;
     }
@@ -1287,13 +1372,15 @@ uint64_t ui_gpu_render_scene(
         g->post_ctx = NULL;
         fn(ctx, g->device, enc, g->target_tex, g->px_w, g->px_h);
     }
-    WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
+    WGPUCommandBuffer cb = g->device_lost ? NULL : wgpuCommandEncoderFinish(enc, NULL);
     wgpuCommandEncoderRelease(enc);
-    if (!cb) {
+    pop_scopes(g, &failed);
+    if (!cb || failed || g->device_lost) {
+        if (cb) wgpuCommandBufferRelease(cb);
         if (!g->headless) { wgpuTextureViewRelease(view); wgpuTextureRelease(frame_tex); }
         return 0;
     }
-    submit(g, 1, &cb);
+    wgpuQueueSubmit(g->queue, 1, &cb);
     wgpuCommandBufferRelease(cb);
     bool presented = true;
     if (!g->headless) {
@@ -1526,48 +1613,53 @@ static void drop_readback_buf(UiGpu *g) {
     g->readback_cap = 0uLL;
 }
 
-uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
-    if (!g || !g->headless || !g->target_tex || g->px_w == 0 || g->px_h == 0) return 0uLL;
-    if (dst_cap == 0uLL) {
-        return ((uint64_t)g->px_w << 32) | (uint64_t)g->px_h;
-    }
-    if (!dst) return 0uLL;
-    uint64_t tight_bpr = (uint64_t)g->px_w * 4uLL;
-    if ((uint64_t)g->px_h > UINT64_MAX / tight_bpr) return 0uLL;
-    uint64_t tight_total = tight_bpr * (uint64_t)g->px_h;
-    if (dst_cap < tight_total || tight_total > (uint64_t)SIZE_MAX) return 0uLL;
+// Grows the headless readback buffer under its own scopes so a failed allocation never finishes
+// an invalid command buffer (which wgpu-native retains until teardown if never submitted).
+static bool ensure_readback_buf(UiGpu *g, uint64_t stage_total) {
+    if (g->readback_buf && g->readback_cap >= stage_total) return true;
+    drop_readback_buf(g);
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+    bd.size = stage_total;
+    bool failed = false;
+    push_scopes(g);
+    g->readback_buf = wgpuDeviceCreateBuffer(g->device, &bd);
+    pop_scopes(g, &failed);
+    if (failed || !g->readback_buf) { drop_readback_buf(g); return false; }
+    g->readback_cap = stage_total;
+    return true;
+}
 
-    uint32_t bpr = ((g->px_w * 4u + 255u) / 256u) * 256u;
-    uint64_t stage_total = (uint64_t)bpr * (uint64_t)g->px_h;
-    if (stage_total > (uint64_t)SIZE_MAX) return 0uLL;
-    if (!g->readback_buf || g->readback_cap < stage_total) {
-        drop_readback_buf(g);
-        WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
-        bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
-        bd.size = stage_total;
-        g->readback_buf = wgpuDeviceCreateBuffer(g->device, &bd);
-        if (!g->readback_buf) return 0uLL;
-        g->readback_cap = stage_total;
-    }
-
+// Reads `rows` rows of the headless target, from row y, into dst as tight BGRA.
+static bool read_rows(UiGpu *g, uint8_t *dst, uint32_t y, uint32_t rows) {
+    uint32_t bpr = copy_row_bytes(g->px_w);
+    uint64_t stage_total = (uint64_t)bpr * rows;
+    if (!ensure_readback_buf(g, stage_total)) return false;
+    bool failed = false;
+    push_scopes(g);
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g->device, NULL);
-    if (!enc) { drop_readback_buf(g); return 0uLL; }
-    WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-    src.texture = g->target_tex;
-    WGPUTexelCopyBufferInfo cpy = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
-    cpy.buffer = g->readback_buf;
-    cpy.layout.bytesPerRow = bpr;
-    cpy.layout.rowsPerImage = g->px_h;
-    WGPUExtent3D ext = { g->px_w, g->px_h, 1 };
-    wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &cpy, &ext);
-    WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
-    wgpuCommandEncoderRelease(enc);
-    if (!cb) { drop_readback_buf(g); return 0uLL; }
-    submit(g, 1, &cb);
-    wgpuCommandBufferRelease(cb);
+    WGPUCommandBuffer cb = NULL;
+    if (enc) {
+        WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        src.texture = g->target_tex;
+        src.origin.y = y;
+        WGPUTexelCopyBufferInfo cpy = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+        cpy.buffer = g->readback_buf;
+        cpy.layout.bytesPerRow = bpr;
+        cpy.layout.rowsPerImage = rows;
+        WGPUExtent3D ext = { g->px_w, rows, 1 };
+        wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &cpy, &ext);
+        cb = wgpuCommandEncoderFinish(enc, NULL);
+        wgpuCommandEncoderRelease(enc);
+    }
+    pop_scopes(g, &failed);
+    bool ok = cb && !failed && !g->device_lost;
+    if (ok) wgpuQueueSubmit(g->queue, 1, &cb);
+    if (cb) wgpuCommandBufferRelease(cb);
+    if (!ok) { drop_readback_buf(g); return false; }
 
     MapWait *mw = calloc(1, sizeof(*mw));
-    if (!mw) { drop_readback_buf(g); return 0uLL; }
+    if (!mw) { drop_readback_buf(g); return false; }
     atomic_init(&mw->refs, 2u);
     atomic_init(&mw->done, false);
     mw->buf = g->readback_buf;
@@ -1589,34 +1681,35 @@ uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
         g->readback_buf = NULL;
         g->readback_cap = 0uLL;
         map_wait_release(mw);
-        return 0uLL;
+        return false;
     }
     WGPUMapAsyncStatus map_st = mw->status;
     mw->buf = NULL; // caller retains ownership of g->readback_buf
     map_wait_release(mw);
     if (map_st != WGPUMapAsyncStatus_Success) {
         drop_readback_buf(g);
-        return 0uLL;
+        return false;
     }
 
     const uint8_t *mapped = wgpuBufferGetConstMappedRange(g->readback_buf, 0, (size_t)stage_total);
     if (!mapped) {
         wgpuBufferUnmap(g->readback_buf);
         drop_readback_buf(g);
-        return 0uLL;
+        return false;
     }
 
     bool bgra = g->view_fmt == WGPUTextureFormat_BGRA8UnormSrgb || g->view_fmt == WGPUTextureFormat_BGRA8Unorm;
-    if (bgra && (uint64_t)bpr == tight_bpr) {
-        memcpy(dst, mapped, (size_t)tight_total);
+    size_t tight_bpr = (size_t)g->px_w * 4u;
+    if (bgra && bpr == tight_bpr) {
+        memcpy(dst, mapped, tight_bpr * rows);
     } else if (bgra) {
-        for (uint32_t y = 0; y < g->px_h; y++) {
-            memcpy(dst + (size_t)y * (size_t)tight_bpr, mapped + (size_t)y * bpr, (size_t)tight_bpr);
+        for (uint32_t r = 0; r < rows; r++) {
+            memcpy(dst + r * tight_bpr, mapped + (size_t)r * bpr, tight_bpr);
         }
     } else {
-        for (uint32_t y = 0; y < g->px_h; y++) {
-            const uint8_t *srow = mapped + (size_t)y * bpr;
-            uint8_t *drow = dst + (size_t)y * (size_t)tight_bpr;
+        for (uint32_t r = 0; r < rows; r++) {
+            const uint8_t *srow = mapped + (size_t)r * bpr;
+            uint8_t *drow = dst + r * tight_bpr;
             for (uint32_t x = 0; x < g->px_w; x++) {
                 const uint8_t *sp = srow + (size_t)x * 4u;
                 uint8_t *dp = drow + (size_t)x * 4u;
@@ -1625,6 +1718,26 @@ uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
         }
     }
     wgpuBufferUnmap(g->readback_buf);
+    return true;
+}
+
+uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
+    if (!g || !g->device || g->device_lost || !g->headless || !g->target_tex || g->px_w == 0 || g->px_h == 0) return 0uLL;
+    if (dst_cap == 0uLL) {
+        return ((uint64_t)g->px_w << 32) | (uint64_t)g->px_h;
+    }
+    if (!dst) return 0uLL;
+    uint64_t tight_bpr = (uint64_t)g->px_w * 4uLL;
+    if ((uint64_t)g->px_h > UINT64_MAX / tight_bpr) return 0uLL;
+    uint64_t tight_total = tight_bpr * (uint64_t)g->px_h;
+    if (dst_cap < tight_total || tight_total > (uint64_t)SIZE_MAX) return 0uLL;
+
+    uint32_t step = copy_rows(g, copy_row_bytes(g->px_w), g->px_h);
+    if (step == 0u) return 0uLL;
+    for (uint32_t y = 0, rows; y < g->px_h; y += rows) {
+        rows = g->px_h - y < step ? g->px_h - y : step;
+        if (!read_rows(g, dst + (size_t)y * (size_t)tight_bpr, y, rows)) return 0uLL;
+    }
     return tight_total;
 }
 
@@ -1673,7 +1786,7 @@ bool ui_gpu_save_png(UiGpu *g, const char *path) {
 void ui_gpu_destroy(UiGpu *g) {
     if (!g) return;
     // Let every submitted frame finish before its buffers and textures go away.
-    if (g->device) wgpuDevicePoll(g->device, true, NULL);
+    if (g->device && !g->device_lost) wgpuDevicePoll(g->device, true, NULL);
     // The swapchain is the device's and the queue's: unconfigure it before either is released, or
     // wgpu destroys a surface that still points at them.
     if (g->surface && g->surface_configured) wgpuSurfaceUnconfigure(g->surface);
@@ -1718,6 +1831,11 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     (void)surf; (void)width_pt; (void)height_pt; (void)scale;
     errno = ENOSYS;
     return NULL;
+}
+
+uint32_t ui_gpu_max_dim(const UiGpu *g) {
+    (void)g;
+    return UI_MAX_IMAGE_DIM;
 }
 
 void ui_gpu_enable_transparency(UiGpu *g) { (void)g; }

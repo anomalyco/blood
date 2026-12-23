@@ -1108,6 +1108,8 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
     s->gpu = ui_gpu_create(&sd, gw, gh, es);
     if (!s->gpu) goto fail;
     s->kind = UI_SURFACE_WAYLAND;
+    // The size above assumed the largest limit; a smaller one can break its fit to buffer_scale.
+    if (ui_gpu_max_dim(s->gpu) < UI_MAX_IMAGE_DIM) resize_gpu_for_shell(s);
     return true;
 fail:
     teardown_wayland(s);

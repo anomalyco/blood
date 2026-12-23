@@ -128,6 +128,8 @@ uint64_t blood_linux_window_display(uint64_t host, UiDisplayMetrics *out, uint64
 // QuadInst.flags, ImageInst.flags and StrokeInst.meta[2]: this bit puts the instance on the overlay layer.
 #define UI_FLAG_OVERLAY 4u
 #define UI_ATLAS_DIM    2048u
+// The most pixels a side the Linux host asks a GPU for, in an image or a window.
+#define UI_MAX_IMAGE_DIM 16384u
 #define UI_NO_CLIP      0xFFFFFFFFu
 
 // Optional AT-SPI D-Bus accessibility bridge (a11y_linux.c -> shell_linux.c).
@@ -202,6 +204,8 @@ bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx);
 uint64_t blood_linux_post_next(uint64_t host, UiLinuxPostPass fn, void *ctx);
 
 UiGpu   *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale);
+// The most pixels a side this GPU makes an image or a window; UI_MAX_IMAGE_DIM before there is one.
+uint32_t ui_gpu_max_dim(const UiGpu *g);
 // Called once after the native backend chooses an alpha-capable window, before first present.
 void     ui_gpu_enable_transparency(UiGpu *g);
 void     ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale);
