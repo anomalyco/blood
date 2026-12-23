@@ -894,3 +894,755 @@ priv fn lsp_index_from_read(
     be.uri_by_rel = uri_by_rel.clone()
     be.has_indexed = true
 }
+
+priv const LSP_CFG_MAX_DEPTH: u64 = 64
+priv const LSP_SLOT_PATH_MAX: u64 = 8
+
+@derive(Eq, std.Hash, Copy)
+priv struct LspSpanKey {
+    priv lo: u64
+    priv hi: u64
+}
+
+priv enum LspNominalKind {
+    Other
+    Struct { fields: Vec<str> }
+    Enum { variants: Vec<(str, Vec<str>)> }
+}
+
+priv struct LspContractSummary {
+    priv edges: Vec<Option<blood_core.DefId>>
+    priv kind: LspNominalKind
+}
+
+@derive(Copy)
+priv struct LspMakeHit {
+    priv dst: u64
+    priv variant: u32
+}
+
+priv enum LspCfgStep {
+    Tuple { index: u64 }
+    StructField { name: str }
+    VariantField { variant: str, field: str, index: u64, allow_pos: bool }
+}
+
+priv struct LspSwitchEntry {
+    priv steps: Vec<LspCfgStep>
+    priv target: blood_core.DefId
+}
+
+priv struct LspImplicitCandidate {
+    priv def_idx: u64
+    priv read_row: u64
+    priv uri: str
+    priv expr_wants: Map<u32, str>
+    priv pat_indices: Vec<u64>
+}
+
+priv fn lsp_ref_is_open(d: blood.Def, r: std.meta.Def) -> bool {
+    r.id < d.refs.len() && d.refs[r.id] is .Open
+}
+
+priv fn lsp_collect_open_implicit_exprs(rd: K2Def) -> Map<u32, str> {
+    let wants: Map<u32, str> = Map.new()
+    for o in rd.open {
+        match o {
+            .ImplicitVariant { expr } => {
+                let ei = expr.to_u64()
+                if ei < rd.def.exprs.len() {
+                    if rd.def.exprs[ei] is .EnumInit { ty, variant, .. }
+                        && lsp_ref_is_open(rd.def, ty) {
+                        wants.insert(expr, variant.clone())
+                    }
+                }
+            }
+            .DotCall { expr, member } => {
+                let ei = expr.to_u64()
+                if ei < rd.def.exprs.len() {
+                    if rd.def.exprs[ei] is .Call { callee, has_member: true, .. }
+                        && lsp_ref_is_open(rd.def, callee) {
+                        wants.insert(expr, member.clone())
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    wants
+}
+
+priv fn lsp_ensure_contract_summary(
+    mut cs: blood.query.QuerySession,
+    mut cache: Map<blood_core.DefId, LspContractSummary>,
+    id: blood_core.DefId,
+) needs { std.sys.Fs } {
+    if cache.contains(id) { return }
+    let summary = match query_contract_row_opt(mut cs, id) {
+        .Some(row) => {
+            let edges: Vec<Option<blood_core.DefId>> = Vec.with_capacity(row.edges.len())
+            for e in row.edges {
+                match e {
+                    .Some(lin) => edges.push(.Some(blood.query.as_id(lin)))
+                    .None => edges.push(.None)
+                }
+            }
+            let kind: LspNominalKind = match row.sig.node {
+                .Struct { fields, .. } => {
+                    .Struct { fields: [f.name.clone() for f in fields] }
+                }
+                .Enum { variants, .. } => {
+                    let vs: Vec<(str, Vec<str>)> = Vec.with_capacity(variants.len())
+                    for v in variants {
+                        vs.push((v.name.clone(), [f.name.clone() for f in v.fields]))
+                    }
+                    .Enum { variants: move vs }
+                }
+                _ => .Other
+            }
+            LspContractSummary { edges: move edges, kind: move kind }
+        }
+        .None => LspContractSummary { edges: [], kind: .Other }
+    }
+    cache.insert(id, move summary)
+}
+
+priv fn lsp_enum_variant_matches(
+    mut cs: blood.query.QuerySession,
+    mut cache: Map<blood_core.DefId, LspContractSummary>,
+    id: blood_core.DefId,
+    variant_idx: u64,
+    want: str,
+) -> bool needs { std.sys.Fs } {
+    lsp_ensure_contract_summary(mut cs, mut cache, id)
+    match cache.get_view(id) {
+        .Some(sum) => match sum.kind {
+            .Enum { variants } => variant_idx < variants.len() && variants[variant_idx].0 == want
+            _ => false
+        }
+        .None => false
+    }
+}
+
+priv fn lsp_enum_has_variant(
+    mut cs: blood.query.QuerySession,
+    mut cache: Map<blood_core.DefId, LspContractSummary>,
+    id: blood_core.DefId,
+    want: str,
+) -> bool needs { std.sys.Fs } {
+    lsp_ensure_contract_summary(mut cs, mut cache, id)
+    match cache.get_view(id) {
+        .Some(sum) => match sum.kind {
+            .Enum { variants } => variants.any(|v| v.0 == want)
+            _ => false
+        }
+        .None => false
+    }
+}
+
+priv fn lsp_cfg_peel_view_mut(types: blood.Types, start: blood.TyId) -> Option<u64> {
+    let cur = blood.Ordinal.index(start)
+    for _ in 0..LSP_CFG_MAX_DEPTH {
+        if cur >= types.nodes.len() { return .None }
+        match types.nodes[cur] {
+            .View { elem } | .Mut { elem } => { cur = blood.Ordinal.index(elem) }
+            _ => return .Some(cur)
+        }
+    }
+    .None
+}
+
+priv fn lsp_cfg_resolve_slot_path(
+    mut cs: blood.query.QuerySession,
+    mut cache: Map<blood_core.DefId, LspContractSummary>,
+    owner_id: blood_core.DefId,
+    slot_lineages: [Option<blood.ingest.Lineage>],
+    slot: blood.SlotPath,
+) -> Option<blood_core.DefId> needs { std.sys.Fs } {
+    if slot.forwarded { return .None }
+    let n = slot.slots.len()
+    if n == 0 {
+        return if owner_id.hi == 0 && owner_id.lo == 0 { .None } else { .Some(owner_id) }
+    }
+    if n > LSP_SLOT_PATH_MAX { return .None }
+    let s0 = slot.slots[0].to_u64()
+    if s0 >= slot_lineages.len() { return .None }
+    let .Some(lin0) = slot_lineages[s0] else { return .None }
+    let cur = blood.query.as_id(lin0)
+    for k in 1..n {
+        lsp_ensure_contract_summary(mut cs, mut cache, cur)
+        let sk = slot.slots[k].to_u64()
+        let next_id = match cache.get_view(cur) {
+            .Some(sum) if sk < sum.edges.len() => sum.edges[sk] ?? return .None
+            _ => return .None
+        }
+        cur = next_id
+    }
+    if cur.hi == 0 && cur.lo == 0 { .None } else { .Some(cur) }
+}
+
+priv fn lsp_cfg_record_expr_owner(
+    mut resolved: Map<u32, Option<blood_core.DefId>>,
+    eid: u32,
+    target: blood_core.DefId,
+) {
+    if resolved.get_cloned(eid) is .Some(prev) {
+        if !(prev is .Some(existing) && existing == target) {
+            resolved.insert(eid, .None)
+        }
+    } else {
+        resolved.insert(eid, .Some(target))
+    }
+}
+
+priv fn lsp_cfg_collect_implicit_exprs(
+    mut cs: blood.query.QuerySession,
+    mut cache: Map<blood_core.DefId, LspContractSummary>,
+    owner_id: blood_core.DefId,
+    slot_lineages: [Option<blood.ingest.Lineage>],
+    g: blood.cfg.Cfg,
+    expr_wants: Map<u32, str>,
+    mut resolved: Map<u32, Option<blood_core.DefId>>,
+    depth: u64,
+) needs { std.sys.Fs } {
+    if depth >= LSP_CFG_MAX_DEPTH { return }
+    let hits_by_eid: Map<u32, Vec<LspMakeHit>> = Map.new()
+    let consumed_by_eid: Map<u32, Vec<u64>> = Map.new()
+    let n_ops = g.ops.rows.len()
+    let n_spans = g.spans.rows.len()
+    let lim = if n_ops < n_spans { n_ops } else { n_spans }
+    for oi in 0..lim {
+        let .Some(eid) = g.spans.rows[oi] else { continue }
+        if !expr_wants.contains(eid) { continue }
+        match g.ops.rows[oi] {
+            .Make { dst, shape, parts } => {
+                for p in parts {
+                    consumed_by_eid.push_entry<u32, u64>(eid, blood.Ordinal.index(p))
+                }
+                if shape is .Enum { variant } {
+                    let hit = LspMakeHit { dst: blood.Ordinal.index(dst), variant }
+                    hits_by_eid.push_entry<u32, LspMakeHit>(eid, hit)
+                }
+            }
+            .Call { args, .. } => {
+                for a in args {
+                    if a is .Temp { temp } {
+                        consumed_by_eid.push_entry<u32, u64>(eid, blood.Ordinal.index(temp))
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    let hit_eids: Vec<u32> = [eid for eid in hits_by_eid.keys_view()]
+    for eid in hit_eids {
+        let want = match expr_wants.get_view(eid) {
+            .Some(v) => v.to_owned()
+            .None => continue
+        }
+        let .Some(hits) = hits_by_eid.remove(eid) else { continue }
+        let consumed = Set.new<u64>()
+        let filter_consumed = false
+        if hits.len() >= 2 {
+            if consumed_by_eid.remove(eid) is .Some(parts) {
+                for p in parts {
+                    let _ = consumed.insert(p)
+                }
+            }
+            filter_consumed = hits.any(|h| !consumed.contains(h.dst))
+        }
+        for h in hits {
+            if (filter_consumed && consumed.contains(h.dst)) || h.dst >= g.temps.rows.len() {
+                continue
+            }
+            let .Some(ti) = lsp_cfg_peel_view_mut(g.types, g.temps.rows[h.dst]) else { continue }
+            let .Named { slot, .. } = g.types.nodes[ti] else { continue }
+            let .Some(target_id) = lsp_cfg_resolve_slot_path(
+                mut cs, mut cache, owner_id, slot_lineages, slot,
+            ) else { continue }
+            if !lsp_enum_variant_matches(mut cs, mut cache, target_id, h.variant.to_u64(), want) {
+                continue
+            }
+            lsp_cfg_record_expr_owner(mut resolved, eid, target_id)
+        }
+    }
+    let next_depth = depth + 1
+    for cl in g.closures.rows {
+        lsp_cfg_collect_implicit_exprs(
+            mut cs, mut cache, owner_id, slot_lineages, cl.body, expr_wants,
+            mut resolved, next_depth,
+        )
+    }
+    for cl in g.capture_facts {
+        lsp_cfg_collect_implicit_exprs(
+            mut cs, mut cache, owner_id, slot_lineages, cl.body, expr_wants,
+            mut resolved, next_depth,
+        )
+    }
+}
+
+priv fn lsp_collect_tuple_leaves(
+    exprs: [std.meta.ExprNode],
+    match_eid: u32,
+    eid: u32,
+    pref: Vec<LspCfgStep>,
+    mut out: Map<u32, (u32, Vec<LspCfgStep>)>,
+    depth: u64,
+) {
+    if depth >= LSP_CFG_MAX_DEPTH || eid.to_u64() >= exprs.len() { return }
+    match exprs[eid.to_u64()] {
+        .Tuple { items } => {
+            for i in 0..items.len() {
+                let next_pref = pref.clone()
+                next_pref.push(.Tuple { index: i })
+                let child_id = items[i].id.to_u32()
+                out.insert(child_id, (match_eid, next_pref.clone()))
+                lsp_collect_tuple_leaves(exprs, match_eid, child_id, next_pref, mut out, depth + 1)
+            }
+        }
+        .Move { value } => {
+            let vid = value.id.to_u32()
+            if pref.len() > 0 {
+                out.insert(vid, (match_eid, pref.clone()))
+            }
+            lsp_collect_tuple_leaves(exprs, match_eid, vid, pref, mut out, depth + 1)
+        }
+        _ => ()
+    }
+}
+
+priv fn lsp_cfg_step_from_place(
+    mut cs: blood.query.QuerySession,
+    mut cache: Map<blood_core.DefId, LspContractSummary>,
+    owner_id: blood_core.DefId,
+    slot_lineages: [Option<blood.ingest.Lineage>],
+    types: blood.Types,
+    parent_ty: blood.TyId,
+    step: blood.cfg.Step,
+) -> Option<Option<LspCfgStep>> needs { std.sys.Fs } {
+    match step {
+        .Deref => .Some(.None)
+        .Field { index } => {
+            let .Some(ti) = lsp_cfg_peel_view_mut(types, parent_ty) else { return .None }
+            match types.nodes[ti] {
+                .Tuple { .. } => .Some(.Some(.Tuple { index: index.to_u64() }))
+                .Named { slot, .. } => {
+                    let .Some(sid) = lsp_cfg_resolve_slot_path(
+                        mut cs, mut cache, owner_id, slot_lineages, slot,
+                    ) else { return .None }
+                    lsp_ensure_contract_summary(mut cs, mut cache, sid)
+                    let fi = index.to_u64()
+                    match cache.get_view(sid) {
+                        .Some(sum) => match sum.kind {
+                            .Struct { fields } if fi < fields.len() => {
+                                .Some(.Some(.StructField { name: fields[fi].clone() }))
+                            }
+                            _ => .None
+                        }
+                        .None => .None
+                    }
+                }
+                _ => .None
+            }
+        }
+        .VariantField { variant, index } => {
+            let .Some(ti) = lsp_cfg_peel_view_mut(types, parent_ty) else { return .None }
+            let .Named { slot, .. } = types.nodes[ti] else { return .None }
+            let .Some(eid_nom) = lsp_cfg_resolve_slot_path(
+                mut cs, mut cache, owner_id, slot_lineages, slot,
+            ) else { return .None }
+            lsp_ensure_contract_summary(mut cs, mut cache, eid_nom)
+            let vi = variant.to_u64()
+            let fi = index.to_u64()
+            match cache.get_view(eid_nom) {
+                .Some(sum) => match sum.kind {
+                    .Enum { variants } if vi < variants.len() && fi < variants[vi].1.len() => {
+                        let vname = variants[vi].0.clone()
+                        let fname = variants[vi].1[fi].clone()
+                        let allow_pos = variants[vi].1.len() == 1 || fname == "$fi"
+                        let step_out = LspCfgStep.VariantField {
+                            variant: move vname,
+                            field: move fname,
+                            index: fi,
+                            allow_pos,
+                        }
+                        .Some(.Some(move step_out))
+                    }
+                    _ => .None
+                }
+                .None => .None
+            }
+        }
+        .Element { .. } | .UnionField { .. } => .None
+    }
+}
+
+priv fn lsp_cfg_trace_temp_steps(
+    mut cs: blood.query.QuerySession,
+    mut cache: Map<blood_core.DefId, LspContractSummary>,
+    owner_id: blood_core.DefId,
+    slot_lineages: [Option<blood.ingest.Lineage>],
+    g: blood.cfg.Cfg,
+    temp_read: Map<u64, u64>,
+    temp_idx: u64,
+    mut seen_temps: Set<u64>,
+    depth: u64,
+) -> Option<(u64, Vec<LspCfgStep>)> needs { std.sys.Fs } {
+    if depth >= LSP_CFG_MAX_DEPTH || !seen_temps.insert(temp_idx) { return .None }
+    let .Some(site_idx) = temp_read.get_cloned(temp_idx) else { return .None }
+    if site_idx >= g.uses.rows.len() { return .None }
+    let place_idx = blood.Ordinal.index(g.uses.rows[site_idx].place)
+    let chain: Vec<u64> = []
+    let cur = place_idx
+    for _ in 0..LSP_CFG_MAX_DEPTH {
+        if cur >= g.places.rows.len() { return .None }
+        chain.push(cur)
+        match g.places.rows[cur].up {
+            .Some(u) => { cur = blood.Ordinal.index(u) }
+            .None => break
+        }
+    }
+    if chain.len() == 0 { return .None }
+    let base_idx = chain[chain.len() - 1]
+    let base = g.places.rows[base_idx]
+    if base.steps.len() != 0 || base.up is .Some(_) { return .None }
+    let (root_local, steps): (u64, Vec<LspCfgStep>) = match base.root {
+        .Local { local } => (blood.Ordinal.index(local), [])
+        .Temp { temp } => {
+            lsp_cfg_trace_temp_steps(
+                mut cs, mut cache, owner_id, slot_lineages, g, temp_read,
+                blood.Ordinal.index(temp), mut seen_temps, depth + 1,
+            ) ?? return .None
+        }
+        .Arena { .. } => return .None
+    }
+    let k = chain.len() - 1
+    while k > 0 {
+        k -= 1
+        let cp = g.places.rows[chain[k]]
+        let pp = g.places.rows[chain[k + 1]]
+        if cp.steps.len() == 0 { return .None }
+        let step = cp.steps[cp.steps.len() - 1]
+        let .Some(mapped) = lsp_cfg_step_from_place(
+            mut cs, mut cache, owner_id, slot_lineages, g.types, pp.ty, step,
+        ) else { return .None }
+        if mapped is .Some(cs_step) {
+            steps.push(move cs_step)
+        }
+    }
+    .Some((root_local, move steps))
+}
+
+priv fn lsp_cfg_collect_switches(
+    mut cs: blood.query.QuerySession,
+    mut cache: Map<blood_core.DefId, LspContractSummary>,
+    owner_id: blood_core.DefId,
+    slot_lineages: [Option<blood.ingest.Lineage>],
+    exprs: [std.meta.ExprNode],
+    g: blood.cfg.Cfg,
+    pat_eids: Set<u32>,
+    mut entries_by_eid: Map<u32, Vec<LspSwitchEntry>>,
+    depth: u64,
+) needs { std.sys.Fs } {
+    if depth >= LSP_CFG_MAX_DEPTH { return }
+    let switches: Vec<(u32, u64)> = []
+    let matched_eids = Set.new<u32>()
+    for blk in g.blocks.rows {
+        let .Switch { on, .. } = blk.term else { continue }
+        let .Some(eid) = blk.term_span else { continue }
+        if pat_eids.contains(eid) {
+            switches.push((eid, blood.Ordinal.index(on)))
+            let _ = matched_eids.insert(eid)
+        }
+    }
+    if switches.len() > 0 {
+        let temp_read: Map<u64, u64> = Map.new()
+        let leaf_to_match: Map<u32, (u32, Vec<LspCfgStep>)> = Map.new()
+        for meid in matched_eids.items_view() {
+            let mi = meid.to_u64()
+            if mi < exprs.len() && exprs[mi] is .Match { scrutinee, .. } {
+                let sid = scrutinee.id.to_u32()
+                lsp_collect_tuple_leaves(exprs, meid, sid, [], mut leaf_to_match, 0)
+            }
+        }
+        let split_prefix: Map<LspSpanKey, Vec<LspCfgStep>> = Map.new()
+        let n_ops = g.ops.rows.len()
+        let n_spans = g.spans.rows.len()
+        for oi in 0..n_ops {
+            match g.ops.rows[oi] {
+                .Read { dst, site } => {
+                    temp_read.insert(blood.Ordinal.index(dst), blood.Ordinal.index(site))
+                }
+                .Fill { dst, .. } if leaf_to_match.len() > 0 && oi < n_spans => {
+                    let pi = blood.Ordinal.index(dst)
+                    if pi < g.places.rows.len() && g.places.rows[pi].steps.len() == 0 {
+                        if g.places.rows[pi].root is .Local { local } {
+                            let li = blood.Ordinal.index(local)
+                            if li < g.locals.rows.len()
+                                && g.locals.rows[li].role is .PatternRoot { .. } {
+                                if g.spans.rows[oi] is .Some(seid) {
+                                    if leaf_to_match.get_view(seid) is .Some(pair) {
+                                        let key = LspSpanKey { lo: pair.0.to_u64(), hi: li }
+                                        split_prefix.insert(key, pair.1.clone())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .Bind { local, .. } if leaf_to_match.len() > 0 && oi < n_spans => {
+                    let li = blood.Ordinal.index(local)
+                    if li < g.locals.rows.len() && g.locals.rows[li].role is .PatternRoot { .. } {
+                        if g.spans.rows[oi] is .Some(seid) {
+                            if leaf_to_match.get_view(seid) is .Some(pair) {
+                                let key = LspSpanKey { lo: pair.0.to_u64(), hi: li }
+                                split_prefix.insert(key, pair.1.clone())
+                            }
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+        for sw in switches {
+            let (eid, on_idx) = sw
+            if on_idx >= g.temps.rows.len() { continue }
+            let .Some(ti) = lsp_cfg_peel_view_mut(g.types, g.temps.rows[on_idx]) else { continue }
+            let .Named { slot, .. } = g.types.nodes[ti] else { continue }
+            let .Some(target_id) = lsp_cfg_resolve_slot_path(
+                mut cs, mut cache, owner_id, slot_lineages, slot,
+            ) else { continue }
+            lsp_ensure_contract_summary(mut cs, mut cache, target_id)
+            let is_enum = match cache.get_view(target_id) {
+                .Some(sum) => sum.kind is .Enum { .. }
+                .None => false
+            }
+            if !is_enum { continue }
+            let seen = Set.new<u64>()
+            let .Some((root_local, steps)) = lsp_cfg_trace_temp_steps(
+                mut cs, mut cache, owner_id, slot_lineages, g, temp_read, on_idx, mut seen, 0,
+            ) else { continue }
+            let prefix_key = LspSpanKey { lo: eid.to_u64(), hi: root_local }
+            let full_steps: Vec<LspCfgStep> = match split_prefix.get_view(prefix_key) {
+                .Some(pref) => {
+                    let out = pref.to_owned()
+                    out.append_move(move steps)
+                    out
+                }
+                .None => move steps
+            }
+            let entry = LspSwitchEntry { steps: move full_steps, target: target_id }
+            entries_by_eid.push_entry<u32, LspSwitchEntry>(eid, move entry)
+        }
+    }
+    for cl in g.closures.rows {
+        lsp_cfg_collect_switches(
+            mut cs, mut cache, owner_id, slot_lineages, exprs, cl.body, pat_eids,
+            mut entries_by_eid, depth + 1,
+        )
+    }
+    for cl in g.capture_facts {
+        lsp_cfg_collect_switches(
+            mut cs, mut cache, owner_id, slot_lineages, exprs, cl.body, pat_eids,
+            mut entries_by_eid, depth + 1,
+        )
+    }
+}
+
+priv fn lsp_pat_steps_match(pat_steps: [LspPatStep], cfg_steps: [LspCfgStep]) -> bool {
+    if pat_steps.len() != cfg_steps.len() { return false }
+    for i in 0..pat_steps.len() {
+        let ok = match (pat_steps[i], cfg_steps[i]) {
+            (.Tuple { index: a }, .Tuple { index: b }) => a == b
+            (.Field { field: pf, variant_only: false, .. }, .StructField { name: sf }) => pf == sf
+            (
+                .Field { head, field: pf, .. },
+                .VariantField { variant, field: vf, index, allow_pos },
+            ) => head == variant && (pf == vf || (allow_pos && pf == "$index"))
+            _ => false
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Enriches open-file `expr_targets` and `nav_by_uri` with resolved enum owners for implicit
+/// leading-dot variants (`.Leader`, `.Some(1)`, `.Pair { a: 1 }`, and patterns in `match`/`is`/
+/// `let ... else`) by reading `Check`'s existing `.TypedCore` CFG on demand. Definitions without
+/// implicit variants skip `.TypedCore` completely, and unresolved or ambiguous sites fail closed.
+priv fn lsp_enrich_implicit_variants(
+    mut be: LspBackend,
+    mut cs: blood.query.QuerySession,
+    read: K2Read,
+    uri_by_rel: Map<str, str>,
+) needs { std.sys.Fs } {
+    let candidates: Vec<LspImplicitCandidate> = []
+    for di in 0..be.defs.len() {
+        let d = be.defs[di]
+        if d.is_upstream_std || !d.has_span || (d.id.hi == 0 && d.id.lo == 0) { continue }
+        let .Some(uri_v) = uri_by_rel.get_view_str(d.path) else { continue }
+        let uri = uri_v.to_owned()
+        let .Some(ri) = read.by_id.get_cloned(d.id) else { continue }
+        if ri >= read.defs.len() || !read.defs[ri].loaded { continue }
+        let expr_wants = lsp_collect_open_implicit_exprs(read.defs[ri])
+        let pat_indices: Vec<u64> = []
+        if be.nav_by_uri.get_view_str(uri) is .Some(nav) {
+            for pi in 0..nav.implicit_pats.len() {
+                let anc = nav.implicit_pats[pi].anchor
+                if anc.lo >= d.span.lo && anc.hi <= d.span.hi {
+                    pat_indices.push(pi)
+                }
+            }
+        }
+        if expr_wants.len() > 0 || pat_indices.len() > 0 {
+            candidates.push(LspImplicitCandidate {
+                def_idx: di,
+                read_row: ri,
+                uri,
+                expr_wants,
+                pat_indices,
+            })
+        }
+    }
+    if candidates.len() == 0 { return }
+
+    let def_id_to_idx: Map<blood_core.DefId, u64> = Map.new()
+    for di in 0..be.defs.len() {
+        let d = be.defs[di]
+        if !d.is_upstream_std && (d.id.hi != 0 || d.id.lo != 0) {
+            def_id_to_idx.insert(d.id, di)
+        }
+    }
+    let sig_cache: Map<blood_core.DefId, LspContractSummary> = Map.new()
+    let extra_nav_by_uri: Map<str, Vec<LspNavSpan>> = Map.new()
+
+    for cand in candidates {
+        let id = be.defs[cand.def_idx].id
+        let prod = blood.query.member_product(id, .Check)
+        let .Some(raw) = query_output_opt(mut cs, prod, .TypedCore) else { continue }
+        let core = blood.query.decode_answer<blood.query.CheckCore>(raw.view_of()) ?? continue
+        let .Checked { cfg, ops, slot_lineages, step_cfg, .. } = core.types else { continue }
+
+        if cand.expr_wants.len() > 0 {
+            let resolved: Map<u32, Option<blood_core.DefId>> = Map.new()
+            let slots = slot_lineages.view_of()
+            lsp_cfg_collect_implicit_exprs(
+                mut cs, mut sig_cache, id, slots, cfg, cand.expr_wants, mut resolved, 0,
+            )
+            for op_cfg in ops {
+                lsp_cfg_collect_implicit_exprs(
+                    mut cs, mut sig_cache, id, slots, op_cfg, cand.expr_wants, mut resolved, 0,
+                )
+            }
+            if step_cfg is .Some(sc) {
+                lsp_cfg_collect_implicit_exprs(
+                    mut cs, mut sig_cache, id, slots, sc, cand.expr_wants, mut resolved, 0,
+                )
+            }
+            let eids: Vec<u32> = [e for e in resolved.keys_view()]
+            for eid in eids {
+                if resolved.get_cloned(eid) is .Some(.Some(target_id)) {
+                    if def_id_to_idx.get_cloned(target_id) is .Some(to_out) {
+                        be.defs[cand.def_idx].expr_targets.insert(eid, to_out)
+                    }
+                }
+            }
+        }
+
+        if cand.pat_indices.len() > 0 {
+            let .Some(nav) = be.nav_by_uri.get_view_str(cand.uri) else { continue }
+            let want_anchors = Set.new<LspSpanKey>()
+            for pi in cand.pat_indices {
+                let anc = nav.implicit_pats[pi].anchor
+                let _ = want_anchors.insert(LspSpanKey { lo: anc.lo, hi: anc.hi })
+            }
+            let rd = read.defs[cand.read_row]
+            let item_file_lo = be.defs[cand.def_idx].span.lo
+            let anchor_to_eid: Map<LspSpanKey, Option<u32>> = Map.new()
+            let pat_eids = Set.new<u32>()
+            let n_sp = if rd.spans.len() < rd.def.exprs.len() {
+                rd.spans.len()
+            } else {
+                rd.def.exprs.len()
+            }
+            for e in 0..n_sp {
+                let is_anchor = match rd.def.exprs[e] {
+                    .Match { .. } | .Is { .. } | .Destructure { .. } => true
+                    _ => false
+                }
+                if !is_anchor { continue }
+                let es = rd.spans[e]
+                let .Some(esp) = blood.lsp.ByteSpan.from_item_rel(
+                    item_file_lo, es.rel_lo.to_u64(), es.len.to_u64(),
+                ) else { continue }
+                let key = LspSpanKey { lo: esp.lo, hi: esp.hi }
+                if !want_anchors.contains(key) { continue }
+                let eid = e.to_u32()
+                if anchor_to_eid.contains(key) {
+                    anchor_to_eid.insert(key, .None)
+                } else {
+                    anchor_to_eid.insert(key, .Some(eid))
+                    let _ = pat_eids.insert(eid)
+                }
+            }
+            if pat_eids.len() == 0 { continue }
+            let entries_by_eid: Map<u32, Vec<LspSwitchEntry>> = Map.new()
+            let slots = slot_lineages.view_of()
+            let exprs_v = rd.def.exprs.view_of()
+            lsp_cfg_collect_switches(
+                mut cs, mut sig_cache, id, slots, exprs_v, cfg, pat_eids, mut entries_by_eid, 0,
+            )
+            for op_cfg in ops {
+                lsp_cfg_collect_switches(
+                    mut cs, mut sig_cache, id, slots, exprs_v, op_cfg, pat_eids,
+                    mut entries_by_eid, 0,
+                )
+            }
+            if step_cfg is .Some(sc) {
+                lsp_cfg_collect_switches(
+                    mut cs, mut sig_cache, id, slots, exprs_v, sc, pat_eids,
+                    mut entries_by_eid, 0,
+                )
+            }
+            for pi in cand.pat_indices {
+                let ip = nav.implicit_pats[pi]
+                let key = LspSpanKey { lo: ip.anchor.lo, hi: ip.anchor.hi }
+                let .Some(.Some(eid)) = anchor_to_eid.get_cloned(key) else { continue }
+                let .Some(entries) = entries_by_eid.get_cloned(eid) else { continue }
+                let unique: Option<blood_core.DefId> = .None
+                let conflict = for entry in entries {
+                    if !lsp_pat_steps_match(ip.steps.view_of(), entry.steps.view_of()) {
+                        continue
+                    }
+                    if !lsp_enum_has_variant(mut cs, mut sig_cache, entry.target, ip.variant) {
+                        continue
+                    }
+                    match unique {
+                        .None => { unique = .Some(entry.target) }
+                        .Some(prev) if prev == entry.target => ()
+                        .Some(_) => break true
+                    }
+                } else { false }
+                if !conflict && unique is .Some(target_id) {
+                    if def_id_to_idx.get_cloned(target_id) is .Some(to_out) {
+                        let span_entry = LspNavSpan {
+                            span: ip.span,
+                            target: .Def { def_index: to_out },
+                        }
+                        extra_nav_by_uri.push_entry<str, LspNavSpan>(cand.uri.clone(), span_entry)
+                    }
+                }
+            }
+        }
+    }
+
+    let extra_uris: Vec<str> = [u.clone() for u in extra_nav_by_uri.keys_view()]
+    for uri in extra_uris {
+        if extra_nav_by_uri.remove(uri) is .Some(extra) {
+            if be.nav_by_uri.remove(uri) is .Some(nav) {
+                lsp_doc_nav_merge_spans(mut nav, move extra)
+                be.nav_by_uri.insert(uri.clone(), move nav)
+            }
+        }
+    }
+}
