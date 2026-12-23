@@ -507,7 +507,16 @@ while IFS= read -r f; do
     compiler/link/nominal_instances.blood|compiler/link/nominal.blood) pick "compiler/link/nominal_tests.blood"; pick "compiler/link/nominal_handoff_tests.blood"; pick "compiler/link/nominal_pipeline_tests.blood"; pick "compiler/drive/generic_recursive_e2e_tests.blood"; pick "compiler/emit/cdylib_header_tests.blood" ;;
     compiler/link/plan_unit/refs_types.blood) pick "compiler/link/plan_unit_tests.blood"; pick "compiler/link/plan_nominal_tests.blood"; pick "compiler/link/nominal_tests.blood"; pick "compiler/drive/generic_recursive_e2e_tests.blood"; pick "compiler/emit/cdylib_header_tests.blood" ;;
     compiler/link/types.blood) pick "compiler/link/types_tests.blood"; pick "compiler/link/nominal_tests.blood"; pick "compiler/link/const_handoff_tests.blood"; pick "compiler/drive/generic_recursive_e2e_tests.blood"; pick "compiler/emit/cdylib_header_tests.blood" ;;
-    compiler/eval/plan.blood|compiler/eval/plan/types.blood|compiler/query/stage/sig.blood|compiler/query/stage/expand.blood) pick "compiler/drive/derive_phantom_discard_e2e_tests.blood" ;;
+    compiler/eval/plan.blood|compiler/eval/plan/types.blood|compiler/query/stage/sig.blood) pick "compiler/drive/derive_phantom_discard_e2e_tests.blood" ;;
+    compiler/query/stage/expand.blood) pick "compiler/drive/derive_phantom_discard_e2e_tests.blood"; pick "compiler/drive/derive_bounded_generic_e2e_tests.blood" ;;
+    compiler/eval/schema.blood|compiler/eval/schema/*.blood)
+      if ! is_test_file "$f"; then
+        pick "compiler/eval/schema_tests.blood"
+        pick "compiler/eval/schema_bounds_tests.blood"
+        pick "compiler/eval/schema_marker_tests.blood"
+        pick "compiler/drive/derive_bounded_generic_e2e_tests.blood"
+      fi
+      ;;
     # compiler/eval/ has no eval_tests.blood or value_tests.blood, so value.blood and
     # value/*.blood edits otherwise select zero eval suites and miss regressions such as
     # interp_seq_tests.blood; nested test edits skip this extra eval mapping.

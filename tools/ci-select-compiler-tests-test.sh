@@ -3531,5 +3531,34 @@ compiler/drive/derive_phantom_discard_e2e_tests.blood
 EOF
 done
 
+# 50. Editing compiler/eval/schema.blood, compiler/eval/schema/*.blood, or
+# compiler/query/stage/expand.blood selects schema and bounded-generic e2e suites.
+init_repo r50
+put_file r50 compiler/eval/schema.blood 'fn sc() -> u32 { 1 }'
+put_file r50 compiler/eval/schema/marker.blood 'fn mk() -> u32 { 1 }'
+put_file r50 compiler/eval/schema_tests.blood 'test "st" {}'
+put_file r50 compiler/eval/schema_bounds_tests.blood 'test "sb" {}'
+put_file r50 compiler/eval/schema_marker_tests.blood 'test "sm" {}'
+put_file r50 compiler/query/stage/expand.blood 'fn ex() -> u32 { 1 }'
+put_file r50 compiler/drive/derive_bounded_generic_e2e_tests.blood 'test "dbg" {}'
+put_file r50 compiler/drive/derive_phantom_discard_e2e_tests.blood 'test "dp" {}'
+commit_all r50 base
+for sc_src in compiler/eval/schema.blood compiler/eval/schema/marker.blood; do
+  put_file r50 "$sc_src" 'fn changed() -> u32 { 2 }'
+  commit_all r50 "edit-$sc_src"
+  check_select r50 "$sc_src selects schema and bounded-generic e2e suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/derive_bounded_generic_e2e_tests.blood
+compiler/eval/schema_bounds_tests.blood
+compiler/eval/schema_marker_tests.blood
+compiler/eval/schema_tests.blood
+EOF
+done
+put_file r50 compiler/query/stage/expand.blood 'fn ex() -> u32 { 2 }'
+commit_all r50 edit-expand
+check_select r50 "expand.blood selects bounded-generic and phantom-discard e2e suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/derive_bounded_generic_e2e_tests.blood
+compiler/drive/derive_phantom_discard_e2e_tests.blood
+EOF
+
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
