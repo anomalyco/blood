@@ -17,6 +17,7 @@ import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.VelocityTracker;
 import android.view.View;
+import android.view.WindowInsetsController;
 import android.view.ViewConfiguration;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityManager;
@@ -52,6 +53,7 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
     private static final int KEY_ENTER = 13, KEY_ESCAPE = 27;
     private static final long WANTS_FRAME = 1, WANTS_KEYBOARD = 2, HANDLED = 8, GRABBED = 16,
             RETRY = 1L << 32, NODES = 1L << 33, TRAPPED = 1L << 34, LOST = 1L << 35, SPEECH = 1L << 36;
+    private static final long LIGHT_BACKGROUND = 32, DARK_BACKGROUND = 64;
     private static final int ROLE_GROUP = 0, ROLE_GRID = 1, ROLE_SCROLL_VIEW = 2, ROLE_LIST = 3, ROLE_HEADING = 5,
             ROLE_BUTTON = 7, ROLE_TEXT_FIELD = 8, ROLE_SWITCH = 9;
     private static final int CHECKED = 1, SELECTED = 4, DISABLED = 8;
@@ -190,6 +192,7 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
             ready = nSurface(ptr, surface.getHolder().getSurface(), width, height, density);
             r |= RETRY;
         }
+        if ((r & (LIGHT_BACKGROUND | DARK_BACKGROUND)) != 0) systemBars((r & LIGHT_BACKGROUND) != 0);
         retry = (r & RETRY) != 0;
         if ((r & (WANTS_FRAME | RETRY)) != 0) postFrame();
         if ((r & NODES) != 0) readNodes(nNodes(ptr));
@@ -198,6 +201,22 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
             announceForAccessibility(new String(nSpeech(ptr), StandardCharsets.UTF_8));
         }
         return r;
+    }
+
+    // Android calls dark icons on a light background "light bars".
+    @SuppressWarnings("deprecation")
+    private void systemBars(boolean light) {
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController c = getWindowInsetsController();
+            if (c == null) return;
+            int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            if ((c.getSystemBarsAppearance() & mask) != (light ? mask : 0)) c.setSystemBarsAppearance(light ? mask : 0, mask);
+        } else {
+            View root = getRootView();
+            int mask = SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            int flags = root.getSystemUiVisibility();
+            root.setSystemUiVisibility(light ? flags | mask : flags & ~mask);
+        }
     }
 
     // Frames. Nothing is posted while nothing moves.

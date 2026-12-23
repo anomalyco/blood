@@ -134,6 +134,11 @@ System.loadLibrary("app");
 setContentView(new blood.ui.BloodView(this));
 ```
 
+For edge-to-edge content, tell `BloodView` what is behind the status and navigation bars.
+Return `surface.requests(editor_bytes, dirty) | ui.android.REQ_LIGHT_BACKGROUND` for
+dark icons, or use `ui.android.REQ_DARK_BACKGROUND` for light icons. Omit both flags
+to keep the current window appearance. The flags do not change the bar colours or layout.
+
 Not covered yet: hardware keys other than Back, window insets (pad the view itself), and nested nodes (the tree is flat, in reading order).
 
 ## Check & test
