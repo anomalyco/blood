@@ -11,6 +11,7 @@
 | `syntax_error` | No `/* */`; use `//`/`///`. `region` and `recur` are still keywords: write `r#region`. Parenthesize trailing-brace closures in `if`/`while`/`for` headers. |
 | `loop_arity_mismatch`, `infinite_loop_without_type` | `continue(..)` passes all state; `loop` needs `break`/`return`. |
 | `moved_read_param`, `region_escape_return` | Read params need `move`/clone; views cannot outlive `provide { std.mem.Arena }`. |
+| `totality_violation` | A contract calls a method the compiler cannot prove terminates without effects. For example, `requires a < b` on `K: Ord` checks the trait signature during `blood check`. A build, run or test checks the selected methods when it specializes the function for a concrete type. |
 | `service_wiring` | Helpers need a `fn` clause: `fn f() needs { std.os.Libc }`; `provide` goes at the root or once the helper holds the service. |
 
 ## Runtime traps
