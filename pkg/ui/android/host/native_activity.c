@@ -1219,6 +1219,32 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_font_metrics(
     return written;
 }
 
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_window_display(
+    uint64_t host,
+    DisplayMetrics *out_ptr,
+    uint64_t out_len) {
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (s == NULL) return 0uLL;
+    uint64_t written = 0uLL;
+    if (out_ptr != NULL && out_len >= 1uLL && s->configured &&
+        !s->stopped && !s->trapped && isfinite(s->scale) && s->scale > 0.0f) {
+        float w_dp = (float)s->width_px / s->scale;
+        float h_dp = (float)s->height_px / s->scale;
+        if (isfinite(w_dp) && isfinite(h_dp) && w_dp > 0.0f && h_dp > 0.0f) {
+            DisplayMetrics dm;
+            memset(&dm, 0, sizeof(dm));
+            dm.frame = (blood_f32x4){ 0.0f, 0.0f, w_dp, h_dp };
+            dm.visible = dm.frame;
+            dm.scale = s->scale;
+            dm.flags = UI_DISPLAY_IS_PRIMARY | UI_DISPLAY_TOP_LEFT_ORIGIN;
+            memcpy(out_ptr, &dm, sizeof(dm));
+            written = 1uLL;
+        }
+    }
+    (void)blood_android_unpin(s);
+    return written;
+}
+
 BLOOD_ANDROID_EXPORT uint64_t blood_ui_toggle_fullscreen(uint64_t host) {
     (void)host;
     return 0uLL;
