@@ -107,7 +107,7 @@ struct UiGpu {
     // Instances that fit each buffer and its CPU copy, and the largest storage buffer a shader may read.
     uint32_t            quad_cap, tri_cap, stroke_cap;
     uint64_t            max_storage;
-    bool                short_reported;
+    bool                short_reported, upload_reported;
     // The swapchain's own format, and the sRGB format the pipelines draw through views of it.
     WGPUTextureFormat   surface_fmt;
     WGPUTextureFormat   view_fmt;
@@ -449,6 +449,23 @@ static void on_scope(WGPUPopErrorScopeStatus st, WGPUErrorType type, WGPUStringV
     if (st != WGPUPopErrorScopeStatus_Success || type != WGPUErrorType_NoError) *(bool *)u1 = true;
 }
 
+// wgpu returns a handle even when it could not make the object, and submitting one aborts; only the
+// error scopes tell. It may report running out of memory as either kind.
+static void push_scopes(UiGpu *g) {
+    wgpuDevicePushErrorScope(g->device, WGPUErrorFilter_Validation);
+    wgpuDevicePushErrorScope(g->device, WGPUErrorFilter_OutOfMemory);
+}
+
+// Sets *failed if anything since push_scopes failed. wgpu-native answers each pop before it returns.
+static void pop_scopes(UiGpu *g, bool *failed) {
+    WGPUPopErrorScopeCallbackInfo pop = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
+    pop.mode = WGPUCallbackMode_AllowSpontaneous;
+    pop.callback = on_scope;
+    pop.userdata1 = failed;
+    wgpuDevicePopErrorScope(g->device, pop);
+    wgpuDevicePopErrorScope(g->device, pop);
+}
+
 // Doubles the storage buffer in *buf until `need` instances fit, points the frame's bind group at it
 // and returns a CPU copy of the same size, which the caller owns. Returns NULL with nothing changed
 // when they already fit or there is no memory; past the device's limit it grows as far as that.
@@ -465,16 +482,8 @@ static void *reserve_instances(UiGpu *g, WGPUBuffer *buf, uint32_t *cap, uint64_
     void *items = calloc((size_t)next, stride);
     if (!items) return NULL;
 
-    // wgpu returns a handle even when it could not make the object, and submitting one aborts; only
-    // the error scopes tell. It may report running out of memory as either kind. wgpu-native answers
-    // each pop before it returns.
     bool failed = false;
-    WGPUPopErrorScopeCallbackInfo pop = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
-    pop.mode = WGPUCallbackMode_AllowSpontaneous;
-    pop.callback = on_scope;
-    pop.userdata1 = &failed;
-    wgpuDevicePushErrorScope(g->device, WGPUErrorFilter_Validation);
-    wgpuDevicePushErrorScope(g->device, WGPUErrorFilter_OutOfMemory);
+    push_scopes(g);
     WGPUBuffer old = *buf;
     WGPUBuffer grown = make_buffer(g, WGPUBufferUsage_Storage, next * stride);
     WGPUBindGroup group = NULL;
@@ -482,8 +491,7 @@ static void *reserve_instances(UiGpu *g, WGPUBuffer *buf, uint32_t *cap, uint64_
         *buf = grown;
         group = make_frame_group(g);
     }
-    wgpuDevicePopErrorScope(g->device, pop);
-    wgpuDevicePopErrorScope(g->device, pop);
+    pop_scopes(g, &failed);
     if (failed || !group) {
         *buf = old;
         if (group) wgpuBindGroupRelease(group);
@@ -512,6 +520,32 @@ static void reserve_frame(UiGpu *g, uint64_t quads, uint64_t tris, uint64_t stro
         fprintf(stderr, "ui wgpu: a frame is too large to draw whole: room for %u of %llu quads, %u of %llu triangles, %u of %llu strokes\n",
             g->quad_cap, (unsigned long long)quads, g->tri_cap, (unsigned long long)tris, g->stroke_cap, (unsigned long long)strokes);
     }
+}
+
+// Records a copy of a frame's instances into dst, ahead of the pass that draws them. False when there
+// is no memory for it: the caller must not draw them, and the first such frame says so.
+// wgpuQueueWriteBuffer cannot do this. It allocates the same staging memory, but running out there
+// loses the device, and wgpu-native aborts on the next submit.
+static bool upload_instances(UiGpu *g, WGPUCommandEncoder enc, WGPUBuffer dst, const void *items, size_t size, const char *what) {
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.usage = WGPUBufferUsage_MapWrite | WGPUBufferUsage_CopySrc;
+    bd.size = size;
+    bd.mappedAtCreation = true;
+    bool failed = false;
+    push_scopes(g);
+    WGPUBuffer staging = wgpuDeviceCreateBuffer(g->device, &bd);
+    pop_scopes(g, &failed);
+    void *mapped = staging && !failed ? wgpuBufferGetMappedRange(staging, 0, size) : NULL;
+    if (mapped) {
+        memcpy(mapped, items, size);
+        wgpuBufferUnmap(staging);
+        wgpuCommandEncoderCopyBufferToBuffer(enc, staging, 0, dst, 0, size);
+    } else if (!g->upload_reported) {
+        g->upload_reported = true;
+        fprintf(stderr, "ui wgpu: no memory to upload a frame's %s: drawing it without them\n", what);
+    }
+    if (staging) wgpuBufferRelease(staging);
+    return mapped != NULL;
 }
 
 static bool make_resources(UiGpu *g) {
@@ -1011,7 +1045,7 @@ uint64_t ui_gpu_render_scene(
     if (ic_prefix > run_count) ic_prefix = run_count;
     if (!g->device || !configure_targets(g)) return 0;
     bool sidebar = isfinite(sidebar_w_pt) && sidebar_w_pt > 0.0f;
-    reserve_frame(g, quads ? (uint64_t)quad_count + sidebar : 0u, tris ? tri_count : 0u, strokes ? stroke_count : 0u);
+    reserve_frame(g, (quads ? (uint64_t)quad_count : 0u) + sidebar, tris ? tri_count : 0u, strokes ? stroke_count : 0u);
     ui_text_begin_frame(g->text);
 
     uint32_t base_mask[UI_BAND_MASK_WORDS] = { 0 };
@@ -1186,19 +1220,15 @@ uint64_t ui_gpu_render_scene(
     }
     FrameUniforms u = { .viewport_pt = { (float)g->width_pt, (float)g->height_pt }, .scale = g->scale, .frame_ix = g->frame_ix++ };
     wgpuQueueWriteBuffer(g->queue, g->uni_buf, 0, &u, sizeof(u));
-    if (qn) wgpuQueueWriteBuffer(g->queue, g->quad_buf, 0, g->quads, (size_t)qn * sizeof(QuadInst));
-    if (tn) wgpuQueueWriteBuffer(g->queue, g->tri_buf, 0, g->tris, (size_t)tn * sizeof(TriInst));
     if (in_n) wgpuQueueWriteBuffer(g->queue, g->image_buf, 0, g->imgs, (size_t)in_n * sizeof(ImageInst));
-    if (sn) {
-        if (strokes_sorted) {
-            wgpuQueueWriteBuffer(g->queue, g->stroke_buf, 0, strokes, (size_t)sn * sizeof(StrokeInst));
-        } else {
-            wgpuQueueWriteBuffer(g->queue, g->stroke_buf, 0, g->strokes, (size_t)sn * sizeof(StrokeInst));
-        }
-    }
     if (gn) wgpuQueueWriteBuffer(g->queue, g->glyph_buf, 0, g->glyphs, (size_t)gn * sizeof(GlyphInst));
     if (upload_cn) wgpuQueueWriteBuffer(g->queue, g->clip_buf, 0, g->clips, (size_t)upload_cn * sizeof(ClipRect));
     g->prev_clip_count = cn;
+    // After the small fixed-size writes above, which cannot fail safely, so these never starve them.
+    const StrokeInst *s_src = strokes_sorted ? strokes : g->strokes;
+    if (qn && !upload_instances(g, enc, g->quad_buf, g->quads, (size_t)qn * sizeof(QuadInst), "quads")) base_q = ov_q = 0u;
+    if (tn && !upload_instances(g, enc, g->tri_buf, g->tris, (size_t)tn * sizeof(TriInst), "triangles")) base_t = ov_t = 0u;
+    if (sn && !upload_instances(g, enc, g->stroke_buf, s_src, (size_t)sn * sizeof(StrokeInst), "strokes")) base_s = ov_s = 0u;
 
     bool transparent = g->alpha_mode == WGPUCompositeAlphaMode_Premultiplied ||
                        g->alpha_mode == WGPUCompositeAlphaMode_Inherit;
@@ -1218,7 +1248,6 @@ uint64_t ui_gpu_render_scene(
         return 0;
     }
     wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);
-    const StrokeInst *s_src = strokes_sorted ? strokes : g->strokes;
     draw_layer(g, rp, 0u, base_q, 0u, base_t, 0u, base_i, s_src, 0u, base_s,
         base_g + ov_g, base_ig, 0u, base_g,
         base_max_band, base_mask, base_ig_mask,

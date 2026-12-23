@@ -16,6 +16,7 @@
 #include <string.h>
 #include <time.h>
 #include "ui_linux.h"
+#include "../ui_clips.h"
 
 #define W_PT 480u
 #define H_PT 320u
@@ -435,20 +436,10 @@ static TriInst corner(float x, float y) {
                       .meta = { UINT32_MAX, 0, 0, 0 } };
 }
 
-// Whether the frame is lit at a point of the 128x64 window, as 1 or 0; -1 without pixels.
-static int lit_at(uint64_t host, uint32_t x, uint32_t y) {
-    uint64_t dim = blood_ui_read_pixels(host, NULL, 0);
-    uint32_t w = (uint32_t)(dim >> 32), h = (uint32_t)dim;
-    if (!w || !h) return -1;
-    size_t len = (size_t)w * h * 4u;
-    uint8_t *px = malloc(len);
-    int lit_px = -1;
-    if (px && blood_ui_read_pixels(host, px, len) == len) {
-        const uint8_t *c = px + ((size_t)(y * h / 64u) * w + x * w / 128u) * 4u;
-        lit_px = c[0] > 128 || c[1] > 128 || c[2] > 128;
-    }
-    free(px);
-    return lit_px;
+// Whether a w x h frame of the 128x64 window is lit at a point.
+static bool lit_at(const uint8_t *px, uint32_t w, uint32_t h, uint32_t x, uint32_t y) {
+    const uint8_t *c = px + ((size_t)(y * h / 64u) * w + x * w / 128u) * 4u;
+    return c[0] > 128 || c[1] > 128 || c[2] > 128;
 }
 
 // Frames of MANY strokes, triangles and quads, all but one of each piled up on the left and the last
@@ -466,7 +457,7 @@ static bool draws_every_instance(void) {
         quads[i] = last ? quad(100, 44, 16, 16, 1, 1, 1) : quad(8, 44, 16, 16, 1, 1, 1);
         // An overlay stroke declared first is drawn last, and takes the host's sorting path.
         swapped[i] = dash(i == 0 ? 100 : 8, 12);
-        if (i == 0) swapped[i].meta[2] |= 4u;
+        if (i == 0) swapped[i].meta[2] |= UI_STROKE_OVERLAY;
     }
     static const char title[] = "Many";
     uint64_t host = blood_linux_open(128, 64, (const uint8_t *)title, sizeof(title) - 1);
@@ -476,16 +467,26 @@ static bool draws_every_instance(void) {
         { strokes, FEW, FEW, FEW }, { strokes, MANY, FEW, FEW }, { strokes, MANY, MANY, MANY },
         { swapped, MANY, 0, 0 }, { strokes, FEW, FEW, FEW }, { strokes, 0, 0, 0 },
     };
-    bool ok = true;
-    for (size_t i = 0; i < sizeof(frames) / sizeof(frames[0]); i++) {
+    uint64_t dim = blood_ui_read_pixels(host, NULL, 0);
+    uint32_t w = (uint32_t)(dim >> 32), h = (uint32_t)dim;
+    size_t len = (size_t)w * h * 4u;
+    uint8_t *px = len ? malloc(len) : NULL;
+    bool ok = px != NULL;
+    for (size_t i = 0; ok && i < sizeof(frames) / sizeof(frames[0]); i++) {
         uint64_t sn = frames[i].sn, tn = frames[i].tn, qn = frames[i].qn;
-        blood_ui_present_frame(host, quads, qn, tris, tn, NULL, 0, NULL, 0, NULL, 0, frames[i].strokes, sn, NULL, 0, NULL, 0, 2u, 0);
-        int s = lit_at(host, 104, 12), t = lit_at(host, 104, 28), q = lit_at(host, 108, 52);
+        if (!blood_ui_present_frame(host, quads, qn, tris, tn, NULL, 0, NULL, 0, NULL, 0, frames[i].strokes, sn, NULL, 0, NULL, 0, 2u, 0)
+            || blood_ui_read_pixels(host, px, len) != len) {
+            printf("smoke_linux: frame %zu was not presented and read back\n", i);
+            ok = false;
+            break;
+        }
+        bool s = lit_at(px, w, h, 104, 12), t = lit_at(px, w, h, 104, 28), q = lit_at(px, w, h, 108, 52);
         if (s == (sn == MANY) && t == (tn == MANY) && q == (qn == MANY)) continue;
         printf("smoke_linux: frame %zu of %llu strokes, %llu triangles, %llu quads lit stroke=%d triangle=%d quad=%d\n", i,
                (unsigned long long)sn, (unsigned long long)tn, (unsigned long long)qn, s, t, q);
         ok = false;
     }
+    free(px);
     blood_linux_close(host);
     return ok;
 }
