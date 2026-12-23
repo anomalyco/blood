@@ -103,6 +103,11 @@ pub struct Wave {
     // Sticky mirror of `wave.issues.len() != 0`, preserved after callers move `wave.issues`
     // into `QueryResult.issues`.
     had_issues: bool = false
+    // Populated only when a wave finishes dirty (`wave.issues.len() != 0`): verified refused
+    // provider dependencies for demanded non-group, non-`Link` products that settled `Blocked`.
+    priv refusal_deps: Map<blood_core.Product, Vec<blood_core.Product>> = Map.new()
+    priv refusal_verified: Set<blood_core.Product> = Set.new()
+    priv refusal_tainted: Set<blood_core.Product> = Set.new()
     held: Map<u32, ProofBasis> = Map.new()
     ranks: Map<blood_core.Product, u32> = Map.new()
     // True on canonical cold waves (`run_wave`): defer ranking to `canonical_install`.
@@ -3123,6 +3128,177 @@ struct ReadyFrontier {
     param_waits: Map<blood_core.InputKey, Vec<u64>> = Map.new()
     // Requested worker width for frontier batches (`frontier_round`/`frontier_stall`) and serial group solves.
     priv solve_width: u64 = 1
+    // Dirty-only refusal attribution state transferred onto `Wave` when `wave.issues.len() != 0`.
+    priv refusal_deps: Map<blood_core.Product, Vec<blood_core.Product>> = Map.new()
+    priv refusal_verified: Set<blood_core.Product> = Set.new()
+    priv refusal_tainted: Set<blood_core.Product> = Set.new()
+}
+
+/// True when `p` is settled in `wave.computed` with a `.Rejected`, `.Failed`, or `.Blocked` output.
+/// Clean waves short-circuit before touching `wave.computed`.
+priv fn wave_product_is_refused(wave: Wave, p: blood_core.Product) -> bool {
+    if wave.issues.len() == 0 && !wave.had_issues { return false }
+    let .Some(rows) = wave.computed.get_view(p) else { return false }
+    for out in rows.view_of() {
+        if refused(out.answer) is .Some(_) { return true }
+    }
+    false
+}
+
+/// True when `p` is settled in `wave.computed` with a root-cause (`.Rejected` or `.Failed`) output
+/// and no `.Blocked` output. Clean waves short-circuit before touching `wave.computed`.
+priv fn wave_product_has_root_refusal(wave: Wave, p: blood_core.Product) -> bool {
+    if wave.issues.len() == 0 && !wave.had_issues { return false }
+    let .Some(rows) = wave.computed.get_view(p) else { return false }
+    let has_root = false
+    for out in rows.view_of() {
+        if out.answer is .Rejected(_) | .Failed(_) { has_root = true }
+        else if out.answer is .Blocked(_) { return false }
+    }
+    has_root
+}
+
+/// Taint every newly settled refused product in `wave.computed[before..]` after an SCC ring or
+/// serial solve (`frontier_solve` / `frontier_group_ticket`) so multi-member ring refusals (even
+/// when multiple members settle `.Rejected`) fail closed during in-place attribution.
+priv fn wave_taint_new_refusals(mut wave: Wave, before: u64) {
+    if wave.issues.len() == 0 && !wave.had_issues { return }
+    let end = wave.computed.len()
+    for k in before..end {
+        let p = wave.computed.keys_view()[k]
+        if wave_product_is_refused(wave, p) { let _ = wave.refusal_tainted.insert(p) }
+    }
+}
+
+priv fn ReadyFrontier.add_refusal_dep(mut f: ReadyFrontier, p: blood_core.Product, dep: blood_core.Product) {
+    if p.subject is .Group(_) || p.phase is .Link || p.specialization is .Some(_) || dep == p { return }
+    let seen = match f.refusal_deps.get_view(p) {
+        .Some(existing) => for prev in existing.view_of() { if prev == dep { break true } } else { false }
+        .None => false
+    }
+    if !seen { f.refusal_deps.push_entry<blood_core.Product, blood_core.Product>(p, dep) }
+}
+
+priv fn ReadyFrontier.refusal_has_dep(f: ReadyFrontier, p: blood_core.Product, dep: blood_core.Product) -> bool {
+    let .Some(existing) = f.refusal_deps.get_view(p) else { return false }
+    for prev in existing.view_of() { if prev == dep { return true } }
+    false
+}
+
+/// On a warm wave where an `Access` product was blocked by an already-settled callee loan without
+/// re-running `Check` lookahead hints, verify `bp` is its sole refused `ControlFlowLoan` read and
+/// every other read of its prior parent memo still holds (including its own `Check.TypedCore` and
+/// skipping the certified parent-seal `cache.library` word once verified unchanged, matching
+/// `enqueue_proof_reads`). Any second refused loan (such as an unhinted `provide` layer or trait
+/// default past a short-circuit), foreign library read, changed input, or unverified read returns
+/// `false` so attribution fails closed.
+priv fn ReadyFrontier.record_prior_access_refusals(
+    mut f: ReadyFrontier,
+    mut cache: Cache,
+    mut wave: Wave,
+    p: blood_core.Product,
+    bp: blood_core.Product,
+) -> bool needs { std.sys.Fs } fails { CacheFault } {
+    if cache.parent is .None || !(p.phase is .Access) || p.specialization is .Some(_) { return false }
+    if !(bp.phase is .Access) || bp.specialization is .Some(_) || f.refusal_deps.contains(p) { return false }
+    let .Member(id) = p.subject else { return false }
+    let lib_word: u32 = match cache.parent {
+        .Some(seal) if cache.library != 0 && cache.library == seal.library &&
+            !cache.stats.library_changed && !cache.options_changed && !cache.instance_changed => cache.library
+        _ => 0u32
+    }
+    let probe = blood_core.Probe { domain: wave.domains.access, product: p }
+    let .Some((row, slot)) = read_memo_slot(mut cache, probe)? else { return false }
+    if cache.rows[row].memos[slot].peers.len() != 0 { return false }
+    if cache.rows[row].memos[slot].probe.domain != wave.domains.access { return false }
+    if cache.rows[row].memos[slot].reads.len() == 0 || cache.rows[row].memos[slot].outputs.len() == 0 { return false }
+    let reads = cache.rows[row].memos[slot].reads.clone()
+    let own_check = member_product(id, .Check)
+    let saw_own_check = false
+    let saw_bp = false
+    for word in reads {
+        if word != 0 && word == lib_word { continue }
+        match cache.ordinals.observation(word)? {
+            .Library(_) => return false
+            .Input(k) => if wave.changed.contains(k) { return false }
+            .Output { task, facet, seen: expected } => {
+                let dep = task_product(mut cache, task.to_u64())?
+                if wave.target_affected.contains(dep) { return false }
+                if dep.subject is .Member(cid) && wave.removed.contains(cid) { return false }
+                if dep == own_check && facet is .TypedCore { saw_own_check = true }
+                let in_computed = false
+                let dep_refused = false
+                let actual_matches = false
+                if wave.computed.get_view(dep) is .Some(outputs) {
+                    in_computed = true
+                    dep_refused = for out in outputs.view_of() {
+                        if refused(out.answer) is .Some(_) { break true }
+                    } else { false }
+                    if !dep_refused {
+                        let key = output_key(dep, facet)
+                        let actual = if !wave.produced.contains(dep) && wave.memo.digests.get_cloned(key) is .Some(d) {
+                            blood_core.Presence.Present(d)
+                        } else { presence_of(outputs.view_of(), facet) }
+                        actual_matches = actual == expected
+                    }
+                }
+                if in_computed {
+                    if dep_refused {
+                        if dep == bp && dep.phase is .Access && facet is .ControlFlowLoan {
+                            saw_bp = true
+                        } else {
+                            return false
+                        }
+                    } else if !actual_matches {
+                        return false
+                    }
+                    continue
+                }
+                let dprobe = blood_core.Probe { domain: wave.domains.at(dep.phase), product: dep }
+                let .Some((dat, di)) = read_memo_slot(mut cache, dprobe)? else { return false }
+                if memo_presence(cache.rows[dat].memos[di], facet) != expected { return false }
+                if !memo_slot_holds(mut cache, mut wave, dat, di)? { return false }
+            }
+        }
+    }
+    if !saw_own_check || !saw_bp { return false }
+    f.add_refusal_dep(p, bp)
+    true
+}
+
+/// Mark `p` in `f.refusal_verified` only when its recorded refused-dependency set covers the entire
+/// barrier containing `bp_opt` (or `bp_opt` is `p`'s sole first-read own-member prerequisite, or its
+/// warm parent `Access` memo proves `bp_opt` is its unique refused loan read). Specialized products,
+/// `.Selection` waves, SCC rings, tainted releases, and short-circuited first passes stay unverified
+/// so callers fail closed to the existing binary-split path.
+priv fn ReadyFrontier.record_blocked(
+    mut f: ReadyFrontier,
+    mut cache: Cache,
+    mut wave: Wave,
+    p: blood_core.Product,
+    bp_opt: Option<blood_core.Product>,
+) needs { std.sys.Fs } fails { QueryFault } {
+    if p.subject is .Group(_) || p.phase is .Link || p.specialization is .Some(_) || wave.selection || f.refusal_tainted.contains(p) { return }
+    let .Some(bp) = bp_opt else { return }
+    if bp.subject is .Group(_) || bp.specialization is .Some(_) || bp == p { return }
+    if f.refusal_has_dep(p, bp) {
+        let _ = f.refusal_verified.insert(p)
+        return
+    }
+    let own_prereq = p.subject == bp.subject && (
+        (p.phase is .Instance && bp.phase is .Access) ||
+        (p.phase is .Access && bp.phase is .Check) ||
+        (p.phase is .Test && bp.phase is .Link)
+    )
+    if own_prereq {
+        f.add_refusal_dep(p, bp)
+        let _ = f.refusal_verified.insert(p)
+        return
+    }
+    let recovered = try { f.record_prior_access_refusals(mut cache, mut wave, p, bp)? } catch { fault => fail QueryFault.Cache(fault) }
+    if recovered {
+        let _ = f.refusal_verified.insert(p)
+    }
 }
 
 /// Only the insertion-ordered index owns products. Edges and ready queues
@@ -3372,15 +3548,23 @@ fn ReadyFrontier.await_hints(mut f: ReadyFrontier, wave: Wave, i: u64, hints: [b
 priv fn ReadyFrontier.await_hints_as(mut f: ReadyFrontier, wave: Wave, i: u64, hints: [blood_core.Product], spec: bool) -> bool {
     if f.todo[i].kind is .Aborting | .Dropped { return false }
     let depth = f.todo[i].depth + 1
-    let access = f.index.keys_view()[i].phase is .Access
+    let reader = f.index.keys_view()[i]
+    let is_demanded = f.todo[i].kind is .Demanded
+    let access = reader.phase is .Access
     let waited = false
     for dep in hints {
-        if wave.computed.contains(dep) { continue }
+        if wave.computed.contains(dep) {
+            if !wave.selection && is_demanded && wave_product_is_refused(wave, dep) { f.add_refusal_dep(reader, dep) }
+            continue
+        }
         if dep.subject is .Member(id) && wave.removed.contains(id) { continue }
         if spec && f.index.get_cloned(dep) is .Some(ex) && f.todo[ex].kind is .Dropped { continue }
         let n = f.enqueue_as(dep, depth, spec)
         if n == i { continue }
-        if f.held(n) && !(f.reach(wave, n, i) is .Clear) { continue }
+        if f.held(n) && !(f.reach(wave, n, i) is .Clear) {
+            let _ = f.refusal_tainted.insert(reader)
+            continue
+        }
         f.todo[i].needs += 1
         f.todo[n].readers.push(i)
         f.todo[i].early.push(n)
@@ -3507,7 +3691,11 @@ fn ReadyFrontier.detach_waits(mut f: ReadyFrontier, i: u64, deps: [u64]) -> u64 
 
 fn ReadyFrontier.release(mut f: ReadyFrontier, i: u64, deps: [u64]) fails { QueryFault } {
     let dropped = f.detach_waits(i, deps)?
-    if dropped != 0 && f.todo[i].needs == 0 { f.bands[member_rank(f.index.keys_view()[i].phase)].push(i) }
+    if dropped != 0 {
+        let p = f.index.keys_view()[i]
+        let _ = f.refusal_tainted.insert(p)
+        if f.todo[i].needs == 0 { f.bands[member_rank(p.phase)].push(i) }
+    }
 }
 
 priv fn decode_unit_calls(bytes: [u8]) -> Option<Vec<UnitCall>> from {} { (try decode_answer<Vec<UnitCall>>(bytes)).ok() }
@@ -3554,6 +3742,7 @@ fn ReadyFrontier.wake(mut f: ReadyFrontier, wave: Wave) fails { QueryFault } {
     for k in f.settled..wave.computed.len() {
         let dep = wave.computed.keys_view()[k]
         let .Some(n) = f.index.get_cloned(dep) else { continue }
+        let dep_refused = wave_product_is_refused(wave, dep)
         let readers = std.mem.replace(mut f.todo[n].readers, [])
         for i in readers {
             if f.todo[i].needs == 0 { fail QueryFault.Invalid }
@@ -3564,6 +3753,7 @@ fn ReadyFrontier.wake(mut f: ReadyFrontier, wave: Wave) fails { QueryFault } {
             }
             if f.todo[i].kind is .Dropped { fail QueryFault.Invalid }
             let p = f.index.keys_view()[i]
+            if dep_refused && !wave.selection && f.todo[i].kind is .Demanded { f.add_refusal_dep(p, dep) }
             if f.todo[i].kind is .Demanded && p.phase is .Link && dep.phase is .Instance && wave.issues.len() == 0 &&
                 f.following.contains(CallEdge { link: i, callee: n }) {
                 f.children(wave, i, dep)
@@ -3927,7 +4117,9 @@ priv fn ReadyFrontier.pre_admit_link<S: blood_core.Stage<WaveRecorder>>(
 priv fn frontier_solve<S: blood_core.Stage<WaveRecorder>>(mut cache: Cache, mut owner: blood.store_v2.Session, mut wave: Wave, stage: S, width: u64, move members: Vec<blood_core.Product>) needs { std.sys.Fs } fails { QueryFault } {
     let start = std.rt.monotonic_ns()
     let p = members[0]
+    let before = wave.computed.len()
     solve_group_with(mut cache, mut owner, mut wave, stage, QueryGroup { members }, width)?
+    wave_taint_new_refusals(mut wave, before)
     if !wave.computed.contains(p) { fail QueryFault.MissingMemo }
     let elapsed = std.rt.monotonic_ns() - start
     cache.stats.leftover_ns += elapsed
@@ -3996,6 +4188,11 @@ priv fn frontier_tasks<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, 
                 if cache.parent is .Some(_) {
                     if f.todo[i].kind is .Demanded | .Speculative {
                         let spec = !(f.todo[i].kind is .Demanded)
+                        if !spec && !wave.selection && wave.issues.len() != 0 {
+                            for dep in raw_hints.view_of() {
+                                if wave_product_is_refused(wave, dep) { f.add_refusal_dep(p, dep) }
+                            }
+                        }
                         let kept = f.filter_warm_hints(mut cache, mut wave, raw_hints.view_of(), spec)?
                         f.await_hints_as(wave, i, kept.view_of(), spec)
                     } else { false }
@@ -4017,6 +4214,7 @@ priv fn frontier_tasks<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, 
                     }
                     // Flush any earlier claims before admitting a serial component.
                     if tasks.len() != 0 { stopped_on_ring = true; break }
+                    for m in ring { let _ = f.refusal_tainted.insert(m) }
                     frontier_solve(mut cache, mut owner, mut wave, stage, f.solve_width, move ring)?
                     f.at[band] += 1
                     stopped_on_ring = true
@@ -4165,6 +4363,7 @@ priv fn frontier_wait(mut f: ReadyFrontier, mut cache: Cache, mut owner: blood.s
                         .Err(fault) => fail fault
                     }
                 } else if frontier_facet(mut f, mut cache, mut wave, key)? {
+                    if wave_product_is_refused(wave, key.provider) { f.add_refusal_dep(p, key.provider) }
                     continue
                 }
                 let dep = key.provider
@@ -4213,6 +4412,7 @@ priv fn frontier_ticket<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier,
     t.hints = []
     let pre = move t.obs
     t.obs = ObsPre {}
+    let blocked_provider = t.blocked_provider
     match move t.answer {
         .Ready(proposal) => {
             if spec {
@@ -4251,6 +4451,7 @@ priv fn frontier_ticket<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier,
         }
         .Ring => {
             if spec { f.drop_speculative(wave, i)?; return }
+            let _ = f.refusal_tainted.insert(p)
             reset_lanes_for_ring(mut f.lanes, wave.reconcile)
             frontier_solve(mut cache, mut owner, mut wave, stage, f.solve_width, [p])?
         }
@@ -4268,6 +4469,7 @@ priv fn frontier_ticket<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier,
         }
         .Blocked(bytes) => {
             if spec { f.drop_speculative(wave, i)?; return }
+            f.record_blocked(mut cache, mut wave, p, blocked_provider)?
             let out = blood_core.Output { facet: .Diagnostics, answer: .Blocked(move bytes) }
             let proposal = blood_core.Proposal { fence: frontier_fence(owner, wave), outputs: [out], evidence: .RunOnly(.UnknownReach) }
             accept_task(mut cache, mut wave, p, move proposal)?
@@ -4489,7 +4691,9 @@ priv fn frontier_group_ticket<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut 
             cache.stats.ring_calls += 1
             cache.stats.ring_attempts += members.len()
             if members.len() > cache.stats.ring_max { cache.stats.ring_max = members.len() }
+            let before = wave.computed.len()
             accept_access(mut cache, mut wave, members, move batch)?
+            wave_taint_new_refusals(mut wave, before)
             if !(cache.mode is .Cold) && !(wave.publication is .ReadOnly) && wave.gap is .None && wave.issues.len() == 0 {
                 try { settled_groups(mut cache, mut wave, members)? } catch { fault => fail QueryFault.Cache(fault) }
             }
@@ -4505,6 +4709,7 @@ priv fn frontier_group_ticket<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut 
             }
             reset_lanes_for_ring(mut f.lanes, wave.reconcile)
             if derive_ring(head, members) is .Some(deriver) {
+                let _ = wave.refusal_tainted.insert(deriver)
                 refuse_derive_cycle(mut cache, mut owner, mut wave, deriver)?
                 return false
             }
@@ -4633,6 +4838,11 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
         } else if schedule_checked_const_bakes(mut cache, mut owner, mut wave)? {
             ()
         } else { break }
+    }
+    if wave.issues.len() != 0 {
+        wave.refusal_deps = move f.refusal_deps
+        wave.refusal_verified = move f.refusal_verified
+        for p in f.refusal_tainted.items_view() { let _ = wave.refusal_tainted.insert(p) }
     }
 }
 
