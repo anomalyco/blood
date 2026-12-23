@@ -2553,12 +2553,10 @@ uint64_t blood_ui_set_theme(uint64_t host, uint64_t light) {
     BORROW_SHELL(s, host);
     if (!s || light > 1uLL) return 0;
     s->theme_light = (light != 0uLL);
+    s->glass.appearance = s->theme_light ? GlassAppearance_Light : GlassAppearance_Dark;
     if (s->headless || !s->window) return 1;
-    bool glass_active = clamp01(s->glass.glass_opacity) > 0.002 || clamp01(s->glass.frost_opacity) > 0.002;
-    if (!glass_active) {
-        @autoreleasepool {
-            if (apply_appearance(s, s->theme_light)) [s->window invalidateShadow];
-        }
+    @autoreleasepool {
+        if (apply_appearance(s, s->theme_light)) [s->window invalidateShadow];
     }
     return 1;
 }
