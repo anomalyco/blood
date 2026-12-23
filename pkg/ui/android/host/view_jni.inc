@@ -117,6 +117,7 @@ static jint view_event(JNIEnv *env, jclass cls, jlong token, jint kind, jint mod
     return (jint)flags;
 }
 
+extern uint64_t blood_android_reader(uint64_t, uint8_t *, uint64_t) __attribute__((weak));
 extern uint64_t blood_android_editor(uint64_t, uint8_t *, uint64_t) __attribute__((weak));
 
 static jbyteArray view_bytes(JNIEnv *env, jlong token, uint64_t (*read)(uint64_t, uint8_t *, uint64_t)) {
@@ -139,6 +140,11 @@ static jbyteArray view_bytes(JNIEnv *env, jlong token, uint64_t (*read)(uint64_t
 static jbyteArray view_save(JNIEnv *env, jclass cls, jlong token) {
     (void)cls;
     return view_bytes(env, token, blood_android_snapshot);
+}
+
+static jbyteArray view_reader(JNIEnv *env, jclass cls, jlong token) {
+    (void)cls;
+    return view_bytes(env, token, blood_android_reader);
 }
 
 static jbyteArray view_editor(JNIEnv *env, jclass cls, jlong token) {
@@ -165,6 +171,7 @@ int32_t blood_android_register_view(uint64_t java_vm) {
         {"close", "(J)V", view_close},
         {"window", "(JLandroid/view/Surface;IIF)Z", view_window},
         {"event", "(JIIIIJ[B)I", view_event},
+        {"readerState", "(J)[B", view_reader},
         {"editorState", "(J)[B", view_editor},
         {"save", "(J)[B", view_save},
     };

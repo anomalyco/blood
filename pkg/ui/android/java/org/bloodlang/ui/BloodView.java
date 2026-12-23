@@ -36,6 +36,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private static native boolean window(long token, Surface surface, int w, int h, float scale);
     private static native int event(long token, int kind, int mods, int a, int b, long ns, byte[] text);
     private final BloodEditor editor;
+    private static native byte[] readerState(long token);
     private static native byte[] editorState(long token);
     private static native byte[] save(long token);
 
@@ -76,7 +77,11 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         SurfaceView canvas = new SurfaceView(context);
         canvas.getHolder().addCallback(this);
         addView(canvas, LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT);
+        reader = new BloodAccessibility(this);
+        setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
+        canvas.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         editor = new BloodEditor(this);
+        editor.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         addView(editor, 1, 1);
         setFocusableInTouchMode(true);
         if (Build.VERSION.SDK_INT >= 30) observeAnimations();
@@ -103,6 +108,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         HandlerThread thread = new HandlerThread("BloodView");
         thread.start();
         worker = new Handler(thread.getLooper());
+        reader.attach();
         applyIcons();
         requestApplyInsets();
     }
@@ -126,6 +132,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             }
             event(token, RESIZE, 0, Math.round(16 * w / d), Math.round(16 * h / d), System.nanoTime(), null);
         });
+        accessChanged();
         edges = null;
         updateEdges(getRootWindowInsets());
         requestFrame();
@@ -175,6 +182,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             }
         });
         worker.getLooper().quitSafely();
+        reader.detach();
         worker = null;
         ready = visible = inFlight = false;
         super.onDetachedFromWindow();
@@ -255,6 +263,26 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         data.putInt(dp(insets.left)).putInt(dp(insets.top)).putInt(dp(insets.right)).putInt(dp(insets.bottom));
     }
 
+    private final BloodAccessibility reader;
+
+    void accessChanged() {
+        if (ready) send(263, 0, reader.enabled ? 1 : 0, 0, System.nanoTime(), null);
+    }
+
+    void accessAction(int action, long key, String text) {
+        byte[] payload = text == null ? null : text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        send(action <= 2 ? 17 : 264, action, (int)key, (int)(key >>> 32), System.nanoTime(), payload);
+    }
+
+    @Override public android.view.accessibility.AccessibilityNodeProvider getAccessibilityNodeProvider() {
+        return reader != null && reader.enabled ? reader : null;
+    }
+
+    @Override public boolean dispatchHoverEvent(MotionEvent event) {
+        if (reader.enabled && reader.explore(event)) return true;
+        return super.dispatchHoverEvent(event);
+    }
+
     void editorEvent(int kind, int a, int b, byte[] data) {
         send(kind, 0, a, b, System.nanoTime(), data);
     }
@@ -325,11 +353,15 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             if (visible && ready) advanceFling(ns);
             boolean moving = !fling.isFinished();
             int flags = visible && ready && configured ? event(token, TICK, 0, 0, 0, ns, null) : 0;
+            byte[] tree = reader.enabled && visible && ready ? readerState(token) : null;
             byte[] state = (flags & 2) != 0 ? editorState(token) : null;
             android.graphics.Typeface font = state == null ? null : typeface(token, state[68] & 255);
             post(() -> {
                 if (worker != owner) return;
-                if (visible && ready) editor.sync(state, density, font);
+                if (visible && ready) {
+                    editor.sync(state, density, font);
+                    if (tree != null) reader.update(tree, density);
+                }
                 inFlight = false;
                 if (pending || (flags & FRAME) != 0 || moving) requestFrame();
             });

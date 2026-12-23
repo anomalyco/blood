@@ -207,3 +207,30 @@ Save draft text, selection and focus in the app snapshot. Restore focus with
 `scene.input(mut model, .Focus { id })` once the field is laid out. Avoid
 saving passwords. Android handles composition, selection handles and clipboard
 shortcuts in the focused field. The Activity keeps its own Back callbacks.
+
+### Screen readers
+
+`BloodView` listens for Android accessibility services. `EV_ACCESS` sets
+`ev.a` to 1 when a service requests the tree and 0 when the last one disconnects.
+On this event store the flag returned by `surface.reader_enabled(ev)`.
+This skips the default WindowHost projection and invalidates on enable.
+Discard the previous projection. Leave the tree empty when disabled.
+
+After `step`, while enabled, keep the result of
+`surface.project_reader(actions.view_of())` in the app state. Export
+`blood_android_reader(handle: u64, mut out: [u8]) -> u64` like the editor:
+return the byte count and copy the projection when the buffer fits. An empty
+`Vec<ui.android.ReaderAction>` is fine. Add an entry for each extra named
+action on a node, setting `long_click` for its hold action.
+
+Route `EV_A11Y_ACTION` normally for press and focus. For `EV_ACCESS_ACTION`,
+`ui.engine.a11y_event_id(ev)` identifies the target and `ev.mods` the action:
+
+- `SCROLL_FORWARD` and `SCROLL_BACKWARD`: call `surface.scroll_page(ev)`.
+- `SET_TEXT`: apply the UTF-8 payload to the matching editable model with
+  `Editor.set`, then invalidate the scene.
+- `LONG_CLICK` and `CUSTOM`: dispatch the UTF-8 action name for that id.
+
+Check that the action is still allowed in the current screen before applying
+it. Use a blocking overlay container for a modal sheet so only its contents
+are reachable while it is open.
