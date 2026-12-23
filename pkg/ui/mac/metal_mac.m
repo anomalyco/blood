@@ -1435,9 +1435,11 @@ static bool ui_ct_line_base_rtl(const uint8_t *text, uint64_t len, NSString *str
 
 // Populate one leading-edge caret offset per UTF-16 code unit in a single
 // CTLineEnumerateCaretOffsets pass (avoiding CoreText's per-call O(N) scan inside
-// CTLineGetOffsetForStringIndex). CoreText keeps the first leading edge emitted for an
-// index, and resolves mid-cluster units (low surrogates, combining marks, ZWJ clusters,
-// invisible format scalars) to the next following leading edge, or 0.0 if none follows.
+// CTLineGetOffsetForStringIndex). Callers must pass a zero-initialized `has_lead`
+// bitset of at least (utf16_len + 7) / 8 bytes. CoreText keeps the first leading edge
+// emitted for an index, and resolves mid-cluster units (low surrogates, combining marks,
+// ZWJ clusters, invisible format scalars) to the next following leading edge, or 0.0 if
+// none follows.
 static void ui_ct_fill_caret_table(CTLineRef line, CFIndex utf16_len,
                                    float *caret, uint8_t *has_lead) {
     if (utf16_len <= 0) return;
@@ -1482,7 +1484,13 @@ uint64_t ui_metal_field_offsets(UiMetal *m, const uint8_t *text, uint64_t len, f
     CTLineRef line = attr ? CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attr) : NULL;
     if (!line) { CFRelease(font); return 0; }
 
-    enum { UI_CARET_STACK = 512 };
+    // Queries with at most UI_CARET_DIRECT_MAX stops skip the caret table and call
+    // CoreText directly to avoid allocating and filling a per-code-unit buffer for a
+    // single caret or selection pair.
+    enum {
+        UI_CARET_STACK = 512,
+        UI_CARET_DIRECT_MAX = 4,
+    };
     UiCtRun stack_runs[32];
     size_t stack_vis[32];
     float stack_caret[UI_CARET_STACK];
@@ -1635,7 +1643,7 @@ uint64_t ui_metal_field_offsets(UiMetal *m, const uint8_t *text, uint64_t len, f
             }
         }
         // End-of-line (at most once after deduplication) and tiny stop queries skip the table.
-        if (at_run_boundary || units >= utf16_len || count <= 4u) {
+        if (at_run_boundary || units >= utf16_len || count <= UI_CARET_DIRECT_MAX) {
             out[i] = (float)CTLineGetOffsetForStringIndex(line, units, NULL);
             continue;
         }
