@@ -216,16 +216,30 @@ static bool flush_quit_locked(LinuxShell *s) {
     return false;
 }
 
-static bool repaint_ready_locked(const LinuxShell *s) {
+static bool repaint_live_locked(const LinuxShell *s) {
     return s->repaint_pending && !atomic_load_explicit(&s->dead, memory_order_acquire)
-        && ui_shell_core_is_visible(&s->core) && s->w_pt > 0u && s->h_pt > 0u;
+        && s->w_pt > 0u && s->h_pt > 0u;
+}
+
+static bool repaint_ready_locked(const LinuxShell *s) {
+    return repaint_live_locked(s) && ui_shell_core_is_visible(&s->core);
+}
+
+static bool ring_has_resize(const HostEvent *ring, uint32_t head, uint32_t tail) {
+    for (uint32_t i = head; i != tail; i = (i + 1u) % INBOX_CAP) {
+        if (ring[i].kind == EV_RESIZE) return true;
+    }
+    return false;
 }
 
 static bool resize_queued_locked(const LinuxShell *s) {
-    for (uint32_t i = s->head; i != s->tail; i = (i + 1u) % INBOX_CAP) {
-        if (s->inbox[i].kind == EV_RESIZE) return true;
-    }
-    return false;
+    return ring_has_resize(s->inbox, s->head, s->tail)
+        || ring_has_resize(s->posts.ring, s->posts.head, s->posts.tail);
+}
+
+// A queued resize repaints too, so the repaint leaves it to go in its own place.
+static bool repaint_due_locked(const LinuxShell *s) {
+    return repaint_ready_locked(s) && !resize_queued_locked(s);
 }
 
 // With no shell event waiting, every queued post is older than the next one to arrive.
@@ -1007,7 +1021,8 @@ static inline uint64_t linux_finish_drain_repaint(
 // Posts older than the first waiting shell event (or repaint) go before it. After that the
 // two queues take turns, so neither a busy producer nor a busy compositor starves the other.
 // A repaint that a full buffer left behind waits for the shell events already queued, then goes
-// ahead of newer ones. A queued resize repaints too, so it keeps its place and goes instead.
+// ahead of newer ones. A resize waiting in either queue stands in for it. With no room at all
+// this still records the repaint's turn.
 static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
     uint64_t written = 0;
     pthread_mutex_lock(&s->mu);
@@ -1016,9 +1031,9 @@ static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
         bool shell_event = s->head != s->tail;
         bool post = s->posts.head != s->posts.tail;
         HostEvent popped;
-        if (post && (s->posts.lead > 0u || !(shell_event || repaint_ready_locked(s)))) {
+        if (post && (s->posts.lead > 0u || !(shell_event || repaint_due_locked(s)))) {
             popped = pop_post_locked(s);
-        } else if (s->repaint_turn == 1u && repaint_ready_locked(s) && !resize_queued_locked(s)) {
+        } else if (s->repaint_turn == 1u && repaint_due_locked(s)) {
             written = linux_finish_drain_repaint(
                 &s->repaint_pending, false, true, s->w_pt, s->h_pt, true, ev_buf, written, ev_cap, mono_ns()
             );
@@ -1029,15 +1044,17 @@ static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
             s->head = (s->head + 1u) % INBOX_CAP;
             s->posts.lead = 1u;
             if (s->repaint_turn > 1u) s->repaint_turn--;
-            if (popped.kind == EV_RESIZE && repaint_ready_locked(s)) {
+        } else {
+            break;
+        }
+        if (popped.kind == EV_RESIZE) {
+            if (popped.mods == 0u) linux_clear_resize_synthetic(s);
+            if (repaint_live_locked(s)) {
                 popped.a = (int32_t)(s->w_pt * 16u);
                 popped.b = (int32_t)(s->h_pt * 16u);
                 s->repaint_pending = resize_queued_locked(s);
             }
-        } else {
-            break;
         }
-        if (popped.kind == EV_RESIZE && popped.mods == 0u) linux_clear_resize_synthetic(s);
         ev_buf[written++] = popped;
     }
     written = ui_inbox_finish_drain_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, s->head, s->tail, ev_buf, written, ev_cap);
@@ -1047,7 +1064,7 @@ static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
             &s->repaint_pending,
             atomic_load_explicit(&s->dead, memory_order_acquire),
             ui_shell_core_is_visible(&s->core),
-            s->w_pt, s->h_pt, s->head == s->tail,
+            s->w_pt, s->h_pt, s->head == s->tail && !resize_queued_locked(s),
             ev_buf, written, ev_cap, mono_ns()
         );
     }
@@ -1064,7 +1081,7 @@ static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
 static uint64_t drain_events(LinuxShell *s, uint64_t host, HostEvent *out, uint64_t cap) {
     uint64_t first = s->fd_first ? drain_fd_events(s, host, out, 1) : 0;
     uint64_t n = first;
-    if (n < cap) n += drain_inbox(s, out + n, cap - n);
+    n += drain_inbox(s, out + n, cap - n);
     s->fd_first = !first && n == cap;
     if (n < cap) n += drain_fd_events(s, host, out + n, cap - n);
     return n;
@@ -1985,6 +2002,8 @@ uint64_t blood_ui_adopt(uint64_t host) {
     s->quit_pending = false;
     s->quit_pending_mods = 0u;
     s->quit_pending_ns = 0uLL;
+    s->repaint_pending = false;
+    s->repaint_turn = 0u;
     for (uint32_t src = s->head; src != s->tail; src = (src + 1u) % INBOX_CAP) {
         if (s->inbox[src].kind == EV_QUIT) {
             ui_inbox_latch_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, s->inbox[src].mods, s->inbox[src].t_ns);
