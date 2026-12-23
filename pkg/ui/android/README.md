@@ -16,6 +16,51 @@ Pure-Blood Android surface driver (`namespace ui.android`; `caps: []`) pairing `
 - `host/text_android.{h,c}` — C23 JNI text measurement, font metrics, and R8 alpha rasterization backend for Android API 28+ (`android.graphics.{Paint,Typeface,Rect,Bitmap,Canvas}`); strictly decodes RFC 3629 UTF-8 to UTF-16 and requires no `-ljnigraphics` link dependency
 - `host/text_atlas_android.{h,c}` — C23 shelf-packed R8 text-run atlas, collision-free run cache, and single-line `TextRun` quad emitter with single mid-frame reset recovery
 
+## Embedding in an Activity
+
+Compile `java/org/bloodlang/ui/BloodView.java` with the app (compile SDK 30+,
+minimum 28). With R8 use `-keep class org.bloodlang.ui.BloodView { native <methods>; }`.
+
+Use the native host manifest below without `bootstrap_android.c`. Add
+`-DBLOOD_ANDROID_VIEW` to `c_flags` and `JNI_OnLoad` to `symbols`. Register
+the View when Android loads the app library:
+
+```blood
+extern service Bridge { fn register(vm: u64) -> i32 = "blood_android_register_view"; }
+
+@export("JNI_OnLoad")
+pub fn load(vm: u64, reserved: u64) -> i32 needs { Bridge } {
+    let _ = reserved
+    Bridge.register(vm)
+}
+```
+
+In the Activity's `onCreate`:
+
+```java
+System.loadLibrary("app");
+BloodView view = new BloodView(this);
+view.setId(R.id.blood); // stable across recreation so Android restores the snapshot
+view.setDarkStatusBarIcons(true);
+setContentView(view);
+```
+
+Each View serializes `AndroidApp.h` callbacks on its own render thread. Keep
+state there. Route inputs as usual, then call `surface.frame` only on `EV_TICK`.
+Return `surface.requests` after every event. For external work, call
+`view.requestFrame()` on Android's main thread and drain the app's queue on
+the next tick. Use `blood_android_snapshot` to save app state for activity
+recreation. Losing the Surface alone keeps the same app and images.
+
+For edge-to-edge content, let the window draw behind the bars and pass insets
+through to the View. On `ui.android.EV_EDGES`, decode the byte payload with
+`ui.android.Edges.decode`, update the model and invalidate the scene. Layout
+can use `edges.combined()` or handle each source separately. API 30+ reports
+animated insets. Older releases provide stable bars and a bottom keyboard
+estimate from window insets. `ui.android.EV_PINCH` carries the distance ratio
+as float bits in `mods` and the center in `a,b` (1/16 dp). Handle these two
+events before routing common window events.
+
 ## Touch gestures
 
 `Surface.requests` reports an active `View.on_drag` gesture (such as `ui.kit.slider`) in `REQ_DRAGGING` (`BLOOD_ANDROID_REQ_DRAGGING`). When that bit is set on press, sideways movement past touch slop stays with the control as `EV_MOVE` / `EV_UP`, while vertical movement still scrolls the enclosing list. Touch-down on a plain text field defers focus until release so starting a scroll on a field never focuses it or opens the soft keyboard.

@@ -2420,3 +2420,7 @@ BLOOD_ANDROID_EXPORT void ANativeActivity_onCreate(
         ops.on_activity_create(activity->vm);
     }
 }
+
+#ifdef BLOOD_ANDROID_VIEW
+#include "view_jni.inc"
+#endif
