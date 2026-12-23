@@ -1799,10 +1799,7 @@ static int blood_android_on_input(int fd, int events, void *data) {
         host = blood_android_input_valid(token, queue, qgen);
         if (host == NULL) return 0;
         if (pre != 0) {
-            if (is_back && AKeyEvent_getAction(ev) == AKEY_EVENT_ACTION_UP) {
-                host->back_captured = false;
-            }
-            if (is_back_up) {
+            if (is_back_up && !host->back_captured) {
                 blood_android_note_back_dismiss(host);
             }
             ev = NULL;
