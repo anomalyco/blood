@@ -287,8 +287,8 @@ UI_LINUX_INTERNAL int32_t clamp_fp16(double v) {
     return (int32_t)llround(scaled);
 }
 
-UI_LINUX_INTERNAL void push_point(LinuxShell *s, uint32_t kind, double x_pt, double y_pt) {
-    push(s, (HostEvent){ .kind = kind, .a = clamp_fp16(x_pt), .b = clamp_fp16(y_pt), .t_ns = mono_ns() });
+UI_LINUX_INTERNAL void push_point(LinuxShell *s, uint32_t kind, uint32_t mods, double x_pt, double y_pt) {
+    push(s, (HostEvent){ .kind = kind, .mods = mods, .a = clamp_fp16(x_pt), .b = clamp_fp16(y_pt), .t_ns = mono_ns() });
 }
 
 UI_LINUX_INTERNAL float ui_scale_of(const LinuxShell *s) {
@@ -475,6 +475,7 @@ static int32_t named_key_code(xkb_keysym_t sym) {
 }
 
 UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st) {
+    if (!st) return 0u;
     uint32_t m = 0;
     if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0) m |= MOD_PRIMARY;
     if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0) m |= MOD_SHIFT;
@@ -620,6 +621,14 @@ uint64_t blood_linux_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t
 // Opens the window; with UI_WINDOW_START_HIDDEN it stays unmapped (no buffer reaches a Wayland
 // surface, no map request an X11 one) until blood_linux_set_visible(host, 1).
 uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
+#if !UI_LINUX_HAS_WGPU
+    // Report the missing renderer before a display connection can mask it.
+    fputs("ui linux: built without the wgpu-native v29 renderer; rebuild with webgpu/webgpu.h "
+          "and webgpu/wgpu.h on the include path. For a custom prefix use a BLOOD_CC wrapper "
+          "(see pkg/ui/README.md).\n", stderr);
+    errno = ENOSYS;
+    return 0;
+#endif
     LinuxShell *s = calloc(1, sizeof(LinuxShell));
     if (!s) return 0;
     uint64_t base_kind = kind & UI_WINDOW_KIND_MASK;
@@ -686,6 +695,9 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
     if (!ok) {
         destroy_shell(s, false);
         return 0uLL;
+    }
+    if (s->is_panel && (s->kind == UI_SURFACE_WAYLAND || s->x11_argb_colormap)) {
+        ui_gpu_enable_transparency(s->gpu);
     }
     uint64_t handle = ui_host_table_alloc(&g_shells, s);
     if (handle == 0uLL) {
@@ -1636,6 +1648,11 @@ uint64_t blood_ui_capabilities(void) {
 #endif
 #if UI_LINUX_HAS_WGPU
     uint64_t caps = UI_CAP_UI_SCALE;
+    // Before open, only an X11-only session guarantees positioning. Window.open
+    // also probes the selected backend in case Wayland falls back to X11.
+    const char *wl = getenv("WAYLAND_DISPLAY");
+    const char *x = getenv("DISPLAY");
+    if (x && *x && !(wl && *wl)) caps |= UI_CAP_PANEL_ORIGIN;
     // UI_CAP_A11Y stays gated off until a real org.a11y.Bus AT-SPI2 adapter with object
     // registration and siiva{sv} signals is wired (UI_LINUX_A11Y_ENABLED == 0).
 #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
@@ -1825,6 +1842,7 @@ uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
     if (kind > UI_CURSOR_RESIZE_NS) return 0u;
     BORROW_SHELL(s, host);
     if (!s || s->dead) return 0u;
+    if (s->kind == UI_SURFACE_WAYLAND) return wayland_set_cursor(s, kind);
     return s->kind == UI_SURFACE_HEADLESS ? 1u : 0u;
 }
 
@@ -2008,11 +2026,22 @@ uint64_t blood_ui_evict_icon(uint64_t host, const uint8_t *key, uint64_t key_len
 uint64_t blood_ui_haptic(uint64_t host, uint64_t kind) { (void)host; (void)kind; return 0u; }
 uint64_t blood_ui_set_screen_share_private(uint64_t host, uint64_t hidden) { (void)host; (void)hidden; return 0u; }
 uint64_t blood_ui_set_dock_icon_visible(uint64_t host, uint64_t visible) { (void)host; (void)visible; return 0u; }
-uint64_t blood_ui_panel_has_key_focus(uint64_t host) { (void)host; return 0u; }
-uint64_t blood_ui_panel_origin(uint64_t host, float *xy_out, uint64_t xy_cap) {
-    (void)host; (void)xy_out; (void)xy_cap; return 0u;
+uint64_t blood_ui_panel_has_key_focus(uint64_t host) {
+    BORROW_SHELL(s, host);
+    return s && !s->dead && s->kind == UI_SURFACE_XCB && s->is_panel
+        && ui_shell_core_is_visible(&s->core) && s->focused;
 }
-uint64_t blood_ui_set_panel_origin(uint64_t host, float x, float y) { (void)host; (void)x; (void)y; return 0u; }
+
+uint64_t blood_ui_panel_origin(uint64_t host, float *xy_out, uint64_t xy_cap) {
+    BORROW_SHELL(s, host);
+    return s && !s->dead && s->kind == UI_SURFACE_XCB && xy_out && xy_cap >= 2
+        && x11_panel_origin(s, xy_out);
+}
+
+uint64_t blood_ui_set_panel_origin(uint64_t host, float x, float y) {
+    BORROW_SHELL(s, host);
+    return s && !s->dead && s->kind == UI_SURFACE_XCB && x11_set_panel_origin(s, x, y);
+}
 uint64_t blood_ui_hide_to_app(uint64_t host, int32_t target_pid) { (void)host; (void)target_pid; return 0u; }
 int32_t  blood_ui_launch_prev_pid(uint64_t host) { (void)host; return 0; }
 uint64_t blood_ui_reload_shaders(uint64_t host, const uint8_t *msl_src, uint64_t msl_len) {
