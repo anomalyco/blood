@@ -579,10 +579,22 @@ priv fn plain_slot(c: FnCtx, escaped: buf<bool>, s: u64) -> bool {
     c.f.slots[s].kind is .Local | .Temp && !escaped.get(s) && slot_unflagged(c, s)
 }
 
+/// Charges `cost` scan steps against `budget` and [[HOME_SCAN_CAP]], clamping to
+/// `HOME_SCAN_CAP + 1` and returning `false` once the cap is exceeded.
+priv fn home_charge_budget(mut budget: buf<u64>, cost: u64) -> bool {
+    let used = budget.get(0)
+    if used > HOME_SCAN_CAP || cost > HOME_SCAN_CAP - used {
+        if used <= HOME_SCAN_CAP { budget.set(0, HOME_SCAN_CAP + 1u64) }
+        return false
+    }
+    budget.set(0, used + cost)
+    true
+}
+
 /// An ordinary own-alloca `ParamValue` or non-`AggregateByMovePtr` `ParamSink` (`fn_allocas`)
 /// whose entry store matches a `Local`/`Temp` slot for H1 storage sharing. Kept separate from
 /// [[plain_slot]] so `lifetime_marks` and H3 continue skipping entry-bound parameters, and gated on
-/// `!st.returns_twice` so a `setjmp` resumption cannot observe a later block's overwrite.
+/// `!st.returns_twice`, `!st.view_escaped`, and `!st.slot_lent`.
 priv fn own_param_slot(c: FnCtx, st: HomeState, moved_by: buf<bool>, s: u32) -> bool {
     let su = s.to_u64()
     let slot = c.f.slots[su]
@@ -590,22 +602,26 @@ priv fn own_param_slot(c: FnCtx, st: HomeState, moved_by: buf<bool>, s: u32) -> 
         && slot.id == s && slot.ownership is .Ordinary
         && slot.kind is .ParamValue | .ParamSink
         && !moved_by.get(su) && !st.ssa_slices.get(su)
-        && st.slots[su] is .Own && !st.escaped.get(su) && slot_unflagged(c, su)
+        && st.slots[su] is .Own && !st.escaped.get(su)
+        && !st.view_escaped.get(su) && !st.slot_lent.get(su) && slot_unflagged(c, su)
 }
 
 /// Whether `op` does not let register `reg`'s `%areg_` cell address escape past the instruction.
 /// `CCall`, `MakeStackFn`, and `LendValue` are already covered by `st.val_escaped`; here we also
 /// check Blood calls via `FnAbi.escape` (matching [[call_reg_nocapture]] while keeping `Scalar` and
 /// `Coerced` value loads, and rejecting `CallFn` and unknown callees) plus ops that can yield a
-/// pointer into an inline `str` cell (`StrSlice`, `SliceSub`, `RtStrParts`).
-priv fn own_param_use_safe(m: BirModule, mut memo: AbiMemo, op: BirOp, reg: u32) -> bool {
+/// pointer into an inline `str` cell (`StrSlice`, `SliceSub`, `RtStrParts`). Call argument scans
+/// charge `budget` via [[home_charge_budget]] and fail closed past [[HOME_SCAN_CAP]].
+priv fn own_param_use_safe(m: BirModule, mut memo: AbiMemo, op: BirOp, reg: u32, mut budget: buf<u64>) -> bool {
     match op {
         .Call { callee, args, .. } => {
+            if !home_charge_budget(mut budget, args.len()) { return false }
             let used = for a in args {
                 if a is .ByValue { reg: arg, .. } && arg == reg { break true }
             } else { false }
             if !used { return true }
             let .Some(row) = fn_row(memo.functions, callee) else { return false }
+            if !home_charge_budget(mut budget, args.len() + 1u64) { return false }
             let abi = callee_abi(m, mut memo, callee, m.functions[row].function)
             for i in 0..args.len() {
                 let .ByValue { reg: arg, .. } = args[i] else { continue }
@@ -618,7 +634,7 @@ priv fn own_param_use_safe(m: BirModule, mut memo: AbiMemo, op: BirOp, reg: u32)
             true
         }
         .CallFn { callee, args, .. } => {
-            if callee == reg { return false }
+            if callee == reg || !home_charge_budget(mut budget, args.len()) { return false }
             for a in args {
                 if a is .ByValue { reg: arg, .. } && arg == reg { return false }
             }
@@ -629,13 +645,17 @@ priv fn own_param_use_safe(m: BirModule, mut memo: AbiMemo, op: BirOp, reg: u32)
     }
 }
 
-priv fn own_param_uses_safe(m: BirModule, mut memo: AbiMemo, ops: Vec<BirOp>, start: u64, from_j: u64, end_j: u64, uses: SiteCount, reg: u32) -> bool {
+/// Whether no use of register `reg` in `ops[start + from_j .. start + end_j]` lets `%areg_reg`
+/// escape. Multi-use suffix scans and call argument lists charge `budget` against
+/// [[HOME_SCAN_CAP]] and fail closed once exhausted.
+priv fn own_param_uses_safe(m: BirModule, mut memo: AbiMemo, ops: Vec<BirOp>, start: u64, from_j: u64, end_j: u64, uses: SiteCount, reg: u32, mut budget: buf<u64>) -> bool {
     match uses {
         .None => true
-        .One { site } => site < ops.len() && own_param_use_safe(m, mut memo, ops[site], reg)
+        .One { site } => site < ops.len() && own_param_use_safe(m, mut memo, ops[site], reg, mut budget)
         .Many => {
+            if end_j < from_j || !home_charge_budget(mut budget, end_j - from_j) { return false }
             for ju in from_j..end_j {
-                if !own_param_use_safe(m, mut memo, ops[start + ju], reg) { return false }
+                if !own_param_use_safe(m, mut memo, ops[start + ju], reg, mut budget) { return false }
             }
             true
         }
@@ -801,13 +821,8 @@ priv fn span_index_no_overlap(idx: SpanIndex, b: u64, from: u64, to: u64, g: u32
 /// Whether ops `from..to` of block `b` touch no slot stored in group `g`. `budget` counts ops scanned;
 /// returns `false` without scanning once `budget` is past `HOME_SCAN_CAP` or `from..to` would cross it.
 priv fn span_clean(slots: Vec<SlotHome>, touch: Vec<u32>, touch_at: buf<u64>, start: buf<u64>, b: u64, from: u64, to: u64, g: u32, mut budget: buf<u64>) -> bool {
-    let used = budget.get(0)
     let span = if from >= to { 0u64 } else { to - from }
-    if used > HOME_SCAN_CAP || span > HOME_SCAN_CAP - used {
-        if used <= HOME_SCAN_CAP { budget.set(0, HOME_SCAN_CAP + 1u64) }
-        return false
-    }
-    budget.set(0, used + span)
+    if !home_charge_budget(mut budget, span) { return false }
     for j in from..to {
         let k = start.get(b) + j
         for i in touch_at.get(k)..touch_at.get(k + 1) { if group(slots, touch[i]) == g { return false } }
