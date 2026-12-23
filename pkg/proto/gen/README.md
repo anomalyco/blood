@@ -10,11 +10,15 @@ no file I/O: CLI handling, import loading from disk, and output writes live in
   enums, message structs with `write`/`encode`/`decode`/`merge_reader` calling
   [`pkg/proto`](../README.md), oneof enums, synthetic map-entry structs, and per-service
   method descriptors (`<SERVICE>_SERVICE`, `<Service>MethodDesc`, `<SERVICE>_METHODS`).
+  A declared `UNKNOWN` becomes `Unknown_` and a field or oneof named `unknown` becomes
+  `unknown_`, leaving `Unknown(i32)` and `unknown` for unrecognized wire data. Enum and
+  oneof variants starting with a digit after conversion take a `V` prefix.
 - **`<stem>.grpc.blood`** (`generate/grpc.blood`): optional typed gRPC sidecars for files declaring
   services (client, call/stream handles, server trait, and `grpc.ServerHandler` dispatcher calling
   [`pkg/grpc`](../../grpc/README.md)). Message-only files emit no sidecar.
 - **`bproto.manifest`** (`render_manifest`): sorted tab-separated rows of `source_sha256`,
-  `source_path`, and `output_path`.
+  `source_path`, and `output_path`. For descriptor inputs, `render_descriptor_manifest`
+  uses a distinct header and prepends the SHA-256 of each output to its row.
 
 ## Main entrypoints
 
@@ -31,6 +35,11 @@ no file I/O: CLI handling, import loading from disk, and output writes live in
   `generate_all`, `generate_selected`, `render_manifest`; gRPC sidecars use `generate_grpc_content`,
   `generate_grpc_file`, `generate_all_grpc`, `generate_selected_grpc`. `render_diagnostics`
   (`model.blood`) formats `SchemaResult.diagnostics`.
+
+## Limits
+
+A schema holds at most `MAX_SCHEMA_FILES` (8,192) files and nests messages at most
+`MAX_NESTING_DEPTH` (100) levels. Larger inputs return a diagnostic and no schema.
 
 ## See also
 
