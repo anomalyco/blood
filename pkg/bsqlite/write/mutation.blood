@@ -215,8 +215,9 @@ priv fn query_reads_col(q: Query, ci: u32) -> bool {
     false
 }
 
-// Only narrow a clustered scan when the AND terms pin every PK field
-// under the same collation. Re-evaluate the entire filter on the hit.
+// Narrow a clustered scan using the longest leading PK prefix pinned by AND
+// equality terms under the matching collation. Re-evaluate the entire filter on
+// every candidate.
 priv fn mu_pk_term(q: Query, expr: ExprId, column: ColumnId, coll: Collation) -> Option<(OwnedVal, ExprId)> {
     let kind = q.exprs[expr.raw].kind
     if kind is .And(a, b) {
@@ -234,23 +235,25 @@ priv fn mu_pk_term(q: Query, expr: ExprId, column: ColumnId, coll: Collation) ->
     .None
 }
 
-priv fn mu_pk_key(primary: TreeSpec, q: Query, expr: ExprId) -> Option<(Vec<OwnedVal>, Vec<ExprId>)> fails { Error } {
+priv fn mu_pk_prefix(primary: TreeSpec, q: Query, expr: ExprId) -> Option<(Vec<OwnedVal>, Vec<ExprId>)> fails { Error } {
     let vals: Vec<OwnedVal> = []
     let exprs: Vec<ExprId> = []
     for term in primary.order {
         if term.field.to_u64() >= primary.slots.len() { fail Error.Corrupt }
+        if term.field.to_u64() != vals.len() { break }
         let .Column(col) = primary.slots[term.field] else { fail Error.Corrupt }
-        let .Some(hit) = mu_pk_term(q, expr, col, term.coll) else { return .None }
+        let .Some(hit) = mu_pk_term(q, expr, col, term.coll) else { break }
         let (v, pe) = hit
         vals.push(move v)
         exprs.push(pe)
     }
+    if vals.len() == 0 { return .None }
     .Some((move vals, move exprs))
 }
 
 priv fn mu_has_primary_narrow(primary: TreeSpec, t: Table, tref: TableRef, q: Query) -> bool fails { Error } {
     let .Some(filter) = q.filter else { return false }
-    if t.without_rowid { return mu_pk_key(primary, q, filter)? is .Some }
+    if t.without_rowid { return mu_pk_prefix(primary, q, filter)? is .Some }
     let range = RowRange {}
     narrow_rows(q, tref, filter, mut range)
     range.lo != std.i64.MIN || range.hi != std.i64.MAX
@@ -275,10 +278,10 @@ priv fn mu_text_could_be_num(raw: [u8], coll: Collation) -> bool {
 // Fails closed (returns true) when term direction, collation, or slot layout
 // prevents a single-seek proof.
 priv fn mu_pk_prefix_has_text(mut p: Pager, primary: TreeSpec, vals: [OwnedVal], mut e: ExecScratch) -> bool needs { std.sys.Fs } fails { Error } {
-    if vals.len != primary.order.len() { return true }
+    if vals.len == 0 || vals.len > primary.order.len() { return true }
     let tvals: Vec<OwnedVal> = []
     let probe = std.bytes.Bytes.new()
-    for i in 0..primary.order.len() {
+    for i in 0..vals.len {
         let term = primary.order[i]
         if term.field.to_u64() != i { return true }
         let want_text = vals[i] is .Int(_)
@@ -358,20 +361,46 @@ priv fn mu_pk_scan_affinity(mut p: Pager, primary: TreeSpec, t: Table, q: Query,
 }
 
 priv fn mu_pk_point(mut p: Pager, primary: TreeSpec, t: Table, q: Query, expr: ExprId, mut e: ExecScratch, mut rows: Spool) -> bool needs { std.sys.Fs } fails { Error } {
-    let .Some(found) = mu_pk_key(primary, q, expr)? else { return false }
+    let .Some(found) = mu_pk_prefix(primary, q, expr)? else { return false }
     let (vals, pk_exprs) = found
     if mu_pk_prefix_has_text(mut p, primary, vals.view_of(), mut e)? {
         mu_pk_scan_affinity(mut p, primary, t, q, pk_exprs.view_of(), mut e, mut rows)?
         return true
     }
+    let nterms = vals.len().to_u32()
     put_record(vals.view_of(), 0, [], mut e.row)?
-    let key = Key.Record(e.row.view_of(), primary.order.len().to_u32())
-    if mu_find(mut p, primary, key, mut e.decode)? {
+    if vals.len() == primary.order.len() {
+        let key = Key.Record(e.row.view_of(), nterms)
+        if mu_find(mut p, primary, key, mut e.decode)? {
+            let defaults = ss_defaults_at(t, p.sql.now_ns)?
+            let row = mu_decode(primary, t, defaults.view_of(), 0, mut e.decode)?
+            if mu_matches(q, t, row, mut e.result, live_sql(p))? {
+                mu_locator(primary, row, mut e.row)?
+                spool_row(mut p.work, mut rows, e.row.view_of())?
+            }
+        }
+        return true
+    }
+    let c = open_cursor(p, primary, .Current, .Asc)
+    let at = seek(mut p, primary, mut c, .Record(e.row.view_of(), nterms), .Lower, mut e.decode)?
+    if at is .Some {
         let defaults = ss_defaults_at(t, p.sql.now_ns)?
-        let row = mu_decode(primary, t, defaults.view_of(), 0, mut e.decode)?
-        if mu_matches(q, t, row, mut e.result, live_sql(p))? {
-            mu_locator(primary, row, mut e.row)?
-            spool_row(mut p.work, mut rows, e.row.view_of())?
+        let sql = live_sql(p)
+        let ebuf = std.bytes.Bytes.new()
+        while at is .Some(pos) {
+            let data = payload_at(mut p, primary, c, pos)?
+            load_payload(mut p, .Current, data, mut ebuf)?
+            let ord = compare_record(primary, ebuf.view_of(), e.row.view_of(), nterms, mut e.decode)?
+            if ord is .Greater { break }
+            if ord is .Less { fail Error.Corrupt }
+            e.decode.bytes.clear()
+            e.decode.bytes.push_bytes(ebuf.view_of())
+            let row = mu_decode(primary, t, defaults.view_of(), 0, mut e.decode)?
+            if mu_matches(q, t, row, mut e.result, sql)? {
+                mu_locator(primary, row, mut ebuf)?
+                spool_row(mut p.work, mut rows, ebuf.view_of())?
+            }
+            at = advance(mut p, primary, mut c, mut e.decode)?
         }
     }
     true
@@ -622,6 +651,7 @@ priv fn mu_index_rowid_ordered(primary: TreeSpec, ix: TreeSpec) -> bool {
 /// compare equal to `val` under SQLite comparison affinity (stored TEXT in an
 /// INTEGER/NUMERIC column, or stored INT/REAL in a TEXT column for a
 /// numeric-looking literal). Fails closed on DESC or non-BINARY text probes.
+/// Accepts both secondary indexes and clustered primary B-trees.
 priv fn mu_trusted_has_mixed_affinity(mut p: Pager, ix: TreeSpec, val: OwnedVal, mut d: Decode) -> bool needs { std.sys.Fs } fails { Error } {
     if ix.order.len() == 0 || ix.slots.len() == 0 || ix.order[0].field != 0 { return true }
     let term = ix.order[0]
@@ -646,7 +676,10 @@ priv fn mu_trusted_has_mixed_affinity(mut p: Pager, ix: TreeSpec, val: OwnedVal,
     let ord = compare_record(ix, entry, probe.view_of(), 1, mut d)?
     if ord is .Less || (want_num && ord is .Equal) { fail Error.Corrupt }
     checked_record(entry, entry.len, mut d.left)?
-    if d.left.types.len() != ix.slots.len() { fail Error.Corrupt }
+    let ntypes = d.left.types.len()
+    if ntypes < ix.order.len() || ntypes > ix.slots.len() || (ix.kind is .Secondary && ntypes != ix.slots.len()) {
+        fail Error.Corrupt
+    }
     let ty = d.left.types[0]
     if want_text { serial_is_text(ty) } else { serial_is_int(ty) || ty == 7 }
 }
@@ -807,7 +840,8 @@ priv fn mu_select(mut p: Pager, cat: Catalog, table: TableId, q: Query, facts: E
         }
     }
     let floor = p.work.spool_top
-    if mu_eq_cmp(tref, q) is .Some(cmp) && cmp.lit is .Int(x) {
+    let primary_narrow = mu_has_primary_narrow(primary, t, tref, q)?
+    if !primary_narrow && mu_eq_cmp(tref, q) is .Some(cmp) && cmp.lit is .Int(x) {
         let column = ColumnId { raw: cmp.col }
         let bound = class_bound(facts, table, column, x)
         for tree in cat.tables[table.raw].secondaries {
@@ -823,8 +857,7 @@ priv fn mu_select(mut p: Pager, cat: Catalog, table: TableId, q: Query, facts: E
             mu_primary(mut p, cat, table, q, .Some(tree), mut e, mut work)?
             return .Primary
         }
-    } else if !mu_has_primary_narrow(primary, t, tref, q)? &&
-        mu_pick_range(cat, p, table, q, facts) is .Some(picked) {
+    } else if !primary_narrow && mu_pick_range(cat, p, table, q, facts) is .Some(picked) {
         let (tree, range) = picked
         let ix = cat.trees[tree.raw]
         if mu_coverage_exact(cat, p, facts, ix) &&
