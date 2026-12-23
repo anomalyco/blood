@@ -3504,5 +3504,32 @@ compiler/llvm/llvm_sanitizer_tests.blood
 EOF
 done
 
+# 49. Editing compiler/eval/plan.blood, compiler/eval/plan/types.blood,
+# compiler/query/stage/sig.blood, or compiler/query/stage/expand.blood selects
+# derive_phantom_discard_e2e_tests.blood.
+init_repo r49
+put_file r49 compiler/eval/plan.blood 'fn pl() -> u32 { 1 }'
+put_file r49 compiler/eval/plan/types.blood 'fn pt() -> u32 { 1 }'
+put_file r49 compiler/eval/plan_tests.blood 'test "p" {}'
+put_file r49 compiler/query/stage/sig.blood 'fn sg() -> u32 { 1 }'
+put_file r49 compiler/query/stage/expand.blood 'fn ex() -> u32 { 1 }'
+put_file r49 compiler/drive/derive_phantom_discard_e2e_tests.blood 'test "dp" {}'
+commit_all r49 base
+for pl_src in compiler/eval/plan.blood compiler/eval/plan/types.blood; do
+  put_file r49 "$pl_src" 'fn changed() -> u32 { 2 }'
+  commit_all r49 "edit-$pl_src"
+  check_select r49 "$pl_src selects plan_tests and derive_phantom_discard_e2e_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/derive_phantom_discard_e2e_tests.blood
+compiler/eval/plan_tests.blood
+EOF
+done
+for qs_src in compiler/query/stage/sig.blood compiler/query/stage/expand.blood; do
+  put_file r49 "$qs_src" 'fn changed() -> u32 { 2 }'
+  commit_all r49 "edit-$qs_src"
+  check_select r49 "$qs_src selects derive_phantom_discard_e2e_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/derive_phantom_discard_e2e_tests.blood
+EOF
+done
+
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
