@@ -1023,7 +1023,8 @@ static void bq_rand_cb(uint8_t *dest, size_t destlen, const ngtcp2_rand_ctx *ran
     (void)rand_ctx;
     if (destlen == 0) return;
     if (RAND_bytes(dest, (int)destlen) != 1) {
-        memset(dest, 0, destlen);
+        /* The callback cannot report errors: never continue with predictable randomness. */
+        abort();
     }
 }
 
@@ -1370,7 +1371,7 @@ static int bq_recv_datagram_cb(
     return 0;
 }
 
-static void bq_apply_settings_and_params(
+static int bq_apply_settings_and_params(
     ngtcp2_settings *settings,
     ngtcp2_transport_params *params,
     const bq_transport_cfg *cfg,
@@ -1417,9 +1418,13 @@ static void bq_apply_settings_and_params(
     }
     if (is_server) {
         params->disable_active_migration = 1;
+        if (RAND_bytes(params->stateless_reset_token, NGTCP2_STATELESS_RESET_TOKENLEN) != 1) {
+            params->stateless_reset_token_present = 0;
+            return -1;
+        }
         params->stateless_reset_token_present = 1;
-        RAND_bytes(params->stateless_reset_token, NGTCP2_STATELESS_RESET_TOKENLEN);
     }
+    return 0;
 }
 
 static void bq_fill_callbacks(ngtcp2_callbacks *cb, int is_server) {
@@ -1623,7 +1628,11 @@ void *blood_quic_conn_client_new(
     ngtcp2_settings settings;
     ngtcp2_transport_params params;
     bq_fill_callbacks(&cb, 0);
-    bq_apply_settings_and_params(&settings, &params, cfg, now_ns, 0);
+    if (bq_apply_settings_and_params(&settings, &params, cfg, now_ns, 0) != 0) {
+        bq_set_err(err_buf, err_cap, err_len, "RAND_bytes failed");
+        blood_quic_conn_free(c);
+        return NULL;
+    }
 
     ngtcp2_path path;
     path.local.addr = (struct sockaddr *)&c->local_ss;
@@ -1726,7 +1735,11 @@ void *blood_quic_conn_server_new(
     ngtcp2_settings settings;
     ngtcp2_transport_params params;
     bq_fill_callbacks(&cb, 1);
-    bq_apply_settings_and_params(&settings, &params, cfg, now_ns, 1);
+    if (bq_apply_settings_and_params(&settings, &params, cfg, now_ns, 1) != 0) {
+        bq_set_err(err_buf, err_cap, err_len, "RAND_bytes failed");
+        blood_quic_conn_free(c);
+        return NULL;
+    }
     params.original_dcid = hd.dcid;
     params.original_dcid_present = 1;
 
@@ -2672,7 +2685,9 @@ int32_t blood_quic_write_version_neg(
     }
     *written_out = 0;
     uint8_t rand_byte = 0;
-    (void)RAND_bytes(&rand_byte, 1);
+    if (RAND_bytes(&rand_byte, 1) != 1) {
+        return BQ_ERR_INTERNAL;
+    }
     const uint32_t sv[1] = { NGTCP2_PROTO_VER_V1 };
     ngtcp2_ssize n = ngtcp2_pkt_write_version_negotiation(
         out,
