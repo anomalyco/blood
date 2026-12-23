@@ -33,7 +33,8 @@ Blood yourself.
 
 The first compiler comes from a machine that already runs Blood.
 
-1. On macOS, Linux or WSL2, write the compiler's LLVM IR from a checkout:
+1. On macOS, Linux or WSL2, write the compiler's LLVM IR from a checkout. That machine needs Clang 16
+   or newer too, on `PATH` or named in `BLOOD_CC`:
 
    ```sh
    blood load .
