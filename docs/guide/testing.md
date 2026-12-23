@@ -9,6 +9,9 @@ test "rt" (seed: u64) { provide { std.sys.MemFs } { assert round_trip()? == "hi"
 
 - `test "name" { ... }` in `*_tests.blood` (batch `"tests"`); a root with `provide { ... }`
   and `?`. `(seed: u64)` seeds it (default 0..7); optional `mut t: std.Tape` takes the tape.
+- Tape tests can allocate strings and vectors. Use the VM for the runner to record and
+  shrink draws. For `--engine native`, take just `(seed: u64)` and create a local tape
+  with `let t = std.tape.fresh(seed)`; the runner can replay the seed but cannot shrink those draws.
 - `assert <bool>`: one check; `a == b` can show both. Tests and
   `needs { std.test.Asserts }` bodies use `RecordAsserts`; elsewhere it traps.
 - Helpers (`needs { std.test.Asserts }`): `std.test.assert_eq(label, got, want)`, `fail_msg(label)`.
@@ -35,7 +38,7 @@ test "rt" (seed: u64) { provide { std.sys.MemFs } { assert round_trip()? == "hi"
 | `--seeds START:COUNT`, `--seed S` | Sweep (`--seeds COUNT` = `0:COUNT`); refuses named plain tests; not with `--fuzz`/`--replay`. |
 | `--fuzz N\|Ns` | VM candidate (N) or timed (Ns) search. |
 | `--replay TOKEN` | Replays a `bt1_` token on an engine the test supports. |
-| `--engine vm\|native` | Tape and fiber tests need `vm`. Add `--dev` (-O0, default), `--release` (-O3), or `--guard` (rejects `--fuzz`). |
+| `--engine vm\|native` | Tests with a Tape parameter or VM fibers need `vm`. Add `--dev` (-O0, default), `--release` (-O3), or `--guard` (rejects `--fuzz`). |
 | `--trace TEST\|TOKEN` | One VM case (seeded TEST: `--seed S`): verdict, frames, last 256 events. |
 | `--show-output`, `--slowest N`, `--last`, `--failed`, `--update` | Output; N slowest; saved report; rerun failures; `--update` may alter sources. |
 
