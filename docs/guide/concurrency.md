@@ -5,7 +5,7 @@ Task code `needs { std.tasks.Tasks }`; a root or test provides `std.tasks.PoolTa
 ## Scoped tasks
 - `scope { ... }` / `scope(max_concurrency = N) { ... }` bounds children, joins on exit. A `fork` waiting for a slot may run a queued child itself.
 - `fork { expr }` -> linear `Task<T,E>`; `Task.join(move t) -> Result<T,E>`, `Task.join_ok(move t) -> T` (tasks that can't fail), `Task.cancel(move t)` (scope joins).
-- `let (a, b) = all { load(x)?, y + 3u64 }`: a failure cancels and joins the siblings, then raises in the enclosing `fails`. `race { ... }` -> first value or typed failure, cancels siblings, joins all. `race_ok { ... }` -> first success, else first error; failures don't cancel siblings.
+- `let (a, b) = all { load(x)?, y + 3u64 }`: the first failure cancels and joins the siblings, then raises. `race { ... }` -> first value or typed failure, cancels siblings, joins all. `race_ok { ... }` -> first success, else first error; failures don't cancel siblings.
 - `with_timeout(std.time.seconds(1)) { ... }` cancels and joins it, then fails `std.tasks.Timeout` (`d <= 0` immediately); needs concurrent `Tasks` to cancel blocked work.
 - `scope_token()->CancelToken` (`is_cancelled`,`cancel`); `CancelSource` (`new`,`token`,`share`,`cancel`,`close`). Cancelling wakes `sleep`, `CancelToken.wait`, `WaitFlag.wait_cancel` and, except on VM fibers, `wait_any`. It doesn't wake `Channel.recv`, `Semaphore.acquire` or `Latch.wait` (use `_timeout`), or `Channel.send` (use `try_send` or close it).
 
