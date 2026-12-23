@@ -1186,6 +1186,8 @@ priv struct K2CohortExecEnv {
     selection: view K2Selection
     use_inspect: bool
     allow_widen: bool
+    ws_cache: str
+    ws_sealed: bool
     root_info: view Map<blood_core.DefId, K2CohortRoot>
     files_len: u64
 }
@@ -1287,9 +1289,14 @@ priv fn k2_build_cohort_groups(
 /// `ByKey` coalesces all matching cohorts into one bucket; `ContiguousRuns` preserves exact input
 /// order (`A/B/A` stays `[A], [B], [A]`) so `--fail-fast` stops on the first failing pick.
 @derive(Copy, Eq)
-enum K2CallbackGroupMode { ByKey, ContiguousRuns }
+priv enum K2CallbackGroupMode { ByKey, ContiguousRuns }
 
-struct K2CallbackGroup<T> {
+/// Whether a callback bucket uses the shared `cohort_cache` directory or an isolated `cb-<hex>`
+/// subdirectory so multi-bucket runs never overwrite each other's `HEAD`.
+@derive(Copy, Eq)
+priv enum K2BucketCacheMode { Shared, Isolated }
+
+priv struct K2CallbackGroup<T> {
     key: blood_core.ContentDigest
     ffi_packages: Vec<str>
     native_callbacks: Vec<str>
@@ -1305,7 +1312,7 @@ priv fn k2_callback_bucket_key(ffi_packages: Vec<str>, native_callbacks: Vec<str
 
 /// Group `(item, path)` pairs by their resolved `(ffi_packages, native_callbacks)` key using one
 /// shared `K2NativeCbCache`.
-fn k2_group_by_callbacks<T>(
+priv fn k2_group_by_callbacks<T>(
     mut disk: blood.drive_core.Disk,
     mut h: K2TestHost,
     move entries: Vec<(T, str)>,
@@ -1319,7 +1326,7 @@ fn k2_group_by_callbacks<T>(
         let (ffi_packages, native_callbacks) = k2_native_callbacks_cached(mut disk, mut h, h.target, path, mut native_memo, mut cb_cache)
         let key = k2_callback_bucket_key(ffi_packages, native_callbacks)
         match mode {
-            K2CallbackGroupMode.ByKey => {
+            .ByKey => {
                 if by_key.get_cloned(key) is .Some(gi) {
                     groups[gi].items.push(move item)
                 } else {
@@ -1328,7 +1335,7 @@ fn k2_group_by_callbacks<T>(
                     groups.push(K2CallbackGroup { key, ffi_packages, native_callbacks, items: [move item] })
                 }
             }
-            K2CallbackGroupMode.ContiguousRuns => {
+            .ContiguousRuns => {
                 let n = groups.len()
                 if n != 0 && groups[n - 1].key == key {
                     groups[n - 1].items.push(move item)
@@ -1341,12 +1348,25 @@ fn k2_group_by_callbacks<T>(
     groups
 }
 
-/// Per-bucket cohort cache directory: bare `([], [])` buckets use `cohort_cache` directly (zero
-/// path change for non-callback workspaces), while non-empty callback buckets use a deterministic
-/// subdirectory so multi-bucket runs never overwrite each other's `HEAD`.
-fn k2_cohort_bucket_cache(cohort_cache: str, key: blood_core.ContentDigest, has_callbacks: bool) -> str {
-    if !has_callbacks || cohort_cache == "" { return cohort_cache.clone() }
+/// Per-bucket cohort cache directory: `.Shared` keeps `cohort_cache` verbatim (for bare `([], [])`
+/// buckets and read-only `ws_cache` inspection), while `.Isolated` uses a deterministic
+/// `cb-<hex>` subdirectory so multi-bucket runs never overwrite each other's `HEAD`.
+priv fn k2_cohort_bucket_cache(cohort_cache: str, key: blood_core.ContentDigest, mode: K2BucketCacheMode) -> str {
+    if mode is .Shared || cohort_cache == "" { return cohort_cache.clone() }
     "$cohort_cache/cb-${std.text.to_hex(blood_core.packed(key))}"
+}
+
+/// True when `cohort_dir` holds either a bare `HEAD` or any per-callback `cb-*/HEAD` seal.
+priv fn k2_has_cohort_cache_head(cohort_dir: str) -> bool needs { std.sys.Fs } {
+    if cohort_dir == "" { return false }
+    if std.sys.Fs.exists("$cohort_dir/HEAD") ?? false { return true }
+    let .Ok(entries) = (try std.sys.Fs.list(cohort_dir)) else { return false }
+    for entry in entries {
+        if entry.name.starts_with("cb-") && (std.sys.Fs.exists("$cohort_dir/${entry.name}/HEAD") ?? false) {
+            return true
+        }
+    }
+    false
 }
 
 fn k2_execute_cohort(
@@ -1369,20 +1389,31 @@ fn k2_execute_cohort(
     for i in missing_picks { r.choices[i].refusal = .Some("missing selected root") }
     if all_groups.len() == 0 { return singleton_picks }
     let entries: Vec<(K2LinkCohort, str)> = [(g.clone(), if g.roots.len() != 0 { g.roots[0].path.clone() } else { "" }) for g in all_groups]
-    let buckets = k2_group_by_callbacks(mut disk, mut h, move entries, K2CallbackGroupMode.ByKey, mut native_memo, mut cb_cache)
+    // Preserve cohort execution order under `--fail-fast` so interleaved callback buckets never
+    // run a later cohort before an earlier failing one.
+    let group_mode: K2CallbackGroupMode = if h.fail_fast { .ContiguousRuns } else { .ByKey }
+    let buckets = k2_group_by_callbacks(mut disk, mut h, move entries, group_mode, mut native_memo, mut cb_cache)
     let cold = base_q.mode is .Cold
     for bucket in move buckets {
         if r.stopped { break }
-        let has_cbs = bucket.native_callbacks.len() != 0
-        let part_cache = k2_cohort_bucket_cache(cohort_cache, bucket.key, has_cbs)
-        if has_cbs && !env.use_inspect && !cold && part_cache != "" {
+        let cache_mode: K2BucketCacheMode = if bucket.native_callbacks.len() != 0 && cohort_cache != env.ws_cache { .Isolated } else { .Shared }
+        let part_cache = k2_cohort_bucket_cache(cohort_cache, bucket.key, cache_mode)
+        let part_borrow = borrow_dir.clone()
+        if env.use_inspect {
+            if !(std.sys.Fs.exists("$part_cache/HEAD") ?? false) && env.ws_sealed {
+                part_cache = env.ws_cache.clone()
+                part_borrow = .None
+            } else if env.ws_sealed && part_cache != env.ws_cache {
+                part_borrow = .Some(env.ws_cache.clone())
+            }
+        } else if cache_mode is .Isolated && !cold && part_cache != "" {
             std.sys.Fs.make_dir_all(part_cache) ?? ()
         }
         let part_q = k2_request_with_native_callbacks(base_q, bucket.ffi_packages, bucket.native_callbacks)
         let groups = move bucket.items
         loop {
             if groups.len() == 0 || !k2_live(owner, env.pin) { break }
-            let (cs, products) = try { k2_cohort_open_groups(owner, env.pin, part_q, part_cache, borrow_dir, env.use_inspect, groups, env.files_len, mut prof, mut phase)? } catch {
+            let (cs, products) = try { k2_cohort_open_groups(owner, env.pin, part_q, part_cache, part_borrow, env.use_inspect, groups, env.files_len, mut prof, mut phase)? } catch {
                 blood.query.QueryFault.Cache(_)
                 | blood.query.QueryFault.Disk(_)
                 | blood.query.QueryFault.Source(_)
@@ -1466,7 +1497,7 @@ fn k2_execute_cohort(
                     already_split_failed: single
                     files_len: env.files_len
                 }
-                k2_resolve_dirty_cohort(owner, part_q, part_cache, borrow_dir, dirty_env, mut disk, mut h, mut r, mut native_memo, mut cohorts, mut singleton_picks, mut prof, mut phase)
+                k2_resolve_dirty_cohort(owner, part_q, part_cache, part_borrow, dirty_env, mut disk, mut h, mut r, mut native_memo, mut cohorts, mut singleton_picks, mut prof, mut phase)
             }
             break
         }
@@ -1483,7 +1514,7 @@ fn k2_execute_singleton(mut disk: blood.drive_core.Disk, owner: blood.store_v2.S
     ]
     // Preserve exact pick order across interleaved packages (`ContiguousRuns`) so `--fail-fast`
     // always reports and stops on the earliest failing pick.
-    let runs = k2_group_by_callbacks(mut disk, mut h, move entries, K2CallbackGroupMode.ContiguousRuns, mut native_memo, mut cb_cache)
+    let runs = k2_group_by_callbacks(mut disk, mut h, move entries, .ContiguousRuns, mut native_memo, mut cb_cache)
     for run in move runs {
         if r.stopped { break }
         let q = k2_request_with_native_callbacks(base_q, run.ffi_packages, run.native_callbacks)
@@ -1618,7 +1649,7 @@ fn k2_execute(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, se
     let cohorts = K2CohortCache {}
     let base_test_cache = if h.db != "" { k2_exec_cache_dir(h.db, h.direct) } else { "" }
     let frozen_cohort_cache = if h.frozen && !(q.mode is .Cold) && base_test_cache != "" &&
-        (std.sys.Fs.exists("$base_test_cache/cohort/HEAD") ?? false) {
+        k2_has_cohort_cache_head("$base_test_cache/cohort") {
         "$base_test_cache/cohort"
     } else { "" }
     let use_inspect = borrow_ws || frozen_cohort_cache != ""
@@ -1631,14 +1662,16 @@ fn k2_execute(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, se
         k2_cohort_cache_dir(q.cache_dir, q.mode, borrow_ws)
     }
     if create_cohort { std.sys.Fs.make_dir_all(cohort_cache) ?? () }
-    let cohort_borrow = if use_inspect && ws_sealed && cohort_cache != ws_cache {
-        Option.Some(ws_cache)
+    let cohort_borrow: Option<str> = if use_inspect && ws_sealed && cohort_cache != ws_cache {
+        .Some(ws_cache.clone())
     } else { q.borrow_dir.clone() }
     let cohort_env = K2CohortExecEnv {
         pin
         selection
         use_inspect
         allow_widen
+        ws_cache
+        ws_sealed
         root_info
         files_len
     }
@@ -1870,7 +1903,7 @@ priv fn k2_try_lift_wide_with_verdicts(
     if owner.current().id() != owner.owner().head || !k2_live(owner, pin) { return false }
     let base_test_cache = k2_exec_cache_dir(h.db, h.direct)
     let cohort_cache = "$base_test_cache/cohort"
-    if !(std.sys.Fs.exists("$cohort_cache/HEAD") ?? false) { return false }
+    if !(std.sys.Fs.exists(cohort_cache) ?? false) { return false }
     let rev_before: Option<K2RevocationState> = if runs_dir != "" {
         let st = k2_run_revocation_state(runs_dir)
         if st is .Invalid { return false }
@@ -1902,13 +1935,14 @@ priv fn k2_try_lift_wide_with_verdicts(
     let native_memo = Map.new<(str, str), blood.emit.NativeLinkSpec>()
     let cb_cache = k2_native_cb_cache(h)
     let lift_entries: Vec<(K2LinkCohort, str)> = [(g.clone(), if g.roots.len() != 0 { g.roots[0].path.clone() } else { "" }) for g in groups]
-    let buckets = k2_group_by_callbacks(mut disk, mut h, move lift_entries, K2CallbackGroupMode.ByKey, mut native_memo, mut cb_cache)
+    let buckets = k2_group_by_callbacks(mut disk, mut h, move lift_entries, .ByKey, mut native_memo, mut cb_cache)
     let checks: u64 = 0u64
     let hits: Vec<(u64, K2Choice)> = []
     let retire_ids: Vec<blood_core.DefId> = []
     for bucket in move buckets {
-        let has_cbs = bucket.native_callbacks.len() != 0
-        let part_cache = k2_cohort_bucket_cache(cohort_cache, bucket.key, has_cbs)
+        let cache_mode: K2BucketCacheMode = if bucket.native_callbacks.len() != 0 { .Isolated } else { .Shared }
+        let part_cache = k2_cohort_bucket_cache(cohort_cache, bucket.key, cache_mode)
+        if !(std.sys.Fs.exists("$part_cache/HEAD") ?? false) { return false }
         let part_q = k2_request_with_native_callbacks(q, bucket.ffi_packages, bucket.native_callbacks)
         let products: Vec<blood_core.Product> = Vec.with_capacity(bucket.items.len())
         let params = part_q.parameters.clone()
