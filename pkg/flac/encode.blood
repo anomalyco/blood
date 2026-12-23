@@ -82,7 +82,7 @@ priv fn unpack_stereo_24(pcm: [u8], mut left: [i32], mut right: [i32]) {
     right[n - 1] = std.bytes.load_i24_le(pcm, last + 3)
 }
 
-/// Accumulate first-difference magnitudes and used-bit masks for 16-bit
+/// Accumulate first-difference magnitudes and used-bit masks for 8- and 16-bit
 /// stereo blocks. At most 4096 pairs keep every u32 sum under 2^29.
 @overflow(wrap)
 priv fn stats_stereo_16(left: [i32], right: [i32]) -> StereoStats {
@@ -305,10 +305,17 @@ priv fn write_header(mut w: Writer, format: Format, block: u64, assignment: u8, 
     write_bits(mut w, 4, code)
     write_bits(mut w, 4, rate)
     write_bits(mut w, 4, assignment.to_u64())
-    // RFC 9639 §9.1.4 bit-depth codes (1 = 8-bit, 4 = 16-bit, 6 = 24-bit).
-    let depth_code = if format.bits_per_sample == 8 { 1u64 }
-        else if format.bits_per_sample == 16 { 4u64 }
-        else { 6u64 }
+    // RFC 9639 §9.1.4 bit-depth codes (0 = inherit from STREAMINFO for depths
+    // without a dedicated code; 1 = 8, 2 = 12, 4 = 16, 5 = 20, 6 = 24, 7 = 32).
+    let depth_code = match format.bits_per_sample {
+        8 => 1u64,
+        12 => 2u64,
+        16 => 4u64,
+        20 => 5u64,
+        24 => 6u64,
+        32 => 7u64,
+        _ => 0u64,
+    }
     write_bits(mut w, 3, depth_code)
     write_bits(mut w, 1, 0)
     put_number(mut w, index)
@@ -496,15 +503,28 @@ pub struct Encoder {
     priv md5: StreamMd5
     priv left: Vec<i32>
     priv right: Vec<i32>
+    priv left32: Vec<i64>
+    priv right32: Vec<i64>
     priv errors: Vec<u32>
     priv alt: Vec<u32>
     priv stage: Vec<u8>
 }
 
-/// Create a streaming FLAC encoder for signed 8-, 16-, or 24-bit PCM across 1–8 channels.
+priv fn is_wide_encode(bps: u8) -> bool {
+    bps == 32 || (bps & 7) != 0
+}
+
+/// Create a streaming FLAC encoder for signed 4–32-bit PCM across 1–8 channels.
+/// Non-byte-multiple depths expect samples sign-extended to `ceil(bits / 8)`
+/// little-endian bytes inside `[-2^(bits-1), 2^(bits-1) - 1]`.
 pub fn Encoder.new(format: Format) -> Encoder fails { Error } {
     let stride = format.frame_bytes()?
     let stereo_cap = if format.channels == 2 { BLOCK_SAMPLES } else { 0u64 }
+    let is_32 = is_wide_encode(format.bits_per_sample)
+    let cap_narrow = if is_32 { 0u64 } else { BLOCK_SAMPLES }
+    let cap_narrow_s = if is_32 { 0u64 } else { stereo_cap }
+    let cap_wide = if is_32 { BLOCK_SAMPLES } else { 0u64 }
+    let cap_wide_s = if is_32 { stereo_cap } else { 0u64 }
     Encoder {
         format,
         stride,
@@ -514,8 +534,10 @@ pub fn Encoder.new(format: Format) -> Encoder fails { Error } {
         max_frame: 0,
         finished: false,
         md5: StreamMd5 {},
-        left: Vec.filled(BLOCK_SAMPLES, 0i32),
-        right: Vec.filled(stereo_cap, 0i32),
+        left: Vec.filled(cap_narrow, 0i32),
+        right: Vec.filled(cap_narrow_s, 0i32),
+        left32: Vec.filled(cap_wide, 0i64),
+        right32: Vec.filled(cap_wide_s, 0i64),
         errors: Vec.filled(BLOCK_SAMPLES, 0u32),
         alt: Vec.filled(BLOCK_SAMPLES, 0u32),
         stage: Vec.filled(BLOCK_SAMPLES * 4, 0u8),
@@ -598,18 +620,29 @@ pub fn Encoder.encode_frame_into(
     if block > BLOCK_SAMPLES || e.total + block >= (1u64 << 36) {
         fail .InvalidInput
     }
+    let bps = e.format.bits_per_sample
+    if (bps & 7) != 0 {
+        validate_narrow_pcm(pcm_le, bps.to_u64())?
+    }
     let index = e.block_index
     let w = Writer { bytes: packet }
-    let size = encode_block(
-        mut w, e.format, pcm_le, block, index,
-        mut e.left, mut e.right, mut e.errors, mut e.alt, mut e.stage,
-    )
+    let size = if is_wide_encode(bps) {
+        encode_block_32(
+            mut w, e.format, pcm_le, block, index,
+            mut e.left32, mut e.right32, mut e.errors, mut e.alt, mut e.stage,
+        )
+    } else {
+        encode_block(
+            mut w, e.format, pcm_le, block, index,
+            mut e.left, mut e.right, mut e.errors, mut e.alt, mut e.stage,
+        )
+    }
     packet = w.bytes
     md5_update(mut e.md5, pcm_le)
     e.total += block
     e.block_index = index + 1
     if block < BLOCK_SAMPLES { e.finished = true }
-    // max_encoded_frame_bytes() <= 98,336 << 2^24 - 1, so size always fits STREAMINFO u24.
+    // max_encoded_frame_bytes() <= 131,104 << 2^24 - 1, so size always fits STREAMINFO u24.
     e.min_frame = std.num.min<u64>(e.min_frame, size)
     e.max_frame = std.num.max<u64>(e.max_frame, size)
     FrameInfo { samples_per_channel: block, position: .Frame(index) }
@@ -623,12 +656,21 @@ pub fn Encoder.encode_frame(mut e: Encoder, pcm_le: [u8]) -> Vec<u8> fails { Err
     packet
 }
 
-/// Encode a nonempty sequence of complete signed 8-, 16-, or 24-bit interleaved
-/// sample frames across 1–8 channels into a native `fLaC` stream.
+/// Encode a nonempty sequence of complete signed 4–32-bit interleaved sample frames
+/// across 1–8 channels into a native `fLaC` stream. Non-byte-multiple depths
+/// expect sign-extended little-endian samples in `[-2^(bits-1), 2^(bits-1) - 1]`;
+/// out-of-range values fail with `Error.InvalidInput`.
 pub fn encode(format: Format, pcm_le: [u8]) -> Vec<u8> fails { Error } {
     let stride = format.frame_bytes()?
     let total = pcm_le.len() / stride
     if total == 0 || pcm_le.len() % stride != 0 || total >= (1u64 << 36) { fail .InvalidInput }
+    let bps = format.bits_per_sample
+    if (bps & 7) != 0 {
+        validate_narrow_pcm(pcm_le, bps.to_u64())?
+    }
+    if is_wide_encode(bps) {
+        return encode_stream_32(format, pcm_le, stride, total)
+    }
 
     let blocks = (total + BLOCK_SAMPLES - 1) / BLOCK_SAMPLES
     let w = Writer { bytes: Vec.with_capacity_u8(42 + pcm_le.len() + blocks * 32) }
