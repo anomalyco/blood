@@ -1883,7 +1883,25 @@ int main(void) {
 
 #elif defined(TEST_VK_RENDERER)
 
+#include "android_renderer.h"
+
+static int32_t buffer_width, buffer_height;
+static int ANativeWindow_setBuffersGeometry(ANativeWindow *window, int32_t w, int32_t h, int32_t format) {
+    (void)window; (void)format;
+    buffer_width = w;
+    buffer_height = h;
+    return 0;
+}
+
 #include "vulkan_android.c"
+
+static bool queried_new_extent;
+static VKAPI_ATTR VkResult VKAPI_CALL check_buffer_size(
+    VkPhysicalDevice device, VkSurfaceKHR surface, VkSurfaceCapabilitiesKHR *caps) {
+    (void)device; (void)surface; (void)caps;
+    queried_new_extent = buffer_width == 96 && buffer_height == 48;
+    return VK_ERROR_INITIALIZATION_FAILED; // Stop before allocating a swapchain.
+}
 
 #define FAKE_HANDLE(T, n) ((T)(uintptr_t)(n))
 
@@ -2472,6 +2490,15 @@ static int run_renderer_tests(void) {
     CHECK(g_set_scale_calls == scale_before + 1);
     CHECK(r_on.scale == 2.5f && r_on.width_px == 96u && r_on.height_px == 48u);
     CHECK(r_on.swapchain_dirty == true);
+
+    // A SurfaceView can change size without replacing the window. The geometry
+    // must change before Vulkan reports currentExtent for that same window.
+    BloodAndroidRenderer resized = { .device = r_on.device, .surface = r_on.surface };
+    resized.vk.DeviceWaitIdle = stub_DeviceWaitIdle;
+    resized.vk.GetPhysicalDeviceSurfaceCapabilitiesKHR = check_buffer_size;
+    blood_vk_resize(&resized, 96u, 48u, 2.5f);
+    CHECK(!vk_recreate_swapchain(&resized));
+    CHECK(queried_new_extent);
 
     // 10. Resize while text_disabled does not update text scale.
     scale_before = g_set_scale_calls;
