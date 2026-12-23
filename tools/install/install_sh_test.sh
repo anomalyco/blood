@@ -15,6 +15,7 @@ cleanup() {
 trap cleanup EXIT
 tmp_phys=$(CDPATH='' cd -P -- "$tmp" && pwd -P)
 tmp=$tmp_phys
+tmp_re=$(printf '%s\n' "$tmp" | sed 's/\\/\\\\/g; s/[.[*^$]/\\&/g')
 TMPDIR=$tmp; export TMPDIR
 
 host_platform=$(uname -sm)
@@ -722,9 +723,9 @@ MV31_LOG="$tmp/mv31.log" PATH="$tmp/bin31:$PATH" HOME="$fake_home" \
 [ "$(readlink "$tmp/r31/bin/blood")" = "../default/blood" ] || { echo "FAIL: GNU mv on Darwin failed bin/blood symlink" >&2; exit 1; }
 probe31_1=$(grep -c '^-Tf -- .*/p/src ' "$tmp/mv31.log" || true)
 [ "$probe31_1" -eq 1 ] || { echo "FAIL: expected exactly 1 -Tf probe on initial install, got $probe31_1: $(cat "$tmp/mv31.log")" >&2; exit 1; }
-grep -q "^-Tf -- .*/link $tmp/r31/bin/blood\$" "$tmp/mv31.log" || { echo "FAIL: -Tf was not used for bin/blood: $(cat "$tmp/mv31.log")" >&2; exit 1; }
-grep -q "^-Tf -- .*/link $tmp/r31/bin/blood-dev\$" "$tmp/mv31.log" || { echo "FAIL: -Tf was not used for bin/blood-dev: $(cat "$tmp/mv31.log")" >&2; exit 1; }
-grep -q "^-Tf -- .*/link $tmp/r31/default\$" "$tmp/mv31.log" || { echo "FAIL: -Tf was not used for default: $(cat "$tmp/mv31.log")" >&2; exit 1; }
+grep -q "^-Tf -- .*/link ${tmp_re}/r31/bin/blood\$" "$tmp/mv31.log" || { echo "FAIL: -Tf was not used for bin/blood: $(cat "$tmp/mv31.log")" >&2; exit 1; }
+grep -q "^-Tf -- .*/link ${tmp_re}/r31/bin/blood-dev\$" "$tmp/mv31.log" || { echo "FAIL: -Tf was not used for bin/blood-dev: $(cat "$tmp/mv31.log")" >&2; exit 1; }
+grep -q "^-Tf -- .*/link ${tmp_re}/r31/default\$" "$tmp/mv31.log" || { echo "FAIL: -Tf was not used for default: $(cat "$tmp/mv31.log")" >&2; exit 1; }
 ! grep -q '^-hf ' "$tmp/mv31.log" || { echo "FAIL: unexpected -hf invocation after -Tf succeeded: $(cat "$tmp/mv31.log")" >&2; exit 1; }
 : > "$tmp/mv31.log"
 MV31_LOG="$tmp/mv31.log" PATH="$tmp/bin31:$PATH" HOME="$fake_home" \
@@ -735,8 +736,8 @@ leftover31=$(find "$tmp/r31" -name '.tc-link.*')
 [ -z "$leftover31" ] || { echo "FAIL: GNU mv on Darwin left .tc-link.* behind: $leftover31" >&2; exit 1; }
 probe31_2=$(grep -c '^-Tf -- .*/p/src ' "$tmp/mv31.log" || true)
 [ "$probe31_2" -eq 1 ] || { echo "FAIL: expected exactly 1 -Tf probe on upgrade, got $probe31_2: $(cat "$tmp/mv31.log")" >&2; exit 1; }
-grep -q "^-Tf -- .*/link $tmp/r31/bin/blood\$" "$tmp/mv31.log" || { echo "FAIL: -Tf was not used for upgrade bin/blood: $(cat "$tmp/mv31.log")" >&2; exit 1; }
-grep -q "^-Tf -- .*/link $tmp/r31/default\$" "$tmp/mv31.log" || { echo "FAIL: -Tf was not used for upgrade default: $(cat "$tmp/mv31.log")" >&2; exit 1; }
+grep -q "^-Tf -- .*/link ${tmp_re}/r31/bin/blood\$" "$tmp/mv31.log" || { echo "FAIL: -Tf was not used for upgrade bin/blood: $(cat "$tmp/mv31.log")" >&2; exit 1; }
+grep -q "^-Tf -- .*/link ${tmp_re}/r31/default\$" "$tmp/mv31.log" || { echo "FAIL: -Tf was not used for upgrade default: $(cat "$tmp/mv31.log")" >&2; exit 1; }
 ! grep -q '^-hf ' "$tmp/mv31.log" || { echo "FAIL: unexpected -hf invocation on upgrade: $(cat "$tmp/mv31.log")" >&2; exit 1; }
 
 # 32. mv without -T and with -h acting as --help (exit 0 without moving) falls back cleanly to ln -sfn
@@ -840,7 +841,8 @@ err33d=$(MV33_MODE=symlink MV33_VICTIM="$tmp/r33d-victim" PATH="$tmp/bin33:$PATH
   sh "$INSTALLER" --version 0.0.99 --root "$tmp/r33d" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" 2>&1) || rc33d=$?
 [ "$rc33d" -ne 0 ] || { echo "FAIL: 33d succeeded despite symlink race on target_dir" >&2; exit 1; }
 printf '%s\n' "$err33d" | grep -q "concurrent installation raced while publishing" || { echo "FAIL: 33d wrong diagnostic: $err33d" >&2; exit 1; }
-[ -f "$tmp/r33d-victim/keep" ] || { echo "FAIL: 33d modified symlink target directory" >&2; exit 1; }
+[ -f "$tmp/r33d-victim/keep" ] || { echo "FAIL: 33d removed existing file in symlink target directory" >&2; exit 1; }
+[ -n "$(find "$tmp/r33d-victim" -name '.stage-0.0.99.*')" ] || { echo "FAIL: 33d traversed symlink to remove nested staging dir" >&2; exit 1; }
 [ ! -e "$tmp/r33d/default" ] && [ ! -L "$tmp/r33d/default" ] || { echo "FAIL: 33d updated default symlink on symlink race" >&2; exit 1; }
 [ ! -e "$tmp/r33d/toolchains/.install-0.0.99.lock.d" ] || { echo "FAIL: 33d left lock behind" >&2; exit 1; }
 
@@ -873,7 +875,7 @@ err34=$(MV34_LOG="$tmp/mv34.log" PATH="$tmp/bin34:$PATH" HOME="$fake_home" \
 [ "$rc34" -ne 0 ] || { echo "FAIL: 34 succeeded despite mv failure" >&2; exit 1; }
 printf '%s\n' "$err34" | grep -q "simulated swap failure" || { echo "FAIL: 34 wrong diagnostic: $err34" >&2; exit 1; }
 grep -q '/p/src ' "$tmp/mv34.log" || { echo "FAIL: 34 probe did not run" >&2; exit 1; }
-grep -q " $tmp/r34/bin/blood\$" "$tmp/mv34.log" || { echo "FAIL: 34 swap mv did not run" >&2; exit 1; }
+grep -q " ${tmp_re}/r34/bin/blood\$" "$tmp/mv34.log" || { echo "FAIL: 34 swap mv did not run" >&2; exit 1; }
 leftover34=$(find "$tmp/r34" -name '.tc-link.*')
 [ -z "$leftover34" ] || { echo "FAIL: 34 left swap_tmp .tc-link.* behind after mv failure: $leftover34" >&2; exit 1; }
 
