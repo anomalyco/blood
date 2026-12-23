@@ -1110,6 +1110,161 @@ priv layer PmMockNet: std.sys.Net needs { PmCtrl, std.sys.Clock.TestControl } {
     }
 }
 
+priv layer ExpandedPipe(size: u64): Exchange needs { R2Log } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(.Get, "/", 1)?
+    }
+
+    fn handle(_meta: RequestMeta, mut _req: Request, _body: CompletedBody) -> Outcome {
+        .Pipe { upstream: ClientRequest.get("http://127.0.0.1:8081/") }
+    }
+
+    fn pipe_chunk(_meta: RequestMeta, _flight: FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> PullStep {
+        let _ = R2Log.inc_pull()
+        if chunk.eq("a") || chunk.eq("x") {
+            for i in 0..size {
+                out.push_byte((i % 251).to_u8())
+            }
+        } else {
+            out.push_bytes(chunk)
+        }
+        if done || chunk.eq("x") { .Done } else { .More }
+    }
+
+    fn on_close(_meta: RequestMeta, reason: StreamCloseReason) {
+        R2Log.record_close(reason)
+    }
+}
+
+@derive(Copy)
+priv enum PipeClient { Read, Reset, Disconnect, Stall }
+
+priv fn PipeClient.finish(
+    client: PipeClient,
+    mut r: Reactor,
+    mut t: RsNet,
+    router: Router,
+    session: ExchangeSession,
+) -> StreamCloseReason needs { Exchange, SseHub, WorkerLane, PipeLane, std.sys.Poll } fails { std.sys.IoError } {
+    match client {
+        .Read => {
+            for ms in 11..64 {
+                if t.peers[0].closed { break }
+                assert r.slots[0].conn.tx.len() <= EXCHANGE_PULL_MAX_QUEUE_BYTES
+                if t.peers[0].room > 0 { assert r.pending_work }
+                if r.pending_work {
+                    wt_idle_turn(mut r, mut t, router, session, ms)?
+                } else {
+                    t.peers[0].room = if ms == 11 { 131_072 } else { 1_048_576 }
+                    wt_turn(mut r, mut t, router, session, 100, std.sys.ReadySet.of(.Writable), ms)?
+                }
+            }
+            .Closed
+        },
+        .Reset => {
+            t.peers[0].room = 1_048_576
+            wt_turn(mut r, mut t, router, session, 100, std.sys.ReadySet.of(.Writable), 11)?
+            assert r.pending_work
+            t.peers[0].reset = true
+            wt_idle_turn(mut r, mut t, router, session, 12)?
+            .IoError
+        },
+        .Disconnect => {
+            t.peers[0].gone = true
+            wt_turn(mut r, mut t, router, session, 100, std.sys.ReadySet.of(.Readable), 11)?
+            .PeerClosed
+        },
+        .Stall => {
+            wt_idle_turn(mut r, mut t, router, session, 1_000_000)?
+            .WriteTimeout
+        },
+    }
+}
+
+test "pipe_chunk delivers expanded output byte for byte and propagates mid-chunk failures" {
+    let cap = EXCHANGE_PULL_MAX_QUEUE_BYTES
+    let cases: Vec<(PipeClient, u64, u8, str)> = [
+        (.Read, cap - 1, 1, "a"),
+        (.Read, cap, 1, "a"),
+        (.Read, cap + 1, 1, "a"),
+        (.Read, 1_048_576, 1, "a"),
+        (.Read, cap, 0, "a"),
+        (.Read, cap, 1, "xb"),
+        (.Read, 1_048_576, 1, "ab"),
+        (.Disconnect, cap, 1, "ab"),
+        (.Reset, 1_048_576, 1, "ab"),
+        (.Stall, cap, 1, "ab"),
+    ]
+    for (client, size, minor, source) in move cases {
+        let cfg = PipeConfig {
+            client: ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true).with_read_chunk_bytes(1),
+        }
+        provide {
+            R2LogMem, PmCtrlMem, std.sys.Poll.Test, std.sys.Clock.Test, std.sys.Random.Live,
+            std.sys.TlsRoots.Empty, http.LiteralLookup, SseHub.None, WorkerLane.None,
+        } {
+            provide { PmMockNet, ExpandedPipe(size), http.PipeLane.Live(cfg) } {
+                PmCtrl.push(PmConn { recvs: [.Data("HTTP/1.1 200 OK\r\nContent-Length: ${source.len()}\r\n\r\n$source")] })
+                let router = compile_exchange()?
+                let session = ExchangeSession.new()
+                defer session.close()
+                let t = rs_net(1, 8192)
+                let r = Reactor.open(Config {}, RS_LISTENER, 1)?
+                defer r.close(mut t)
+                defer wt_release_lanes(mut r)
+                wt_submit(mut r, mut t, router, session, "GET / HTTP/1.$minor\r\nHost: x\r\n\r\n")?
+                for ms in 2..10 {
+                    if t.peers[0].room == 0 { break }
+                    if std.sys.test_poll_interest(r.poll, PM_FD_BASE) is .Some(_) {
+                        std.sys.test_poll_ready(mut r.poll, PM_FD_BASE, std.sys.ReadySet.of(.Readable).with(.Writable))?
+                    }
+                    wt_idle_turn(mut r, mut t, router, session, ms)?
+                }
+                assert R2Log.snapshot().closes == 0
+                assert t.peers[0].room == 0
+                assert !t.peers[0].closed
+                wt_idle_turn(mut r, mut t, router, session, 10)?
+                assert !r.pending_work
+                assert R2Log.snapshot().pull_calls == 1
+                let expected = client.finish(mut r, mut t, router, session)?
+                assert R2Log.snapshot().closes == 1
+                assert R2Log.snapshot().last_close == expected
+                if client is .Read {
+                    let suffix = if source == "xb" { "" } else { source[1..] }
+                    assert R2Log.snapshot().pull_calls == 1 + suffix.len()
+                    let wire = t.peers[0].got.view_of()
+                    let head = http.parse_reply_head(wire, false)?
+                    let payload = wire[head.body_start..]
+                    let body = std.bytes.Bytes.new()
+                    if minor == 1 {
+                        assert head.framing is .Chunked
+                        let decoder = ChunkedDecoder.new()
+                        assert decoder.feed(payload, mut body)? == payload.len()
+                        decoder.finish()?
+                    } else {
+                        assert head.framing is .UntilClose
+                        body.push_bytes(payload)
+                    }
+                    assert body.len() == size + suffix.len()
+                    for i in 0..size {
+                        assert body.view_of()[i] == (i % 251).to_u8()
+                    }
+                    assert body.view_of()[size..].eq(suffix)
+                } else {
+                    assert PmCtrl.closed_count() == 1
+                    if client is .Reset {
+                        assert t.peers[0].got.len() > cap
+                    } else {
+                        assert t.peers[0].got.len() == 8192
+                    }
+                }
+                assert t.peers[0].closes == 1
+                assert wt_session_idle(session)
+            }
+        }
+    }
+}
+
 priv fn pm_drain_exchange(
     slot: std.sync.Mutex<Option<PipeInner>>,
     mut poll: std.sys.Poller,
