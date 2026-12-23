@@ -27,8 +27,8 @@ With no `FILE`, or for `-` before `--`, standard input is read (use `-- -` for a
 In regex mode, `\n`, `\r`, `\t`, and `\\` produce a newline, carriage return, tab, and backslash.
 Use `\\n` for a literal backslash followed by `n`. The other escapes are `\b` (backspace),
 `\f` (form feed), `\'`, `\"`, `\xHH` (hex), `\uHHHH` (Unicode), and two octal digits
-(three if the first is 0–3 and a third digit follows). Numeric escapes emit Unicode scalars
-encoded as UTF-8. As in `sd` 1.0, an unknown or incomplete escape leaves all backslashes in
+(three if the first is 0–3 and a third octal digit follows). Numeric escapes emit Unicode scalars
+encoded as UTF-8. As in `sd` 1.0, an invalid escape leaves all backslashes in
 the replacement unchanged.
 
 Dollar expansion runs after escape handling: `$$` emits a literal `$`, `$0`/`${0}` expands the
