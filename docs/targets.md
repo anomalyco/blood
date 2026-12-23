@@ -33,7 +33,7 @@ The compiler reads every target from `TARGET_PROFILES` in
 
 - **WebAssembly aliases:** `wasm32` maps to `wasm32-unknown-unknown`; `wasi` and `wasip1` map to `wasm32-wasip1`.
 - **Linux triples:** Distro vendor tokens from `clang -dumpmachine` (e.g. `x86_64-redhat-linux-gnu`, `x86_64-alpine-linux-musl`), `amd64` and `arm64` are accepted.
-- **Apple triples:** Omitted or newer versions normalize to the floor (15.0 for macOS); lower `macos`/`macosx` and Apple app versions are refused. `darwin<N>` is the XNU kernel version, not a deployment version. Override macOS with `MACOSX_DEPLOYMENT_TARGET` ([defaults](blood-defaults.md#macos-version)). `arm64_32`, `arm64e` and 32-bit Apple targets are unsupported.
+- **Apple triples:** Omitted or newer versions normalize to the floor (macOS 15.0 / `darwin24`); lower `macos`/`macosx`, `darwin<N>` and Apple app versions are refused. Override macOS with `MACOSX_DEPLOYMENT_TARGET` ([defaults](blood-defaults.md#macos-version)). `arm64_32`, `arm64e` and 32-bit Apple targets are unsupported.
 - **Android triples:** `android` defaults to API 28; `android<N>` is accepted for `N >= 28`. Set `ANDROID_NDK_HOME`, `ANDROID_HOME` or `BLOOD_CC` when linking.
 
 ## Notes
@@ -42,5 +42,5 @@ The compiler reads every target from `TARGET_PROFILES` in
 - Linux musl builds isolate `c_sources` via `-nostdlibinc -isystem` (`musl-dev`, native musl, or `BLOOD_MUSL_SYSROOT`); `--emit ir` stays host-free.
 - Apple app targets (iOS, Mac Catalyst, tvOS, visionOS, watchOS) link only `--emit staticlib` (`--emit ir` also works).
 - `dylib` is a hot-reload image paired with a native host built with `--export-rt`.
-- WebAssembly objects and linking (`--emit exe`, `cdylib`; not `ir`) need Clang with `wasm32` and `wasm-ld`; on macOS, Apple CLT lacks `wasm32`, so install Homebrew LLVM/LLD or set `BLOOD_CC` and `BLOOD_WASM_LD`.
+- WebAssembly objects and linking (`--emit exe`, `cdylib`; not `ir`) need Clang with `wasm32` and `wasm-ld`; on macOS, Apple CLT lacks `wasm32`, so install Homebrew LLVM/LLD (`brew install llvm lld`) or set `BLOOD_CC` and `BLOOD_WASM_LD`.
 - See [`guide/ffi.md`](guide/ffi.md) for C library, Apple SDK and WebAssembly details, and [`windows-bootstrap.md`](windows-bootstrap.md) for building on Windows.
