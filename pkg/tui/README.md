@@ -4,11 +4,12 @@ Whole-cell integer retained-frame TUI toolkit (`tui`, `tui.kit`, and low-level `
 
 ## First program
 
-In a project (`blood new app` makes one), run `blood pkg add tui` and paste the lines it prints into the `deps` and `grants` lists in `package.blood` (in a workspace, `grants` go in `workspace.blood`). Add `ffi: Ffi {}` too, because `main` talks to the terminal through C calls. Then run `blood pkg lock`. The manifest now looks like this:
+In a project (`blood new app` makes one), run `blood pkg add tui`. It changes nothing yet, and prints what you need to approve: paste the `Dep { ... }` into a `deps` list and the `Grant { ... }` into a `grants` list in `package.blood` (in a workspace, `grants` go in `workspace.blood`). Add `ffi: Ffi {}` too, because `main` talks to the terminal through C calls. Then run `blood pkg lock`. The manifest now looks like this:
 
 ```blood
 Package {
     name: "app"
+    version: "0.1.0"
     entry: "app.main"
     ffi: Ffi {}
     deps: [Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }]
@@ -45,7 +46,7 @@ fn update(mut s: State, msg: Msg) -> tui.Action {
 }
 
 fn on_key(ev: terminal.Event) -> tui.Action {
-    if ev.types('q') { .Quit } else { .None }
+    if tui.matches_chord(tui.chord('q', 0), ev) { .Quit } else { .None }
 }
 
 pub fn main() -> u8 {
@@ -79,10 +80,10 @@ test "the button adds one" {
 ```
 
 - **Drawing:** `draw` describes the whole screen from the state, and `tui` works out what to send to the terminal.
-- **Input:** the first button starts with the focus, and Tab moves it to the next. Enter, Space or a left click presses a button, and its message goes to `update`. Every event that sent no message goes to `on_key`. Ctrl-C quits if `on_key` returns `.None` for it.
+- **Input:** the first control that can take the focus starts with it, and Tab moves it to the next. Enter, Space or a left click presses a button, and its message goes to `update`. Every event that sent no message goes to `on_key`. Some terminals also report when a key is released, which `tui.matches_chord` ignores. Ctrl-C quits if `on_key` returns `.None` for it.
 - **Size:** `80, 24` is only a starting size. `tui.run` reads the terminal's real size and follows it when the window changes.
-- **Updates from a task:** take `let waker = wake.waker()` before `tui.run`. The task sends a message to `inbox`, then calls `waker.wake()`. Put the `fork` and `tui.run` inside a `scope`, and join the task after `tui.run`. `main` also provides `std.tasks.PoolTasks` and `terminal.TermWakeSys`.
-- **Tests:** `tui.TestApp` draws into memory, so a test needs no terminal.
+- **Updates from a task:** take `let waker = wake.waker()` before `tui.run`. The task sends a message to `inbox`, then calls `waker.wake()`. Put the `fork` and `tui.run` inside a `scope`. After `tui.run`, call `std.sync.Channel.close(inbox)`, then join the task: `send` now returns an error, which tells a task that loops to stop. `main` also provides `std.tasks.PoolTasks` and `terminal.TermWakeSys`.
+- **Tests:** `tui.TestApp` draws into memory, so `blood test` needs no terminal.
 
 ## Key files
 
