@@ -240,7 +240,7 @@ assert.ok(Number.isNaN(decodeHalf(0x7e00)))
 assert.ok(Number.isNaN(decodeHalf(0xffff)))
 
 // 6. Canvas 2D fallback: overlay draw order, horizontal gradient, no glass/glow drop shadows,
-//    shadow isolation from border strokes, and safe clamped f16 Inf/NaN colors.
+//    clear-fill and border shadow isolation, and safe clamped f16 Inf/NaN colors.
 function encodeHalf(v) {
   if (Number.isNaN(v)) return 0x7e00
   if (v === Infinity) return 0x7c00
@@ -519,6 +519,39 @@ function assertRestoredPaint(ctx) {
   assert.equal(ops[4].shadowBlur, 0) // stroke must NOT inherit rect shadow
   assert.equal(ops[4].shadowColor, 'rgba(0,0,0,0)')
   assert.equal(ops[4].shadowOffsetY, 0)
+}
+
+{
+  // A clear fill casts its shadow from an opaque offscreen path without moving the visible stroke.
+  const buf = new ArrayBuffer(STRIDE.quad)
+  writeQuad(buf, 0, {
+    rect: [20, 10, 40, 24],
+    clip: [0, 0, 100, 80],
+    radii: [4, 6, 8, 10],
+    border: [1, 0, 0, 0],
+    fill: [0, 0, 0, 0],
+    secondInk: [0, 1, 0, 1],
+    shadow: [8, 4, 0, 0.5],
+  })
+  const q = makeFakeCtx()
+  drawQuads2d(q.ctx, { quads: new Uint8Array(buf), count: 1, clips: null, clipCount: 0 }, 100, 80, 2)
+  const off = Math.ceil(Math.max(0, 20) + 40 + 8 * 4 + 64) + 4096
+  assert.equal(q.ops.length, 2)
+  assert.equal(q.ops[0].op, 'fill')
+  assert.equal(q.ops[0].x, 20 - off)
+  assert.ok(q.ops[0].x + 40 <= -4096)
+  assert.equal(q.ops[0].fillStyle, '#000')
+  assert.equal(q.ops[0].shadowColor, 'rgba(0,0,0,0.5)')
+  assert.equal(q.ops[0].shadowBlur, 16)
+  assert.equal(q.ops[0].shadowOffsetX, off * 2)
+  assert.equal(q.ops[0].shadowOffsetY, 8)
+  assert.equal(q.ops[1].op, 'stroke')
+  assert.equal(q.ops[1].x, 20)
+  assert.equal(q.ops[1].shadowBlur, 0)
+  assert.deepEqual(q.clips, [
+    { kind: 'rect', rect: [0, 0, 100, 80], radii: null },
+    { kind: 'roundRect', rect: [20, 10, 40, 24], radii: [4, 6, 8, 10] },
+  ])
 }
 
 {
