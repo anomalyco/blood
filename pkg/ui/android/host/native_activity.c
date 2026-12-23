@@ -1530,9 +1530,9 @@ static int blood_android_handle_character_key(
     int32_t scan_code = AKeyEvent_getScanCode(ev);
     uint64_t now_ns = blood_android_event_ns(AKeyEvent_getEventTime(ev));
 
-    // Space is a named key on every host. Other Ctrl/Meta chords are shortcuts, never text;
+    // Space is a named key on every host. Other Ctrl/Meta/Alt chords are shortcuts, never text;
     // their key is the lowercase unshifted character even when Shift is held.
-    bool shortcut = (mods & (UI_MOD_CMD | UI_MOD_CTRL)) != 0u;
+    bool shortcut = (mods & (UI_MOD_CMD | UI_MOD_CTRL | UI_MOD_OPT)) != 0u;
     if (kind == BLOOD_ANDROID_EV_KEY_UP || base == UI_KEY_SPACE || shortcut) {
         (void)blood_android_dispatch_pinned(
             host, kind, mods, base, scan_code, now_ns, NULL, 0, false);
