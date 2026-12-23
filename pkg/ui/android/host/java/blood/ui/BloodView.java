@@ -297,6 +297,7 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
     // Touch.
 
     @Override public boolean onTouchEvent(MotionEvent e) {
+        long time = android.os.Build.VERSION.SDK_INT >= 34 ? e.getEventTimeNanos() : e.getEventTime() * 1_000_000L;
         int action = e.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
             pointer = e.getPointerId(0);
@@ -306,7 +307,7 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
             fling.forceFinished(true);
             velocity = VelocityTracker.obtain();
             velocity.addMovement(e);
-            if (gesture == DOWN) send(DOWN, 0, fixed(downX), fixed(downY), null);
+            if (gesture == DOWN) send(DOWN, 0, fixed(downX), fixed(downY), time, null);
             return true;
         }
         if (pointer < 0) return true;
@@ -316,14 +317,14 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
             float x = e.getX(i), y = e.getY(i);
             if (gesture == DOWN && Math.hypot(x - downX, y - downY) > slop) {
                 getParent().requestDisallowInterceptTouchEvent(true);
-                gesture = (send(DRAG_START, 0, fixed(x), fixed(y), null) & GRABBED) != 0 ? MOVE : SCROLL;
-            } else if (gesture == MOVE) send(MOVE, 0, fixed(x), fixed(y), null);
-            if (gesture == SCROLL && y != lastY) send(SCROLL, 0, 0, fixed(y - lastY), null);
+                gesture = (send(DRAG_START, 0, fixed(x), fixed(y), time, null) & GRABBED) != 0 ? MOVE : SCROLL;
+            } else if (gesture == MOVE) send(MOVE, 0, fixed(x), fixed(y), time, null);
+            if (gesture == SCROLL && y != lastY) send(SCROLL, 0, 0, fixed(y - lastY), time, null);
             lastY = y;
             return true;
         }
         if (action == MotionEvent.ACTION_CANCEL) {
-            send(BLUR, 0, fixed(downX), fixed(downY), null);
+            send(BLUR, 0, fixed(downX), fixed(downY), time, null);
         } else if (action == MotionEvent.ACTION_UP || (action == MotionEvent.ACTION_POINTER_UP && i == e.getActionIndex())) {
             if (gesture == SCROLL) {
                 velocity.computeCurrentVelocity(1000, maxFling);
@@ -333,7 +334,7 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
                     fling.fling(0, 0, 0, v, 0, 0, Integer.MIN_VALUE, Integer.MAX_VALUE);
                     postFrame();
                 }
-            } else if (i >= 0) send(UP, 0, fixed(e.getX(i)), fixed(e.getY(i)), null);
+            } else if (i >= 0) send(UP, 0, fixed(e.getX(i)), fixed(e.getY(i)), time, null);
         } else return true;
         pointer = -1;
         velocity.recycle();

@@ -142,7 +142,7 @@ suggestions and personalized learning. Cursor tint requires API 29.
 
 ## Accessibility and embedding in a View
 
-The stock `NativeActivity` has no native hook for virtual accessibility nodes, so `native_activity.c` drops them. If the app needs TalkBack, use `BloodView`, which also lets the surface sit in any activity, dialog or overlay window. It needs Android 9 (API 28), compile SDK 30 or newer and a Java class in the APK (`android:hasCode` must not be `false`).
+The stock `NativeActivity` has no native hook for virtual accessibility nodes, so `native_activity.c` drops them. If the app needs TalkBack, use `BloodView`, which also lets the surface sit in any activity, dialog or overlay window. It needs Android 9 (API 28), compile SDK 34 or newer and a Java class in the APK (`android:hasCode` must not be `false`).
 
 It adds:
 
