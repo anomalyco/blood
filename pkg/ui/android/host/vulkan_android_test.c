@@ -23,7 +23,7 @@
 
 #include <math.h>
 #include <stdarg.h>
-#include "text_android.h"
+#include <jni.h>
 
 // Minimal host JNI implementation. The fake Paint models Android's non-linear hinted
 // advances without LINEAR_TEXT_FLAG and exact size-proportional advances with it.
@@ -53,6 +53,9 @@ struct JNIInvokeInterface_ {
 };
 
 struct JNINativeInterface_ {
+    jint (*PushLocalFrame)(JNIEnv *, jint);
+    jobject (*PopLocalFrame)(JNIEnv *, jobject);
+    jint (*CallIntMethod)(JNIEnv *, jobject, jmethodID, ...);
     jboolean (*ExceptionCheck)(JNIEnv *);
     void (*ExceptionClear)(JNIEnv *);
     void (*DeleteLocalRef)(JNIEnv *, jobject);
@@ -77,6 +80,7 @@ struct JNINativeInterface_ {
     void (*GetIntArrayRegion)(JNIEnv *, jintArray, jsize, jsize, jint *);
 };
 
+#include "text_android.h"
 #include "text_android.c"
 
 typedef enum FakeKind {
@@ -350,10 +354,24 @@ static jobject fake_CallStaticObjectMethod(JNIEnv *env, jclass cls, jmethodID mi
     return o;
 }
 
+static jobject applied;
+static int attempts;
+
+static jint reject_frame(JNIEnv *env, jint capacity) {
+    (void)env; (void)capacity;
+    attempts++;
+    return -1;
+}
+
 static jobject fake_CallObjectMethod(JNIEnv *env, jobject obj, jmethodID mid, ...) {
     (void)env;
     (void)obj;
-    (void)mid;
+    if ((uintptr_t)mid == FM_PAINT_SET_TYPEFACE) {
+        va_list ap;
+        va_start(ap, mid);
+        applied = va_arg(ap, jobject);
+        va_end(ap);
+    }
     return &g_default_typeface;
 }
 
@@ -519,6 +537,7 @@ static const struct JNINativeInterface_ g_fake_env_table = {
     .DeleteLocalRef = fake_delete,
     .DeleteGlobalRef = fake_delete,
     .NewGlobalRef = fake_NewGlobalRef,
+    .PushLocalFrame = reject_frame,
     .FindClass = fake_FindClass,
     .NewString = fake_NewString,
     .GetMethodID = fake_GetMethodID,
@@ -598,7 +617,34 @@ static int run_android_text_tests(void) {
     g_bounds_left = 0;
     g_bounds_right_overhang = 0;
 
+    // One failed resolve per asset. An unused slot must not enter JNI.
+    BloodAndroidFonts fonts = {0};
+    blood_android_text_set_fonts(text, &fonts);
+    CHECK(blood_android_font_asset(&fonts, &g_default_typeface, 16, sample, sizeof sample - 1, 1024 + 530));
+    CHECK(!blood_android_font_asset(&fonts, &g_default_typeface, 16, sample, sizeof sample - 1, 0));
+    CHECK(!blood_android_font_asset(&fonts, &g_default_typeface, 256, sample, sizeof sample - 1, 0));
+    CHECK(fonts.slots[16]->weight == 530 && fonts.slots[16]->italic);
+    CHECK(!blood_android_typeface(&g_fake_env, &fonts, 17) && attempts == 0);
+    float metrics[4];
+    CHECK(blood_android_text_font_metrics(text, 14, 16, metrics));
+    CHECK(applied == text->typefaces[0] && attempts == 1);
+    CHECK(!blood_android_typeface(&g_fake_env, &fonts, 16) && attempts == 1);
+
+    // Simulate a loaded asset. All three operations must select the same object.
+    jobject loaded = fake_new(FK_TYPEFACE);
+    fonts.slots[16]->typeface = loaded;
+    CHECK(blood_android_typeface(&g_fake_env, &fonts, 16) == loaded);
+    CHECK(blood_android_text_measure(text, sample, sizeof sample - 1, 14, 16, NULL, 0) > 0);
+    CHECK(applied == loaded);
+    applied = NULL;
+    CHECK(blood_android_text_font_metrics(text, 14, 16, metrics));
+    CHECK(applied == loaded);
+    applied = NULL;
+    CHECK(blood_android_text_rasterize(text, sample, sizeof sample - 1, 14, 16, NULL, 0, 1, &overhang));
+    CHECK(applied == loaded);
+    blood_android_text_free_bitmap(&overhang);
     blood_android_text_destroy(text);
+    blood_android_fonts_close(&fonts, &g_fake_env);
     CHECK(g_live_objects == 0);
     printf("vulkan_android_test[android-text]: ok\n");
     return 0;
@@ -786,6 +832,10 @@ static bool f4_eq(const float a[4], const float b[4]) {
         if (a[i] != b[i]) return false;
     }
     return true;
+}
+
+void blood_android_text_set_fonts(BloodAndroidText *t, struct BloodAndroidFonts *fonts) {
+    (void)t; (void)fonts;
 }
 
 BloodAndroidText *blood_android_text_create(JavaVM *vm) {
@@ -1964,6 +2014,10 @@ bool blood_vk_text_rebuild_pipeline(
     g_text_rebuild_calls++;
     if (out_device_lost != NULL) *out_device_lost = false;
     return false;
+}
+
+void blood_vk_text_set_fonts(BloodVkText *vt, struct BloodAndroidFonts *fonts) {
+    (void)vt; (void)fonts;
 }
 
 void blood_vk_text_set_scale(BloodVkText *vt, float scale) {

@@ -28,6 +28,22 @@ Back arrives as Escape, so the `v.key(.Escape, ui.Mods {}, .CloseDialog)` that c
 
 Android stops sending Back as a key when predictive back is on, which is the default for apps that target API 36. Set `android:enableOnBackInvokedCallback="false"` in the manifest to keep receiving it.
 
+## App fonts
+
+Package fonts as uncompressed APK assets (for example, `aapt2 link -0 ttf`).
+In the first event for each host, before measuring or drawing, call
+`ui.android.font(handle, ui.FACE_REGULAR, "fonts/body.ttf", 440, false)`
+with `ui.WindowHost`. Use 0 for a static font or 1–1000 for a variable
+font's weight. Pass true for an italic variant. Bind a different slot for
+each style; additional slots start at `ui.FACE_USER`.
+
+A successful call reserves the slot for this host's lifetime. The first use
+opens the asset through Android's Typeface.Builder. Android supplies missing
+glyphs and the original system face stays in use if loading fails. A native
+field on the UI thread can call `blood_android_typeface(env, &host->fonts, face)`
+from `text_android.h` and pass the borrowed reference to setTypeface. Use its
+normal system style for NULL. The host owns the reference across surface changes.
+
 ## Native host (C23)
 
 An Android `NativeActivity` APK loads one shared library. Compile the C host into the same `cdylib` as the Blood app. `ui.android` calls the `ui.WindowHost` functions implemented by `native_activity.c`, so linking the host separately fails with undefined `blood_ui_*` symbols.

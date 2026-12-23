@@ -1659,6 +1659,10 @@ static bool blood_vk_font_metrics(BloodAndroidRenderer *r, float size_pt, uint32
 
 static uint64_t blood_vk_dropped_frames(BloodAndroidRenderer *r) { return r != NULL ? r->dropped_frames : 0uLL; }
 
+static void blood_vk_set_fonts(BloodAndroidRenderer *r, struct BloodAndroidFonts *fonts) {
+    blood_vk_text_set_fonts(r->text_pass, fonts);
+}
+
 static void blood_vk_set_images(BloodAndroidRenderer *r, const AndroidImages *images) {
     r->images = images;
 }
@@ -1672,6 +1676,7 @@ static const BloodAndroidRendererOps k_blood_android_vulkan_ops = {
     .font_metrics = blood_vk_font_metrics,
     .dropped_frames = blood_vk_dropped_frames,
     .on_activity_create = blood_vk_on_activity_create,
+    .set_fonts = blood_vk_set_fonts,
     .set_images = blood_vk_set_images,
 };
 
