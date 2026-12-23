@@ -1,0 +1,1556 @@
+/// Tests for `std.sync.SingleFlight`: uncontended zero-clone `run`, contended `run` across
+/// ZST/over-aligned/heap `Vec<u8>`/heap `str`/multi-field struct/heap `E`, non-`Clone`
+/// `run_shared`, 32-way deterministic coalescing, concurrent distinct keys, error propagation and
+/// retry, waiter cancellation isolation, all-waiters-cancel fast path, pre-cancelled caller,
+/// `forget` generation isolation, forced `next_gen` wrap ABA collisions (same-key & cross-key),
+/// direct abandonment (normal & post-forget), release while active, slot reuse & arena invariant
+/// checks, `needs` inside `work` (sequential & concurrent), callback early return, and
+/// cross-namespace `@inline` usage.
+namespace std.sync;
+
+priv fn sf_assert_ps<T: ?Discard + std.Portable + std.Shareable>(_x: T) {}
+
+@derive(std.Eq, std.Show, Copy)
+priv struct SfErr {
+    priv code: u64,
+}
+
+/// Non-`Copy` heap-backed error for verifying error clone, restoration, and destruction.
+@derive(std.Eq, std.Show)
+priv struct SfHeapErr {
+    priv code: u64,
+    priv msg: str,
+}
+
+/// Intentionally non-`Clone` (embeds `WaitFlag`, which is `Discard + Portable + Shareable`
+/// but neither `Copy` nor `Clone`) to prove `run_shared` stays zero-copy.
+priv struct SfNoClone {
+    priv tag: u64,
+    priv payload: Vec<u8>,
+    priv marker: WaitFlag,
+}
+
+/// Zero-sized payload for testing `flight_clone_shared` address math.
+@derive(std.Eq, std.Show, Copy)
+priv struct SfUnit {}
+
+/// Multi-field struct with heap-backed owned fields for testing contended clone.
+@derive(std.Eq, std.Show)
+priv struct SfMulti {
+    priv name: str,
+    priv data: Vec<u8>,
+}
+
+priv service SfTagService {
+    fn read_tag(key: str) -> u64;
+}
+
+priv layer SfTagService.Default: SfTagService {
+    fn read_tag(key: str) -> u64 {
+        key.len() * 10u64 + 7u64
+    }
+}
+
+priv fn sf_nap(ns: u64) {
+    let gate = WaitFlag.new()
+    let _ = gate.wait_timeout(ns)
+    WaitFlag.close(move gate)
+}
+
+priv fn sf_wait_flag(f: WaitFlag) {
+    let ok: bool = f.wait_timeout(5_000_000_000u64)
+    assert ok
+}
+
+priv fn sf_wait_atomic_ge(a: Atomic<u64>, want: u64) {
+    for _ in 0u64..5000u64 {
+        if a.load(Ordering.Acquire) >= want { return }
+        sf_nap(1_000_000u64)
+    }
+    assert false
+}
+
+priv fn sf_inner_slots_len<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    inn: FlightInner<K, V, E>,
+) -> u64 {
+    flight_with_mutex<FlightState<K, V, E>, u64>(inn.state) { mut st =>
+        st.slots.len()
+    }
+}
+
+priv fn sf_slots_len<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    sf: SingleFlight<K, V, E>,
+) -> u64 {
+    Shared.with<FlightInner<K, V, E>, u64>(sf.inner) { inn =>
+        sf_inner_slots_len<K, V, E>(inn)
+    }
+}
+
+priv fn sf_inner_set_next_gen<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    inn: FlightInner<K, V, E>,
+    val: u64,
+) {
+    flight_with_mutex<FlightState<K, V, E>, ()>(inn.state) { mut st =>
+        st.next_gen = val
+    }
+}
+
+priv fn sf_set_next_gen<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    sf: SingleFlight<K, V, E>,
+    val: u64,
+) {
+    Shared.with<FlightInner<K, V, E>, ()>(sf.inner) { inn =>
+        sf_inner_set_next_gen<K, V, E>(inn, val)
+    }
+}
+
+/// Reads `Shared.strong_count` of the active `CallState` for `key` without incrementing it.
+priv fn sf_inner_call_refs<K: std.Eq + std.Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    inn: FlightInner<K, V, E>,
+    key: K,
+) -> u64 {
+    flight_with_mutex<FlightState<K, V, E>, u64>(inn.state) { mut st =>
+        match st.index.lookup(key) {
+            .Some(slot_idx) => {
+                let idx: u64 = slot_idx.to_u64()
+                match flight_swap_slot<V, E>(mut st.slots[idx], .None) {
+                    .Some(slot) => {
+                        let cnt: u64 = Shared.strong_count<CallState<V, E>>(slot.call)
+                        let empty = flight_swap_slot<V, E>(mut st.slots[idx], .Some(move slot))
+                        flight_drop_slot<V, E>(move empty)
+                        cnt
+                    },
+                    .None => 0u64,
+                }
+            },
+            .None => 0u64,
+        }
+    }
+}
+
+priv fn sf_call_refs<K: std.Eq + std.Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    sf: SingleFlight<K, V, E>,
+    key: K,
+) -> u64 {
+    Shared.with<FlightInner<K, V, E>, u64>(sf.inner) { inn =>
+        sf_inner_call_refs<K, V, E>(inn, key)
+    }
+}
+
+/// Waits deterministically until the active `CallState` for `key` reaches `want` strong references
+/// (1 table + 1 leader + W waiters = W + 2).
+priv fn sf_wait_call_refs<K: std.Eq + std.Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    sf: SingleFlight<K, V, E>,
+    key: K,
+    want: u64,
+) {
+    for _ in 0u64..5000u64 {
+        if sf_call_refs<K, V, E>(sf, key) == want { return }
+        sf_nap(1_000_000u64)
+    }
+    assert false
+}
+
+/// Checks whether `WAIT_FLAG_HAS_WAKE` is set on the active `CallState` for `key`.
+priv fn sf_call_has_wake<V: std.Portable + std.Shareable, E: std.Portable>(call: Shared<CallState<V, E>>) -> bool {
+    Shared.with<CallState<V, E>, bool>(call) { st =>
+        (st.done.state.load(Ordering.Acquire) & WAIT_FLAG_HAS_WAKE) != 0u32
+    }
+}
+
+priv fn sf_inner_get_call<K: std.Eq + std.Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    inn: FlightInner<K, V, E>,
+    key: K,
+) -> Option<Shared<CallState<V, E>>> {
+    flight_with_mutex<FlightState<K, V, E>, Option<Shared<CallState<V, E>>>>(inn.state) { mut st =>
+        match st.index.lookup(key) {
+            .Some(slot_idx) => {
+                let idx: u64 = slot_idx.to_u64()
+                match flight_swap_slot<V, E>(mut st.slots[idx], .None) {
+                    .Some(slot) => {
+                        let dup = Shared.share<CallState<V, E>>(slot.call)
+                        let empty = flight_swap_slot<V, E>(mut st.slots[idx], .Some(move slot))
+                        flight_drop_slot<V, E>(move empty)
+                        .Some(move dup)
+                    },
+                    .None => .None,
+                }
+            },
+            .None => .None,
+        }
+    }
+}
+
+priv fn sf_wait_has_wake<K: std.Eq + std.Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    sf: SingleFlight<K, V, E>,
+    key: K,
+) {
+    let call_opt = Shared.with<FlightInner<K, V, E>, Option<Shared<CallState<V, E>>>>(sf.inner) { inn =>
+        sf_inner_get_call<K, V, E>(inn, key)
+    }
+    match move call_opt {
+        .Some(call) => {
+            let found: bool = false
+            for _ in 0u64..5000u64 {
+                if sf_call_has_wake<V, E>(call) {
+                    found = true
+                    break
+                }
+                sf_nap(1_000_000u64)
+            }
+            flight_release_call<V, E>(move call)
+            assert found
+        },
+        .None => assert false,
+    }
+}
+
+/// Validates full arena/index/free-list bijection invariants under the table mutex.
+priv fn sf_inner_check_invariants<K: std.Eq + std.Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    inn: FlightInner<K, V, E>,
+) -> bool {
+    flight_with_mutex<FlightState<K, V, E>, bool>(inn.state) { mut st =>
+        let ok: bool = true
+        let n: u64 = st.slots.len()
+        let occupied_flags: Vec<bool> = Vec.filled<bool>(n, false)
+        let occupied: u64 = 0u64
+        for i in 0u64..n {
+            let is_occ: bool = match flight_swap_slot<V, E>(mut st.slots[i], .None) {
+                .Some(slot) => {
+                    let empty = flight_swap_slot<V, E>(mut st.slots[i], .Some(move slot))
+                    flight_drop_slot<V, E>(move empty)
+                    true
+                },
+                .None => false,
+            }
+            if is_occ {
+                occupied_flags[i] = true
+                occupied += 1u64
+            }
+        }
+        if occupied != st.index.len() || occupied + st.free_slots.len() != n { ok = false }
+
+        let seen_free: Vec<bool> = Vec.filled<bool>(n, false)
+        for fi in st.free_slots.view_of() {
+            let idx: u64 = fi.to_u64()
+            if idx >= n || occupied_flags[idx] || seen_free[idx] {
+                ok = false
+            } else {
+                seen_free[idx] = true
+            }
+        }
+
+        let seen_idx: Vec<bool> = Vec.filled<bool>(n, false)
+        let keys: [K] = st.index.keys_view()
+        let vals: [u32] = st.index.values_view()
+        if keys.len != vals.len { ok = false }
+        if ok {
+            for i in 0u64..vals.len {
+                let idx: u64 = vals[i].to_u64()
+                if idx >= n || !occupied_flags[idx] || seen_free[idx] || seen_idx[idx] {
+                    ok = false
+                } else {
+                    seen_idx[idx] = true
+                    let back: Option<u32> = st.index.lookup(keys[i])
+                    if !(match back { .Some(v) => v == vals[i], .None => false }) { ok = false }
+                }
+            }
+        }
+        ok
+    }
+}
+
+priv fn sf_check_invariants<K: std.Eq + std.Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    sf: SingleFlight<K, V, E>,
+) {
+    let ok: bool = Shared.with<FlightInner<K, V, E>, bool>(sf.inner) { inn =>
+        sf_inner_check_invariants<K, V, E>(inn)
+    }
+    assert ok
+}
+
+priv fn sf_run_with_service(sf: SingleFlight<str, u64, SfErr>, move key: str) -> Result<u64, SfErr> needs { SfTagService } fails { std.tasks.Cancelled } {
+    sf.run(move key) {
+        .Ok(SfTagService.read_tag("abc"))
+    }?
+}
+
+priv fn sf_run_shared_with_service(sf: SingleFlight<str, u64, SfErr>, move key: str) -> Result<Shared<u64>, SfErr> needs { SfTagService } fails { std.tasks.Cancelled } {
+    sf.run_shared(move key) {
+        .Ok(SfTagService.read_tag("hello"))
+    }?
+}
+
+priv fn sf_run_with_clock(sf: SingleFlight<str, u64, SfErr>) -> Result<u64, SfErr> needs { std.sys.Clock } fails { std.tasks.Cancelled } {
+    sf.run("clk") {
+        let t: u64 = std.sys.Clock.now()
+        .Ok(t + 1u64)
+    }?
+}
+
+priv fn sf_coalesce_worker(
+    sf: SingleFlight<str, u64, SfErr>,
+    ready: Atomic<u64>,
+    go: WaitFlag,
+    runs: Atomic<u64>,
+    started: WaitFlag,
+    release_leader: WaitFlag,
+) -> u64 {
+    let _ = ready.fetch_add(1u64, Ordering.AcqRel)
+    sf_wait_flag(go)
+    let res: Result<u64, u64> = try {
+        match (sf.run("hot") {
+            let n = runs.fetch_add(1u64, Ordering.AcqRel)
+            started.notify_all()
+            sf_wait_flag(release_leader)
+            .Ok(1000u64 + n)
+        })? {
+            .Ok(v) => .Ok(v),
+            .Err(SfErr { code }) => .Err(code),
+        }
+    } catch {
+        std.tasks.Cancelled {} => .Err(9999u64),
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            0u64
+        },
+    }
+}
+
+priv fn sf_barrier_key_worker(
+    sf: SingleFlight<str, u64, SfErr>,
+    move key: str,
+    my_started: WaitFlag,
+    other_started: WaitFlag,
+    value: u64,
+) -> u64 {
+    try {
+        match (sf.run(move key) {
+            my_started.notify_all()
+            sf_wait_flag(other_started)
+            .Ok(value)
+        })? {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+    } catch {
+        std.tasks.Cancelled {} => 0u64,
+    }
+}
+
+priv fn sf_err_worker(
+    sf: SingleFlight<str, u64, SfHeapErr>,
+    started: WaitFlag,
+    release_leader: WaitFlag,
+    runs: Atomic<u64>,
+    code: u64,
+    move msg: str,
+) -> Result<u64, SfHeapErr> {
+    try {
+        sf.run("bad") {
+            let _ = runs.fetch_add(1u64, Ordering.AcqRel)
+            started.notify_all()
+            sf_wait_flag(release_leader)
+            .Err(SfHeapErr { code, msg: msg.clone() })
+        }?
+    } catch {
+        std.tasks.Cancelled {} => .Err(SfHeapErr { code: 9999u64, msg: "cancelled" }),
+    }
+}
+
+priv fn sf_waiter_run(
+    sf: SingleFlight<str, u64, SfErr>,
+    move key: str,
+    fallback_val: u64,
+) -> Result<u64, u64> {
+    try {
+        match (sf.run(move key) {
+            .Ok(fallback_val)
+        })? {
+            .Ok(v) => .Ok(v),
+            .Err(SfErr { code }) => .Err(code),
+        }
+    } catch {
+        std.tasks.Cancelled {} => .Err(std.u64.MAX),
+    }
+}
+
+priv fn sf_leader_run(
+    sf: SingleFlight<str, u64, SfErr>,
+    move key: str,
+    runs: Atomic<u64>,
+    started: WaitFlag,
+    release_leader: WaitFlag,
+    val: u64,
+) -> u64 {
+    try {
+        match (sf.run(move key) {
+            let _ = runs.fetch_add(1u64, Ordering.AcqRel)
+            started.notify_all()
+            sf_wait_flag(release_leader)
+            .Ok(val)
+        })? {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+    } catch {
+        std.tasks.Cancelled {} => 0u64,
+    }
+}
+
+priv fn sf_early_return_leader(
+    sf: SingleFlight<str, u64, SfErr>,
+    started: WaitFlag,
+    release_leader: WaitFlag,
+) -> u64 {
+    try {
+        match (sf.run("early") {
+            started.notify_all()
+            sf_wait_flag(release_leader)
+            if true { return .Ok(777u64) }
+            .Ok(0u64)
+        })? {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+    } catch {
+        std.tasks.Cancelled {} => 0u64,
+    }
+}
+
+priv fn sf_precancelled_call(sf: SingleFlight<str, u64, SfErr>, runs: Atomic<u64>) -> bool {
+    try {
+        let _ = sf.run("never") {
+            let _ = runs.fetch_add(1u64, Ordering.AcqRel)
+            .Ok(1u64)
+        }?
+        false
+    } catch {
+        std.tasks.Cancelled {} => true,
+    }
+}
+
+priv fn sf_shared_vec_holder(
+    sf: SingleFlight<str, Vec<u8>, SfErr>,
+    started: WaitFlag,
+    release_leader: WaitFlag,
+    got_shared: WaitFlag,
+    release_shared: WaitFlag,
+) -> (bool, std.rt.BorrowBacking<u8>) {
+    let sh_opt: Option<Shared<Vec<u8>>> = try {
+        match (sf.run_shared("buf") {
+            started.notify_all()
+            sf_wait_flag(release_leader)
+            .Ok([10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8])
+        })? {
+            .Ok(s) => .Some(move s),
+            .Err(_) => .None,
+        }
+    } catch {
+        std.tasks.Cancelled {} => .None,
+    }
+    match move sh_opt {
+        .Some(sh) => {
+            got_shared.notify_all()
+            sf_wait_flag(release_shared)
+            let (ok, backing) = Shared.with<Vec<u8>, (bool, std.rt.BorrowBacking<u8>)>(sh) { v =>
+                (v.len() == 8u64 && v[0] == 10u8 && v[7] == 80u8, std.rt.vec_backing<u8>(v))
+            }
+            Shared.release<Vec<u8>>(move sh)
+            (ok, backing)
+        },
+        .None => (false, std.rt.empty_backing<u8>()),
+    }
+}
+
+priv fn sf_vec_run_waiter(sf: SingleFlight<str, Vec<u8>, SfErr>) -> Vec<u8> {
+    try {
+        match (sf.run("buf") { .Ok([]) })? {
+            .Ok(v) => move v,
+            .Err(_) => [],
+        }
+    } catch {
+        std.tasks.Cancelled {} => [],
+    }
+}
+
+priv fn sf_shared_generic_holder<V: std.Clone + std.Portable + std.Shareable>(
+    sf: SingleFlight<str, V, SfErr>,
+    move key: str,
+    move value: V,
+    started: WaitFlag,
+    release_leader: WaitFlag,
+    got_shared: WaitFlag,
+    release_shared: WaitFlag,
+) -> Option<V> {
+    let sh_opt: Option<Shared<V>> = try {
+        match (sf.run_shared(move key) {
+            started.notify_all()
+            sf_wait_flag(release_leader)
+            .Ok(value.clone())
+        })? {
+            .Ok(s) => .Some(move s),
+            .Err(_) => .None,
+        }
+    } catch {
+        std.tasks.Cancelled {} => .None,
+    }
+    match move sh_opt {
+        .Some(sh) => {
+            got_shared.notify_all()
+            sf_wait_flag(release_shared)
+            let out: V = flight_clone_shared<V>(sh)
+            Shared.release<V>(move sh)
+            .Some(move out)
+        },
+        .None => .None,
+    }
+}
+
+priv fn sf_generic_run_waiter<V: std.Clone + std.Portable + std.Shareable>(
+    sf: SingleFlight<str, V, SfErr>,
+    move key: str,
+    move fallback: V,
+) -> Option<V> {
+    try {
+        match (sf.run(move key) { .Ok(fallback.clone()) })? {
+            .Ok(v) => .Some(move v),
+            .Err(_) => .None,
+        }
+    } catch {
+        std.tasks.Cancelled {} => .None,
+    }
+}
+
+priv fn sf_noclone_worker(
+    sf: SingleFlight<str, SfNoClone, SfErr>,
+    started: WaitFlag,
+    release_leader: WaitFlag,
+    both_held: WaitFlag,
+    is_leader: bool,
+    runs: Atomic<u64>,
+) -> (u64, u64) {
+    let sh_opt: Option<Shared<SfNoClone>> = try {
+        match (sf.run_shared("nc-shared") {
+            let _ = runs.fetch_add(1u64, Ordering.AcqRel)
+            started.notify_all()
+            sf_wait_flag(release_leader)
+            .Ok(SfNoClone { tag: 99u64, payload: [1u8, 2u8, 3u8], marker: WaitFlag.new() })
+        })? {
+            .Ok(s) => .Some(move s),
+            .Err(_) => .None,
+        }
+    } catch {
+        std.tasks.Cancelled {} => .None,
+    }
+    match move sh_opt {
+        .Some(sh) => {
+            if is_leader { sf_wait_flag(both_held) } else { both_held.notify_all() }
+            let sc: u64 = Shared.strong_count<SfNoClone>(sh)
+            let tag: u64 = Shared.with<SfNoClone, u64>(sh) { x => x.tag + x.payload.len() }
+            match Shared.try_unwrap<SfNoClone>(move sh) {
+                .Ok(owned) => {
+                    let SfNoClone { tag: _, payload: _, marker } = move owned
+                    WaitFlag.close(move marker)
+                },
+                .Err(rem) => Shared.release<SfNoClone>(move rem),
+            }
+            (tag, sc)
+        },
+        .None => (0u64, 0u64),
+    }
+}
+
+priv fn sf_service_worker(
+    sf: SingleFlight<str, u64, SfErr>,
+    runs: Atomic<u64>,
+    started: WaitFlag,
+    release_leader: WaitFlag,
+) -> u64 needs { SfTagService } {
+    try {
+        match (sf.run("svc-shared") {
+            let _ = runs.fetch_add(1u64, Ordering.AcqRel)
+            started.notify_all()
+            sf_wait_flag(release_leader)
+            .Ok(SfTagService.read_tag("abcd"))
+        })? {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+    } catch {
+        std.tasks.Cancelled {} => 0u64,
+    }
+}
+
+priv fn sf_release_shared_handle_worker(
+    move sf: SingleFlight<str, u64, SfErr>,
+    started: WaitFlag,
+    release_leader: WaitFlag,
+) -> u64 {
+    defer SingleFlight.release<str, u64, SfErr>(move sf)
+    try {
+        match (sf.run("alive") {
+            started.notify_all()
+            sf_wait_flag(release_leader)
+            .Ok(333u64)
+        })? {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+    } catch {
+        std.tasks.Cancelled {} => 0u64,
+    }
+}
+
+priv fn sf_assert_contended_clone<V: std.Eq + std.Clone + std.Portable + std.Shareable>(
+    move key: str,
+    move value: V,
+    move fallback: V,
+    expected: V,
+) {
+    let sf = SingleFlight.new<str, V, SfErr>()
+    let started = WaitFlag.new()
+    let release_leader = WaitFlag.new()
+    let got_shared = WaitFlag.new()
+    let release_shared = WaitFlag.new()
+    let holder_out: Option<V> = .None
+    let waiter_out: Option<V> = .None
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let h = fork { sf_shared_generic_holder<V>(sf, key.clone(), value.clone(), started, release_leader, got_shared, release_shared) }
+            sf_wait_flag(started)
+            let w = fork { sf_generic_run_waiter<V>(sf, key.clone(), fallback.clone()) }
+            sf_wait_call_refs<str, V, SfErr>(sf, key, 3u64)
+            release_leader.notify_all()
+            sf_wait_flag(got_shared)
+            waiter_out = std.tasks.Task.join_ok(move w)
+            // Release original Shared<V> BEFORE inspecting waiter_out to prove independent lifetime.
+            release_shared.notify_all()
+            holder_out = std.tasks.Task.join_ok(move h)
+        }
+    }
+
+    let inv_ok: bool = Shared.with<FlightInner<str, V, SfErr>, bool>(sf.inner) { inn =>
+        sf_inner_check_invariants<str, V, SfErr>(inn)
+    }
+    let rem: u64 = sf.in_flight()
+    WaitFlag.close(move started)
+    WaitFlag.close(move release_leader)
+    WaitFlag.close(move got_shared)
+    WaitFlag.close(move release_shared)
+    SingleFlight.release<str, V, SfErr>(move sf)
+    assert inv_ok && rem == 0u64
+    assert match holder_out { .Some(v) => v == expected, .None => false }
+    assert match waiter_out { .Some(v) => v == expected, .None => false }
+}
+
+test "SingleFlight: uncontended run is zero-clone, contended run clones distinct buffer, Portable + Shareable" {
+    let sf = SingleFlight.new<str, Vec<u8>, SfErr>()
+    sf_assert_ps<SingleFlight<str, Vec<u8>, SfErr>>(sf)
+    assert sf.in_flight() == 0u64
+
+    let sf2 = sf.share()
+    let backing_before = std.rt.empty_backing<u8>()
+    let got: Vec<u8> = try {
+        match (sf2.run("a") {
+            let v: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+            backing_before = std.rt.vec_backing<u8>(v)
+            .Ok(move v)
+        })? {
+            .Ok(v) => move v,
+            .Err(_) => [],
+        }
+    } catch {
+        std.tasks.Cancelled {} => [],
+    }
+    assert got.len() == 4u64 && got[3] == 4u8
+    if backing_before.len() > 0u64 {
+        assert backing_before.same(std.rt.vec_backing<u8>(got))
+    }
+    sf_check_invariants<str, Vec<u8>, SfErr>(sf)
+    SingleFlight.release<str, Vec<u8>, SfErr>(move sf2)
+
+    // Contended run: leader keeps Shared<Vec<u8>> alive so waiter's run clones into a distinct buffer.
+    let started = WaitFlag.new()
+    let release_leader = WaitFlag.new()
+    let got_shared = WaitFlag.new()
+    let release_shared = WaitFlag.new()
+    let holder_ok: bool = false
+    let holder_backing = std.rt.empty_backing<u8>()
+    let cloned: Vec<u8> = []
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let h = fork { sf_shared_vec_holder(sf, started, release_leader, got_shared, release_shared) }
+            sf_wait_flag(started)
+            let w = fork { sf_vec_run_waiter(sf) }
+            sf_wait_call_refs<str, Vec<u8>, SfErr>(sf, "buf", 3u64)
+            release_leader.notify_all()
+            sf_wait_flag(got_shared)
+            cloned = std.tasks.Task.join_ok(move w)
+            release_shared.notify_all()
+            let (ok, b) = std.tasks.Task.join_ok(move h)
+            holder_ok = ok
+            holder_backing = b
+        }
+    }
+    assert holder_ok
+    assert cloned.len() == 8u64 && cloned[0] == 10u8 && cloned[7] == 80u8
+    if holder_backing.len() > 0u64 {
+        assert !holder_backing.same(std.rt.vec_backing<u8>(cloned))
+    }
+    sf_check_invariants<str, Vec<u8>, SfErr>(sf)
+    WaitFlag.close(move started)
+    WaitFlag.close(move release_leader)
+    WaitFlag.close(move got_shared)
+    WaitFlag.close(move release_shared)
+    SingleFlight.release<str, Vec<u8>, SfErr>(move sf)
+}
+
+test "SingleFlight: contended run clones ZST" {
+    sf_assert_contended_clone<SfUnit>("zst", SfUnit {}, SfUnit {}, SfUnit {})
+}
+
+priv fn sf_aligned_holder(
+    sf: SingleFlight<str, CachePadded<u64>, SfErr>,
+    started: WaitFlag,
+    release_leader: WaitFlag,
+    got_shared: WaitFlag,
+    release_shared: WaitFlag,
+) -> u64 {
+    let sh_opt: Option<Shared<CachePadded<u64>>> = try {
+        match (sf.run_shared("aligned") {
+            started.notify_all()
+            sf_wait_flag(release_leader)
+            .Ok(CachePadded.new<u64>(0xDEAD_BEEFu64))
+        })? {
+            .Ok(s) => .Some(move s),
+            .Err(_) => .None,
+        }
+    } catch {
+        std.tasks.Cancelled {} => .None,
+    }
+    match move sh_opt {
+        .Some(sh) => {
+            got_shared.notify_all()
+            sf_wait_flag(release_shared)
+            let addr: u64 = std.rt.shared_raw_ptr<CachePadded<u64>>(sh) + std.rt.shared_off_for(std.mem.align_of<CachePadded<u64>>())
+            let aligned_ok: bool = std.perf.steps() != 0u64 || (addr % CACHE_LINE_BYTES == 0u64)
+            let val: u64 = CachePadded.into_inner<u64>(flight_clone_shared<CachePadded<u64>>(sh))
+            Shared.release<CachePadded<u64>>(move sh)
+            if aligned_ok { val } else { 0u64 }
+        },
+        .None => 0u64,
+    }
+}
+
+priv fn sf_aligned_waiter(sf: SingleFlight<str, CachePadded<u64>, SfErr>) -> u64 {
+    try {
+        match (sf.run("aligned") { .Ok(CachePadded.new<u64>(0u64)) })? {
+            .Ok(p) => CachePadded.into_inner<u64>(move p),
+            .Err(_) => 0u64,
+        }
+    } catch {
+        std.tasks.Cancelled {} => 0u64,
+    }
+}
+
+test "SingleFlight: contended run clones over-aligned CachePadded" {
+    // Return u64 from fork (Task boxes align to TASK_BOX_PAYLOAD = 16) while SingleFlight/Shared
+    // hold and clone the full 128-byte-aligned CachePadded<u64>.
+    let sf_ap = SingleFlight.new<str, CachePadded<u64>, SfErr>()
+    let started = WaitFlag.new()
+    let release_leader = WaitFlag.new()
+    let got_shared = WaitFlag.new()
+    let release_shared = WaitFlag.new()
+    let h_val: u64 = 0u64
+    let w_val: u64 = 0u64
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let h = fork { sf_aligned_holder(sf_ap, started, release_leader, got_shared, release_shared) }
+            sf_wait_flag(started)
+            let w = fork { sf_aligned_waiter(sf_ap) }
+            sf_wait_call_refs<str, CachePadded<u64>, SfErr>(sf_ap, "aligned", 3u64)
+            release_leader.notify_all()
+            sf_wait_flag(got_shared)
+            w_val = std.tasks.Task.join_ok(move w)
+            release_shared.notify_all()
+            h_val = std.tasks.Task.join_ok(move h)
+        }
+    }
+    assert h_val == 0xDEAD_BEEFu64 && w_val == 0xDEAD_BEEFu64
+    sf_check_invariants<str, CachePadded<u64>, SfErr>(sf_ap)
+    WaitFlag.close(move started)
+    WaitFlag.close(move release_leader)
+    WaitFlag.close(move got_shared)
+    WaitFlag.close(move release_shared)
+    SingleFlight.release<str, CachePadded<u64>, SfErr>(move sf_ap)
+}
+
+test "SingleFlight: contended run clones heap str" {
+    let long_s: str = "singleflight-heap-allocated-string-payload-exceeding-23-bytes-1234567890"
+    sf_assert_contended_clone<str>("str", long_s.clone(), "fallback", long_s)
+}
+
+test "SingleFlight: contended run clones multi-field owned struct" {
+    let multi = SfMulti {
+        name: "multi-field-owned-heap-string-exceeding-inline-limit",
+        data: [1u8, 3u8, 5u8, 7u8, 9u8, 11u8],
+    }
+    sf_assert_contended_clone<SfMulti>("multi", multi.clone(), SfMulti { name: "", data: [] }, multi)
+}
+
+test "SingleFlight: run_shared handles non-Clone V uncontended and contended with explicit marker close" {
+    let nc = SingleFlight.new<str, SfNoClone, SfErr>()
+    let sh_res: Option<Shared<SfNoClone>> = try {
+        match (nc.run_shared("nc-solo") {
+            .Ok(SfNoClone { tag: 99u64, payload: [1u8, 2u8, 3u8], marker: WaitFlag.new() })
+        })? {
+            .Ok(s) => .Some(move s),
+            .Err(_) => .None,
+        }
+    } catch {
+        std.tasks.Cancelled {} => .None,
+    }
+    match move sh_res {
+        .Some(sh) => {
+            assert Shared.strong_count<SfNoClone>(sh) == 1u64
+            match Shared.try_unwrap<SfNoClone>(move sh) {
+                .Ok(owned) => {
+                    let SfNoClone { tag, payload, marker } = move owned
+                    WaitFlag.close(move marker)
+                    assert tag == 99u64 && payload.len() == 3u64
+                },
+                .Err(rem) => {
+                    Shared.release<SfNoClone>(move rem)
+                    assert false
+                },
+            }
+        },
+        .None => assert false,
+    }
+
+    let started = WaitFlag.new()
+    let release_leader = WaitFlag.new()
+    let both_held = WaitFlag.new()
+    let runs = Atomic.new<u64>(0u64)
+    let (lt, ls): (u64, u64) = (0u64, 0u64)
+    let (wt, _ws): (u64, u64) = (0u64, 0u64)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let l = fork { sf_noclone_worker(nc, started, release_leader, both_held, true, runs) }
+            sf_wait_flag(started)
+            let w = fork { sf_noclone_worker(nc, started, release_leader, both_held, false, runs) }
+            sf_wait_call_refs<str, SfNoClone, SfErr>(nc, "nc-shared", 3u64)
+            release_leader.notify_all()
+            let lr = std.tasks.Task.join_ok(move l)
+            let wr = std.tasks.Task.join_ok(move w)
+            lt = lr.0
+            ls = lr.1
+            wt = wr.0
+            _ws = wr.1
+        }
+    }
+    assert lt == 102u64 && wt == 102u64 && ls >= 1u64
+    assert Atomic.into_inner<u64>(move runs) == 1u64
+    sf_check_invariants<str, SfNoClone, SfErr>(nc)
+    WaitFlag.close(move started)
+    WaitFlag.close(move release_leader)
+    WaitFlag.close(move both_held)
+    SingleFlight.release<str, SfNoClone, SfErr>(move nc)
+}
+
+test "SingleFlight: 32 concurrent callers coalesce deterministically to a single execution" {
+    let sf = SingleFlight.new<str, u64, SfErr>()
+    let ready = Atomic.new<u64>(0u64)
+    let runs = Atomic.new<u64>(0u64)
+    let go = WaitFlag.new()
+    let started = WaitFlag.new()
+    let release_leader = WaitFlag.new()
+    let n: u64 = 32u64
+    let all_ok: bool = true
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let tasks: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for _ in 0u64..n {
+                let t = fork { sf_coalesce_worker(sf, ready, go, runs, started, release_leader) }
+                tasks.push_linear(move t)
+            }
+            sf_wait_atomic_ge(ready, n)
+            go.notify_all()
+            sf_wait_flag(started)
+            // 1 table + 1 leader + 31 waiters = 33 references.
+            sf_wait_call_refs<str, u64, SfErr>(sf, "hot", n + 1u64)
+            assert sf.in_flight() == 1u64
+            release_leader.notify_all()
+            Vec.drain_with<std.tasks.Task<u64, std.tasks.NoError>>(move tasks) { move t =>
+                let v: u64 = std.tasks.Task.join_ok(move t)
+                if v != 1000u64 { all_ok = false }
+            }
+        }
+    }
+
+    assert all_ok
+    assert sf.in_flight() == 0u64
+    sf_check_invariants<str, u64, SfErr>(sf)
+    assert Atomic.into_inner<u64>(move runs) == 1u64
+    let _ = Atomic.into_inner<u64>(move ready)
+    WaitFlag.close(move go)
+    WaitFlag.close(move started)
+    WaitFlag.close(move release_leader)
+    SingleFlight.release<str, u64, SfErr>(move sf)
+}
+
+test "SingleFlight: distinct keys execute concurrently without serialization" {
+    let sf = SingleFlight.new<str, u64, SfErr>()
+    let a_started = WaitFlag.new()
+    let b_started = WaitFlag.new()
+    let (va, vb): (u64, u64) = (0u64, 0u64)
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let ta = fork { sf_barrier_key_worker(sf, "key-a", a_started, b_started, 11u64) }
+            let tb = fork { sf_barrier_key_worker(sf, "key-b", b_started, a_started, 22u64) }
+            va = std.tasks.Task.join_ok(move ta)
+            vb = std.tasks.Task.join_ok(move tb)
+        }
+    }
+
+    assert va == 11u64 && vb == 22u64
+    assert sf.in_flight() == 0u64
+    sf_check_invariants<str, u64, SfErr>(sf)
+    WaitFlag.close(move a_started)
+    WaitFlag.close(move b_started)
+    SingleFlight.release<str, u64, SfErr>(move sf)
+}
+
+test "SingleFlight: heap-backed leader error propagates to all waiters and subsequent call retries" {
+    let sf = SingleFlight.new<str, u64, SfHeapErr>()
+    let started = WaitFlag.new()
+    let release_leader = WaitFlag.new()
+    let runs = Atomic.new<u64>(0u64)
+    let want_msg: str = "upstream-backend-error-message-exceeding-inline-23-bytes"
+    let all_404: bool = true
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let leader = fork { sf_err_worker(sf, started, release_leader, runs, 404u64, want_msg.clone()) }
+            sf_wait_flag(started)
+            let waiters: Vec<std.tasks.Task<Result<u64, SfHeapErr>, std.tasks.NoError>> =
+                Vec.new_linear<std.tasks.Task<Result<u64, SfHeapErr>, std.tasks.NoError>>()
+            for _ in 0u64..8u64 {
+                let w = fork { sf_err_worker(sf, started, release_leader, runs, 500u64, "wrong-error") }
+                waiters.push_linear(move w)
+            }
+            // 1 table + 1 leader + 8 waiters = 10 references.
+            sf_wait_call_refs<str, u64, SfHeapErr>(sf, "bad", 10u64)
+            release_leader.notify_all()
+            let lres = std.tasks.Task.join_ok(move leader)
+            if !(lres is .Err(SfHeapErr { code: 404u64, msg }) && msg == want_msg) { all_404 = false }
+            Vec.drain_with<std.tasks.Task<Result<u64, SfHeapErr>, std.tasks.NoError>>(move waiters) { move w =>
+                let wres = std.tasks.Task.join_ok(move w)
+                if !(wres is .Err(SfHeapErr { code: 404u64, msg }) && msg == want_msg) { all_404 = false }
+            }
+        }
+    }
+
+    assert all_404
+    assert sf.in_flight() == 0u64
+    assert runs.load(Ordering.Acquire) == 1u64
+
+    let retry_ok: u64 = try {
+        match (sf.run("bad") {
+            let _ = runs.fetch_add(1u64, Ordering.AcqRel)
+            .Ok(200u64)
+        })? {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+    } catch {
+        std.tasks.Cancelled {} => 0u64,
+    }
+    assert retry_ok == 200u64
+    assert sf.in_flight() == 0u64
+    sf_check_invariants<str, u64, SfHeapErr>(sf)
+    assert Atomic.into_inner<u64>(move runs) == 2u64
+    WaitFlag.close(move started)
+    WaitFlag.close(move release_leader)
+    SingleFlight.release<str, u64, SfHeapErr>(move sf)
+}
+
+test "SingleFlight: waiter cancellation isolates leader/keeper and all-waiters-cancel returns cleanly" {
+    if std.os.target_os() == 3u8 { return }
+    let sf = SingleFlight.new<str, u64, SfErr>()
+    let runs = Atomic.new<u64>(0u64)
+    let leader_started = WaitFlag.new()
+    let release_leader = WaitFlag.new()
+    let cancel_got: Result<u64, u64> = .Ok(0u64)
+    let keep_got: Result<u64, u64> = .Ok(0u64)
+    let leader_got: u64 = 0u64
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let leader = fork { sf_leader_run(sf, "slow", runs, leader_started, release_leader, 55u64) }
+            sf_wait_flag(leader_started)
+            let keeper = fork { sf_waiter_run(sf, "slow", 99u64) }
+            sf_wait_call_refs<str, u64, SfErr>(sf, "slow", 3u64)
+
+            cancel_got = scope {
+                let tok = std.tasks.scope_token()
+                let doomed = fork { sf_waiter_run(sf, "slow", 88u64) }
+                sf_wait_call_refs<str, u64, SfErr>(sf, "slow", 4u64)
+                sf_wait_has_wake<str, u64, SfErr>(sf, "slow")
+                tok.cancel()
+                std.tasks.Task.join_ok(move doomed)
+            }
+
+            // Doomed waiter dropped its ref; table + leader + keeper = 3.
+            sf_wait_call_refs<str, u64, SfErr>(sf, "slow", 3u64)
+            assert sf.in_flight() == 1u64
+            release_leader.notify_all()
+            leader_got = std.tasks.Task.join_ok(move leader)
+            keep_got = std.tasks.Task.join_ok(move keeper)
+        }
+    }
+
+    assert match cancel_got { .Err(c) => c == std.u64.MAX, .Ok(_) => false }
+    assert match keep_got { .Ok(v) => v == 55u64, .Err(_) => false }
+    assert leader_got == 55u64
+    assert sf.in_flight() == 0u64
+    assert Atomic.into_inner<u64>(move runs) == 1u64
+
+    // All waiters cancel before leader finishes -> leader hits strong_count == 1 fast path.
+    let runs2 = Atomic.new<u64>(0u64)
+    let ls2 = WaitFlag.new()
+    let rl2 = WaitFlag.new()
+    let l2_got: u64 = 0u64
+    let all_cancelled: bool = true
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let l2 = fork { sf_leader_run(sf, "all-cancel", runs2, ls2, rl2, 77u64) }
+            sf_wait_flag(ls2)
+            let c_res: (Result<u64, u64>, Result<u64, u64>) = scope {
+                let tok = std.tasks.scope_token()
+                let w1 = fork { sf_waiter_run(sf, "all-cancel", 1u64) }
+                let w2 = fork { sf_waiter_run(sf, "all-cancel", 2u64) }
+                sf_wait_call_refs<str, u64, SfErr>(sf, "all-cancel", 4u64)
+                tok.cancel()
+                (std.tasks.Task.join_ok(move w1), std.tasks.Task.join_ok(move w2))
+            }
+            if !(c_res.0 is .Err(c0) && c0 == std.u64.MAX) { all_cancelled = false }
+            if !(c_res.1 is .Err(c1) && c1 == std.u64.MAX) { all_cancelled = false }
+            sf_wait_call_refs<str, u64, SfErr>(sf, "all-cancel", 2u64)
+            rl2.notify_all()
+            l2_got = std.tasks.Task.join_ok(move l2)
+        }
+    }
+    assert all_cancelled && l2_got == 77u64
+    assert Atomic.into_inner<u64>(move runs2) == 1u64
+    sf_check_invariants<str, u64, SfErr>(sf)
+    WaitFlag.close(move ls2)
+    WaitFlag.close(move rl2)
+    WaitFlag.close(move leader_started)
+    WaitFlag.close(move release_leader)
+    SingleFlight.release<str, u64, SfErr>(move sf)
+}
+
+test "SingleFlight: pre-cancelled caller fails Cancelled before lock and inside inner claim" {
+    if std.os.target_os() == 3u8 || std.rt.fibers_active() { return }
+    let sf = SingleFlight.new<str, u64, SfErr>()
+    let runs = Atomic.new<u64>(0u64)
+    let cancelled_outer: bool = false
+    let cancelled_inner: bool = false
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let tok = std.tasks.scope_token()
+            tok.cancel()
+            cancelled_outer = sf_precancelled_call(sf, runs)
+            // Directly exercise the under-mutex re-check (simulating cancellation while blocked on lock).
+            let (raw, stray) = Shared.with<FlightInner<str, u64, SfErr>, (FlightClaimRaw<u64, SfErr>, Option<FlightSlot<u64, SfErr>>)>(sf.inner) { inn =>
+                flight_inner_claim<str, u64, SfErr>(inn, "blocked-cancel")
+            }
+            flight_drop_slot<u64, SfErr>(move stray)
+            cancelled_inner = match move raw {
+                .Cancelled => true,
+                .Lead { slot_idx: _, gen: _, call } => { flight_release_call<u64, SfErr>(move call); false },
+                .Wait(call) => { flight_release_call<u64, SfErr>(move call); false },
+            }
+        }
+    }
+
+    assert cancelled_outer && cancelled_inner
+    assert sf.in_flight() == 0u64
+    sf_check_invariants<str, u64, SfErr>(sf)
+    assert Atomic.into_inner<u64>(move runs) == 0u64
+    SingleFlight.release<str, u64, SfErr>(move sf)
+}
+
+test "SingleFlight: forget isolates old leader and waiters from new leader and waiters" {
+    let sf = SingleFlight.new<str, u64, SfErr>()
+    let runs = Atomic.new<u64>(0u64)
+    let a_started = WaitFlag.new()
+    let a_release = WaitFlag.new()
+    let b_started = WaitFlag.new()
+    let b_release = WaitFlag.new()
+    let forgot_first: bool = false
+    let forgot_second: bool = true
+    let in_flight_after_a: u64 = 99u64
+    let a_val: u64 = 0u64
+    let a_wait_val: Result<u64, u64> = .Ok(0u64)
+    let b_val: u64 = 0u64
+    let b_wait_val: Result<u64, u64> = .Ok(0u64)
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let la = fork { sf_leader_run(sf, "k", runs, a_started, a_release, 111u64) }
+            sf_wait_flag(a_started)
+            let wa = fork { sf_waiter_run(sf, "k", 999u64) }
+            sf_wait_call_refs<str, u64, SfErr>(sf, "k", 3u64)
+
+            forgot_first = sf.forget("k")
+            forgot_second = sf.forget("k")
+            assert sf.in_flight() == 0u64
+
+            let lb = fork { sf_leader_run(sf, "k", runs, b_started, b_release, 222u64) }
+            sf_wait_flag(b_started)
+            let wb = fork { sf_waiter_run(sf, "k", 888u64) }
+            sf_wait_call_refs<str, u64, SfErr>(sf, "k", 3u64)
+            assert sf.in_flight() == 1u64
+
+            // Finish leader A while leader B is still running; B's slot and waiter must remain intact.
+            a_release.notify_all()
+            a_val = std.tasks.Task.join_ok(move la)
+            a_wait_val = std.tasks.Task.join_ok(move wa)
+            in_flight_after_a = sf.in_flight()
+
+            b_release.notify_all()
+            b_val = std.tasks.Task.join_ok(move lb)
+            b_wait_val = std.tasks.Task.join_ok(move wb)
+        }
+    }
+
+    assert forgot_first && !forgot_second
+    assert a_val == 111u64
+    assert match a_wait_val { .Ok(v) => v == 111u64, .Err(_) => false }
+    assert in_flight_after_a == 1u64
+    assert b_val == 222u64
+    assert match b_wait_val { .Ok(v) => v == 222u64, .Err(_) => false }
+    assert sf.in_flight() == 0u64
+    sf_check_invariants<str, u64, SfErr>(sf)
+    assert Atomic.into_inner<u64>(move runs) == 2u64
+    WaitFlag.close(move a_started)
+    WaitFlag.close(move a_release)
+    WaitFlag.close(move b_started)
+    WaitFlag.close(move b_release)
+    SingleFlight.release<str, u64, SfErr>(move sf)
+}
+
+test "SingleFlight: forced generation wrap collision (same-key and cross-key) does not corrupt slot" {
+    let sf = SingleFlight.new<str, u64, SfErr>()
+    // Touch PoolTasks so this test executes natively under BLOOD_RT_SCRUB=1.
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope { let _ = std.tasks.scope_token() }
+    }
+
+    // 1. Cross-key collision: A claims slot 0 with gen 1, forgotten, next_gen reset to 0,
+    //    B claims slot 0 with gen 1, A finishes -> B must remain intact and free_slots untouched.
+    let lead_a_res: Result<FlightClaim<str, u64, SfErr>, std.tasks.Cancelled> = try { flight_claim<str, u64, SfErr>(sf, "A")? }
+    let lead_a: FlightLead<str, u64, SfErr> = match move lead_a_res {
+        .Ok(.Lead(l)) => move l,
+        .Ok(.Wait { call, key: _ }) => { flight_release_call<u64, SfErr>(move call); assert false; SingleFlight.release<str, u64, SfErr>(move sf); return },
+        .Err(_) => { assert false; SingleFlight.release<str, u64, SfErr>(move sf); return },
+    }
+    assert sf.forget("A")
+    sf_set_next_gen<str, u64, SfErr>(sf, 0u64)
+
+    let lead_b_res: Result<FlightClaim<str, u64, SfErr>, std.tasks.Cancelled> = try { flight_claim<str, u64, SfErr>(sf, "B")? }
+    let lead_b: FlightLead<str, u64, SfErr> = match move lead_b_res {
+        .Ok(.Lead(l)) => move l,
+        .Ok(.Wait { call, key: _ }) => { flight_release_call<u64, SfErr>(move call); flight_drop_pending_lead<str, u64, SfErr>(.Some(move lead_a)); assert false; SingleFlight.release<str, u64, SfErr>(move sf); return },
+        .Err(_) => { flight_drop_pending_lead<str, u64, SfErr>(.Some(move lead_a)); assert false; SingleFlight.release<str, u64, SfErr>(move sf); return },
+    }
+    assert lead_a.slot_idx == lead_b.slot_idx && lead_a.gen == lead_b.gen
+
+    // Finish stale A; allocation identity differs so B stays tracked and valid.
+    let ra = flight_finish_lead<str, u64, SfErr>(move lead_a, .Ok(10u64))
+    match move ra { .Ok(s) => Shared.release<u64>(move s), .Err(_) => assert false }
+    assert sf.in_flight() == 1u64
+    sf_check_invariants<str, u64, SfErr>(sf)
+
+    // Claiming C must NOT reuse B's slot 0; a waiter for B must still get B's value (20), not C's (30).
+    let lead_c_res: Result<FlightClaim<str, u64, SfErr>, std.tasks.Cancelled> = try { flight_claim<str, u64, SfErr>(sf, "C")? }
+    let lead_c: FlightLead<str, u64, SfErr> = match move lead_c_res {
+        .Ok(.Lead(l)) => move l,
+        .Ok(.Wait { call, key: _ }) => { flight_release_call<u64, SfErr>(move call); flight_drop_pending_lead<str, u64, SfErr>(.Some(move lead_b)); assert false; SingleFlight.release<str, u64, SfErr>(move sf); return },
+        .Err(_) => { flight_drop_pending_lead<str, u64, SfErr>(.Some(move lead_b)); assert false; SingleFlight.release<str, u64, SfErr>(move sf); return },
+    }
+    assert lead_c.slot_idx != lead_b.slot_idx
+    let wait_b_res: Result<FlightClaim<str, u64, SfErr>, std.tasks.Cancelled> = try { flight_claim<str, u64, SfErr>(sf, "B")? }
+    let wait_b: Shared<CallState<u64, SfErr>> = match move wait_b_res {
+        .Ok(.Wait { call, key: _ }) => move call,
+        .Ok(.Lead(l)) => { flight_drop_pending_lead<str, u64, SfErr>(.Some(move l)); flight_drop_pending_lead<str, u64, SfErr>(.Some(move lead_b)); flight_drop_pending_lead<str, u64, SfErr>(.Some(move lead_c)); assert false; SingleFlight.release<str, u64, SfErr>(move sf); return },
+        .Err(_) => { flight_drop_pending_lead<str, u64, SfErr>(.Some(move lead_b)); flight_drop_pending_lead<str, u64, SfErr>(.Some(move lead_c)); assert false; SingleFlight.release<str, u64, SfErr>(move sf); return },
+    }
+    let rc = flight_finish_lead<str, u64, SfErr>(move lead_c, .Ok(30u64))
+    match move rc { .Ok(s) => Shared.release<u64>(move s), .Err(_) => assert false }
+    let rb = flight_finish_lead<str, u64, SfErr>(move lead_b, .Ok(20u64))
+    match move rb { .Ok(s) => Shared.release<u64>(move s), .Err(_) => assert false }
+    let wb_out: u64 = try {
+        match flight_await_call<u64, SfErr>(move wait_b)? {
+            .Some(.Ok(s)) => { let v = Shared.with<u64, u64>(s) { x => x }; Shared.release<u64>(move s); v },
+            .Some(.Err(_)) => 0u64,
+            .None => 0u64,
+        }
+    } catch { std.tasks.Cancelled {} => 0u64 }
+    assert wb_out == 20u64
+
+    // 2. Same-key collision: S1 claims "S" with gen 1, forgotten, next_gen reset to 0,
+    //    S2 claims "S" with gen 1, S1 finishes -> S2 must remain intact.
+    sf_set_next_gen<str, u64, SfErr>(sf, 0u64)
+    let s1_r: Result<FlightClaim<str, u64, SfErr>, std.tasks.Cancelled> = try { flight_claim<str, u64, SfErr>(sf, "S")? }
+    let s1: FlightLead<str, u64, SfErr> = match move s1_r {
+        .Ok(.Lead(l)) => move l,
+        .Ok(.Wait { call, key: _ }) => { flight_release_call<u64, SfErr>(move call); assert false; SingleFlight.release<str, u64, SfErr>(move sf); return },
+        .Err(_) => { assert false; SingleFlight.release<str, u64, SfErr>(move sf); return },
+    }
+    assert sf.forget("S")
+    sf_set_next_gen<str, u64, SfErr>(sf, 0u64)
+    let s2_r: Result<FlightClaim<str, u64, SfErr>, std.tasks.Cancelled> = try { flight_claim<str, u64, SfErr>(sf, "S")? }
+    let s2: FlightLead<str, u64, SfErr> = match move s2_r {
+        .Ok(.Lead(l)) => move l,
+        .Ok(.Wait { call, key: _ }) => { flight_release_call<u64, SfErr>(move call); flight_drop_pending_lead<str, u64, SfErr>(.Some(move s1)); assert false; SingleFlight.release<str, u64, SfErr>(move sf); return },
+        .Err(_) => { flight_drop_pending_lead<str, u64, SfErr>(.Some(move s1)); assert false; SingleFlight.release<str, u64, SfErr>(move sf); return },
+    }
+    assert s1.slot_idx == s2.slot_idx && s1.gen == s2.gen
+    let rs1 = flight_finish_lead<str, u64, SfErr>(move s1, .Ok(1u64))
+    match move rs1 { .Ok(s) => Shared.release<u64>(move s), .Err(_) => assert false }
+    assert sf.in_flight() == 1u64
+    sf_check_invariants<str, u64, SfErr>(sf)
+    let rs2 = flight_finish_lead<str, u64, SfErr>(move s2, .Ok(2u64))
+    match move rs2 { .Ok(s) => Shared.release<u64>(move s), .Err(_) => assert false }
+
+    assert sf.in_flight() == 0u64
+    sf_check_invariants<str, u64, SfErr>(sf)
+    SingleFlight.release<str, u64, SfErr>(move sf)
+}
+
+test "SingleFlight: direct abandonment wakes waiters to re-claim and ignores replaced flights" {
+    let sf = SingleFlight.new<str, u64, SfErr>()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope { let _ = std.tasks.scope_token() }
+    }
+
+    // 1. Active lead abandoned -> waiter sees .None, table detached, fresh claim succeeds.
+    let c1: Result<FlightClaim<str, u64, SfErr>, std.tasks.Cancelled> = try { flight_claim<str, u64, SfErr>(sf, "ab")? }
+    let l1: FlightLead<str, u64, SfErr> = match move c1 {
+        .Ok(.Lead(l)) => move l,
+        .Ok(.Wait { call, key: _ }) => { flight_release_call<u64, SfErr>(move call); assert false; SingleFlight.release<str, u64, SfErr>(move sf); return },
+        .Err(_) => { assert false; SingleFlight.release<str, u64, SfErr>(move sf); return },
+    }
+    let w1_c: Result<FlightClaim<str, u64, SfErr>, std.tasks.Cancelled> = try { flight_claim<str, u64, SfErr>(sf, "ab")? }
+    let w1: Shared<CallState<u64, SfErr>> = match move w1_c {
+        .Ok(.Wait { call, key: _ }) => move call,
+        .Ok(.Lead(l)) => { flight_drop_pending_lead<str, u64, SfErr>(.Some(move l)); flight_drop_pending_lead<str, u64, SfErr>(.Some(move l1)); assert false; SingleFlight.release<str, u64, SfErr>(move sf); return },
+        .Err(_) => { flight_drop_pending_lead<str, u64, SfErr>(.Some(move l1)); assert false; SingleFlight.release<str, u64, SfErr>(move sf); return },
+    }
+    assert sf.in_flight() == 1u64
+    flight_drop_pending_lead<str, u64, SfErr>(.Some(move l1))
+    assert sf.in_flight() == 0u64
+    let w1_got_none: bool = try {
+        match flight_await_call<u64, SfErr>(move w1)? {
+            .None => true,
+            .Some(.Ok(s)) => { Shared.release<u64>(move s); false },
+            .Some(.Err(_)) => false,
+        }
+    } catch { std.tasks.Cancelled {} => false }
+    assert w1_got_none
+    sf_check_invariants<str, u64, SfErr>(sf)
+
+    // 2. Forgotten lead abandoned while replacement is active -> replacement untouched.
+    let f1_c: Result<FlightClaim<str, u64, SfErr>, std.tasks.Cancelled> = try { flight_claim<str, u64, SfErr>(sf, "rep")? }
+    let f1: FlightLead<str, u64, SfErr> = match move f1_c {
+        .Ok(.Lead(l)) => move l,
+        .Ok(.Wait { call, key: _ }) => { flight_release_call<u64, SfErr>(move call); assert false; SingleFlight.release<str, u64, SfErr>(move sf); return },
+        .Err(_) => { assert false; SingleFlight.release<str, u64, SfErr>(move sf); return },
+    }
+    let wf1_c: Result<FlightClaim<str, u64, SfErr>, std.tasks.Cancelled> = try { flight_claim<str, u64, SfErr>(sf, "rep")? }
+    let wf1: Shared<CallState<u64, SfErr>> = match move wf1_c {
+        .Ok(.Wait { call, key: _ }) => move call,
+        .Ok(.Lead(l)) => { flight_drop_pending_lead<str, u64, SfErr>(.Some(move l)); flight_drop_pending_lead<str, u64, SfErr>(.Some(move f1)); assert false; SingleFlight.release<str, u64, SfErr>(move sf); return },
+        .Err(_) => { flight_drop_pending_lead<str, u64, SfErr>(.Some(move f1)); assert false; SingleFlight.release<str, u64, SfErr>(move sf); return },
+    }
+    assert sf.forget("rep")
+    let f2_c: Result<FlightClaim<str, u64, SfErr>, std.tasks.Cancelled> = try { flight_claim<str, u64, SfErr>(sf, "rep")? }
+    let f2: FlightLead<str, u64, SfErr> = match move f2_c {
+        .Ok(.Lead(l)) => move l,
+        .Ok(.Wait { call, key: _ }) => { flight_release_call<u64, SfErr>(move call); flight_drop_pending_lead<str, u64, SfErr>(.Some(move f1)); flight_release_call<u64, SfErr>(move wf1); assert false; SingleFlight.release<str, u64, SfErr>(move sf); return },
+        .Err(_) => { flight_drop_pending_lead<str, u64, SfErr>(.Some(move f1)); flight_release_call<u64, SfErr>(move wf1); assert false; SingleFlight.release<str, u64, SfErr>(move sf); return },
+    }
+    flight_drop_pending_lead<str, u64, SfErr>(.Some(move f1))
+    assert sf.in_flight() == 1u64
+    let wf1_none: bool = try {
+        match flight_await_call<u64, SfErr>(move wf1)? {
+            .None => true,
+            .Some(.Ok(s)) => { Shared.release<u64>(move s); false },
+            .Some(.Err(_)) => false,
+        }
+    } catch { std.tasks.Cancelled {} => false }
+    assert wf1_none
+    let rf2 = flight_finish_lead<str, u64, SfErr>(move f2, .Ok(42u64))
+    match move rf2 { .Ok(s) => Shared.release<u64>(move s), .Err(_) => assert false }
+    assert sf.in_flight() == 0u64
+    sf_check_invariants<str, u64, SfErr>(sf)
+    SingleFlight.release<str, u64, SfErr>(move sf)
+}
+
+test "SingleFlight: releasing handles while flights are active leaks nothing" {
+    // 1. Release extra handle while another handle runs publicly.
+    let sf = SingleFlight.new<str, u64, SfErr>()
+    let sf_worker = sf.share()
+    let started = WaitFlag.new()
+    let release_leader = WaitFlag.new()
+    let got: u64 = 0u64
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let t = fork { sf_release_shared_handle_worker(sf_worker.share(), started, release_leader) }
+            sf_wait_flag(started)
+            SingleFlight.release<str, u64, SfErr>(move sf)
+            release_leader.notify_all()
+            got = std.tasks.Task.join_ok(move t)
+        }
+    }
+    assert got == 333u64
+    SingleFlight.release<str, u64, SfErr>(move sf_worker)
+    WaitFlag.close(move started)
+    WaitFlag.close(move release_leader)
+
+    // 2. Release last SingleFlight handle while holding a FlightLead and an attached waiter.
+    let sf2 = SingleFlight.new<str, u64, SfErr>()
+    let lc: Result<FlightClaim<str, u64, SfErr>, std.tasks.Cancelled> = try { flight_claim<str, u64, SfErr>(sf2, "last")? }
+    let lead: FlightLead<str, u64, SfErr> = match move lc {
+        .Ok(.Lead(l)) => move l,
+        .Ok(.Wait { call, key: _ }) => { flight_release_call<u64, SfErr>(move call); SingleFlight.release<str, u64, SfErr>(move sf2); assert false; return },
+        .Err(_) => { SingleFlight.release<str, u64, SfErr>(move sf2); assert false; return },
+    }
+    let wc: Result<FlightClaim<str, u64, SfErr>, std.tasks.Cancelled> = try { flight_claim<str, u64, SfErr>(sf2, "last")? }
+    let waiter: Shared<CallState<u64, SfErr>> = match move wc {
+        .Ok(.Wait { call, key: _ }) => move call,
+        .Ok(.Lead(l)) => { flight_drop_pending_lead<str, u64, SfErr>(.Some(move l)); flight_drop_pending_lead<str, u64, SfErr>(.Some(move lead)); SingleFlight.release<str, u64, SfErr>(move sf2); assert false; return },
+        .Err(_) => { flight_drop_pending_lead<str, u64, SfErr>(.Some(move lead)); SingleFlight.release<str, u64, SfErr>(move sf2); assert false; return },
+    }
+    SingleFlight.release<str, u64, SfErr>(move sf2)
+    let r = flight_finish_lead<str, u64, SfErr>(move lead, .Ok(888u64))
+    match move r { .Ok(s) => Shared.release<u64>(move s), .Err(_) => assert false }
+    let wv: u64 = try {
+        match flight_await_call<u64, SfErr>(move waiter)? {
+            .Some(.Ok(s)) => { let v = Shared.with<u64, u64>(s) { x => x }; Shared.release<u64>(move s); v },
+            .Some(.Err(_)) => 0u64,
+            .None => 0u64,
+        }
+    } catch { std.tasks.Cancelled {} => 0u64 }
+    assert wv == 888u64
+
+    // 3. Release last handle after forget while forgotten lead finishes.
+    let sf3 = SingleFlight.new<str, u64, SfErr>()
+    let fc: Result<FlightClaim<str, u64, SfErr>, std.tasks.Cancelled> = try { flight_claim<str, u64, SfErr>(sf3, "f")? }
+    let flead: FlightLead<str, u64, SfErr> = match move fc {
+        .Ok(.Lead(l)) => move l,
+        .Ok(.Wait { call, key: _ }) => { flight_release_call<u64, SfErr>(move call); SingleFlight.release<str, u64, SfErr>(move sf3); assert false; return },
+        .Err(_) => { SingleFlight.release<str, u64, SfErr>(move sf3); assert false; return },
+    }
+    assert sf3.forget("f")
+    SingleFlight.release<str, u64, SfErr>(move sf3)
+    let fr = flight_finish_lead<str, u64, SfErr>(move flead, .Ok(12u64))
+    match move fr { .Ok(s) => Shared.release<u64>(move s), .Err(_) => assert false }
+}
+
+test "SingleFlight: slot reuse stays bounded across sequential and interleaved alternating keys" {
+    let sf = SingleFlight.new<u64, u64, SfErr>()
+    for i in 0u64..128u64 {
+        let v: u64 = try {
+            match (sf.run(i) {
+                if i % 3u64 == 0u64 { .Err(SfErr { code: i }) } else { .Ok(i * 3u64) }
+            })? {
+                .Ok(x) => x,
+                .Err(SfErr { code }) => code,
+            }
+        } catch {
+            std.tasks.Cancelled {} => std.u64.MAX,
+        }
+        assert v == (if i % 3u64 == 0u64 { i } else { i * 3u64 })
+    }
+    assert sf_slots_len<u64, u64, SfErr>(sf) == 1u64
+    sf_check_invariants<u64, u64, SfErr>(sf)
+    assert sf.in_flight() == 0u64
+    assert !sf.forget(0u64)
+
+    // Interleaved concurrent keys + reuse check under PoolTasks.
+    let sf_s = SingleFlight.new<str, u64, SfErr>()
+    for _ in 0u64..8u64 {
+        let a_s = WaitFlag.new()
+        let b_s = WaitFlag.new()
+        let (va, vb): (u64, u64) = (0u64, 0u64)
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            scope {
+                let ta = fork { sf_barrier_key_worker(sf_s, "ia", a_s, b_s, 1u64) }
+                let tb = fork { sf_barrier_key_worker(sf_s, "ib", b_s, a_s, 2u64) }
+                va = std.tasks.Task.join_ok(move ta)
+                vb = std.tasks.Task.join_ok(move tb)
+            }
+        }
+        assert va == 1u64 && vb == 2u64
+        WaitFlag.close(move a_s)
+        WaitFlag.close(move b_s)
+    }
+    assert sf_slots_len<str, u64, SfErr>(sf_s) <= 2u64
+    sf_check_invariants<str, u64, SfErr>(sf_s)
+    SingleFlight.release<str, u64, SfErr>(move sf_s)
+    SingleFlight.release<u64, u64, SfErr>(move sf)
+}
+
+test "SingleFlight: work inside run and run_shared calls ambient needs services sequentially and concurrently" {
+    let sf = SingleFlight.new<str, u64, SfErr>()
+    let runs = Atomic.new<u64>(0u64)
+    let started = WaitFlag.new()
+    let release_leader = WaitFlag.new()
+    let (v1, v2, c1, c2): (u64, u64, u64, u64) = provide { SfTagService.Default, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a: u64 = try {
+            match sf_run_with_service(sf, "s1")? { .Ok(x) => x, .Err(_) => 0u64 }
+        } catch { std.tasks.Cancelled {} => 0u64 }
+        let b: u64 = try {
+            match sf_run_shared_with_service(sf, "s2")? {
+                .Ok(sh) => {
+                    let got = Shared.with<u64, u64>(sh) { x => x }
+                    Shared.release<u64>(move sh)
+                    got
+                },
+                .Err(_) => 0u64,
+            }
+        } catch { std.tasks.Cancelled {} => 0u64 }
+        let (x1, x2): (u64, u64) = scope {
+            let t1 = fork { sf_service_worker(sf, runs, started, release_leader) }
+            sf_wait_flag(started)
+            let t2 = fork { sf_service_worker(sf, runs, started, release_leader) }
+            sf_wait_call_refs<str, u64, SfErr>(sf, "svc-shared", 3u64)
+            release_leader.notify_all()
+            (std.tasks.Task.join_ok(move t1), std.tasks.Task.join_ok(move t2))
+        }
+        (a, b, x1, x2)
+    }
+    assert v1 == 37u64 && v2 == 57u64 && c1 == 47u64 && c2 == 47u64
+    assert Atomic.into_inner<u64>(move runs) == 1u64
+
+    let clk_v: u64 = provide { std.sys.Clock.Fixed } {
+        try {
+            match sf_run_with_clock(sf)? { .Ok(x) => x, .Err(_) => 0u64 }
+        } catch { std.tasks.Cancelled {} => 0u64 }
+    }
+    assert clk_v == 1u64
+    assert sf.in_flight() == 0u64
+    sf_check_invariants<str, u64, SfErr>(sf)
+    WaitFlag.close(move started)
+    WaitFlag.close(move release_leader)
+    SingleFlight.release<str, u64, SfErr>(move sf)
+}
+
+test "SingleFlight: early return inside work delivers its Result to leader and waiter" {
+    let sf = SingleFlight.new<str, u64, SfErr>()
+    let started = WaitFlag.new()
+    let release_leader = WaitFlag.new()
+    let lead_ret: u64 = 0u64
+    let wait_ret: Result<u64, u64> = .Err(0u64)
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let l = fork { sf_early_return_leader(sf, started, release_leader) }
+            sf_wait_flag(started)
+            let w = fork { sf_waiter_run(sf, "early", 321u64) }
+            sf_wait_call_refs<str, u64, SfErr>(sf, "early", 3u64)
+            release_leader.notify_all()
+            lead_ret = std.tasks.Task.join_ok(move l)
+            wait_ret = std.tasks.Task.join_ok(move w)
+        }
+    }
+
+    assert lead_ret == 777u64
+    assert match wait_ret { .Ok(v) => v == 777u64, .Err(_) => false }
+    assert sf.in_flight() == 0u64
+    sf_check_invariants<str, u64, SfErr>(sf)
+    WaitFlag.close(move started)
+    WaitFlag.close(move release_leader)
+    SingleFlight.release<str, u64, SfErr>(move sf)
+}
+
+/// External-namespace verification that `@inline` `SingleFlight.run` and `run_shared` expand
+/// cleanly outside `std.sync` (including `needs` forwarding, non-`Clone` `V`, and `fork`).
+namespace std.sync_flight_ext_tests;
+
+@derive(std.Eq, std.Show, Copy)
+priv struct ExtErr {
+    priv code: u64,
+}
+
+priv struct ExtNoClone {
+    priv id: u64,
+    priv flag: std.sync.WaitFlag,
+}
+
+priv service ExtCalc {
+    fn double(n: u64) -> u64;
+}
+
+priv layer ExtCalc.Impl: ExtCalc {
+    fn double(n: u64) -> u64 { n * 2u64 }
+}
+
+priv fn ext_run_calc(sf: std.sync.SingleFlight<str, u64, ExtErr>, n: u64) -> u64 needs { ExtCalc } {
+    try {
+        match (sf.run("ext-k") { .Ok(ExtCalc.double(n)) })? {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+    } catch {
+        std.tasks.Cancelled {} => 0u64,
+    }
+}
+
+priv fn ext_run_shared_noclone(sf: std.sync.SingleFlight<str, ExtNoClone, ExtErr>) -> u64 needs { ExtCalc } {
+    let res: Option<Shared<ExtNoClone>> = try {
+        match (sf.run_shared("ext-nc") {
+            .Ok(ExtNoClone { id: ExtCalc.double(21u64), flag: std.sync.WaitFlag.new() })
+        })? {
+            .Ok(s) => .Some(move s),
+            .Err(_) => .None,
+        }
+    } catch {
+        std.tasks.Cancelled {} => .None,
+    }
+    match move res {
+        .Some(sh) => {
+            let out: u64 = Shared.with<ExtNoClone, u64>(sh) { x => x.id }
+            Shared.release<ExtNoClone>(move sh)
+            out
+        },
+        .None => 0u64,
+    }
+}
+
+test "SingleFlight: external namespace inline run/run_shared with needs, non-Clone V, and fork" {
+    let sf = std.sync.SingleFlight.new<str, u64, ExtErr>()
+    let nc = std.sync.SingleFlight.new<str, ExtNoClone, ExtErr>()
+    let (a, b): (u64, u64) = provide { ExtCalc.Impl, std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let t = fork { ext_run_calc(sf, 19u64) }
+            let ncv = ext_run_shared_noclone(nc)
+            (std.tasks.Task.join_ok(move t), ncv)
+        }
+    }
+    assert a == 38u64 && b == 42u64
+    assert sf.in_flight() == 0u64 && nc.in_flight() == 0u64
+    std.sync.SingleFlight.release<str, u64, ExtErr>(move sf)
+    std.sync.SingleFlight.release<str, ExtNoClone, ExtErr>(move nc)
+}
