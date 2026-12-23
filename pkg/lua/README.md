@@ -42,11 +42,12 @@ randomized modes.
 ### Host functions
 
 Register named globals with `Vm.register_fn` and supply a `lua.Host` layer when calling
-`*_with_host`. Errors returned from `Host.call` propagate into Lua `pcall` / `xpcall`, and surface
-as `ErrorKind.Host` when uncaught.
+`*_with_host`. Errors built with `Error.host` propagate into Lua `pcall` / `xpcall` and surface as
+`ErrorKind.Host` when uncaught; other supplied error kinds remain catchable and are preserved when
+uncaught, except `ErrorKind.Limit`, which is not catchable and aborts execution.
 
 ```blood
-layer MyHost: lua.Host {
+priv layer Host.Double: lua.Host {
     fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
         if name == "double" && args.len() >= 1 {
             let .Some(n) = lua.Value.as_num(args[0]) else {
@@ -61,7 +62,7 @@ layer MyHost: lua.Host {
 
 let vm = lua.Vm.new()?
 vm.register_fn("double")?
-let out = provide { MyHost } {
+let out = provide { Host.Double } {
     vm.eval_with_host("return double(21)")?
 }
 assert out == .Num(42.0)
