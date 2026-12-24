@@ -9,14 +9,16 @@ program: no MinGW, no POSIX layer, no C shims.
 | Desktop apps with `pkg/ui`, the full test suites, the C ABI proofs | Passed on an earlier compiler. Not run again since its store was rewritten. |
 | Windows on ARM64 | Cross-compiles and passes the ABI checks. Never run on real hardware. |
 
-Releases up to `v0.0.18` have no Windows archive, so you build it yourself.
+If the [latest release](https://github.com/anomalyco/blood/releases/latest) has a
+`blood-<version>-windows-x86_64.zip`, [install it from a release](#install-it). Otherwise, build
+Blood yourself.
 
 ## What you need
 
-- **64-bit Windows 10 or 11** on a CPU with AVX2 (Intel Haswell, AMD Zen, or newer).
+- **64-bit Windows 10 or 11** on x86-64 (set `BLOOD_CPU=x86-64` for builds without AVX2).
 - **LLVM:** Clang 16 or newer and `lld-link.exe`, on `PATH` or in the usual LLVM, Visual Studio or
   Scoop directory. To use another `clang.exe`, set `$env:CC` for `bootstrap.ps1` and
-  `$env:BLOOD_CC` for `blood` itself. With `LLVM-C.dll` 18 or newer, Blood generates code in-process.
+  `$env:BLOOD_CC` for `blood` itself. Windows uses `clang.exe`, not in-process `LLVM-C.dll`.
 - **Visual Studio Build Tools** with the C++ desktop workload and a Windows 10 or 11 SDK. To link for
   ARM64, add `Microsoft.VisualStudio.Component.VC.Tools.ARM64`.
 - **PowerShell 7** (`pwsh`) for the packaging, installing and ABI commands below. The two install scripts
@@ -24,18 +26,19 @@ Releases up to `v0.0.18` have no Windows archive, so you build it yourself.
 - **A checkout with LF line endings and no symlinks:**
 
   ```powershell
-  git clone -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false <repository-url> blood
+  git clone -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false https://github.com/anomalyco/blood.git
   ```
 
 ## Build it from source
 
 The first compiler comes from a machine that already runs Blood.
 
-1. On macOS, Linux or WSL2, write the compiler's LLVM IR from a checkout:
+1. On macOS, Linux or WSL2, write the compiler's LLVM IR from a checkout. That machine needs Clang 16
+   or newer too, on `PATH` or named in `BLOOD_CC`:
 
    ```sh
    blood load .
-   blood build blood.drive.main --emit ir --target x86_64-pc-windows-msvc -o ir-win
+   blood build blood.drive.main --emit-ir --target x86_64-pc-windows-msvc -o ir-win
    ```
 
 2. Copy `ir-win` to Windows. In a Developer PowerShell for Visual Studio, build the first compiler.
@@ -46,29 +49,32 @@ The first compiler comes from a machine that already runs Blood.
    $seed = (Resolve-Path .\ir-win\blood0.exe).Path
    ```
 
-3. In a checkout on Windows, use it to build the real one and its standard library:
+3. In a checkout on Windows, use it to build the real compiler, `bdev`, and its standard library:
 
    ```powershell
    & $seed load .
    & $seed build blood.drive.main -o .\blood.exe
    .\blood.exe build --std-store .\std-store
    $env:BLOOD_STD_STORE = (Resolve-Path .\std-store).Path
+   .\blood.exe build bdev.main -o .\bdev.exe
    $env:PATH = (Get-Location).Path + ';' + $env:PATH
    ```
 
 `blood` now works in this window from any directory.
 
-To check that the compiler reproduces itself, build `blood-dev` and run three more stages. The last
-two must match:
+To check that the compiler reproduces itself, run three more stages. The last two must match:
 
 ```powershell
-.\blood.exe build bdev.main -o .\bdev.exe
 .\bdev.exe bootstrap --seed .\blood.exe --out-dir .\target\bootstrap
 ```
 
 ## Install it
 
-Package your build, then install the archive:
+If a release includes `blood-<version>-windows-x86_64.zip`, download, inspect, and run
+`https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1` without cloning
+(`pwsh -File install.ps1 -Version latest`, or `-Version X.Y.Z`).
+
+From a local build, package it and install the archive:
 
 ```powershell
 $version = ((& .\blood.exe --version) -split '\s+')[1]
@@ -77,8 +83,6 @@ pwsh -File tools/install/package-windows.ps1 -Version $version -BloodExe .\blood
 pwsh -File tools/install/install.ps1 -ArchivePath "dist\blood-$version-windows-x86_64.zip" `
     -ChecksumsPath dist\SHA256SUMS.txt
 ```
-
-When a release includes a Windows archive, `install.ps1 -Version X.Y.Z` downloads it instead.
 
 The installer checks the archive's SHA-256 first, needs no administrator rights, installs into
 `%LOCALAPPDATA%\Programs\Blood`, and adds its `bin` to your user `PATH`. Open a new window to use it.

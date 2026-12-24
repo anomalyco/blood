@@ -15,6 +15,7 @@ cleanup() {
 trap cleanup EXIT
 tmp_phys=$(CDPATH='' cd -P -- "$tmp" && pwd -P)
 tmp=$tmp_phys
+tmp_re=$(printf '%s\n' "$tmp" | sed 's/\\/\\\\/g; s/[.[*^$]/\\&/g')
 TMPDIR=$tmp; export TMPDIR
 
 host_platform=$(uname -sm)
@@ -249,7 +250,7 @@ err14=$(PATH="$tmp/bin14:$PATH" HOME="$fake_home" sh "$INSTALLER" --repo example
 printf '%s\n' "$err14" | grep -q "returned error: 403" || { echo "FAIL: curl stderr was swallowed: $err14" >&2; exit 1; }
 
 # 15. SIGINT during lock wait exits 130, stops executing, and cleans up staging/temp files
-mkdir -p "$tmp/bin15" "$tmp/tmp15" "$tmp/r15/toolchains/.install-0.0.99.lock"
+mkdir -p "$tmp/bin15" "$tmp/tmp15" "$tmp/r15/toolchains/.install-0.0.99.lock.d"
 cat > "$tmp/bin15/sleep" <<'SLEEP15'
 #!/bin/sh
 kill -INT "$PPID"
@@ -261,7 +262,7 @@ PATH="$tmp/bin15:$PATH" TMPDIR="$tmp/tmp15" HOME="$fake_home" \
   sh "$INSTALLER" --version 0.0.99 --root "$tmp/r15" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" >/dev/null 2>&1 || rc15=$?
 [ "$rc15" -eq 130 ] || { echo "FAIL: expected exit 130 on SIGINT, got $rc15" >&2; exit 1; }
 [ ! -e "$tmp/r15/toolchains/v0.0.99" ] || { echo "FAIL: continued installing after SIGINT" >&2; exit 1; }
-[ -d "$tmp/r15/toolchains/.install-0.0.99.lock" ] || { echo "FAIL: removed lock it did not own" >&2; exit 1; }
+[ -d "$tmp/r15/toolchains/.install-0.0.99.lock.d" ] || { echo "FAIL: removed lock it did not own" >&2; exit 1; }
 leftover=$(find "$tmp/r15/toolchains" -name '.stage-*' && find "$tmp/tmp15" \( -name 'blood-tar*' -o -name 'blood-install*' \))
 [ -z "$leftover" ] || { echo "FAIL: left temp/staging files after SIGINT: $leftover" >&2; exit 1; }
 
@@ -488,6 +489,11 @@ while [ $# -gt 0 ]; do
     *) shift ;;
   esac
 done
+if [ -n "${TEST_DOWNLOAD_ACLS:-}" ]; then
+  case "$url" in
+    */releases/download/*) ls -lde "$(dirname "$out")" >> "$TEST_DOWNLOAD_ACLS" ;;
+  esac
+fi
 case "$url" in
   https://github.com/example-org/blood/releases/latest)
     printf 'https://github.com/example-org/blood/releases'
@@ -573,4 +579,624 @@ leftover27=$(find "$tmp/tmp27" \( -name 'blood-tar*' -o -name 'blood-install*' \
 [ -z "$leftover27" ] || { echo "FAIL: left temp files after corrupt gzip: $leftover27" >&2; exit 1; }
 [ ! -e "$tmp/r27/toolchains/v0.0.95" ] || { echo "FAIL: left target on corrupt gzip" >&2; exit 1; }
 
-echo "ok: install_sh_test (27/27)"
+# 28. Staged blood that exits non-zero fails closed before publishing or swapping symlinks
+mkdir -p "$tmp/badbin28/std-store"
+printf '#!/bin/sh\necho "illegal instruction" >&2\nexit 132\n' > "$tmp/badbin28/blood"
+printf 'k2\n' > "$tmp/badbin28/std-store/sysroot.k2"
+chmod +x "$tmp/badbin28/blood"
+arch28="$tmp/blood-0.0.94-$host.tar.gz"
+tar -czf "$arch28" -C "$tmp/badbin28" blood std-store
+printf '%s  blood-0.0.94-%s.tar.gz\n' "$(sha_of "$arch28")" "$host" > "$tmp/SUMS28.txt"
+HOME="$fake_home" sh "$INSTALLER" --version 0.0.99 --root "$tmp/r28" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" >/dev/null
+rc28=0
+err28=$(HOME="$fake_home" sh "$INSTALLER" --version 0.0.94 --root "$tmp/r28" --archive "$arch28" --checksums "$tmp/SUMS28.txt" 2>&1) || rc28=$?
+[ "$rc28" -ne 0 ] || { echo "FAIL: crashing staged blood succeeded" >&2; exit 1; }
+printf '%s\n' "$err28" | grep -q "failed to run --version (exit 132" || { echo "FAIL: missing smoke exit diagnostic: $err28" >&2; exit 1; }
+[ ! -e "$tmp/r28/toolchains/v0.0.94" ] || { echo "FAIL: published crashing toolchain" >&2; exit 1; }
+[ "$(readlink "$tmp/r28/default")" = "toolchains/v0.0.99" ] || { echo "FAIL: default symlink changed after smoke failure" >&2; exit 1; }
+leftover28=$(find "$tmp/r28/toolchains" -name '.stage-*')
+[ -z "$leftover28" ] || { echo "FAIL: left staging dir after smoke failure: $leftover28" >&2; exit 1; }
+
+# 29. Staged blood with unexpected --version output fails closed; smoke check pins BLOOD_TOOLCHAIN=local
+mkdir -p "$tmp/empty29/std-store"
+printf '#!/bin/sh\nexit 0\n' > "$tmp/empty29/blood"
+printf 'k2\n' > "$tmp/empty29/std-store/sysroot.k2"
+chmod +x "$tmp/empty29/blood"
+arch29_bad="$tmp/blood-0.0.93-$host.tar.gz"
+tar -czf "$arch29_bad" -C "$tmp/empty29" blood std-store
+printf '%s  blood-0.0.93-%s.tar.gz\n' "$(sha_of "$arch29_bad")" "$host" > "$tmp/SUMS29_BAD.txt"
+rc29=0
+err29=$(HOME="$fake_home" sh "$INSTALLER" --version 0.0.93 --root "$tmp/r28" --archive "$arch29_bad" --checksums "$tmp/SUMS29_BAD.txt" 2>&1) || rc29=$?
+[ "$rc29" -ne 0 ] || { echo "FAIL: empty --version output succeeded" >&2; exit 1; }
+printf '%s\n' "$err29" | grep -q "unexpected output: <empty>" || { echo "FAIL: missing unexpected output diagnostic: $err29" >&2; exit 1; }
+[ "$(readlink "$tmp/r28/default")" = "toolchains/v0.0.99" ] || { echo "FAIL: default symlink changed after empty output" >&2; exit 1; }
+
+mkdir -p "$tmp/wrong29/std-store"
+printf '#!/bin/sh\necho "blood 0.0.1"\n' > "$tmp/wrong29/blood"
+printf 'k2\n' > "$tmp/wrong29/std-store/sysroot.k2"
+chmod +x "$tmp/wrong29/blood"
+arch29_wrong="$tmp/blood-0.0.91-$host.tar.gz"
+tar -czf "$arch29_wrong" -C "$tmp/wrong29" blood std-store
+printf '%s  blood-0.0.91-%s.tar.gz\n' "$(sha_of "$arch29_wrong")" "$host" > "$tmp/SUMS29_WRONG.txt"
+rc29w=0
+err29w=$(HOME="$fake_home" sh "$INSTALLER" --version 0.0.91 --root "$tmp/r28" --archive "$arch29_wrong" --checksums "$tmp/SUMS29_WRONG.txt" 2>&1) || rc29w=$?
+[ "$rc29w" -ne 0 ] || { echo "FAIL: mismatched --version output succeeded" >&2; exit 1; }
+printf '%s\n' "$err29w" | grep -q "unexpected output: blood 0.0.1" || { echo "FAIL: missing mismatched output diagnostic: $err29w" >&2; exit 1; }
+
+mkdir -p "$tmp/env29/std-store" "$tmp/reltmp29/ambient-tools"
+printf '#!/bin/sh\nexit 77\n' > "$tmp/reltmp29/ambient-tools/smoke-path-probe"
+chmod +x "$tmp/reltmp29/ambient-tools/smoke-path-probe"
+cat > "$tmp/env29/blood" <<'ENV29'
+#!/bin/sh
+[ "${BLOOD_TOOLCHAIN:-}" = local ] && [ "${BLOOD_TOOLCHAIN_AUTO:-}" = 0 ] && [ "${BLOOD_CALLS:-}" = off ] || exit 9
+[ -z "${BLOOD_HOME:-}" ] && [ -z "${BLOOD_DB:-}" ] && [ -z "${BLOOD_STD_STORE:-}" ] || exit 9
+case "$TMPDIR" in /*) ;; *) exit 10 ;; esac
+[ "$(pwd -P)" = "$TMPDIR" ] && [ "$HOME" = "$TMPDIR" ] && [ -n "$(find -P "$TMPDIR" -prune -perm 0700 -print)" ] || exit 11
+[ -z "${LD_LIBRARY_PATH:-}" ] && [ -z "${XDG_STATE_HOME:-}" ] && [ -z "${BLOOD_PROFILE_STATS_FD:-}" ] || exit 12
+if command -v smoke-path-probe >/dev/null 2>&1; then exit 13; fi
+echo "harmless loader warning" >&2
+echo "blood 0.0.92 (#abc123)"
+ENV29
+printf 'k2\n' > "$tmp/env29/std-store/sysroot.k2"
+chmod +x "$tmp/env29/blood"
+arch29_ok="$tmp/blood-0.0.92-$host.tar.gz"
+tar -czf "$arch29_ok" -C "$tmp/env29" blood std-store
+printf '%s  blood-0.0.92-%s.tar.gz\n' "$(sha_of "$arch29_ok")" "$host" > "$tmp/SUMS29_OK.txt"
+(cd "$tmp" && PATH="ambient-tools:$PATH" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}ambient-lib" \
+  TMPDIR=reltmp29 XDG_STATE_HOME=relative-state BLOOD_PROFILE_STATS_FD=9 \
+  BLOOD_TOOLCHAIN=9.9.9 BLOOD_TOOLCHAIN_AUTO=1 BLOOD_CALLS=on BLOOD_HOME="$tmp/bogus" \
+  BLOOD_DB="$tmp/bogus.db" BLOOD_STD_STORE="$tmp/bogus-std" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.92 --root "$tmp/r28" --archive "$arch29_ok" --checksums "$tmp/SUMS29_OK.txt" >/dev/null)
+[ "$(readlink "$tmp/r28/default")" = "toolchains/v0.0.92" ] || { echo "FAIL: valid env-isolated smoke install failed" >&2; exit 1; }
+[ ! -e "$tmp/r28/toolchains/v0.0.92/.smoke.err" ] || { echo "FAIL: left .smoke.err in published toolchain" >&2; exit 1; }
+
+# 30. Leftover compiler flock file (.install-<ver>.lock) does not block install.sh; non-dir .lock.d fails fast
+mkdir -p "$tmp/r30/toolchains" "$tmp/bin30"
+: > "$tmp/r30/toolchains/.install-0.0.99.lock"
+cat > "$tmp/bin30/sleep" <<'SLEEP30'
+#!/bin/sh
+echo "FAIL: sleep should not be called" >&2
+exit 99
+SLEEP30
+chmod +x "$tmp/bin30/sleep"
+PATH="$tmp/bin30:$PATH" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.99 --root "$tmp/r30" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" >/dev/null
+[ -x "$tmp/r30/toolchains/v0.0.99/blood" ] || { echo "FAIL: blocked by leftover .install-0.0.99.lock file" >&2; exit 1; }
+[ -f "$tmp/r30/toolchains/.install-0.0.99.lock" ] && [ ! -L "$tmp/r30/toolchains/.install-0.0.99.lock" ] || { echo "FAIL: disturbed compiler flock file" >&2; exit 1; }
+[ ! -e "$tmp/r30/toolchains/.install-0.0.99.lock.d" ] || { echo "FAIL: left .install-0.0.99.lock.d behind" >&2; exit 1; }
+mkdir -p "$tmp/r30b/toolchains" "$tmp/r30c/toolchains" "$tmp/r30c-target"
+: > "$tmp/r30b/toolchains/.install-0.0.99.lock.d"
+rc30b=0
+err30b=$(PATH="$tmp/bin30:$PATH" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.99 --root "$tmp/r30b" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" 2>&1) || rc30b=$?
+[ "$rc30b" -ne 0 ] || { echo "FAIL: succeeded despite non-directory .lock.d" >&2; exit 1; }
+printf '%s\n' "$err30b" | grep -q "exists and is not a directory" || { echo "FAIL: wrong non-dir lock.d diagnostic: $err30b" >&2; exit 1; }
+ln -s "$tmp/r30c-target" "$tmp/r30c/toolchains/.install-0.0.99.lock.d"
+rc30c=0
+err30c=$(PATH="$tmp/bin30:$PATH" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.99 --root "$tmp/r30c" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" 2>&1) || rc30c=$?
+[ "$rc30c" -ne 0 ] || { echo "FAIL: succeeded despite symlinked .lock.d" >&2; exit 1; }
+printf '%s\n' "$err30c" | grep -q "exists and is not a directory" || { echo "FAIL: wrong symlink lock.d diagnostic: $err30c" >&2; exit 1; }
+
+# 31. macOS with GNU-style mv on PATH (accepts -Tf, rejects -h) installs and upgrades atomically
+mkdir -p "$tmp/bin31" "$tmp/mac-fixture"
+acl31=""
+if [ "$host" = macos-arm64 ]; then
+  mkdir -p "$tmp/r31/bin" "$tmp/r31/toolchains"
+  chmod +a 'everyone allow list,add_file,search,add_subdirectory,delete_child,file_inherit,directory_inherit,only_inherit' "$tmp/r31" "$tmp/r31/bin"
+  acl31="$tmp/swap31-acl.log"
+  for tool31 in chmod stat; do
+    if gnu31=$(command -v "g$tool31"); then ln -s "$gnu31" "$tmp/bin31/$tool31"; fi
+  done
+fi
+if [ "$(uname -s)" = "Darwin" ] && [ -x /bin/mv ]; then
+  real_mv=/bin/mv
+else
+  real_mv=$(command -v mv)
+fi
+real_uname=$(command -v uname)
+host_mv_flag=""
+for _f31 in -Tf -hf; do
+  rm -rf -- "$tmp/probe31"
+  mkdir -p -- "$tmp/probe31/d"
+  : > "$tmp/probe31/f"
+  ln -s -- d "$tmp/probe31/dst"
+  ln -s -- f "$tmp/probe31/src"
+  if "$real_mv" "$_f31" -- "$tmp/probe31/src" "$tmp/probe31/dst" >/dev/null 2>&1 \
+    && [ ! -L "$tmp/probe31/src" ] \
+    && [ -L "$tmp/probe31/dst" ] \
+    && [ -f "$tmp/probe31/dst" ] \
+    && [ ! -L "$tmp/probe31/d/src" ]; then
+    host_mv_flag=$_f31
+    break
+  fi
+done
+rm -rf -- "$tmp/probe31"
+[ -n "$host_mv_flag" ] || { echo "FAIL: host mv ($real_mv) supports neither -Tf nor -hf" >&2; exit 1; }
+cat > "$tmp/bin31/uname" <<UNAME31
+#!/bin/sh
+case "\$*" in
+  -sm) printf 'Darwin arm64\n' ;;
+  -s) printf 'Darwin\n' ;;
+  -m) printf 'arm64\n' ;;
+  *) exec "$real_uname" "\$@" ;;
+esac
+UNAME31
+cat > "$tmp/bin31/mv" <<MV31
+#!/bin/sh
+printf '%s\n' "\$*" >> "\$MV31_LOG"
+case "\${1:-}" in
+  -Tf|-fT|-hf|-fh)
+    if [ -n "\${MV31_ACL_LOG:-}" ]; then
+      swap=\${3%/*}
+      case "\$swap" in */p) swap=\${swap%/p} ;; esac
+      /bin/ls -lde "\$swap" >> "\$MV31_ACL_LOG" || exit 1
+    fi
+    ;;
+esac
+case "\${1:-}" in
+  -h|-hf|-fh)
+    echo "mv: invalid option -- 'h'" >&2
+    exit 1
+    ;;
+  -Tf|-fT)
+    shift
+    exec "$real_mv" $host_mv_flag "\$@"
+    ;;
+  *)
+    exec "$real_mv" "\$@"
+    ;;
+esac
+MV31
+chmod +x "$tmp/bin31/uname" "$tmp/bin31/mv"
+arch99_mac="$tmp/mac-fixture/blood-0.0.99-macos-arm64.tar.gz"
+arch100_mac="$tmp/mac-fixture/blood-0.0.100-macos-arm64.tar.gz"
+cp "$arch99" "$arch99_mac"
+cp "$arch100" "$arch100_mac"
+printf '%s  blood-0.0.99-macos-arm64.tar.gz\n%s  blood-0.0.100-macos-arm64.tar.gz\n' \
+  "$(sha_of "$arch99_mac")" "$(sha_of "$arch100_mac")" > "$tmp/mac-fixture/SHA256SUMS.txt"
+: > "$tmp/mv31.log"
+MV31_LOG="$tmp/mv31.log" MV31_ACL_LOG="$acl31" PATH="$tmp/bin31:$PATH" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.99 --root "$tmp/r31" --archive "$arch99_mac" --checksums "$tmp/mac-fixture/SHA256SUMS.txt" >/dev/null
+[ "$(readlink "$tmp/r31/default")" = "toolchains/v0.0.99" ] || { echo "FAIL: GNU mv on Darwin failed initial default symlink" >&2; exit 1; }
+[ "$(readlink "$tmp/r31/bin/blood")" = "../default/blood" ] || { echo "FAIL: GNU mv on Darwin failed bin/blood symlink" >&2; exit 1; }
+probe31_1=$(grep -c '^-Tf -- .*/p/src ' "$tmp/mv31.log" || true)
+[ "$probe31_1" -eq 1 ] || { echo "FAIL: expected exactly 1 -Tf probe on initial install, got $probe31_1: $(cat "$tmp/mv31.log")" >&2; exit 1; }
+grep -q "^-Tf -- .*/link ${tmp_re}/r31/bin/blood\$" "$tmp/mv31.log" || { echo "FAIL: -Tf was not used for bin/blood: $(cat "$tmp/mv31.log")" >&2; exit 1; }
+grep -q "^-Tf -- .*/link ${tmp_re}/r31/bin/blood-dev\$" "$tmp/mv31.log" || { echo "FAIL: -Tf was not used for bin/blood-dev: $(cat "$tmp/mv31.log")" >&2; exit 1; }
+grep -q "^-Tf -- .*/link ${tmp_re}/r31/default\$" "$tmp/mv31.log" || { echo "FAIL: -Tf was not used for default: $(cat "$tmp/mv31.log")" >&2; exit 1; }
+! grep -q '^-hf ' "$tmp/mv31.log" || { echo "FAIL: unexpected -hf invocation after -Tf succeeded: $(cat "$tmp/mv31.log")" >&2; exit 1; }
+: > "$tmp/mv31.log"
+MV31_LOG="$tmp/mv31.log" MV31_ACL_LOG="$acl31" PATH="$tmp/bin31:$PATH" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.100 --root "$tmp/r31" --archive "$arch100_mac" --checksums "$tmp/mac-fixture/SHA256SUMS.txt" >/dev/null
+[ "$(readlink "$tmp/r31/default")" = "toolchains/v0.0.100" ] || { echo "FAIL: GNU mv on Darwin failed upgrade default symlink" >&2; exit 1; }
+[ ! -e "$tmp/r31/toolchains/v0.0.99/link" ] && [ ! -L "$tmp/r31/toolchains/v0.0.99/link" ] || { echo "FAIL: GNU mv on Darwin left stray link in v0.0.99" >&2; exit 1; }
+leftover31=$(find "$tmp/r31" -name '.tc-link.*')
+[ -z "$leftover31" ] || { echo "FAIL: GNU mv on Darwin left .tc-link.* behind: $leftover31" >&2; exit 1; }
+probe31_2=$(grep -c '^-Tf -- .*/p/src ' "$tmp/mv31.log" || true)
+[ "$probe31_2" -eq 1 ] || { echo "FAIL: expected exactly 1 -Tf probe on upgrade, got $probe31_2: $(cat "$tmp/mv31.log")" >&2; exit 1; }
+grep -q "^-Tf -- .*/link ${tmp_re}/r31/bin/blood\$" "$tmp/mv31.log" || { echo "FAIL: -Tf was not used for upgrade bin/blood: $(cat "$tmp/mv31.log")" >&2; exit 1; }
+grep -q "^-Tf -- .*/link ${tmp_re}/r31/default\$" "$tmp/mv31.log" || { echo "FAIL: -Tf was not used for upgrade default: $(cat "$tmp/mv31.log")" >&2; exit 1; }
+! grep -q '^-hf ' "$tmp/mv31.log" || { echo "FAIL: unexpected -hf invocation on upgrade: $(cat "$tmp/mv31.log")" >&2; exit 1; }
+if [ -n "$acl31" ]; then
+  [ -s "$acl31" ] || { echo "FAIL: did not inspect symlink temp permissions" >&2; exit 1; }
+  if grep -Eq '^[[:space:]]*[0-9]+:' "$acl31"; then
+    echo "FAIL: symlink temp directory inherited ACLs" >&2; exit 1
+  fi
+fi
+
+# 32. mv without -T and with -h acting as --help (exit 0 without moving) falls back cleanly to ln -sfn
+mkdir -p "$tmp/bin32"
+cat > "$tmp/bin32/mv" <<MV32
+#!/bin/sh
+case "\${1:-}" in
+  -Tf|-fT)
+    echo "mv: illegal option -- T" >&2
+    exit 1
+    ;;
+  -hf|-fh|-h)
+    echo "usage: mv source target"
+    exit 0
+    ;;
+  *)
+    exec "$real_mv" "\$@"
+    ;;
+esac
+MV32
+chmod +x "$tmp/bin32/mv"
+PATH="$tmp/bin32:$PATH" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.99 --root "$tmp/r32" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" >/dev/null
+[ "$(readlink "$tmp/r32/default")" = "toolchains/v0.0.99" ] || { echo "FAIL: fallback ln -sfn failed initial default symlink" >&2; exit 1; }
+PATH="$tmp/bin32:$PATH" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.100 --root "$tmp/r32" --archive "$arch100" --checksums "$tmp/SHA256SUMS.txt" >/dev/null
+[ "$(readlink "$tmp/r32/default")" = "toolchains/v0.0.100" ] || { echo "FAIL: fallback ln -sfn failed upgrade default symlink" >&2; exit 1; }
+[ ! -e "$tmp/r32/toolchains/v0.0.99/link" ] && [ ! -L "$tmp/r32/toolchains/v0.0.99/link" ] || { echo "FAIL: fallback ln -sfn left stray link in v0.0.99" >&2; exit 1; }
+leftover32=$(find "$tmp/r32" -name '.tc-link.*')
+[ -z "$leftover32" ] || { echo "FAIL: fallback ln -sfn left .tc-link.* behind: $leftover32" >&2; exit 1; }
+
+# 33. Nested-staging concurrent publish race (complete+match succeeds; incomplete, mismatch, or symlink dies)
+mkdir -p "$tmp/bin33"
+cat > "$tmp/bin33/mv" <<MV33
+#!/bin/sh
+if [ "\${1:-}" = "--" ] && [ \$# -eq 3 ]; then
+  case "\$2" in
+    */.stage-0.0.99.*)
+      case "\$3" in
+        */toolchains/v0.0.99)
+          case "\${MV33_MODE:-}" in
+            complete|interrupt)
+              mkdir -p "\$3/std-store" "\$3/payload"
+              printf '#!/bin/sh\necho "blood 0.0.99"\n' > "\$3/blood"
+              chmod +x "\$3/blood"
+              printf 'k2\n' > "\$3/std-store/sysroot.k2"
+              printf 'anomalyco/blood\n' > "\$3/.source-repo"
+              : > "\$3/.concurrent-winner"
+              : > "\$3/payload/keep"
+              ;;
+            incomplete)
+              mkdir -p "\$3"
+              ;;
+            mismatch)
+              mkdir -p "\$3/std-store"
+              printf '#!/bin/sh\necho "blood 0.0.99"\n' > "\$3/blood"
+              chmod +x "\$3/blood"
+              printf 'k2\n' > "\$3/std-store/sysroot.k2"
+              printf 'other-org/blood\n' > "\$3/.source-repo"
+              ;;
+            symlink)
+              ln -s "\$MV33_VICTIM" "\$3"
+              ;;
+          esac
+          if [ "\${MV33_MODE:-}" = interrupt ]; then
+            "$real_mv" "\$@" || exit \$?
+            kill -TERM "\$PPID"
+            exit 0
+          fi
+          ;;
+      esac
+      ;;
+  esac
+fi
+exec "$real_mv" "\$@"
+MV33
+chmod +x "$tmp/bin33/mv"
+
+out33a=$(MV33_MODE=complete PATH="$tmp/bin33:$PATH" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.99 --root "$tmp/r33a" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt")
+printf '%s\n' "$out33a" | grep -q "was installed concurrently at" || { echo "FAIL: 33a missing concurrent install message: $out33a" >&2; exit 1; }
+[ -f "$tmp/r33a/toolchains/v0.0.99/.concurrent-winner" ] || { echo "FAIL: 33a wiped concurrent winner" >&2; exit 1; }
+[ -f "$tmp/r33a/toolchains/v0.0.99/payload/keep" ] || { echo "FAIL: 33a removed winner's payload directory" >&2; exit 1; }
+[ "$(readlink "$tmp/r33a/default")" = "toolchains/v0.0.99" ] || { echo "FAIL: 33a did not update default symlink" >&2; exit 1; }
+leftover33a=$(find "$tmp/r33a/toolchains" -name '.stage-*' -o -name '.install-*.lock.d')
+[ -z "$leftover33a" ] || { echo "FAIL: 33a left staging/lock behind: $leftover33a" >&2; exit 1; }
+
+rc33b=0
+err33b=$(MV33_MODE=incomplete PATH="$tmp/bin33:$PATH" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.99 --root "$tmp/r33b" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" 2>&1) || rc33b=$?
+[ "$rc33b" -ne 0 ] || { echo "FAIL: 33b succeeded despite incomplete concurrent publish" >&2; exit 1; }
+printf '%s\n' "$err33b" | grep -q "concurrent installation raced while publishing" || { echo "FAIL: 33b wrong diagnostic: $err33b" >&2; exit 1; }
+leftover33b=$(find "$tmp/r33b/toolchains" -name '.stage-*' -o -name '.install-*.lock.d')
+[ -z "$leftover33b" ] || { echo "FAIL: 33b left staging/lock behind: $leftover33b" >&2; exit 1; }
+
+rc33c=0
+err33c=$(MV33_MODE=mismatch PATH="$tmp/bin33:$PATH" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.99 --root "$tmp/r33c" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" 2>&1) || rc33c=$?
+[ "$rc33c" -ne 0 ] || { echo "FAIL: 33c succeeded despite provenance mismatch in concurrent publish" >&2; exit 1; }
+printf '%s\n' "$err33c" | grep -q "concurrent installation raced while publishing" || { echo "FAIL: 33c wrong diagnostic: $err33c" >&2; exit 1; }
+leftover33c=$(find "$tmp/r33c/toolchains" -name '.stage-*' -o -name '.install-*.lock.d')
+[ -z "$leftover33c" ] || { echo "FAIL: 33c left staging/lock behind: $leftover33c" >&2; exit 1; }
+
+mkdir -p "$tmp/r33d-victim"
+: > "$tmp/r33d-victim/keep"
+rc33d=0
+err33d=$(MV33_MODE=symlink MV33_VICTIM="$tmp/r33d-victim" PATH="$tmp/bin33:$PATH" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.99 --root "$tmp/r33d" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" 2>&1) || rc33d=$?
+[ "$rc33d" -ne 0 ] || { echo "FAIL: 33d succeeded despite symlink race on target_dir" >&2; exit 1; }
+printf '%s\n' "$err33d" | grep -q "concurrent installation raced while publishing" || { echo "FAIL: 33d wrong diagnostic: $err33d" >&2; exit 1; }
+[ -f "$tmp/r33d-victim/keep" ] || { echo "FAIL: 33d removed existing file in symlink target directory" >&2; exit 1; }
+[ -n "$(find "$tmp/r33d-victim" -name '.stage-0.0.99.*')" ] || { echo "FAIL: 33d traversed symlink to remove nested staging dir" >&2; exit 1; }
+[ ! -e "$tmp/r33d/default" ] && [ ! -L "$tmp/r33d/default" ] || { echo "FAIL: 33d updated default symlink on symlink race" >&2; exit 1; }
+[ ! -e "$tmp/r33d/toolchains/.install-0.0.99.lock.d" ] || { echo "FAIL: 33d left lock behind" >&2; exit 1; }
+
+rc33e=0
+MV33_MODE=interrupt PATH="$tmp/bin33:$PATH" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.99 --root "$tmp/r33e" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" >/dev/null 2>&1 || rc33e=$?
+[ "$rc33e" -eq 143 ] || { echo "FAIL: 33e expected exit 143 on SIGTERM, got $rc33e" >&2; exit 1; }
+[ -f "$tmp/r33e/toolchains/v0.0.99/payload/keep" ] || { echo "FAIL: 33e damaged concurrent winner" >&2; exit 1; }
+leftover33e=$(find "$tmp/r33e/toolchains" -name '.stage-*' -o -name '.install-*.lock.d')
+[ -z "$leftover33e" ] || { echo "FAIL: 33e left staging/lock behind after SIGTERM: $leftover33e" >&2; exit 1; }
+[ ! -e "$tmp/r33e/default" ] && [ ! -L "$tmp/r33e/default" ] || { echo "FAIL: 33e updated default after SIGTERM" >&2; exit 1; }
+
+# 34. swap_tmp is cleaned up if mv fails after probing succeeds
+mkdir -p "$tmp/bin34"
+cat > "$tmp/bin34/mv" <<MV34
+#!/bin/sh
+printf '%s\n' "\$*" >> "\$MV34_LOG"
+case "\$*" in
+  *"/p/src "*)
+    if [ "\${1:-}" = "$host_mv_flag" ]; then
+      exec "$real_mv" "\$@"
+    fi
+    exit 1
+    ;;
+  -Tf\ *|-hf\ *)
+    echo "mv: simulated swap failure" >&2
+    exit 1
+    ;;
+  *)
+    exec "$real_mv" "\$@"
+    ;;
+esac
+MV34
+chmod +x "$tmp/bin34/mv"
+: > "$tmp/mv34.log"
+rc34=0
+err34=$(MV34_LOG="$tmp/mv34.log" PATH="$tmp/bin34:$PATH" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.99 --root "$tmp/r34" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" 2>&1) || rc34=$?
+[ "$rc34" -ne 0 ] || { echo "FAIL: 34 succeeded despite mv failure" >&2; exit 1; }
+printf '%s\n' "$err34" | grep -q "simulated swap failure" || { echo "FAIL: 34 wrong diagnostic: $err34" >&2; exit 1; }
+grep -q '/p/src ' "$tmp/mv34.log" || { echo "FAIL: 34 probe did not run" >&2; exit 1; }
+grep -q " ${tmp_re}/r34/bin/blood\$" "$tmp/mv34.log" || { echo "FAIL: 34 swap mv did not run" >&2; exit 1; }
+leftover34=$(find "$tmp/r34" -name '.tc-link.*')
+[ -z "$leftover34" ] || { echo "FAIL: 34 left swap_tmp .tc-link.* behind after mv failure: $leftover34" >&2; exit 1; }
+
+# 35. Replacing the caller's archive after hashing cannot change what is smoke-run or installed
+mkdir -p "$tmp/bin35" "$tmp/tmp35" "$tmp/replacement35/std-store"
+cat > "$tmp/replacement35/blood" <<'BLOOD35'
+#!/bin/sh
+: > "${0%/*}/.replacement-smoked"
+echo "blood 0.0.99 (replacement)"
+BLOOD35
+chmod +x "$tmp/replacement35/blood"
+printf 'k2\n' > "$tmp/replacement35/std-store/sysroot.k2"
+replacement35="$tmp/replacement35.tar.gz"
+tar -czf "$replacement35" -C "$tmp/replacement35" blood std-store
+real_tar35=$(command -v tar)
+if [ "$host" = macos-arm64 ]; then
+  chmod +a 'everyone allow list,add_file,search,add_subdirectory,delete_child,file_inherit,directory_inherit,only_inherit' "$tmp/tmp35"
+  cat > "$tmp/bin35/tar" <<'TAR35'
+#!/bin/sh
+set -eu
+find "$TMPDIR" -mindepth 1 -exec ls -lde {} + >> "$TEST_TEMP_ACLS"
+exec "$TEST_REAL_TAR" "$@"
+TAR35
+  chmod +x "$tmp/bin35/tar"
+fi
+source35="$tmp/local archive 35.tar.gz"
+cp "$arch99" "$source35"
+chmod 0666 "$source35"
+if command -v sha256sum >/dev/null 2>&1; then hash35=sha256sum; else hash35=shasum; fi
+real_hash35=$(command -v "$hash35")
+cat > "$tmp/bin35/$hash35" <<'HASH35'
+#!/bin/sh
+set -eu
+"$TEST_REAL_HASH" "$@"
+cp "$TEST_REPLACEMENT" "$TEST_ARCHIVE.swap"
+mv -f "$TEST_ARCHIVE.swap" "$TEST_ARCHIVE"
+HASH35
+chmod +x "$tmp/bin35/$hash35"
+(umask 000; PATH="$tmp/bin35:$PATH" TMPDIR="$tmp/tmp35" HOME="$fake_home" \
+  TEST_REAL_TAR="$real_tar35" TEST_TEMP_ACLS="$tmp/acl35.log" \
+  TEST_REAL_HASH="$real_hash35" TEST_REPLACEMENT="$replacement35" TEST_ARCHIVE="$source35" \
+  sh "$INSTALLER" --version 0.0.99 --no-default --root "$tmp/r35" --archive "$source35" --checksums "$tmp/SHA256SUMS.txt" >/dev/null)
+[ "$(sha_of "$source35")" = "$(sha_of "$replacement35")" ] || { echo "FAIL: caller's archive was not replaced" >&2; exit 1; }
+r35_dir="$tmp/r35/toolchains/v0.0.99"
+[ ! -e "$r35_dir/.replacement-smoked" ] || { echo "FAIL: smoke-ran the replacement archive" >&2; exit 1; }
+[ "$("$r35_dir/blood" --version)" = "blood 0.0.99" ] || { echo "FAIL: installed replacement archive after verifying original" >&2; exit 1; }
+[ "$(cat "$r35_dir/.archive-sha256")" = "$sha99" ] || { echo "FAIL: receipt did not match the verified archive" >&2; exit 1; }
+[ -z "$(ls -A "$tmp/tmp35")" ] || { echo "FAIL: left temporary files after archive swap" >&2; exit 1; }
+if [ "$host" = macos-arm64 ]; then
+  [ -s "$tmp/acl35.log" ] || { echo "FAIL: did not inspect temporary archive permissions" >&2; exit 1; }
+  if grep -Eq '^[[:space:]]*[0-9]+:' "$tmp/acl35.log"; then
+    echo "FAIL: temporary archive or derived tar files inherited ACLs" >&2; exit 1
+  fi
+fi
+
+# 36. Mocked downloads use one private directory before writing sums/archive and
+# throughout post-hash archive inspection, even with inherited Darwin ACLs.
+mkdir -p "$tmp/bin36" "$tmp/tmp36"
+chmod 1777 "$tmp/tmp36"
+acl36=""
+if [ "$host" = macos-arm64 ]; then
+  acl36="$tmp/acl36.log"
+  chmod +a 'everyone allow list,add_file,search,add_subdirectory,delete_child,file_inherit,directory_inherit,only_inherit' "$tmp/tmp36"
+fi
+cat > "$tmp/bin36/$hash35" <<'HASH36'
+#!/bin/sh
+set -eu
+"$TEST_REAL_HASH" "$@"
+for archive do :; done
+workspace=$(dirname "$archive")
+printf '%s\n' "$workspace" > "$TEST_WORKSPACE"
+if [ -n "$TEST_DOWNLOAD_ACLS" ]; then
+  ls -lde "$workspace" "$archive" "$workspace/SHA256SUMS.txt" >> "$TEST_DOWNLOAD_ACLS"
+fi
+# The hook runs as the installer; model the external writer only when the
+# fixture's known permissive ACL survived, or the directory is not mode 0700.
+if [ -z "$(find -P "$workspace" -prune -perm 0700 -print)" ] ||
+   { [ -n "$TEST_DOWNLOAD_ACLS" ] && grep -Eq '^[[:space:]]*[0-9]+:' "$TEST_DOWNLOAD_ACLS"; }; then
+  cp "$TEST_REPLACEMENT" "$archive.swap"
+  mv -f "$archive.swap" "$archive"
+  printf '%s\n' replaced > "$TEST_SWAP_RESULT"
+else
+  printf '%s\n' private > "$TEST_SWAP_RESULT"
+fi
+HASH36
+cat > "$tmp/bin36/tar" <<'TAR36'
+#!/bin/sh
+set -eu
+workspace=$(cat "$TEST_WORKSPACE")
+[ "$(find -P "$TMPDIR" -mindepth 1 -maxdepth 1 -print)" = "$workspace" ] || {
+  echo "FAIL: download or derived tar files escaped private temp directory" >&2; exit 1
+}
+if [ -n "$TEST_DOWNLOAD_ACLS" ]; then
+  find -P "$TMPDIR" -mindepth 1 -exec ls -lde {} + >> "$TEST_DOWNLOAD_ACLS"
+fi
+exec "$TEST_REAL_TAR" "$@"
+TAR36
+chmod +x "$tmp/bin36/$hash35" "$tmp/bin36/tar"
+(umask 000; PATH="$tmp/bin36:$tmp/bin25:$PATH" TMPDIR="$tmp/tmp36" HOME="$fake_home" \
+  TEST_LOG="$tmp/curl36.log" TEST_SUMS="$tmp/SHA256SUMS.txt" TEST_ARCH="$arch99" \
+  TEST_REAL_HASH="$real_hash35" TEST_REAL_TAR="$real_tar35" TEST_REPLACEMENT="$arch100" \
+  TEST_DOWNLOAD_ACLS="$acl36" TEST_WORKSPACE="$tmp/workspace36" TEST_SWAP_RESULT="$tmp/swap36" \
+  sh "$INSTALLER" --version 0.0.99 --repo example-org/blood --root "$tmp/r36" --no-default >/dev/null)
+[ "$(cat "$tmp/swap36")" = private ] || { echo "FAIL: downloaded archive exposed to post-hash replacement" >&2; exit 1; }
+[ "$("$tmp/r36/toolchains/v0.0.99/blood" --version)" = "blood 0.0.99" ] || { echo "FAIL: installed replacement download" >&2; exit 1; }
+[ "$(cat "$tmp/r36/toolchains/v0.0.99/.archive-sha256")" = "$sha99" ] || { echo "FAIL: downloaded archive receipt mismatch" >&2; exit 1; }
+[ -z "$(ls -A "$tmp/tmp36")" ] || { echo "FAIL: left downloaded temp files" >&2; exit 1; }
+if [ -n "$acl36" ]; then
+  [ -s "$acl36" ] || { echo "FAIL: did not inspect download permissions" >&2; exit 1; }
+  if grep -Eq '^[[:space:]]*[0-9]+:' "$acl36"; then
+    echo "FAIL: downloaded archive, sums or derived files inherited ACLs" >&2; exit 1
+  fi
+fi
+
+# 37. Swapping either local input to a device after the pathname checks must
+# fail before copying. Limit output even if the original unbounded copy returns.
+mkdir -p "$tmp/bin37" "$tmp/tmp37"
+real_find37=$(command -v find)
+cat > "$tmp/bin37/find" <<'FIND37'
+#!/bin/sh
+set -eu
+case " $* " in
+  *' -mindepth 1 -maxdepth 1 -print -quit '*)
+    if [ ! -e "$TEST_SWAPPED" ]; then
+      ln -sf /dev/zero "$TEST_INPUT"
+      : > "$TEST_SWAPPED"
+    fi
+    ;;
+esac
+exec "$TEST_REAL_FIND" "$@"
+FIND37
+chmod +x "$tmp/bin37/find"
+for kind in checksums archive; do
+  archive37="$tmp/arch37-$kind"
+  sums37="$tmp/sums37-$kind"
+  cp "$arch99" "$archive37"
+  cp "$tmp/SHA256SUMS.txt" "$sums37"
+  input37=$archive37
+  if [ "$kind" = checksums ]; then input37=$sums37; fi
+  rc37=0
+  err37=$(ulimit -f 1024; PATH="$tmp/bin37:$PATH" TMPDIR="$tmp/tmp37" HOME="$fake_home" \
+    TEST_REAL_FIND="$real_find37" TEST_INPUT="$input37" TEST_SWAPPED="$tmp/swapped37-$kind" \
+    sh "$INSTALLER" --version 0.0.99 --no-default --root "$tmp/r37-$kind" --archive "$archive37" --checksums "$sums37" 2>&1) || rc37=$?
+  if [ ! -e "$tmp/swapped37-$kind" ] || [ "$rc37" -eq 0 ] ||
+    ! printf '%s\n' "$err37" | grep -qF "$kind must be a regular file"; then
+    echo "FAIL: device $kind: $err37" >&2; exit 1
+  fi
+  [ ! -e "$tmp/r37-$kind" ] && [ -z "$(ls -A "$tmp/tmp37")" ] || { echo "FAIL: device $kind left files" >&2; exit 1; }
+done
+
+# 38. The opened length bounds the copy, and a size change after the read is
+# still rejected. Exercise both inputs, including all cleanup paths.
+mkdir -p "$tmp/bin38" "$tmp/tmp38"
+real_head38=$(command -v head)
+cat > "$tmp/bin38/head" <<'HEAD38'
+#!/bin/sh
+set -eu
+copy=0
+if [ -f "$TEST_COUNT" ]; then IFS= read -r copy < "$TEST_COUNT"; fi
+copy=$((copy + 1))
+printf '%s\n' "$copy" > "$TEST_COUNT"
+if [ "$copy" -ne "$TEST_COPY" ]; then exec "$TEST_REAL_HEAD" "$@"; fi
+if [ "$TEST_CHANGE" = grow ]; then
+  dd if=/dev/zero bs=65536 count=4 >> "$TEST_INPUT" 2>/dev/null
+fi
+"$TEST_REAL_HEAD" "$@"
+if [ "$TEST_CHANGE" = shrink ]; then : > "$TEST_INPUT"; fi
+set -- "$TMPDIR"/blood-install.*/"$TEST_SNAPSHOT"
+wc -c < "$1" > "$TEST_COPIED"
+HEAD38
+chmod +x "$tmp/bin38/head"
+for kind in checksums archive; do
+  for change in grow shrink; do
+    case38="$kind-$change"
+    archive38="$tmp/arch38-$case38"
+    sums38="$tmp/sums38-$case38"
+    cp "$arch99" "$archive38"
+    cp "$tmp/SHA256SUMS.txt" "$sums38"
+    if [ "$kind" = checksums ]; then
+      input38=$sums38; copy38=1; snapshot38=SHA256SUMS.txt
+    else
+      input38=$archive38; copy38=2; snapshot38="blood-0.0.99-$host.tar.gz"
+    fi
+    size38=$(wc -c < "$input38")
+    rc38=0
+    err38=$(PATH="$tmp/bin38:$PATH" TMPDIR="$tmp/tmp38" HOME="$fake_home" \
+      TEST_REAL_HEAD="$real_head38" TEST_COUNT="$tmp/count38-$case38" TEST_COPY="$copy38" \
+      TEST_CHANGE="$change" TEST_INPUT="$input38" TEST_SNAPSHOT="$snapshot38" TEST_COPIED="$tmp/copied38-$case38" \
+      sh "$INSTALLER" --version 0.0.99 --no-default --root "$tmp/r38-$case38" --archive "$archive38" --checksums "$sums38" 2>&1) || rc38=$?
+    if [ "$rc38" -eq 0 ] || ! printf '%s\n' "$err38" | grep -qF "$kind changed size while copying"; then
+      echo "FAIL: $case38: $err38" >&2; exit 1
+    fi
+    copied38=$(cat "$tmp/copied38-$case38")
+    expected38=$((size38 + 1))
+    if [ "$change" = shrink ]; then expected38=$((size38 + 0)); fi
+    [ "$copied38" -eq "$expected38" ] || { echo "FAIL: $case38 copied $copied38, expected $expected38" >&2; exit 1; }
+    [ ! -e "$tmp/r38-$case38" ] && [ -z "$(ls -A "$tmp/tmp38")" ] || { echo "FAIL: $case38 left files" >&2; exit 1; }
+  done
+done
+
+# 39. Reject oversized sparse regular inputs before copying them.
+mkdir -p "$tmp/tmp39"
+for kind in checksums archive; do
+  archive39="$tmp/arch39-$kind"
+  sums39="$tmp/sums39-$kind"
+  cp "$arch99" "$archive39"
+  cp "$tmp/SHA256SUMS.txt" "$sums39"
+  if [ "$kind" = checksums ]; then input39=$sums39; limit39=1048576
+  else input39=$archive39; limit39=536870912; fi
+  dd if=/dev/zero of="$input39" bs=1 count=1 seek="$limit39" 2>/dev/null
+  rc39=0
+  err39=$(ulimit -f 1024; TMPDIR="$tmp/tmp39" HOME="$fake_home" \
+    sh "$INSTALLER" --version 0.0.99 --no-default --root "$tmp/r39-$kind" --archive "$archive39" --checksums "$sums39" 2>&1) || rc39=$?
+  if [ "$rc39" -eq 0 ] || ! printf '%s\n' "$err39" | grep -qF "$kind exceeds maximum size of $limit39 bytes"; then
+    echo "FAIL: oversized $kind: $err39" >&2; exit 1
+  fi
+  [ ! -e "$tmp/r39-$kind" ] && [ -z "$(ls -A "$tmp/tmp39")" ] || { echo "FAIL: oversized $kind left files" >&2; exit 1; }
+done
+
+# 40. Keep the staged executable behind a private directory even when tar restores
+# a permissive "." entry or the staging parent has an inheritable Darwin ACL.
+mkdir -p "$tmp/bin40" "$tmp/p40/std-store" "$tmp/r40/toolchains"
+cat > "$tmp/p40/blood" <<'BLOOD40'
+#!/bin/sh
+: > "${0%/*}/.smoke-ran"
+echo "blood 0.0.90"
+BLOOD40
+chmod +x "$tmp/p40/blood"
+chmod 0777 "$tmp/p40"
+printf 'k2\n' > "$tmp/p40/std-store/sysroot.k2"
+arch40="$tmp/blood-0.0.90-$host.tar.gz"
+tar -czf "$arch40" -C "$tmp/p40" .
+printf '%s  blood-0.0.90-%s.tar.gz\n' "$(sha_of "$arch40")" "$host" > "$tmp/SUMS40.txt"
+if [ "$host" = macos-arm64 ]; then
+  chmod +a 'everyone allow list,add_file,search,add_subdirectory,delete_child,file_inherit,directory_inherit,only_inherit' "$tmp/r40/toolchains"
+fi
+cat > "$tmp/bin40/tar" <<'TAR40'
+#!/bin/sh
+set -eu
+"$TEST_REAL_TAR" "$@"
+case "$1" in
+  -x*)
+    stage=$(find -P "$TEST_TOOLCHAINS" -mindepth 1 -maxdepth 1 -type d -name '.stage-*')
+    [ -n "$stage" ] && [ -n "$(find -P "$stage" -prune -perm 0700 -print)" ] || {
+      echo "FAIL: tar left the executable exposed through the stage directory" >&2; exit 1
+    }
+    if [ "$TEST_HOST" = macos-arm64 ]; then
+      ls -lde "$stage" > "$TEST_STAGE_ACLS"
+      if grep -Eq '^[[:space:]]*[0-9]+:' "$TEST_STAGE_ACLS"; then
+        echo "FAIL: stage directory inherited ACLs" >&2; exit 1
+      fi
+    fi
+    ;;
+esac
+TAR40
+chmod +x "$tmp/bin40/tar"
+(umask 000; PATH="$tmp/bin40:$PATH" TEST_REAL_TAR="$real_tar35" TEST_TOOLCHAINS="$tmp/r40/toolchains" \
+  TEST_HOST="$host" TEST_STAGE_ACLS="$tmp/acl40.log" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.90 --no-default --root "$tmp/r40" --archive "$arch40" --checksums "$tmp/SUMS40.txt" >/dev/null)
+[ -f "$tmp/r40/toolchains/v0.0.90/.smoke-ran" ] || { echo "FAIL: did not smoke-run the staged executable" >&2; exit 1; }
+[ -z "$(find -P "$tmp/r40/toolchains" -name '.stage-*')" ] || { echo "FAIL: left private staging directory" >&2; exit 1; }
+
+echo "ok: install_sh_test (40/40)"
