@@ -91,6 +91,18 @@ events before routing common window events.
 
 Arrow keys, Enter, Tab, Escape and Backspace reach the app from a keyboard, a TV remote or a gamepad. A remote's select button (`AKEYCODE_DPAD_CENTER`) and a gamepad's A button arrive as Enter, so they press whatever the arrows focused.
 
+### BloodView
+
+Keep Android's predictive Back handling enabled. In every event reply, OR
+`ui.android.REQ_BACK` into `surface.requests(...)` while a sheet, menu or
+page can close. Handle Escape by dismissing the topmost layer first.
+The keyboard gets Back first. With the keyboard closed, the View queues
+Escape down and up on the app thread. Android can decide where Back goes
+even if that thread is busy. At the root, omit the bit so Android handles
+leaving the Activity with its normal animation.
+
+### NativeActivity
+
 Back arrives as Escape, so the `v.key(.Escape, ui.Mods {}, .CloseDialog)` that closes a dialog on desktop also closes it here. When no binding or `on_input` handler uses the press, Android gets it and leaves the activity. The answer travels in `REQ_HANDLED`, which `Surface.requests` sets for you; a `blood_android_event` that builds its reply by hand must set it too. A Back that ends in `cmds.quit()` also goes to Android, so the activity closes with the scene. While the soft keyboard is open, Back closes the keyboard first and the app doesn't see it.
 
 Android stops sending Back as a key when predictive back is on, which is the default for apps that target API 36. Set `android:enableOnBackInvokedCallback="false"` in the manifest to keep receiving it.

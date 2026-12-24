@@ -45,7 +45,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private static final int TICK = 1, RESIZE = 2, MOVE = 3, DOWN = 4, UP = 5, SCROLL = 6;
     private static final int BLUR = 12, FOCUS = 13;
     private static final int EDGES = 257, PINCH = 259;
-    private static final int FRAME = 1, SNAPSHOT = 4, DRAGGING = 16;
+    private static final int FRAME = 1, SNAPSHOT = 4, DRAGGING = 16, BACK = 32;
     private static final int BEGAN = 2, CHANGED = 3, ENDED = 5, CANCELLED = 6;
     private static final int PRECISE = 1 << 22;
     private final Choreographer clock = Choreographer.getInstance();
@@ -198,6 +198,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     @Override protected void onDetachedFromWindow() {
+        canGoBack = backDown = false;
+        updateBack();
         stopFrames();
         Handler owner = worker;
         worker = null;
@@ -205,6 +207,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             snapshot();
             if (token != 0) close(token);
             token = 0;
+            requestedBack = false;
             main.post(() -> {
                 // A quick reattach queues open behind close on this same thread.
                 if (worker == null && thread == owner.getLooper().getThread()) {
@@ -223,6 +226,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     @Override public void onVisibilityAggregated(boolean shown) {
         super.onVisibilityAggregated(shown);
         visible = shown;
+        updateBack();
         if (shown) requestFrame();
         else stopFrames();
     }
@@ -339,7 +343,44 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         while (!changingFocus && !pendingKeys.isEmpty()) dispatchKeyEvent(pendingKeys.removeFirst());
     }
 
+    private boolean canGoBack;
+    private boolean requestedBack;
+    private boolean backDown;
+    private android.window.OnBackInvokedCallback backCallback;
+
+    private void back() {
+        long time = System.nanoTime();
+        send(7, 0, 27, KeyEvent.KEYCODE_BACK, time, null);
+        send(18, 0, 27, KeyEvent.KEYCODE_BACK, time, null);
+    }
+
+    private void updateBack() {
+        if (Build.VERSION.SDK_INT < 33) return;
+        android.window.OnBackInvokedDispatcher dispatcher = findOnBackInvokedDispatcher();
+        if (dispatcher == null) return;
+        if (canGoBack && visible) {
+            if (backCallback != null) return;
+            backCallback = this::back;
+            dispatcher.registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback);
+        } else if (backCallback != null) {
+            dispatcher.unregisterOnBackInvokedCallback(backCallback);
+            backCallback = null;
+        }
+    }
+
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
+        if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+            if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0) {
+                backDown = canGoBack;
+            }
+            if (!backDown) return super.dispatchKeyEvent(e);
+            if (e.getAction() == KeyEvent.ACTION_UP) {
+                backDown = false;
+                if (!e.isCanceled()) back();
+            }
+            return true;
+        }
         if (changingFocus) {
             pendingKeys.addLast(new KeyEvent(e));
             return true;
@@ -383,10 +424,23 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private void dispatch(Handler owner, int kind, int mods, int a, int b, long ns, byte[] bytes) {
         int flags = event(token, kind, mods, a, b, ns, bytes, null);
         if ((flags & SNAPSHOT) != 0) snapshot();
+        reportBack(owner, flags);
         if (kind == DOWN) dragging = (flags & DRAGGING) != 0;
         if ((flags & FRAME) != 0) post(() -> {
             if (worker == owner) requestFrame();
         });
+    }
+
+    private void reportBack(Handler owner, int flags) {
+        boolean enabled = (flags & BACK) != 0;
+        if (enabled != requestedBack) {
+            requestedBack = enabled;
+            main.post(() -> {
+                if (worker != owner) return;
+                canGoBack = enabled;
+                updateBack();
+            });
+        }
     }
 
     /**
@@ -430,6 +484,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             boolean moving = !fling.isFinished();
             int flags = visible && ready && configured ? event(token, TICK, 0, 0, 0, ns, null, live) : 0;
             if ((flags & SNAPSHOT) != 0) snapshot();
+            if (visible && ready) reportBack(owner, flags);
             byte[] tree = reader.enabled && visible && ready ? readerState(token) : null;
             byte[] state = (flags & 2) != 0 ? editorState(token) : null;
             android.graphics.Typeface font = state == null ? null : typeface(token, state[68] & 255);
