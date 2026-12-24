@@ -683,23 +683,29 @@ while IFS= read -r cf; do
   esac
   if is_test_file "$cf"; then continue; fi
   case $cf in
+    # Shared triggers: keep std_archive/filter.blood before std_archive/* below.
     compiler/emit/shard/*|compiler/emit/object_receipt.blood|compiler/emit/cc_digest.blood|\
-    compiler/emit/cc/objcache.blood|compiler/emit/unit_ir_cache.blood|compiler/emit/unit_ir_cache/*|\
-    compiler/emit/direct/bucket/cache.blood|compiler/emit/dev/projection.blood|\
-    compiler/emit/std_archive/filter.blood|compiler/emit/types.blood|compiler/emit/glue.blood|\
+    compiler/emit/cc/objcache.blood|compiler/emit/frozen_ctx.blood|\
+    compiler/emit/unit_ir_cache.blood|compiler/emit/unit_ir_cache/*|\
+    compiler/emit/direct/bucket/cache.blood|compiler/emit/direct/bucket/buf_facts.blood|\
+    compiler/emit/direct/leaves.blood|compiler/emit/std_archive/filter.blood|\
+    compiler/query/closed_bundle.blood)
+      pick "compiler/emit/cache_key_prop_tests.blood"
+      pick "compiler/drive/build/ref_swap_tests.blood"
+      pick "compiler/drive/build/incremental_diff_tests.blood"
+      ;;
+    # Property-only triggers: key helpers, size-recipe tag, worker threshold, and shared types.
+    compiler/emit/cc/ir.blood|compiler/emit/direct/bucket/global_buf.blood|\
+    compiler/emit/dev/projection.blood|compiler/emit/types.blood|compiler/emit/glue.blood|\
     compiler/bir/symbol_id.blood)
       pick "compiler/emit/cache_key_prop_tests.blood"
       ;;
-  esac
-  case $cf in
-    compiler/emit/shard/*|compiler/emit/object_receipt.blood|compiler/emit/cc_digest.blood|\
-    compiler/emit/cc/objcache.blood|compiler/emit/unit_ir_cache.blood|compiler/emit/unit_ir_cache/*|\
-    compiler/emit/direct/bucket/cache.blood|compiler/emit/direct/leaves.blood|\
+    # Driver differential triggers: object publish/receipts, build products, checkout, close, verdicts.
     compiler/emit/direct/receipt.blood|compiler/emit/direct/publish.blood|compiler/emit/build.blood|\
     compiler/emit/std_archive/*|compiler/drive/build/product/*|\
     compiler/drive/test_run/verdicts.blood|compiler/drive/test_run/replay.blood|\
     compiler/drive/test_run/graph.blood|compiler/drive/session/checkout/*|\
-    compiler/query/closed_bundle.blood|compiler/query/close.blood|compiler/query/close/*)
+    compiler/query/close.blood|compiler/query/close/*)
       pick "compiler/drive/build/ref_swap_tests.blood"
       pick "compiler/drive/build/incremental_diff_tests.blood"
       ;;
