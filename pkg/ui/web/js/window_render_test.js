@@ -1833,7 +1833,7 @@ function makeMockWindow() {
   ])
 }
 
-// 20. render.js WebGPU quadPass (staging, growth, destroy) and overlayDirty transitions (WebGPU + Canvas 2D).
+// 20. render.js WebGPU shapePass (staging, growth, destroy) and overlayDirty transitions (WebGPU + Canvas 2D).
 {
   const origGpu = Object.getOwnPropertyDescriptor(globalThis.navigator ?? {}, 'gpu')
   const origFetch = globalThis.fetch
@@ -2195,7 +2195,7 @@ function makeMockWindow() {
   })
 }
 
-// 23. render.js WebGPU quadPass and hasOverlayQuads drop OOB QUAD_CLIP_INDEX quads and preserve the fast path.
+// 23. render.js WebGPU shapePass and hasOverlayQuads drop OOB QUAD_CLIP_INDEX quads and preserve the fast path.
 {
   const origGpu = Object.getOwnPropertyDescriptor(globalThis.navigator ?? {}, 'gpu')
   const origFetch = globalThis.fetch
@@ -3611,7 +3611,7 @@ function makeMockWindow() {
 }
 
 // 28. render.js isSuppressedQuad matches own_clip/layer/style for focused textField marks and
-//     exact gpu_encode.blood focus-ring geometry across Canvas 2D, WebGPU quadPass, and hasOverlayQuads.
+//     exact gpu_encode.blood focus-ring geometry across Canvas 2D, WebGPU shapePass, and hasOverlayQuads.
 {
   const QUAD_SQUIRCLE = 1
   const QUAD_FROST = 16
@@ -3720,7 +3720,7 @@ function makeMockWindow() {
   drawQuads2d(ptr2d.ctx, { quads: quads5, count: 5, clips: clipBytes, clipCount: 3, focus: 1n, controls, pointerFocus: true }, 300, 200, 1)
   assert.deepEqual(ptr2d.ops.filter(o => o.op === 'fill').map(o => o.x), [20, 196])
 
-  // WebGPU quadPass compacts away suppressed quads and keeps direct upload when nothing is suppressed.
+  // WebGPU shapePass compacts away suppressed quads and keeps direct upload when nothing is suppressed.
   const origGpu = Object.getOwnPropertyDescriptor(globalThis.navigator ?? {}, 'gpu')
   const origFetch = globalThis.fetch
   const origUsage = globalThis.GPUBufferUsage
