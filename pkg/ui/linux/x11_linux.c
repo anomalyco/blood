@@ -1318,9 +1318,12 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
         } else if (type == XCB_FOCUS_IN || type == XCB_FOCUS_OUT) {
             s->x11_has_rel = false;
             compose_reset(s);
-            // A keyboard grab (a menu, a WM drag) or the pointer's own focus moves no window focus.
+            // A transient grab/ungrab (menu, WM key grab) or pointer-only focus moves no window
+            // focus; WHILE_GRABBED carries a real focus change issued during a WM key grab.
             const xcb_focus_in_event_t *fe = (const xcb_focus_in_event_t *)ev;
-            if (!s->no_key && fe->mode == XCB_NOTIFY_MODE_NORMAL && fe->detail != XCB_NOTIFY_DETAIL_POINTER) {
+            if (!s->no_key
+                && (fe->mode == XCB_NOTIFY_MODE_NORMAL || fe->mode == XCB_NOTIFY_MODE_WHILE_GRABBED)
+                && fe->detail != XCB_NOTIFY_DETAIL_POINTER) {
                 set_focus(s, type == XCB_FOCUS_IN);
             }
         } else if (type == XCB_MOTION_NOTIFY) {
