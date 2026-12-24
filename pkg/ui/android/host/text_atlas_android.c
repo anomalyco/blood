@@ -154,8 +154,8 @@ static bool shelf_alloc(BloodAndroidTextAtlas *a, uint32_t w, uint32_t h,
     a->shelf_y = row_y;
     a->shelf_h = (h > row_h) ? h : row_h;
     if (row_y < a->dirty_top) a->dirty_top = row_y;
-    // Upload one transparent row under color runs for bilinear filtering.
-    uint32_t bottom = row_y + h + (a->stride == 4u);
+    // Upload one transparent row under every run for bilinear filtering.
+    uint32_t bottom = row_y + h + 1u;
     if (bottom > a->dirty_bot) a->dirty_bot = bottom;
     *out_x = cur_x;
     *out_y = row_y;
@@ -479,8 +479,9 @@ static BloodAndroidTextAtlas *create_atlas(uint32_t dim, float scale,
     a->shelf_y = 1u;
     a->key_cap = BLOOD_ATLAS_KEY_ARENA_CAP;
     a->dirty_top = 0u;
-    // The lazy color plane only needs rows touched by a run, even on first upload.
-    a->dirty_bot = color ? 0u : a->height;
+    // Only upload rows touched by a run; keep row 0 dirty on the mask plane so
+    // its first upload still transitions the Vulkan image on a color-only frame.
+    a->dirty_bot = color ? 0u : 1u;
     a->generation = 1uLL;
     return a;
 }
@@ -496,12 +497,14 @@ void blood_android_text_atlas_destroy(BloodAndroidTextAtlas *a) {
 
 static void clear_plane(BloodAndroidTextAtlas *a) {
     if (a == NULL) return;
-    memset(a->pixels, 0, (size_t)a->dim * a->height * a->stride);
+    uint32_t used = a->shelf_y + a->shelf_h + 1u;
+    if (used > a->height) used = a->height;
+    memset(a->pixels, 0, (size_t)a->dim * used * a->stride);
     a->cursor_x = 1u;
     a->shelf_y = 1u;
     a->shelf_h = 0u;
     a->dirty_top = 0u;
-    a->dirty_bot = a->stride == 4u ? 0u : a->height;
+    a->dirty_bot = a->stride == 4u ? 0u : 1u;
     memset(a->entries, 0, sizeof(a->entries));
     a->entry_count = 0u;
     a->key_used = 0u;
