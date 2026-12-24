@@ -34,6 +34,122 @@ const SECURITY_HEADERS: Record<string, string> = {
   ].join("; "),
 }
 
+const WATCH_ORIGIN = "https://blood-watch.kit-langton.workers.dev"
+const WATCH_REQUEST_HEADERS = ["If-None-Match", "If-Modified-Since"]
+const WATCH_RESPONSE_HEADERS = [
+  "Content-Type",
+  "Cache-Control",
+  "ETag",
+  "Last-Modified",
+  "Content-Disposition",
+  "Access-Control-Allow-Origin",
+  "Vary",
+]
+
+function isWatchPath(pathname: string): boolean {
+  return pathname === "/watch" || pathname.startsWith("/watch/")
+}
+
+function applySecurityHeaders(headers: Headers, canonicalHost: string): void {
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
+    headers.set(k, v)
+  }
+  if (canonicalHost !== "blood-lang.org") {
+    headers.set("X-Robots-Tag", "noindex, nofollow")
+  }
+}
+
+function watchRedirect(location: string, status: number, canonicalHost: string): Response {
+  const headers = new Headers({ Location: location })
+  applySecurityHeaders(headers, canonicalHost)
+  return new Response(null, { status, headers })
+}
+
+function watchError(
+  status: number,
+  body: string,
+  method: string,
+  canonicalHost: string,
+  extra?: Record<string, string>,
+): Response {
+  const headers = new Headers({
+    "Content-Type": "text/plain; charset=utf-8",
+    "Cache-Control": "no-store",
+    ...extra,
+  })
+  applySecurityHeaders(headers, canonicalHost)
+  return new Response(method === "HEAD" ? null : body, { status, headers })
+}
+
+async function discardBody(res: Response): Promise<void> {
+  await res.body?.cancel().catch(() => {})
+}
+
+async function proxyWatch(request: Request, url: URL, canonicalHost: string): Promise<Response> {
+  const unavailable = () => watchError(502, "Upstream Blood Watch unavailable\n", request.method, canonicalHost)
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return watchError(405, "Method not allowed\n", request.method, canonicalHost, { Allow: "GET, HEAD" })
+  }
+  if (url.pathname === "/watch") {
+    const next = new URL(url.toString())
+    next.pathname = "/watch/"
+    return watchRedirect(next.toString(), 301, canonicalHost)
+  }
+
+  // `url.pathname` is already WHATWG-normalized and starts with "/watch/", so `target` stays on
+  // WATCH_ORIGIN under /watch/. Omit query parameters because filters run client-side.
+  const target = new URL(url.pathname, WATCH_ORIGIN)
+
+  const reqHeaders = new Headers({ "User-Agent": canonicalHost })
+  for (const name of WATCH_REQUEST_HEADERS) {
+    const value = request.headers.get(name)
+    if (value) reqHeaders.set(name, value)
+  }
+
+  let res: Response
+  try {
+    res = await fetch(target.toString(), {
+      method: request.method,
+      headers: reqHeaders,
+      redirect: "manual",
+    })
+  } catch {
+    return unavailable()
+  }
+
+  if (res.status === 301 || res.status === 302 || res.status === 307 || res.status === 308) {
+    await discardBody(res)
+    const location = res.headers.get("Location")
+    const resolved = location && URL.canParse(location, target) ? new URL(location, target) : null
+    if (resolved && resolved.origin === WATCH_ORIGIN && isWatchPath(resolved.pathname)) {
+      const next = new URL(resolved.pathname === "/watch" ? "/watch/" : resolved.pathname, url.origin)
+      next.search = url.search
+      return watchRedirect(next.toString(), res.status, canonicalHost)
+    }
+    return unavailable()
+  }
+
+  if (res.status !== 200 && res.status !== 304 && res.status !== 404) {
+    await discardBody(res)
+    return unavailable()
+  }
+
+  const headers = new Headers()
+  for (const name of WATCH_RESPONSE_HEADERS) {
+    const value = res.headers.get(name)
+    if (value) headers.set(name, value)
+  }
+  applySecurityHeaders(headers, canonicalHost)
+
+  const noBody = request.method === "HEAD" || res.status === 304
+  if (noBody) await discardBody(res)
+  return new Response(noBody ? null : res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers,
+  })
+}
+
 function redirectToCanonical(url: URL, host: string): Response {
   const next = new URL(url.toString())
   next.protocol = "https:"
@@ -68,6 +184,10 @@ export default {
       })
     }
 
+    if (isWatchPath(url.pathname)) {
+      return proxyWatch(request, url, env.CANONICAL_HOST)
+    }
+
     const response = await env.ASSETS.fetch(request)
     const headers = new Headers(response.headers)
     const contentType = headers.get("Content-Type") ?? ""
@@ -78,13 +198,7 @@ export default {
       headers.set("Cache-Control", "public, max-age=0, must-revalidate")
     }
 
-    for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
-      headers.set(k, v)
-    }
-
-    if (env.CANONICAL_HOST !== "blood-lang.org") {
-      headers.set("X-Robots-Tag", "noindex, nofollow")
-    }
+    applySecurityHeaders(headers, env.CANONICAL_HOST)
 
     return new Response(response.body, {
       status: response.status,
