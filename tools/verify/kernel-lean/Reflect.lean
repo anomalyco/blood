@@ -784,6 +784,79 @@ theorem nat_add_eq (a b : Nat) : Int.ofNat (Nat.add a b) = Int.ofNat a + Int.ofN
 theorem nat_mul_eq (a b : Nat) : Int.ofNat (Nat.mul a b) = Int.ofNat a * Int.ofNat b := rfl
 theorem nat_sub_eq {a b : Nat} (h : b ≤ a) : Int.ofNat (Nat.sub a b) - (Int.ofNat a - Int.ofNat b) = 0 := by
   change ((a - b : Nat) : Int) - ((a : Int) - (b : Int)) = 0; omega
+theorem nat_sub_ge (a b : Nat) : 0 ≤ Int.ofNat (Nat.sub a b) - (Int.ofNat a - Int.ofNat b) := by
+  change (0 : Int) ≤ ((a - b : Nat) : Int) - ((a : Int) - (b : Int)); omega
+theorem nat_sub_le (a b : Nat) : 0 ≤ Int.ofNat a - Int.ofNat (Nat.sub a b) := by
+  change (0 : Int) ≤ (a : Int) - ((a - b : Nat) : Int); omega
+theorem nat_to_ble_false {a b : Nat} (h : 0 ≤ Int.ofNat a - Int.ofNat b - 1) : Nat.ble a b = false := by
+  simp [Int.ofNat_eq_natCast] at h
+  cases hb : Nat.ble a b with
+  | false => rfl
+  | true => have := Nat.le_of_ble_eq_true hb; omega
+theorem nat_of_not_le {a b : Nat} (h : ¬ Nat.le a b) : 0 ≤ Int.ofNat a - Int.ofNat b - 1 := by
+  have h' : ¬ (a ≤ b) := h; simp [Int.ofNat_eq_natCast]; omega
+theorem nat_of_not_lt {a b : Nat} (h : ¬ Nat.lt a b) : 0 ≤ Int.ofNat a - Int.ofNat b := by
+  have h' : ¬ (a < b) := h; simp [Int.ofNat_eq_natCast]; omega
+theorem nat_ne_of_beq_false {a b : Nat} (h : Nat.beq a b = false) : ¬ (a = b) := by
+  intro heq; subst heq; simp [Nat.beq_refl] at h
+theorem nat_beq_false_of_ne {a b : Nat} (h : ¬ (a = b)) : Nat.beq a b = false := by
+  cases hb : Nat.beq a b with
+  | false => rfl
+  | true => exact False.elim (h (Nat.eq_of_beq_eq_true hb))
+theorem nat_of_beq_false_or {a b : Nat} (h : Nat.beq a b = false) : Nat.lt a b ∨ Nat.lt b a := by
+  have hne := nat_ne_of_beq_false h; change a < b ∨ b < a; omega
+theorem nat_lt_or_gt_of_ne {a b : Nat} (h : ¬ (a = b)) : Nat.lt a b ∨ Nat.lt b a := by
+  change a < b ∨ b < a; omega
+theorem nat_div_mod_eq (a b : Nat) :
+    Int.ofNat b * Int.ofNat (Nat.div a b) + Int.ofNat (Nat.mod a b) - Int.ofNat a = 0 := by
+  have h := Nat.div_add_mod a b
+  change (b : Int) * ((a / b : Nat) : Int) + ((a % b : Nat) : Int) - (a : Int) = 0
+  have h' : ((b * (a / b) + a % b : Nat) : Int) = (a : Int) := congrArg Nat.cast h
+  push_cast at h'; omega
+theorem nat_mod_lt_of_lt {a b : Nat} (h : Nat.lt 0 b) :
+    0 ≤ Int.ofNat b - Int.ofNat (Nat.mod a b) - 1 := by
+  have hm := Nat.mod_lt a h
+  change (0 : Int) ≤ (b : Int) - ((a % b : Nat) : Int) - 1; omega
+theorem nat_mod_lt_of_pos (a b : Nat) (h : Nat.ble 1 b = true) :
+    0 ≤ Int.ofNat b - Int.ofNat (Nat.mod a b) - 1 :=
+  nat_mod_lt_of_lt (Nat.le_of_ble_eq_true h)
+theorem nat_mod_eq_of_lt {a b : Nat} (h : Nat.lt a b) : Nat.mod a b = a := Nat.mod_eq_of_lt h
+theorem nat_land_mask (a k : Nat) : Nat.land a (Nat.sub (Nat.pow 2 k) 1) = Nat.mod a (Nat.pow 2 k) :=
+  Nat.and_two_pow_sub_one_eq_mod a k
+theorem nat_land_le_right (a b : Nat) : Nat.le (Nat.land a b) b := Nat.and_le_right
+theorem nat_land_zero (a : Nat) : Nat.land a 0 = 0 := Nat.and_zero a
+theorem nat_lor_zero (a : Nat) : Nat.lor a 0 = a := Nat.or_zero a
+theorem nat_zero_lor (a : Nat) : Nat.lor 0 a = a := Nat.zero_or a
+theorem nat_xor_self (a : Nat) : Nat.xor a a = 0 := Nat.xor_self a
+theorem nat_xor_zero (a : Nat) : Nat.xor a 0 = a := Nat.xor_zero a
+theorem nat_shiftLeft_eq (a k : Nat) : Nat.shiftLeft a k = Nat.mul a (Nat.pow 2 k) :=
+  Nat.shiftLeft_eq a k
+theorem nat_shiftRight_eq (a k : Nat) : Nat.shiftRight a k = Nat.div a (Nat.pow 2 k) :=
+  Nat.shiftRight_eq_div_pow a k
+theorem nat_lor_add_of_lt (m a k : Nat) (h : Nat.lt a (Nat.pow 2 k)) :
+    Nat.lor (Nat.mul m (Nat.pow 2 k)) a = Nat.add (Nat.mul m (Nat.pow 2 k)) a := by
+  have h' : a < 2 ^ k := h
+  change (m * 2 ^ k) ||| a = m * 2 ^ k + a
+  rw [Nat.mul_comm]
+  exact (Nat.two_pow_add_eq_or_of_lt (i := k) (a := m) (b := a) h').symm
+theorem nat_land_all_ones (a k : Nat) (h : Nat.lt a (Nat.pow 2 k)) :
+    Nat.land a (Nat.sub (Nat.pow 2 k) 1) = a := by
+  rw [nat_land_mask]; exact Nat.mod_eq_of_lt h
+
+/-- Structurally recursive bounded universal checker for small-domain `Nat` predicates (e.g. `u8`). -/
+def natForallLt : Nat → (Nat → Bool) → Bool
+  | 0, _ => true
+  | n + 1, p => p n && natForallLt n p
+
+theorem natForallLt_sound {n : Nat} {p : Nat → Bool} (h : natForallLt n p = true)
+    {x : Nat} (hx : Nat.lt x n) : p x = true := by
+  induction n with
+  | zero => exact False.elim (Nat.not_lt_zero x hx)
+  | succ k ih =>
+    simp only [natForallLt, Bool.and_eq_true] at h
+    cases Nat.eq_or_lt_of_le (Nat.le_of_lt_succ hx) with
+    | inl heq => subst heq; exact h.1
+    | inr hlt => exact ih h.2 hlt
 
 -- Smoke test: `ring_eq` and `check_sound` reduce purely by `rfl` (NO `ofReduceBool`!).
 example (x y : Int) : (x + y) * (x - y) = x * x - y * y :=

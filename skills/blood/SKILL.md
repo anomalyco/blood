@@ -106,7 +106,7 @@ Add a `Dep` instead of reimplementing (`blood guide packages` says what each one
 - **Text:** `pkg/regex` `pkg/diff` `pkg/fuzzy` `pkg/syntax` `pkg/grammar` `pkg/tree_sitter` `pkg/ansi`
 - **UI/media:** `pkg/ui` `pkg/tui` `pkg/terminal` `pkg/vt` `pkg/pty` `pkg/image` `pkg/audio` `pkg/flac` `pkg/ffv1` `pkg/color` `pkg/gpu` `pkg/shader` `pkg/materials` `pkg/motion` `pkg/noise`
 - **Math/crypto/time:** `pkg/math` `pkg/blas` `pkg/uint` `pkg/kmeans` `pkg/bls` `pkg/kzg` `pkg/merkle` `pkg/secp256k1` `pkg/time` `pkg/timeline` `pkg/schedule` `pkg/decimal` `pkg/rational`
-- **OS/tooling:** `pkg/core` `pkg/abi` `pkg/objc` `pkg/jni` `pkg/log` `pkg/pool` `pkg/walk` `pkg/watch` `pkg/verify` `pkg/metrics` `pkg/otel` `pkg/lua`
+- **OS/tooling:** `pkg/core` `pkg/abi` `pkg/objc` `pkg/jni` `pkg/log` `pkg/pool` `pkg/walk` `pkg/watch` `pkg/verify` `pkg/proof` `pkg/metrics` `pkg/otel` `pkg/lua`
 
 ## A project
 
@@ -137,7 +137,7 @@ No stutter (`csv.parse`), `Owner.Companion`, `Error`/`Owner.Error`/`FooError`, `
 |---|---|
 | Start, learn, inspect | `new [PATH] [--name PKG] [--lib \| --workspace]` / `guide [topic\|list]` / `show [--sig \| --docs \| --callers \| --expanded] SYM...` |
 | Bind the checkout | `load DIR` (a plain load checks the whole checkout) |
-| Types, ownership, lints and proofs | `check [PATH\|SYM...]` / `lint [--fix [--dry-run]] [--dead [--entry NAME]...] [NAME\|FILE...]` / `prove [PATH\|SYM...] [--mutate] [--no-cache] [--allow-assumed] [--write-lock PATH] [--check-lock PATH] [--dump-bir]` |
+| Types, ownership, lints and proofs | `check [PATH\|SYM...]` / `lint [--fix [--dry-run]] [--dead [--entry NAME]...] [NAME\|FILE...]` / `prove [PATH\|SYM...] [--cic] [--bproof PATH] [--export-lean PATH] [--proofs PATH] [--mutate] [--check-lock PATH]` |
 | Signatures and structure | `map [PATH\|GLOB...] [--sig] [--docs] [--all] [--deps] [--outline] [--kind fn\|type\|trait\|impl\|test]` |
 | Tests | `test [TARGET...] [-k TEXT] [--all-reaching] [--list] [--dev \| --release] [--guard[=underflow]] [--seed N \| --seeds N\|START:COUNT \| --fuzz N\|Ns \| --replay TOKEN] [--trials N] [--shrink-probes N] [--engine vm\|native] [--trace] [--timeout SEC\|TEST=SEC]... [--show-output] [--update] [--slowest N]` |
 | Build and measure | `build [ENTRY] [-o OUT] [--dev] [--emit exe\|dylib\|cdylib\|staticlib\|ir] [--target TRIPLE]` / `build --std-store DIR` / `run [--dev \| --release] [--symbols] [--target TRIPLE] [ENTRY \| FILE.blood] [-- ARGS...]` / `bench [-k SUBSTR] [--compare REF]` / `profile ENTRY [--alloc] [--heap-live] [--compare TAG\|PATH]` |

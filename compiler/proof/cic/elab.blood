@@ -1,0 +1,1110 @@
+/// Pure-Blood contract elaborator: turns K2-typechecked `requires` / `ensures`
+/// and `@verify.Contract(pre: ..., post: ..., total: ...)` predicates (plus
+/// pure, non-recursive helper functions) directly into closed pCIC definitions
+/// `Specs.<sym>.pre` and `Specs.<sym>.post` inside `pkg/proof.Env`.
+///
+/// Zero new keywords, zero twin spec language: the exact same pure Blood
+/// functions run in `blood test` against external oracle vectors and compile
+/// into implementation-independent `Specs.*` constants locked by `SPEC_LOCK`.
+///
+/// Anti-cheating & fail-closed rules:
+/// - Rejects any `pre`, `post`, or helper with `needs`, `fails`, or recursion.
+/// - Rejects any `pre`, `post`, or helper calling `sym` itself (prevents
+///   tautological `ret == target(x)` specs).
+/// - Rejects targets with neither `ensures` nor `@verify.Contract(post: ...)`.
+/// - Records `Specs.<sym>.total` and `Specs.<sym>.secret_mask` when set so
+///   weakening `total` or dropping `@verify.Secret` changes `SPEC_LOCK`.
+namespace blood.proof.cic
+
+@derive(Eq, Show)
+pub struct CicElabErr {
+    pub msg: str,
+}
+
+pub struct CicElabResult {
+    pub contract: CicContract,
+    pub taint: Vec<blood.proof.bir.ParamTaint>,
+    pub has_secret: bool,
+}
+
+priv fn ce(msg: str) -> CicElabErr { CicElabErr { msg: msg.clone() } }
+priv fn cek(sym: str, e: proof.KernelErr) -> CicElabErr { CicElabErr { msg: "$sym: kernel: $e" } }
+priv fn cel(sym: str, e: LowerErr) -> CicElabErr { CicElabErr { msg: "$sym: $e" } }
+
+@derive(Copy, Eq, Show)
+priv enum EVal {
+    Unit { e: proof.ExprId },
+    Bool { e: proof.ExprId },
+    Prop { e: proof.ExprId },
+    Nat { e: proof.ExprId, width: u8 },
+    Int { e: proof.ExprId },
+    Slice { e: proof.ExprId, elem_ty: u32 },
+    Tuple { e: proof.ExprId, t0: u32, t1: u32 },
+    Struct { e: proof.ExprId, def: u32 },
+    Enum { e: proof.ExprId, def: u32 },
+}
+
+priv fn eval_expr(v: EVal) -> proof.ExprId {
+    match v {
+        .Unit { e } | .Bool { e } | .Prop { e } | .Nat { e, .. } | .Int { e }
+        | .Slice { e, .. } | .Tuple { e, .. } | .Struct { e, .. } | .Enum { e, .. } => e
+    }
+}
+
+priv fn eval_of_bir_ty(m: compiler.BirModule, sym: str, ty: u32, e: proof.ExprId) -> EVal fails { CicElabErr } {
+    if ty.to_u64() >= m.types.len() { fail ce("$sym: type index $ty oob") }
+    match m.types[ty.to_u64()] {
+        .Unit => .Unit { e }
+        .Bool => .Bool { e }
+        .Scalar { scalar } => {
+            if uint_bits(scalar) is .Some(w) { .Nat { e, width: w } }
+            else if sint_bits(scalar) is .Some(_) { .Int { e } }
+            else { fail ce("$sym: float scalar unsupported in pCIC spec") }
+        }
+        .Slice { elem } => .Slice { e, elem_ty: elem }
+        .Tuple { items } => {
+            if items.len() == 0 { .Unit { e } }
+            else if items.len() == 2 { .Tuple { e, t0: items[0], t1: items[1] } }
+            else { fail ce("$sym: tuple arity ${items.len()} unsupported in pCIC spec") }
+        }
+        .Struct { def } => .Struct { e, def }
+        .Enum { def } => .Enum { e, def }
+        _ => fail ce("$sym: unsupported BIR type $ty in pCIC spec")
+    }
+}
+
+priv fn eval_retag(shape: EVal, e: proof.ExprId) -> EVal {
+    match shape {
+        .Unit { .. } => .Unit { e }
+        .Bool { .. } => .Bool { e }
+        .Prop { .. } => .Prop { e }
+        .Nat { width, .. } => .Nat { e, width }
+        .Int { .. } => .Int { e }
+        .Slice { elem_ty, .. } => .Slice { e, elem_ty }
+        .Tuple { t0, t1, .. } => .Tuple { e, t0, t1 }
+        .Struct { def, .. } => .Struct { e, def }
+        .Enum { def, .. } => .Enum { e, def }
+    }
+}
+
+priv struct ECtx {
+    pub sym: str,
+    pub pred: blood.proof.native.PredDef,
+    pub locals: Vec<(str, EVal)>,
+    pub stack: Vec<str>,
+}
+
+priv fn e_lookup(cx: ECtx, name: str) -> Option<EVal> {
+    let i = cx.locals.len()
+    while i > 0 {
+        i -= 1
+        if cx.locals[i].0 == name { return .Some(cx.locals[i].1) }
+    }
+    .None
+}
+
+priv fn e_unwrap(d: blood.Def, e0: std.meta.Expr) -> std.meta.Expr {
+    let cur = e0
+    for _ in 0u64..16u64 {
+        if cur.id >= d.exprs.len() { break }
+        match d.exprs[cur.id] {
+            .Block { stmts, has_tail: true, tail } if stmts.len() == 0 => cur = tail
+            .Quoted { expr, .. } | .Move { value: expr } => cur = expr
+            _ => break
+        }
+    }
+    cur
+}
+
+priv fn e_const(mut env: proof.Env, sym: str, name: str, us: [proof.LevelId]) -> proof.ExprId fails { CicElabErr } {
+    if !env.contains_dotted(name) { fail ce("$sym: missing pCIC prelude constant `$name` (load `reflect.bproof` via `--prelude`)") }
+    env.mk_const_dotted(name, us) catch { e => fail cek(sym, e) }
+}
+
+priv fn e_app2(mut env: proof.Env, sym: str, name: str, a: proof.ExprId, b: proof.ExprId) -> proof.ExprId fails { CicElabErr } {
+    let c = e_const(mut env, sym, name, [])?
+    env.mk_app_slice(c, [a, b]) catch { e => fail cek(sym, e) }
+}
+
+priv fn e_not(mut env: proof.Env, sym: str, p: proof.ExprId) -> proof.ExprId fails { CicElabErr } {
+    if is_named_ty(env, p, "True") { return e_const(mut env, sym, "False", [])? }
+    if is_named_ty(env, p, "False") { return e_const(mut env, sym, "True", [])? }
+    if match_const_app(env, p) is .Some((nm, _, args)) && args.len() == 1 && env.format_name(nm) == "Not" {
+        return args[0]
+    }
+    let c = e_const(mut env, sym, "Not", [])?
+    env.mk_app(c, p) catch { e => fail cek(sym, e) }
+}
+
+priv fn e_and(mut env: proof.Env, sym: str, a: proof.ExprId, b: proof.ExprId) -> proof.ExprId fails { CicElabErr } {
+    e_app2(mut env, sym, "And", a, b)?
+}
+
+priv fn e_or(mut env: proof.Env, sym: str, a: proof.ExprId, b: proof.ExprId) -> proof.ExprId fails { CicElabErr } {
+    e_app2(mut env, sym, "Or", a, b)?
+}
+
+/// Constructively sound `if c then t else e` in `Prop`: `(c ∧ t) ∨ (¬c ∧ e)`.
+priv fn e_ite_prop(mut env: proof.Env, sym: str, c: proof.ExprId, t: proof.ExprId, e: proof.ExprId) -> proof.ExprId fails { CicElabErr } {
+    let ct = e_and(mut env, sym, c, t)?
+    let nc = e_not(mut env, sym, c)?
+    let nce = e_and(mut env, sym, nc, e)?
+    e_or(mut env, sym, ct, nce)?
+}
+
+priv fn e_to_prop(mut env: proof.Env, sym: str, v: EVal) -> proof.ExprId fails { CicElabErr } {
+    match v {
+        .Prop { e } => e
+        .Bool { e } => {
+            let be = e_const(mut env, sym, "Bool", [])?
+            let bt = e_const(mut env, sym, "Bool.true", [])?
+            mk_eq(mut env, proof.LEVEL_ONE, be, e, bt) catch { er => fail cek(sym, er) }
+        }
+        _ => fail ce("$sym: expected bool/Prop expression in spec")
+    }
+}
+
+priv fn e_to_int(mut env: proof.Env, sym: str, v: EVal) -> proof.ExprId fails { CicElabErr } {
+    match v {
+        .Int { e } => e
+        .Nat { e, .. } => {
+            let c = e_const(mut env, sym, "Int.ofNat", [])?
+            env.mk_app(c, e) catch { er => fail cek(sym, er) }
+        }
+        _ => fail ce("$sym: expected integer expression in spec")
+    }
+}
+
+priv fn e_lit_nat(lit: std.meta.Literal) -> Option<(u64, u8)> {
+    match lit {
+        .U8 { value } => .Some((value.to_u64(), 8u8))
+        .U16 { value } => .Some((value.to_u64(), 16u8))
+        .U32 { value } => .Some((value.to_u64(), 32u8))
+        .U64 { value } => .Some((value, 64u8))
+        .Int { high: 0, low } => .Some((low, 0u8))
+        _ => .None
+    }
+}
+
+priv fn e_lit_i64(lit: std.meta.Literal) -> Option<i64> {
+    match lit {
+        .I8 { value } => .Some(value.to_i64())
+        .I16 { value } => .Some(value.to_i64())
+        .I32 { value } => .Some(value.to_i64())
+        .I64 { value } => .Some(value)
+        _ => .None
+    }
+}
+
+priv fn e_pat_nat_cond(mut env: proof.Env, sym: str, d: blood.Def, scrut: proof.ExprId, pat: std.meta.Pat) -> Option<proof.ExprId> fails { CicElabErr } {
+    if pat.id >= d.pats.len() { fail ce("$sym: invalid pat id") }
+    let nat_e = e_const(mut env, sym, "Nat", [])?
+    match d.pats[pat.id].clone() {
+        .Wildcard => .None
+        .U64 { value } => {
+            let cv = env.mk_nat_u64(value) catch { e => fail cek(sym, e) }
+            .Some(mk_eq(mut env, proof.LEVEL_ONE, nat_e, scrut, cv) catch { e => fail cek(sym, e) })
+        }
+        .Lit { lit } => {
+            let .Some((v, _)) = e_lit_nat(lit) else { fail ce("$sym: unsupported literal pattern in Nat match") }
+            let cv = env.mk_nat_u64(v) catch { e => fail cek(sym, e) }
+            .Some(mk_eq(mut env, proof.LEVEL_ONE, nat_e, scrut, cv) catch { e => fail cek(sym, e) })
+        }
+        .Or { alts } => {
+            if alts.len() == 0 { fail ce("$sym: empty or-pattern") }
+            let acc: Option<proof.ExprId> = .None
+            for a in alts {
+                let .Some(ac) = e_pat_nat_cond(mut env, sym, d, scrut, a)? else { return .None }
+                acc = match acc {
+                    .None => .Some(ac)
+                    .Some(prev) => .Some(e_or(mut env, sym, prev, ac)?)
+                }
+            }
+            acc
+        }
+        _ => fail ce("$sym: unsupported pattern in Nat match")
+    }
+}
+
+priv fn e_bind_simple_pat(sym: str, d: blood.Def, pat: std.meta.Pat, val: EVal, mut out: Vec<(str, EVal)>) fails { CicElabErr } {
+    if pat.id >= d.pats.len() { fail ce("$sym: invalid pat id") }
+    match d.pats[pat.id] {
+        .Wildcard => ()
+        .Bind { name } | .Bare { name } => out.push((name.clone(), val))
+        .Lit { lit: .Unit } => ()
+        _ => fail ce("$sym: unsupported nested pattern in spec match (bind a variable or `_`)")
+    }
+}
+
+priv fn e_call_member(dot_calls: Map<u32, str>, eid: u64, has_member: bool, member: str) -> str {
+    if has_member && member != "" { return member.clone() }
+    dot_calls.lookup(eid.to_u32()) ?? ""
+}
+
+priv fn e_elab_enum_match_prop(
+    mut env: proof.Env,
+    mut budget: proof.Budget,
+    mut tc: proof.Checker,
+    m: compiler.BirModule,
+    type_names: Map<u32, str>,
+    helpers: Map<str, blood.proof.native.PredDef>,
+    mut cx: ECtx,
+    scrut: proof.ExprId,
+    edef: u32,
+    arms: [std.meta.MatchArm],
+    depth: u32,
+) -> proof.ExprId fails { CicElabErr } {
+    let sym = cx.sym.clone()
+    let .Some(em) = classify_bir_enum(m, type_names, edef) else { fail ce("$sym: unknown enum $edef in match") }
+    let prop = env.mk_sort(proof.LEVEL_ZERO) catch { e => fail cek(sym, e) }
+    let scrut_ty = env.infer_in(mut tc, mut budget, scrut) catch { e => fail cek(sym, e) }
+    let mot = env.mk_lam(proof.NAME_ANON, scrut_ty, prop, .Default) catch { e => fail cek(sym, e) }
+
+    // Describe constructors in exact pCIC recursor order: (variant_name, [(field_name, field_bir_ty_opt, field_cic_ty)]).
+    let ctors: Vec<(str, Vec<(str, Option<u32>, proof.ExprId)>)> = []
+    let rec_head: proof.ExprId = match em {
+        .Option { elem_ty, .. } => {
+            let te = model_bir_type(mut env, mut budget, m, type_names, sym, elem_ty, 0) catch { e => fail cel(sym, e) }
+            ctors.push(("None", []))
+            ctors.push(("Some", [("value", .Some(elem_ty), te)]))
+            let rc = e_const(mut env, sym, "Option.rec", [proof.LEVEL_ONE, proof.LEVEL_ZERO])?
+            env.mk_app_slice(rc, [te, mot]) catch { e => fail cek(sym, e) }
+        }
+        .Except { ok_ty, err_ty, .. } => {
+            let ee = model_opt_ty(mut env, mut budget, m, type_names, sym, err_ty, 0) catch { e => fail cel(sym, e) }
+            let oe = model_opt_ty(mut env, mut budget, m, type_names, sym, ok_ty, 0) catch { e => fail cel(sym, e) }
+            // `Except.rec` order: `error` (0), `ok` (1).
+            ctors.push(("Err", [("error", err_ty, ee)]))
+            ctors.push(("Ok", [("value", ok_ty, oe)]))
+            let rc = e_const(mut env, sym, "Except.rec", [proof.LEVEL_ONE, proof.LEVEL_ZERO, proof.LEVEL_ZERO])?
+            env.mk_app_slice(rc, [ee, oe, mot]) catch { e => fail cek(sym, e) }
+        }
+        .Nominal { tname, ed } => {
+            for vr in ed.variants {
+                let fs: Vec<(str, Option<u32>, proof.ExprId)> = []
+                for fl in vr.fields {
+                    if m.types[fl.ty.to_u64()] is .Enum { def: fd } && fd == ed.def {
+                        fail ce("$sym: recursive enum `$tname` in spec match")
+                    }
+                    let ft = model_bir_type(mut env, mut budget, m, type_names, sym, fl.ty, 0) catch { e => fail cel(sym, e) }
+                    fs.push((fl.name.clone(), .Some(fl.ty), ft))
+                }
+                ctors.push((vr.name.clone(), move fs))
+            }
+            let rc = e_const(mut env, sym, "$tname.rec", [proof.LEVEL_ONE])?
+            env.mk_app(rc, mot) catch { e => fail cek(sym, e) }
+        }
+    }
+
+    let minors: Vec<proof.ExprId> = []
+    for (vname, vfields) in ctors {
+        // Find the first matching arm (no guards supported yet).
+        let chosen: Option<(Vec<std.meta.PatField>, std.meta.Expr)> = .None
+        for arm in arms {
+            if arm.has_guard { fail ce("$sym: match guards unsupported in pCIC spec") }
+            if arm.pat.id >= cx.pred.def.pats.len() { fail ce("$sym: bad match pat") }
+            match cx.pred.def.pats[arm.pat.id].clone() {
+                .Wildcard => { chosen = .Some(([], arm.body)); break }
+                .Variant { variant, fields, .. } if variant == vname => { chosen = .Some((fields, arm.body)); break }
+                .Bare { name } if name == vname => { chosen = .Some(([], arm.body)); break }
+                .Variant { .. } | .Bare { .. } => ()
+                _ => fail ce("$sym: unsupported pattern in enum match")
+            }
+        }
+        let .Some((pfields, abody)) = chosen else {
+            fail ce("$sym: non-exhaustive enum match (missing `.$vname`) in pCIC spec")
+        }
+        let mark = tc.lctx.save()
+        let saved_len = cx.locals.len()
+        let fids: Vec<u32> = []
+        let fvals: Vec<EVal> = []
+        for (fnm, bty_opt, cty) in vfields {
+            let nid = env.intern_dotted(sanitize_cic_ident(fnm))
+            let (fid, fe) = env.push_local(mut tc, nid, cty, .None, .Default) catch { e => { tc.lctx.restore(mark); fail cek(sym, e) } }
+            fids.push(fid)
+            let ev = match bty_opt {
+                .Some(bt) => eval_of_bir_ty(m, sym, bt, fe)?
+                .None => EVal.Unit { e: fe }
+            }
+            fvals.push(ev)
+        }
+        let binds: Vec<(str, EVal)> = []
+        if pfields.len() == 1 && vfields.len() == 1 {
+            e_bind_simple_pat(sym, cx.pred.def, pfields[0].pat, fvals[0], mut binds)?
+        } else {
+            for pi in 0..pfields.len() {
+                let pf = pfields[pi]
+                let hit: Option<u64> = for fi in 0..vfields.len() {
+                    if vfields[fi].0 == pf.name || pf.name == "$fi" { break .Some(fi) }
+                } else { .None }
+                let .Some(fi) = hit else {
+                    tc.lctx.restore(mark)
+                    fail ce("$sym: unknown field `${pf.name}` on variant `.$vname`")
+                }
+                e_bind_simple_pat(sym, cx.pred.def, pf.pat, fvals[fi], mut binds)?
+            }
+        }
+        for (bn, bv) in binds { cx.locals.push((bn.clone(), bv)) }
+        let body_r = try e_elab_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, abody, depth + 1)
+        cx.locals.truncate(saved_len)
+        let bp = match body_r {
+            .Ok(v) => v
+            .Err(er) => { tc.lctx.restore(mark); fail er }
+        }
+        let minor = if fids.len() == 0 { bp } else {
+            env.close_lam(tc, fids.view_of(), bp) catch { e => { tc.lctx.restore(mark); fail cek(sym, e) } }
+        }
+        tc.lctx.restore(mark)
+        minors.push(minor)
+    }
+    minors.push(scrut)
+    env.mk_app_slice(rec_head, minors.view_of()) catch { e => fail cek(sym, e) }
+}
+
+priv fn e_elab_is_prop(
+    mut env: proof.Env,
+    mut budget: proof.Budget,
+    mut tc: proof.Checker,
+    m: compiler.BirModule,
+    type_names: Map<u32, str>,
+    helpers: Map<str, blood.proof.native.PredDef>,
+    mut cx: ECtx,
+    base: std.meta.Expr,
+    pat: std.meta.Pat,
+    then_e: Option<std.meta.Expr>,
+    else_e: Option<std.meta.Expr>,
+    depth: u32,
+) -> proof.ExprId fails { CicElabErr } {
+    let sym = cx.sym.clone()
+    let bv = e_elab_val(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, base, depth + 1)?
+    let .Enum { e: scrut, def: edef } = bv else { fail ce("$sym: `is` in pCIC spec currently requires an enum") }
+    if pat.id >= cx.pred.def.pats.len() { fail ce("$sym: bad `is` pat") }
+    let (want_v, pfields): (str, Vec<std.meta.PatField>) = match cx.pred.def.pats[pat.id].clone() {
+        .Variant { variant, fields, .. } => (variant, fields)
+        .Bare { name } => { let ep: Vec<std.meta.PatField> = []; (name, ep) }
+        _ => fail ce("$sym: `is` pattern must be an enum variant")
+    }
+    let .Some(em) = classify_bir_enum(m, type_names, edef) else { fail ce("$sym: unknown enum $edef") }
+    let prop = env.mk_sort(proof.LEVEL_ZERO) catch { e => fail cek(sym, e) }
+    let scrut_ty = env.infer_in(mut tc, mut budget, scrut) catch { e => fail cek(sym, e) }
+    let mot = env.mk_lam(proof.NAME_ANON, scrut_ty, prop, .Default) catch { e => fail cek(sym, e) }
+    let true_p = e_const(mut env, sym, "True", [])?
+    let false_p = e_const(mut env, sym, "False", [])?
+    let ctors: Vec<(str, Vec<(str, Option<u32>, proof.ExprId)>)> = []
+    let rec_head: proof.ExprId = match em {
+        .Option { elem_ty, .. } => {
+            let te = model_bir_type(mut env, mut budget, m, type_names, sym, elem_ty, 0) catch { e => fail cel(sym, e) }
+            ctors.push(("None", []))
+            ctors.push(("Some", [("value", .Some(elem_ty), te)]))
+            let rc = e_const(mut env, sym, "Option.rec", [proof.LEVEL_ONE, proof.LEVEL_ZERO])?
+            env.mk_app_slice(rc, [te, mot]) catch { e => fail cek(sym, e) }
+        }
+        .Except { ok_ty, err_ty, .. } => {
+            let ee = model_opt_ty(mut env, mut budget, m, type_names, sym, err_ty, 0) catch { e => fail cel(sym, e) }
+            let oe = model_opt_ty(mut env, mut budget, m, type_names, sym, ok_ty, 0) catch { e => fail cel(sym, e) }
+            ctors.push(("Err", [("error", err_ty, ee)]))
+            ctors.push(("Ok", [("value", ok_ty, oe)]))
+            let rc = e_const(mut env, sym, "Except.rec", [proof.LEVEL_ONE, proof.LEVEL_ZERO, proof.LEVEL_ZERO])?
+            env.mk_app_slice(rc, [ee, oe, mot]) catch { e => fail cek(sym, e) }
+        }
+        .Nominal { tname, ed } => {
+            for vr in ed.variants {
+                let fs: Vec<(str, Option<u32>, proof.ExprId)> = []
+                for fl in vr.fields {
+                    let ft = model_bir_type(mut env, mut budget, m, type_names, sym, fl.ty, 0) catch { e => fail cel(sym, e) }
+                    fs.push((fl.name.clone(), .Some(fl.ty), ft))
+                }
+                ctors.push((vr.name.clone(), move fs))
+            }
+            let rc = e_const(mut env, sym, "$tname.rec", [proof.LEVEL_ONE])?
+            env.mk_app(rc, mot) catch { e => fail cek(sym, e) }
+        }
+    }
+    let minors: Vec<proof.ExprId> = []
+    for (vname, vfields) in ctors {
+        let mark = tc.lctx.save()
+        let saved_len = cx.locals.len()
+        let fids: Vec<u32> = []
+        let fvals: Vec<EVal> = []
+        for (fnm, bty_opt, cty) in vfields {
+            let nid = env.intern_dotted(sanitize_cic_ident(fnm))
+            let (fid, fe) = env.push_local(mut tc, nid, cty, .None, .Default) catch { e => { tc.lctx.restore(mark); fail cek(sym, e) } }
+            fids.push(fid)
+            fvals.push(match bty_opt { .Some(bt) => eval_of_bir_ty(m, sym, bt, fe)?, .None => EVal.Unit { e: fe } })
+        }
+        let bp = if vname == want_v {
+            let binds: Vec<(str, EVal)> = []
+            if pfields.len() == 1 && vfields.len() == 1 {
+                e_bind_simple_pat(sym, cx.pred.def, pfields[0].pat, fvals[0], mut binds)?
+            } else {
+                for pf in pfields {
+                    let hit: Option<u64> = for fi in 0..vfields.len() {
+                        if vfields[fi].0 == pf.name || pf.name == "$fi" { break .Some(fi) }
+                    } else { .None }
+                    let .Some(fi) = hit else { tc.lctx.restore(mark); fail ce("$sym: unknown field `${pf.name}`") }
+                    e_bind_simple_pat(sym, cx.pred.def, pf.pat, fvals[fi], mut binds)?
+                }
+            }
+            for (bn, bvv) in binds { cx.locals.push((bn.clone(), bvv)) }
+            match then_e {
+                .Some(te) => {
+                    let r = try e_elab_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, te, depth + 1)
+                    match r { .Ok(v) => v, .Err(er) => { cx.locals.truncate(saved_len); tc.lctx.restore(mark); fail er } }
+                }
+                .None => true_p
+            }
+        } else {
+            match else_e {
+                .Some(ee) => {
+                    let r = try e_elab_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, ee, depth + 1)
+                    match r { .Ok(v) => v, .Err(er) => { cx.locals.truncate(saved_len); tc.lctx.restore(mark); fail er } }
+                }
+                .None => false_p
+            }
+        }
+        cx.locals.truncate(saved_len)
+        let minor = if fids.len() == 0 { bp } else {
+            env.close_lam(tc, fids.view_of(), bp) catch { e => { tc.lctx.restore(mark); fail cek(sym, e) } }
+        }
+        tc.lctx.restore(mark)
+        minors.push(minor)
+    }
+    minors.push(scrut)
+    env.mk_app_slice(rec_head, minors.view_of()) catch { e => fail cek(sym, e) }
+}
+
+priv fn e_elab_cmp(
+    mut env: proof.Env,
+    mut budget: proof.Budget,
+    mut tc: proof.Checker,
+    m: compiler.BirModule,
+    type_names: Map<u32, str>,
+    helpers: Map<str, blood.proof.native.PredDef>,
+    mut cx: ECtx,
+    op: std.meta.BinOp,
+    lhs0: std.meta.Expr,
+    rhs0: std.meta.Expr,
+    depth: u32,
+) -> proof.ExprId fails { CicElabErr } {
+    let sym = cx.sym.clone()
+    let lhs = e_unwrap(cx.pred.def, lhs0)
+    let rhs = e_unwrap(cx.pred.def, rhs0)
+    if lhs.id < cx.pred.def.exprs.len() && cx.pred.def.exprs[lhs.id] is .If { cond, then_branch, else_branch } {
+        let cp = e_elab_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, cond, depth + 1)?
+        let tp = e_elab_cmp(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, op, then_branch, rhs, depth + 1)?
+        let ep = e_elab_cmp(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, op, else_branch, rhs, depth + 1)?
+        return e_ite_prop(mut env, sym, cp, tp, ep)?
+    }
+    if rhs.id < cx.pred.def.exprs.len() && cx.pred.def.exprs[rhs.id] is .If { cond, then_branch, else_branch } {
+        let cp = e_elab_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, cond, depth + 1)?
+        let tp = e_elab_cmp(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, op, lhs, then_branch, depth + 1)?
+        let ep = e_elab_cmp(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, op, lhs, else_branch, depth + 1)?
+        return e_ite_prop(mut env, sym, cp, tp, ep)?
+    }
+    let lv = e_elab_val(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, lhs, depth + 1)?
+    let rv = e_elab_val(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, rhs, depth + 1)?
+    match (lv, rv) {
+        (.Bool { e: a }, .Bool { e: b }) => {
+            let be = e_const(mut env, sym, "Bool", [])?
+            let eq = mk_eq(mut env, proof.LEVEL_ONE, be, a, b) catch { e => fail cek(sym, e) }
+            match op { .Eq => eq, .Ne => e_not(mut env, sym, eq)?, _ => fail ce("$sym: invalid bool cmp") }
+        }
+        (.Prop { .. }, _) | (_, .Prop { .. }) => {
+            let lp = e_to_prop(mut env, sym, lv)?
+            let rp = e_to_prop(mut env, sym, rv)?
+            let iff = e_app2(mut env, sym, "Iff", lp, rp)?
+            match op { .Eq => iff, .Ne => e_not(mut env, sym, iff)?, _ => fail ce("$sym: invalid prop cmp") }
+        }
+        (.Nat { e: a, .. }, .Nat { e: b, .. }) => {
+            let ne = e_const(mut env, sym, "Nat", [])?
+            match op {
+                .Eq => mk_eq(mut env, proof.LEVEL_ONE, ne, a, b) catch { e => fail cek(sym, e) }
+                .Ne => { let eq = mk_eq(mut env, proof.LEVEL_ONE, ne, a, b) catch { e => fail cek(sym, e) }; e_not(mut env, sym, eq)? }
+                .Lt => e_app2(mut env, sym, "Nat.lt", a, b)?
+                .Le => e_app2(mut env, sym, "Nat.le", a, b)?
+                .Gt => e_app2(mut env, sym, "Nat.lt", b, a)?
+                .Ge => e_app2(mut env, sym, "Nat.le", b, a)?
+                _ => fail ce("$sym: invalid Nat cmp")
+            }
+        }
+        (.Int { .. }, _) | (_, .Int { .. }) => {
+            let a = e_to_int(mut env, sym, lv)?
+            let b = e_to_int(mut env, sym, rv)?
+            let ie = e_const(mut env, sym, "Int", [])?
+            match op {
+                .Eq => mk_eq(mut env, proof.LEVEL_ONE, ie, a, b) catch { e => fail cek(sym, e) }
+                .Ne => { let eq = mk_eq(mut env, proof.LEVEL_ONE, ie, a, b) catch { e => fail cek(sym, e) }; e_not(mut env, sym, eq)? }
+                .Lt => e_app2(mut env, sym, "Int.lt", a, b)?
+                .Le => e_app2(mut env, sym, "Int.le", a, b)?
+                .Gt => e_app2(mut env, sym, "Int.lt", b, a)?
+                .Ge => e_app2(mut env, sym, "Int.le", b, a)?
+                _ => fail ce("$sym: invalid Int cmp")
+            }
+        }
+        _ => {
+            if !(op is .Eq || op is .Ne) { fail ce("$sym: ordering comparison requires numeric operands") }
+            let a = eval_expr(lv); let b = eval_expr(rv)
+            let ty = env.infer_in(mut tc, mut budget, a) catch { e => fail cek(sym, e) }
+            let eq = mk_eq(mut env, proof.LEVEL_ONE, ty, a, b) catch { e => fail cek(sym, e) }
+            if op is .Eq { eq } else { e_not(mut env, sym, eq)? }
+        }
+    }
+}
+
+priv fn e_elab_helper_call(
+    mut env: proof.Env,
+    mut budget: proof.Budget,
+    mut tc: proof.Checker,
+    m: compiler.BirModule,
+    type_names: Map<u32, str>,
+    helpers: Map<str, blood.proof.native.PredDef>,
+    cx: ECtx,
+    cname: str,
+    avals: [EVal],
+    depth: u32,
+) -> EVal fails { CicElabErr } {
+    let sym = cx.sym.clone()
+    if cname == sym { fail ce("$sym: spec must not call its own target function `$sym`") }
+    for s in cx.stack { if s == cname { fail ce("$sym: recursive spec helper `$cname` unsupported") } }
+    let .Some(hp) = helpers.get_cloned(cname) else {
+        fail ce("$sym: unsupported call `$cname` in pCIC spec")
+    }
+    let .Fn { func: hf } = hp.def.kind.clone() else { fail ce("$sym: helper `$cname` is not a function") }
+    if hf.services.len() > 0 || hf.errors.len() > 0 {
+        fail ce("$sym: spec helper `$cname` must be pure and infallible")
+    }
+    if hf.params.len() != avals.len() {
+        fail ce("$sym: spec helper `$cname` arity ${hf.params.len()} != ${avals.len()}")
+    }
+    let hname = "Specs.${sanitize_cic_ident(cname)}"
+    let nstack = cx.stack.clone(); nstack.push(cname.clone())
+    // Elaborate the helper into a closed `Specs.<cname>` definition (once), then apply it.
+    let mark = tc.lctx.save()
+    let fids: Vec<u32> = []
+    let hlocs: Vec<(str, EVal)> = []
+    for i in 0..avals.len() {
+        let aty = env.infer_in(mut tc, mut budget, eval_expr(avals[i])) catch { e => { tc.lctx.restore(mark); fail cek(sym, e) } }
+        let pnm = blood.codec.expr_local_name(i)
+        let nid = env.intern_dotted("a$i")
+        let (fid, fe) = env.push_local(mut tc, nid, aty, .None, .Default) catch { e => { tc.lctx.restore(mark); fail cek(sym, e) } }
+        fids.push(fid)
+        hlocs.push((pnm, eval_retag(avals[i], fe)))
+    }
+    let hcx = ECtx { sym: sym.clone(), pred: hp, locals: move hlocs, stack: move nstack }
+    let br = try e_elab_val(mut env, mut budget, mut tc, m, type_names, helpers, mut hcx, hf.body, depth + 1)
+    let bv = match br { .Ok(v) => v, .Err(er) => { tc.lctx.restore(mark); fail er } }
+    if !env.contains_dotted(hname) {
+        let add_r: Result<(), proof.KernelErr> = try {
+            let be = eval_expr(bv)
+            let bty = env.infer_in(mut tc, mut budget, be)?
+            let dty = env.close_pi(tc, fids.view_of(), bty)?
+            let dval = env.close_lam(tc, fids.view_of(), be)?
+            let _ = env.add_def(env.intern_dotted(hname), [], dty, dval, .Abbrev, .Safe, .All, mut budget)?
+        }
+        if add_r is .Err(er) { tc.lctx.restore(mark); fail cek(sym, er) }
+    }
+    tc.lctx.restore(mark)
+    let hc = e_const(mut env, sym, hname, [])?
+    let aexprs: Vec<proof.ExprId> = [eval_expr(a) for a in avals]
+    let app = env.mk_app_slice(hc, aexprs.view_of()) catch { e => fail cek(sym, e) }
+    eval_retag(bv, app)
+}
+
+priv fn e_elab_val(
+    mut env: proof.Env,
+    mut budget: proof.Budget,
+    mut tc: proof.Checker,
+    m: compiler.BirModule,
+    type_names: Map<u32, str>,
+    helpers: Map<str, blood.proof.native.PredDef>,
+    mut cx: ECtx,
+    e0: std.meta.Expr,
+    depth: u32,
+) -> EVal fails { CicElabErr } {
+    let sym = cx.sym.clone()
+    if depth > 64 { fail ce("$sym: spec expression too deep") }
+    let e = e_unwrap(cx.pred.def, e0)
+    if e.id >= cx.pred.def.exprs.len() { fail ce("$sym: invalid expr id") }
+    match cx.pred.def.exprs[e.id].clone() {
+        .Unit | .Lit { lit: .Unit } => .Unit { e: e_const(mut env, sym, "PUnit.unit", [proof.LEVEL_ONE])? }
+        .Bool { value } | .Lit { lit: .Bool { value } } =>
+            .Bool { e: e_const(mut env, sym, if value { "Bool.true" } else { "Bool.false" }, [])? }
+        .Uint { value } | .LitU64 { value } =>
+            .Nat { e: env.mk_nat_u64(value) catch { er => fail cek(sym, er) }, width: 64u8 }
+        .Int { value } | .LitI64 { value } => {
+            if value >= 0 { .Nat { e: env.mk_nat_u64(value.to_u64()) catch { er => fail cek(sym, er) }, width: 0u8 } }
+            else { .Int { e: mk_int_lit(mut env, std.bigint.BigInt.from_i64(value)) catch { er => fail cek(sym, er) } } }
+        }
+        .Lit { lit } => {
+            if e_lit_nat(lit) is .Some((v, w)) {
+                .Nat { e: env.mk_nat_u64(v) catch { er => fail cek(sym, er) }, width: w }
+            } else if e_lit_i64(lit) is .Some(iv) {
+                .Int { e: mk_int_lit(mut env, std.bigint.BigInt.from_i64(iv)) catch { er => fail cek(sym, er) } }
+            } else {
+                fail ce("$sym: unsupported literal in pCIC spec")
+            }
+        }
+        .Local { name } => e_lookup(cx, name) ?? fail ce("$sym: unbound local `$name` in pCIC spec")
+        .Param { index } => {
+            let nm = blood.codec.expr_local_name(index.to_u64())
+            e_lookup(cx, nm) ?? fail ce("$sym: unbound param $index in pCIC spec")
+        }
+        .Def { target, .. } => {
+            let .Some(sl) = blood.proof.native.external_slot(cx.pred.def, target) else {
+                fail ce("$sym: unsupported def ref in pCIC spec")
+            }
+            let .Some(cv) = cx.pred.const_vals.lookup(sl) else {
+                let nm = cx.pred.slot_names.lookup(sl) ?? "slot$sl"
+                fail ce("$sym: non-literal const `$nm` in pCIC spec (use a literal const)")
+            }
+            .Nat { e: env.mk_nat_u64(cv) catch { er => fail cek(sym, er) }, width: 0u8 }
+        }
+        .Let { name, value, body, .. } => {
+            let vv = e_elab_val(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, value, depth + 1)?
+            let saved = cx.locals.len()
+            cx.locals.push((name.clone(), vv))
+            let r = try e_elab_val(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, body, depth + 1)
+            cx.locals.truncate(saved)
+            match r { .Ok(v) => v, .Err(er) => fail er }
+        }
+        .Field { base, field } => {
+            let bv = e_elab_val(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, base, depth + 1)?
+            match bv {
+                .Slice { e: se, .. } if field == "len" => {
+                    let ne = e_const(mut env, sym, "Nat", [])?
+                    let ll = e_const(mut env, sym, "Blood.Core.listLen", [proof.LEVEL_ZERO])?
+                    .Nat { e: env.mk_app_slice(ll, [ne, se]) catch { er => fail cek(sym, er) }, width: 64u8 }
+                }
+                .Struct { e: se, def: sd } => {
+                    let .Some(si) = blood.proof.bir.find_bir_struct(m, sd) else { fail ce("$sym: unknown struct $sd") }
+                    let sdef = m.structs[si]
+                    let hit: Option<u64> = for fi in 0..sdef.fields.len() {
+                        if sdef.fields[fi].name == field { break .Some(fi) }
+                    } else { .None }
+                    let .Some(fi) = hit else { fail ce("$sym: unknown struct field `.$field`") }
+                    let sn = env.intern_dotted(canonical_type_name(type_names, sd, "S"))
+                    let pe = env.mk_proj(sn, fi.to_u32(), se) catch { er => fail cek(sym, er) }
+                    eval_of_bir_ty(m, sym, sdef.fields[fi].ty, pe)?
+                }
+                .Tuple { e: te, t0, t1 } => {
+                    let sn = env.intern_dotted("Prod")
+                    if field == "0" {
+                        eval_of_bir_ty(m, sym, t0, env.mk_proj(sn, 0, te) catch { er => fail cek(sym, er) })?
+                    } else if field == "1" {
+                        eval_of_bir_ty(m, sym, t1, env.mk_proj(sn, 1, te) catch { er => fail cek(sym, er) })?
+                    } else {
+                        fail ce("$sym: invalid tuple field `.$field`")
+                    }
+                }
+                _ => fail ce("$sym: unsupported field `.$field` in pCIC spec")
+            }
+        }
+        .Index { base, index } => {
+            let bv = e_elab_val(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, base, depth + 1)?
+            let iv = e_elab_val(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, index, depth + 1)?
+            let .Slice { e: se, elem_ty } = bv else { fail ce("$sym: index on non-slice in pCIC spec") }
+            let .Nat { e: ie, .. } = iv else { fail ce("$sym: non-Nat slice index in pCIC spec") }
+            let gd = e_const(mut env, sym, "Blood.Core.listGetD", [])?
+            let ge = env.mk_app_slice(gd, [se, ie]) catch { er => fail cek(sym, er) }
+            eval_of_bir_ty(m, sym, elem_ty, ge)?
+        }
+        .Unary { op, operand } => {
+            match op {
+                .Not => {
+                    let p = e_elab_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, operand, depth + 1)?
+                    .Prop { e: e_not(mut env, sym, p)? }
+                }
+                .Neg => {
+                    let v = e_elab_val(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, operand, depth + 1)?
+                    let ie = e_to_int(mut env, sym, v)?
+                    let nc = e_const(mut env, sym, "Int.neg", [])?
+                    .Int { e: env.mk_app(nc, ie) catch { er => fail cek(sym, er) } }
+                }
+                .BitNot => {
+                    let v = e_elab_val(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, operand, depth + 1)?
+                    let .Nat { e: ne, width } = v else { fail ce("$sym: `~` requires uint in pCIC spec") }
+                    if width == 0u8 { fail ce("$sym: `~` on untyped literal in pCIC spec") }
+                    let mask = env.mk_nat_lit(uint_max_big(width)) catch { er => fail cek(sym, er) }
+                    .Nat { e: e_app2(mut env, sym, "Nat.xor", ne, mask)?, width }
+                }
+            }
+        }
+        .Binary { op, lhs, rhs } => {
+            match op {
+                .And | .Or => .Prop { e: e_elab_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, e, depth + 1)? }
+                .Eq | .Ne | .Lt | .Le | .Gt | .Ge =>
+                    .Prop { e: e_elab_cmp(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, op, lhs, rhs, depth + 1)? }
+                _ => {
+                    let lv = e_elab_val(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, lhs, depth + 1)?
+                    let rv = e_elab_val(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, rhs, depth + 1)?
+                    if lv is .Int { .. } || rv is .Int { .. } {
+                        let a = e_to_int(mut env, sym, lv)?; let b = e_to_int(mut env, sym, rv)?
+                        let fnm = match op {
+                            .Add => "Int.add", .Sub => "Int.sub", .Mul => "Int.mul",
+                            _ => fail ce("$sym: unsupported Int binary op in pCIC spec")
+                        }
+                        return .Int { e: e_app2(mut env, sym, fnm, a, b)? }
+                    }
+                    let .Nat { e: a, width: wa } = lv else { fail ce("$sym: expected Nat lhs in pCIC spec") }
+                    let .Nat { e: b, width: wb } = rv else { fail ce("$sym: expected Nat rhs in pCIC spec") }
+                    let w = if wa >= wb { wa } else { wb }
+                    let fnm = match op {
+                        .Add => "Nat.add", .Sub => "Nat.sub", .Mul => "Nat.mul",
+                        .Div => "Nat.div", .Rem => "Nat.mod",
+                        .BitAnd => "Nat.land", .BitOr => "Nat.lor", .BitXor => "Nat.xor",
+                        .Shl => "Nat.shiftLeft", .Shr => "Nat.shiftRight",
+                        _ => fail ce("$sym: unsupported binary op in pCIC spec")
+                    }
+                    .Nat { e: e_app2(mut env, sym, fnm, a, b)?, width: w }
+                }
+            }
+        }
+        .If { cond, then_branch, else_branch } => {
+            let cv = e_elab_val(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, cond, depth + 1)?
+            let tv = e_elab_val(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, then_branch, depth + 1)?
+            let ev = e_elab_val(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, else_branch, depth + 1)?
+            if tv is .Prop { .. } || ev is .Prop { .. } || !(cv is .Bool { .. }) {
+                let cp = e_to_prop(mut env, sym, cv)?
+                let tp = e_to_prop(mut env, sym, tv)?
+                let ep = e_to_prop(mut env, sym, ev)?
+                return .Prop { e: e_ite_prop(mut env, sym, cp, tp, ep)? }
+            }
+            let .Bool { e: ce_b } = cv else { fail ce("$sym: unreachable") }
+            let te = eval_expr(tv); let ee = eval_expr(ev)
+            let tty = env.infer_in(mut tc, mut budget, te) catch { er => fail cek(sym, er) }
+            let cc = e_const(mut env, sym, "Blood.Core.cond", [proof.LEVEL_ONE])?
+            let app = env.mk_app_slice(cc, [tty, ce_b, te, ee]) catch { er => fail cek(sym, er) }
+            eval_retag(tv, app)
+        }
+        .Match { .. } | .Is { .. } =>
+            .Prop { e: e_elab_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, e, depth + 1)? }
+        .Call { callee, has_member, member, args, .. } => {
+            let cname = match blood.proof.native.external_slot(cx.pred.def, callee) {
+                .Some(sl) => cx.pred.slot_names.lookup(sl) ?? ""
+                .None => ""
+            }
+            let mem = e_call_member(cx.pred.dot_calls, e.id, has_member, member)
+            let avals: Vec<EVal> = []
+            for a in args {
+                avals.push(e_elab_val(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, a.value, depth + 1)?)
+            }
+            if avals.len() == 1 {
+                if mem == "to_u64" || mem == "to_u32" || mem == "to_u16" || mem == "to_u8"
+                    || cname.ends_with(".to_u64") || cname.ends_with(".to_u32") || cname.ends_with(".to_u16") || cname.ends_with(".to_u8") {
+                    let dw: u8 = if mem == "to_u8" || cname.ends_with(".to_u8") { 8u8 }
+                        else if mem == "to_u16" || cname.ends_with(".to_u16") { 16u8 }
+                        else if mem == "to_u32" || cname.ends_with(".to_u32") { 32u8 }
+                        else { 64u8 }
+                    let .Nat { e: ne, width: sw } = avals[0] else { fail ce("$sym: `to_u$dw` on non-uint") }
+                    if sw != 0u8 && sw <= dw { return .Nat { e: ne, width: dw } }
+                    let mv = env.mk_nat_lit(std.bigint.BigInt.one().shl(dw.to_u64())) catch { er => fail cek(sym, er) }
+                    return .Nat { e: e_app2(mut env, sym, "Nat.mod", ne, mv)?, width: dw }
+                }
+                if (mem == "len" || cname == "std.slice.len") && avals[0] is .Slice { e: se, .. } {
+                    let ne = e_const(mut env, sym, "Nat", [])?
+                    let ll = e_const(mut env, sym, "Blood.Core.listLen", [proof.LEVEL_ZERO])?
+                    return .Nat { e: env.mk_app_slice(ll, [ne, se]) catch { er => fail cek(sym, er) }, width: 64u8 }
+                }
+                if mem == "clone" || mem == "black_box" { return avals[0] }
+                if cname == "std.bigint.BigInt.from_u64" {
+                    return .Int { e: e_to_int(mut env, sym, avals[0])? }
+                }
+            }
+            if avals.len() == 0 && cname == "std.bigint.BigInt.zero" {
+                return .Int { e: mk_int_lit(mut env, std.bigint.BigInt.zero()) catch { er => fail cek(sym, er) } }
+            }
+            if avals.len() == 0 && cname == "std.bigint.BigInt.one" {
+                return .Int { e: mk_int_lit(mut env, std.bigint.BigInt.one()) catch { er => fail cek(sym, er) } }
+            }
+            if avals.len() == 2 && (avals[0] is .Int { .. } || cname.starts_with("std.bigint.BigInt.")) {
+                if mem == "add" || cname == "std.bigint.BigInt.add" {
+                    return .Int { e: e_app2(mut env, sym, "Int.add", e_to_int(mut env, sym, avals[0])?, e_to_int(mut env, sym, avals[1])?)? }
+                }
+                if mem == "sub" || cname == "std.bigint.BigInt.sub" {
+                    return .Int { e: e_app2(mut env, sym, "Int.sub", e_to_int(mut env, sym, avals[0])?, e_to_int(mut env, sym, avals[1])?)? }
+                }
+                if mem == "mul" || cname == "std.bigint.BigInt.mul" {
+                    return .Int { e: e_app2(mut env, sym, "Int.mul", e_to_int(mut env, sym, avals[0])?, e_to_int(mut env, sym, avals[1])?)? }
+                }
+            }
+            if avals.len() == 2 && (mem == "wrapping_add" || mem == "wrapping_sub" || mem == "wrapping_mul") {
+                let .Nat { e: a, width: wa } = avals[0] else { fail ce("$sym: `$mem` on non-uint") }
+                let .Nat { e: b, width: wb } = avals[1] else { fail ce("$sym: `$mem` on non-uint") }
+                let w = if wa != 0u8 { wa } else if wb != 0u8 { wb } else { 64u8 }
+                let mv = env.mk_nat_lit(std.bigint.BigInt.one().shl(w.to_u64())) catch { er => fail cek(sym, er) }
+                let raw = if mem == "wrapping_add" { e_app2(mut env, sym, "Nat.add", a, b)? }
+                    else if mem == "wrapping_mul" { e_app2(mut env, sym, "Nat.mul", a, b)? }
+                    else {
+                        let am = e_app2(mut env, sym, "Nat.add", a, mv)?
+                        let bm = e_app2(mut env, sym, "Nat.mod", b, mv)?
+                        e_app2(mut env, sym, "Nat.sub", am, bm)?
+                    }
+                return .Nat { e: e_app2(mut env, sym, "Nat.mod", raw, mv)?, width: w }
+            }
+            if cname != "" {
+                return e_elab_helper_call(mut env, mut budget, mut tc, m, type_names, helpers, cx, cname, avals.view_of(), depth + 1)?
+            }
+            fail ce("$sym: unsupported call (member `$mem`) in pCIC spec")
+        }
+        _ => fail ce("$sym: unsupported expression in pCIC spec")
+    }
+}
+
+priv fn e_elab_prop(
+    mut env: proof.Env,
+    mut budget: proof.Budget,
+    mut tc: proof.Checker,
+    m: compiler.BirModule,
+    type_names: Map<u32, str>,
+    helpers: Map<str, blood.proof.native.PredDef>,
+    mut cx: ECtx,
+    e0: std.meta.Expr,
+    depth: u32,
+) -> proof.ExprId fails { CicElabErr } {
+    let sym = cx.sym.clone()
+    if depth > 64 { fail ce("$sym: spec prop too deep") }
+    let e = e_unwrap(cx.pred.def, e0)
+    if e.id >= cx.pred.def.exprs.len() { fail ce("$sym: invalid expr id") }
+    match cx.pred.def.exprs[e.id].clone() {
+        .Bool { value } | .Lit { lit: .Bool { value } } =>
+            e_const(mut env, sym, if value { "True" } else { "False" }, [])?
+        .Unary { op: .Not, operand } => {
+            let p = e_elab_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, operand, depth + 1)?
+            e_not(mut env, sym, p)?
+        }
+        .Binary { op: .And, lhs, rhs } => {
+            let lu = e_unwrap(cx.pred.def, lhs)
+            if lu.id < cx.pred.def.exprs.len() && cx.pred.def.exprs[lu.id] is .Is { base, pattern } {
+                return e_elab_is_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, base, pattern, .Some(rhs), .None, depth + 1)?
+            }
+            let lp = e_elab_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, lhs, depth + 1)?
+            let rp = e_elab_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, rhs, depth + 1)?
+            e_and(mut env, sym, lp, rp)?
+        }
+        .Binary { op: .Or, lhs, rhs } => {
+            let lp = e_elab_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, lhs, depth + 1)?
+            let rp = e_elab_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, rhs, depth + 1)?
+            e_or(mut env, sym, lp, rp)?
+        }
+        .Binary { op, lhs, rhs } =>
+            e_elab_cmp(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, op, lhs, rhs, depth + 1)?
+        .Let { name, value, body, .. } => {
+            let vv = e_elab_val(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, value, depth + 1)?
+            let saved = cx.locals.len()
+            cx.locals.push((name.clone(), vv))
+            let r = try e_elab_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, body, depth + 1)
+            cx.locals.truncate(saved)
+            match r { .Ok(v) => v, .Err(er) => fail er }
+        }
+        .If { cond, then_branch, else_branch } => {
+            let cu = e_unwrap(cx.pred.def, cond)
+            if cu.id < cx.pred.def.exprs.len() && cx.pred.def.exprs[cu.id] is .Is { base, pattern } {
+                return e_elab_is_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, base, pattern, .Some(then_branch), .Some(else_branch), depth + 1)?
+            }
+            let cp = e_elab_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, cond, depth + 1)?
+            let tp = e_elab_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, then_branch, depth + 1)?
+            let ep = e_elab_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, else_branch, depth + 1)?
+            e_ite_prop(mut env, sym, cp, tp, ep)?
+        }
+        .Is { base, pattern } =>
+            e_elab_is_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, base, pattern, .None, .None, depth + 1)?
+        .Match { scrutinee, arms } => {
+            let sv = e_elab_val(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, scrutinee, depth + 1)?
+            match sv {
+                .Enum { e: se, def: edef } =>
+                    e_elab_enum_match_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, se, edef, arms.view_of(), depth + 1)?
+                .Nat { e: se, .. } => {
+                    let acc = e_const(mut env, sym, "False", [])?
+                    let i = arms.len()
+                    while i > 0 {
+                        i -= 1
+                        let arm = arms[i]
+                        if arm.has_guard { fail ce("$sym: match guards unsupported in pCIC spec") }
+                        let bp = e_elab_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, arm.body, depth + 1)?
+                        match e_pat_nat_cond(mut env, sym, cx.pred.def, se, arm.pat)? {
+                            .None => acc = bp
+                            .Some(cp) => acc = e_ite_prop(mut env, sym, cp, bp, acc)?
+                        }
+                    }
+                    acc
+                }
+                _ => fail ce("$sym: `match` in pCIC spec supports enums and unsigned integers")
+            }
+        }
+        _ => {
+            let v = e_elab_val(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, e, depth + 1)?
+            e_to_prop(mut env, sym, v)?
+        }
+    }
+}
+
+priv fn e_param_secret(d: blood.Def, p: blood.Param, secret_slot: Option<u16>) -> bool {
+    let .Some(ss) = secret_slot else { return false }
+    for a in p.attrs { if blood.proof.native.external_slot(d, a.owner) == .Some(ss) { return true } }
+    false
+}
+
+/// Elaborate `sym`'s pure-Blood contract into closed `Specs.<sym>.pre` and
+/// `Specs.<sym>.post` definitions inside `env` and return its `CicContract`.
+pub fn elaborate_cic_contract(
+    mut env: proof.Env,
+    mut budget: proof.Budget,
+    m: compiler.BirModule,
+    type_names: Map<u32, str>,
+    def: u32,
+    sym: str,
+    target: blood.proof.native.PredDef,
+    extra_pre: Option<blood.proof.native.PredDef>,
+    extra_post: Option<blood.proof.native.PredDef>,
+    helpers: Map<str, blood.proof.native.PredDef>,
+    total: bool,
+) -> CicElabResult fails { CicElabErr } {
+    let .Some(fi) = blood.proof.bir.find_bir_fn(m, def) else { fail ce("$sym: missing BIR fn $def") }
+    let f = m.functions[fi].function
+    let .Fn { func } = target.def.kind.clone() else { fail ce("$sym: target is not a function") }
+    if func.post.len() == 0 && extra_post is .None {
+        fail ce("$sym: no postcondition (`ensures` or `@verify.Contract(post: ...)`) for pCIC proof")
+    }
+    if func.params.len() != f.params.len() {
+        fail ce("$sym: AST/BIR param count mismatch (${func.params.len()} vs ${f.params.len()})")
+    }
+
+    // Collect BIR-level `@verify.Secret` parameter taint.
+    let taint: Vec<blood.proof.bir.ParamTaint> = []
+    let has_secret = false
+    let secret_mask: u64 = 0
+    for i in 0..f.params.len() {
+        let sec = e_param_secret(target.def, func.params[i], target.secret_slot)
+        if !sec && extra_post is .Some(ep) {
+            if ep.def.kind is .Fn { func: pf } && i < pf.params.len() {
+                sec = e_param_secret(ep.def, pf.params[i], ep.secret_slot)
+            }
+        }
+        if sec {
+            has_secret = true
+            if i < 64 { secret_mask = secret_mask | (1u64 << i) }
+            if m.types[f.params[i].ty.to_u64()] is .Slice { .. } {
+                taint.push(.Slice { len: .Public, elem: .Secret })
+            } else {
+                taint.push(.Secret)
+            }
+        } else {
+            if m.types[f.params[i].ty.to_u64()] is .Slice { .. } {
+                taint.push(.Slice { len: .Public, elem: .Public })
+            } else {
+                taint.push(.Public)
+            }
+        }
+    }
+
+    let tc = proof.Checker.new([], .All)
+    let prop = env.mk_sort(proof.LEVEL_ZERO) catch { e => fail cek(sym, e) }
+    let true_p = e_const(mut env, sym, "True", [])?
+
+    // Build `pre` binders `(p_0 : T_0) ... (p_{k-1} : T_{k-1})`.
+    let pre_fids: Vec<u32> = []
+    let pre_locs: Vec<(str, EVal)> = []
+    let mut_indices: Vec<u64> = []
+    for i in 0..f.params.len() {
+        let p = f.params[i]
+        let pty = model_bir_type(mut env, mut budget, m, type_names, sym, p.ty, 0) catch { e => fail cel(sym, e) }
+        let disp = if p.name.len() > 0 { sanitize_cic_ident(p.name) } else { "arg$i" }
+        let (fid, fe) = env.push_local(mut tc, env.intern_dotted(disp), pty, .None, .Default) catch { e => fail cek(sym, e) }
+        pre_fids.push(fid)
+        pre_locs.push((blood.codec.expr_local_name(i), eval_of_bir_ty(m, sym, p.ty, fe)?))
+        if p.convention is .Inout { mut_indices.push(i) }
+    }
+
+    let pre_parts: Vec<proof.ExprId> = []
+    if func.pre.len() > 0 {
+        let cx = ECtx { sym: sym.clone(), pred: target.clone(), locals: pre_locs.clone(), stack: [] }
+        for pe in func.pre {
+            pre_parts.push(e_elab_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, pe, 0)?)
+        }
+    }
+    if extra_pre is .Some(ep) {
+        let .Fn { func: pf } = ep.def.kind.clone() else { fail ce("$sym: `pre` is not a function") }
+        if pf.services.len() > 0 || pf.errors.len() > 0 { fail ce("$sym: `pre` must be pure and infallible") }
+        if pf.params.len() != f.params.len() { fail ce("$sym: `pre` arity ${pf.params.len()} != ${f.params.len()}") }
+        let cx = ECtx { sym: sym.clone(), pred: ep.clone(), locals: pre_locs.clone(), stack: [] }
+        pre_parts.push(e_elab_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, pf.body, 0)?)
+    }
+    let pre_body = if pre_parts.len() == 0 { true_p } else {
+        let acc = pre_parts[0]
+        for i in 1..pre_parts.len() { acc = e_and(mut env, sym, acc, pre_parts[i])? }
+        acc
+    }
+
+    // Build `post` binders `(p_0...) (mut_out_0...) (ret : R)`.
+    let post_fids = pre_fids.clone()
+    let post_locs = pre_locs.clone()
+    let next_li = f.params.len()
+    for mi in mut_indices {
+        let p = f.params[mi]
+        let pty = model_bir_type(mut env, mut budget, m, type_names, sym, p.ty, 0) catch { e => fail cel(sym, e) }
+        let disp = if p.name.len() > 0 { "${sanitize_cic_ident(p.name)}_out" } else { "arg${mi}_out" }
+        let (fid, fe) = env.push_local(mut tc, env.intern_dotted(disp), pty, .None, .Default) catch { e => fail cek(sym, e) }
+        post_fids.push(fid)
+        post_locs.push((blood.codec.expr_local_name(next_li), eval_of_bir_ty(m, sym, p.ty, fe)?))
+        next_li += 1
+    }
+    let rty = model_bir_type(mut env, mut budget, m, type_names, sym, f.return_type, 0) catch { e => fail cel(sym, e) }
+    let (rfid, rfe) = env.push_local(mut tc, env.intern_dotted("ret"), rty, .None, .Default) catch { e => fail cek(sym, e) }
+    post_fids.push(rfid)
+    let ret_val = eval_of_bir_ty(m, sym, f.return_type, rfe)?
+    post_locs.push((blood.codec.expr_local_name(next_li), ret_val))
+
+    let post_parts: Vec<proof.ExprId> = []
+    if func.post.len() > 0 {
+        if f.fails is .Some(_) {
+            fail ce("$sym: inline `ensures` on fallible fn — use `@verify.Contract(post: ...)` taking `Result<T, E>`")
+        }
+        let cx = ECtx { sym: sym.clone(), pred: target.clone(), locals: post_locs.clone(), stack: [] }
+        for qe in func.post {
+            post_parts.push(e_elab_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, qe, 0)?)
+        }
+    }
+    if extra_post is .Some(ep) {
+        let .Fn { func: pf } = ep.def.kind.clone() else { fail ce("$sym: `post` is not a function") }
+        if pf.services.len() > 0 || pf.errors.len() > 0 { fail ce("$sym: `post` must be pure and infallible") }
+        let want_full = f.params.len() + mut_indices.len() + 1
+        let want_no_unit = f.params.len() + mut_indices.len()
+        let ret_is_unit = m.types[f.return_type.to_u64()] is .Unit
+        if pf.params.len() != want_full && !(ret_is_unit && pf.params.len() == want_no_unit) {
+            fail ce("$sym: `post` arity ${pf.params.len()} != $want_full (params + mut outs + ret)")
+        }
+        let cx = ECtx { sym: sym.clone(), pred: ep.clone(), locals: post_locs, stack: [] }
+        post_parts.push(e_elab_prop(mut env, mut budget, mut tc, m, type_names, helpers, mut cx, pf.body, 0)?)
+    }
+    let post_body = post_parts[0]
+    for i in 1..post_parts.len() { post_body = e_and(mut env, sym, post_body, post_parts[i])? }
+
+    let sname = sanitize_cic_ident(sym)
+    let pre_nm = "Specs.$sname.pre"
+    let post_nm = "Specs.$sname.post"
+    let reg_r: Result<(proof.ExprId, proof.ExprId), proof.KernelErr> = try {
+        let pre_ty = env.close_pi(tc, pre_fids.view_of(), prop)?
+        let pre_val = env.close_lam(tc, pre_fids.view_of(), pre_body)?
+        let _ = env.add_def(env.intern_dotted(pre_nm), [], pre_ty, pre_val, .Abbrev, .Safe, .All, mut budget)?
+        let post_ty = env.close_pi(tc, post_fids.view_of(), prop)?
+        let post_val = env.close_lam(tc, post_fids.view_of(), post_body)?
+        let _ = env.add_def(env.intern_dotted(post_nm), [], post_ty, post_val, .Abbrev, .Safe, .All, mut budget)?
+        if total {
+            let be = env.mk_const_dotted("Bool", [])?
+            let bt = env.mk_const_dotted("Bool.true", [])?
+            let _ = env.add_def(env.intern_dotted("Specs.$sname.total"), [], be, bt, .Abbrev, .Safe, .All, mut budget)?
+        }
+        if has_secret {
+            let ne = env.mk_const_dotted("Nat", [])?
+            let mv = env.mk_nat_u64(secret_mask)?
+            let _ = env.add_def(env.intern_dotted("Specs.$sname.secret_mask"), [], ne, mv, .Abbrev, .Safe, .All, mut budget)?
+        }
+        (env.mk_const_dotted(pre_nm, [])?, env.mk_const_dotted(post_nm, [])?)
+    }
+    let (pre_c, post_c) = match reg_r { .Ok(v) => v, .Err(er) => fail cek(sym, er) }
+    CicElabResult {
+        contract: CicContract { symbol: sym.clone(), pre: pre_c, post: post_c, total },
+        taint,
+        has_secret,
+    }
+}

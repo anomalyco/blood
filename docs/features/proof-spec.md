@@ -21,21 +21,27 @@ correctness and constant-time proofs down to executable bytes.
   secret taint, and anti-weak-spec auditing (vacuity, uniqueness, fallibility,
   injectivity, mutation testing, `SPEC_LOCK`). `compiler/prove` independently
   verifies BIR structure, ownership, and `VerifiedUnit` guards.
-- **Built (M2.1–M2.2 & W0.2):** `pkg/proof/api.blood` exposes a bounds-checked,
+- **Built (M2 & W0.2/W1 slice):** `pkg/proof/api.blood` exposes a bounds-checked,
   append-only builder API while keeping `Env` sealed. `compiler/proof/cic` adds
-  an untrusted, deterministic, no-mutable-goal-state tactic engine, proof-script
-  parser, named open-goal runner (with counterexamples and pasteable stubs),
-  reflective `ring`/`omega`/`lrat` proof-term compilers backed by
-  `tools/verify/kernel-lean/Reflect.lean` (plus composable parser/DER
-  round-trip and canonicity theorems), and a unified BIR-to-pCIC obligation
-  generator (modular-by-default calls, inductive loops). `pkg/tls` is `caps: []`
-  (OS root loading lives in `pkg/tls/io`).
-- **Planned (M2.3–M5):** First-class erased `spec`/`proof` syntax and CLI wiring
-  into `blood prove`, foundational BIR semantics in pCIC, merging
-  `compiler/proof` into `compiler/prove`, `needs` trace specs, and a certifying
-  native backend over `compiler/asm` and `compiler/emit/check_bir_rewrite.blood`.
-  Until M4, `requires`/`ensures` remain runtime contracts in `blood build` and
-  `blood test`, and LLVM/native codegen remains trusted.
+  an untrusted, deterministic tactic engine, proof-script parser (`goal`, `lemma`,
+  `theorem`, `loop`), named open-goal runner (with counterexamples and pasteable
+  stubs), reflective `ring`/`omega`/`lrat` compilers backed by
+  `tools/verify/kernel-lean/Reflect.lean` (sealed as `reflect.bproof`, including
+  X.690 DER parser theorems), pure-Blood contract elaboration (`elab.blood`), and
+  a unified BIR-to-pCIC generator (`Option`, `Except` for `fails`, modular calls,
+  inductive loops, `total: true`). `blood prove --cic` (`--bproof`,
+  `--export-lean`, `--proofs`, `--prelude`) verifies 14 `pkg/tls` functions
+  from erased user-space `pkg/tls/specs/*_spec.blood` and `pkg/tls/proofs/*.proof`
+  under `pkg/tls/specs/tls.spec.lock`. `pkg/tls` is `caps: []` (OS roots live in
+  `pkg/tls/io`).
+- **Planned (M2.4–M5):** Post-seed inline `spec`/`proof` syntax, reflective `bv`
+  and remaining W1 migration (deleting compiler-embedded TLS specs), foundational
+  BIR semantics in pCIC (removing `lower.blood`/`elab.blood` from the TCB),
+  merging `compiler/proof` into `compiler/prove`, `needs` trace specs, and a
+  certifying native backend over `compiler/asm` and
+  `compiler/emit/check_bir_rewrite.blood`. Until M4, `requires`/`ensures` remain
+  runtime contracts in `blood build` and `blood test`, and LLVM/native codegen
+  remains trusted.
 
 ## Assurance tiers
 

@@ -1,0 +1,723 @@
+/// Pure-Blood pCIC `NeedsSet` driver for `blood prove --cic` (and `--bproof`,
+/// `--export-lean`, `--proofs`, `--prelude`, or `*_spec.blood` targets).
+///
+/// Pipeline:
+/// 1. Load & kernel-recheck `--prelude` (default: `<root>/tools/verify/kernel-lean/reflect.bproof`
+///    when present; an explicit missing/invalid path fails closed) and install the
+///    idempotent zero-axiom `Blood.Core.*` prelude.
+/// 2. Load user-space `*.proof` scripts (`--proofs` file/dir, or auto-discovered
+///    `<pkg_root>/proofs/*.proof` for selected targets' packages).
+/// 3. Elaborate each target's K2-typechecked pure-Blood contract (`@verify.Contract`
+///    or `requires`/`ensures`, plus transitive pure helper fns) into closed
+///    `Specs.<sym>.pre` and `Specs.<sym>.post` definitions in `pkg/proof.Env`.
+/// 4. Check `lemma`s, lower each target's BIR via `lower_bir_to_needs`, discharge
+///    obligations via `solve_needs` (printing named open goals with counterexamples
+///    and pasteable `goal <sym>.<ob> { ? }` stubs on failure), emit one closed
+///    `Contracts.<sym>.verified` / `Proofs.<sym>.verified` headline per solved
+///    function, and check `theorem`s (pairing `<sym>.satisfiable` automatically).
+/// 5. Enforce modular callee closure (unless `--allow-assumed`), BIR-level
+///    `@verify.Secret` taint, and `proof.check_boundary` for both:
+///    - `SPEC_LOCK` (`spec_prefixes: ["Specs"]`, 100% implementation-independent;
+///      transitive `full_digest` covers `Types.*`, `Blood.*`, and `Init.*`), and
+///    - `VC_LOCK` (`spec_prefixes: ["Specs", "Blood"]`, `contract_prefixes: ["Contracts"]`,
+///      all closed 0-lparam headlines + paired `*Satisfiable`).
+/// 6. Only when `failures == 0`, atomically write `--bproof` and/or `--export-lean`.
+///
+/// Honest trust boundary: `L2-BIR (interim M2 VCG, llvm-unverified)`. `lower.blood`
+/// and `elab.blood` are interim M2 TCB (leaving the TCB at M3); LLVM/native codegen
+/// remains trusted until M5; BIR taint is not machine-code CT.
+namespace blood.drive
+
+priv const CIC_LOCK_HEADER: str = "blood.proof.cic.spec_lock.v1"
+priv const CIC_TIER_LABEL: str = "L2-BIR (interim M2 VCG, llvm-unverified)"
+
+@derive(std.Json)
+priv struct ProveCicJsonItem {
+    pub symbol: str,
+    pub status: str,
+    pub total: bool,
+    pub paths: u64,
+    pub traps: u64,
+    pub safety: u64,
+    pub solved: u64,
+    pub obligations: u64,
+    pub open_goals: u64,
+    pub steps: u64,
+    pub taint_clean: bool,
+    pub headline: str,
+    pub time_us: u64,
+    pub error: str,
+}
+
+@derive(std.Json)
+priv struct ProveCicJsonReport {
+    pub schema_version: u32,
+    pub kernel: str,
+    pub tier: str,
+    pub ok: bool,
+    pub targets: u64,
+    pub linked_fns: u64,
+    pub proved: u64,
+    pub open_goals: u64,
+    pub theorems_proved: u64,
+    pub failures: u64,
+    pub receipts: u64,
+    pub axioms: Vec<str>,
+    pub spec_consts: u64,
+    pub contract_consts: u64,
+    pub headlines_checked: u64,
+    pub spec_lock_root: str,
+    pub vc_lock_root: str,
+    pub modular_edges: u64,
+    pub unproved_callees: u64,
+    pub lock_drift: u64,
+    pub timing_ms: ProveJsonTiming,
+    pub results: Vec<ProveCicJsonItem>,
+    pub errors: Vec<str>,
+}
+
+priv fn cic_sort_strs(mut xs: Vec<str>) {
+    // Simple deterministic insertion sort (small lists: proof files / Specs.* entries).
+    for i in 1..xs.len() {
+        let j = i
+        while j > 0 && xs[j] < xs[j - 1] {
+            let tmp = xs[j - 1].clone()
+            xs[j - 1] = xs[j].clone()
+            xs[j] = tmp
+            j -= 1
+        }
+    }
+}
+
+priv fn cic_load_proof_file(path: str, mut out: blood.proof.cic.ProofBundleScript) -> Result<(), str> needs { std.sys.Fs } {
+    let txt = std.sys.Fs.read_text(path) ?? return .Err("failed to read proof script `$path`")
+    match (try blood.proof.cic.parse_proof_bundle_into(txt, mut out)) {
+        .Ok(_) => .Ok(())
+        .Err(se) => .Err("$path:${se.pos}: ${se.msg}")
+    }
+}
+
+priv fn cic_load_proof_dir(dir: str, mut out: blood.proof.cic.ProofBundleScript, mut loaded: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? return .Err("failed to list proofs dir `$dir`")
+    let files: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".proof") { files.push("$dir/${e.name}") }
+    }
+    cic_sort_strs(mut files)
+    for fp in files {
+        if cic_load_proof_file(fp, mut out) is .Err(msg) { return .Err(msg) }
+        loaded.push(fp.clone())
+    }
+    .Ok(())
+}
+
+priv fn cic_load_proofs(
+    root: str,
+    program: blood.drive_core.PkgProgram,
+    targets: [ProveTarget],
+    explicit: Option<str>,
+) -> Result<(blood.proof.cic.ProofBundleScript, Vec<str>, bool), str> needs { std.sys.Fs } {
+    let script = blood.proof.cic.ProofBundleScript.new()
+    let loaded: Vec<str> = []
+    if explicit is .Some(p) {
+        let st = std.sys.Fs.stat(p) ?? return .Err("`--proofs` path not found: `$p`")
+        match st.kind {
+            .Dir => {
+                if cic_load_proof_dir(p, mut script, mut loaded) is .Err(e) { return .Err(e) }
+            }
+            _ => {
+                if cic_load_proof_file(p, mut script) is .Err(e) { return .Err(e) }
+                loaded.push(p.clone())
+            }
+        }
+        return .Ok((move script, move loaded, true))
+    }
+    // Auto-discover `<pkg_root>/proofs/*.proof` for each selected target's package.
+    let seen_dirs = Set.new<str>()
+    let dirs: Vec<str> = []
+    for t in targets {
+        for pm in program.pkgs {
+            let pnm = program.names.get_cloned(pm.id) ?? pm.name.clone()
+            if pnm != t.name.pkg && pm.name != t.name.pkg { continue }
+            let pr = prove_norm_path(pm.root)
+            let base = if pr == "" || pr == "." { root.clone() }
+                else if pr.starts_with("/") || (pr.len() >= 2 && pr.byte(1) == ':') { pr }
+                else { "$root/$pr" }
+            let pd = "$base/proofs"
+            if !seen_dirs.contains(pd) {
+                let _ = seen_dirs.insert_str_view(pd)
+                dirs.push(pd)
+            }
+        }
+    }
+    cic_sort_strs(mut dirs)
+    for pd in dirs {
+        if (try std.sys.Fs.stat(pd)) is .Ok(st) && st.kind is .Dir {
+            if cic_load_proof_dir(pd, mut script, mut loaded) is .Err(e) { return .Err(e) }
+        }
+    }
+    .Ok((move script, move loaded, false))
+}
+
+priv fn cic_term_specs_loaded(mut env: proof.Env, te: blood.proof.cic.TermExpr) -> bool {
+    match te {
+        .Var { name } | .Const { name, .. } => {
+            if name.starts_with("Specs.") || name.starts_with("Types.") || name.starts_with("Contracts.") {
+                env.contains_dotted(name)
+            } else { true }
+        }
+        .App { fn_e, args } => {
+            for f in fn_e { if !cic_term_specs_loaded(mut env, f) { return false } }
+            for a in args { if !cic_term_specs_loaded(mut env, a) { return false } }
+            true
+        }
+        .Lam { ty, body, .. } | .Pi { ty, body, .. } | .Exists { ty, body, .. } => {
+            for t in ty { if !cic_term_specs_loaded(mut env, t) { return false } }
+            for b in body { if !cic_term_specs_loaded(mut env, b) { return false } }
+            true
+        }
+        .Eq { lhs, rhs } | .And { lhs, rhs } | .Or { lhs, rhs } => {
+            for l in lhs { if !cic_term_specs_loaded(mut env, l) { return false } }
+            for r in rhs { if !cic_term_specs_loaded(mut env, r) { return false } }
+            true
+        }
+        .Not { inner } => {
+            for x in inner { if !cic_term_specs_loaded(mut env, x) { return false } }
+            true
+        }
+        _ => true
+    }
+}
+
+/// Transitively collect pure, non-`std.*` helper functions referenced by `root_id` (excluding `forbid_id`).
+priv fn cic_collect_helpers(
+    mut cs: blood.query.QuerySession,
+    params: Map<blood_core.InputKey, Vec<u8>>,
+    root_id: blood_core.DefId,
+    forbid_id: blood_core.DefId,
+    secret_trait_id: Option<blood_core.DefId>,
+    mut helpers: Map<str, blood.proof.native.PredDef>,
+    mut seen: Set<blood_core.DefId>,
+    depth: u32,
+) needs { std.sys.Fs } {
+    if depth > 8 || helpers.len() >= 64 || seen.contains(root_id) { return }
+    let _ = seen.insert(root_id)
+    let .Some(dn) = cs.binding(root_id) else { return }
+    let .Ok(.Some(content)) = (try cs.form_at(root_id)) else { return }
+    let .Ok(input) = (try blood.query.decode_form(dn, content)) else { return }
+    for tgt in input.targets {
+        let blood.ingest.Target.Follow { lineage } = tgt else { continue }
+        let tid = blood_core.DefId { hi: lineage.hi, lo: lineage.lo }
+        if tid == forbid_id || seen.contains(tid) { continue }
+        let .Some(tdn) = cs.binding(tid) else { continue }
+        if tdn.pkg == "std" || tdn.pkg == "verify" || tdn.pkg == "proof" { continue }
+        let full = blood.declared_join(tdn.ns, tdn.label)
+        if helpers.contains(full) { continue }
+        let .Ok(pd) = prove_load_pred(mut cs, params, tid, secret_trait_id) else { continue }
+        if pd.def.kind is .Fn { func } && func.services.len() == 0 && func.errors.len() == 0 {
+            helpers.insert(full, pd)
+            cic_collect_helpers(mut cs, params, tid, forbid_id, secret_trait_id, mut helpers, mut seen, depth + 1)
+        }
+    }
+}
+
+priv fn cic_encode_spec_lock(env: proof.Env, root_hex: str) -> str {
+    let lines: Vec<str> = []
+    for i in 0..env.len() {
+        let ci = env.entry(i)
+        let nm = env.format_name(ci.name)
+        if nm == "Specs" || nm.starts_with("Specs.") {
+            lines.push("$nm ${proof.digest_hex(ci.full_digest)}")
+        }
+    }
+    cic_sort_strs(mut lines)
+    let out = "$CIC_LOCK_HEADER\nroot $root_hex\n"
+    for ln in lines { out.push("$ln\n") }
+    out
+}
+
+priv fn cic_parse_spec_lock(txt: str) -> Result<(str, Map<str, str>, Vec<str>), str> {
+    let root = ""
+    let map = Map.new<str, str>()
+    let keys: Vec<str> = []
+    let first = true
+    for raw in std.text.lines(txt) {
+        let ln = std.text.trim(raw)
+        if ln.len() == 0 { continue }
+        if first {
+            first = false
+            if ln != CIC_LOCK_HEADER { return .Err("expected header `$CIC_LOCK_HEADER`") }
+            continue
+        }
+        let bs: [u8] = ln
+        let sp: Option<u64> = for i in 0..bs.len() { if bs[i] == ' ' { break .Some(i) } } else { .None }
+        let .Some(si) = sp else { return .Err("malformed spec lock line `$ln`") }
+        let k = ln[0..si].clone()
+        let v = ln[(si + 1)..ln.len()].clone()
+        if k == "root" { root = v }
+        else { map.insert(k.clone(), v); keys.push(k) }
+    }
+    if first || root.len() == 0 { return .Err("empty/missing root in spec lock") }
+    .Ok((root, map, keys))
+}
+
+priv fn cic_diff_spec_lock(expected_txt: str, actual_txt: str) -> Result<Vec<str>, str> {
+    let (er, em, ek) = match cic_parse_spec_lock(expected_txt) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let (ar, am, ak) = match cic_parse_spec_lock(actual_txt) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let diffs: Vec<str> = []
+    for k in ek {
+        match am.get_cloned(k) {
+            .None => diffs.push("removed $k")
+            .Some(av) => { if (em.get_cloned(k) ?? "") != av { diffs.push("changed $k") } }
+        }
+    }
+    for k in ak {
+        if !em.contains(k) { diffs.push("added $k") }
+    }
+    if diffs.len() == 0 && er != ar { diffs.push("changed root ($er -> $ar)") }
+    .Ok(diffs)
+}
+
+priv fn cic_check_script_thms(
+    mut env: proof.Env,
+    mut budget: proof.Budget,
+    items: [blood.proof.cic.ScriptThm],
+    explicit_proofs: bool,
+    mut out: str,
+    mut errors: Vec<str>,
+    mut failures: u64,
+    mut open_total: u64,
+    mut receipts_total: u64,
+    mut headlines: Vec<proof.HeadlineReq>,
+    mut proved_count: u64,
+) {
+    for th in items {
+        if !explicit_proofs && !cic_term_specs_loaded(mut env, th.ty) { continue }
+        let tc = proof.Checker.new([], .All)
+        let ty_e = match blood.proof.cic.elab_term(mut env, mut tc, mut budget, [], th.ty) {
+            .Ok(v) => v
+            .Err(em) => {
+                let msg = "proof `${th.name}`: $em"
+                out.push("FAIL $msg\n"); errors.push(msg); failures += 1; continue
+            }
+        }
+        let ans: Map<str, blood.proof.cic.Tactic> = Map.new()
+        ans.insert(th.name.clone(), th.proof.clone())
+        let rep = blood.proof.cic.solve_needs(
+            mut env, "",
+            [blood.proof.cic.Obligation { name: th.name.clone(), ty: ty_e }],
+            ans, blood.proof.cic.t_auto(),
+            blood.proof.cic.SolveOptions { emit_contract_defs: th.is_headline },
+            mut budget,
+        )
+        if rep.is_complete() {
+            let kind = if th.is_headline { "THEOREM" } else { "LEMMA" }
+            let steps: u64 = if rep.receipts.len() > 0 { rep.receipts[0].steps() } else { 0 }
+            let nax: u64 = if rep.receipts.len() > 0 { rep.receipts[0].axioms().len() } else { 0 }
+            out.push("$kind ${th.name}: steps=$steps axioms=$nax\n")
+            receipts_total += rep.receipts.len()
+            for hl in rep.headlines { headlines.push(hl.clone()) }
+            proved_count += 1
+        } else {
+            let msg = "open goal in `${th.name}` (${rep.open_goals.len()} open)"
+            out.push("OPEN ${th.name}:\n")
+            out.push(blood.proof.cic.format_open_goals(rep))
+            errors.push(msg); open_total += rep.open_goals.len(); failures += 1
+        }
+    }
+}
+
+priv fn cic_has_call_cycle(edges: [(str, str)], total_syms: Set<str>) -> Option<str> {
+    // Fail closed on mutual recursion among `total: true` functions (DFS reachability).
+    for (start, _) in edges {
+        if !total_syms.contains(start) { continue }
+        let seen = Set.new<str>()
+        let stack: Vec<str> = []
+        for (u, v) in edges { if u == start { stack.push(v.clone()) } }
+        while stack.len() > 0 {
+            let cur = stack.pop() catch { std.NotFound => break }
+            if cur == start { return .Some(start.clone()) }
+            if seen.contains(cur) { continue }
+            let _ = seen.insert_str_view(cur)
+            for (u, v) in edges { if u == cur { stack.push(v.clone()) } }
+        }
+    }
+    .None
+}
+
+/// Execute the pCIC `NeedsSet` verification pipeline on an already-linked `ProveBundle`.
+priv fn exec_prove_cic(
+    req: ProveRequest,
+    fmt: blood.diag.RenderFormat,
+    root: str,
+    program: blood.drive_core.PkgProgram,
+    mut cs: blood.query.QuerySession,
+    params_snap: Map<blood_core.InputKey, Vec<u8>>,
+    targets: [ProveTarget],
+    secret_trait_id: Option<blood_core.DefId>,
+    bundle: ProveBundle,
+    admit_ms: u64,
+    select_ms: u64,
+    inspect_ms: u64,
+    link_ms: u64,
+) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs } {
+    if req.mutate {
+        return qv2_host_refused(HostRefusal { text: "`--mutate` is not yet supported with `--cic`" }, fmt, 2u8)
+    }
+    let t_prove0 = std.rt.monotonic_ns()
+    let budget = proof.Budget.default_budget()
+    let env = proof.Env.new(4_000_000)
+
+    // 1. Load & kernel-recheck prelude.
+    let prelude_path: Option<str> = match req.prelude {
+        .Some(p) => .Some(p.clone())
+        .None => {
+            let def_p = "$root/tools/verify/kernel-lean/reflect.bproof"
+            if (try std.sys.Fs.stat(def_p)) is .Ok(st) && !(st.kind is .Dir) { .Some(def_p) } else { .None }
+        }
+    }
+    let prelude_note = "core (zero-axiom)"
+    if prelude_path is .Some(pp) {
+        let raw = std.sys.Fs.read(pp)
+            ?? return qv2_host_refused(HostRefusal { text: "failed to read pCIC prelude `$pp`" }, fmt, 1u8)
+        let ir = if proof.is_bproof_bytes(raw.view_of()) {
+            try proof.decode_bproof_into(mut env, raw.view_of(), mut budget)
+        } else {
+            try proof.import_ndjson_into(mut env, raw.view_of(), proof.ImportOptions {}, mut budget)
+        }
+        match ir {
+            .Ok(rep) => prelude_note = "$pp (${rep.defs} defs, ${rep.thms} thms, ${rep.axioms} axioms)"
+            .Err(we) => return qv2_host_refused(HostRefusal { text: "pCIC prelude `$pp` rejected by kernel: $we" }, fmt, 1u8)
+        }
+    }
+    if (try blood.proof.cic.install_core_prelude(mut env, mut budget)) is .Err(ke) {
+        return qv2_host_refused(HostRefusal { text: "install_core_prelude failed: $ke" }, fmt, 1u8)
+    }
+
+    // 2. Load `proofs/*.proof` scripts.
+    let (script, loaded_proofs, explicit_proofs) = match cic_load_proofs(root, program, targets, req.proofs) {
+        .Ok(v) => v
+        .Err(msg) => return qv2_host_refused(HostRefusal { text: msg }, fmt, 1u8)
+    }
+
+    let out = "K2 direct-lib [pCIC]: ${targets.len()} target(s), ${bundle.module.functions.len()} linked fn(s) (admit=${admit_ms}ms select=${select_ms}ms inspect=${inspect_ms}ms link=${link_ms}ms)\n"
+    out.push("  tier: $CIC_TIER_LABEL\n")
+    out.push("  prelude: $prelude_note\n")
+    if loaded_proofs.len() > 0 {
+        out.push("  proofs: ${loaded_proofs.len()} file(s) (${script.goals.len()} goal(s), ${script.lemmas.len()} lemma(s), ${script.theorems.len()} theorem(s), ${script.loops.len()} loop(s))\n")
+    }
+
+    let errors: Vec<str> = []
+    let jitems: Vec<ProveCicJsonItem> = []
+    let failures: u64 = 0
+    let open_total: u64 = 0
+    let receipts_total: u64 = 0
+    let proved_fns: u64 = 0
+    let thms_proved: u64 = 0
+
+    // 3. Elaborate all selected targets' pure-Blood contracts first (so modular calls work in any order!).
+    let contracts = Map.new<str, blood.proof.cic.CicContract>()
+    let elab_list: Vec<(str, u32, blood.proof.cic.CicElabResult)> = []
+    let total_syms = Set.new<str>()
+    let helpers = Map.new<str, blood.proof.native.PredDef>()
+    let helper_seen = Set.new<blood_core.DefId>()
+    for tgt in targets {
+        let sym = tgt.symbol.clone()
+        let def = match prove_find_fn_def(bundle, sym) {
+            .Ok(d) => d
+            .Err(e) => {
+                out.push("FAIL $e\n"); errors.push(e.clone()); failures += 1
+                jitems.push(ProveCicJsonItem { symbol: sym.clone(), status: "fail", total: false, paths: 0, traps: 0, safety: 0, solved: 0, obligations: 0, open_goals: 0, steps: 0, taint_clean: false, headline: "", time_us: 0, error: e })
+                continue
+            }
+        }
+        if req.dump_bir {
+            out.push(blood.proof.bir.dump_bir_summary(bundle.module, bundle.labels, def))
+        }
+        let tp = match prove_load_pred(mut cs, params_snap, tgt.id, secret_trait_id) {
+            .Ok(v) => v
+            .Err(e) => {
+                let msg = "$sym: $e"
+                out.push("FAIL $msg\n"); errors.push(msg.clone()); failures += 1
+                jitems.push(ProveCicJsonItem { symbol: sym.clone(), status: "fail", total: false, paths: 0, traps: 0, safety: 0, solved: 0, obligations: 0, open_goals: 0, steps: 0, taint_clean: false, headline: "", time_us: 0, error: msg })
+                continue
+            }
+        }
+        let extra_pre: Option<blood.proof.native.PredDef> = .None
+        let extra_post: Option<blood.proof.native.PredDef> = .None
+        let is_total = false
+        let load_err: Option<str> = .None
+        if tgt.spec is .Some(sb) {
+            is_total = sb.total
+            if sb.pre_id is .Some(pid) {
+                match prove_load_pred(mut cs, params_snap, pid, secret_trait_id) {
+                    .Ok(v) => {
+                        cic_collect_helpers(mut cs, params_snap, pid, tgt.id, secret_trait_id, mut helpers, mut helper_seen, 0)
+                        extra_pre = .Some(v)
+                    }
+                    .Err(e) => load_err = .Some("$sym: pre: $e")
+                }
+            }
+            if load_err is .None && sb.post_id is .Some(qid) {
+                match prove_load_pred(mut cs, params_snap, qid, secret_trait_id) {
+                    .Ok(v) => {
+                        cic_collect_helpers(mut cs, params_snap, qid, tgt.id, secret_trait_id, mut helpers, mut helper_seen, 0)
+                        extra_post = .Some(v)
+                    }
+                    .Err(e) => load_err = .Some("$sym: post: $e")
+                }
+            }
+        }
+        if load_err is .Some(msg) {
+            out.push("FAIL $msg\n"); errors.push(msg.clone()); failures += 1
+            jitems.push(ProveCicJsonItem { symbol: sym.clone(), status: "fail", total: is_total, paths: 0, traps: 0, safety: 0, solved: 0, obligations: 0, open_goals: 0, steps: 0, taint_clean: false, headline: "", time_us: 0, error: msg })
+            continue
+        }
+        match (try blood.proof.cic.elaborate_cic_contract(mut env, mut budget, bundle.module, bundle.type_names, def, sym, tp, extra_pre, extra_post, helpers, is_total)) {
+            .Ok(er) => {
+                // Attach any user-space `loop` annotations for `sym`.
+                let er_m = er
+                let l_err: Option<str> = .None
+                for sl in script.loops {
+                    if sl.fn_name != sym { continue }
+                    let tc = proof.Checker.new([], .All)
+                    let inv_e = match blood.proof.cic.elab_term(mut env, mut tc, mut budget, [], sl.inv) {
+                        .Ok(v) => v
+                        .Err(em) => { l_err = .Some("$sym: loop bb${sl.header_id} inv: $em"); break }
+                    }
+                    let dec_e: Option<proof.ExprId> = match sl.decreases {
+                        .None => .None
+                        .Some(dt) => match blood.proof.cic.elab_term(mut env, mut tc, mut budget, [], dt) {
+                            .Ok(v) => .Some(v)
+                            .Err(em) => { l_err = .Some("$sym: loop bb${sl.header_id} decreases: $em"); break }
+                        }
+                    }
+                    er_m.contract.loops.push(blood.proof.cic.LoopSpec { header_id: sl.header_id, slot_order: sl.slots.clone(), inv: inv_e, decreases: dec_e })
+                }
+                if l_err is .Some(msg) {
+                    out.push("FAIL $msg\n"); errors.push(msg.clone()); failures += 1
+                    jitems.push(ProveCicJsonItem { symbol: sym.clone(), status: "fail", total: is_total, paths: 0, traps: 0, safety: 0, solved: 0, obligations: 0, open_goals: 0, steps: 0, taint_clean: false, headline: "", time_us: 0, error: msg })
+                    continue
+                }
+                if is_total { let _ = total_syms.insert_str_view(sym) }
+                contracts.insert(sym.clone(), er_m.contract.clone())
+                elab_list.push((sym, def, move er_m))
+            }
+            .Err(ce) => {
+                out.push("FAIL ${ce.msg}\n"); errors.push(ce.msg.clone()); failures += 1
+                jitems.push(ProveCicJsonItem { symbol: sym.clone(), status: "fail", total: is_total, paths: 0, traps: 0, safety: 0, solved: 0, obligations: 0, open_goals: 0, steps: 0, taint_clean: false, headline: "", time_us: 0, error: ce.msg })
+            }
+        }
+    }
+
+    // 4. Check reusable `lemma`s before solving target goals.
+    let all_headlines: Vec<proof.HeadlineReq> = []
+    let summary_headlines: Vec<(str, proof.HeadlineReq)> = []
+    let lemmas_ok: u64 = 0
+    cic_check_script_thms(mut env, mut budget, script.lemmas.view_of(), explicit_proofs, mut out, mut errors, mut failures, mut open_total, mut receipts_total, mut all_headlines, mut lemmas_ok)
+
+    // 5. Lower BIR -> pCIC `NeedsSet` and discharge via `solve_needs`.
+    let has_nat_le = env.contains_dotted("Nat.le")
+    let lopts = blood.proof.cic.LowerOptions { emit_int_ranges: has_nat_le }
+    let assumed_callees: Vec<(str, str)> = []
+    let proved_set = Set.new<str>()
+    for (sym, def, er) in elab_list {
+        let ts = std.rt.monotonic_ns()
+        let is_total = er.contract.total
+        let sname = blood.proof.cic.sanitize_cic_ident(sym)
+        let ln = match (try blood.proof.cic.lower_bir_to_needs(mut env, mut budget, bundle.module, bundle.labels, bundle.type_names, def, er.contract, contracts, lopts)) {
+            .Ok(v) => v
+            .Err(le) => {
+                let msg = "$sym: lower: $le"
+                out.push("FAIL $msg\n"); errors.push(msg.clone()); failures += 1
+                jitems.push(ProveCicJsonItem { symbol: sym.clone(), status: "fail", total: is_total, paths: 0, traps: 0, safety: 0, solved: 0, obligations: 0, open_goals: 0, steps: 0, taint_clean: false, headline: "", time_us: 0, error: msg })
+                continue
+            }
+        }
+        for cu in ln.callees_used { assumed_callees.push((sym.clone(), cu.clone())) }
+        let rep = blood.proof.cic.solve_needs(
+            mut env, sname, ln.obligations.view_of(), script.goals,
+            blood.proof.cic.t_auto(), blood.proof.cic.SolveOptions { emit_contract_defs: true },
+            mut budget,
+        )
+        let steps: u64 = 0
+        for rc in rep.receipts { steps += rc.steps() }
+        receipts_total += rep.receipts.len()
+        for hl in rep.headlines { all_headlines.push(hl.clone()) }
+
+        let taint_clean = true
+        let taint_msgs: Vec<str> = []
+        if er.has_secret {
+            let tr = blood.proof.bir.check_bir_taint(bundle.module, bundle.labels, def, er.taint.view_of())
+            if !tr.is_clean() {
+                taint_clean = false
+                for tf in tr.findings { taint_msgs.push("$tf") }
+            }
+        }
+        let us = blood.drive_core.profile_since_ns(ts, std.rt.monotonic_ns()) / 1_000u64
+        let tot_tag = if is_total { " total" } else { "" }
+        let tc_tag = if !er.has_secret { "public" } else if taint_clean { "clean" } else { "LEAK(${taint_msgs.len()})" }
+        if rep.is_complete() && taint_clean {
+            let sh_name = match (try blood.proof.cic.add_summary_headline(mut env, sname, rep.headlines.view_of(), mut budget)) {
+                .Ok(sh) => {
+                    let pn = sh.prop_name.clone()
+                    summary_headlines.push((sname.clone(), sh))
+                    pn
+                }
+                .Err(ke) => {
+                    let msg = "$sym: summary headline: $ke"
+                    out.push("FAIL $msg\n"); errors.push(msg); failures += 1; ""
+                }
+            }
+            if sh_name.len() > 0 {
+                proved_fns += 1
+                let _ = proved_set.insert_str_view(sym)
+                out.push("PROVED $sym [pCIC$tot_tag]: goals=${rep.solved.len()}/${rep.total} paths=${ln.return_paths} traps=${ln.trap_paths} safety=${ln.safety_obs} steps=$steps taint=$tc_tag time=${us}us\n")
+                jitems.push(ProveCicJsonItem { symbol: sym.clone(), status: "proved", total: is_total, paths: ln.return_paths, traps: ln.trap_paths, safety: ln.safety_obs, solved: rep.solved.len(), obligations: rep.total, open_goals: 0, steps, taint_clean: true, headline: sh_name, time_us: us, error: "" })
+            }
+        } else {
+            let nopen = rep.open_goals.len()
+            open_total += nopen
+            failures += 1
+            let emsg = if nopen > 0 { "$sym: $nopen open goal(s) (${rep.solved.len()}/${rep.total} solved)" } else { "$sym: BIR taint leak" }
+            out.push("OPEN $sym [pCIC$tot_tag]: goals=${rep.solved.len()}/${rep.total} open=$nopen taint=$tc_tag time=${us}us\n")
+            if nopen > 0 { out.push(blood.proof.cic.format_open_goals_qualified(rep)) }
+            for tm in taint_msgs { out.push("  taint: $tm\n"); errors.push("$sym: taint: $tm") }
+            errors.push(emsg.clone())
+            jitems.push(ProveCicJsonItem { symbol: sym.clone(), status: "open", total: is_total, paths: ln.return_paths, traps: ln.trap_paths, safety: ln.safety_obs, solved: rep.solved.len(), obligations: rep.total, open_goals: nopen, steps, taint_clean, headline: "", time_us: us, error: emsg })
+        }
+    }
+
+    // 6. Check standalone `theorem`s (e.g. `*.satisfiable`, X.690 `Blood.Parse` refinement, injectivity).
+    cic_check_script_thms(mut env, mut budget, script.theorems.view_of(), explicit_proofs, mut out, mut errors, mut failures, mut open_total, mut receipts_total, mut all_headlines, mut thms_proved)
+
+    // Pair `Contracts.<sym>.verified` with `Contracts.<sym>.satisfiable` whenever proved!
+    for (sname, sh0) in summary_headlines {
+        let sh = sh0.clone()
+        let sp = "Contracts.$sname.satisfiable"
+        let st = "Proofs.$sname.satisfiable"
+        if env.contains_dotted(sp) && env.contains_dotted(st) {
+            sh.sat_prop_name = .Some(sp)
+            sh.sat_proof_name = .Some(st)
+        }
+        all_headlines.push(sh)
+    }
+
+    // 7. Modular callee closure + mutual-recursion check for `total: true`.
+    let unproved_callees: u64 = 0
+    for (caller, callee) in assumed_callees {
+        if !proved_set.contains(callee) {
+            unproved_callees += 1
+            if !req.allow_assumed {
+                let msg = "unproved modular callee: $caller -> $callee (include `$callee` or pass --allow-assumed)"
+                out.push("FAIL $msg\n"); errors.push(msg); failures += 1
+            }
+        }
+    }
+    if cic_has_call_cycle(assumed_callees.view_of(), total_syms) is .Some(cyc) {
+        let msg = "total function `$cyc` participates in a mutual-recursion cycle"
+        out.push("FAIL $msg\n"); errors.push(msg); failures += 1
+    } else if assumed_callees.len() > 0 && unproved_callees == 0 {
+        out.push("MODULAR_CLOSURE ok (${assumed_callees.len()} callee edge(s), all proved in this run)\n")
+    }
+    let prove_ms = blood.drive_core.profile_since_ns(t_prove0, std.rt.monotonic_ns()) / 1_000_000u64
+
+    // 8. `CheckContracts` boundary gate: implementation-independent `SPEC_LOCK` + full `VC_LOCK`.
+    let t_audit0 = std.rt.monotonic_ns()
+    let spec_br = proof.check_boundary(mut env, proof.BoundaryPolicy {
+        spec_prefixes: ["Specs"],
+    }, mut budget)
+    let vc_br = proof.check_boundary(mut env, proof.BoundaryPolicy {
+        spec_prefixes: ["Specs", "Blood"],
+        contract_prefixes: ["Contracts"],
+        headlines: all_headlines,
+    }, mut budget)
+    let audit_ms = blood.drive_core.profile_since_ns(t_audit0, std.rt.monotonic_ns()) / 1_000_000u64
+    let spec_root_hex = proof.digest_hex(spec_br.spec_lock)
+    let vc_root_hex = proof.digest_hex(vc_br.spec_lock)
+    let ax_txt = std.text.join(vc_br.axioms_seen, ", ")
+    out.push("BOUNDARY ok=${vc_br.ok && spec_br.ok} headlines=${vc_br.headlines_checked} spec_consts=${spec_br.spec_consts} contract_consts=${vc_br.contract_consts} axioms=[$ax_txt] time=${audit_ms}ms\n")
+    for v in spec_br.violations { let msg = "spec-boundary: $v"; out.push("  FAIL $msg\n"); errors.push(msg); failures += 1 }
+    for v in vc_br.violations { let msg = "boundary: $v"; out.push("  FAIL $msg\n"); errors.push(msg); failures += 1 }
+    out.push("VC_LOCK root=$vc_root_hex receipts=$receipts_total theorems=$thms_proved prove_total=${prove_ms}ms\n")
+    out.push("SPEC_LOCK root=$spec_root_hex spec_consts=${spec_br.spec_consts}\n")
+
+    let lock_txt = cic_encode_spec_lock(env, spec_root_hex)
+    if req.write_lock is .Some(path) {
+        let wr: Result<(), std.os.Errno> = try std.fs_ops.write_atomic(path, lock_txt)
+        if wr is .Err(err) {
+            return qv2_host_refused(HostRefusal { text: "failed to write spec lock $path (errno ${err.code})" }, fmt, 1u8)
+        }
+        out.push("  wrote spec lock -> $path\n")
+    }
+    let lock_drift: u64 = 0
+    if req.check_lock is .Some(path) {
+        let base_txt = std.sys.Fs.read_text(path)
+            ?? return qv2_host_refused(HostRefusal { text: "failed to read spec lock $path" }, fmt, 1u8)
+        match cic_diff_spec_lock(base_txt, lock_txt) {
+            .Err(e) => return qv2_host_refused(HostRefusal { text: "invalid pCIC spec lock $path: $e" }, fmt, 1u8)
+            .Ok(diffs) => {
+                lock_drift = diffs.len()
+                if lock_drift > 0 {
+                    out.push("  SPEC LOCK DRIFT: $lock_drift change(s)\n")
+                    for d in diffs { let msg = "spec lock drift: $d"; out.push("    $d\n"); errors.push(msg) }
+                    failures += 1
+                } else {
+                    out.push("  spec lock matches $path\n")
+                }
+            }
+        }
+    }
+
+    // 9. Emit sealed `.bproof` and/or `lean4export` v3.1.0 NDJSON ONLY when completely verified!
+    if failures == 0 {
+        if req.bproof is .Some(bp_path) {
+            let bytes = proof.encode_bproof(env)
+            let wr: Result<(), std.os.Errno> = try std.fs_ops.write_atomic(bp_path, bytes.view_of())
+            if wr is .Err(err) {
+                return qv2_host_refused(HostRefusal { text: "failed to write .bproof $bp_path (errno ${err.code})" }, fmt, 1u8)
+            }
+            out.push("  wrote .bproof (${bytes.len()} B) -> $bp_path\n")
+        }
+        if req.export_lean is .Some(nd_path) {
+            let nd = proof.export_ndjson(env)
+            let wr: Result<(), std.os.Errno> = try std.fs_ops.write_atomic(nd_path, nd)
+            if wr is .Err(err) {
+                return qv2_host_refused(HostRefusal { text: "failed to write lean4export NDJSON $nd_path (errno ${err.code})" }, fmt, 1u8)
+            }
+            out.push("  wrote lean4export NDJSON (${nd.len()} B) -> $nd_path\n")
+        }
+    } else if req.bproof is .Some(_) || req.export_lean is .Some(_) {
+        out.push("  skipped writing proof bundle ($failures failure(s))\n")
+    }
+
+    let code: u8 = if failures > 0 { 1u8 } else { 0u8 }
+    if fmt is .Json {
+        return blood.diag.Rendered.json(ProveCicJsonReport {
+            schema_version: 1,
+            kernel: "pcic",
+            tier: CIC_TIER_LABEL,
+            ok: failures == 0,
+            targets: targets.len(),
+            linked_fns: bundle.module.functions.len(),
+            proved: proved_fns,
+            open_goals: open_total,
+            theorems_proved: thms_proved,
+            failures,
+            receipts: receipts_total,
+            axioms: vc_br.axioms_seen,
+            spec_consts: spec_br.spec_consts,
+            contract_consts: vc_br.contract_consts,
+            headlines_checked: vc_br.headlines_checked,
+            spec_lock_root: spec_root_hex,
+            vc_lock_root: vc_root_hex,
+            modular_edges: assumed_callees.len(),
+            unproved_callees,
+            lock_drift,
+            timing_ms: ProveJsonTiming { admit: admit_ms, select: select_ms, inspect: inspect_ms, link: link_ms, prove: prove_ms, audit: audit_ms, mutate: 0 },
+            results: move jitems,
+            errors: move errors,
+        }, code)
+    }
+    blood.diag.Rendered { text: move out, code }
+}
