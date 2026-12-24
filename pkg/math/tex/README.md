@@ -66,7 +66,8 @@ let box = math.tex.typeset("x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}", math.tex
   matching `\hat`/`\tilde` except `\vec` which emits `U+2192`, wide `\widehat`/`\widetilde` query
   horizontal `MathVariants` on `U+0302`/`U+0303` and fall back to the widest available glyph at the
   current font size (or spacing `U+02C6`/`U+02DC` when present in the font, no assembly reaches the
-  target, and neither the base nor any available variant has positive width),
+  target, and either the combining glyph is missing from the font or neither the base nor any
+  available variant has positive width),
   `\overbrace`/`\underbrace` query `U+23DE`/`U+23DF` as `AtomKind.Op` with
   `LimitMode.Limits` and fall back to a 4-rule brace when wider than the base glyph, `\underline`
   and braces reuse `overbar_*` constants, and barless fractions (`\binom`/`\dbinom`/`\tbinom`) reuse
