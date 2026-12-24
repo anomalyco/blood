@@ -37,6 +37,9 @@ pub const CACHE_PROF_LIVE_ON: u64 = 1u64 << 38u64;
 /// Combined TLS mask checked by allocation fast paths so enabling per-site profiling stays one
 /// immediate mask instruction with zero extra branch when unset.
 pub const CACHE_ALLOC_FAST_MASK: u64 = CACHE_SAN_INIT | CACHE_SAN_ACTIVE | CACHE_PROF_SITES_ON;
+/// Any runtime-managed non-owner worker thread (pool carrier, blocking worker, or dedicated
+/// `std.sys.Thread`), shared by sanitizer-init and allocation-profiler ownership checks.
+priv const MANAGED_WORKER_BITS: u64 = POOL_WORKER_BIT | BLK_WORKER_BIT | DEDICATED_THREAD_BIT
 /// The bytes at the front of a cached block that hold its free-list link and the list's depth.
 pub const BUF_CACHE_LINK_BYTES: u64 = 16u64;
 
@@ -61,14 +64,16 @@ pub fn item_align(elem_size: u64) -> u64 {
 /// On Windows every non-slab runtime block routes through `_aligned_malloc`/`_aligned_free` so
 /// CRT heap provenance never mixes; on POSIX/WASM `align <= 16` uses `malloc` (`rt_alloc_host`) and
 /// wider alignments use `posix_memalign` (`free` takes either).
-@inline
-@overflow(trap)
-priv fn rt_host_alloc_aligned(bytes: u64, align: u64) -> u64 {
+/// Registered in `compiler.unit_name_is_step_uncounted` (called by [[arena_block_new]]): calls only
+/// intrinsics, externs, and [[win_opt_ptr_raw_uncounted]].
+@cold
+@overflow(wrap)
+pub fn rt_host_alloc_aligned(bytes: u64, align: u64) -> u64 {
     if std.os.target_os() == 2u8 {
         let eff_align: u64 = if align <= 16u64 { 16u64 } else { align };
         if (eff_align & (eff_align - 1u64)) != 0u64 { return 0u64 }
         let eff_bytes: u64 = if bytes == 0u64 { 1u64 } else { bytes };
-        std.rt.win_opt_ptr_raw(provide { std.rt.WinRtSys } { std.rt.WinRtSys.aligned_malloc(eff_bytes, eff_align) })
+        std.rt.win_opt_ptr_raw_uncounted(provide { std.rt.WinRtSys } { std.rt.WinRtSys.aligned_malloc(eff_bytes, eff_align) })
     } else if align <= 16u64 {
         rt_alloc_host(bytes)
     } else {
@@ -191,6 +196,64 @@ pub fn cell_free_aligned(cell: u64, align: u64) {
     if cell != 0u64 {
         rt_free(if cell_is_direct(align) { cell } else { rt_load_u64(cell - CELL_BASE_WORD, 0u64) })
     }
+}
+
+/// Allocates an `align`-aligned cell of `bytes` bytes directly from the host allocator
+/// (`rt_alloc_host`, bypassing the page-guarded vault so [[host_cell_free_from]] stays
+/// step-uncounted under `BLOOD_RT_GUARD=1`) and records it at `out_addr + out_off` when
+/// `out_addr != 0`, with no intervening step-trap point. Charges `STATE_HEAP_ALLOCS` and
+/// `STATE_HEAP_BYTES` like [[cell_alloc_aligned]], trapping `TRAP_HEAP_BUDGET_EXCEEDED` strictly
+/// before `rt_alloc_host` and leaving counters unchanged on failure.
+///
+/// Registered in `compiler.unit_name_is_step_uncounted`: calls only intrinsics.
+@cold
+@overflow(wrap)
+pub fn host_cell_alloc_into(bytes: u64, align: u64, out_addr: u64, out_off: u64) -> u64 {
+    let a0 = rt_state_get(STATE_HEAP_ALLOCS)
+    if a0 >= rt_state_get(STATE_HEAP_DEADLINE) { rt_trap(TRAP_HEAP_BUDGET_EXCEEDED, 0) }
+    // Mirrors cell_is_direct inline so this step-uncounted frame cannot call a counted helper.
+    let direct = align <= CELL_DIRECT_ALIGN
+    let max_span = std.u64.MAX - CELL_BASE_WORD
+    if !direct && ((align & (align - 1)) != 0 || align > max_span || bytes > max_span - align) {
+        return 0
+    }
+    let b0 = rt_state_get(STATE_HEAP_BYTES)
+    let total = if direct { bytes } else { bytes + align + CELL_BASE_WORD }
+    let base = rt_alloc_host(total)
+    if base == 0 { return 0 }
+    rt_state_set(STATE_HEAP_ALLOCS, a0 + 1)
+    rt_state_set(STATE_HEAP_BYTES, b0 + total)
+    let cell = if direct {
+        base
+    } else {
+        let aligned = (base + CELL_BASE_WORD + (align - 1)) & (0u64 - align)
+        rt_store_u64(aligned - CELL_BASE_WORD, 0, base)
+        aligned
+    }
+    if out_addr != 0 {
+        rt_store_u64(out_addr, out_off, cell)
+    }
+    cell
+}
+
+/// Loads and clears the cell pointer at `slot_ptr + slot_off`, then frees a non-zero cell returned
+/// by [[host_cell_alloc_into]] via `rt_free_host` with no intervening step-trap point.
+///
+/// Registered in `compiler.unit_name_is_step_uncounted`: calls only intrinsics.
+@cold
+@overflow(wrap)
+pub fn host_cell_free_from(slot_ptr: u64, slot_off: u64, align: u64) {
+    if slot_ptr == 0 { return }
+    let cell = rt_load_u64(slot_ptr, slot_off)
+    if cell == 0 { return }
+    rt_store_u64(slot_ptr, slot_off, 0)
+    // Mirrors cell_is_direct inline so this step-uncounted frame cannot call a counted helper.
+    let base = if align <= CELL_DIRECT_ALIGN {
+        cell
+    } else {
+        rt_load_u64(cell - CELL_BASE_WORD, 0)
+    }
+    rt_free_host(base)
 }
 
 /// A recursive-enum cell of `bytes` bytes from the same allocator `@__blood_cell_alloc` uses, so a
@@ -1537,7 +1600,7 @@ priv fn rt_sanitize_init() -> u64 {
     // Also catch pending registrations when an earlier claimant trapped after committing
     // `ROOT_PROF_CTL` / `ROOT_LOCKDEP_STATE` (or after publishing `ROOT_SAN_ONCE`); both helpers
     // are idempotent (`PROF_CTL_EXIT_REG` / `LD_HOOK_ATFORK_REG`).
-    if std.os.target_os() < 2u8 && (cur & (POOL_WORKER_BIT | BLK_WORKER_BIT)) == 0u64 {
+    if std.os.target_os() < 2u8 && (cur & MANAGED_WORKER_BITS) == 0u64 {
         let pctl0: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_CTL), std.sync.Ordering.Acquire);
         if (pctl0 & PROF_CTL_FD_MASK) != 0 && (pctl0 & PROF_CTL_EXIT_REG) == 0 {
             reg_prof_exit = true
@@ -1578,13 +1641,13 @@ priv fn rt_sanitize_init() -> u64 {
     let prof_on: bool = (prof_ctl & PROF_CTL_ACTIVE_MASK) != 0u64;
     if prof_on
         && (tls_get(TLS_PROF_STATE) & PROF_TLS_OWNER) == 0u64
-        && (cur & (POOL_WORKER_BIT | BLK_WORKER_BIT)) == 0u64 {
+        && (cur & MANAGED_WORKER_BITS) == 0u64 {
         prof_mark_incomplete();
     }
     let prof_sites: bool = prof_on && (prof_ctl & PROF_CTL_SITES) != 0u64;
     let prof_live: bool = prof_on && (prof_ctl & PROF_CTL_LIVE) != 0u64;
     let prof_bit: u64 = (if prof_sites || prof_live { CACHE_PROF_SITES_ON } else { 0u64 }) | (if prof_live { CACHE_PROF_LIVE_ON } else { 0u64 });
-    let flags: u64 = (cur & ((CACHE_COUNT_MASK ^ CACHE_PROF_SITES_ON) | TLS_FLAG_EXT_512 | TLS_FLAG_UNWIND_LOCKS_MASK | TLS_FLAG_PREEMPT_ACTIVE | PROF_TLS_ACTIVE)) | san | prof_bit;
+    let flags: u64 = (cur & ((CACHE_COUNT_MASK ^ CACHE_PROF_SITES_ON) | TLS_FLAG_EXT_512 | TLS_FLAG_UNWIND_LOCKS_MASK | TLS_FLAG_PREEMPT_ACTIVE | PROF_TLS_ACTIVE | DEDICATED_THREAD_BIT)) | san | prof_bit;
     if (san & (CACHE_NOCACHE_ON | CACHE_GUARD_ON)) == 0u64 || prof_on { tls_set_flags_attach(flags) } else { tls_set(TLS_FLAGS, flags) };
     flags
 }
@@ -1602,14 +1665,15 @@ pub fn rt_sanitize_flags() -> u64 {
 /// once, then monotonically ORs [[SAN_LATCH_MT]] into the settled `ROOT_SAN_ONCE` latch, keeping
 /// every bit a single-threaded run already published. [[buf_free_bytes]] and [[std.rt.str_plain_free]]
 /// then never splice a block from a slab another thread can abandon into this thread's TLS free
-/// list. Latched before a thread that may own slabs starts ([[std.rt.spawn_worker_raw]]) and when
+/// list. Latched before a thread that may own slabs starts ([[std.rt.spawn_worker_raw]],
+/// [[std.rt.thread_spawn_raw]]) and when
 /// [[std.rt.slab_abandon]] leaves live blocks out of an ownerless slab, which covers
 /// `BLOOD_THREADS=1` where no worker ever runs.
 ///
 /// Three arms, in this order: a settled latch takes the tag; a `SAN_LATCH_BUSY` latch tags itself
 /// and parks until the initializer publishes (never returning early); an unpublished `0` latch
 /// publishes this thread's resolved word with the tag. Package-private: its callers
-/// ([[std.rt.spawn_worker_raw]], [[std.rt.slab_abandon]]) are in `std.rt`.
+/// ([[std.rt.spawn_worker_raw]], [[std.rt.thread_spawn_raw]], [[std.rt.slab_abandon]]) are in `std.rt`.
 @overflow(trap)
 priv fn rt_latch_slow_free() {
     if std.os.target_os() == 3u8 { return () }
@@ -3957,7 +4021,7 @@ pub fn rt_prof_active() -> bool {
 pub fn rt_prof_enable_counters() -> bool {
     if std.os.target_os() >= 2u8 { return false }
     if rt_prof_active() { return true }
-    if (tls_get(TLS_FLAGS) & (POOL_WORKER_BIT | BLK_WORKER_BIT)) != 0u64
+    if (tls_get(TLS_FLAGS) & MANAGED_WORKER_BITS) != 0u64
         || pool_state() != POOL_IDLE
         || host_multi_threaded() {
         return false
@@ -3978,7 +4042,7 @@ pub fn rt_prof_enable_counters() -> bool {
     }
 }
 
-/// Marks entry into a pool or blocking worker job while profiling is active so a concurrent
+/// Marks entry into a pool, blocking, or dedicated worker while profiling is active so a concurrent
 /// `std.os.exit` detects unflushed peer TLS deltas even when `ROOT_PROF_LOCK` is uncontended.
 @inline
 @overflow(wrap)
@@ -5098,7 +5162,7 @@ pub fn rt_prof_snapshot_allocs() -> std.Option<(u64, u64)> {
     if !rt_prof_active() { return .None }
     let tls_st: u64 = tls_get(TLS_PROF_STATE);
     if (tls_st & PROF_TLS_OWNER) == 0u64
-        || (tls_get(TLS_FLAGS) & (POOL_WORKER_BIT | BLK_WORKER_BIT)) != 0u64 {
+        || (tls_get(TLS_FLAGS) & MANAGED_WORKER_BITS) != 0u64 {
         return .None
     }
     if !(rt_prof_try_lock(PROF_LOCK_SPINS) is .Acquired) { return .None }
@@ -5639,7 +5703,7 @@ priv fn prof_emit_exit_to_fd(fd: i32, ctl: u64, max_spins: u64) {
         let my_depth: u64 = tls_st >> 1u64;
         let inflight: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_INFLIGHT), std.sync.Ordering.SeqCst);
         if (tls_st & PROF_TLS_OWNER) == 0u64
-            || (tls_get(TLS_FLAGS) & (POOL_WORKER_BIT | BLK_WORKER_BIT)) != 0u64
+            || (tls_get(TLS_FLAGS) & MANAGED_WORKER_BITS) != 0u64
             || inflight > my_depth
             || (std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_EMITTED), std.sync.Ordering.Acquire) & PROF_EMIT_INCOMPLETE) != 0u64 {
             incomplete = true;
