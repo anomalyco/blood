@@ -72,6 +72,7 @@ _Static_assert(EV_QUIT == UI_INBOX_EV_QUIT, "EV_QUIT must match UI_INBOX_EV_QUIT
 #define TICK_NS                   8333333uLL // ~120 Hz fallback pacing while animating
 #define FRAME_LATENCY_POLL_CAP_MS 50u        // Bounds waitable-swapchain poll sleep if occluded
 #define WM_APP_WAKE       (WM_APP + 1u)
+#define UI_WIN_TASKBAR_READY_PROP L"BloodUiTaskbarReady"
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
@@ -181,7 +182,11 @@ static INIT_ONCE            g_win_init_once = INIT_ONCE_STATIC_INIT;
 static INIT_ONCE            g_qpc_once = INIT_ONCE_STATIC_INIT;
 static PFN_GetDpiForMonitor g_get_dpi_for_monitor = NULL;
 static LARGE_INTEGER        g_qpc_freq = { 0 };
-static bool                 g_wndclass_ready = false;
+typedef void (*PFN_DesktopTaskbarReady)(HWND);
+
+static bool                    g_wndclass_ready = false;
+static UINT                    g_wm_taskbar_created = 0u;
+static PFN_DesktopTaskbarReady g_desktop_taskbar_ready = NULL;
 
 static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
@@ -204,6 +209,17 @@ static BOOL CALLBACK win_global_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx
     wc.lpszClassName = L"BloodUiWindowClass";
     ATOM a = RegisterClassExW(&wc);
     g_wndclass_ready = (a != 0) || (GetLastError() == ERROR_CLASS_ALREADY_EXISTS);
+    g_wm_taskbar_created = RegisterWindowMessageW(L"TaskbarButtonCreated");
+    // Resolve optional pkg/ui/desktop replay hook from our own PE image export table (no link
+    // dependency on pkg/ui/desktop, works under -fno-autolink, and no pointer crosses messages).
+    HMODULE self_mod = NULL;
+    if (GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            (LPCWSTR)(const void *)&win_global_init_cb,
+            &self_mod) && self_mod != NULL) {
+        g_desktop_taskbar_ready = (PFN_DesktopTaskbarReady)(void *)GetProcAddress(
+            self_mod, "blood_ui_desktop_on_taskbar_ready");
+    }
     return TRUE;
 }
 
@@ -1085,6 +1101,9 @@ static inline LRESULT def_window_proc_unborrowed(
 
 static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     UiHostBorrow wb __attribute__((cleanup(ui_host_borrow_end))) = { &g_shells, 0uLL, NULL };
+    if (msg == WM_NCDESTROY) {
+        (void)RemovePropW(hwnd, UI_WIN_TASKBAR_READY_PROP);
+    }
     if (msg == WM_NCCREATE) {
         const CREATESTRUCTW *cs = (const CREATESTRUCTW *)lp;
         if (cs && cs->lpCreateParams && cs->lpCreateParams == (void *)tl_win_creating_shell &&
@@ -1106,10 +1125,28 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
     }
 
+    if (g_wm_taskbar_created != 0u && msg == g_wm_taskbar_created) {
+        // Ignore stale in-flight messages after hide so re-show waits for a fresh taskbar button.
+        if (!s->hidden && IsWindowVisible(hwnd)) {
+            (void)SetPropW(hwnd, UI_WIN_TASKBAR_READY_PROP, (HANDLE)(uintptr_t)1u);
+            // Drop the shell borrow before replaying any pending taskbar overlay in case COM
+            // ITaskbarList3::SetOverlayIcon pumps re-entrant messages (including close) on this STA.
+            ui_host_borrow_end(&wb);
+            if (g_desktop_taskbar_ready) g_desktop_taskbar_ready(hwnd);
+        }
+        return 0;
+    }
+
     switch (msg) {
         case WM_APP_WAKE:
             ui_shell_wake_clear(&s->core.wake);
             return 0;
+
+        case WM_SHOWWINDOW:
+            if (wp == FALSE && lp == 0) {
+                (void)RemovePropW(hwnd, UI_WIN_TASKBAR_READY_PROP);
+            }
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
 
         case WM_CLOSE:
             (void)push_event_shell(s, (HostEvent){ .kind = EV_QUIT, .t_ns = mono_ns() });
@@ -1844,6 +1881,9 @@ static bool init_windowed_surface(WinShell *s) {
         if (!use_dcomp && s->ignores_mouse) {
             (void)SetLayeredWindowAttributes(hwnd, 0u, 255u, LWA_ALPHA);
         }
+        if (g_wm_taskbar_created != 0u) {
+            (void)ChangeWindowMessageFilterEx(hwnd, g_wm_taskbar_created, MSGFLT_ALLOW, NULL);
+        }
         s->hwnd = hwnd;
         tl_win_creating_hwnd = hwnd;
 
@@ -2458,6 +2498,9 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
     bool want_hidden = (visible == 0uLL);
     if (s->hidden == want_hidden) return 0uLL;
     s->hidden = want_hidden;
+    // Clear any stale readiness property on both hide and re-show transitions; the newly shown
+    // window becomes ready again once Explorer delivers TaskbarButtonCreated.
+    (void)RemovePropW(s->hwnd, UI_WIN_TASKBAR_READY_PROP);
     if (want_hidden) {
         ShowWindow(s->hwnd, SW_HIDE);
     } else {
