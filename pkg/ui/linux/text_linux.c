@@ -27,14 +27,14 @@ UI_LINUX_DEP_LIB("freetype");
 // The glyph map is open-addressed; GLYPH_BITS sizes it, a power of two.
 #define GLYPH_BITS   14u
 #define GLYPH_CAP    (1u << GLYPH_BITS)
-#define SHAPE_CAP    4096u
+#define SHAPE_INIT_CAP 4096u
 #define SHAPE_CACHE_SETS       128u
 #define SHAPE_CACHE_WAYS       4u
 #define SHAPE_CACHE_CAP        (SHAPE_CACHE_SETS * SHAPE_CACHE_WAYS)
 #define SHAPE_CACHE_MAX_BYTES  512u
 #define SHAPE_CACHE_MAX_GLYPHS 256u
 _Static_assert((SHAPE_CACHE_SETS & (SHAPE_CACHE_SETS - 1u)) == 0u, "SHAPE_CACHE_SETS must be power of two");
-_Static_assert(SHAPE_CACHE_MAX_GLYPHS <= SHAPE_CAP, "SHAPE_CACHE_MAX_GLYPHS must fit SHAPE_CAP");
+_Static_assert(SHAPE_CACHE_MAX_GLYPHS <= SHAPE_INIT_CAP, "SHAPE_CACHE_MAX_GLYPHS must fit SHAPE_INIT_CAP");
 #define MAX_LINES    64u
 #define PATH_CAP     1024u
 #define GLYPH_MAX_PX 256u
@@ -112,7 +112,8 @@ struct UiText {
     // Set when a glyph did not fit: ui_text_begin_frame starts the atlas over.
     bool         atlas_full;
     hb_buffer_t *buf;
-    Shaped       shaped[SHAPE_CAP];
+    Shaped      *shaped;
+    uint32_t     shaped_cap;
     ShapeEntry   shapes[SHAPE_CACHE_CAP];
 };
 
@@ -219,6 +220,7 @@ void ui_text_destroy(UiText *t) {
     }
     if (t->buf) hb_buffer_destroy(t->buf);
     if (t->ft) FT_Done_FreeType(t->ft);
+    free(t->shaped);
     free(t->atlas);
     forget_shapes(t);
     free(t);
@@ -417,6 +419,24 @@ static uint64_t hash_shape_key(uint32_t font_key, uint32_t fb_key, const uint8_t
     return h ^ (h >> 31);
 }
 
+// Grows the reusable shaped-glyph scratch buffer to hold at least 'need' glyphs.
+// On allocation failure or overflow, keeps the existing buffer and returns its capacity.
+static uint32_t ensure_shaped(UiText *t, uint32_t need) {
+    if (need <= t->shaped_cap) return need;
+    if ((size_t)need > SIZE_MAX / sizeof(Shaped)) return t->shaped_cap;
+    uint32_t next = t->shaped_cap ? t->shaped_cap : SHAPE_INIT_CAP;
+    while (next < need) {
+        if (next > UINT32_MAX / 2u) { next = need; break; }
+        next *= 2u;
+    }
+    if ((size_t)next > SIZE_MAX / sizeof(Shaped)) next = need;
+    Shaped *grown = realloc(t->shaped, (size_t)next * sizeof(Shaped));
+    if (!grown) return t->shaped_cap;
+    t->shaped = grown;
+    t->shaped_cap = next;
+    return need;
+}
+
 // Shapes 'len' bytes; a glyph 'f' lacks comes from the fallback face. Answers the glyph count
 // and, through width_px, their whole advance, and returns the glyphs in *out_glyphs.
 static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, float *width_px, const Shaped **out_glyphs) {
@@ -457,7 +477,7 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
     unsigned int count = 0;
     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(t->buf, &count);
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(t->buf, &count);
-    uint32_t n = count < SHAPE_CAP ? (uint32_t)count : SHAPE_CAP;
+    uint32_t n = ensure_shaped(t, (uint32_t)count);
     float w = 0.0f;
     for (uint32_t i = 0; i < n; i++) {
         Shaped g = {
@@ -476,7 +496,7 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
         w += g.adv;
     }
     *width_px = w;
-    if (cacheable && victim && count <= SHAPE_CACHE_MAX_GLYPHS) {
+    if (cacheable && victim && count <= SHAPE_CACHE_MAX_GLYPHS && n == count) {
         size_t glyph_bytes = (size_t)n * sizeof(Shaped);
         size_t total = glyph_bytes + (size_t)len;
         void *raw = malloc(total);
