@@ -97,47 +97,67 @@ priv enum IndexRights { ReadOnly, ReadWrite }
 
 @inline
 pub fn bsqlite.internal.inspect_index(bytes: [u8]) -> Published fails { Error } {
-    inspect_index_inner(bytes)?
+    inspect_guard_index(bytes)?.published
 }
 
 @inline
 priv fn inspect_index(bytes: [u8]) -> Published fails { Error } {
-    inspect_index_inner(bytes)?
+    inspect_guard_index(bytes)?.published
 }
 
-priv fn inspect_index_inner(bytes: [u8]) -> Published fails { Error } {
-    if bytes.len < GUARD_SHM_PREFIX { fail Error.Busy }
-    // Read copy 2 before copy 1 (reverse of publication order) so a torn
-    // header update is always detected as a mismatch. Both copies must be
-    // initialized and identical, and the native checksum covers the first
-    // 40 bytes (never the two checksum words).
-    let copy2 = bytes[48..96]
-    let copy1 = bytes[0..48]
-    if !copy2.eq(copy1) || bytes[12] != 1 || bytes[13] > 1 { fail Error.Busy }
-    if le32(bytes, 0)? != WAL_VERSION { fail Error.Busy }
+/// Validate the post-header words (`nBackfill`, `nBackfillAttempted`, and
+/// `aReadMark[0] == 0`) of a `GUARD_SHM_PREFIX`-byte snapshot against `frame`,
+/// returning `nBackfill`. Caller guarantees `bytes.len() >= GUARD_SHM_PREFIX`.
+@inline(always)
+priv fn inspect_index_tail(bytes: [u8], frame: u32) -> u32 fails { Error } {
+    let backfill = std.bytes.load_u32_le(bytes, GUARD_SHM_BACKFILL)
+    let attempted = std.bytes.load_u32_le(bytes, GUARD_SHM_ATTEMPTED)
+    if backfill > attempted || attempted > frame ||
+        std.bytes.load_u32_le(bytes, GUARD_SHM_MARKS) != 0 {
+        fail .Busy
+    }
+    backfill
+}
+
+/// Validate and decode a `GUARD_SHM_PREFIX`-byte snapshot whose two 48-byte
+/// header copies have already been verified equal by the caller. The leading
+/// length check is defensive; current callers already guarantee it.
+@inline
+priv fn inspect_index_matched(bytes: [u8]) -> GuardIndex fails { Error } {
+    if bytes.len() < GUARD_SHM_PREFIX { fail .Busy }
+    if bytes[12] != 1 || bytes[13] > 1 { fail .Busy }
+    if std.bytes.load_u32_le(bytes, 0) != WAL_VERSION { fail .Busy }
     let (x, y) = wal_cksum(bytes[0..40], 0, 0, false)
-    if x != le32(bytes, 40)? || y != le32(bytes, 44)? { fail Error.Busy }
-    let frame: u32 = le32(bytes, 16)?
-    let pages: u32 = le32(bytes, 20)?
-    let raw_size: u64 = le16(bytes, 14)?.to_u64()
-    let size: u64 = if raw_size == 1 { MAX_PAGE_SIZE } else { raw_size }
-    let backfill: u32 = le32(bytes, GUARD_SHM_BACKFILL)?
-    let attempted = le32(bytes, GUARD_SHM_ATTEMPTED)?
-    if backfill > attempted || attempted > frame { fail Error.Busy }
+    if x != std.bytes.load_u32_le(bytes, 40) || y != std.bytes.load_u32_le(bytes, 44) { fail .Busy }
+    let frame = std.bytes.load_u32_le(bytes, 16)
+    let pages = std.bytes.load_u32_le(bytes, 20)
+    let raw_size = std.bytes.load_u16_le(bytes, 14).to_u64()
+    let size = if raw_size == 1 { MAX_PAGE_SIZE } else { raw_size }
+    let backfill = inspect_index_tail(bytes, frame)?
     // Recovery can leave szPage and nPage zero; a restart may instead retain
     // the preceding transaction's page size and count. Like SQLite's
     // walIndexTryHdr, aReadMark[1..4] are not range-checked here: a mark past
     // mxFrame is ignored by slot selection and checkpointing, and overwritten
     // when the slot is next claimed under its exclusive lock.
     if frame == GUARD_MARK_UNUSED || pages == 0xffff_ffff || (frame != 0 && pages == 0) ||
-        ((frame != 0 || size != 0) && !page_size_valid(size)) ||
-        le32(bytes, GUARD_SHM_MARKS)? != 0 { fail Error.Busy }
-    Published {
-        change: le32(bytes, 8)?, end: frame, pages, size,
+        ((frame != 0 || size != 0) && !page_size_valid(size)) { fail .Busy }
+    let published = Published {
+        change: std.bytes.load_u32_le(bytes, 8), end: frame, pages, size,
         big: bytes[13] == 1,
-        salt1: be32(bytes, 32)?, salt2: be32(bytes, 36)?,
-        sum1: le32(bytes, 24)?, sum2: le32(bytes, 28)?,
+        salt1: std.bytes.load_u32_be(bytes, 32), salt2: std.bytes.load_u32_be(bytes, 36),
+        sum1: std.bytes.load_u32_le(bytes, 24), sum2: std.bytes.load_u32_le(bytes, 28),
     }
+    GuardIndex { published, backfill }
+}
+
+priv fn inspect_guard_index(bytes: [u8]) -> GuardIndex fails { Error } {
+    if bytes.len() < GUARD_SHM_PREFIX { fail .Busy }
+    // Both copied 48-byte headers must be initialized and identical; the
+    // native checksum covers the first 40 bytes (never the two checksum words).
+    // Read ordering against concurrent writers is enforced when sampling the
+    // live index (see `guard_read_prefix`).
+    if !bytes[0..48].eq(bytes[48..96]) { fail .Busy }
+    inspect_index_matched(bytes)?
 }
 
 priv fn pin_live(
@@ -709,27 +729,6 @@ priv fn guard_append_fd(fd: std.os.Fd, at: u64, n: u64, mut dst: std.bytes.Bytes
     }
 }
 
-/// Write the index words `[from, to)` from a live map into
-/// `out[from_off..from_off + (to - from))`, one acquire load per aligned word in
-/// ascending order; pairs of words use one little-endian `u64` store.
-@inline(always)
-priv fn guard_copy_map(maps: [ShmMap], from: u64, to: u64, mut out: [u8], from_off: u64) requires maps.len != 0 && from % 4 == 0 && from_off % 8 == 0 && from <= to && (to - from) % 4 == 0 {
-    let span = to - from
-    let end = from_off + span
-    let at = from
-    let off = from_off
-    while off + 8 <= end {
-        let lo = maps[0].load_u32_le(at).to_u64()
-        let hi = maps[0].load_u32_le(at + 4).to_u64()
-        std.bytes.store_u64_le_slice(mut out, off, lo | (hi << 32))
-        at += 8
-        off += 8
-    }
-    if off < end {
-        std.bytes.store_u32_le_slice(mut out, off, maps[0].load_u32_le(at))
-    }
-}
-
 /// Whether a 4-byte word at `at` lies inside a `len`-byte map, without overflow.
 priv fn word_fits(at: u64, len: u64) -> bool { at <= len && 4u64 <= len - at }
 
@@ -740,27 +739,33 @@ priv fn guard_word(fd: std.os.Fd, maps: [ShmMap], at: u64, mut scratch: std.byte
     le32(scratch.view_of(), 0)?
 }
 
-priv fn guard_read_index(fd: std.os.Fd, maps: [ShmMap], mut bytes: std.bytes.Bytes) -> GuardIndex needs { std.sys.Fs } fails { Error } {
-    // SQLite's published copies are two separate 48-byte reads: offset 0 then
-    // offset 48. Any mismatch is a torn header and must fail as Busy.
-    if maps.len != 0 {
+/// Read the `GUARD_SHM_PREFIX`-byte WAL-index prefix into `bytes`, failing
+/// `.Busy` when the two 48-byte header copies do not match (or defensively if
+/// a map is shorter than `GUARD_SHM_PREFIX`). On success,
+/// `bytes.len() == GUARD_SHM_PREFIX` and `bytes[0..48]` equals `bytes[48..96]`.
+priv fn guard_read_prefix(fd: std.os.Fd, maps: [ShmMap], mut bytes: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    // Writers publish offset 48 before offset 0; readers sample offset 0 before
+    // offset 48 (ascending acquire loads on a live map, or two 48-byte reads on
+    // a descriptor) so a torn update fails as Busy.
+    if maps.len() != 0 {
         // Size the scratch once; a reused buffer keeps its prefix initialized.
         // No caller reads `bytes` after an error, so a Busy return need not restore it.
-        bytes.resize(GUARD_SHM_PREFIX, 0)
+        if bytes.len() != GUARD_SHM_PREFIX { bytes.resize(GUARD_SHM_PREFIX, 0) }
         let out = bytes.slice_mut(0, GUARD_SHM_PREFIX)
-        guard_copy_map(maps, 0, 96, mut out, 0)
-        let copies_match = out[0..48].eq(out[48..96])
-        if !copies_match { fail Error.Busy }
-        guard_copy_map(maps, 96, GUARD_SHM_PREFIX, mut out, 96)
+        if shm_map_copy_out(maps[0], 0, mut out) != GUARD_SHM_PREFIX { fail .Busy }
+        if !out[0..48].eq(out[48..96]) { fail .Busy }
     } else {
         bytes.clear()
         guard_append_fd(fd, 0, 48, mut bytes)?
         guard_append_fd(fd, 48, 48, mut bytes)?
-        if !bytes.view_range(0, 48).eq(bytes.view_range(48, 96)) { fail Error.Busy }
+        if !bytes.view_range(0, 48).eq(bytes.view_range(48, 96)) { fail .Busy }
         guard_append_fd(fd, 96, GUARD_SHM_PREFIX - 96, mut bytes)?
     }
-    let published = inspect_index(bytes.view_of())?
-    GuardIndex { published, backfill: le32(bytes.view_of(), GUARD_SHM_BACKFILL)? }
+}
+
+priv fn guard_read_index(fd: std.os.Fd, maps: [ShmMap], mut bytes: std.bytes.Bytes) -> GuardIndex needs { std.sys.Fs } fails { Error } {
+    guard_read_prefix(fd, maps, mut bytes)?
+    inspect_index_matched(bytes.view_of())?
 }
 
 @derive(Copy)
