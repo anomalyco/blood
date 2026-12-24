@@ -93,6 +93,18 @@ pub fn H2Socket.send_headers(mut socket: H2Socket, id: u32, move headers: Vec<H2
     socket.conn.send_headers(id, move headers, end_stream, mut socket.output)?
 }
 
+/// True when `id` is a live streaming server stream awaiting a `100 Continue` decision
+/// (delegates to [[H2Conn.expects_continue]]).
+pub fn H2Socket.expects_continue(socket: H2Socket, id: u32) -> bool {
+    socket.conn.expects_continue(id)
+}
+
+/// Queue a `100 Continue` interim response for `id` (delegates to [[H2Conn.send_continue]]).
+/// Flush with `flush` or the next `poll_stream` / `next_stream` call.
+pub fn H2Socket.send_continue(mut socket: H2Socket, id: u32) fails { H2Error } {
+    socket.conn.send_continue(id, mut socket.output)?
+}
+
 pub fn H2Socket.send_data(mut socket: H2Socket, id: u32, bytes: [u8], end_stream: bool) fails { H2Error } {
     socket.conn.send_data(id, bytes, end_stream, mut socket.output)?
 }
@@ -246,15 +258,38 @@ priv fn h2_socket_send(mut io: SocketIO, data: std.bytes.Bytes, deadline: u64)
     if result is .Err(err) { fail fetch_fault(move err) }
 }
 
-/// Flush pending frames, handling partial writes. A failed send is terminal.
+priv fn h2_socket_abort(mut socket: H2Socket) {
+    h2_abort(mut socket.conn)
+    socket.input.zeroize()
+    socket.at = 0
+    socket.output.zeroize()
+}
+
+/// Best-effort write of a terminal protocol error's queued GOAWAY before teardown.
+priv fn h2_socket_fail_flush(mut socket: H2Socket, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match (try h2_socket_send(mut socket.io, socket.output, deadline)) {
+        .Ok(_) | .Err(_) => h2_socket_abort(mut socket),
+    }
+}
+
+/// Flush pending frames, handling partial writes. A failed send or exhausted reset budget is terminal.
+/// Retrying after any terminal failure is a protocol error. Queued output receives one best-effort
+/// write before teardown so a terminal GOAWAY queued before the first flush is not stranded.
 pub fn H2Socket.flush(mut socket: H2Socket, deadline: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError } {
-    if socket.conn.pending_flush && !(socket.conn.phase is .Failed) && !(socket.conn.phase is .Finished) {
-        h2_flush(mut socket.conn, mut socket.output)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError, H2Error } {
+    if socket.conn.phase is .Failed {
+        if socket.output.len() > 0 { h2_socket_fail_flush(mut socket, deadline) }
+        fail h2_error(0, .Protocol)
+    }
+    if socket.conn.pending_flush && !(socket.conn.phase is .Finished) {
+        try { h2_flush(mut socket.conn, mut socket.output)? } catch {
+            err => { h2_socket_fail_flush(mut socket, deadline); fail err },
+        }
     }
     if socket.output.len() == 0 && socket.io.transport is .Clear { .. } { return }
     try { h2_socket_send(mut socket.io, socket.output, deadline)? } catch {
-        err => { h2_abort(mut socket.conn); socket.input.zeroize(); socket.at = 0; socket.output.zeroize(); fail err },
+        err => { h2_socket_abort(mut socket); fail err },
     }
     if socket.output.len() > 0 { socket.output.truncate_zeroize(0) }
 }
@@ -270,14 +305,13 @@ priv fn h2_socket_read_wait(mut s: H2Socket, deadline: u64) -> H2SocketRead
         // A read wait timeout is not a transport failure: keep buffered bytes, TLS state and
         // the connection so a caller can cancel one stream and continue.
         FetchError.Timeout {} => H2SocketRead.Timeout,
-        err => { s.input.zeroize(); s.at = 0; s.output.zeroize(); h2_abort(mut s.conn); fail err },
+        err => { h2_socket_abort(mut s); fail err },
     }
 }
 
 priv fn h2_socket_ready(mut s: H2Socket, deadline: u64) -> H2SocketRead
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError, H2Error } {
     if s.conn.phase is .Finished { return .Eof }
-    if s.conn.phase is .Failed { fail h2_error(0, .Protocol) }
     s.flush(deadline)?
     if s.at == s.input.len() {
         if s.input.len() > 0 { s.input.truncate_zeroize(0) }
@@ -303,6 +337,17 @@ priv fn h2_socket_advance(mut s: H2Socket, deadline: u64) -> bool
     }
 }
 
+/// Flush output queued by a receive error. Connection errors and reset-budget exhaustion
+/// use the terminal best-effort flush; stream errors preserve the live connection.
+priv fn h2_socket_receive_error(mut s: H2Socket, err: H2Error, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError, H2Error } {
+    if err.stream == 0 || s.conn.phase is .Failed {
+        h2_socket_fail_flush(mut s, deadline)
+    } else {
+        s.flush(deadline)?
+    }
+}
+
 /// Flush writes and read until the next buffered event or clean EOF. A stream error
 /// leaves the connection usable. Close after any connection or transport error.
 pub fn H2Socket.next(mut s: H2Socket, deadline: u64) -> Option<H2Event>
@@ -311,7 +356,7 @@ pub fn H2Socket.next(mut s: H2Socket, deadline: u64) -> Option<H2Event>
     loop {
         if !h2_socket_advance(mut s, deadline)? { break .None }
         let event = try { s.conn.receive(s.input.view_of(), mut s.at, mut s.output)? } catch {
-            err => { s.flush(deadline)?; fail err }
+            err => { h2_socket_receive_error(mut s, err, deadline)?; fail err }
         }
         if event is .Some { .. } { break event }
     }
@@ -321,7 +366,8 @@ pub fn H2Socket.next(mut s: H2Socket, deadline: u64) -> Option<H2Event>
 /// Flush queued output, then consume buffered input or perform at most one read wait.
 /// `.Progress` means a control frame or partial frame consumed input without an event;
 /// `.Timeout` is a non-terminal read wait timeout that preserves the connection, buffered
-/// bytes and TLS state; a failed write remains terminal.
+/// bytes and TLS state; a failed write remains terminal. Server requests with
+/// `expect: 100-continue` defer the interim response until the application approves it.
 pub fn H2Socket.poll_stream(mut s: H2Socket, deadline: u64) -> H2Poll
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError, H2Error } {
     if s.conn.cfg.mode is .Buffered { fail h2_error(0, .Protocol) }
@@ -331,7 +377,7 @@ pub fn H2Socket.poll_stream(mut s: H2Socket, deadline: u64) -> H2Poll
         .Data => (),
     }
     let event = try { s.conn.receive_stream(s.input.view_of(), mut s.at, mut s.output)? } catch {
-        err => { s.flush(deadline)?; fail err }
+        err => { h2_socket_receive_error(mut s, err, deadline)?; fail err }
     }
     match event {
         .Some(ev) => .Event(move ev),
@@ -340,7 +386,8 @@ pub fn H2Socket.poll_stream(mut s: H2Socket, deadline: u64) -> H2Poll
 }
 
 /// Flush writes and read until the next incremental event or clean EOF. Requires
-/// `H2Config.mode == .Streaming`; the socket keeps no whole-message buffer.
+/// `H2Config.mode == .Streaming`; the socket keeps no whole-message buffer. Server requests with
+/// `expect: 100-continue` defer the interim response until the application approves it.
 pub fn H2Socket.next_stream(mut s: H2Socket, deadline: u64) -> Option<H2StreamEvent>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError, H2Error } {
     loop {
