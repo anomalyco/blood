@@ -5,7 +5,8 @@ import assert from 'node:assert/strict'
 import {
   ABI_VERSION, FLAG_RING, FLAG_ANIMATING, FLAG_HAS_DEADLINE, FLAG_QUIT, FLAG_HAS_FOCUS_VALUE, FLAG_MODAL, SURFACE_VISIBLE, SURFACE_OVERLAY,
   CTRL_OVERLAY, ROLE, EV, A11Y, A11Y_FLAG, A11Y_ACT, SURFACE, HEADER, STRIDE, QUAD, QUAD_KIND, QUAD_OVERLAY,
-  QUAD_CLIP_INDEX, QUAD_FIELD_MARK, QUAD_OVERLAY_BAND_SHIFT, RUN, RUN_BANDED, RUN_CLIP_INDEX, RUN_OVERLAY, NO_CLIP, CLIP, EDIT_OP,
+  QUAD_CLIP_INDEX, QUAD_FIELD_MARK, QUAD_OVERLAY_BAND_SHIFT, STROKE, STROKE_KIND, CAP_ROUND, CAP_DASH,
+  RUN, RUN_BANDED, RUN_CLIP_INDEX, RUN_OVERLAY, NO_CLIP, CLIP, EDIT_OP,
 } from './abi.js'
 import { openWindow } from './window.js'
 import { decodeHalf, drawQuads2d, drawStrokes2d, hasOverlayQuads, isSuppressedQuad, labels, readRuns, partitionQuads, renderer } from './render.js'
@@ -6946,35 +6947,35 @@ function makeMockWindow() {
 
 // 37. StrokeInst rendering: Canvas 2D drawStrokes2d/renderer order and WebGPU strokePass paths.
 {
-  const STROKE_CTRL = 0
-  const STROKE_ENDW = 16
-  const STROKE_ARC = 32
-  const STROKE_INK = 40
-  const STROKE_META = 48
-  const KIND_LINE = 0, KIND_BEZIER = 1, KIND_ARC = 2
-  const CAP_ROUND = 1, CAP_DASH = 16
   const BAND = (b, overlay = false) => ((overlay ? QUAD_OVERLAY : 0) | (b << QUAD_OVERLAY_BAND_SHIFT))
 
-  function writeStroke(buf, idx, opts = {}) {
-    const p = idx * STRIDE.stroke
+  function writeStroke(buf, idx, opts = {}, byteOffset = 0) {
+    const p = byteOffset + idx * STRIDE.stroke
     assert.ok(p + STRIDE.stroke <= buf.byteLength)
     const dv = new DataView(buf, p, STRIDE.stroke)
-    dv.setFloat32(STROKE_CTRL, opts.x0 ?? 0, true)
-    dv.setFloat32(STROKE_CTRL + 4, opts.y0 ?? 0, true)
-    dv.setFloat32(STROKE_CTRL + 8, opts.cx ?? 0, true)
-    dv.setFloat32(STROKE_CTRL + 12, opts.cy ?? 0, true)
-    dv.setFloat32(STROKE_ENDW, opts.x1 ?? 10, true)
-    dv.setFloat32(STROKE_ENDW + 4, opts.y1 ?? 0, true)
-    dv.setFloat32(STROKE_ENDW + 8, opts.hw ?? 1, true)
-    dv.setFloat32(STROKE_ENDW + 12, opts.lenPt ?? 0, true)
+    dv.setFloat32(STROKE.ctrl, opts.x0 ?? 0, true)
+    dv.setFloat32(STROKE.ctrl + 4, opts.y0 ?? 0, true)
+    dv.setFloat32(STROKE.ctrl + 8, opts.cx ?? 0, true)
+    dv.setFloat32(STROKE.ctrl + 12, opts.cy ?? 0, true)
+    dv.setFloat32(STROKE.endW, opts.x1 ?? 10, true)
+    dv.setFloat32(STROKE.endW + 4, opts.y1 ?? 0, true)
+    dv.setFloat32(STROKE.endW + 8, opts.hw ?? 1, true)
+    dv.setFloat32(STROKE.endW + 12, opts.lenPt ?? 0, true)
     const arc = opts.arc ?? [0, 1, 0, 1]
-    for (let i = 0; i < 4; i++) dv.setUint16(STROKE_ARC + i * 2, encodeHalf(arc[i] ?? 0), true)
+    for (let i = 0; i < 4; i++) dv.setUint16(STROKE.arc + i * 2, encodeHalf(arc[i] ?? 0), true)
+    if (opts.rawPeriod !== undefined) dv.setUint16(STROKE.arc + 6, opts.rawPeriod, true)
     const ink = opts.ink ?? [1, 1, 1, 1]
-    for (let i = 0; i < 4; i++) dv.setUint16(STROKE_INK + i * 2, encodeHalf(ink[i] ?? 0), true)
-    dv.setUint32(STROKE_META, opts.clipIx ?? NO_CLIP, true)
-    dv.setUint32(STROKE_META + 4, opts.dutyQ8 ?? 255, true)
-    dv.setUint32(STROKE_META + 8, opts.caps ?? 0, true)
-    dv.setUint32(STROKE_META + 12, opts.kind ?? KIND_LINE, true)
+    for (let i = 0; i < 4; i++) dv.setUint16(STROKE.ink + i * 2, encodeHalf(ink[i] ?? 0), true)
+    dv.setUint32(STROKE.meta, opts.clipIx ?? NO_CLIP, true)
+    dv.setUint32(STROKE.meta + 4, opts.dutyQ8 ?? 255, true)
+    dv.setUint32(STROKE.meta + 8, opts.caps ?? 0, true)
+    dv.setUint32(STROKE.meta + 12, opts.kind ?? STROKE_KIND.line, true)
+  }
+
+  function writeClip(buf, idx, rect, radii = [0, 0, 0, 0], byteOffset = 0) {
+    const dv = new DataView(buf, byteOffset + idx * STRIDE.clip, STRIDE.clip)
+    for (let i = 0; i < 4; i++) dv.setFloat32(CLIP.rect + i * 4, rect[i], true)
+    for (let i = 0; i < 4; i++) dv.setFloat32(CLIP.radii + i * 4, radii[i], true)
   }
 
   const mkStrokeFrame = (buf, clips = null, clipCount = 0) => ({
@@ -6984,12 +6985,20 @@ function makeMockWindow() {
     clipCount,
   })
 
+  const mkRun = (text, x, y, w, h, band, overlay = false) => ({
+    text, face: 0, size: 12, align: 0, ink: 'rgb(0,0,0)', x, y, w, h,
+    bounds: [0, 0, 0, 0], radii: null, band, overlay,
+  })
+
   function makeStrokeCtx() {
     const ops = []
     const clips = []
     const clears = []
+    const transforms = []
     const dashCalls = []
     const stack = []
+    let saves = 0
+    let restores = 0
     let cmds = []
     let path = null
     let lastRect = null
@@ -7002,6 +7011,13 @@ function makeMockWindow() {
       shadowOffsetX: ctx.shadowOffsetX, shadowOffsetY: ctx.shadowOffsetY,
       filter: ctx.filter, textBaseline: ctx.textBaseline, textAlign: ctx.textAlign, font: ctx.font,
     })
+    const paintFields = () => ({
+      globalAlpha: ctx.globalAlpha,
+      globalCompositeOperation: ctx.globalCompositeOperation,
+      shadowColor: ctx.shadowColor, shadowBlur: ctx.shadowBlur,
+      shadowOffsetX: ctx.shadowOffsetX, shadowOffsetY: ctx.shadowOffsetY,
+      filter: ctx.filter, lineDash: [...ctx.lineDash], lineDashOffset: ctx.lineDashOffset,
+    })
     const ctx = {
       fillStyle: '', strokeStyle: '', lineWidth: 1, lineCap: 'butt', lineJoin: 'miter',
       lineDashOffset: 0, lineDash: [],
@@ -7009,17 +7025,18 @@ function makeMockWindow() {
       shadowColor: 'rgba(0,0,0,0)', shadowBlur: 0, shadowOffsetX: 0, shadowOffsetY: 0,
       filter: 'none', textBaseline: '', textAlign: '', font: '',
       setLineDash(dash) { ctx.lineDash = [...dash]; dashCalls.push([...dash]) },
-      setTransform() {},
+      setTransform(...args) { transforms.push(args) },
       clearRect(x, y, w, h) { clears.push([x, y, w, h]) },
-      save() { stack.push(snapshot()) },
+      save() { saves++; stack.push(snapshot()) },
       restore() {
+        restores++
         const top = stack.pop()
         if (!top) return
         for (const k of Object.keys(top)) {
           ctx[k] = k === 'lineDash' ? [...top[k]] : top[k]
         }
       },
-      beginPath() { cmds = []; path = null },
+      beginPath() { cmds = []; path = null; lastRect = null },
       moveTo(x, y) { cmds.push(['moveTo', x, y]) },
       lineTo(x, y) { cmds.push(['lineTo', x, y]) },
       quadraticCurveTo(cx, cy, x, y) { cmds.push(['quadraticCurveTo', cx, cy, x, y]) },
@@ -7035,15 +7052,16 @@ function makeMockWindow() {
         return { stops, addColorStop(t, c) { stops.push([t, c]) } }
       },
       fill() {
-        ops.push({ op: 'fill', x: lastRect ? lastRect[0] : undefined, fillStyle: ctx.fillStyle })
+        ops.push({
+          op: 'fill', x: lastRect ? lastRect[0] : undefined,
+          cmds: cmds.map(c => [...c]), fillStyle: ctx.fillStyle, ...paintFields(),
+        })
       },
       stroke() {
         ops.push({
           op: 'stroke', cmds: cmds.map(c => [...c]), strokeStyle: ctx.strokeStyle,
           lineWidth: ctx.lineWidth, lineCap: ctx.lineCap, lineJoin: ctx.lineJoin,
-          lineDash: [...ctx.lineDash], lineDashOffset: ctx.lineDashOffset,
-          globalAlpha: ctx.globalAlpha, shadowColor: ctx.shadowColor, shadowBlur: ctx.shadowBlur,
-          filter: ctx.filter, globalCompositeOperation: ctx.globalCompositeOperation,
+          ...paintFields(),
         })
       },
       fillText(text, x, y) {
@@ -7051,18 +7069,58 @@ function makeMockWindow() {
       },
       drawImage() { ops.push({ op: 'drawImage' }) },
     }
-    return { ctx, ops, clips, clears, dashCalls }
+    return {
+      ctx, ops, clips, clears, transforms, dashCalls,
+      get saves() { return saves },
+      get restores() { return restores },
+    }
   }
 
   const approx = (a, b, eps = 1e-6) => assert.ok(Math.abs(a - b) <= eps, `expected ${a} ~= ${b}`)
   const strokeXs = rec => rec.ops.filter(o => o.op === 'stroke').map(o => o.cmds[0][1])
+  const assertDisc = (op, x, y, r, col = 'rgba(255,255,255,1)') => {
+    assert.equal(op.op, 'fill')
+    assert.equal(op.fillStyle, col)
+    assert.equal(op.cmds.length, 1)
+    const c = op.cmds[0]
+    assert.equal(c[0], 'arc')
+    approx(c[1], x)
+    approx(c[2], y)
+    approx(c[3], r)
+    approx(c[4], 0)
+    approx(c[5], 2 * Math.PI)
+    assert.equal(c[6], false)
+  }
+  const assertSemiCap = (op, x, y, r, ux, uy, col = 'rgba(255,255,255,1)', eps = 1e-5) => {
+    assert.equal(op.op, 'fill')
+    assert.equal(op.fillStyle, col)
+    assert.equal(op.cmds.length, 1)
+    const c = op.cmds[0]
+    assert.equal(c[0], 'arc')
+    approx(c[1], x, eps)
+    approx(c[2], y, eps)
+    approx(c[3], r, eps)
+    approx(c[5] - c[4], Math.PI, eps)
+    assert.equal(c[6], false)
+    const mid = 0.5 * (c[4] + c[5])
+    approx(Math.cos(mid), ux, eps)
+    approx(Math.sin(mid), uy, eps)
+  }
+  const drawSingle = opts => {
+    const buf = new ArrayBuffer(STRIDE.stroke)
+    writeStroke(buf, 0, opts)
+    const rec = makeStrokeCtx()
+    drawStrokes2d(rec.ctx, mkStrokeFrame(buf), 200, 200, 1)
+    assert.equal(rec.saves, rec.restores)
+    return rec
+  }
 
   // 37a. Canvas 2D line trim, caps, bezier arc-length trim, and arc sweeps.
   {
     const buf = new ArrayBuffer(STRIDE.stroke)
     writeStroke(buf, 0, {
       x0: 10, y0: 20, x1: 110, y1: 70, hw: 3, arc: [0.25, 0.75, 0, 1],
-      ink: [1, 0, 0, 1], caps: 0, kind: KIND_LINE,
+      ink: [1, 0, 0, 1], caps: 0, kind: STROKE_KIND.line,
     })
     const rec = makeStrokeCtx()
     drawStrokes2d(rec.ctx, mkStrokeFrame(buf), 200, 100, 1)
@@ -7081,7 +7139,7 @@ function makeMockWindow() {
 
     writeStroke(buf, 0, {
       x0: 10, y0: 20, x1: 110, y1: 70, hw: 3, arc: [0.25, 0.75, 0, 1],
-      caps: CAP_ROUND, kind: KIND_LINE,
+      caps: CAP_ROUND, kind: STROKE_KIND.line,
     })
     const round = makeStrokeCtx()
     drawStrokes2d(round.ctx, mkStrokeFrame(buf), 200, 100, 1)
@@ -7091,7 +7149,7 @@ function makeMockWindow() {
     const buf = new ArrayBuffer(STRIDE.stroke)
     writeStroke(buf, 0, {
       x0: 10, y0: 10, cx: 50, cy: 90, x1: 90, y1: 10, hw: 2,
-      arc: [0, 1, 0, 1], kind: KIND_BEZIER,
+      arc: [0, 1, 0, 1], kind: STROKE_KIND.bezier,
     })
     const full = makeStrokeCtx()
     drawStrokes2d(full.ctx, mkStrokeFrame(buf), 200, 100, 1)
@@ -7101,10 +7159,6 @@ function makeMockWindow() {
       ['quadraticCurveTo', 50, 90, 90, 10],
     ])
 
-    const bez = t => {
-      const m = 1 - t
-      return [m * m * 10 + 2 * m * t * 50 + t * t * 90, m * m * 10 + 2 * m * t * 90 + t * t * 10]
-    }
     const speed = t => {
       const m = 1 - t
       return Math.hypot(2 * m * 40 + 2 * t * 40, 2 * m * 80 - 2 * t * 80)
@@ -7140,7 +7194,7 @@ function makeMockWindow() {
 
     writeStroke(buf, 0, {
       x0: 10, y0: 10, cx: 50, cy: 90, x1: 90, y1: 10, hw: 2,
-      arc: [0.2, 0.8, 0, 1], kind: KIND_BEZIER,
+      arc: [0.2, 0.8, 0, 1], kind: STROKE_KIND.bezier,
     })
     const trimmed = makeStrokeCtx()
     drawStrokes2d(trimmed.ctx, mkStrokeFrame(buf), 200, 100, 1)
@@ -7162,7 +7216,7 @@ function makeMockWindow() {
     const buf = new ArrayBuffer(STRIDE.stroke)
     writeStroke(buf, 0, {
       x0: 50, y0: 50, cx: -1, cy: 1, x1: 20, hw: 2,
-      arc: [0.25, 0.75, 0, 1], kind: KIND_ARC,
+      arc: [0.25, 0.75, 0, 1], kind: STROKE_KIND.arc,
     })
     const pos = makeStrokeCtx()
     drawStrokes2d(pos.ctx, mkStrokeFrame(buf), 200, 100, 1)
@@ -7171,7 +7225,7 @@ function makeMockWindow() {
 
     writeStroke(buf, 0, {
       x0: 50, y0: 50, cx: 1, cy: -1, x1: 20, hw: 2,
-      arc: [0.25, 0.75, 0, 1], kind: KIND_ARC,
+      arc: [0.25, 0.75, 0, 1], kind: STROKE_KIND.arc,
     })
     const neg = makeStrokeCtx()
     drawStrokes2d(neg.ctx, mkStrokeFrame(buf), 200, 100, 1)
@@ -7179,7 +7233,7 @@ function makeMockWindow() {
 
     writeStroke(buf, 0, {
       x0: 50, y0: 50, cx: 0, cy: 2 * Math.PI, x1: 20, hw: 2,
-      arc: [0, 1, 0, 1], kind: KIND_ARC,
+      arc: [0, 1, 0, 1], kind: STROKE_KIND.arc,
     })
     const full = makeStrokeCtx()
     drawStrokes2d(full.ctx, mkStrokeFrame(buf), 200, 100, 1)
@@ -7189,6 +7243,122 @@ function makeMockWindow() {
     approx(arcOp[4], 0, 1e-6)
     approx(arcOp[5], 2 * Math.PI, 1e-5)
     assert.equal(arcOp[6], false)
+
+    // sweep === 0 is skipped before ctx.save() (both butt and round caps).
+    for (const [ang, caps] of [[0, 0], [1.5, CAP_ROUND]]) {
+      const zeroSweep = drawSingle({ x0: 50, y0: 50, cx: ang, cy: ang, x1: 20, hw: 2, caps, kind: STROKE_KIND.arc })
+      assert.equal(zeroSweep.ops.length, 0)
+      assert.equal(zeroSweep.saves, 0)
+    }
+
+    // |sweep| > 2*pi clamps full spans to one signed turn and preserves shorter trimmed sub-arcs.
+    const overPos = drawSingle({ x0: 50, y0: 50, cx: 0.5, cy: 0.5 + 3 * Math.PI, x1: 20, hw: 2, kind: STROKE_KIND.arc })
+    assert.equal(overPos.ops.length, 1)
+    approx(overPos.ops[0].cmds[0][4], 0.5, 1e-5)
+    approx(overPos.ops[0].cmds[0][5], 0.5 + 2 * Math.PI, 1e-5)
+    assert.equal(overPos.ops[0].cmds[0][6], false)
+
+    const overNeg = drawSingle({ x0: 50, y0: 50, cx: 0.5, cy: 0.5 - 3 * Math.PI, x1: 20, hw: 2, kind: STROKE_KIND.arc })
+    assert.equal(overNeg.ops.length, 1)
+    approx(overNeg.ops[0].cmds[0][4], 0.5, 1e-5)
+    approx(overNeg.ops[0].cmds[0][5], 0.5 - 2 * Math.PI, 1e-5)
+    assert.equal(overNeg.ops[0].cmds[0][6], true)
+
+    const subPos = drawSingle({ x0: 50, y0: 50, cx: 0, cy: 4 * Math.PI, x1: 20, hw: 2, arc: [0.25, 0.5, 0, 1], kind: STROKE_KIND.arc })
+    approx(subPos.ops[0].cmds[0][4], Math.PI, 1e-5)
+    approx(subPos.ops[0].cmds[0][5], 2 * Math.PI, 1e-5)
+    assert.equal(subPos.ops[0].cmds[0][6], false)
+
+    const subNeg = drawSingle({ x0: 50, y0: 50, cx: 0, cy: -4 * Math.PI, x1: 20, hw: 2, arc: [0.25, 0.5, 0, 1], kind: STROKE_KIND.arc })
+    approx(subNeg.ops[0].cmds[0][4], -Math.PI, 1e-5)
+    approx(subNeg.ops[0].cmds[0][5], -2 * Math.PI, 1e-5)
+    assert.equal(subNeg.ops[0].cmds[0][6], true)
+
+    const subWide = drawSingle({ x0: 50, y0: 50, cx: 0, cy: 4 * Math.PI, x1: 20, hw: 2, arc: [0.125, 0.875, 0, 1], kind: STROKE_KIND.arc })
+    approx(subWide.ops[0].cmds[0][4], 0.5 * Math.PI, 1e-5)
+    approx(subWide.ops[0].cmds[0][5], 2.5 * Math.PI, 1e-5)
+    assert.equal(subWide.ops[0].cmds[0][6], false)
+
+    // [s0, s1] clamps to [0, 1]; disjoint windows are skipped before ctx.save().
+    const clamped = drawSingle({ x0: 10, y0: 0, x1: 50, y1: 0, arc: [-0.5, 1.5, 0, 0] })
+    assert.deepEqual(clamped.ops[0].cmds, [['moveTo', 10, 0], ['lineTo', 50, 0]])
+    for (const arc of [[1.5, 2, 0, 0], [-2, -0.5, 0, 0]]) {
+      const out = drawSingle({ x0: 10, y0: 0, x1: 50, y1: 0, arc })
+      assert.equal(out.ops.length, 0)
+      assert.equal(out.saves, 0)
+    }
+  }
+  {
+    // Coincident-endpoint zero-length strokes match stroke_fs (bezier_t stays at 0.5).
+    const buttFull = drawSingle({ x0: 40, y0: 40, cx: 40, cy: 40, x1: 40, y1: 40, hw: 4, caps: 0 })
+    assert.equal(buttFull.ops.length, 1)
+    assertDisc(buttFull.ops[0], 40, 40, 4)
+    for (const arc of [[0, 0.5, 0, 0], [0.5, 1, 0, 0]]) {
+      const edge = drawSingle({ x0: 40, y0: 40, x1: 40, y1: 40, hw: 4, arc, caps: 0 })
+      assert.equal(edge.ops.length, 1)
+      assertDisc(edge.ops[0], 40, 40, 4)
+    }
+    for (const arc of [[0, 0.25, 0, 0], [0.75, 1, 0, 0]]) {
+      const miss = drawSingle({ x0: 40, y0: 40, x1: 40, y1: 40, hw: 4, arc, caps: 0 })
+      assert.equal(miss.ops.length, 0)
+      assert.equal(miss.saves, 0)
+    }
+    const roundSide = drawSingle({ x0: 40, y0: 40, x1: 40, y1: 40, hw: 4, arc: [0, 0.25, 0, 0], caps: CAP_ROUND })
+    assert.equal(roundSide.ops.length, 1)
+    assertDisc(roundSide.ops[0], 40, 40, 4)
+
+    // Zero-length dashed line: lenPt === 0 is solid; lenPt > 0 checks t = 0.5 (if in [lo, hi]) else lo.
+    const zDashSolid = drawSingle({ x0: 40, y0: 40, x1: 40, y1: 40, hw: 4, lenPt: 0, arc: [0, 1, 0, 4], caps: CAP_DASH, dutyQ8: 0 })
+    assertDisc(zDashSolid.ops[0], 40, 40, 4)
+    for (const caps of [CAP_DASH, CAP_ROUND | CAP_DASH]) {
+      const zMidOff = drawSingle({ x0: 40, y0: 40, x1: 40, y1: 40, hw: 4, lenPt: 10, arc: [0, 1, 0, 4], caps, dutyQ8: 0 })
+      assert.equal(zMidOff.ops.length, 0)
+      assert.equal(zMidOff.saves, 0)
+    }
+    const zMidOn = drawSingle({ x0: 40, y0: 40, x1: 40, y1: 40, hw: 4, lenPt: 8, arc: [0, 1, 0, 4], caps: CAP_DASH, dutyQ8: 0 })
+    assertDisc(zMidOn.ops[0], 40, 40, 4)
+    const zLoOn = drawSingle({ x0: 40, y0: 40, x1: 40, y1: 40, hw: 4, lenPt: 10, arc: [0, 0.25, 0, 4], caps: CAP_ROUND | CAP_DASH, dutyQ8: 0 })
+    assertDisc(zLoOn.ops[0], 40, 40, 4)
+    const zLoOff = drawSingle({ x0: 40, y0: 40, x1: 40, y1: 40, hw: 4, lenPt: 10, arc: [0.25, 0.375, 0, 4], caps: CAP_ROUND | CAP_DASH, dutyQ8: 0 })
+    assert.equal(zLoOff.ops.length, 0)
+    assert.equal(zLoOff.saves, 0)
+
+    // Zero-length Bezier (p0 === ctrl === p1) vs non-degenerate hairpin (p0 === p1 !== ctrl).
+    const zbButt = drawSingle({ x0: 15, y0: 25, cx: 15, cy: 25, x1: 15, y1: 25, hw: 3, kind: STROKE_KIND.bezier })
+    assertDisc(zbButt.ops[0], 15, 25, 3)
+    const zbMiss = drawSingle({ x0: 15, y0: 25, cx: 15, cy: 25, x1: 15, y1: 25, hw: 3, arc: [0, 0.25, 0, 0], kind: STROKE_KIND.bezier })
+    assert.equal(zbMiss.ops.length, 0)
+    const zbRound = drawSingle({ x0: 15, y0: 25, cx: 15, cy: 25, x1: 15, y1: 25, hw: 3, arc: [0, 0.25, 0, 0], caps: CAP_ROUND, kind: STROKE_KIND.bezier })
+    assertDisc(zbRound.ops[0], 15, 25, 3)
+    const hairpin = drawSingle({ x0: 15, y0: 25, cx: 35, cy: 25, x1: 15, y1: 25, hw: 3, kind: STROKE_KIND.bezier })
+    assert.equal(hairpin.ops.length, 1)
+    assert.equal(hairpin.ops[0].op, 'stroke')
+    assert.equal(hairpin.ops[0].cmds[1][0], 'quadraticCurveTo')
+
+    // Zero-radius arc (r === 0, sweep !== 0): disc for round cap or full turn, wedge for partial butt.
+    const r0Round = drawSingle({ x0: 30, y0: 30, cx: 0, cy: Math.PI, x1: 0, hw: 5, lenPt: 0, caps: CAP_ROUND, kind: STROKE_KIND.arc })
+    assertDisc(r0Round.ops[0], 30, 30, 5)
+    const r0Full = drawSingle({ x0: 30, y0: 30, cx: 0, cy: 2 * Math.PI, x1: 0, hw: 5, lenPt: 0, caps: 0, kind: STROKE_KIND.arc })
+    assertDisc(r0Full.ops[0], 30, 30, 5)
+    const r0Wedge = drawSingle({ x0: 30, y0: 30, cx: 0, cy: Math.PI, x1: 0, hw: 5, lenPt: 0, caps: 0, kind: STROKE_KIND.arc })
+    assert.equal(r0Wedge.ops.length, 1)
+    assert.equal(r0Wedge.ops[0].op, 'fill')
+    assert.deepEqual(r0Wedge.ops[0].cmds[0], ['moveTo', 30, 30])
+    approx(r0Wedge.ops[0].cmds[1][4], 0, 1e-5)
+    approx(r0Wedge.ops[0].cmds[1][5], Math.PI, 1e-5)
+    assert.equal(r0Wedge.ops[0].cmds[1][6], false)
+    const r0DashButt = drawSingle({ x0: 30, y0: 30, cx: 0, cy: Math.PI, x1: 0, hw: 5, lenPt: 40, arc: [0, 1, 0, 8], caps: CAP_DASH, dutyQ8: 0, kind: STROKE_KIND.arc })
+    assert.equal(r0DashButt.ops.length, 0)
+    assert.equal(r0DashButt.saves, 0)
+    const r0DashFull = drawSingle({ x0: 30, y0: 30, cx: 0, cy: 2 * Math.PI, x1: 0, hw: 5, lenPt: 40, arc: [0, 1, 0, 8], caps: CAP_ROUND | CAP_DASH, dutyQ8: 0, kind: STROKE_KIND.arc })
+    assert.equal(r0DashFull.ops.length, 0)
+    assert.equal(r0DashFull.saves, 0)
+    const r0DashOut = drawSingle({ x0: 30, y0: 30, cx: 0, cy: Math.PI, x1: 0, hw: 5, lenPt: 40, arc: [0, 1, 0, 8], caps: CAP_ROUND | CAP_DASH, dutyQ8: 0, kind: STROKE_KIND.arc })
+    assert.equal(r0DashOut.ops.length, 1)
+    assert.deepEqual(r0DashOut.ops[0].cmds[0], ['moveTo', 30, 30])
+    approx(r0DashOut.ops[0].cmds[1][4], Math.PI, 1e-5)
+    approx(r0DashOut.ops[0].cmds[1][5], 0, 1e-5)
+    assert.equal(r0DashOut.ops[0].cmds[1][6], false)
   }
 
   // 37b. Dash caps: duty 0 skipped, duty 128 ~ half dash, trimmed positive lineDashOffset, duty 255 solid.
@@ -7196,7 +7366,7 @@ function makeMockWindow() {
     const buf = new ArrayBuffer(STRIDE.stroke)
     writeStroke(buf, 0, {
       x0: 0, y0: 0, x1: 40, y1: 0, hw: 1, lenPt: 40,
-      arc: [0, 1, 0, 4], caps: CAP_DASH, dutyQ8: 0, kind: KIND_LINE,
+      arc: [0, 1, 0, 4], caps: CAP_DASH, dutyQ8: 0, kind: STROKE_KIND.line,
     })
     const zero = makeStrokeCtx()
     drawStrokes2d(zero.ctx, mkStrokeFrame(buf), 100, 100, 1)
@@ -7204,7 +7374,7 @@ function makeMockWindow() {
 
     writeStroke(buf, 0, {
       x0: 0, y0: 0, x1: 40, y1: 0, hw: 1, lenPt: 40,
-      arc: [0, 1, 0, 4], caps: CAP_DASH, dutyQ8: 128, kind: KIND_LINE,
+      arc: [0, 1, 0, 4], caps: CAP_DASH, dutyQ8: 128, kind: STROKE_KIND.line,
     })
     const half = makeStrokeCtx()
     drawStrokes2d(half.ctx, mkStrokeFrame(buf), 100, 100, 1)
@@ -7219,7 +7389,7 @@ function makeMockWindow() {
 
     writeStroke(buf, 0, {
       x0: 0, y0: 0, x1: 30, y1: 0, hw: 1, lenPt: 30,
-      arc: [0.25, 0.75, 0, 8], caps: CAP_DASH, dutyQ8: 128, kind: KIND_LINE,
+      arc: [0.25, 0.75, 0, 8], caps: CAP_DASH, dutyQ8: 128, kind: STROKE_KIND.line,
     })
     const trim = makeStrokeCtx()
     drawStrokes2d(trim.ctx, mkStrokeFrame(buf), 100, 100, 1)
@@ -7230,13 +7400,164 @@ function makeMockWindow() {
 
     writeStroke(buf, 0, {
       x0: 0, y0: 0, x1: 40, y1: 0, hw: 1, lenPt: 40,
-      arc: [0, 1, 0, 4], caps: CAP_DASH, dutyQ8: 255, kind: KIND_LINE,
+      arc: [0, 1, 0, 4], caps: CAP_DASH, dutyQ8: 255, kind: STROKE_KIND.line,
     })
     const solid = makeStrokeCtx()
     drawStrokes2d(solid.ctx, mkStrokeFrame(buf), 100, 100, 1)
     assert.equal(solid.ops.length, 1)
     assert.deepEqual(solid.ops[0].lineDash, [])
     assert.equal(solid.ops[0].lineDashOffset, 0)
+
+    // dutyQ8 > 255 clamps to solid.
+    const overDuty = drawSingle({ x0: 0, y0: 0, x1: 40, y1: 0, lenPt: 40, arc: [0, 1, 0, 4], caps: CAP_DASH, dutyQ8: 500 })
+    assert.equal(overDuty.ops.length, 1)
+    assert.deepEqual(overDuty.ops[0].lineDash, [])
+
+    // period <= 0.01 or non-finite renders solid even when dutyQ8 === 0 (0x211e is max f16 <= 0.01;
+    // 0x211f is min f16 > 0.01, which is what 0.01 rounds to in binary16).
+    assert.ok(decodeHalf(0x211e) <= 0.01 && decodeHalf(0x211f) > 0.01)
+    for (const p of [0, -4, NaN, Infinity, -Infinity]) {
+      const r = drawSingle({ x0: 0, y0: 0, x1: 40, y1: 0, lenPt: 40, arc: [0, 1, 0, p], caps: CAP_DASH, dutyQ8: 0 })
+      assert.equal(r.ops.length, 1, `expected solid for period=${p}`)
+      assert.deepEqual(r.ops[0].lineDash, [])
+      assert.ok(r.dashCalls.every(d => d.length === 0))
+    }
+    const pLe = drawSingle({ x0: 0, y0: 0, x1: 40, y1: 0, lenPt: 40, arc: [0, 1, 0, 0], rawPeriod: 0x211e, caps: CAP_DASH, dutyQ8: 0 })
+    assert.equal(pLe.ops.length, 1)
+    assert.deepEqual(pLe.ops[0].lineDash, [])
+    const pGt = drawSingle({ x0: 0, y0: 0, x1: 40, y1: 0, lenPt: 40, arc: [0, 1, 0, 0], rawPeriod: 0x211f, caps: CAP_DASH, dutyQ8: 0 })
+    assert.equal(pGt.ops.length, 0)
+    assert.equal(pGt.saves, 0)
+
+    // lenPt === 0 (or non-finite) yields fract(0) = 0 <= duty, so dashed strokes render solid.
+    for (const lenPt of [0, -0, NaN, Infinity, -Infinity]) {
+      for (const dutyQ8 of [0, 128]) {
+        const r = drawSingle({ x0: 0, y0: 0, x1: 40, y1: 0, lenPt, arc: [0, 1, 0, 4], caps: CAP_ROUND | CAP_DASH, dutyQ8 })
+        assert.equal(r.ops.length, 1, `expected solid for lenPt=${lenPt} dutyQ8=${dutyQ8}`)
+        assert.equal(r.ops[0].op, 'stroke')
+        assert.equal(r.ops[0].lineCap, 'round')
+        assert.deepEqual(r.ops[0].lineDash, [])
+        assert.equal(r.ops[0].lineDashOffset, 0)
+        assert.ok(r.dashCalls.every(d => d.length === 0))
+      }
+    }
+
+    // Negative lenPt runs fract(t * lenPt / period) backwards (shifts on-interval by period * duty).
+    const negZero = drawSingle({ x0: 0, y0: 0, x1: 40, y1: 0, lenPt: -40, arc: [0, 1, 0, 4], caps: CAP_DASH, dutyQ8: 0 })
+    assert.equal(negZero.ops.length, 0)
+    const negHalf = drawSingle({ x0: 0, y0: 0, x1: 30, y1: 0, lenPt: -30, arc: [0.25, 0.75, 0, 8], caps: CAP_DASH, dutyQ8: 128 })
+    assert.equal(negHalf.ops.length, 1)
+    approx(negHalf.ops[0].lineDashOffset, (7.5 + 8 * (128 / 255)) % 8, 1e-9)
+
+    // Dash-offset wrap when lo * lenPt > period and when it is an exact multiple of period.
+    const wrap = drawSingle({ x0: 0, y0: 0, x1: 30, y1: 0, lenPt: 30, arc: [0.5, 1, 0, 8], caps: CAP_DASH, dutyQ8: 128 })
+    approx(wrap.ops[0].lineDashOffset, 7, 1e-9)
+    const exactMult = drawSingle({ x0: 0, y0: 0, x1: 64, y1: 0, lenPt: 64, arc: [0.25, 1, 0, 16], caps: CAP_DASH, dutyQ8: 128 })
+    assert.equal(exactMult.ops[0].lineDashOffset, 0)
+
+    // CAP_ROUND | CAP_DASH: butt-capped dashed body + endpoint-only outward semicircles gated by dash phase.
+    const zeroLead = drawSingle({
+      x0: 40, y0: 40, x1: 160, y1: 40, hw: 4, lenPt: 120,
+      arc: [0, 1, 0, 64], ink: [1, 0, 0, 1], caps: CAP_ROUND | CAP_DASH, dutyQ8: 0,
+    })
+    assert.equal(zeroLead.ops.length, 1)
+    assertSemiCap(zeroLead.ops[0], 40, 40, 4, -1, 0, 'rgba(255,0,0,1)')
+
+    const zeroBoth = drawSingle({
+      x0: 40, y0: 40, x1: 168, y1: 40, hw: 4, lenPt: 128,
+      arc: [0, 1, 0, 64], caps: CAP_ROUND | CAP_DASH, dutyQ8: 0,
+    })
+    assert.equal(zeroBoth.ops.length, 2)
+    assertSemiCap(zeroBoth.ops[0], 40, 40, 4, -1, 0)
+    assertSemiCap(zeroBoth.ops[1], 168, 40, 4, 1, 0)
+
+    const zeroTrimExact = drawSingle({
+      x0: 0, y0: 0, x1: 64, y1: 0, hw: 3, lenPt: 64,
+      arc: [0.25, 0.75, 0, 16], caps: CAP_ROUND | CAP_DASH, dutyQ8: 0,
+    })
+    assert.equal(zeroTrimExact.ops.length, 2)
+    assertSemiCap(zeroTrimExact.ops[0], 16, 0, 3, -1, 0)
+    assertSemiCap(zeroTrimExact.ops[1], 48, 0, 3, 1, 0)
+
+    const zeroSkip = drawSingle({
+      x0: 0, y0: 0, x1: 100, y1: 0, hw: 3, lenPt: 100,
+      arc: [0.25, 0.75, 0, 64], caps: CAP_ROUND | CAP_DASH, dutyQ8: 0,
+    })
+    assert.equal(zeroSkip.ops.length, 0)
+    assert.equal(zeroSkip.saves, 0)
+
+    const leadOnly = drawSingle({
+      x0: 0, y0: 0, x1: 38, y1: 0, hw: 2, lenPt: 38,
+      arc: [0, 1, 0, 10], caps: CAP_ROUND | CAP_DASH, dutyQ8: 128,
+    })
+    assert.equal(leadOnly.ops.length, 2)
+    assert.equal(leadOnly.ops[0].op, 'stroke')
+    assert.equal(leadOnly.ops[0].lineCap, 'butt')
+    assert.equal(leadOnly.ops[0].lineDash.length, 2)
+    assertSemiCap(leadOnly.ops[1], 0, 0, 2, -1, 0)
+
+    // 0.1875 * 40 / 10 = 0.75 (> 128/255, skip start); 0.5625 * 40 / 10 = 2.25 (<= 128/255, keep end).
+    const trailOnly = drawSingle({
+      x0: 0, y0: 0, x1: 40, y1: 0, hw: 2, lenPt: 40,
+      arc: [0.1875, 0.5625, 0, 10], caps: CAP_ROUND | CAP_DASH, dutyQ8: 128,
+    })
+    assert.equal(trailOnly.ops.length, 2)
+    assert.equal(trailOnly.ops[0].lineCap, 'butt')
+    assertSemiCap(trailOnly.ops[1], 22.5, 0, 2, 1, 0)
+
+    // Bezier endpoint tangents (including ctrl === p0 and ctrl === p1 chord fallbacks).
+    const bezCaps = drawSingle({
+      x0: 0, y0: 0, cx: 0, cy: 50, x1: 50, y1: 50, hw: 3, lenPt: 80,
+      arc: [0, 1, 0, 16], caps: CAP_ROUND | CAP_DASH, dutyQ8: 128, kind: STROKE_KIND.bezier,
+    })
+    assert.equal(bezCaps.ops.length, 3)
+    assert.equal(bezCaps.ops[0].lineCap, 'butt')
+    assertSemiCap(bezCaps.ops[1], 0, 0, 3, 0, -1)
+    assertSemiCap(bezCaps.ops[2], 50, 50, 3, 1, 0)
+
+    for (const [cx, cy] of [[0, 0], [100, 0]]) {
+      const fb = drawSingle({
+        x0: 0, y0: 0, cx, cy, x1: 100, y1: 0, hw: 2, lenPt: 100,
+        arc: [0, 1, 0, 20], caps: CAP_ROUND | CAP_DASH, dutyQ8: 0, kind: STROKE_KIND.bezier,
+      })
+      assert.equal(fb.ops.length, 2)
+      assertSemiCap(fb.ops[0], 0, 0, 2, -1, 0)
+      assertSemiCap(fb.ops[1], 100, 0, 2, 1, 0)
+    }
+
+    // Arc endpoint tangents follow signed sweep; full circles omit outward endpoint caps.
+    const arcPosCaps = drawSingle({
+      x0: 0, y0: 0, cx: 0, cy: Math.PI / 2, x1: 10, hw: 2, lenPt: 16,
+      arc: [0, 1, 0, 8], caps: CAP_ROUND | CAP_DASH, dutyQ8: 128, kind: STROKE_KIND.arc,
+    })
+    assert.equal(arcPosCaps.ops.length, 3)
+    assert.equal(arcPosCaps.ops[0].lineCap, 'butt')
+    assertSemiCap(arcPosCaps.ops[1], 10, 0, 2, 0, -1)
+    assertSemiCap(arcPosCaps.ops[2], 0, 10, 2, -1, 0)
+
+    const arcNegCaps = drawSingle({
+      x0: 0, y0: 0, cx: 0, cy: -Math.PI / 2, x1: 10, hw: 2, lenPt: 16,
+      arc: [0, 1, 0, 8], caps: CAP_ROUND | CAP_DASH, dutyQ8: 128, kind: STROKE_KIND.arc,
+    })
+    assert.equal(arcNegCaps.ops.length, 3)
+    assert.equal(arcNegCaps.ops[0].lineCap, 'butt')
+    assertSemiCap(arcNegCaps.ops[1], 10, 0, 2, 0, 1)
+    assertSemiCap(arcNegCaps.ops[2], 0, -10, 2, -1, 0)
+
+    const arcFullDash = drawSingle({
+      x0: 0, y0: 0, cx: 0, cy: 2 * Math.PI, x1: 10, hw: 2, lenPt: 64,
+      arc: [0, 1, 0, 16], caps: CAP_ROUND | CAP_DASH, dutyQ8: 128, kind: STROKE_KIND.arc,
+    })
+    assert.equal(arcFullDash.ops.length, 1)
+    assert.equal(arcFullDash.ops[0].op, 'stroke')
+    assert.equal(arcFullDash.ops[0].lineCap, 'butt')
+
+    const arcFullZero = drawSingle({
+      x0: 0, y0: 0, cx: 0, cy: 2 * Math.PI, x1: 10, hw: 2, lenPt: 64,
+      arc: [0, 1, 0, 16], caps: CAP_ROUND | CAP_DASH, dutyQ8: 0, kind: STROKE_KIND.arc,
+    })
+    assert.equal(arcFullZero.ops.length, 0)
+    assert.equal(arcFullZero.saves, 0)
   }
 
   // 37c. Clips, OOB indexed clips, invalid/degenerate strokes, layer and band filters.
@@ -7281,7 +7602,7 @@ function makeMockWindow() {
     writeStroke(buf, 5, { arc: [0.6, 0.4, 0, 1] })
     writeStroke(buf, 6, { kind: 3 })
     writeStroke(buf, 7, { ink: [0, 0, 0, 0] })
-    writeStroke(buf, 8, { kind: KIND_ARC, cx: -1, cy: 1, x1: -5 })
+    writeStroke(buf, 8, { kind: STROKE_KIND.arc, cx: -1, cy: 1, x1: -5 })
     writeStroke(buf, 9, { arc: [NaN, 1, 0, 1] })
     const rec = makeStrokeCtx()
     drawStrokes2d(rec.ctx, mkStrokeFrame(buf), 100, 100, 1)
@@ -7323,6 +7644,130 @@ function makeMockWindow() {
       assert.equal(bad.ops.length, 0)
       assert.deepEqual(bad.clears, [[0, 0, 100, 100]])
     }
+
+    // Empty requested layer skips drawing and save/restore even when the other layer is unsorted.
+    const ovOnlyBuf = new ArrayBuffer(2 * STRIDE.stroke)
+    writeStroke(ovOnlyBuf, 0, { x0: 20, x1: 30, caps: BAND(2, true) })
+    writeStroke(ovOnlyBuf, 1, { x0: 10, x1: 20, caps: BAND(0, true) })
+    const emptyBase = makeStrokeCtx()
+    drawStrokes2d(emptyBase.ctx, mkStrokeFrame(ovOnlyBuf), 100, 100, 1, 'base')
+    assert.equal(emptyBase.ops.length, 0)
+    assert.equal(emptyBase.saves, 0)
+    assert.deepEqual(emptyBase.clears, [[0, 0, 100, 100]])
+  }
+  {
+    // All-zero [0, 0, 0, 0] clip slot clips nothing (even with non-zero radii); zero-area non-zero rect clips empty.
+    const clipBuf = new ArrayBuffer(2 * STRIDE.clip)
+    writeClip(clipBuf, 0, [0, 0, 0, 0], [8, 8, 8, 8])
+    writeClip(clipBuf, 1, [0, 0, 0, 10])
+    const clips = new Uint8Array(clipBuf)
+    const buf = new ArrayBuffer(2 * STRIDE.stroke)
+    writeStroke(buf, 0, { x0: 1, x1: 11, clipIx: 0 })
+    writeStroke(buf, 1, { x0: 2, x1: 12, clipIx: 1 })
+    const rec = makeStrokeCtx()
+    drawStrokes2d(rec.ctx, mkStrokeFrame(buf, clips, 2), 100, 100, 1)
+    assert.deepEqual(strokeXs(rec), [1, 2])
+    assert.deepEqual(rec.clips, [{ kind: 'rect', rect: [-1, -1, 0, 0], radii: null }])
+  }
+  {
+    // Non-zero byteOffset views (unaligned Uint8Array and aligned Uint32Array) for strokes and clips.
+    const clipOff = 5
+    const rawClips = new ArrayBuffer(clipOff + STRIDE.clip + 7)
+    new Uint8Array(rawClips).fill(0xaa)
+    writeClip(rawClips, 0, [3, 4, 50, 60], [0, 0, 0, 0], clipOff)
+    const clipView = new Uint8Array(rawClips, clipOff, STRIDE.clip)
+
+    const sOff = 3
+    const rawStrokes = new ArrayBuffer(sOff + 3 * STRIDE.stroke + 11)
+    new Uint8Array(rawStrokes).fill(0xff)
+    writeStroke(rawStrokes, 0, { x0: 30, x1: 40, caps: BAND(2), clipIx: 0 }, sOff)
+    writeStroke(rawStrokes, 1, { x0: 99, x1: 109, caps: BAND(1), clipIx: 1 }, sOff)
+    writeStroke(rawStrokes, 2, { x0: 10, x1: 20, caps: BAND(0), clipIx: NO_CLIP }, sOff)
+    const unaligned = makeStrokeCtx()
+    drawStrokes2d(unaligned.ctx, {
+      strokes: new Uint8Array(rawStrokes, sOff, 3 * STRIDE.stroke),
+      strokeCount: 3, clips: clipView, clipCount: 1,
+    }, 200, 100, 1)
+    assert.deepEqual(strokeXs(unaligned), [10, 30])
+    assert.deepEqual(unaligned.clips, [{ kind: 'rect', rect: [3, 4, 50, 60], radii: null }])
+
+    const aOff = 16
+    const rawAligned = new ArrayBuffer(aOff + 2 * STRIDE.stroke + 8)
+    new Uint8Array(rawAligned).fill(0xee)
+    writeStroke(rawAligned, 0, { x0: 5, x1: 15, caps: BAND(0), clipIx: 0 }, aOff)
+    writeStroke(rawAligned, 1, { x0: 25, x1: 35, caps: BAND(0, true), clipIx: NO_CLIP }, aOff)
+    const aligned = makeStrokeCtx()
+    drawStrokes2d(aligned.ctx, {
+      strokes: new Uint32Array(rawAligned, aOff, (2 * STRIDE.stroke) / 4),
+      strokeCount: 2, clips: clipView, clipCount: 1,
+    }, 200, 100, 1)
+    assert.deepEqual(strokeXs(aligned), [5, 25])
+    assert.deepEqual(aligned.clips, [{ kind: 'rect', rect: [3, 4, 50, 60], radii: null }])
+  }
+  {
+    // Dirty caller 2D paint state is reset for stroked bodies, filled caps, and discs, then restored.
+    const dirtyStrokeCtx = ctx => {
+      dirtyPaintState(ctx)
+      ctx.lineDashOffset = 9
+      ctx.lineCap = 'square'
+      ctx.lineJoin = 'bevel'
+      ctx.lineWidth = 13
+      ctx.strokeStyle = '#123456'
+      ctx.fillStyle = '#654321'
+    }
+    const assertRestoredStrokeCtx = ctx => {
+      assertRestoredPaint(ctx)
+      assert.equal(ctx.lineDashOffset, 9)
+      assert.equal(ctx.lineCap, 'square')
+      assert.equal(ctx.lineJoin, 'bevel')
+      assert.equal(ctx.lineWidth, 13)
+      assert.equal(ctx.strokeStyle, '#123456')
+      assert.equal(ctx.fillStyle, '#654321')
+    }
+    const buf = new ArrayBuffer(STRIDE.stroke)
+    writeStroke(buf, 0, { x0: 0, y0: 0, x1: 20, y1: 0, hw: 2, ink: [0, 1, 0, 1] })
+    const solid = makeStrokeCtx()
+    dirtyStrokeCtx(solid.ctx)
+    drawStrokes2d(solid.ctx, mkStrokeFrame(buf), 100, 100, 1)
+    assert.equal(solid.ops.length, 1)
+    assertResetPaint(solid.ops[0])
+    assert.equal(solid.ops[0].lineDashOffset, 0)
+    assert.equal(solid.ops[0].lineCap, 'butt')
+    assert.equal(solid.ops[0].lineJoin, 'round')
+    assert.equal(solid.ops[0].lineWidth, 4)
+    assert.equal(solid.ops[0].strokeStyle, 'rgba(0,255,0,1)')
+    assertRestoredStrokeCtx(solid.ctx)
+
+    writeStroke(buf, 0, {
+      x0: 0, y0: 0, x1: 38, y1: 0, hw: 2, lenPt: 38,
+      arc: [0, 1, 0, 10], ink: [0, 0, 1, 1], caps: CAP_ROUND | CAP_DASH, dutyQ8: 128,
+    })
+    const capped = makeStrokeCtx()
+    dirtyStrokeCtx(capped.ctx)
+    drawStrokes2d(capped.ctx, mkStrokeFrame(buf), 100, 100, 1)
+    assert.equal(capped.ops.length, 2)
+    assert.equal(capped.ops[0].globalAlpha, 1)
+    assert.equal(capped.ops[0].globalCompositeOperation, 'source-over')
+    assert.equal(capped.ops[0].shadowBlur, 0)
+    assert.equal(capped.ops[0].filter, 'none')
+    assert.equal(capped.ops[0].lineDashOffset, 0)
+    assert.equal(capped.ops[0].lineCap, 'butt')
+    assert.equal(capped.ops[1].op, 'fill')
+    assert.equal(capped.ops[1].fillStyle, 'rgba(0,0,255,1)')
+    assert.equal(capped.ops[1].globalAlpha, 1)
+    assert.equal(capped.ops[1].shadowBlur, 0)
+    assert.equal(capped.ops[1].filter, 'none')
+    assertRestoredStrokeCtx(capped.ctx)
+
+    writeStroke(buf, 0, { x0: 10, y0: 10, x1: 10, y1: 10, hw: 3, ink: [1, 0, 0, 1] })
+    const disc = makeStrokeCtx()
+    dirtyStrokeCtx(disc.ctx)
+    drawStrokes2d(disc.ctx, mkStrokeFrame(buf), 100, 100, 1)
+    assert.equal(disc.ops.length, 1)
+    assertResetPaint(disc.ops[0])
+    assert.equal(disc.ops[0].lineDashOffset, 0)
+    assert.equal(disc.ops[0].fillStyle, 'rgba(255,0,0,1)')
+    assertRestoredStrokeCtx(disc.ctx)
   }
 
   // 37d. renderer() Canvas 2D ordering, interleaving, and stroke-only overlay dirty clearing.
@@ -7335,10 +7780,6 @@ function makeMockWindow() {
       cloneNode() { return mk2dCanvas(ctx) },
       replaceWith() {},
       getContext() { return ctx },
-    })
-    const mkRun = (text, x, y, w, h, band, overlay = false) => ({
-      text, face: 0, size: 12, align: 0, ink: 'rgb(0,0,0)', x, y, w, h,
-      bounds: [0, 0, 0, 0], radii: null, band, overlay,
     })
     try {
       // Non-interleaved multi-band quad+stroke ordering: quad b0 -> stroke b0 -> quad b1 -> stroke b1.
@@ -7411,6 +7852,209 @@ function makeMockWindow() {
         draw(emptyFrame, 100, 100, 1)
         assert.deepEqual([base.clears.length, ov.clears.length, ov.ops.length], [3, 2, 1])
       }
+      // Multi-band drawShapes2dLayer reuses buckets without per-band full-plane rescans.
+      {
+        const n = 32
+        const qbuf = new ArrayBuffer(n * STRIDE.quad)
+        const sbuf = new ArrayBuffer(n * STRIDE.stroke)
+        for (let i = 0; i < n; i++) {
+          const b = n - 1 - i
+          writeQuad(qbuf, i, { rect: [b, 0, 5, 5], flags: BAND(b) })
+          writeStroke(sbuf, i, { x0: 100 + b, x1: 105 + b, caps: BAND(b) })
+        }
+        const rec = makeStrokeCtx()
+        const [, draw] = await renderer(mk2dCanvas(rec.ctx), () => {})
+        const origGetU32 = DataView.prototype.getUint32
+        let u32Reads = 0
+        DataView.prototype.getUint32 = function (...args) {
+          u32Reads++
+          return origGetU32.apply(this, args)
+        }
+        try {
+          draw({
+            quads: new Uint8Array(qbuf), count: n,
+            strokes: new Uint8Array(sbuf), strokeCount: n,
+            clips: null, clipCount: 0,
+          }, 300, 100, 1)
+        } finally {
+          DataView.prototype.getUint32 = origGetU32
+        }
+        const expected = []
+        for (let b = 0; b < n; b++) expected.push(['fill', b], ['stroke', 100 + b])
+        assert.deepEqual(rec.ops.map(o => o.op === 'fill' ? ['fill', o.x] : ['stroke', o.cmds[0][1]]), expected)
+        assert.equal(rec.transforms.length, 1)
+        assert.equal(rec.clears.length, 1)
+        // Linear pass (scan + bucket + draw) stays well below O(n^2) per-band rescans (> 2048).
+        assert.ok(u32Reads < n * 16, `expected linear getUint32 reads, got ${u32Reads}`)
+      }
+      // Empty-layer short-circuit (including all-OOB strokes) and direct single/mixed-plane paths.
+      {
+        const n = 8
+        const oobBuf = new ArrayBuffer(n * STRIDE.stroke)
+        for (let i = 0; i < n; i++) writeStroke(oobBuf, i, { x0: i, clipIx: 0, caps: BAND(n - 1 - i) })
+        const rec = makeStrokeCtx()
+        const [, draw] = await renderer(mk2dCanvas(rec.ctx), () => {})
+        const origGetU32 = DataView.prototype.getUint32
+        let u32Reads = 0
+        DataView.prototype.getUint32 = function (...args) {
+          u32Reads++
+          return origGetU32.apply(this, args)
+        }
+        try {
+          draw({
+            quads: new Uint8Array(0), count: 0,
+            strokes: new Uint8Array(oobBuf), strokeCount: n,
+            clips: null, clipCount: 0,
+          }, 100, 100, 1)
+        } finally {
+          DataView.prototype.getUint32 = origGetU32
+        }
+        assert.equal(rec.ops.length, 0)
+        assert.equal(rec.saves, 0)
+        assert.equal(rec.transforms.length, 1)
+        assert.equal(rec.clears.length, 1)
+        assert.equal(u32Reads, n)
+
+        // Dual-canvas with empty base and unsorted overlay-only strokes short-circuits base.
+        const ovBuf = new ArrayBuffer(3 * STRIDE.stroke)
+        writeStroke(ovBuf, 0, { x0: 30, x1: 40, caps: BAND(2, true) })
+        writeStroke(ovBuf, 1, { x0: 10, x1: 20, caps: BAND(0, true) })
+        writeStroke(ovBuf, 2, { x0: 20, x1: 30, caps: BAND(1, true) })
+        const base = makeStrokeCtx()
+        const ov = makeStrokeCtx()
+        const [, drawDual] = await renderer(mk2dCanvas(base.ctx), () => {}, mk2dCanvas(ov.ctx))
+        drawDual({
+          quads: new Uint8Array(0), count: 0,
+          strokes: new Uint8Array(ovBuf), strokeCount: 3,
+          clips: null, clipCount: 0,
+        }, 100, 100, 1)
+        assert.deepEqual([base.transforms.length, base.clears.length, base.saves, base.ops.length], [1, 1, 0, 0])
+        assert.deepEqual([ov.transforms.length, ov.clears.length], [1, 1])
+        assert.deepEqual(strokeXs(ov), [10, 20, 30])
+
+        // Direct (already ordered) base + overlay quads and strokes across bands with non-zero byteOffset.
+        const qbuf = new ArrayBuffer(2 * STRIDE.quad)
+        writeQuad(qbuf, 0, { rect: [1, 0, 5, 5], flags: BAND(0) })
+        writeQuad(qbuf, 1, { rect: [2, 0, 5, 5], flags: BAND(1, true) })
+        const sOff = 9
+        const rawS = new ArrayBuffer(sOff + 3 * STRIDE.stroke + 5)
+        new Uint8Array(rawS).fill(0x77)
+        writeStroke(rawS, 0, { x0: 11, x1: 16, caps: BAND(0) }, sOff)
+        writeStroke(rawS, 1, { x0: 21, x1: 26, caps: BAND(0, true) }, sOff)
+        writeStroke(rawS, 2, { x0: 22, x1: 27, caps: BAND(1, true) }, sOff)
+        const dirRec = makeStrokeCtx()
+        const [, drawDir] = await renderer(mk2dCanvas(dirRec.ctx), () => {})
+        drawDir({
+          quads: new Uint8Array(qbuf), count: 2,
+          strokes: new Uint8Array(rawS, sOff, 3 * STRIDE.stroke), strokeCount: 3,
+          clips: null, clipCount: 0,
+        }, 100, 100, 1)
+        assert.deepEqual(dirRec.ops.map(o => o.op === 'fill' ? ['fill', o.x] : ['stroke', o.cmds[0][1]]), [
+          ['fill', 1], ['stroke', 11], ['stroke', 21], ['fill', 2], ['stroke', 22],
+        ])
+      }
+      // Single-canvas crossLayer: base stroke + base text under overlay quad/stroke/text across bands.
+      {
+        const qbuf = new ArrayBuffer(STRIDE.quad)
+        writeQuad(qbuf, 0, { rect: [50, 0, 10, 10], flags: BAND(0, true) })
+        const sbuf = new ArrayBuffer(3 * STRIDE.stroke)
+        writeStroke(sbuf, 0, { x0: 10, x1: 20, caps: BAND(0) })
+        writeStroke(sbuf, 1, { x0: 60, x1: 70, caps: BAND(0, true) })
+        writeStroke(sbuf, 2, { x0: 80, x1: 90, caps: BAND(1, true) })
+        const back = makeStrokeCtx()
+        const ink = makeStrokeCtx()
+        const [, draw] = await renderer(mk2dCanvas(back.ctx), () => {})
+        const crossed = draw({
+          quads: new Uint8Array(qbuf), count: 1,
+          strokes: new Uint8Array(sbuf), strokeCount: 3,
+          runs: [
+            mkRun('base0', 0, 0, 20, 12, 0, false),
+            mkRun('ov0', 0, 0, 20, 12, 0, true),
+            mkRun('ov1', 0, 0, 20, 12, 1, true),
+          ],
+          clips: null, clipCount: 0,
+        }, 200, 100, 1, { baseInk: ink.ctx, showShapes: true, showLabels: true })
+        assert.equal(crossed, true)
+        assert.equal(back.ops.length, 0)
+        assert.deepEqual(ink.ops.map(o => o.op === 'text' ? o.text : o.op === 'fill' ? `q:${o.x}` : `s:${o.cmds[0][1]}`), [
+          's:10', 'base0', 'q:50', 's:60', 'ov0', 's:80', 'ov1',
+        ])
+      }
+      // Dual-canvas overlay interleave (overlay stroke b1 over overlay text b0) and showShapes === false.
+      {
+        const sbuf = new ArrayBuffer(3 * STRIDE.stroke)
+        writeStroke(sbuf, 0, { x0: 10, x1: 20, caps: BAND(0) })
+        writeStroke(sbuf, 1, { x0: 30, x1: 40, caps: BAND(1, true) })
+        writeStroke(sbuf, 2, { x0: 20, x1: 30, caps: BAND(0, true) })
+        const qbuf = new ArrayBuffer(STRIDE.quad)
+        writeQuad(qbuf, 0, { rect: [5, 0, 10, 10], flags: BAND(0, true) })
+        const frame = {
+          quads: new Uint8Array(qbuf), count: 1,
+          strokes: new Uint8Array(sbuf), strokeCount: 3,
+          runs: [
+            mkRun('base0', 0, 0, 20, 12, 0, false),
+            mkRun('ov0', 0, 0, 20, 12, 0, true),
+            mkRun('ov1', 0, 0, 20, 12, 1, true),
+          ],
+          clips: null, clipCount: 0,
+        }
+        const base = makeStrokeCtx()
+        const ov = makeStrokeCtx()
+        const baseInk = makeStrokeCtx()
+        const ovInk = makeStrokeCtx()
+        const [, draw] = await renderer(mk2dCanvas(base.ctx), () => {}, mk2dCanvas(ov.ctx))
+        // showShapes === false keeps strokes alongside quads on the hidden shape canvases, off ink.
+        const hidden = draw(frame, 200, 100, 1, {
+          baseInk: baseInk.ctx, overlayInk: ovInk.ctx, showShapes: false, showLabels: true,
+        })
+        assert.equal(hidden, true)
+        assert.deepEqual(strokeXs(base), [10])
+        assert.deepEqual(ov.ops.map(o => o.op === 'fill' ? `q:${o.x}` : `s:${o.cmds[0][1]}`), ['q:5', 's:20', 's:30'])
+        assert.deepEqual(baseInk.ops.map(o => [o.op, o.text]), [['text', 'base0']])
+        assert.deepEqual(ovInk.ops.map(o => [o.op, o.text]), [['text', 'ov0'], ['text', 'ov1']])
+
+        // Flipping showShapes back to true clears the dirty overlay canvas and interleaves onto ovInk.
+        base.ops.length = 0
+        ov.ops.length = 0
+        baseInk.ops.length = 0
+        ovInk.ops.length = 0
+        const prevOvClears = ov.clears.length
+        const shown = draw(frame, 200, 100, 1, {
+          baseInk: baseInk.ctx, overlayInk: ovInk.ctx, showShapes: true, showLabels: true,
+        })
+        assert.equal(shown, true)
+        assert.deepEqual(strokeXs(base), [10])
+        assert.deepEqual(baseInk.ops.map(o => [o.op, o.text]), [['text', 'base0']])
+        assert.equal(ov.clears.length, prevOvClears + 1)
+        assert.equal(ov.ops.length, 0)
+        assert.deepEqual(ovInk.ops.map(o => o.op === 'text' ? o.text : o.op === 'fill' ? `q:${o.x}` : `s:${o.cmds[0][1]}`), [
+          'q:5', 's:20', 'ov0', 's:30', 'ov1',
+        ])
+      }
+      // Single-canvas showShapes === false also keeps interleaved strokes off baseInk, then clears back on restore.
+      {
+        const sbuf = new ArrayBuffer(STRIDE.stroke)
+        writeStroke(sbuf, 0, { x0: 40, x1: 50, caps: BAND(1) })
+        const frame = {
+          quads: new Uint8Array(0), count: 0,
+          strokes: new Uint8Array(sbuf), strokeCount: 1,
+          runs: [mkRun('A', 0, 0, 20, 12, 0)],
+          clips: null, clipCount: 0,
+        }
+        const back = makeStrokeCtx()
+        const ink = makeStrokeCtx()
+        const [, draw] = await renderer(mk2dCanvas(back.ctx), () => {})
+        assert.equal(draw(frame, 100, 100, 1, { baseInk: ink.ctx, showShapes: false, showLabels: true }), true)
+        assert.deepEqual(strokeXs(back), [40])
+        assert.deepEqual(ink.ops.map(o => [o.op, o.text]), [['text', 'A']])
+        back.ops.length = 0
+        ink.ops.length = 0
+        const prevClears = back.clears.length
+        assert.equal(draw(frame, 100, 100, 1, { baseInk: ink.ctx, showShapes: true, showLabels: true }), true)
+        assert.equal(back.clears.length, prevClears + 1)
+        assert.equal(back.ops.length, 0)
+        assert.deepEqual(ink.ops.map(o => o.op === 'text' ? o.text : `s:${o.cmds[0][1]}`), ['A', 's:40'])
+      }
     } finally {
       if (origGpu) Object.defineProperty(globalThis.navigator, 'gpu', origGpu)
       else delete globalThis.navigator.gpu
@@ -7441,6 +8085,7 @@ function makeMockWindow() {
           const pipe = {
             kind: 'pipe',
             entry: desc.vertex?.entryPoint,
+            frag: desc.fragment?.entryPoint,
             getBindGroupLayout(i) { return { pipeline: pipe.entry, index: i } },
           }
           pipelines.push(pipe)
@@ -7548,6 +8193,7 @@ function makeMockWindow() {
         useGpu(env)
         const [kind, draw, destroy] = await renderer(env.makeCanvas('base'), () => assert.fail('unexpected fail'), env.makeCanvas('ov'))
         assert.equal(kind, 'WebGPU')
+        assert.deepEqual(env.pipelines.map(p => [p.entry, p.frag]), [['quad_vs', 'quad_fs'], ['stroke_vs', 'stroke_fs']])
         assert.equal(env.buffers.length, 3)
         assert.equal(env.bindGroups.length, 1)
         draw({
@@ -7568,7 +8214,7 @@ function makeMockWindow() {
         useGpu(env)
         const [kind, draw, destroy] = await renderer(env.makeCanvas('base'), () => assert.fail('unexpected fail'), env.makeCanvas('ov'))
         assert.equal(kind, 'WebGPU')
-        const strokes = mkStrokes([{ x0: 11, kind: KIND_LINE }])
+        const strokes = mkStrokes([{ x0: 11, kind: STROKE_KIND.line }])
         draw(emptyFrame({ strokes, strokeCount: 1 }), 100, 100, 1)
         assert.equal(env.buffers.length, 4)
         assert.equal(env.buffers[3].size, 64 * STRIDE.stroke)
@@ -7705,14 +8351,10 @@ function makeMockWindow() {
           { x0: 10, caps: BAND(0) },
           { x0: 20, caps: BAND(1) },
         ])
-        const makes = (text, band) => ({
-          text, face: 0, size: 12, align: 0, ink: 'rgb(0,0,0)', x: 0, y: 0, w: 20, h: 12,
-          bounds: [0, 0, 0, 0], radii: null, band, overlay: false,
-        })
         const frame = {
           quads: new Uint8Array(0), count: 0,
           strokes, strokeCount: 2,
-          runs: [makes('A', 0), makes('B', 1)],
+          runs: [mkRun('A', 0, 0, 20, 12, 0), mkRun('B', 0, 0, 20, 12, 1)],
           clips: new Uint8Array(0), clipCount: 0,
         }
         const interleaved = draw(frame, 100, 100, 1, { baseInk: ink.ctx, showShapes: true, showLabels: true })
@@ -7851,6 +8493,109 @@ function makeMockWindow() {
         assert.equal(env.buffers[0].destroyed, 1)
         assert.equal(env.buffers[1].destroyed, 1)
         assert.equal(env.buffers[5].destroyed, 1)
+      }
+
+      // Non-zero byteOffset views for strokes and clips on both direct and staged WebGPU uploads.
+      {
+        const env = makeStrokeMockGpu()
+        useGpu(env)
+        const [, draw, destroy] = await renderer(env.makeCanvas('base'), () => assert.fail('unexpected fail'), null)
+
+        const clipOff = 5
+        const rawClips = new ArrayBuffer(clipOff + STRIDE.clip + 9)
+        new Uint8Array(rawClips).fill(0xbb)
+        writeClip(rawClips, 0, [7, 8, 90, 100], [0, 0, 0, 0], clipOff)
+        const clipView = new Uint8Array(rawClips, clipOff, STRIDE.clip)
+
+        const dirOff = 16
+        const rawDir = new ArrayBuffer(dirOff + 2 * STRIDE.stroke + 12)
+        new Uint8Array(rawDir).fill(0xcc)
+        writeStroke(rawDir, 0, { x0: 12, caps: BAND(0), clipIx: 0 }, dirOff)
+        writeStroke(rawDir, 1, { x0: 24, caps: BAND(1), clipIx: NO_CLIP }, dirOff)
+        env.writes.length = 0
+        draw(emptyFrame({
+          strokes: new Uint32Array(rawDir, dirOff, (2 * STRIDE.stroke) / 4),
+          strokeCount: 2, clips: clipView, clipCount: 1,
+        }), 100, 100, 1)
+        const wDir = env.writes.find(w => w.bufferId === 3)
+        assert.equal(wDir.src, rawDir)
+        assert.equal(wDir.srcOff, dirOff)
+        assert.equal(wDir.size, 2 * STRIDE.stroke)
+        assert.deepEqual(readXs(wDir, STRIDE.stroke), [12, 24])
+        const wClip = env.writes.find(w => w.bufferId === 2)
+        assert.equal(wClip.src, rawClips)
+        assert.equal(wClip.srcOff, clipOff)
+        assert.equal(wClip.size, STRIDE.clip)
+        assert.deepEqual(readXs(wClip, STRIDE.clip), [7])
+
+        const stgOff = 7
+        const rawStg = new ArrayBuffer(stgOff + 3 * STRIDE.stroke + 6)
+        new Uint8Array(rawStg).fill(0xdd)
+        writeStroke(rawStg, 0, { x0: 33, caps: BAND(2), clipIx: 0 }, stgOff)
+        writeStroke(rawStg, 1, { x0: 99, caps: BAND(1), clipIx: 1 }, stgOff)
+        writeStroke(rawStg, 2, { x0: 11, caps: BAND(0), clipIx: NO_CLIP }, stgOff)
+        env.writes.length = 0
+        draw(emptyFrame({
+          strokes: new Uint8Array(rawStg, stgOff, 3 * STRIDE.stroke),
+          strokeCount: 3, clips: clipView, clipCount: 1,
+        }), 100, 100, 1)
+        const wStg = env.writes.find(w => w.bufferId === 3)
+        assert.notEqual(wStg.src, rawStg)
+        assert.equal(wStg.srcOff, 0)
+        assert.equal(wStg.size, 2 * STRIDE.stroke)
+        assert.deepEqual(readXs(wStg, STRIDE.stroke), [11, 33])
+        destroy()
+      }
+
+      // showShapes === false disables WebGPU interleaving of strokes onto ink canvases alongside quads.
+      {
+        const env = makeStrokeMockGpu()
+        useGpu(env)
+        const baseInk = makeStrokeCtx()
+        const ovInk = makeStrokeCtx()
+        const [, draw, destroy] = await renderer(env.makeCanvas('base'), () => assert.fail('unexpected fail'), env.makeCanvas('ov'))
+        const frame = {
+          quads: mkQuads([[1, BAND(0)]]), count: 1,
+          strokes: mkStrokes([{ x0: 10, caps: BAND(1) }, { x0: 20, caps: BAND(1, true) }]), strokeCount: 2,
+          runs: [mkRun('base0', 0, 0, 20, 12, 0), mkRun('ov0', 0, 0, 20, 12, 0, true)],
+          clips: new Uint8Array(0), clipCount: 0,
+        }
+        assert.equal(draw(frame, 100, 100, 1, {
+          baseInk: baseInk.ctx, overlayInk: ovInk.ctx, showShapes: false, showLabels: true,
+        }), true)
+        assert.equal(env.submits.length, 1)
+        assert.equal(env.submits[0][0].passes.length, 2)
+        assert.deepEqual(env.submits[0][0].passes[0].events.map(e => e.entry), ['quad_vs', 'stroke_vs'])
+        assert.deepEqual(env.submits[0][0].passes[1].events.map(e => e.entry), ['stroke_vs'])
+        assert.deepEqual(baseInk.ops.map(o => [o.op, o.text]), [['text', 'base0']])
+        assert.deepEqual(ovInk.ops.map(o => [o.op, o.text]), [['text', 'ov0']])
+
+        env.submits.length = 0
+        baseInk.ops.length = 0
+        ovInk.ops.length = 0
+        assert.equal(draw(frame, 100, 100, 1, {
+          baseInk: baseInk.ctx, overlayInk: ovInk.ctx, showShapes: true, showLabels: true,
+        }), true)
+        assert.deepEqual(baseInk.ops.map(o => o.op === 'text' ? o.text : o.op), ['drawImage', 'base0', 'drawImage'])
+        assert.deepEqual(ovInk.ops.map(o => o.op === 'text' ? o.text : o.op), ['ov0', 'drawImage'])
+        destroy()
+      }
+      {
+        const env = makeStrokeMockGpu()
+        useGpu(env)
+        const ink = makeStrokeCtx()
+        const [, draw, destroy] = await renderer(env.makeCanvas('base'), () => assert.fail('unexpected fail'), null)
+        const frame = {
+          quads: mkQuads([[1, BAND(0)]]), count: 1,
+          strokes: mkStrokes([{ x0: 10, caps: BAND(0, true) }]), strokeCount: 1,
+          runs: [mkRun('base0', 0, 0, 20, 12, 0)],
+          clips: new Uint8Array(0), clipCount: 0,
+        }
+        assert.equal(draw(frame, 100, 100, 1, { baseInk: ink.ctx, showShapes: false, showLabels: true }), true)
+        assert.equal(env.submits.length, 1)
+        assert.deepEqual(env.submits[0][0].passes[0].events.map(e => e.entry), ['quad_vs', 'stroke_vs'])
+        assert.deepEqual(ink.ops.map(o => [o.op, o.text]), [['text', 'base0']])
+        destroy()
       }
     } finally {
       if (origGpu) Object.defineProperty(globalThis.navigator, 'gpu', origGpu)
