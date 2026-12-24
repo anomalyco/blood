@@ -340,6 +340,12 @@ priv fn install(dir: str, store: Store, prior: Option<Anchor>, history_len: u64,
     let mounted = false
     let pinned_raw: Option<(Vec<u8>, Map<blood_core.ContentDigest, (u64, u64)>)> = .None
     if prior is .Some(old) && old.fence.generation.value == 0 {
+        // Settle any prior unsynced HEAD rename (e.g. a crashed or interrupted
+        // `Session.reset_stale_backing` before its trailing directory sync)
+        // before unlinking or replacing a leftover `$dir/backing`.
+        if std.sys.Fs.exists("$dir/backing")? {
+            sync_directory(dir, mut cuts)?
+        }
         // A declining host (no cache dir, cross-device pack root, no hard
         // links, or a page over the shared page limit) answers `.None` and
         // keeps the full local WAL. A pack this store cannot verify is damage:
@@ -406,10 +412,14 @@ priv fn commit_checkpoint_parts(dir: str, old: u64, at_genesis: bool, anchor: An
     // any `$dir/backing` at genesis is a crashed first publish's
     // leftover, dropped here before HEAD moves past generation zero and
     // it would look owned to the next mount.
-    if at_genesis { discard_backing(dir)? }
-    // Persist the new names AND settle any preceding lost-ack rename
-    // before collecting leftovers from an interrupted retirement.
+    // Persist the new names AND settle any preceding lost-ack rename before
+    // dropping a leftover genesis pin or collecting retired parts.
     sync_directory(dir, mut cuts)?
+    if at_genesis { discard_backing(dir)? }
+    // `incarnation_may_have_rotated(dir, orphan, old)` relies on retiring
+    // `orphan` (`old - 1`, or `WAL_FORMAT` when `old == BASE_FORMAT + 1`)
+    // before `replace_anchor` installs the next incarnation, so `old` cannot
+    // be retired while `orphan`'s parts remain visible on disk.
     if old != WAL_FORMAT {
         let orphan = if old == BASE_FORMAT + 1 { WAL_FORMAT } else { old - 1 }
         retire(dir, orphan, mut cuts)?
@@ -475,7 +485,11 @@ priv fn reanchor_if_same_fence_with(mut s: Session, outer: Option<std.sys.FileId
     let latest = disk_anchor(s.dir)?
     if latest.fence != s.anchor.fence || latest.serial != s.anchor.serial { return false }
     if latest == s.anchor { return true }
-    if latest.format == s.anchor.format { return false }
+    if latest.format <= s.anchor.format { return false }
+    // A stale-backing reset always rotates to a fresh generation-0 genesis
+    // checkpoint; refuse to reanchor at generation 0 so a pre-reset writer
+    // cannot publish its stale preparation into the replacement incarnation.
+    if latest.fence.generation.value == 0 { return false }
     let fd = read_part(s.dir, latest.format, "objects")?
     defer std.sys.close_quiet(move fd)
     let ledger = std.bytes.Bytes.new()
@@ -485,6 +499,16 @@ priv fn reanchor_if_same_fence_with(mut s: Session, outer: Option<std.sys.FileId
     // `s.history_len` stay intact. Reject mismatched history metadata before
     // mutating `s`, matching `admit_history_with`.
     let inv = inventory(s.dir, latest, fd, true, mut ledger, mut reads)?
+    // Check pure-compaction shape before `inv.count` so a reset followed by a
+    // same-fence republish with a different revision count returns `false`
+    // (`Superseded`) rather than `DiskFault.Corrupt`. Note: `Anchor`/`Base`
+    // carry no reset epoch (and `Base` enforces `serial - 1 <= gen`), so a full
+    // `reset -> identical-fence republish -> compact` shares `(fence, serial)`
+    // with a pure compaction; clearing backing caches drops stale pin tables
+    // (mounted `s.store.pages.backing` and `gen >= 2` side-branch `versions` stay as-is).
+    if inv.frames.len() != 0 { return false }
+    let .Some(b) = inv.base else { return false }
+    if b.serial != latest.serial { return false }
     if inv.count != s.durable_count || (s.sparse && inv.latest != s.latest) { fail DiskFault.Corrupt }
     s.anchor = latest
     s.base = inv.base
@@ -492,6 +516,10 @@ priv fn reanchor_if_same_fence_with(mut s: Session, outer: Option<std.sys.FileId
     s.latest = inv.latest
     s.blocks.clear()
     s.directory.pages.clear()
+    s.clear_backing_genesis_table()
+    s.backing_index = .None
+    s.backing_index_disabled = false
+    s.backing_admitted.clear()
     s.reads.pages += reads.pages
     s.reads.bytes += reads.bytes
     s.reads.index += reads.index
@@ -591,7 +619,7 @@ pub fn Session.compact(mut s: Session, mut cuts: Cuts) needs { std.sys.Fs, std.s
 
 /// Outcome of [[Session.reset_stale_backing]].
 @derive(Copy, Eq)
-pub enum BackingReset {
+pub enum Session.BackingReset {
     Kept,
     Reset,
     Superseded,
@@ -637,19 +665,18 @@ priv fn verify_backing_seal_for_reset(
     .Some(verified.seal)
 }
 
-/// Return the incarnation identifier strictly following `format`.
-priv fn next_incarnation(format: u64) -> u64 {
-    if format == WAL_FORMAT { BASE_FORMAT + 1 } else { format + 1 }
-}
-
 /// Whether `$dir` shows evidence that `HEAD` may have rotated past `format` (or
-/// vanished). Probes `format + 1`'s objects file before `format`'s own parts so
-/// a concurrent `format + 1 -> format + 2` rotation cannot hide both (retiring
-/// `format + 1` happens only after `commit_checkpoint_parts` retires `format`).
-/// Avoids opening `$dir/HEAD` on the steady-state matching-seal fast path; I/O
-/// errors fail safe to checking `HEAD`.
-priv fn incarnation_may_have_rotated(dir: str, format: u64) -> bool needs { std.sys.Fs } {
-    let next_obj = part_path(dir, next_incarnation(format), "objects")
+/// vanished). Probes `next_format`'s objects file before `format`'s own parts
+/// so a concurrent `format + 1 -> format + 2` rotation cannot hide both
+/// (retiring `format + 1` happens only after `commit_checkpoint_parts` retires
+/// `format`). Avoids opening `$dir/HEAD` on the steady-state matching-seal fast
+/// path; I/O errors fail safe to checking `HEAD`.
+priv fn incarnation_may_have_rotated(
+    dir: str,
+    format: u64,
+    next_format: u64,
+) -> bool needs { std.sys.Fs } {
+    let next_obj = part_path(dir, next_format, "objects")
     if std.sys.Fs.exists(next_obj) ?? true { return true }
     let cur_obj = part_path(dir, format, "objects")
     if !(std.sys.Fs.exists(cur_obj) ?? false) { return true }
@@ -658,34 +685,26 @@ priv fn incarnation_may_have_rotated(dir: str, format: u64) -> bool needs { std.
     !(std.sys.Fs.exists("$dir/HEAD") ?? false)
 }
 
-/// Stage an empty genesis checkpoint in `obj_path` and commit its `HEAD`
-/// rotation while keeping `$dir/backing` intact until `replace_anchor` lands.
+/// Stage an empty genesis checkpoint in `obj_path` via
+/// [[write_staged_replacement]] and commit its `HEAD` rotation while keeping
+/// `$dir/backing` intact until `replace_anchor` lands.
 priv fn write_genesis_checkpoint(
     dir: str,
     old: u64,
+    next_format: u64,
     fresh: Store,
     seed: Anchor,
     mut cuts: Cuts,
 ) -> Replacement needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
-    let next_format = next_incarnation(old)
+    let ledger = std.bytes.Bytes.new()
+    let staged = write_staged_replacement(dir, fresh, seed, ledger, next_format, mut cuts)?
     let obj_path = part_path(dir, next_format, "objects")
     let wal_path = part_path(dir, next_format, "journal")
-    let (fd, tmp_obj) = open_exclusive_temp(obj_path)?
-    let next = {
-        errdefer { let _ = try std.sys.Fs.remove(tmp_obj) }
-        let ledger = std.bytes.Bytes.new()
-        let meta = {
-            errdefer std.sys.close_quiet(move fd)
-            cuts.edge()?
-            let (rep, _) = stream_replacement(fresh, seed, ledger, fd, mut cuts)?
-            std.sys.Fs.sync(fd, cuts.mode)?
-            cuts.edge()?
-            rep
-        }
-        std.sys.Fs.close(move fd)?
-        std.sys.Fs.rename(tmp_obj, obj_path)?
-        move meta
+    {
+        errdefer { let _ = try std.sys.Fs.remove(staged.objects_tmp) }
+        std.sys.Fs.rename(staged.objects_tmp, obj_path)?
     }
+    let next = move staged.meta
     commit_checkpoint_parts(
         dir, old, false, next.anchor, next.header.view_of(), obj_path, wal_path, mut cuts,
     )?
@@ -694,17 +713,22 @@ priv fn write_genesis_checkpoint(
 
 /// Atomically reset a published store (`generation >= 1`) back to an empty
 /// genesis checkpoint in a fresh incarnation when `$dir/backing` is a valid
-/// regular pack whose seal differs from `want_seal`. Keeps `$dir/owner` and
-/// leaves absent, matching, uncommitted, wrong-scope, or maxed-format stores
-/// untouched; fails closed without modifying `HEAD` on corrupt or non-regular
-/// pins. Returns `.Superseded` when `HEAD` moved before acquiring `$dir/owner`.
+/// regular pack whose seal differs from `want_seal` (supporting upgrades,
+/// intentional downgrades, and alternate `BLOOD_STD_STORE` sysroots, since the
+/// seal is a content digest rather than an ordered version). Keeps `$dir/owner`
+/// and leaves absent, matching, uncommitted, wrong-scope, or maxed-format
+/// stores untouched; fails closed without modifying `HEAD` on corrupt or
+/// non-regular pins. On the matching-seal or absent-pin fast path, returns
+/// `.Superseded` only when `HEAD.format` rotated (same-format advances stay
+/// `.Kept`); on a header mismatch, checks the full anchor under `$dir/owner`.
 pub fn Session.reset_stale_backing(
     mut s: Session,
     want_seal: blood_core.ContentDigest,
     writer: u64,
     branch: str,
     mut cuts: Cuts,
-) -> BackingReset needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+) -> Session.BackingReset
+needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
     if want_seal.is_zero() || s.dir == "" || s.anchor.fence.generation.value == 0 {
         return .Kept
     }
@@ -714,8 +738,7 @@ pub fn Session.reset_stale_backing(
     if s.store.fence() != s.anchor.fence || s.store.pages.staged().len() != 0 {
         return .Kept
     }
-    let max_format = BASE_FORMAT + std.u32.MAX.to_u64()
-    if s.anchor.format == max_format { return .Kept }
+    let .Some(next_format) = next_incarnation(s.anchor.format) else { return .Kept }
     let fast_mismatch = try {
         match read_backing_seal(s.dir)? {
             .Some(seen) => seen != want_seal
@@ -729,7 +752,7 @@ pub fn Session.reset_stale_backing(
         _ => ?
     }
     if !fast_mismatch {
-        if incarnation_may_have_rotated(s.dir, s.anchor.format)
+        if incarnation_may_have_rotated(s.dir, s.anchor.format, next_format)
             && disk_anchor(s.dir)?.format != s.anchor.format
         {
             return .Superseded
@@ -745,7 +768,6 @@ pub fn Session.reset_stale_backing(
     }
     if live_seal == want_seal { return .Kept }
     let old = prior.format
-    if old == max_format { return .Kept }
     let fresh = Store.new(writer, branch)
     let seed = Anchor {
         format: old,
@@ -755,7 +777,7 @@ pub fn Session.reset_stale_backing(
         extent: 0,
         checksum: blood_core.ContentDigest.zero(),
     }
-    let next = write_genesis_checkpoint(s.dir, old, fresh, seed, mut cuts)?
+    let next = write_genesis_checkpoint(s.dir, old, next_format, fresh, seed, mut cuts)?
     let _ = stamp_owner(s.dir, s.owner_label)
     // HEAD and its fresh genesis incarnation are durable; update `s` before
     // best-effort retirement so cleanup failures cannot report failure on a
