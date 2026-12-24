@@ -5,8 +5,7 @@ For people working on Blood itself. To learn or use the language, start with [`b
 | Page | Covers |
 | --- | --- |
 | [`compiler-workflow.md`](compiler-workflow.md) | Changing `compiler/`, `std/` or `pkg/`: edit, test, lint and build |
-| [`blood-style.md`](blood-style.md) | House style: packages, visibility, tests, build DSLs and lint |
-| [`lexicon.md`](lexicon.md) | Naming things and laying out folders |
+| [`style.md`](style.md) | House style, naming, folders, visibility, APIs, build DSLs and lint |
 | [`invariants.md`](invariants.md) | Architecture invariants, canonical owners and the PR review checklist |
 | [`pkg/ui`](../pkg/ui/README.md) and [`pkg/tui`](../pkg/tui/README.md) | Building native windows and terminal UIs |
 | [`blood-defaults.md`](blood-defaults.md) | Runtime and `std` defaults, what each one trades away and how to override it |

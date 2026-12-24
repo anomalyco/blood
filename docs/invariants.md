@@ -11,8 +11,8 @@ Edit each rule in its single owner; never copy it across pages.
 | Topic | Owner |
 | --- | --- |
 | Workflow, tooling, zero back-compat, top-level gates | [`AGENTS.md`](../AGENTS.md), [`compiler-workflow.md`](compiler-workflow.md) |
-| Syntax, idioms, visibility, folders, APIs, DSLs, lint | [`blood-style.md`](blood-style.md) |
-| Naming, `Owner.Companion`, `Service.Impl`, errors, verbs, `@derive` tags | [`lexicon.md`](lexicon.md) |
+| Syntax, ownership, idioms, stateful layers | [`language.md`](../skills/blood/references/language.md) |
+| Style, naming, folders, visibility, APIs, DSLs, `@derive` tags, lint | [`style.md`](style.md) |
 | Runtime and `std` defaults, trust boundaries | [`blood-defaults.md`](blood-defaults.md) |
 | Architecture invariants, canonical owners, PR checklist | This page |
 
@@ -55,6 +55,6 @@ Judge design first, before line-by-line bugs. Leave mechanically checkable synta
 1. **New cache or domain?** Reuses `Stage<R>`, `store_v2`, or an existing pruned cache instead of a new sidecar or `*_DOMAIN`?
 2. **New hash or key site?** Uses the canonical digest/envelope owner with full 256-bit, framed, tagged, order-honest, `stat`-free, non-zero inputs, bumping the version when inputs change?
 3. **Duplicate helper or workaround?** Reuses or extends the canonical owner (fixing upstream roots) instead of copying a helper, mirroring a pass, or force-merging distinct concepts?
-4. **New or changed `pub` API?** Minimal (no test-only exports, internal `pub` widening, or compat shims; old path deleted with its last caller), matches [`blood-style.md`](blood-style.md) and [`lexicon.md`](lexicon.md), with honest `needs`, `fails`, and `///`?
+4. **New or changed `pub` API?** Minimal (no test-only exports, internal `pub` widening, or compat shims; old path deleted with its last caller), matches [`style.md`](style.md), with honest `needs`, `fails`, and `///`?
 5. **New env var, flag, or bypass?** Justified (no hidden bypass or unimplemented `--help` flag), named `BLOOD_*`, read via `compiler/drive_core/host.blood`, and listed in `verdicts.blood` / `VERB_SPECS`?
 6. **Correctness, proof, and rent?** Zero soundness bugs or unresolved in-diff defects, complexity pays rent, tests (plus outside judges for LLVM, parser, or runtime edits) cover the contract, and non-trivial `perf` PRs show a measured before/after win?
