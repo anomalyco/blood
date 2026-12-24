@@ -26,9 +26,6 @@
 #define BLOOD_VK_TEXT_INITIAL_QUADS   256u
 #define BLOOD_VK_TEXT_INITIAL_STAGING 65536u
 
-typedef struct VkTextQuadGpu {
-    float rect[4], uv[4], color[4], clip[4], clip_radii[4], fade[3], pad;
-} VkTextQuadGpu;
 
 static_assert(sizeof(VkTextQuadGpu) == 96u, "VkTextQuadGpu stride must be 96 bytes");
 static_assert(offsetof(VkTextQuadGpu, rect) == 0u, "VkTextQuadGpu.rect offset");
@@ -634,6 +631,9 @@ BLOOD_VK_INTERNAL bool blood_vk_text_prepare(
         uint32_t bucket = ((src_q->overlay != 0u ? 1u : 0u) << 8u) | (uint32_t)src_q->band;
         out->band_counts[bucket]++;
     }
+    out->vertices = dst;
+    out->mask_generation = blood_android_text_atlas_generation(vt->atlas);
+    if (vt->color_ready) out->color_generation = blood_android_text_atlas_generation(color);
     out->total_quads = total;
     return true;
 }
