@@ -52,6 +52,15 @@ priv fn index_takes_general_fast_path(dir: str, db: str, mem_cap: u64) -> bool n
     collect_index_keys(mut p, cat, ti, tree, mem_cap)? is .Some(_)
 }
 
+priv fn index_takes_int_fast_path(dir: str, db: str, mem_cap: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let p = lp_open(db, dir, 16)?
+    defer Pager.close(move p)
+    let cat = read_catalog(mut p, .Committed)?
+    let .Some(ti) = cat.schema.table_index("t") else { fail Error.NotFound }
+    let tree = cat.tables[ti].secondaries[0]
+    scan_int_keys(mut p, cat, ti, tree, mem_cap)? is .Ready(_)
+}
+
 priv fn mixed_index_seed() -> str {
     let vals: Vec<str> = [
         "NULL",
@@ -304,6 +313,65 @@ test "in-memory index build handles ALTER TABLE defaults, overflow rows, and mem
     }
 }
 
+test "in-memory index build enforces exact radix-scratch budget boundaries on unordered keys" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-ix-budget")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        // General IndexKeys: 80 unordered TEXT rows, exact = sum(rec_len) + 48 * 80.
+        let txt_db = "$dir/txt.db"
+        let txt_sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT); BEGIN;"
+        for i in 0..80u64 {
+            let v = (i * 37) % 80
+            txt_sql.push(" INSERT INTO t VALUES(${i + 1}, 'key_$v');")
+        }
+        txt_sql.push(" COMMIT; CREATE INDEX ix ON t(k);")
+        let _ = b8_run(dir, txt_db, txt_sql)?
+        let recs = read_index_records(dir, txt_db, "t")?
+        assert recs.len() == 80 && INDEX_KEY_ROW_BYTES == 48
+        let txt_exact = 0u64
+        for r in recs { txt_exact += r.len() + INDEX_KEY_ROW_BYTES }
+        assert index_takes_general_fast_path(dir, txt_db, txt_exact)?
+        assert !index_takes_general_fast_path(dir, txt_db, txt_exact - 1)?
+        // Excluding the 8 B/row sort_u64 scratch must spill.
+        assert !index_takes_general_fast_path(dir, txt_db, txt_exact - 8 * 80)?
+
+        // Narrow and wide IntKeys: 95 unordered non-NULL ints + 5 NULLs (i % 20 == 0).
+        let narrow_db = "$dir/narrow.db"
+        let wide_db = "$dir/wide.db"
+        let narrow_sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); BEGIN;"
+        let wide_sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); BEGIN;"
+        for i in 0..100u64 {
+            let id = i + 1
+            if i % 20 == 0 {
+                narrow_sql.push(" INSERT INTO t VALUES($id, NULL);")
+                wide_sql.push(" INSERT INTO t VALUES($id, NULL);")
+            } else {
+                let nv = ((i * 37) % 100).to_i64() - 50
+                let wv = if i == 1 { -9223372036854775807 - 1 } else if i == 2 { 9223372036854775807 } else { nv * 1000000000000 }
+                narrow_sql.push(" INSERT INTO t VALUES($id, $nv);")
+                wide_sql.push(" INSERT INTO t VALUES($id, $wv);")
+            }
+        }
+        narrow_sql.push(" COMMIT; CREATE INDEX ix ON t(v);")
+        wide_sql.push(" COMMIT; CREATE INDEX ix ON t(v);")
+        let _ = b8_run(dir, narrow_db, narrow_sql)?
+        let _ = b8_run(dir, wide_db, wide_sql)?
+
+        assert INT_KEY_NARROW_ROW_BYTES == 24 && INT_KEY_WIDE_ROW_BYTES == 32 && INT_KEY_NULL_ROW_BYTES == 8
+        let narrow_exact = 95u64 * INT_KEY_NARROW_ROW_BYTES + 5u64 * INT_KEY_NULL_ROW_BYTES
+        assert index_takes_int_fast_path(dir, narrow_db, narrow_exact)?
+        assert !index_takes_int_fast_path(dir, narrow_db, narrow_exact - 1)?
+
+        let wide_exact = 95u64 * INT_KEY_WIDE_ROW_BYTES + 5u64 * INT_KEY_NULL_ROW_BYTES
+        assert index_takes_int_fast_path(dir, wide_db, wide_exact)?
+        assert !index_takes_int_fast_path(dir, wide_db, wide_exact - 1)?
+        // Excluding the 8 B/row sort_u64 scratch (24 B/row) must spill on wide span.
+        assert !index_takes_int_fast_path(dir, wide_db, narrow_exact)?
+    }
+}
+
 test "in-memory UNIQUE index build allows repeated NULLs and keeps SAVEPOINT live on conflict" {
     provide { std.sys.MemFs } {
         let _ = write_test_script("""
@@ -317,6 +385,12 @@ test "in-memory UNIQUE index build allows repeated NULLs and keeps SAVEPOINT liv
                 (6, NULL, NULL, 7),
                 (7, 'pad', 2, 8),
                 (8, 'pad   ', 2, 9);
+            CREATE TABLE u(id INTEGER PRIMARY KEY, x, z);
+            INSERT INTO u VALUES
+                (1, 1, -0.0),
+                (2, 1.0, 0.0),
+                (3, NULL, NULL),
+                (4, NULL, NULL);
             """)?
         let s = write_session("/db", "/")?
         defer close_session(move s)
@@ -334,18 +408,27 @@ test "in-memory UNIQUE index build allows repeated NULLs and keeps SAVEPOINT liv
         // Wide-span INT conflict on INT64_MAX.
         let bad_w = try execute_one(mut s, "CREATE UNIQUE INDEX u3 ON t(w)", false, mut out)
         assert bad_w is .Err(.Constraint) && s.pager.err_ext == EXT_CONSTRAINT_UNIQUE && !(s.pager.phase is .Poisoned) && in_transaction(s.pager)
+        // Mixed INT vs REAL conflict on 1 vs 1.0 (untyped column preserves storage classes).
+        let bad_ir = try execute_one(mut s, "CREATE UNIQUE INDEX u4 ON u(x)", false, mut out)
+        assert bad_ir is .Err(.Constraint) && s.pager.err_ext == EXT_CONSTRAINT_UNIQUE && !(s.pager.phase is .Poisoned) && in_transaction(s.pager)
+        // Signed-zero REAL conflict on -0.0 vs 0.0.
+        let bad_z = try execute_one(mut s, "CREATE UNIQUE INDEX u5 ON u(z)", false, mut out)
+        assert bad_z is .Err(.Constraint) && s.pager.err_ext == EXT_CONSTRAINT_UNIQUE && !(s.pager.phase is .Poisoned) && in_transaction(s.pager)
 
         let _ = execute_one(mut s, "ROLLBACK TO sp", false, mut out)?
         // BINARY (a, b) succeeds because repeated ('same', NULL) and (NULL, NULL) contain NULL.
         let _ = execute_one(mut s, "CREATE UNIQUE INDEX u_ok ON t(a, b)", false, mut out)?
         let _ = execute_one(mut s, "UPDATE t SET w = 42 WHERE id = 5", false, mut out)?
         let _ = execute_one(mut s, "CREATE UNIQUE INDEX u_w ON t(w DESC)", false, mut out)?
+        let _ = execute_one(mut s, "UPDATE u SET x = 2.0, z = 1.0 WHERE id = 2", false, mut out)?
+        let _ = execute_one(mut s, "CREATE UNIQUE INDEX u_ir ON u(x)", false, mut out)?
+        let _ = execute_one(mut s, "CREATE UNIQUE INDEX u_z ON u(z)", false, mut out)?
         let _ = execute_one(mut s, "RELEASE sp", false, mut out)?
         let _ = execute_one(mut s, "COMMIT", false, mut out)?
 
         out.buf.clear()
         let _ = execute_one(mut s, "SELECT name FROM sqlite_schema WHERE type='index' ORDER BY name", false, mut out)?
-        assert std.text.from_utf8_slice(out.buf.view_of())? == "u_ok\nu_w\n"
+        assert std.text.from_utf8_slice(out.buf.view_of())? == "u_ir\nu_ok\nu_w\nu_z\n"
     }
 }
 
@@ -454,6 +537,7 @@ priv fn assert_clear_rejects(name: str, img: [u8]) needs { std.sys.Fs } fails { 
     assert res is .Err(.Corrupt)
     assert !(p.phase is .Poisoned)
     assert header(p).freelist_pages == before_free
+    assert p.work.bits.chunks.len() == 0 && p.work.bits.blocks.len() == 0
     abort(mut p)?
 }
 
