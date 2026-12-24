@@ -414,11 +414,15 @@ static void fake_draw_text(FakeObject *canvas, jstring string, float x, FakeObje
 }
 
 static float g_spacing;
+static jstring g_features;
 static void fake_CallVoidMethod(JNIEnv *env, jobject obj, jmethodID mid, ...) {
     (void)env;
     va_list ap;
     va_start(ap, mid);
     switch ((FakeMethod)(uintptr_t)mid) {
+        case FM_PAINT_SET_FEATURES:
+            g_features = va_arg(ap, jstring);
+            break;
         case FM_PAINT_SET_SPACING:
             g_spacing = (float)va_arg(ap, double);
             break;
@@ -617,7 +621,19 @@ static int run_android_text_tests(void) {
     CHECK(nearf(g_spacing, -1.0f / 64.0f));
     blood_android_text_free_bitmap(&tracked);
     CHECK(blood_android_text_measure(text, word, 3, 18, 0, NULL, 0) > 0);
-    CHECK(g_spacing == 0.0f);
+    CHECK(g_spacing == 0.0f && !g_features);
+    uint32_t digits = tight | (512u << 8);
+    calls = g_width_calls;
+    CHECK(blood_android_text_measure(text, word, 3, 14, digits, NULL, 0) > 0);
+    CHECK(g_width_calls == calls + 1 && g_features == text->tnum_str);
+    CHECK(blood_android_text_rasterize(text, word, 3, 14, digits, NULL, 0, 2, UINT32_MAX, &tracked));
+    CHECK(g_features == text->tnum_str && nearf(g_spacing, -1.0f / 64.0f));
+    blood_android_text_free_bitmap(&tracked);
+    CHECK(blood_android_text_rasterize(text, word, 3, 14, tight, NULL, 0, 2, UINT32_MAX, &tracked));
+    CHECK(!g_features);
+    blood_android_text_free_bitmap(&tracked);
+    CHECK(blood_android_text_measure(text, word, 3, 14, 384u << 8, NULL, 0) > 0);
+    CHECK(!g_features && nearf(g_spacing, 640.0f / 4096.0f));
 
     const float scales[] = { 1.0f, 2.0f, 2.625f, 2.75f, 3.0f };
     for (size_t i = 0; i < sizeof(scales) / sizeof(scales[0]); ++i) {
