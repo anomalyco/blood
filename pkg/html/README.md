@@ -1,17 +1,22 @@
 # html
 
-WHATWG HTML character reference decoding, a sealed `Html` markup type, a `Buffer` document
-builder, attribute-name validation, and context-aware escapers for HTML text, attributes,
-JavaScript, CSS, and URLs. Pure Blood (`caps: []`), no FFI, no C, and no I/O.
+WHATWG HTML character reference decoding, sealed `Html`, `Css`, `Js`, and `Url` types, `Srcset`,
+`Css.Value`, `Style`, `Attr` and `Attrs`, `Buffer` and `Tag` builders, small combinators,
+attribute-name validation, and context-aware escapers for HTML text, attributes, JavaScript, CSS,
+and URLs. Pure Blood (`caps: []`), no FFI, no C, and no I/O.
 
 ```blood
 let title = html.decode_entities("Tom &amp; Jerry &notit; &#x20AC; &#128; &#00000065")
-let href = html.decode_entities_in("/p?a=1&copy=2&copy1=3&notin;4", .Attribute)
-let text = html.escape_text("<script>alert('x')</script>")
-let url = html.escape_url("javascript:alert(1)")
-let color = html.escape_css_value("1px solid #ccc")?
-let raw = html.Html.raw_trusted("<p>trusted</p>")
-let _ = (title, href, text, url, color, raw.as_str())
+let href = html.Url.parse("/search?q=a%20%26%20b&page=2")?
+let style = html.Style.new().set("color", html.Css.Value.hex("#1a2b3c")?)
+let attrs = html.Attrs.new().class("btn").style(style).url("href", href)
+let page = html.build { b =>
+    b.doctype()
+    b.element_with("a", { t => t.attrs(attrs) }) { b =>
+        b.text(title)
+    }
+}
+let _ = page.as_str()
 ```
 
 ## Character references
@@ -33,40 +38,157 @@ let _ = (title, href, text, url, color, raw.as_str())
 - Two entries (`&nGt;` and `&nLt;`) expand from 5 encoded bytes to 6 UTF-8 bytes
   (worst-case output ratio `6/5`); every other entry is `<=` its encoded length.
 
-## Types and errors
+## Sealed types and errors
 
-`Html` stores a `priv text: str` field and exposes `raw_trusted(move s)`,
-`as_str(v) -> view str`, `into_str(move v) -> str`, and `is_empty(v) -> bool`. It derives
-`Eq` and `Show`. Build escaped markup with `Buffer` and `Buffer.finish`; `Html.raw_trusted`
-and `Buffer.raw_trusted` are the unchecked escape hatches, so pass only program-controlled
-or already-escaped markup.
+`Html`, `Css`, `Js`, and `Url` each store a `priv text: str`, derive `Eq` and `Show`, and expose
+`raw_trusted(move s)`, `as_str(v) -> view str`, `into_str(move v) -> str`, and
+`is_empty(v) -> bool`. `raw_trusted` is the unchecked escape hatch; pass only program-controlled
+or already-escaped values.
 
-`Error` (`@derive(Eq, Show)`) is a flat enum with `InvalidCss { value: str }` for rejected
-unquoted CSS values.
+- `Html` also provides `Html.empty()` (zero allocations), `Html.concat(parts)`, and `std.Default`.
+- `Js` wraps trusted inline script source for `Buffer.script`.
+- `Error` (`@derive(Eq, Show)`) has `UnsafeUrl { value }`, `InvalidTag { tag }`,
+  `InvalidAttr { name }`, `InvalidCss { value }`, and `InvalidMediaType { value }`.
 
-## Buffer and attribute names
+## URLs and `Srcset`
 
-`Buffer` builds an HTML document in one doubling buffer and seals it into `Html` via
-`Buffer.finish` without copying valid UTF-8 again.
+Unlike `std.url.Url` (a general-purpose structured parser for arbitrary schemes), `html.Url` is a
+sealed, scheme-allowlisted URL string for HTML sinks and `Css.Value.url`. Scheme filtering does not
+establish origin or resource trust.
 
-- `Buffer.new` / `Buffer.with_capacity(capacity)` construct an empty buffer; `raw_trusted`
-  appends unescaped static markup; `html` appends a nested `Html` fragment without
-  double-escaping; `u64` and `i64` write decimal values directly.
-- `text`, `js_string`, `js_value`, and `css_string` delegate to `escape_text_into`,
-  `escape_js_string_into`, `escape_js_value_into`, and `escape_css_string_into` (keeping
-  the same contracts, including `"__proto__"` preservation in `js_value`).
-- `open`, `close`, `void_element`, and `element` accept ASCII-letter-initial tag names of ASCII
-  letters, digits, or `-`, excluding `script` and `style` (ASCII case-insensitive), and
-  write nothing for refused tags.
-- `attr` and `attr_url` append ` name="value"` (escaped via `escape_attr_into`) and return
-  whether they wrote. Both reject names failing `is_valid_attr_name`, `on*` handlers,
-  `srcdoc`, `srcset`, and `imagesrcset` (ASCII case-insensitive). `attr` also checks
-  `is_safe_url` on `href`, `src`, `action`, `formaction`, `poster`, `cite`, `data`, and
-  `xlink:href`; `attr_url` checks `is_safe_url` regardless of `name`.
-- `is_valid_attr_name(name)` checks WHATWG HTML §13.1.2.3 syntax: non-empty, valid UTF-8
-  with no controls (C0 `U+0000..=U+001F`, DEL `U+007F`, C1 `U+0080..=U+009F`), `U+0020`
-  SPACE, `"`, `'`, `>`, `/`, `=`, or Unicode noncharacters (`U+FDD0..=U+FDEF` and
-  `U+xxFFFE`/`U+xxFFFF`).
+- `Url.parse(s)` trims leading/trailing ASCII bytes `<= 0x20`, strips embedded TAB/LF/CR per
+  WHATWG URL §4.3, rejects remaining ASCII controls (`< 0x20` or `0x7F`), and allows relative
+  references plus `http:`, `https:`, `mailto:`, and `tel:` (sharing `is_safe_url`'s allowlist).
+- `Url.parse_local(s)` accepts only same-origin paths starting with a single `/`, rejecting `//`,
+  `/\`, leading whitespace, and every ASCII control byte (including NUL/TAB/LF/CR/DEL) without
+  stripping.
+- `Url.from_data(media_type, bytes)` base64-encodes `bytes` for exact, ASCII case-insensitive,
+  parameter-free non-active types: `image/{png,jpeg,webp,gif,avif,x-icon}`, `font/woff2`,
+  `application/wasm`, and `audio/{mpeg,ogg,wav}`.
+- `Url.from_cid(id)` validates both the raw spelling and single-pass percent-decoded RFC 2392
+  content ID via `std.url.decode_segment` (no `cid:` prefix or `<...>`, no raw or encoded
+  whitespace, controls, or HTML/URL delimiters; literal `+` and `%25` allowed; at most one
+  interior `@`) and emits `cid:<id>`.
+- `Url.invalid()` returns `about:invalid`.
+- `Srcset` (`new`, `width`, `density`, `as_str`, `into_str`, `is_empty`, `std.Default`) skips empty
+  URLs, `data:` URLs whose mandatory `,` is missing or trailing, `width_px == 0`, and non-finite or
+  `<= 0.0` densities, and percent-encodes ASCII whitespace/controls plus leading and trailing
+  commas (keeping interior commas such as in non-empty `data:` URLs) so one `Url` cannot inject
+  another candidate.
+
+## CSS values, `Style`, and `Css`
+
+- `Css.Value` (`as_str`, `into_str`, `is_empty`): `hex` (`#rgb`/`#rgba`/`#rrggbb`/`#rrggbbaa`),
+  `rgb` and `oklch` (CSS Color 4 space-separated; `l` and `a` clamped to `0..=1` with `NaN` as
+  `0`, negative/non-finite `c` and non-finite `h` as `0`), dimensions
+  `px`, `rem`, `em`, `percent`, `vw`, `vh`, `ms`, `deg`, `number`, `mm`, `pt`, `in` (non-finite
+  floats and `-0.0` become `0`), `list` (space-joined non-empty items), `keyword`
+  (`^[a-zA-Z0-9_-]+$`), `str` and `url` (double-quoted via `escape_css_string_into`), and `var_ref`
+  (`^--[a-zA-Z0-9_-]+$`).
+- `Style` (`new`, `set`, `var`, `merge`, `is_empty`, `std.Default`): zero-allocation when empty.
+  Accepts standard properties (`^[a-zA-Z-]+$` with at least one letter, lowercased and matched
+  case-insensitively) and custom properties (`^--[a-zA-Z0-9_-]+$`, case-sensitive). Invalid names
+  and empty values are ignored without recording an error.
+- `Css` (`empty`, `vars`, `layer`, `layer_order`, `join`, `from_style`, `std.Default`): `vars`
+  restricts selectors to `:root`, `.ident`, `#ident`, and `[data-<name>="<value>"]`. `layer` and
+  `layer_order` accept `.`-separated ASCII CSS identifiers excluding CSS-wide keywords.
+
+## Attributes (`Attr`, `Attrs`, `classes`)
+
+One shared policy governs `attr`, `attr_strict`, `flag`, `Attrs`, `Tag`, and `Buffer`: names must
+pass `is_valid_attr_name` (WHATWG HTML §13.1.2.3: non-empty valid UTF-8, no C0/DEL/C1 controls,
+space, `"`, `'`, `>`, `/`, `=`, or Unicode noncharacters), and cannot be `on*` handlers,
+JS-expression attributes (`data-on-*`, `hx-on:*`, `x-on:*`, `@*`), or typed-only attributes
+(`srcdoc`, `srcset`, `imagesrcset`, `style`), all matched ASCII case-insensitively. For raw string
+values, URL-bearing local names (after any `:`, so `xlink:href` is covered): `href`, `src`,
+`action`, `formaction`, `poster`, `cite`, `data`, `background`, and `ping` must pass `is_safe_url`
+(every ASCII-whitespace-separated token for `ping`). Typed `Url` setters (`Attrs.url`, `Tag.url`)
+accept sealed `Url` values, including `data:`, `cid:`, and `about:invalid` (still rejecting `ping`
+values containing ASCII whitespace).
+
+- `attr`, `attr_strict`, `attr_if_some`, `attr_if`, `flag`, `Attr.raw_trusted`, `Attr.is_empty`,
+  `Attr.error`, and `classes(items)` (splits truthy entries on ASCII whitespace, deduplicates).
+- `Attrs` (`new`, `set`, `set_strict`, `set_if_some`, `flag`, `class`, `class_if`, `style`,
+  `css_var`, `data`, `aria`, `url`, `srcset`, `srcdoc`, `json`, `raw_trusted`, `merge`, `error`,
+  `is_empty`, `std.Default`): zero-allocation when empty, never emits a duplicate attribute name
+  (ASCII case-insensitive; ordinary stored attributes preserve caller casing such as `viewBox`,
+  while `class` and typed `style` are emitted under canonical lowercase names). `set("class", ...)`
+  replaces the class list; `class` and `merge` append and deduplicate; `merge` merges `Style` and
+  lets `other` win on duplicate names; `data` blocks `data-on-*`; `srcset` allows only
+  `srcset`/`imagesrcset`; `srcdoc` entity-escapes `Html`; `raw_trusted` bypasses policy while still
+  requiring `is_valid_attr_name` and HTML-attribute-escaping the value.
+
+## `Buffer`, `Tag`, and combinators
+
+`Buffer` builds an HTML document in one doubling buffer with conservative HTML/SVG/MathML context
+tracking (not a full HTML5 tree builder) and text-only guards, latches the first refused `Error`,
+and seals into `Html` via `finish` (fail-closed; auto-closes an unclosed `open` text-only element)
+or `finish_strict` (`fails { Error }`; also fails on an unclosed `open` text-only element) without
+copying valid UTF-8 again.
+
+- Lifecycle and inspection: `new`, `with_capacity(capacity)`, `clear` (keeps capacity, invalidates
+  prior marks), `len`, `is_empty`, `as_bytes() -> [u8]`, `to_str() -> str` (copies, matching
+  `std.text.Builder.to_str` because `std.bytes.Bytes` cannot borrow a `view str`), `error`,
+  `mark() -> Buffer.Mark` (opaque `Copy` checkpoint), `rollback(mark) -> bool` (restores byte
+  length, text-only guard, and clears errors latched after `mark`; rejects marks from another scope
+  or invalidated by `clear` or an earlier state-changing `rollback` that truncated bytes or cleared
+  a latched error in the same scope; `mark` must come from the same `Buffer`), and `with_rollback`
+  (nested mark scope; restores length, markup context, text-only state, and latched error on
+  failure, or leaves `b` empty in top-level HTML with the saved error if `body` called `clear`).
+- Content: `doctype` (unrestricted HTML only), `raw_trusted`, `html` (assumes a balanced HTML
+  fragment in unrestricted HTML; text-only escaping takes precedence and escapes `h` without
+  latching an error, even inside `svg` -> `title` or other restricted subtrees; otherwise refused
+  inside `<svg>`, `<math>`, `<select>`, and `<template>` subtrees with `InvalidTag("html")`),
+  `text`, `u64`, `i64`, `f64(n, decimals = .None)`, `js_string`, `js_value`, `css_string`, and
+  `comment` (WHATWG §13.1.6: NUL to `U+FFFD`, breaks `<!--`, `-->`, `--!>`, leading `>`/`->`, and
+  trailing `-`; refused inside text-only elements).
+- Elements and attributes: `open`, `close`, `element`, `void_element`, `element_with`, and
+  `void_element_with` accept ASCII-letter-initial `[A-Za-z0-9-]*`, rejecting `script`, `style`,
+  `plaintext`, and `frameset` (latching `InvalidTag`). Unpaired `open`/`close` refuse `svg`,
+  `math`, `select`, and `template` and are refused anywhere inside their subtrees; keep
+  `open`/`close` balanced and use `element_with` there. `element_with` conservatively tracks SVG vs
+  MathML namespaces, restricted HTML (`select`/`template`, refusing `svg`/`math` where classic
+  `in select` or `template` + `col` can ignore them), non-HTML MathML `annotation-xml` (`svg`
+  enters SVG; other children stay in MathML), and integration points (SVG `foreignObject`/`desc`,
+  MathML `mi`/`mo`/`mn`/`ms`/`mtext`, and MathML `annotation-xml` whose first `encoding` is
+  `text/html` or `application/xhtml+xml`). Inside integration points, only a stack-balanced HTML
+  subset plus nested `svg`/`math` is accepted so descendants cannot pop enclosing foreign elements:
+  flow containers, phrasing-only blocks (restricting descendants to phrasing tags and `svg`/`math`),
+  non-formatting phrasing tags, and phrasing void tags (plus `hr` outside phrasing-only blocks)
+  only via `void_element` / `void_element_with`; see `INTEGRATION_FLOW_TAGS`,
+  `INTEGRATION_PHRASING_BLOCK_TAGS`, `INTEGRATION_PHRASING_TAGS`, and
+  `INTEGRATION_VOID_PHRASING_TAGS` in `buffer.blood`. Table, form, `select`, `template`, list/ruby
+  auto-closing, scoping, document, text-only, `mglyph`/`malignmark`, and active-formatting tags are
+  refused there. Foreign content refuses WHATWG §13.2.6.5 breakout start tags and SVG animation tags
+  that can target URL/style attributes (`FOREIGN_BREAKOUT_TAGS` and `FOREIGN_BLOCKED_TAGS` in
+  `buffer.blood`). `element_with` runs in a nested mark scope and rolls back its partial bytes,
+  context, text-only state, and latched error if `body` fails (same `clear` handling as
+  `with_rollback`). Outside integration points, HTML void helpers accept only `HTML_VOID_TAGS`
+  (WHATWG §13.1.2) plus empty `svg`/`math` roots (outside `select`/`template`); void helpers emit
+  `/>` for foreign elements (including empty `svg`/`math` roots) and refuse text-only tags in all
+  contexts. Where allowed (including SVG `title`), text-only elements (`TEXT_ONLY_TAGS` in
+  `buffer.blood`) restrict writes to escaped text (refusing nested tags, comments, `attr`,
+  `attr_url`, `doctype`, `style`, and script helpers, and escaping `html` without latching an
+  error; `raw_trusted` stays unchecked).
+  `Tag` (`attr`, `flag`, `url`, `attrs`) borrows the buffer's storage via `std.mem.take` for
+  zero-allocation valid writes when preallocated (refusals may allocate to clone the latched
+  `Error`). Standalone `attr` and `attr_url` (for start tags opened with `raw_trusted` in
+  unrestricted HTML) are refused inside text-only elements and
+  `<svg>`/`<math>`/`<select>`/`<template>` subtrees, returning `bool` and latching errors on
+  refusal.
+- Raw-text helpers: `style` (rewrites `</` before `style` + end-tag delimiter/EOF to `<\2f `),
+  `script` (rewrites `</` before `script` + end-tag delimiter/EOF to `<\/` and `<!--` to `<\!--`;
+  preserves meaning only in ordinary cooked JS string literals and `//` or `/* ... */` comments,
+  not bare tokens like `0</script/` or `a<!--b`, regex literals like `/<!--/u`, Annex B HTML-like
+  comments `<!-- ...`, or tagged-template raw contents like ``String.raw`</script>` ``),
+  `script_src`, and `json_script` (accepts `application/json`, `importmap`, `speculationrules`, and
+  `application/<subtype>+json`; uses `escape_js_value_into`). All four are refused inside text-only
+  elements and anywhere inside `<svg>`, `<math>`, `<select>`, and `<template>` subtrees (including
+  integration points). The three script helpers strip conflicting `src`, `href`, and `xlink:href`
+  (plus `type` for `json_script`), latching `InvalidAttr`.
+- Combinators: `build`, `each`, `each_indexed`, `when`, `format_message` (escapes literal text,
+  substitutes `{name}` from `slots`, keeps unknown/empty/unclosed placeholders literal-escaped),
+  `comment`, and `format_f64` (delegates to `std.text.fmt_f64_fixed`, clamping `decimals` to 18).
 
 ## Context escapers
 
@@ -82,38 +204,21 @@ Every non-`_into` `escape_*` helper returns a `str` (`escape_css_value` also dec
   following attribute name or leave a missing attribute value before `>`.
 - `escape_js_string` / `escape_js_string_into`: escapes the interior of an existing JS
   `'...'`, `"..."`, or `` `...` `` literal (`\`, `\t`, `\n`, `\r`, quotes, `` ` ``, `$`,
-  `{`, `}`, `<`, `>`, `&`, `/`, `=`, `+`, remaining C0/DEL, and `U+2028`/`U+2029`), so
-  neither `${...}` nor `{...}` after a literal `$` can start template interpolation.
+  `{`, `}`, `<`, `>`, `&`, `/`, `=`, `+`, remaining C0/DEL, and `U+2028`/`U+2029`).
 - `escape_js_value` / `escape_js_value_into`: encodes via `std.json.encode` and escapes
-  `<`, `>`, `&`, `U+2028`, and `U+2029` as `\uXXXX` to produce script-safe JSON text.
-  It does not rewrite keys such as `"__proto__"`, so valid JSON is not guaranteed to
-  match an executable JS object literal (where `"__proto__"` sets the prototype and
-  duplicate `"__proto__"` keys are a syntax error). For arbitrary or untrusted keys, embed
-  in `<script type="application/json">` and read with `JSON.parse`, or pass through
-  `escape_js_string` inside `JSON.parse('...')`. Wrap with `escape_attr` when placing the
-  JSON text inside a quoted HTML attribute (such as `data-*`).
+  `<`, `>`, `&`, `U+2028`, and `U+2029` as `\uXXXX`. Object keys such as `"__proto__"` are
+  preserved as JSON text; for arbitrary or untrusted keys, embed via `Buffer.json_script` and read
+  with `JSON.parse`, or wrap with `escape_js_string` inside `JSON.parse('...')`.
 - `escape_css_string` / `escape_css_string_into`: escapes the interior of a quoted CSS
-  string using 6-hex-digit CSS escapes followed by a single space terminator (`\00003c `)
-  per CSS Syntax Level 3 §4.3.7 so neither following hex digits nor whitespace are altered
-  (`NUL` becomes `\00fffd `). Filter with `escape_url` first for `url('...')`.
-- `is_safe_css_value`: returns true for one or more space- or single-comma-separated
-  ASCII identifiers (at most one leading `-`), numbers/percentages/dimensions (optional
-  leading `-`, unsigned or negative exponent, ASCII-letter-initial unit), and 3/4/6/8-digit
-  hex colors, with no leading/trailing separators.
-- `escape_css_value` / `escape_css_value_into`: strict (`fails { Error }`) validators for
-  unquoted CSS declaration values inside `<style>` or a quoted `style` attribute. They
-  fail with `Error.InvalidCss { value }` when `!is_safe_css_value(s)`, and
-  `escape_css_value_into` writes zero bytes to `out` on failure.
+  string using 6-hex-digit CSS escapes plus a space terminator (`\00003c `, `NUL` as `\00fffd `).
+  Filter with `escape_url` first for `url('...')`.
+- `is_safe_css_value`, `escape_css_value`, `escape_css_value_into`: validate unquoted CSS
+  declaration values (safe ASCII identifiers, numbers/percentages/dimensions, and 3/4/6/8-digit
+  hex colors separated by spaces or single commas); strict helpers fail with `Error.InvalidCss`.
 - `is_safe_url`: allows relative references (no `:` before `/`, `?`, `#`, including `//`)
-  and `http`, `https`, or `mailto` after skipping leading ASCII bytes `<= 0x20` without
-  stripping embedded controls. Trailing whitespace does not affect
-  the scheme check. Scheme filtering does not establish resource trust or same-origin
-  policy.
-- `escape_url` / `escape_url_into`: emits `about:invalid` when
-  `!is_safe_url(s)`, else strips leading ASCII bytes `<= 0x20`, preserves valid `%XX`
-  escapes and safe RFC 3986 URL bytes, and percent-encodes all other bytes (including `'`,
-  `(`, `)`, `\`, quotes, angle brackets, embedded or trailing spaces and controls, bare
-  `%`, and non-ASCII bytes). Because `escape_url` preserves `&`, `#`, and `;`, wrap it
-  with `escape_attr(escape_url(u))` (or `escape_attr_unquoted_into`) before interpolating
-  into HTML markup so entities like `&colon;` or `&#58;` cannot decode into a scheme
-  delimiter.
+  and `http`, `https`, `mailto`, or `tel` after skipping leading ASCII bytes `<= 0x20` without
+  stripping embedded controls.
+- `escape_url` / `escape_url_into`: emits `about:invalid` when `!is_safe_url(s)`, else strips
+  leading ASCII bytes `<= 0x20`, preserves valid `%XX` and safe RFC 3986 URL bytes, and
+  percent-encodes all other bytes. Wrap with `escape_attr` (or `escape_attr_unquoted_into`) before
+  writing into HTML markup so `&colon;` or `&#58;` cannot decode into `:`.
