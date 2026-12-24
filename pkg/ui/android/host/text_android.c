@@ -65,7 +65,7 @@ struct BloodAndroidText {
     BloodAndroidFonts *fonts;
 
     // Cached method and field IDs (not object references; never freed).
-    jmethodID paint_init, paint_set_color, paint_set_text_size, paint_set_typeface;
+    jmethodID paint_init, paint_set_color, paint_set_text_size, paint_set_spacing, paint_set_typeface;
     jmethodID paint_set_features, paint_measure_text, paint_get_fm, paint_get_text_bounds;
     jmethodID fm_init, tf_create_weight, tf_create_family, rect_init;
     jmethodID bmp_create, bmp_get_pixels, bmp_recycle, canvas_init, canvas_draw_text;
@@ -292,6 +292,7 @@ static bool text_resolve_ids(BloodAndroidText *t, JNIEnv *env) {
     }
     return jni_mid(env, t->cls_paint, "<init>", "(I)V", &t->paint_init)
         && jni_mid(env, t->cls_paint, "setColor", "(I)V", &t->paint_set_color)
+        && jni_mid(env, t->cls_paint, "setLetterSpacing", "(F)V", &t->paint_set_spacing)
         && jni_mid(env, t->cls_paint, "setTextSize", "(F)V", &t->paint_set_text_size)
         && jni_mid(env, t->cls_paint, "setTypeface",
             "(Landroid/graphics/Typeface;)Landroid/graphics/Typeface;", &t->paint_set_typeface)
@@ -442,6 +443,12 @@ jobject blood_android_typeface(JNIEnv *env, BloodAndroidFonts *fonts, uint32_t f
 static bool apply_paint(
     BloodAndroidText *t, JNIEnv *env, float size, uint32_t face,
     const uint8_t *family, uint64_t family_len) {
+    // Paint shapes the full string, including joining scripts and emoji sequences.
+    uint32_t spacing = face >> 8;
+    face &= 255u;
+    float em = (float)(spacing & 1023u) / 4096.0f;
+    (*env)->CallVoidMethod(env, t->paint, t->paint_set_spacing, (spacing & 1024u) ? -em : em);
+    if (jni_clear_exc(env)) return false;
     uint32_t slot = face < BLOOD_TEXT_FACE_SLOTS ? face : 0u;
     (*env)->CallVoidMethod(env, t->paint, t->paint_set_text_size, (jfloat)size);
     if (jni_clear_exc(env)) return false;
