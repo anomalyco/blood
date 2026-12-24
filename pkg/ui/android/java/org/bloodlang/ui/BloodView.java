@@ -51,7 +51,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private final ViewConfiguration config;
     private final ScaleGestureDetector scale;
     private final OverScroller fling;
-    private Handler worker;
+    private volatile Handler worker;
     private byte[] restored;
     private volatile float density;
     private volatile boolean visible, ready;
@@ -108,7 +108,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         super.onAttachedToWindow();
         HandlerThread thread = new HandlerThread("BloodView");
         thread.start();
-        worker = new Handler(thread.getLooper());
+        Handler owner = new Handler(thread.getLooper());
+        byte[] state = restored;
+        owner.post(() -> token = open(getContext(), state));
+        worker = owner;
         reader.attach();
         if (getRootView().findFocus() == null) requestFocus();
         applyIcons();
@@ -121,12 +124,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         density = getResources().getDisplayMetrics().density;
         float d = density;
         Surface surface = holder.getSurface();
-        byte[] state = restored;
         Handler owner = worker;
         ready = true;
         owner.post(() -> {
             cancelTouch(System.nanoTime());
-            if (token == 0) token = open(getContext(), state);
             configured = window(token, surface, w, h, d);
             if (!configured) {
                 post(() -> { if (worker == owner) ready = false; });
@@ -357,6 +358,20 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (kind == DOWN) dragging = (flags & DRAGGING) != 0;
         if ((flags & FRAME) != 0) post(() -> {
             if (worker == owner) requestFrame();
+        });
+    }
+
+    /**
+     * Queue a callback on the app thread, even without a Surface. Call from
+     * any thread. A detached View rejects new work.
+     */
+    public boolean postEvent(int code, byte[] data) {
+        Handler owner = worker;
+        if (owner == null) return false;
+        long ns = System.nanoTime();
+        byte[] copy = data == null ? null : data.clone();
+        return owner.post(() -> {
+            if (token != 0) dispatch(owner, 265, 0, code, 0, ns, copy);
         });
     }
 

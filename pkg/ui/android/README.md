@@ -47,10 +47,27 @@ setContentView(view);
 
 Each View serializes `AndroidApp.h` callbacks on its own render thread. Keep
 state there. Route inputs as usual, then call `surface.frame` only on `EV_TICK`.
-Return `surface.requests` after every event. For external work, call
-`view.requestFrame()` on Android's main thread and drain the app's queue on
-the next tick. Use `blood_android_snapshot` to save app state for activity
-recreation. Losing the Surface alone keeps the same app and images.
+Return `surface.requests` after every event. Use `blood_android_snapshot` to
+save app state for activity recreation. Losing the Surface alone keeps the
+same app and images.
+
+### Callbacks from other threads
+
+Call `view.postEvent(code, data)` from any thread while the View is attached.
+For example, a permission callback can use `view.postEvent(MIC_PERMISSION,
+new byte[] { (byte)(granted ? 1 : 0) })`. Use your own integer codes. Pass
+`null` for no data. The View copies the bytes before returning.
+
+Handle `kind == ui.android.EV_EXTERNAL` in `blood_android_event` before
+routing ordinary input. `a` is your code and `text` contains the bytes.
+The app thread processes these events in the same queue as input, including
+while the screen is off or the Surface is gone. Process work there. Invalidate
+the scene if its appearance changed and keep drawing only on `EV_TICK`.
+`view.requestFrame()` is a main-thread request for a visible tick.
+
+A false return means the event could not be queued. Keep work that must
+survive Activity destruction in the app or service and reconnect it to the
+new View. Posting an event does not keep the process alive or wake the device.
 
 For edge-to-edge content, let the window draw behind the bars and pass insets
 through to the View. On `ui.android.EV_EDGES`, decode the byte payload with
