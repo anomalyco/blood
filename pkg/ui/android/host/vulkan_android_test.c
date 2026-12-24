@@ -163,6 +163,7 @@ static jint g_bounds_left = 0;
 static jint g_bounds_right_overhang = 0;
 static int g_last_ink_x = -1;
 static int g_live_objects = 0;
+static int g_width_calls = 0;
 
 static FakeObject *fake_new(FakeKind kind) {
     FakeObject *o = (FakeObject *)calloc(1u, sizeof(*o));
@@ -461,6 +462,7 @@ static jfloat fake_CallFloatMethod(JNIEnv *env, jobject obj, jmethodID mid, ...)
     jfloat result = 0.0f;
     if ((FakeMethod)(uintptr_t)mid == FM_PAINT_MEASURE_TEXT) {
         FakeObject *string = va_arg(ap, FakeObject *);
+        g_width_calls++;
         result = fake_measure(obj, string);
     } else if ((FakeMethod)(uintptr_t)mid == FM_PAINT_GET_FONT_METRICS) {
         FakeObject *metrics = va_arg(ap, FakeObject *);
@@ -583,7 +585,23 @@ static int run_android_text_tests(void) {
         text, sample, sizeof(sample) - 1u, 19.5f, 0u, NULL, 0u, 2.625f, &old_bmp));
     CHECK(old_bmp.advance_dp * 2.625f > old_measure * 2.625f + 1.0f);
     blood_android_text_free_bitmap(&old_bmp);
-    g_fake_paint->as.paint.flags |= BLOOD_PAINT_LINEAR_TEXT_FLAG;
+    /* Discard measurements made with deliberately different Paint flags. */
+    blood_android_text_destroy(text);
+    text = blood_android_text_create(&g_fake_vm);
+    CHECK(text != NULL);
+    CHECK((g_fake_paint->as.paint.flags & BLOOD_PAINT_LINEAR_TEXT_FLAG) != 0);
+
+    // A second frame reuses the quantized width. Changing the face, size,
+    // or even one byte must go back to Paint.
+    int calls = g_width_calls;
+    const uint8_t word[] = "one";
+    CHECK(blood_android_text_measure(text, word, 3, 14, 0, NULL, 0) > 0);
+    CHECK(blood_android_text_measure(text, word, 3, 14.01f, 0, NULL, 0) > 0);
+    CHECK(g_width_calls == calls + 1);
+    CHECK(blood_android_text_measure(text, word, 3, 14, 1, NULL, 0) > 0);
+    CHECK(blood_android_text_measure(text, word, 3, 15, 1, NULL, 0) > 0);
+    CHECK(blood_android_text_measure(text, (const uint8_t *)"ony", 3, 15, 1, NULL, 0) > 0);
+    CHECK(g_width_calls == calls + 4);
 
     const float scales[] = { 1.0f, 2.0f, 2.625f, 2.75f, 3.0f };
     for (size_t i = 0; i < sizeof(scales) / sizeof(scales[0]); ++i) {

@@ -39,10 +39,23 @@
 
 static const jint k_face_weights[BLOOD_TEXT_FACE_SLOTS] = { 400, 500, 600, 700, 400, 300, 400 };
 
+// Widths that Android measured before. Every presented frame measures each visible line again, and
+// each of those is a call into Java. A full slot is replaced.
+#define BLOOD_TEXT_WIDTHS 1024u
+#define BLOOD_TEXT_WIDTH_BYTES 120u
+
+typedef struct {
+    float pt, width;
+    uint32_t face;
+    uint8_t len; // 0 when the slot is empty
+    uint8_t text[BLOOD_TEXT_WIDTH_BYTES];
+} TextWidth;
+
 struct BloodAndroidText {
     pthread_mutex_t mu;
     bool mu_init;
     JavaVM *vm;
+    TextWidth widths[BLOOD_TEXT_WIDTHS]; // guarded by mu
 
     // Cached global references (released in `text_release_refs`).
     jclass cls_paint, cls_fm, cls_typeface, cls_rect, cls_bitmap, cls_config, cls_canvas;
@@ -519,6 +532,19 @@ void blood_android_text_destroy(BloodAndroidText *t) {
     free(t);
 }
 
+// The slot this text belongs in, or NULL for text that is not remembered.
+static TextWidth *width_slot(BloodAndroidText *t, const uint8_t *text, uint64_t len, float pt, uint32_t face,
+                             uint64_t family_len) {
+    if (len == 0u || len > BLOOD_TEXT_WIDTH_BYTES || family_len != 0u) return NULL;
+    uint32_t hash = 2166136261u ^ face ^ (uint32_t)(pt * 1000.0f);
+    for (uint64_t i = 0; i < len; ++i) hash = (hash ^ text[i]) * 16777619u;
+    return &t->widths[(hash ^ (hash >> 16)) % BLOOD_TEXT_WIDTHS];
+}
+
+static bool width_known(const TextWidth *w, const uint8_t *text, uint64_t len, float pt, uint32_t face) {
+    return w->len == len && w->pt == pt && w->face == face && memcmp(w->text, text, (size_t)len) == 0;
+}
+
 float blood_android_text_measure(
     BloodAndroidText *t, const uint8_t *text, uint64_t text_len, float size_pt,
     uint32_t face, const uint8_t *family, uint64_t family_len) {
@@ -530,6 +556,13 @@ float blood_android_text_measure(
     bool attached = false;
     if (!text_enter(t, &env, &attached)) return 0.0f;
 
+    TextWidth *slot = width_slot(t, text, text_len, pt, face, family_len);
+    if (slot != NULL && width_known(slot, text, text_len, pt, face)) {
+        float known = slot->width;
+        text_leave(t, attached);
+        return known;
+    }
+
     float width = 0.0f;
     if (apply_paint(t, env, pt, face, family, family_len)) {
         jstring jstr = jni_new_string_utf8(env, text, (size_t)text_len, NULL);
@@ -538,6 +571,13 @@ float blood_android_text_measure(
             jni_unref_local(env, jstr);
             if (!jni_clear_exc(env) && isfinite(w) && w > 0.0f) width = w;
         }
+    }
+    if (slot != NULL && width > 0.0f) {
+        slot->pt = pt;
+        slot->width = width;
+        slot->face = face;
+        slot->len = (uint8_t)text_len;
+        memcpy(slot->text, text, (size_t)text_len);
     }
     text_leave(t, attached);
     return width;
