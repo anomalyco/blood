@@ -76,11 +76,13 @@ Generate 1x and 2x specimen PNGs, side-by-side comparisons, tab captures, and th
 This writes `specimen_smoothed_1x.png`, `specimen_crisp_1x.png`, `specimen_compare_1x.png`,
 `specimen_smoothed_2x.png`, `specimen_crisp_2x.png`, `specimen_compare_2x.png`, `tab_book_2x.png`,
 `tab_book_redletter_2x.png`, `tab_feed_2x.png`, and `specimen_manifest.tsv`. Each manifest row uses
-`panel`, `font_key`, `size_pt`, `x_pt`, `y_pt`, `bg_hex`, `fg_hex`, and `text`, where `x_pt` is the
-line's left origin and `y_pt` is its exact baseline in Y-down logical points (at 1x, including the
-subpixel staircase offset). Passing both `--bench` and `--specimen <dir>` is supported: the
-benchmark runs first against cold shapers, then the specimen files are written, without opening a
-window.
+`panel`, `font_key`, `size_pt`, `x_pt`, `y_pt`, `bg_hex`, `fg_hex`, and `text`, with `x_pt` and
+`y_pt` formatted to at most 8 trimmed decimal digits so every `1/256` pt unit is exact. Here `x_pt`
+is the line's left origin and `y_pt` is its unsnapped logical baseline in Y-down points (the
+renderer snaps to `round(y_pt * scale)` in pixels). The manifest is recorded at `1x`, so the
+subpixel staircase shifts (`0`, `0.25`, `0.5`, `0.75`) are physical pixels; divide the fractional
+shift by `scale` when rendering at `2x`. Passing both `--bench` and `--specimen <dir>` runs the
+benchmark first against cold shapers, then writes the specimen files without opening a window.
 
 Open the interactive three-tab window (macOS Metal or Linux wgpu/Vulkan; exits `2` when no display
 or GPU surface can be opened):
@@ -105,10 +107,11 @@ blood test pkg/typeset/examples/demo_tests.blood
 All `--bench` timings use monotonic nanoseconds from `std.sys.Clock.now()`. The `cold_open` clock
 measures in-memory UTF-8 bytes (after skipping an optional leading UTF-8 BOM) through
 `Galley.from_text_lines` and shaping plus breaking the first visible viewport (`680 pt` content
-width, `660 pt` height) and `330 pt` overscan. It reports both line `0` and the first `1:1 ` verse
-line, splitting round `0` (before `Shaper.Pure` builds its `AsciiTable`) from subsequent warm-shaper
-rounds. Disk I/O (`disk_read_ms`), font loading (`font_load_ms`), and software compositing (1x and
-2x first-frame and warm-scroll) are measured and reported separately.
+width, `660 pt` height, `24 pt` top and bottom padding) and `330 pt` overscan. It reports both line
+`0` and the first `1:1` verse line, splitting round `0` (before `Shaper.Pure` builds its
+`AsciiTable`) from subsequent warm-shaper rounds. Disk I/O (`disk_read_ms`), font loading
+(`font_load_ms`), and software compositing (1x and 2x first-frame and warm-scroll) are measured and
+reported separately.
 
 The compositor blends glyph coverage in Q0.14 integer linear light via `pkg/color` lookup tables.
 Cross-platform SSIM between Linux and macOS PNGs checks determinism only; visual quality should be
