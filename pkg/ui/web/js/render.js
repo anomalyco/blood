@@ -1198,7 +1198,7 @@ function paintRun(ink, r, scale) {
     ink.font = (FACES[face] ?? FACES[0]).replace('{s}', String(size))
     ink.textAlign = ['left', 'center', 'right'][align] ?? 'left'
     ink.fillStyle = fill
-    ink.fillText(text, x + (align & 3) * w / 2, Math.round((y + h / 2) * scale) / scale)
+    ink.fillText(text, x + (align & 3) * w / 2, Math.round((y + h / 2) * scale) / scale, w)
   } finally {
     ink.restore()
   }

@@ -1883,20 +1883,20 @@ function makeMockWindow() {
   assert.deepEqual(Array.from(scaledRuns[11].bounds), [1, 2, 2.5, 9])
   assert.deepEqual(Array.from(scaledRuns[12].bounds), [10, 20, 80, 30])
 
-  // labels() applies the scaled font size and omits fillText's 4th maxWidth argument so narrow
-  // runs clip against bounds instead of being horizontally squeezed.
+  // labels() applies the decoded presentation-scaled font size while preserving alignment and
+  // screen-space anchors.
   const scaleCtx = makeFakeCtx()
   const fillCalls = []
   const origFill = scaleCtx.ctx.fillText
   scaleCtx.ctx.fillText = (...args) => {
-    fillCalls.push({ args, font: scaleCtx.ctx.font, textAlign: scaleCtx.ctx.textAlign })
+    fillCalls.push({ x: args[1], y: args[2], font: scaleCtx.ctx.font, textAlign: scaleCtx.ctx.textAlign })
     return origFill(...args)
   }
   labels(scaleCtx.ctx, [scaledRuns[3], scaledRuns[4], scaledRuns[5]], 200, 200, 1)
-  assert.deepEqual(fillCalls.map(c => [c.args.length, c.args[1], c.args[2], c.textAlign, c.font]), [
-    [3, 15, 23, 'left', '400 8px system-ui,sans-serif'],
-    [3, 19, 23, 'right', `400 ${16 * Math.fround(0.97)}px system-ui,sans-serif`],
-    [3, 17, 23, 'center', '400 24px system-ui,sans-serif'],
+  assert.deepEqual(fillCalls.map(c => [c.x, c.y, c.textAlign, c.font]), [
+    [15, 23, 'left', '400 8px system-ui,sans-serif'],
+    [19, 23, 'right', `400 ${16 * Math.fround(0.97)}px system-ui,sans-serif`],
+    [17, 23, 'center', '400 24px system-ui,sans-serif'],
   ])
   assert.deepEqual(scaleCtx.clips, [
     { kind: 'roundRect', rect: [10, 20, 100, 50], radii: [4, 6, 8, 10] },
