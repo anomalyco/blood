@@ -150,9 +150,6 @@ static inline TextRun ui_natural_run_xy(const TextRun *tr, float scale_x, float 
     return run;
 }
 
-static inline TextRun ui_natural_run(const TextRun *tr, float scale) {
-    return ui_natural_run_xy(tr, scale, scale);
-}
 
 static inline uint32_t ui_icon_band(const IconRun *ic) {
     if (!ic) return 0u;
