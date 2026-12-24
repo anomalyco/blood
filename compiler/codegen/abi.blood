@@ -57,9 +57,11 @@ pub enum EnumAbiKind {
     Fieldless { tag_scalar: BirScalar }
     /// A niche enum exactly as big as its niche scalar: one SSA register of that scalar.
     Scalar { scalar: BirScalar, payload: ScalarPayload }
-    /// A niche enum as big as its payload (`Option<str>`, `Option<Vec<T>>`): it lives in a memory
-    /// cell typed as the payload, the dataful variant is the payload's bytes unchanged, and a unit
-    /// variant is zero with its sentinel in the niche word ([[compiler.niche_in_payload]]).
+    /// A non-cell niche enum kept in a memory cell typed as its payload: either a multi-word
+    /// payload niche (`Option<str>`, `Option<Vec<T>>`) or an equal-width 8-byte owning payload
+    /// niche on 64-bit (`Option<Box<T>>`). The dataful variant is the payload's bytes unchanged,
+    /// and a unit variant is zero with its sentinel in the niche word
+    /// ([[compiler.niche_uses_payload_cell]]).
     NicheWords { size: u64, align: u64 }
     /// A 2-variant recursive enum encoded as a nullable cell pointer: `null` for the lone unit
     /// variant, non-null heap cell pointer for the `is_cell` variant (lives in `%areg_<r>` because
@@ -303,7 +305,7 @@ pub fn enum_abi_kind(m: BirModule, mut memo: AbiMemo, def: u32) -> Option<EnumAb
     let kind: EnumAbiKind = match layout.encoding {
         EnumEncoding.Niche { niche } => if is_cell_niche(m, memo, def, layout) {
             EnumAbiKind.CellPtr
-        } else if niche_in_payload(layout) { EnumAbiKind.NicheWords { size, align } } else {
+        } else if niche_uses_payload_cell(m, mut memo, def, layout) { EnumAbiKind.NicheWords { size, align } } else {
             EnumAbiKind.Scalar { scalar: niche.scalar, payload: niche_scalar_payload(m, memo, def, niche.dataful_variant) }
         }
         EnumEncoding.Fieldless => EnumAbiKind.Fieldless { tag_scalar: layout.tag }
@@ -322,6 +324,19 @@ pub fn enum_abi_kind(m: BirModule, mut memo: AbiMemo, def: u32) -> Option<EnumAb
         EnumEncoding.Uninhabited => EnumAbiKind.LargeAggregate { size, align }
     }
     Option<EnumAbiKind>.Some(kind)
+}
+
+/// Whether a non-cell `EnumEncoding.Niche` enum lives in its payload's aggregate cell
+/// (`EnumAbiKind.NicheWords`): either a multi-word payload niche (`niche_in_payload`, such as
+/// `Option<str>` / `Option<Vec<T>>`), or an equal-width 8-byte owning payload niche on 64-bit
+/// targets (`Option<Box<T>>`, which needs an `%areg_<r>` cell and drop/retain glue rather than
+/// scalar SSA lowering).
+pub fn niche_uses_payload_cell(m: BirModule, mut memo: AbiMemo, def: u32, layout: EnumLayout) -> bool {
+    if !(layout.encoding is EnumEncoding.Niche) || is_cell_niche(m, memo, def, layout) { return false }
+    if niche_in_payload(layout) { return true }
+    if memo.ptr != PtrWidth.B64 || layout.total.size != 8u64 || layout.total.align != 8u64 || layout.tag_size != 8u64 { return false }
+    let Option.Some(pay) = niche_payload_ty(m, memo, def, layout) else { return false }
+    owns_buf_or_unknown(m, pay, mut memo)
 }
 
 /// The type of a niche enum's one payload field: what a payload-wide niche enum is stored as.
@@ -364,6 +379,20 @@ pub fn checks_requires(f: BirFunction) -> bool {
     } else { false }
 }
 
+/// Whether `f` ends any block in a contract violation trap ([[BirTrapKind.RequiresViolation]] or
+/// [[BirTrapKind.EnsuresViolation]]). BIR-level splicing into a single-owner caller unit must keep
+/// a real call for both so `requires_violation` and `ensures_violation` preserve their contract
+/// blame and clause location.
+pub fn checks_contract(f: BirFunction) -> bool {
+    for i in 0..f.blocks.len() {
+        if f.blocks[i].term is BirTerminator.Trap { kind, .. }
+            && (kind is BirTrapKind.RequiresViolation || kind is BirTrapKind.EnsuresViolation)
+        {
+            break true
+        }
+    } else { false }
+}
+
 pub fn return_abi(m: BirModule, mut memo: AbiMemo, return_type: u32) -> RetAbi {
     let BirTypeNode.Enum { def } = m.types[return_type.to_u64()] else {
         return match direct_value(m, memo.ptr, return_type) {
@@ -381,6 +410,18 @@ pub fn return_abi(m: BirModule, mut memo: AbiMemo, return_type: u32) -> RetAbi {
         Option.Some { value: EnumAbiKind.WordPair { .. } } => RetAbi.Coerced
         Option.Some(EnumAbiKind.LargeAggregate { size, align }) => RetAbi.Sret { ty: return_type, size, align }
         Option.None => aggregate_return(m, mut memo, return_type)
+    }
+}
+
+/// Whether two [[RetAbi]] values agree across linked units: `Sret` carries each unit's own `ty`
+/// id, so structurally equal aggregates over non-deduping nodes (`View`, `Mut`, `Fn`, `Closure`)
+/// compare via [[same_bir_ty]] alongside `(size, align)` while register variants compare by value.
+pub fn ret_abi_matches(m: BirModule, a: RetAbi, b: RetAbi) -> bool {
+    match a {
+        .Sret { ty: at, size: asz, align: aal } =>
+            b is .Sret { ty: bt, size: bsz, align: bal } && asz == bsz && aal == bal && same_bir_ty(m, at, bt)
+        .Coerced => b is .Coerced
+        .Scalar { value: av } => b is .Scalar { value: bv } && av == bv
     }
 }
 
@@ -426,6 +467,9 @@ priv fn scalar_newtype(m: BirModule, memo: AbiMemo, ty: u32, depth: u32) -> Opti
     let s = m.structs[at.to_u64()]
     if !(s.repr is BirRepr.Default || s.repr is BirRepr.Transparent) || s.align != 0 || s.fields.len() != 1 || s.fields[0].align != 0 {
         return Option<BirScalar>.None
+    }
+    if is_std_box_struct(s.fields, s.field_ranges, m.types) {
+        return Option<BirScalar>.Some(if memo.ptr is PtrWidth.B32 { BirScalar.U32 } else { BirScalar.U64 })
     }
     let fty = s.fields[0].ty
     if fty.to_u64() >= m.types.len() { return Option<BirScalar>.None }
@@ -478,11 +522,18 @@ priv fn mark_words_in(m: BirModule, mut memo: AbiMemo, ty: u32, at: u64, mut wor
             }
         }
         BirTypeNode.Struct { def } => if struct_plan(m, mut memo, def) is Option.Some(plan) && memo_struct_row(memo, def) is Option.Some(row) {
-            let nf = m.structs[row.to_u64()].fields.len()
-            let n = if nf < plan.offsets.len() { nf } else { plan.offsets.len() }
-            for i in 0..n {
-                if checked_add(at, plan.offsets[i]) is Option.Some(next) {
-                    mark_words_in(m, mut memo, m.structs[row.to_u64()].fields[i].ty, next, mut words, mut seen_int)
+            let s = m.structs[row.to_u64()]
+            if is_std_box_struct(s.fields, s.field_ranges, m.types) {
+                let w = at / 8
+                seen_int[w] = true
+                words[w] = WordClass.Int
+            } else {
+                let nf = s.fields.len()
+                let n = if nf < plan.offsets.len() { nf } else { plan.offsets.len() }
+                for i in 0..n {
+                    if checked_add(at, plan.offsets[i]) is Option.Some(next) {
+                        mark_words_in(m, mut memo, s.fields[i].ty, next, mut words, mut seen_int)
+                    }
                 }
             }
         }
@@ -1774,26 +1825,79 @@ pub struct Leaves {
     hfa: bool = true
 }
 
+/// Per-walk memoization and active-cycle sets for [[leaves_of]] / [[leaves_record]] /
+/// [[leaves_field]], preventing exponential re-traversal of zero-sized, tuple, and union DAGs.
+priv struct LeavesState {
+    recs: Map<u32, Leaves> = Map.new<u32, Leaves>()
+    tys: Map<u32, Leaves> = Map.new<u32, Leaves>()
+    active_recs: Set<u32> = Set.new<u32>()
+    active_tys: Set<u32> = Set.new<u32>()
+    cycle_hit: bool = false
+}
+
+priv fn leaves_merge(mut s: Leaves, base: u64, sub: Leaves) {
+    if s.count >= 5 { return }
+    if sub.count == 0 {
+        if !sub.hfa { s.hfa = false }
+        return
+    }
+    if s.count == 0 {
+        if sub.size > 0 {
+            s.at = base + sub.at
+            s.size = sub.size
+            s.lane = sub.lane
+            s.width = sub.width
+        }
+        s.hfa = s.hfa && sub.hfa
+    } else if !sub.hfa || !leaves_same_base(sub.size, sub.width, sub.lane, s.size, s.width, s.lane) {
+        s.hfa = false
+    }
+    let next = s.count + sub.count
+    s.count = if next > 5 { 5 } else { next }
+}
+
 pub fn leaves_of(m: BirModule, mut memo: AbiMemo, def: u32) -> Leaves {
-    let s: Leaves = Leaves {}
-    leaves_record(m, mut memo, def, 0, mut s)
-    s
+    let st = LeavesState {}
+    leaves_record_memo(m, mut memo, def, mut st)
 }
 
 /// A record's leaves at `base`, each nested record and array field placed at the offset the layout
 /// gave it rather than at its parent's base.
 pub fn leaves_record(m: BirModule, mut memo: AbiMemo, def: u32, base: u64, mut s: Leaves) {
+    if s.count >= 5 { return }
+    let st = LeavesState {}
+    leaves_merge(mut s, base, leaves_record_memo(m, mut memo, def, mut st))
+}
+
+priv fn leaves_record_memo(m: BirModule, mut memo: AbiMemo, def: u32, mut st: LeavesState) -> Leaves {
+    if st.recs.get_cloned(def) is Option.Some(cached) { return cached }
+    if st.active_recs.contains(def) { st.cycle_hit = true; return Leaves { hfa: false } }
+    let prev_cycle = st.cycle_hit
+    st.cycle_hit = false
+    let _ = st.active_recs.insert(def)
+    let sub: Leaves = Leaves {}
     match memo_struct_row(memo, def) {
-        Option.None => s.hfa = false
+        Option.None => sub.hfa = false
         Option.Some(index) => match struct_plan(m, mut memo, def) {
-            Option.None => s.hfa = false
+            Option.None => sub.hfa = false
             Option.Some(plan) => {
                 let fields = m.structs[index.to_u64()].fields
-                if m.structs[index.to_u64()].repr is BirRepr.Union { leaves_union(m, mut memo, fields, base, mut s); return }
-                for i in 0..fields.len() { leaves_field(m, mut memo, fields[i].ty, base + plan.offsets[i], mut s) }
+                if m.structs[index.to_u64()].repr is BirRepr.Union {
+                    leaves_union_in(m, mut memo, fields, mut sub, mut st)
+                } else {
+                    for i in 0..fields.len() {
+                        if sub.count >= 5 { break }
+                        leaves_field_in(m, mut memo, fields[i].ty, plan.offsets[i], mut sub, mut st)
+                    }
+                }
             }
         }
     }
+    let _ = st.active_recs.remove(def)
+    let saw_cycle = st.cycle_hit
+    st.cycle_hit = prev_cycle || saw_cycle
+    if !saw_cycle { st.recs.insert(def, sub) }
+    sub
 }
 
 /// A C union's leaves, as clang's `isHomogeneousAggregate` counts a union: when every member is
@@ -1801,12 +1905,12 @@ pub fn leaves_record(m: BirModule, mut memo: AbiMemo, def: u32, base: u64, mut s
 /// repeats it (`union { float a; float b[2]; }` is an HFA of two floats). Members of mixed bases
 /// leave it no single leaf (`union { double d; int64_t i; }` crosses in an integer register, never
 /// as `double`), so it counts as many leaves as rule out both an HFA and a lone leaf.
-priv fn leaves_union(m: BirModule, mut memo: AbiMemo, fields: Vec<BirField>, base: u64, mut s: Leaves) {
+priv fn leaves_union_in(m: BirModule, mut memo: AbiMemo, fields: Vec<BirField>, mut s: Leaves, mut st: LeavesState) {
     let u: Leaves = Leaves {}
     let mixed = false
     for f in fields {
         let one: Leaves = Leaves {}
-        leaves_field(m, mut memo, f.ty, base, mut one)
+        leaves_field_in(m, mut memo, f.ty, 0, mut one, mut st)
         if !one.hfa { mixed = true }
         if one.count == 0 { continue }
         match type_layout(m, mut memo, f.ty) {
@@ -1816,13 +1920,14 @@ priv fn leaves_union(m: BirModule, mut memo: AbiMemo, fields: Vec<BirField>, bas
         if u.count == 0 { u = one }
         else if !leaves_same_base(one.size, one.width, one.lane, u.size, u.width, u.lane) { mixed = true }
         else if one.count > u.count { u.count = one.count }
+        if mixed { break }
     }
     if u.count == 0 {
         if mixed { s.hfa = false }
         return
     }
     if mixed {
-        if s.count == 0 { s.at = base; s.size = u.size; s.lane = u.lane; s.width = u.width }
+        if s.count == 0 { s.at = 0; s.size = u.size; s.lane = u.lane; s.width = u.width }
         s.hfa = false
         s.count = 5
         return
@@ -1831,8 +1936,56 @@ priv fn leaves_union(m: BirModule, mut memo: AbiMemo, fields: Vec<BirField>, bas
     if !u.hfa { s.hfa = false }
 }
 
+priv fn leaves_ty_memo(m: BirModule, mut memo: AbiMemo, ty: u32, mut st: LeavesState) -> Leaves {
+    if st.tys.get_cloned(ty) is Option.Some(cached) { return cached }
+    if st.active_tys.contains(ty) { st.cycle_hit = true; return Leaves { hfa: false } }
+    let prev_cycle = st.cycle_hit
+    st.cycle_hit = false
+    let _ = st.active_tys.insert(ty)
+    let sub: Leaves = Leaves {}
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Array { elem, len } => match type_layout(m, mut memo, elem) {
+            Option.None => sub.hfa = false
+            // An array of zero-sized elements contributes no leaves, regardless of its length.
+            // Stop once an element leaves `sub.count` unchanged, retaining any `sub.hfa` veto,
+            // because every subsequent element would repeat the same zero-leaf walk.
+            Option.Some(e) => if e.size != 0 && len > 0u32 {
+                let first: Leaves = Leaves {}
+                leaves_field_in(m, mut memo, elem, 0, mut first, mut st)
+                leaves_merge(mut sub, 0, first)
+                if sub.count > 0 {
+                    for _ in 1u64..len.to_u64() {
+                        if sub.count >= 5 { break }
+                        leaves_merge(mut sub, 0, first)
+                    }
+                }
+            }
+        }
+        BirTypeNode.Tuple { items } => match tuple_plan(m, mut memo, ty) {
+            Option.None => sub.hfa = false
+            Option.Some(plan) => for i in 0..items.len() {
+                if sub.count >= 5 { break }
+                leaves_field_in(m, mut memo, items[i], plan.offsets[i], mut sub, mut st)
+            }
+        }
+        _ => ()
+    }
+    let _ = st.active_tys.remove(ty)
+    let saw_cycle = st.cycle_hit
+    st.cycle_hit = prev_cycle || saw_cycle
+    if !saw_cycle { st.tys.insert(ty, sub) }
+    sub
+}
+
 pub fn leaves_field(m: BirModule, mut memo: AbiMemo, ty: u32, base: u64, mut s: Leaves) {
+    if s.count >= 5 { return }
+    let st = LeavesState {}
+    leaves_field_in(m, mut memo, ty, base, mut s, mut st)
+}
+
+priv fn leaves_field_in(m: BirModule, mut memo: AbiMemo, ty: u32, base: u64, mut s: Leaves, mut st: LeavesState) {
     if s.count < 5 {
+        if ty.to_u64() >= m.types.len() { s.hfa = false; return }
         match m.types[ty.to_u64()] {
             BirTypeNode.Unit => ()
             BirTypeNode.Scalar { scalar } => leaves_leaf(mut s, base, scalar, 0, scalar_layout(scalar).size)
@@ -1841,25 +1994,8 @@ pub fn leaves_field(m: BirModule, mut memo: AbiMemo, ty: u32, base: u64, mut s: 
                 let bytes: u64 = scalar_layout(lane).size * width.to_u64()
                 if bytes == 8 || bytes == 16 { leaves_leaf(mut s, base, lane, width, bytes) } else { s.hfa = false }
             }
-            BirTypeNode.Array { elem, len } => match type_layout(m, mut memo, elem) {
-                Option.None => s.hfa = false
-                // An array of zero-sized elements contributes no leaves, regardless of its length.
-                // Stop once an element leaves `s.count` unchanged, retaining any `s.hfa` veto,
-                // because every subsequent element would repeat the same zero-leaf walk.
-                Option.Some(e) => if e.size != 0 {
-                    for i in 0..len.to_u64() {
-                        if s.count >= 5 { break }
-                        let before = s.count
-                        leaves_field(m, mut memo, elem, base + i * e.size, mut s)
-                        if s.count == before { break }
-                    }
-                }
-            }
-            BirTypeNode.Tuple { items } => match tuple_plan(m, mut memo, ty) {
-                Option.None => s.hfa = false
-                Option.Some(plan) => for i in 0..items.len() { leaves_field(m, mut memo, items[i], base + plan.offsets[i], mut s) }
-            }
-            BirTypeNode.Struct { def } => leaves_record(m, mut memo, def, base, mut s)
+            BirTypeNode.Array { .. } | BirTypeNode.Tuple { .. } => leaves_merge(mut s, base, leaves_ty_memo(m, mut memo, ty, mut st))
+            BirTypeNode.Struct { def } => leaves_merge(mut s, base, leaves_record_memo(m, mut memo, def, mut st))
             BirTypeNode.Enum { def } => match enum_layout(m, mut memo, def) {
                 Option.Some(el) => match el.encoding {
                     EnumEncoding.Fieldless => leaves_leaf(mut s, base, el.tag, 0, scalar_layout(el.tag).size)

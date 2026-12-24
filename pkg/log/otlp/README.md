@@ -1,4 +1,4 @@
-# `log.otlp`
+# log.otlp
 
 Async-batched OTLP/HTTP Protobuf exporter layer for `std.Log`. It encodes log events and
 complete spans (not streaming start/end marks) into OTLP v1 requests and never opens sockets
@@ -6,8 +6,9 @@ itself: callers provide `http.Client`, `std.sys.Clock`, and `std.tasks.Tasks`.
 
 ## Capabilities
 
-`package.blood` declares `caps: [.Net]`: `.Net` is required only to depend on `http`,
-keeping `pkg/log` `caps: []`.
+`package.blood` declares `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]`.
+The package itself only uses `.Clock`, `.Env` and `.Scheduler` (for `std.tasks.Tasks`); the others are
+for `http` and `log`, which it depends on.
 
 ## Config
 
