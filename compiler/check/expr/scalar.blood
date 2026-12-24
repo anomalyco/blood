@@ -1582,6 +1582,7 @@ priv enum TwoNsPred {
 @derive(Copy)
 priv enum PredResult { False, True, HardFail }
 
+/// Iterative DFS frame for `expr_pred_eval_core` across expression and loop-body namespaces.
 @derive(Copy)
 priv enum PredWalkStep {
     Enter { id: u64 }
@@ -1596,6 +1597,7 @@ priv struct EpochNodeKey { priv id: u64, priv epoch: u64 }
 @derive(Copy)
 priv struct LetOpenDone { priv open: bool, priv body_epoch: u64 }
 
+/// Which namespace (`.Result` or `.LoopBody`) scheduled a `let` or arm continuation.
 @derive(Copy)
 priv enum OpenLitOrigin { Result, LoopBody }
 
@@ -1636,7 +1638,7 @@ priv struct OpenLitWalk {
     priv active_trail: Vec<(OpenLitOrigin, u64)> = []
     priv inner_binds: Vec<(str, bool)> = []
     priv open_bind_count: u64 = 0
-    priv has_outer_open_lit: bool = false
+    priv outer_open_lit: BoolMemo = .Unknown
     priv bind_pool: Vec<str> = []
     priv shadow_frames: Vec<(u64, u64)> = []
     priv lbm: LoopBodyMemo
@@ -2079,13 +2081,28 @@ priv fn scalar_node_edge_cost(node: std.meta.ExprNode) -> u64 {
     }
 }
 
+/// Per-node visit state for `scalar_flatten_cond_leaves`, pairing completion with `bind_epoch`.
 @derive(Copy)
-priv enum CondBindSense { True, False }
+priv enum CondFlattenVisit { Unseen, Visiting, Done { epoch: u64 } }
 
-priv fn scalar_walk_has_open_bind(w: OpenLitWalk) -> bool {
-    w.has_outer_open_lit || w.open_bind_count > 0
+/// Whether any open-literal local is currently visible (in `w.inner_binds` or outer `scope`),
+/// lazily scanning `scope` at most once on first query.
+priv fn scalar_walk_has_open_bind(mut s: State, scope: [Binding], mut w: OpenLitWalk) -> bool {
+    if w.open_bind_count > 0 { return true }
+    match w.outer_open_lit {
+        .True => true
+        .False => false
+        .Unknown => {
+            let found: bool = for b in scope {
+                if scalar_local_id_is_open_lit(mut s, b.local) { break true }
+            } else { false }
+            w.outer_open_lit = if found { .True } else { .False }
+            found
+        }
+    }
 }
 
+/// Charge `scalar_node_edge_cost(node)` against `w.steps_left`, returning `false` on exhaustion.
 priv fn scalar_charge_edges(mut w: OpenLitWalk, node: std.meta.ExprNode) -> bool {
     let edge_cost = scalar_node_edge_cost(node)
     if edge_cost > w.steps_left { return false }
@@ -2138,73 +2155,133 @@ priv fn scalar_collect_pat_binds(env: Env, pat: std.meta.Pat, mut w: OpenLitWalk
     true
 }
 
+/// Extract the pattern bound by condition leaf `leaf` on its truthy (`e is P`) or falsy
+/// (`!(e is P)`, via `ref_negated_is`) edge, matching `condition` / `condition_false`.
+priv fn scalar_cond_leaf_pat(d: blood.Def, leaf: std.meta.Expr, sense: CondSense) -> Option<std.meta.Pat> {
+    if leaf.id >= d.exprs.len() { return .None }
+    match sense {
+        .True => match d.exprs[leaf.id] {
+            .Is { pattern, .. } => .Some(pattern)
+            _ => .None
+        }
+        .False => match ref_negated_is(d, leaf) {
+            .Some((_, _, pattern)) => .Some(pattern)
+            .None => .None
+        }
+    }
+}
+
+/// Mode for `scalar_flatten_cond_leaves`: `.BindsOnly` collapses shared DAG nodes across the
+/// whole condition; `.TrackBindEpochs` re-emits a shared leaf if an intervening binding leaf
+/// advanced `bind_epoch`.
+@derive(Copy)
+priv enum CondFlattenMode { BindsOnly, TrackBindEpochs }
+
+/// Whether pattern `pat` exports at least one variable binding, memoized per pattern ID in `memo`
+/// and charged against `w.steps_left`. Returns `.None` on budget exhaustion.
+priv fn scalar_pat_exports_bind(
+    env: Env,
+    pat: std.meta.Pat,
+    mut memo: SparseIdTable<BoolMemo>,
+    mut w: OpenLitWalk,
+) -> Option<bool> {
+    let np = env.d.pats.len()
+    if pat.id >= np { return .Some(false) }
+    match sparse_id_get(memo, pat.id) ?? .Unknown {
+        .True => return .Some(true)
+        .False => return .Some(false)
+        .Unknown => ()
+    }
+    let before = w.bind_pool.len()
+    if !scalar_collect_pat_binds(env, pat, mut w) { return .None }
+    let has_bind = w.bind_pool.len() > before
+    w.bind_pool.truncate(before)
+    sparse_id_set(mut memo, pat.id, if has_bind { .True } else { .False })
+    .Some(has_bind)
+}
+
 /// Flatten a `&&` (`.True`) or `||` (`.False`) condition tree rooted at `root` into left-to-right
-/// leaf operands in one O(L) pass. Distinguishes `.Visiting` (true cycle -> `false`) from `.Done`
-/// (shared DAG node -> skip) and charges every step against `w.steps_left`.
+/// leaf operands in one pass. Preserves out-of-bounds IDs in `leaves` so callers reject them,
+/// distinguishes `.Visiting` (true cycle -> `false`) from `.Done` (recording entry epoch so a
+/// shared subtree containing a binding leaf is re-emitted under the new epoch), advances
+/// `bind_epoch` only the first time a binding-exporting leaf is emitted, and charges every step
+/// against `w.steps_left`.
 priv fn scalar_flatten_cond_leaves(
     env: Env,
     root: std.meta.Expr,
-    sense: CondBindSense,
+    sense: CondSense,
+    mode: CondFlattenMode,
     mut w: OpenLitWalk,
     mut leaves: Vec<std.meta.Expr>,
 ) -> bool {
     let ne = env.d.exprs.len()
-    if root.id >= ne { return true }
-    let seen: SparseIdTable<OpenLitVisit> = SparseIdTable { limit: ne }
-    let cstack: Vec<(bool, u64)> = [(false, root.id)]
+    if root.id >= ne {
+        leaves.push(root)
+        return true
+    }
+    let seen: SparseIdTable<CondFlattenVisit> = SparseIdTable { limit: ne }
+    let pat_binds: SparseIdTable<BoolMemo> = SparseIdTable { limit: env.d.pats.len() }
+    let cstack: Vec<(bool, u64, u64)> = [(false, root.id, 0)]
+    let bind_epoch: u64 = 0
     while cstack.len() > 0 {
         if w.steps_left == 0 { return false }
         w.steps_left -= 1
-        let (leaving, id) = cstack.pop() ?? break
+        let (leaving, id, entry_epoch) = cstack.pop() ?? break
         if leaving {
-            sparse_id_set(mut seen, id, .Done)
+            sparse_id_set(mut seen, id, .Done { epoch: entry_epoch })
             continue
         }
-        if id >= ne { continue }
-        match sparse_id_get(seen, id) ?? .Unseen {
-            .Visiting => return false
-            .Done => continue
-            .Unseen => ()
+        if id >= ne {
+            leaves.push(std.meta.Expr { id })
+            continue
         }
+        let prev_visit = sparse_id_get(seen, id) ?? .Unseen
+        match prev_visit {
+            .Visiting => return false
+            .Done { epoch } if mode is .BindsOnly || epoch == bind_epoch => continue
+            _ => ()
+        }
+        let cur_entry = bind_epoch
         sparse_id_set(mut seen, id, .Visiting)
-        cstack.push((true, id))
+        cstack.push((true, id, cur_entry))
         let split: Option<(std.meta.Expr, std.meta.Expr)> = match (sense, env.d.exprs[id]) {
             (.True, .Binary { op: .And, lhs, rhs }) | (.False, .Binary { op: .Or, lhs, rhs }) => .Some((lhs, rhs))
             _ => .None
         }
         match split {
             .Some((lhs, rhs)) => {
-                cstack.push((false, rhs.id))
-                cstack.push((false, lhs.id))
+                cstack.push((false, rhs.id, 0))
+                cstack.push((false, lhs.id, 0))
             }
-            .None => leaves.push(std.meta.Expr { id })
+            .None => {
+                let leaf = std.meta.Expr { id }
+                leaves.push(leaf)
+                if mode is .TrackBindEpochs && prev_visit is .Unseen {
+                    if scalar_cond_leaf_pat(env.d, leaf, sense) is .Some(pat) {
+                        let .Some(has_bind) = scalar_pat_exports_bind(env, pat, mut pat_binds, mut w) else {
+                            return false
+                        }
+                        if has_bind { bind_epoch += 1 }
+                    }
+                }
+            }
         }
     }
     true
 }
 
-/// Collect pattern bindings exported by condition leaf `leaf` on its truthy (`e is P`) or falsy
-/// (`!(e is P)`) edge, matching `condition` / `condition_false` in `pattern/refutable.blood`.
+/// Collect pattern bindings exported by condition leaf `leaf` on its truthy or falsy edge,
+/// rejecting out-of-bounds leaf IDs.
 priv fn scalar_collect_cond_leaf_binds(
     env: Env,
     leaf: std.meta.Expr,
-    sense: CondBindSense,
+    sense: CondSense,
     mut w: OpenLitWalk,
 ) -> bool {
-    let ne = env.d.exprs.len()
-    if leaf.id >= ne { return true }
-    match sense {
-        .True => match env.d.exprs[leaf.id] {
-            .Is { pattern, .. } => scalar_collect_pat_binds(env, pattern, mut w)
-            _ => true
-        }
-        .False => match env.d.exprs[leaf.id] {
-            .Unary { op: .Not, operand } if operand.id < ne => match env.d.exprs[operand.id] {
-                .Is { pattern, .. } => scalar_collect_pat_binds(env, pattern, mut w)
-                _ => true
-            }
-            _ => true
-        }
+    if leaf.id >= env.d.exprs.len() { return false }
+    match scalar_cond_leaf_pat(env.d, leaf, sense) {
+        .Some(pattern) => scalar_collect_pat_binds(env, pattern, mut w)
+        .None => true
     }
 }
 
@@ -2212,7 +2289,7 @@ priv fn scalar_collect_cond_leaf_binds(
 /// chains, matching `condition_if`) into `w.bind_pool`. Returns `false` on cycle or budget exhaustion.
 priv fn scalar_collect_cond_binds(env: Env, cond: std.meta.Expr, mut w: OpenLitWalk) -> bool {
     let leaves: Vec<std.meta.Expr> = []
-    if !scalar_flatten_cond_leaves(env, cond, .True, mut w, mut leaves) { return false }
+    if !scalar_flatten_cond_leaves(env, cond, .True, .BindsOnly, mut w, mut leaves) { return false }
     for leaf in leaves {
         if !scalar_collect_cond_leaf_binds(env, leaf, .True, mut w) { return false }
     }
@@ -2223,13 +2300,17 @@ priv fn scalar_collect_cond_binds(env: Env, cond: std.meta.Expr, mut w: OpenLitW
 /// left prefixes, propagating each leaf's bindings to all subsequent leaves and optional `then_branch`.
 priv fn scalar_schedule_body_cond_chain(
     env: Env,
+    mut s: State,
+    scope: [Binding],
     mut w: OpenLitWalk,
     root: std.meta.Expr,
-    sense: CondBindSense,
+    sense: CondSense,
     then_opt: Option<std.meta.Expr>,
 ) -> bool {
+    let has_open = scalar_walk_has_open_bind(mut s, scope, mut w)
+    let mode: CondFlattenMode = if has_open { .TrackBindEpochs } else { .BindsOnly }
     let leaves: Vec<std.meta.Expr> = []
-    if !scalar_flatten_cond_leaves(env, root, sense, mut w, mut leaves) { return false }
+    if !scalar_flatten_cond_leaves(env, root, sense, mode, mut w, mut leaves) { return false }
     let nl = leaves.len()
     if nl == 0 {
         if then_opt is .Some(tb) { w.stack.push(.EnterBody { id: tb.id }) }
@@ -2238,7 +2319,7 @@ priv fn scalar_schedule_body_cond_chain(
     let ranges: Vec<(u64, u64)> = []
     let shadow_count: u64 = 0
     let bind_limit = if then_opt is .Some(_) { nl } else { nl - 1 }
-    if scalar_walk_has_open_bind(w) {
+    if has_open {
         for i in 0..bind_limit {
             let from = w.bind_pool.len()
             if !scalar_collect_cond_leaf_binds(env, leaves[i], sense, mut w) { return false }
@@ -2265,24 +2346,56 @@ priv fn scalar_schedule_body_cond_chain(
     true
 }
 
-/// Schedule `first_step` (and optional `second_step`) wrapped in `.PushShadow`/`.PopShadow` when
+/// Schedule `body` (and optional `guard` before it) wrapped in `.PushShadow`/`.PopShadow` when
 /// `w.bind_pool[from..]` is non-empty.
 priv fn scalar_push_shadowed(
     mut w: OpenLitWalk,
-    first_step: OpenLitWalkStep,
-    second_step: Option<OpenLitWalkStep>,
+    body: OpenLitWalkStep,
+    guard: Option<OpenLitWalkStep>,
     from: u64,
 ) {
     let count = w.bind_pool.len() - from
     if count > 0 {
         w.stack.push(.PopShadow)
-        w.stack.push(first_step)
-        if second_step is .Some(s2) { w.stack.push(s2) }
+        w.stack.push(body)
+        if guard is .Some(g) { w.stack.push(g) }
         w.stack.push(.PushShadow { from, count })
     } else {
-        w.stack.push(first_step)
-        if second_step is .Some(s2) { w.stack.push(s2) }
+        w.stack.push(body)
+        if guard is .Some(g) { w.stack.push(g) }
     }
+}
+
+/// Schedule `.Match` or `.Try` `arms` in reverse order so arm 0 runs first, wrapping each arm's
+/// body (and guard in `.LoopBody`) in its pattern's shadow bindings when an open local is visible.
+priv fn scalar_push_arms(
+    env: Env,
+    mut s: State,
+    scope: [Binding],
+    mut w: OpenLitWalk,
+    arms: [std.meta.MatchArm],
+    origin: OpenLitOrigin,
+) -> bool {
+    let i = arms.len()
+    while i > 0 {
+        i -= 1
+        let from = w.bind_pool.len()
+        if scalar_walk_has_open_bind(mut s, scope, mut w) {
+            if !scalar_collect_pat_binds(env, arms[i].pat, mut w) { return false }
+        }
+        match origin {
+            .Result => scalar_push_shadowed(mut w, .Enter { id: arms[i].body.id }, .None, from)
+            .LoopBody => {
+                let guard_step: Option<OpenLitWalkStep> = if arms[i].has_guard {
+                    .Some(.EnterBody { id: arms[i].guard.id })
+                } else {
+                    .None
+                }
+                scalar_push_shadowed(mut w, .EnterBody { id: arms[i].body.id }, guard_step, from)
+            }
+        }
+    }
+    true
 }
 
 priv fn scalar_push_let_cont(
@@ -2373,12 +2486,13 @@ priv fn scalar_enter_let(
 /// type. Fully iterative (zero native recursion, one shared `inner_binds` stack without per-let
 /// cloning), tracking shadowing from `let`, pattern arms (`match`/`try`/`let pat`/`for`),
 /// refutable `is` conditions (`&&` and negated `||`), and `loop` initializers (skipping binder
-/// collection when no open-literal local is visible). Memoized per `(id, epoch)` and bounded by a
-/// shared O(n + |pats|) step and child-edge budget (excluding linear `inner_binds`/`scope` lookups, callee
-/// signature resolution, and the one-time O(|open.entries|) unindexed-open-set build). Returns
-/// `false` on budget exhaustion or cyclic graphs along traversed edges (including traversed open
-/// `let` initializer cycles; annotated `let` initializers are skipped for binding-openness inference
-/// but still traversed during loop-body break discovery).
+/// collection and lazy outer-`scope` scans when no binder or open-literal local is visible).
+/// Memoized per `(id, epoch)` and bounded by a shared O(n + |pats|) step and child-edge budget
+/// (excluding linear `inner_binds`/`scope` lookups, callee signature resolution, and the one-time
+/// O(|open.entries|) unindexed-open-set build). Returns `false` on budget exhaustion or cyclic
+/// graphs along traversed edges (including traversed open `let` initializer cycles; annotated `let`
+/// initializers are skipped for binding-openness inference but still traversed during loop-body
+/// break discovery).
 priv fn scalar_open_lit_expr_in(env: Env, mut s: State, scope: [Binding], root: std.meta.Expr) -> bool {
     let n = env.d.exprs.len()
     if root.id >= n { return false }
@@ -2386,14 +2500,10 @@ priv fn scalar_open_lit_expr_in(env: Env, mut s: State, scope: [Binding], root: 
     if env.d.exprs[root.id] is .Local { name } {
         return scalar_local_is_open_lit(mut s, scope, [], name)
     }
-    let has_outer_open_lit: bool = for b in scope {
-        if scalar_local_id_is_open_lit(mut s, b.local) { break true }
-    } else { false }
     let w = OpenLitWalk {
         active: SparseIdTable { limit: n },
         active_body: SparseIdTable { limit: n },
         let_active: SparseIdTable { limit: n },
-        has_outer_open_lit,
         lbm: LoopBodyMemo {
             ft: SparseIdTable { limit: n },
             bft: SparseIdTable { limit: n },
@@ -2496,7 +2606,7 @@ priv fn scalar_open_lit_expr_in(env: Env, mut s: State, scope: [Binding], root: 
                                 w.active_trail.push((.Result, id))
                                 w.stack.push(.Leave { id })
                                 let from = w.bind_pool.len()
-                                if scalar_walk_has_open_bind(w) {
+                                if scalar_walk_has_open_bind(mut s, scope, mut w) {
                                     if !scalar_collect_pat_binds(env, pattern, mut w) { return false }
                                 }
                                 scalar_push_shadowed(mut w, .Enter { id: body.id }, .None, from)
@@ -2508,7 +2618,7 @@ priv fn scalar_open_lit_expr_in(env: Env, mut s: State, scope: [Binding], root: 
                                 w.stack.push(.Leave { id })
                                 w.stack.push(.Enter { id: else_branch.id })
                                 let from = w.bind_pool.len()
-                                if scalar_walk_has_open_bind(w) {
+                                if scalar_walk_has_open_bind(mut s, scope, mut w) {
                                     if !scalar_collect_cond_binds(env, cond, mut w) { return false }
                                 }
                                 scalar_push_shadowed(mut w, .Enter { id: then_branch.id }, .None, from)
@@ -2521,14 +2631,8 @@ priv fn scalar_open_lit_expr_in(env: Env, mut s: State, scope: [Binding], root: 
                                     sparse_id_set(mut w.active, id, .Visiting)
                                     w.active_trail.push((.Result, id))
                                     w.stack.push(.Leave { id })
-                                    let i = arms.len()
-                                    while i > 0 {
-                                        i -= 1
-                                        let from = w.bind_pool.len()
-                                        if scalar_walk_has_open_bind(w) {
-                                            if !scalar_collect_pat_binds(env, arms[i].pat, mut w) { return false }
-                                        }
-                                        scalar_push_shadowed(mut w, .Enter { id: arms[i].body.id }, .None, from)
+                                    if !scalar_push_arms(env, mut s, scope, mut w, arms.view_of(), .Result) {
+                                        return false
                                     }
                                 }
                             }
@@ -2537,14 +2641,8 @@ priv fn scalar_open_lit_expr_in(env: Env, mut s: State, scope: [Binding], root: 
                                 sparse_id_set(mut w.active, id, .Visiting)
                                 w.active_trail.push((.Result, id))
                                 w.stack.push(.Leave { id })
-                                let i = arms.len()
-                                while i > 0 {
-                                    i -= 1
-                                    let from = w.bind_pool.len()
-                                    if scalar_walk_has_open_bind(w) {
-                                        if !scalar_collect_pat_binds(env, arms[i].pat, mut w) { return false }
-                                    }
-                                    scalar_push_shadowed(mut w, .Enter { id: arms[i].body.id }, .None, from)
+                                if !scalar_push_arms(env, mut s, scope, mut w, arms.view_of(), .Result) {
+                                    return false
                                 }
                                 w.stack.push(.Enter { id: body.id })
                             }
@@ -2562,7 +2660,7 @@ priv fn scalar_open_lit_expr_in(env: Env, mut s: State, scope: [Binding], root: 
                                             w.active_trail.push((.Result, id))
                                             w.stack.push(.Leave { id })
                                             let from = w.bind_pool.len()
-                                            if scalar_walk_has_open_bind(w) && inits.len() > 0 {
+                                            if inits.len() > 0 && scalar_walk_has_open_bind(mut s, scope, mut w) {
                                                 if inits.len() > w.steps_left { return false }
                                                 w.steps_left -= inits.len()
                                                 for init in inits { w.bind_pool.push(init.name.clone()) }
@@ -2579,7 +2677,7 @@ priv fn scalar_open_lit_expr_in(env: Env, mut s: State, scope: [Binding], root: 
                                     w.stack.push(.Leave { id })
                                     w.stack.push(.Enter { id: eb.id })
                                     let from = w.bind_pool.len()
-                                    if scalar_walk_has_open_bind(w) {
+                                    if scalar_walk_has_open_bind(mut s, scope, mut w) {
                                         if !scalar_collect_pat_binds(env, each.binder, mut w) { return false }
                                     }
                                     scalar_push_shadowed(mut w, .EnterBody { id: each.body.id }, .None, from)
@@ -2622,7 +2720,7 @@ priv fn scalar_open_lit_expr_in(env: Env, mut s: State, scope: [Binding], root: 
                                 w.active_trail.push((.LoopBody, id))
                                 w.stack.push(.LeaveBody { id })
                                 let from = w.bind_pool.len()
-                                if scalar_walk_has_open_bind(w) {
+                                if scalar_walk_has_open_bind(mut s, scope, mut w) {
                                     if !scalar_collect_pat_binds(env, pattern, mut w) { return false }
                                 }
                                 scalar_push_shadowed(mut w, .EnterBody { id: body.id }, .None, from)
@@ -2635,7 +2733,9 @@ priv fn scalar_open_lit_expr_in(env: Env, mut s: State, scope: [Binding], root: 
                                 w.active_trail.push((.LoopBody, id))
                                 w.stack.push(.LeaveBody { id })
                                 w.stack.push(.EnterBody { id: else_branch.id })
-                                if !scalar_schedule_body_cond_chain(env, mut w, cond, .True, .Some(then_branch)) {
+                                if !scalar_schedule_body_cond_chain(
+                                    env, mut s, scope, mut w, cond, .True, .Some(then_branch),
+                                ) {
                                     return false
                                 }
                             }
@@ -2644,7 +2744,9 @@ priv fn scalar_open_lit_expr_in(env: Env, mut s: State, scope: [Binding], root: 
                                 sparse_id_set(mut w.active_body, id, .Visiting)
                                 w.active_trail.push((.LoopBody, id))
                                 w.stack.push(.LeaveBody { id })
-                                if !scalar_schedule_body_cond_chain(env, mut w, std.meta.Expr { id }, .True, .None) {
+                                if !scalar_schedule_body_cond_chain(
+                                    env, mut s, scope, mut w, std.meta.Expr { id }, .True, .None,
+                                ) {
                                     return false
                                 }
                             }
@@ -2653,7 +2755,9 @@ priv fn scalar_open_lit_expr_in(env: Env, mut s: State, scope: [Binding], root: 
                                 sparse_id_set(mut w.active_body, id, .Visiting)
                                 w.active_trail.push((.LoopBody, id))
                                 w.stack.push(.LeaveBody { id })
-                                if !scalar_schedule_body_cond_chain(env, mut w, std.meta.Expr { id }, .False, .None) {
+                                if !scalar_schedule_body_cond_chain(
+                                    env, mut s, scope, mut w, std.meta.Expr { id }, .False, .None,
+                                ) {
                                     return false
                                 }
                             }
@@ -2662,19 +2766,8 @@ priv fn scalar_open_lit_expr_in(env: Env, mut s: State, scope: [Binding], root: 
                                 sparse_id_set(mut w.active_body, id, .Visiting)
                                 w.active_trail.push((.LoopBody, id))
                                 w.stack.push(.LeaveBody { id })
-                                let i = arms.len()
-                                while i > 0 {
-                                    i -= 1
-                                    let from = w.bind_pool.len()
-                                    if scalar_walk_has_open_bind(w) {
-                                        if !scalar_collect_pat_binds(env, arms[i].pat, mut w) { return false }
-                                    }
-                                    let guard_step: Option<OpenLitWalkStep> = if arms[i].has_guard {
-                                        .Some(.EnterBody { id: arms[i].guard.id })
-                                    } else {
-                                        .None
-                                    }
-                                    scalar_push_shadowed(mut w, .EnterBody { id: arms[i].body.id }, guard_step, from)
+                                if !scalar_push_arms(env, mut s, scope, mut w, arms.view_of(), .LoopBody) {
+                                    return false
                                 }
                                 w.stack.push(.EnterBody { id: scrutinee.id })
                             }
@@ -2683,19 +2776,8 @@ priv fn scalar_open_lit_expr_in(env: Env, mut s: State, scope: [Binding], root: 
                                 sparse_id_set(mut w.active_body, id, .Visiting)
                                 w.active_trail.push((.LoopBody, id))
                                 w.stack.push(.LeaveBody { id })
-                                let i = arms.len()
-                                while i > 0 {
-                                    i -= 1
-                                    let from = w.bind_pool.len()
-                                    if scalar_walk_has_open_bind(w) {
-                                        if !scalar_collect_pat_binds(env, arms[i].pat, mut w) { return false }
-                                    }
-                                    let guard_step: Option<OpenLitWalkStep> = if arms[i].has_guard {
-                                        .Some(.EnterBody { id: arms[i].guard.id })
-                                    } else {
-                                        .None
-                                    }
-                                    scalar_push_shadowed(mut w, .EnterBody { id: arms[i].body.id }, guard_step, from)
+                                if !scalar_push_arms(env, mut s, scope, mut w, arms.view_of(), .LoopBody) {
+                                    return false
                                 }
                                 w.stack.push(.EnterBody { id: body.id })
                             }
