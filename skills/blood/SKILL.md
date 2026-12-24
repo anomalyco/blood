@@ -83,12 +83,12 @@ std.sys.Fs (needs { std.sys.Fs }; in Host; all fail { std.sys.IoError }):
   read_text(str)->str fails { std.sys.IoError, Malformed } read(str)->Vec<u8> write(str,Vec<u8>) std.sys.write_text(str,str)
   list(str)->Vec<std.sys.DirEntry> exists(str)->bool make_dir_all(str) open(str,std.sys.OpenHow)->std.os.Fd close(move fd:std.os.Fd)
 std.sys.Stdio/Env/Process (in Host) | std.os (Libc NOT in Host):
-  Stdio: eprintln(str) | read_in(mut std.bytes.Bytes)->u64 (0=EOF) write_out([u8]) fail { std.sys.IoError }
+  Stdio: eprintln(str) | fails { std.sys.IoError }: read_in(mut std.bytes.Bytes)->u64 (0=EOF) write_out([u8])
   Env: var(str)->Option<str> arg(u64)->Option<str>
-  Process: run(std.sys.command(str))->Output fails { std.sys.IoError, std.sys.Nonzero } | std.sys.spawn_io doesn't wait
+  Process: run(std.sys.command(str))->std.sys.Output fails { std.sys.IoError, std.sys.Nonzero } | std.sys.spawn_io doesn't wait
   std.os: args()->Vec<str> needs { std.sys.Env } | print/eprint(str) needs { std.os.Libc } fails { std.os.Errno } | env(str)->str needs { std.sys.Env } fails { NotFound }
 std.json (@derive(std.Json)): encode<T:std.Json>(T)->str decode<T:std.Json>(str)->T fails { std.json.Bad }
-  Cursor.new([u8])->Cursor | .field(str)->Cursor .as_u64()->u64 fail { std.json.Bad }
+  Cursor.new([u8])->Cursor | fails { std.json.Bad }: .field(str)->Cursor .as_u64()->u64
   format_pretty(str)/format_pretty_with(str,PrettyOptions)->str fails { std.json.Bad } encode_pretty_into<T:std.Json>(T,PrettyOptions,mut std.bytes.Bytes)
   push_str_with(mut std.bytes.Bytes,str,PutStrOptions) PrettyOptions{indent:u64=2,max_output:u64=0} PutStrOptions{escape_del:bool=false,escape_non_ascii:bool=false}
 std.path: join(str,str)->str parent(str)->str fails { NotFound } normalize(str)->str relative(base:str,p:str)->str OsPath.from_str(str)->OsPath | cli.RawOperand
