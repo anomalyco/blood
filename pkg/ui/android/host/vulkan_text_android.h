@@ -1,4 +1,4 @@
-// Internal Vulkan 1.1 R8 text atlas upload and sampled text-pass module for
+// Internal Vulkan 1.1 dual text atlas upload and sampled text-pass module for
 // `vulkan_android.c`. All functions are hidden (`BLOOD_VK_INTERNAL`); callers must
 // define `VK_NO_PROTOTYPES` before including this header.
 //
@@ -148,6 +148,7 @@ BLOOD_VK_INTERNAL void blood_vk_text_bind(
     uint32_t frame_idx,
     const BloodVkTextPush *pc);
 
+// Color texture uploads use their independent pending span, even if both mask rows are zero.
 // Commit an upload after `vkQueueSubmit` succeeds, clearing pending dirty rows and
 // recording that the atlas image is in `VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL`.
 BLOOD_VK_INTERNAL void blood_vk_text_commit_submit(BloodVkText *vt, bool had_upload);

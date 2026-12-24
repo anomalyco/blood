@@ -1,4 +1,4 @@
-// C23 Android JNI text measurement, font metrics, and alpha rasterization backend.
+// C23 Android JNI text measurement, font metrics, and color rasterization backend.
 //
 // Decodes UTF-8 strictly per RFC 3629 (Unicode Table 3-7 maximal subpart replacement
 // with U+FFFD) into UTF-16 for `JNIEnv::NewString` so supplementary code points never
@@ -329,8 +329,6 @@ static bool text_init_objects(BloodAndroidText *t, JNIEnv *env) {
         (jint)(BLOOD_PAINT_ANTI_ALIAS_FLAG | BLOOD_PAINT_LINEAR_TEXT_FLAG
             | BLOOD_PAINT_SUBPIXEL_TEXT_FLAG)));
     if (t->paint == NULL) goto done;
-    (*env)->CallVoidMethod(env, t->paint, t->paint_set_color, (jint)-1);
-    if (jni_clear_exc(env)) goto done;
 
     if (!(t->fm = jni_take_global(env, (*env)->NewObject(env, t->cls_fm, t->fm_init)))
         || !(t->rect = jni_take_global(env, (*env)->NewObject(env, t->cls_rect, t->rect_init)))
@@ -587,6 +585,7 @@ cleanup:
 bool blood_android_text_rasterize(
     BloodAndroidText *t, const uint8_t *text, uint64_t text_len, float size_pt,
     uint32_t face, const uint8_t *family, uint64_t family_len, float scale,
+    uint32_t ink,
     BloodAndroidTextBitmap *out) {
     if (out != NULL) memset(out, 0, sizeof(*out));
     if (!valid_text_args(t, text, text_len, family, family_len) || out == NULL) return false;
@@ -609,6 +608,7 @@ bool blood_android_text_rasterize(
     jstring jstr = NULL;
     jobject bitmap = NULL, canvas = NULL;
     jintArray arr = NULL;
+    uint32_t *argb = NULL;
     uint8_t *alpha = NULL;
 
     if (!apply_paint(t, env, px_size, face, family, family_len)) goto cleanup;
@@ -652,8 +652,8 @@ bool blood_android_text_rasterize(
     if (total_px > BLOOD_TEXT_MAX_PIXELS) goto cleanup;
     int64_t baseline_y = -top_y;
 
-    alpha = (uint8_t *)malloc((size_t)total_px);
-    if (alpha == NULL) goto cleanup;
+    (*env)->CallVoidMethod(env, t->paint, t->paint_set_color, (jint)ink);
+    if (jni_clear_exc(env)) goto cleanup;
 
     jobject bmp_local = (*env)->CallStaticObjectMethod(
         env, t->cls_bitmap, t->bmp_create, (jint)w_px, (jint)h_px, t->argb_8888);
@@ -673,14 +673,36 @@ bool blood_android_text_rasterize(
         arr, (jint)0, (jint)w_px, (jint)0, (jint)0, (jint)w_px, (jint)h_px);
     if (jni_clear_exc(env)) goto cleanup;
 
-    jint chunk[BLOOD_TEXT_PIXEL_CHUNK];
-    for (size_t off = 0u, total = (size_t)total_px; off < total;) {
-        size_t rem = total - off;
-        jsize n = (rem > (size_t)BLOOD_TEXT_PIXEL_CHUNK) ? (jsize)BLOOD_TEXT_PIXEL_CHUNK : (jsize)rem;
-        (*env)->GetIntArrayRegion(env, arr, (jsize)off, n, chunk);
+    // Probe white Paint in the same bounded chunks as ordinary mask extraction.
+    // A non-white pixel belongs to the font. Preserve the entire shaped line.
+    bool color = ink != UINT32_MAX;
+    if (!color) {
+        alpha = malloc((size_t)total_px);
+        if (!alpha) goto cleanup;
+        jint chunk[BLOOD_TEXT_PIXEL_CHUNK];
+        for (size_t off = 0; off < total_px && !color;) {
+            jsize n = (jsize)(total_px - off);
+            if (n > BLOOD_TEXT_PIXEL_CHUNK) n = BLOOD_TEXT_PIXEL_CHUNK;
+            (*env)->GetIntArrayRegion(env, arr, (jsize)off, n, chunk);
+            if (jni_clear_exc(env)) goto cleanup;
+            for (jsize k = 0; k < n; ++k) {
+                uint32_t p = (uint32_t)chunk[k];
+                alpha[off + k] = (uint8_t)(p >> 24);
+                if ((p >> 24) && (p & 0xffffffu) != 0xffffffu) {
+                    color = true;
+                    break;
+                }
+            }
+            off += (size_t)n;
+        }
+    }
+    if (color) {
+        free(alpha);
+        alpha = NULL;
+        argb = malloc((size_t)total_px * sizeof(*argb));
+        if (!argb) goto cleanup;
+        (*env)->GetIntArrayRegion(env, arr, 0, (jsize)total_px, (jint *)argb);
         if (jni_clear_exc(env)) goto cleanup;
-        for (jsize k = 0; k < n; ++k) alpha[off + (size_t)k] = (uint8_t)((uint32_t)chunk[k] >> 24u);
-        off += (size_t)n;
     }
 
     out->width = (uint32_t)w_px;
@@ -688,8 +710,10 @@ bool blood_android_text_rasterize(
     out->offset_x = (int32_t)min_x;
     out->baseline_y = (int32_t)baseline_y;
     out->advance_dp = adv_dp;
+    out->argb = argb;
     out->alpha = alpha;
     alpha = NULL;
+    argb = NULL;
     ok = true;
 
 cleanup:
@@ -702,6 +726,7 @@ cleanup:
     jni_unref_local(env, bitmap);
     jni_unref_local(env, jstr);
     free(alpha);
+    free(argb);
     text_leave(t, attached);
     return ok;
 }
@@ -709,5 +734,6 @@ cleanup:
 void blood_android_text_free_bitmap(BloodAndroidTextBitmap *bmp) {
     if (bmp == NULL) return;
     free(bmp->alpha);
+    free(bmp->argb);
     memset(bmp, 0, sizeof(*bmp));
 }
