@@ -68,6 +68,8 @@ A trap can surface through `blood test` as one failed row (`fail 101 blood trap:
 - `division_by_zero` also applies under `@overflow(wrap)`; `shift_out_of_bounds` applies to
   checked shifts by the bit width or more (it checks `rhs < width`, not shifted-out non-zero bits).
 - `bounds_check`: `v[i]` or `xs[i]` past the end. Use `v.get(i)?` for a failure instead.
+- `utf8_boundary`: `s[a..b]` splits a UTF-8 scalar, or bad UTF-8 from C.
+  Use `.chars()` or `.is_char_boundary(i)`.
 - `requires_violation` / `ensures_violation`: a runtime `requires`/`ensures` contract on a free
   function did not hold; `requires_violation` (`RequiresViolation`) blames the caller and its call
   site, and `ensures_violation` (`EnsuresViolation`) blames the callee (reporting the blamed party,
