@@ -166,6 +166,7 @@ static int g_last_ink_x = -1;
 static jint g_ink_rgb = 0xffffff;
 static int g_live_objects = 0;
 static int g_width_calls = 0;
+static int g_metrics_calls = 0;
 
 static FakeObject *fake_new(FakeKind kind) {
     FakeObject *o = (FakeObject *)calloc(1u, sizeof(*o));
@@ -476,6 +477,7 @@ static jfloat fake_CallFloatMethod(JNIEnv *env, jobject obj, jmethodID mid, ...)
         g_width_calls++;
         result = fake_measure(obj, string);
     } else if ((FakeMethod)(uintptr_t)mid == FM_PAINT_GET_FONT_METRICS) {
+        g_metrics_calls++;
         FakeObject *metrics = va_arg(ap, FakeObject *);
         metrics->as.metrics.ascent = -obj->as.paint.size * 0.8f;
         metrics->as.metrics.descent = obj->as.paint.size * 0.2f;
@@ -686,7 +688,14 @@ static int run_android_text_tests(void) {
     CHECK(fonts.slots[16]->weight == 530 && fonts.slots[16]->italic);
     CHECK(!blood_android_typeface(&g_fake_env, &fonts, 17) && attempts == 0);
     float metrics[4];
+    int before = g_metrics_calls;
+    CHECK(blood_android_text_font_metrics(text, 14, 0, metrics));
+    float again[4];
+    CHECK(blood_android_text_font_metrics(text, 14, 0, again));
+    CHECK(g_metrics_calls == before + 1 && memcmp(metrics, again, sizeof metrics) == 0);
+    CHECK(blood_android_text_font_metrics(text, 15, 0, metrics));
     CHECK(blood_android_text_font_metrics(text, 14, 16, metrics));
+    CHECK(g_metrics_calls == before + 3);
     CHECK(applied == text->typefaces[0] && attempts == 1);
     CHECK(!blood_android_typeface(&g_fake_env, &fonts, 16) && attempts == 1);
 
@@ -697,7 +706,8 @@ static int run_android_text_tests(void) {
     CHECK(blood_android_text_measure(text, sample, sizeof sample - 1, 14, 16, NULL, 0) > 0);
     CHECK(applied == loaded);
     applied = NULL;
-    CHECK(blood_android_text_font_metrics(text, 14, 16, metrics));
+    // Use an uncached size after changing the simulated typeface.
+    CHECK(blood_android_text_font_metrics(text, 15, 16, metrics));
     CHECK(applied == loaded);
     applied = NULL;
     CHECK(blood_android_text_rasterize(text, sample, sizeof sample - 1, 14, 16, NULL, 0, 1, UINT32_MAX, &overhang));

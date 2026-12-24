@@ -51,12 +51,22 @@ typedef struct {
     uint8_t text[BLOOD_TEXT_WIDTH_BYTES];
 } TextWidth;
 
+// Font metrics that Android gave before. An empty text box asks for them in every frame.
+#define BLOOD_TEXT_METRICS 32u
+
+typedef struct {
+    float pt; // 0 when the slot is empty
+    uint32_t face;
+    float values[4];
+} TextMetrics;
+
 struct BloodAndroidText {
     pthread_mutex_t mu;
     bool mu_init;
     JavaVM *vm;
     bool encoded;
     TextWidth widths[BLOOD_TEXT_WIDTHS]; // guarded by mu
+    TextMetrics metrics[BLOOD_TEXT_METRICS]; // guarded by mu
 
     // Cached global references (released in `text_release_refs`).
     jclass cls_paint, cls_fm, cls_typeface, cls_rect, cls_bitmap, cls_config, cls_canvas;
@@ -607,6 +617,14 @@ bool blood_android_text_font_metrics(
     bool attached = false;
     if (!text_enter(t, &env, &attached)) return false;
 
+    uint32_t size = (uint32_t)(pt * 16.0f);
+    TextMetrics *slot = &t->metrics[(size ^ (size >> 4) ^ face) % BLOOD_TEXT_METRICS];
+    if (slot->pt == pt && slot->face == face) {
+        memcpy(out, slot->values, sizeof(slot->values));
+        text_leave(t, attached);
+        return true;
+    }
+
     bool ok = false;
     if (!apply_paint(t, env, pt, face, NULL, 0u)) goto cleanup;
     (void)(*env)->CallFloatMethod(env, t->paint, t->paint_get_fm, t->fm);
@@ -630,6 +648,9 @@ bool blood_android_text_font_metrics(
     float cap = (float)fmax((double)((int64_t)rbot - (int64_t)rtop), 0.0);
     if (isfinite(ascent) && ascent > 0.0f && isfinite(descent) && isfinite(leading) && isfinite(cap)) {
         out[0] = ascent; out[1] = descent; out[2] = leading; out[3] = cap;
+        slot->pt = pt;
+        slot->face = face;
+        memcpy(slot->values, out, sizeof(slot->values));
         ok = true;
     }
 
