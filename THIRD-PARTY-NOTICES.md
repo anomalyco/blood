@@ -95,12 +95,14 @@ Permission to use, copy, modify, and distribute this software
 is freely granted, provided that this notice is preserved.
 ```
 
-## Brotli RFC 7932 static dictionary — MIT License
+## Brotli - MIT License
 
-The Brotli decoder in `pkg/brotli/brotli.blood` embeds the static dictionary defined by
-RFC 7932, © the Brotli Authors.
+The RFC 7932 static dictionary in `pkg/brotli/brotli/tables.blood` and the ten raw/compressed
+test-vector pairs in `pkg/brotli/google_testdata_tests.blood` are taken from `google/brotli`.
+The vectors are `10x10y`, `64x`, `cp1251.utf16le`, `cp852.utf8`, `empty`, `monkey`, `quickfox`,
+`ukkonooa`, `x`, and `xyzzy` under `tests/testdata/`, together with their corresponding `.br` files.
 
-- Copyright (c) the Brotli Authors
+- Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors.
 - Licensed under the MIT License (text below)
 - Source: <https://github.com/google/brotli>
 
