@@ -1192,7 +1192,8 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     uint32_t ev_mask = XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_PROPERTY_CHANGE;
     if (!s->no_key) ev_mask |= XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE | XCB_EVENT_MASK_FOCUS_CHANGE;
     if (!s->ignores_mouse) {
-        ev_mask |= XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION;
+        ev_mask |= XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE
+                 | XCB_EVENT_MASK_POINTER_MOTION | XCB_EVENT_MASK_LEAVE_WINDOW;
     }
     bool override_redirect = s->no_key || s->is_overlay;
     xcb_visualid_t argb = s->is_panel ? x11_argb_visual(scr) : XCB_NONE;
@@ -1331,6 +1332,19 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                 const xcb_motion_notify_event_t *mn = (const xcb_motion_notify_event_t *)ev;
                 push_point(s, EV_MOVE, x11_pointer_mods(s, mn->state),
                            mn->event_x / effective_scale(s), mn->event_y / effective_scale(s));
+            }
+        } else if (type == XCB_LEAVE_NOTIFY) {
+            if (!s->ignores_mouse) {
+                const xcb_leave_notify_event_t *ln = (const xcb_leave_notify_event_t *)ev;
+                // Keep drags on button 1 intact; X11 sends UNGRAB if release lands outside.
+                // Skip GRAB (e.g. click-to-focus replay) and child-window (INFERIOR) crossings.
+                if (ln->event == s->xwin
+                    && ln->detail != XCB_NOTIFY_DETAIL_INFERIOR
+                    && (ln->mode == XCB_NOTIFY_MODE_UNGRAB
+                        || (ln->mode == XCB_NOTIFY_MODE_NORMAL
+                            && ((uint32_t)ln->state & XCB_BUTTON_MASK_1) == 0u))) {
+                    push_point(s, EV_MOVE, x11_pointer_mods(s, ln->state), -1.0, -1.0);
+                }
             }
         } else if (type == XCB_BUTTON_PRESS || type == XCB_BUTTON_RELEASE) {
             if (!s->ignores_mouse) {
