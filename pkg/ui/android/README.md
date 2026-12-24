@@ -253,6 +253,11 @@ Message, set `max_height`; the editor scrolls past that height. Use
 s.entry.declare(mut v, "entry", "Message", ui.Style {})
 ```
 
+Pass the field name to `declare`. For a different empty-field example, set
+`Editor.placeholder` (for example, `"At least 12 characters"`) and keep
+`"Password"` as the label. Android exposes the name even when the example
+is visible. An empty placeholder uses the label as before.
+
 In the event callback, pass the field id, event and payload to
 `model.entry.receive(id, ev, text)` before normal routing. Invalidate the
 scene on true. On `EV_SUBMIT`, check the id and revision in the first two

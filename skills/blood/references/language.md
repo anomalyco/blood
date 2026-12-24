@@ -495,7 +495,7 @@ list which failed with concrete value diffs (e.g. `"one" != "two"`, truncated wh
 
 ## Live today
 
-`skills/blood/check-examples` keeps the example programs checking and passing their tests.
+`blood-dev check-examples` keeps the example programs checking and passing their tests.
 
 - **Slices & bytes:** `[T; N]` literals/`const`s, `str`, `Vec<T>`, and `Bytes` auto-borrow to `[T]`/`[u8]`; `mut [T; N]` coerces to `mut [T]`; open/bounded slicing and `[u8]` dot-calls (`std.bytes.*`) work -> `blood guide bytes`.
 - **Resources & files:** `linear` `std.os.{Fd, DirFd}` and `std.ReadMap` (`Fs.{mmap_ro_os, mmap_ro_fd}`, `std.os.mmap_ro`), `BorrowedFd`, `Fs.write_atomic`, symlink-safe `std.os.remove_all` -> `blood show --docs std.sys.Fs std.sys.Fs.write_atomic std.os.remove_all`.
