@@ -388,7 +388,13 @@ priv fn run_query_resident<S: blood_core.Stage<WaveRecorder> + std.Copy>(move ow
             // head keep `request.catalog` pinned.
             let attach_req = if at_owner && publication is .ReadOnly { request.clone() } else { QueryRequest { catalog: .None, ..request.clone() } }
             let own = try { open_or_reuse_cache(parent, attach_req, move resident, mut reused_cache)? } catch { fault => fail QueryFault.Cache(fault) }
-            let own = if publication is .WhenClean && !at_owner && (own.parent is .Some(seal) && seal.mixed) {
+            let drop_mixed = publication is .WhenClean && !at_owner && (own.parent is .Some(seal) && seal.mixed)
+            // A workspace seal written with `collect_dependencies = true` skipped `Bake` and
+            // carries `unverified_roots = true`; decline it when `collect_dependencies` is false
+            // so untouched in-scope constants are baked instead of clearing `unverified_roots`.
+            let drop_unverified_ws = workspace_roots(request.scope) && !request.collect_dependencies &&
+                (own.parent is .Some(seal) && seal.unverified_roots)
+            let own = if drop_mixed || drop_unverified_ws {
                 let opened = own.opened
                 own.close()
                 reused_cache = false
@@ -451,13 +457,14 @@ priv fn run_query_resident<S: blood_core.Stage<WaveRecorder> + std.Copy>(move ow
         let reduced = seed_std(mut cache, mut owner, request)
         let seed_parent = allow_seed_parent && borrowed && cache.foreign && publication is .ReadOnly &&
             cache.mode is .Incremental && cache.parent is .Some(_) && parent_stamp is .Some(_) &&
-            view.delta is .Changes { events, .. } && events.len() == 0
+            view.delta is .Changes { events, .. } && events.len() == 0 &&
+            !ranked_workspace_borrow(cache, request, publication)
         cache.seed_parent = seed_parent
         // With no seal to replay, a read-only wave has nothing to read and nothing it may record.
         if publication is .ReadOnly && cache.parent is .None && cache.seed is .None { cache.mode = .Cold }
         let t_wave = std.rt.monotonic_ns()
         let wave = try {
-            if reduced is .Some(q) { run_wave(mut cache, mut owner, stage, q, publication, move view)? }
+            if reduced is .Some(q) { run_wave_seeded(mut cache, mut owner, stage, q, request.scope, request.durable.view_of(), publication, move view)? }
             else { run_wave(mut cache, mut owner, stage, request, publication, move view)? }
         } catch {
             QueryFault.Cache(_) => {
@@ -503,7 +510,7 @@ priv fn run_query_resident<S: blood_core.Stage<WaveRecorder> + std.Copy>(move ow
         }
         cache.stats.seal_hit = !borrowed && at_pin && cache.stats.producers == 0
         let t_install = std.rt.monotonic_ns()
-        let behind = !at_pin || !same_files || cache.foreign || (cache.parent is .Some(seal) && seal.unverified_roots)
+        let behind = !at_pin || !same_files || cache.foreign || (cache.parent is .Some(seal) && seal.unverified_roots && !wave.unverified_roots)
         let did_install = false
         if durable && sealed && (cache.mode is .Incremental) && (behind || cache.stats.producers != 0 || cache.dirty.len() != 0) {
             engine_install(mut cache, request, pin.fence, mut wave)
@@ -633,6 +640,20 @@ priv fn access_only_roots(scope: QueryScope) -> bool {
     true
 }
 
+/// A verified workspace seal (`.Workspace([])` or `.Default(durable)`) already holds the
+/// Access proofs a scoped check reuses. Keep that borrow read-only so the wave can use the
+/// workspace's verified rank frontier without redirecting `cache_dir` (preserving any warm
+/// `ResidentCache` for the workspace); selections, mixed seals, and unverified seals stay
+/// excluded.
+priv fn ranked_workspace_borrow(cache: Cache, request: QueryRequest, publication: Publication) -> bool {
+    let .Some(seal) = cache.parent else { return false }
+    publication is .ReadOnly && cache.foreign && !request.copy_answers && !request.collect_dependencies &&
+        !cache.options_changed && !cache.instance_changed && !seal.mixed &&
+        !seal.unverified_roots && !seal.unverified_ranks &&
+        access_only_roots(request.scope) &&
+        (seal.coverage == seal.facts || is_workspace_borrow_coverage(seal.coverage, request, false))
+}
+
 priv fn borrow_workspace(parent: CacheStamp, request: QueryRequest, attach_req: QueryRequest, publication: Publication, opened: Option<QueryIndex>, allow_cross_root: bool) -> Option<Cache> needs { std.sys.Fs } {
     let .Some((ws_dir, seal, foreign)) = borrow_candidate(request, publication, opened) else { return .None }
     let attached = borrow_workspace_seal_at(parent, attach_req, ws_dir, seal, allow_cross_root) ?? return .None
@@ -683,6 +704,7 @@ priv fn open_ancestor_cache(mut owner: blood.store_v2.Session, before: blood_cor
     if seal.pin.fence.scope != before.scope || seal.pin.fence.generation.value >= before.generation.value { return .None }
     if !seal_shape_ok(seal) || seal.domains != request.domains { return .None }
     if !seal.opened.permits(request.ban, request.domains.check.space) { return .None }
+    if !std_proof_parent_ok(request, seal) { return .None }
     let match_ok = if allow_cross_root {
         request.index is .BranchGreen && group_roots_pinned(request) && seal.facts == facts_coverage(request)
     } else {
@@ -700,6 +722,13 @@ priv fn open_ancestor_cache(mut owner: blood.store_v2.Session, before: blood_cor
         ancestor: true, parent: .Some(seal), image: .Some(seal.image),
         cache_cap_bytes: query_cache_cap_from_env()
     })
+}
+
+/// Explicit std proofs must reach seed_std when the candidate has no sealed prefix. A
+/// prefixed candidate already carries the certified library base, so fact reuse can retain it
+/// without suppressing a needed seed.
+priv fn std_proof_parent_ok(request: QueryRequest, seal: QueryIndex) -> bool {
+    !(request.proofs is .Some(_)) || seal.image.prefix is .Some(_)
 }
 
 /// Attach a cache at this exact pin that was sealed for a different list of roots. Every memo in
@@ -725,7 +754,7 @@ priv fn open_ancestor_cache(mut owner: blood.store_v2.Session, before: blood_cor
 /// non-empty delta decline `mixed` seals in `run_query_resident` right after `open_or_reuse_cache` (when `!at_owner`) and
 /// `open_ancestor_cache` / `borrow_workspace_seal_at`.
 priv fn attach_facts(parent: CacheStamp, request: QueryRequest, dir: str, seal: QueryIndex) -> Option<Cache> needs { std.sys.Fs } {
-    if !(request.index is .BranchGreen) { return .None }
+    if !(request.index is .BranchGreen) || !std_proof_parent_ok(request, seal) { return .None }
     if !group_roots_pinned(request) || !admits_parent(seal, parent, request) || seal.facts != facts_coverage(request) { return .None }
     let (pack_dir, ordinals) = (try seal.open_packs(dir)).ok() ?? return .None
     .Some(Cache {
