@@ -1,0 +1,754 @@
+/// Early pure-Blood, zero-FFI OpenType text shaping.
+///
+/// Shapes precomposed left-to-right `Latin`, `Common`, and `Inherited` runs directly through
+/// `font.Face.glyph_id` in exact font design units, with fail-closed `GSUB`/`GPOS`/AAT gating,
+/// `GPOS` `PairPos` (formats 1 and 2), legacy `kern` fallback, and a cached printable-ASCII fast
+/// path. Unicode NFC/NFD normalization, bidirectional reordering, and default-ignorable or
+/// control-character glyph synthesis are not currently performed; `U+2044` (fraction slash) fails
+/// closed when `frac`, `numr`, or `dnom` is present in the selected `LangSys` and not disabled.
+namespace shape
+
+/// Maximum glyphs emitted by one `shape_into` call (`text.len() > std.u32.MAX` also fails).
+pub const MAX_GLYPHS: u32 = 1_048_576
+/// Maximum feature override entries accepted in `Request.features`.
+pub const MAX_FEATURES: u32 = 256
+/// Maximum unique active OpenType lookups inspected per shaping plan.
+pub const MAX_LOOKUPS: u32 = 4_096
+/// Maximum OpenType lookup subtables inspected per shaping plan.
+pub const MAX_SUBTABLES: u32 = 4_096
+
+/// Maximum shaping plans retained by one `Engine` (least-recently-used eviction).
+priv const MAX_CACHED_PLANS: u32 = 64
+/// Upper bound on guard, class, and subtable probe steps in one general-path `shape_into` call.
+priv const MAX_SHAPE_WORK: u64 = 16_777_216
+priv const MIN_UNITS_PER_EM: u16 = 16
+priv const MAX_UNITS_PER_EM: u16 = 16_384
+priv const FRACTION_SLASH: u32 = 0x2044
+priv const UTF8_CONTINUATION_MASK: u8 = 0xC0
+priv const UTF8_CONTINUATION_PREFIX: u8 = 0x80
+priv const HEAD_SIGNATURE_BYTES: u64 = 54
+
+priv const TAG_HEAD: u32 = 0x6865_6164
+priv const TAG_GSUB: u32 = 0x4753_5542
+priv const TAG_GPOS: u32 = 0x4750_4F53
+priv const TAG_GDEF: u32 = 0x4744_4546
+priv const TAG_KERN: u32 = 0x6B65_726E
+priv const TAG_MORX: u32 = 0x6D6F_7278
+priv const TAG_MORT: u32 = 0x6D6F_7274
+priv const TAG_KERX: u32 = 0x6B65_7278
+priv const TAG_TRAK: u32 = 0x7472_616B
+priv const TAG_ISO_COMMON: u32 = 0x5A79_7979
+priv const TAG_ISO_INHERITED: u32 = 0x5A69_6E68
+priv const TAG_ISO_LATIN: u32 = 0x4C61_746E
+
+priv const SIGNATURE_TABLE_TAGS: [u32; 8] = [
+    TAG_GSUB, TAG_GPOS, TAG_GDEF, TAG_KERN, TAG_MORX, TAG_MORT, TAG_KERX, TAG_TRAK,
+]
+
+/// Writing direction of a shaped run. Currently only `LeftToRight` is supported.
+@derive(Copy, Eq, Hash, Show)
+pub enum Direction {
+    LeftToRight,
+    RightToLeft,
+    TopToBottom,
+}
+
+/// Script of a shaped run, identified by ISO 15924 four-byte tags.
+///
+/// `Zyyy` maps to `Common`, `Zinh` to `Inherited`, and `Latn` to `Latin`. `Zzzz` and every other
+/// tag (including lowercase `latn`) remain `Tag(tag)` and fail closed with
+/// `Error.UnsupportedScript`. Shaping always normalizes `Request.script` via `Script.from_tag`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Script {
+    Common,
+    Inherited,
+    Latin,
+    Tag(font.Tag),
+}
+
+/// Converts an ISO 15924 four-byte tag to `Script`, normalizing `Zyyy`, `Zinh`, and `Latn`.
+pub fn Script.from_tag(tag: font.Tag) -> Script {
+    let raw = tag.to_u32()
+    if raw == TAG_ISO_COMMON { return .Common }
+    if raw == TAG_ISO_INHERITED { return .Inherited }
+    if raw == TAG_ISO_LATIN { return .Latin }
+    .Tag(tag)
+}
+
+/// Returns the ISO 15924 four-byte tag for `script`.
+pub fn Script.to_tag(script: Script) -> font.Tag {
+    match script {
+        .Common => font.Tag.from_u32(TAG_ISO_COMMON),
+        .Inherited => font.Tag.from_u32(TAG_ISO_INHERITED),
+        .Latin => font.Tag.from_u32(TAG_ISO_LATIN),
+        .Tag(tag) => tag,
+    }
+}
+
+/// One OpenType feature override; `value == 0` disables and `value > 0` enables.
+@derive(Copy, Eq, Hash, Show)
+pub struct Feature {
+    pub tag: font.Tag,
+    pub value: u32 = 1,
+}
+
+/// One shaped glyph positioned in exact font design units.
+@derive(Copy, Eq, Show)
+pub struct Glyph {
+    /// Glyph index in the shaped face (`font.GlyphId.NOTDEF` when unmapped).
+    pub id: font.GlyphId,
+    /// UTF-8 byte offset of this glyph's source scalar within `Request.text` (`start..end`).
+    pub cluster: u32,
+    pub x_advance: i32,
+    pub y_advance: i32,
+    pub x_offset: i32,
+    pub y_offset: i32,
+    pub flags: std.Flags8<Glyph.Flag>,
+}
+
+/// Per-glyph shaping flags (`UnsafeToBreak` is bit 0, `UnsafeToConcat` bit 1, `Color` bit 2).
+///
+/// `UnsafeToConcat` and `Color` are reserved and not yet produced by `pkg/shape`.
+@derive(Copy, Eq, Hash, Show, std.BitFlags)
+pub enum Glyph.Flag {
+    UnsafeToBreak,
+    UnsafeToConcat,
+    Color,
+}
+
+/// Input parameters for shaping a UTF-8 byte sub-range `start..end` of `text`.
+///
+/// Pass `[]` for `coordinates` and `features` when empty; slice fields do not carry defaults.
+/// Borrowed by default on `shape_into`; intentionally non-`Copy` because it exceeds 64 bytes.
+pub struct Request {
+    /// Identifier of the immutable face being shaped (used for `Store` lookup and plan caching).
+    pub face: font.FaceId,
+    /// UTF-8 paragraph bytes; lengths above `std.u32.MAX` fail with `Error.LimitExceeded`.
+    pub text: [u8],
+    /// Inclusive UTF-8 byte offset in `text`.
+    pub start: u32,
+    /// Exclusive UTF-8 byte offset in `text`.
+    pub end: u32,
+    /// Normalized F2Dot14 variation coordinates; non-empty slices fail closed via `Error.Font`.
+    pub coordinates: [i16],
+    /// OpenType feature overrides; later entries for the same tag win.
+    pub features: [Feature],
+    pub script: Script = .Latin,
+    /// Optional OpenType four-byte `LangSys` tag; falls back to `dflt`, then `defaultLangSys`.
+    pub language: Option<font.Tag> = .None,
+    pub direction: Direction = .LeftToRight,
+    /// Reserved for optical sizing, AAT `trak`, and host bridges; must be finite and `>= 0.0`.
+    pub size_points: f32 = 0.0,
+}
+
+/// Failure returned by shaping or metrics queries. Every failing `shape_into` leaves `out` intact.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// `Shaper.Pure` has no face registered under this identifier.
+    UnknownFace(font.FaceId),
+    /// Invalid UTF-8 in `text[start..end]`, or `start`/`end` on a continuation byte (in `text`).
+    InvalidUtf8 { at: u64 },
+    /// `start > end` or `end > text.len()`.
+    InvalidRange { start: u32, end: u32, len: u64 },
+    /// Non-finite or negative `Request.size_points`, or invalid `Shaper.Fixed` metrics.
+    InvalidSize,
+    /// Normalized script is not yet supported.
+    UnsupportedScript(Script),
+    /// Direction is not yet supported.
+    UnsupportedDirection(Direction),
+    /// An active unsupported `GSUB`/`GPOS` feature, flag, value format, Device, legacy `kern`
+    /// table or mark, or AAT table.
+    UnsupportedFeature(font.Tag),
+    /// A glyph, feature, lookup, subtable, text-length, work-budget, or `i32` metric limit was hit.
+    LimitExceeded,
+    /// Font, variation, or malformed layout table error (`at` is table-relative, not
+    /// file-relative, for layout tables).
+    Font(font.Error),
+}
+
+/// Returns a concise human-readable description of `error`.
+pub fn Error.message(error: Error) -> str {
+    match error {
+        .UnknownFace => "unknown font face",
+        .InvalidUtf8 => "invalid UTF-8 or mid-codepoint boundary",
+        .InvalidRange => "text byte range out of bounds",
+        .InvalidSize => "invalid point size or fixed-shaper metrics",
+        .UnsupportedScript => "unsupported script",
+        .UnsupportedDirection => "unsupported writing direction",
+        .UnsupportedFeature => "unsupported active OpenType or AAT feature",
+        .LimitExceeded => "shaping resource limit exceeded",
+        .Font(inner) => inner.message(),
+    }
+}
+
+/// Reusable output buffer holding shaped glyphs and the face's `units_per_em`.
+pub struct Buffer {
+    pub glyphs: Vec<Glyph>,
+    /// Face design units per em; `.None` until a run is shaped (and after `Buffer.clear`), and
+    /// `.Some(16..=16_384)` after every successful `shape_into`.
+    pub units_per_em: Option<u16> = .None,
+}
+
+/// Creates an empty `Buffer` without allocating on the heap.
+pub fn Buffer.new() -> Buffer { Buffer { glyphs: Vec.new() } }
+
+/// Removes all glyphs while retaining allocated capacity, and resets `units_per_em` to `.None`.
+pub fn Buffer.clear(mut buffer: Buffer) {
+    buffer.glyphs.clear()
+    buffer.units_per_em = .None
+}
+
+/// Returns the number of shaped glyphs in `buffer`.
+pub fn Buffer.len(buffer: Buffer) -> u64 { buffer.glyphs.len() }
+
+/// Returns whether `buffer` holds no shaped glyphs.
+pub fn Buffer.is_empty(buffer: Buffer) -> bool { buffer.glyphs.is_empty() }
+
+/// Text-shaping capability backed by `Shaper.Pure`, `Shaper.Fixed`, or a host bridge layer.
+pub service Shaper {
+    fn metrics(face: font.FaceId, coordinates: [i16]) -> font.Face.Metrics fails { Error }
+    fn shape_into(request: Request, mut out: Buffer) fails { Error }
+}
+
+/// Pure-Blood `Shaper` layer owning a `font.Store` and a cached `Engine` behind a mutex.
+pub layer Shaper.Pure(move store: font.Store): Shaper {
+    let state: std.sync.Shared<std.sync.Mutex<PureState>> = PureState.new_shared(move store)
+
+    fn metrics(face: font.FaceId, coordinates: [i16]) -> font.Face.Metrics fails { Error } {
+        pure_metrics(state, face, coordinates)?
+    }
+
+    fn shape_into(request: Request, mut out: Buffer) fails { Error } {
+        pure_shape_into(state, request, mut out)?
+    }
+}
+
+/// Deterministic monospace `Shaper` layer for tests (for example `Shaper.Fixed(600, 1000)`).
+///
+/// Rejects `advance < 0` or `units_per_em` outside `16..=16_384` with `Error.InvalidSize` and
+/// non-empty `coordinates` with `Error.Font` (`font.Error.Kind.UnsupportedVariation`). Maps each
+/// scalar to `GlyphId.from_u32(scalar)` (or `GlyphId.NOTDEF`) with horizontal advance `advance`
+/// and empty flags.
+pub layer Shaper.Fixed(advance: i32, units_per_em: u16): Shaper {
+    fn metrics(face: font.FaceId, coordinates: [i16]) -> font.Face.Metrics fails { Error } {
+        let _ = face
+        fixed_metrics(advance, units_per_em, coordinates)?
+    }
+
+    fn shape_into(request: Request, mut out: Buffer) fails { Error } {
+        fixed_shape_into(advance, units_per_em, request, mut out)?
+    }
+}
+
+/// Stateful shaping engine caching up to 64 OpenType plans and lazy ASCII tables.
+///
+/// `Request.face` must identify one immutable `font.Face` (as `font.Store` guarantees). Call
+/// `Engine.clear` when switching `font.Store` instances; a bounded `std.hash.Fnv64` face signature
+/// over glyph count, `units_per_em`, up to the first 54 bytes of `head`, and the presence and byte
+/// length of `head`, `GSUB`, `GPOS`, `GDEF`, `kern`, `morx`, `mort`, `kerx`, and `trak` is also
+/// part of the cache key as defense in depth.
+pub struct Engine {
+    priv plans: Vec<CachedPlan>,
+    priv scratch_features: Vec<Feature>,
+    priv scratch_glyphs: Vec<Glyph>,
+    priv clock: u64,
+}
+
+/// Creates an empty `Engine` without allocating on the heap.
+pub fn Engine.new() -> Engine {
+    Engine { plans: Vec.new(), scratch_features: Vec.new(), scratch_glyphs: Vec.new(), clock: 0 }
+}
+
+/// Drops all cached shaping plans and ASCII tables while retaining scratch capacities.
+pub fn Engine.clear(mut engine: Engine) {
+    engine.plans.clear()
+    engine.scratch_features.clear()
+    engine.scratch_glyphs.clear()
+    engine.clock = 0
+}
+
+/// Shapes `request` against `face` into `out`, leaving `out` untouched on any error.
+///
+/// Performs zero heap allocations once the plan (and ASCII table, if eligible) and capacities are
+/// warm.
+pub fn Engine.shape_into(
+    mut engine: Engine,
+    face: font.Face,
+    request: Request,
+    mut out: Buffer,
+) fails { Error } {
+    engine_shape_into(mut engine, face, request, mut out)?
+}
+
+@derive(Copy, Eq)
+priv enum FractionSlash { Absent, Present }
+
+@derive(Copy, Eq)
+priv enum NonEmptyRun { PrintableAscii, General(FractionSlash) }
+
+@derive(Copy)
+priv struct ValidatedRun {
+    priv script: Script,
+    priv kind: Option<NonEmptyRun>,
+    priv scalar_count: u32,
+}
+
+@derive(Copy)
+priv struct DecodedScalar { priv scalar: u32, priv width: u64 }
+
+priv struct CachedPlan {
+    priv face_id: font.FaceId,
+    priv signature: u64,
+    priv script: Script,
+    priv language: Option<font.Tag>,
+    priv features: Vec<Feature>,
+    priv plan: Plan,
+    priv ascii: AsciiState,
+    priv last_used: u64,
+}
+
+priv struct PureState { priv store: font.Store, priv engine: Engine }
+
+@inline
+priv fn font_error(kind: font.Error.Kind, at: u64) -> Error { .Font(font.Error { kind, at }) }
+
+@inline
+priv fn is_utf8_continuation(byte: u8) -> bool {
+    (byte & UTF8_CONTINUATION_MASK) == UTF8_CONTINUATION_PREFIX
+}
+
+@inline
+priv fn span_fits(offset: u64, len: u64, total: u64) -> bool {
+    offset <= total && len <= total - offset
+}
+
+@inline
+priv fn charge_work(mut work_left: u64, cost: u64) fails { Error } {
+    if cost > work_left { fail .LimitExceeded }
+    work_left -= cost
+}
+
+/// First index in `0..=count` where `predicate` is `false` (all `true` precede all `false`).
+@inline
+priv fn partition_point_index(count: u64, predicate: u64 -> bool) -> u64 {
+    let low: u64 = 0
+    let high = count
+    while low < high {
+        let mid = low + ((high - low) >> 1)
+        if predicate(mid) { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+@inline
+priv fn decode_scalar_at(slice: [u8], position: u64, base: u64) -> DecodedScalar fails { Error } {
+    try {
+        let decoded = std.bytes.decode_utf8_at(slice, position)?
+        let scalar: u32 = decoded.c
+        DecodedScalar { scalar, width: decoded.len }
+    } catch {
+        std.Malformed { at } => fail .InvalidUtf8 { at: base + at },
+    }
+}
+
+@inline
+priv fn plain_glyph(
+    id: font.GlyphId,
+    cluster: u32,
+    x_advance: i32,
+    flags: std.Flags8<Glyph.Flag>,
+) -> Glyph {
+    Glyph { id, cluster, x_advance, y_advance: 0, x_offset: 0, y_offset: 0, flags }
+}
+
+priv fn validate_request(request: Request) -> ValidatedRun fails { Error } {
+    let text_len = request.text.len()
+    if text_len > std.u32.MAX.to_u64() { fail .LimitExceeded }
+    let start = request.start.to_u64()
+    let end = request.end.to_u64()
+    if start > end || end > text_len {
+        fail .InvalidRange { start: request.start, end: request.end, len: text_len }
+    }
+    if request.features.len() > MAX_FEATURES.to_u64() { fail .LimitExceeded }
+    if !std.f32.is_finite(request.size_points) || request.size_points < 0.0 {
+        fail .InvalidSize
+    }
+    let script = Script.from_tag(request.script.to_tag())
+    if script is .Tag { fail .UnsupportedScript(script) }
+    if !(request.direction is .LeftToRight) { fail .UnsupportedDirection(request.direction) }
+    if start < text_len && is_utf8_continuation(request.text[start]) {
+        fail .InvalidUtf8 { at: start }
+    }
+    if end < text_len && is_utf8_continuation(request.text[end]) {
+        fail .InvalidUtf8 { at: end }
+    }
+    if start == end { return ValidatedRun { script, kind: .None, scalar_count: 0 } }
+    scan_run_utf8(request.text[start..end], start, script)?
+}
+
+priv fn scan_run_utf8(slice: [u8], base: u64, script: Script) -> ValidatedRun fails { Error } {
+    let slice_len = slice.len()
+    let max_glyphs = MAX_GLYPHS.to_u64()
+    let position: u64 = 0
+    while position < slice_len {
+        let byte = slice[position]
+        if byte < ASCII_FIRST || byte > ASCII_LAST { break }
+        if position == max_glyphs { fail .LimitExceeded }
+        position += 1
+    }
+    if position == slice_len {
+        return ValidatedRun {
+            script,
+            kind: .Some(.PrintableAscii),
+            scalar_count: slice_len.to_u32(),
+        }
+    }
+    let count = position
+    let fraction_slash = FractionSlash.Absent
+    while position < slice_len {
+        let decoded = decode_scalar_at(slice, position, base)?
+        if decoded.scalar == FRACTION_SLASH { fraction_slash = .Present }
+        count += 1
+        if count > max_glyphs { fail .LimitExceeded }
+        position += decoded.width
+    }
+    ValidatedRun { script, kind: .Some(.General(fraction_slash)), scalar_count: count.to_u32() }
+}
+
+priv fn validate_coordinates(face: font.Face, coordinates: [i16]) fails { Error } {
+    if !coordinates.is_empty() {
+        if (try face.with_coordinates(coordinates)) is .Err(error) { fail .Font(error) }
+    }
+}
+
+@inline
+priv fn feature_position(features: [Feature], tag: u32) -> u64 {
+    partition_point_index(features.len(), { index => features[index].tag.to_u32() < tag })
+}
+
+/// Sorts `features` by tag ascending into `out`, deduplicating so the last entry per tag wins.
+priv fn canonicalize_features_into(features: [Feature], mut out: Vec<Feature>) {
+    out.clear()
+    for feature in features {
+        let tag_raw = feature.tag.to_u32()
+        let count = out.len()
+        let position = feature_position(out.view_of(), tag_raw)
+        if position < count && out[position].tag.to_u32() == tag_raw {
+            out[position] = feature
+        } else {
+            out.push(feature)
+            let cursor = count
+            while cursor > position {
+                let shifted = out[cursor - 1]
+                out[cursor] = shifted
+                cursor -= 1
+            }
+            out[position] = feature
+        }
+    }
+}
+
+@inline
+priv fn hash_u64_le(mut hasher: std.hash.Fnv64, value: u64) {
+    let encoded: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut encoded, 0, value)
+    hasher.update(encoded[0..8])
+}
+
+priv fn hash_table_signature(
+    mut hasher: std.hash.Fnv64,
+    table: Option<[u8]>,
+    prefix_limit: u64,
+) {
+    let .Some(bytes) = table else {
+        let absent: [u8; 1] = [0]
+        hasher.update(absent[0..1])
+        return
+    }
+    let present: [u8; 1] = [1]
+    hasher.update(present[0..1])
+    hash_u64_le(mut hasher, bytes.len())
+    let limit = if bytes.len() < prefix_limit { bytes.len() } else { prefix_limit }
+    if limit > 0 { hasher.update(bytes[0..limit]) }
+}
+
+/// Computes a bounded `std.hash.Fnv64` face signature over glyph count, `units_per_em`, up to the
+/// first 54 bytes of `head`, and the presence and byte length of `head`, `GSUB`, `GPOS`, `GDEF`,
+/// `kern`, `morx`, `mort`, `kerx`, and `trak`.
+priv fn compute_face_signature(face: font.Face) -> u64 {
+    let hasher = std.hash.Fnv64.new()
+    let header_bytes: [u8; 4] = [0; 4]
+    std.bytes.store_u16_le_slice(mut header_bytes, 0, face.glyph_count())
+    std.bytes.store_u16_le_slice(mut header_bytes, 2, face.metrics().units_per_em)
+    hasher.update(header_bytes[0..4])
+    hash_table_signature(
+        mut hasher, face.table_bytes(font.Tag.from_u32(TAG_HEAD)), HEAD_SIGNATURE_BYTES,
+    )
+    for tag in SIGNATURE_TABLE_TAGS {
+        hash_table_signature(mut hasher, face.table_bytes(font.Tag.from_u32(tag)), 0)
+    }
+    hasher.finish()
+}
+
+priv fn next_cache_tick(mut engine: Engine) -> u64 {
+    if engine.clock == std.u64.MAX {
+        let count = engine.plans.len()
+        let ranks: [u64; 64] = [0; 64]
+        for index in 0..count {
+            let current = engine.plans[index].last_used
+            let rank: u64 = 0
+            for other in 0..count {
+                let candidate = engine.plans[other].last_used
+                if candidate < current || (candidate == current && other < index) {
+                    rank += 1
+                }
+            }
+            ranks[index] = rank
+        }
+        for index in 0..count {
+            engine.plans[index].last_used = ranks[index]
+        }
+        engine.clock = count
+    }
+    engine.clock += 1
+    engine.clock
+}
+
+priv fn find_cached_plan(
+    plans: Vec<CachedPlan>,
+    face_id: font.FaceId,
+    signature: u64,
+    script: Script,
+    language: Option<font.Tag>,
+    features: [Feature],
+) -> Option<u64> {
+    for index in 0..plans.len() {
+        if plans[index].face_id == face_id
+            && plans[index].signature == signature
+            && plans[index].script == script
+            && plans[index].language == language
+            && std.slice.eq(plans[index].features.view_of(), features)
+        {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+priv fn least_recently_used_slot(plans: Vec<CachedPlan>) -> u64 {
+    let victim: u64 = 0
+    let oldest = plans[0].last_used
+    for index in 1..plans.len() {
+        if plans[index].last_used < oldest {
+            oldest = plans[index].last_used
+            victim = index
+        }
+    }
+    victim
+}
+
+priv fn ensure_plan(
+    mut engine: Engine,
+    face: font.Face,
+    face_id: font.FaceId,
+    signature: u64,
+    script: Script,
+    language: Option<font.Tag>,
+) -> u64 fails { Error } {
+    let tick = next_cache_tick(mut engine)
+    let hit = find_cached_plan(
+        engine.plans, face_id, signature, script, language, engine.scratch_features.view_of(),
+    )
+    if hit is .Some(slot) {
+        engine.plans[slot].last_used = tick
+        return slot
+    }
+    let plan = build_plan(face, script, language, engine.scratch_features.view_of())?
+    let stored: Vec<Feature> = Vec.with_capacity(engine.scratch_features.len())
+    stored.append_copy(engine.scratch_features)
+    let entry = CachedPlan {
+        face_id, signature, script, language,
+        features: move stored, plan: move plan, ascii: .Unbuilt, last_used: tick,
+    }
+    if engine.plans.len() < MAX_CACHED_PLANS.to_u64() {
+        let slot = engine.plans.len()
+        engine.plans.push(move entry)
+        slot
+    } else {
+        let victim = least_recently_used_slot(engine.plans)
+        engine.plans[victim] = move entry
+        victim
+    }
+}
+
+priv fn engine_shape_into(
+    mut engine: Engine,
+    face: font.Face,
+    request: Request,
+    mut out: Buffer,
+) fails { Error } {
+    let run = validate_request(request)?
+    validate_coordinates(face, request.coordinates)?
+    let units_per_em = face.metrics().units_per_em
+    let .Some(non_empty) = run.kind else {
+        out.glyphs.clear()
+        out.units_per_em = .Some(units_per_em)
+        return
+    }
+    canonicalize_features_into(request.features, mut engine.scratch_features)
+    let signature = compute_face_signature(face)
+    let slot = ensure_plan(mut engine, face, request.face, signature, run.script, request.language)?
+    let fraction_slash = match non_empty {
+        .PrintableAscii => {
+            if engine.plans[slot].ascii is .Unbuilt {
+                let built = build_ascii_state(face, engine.plans[slot].plan)
+                engine.plans[slot].ascii = move built
+            }
+            if emit_ascii_if_ready(
+                engine.plans[slot].ascii, request.text, request.start, request.end,
+                units_per_em, mut out,
+            ) {
+                return
+            }
+            FractionSlash.Absent
+        }
+        .General(slash) => slash,
+    }
+    let scratch = std.mem.replace<Vec<Glyph>>(mut engine.scratch_glyphs, Vec.new())
+    let outcome = try shape_general_into(
+        face, engine.plans[slot].plan, request.text, request.start, request.end,
+        run.scalar_count, fraction_slash, mut scratch,
+    )
+    match outcome {
+        .Ok => {
+            out.glyphs.clear()
+            out.glyphs.append_copy(scratch)
+            out.units_per_em = .Some(units_per_em)
+            engine.scratch_glyphs = move scratch
+        }
+        .Err(error) => {
+            engine.scratch_glyphs = move scratch
+            fail error
+        }
+    }
+}
+
+/// Wraps a new `PureState` in a shared mutex because `layer` bindings reject non-closed nested
+/// calls (`layer_step`).
+priv fn PureState.new_shared(move store: font.Store) -> std.sync.Shared<std.sync.Mutex<PureState>> {
+    std.sync.Shared.new_mutex<PureState>(PureState { store: move store, engine: Engine.new() })
+}
+
+priv fn PureState.metrics(
+    state: PureState,
+    face_id: font.FaceId,
+    coordinates: [i16],
+) -> Result<font.Face.Metrics, Error> {
+    let .Some(face) = state.store.face(face_id) else { return .Err(.UnknownFace(face_id)) }
+    if (try validate_coordinates(face, coordinates)) is .Err(error) { return .Err(error) }
+    .Ok(face.metrics())
+}
+
+priv fn shape_from_store(
+    store: font.Store,
+    mut engine: Engine,
+    request: Request,
+    mut out: Buffer,
+) -> Result<(), Error> {
+    let .Some(face) = store.face(request.face) else { return .Err(.UnknownFace(request.face)) }
+    try engine_shape_into(mut engine, face, request, mut out)
+}
+
+priv fn PureState.shape_into(
+    mut state: PureState,
+    request: Request,
+    mut out: Buffer,
+) -> Result<(), Error> {
+    let engine = std.mem.replace<Engine>(mut state.engine, Engine.new())
+    let result = shape_from_store(state.store, mut engine, request, mut out)
+    state.engine = move engine
+    result
+}
+
+priv fn pure_metrics(
+    shared: std.sync.Shared<std.sync.Mutex<PureState>>,
+    face_id: font.FaceId,
+    coordinates: [i16],
+) -> font.Face.Metrics fails { Error } {
+    let result = std.sync.Shared.with_mutex<PureState, Result<font.Face.Metrics, Error>>(
+        shared,
+        { (mut state: PureState) -> Result<font.Face.Metrics, Error> =>
+            state.metrics(face_id, coordinates)
+        },
+    )
+    match result {
+        .Ok(metrics) => metrics,
+        .Err(error) => fail error,
+    }
+}
+
+priv fn pure_shape_into(
+    shared: std.sync.Shared<std.sync.Mutex<PureState>>,
+    request: Request,
+    mut out: Buffer,
+) fails { Error } {
+    let result = std.sync.Shared.with_mutex<PureState, Result<(), Error>>(
+        shared,
+        { (mut state: PureState) -> Result<(), Error> =>
+            state.shape_into(request, mut out)
+        },
+    )
+    if result is .Err(error) { fail error }
+}
+
+priv fn validate_fixed_config(advance: i32, units_per_em: u16) fails { Error } {
+    if advance < 0 || units_per_em < MIN_UNITS_PER_EM || units_per_em > MAX_UNITS_PER_EM {
+        fail .InvalidSize
+    }
+}
+
+priv fn fixed_metrics(
+    advance: i32,
+    units_per_em: u16,
+    coordinates: [i16],
+) -> font.Face.Metrics fails { Error } {
+    validate_fixed_config(advance, units_per_em)?
+    if !coordinates.is_empty() { fail font_error(.UnsupportedVariation, 0) }
+    let upem = units_per_em.to_i32()
+    font.Face.Metrics {
+        units_per_em,
+        ascent: (upem * 800) / 1000,
+        descent: -((upem * 200) / 1000),
+        line_gap: 0,
+        cap_height: (upem * 700) / 1000,
+        x_height: (upem * 500) / 1000,
+        underline_offset: -((upem * 100) / 1000),
+        underline_thickness: (upem * 50) / 1000,
+        strikeout_offset: (upem * 250) / 1000,
+        strikeout_thickness: (upem * 50) / 1000,
+    }
+}
+
+priv fn fixed_shape_into(
+    advance: i32,
+    units_per_em: u16,
+    request: Request,
+    mut out: Buffer,
+) fails { Error } {
+    validate_fixed_config(advance, units_per_em)?
+    let run = validate_request(request)?
+    if !request.coordinates.is_empty() { fail font_error(.UnsupportedVariation, 0) }
+    out.glyphs.clear()
+    out.glyphs.reserve(run.scalar_count.to_u64())
+    let start = request.start.to_u64()
+    let slice = request.text[start..request.end.to_u64()]
+    let empty_flags = std.Flags8.empty<Glyph.Flag>()
+    let position: u64 = 0
+    while position < slice.len() {
+        let decoded = decode_scalar_at(slice, position, start)?
+        let id = font.GlyphId.from_u32(decoded.scalar) ?? font.GlyphId.NOTDEF
+        out.glyphs.push(plain_glyph(id, (start + position).to_u32(), advance, empty_flags))
+        position += decoded.width
+    }
+    out.units_per_em = .Some(units_per_em)
+}
