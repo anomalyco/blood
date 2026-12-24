@@ -2855,5 +2855,12 @@ commit_all r44 edit-own-doc
 check_select r44 "non-.blood edit under compiler/own/ selects nothing" HEAD~1 HEAD 0 <<'EOF'
 EOF
 
+put_file r44 compiler/prove/domain_tests.blood 'test "dom2" {}'
+commit_all r44 edit-prove-test
+check_select r44 "compiler/prove/ test-file edit expands full prefix (matching std/crypto/)" HEAD~1 HEAD 0 <<'EOF'
+compiler/prove/bir/verify_tests.blood
+compiler/prove/domain_tests.blood
+EOF
+
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
