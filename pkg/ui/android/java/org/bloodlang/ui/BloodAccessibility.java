@@ -1,10 +1,12 @@
 package org.bloodlang.ui;
 
 import android.graphics.Rect;
+import android.graphics.Region;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewParent;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityManager;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -39,7 +41,11 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
 
     private final BloodView host;
     private final AccessibilityManager manager;
-    private final AccessibilityManager.AccessibilityStateChangeListener listener = this::enable;
+    private final AccessibilityManager.AccessibilityStateChangeListener listener = active -> {
+        boolean hadFocus = this.focused != 0;
+        enable(active);
+        if (!active && hadFocus) refreshFocus();
+    };
     private LinkedHashMap<Integer, Node> nodes = new LinkedHashMap<>();
     private final ArrayList<Long> openers = new ArrayList<>();
     private byte[] last;
@@ -123,7 +129,8 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
             if (focus == n.key) input = n.id;
             current.put(n.id, n);
         }
-        if (!current.containsKey(focused)) clearFocus();
+        Node previousFocus = focused == 0 ? null : nodes.get(focused);
+        boolean focusCleared = !current.containsKey(focused) && clearFocus();
         if (!current.containsKey(hovered)) hovered = 0;
         LinkedHashMap<Integer, Node> before = nodes;
         nodes = current;
@@ -137,13 +144,20 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         }
         host.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
         if (input != oldInput && input != 0) emit(input, AccessibilityEvent.TYPE_VIEW_FOCUSED);
+        boolean restored = false;
         if (restore != 0) {
             for (Node n : nodes.values()) {
                 if (n.key == restore) {
-                    performAction(n.id, ACTION_ACCESSIBILITY_FOCUS, null);
+                    restored = performAction(n.id, ACTION_ACCESSIBILITY_FOCUS, null);
                     break;
                 }
             }
+        }
+        if (!restored) {
+            Node currentFocus = focused == 0 ? null : nodes.get(focused);
+            boolean moved = currentFocus != null
+                    && (previousFocus == null || !previousFocus.bounds.equals(currentFocus.bounds));
+            if (focusCleared || moved) refreshFocus();
         }
     }
 
@@ -250,9 +264,30 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         host.getParent().requestSendAccessibilityEvent(host, e);
     }
 
-    private void clearFocus() {
-        if (focused != 0) emit(focused, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED);
+    private boolean clearFocus() {
+        if (focused == 0) return false;
+        int previous = focused;
         focused = 0;
+        emit(previous, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED);
+        return true;
+    }
+
+    void excludeFocus(Region region) {
+        if (!enabled || focused == 0) return;
+        Node n = nodes.get(focused);
+        if (n == null || n.bounds.isEmpty()) return;
+        Rect visible = new Rect(0, 0, host.getWidth(), host.getHeight());
+        if (!visible.intersect(n.bounds)) return;
+        int[] xy = new int[2];
+        host.getLocationInWindow(xy);
+        visible.offset(xy[0], xy[1]);
+        region.op(visible, Region.Op.DIFFERENCE);
+    }
+
+    private void refreshFocus() {
+        host.invalidate();
+        ViewParent parent = host.getParent();
+        if (parent != null) parent.requestTransparentRegion(host);
     }
 
     boolean explore(MotionEvent event) {
@@ -277,10 +312,11 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
             clearFocus();
             focused = id;
             emit(id, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED);
+            refreshFocus();
             return true;
         }
         if (action == ACTION_CLEAR_ACCESSIBILITY_FOCUS && focused == id) {
-            clearFocus();
+            if (clearFocus()) refreshFocus();
             return true;
         }
         if ((n.flags & 8) != 0) return false;

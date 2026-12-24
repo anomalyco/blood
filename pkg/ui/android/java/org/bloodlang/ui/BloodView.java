@@ -3,6 +3,7 @@ package org.bloodlang.ui;
 import android.annotation.TargetApi;
 import android.content.Context;
 import android.graphics.Insets;
+import android.graphics.Region;
 import android.hardware.SensorManager;
 import android.hardware.display.DisplayManager;
 import android.view.Display;
@@ -425,6 +426,12 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     @Override public android.view.accessibility.AccessibilityNodeProvider getAccessibilityNodeProvider() {
         return reader != null && reader.enabled ? reader : null;
+    }
+
+    @Override public boolean gatherTransparentRegion(Region region) {
+        boolean opaque = super.gatherTransparentRegion(region);
+        if (region != null && reader != null) reader.excludeFocus(region);
+        return opaque;
     }
 
     @Override public boolean dispatchHoverEvent(MotionEvent event) {
