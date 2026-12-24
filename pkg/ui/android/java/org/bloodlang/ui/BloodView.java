@@ -411,7 +411,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         else owner.post(() -> dispatch(owner, kind, mods, a, b, ns, bytes));
     }
 
-    private void dispatch(Handler owner, int kind, int mods, int a, int b, long ns, byte[] bytes) {
+    private int dispatch(Handler owner, int kind, int mods, int a, int b, long ns, byte[] bytes) {
         int flags = event(token, kind, mods, a, b, ns, bytes, null);
         if ((flags & SNAPSHOT) != 0) snapshot();
         reportBack(owner, flags);
@@ -419,6 +419,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if ((flags & FRAME) != 0) post(() -> {
             if (worker == owner) requestFrame();
         });
+        return flags;
     }
 
     private void reportBack(Handler owner, int flags) {
@@ -470,7 +471,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         boolean[] live = surfaceLive;
         Handler owner = worker;
         owner.post(() -> {
-            if (visible && ready) advanceFling(ns);
+            if (visible && ready) advanceFling(owner, ns);
             boolean moving = !fling.isFinished();
             int flags = visible && ready && configured ? event(token, TICK, 0, 0, 0, ns, null, live) : 0;
             if ((flags & SNAPSHOT) != 0) snapshot();
@@ -517,12 +518,19 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         dragging = scrolling = scrubbing = false;
     }
 
-    private void advanceFling(long ns) {
+    private void advanceFling(Handler owner, long ns) {
         if (fling.isFinished()) return;
         fling.computeScrollOffset();
         int nextX = fling.getCurrX(), nextY = fling.getCurrY();
+        if (!fling.isFinished() && nextX == flingX && nextY == flingY) return;
         int phase = fling.isFinished() ? ENDED : CHANGED;
-        send(SCROLL, PRECISE | phase << 19, dp(nextX - flingX), dp(nextY - flingY), ns, null);
+        int flags = dispatch(owner, SCROLL, PRECISE | phase << 19,
+                dp(nextX - flingX), dp(nextY - flingY), ns, null);
+        // No paint requested for a nonzero delta: the list hit its limit.
+        if (phase == CHANGED && (flags & FRAME) == 0) {
+            fling.forceFinished(true);
+            send(SCROLL, PRECISE | ENDED << 19, 0, 0, ns, null);
+        }
         flingX = nextX;
         flingY = nextY;
     }
@@ -540,6 +548,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 handleTouch(copy);
                 copy.recycle();
             });
+            // Schedule this refresh while the worker handles the input.
+            requestFrame();
         });
         return true;
     }
