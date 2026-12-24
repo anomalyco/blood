@@ -128,7 +128,7 @@ code fades in place and the benchmark chart shows the final values.
 
 `timings.ts` pins the `anomalyco/blood-benchmarks` receipts by commit and
 SHA-256, checks parity, lock, hardware, run count (`>= 10`), interleaved order
-(`ABBA`/`random`), `max_load <= 0.5`, and both time and CPU-cycle verdicts,
+(`ABBA`/`random`), `0 < max_load <= 0.5`, and both time and CPU-cycle verdicts,
 caches them outside the served directory, and writes `results.json`.
 A receipt whose command repeats the work has a pass pattern, and its median
 wall time is divided by that count. The `size` tab

@@ -90,9 +90,16 @@ export async function benchmarks(cache: string) {
       throw Error(`zlib size: l${level}`)
     return 100*(blood/rival-1)
   }
+  const roundTenth = (pct: number) => Math.round(pct * 10) / 10
   const change = (level: number) => {
-    const pct = sizePct(level)
-    return `level ${level}, ${pct>0?"+":"−"}${Math.abs(pct).toFixed(1)}%`
+    const pct = roundTenth(sizePct(level))
+    const sign = pct > 0 ? "+" : pct < 0 ? "−" : ""
+    return `level ${level}, ${sign}${Math.abs(pct).toFixed(1)}%`
+  }
+  const sizePhrase = (level: number) => {
+    const pct = roundTenth(sizePct(level))
+    if (pct === 0) return "the same size"
+    return `${Math.abs(pct).toFixed(1)}% ${pct < 0 ? "smaller" : "larger"}`
   }
   if (!image.parity.decode_all_6_maxd0_sse0) throw Error("image parity")
   const pictures = (label: string, id: string, rival: string) => versus(label, image.runs[id], "blood-image", rival, passPatterns.image)
@@ -112,7 +119,7 @@ export async function benchmarks(cache: string) {
       tool("sum a column, gawk", "bawk_tsv_sum", "bawk", "gawk"),
       tool("sum a column, mawk", "bawk_tsv_sum", "bawk", "mawk"),
     ]},
-    compression: {l6SizePct: sizePct(6), rows:[
+    compression: {l6Size: sizePhrase(6), rows:[
       ...[1,6,9].map(n => versus(change(n), zlib.runs[`zlib_compress_l${n}`], "blood-deflate", "libdeflate", passPatterns.zlib)),
       versus("decompress", zlib.runs.zlib_decompress, "blood-deflate", "libdeflate", passPatterns.zlib),
     ]},

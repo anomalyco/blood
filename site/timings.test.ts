@@ -9,15 +9,13 @@ test("the results keep every loss and tie", () => {
   expect(losses).toEqual([[],[],[],[],[],[],[]])
   expect(report.compression.rows.map(r => r.label)).toEqual(
     ["level 1, +4.3%","level 6, −1.1%","level 9, −2.3%","decompress"])
-  expect(Number.isFinite(report.compression.l6SizePct)).toBe(true)
-  expect(report.compression.l6SizePct).toBeLessThan(0)
-  expect(`${Math.abs(report.compression.l6SizePct).toFixed(1)}% smaller`).toBe("1.1% smaller")
+  expect(report.compression.l6Size).toBe("1.1% smaller")
   for (const {rows} of [...suites, report.size]) for (const {label} of rows) expect(label.length).toBeLessThanOrEqual(22)
 })
 
 const arm = {name:"blood", is_baseline:true, disqualified:false, stats:{median_s:1}, hw:{cycles_median:1}, parity:{matches_baseline:true}, speedup:null}
 const rival = {...arm, name:"c", is_baseline:false, stats:{median_s:2}, hw:{cycles_median:2}, speedup:{Slower:{ratio:.5,ci_lo:.4,ci_hi:.6}}}
-const run: Run = {host:{os:"Linux",arch:"x86_64"}, parity_checked:true, parity_ok:true, config:{runs:10,locked:true,hw:true,order:"ABBA",max_load:0.5}, results:[arm,rival]}
+const run: Run = {host:{os:"Linux",arch:"x86_64"}, parity_checked:true, parity_ok:true, config:{runs:10,locked:true,hw:true,order:"ABBA",max_load:0.25}, results:[arm,rival]}
 test("refuse unchecked, unlocked or disqualified results, and call a tie a tie", () => {
   expect(versus("x",run,"blood","c")).toEqual({label:"x",blood:1000,rival:2000,tie:false})
   for (const cfg of [{runs:12}, {order:"random"}, {max_load:0.5}])

@@ -109,8 +109,6 @@ type Suite = "grep" | "tools" | "json" | "compression" | "numbers" | "images" | 
 type Row = (typeof results)[Suite]["rows"][number]
 type Value = {n:number, d:number, suffix:string}
 const isWin = (r: Row) => !r.tie && r.blood < r.rival
-const l6Pct = results.compression.l6SizePct
-const l6Delta = l6Pct < 0 ? `${Math.abs(l6Pct).toFixed(1)}% smaller` : l6Pct > 0 ? `${l6Pct.toFixed(1)}% larger` : "the same size"
 const time = (ms: number): Value => ms<10 ? {n:ms,d:2,suffix:" ms"} : ms<1000 ? {n:ms,d:1,suffix:" ms"} : {n:ms/1000,d:2,suffix:" s"}
 const bytes = (n: number): Value => n<1e6 ? {n:n/1000,d:0,suffix:" kB"} : {n:n/1e6,d:1,suffix:" MB"}
 const suites: {id:Suite, tab:string, rival:string, rows:string, headline:number, text:string}[] = [
@@ -121,7 +119,7 @@ const suites: {id:Suite, tab:string, rival:string, rows:string, headline:number,
   {id:"json", tab:"JSON", rival:"simdjson", rows:"file", headline:0,
     text:"faster than simdjson on the gsoc JSON stream."},
   {id:"compression", tab:"zlib", rival:"libdeflate", rows:"level, file size", headline:1,
-    text:`faster than libdeflate at level 6. the file is ${l6Delta}.`},
+    text:`faster than libdeflate at level 6. the file is ${results.compression.l6Size}.`},
   {id:"numbers", tab:"floats", rival:"fast_float", rows:"file", headline:0,
     text:"faster than fast_float at parsing map coordinates with identical results."},
   {id:"images", tab:"images", rival:"library", rows:"4K image, library", headline:0,
