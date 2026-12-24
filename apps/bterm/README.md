@@ -40,7 +40,7 @@ blood build --dev bterm.main -o /tmp/bterm
 - `--allow-private-ips` — Allow loopback/private IP addresses with `--ws`
 - `--cmd <command>` — Run a non-empty shell command instead of the default/login shell (empty exits `2`)
 - `--dir <path>` — Start the shell in the given working directory
-- `--config <path>` — Load and save TOML configuration at `<path>` (interactive and `--demo`; ignored by `--ws` and non-demo `--screenshot`)
+- `--config <path>` — Load and save TOML configuration at `<path>` (interactive and `--demo`; `--ws` and non-demo `--screenshot` read only `clipboard_write`)
 - `--dark` / `--light` — Override the configured theme with Blood Dark or Blood Light
 - `--cols <n>` / `--rows <n>` — Target column/row count (default `100`x`30`; interactive windows resize after font measurement)
 - `--screenshot <path>` — Render one headless 2x PNG and exit
@@ -75,8 +75,9 @@ blood build --dev bterm.main -o /tmp/bterm
   POSIX (with an automatic inline polling fallback on Windows, single-worker pools, failed
   `Poll` setup, or inline-executed forks). `--ws` (keeping strict remote lockout:
   `allow_local_reveal = false` and no local Kitty `t=f`/`t=t`/`t=s` transfers) and `--cmd --screenshot`
-  (non-demo `--screenshot`) runs use the dedicated single-pane runner (`dm_run_single`) and ignore
-  `--config`.
+  (non-demo `--screenshot`) runs use the dedicated single-pane runner (`dm_run_single`), which
+  reads only `clipboard_write` from `--config` (or the default config path) and ignores other
+  config settings.
 - **Configuration & hot-reload:** by default `bterm` loads and saves its TOML config at
   `$XDG_CONFIG_HOME/bterm/config.toml` or `~/.config/bterm/config.toml` (`%APPDATA%\bterm\config.toml`
   on Windows), or the path passed to `--config`. Interactive edits in Settings persist via
