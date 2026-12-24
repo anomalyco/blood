@@ -80,8 +80,12 @@ through to the View. On `ui.android.EV_EDGES`, decode the byte payload with
 can use `edges.combined()` or handle each source separately. API 30+ reports
 animated insets. Older releases provide stable bars and a bottom keyboard
 estimate from window insets. `ui.android.EV_PINCH` carries the distance ratio
-as float bits in `mods` and the center in `a,b` (1/16 dp). Handle these two
-events before routing common window events.
+as float bits in `mods` and the center in `a,b` (1/16 dp). A new pair
+starts with an empty payload and ratio 1. On movement, the payload holds the
+signed center displacement since the preceding event as little-endian i32
+x and y (1/16 dp). Apply this even when the ratio is 1. Lifting a finger
+ends the pair; the remaining finger cannot tap. Handle these two events
+before routing common window events.
 
 ## Touch gestures
 

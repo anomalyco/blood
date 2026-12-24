@@ -10,7 +10,6 @@ import android.os.Parcelable;
 import android.view.Choreographer;
 import android.view.DisplayCutout;
 import android.view.MotionEvent;
-import android.view.ScaleGestureDetector;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -50,7 +49,6 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private static final int PRECISE = 1 << 22;
     private final Choreographer clock = Choreographer.getInstance();
     private final ViewConfiguration config;
-    private final ScaleGestureDetector scale;
     private final OverScroller fling;
     private volatile Handler worker;
     private HandlerThread thread;
@@ -72,14 +70,6 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         super(context);
         config = ViewConfiguration.get(context);
         fling = new OverScroller(context);
-        scale = new ScaleGestureDetector(context, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
-            @Override public boolean onScale(ScaleGestureDetector detector) {
-                send(PINCH, Float.floatToIntBits(detector.getScaleFactor()),
-                        dp(detector.getFocusX()), dp(detector.getFocusY()), detector.getEventTime() * 1000000L, null);
-                return true;
-            }
-        });
-        scale.setQuickScaleEnabled(false);
         SurfaceView canvas = new SurfaceView(context);
         canvas.getHolder().addCallback(this);
         addView(canvas, LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT);
@@ -468,6 +458,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             velocity.recycle();
             velocity = null;
         }
+        span = 0;
         dragging = scrolling = scrubbing = false;
     }
 
@@ -498,6 +489,32 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         return true;
     }
 
+    private float span;
+    private int centerX, centerY;
+    private void pinch(MotionEvent e, long ns) {
+        int action = e.getActionMasked();
+        if (e.getPointerCount() != 2 || action == MotionEvent.ACTION_POINTER_UP ||
+                action == MotionEvent.ACTION_CANCEL) {
+            span = 0;
+            return;
+        }
+        float dx = e.getX(1) - e.getX(0);
+        float dy = e.getY(1) - e.getY(0);
+        float next = (float)Math.hypot(dx, dy);
+        float ratio = span > 0 && next > 0 ? next / span : 1;
+        int cx = dp(e.getX(0) + dx / 2);
+        int cy = dp(e.getY(0) + dy / 2);
+        byte[] pan = null;
+        if (action == MotionEvent.ACTION_MOVE && span > 0) {
+            pan = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+                    .putInt(cx - centerX).putInt(cy - centerY).array();
+        }
+        span = next;
+        centerX = cx;
+        centerY = cy;
+        send(PINCH, Float.floatToIntBits(ratio), cx, cy, ns, pan);
+    }
+
     private void handleTouch(MotionEvent e) {
         long ns = e.getEventTime() * 1000000L;
         int action = e.getActionMasked();
@@ -508,13 +525,15 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             velocity = VelocityTracker.obtain();
             send(DOWN, 0, dp(x), dp(y), ns, null);
         }
-        scale.onTouchEvent(e);
+        if (action == MotionEvent.ACTION_POINTER_DOWN) cancelTouch(ns);
+        if (e.getPointerCount() > 1) {
+            pinch(e, ns);
+            return;
+        }
         if (velocity == null) return;
         velocity.addMovement(e);
         if (action == MotionEvent.ACTION_CANCEL) cancelTouch(ns);
-        else if (action == MotionEvent.ACTION_POINTER_DOWN) {
-            cancelTouch(ns);
-        } else if (action == MotionEvent.ACTION_MOVE) {
+        else if (action == MotionEvent.ACTION_MOVE) {
             float dx = e.getX() - x, dy = e.getY() - y;
             if (!scrolling && !scrubbing) {
                 if (Math.hypot(dx, dy) <= config.getScaledTouchSlop()) return;
