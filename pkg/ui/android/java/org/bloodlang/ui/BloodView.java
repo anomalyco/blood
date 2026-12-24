@@ -44,8 +44,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     private static final int TICK = 1, RESIZE = 2, MOVE = 3, DOWN = 4, UP = 5, SCROLL = 6;
     private static final int BLUR = 12, FOCUS = 13;
-    private static final int EDGES = 257, PINCH = 259;
+    private static final int EDGES = 257, PINCH = 259, IME = 268;
     private static final int FRAME = 1, SNAPSHOT = 4, DRAGGING = 16, BACK = 32, CAPTURE = 64;
+    private static final int PREVIEW = 128, BACK_GESTURE = 267;
     private static final int BEGAN = 2, CHANGED = 3, ENDED = 5, CANCELLED = 6;
     private static final int PRECISE = 1 << 22;
     private final Choreographer clock = Choreographer.getInstance();
@@ -89,19 +90,45 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private void observeAnimations() {
         setWindowInsetsAnimationCallback(new WindowInsetsAnimation.Callback(
                 WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+            private WindowInsetsAnimation keyboard;
+            private int low, high;
+
+            private void reportKeyboard(WindowInsets current, int phase) {
+                if (!ready || current == null) return;
+                int nav = current.getInsets(WindowInsets.Type.navigationBars()).bottom;
+                int ime = current.getInsets(WindowInsets.Type.ime()).bottom;
+                int height = dp(Math.max(0, ime - nav));
+                byte[] upper = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
+                        .putInt(dp(Math.max(0, high - nav))).array();
+                send(IME, phase, height, dp(Math.max(0, low - nav)), System.nanoTime(), upper);
+            }
+
             @Override public void onPrepare(WindowInsetsAnimation animation) {
                 animations++;
             }
+            @Override public WindowInsetsAnimation.Bounds onStart(WindowInsetsAnimation animation,
+                    WindowInsetsAnimation.Bounds bounds) {
+                if ((animation.getTypeMask() & WindowInsets.Type.ime()) != 0) {
+                    keyboard = animation;
+                    low = bounds.getLowerBound().bottom;
+                    high = bounds.getUpperBound().bottom;
+                }
+                return bounds;
+            }
             @Override public WindowInsets onProgress(WindowInsets current, List<WindowInsetsAnimation> running) {
                 updateEdges(current);
+                if (keyboard != null && running.contains(keyboard)) reportKeyboard(current, 1);
                 return current;
             }
             @Override public void onEnd(WindowInsetsAnimation animation) {
+                if (keyboard == animation) {
+                    keyboard = null;
+                    reportKeyboard(getRootWindowInsets(), 0);
+                }
                 if (--animations == 0) updateEdges(getRootWindowInsets());
             }
         });
     }
-
     @Override protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         if (thread == null) {
@@ -218,7 +245,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     @Override protected void onDetachedFromWindow() {
-        canGoBack = backDown = false;
+        backMode = 0;
+        backDown = false;
         updateBack();
         stopFrames();
         Handler owner = worker;
@@ -227,7 +255,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             snapshot();
             if (token != 0) close(token);
             token = 0;
-            requestedBack = false;
+            requestedBack = 0;
             main.post(() -> {
                 // A quick reattach queues open behind close on this same thread.
                 if (worker == null && thread == owner.getLooper().getThread()) {
@@ -370,6 +398,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     // a frame that includes the Tab installs the new Editable on this thread.
     private final ArrayDeque<KeyEvent> pendingKeys = new ArrayDeque<>();
     private boolean changingFocus;
+    private long lastNavigationKey;
 
     void tab(boolean reverse) {
         navigate(reverse ? 2 : 0, System.nanoTime());
@@ -382,16 +411,47 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     private void resumeKeys() {
+        lastNavigationKey = android.os.SystemClock.uptimeMillis();
         changingFocus = false;
         while (!changingFocus && !pendingKeys.isEmpty()) dispatchKeyEvent(pendingKeys.removeFirst());
     }
 
-    private boolean canGoBack;
-    private boolean requestedBack;
+    private int backMode;
+    private int requestedBack;
     private boolean backDown;
     private android.window.OnBackInvokedCallback backCallback;
 
-    private void back() {
+    // Only loaded on Android 14+, where Android supplies gesture progress.
+    private final class Preview implements android.window.OnBackAnimationCallback {
+        private int edge = -1;
+
+        private void move(int phase, android.window.BackEvent event) {
+            if ((backMode & PREVIEW) == 0) return;
+            int side = event.getSwipeEdge();
+            if (side != android.window.BackEvent.EDGE_LEFT && side != android.window.BackEvent.EDGE_RIGHT) return;
+            edge = side;
+            send(BACK_GESTURE, phase, Math.round(event.getProgress() * 10000), edge, System.nanoTime(), null);
+        }
+
+        @Override public void onBackStarted(android.window.BackEvent event) { move(BEGAN, event); }
+        @Override public void onBackProgressed(android.window.BackEvent event) { move(CHANGED, event); }
+
+        @Override public void onBackCancelled() {
+            if (edge != -1) send(BACK_GESTURE, CANCELLED, 0, edge, System.nanoTime(), null);
+            edge = -1;
+        }
+
+        @Override public void onBackInvoked() {
+            back(edge);
+            edge = -1;
+        }
+    }
+
+    private void back(int edge) {
+        if ((backMode & PREVIEW) != 0) {
+            send(BACK_GESTURE, ENDED, 10000, edge, System.nanoTime(), null);
+            return;
+        }
         long time = System.nanoTime();
         send(7, 0, 27, KeyEvent.KEYCODE_BACK, time, null);
         send(18, 0, 27, KeyEvent.KEYCODE_BACK, time, null);
@@ -401,9 +461,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (Build.VERSION.SDK_INT < 33) return;
         android.window.OnBackInvokedDispatcher dispatcher = findOnBackInvokedDispatcher();
         if (dispatcher == null) return;
-        if (canGoBack && visible) {
+        if (backMode != 0 && visible) {
             if (backCallback != null) return;
-            backCallback = this::back;
+            backCallback = Build.VERSION.SDK_INT >= 34 ? new Preview() : () -> back(-1);
             dispatcher.registerOnBackInvokedCallback(
                     android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback);
         } else if (backCallback != null) {
@@ -413,8 +473,12 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     @Override public boolean dispatchKeyEventPreIme(KeyEvent e) {
-        // Keep physical keys out of the old input connection while Tab changes fields.
-        if (changingFocus && e.getKeyCode() != KeyEvent.KEYCODE_BACK) {
+        // restartInput is asynchronous. Keep a rapid sequence of navigation
+        // keys and the following keystroke together in the new EditText.
+        boolean burst = editor.hasFocus() && e.getEventTime() - lastNavigationKey < ViewConfiguration.getDoubleTapTimeout();
+        if (burst && !e.isPrintingKey()) lastNavigationKey = e.getEventTime();
+        if (e.getKeyCode() == KeyEvent.KEYCODE_TAB ||
+                ((changingFocus || burst) && e.getKeyCode() != KeyEvent.KEYCODE_BACK)) {
             return dispatchKeyEvent(e);
         }
         return super.dispatchKeyEventPreIme(e);
@@ -423,12 +487,12 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
         if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) {
             if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0) {
-                backDown = canGoBack;
+                backDown = backMode != 0;
             }
             if (!backDown) return super.dispatchKeyEvent(e);
             if (e.getAction() == KeyEvent.ACTION_UP) {
                 backDown = false;
-                if (!e.isCanceled()) back();
+                if (!e.isCanceled()) back(-1);
             }
             return true;
         }
@@ -487,12 +551,12 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     private void reportBack(Handler owner, int flags) {
-        boolean enabled = (flags & BACK) != 0;
+        int enabled = flags & (BACK | PREVIEW);
         if (enabled != requestedBack) {
             requestedBack = enabled;
             main.post(() -> {
                 if (worker != owner) return;
-                canGoBack = enabled;
+                backMode = enabled;
                 updateBack();
             });
         }
@@ -537,6 +601,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     private void drawFrame(long ns) {
+        flushMove();
         scheduled = pending = false;
         inFlight = true;
         boolean afterTab = changingFocus;
@@ -571,6 +636,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private int flingX, flingY;
 
     private void stopTouch() {
+        if (latestMove != null) {
+            latestMove.recycle();
+            latestMove = null;
+        }
         long ns = System.nanoTime();
         if (worker != null) worker.post(() -> cancelTouch(ns));
     }
@@ -607,9 +676,39 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         flingY = nextY;
     }
 
+    // Keep the samples for VelocityTracker, but deliver a single displacement
+    // to Blood per refresh. A terminal event must never pass a pending move.
+    private MotionEvent latestMove;
+
+    private void flushMove() {
+        if (latestMove == null) return;
+        MotionEvent move = latestMove;
+        latestMove = null;
+        postTouch(move);
+    }
+
     @Override public boolean onTouchEvent(MotionEvent e) {
         if (!ready) return false;
-        MotionEvent copy = MotionEvent.obtain(e);
+        if (e.getActionMasked() == MotionEvent.ACTION_MOVE && e.getPointerCount() == 1) {
+            if (latestMove != null) {
+                for (int i = 0; i < e.getHistorySize(); i++) {
+                    latestMove.addBatch(e.getHistoricalEventTime(i), e.getHistoricalX(i),
+                            e.getHistoricalY(i), e.getHistoricalPressure(i), e.getHistoricalSize(i), e.getMetaState());
+                }
+                latestMove.addBatch(e.getEventTime(), e.getX(), e.getY(), e.getPressure(), e.getSize(), e.getMetaState());
+                return true;
+            }
+            latestMove = MotionEvent.obtain(e);
+            requestFrame();
+            return true;
+        }
+        flushMove();
+        postTouch(MotionEvent.obtain(e));
+        requestFrame();
+        return true;
+    }
+
+    private void postTouch(MotionEvent copy) {
         Handler owner = worker;
         editor.afterTyping(() -> {
             if (worker != owner || !ready) {
@@ -620,10 +719,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 handleTouch(copy);
                 copy.recycle();
             });
-            // Schedule this refresh while the worker handles the input.
-            requestFrame();
         });
-        return true;
     }
 
     private float span;
@@ -652,6 +748,24 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         send(PINCH, Float.floatToIntBits(ratio), cx, cy, ns, pan);
     }
 
+    private void moveTouch(MotionEvent e, long ns) {
+        float dx = e.getX() - x, dy = e.getY() - y;
+        if (!scrolling && !scrubbing) {
+            if (Math.hypot(dx, dy) <= config.getScaledTouchSlop()) return;
+            scrubbing = dragging && Math.abs(dx) >= Math.abs(dy);
+            if (dragging && !scrubbing) send(BLUR, 0, 0, 0, ns, null);
+        }
+        if (scrubbing) {
+            send(MOVE, 0, dp(e.getX()), dp(e.getY()), ns, null);
+        } else {
+            send(SCROLL, PRECISE | (scrolling ? CHANGED : BEGAN) << 16,
+                    dp(e.getX()) - dp(x), dp(e.getY()) - dp(y), ns, null);
+            scrolling = true;
+            x = e.getX();
+            y = e.getY();
+        }
+    }
+
     private void handleTouch(MotionEvent e) {
         long ns = e.getEventTime() * 1000000L;
         int action = e.getActionMasked();
@@ -670,22 +784,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (velocity == null) return;
         velocity.addMovement(e);
         if (action == MotionEvent.ACTION_CANCEL) cancelTouch(ns);
-        else if (action == MotionEvent.ACTION_MOVE) {
-            float dx = e.getX() - x, dy = e.getY() - y;
-            if (!scrolling && !scrubbing) {
-                if (Math.hypot(dx, dy) <= config.getScaledTouchSlop()) return;
-                scrubbing = dragging && Math.abs(dx) >= Math.abs(dy);
-                if (dragging && !scrubbing) send(BLUR, 0, 0, 0, ns, null);
-            }
-            if (scrubbing) {
-                send(MOVE, 0, dp(e.getX()), dp(e.getY()), ns, null);
-            } else {
-                send(SCROLL, PRECISE | (scrolling ? CHANGED : BEGAN) << 16, dp(dx), dp(dy), ns, null);
-                scrolling = true;
-                x = e.getX();
-                y = e.getY();
-            }
-        } else if (action == MotionEvent.ACTION_UP) {
+        else if (action == MotionEvent.ACTION_MOVE) moveTouch(e, ns);
+        else if (action == MotionEvent.ACTION_UP) {
+            // A quick swipe may arrive as just DOWN and UP.
+            if (!scrubbing && (e.getX() != x || e.getY() != y)) moveTouch(e, ns);
             if (scrolling) {
                 send(SCROLL, PRECISE | ENDED << 16, 0, 0, ns, null);
                 velocity.computeCurrentVelocity(1000, config.getScaledMaximumFlingVelocity());

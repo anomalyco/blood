@@ -90,6 +90,13 @@ x and y (1/16 dp). Apply this even when the ratio is 1. Lifting a finger
 ends the pair; the remaining finger cannot tap. Handle these two events
 before routing common window events.
 
+During a keyboard animation on API 30+, `ui.android.EV_IME` reports each
+Android sample. `a` is the current height, `b` the lower bound and the
+payload a little-endian u32 upper bound, all above navigation in sixteenths
+of a dp. `mods` is 1 during motion and 0 at the end. Follow the current
+height directly, including reversals. Keep using `EV_EDGES` for initial
+layout and changes outside animations.
+
 ## Touch gestures
 
 For a control such as a selection handle, return `ui.android.REQ_CAPTURE`
@@ -112,6 +119,15 @@ The keyboard gets Back first. With the keyboard closed, the View queues
 Escape down and up on the app thread. Android can decide where Back goes
 even if that thread is busy. At the root, omit the bit so Android handles
 leaving the Activity with its normal animation.
+
+For interactive previews, return `ui.android.REQ_BACK_PREVIEW` instead of
+`REQ_BACK` until the layer closes. Handle `ui.android.EV_BACK` on the app
+thread. On Android 14+ a swipe sends `BACK_START`, then `BACK_PROGRESS`,
+then `BACK_CANCEL` or `BACK_COMMIT` in `mods`. The progress is
+`a.to_f32() / 10000.0` and `b` is the swipe edge (0 left, 1 right).
+Restore the layer on cancel. Dismiss it only on commit, which can also
+arrive alone with edge -1 for buttons and older Android versions. These
+callbacks replace the Escape pair. Request a frame for each visual update.
 
 ### NativeActivity
 
