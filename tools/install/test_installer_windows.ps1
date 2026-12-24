@@ -363,6 +363,34 @@ try {
         Assert-True ($parseErrors.Count -eq 0) "AST parse 0 syntax errors: $($pf.Name)"
     }
 
+    # Comment-based help must stay attached (a blank line after #Requires is required by Get-Help).
+    foreach ($helpFile in @($installScript, $uninstallScript)) {
+        $helpObj = Get-Help ([System.Management.Automation.WildcardPattern]::Escape($helpFile))
+        $helpLeaf = [System.IO.Path]::GetFileName($helpFile)
+        $helpDesc = ""
+        $helpExCount = 0
+        $helpSyn = ""
+        if ($null -ne $helpObj -and $helpObj -isnot [string]) {
+            $descProp = $helpObj.PSObject.Properties['description']
+            if ($null -ne $descProp -and $null -ne $descProp.Value) {
+                $helpDesc = ($descProp.Value | Out-String).Trim()
+            }
+            $exProp = $helpObj.PSObject.Properties['examples']
+            if ($null -ne $exProp -and $null -ne $exProp.Value) {
+                $exItemProp = $exProp.Value.PSObject.Properties['example']
+                if ($null -ne $exItemProp -and $null -ne $exItemProp.Value) {
+                    $helpExCount = @($exItemProp.Value).Count
+                }
+            }
+            $synProp = $helpObj.PSObject.Properties['Synopsis']
+            if ($null -ne $synProp -and $null -ne $synProp.Value) {
+                $helpSyn = ($synProp.Value | Out-String).Trim()
+            }
+        }
+        Assert-True ($helpDesc.Length -gt 0 -and $helpSyn.Length -gt 0 -and -not $helpSyn.StartsWith($helpLeaf, [System.StringComparison]::OrdinalIgnoreCase)) "Get-Help attaches synopsis and description for $helpLeaf"
+        Assert-True ($helpExCount -ge 2) "Get-Help exposes both examples for $helpLeaf ($helpExCount)"
+    }
+
     # -----------------------------------------------------------------------
     # 2. Pure unit tests (dot-sourced from install.ps1 & uninstall.ps1)
     # -----------------------------------------------------------------------
