@@ -27,6 +27,8 @@ fail `BadSignature` rather than trapping, and in a server handshake fail `Rule.I
 key: PKCS#8 (Ed25519, P-256/P-384, two-prime RSA), SEC1 (P-256/P-384), or PKCS#1 (two-prime RSA); encrypted keys are rejected. It
 checks links, CA/usage constraints, RSA CRT relations and key correspondence. `ServerKey` is a public type with private fields wrapped behind linear `WipeGuard` (cleared via `wipe`); RSA needs an `rsaEncryption` leaf key.
 The client checks chain, trust store, time and SAN DNS/IP; common names never establish identity.
+`Cert.sans` and `Cert.uri_sans` expose strict typed SAN extraction, including fixed-size IPv4/IPv6
+entries. `cert_client_leaf_p256` issues a clientAuth leaf with an exact IA5String URI SAN.
 
 TLS 1.3 only; NewSessionTicket is parsed and discarded. No resumption, 0-RTT, client certificate
 authentication, `rsa_pss_pss_*` leaf signing or OCSP/CRL checking.
