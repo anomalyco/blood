@@ -100,6 +100,7 @@ typedef enum FakeMethod {
     FM_PAINT_INIT = 1,
     FM_PAINT_SET_COLOR,
     FM_PAINT_SET_TEXT_SIZE,
+    FM_PAINT_SET_SPACING,
     FM_PAINT_SET_TYPEFACE,
     FM_PAINT_SET_FEATURES,
     FM_PAINT_MEASURE_TEXT,
@@ -234,6 +235,7 @@ static jmethodID fake_GetMethodID(
     else if (strcmp(name, "<init>") == 0 && strcmp(sig, "()V") == 0 && cls == &g_rect_class) id = FM_RECT_INIT;
     else if (strcmp(name, "<init>") == 0) id = FM_CANVAS_INIT;
     else if (strcmp(name, "setColor") == 0) id = FM_PAINT_SET_COLOR;
+    else if (strcmp(name, "setLetterSpacing") == 0) id = FM_PAINT_SET_SPACING;
     else if (strcmp(name, "setTextSize") == 0) id = FM_PAINT_SET_TEXT_SIZE;
     else if (strcmp(name, "setTypeface") == 0) id = FM_PAINT_SET_TYPEFACE;
     else if (strcmp(name, "setFontFeatureSettings") == 0) id = FM_PAINT_SET_FEATURES;
@@ -411,11 +413,15 @@ static void fake_draw_text(FakeObject *canvas, jstring string, float x, FakeObje
     }
 }
 
+static float g_spacing;
 static void fake_CallVoidMethod(JNIEnv *env, jobject obj, jmethodID mid, ...) {
     (void)env;
     va_list ap;
     va_start(ap, mid);
     switch ((FakeMethod)(uintptr_t)mid) {
+        case FM_PAINT_SET_SPACING:
+            g_spacing = (float)va_arg(ap, double);
+            break;
         case FM_PAINT_SET_TEXT_SIZE:
             obj->as.paint.size = (float)va_arg(ap, double);
             break;
@@ -603,6 +609,15 @@ static int run_android_text_tests(void) {
     CHECK(blood_android_text_measure(text, word, 3, 15, 1, NULL, 0) > 0);
     CHECK(blood_android_text_measure(text, (const uint8_t *)"ony", 3, 15, 1, NULL, 0) > 0);
     CHECK(g_width_calls == calls + 4);
+    uint32_t tight = (1024u | 64u) << 8;
+    CHECK(blood_android_text_measure(text, word, 3, 14, tight, NULL, 0) > 0);
+    CHECK(g_width_calls == calls + 5 && nearf(g_spacing, -1.0f / 64.0f));
+    BloodAndroidTextBitmap tracked;
+    CHECK(blood_android_text_rasterize(text, word, 3, 14, tight, NULL, 0, 2, UINT32_MAX, &tracked));
+    CHECK(nearf(g_spacing, -1.0f / 64.0f));
+    blood_android_text_free_bitmap(&tracked);
+    CHECK(blood_android_text_measure(text, word, 3, 18, 0, NULL, 0) > 0);
+    CHECK(g_spacing == 0.0f);
 
     const float scales[] = { 1.0f, 2.0f, 2.625f, 2.75f, 3.0f };
     for (size_t i = 0; i < sizeof(scales) / sizeof(scales[0]); ++i) {

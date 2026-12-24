@@ -62,7 +62,7 @@
 #ifndef UI_RUN_TRIM_CAP
 #define UI_RUN_TRIM_CAP 0x04u
 #endif
-// TextRun.align bit 3: clip lane 1 holds a bit-copied uint32_t draw band (0..=255). Always paired
+// TextRun.align bit 3: the low byte of clip lane 1 is the band; upper bits carry text style. Paired
 // with UI_RUN_CLIP_INDEX; lane 0 holds a slot in 0..fb_cn or UI_NO_CLIP when unclipped.
 #ifndef UI_RUN_BANDED
 #define UI_RUN_BANDED 0x08u

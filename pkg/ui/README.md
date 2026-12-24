@@ -264,3 +264,9 @@ test "clicking Add counts up" {
 
 - [Native UI guide](../../docs/guide/ui.md): the short reference, also printed by `blood guide ui`.
 - [`ui.tokens`](tokens/README.md): shared themes, keys and text measurement.
+
+### Paragraph spacing
+
+Set `ui.Font.line_height` to the baseline interval in points. With `trim_line_height: true` (the default), one line has its natural height and each additional line adds one interval. Set it to false for a full line box on every line. Zero keeps host metrics.
+
+On Android, `letter_spacing` is additional space in points. Paint shapes each run with that spacing, including emoji and joining scripts. Pass the same font to measurement and drawing. The host key uses the low byte for the face and the next eleven bits for signed tracking in 1/4096 em.
