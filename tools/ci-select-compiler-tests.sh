@@ -508,6 +508,15 @@ while IFS= read -r f; do
       ;;
     compiler/eval/interp.blood) pick "compiler/eval/budget_tests.blood"; pick "compiler/eval/interp_edges_tests.blood" ;;
     compiler/eval/vm_exec.blood) pick "compiler/eval/audit_soundness_vm_tests.blood" ;;
+    # Keep meta_adapt_tests.blood and meta_adapt_guard_tests.blood selected for
+    # meta_adapt.blood and meta_adapt/*.blood (stem matching omits
+    # meta_adapt_guard_tests.blood); nested test edits skip this mapping.
+    compiler/eval/meta_adapt.blood|compiler/eval/meta_adapt/*.blood)
+      if ! is_test_file "$f"; then
+        pick "compiler/eval/meta_adapt_tests.blood"
+        pick "compiler/eval/meta_adapt_guard_tests.blood"
+      fi
+      ;;
     # compiler/llvm/ keeps its *_tests.blood at the package root after subfolder moves;
     # map non-identical stems back to those root suites (specific paths before folder globs,
     # test-file arms excluded above so nested test edits stay direct-only).
