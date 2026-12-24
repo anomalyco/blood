@@ -46,7 +46,8 @@ let box = math.tex.typeset("x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}", math.tex
   `[l]`/`[c]`/`[r]`, `\binom`, `\dbinom`, `\tbinom`), `\sqrt`, `\sqrt[n]`, big operators (`\sum`,
   `\prod`, `\int`, `\oint`, `\bigcup`, `\bigcap`, ...) and named operators (including
   `\operatorname{...}` and `\operatorname*{...}`) with `\limits`/`\nolimits`, stacking (`\overset`,
-  `\underset`, `\stackrel`), modulo (`\bmod`, `\mod{...}`, `\pmod{...}`), negation (`\not` mapping
+  `\underset`, `\stackrel`), modulo (`\bmod`, `\mod{...}`, `\pmod{...}`; unbraced `\mod` remains
+  a named operator), negation (`\not` mapping
   standard relations to precomposed Unicode code points and overlaying `U+0338` as a `Rel` atom
   otherwise), stretchy delimiters (`\left...\right` with `()`, `[]`, `\{`, `\}`, `\lbrace`,
   `\rbrace`, `|`, `\|`, `\langle`, `\rangle`, `\lfloor`, `\rfloor`, `\lceil`, `\rceil`, `/`,
@@ -56,7 +57,9 @@ let box = math.tex.typeset("x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}", math.tex
   `\mathit`, `\mathbb`, `\mathcal`, `\mathfrak`, `\mathsf`, `\mathtt`, `\boldsymbol`,
   `\mathnormal`), accents and bars (`\hat`, `\bar`, `\vec`, `\tilde`, `\dot`, `\ddot`, `\acute`,
   `\grave`, `\breve`, `\check`, `\mathring`, `\overline`, `\underline`; glyph accents emit spacing
-  modifier code points matching `\hat`/`\tilde`, `\underline` reuses `overbar_*` constants, and wide
+  modifier code points matching `\hat`/`\tilde` except `\vec` which emits the arrow `U+2192`,
+  `\underline` reuses `overbar_*` constants, barless fractions (`\binom`/`\dbinom`/`\tbinom`) reuse
+  `fraction_*` shift constants because `MathConstants` has no `stack_*` shift fields yet, and wide
   `\widehat`/`\widetilde`/`\overbrace`/`\underbrace` are deferred pending horizontal
   `MathVariants`), common Greek/relation/arrow/harpoon/binary/miscellaneous symbols, and
   environments (`matrix`, `pmatrix`, `bmatrix`, `cases`, `aligned`; optional `\\[dim]` row-spacing
