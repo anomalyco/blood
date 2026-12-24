@@ -58,7 +58,11 @@ priv fn hs_verified(move wait: HsWait, scheme: SigScheme) -> HsWait {
 
 /// What the ServerHello that was accepted fixed: the suite, and the key schedule at the
 /// Handshake Secret.
-priv struct HsKeyed { priv suite: CipherSuite, priv schedule: KeySchedule }
+priv struct HsKeyed {
+    priv suite: CipherSuite
+    priv schedule: KeySchedule
+    priv client_sign_seed: [u8; 32]
+}
 
 /// What the record at the front of `rx` did while ServerHello was awaited.
 priv enum HsHelloTook {
@@ -268,13 +272,15 @@ priv fn hs_accept(mut st: HelloSent, suite: CipherSuite, key_share: Option<HsRea
             fail err
         }
     }
+    // Keep client signing randomness independent of the peer-shared handshake traffic secret.
+    let client_sign_seed = seed_bytes(st.plan.seed, "client certificate verify sign seed")
     // The seed's last use: every private key and random byte of this handshake came from it.
     zeroize_bytes(mut st.plan.seed)
     st.transcript.push_bytes(msg)
     let schedule = KeySchedule.early(suite.hash())
     hs_enter_handshake(mut schedule, mut shared)
     shared.wipe()
-    HsKeyed { suite, schedule }
+    HsKeyed { suite, schedule, client_sign_seed }
 }
 
 /// Reads the 32-byte legacy_session_id already written into `st.transcript` on the initial
@@ -385,7 +391,7 @@ priv fn hs_flight(move st: HelloSent, move keyed: HsKeyed) -> Flight {
     let HelloSent { plan, group, transcript: sent, ccs_sent, .. } = st
     defer sent.zeroize()
     let HelloPlan { cfg, now, .. } = plan
-    let HsKeyed { suite, schedule } = keyed
+    let HsKeyed { suite, schedule, client_sign_seed } = keyed
     let hash: HashAlg = suite.hash()
     let transcript = Sha2.new(hash)
     transcript.update(sent.view_of())
@@ -396,7 +402,7 @@ priv fn hs_flight(move st: HelloSent, move keyed: HsKeyed) -> Flight {
     let write = HalfConn.from_secret(suite, client_secret[0..hash.len()])
     let fl = Flight {
         cfg, now, suite, group, transcript, schedule, client_secret, server_secret, read, write,
-        inbox: std.bytes.Bytes.new(), alpn: .None, cert_request: false, ccs_sent, idle: 0,
+        inbox: std.bytes.Bytes.new(), alpn: .None, cert_request: .None, client_sign_seed, ccs_sent, idle: 0,
     }
     zeroize_bytes(mut client_secret)
     zeroize_bytes(mut server_secret)
@@ -462,29 +468,50 @@ priv fn hs_on_encrypted_extensions(mut fl: Flight, msg: [u8]) fails { RuleBroken
 /// post-handshake authentication names one; it must say which signatures it takes; and an
 /// extension this client knows from another message may not be here, while one it does not
 /// know is skipped (§4.2).
-priv fn hs_on_certificate_request(mut fl: Flight, msg: [u8]) fails { RuleBroken } {
-    let r: HsReader = hs_body(msg)
-    let context: HsReader = hs_vec(mut r, msg, 1)?
-    if hs_left(context) != 0 { fail RuleBroken { rule: Rule.IllegalParameter } }
-    let exts: HsReader = hs_vec(mut r, msg, 2)?
+/// Parses a complete CertificateRequest without changing a transcript.
+pub fn CertificateRequest.parse(msg: [u8]) -> CertificateRequest fails { RuleBroken } {
+    if msg.len() < 4 || msg[0] != HS_CERTIFICATE_REQUEST { fail RuleBroken { rule: .UnexpectedMessage } }
+    if be24(msg, 1) != msg.len() - 4 { fail RuleBroken { rule: .Decode } }
+    let r = hs_body(msg)
+    let context = hs_vec(mut r, msg, 1)?
+    let exts = hs_vec(mut r, msg, 2)?
     hs_done(r)?
-    let signed: bool = false
-    let seen_small: [u16; 32] = [0u16; 32]; let seen_count: u64 = 0; let seen_big: Vec<u8> = Vec.new<u8>()
+    let signed = false
+    let schemes: Vec<SigScheme> = []
+    let seen_small: [u16; 32] = [0; 32]
+    let seen_count: u64 = 0
+    let seen_big: Vec<u8> = Vec.new<u8>()
     while exts.at < exts.end {
-        let ty: u16 = hs_u16(mut exts, msg)?
-        let body: HsReader = hs_vec(mut exts, msg, 2)?
+        let ty = hs_u16(mut exts, msg)?
+        let body = hs_vec(mut exts, msg, 2)?
         hs_seen_record(mut seen_small, mut seen_count, mut seen_big, ty)?
         match hs_ext(ty) {
-            .Some(HsExt.SignatureAlgorithms) => {
+            .Some(.SignatureAlgorithms) => {
                 signed = true
+                let list = hs_read_codes(msg, body, 2)?
+                while list.at < list.end {
+                    let code = hs_u16(mut list, msg)?
+                    if SigScheme.from_code(code) is .Some(scheme) { schemes.push(scheme) }
+                }
+            }
+            .Some(.SignatureAlgorithmsCert) => {
                 let _ = hs_read_codes(msg, body, 2)?
             }
-            .Some(_) => fail RuleBroken { rule: Rule.UnsupportedExtension }
-            .None => { () }
+            .Some(_) => fail RuleBroken { rule: .UnsupportedExtension }
+            .None => ()
         }
     }
-    if !signed { fail RuleBroken { rule: Rule.MissingExtension } }
-    fl.cert_request = true
+    if !signed { fail RuleBroken { rule: .MissingExtension } }
+    CertificateRequest {
+        context: std.slice.to_vec(msg[context.at..context.end]),
+        signature_algorithms: schemes,
+    }
+}
+
+priv fn hs_on_certificate_request(mut fl: Flight, msg: [u8]) fails { RuleBroken } {
+    let request = CertificateRequest.parse(msg)?
+    if !request.context.is_empty() { fail RuleBroken { rule: .IllegalParameter } }
+    fl.cert_request = .Some(request)
     fl.transcript.update(msg)
 }
 
@@ -531,15 +558,16 @@ priv fn hs_verify_certificate(mut fl: Flight, msg: [u8]) -> (std.bytes.Span, Pub
     }
     if certs.len() == 0 { fail RuleBroken { rule: Rule.Decode } }
     let leaf_span: std.bytes.Span = certs[0]
-    let verified_res: Result<Verified, CertRejected> = std.sync.Shared.with<TrustStore, Result<Verified, CertRejected>>(fl.cfg.roots, |roots: TrustStore| -> Result<Verified, CertRejected> {
-        try { Result<Verified, CertRejected>.Ok { value: verify_server_chain(roots, msg, certs, fl.cfg.server_name, fl.now)? } }
-        catch { err => Result<Verified, CertRejected>.Err { error: err } }
+    let verified_res: Result<Verified, CertRejected> = std.sync.Shared.with<TrustStore, Result<Verified, CertRejected>>(fl.cfg.roots, { roots =>
+        try { .Ok(verify_server_chain(roots, msg, certs, fl.cfg.server_name, fl.now)?) }
+        catch { error => .Err(error) }
     })
     let verified: Verified = match verified_res {
         .Ok(value) => value
         .Err(error) => fail error
     }
-    if !x509_key_in_bounds(verified.leaf.key, leaf_span.len.to_u64()) { fail RuleBroken { rule: Rule.InternalError } }
+    if !x509_key_in_bounds(verified.leaf.key, leaf_span.len.to_u64()) { fail RuleBroken { rule: .InternalError } }
+    fl.peer_cert = .Some(std.slice.to_vec(span_bytes(msg, leaf_span)))
     fl.transcript.update(msg)
     (leaf_span, verified.leaf.key, verified.leaf.not_after, verified.chain_len)
 }
@@ -649,7 +677,7 @@ priv fn hs_flight_messages(mut fl: Flight, mut wait: HsWait) -> Option<PeerInfo>
             let n: u64 = inbox.len()
             if at == n { break Option<PeerInfo>.None }
             let rem: [u8] = inbox.view_of()[at..n]
-            if !hs_takes(wait, fl.cert_request, rem[0]) { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+            if !hs_takes(wait, fl.cert_request is .Some(_), rem[0]) { fail RuleBroken { rule: Rule.UnexpectedMessage } }
             let ready = if wait is .Finished {
                 hs_finished_size(rem, fl.suite.hash())?
             } else {
