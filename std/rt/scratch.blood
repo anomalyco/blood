@@ -1,0 +1,256 @@
+/// One-shot zeroed `u32` and `u64` scratch buffers for memory-hard KDFs (`std.crypto.argon2`,
+/// `std.crypto.scrypt`).
+///
+/// On native Linux, allocations of at least [[GLIBC_MMAP_TRIGGER]] bytes (128 KiB) outside
+/// `BLOOD_RT_GUARD=1` are mapped directly with anonymous `mmap` (`MAP_PRIVATE | MAP_ANON`) so
+/// [[scratch_u64_drop]] and [[scratch_u32_drop]] return every page to the OS with `munmap` after
+/// wiping it via `std.mem.volatile_zero_slice`. This bypasses both [[tune_glibc_mmap]]'s 32 MiB
+/// `brk` threshold and glibc's dynamic `M_MMAP_THRESHOLD` bump on `free` (which otherwise keeps
+/// a second `<= 32 MiB` allocation resident even under `BLOOD_RT_NOCACHE=1`).
+///
+/// Smaller requests, `BLOOD_RT_GUARD=1` (so the page-guarded vault still checks every access),
+/// `MAP_FAILED` fallbacks (such as `vm.max_map_count` exhaustion), non-Linux targets, and the BIR
+/// VM (`std.perf.steps() != 0`) fall back to `std.buf.filled(words, 0)`. Both `new` and `drop`
+/// are registered as `RtBoundaryTier.Pure` entries in `RT_PROCESS_BOUNDARIES`
+/// (`compiler/query/closed_bundle.blood`) so callers keep `TestTier.Pure` and VM execution.
+///
+/// Tests: `scratch_tests.blood`.
+namespace std.rt
+
+/// Adopts a freshly mapped, zero-filled, `>= 8`-byte-aligned `cap`-element region (with trailing
+/// [[BUF_GUARD_BYTES]] zero bytes) as an owned `buf<T>` whose `len == cap < BUF_CAP_LIMIT`.
+priv fn scratch_buf_from_parts<T>(
+    data: u64,
+    len: u64,
+    cap: u64,
+) -> buf<T> = @intrinsic("rt_buf_from_parts")
+
+/// Addressable wrapper so [[scratch_u64_drop]] can disarm an `mmap`-backed `buf<u64>` header before
+/// scope exit without letting LLVM drop glue pass the mapping to `buf_free_sized`.
+@interior_mut
+priv struct ScratchSlotU64 {
+    priv items: buf<u64>,
+}
+
+/// Addressable wrapper for [[scratch_u32_drop]], matching [[ScratchSlotU64]].
+@interior_mut
+priv struct ScratchSlotU32 {
+    priv items: buf<u32>,
+}
+
+/// Stack address of a [[ScratchSlotU64]]'s 24-byte `{ ptr, len, cap }` header.
+priv fn scratch_slot_addr_u64(mut slot: ScratchSlotU64) -> u64 = @intrinsic("atomic_addr")
+
+/// Stack address of a [[ScratchSlotU32]]'s 24-byte `{ ptr, len, cap }` header.
+priv fn scratch_slot_addr_u32(mut slot: ScratchSlotU32) -> u64 = @intrinsic("atomic_addr")
+
+/// Reads and clears `slot`'s 24-byte `{ ptr, len, cap }` header so the caller's drop glue sees
+/// `cap == 0` and skips `buf_free_sized`. Borrowing `mut slot` in a separate `@cold`
+/// helper keeps `slot` alive past the zero stores (preventing last-use drop before disarm).
+@cold
+@overflow(trap)
+priv fn scratch_disarm_u64(mut slot: ScratchSlotU64) -> u64 {
+    let hdr = scratch_slot_addr_u64(mut slot)
+    let data = rt_load_u64(hdr, 0)
+    rt_store_u64(hdr, 0, 0)
+    rt_store_u64(hdr, 8, 0)
+    rt_store_u64(hdr, 16, 0)
+    data
+}
+
+/// Reads and clears `slot`'s 24-byte `{ ptr, len, cap }` header, matching [[scratch_disarm_u64]].
+@cold
+@overflow(trap)
+priv fn scratch_disarm_u32(mut slot: ScratchSlotU32) -> u64 {
+    let hdr = scratch_slot_addr_u32(mut slot)
+    let data = rt_load_u64(hdr, 0)
+    rt_store_u64(hdr, 0, 0)
+    rt_store_u64(hdr, 8, 0)
+    rt_store_u64(hdr, 16, 0)
+    data
+}
+
+/// Linear one-shot zeroed `u64` scratch buffer; must be consumed by [[scratch_u64_drop]].
+pub linear struct ScratchU64 {
+    priv items: buf<u64>,
+    priv backing: std.rt.scratch.Backing,
+}
+
+/// Linear one-shot zeroed `u32` scratch buffer; must be consumed by [[scratch_u32_drop]].
+pub linear struct ScratchU32 {
+    priv items: buf<u32>,
+    priv backing: std.rt.scratch.Backing,
+}
+
+/// Maps `words * elem_size + BUF_GUARD_BYTES` zero-filled anonymous bytes on native Linux when
+/// `words * elem_size >= GLIBC_MMAP_TRIGGER` and `BLOOD_RT_GUARD=1` is inactive. Returns
+/// `(addr, mapped_bytes)` on success, or `(0, 0)` to fall back to `std.buf.filled`.
+@cold
+@overflow(trap)
+priv fn scratch_mmap_alloc(words: u64, elem_size: u64) -> (u64, u64) {
+    if std.os.target() is .Linux && std.mem.size_of<std.ffi.Ptr<u8>>() == 8 {
+        if words == 0 || elem_size == 0 || words >= BUF_CAP_LIMIT { return (0, 0) }
+        // Match emit_rt_buf_from_parts's i64::MAX total-byte ceiling (including BUF_GUARD_BYTES).
+        let max_items = (std.i64.MAX.to_u64() - BUF_GUARD_BYTES) / elem_size
+        if words > max_items { return (0, 0) }
+        let items_bytes = words * elem_size
+        if items_bytes < GLIBC_MMAP_TRIGGER { return (0, 0) }
+        let flags = rt_sanitize_flags()
+        if (flags & CACHE_GUARD_ON) != 0 { return (0, 0) }
+        let total = items_bytes + BUF_GUARD_BYTES
+        // Check the heap-allocation budget before mapping so a budget trap leaks no VMA, and
+        // increment only after mmap succeeds so a MAP_FAILED fallback to std.buf.filled charges
+        // once instead of twice.
+        let used = rt_state_get(STATE_HEAP_ALLOCS)
+        if used >= rt_state_get(STATE_HEAP_DEADLINE) {
+            rt_trap(TRAP_HEAP_BUDGET_EXCEEDED, 0)
+        }
+        let got = provide { std.rt.RtSys } {
+            std.rt.RtSys.mmap(
+                0,
+                total,
+                std.rt.PROT_READ | std.rt.PROT_WRITE,
+                std.rt.MAP_PRIVATE | std.rt.MAP_ANON,
+                -1,
+                0,
+            )
+        }
+        if got == 0 || got == std.rt.MAP_FAILED { return (0, 0) }
+        rt_state_set(STATE_HEAP_ALLOCS, used + 1)
+        buf_heap_bytes_add(total)
+        if (flags & CACHE_PROF_SITES_ON) != 0 {
+            rt_prof_record_alloc(got, 0, elem_size, total, flags)
+        }
+        (got, total)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Unmaps a region returned by [[scratch_mmap_alloc]], unregistering live-allocation profiling
+/// before `munmap` so a concurrent thread reusing the address cannot race. Traps
+/// `TRAP_ARENA_OUT_OF_MEMORY` if `munmap` fails (for example, a VMA split hitting
+/// `vm.max_map_count`) instead of silently leaking the mapping.
+@cold
+@overflow(trap)
+priv fn scratch_mmap_free(addr: u64, bytes: u64) {
+    if addr == 0 || bytes == 0 { return }
+    if std.os.target() is .Linux {
+        if (rt_sanitize_flags() & CACHE_PROF_LIVE_ON) != 0 {
+            rt_prof_live_free(addr)
+        }
+        let rc = provide { std.rt.RtSys } {
+            std.rt.RtSys.munmap(addr, bytes)
+        }
+        if rc != 0 {
+            rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0)
+        }
+    }
+}
+
+/// Allocates a zero-filled [[ScratchU64]] of `words` elements (1 heap-budget charge when `> 0`).
+@overflow(trap)
+pub fn scratch_u64_new(words: u64) -> ScratchU64 {
+    if std.perf.steps() == 0 && std.os.target() is .Linux {
+        let (ptr, mapped) = scratch_mmap_alloc(words, 8)
+        if ptr != 0 {
+            return ScratchU64 {
+                items: scratch_buf_from_parts<u64>(ptr, words, words),
+                backing: std.rt.scratch.backing_of(mapped),
+            }
+        }
+    }
+    ScratchU64 { items: std.buf.filled<u64>(words, 0), backing: std.rt.scratch.backing_of(0) }
+}
+
+/// Borrows the full mutable `[u64]` slice of `s`.
+@inline
+pub fn scratch_u64_slice_mut(mut s: ScratchU64) -> [u64] from { s } {
+    let n = s.items.len()
+    std.buf.slice_mut<u64>(mut s.items, 0, n)
+}
+
+/// Wipes `s` with DSE-proof `std.mem.volatile_zero_slice`, then unmaps it (when `mmap`-backed) or
+/// drops its backing `buf<u64>`.
+@overflow(trap)
+pub fn scratch_u64_drop(move s: ScratchU64) {
+    let ScratchU64 { items, backing } = move s
+    let n = items.len()
+    if n > 0 {
+        let view = std.buf.slice_mut<u64>(mut items, 0, n)
+        std.mem.volatile_zero_slice(mut view)
+    }
+    if std.perf.steps() == 0 && std.os.target() is .Linux {
+        let mapped = std.rt.scratch.mapped_bytes(backing)
+        if mapped != 0 {
+            let slot = ScratchSlotU64 { items: move items }
+            let data = scratch_disarm_u64(mut slot)
+            scratch_mmap_free(data, mapped)
+        }
+    }
+}
+
+/// Allocates a zero-filled [[ScratchU32]] of `words` elements (1 heap-budget charge when `> 0`).
+@overflow(trap)
+pub fn scratch_u32_new(words: u64) -> ScratchU32 {
+    if std.perf.steps() == 0 && std.os.target() is .Linux {
+        let (ptr, mapped) = scratch_mmap_alloc(words, 4)
+        if ptr != 0 {
+            return ScratchU32 {
+                items: scratch_buf_from_parts<u32>(ptr, words, words),
+                backing: std.rt.scratch.backing_of(mapped),
+            }
+        }
+    }
+    ScratchU32 { items: std.buf.filled<u32>(words, 0), backing: std.rt.scratch.backing_of(0) }
+}
+
+/// Borrows the full mutable `[u32]` slice of `s`.
+@inline
+pub fn scratch_u32_slice_mut(mut s: ScratchU32) -> [u32] from { s } {
+    let n = s.items.len()
+    std.buf.slice_mut<u32>(mut s.items, 0, n)
+}
+
+/// Wipes `s` with DSE-proof `std.mem.volatile_zero_slice`, then unmaps it (when `mmap`-backed) or
+/// drops its backing `buf<u32>`.
+@overflow(trap)
+pub fn scratch_u32_drop(move s: ScratchU32) {
+    let ScratchU32 { items, backing } = move s
+    let n = items.len()
+    if n > 0 {
+        let view = std.buf.slice_mut<u32>(mut items, 0, n)
+        std.mem.volatile_zero_slice(mut view)
+    }
+    if std.perf.steps() == 0 && std.os.target() is .Linux {
+        let mapped = std.rt.scratch.mapped_bytes(backing)
+        if mapped != 0 {
+            let slot = ScratchSlotU32 { items: move items }
+            let data = scratch_disarm_u32(mut slot)
+            scratch_mmap_free(data, mapped)
+        }
+    }
+}
+
+/// Seals the mapped-byte tag outside `namespace std.rt` so even `std.rt` callers can only inspect
+/// whether `mmap` backed a buffer through [[mapped_bytes]], which reads `std.perf.steps()` and
+/// therefore classifies the observer as `TestTier.RunDependent` instead of `TestTier.Pure`.
+namespace std.rt.scratch
+
+/// Sealed mapped byte length (`0` for an ordinary `buf<T>` allocation).
+@derive(Copy)
+pub struct Backing {
+    priv mapped: u64,
+}
+
+/// Wraps a mapped byte length (`0` for an ordinary `buf<T>` allocation).
+@inline
+pub fn backing_of(mapped: u64) -> Backing {
+    Backing { mapped }
+}
+
+/// Returns the mapped byte length natively, or `0` under the BIR VM.
+@inline
+pub fn mapped_bytes(b: Backing) -> u64 {
+    if std.perf.steps() != 0 { 0 } else { b.mapped }
+}
