@@ -2,6 +2,11 @@
 namespace mcp
 
 priv const CANCELLED_HISTORY_CAP: u64 = 256
+priv const META_PROTOCOL_VERSION: str = "io.modelcontextprotocol/protocolVersion"
+priv const META_CLIENT_INFO: str = "io.modelcontextprotocol/clientInfo"
+priv const META_CLIENT_CAPABILITIES: str = "io.modelcontextprotocol/clientCapabilities"
+priv const META_LOG_LEVEL: str = "io.modelcontextprotocol/logLevel"
+priv const META_SERVER_INFO: str = "io.modelcontextprotocol/serverInfo"
 
 /// Unforgeable handle identifying one in-flight application request in a `Session`.
 @derive(Copy, Eq, Hash, Show)
@@ -27,6 +32,7 @@ pub struct Session.Config {
     pub resource_changes: ChangePolicy = .Fixed
     pub prompt_changes: ChangePolicy = .Fixed
     pub logging: LoggingPolicy = .Disabled
+    pub cache: CachePolicy = CachePolicy {}
 }
 
 /// Creates a `Session.Config` with default limits and disabled optional notifications.
@@ -135,10 +141,23 @@ priv enum PendingCall.Kind {
     GetPrompt
 }
 
+@derive(Copy, Eq, Show)
+priv enum ResultCaching {
+    Uncached
+    Cacheable
+}
+
+priv enum MetaError {
+    InvalidParams { message: str }
+    UnsupportedVersion { requested: str }
+}
+
 priv struct PendingCall {
     priv id: CallId
     priv rpc_id: jsonrpc.Id
     priv kind: PendingCall.Kind
+    priv version: Version
+    priv log_level: Option<LogLevel>
     priv progress_token: Option<Progress.Token>
     priv last_progress: Option<f64>
 }
@@ -157,12 +176,14 @@ priv enum TakePending {
 
 /// Pure, sans-I/O MCP server session.
 ///
-/// Answers protocol-level requests (`initialize`, `ping`, cached `*/list`, `logging/setLevel`)
-/// directly into its outbound queue and yields typed `Event` values for application handlers.
+/// Answers protocol-level requests (`server/discover`, `initialize`, `ping`, cached `*/list`,
+/// `logging/setLevel`) directly into its outbound queue and yields typed `Event` values for
+/// application handlers.
 pub struct Session {
     priv config: Session.Config
     priv catalog: Catalog
     priv phase: Phase
+    priv saw_modern: bool = false
     priv capabilities: Capabilities
     priv log_level: Option<LogLevel>
     priv next_call_raw: u64
@@ -190,6 +211,9 @@ pub fn Session.new(move config: Session.Config, move catalog: Catalog) -> Sessio
     }
     if config.max_in_flight == 0 {
         fail Error { kind: .InvalidConfig, message: "max_in_flight must be greater than 0" }
+    }
+    if config.cache.ttl is .Some(ttl) && ttl.ns < 0 {
+        fail Error { kind: .InvalidConfig, message: "cache ttl must not be negative" }
     }
     let log_level: Option<LogLevel> = match config.logging {
         .Disabled => .None,
@@ -267,7 +291,8 @@ pub fn Session.feed(mut s: Session, message: [u8]) -> Option<Event> {
 
 /// Queues a `-32600` reply for a message rejected by the transport as oversized.
 ///
-/// Omits `"id"` once `2025-11-25` is negotiated; otherwise emits `"id":null`.
+/// Omits `"id"` once `2025-11-25` is negotiated or a modern request has been seen; otherwise emits
+/// `"id":null`.
 pub fn Session.reject_oversized(mut s: Session) {
     push_immediate_error(
         mut s,
@@ -402,6 +427,10 @@ pub fn Session.reply_prompt(mut s: Session, id: CallId, move result: Prompt.Resu
 }
 
 /// Queues a JSON-RPC error response for any pending request, compacting `error.data`.
+///
+/// For modern (`2026-07-28`) `resources/read` calls, translates `ERROR_RESOURCE_NOT_FOUND`
+/// (`-32002`) to `jsonrpc.ERR_INVALID_PARAMS` (`-32602`) per SEP-2164 while preserving `message`
+/// and compacted `data`.
 pub fn Session.reply_error(
     mut s: Session,
     id: CallId,
@@ -418,7 +447,12 @@ pub fn Session.reply_error(
                 message: error.message,
                 data,
             }
-            push_pending_error(mut s, call, compacted)
+            let out_err = if call.kind == .ReadResource {
+                translate_read_resource_error(call.version, move compacted)
+            } else {
+                compacted
+            }
+            push_pending_error(mut s, call, out_err)
             .Queued
         }
         .Cancelled => .Cancelled,
@@ -475,8 +509,57 @@ pub fn Session.log<T: std.Json>(
     if level < min_level {
         return false
     }
+    let .Some(out) = encode_log_notification<T>(level, logger, data) else { return false }
+    s.outbound.push(Outbound { kind: .Notification, bytes: move out })
+    true
+}
+
+/// Queues `notifications/message` scoped to an active in-flight `call`.
+///
+/// For modern (`2026-07-28`) calls, logging must be enabled in `Session.Config` and the request
+/// must include `_meta["io.modelcontextprotocol/logLevel"]`; `s.phase()` is not checked. For legacy
+/// handshake calls, `s` must be `Ready` with logging negotiated at `initialize`, using the
+/// session's active `log_level`. Returns `false` when suppressed, when `call` is not in flight, or
+/// when `data` fails strict JSON compaction.
+pub fn Session.log_call<T: std.Json>(
+    mut s: Session,
+    call: CallId,
+    level: LogLevel,
+    logger: Option<str>,
+    data: T,
+) -> bool {
+    let .Some(idx) = find_pending_call(s, call) else { return false }
+    let min_level: LogLevel = match s.pending[idx].version.era() {
+        .Modern => {
+            if !(s.config.logging is .Enabled) {
+                return false
+            }
+            let .Some(lv) = s.pending[idx].log_level else { return false }
+            lv
+        }
+        .Handshake => {
+            if !(s.phase is .Ready) || !s.capabilities.logging {
+                return false
+            }
+            let .Some(lv) = s.log_level else { return false }
+            lv
+        }
+    }
+    if level < min_level {
+        return false
+    }
+    let .Some(out) = encode_log_notification<T>(level, logger, data) else { return false }
+    s.outbound.push(Outbound { kind: .CallNotification(call), bytes: move out })
+    true
+}
+
+priv fn encode_log_notification<T: std.Json>(
+    level: LogLevel,
+    logger: Option<str>,
+    data: T,
+) -> Option<std.bytes.Bytes> {
     let encoded = std.json.encode<T>(data)
-    let .Ok(compact) = try compact_json_bytes(encoded) else { return false }
+    let .Ok(compact) = try compact_json_bytes(encoded) else { return .None }
     let params = std.bytes.Bytes.new()
     params.push_str("{\"level\":")
     std.json.push_str(mut params, level.to_str())
@@ -492,10 +575,9 @@ pub fn Session.log<T: std.Json>(
         .Some(params.into_str_lossy()),
         mut out,
     ) else {
-        return false
+        return .None
     }
-    s.outbound.push(Outbound { kind: .Notification, bytes: move out })
-    true
+    .Some(out)
 }
 
 /// Reports whether `s` has queued outbound messages waiting to be drained.
@@ -586,6 +668,11 @@ priv fn handle_notification(mut s: Session, move note: jsonrpc.Notification) -> 
 
 priv fn handle_request(mut s: Session, move req: jsonrpc.Request) -> Option<Event> {
     if req.id.is_null() {
+        if req.params is .Some(raw) {
+            if parse_params_object(raw) is .Ok(doc) && has_modern_protocol_version(doc.root()) {
+                s.saw_modern = true
+            }
+        }
         push_immediate_error(
             mut s,
             jsonrpc.Id.null(),
@@ -601,74 +688,156 @@ priv fn handle_request(mut s: Session, move req: jsonrpc.Request) -> Option<Even
         )
         return .None
     }
-    if req.method == "ping" {
-        if req.params is .Some(raw) {
-            match parse_params_doc(raw) {
-                .Ok(_) => (),
-                .Err(msg) => {
-                    push_invalid_params(mut s, req.id, msg)
-                    return .None
-                }
-            }
-        }
-        push_result_json(mut s, .ImmediateReply, req.id, "{}")
-        return .None
-    }
-    if req.method == "initialize" {
-        if !(s.phase is .Uninitialized) {
-            push_immediate_error(
-                mut s,
-                req.id,
-                jsonrpc.RpcError.invalid_request_msg("session already initialized"),
-            )
-            return .None
-        }
-        handle_initialize(mut s, req.id, req.params)
-        return .None
-    }
-    if s.phase is .Uninitialized {
-        push_immediate_error(
-            mut s,
-            req.id,
-            jsonrpc.RpcError.invalid_request_msg("server not initialized"),
-        )
-        return .None
-    }
     let jsonrpc.Request { id, method, params } = move req
     match params {
-        .Some(raw) => match parse_params_doc(raw) {
-            .Ok((doc, meta)) => dispatch_request(mut s, move id, method, .Some(doc), move meta),
+        .Some(raw) => match parse_params_object(raw) {
+            .Ok(doc) => handle_request_with_doc(mut s, move id, method, move doc),
             .Err(msg) => {
-                push_invalid_params(mut s, id, msg)
+                if legacy_precheck_error(s, method) is .Some(err) {
+                    push_immediate_error(mut s, id, err)
+                } else {
+                    push_invalid_params(mut s, id, msg)
+                }
                 .None
             }
         },
-        .None => dispatch_request(mut s, move id, method, .None, RequestMetadata {}),
+        .None => handle_legacy_request(mut s, move id, method, .None),
     }
 }
 
-priv fn dispatch_request(
+priv fn handle_request_with_doc(
     mut s: Session,
     move id: jsonrpc.Id,
     method: str,
+    move doc: std.json.Doc,
+) -> Option<Event> {
+    let (saw_modern, modern) = {
+        let root = doc.root()
+        (has_modern_protocol_version(root), extract_modern_meta(root))
+    }
+    if saw_modern {
+        s.saw_modern = true
+    }
+    match move modern {
+        .Some(.Ok((version, meta))) => {
+            dispatch_modern_request(mut s, move id, method, version, .Some(doc), move meta)
+        }
+        .Some(.Err(.InvalidParams(msg))) => {
+            push_invalid_params(mut s, id, msg)
+            .None
+        }
+        .Some(.Err(.UnsupportedVersion(requested))) => {
+            push_immediate_error(mut s, id, unsupported_protocol_version(requested))
+            .None
+        }
+        .None => handle_legacy_request(mut s, move id, method, .Some(doc)),
+    }
+}
+
+priv fn legacy_precheck_error(s: Session, method: str) -> Option<jsonrpc.RpcError> {
+    if method == "initialize" && !(s.phase is .Uninitialized) {
+        return .Some(jsonrpc.RpcError.invalid_request_msg("session already initialized"))
+    }
+    if method == "server/discover" && !(s.phase is .Uninitialized) {
+        return .Some(jsonrpc.RpcError.method_not_found_name("server/discover"))
+    }
+    if s.phase is .Uninitialized
+        && method != "ping"
+        && method != "initialize"
+        && method != "server/discover"
+    {
+        return .Some(jsonrpc.RpcError.invalid_request_msg("server not initialized"))
+    }
+    .None
+}
+
+priv fn handle_legacy_request(
+    mut s: Session,
+    move id: jsonrpc.Id,
+    method: str,
+    params_doc: Option<std.json.Doc>,
+) -> Option<Event> {
+    if legacy_precheck_error(s, method) is .Some(err) {
+        push_immediate_error(mut s, id, err)
+        return .None
+    }
+    if method == "server/discover" {
+        push_invalid_params(
+            mut s,
+            id,
+            "server/discover requires params._meta[\"io.modelcontextprotocol/protocolVersion\"]",
+        )
+        return .None
+    }
+    let meta = match params_doc {
+        .Some(doc) => match extract_legacy_meta(doc.root()) {
+            .Ok(m) => m,
+            .Err(msg) => {
+                push_invalid_params(mut s, id, msg)
+                return .None
+            }
+        },
+        .None => RequestMetadata {},
+    }
+    if method == "ping" {
+        push_result_json(mut s, .ImmediateReply, id, "{}")
+        return .None
+    }
+    if method == "initialize" {
+        handle_initialize(mut s, id, params_doc)
+        return .None
+    }
+    if method == "logging/setLevel" {
+        return handle_set_log_level(mut s, id, params_doc)
+    }
+    let version = active_version(s) ?? Version.latest_handshake()
+    let caps = s.capabilities
+    dispatch_shared_request(mut s, move id, method, caps, version, params_doc, move meta)
+}
+
+priv fn dispatch_modern_request(
+    mut s: Session,
+    move id: jsonrpc.Id,
+    method: str,
+    version: Version,
+    params_doc: Option<std.json.Doc>,
+    move meta: RequestMetadata,
+) -> Option<Event> {
+    let caps = compute_capabilities(s.config, s.catalog)
+    if method == "server/discover" {
+        handle_discover(mut s, id, caps, version)
+        return .None
+    }
+    dispatch_shared_request(mut s, move id, method, caps, version, params_doc, move meta)
+}
+
+priv fn dispatch_shared_request(
+    mut s: Session,
+    move id: jsonrpc.Id,
+    method: str,
+    caps: Capabilities,
+    version: Version,
     params_doc: Option<std.json.Doc>,
     move meta: RequestMetadata,
 ) -> Option<Event> {
     match method {
         "tools/list" => {
-            handle_tools_list(mut s, id, params_doc)
+            handle_tools_list(mut s, id, caps, version, params_doc)
             .None
         }
-        "tools/call" => handle_tools_call(mut s, move id, params_doc, move meta),
-        "resources/list" => handle_resources_list(mut s, move id, params_doc, move meta),
+        "tools/call" => handle_tools_call(mut s, move id, caps, version, params_doc, move meta),
+        "resources/list" => {
+            handle_resources_list(mut s, move id, caps, version, params_doc, move meta)
+        }
         "resources/templates/list" => {
-            handle_templates_list(mut s, id, params_doc)
+            handle_templates_list(mut s, id, caps, version, params_doc)
             .None
         }
-        "resources/read" => handle_resources_read(mut s, move id, params_doc, move meta),
-        "prompts/list" => handle_prompts_list(mut s, move id, params_doc, move meta),
-        "prompts/get" => handle_prompts_get(mut s, move id, params_doc, move meta),
-        "logging/setLevel" => handle_set_log_level(mut s, id, params_doc),
+        "resources/read" => {
+            handle_resources_read(mut s, move id, caps, version, params_doc, move meta)
+        }
+        "prompts/list" => handle_prompts_list(mut s, move id, caps, version, params_doc, move meta),
+        "prompts/get" => handle_prompts_get(mut s, move id, caps, version, params_doc, move meta),
         _ => {
             push_immediate_error(mut s, id, jsonrpc.RpcError.method_not_found_name(method))
             .None
@@ -676,17 +845,24 @@ priv fn dispatch_request(
     }
 }
 
-priv fn handle_initialize(mut s: Session, id: jsonrpc.Id, params: Option<str>) {
-    let .Some(raw) = params else {
+priv fn handle_discover(mut s: Session, id: jsonrpc.Id, caps: Capabilities, version: Version) {
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"supportedVersions\":")
+    encode_supported_versions_into(mut body)
+    body.push_str(",\"capabilities\":")
+    encode_capabilities_into(s.config, caps, .Modern, mut body)
+    if s.config.instructions is .Some(text) {
+        push_str_field(mut body, "instructions", text)
+    }
+    body.push_byte('}')
+    let out = build_versioned_result_frame(s, id, version, .Cacheable, body.into_str_lossy())
+    s.outbound.push(Outbound { kind: .ImmediateReply, bytes: move out })
+}
+
+priv fn handle_initialize(mut s: Session, id: jsonrpc.Id, params_doc: Option<std.json.Doc>) {
+    let .Some(doc) = params_doc else {
         push_invalid_params(mut s, id, "initialize requires a params object")
         return
-    }
-    let doc = match parse_params_doc(raw) {
-        .Ok((d, _)) => d,
-        .Err(msg) => {
-            push_invalid_params(mut s, id, msg)
-            return
-        }
     }
     let root = doc.root()
     let .Some(proto_node) = root.get("protocolVersion") else {
@@ -709,41 +885,16 @@ priv fn handle_initialize(mut s: Session, id: jsonrpc.Id, params: Option<str>) {
         push_invalid_params(mut s, id, "missing clientInfo")
         return
     }
-    if !client_node.is_object() {
-        push_invalid_params(mut s, id, "clientInfo must be a JSON object")
-        return
-    }
-    let .Some(name_node) = client_node.get("name") else {
-        push_invalid_params(mut s, id, "missing clientInfo.name")
-        return
-    }
-    let .Some(client_name) = name_node.as_str() else {
-        push_invalid_params(mut s, id, "clientInfo.name must be a string")
-        return
-    }
-    let .Some(ver_node) = client_node.get("version") else {
-        push_invalid_params(mut s, id, "missing clientInfo.version")
-        return
-    }
-    let .Some(client_version) = ver_node.as_str() else {
-        push_invalid_params(mut s, id, "clientInfo.version must be a string")
-        return
-    }
-    let client_title: Option<str> = match client_node.get("title") {
-        .Some(node) => {
-            let .Some(t) = node.as_str() else {
-                push_invalid_params(mut s, id, "clientInfo.title must be a string")
-                return
-            }
-            .Some(t)
+    let client = match parse_implementation(client_node, "clientInfo") {
+        .Ok(info) => info,
+        .Err(msg) => {
+            push_invalid_params(mut s, id, msg)
+            return
         }
-        .None => .None,
     }
-    let version = Version.parse(proto_raw) ?? Version.latest()
-    let client = Implementation {
-        name: client_name,
-        version: client_version,
-        title: client_title,
+    let version = match Version.parse(proto_raw) {
+        .Some(v) => if v.era() is .Handshake { v } else { Version.latest_handshake() },
+        .None => Version.latest_handshake(),
     }
     s.capabilities = compute_capabilities(s.config, s.catalog)
     s.phase = .Initializing { version, client }
@@ -752,64 +903,121 @@ priv fn handle_initialize(mut s: Session, id: jsonrpc.Id, params: Option<str>) {
     push_result_json(mut s, .ImmediateReply, id, body.into_str_lossy())
 }
 
-priv fn encode_initialize_result_into(s: Session, version: Version, mut out: std.bytes.Bytes) {
-    out.push_str("{\"protocolVersion\":")
-    std.json.push_str(mut out, version.to_str())
-    out.push_str(",\"capabilities\":{")
+priv fn parse_implementation(node: std.json.DocNode, label: str) -> Result<Implementation, str> {
+    if !node.is_object() {
+        return .Err("$label must be a JSON object")
+    }
+    let .Some(name_node) = node.get("name") else {
+        return .Err("missing $label.name")
+    }
+    let .Some(name) = name_node.as_str() else {
+        return .Err("$label.name must be a string")
+    }
+    let .Some(ver_node) = node.get("version") else {
+        return .Err("missing $label.version")
+    }
+    let .Some(version) = ver_node.as_str() else {
+        return .Err("$label.version must be a string")
+    }
+    let title: Option<str> = match node.get("title") {
+        .Some(title_node) => {
+            let .Some(t) = title_node.as_str() else {
+                return .Err("$label.title must be a string")
+            }
+            .Some(t)
+        }
+        .None => .None,
+    }
+    .Ok(Implementation { name, version, title })
+}
+
+priv fn encode_implementation_into(info: Implementation, mut out: std.bytes.Bytes) {
+    jsonrpc.write_json_value_into<Implementation>(info, mut out)
+}
+
+priv fn encode_capabilities_into(
+    config: Session.Config,
+    caps: Capabilities,
+    era: Version.Era,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_byte('{')
     let need_comma = false
-    if s.capabilities.tools {
+    if caps.tools {
         out.push_str("\"tools\":")
-        push_list_changed_cap(mut out, s.config.tool_changes)
+        push_list_changed_cap(mut out, config.tool_changes, era)
         need_comma = true
     }
-    if s.capabilities.resources {
+    if caps.resources {
         if need_comma { out.push_byte(',') }
         out.push_str("\"resources\":")
-        push_list_changed_cap(mut out, s.config.resource_changes)
+        push_list_changed_cap(mut out, config.resource_changes, era)
         need_comma = true
     }
-    if s.capabilities.prompts {
+    if caps.prompts {
         if need_comma { out.push_byte(',') }
         out.push_str("\"prompts\":")
-        push_list_changed_cap(mut out, s.config.prompt_changes)
+        push_list_changed_cap(mut out, config.prompt_changes, era)
         need_comma = true
     }
-    if s.capabilities.logging {
+    if caps.logging {
         if need_comma { out.push_byte(',') }
         out.push_str("\"logging\":{}")
     }
-    out.push_str("},\"serverInfo\":")
-    jsonrpc.write_json_value_into<Implementation>(s.config.server, mut out)
+    out.push_byte('}')
+}
+
+priv fn encode_initialize_result_into(s: Session, version: Version, mut out: std.bytes.Bytes) {
+    out.push_str("{\"protocolVersion\":")
+    std.json.push_str(mut out, version.to_str())
+    out.push_str(",\"capabilities\":")
+    encode_capabilities_into(s.config, s.capabilities, .Handshake, mut out)
+    out.push_str(",\"serverInfo\":")
+    encode_implementation_into(s.config.server, mut out)
     if s.config.instructions is .Some(text) {
         push_str_field(mut out, "instructions", text)
     }
     out.push_byte('}')
 }
 
-priv fn push_list_changed_cap(mut out: std.bytes.Bytes, policy: ChangePolicy) {
-    match policy {
-        .Fixed => out.push_str("{}"),
-        .Notify => out.push_str("{\"listChanged\":true}"),
+priv fn push_list_changed_cap(mut out: std.bytes.Bytes, policy: ChangePolicy, era: Version.Era) {
+    match (era, policy) {
+        (.Handshake, .Notify) => out.push_str("{\"listChanged\":true}"),
+        _ => out.push_str("{}"),
     }
 }
 
-priv fn handle_tools_list(mut s: Session, id: jsonrpc.Id, params_doc: Option<std.json.Doc>) {
-    if !s.capabilities.tools {
+priv fn handle_tools_list(
+    mut s: Session,
+    id: jsonrpc.Id,
+    caps: Capabilities,
+    version: Version,
+    params_doc: Option<std.json.Doc>,
+) {
+    if !caps.tools {
         push_immediate_error(mut s, id, jsonrpc.RpcError.method_not_found_name("tools/list"))
         return
     }
     let .Some(_) = parse_list_cursor(mut s, id, params_doc) else { return }
-    let out = build_result_frame(id, catalog_tools_json(s.catalog))
+    let out = build_versioned_result_frame(
+        s,
+        id,
+        version,
+        .Cacheable,
+        catalog_tools_json(s.catalog),
+    )
     s.outbound.push(Outbound { kind: .ImmediateReply, bytes: move out })
 }
 
 priv fn handle_tools_call(
     mut s: Session,
     move id: jsonrpc.Id,
+    caps: Capabilities,
+    version: Version,
     params_doc: Option<std.json.Doc>,
     move meta: RequestMetadata,
 ) -> Option<Event> {
-    if !s.capabilities.tools {
+    if !caps.tools {
         push_immediate_error(mut s, id, jsonrpc.RpcError.method_not_found_name("tools/call"))
         return .None
     }
@@ -844,8 +1052,7 @@ priv fn handle_tools_call(
         }
         .None => "{}",
     }
-    let token = meta.progress_token.clone()
-    let .Some(call_id) = register_pending(mut s, move id, .CallTool, move token) else {
+    let .Some(call_id) = register_pending(mut s, move id, .CallTool, version, meta) else {
         return .None
     }
     .Some(.CallTool(Tool.Call { id: call_id, name, arguments_raw, meta }))
@@ -854,28 +1061,41 @@ priv fn handle_tools_call(
 priv fn handle_resources_list(
     mut s: Session,
     move id: jsonrpc.Id,
+    caps: Capabilities,
+    version: Version,
     params_doc: Option<std.json.Doc>,
     move meta: RequestMetadata,
 ) -> Option<Event> {
-    if !s.capabilities.resources {
+    if !caps.resources {
         push_immediate_error(mut s, id, jsonrpc.RpcError.method_not_found_name("resources/list"))
         return .None
     }
     let .Some(cursor) = parse_list_cursor(mut s, id, params_doc) else { return .None }
     if catalog_resources_is_dynamic(s.catalog) {
-        let token = meta.progress_token.clone()
-        let .Some(call_id) = register_pending(mut s, move id, .ListResources, move token) else {
+        let .Some(call_id) = register_pending(mut s, move id, .ListResources, version, meta) else {
             return .None
         }
         return .Some(.ListResources(ListRequest { id: call_id, cursor, meta }))
     }
-    let out = build_result_frame(id, catalog_resources_json(s.catalog))
+    let out = build_versioned_result_frame(
+        s,
+        id,
+        version,
+        .Cacheable,
+        catalog_resources_json(s.catalog),
+    )
     s.outbound.push(Outbound { kind: .ImmediateReply, bytes: move out })
     .None
 }
 
-priv fn handle_templates_list(mut s: Session, id: jsonrpc.Id, params_doc: Option<std.json.Doc>) {
-    if !s.capabilities.resources {
+priv fn handle_templates_list(
+    mut s: Session,
+    id: jsonrpc.Id,
+    caps: Capabilities,
+    version: Version,
+    params_doc: Option<std.json.Doc>,
+) {
+    if !caps.resources {
         push_immediate_error(
             mut s,
             id,
@@ -884,17 +1104,25 @@ priv fn handle_templates_list(mut s: Session, id: jsonrpc.Id, params_doc: Option
         return
     }
     let .Some(_) = parse_list_cursor(mut s, id, params_doc) else { return }
-    let out = build_result_frame(id, catalog_templates_json(s.catalog))
+    let out = build_versioned_result_frame(
+        s,
+        id,
+        version,
+        .Cacheable,
+        catalog_templates_json(s.catalog),
+    )
     s.outbound.push(Outbound { kind: .ImmediateReply, bytes: move out })
 }
 
 priv fn handle_resources_read(
     mut s: Session,
     move id: jsonrpc.Id,
+    caps: Capabilities,
+    version: Version,
     params_doc: Option<std.json.Doc>,
     move meta: RequestMetadata,
 ) -> Option<Event> {
-    if !s.capabilities.resources {
+    if !caps.resources {
         push_immediate_error(mut s, id, jsonrpc.RpcError.method_not_found_name("resources/read"))
         return .None
     }
@@ -912,11 +1140,11 @@ priv fn handle_resources_read(
         return .None
     }
     if !catalog_has_resources(s.catalog) {
-        push_immediate_error(mut s, id, resource_not_found(uri))
+        let err = translate_read_resource_error(version, resource_not_found(uri))
+        push_immediate_error(mut s, id, err)
         return .None
     }
-    let token = meta.progress_token.clone()
-    let .Some(call_id) = register_pending(mut s, move id, .ReadResource, move token) else {
+    let .Some(call_id) = register_pending(mut s, move id, .ReadResource, version, meta) else {
         return .None
     }
     .Some(.ReadResource(Resource.Read { id: call_id, uri, meta }))
@@ -925,22 +1153,29 @@ priv fn handle_resources_read(
 priv fn handle_prompts_list(
     mut s: Session,
     move id: jsonrpc.Id,
+    caps: Capabilities,
+    version: Version,
     params_doc: Option<std.json.Doc>,
     move meta: RequestMetadata,
 ) -> Option<Event> {
-    if !s.capabilities.prompts {
+    if !caps.prompts {
         push_immediate_error(mut s, id, jsonrpc.RpcError.method_not_found_name("prompts/list"))
         return .None
     }
     let .Some(cursor) = parse_list_cursor(mut s, id, params_doc) else { return .None }
     if catalog_prompts_is_dynamic(s.catalog) {
-        let token = meta.progress_token.clone()
-        let .Some(call_id) = register_pending(mut s, move id, .ListPrompts, move token) else {
+        let .Some(call_id) = register_pending(mut s, move id, .ListPrompts, version, meta) else {
             return .None
         }
         return .Some(.ListPrompts(ListRequest { id: call_id, cursor, meta }))
     }
-    let out = build_result_frame(id, catalog_prompts_json(s.catalog))
+    let out = build_versioned_result_frame(
+        s,
+        id,
+        version,
+        .Cacheable,
+        catalog_prompts_json(s.catalog),
+    )
     s.outbound.push(Outbound { kind: .ImmediateReply, bytes: move out })
     .None
 }
@@ -948,10 +1183,12 @@ priv fn handle_prompts_list(
 priv fn handle_prompts_get(
     mut s: Session,
     move id: jsonrpc.Id,
+    caps: Capabilities,
+    version: Version,
     params_doc: Option<std.json.Doc>,
     move meta: RequestMetadata,
 ) -> Option<Event> {
-    if !s.capabilities.prompts {
+    if !caps.prompts {
         push_immediate_error(mut s, id, jsonrpc.RpcError.method_not_found_name("prompts/get"))
         return .None
     }
@@ -987,8 +1224,7 @@ priv fn handle_prompts_get(
             arguments.push((field.key_str(), val))
         }
     }
-    let token = meta.progress_token.clone()
-    let .Some(call_id) = register_pending(mut s, move id, .GetPrompt, move token) else {
+    let .Some(call_id) = register_pending(mut s, move id, .GetPrompt, version, meta) else {
         return .None
     }
     .Some(.GetPrompt(Prompt.Get { id: call_id, name, arguments, meta }))
@@ -1044,28 +1280,84 @@ priv fn parse_params_object(raw: str) -> Result<std.json.Doc, str> {
     }
 }
 
-priv fn parse_params_doc(raw: str) -> Result<(std.json.Doc, RequestMetadata), str> {
-    let doc = match parse_params_object(raw) {
-        .Ok(d) => d,
-        .Err(msg) => return .Err(msg),
+priv fn extract_progress_token(meta_node: std.json.DocNode) -> Result<Option<Progress.Token>, str> {
+    let .Some(tok_node) = meta_node.get("progressToken") else { return .Ok(.None) }
+    if tok_node.as_i64() is .Some(n) {
+        return .Ok(.Some(.Int(n)))
     }
-    let meta_res = extract_request_meta(doc.root())
-    match meta_res {
-        .Ok(meta) => .Ok((doc, meta)),
+    if tok_node.as_str() is .Some(text) {
+        return .Ok(.Some(.Str(text)))
+    }
+    .Err("_meta.progressToken must be a string or integer")
+}
+
+priv fn extract_legacy_meta(root: std.json.DocNode) -> Result<RequestMetadata, str> {
+    let .Some(meta_node) = root.get("_meta") else { return .Ok(RequestMetadata {}) }
+    match extract_progress_token(meta_node) {
+        .Ok(progress_token) => .Ok(RequestMetadata { progress_token }),
         .Err(msg) => .Err(msg),
     }
 }
 
-priv fn extract_request_meta(root: std.json.DocNode) -> Result<RequestMetadata, str> {
-    let .Some(meta_node) = root.get("_meta") else { return .Ok(RequestMetadata {}) }
-    let .Some(tok_node) = meta_node.get("progressToken") else { return .Ok(RequestMetadata {}) }
-    if tok_node.as_i64() is .Some(n) {
-        return .Ok(RequestMetadata { progress_token: .Some(.Int(n)) })
+priv fn has_modern_protocol_version(root: std.json.DocNode) -> bool {
+    let .Some(meta_node) = root.get("_meta") else { return false }
+    let .Some(proto_node) = meta_node.get(META_PROTOCOL_VERSION) else { return false }
+    proto_node.as_str() is .Some(_)
+}
+
+priv fn extract_modern_meta(
+    root: std.json.DocNode,
+) -> Option<Result<(Version, RequestMetadata), MetaError>> {
+    let .Some(meta_node) = root.get("_meta") else { return .None }
+    let .Some(proto_node) = meta_node.get(META_PROTOCOL_VERSION) else { return .None }
+    let .Some(proto_raw) = proto_node.as_str() else {
+        return .Some(.Err(.InvalidParams("_meta.$META_PROTOCOL_VERSION must be a string")))
     }
-    if tok_node.as_str() is .Some(text) {
-        return .Ok(RequestMetadata { progress_token: .Some(.Str(text)) })
+    let version = match Version.parse(proto_raw) {
+        .Some(v) => {
+            if !(v.era() is .Modern) {
+                return .Some(.Err(.UnsupportedVersion(proto_raw)))
+            }
+            v
+        }
+        .None => return .Some(.Err(.UnsupportedVersion(proto_raw))),
     }
-    .Err("_meta.progressToken must be a string or integer")
+    let .Some(caps_node) = meta_node.get(META_CLIENT_CAPABILITIES) else {
+        return .Some(.Err(.InvalidParams("missing _meta.$META_CLIENT_CAPABILITIES")))
+    }
+    if !caps_node.is_object() {
+        return .Some(.Err(.InvalidParams("_meta.$META_CLIENT_CAPABILITIES must be a JSON object")))
+    }
+    let client_info: Option<Implementation> = match meta_node.get(META_CLIENT_INFO) {
+        .Some(info_node) => match parse_implementation(info_node, "_meta.$META_CLIENT_INFO") {
+            .Ok(info) => .Some(info),
+            .Err(msg) => return .Some(.Err(.InvalidParams(msg))),
+        },
+        .None => .None,
+    }
+    let log_level: Option<LogLevel> = match meta_node.get(META_LOG_LEVEL) {
+        .Some(level_node) => {
+            let .Some(level_raw) = level_node.as_str() else {
+                return .Some(.Err(.InvalidParams("_meta.$META_LOG_LEVEL must be a string")))
+            }
+            let .Some(lv) = LogLevel.parse(level_raw) else {
+                return .Some(.Err(.InvalidParams("unknown log level: $level_raw")))
+            }
+            .Some(lv)
+        }
+        .None => .None,
+    }
+    let progress_token = match extract_progress_token(meta_node) {
+        .Ok(tok) => tok,
+        .Err(msg) => return .Some(.Err(.InvalidParams(msg))),
+    }
+    let meta = RequestMetadata {
+        progress_token,
+        protocol_version: .Some(version),
+        client_info,
+        log_level,
+    }
+    .Some(.Ok((version, meta)))
 }
 
 priv fn parse_list_cursor(
@@ -1120,7 +1412,8 @@ priv fn register_pending(
     mut s: Session,
     move rpc_id: jsonrpc.Id,
     kind: PendingCall.Kind,
-    move progress_token: Option<Progress.Token>,
+    version: Version,
+    meta: RequestMetadata,
 ) -> Option<CallId> {
     if s.pending.len() >= s.config.max_in_flight {
         push_immediate_error(
@@ -1136,7 +1429,9 @@ priv fn register_pending(
         id,
         rpc_id,
         kind,
-        progress_token,
+        version,
+        log_level: meta.log_level,
+        progress_token: meta.progress_token.clone(),
         last_progress: .None,
     })
     .Some(id)
@@ -1211,8 +1506,66 @@ priv fn push_result_json(
     s.outbound.push(Outbound { kind, bytes: move out })
 }
 
+priv fn cache_ttl_ms(policy: CachePolicy) -> u64 {
+    match policy.ttl {
+        .Some(ttl) => ttl.ns.to_u64() / 1_000_000,
+        .None => 0,
+    }
+}
+
+priv fn pending_result_caching(kind: PendingCall.Kind) -> ResultCaching {
+    match kind {
+        .ListResources | .ReadResource | .ListPrompts => .Cacheable,
+        .CallTool | .GetPrompt => .Uncached,
+    }
+}
+
+priv fn build_versioned_result_frame(
+    s: Session,
+    id: jsonrpc.Id,
+    version: Version,
+    caching: ResultCaching,
+    body_json: str,
+) -> std.bytes.Bytes {
+    if version.era() is .Handshake {
+        return build_result_frame(id, body_json)
+    }
+    let wrapped = std.bytes.Bytes.with_capacity(body_json.len() + 128)
+    wrapped.push_str("{\"resultType\":\"complete\"")
+    if caching is .Cacheable {
+        wrapped.push_str(",\"ttlMs\":")
+        wrapped.push_u64(cache_ttl_ms(s.config.cache))
+        wrapped.push_str(",\"cacheScope\":")
+        std.json.push_str(mut wrapped, s.config.cache.scope.to_str())
+    }
+    wrapped.push_str(",\"_meta\":{")
+    std.json.push_str(mut wrapped, META_SERVER_INFO)
+    wrapped.push_byte(':')
+    encode_implementation_into(s.config.server, mut wrapped)
+    wrapped.push_byte('}')
+    if body_json.len() > 2 {
+        wrapped.push_byte(',')
+        wrapped.push_str_range(body_json, 1, body_json.len() - 2)
+    }
+    wrapped.push_byte('}')
+    build_result_frame(id, wrapped.into_str_lossy())
+}
+
+priv fn translate_read_resource_error(
+    version: Version,
+    move error: jsonrpc.RpcError,
+) -> jsonrpc.RpcError {
+    if version.era() is .Modern && error.code == ERROR_RESOURCE_NOT_FOUND {
+        jsonrpc.RpcError { code: jsonrpc.ERR_INVALID_PARAMS, ..error }
+    } else {
+        error
+    }
+}
+
 priv fn push_pending_result(mut s: Session, call: PendingCall, result_json: str) {
-    push_result_json(mut s, .Reply(call.id), call.rpc_id, result_json)
+    let caching = pending_result_caching(call.kind)
+    let out = build_versioned_result_frame(s, call.rpc_id, call.version, caching, result_json)
+    s.outbound.push(Outbound { kind: .Reply(call.id), bytes: move out })
 }
 
 priv fn push_pending_error(mut s: Session, call: PendingCall, error: jsonrpc.RpcError) {
@@ -1223,8 +1576,8 @@ priv fn push_pending_error(mut s: Session, call: PendingCall, error: jsonrpc.Rpc
 
 priv fn push_immediate_error(mut s: Session, id: jsonrpc.Id, error: jsonrpc.RpcError) {
     let out = std.bytes.Bytes.new()
-    if id.is_null() && active_version(s) == .Some(.V2025_11_25) {
-        // MCP 2025-11-25 omits unreadable `id`, whereas `encode_error_into` emits `"id":null`.
+    if id.is_null() && (active_version(s) == .Some(.V2025_11_25) || s.saw_modern) {
+        // MCP 2025-11-25 and 2026-07-28 omit unreadable `id` instead of emitting `"id":null`.
         out.push_str("{\"jsonrpc\":\"2.0\",\"error\":")
         jsonrpc.encode_rpc_error_object_into(error, mut out)
         out.push_byte('}')
