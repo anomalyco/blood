@@ -7,10 +7,11 @@ Appendix G box-and-glue layout engine. Carries `caps: []`, depends only on `colo
 | Module | Entry | Does |
 |---|---|---|
 | `math_tex.blood` | `typeset`, `typeset_with`, `typeset_font`, `layout_default` | parse-and-layout convenience entry points |
-| `types.blood` | `MathDoc`, `Node`, `NodeId`, `MathBox`, `PlacedItem`, `Color`, `Tag`, `LayoutOptions`, `StyleState` | flat-arena AST, display primitives, colors, tags, style transitions, typed errors, hard caps |
+| `types.blood` | `MathDoc`, `Node`, `NodeId`, `MathBox`, `PlacedItem`, `Color`, `Tag`, `Limits`, `Macro`, `LayoutOptions`, `StyleState` | flat-arena AST, display primitives, colors, tags, tighten-only limits, macro definitions, style transitions, typed errors, hard caps |
 | `metrics.blood` | `MathMetrics`, `MathMetrics.Axis`, `MathConstants`, `MathFont`, `FallbackMetrics`, `GlyphMetrics` | OpenType `MATH` metric trait (unified vertical/horizontal `MathVariants`), font storage, deterministic normalized fallback |
 | `sfnt.blood` | `parse_font` | bounds-checked SFNT reader (`head`, `hhea`, `maxp`, `hmtx`, `cmap` 4/12, `MATH` v1.0 vertical and horizontal `MathVariants`) |
 | `symbols.blood` | `lookup_symbol`, `lookup_operator`, `lookup_delimiter_*`, `map_math_alnum`, `tex_space_mu` | Greek, operators, delimiters, Unicode Math Alphanumerics, 8x8 TeX spacing |
+| `macros.blood` | `expand_macros` | standalone bounded macro expander (`\newcommand`, `\renewcommand`, caller `Macro` slice) |
 | `lexer.blood` | `lex_next`, `lex_text_group`, `decode_utf8_at` | bounded streaming LaTeX tokenizer, `%` comments, strict UTF-8 decoder |
 | `parser.blood` | `parse`, `parse_bytes` | bounded recursive-descent parser into flat `MathDoc` |
 | `layout.blood` | `layout` | Appendix G / OpenType `MATH` layouter emitting `MathBox` |
@@ -128,12 +129,53 @@ let box = math.tex.typeset("x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}", math.tex
     `ParseErrorKind.UnexpectedToken`; a second `\tag` fails with `ParseErrorKind.DuplicateTag`).
     The tag text is stored in `MathDoc.text` / `MathBox.text` via `Tag.span` without adding an atom
     or altering equation geometry; `layout` validates `MathDoc.tag` bounds and UTF-8 boundaries.
-- **Hard bounds and zero traps.** All inputs are rejected with typed `ParseError`, `FontError`,
-  `LayoutError`, or `Error` values carrying byte offsets where applicable:
-  `MAX_INPUT_BYTES = 16_384`, `MAX_TOKENS = 8_192`, `MAX_NODES = 8_192`, `MAX_DEPTH = 64`, `LAYOUT_MAX_DEPTH = 264`,
-  `MAX_ITEMS = 4_096`, `MAX_MATRIX_CELLS = 1_024`, `MAX_SFNT_TABLES = 256`, `MAX_LOGICAL_DIM = 4096.0`,
-  `MAX_FONT_SIZE = 256.0`. All SFNT reads and offsets are checked against overflow and table bounds.
-  All emitted `f32` coordinates are verified finite; layout output is deterministic.
+- **Macro expansion (`expand_macros`).** `expand_macros(src, macros, limits = Limits {})` is a
+  standalone, UTF-8-safe preprocessor returning expanded LaTeX ready for `parse` (with `macros`
+  passed explicitly as `[Macro]`). Each `Macro { name, arity = 0, body }` requires a non-empty
+  ASCII-letter `name` without a leading `\` (excluding `newcommand` and `renewcommand`), `arity` in
+  `0..=9`, and `body` placeholders `#1`..`#9` (at most `arity`) plus `##` for a literal `#`.
+  Inside macro bodies, `\<scalar>` escapes and `%` comments through end-of-line are kept verbatim
+  (so `\#` and `#` inside a comment are not treated as placeholders), braces must be balanced
+  (nesting past `max_depth` fails with `ParseErrorKind.DepthExceeded`), and trailing unpaired `\` or
+  unterminated `%` comments fail with `ParseErrorKind.InvalidMacro`. Duplicate caller-supplied names
+  use last-wins order within the 256-entry cap, and caller-definition errors report `offset: 0`.
+  Inline `\newcommand{\foo}[n]{body}`, `\newcommand\foo[n]{body}`, `\renewcommand{\foo}[n]{body}`,
+  and `\renewcommand\foo[n]{body}` (with optional single-digit `[n]`) are supported in math text and
+  stay active globally from the point of definition for the rest of the call (not scoped to
+  `{...}`); `\def` and optional default arguments (`[n][default]`) are not supported. Duplicate
+  `\newcommand`, undefined `\renewcommand`, malformed or unclosed definitions, invalid
+  names/arities/placeholders, and missing arguments fail with `ParseErrorKind.InvalidMacro`
+  (unclosed braced arguments fail with `ParseErrorKind.UnclosedGroup`). `%` comments in math text,
+  escaped bytes, and text-group commands (`\text`, `\textrm`, when not shadowed by a user macro) are
+  copied verbatim, while `%` comments separating macro arguments or `\newcommand`/`\renewcommand`
+  components are skipped as trivia (matching TeX). Across both substitution and expansion
+  boundaries, when an appended non-empty chunk begins with an ASCII letter immediately after a
+  control word, a single space is inserted (and charged against `max_expanded_bytes`) to prevent
+  token pasting. At most 256 caller-supplied entries (including duplicates) and 256 stored macro
+  definitions are permitted per call, with a 65,536-byte aggregate definition budget across `name`
+  and `body` bytes of all caller-supplied entries (including duplicates) and inline definitions;
+  exceeding either cap, `max_macro_expansions`, `max_macro_depth`, or `max_expanded_bytes` (checked
+  against both emitted output and cumulative substituted bytes) fails with
+  `ParseErrorKind.MacroLimitExceeded`. Nested errors report the outermost `\` offset in `src`.
+- **Hard bounds, `Limits`, and zero traps.** All inputs are rejected with typed `ParseError`,
+  `FontError`, `LayoutError`, or `Error` values carrying byte offsets where applicable:
+  `MAX_INPUT_BYTES = 16_384`, `MAX_TOKENS = 8_192`, `MAX_NODES = 8_192`, `MAX_LIST_CHILDREN = 8_192`,
+  `MAX_DEPTH = 64`, `LAYOUT_MAX_DEPTH = 264`, `MAX_ITEMS = 4_096`, `MAX_MATRIX_CELLS = 1_024`,
+  `MAX_MACRO_EXPANSIONS = 256`, `MAX_MACRO_DEPTH = 16`, `MAX_EXPANDED_BYTES = MAX_INPUT_BYTES`
+  (`16_384`; the default ceilings align, and callers who tighten `max_input_bytes` must also tighten
+  `max_expanded_bytes` if they require `expand_macros` output to fit `parse(expanded, limits)`),
+  `MAX_SFNT_TABLES = 256`, `MAX_LOGICAL_DIM = 4096.0`, `MAX_FONT_SIZE = 256.0`. `parse`,
+  `parse_bytes`, `layout`, `layout_default`, `typeset`, `typeset_with`, `typeset_font`, and
+  `expand_macros` all accept a trailing defaulted `limits: Limits = Limits {}` and apply
+  `Limits.clamped()`, which is tighten-only: every field defaults to and is clamped to its `MAX_*`
+  ceiling. `max_macro_expansions` and `max_macro_depth` clamp into `0..=MAX_*`, where `0` is the
+  literal cap ("at most 0", not "unlimited"; `max_macro_expansions == 0` disables both invocations
+  and inline definitions while passing macro-free input through, whereas positive
+  `max_macro_expansions` counts invocations only so inline definitions check only for `== 0` and
+  repeated `\renewcommand` does not consume it); the other eight fields clamp into `1..=MAX_*`.
+  `LAYOUT_MAX_DEPTH` and the internal layout visit cap remain fixed safety ceilings. All SFNT reads
+  and offsets are checked against overflow and table bounds. All emitted `f32` coordinates are
+  verified finite; layout output is deterministic.
 
 ## Rendering in `pkg/ui`
 
