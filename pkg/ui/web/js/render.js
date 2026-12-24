@@ -1190,7 +1190,7 @@ export async function renderer(back, fail, overlay = null) {
 }
 
 function paintRun(ink, r, scale) {
-  const { text, face, size, align, ink: fill, x, y, w, h, bounds, radii } = r
+  const { text, face, size, scaleY = 1, align, ink: fill, x, y, w, h, bounds, radii } = r
   ink.save()
   try {
     reset2dPaintState(ink)
@@ -1198,7 +1198,15 @@ function paintRun(ink, r, scale) {
     ink.font = (FACES[face] ?? FACES[0]).replace('{s}', String(size))
     ink.textAlign = ['left', 'center', 'right'][align] ?? 'left'
     ink.fillStyle = fill
-    ink.fillText(text, x + (align & 3) * w / 2, Math.round((y + h / 2) * scale) / scale, w)
+    const tx = x + (align & 3) * w / 2
+    const cy = Math.round((y + h / 2) * scale) / scale
+    if (scaleY !== 1) {
+      ink.translate(0, cy)
+      ink.scale(1, scaleY)
+      ink.fillText(text, tx, 0, w)
+    } else {
+      ink.fillText(text, tx, cy, w)
+    }
   } finally {
     ink.restore()
   }
@@ -1277,14 +1285,18 @@ export function readRuns(buffer, r, nr, text, nt, clips = null, clipCount = 0) {
       bounds = new Float32Array(buffer, p + RUN.clip, 4).slice()
     }
     const band = banded ? (data.getUint32(p + RUN.clip + 4, true) & 0xff) : 0
-    // Matches `ui_run_scale` in pkg/ui/ui_clips.h: lane 2 carries presentation scale (0 is 1:1).
+    // Matches `ui_run_scale` / `ui_run_scale_y` in pkg/ui/ui_clips.h: lane 2 is X/uniform scale
+    // (0 is 1:1), lane 3 is total Y scale (0 inherits lane 2).
     const rawScale = banded ? data.getFloat32(p + RUN.clip + 8, true) : 1
     const runScale = Number.isFinite(rawScale) && rawScale > 0 ? rawScale : 1
+    const rawScaleY = banded ? data.getFloat32(p + RUN.clip + 12, true) : 0
+    const runScaleY = Number.isFinite(rawScaleY) && rawScaleY > 0 ? rawScaleY : runScale
     const face = data.getUint8(p + RUN.face)
     runs.push({
       x: x + data.getFloat32(p + RUN.shift, true), y: y + data.getFloat32(p + RUN.shift + 4, true), w, h,
       bounds, radii, band,
       size: (data.getUint16(p + RUN.sizeMilli, true) / 16) * runScale,
+      scaleY: runScaleY / runScale,
       face,
       weight: face === 1 ? 500 : face === 2 ? 600 : face === 3 ? 700 : face === 5 ? 300 : 400,
       align: rawAlign & 3,

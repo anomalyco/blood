@@ -1,0 +1,336 @@
+/// Filesystem checks, creation, and fallback resolution for per-user cache directories.
+namespace blood.drive_core
+
+/// `std.os` exports `X_OK` only; `W_OK` is `2` on Linux and Darwin.
+priv const POSIX_W_OK: i32 = 2
+
+priv struct CacheDirRejection {
+    priv path: str
+    priv reason: str
+    priv code: i32
+}
+
+priv fn cache_dir_errno_reason(code: i32) -> str {
+    if code == std.os.ELOOP { return "is a symlink" }
+    if code == std.os.ENOTDIR { return "is not a directory" }
+    if code == std.os.EACCES || code == std.os.EPERM { return "permission denied" }
+    "cannot be opened (errno $code)"
+}
+
+priv fn check_cache_ancestor_access(dir: str, access: blood.host.CacheAccess) -> Option<CacheDirRejection> needs { std.os.Libc } {
+    let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    defer { let _: i32 = std.os.DirFd.into_raw(move cwd) }
+    let raw = std.bytes.of_str(dir)
+    let mode = if access is .ReadWrite { POSIX_W_OK | std.os.X_OK } else { std.os.X_OK }
+    if cwd.access_bytes(raw.view_of(), mode) {
+        .None
+    } else {
+        let reason = if access is .ReadWrite { "parent directory is not writable" } else { "parent directory is not searchable" }
+        .Some(CacheDirRejection { path: dir.clone(), reason, code: std.os.EACCES })
+    }
+}
+
+priv fn check_missing_cache_parent(root: str, access: blood.host.CacheAccess) -> Option<CacheDirRejection> needs { std.os.Libc } {
+    let cur = host_path_parent_dir(root, .Posix)
+    while cur != "" {
+        let st = std.sys.zero_stat()
+        let code = std.os.lstat_code(cur, mut st)
+        if code == std.os.ENOENT {
+            if cur == "/" { break }
+            let next = host_path_parent_dir(cur, .Posix)
+            if next == "" || next == cur { break }
+            cur = next
+            continue
+        }
+        if code != 0 {
+            return .Some(CacheDirRejection { path: cur, reason: cache_dir_errno_reason(code), code })
+        }
+        match std.sys.stat_meta(st).kind {
+            .Dir => return check_cache_ancestor_access(cur, access)
+            .Symlink => {
+                if host_path_is_dir(cur) {
+                    return check_cache_ancestor_access(cur, access)
+                }
+                return .Some(CacheDirRejection { path: cur, reason: "is not a directory", code: std.os.ENOTDIR })
+            }
+            _ => return .Some(CacheDirRejection { path: cur, reason: "is not a directory", code: std.os.ENOTDIR })
+        }
+    }
+    .Some(CacheDirRejection { path: root.clone(), reason: "has no existing ancestor directory", code: std.os.ENOENT })
+}
+
+priv fn check_cache_dir_stat(dir: std.os.DirFd, path: str, uid: u32) -> Option<CacheDirRejection> needs { std.os.Libc } {
+    let st = match (try dir.fstatat_bytes(".", 0)) {
+        .Ok(value) => value
+        .Err(std.os.Errno { code }) => {
+            return .Some(CacheDirRejection { path: path.clone(), reason: "cannot be inspected", code })
+        }
+    }
+    if !(std.sys.stat_meta(st).kind is .Dir) {
+        return .Some(CacheDirRejection { path: path.clone(), reason: "is not a directory", code: std.os.ENOTDIR })
+    }
+    if std.sys.stat_uid(st) != uid {
+        return .Some(CacheDirRejection { path: path.clone(), reason: "owned by another user", code: std.os.EACCES })
+    }
+    if (std.sys.stat_mode(st) & blood.dev.GROUP_OTHER_WRITE_MASK) != 0 {
+        return .Some(CacheDirRejection { path: path.clone(), reason: "writable by group or others; remove write permission with chmod go-w", code: std.os.EACCES })
+    }
+    .None
+}
+
+priv fn check_cache_dir(root: str, subdirs: [str], access: blood.host.CacheAccess) -> Option<CacheDirRejection> needs { std.os.Libc } {
+    if root == "" || root.contains("\0") {
+        return .Some(CacheDirRejection { path: root.clone(), reason: blood.host.INVALID_CACHE_PATH_REASON, code: std.os.EINVAL })
+    }
+    let flavor = std.path.host_flavor()
+    let clean_root = std.path.trim_dir_in(flavor, root)
+    let count = subdirs.len()
+    for i in 0..count {
+        let name = subdirs[i]
+        if !blood.host.is_single_cache_component(flavor, name) {
+            return .Some(CacheDirRejection { path: name.clone(), reason: "invalid cache subdirectory name", code: std.os.EINVAL })
+        }
+    }
+    if std.os.target() is .Wasm { return .None }
+    let is_posix = !(std.os.target() is .Windows)
+    let opened_root = try std.os.DirFd.open_dir_nofollow(clean_root)
+    let root_dir = match move opened_root {
+        .Ok(dir) => dir
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ENOENT {
+                return if is_posix { check_missing_cache_parent(clean_root, access) } else { .None }
+            }
+            return .Some(CacheDirRejection { path: clean_root.clone(), reason: cache_dir_errno_reason(code), code })
+        }
+    }
+    let uid: u32 = if is_posix { dir_cache_euid() } else { 0 }
+    if is_posix {
+        if check_cache_dir_stat(root_dir, clean_root, uid) is .Some(rejection) {
+            std.os.DirFd.close_quiet(move root_dir)
+            return .Some(rejection)
+        }
+    }
+    loop (cur: std.os.DirFd = move root_dir, cur_path: str = clean_root, index: u64 = 0) {
+        if index >= count {
+            if is_posix && access is .ReadWrite && !cur.access_bytes(b".", POSIX_W_OK | std.os.X_OK) {
+                std.os.DirFd.close_quiet(move cur)
+                break .Some(CacheDirRejection { path: cur_path, reason: "is not writable", code: std.os.EACCES })
+            }
+            std.os.DirFd.close_quiet(move cur)
+            break .None
+        }
+        let name = subdirs[index]
+        let child_path = std.path.join_in(flavor, cur_path, name)
+        let opened = try cur.open_dir_at_nofollow(name)
+        match move opened {
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.ENOENT {
+                    if is_posix && access is .ReadWrite && !cur.access_bytes(b".", POSIX_W_OK | std.os.X_OK) {
+                        std.os.DirFd.close_quiet(move cur)
+                        break .Some(CacheDirRejection { path: cur_path, reason: "is not writable", code: std.os.EACCES })
+                    }
+                    std.os.DirFd.close_quiet(move cur)
+                    break .None
+                }
+                std.os.DirFd.close_quiet(move cur)
+                break .Some(CacheDirRejection { path: child_path, reason: cache_dir_errno_reason(code), code })
+            }
+            .Ok(next) => {
+                std.os.DirFd.close_quiet(move cur)
+                if is_posix {
+                    if check_cache_dir_stat(next, child_path, uid) is .Some(rejection) {
+                        std.os.DirFd.close_quiet(move next)
+                        break .Some(rejection)
+                    }
+                }
+                continue(move next, child_path, index + 1)
+            }
+        }
+    }
+}
+
+/// Checks whether `root` and each existing component of `subdirs` can be used as a cache
+/// directory for `access` without creating directories or changing permissions. Opens `root` and
+/// each child without following symlinks (ancestors above `root` may be symlinks to real
+/// directories). On POSIX, a missing `root` checks its nearest existing ancestor, existing entries
+/// must be owner-owned directories without group or other write bits, and `.ReadWrite` also
+/// requires write and search access on the deepest existing directory.
+pub fn is_cache_dir_usable(root: str, subdirs: [str], access: blood.host.CacheAccess) -> bool needs { std.os.Libc } {
+    check_cache_dir(root, subdirs, access) is .None
+}
+
+/// Creates any missing directory components of `path` with mode `0700` without changing permissions
+/// on existing directories, then verifies `path` is a usable writable cache directory.
+pub fn ensure_cache_dir(path: str) needs { std.os.Libc } fails { std.os.Errno } {
+    if path == "" || path.contains("\0") {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let flavor = std.path.host_flavor()
+    let style = host_path_style()
+    let clean = std.path.trim_dir_in(flavor, path)
+    let missing: Vec<str> = []
+    let cur = clean.clone()
+    while cur != "" {
+        let st = std.sys.zero_stat()
+        let code = std.os.lstat_code(cur, mut st)
+        if code == 0 { break }
+        if code != std.os.ENOENT { fail std.os.Errno { code } }
+        missing.push(cur.clone())
+        let next = host_path_parent_dir(cur, style)
+        if next == "" || next == cur { break }
+        cur = next
+    }
+    let index = missing.len()
+    while index > 0 {
+        index -= 1
+        try {
+            std.os.mkdir(missing[index], blood.dev.PRIVATE_DIR_CREATE_MODE)?
+        } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EEXIST { fail std.os.Errno { code } }
+            }
+        }
+    }
+    if check_cache_dir(clean, [], .ReadWrite) is .Some(rejection) {
+        fail std.os.Errno { code: rejection.code }
+    }
+}
+
+priv fn exit_without_private_cache(detail: str) -> str needs { std.os.Libc } {
+    let hint = if std.os.target() is .Windows { "LOCALAPPDATA" } else { "HOME" }
+    std.os.write_stderr("blood: $detail; set BLOOD_CACHE_DIR or $hint\n")
+    std.os.exit(1)
+    assert false
+    ""
+}
+
+priv fn fallback_cache_dir() -> str needs { std.os.Libc } {
+    if std.os.target() is .Windows {
+        if (try blood.dev.private_worker_dir("blood-cache")).ok() is .Some(dir)
+            && blood.host.cache_override_dir(.Windows, dir) is .Some(clean) {
+            return clean
+        }
+        let temp_base = provide { std.sys.SystemEnv } { std.sys.temp_dir_for(.Windows) }
+        if blood.host.cache_override_dir(.Windows, temp_base) is .Some(clean_base)
+            && (try blood.dev.ensure_windows_private_dir(clean_base, "blood-cache")).ok() is .Some(dir)
+            && blood.host.cache_override_dir(.Windows, dir) is .Some(clean) {
+            return clean
+        }
+    } else if !(std.os.target() is .Wasm) {
+        if (try blood.dev.private_worker_dir("blood-cache")).ok() is .Some(dir) { return dir }
+    }
+    exit_without_private_cache("unable to create a private temporary cache directory")
+}
+
+priv fn warn_cache_dir_fallback(path: str, reason: str, fallback: str) needs { std.os.Libc } {
+    let safe_path = std.text.fmt_quoted(path)
+    let safe_fallback = std.text.fmt_quoted(fallback)
+    std.os.write_stderr("blood: ignoring cache directory $safe_path ($reason); using $safe_fallback\n")
+}
+
+priv fn warn_cache_var_fallback(variable: str, reason: str, fallback: str) needs { std.os.Libc } {
+    let safe_fallback = std.text.fmt_quoted(fallback)
+    std.os.write_stderr("blood: ignoring $variable ($reason); using $safe_fallback\n")
+}
+
+priv fn join_subdirs(flavor: std.path.PathFlavor, base: str, subdirs: [str]) -> str {
+    let out = base.clone()
+    for i in 0..subdirs.len() {
+        out = std.path.join_in(flavor, out, subdirs[i])
+    }
+    out
+}
+
+@derive(Copy)
+priv enum CacheResolveMode {
+    Writable
+    AllowExistingReadOnly
+}
+
+priv fn cache_resolve_access(path: str, mode: CacheResolveMode) -> blood.host.CacheAccess needs { std.os.Libc } {
+    if mode is .AllowExistingReadOnly && !(std.os.target() is .Wasm) {
+        let st = std.sys.zero_stat()
+        if std.os.lstat_code(path, mut st) == 0 { return .ReadOnly }
+    }
+    .ReadWrite
+}
+
+priv fn validate_cache_path(
+    flavor: std.path.PathFlavor,
+    base: str,
+    subdirs: [str],
+    mode: CacheResolveMode,
+) -> Result<str, CacheDirRejection> needs { std.os.Libc } {
+    let .Some(clean_base) = blood.host.cache_override_dir(flavor, base) else {
+        return .Err(CacheDirRejection { path: base.clone(), reason: blood.host.INVALID_CACHE_PATH_REASON, code: std.os.EINVAL })
+    }
+    let target = join_subdirs(flavor, clean_base, subdirs)
+    let access = cache_resolve_access(target, mode)
+    if check_cache_dir(clean_base, subdirs, access) is .Some(rejection) {
+        return .Err(rejection)
+    }
+    .Ok(target)
+}
+
+priv fn fallback_cache_path(
+    flavor: std.path.PathFlavor,
+    subdirs: [str],
+    mode: CacheResolveMode,
+) -> str needs { std.os.Libc } {
+    match validate_cache_path(flavor, fallback_cache_dir(), subdirs, mode) {
+        .Ok(target) => target
+        .Err(rejection) => exit_without_private_cache(
+            "private temporary cache directory ${std.text.fmt_quoted(rejection.path)} is not usable (${rejection.reason})",
+        )
+    }
+}
+
+priv fn resolve_cache_path(subdirs: [str], mode: CacheResolveMode) -> str needs { std.os.Libc } {
+    let env = provide { std.sys.SystemEnv } { blood.host.CacheEnv.from_env() }
+    match env.select() {
+        .Selected { path: root, .. } => match validate_cache_path(env.flavor, root, subdirs, mode) {
+            .Ok(candidate) => candidate
+            .Err(rejection) => {
+                let target = fallback_cache_path(env.flavor, subdirs, mode)
+                warn_cache_dir_fallback(rejection.path, rejection.reason, target)
+                target
+            }
+        }
+        .Invalid { variable } => {
+            let target = fallback_cache_path(env.flavor, subdirs, mode)
+            warn_cache_var_fallback(variable, blood.host.INVALID_CACHE_PATH_REASON, target)
+            target
+        }
+        .Absent => fallback_cache_path(env.flavor, subdirs, mode)
+    }
+}
+
+/// Resolves the per-user cache root directory, falling back to a private per-user temporary
+/// directory when no valid usable cache root is configured.
+pub fn resolve_cache_root() -> str needs { std.os.Libc } {
+    resolve_cache_path([], .Writable)
+}
+
+/// Resolves the package cache directory from `BLOOD_PKG_CACHE` (untrimmed, with no `0`/`off`/`none`
+/// opt-out) or the `pkgs` subdirectory of the per-user cache root. An existing owner-owned
+/// read-only directory is kept so callers can read it and report explicit read-only errors on
+/// write. An invalid or unusable explicit override uses a private per-user temporary `pkgs`
+/// directory rather than the default user cache.
+pub fn resolve_package_cache_dir() -> str needs { std.os.Libc } {
+    let raw = env_text("BLOOD_PKG_CACHE")
+    if raw == "" { return resolve_cache_path(["pkgs"], .AllowExistingReadOnly) }
+    let flavor = std.path.host_flavor()
+    let .Some(dir) = blood.host.cache_override_dir(flavor, raw) else {
+        let target = fallback_cache_path(flavor, ["pkgs"], .AllowExistingReadOnly)
+        warn_cache_var_fallback("BLOOD_PKG_CACHE", blood.host.INVALID_CACHE_PATH_REASON, target)
+        return target
+    }
+    match validate_cache_path(flavor, dir, [], .AllowExistingReadOnly) {
+        .Ok(candidate) => candidate
+        .Err(rejection) => {
+            let target = fallback_cache_path(flavor, ["pkgs"], .AllowExistingReadOnly)
+            warn_cache_dir_fallback(rejection.path, rejection.reason, target)
+            target
+        }
+    }
+}

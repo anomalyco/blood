@@ -726,3 +726,837 @@ test "max_uncompressed_for_body remainder and 4096..4300 zero-run round-trips" {
     let r_over2: Result<Vec<u8>, Error> = try { .Ok(decompress(over2.view_of(), 8_192u64)?) } catch { e => .Err(e) }
     assert r_over2 is .Err(.Truncated)
 }
+
+/// Self-contained scalar reference decoder for raw Snappy blocks. Intentionally calls nothing in
+/// `raw.blood` so differential tests check the tuned decoder against the wire specification.
+priv fn ref_decompress_raw(src: [u8], max_out: u64) -> Vec<u8> fails { Error } {
+    let src_len = src.len()
+    let target_len = 0
+    let in_pos = 0
+    let parsed = false
+    for index in 0..4 {
+        if index >= src_len { fail Error.Truncated }
+        let byte = src[index].to_u64()
+        target_len |= (byte & 0x7f) << (index * 7)
+        if byte < 0x80 {
+            in_pos = index + 1
+            parsed = true
+            break
+        }
+    }
+    if !parsed {
+        if src_len < 5 { fail Error.Truncated }
+        let fifth = src[4].to_u64()
+        if fifth >= 0x10 { fail Error.Corrupt }
+        target_len |= fifth << 28
+        in_pos = 5
+    }
+    if target_len > max_out { fail Error.OutputTooLarge }
+    let body_len = src_len - in_pos
+    if target_len > 4_096 {
+        let max_possible = if body_len < 2 {
+            0
+        } else {
+            let remaining = body_len - 2
+            let triples = remaining / 3
+            let tail = match remaining % 3 {
+                0 => 0
+                1 => 1
+                _ => 11
+            }
+            let extra = 1 + tail
+            if triples > (std.u64.MAX - extra) / 64 { std.u64.MAX } else { extra + triples * 64 }
+        }
+        if target_len > max_possible { fail Error.Truncated }
+    }
+    if target_len == 0 {
+        if in_pos != src_len { fail Error.Corrupt }
+        return []
+    }
+    let out = Vec.with_capacity_u8(target_len)
+    while in_pos < src_len {
+        let tag = src[in_pos]
+        in_pos += 1
+        let kind = tag & 3
+        if kind == 0 {
+            let code = (tag >> 2).to_u64()
+            let literal_len = if code < 60 {
+                code + 1
+            } else {
+                let extra = code - 59
+                if extra > src_len - in_pos { fail Error.Truncated }
+                let encoded = 0
+                for index in 0..extra {
+                    encoded |= src[in_pos + index].to_u64() << (index * 8)
+                }
+                in_pos += extra
+                encoded + 1
+            }
+            if literal_len > src_len - in_pos { fail Error.Truncated }
+            if literal_len > target_len - out.len() { fail Error.Corrupt }
+            for index in 0..literal_len {
+                out.push(src[in_pos + index])
+            }
+            in_pos += literal_len
+        } else {
+            let (copy_len, offset) = if kind == 1 {
+                if in_pos >= src_len { fail Error.Truncated }
+                let length = ((tag >> 2) & 7).to_u64() + 4
+                let distance = ((tag & 0xe0).to_u64() << 3) | src[in_pos].to_u64()
+                in_pos += 1
+                (length, distance)
+            } else if kind == 2 {
+                if src_len - in_pos < 2 { fail Error.Truncated }
+                let length = (tag >> 2).to_u64() + 1
+                let distance = src[in_pos].to_u64() | (src[in_pos + 1].to_u64() << 8)
+                in_pos += 2
+                (length, distance)
+            } else {
+                if src_len - in_pos < 4 { fail Error.Truncated }
+                let length = (tag >> 2).to_u64() + 1
+                let distance = src[in_pos].to_u64()
+                    | (src[in_pos + 1].to_u64() << 8)
+                    | (src[in_pos + 2].to_u64() << 16)
+                    | (src[in_pos + 3].to_u64() << 24)
+                in_pos += 4
+                (length, distance)
+            }
+            if offset == 0 || offset > out.len() || copy_len > target_len - out.len() {
+                fail Error.Corrupt
+            }
+            for _ in 0..copy_len {
+                let byte = out[out.len() - offset]
+                out.push(byte)
+            }
+        }
+    }
+    if out.len() != target_len { fail Error.Truncated }
+    out
+}
+
+priv fn push_varint(value_in: u64, mut out: Vec<u8>) {
+    let value = value_in
+    while value >= 0x80 {
+        out.push(((value & 0x7f) | 0x80).to_u8())
+        value >>= 7
+    }
+    out.push(value.to_u8())
+}
+
+priv fn push_literal_token(data: [u8], mut out: Vec<u8>) {
+    let length = data.len()
+    let encoded = length - 1
+    if encoded < 60 {
+        out.push((encoded << 2).to_u8())
+    } else {
+        let extra: u64 = if encoded < 256 { 1 } else if encoded < 65_536 { 2 } else { 3 }
+        out.push(((59 + extra) << 2).to_u8())
+        for index in 0..extra {
+            out.push((encoded >> (index * 8)).to_u8())
+        }
+    }
+    out.push_bytes(data)
+}
+
+/// Appends valid short literal tokens occupying exactly `wire_len` bytes (0 or >= 2) and returns
+/// the number of decoded output bytes produced.
+priv fn push_literal_padding(wire_len: u64, seed: [u8], mut out: Vec<u8>) -> u64 {
+    assert wire_len == 0 || wire_len >= 2
+    let remaining = wire_len
+    let produced = 0
+    if remaining % 2 == 1 {
+        push_literal_token(seed[0..2], mut out)
+        remaining -= 3
+        produced += 2
+    }
+    while remaining > 0 {
+        let at = produced % 64
+        push_literal_token(seed[at..at + 1], mut out)
+        remaining -= 2
+        produced += 1
+    }
+    produced
+}
+
+priv fn wrap_raw_body(target_len: u64, body: [u8]) -> Vec<u8> {
+    let stream: Vec<u8> = []
+    push_varint(target_len, mut stream)
+    stream.push_bytes(body)
+    stream
+}
+
+/// Walks the encoded raw Snappy body and verifies the planted 200-byte literal at 65_300, the
+/// exact copy chunk sequence at 65_500 (offset 200), and the immediately following chained copy.
+priv fn assert_planted_fallback_tokens(
+    encoded: [u8], copy_len: u64, expected_chunks: [u64], chain_pos: u64, min_chain_len: u64,
+) fails { Error } {
+    let (_, body_pos) = read_varint32(encoded)?
+    let literal_start = 65_300
+    let match_start = 65_500
+    let chain_start = match_start + copy_len
+    let in_pos = body_pos
+    let out_pos = 0
+    let saw_literal = false
+    let chunk_index = 0
+    let saw_chain = false
+    while in_pos < encoded.len() {
+        let tag = encoded[in_pos]
+        in_pos += 1
+        let kind = tag & 3
+        let (token_len, offset) = if kind == 0 {
+            let code = (tag >> 2).to_u64()
+            let length = if code < 60 {
+                code + 1
+            } else {
+                let extra = code - 59
+                let value = 0
+                for index in 0..extra {
+                    value |= encoded[in_pos + index].to_u64() << (index * 8)
+                }
+                in_pos += extra
+                value + 1
+            }
+            in_pos += length
+            (length, 0u64)
+        } else if kind == 1 {
+            let length = ((tag >> 2) & 7).to_u64() + 4
+            let distance = ((tag & 0xe0).to_u64() << 3) | encoded[in_pos].to_u64()
+            in_pos += 1
+            (length, distance)
+        } else if kind == 2 {
+            let length = (tag >> 2).to_u64() + 1
+            let distance = encoded[in_pos].to_u64() | (encoded[in_pos + 1].to_u64() << 8)
+            in_pos += 2
+            (length, distance)
+        } else {
+            let length = (tag >> 2).to_u64() + 1
+            let distance = encoded[in_pos].to_u64()
+                | (encoded[in_pos + 1].to_u64() << 8)
+                | (encoded[in_pos + 2].to_u64() << 16)
+                | (encoded[in_pos + 3].to_u64() << 24)
+            in_pos += 4
+            (length, distance)
+        }
+        if out_pos == literal_start {
+            assert kind == 0
+            assert token_len == match_start - literal_start
+            saw_literal = true
+        } else if out_pos >= match_start && out_pos < chain_start {
+            assert kind != 0
+            assert offset == match_start - literal_start
+            assert chunk_index < expected_chunks.len()
+            assert token_len == expected_chunks[chunk_index]
+            chunk_index += 1
+        } else if out_pos == chain_start {
+            assert kind != 0
+            assert offset == chain_start - chain_pos
+            assert token_len >= min_chain_len
+            saw_chain = true
+        }
+        out_pos += token_len
+    }
+    assert saw_literal
+    assert chunk_index == expected_chunks.len()
+    assert saw_chain
+}
+
+/// Asserts `compress_raw_try` succeeds at exact `needed` capacity (round-tripping through
+/// `ref_decompress_raw`) and returns `OVERFLOW_SENTINEL` at `needed - 1` when `needed > 0`.
+priv fn assert_exact_compress_capacity(
+    src: [u8], mut scratch: CompressScratch,
+) -> u64 fails { Error } {
+    let bound = compress_bound(src.len())
+    let probe = Vec.filled<u8>(bound, 0)
+    let needed = compress_raw_try(src, mut probe.slice_mut(0, bound), mut scratch)
+    assert needed != OVERFLOW_SENTINEL
+    let exact = Vec.filled<u8>(needed, 0)
+    let exact_wrote = compress_raw_try(src, mut exact.slice_mut(0, needed), mut scratch)
+    assert exact_wrote == needed
+    let decoded = ref_decompress_raw(exact.view_of(), src.len())?
+    assert std.bytes.eq(decoded.view_of(), src)
+    if needed > 0 {
+        let short = Vec.filled<u8>(needed - 1, 0)
+        let short_wrote = compress_raw_try(src, mut short.slice_mut(0, needed - 1), mut scratch)
+        assert short_wrote == OVERFLOW_SENTINEL
+    }
+    needed
+}
+
+/// Checks `parse_and_check_raw_header` + `decompress_raw_body` and `decompress_raw_slice` against
+/// `ref_decompress_raw`, verifying canary bytes strictly past `target_len` remain untouched.
+priv fn assert_matches_ref(src: [u8], max_out: u64) {
+    let canary: u8 = 0xc3
+    let guard_len = 32
+    let expected: Result<Vec<u8>, Error> = try {
+        .Ok(ref_decompress_raw(src, max_out)?)
+    } catch {
+        error => .Err(error)
+    }
+    let header: Result<(u64, u64), Error> = try {
+        .Ok(parse_and_check_raw_header(src, max_out)?)
+    } catch {
+        error => .Err(error)
+    }
+    match header {
+        .Err(header_error) => {
+            assert expected is .Err(expected_error) && expected_error == header_error
+            // When the header fails before the expansion guard (or on `max_out`), the slice entry
+            // point must report the same error. When only the `> 4_096` expansion guard fired,
+            // `decompress_raw_slice` skips that guard (caller owns `dst`) and still must fail
+            // without touching canary bytes past `target_len`.
+            let preamble: Result<(u64, u64), Error> = try {
+                .Ok(read_varint32(src)?)
+            } catch {
+                error => .Err(error)
+            }
+            match preamble {
+                .Err(preamble_error) => {
+                    let dst = Vec.filled(guard_len, canary)
+                    let slice_result: Result<u64, Error> = try {
+                        .Ok(decompress_raw_slice(src, mut dst.slice_mut(0, guard_len))?)
+                    } catch {
+                        error => .Err(error)
+                    }
+                    assert slice_result is .Err(slice_error) && slice_error == preamble_error
+                    for byte in dst { assert byte == canary }
+                }
+                .Ok((declared, _)) => {
+                    if declared > max_out && max_out <= 131_072 {
+                        let dst = Vec.filled(max_out, canary)
+                        let slice_result: Result<u64, Error> = try {
+                            .Ok(decompress_raw_slice(src, mut dst.slice_mut(0, max_out))?)
+                        } catch {
+                            error => .Err(error)
+                        }
+                        assert slice_result is .Err(.OutputTooLarge)
+                        for byte in dst { assert byte == canary }
+                    } else if declared <= 131_072 {
+                        let total = declared + guard_len
+                        let dst = Vec.filled(total, canary)
+                        let slice_result: Result<u64, Error> = try {
+                            .Ok(decompress_raw_slice(src, mut dst.slice_mut(0, total))?)
+                        } catch {
+                            error => .Err(error)
+                        }
+                        assert slice_result is .Err(.Truncated | .Corrupt)
+                        for index in declared..total { assert dst[index] == canary }
+                    }
+                }
+            }
+        }
+        .Ok((target_len, body_pos)) => {
+            let total = target_len + guard_len
+            // All callers guard `target_len == 0` before calling `decompress_raw_body`.
+            let body_check: Option<(Vec<u8>, Result<u64, Error>)> = if target_len > 0 {
+                let body_dst = Vec.filled(total, canary)
+                let body_result: Result<u64, Error> = try {
+                    .Ok(decompress_raw_body(
+                        src, body_pos, target_len, mut body_dst.slice_mut(0, total),
+                    )?)
+                } catch {
+                    error => .Err(error)
+                }
+                for index in target_len..total { assert body_dst[index] == canary }
+                .Some((body_dst, body_result))
+            } else {
+                .None
+            }
+
+            let slice_dst = Vec.filled(total, canary)
+            let slice_result: Result<u64, Error> = try {
+                .Ok(decompress_raw_slice(src, mut slice_dst.slice_mut(0, total))?)
+            } catch {
+                error => .Err(error)
+            }
+            for index in target_len..total { assert slice_dst[index] == canary }
+
+            match expected {
+                .Ok(want) => {
+                    if body_check is .Some((body_dst, body_result)) {
+                        assert body_result is .Ok(wrote) && wrote == target_len
+                        assert std.bytes.eq(body_dst.view_of()[0..target_len], want.view_of())
+                    }
+                    assert slice_result is .Ok(wrote) && wrote == target_len
+                    assert std.bytes.eq(slice_dst.view_of()[0..target_len], want.view_of())
+                }
+                .Err(want_error) => {
+                    if body_check is .Some((_, body_result)) {
+                        assert body_result is .Err(body_error) && body_error == want_error
+                    }
+                    assert slice_result is .Err(slice_error) && slice_error == want_error
+                }
+            }
+        }
+    }
+}
+
+test "raw decoder matches ref_decompress_raw on edges and errors" {
+    let seed_bytes = make_prng(66_000, 0x9e37_79b9_7f4a_7c15)
+    let seed_view = seed_bytes.view_of()
+
+    // Empty input, zero-length headers, truncated 1..4-byte varints, non-minimal varint, and
+    // 5th-byte boundaries (15 valid, 16 and 128 corrupt).
+    assert_matches_ref(b"", 1_024)
+    assert_matches_ref([0], 1_024)
+    assert_matches_ref([0, 0x00], 1_024)
+    assert_matches_ref([0x80], 1_024)
+    assert_matches_ref([0x80, 0x80], 1_024)
+    assert_matches_ref([0x80, 0x80, 0x80], 1_024)
+    assert_matches_ref([0x80, 0x80, 0x80, 0x80], 1_024)
+    assert_matches_ref([0x81, 0x00, 0x00, 0x41], 1_024)
+    assert_matches_ref([0x80, 0x80, 0x80, 0x80, 0x00], 1_024)
+    assert_matches_ref([0xff, 0xff, 0xff, 0xff, 15], 1_024)
+    assert_matches_ref([0xff, 0xff, 0xff, 0xff, 15], std.u64.MAX)
+    assert_matches_ref([0x80, 0x80, 0x80, 0x80, 16], std.u64.MAX)
+    assert_matches_ref([0x80, 0x80, 0x80, 0x80, 128], std.u64.MAX)
+
+    // `max_out` precedes the strictly `> 4_096` expansion guard (4_096 vs 4_097).
+    let at_4096 = [0x80u8, 0x20, 0x01, 0x00]
+    let at_4097 = [0x81u8, 0x20, 0x01, 0x00]
+    assert_matches_ref(at_4096, 4_095)
+    assert_matches_ref(at_4096, 4_096)
+    assert_matches_ref(at_4097, 4_096)
+    assert_matches_ref(at_4097, 4_097)
+
+    // Slack boundaries (79, 80, 81) and bulk-copy boundaries (127, 128, 129), with input slack
+    // measured strictly from `body_pos` (excluding the varint preamble).
+    for size in [79u64, 80, 81, 127, 128, 129] {
+        // Output-side boundary: `body.len() == size - 55 < 80`, so this takes `decompress_exact`.
+        let out_body: Vec<u8> = []
+        push_literal_token(seed_view[0..16], mut out_body)
+        let copy_len: u64 = 60
+        out_body.push((((copy_len - 1) << 2) | 2).to_u8())
+        out_body.push(16)
+        out_body.push(0)
+        push_literal_token(seed_view[16..16 + (size - 76)], mut out_body)
+        assert out_body.len() < DECODE_SLACK
+        let out_stream = wrap_raw_body(size, out_body.view_of())
+        assert_matches_ref(out_stream.view_of(), size)
+
+        // Exact-size and 1-byte-short `decompress_raw_slice`.
+        let exact_dst = Vec.filled<u8>(size, 0xaa)
+        let wrote = decompress_raw_slice(out_stream.view_of(), mut exact_dst.slice_mut(0, size))?
+        assert wrote == size
+        let short_dst = Vec.filled<u8>(size - 1, 0xaa)
+        let short_result: Result<u64, Error> = try {
+            .Ok(decompress_raw_slice(out_stream.view_of(), mut short_dst.slice_mut(0, size - 1))?)
+        } catch {
+            error => .Err(error)
+        }
+        assert short_result is .Err(.OutputTooLarge)
+
+        // Single extended literal of exact output length `size` (`body.len() == size + 2 >= 81`);
+        // at `size == 79`, `target_len < DECODE_SLACK` goes straight to `decompress_exact`, while
+        // for `size >= 80` (`body.len() >= 82`), `decompress_fast` breaks on the extended tag so
+        // `decompress_exact` exercises `copy_exact_bytes` across 127..=129.
+        let lit_body: Vec<u8> = []
+        push_literal_token(seed_view[0..size], mut lit_body)
+        let lit_stream = wrap_raw_body(size, lit_body.view_of())
+        assert_matches_ref(lit_stream.view_of(), 1_024)
+
+        // Malformed copy (offset 0) with `body.len() == size + 6 >= 85`: enters `decompress_fast`
+        // when `size >= 80` and takes `decompress_exact` at `size == 79`, preserving canaries.
+        let bad_body: Vec<u8> = []
+        push_literal_token(seed_view[0..16], mut bad_body)
+        bad_body.push(0x02)
+        bad_body.push(0)
+        bad_body.push(0)
+        push_literal_token(seed_view[0..size - 16], mut bad_body)
+        assert bad_body.len() >= DECODE_SLACK
+        let bad_stream = wrap_raw_body(size, bad_body.view_of())
+        assert_matches_ref(bad_stream.view_of(), 1_024)
+    }
+
+    // Unfused 60-byte literal (61 body bytes; reads 65 input bytes and writes 64 output bytes in
+    // `decompress_fast`) padded with Copy-2 (3 B) + short literals to exact `body.len()` and
+    // `target_len` in 79..=81. Enters `decompress_fast` iff both are >= 80.
+    for body_size in [79u64, 80, 81] {
+        let pad_wire = body_size - 64
+        let pad_out = if pad_wire % 2 == 1 { 2 + (pad_wire - 3) / 2 } else { pad_wire / 2 }
+        for target_len in [79u64, 80, 81] {
+            let body: Vec<u8> = []
+            push_literal_token(seed_view[0..60], mut body)
+            let copy_len = target_len - 60 - pad_out
+            body.push((((copy_len - 1) << 2) | 2).to_u8())
+            body.push(16)
+            body.push(0)
+            let produced_pad = push_literal_padding(pad_wire, seed_view, mut body)
+            assert produced_pad == pad_out
+            assert body.len() == body_size
+            let stream = wrap_raw_body(target_len, body.view_of())
+            assert_matches_ref(stream.view_of(), 1_024)
+        }
+    }
+
+    // Maximum fused store (16-byte literal + 64-byte Copy-2 = 80 output bytes, 20 body bytes)
+    // across swizzle (1, 7) and 16-byte copy (16) offsets, padded to `body.len()` in 79..=81 and
+    // 127..=129. At `body_size >= 80` and `target_len >= 80`, `decompress_fast` performs the full
+    // 80-byte store up to `dst[79]`, then `decompress_exact` handles or rejects the trailing
+    // tokens (otherwise `decompress_exact` runs directly) while `assert_matches_ref` checks all
+    // 32 canary bytes past `target_len`.
+    for offset in [1u64, 7, 16] {
+        for body_size in [79u64, 80, 81, 127, 128, 129] {
+            let body: Vec<u8> = []
+            push_literal_token(seed_view[0..16], mut body)
+            body.push(0xfe)
+            body.push(offset.to_u8())
+            body.push(0)
+            let tail_out = push_literal_padding(body_size - 20, seed_view, mut body)
+            assert body.len() == body_size
+            for target_len in [79u64, 80, 81, 127, 128, 129] {
+                let stream = wrap_raw_body(target_len, body.view_of())
+                assert_matches_ref(stream.view_of(), 1_024)
+            }
+            // Valid stream with exact `body.len()` (110..=111 or 134..=135 output bytes).
+            let valid_stream = wrap_raw_body(80 + tail_out, body.view_of())
+            assert_matches_ref(valid_stream.view_of(), 1_024)
+        }
+    }
+
+    // `offset >= 32` (`u8x32`) fused 16 + 64 store at exact remaining input 80 and output 80:
+    // 32-byte seed literal (33 B) leaves `in_rem == 80` and `out_rem == 80` for `target_len == 112`
+    // (`body.len() == 113`), verifying error parity and untouched canaries at `dst[112..144]`.
+    let wide_body: Vec<u8> = []
+    push_literal_token(seed_view[0..32], mut wide_body)
+    push_literal_token(seed_view[32..48], mut wide_body)
+    wide_body.push(0xfe)
+    wide_body.push(32)
+    wide_body.push(0)
+    let wide_tail_out = push_literal_padding(60, seed_view, mut wide_body)
+    assert wide_body.len() == 113
+    let wide_exact_stream = wrap_raw_body(112, wide_body.view_of())
+    assert_matches_ref(wide_exact_stream.view_of(), 1_024)
+    let wide_valid_stream = wrap_raw_body(112 + wide_tail_out, wide_body.view_of())
+    assert_matches_ref(wide_valid_stream.view_of(), 1_024)
+
+    // Fused short literals (1, 16) and unfused literals (17, 60), each followed by Copy-1, Copy-2,
+    // Copy-4, and another literal, with 96 trailing literal bytes to enter `decompress_fast`.
+    for literal_len in [1u64, 16, 17, 60] {
+        for follower in 0u64..4 {
+            let body: Vec<u8> = []
+            push_literal_token(seed_view[0..literal_len], mut body)
+            let produced = literal_len
+            if follower == 0 {
+                // Copy-1: length 4, offset 1.
+                body.push(0x01)
+                body.push(1)
+                produced += 4
+            } else if follower == 1 {
+                // Copy-2: length 64 (tag 0xfe >= 240), offset 1.
+                body.push(0xfe)
+                body.push(1)
+                body.push(0)
+                produced += 64
+            } else if follower == 2 {
+                // Copy-4: length 8, offset 1.
+                body.push((7 << 2) | 3)
+                body.push(1)
+                body.push(0)
+                body.push(0)
+                body.push(0)
+                produced += 8
+            } else {
+                push_literal_token(seed_view[100..105], mut body)
+                produced += 5
+            }
+            // Add 96 literal bytes so both input and output exceed `DECODE_SLACK`.
+            push_literal_token(seed_view[200..296], mut body)
+            produced += 96
+            let stream: Vec<u8> = []
+            push_varint(produced, mut stream)
+            stream.push_bytes(body.view_of())
+            assert_matches_ref(stream.view_of(), 1_024)
+        }
+    }
+
+    // Extended literal tags 60..=63: truncated headers and valid non-minimal 1-byte literals
+    // followed by Copy-2 and a 90-byte literal tail, plus a standalone 4-byte 0xffff_ffff check.
+    for extra in 1u64..5 {
+        let tag = ((59 + extra) << 2).to_u8()
+        // Truncated header (missing 1 byte).
+        let truncated: Vec<u8> = [1, tag]
+        for _ in 0..extra - 1 { truncated.push(0) }
+        assert_matches_ref(truncated.view_of(), 1_024)
+
+        // Valid 1-byte literal encoded with `extra` zero length bytes, followed by Copy-2 + tail.
+        let valid: Vec<u8> = []
+        push_varint(1 + 4 + 90, mut valid)
+        valid.push(tag)
+        for _ in 0..extra { valid.push(0) }
+        valid.push(0x5a)
+        valid.push((3 << 2) | 2)
+        valid.push(1)
+        valid.push(0)
+        push_literal_token(seed_view[0..90], mut valid)
+        assert_matches_ref(valid.view_of(), 1_024)
+    }
+    // 4-byte extended literal header with 0xffff_ffff (length 2^32) is truncated, never wraps to 0.
+    assert_matches_ref([1, 0xfc, 0xff, 0xff, 0xff, 0xff, 0x41], 1_024)
+
+    // Copy-1 lengths 4..=11 and offsets including 0, 1, 7, 8, 15, 16, 31, 32, 2_047.
+    for copy_len in 4u64..12 {
+        for offset in [0u64, 1, 7, 8, 15, 16, 31, 32, 2_047] {
+            let prefix_len = if offset > 32 { offset } else { 32 }
+            let stream: Vec<u8> = []
+            push_varint(prefix_len + copy_len + 90, mut stream)
+            push_literal_token(seed_view[0..prefix_len], mut stream)
+            let tag = (1 | ((copy_len - 4) << 2) | ((offset >> 3) & 0xe0)).to_u8()
+            stream.push(tag)
+            stream.push((offset & 0xff).to_u8())
+            push_literal_token(seed_view[0..90], mut stream)
+            assert_matches_ref(stream.view_of(), 4_096)
+        }
+    }
+
+    // Copy-2 lengths (including `tag >= 240` at 64) and offsets across all SIMD/overlap branches,
+    // plus `offset == out_pos` and `offset == out_pos + 1`.
+    for copy_len in [4u64, 16, 17, 32, 33, 64] {
+        for offset in [0u64, 1, 7, 8, 15, 16, 31, 32, 2_047, 2_048] {
+            let prefix_len = if offset > 32 { offset } else { 32 }
+            let stream: Vec<u8> = []
+            push_varint(prefix_len + copy_len + 90, mut stream)
+            push_literal_token(seed_view[0..prefix_len], mut stream)
+            stream.push((((copy_len - 1) << 2) | 2).to_u8())
+            stream.push((offset & 0xff).to_u8())
+            stream.push((offset >> 8).to_u8())
+            push_literal_token(seed_view[0..90], mut stream)
+            assert_matches_ref(stream.view_of(), 4_096)
+        }
+    }
+    // `offset == out_pos` (valid) and `offset == out_pos + 1` (corrupt) in fast and exact paths.
+    for tail_len in [0u64, 90] {
+        for offset in [16u64, 17] {
+            let stream: Vec<u8> = []
+            push_varint(16 + 8 + tail_len, mut stream)
+            push_literal_token(seed_view[0..16], mut stream)
+            stream.push(((8 - 1) << 2) | 2)
+            stream.push(offset.to_u8())
+            stream.push(0)
+            if tail_len > 0 { push_literal_token(seed_view[0..tail_len], mut stream) }
+            assert_matches_ref(stream.view_of(), 1_024)
+        }
+    }
+
+    // Large offsets: Copy-2 at 65_535, then Copy-4 at 65_535, 65_536, 65_537 (> out_pos), 0, and
+    // u32.MAX. A standalone truncated Copy-4 token follows the loop.
+    let large_prefix = 65_536
+    let copy2_max: Vec<u8> = []
+    push_varint(large_prefix + 16 + 90, mut copy2_max)
+    push_literal_token(seed_view[0..large_prefix], mut copy2_max)
+    copy2_max.push(((16 - 1) << 2) | 2)
+    copy2_max.push(0xff)
+    copy2_max.push(0xff)
+    push_literal_token(seed_view[0..90], mut copy2_max)
+    assert_matches_ref(copy2_max.view_of(), 70_000)
+    for offset in [65_535u64, 65_536, 65_537, 0, std.u32.MAX.to_u64()] {
+        let stream: Vec<u8> = []
+        push_varint(large_prefix + 16 + 90, mut stream)
+        push_literal_token(seed_view[0..large_prefix], mut stream)
+        stream.push(((16 - 1) << 2) | 3)
+        stream.push((offset & 0xff).to_u8())
+        stream.push(((offset >> 8) & 0xff).to_u8())
+        stream.push(((offset >> 16) & 0xff).to_u8())
+        stream.push(((offset >> 24) & 0xff).to_u8())
+        push_literal_token(seed_view[0..90], mut stream)
+        assert_matches_ref(stream.view_of(), 70_000)
+    }
+    // Standalone truncated Copy-4 (3 of 4 offset bytes present).
+    assert_matches_ref([5, 0x00, 0x41, 0x0f, 0x01, 0x00, 0x00], 64)
+
+    // Deterministic PRNG batch: 200 structured valid, mutated, truncated, and raw-random streams.
+    let state: u64 = 0x243f_6a88_85a3_08d3
+    for case_index in 0u64..200 {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        if case_index % 5 == 4 {
+            let raw_len = state % 180
+            let random_stream = make_prng(raw_len, state)
+            assert_matches_ref(random_stream.view_of(), 512)
+            continue
+        }
+        let body: Vec<u8> = []
+        let produced = 0
+        let tokens = 1 + (state % 18)
+        for _ in 0..tokens {
+            state ^= state << 13
+            state ^= state >> 7
+            state ^= state << 17
+            let pick = if produced == 0 { 0 } else { state % 6 }
+            if pick <= 1 {
+                let literal_len = 1 + ((state >> 8) % 68)
+                let start = (state >> 16) % 1_000
+                push_literal_token(seed_view[start..start + literal_len], mut body)
+                produced += literal_len
+            } else if pick == 2 {
+                let copy_len = 4 + ((state >> 8) % 8)
+                let max_off = if produced < 2_047 { produced } else { 2_047 }
+                let offset = 1 + ((state >> 16) % max_off)
+                body.push((1 | ((copy_len - 4) << 2) | ((offset >> 3) & 0xe0)).to_u8())
+                body.push((offset & 0xff).to_u8())
+                produced += copy_len
+            } else if pick <= 4 {
+                let copy_len = 1 + ((state >> 8) % 64)
+                let cap = if pick == 3 && produced > 16 { 16 } else { produced }
+                let offset = 1 + ((state >> 16) % cap)
+                body.push((((copy_len - 1) << 2) | 2).to_u8())
+                body.push((offset & 0xff).to_u8())
+                body.push((offset >> 8).to_u8())
+                produced += copy_len
+            } else {
+                let copy_len = 1 + ((state >> 8) % 20)
+                let offset = 1 + ((state >> 16) % produced)
+                body.push((((copy_len - 1) << 2) | 3).to_u8())
+                body.push((offset & 0xff).to_u8())
+                body.push(((offset >> 8) & 0xff).to_u8())
+                body.push(0)
+                body.push(0)
+                produced += copy_len
+            }
+        }
+        let stream: Vec<u8> = []
+        push_varint(produced, mut stream)
+        stream.push_bytes(body.view_of())
+        let mode = case_index % 5
+        if mode == 1 && stream.len() > 0 {
+            let flip_at = (state >> 24) % stream.len()
+            stream[flip_at] ^= (1u64 << ((state >> 32) & 7)).to_u8()
+        } else if mode == 2 && stream.len() > 0 {
+            let cut = (state >> 24) % stream.len()
+            stream.truncate(cut)
+        } else if mode == 3 {
+            stream.push(((state >> 40) & 0xff).to_u8())
+        }
+        assert_matches_ref(stream.view_of(), 8_192)
+    }
+}
+
+test "raw compressor round-trips via ref_decompress_raw across boundaries" {
+    let sizes = [
+        0u64, 1, 14, 15, 31, 32, 4_095, 4_096, 4_097, 65_535, 65_536, 65_567, 65_568, 65_569,
+    ]
+    let scratch = CompressScratch.new()
+    for size in sizes {
+        let bound = compress_bound(size)
+        let dst = Vec.filled<u8>(bound, 0)
+        for flavor in 0u64..3 {
+            let input = if flavor == 0 {
+                make_text(size)
+            } else if flavor == 1 {
+                make_mixed(size)
+            } else {
+                make_prng(size, 0x1357_9bdf_2468_ace0 ^ size)
+            }
+            let wrote = compress_raw_try(input.view_of(), mut dst.slice_mut(0, bound), mut scratch)
+            assert wrote != OVERFLOW_SENTINEL
+            let decoded = ref_decompress_raw(dst.view_of()[0..wrote], size)?
+            assert std.bytes.eq(decoded.view_of(), input.view_of())
+        }
+    }
+
+    // Exact-fallback emission crossing 65_535/65_536: 65_300 leading zeros reset the scan at
+    // 65_300 (hashing 65_300, then probing 65_455 and 65_500 under `INITIAL_SKIP = 48`), forcing a
+    // 200-byte `emit_literal_exact`, `emit_copy_exact` for lengths 64..=68 and 130, and an
+    // immediate post-exact chained match into `compress_fast_steady`.
+    let pattern = make_prng(200, 0x0bad_cafe_dead_beef)
+    let chain = b"chained-match-tail-0123456789abcdef"
+    let chain_offset_in_pattern = 155
+    for index in 0..chain.len() { pattern[chain_offset_in_pattern + index] = chain[index] }
+    let fallback_cases: [(u64, [u64]); 6] = [
+        (64, [64]),
+        (65, [60, 5]),
+        (66, [60, 6]),
+        (67, [60, 7]),
+        (68, [64, 4]),
+        (130, [64, 60, 6]),
+    ]
+    for (copy_len, expected_chunks) in fallback_cases {
+        let input = Vec.filled<u8>(65_300, 0)
+        input.push_bytes(pattern.view_of())
+        input.push_bytes(pattern.view_of()[0..copy_len])
+        input.push_bytes(chain)
+        input.push_bytes(make_prng(40, 0x7777 ^ copy_len).view_of())
+        assert input.len() >= MIN_STEADY_LEN
+        let bound = compress_bound(input.len())
+        let dst = Vec.filled<u8>(bound, 0)
+        let wrote = compress_raw_try(input.view_of(), mut dst.slice_mut(0, bound), mut scratch)
+        assert wrote != OVERFLOW_SENTINEL
+        let encoded = dst.view_of()[0..wrote]
+        assert_planted_fallback_tokens(
+            encoded, copy_len, expected_chunks, 65_300 + chain_offset_in_pattern, chain.len(),
+        )?
+        let decoded = ref_decompress_raw(encoded, input.len())?
+        assert std.bytes.eq(decoded.view_of(), input.view_of())
+    }
+
+    // Small-table match at position 0 (after a > 60-byte literal and exact-emit resumption).
+    let small = make_prng(220, 0xfeed_face_1234_5678)
+    for index in 0..16 { small[100 + index] = small[index] }
+    for index in 0..16 { small[116 + index] = small[index] }
+    let small_bound = compress_bound(small.len())
+    let small_dst = Vec.filled<u8>(small_bound, 0)
+    let small_wrote = compress_raw_try(
+        small.view_of(), mut small_dst.slice_mut(0, small_bound), mut scratch,
+    )
+    assert small_wrote != OVERFLOW_SENTINEL
+    let small_dec = ref_decompress_raw(small_dst.view_of()[0..small_wrote], small.len())?
+    assert std.bytes.eq(small_dec.view_of(), small.view_of())
+
+    // Destination capacity checks: exact `needed` succeeds and `needed - 1` overflows.
+    for size in [0u64, 15, 512, 5_000, 66_000] {
+        let input = make_prng(size, 0x3141_5926_5358_9793 ^ size)
+        let _ = assert_exact_compress_capacity(input.view_of(), mut scratch)?
+    }
+
+    // Compressible inputs whose output exceeds `EMIT_SLACK`: `needed - 1` overflows.
+    for size in [1_024u64, 8_192, 70_000] {
+        let input = make_mixed(size)
+        let needed = assert_exact_compress_capacity(input.view_of(), mut scratch)?
+        assert needed >= EMIT_SLACK + 4
+    }
+
+    // When `dst_len - preamble < EMIT_SLACK` (96), `compress_raw_try` emits a literal when `dst`
+    // holds `preamble + literal_header + src_len`, and returns `OVERFLOW_SENTINEL` at 1 byte less.
+    let slack_input = make_text(64)
+    let literal_needed = 1 + 2 + 64
+    let slack_ok = Vec.filled<u8>(literal_needed, 0)
+    let slack_wrote = compress_raw_try(
+        slack_input.view_of(), mut slack_ok.slice_mut(0, literal_needed), mut scratch,
+    )
+    assert slack_wrote == literal_needed
+    let slack_dec = ref_decompress_raw(slack_ok.view_of(), 64)?
+    assert std.bytes.eq(slack_dec.view_of(), slack_input.view_of())
+    let slack_short = Vec.filled<u8>(literal_needed - 1, 0)
+    assert compress_raw_try(
+        slack_input.view_of(), mut slack_short.slice_mut(0, literal_needed - 1), mut scratch,
+    ) == OVERFLOW_SENTINEL
+
+    // `emit_literal_exact` header width boundaries: 60, 61, 256, 257, 65_536, 65_537.
+    let width_cases = [
+        (60u64, 1u64, 1u64),
+        (61, 1, 2),
+        (256, 2, 2),
+        (257, 2, 3),
+        (65_536, 3, 3),
+        (65_537, 3, 4),
+    ]
+    for (size, preamble_len, header_len) in width_cases {
+        let input = make_prng(size, 0x2718_2818_2845_9045 ^ size)
+        let needed = preamble_len + header_len + size
+        let exact = Vec.filled<u8>(needed, 0)
+        let wrote = compress_raw_try(input.view_of(), mut exact.slice_mut(0, needed), mut scratch)
+        assert wrote == needed
+        let expected_tag = if header_len == 1 {
+            ((size - 1) << 2).to_u8()
+        } else {
+            ((58 + header_len) << 2).to_u8()
+        }
+        assert exact[preamble_len] == expected_tag
+        let decoded = ref_decompress_raw(exact.view_of(), size)?
+        assert std.bytes.eq(decoded.view_of(), input.view_of())
+        let short = Vec.filled<u8>(needed - 1, 0)
+        assert compress_raw_try(
+            input.view_of(), mut short.slice_mut(0, needed - 1), mut scratch,
+        ) == OVERFLOW_SENTINEL
+    }
+}
