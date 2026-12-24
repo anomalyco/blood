@@ -68,6 +68,10 @@ establish origin or resource trust.
   content ID via `std.url.decode_segment` (no `cid:` prefix or `<...>`, no raw or encoded
   whitespace, controls, or HTML/URL delimiters; literal `+` and `%25` allowed; at most one
   interior `@`) and emits `cid:<id>`.
+- `Url.with_query(move base, query)` appends `[(str, str)]` pairs before any `#fragment` using
+  RFC 3986 §2.3 percent-encoding (`std.url.QueryEncoding.Percent`, `%20` not `+`, safe for
+  `mailto:`), preserving existing queries and returning `base` unchanged when `query` is empty.
+  Insertion is syntactic before the first `#` (opaque schemes are not special-cased).
 - `Url.invalid()` returns `about:invalid`.
 - `Srcset` (`new`, `width`, `density`, `as_str`, `into_str`, `is_empty`, `std.Default`) skips empty
   URLs, `data:` URLs whose mandatory `,` is missing or trailing, `width_px == 0`, and non-finite or
