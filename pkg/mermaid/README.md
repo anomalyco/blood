@@ -65,7 +65,7 @@ The planned adapter maps the `Scene` IR onto `pkg/ui` as follows:
 - `Stroke` maps to chunked `ui.View.canvas` (`<= ui.canvas.CTX_STROKES = 256` strokes per box) calling `ui.canvas.Ctx.{line, quad_bezier, arc}` with `ui.canvas.StrokeStyle`, `ui.CAP_ROUND`, and `ui.CAP_DASH`.
 - `Label` maps to `ui.View.text_box` with `ui.Font` (`size_pt`, `align: ui.TextAlign.{Left, Center, Right}`).
 
-`pkg/ui` uses the fixed pass order `quads -> tris -> images -> strokes -> glyphs`. When building a `Scene`, `pkg/mermaid` cuts edge strokes around label rectangles and unrelated node boxes.
+`pkg/ui` uses the fixed pass order `quads -> tris -> images -> strokes -> glyphs`. When building a `Scene`, `pkg/mermaid` cuts edge strokes around label rectangles and unrelated node boxes, and cuts sequence lifelines around activation bars, notes, and block tag badges.
 
 ## Resource limits
 
@@ -77,6 +77,7 @@ The planned adapter maps the `Scene` IR onto `pkg/ui` as follows:
 | Nodes | 400 | 1,500 |
 | Edges | 1,500 | 4,000 |
 | Sequence control events (`activate`, `deactivate`, `else`/`and`/`option`) | 6,000 (`4 * max_edges`) | 16,000 (`4 * max_edges`, reports `LimitKind.Edges`) |
+| Sequence lifeline cuts | 65,536 | 65,536 (fixed layout cap, reports `LimitKind.Canvas`) |
 | Subgraphs | 200 | 400 |
 | Subgraph depth | 8 | 32 |
 | Virtual dummy nodes | 3,000 | 3,000 (fixed layout cap) |
