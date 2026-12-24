@@ -84,7 +84,7 @@ static jboolean view_window(JNIEnv *env, jclass cls, jlong token, jobject surfac
 }
 
 static jint view_event(JNIEnv *env, jclass cls, jlong token, jint kind, jint mods,
-                       jint a, jint b, jlong time_ns, jbyteArray text) {
+                       jint a, jint b, jlong time_ns, jbyteArray text, jbooleanArray live) {
     (void)cls;
     BloodAndroidHost *s = blood_android_host_from_token(token);
     if (!s || s->trapped) return 0;
@@ -96,6 +96,8 @@ static jint view_event(JNIEnv *env, jclass cls, jlong token, jint kind, jint mod
     if (blood_android_borrow_insert(s->handle, s, pthread_self(), &slot)) {
         blood_android_pin(s);
         s->event_in_flight = true;
+        s->view_env = env;
+        s->surface_live = live;
         if (kind == BLOOD_ANDROID_EV_TICK && s->retry) {
             s->retry = false;
             blood_android_event(s->handle, BLOOD_ANDROID_EV_RESIZE, 0,
@@ -104,6 +106,8 @@ static jint view_event(JNIEnv *env, jclass cls, jlong token, jint kind, jint mod
         }
         flags = blood_android_event(s->handle, kind, mods, a, b, time_ns, false,
                                     (const uint8_t *)bytes, len);
+        s->surface_live = NULL;
+        s->view_env = NULL;
         s->event_in_flight = false;
         blood_android_borrow_remove(slot, s->handle, s);
         if (blood_last_trap_code()) {
@@ -170,7 +174,7 @@ int32_t blood_android_register_view(uint64_t java_vm) {
         {"typeface", "(JI)Landroid/graphics/Typeface;", view_typeface},
         {"close", "(J)V", view_close},
         {"window", "(JLandroid/view/Surface;IIF)Z", view_window},
-        {"event", "(JIIIIJ[B)I", view_event},
+        {"event", "(JIIIIJ[B[Z)I", view_event},
         {"readerState", "(J)[B", view_reader},
         {"editorState", "(J)[B", view_editor},
         {"save", "(J)[B", view_save},
