@@ -85,6 +85,11 @@ events before routing common window events.
 
 ## Touch gestures
 
+For a control such as a selection handle, return `ui.android.REQ_CAPTURE`
+with the reply to `EV_DOWN` on the handle. Every move, including vertical
+motion below touch slop, goes to Blood until release or cancellation. Leave
+the bit clear elsewhere so the enclosing list can scroll.
+
 `Surface.requests` reports an active `View.on_drag` gesture (such as `ui.kit.slider`) in `REQ_DRAGGING` (`BLOOD_ANDROID_REQ_DRAGGING`). When that bit is set on press, sideways movement past touch slop stays with the control as `EV_MOVE` / `EV_UP`, while vertical movement still scrolls the enclosing list. Touch-down on a plain text field defers focus until release so starting a scroll on a field never focuses it or opens the soft keyboard.
 
 ## Keys and Back

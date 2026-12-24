@@ -45,7 +45,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private static final int TICK = 1, RESIZE = 2, MOVE = 3, DOWN = 4, UP = 5, SCROLL = 6;
     private static final int BLUR = 12, FOCUS = 13;
     private static final int EDGES = 257, PINCH = 259;
-    private static final int FRAME = 1, SNAPSHOT = 4, DRAGGING = 16, BACK = 32;
+    private static final int FRAME = 1, SNAPSHOT = 4, DRAGGING = 16, BACK = 32, CAPTURE = 64;
     private static final int BEGAN = 2, CHANGED = 3, ENDED = 5, CANCELLED = 6;
     private static final int PRECISE = 1 << 22;
     private final Choreographer clock = Choreographer.getInstance();
@@ -425,7 +425,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         int flags = event(token, kind, mods, a, b, ns, bytes, null);
         if ((flags & SNAPSHOT) != 0) snapshot();
         reportBack(owner, flags);
-        if (kind == DOWN) dragging = (flags & DRAGGING) != 0;
+        if (kind == DOWN) {
+            dragging = (flags & DRAGGING) != 0;
+            scrubbing = (flags & CAPTURE) != 0;
+        }
         if ((flags & FRAME) != 0) post(() -> {
             if (worker == owner) requestFrame();
         });
