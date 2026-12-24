@@ -94,6 +94,8 @@ void           ui_text_set_scale(UiText *t, float scale);
 void           ui_text_begin_frame(UiText *t);
 bool           ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 bool           ui_text_has_icon_face(const UiText *t);
+// Returns DWRITE_FONT_STYLE (0 normal, 1 oblique, 2 italic) for a registered slot, or UINT32_MAX if unset.
+uint32_t       ui_text_face_style(const UiText *t, uint32_t face);
 uint32_t       ui_text_shape(
     UiText *t,
     const TextRun *runs, uint32_t run_count,
@@ -183,6 +185,11 @@ bool     ui_gpu_save_png(UiGpu *g, const char *path);
 // DirectComposition hook: returns IDXGISwapChain3* (opaque void*) and monotonic generation.
 void    *ui_gpu_swapchain(UiGpu *g);
 uint64_t ui_gpu_swapchain_gen(const UiGpu *g);
+// Frame-latency waitable swapchain hook: returns the DXGI waitable HANDLE (opaque void*) while
+// the next onscreen present still needs to consume a semaphore token (else NULL when headless,
+// device-lost, non-waitable, or already acquired), and marks that token acquired after a wait.
+void    *ui_gpu_frame_latency_handle(const UiGpu *g);
+void     ui_gpu_note_frame_latency_ready(UiGpu *g);
 // Diagnostics & DXGI_ERROR_DEVICE_REMOVED recovery hook.
 bool     ui_gpu_is_warp(const UiGpu *g);
 uint64_t ui_gpu_device_removed_count(const UiGpu *g);

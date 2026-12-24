@@ -3,7 +3,7 @@
 Each `.blood` file belongs to one package. `namespace a.b` runs to the next `namespace` or the file's end. No imports: write `p.thing`, or a bare `@prelude` name (`Vec`, `Option`, `Result`, `Map`, `Eq`). `//` and `///` only; omit `;`. Dot paths, never `::`.
 
 ## Definitions & visibility
-`pub` exports an item or field. `priv` hides an item; on a field it stops other packages building the struct or writing the field.
+`pub` exports; `priv` hides. Read `priv` fields in-package (std/compiler share); build, match and mutate at the type's home.
 ```blood
 namespace shop.cart
 pub struct Line { sku: str, qty: u64 = 1 }
@@ -14,6 +14,7 @@ A `T.f` that takes a `T` first is a method. Constructors: `T.new`, `T.from_*`, `
 
 ## Types & ownership
 - `u8..u64`, `i8..i64`, `f32`, `f64`, `bool`, `str`, `[T]`, `[T; N]`, `Vec<T>`, `Option<T>`, `Box<T>`, tuples `(A, B)` (`.0`/`.1`), `view T`.
+- Strings: `"$name"`, or `"${user.name}"` for anything longer (`"$user.name"` is `user`, then the text `.name`); types need `Show`. `$$` is a dollar, `r#".."#` is raw, and `s.push(t)` appends (no `+`).
 - Struct fields may have defaults; `Row { n: 6, ..old }` takes the rest from `old` (moving fields that aren't `Copy`), `Row { next, n: 0 }` shorthands a local. Recursive structs use `Vec`/`Box`; enums can recurse.
 - Enums: `Shape.Pt(3, 4)` or `.Pt(3, 4)`; a sole named field sits at position 0 (`Option.Some(x)`, `.Ok(v)`, `.Err(e)`); multi-field use braces `.Note { tag: "ok" }`; units `.None`, `.Empty`. No bare `Some(x)`/`Ok(x)`: write `.Some(x)` where the type is known, else `Option.Some(x)`.
 - `type Percent = u64 where self <= 100` traps on violation; `Percent.check(n)` -> `Option`.

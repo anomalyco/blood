@@ -311,7 +311,63 @@ static bool test_offscreen_shell_and_43_symbols(void) {
     bool text_ok = isfinite(w_txt) && w_txt > 50.0f && w_txt < 400.0f;
 
     static const uint8_t font_spec[] = "Segoe UI";
-    bool font_ok = blood_ui_font(host, UI_FACE_USER, font_spec, sizeof(font_spec) - 1u, 0uLL) == 1uLL;
+    static const uint8_t font_reg_spec[] = "Consolas";
+    static const uint8_t font_ps_spec[] = "Consolas-Italic";
+    static const uint8_t font_ps_bi_spec[] = "Consolas-BoldItalic";
+    static const uint8_t font_miss[] = "BloodNoSuchFont-Italic";
+    bool font_ok = (blood_ui_font(host, UI_FACE_USER, font_spec, sizeof(font_spec) - 1u, 0uLL) == 1uLL)
+                && (blood_ui_font(host, UI_FACE_USER + 1u, font_ps_spec, sizeof(font_ps_spec) - 1u, 0uLL) == 1uLL)
+                && (blood_ui_font(host, UI_FACE_USER + 2u, font_miss, sizeof(font_miss) - 1u, 0uLL) == 0uLL);
+    {
+        // Confirm Consolas-Italic resolves to DWRITE_FONT_STYLE_ITALIC (2) and shapes a distinct
+        // italic glyph bitmap (verifying MapCharacters receives slot->style rather than upright).
+        UiText *t_reg = ui_text_create(1.0f);
+        UiText *t_ital = ui_text_create(1.0f);
+        bool italic_ok = false;
+        if (t_reg && t_ital) {
+            bool reg_ok = ui_text_register_face(t_reg, UI_FACE_USER, font_reg_spec, sizeof(font_reg_spec) - 1u, 0u)
+                       && (ui_text_face_style(t_reg, UI_FACE_USER) == 0u)
+                       && ui_text_register_face(t_reg, UI_FACE_USER + 1u, font_ps_bi_spec, sizeof(font_ps_bi_spec) - 1u, 0u)
+                       && (ui_text_face_style(t_reg, UI_FACE_USER + 1u) == 2u)
+                       && !ui_text_register_face(t_reg, UI_FACE_USER + 2u, font_miss, sizeof(font_miss) - 1u, 0u)
+                       && (ui_text_face_style(t_reg, UI_FACE_USER + 2u) == UINT32_MAX);
+            bool it_ok = ui_text_register_face(t_ital, UI_FACE_USER, font_ps_spec, sizeof(font_ps_spec) - 1u, 0u)
+                      && (ui_text_face_style(t_ital, UI_FACE_USER) == 2u);
+            if (reg_ok && it_ok) {
+                ui_text_begin_frame(t_reg);
+                ui_text_begin_frame(t_ital);
+                static const uint8_t probe_ch[] = "f";
+                TextRun tr;
+                memset(&tr, 0, sizeof(tr));
+                tr.rect = (blood_f32x4){ 0.0f, 0.0f, 64.0f, 32.0f };
+                tr.byte_len = 1u;
+                tr.size_milli = (uint16_t)(20u * 16u);
+                tr.face = (uint8_t)UI_FACE_USER;
+                tr.rgba[0] = 255u; tr.rgba[1] = 255u; tr.rgba[2] = 255u; tr.rgba[3] = 255u;
+                GlyphInst g_reg[4], g_ital[4];
+                ClipRect c_reg[4], c_ital[4];
+                memset(c_reg, 0, sizeof(c_reg));
+                memset(c_ital, 0, sizeof(c_ital));
+                uint32_t cn_reg = 0u, cn_ital = 0u;
+                uint32_t n_reg = ui_text_shape(t_reg, &tr, 1u, probe_ch, 1u, false, g_reg, 0u, 4u, c_reg, &cn_reg, 4u, 0u);
+                uint32_t n_ital = ui_text_shape(t_ital, &tr, 1u, probe_ch, 1u, false, g_ital, 0u, 4u, c_ital, &cn_ital, 4u, 0u);
+                const uint8_t *a_reg = ui_text_atlas(t_reg);
+                const uint8_t *a_ital = ui_text_atlas(t_ital);
+                size_t span = (size_t)UI_ATLAS_DIM * 64u;
+                bool ital_nonzero = false;
+                if (a_ital) {
+                    for (size_t bi = 0u; bi < span; bi++) {
+                        if (a_ital[bi] != 0u) { ital_nonzero = true; break; }
+                    }
+                }
+                italic_ok = (n_reg == 1u && n_ital == 1u && a_reg && a_ital && ital_nonzero
+                          && memcmp(a_reg, a_ital, span) != 0);
+            }
+        }
+        if (t_reg) ui_text_destroy(t_reg);
+        if (t_ital) ui_text_destroy(t_ital);
+        font_ok = font_ok && italic_ok;
+    }
 
     uint8_t px4[16] = { 255u, 0u, 0u, 255u, 0u, 255u, 0u, 255u, 0u, 0u, 255u, 255u, 255u, 255u, 255u, 255u };
     uint64_t img_id = blood_ui_image(host, 0uLL, px4, sizeof(px4), 2uLL, 2uLL);
@@ -461,6 +517,7 @@ static bool test_keys_and_surrogates(void) {
               && (ui_win_vk_to_key(VK_DOWN) == UI_KEY_DOWN)
               && (ui_win_vk_to_key(VK_LEFT) == UI_KEY_LEFT)
               && (ui_win_vk_to_key(VK_RIGHT) == UI_KEY_RIGHT)
+              && (ui_win_vk_to_key(VK_INSERT) == UI_KEY_INSERT)
               && (ui_win_vk_to_key(VK_DELETE) == UI_KEY_DELETE)
               && (ui_win_vk_to_key(VK_HOME) == UI_KEY_HOME)
               && (ui_win_vk_to_key(VK_END) == UI_KEY_END)
@@ -1525,14 +1582,60 @@ static bool test_live_hidden_win32_dcomp_and_leaks(void) {
         }
     }
 
+    // Visible-window animating present + poll pacing (after h_after so visible-window DWM handle
+    // caching cannot perturb handles_delta): exercises waitable-swapchain MsgWaitForMultipleObjectsEx,
+    // custom poll(0) + present, and repeated polls without an intervening present (no double-wait stall).
+    bool anim_pace_ok = false;
+    {
+        static const uint8_t anim_title[] = "Blood Anim Pace";
+        uint64_t anim_host = blood_ui_open(
+            160uLL, 100uLL, anim_title, sizeof(anim_title) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_NO_KEY
+        );
+        if (anim_host != 0uLL) {
+            QuadInst aq = make_quad(0.0f, 0.0f, 160.0f, 100.0f, 40u, 90u, 180u);
+            HostEvent aevs[16];
+            ULONGLONG at0 = GetTickCount64();
+            (void)blood_ui_present_frame(
+                anim_host, &aq, 1uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL,
+                NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, 1uLL | 2uLL, 0uLL
+            );
+            bool saw_tick = false;
+            for (int tries = 0; tries < 8 && !saw_tick; tries++) {
+                uint64_t an = blood_ui_poll(anim_host, 50uLL, aevs, 16uLL);
+                for (uint64_t k = 0uLL; k < an && k < 16uLL; k++) {
+                    if (aevs[k].kind == 1u) saw_tick = true;
+                }
+            }
+            (void)blood_ui_present_frame(
+                anim_host, &aq, 1uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL,
+                NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, 1uLL | 2uLL, 0uLL
+            );
+            (void)blood_ui_poll(anim_host, 0uLL, aevs, 16uLL);
+            (void)blood_ui_present_frame(
+                anim_host, &aq, 1uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL,
+                NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, 1uLL | 2uLL, 0uLL
+            );
+            (void)blood_ui_poll(anim_host, 25uLL, aevs, 16uLL);
+            (void)blood_ui_poll(anim_host, 25uLL, aevs, 16uLL);
+            ULONGLONG anim_elapsed = GetTickCount64() - at0;
+            uint64_t anim_errs = ui_win_debug_error_count(anim_host);
+            (void)blood_ui_present_frame(
+                anim_host, &aq, 1uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL,
+                NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, 0uLL, 0uLL
+            );
+            (void)blood_ui_close(anim_host);
+            anim_pace_ok = saw_tick && (anim_errs == 0uLL) && (anim_elapsed < 2000uLL);
+        }
+    }
+
     bool ok = disp_ok && pre_dims_ok && dwm_ok && off_ok && menu_ok && clickthrough_ok && wake_ok
            && wm_borrow_ok && sibling_close_ok && f11_live_close_ok && f11_toggle_ok
            && off_thread_close_ok && off_thread_adopt_ok && headless_xfer_ok
-           && theme_dwm_ok && open_close_ok
+           && theme_dwm_ok && open_close_ok && anim_pace_ok
            && leak_ok && (d3d_errs == 0uLL);
-    printf("smoke_shell_win[win32_dcomp]: disp=%d(scale=%.2f) pre_dims=%d dwm=%d off=%d utf8_png=%d menu=%d clickthrough=%d wake=%d(%llums) wm_borrow=%d sibling=%d f11_live=%d f11_toggle=%d off_close=%d off_adopt=%d headless_xfer=%d theme_dwm=%d open_close=%d handles_delta=%lld d3d12_errs=%llu -> %s\n",
+    printf("smoke_shell_win[win32_dcomp]: disp=%d(scale=%.2f) pre_dims=%d dwm=%d off=%d utf8_png=%d menu=%d clickthrough=%d wake=%d(%llums) wm_borrow=%d sibling=%d f11_live=%d f11_toggle=%d off_close=%d off_adopt=%d headless_xfer=%d theme_dwm=%d open_close=%d anim_pace=%d handles_delta=%lld d3d12_errs=%llu -> %s\n",
            disp_ok, (double)dm_win.scale, pre_dims_ok, dwm_ok, off_ok, utf8_png_ok, menu_ok, clickthrough_ok, wake_ok, (unsigned long long)elapsed,
-           wm_borrow_ok, sibling_close_ok, f11_live_close_ok, f11_toggle_ok, off_thread_close_ok, off_thread_adopt_ok, headless_xfer_ok, theme_dwm_ok, open_close_ok,
+           wm_borrow_ok, sibling_close_ok, f11_live_close_ok, f11_toggle_ok, off_thread_close_ok, off_thread_adopt_ok, headless_xfer_ok, theme_dwm_ok, open_close_ok, anim_pace_ok,
            (long long)h_delta, (unsigned long long)d3d_errs, ok ? "ok" : "FAILED");
     return ok;
 }

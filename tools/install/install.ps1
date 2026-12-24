@@ -1,4 +1,5 @@
 #Requires -Version 5.1
+
 <#
 .SYNOPSIS
     Per-user, zero-UAC Windows installer and lock-safe atomic upgrader for Blood.
@@ -10,6 +11,7 @@
       - Optionally verifies the caller-supplied release manifest digest (-ExpectedSha256)
         against SHA256SUMS.txt before download and before extraction, and against the
         archive's actual SHA-256 before extraction (fail-closed).
+      - Limits offline archive snapshots to 512 MiB.
       - Extracts into a same-volume .stage-<guid> directory with Zip-Slip path guards.
       - Smoke-runs .stage-<guid>\bin\blood.exe --version before modifying live files.
       - Places versioned share\blood\std-store-<ver>-<sha12> side-by-side FIRST (or reuses
@@ -28,6 +30,10 @@
         WM_SETTINGCHANGE("Environment") via SendMessageTimeoutW(..., SMTO_ABORTIFHUNG, 2000).
       - Runs a non-blocking toolchain doctor check for LLVM-C.dll, clang.exe, lld-link.exe,
         and Windows SDK / MSVC import libraries.
+    Downloads require a temp filesystem that supports protected Windows ACLs. The
+    temp path and its ancestors must prevent other users from redirecting the path
+    or renaming/removing installer-created directories. Inherited temp permissions
+    need not be private.
 
 .EXAMPLE
     # Offline / CI install without touching HKCU\Environment:
@@ -188,15 +194,17 @@ function Find-BloodArchiveChecksum {
 }
 
 function Get-BloodFileSha256 {
-    param([Parameter(Mandatory = $true)][string]$Path)
-    $stream = $null
+    param(
+        [Parameter(Mandatory = $true, ParameterSetName = 'Path')][string]$Path,
+        [Parameter(Mandatory = $true, ParameterSetName = 'Stream')][System.IO.Stream]$Stream
+    )
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
-        $stream = [System.IO.File]::OpenRead($Path)
-        $hashBytes = $sha.ComputeHash($stream)
+        if ($PSCmdlet.ParameterSetName -eq 'Path') { $Stream = [System.IO.File]::OpenRead($Path) }
+        $hashBytes = $sha.ComputeHash($Stream)
         return ([System.BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant()
     } finally {
-        if ($null -ne $stream) { $stream.Dispose() }
+        if ($PSCmdlet.ParameterSetName -eq 'Path' -and $null -ne $Stream) { $Stream.Dispose() }
         $sha.Dispose()
     }
 }
@@ -468,6 +476,36 @@ function New-BloodDirectoryForce {
     [System.IO.Directory]::CreateDirectory($fsPath) | Out-Null
 }
 
+function New-BloodPrivateDownloadDirectory {
+    $path = Join-Path ([System.IO.Path]::GetTempPath()) ("blood-dl-" + [guid]::NewGuid().ToString('N'))
+    $directory = [System.IO.DirectoryInfo]::new($path)
+    if ($directory.Exists) { throw "Download temp directory already exists: $path" }
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $security = [System.Security.AccessControl.DirectorySecurity]::new()
+        $security.SetOwner($identity.User)
+        $security.SetAccessRuleProtection($true, $false)
+        $security.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+            $identity.User, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+        try {
+            if ($PSVersionTable.PSEdition -eq 'Core') {
+                [System.IO.FileSystemAclExtensions]::Create($directory, $security)
+            } else {
+                $directory.Create($security)
+            }
+            $sections = [System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access
+            $actual = Get-Acl -LiteralPath $path
+            if ($actual.GetSecurityDescriptorSddlForm($sections) -cne $security.GetSecurityDescriptorSddlForm($sections)) {
+                throw "Cannot establish private download temp directory ACL: $path"
+            }
+        } catch {
+            try { $directory.Delete($false) } catch {}
+            throw
+        }
+    } finally { $identity.Dispose() }
+    return $path
+}
+
 function Remove-BloodPathForce {
     <#
     .SYNOPSIS
@@ -695,27 +733,48 @@ function Test-BloodStdStoreSlotIntact {
 function Select-BloodReleaseTag {
     <#
     .SYNOPSIS
-        Extracts the first non-draft release tag_name from a GitHub releases API response
+        Extracts the first non-draft, non-prerelease tag_name from a GitHub releases API response
         safely under Set-StrictMode -Version Latest without throwing PropertyNotFoundException
-        on empty arrays, $null, or objects lacking draft/tag_name properties.
+        on empty arrays, $null, or objects lacking draft/prerelease/tag_name/assets properties.
+        When -WindowsArch is set, also requires a matching blood-<ver>-windows-<arch>.zip asset.
     #>
     param(
         [AllowNull()]
-        $Releases
+        $Releases,
+        [string]$WindowsArch = ""
     )
 
     if ($null -eq $Releases) { return $null }
     $items = @($Releases)
+    $checkZip = -not [string]::IsNullOrWhiteSpace($WindowsArch)
     foreach ($item in $items) {
         if ($null -eq $item) { continue }
         $draftProp = $item.PSObject.Properties['draft']
         if ($null -ne $draftProp -and [bool]$draftProp.Value) { continue }
+        $preProp = $item.PSObject.Properties['prerelease']
+        if ($null -ne $preProp -and [bool]$preProp.Value) { continue }
         $tagProp = $item.PSObject.Properties['tag_name']
         if ($null -eq $tagProp) { continue }
         $tagVal = [string]$tagProp.Value
-        if (-not [string]::IsNullOrWhiteSpace($tagVal)) {
-            return $tagVal.Trim()
+        if ([string]::IsNullOrWhiteSpace($tagVal)) { continue }
+        $tag = $tagVal.Trim()
+        if ($checkZip) {
+            $ver = $tag.TrimStart('v')
+            $wantZip = "blood-$ver-windows-$WindowsArch.zip"
+            $assetsProp = $item.PSObject.Properties['assets']
+            if ($null -eq $assetsProp -or $null -eq $assetsProp.Value) { continue }
+            $hasZip = $false
+            foreach ($asset in @($assetsProp.Value)) {
+                if ($null -eq $asset) { continue }
+                $nameProp = $asset.PSObject.Properties['name']
+                if ($null -ne $nameProp -and ([string]$nameProp.Value).Equals($wantZip, [System.StringComparison]::Ordinal)) {
+                    $hasZip = $true
+                    break
+                }
+            }
+            if (-not $hasZip) { continue }
         }
+        return $tag
     }
     return $null
 }
@@ -850,14 +909,21 @@ function Update-BloodUserPathRegistry {
     }
 
     # Update current session PATH immediately (deduplicated) when modifying real Environment.
+    $processPathChanged = $false
     if ($subKey.Equals("Environment", [System.StringComparison]::OrdinalIgnoreCase)) {
         $procRes = Add-BloodUserPathEntry -RawPath $env:Path -EntryToAdd $ExpandedBinDir -ExpandedEntry $ExpandedBinDir
         if ($procRes.Changed) {
             $env:Path = $procRes.NewValue
+            $processPathChanged = $true
         }
     }
 
-    return $res
+    return [pscustomobject]@{
+        Changed        = $res.Changed
+        NewValue       = $res.NewValue
+        Added          = $res.Added
+        ProcessChanged = $processPathChanged
+    }
 }
 
 function Enable-BloodTls12 {
@@ -1001,7 +1067,12 @@ function Resolve-BloodReleaseDownloadUrls {
             while ($true) {
                 try {
                     $release = Invoke-RestMethod -Uri $requestUrl -Headers $headers -UseBasicParsing
-                    $resolvedTag = Select-BloodReleaseTag -Releases $release
+                    $resolvedTag = Select-BloodReleaseTag -Releases $release -WindowsArch $canonArch
+                    if ([string]::IsNullOrWhiteSpace($resolvedTag) -and -not $usingFallback) {
+                        $requestUrl = "https://api.github.com/repos/$Repo/releases?per_page=100"
+                        $usingFallback = $true
+                        continue
+                    }
                     break
                 } catch {
                     $statusCode = Get-BloodHttpStatusCode -ErrorRecord $_
@@ -1011,7 +1082,7 @@ function Resolve-BloodReleaseDownloadUrls {
                         continue
                     }
                     if (-not $usingFallback -and ($statusCode -eq 404 -or ($statusCode -eq 0 -and $_.Exception.Message -match '\b404\b'))) {
-                        $requestUrl = "https://api.github.com/repos/$Repo/releases?per_page=20"
+                        $requestUrl = "https://api.github.com/repos/$Repo/releases?per_page=100"
                         $usingFallback = $true
                         continue
                     }
@@ -1022,7 +1093,7 @@ function Resolve-BloodReleaseDownloadUrls {
             $ProgressPreference = $prevProgress
         }
         if ([string]::IsNullOrWhiteSpace($resolvedTag)) {
-            throw "Could not resolve latest release tag from $apiUrl (or non-draft fallback releases)."
+            throw "Could not resolve latest release tag with a windows-$canonArch ZIP from $apiUrl (or non-draft, non-prerelease fallback releases)."
         }
         $resolvedVer = $resolvedTag.TrimStart('v')
     } else {
@@ -1045,12 +1116,15 @@ function Resolve-BloodReleaseDownloadUrls {
 
 function Expand-BloodVerifiedArchive {
     param(
-        [Parameter(Mandatory = $true)]
+        [Parameter(Mandatory = $true, ParameterSetName = 'Path')]
         [string]$ZipPath,
+        [Parameter(Mandatory = $true, ParameterSetName = 'Stream')]
+        [System.IO.Stream]$Stream,
         [Parameter(Mandatory = $true)]
         [string]$StageDir
     )
 
+    Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $stageFull = [System.IO.Path]::GetFullPath($StageDir)
     New-BloodDirectoryForce -Path $stageFull
@@ -1060,7 +1134,11 @@ function Expand-BloodVerifiedArchive {
     $wrappers = New-Object 'System.Collections.Generic.HashSet[string]'([System.StringComparer]::OrdinalIgnoreCase)
     $hasRootPayload = $false
     $seenFiles = New-Object 'System.Collections.Generic.HashSet[string]'([System.StringComparer]::OrdinalIgnoreCase)
-    $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    $zip = if ($PSCmdlet.ParameterSetName -eq 'Stream') {
+        [System.IO.Compression.ZipArchive]::new($Stream, [System.IO.Compression.ZipArchiveMode]::Read, $true)
+    } else {
+        [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    }
     try {
         foreach ($entry in $zip.Entries) {
             if (-not (Test-BloodZipEntrySafe -StageRootFull $stageFull -EntryFullName $entry.FullName)) {
@@ -1639,6 +1717,7 @@ function Invoke-BloodInstall {
     Assert-BloodManifestDestinationsSafe -Root $resolvedRoot -Manifest $priorManifest
 
     $downloadTemp = $null
+    $snapshotStream = $null
     $stageDir = $null
 
     try {
@@ -1660,9 +1739,17 @@ function Invoke-BloodInstall {
             if (-not (Test-Path -LiteralPath $localChecksums)) {
                 throw "Fail-closed checksum verification: SHA256SUMS.txt not found at '$localChecksums'. Provide -ChecksumsPath."
             }
-            $baseName = [System.IO.Path]::GetFileName($localArchive)
-            if ($baseName -match '^blood-(.+)-windows-[^-]+\.zip$') {
+            $archiveFileName = [System.IO.Path]::GetFileName($localArchive)
+            if ($archiveFileName -match '^blood-(.+)-windows-[^-]+\.zip$') {
                 $resolvedVersion = $Matches[1]
+            }
+            $checksumsText = [System.IO.File]::ReadAllText($localChecksums)
+            $expectedSha = Find-BloodArchiveChecksum -ChecksumsContent $checksumsText -ArchiveFileName $archiveFileName
+            if ([string]::IsNullOrWhiteSpace($expectedSha)) {
+                throw "Fail-closed checksum verification: no SHA-256 entry found for '$archiveFileName' in '$localChecksums'."
+            }
+            if ($normalizedExpectedSha -ne "" -and -not $expectedSha.Equals($normalizedExpectedSha, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "SHA-256 mismatch for '$archiveFileName'! SHA256SUMS.txt has $expectedSha, expected manifest digest $normalizedExpectedSha. Aborting before extraction."
             }
         } else {
             $urls = Resolve-BloodReleaseDownloadUrls -Version $Version -Repo $Repo -Arch $Arch -ArchiveUrl $ArchiveUrl -ChecksumsUrl $ChecksumsUrl
@@ -1671,9 +1758,11 @@ function Invoke-BloodInstall {
                 throw "Fail-closed checksum verification: could not determine SHA256SUMS.txt URL."
             }
 
-            $downloadTemp = Join-Path ([System.IO.Path]::GetTempPath()) ("blood-dl-" + [guid]::NewGuid().ToString('N'))
-            New-Item -ItemType Directory -Force -Path $downloadTemp | Out-Null
-            $localArchive = Join-Path $downloadTemp $urls.ArchiveName
+            $archiveFileName = [System.IO.Path]::GetFileName($urls.ArchiveName)
+            $downloadTemp = New-BloodPrivateDownloadDirectory
+            # Release tags may contain path components; keep the published name
+            # only for checksum lookup and the receipt, never for local staging.
+            $localArchive = Join-Path $downloadTemp "archive.zip"
             $localChecksums = Join-Path $downloadTemp "SHA256SUMS.txt"
 
             Enable-BloodTls12
@@ -1683,9 +1772,9 @@ function Invoke-BloodInstall {
                 Write-Host "Downloading $($urls.ChecksumsUrl) ..."
                 $chkHeaders = Get-BloodGitHubHeaders -TargetUrl $urls.ChecksumsUrl
                 Invoke-WebRequest -Uri $urls.ChecksumsUrl -OutFile $localChecksums -Headers $chkHeaders -UseBasicParsing
-                $preChecksumsText = [System.IO.File]::ReadAllText($localChecksums)
-                $preExpectedSha = Find-BloodArchiveChecksum -ChecksumsContent $preChecksumsText -ArchiveFileName $urls.ArchiveName
-                if ([string]::IsNullOrWhiteSpace($preExpectedSha)) {
+                $checksumsText = [System.IO.File]::ReadAllText($localChecksums)
+                $expectedSha = Find-BloodArchiveChecksum -ChecksumsContent $checksumsText -ArchiveFileName $archiveFileName
+                if ([string]::IsNullOrWhiteSpace($expectedSha)) {
                     if ([string]::IsNullOrWhiteSpace($ArchiveUrl) -and $urls.ArchiveName -match '-windows-aarch64\.zip$') {
                         throw "No Windows ARM64 archive is published for v$resolvedVersion; Blood for Windows is currently x86_64-only. Retry with -Arch x64."
                     }
@@ -1694,8 +1783,8 @@ function Invoke-BloodInstall {
                     }
                     throw "Release v$resolvedVersion does not include '$($urls.ArchiveName)' in SHA256SUMS.txt."
                 }
-                if ($normalizedExpectedSha -ne "" -and -not $preExpectedSha.Equals($normalizedExpectedSha, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    throw "SHA-256 mismatch for '$($urls.ArchiveName)'! Release SHA256SUMS.txt has $preExpectedSha, expected manifest digest $normalizedExpectedSha. Aborting before download."
+                if ($normalizedExpectedSha -ne "" -and -not $expectedSha.Equals($normalizedExpectedSha, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    throw "SHA-256 mismatch for '$archiveFileName'! Release SHA256SUMS.txt has $expectedSha, expected manifest digest $normalizedExpectedSha. Aborting before download."
                 }
                 Write-Host "Downloading $($urls.ArchiveUrl) ..."
                 $arcHeaders = Get-BloodGitHubHeaders -TargetUrl $urls.ArchiveUrl
@@ -1706,16 +1795,38 @@ function Invoke-BloodInstall {
         }
 
         # 2. Fail-closed SHA-256 verification BEFORE extraction
-        $archiveFileName = [System.IO.Path]::GetFileName($localArchive)
-        $checksumsText = [System.IO.File]::ReadAllText($localChecksums)
-        $expectedSha = Find-BloodArchiveChecksum -ChecksumsContent $checksumsText -ArchiveFileName $archiveFileName
-        if ([string]::IsNullOrWhiteSpace($expectedSha)) {
-            throw "Fail-closed checksum verification: no SHA-256 entry found for '$archiveFileName' in '$localChecksums'."
+        if ($null -eq $downloadTemp) {
+            # OpenRead uses FileShare.Read, refusing concurrent write/delete handles.
+            # Bound the copy by this handle's length and the toolchain manager's limit.
+            $sourceStream = [System.IO.File]::OpenRead($localArchive)
+            try {
+                if (-not $sourceStream.CanSeek) { throw "Archive must be a regular file: $localArchive" }
+                $sourceLength = $sourceStream.Length
+                if ($sourceLength -gt 512MB) { throw "Archive exceeds maximum size of 536870912 bytes: $localArchive" }
+                # Keep the snapshot private even under permissive temp-directory ACLs:
+                # no other opens, no pathname reuse, and deletion on handle close.
+                $snapshotPath = Join-Path ([System.IO.Path]::GetTempPath()) ("blood-archive-" + [guid]::NewGuid().ToString('N'))
+                $snapshotStream = [System.IO.FileStream]::new($snapshotPath, [System.IO.FileMode]::CreateNew,
+                    [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None, 81920, [System.IO.FileOptions]::DeleteOnClose)
+                $buffer = [byte[]]::new(81920)
+                $remaining = $sourceLength
+                while ($remaining -gt 0) {
+                    $want = [int][Math]::Min([long]$buffer.Length, $remaining)
+                    $count = $sourceStream.Read($buffer, 0, $want)
+                    if ($count -eq 0) { throw "Archive changed size while copying: $localArchive" }
+                    $snapshotStream.Write($buffer, 0, $count)
+                    $remaining -= $count
+                }
+                if ($sourceStream.ReadByte() -ne -1 -or $sourceStream.Length -ne $sourceLength) {
+                    throw "Archive changed size while copying: $localArchive"
+                }
+            } finally { $sourceStream.Dispose() }
+        } else {
+            $snapshotStream = [System.IO.File]::Open($localArchive, [System.IO.FileMode]::Open,
+                [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
         }
-        if ($normalizedExpectedSha -ne "" -and -not $expectedSha.Equals($normalizedExpectedSha, [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "SHA-256 mismatch for '$archiveFileName'! SHA256SUMS.txt has $expectedSha, expected manifest digest $normalizedExpectedSha. Aborting before extraction."
-        }
-        $actualSha = Get-BloodFileSha256 -Path $localArchive
+        $snapshotStream.Position = 0
+        $actualSha = Get-BloodFileSha256 -Stream $snapshotStream
         if (-not $actualSha.Equals($expectedSha, [System.StringComparison]::OrdinalIgnoreCase)) {
             throw "SHA-256 mismatch for '$archiveFileName'! Expected $expectedSha, got $actualSha. Aborting before extraction."
         }
@@ -1727,7 +1838,10 @@ function Invoke-BloodInstall {
         # 3. Extract into same-volume staging directory .stage-<guid>
         New-Item -ItemType Directory -Force -Path $resolvedRoot | Out-Null
         $stageDir = Join-Path $resolvedRoot (".stage-" + [guid]::NewGuid().ToString('N'))
-        Expand-BloodVerifiedArchive -ZipPath $localArchive -StageDir $stageDir
+        $snapshotStream.Position = 0
+        Expand-BloodVerifiedArchive -Stream $snapshotStream -StageDir $stageDir
+        $snapshotStream.Dispose()
+        $snapshotStream = $null
 
         $payloadRoot = Resolve-BloodStagedPayloadRoot -StageDir $stageDir
         $stagedBloodExe = Join-Path $payloadRoot "bin\blood.exe"
@@ -2084,6 +2198,14 @@ function Invoke-BloodInstall {
             } else {
                 Write-Host "User PATH already contains Blood bin directory ($pathToken)."
             }
+            if ($pathRes.ProcessChanged) {
+                Write-Host "Updated this session's PATH (`$env:Path) with '$liveBinDir'."
+            }
+            if ($pathRes.Changed -or $pathRes.ProcessChanged) {
+                $escapedBin = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($liveBinDir)
+                Write-Host "If you ran install.ps1 in a separate process (e.g. via -File), open a new terminal or run:"
+                Write-Host "  `$env:Path = '$escapedBin;' + `$env:Path"
+            }
         } else {
             Write-Host "Skipped user PATH update (-NoPathUpdate)."
         }
@@ -2136,13 +2258,19 @@ function Invoke-BloodInstall {
             PathUpdated   = $pathUpdated
         }
     } finally {
+        if ($null -ne $snapshotStream) { $snapshotStream.Dispose() }
         if ($stageDir) {
             try { Remove-BloodPathForce -Root $resolvedRoot -Path $stageDir } catch {}
         }
         if ($downloadTemp) {
             try {
-                $downloadRoot = [System.IO.Path]::GetDirectoryName($downloadTemp)
-                Remove-BloodPathForce -Root $downloadRoot -Path $downloadTemp
+                # The private directory is the cleanup anchor, including when TEMP
+                # itself is a stable junction. Do not recurse through a reparse point.
+                $downloadExt = Get-BloodNormalizedExtendedPath -Path $downloadTemp
+                foreach ($child in [System.IO.Directory]::GetFileSystemEntries($downloadExt)) {
+                    Remove-BloodPathForce -Root $downloadTemp -Path $child
+                }
+                [System.IO.Directory]::Delete($downloadExt, $false)
             } catch {}
         }
     }
