@@ -2862,5 +2862,103 @@ compiler/prove/bir/verify_tests.blood
 compiler/prove/domain_tests.blood
 EOF
 
+# 45. compiler/codegen/hot_sizes_tests.blood selection on non-test .blood edits under
+# compiler/, std/, and pkg/core/ (without shadowing existing case arms).
+if git -C "$repo" ls-files --error-unmatch compiler/codegen/hot_sizes_tests.blood >/dev/null 2>&1; then
+  printf 'ok   live hot_sizes_tests.blood target is tracked\n'
+  pass=$((pass + 1))
+else
+  printf 'FAIL: live hot_sizes_tests.blood target is missing from tracked files\n' >&2
+  fail=$((fail + 1))
+fi
+
+init_repo r45
+put_file r45 compiler/codegen/hot_sizes_tests.blood 'test "sizes" {}'
+put_file r45 compiler/codegen/layout.blood 'fn layout() -> u32 { 1 }'
+put_file r45 compiler/llvm/llvm_frame_bounds_tests.blood 'test "fb" {}'
+put_file r45 compiler/bir/types.blood 'fn t() -> u32 { 1 }'
+put_file r45 compiler/bir/bir_tests.blood 'test "bir" {}'
+put_file r45 compiler/bir/README.md 'doc 1'
+put_file r45 compiler/eval/value.blood 'fn v() -> u32 { 1 }'
+put_file r45 compiler/eval/interp_test.blood 'fn it() -> u32 { 1 }'
+put_file r45 compiler/eval/interp_tests.blood 'test "interp" {}'
+put_file r45 compiler/query/schema.blood 'fn q() -> u32 { 1 }'
+put_file r45 compiler/query/schema_tests.blood 'test "q" {}'
+put_file r45 std/meta/nodes.blood 'fn n() -> u32 { 1 }'
+put_file r45 pkg/core/query.blood 'fn r() -> u32 { 1 }'
+put_file r45 pkg/core/contract_tests.blood 'test "c" {}'
+put_file r45 pkg/core/README.md 'doc 1'
+put_file r45 pkg/tls/foo.blood 'fn tls() -> u32 { 1 }'
+put_file r45 pkg/tls/foo_tests.blood 'test "tls" {}'
+commit_all r45 base
+
+put_file r45 compiler/bir/types.blood 'fn t() -> u32 { 2 }'
+commit_all r45 edit-bir-types
+check_select r45 "compiler/bir/types.blood selects bir_tests and hot_sizes_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/bir/bir_tests.blood
+compiler/codegen/hot_sizes_tests.blood
+EOF
+
+put_file r45 compiler/codegen/layout.blood 'fn layout() -> u32 { 2 }'
+commit_all r45 edit-layout
+check_select r45 "compiler/codegen/layout.blood keeps llvm_frame_bounds_tests and adds hot_sizes_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/codegen/hot_sizes_tests.blood
+compiler/llvm/llvm_frame_bounds_tests.blood
+EOF
+
+put_file r45 compiler/eval/value.blood 'fn v() -> u32 { 2 }'
+commit_all r45 edit-eval-value
+check_select r45 "compiler/eval/value.blood keeps interp_tests and adds hot_sizes_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/codegen/hot_sizes_tests.blood
+compiler/eval/interp_tests.blood
+EOF
+
+put_file r45 compiler/eval/interp_test.blood 'fn it() -> u32 { 2 }'
+commit_all r45 edit-eval-interp-test-src
+check_select r45 "non-test compiler/eval/interp_test.blood selects hot_sizes_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/codegen/hot_sizes_tests.blood
+EOF
+
+put_file r45 compiler/query/schema.blood 'fn q() -> u32 { 2 }'
+commit_all r45 edit-query-schema
+check_select r45 "compiler/query/schema.blood selects hot_sizes_tests while keeping query tests covered" HEAD~1 HEAD 0 <<'EOF'
+compiler/codegen/hot_sizes_tests.blood
+EOF
+
+put_file r45 std/meta/nodes.blood 'fn n() -> u32 { 2 }'
+commit_all r45 edit-std-meta
+check_select r45 "std/meta/nodes.blood selects hot_sizes_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/codegen/hot_sizes_tests.blood
+EOF
+
+put_file r45 pkg/core/query.blood 'fn r() -> u32 { 2 }'
+commit_all r45 edit-pkg-core
+check_select r45 "pkg/core/query.blood selects hot_sizes_tests without selecting pkg/core tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/codegen/hot_sizes_tests.blood
+EOF
+
+put_file r45 compiler/bir/bir_tests.blood 'test "bir2" {}'
+commit_all r45 edit-bir-test-only
+check_select r45 "test-only edit under compiler/ does not select hot_sizes_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/bir/bir_tests.blood
+EOF
+
+put_file r45 pkg/core/contract_tests.blood 'test "c2" {}'
+commit_all r45 edit-pkg-core-test-only
+check_select r45 "test-only edit under pkg/core/ selects nothing" HEAD~1 HEAD 0 <<'EOF'
+EOF
+
+put_file r45 compiler/bir/README.md 'doc 2'
+put_file r45 pkg/core/README.md 'doc 2'
+commit_all r45 edit-docs-only
+check_select r45 "non-.blood edits under compiler/ and pkg/core/ select nothing" HEAD~1 HEAD 0 <<'EOF'
+EOF
+
+put_file r45 pkg/tls/foo.blood 'fn tls() -> u32 { 2 }'
+commit_all r45 edit-pkg-tls
+check_select r45 "pkg/tls/ edit does not select hot_sizes_tests" HEAD~1 HEAD 0 <<'EOF'
+pkg/tls/foo_tests.blood
+EOF
+
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
