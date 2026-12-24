@@ -34,18 +34,12 @@ pub fn H2Conn.receive_stream(mut c: H2Conn, src: [u8], mut at: u64, mut out: std
 @cold
 priv fn h2_fail_recv(mut c: H2Conn, err: H2Error, mut out: std.bytes.Bytes) fails { H2Error } {
     if err.stream == 0 {
-        if !(c.phase is .Magic { .. } | .Failed) { h2_goaway(mut c, err.code, mut out) }
+        if !(c.phase is .Magic | .Failed) { h2_goaway(mut c, err.code, mut out) }
         h2_abort(mut c)
     } else {
         let had_open: bool = h2_find(c, err.stream) is .Some { .. }
         if h2_find(c, err.stream) is .Some(slot) { h2_drop(mut c, slot) }
-        try { h2_note_reset(mut c)? } catch {
-            conn => {
-                h2_goaway(mut c, conn.code, mut out)
-                h2_abort(mut c)
-                fail conn
-            },
-        }
+        h2_charge_reset_or_abort(mut c, mut out)?
         // Only an open stream we just dropped (or a stream the peer refused) is ours to
         // remember: an idle or skipped ID from a PRIORITY or WINDOW_UPDATE error is not.
         if had_open || err.code is .RefusedStream { h2_note_local_reset(mut c, err.stream) }
@@ -87,8 +81,6 @@ priv fn h2_stream_debit_data(
     } else if smeta.length is .Some(decl) {
         if actual > decl || (end && actual != decl) { return H2DataSliceRes { kind: 2u8, stream: id, err_code: .Protocol } }
     }
-    // Once any DATA arrives, the peer chose to start the body without waiting for 100 Continue.
-    s.meta.expect = .None
     let swin: u32 = s.recv_window
     if wire > swin { return H2DataSliceRes { kind: 2u8, stream: id, err_code: .FlowControl } }
     let new_swin: u32 = swin - wire
@@ -142,6 +134,7 @@ priv fn h2_grpc_data_inner(mut c: H2Conn, flags: H2Flags, id: u32, p: [u8], payl
     let n: u64 = stop - start
     let res: H2DataSliceRes = h2_stream_debit_data(mut c.streams[i], id, wire, n, end, payload_base, start, stop, mut out)
     if res.kind == 1u8 {
+        h2_refund_refusal_reset(mut c, i)
         if end { h2_retire(mut c, i) }
         if n > 0u64 { made_progress = true }
     }
@@ -711,6 +704,7 @@ priv fn h2_next(mut c: H2Conn, src: [u8], mut at: u64, mut out: std.bytes.Bytes)
         if pos < H2_PREFACE.len() { c.phase = .Magic(pos); return .None }
         c.phase = .Settings
     }
+    let continue_policy: H2ContinuePolicy = if c.cfg.mode is .Buffered { .Auto } else { .Defer }
     while at < src.len() {
         // Complete frame already in the caller's buffer and no partial frame retained:
         // dispatch directly from the input slice without copying into scratch.
@@ -725,7 +719,8 @@ priv fn h2_next(mut c: H2Conn, src: [u8], mut at: u64, mut out: std.bytes.Bytes)
                 let payload = src[at + 9 .. at + total]
                 at += total
                 let made_progress: bool = false
-                let event = h2_frame(mut c, frame_kind, flags, id, payload, .Defer, mut out, mut made_progress)?
+                let event = h2_frame(mut c, frame_kind, flags, id, payload, continue_policy,
+                    mut out, mut made_progress)?
                 let ev_ok: bool = event is .Some { .. } && !(event is .Some(H2RecvEvent.GoAway { .. }))
                 h2_record_idle(mut c, ev_ok || made_progress)?
                 if event is .Some { .. } { return event }
@@ -742,7 +737,7 @@ priv fn h2_next(mut c: H2Conn, src: [u8], mut at: u64, mut out: std.bytes.Bytes)
         let flags = H2Flags.from_u8(frame.byte(4))
         let made_progress: bool = false
         let event = try { h2_frame(mut c, frame_kind, flags, h2_id(frame.view_of(), 5),
-            frame.view_range(9, 9 + len), .Defer, mut out, mut made_progress)? } catch {
+            frame.view_range(9, 9 + len), continue_policy, mut out, mut made_progress)? } catch {
             err => {
                 frame.zeroize()
                 fail err
@@ -792,6 +787,7 @@ priv fn h2_frame(mut c: H2Conn, frame_kind: Option<H2FrameKind>, flags: H2Flags,
             }
             // A reset already in flight behind our own RST_STREAM is legal (RFC 9113 §5.1).
             if h2_recently_reset(c, id) { return .None }
+            if h2_find(c, id) is .Some(slot) { h2_refund_refusal_reset(mut c, slot) }
             h2_note_reset(mut c)?
             if h2_find(c, id) is .Some(slot) {
                 h2_drop(mut c, slot)
@@ -910,7 +906,7 @@ priv fn h2_fragment(mut c: H2Conn, block: H2Block, flags: H2Flags, fragment: [u8
 
 /// Emit automatic `100 Continue` when this receive API enables it and the stream is eligible.
 priv fn h2_maybe_auto_continue(mut c: H2Conn, slot: u64, continue_policy: H2ContinuePolicy, mut out: std.bytes.Bytes) {
-    if !(c.cfg.mode is .Buffered || continue_policy is .Auto) { return }
+    if !(continue_policy is .Auto) { return }
     if !h2_begin_continue(mut c, slot) { return }
     let info = H2Message.response(100, b"")
     h2_emit(mut c, c.streams[slot].id, info.headers, false, mut out)
@@ -941,6 +937,7 @@ priv fn h2_section(mut c: H2Conn, slot: u64, end: bool, move fields: Vec<H2Field
         if c.cfg.mode is .Streaming {
             h2_check_length(id, c.streams[slot].meta, c.streams[slot].recv_body, true)?
             c.streams[slot].incoming = .Complete
+            h2_refund_refusal_reset(mut c, slot)
             h2_retire(mut c, slot)
             return .Some(H2RecvEvent.Trailers { stream: id, trailers: move fields })
         }
@@ -1030,8 +1027,6 @@ priv fn h2_data(mut c: H2Conn, flags: H2Flags, id: u32, p: [u8], mut out: std.by
     let prior: u64 = if streaming { c.streams[i].recv_body } else { c.streams[i].message.body.len() }
     let actual = prior + n
     h2_check_length(id, c.streams[i].meta, actual, end)?
-    // Empty and nonterminal DATA both start the body and cancel a pending 100 Continue.
-    c.streams[i].meta.expect = .None
     if !streaming {
         let total = n + c.recv_buffered_total
         if actual > c.cfg.max_body || total > c.cfg.max_buffered {
@@ -1056,6 +1051,7 @@ priv fn h2_data(mut c: H2Conn, flags: H2Flags, id: u32, p: [u8], mut out: std.by
     }
     if n > 0 { c.streams[i].recv_held += n }
     c.streams[i].recv_body = actual
+    if n > 0 || end { h2_refund_refusal_reset(mut c, i) }
     let bytes: Vec<u8> = []
     bytes.push_bytes(p[start..stop])
     if end {
