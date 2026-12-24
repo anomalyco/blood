@@ -17,8 +17,7 @@
 #   - Named test exceptions for std/os/ktls* (std/os/ktls_tests.blood) and std/sys/*tls_roots*
 #     (std/sys/tls_roots_tests.blood, std/sys/pal/win/tls_roots_tests.blood).
 #   - compiler/codegen/hot_sizes_tests.blood for any non-test .blood edit under compiler/, std/,
-#     or pkg/core/ (checked against the full diff so pkg/core/ stays outside the test-root list
-#     and existing per-file case arms are never shadowed).
+#     or pkg/core/.
 #   - Host-input manifest entries from `tools/ci-host-test-inputs.tsv` (read from HEAD, format
 #     `test<TAB>required_os<TAB>input_roots`): selected when any changed, added, deleted, or
 #     renamed path (including non-.blood files) matches one of `input_roots`, or when

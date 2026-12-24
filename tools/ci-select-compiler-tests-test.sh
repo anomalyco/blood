@@ -2091,7 +2091,8 @@ compiler/drive/scalpel_tests.blood
 EOF
 
 # 43. Live selector path guard: every non-exclusion `case` source pattern and `pick` target
-# in tools/ci-select-compiler-tests.sh must exist in the live tracked tree.
+# in the per-file `case $f in` block of tools/ci-select-compiler-tests.sh must exist in the
+# live tracked tree (the separate hot_sizes_tests.blood pick is checked in #45 below).
 r43_rc=0
 git -C "$repo" ls-files > "$tmp/r43.tracked" || r43_rc=$?
 if [ "$r43_rc" -ne 0 ] || [ ! -s "$tmp/r43.tracked" ]; then
@@ -2958,6 +2959,19 @@ put_file r45 pkg/tls/foo.blood 'fn tls() -> u32 { 2 }'
 commit_all r45 edit-pkg-tls
 check_select r45 "pkg/tls/ edit does not select hot_sizes_tests" HEAD~1 HEAD 0 <<'EOF'
 pkg/tls/foo_tests.blood
+EOF
+
+r45_quoted_src=$(printf 'pkg/core/caf\303\251.blood')
+put_file r45 "$r45_quoted_src" 'fn q() -> u32 { 1 }'
+commit_all r45 add-quoted-pkg-core-src
+check_select r45 "quoted non-ASCII pkg/core/ source selects hot_sizes_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/codegen/hot_sizes_tests.blood
+EOF
+
+r45_quoted_test=$(printf 'pkg/core/caf\303\251_tests.blood')
+put_file r45 "$r45_quoted_test" 'test "qt" {}'
+commit_all r45 add-quoted-pkg-core-test
+check_select r45 "quoted non-ASCII pkg/core/ test file selects nothing" HEAD~1 HEAD 0 <<'EOF'
 EOF
 
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
