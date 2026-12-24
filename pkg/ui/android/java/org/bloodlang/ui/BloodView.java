@@ -44,7 +44,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     private static final int TICK = 1, RESIZE = 2, MOVE = 3, DOWN = 4, UP = 5, SCROLL = 6;
     private static final int BLUR = 12, FOCUS = 13;
-    private static final int EDGES = 257, PINCH = 259;
+    private static final int EDGES = 257, PINCH = 259, IME = 268;
     private static final int FRAME = 1, SNAPSHOT = 4, DRAGGING = 16, BACK = 32, CAPTURE = 64;
     private static final int PREVIEW = 128, BACK_GESTURE = 267;
     private static final int BEGAN = 2, CHANGED = 3, ENDED = 5, CANCELLED = 6;
@@ -90,19 +90,45 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private void observeAnimations() {
         setWindowInsetsAnimationCallback(new WindowInsetsAnimation.Callback(
                 WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+            private WindowInsetsAnimation keyboard;
+            private int low, high;
+
+            private void reportKeyboard(WindowInsets current, int phase) {
+                if (!ready || current == null) return;
+                int nav = current.getInsets(WindowInsets.Type.navigationBars()).bottom;
+                int ime = current.getInsets(WindowInsets.Type.ime()).bottom;
+                int height = dp(Math.max(0, ime - nav));
+                byte[] upper = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
+                        .putInt(dp(Math.max(0, high - nav))).array();
+                send(IME, phase, height, dp(Math.max(0, low - nav)), System.nanoTime(), upper);
+            }
+
             @Override public void onPrepare(WindowInsetsAnimation animation) {
                 animations++;
             }
+            @Override public WindowInsetsAnimation.Bounds onStart(WindowInsetsAnimation animation,
+                    WindowInsetsAnimation.Bounds bounds) {
+                if ((animation.getTypeMask() & WindowInsets.Type.ime()) != 0) {
+                    keyboard = animation;
+                    low = bounds.getLowerBound().bottom;
+                    high = bounds.getUpperBound().bottom;
+                }
+                return bounds;
+            }
             @Override public WindowInsets onProgress(WindowInsets current, List<WindowInsetsAnimation> running) {
                 updateEdges(current);
+                if (keyboard != null && running.contains(keyboard)) reportKeyboard(current, 1);
                 return current;
             }
             @Override public void onEnd(WindowInsetsAnimation animation) {
+                if (keyboard == animation) {
+                    keyboard = null;
+                    reportKeyboard(getRootWindowInsets(), 0);
+                }
                 if (--animations == 0) updateEdges(getRootWindowInsets());
             }
         });
     }
-
     @Override protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         if (thread == null) {
