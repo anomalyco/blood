@@ -22,11 +22,22 @@ Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, eng
 - Ear-clip triangulation with `TRI_SHARP_*` interior-edge bits.
 - Static SVG 1.1 export.
 
+## Supported scope (sequence diagrams)
+
+- `sequenceDiagram` header (case-insensitive), YAML front matter `title:`, `title` / `title:`, `autonumber` (and `autonumber off`), `%%` comments, and `%%{...}%%` directives.
+- `participant` and `actor` declarations (with optional `as` alias and `create` prefix), plus implicit participants in order of first use; `destroy` is accepted without drawing a marker.
+- Solid and dotted messages with all standard arrows (`->`, `-->`, `->>`, `-->>`, `-x`, `--x`, `-)`, `--)`, `<<->>`, `<<-->>`), self-messages, and `+`/`-` activation shorthand.
+- Explicit `activate` / `deactivate` with nested activation bars (capped at depth 8).
+- `Note left of`, `Note right of`, and `Note over` (single participant or `A,B` span).
+- Nested `loop`, `alt`/`else`, `opt`, `par`/`and`, `critical`/`option`, `break`, and `rect <color>` blocks.
+- Safe ignoring of `accTitle:`, `accDescr:`, `link`, `links`, and `properties`.
+- Top and bottom participant headers, dashed lifelines, and the same `Limits` bounds (`max_nodes` for participants, `max_edges` for messages and notes, `max_subgraphs` and `max_depth` for blocks).
+
 ## Public API
 
-- `parse`, `parse_with_limits`, `parse_flowchart`: parse source text into a `Diagram` or `Flowchart` with structured `Error` values and bounded `Limits`.
+- `parse`, `parse_with_limits`, `parse_flowchart`, `parse_sequence`: parse source text into a `Diagram`, `Flowchart`, or `Sequence` with structured `Error` values and bounded `Limits`.
 - `may_draw`: cheap source check for whether a streaming preview is ready to draw.
-- `layout`, `layout_with`, `layout_flowchart`: lay out a flowchart into a `Scene` using a `Style` (and a caller-supplied `TextMeasure` via `layout_with` / `layout_flowchart`).
+- `layout`, `layout_with`, `layout_flowchart`, `layout_sequence`: lay out a diagram into a `Scene` using a `Style` (and a caller-supplied `TextMeasure` via `layout_with` / `layout_flowchart` / `layout_sequence`).
 - `to_svg`, `to_svg_bare`, `render_svg`, `render_svg_bare`, `render_svg_with`: export a `Scene` as a standalone SVG document or a bare SVG fragment.
 - `TextMeasure`, `HeadlessMeasure`: zero-FFI text measurement trait and deterministic headless implementation.
 - `Style.dark`, `Style.light`: built-in dark and light palettes.
