@@ -3,6 +3,13 @@
 #include <android/native_window_jni.h>
 #include "vulkan_android.h"
 
+// A trap invalidates the app. Preserve its diagnostic in Android's crash record.
+static void view_check_trap(void) {
+    if (!blood_last_trap_code()) return;
+    const char *message = blood_last_trap_msg();
+    __android_log_assert(NULL, BLOOD_ANDROID_LOG_TAG, "%s", message ? message : "Blood trap");
+}
+
 static jlong view_open(JNIEnv *env, jclass cls, jobject context, jbyteArray state) {
     (void)cls;
     BloodAndroidHost *s = calloc(1, sizeof(*s));
@@ -16,7 +23,10 @@ static jlong view_open(JNIEnv *env, jclass cls, jobject context, jbyteArray stat
     }
     jsize len = state ? (*env)->GetArrayLength(env, state) : 0;
     jbyte *bytes = len ? (*env)->GetByteArrayElements(env, state, NULL) : NULL;
-    if (bytes || !len) s->handle = blood_android_open((const uint8_t *)bytes, len);
+    if (bytes || !len) {
+        s->handle = blood_android_open((const uint8_t *)bytes, len);
+        view_check_trap();
+    }
     if (bytes) (*env)->ReleaseByteArrayElements(env, state, bytes, JNI_ABORT);
     if (!s->handle) {
         blood_android_slot_release(s->frame_token);
@@ -48,6 +58,7 @@ static void view_close(JNIEnv *env, jclass cls, jlong token) {
     blood_android_pin(s);
     s->destroy_pending = true;
     (void)blood_android_unpin(s);
+    view_check_trap();
 }
 
 static jboolean view_window(JNIEnv *env, jclass cls, jlong token, jobject surface,
@@ -87,7 +98,7 @@ static jint view_event(JNIEnv *env, jclass cls, jlong token, jint kind, jint mod
                        jint a, jint b, jlong time_ns, jbyteArray text, jbooleanArray live) {
     (void)cls;
     BloodAndroidHost *s = blood_android_host_from_token(token);
-    if (!s || s->trapped) return 0;
+    if (!s) return 0;
     jsize len = text ? (*env)->GetArrayLength(env, text) : 0;
     jbyte *bytes = len ? (*env)->GetByteArrayElements(env, text, NULL) : NULL;
     if (len && !bytes) return 0;
@@ -103,6 +114,7 @@ static jint view_event(JNIEnv *env, jclass cls, jlong token, jint kind, jint mod
             blood_android_event(s->handle, BLOOD_ANDROID_EV_RESIZE, 0,
                 blood_android_fixed16_px(s->width_px, s->scale),
                 blood_android_fixed16_px(s->height_px, s->scale), time_ns, false, NULL, 0);
+            view_check_trap();
         }
         flags = blood_android_event(s->handle, kind, mods, a, b, time_ns, false,
                                     (const uint8_t *)bytes, len);
@@ -110,10 +122,7 @@ static jint view_event(JNIEnv *env, jclass cls, jlong token, jint kind, jint mod
         s->view_env = NULL;
         s->event_in_flight = false;
         blood_android_borrow_remove(slot, s->handle, s);
-        if (blood_last_trap_code()) {
-            __android_log_print(ANDROID_LOG_ERROR, BLOOD_ANDROID_LOG_TAG, "%s", blood_last_trap_msg());
-            s->trapped = true;
-        }
+        view_check_trap();
         if (s->retry) flags |= BLOOD_ANDROID_REQ_WANTS_FRAME;
         (void)blood_android_unpin(s);
     }
@@ -127,13 +136,16 @@ extern uint64_t blood_android_editor(uint64_t, uint8_t *, uint64_t) __attribute_
 static jbyteArray view_bytes(JNIEnv *env, jlong token, uint64_t (*read)(uint64_t, uint8_t *, uint64_t)) {
     if (!read) return NULL;
     BloodAndroidHost *s = blood_android_host_from_token(token);
-    if (!s || s->trapped) return NULL;
+    if (!s) return NULL;
     uint64_t size = read(s->handle, NULL, 0);
+    view_check_trap();
     if (!size || size > (read == blood_android_snapshot ? BLOOD_ANDROID_MAX_SNAPSHOT_BYTES : INT32_MAX)) return NULL;
     uint8_t *data = malloc(size);
     if (!data) return NULL;
     jbyteArray state = NULL;
-    if (read(s->handle, data, size) == size) {
+    uint64_t written = read(s->handle, data, size);
+    view_check_trap();
+    if (written == size) {
         state = (*env)->NewByteArray(env, (jsize)size);
         if (state) (*env)->SetByteArrayRegion(env, state, 0, (jsize)size, (const jbyte *)data);
     }
