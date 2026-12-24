@@ -179,8 +179,8 @@ test "Semaphore: acquire_timeout expires near deadline and wakes promptly on rel
     assert !got;
     assert elapsed >= 20_000_000u64 && elapsed < 1_000_000_000u64;
 
-    // Spurious wake storm does not cause premature timeout return.
-    let seq_addr: u64 = atomic_addr_of(s.seq);
+    // Spurious wake storm on the inline futex word does not cause premature timeout return.
+    let state_addr = atomic_addr_of(s.state)
     let stop = Atomic.new<u32>(0u32);
     let storm_got: bool = true;
     let storm_elapsed: u64 = 0u64;
@@ -188,7 +188,7 @@ test "Semaphore: acquire_timeout expires near deadline and wakes promptly on rel
         scope {
             let spam = fork {
                 while stop.load(Ordering.Acquire) == 0u32 {
-                    std.rt.wake_all_u32(seq_addr);
+                    std.rt.wake_all_u32(state_addr)
                 }
             };
             let ts: u64 = std.rt.monotonic_ns();
@@ -558,7 +558,7 @@ priv fn sem_t_replay_unwind_head(expected_head: u64) -> u64 {
 }
 
 priv fn sem_t_poison_now(s: Semaphore) {
-    let pa: u64 = atomic_addr_of(s.poison);
+    let pa = atomic_addr_of(s.state)
     let oa: u64 = atomic_addr_of(s.poison_owner);
     let sa: u64 = atomic_addr_of(s.seq);
     mutex_poison_at(pa, oa);
@@ -572,7 +572,8 @@ priv fn sem_t_poisoned_peer_body(s: Semaphore, timed: bool, saved_head: u64) -> 
     // only if the peer somehow failed to trap.
     let head: u64 = std.rt.tls_get(TLS_HELD_MUTEX);
     assert head != saved_head;
-    assert std.rt.atomic_load_at<u64>(head.wrapping_add(MUTEX_NODE_STATE), Ordering.Acquire) == atomic_addr_of(s.poison);
+    let state_word = std.rt.atomic_load_at<u64>(head.wrapping_add(MUTEX_NODE_STATE), .Acquire)
+    assert state_word == atomic_addr_of(s.state)
     assert std.rt.atomic_load_at<u64>(head.wrapping_add(MUTEX_NODE_OWNER), Ordering.Acquire) == atomic_addr_of(s.poison_owner);
     assert std.rt.atomic_load_at<u64>(head.wrapping_add(MUTEX_NODE_WAKE_A), Ordering.Acquire) == atomic_addr_of(s.seq);
     assert std.rt.atomic_load_at<u64>(head.wrapping_add(MUTEX_NODE_WAKE_B), Ordering.Acquire) == 0u64;
@@ -598,7 +599,7 @@ priv fn sem_t_poison_aba_child() {
     // Waiter observed `expected = 0` before pausing across `2^32 - 1` `seq` bumps, then a
     // trapping `with_permit` poisons `s` and bumps `seq` `0xFFFF_FFFF -> 0` back onto `expected`.
     // The bounded native park slice must wake and let the retry trap instead of sleeping forever.
-    let s = Semaphore.new(0u64);
+    let s = semaphore_new_wide_empty()
     let expected: u32 = 0u32;
     s.seq.store(0xFFFF_FFFFu32, Ordering.Release);
     sem_t_poison_now(s);
@@ -643,7 +644,7 @@ priv fn sem_t_poisoned_op_child(op: u64) {
 }
 
 test "Semaphore: seq wraps via fetch_add and native park slice bounds simulated 2^32 wrap" {
-    let s = Semaphore.new(0u64);
+    let s = semaphore_new_wide_empty()
     // With 0 waiters, `release` does not bump `seq`.
     s.release(1u64);
     assert s.seq.load(Ordering.Acquire) == 0u32;
@@ -797,4 +798,341 @@ test "repro: scope cancellation wakes a forked Semaphore.acquire" {
         }
     }
     assert sem.available_permits() == 0u64;
+}
+
+/// Whether a poisoned-peer test waiter uses an untimed or timed acquire.
+@derive(Copy)
+priv enum SemaphorePeerWait {
+    Untimed,
+    Timed,
+}
+
+/// Snapshot of one Linux `/proc/.../status` task entry used by the idle-sleep test.
+@derive(Copy)
+priv struct SemaphoreProcStatus {
+    priv tid: u64,
+    priv voluntary_switches: u64,
+    priv sleeping: bool,
+}
+
+/// Parses `Pid`, `State`, and `voluntary_ctxt_switches` from a Linux `/proc/.../status` file.
+priv fn semaphore_proc_status(path: str) -> Option<SemaphoreProcStatus> {
+    let text = provide { std.sys.FsSys, std.sys.SystemFs } {
+        std.sys.Fs.read_text(path) catch {
+            std.sys.IoError => return .None,
+            std.Malformed => return .None,
+        }
+    }
+    let tid: Option<u64> = .None
+    let switches: Option<u64> = .None
+    let sleeping = false
+    let saw_state = false
+    let pid_prefix = "Pid:"
+    let state_prefix = "State:"
+    let switch_prefix = "voluntary_ctxt_switches:"
+    for line in text.split("\n") {
+        if line.starts_with(pid_prefix) {
+            let parsed = std.num.parse_u64(line[pid_prefix.len()..].trim()) catch {
+                std.Malformed => return .None,
+                std.Overflow => return .None,
+            }
+            tid = .Some(parsed)
+        } else if line.starts_with(state_prefix) {
+            sleeping = line[state_prefix.len()..].trim().starts_with("S")
+            saw_state = true
+        } else if line.starts_with(switch_prefix) {
+            let parsed = std.num.parse_u64(line[switch_prefix.len()..].trim()) catch {
+                std.Malformed => return .None,
+                std.Overflow => return .None,
+            }
+            switches = .Some(parsed)
+        }
+    }
+    if !saw_state { return .None }
+    let .Some(t) = tid else { return .None }
+    let .Some(v) = switches else { return .None }
+    .Some(SemaphoreProcStatus { tid: t, voluntary_switches: v, sleeping })
+}
+
+/// Builds a semaphore already in wide mode with `0` available permits.
+priv fn semaphore_new_wide_empty() -> Semaphore {
+    let s = Semaphore.new(SEM_INLINE_MAX + 1)
+    assert s.try_acquire(SEM_INLINE_MAX + 1)
+    s
+}
+
+/// Traps by overflowing `u64` after promoting from a non-zero inline base.
+priv fn semaphore_wide_overflow_trap_body() {
+    let s = Semaphore.new(SEM_INLINE_MAX)
+    s.release(1)
+    s.release(std.u64.MAX - SEM_INLINE_MAX)
+}
+
+/// Poisons a wide-mode semaphore while a peer is parked in `acquire` or `acquire_timeout`.
+priv fn semaphore_wide_poisoned_peer_child(mode: SemaphorePeerWait) {
+    let s = semaphore_new_wide_empty()
+    s.release(1)
+    let saved_depth = std.rt.tls_get(TLS_EXPORT_DEPTH)
+    let saved_head = std.rt.tls_get(TLS_HELD_MUTEX)
+    defer {
+        std.rt.tls_set(TLS_HELD_MUTEX, saved_head)
+        std.rt.tls_set(TLS_EXPORT_DEPTH, saved_depth)
+    }
+    std.rt.tls_set(TLS_EXPORT_DEPTH, 1)
+    let timed = mode is .Timed
+    let _ = s.with_permit(1, { => sem_t_poisoned_peer_body(s, timed, saved_head) })
+}
+
+test "Semaphore: idle acquire and acquire_timeout sleep without 50 ms polling" {
+    if !std.os.linux() || std.rt.fibers_active() { return }
+
+    // Timed wait on the current thread: 400 ms must actually sleep (>= 1 switch, not a spin) and
+    // avoid the old ~8 50 ms wrap-slice wakeups.
+    let timed = Semaphore.new(0)
+    let .Some(t_before) = semaphore_proc_status("/proc/thread-self/status") else {
+        assert false
+        return
+    }
+    let t0 = std.rt.monotonic_ns()
+    assert !timed.acquire_timeout(1, std.time.millis(400))
+    let t_elapsed = std.rt.monotonic_ns() - t0
+    let .Some(t_after) = semaphore_proc_status("/proc/thread-self/status") else {
+        assert false
+        return
+    }
+    assert t_elapsed >= 350_000_000
+    assert t_after.voluntary_switches > t_before.voluntary_switches
+    assert t_after.voluntary_switches - t_before.voluntary_switches <= 3
+
+    // Untimed wait on a supervised pool worker: verify it enters sleeping state `S`, stays asleep
+    // across 400 ms without 50 ms polling, and wakes cleanly when released.
+    let idle = Semaphore.new(0)
+    let waiter_tid = Atomic.new<u64>(0)
+    let done = Atomic.new<u32>(0)
+    let before_opt: Option<SemaphoreProcStatus> = .None
+    let after_opt: Option<SemaphoreProcStatus> = .None
+    let done_during: u32 = 0
+    let woke_promptly = false
+    let w_elapsed: u64 = 0
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let w = fork {
+                if semaphore_proc_status("/proc/thread-self/status") is .Some(st) {
+                    waiter_tid.store(st.tid, .Release)
+                }
+                idle.acquire(1)
+                done.store(1, .Release)
+            }
+            let tid: u64 = 0
+            for _ in 0..1000 {
+                tid = waiter_tid.load(.Acquire)
+                if tid != 0 && idle.waiters.load(.Acquire) >= 1 {
+                    let path = "/proc/self/task/$tid/status"
+                    if semaphore_proc_status(path) is .Some(st) && st.sleeping {
+                        before_opt = .Some(st)
+                        break
+                    }
+                }
+                sem_t_sleep_ms(1)
+            }
+            if before_opt is .Some {
+                let w0 = std.rt.monotonic_ns()
+                sem_t_sleep_ms(400)
+                w_elapsed = std.rt.monotonic_ns() - w0
+                done_during = done.load(.Acquire)
+                after_opt = semaphore_proc_status("/proc/self/task/$tid/status")
+            }
+            // Always release before asserting, with a fallback wake so a broken release cannot
+            // hang the join indefinitely.
+            idle.release(1)
+            for _ in 0..2000 {
+                if done.load(.Acquire) == 1 {
+                    woke_promptly = true
+                    break
+                }
+                sem_t_sleep_ms(1)
+            }
+            if !woke_promptly {
+                std.rt.wake_all_u32(atomic_addr_of(idle.state))
+            }
+            let _ = std.tasks.Task.join(move w)
+        }
+    }
+    assert woke_promptly
+    assert done.load(.Acquire) == 1
+    let .Some(c_before) = before_opt else {
+        assert false
+        return
+    }
+    let .Some(c_after) = after_opt else {
+        assert false
+        return
+    }
+    assert w_elapsed >= 350_000_000
+    assert done_during == 0
+    assert c_before.sleeping
+    assert c_after.sleeping
+    assert c_after.voluntary_switches >= c_before.voluntary_switches
+    assert c_after.voluntary_switches - c_before.voluntary_switches <= 2
+}
+
+test "Semaphore: inline-to-wide promotion preserves exact counts, wrapping delta, and overflow" {
+    assert (MUTEX_POISONED & SEM_TAG_MASK) == 3
+    assert MUTEX_POISONED != SEM_TAG_INLINE
+    assert MUTEX_POISONED != SEM_TAG_WIDE
+
+    // Boundary stays inline at SEM_INLINE_MAX, then promotes once on +1 with frozen base.
+    let s = Semaphore.new(SEM_INLINE_MAX)
+    assert (s.state.load(.Acquire) & SEM_TAG_MASK) == SEM_TAG_INLINE
+    assert s.available_permits() == SEM_INLINE_MAX
+    s.release(1)
+    assert (s.state.load(.Acquire) & SEM_TAG_MASK) == SEM_TAG_WIDE
+    assert s.available_permits() == SEM_INLINE_MAX + 1
+
+    // Draining below the frozen base wraps `permits` modulo 2^64 while keeping totals exact.
+    assert s.try_acquire(SEM_INLINE_MAX + 1)
+    assert s.available_permits() == 0
+    assert !s.try_acquire(1)
+    s.release(5)
+    assert s.available_permits() == 5
+    s.release(std.u64.MAX - 5)
+    assert s.available_permits() == std.u64.MAX
+    assert s.try_acquire(std.u64.MAX)
+    assert s.available_permits() == 0
+
+    // Holding `with_permit` across promotion releases back into the promoted wide count.
+    let held = Semaphore.new(SEM_INLINE_MAX)
+    let inside = held.with_permit(1, { =>
+        held.release(2)
+        held.available_permits()
+    })
+    assert inside == SEM_INLINE_MAX + 1
+    assert held.available_permits() == SEM_INLINE_MAX + 2
+
+    if !std.rt.fibers_active() && std.os.target_os() != 3 {
+        provide { std.os.Libc, std.test.TrapChild } {
+            std.test.expect_trap_msg(
+                "std.sync.sem_check_no_overflow",
+                { => semaphore_wide_overflow_trap_body() },
+            )
+            std.test.expect_trap_msg(
+                "std.sync.mutex_trap_unrecoverable",
+                { => semaphore_wide_poisoned_peer_child(.Untimed) },
+            )
+            std.test.expect_trap_msg(
+                "std.sync.mutex_trap_unrecoverable",
+                { => semaphore_wide_poisoned_peer_child(.Timed) },
+            )
+        }
+    }
+}
+
+test "Semaphore: inline-to-wide promotion wakes parked waiters and conserves permits under race" {
+    if std.rt.fibers_active() || std.os.target_os() == 3 { return }
+
+    // Both a small and a >SEM_INLINE_MAX waiter parked on inline `state` wake on promotion.
+    let big_need = SEM_INLINE_MAX + 10
+    let s = Semaphore.new(0)
+    let saw_both = false
+    let small_ok = false
+    let big_ok = false
+    let promo_dt: u64 = 0
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let small = fork { s.acquire_timeout(1, std.time.seconds(5)) }
+            let big = fork { s.acquire_timeout(big_need, std.time.seconds(5)) }
+            for _ in 0..1000 {
+                if s.waiters.load(.Acquire) >= 2 {
+                    saw_both = true
+                    break
+                }
+                sem_t_sleep_ms(1)
+            }
+            sem_t_sleep_ms(20)
+            let promo_t0 = std.rt.monotonic_ns()
+            s.release(big_need + 1)
+            small_ok = std.tasks.Task.join(move small) is .Ok(true)
+            big_ok = std.tasks.Task.join(move big) is .Ok(true)
+            promo_dt = std.rt.monotonic_ns() - promo_t0
+        }
+    }
+    assert saw_both
+    assert small_ok
+    assert big_ok
+    assert promo_dt < 2_000_000_000
+    assert s.available_permits() == 0
+
+    // A wide release must wake an inline waiter even if the promoter is suspended right after
+    // publishing `SEM_TAG_WIDE` and before calling `sem_wake_state`.
+    let stalled = Semaphore.new(0)
+    let saw_waiter = false
+    let promoted = false
+    let stalled_ok = false
+    let wake_dt: u64 = 0
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let w = fork { stalled.acquire_timeout(1, std.time.seconds(5)) }
+            for _ in 0..1000 {
+                if stalled.waiters.load(.Acquire) >= 1 {
+                    saw_waiter = true
+                    break
+                }
+                sem_t_sleep_ms(1)
+            }
+            sem_t_sleep_ms(30)
+            let (_, won) = stalled.state.compare_exchange(0, SEM_TAG_WIDE, .AcqRel, .Acquire)
+            promoted = won
+            let t0 = std.rt.monotonic_ns()
+            stalled.release(1)
+            stalled_ok = std.tasks.Task.join(move w) is .Ok(true)
+            wake_dt = std.rt.monotonic_ns() - t0
+        }
+    }
+    assert saw_waiter
+    assert promoted
+    assert stalled_ok
+    assert wake_dt < 2_000_000_000
+    assert stalled.available_permits() == 0
+
+    // Concurrent releasers and acquirers racing across promotion never dip below 43 permits and
+    // always end at exact total `base + 200 - (base + 50) - 7 == 143`.
+    let base: u64 = SEM_INLINE_MAX - 10
+    let bump: u64 = 100
+    for _ in 0..30 {
+        let r = Semaphore.new(base)
+        let gate = WaitFlag.new()
+        let c1_ok = false
+        let c2_ok = false
+        let min_seen = Atomic.new<u64>(std.u64.MAX)
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            scope {
+                let p1 = fork {
+                    let _ = gate.wait_timeout(2_000_000_000)
+                    r.release(bump)
+                }
+                let p2 = fork {
+                    let _ = gate.wait_timeout(2_000_000_000)
+                    r.release(bump)
+                }
+                let c1 = fork {
+                    let _ = gate.wait_timeout(2_000_000_000)
+                    min_seen.store(r.available_permits(), .Release)
+                    r.try_acquire(7)
+                }
+                let c2 = fork {
+                    let _ = gate.wait_timeout(2_000_000_000)
+                    r.acquire_timeout(base + 50, std.time.seconds(5))
+                }
+                gate.notify_all()
+                let _ = std.tasks.Task.join(move p1)
+                let _ = std.tasks.Task.join(move p2)
+                c1_ok = std.tasks.Task.join(move c1) is .Ok(true)
+                c2_ok = std.tasks.Task.join(move c2) is .Ok(true)
+            }
+        }
+        assert min_seen.load(.Acquire) >= 43
+        assert c1_ok
+        assert c2_ok
+        assert r.available_permits() == 143
+    }
 }
