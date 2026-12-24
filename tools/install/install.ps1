@@ -1150,6 +1150,83 @@ function Get-BloodHttpStatusCode {
     return 0
 }
 
+function Test-BloodVersionUnresolved {
+    <#
+    .SYNOPSIS
+        Returns $true when a version string is blank or the unresolved 'latest' sentinel.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Version)
+
+    if ([string]::IsNullOrWhiteSpace($Version)) { return $true }
+    return $Version.Trim().Equals("latest", [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Get-BloodVersionFromArchiveName {
+    <#
+    .SYNOPSIS
+        Extracts the version token from a standard blood-<ver>-windows-<arch>.zip
+        file name, returning $null when absent or equal to 'latest'.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$ArchiveFileName)
+
+    if ([string]::IsNullOrWhiteSpace($ArchiveFileName)) { return $null }
+    if ($ArchiveFileName -match '\Ablood-(.+)-windows-[^-]+\.zip\z') {
+        $candidate = $Matches[1].Trim()
+        if (-not (Test-BloodVersionUnresolved -Version $candidate)) {
+            if ($candidate -match '^[vV]\d') {
+                return $candidate.Substring(1)
+            }
+            return $candidate
+        }
+    }
+    return $null
+}
+
+function Resolve-BloodInitialArchiveVersion {
+    <#
+    .SYNOPSIS
+        Resolves the initial version for an -ArchivePath or -ArchiveUrl install:
+        honors an explicit non-'latest' -Version, otherwise extracts the version
+        from a standard archive file name, otherwise returns 'latest' so the
+        caller resolves it from the staged 'blood.exe --version' banner.
+    #>
+    param(
+        [AllowNull()][AllowEmptyString()][string]$Version,
+        [AllowNull()][AllowEmptyString()][string]$ArchiveFileName
+    )
+
+    if (-not (Test-BloodVersionUnresolved -Version $Version)) {
+        $trimmed = $Version.Trim()
+        if ($trimmed -match '^[vV]\d') {
+            return $trimmed.Substring(1)
+        }
+        return $trimmed
+    }
+    $fromName = Get-BloodVersionFromArchiveName -ArchiveFileName $ArchiveFileName
+    if (-not [string]::IsNullOrWhiteSpace($fromName)) {
+        return $fromName
+    }
+    return "latest"
+}
+
+function Get-BloodVersionFromBanner {
+    <#
+    .SYNOPSIS
+        Extracts the semantic version from the first line of 'blood.exe --version'
+        output (for example 'blood 0.0.20 (#199df3de, store vintage #c0ae8ad1)').
+        Returns $null when the banner does not carry a Blood version (such as the
+        cross-arch PE verification placeholder or an unexpected line).
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Banner)
+
+    if ([string]::IsNullOrWhiteSpace($Banner)) { return $null }
+    $firstLine = (($Banner.TrimStart() -split '\r?\n')[0]).Trim()
+    if ($firstLine -cmatch '\Ablood\s+[vV]?([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?:\s|\z)') {
+        return $Matches[1]
+    }
+    return $null
+}
+
 function Resolve-BloodReleaseDownloadUrls {
     param(
         [string]$Version,
@@ -1174,8 +1251,9 @@ function Resolve-BloodReleaseDownloadUrls {
             [void](Assert-BloodHttpsUrl -Url $chkUrl -Label "ChecksumsUrl")
         }
         $name = [System.IO.Path]::GetFileName($archUri.AbsolutePath)
+        $resolvedArchiveVer = Resolve-BloodInitialArchiveVersion -Version $Version -ArchiveFileName $name
         return [pscustomobject]@{
-            Version      = $Version
+            Version      = $resolvedArchiveVer
             ArchiveName  = $name
             ArchiveUrl   = $ArchiveUrl
             ChecksumsUrl = $chkUrl
@@ -1188,7 +1266,7 @@ function Resolve-BloodReleaseDownloadUrls {
 
     Enable-BloodTls12
     $resolvedVer = $Version.Trim()
-    if ([string]::IsNullOrWhiteSpace($resolvedVer) -or $resolvedVer.Equals("latest", [System.StringComparison]::OrdinalIgnoreCase)) {
+    if (Test-BloodVersionUnresolved -Version $resolvedVer) {
         $apiUrl = "https://api.github.com/repos/$Repo/releases/latest"
         $headers = Get-BloodGitHubHeaders -TargetUrl $apiUrl
         $prevProgress = $ProgressPreference
@@ -1881,9 +1959,7 @@ function Invoke-BloodInstall {
                 throw "Fail-closed checksum verification: SHA256SUMS.txt not found at '$localChecksums'. Provide -ChecksumsPath."
             }
             $archiveFileName = [System.IO.Path]::GetFileName($localArchive)
-            if ($archiveFileName -match '^blood-(.+)-windows-[^-]+\.zip$') {
-                $resolvedVersion = $Matches[1]
-            }
+            $resolvedVersion = Resolve-BloodInitialArchiveVersion -Version $Version -ArchiveFileName $archiveFileName
             $checksumsText = [System.IO.File]::ReadAllText($localChecksums)
             $expectedSha = Find-BloodArchiveChecksum -ChecksumsContent $checksumsText -ArchiveFileName $archiveFileName
             if ([string]::IsNullOrWhiteSpace($expectedSha)) {
@@ -2004,6 +2080,13 @@ function Invoke-BloodInstall {
         }
         $versionBanner = Invoke-BloodStagedSmokeTest -BloodExePath $stagedBloodExe -ExpectedArch $expectedStageArch
         Write-Host "Staged smoke check passed: $versionBanner"
+        if (Test-BloodVersionUnresolved -Version $resolvedVersion) {
+            $bannerVersion = Get-BloodVersionFromBanner -Banner $versionBanner
+            if ([string]::IsNullOrWhiteSpace($bannerVersion)) {
+                throw "Could not determine Blood version from archive '$archiveFileName' or staged 'blood.exe --version' output ('$versionBanner'). Pass -Version X.Y.Z."
+            }
+            $resolvedVersion = $bannerVersion
+        }
 
         # 4b. Preflight optional share\blood\{skill,migrations} destinations against prior manifest ownership.
         #     Refuse to overwrite an existing unmanaged path before any mutation.

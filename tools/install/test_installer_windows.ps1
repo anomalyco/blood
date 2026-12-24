@@ -1679,6 +1679,38 @@ function Remove-BloodFileNonRecursive {
         Resolve-BloodReleaseDownloadUrls -Version "latest" -Repo "anomalyco/blood" -Arch "x86_64" -ArchiveUrl "" -ChecksumsUrl ""
     }
     Assert-True ($script:seenFallback -and $script:fallbackUri -eq 'https://api.github.com/repos/anomalyco/blood/releases?per_page=100' -and $fallbackResolved.Version -eq "0.0.12" -and $fallbackResolved.ArchiveName -eq "blood-0.0.12-windows-x86_64.zip") "Resolve-BloodReleaseDownloadUrls falls back past latest without Windows ZIP to latest stable with ZIP"
+
+    # Regression (#3102): version resolution helpers and -ArchiveUrl version extraction
+    Assert-True (Test-BloodVersionUnresolved -Version $null) "Test-BloodVersionUnresolved accepts null"
+    Assert-True (Test-BloodVersionUnresolved -Version "   ") "Test-BloodVersionUnresolved accepts whitespace"
+    Assert-True (Test-BloodVersionUnresolved -Version " LATEST ") "Test-BloodVersionUnresolved accepts LATEST case-insensitively"
+    Assert-True (-not (Test-BloodVersionUnresolved -Version "0.0.20")) "Test-BloodVersionUnresolved rejects 0.0.20"
+    Assert-True ((Get-BloodVersionFromArchiveName -ArchiveFileName "blood-0.0.20-windows-x86_64.zip") -eq "0.0.20") "Get-BloodVersionFromArchiveName extracts release version"
+    Assert-True ((Get-BloodVersionFromArchiveName -ArchiveFileName "blood-0.0.20-rc.1-windows-aarch64.zip") -eq "0.0.20-rc.1") "Get-BloodVersionFromArchiveName extracts prerelease version"
+    Assert-True ((Get-BloodVersionFromArchiveName -ArchiveFileName "blood-v0.0.20-windows-x86_64.zip") -eq "0.0.20") "Get-BloodVersionFromArchiveName strips leading v before digit"
+    Assert-True ($null -eq (Get-BloodVersionFromArchiveName -ArchiveFileName "blood.zip")) "Get-BloodVersionFromArchiveName returns null when name has no version"
+    Assert-True ($null -eq (Get-BloodVersionFromArchiveName -ArchiveFileName "blood-latest-windows-x86_64.zip")) "Get-BloodVersionFromArchiveName rejects literal latest"
+    Assert-True ((Resolve-BloodInitialArchiveVersion -Version "v0.0.9" -ArchiveFileName "blood-0.0.1-windows-x86_64.zip") -eq "0.0.9") "Resolve-BloodInitialArchiveVersion honors explicit -Version and strips leading v"
+    Assert-True ((Resolve-BloodInitialArchiveVersion -Version "latest" -ArchiveFileName "blood-0.0.20-windows-x86_64.zip") -eq "0.0.20") "Resolve-BloodInitialArchiveVersion falls back to archive name when version is latest"
+    Assert-True ((Resolve-BloodInitialArchiveVersion -Version "latest" -ArchiveFileName "blood.zip") -eq "latest") "Resolve-BloodInitialArchiveVersion leaves latest for post-smoke banner resolution"
+    Assert-True ((Get-BloodVersionFromBanner -Banner "blood 0.0.20 (#199df3de, store vintage #c0ae8ad1)") -eq "0.0.20") "Get-BloodVersionFromBanner parses standard blood --version banner"
+    Assert-True ((Get-BloodVersionFromBanner -Banner "blood 0.1.0-rc.1+build.42 (abc)`nextra line") -eq "0.1.0-rc.1+build.42") "Get-BloodVersionFromBanner parses first line with prerelease and build metadata"
+    Assert-True ((Get-BloodVersionFromBanner -Banner "blood v0.0.20") -eq "0.0.20") "Get-BloodVersionFromBanner accepts optional v prefix with no trailing details"
+    Assert-True ($null -eq (Get-BloodVersionFromBanner -Banner "cross-arch-verified (PE32+ ARM64 0xAA64)")) "Get-BloodVersionFromBanner rejects cross-arch placeholder"
+    Assert-True ($null -eq (Get-BloodVersionFromBanner -Banner "blood latest (mock)")) "Get-BloodVersionFromBanner rejects literal latest"
+    Assert-True ($null -eq (Get-BloodVersionFromBanner -Banner "bdev 0.2.0 (mock)")) "Get-BloodVersionFromBanner rejects non-blood banner"
+    Assert-True ($null -eq (Get-BloodVersionFromBanner -Banner "BLOOD 0.0.20 (mock)")) "Get-BloodVersionFromBanner requires lowercase blood prefix"
+    Assert-True ($null -eq (Get-BloodVersionFromBanner -Banner "blood 0.0.20..1 (mock)")) "Get-BloodVersionFromBanner rejects malformed double-dot version"
+    Assert-True ($null -eq (Get-BloodVersionFromBanner -Banner "blood 0.0.20- (mock)")) "Get-BloodVersionFromBanner rejects trailing hyphen version"
+    $urlNamed = Resolve-BloodReleaseDownloadUrls -Version "latest" -Repo "anomalyco/blood" -Arch "x86_64" -ArchiveUrl "https://example.invalid/releases/blood-0.0.20-windows-x86_64.zip?sig=abc" -ChecksumsUrl ""
+    Assert-True ($urlNamed.Version -eq "0.0.20" -and $urlNamed.ArchiveName -eq "blood-0.0.20-windows-x86_64.zip") "Resolve-BloodReleaseDownloadUrls extracts version from -ArchiveUrl file name when -Version is latest"
+    $urlPlain = Resolve-BloodReleaseDownloadUrls -Version "latest" -Repo "anomalyco/blood" -Arch "x86_64" -ArchiveUrl "https://example.invalid/releases/blood.zip" -ChecksumsUrl ""
+    Assert-True ($urlPlain.Version -eq "latest") "Resolve-BloodReleaseDownloadUrls keeps latest for versionless -ArchiveUrl until staged smoke test"
+    $urlExplicit = Resolve-BloodReleaseDownloadUrls -Version "v0.0.21" -Repo "anomalyco/blood" -Arch "x86_64" -ArchiveUrl "https://example.invalid/releases/blood.zip" -ChecksumsUrl ""
+    Assert-True ($urlExplicit.Version -eq "0.0.21") "Resolve-BloodReleaseDownloadUrls normalizes explicit -Version for -ArchiveUrl"
+    Assert-True ($null -eq (Get-BloodVersionFromArchiveName -ArchiveFileName "blood-0.0.20-windows-x86_64.zip`n")) "Get-BloodVersionFromArchiveName rejects trailing newline"
+    Assert-True ((Get-BloodVersionFromBanner -Banner "`n  blood 0.0.20 (abc)") -eq "0.0.20") "Get-BloodVersionFromBanner skips leading blank line"
+    Assert-True (Test-BloodOwnedStdStoreDirName -Name (Get-BloodStdStoreSlotName -Version "0.1.0-rc.1+build.42" -Sha256 "abcdef0123456789")) "Build-metadata version produces an owned std-store slot name"
     $smartSample = "C:\Users\O'Brien" + [char]0x2019 + "s\Blood\bin"
     $smartEscaped = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($smartSample)
     $smartParsed = [scriptblock]::Create("'$smartEscaped'").Invoke()[0]
@@ -2195,6 +2227,127 @@ function Remove-BloodFileNonRecursive {
         Set-Location -LiteralPath $relSavedE2e.Path
         if (Test-Path -LiteralPath $relWork) {
             Remove-Item -LiteralPath $relWork -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    # Regression (#3102): -ArchivePath and -ArchiveUrl never record literal 'latest'; they
+    # infer version from the archive name or staged 'blood.exe --version', else fail asking for -Version.
+    $utf8NoBom3102 = New-Object System.Text.UTF8Encoding($false)
+    $verlessDir = Join-Path $WorkDir "versionless-archives"
+    New-Item -ItemType Directory -Force -Path $verlessDir | Out-Null
+    foreach ($aliasName in @("blood.zip", "blood-latest-windows-$hostCanonArch.zip")) {
+        $aliasSub = Join-Path $verlessDir ("case-" + $aliasName.Length)
+        New-Item -ItemType Directory -Force -Path $aliasSub | Out-Null
+        $aliasZip = Join-Path $aliasSub $aliasName
+        $aliasSums = Join-Path $aliasSub "SHA256SUMS.txt"
+        Copy-Item -LiteralPath $pkg1.ArchivePath -Destination $aliasZip
+        $aliasSha = Get-BloodFileSha256 -Path $aliasZip
+        [System.IO.File]::WriteAllText($aliasSums, "$aliasSha  $aliasName`n", $utf8NoBom3102)
+        $aliasRoot = Join-Path $aliasSub "root"
+        $aliasRun = Invoke-PwshSubprocess -Arguments @(
+            "-File", $installScript,
+            "-ArchivePath", $aliasZip,
+            "-ChecksumsPath", $aliasSums,
+            "-InstallRoot", $aliasRoot,
+            "-NoPathUpdate",
+            "-SkipDoctor"
+        )
+        if ($aliasRun.ExitCode -ne 0) { Write-Host "ALIAS $aliasName STDOUT: $($aliasRun.Stdout)"; Write-Host "ALIAS $aliasName STDERR: $($aliasRun.Stderr)" }
+        Assert-True ($aliasRun.ExitCode -eq 0) "install.ps1 succeeds for versionless archive '$aliasName'"
+        $aliasManifest = [System.IO.File]::ReadAllText((Join-Path $aliasRoot ".blood-install-manifest.json")) | ConvertFrom-Json
+        $wantSlot = "std-store-0.0.1-" + $aliasSha.Substring(0, 12)
+        Assert-True ($aliasManifest.version -eq "0.0.1") "Manifest records 0.0.1 (not latest) for '$aliasName'"
+        Assert-True ($aliasManifest.std_store_slot -eq $wantSlot) "Std-store slot uses 0.0.1 (not latest) for '$aliasName'"
+        Assert-True ($aliasRun.Stdout -match 'Blood 0\.0\.1 installed to:') "Summary prints Blood 0.0.1 for '$aliasName'"
+    }
+
+    # Unparseable banner ('blood latest (mock)') on a versionless archive fails closed without mutating existing install
+    $badBannerExe = Join-Path $verlessDir "blood-badbanner.exe"
+    Compile-MockBloodExe -VersionBanner "blood latest (mock)" -SourcePath (Join-Path $verlessDir "badbanner.c") -OutExe $badBannerExe
+    $badBannerZip = Join-Path $verlessDir "blood-badbanner.zip"
+    $badBannerSums = Join-Path $verlessDir "SHA256SUMS.txt"
+    Copy-Item -LiteralPath $pkg1.ArchivePath -Destination $badBannerZip
+    $badZipArc = [System.IO.Compression.ZipFile]::Open($badBannerZip, [System.IO.Compression.ZipArchiveMode]::Update)
+    try {
+        foreach ($oldEntry in @($badZipArc.Entries | Where-Object { $_.FullName.Replace('\', '/') -ieq "bin/blood.exe" })) {
+            $oldEntry.Delete()
+        }
+    } finally {
+        $badZipArc.Dispose()
+    }
+    [void](Add-ExtraEntryToZipAndResign -ZipPath $badBannerZip -ChecksumsPath $badBannerSums -SourceFile $badBannerExe -EntryName "bin/blood.exe")
+    $badBannerRoot = Join-Path $verlessDir "badbanner-root"
+    Assert-True ((Invoke-PwshSubprocess -Arguments @("-File", $installScript, "-ArchivePath", $pkg1.ArchivePath, "-ChecksumsPath", $pkg1.ChecksumsPath, "-InstallRoot", $badBannerRoot, "-NoPathUpdate", "-SkipDoctor")).ExitCode -eq 0) "Base install before bad-banner test exits 0"
+    $badBannerBefore = [System.IO.File]::ReadAllText((Join-Path $badBannerRoot ".blood-install-manifest.json"))
+    $badBannerExeBefore = Get-BloodFileSha256 -Path (Join-Path $badBannerRoot "bin\blood.exe")
+    $badBannerRun = Invoke-PwshSubprocess -Arguments @(
+        "-File", $installScript,
+        "-ArchivePath", $badBannerZip,
+        "-ChecksumsPath", $badBannerSums,
+        "-InstallRoot", $badBannerRoot,
+        "-NoPathUpdate",
+        "-SkipDoctor"
+    )
+    Assert-True ($badBannerRun.ExitCode -ne 0) "Versionless archive with unparseable banner fails non-zero without -Version"
+    Assert-True ((ConvertTo-NormalizedProcessOutput ($badBannerRun.Stdout + " " + $badBannerRun.Stderr)) -match 'Pass -Version') "Unparseable banner error asks caller to pass -Version"
+    Assert-True ([System.IO.File]::ReadAllText((Join-Path $badBannerRoot ".blood-install-manifest.json")) -eq $badBannerBefore) "Failed version resolution left existing manifest untouched"
+    Assert-True ((Get-BloodFileSha256 -Path (Join-Path $badBannerRoot "bin\blood.exe")) -eq $badBannerExeBefore) "Failed version resolution left existing bin\blood.exe untouched"
+
+    # Cross-arch ARM64 versionless archive on x64 fails without -Version and succeeds with -Version
+    if ($hostCanonArch -ne "aarch64") {
+        $armVerlessDir = Join-Path $verlessDir "arm64-plain"
+        New-Item -ItemType Directory -Force -Path $armVerlessDir | Out-Null
+        $armPlainZip = Join-Path $armVerlessDir "blood-arm64.zip"
+        $armPlainSums = Join-Path $armVerlessDir "SHA256SUMS.txt"
+        Copy-Item -LiteralPath $pkgArmOnly.ArchivePath -Destination $armPlainZip
+        $armPlainSha = Get-BloodFileSha256 -Path $armPlainZip
+        [System.IO.File]::WriteAllText($armPlainSums, "$armPlainSha  blood-arm64.zip`n", $utf8NoBom3102)
+        $armPlainRoot = Join-Path $armVerlessDir "root"
+        $armPlainFail = Invoke-PwshSubprocess -Arguments @(
+            "-File", $installScript,
+            "-ArchivePath", $armPlainZip,
+            "-ChecksumsPath", $armPlainSums,
+            "-InstallRoot", $armPlainRoot,
+            "-NoPathUpdate",
+            "-SkipDoctor"
+        )
+        Assert-True ($armPlainFail.ExitCode -ne 0 -and ((ConvertTo-NormalizedProcessOutput ($armPlainFail.Stdout + " " + $armPlainFail.Stderr)) -match 'Pass -Version')) "Cross-arch versionless ARM64 archive fails asking for -Version"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $armPlainRoot ".blood-install-manifest.json")) -and -not (Test-Path -LiteralPath (Join-Path $armPlainRoot "bin\blood.exe")) -and @(Get-ChildItem -LiteralPath $armPlainRoot -Filter ".stage-*" -Force -ErrorAction SilentlyContinue).Count -eq 0) "Failed cross-arch versionless install wrote no manifest, binary, or staging dir"
+        $armPlainOk = Invoke-PwshSubprocess -Arguments @(
+            "-File", $installScript,
+            "-ArchivePath", $armPlainZip,
+            "-ChecksumsPath", $armPlainSums,
+            "-Version", "v0.0.2",
+            "-InstallRoot", $armPlainRoot,
+            "-NoPathUpdate",
+            "-SkipDoctor"
+        )
+        if ($armPlainOk.ExitCode -ne 0) { Write-Host "ARM PLAIN OK STDOUT: $($armPlainOk.Stdout)"; Write-Host "ARM PLAIN OK STDERR: $($armPlainOk.Stderr)" }
+        Assert-True ($armPlainOk.ExitCode -eq 0) "Cross-arch versionless ARM64 archive succeeds with explicit -Version"
+        $armPlainM = [System.IO.File]::ReadAllText((Join-Path $armPlainRoot ".blood-install-manifest.json")) | ConvertFrom-Json
+        Assert-True ($armPlainM.version -eq "0.0.2") "Cross-arch explicit -Version v0.0.2 records normalized 0.0.2"
+    }
+
+    # -ArchiveUrl without -Version (versionless and versioned URLs) via mocked Invoke-WebRequest
+    & {
+        $urlMock = @{ SumsUrl = "https://fixture.invalid/SHA256SUMS.txt"; Name = ""; Url = "" }
+        function Invoke-WebRequest {
+            param($Uri, $OutFile, $Headers, [switch]$UseBasicParsing)
+            if ($Uri -eq $urlMock.SumsUrl) {
+                [System.IO.File]::WriteAllText($OutFile, "$pkg1Sha  $($urlMock.Name)`n", (New-Object System.Text.UTF8Encoding($false)))
+            } elseif ($Uri -eq $urlMock.Url) {
+                [System.IO.File]::WriteAllBytes($OutFile, [System.IO.File]::ReadAllBytes($pkg1.ArchivePath))
+            } else {
+                throw "Unexpected mock URL: $Uri"
+            }
+        }
+        foreach ($uCase in @("blood.zip", $pkg1.ArchiveName)) {
+            $urlMock.Name = $uCase
+            $urlMock.Url = "https://fixture.invalid/$uCase"
+            $uRoot = Join-Path $verlessDir ("url-" + $uCase.Length)
+            & $installScript -ArchiveUrl $urlMock.Url -ChecksumsUrl $urlMock.SumsUrl -InstallRoot $uRoot -NoPathUpdate -SkipDoctor | Out-Null
+            $uM = [System.IO.File]::ReadAllText((Join-Path $uRoot ".blood-install-manifest.json")) | ConvertFrom-Json
+            Assert-True ($uM.version -eq "0.0.1" -and $uM.std_store_slot -eq ("std-store-0.0.1-" + $pkg1Sha.Substring(0, 12))) "-ArchiveUrl '$uCase' without -Version records 0.0.1 and versioned std-store slot"
         }
     }
 
