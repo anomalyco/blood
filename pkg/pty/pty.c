@@ -834,7 +834,8 @@ int32_t blood_pty_spawn(
     }
     close(err_pipe[0]);
     free(merged_env);
-    free(over); free(unset);
+    free(over);
+    free(unset);
     free(argv);
 
     if (got > 0) {
@@ -852,7 +853,8 @@ fail:
     if (err_pipe[1] >= 0) close(err_pipe[1]);
     if (master_fd >= 0) close(master_fd);
     free(merged_env);
-    free(over); free(unset);
+    free(over);
+    free(unset);
     free(argv);
     return err > 0 ? (int32_t)err : EIO;
 }
