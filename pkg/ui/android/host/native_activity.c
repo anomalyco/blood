@@ -1353,10 +1353,10 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_present_frame(
         if ((*env)->MonitorEnter(env, s->surface_live) != JNI_OK) goto done;
         jboolean live = JNI_FALSE;
         (*env)->GetBooleanArrayRegion(env, s->surface_live, 0, 1, &live);
-        if (!live) {
-            (*env)->MonitorExit(env, s->surface_live);
-            goto done;
-        }
+        // BloodView clears BUSY after the enclosing tick returns.
+        if (live) (*env)->SetBooleanArrayRegion(env, s->surface_live, 1, 1, &live);
+        (*env)->MonitorExit(env, s->surface_live);
+        if (!live) goto done;
     }
 #endif
     us = r_ops.present(
@@ -1378,9 +1378,6 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_present_frame(
         clips_ptr,
         (uint32_t)clips_len,
         offscreen);
-#ifdef BLOOD_ANDROID_VIEW
-    if (s->surface_live) (*env)->MonitorExit(env, s->surface_live);
-#endif
     if (!s->destroyed && !s->stopped && !s->trapped && s->configured &&
         s->window_gen == wgen && s->renderer == r &&
         r_ops.dropped_frames != NULL) {

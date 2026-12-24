@@ -55,7 +55,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private HandlerThread thread;
     private final Handler main = new Handler(android.os.Looper.getMainLooper());
     private volatile byte[] restored;
-    // JNI holds this monitor only during presentation, never while running the app.
+    // One gate per Surface. Only the render thread starts GPU work.
+    private static final int LIVE = 0, BUSY = 1;
     private boolean[] surfaceLive;
     private volatile float density;
     private volatile boolean visible, ready;
@@ -120,7 +121,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     @Override public void surfaceCreated(SurfaceHolder holder) {
-        surfaceLive = new boolean[] { true };
+        surfaceLive = new boolean[] { true, false };
     }
 
     @Override public void surfaceChanged(SurfaceHolder holder, int format, int w, int h) {
@@ -133,8 +134,13 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         owner.post(() -> {
             cancelTouch(System.nanoTime());
             synchronized (live) {
-                if (!live[0]) return;
+                if (!live[LIVE]) return;
+                live[BUSY] = true;
+            }
+            try {
                 configured = window(token, surface, w, h, d);
+            } finally {
+                finishGpuWork(live);
             }
             if (!configured) {
                 post(() -> { if (worker == owner) ready = false; });
@@ -148,12 +154,31 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         requestFrame();
     }
 
-    // Android requires the renderer to stop using the Surface before returning.
+    private static void finishGpuWork(boolean[] live) {
+        synchronized (live) {
+            live[BUSY] = false;
+            live.notifyAll();
+        }
+    }
+
+    // Prevent new work, then give an in-flight call a bounded time to finish.
+    // The worker retains its ANativeWindow and renderer until that call returns.
     @Override public void surfaceDestroyed(SurfaceHolder holder) {
         ready = false;
         stopFrames();
         synchronized (surfaceLive) {
-            surfaceLive[0] = false;
+            surfaceLive[LIVE] = false;
+            long end = android.os.SystemClock.uptimeMillis() + 400;
+            while (surfaceLive[BUSY]) {
+                long remaining = end - android.os.SystemClock.uptimeMillis();
+                if (remaining <= 0) break;
+                try {
+                    surfaceLive.wait(remaining);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
         }
         if (worker == null) return;
         worker.post(() -> {
@@ -495,6 +520,14 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     private final Choreographer.FrameCallback frame = this::drawFrame;
 
+    private int tick(long ns, boolean[] live) {
+        try {
+            return event(token, TICK, 0, 0, 0, ns, null, live, reduced);
+        } finally {
+            finishGpuWork(live);
+        }
+    }
+
     private void drawFrame(long ns) {
         scheduled = pending = false;
         inFlight = true;
@@ -504,7 +537,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         owner.post(() -> {
             if (visible && ready) advanceFling(owner, ns);
             boolean moving = !fling.isFinished();
-            int flags = visible && ready && configured ? event(token, TICK, 0, 0, 0, ns, null, live, reduced) : 0;
+            int flags = visible && ready && configured ? tick(ns, live) : 0;
             if ((flags & SNAPSHOT) != 0) snapshot();
             if (visible && ready) reportBack(owner, flags);
             byte[] tree = reader.enabled && visible && ready ? readerState(token) : null;
