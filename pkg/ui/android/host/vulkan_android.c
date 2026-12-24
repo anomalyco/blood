@@ -167,6 +167,7 @@ struct BloodAndroidRenderer {
     VkDevice device;
     VkQueue queue;
     VkFormat swapchain_format, view_format;
+    bool prefer_encoded;
     VkSurfaceTransformFlagBitsKHR pre_transform;
     VkExtent2D extent;
     bool has_mutable_swapchain, swapchain_dirty;
@@ -621,10 +622,14 @@ static bool vk_create_pipeline(BloodAndroidRenderer *r) {
     return true;
 }
 
-static bool vk_srgb_blend_supported(const BloodAndroidRenderer *r, VkFormat srgb_fmt) {
+static bool vk_blend_supported(const BloodAndroidRenderer *r, VkFormat fmt) {
     VkFormatProperties fp;
-    r->vk.GetPhysicalDeviceFormatProperties(r->phys_device, srgb_fmt, &fp);
+    r->vk.GetPhysicalDeviceFormatProperties(r->phys_device, fmt, &fp);
     return (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0u;
+}
+
+static bool vk_encoded(VkFormat fmt) {
+    return fmt == VK_FORMAT_R8G8B8A8_UNORM || fmt == VK_FORMAT_B8G8R8A8_UNORM;
 }
 
 static bool vk_choose_format(BloodAndroidRenderer *r, VkChosenFormat *out) {
@@ -642,6 +647,17 @@ static bool vk_choose_format(BloodAndroidRenderer *r, VkChosenFormat *out) {
         free(fmts);
         return false;
     }
+    if (r->prefer_encoded) {
+        for (uint32_t i = 0; i < n; ++i) {
+            VkSurfaceFormatKHR fmt = fmts[i];
+            if (fmt.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR &&
+                vk_encoded(fmt.format) && vk_blend_supported(r, fmt.format)) {
+                *out = (VkChosenFormat){ fmt.format, fmt.format, fmt.colorSpace, false };
+                free(fmts);
+                return true;
+            }
+        }
+    }
     for (uint32_t i = 0u; i < n; i++) {
         if (fmts[i].colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) continue;
         if (fmts[i].format == VK_FORMAT_R8G8B8A8_SRGB || fmts[i].format == VK_FORMAT_B8G8R8A8_SRGB) {
@@ -656,7 +672,7 @@ static bool vk_choose_format(BloodAndroidRenderer *r, VkChosenFormat *out) {
             VkFormat srgb = fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM ? VK_FORMAT_R8G8B8A8_SRGB
                           : fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM ? VK_FORMAT_B8G8R8A8_SRGB
                           : VK_FORMAT_UNDEFINED;
-            if (srgb != VK_FORMAT_UNDEFINED && vk_srgb_blend_supported(r, srgb)) {
+            if (srgb != VK_FORMAT_UNDEFINED && vk_blend_supported(r, srgb)) {
                 *out = (VkChosenFormat){ fmts[i].format, srgb, fmts[i].colorSpace, true };
                 free(fmts);
                 return true;
@@ -703,7 +719,7 @@ static bool vk_ensure_pipeline(BloodAndroidRenderer *r, VkFormat view_fmt) {
     if (!vk_create_render_pass(r, view_fmt) || !vk_create_pipeline(r)) return false;
     r->view_format = view_fmt;
     bool text_dev_lost = false;
-    if (r->text_pass != NULL && !r->text_disabled && !blood_vk_text_rebuild_pipeline(r->text_pass, r->render_pass, &text_dev_lost)) {
+    if (r->text_pass != NULL && !r->text_disabled && !blood_vk_text_rebuild_pipeline(r->text_pass, r->render_pass, vk_encoded(view_fmt), &text_dev_lost)) {
         if (text_dev_lost) {
             r->device_lost = true;
             return false;
@@ -798,6 +814,8 @@ static bool vk_recreate_swapchain(BloodAndroidRenderer *r) {
         goto fail;
     }
 
+    if (r->prefer_encoded && (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR))
+        alpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
     const VkFormat view_fmts[2] = { fmt.swapchain_format, fmt.view_format };
     const VkImageFormatListCreateInfoKHR fmt_list = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO_KHR,
@@ -1138,7 +1156,7 @@ static bool vk_record_frame(
     if (tprep->has_upload) {
         blood_vk_text_record_upload(r->text_pass, f->cmd_buf, frame_idx, tprep->upload_y0, tprep->upload_y1);
     }
-    const VkClearValue clear = { .color = { .float32 = { 0.0f, 0.0f, 0.0f, 1.0f } } };
+    const VkClearValue clear = { .color = { .float32 = { 0.0f, 0.0f, 0.0f, r->prefer_encoded ? 0.0f : 1.0f } } };
     const VkRenderPassBeginInfo rp = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = r->render_pass, .framebuffer = r->framebuffers[img_idx], .renderArea = { .extent = r->extent }, .clearValueCount = 1u, .pClearValues = &clear };
     const VkViewport vp = { 0.0f, 0.0f, (float)r->extent.width, (float)r->extent.height, 0.0f, 1.0f };
     const VkRect2D sc = { .extent = r->extent };
@@ -1151,7 +1169,7 @@ static bool vk_record_frame(
         float vp_w = (float)(swap_axes ? r->extent.height : r->extent.width) / s;
         float vp_h = (float)(swap_axes ? r->extent.width : r->extent.height) / s;
         uint32_t rot = vk_transform_rot_bits(r->pre_transform);
-        const VkQuadPushConstants pc = { { vp_w, vp_h }, s, rot };
+        const VkQuadPushConstants pc = { { vp_w, vp_h }, s, rot | (vk_encoded(r->view_format) ? 4u : 0u) };
         const BloodVkTextPush tpc = { { vp_w, vp_h }, s, rot };
         const VkDeviceSize off = f->pixel_capacity;
         uint32_t bound = 0u, t_off = 0u;
@@ -1320,10 +1338,11 @@ static void blood_vk_destroy(BloodAndroidRenderer *r) {
     free(r);
 }
 
-static BloodAndroidRenderer *blood_vk_create(ANativeWindow *window, uint32_t w_px, uint32_t h_px, float scale) {
+static BloodAndroidRenderer *vk_create(ANativeWindow *window, uint32_t w_px, uint32_t h_px, float scale, bool encoded) {
     if (window == NULL || w_px == 0u || h_px == 0u || !isfinite(scale) || scale <= 0.0f) return NULL;
     BloodAndroidRenderer *r = calloc(1u, sizeof(*r));
     if (r == NULL) return NULL;
+    r->prefer_encoded = encoded;
     r->window = window; r->width_px = w_px; r->height_px = h_px; r->scale = scale;
     r->swapchain_format = VK_FORMAT_UNDEFINED; r->view_format = VK_FORMAT_UNDEFINED;
     r->pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
@@ -1357,7 +1376,7 @@ static BloodAndroidRenderer *blood_vk_create(ANativeWindow *window, uint32_t w_p
     if (!vk_recreate_swapchain(r)) goto fail;
     JavaVM *vm = vk_copy_jvm();
     if (vm != NULL) {
-        BloodVkTextVk tvk = { .device = r->device, .mem_props = r->mem_props };
+        BloodVkTextVk tvk = { .encoded = vk_encoded(r->view_format), .device = r->device, .mem_props = r->mem_props };
 #define BLOOD_VK_COPY_TEXT_FN(s) tvk.s = r->vk.s;
         BLOOD_VK_TEXT_FNS(BLOOD_VK_COPY_TEXT_FN)
 #undef BLOOD_VK_COPY_TEXT_FN
@@ -1665,6 +1684,14 @@ static void blood_vk_set_fonts(BloodAndroidRenderer *r, struct BloodAndroidFonts
 
 static void blood_vk_set_images(BloodAndroidRenderer *r, const AndroidImages *images) {
     r->images = images;
+}
+
+static BloodAndroidRenderer *blood_vk_create(ANativeWindow *w, uint32_t width, uint32_t height, float scale) {
+    return vk_create(w, width, height, scale, false);
+}
+
+BloodAndroidRenderer *blood_android_vulkan_create_srgb(ANativeWindow *w, uint32_t width, uint32_t height, float scale) {
+    return vk_create(w, width, height, scale, true);
 }
 
 static const BloodAndroidRendererOps k_blood_android_vulkan_ops = {
