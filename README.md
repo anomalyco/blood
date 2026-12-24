@@ -192,8 +192,8 @@ layer UsersLive: Users {
 }
 
 test "get a user" {
-    provide { UsersLive, Users.App, http.Call.Loopback } {
-        assert Users.Client { base: "http://local" }.get(42)?.name == "Ada"
+    provide { UsersLive, Users.Http.App, http.Call.Loopback } {
+        assert Users.Http.Client { base: "http://local" }.get(42)?.name == "Ada"
     }
 }
 ```
