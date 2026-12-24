@@ -1,0 +1,1611 @@
+/// Pure, deterministic, bidirectional, no-mutable-goal-state pCIC tactic engine
+/// and Rattle-style named open-goal runner (`NeedsSet`).
+///
+/// Trust boundary: COMPLETELY UNTRUSTED (outside `pkg/proof`). Every proof term
+/// produced here is handed to `proof.Env.add_thm` (and can be exported to
+/// `.bproof` / `lean4export` NDJSON and rechecked by `blood-check-proof` and
+/// Lean 4's C++ kernel). A bug in a tactic can only fail to prove a goal; it
+/// can never mint a `proof.Receipt`.
+///
+/// Key properties:
+/// - No mutable global goal state: every `Tactic` is a structured tree that
+///   either returns a closed-in-context `proof.ExprId` or collects one or more
+///   `OpenGoal`s (with `known` facts, target, optional verified counterexample,
+///   and a copy-pasteable `goal <name> { ... }` stub) while still checking
+///   sibling branches.
+/// - Zero-axiom generic `contradiction` (constructor disjointness via `I.rec`)
+///   and `injection` (constructor injectivity via `I.rec`) for any non-indexed
+///   large-eliminating inductive (including all user enums).
+/// - Dependent `cases` and `induction` (automatically reverts & re-introduces
+///   later hypotheses mentioning the scrutinee) plus `cases h : bool_expr`.
+/// - Controlled unfolding (`Unfold`) feeds `proof.UnfoldPolicy.Explicit`.
+/// - Reflective `ring` and `omega` delegate to `reflect.blood` (reconstructing
+///   pure pCIC `Blood.Arith.ring_eq` / `Blood.Arith.check_sound` terms, and
+///   surfacing verified counterexamples on false goals).
+namespace blood.proof.cic
+
+/// One named local hypothesis or variable in a proof goal's `known` context.
+@derive(Eq, Show)
+pub struct Hyp {
+    pub name: str,
+    pub fvar_id: u32,
+    pub expr: proof.ExprId,
+    pub ty: proof.ExprId,
+    pub is_prop: bool,
+}
+
+/// A single proof goal (immutable snapshot passed down the bidirectional tree).
+@derive(Eq, Show)
+pub struct Goal {
+    pub name: str,
+    pub ctx: Vec<Hyp>,
+    pub target: proof.ExprId,
+    pub origin_fn: Option<u32> = .None,
+    pub origin: Option<u32> = .None,
+}
+
+/// An unclosed goal returned to the user/agent, with `known` facts, optional
+/// verified counterexample, and a copy-pasteable stub.
+@derive(Eq, Show)
+pub struct OpenGoal {
+    pub name: str,
+    pub reason: str,
+    pub known: Vec<(str, str)>,
+    pub target: str,
+    pub counterexample: Vec<(str, str)>,
+    pub origin_fn: Option<u32> = .None,
+    pub origin: Option<u32> = .None,
+}
+
+/// Surface term expression used inside tactics (`exact`, `apply`, `have`, `exists`, `rw`, `calc`).
+@derive(Eq, Show)
+pub enum TermExpr {
+    Raw { id: proof.ExprId },
+    Var { name: str },
+    Const { name: str, levels: Vec<str> },
+    NatLit { val: std.bigint.BigInt },
+    App { fn_e: Vec<TermExpr>, args: Vec<TermExpr> },
+    Lam { name: str, ty: Vec<TermExpr>, body: Vec<TermExpr> },
+    Pi { name: str, ty: Vec<TermExpr>, body: Vec<TermExpr> },
+    Prop,
+    Type0,
+    Eq { lhs: Vec<TermExpr>, rhs: Vec<TermExpr> },
+    And { lhs: Vec<TermExpr>, rhs: Vec<TermExpr> },
+    Or { lhs: Vec<TermExpr>, rhs: Vec<TermExpr> },
+    Not { inner: Vec<TermExpr> },
+}
+
+@derive(Eq, Show)
+pub struct RwRule {
+    pub term: TermExpr,
+    pub rev: bool = false,
+    pub at_hyp: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct CaseArm {
+    /// Constructor short name (e.g. `"nil"`, `"cons"`) or full name (`"List.cons"`).
+    pub ctor: str,
+    /// Names for constructor fields (and `*_ih` for `induction`).
+    pub binders: Vec<str>,
+    pub body: Vec<Tactic>,
+}
+
+@derive(Eq, Show)
+pub struct CalcStep {
+    pub rhs: TermExpr,
+    pub proof: Vec<Tactic>,
+}
+
+/// Structured, deterministic tactic AST (no mutable goal state).
+@derive(Eq, Show)
+pub enum Tactic {
+    Hole { label: str },
+    Exact { term: TermExpr },
+    Assumption,
+    Rfl,
+    Trivial,
+    Contradiction,
+    Exfalso { body: Vec<Tactic> },
+    Intro { names: Vec<str>, body: Vec<Tactic> },
+    Intros { body: Vec<Tactic> },
+    Apply { term: TermExpr, args: Vec<Tactic> },
+    Constructor { args: Vec<Tactic> },
+    Left { body: Vec<Tactic> },
+    Right { body: Vec<Tactic> },
+    ExistsI { witness: TermExpr, body: Vec<Tactic> },
+    Cases { hyp: str, arms: Vec<CaseArm> },
+    CasesBool { eq_name: str, expr: TermExpr, on_false: Vec<Tactic>, on_true: Vec<Tactic> },
+    CasesExpr { eq_name: str, expr: TermExpr, arms: Vec<CaseArm> },
+    Induction { target: str, arms: Vec<CaseArm> },
+    Injection { hyp: str, names: Vec<str>, body: Vec<Tactic> },
+    Have { name: str, ty: TermExpr, proof: Vec<Tactic>, body: Vec<Tactic> },
+    Rw { rules: Vec<RwRule>, body: Vec<Tactic> },
+    Calc { steps: Vec<CalcStep> },
+    Simp { lemmas: Vec<str>, max_rounds: u32 },
+    Unfold { defs: Vec<str>, body: Vec<Tactic> },
+    Decide,
+    Ring,
+    Omega,
+    Auto { lemmas: Vec<str>, depth: u32 },
+    First { alts: Vec<Tactic> },
+}
+
+/// Outcome of running a `Tactic` on one `Goal`.
+@derive(Eq, Show)
+pub enum TacResult {
+    Solved { term: proof.ExprId },
+    Open { goals: Vec<OpenGoal> },
+}
+
+/// Ergonomic Blood-function constructors (per `docs/blood-style.md`).
+pub fn t_hole(label: str) -> Tactic { .Hole { label: label.clone() } }
+pub fn t_auto() -> Tactic { .Auto { lemmas: [], depth: 6 } }
+pub fn t_intro(names: Vec<str>, move body: Tactic) -> Tactic { .Intro { names: names.clone(), body: [move body] } }
+pub fn t_intros(move body: Tactic) -> Tactic { .Intros { body: [move body] } }
+pub fn t_split(move l: Tactic, move r: Tactic) -> Tactic { .Constructor { args: [move l, move r] } }
+pub fn t_left(move body: Tactic) -> Tactic { .Left { body: [move body] } }
+pub fn t_right(move body: Tactic) -> Tactic { .Right { body: [move body] } }
+pub fn t_rw(rules: Vec<RwRule>, move body: Tactic) -> Tactic { .Rw { rules: rules.clone(), body: [move body] } }
+pub fn t_unfold(defs: Vec<str>, move body: Tactic) -> Tactic { .Unfold { defs: defs.clone(), body: [move body] } }
+pub fn t_arm(ctor: str, binders: Vec<str>, move body: Tactic) -> CaseArm {
+    CaseArm { ctor: ctor.clone(), binders: binders.clone(), body: [move body] }
+}
+
+/// One named proof obligation in a Rattle-style `NeedsSet`.
+@derive(Eq, Show)
+pub struct Obligation {
+    pub name: str,
+    pub lparams: Vec<str> = [],
+    pub ty: proof.ExprId,
+    pub label: str = "",
+    pub origin_fn: Option<u32> = .None,
+    pub origin: Option<u32> = .None,
+}
+
+/// Options for `solve_needs`.
+@derive(Copy, Eq, Show)
+pub struct SolveOptions {
+    /// When `true`, `Env.add_thm` uses `UnfoldPolicy.Explicit` containing only
+    /// definitions opened by `unfold [...]` (plus `Not` and core `Blood.Arith`/`Lrat` when invoked).
+    pub strict_unfold: bool = false,
+    /// Emit `Contracts.<fn>.<goal>` `def : Prop` alongside `Proofs.<fn>.<goal>` `theorem`.
+    pub emit_contract_defs: bool = true,
+}
+
+@derive(Eq, Show)
+pub struct NeedsReport {
+    pub fn_name: str,
+    pub total: u64,
+    pub solved: Vec<str>,
+    pub receipts: Vec<proof.Receipt>,
+    pub headlines: Vec<proof.HeadlineReq>,
+    pub open_goals: Vec<OpenGoal>,
+}
+
+pub fn NeedsReport.is_complete(r: NeedsReport) -> bool { r.open_goals.len() == 0 && r.solved.len() == r.total }
+
+/// Format an expression replacing `#fvar<id>` with the goal's readable local names.
+pub fn format_goal_expr(env: proof.Env, ctx: [Hyp], e: proof.ExprId) -> str {
+    let s = env.format_expr(e, 24)
+    // Replace longest IDs first so `#fvar10` is not mangled by `#fvar1`.
+    let i = ctx.len()
+    while i > 0 {
+        i -= 1
+        let h = ctx[i]
+        s = s.replace("#fvar${h.fvar_id}", h.name)
+    }
+    s
+}
+
+priv fn mk_open(env: proof.Env, g: Goal, reason: str, cex: Vec<(str, str)>) -> TacResult {
+    let known: Vec<(str, str)> = []
+    for h in g.ctx {
+        if h.name.starts_with("_ih_unused") { continue }
+        known.push((h.name.clone(), format_goal_expr(env, g.ctx.view_of(), h.ty)))
+    }
+    let tgt = format_goal_expr(env, g.ctx.view_of(), g.target)
+    .Open { goals: [OpenGoal {
+        name: g.name.clone(), reason: reason.clone(), known, target: tgt,
+        counterexample: cex.clone(), origin_fn: g.origin_fn, origin: g.origin,
+    }] }
+}
+
+/// Render Rattle-style open-goal diagnostics with `known` facts, verified
+/// counterexamples (if any), and a copy-pasteable stub.
+pub fn format_open_goals(rep: NeedsReport) -> str {
+    if rep.open_goals.len() == 0 { return "" }
+    let out = ""
+    for og in rep.open_goals {
+        out.push("open goal `${og.name}` (${og.reason})\n")
+        if og.known.len() > 0 {
+            out.push("  known:\n")
+            for (k, t) in og.known { out.push("    $k : $t\n") }
+        }
+        out.push("  goal:\n    ${og.target}\n")
+        if og.counterexample.len() > 0 {
+            out.push("  counterexample (goal is FALSE under known facts):\n")
+            for (k, v) in og.counterexample { out.push("    $k = $v\n") }
+        }
+        out.push("  paste:\n    goal ${og.name} {\n      ?\n    }\n")
+    }
+    out
+}
+
+priv fn first_tac(ts: [Tactic]) -> Tactic {
+    if ts.len() == 0 { .Hole { label: "" } } else { ts[0].clone() }
+}
+
+priv fn find_hyp(ctx: [Hyp], name: str) -> Option<u64> {
+    let i = ctx.len()
+    while i > 0 {
+        i -= 1
+        if ctx[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn short_name(full: str) -> str {
+    let last = full.clone()
+    for p in full.split(".") { last = p.clone() }
+    last
+}
+
+priv fn fresh_hyp_name(ctx: [Hyp], base: str) -> str {
+    let b = if base.len() == 0 || base == "[anonymous]" || base == "_" { "h" } else { base.clone() }
+    if find_hyp(ctx, b) is .None { return b }
+    let k: u64 = 1
+    loop () {
+        let cand = "${b}_${k}"
+        if find_hyp(ctx, cand) is .None { return cand }
+        k += 1
+    }
+}
+
+priv fn expr_has_fvar_id(env: proof.Env, e0: proof.ExprId, ids: [u32]) -> bool {
+    let .Ok(m0) = (try env.meta(e0)) else { return false }
+    if !m0.has_fvar || ids.len() == 0 { return false }
+    let seen: Set<u32> = Set.new()
+    let stack: Vec<proof.ExprId> = [e0]
+    while stack.len() > 0 {
+        let e = stack.pop() catch { std.NotFound => break }
+        if seen.contains(e.raw) { continue }
+        let _ = seen.insert(e.raw)
+        let .Ok(m) = (try env.meta(e)) else { continue }
+        if !m.has_fvar { continue }
+        let .Ok(nd) = (try env.node(e)) else { continue }
+        match nd {
+            .FVar { id } => { for x in ids { if x == id { return true } } }
+            .App { fn_e, arg } => { stack.push(arg); stack.push(fn_e) }
+            .Lam { ty, body, .. } | .Pi { ty, body, .. } => { stack.push(body); stack.push(ty) }
+            .Let { ty, val, body, .. } => { stack.push(body); stack.push(val); stack.push(ty) }
+            .Proj { expr, .. } => stack.push(expr)
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Decompose `Eq.{u} alpha a b` (without unfolding unless caller already called `whnf`).
+pub fn match_eq(env: proof.Env, e: proof.ExprId) -> Option<(proof.LevelId, proof.ExprId, proof.ExprId, proof.ExprId)> {
+    let args: Vec<proof.ExprId> = []
+    let .Ok(hd) = (try env.get_app_args(e, mut args)) else { return .None }
+    if args.len() != 3 { return .None }
+    let .Ok(nd) = (try env.node(hd)) else { return .None }
+    let .Const { name, levels_len: 1, .. } = nd else { return .None }
+    if name != env.well_known().eq { return .None }
+    let .Ok(us) = (try env.const_levels(hd)) else { return .None }
+    .Some((us[0], args[0], args[1], args[2]))
+}
+
+priv fn match_const_app(env: proof.Env, e: proof.ExprId) -> Option<(proof.NameId, Vec<proof.LevelId>, Vec<proof.ExprId>)> {
+    let args: Vec<proof.ExprId> = []
+    let .Ok(hd) = (try env.get_app_args(e, mut args)) else { return .None }
+    let .Ok(.Const { name, .. }) = (try env.node(hd)) else { return .None }
+    let .Ok(us) = (try env.const_levels(hd)) else { return .None }
+    .Some((name, us, args))
+}
+
+priv fn parse_level_str(mut env: proof.Env, s: str) -> proof.LevelId fails { proof.KernelErr } {
+    if s == "0" { return proof.LEVEL_ZERO }
+    if s == "1" { return proof.LEVEL_ONE }
+    if s == "2" { return env.mk_succ(proof.LEVEL_ONE)? }
+    let n = env.intern_dotted(s)
+    env.mk_param(n)?
+}
+
+/// Elaborate a `TermExpr` in `ctx`.
+pub fn elab_term(
+    mut env: proof.Env,
+    mut tc: proof.Checker,
+    mut b: proof.Budget,
+    ctx: [Hyp],
+    te: TermExpr,
+) -> Result<proof.ExprId, str> {
+    match te {
+        .Raw { id } => .Ok(id)
+        .Prop => match (try env.mk_sort(proof.LEVEL_ZERO)) { .Ok(e) => .Ok(e), .Err(er) => .Err("$er") }
+        .Type0 => match (try env.mk_sort(proof.LEVEL_ONE)) { .Ok(e) => .Ok(e), .Err(er) => .Err("$er") }
+        .NatLit { val } => match (try env.mk_nat_lit(val)) { .Ok(e) => .Ok(e), .Err(er) => .Err("$er") }
+        .Var { name } => {
+            if find_hyp(ctx, name) is .Some(i) { return .Ok(ctx[i].expr) }
+            let nid = env.intern_dotted(name)
+            let .Some(ci_i) = env.find_idx(nid) else { return .Err("unknown identifier `$name`") }
+            let nlp = env.entry(ci_i).lparams.len()
+            let us: Vec<proof.LevelId> = Vec.filled(nlp, proof.LEVEL_ZERO)
+            match (try env.mk_const(nid, us.view_of())) { .Ok(e) => .Ok(e), .Err(er) => .Err("$er") }
+        }
+        .Const { name, levels } => {
+            let nid = env.intern_dotted(name)
+            if !env.contains(nid) { return .Err("unknown constant `$name`") }
+            let us: Vec<proof.LevelId> = []
+            for ls in levels {
+                match (try parse_level_str(mut env, ls)) { .Ok(l) => us.push(l), .Err(er) => return .Err("$er") }
+            }
+            match (try env.mk_const(nid, us.view_of())) { .Ok(e) => .Ok(e), .Err(er) => .Err("$er") }
+        }
+        .App { fn_e, args } => {
+            if fn_e.len() == 0 { return .Err("empty app") }
+            let f = match elab_term(mut env, mut tc, mut b, ctx, fn_e[0]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let cur = f
+            for a in args {
+                let ae = match elab_term(mut env, mut tc, mut b, ctx, a) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                cur = match (try env.mk_app(cur, ae)) { .Ok(v) => v, .Err(er) => return .Err("$er") }
+            }
+            .Ok(cur)
+        }
+        .Lam { name, ty, body } => elab_binder(mut env, mut tc, mut b, ctx, name, ty.view_of(), body.view_of(), true)
+        .Pi { name, ty, body } => elab_binder(mut env, mut tc, mut b, ctx, name, ty.view_of(), body.view_of(), false)
+        .Eq { lhs, rhs } => {
+            if lhs.len() == 0 || rhs.len() == 0 { return .Err("empty Eq") }
+            let l = match elab_term(mut env, mut tc, mut b, ctx, lhs[0]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let r = match elab_term(mut env, mut tc, mut b, ctx, rhs[0]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let res = try {
+                let alpha = env.infer_in(mut tc, mut b, l)?
+                let asort = env.infer_in(mut tc, mut b, alpha)?
+                let u = env.ensure_sort_in(mut tc, mut b, asort, "Eq type")?
+                mk_eq(mut env, u, alpha, l, r)?
+            }
+            match res { .Ok(v) => .Ok(v), .Err(er) => .Err("$er") }
+        }
+        .And { lhs, rhs } => elab_bin_const(mut env, mut tc, mut b, ctx, "And", lhs.view_of(), rhs.view_of())
+        .Or { lhs, rhs } => elab_bin_const(mut env, mut tc, mut b, ctx, "Or", lhs.view_of(), rhs.view_of())
+        .Not { inner } => {
+            if inner.len() == 0 { return .Err("empty Not") }
+            let x = match elab_term(mut env, mut tc, mut b, ctx, inner[0]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let res = try {
+                let nc = env.mk_const_dotted("Not", [])?
+                env.mk_app(nc, x)?
+            }
+            match res { .Ok(v) => .Ok(v), .Err(er) => .Err("$er") }
+        }
+    }
+}
+
+priv fn elab_bin_const(mut env: proof.Env, mut tc: proof.Checker, mut b: proof.Budget, ctx: [Hyp], cname: str, lhs: [TermExpr], rhs: [TermExpr]) -> Result<proof.ExprId, str> {
+    if lhs.len() == 0 || rhs.len() == 0 { return .Err("empty $cname") }
+    let l = match elab_term(mut env, mut tc, mut b, ctx, lhs[0]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let r = match elab_term(mut env, mut tc, mut b, ctx, rhs[0]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let res = try {
+        let c = env.mk_const_dotted(cname, [])?
+        env.mk_app_slice(c, [l, r])?
+    }
+    match res { .Ok(v) => .Ok(v), .Err(er) => .Err("$er") }
+}
+
+priv fn elab_binder(mut env: proof.Env, mut tc: proof.Checker, mut b: proof.Budget, ctx: [Hyp], name: str, ty: [TermExpr], body: [TermExpr], is_lam: bool) -> Result<proof.ExprId, str> {
+    if ty.len() == 0 || body.len() == 0 { return .Err("empty binder") }
+    let t = match elab_term(mut env, mut tc, mut b, ctx, ty[0]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let mark = tc.lctx.save()
+    let nid = env.intern_dotted(name)
+    let .Ok((fid, fe)) = (try env.push_local(mut tc, nid, t, .None, .Default)) else {
+        tc.lctx.restore(mark); return .Err("push_local failed")
+    }
+    let nctx: Vec<Hyp> = [h.clone() for h in ctx]
+    nctx.push(Hyp { name: name.clone(), fvar_id: fid, expr: fe, ty: t, is_prop: false })
+    let bd = match elab_term(mut env, mut tc, mut b, nctx.view_of(), body[0]) {
+        .Ok(v) => v
+        .Err(e) => { tc.lctx.restore(mark); return .Err(e) }
+    }
+    let res = if is_lam { try env.close_lam(tc, [fid], bd) } else { try env.close_pi(tc, [fid], bd) }
+    tc.lctx.restore(mark)
+    match res { .Ok(v) => .Ok(v), .Err(er) => .Err("$er") }
+}
+
+/// First-order syntactic matching of `pat` (containing loose `BVar(0..n)` representing
+/// `n` peeled `Pi` binders, `BVar(n-1-i)` = slot `i`) against a closed `term`.
+priv fn match_pat(env: proof.Env, pat: proof.ExprId, term: proof.ExprId, n: u64, mut slots: Vec<Option<proof.ExprId>>) -> bool {
+    let .Ok(pm) = (try env.meta(pat)) else { return false }
+    if pm.loose_bvar_range == 0 {
+        return env.alpha_eq(pat, term) ?? false
+    }
+    let .Ok(pn) = (try env.node(pat)) else { return false }
+    if pn is .BVar { idx } {
+        let i = idx.to_u64()
+        if i >= n { return false }
+        let si = n - 1 - i
+        match slots[si] {
+            .None => { slots[si] = .Some(term); return true }
+            .Some(prev) => return env.alpha_eq(prev, term) ?? false
+        }
+    }
+    let .Ok(tn) = (try env.node(term)) else { return false }
+    match (pn, tn) {
+        (.App { fn_e: pf, arg: pa }, .App { fn_e: tf, arg: ta }) =>
+            match_pat(env, pf, tf, n, mut slots) && match_pat(env, pa, ta, n, mut slots)
+        (.Proj { type_name: s1, idx: i1, expr: e1 }, .Proj { type_name: s2, idx: i2, expr: e2 }) =>
+            s1 == s2 && i1 == i2 && match_pat(env, e1, e2, n, mut slots)
+        _ => false
+    }
+}
+
+/// Search `hay` top-down for the first closed subterm matching `pat` (filling all `n` slots).
+priv fn find_pat_match(env: proof.Env, hay: proof.ExprId, pat: proof.ExprId, n: u64) -> Option<(proof.ExprId, Vec<proof.ExprId>)> {
+    let seen: Set<u32> = Set.new()
+    let stack: Vec<proof.ExprId> = [hay]
+    while stack.len() > 0 {
+        let e = stack.pop() catch { std.NotFound => break }
+        if seen.contains(e.raw) { continue }
+        let _ = seen.insert(e.raw)
+        let .Ok(m) = (try env.meta(e)) else { continue }
+        if m.loose_bvar_range == 0 {
+            let slots: Vec<Option<proof.ExprId>> = Vec.filled(n, .None)
+            if match_pat(env, pat, e, n, mut slots) {
+                let filled: Vec<proof.ExprId> = []
+                let all_ok = for s in slots {
+                    match s { .Some(v) => filled.push(v), .None => break false }
+                } else { true }
+                if all_ok { return .Some((e, filled)) }
+            }
+        }
+        let .Ok(nd) = (try env.node(e)) else { continue }
+        match nd {
+            .App { fn_e, arg } => { stack.push(arg); stack.push(fn_e) }
+            .Lam { ty, body, .. } | .Pi { ty, body, .. } => { stack.push(body); stack.push(ty) }
+            .Let { ty, val, body, .. } => { stack.push(body); stack.push(val); stack.push(ty) }
+            .Proj { expr, .. } => stack.push(expr)
+            _ => ()
+        }
+    }
+    .None
+}
+
+/// Find the first closed subterm of `hay` definitionally equal to `pat` (for `n == 0` `rw`).
+priv fn find_defeq_subterm(mut env: proof.Env, mut tc: proof.Checker, mut b: proof.Budget, hay: proof.ExprId, pat: proof.ExprId) -> Option<proof.ExprId> {
+    let .Ok(pat_ty) = (try env.infer_in(mut tc, mut b, pat)) else { return .None }
+    let seen: Set<u32> = Set.new()
+    let stack: Vec<proof.ExprId> = [hay]
+    while stack.len() > 0 {
+        let e = stack.pop() catch { std.NotFound => break }
+        if seen.contains(e.raw) { continue }
+        let _ = seen.insert(e.raw)
+        let .Ok(m) = (try env.meta(e)) else { continue }
+        if m.loose_bvar_range == 0 {
+            if (try env.infer_in(mut tc, mut b, e)) is .Ok(et) {
+                if (env.is_def_eq_in(mut tc, mut b, et, pat_ty) ?? false)
+                    && (env.is_def_eq_in(mut tc, mut b, e, pat) ?? false) {
+                    return .Some(e)
+                }
+            }
+        }
+        let .Ok(nd) = (try env.node(e)) else { continue }
+        match nd {
+            .App { fn_e, arg } => { stack.push(arg); stack.push(fn_e) }
+            .Lam { ty, body, .. } | .Pi { ty, body, .. } => { stack.push(body); stack.push(ty) }
+            .Let { ty, val, body, .. } => { stack.push(body); stack.push(val); stack.push(ty) }
+            .Proj { expr, .. } => stack.push(expr)
+            _ => ()
+        }
+    }
+    .None
+}
+
+/// Lightly reduce `e` for `rw` (whnf `e`, and if it is `Eq`, whnf `lhs` and `rhs` too).
+priv fn whnf_for_rw(mut env: proof.Env, mut tc: proof.Checker, mut b: proof.Budget, e: proof.ExprId) -> proof.ExprId fails { proof.KernelErr } {
+    let w = env.whnf_in(mut tc, mut b, e)?
+    if match_eq(env, w) is .Some((u, alpha, l, r)) {
+        let wl = env.whnf_in(mut tc, mut b, l)?
+        let wr = env.whnf_in(mut tc, mut b, r)?
+        return mk_eq(mut env, u, alpha, wl, wr)?
+    }
+    w
+}
+
+priv fn push_hyp(mut env: proof.Env, mut tc: proof.Checker, mut b: proof.Budget, mut ctx: Vec<Hyp>, name: str, ty: proof.ExprId, bi: proof.BinderInfo) -> (u32, proof.ExprId) fails { proof.KernelErr } {
+    let nid = env.intern_dotted(name)
+    let (fid, fe) = env.push_local(mut tc, nid, ty, .None, bi)?
+    let ip = env.is_prop_in(mut tc, mut b, ty) ?? false
+    ctx.push(Hyp { name: name.clone(), fvar_id: fid, expr: fe, ty, is_prop: ip })
+    (fid, fe)
+}
+
+priv fn nat_lit_as_ctor(mut env: proof.Env, e: proof.ExprId) -> proof.ExprId fails { proof.KernelErr } {
+    if env.node(e)? is .NatLit { idx } {
+        let v = env.nat_val(idx)?
+        if v.is_zero() { return env.mk_const_dotted("Nat.zero", [])? }
+        let sc = env.mk_const_dotted("Nat.succ", [])?
+        let pr = env.mk_nat_lit(v.sub(std.bigint.BigInt.one()))?
+        return env.mk_app(sc, pr)?
+    }
+    e
+}
+
+/// Build a zero-axiom proof of `False` from `h : Eq.{u} alpha a b` when `a` and `b`
+/// reduce to distinct constructors of a non-indexed, large-eliminating inductive.
+priv fn try_ctor_disjoint(
+    mut env: proof.Env,
+    mut tc: proof.Checker,
+    mut b: proof.Budget,
+    h_expr: proof.ExprId,
+    h_ty: proof.ExprId,
+) -> Option<proof.ExprId> {
+    let .Ok(wt) = (try env.whnf_in(mut tc, mut b, h_ty)) else { return .None }
+    let .Some((u, alpha, a0, b0)) = match_eq(env, wt) else { return .None }
+    let res: Result<Option<proof.ExprId>, proof.KernelErr> = try {
+        let wa0 = env.whnf_in(mut tc, mut b, a0)?
+        let wb0 = env.whnf_in(mut tc, mut b, b0)?
+        let wa = nat_lit_as_ctor(mut env, wa0)?
+        let wb = nat_lit_as_ctor(mut env, wb0)?
+        let .Some((ca, _, _)) = match_const_app(env, wa) else { return .None }
+        let .Some((cb, _, _)) = match_const_app(env, wb) else { return .None }
+        if ca == cb { return .None }
+        let .Some(cai) = env.find_idx(ca) else { return .None }
+        let .Some(cbi) = env.find_idx(cb) else { return .None }
+        let .Ctor { induct: ia, cidx: idx_a, .. } = env.entry(cai).kind else { return .None }
+        let .Ctor { induct: ib, .. } = env.entry(cbi).kind else { return .None }
+        if ia != ib { return .None }
+        let walpha = env.whnf_in(mut tc, mut b, alpha)?
+        let .Some((inm, i_us, i_params)) = match_const_app(env, walpha) else { return .None }
+        if inm != ia { return .None }
+        let .Some(ii) = env.find_idx(ia) else { return .None }
+        let .Inductive { num_params, num_indices: 0, num_nested: 0, all, ctors, .. } = env.entry(ii).kind else { return .None }
+        if all.len() != 1 || i_params.len() != num_params.to_u64() { return .None }
+        let nctors = ctors.len()
+        let rec_n = env.name_str(ia, "rec")?
+        let .Some(ri) = env.find_idx(rec_n) else { return .None }
+        let rci = env.entry(ri).to_owned()
+        if rci.lparams.len() != i_us.len() + 1 { return .None } // requires large elim into Sort 1 (Prop)
+        let rec_us: Vec<proof.LevelId> = [proof.LEVEL_ONE]
+        for lv in i_us { rec_us.push(lv) }
+        let prop = env.mk_sort(proof.LEVEL_ZERO)?
+        let true_e = env.mk_const_dotted("True", [])?
+        let false_e = env.mk_const_dotted("False", [])?
+        let t_intro = env.mk_const_dotted("True.intro", [])?
+        let d_mot = env.mk_lam(proof.NAME_ANON, walpha, prop, .Default)?
+        let rty = env.instantiate_lparams(rci.ty, rci.lparams.view_of(), rec_us.view_of())?
+        for p in i_params {
+            let (_, _, bd, _) = env.ensure_pi_in(mut tc, mut b, rty, "disc param")?
+            rty = env.instantiate_one(bd, p)?
+        }
+        let (_, _, rty_m, _) = env.ensure_pi_in(mut tc, mut b, rty, "disc mot")?
+        rty = env.instantiate_one(rty_m, d_mot)?
+        let disc = env.mk_const(rec_n, rec_us.view_of())?
+        disc = env.mk_app_slice(disc, i_params.view_of())?
+        disc = env.mk_app(disc, d_mot)?
+        for k in 0..nctors {
+            let (_, m_dom, r_next, _) = env.ensure_pi_in(mut tc, mut b, rty, "disc minor")?
+            // Wrap `True` (for `k == idx_a`) or `False` (else) in lambdas matching `m_dom`'s Pi binders.
+            let leaf = if k == idx_a.to_u64() { true_e } else { false_e }
+            let mark = tc.lctx.save()
+            let fids: Vec<u32> = []
+            let mt = m_dom
+            while env.node(mt)? is .Pi { name, ty, body, bi } {
+                let (fid, fe) = env.push_local(mut tc, name, ty, .None, bi)?
+                fids.push(fid)
+                mt = env.instantiate_one(body, fe)?
+            }
+            let minor = env.close_lam(tc, fids.view_of(), leaf)?
+            tc.lctx.restore(mark)
+            disc = env.mk_app(disc, minor)?
+            rty = env.instantiate_one(r_next, minor)?
+        }
+        let bot = mk_eq_subst(mut env, proof.LEVEL_ZERO, u, walpha, disc, wa, wb, h_expr, t_intro)?
+        .Some(bot)
+    }
+    match res { .Ok(v) => v, .Err(_) => .None }
+}
+
+/// Build zero-axiom field-equality proofs `(Eq T_k a_k b_k, pf_k)` from
+/// `h : Eq.{u} alpha (C a_0 ..) (C b_0 ..)` (same constructor, non-dependent fields).
+priv fn try_ctor_inject(
+    mut env: proof.Env,
+    mut tc: proof.Checker,
+    mut b: proof.Budget,
+    h_expr: proof.ExprId,
+    h_ty: proof.ExprId,
+) -> Option<Vec<(proof.ExprId, proof.ExprId)>> {
+    let .Ok(wt) = (try env.whnf_in(mut tc, mut b, h_ty)) else { return .None }
+    let .Some((u, alpha, a0, b0)) = match_eq(env, wt) else { return .None }
+    let res: Result<Option<Vec<(proof.ExprId, proof.ExprId)>>, proof.KernelErr> = try {
+        let wa = nat_lit_as_ctor(mut env, env.whnf_in(mut tc, mut b, a0)?)?
+        let wb = nat_lit_as_ctor(mut env, env.whnf_in(mut tc, mut b, b0)?)?
+        let .Some((ca, _, a_args)) = match_const_app(env, wa) else { return .None }
+        let .Some((cb, _, b_args)) = match_const_app(env, wb) else { return .None }
+        if ca != cb { return .None }
+        let .Some(cai) = env.find_idx(ca) else { return .None }
+        let .Ctor { induct: ia, cidx, num_params, num_fields } = env.entry(cai).kind else { return .None }
+        let np = num_params.to_u64()
+        let nf = num_fields.to_u64()
+        if a_args.len() != np + nf || b_args.len() != np + nf { return .None }
+        let walpha = env.whnf_in(mut tc, mut b, alpha)?
+        let .Some((inm, i_us, i_params)) = match_const_app(env, walpha) else { return .None }
+        if inm != ia || i_params.len() != np { return .None }
+        let .Some(ii) = env.find_idx(ia) else { return .None }
+        let .Inductive { num_indices: 0, num_nested: 0, all, ctors, .. } = env.entry(ii).kind else { return .None }
+        if all.len() != 1 { return .None }
+        let nctors = ctors.len()
+        let rec_n = env.name_str(ia, "rec")?
+        let .Some(ri) = env.find_idx(rec_n) else { return .None }
+        let rci = env.entry(ri).to_owned()
+        let has_large = rci.lparams.len() == i_us.len() + 1
+        let out: Vec<(proof.ExprId, proof.ExprId)> = []
+        for fi in 0..nf {
+            let ak = a_args[np + fi]
+            let bk = b_args[np + fi]
+            let tk = env.infer_in(mut tc, mut b, ak)?
+            let tks = env.infer_in(mut tc, mut b, tk)?
+            let lk = env.ensure_sort_in(mut tc, mut b, tks, "inj field")?
+            if !has_large && !env.level_norm_zero(lk)? { continue }
+            let rec_us: Vec<proof.LevelId> = []
+            if has_large { rec_us.push(lk) }
+            for lv in i_us { rec_us.push(lv) }
+            let p_mot = env.mk_lam(proof.NAME_ANON, walpha, tk, .Default)?
+            let rty = env.instantiate_lparams(rci.ty, rci.lparams.view_of(), rec_us.view_of())?
+            for p in i_params {
+                let (_, _, bd, _) = env.ensure_pi_in(mut tc, mut b, rty, "inj p")?
+                rty = env.instantiate_one(bd, p)?
+            }
+            let (_, _, rm, _) = env.ensure_pi_in(mut tc, mut b, rty, "inj m")?
+            rty = env.instantiate_one(rm, p_mot)?
+            let proj = env.mk_const(rec_n, rec_us.view_of())?
+            proj = env.mk_app_slice(proj, i_params.view_of())?
+            proj = env.mk_app(proj, p_mot)?
+            let ok_field = true
+            for k in 0..nctors {
+                let (_, m_dom, r_next, _) = env.ensure_pi_in(mut tc, mut b, rty, "inj minor")?
+                let mark = tc.lctx.save()
+                let fids: Vec<u32> = []; let fexprs: Vec<proof.ExprId> = []
+                let mt = m_dom
+                while env.node(mt)? is .Pi { name, ty, body, bi } {
+                    let (fid, fe) = env.push_local(mut tc, name, ty, .None, bi)?
+                    fids.push(fid); fexprs.push(fe)
+                    mt = env.instantiate_one(body, fe)?
+                }
+                let ret_v = if k == cidx.to_u64() {
+                    let ft = env.infer_in(mut tc, mut b, fexprs[fi])?
+                    if !env.is_def_eq_in(mut tc, mut b, ft, tk)? { ok_field = false }
+                    fexprs[fi]
+                } else { ak }
+                let minor = env.close_lam(tc, fids.view_of(), ret_v)?
+                tc.lctx.restore(mark)
+                if !ok_field { break }
+                proj = env.mk_app(proj, minor)?
+                rty = env.instantiate_one(r_next, minor)?
+            }
+            if !ok_field { continue }
+            let b0v = env.mk_bvar(0)?
+            let px = env.mk_app(proj, b0v)?
+            let eq_mot_body = mk_eq(mut env, lk, tk, ak, px)?
+            let eq_mot = env.mk_lam(proof.NAME_ANON, walpha, eq_mot_body, .Default)?
+            let base = mk_eq_refl(mut env, lk, tk, ak)?
+            let pf = mk_eq_subst(mut env, proof.LEVEL_ZERO, u, walpha, eq_mot, wa, wb, h_expr, base)?
+            let eq_ty = mk_eq(mut env, lk, tk, ak, bk)?
+            out.push((eq_ty, pf))
+        }
+        .Some(out)
+    }
+    match res { .Ok(v) => v, .Err(_) => .None }
+}
+
+priv fn target_sort_level(mut env: proof.Env, mut tc: proof.Checker, mut b: proof.Budget, tgt: proof.ExprId) -> proof.LevelId fails { proof.KernelErr } {
+    let s = env.infer_in(mut tc, mut b, tgt)?
+    env.ensure_sort_in(mut tc, mut b, s, "goal sort")?
+}
+
+/// Mutable side-channel recording only explicitly opened `unfold` names (never goal state!).
+pub struct TacState {
+    pub unfolds: Set<u32>,
+    pub strict_unfold: bool,
+}
+
+pub fn TacState.new(strict_unfold: bool) -> TacState {
+    TacState { unfolds: Set.new(), strict_unfold }
+}
+
+/// Run `tac` on `g` (bidirectional, deterministic, no mutable goal state).
+pub fn run_tactic(
+    mut env: proof.Env,
+    mut tc: proof.Checker,
+    mut b: proof.Budget,
+    mut st: TacState,
+    g: Goal,
+    tac: Tactic,
+) -> TacResult {
+    match tac {
+        .Hole { label } => {
+            let why = if label.len() == 0 { "hole `?`" } else { "hole `?$label`" }
+            mk_open(env, g, why, [])
+        }
+        .Exact { term } => {
+            let e = match elab_term(mut env, mut tc, mut b, g.ctx.view_of(), term) {
+                .Ok(v) => v, .Err(msg) => return mk_open(env, g, "exact: $msg", [])
+            }
+            let ok = try {
+                let et = env.check_in(mut tc, mut b, e)?
+                env.is_def_eq_in(mut tc, mut b, et, g.target)?
+            }
+            match ok {
+                .Ok(true) => .Solved { term: e }
+                .Ok(false) => mk_open(env, g, "exact: type mismatch", [])
+                .Err(er) => mk_open(env, g, "exact: $er", [])
+            }
+        }
+        .Assumption => {
+            let i = g.ctx.len()
+            while i > 0 {
+                i -= 1
+                let h = g.ctx[i]
+                if (env.is_def_eq_in(mut tc, mut b, h.ty, g.target) ?? false) {
+                    return .Solved { term: h.expr }
+                }
+            }
+            mk_open(env, g, "assumption: no matching hypothesis", [])
+        }
+        .Rfl | .Decide => {
+            let res: Result<Option<proof.ExprId>, proof.KernelErr> = try {
+                let wt = env.whnf_in(mut tc, mut b, g.target)?
+                if match_eq(env, wt) is .Some((u, alpha, l, r)) {
+                    if env.is_def_eq_in(mut tc, mut b, l, r)? {
+                        .Some(mk_eq_refl(mut env, u, alpha, l)?)
+                    } else { .None }
+                } else { .None }
+            }
+            match res {
+                .Ok(.Some(pf)) => .Solved { term: pf }
+                .Ok(.None) => mk_open(env, g, "rfl: sides are not definitionally equal", [])
+                .Err(er) => mk_open(env, g, "rfl: $er", [])
+            }
+        }
+        .Trivial => {
+            if run_tactic(mut env, mut tc, mut b, mut st, g, .Rfl) is .Solved { term } { return .Solved { term } }
+            if run_tactic(mut env, mut tc, mut b, mut st, g, .Assumption) is .Solved { term } { return .Solved { term } }
+            if (try env.whnf_in(mut tc, mut b, g.target)) is .Ok(wt) {
+                if match_const_app(env, wt) is .Some((nm, us, _)) {
+                    let s = env.format_name(nm)
+                    if s == "True" {
+                        if (try env.mk_const_dotted("True.intro", [])) is .Ok(ti) { return .Solved { term: ti } }
+                    } else if s == "PUnit" && us.len() == 1 {
+                        if (try env.mk_const_dotted("PUnit.unit", [us[0]])) is .Ok(pu) { return .Solved { term: pu } }
+                    }
+                }
+            }
+            if run_tactic(mut env, mut tc, mut b, mut st, g, .Contradiction) is .Solved { term } { return .Solved { term } }
+            mk_open(env, g, "trivial failed", [])
+        }
+        .Contradiction => {
+            let .Ok(tl) = (try target_sort_level(mut env, mut tc, mut b, g.target)) else {
+                return mk_open(env, g, "contradiction: bad target sort", [])
+            }
+            let false_n = env.intern_dotted("False")
+            // 1. Direct `h : False` or `h : C_i = C_j` (distinct ctors).
+            for h in g.ctx {
+                if (try env.whnf_in(mut tc, mut b, h.ty)) is .Ok(wt) {
+                    if match_const_app(env, wt) is .Some((nm, _, _)) && nm == false_n {
+                        if (try mk_false_elim(mut env, tl, g.target, h.expr)) is .Ok(pf) { return .Solved { term: pf } }
+                    }
+                }
+                if try_ctor_disjoint(mut env, mut tc, mut b, h.expr, h.ty) is .Some(bot) {
+                    if (try mk_false_elim(mut env, tl, g.target, bot)) is .Ok(pf) { return .Solved { term: pf } }
+                }
+            }
+            // 2. `hn : P -> False` (or `Not P`) and `hp : P`.
+            for hn in g.ctx {
+                let .Ok(wn) = (try env.whnf_in(mut tc, mut b, hn.ty)) else { continue }
+                let .Ok(.Pi { ty: dom, body, .. }) = (try env.node(wn)) else { continue }
+                if match_const_app(env, body) is .Some((bn, _, _)) && bn == false_n {
+                    for hp in g.ctx {
+                        if (env.is_def_eq_in(mut tc, mut b, hp.ty, dom) ?? false) {
+                            let res = try {
+                                let bot = env.mk_app(hn.expr, hp.expr)?
+                                mk_false_elim(mut env, tl, g.target, bot)?
+                            }
+                            if res is .Ok(pf) { return .Solved { term: pf } }
+                        }
+                    }
+                }
+            }
+            mk_open(env, g, "contradiction: no contradiction found", [])
+        }
+        .Exfalso { body } => {
+            let .Ok(tl) = (try target_sort_level(mut env, mut tc, mut b, g.target)) else {
+                return mk_open(env, g, "exfalso: bad target", [])
+            }
+            let .Ok(fe) = (try env.mk_const_dotted("False", [])) else { return mk_open(env, g, "missing False", []) }
+            let sub = Goal { name: g.name.clone(), ctx: g.ctx.clone(), target: fe, origin_fn: g.origin_fn, origin: g.origin }
+            match run_tactic(mut env, mut tc, mut b, mut st, sub, first_tac(body.view_of())) {
+                .Solved { term: bot } => match (try mk_false_elim(mut env, tl, g.target, bot)) {
+                    .Ok(pf) => .Solved { term: pf }, .Err(er) => mk_open(env, g, "exfalso: $er", [])
+                }
+                open => open
+            }
+        }
+        .Intro { names, body } => run_intro(mut env, mut tc, mut b, mut st, g, names.view_of(), false, first_tac(body.view_of()))
+        .Intros { body } => run_intro(mut env, mut tc, mut b, mut st, g, [], true, first_tac(body.view_of()))
+        .Constructor { args } => run_ctor(mut env, mut tc, mut b, mut st, g, 0, true, args.view_of())
+        .Left { body } => run_ctor(mut env, mut tc, mut b, mut st, g, 0, false, body.view_of())
+        .Right { body } => run_ctor(mut env, mut tc, mut b, mut st, g, 1, false, body.view_of())
+        .ExistsI { witness, body } => {
+            let w = match elab_term(mut env, mut tc, mut b, g.ctx.view_of(), witness) {
+                .Ok(v) => v, .Err(e) => return mk_open(env, g, "exists: $e", [])
+            }
+            let .Ok(wt) = (try env.whnf_in(mut tc, mut b, g.target)) else { return mk_open(env, g, "exists: whnf", []) }
+            let .Some((nm, us, args)) = match_const_app(env, wt) else { return mk_open(env, g, "exists: not Exists", []) }
+            if env.format_name(nm) != "Exists" || us.len() != 1 || args.len() != 2 {
+                return mk_open(env, g, "exists: target is not `Exists`", [])
+            }
+            let .Ok(pw) = (try env.mk_app(args[1], w)) else { return mk_open(env, g, "exists: app", []) }
+            let sub = Goal { name: g.name.clone(), ctx: g.ctx.clone(), target: pw, origin_fn: g.origin_fn, origin: g.origin }
+            match run_tactic(mut env, mut tc, mut b, mut st, sub, first_tac(body.view_of())) {
+                .Solved { term: hp } => {
+                    let res = try {
+                        let ei = env.mk_const_dotted("Exists.intro", [us[0]])?
+                        env.mk_app_slice(ei, [args[0], args[1], w, hp])?
+                    }
+                    match res { .Ok(pf) => .Solved { term: pf }, .Err(er) => mk_open(env, g, "exists: $er", []) }
+                }
+                open => open
+            }
+        }
+        .Apply { term, args } => run_apply(mut env, mut tc, mut b, mut st, g, term, args.view_of())
+        .Cases { hyp, arms } => run_elim(mut env, mut tc, mut b, mut st, g, hyp, arms.view_of(), false)
+        .Induction { target, arms } => run_elim(mut env, mut tc, mut b, mut st, g, target, arms.view_of(), true)
+        .CasesBool { eq_name, expr, on_false, on_true } => {
+            let arms = [
+                CaseArm { ctor: "false", binders: [], body: on_false.clone() },
+                CaseArm { ctor: "true", binders: [], body: on_true.clone() },
+            ]
+            run_cases_expr(mut env, mut tc, mut b, mut st, g, eq_name, expr, arms)
+        }
+        .CasesExpr { eq_name, expr, arms } => run_cases_expr(mut env, mut tc, mut b, mut st, g, eq_name, expr, arms.view_of())
+        .Injection { hyp, names, body } => {
+            let .Some(hi) = find_hyp(g.ctx.view_of(), hyp) else {
+                return mk_open(env, g, "injection: unknown hyp `$hyp`", [])
+            }
+            let h = g.ctx[hi].clone()
+            let .Some(eqs) = try_ctor_inject(mut env, mut tc, mut b, h.expr, h.ty) else {
+                return mk_open(env, g, "injection: `$hyp` is not a same-constructor equality", [])
+            }
+            let mark = tc.lctx.save()
+            let nctx = g.ctx.clone()
+            let fids: Vec<u32> = []; let pfs: Vec<proof.ExprId> = []
+            for k in 0..eqs.len() {
+                let (ety, epf) = eqs[k]
+                let nm = if k < names.len() { names[k].clone() } else { fresh_hyp_name(nctx.view_of(), "${hyp}_${k}") }
+                let .Ok((fid, _)) = (try push_hyp(mut env, mut tc, mut b, mut nctx, nm, ety, .Default)) else {
+                    tc.lctx.restore(mark); return mk_open(env, g, "injection: push_hyp", [])
+                }
+                fids.push(fid); pfs.push(epf)
+            }
+            let sub = Goal { name: g.name.clone(), ctx: move nctx, target: g.target, origin_fn: g.origin_fn, origin: g.origin }
+            let r = run_tactic(mut env, mut tc, mut b, mut st, sub, first_tac(body.view_of()))
+            let out = match r {
+                .Solved { term: bp } => {
+                    let res = try {
+                        let lam = env.close_lam(tc, fids.view_of(), bp)?
+                        env.mk_app_slice(lam, pfs.view_of())?
+                    }
+                    match res { .Ok(pf) => TacResult.Solved { term: pf }, .Err(er) => mk_open(env, g, "injection: $er", []) }
+                }
+                open => open
+            }
+            tc.lctx.restore(mark)
+            out
+        }
+        .Have { name, ty, proof: pf_t, body } => {
+            let t = match elab_term(mut env, mut tc, mut b, g.ctx.view_of(), ty) {
+                .Ok(v) => v, .Err(e) => return mk_open(env, g, "have: $e", [])
+            }
+            let g1 = Goal { name: "${g.name}.$name", ctx: g.ctx.clone(), target: t, origin_fn: g.origin_fn, origin: g.origin }
+            let r1 = run_tactic(mut env, mut tc, mut b, mut st, g1, first_tac(pf_t.view_of()))
+            let mark = tc.lctx.save()
+            let nctx = g.ctx.clone()
+            let .Ok((fid, _)) = (try push_hyp(mut env, mut tc, mut b, mut nctx, name, t, .Default)) else {
+                tc.lctx.restore(mark); return mk_open(env, g, "have: push_hyp", [])
+            }
+            let g2 = Goal { name: g.name.clone(), ctx: move nctx, target: g.target, origin_fn: g.origin_fn, origin: g.origin }
+            let r2 = run_tactic(mut env, mut tc, mut b, mut st, g2, first_tac(body.view_of()))
+            let out = match (r1, r2) {
+                (.Solved { term: p1 }, .Solved { term: p2 }) => {
+                    let res = try {
+                        let lam = env.close_lam(tc, [fid], p2)?
+                        env.mk_app(lam, p1)?
+                    }
+                    match res { .Ok(pf) => TacResult.Solved { term: pf }, .Err(er) => mk_open(env, g, "have: $er", []) }
+                }
+                (a, c) => merge_open(a, c)
+            }
+            tc.lctx.restore(mark)
+            out
+        }
+        .Rw { rules, body } => run_rw_seq(mut env, mut tc, mut b, mut st, g, rules.view_of(), 0, first_tac(body.view_of()))
+        .Calc { steps } => run_calc(mut env, mut tc, mut b, mut st, g, steps.view_of())
+        .Simp { lemmas, max_rounds } => run_simp(mut env, mut tc, mut b, mut st, g, lemmas.view_of(), max_rounds)
+        .Unfold { defs, body } => {
+            for d in defs {
+                let nid = env.intern_dotted(d)
+                let _ = st.unfolds.insert(nid.raw)
+            }
+            let prev: proof.UnfoldPolicy = match tc.policy { .All => .All, .Explicit { allowed } => .Explicit { allowed: allowed.clone() } }
+            if st.strict_unfold {
+                tc.policy = .Explicit { allowed: st.unfolds.clone() }
+            }
+            let r = run_tactic(mut env, mut tc, mut b, mut st, g, first_tac(body.view_of()))
+            tc.policy = prev
+            r
+        }
+        .Ring => run_ring_tactic(mut env, mut tc, mut b, g)
+        .Omega => run_omega_tactic(mut env, mut tc, mut b, g)
+        .Auto { lemmas, depth } => run_auto(mut env, mut tc, mut b, mut st, g, lemmas.view_of(), depth)
+        .First { alts } => {
+            let last: Option<TacResult> = .None
+            for al in alts {
+                let r = run_tactic(mut env, mut tc, mut b, mut st, g, al)
+                if r is .Solved { .. } { return r }
+                last = .Some(r)
+            }
+            last ?? mk_open(env, g, "first: no alternatives", [])
+        }
+    }
+}
+
+priv fn merge_open(a: TacResult, c: TacResult) -> TacResult {
+    let gs: Vec<OpenGoal> = []
+    if a is .Open { goals } { for og in goals { gs.push(og.clone()) } }
+    if c is .Open { goals } { for og in goals { gs.push(og.clone()) } }
+    .Open { goals: move gs }
+}
+
+priv fn run_intro(mut env: proof.Env, mut tc: proof.Checker, mut b: proof.Budget, mut st: TacState, g: Goal, names: [str], all: bool, body: Tactic) -> TacResult {
+    let mark = tc.lctx.save()
+    let nctx = g.ctx.clone()
+    let fids: Vec<u32> = []
+    let tgt = g.target
+    let i: u64 = 0
+    loop () {
+        if !all && i >= names.len() { break }
+        let .Ok(wt) = (try env.whnf_in(mut tc, mut b, tgt)) else {
+            if all { break }
+            tc.lctx.restore(mark); return mk_open(env, g, "intro: whnf failed", [])
+        }
+        let .Ok(.Pi { name: bn, ty: dom, body: bd, bi }) = (try env.node(wt)) else {
+            if all { break }
+            tc.lctx.restore(mark); return mk_open(env, g, "intro: target is not a `forall`/`->` (for `${names[i]}`)", [])
+        }
+        let nm = if !all { names[i].clone() } else { fresh_hyp_name(nctx.view_of(), env.format_name(bn)) }
+        let .Ok((fid, fe)) = (try push_hyp(mut env, mut tc, mut b, mut nctx, nm, dom, bi)) else {
+            tc.lctx.restore(mark); return mk_open(env, g, "intro: push_hyp failed", [])
+        }
+        let .Ok(nt) = (try env.instantiate_one(bd, fe)) else {
+            tc.lctx.restore(mark); return mk_open(env, g, "intro: instantiate failed", [])
+        }
+        fids.push(fid); tgt = nt; i += 1
+    }
+    let sub = Goal { name: g.name.clone(), ctx: move nctx, target: tgt, origin_fn: g.origin_fn, origin: g.origin }
+    let r = run_tactic(mut env, mut tc, mut b, mut st, sub, body)
+    let out = match r {
+        .Solved { term } => match (try env.close_lam(tc, fids.view_of(), term)) {
+            .Ok(lam) => TacResult.Solved { term: lam }
+            .Err(er) => mk_open(env, g, "intro close: $er", [])
+        }
+        open => open
+    }
+    tc.lctx.restore(mark)
+    out
+}
+
+priv fn run_ctor(mut env: proof.Env, mut tc: proof.Checker, mut b: proof.Budget, mut st: TacState, g: Goal, cidx: u64, require_single: bool, arg_tacs: [Tactic]) -> TacResult {
+    let .Ok(wt) = (try env.whnf_in(mut tc, mut b, g.target)) else { return mk_open(env, g, "constructor: whnf", []) }
+    let .Some((inm, us, params)) = match_const_app(env, wt) else { return mk_open(env, g, "constructor: target not inductive", []) }
+    let .Some(ii) = env.find_idx(inm) else { return mk_open(env, g, "constructor: unknown type", []) }
+    let .Inductive { num_params, num_indices: 0, ctors, .. } = env.entry(ii).kind else {
+        return mk_open(env, g, "constructor: target not a non-indexed inductive", [])
+    }
+    if require_single && ctors.len() != 1 { return mk_open(env, g, "constructor: expected 1 constructor, got ${ctors.len()}", []) }
+    if cidx >= ctors.len() || params.len() != num_params.to_u64() { return mk_open(env, g, "constructor: index out of range", []) }
+    let cn = ctors[cidx]
+    let .Some(ci_i) = env.find_idx(cn) else { return mk_open(env, g, "constructor: missing ctor", []) }
+    let cci = env.entry(ci_i).to_owned()
+    let .Ctor { num_fields, .. } = cci.kind else { return mk_open(env, g, "not ctor", []) }
+    let init = try {
+        let c = env.mk_const(cn, us.view_of())?
+        let app = env.mk_app_slice(c, params.view_of())?
+        let cty = env.instantiate_lparams(cci.ty, cci.lparams.view_of(), us.view_of())?
+        for p in params {
+            let (_, _, bd, _) = env.ensure_pi_in(mut tc, mut b, cty, "ctor p")?
+            cty = env.instantiate_one(bd, p)?
+        }
+        (app, cty)
+    }
+    let .Ok((app0, cty0)) = init else { return mk_open(env, g, "constructor: init failed", []) }
+    let app = app0; let cty = cty0
+    let opens: Vec<OpenGoal> = []
+    for k in 0..num_fields.to_u64() {
+        let .Ok((fnm, dom, bd, _)) = (try env.ensure_pi_in(mut tc, mut b, cty, "ctor field")) else {
+            return mk_open(env, g, "constructor: field pi", [])
+        }
+        let sub_tac = if k < arg_tacs.len() { arg_tacs[k].clone() } else { Tactic.Hole { label: env.format_name(fnm) } }
+        let sg = Goal { name: "${g.name}.${k}", ctx: g.ctx.clone(), target: dom, origin_fn: g.origin_fn, origin: g.origin }
+        match run_tactic(mut env, mut tc, mut b, mut st, sg, sub_tac) {
+            .Solved { term: fv } => {
+                let .Ok(na) = (try env.mk_app(app, fv)) else { return mk_open(env, g, "ctor app", []) }
+                let .Ok(nt) = (try env.instantiate_one(bd, fv)) else { return mk_open(env, g, "ctor inst", []) }
+                app = na; cty = nt
+            }
+            .Open { goals } => {
+                for og in goals { opens.push(og.clone()) }
+                if (env.has_loose_bvar(bd, 0) ?? true) { break }
+                cty = bd
+            }
+        }
+    }
+    if opens.len() > 0 { .Open { goals: move opens } } else { .Solved { term: app } }
+}
+
+priv fn run_apply(mut env: proof.Env, mut tc: proof.Checker, mut b: proof.Budget, mut st: TacState, g: Goal, term: TermExpr, arg_tacs: [Tactic]) -> TacResult {
+    let f = match elab_term(mut env, mut tc, mut b, g.ctx.view_of(), term) {
+        .Ok(v) => v, .Err(e) => return mk_open(env, g, "apply: $e", [])
+    }
+    let .Ok(ft0) = (try env.infer_in(mut tc, mut b, f)) else { return mk_open(env, g, "apply: infer failed", []) }
+    // Peel leading Pi binders and match conclusion against `g.target`.
+    let doms: Vec<proof.ExprId> = []
+    let cur = ft0
+    loop () {
+        if (env.is_def_eq_in(mut tc, mut b, cur, g.target) ?? false) && doms.len() == 0 {
+            return .Solved { term: f }
+        }
+        let .Ok(nd) = (try env.node(cur)) else { break }
+        if nd is .Pi { ty, body, .. } { doms.push(ty); cur = body } else { break }
+    }
+    let n = doms.len()
+    let slots: Vec<Option<proof.ExprId>> = Vec.filled(n, .None)
+    let matched = match_pat(env, cur, g.target, n, mut slots)
+    if !matched {
+        let .Ok(wt) = (try env.whnf_in(mut tc, mut b, g.target)) else { return mk_open(env, g, "apply: mismatch", []) }
+        slots = Vec.filled(n, .None)
+        if !match_pat(env, cur, wt, n, mut slots) {
+            return mk_open(env, g, "apply: conclusion does not match goal", [])
+        }
+    }
+    let vals: Vec<proof.ExprId> = []
+    let opens: Vec<OpenGoal> = []
+    let tac_i: u64 = 0
+    for k in 0..n {
+        if slots[k] is .Some(v) {
+            vals.push(v)
+        } else {
+            let .Ok(dk) = (try env.instantiate_rev(doms[k], vals.view_of())) else {
+                return mk_open(env, g, "apply: dependent arg #$k unresolved", [])
+            }
+            let sub_t = if tac_i < arg_tacs.len() { let t = arg_tacs[tac_i].clone(); tac_i += 1; t } else { Tactic.Hole { label: "arg$k" } }
+            let sg = Goal { name: "${g.name}.arg$k", ctx: g.ctx.clone(), target: dk, origin_fn: g.origin_fn, origin: g.origin }
+            match run_tactic(mut env, mut tc, mut b, mut st, sg, sub_t) {
+                .Solved { term: v } => vals.push(v)
+                .Open { goals } => { for og in goals { opens.push(og.clone()) }; break }
+            }
+        }
+    }
+    if opens.len() > 0 { return .Open { goals: move opens } }
+    match (try env.mk_app_slice(f, vals.view_of())) {
+        .Ok(pf) => .Solved { term: pf }
+        .Err(er) => mk_open(env, g, "apply: $er", [])
+    }
+}
+
+/// Dependent `cases` / `induction` on hypothesis `hname` (reverts & re-introduces
+/// any later hypotheses whose type mentions `hname`).
+priv fn run_elim(mut env: proof.Env, mut tc: proof.Checker, mut b: proof.Budget, mut st: TacState, g: Goal, hname: str, arms: [CaseArm], is_ind: bool) -> TacResult {
+    let .Some(hi) = find_hyp(g.ctx.view_of(), hname) else {
+        return mk_open(env, g, "cases/induction: unknown `$hname`", [])
+    }
+    let h = g.ctx[hi].clone()
+    let .Ok(wty) = (try env.whnf_in(mut tc, mut b, h.ty)) else { return mk_open(env, g, "elim: whnf", []) }
+
+    // Special case: `cases h` on `Eq` -> disjointness, or `subst` if a side is an `FVar`!
+    if !is_ind && match_eq(env, wty) is .Some((u, alpha, lhs, rhs)) {
+        if try_ctor_disjoint(mut env, mut tc, mut b, h.expr, wty) is .Some(bot) {
+            let .Ok(tl) = (try target_sort_level(mut env, mut tc, mut b, g.target)) else { return mk_open(env, g, "elim eq", []) }
+            if (try mk_false_elim(mut env, tl, g.target, bot)) is .Ok(pf) { return .Solved { term: pf } }
+        }
+        let body = if arms.len() > 0 { first_tac(arms[0].body.view_of()) } else { Tactic.Hole { label: "refl" } }
+        let rev = !((try env.node(lhs)) is .Ok(.FVar { .. })) && ((try env.node(rhs)) is .Ok(.FVar { .. }))
+        let _ = (u, alpha)
+        return run_rw_seq(mut env, mut tc, mut b, mut st, g, [RwRule { term: .Raw { id: h.expr }, rev }], 0, body)
+    }
+
+    let .Some((inm, i_us, i_params)) = match_const_app(env, wty) else {
+        return mk_open(env, g, "elim: `$hname` is not an inductive type", [])
+    }
+    let .Some(ii) = env.find_idx(inm) else { return mk_open(env, g, "elim: unknown inductive", []) }
+    let .Inductive { num_params, num_indices: 0, num_nested: 0, all, ctors, .. } = env.entry(ii).kind else {
+        return mk_open(env, g, "elim: `${env.format_name(inm)}` must be a non-indexed, non-nested inductive", [])
+    }
+    if all.len() != 1 || i_params.len() != num_params.to_u64() {
+        return mk_open(env, g, "elim: mutual/unsaturated inductive", [])
+    }
+    let ctors_c = ctors.clone()
+    let .Ok(rec_n) = (try env.name_str(inm, "rec")) else { return mk_open(env, g, "elim: rec name", []) }
+    let .Some(ri) = env.find_idx(rec_n) else { return mk_open(env, g, "elim: missing rec", []) }
+    let rci = env.entry(ri).to_owned()
+
+    // Collect later hypotheses that transitively mention `h.fvar_id` (to revert into the motive).
+    let dep_ids: Vec<u32> = [h.fvar_id]
+    let reverted: Vec<Hyp> = []
+    let kept_ctx: Vec<Hyp> = []
+    for k in 0..g.ctx.len() {
+        if k == hi { continue }
+        let hk = g.ctx[k].clone()
+        if k > hi && expr_has_fvar_id(env, hk.ty, dep_ids.view_of()) {
+            dep_ids.push(hk.fvar_id)
+            reverted.push(hk)
+        } else {
+            kept_ctx.push(hk)
+        }
+    }
+    let rev_ids: Vec<u32> = [rh.fvar_id for rh in reverted]
+    let rev_exprs: Vec<proof.ExprId> = [rh.expr for rh in reverted]
+
+    let setup: Result<(proof.ExprId, proof.ExprId, proof.ExprId), proof.KernelErr> = try {
+        let gen_tgt = env.close_pi(tc, rev_ids.view_of(), g.target)?
+        let tgt_lvl = target_sort_level(mut env, mut tc, mut b, gen_tgt)?
+        let has_large = rci.lparams.len() == i_us.len() + 1
+        if !has_large && !env.level_norm_zero(tgt_lvl)? {
+            fail proof.KernelErr.InvalidInductive { ctx: "cannot eliminate Prop `${env.format_name(inm)}` into non-Prop" }
+        }
+        let rec_us: Vec<proof.LevelId> = []
+        if has_large { rec_us.push(tgt_lvl) }
+        for lv in i_us { rec_us.push(lv) }
+        let mot = env.close_lam(tc, [h.fvar_id], gen_tgt)?
+        let rty = env.instantiate_lparams(rci.ty, rci.lparams.view_of(), rec_us.view_of())?
+        for p in i_params {
+            let (_, _, bd, _) = env.ensure_pi_in(mut tc, mut b, rty, "elim p")?
+            rty = env.instantiate_one(bd, p)?
+        }
+        let (_, _, rm, _) = env.ensure_pi_in(mut tc, mut b, rty, "elim m")?
+        rty = env.instantiate_one(rm, mot)?
+        let app = env.mk_const(rec_n, rec_us.view_of())?
+        app = env.mk_app_slice(app, i_params.view_of())?
+        app = env.mk_app(app, mot)?
+        (app, rty, mot)
+    }
+    let .Ok((app0, rty0, _)) = setup else {
+        return match setup { .Err(er) => mk_open(env, g, "elim: $er", []), _ => mk_open(env, g, "elim", []) }
+    }
+    let app = app0; let rty = rty0
+    let opens: Vec<OpenGoal> = []
+    for ci in 0..ctors_c.len() {
+        let cn = ctors_c[ci]
+        let cfull = env.format_name(cn)
+        let cshort = short_name(cfull)
+        let .Some(cci_i) = env.find_idx(cn) else { return mk_open(env, g, "elim: missing ctor", []) }
+        let .Ctor { num_fields, .. } = env.entry(cci_i).kind else { return mk_open(env, g, "elim: not ctor", []) }
+        let .Ok((_, m_dom, r_next, _)) = (try env.ensure_pi_in(mut tc, mut b, rty, "elim minor")) else {
+            return mk_open(env, g, "elim: minor pi", [])
+        }
+        let arm_opt: Option<CaseArm> = for am in arms {
+            if am.ctor == cshort || am.ctor == cfull { break .Some(am.clone()) }
+        } else { .None }
+        let binders: Vec<str> = match arm_opt { .Some(am) => am.binders.clone(), .None => [] }
+        let arm_tac: Tactic = match arm_opt {
+            .Some(am) => first_tac(am.body.view_of())
+            .None => .Hole { label: cshort.clone() }
+        }
+
+        let mark = tc.lctx.save()
+        let actx = kept_ctx.clone()
+        let fids: Vec<u32> = []
+        let mt = m_dom
+        let bi_idx: u64 = 0
+        // Peel constructor fields + recursive IH binders (stop when we reach `motive (C ...)`).
+        let ok_peel = true
+        while (try env.node(mt)) is .Ok(.Pi { name: bn, ty: dom, body: bd, bi }) {
+            let is_ih = bi_idx >= num_fields.to_u64()
+            let nm = if is_ih && !is_ind {
+                "_ih_unused_${bi_idx}"
+            } else if bi_idx < binders.len() {
+                binders[bi_idx].clone()
+            } else {
+                fresh_hyp_name(actx.view_of(), env.format_name(bn))
+            }
+            let dom_r = if (try env.node(dom)) is .Ok(.App { fn_e: df, arg: da }) {
+                if (try env.node(df)) is .Ok(.Lam { body: db, .. }) {
+                    env.instantiate_one(db, da) ?? dom
+                } else { dom }
+            } else { dom }
+            let .Ok((fid, fe)) = (try push_hyp(mut env, mut tc, mut b, mut actx, nm, dom_r, bi)) else { ok_peel = false; break }
+            let .Ok(nt) = (try env.instantiate_one(bd, fe)) else { ok_peel = false; break }
+            fids.push(fid); mt = nt; bi_idx += 1
+        }
+        // Beta-reduce `motive (C ...)` and re-introduce any reverted dependent hypotheses!
+        if ok_peel {
+            if (try env.node(mt)) is .Ok(.App { fn_e, arg }) {
+                if (try env.node(fn_e)) is .Ok(.Lam { body: mb, .. }) {
+                    if (try env.instantiate_one(mb, arg)) is .Ok(red) { mt = red }
+                }
+            }
+            for rh in reverted {
+                let .Ok((_, dom, bd, bi)) = (try env.ensure_pi_in(mut tc, mut b, mt, "reintro")) else { ok_peel = false; break }
+                let .Ok((fid, fe)) = (try push_hyp(mut env, mut tc, mut b, mut actx, rh.name, dom, bi)) else { ok_peel = false; break }
+                let .Ok(nt) = (try env.instantiate_one(bd, fe)) else { ok_peel = false; break }
+                fids.push(fid); mt = nt
+            }
+        }
+        if !ok_peel { tc.lctx.restore(mark); return mk_open(env, g, "elim: failed peeling `$cshort`", []) }
+
+        let sg = Goal { name: "${g.name}.$cshort", ctx: move actx, target: mt, origin_fn: g.origin_fn, origin: g.origin }
+        match run_tactic(mut env, mut tc, mut b, mut st, sg, arm_tac) {
+            .Solved { term: mp } => {
+                let .Ok(minor) = (try env.close_lam(tc, fids.view_of(), mp)) else {
+                    tc.lctx.restore(mark); return mk_open(env, g, "elim: close `$cshort`", [])
+                }
+                let .Ok(na) = (try env.mk_app(app, minor)) else { tc.lctx.restore(mark); return mk_open(env, g, "elim app", []) }
+                let .Ok(nr) = (try env.instantiate_one(r_next, minor)) else { tc.lctx.restore(mark); return mk_open(env, g, "elim next", []) }
+                app = na; rty = nr
+            }
+            .Open { goals } => {
+                for og in goals { opens.push(og.clone()) }
+                rty = r_next
+            }
+        }
+        tc.lctx.restore(mark)
+    }
+    if opens.len() > 0 { return .Open { goals: move opens } }
+    let fin = try {
+        let r0 = env.mk_app(app, h.expr)?
+        env.mk_app_slice(r0, rev_exprs.view_of())?
+    }
+    match fin { .Ok(pf) => .Solved { term: pf }, .Err(er) => mk_open(env, g, "elim finish: $er", []) }
+}
+
+/// `cases h : expr { c1 => ... c2 => ... }` (generalizes `expr` with equality `h : expr = x`
+/// and runs `run_elim` on `x` — works for `Bool`, `Option`, `Except`, `Nat`, `List`, user enums!).
+priv fn run_cases_expr(mut env: proof.Env, mut tc: proof.Checker, mut b: proof.Budget, mut st: TacState, g: Goal, eq_name: str, expr: TermExpr, arms: [CaseArm]) -> TacResult {
+    let e = match elab_term(mut env, mut tc, mut b, g.ctx.view_of(), expr) {
+        .Ok(v) => v, .Err(msg) => return mk_open(env, g, "cases: $msg", [])
+    }
+    let mark = tc.lctx.save()
+    let setup = try {
+        let ety = env.infer_in(mut tc, mut b, e)?
+        let es = env.infer_in(mut tc, mut b, ety)?
+        let u = env.ensure_sort_in(mut tc, mut b, es, "cases expr")?
+        let nctx = g.ctx.clone()
+        let xnm = fresh_hyp_name(nctx.view_of(), "_scrut")
+        let (xid, xe) = push_hyp(mut env, mut tc, mut b, mut nctx, xnm, ety, .Default)?
+        let eq_ty = mk_eq(mut env, u, ety, e, xe)?
+        let (hid, _) = push_hyp(mut env, mut tc, mut b, mut nctx, eq_name, eq_ty, .Default)?
+        let refl = mk_eq_refl(mut env, u, ety, e)?
+        (nctx, xnm, xid, hid, refl)
+    }
+    let .Ok((nctx, xnm, xid, hid, refl)) = setup else {
+        tc.lctx.restore(mark); return mk_open(env, g, "cases expr: setup failed", [])
+    }
+    let sg = Goal { name: g.name.clone(), ctx: move nctx, target: g.target, origin_fn: g.origin_fn, origin: g.origin }
+    let r = run_elim(mut env, mut tc, mut b, mut st, sg, xnm, arms, false)
+    let out = match r {
+        .Solved { term: bp } => {
+            let res = try {
+                let lam = env.close_lam(tc, [xid, hid], bp)?
+                env.mk_app_slice(lam, [e, refl])?
+            }
+            match res { .Ok(pf) => TacResult.Solved { term: pf }, .Err(er) => mk_open(env, g, "cases expr: $er", []) }
+        }
+        open => open
+    }
+    tc.lctx.restore(mark)
+    out
+}
+
+priv fn resolve_rw_rule(
+    mut env: proof.Env,
+    mut tc: proof.Checker,
+    mut b: proof.Budget,
+    ctx: [Hyp],
+    rule: RwRule,
+    hay0: proof.ExprId,
+) -> Option<(proof.ExprId, proof.LevelId, proof.ExprId, proof.ExprId, proof.ExprId, proof.ExprId)> {
+    // Returns (hay_used, u, alpha, from_e, to_e, pf_from_eq_to)
+    let .Ok(pf0) = elab_term(mut env, mut tc, mut b, ctx, rule.term) else { return .None }
+    let .Ok(ty0) = (try env.infer_in(mut tc, mut b, pf0)) else { return .None }
+    let n: u64 = 0
+    let cur = env.whnf_in(mut tc, mut b, ty0) ?? ty0
+    while (try env.node(cur)) is .Ok(.Pi { body, .. }) { cur = body; n += 1 }
+    let .Some((u, alpha_p, lhs_p, rhs_p)) = match_eq(env, cur) else { return .None }
+    let pat = if rule.rev { rhs_p } else { lhs_p }
+    let (hay, hit) = match find_pat_match(env, hay0, pat, n) {
+        .Some(h) => (hay0, h)
+        .None => {
+            let .Ok(wh) = (try whnf_for_rw(mut env, mut tc, mut b, hay0)) else { return .None }
+            match find_pat_match(env, wh, pat, n) {
+                .Some(h) => (wh, h)
+                .None => {
+                    if n == 0 {
+                        let .Ok(wpat) = (try env.whnf_in(mut tc, mut b, pat)) else { return .None }
+                        if find_pat_match(env, wh, wpat, 0) is .Some(h2) { (wh, h2) }
+                        else if find_defeq_subterm(mut env, mut tc, mut b, wh, pat) is .Some(sub) { let empty: Vec<proof.ExprId> = []; (wh, (sub, empty)) }
+                        else { return .None }
+                    } else {
+                        return .None
+                    }
+                }
+            }
+        }
+    }
+    let (matched_sub, args) = hit
+    let res = try {
+        let alpha = env.instantiate_rev(alpha_p, args.view_of())?
+        let lhs = env.instantiate_rev(lhs_p, args.view_of())?
+        let rhs = env.instantiate_rev(rhs_p, args.view_of())?
+        let pf = env.mk_app_slice(pf0, args.view_of())?
+        if rule.rev {
+            let spf = mk_eq_symm(mut env, u, alpha, lhs, rhs, pf)?
+            (hay, u, alpha, matched_sub, lhs, spf)
+        } else {
+            (hay, u, alpha, matched_sub, rhs, pf)
+        }
+    }
+    match res { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+priv fn run_rw_seq(mut env: proof.Env, mut tc: proof.Checker, mut b: proof.Budget, mut st: TacState, g: Goal, rules: [RwRule], idx: u64, body: Tactic) -> TacResult {
+    if idx >= rules.len() {
+        return run_tactic(mut env, mut tc, mut b, mut st, g, body)
+    }
+    let rule = rules[idx].clone()
+    if rule.at_hyp is .Some(hname) {
+        let .Some(hi) = find_hyp(g.ctx.view_of(), hname) else {
+            return mk_open(env, g, "rw: unknown hyp `$hname`", [])
+        }
+        let h = g.ctx[hi].clone()
+        let .Some((hay, u, alpha, from_e, to_e, pf_ft)) = resolve_rw_rule(mut env, mut tc, mut b, g.ctx.view_of(), rule, h.ty) else {
+            return mk_open(env, g, "rw: pattern not found in `$hname`", [])
+        }
+        let mark = tc.lctx.save()
+        let built = try {
+            let (mid, me) = env.push_local(mut tc, proof.NAME_ANON, alpha, .None, .Default)?
+            let (mbody, _) = env.replace_subterm(hay, from_e, me)?
+            let mot = env.close_lam(tc, [mid], mbody)?
+            let (new_hty, _) = env.replace_subterm(hay, from_e, to_e)?
+            let hl = target_sort_level(mut env, mut tc, mut b, hay)?
+            let new_hpf = mk_eq_subst(mut env, hl, u, alpha, mot, from_e, to_e, pf_ft, h.expr)?
+            (new_hty, new_hpf)
+        }
+        tc.lctx.restore(mark)
+        let .Ok((new_hty, new_hpf)) = built else { return mk_open(env, g, "rw at `$hname`: motive failed", []) }
+        let mark2 = tc.lctx.save()
+        let nctx = g.ctx.clone()
+        let .Ok((nfid, _)) = (try push_hyp(mut env, mut tc, mut b, mut nctx, hname, new_hty, .Default)) else {
+            tc.lctx.restore(mark2); return mk_open(env, g, "rw at `$hname`: push", [])
+        }
+        let sg = Goal { name: g.name.clone(), ctx: move nctx, target: g.target, origin_fn: g.origin_fn, origin: g.origin }
+        let r = run_rw_seq(mut env, mut tc, mut b, mut st, sg, rules, idx + 1, body)
+        let out = match r {
+            .Solved { term: bp } => {
+                let res = try { let lam = env.close_lam(tc, [nfid], bp)?; env.mk_app(lam, new_hpf)? }
+                match res { .Ok(pf) => TacResult.Solved { term: pf }, .Err(er) => mk_open(env, g, "rw at: $er", []) }
+            }
+            open => open
+        }
+        tc.lctx.restore(mark2)
+        return out
+    }
+
+    let .Some((hay, u, alpha, from_e, to_e, pf_ft)) = resolve_rw_rule(mut env, mut tc, mut b, g.ctx.view_of(), rule, g.target) else {
+        return mk_open(env, g, "rw: pattern not found in goal", [])
+    }
+    let mark = tc.lctx.save()
+    let built = try {
+        let (mid, me) = env.push_local(mut tc, proof.NAME_ANON, alpha, .None, .Default)?
+        let (mbody, _) = env.replace_subterm(hay, from_e, me)?
+        let mot = env.close_lam(tc, [mid], mbody)?
+        let (new_tgt, _) = env.replace_subterm(hay, from_e, to_e)?
+        let tl = target_sort_level(mut env, mut tc, mut b, hay)?
+        let pf_tf = mk_eq_symm(mut env, u, alpha, from_e, to_e, pf_ft)?
+        (mot, new_tgt, tl, pf_tf)
+    }
+    tc.lctx.restore(mark)
+    let .Ok((mot, new_tgt, tl, pf_tf)) = built else { return mk_open(env, g, "rw: motive failed", []) }
+    let sg = Goal { name: g.name.clone(), ctx: g.ctx.clone(), target: new_tgt, origin_fn: g.origin_fn, origin: g.origin }
+    match run_rw_seq(mut env, mut tc, mut b, mut st, sg, rules, idx + 1, body) {
+        .Solved { term: sub_pf } => match (try mk_eq_subst(mut env, tl, u, alpha, mot, to_e, from_e, pf_tf, sub_pf)) {
+            .Ok(pf) => .Solved { term: pf }
+            .Err(er) => mk_open(env, g, "rw subst: $er", [])
+        }
+        open => open
+    }
+}
+
+priv fn run_calc(mut env: proof.Env, mut tc: proof.Checker, mut b: proof.Budget, mut st: TacState, g: Goal, steps: [CalcStep]) -> TacResult {
+    let .Ok(wt) = (try env.whnf_in(mut tc, mut b, g.target)) else { return mk_open(env, g, "calc: whnf", []) }
+    let .Some((u, alpha, start, finish)) = match_eq(env, wt) else { return mk_open(env, g, "calc: goal must be `Eq`", []) }
+    if steps.len() == 0 { return run_tactic(mut env, mut tc, mut b, mut st, g, .Rfl) }
+    let cur = start
+    let acc_pf: Option<proof.ExprId> = .None
+    let opens: Vec<OpenGoal> = []
+    for i in 0..steps.len() {
+        let nxt = match elab_term(mut env, mut tc, mut b, g.ctx.view_of(), steps[i].rhs) {
+            .Ok(v) => v, .Err(e) => return mk_open(env, g, "calc step $i: $e", [])
+        }
+        let .Ok(eq_i) = (try mk_eq(mut env, u, alpha, cur, nxt)) else { return mk_open(env, g, "calc eq", []) }
+        let sg = Goal { name: "${g.name}.calc$i", ctx: g.ctx.clone(), target: eq_i, origin_fn: g.origin_fn, origin: g.origin }
+        match run_tactic(mut env, mut tc, mut b, mut st, sg, first_tac(steps[i].proof.view_of())) {
+            .Solved { term: sp } => {
+                acc_pf = match acc_pf {
+                    .None => .Some(sp)
+                    .Some(prev) => match (try mk_eq_trans(mut env, u, alpha, start, cur, nxt, prev, sp)) {
+                        .Ok(tp) => .Some(tp), .Err(er) => return mk_open(env, g, "calc trans: $er", [])
+                    }
+                }
+            }
+            .Open { goals } => for og in goals { opens.push(og.clone()) }
+        }
+        cur = nxt
+    }
+    if opens.len() > 0 { return .Open { goals: move opens } }
+    if !(env.is_def_eq_in(mut tc, mut b, cur, finish) ?? false) {
+        return mk_open(env, g, "calc: final RHS does not match goal RHS", [])
+    }
+    match acc_pf { .Some(pf) => .Solved { term: pf }, .None => mk_open(env, g, "calc: empty", []) }
+}
+
+priv fn run_simp(mut env: proof.Env, mut tc: proof.Checker, mut b: proof.Budget, mut st: TacState, g: Goal, lemmas: [str], rounds: u32) -> TacResult {
+    if run_tactic(mut env, mut tc, mut b, mut st, g, .Trivial) is .Solved { term } { return .Solved { term } }
+    if rounds == 0 { return mk_open(env, g, "simp: exhausted rounds", []) }
+    for lm in lemmas {
+        let rule = RwRule { term: .Var { name: lm.clone() } }
+        if resolve_rw_rule(mut env, mut tc, mut b, g.ctx.view_of(), rule, g.target) is .Some(_) {
+            let cont = Tactic.Simp { lemmas: [x.clone() for x in lemmas], max_rounds: rounds - 1 }
+            return run_rw_seq(mut env, mut tc, mut b, mut st, g, [rule], 0, cont)
+        }
+    }
+    mk_open(env, g, "simp: goal not closed", [])
+}
+
+priv fn run_auto(mut env: proof.Env, mut tc: proof.Checker, mut b: proof.Budget, mut st: TacState, g: Goal, lemmas: [str], depth: u32) -> TacResult {
+    // 1. Introduce any leading `Pi` / `Not`.
+    if (try env.whnf_in(mut tc, mut b, g.target)) is .Ok(wt) {
+        if (try env.node(wt)) is .Ok(.Pi { .. }) {
+            let cont = Tactic.Auto { lemmas: [x.clone() for x in lemmas], depth }
+            return run_intro(mut env, mut tc, mut b, mut st, g, [], true, cont)
+        }
+    }
+    // 2. Cheap closers: rfl, assumption, True/PUnit, contradiction.
+    if run_tactic(mut env, mut tc, mut b, mut st, g, .Trivial) is .Solved { term } { return .Solved { term } }
+    // 3. Decompose `And` / `Or` / `Exists` hypotheses and split `And` / `Iff` goals.
+    if depth > 0 {
+        let lvec: Vec<str> = [x.clone() for x in lemmas]
+        for h in g.ctx {
+            if !h.is_prop { continue }
+            let .Ok(wh) = (try env.whnf_in(mut tc, mut b, h.ty)) else { continue }
+            let .Some((nm, _, _)) = match_const_app(env, wh) else { continue }
+            let s = env.format_name(nm)
+            if s == "And" || s == "Exists" {
+                let arm = CaseArm { ctor: "intro", binders: [], body: [.Auto { lemmas: lvec.clone(), depth: depth - 1 }] }
+                return run_elim(mut env, mut tc, mut b, mut st, g, h.name, [arm], false)
+            }
+            if s == "Or" {
+                let a1 = CaseArm { ctor: "inl", binders: [], body: [.Auto { lemmas: lvec.clone(), depth: depth - 1 }] }
+                let a2 = CaseArm { ctor: "inr", binders: [], body: [.Auto { lemmas: lvec.clone(), depth: depth - 1 }] }
+                return run_elim(mut env, mut tc, mut b, mut st, g, h.name, [a1, a2], false)
+            }
+        }
+        if (try env.whnf_in(mut tc, mut b, g.target)) is .Ok(wt) {
+            if match_const_app(env, wt) is .Some((nm, _, _)) {
+                let s = env.format_name(nm)
+                if s == "And" || s == "Iff" {
+                    let sub = Tactic.Auto { lemmas: lvec.clone(), depth: depth - 1 }
+                    return run_ctor(mut env, mut tc, mut b, mut st, g, 0, true, [sub.clone(), sub])
+                }
+            }
+        }
+        if lemmas.len() > 0 {
+            if run_simp(mut env, mut tc, mut b, mut st, g, lemmas, 8) is .Solved { term } { return .Solved { term } }
+        }
+    }
+    // 4. Reflective `ring` and `omega` (when `Blood.Arith` is loaded in `env`).
+    if env.contains_dotted("Blood.Arith.ring_eq") {
+        if run_ring_tactic(mut env, mut tc, mut b, g) is .Solved { term } { return .Solved { term } }
+    }
+    let cex: Vec<(str, str)> = []
+    if env.contains_dotted("Blood.Arith.check_sound") {
+        match run_omega_tactic(mut env, mut tc, mut b, g) {
+            .Solved { term } => return .Solved { term }
+            .Open { goals } => {
+                if goals.len() > 0 && goals[0].counterexample.len() > 0 {
+                    cex = goals[0].counterexample.clone()
+                }
+            }
+        }
+    }
+    // 5. Try `left` / `right` on `Or` goals.
+    if depth > 0 {
+        if (try env.whnf_in(mut tc, mut b, g.target)) is .Ok(wt) {
+            if match_const_app(env, wt) is .Some((nm, _, _)) && env.format_name(nm) == "Or" {
+                let sub = Tactic.Auto { lemmas: [x.clone() for x in lemmas], depth: depth - 1 }
+                if run_ctor(mut env, mut tc, mut b, mut st, g, 0, false, [sub.clone()]) is .Solved { term } { return .Solved { term } }
+                if run_ctor(mut env, mut tc, mut b, mut st, g, 1, false, [sub]) is .Solved { term } { return .Solved { term } }
+            }
+        }
+    }
+    mk_open(env, g, if cex.len() > 0 { "auto: refuted with counterexample" } else { "auto: could not close goal" }, cex)
+}
+
+/// Rattle-style `needs.f` runner: discharges each `Obligation` using `answers[ob.name]`
+/// (if provided) or `default_tac`, checks every resulting proof term through
+/// `proof.Env.add_thm` (the ONLY trusted gate!), and returns sealed `Receipt`s
+/// plus structured `OpenGoal`s for anything left open.
+pub fn solve_needs(
+    mut env: proof.Env,
+    fn_name: str,
+    obligations: [Obligation],
+    answers: Map<str, Tactic>,
+    default_tac: Tactic,
+    options: SolveOptions,
+    mut budget: proof.Budget,
+) -> NeedsReport {
+    let solved: Vec<str> = []
+    let receipts: Vec<proof.Receipt> = []
+    let headlines: Vec<proof.HeadlineReq> = []
+    let open_goals: Vec<OpenGoal> = []
+
+    for ob in obligations {
+        let lps: Vec<proof.NameId> = [env.intern_dotted(s) for s in ob.lparams]
+        let st = TacState.new(options.strict_unfold)
+        let init_pol: proof.UnfoldPolicy = if options.strict_unfold { .Explicit { allowed: Set.new() } } else { .All }
+        let tc = proof.Checker.new(lps.clone(), init_pol)
+        let g = Goal { name: ob.name.clone(), ctx: [], target: ob.ty, origin_fn: ob.origin_fn, origin: ob.origin }
+        let tr = match answers.get_cloned(ob.name) {
+            .Some(custom) => run_tactic(mut env, mut tc, mut budget, mut st, g, custom)
+            .None => run_tactic(mut env, mut tc, mut budget, mut st, g, default_tac)
+        }
+        match tr {
+            .Open { goals } => {
+                for og in goals { open_goals.push(og.clone()) }
+            }
+            .Solved { term } => {
+                let c_name_s = "Contracts.$fn_name.${ob.name}"
+                let p_name_s = "Proofs.$fn_name.${ob.name}"
+                let fin_pol: proof.UnfoldPolicy = if options.strict_unfold {
+                    let al = st.unfolds.clone()
+                    if options.emit_contract_defs { let _ = al.insert(env.intern_dotted(c_name_s).raw) }
+                    .Explicit { allowed: al }
+                } else { .All }
+                let add_res: Result<proof.Receipt, proof.KernelErr> = try {
+                    let stmt_ty = if options.emit_contract_defs && lps.len() == 0 {
+                        let cn = env.intern_dotted(c_name_s)
+                        if !env.contains(cn) {
+                            let prop = env.mk_sort(proof.LEVEL_ZERO)?
+                            let _ = env.add_def(cn, [], prop, ob.ty, .Abbrev, .Safe, .All, mut budget)?
+                        }
+                        env.mk_const(cn, [])?
+                    } else { ob.ty }
+                    let pn = env.intern_dotted(p_name_s)
+                    env.add_thm(pn, lps.clone(), stmt_ty, term, fin_pol, mut budget)?
+                }
+                match add_res {
+                    .Ok(rec) => {
+                        solved.push(ob.name.clone())
+                        receipts.push(rec)
+                        if options.emit_contract_defs && lps.len() == 0 {
+                            headlines.push(proof.HeadlineReq { prop_name: c_name_s, proof_name: p_name_s })
+                        }
+                    }
+                    .Err(er) => {
+                        if mk_open(env, g, "kernel rejected tactic proof term: $er", []) is .Open { goals } {
+                            for og in goals { open_goals.push(og.clone()) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    NeedsReport { fn_name: fn_name.clone(), total: obligations.len(), solved, receipts, headlines, open_goals }
+}

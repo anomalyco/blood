@@ -1,0 +1,788 @@
+/// Unified, single-model BIR -> pCIC `NeedsSet` obligation generator (M2).
+///
+/// Replaces the v1 `Arith` / `Bv` / `Loop` split and `InputBind` encoding zoo
+/// with ONE mathematical model in `pkg/proof`'s pCIC kernel:
+/// - `()`       -> `PUnit.{1}`
+/// - `bool`     -> `Bool`
+/// - `u8..u64`  -> `Nat` (with `Nat.le x (2^w - 1)` in `known`)
+/// - `i8..i64`  -> `Int` (with `-2^(w-1) <= x <= 2^(w-1) - 1` in `known`)
+/// - `[uN]`     -> `List.{0} Nat` (`listLen`, `listGetD`, `in_bounds` goal)
+/// - `struct`   -> real single-constructor pCIC `inductive` (`Types.<name>`)
+/// - `enum`     -> real pCIC `inductive` (`Types.<name>`)
+/// - `mut` arg  -> `old` (entry param) and `new` (exit `Inout` slot)
+///
+/// Modular by default: every `Call` uses the callee's `CicContract` (never
+/// inlines the callee's body), emits `call_<callee>_pre_<k>`, and adds the
+/// callee's `post` to `known`.
+///
+/// Inductive loops: reuses `blood.proof.bir.find_natural_loops` to compute and
+/// automatically havoc ALL `mod_slots` and `mod_slice_slots` (plus `def_regs`),
+/// emitting `loop_bb<h>_init`, `loop_bb<h>_preserved`, and (when `decreases` is
+/// supplied, required when `total: true`) `loop_bb<h>_smaller`.
+///
+/// Trust boundary: interim M2 TCB (alongside `pkg/proof` and LLVM/native
+/// codegen). In M3, the verified reflective safe-BIR derivation checker plugs
+/// underneath this exact `Obligation` / `NeedsSet` interface so user specs and
+/// `proofs/` do not change.
+namespace blood.proof.cic
+
+@derive(Eq, Show)
+pub enum LowerErr {
+    MissingFn { def: u32 },
+    Inadmissible { fn_name: str, reason: str },
+    Unsupported { fn_name: str, detail: str },
+    UninitRead { fn_name: str, detail: str },
+    MissingPrelude { name: str },
+    MissingCalleeContract { caller: str, callee: str },
+    MissingLoopSpec { fn_name: str, header_id: u32, mod_slots: Vec<u32> },
+    MissingDecreases { fn_name: str, header_id: u32 },
+    BoundExceeded { fn_name: str, what: str },
+    Kernel { err: proof.KernelErr },
+}
+
+/// User-supplied inductive invariant and optional termination measure for one
+/// natural loop header `header_id`.
+/// - `inv` has type `(entry_params..., slots[slot_order]...) -> Prop`.
+/// - `decreases` (required when `CicContract.total` is `true`) has type
+///   `(entry_params..., slots[slot_order]...) -> Nat`.
+@derive(Eq, Show)
+pub struct LoopSpec {
+    pub header_id: u32,
+    pub slot_order: Vec<u32>,
+    pub inv: proof.ExprId,
+    pub decreases: Option<proof.ExprId> = .None,
+}
+
+/// Unified pCIC contract for one BIR function (no `Arith`/`Bv`/`Loop` mode!).
+/// - `pre`:  closed `fun (p_0 : T_0) ... (p_{k-1} : T_{k-1}) => Prop`
+/// - `post`: closed `fun (p_0 : T_0) ... (mut_out_0 : ...) ... (ret : R) => Prop`
+@derive(Eq, Show)
+pub struct CicContract {
+    pub symbol: str,
+    pub pre: proof.ExprId,
+    pub post: proof.ExprId,
+    pub total: bool = false,
+    pub loops: Vec<LoopSpec> = [],
+}
+
+@derive(Copy, Eq, Show)
+pub struct LowerOptions {
+    pub max_paths: u64 = 256,
+    pub max_steps: u64 = 4096,
+    /// When `false`, skips `Nat.le`/`Int.le` range assumptions (only for
+    /// standalone tests without `reflect.bproof` that use `Bool`/`Struct`/`Enum`).
+    pub emit_int_ranges: bool = true,
+}
+
+@derive(Eq, Show)
+pub struct LoweredNeeds {
+    pub fn_name: str,
+    pub obligations: Vec<Obligation>,
+    pub callees_used: Vec<str>,
+}
+
+priv fn lk(e: proof.KernelErr) -> LowerErr { .Kernel { err: e.clone() } }
+
+priv fn req_const(mut env: proof.Env, name: str, us: [proof.LevelId]) -> proof.ExprId fails { LowerErr } {
+    if !env.contains_dotted(name) { fail .MissingPrelude { name: name.clone() } }
+    env.mk_const_dotted(name, us) catch { e => fail lk(e) }
+}
+
+priv fn uint_bits(s: compiler.BirScalar) -> Option<u8> {
+    match s { .U8 => .Some(8u8), .U16 => .Some(16u8), .U32 => .Some(32u8), .U64 => .Some(64u8), _ => .None }
+}
+
+priv fn sint_bits(s: compiler.BirScalar) -> Option<u8> {
+    match s { .I8 => .Some(8u8), .I16 => .Some(16u8), .I32 => .Some(32u8), .I64 => .Some(64u8), _ => .None }
+}
+
+priv fn uint_max_big(w: u8) -> std.bigint.BigInt {
+    std.bigint.BigInt.one().shl(w.to_u64()).sub(std.bigint.BigInt.one())
+}
+
+priv fn sint_range_big(w: u8) -> (std.bigint.BigInt, std.bigint.BigInt) {
+    let half = std.bigint.BigInt.one().shl(w.to_u64() - 1)
+    (half.neg(), half.sub(std.bigint.BigInt.one()))
+}
+
+priv fn decode_sint(w: u8, bits: u64) -> std.bigint.BigInt {
+    let mask = if w == 64u8 { std.u64.MAX } else { (1u64 << w.to_u64()) - 1 }
+    let m = bits & mask
+    let sbit = 1u64 << (w.to_u64() - 1)
+    let b = std.bigint.BigInt.from_u64(m)
+    if (m & sbit) == 0 { b } else { b.sub(std.bigint.BigInt.one().shl(w.to_u64())) }
+}
+
+priv fn sanitize_ident(s: str) -> str {
+    let bs: [u8] = s
+    let out = ""
+    for b in bs {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' {
+            out.push_byte(b & 0x7fu8)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    if out.len() == 0 { "anon" } else { out }
+}
+
+priv fn find_bb(f: compiler.BirFunction, id: u32) -> Option<u64> {
+    for i in 0..f.blocks.len() { if f.blocks[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Map a BIR type index to its single canonical pCIC `Type 0` expression,
+/// registering `struct` and `enum` definitions as real pCIC `inductive`s under `Types.*`.
+pub fn model_bir_type(
+    mut env: proof.Env,
+    mut budget: proof.Budget,
+    m: compiler.BirModule,
+    type_names: Map<u32, str>,
+    fn_name: str,
+    ty: u32,
+    depth: u32,
+) -> proof.ExprId fails { LowerErr } {
+    if depth > 12 || ty.to_u64() >= m.types.len() {
+        fail .Unsupported { fn_name: fn_name.clone(), detail: "type depth/index $ty" }
+    }
+    match m.types[ty.to_u64()] {
+        .Unit => req_const(mut env, "PUnit", [proof.LEVEL_ONE])?
+        .Bool => req_const(mut env, "Bool", [])?
+        .Scalar { scalar } => {
+            if uint_bits(scalar) is .Some(_) { req_const(mut env, "Nat", [])? }
+            else if sint_bits(scalar) is .Some(_) { req_const(mut env, "Int", [])? }
+            else { fail .Unsupported { fn_name: fn_name.clone(), detail: "float scalar in BIR->pCIC" } }
+        }
+        .Slice { elem } => {
+            if elem.to_u64() >= m.types.len() { fail .Unsupported { fn_name: fn_name.clone(), detail: "slice elem" } }
+            let .Scalar { scalar } = m.types[elem.to_u64()] else {
+                fail .Unsupported { fn_name: fn_name.clone(), detail: "non-uint slice in BIR->pCIC" }
+            }
+            if uint_bits(scalar) is .None { fail .Unsupported { fn_name: fn_name.clone(), detail: "non-uint slice" } }
+            let lc = req_const(mut env, "List", [proof.LEVEL_ZERO])?
+            let ne = req_const(mut env, "Nat", [])?
+            env.mk_app(lc, ne) catch { e => fail lk(e) }
+        }
+        .Tuple { items } => {
+            if items.len() == 0 { return req_const(mut env, "PUnit", [proof.LEVEL_ONE])? }
+            if items.len() != 2 { fail .Unsupported { fn_name: fn_name.clone(), detail: "tuple arity ${items.len()} (use struct or pair)" } }
+            let t0 = model_bir_type(mut env, mut budget, m, type_names, fn_name, items[0], depth + 1)?
+            let t1 = model_bir_type(mut env, mut budget, m, type_names, fn_name, items[1], depth + 1)?
+            let pc = req_const(mut env, "Prod", [proof.LEVEL_ZERO, proof.LEVEL_ZERO])?
+            env.mk_app_slice(pc, [t0, t1]) catch { e => fail lk(e) }
+        }
+        .Struct { def } => {
+            let .Some(si) = blood.proof.bir.find_bir_struct(m, def) else {
+                fail .Unsupported { fn_name: fn_name.clone(), detail: "unknown struct $def" }
+            }
+            let sd = m.structs[si]
+            if blood.proof.bir.check_struct_admissible(sd) is .Some(why) {
+                fail .Inadmissible { fn_name: fn_name.clone(), reason: why }
+            }
+            let raw_nm = type_names.get_cloned(def) ?? "S$def"
+            let tname = "Types.${sanitize_ident(raw_nm)}"
+            if !env.contains_dotted(tname) {
+                let ftys: Vec<proof.ExprId> = []
+                for fl in sd.fields {
+                    ftys.push(model_bir_type(mut env, mut budget, m, type_names, fn_name, fl.ty, depth + 1)?)
+                }
+                let res: Result<(), proof.KernelErr> = try {
+                    let tn = env.intern_dotted(tname)
+                    let cn = env.name_str(tn, "mk")?
+                    let type0 = env.mk_sort(proof.LEVEL_ONE)?
+                    let cty = env.mk_const(tn, [])?
+                    let k = sd.fields.len()
+                    while k > 0 {
+                        k -= 1
+                        let fnm = env.intern_dotted(sanitize_ident(sd.fields[k].name))
+                        cty = env.mk_pi(fnm, ftys[k], cty, .Default)?
+                    }
+                    env.add_inductive([], 0, [proof.IndTypeSpec { name: tn, ty: type0, ctors: [proof.CtorSpec { name: cn, ty: cty }] }], false, .All, mut budget)?
+                }
+                if res is .Err(e) { fail lk(e) }
+            }
+            req_const(mut env, tname, [])?
+        }
+        .Enum { def } => {
+            let .Some((ed, _)) = blood.proof.bir.find_bir_enum(m, def) else {
+                fail .Unsupported { fn_name: fn_name.clone(), detail: "unknown enum $def" }
+            }
+            if blood.proof.bir.check_enum_admissible(ed) is .Some(why) {
+                fail .Inadmissible { fn_name: fn_name.clone(), reason: why }
+            }
+            let raw_nm = type_names.get_cloned(def) ?? "E$def"
+            let tname = "Types.${sanitize_ident(raw_nm)}"
+            if !env.contains_dotted(tname) {
+                let v_ftys: Vec<Vec<proof.ExprId>> = []
+                for vr in ed.variants {
+                    let fs: Vec<proof.ExprId> = []
+                    for fl in vr.fields {
+                        fs.push(model_bir_type(mut env, mut budget, m, type_names, fn_name, fl.ty, depth + 1)?)
+                    }
+                    v_ftys.push(move fs)
+                }
+                let res: Result<(), proof.KernelErr> = try {
+                    let tn = env.intern_dotted(tname)
+                    let type0 = env.mk_sort(proof.LEVEL_ONE)?
+                    let te = env.mk_const(tn, [])?
+                    let cs: Vec<proof.CtorSpec> = []
+                    for vi in 0..ed.variants.len() {
+                        let vr = ed.variants[vi]
+                        let cn = env.name_str(tn, sanitize_ident(vr.name))?
+                        let cty = te
+                        let k = vr.fields.len()
+                        while k > 0 {
+                            k -= 1
+                            let fnm = env.intern_dotted(sanitize_ident(vr.fields[k].name))
+                            cty = env.mk_pi(fnm, v_ftys[vi][k], cty, .Default)?
+                        }
+                        cs.push(proof.CtorSpec { name: cn, ty: cty })
+                    }
+                    env.add_inductive([], 0, [proof.IndTypeSpec { name: tn, ty: type0, ctors: move cs }], false, .All, mut budget)?
+                }
+                if res is .Err(e) { fail lk(e) }
+            }
+            req_const(mut env, tname, [])?
+        }
+        _ => fail .Unsupported { fn_name: fn_name.clone(), detail: "unsupported BIR type $ty" }
+    }
+}
+
+priv struct LFrame {
+    pub bb_pos: u64,
+    pub slots: Vec<Option<proof.ExprId>>,
+    pub regs: Vec<Option<proof.ExprId>>,
+    /// Ordered `(fvar_id)` of all variables & `known` hypotheses in scope on this path.
+    pub binders: Vec<u32>,
+    /// `Some((loop_idx, d0_expr_opt))` when executing inside a havoced natural loop body.
+    pub active_loop: Option<(u64, Option<proof.ExprId>)>,
+    pub steps: u64,
+}
+
+priv fn add_var(mut env: proof.Env, mut tc: proof.Checker, mut binders: Vec<u32>, name: str, ty: proof.ExprId) -> proof.ExprId fails { LowerErr } {
+    let nid = env.intern_dotted(sanitize_ident(name))
+    let (fid, fe) = env.push_local(mut tc, nid, ty, .None, .Default) catch { e => fail lk(e) }
+    binders.push(fid)
+    fe
+}
+
+priv fn add_hyp(mut env: proof.Env, mut tc: proof.Checker, mut binders: Vec<u32>, name: str, prop: proof.ExprId) fails { LowerErr } {
+    let _ = add_var(mut env, mut tc, mut binders, name, prop)?
+}
+
+priv fn add_type_range(mut env: proof.Env, mut tc: proof.Checker, mut binders: Vec<u32>, m: compiler.BirModule, ty: u32, name: str, v: proof.ExprId, enabled: bool) fails { LowerErr } {
+    if !enabled || ty.to_u64() >= m.types.len() { return }
+    if m.types[ty.to_u64()] is .Scalar { scalar } {
+        if uint_bits(scalar) is .Some(w) {
+            let nle = req_const(mut env, "Nat.le", [])?
+            let hi = env.mk_nat_lit(uint_max_big(w)) catch { e => fail lk(e) }
+            let p = env.mk_app_slice(nle, [v, hi]) catch { e => fail lk(e) }
+            add_hyp(mut env, mut tc, mut binders, "${name}_hi", p)?
+        } else if sint_bits(scalar) is .Some(w) {
+            let (lo_b, hi_b) = sint_range_big(w)
+            let ile = req_const(mut env, "Int.le", [])?
+            let lo = mk_int_lit(mut env, lo_b) catch { e => fail lk(e) }
+            let hi = mk_int_lit(mut env, hi_b) catch { e => fail lk(e) }
+            let p1 = env.mk_app_slice(ile, [lo, v]) catch { e => fail lk(e) }
+            let p2 = env.mk_app_slice(ile, [v, hi]) catch { e => fail lk(e) }
+            add_hyp(mut env, mut tc, mut binders, "${name}_lo", p1)?
+            add_hyp(mut env, mut tc, mut binders, "${name}_hi", p2)?
+        }
+    }
+}
+
+priv fn emit_ob(
+    mut env: proof.Env,
+    tc: proof.Checker,
+    mut out: Vec<Obligation>,
+    name: str,
+    label: str,
+    binders: [u32],
+    goal: proof.ExprId,
+    origin_fn: u32,
+    origin: Option<u32>,
+) fails { LowerErr } {
+    let closed = env.close_pi(tc, binders, goal) catch { e => fail lk(e) }
+    out.push(Obligation { name: name.clone(), ty: closed, label: label.clone(), origin_fn: .Some(origin_fn), origin })
+}
+
+priv fn get_reg(fn_name: str, regs: [Option<proof.ExprId>], r: u32) -> proof.ExprId fails { LowerErr } {
+    if r.to_u64() >= regs.len() { fail .Unsupported { fn_name: fn_name.clone(), detail: "reg $r oob" } }
+    regs[r.to_u64()] ?? fail .UninitRead { fn_name: fn_name.clone(), detail: "reg $r" }
+}
+
+priv fn mk_bool_eq(mut env: proof.Env, e: proof.ExprId, val: bool) -> proof.ExprId fails { LowerErr } {
+    let be = req_const(mut env, "Bool", [])?
+    let bv = req_const(mut env, if val { "Bool.true" } else { "Bool.false" }, [])?
+    mk_eq(mut env, proof.LEVEL_ONE, be, e, bv) catch { er => fail lk(er) }
+}
+
+priv fn mk_nat_bin(mut env: proof.Env, op: str, a: proof.ExprId, b: proof.ExprId) -> proof.ExprId fails { LowerErr } {
+    let c = req_const(mut env, op, [])?
+    env.mk_app_slice(c, [a, b]) catch { e => fail lk(e) }
+}
+
+priv fn mk_bool_not(mut env: proof.Env, x: proof.ExprId) -> proof.ExprId fails { LowerErr } {
+    let be = req_const(mut env, "Bool", [])?
+    let bt = req_const(mut env, "Bool.true", [])?
+    let bf = req_const(mut env, "Bool.false", [])?
+    let cond = req_const(mut env, "Blood.Core.cond", [proof.LEVEL_ONE])?
+    env.mk_app_slice(cond, [be, x, bf, bt]) catch { e => fail lk(e) }
+}
+
+priv fn apply_loop_fn(mut env: proof.Env, fn_name: str, f_e: proof.ExprId, entry_params: [proof.ExprId], slots: [Option<proof.ExprId>], slot_order: [u32]) -> proof.ExprId fails { LowerErr } {
+    let args: Vec<proof.ExprId> = [p for p in entry_params]
+    for sl in slot_order {
+        if sl.to_u64() >= slots.len() { fail .Unsupported { fn_name: fn_name.clone(), detail: "loop slot $sl oob" } }
+        let v = slots[sl.to_u64()] ?? fail .UninitRead { fn_name: fn_name.clone(), detail: "loop slot $sl" }
+        args.push(v)
+    }
+    env.mk_app_slice(f_e, args.view_of()) catch { e => fail lk(e) }
+}
+
+priv fn find_loop_at(loops: [blood.proof.bir.NaturalLoop], bb_pos: u64) -> Option<u64> {
+    for i in 0..loops.len() { if loops[i].header_pos == bb_pos { return .Some(i) } }
+    .None
+}
+
+priv fn find_loop_spec(specs: [LoopSpec], header_id: u32) -> Option<u64> {
+    for i in 0..specs.len() { if specs[i].header_id == header_id { return .Some(i) } }
+    .None
+}
+
+priv fn push_uniq_str(mut xs: Vec<str>, s: str) {
+    for x in xs { if x == s { return } }
+    xs.push(s.clone())
+}
+
+/// Lower a BIR function `def` against `contract` into a Rattle-style `LoweredNeeds`.
+pub fn lower_bir_to_needs(
+    mut env: proof.Env,
+    mut budget: proof.Budget,
+    m: compiler.BirModule,
+    labels: Map<u32, str>,
+    type_names: Map<u32, str>,
+    def: u32,
+    contract: CicContract,
+    callees: Map<str, CicContract>,
+    options: LowerOptions,
+) -> LoweredNeeds fails { LowerErr } {
+    let fn_name = blood.proof.bir.bir_label(labels, def)
+    let .Some(fi) = blood.proof.bir.find_bir_fn(m, def) else { fail .MissingFn { def } }
+    let f = m.functions[fi].function
+    if blood.proof.bir.check_fn_header_opts(f, true) is .Some(why) {
+        fail .Inadmissible { fn_name, reason: why }
+    }
+    let loops = blood.proof.bir.find_natural_loops(f) catch {
+        e => fail .Unsupported { fn_name: fn_name.clone(), detail: "loop analysis: ${e.msg}" }
+    }
+    // Fail closed up front if any natural loop lacks a `LoopSpec` (or `decreases` when `total`).
+    for lp in loops {
+        let .Some(si) = find_loop_spec(contract.loops.view_of(), lp.header_id) else {
+            fail .MissingLoopSpec { fn_name, header_id: lp.header_id, mod_slots: lp.mod_slots.clone() }
+        }
+        if contract.total && contract.loops[si].decreases is .None {
+            fail .MissingDecreases { fn_name, header_id: lp.header_id }
+        }
+    }
+
+    // One monotonic `Checker` holds all `FVar` declarations (never popped; each frame keeps its own `binders`).
+    let tc = proof.Checker.new([], .All)
+    let init_binders: Vec<u32> = []
+    let init_slots: Vec<Option<proof.ExprId>> = Vec.filled(f.slots.len(), .None)
+    let entry_params: Vec<proof.ExprId> = []
+    for i in 0..f.params.len() {
+        let p = f.params[i]
+        let pty = model_bir_type(mut env, mut budget, m, type_names, fn_name, p.ty, 0)?
+        let pnm = if p.name.len() > 0 { p.name.clone() } else { "arg$i" }
+        let pe = add_var(mut env, mut tc, mut init_binders, pnm, pty)?
+        add_type_range(mut env, mut tc, mut init_binders, m, p.ty, pnm, pe, options.emit_int_ranges)?
+        init_slots[p.slot.to_u64()] = .Some(pe)
+        entry_params.push(pe)
+    }
+    let pre_app = env.mk_app_slice(contract.pre, entry_params.view_of()) catch { e => fail lk(e) }
+    add_hyp(mut env, mut tc, mut init_binders, "pre", pre_app)?
+
+    let init_regs: Vec<Option<proof.ExprId>> = Vec.filled(f.reg_types.len(), .None)
+    let work: Vec<LFrame> = [LFrame { bb_pos: 0, slots: move init_slots, regs: move init_regs, binders: move init_binders, active_loop: .None, steps: 0 }]
+    let obs: Vec<Obligation> = []
+    let callees_used: Vec<str> = []
+    let seq: u64 = 0
+    let ret_seq: u64 = 0
+    let visited_paths: u64 = 0
+
+    while work.len() > 0 {
+        visited_paths += 1
+        if visited_paths > options.max_paths {
+            fail .BoundExceeded { fn_name, what: "max_paths (${options.max_paths})" }
+        }
+        let LFrame { bb_pos, slots, regs, binders, active_loop, steps } = work.pop() catch { std.NotFound => break }
+        let blk = f.blocks[bb_pos]
+
+        // Natural-loop cutpoint handling (entry -> init + havoc; back-edge -> preserved + smaller).
+        if find_loop_at(loops.view_of(), bb_pos) is .Some(li) {
+            let lp = loops[li]
+            let .Some(si) = find_loop_spec(contract.loops.view_of(), lp.header_id) else {
+                fail .MissingLoopSpec { fn_name, header_id: lp.header_id, mod_slots: lp.mod_slots.clone() }
+            }
+            let ls = contract.loops[si]
+            if active_loop is .Some((ali, d0_opt)) && ali == li {
+                // Back-edge!
+                let inv_next = apply_loop_fn(mut env, fn_name, ls.inv, entry_params.view_of(), slots.view_of(), ls.slot_order.view_of())?
+                emit_ob(mut env, tc, mut obs, "loop_bb${lp.header_id}_preserved_$seq", "loop invariant preserved", binders.view_of(), inv_next, def, blk.loop_origin)?
+                if ls.decreases is .Some(dec_f) && d0_opt is .Some(d0) {
+                    let dn = apply_loop_fn(mut env, fn_name, dec_f, entry_params.view_of(), slots.view_of(), ls.slot_order.view_of())?
+                    let lt = mk_nat_bin(mut env, "Nat.lt", dn, d0)?
+                    emit_ob(mut env, tc, mut obs, "loop_bb${lp.header_id}_smaller_$seq", "loop measure decreases", binders.view_of(), lt, def, blk.loop_origin)?
+                }
+                seq += 1
+                continue
+            } else {
+                // Loop entry! Prove `init`, then havoc ALL `mod_slots` + `mod_slice_slots` + `def_regs`.
+                let inv_init = apply_loop_fn(mut env, fn_name, ls.inv, entry_params.view_of(), slots.view_of(), ls.slot_order.view_of())?
+                emit_ob(mut env, tc, mut obs, "loop_bb${lp.header_id}_init_$seq", "loop invariant holds on entry", binders.view_of(), inv_init, def, blk.loop_origin)?
+                seq += 1
+                let havoc_set: Vec<u32> = lp.mod_slots.clone()
+                for ms in lp.mod_slice_slots {
+                    let dup = for x in havoc_set { if x == ms { break true } } else { false }
+                    if !dup { havoc_set.push(ms) }
+                }
+                for ms in havoc_set {
+                    let sl = f.slots[ms.to_u64()]
+                    let sty = model_bir_type(mut env, mut budget, m, type_names, fn_name, sl.ty, 0)?
+                    let snm = if sl.name.len() > 0 { "${sl.name}_lp" } else { "s${ms}_lp" }
+                    let hv = add_var(mut env, mut tc, mut binders, snm, sty)?
+                    add_type_range(mut env, mut tc, mut binders, m, sl.ty, snm, hv, options.emit_int_ranges)?
+                    slots[ms.to_u64()] = .Some(hv)
+                }
+                for dr in lp.def_regs {
+                    if dr.to_u64() < regs.len() { regs[dr.to_u64()] = .None }
+                }
+                let inv_cur = apply_loop_fn(mut env, fn_name, ls.inv, entry_params.view_of(), slots.view_of(), ls.slot_order.view_of())?
+                add_hyp(mut env, mut tc, mut binders, "inv_bb${lp.header_id}", inv_cur)?
+                let d0_opt: Option<proof.ExprId> = match ls.decreases {
+                    .Some(df) => .Some(apply_loop_fn(mut env, fn_name, df, entry_params.view_of(), slots.view_of(), ls.slot_order.view_of())?)
+                    .None => .None
+                }
+                active_loop = .Some((li, d0_opt))
+            }
+        }
+
+        for ip in 0..blk.insts.len() {
+            steps += 1
+            if steps > options.max_steps { fail .BoundExceeded { fn_name, what: "max_steps (${options.max_steps})" } }
+            let inst = blk.insts[ip]
+            let orig = inst.origin
+            match inst.op {
+                .ContractBegin | .ContractEnd | .TraceFail { .. } => ()
+                .Const { dst, value } => {
+                    let v = match value {
+                        .Unit => req_const(mut env, "PUnit.unit", [proof.LEVEL_ONE])?
+                        .Bool { value: bv } => req_const(mut env, if bv { "Bool.true" } else { "Bool.false" }, [])?
+                        .Scalar { scalar, bits } => {
+                            if uint_bits(scalar) is .Some(_) {
+                                env.mk_nat_u64(bits) catch { e => fail lk(e) }
+                            } else if sint_bits(scalar) is .Some(w) {
+                                mk_int_lit(mut env, decode_sint(w, bits)) catch { e => fail lk(e) }
+                            } else {
+                                fail .Unsupported { fn_name, detail: "float const" }
+                            }
+                        }
+                    }
+                    regs[dst.to_u64()] = .Some(v)
+                }
+                .Copy { dst, src } | .BlackBox { dst, src, .. } => {
+                    regs[dst.to_u64()] = .Some(get_reg(fn_name, regs.view_of(), src)?)
+                }
+                .Cast { dst, src_ty, dst_ty, kind, src } => {
+                    let sv = get_reg(fn_name, regs.view_of(), src)?
+                    let su: Option<u8> = match m.types[src_ty.to_u64()] { .Scalar { scalar } => uint_bits(scalar), _ => .None }
+                    let du: Option<u8> = match m.types[dst_ty.to_u64()] { .Scalar { scalar } => uint_bits(scalar), _ => .None }
+                    if su is .Some(sw) && du is .Some(dw) && kind is .IntExtendUnsigned && dw >= sw {
+                        regs[dst.to_u64()] = .Some(sv)
+                    } else if su is .Some(_) && du is .Some(dw) && kind is .IntTrunc {
+                        let mod_v = env.mk_nat_lit(std.bigint.BigInt.one().shl(dw.to_u64())) catch { e => fail lk(e) }
+                        regs[dst.to_u64()] = .Some(mk_nat_bin(mut env, "Nat.mod", sv, mod_v)?)
+                    } else {
+                        fail .Unsupported { fn_name, detail: "Cast in BIR->pCIC" }
+                    }
+                }
+                .Unary { dst, op, src, .. } => {
+                    let sv = get_reg(fn_name, regs.view_of(), src)?
+                    match op {
+                        .BoolNot => regs[dst.to_u64()] = .Some(mk_bool_not(mut env, sv)?)
+                        _ => fail .Unsupported { fn_name, detail: "unary op in BIR->pCIC" }
+                    }
+                }
+                .Binary { dst, operand_ty, op, lhs, rhs } => {
+                    let a = get_reg(fn_name, regs.view_of(), lhs)?
+                    let b = get_reg(fn_name, regs.view_of(), rhs)?
+                    let uw_opt: Option<u8> = match m.types[operand_ty.to_u64()] { .Scalar { scalar } => uint_bits(scalar), _ => .None }
+                    let .Some(w) = uw_opt else {
+                        fail .Unsupported { fn_name, detail: "non-uint binary op in BIR->pCIC" }
+                    }
+                    let rv = match op {
+                        .IntAddChecked | .IntAddNoWrap => {
+                            let sum = mk_nat_bin(mut env, "Nat.add", a, b)?
+                            let hi = env.mk_nat_lit(uint_max_big(w)) catch { e => fail lk(e) }
+                            let ok = mk_nat_bin(mut env, "Nat.le", sum, hi)?
+                            emit_ob(mut env, tc, mut obs, "overflow_add_bb${blk.id}_i${ip}_$seq", "u$w add no overflow", binders.view_of(), ok, def, orig)?
+                            seq += 1; sum
+                        }
+                        .IntSubChecked | .IntSubNoWrap => {
+                            let ok = mk_nat_bin(mut env, "Nat.le", b, a)?
+                            emit_ob(mut env, tc, mut obs, "underflow_sub_bb${blk.id}_i${ip}_$seq", "u$w sub no underflow", binders.view_of(), ok, def, orig)?
+                            seq += 1
+                            mk_nat_bin(mut env, "Nat.sub", a, b)?
+                        }
+                        .IntMulChecked | .IntMulNoWrap => {
+                            let prod = mk_nat_bin(mut env, "Nat.mul", a, b)?
+                            let hi = env.mk_nat_lit(uint_max_big(w)) catch { e => fail lk(e) }
+                            let ok = mk_nat_bin(mut env, "Nat.le", prod, hi)?
+                            emit_ob(mut env, tc, mut obs, "overflow_mul_bb${blk.id}_i${ip}_$seq", "u$w mul no overflow", binders.view_of(), ok, def, orig)?
+                            seq += 1; prod
+                        }
+                        .IntAddWrap => {
+                            let s = mk_nat_bin(mut env, "Nat.add", a, b)?
+                            let mv = env.mk_nat_lit(std.bigint.BigInt.one().shl(w.to_u64())) catch { e => fail lk(e) }
+                            mk_nat_bin(mut env, "Nat.mod", s, mv)?
+                        }
+                        .IntMulWrap => {
+                            let p = mk_nat_bin(mut env, "Nat.mul", a, b)?
+                            let mv = env.mk_nat_lit(std.bigint.BigInt.one().shl(w.to_u64())) catch { e => fail lk(e) }
+                            mk_nat_bin(mut env, "Nat.mod", p, mv)?
+                        }
+                        .IntDivChecked | .IntDivNonZero => {
+                            let z = env.mk_nat_u64(0) catch { e => fail lk(e) }
+                            let ok = mk_nat_bin(mut env, "Nat.lt", z, b)?
+                            emit_ob(mut env, tc, mut obs, "nonzero_div_bb${blk.id}_i${ip}_$seq", "div by nonzero", binders.view_of(), ok, def, orig)?
+                            seq += 1; mk_nat_bin(mut env, "Nat.div", a, b)?
+                        }
+                        .IntRemChecked | .IntRemNonZero => {
+                            let z = env.mk_nat_u64(0) catch { e => fail lk(e) }
+                            let ok = mk_nat_bin(mut env, "Nat.lt", z, b)?
+                            emit_ob(mut env, tc, mut obs, "nonzero_rem_bb${blk.id}_i${ip}_$seq", "rem by nonzero", binders.view_of(), ok, def, orig)?
+                            seq += 1; mk_nat_bin(mut env, "Nat.mod", a, b)?
+                        }
+                        // Bitwise ops live in the EXACT SAME pCIC model (no Arith/Bv wall, no LowMaskNz!).
+                        .BitAnd => mk_nat_bin(mut env, "Nat.land", a, b)?
+                        .BitOr => mk_nat_bin(mut env, "Nat.lor", a, b)?
+                        .BitXor => mk_nat_bin(mut env, "Nat.xor", a, b)?
+                        .ShlChecked | .ShlInRange => {
+                            let we = env.mk_nat_u64(w.to_u64()) catch { e => fail lk(e) }
+                            let ok = mk_nat_bin(mut env, "Nat.lt", b, we)?
+                            emit_ob(mut env, tc, mut obs, "shl_range_bb${blk.id}_i${ip}_$seq", "shl < $w", binders.view_of(), ok, def, orig)?
+                            seq += 1
+                            let sh = mk_nat_bin(mut env, "Nat.shiftLeft", a, b)?
+                            let mv = env.mk_nat_lit(std.bigint.BigInt.one().shl(w.to_u64())) catch { e => fail lk(e) }
+                            mk_nat_bin(mut env, "Nat.mod", sh, mv)?
+                        }
+                        .ShrChecked | .ShrInRange => {
+                            let we = env.mk_nat_u64(w.to_u64()) catch { e => fail lk(e) }
+                            let ok = mk_nat_bin(mut env, "Nat.lt", b, we)?
+                            emit_ob(mut env, tc, mut obs, "shr_range_bb${blk.id}_i${ip}_$seq", "shr < $w", binders.view_of(), ok, def, orig)?
+                            seq += 1; mk_nat_bin(mut env, "Nat.shiftRight", a, b)?
+                        }
+                        .Eq => mk_nat_bin(mut env, "Nat.beq", a, b)?
+                        .Ne => mk_bool_not(mut env, mk_nat_bin(mut env, "Nat.beq", a, b)?)?
+                        .Le => mk_nat_bin(mut env, "Nat.ble", a, b)?
+                        .Ge => mk_nat_bin(mut env, "Nat.ble", b, a)?
+                        .Lt => {
+                            let sc = req_const(mut env, "Nat.succ", [])?
+                            let sa = env.mk_app(sc, a) catch { e => fail lk(e) }
+                            mk_nat_bin(mut env, "Nat.ble", sa, b)?
+                        }
+                        .Gt => {
+                            let sc = req_const(mut env, "Nat.succ", [])?
+                            let sb = env.mk_app(sc, b) catch { e => fail lk(e) }
+                            mk_nat_bin(mut env, "Nat.ble", sb, a)?
+                        }
+                        _ => fail .Unsupported { fn_name, detail: "uint binary op in BIR->pCIC" }
+                    }
+                    regs[dst.to_u64()] = .Some(rv)
+                }
+                .MakeStruct { dst, struct_hash, fields } => {
+                    let _ = model_bir_type(mut env, mut budget, m, type_names, fn_name, f.reg_types[dst.to_u64()], 0)?
+                    let raw_nm = type_names.get_cloned(struct_hash) ?? "S$struct_hash"
+                    let mk = req_const(mut env, "Types.${sanitize_ident(raw_nm)}.mk", [])?
+                    let fvs: Vec<proof.ExprId> = []
+                    for r in fields { fvs.push(get_reg(fn_name, regs.view_of(), r)?) }
+                    regs[dst.to_u64()] = .Some(env.mk_app_slice(mk, fvs.view_of()) catch { e => fail lk(e) })
+                }
+                .MakeEnum { dst, enum_hash, variant_idx, fields } => {
+                    let _ = model_bir_type(mut env, mut budget, m, type_names, fn_name, f.reg_types[dst.to_u64()], 0)?
+                    let .Some((ed, _)) = blood.proof.bir.find_bir_enum(m, enum_hash) else {
+                        fail .Unsupported { fn_name, detail: "unknown enum $enum_hash" }
+                    }
+                    let raw_nm = type_names.get_cloned(enum_hash) ?? "E$enum_hash"
+                    let vn = sanitize_ident(ed.variants[variant_idx.to_u64()].name)
+                    let mk = req_const(mut env, "Types.${sanitize_ident(raw_nm)}.$vn", [])?
+                    let fvs: Vec<proof.ExprId> = []
+                    for r in fields { fvs.push(get_reg(fn_name, regs.view_of(), r)?) }
+                    regs[dst.to_u64()] = .Some(env.mk_app_slice(mk, fvs.view_of()) catch { e => fail lk(e) })
+                }
+                .ExtractField { dst, base, field_idx, .. } => {
+                    let bv = get_reg(fn_name, regs.view_of(), base)?
+                    let bty = f.reg_types[base.to_u64()]
+                    let sname = match m.types[bty.to_u64()] {
+                        .Struct { def: sd } => "Types.${sanitize_ident(type_names.get_cloned(sd) ?? "S$sd")}"
+                        .Tuple { .. } => "Prod"
+                        _ => fail .Unsupported { fn_name, detail: "ExtractField non-struct" }
+                    }
+                    let sn = env.intern_dotted(sname)
+                    regs[dst.to_u64()] = .Some(env.mk_proj(sn, field_idx.to_u32(), bv) catch { e => fail lk(e) })
+                }
+                .LoadPlace { dst, place } => {
+                    let ri = place.root.to_u64()
+                    let cur = slots[ri] ?? fail .UninitRead { fn_name, detail: "slot ${place.root}" }
+                    let cur_ty = f.slots[ri].ty
+                    for pr in place.projections {
+                        match pr {
+                            .Field { field_idx, .. } => {
+                                let .Struct { def: sd } = m.types[cur_ty.to_u64()] else {
+                                    fail .Unsupported { fn_name, detail: "Field proj on non-struct" }
+                                }
+                                let .Some(si) = blood.proof.bir.find_bir_struct(m, sd) else {
+                                    fail .Unsupported { fn_name, detail: "unknown struct $sd" }
+                                }
+                                let sn = env.intern_dotted("Types.${sanitize_ident(type_names.get_cloned(sd) ?? "S$sd")}")
+                                cur = env.mk_proj(sn, field_idx.to_u32(), cur) catch { e => fail lk(e) }
+                                cur_ty = m.structs[si].fields[field_idx].ty
+                            }
+                            .Index { index, .. } => {
+                                let .Slice { elem } = m.types[cur_ty.to_u64()] else {
+                                    fail .Unsupported { fn_name, detail: "Index proj on non-slice" }
+                                }
+                                let ix = get_reg(fn_name, regs.view_of(), index)?
+                                let nat_e = req_const(mut env, "Nat", [])?
+                                let ll = req_const(mut env, "Blood.Core.listLen", [proof.LEVEL_ZERO])?
+                                let ln = env.mk_app_slice(ll, [nat_e, cur]) catch { e => fail lk(e) }
+                                let ok = mk_nat_bin(mut env, "Nat.lt", ix, ln)?
+                                emit_ob(mut env, tc, mut obs, "in_bounds_bb${blk.id}_i${ip}_$seq", "slice index < len", binders.view_of(), ok, def, orig)?
+                                seq += 1
+                                let gd = req_const(mut env, "Blood.Core.listGetD", [])?
+                                cur = env.mk_app_slice(gd, [cur, ix]) catch { e => fail lk(e) }
+                                add_type_range(mut env, mut tc, mut binders, m, elem, "elem_$seq", cur, options.emit_int_ranges)?
+                                cur_ty = elem
+                            }
+                            _ => fail .Unsupported { fn_name, detail: "place projection in BIR->pCIC" }
+                        }
+                    }
+                    regs[dst.to_u64()] = .Some(cur)
+                }
+                .StorePlace { place, src } => {
+                    if place.projections.len() != 0 { fail .Unsupported { fn_name, detail: "projected StorePlace in BIR->pCIC" } }
+                    slots[place.root.to_u64()] = .Some(get_reg(fn_name, regs.view_of(), src)?)
+                }
+                .TakeSlot { dst, slot } => {
+                    let v = slots[slot.to_u64()] ?? fail .UninitRead { fn_name, detail: "TakeSlot $slot" }
+                    regs[dst.to_u64()] = .Some(v)
+                    slots[slot.to_u64()] = .None
+                }
+                .DropSlot { slot } => {
+                    if !blood.proof.bir.is_trivial_drop_type(m, f.slots[slot.to_u64()].ty, 0) {
+                        fail .Unsupported { fn_name, detail: "DropSlot on non-trivial type" }
+                    }
+                    slots[slot.to_u64()] = .None
+                }
+                .SliceLen { dst, place } => {
+                    if place.projections.len() != 0 { fail .Unsupported { fn_name, detail: "projected SliceLen" } }
+                    let sv = slots[place.root.to_u64()] ?? fail .UninitRead { fn_name, detail: "SliceLen slot" }
+                    let nat_e = req_const(mut env, "Nat", [])?
+                    let ll = req_const(mut env, "Blood.Core.listLen", [proof.LEVEL_ZERO])?
+                    regs[dst.to_u64()] = .Some(env.mk_app_slice(ll, [nat_e, sv]) catch { e => fail lk(e) })
+                }
+                .Call { dst, callee, args: cargs } => {
+                    // Modular-by-default: caller NEVER sees callee's body!
+                    let cname = blood.proof.bir.bir_label(labels, callee)
+                    let .Some(cc) = callees.get_cloned(cname) else {
+                        fail .MissingCalleeContract { caller: fn_name, callee: cname }
+                    }
+                    let avals: Vec<proof.ExprId> = []
+                    for ca in cargs {
+                        match ca {
+                            .ByValue { reg, convention } => {
+                                if convention is .Inout { fail .Unsupported { fn_name, detail: "inout ByValue" } }
+                                avals.push(get_reg(fn_name, regs.view_of(), reg)?)
+                            }
+                            .ByPlace { place, .. } => {
+                                if place.projections.len() != 0 { fail .Unsupported { fn_name, detail: "projected ByPlace arg" } }
+                                avals.push(slots[place.root.to_u64()] ?? fail .UninitRead { fn_name, detail: "call arg slot" })
+                            }
+                        }
+                    }
+                    let cshort = sanitize_ident(cname)
+                    let cpre = env.mk_app_slice(cc.pre, avals.view_of()) catch { e => fail lk(e) }
+                    emit_ob(mut env, tc, mut obs, "call_${cshort}_pre_$seq", "precondition of $cname", binders.view_of(), cpre, def, orig)?
+                    let post_args: Vec<proof.ExprId> = avals.clone()
+                    for ai in 0..cargs.len() {
+                        if cargs[ai] is .ByPlace { place, convention: .Inout } {
+                            let sty_i = f.slots[place.root.to_u64()].ty
+                            let sty = model_bir_type(mut env, mut budget, m, type_names, fn_name, sty_i, 0)?
+                            let onm = "call_${seq}_out_${ai}"
+                            let ov = add_var(mut env, mut tc, mut binders, onm, sty)?
+                            add_type_range(mut env, mut tc, mut binders, m, sty_i, onm, ov, options.emit_int_ranges)?
+                            slots[place.root.to_u64()] = .Some(ov)
+                            post_args.push(ov)
+                        }
+                    }
+                    let rty_i = f.reg_types[dst.to_u64()]
+                    let rty = model_bir_type(mut env, mut budget, m, type_names, fn_name, rty_i, 0)?
+                    let rnm = "call_${seq}_ret"
+                    let rv = add_var(mut env, mut tc, mut binders, rnm, rty)?
+                    add_type_range(mut env, mut tc, mut binders, m, rty_i, rnm, rv, options.emit_int_ranges)?
+                    post_args.push(rv)
+                    let cpost = env.mk_app_slice(cc.post, post_args.view_of()) catch { e => fail lk(e) }
+                    add_hyp(mut env, mut tc, mut binders, "call_${seq}_post", cpost)?
+                    regs[dst.to_u64()] = .Some(rv)
+                    push_uniq_str(mut callees_used, cname)
+                    seq += 1
+                }
+                other => fail .Unsupported { fn_name, detail: "op ${compiler.bir_op_name(other)}" }
+            }
+        }
+
+        match blk.term {
+            .Jump { target } => {
+                let .Some(tp) = find_bb(f, target) else { fail .Unsupported { fn_name, detail: "missing bb$target" } }
+                let nl: Option<(u64, Option<proof.ExprId>)> = if active_loop is .Some((ali, _)) && !loops[ali].body_mask[tp] { .None } else { active_loop }
+                work.push(LFrame { bb_pos: tp, slots: move slots, regs: move regs, binders: move binders, active_loop: nl, steps })
+            }
+            .Branch { cond, then_bb, else_bb, .. } => {
+                let .Some(tp) = find_bb(f, then_bb) else { fail .Unsupported { fn_name, detail: "missing bb$then_bb" } }
+                let .Some(ep) = find_bb(f, else_bb) else { fail .Unsupported { fn_name, detail: "missing bb$else_bb" } }
+                let cv = get_reg(fn_name, regs.view_of(), cond)?
+                let bt = binders.clone(); add_hyp(mut env, mut tc, mut bt, "br_bb${blk.id}_t", mk_bool_eq(mut env, cv, true)?)?
+                let be = move binders; add_hyp(mut env, mut tc, mut be, "br_bb${blk.id}_f", mk_bool_eq(mut env, cv, false)?)?
+                let nlt: Option<(u64, Option<proof.ExprId>)> = if active_loop is .Some((ali, _)) && !loops[ali].body_mask[tp] { .None } else { active_loop }
+                let nle: Option<(u64, Option<proof.ExprId>)> = if active_loop is .Some((ali, _)) && !loops[ali].body_mask[ep] { .None } else { active_loop }
+                work.push(LFrame { bb_pos: ep, slots: slots.clone(), regs: regs.clone(), binders: move be, active_loop: nle, steps })
+                work.push(LFrame { bb_pos: tp, slots: move slots, regs: move regs, binders: move bt, active_loop: nlt, steps })
+            }
+            .Return { value, origin } => {
+                let rv = get_reg(fn_name, regs.view_of(), value)?
+                let pargs: Vec<proof.ExprId> = entry_params.clone()
+                for p in f.params {
+                    if p.convention is .Inout {
+                        let ov = slots[p.slot.to_u64()] ?? fail .UninitRead { fn_name, detail: "inout exit slot ${p.slot}" }
+                        pargs.push(ov)
+                    }
+                }
+                pargs.push(rv)
+                let post_app = env.mk_app_slice(contract.post, pargs.view_of()) catch { e => fail lk(e) }
+                let nm = if ret_seq == 0 { "returns" } else { "returns_$ret_seq" }
+                emit_ob(mut env, tc, mut obs, nm, "postcondition", binders.view_of(), post_app, def, origin)?
+                ret_seq += 1
+            }
+            .Trap { kind, origin } => {
+                let fe = req_const(mut env, "False", [])?
+                let kn = blood.proof.bir.trap_kind_name(kind)
+                emit_ob(mut env, tc, mut obs, "no_trap_bb${blk.id}_$seq", "trap $kn unreachable", binders.view_of(), fe, def, origin)?
+                seq += 1
+            }
+            .Switch { .. } => fail .Unsupported { fn_name, detail: "Switch in BIR->pCIC (next step)" }
+            .Interrupt { .. } => fail .Unsupported { fn_name, detail: "Interrupt terminator" }
+        }
+    }
+    LoweredNeeds { fn_name, obligations: move obs, callees_used }
+}
