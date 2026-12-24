@@ -299,7 +299,7 @@ typedef struct WinShell {
     HCURSOR           hcursor;
     uint32_t          last_mods;
     uint16_t          pending_high_surrogate;
-    bool              consumed_f11;
+    uint16_t          consumed_keys; // Bitmask of win_consumable_key_bit() for suppressed initial presses.
     int32_t           pending_char_key;
     int32_t           pending_char_sc;
     char              title[256];
@@ -601,6 +601,19 @@ static inline bool win_is_alt_numpad(uint32_t vk, uint32_t mods, bool altgr) {
         && vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9
         && (mods & UI_MOD_OPT) != 0u
         && (mods & (UI_MOD_CMD | UI_MOD_CTRL)) == 0u;
+}
+
+// Tracks keys whose initial press may be consumed by the shell/OS (bare F11, Alt+F4, bare
+// Alt+Space, Alt+Numpad digits) so repeats and key-ups keep the initial press decision even if
+// modifiers change before release.
+static inline uint16_t win_consumable_key_bit(uint32_t vk) {
+    if (vk == VK_F11) return (uint16_t)(1u << 0);
+    if (vk == VK_F4) return (uint16_t)(1u << 1);
+    if (vk == VK_SPACE) return (uint16_t)(1u << 2);
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
+        return (uint16_t)(1u << (3u + (vk - VK_NUMPAD0)));
+    }
+    return 0u;
 }
 
 int32_t ui_win_mapvk_char_to_scalar(uint32_t raw) {
@@ -1119,8 +1132,13 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         case WM_SYSCHAR: {
             bool altgr = win_is_altgr();
             uint32_t mods = win_current_mods();
-            // Match WM_SYSKEYDOWN: only bare Alt+Space reaches DefWindowProcW (SC_KEYMENU).
-            if (!altgr && !(wp == (WPARAM)L' ' && win_is_bare_alt(mods, altgr))) return 0;
+            bool is_repeat = win_repeat_mod(lp) != 0u;
+            bool space_consumed = (s->consumed_keys & win_consumable_key_bit(VK_SPACE)) != 0u;
+            // Match WM_SYSKEYDOWN: only bare Alt+Space (and repeats of a consumed press) reaches
+            // DefWindowProcW (SC_KEYMENU). AltGr text arrives via WM_CHAR, and win_is_bare_alt rejects it.
+            if (!(wp == (WPARAM)L' ' && win_is_bare_alt(mods, altgr) && (!is_repeat || space_consumed))) {
+                return 0;
+            }
             return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
         }
 
@@ -1271,7 +1289,7 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
         case WM_KILLFOCUS:
             s->pending_high_surrogate = 0u;
-            s->consumed_f11 = false;
+            s->consumed_keys = 0u;
             win_clear_pending_char(s);
             if (s->focused) {
                 s->focused = false;
@@ -1371,23 +1389,37 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             maybe_push_mods(s, mods, ts);
             bool altgr = win_is_altgr();
             int32_t sc = win_lparam_scancode(lp);
-            if (vk == VK_F4 && (mods & UI_MOD_OPT) != 0u) {
-                win_clear_pending_char(s);
-                return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp); // Let Alt+F4 trigger WM_CLOSE
-            }
-            if (vk == VK_SPACE && win_is_bare_alt(mods, altgr)) {
-                win_clear_pending_char(s);
-                return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp); // Preserve Alt+Space system menu
-            }
-            if (vk == VK_F11) {
-                if (mods == 0u) {
-                    win_clear_pending_char(s);
-                    s->consumed_f11 = true;
-                    uint64_t self = s->self_handle;
-                    if (self != 0uLL) (void)blood_ui_toggle_fullscreen(self);
-                    return 0;
+            bool is_repeat = win_repeat_mod(lp) != 0u;
+            uint16_t cbit = win_consumable_key_bit(vk);
+            if (cbit != 0u) {
+                if (is_repeat) {
+                    // Keep the initial press's consumed decision across auto-repeats and modifier changes.
+                    if ((s->consumed_keys & cbit) != 0u) {
+                        win_clear_pending_char(s);
+                        if (vk == VK_F11) return 0;
+                        return msg == WM_SYSKEYDOWN ? def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp) : 0;
+                    }
+                } else {
+                    s->consumed_keys &= (uint16_t)~cbit;
+                    if ((vk == VK_F4 && (mods & UI_MOD_OPT) != 0u)
+                        || (vk == VK_SPACE && win_is_bare_alt(mods, altgr))) {
+                        s->consumed_keys |= cbit;
+                        win_clear_pending_char(s);
+                        return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp); // Alt+F4 / Alt+Space
+                    }
+                    if (vk == VK_F11 && mods == 0u) {
+                        s->consumed_keys |= cbit;
+                        win_clear_pending_char(s);
+                        uint64_t self = s->self_handle;
+                        if (self != 0uLL) (void)blood_ui_toggle_fullscreen(self);
+                        return 0;
+                    }
+                    if (win_is_alt_numpad(vk, mods, altgr)) {
+                        s->consumed_keys |= cbit;
+                        win_clear_pending_char(s);
+                        return msg == WM_SYSKEYDOWN ? def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp) : 0;
+                    }
                 }
-                s->consumed_f11 = false;
             }
             int32_t named = ui_win_vk_to_key(vk);
             if (named != 0) {
@@ -1432,26 +1464,24 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             uint64_t ts = mono_ns();
             uint32_t vk = (uint32_t)wp;
             uint32_t mods = win_current_mods();
-            bool altgr = win_is_altgr();
             int32_t sc = win_lparam_scancode(lp);
             maybe_push_mods(s, mods, ts);
             if (s->pending_char_sc == sc) win_clear_pending_char(s);
-            if (vk == VK_F11 && s->consumed_f11) {
-                s->consumed_f11 = false;
+            uint16_t cbit = win_consumable_key_bit(vk);
+            if (cbit != 0u && (s->consumed_keys & cbit) != 0u) {
+                s->consumed_keys &= (uint16_t)~cbit;
                 return msg == WM_SYSKEYUP ? def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp) : 0;
             }
-            if (!win_is_alt_numpad(vk, mods, altgr)) {
-                int32_t key = ui_win_vk_to_key(vk);
-                if (key == 0) key = win_vk_base_scalar(vk);
-                if (key != 0) {
-                    (void)push_event_shell(s, (HostEvent){
-                        .kind = UI_EV_KEY_UP,
-                        .mods = mods,
-                        .a = key,
-                        .b = sc,
-                        .t_ns = ts,
-                    });
-                }
+            int32_t key = ui_win_vk_to_key(vk);
+            if (key == 0) key = win_vk_base_scalar(vk);
+            if (key != 0) {
+                (void)push_event_shell(s, (HostEvent){
+                    .kind = UI_EV_KEY_UP,
+                    .mods = mods,
+                    .a = key,
+                    .b = sc,
+                    .t_ns = ts,
+                });
             }
             return msg == WM_SYSKEYUP ? def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp) : 0;
         }
@@ -2371,7 +2401,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
     }
     if (s->headless) s->custom_headless = true;
     s->pending_high_surrogate = 0u;
-    s->consumed_f11 = false;
+    s->consumed_keys = 0u;
     win_clear_pending_char(s);
     s->last_mods = 0u;
     s->ime_cursor = (UiImeCursor){ 0 };

@@ -1081,11 +1081,16 @@ static bool test_clipboard_utf8(void) {
 // -----------------------------------------------------------------------------
 static WNDPROC g_kp_prev_wndproc = NULL;
 static int g_kp_sc_keymenu_count = 0;
+static int g_kp_sc_close_count = 0;
 
 static LRESULT CALLBACK kp_syscommand_spy_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_SYSCOMMAND && (wp & 0xFFF0u) == SC_KEYMENU) {
         g_kp_sc_keymenu_count++;
         return 0; // Avoid entering a blocking modal system-menu loop during smoke tests.
+    }
+    if (msg == WM_SYSCOMMAND && (wp & 0xFFF0u) == SC_CLOSE) {
+        g_kp_sc_close_count++;
+        return 0;
     }
     return CallWindowProcW(g_kp_prev_wndproc, hwnd, msg, wp, lp);
 }
@@ -1111,6 +1116,7 @@ static bool test_live_key_parity(void) {
     BYTE kbd[256];
 
     g_kp_sc_keymenu_count = 0;
+    g_kp_sc_close_count = 0;
     g_kp_prev_wndproc = (WNDPROC)SetWindowLongPtrW(khw, GWLP_WNDPROC, (LONG_PTR)kp_syscommand_spy_proc);
 
     // 1. Overlapping Shift+2 ('@') and Shift+3 ('#'), releasing '2' before '3', preserves EV_TEXT.a.
@@ -1125,9 +1131,9 @@ static bool test_live_key_parity(void) {
     (void)SendMessageW(khw, WM_KEYUP, (WPARAM)'2', (LPARAM)(uintptr_t)(0xC0000001u | (0x03u << 16)));
     (void)SendMessageW(khw, WM_KEYUP, (WPARAM)'3', (LPARAM)(uintptr_t)(0xC0000001u | (0x04u << 16)));
     uint64_t n = blood_ui_poll(kh, 0uLL, evs, 32uLL);
-    HostEvent seq[8];
+    HostEvent seq[16];
     uint64_t sn = 0uLL;
-    for (uint64_t i = 0uLL; i < n && sn < 8uLL; i++) {
+    for (uint64_t i = 0uLL; i < n && sn < 16uLL; i++) {
         if (evs[i].kind == UI_INBOX_EV_KEY || evs[i].kind == UI_INBOX_EV_TEXT || evs[i].kind == UI_EV_KEY_UP) {
             seq[sn++] = evs[i];
         }
@@ -1138,92 +1144,161 @@ static bool test_live_key_parity(void) {
         && (seq[2].kind == UI_EV_KEY_UP && seq[2].mods == UI_MOD_SHIFT && seq[2].a == '2' && seq[2].b == 0x03)
         && (seq[3].kind == UI_EV_KEY_UP && seq[3].mods == UI_MOD_SHIFT && seq[3].a == '3' && seq[3].b == 0x04);
 
-    // 2. Shift+F11 is not consumed as fullscreen, so releasing F11 after Shift still emits UI_EV_KEY_UP;
-    // bare F11 toggles fullscreen and suppresses both EV_KEY and its matching UI_EV_KEY_UP.
-    (void)SendMessageW(khw, WM_KEYDOWN, (WPARAM)VK_F11, (LPARAM)(uintptr_t)((0x57u << 16) | 1u));
+    // 2. Initial F11 decision persists across auto-repeats and modifier changes:
+    // - Shift+F11 -> release Shift -> repeat F11 does NOT toggle fullscreen and keeps UI_EV_KEY_UP.
+    // - Bare F11 -> repeat -> press Shift -> repeat -> release F11 stays fullscreen and emits no key events.
+    LPARAM f11_dn = (LPARAM)(uintptr_t)((0x57u << 16) | 1u);
+    LPARAM f11_rep = (LPARAM)(uintptr_t)((1u << 30) | (0x57u << 16) | 1u);
+    LPARAM f11_up = (LPARAM)(uintptr_t)(0xC0000001u | (0x57u << 16));
+    DWORD style_init = (DWORD)GetWindowLongPtrW(khw, GWL_STYLE) & WS_OVERLAPPEDWINDOW;
+    (void)SendMessageW(khw, WM_KEYDOWN, (WPARAM)VK_F11, f11_dn);
     memset(kbd, 0, sizeof(kbd));
     (void)SetKeyboardState(kbd);
-    (void)SendMessageW(khw, WM_KEYUP, (WPARAM)VK_F11, (LPARAM)(uintptr_t)(0xC0000001u | (0x57u << 16)));
-    (void)SendMessageW(khw, WM_KEYDOWN, (WPARAM)VK_F11, (LPARAM)(uintptr_t)((0x57u << 16) | 1u));
-    (void)SendMessageW(khw, WM_KEYUP, (WPARAM)VK_F11, (LPARAM)(uintptr_t)(0xC0000001u | (0x57u << 16)));
-    (void)SendMessageW(khw, WM_KEYDOWN, (WPARAM)VK_F11, (LPARAM)(uintptr_t)((0x57u << 16) | 1u));
-    (void)SendMessageW(khw, WM_KEYUP, (WPARAM)VK_F11, (LPARAM)(uintptr_t)(0xC0000001u | (0x57u << 16)));
-    // Also verify Numpad2 keeps base key '2' and Alt+Numpad KF_UP WM_CHAR leaves EV_TEXT.a == 0.
+    (void)SendMessageW(khw, WM_KEYDOWN, (WPARAM)VK_F11, f11_rep);
+    DWORD style_after_shift_rep = (DWORD)GetWindowLongPtrW(khw, GWL_STYLE) & WS_OVERLAPPEDWINDOW;
+    (void)SendMessageW(khw, WM_KEYUP, (WPARAM)VK_F11, f11_up);
+
+    (void)SendMessageW(khw, WM_KEYDOWN, (WPARAM)VK_F11, f11_dn);
+    (void)SendMessageW(khw, WM_KEYDOWN, (WPARAM)VK_F11, f11_rep);
+    DWORD style_after_bare_rep = (DWORD)GetWindowLongPtrW(khw, GWL_STYLE) & WS_OVERLAPPEDWINDOW;
+    kbd[VK_SHIFT] = 0x80u;
+    kbd[VK_LSHIFT] = 0x80u;
+    (void)SetKeyboardState(kbd);
+    (void)SendMessageW(khw, WM_KEYDOWN, (WPARAM)VK_F11, f11_rep);
+    (void)SendMessageW(khw, WM_KEYUP, (WPARAM)VK_F11, f11_up);
+    memset(kbd, 0, sizeof(kbd));
+    (void)SetKeyboardState(kbd);
+    (void)SendMessageW(khw, WM_KEYDOWN, (WPARAM)VK_F11, f11_dn);
+    (void)SendMessageW(khw, WM_KEYUP, (WPARAM)VK_F11, f11_up);
+    DWORD style_restored = (DWORD)GetWindowLongPtrW(khw, GWL_STYLE) & WS_OVERLAPPEDWINDOW;
+
+    // Plain Numpad2 keeps base key '2' and still emits UI_EV_KEY_UP even if Alt is pressed before
+    // release; KF_UP WM_CHAR leaves EV_TEXT.a == 0 even with a printable scancode (0x12 = 'E').
     (void)SendMessageW(khw, WM_KEYDOWN, (WPARAM)VK_NUMPAD2, (LPARAM)(uintptr_t)((0x50u << 16) | 1u));
     (void)SendMessageW(khw, WM_CHAR, (WPARAM)L'2', (LPARAM)(uintptr_t)((0x50u << 16) | 1u));
-    (void)SendMessageW(khw, WM_CHAR, (WPARAM)0x00E9u, (LPARAM)(uintptr_t)(0xC0000001u | (0x38u << 16)));
+    (void)SendMessageW(khw, WM_CHAR, (WPARAM)0x00E9u, (LPARAM)(uintptr_t)(0xC0000001u | (0x12u << 16)));
+    kbd[VK_MENU] = 0x80u;
+    kbd[VK_LMENU] = 0x80u;
+    (void)SetKeyboardState(kbd);
+    (void)SendMessageW(khw, WM_SYSKEYUP, (WPARAM)VK_NUMPAD2, (LPARAM)(uintptr_t)(0xC0000001u | (1u << 29) | (0x50u << 16)));
     n = blood_ui_poll(kh, 0uLL, evs, 32uLL);
     sn = 0uLL;
-    for (uint64_t i = 0uLL; i < n && sn < 8uLL; i++) {
+    for (uint64_t i = 0uLL; i < n && sn < 16uLL; i++) {
         if (evs[i].kind == UI_INBOX_EV_KEY || evs[i].kind == UI_INBOX_EV_TEXT || evs[i].kind == UI_EV_KEY_UP) {
             seq[sn++] = evs[i];
         }
     }
-    bool f11_shift_ok = (sn == 4uLL)
+    bool f11_shift_ok = (sn == 6uLL)
+        && (style_init != 0u && style_after_shift_rep == style_init && style_after_bare_rep == 0u && style_restored == style_init)
         && (seq[0].kind == UI_INBOX_EV_KEY && seq[0].mods == UI_MOD_SHIFT && seq[0].a == UI_KEY_F11 && seq[0].b == 0x57)
-        && (seq[1].kind == UI_EV_KEY_UP && seq[1].mods == 0u && seq[1].a == UI_KEY_F11 && seq[1].b == 0x57)
-        && (seq[2].kind == UI_INBOX_EV_TEXT && seq[2].a == '2' && seq[2].b == '2')
-        && (seq[3].kind == UI_INBOX_EV_TEXT && seq[3].a == 0 && seq[3].b == 0x00E9);
+        && (seq[1].kind == UI_INBOX_EV_KEY && seq[1].mods == UI_MOD_REPEAT && seq[1].a == UI_KEY_F11 && seq[1].b == 0x57)
+        && (seq[2].kind == UI_EV_KEY_UP && seq[2].mods == 0u && seq[2].a == UI_KEY_F11 && seq[2].b == 0x57)
+        && (seq[3].kind == UI_INBOX_EV_TEXT && seq[3].a == '2' && seq[3].b == '2')
+        && (seq[4].kind == UI_INBOX_EV_TEXT && seq[4].a == 0 && seq[4].b == 0x00E9)
+        && (seq[5].kind == UI_EV_KEY_UP && seq[5].mods == UI_MOD_OPT && seq[5].a == '2' && seq[5].b == 0x50);
 
-    // 3. Alt+F, Alt+Numpad6 (suppressed), Alt+Shift+Space, Win+Alt+Space, and bare Alt+Space.
+    // 3. Alt+F, Alt+Numpad (both release orders + overlapping digits), Alt+F4, Alt+Shift+Space
+    // (including release Shift + repeat), Win+Alt+Space, and bare Alt+Space (both release orders).
     LPARAM alt_f_lp = (LPARAM)(uintptr_t)((1u << 29) | (0x21u << 16) | 1u);
+    LPARAM alt_f4_dn = (LPARAM)(uintptr_t)((1u << 29) | (0x3Eu << 16) | 1u);
+    LPARAM alt_f4_up = (LPARAM)(uintptr_t)(0xC0000001u | (1u << 29) | (0x3Eu << 16));
+    LPARAM f4_up = (LPARAM)(uintptr_t)(0xC0000001u | (0x3Eu << 16));
     LPARAM alt_sp_lp = (LPARAM)(uintptr_t)((1u << 29) | (0x39u << 16) | 1u);
-    LPARAM alt_np_dn = (LPARAM)(uintptr_t)((1u << 29) | (0x4Du << 16) | 1u);
-    LPARAM alt_np_up = (LPARAM)(uintptr_t)(0xC0000001u | (1u << 29) | (0x4Du << 16));
+    LPARAM alt_sp_rep = (LPARAM)(uintptr_t)((1u << 30) | (1u << 29) | (0x39u << 16) | 1u);
+    LPARAM alt_sp_up = (LPARAM)(uintptr_t)(0xC0000001u | (1u << 29) | (0x39u << 16));
+    LPARAM sp_up = (LPARAM)(uintptr_t)(0xC0000001u | (0x39u << 16));
+    LPARAM alt_np6_dn = (LPARAM)(uintptr_t)((1u << 29) | (0x4Du << 16) | 1u);
+    LPARAM alt_np6_up = (LPARAM)(uintptr_t)(0xC0000001u | (1u << 29) | (0x4Du << 16));
+    LPARAM alt_np5_dn = (LPARAM)(uintptr_t)((1u << 29) | (0x4Cu << 16) | 1u);
+    LPARAM np5_up = (LPARAM)(uintptr_t)(0xC0000001u | (0x4Cu << 16));
     memset(kbd, 0, sizeof(kbd));
     kbd[VK_MENU] = 0x80u;
     kbd[VK_LMENU] = 0x80u;
     (void)SetKeyboardState(kbd);
     (void)SendMessageW(khw, WM_SYSKEYDOWN, (WPARAM)'F', alt_f_lp);
     (void)SendMessageW(khw, WM_SYSCHAR, (WPARAM)L'f', alt_f_lp);
-    (void)SendMessageW(khw, WM_SYSKEYDOWN, (WPARAM)VK_NUMPAD6, alt_np_dn);
-    (void)SendMessageW(khw, WM_SYSKEYUP, (WPARAM)VK_NUMPAD6, alt_np_up);
+    // Alt+Numpad6 released while Alt held; Alt+Numpad5 released AFTER Alt is released.
+    (void)SendMessageW(khw, WM_SYSKEYDOWN, (WPARAM)VK_NUMPAD6, alt_np6_dn);
+    (void)SendMessageW(khw, WM_SYSKEYDOWN, (WPARAM)VK_NUMPAD5, alt_np5_dn);
+    (void)SendMessageW(khw, WM_SYSKEYUP, (WPARAM)VK_NUMPAD6, alt_np6_up);
+    // Alt+F4 pressed and released (once with Alt held, once after Alt released): no EV_KEY / KEY_UP.
+    (void)SendMessageW(khw, WM_SYSKEYDOWN, (WPARAM)VK_F4, alt_f4_dn);
+    (void)SendMessageW(khw, WM_SYSKEYUP, (WPARAM)VK_F4, alt_f4_up);
+    (void)SendMessageW(khw, WM_SYSKEYDOWN, (WPARAM)VK_F4, alt_f4_dn);
+    memset(kbd, 0, sizeof(kbd));
+    (void)SetKeyboardState(kbd);
+    (void)SendMessageW(khw, WM_KEYUP, (WPARAM)VK_NUMPAD5, np5_up);
+    (void)SendMessageW(khw, WM_KEYUP, (WPARAM)VK_F4, f4_up);
     int km_after_alt_f = g_kp_sc_keymenu_count;
 
-    // Alt+Shift+Space emits EV_KEY and suppresses WM_SYSCHAR (no SC_KEYMENU).
+    // Alt+Shift+Space -> release Shift -> repeat -> release Space: stays unconsumed (no SC_KEYMENU).
+    kbd[VK_MENU] = 0x80u;
+    kbd[VK_LMENU] = 0x80u;
     kbd[VK_SHIFT] = 0x80u;
     kbd[VK_LSHIFT] = 0x80u;
     (void)SetKeyboardState(kbd);
     (void)SendMessageW(khw, WM_SYSKEYDOWN, (WPARAM)VK_SPACE, alt_sp_lp);
     (void)SendMessageW(khw, WM_SYSCHAR, (WPARAM)L' ', alt_sp_lp);
+    kbd[VK_SHIFT] = 0u;
+    kbd[VK_LSHIFT] = 0u;
+    (void)SetKeyboardState(kbd);
+    (void)SendMessageW(khw, WM_SYSKEYDOWN, (WPARAM)VK_SPACE, alt_sp_rep);
+    (void)SendMessageW(khw, WM_SYSCHAR, (WPARAM)L' ', alt_sp_rep);
+    (void)SendMessageW(khw, WM_SYSKEYUP, (WPARAM)VK_SPACE, alt_sp_up);
     int km_after_alt_shift_sp = g_kp_sc_keymenu_count;
 
     // Win+Alt+Space emits EV_KEY and suppresses WM_SYSCHAR (no SC_KEYMENU).
-    kbd[VK_SHIFT] = 0u;
-    kbd[VK_LSHIFT] = 0u;
     kbd[VK_LWIN] = 0x80u;
     (void)SetKeyboardState(kbd);
     (void)SendMessageW(khw, WM_SYSKEYDOWN, (WPARAM)VK_SPACE, alt_sp_lp);
     (void)SendMessageW(khw, WM_SYSCHAR, (WPARAM)L' ', alt_sp_lp);
     int km_after_win_alt_sp = g_kp_sc_keymenu_count;
 
-    // Bare Alt+Space does not emit EV_KEY and forwards WM_SYSCHAR to DefWindowProcW (SC_KEYMENU).
+    // Bare Alt+Space forwards WM_SYSCHAR (SC_KEYMENU) and suppresses EV_KEY + UI_EV_KEY_UP in both
+    // release orders (Alt still held, and Alt released before Space).
     kbd[VK_LWIN] = 0u;
     (void)SetKeyboardState(kbd);
     (void)SendMessageW(khw, WM_SYSKEYDOWN, (WPARAM)VK_SPACE, alt_sp_lp);
     (void)SendMessageW(khw, WM_SYSCHAR, (WPARAM)L' ', alt_sp_lp);
+    (void)SendMessageW(khw, WM_SYSKEYUP, (WPARAM)VK_SPACE, alt_sp_up);
+    (void)SendMessageW(khw, WM_SYSKEYDOWN, (WPARAM)VK_SPACE, alt_sp_lp);
     int km_after_bare_alt_sp = g_kp_sc_keymenu_count;
 
-    // Extended-bit scancode survives on named EV_KEY (VK_DELETE = 0x153).
+    // Release Space after Alt is up; also verify WM_KILLFOCUS clears consumed_keys and extended
+    // scancode survives on named EV_KEY (VK_DELETE = 0x153).
     memset(kbd, 0, sizeof(kbd));
     (void)SetKeyboardState(kbd);
+    (void)SendMessageW(khw, WM_KEYUP, (WPARAM)VK_SPACE, sp_up);
+    // Consumed Alt+Numpad5 cleared by WM_KILLFOCUS does not suppress a later key-up.
+    kbd[VK_MENU] = 0x80u;
+    kbd[VK_LMENU] = 0x80u;
+    (void)SetKeyboardState(kbd);
+    (void)SendMessageW(khw, WM_SYSKEYDOWN, (WPARAM)VK_NUMPAD5, alt_np5_dn);
+    memset(kbd, 0, sizeof(kbd));
+    (void)SetKeyboardState(kbd);
+    (void)SendMessageW(khw, WM_KILLFOCUS, 0, 0);
+    (void)SendMessageW(khw, WM_KEYUP, (WPARAM)VK_NUMPAD5, np5_up);
     (void)SendMessageW(khw, WM_KEYDOWN, (WPARAM)VK_DELETE, (LPARAM)(uintptr_t)((0x153u << 16) | 1u));
     (void)SendMessageW(khw, WM_KEYUP, (WPARAM)'A', (LPARAM)(uintptr_t)(0xC0000001u | (0x1Eu << 16)));
 
     n = blood_ui_poll(kh, 0uLL, evs, 32uLL);
     sn = 0uLL;
-    for (uint64_t i = 0uLL; i < n && sn < 8uLL; i++) {
+    for (uint64_t i = 0uLL; i < n && sn < 16uLL; i++) {
         if (evs[i].kind == UI_INBOX_EV_KEY || evs[i].kind == UI_INBOX_EV_TEXT || evs[i].kind == UI_EV_KEY_UP) {
             seq[sn++] = evs[i];
         }
     }
-    bool alt_ok = (sn == 5uLL)
+    bool alt_ok = (sn == 8uLL)
         && (seq[0].kind == UI_INBOX_EV_KEY && seq[0].mods == UI_MOD_OPT && seq[0].a == 'f' && seq[0].b == 0x21)
         && (seq[1].kind == UI_INBOX_EV_KEY && seq[1].mods == (UI_MOD_OPT | UI_MOD_SHIFT) && seq[1].a == UI_KEY_SPACE && seq[1].b == 0x39)
-        && (seq[2].kind == UI_INBOX_EV_KEY && seq[2].mods == (UI_MOD_OPT | UI_MOD_CTRL) && seq[2].a == UI_KEY_SPACE && seq[2].b == 0x39)
-        && (seq[3].kind == UI_INBOX_EV_KEY && seq[3].mods == 0u && seq[3].a == UI_KEY_DELETE && seq[3].b == 0x153)
-        && (seq[4].kind == UI_EV_KEY_UP && seq[4].mods == 0u && seq[4].a == 'a' && seq[4].b == 0x1E)
-        && (km_after_alt_f == 0 && km_after_alt_shift_sp == 0 && km_after_win_alt_sp == 0 && km_after_bare_alt_sp == 1);
+        && (seq[2].kind == UI_INBOX_EV_KEY && seq[2].mods == (UI_MOD_OPT | UI_MOD_REPEAT) && seq[2].a == UI_KEY_SPACE && seq[2].b == 0x39)
+        && (seq[3].kind == UI_EV_KEY_UP && seq[3].mods == UI_MOD_OPT && seq[3].a == UI_KEY_SPACE && seq[3].b == 0x39)
+        && (seq[4].kind == UI_INBOX_EV_KEY && seq[4].mods == (UI_MOD_OPT | UI_MOD_CTRL) && seq[4].a == UI_KEY_SPACE && seq[4].b == 0x39)
+        && (seq[5].kind == UI_EV_KEY_UP && seq[5].mods == 0u && seq[5].a == '5' && seq[5].b == 0x4C)
+        && (seq[6].kind == UI_INBOX_EV_KEY && seq[6].mods == 0u && seq[6].a == UI_KEY_DELETE && seq[6].b == 0x153)
+        && (seq[7].kind == UI_EV_KEY_UP && seq[7].mods == 0u && seq[7].a == 'a' && seq[7].b == 0x1E)
+        && (km_after_alt_f == 0 && km_after_alt_shift_sp == 0 && km_after_win_alt_sp == 0 && km_after_bare_alt_sp == 1)
+        && (g_kp_sc_close_count == 2);
 
     if (g_kp_prev_wndproc) {
         (void)SetWindowLongPtrW(khw, GWLP_WNDPROC, (LONG_PTR)g_kp_prev_wndproc);
@@ -1234,9 +1309,9 @@ static bool test_live_key_parity(void) {
 
     bool ok = rollover_ok && f11_shift_ok && alt_ok;
     if (!ok) {
-        fprintf(stderr, "smoke_shell_win[key_parity]: rollover=%d f11_shift=%d alt=%d (sn=%llu km=%d/%d/%d/%d)\n",
+        fprintf(stderr, "smoke_shell_win[key_parity]: rollover=%d f11_shift=%d alt=%d (sn=%llu km=%d/%d/%d/%d close=%d)\n",
                 rollover_ok, f11_shift_ok, alt_ok, (unsigned long long)sn,
-                km_after_alt_f, km_after_alt_shift_sp, km_after_win_alt_sp, km_after_bare_alt_sp);
+                km_after_alt_f, km_after_alt_shift_sp, km_after_win_alt_sp, km_after_bare_alt_sp, g_kp_sc_close_count);
     }
     return ok;
 }
