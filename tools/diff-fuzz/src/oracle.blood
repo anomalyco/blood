@@ -1,0 +1,1153 @@
+/// Step execution, output normalization, warm-vs-oracle comparison, cache-layer bisection,
+/// step-history shrinking, and parallel orchestration for `diff-fuzz --incremental`.
+namespace diff_fuzz
+
+priv const MAX_CAPTURED_TEXT: u64 = 4000
+
+@derive(std.Json)
+priv struct IncrementalChoiceJson {
+    priv name: str
+    priv refusal: str = ""
+    priv observation: Option<ObsJson> = .None
+    priv cached: bool = false
+}
+
+@derive(std.Json)
+priv struct IncrementalTestJson {
+    priv ok: bool = false
+    priv passed: u64 = 0
+    priv failed: u64 = 0
+    priv skipped: u64 = 0
+    priv refused: u64 = 0
+    priv cached: u64 = 0
+    priv executed: u64 = 0
+    priv choices: Vec<IncrementalChoiceJson> = []
+    priv refusals: Vec<RefusalJson> = []
+}
+
+@derive(std.Json)
+priv struct LintSpanJson {
+    priv file: str = ""
+    priv line: u64 = 0
+}
+
+@derive(std.Json)
+priv struct LintFindingJson {
+    priv rule: str = ""
+    priv span: Option<LintSpanJson> = .None
+}
+
+@derive(std.Json)
+priv struct LintReportJson {
+    priv count: u64 = 0
+    priv warnings: u64 = 0
+    priv advice: u64 = 0
+    priv findings: Vec<LintFindingJson> = []
+}
+
+priv struct ProcessResult {
+    priv exit: str
+    priv timed_out: bool
+    priv stdout: str
+    priv stderr: str
+}
+
+priv fn is_hex_byte(byte: u8) -> bool {
+    (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f') || (byte >= 'A' && byte <= 'F')
+}
+
+/// Replaces `0x<hex>` addresses (such as ASLR backtrace frames) with `<ADDR>` while keeping
+/// surrounding blame, trap, and diagnostic text intact.
+priv fn scrub_hex_addresses(text: str) -> str {
+    let out = ""
+    let index: u64 = 0
+    let length = text.len()
+    while index < length {
+        if index + 2 < length && text.byte(index) == '0' && (text.byte(index + 1) == 'x' || text.byte(index + 1) == 'X') && is_hex_byte(text.byte(index + 2)) {
+            let end = index + 2
+            while end < length && is_hex_byte(text.byte(end)) {
+                end += 1
+            }
+            out.push("<ADDR>")
+            index = end
+        } else {
+            let start = index
+            index += 1
+            while index < length && text.byte(index) != '0' {
+                index += 1
+            }
+            out.push(text[start..index])
+        }
+    }
+    out
+}
+
+priv fn truncate_text(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let end = limit
+    // Step back to a UTF-8 leading byte so slicing never splits a multi-byte scalar.
+    while end > 0 && (text.byte(end) & 0xC0) == 0x80 {
+        end -= 1
+    }
+    let shortened = text[0..end].clone()
+    shortened.push("...[truncated]")
+    shortened
+}
+
+priv fn normalize_text(text: str, context: PathContext) -> str {
+    let replaced = if context.workspace.len() > 0 {
+        std.text.replace(text, context.workspace, "<WS>")
+    } else {
+        text.clone()
+    }
+    let without_slot = if context.slot.len() > 0 {
+        std.text.replace(replaced, context.slot, "<SLOT>")
+    } else {
+        replaced
+    }
+    truncate_text(scrub_hex_addresses(without_slot), MAX_CAPTURED_TEXT)
+}
+
+priv fn last_json_line(text: str) -> str {
+    let trimmed = text.trim()
+    if trimmed.starts_with("{") && trimmed.ends_with("}") {
+        return trimmed.clone()
+    }
+    let lines = std.text.lines(text)
+    let index = lines.len()
+    while index > 0 {
+        index -= 1
+        let line = lines[index].trim()
+        if line.starts_with("{") && line.ends_with("}") {
+            return line.clone()
+        }
+    }
+    trimmed.clone()
+}
+
+priv fn extract_diagnostic_lines(text: str, context: PathContext) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in std.text.lines(text) {
+        let line = raw.trim()
+        if line.starts_with("[") || line.starts_with("error:") {
+            out.push(normalize_text(line, context))
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn parse_check_observation(raw_stdout: str, raw_stderr: str, exit_ok: bool, exit_text: str, context: PathContext) -> (Option<bool>, Vec<str>) {
+    let payload = last_json_line(raw_stdout)
+    let diagnostics: Vec<str> = []
+    if (try std.json.decode<CheckObjJson>(payload)) is .Ok(parsed) {
+        for item in parsed.diagnostics {
+            let head = if item.code.len() > 0 && item.message.len() > 0 {
+                "${first_line_trim(item.code)}: ${first_line_trim(item.message)}"
+            } else if item.message.len() > 0 {
+                first_line_trim(item.message)
+            } else {
+                first_line_trim(item.code)
+            }
+            diagnostics.push(normalize_text(head, context))
+        }
+        if diagnostics.len() == 0 && !parsed.ok {
+            let fallback = pick_line(parsed.message, parsed.why, parsed.error, raw_stderr, "", "")
+            if fallback.len() > 0 { diagnostics.push(normalize_text(fallback, context)) }
+        }
+        diagnostics.sort()
+        return (.Some(parsed.ok), diagnostics)
+    }
+    if (try std.json.decode<CheckStrJson>(payload)) is .Ok(parsed) {
+        for item in parsed.diagnostics {
+            diagnostics.push(normalize_text(first_line_trim(item), context))
+        }
+        if diagnostics.len() == 0 && !parsed.ok {
+            let fallback = pick_line(parsed.message, parsed.why, parsed.error, raw_stderr, "", "")
+            if fallback.len() > 0 { diagnostics.push(normalize_text(fallback, context)) }
+        }
+        diagnostics.sort()
+        return (.Some(parsed.ok), diagnostics)
+    }
+    let verdict = parse_check_json(exit_ok, exit_text, payload, raw_stderr)
+    if verdict.message.len() > 0 {
+        diagnostics.push(normalize_text(verdict.message, context))
+    }
+    (.Some(verdict.ok), diagnostics)
+}
+
+priv fn fill_test_observation(mut observation: Observation, raw_stdout: str, raw_stderr: str, context: PathContext) {
+    let payload = last_json_line(raw_stdout)
+    if (try std.json.decode<IncrementalTestJson>(payload)) is .Ok(parsed) {
+        // A stage-check refusal JSON omits `choices` and `passed`; distinguish it from a real test
+        // receipt when `ok` is false and both `choices` and `refusals` are empty.
+        let looks_like_test = parsed.ok || parsed.choices.len() > 0 || parsed.refusals.len() > 0 || payload.contains("\"choices\"")
+        if looks_like_test {
+            observation.parsed_ok = .Some(parsed.ok)
+            observation.passed = parsed.passed
+            observation.failed = parsed.failed
+            observation.skipped = parsed.skipped
+            observation.refused = parsed.refused
+            observation.cached = parsed.cached
+            observation.executed = parsed.executed
+            let verdicts: Vec<str> = Vec.with_capacity(parsed.choices.len())
+            for choice in parsed.choices {
+                let state = if choice.refusal.len() > 0 {
+                    "refused"
+                } else {
+                    match choice.observation {
+                        .Some(observed) => {
+                            if observed.stop == "Complete" || observed.detail.len() == 0 {
+                                observed.stop.clone()
+                            } else {
+                                "${observed.stop}:${normalize_text(first_line_trim(observed.detail), context)}"
+                            }
+                        }
+                        .None => "missing"
+                    }
+                }
+                verdicts.push("${choice.name}=$state")
+            }
+            verdicts.sort()
+            let refusals: Vec<str> = Vec.with_capacity(parsed.refusals.len())
+            for refusal in parsed.refusals {
+                refusals.push("${refusal.name}:${normalize_text(first_line_trim(refusal.why), context)}")
+            }
+            refusals.sort()
+            observation.test_verdicts = verdicts
+            observation.refusals = refusals
+            return
+        }
+    }
+    let exit_ok = observation.command_exit == "code(0)"
+    let (parsed_ok, diagnostics) = parse_check_observation(raw_stdout, raw_stderr, exit_ok, observation.command_exit, context)
+    observation.parsed_ok = parsed_ok
+    observation.diagnostics = diagnostics
+}
+
+priv fn fill_lint_observation(mut observation: Observation, raw_stdout: str, raw_stderr: str, context: PathContext) {
+    let payload = last_json_line(raw_stdout)
+    if payload.contains("\"findings\"") && (try std.json.decode<LintReportJson>(payload)) is .Ok(parsed) {
+        observation.parsed_ok = .Some(true)
+        observation.lint_count = parsed.count
+        observation.lint_warnings = parsed.warnings
+        observation.lint_advice = parsed.advice
+        let findings: Vec<str> = Vec.with_capacity(parsed.findings.len())
+        for finding in parsed.findings {
+            let site = match finding.span {
+                .Some(span) => "${normalize_text(span.file, context)}:${span.line}"
+                .None => ":0"
+            }
+            findings.push("${finding.rule}@$site")
+        }
+        findings.sort()
+        observation.lint_findings = findings
+        return
+    }
+    let exit_ok = observation.command_exit == "code(0)"
+    let (parsed_ok, diagnostics) = parse_check_observation(raw_stdout, raw_stderr, exit_ok, observation.command_exit, context)
+    observation.parsed_ok = parsed_ok
+    observation.diagnostics = diagnostics
+}
+
+priv fn run_isolated_process(
+    program: str,
+    args: [str],
+    workdir: str,
+    env: Vec<str>,
+    timeout_sec: u64,
+) -> ProcessResult needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(program)
+    if workdir.len() > 0 {
+        std.sys.in_dir(mut command, workdir)
+    }
+    for arg in args {
+        std.sys.arg(mut command, arg)
+    }
+    command.env = .Some(env.clone())
+    let clamped = clamp_wall_sec(timeout_sec)
+    std.sys.timeout(mut command, clamped * 1_000_000_000)
+    let output = try {
+        std.sys.Process.run_status(command)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .TimedOut {
+                return ProcessResult { exit: "timeout", timed_out: true, stdout: "", stderr: "timed out after ${clamped}s" }
+            }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    if output.timed_out {
+        return ProcessResult { exit: "timeout", timed_out: true, stdout: output.stdout, stderr: output.stderr }
+    }
+    ProcessResult {
+        exit: exit_label(output.status),
+        timed_out: false,
+        stdout: output.stdout,
+        stderr: output.stderr,
+    }
+}
+
+priv fn file_blake3_hex(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.len() == 0 || !std.sys.Fs.exists(path)? { return "" }
+    let bytes = std.sys.Fs.read(path)?
+    let digest = std.hash.blake3(bytes.view_of())
+    std.enc.hex_str(digest)
+}
+
+priv fn step_path_context(dirs: SlotDirs, step: EditStep) -> PathContext {
+    let workspace = std.path.join(dirs.root, step.workspace)
+    let output_name = step_output_name(step.verb)
+    let header_name = step_header_name(step.verb)
+    let output = if output_name.len() > 0 { std.path.join(dirs.outputs, output_name) } else { "" }
+    let header = if header_name.len() > 0 { std.path.join(dirs.outputs, header_name) } else { "" }
+    PathContext { slot: dirs.root.clone(), workspace, output, header }
+}
+
+priv fn build_blood_args(verb: StepVerb, context: PathContext) -> Vec<str> {
+    match verb {
+        .Build { entry, args, .. } => {
+            let out: Vec<str> = ["build"]
+            for arg in args { out.push(expand_placeholders(arg, context)) }
+            if entry.len() > 0 { out.push(entry.clone()) }
+            out.push("-o")
+            out.push(context.output.clone())
+            out
+        }
+        .BuildLib { entry, kind, args, header_name, .. } => {
+            let out: Vec<str> = ["build"]
+            if entry.len() > 0 { out.push(entry.clone()) }
+            for arg in args { out.push(expand_placeholders(arg, context)) }
+            out.push("--emit")
+            out.push(lib_kind_name(kind))
+            if header_name.len() > 0 {
+                out.push("--emit-header")
+                out.push(context.header.clone())
+            }
+            out.push("-o")
+            out.push(context.output.clone())
+            out
+        }
+        .Test(args) => {
+            let out: Vec<str> = ["--json", "test"]
+            for arg in args { out.push(expand_placeholders(arg, context)) }
+            out
+        }
+        .Run(args) => {
+            let out: Vec<str> = ["run"]
+            for arg in args { out.push(expand_placeholders(arg, context)) }
+            out
+        }
+        .Check(args) => {
+            let out: Vec<str> = ["--json", "check"]
+            for arg in args { out.push(expand_placeholders(arg, context)) }
+            out
+        }
+        .Lint(args) => {
+            let out: Vec<str> = ["lint", "--json"]
+            for arg in args { out.push(expand_placeholders(arg, context)) }
+            out
+        }
+    }
+}
+
+priv fn minimal_runtime_env(config: IncrementalConfig, dirs: SlotDirs) -> Vec<str> {
+    [
+        "PATH=${config.tools.path_env}",
+        "LANG=C.UTF-8",
+        "LC_ALL=C.UTF-8",
+        "HOME=${dirs.home}",
+        "TMPDIR=${dirs.temp}",
+    ]
+}
+
+priv fn execute_step(
+    config: IncrementalConfig,
+    dirs: SlotDirs,
+    context: PathContext,
+    step: EditStep,
+    arm: ArmKind,
+    ablation: Option<CacheLayer>,
+) -> Observation needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if ablation is .Some(layer) {
+        apply_cache_layer(layer, dirs, context.workspace)?
+    }
+    let env = build_isolated_env(config, dirs, context, step, arm, ablation)
+    let args = build_blood_args(step.verb, context)
+    let ran = run_isolated_process(config.tools.compiler, args.view_of(), context.workspace, env, config.timeout_sec)?
+    let observation = Observation {
+        verb: step_verb_name(step.verb),
+        command_exit: ran.exit.clone(),
+        timed_out: ran.timed_out,
+    }
+    let exit_ok = ran.exit == "code(0)"
+    let run_timeout = if config.timeout_sec < 30 { config.timeout_sec } else { 30 }
+    match step.verb {
+        .Build { run, .. } => {
+            if exit_ok {
+                observation.artifact_hash = file_blake3_hex(context.output)?
+                if run is .Execute {
+                    let empty: Vec<str> = []
+                    let child = run_isolated_process(context.output, empty.view_of(), dirs.root, minimal_runtime_env(config, dirs), run_timeout)?
+                    observation.run_exit = child.exit
+                    observation.run_stdout = normalize_text(child.stdout, context)
+                    observation.run_stderr = normalize_text(child.stderr, context)
+                }
+            } else {
+                let combined = "${ran.stdout}\n${ran.stderr}"
+                observation.diagnostics = extract_diagnostic_lines(combined, context)
+                observation.command_stderr = normalize_text(combined, context)
+            }
+        }
+        .BuildLib { kind, header_name, driver_c, .. } => {
+            if exit_ok {
+                observation.artifact_hash = file_blake3_hex(context.output)?
+                if header_name.len() > 0 && std.sys.Fs.exists(context.header)? {
+                    let raw_header = std.sys.Fs.read_text(context.header) ?? "<non-utf8-header>"
+                    observation.header_text = normalize_text(raw_header, context)
+                }
+                if driver_c.len() > 0 && config.tools.c_compiler.len() > 0 {
+                    let driver_source = std.path.join(dirs.temp, "driver.c")
+                    let driver_binary = std.path.join(dirs.temp, "driver${std.os.EXE_SUFFIX}")
+                    std.sys.Fs.remove_tree(driver_binary)?
+                    std.sys.write_text(driver_source, expand_placeholders(driver_c, context))?
+                    let compile_args: Vec<str> = ["-O1", "-I${dirs.outputs}", driver_source, context.output.clone()]
+                    match kind {
+                        .Cdylib => compile_args.push("-Wl,-rpath,${dirs.outputs}")
+                        .Staticlib => {
+                            compile_args.push("-lpthread")
+                            compile_args.push("-ldl")
+                            compile_args.push("-lm")
+                        }
+                    }
+                    compile_args.push("-o")
+                    compile_args.push(driver_binary.clone())
+                    let compiled = run_isolated_process(config.tools.c_compiler, compile_args.view_of(), dirs.root, minimal_runtime_env(config, dirs), run_timeout)?
+                    observation.driver_compile_exit = compiled.exit.clone()
+                    if compiled.exit == "code(0)" {
+                        let empty: Vec<str> = []
+                        let child = run_isolated_process(driver_binary, empty.view_of(), dirs.root, minimal_runtime_env(config, dirs), run_timeout)?
+                        observation.run_exit = child.exit
+                        observation.run_stdout = normalize_text(child.stdout, context)
+                        observation.run_stderr = normalize_text(child.stderr, context)
+                    } else {
+                        observation.run_stderr = normalize_text("${compiled.stdout}\n${compiled.stderr}", context)
+                    }
+                }
+            } else {
+                let combined = "${ran.stdout}\n${ran.stderr}"
+                observation.diagnostics = extract_diagnostic_lines(combined, context)
+                observation.command_stderr = normalize_text(combined, context)
+            }
+        }
+        .Test => fill_test_observation(mut observation, ran.stdout, ran.stderr, context)
+        .Run => {
+            observation.command_stdout = normalize_text(ran.stdout, context)
+            observation.command_stderr = normalize_text(ran.stderr, context)
+        }
+        .Check => {
+            let (parsed_ok, diagnostics) = parse_check_observation(ran.stdout, ran.stderr, exit_ok, ran.exit, context)
+            observation.parsed_ok = parsed_ok
+            observation.diagnostics = diagnostics
+        }
+        .Lint => fill_lint_observation(mut observation, ran.stdout, ran.stderr, context)
+    }
+    observation
+}
+
+priv fn stop_daemon(config: IncrementalConfig, dirs: SlotDirs, workspace_dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let stop_step = EditStep { label: "stop", verb: .Check([]), daemon: .On }
+    let context = PathContext { slot: dirs.root.clone(), workspace: workspace_dir.clone(), output: "", header: "" }
+    let env = build_isolated_env(config, dirs, context, stop_step, .Warm, .None)
+    let workdir = if std.sys.Fs.exists(workspace_dir)? { workspace_dir.clone() } else { dirs.root.clone() }
+    let _ = run_isolated_process(config.tools.compiler, ["daemon", "stop"], workdir, env, 10)?
+}
+
+priv fn push_diff_str(mut diffs: Vec<str>, field: str, warm: str, oracle: str) {
+    if warm != oracle {
+        diffs.push("$field: warm=$warm oracle=$oracle")
+    }
+}
+
+priv fn push_diff_u64(mut diffs: Vec<str>, field: str, warm: u64, oracle: u64) {
+    if warm != oracle {
+        diffs.push("$field: warm=$warm oracle=$oracle")
+    }
+}
+
+priv fn push_diff_list(mut diffs: Vec<str>, field: str, warm: Vec<str>, oracle: Vec<str>) {
+    if warm != oracle {
+        diffs.push("$field: warm=[${std.text.join(warm, ", ")}] oracle=[${std.text.join(oracle, ", ")}]")
+    }
+}
+
+priv fn option_bool_label(value: Option<bool>) -> str {
+    match value {
+        .Some(flag) => if flag { "true" } else { "false" }
+        .None => "none"
+    }
+}
+
+/// Compares a warm observation against an oracle observation for semantic agreement.
+/// `cached` and `executed` are intentionally excluded; callers enforce `CacheCheck` separately.
+priv fn compare_observations(verb: StepVerb, warm: Observation, oracle: Observation) -> Vec<str> {
+    let diffs: Vec<str> = []
+    if warm.timed_out || oracle.timed_out {
+        diffs.push("timeout: warm=${warm.timed_out} oracle=${oracle.timed_out}")
+        return diffs
+    }
+    push_diff_str(mut diffs, "command_exit", warm.command_exit, oracle.command_exit)
+    match verb {
+        .Build => {
+            if warm.command_exit == "code(0)" && oracle.command_exit == "code(0)" {
+                push_diff_str(mut diffs, "run_exit", warm.run_exit, oracle.run_exit)
+                push_diff_str(mut diffs, "run_stdout", warm.run_stdout, oracle.run_stdout)
+                push_diff_str(mut diffs, "run_stderr", warm.run_stderr, oracle.run_stderr)
+            } else if warm.command_exit != "code(0)" && oracle.command_exit != "code(0)" {
+                push_diff_list(mut diffs, "diagnostics", warm.diagnostics, oracle.diagnostics)
+            }
+        }
+        .BuildLib => {
+            if warm.command_exit == "code(0)" && oracle.command_exit == "code(0)" {
+                push_diff_str(mut diffs, "header_text", warm.header_text, oracle.header_text)
+                push_diff_str(mut diffs, "driver_compile_exit", warm.driver_compile_exit, oracle.driver_compile_exit)
+                push_diff_str(mut diffs, "run_exit", warm.run_exit, oracle.run_exit)
+                push_diff_str(mut diffs, "run_stdout", warm.run_stdout, oracle.run_stdout)
+                push_diff_str(mut diffs, "run_stderr", warm.run_stderr, oracle.run_stderr)
+            } else if warm.command_exit != "code(0)" && oracle.command_exit != "code(0)" {
+                push_diff_list(mut diffs, "diagnostics", warm.diagnostics, oracle.diagnostics)
+            }
+        }
+        .Test => {
+            push_diff_str(mut diffs, "parsed_ok", option_bool_label(warm.parsed_ok), option_bool_label(oracle.parsed_ok))
+            push_diff_u64(mut diffs, "passed", warm.passed, oracle.passed)
+            push_diff_u64(mut diffs, "failed", warm.failed, oracle.failed)
+            push_diff_u64(mut diffs, "skipped", warm.skipped, oracle.skipped)
+            push_diff_u64(mut diffs, "refused", warm.refused, oracle.refused)
+            push_diff_list(mut diffs, "test_verdicts", warm.test_verdicts, oracle.test_verdicts)
+            push_diff_list(mut diffs, "refusals", warm.refusals, oracle.refusals)
+            push_diff_list(mut diffs, "diagnostics", warm.diagnostics, oracle.diagnostics)
+        }
+        .Run => {
+            push_diff_str(mut diffs, "command_stdout", warm.command_stdout, oracle.command_stdout)
+            push_diff_str(mut diffs, "command_stderr", warm.command_stderr, oracle.command_stderr)
+        }
+        .Check => {
+            push_diff_str(mut diffs, "parsed_ok", option_bool_label(warm.parsed_ok), option_bool_label(oracle.parsed_ok))
+            push_diff_list(mut diffs, "diagnostics", warm.diagnostics, oracle.diagnostics)
+        }
+        .Lint => {
+            push_diff_str(mut diffs, "parsed_ok", option_bool_label(warm.parsed_ok), option_bool_label(oracle.parsed_ok))
+            push_diff_u64(mut diffs, "lint_count", warm.lint_count, oracle.lint_count)
+            push_diff_u64(mut diffs, "lint_warnings", warm.lint_warnings, oracle.lint_warnings)
+            push_diff_u64(mut diffs, "lint_advice", warm.lint_advice, oracle.lint_advice)
+            push_diff_list(mut diffs, "lint_findings", warm.lint_findings, oracle.lint_findings)
+            push_diff_list(mut diffs, "diagnostics", warm.diagnostics, oracle.diagnostics)
+        }
+    }
+    diffs
+}
+
+priv fn step_mismatch_diffs(
+    step: EditStep,
+    warm: Observation,
+    oracle: Observation,
+    byte_check: ByteCheckMode,
+    routing_issues: Vec<str>,
+) -> Vec<str> {
+    let diffs = compare_observations(step.verb, warm, oracle)
+    if step.cache_check is .ForbidCached && warm.cached > 0 {
+        diffs.push("cached: expected 0 (forbid_cached), got ${warm.cached}")
+    }
+    if byte_check is .Strict && warm.artifact_hash.len() > 0 && oracle.artifact_hash.len() > 0 && warm.artifact_hash != oracle.artifact_hash {
+        diffs.push("artifact_hash: warm=${warm.artifact_hash} oracle=${oracle.artifact_hash}")
+    }
+    for issue in routing_issues {
+        diffs.push(issue.clone())
+    }
+    diffs
+}
+
+priv fn check_fixture_expectations(
+    step_index: u64,
+    step: EditStep,
+    oracle: Observation,
+    prior_observations: [Observation],
+    mut issues: Vec<str>,
+) {
+    let tag = "step[$step_index:${step.label}]"
+    let exit_ok = oracle.command_exit == "code(0)"
+    match step.expect {
+        .Any => ()
+        .Succeed => {
+            if !exit_ok {
+                let detail = if oracle.diagnostics.len() > 0 {
+                    oracle.diagnostics[0].clone()
+                } else if oracle.refusals.len() > 0 {
+                    oracle.refusals[0].clone()
+                } else {
+                    first_line_trim(oracle.command_stderr)
+                }
+                let suffix = if detail.len() > 0 { " (${truncate_text(detail, 180)})" } else { "" }
+                issues.push("$tag oracle expected success, got ${oracle.command_exit}$suffix")
+            }
+        }
+        .Fail => {
+            if exit_ok {
+                issues.push("$tag oracle expected failure, got code(0)")
+            }
+        }
+    }
+    if step.verb is .BuildLib { driver_c, .. } && exit_ok && driver_c.len() > 0 && oracle.driver_compile_exit != "code(0)" {
+        let detail = truncate_text(first_line_trim(oracle.run_stderr), 180)
+        let suffix = if detail.len() > 0 { " ($detail)" } else { "" }
+        issues.push("$tag C driver failed to compile: ${oracle.driver_compile_exit}$suffix")
+    }
+    if step.expected_exit is .Some(wanted) {
+        let actual = if step.verb is .Run { oracle.command_exit.clone() } else { oracle.run_exit.clone() }
+        if actual != "code($wanted)" {
+            issues.push("$tag oracle exit $actual != expected code($wanted)")
+        }
+    }
+    if step.compare is .CompareAndDifferFrom(earlier) && earlier < prior_observations.len() {
+        let delta = compare_observations(step.verb, oracle, prior_observations[earlier])
+        if delta.len() == 0 {
+            issues.push("$tag no-op fixture: oracle matches step[$earlier]")
+        }
+    }
+}
+
+priv fn run_oracle_arm(
+    config: IncrementalConfig,
+    slot_root: str,
+    step: EditStep,
+    snapshot: Vec<FileEntry>,
+    arm: ArmKind,
+) -> Observation needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dirs = create_slot_dirs(slot_root)?
+    defer { let _ = try std.sys.Fs.remove_tree(slot_root) }
+    let context = step_path_context(dirs, step)
+    apply_tree_edit(context.workspace, .Replace(snapshot.clone()), .Normal, context)?
+    execute_step(config, dirs, context, step, arm, .None)?
+}
+
+priv fn replay_warm_sequence(
+    config: IncrementalConfig,
+    slot_root: str,
+    steps: [EditStep],
+    final_ablation: Option<CacheLayer>,
+) -> (Observation, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let dirs = create_slot_dirs(slot_root)?
+    let used_daemon = false
+    let last_workspace = std.path.join(dirs.root, "ws")
+    defer {
+        if used_daemon { let _ = try stop_daemon(config, dirs, last_workspace) }
+        let _ = try std.sys.Fs.remove_tree(slot_root)
+    }
+    let last_observation = Observation {}
+    let last_routing: Vec<str> = []
+    let last_index = steps.len() - 1
+    for index in 0..steps.len() {
+        let step = steps[index]
+        if step.daemon is .On { used_daemon = true }
+        if step.pre_sleep_ms > 0 {
+            std.sys.Clock.sleep(std.time.millis(step.pre_sleep_ms.to_i64()))
+        }
+        let context = step_path_context(dirs, step)
+        last_workspace = context.workspace.clone()
+        apply_step_actions(step.actions.view_of(), dirs, context)?
+        apply_tree_edit(context.workspace, step.tree, step.write_mode, context)?
+        let ablation: Option<CacheLayer> = if index == last_index { final_ablation } else { .None }
+        let observation = execute_step(config, dirs, context, step, .Warm, ablation)?
+        if index == last_index {
+            last_routing = check_cache_routing(step.routing_check, dirs, context.workspace)?
+            last_observation = observation
+        }
+    }
+    (last_observation, last_routing)
+}
+
+priv fn bisect_failing_step(
+    config: IncrementalConfig,
+    case_scratch: str,
+    steps: [EditStep],
+    oracle: Observation,
+) -> Vec<AblationRecord> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let fail_index = steps.len() - 1
+    let failing = steps[fail_index]
+    let layers = plan_ablations(steps, fail_index)
+    let records: Vec<AblationRecord> = Vec.with_capacity(layers.len())
+    for index in 0..layers.len() {
+        let layer = layers[index]
+        let slot_root = std.path.join(case_scratch, "b$index")
+        let outcome = try {
+            let (warm, routing) = replay_warm_sequence(config, slot_root, steps, .Some(layer))?
+            let diffs = step_mismatch_diffs(failing, warm, oracle, config.byte_check, routing)
+            if diffs.len() == 0 {
+                AblationRecord { layer: cache_layer_name(layer), status: "FIXED", detail: "" }
+            } else {
+                AblationRecord { layer: cache_layer_name(layer), status: "STILL_FAILS", detail: truncate_text(diffs[0], 200) }
+            }
+        } catch {
+            std.sys.IoError { kind, path } => AblationRecord {
+                layer: cache_layer_name(layer),
+                status: "ERROR",
+                detail: "$path: $kind",
+            }
+        }
+        records.push(outcome)
+    }
+    records
+}
+
+@derive(Copy, Eq)
+priv enum FailureKind {
+    Semantic
+    Timeout
+}
+
+priv fn shrink_failing_history(
+    config: IncrementalConfig,
+    case_scratch: str,
+    materialized: [EditStep],
+    fail_index: u64,
+    oracle: Observation,
+    failure_kind: FailureKind,
+) -> (Vec<u64>, u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let failing = materialized[fail_index]
+    let state = ddmin_new(fail_index)
+    let probes: u64 = 0
+    while probes < config.max_shrink_steps {
+        let .Some(candidate) = ddmin_next(mut state) else { break }
+        let slot_root = std.path.join(case_scratch, "k$probes")
+        probes += 1
+        let subset = select_materialized_steps(materialized, candidate.view_of(), fail_index)
+        let holds = try {
+            let (warm, routing) = replay_warm_sequence(config, slot_root, subset.view_of(), .None)?
+            match failure_kind {
+                .Timeout => warm.timed_out
+                .Semantic => {
+                    if warm.timed_out {
+                        false
+                    } else {
+                        step_mismatch_diffs(failing, warm, oracle, config.byte_check, routing).len() > 0
+                    }
+                }
+            }
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        ddmin_record(mut state, holds)
+    }
+    let kept = ddmin_result(state)
+    kept.push(fail_index)
+    (kept, probes)
+}
+
+priv fn host_skip_reason(tools: HostTools, requirement: HostRequirement) -> str {
+    match requirement {
+        .Any => ""
+        .CCompiler => {
+            if std.os.windows() {
+                "requires POSIX host for C driver link flags"
+            } else if tools.c_compiler.len() == 0 {
+                "no C compiler (clang/cc) found on PATH"
+            } else {
+                ""
+            }
+        }
+        .LinuxX64 => if !(tools.platform is .LinuxX64) { "requires Linux x86_64 host" } else { "" }
+    }
+}
+
+priv fn output_file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    if path.len() == 0 { return .None }
+    let stat = std.sys.Fs.stat(path) ?? return .None
+    stat.file_id()
+}
+
+priv fn run_history_case_inner(
+    config: IncrementalConfig,
+    case_scratch: str,
+    history: HistoryCase,
+) -> CaseResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let result = CaseResult {
+        id: history.id.clone(),
+        family: history.family.clone(),
+        status: case_status_name(.Pass),
+        original_steps: history.steps.len(),
+    }
+    let skip_reason = host_skip_reason(config.tools, history.requirement)
+    if skip_reason.len() > 0 {
+        result.status = case_status_name(.Skipped)
+        result.skip_reason = skip_reason
+        return result
+    }
+    std.sys.Fs.remove_tree(case_scratch)?
+    std.sys.Fs.create_dir_mode(case_scratch, 0o700)?
+    let warm_root = std.path.join(case_scratch, "w")
+    let dirs = create_slot_dirs(warm_root)?
+    let used_daemon = false
+    let last_workspace = std.path.join(dirs.root, "ws")
+    defer {
+        if used_daemon { let _ = try stop_daemon(config, dirs, last_workspace) }
+        let _ = try std.sys.Fs.remove_tree(case_scratch)
+    }
+
+    let materialized = materialize_steps(history.steps.view_of())
+    let reference_observations: Vec<Observation> = Vec.with_capacity(history.steps.len())
+    let previous_output_id: Option<std.sys.FileId> = .None
+    let first_fail: Option<(u64, Observation)> = .None
+
+    for index in 0..history.steps.len() {
+        let step = history.steps[index]
+        if step.daemon is .On { used_daemon = true }
+        if step.pre_sleep_ms > 0 {
+            std.sys.Clock.sleep(std.time.millis(step.pre_sleep_ms.to_i64()))
+        }
+        let context = step_path_context(dirs, step)
+        last_workspace = context.workspace.clone()
+        apply_step_actions(step.actions.view_of(), dirs, context)?
+        apply_tree_edit(context.workspace, step.tree, step.write_mode, context)?
+        let warm = execute_step(config, dirs, context, step, .Warm, .None)?
+        let routing_issues = check_cache_routing(step.routing_check, dirs, context.workspace)?
+
+        let is_build = step.verb is .Build || step.verb is .BuildLib
+        if is_build && warm.command_exit == "code(0)" {
+            let current_id = output_file_id(context.output)
+            match step.hit_check {
+                .Any => ()
+                .RequireSameOutput => {
+                    if !std.os.windows() && (previous_output_id is .None || current_id != previous_output_id) {
+                        result.fixture_issues.push("step[$index:${step.label}] expected warm output hit (same file id)")
+                    }
+                }
+                .RequireNewOutput => {
+                    if !std.os.windows() && previous_output_id is .Some && current_id == previous_output_id {
+                        result.fixture_issues.push("step[$index:${step.label}] expected rebuilt output (new file id)")
+                    }
+                }
+            }
+            previous_output_id = current_id
+        }
+        if step.cache_check is .RequireCached(wanted) && warm.cached != wanted {
+            result.fixture_issues.push("step[$index:${step.label}] expected cached=$wanted, got ${warm.cached}")
+        }
+
+        if step.compare is .Skip {
+            check_fixture_expectations(index, step, warm, reference_observations.view_of(), mut result.fixture_issues)
+            if routing_issues.len() > 0 {
+                result.mismatches.push(StepMismatch {
+                    step_index: index,
+                    step_label: step.label.clone(),
+                    diffs: routing_issues,
+                    warm: warm.clone(),
+                    oracle: warm.clone(),
+                })
+                if first_fail is .None { first_fail = .Some((index, warm.clone())) }
+            }
+            reference_observations.push(warm)
+            continue
+        }
+
+        result.compared_steps += 1
+        let snapshot = workspace_snapshot_at(materialized.view_of(), index)
+        let primary_arm: ArmKind = if config.oracle is .Cold { .Cold } else { .Fresh }
+        let primary_slot = std.path.join(case_scratch, "f$index")
+        let oracle = run_oracle_arm(config, primary_slot, step, snapshot, primary_arm)?
+        let cold_vs_fresh: Vec<str> = []
+        if config.oracle is .Both {
+            let cold_slot = std.path.join(case_scratch, "c$index")
+            let cold = run_oracle_arm(config, cold_slot, step, snapshot, .Cold)?
+            cold_vs_fresh = compare_observations(step.verb, cold, oracle)
+            if cold_vs_fresh.len() > 0 {
+                result.oracle_diffs.push("step[$index:${step.label}] ${cold_vs_fresh[0]}")
+            }
+        }
+
+        check_fixture_expectations(index, step, oracle, reference_observations.view_of(), mut result.fixture_issues)
+        if warm.artifact_hash.len() > 0 && oracle.artifact_hash.len() > 0 && warm.artifact_hash != oracle.artifact_hash {
+            result.byte_diffs.push("step[$index:${step.label}] warm=${warm.artifact_hash} oracle=${oracle.artifact_hash}")
+        }
+        let diffs = step_mismatch_diffs(step, warm, oracle, config.byte_check, routing_issues)
+        if diffs.len() > 0 {
+            if first_fail is .None {
+                first_fail = .Some((index, oracle.clone()))
+            }
+            result.mismatches.push(StepMismatch {
+                step_index: index,
+                step_label: step.label.clone(),
+                diffs,
+                cold_vs_fresh,
+                warm,
+                oracle: oracle.clone(),
+            })
+        }
+        reference_observations.push(oracle)
+    }
+
+    if first_fail is .Some((fail_index, fail_oracle)) {
+        result.status = case_status_name(.Mismatch)
+        let kept: Vec<u64> = []
+        let failure_kind: FailureKind = if result.mismatches.len() > 0 && result.mismatches[0].warm.timed_out { .Timeout } else { .Semantic }
+        if config.shrink is .On && fail_index > 0 {
+            let (shrunk_kept, probes) = shrink_failing_history(config, case_scratch, materialized.view_of(), fail_index, fail_oracle, failure_kind)
+            kept = shrunk_kept
+            result.shrink_probes = probes
+        } else {
+            for index in 0..=fail_index { kept.push(index) }
+        }
+        result.shrunk_steps = kept.len()
+        result.kept_step_indices = kept.clone()
+        if config.bisect is .On {
+            let bisect_steps: Vec<EditStep> = Vec.with_capacity(kept.len())
+            for index in kept { bisect_steps.push(materialized[index].clone()) }
+            result.ablations = bisect_failing_step(config, case_scratch, bisect_steps.view_of(), fail_oracle)
+        }
+    } else if result.fixture_issues.len() > 0 {
+        result.status = case_status_name(.FixtureWarn)
+    } else if result.oracle_diffs.len() > 0 {
+        result.status = case_status_name(.OracleDiff)
+    }
+    result
+}
+
+priv fn run_history_case(
+    config: IncrementalConfig,
+    scratch: str,
+    slot_index: u64,
+    history: HistoryCase,
+) -> CaseResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let case_scratch = std.path.join(scratch, "s$slot_index")
+    let result = try {
+        run_history_case_inner(config, case_scratch, history)?
+    } catch {
+        std.sys.IoError { kind, path } => CaseResult {
+            id: history.id.clone(),
+            family: history.family.clone(),
+            status: case_status_name(.Error),
+            error: "$path: $kind",
+            original_steps: history.steps.len(),
+        }
+    }
+    let finished = std.sys.Clock.now()
+    result.elapsed_ms = if finished >= started { (finished - started) / 1_000_000 } else { 0 }
+    result
+}
+
+priv fn detect_host_platform(path_env: str) -> HostPlatform needs { std.sys.Process } {
+    if !(std.os.target() is .Linux) { return .Other }
+    let env: Vec<str> = ["PATH=$path_env", "LC_ALL=C"]
+    let ran = try {
+        run_isolated_process("uname", ["-m"], "", env, 5)?
+    } catch {
+        std.sys.IoError { .. } => return .Other
+    }
+    if ran.exit == "code(0)" && ran.stdout.trim() == "x86_64" { .LinuxX64 } else { .Other }
+}
+
+priv fn detect_c_compiler() -> str needs { std.sys.Env, std.sys.Fs } {
+    for candidate in ["clang", "clang-23", "cc", "gcc"] {
+        if std.sys.which(candidate, .BinaryOnly) is .Some(found) {
+            return std.path.resolve(found) ?? found
+        }
+    }
+    ""
+}
+
+priv fn filter_cases(cases: Vec<HistoryCase>, family_spec: str, filter_spec: str) -> Vec<HistoryCase> {
+    let families: Vec<str> = []
+    for raw in family_spec.split(",") {
+        let name = raw.trim()
+        if name.len() > 0 { families.push(name.clone()) }
+    }
+    let needle = filter_spec.trim()
+    let selected: Vec<HistoryCase> = []
+    for item in cases {
+        if families.len() > 0 && !families.contains(item.family) { continue }
+        if needle.len() > 0 && !item.id.contains(needle) { continue }
+        selected.push(item.clone())
+    }
+    selected
+}
+
+priv fn incremental_exit_code(summary: IncrementalSummary) -> u8 {
+    if summary.mismatched > 0 || summary.fixture_warnings > 0 || summary.errors > 0 { 1 } else { 0 }
+}
+
+priv fn render_incremental_summary(summary: IncrementalSummary) -> str {
+    let out = "diff-fuzz --incremental: oracle=${summary.oracle} seed=${summary.seed} total=${summary.total} passed=${summary.passed} mismatched=${summary.mismatched} oracle_diffs=${summary.oracle_diffs} fixture_warnings=${summary.fixture_warnings} skipped=${summary.skipped} errors=${summary.errors} compared_steps=${summary.compared_steps} byte_diffs=${summary.byte_diffs} elapsed=${format_elapsed(summary.elapsed_ms)}\n"
+    for item in summary.results {
+        if item.status == "MISMATCH" {
+            let first = if item.mismatches.len() > 0 && item.mismatches[0].diffs.len() > 0 {
+                "step[${item.mismatches[0].step_index}:${item.mismatches[0].step_label}] ${item.mismatches[0].diffs[0]}"
+            } else {
+                "mismatch"
+            }
+            out.push("  MISMATCH ${item.id} (${item.family}): $first")
+            if item.shrunk_steps > 0 {
+                out.push(" [steps ${item.original_steps}->${item.shrunk_steps}, probes=${item.shrink_probes}]")
+            }
+            if item.repro_dir.len() > 0 {
+                out.push(" repro=${item.repro_dir}")
+            }
+            out.push("\n")
+            let fixed: Vec<str> = []
+            for ablation in item.ablations {
+                if ablation.status == "FIXED" { fixed.push(ablation.layer.clone()) }
+            }
+            if item.ablations.len() > 0 {
+                let label = if fixed.len() > 0 { std.text.join(fixed, ",") } else { "none" }
+                out.push("    fixed_by: $label\n")
+            }
+        } else if item.status == "FIXTURE_WARN" {
+            out.push("  FIXTURE_WARN ${item.id}: ${std.text.join(item.fixture_issues, "; ")}\n")
+        } else if item.status == "ORACLE_DIFF" {
+            out.push("  ORACLE_DIFF ${item.id}: ${std.text.join(item.oracle_diffs, "; ")}\n")
+        } else if item.status == "ERROR" {
+            out.push("  ERROR ${item.id}: ${item.error}\n")
+        }
+    }
+    out
+}
+
+priv fn run_incremental_mode(options: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        let oracle = parse_oracle_mode(options.oracle)?
+        let all_cases = build_incremental_suite(options.seed, options.chains, options.chain_steps)
+        let selected = filter_cases(all_cases, options.family, options.filter)
+        if options.list {
+            let listing = ""
+            for item in selected {
+                listing.push("${item.family}\t${item.id}\t${item.steps.len()}\t${item.description}\n")
+            }
+            let bytes = std.bytes.of_str(listing)
+            std.sys.Stdio.write_out(bytes.view_of())?
+            return 0
+        }
+        if selected.len() == 0 {
+            fail Problem { message: "no incremental cases matched --family '${options.family}' --filter '${options.filter}'" }
+        }
+        let timeout_sec = if options.timeout == 0 { 60 } else { options.timeout }
+        let runner = runner_new(options.compiler, timeout_sec)?
+        let std_store_raw = options.std_store.trim()
+        let std_store = if std_store_raw.len() > 0 { std.path.resolve(std_store_raw)? } else { "" }
+        let path_env = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+        let tools = HostTools {
+            compiler: runner.driver,
+            std_store,
+            c_compiler: detect_c_compiler(),
+            path_env: path_env.clone(),
+            platform: detect_host_platform(path_env),
+        }
+        let jobs = if options.jobs == 0 { 1 } else { options.jobs }
+        let blood_jobs = if options.blood_jobs == 0 { 2 } else { options.blood_jobs }
+        let config = IncrementalConfig {
+            tools,
+            oracle,
+            bisect: if options.bisect { .On } else { .Off },
+            shrink: if options.no_shrink { .Off } else { .On },
+            byte_check: if options.strict_bytes { .Strict } else { .Report },
+            output_format: if options.json { .Json } else { .Text },
+            max_shrink_steps: options.max_shrink_steps,
+            jobs,
+            blood_jobs,
+            timeout_sec,
+            seed: options.seed,
+            chains: options.chains,
+            chain_steps: options.chain_steps,
+            family: options.family.clone(),
+            filter: options.filter.clone(),
+            out_dir: options.out.trim().clone(),
+        }
+
+        let temp = std.r#test.TempDir.with_prefix("bdf-inc")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let scratch = std.sys.Fs.resolve(temp.path())?
+        let repro_dir = config.out_dir.clone()
+        let started = std.sys.Clock.now()
+
+        let results: Vec<CaseResult> = Vec.with_capacity(selected.len())
+        if jobs <= 1 {
+            for index in 0..selected.len() {
+                results.push(run_history_case(config, scratch, index, selected[index]))
+            }
+        } else {
+            let offset: u64 = 0
+            while offset < selected.len() {
+                let remaining = selected.len() - offset
+                let wave_len = if jobs < remaining { jobs } else { remaining }
+                let indices: Vec<u64> = Vec.with_capacity(wave_len)
+                for delta in 0..wave_len { indices.push(offset + delta) }
+                let wave = std.tasks.par_map(indices.view_of()) { slot_index =>
+                    run_history_case(config, scratch, slot_index, selected[slot_index])
+                }
+                for item in move wave { results.push(item) }
+                offset += wave_len
+            }
+        }
+
+        let summary = IncrementalSummary {
+            compiler: config.tools.compiler.clone(),
+            oracle: oracle_mode_name(config.oracle),
+            seed: config.seed,
+            total: results.len(),
+            passed: 0,
+            mismatched: 0,
+            oracle_diffs: 0,
+            fixture_warnings: 0,
+            skipped: 0,
+            errors: 0,
+            compared_steps: 0,
+            byte_diffs: 0,
+            elapsed_ms: 0,
+            repro_dir: "",
+            results: [],
+        }
+        for index in 0..results.len() {
+            let item = results[index].clone()
+            summary.compared_steps += item.compared_steps
+            summary.byte_diffs += item.byte_diffs.len()
+            if item.status == "PASS" {
+                summary.passed += 1
+            } else if item.status == "MISMATCH" {
+                summary.mismatched += 1
+                let destination = ensure_repro_dir(mut repro_dir)?
+                item.repro_dir = save_incremental_repro(destination, config, selected[index], item)?
+                summary.repro_dir = destination
+            } else if item.status == "ORACLE_DIFF" {
+                summary.oracle_diffs += 1
+            } else if item.status == "FIXTURE_WARN" {
+                summary.fixture_warnings += 1
+            } else if item.status == "SKIPPED" {
+                summary.skipped += 1
+            } else {
+                summary.errors += 1
+            }
+            summary.results.push(item)
+        }
+        let finished = std.sys.Clock.now()
+        summary.elapsed_ms = if finished >= started { (finished - started) / 1_000_000 } else { 0 }
+        let rendered = match config.output_format {
+            .Json => {
+                let encoded = std.json.encode(summary)
+                encoded.push("\n")
+                encoded
+            }
+            .Text => render_incremental_summary(summary)
+        }
+        let bytes = std.bytes.of_str(rendered)
+        std.sys.Stdio.write_out(bytes.view_of())?
+        incremental_exit_code(summary)
+    } catch {
+        Problem { message } => {
+            std.sys.Stdio.eprintln("diff-fuzz: $message")
+            2
+        }
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("diff-fuzz: $path: $kind")
+            2
+        }
+    }
+}

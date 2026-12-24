@@ -9,6 +9,7 @@ Deterministic cross-backend differential fuzzer for Blood, implemented as a stan
 - Compares normalized outcomes (exact `u64` value, trap kind, failure, timeout, crash, gap, or refusal) across `--modes` (`vm`, `llvm-dev`, `llvm-rel`, `x64`, `guarded`).
 - When a batch crashes, times out, or fails `blood check`, binary-searches to the offending seed(s). When a case disagrees across backends, re-runs it in isolation and runs a deterministic block-and-statement `ddmin` shrinker, writing `repro-seed-<S>.blood` and `repro-seed-<S>.json` to `--out`.
 - With `--edit-mode`, mutates a tagged helper constant in place and checks that each backend's warm incremental store matches a fresh cold store.
+- With `--incremental`, runs a curated multi-step edit-history corpus (reference, const, type, runtime-call, layer/bundle, `@deriver` `quote`, contract, `c_sources`/`@repr(C)`, `cdylib`/`staticlib` + `--emit-header`/`--rt-prefix`, `blood test` verdict, `check`/`lint`, cache-dir routing, `blood run`, `BLOOD_DAEMON=1` + in-place same-mtime, and `x64` lanes) plus seeded multi-step edit chains. Each arm runs under a full replacement environment (`std.sys.Command.env = .Some(...)`) with isolated `HOME`, `XDG_CACHE_HOME`, `BLOOD_CACHE_DIR`, `BLOOD_OBJ_CACHE`, `BLOOD_PKG_CACHE`, `TMPDIR`, and `XDG_RUNTIME_DIR`, comparing warm runs against an empty `fresh` store (default, no bypass variables), `cold` (`BLOOD_QUERY_V2_COLD=1`), or `both`, with BLAKE3 artifact-byte reporting, `ddmin` step-history shrinking, `<cache>/v1/ws`-aware cache-layer ablation (`--bisect`), and `repro.json` + `step-NN/` + `replay.sh` output.
 
 ## Build and run
 
@@ -28,6 +29,12 @@ blood build --dev diff_fuzz.main -o /tmp/diff-fuzz
 
 # Fuzz fork/scope cleanup across native backends (vm cannot run PoolTasks)
 /tmp/diff-fuzz --compiler "$(which blood)" --seed 1 --count 20 --batch 5 --fork-pct 100 --modes llvm-dev,llvm-rel,x64,guarded --out /tmp/repros
+
+# Run the incremental-vs-fresh corpus and 2 seeded 8-step chains across 4 workers
+/tmp/diff-fuzz --incremental --compiler "$(which blood)" --seed 1 --jobs 4 --bisect --out /tmp/inc-repros
+
+# List matching incremental cases without running the compiler
+/tmp/diff-fuzz --incremental --list --family refs,comptime
 ```
 
 ## Flags
@@ -40,16 +47,29 @@ blood build --dev diff_fuzz.main -o /tmp/diff-fuzz
 | `--seeds START..END` | `""` | Half-open seed range overriding `--seed` and `--count`. |
 | `--modes LIST` | `vm,llvm-dev,llvm-rel,x64` | Comma-separated backends (`vm`, `llvm-dev`, `llvm-rel`, `x64`, `guarded`). |
 | `--batch K` | `10` | Cases packed into each batch invocation. |
-| `--timeout SEC` | `15` | Per-test timeout in seconds. |
-| `--out DIR` | temp dir | Output directory for `repro-seed-<S>.{blood,json}`. |
+| `--timeout SEC` | `0` | Per-step timeout in seconds (`0` selects `15` for cross-backend, `60` for `--incremental`). |
+| `--out DIR` | temp dir | Output directory for `repro-seed-<S>.{blood,json}` (or `<case-id>/{repro.json,replay.sh,step-NN/}` under `--incremental`). |
 | `--trap-pct PCT` | `0` | Percentage (`0..=100`) of cases emitting an intentional trap. |
 | `--fork-pct PCT` | `0` | Percentage (`0..=100`) of cases emitting `scope`/`fork` blocks (under `std.tasks.PoolTasks`; cannot include `vm`). |
 | `--max-shrink-steps N` | `60` | Maximum oracle evaluations while shrinking one reproducer. |
 | `--edit-mode` | `false` | Mutate one helper constant and compare warm vs cold stores. |
+| `--incremental` | `false` | Run the incremental-vs-fresh edit-history corpus and seeded chains. |
+| `--oracle MODE` | `fresh` | Incremental oracle: `fresh` (empty dirs, no bypass vars), `cold` (`BLOOD_QUERY_V2_COLD=1`), or `both`. |
+| `--family LIST` | `""` | Comma-separated incremental families (`refs`, `layers`, `comptime`, `contracts`, `ffi`, `tests`, `recovery`, `cache`, `run`, `daemon`, `x64`, `chains`). |
+| `--filter SUBSTR` | `""` | Run only incremental cases whose id contains `SUBSTR`. |
+| `--jobs N` | `1` | Concurrent incremental cases per wave. |
+| `--blood-jobs N` | `2` | `BLOOD_JOBS` passed to each incremental child compiler. |
+| `--std-store DIR` | `""` | Optional `BLOOD_STD_STORE` path for `--incremental`. |
+| `--chains N` | `2` | Number of seeded multi-step edit chains in `--incremental`. |
+| `--chain-steps N` | `8` | Number of edits per seeded chain in `--incremental`. |
+| `--bisect` | `false` | Ablate cache layers on the first mismatch of each failing `--incremental` case. |
+| `--no-shrink` | `false` | Skip `ddmin` step-history shrinking on `--incremental` mismatches. |
+| `--strict-bytes` | `false` | Treat warm-vs-oracle artifact BLAKE3 differences as `--incremental` mismatches. |
+| `--list` | `false` | List matching `--incremental` cases and exit (requires `--incremental`). |
 | `--self-test` | `false` | Run offline self-tests without invoking the compiler. |
 | `--json` | `false` | Emit the final summary as JSON. |
 
-Exit code is `0` when every generated program checks and agrees on a verdict across all selected modes, `1` on any mismatch, compile rejection, timeout, or unanimous non-verdict, and `2` on usage or host I/O error.
+Exit code is `0` when every generated program checks and agrees on a verdict across all selected modes, `1` on any mismatch, compile rejection, timeout, or unanimous non-verdict, and `2` on usage or host I/O error. Under `--incremental`, exit code is `0` when there are no mismatches, fixture warnings, or errors (`SKIPPED` and `ORACLE_DIFF` under `--oracle both` stay `0`), `1` on any `MISMATCH`, `FIXTURE_WARN`, or `ERROR`, and `2` on usage or host I/O error.
 
 ## Layout
 
@@ -58,4 +78,8 @@ Exit code is `0` when every generated program checks and agrees on a verdict acr
 - `src/runner.blood` — backend mode configuration, subprocess execution, and JSON verdict normalization.
 - `src/shrink.blood` — iterative `ddmin` engine, top-level/statement slicer, and reproducer writer.
 - `src/main.blood` — CLI, batch orchestration, bisection, edit-mode verification, and reporting.
+- `src/world.blood`: incremental world model, isolated child environments, workspace edits, and snapshot materialization.
+- `src/edits.blood`: curated incremental-soundness corpus and seeded multi-step edit-chain generator.
+- `src/oracle.blood`: incremental step execution, output normalization, warm-vs-oracle comparison, shrinking, bisection, and parallel runner.
+- `src/ablate.blood`: `<cache>/v1/ws`-aware cache-layer ablation, routing checks, and `repro.json`/`replay.sh` writer.
 - `src/tests.blood` — unit tests (`blood test`) and `--self-test` checks.
