@@ -72,7 +72,7 @@ let box = math.tex.typeset("x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}", math.tex
 - **Delimiter and environment conventions.**
   - `\middle` is accepted only directly inside `\left...\right` (not inside nested `{...}`),
     stretches to the same symmetric target height as the enclosing `\left` and `\right`, and is
-    spaced as `Ord` (matching e-TeX and KaTeX; write `\,\middle|\,` for extra padding).
+    spaced as `Ord` (write `\,\middle|\,` for extra space).
   - `\big`, `\Big`, `\bigg`, and `\Bigg` target total heights of `1.2`, `1.8`, `2.4`, and `3.0`
     times the current font size, centered on the math axis, with atom classes `Ord` (bare), `Open`
     (`l`), `Close` (`r`), and `Rel` (`m`).
