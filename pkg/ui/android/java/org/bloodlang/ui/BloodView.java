@@ -439,9 +439,16 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     @Override public boolean onTouchEvent(MotionEvent e) {
         if (!ready) return false;
         MotionEvent copy = MotionEvent.obtain(e);
-        worker.post(() -> {
-            handleTouch(copy);
-            copy.recycle();
+        Handler owner = worker;
+        editor.afterTyping(() -> {
+            if (worker != owner || !ready) {
+                copy.recycle();
+                return;
+            }
+            owner.post(() -> {
+                handleTouch(copy);
+                copy.recycle();
+            });
         });
         return true;
     }
