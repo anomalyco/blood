@@ -59,7 +59,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private static final int STOP_FLING = CAPTURE; // SCROLL reply only
     private volatile Handler worker;
     private HandlerThread thread;
-    private final Handler main = new Handler(android.os.Looper.getMainLooper());
+    private final Handler main = Handler.createAsync(android.os.Looper.getMainLooper());
     private volatile byte[] restored;
     // One gate per Surface. Only the render thread starts GPU work.
     private static final int LIVE = 0, BUSY = 1;
@@ -157,7 +157,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         super.onAttachedToWindow();
         getContext().getSystemService(DisplayManager.class).registerDisplayListener(this, main);
         if (thread == null) {
-            thread = new HandlerThread("BloodView");
+            thread = new HandlerThread("BloodView", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY);
             thread.start();
         }
         Handler owner = new Handler(thread.getLooper());
@@ -711,7 +711,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             byte[] tree = reader.enabled && visible && ready ? readerState(token) : null;
             byte[] state = (flags & 2) != 0 ? editorState(token) : null;
             android.graphics.Typeface font = state == null ? null : typeface(token, state[68] & 255);
-            post(() -> {
+            main.post(() -> {
                 if (worker != owner) return;
                 if (visible && ready && surfaceLive == live) {
                     flinging = moving;
@@ -974,9 +974,16 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private void moveTouch(MotionEvent e, long ns) {
         float dx = e.getX() - x, dy = e.getY() - y;
         if (!scrolling && !scrubbing) {
-            if (Math.hypot(dx, dy) <= config.getScaledTouchSlop()) return;
+            int slop = config.getScaledTouchSlop();
+            double dist = Math.hypot(dx, dy);
+            if (dist <= slop) return;
             scrubbing = dragging && Math.abs(dx) >= Math.abs(dy);
             if (dragging && !scrubbing) send(BLUR, 0, 0, 0, ns, null);
+            if (!scrubbing) {
+                float shift = (float)(slop / dist);
+                x += dx * shift;
+                y += dy * shift;
+            }
         }
         if (scrubbing) {
             send(MOVE, 0, dp(e.getX()), dp(e.getY()), ns, null);
@@ -1024,7 +1031,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                     } else {
                         horizontal.fling(vx, density);
                         vertical.fling(vy, density);
-                        if (coasting()) post(this::requestFrame);
+                        if (coasting()) main.post(this::requestFrame);
                         else finishFling(ns);
                     }
                 }
