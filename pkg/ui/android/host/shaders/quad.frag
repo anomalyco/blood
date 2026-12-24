@@ -255,6 +255,11 @@ vec4 stroke(float clip_cov) {
             rel = rel - 6.2831853;
         }
         t = sweep == 0.0 ? 0.0 : rel / sweep;
+    } else if (v_shadow.y == 0.0) {
+        vec2 ab = v_radii.xy - v_rect.xy;
+        float l2 = dot(ab, ab);
+        t = l2 > 1e-10 ? clamp(dot(p - v_rect.xy, ab) / l2, 0.0, 1.0) : 0.5;
+        d = length(p - (v_rect.xy + ab * t));
     } else {
         t = bezier_t(p, v_rect.xy, v_rect.zw, v_radii.xy);
         d = length(p - bezier_at(v_rect.xy, v_rect.zw, v_radii.xy, t));
