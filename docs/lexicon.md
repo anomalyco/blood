@@ -96,7 +96,7 @@ Locked target for `@derive` and `service` DSLs (existing derives migrate without
 | `as_*_mut` | Exclusive borrow → mutable view | `buf.as_slice_mut()` |
 | `to_*` | Borrow → independent owned representation; copy or allocate | `buf.to_str()?` |
 | `into_*` | Move → owned representation; reuse existing storage | `buf.into_str()?` |
-| `from_*` | Construct from typed inputs; may validate | `Packet.from_parts(h, body)` |
+| `from_*` | Construct from typed inputs; may validate (`from_raw` pairs with `.raw()`, or `into_raw` by `move`; never `to_raw`) | `Packet.from_parts(h, body)` |
 | `of_*` | Forbidden *(target)*; use `from_*` | `Color.from_rgb(r, g, b)` |
 | `parse` | Text grammar → value | `csv.parse_row(text)` |
 | `format` | Value → grammatical text | `date.format(d)` |
@@ -234,7 +234,7 @@ Today `Vec.find` returns `.None`, `std.text.find`/`Map.find` fail `NotFound`, an
 | `try_*` | Reserve for immediate attempts that never block or grow/allocate (`try_with`, `try_send`, `try_recv`, `Vec.try_push`). Today `Vec.try_pop` returns `Option`. |
 | `_strict` | Fallible twin of an already-safe, fail-closed default (never `try_*` or `_checked`; omit when no fail-closed twin exists). |
 
-A failed `try_send` must preserve an unsent owned payload. Never use `try_parse` merely because parsing can fail.
+A failed `try_send` must preserve an unsent owned payload. Never use `try_parse` merely because parsing can fail. Avoid new `.None` enum variants (`pub` or `priv`), which collide with `Option.None` in leading-dot syntax; use `Option<T>` or a domain name (`Absent`, `Clamp`, `Hidden`). Service-layer `.None` is separate.
 
 ### Predicates and measurements
 

@@ -8,6 +8,7 @@ Self-hosting systems language written in Blood (native host bindings where neede
 - **Compiler/stdlib/pkg workflow:** [docs/compiler-workflow.md](docs/compiler-workflow.md)
 - **Style, naming, UI & build DSLs:** [Blood style guide](docs/blood-style.md) (packages, visibility, tests, [build DSLs](docs/blood-style.md#build-dsls-from-ordinary-functions), lint), [Blood Lexicon](docs/lexicon.md) (naming, folders), [native and terminal UI](docs/guide/ui.md).
 - **Visibility today:** write `pub` on exported items and exported `pub struct` fields, and `priv` on hidden items and fields; never leave new helpers bare. Before changing an existing `priv`, check the [planned visibility rules](docs/blood-style.md#visibility).
+- **Architecture, canonical owners & PR review:** [docs/invariants.md](docs/invariants.md)
 - **Defaults & trust boundaries:** [docs/blood-defaults.md](docs/blood-defaults.md)
 - **Profiling & speed:** [docs/guide/perf.md](docs/guide/perf.md)
 - **Releasing:** [docs/releasing.md](docs/releasing.md)
