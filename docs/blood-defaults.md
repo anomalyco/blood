@@ -115,10 +115,10 @@ A package you fetch gets nothing until you grant it:
 - **C callbacks:** a fetched package may define `@export` or `@c_fn` functions only if you list each
   exact name in `allow_callbacks`.
 
-`package.lock` pins the contents of every fetched package. Blood refuses a copy in `.blood/pkgs/`
-if any pinned file changes or disappears. If the only difference is extra files, such as
-`.DS_Store`, Blood can replace the whole copy from the verified cache on macOS and Linux.
-Keep your own files outside these directories.
+`package.lock` pins every fetched package's contents. Blood verifies and reads fetched packages
+directly from the read-only per-user package cache (`~/.cache/blood/v1/pkgs`,
+`%LOCALAPPDATA%\blood\cache\v1\pkgs` on Windows) without copying them into the checkout, and
+refuses any entry that does not match the lock.
 
 ### Using a dependency's C service
 
@@ -144,4 +144,4 @@ They have no TLS 1.2 and don't check whether a certificate was revoked. They are
 
 `blood` ships with `std` already compiled and checked, in a `std-store` directory. Inside a checkout
 of Blood itself, it builds from the checkout's `std/`. `BLOOD_STD_STORE=DIR` uses another copy, and fails if
-it can't read it. `BLOOD_STD_STORE=0` uses none.
+it can't read it. `BLOOD_STD_STORE=0` loads none (no `std` fallback); unset it to restore.

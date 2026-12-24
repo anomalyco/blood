@@ -5617,7 +5617,8 @@ function makeMockWindow() {
     sync(frame([inp(2n, 0, 'Unlocked')], 0n), false)
     assert.equal(access.children[0].readOnly, false)
 
-    // P1-2: Backdrop drops invoker b1 from frame.controls when modal opens; closing recreates b1 and restores focus.
+    // Backdrop drops invoker b1 from frame.controls when modal opens;
+    // closing recreates b1 and restores focus.
     sync(frame([btn(1n, 0, 'Open')], 1n, false), false)
     const oldB1 = access.children[0]
     oldB1.focus()
@@ -5635,14 +5636,15 @@ function makeMockWindow() {
     assert.equal(accessOverlay.getAttribute('aria-label'), null)
     assert.deepEqual(sent, [[EV.a11yAction, A11Y_ACT.focus, 1, 0]])
 
-    // P1-3a: Opening modal while #surface holds focus moves focus into overlay.
+    // Opening modal while #surface holds focus moves focus into overlay.
     surface.focus()
     sent.length = 0
     sync(frame([btn(20n, CTRL_OVERLAY, 'First')], 0n, true), false)
     assert.equal(doc.activeElement, accessOverlay.children[0])
     assert.deepEqual(sent, [[EV.a11yAction, A11Y_ACT.focus, 20, 0]])
 
-    // P1-3b: While modal stays open, clearing focus (20n -> 0n) keeps focus inside #access-overlay, not #surface.
+    // While modal stays open, clearing focus (20n -> 0n) keeps focus inside
+    // #access-overlay, not #surface.
     sent.length = 0
     sync(frame([btn(20n, CTRL_OVERLAY, 'First')], 20n, true), false)
     sync(frame([btn(21n, CTRL_OVERLAY, 'Second')], 0n, true), false)

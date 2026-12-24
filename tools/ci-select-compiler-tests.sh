@@ -16,8 +16,10 @@
 #     pkg/http/tls/, compiler/own/, or compiler/prove/, and for any non-test .blood edit
 #     under pkg/verify/.
 #   - Named test exceptions for std/os/ktls* (std/os/ktls_tests.blood), std/sys/*tls_roots*
-#     (std/sys/tls_roots_tests.blood, std/sys/pal/win/tls_roots_tests.blood), and non-test
-#     .blood edits under std/sync/ (pkg/verify/sync_linear_tests.blood).
+#     (std/sys/tls_roots_tests.blood, std/sys/pal/win/tls_roots_tests.blood), non-test
+#     .blood edits under std/sync/ (pkg/verify/sync_linear_tests.blood), and
+#     std/tape/shrink.blood (pkg/verify/ shrinker suites: shrink_cursor_tests, verify_tests,
+#     internal_tests, walk_tests, and pbt_tests).
 #   - compiler/codegen/hot_sizes_tests.blood for any non-test .blood edit under compiler/, std/,
 #     or pkg/core/.
 #   - Host-input manifest entries from `tools/ci-host-test-inputs.tsv` (read from HEAD, format
@@ -471,6 +473,13 @@ while IFS= read -r f; do
       if ! is_test_file "$f"; then
         pick "pkg/verify/sync_linear_tests.blood"
       fi
+      ;;
+    std/tape/shrink.blood)
+      pick "pkg/verify/shrink_cursor_tests.blood"
+      pick "pkg/verify/verify_tests.blood"
+      pick "pkg/verify/internal_tests.blood"
+      pick "pkg/verify/walk_tests.blood"
+      pick "pkg/verify/pbt_tests.blood"
       ;;
     std/sys/*tls_roots*) pick "std/sys/tls_roots_tests.blood"; pick "std/sys/pal/win/tls_roots_tests.blood" ;;
     pkg/tls/*) printf 'pkg/tls/\n' >> "$tmp/prefixes"; expanded=1 ;;

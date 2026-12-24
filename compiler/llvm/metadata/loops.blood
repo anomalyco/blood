@@ -1122,7 +1122,7 @@ priv fn tri_resolve_index_role(
     then_in: u64, min_seq_in_then: u64,
     slot_i: u32, opt_i_binder: Option<u32>, slot_j: u32, opt_j_binder: Option<u32>,
     idx_reg: u32,
-) -> Option<TriAliasRole> {
+) -> Option<NoaliasScopeSide> {
     let nr = f.reg_types.len()
     let cur = idx_reg
     for _hop in 0u64..4u64 {
@@ -1143,14 +1143,14 @@ priv fn tri_resolve_index_role(
                     return Option.None
                 }
                 if place.root == slot_i || (opt_i_binder is Option.Some(ib) && place.root == ib) {
-                    return Option.Some(TriAliasRole.OuterI)
+                    return .Some(.First)
                 }
                 if place.root == slot_j {
-                    return Option.Some(TriAliasRole.InnerJ)
+                    return .Some(.Second)
                 }
                 if opt_j_binder is Option.Some(jb) && place.root == jb {
                     if dblk == then_in && dflat < min_seq_in_then { return Option.None }
-                    return Option.Some(TriAliasRole.InnerJ)
+                    return .Some(.Second)
                 }
                 return Option.None
             }
@@ -1512,10 +1512,788 @@ priv fn tri_verify_outer_trim(
     Option.Some(TriOuterTrim { cmp_flat: cmp_out_flat, dst: out_lp.cond, lhs: out_lhs, rhs: out_rhs })
 }
 
-/// Verifier-shaped triangular `i < j` nested-loop analysis: proves strict per-outer-iteration
-/// disjointness (`j >= i + 1 > i`) between `seq[i]` and `seq[j]` inside `body_in`, minting
-/// LLVM-21-valid scoped `noalias` metadata with `noalias.scope.decl` placed in `H_in`'s preheader
-/// inside `H_out`, plus dead final outer-iteration trimming (`i < usub.sat(n, 1)`).
+/// Maximum single-predecessor blocks walked backward from a loop preheader to locate `BufSlice`
+/// initializers.
+priv const SLICE_PREHEADER_MAX_BLOCKS: u64 = 8
+/// Maximum total instructions inspected across one loop's preheader chain.
+priv const SLICE_CHAIN_MAX_STEPS: u64 = 256
+/// Maximum distinct indexed local slice slots tracked inside one candidate loop.
+priv const SLICE_MAX_ORIGINS: u64 = 16
+/// Maximum struct/tuple field projections from a root slot to its `buf<T>` handle.
+priv const SLICE_BUF_MAX_FIELDS: u64 = 8
+/// Maximum `BirOp.Copy` hops followed from a slice-slot store back to its `BufSlice`.
+priv const SLICE_COPY_MAX_HOPS: u64 = 4
+
+/// Aliasing guarantee of a `buf<T>` root slot backing a `BufSlice`.
+@derive(Copy, Eq)
+priv enum SliceOrigin.RootKind {
+    /// Owned local/temp, `NoAlias` moved `ParamSink`, or `RefAccess.ExclusiveMut` `ParamInout`;
+    /// disjoint from every other simultaneously live `Exclusive` or `SharedRead` root.
+    Exclusive,
+    /// Shared `ParamBorrow` with `RefAccess.Read`; may alias another `SharedRead`, never an
+    /// `Exclusive` root.
+    SharedRead,
+}
+
+/// Whether a `BufSlice` or slice-element access may mutate the backing buffer.
+@derive(Copy, Eq)
+priv enum SliceOrigin.Access { ReadOnly, Writable }
+
+/// Validated `BufSlice` initializer feeding one local `Slice` slot before a loop.
+priv struct SliceOrigin {
+    priv slice_slot: u32,
+    priv buf_root: u32,
+    priv root_kind: SliceOrigin.RootKind,
+    priv fields: Vec<u64>,
+    priv elem_ty: u32,
+    priv access: SliceOrigin.Access,
+    priv slice_pos: u64,
+    priv store_pos: u64,
+}
+
+/// Contiguous flat-instruction span for one block in a [[SliceChain]] (at most
+/// `SLICE_PREHEADER_MAX_BLOCKS` entries, giving O(1) flat-to-step lookup without hashing).
+@derive(Copy)
+priv struct SliceChainSpan {
+    priv block: u64,
+    priv flat_start: u64,
+    priv flat_end: u64,
+    priv step_start: u64,
+}
+
+/// One instruction slot along a single-predecessor chain ending at a loop preheader.
+@derive(Copy)
+priv struct SliceChainStep {
+    priv chain_idx: u64,
+    priv block: u64,
+    priv inst_idx: u64,
+    priv flat: u64,
+}
+
+/// Bounded single-predecessor block chain ending at a loop preheader, in execution order.
+priv struct SliceChain {
+    priv spans: Vec<SliceChainSpan>,
+    priv steps: Vec<SliceChainStep>,
+}
+
+/// One scalar element access inside a candidate disjoint-slice loop.
+@derive(Copy)
+priv struct SliceLoopUse {
+    priv flat: u64,
+    priv origin_idx: u64,
+    priv access: SliceOrigin.Access,
+}
+
+/// Validated slice origins and candidate element accesses collected from one loop body.
+priv struct SliceBodyScan {
+    priv origins: Vec<SliceOrigin> = [],
+    priv written: Vec<bool> = [],
+    priv uses: Vec<SliceLoopUse> = [],
+}
+
+/// Shared read-only tables passed from [[plan_triangular_noalias]] into the disjoint-slice pass.
+priv struct SliceNoaliasEnv {
+    priv start: buf<u64>,
+    priv def_flat: buf<u64>,
+    priv pred_off: buf<u64>,
+    priv pred_from: buf<u32>,
+    priv plain_locals: buf<bool>,
+    priv plain_params: buf<bool>,
+    priv param_of: buf<u64>,
+}
+
+/// Charges `cost` against the per-function disjoint-slice scan budget (`COUNTER_MAX_BODY_SCAN`).
+priv fn slice_charge(mut rem: u64, cost: u64) -> bool {
+    if rem < cost {
+        rem = 0
+        false
+    } else {
+        rem -= cost
+        true
+    }
+}
+
+/// Unique predecessor of `header` outside `body`, or `.None` when zero or multiple edges enter.
+priv fn unique_outside_pred(
+    nb: u64, pred_off: buf<u64>, pred_from: buf<u32>, header: u64, body: buf<bool>,
+) -> Option<u64> {
+    let found: Option<u64> = .None
+    for pk in pred_off.get(header)..pred_off.get(header + 1) {
+        let p = pred_from.get(pk).to_u64()
+        if p < nb && !body.get(p) {
+            if found is .Some { return .None }
+            found = .Some(p)
+        }
+    }
+    found
+}
+
+/// Whether `(op, inst)` is a call-free value op over plain value types that cannot access buffer
+/// backing storage or aliasable slots (aggregate ops may still read/write their own register cell).
+priv fn loop_pure_value_op_ok(
+    f: BirFunction, m: BirModule, mut abi: AbiMemo, op: BirOp, inst: BirInst,
+) -> bool {
+    let nr = f.reg_types.len()
+    let iown = inst.ownership
+    match op {
+        .Const | .Unary | .Binary | .MathUnary | .CarryArith | .Cast
+        | .LaneSplat | .LaneBinary | .LaneGet
+        | .ContractBegin | .ContractEnd | .TraceFail => iown is .None
+        .Copy { dst, src } =>
+            idiom_copy_own_ok(inst, dst, src) && dst.to_u64() < nr
+                && tri_plain_value_ty(m, mut abi, f.reg_types[dst.to_u64()], 0)
+        .ExtractField { dst, base_ty, .. } =>
+            iown is .None && dst.to_u64() < nr
+                && tri_plain_value_ty(m, mut abi, base_ty, 0)
+                && tri_plain_value_ty(m, mut abi, f.reg_types[dst.to_u64()], 0)
+        .MakeStruct { dst, .. } | .MakeTuple { dst, .. } =>
+            iown is .None && dst.to_u64() < nr
+                && tri_plain_value_ty(m, mut abi, f.reg_types[dst.to_u64()], 0)
+        _ => false
+    }
+}
+
+/// Shared non-mutating op check for both the preheader chain tail and disjoint-slice loop bodies:
+/// plain value ops, pure unit ops, and field-only length/bounds queries (which may trap on failure
+/// or read a header, never mutate or reallocate a buffer).
+priv fn slice_common_op_ok(
+    f: BirFunction, m: BirModule, mut abi: AbiMemo, slot_homes: Vec<SlotHome>,
+    op: BirOp, inst: BirInst,
+) -> bool {
+    if loop_pure_value_op_ok(f, m, mut abi, op, inst)
+        || tri_is_pure_unit_op(f, m, slot_homes, op, inst) {
+        return true
+    }
+    match op {
+        .SliceLen { place, .. } | .CheckBounds { place, .. }
+        | .BufLen { source: .Place(place), .. } => inst.ownership is .None && buf_field_path(place)
+        _ => false
+    }
+}
+
+/// Mints a scope pair and records its preheader declaration plus tagged instruction suffixes.
+priv fn record_noalias_scope_pair(
+    mut md: ModuleMetadata, kind: NoaliasScopeKind, preheader: u64,
+    tagged: Vec<(u64, NoaliasScopeSide)>,
+    mut preheaders: Vec<TriPreheaderScope>, mut insts: Vec<TriInstAlias>,
+) {
+    let (list_i, list_j) = mint_noalias_scope_pair(mut md, kind)
+    preheaders.push(TriPreheaderScope { block_idx: preheader, list_i, list_j })
+    let md_first = ", !alias.scope !$list_i, !noalias !$list_j"
+    let md_second = ", !alias.scope !$list_j, !noalias !$list_i"
+    for pair in tagged {
+        let (tflat, side) = pair
+        insts.push(TriInstAlias {
+            inst: tflat,
+            md: if side is .First { md_first.clone() } else { md_second.clone() },
+        })
+    }
+}
+
+/// Whether `own` matches a `StorePlace` of a plain (non-owning) value into `place`, accepting any
+/// `BirValueUse` because `tri_plain_value_ty` guarantees zero retain or drop glue.
+priv fn slice_plain_store_own_ok(own: Option<OwnershipOp>, src: u32, place: BirPlace) -> bool {
+    match own {
+        .None => true
+        .Some(.Fill { access: .Root(at), src: uv })
+        | .Some(.Replace { access: .Root(at), src: uv }) =>
+            operand_reg(uv) == src && tri_place_eq(at, place)
+        _ => false
+    }
+}
+
+/// Whether a read or write of `place` accesses a private plain-value local/param slot.
+priv fn slice_private_access_ok(
+    f: BirFunction, m: BirModule, mut abi: AbiMemo, env: SliceNoaliasEnv,
+    slot_homes: Vec<SlotHome>, frame: ValueFrame, place: BirPlace,
+    own: Option<OwnershipOp>, reg: u32, access: SliceOrigin.Access,
+) -> bool {
+    if !tri_private_local_place_ok(
+        f, m, mut abi, env.plain_locals, env.plain_params, slot_homes, frame, place, .None,
+    ) {
+        return false
+    }
+    match access {
+        .ReadOnly => tri_place_read_own_ok(own, reg, place)
+        .Writable => slice_plain_store_own_ok(own, reg, place)
+    }
+}
+
+/// Classifies a `buf<T>` root slot as `Exclusive` or `SharedRead` (caller has already verified
+/// `params_in_slot_order(c.f)`), failing closed on borrowed/`LendingTemp` slots, `ParamValue`
+/// (`reads_by_value` views), shared/aliased homes, and roots not `SlotState.Init` at `header`.
+priv fn classify_slice_buf_root(
+    c: FnCtx, frame: ValueFrame, slot_homes: Vec<SlotHome>, param_of: buf<u64>,
+    header: u64, root: u32, access: SliceOrigin.Access,
+) -> Option<SliceOrigin.RootKind> {
+    let f = c.f
+    let ru = root.to_u64()
+    if ru >= f.slots.len() || ru >= c.ownership.slots.len() { return .None }
+    let sl = f.slots[ru]
+    if sl.guarded || !(sl.ownership is .Ordinary) || c.ownership.slots[ru].borrowed {
+        return .None
+    }
+    let .Ptr(name) = frame.slots[ru] else { return .None }
+    if name.len() == 0 { return .None }
+    let entry = c.ownership.blocks[header].entry
+    if ru >= entry.len() || !(entry[ru] is .Init) { return .None }
+    match sl.kind {
+        .Local | .Temp => if slot_homes[ru] is .Own | .SretOut { .Some(.Exclusive) } else { .None }
+        .ParamValue => .None
+        .ParamSink | .ParamInout | .ParamBorrow => {
+            if !(slot_homes[ru] is .Own) || ru >= param_of.len() { return .None }
+            let pi = param_of.get(ru)
+            if pi >= c.abi.params.len() { return .None }
+            match (sl.kind, c.abi.params[pi]) {
+                (.ParamSink, .AggregateByMovePtr { alias: .NoAlias, .. } | .Scalar | .Coerced) =>
+                    .Some(.Exclusive)
+                (.ParamInout, .RefPtr { access: .ExclusiveMut, via: .Place, .. }) =>
+                    .Some(.Exclusive)
+                (.ParamBorrow, .RefPtr { access: .Read, via: .Place, .. }) if access is .ReadOnly =>
+                    .Some(.SharedRead)
+                _ => .None
+            }
+        }
+    }
+}
+
+/// Validates a non-union, non-`interior_mut` struct/tuple field path from `root_ty` to a
+/// `buf<elem_ty>` holding a non-ZST plain value type, reusing [[field_ty_at_in]].
+priv fn walk_slice_buf_fields(
+    m: BirModule, mut abi: AbiMemo, root_ty: u32, place: BirPlace, want_elem: u32,
+) -> Option<Vec<u64>> {
+    if place.projections.len() > SLICE_BUF_MAX_FIELDS { return .None }
+    let fields: Vec<u64> = Vec.with_capacity(place.projections.len())
+    let cur_ty = root_ty
+    for proj in place.projections {
+        let .Field { field_idx, field_ty } = proj else { return .None }
+        if field_ty_at_in(m, abi, cur_ty, field_idx)? != field_ty { return .None }
+        if m.types[cur_ty.to_u64()] is .Struct(def) {
+            let row = memo_struct_row(abi, def)?
+            let sd = m.structs[row.to_u64()]
+            if sd.interior_mut || !(sd.repr is .Default | .C | .Transparent) { return .None }
+        }
+        fields.push(field_idx)
+        cur_ty = field_ty
+    }
+    if cur_ty.to_u64() >= m.types.len() { return .None }
+    let .Buf(elem) = m.types[cur_ty.to_u64()] else { return .None }
+    if elem != want_elem || type_size_align(m, mut abi, elem).size == 0
+        || !tri_plain_value_ty(m, mut abi, elem, 0) {
+        return .None
+    }
+    .Some(fields)
+}
+
+/// Whether `slot` is a direct, unguarded local/temp `Slice` alloca (never `IndirectPtr`/`Join`).
+priv fn local_slice_slot_elem(
+    c: FnCtx, m: BirModule, frame: ValueFrame, slot_homes: Vec<SlotHome>, slot: u32,
+) -> Option<u32> {
+    let su = slot.to_u64()
+    if su >= c.f.slots.len() || su >= c.ownership.slots.len() { return .None }
+    let sl = c.f.slots[su]
+    if sl.guarded || !(sl.kind is .Local | .Temp) || c.ownership.slots[su].needs_zero {
+        return .None
+    }
+    if !(slot_homes[su] is .Own) { return .None }
+    let .Ptr(name) = frame.slots[su] else { return .None }
+    if name.len() == 0 || sl.ty.to_u64() >= m.types.len() { return .None }
+    match m.types[sl.ty.to_u64()] {
+        .Slice(elem) => .Some(elem)
+        _ => .None
+    }
+}
+
+/// Whether `a` and `b` have strictly disjoint non-empty backing storage under Blood's global
+/// Zero-RC ownership invariant (raw-parts ops are rejected in the current function; callee-built
+/// aliasing buffers are ruled out by Zero-RC). At least one must be `Writable` so
+/// `push_buf_slice`'s `buf_static_guard` (or `buf_never_static`) guarantees a uniquely owned
+/// `cap > 0` heap block rather than shared `cap == 0` `.rodata`; empty slices have zero in-bounds
+/// bytes.
+priv fn slice_origins_disjoint(a: SliceOrigin, b: SliceOrigin, frame: ValueFrame) -> bool {
+    if !(a.access is .Writable) && !(b.access is .Writable) { return false }
+    if a.buf_root == b.buf_root {
+        if !(a.root_kind is .Exclusive) { return false }
+        let n = if a.fields.len() < b.fields.len() { a.fields.len() } else { b.fields.len() }
+        return for k in 0..n {
+            if a.fields[k] != b.fields[k] { break true }
+        } else { false }
+    }
+    if !(a.root_kind is .Exclusive) && !(b.root_kind is .Exclusive) { return false }
+    let .Ptr(na) = frame.slots[a.buf_root.to_u64()] else { return false }
+    let .Ptr(nb) = frame.slots[b.buf_root.to_u64()] else { return false }
+    na.len() > 0 && nb.len() > 0 && na != nb
+}
+
+/// Whether `place` is a direct `slice_slot[idx]` (with optional plain inline `Field`/array-`Index`
+/// tail projections) on a validated `SliceOrigin` element type `elem_ty`.
+priv fn slice_elem_place_ok(
+    m: BirModule, mut abi: AbiMemo, place: BirPlace, elem_ty: u32,
+) -> bool {
+    let np = place.projections.len()
+    if np == 0 { return false }
+    let .Index { elem_ty: idx_elem, .. } = place.projections[0] else { return false }
+    if idx_elem != elem_ty { return false }
+    let tail_ty = elem_ty
+    for ti in 1..np {
+        match place.projections[ti] {
+            .Field { field_ty, .. } => {
+                if !tri_plain_value_ty(m, mut abi, field_ty, 0) { return false }
+                tail_ty = field_ty
+            }
+            .Index { elem_ty: sub_elem, .. } => {
+                if tail_ty.to_u64() >= m.types.len()
+                    || !(m.types[tail_ty.to_u64()] is .Array)
+                    || !tri_plain_value_ty(m, mut abi, sub_elem, 0) {
+                    return false
+                }
+                tail_ty = sub_elem
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Walks backward from `preheader` across single-predecessor blocks outside `body` (stopping at
+/// any merge, cycle, `SLICE_PREHEADER_MAX_BLOCKS`, or `SLICE_CHAIN_MAX_STEPS`), returning the
+/// execution-order [[SliceChain]] only when it fits `scan_rem` and holds a writable `BufSlice`.
+priv fn collect_slice_chain(
+    f: BirFunction, ops: Vec<BirOp>, env: SliceNoaliasEnv, body: buf<bool>,
+    preheader: u64, mut scan_rem: u64,
+) -> Option<SliceChain> {
+    let nb = f.blocks.len()
+    let rev: Vec<u64> = []
+    let total: u64 = 0
+    let cur = preheader
+    while rev.len() < SLICE_PREHEADER_MAX_BLOCKS {
+        let blen = f.blocks[cur].insts.len()
+        if blen > SLICE_CHAIN_MAX_STEPS - total { break }
+        total += blen
+        rev.push(cur)
+        if cur == 0 { break }
+        let p0 = env.pred_off.get(cur)
+        let p1 = env.pred_off.get(cur + 1)
+        if p1 - p0 != 1 { break }
+        let prev = env.pred_from.get(p0).to_u64()
+        if prev >= nb || body.get(prev) || rev.contains(prev) { break }
+        if !(f.blocks[prev].term is .Jump | .Branch) { break }
+        cur = prev
+    }
+    if rev.is_empty() || !slice_charge(mut scan_rem, total + 1) { return .None }
+    let spans: Vec<SliceChainSpan> = Vec.with_capacity(rev.len())
+    let steps: Vec<SliceChainStep> = Vec.with_capacity(total)
+    let has_writable = false
+    for k in 0..rev.len() {
+        let b = rev[rev.len() - 1 - k]
+        let base = env.start.get(b)
+        let blen = f.blocks[b].insts.len()
+        spans.push(SliceChainSpan {
+            block: b, flat_start: base, flat_end: base + blen, step_start: steps.len(),
+        })
+        for j in 0..blen {
+            let flat = base + j
+            if ops[flat] is .BufSlice { writable: true, .. } { has_writable = true }
+            steps.push(SliceChainStep { chain_idx: k, block: b, inst_idx: j, flat })
+        }
+    }
+    if has_writable { .Some(SliceChain { spans, steps }) } else { .None }
+}
+
+/// Finds the step index in `0..limit` matching flat instruction `flat` across `spans` (`<= 8`).
+priv fn find_chain_step(spans: Vec<SliceChainSpan>, limit: u64, flat: u64) -> Option<u64> {
+    for sp in spans {
+        if flat >= sp.flat_start && flat < sp.flat_end {
+            let pos = sp.step_start + (flat - sp.flat_start)
+            return if pos < limit { .Some(pos) } else { .None }
+        }
+    }
+    .None
+}
+
+/// Resolves `reg` (stored at `store_pos`) through up to `SLICE_COPY_MAX_HOPS` single-def `Copy`
+/// ops inside `chain.steps[0..store_pos]` to the step index of its defining `BufSlice`.
+priv fn resolve_chain_buf_slice(
+    f: BirFunction, ops: Vec<BirOp>, def_flat: buf<u64>, chain: SliceChain,
+    store_pos: u64, reg: u32,
+) -> Option<u64> {
+    let nr = f.reg_types.len()
+    let cur = reg
+    let limit = store_pos
+    for _ in 0..=SLICE_COPY_MAX_HOPS {
+        if cur.to_u64() >= nr { return .None }
+        let dflat = def_flat.get(cur.to_u64())
+        if dflat >= ops.len() { return .None }
+        let pos = find_chain_step(chain.spans, limit, dflat)?
+        let st = chain.steps[pos]
+        let inst = f.blocks[st.block].insts[st.inst_idx]
+        match ops[dflat] {
+            .BufSlice { dst, .. } if dst == cur && inst.ownership is .None => return .Some(pos)
+            .Copy { dst, src } if dst == cur && idiom_copy_own_ok(inst, dst, src) => {
+                cur = src
+                limit = pos
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// Finds the last `SliceOrigin` stored into `slot` along `chain`, failing closed if `slot` is
+/// overwritten or non-plainly touched after that store, or if `scan_rem` runs out.
+priv fn find_slice_origin_in_chain(
+    c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp>, frame: ValueFrame,
+    slot_homes: Vec<SlotHome>, env: SliceNoaliasEnv, chain: SliceChain,
+    header: u64, slot: u32, mut scan_rem: u64,
+) -> Option<SliceOrigin> {
+    let slot_elem = local_slice_slot_elem(c, m, frame, slot_homes, slot)?
+    let f = c.f
+    let writes: Vec<u32> = []
+    let idx = chain.steps.len()
+    while idx > 0 {
+        if !slice_charge(mut scan_rem, 1) { return .None }
+        idx -= 1
+        let st = chain.steps[idx]
+        let inst = f.blocks[st.block].insts[st.inst_idx]
+        let op = ops[st.flat]
+        if op is .StorePlace { place, src } && place.root == slot && place.projections.is_empty() {
+            if !tri_whole_store_own_ok(inst.ownership, src, slot) { return .None }
+            let slice_pos = resolve_chain_buf_slice(f, ops, env.def_flat, chain, idx, src)?
+            let .BufSlice { elem_ty, place: buf_place, writable, .. } = ops[chain.steps[slice_pos].flat] else {
+                return .None
+            }
+            if elem_ty != slot_elem { return .None }
+            let access: SliceOrigin.Access = if writable { .Writable } else { .ReadOnly }
+            let root_kind = classify_slice_buf_root(
+                c, frame, slot_homes, env.param_of, header, buf_place.root, access,
+            )?
+            let fields = walk_slice_buf_fields(
+                m, mut abi, f.slots[buf_place.root.to_u64()].ty, buf_place, elem_ty,
+            )?
+            return .Some(SliceOrigin {
+                slice_slot: slot, buf_root: buf_place.root, root_kind, fields,
+                elem_ty, access, slice_pos, store_pos: idx,
+            })
+        }
+        tri_push_inst_writes(inst, op, mut writes)
+        if writes.contains(slot) { return .None }
+    }
+    .None
+}
+
+/// Whether `LoadPlace { dst, place }` is a non-retaining borrowed read of a field-only place
+/// that emits only address GEPs (`InlinePlace`) or is skipped outright (`BorrowedPtr` over a
+/// `SlotStorage.Ptr`, matching `def_elided`), such as the receiver borrow `emit_bir` emits
+/// before a read-only `BufSlice` or `BufLen`.
+priv fn slice_borrowed_field_read_ok(
+    c: FnCtx, frame: ValueFrame, own: Option<OwnershipOp>, dst: u32, place: BirPlace,
+) -> bool {
+    let du = dst.to_u64()
+    let ru = place.root.to_u64()
+    if du >= c.ownership.regs.len() || du >= frame.homes.len() || ru >= frame.slots.len() {
+        return false
+    }
+    if !c.ownership.regs[du].borrowed || !buf_field_path(place) { return false }
+    if !(frame.slots[ru] is .Ptr) { return false }
+    let home_ok = match frame.homes[du] {
+        .InlinePlace => true
+        .BorrowedPtr(slot) =>
+            slot.to_u64() < frame.slots.len() && frame.slots[slot.to_u64()] is .Ptr
+        _ => false
+    }
+    home_ok
+        && own is .Some(.Read { dst: od, access: .Root(at), .. })
+        && od == dst
+        && tri_place_eq(at, place)
+}
+
+/// Whether `b`'s `dead_on_entry` kills emit no `drop_reg` call or zeroing.
+priv fn slice_entry_kills_clean(c: FnCtx, m: BirModule, mut abi: AbiMemo, b: u64) -> bool {
+    if b >= c.ownership.blocks.len() { return false }
+    for dr in c.ownership.blocks[b].dead_on_entry {
+        if tre_reg_owning_or_zero(m, mut abi, c, dr) { return false }
+    }
+    true
+}
+
+/// Whether `b`'s `dead_on_entry` and per-instruction kills emit no `drop_reg` call or zeroing,
+/// reusing `tre_reg_owning_or_zero` and `cow_own_inst_has_owning_kill` so borrowed receiver
+/// registers (skipped by `drop_reg`) do not block disjoint-slice scoping.
+priv fn slice_block_kills_clean(c: FnCtx, m: BirModule, mut abi: AbiMemo, b: u64) -> bool {
+    if b >= c.f.blocks.len() || !slice_entry_kills_clean(c, m, mut abi, b)
+        || c.ownership.blocks[b].insts.len() != c.f.blocks[b].insts.len() {
+        return false
+    }
+    for io in c.ownership.blocks[b].insts {
+        if cow_own_inst_has_owning_kill(m, mut abi, c, io) { return false }
+    }
+    true
+}
+
+/// Verifies every instruction from the earliest selected `BufSlice` in `chain` through the end of
+/// the preheader preserves the selected backing storage and slice slots. Validated `slice_pos` and
+/// `store_pos` steps are explicitly allowed (a selected writable `BufSlice` may invoke the
+/// static-copy helper and update only its own `cap == 0` buffer header, without freeing anything);
+/// intervening read-only `BufSlice` ops on field-only places may dereference a thin view solely to
+/// read a header. All other calls, owning drops/zeroing, and writes to selected slots are rejected.
+priv fn verify_slice_chain_tail(
+    c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp>, frame: ValueFrame,
+    slot_homes: Vec<SlotHome>, env: SliceNoaliasEnv,
+    chain: SliceChain, origins: Vec<SliceOrigin>, mut scan_rem: u64,
+) -> bool {
+    let f = c.f
+    let nr = f.reg_types.len()
+    let nsteps = chain.steps.len()
+    let selected = std.buf.filled<bool>(nsteps, false)
+    let first_pos = nsteps
+    for orig in origins {
+        if orig.slice_pos < first_pos { first_pos = orig.slice_pos }
+        selected.set(orig.slice_pos, true)
+        selected.set(orig.store_pos, true)
+    }
+    if first_pos >= nsteps || !slice_charge(mut scan_rem, nsteps - first_pos) { return false }
+    let first_ci = chain.steps[first_pos].chain_idx
+    for ci in (first_ci + 1)..chain.spans.len() {
+        if !slice_entry_kills_clean(c, m, mut abi, chain.spans[ci].block) { return false }
+    }
+    for pos in first_pos..nsteps {
+        let st = chain.steps[pos]
+        let inst = f.blocks[st.block].insts[st.inst_idx]
+        if cow_own_inst_has_owning_kill(m, mut abi, c, c.ownership.blocks[st.block].insts[st.inst_idx]) {
+            return false
+        }
+        if selected.get(pos) { continue }
+        let op = ops[st.flat]
+        if slice_common_op_ok(f, m, mut abi, slot_homes, op, inst) { continue }
+        let iown = inst.ownership
+        let ok = match op {
+            .Copy { dst, src } =>
+                idiom_copy_own_ok(inst, dst, src) && dst.to_u64() < nr
+                    && f.reg_types[dst.to_u64()].to_u64() < m.types.len()
+                    && m.types[f.reg_types[dst.to_u64()].to_u64()] is .Slice
+            .BufSlice { place, writable: false, .. } => iown is .None && buf_field_path(place)
+            .LoadPlace { dst, place } =>
+                dst.to_u64() < nr
+                    && (slice_private_access_ok(f, m, mut abi, env, slot_homes, frame, place, iown, dst, .ReadOnly)
+                        || slice_borrowed_field_read_ok(c, frame, iown, dst, place))
+            .StorePlace { place, src } if src.to_u64() < nr => {
+                if place.projections.is_empty()
+                    && local_slice_slot_elem(c, m, frame, slot_homes, place.root) is .Some {
+                    let touches_selected = for orig in origins {
+                        if orig.slice_slot == place.root { break true }
+                    } else { false }
+                    !touches_selected && tri_whole_store_own_ok(iown, src, place.root)
+                } else {
+                    slice_private_access_ok(f, m, mut abi, env, slot_homes, frame, place, iown, src, .Writable)
+                }
+            }
+            _ => false
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Assigns each origin in `origins` to one of two disjoint scopes (`First` vs `Second`): either
+/// 1 written origin against 1+ disjoint non-written origins (sharing `Second` so they may still
+/// alias each other), or 2 disjoint written origins.
+priv fn assign_slice_origin_sides(
+    origins: Vec<SliceOrigin>, written: Vec<bool>, frame: ValueFrame,
+) -> Option<Vec<NoaliasScopeSide>> {
+    let n = origins.len()
+    if n < 2 { return .None }
+    let writers: Vec<u64> = []
+    for i in 0..n {
+        if written[i] {
+            if !(origins[i].access is .Writable) { return .None }
+            writers.push(i)
+        }
+    }
+    let sides = Vec.filled<NoaliasScopeSide>(n, .Second)
+    if writers.len() == 1 {
+        let w = writers[0]
+        sides[w] = .First
+        for i in 0..n {
+            if i != w && !slice_origins_disjoint(origins[w], origins[i], frame) {
+                return .None
+            }
+        }
+        .Some(sides)
+    } else if writers.len() == 2 && n == 2 {
+        if !slice_origins_disjoint(origins[writers[0]], origins[writers[1]], frame) {
+            return .None
+        }
+        sides[writers[0]] = .First
+        sides[writers[1]] = .Second
+        .Some(sides)
+    } else {
+        .None
+    }
+}
+
+/// Returns `slot`'s index in `scan.origins`, resolving and appending it from `chain` on first sight
+/// (up to `SLICE_MAX_ORIGINS`).
+priv fn intern_slice_origin(
+    c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp>, frame: ValueFrame,
+    slot_homes: Vec<SlotHome>, env: SliceNoaliasEnv, chain: SliceChain,
+    header: u64, slot: u32, mut scan: SliceBodyScan, mut scan_rem: u64,
+) -> Option<u64> {
+    for oi in 0..scan.origins.len() {
+        if scan.origins[oi].slice_slot == slot { return .Some(oi) }
+    }
+    if scan.origins.len() >= SLICE_MAX_ORIGINS { return .None }
+    let orig = find_slice_origin_in_chain(
+        c, m, mut abi, ops, frame, slot_homes, env, chain, header, slot, mut scan_rem,
+    )?
+    let idx = scan.origins.len()
+    scan.origins.push(move orig)
+    scan.written.push(false)
+    .Some(idx)
+}
+
+/// Validates one loop-body `LoadPlace` or `StorePlace`, recording a [[SliceLoopUse]] when it is a
+/// non-ZST scalar (`!uses_reg_cell`) element access on a resolved local `Slice` slot.
+priv fn record_slice_body_access(
+    c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp>, frame: ValueFrame,
+    slot_homes: Vec<SlotHome>, env: SliceNoaliasEnv, chain: SliceChain,
+    header: u64, flat: u64, place: BirPlace, own: Option<OwnershipOp>,
+    reg: u32, access: SliceOrigin.Access, mut scan: SliceBodyScan, mut scan_rem: u64,
+) -> bool {
+    let f = c.f
+    let ru = reg.to_u64()
+    if ru >= f.reg_types.len() { return false }
+    if place.projections.is_empty()
+        || local_slice_slot_elem(c, m, frame, slot_homes, place.root) is .None {
+        return slice_private_access_ok(f, m, mut abi, env, slot_homes, frame, place, own, reg, access)
+    }
+    let .Some(oi) = intern_slice_origin(
+        c, m, mut abi, ops, frame, slot_homes, env, chain, header, place.root,
+        mut scan, mut scan_rem,
+    ) else { return false }
+    if !slice_elem_place_ok(m, mut abi, place, scan.origins[oi].elem_ty) { return false }
+    let access_ok = match access {
+        .ReadOnly =>
+            tri_place_read_own_ok(own, reg, place)
+                && !(frame.homes[ru] is .Dead | .BorrowPlace | .InlinePlace | .BorrowedPtr)
+        .Writable => {
+            if !(scan.origins[oi].access is .Writable) || !slice_plain_store_own_ok(own, reg, place) {
+                return false
+            }
+            scan.written[oi] = true
+            true
+        }
+    }
+    if !access_ok { return false }
+    let val_ty = f.reg_types[ru]
+    if !uses_reg_cell(m, mut abi, val_ty) && type_size_align(m, mut abi, val_ty).size != 0 {
+        scan.uses.push(SliceLoopUse { flat, origin_idx: oi, access })
+    }
+    true
+}
+
+/// Scans every block of `body` (rejecting overlap with `claimed_block`, calls, owning kills, and
+/// non-whitelisted ops) and returns its resolved [[SliceBodyScan]].
+priv fn scan_slice_loop_body(
+    c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp>, frame: ValueFrame,
+    slot_homes: Vec<SlotHome>, env: SliceNoaliasEnv, chain: SliceChain,
+    header: u64, body: buf<bool>, claimed_block: buf<bool>, mut scan_rem: u64,
+) -> Option<SliceBodyScan> {
+    let f = c.f
+    let scan = SliceBodyScan {}
+    for b in 0..f.blocks.len() {
+        if !body.get(b) { continue }
+        if claimed_block.get(b) || !(f.blocks[b].term is .Jump | .Branch) { return .None }
+        let blen = f.blocks[b].insts.len()
+        if !slice_charge(mut scan_rem, blen + 1) { return .None }
+        if !slice_block_kills_clean(c, m, mut abi, b) { return .None }
+        let base = env.start.get(b)
+        for j in 0..blen {
+            let flat = base + j
+            let inst = f.blocks[b].insts[j]
+            let op = ops[flat]
+            if slice_common_op_ok(f, m, mut abi, slot_homes, op, inst) { continue }
+            let ok = match op {
+                .LoadPlace { dst, place } => record_slice_body_access(
+                    c, m, mut abi, ops, frame, slot_homes, env, chain,
+                    header, flat, place, inst.ownership, dst, .ReadOnly, mut scan, mut scan_rem,
+                )
+                .StorePlace { place, src } => record_slice_body_access(
+                    c, m, mut abi, ops, frame, slot_homes, env, chain,
+                    header, flat, place, inst.ownership, src, .Writable, mut scan, mut scan_rem,
+                )
+                _ => false
+            }
+            if !ok { return .None }
+        }
+    }
+    .Some(scan)
+}
+
+/// Maps `uses` onto `sides`, returning `.Some` only when both scopes and at least one write appear.
+priv fn collect_slice_tags(
+    uses: Vec<SliceLoopUse>, sides: Vec<NoaliasScopeSide>,
+) -> Option<Vec<(u64, NoaliasScopeSide)>> {
+    let tagged: Vec<(u64, NoaliasScopeSide)> = Vec.with_capacity(uses.len())
+    let saw_first = false
+    let saw_second = false
+    let saw_write = false
+    for u in uses {
+        let side = sides[u.origin_idx]
+        if side is .First { saw_first = true } else { saw_second = true }
+        if u.access is .Writable { saw_write = true }
+        tagged.push((u.flat, side))
+    }
+    if saw_first && saw_second && saw_write { .Some(tagged) } else { .None }
+}
+
+/// Appends scoped `!alias.scope` / `!noalias` metadata for call-free single-entry loops indexing
+/// disjoint `BufSlice` locals (such as `Vec.slice_mut` paired with `Vec.view_of` or a second
+/// `Vec.slice_mut`). Reuses [[TriangularNoaliasPlan]] and never overlaps already-claimed blocks.
+priv fn append_disjoint_slice_noalias(
+    c: FnCtx, m: BirModule, ops: Vec<BirOp>, frame: ValueFrame, slot_homes: Vec<SlotHome>,
+    env: SliceNoaliasEnv, cands: Vec<TriNatLoop>, bodies: Vec<buf<bool>>,
+    mut claimed_block: buf<bool>, mut abi: AbiMemo, mut md: ModuleMetadata,
+    mut preheaders: Vec<TriPreheaderScope>, mut insts: Vec<TriInstAlias>,
+) {
+    let f = c.f
+    if c.abi.params.len() != f.params.len() || !params_in_slot_order(f) { return }
+    let nb = f.blocks.len()
+    let scan_rem = COUNTER_MAX_BODY_SCAN
+    let checked_cands: u64 = 0
+    for ci in 0..cands.len() {
+        if scan_rem == 0 || checked_cands >= COUNTER_MAX_CANDS { break }
+        let lp = cands[ci]
+        let body = bodies[ci]
+        let .Some(b_pre) = unique_outside_pred(nb, env.pred_off, env.pred_from, lp.header, body) else {
+            continue
+        }
+        if !(f.blocks[b_pre].term is .Jump | .Branch) { continue }
+        let .Some(chain) = collect_slice_chain(f, ops, env, body, b_pre, mut scan_rem) else {
+            continue
+        }
+        checked_cands += 1
+        let .Some(scan) = scan_slice_loop_body(
+            c, m, mut abi, ops, frame, slot_homes, env, chain, lp.header, body,
+            claimed_block, mut scan_rem,
+        ) else { continue }
+        let .Some(sides) = assign_slice_origin_sides(scan.origins, scan.written, frame) else {
+            continue
+        }
+        let .Some(tagged) = collect_slice_tags(scan.uses, sides) else { continue }
+        if !verify_slice_chain_tail(
+            c, m, mut abi, ops, frame, slot_homes, env, chain, scan.origins, mut scan_rem,
+        ) {
+            continue
+        }
+        for b in 0..nb { if body.get(b) { claimed_block.set(b, true) } }
+        record_noalias_scope_pair(mut md, .SlicePair, b_pre, tagged, mut preheaders, mut insts)
+    }
+}
+
+/// Verifier-shaped scoped `noalias` loop analysis: (1) proves strict per-outer-iteration
+/// disjointness (`j >= i + 1 > i`) between `seq[i]` and `seq[j]` inside `body_in`, plus dead final
+/// outer-iteration trimming (`i < usub.sat(n, 1)`); (2) proves disjointness across `BufSlice`
+/// locals (such as `Vec.slice_mut` vs `Vec.view_of`) inside call-free single-entry loops.
 pub fn plan_triangular_noalias(
     c: FnCtx, m: BirModule, ops: Vec<BirOp>, frame: ValueFrame,
     slot_homes: Vec<SlotHome>, nowrap_adds: buf<u64>, blocks: Vec<DebugBlock>,
@@ -1544,12 +2322,21 @@ pub fn plan_triangular_noalias(
         if f.slots[s].id.to_u64() != s { return empty }
     }
     let edges = backedges(blocks)
-    if edges.len() < 2u64 { return empty }
+    if edges.len() == 0 { return empty }
+    let slice_eligible = !c.recoverable_handles && c.ownership.slots.len() == ns
+    if edges.len() < 2 && !slice_eligible { return empty }
+    let has_writable_slice = false
+    let has_raw_parts = false
     for op in ops {
-        if op is BirOp.CCall { sig, .. } && is_setjmp_sym(sig.symbol) {
-            return empty
+        match op {
+            .CCall { sig, .. } if is_setjmp_sym(sig.symbol) => return empty
+            .BufSlice { writable: true, .. } => has_writable_slice = true
+            .RtBufFromParts | .RtSliceFromParts | .RtBindBorrow => has_raw_parts = true
+            _ => ()
         }
     }
+    let want_slice = slice_eligible && has_writable_slice && !has_raw_parts
+    if edges.len() < 2 && !want_slice { return empty }
     let start = block_starts(f)
     let def_flat = std.buf.filled<u64>(nr, std.u64.MAX)
     let def_blk = std.buf.filled<u32>(nr, 0u32)
@@ -1618,7 +2405,7 @@ pub fn plan_triangular_noalias(
         cands.push(TriNatLoop { header: h, latch, cond, then_bb: tb, else_bb: eb, block_count: bcnt })
         bodies.push(body)
     }
-    if cands.len() < 2u64 { return empty }
+    if cands.len() == 0 || (cands.len() < 2 && !want_slice) { return empty }
 
     let plain_locals = plain_scalar_slots(f, ops, SlotKindScope.LocalOrTemp)
     let plain_params = plain_scalar_slots(f, ops, SlotKindScope.Param)
@@ -1627,7 +2414,8 @@ pub fn plan_triangular_noalias(
     let outer_trims: Vec<TriOuterTrim> = Vec.new()
     let insts: Vec<TriInstAlias> = Vec.new()
 
-    for ii: u64 in 0u64..cands.len() {
+    let tri_end = if cands.len() >= 2 { cands.len() } else { 0 }
+    for ii in 0..tri_end {
         let in_lp = cands[ii]
         let body_in = bodies[ii]
         if !tri_verify_inner_acyclic(blocks, in_lp.header, body_in, in_lp.block_count) { continue }
@@ -1651,16 +2439,8 @@ pub fn plan_triangular_noalias(
         let out_lp = cands[oi]
         let body_out = bodies[oi]
         // Ensure `H_in` has a unique preheader `b_pre` outside `body_in`, strictly inside `body_out`.
-        let b_pre: u64 = std.u64.MAX
-        let pre_cnt: u64 = 0u64
-        for pk in pred_off.get(in_lp.header)..pred_off.get(in_lp.header + 1u64) {
-            let p = pred_from.get(pk).to_u64()
-            if p < nb && !body_in.get(p) {
-                pre_cnt += 1u64
-                b_pre = p
-            }
-        }
-        if pre_cnt != 1u64 || b_pre >= nb || b_pre == out_lp.header || !body_out.get(b_pre) { continue }
+        let .Some(b_pre) = unique_outside_pred(nb, pred_off, pred_from, in_lp.header, body_in) else { continue }
+        if b_pre == out_lp.header || !body_out.get(b_pre) { continue }
         // Verify single-predecessor jump chain `out_lp.then_bb -> ... -> b_pre` (`<= 4` blocks).
         let chain_rev: Vec<u64> = Vec.new()
         let walk_p = b_pre
@@ -1739,7 +2519,7 @@ pub fn plan_triangular_noalias(
         // Scan every instruction in `body_in` against the strict whitelist.
         let seq_shape: Option<TriSeqShape> = Option.None
         let sample_seq_place: Option<BirPlace> = Option.None
-        let tagged: Vec<(u64, TriAliasRole)> = Vec.new()
+        let tagged: Vec<(u64, NoaliasScopeSide)> = Vec.new()
         let saw_i = false
         let saw_j = false
         let saw_write = false
@@ -1773,34 +2553,8 @@ pub fn plan_triangular_noalias(
                     if !h_ok { body_ok = false; break }
                     continue
                 }
+                if loop_pure_value_op_ok(f, m, mut abi, op, f.blocks[b].insts[j]) { continue }
                 match op {
-                    BirOp.Const { .. } | BirOp.Unary { .. } | BirOp.Binary { .. }
-                    | BirOp.MathUnary { .. } | BirOp.CarryArith { .. } | BirOp.Cast { .. }
-                    | BirOp.LaneSplat { .. } | BirOp.LaneBinary { .. } | BirOp.LaneGet { .. }
-                    | BirOp.ContractBegin | BirOp.ContractEnd | BirOp.TraceFail { .. } => {
-                        if !(iown is Option.None) { body_ok = false; break }
-                    }
-                    BirOp.Copy { dst, src } => {
-                        if !idiom_copy_own_ok(f.blocks[b].insts[j], dst, src) || dst.to_u64() >= nr || !tri_plain_value_ty(m, mut abi, f.reg_types[dst.to_u64()], 0u32) {
-                            body_ok = false
-                            break
-                        }
-                    }
-                    BirOp.ExtractField { dst, base_ty, .. } => {
-                        if !(iown is Option.None) || dst.to_u64() >= nr
-                            || !tri_plain_value_ty(m, mut abi, base_ty, 0u32)
-                            || !tri_plain_value_ty(m, mut abi, f.reg_types[dst.to_u64()], 0u32) {
-                            body_ok = false
-                            break
-                        }
-                    }
-                    BirOp.MakeStruct { dst, .. } | BirOp.MakeTuple { dst, .. } => {
-                        if !(iown is Option.None) || dst.to_u64() >= nr
-                            || !tri_plain_value_ty(m, mut abi, f.reg_types[dst.to_u64()], 0u32) {
-                            body_ok = false
-                            break
-                        }
-                    }
                     BirOp.LoadPlace { dst, place } => {
                         if dst.to_u64() >= nr { body_ok = false; break }
                         if tri_match_seq_place(f, m, mut abi, frame, place) is Option.Some((sh, idx_reg)) {
@@ -1825,7 +2579,7 @@ pub fn plan_triangular_noalias(
                             ) else { body_ok = false; break }
                             let dst_ty = f.reg_types[dst.to_u64()]
                             if !uses_reg_cell(m, mut abi, dst_ty) && type_size_align(m, mut abi, dst_ty).size != 0u64 {
-                                if role is TriAliasRole.OuterI { saw_i = true } else { saw_j = true }
+                                if role is .First { saw_i = true } else { saw_j = true }
                                 tagged.push((flat, role))
                             }
                         } else {
@@ -1859,7 +2613,7 @@ pub fn plan_triangular_noalias(
                             ) else { body_ok = false; break }
                             let src_ty = f.reg_types[src.to_u64()]
                             if !uses_reg_cell(m, mut abi, src_ty) && type_size_align(m, mut abi, src_ty).size != 0u64 {
-                                if role is TriAliasRole.OuterI { saw_i = true } else { saw_j = true }
+                                if role is .First { saw_i = true } else { saw_j = true }
                                 saw_write = true
                                 tagged.push((flat, role))
                             }
@@ -1923,7 +2677,7 @@ pub fn plan_triangular_noalias(
                         ) else { body_ok = false; break }
                         let dst_ty = f.reg_types[dst.to_u64()]
                         if !uses_reg_cell(m, mut abi, dst_ty) && type_size_align(m, mut abi, dst_ty).size != 0u64 {
-                            if role is TriAliasRole.OuterI { saw_i = true } else { saw_j = true }
+                            if role is .First { saw_i = true } else { saw_j = true }
                             tagged.push((flat, role))
                         }
                     }
@@ -1953,17 +2707,7 @@ pub fn plan_triangular_noalias(
         claimed_block.set(b_pre, true)
         claimed_block.set(out_lp.header, true)
         for b: u64 in 0u64..nb { if body_in.get(b) { claimed_block.set(b, true) } }
-        let (list_i, list_j) = mint_triangular_noalias_scopes(mut md)
-        preheaders.push(TriPreheaderScope { block_idx: b_pre, list_i, list_j })
-        let md_i = ", !alias.scope !$list_i, !noalias !$list_j"
-        let md_j = ", !alias.scope !$list_j, !noalias !$list_i"
-        for pair in tagged {
-            let (tflat, trole) = pair
-            insts.push(TriInstAlias {
-                inst: tflat,
-                md: if trole is TriAliasRole.OuterI { md_i.clone() } else { md_j.clone() },
-            })
-        }
+        record_noalias_scope_pair(mut md, .Triangular, b_pre, tagged, mut preheaders, mut insts)
         if tri_verify_outer_trim(
             c, m, mut abi, ops, start, has_const, const_bits, plain_locals, slot_homes, frame,
             pred_off, body_out, body_in, out_lp, in_lp, b_pre,
@@ -1972,6 +2716,17 @@ pub fn plan_triangular_noalias(
         ) is Option.Some(trim) {
             outer_trims.push(trim)
         }
+    }
+
+    if want_slice {
+        let slice_env = SliceNoaliasEnv {
+            start, def_flat, pred_off, pred_from, plain_locals, plain_params,
+            param_of: idiom_slot_param_index(f),
+        }
+        append_disjoint_slice_noalias(
+            c, m, ops, frame, slot_homes, slice_env, cands, bodies,
+            mut claimed_block, mut abi, mut md, mut preheaders, mut insts,
+        )
     }
 
     // Insertion-sort outputs by block / flat instruction index so single-pass cursors consume them monotonically.

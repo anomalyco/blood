@@ -211,42 +211,120 @@ priv fn is_chmod_mount_refusal(kind: std.sys.IoKind) -> bool {
     }
 }
 
+priv enum StagedCopy {
+    InPlace(std.sys.Stat)
+    Restaged { path: str, stat: std.sys.Stat }
+}
+
+/// Stream an already-verified single-link staged descriptor `src_fd` into a
+/// fresh exclusive sibling temp beside `to` created with POSIX `want_mode`
+/// (masked by the process umask) via [[open_exclusive_temp_inner]]. Used when
+/// the active `std.sys.Fs` layer withholds `native_fd` so `set_file_mode`
+/// cannot normalize a `CopyMode.Preserve` temp (for example a `0o444` sealed
+/// `std-store` pack) in place.
+priv fn restage_with_mode(
+    src_fd: std.os.Fd,
+    src_path: str,
+    src_st: std.sys.Stat,
+    to: str,
+    want_mode: u32,
+) -> (str, std.sys.Stat) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let (dst_fd, dst_path) = open_exclusive_temp_inner(to, .Some(want_mode))?
+    errdefer std.sys.Fs.remove(dst_path) ?? ()
+    let dst_st = {
+        errdefer std.sys.close_quiet(move dst_fd)
+        let buf = std.bytes.Bytes.with_capacity(std.sys.COPY_CHUNK)
+        let off: u64 = 0
+        while off < src_st.len {
+            let rem = src_st.len - off
+            let want = if rem > std.sys.COPY_CHUNK { std.sys.COPY_CHUNK } else { rem }
+            buf.truncate(0)
+            let got = read_at_with_path(src_fd, off, want, mut buf, src_path)?
+            if got == 0 || got > want { fail DiskFault.Superseded }
+            try {
+                std.sys.Fs.write_all(dst_fd, buf.view_of())?
+            } catch {
+                err => fail err.with_path(dst_path)
+            }
+            off += got
+        }
+        let src_after = stat_fd_with_path(src_fd, src_path)?
+        if !same_stat_stamp(src_after, src_st) { fail DiskFault.Superseded }
+        if src_after.nlink > 1 { fail DiskFault.Corrupt }
+        if src_st.nlink != 0 && src_after.nlink != 1 { fail DiskFault.Superseded }
+        stat_fd_with_path(dst_fd, dst_path)?
+    }
+    try {
+        std.sys.Fs.close(move dst_fd)?
+    } catch {
+        err => fail err.with_path(dst_path)
+    }
+    if !(dst_st.kind is .File) || dst_st.len != src_st.len || dst_st.nlink > 1 {
+        fail DiskFault.Corrupt
+    }
+    let .Some(landed) = lstat_if_present(dst_path)? else { fail DiskFault.Superseded }
+    if !(landed.kind is .File) || landed.len != src_st.len || landed.nlink > 1 {
+        fail DiskFault.Corrupt
+    }
+    if !same_stat_stamp(landed, dst_st) { fail DiskFault.Superseded }
+    if dst_st.nlink != 0 && landed.nlink != 1 { fail DiskFault.Superseded }
+    (dst_path, landed)
+}
+
 /// Ensures data-pack POSIX mode (`(source_mode & 0o044) | 0o600`, stripping
 /// group/other write and execute bits while adding owner-write on read-only
 /// sources such as `0o400` or `0o444`) on a staged copy without widening
-/// group/other read bits or re-resolving an unverified inode.
+/// group/other read bits or re-resolving an unverified inode. When the active
+/// `std.sys.Fs` layer returns `native_fd == .None`, re-stages the verified
+/// descriptor into a fresh exclusive sibling temp created with `want_mode`
+/// (masked by the process umask) so callers can still open it read-write to
+/// flush.
 priv fn ensure_staged_owner_writable(
     tmp: str,
+    to: str,
     copy_st: std.sys.Stat,
     want_mode: u32,
-) -> std.sys.Stat needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+) -> StagedCopy needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let .Some((fd, fd_st)) = open_verified_regular(tmp, copy_st)? else { fail DiskFault.Superseded }
+    if fd_st.nlink > 1 {
+        std.sys.close_quiet(move fd)
+        fail DiskFault.Corrupt
+    }
+    if copy_st.nlink != 0 && fd_st.nlink != 1 {
+        std.sys.close_quiet(move fd)
+        fail DiskFault.Superseded
+    }
+    if std.sys.Fs.native_fd(fd) is .None {
+        let (dst_path, dst_st) = {
+            errdefer std.sys.close_quiet(move fd)
+            restage_with_mode(fd, tmp, fd_st, to, want_mode)?
+        }
+        errdefer std.sys.Fs.remove(dst_path) ?? ()
+        try {
+            std.sys.Fs.close(move fd)?
+        } catch {
+            err => fail err.with_path(tmp)
+        }
+        return .Restaged { path: dst_path, stat: dst_st }
+    }
     try {
         {
             errdefer std.sys.close_quiet(move fd)
-            if fd_st.nlink > 1 { fail DiskFault.Corrupt }
-            if copy_st.nlink != 0 && fd_st.nlink != 1 { fail DiskFault.Superseded }
-            if std.sys.Fs.native_fd(fd) is .Some(_) {
-                if (fd_st.mode & 0o600) == 0o600 {
-                    // Already owner read+write (e.g. stripping extra bits on a permissive
-                    // mount that refuses `chmod`): tolerate only expected mount-refusal
-                    // errors and propagate unexpected failures (`EIO`/`EROFS`/`EBADF`).
-                    let _normalized: bool = try {
-                        std.sys.set_file_mode(fd, want_mode)?
-                        true
-                    } catch {
-                        std.sys.IoError { kind, .. } if is_chmod_mount_refusal(kind) => false
-                        err => fail err
-                    }
-                } else {
-                    std.sys.set_file_mode(fd, want_mode)?
+            if (fd_st.mode & 0o600) == 0o600 {
+                // Already owner read+write (e.g. stripping extra bits on a permissive
+                // mount that refuses `chmod`): tolerate only expected mount-refusal
+                // errors and propagate unexpected failures (`EIO`/`EROFS`/`EBADF`).
+                if (try std.sys.set_file_mode(fd, want_mode)) is .Err(err) &&
+                    !is_chmod_mount_refusal(err.kind) {
+                    fail err
                 }
+            } else {
+                std.sys.set_file_mode(fd, want_mode)?
             }
         }
         std.sys.Fs.close(move fd)?
     } catch {
-        std.sys.IoError { kind, path: ep } => fail std.sys.io(kind, ep).with_path(tmp)
-        err => fail err
+        err => fail err.with_path(tmp)
     }
     let .Some(refreshed) = lstat_if_present(tmp)? else { fail DiskFault.Superseded }
     if !(refreshed.kind is .File) || refreshed.len != copy_st.len || refreshed.nlink > 1 {
@@ -255,7 +333,7 @@ priv fn ensure_staged_owner_writable(
     if copy_st.file_id() is .Some(cid) && refreshed.file_id() != .Some(cid) {
         fail DiskFault.Superseded
     }
-    refreshed
+    .InPlace(refreshed)
 }
 
 /// Stage a private-inode copy of regular file `from` into an exclusive sibling
@@ -271,9 +349,14 @@ priv fn ensure_staged_owner_writable(
 /// the staged file to `((mode & 0o044) | 0o600)` via
 /// [[ensure_staged_owner_writable]] when owner-write is absent or write/exec
 /// bits are present (`0o400`/`0o444`/`0o755`), preserving restricted group/other
-/// read bits while keeping CoW clones. The caller owns the returned
-/// `(tmp, copy_st)` and must publish it via [[commit_staged_pack]] and flush
-/// `to`'s parent directory.
+/// read bits. When the active `std.sys.Fs` layer exposes `native_fd`, this runs
+/// in place and keeps CoW clones; when `native_fd` returns `.None`, it streams
+/// the verified copy into a second, non-CoW exclusive sibling temp created with
+/// that target mode (which may land tighter under the process `umask`), removes
+/// the first temp (if that removal fails, it attempts to remove the replacement
+/// and propagates the original removal error), and returns the replacement. The
+/// caller owns the returned `(tmp, copy_st)` and must publish it via
+/// [[commit_staged_pack]] and flush `to`'s parent directory.
 pub fn stage_private_pack_copy(
     from: str,
     to: str,
@@ -305,21 +388,38 @@ pub fn stage_private_pack_copy(
                 fail err
             }
         }
-        let keep = false
-        errdefer if !keep { std.sys.Fs.remove(tmp) ?? () }
-        if !path_matches_stamp(from, expected_source)? { fail DiskFault.Superseded }
-        if written != expected_source.len { fail DiskFault.Corrupt }
-        let .Some(copy_st) = lstat_if_present(tmp)? else { fail DiskFault.Superseded }
-        if !(copy_st.kind is .File) || copy_st.len != expected_source.len || copy_st.nlink > 1 {
-            fail DiskFault.Corrupt
+        let normalized = {
+            errdefer std.sys.Fs.remove(tmp) ?? ()
+            if !path_matches_stamp(from, expected_source)? { fail DiskFault.Superseded }
+            if written != expected_source.len { fail DiskFault.Corrupt }
+            let .Some(copy_st) = lstat_if_present(tmp)? else { fail DiskFault.Superseded }
+            if !(copy_st.kind is .File) || copy_st.len != expected_source.len ||
+                copy_st.nlink > 1 {
+                fail DiskFault.Corrupt
+            }
+            check_copy_identity(src_id, copy_st.file_id(), identity)?
+            if preserve_posix && (copy_st.mode & 0o777) != want_mode.to_u16() {
+                ensure_staged_owner_writable(tmp, to, copy_st, want_mode)?
+            } else {
+                StagedCopy.InPlace(copy_st)
+            }
         }
-        check_copy_identity(src_id, copy_st.file_id(), identity)?
-        if preserve_posix && (copy_st.mode & 0o777) != want_mode.to_u16() {
-            copy_st = ensure_staged_owner_writable(tmp, copy_st, want_mode)?
+        let (staged, staged_st) = match normalized {
+            .InPlace(next_st) => (tmp, next_st)
+            .Restaged { path, stat } => {
+                errdefer std.sys.Fs.remove(path) ?? ()
+                try {
+                    std.sys.Fs.remove(tmp)?
+                } catch {
+                    err => fail err.with_path(tmp)
+                }
+                (path, stat)
+            }
         }
-        sync_regular_pack_with(tmp, copy_st, mode, .Private)?
-        keep = true
-        return (tmp, copy_st)
+        errdefer std.sys.Fs.remove(staged) ?? ()
+        check_copy_identity(src_id, staged_st.file_id(), identity)?
+        sync_regular_pack_with(staged, staged_st, mode, .Private)?
+        return (staged, staged_st)
     }
     fail std.sys.io(.Exists, to)
 }

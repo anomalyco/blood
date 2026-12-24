@@ -2209,6 +2209,52 @@ check_select r42 "unrelated std/ edit does not select sync_linear_tests.blood" H
 std/other_tests.blood
 EOF
 
+# 42a. Editing std/tape/shrink.blood selects its sibling/ancestor tape suites plus the pkg/verify/
+# shrinker suites without expanding unrelated pkg/verify/ tests; test-only edits stay direct.
+for shrink_target in \
+  pkg/verify/shrink_cursor_tests.blood \
+  pkg/verify/verify_tests.blood \
+  pkg/verify/internal_tests.blood \
+  pkg/verify/walk_tests.blood \
+  pkg/verify/pbt_tests.blood; do
+  if git -C "$repo" ls-files --error-unmatch "$shrink_target" >/dev/null 2>&1; then
+    printf 'ok   live %s target is tracked\n' "$shrink_target"
+    pass=$((pass + 1))
+  else
+    printf 'FAIL: live %s target is missing from tracked files\n' "$shrink_target" >&2
+    fail=$((fail + 1))
+  fi
+done
+init_repo r42_tape
+put_file r42_tape std/tape/shrink.blood 'fn s() -> u32 { 1 }'
+put_file r42_tape std/tape/shrink_tests.blood 'test "st" {}'
+put_file r42_tape std/tape_tests.blood 'test "tt" {}'
+put_file r42_tape pkg/verify/shrink_cursor_tests.blood 'test "sc" {}'
+put_file r42_tape pkg/verify/verify_tests.blood 'test "vt" {}'
+put_file r42_tape pkg/verify/internal_tests.blood 'test "it" {}'
+put_file r42_tape pkg/verify/walk_tests.blood 'test "wt" {}'
+put_file r42_tape pkg/verify/pbt_tests.blood 'test "pt" {}'
+put_file r42_tape pkg/verify/conc_models_tests.blood 'test "cm" {}'
+commit_all r42_tape base
+
+put_file r42_tape std/tape/shrink.blood 'fn s() -> u32 { 2 }'
+commit_all r42_tape edit-tape-shrink
+check_select r42_tape "std/tape/shrink.blood selects tape and pkg/verify shrinker suites" HEAD~1 HEAD 0 <<'EOF'
+pkg/verify/internal_tests.blood
+pkg/verify/pbt_tests.blood
+pkg/verify/shrink_cursor_tests.blood
+pkg/verify/verify_tests.blood
+pkg/verify/walk_tests.blood
+std/tape/shrink_tests.blood
+std/tape_tests.blood
+EOF
+
+put_file r42_tape std/tape/shrink_tests.blood 'test "st2" {}'
+commit_all r42_tape edit-tape-shrink-test
+check_select r42_tape "std/tape/shrink_tests.blood stays direct" HEAD~1 HEAD 0 <<'EOF'
+std/tape/shrink_tests.blood
+EOF
+
 # 42b. Editing each scalpel subject selects scalpel_tests.blood without suppressing sibling tests;
 # the guide arm keeps its targets; unrelated compiler/drive files do not select scalpel_tests.blood.
 init_repo r44
