@@ -134,33 +134,45 @@ let box = math.tex.typeset("x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}", math.tex
   passed explicitly as `[Macro]`). Each `Macro { name, arity = 0, body }` requires a non-empty
   ASCII-letter `name` without a leading `\` (excluding `newcommand` and `renewcommand`), `arity` in
   `0..=9`, and `body` placeholders `#1`..`#9` (at most `arity`) plus `##` for a literal `#`.
-  Duplicate caller-supplied names use last-wins order, and caller-definition errors report
-  `offset: 0`. Inline `\newcommand{\foo}[n]{body}`, `\newcommand\foo[n]{body}`,
-  `\renewcommand{\foo}[n]{body}`, and `\renewcommand\foo[n]{body}` (with optional single-digit
-  `[n]`) are supported in math text and stay active globally from the point of definition for the
-  rest of the call (not scoped to `{...}`); `\def` and optional default arguments (`[n][default]`)
-  are not supported. Duplicate `\newcommand`, undefined `\renewcommand`, malformed or unclosed
-  definitions, invalid names/arities/placeholders, and missing arguments fail with
-  `ParseErrorKind.InvalidMacro` (unclosed braced arguments fail with `ParseErrorKind.UnclosedGroup`).
-  `%` comments, escaped bytes, and `\text{...}` (when `text` is not shadowed by a user macro) are
-  copied verbatim; when an expansion ends with a control word and the next caller byte is an ASCII
-  letter, a single space is inserted to prevent token pasting. Up to 256 distinct macro definitions
-  may be stored per call; exceeding that cap, `max_macro_expansions`, `max_macro_depth`, or
-  `max_expanded_bytes` (checked against both emitted output and cumulative substituted bytes) fails
-  with `ParseErrorKind.MacroLimitExceeded`. Nested errors report the outermost `\` offset in `src`.
+  Inside macro bodies, `\<scalar>` escapes and `%` comments through end-of-line are kept verbatim
+  (so `\#` and `#` inside a comment are not treated as placeholders), braces must be balanced
+  (nesting past `max_depth` fails with `ParseErrorKind.DepthExceeded`), and trailing unpaired `\` or
+  unterminated `%` comments fail with `ParseErrorKind.InvalidMacro`. Duplicate caller-supplied names
+  use last-wins order within the 256-entry cap, and caller-definition errors report `offset: 0`.
+  Inline `\newcommand{\foo}[n]{body}`, `\newcommand\foo[n]{body}`, `\renewcommand{\foo}[n]{body}`,
+  and `\renewcommand\foo[n]{body}` (with optional single-digit `[n]`) are supported in math text and
+  stay active globally from the point of definition for the rest of the call (not scoped to
+  `{...}`); `\def` and optional default arguments (`[n][default]`) are not supported. Duplicate
+  `\newcommand`, undefined `\renewcommand`, malformed or unclosed definitions, invalid
+  names/arities/placeholders, and missing arguments fail with `ParseErrorKind.InvalidMacro`
+  (unclosed braced arguments fail with `ParseErrorKind.UnclosedGroup`). `%` comments in math text,
+  escaped bytes, and text-group commands (`\text`, `\textrm`, when not shadowed by a user macro) are
+  copied verbatim, while `%` comments separating macro arguments or `\newcommand`/`\renewcommand`
+  components are skipped as trivia (matching TeX). Across both substitution and expansion
+  boundaries, when an appended non-empty chunk begins with an ASCII letter immediately after a
+  control word, a single space is inserted (and charged against `max_expanded_bytes`) to prevent
+  token pasting. At most 256 caller-supplied entries (including duplicates) and 256 stored macro
+  definitions are permitted per call, with a 65,536-byte aggregate definition budget across `name`
+  and `body` bytes of all caller-supplied entries (including duplicates) and inline definitions;
+  exceeding either cap, `max_macro_expansions`, `max_macro_depth`, or `max_expanded_bytes` (checked
+  against both emitted output and cumulative substituted bytes) fails with
+  `ParseErrorKind.MacroLimitExceeded`. Nested errors report the outermost `\` offset in `src`.
 - **Hard bounds, `Limits`, and zero traps.** All inputs are rejected with typed `ParseError`,
   `FontError`, `LayoutError`, or `Error` values carrying byte offsets where applicable:
   `MAX_INPUT_BYTES = 16_384`, `MAX_TOKENS = 8_192`, `MAX_NODES = 8_192`, `MAX_LIST_CHILDREN = 8_192`,
   `MAX_DEPTH = 64`, `LAYOUT_MAX_DEPTH = 264`, `MAX_ITEMS = 4_096`, `MAX_MATRIX_CELLS = 1_024`,
   `MAX_MACRO_EXPANSIONS = 256`, `MAX_MACRO_DEPTH = 16`, `MAX_EXPANDED_BYTES = MAX_INPUT_BYTES`
-  (`16_384`, aligned so expanded output fits `parse` under matching limits), `MAX_SFNT_TABLES = 256`,
-  `MAX_LOGICAL_DIM = 4096.0`, `MAX_FONT_SIZE = 256.0`. `parse`, `parse_bytes`, `layout`,
-  `layout_default`, `typeset`, `typeset_with`, `typeset_font`, and `expand_macros` all accept a
-  trailing defaulted `limits: Limits = Limits {}` and apply `Limits.clamped()`, which is
-  tighten-only: every field defaults to and is clamped to its `MAX_*` ceiling. `max_macro_expansions`
-  and `max_macro_depth` clamp into `0..=MAX_*`, where `0` is the literal cap ("at most 0", not
-  "unlimited"; `max_macro_expansions == 0` disables both invocations and inline definitions while
-  passing macro-free input through); the other eight fields clamp into `1..=MAX_*`.
+  (`16_384`; the default ceilings align, and callers who tighten `max_input_bytes` must also tighten
+  `max_expanded_bytes` if they require `expand_macros` output to fit `parse(expanded, limits)`),
+  `MAX_SFNT_TABLES = 256`, `MAX_LOGICAL_DIM = 4096.0`, `MAX_FONT_SIZE = 256.0`. `parse`,
+  `parse_bytes`, `layout`, `layout_default`, `typeset`, `typeset_with`, `typeset_font`, and
+  `expand_macros` all accept a trailing defaulted `limits: Limits = Limits {}` and apply
+  `Limits.clamped()`, which is tighten-only: every field defaults to and is clamped to its `MAX_*`
+  ceiling. `max_macro_expansions` and `max_macro_depth` clamp into `0..=MAX_*`, where `0` is the
+  literal cap ("at most 0", not "unlimited"; `max_macro_expansions == 0` disables both invocations
+  and inline definitions while passing macro-free input through, whereas positive
+  `max_macro_expansions` counts invocations only so inline definitions check only for `== 0` and
+  repeated `\renewcommand` does not consume it); the other eight fields clamp into `1..=MAX_*`.
   `LAYOUT_MAX_DEPTH` and the internal layout visit cap remain fixed safety ceilings. All SFNT reads
   and offsets are checked against overflow and table bounds. All emitted `f32` coordinates are
   verified finite; layout output is deterministic.
