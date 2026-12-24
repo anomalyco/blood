@@ -9,8 +9,9 @@ drop-down Quick Terminal with global hotkey, real monospace font measurement, cl
 copy/paste (with configurable terminal-initiated clipboard write policy), IME preedit/cursor updates, accessibility
 flushing and polite overlay announcements, `pkg/ui/desktop` (`ui.desktop.open_url`,
 `ui.desktop.reveal_file` for local `LinkTarget.File` clicks and config reveal, and
-`ui.desktop.notify` / `ui.desktop.dismiss_notification` for single- and multi-chunk `OSC 99`
-notifications and `p=close`), shell integration (`OSC 133` prompt marks and `OSC 7` /
+`ui.desktop.notify` / `ui.desktop.dismiss_notification` for `OSC 9`, `OSC 777;notify`, and
+single- and multi-chunk `OSC 99` notifications plus `p=close`), `OSC 9;4` progress strips and
+`OSC 22` grid pointer shapes, shell integration (`OSC 133` prompt marks and `OSC 7` /
 `9;9` CWD tracking, enabled by default via `shell_integration = true`), Kitty graphics and custom-glyph GPU media sync (`sync_gpu_media` /
 `release_gpu_media`, animation deadline wakeups), double-width IME cursor sizing,
 pending-submit present retries, post-exit status banners, and optional headless 2x PNG capture.
@@ -53,7 +54,7 @@ blood build --dev bterm.main -o /tmp/bterm
 | File | Prefix | Role |
 |---|---|---|
 | `args.blood` | `dm_` | Pure CLI parser, `VERSION`, `--auth-env` validator/resolver, and local-reveal/shell helpers |
-| `notif.blood` | `dm_` | Pure chunked `OSC 99` notification reassembly buffer |
+| `notif.blood` | `dm_` | Pure `OSC 9`/`777` normalization and chunked `OSC 99` notification reassembly buffer |
 | `themes.blood` | `bt_` | Pure 42-theme catalog and `light:`/`dark:` resolver |
 | `layout.blood` | `ly_` | Pure arena-backed split-tree and tab workspace state machine keyed by stable IDs |
 | `config.blood` | `cfg_` | Pure TOML config parser, comment-preserving editor, renderer, and Ghostty importer |
