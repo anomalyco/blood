@@ -73,15 +73,12 @@ fn connect(cfg: ClientConfig, mut rx: std.bytes.Bytes) -> tls.Session
   `fail .Variant { field: value }`) raises a failure matching the declared `fails` set;
   `expr catch { E { .. } => v }` handles one error type per arm (`_ => ?` re-propagates);
   `expr ?? alt` evaluates `alt` when `expr` is `.None` or fails.
-- **`pkg/tls` manifest capabilities:** `pkg/tls/package.blood` currently declares `caps: [.Fs]`
-  (so the manifest permits filesystem-level authority today, with no network, process, environment,
-  stdio, clock, or RNG access, and no `ffi` block). That `.Fs` entry is present only because
-  `TrustStore.system()` (`pkg/tls/trust.blood`) declares `needs { std.sys.TlsRoots }`, and
-  `Cap.TlsRoots` currently widens from `.Fs` because manifests have no dedicated `.TlsRoots` word
-  (code holding only `std.sys.TlsRoots` cannot escalate to `std.sys.Fs`). No non-test function in
-  `pkg/tls` declares `needs { std.sys.Fs }` or any other `std.sys.*` service; only `test_caps`
-  lists host capabilities for test batches. Callers pass `seed: [u8; 32]` and
-  `now: std.time.Timestamp` explicitly per handshake.
+- **`pkg/tls` manifest capabilities:** `pkg/tls/package.blood` declares `caps: []` (zero host
+  capabilities — no filesystem, network, process, environment, stdio, clock, or RNG access, and no
+  `ffi` block). Loading OS root certificates through `std.sys.TlsRoots` lives in `pkg/tls/io`
+  (`tls.io.system_trust_store`, where `Cap.TlsRoots` widens from `.Fs`); `pkg/tls` exposes only
+  the pure `TrustStore.from_source`. Only `test_caps` lists host capabilities for test batches.
+  Callers pass `seed: [u8; 32]` and `now: std.time.Timestamp` explicitly per handshake.
 - **Explicit FFI boundaries:** A package may use `extern service`, `@export`, `@c_fn`, or
   `std.os.Libc` only when its `package.blood` declares `ffi: Ffi { symbols: [...] }` (exact symbol
   names or trailing `*`) with optional per-OS link blocks (`common`, `macos`, `linux`, `windows`).
@@ -294,8 +291,8 @@ Cumulative non-test `.blood` totals for common engagement scopes:
   models speculative execution (Spectre), CPU frequency scaling, execution-port contention, or
   register spills below `%rsp`. Resistance against co-tenant microarchitectural leakage beyond
   data-oblivious control flow and memory addresses is not currently verified.
-- **Caller responsibilities:** Because `pkg/tls` is sans-I/O (declaring `caps: [.Fs]` only for
-  `TrustStore.system()`'s `std.sys.TlsRoots`, with no network, clock, or RNG capability), callers
+- **Caller responsibilities:** Because `pkg/tls` is sans-I/O (`caps: []`, with no filesystem,
+  network, clock, or RNG capability; OS root loading is in `tls.io.system_trust_store`), callers
   must supply 32
   fresh OS-CSPRNG bytes (`seed: [u8; 32]`) and an accurate `now: std.time.Timestamp` per handshake,
   flush pending alert bytes in `tx` on error, and treat transport EOF before an authenticated
@@ -438,7 +435,7 @@ Also present: `pkg/tls/package.blood`, `pkg/tls/README.md`, and 30 `pkg/tls/*_te
 | `pkg/tls/x509.blood` | Client + server | 802 | 595 | X.509 certificate and extension parsing |
 | `pkg/tls/x509/name.blood` | Client + server | 703 | 555 | Distinguished names, SAN DNS/IP matching, name constraints |
 | `pkg/tls/x509/verify.blood` | Client + server | 772 | 551 | RFC 5280 path validation, backtracking, validity, usage, EKU |
-| `pkg/tls/trust.blood` | Client + server | 315 | 219 | Trust anchors, PEM parsing, `TrustStore.system()` (`needs { std.sys.TlsRoots }`) |
+| `pkg/tls/trust.blood` | Client + server | 315 | 219 | Trust anchors, PEM parsing, pure `TrustStore.from_source` |
 | `pkg/tls/record.blood` | Client + server | 394 | 267 | Record framing, `HalfConn`, per-direction keys/IVs/sequence numbers, padding |
 | `pkg/tls/handshake.blood` | Client + server | 804 | 554 | Shared handshake parsing, key schedule, traffic labels, `Finished` |
 | `pkg/tls/handshake/wire.blood` | Client + server | 782 | 626 | Handshake wire encoding/decoding for client and server flights |

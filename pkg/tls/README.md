@@ -8,11 +8,9 @@ Sans-I/O TLS 1.3 and X.509 path validation in Blood.
 
 Caller supplies incoming bytes, verification time and 32 fresh random bytes per handshake.
 `step` consumes complete records from `rx` and appends outgoing records to `tx`. Pure Blood over
-`std`, with no foreign symbols or package C sources. `pkg/tls/package.blood` currently declares
-`caps: [.Fs]` solely because `TrustStore.system()` requests `std.sys.TlsRoots` (which currently
-widens from `.Fs` because manifests have no dedicated `.TlsRoots` word; the manifest therefore
-permits `.Fs`, though no non-test function in `pkg/tls` requests `std.sys.Fs` or any other host
-service).
+`std`, with no foreign symbols or package C sources. `pkg/tls/package.blood` declares `caps: []` (zero host
+services); loading OS root certificates via `std.sys.TlsRoots` lives in `pkg/tls/io`
+(`tls.io.system_trust_store`), and `TrustStore.from_source` consumes a `std.sys.RootSource` purely.
 
 Both roles support all three RFC 8446 §B.4 suites, X25519/P-256, at most one HelloRetryRequest and
 ALPN. The server selects an SNI identity with optional fallback and signs CertificateVerify with

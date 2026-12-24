@@ -39,7 +39,7 @@ package-private helpers.
 ## Ownership and lifecycle
 
 - `connect(fd_raw_or_token, config)` validates the token and server name (via
-  `tls.ServerName.parse`), loads trust anchors via `tls.TrustStore.system()`,
+  `tls.ServerName.parse`), loads trust anchors via `tls.io.system_trust_store()`,
   draws and zeroizes a 32-byte handshake seed from `std.sys.Random`, configures
   the socket non-blocking, and drives the TLS 1.3 handshake over `tls.io.Wire`
   under `config.timeout_ms` (defaulting to 30 seconds when `0`, retrying `EINTR`,
