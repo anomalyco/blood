@@ -155,6 +155,10 @@ priv const CRASH_DECL_READ_LINE: str = base_c_decl_line("read", PtrWidth.B64)
 priv const CRASH_DECL_MUNMAP_LINE: str = base_c_decl_line("munmap", PtrWidth.B64)
 priv const CRASH_DECL_GETAUXVAL: str = base_c_decl_for("getauxval", PtrWidth.B64)
 priv const CRASH_DECL_GET_CURRENT_PROCESS: str = base_c_decl_for("GetCurrentProcess", PtrWidth.B64)
+priv const CRASH_DECL_GET_CURRENT_THREAD_STACK_LIMITS: str = base_c_decl_for(
+    "GetCurrentThreadStackLimits",
+    .B64,
+)
 priv const CRASH_DECL_TERMINATE_PROCESS: str = base_c_decl_for("TerminateProcess", PtrWidth.B64)
 priv const CRASH_DECL_RTL_CAPTURE_STACK_BACK_TRACE: str = base_c_decl_for("RtlCaptureStackBackTrace", PtrWidth.B64)
 priv const CRASH_DECL_SET_UNHANDLED_EXCEPTION_FILTER: str = base_c_decl_for("SetUnhandledExceptionFilter", PtrWidth.B64)
@@ -580,6 +584,12 @@ priv fn push_blood_demangle_ir(mut out: str, prefix: DemanglePrefix, done_label:
 
 pub const WIN_CRASH_MAX_FRAMES: u64 = 32
 pub const WIN_STACK_GUARANTEE_BYTES: i32 = 32768
+/// Bytes pre-committed below `SP` before `RtlCaptureStackBackTrace` so Windows 10 `ntdll`
+/// does not hit `PAGE_GUARD` mid-walk and return 0 frames.
+priv const WIN_STACK_COMMIT_BYTES: u64 = 8192
+/// Reserved headroom kept above `DeallocationStack + guarantee` before probing: covers
+/// `WIN_STACK_COMMIT_BYTES`, `__blood_unwind_write_body`'s frame, alignment, and guard tail pages.
+priv const WIN_STACK_COMMIT_MARGIN: u64 = 40960
 /// `EXCEPTION_STACK_OVERFLOW` (`0xC00000FD`) as signed `i32`.
 pub const WIN_EXCEPTION_STACK_OVERFLOW: i32 = -1073741571
 /// `LOAD_LIBRARY_SEARCH_SYSTEM32` (`0x00000800`): restricts cold `dbghelp.dll` loading to `%SystemRoot%\System32`.
@@ -750,11 +760,69 @@ priv fn push_win_dbg_phi(mut out: str, phi: WinDbgPhi) {
     out.push("[ ${phi.init_fail}, %sp_call ], [ ${phi.refresh}, %dbg_refresh ]\n")
 }
 
+/// Emit `@__blood_win_commit_stack`: a `noinline` helper whose volatile 8 KiB memset forces
+/// LLVM's Windows prologue (`__chkstk`) to commit two pages below the caller's `SP` without
+/// SROA shrinking the frame. Returning keeps those pages committed in `TEB.StackLimit`.
+priv fn push_win_commit_stack_fn(mut out: str) {
+    let n = WIN_STACK_COMMIT_BYTES
+    push_ir_lines(mut out, [
+        "define private void @__blood_win_commit_stack() cold noinline #0 {",
+        "entry:",
+        "  %pad = alloca [$n x i8], align 16",
+        "  call void @llvm.memset.p0.i64(ptr align 16 %pad, i8 0, i64 $n, i1 true)",
+        "  ret void",
+        "}",
+        "",
+    ])
+}
+
+/// Emit the bounded pre-walk stack-headroom probe (`entry` -> `bt_cap`). Skips on
+/// `EXCEPTION_STACK_OVERFLOW` and whenever the current stack pointer lacks `guarantee +
+/// WIN_STACK_COMMIT_MARGIN` bytes above the thread's low limit (failing closed on query failure).
+priv fn push_win_stack_probe_ir(mut out: str) {
+    let margin = WIN_STACK_COMMIT_MARGIN
+    push_ir_lines(mut out, [
+        "  %is_ovf = icmp eq i32 %signo, $WIN_EXCEPTION_STACK_OVERFLOW",
+        "  br i1 %is_ovf, label %bt_cap, label %bt_probe_chk",
+        "bt_probe_chk:",
+        "  store i64 0, ptr %low_slot, align 8",
+        "  store i64 0, ptr %high_slot, align 8",
+        "  call void @GetCurrentThreadStackLimits(ptr nonnull %low_slot, ptr nonnull %high_slot)",
+        "  %st_low = load i64, ptr %low_slot, align 8",
+        "  %st_high = load i64, ptr %high_slot, align 8",
+        "  %st_cur = ptrtoint ptr %low_slot to i64",
+        "  %st_low_nz = icmp ne i64 %st_low, 0",
+        "  %st_gt_low = icmp ugt i64 %st_cur, %st_low",
+        "  %st_lt_high = icmp ult i64 %st_cur, %st_high",
+        "  %st_ok0 = and i1 %st_low_nz, %st_gt_low",
+        "  %st_ok = and i1 %st_ok0, %st_lt_high",
+        "  br i1 %st_ok, label %bt_probe_guar, label %bt_cap",
+        "bt_probe_guar:",
+        "  store i32 0, ptr %sg_slot, align 4",
+        "  %sg_rc = call i32 @SetThreadStackGuarantee(ptr nonnull %sg_slot)",
+        "  %sg_ok = icmp ne i32 %sg_rc, 0",
+        "  %sg_val32 = load i32, ptr %sg_slot, align 4",
+        "  %sg_val64 = zext i32 %sg_val32 to i64",
+        "  %st_avail = sub i64 %st_cur, %st_low",
+        "  %st_need = add nuw i64 %sg_val64, $margin",
+        "  %st_room = icmp uge i64 %st_avail, %st_need",
+        "  %do_probe = and i1 %sg_ok, %st_room",
+        "  br i1 %do_probe, label %bt_probe_go, label %bt_cap",
+        "bt_probe_go:",
+        "  call void @__blood_win_commit_stack()",
+        "  br label %bt_cap",
+        "bt_cap:",
+    ])
+}
+
 /// Windows unhandled-exception crash handler and stack backtrace writer.
 ///
 /// Uses `SetUnhandledExceptionFilter` (never `AddVectoredExceptionHandler`, which intercepts
 /// handled SEH/C++ exceptions inside `LLVM-C.dll` and Win32 DLLs), installs a 32 KiB thread stack
-/// guarantee via `SetThreadStackGuarantee`, and writes formatted output without UCRT `FILE*` locks
+/// guarantee via `SetThreadStackGuarantee`, pre-commits 8 KiB below `SP` via `__chkstk` before
+/// `RtlCaptureStackBackTrace` whenever `GetCurrentThreadStackLimits` and the current guarantee
+/// show enough headroom (skipped on `EXCEPTION_STACK_OVERFLOW`), and writes formatted output
+/// without UCRT `FILE*` locks
 /// via `@__blood_rt_write_err` (the formatting and write path itself is allocation-free). In
 /// standalone executable/host builds (`!library` and `mode is .Program | .HostExport`) for
 /// non-stack-overflow faults when no caller in this runtime holds `@__blood_win_dbghelp_busy`,
@@ -781,6 +849,11 @@ priv fn push_windows_crash_runtime(mut out: str, link: str, target: LlvmTarget, 
     ensure_rt_decl(mut out, "@llvm.memcpy.p0.p0.i64", DECL_MEMCPY)
     ensure_rt_decl(mut out, "@llvm.memset.p0.i64", DECL_MEMSET)
     ensure_rt_decl(mut out, "@GetCurrentProcess", CRASH_DECL_GET_CURRENT_PROCESS)
+    ensure_rt_decl(
+        mut out,
+        "@GetCurrentThreadStackLimits",
+        CRASH_DECL_GET_CURRENT_THREAD_STACK_LIMITS,
+    )
     ensure_rt_decl(mut out, "@TerminateProcess", CRASH_DECL_TERMINATE_PROCESS)
     ensure_rt_decl(mut out, "@RtlCaptureStackBackTrace", CRASH_DECL_RTL_CAPTURE_STACK_BACK_TRACE)
     ensure_rt_decl(mut out, "@RtlLookupFunctionEntry", CRASH_DECL_RTL_LOOKUP_FUNCTION_ENTRY)
@@ -840,6 +913,7 @@ priv fn push_windows_crash_runtime(mut out: str, link: str, target: LlvmTarget, 
     }
     out.push("\n")
     let max_pcs: u64 = WIN_CRASH_MAX_FRAMES + 1
+    push_win_commit_stack_fn(mut out)
     push_unwind_write_wrapper(mut out, link)
     push_ir_lines(mut out, [
         "define private void @__blood_unwind_write_body(i32 %signo, i64 %addr, i64 %pc, i64 %fp, i64 %sp, i64 %leaf) cold noinline #0 {",
@@ -847,6 +921,9 @@ priv fn push_windows_crash_runtime(mut out: str, link: str, target: LlvmTarget, 
         "  %num_tmp = alloca [24 x i8], align 1\n  %frames = alloca [$WIN_CRASH_MAX_FRAMES x ptr], align 8",
         "  %pcs = alloca [$max_pcs x i64], align 8\n  %is_ret = alloca [$max_pcs x i8], align 1",
         "  %ibase_slot = alloca i64, align 8\n  %hmod_slot = alloca ptr, align 8\n  %mpath = alloca [264 x i8], align 1",
+        "  %low_slot = alloca i64, align 8",
+        "  %high_slot = alloca i64, align 8",
+        "  %sg_slot = alloca i32, align 4",
     ])
     if use_dbghelp {
         push_ir_lines(mut out, [
@@ -855,13 +932,17 @@ priv fn push_windows_crash_runtime(mut out: str, link: str, target: LlvmTarget, 
         ])
     }
     push_ir_lines(mut out, [
-        "  %entry_gle = call i32 @GetLastError()\n  store i64 0, ptr %pos, align 8",
+        "  %entry_gle = call i32 @GetLastError()",
+        "  store i64 0, ptr %pos, align 8",
+    ])
+    push_win_stack_probe_ir(mut out)
+    push_ir_lines(mut out, [
         "  %n16 = call i16 @RtlCaptureStackBackTrace(i32 0, i32 $WIN_CRASH_MAX_FRAMES, ptr nonnull %frames, ptr null)",
         "  %n_raw = zext i16 %n16 to i64\n  %n_hi = icmp ugt i64 %n_raw, $WIN_CRASH_MAX_FRAMES",
         "  %ncap_bt = select i1 %n_hi, i64 $WIN_CRASH_MAX_FRAMES, i64 %n_raw",
         "  %has_epc = icmp uge i64 %pc, 4096\n  br i1 %has_epc, label %seed_epc, label %copy_init",
         "seed_epc:\n  store i64 %pc, ptr %pcs, align 8\n  store i8 0, ptr %is_ret, align 1\n  br label %copy_init",
-        "copy_init:\n  %base_idx = phi i64 [ 1, %seed_epc ], [ 0, %entry ]\n  br label %copy_loop",
+        "copy_init:\n  %base_idx = phi i64 [ 1, %seed_epc ], [ 0, %bt_cap ]\n  br label %copy_loop",
         "copy_loop:\n  %ci = phi i64 [ 0, %copy_init ], [ %ci1, %copy_next ]",
         "  %out_ix = phi i64 [ %base_idx, %copy_init ], [ %out_ix1, %copy_next ]",
         "  %dup_seen = phi i1 [ false, %copy_init ], [ %dup_next, %copy_next ]",
@@ -886,7 +967,7 @@ priv fn push_windows_crash_runtime(mut out: str, link: str, target: LlvmTarget, 
     } else {
         push_ir_lines(mut out, [
             "copy_end:\n  %has = icmp ne i64 %out_ix, 0\n  br i1 %has, label %dbg_ovf_chk, label %done",
-            "dbg_ovf_chk:\n  %is_ovf = icmp eq i32 %signo, $WIN_EXCEPTION_STACK_OVERFLOW",
+            "dbg_ovf_chk:",
             "  br i1 %is_ovf, label %bt_hdr, label %dbg_try_lock",
             "dbg_try_lock:\n  %was_busy = atomicrmw xchg ptr @__blood_win_dbghelp_busy, i32 1 acquire",
             "  %got_lock = icmp eq i32 %was_busy, 0\n  br i1 %got_lock, label %dbg_load, label %bt_hdr",
