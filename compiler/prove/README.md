@@ -12,7 +12,7 @@ a `VerifiedUnit` token minted solely by `verify_direct_unit` after checking the 
 leaves in `Mode.Check`; non-emitting callers (`compiler/link/link.blood`) scan `types`, `structs`, and
 `enums` (checking `def`/enum-group indices against `refs.len()`, without inspecting `refs` rows) once
 via `VerifiedModule.new` (immutably borrowing `BirModule` beside its private `OwnMemo`).
-`compiler/prove/witness.blood` adds an opt-in, pure-Blood, zero-search replay checker.
+`compiler/prove/witness_tests.blood` holds a test-only, pure-Blood, zero-search replay oracle.
 
 ## Invariants and trust boundaries
 
@@ -23,7 +23,7 @@ via `VerifiedModule.new` (immutably borrowing `BirModule` beside its private `Ow
   (`Mode.Infer` skips infeasible subtrees that `Mode.Check` still walks to reject forged claims).
   `compiler/emit/dev/projection.blood` skips `verify_direct_unit` only for `.ClosureChecked` units with
   no leaves or services, still calling `verify_module_types`.
-- **Zero-search witness replay.** The trusted core in `compiler/prove/witness.blood`
+- **Zero-search witness replay.** The test-only oracle in `compiler/prove/witness_tests.blood`
   (`replay_diff_witness_scoped`, `replay_neg_cycle_i64`) performs no search,
   recursion, allocation, or calls into `compiler/prove/kernel.blood` or
   `compiler/prove/kernel/sssp.blood`. It serves as a standalone test and property oracle and is
