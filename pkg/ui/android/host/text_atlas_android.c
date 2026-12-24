@@ -619,25 +619,27 @@ restart:
 
         // Keep the atlas key and font metrics at the declared point size.
         float zoom = ui_run_scale(tr);
-        float density = plane->scale / zoom;
+        float zoom_y = ui_run_scale_y(tr, zoom);
+        float density_x = plane->scale / zoom;
+        float density_y = plane->scale / zoom_y;
         float fm[4];
         float asc_dp;
         float desc_dp;
         float cap_dp;
         if (atlas_font_metrics(a, tr->face, size_milli, fm)) {
-            asc_dp = fm[0] * zoom;
-            desc_dp = fm[1] * zoom;
-            cap_dp = fm[3] * zoom;
+            asc_dp = fm[0] * zoom_y;
+            desc_dp = fm[1] * zoom_y;
+            cap_dp = fm[3] * zoom_y;
         } else {
-            asc_dp = (float)entry->baseline_y / density;
-            desc_dp = (float)((int64_t)entry->h - (int64_t)entry->baseline_y) / density;
+            asc_dp = (float)entry->baseline_y / density_y;
+            desc_dp = (float)((int64_t)entry->h - (int64_t)entry->baseline_y) / density_y;
             cap_dp = 0.0f;
         }
 
         // Snap resting baseline/origin in device pixels before applying shift, blending the
         // rounding residual by TextRun.loose (matching pkg/ui/linux/text_linux.c:416-423).
         float loose = isfinite(tr->loose) ? fminf(fmaxf(tr->loose, 0.0f), 1.0f) : 0.0f;
-        if (zoom != 1.0f) loose = 1.0f;
+        if (zoom != 1.0f || zoom_y != 1.0f) loose = 1.0f;
         float rest_base_px = ((tr->align & UI_RUN_TRIM_CAP) != 0u && cap_dp > 0.0f)
             ? (rect[1] * sc + (rh * sc + cap_dp * sc) * 0.5f)
             : (rect[1] * sc + (rh * sc + (asc_dp - desc_dp) * sc) * 0.5f);
@@ -656,11 +658,12 @@ restart:
         float snap_ox_px = floorf(rest_ox_px);
         float ox_px = snap_ox_px + shift_x * sc + loose * (rest_ox_px - snap_ox_px);
 
-        float ratio = sc / density;
-        float qx = (ox_px + (float)entry->offset_x * ratio) / sc;
-        float qy = (base_px - (float)entry->baseline_y * ratio) / sc;
-        float qw = (float)entry->w / density;
-        float qh = (float)entry->h / density;
+        float ratio_x = sc / density_x;
+        float ratio_y = sc / density_y;
+        float qx = (ox_px + (float)entry->offset_x * ratio_x) / sc;
+        float qy = (base_px - (float)entry->baseline_y * ratio_y) / sc;
+        float qw = (float)entry->w / density_x;
+        float qh = (float)entry->h / density_y;
         if (!rect4_finite(qx, qy, qw, qh)) continue;
 
         float alpha_f = (float)tr->rgba[3] / 255.0f;
