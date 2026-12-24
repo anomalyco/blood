@@ -229,11 +229,12 @@ line height from sp to dp using `ui.android.scaled_size(data, base_sp)`.
 Use the result for both painted text and the editor. The View sends this
 curve on attachment and when text scale changes. On Android 14 and newer,
 larger text can scale less than smaller text. For a
-Message, set `max_height`; the editor scrolls past that height.
+Message, set `max_height`; the editor scrolls past that height. Use
+`Editor.declare` to keep line breaks when the native editor loses focus.
+`View.field` converts them to spaces.
 
 ```blood
-let spec = s.entry.spec(mut v, ui.Style {})
-v.field("entry", "Message", s.entry.display(), spec) { move value => .Changed { value: move value } }
+s.entry.declare(mut v, "entry", "Message", ui.Style {})
 ```
 
 In the event callback, pass the field id, event and payload to

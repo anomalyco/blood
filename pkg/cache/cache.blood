@@ -1067,9 +1067,79 @@ priv fn cache_touch_hit<K, V>(mut c: Cache<K, V>, slot: u32, mixed32: u32, now_n
     }
 }
 
+/// Controls whether a `Policy.TinyLfu` victim selection pits `SEG_WINDOW`'s tail against Main
+/// (`.Window`) or scans Main before falling back to Window without admission (`.MainFirst`).
+@derive(Copy)
+priv enum Cache.Admit {
+    Window,
+    MainFirst,
+}
+
+/// Picks the next capacity-eviction victim slot index, or `NO_SLOT` when `c` is empty.
+///
+/// Under `Policy.Lru`, always returns `seg_tail[0]`. Under `Policy.TinyLfu`:
+/// - `.Window`: when both Window and Main are non-empty, compares `SEG_WINDOW`'s tail against the
+///   coldest Main tail (`SEG_PROBATION`, else `SEG_PROTECTED`); if the window candidate has
+///   strictly higher sketch frequency it is promoted to `SEG_PROBATION` and the Main tail is
+///   returned, otherwise `rejected_admission` is incremented and the window candidate is returned.
+///   When Window is non-empty and Main is empty, returns the Window tail without incrementing
+///   `rejected_admission`; when Window is empty, falls through to `SEG_PROBATION`, then
+///   `SEG_PROTECTED`.
+/// - `.MainFirst`: returns the `SEG_PROBATION` tail, else `SEG_PROTECTED`, else `SEG_WINDOW`, with
+///   no promotion and no `rejected_admission` increment.
+@inline
+priv fn cache_pick_eviction_victim<K, V>(mut c: Cache<K, V>, admit: Cache.Admit) -> u32 {
+    if c.config.policy is .Lru {
+        return c.seg_tail[0]
+    }
+    if admit is .Window && c.seg_tail[0] != NO_SLOT {
+        let cand = c.seg_tail[0]
+        let victim = if c.seg_tail[1] != NO_SLOT {
+            c.seg_tail[1]
+        } else {
+            c.seg_tail[2]
+        }
+        if victim == NO_SLOT {
+            return cand
+        }
+        let cand_freq = sketch_estimate(c.sketch, c.slots.get(cand.to_u64()).hash_lo.to_u64())
+        let vic_freq = sketch_estimate(c.sketch, c.slots.get(victim.to_u64()).hash_lo.to_u64())
+        if cand_freq > vic_freq {
+            let cw = entry_weight<K, V>(c, cand.to_u64())
+            seg_unlink<K, V>(mut c, SEG_WINDOW, cand, cw)
+            seg_push_head<K, V>(mut c, SEG_PROBATION, cand, cw)
+            return victim
+        }
+        c.rejected_admission += 1
+        return cand
+    }
+    if c.seg_tail[1] != NO_SLOT {
+        c.seg_tail[1]
+    } else if c.seg_tail[2] != NO_SLOT {
+        c.seg_tail[2]
+    } else {
+        c.seg_tail[0]
+    }
+}
+
+/// Sets the stored weight of live slot `ei` to `new_w` and updates `total_weight` and
+/// `seg_weight` in place without overflow. Caller must ensure `c.config.max_weight > 0`
+/// and `c.total_weight - c.weights.get(ei) <= std.u64.MAX - new_w`.
+@inline
+priv fn cache_set_slot_weight<K, V>(mut c: Cache<K, V>, ei: u64, new_w: u64) {
+    let old_w = c.weights.get(ei)
+    if old_w == new_w {
+        return
+    }
+    let seg_idx = c.slots.get(ei).seg.to_u64()
+    c.weights.set(ei, new_w)
+    c.total_weight = (c.total_weight - old_w) + new_w
+    c.seg_weight[seg_idx] = (c.seg_weight[seg_idx] - old_w) + new_w
+}
+
 priv fn cache_evict_to_fit_into<K, V>(mut c: Cache<K, V>, now_ns: u64, collect: bool, mut evicted: Vec<V>) {
     if !cache_over_capacity<K, V>(c) {
-        if c.config.policy is Policy.TinyLfu {
+        if c.config.policy is .TinyLfu {
             cache_drain_window<K, V>(mut c)
         }
         return
@@ -1077,62 +1147,30 @@ priv fn cache_evict_to_fit_into<K, V>(mut c: Cache<K, V>, now_ns: u64, collect: 
     if cache_has_any_expiry<K, V>(c) {
         let _ = cache_purge_expired_into<K, V>(mut c, now_ns, collect, mut evicted)
     }
-    if c.config.policy is Policy.Lru {
-        while cache_over_capacity<K, V>(c) && c.seg_tail[0] != NO_SLOT {
-            cache_remove_slot_collect<K, V>(mut c, c.seg_tail[0], collect, mut evicted)
-            c.evicted_capacity = c.evicted_capacity + 1u64
-        }
-        return
-    }
-    // Policy.TinyLfu eviction loop.
     // Keep the TinyLFU admission filter active while Window is non-empty on weight overflow or
     // the weight-only MAX_ENTRIES hard limit -- otherwise heavy or zero-weight cold entries in a
     // below-budget Window would evict Main entries unconditionally.
     while cache_over_capacity<K, V>(c) {
-        let try_admit: bool = c.seg_tail[0] != NO_SLOT
+        let admit: Cache.Admit = if c.config.policy is .TinyLfu
             && (cache_window_over_budget<K, V>(c)
-                || (c.config.max_weight > 0u64 && c.total_weight > c.config.max_weight)
-                || (c.config.max_entries == 0u64 && c.slots.len() > MAX_ENTRIES))
-        if try_admit {
-            let cand: u32 = c.seg_tail[0]
-            let victim: u32 = if c.seg_tail[1] != NO_SLOT {
-                c.seg_tail[1]
-            } else {
-                c.seg_tail[2]
-            }
-            if victim == NO_SLOT {
-                cache_remove_slot_collect<K, V>(mut c, cand, collect, mut evicted)
-                c.evicted_capacity = c.evicted_capacity + 1u64
-            } else {
-                let cand_freq: u8 = sketch_estimate(c.sketch, c.slots.get(cand.to_u64()).hash_lo.to_u64())
-                let vic_freq: u8 = sketch_estimate(c.sketch, c.slots.get(victim.to_u64()).hash_lo.to_u64())
-                if cand_freq > vic_freq {
-                    let cw: u64 = entry_weight<K, V>(c, cand.to_u64())
-                    seg_unlink<K, V>(mut c, SEG_WINDOW, cand, cw)
-                    seg_push_head<K, V>(mut c, SEG_PROBATION, cand, cw)
-                    cache_remove_slot_collect<K, V>(mut c, victim, collect, mut evicted)
-                    c.evicted_capacity = c.evicted_capacity + 1u64
-                } else {
-                    cache_remove_slot_collect<K, V>(mut c, cand, collect, mut evicted)
-                    c.evicted_capacity = c.evicted_capacity + 1u64
-                    c.rejected_admission = c.rejected_admission + 1u64
-                }
-            }
-        } else if c.seg_tail[1] != NO_SLOT {
-            cache_remove_slot_collect<K, V>(mut c, c.seg_tail[1], collect, mut evicted)
-            c.evicted_capacity = c.evicted_capacity + 1u64
-        } else if c.seg_tail[2] != NO_SLOT {
-            cache_remove_slot_collect<K, V>(mut c, c.seg_tail[2], collect, mut evicted)
-            c.evicted_capacity = c.evicted_capacity + 1u64
-        } else if c.seg_tail[0] != NO_SLOT {
-            cache_remove_slot_collect<K, V>(mut c, c.seg_tail[0], collect, mut evicted)
-            c.evicted_capacity = c.evicted_capacity + 1u64
+                || (c.config.max_weight > 0 && c.total_weight > c.config.max_weight)
+                || (c.config.max_entries == 0 && c.slots.len() > MAX_ENTRIES))
+        {
+            .Window
         } else {
+            .MainFirst
+        }
+        let victim = cache_pick_eviction_victim<K, V>(mut c, admit)
+        if victim == NO_SLOT {
             break
         }
+        cache_remove_slot_collect<K, V>(mut c, victim, collect, mut evicted)
+        c.evicted_capacity += 1
     }
-    cache_drain_window<K, V>(mut c)
-    cache_demote_protected<K, V>(mut c)
+    if c.config.policy is .TinyLfu {
+        cache_drain_window<K, V>(mut c)
+        cache_demote_protected<K, V>(mut c)
+    }
 }
 
 @inline
@@ -1335,13 +1373,8 @@ priv fn cache_put_hashed_into<K: Eq + Hash, V>(
             existing
         }
         let ei: u64 = target.to_u64()
-        if c.config.max_weight > 0u64 {
-            let old_w: u64 = c.weights.get(ei)
-            let base_w: u64 = c.total_weight - old_w
-            let seg_idx: u64 = c.slots.get(ei).seg.to_u64()
-            c.weights.set(ei, w)
-            c.total_weight = base_w + w
-            c.seg_weight[seg_idx] = c.seg_weight[seg_idx] - old_w + w
+        if c.config.max_weight > 0 {
+            cache_set_slot_weight<K, V>(mut c, ei, w)
         }
         let prev_v: V = cache_replace_val<K, V>(mut c.slots, ei, move v)
         let next_ttl: Option<u64> = if use_custom_ttl { .Some(custom_ttl_ns) } else { .None }
@@ -1829,15 +1862,7 @@ pub fn Cache.with_capacity<K: Eq + Hash, V>(
 /// Removes and returns the next capacity-eviction victim `(K, V)` (LRU tail for `Policy.Lru`,
 /// or coldest Probation/Protected/Window tail for `Policy.TinyLfu`), or `None` if empty.
 pub fn Cache.pop_victim<K, V>(mut c: Cache<K, V>) -> Option<(K, V)> {
-    let victim: u32 = if c.config.policy is Policy.Lru {
-        c.seg_tail[0]
-    } else if c.seg_tail[1] != NO_SLOT {
-        c.seg_tail[1]
-    } else if c.seg_tail[2] != NO_SLOT {
-        c.seg_tail[2]
-    } else {
-        c.seg_tail[0]
-    }
+    let victim = cache_pick_eviction_victim<K, V>(mut c, .MainFirst)
     if victim == NO_SLOT {
         return .None
     }
