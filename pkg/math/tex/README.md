@@ -32,21 +32,35 @@ let box = math.tex.typeset("x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}", math.tex
   `FallbackMetrics` provides deterministic normalized proportions matching STIX Two Math when no
   font file is loaded.
 - **Unicode mapping.** ASCII math identifiers map to Unicode Mathematical Alphanumeric Symbols
-  (for example `x` -> `U+1D465`, `h` -> `U+210E` Planck constant); `\mathbb` honors the seven BMP
-  holes (`C`, `H`, `N`, `P`, `Q`, `R`, `Z`). ASCII `-` maps to `U+2212` (minus sign) and `'` maps
-  to `U+2032` (prime, parsed as a standalone `Ord` atom rather than `^{\prime}`). Greek commands emit standard Unicode Greek code points (`\alpha` -> `U+03B1`,
-  `\pi` -> `U+03C0`).
-- **Supported MVP scope.** Grouping `{...}`, inline and display styles (`\displaystyle`,
+  (for example `x` -> `U+1D465`, `h` -> `U+210E` Planck constant). `\mathbb` honors its seven BMP
+  holes (`C`, `H`, `N`, `P`, `Q`, `R`, `Z`), `\mathcal` honors its uppercase and lowercase BMP
+  holes (`B`, `E`, `F`, `H`, `I`, `L`, `M`, `R`, `e`, `g`, `o`), and `\mathfrak` honors its five
+  BMP holes (`C`, `H`, `I`, `R`, `Z`). `\boldsymbol` maps Latin letters, digits, and Greek letters
+  (including variants, `\nabla`, and `\partial`) to Mathematical Bold Italic (bold for digits).
+  ASCII `-` maps to `U+2212` (minus sign) and `'` maps to `U+2032` (prime, parsed as a standalone
+  `Ord` atom rather than `^{\prime}`). Greek commands emit standard Unicode Greek code points
+  (`\alpha` -> `U+03B1`, `\pi` -> `U+03C0`).
+- **Supported scope.** Grouping `{...}`, inline and display styles (`\displaystyle`,
   `\textstyle`, `\scriptstyle`, `\scriptscriptstyle`), superscripts and subscripts (`x_i^2`,
-  `x^2_i`), `\frac`, `\dfrac`, `\tfrac`, `\sqrt`, `\sqrt[n]`, big operators (`\sum`, `\prod`,
-  `\int`, `\oint`, `\bigcup`, `\bigcap`, ...) with `\limits`/`\nolimits`, stretchy delimiters
-  (`\left...\right` with `()`, `[]`, `\{`, `\}`, `|`, `\|`, `\langle`, `\rangle`, `\lfloor`,
-  `\rfloor`, `\lceil`, `\rceil`, `/`, `\backslash`, `.`), spacing (`\,`, `\:`, `\;`, `\!`, `\ `,
-  `\quad`, `\qquad`), `\text{...}`, `\mathrm`, `\mathbf`, `\mathit`, `\mathbb`, accents (`\hat`,
-  `\bar`, `\vec`, `\tilde`, `\overline`; wide `\widehat`/`\widetilde` are deferred pending horizontal
-  `MathVariants`), and environments (`matrix`,
-  `pmatrix`, `bmatrix`, `cases`, `aligned`; optional `\\[dim]` row-spacing brackets are not
-  parsed).
+  `x^2_i`), fractions and binomials (`\frac`, `\dfrac`, `\tfrac`, `\cfrac` with optional
+  `[l]`/`[c]`/`[r]`, `\binom`, `\dbinom`, `\tbinom`), `\sqrt`, `\sqrt[n]`, big operators (`\sum`,
+  `\prod`, `\int`, `\oint`, `\bigcup`, `\bigcap`, ...) and named operators (including
+  `\operatorname{...}` and `\operatorname*{...}`) with `\limits`/`\nolimits`, stacking (`\overset`,
+  `\underset`, `\stackrel`), modulo (`\bmod`, `\mod{...}`, `\pmod{...}`), negation (`\not` mapping
+  standard relations to precomposed Unicode code points and overlaying `U+0338` as a `Rel` atom
+  otherwise), stretchy delimiters (`\left...\right` with `()`, `[]`, `\{`, `\}`, `\lbrace`,
+  `\rbrace`, `|`, `\|`, `\langle`, `\rangle`, `\lfloor`, `\rfloor`, `\lceil`, `\rceil`, `/`,
+  `\backslash`, `.`), spacing (`~`, `\,`, `\:`, `\>`, `\;`, `\!`, `\ `, `\thinspace`, `\medspace`,
+  `\thickspace`, `\negthinspace`, `\negmedspace`, `\negthickspace`, `\enspace`, `\quad`, `\qquad`),
+  `\text{...}` and `\textrm{...}` (with `~` preserved as a space), alphabets (`\mathrm`, `\mathbf`,
+  `\mathit`, `\mathbb`, `\mathcal`, `\mathfrak`, `\mathsf`, `\mathtt`, `\boldsymbol`,
+  `\mathnormal`), accents and bars (`\hat`, `\bar`, `\vec`, `\tilde`, `\dot`, `\ddot`, `\acute`,
+  `\grave`, `\breve`, `\check`, `\mathring`, `\overline`, `\underline`; glyph accents emit spacing
+  modifier code points matching `\hat`/`\tilde`, `\underline` reuses `overbar_*` constants, and wide
+  `\widehat`/`\widetilde`/`\overbrace`/`\underbrace` are deferred pending horizontal
+  `MathVariants`), common Greek/relation/arrow/harpoon/binary/miscellaneous symbols, and
+  environments (`matrix`, `pmatrix`, `bmatrix`, `cases`, `aligned`; optional `\\[dim]` row-spacing
+  brackets are not parsed).
 - **Hard bounds and zero traps.** All inputs are rejected with typed `ParseError`, `FontError`,
   `LayoutError`, or `Error` values carrying byte offsets where applicable:
   `MAX_INPUT_BYTES = 16_384`, `MAX_TOKENS = 8_192`, `MAX_NODES = 8_192`, `MAX_DEPTH = 64`, `LAYOUT_MAX_DEPTH = 264`,
@@ -56,7 +70,7 @@ let box = math.tex.typeset("x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}", math.tex
 
 ## Rendering in `pkg/ui`
 
-`pkg/ui` currently declares native `ffi` bindings (alongside `caps: []`, plus `allow_ffi: true` on `abi`) and `ui.engine.TextRun` accepts
+`pkg/ui` currently declares native `ffi` bindings (alongside `caps: []`) and `ui.engine.TextRun` accepts
 UTF-8 byte runs without a raw `u16` glyph-ID mode yet, while `ui.engine.GlyphInst` is indexed in
 physical atlas pixels. To preserve `pkg/math/tex`'s strict `caps: []` and zero-dependency boundary,
 this package does not depend on `pkg/ui`.
