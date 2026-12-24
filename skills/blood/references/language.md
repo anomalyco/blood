@@ -301,8 +301,9 @@ poisoned or locked, freeing a poisoned box first).
 
 ## Closures
 
-A closure is second-class: pass the literal directly as a call argument. It cannot be stored in a
-local or a field, and a closure literal cannot name a failure set (a closure *type* can only forward `fails E`).
+Pass a capturing closure straight to a call. Only a function or closure with no captures, `needs` or
+`fails` can be stored, as `fn(T) -> R` (call a field: `let run = job.run; run(2)`); wrap a generic one or
+one with `requires`: `{ x => f(x) }`. No literal can name a failure set (a type can only forward `fails E`).
 
 Canonical syntax (`v0.0.17`+) uses brace closures and arrow types; unambiguous legacy pipe literals
 (`|x| ...`), pipe/fat-arrow types (`|T| -> R`, `(T) => R`), and `ensures |r| cond` remain accepted.
@@ -348,8 +349,7 @@ failing; `try_with_mutex` returns `.None` on contention and traps if poisoned. A
 callback parameter can also be passed directly to another compatible callback slot by view (for
 example,
 `fn ordered(mut xs: [u64], cmp: (u64, u64) -> std.Ordering fails E) fails E { xs.sort_by(cmp)? }`):
-pass `cmp` by view and forward `fails E` (propagating with `?`) through the wrapper. The
-restriction on storing a closure in a local or field still applies.
+pass `cmp` by view and forward `fails E` with `?`.
 
 ```blood
 fn twice<T>(x: T, f: T -> T from { f }) -> T { f(f(x)) }
