@@ -309,6 +309,24 @@ function hasRunBox(r) {
     Number.isFinite(r.w) && Number.isFinite(r.h) && r.w > 0 && r.h > 0
 }
 
+// Knuth TwoSum rounding residual for s = fl(a + b).
+function sumError(a, b, s) {
+  const v = s - a
+  return (a - (s - v)) + (b - v)
+}
+
+// Returns true when a + aw > b + bw in exact arithmetic, or conservatively on f64 overflow,
+// so cancellation or rounding never hides a parent clip that extends past the run box.
+function endExceeds(a, aw, b, bw) {
+  const ae = a + aw
+  const be = b + bw
+  if (!Number.isFinite(ae) || !Number.isFinite(be)) return true
+  if (ae !== be) return ae > be
+  const aErr = sumError(a, aw, ae)
+  const bErr = sumError(b, bw, be)
+  return !Number.isFinite(aErr) || !Number.isFinite(bErr) || aErr > bErr
+}
+
 function scanRuns(runs, wantOverlay) {
   const info = { count: 0, minBand: 256, maxBand: 0, ordered: true, present: null }
   if (!runs || !runs.length) return info
@@ -1209,7 +1227,7 @@ function paintRun(ink, r, scale) {
     if (
       clipState === 'none' ||
       bounds[0] < x || bounds[1] < y ||
-      bounds[2] > w - (bounds[0] - x) || bounds[3] > h - (bounds[1] - y)
+      endExceeds(bounds[0], bounds[2], x, w) || endExceeds(bounds[1], bounds[3], y, h)
     ) {
       ink.beginPath()
       ink.rect(x, y, w, h)
@@ -1255,7 +1273,7 @@ export function labels(ink, runs, width, height, scale, layer = 'all', clear = t
   for (const wantOverlay of passes) {
     if (wantBand >= 0) {
       for (const r of runs) {
-        if (!!r.overlay !== wantOverlay || !hasRunBox(r) || runBand(r) !== wantBand) continue
+        if (!!r.overlay !== wantOverlay || runBand(r) !== wantBand) continue
         paint(r)
       }
       continue
@@ -1264,7 +1282,7 @@ export function labels(ink, runs, width, height, scale, layer = 'all', clear = t
     if (!info.count) continue
     if (info.ordered) {
       for (const r of runs) {
-        if (!!r.overlay !== wantOverlay || !hasRunBox(r)) continue
+        if (!!r.overlay !== wantOverlay) continue
         paint(r)
       }
     } else {

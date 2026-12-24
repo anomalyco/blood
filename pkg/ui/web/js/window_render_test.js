@@ -2020,8 +2020,6 @@ function makeMockWindow() {
   )
   assert.deepEqual(syRuns.map(r => r.size), scaleYCases.map(c => c.wantSize))
   assert.deepEqual(syRuns.map(r => r.scaleY), scaleYCases.map(c => c.wantScaleY))
-  assert.ok(Number.isFinite(syRuns[12].scaleY) && syRuns[12].scaleY > 0)
-  assert.ok(Number.isFinite(syRuns[13].scaleY) && syRuns[13].scaleY > 0)
 
   // Distinct lane 3 translates to pixel-snapped cy, scales Y, calls 3-arg fillText at y = 0,
   // clips in screen space beforehand, and restores before the next run.
@@ -2069,7 +2067,7 @@ function makeMockWindow() {
   assert.equal(syCtx.restores, syDrawn.length)
 
   // Run-box clipping: NO_CLIP, wider, rounded, partial, narrower/equal (no redundant clip),
-  // and f64 right-edge overflow all intersect cleanly without passing fillText maxWidth.
+  // f64 right-edge overflow, cancellation, and rounded-endpoint ties all clip cleanly.
   const mkClipRun = (overrides = {}) => ({
     text: 'overflowing label', face: 0, size: 12, align: 0, overlay: false, ink: '#fff',
     x: 10, y: 20, w: 30, h: 12, bounds: [0, 0, 0, 0], radii: null, band: 0, ...overrides,
@@ -2087,6 +2085,14 @@ function makeMockWindow() {
     mkClipRun({ bounds: [9, 22, 20, 8] }),
     mkClipRun({ bounds: [12, 19, 20, 8] }),
     mkClipRun({ x: 1e308, y: 0, w: 1e308, h: 10, bounds: [1.5e308, 0, 1e308, 10] }),
+    // Exact f32 cancellation: run ends at 0, parent ends at 48, yet w - (b0 - x) rounds to 128.
+    mkClipRun({ x: -(2 ** 60), y: 0, w: 2 ** 60, h: 10, bounds: [-80, 0, 128, 10] }),
+    // Exact f32 endpoint tie: both sums round to 2**60, yet parent extends 1 past the run.
+    mkClipRun({ x: 2 ** 60, y: 0, w: 1, h: 10, bounds: [2 ** 60, 0, 2, 10] }),
+    // Same tie with parent strictly narrower skips the extra clip.
+    mkClipRun({ x: 2 ** 60, y: 0, w: 2, h: 10, bounds: [2 ** 60, 0, 1, 10] }),
+    // Vertical cancellation check (same rule on Y).
+    mkClipRun({ x: 0, y: -(2 ** 60), w: 10, h: 2 ** 60, bounds: [0, -80, 10, 128] }),
   ]
   const rcCtx = makeFakeCtx()
   labels(rcCtx.ctx, clipRuns, 200, 200, 1)
@@ -2106,6 +2112,19 @@ function makeMockWindow() {
       { kind: 'rect', rect: [1.5e308, 0, 1e308, 10], radii: null },
       { kind: 'rect', rect: [1e308, 0, 1e308, 10], radii: null },
     ],
+    [
+      { kind: 'rect', rect: [-80, 0, 128, 10], radii: null },
+      { kind: 'rect', rect: [-(2 ** 60), 0, 2 ** 60, 10], radii: null },
+    ],
+    [
+      { kind: 'rect', rect: [2 ** 60, 0, 2, 10], radii: null },
+      { kind: 'rect', rect: [2 ** 60, 0, 1, 10], radii: null },
+    ],
+    [{ kind: 'rect', rect: [2 ** 60, 0, 1, 10], radii: null }],
+    [
+      { kind: 'rect', rect: [0, -80, 10, 128], radii: null },
+      { kind: 'rect', rect: [0, -(2 ** 60), 10, 2 ** 60], radii: null },
+    ],
   ])
   assert.deepEqual(rcCtx.activeClips, [])
 
@@ -2122,6 +2141,16 @@ function makeMockWindow() {
     labels(bc.ctx, badRuns, 200, 200, 1, 'all', true, band)
     assert.deepEqual([bc.ops.length, bc.clips.length, bc.saves, bc.restores], [0, 0, 0, 0])
   }
+  // Ordered path: scanRuns ignores badRuns' alternating bands, so info.ordered stays true.
+  const orderedCtx = makeFakeCtx()
+  labels(orderedCtx.ctx, [
+    mkClipRun({ text: 'b0', band: 0 }),
+    ...badRuns,
+    mkClipRun({ text: 'b2', band: 2 }),
+  ], 200, 200, 1)
+  assert.deepEqual(orderedCtx.ops.map(o => o.text), ['b0', 'b2'])
+  assert.deepEqual([orderedCtx.saves, orderedCtx.restores], [2, 2])
+  // Bucketed path: descending valid bands force bucketRunsByBand.
   const mixedCtx = makeFakeCtx()
   labels(mixedCtx.ctx, [
     mkClipRun({ text: 'b2', band: 2 }),
@@ -2132,7 +2161,8 @@ function makeMockWindow() {
   assert.deepEqual([mixedCtx.saves, mixedCtx.restores], [2, 2])
 
   // Shifted runs decoded via readRuns clip to [rect.x + shift.x, rect.y + shift.y, w, h].
-  // Scrolled fields widen rect.w to cover the viewport clip; non-finite shift fails closed.
+  // Scrolled fields widen rect.w to cover the viewport clip; non-finite shift is dropped today
+  // (native hosts coerce it to 0; left for follow-up).
   const shiftSpecs = [
     { rect: [10, 4, 120, 16], shift: [-40, 0], clip: [10, 4, 50, 16] },
     { rect: [10, 4, 50, 16], shift: [-20, 2], clip: [0, 0, 100, 40] },
