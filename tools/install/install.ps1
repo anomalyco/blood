@@ -662,6 +662,35 @@ function Test-BloodOwnedStdStoreDirName {
     return ($Name -match '^std-store-[A-Za-z0-9._-]+-[0-9a-fA-F]{12}$')
 }
 
+function Test-BloodStdStoreOwnedDirRelPath {
+    <#
+    .SYNOPSIS
+        Returns $true when an install-root-relative path refers to an installer-owned
+        share\blood std-store directory (legacy 'std-store', versioned
+        'std-store-<ver>-<sha12>', or a recorded prior/active slot name) or a
+        descendant directory inside it.
+    #>
+    param(
+        [AllowNull()][AllowEmptyString()][string]$RelativePath,
+        [string[]]$SlotNames = @()
+    )
+
+    if ([string]::IsNullOrWhiteSpace($RelativePath)) { return $false }
+    $rel = $RelativePath.Replace('/', '\').TrimEnd('\')
+    if (-not $rel.StartsWith("share\blood\", [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+    $rest = $rel.Substring(12)
+    $slashIdx = $rest.IndexOf('\')
+    $leaf = if ($slashIdx -ge 0) { $rest.Substring(0, $slashIdx) } else { $rest }
+    if ([string]::IsNullOrWhiteSpace($leaf)) { return $false }
+    if (Test-BloodOwnedStdStoreDirName -Name $leaf) { return $true }
+    foreach ($sn in $SlotNames) {
+        if (-not [string]::IsNullOrWhiteSpace($sn) -and $leaf.Equals($sn.Trim(), [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Test-BloodOwnedTombstoneItem {
     <#
     .SYNOPSIS
@@ -2232,6 +2261,135 @@ function Invoke-BloodInstall {
             }
         }
 
+        # 6g. Retire orphaned non-std-store owned_dirs from the prior manifest absent from the
+        #     new archive (for example share\blood\skill or share\blood\migrations). Inactive
+        #     std-store slots are left to step 9 so running processes stay undisturbed.
+        if (@($priorOwnedDirs).Count -gt 0) {
+            $newOwnedFileSet = New-Object 'System.Collections.Generic.HashSet[string]'([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($nf in $ownedFiles) {
+                $nfRel = ([string]$nf).Replace('/', '\').TrimEnd('\')
+                if (-not [string]::IsNullOrWhiteSpace($nfRel)) { [void]$newOwnedFileSet.Add($nfRel) }
+            }
+            $newOwnedDirSet = New-Object 'System.Collections.Generic.HashSet[string]'([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($nd in $ownedDirs) {
+                $ndRel = ([string]$nd).Replace('/', '\').TrimEnd('\')
+                if (-not [string]::IsNullOrWhiteSpace($ndRel)) { [void]$newOwnedDirSet.Add($ndRel) }
+            }
+            $slotNames = New-Object 'System.Collections.Generic.List[string]'
+            $slotNames.Add($slot)
+            if ($null -ne $priorManifest -and $null -ne $priorManifest.PSObject.Properties['std_store_slot']) {
+                $priorSlotVal = [string]$priorManifest.std_store_slot
+                if (-not [string]::IsNullOrWhiteSpace($priorSlotVal)) { $slotNames.Add($priorSlotVal.Trim()) }
+            }
+            $rootPrefixTrim = $resolvedRoot.TrimEnd('\')
+            $rootPrefixWithSep = $rootPrefixTrim + '\'
+            $seenOrphanDirs = New-Object 'System.Collections.Generic.HashSet[string]'([System.StringComparer]::OrdinalIgnoreCase)
+            $orphanCandidates = New-Object 'System.Collections.Generic.List[object]'
+            foreach ($oldDir in $priorOwnedDirs) {
+                if ($null -eq $oldDir -or $oldDir -isnot [string]) { continue }
+                $oldDirRel = $oldDir.Replace('/', '\').TrimEnd('\')
+                if ([string]::IsNullOrWhiteSpace($oldDirRel)) { continue }
+                $hasBadSeg = $false
+                foreach ($seg in $oldDirRel.Split('\')) {
+                    if ($seg.Length -gt 0 -and (
+                        $seg.EndsWith('.', [System.StringComparison]::Ordinal) -or
+                        $seg.EndsWith(' ', [System.StringComparison]::Ordinal))) {
+                        $hasBadSeg = $true
+                        break
+                    }
+                }
+                if ($hasBadSeg -or -not (Test-BloodPathInsideRoot -RootFull $resolvedRoot -RelativePath $oldDirRel)) {
+                    Write-Warning "Skipping unsafe prior manifest owned_dirs entry during orphan cleanup: '$oldDirRel'"
+                    continue
+                }
+                $orphanDirFull = ([System.IO.Path]::GetFullPath((Join-Path $resolvedRoot $oldDirRel))).TrimEnd('\')
+                if (-not $orphanDirFull.StartsWith($rootPrefixWithSep, [System.StringComparison]::OrdinalIgnoreCase) -or $orphanDirFull.Length -le $rootPrefixWithSep.Length) {
+                    Write-Warning "Skipping unsafe prior manifest owned_dirs entry during orphan cleanup: '$oldDirRel'"
+                    continue
+                }
+                $canonRel = $orphanDirFull.Substring($rootPrefixWithSep.Length)
+                if ($seenOrphanDirs.Add($canonRel)) {
+                    $orphanCandidates.Add([pscustomobject]@{ Rel = $canonRel; Full = $orphanDirFull })
+                }
+            }
+            # Process shallowest directories first so a locked child leaves the parent tree intact
+            # and a moved parent is not revisited through a nested entry.
+            $sortedOrphanDirs = @($orphanCandidates | Sort-Object { $_.Rel.Length }, { $_.Rel })
+            $skippedOrphanPrefixes = New-Object 'System.Collections.Generic.List[string]'
+            foreach ($cand in $sortedOrphanDirs) {
+                $underSkippedParent = $false
+                foreach ($skipPrefix in $skippedOrphanPrefixes) {
+                    if ($cand.Rel.StartsWith($skipPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $underSkippedParent = $true
+                        break
+                    }
+                }
+                if ($underSkippedParent) { continue }
+                if ($newOwnedDirSet.Contains($cand.Rel) -or $newOwnedFileSet.Contains($cand.Rel)) { continue }
+                if (Test-BloodStdStoreOwnedDirRelPath -RelativePath $cand.Rel -SlotNames @($slotNames)) { continue }
+                $dirPrefix = $cand.Rel + '\'
+                $isAncestor = $false
+                foreach ($nfRel in $newOwnedFileSet) {
+                    if ($nfRel.StartsWith($dirPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { $isAncestor = $true; break }
+                }
+                if (-not $isAncestor) {
+                    foreach ($ndRel in $newOwnedDirSet) {
+                        if ($ndRel.StartsWith($dirPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { $isAncestor = $true; break }
+                    }
+                }
+                if ($isAncestor) { continue }
+
+                $orphanDirExt = Get-BloodNormalizedExtendedPath -Path $cand.Full
+                $orphanAttrs = $null
+                try {
+                    $orphanAttrs = Get-BloodAttributesOrNull -Path $orphanDirExt
+                } catch {
+                    $skippedOrphanPrefixes.Add($dirPrefix)
+                    Write-Warning "Could not inspect orphaned directory '$($cand.Rel)': $_"
+                    continue
+                }
+                if ($null -eq $orphanAttrs) { continue }
+                if (($orphanAttrs -band [System.IO.FileAttributes]::Directory) -eq 0) {
+                    $skippedOrphanPrefixes.Add($dirPrefix)
+                    Write-Warning "Skipping non-directory prior manifest owned_dirs entry during orphan cleanup: '$($cand.Rel)'"
+                    continue
+                }
+                if (($orphanAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    $skippedOrphanPrefixes.Add($dirPrefix)
+                    Write-Warning "Skipping reparse point prior manifest owned_dirs entry during orphan cleanup: '$($cand.Rel)'"
+                    continue
+                }
+                $oParent = [System.IO.Path]::GetDirectoryName($cand.Full)
+                $oLeaf = [System.IO.Path]::GetFileName($cand.Full)
+                if ([string]::IsNullOrWhiteSpace($oParent) -or [string]::IsNullOrWhiteSpace($oLeaf)) { continue }
+                $oTomb = Join-Path $oParent (".$oLeaf.old-$ts")
+                $oTombExt = Get-BloodNormalizedExtendedPath -Path $oTomb
+                try {
+                    Assert-BloodOwnedPathChainSafe -Root $resolvedRoot -Path $cand.Full
+                    for ($attempt = 0; $attempt -lt 16; $attempt++) {
+                        if ($null -eq (Get-BloodAttributesOrNull -Path $oTombExt)) { break }
+                        $altTs = [DateTime]::UtcNow.ToString("yyyyMMddTHHmmssfffZ") + "-" + ([guid]::NewGuid().ToString('N').Substring(0, 6))
+                        $oTomb = Join-Path $oParent (".$oLeaf.old-$altTs")
+                        $oTombExt = Get-BloodNormalizedExtendedPath -Path $oTomb
+                    }
+                    [System.IO.Directory]::Move($orphanDirExt, $oTombExt)
+                } catch {
+                    # Keep the directory intact (and retained in owned_dirs in step 7) if a file
+                    # inside is locked or a path safety check failed; a later install or uninstall retries.
+                    $skippedOrphanPrefixes.Add($dirPrefix)
+                    Write-Warning "Could not retire orphaned directory '$($cand.Rel)': $_"
+                    continue
+                }
+                $oTombRel = $oTomb.Substring($rootPrefixWithSep.Length)
+                try {
+                    Remove-BloodPathForce -Root $resolvedRoot -Path $oTombExt
+                } catch {
+                    $createdTombstones.Add($oTombRel)
+                    Write-Warning "Deferred removal of retired directory tombstone '$oTombRel': $_"
+                }
+            }
+        }
+
         # 7. Write ownership manifest atomically BEFORE updating HKCU\Environment\Path so a
         #    registry failure never leaves live installed files without an ownership manifest.
         #    Preserve prior path_updated across upgrades so uninstall still cleans up PATH.
@@ -2243,13 +2401,21 @@ function Invoke-BloodInstall {
         # Retain any still-present prior owned_dirs (e.g. a locked previous std-store slot)
         # so uninstall.ps1 cleans only manifest-recorded directories without wildcard sweeping.
         $ownedDirSet = New-Object 'System.Collections.Generic.HashSet[string]'([System.StringComparer]::OrdinalIgnoreCase)
-        foreach ($od in $ownedDirs) { [void]$ownedDirSet.Add(([string]$od).Replace('/', '\')) }
+        foreach ($od in $ownedDirs) { [void]$ownedDirSet.Add(([string]$od).Replace('/', '\').TrimEnd('\')) }
         foreach ($pod in $priorOwnedDirs) {
-            $podRel = ([string]$pod).Replace('/', '\')
+            if ($null -eq $pod -or $pod -isnot [string]) { continue }
+            $podRel = $pod.Replace('/', '\').TrimEnd('\')
             if ([string]::IsNullOrWhiteSpace($podRel) -or $ownedDirSet.Contains($podRel)) { continue }
             if (-not (Test-BloodPathInsideRoot -RootFull $resolvedRoot -RelativePath $podRel)) { continue }
             $podFull = [System.IO.Path]::GetFullPath((Join-Path $resolvedRoot $podRel))
-            if (Test-Path -LiteralPath $podFull) {
+            $podPresent = $true
+            try {
+                $podAttrs = Get-BloodAttributesOrNull -Path (Get-BloodNormalizedExtendedPath -Path $podFull)
+                $podPresent = ($null -ne $podAttrs -and (($podAttrs -band [System.IO.FileAttributes]::Directory) -ne 0))
+            } catch {
+                $podPresent = $true
+            }
+            if ($podPresent) {
                 [void]$ownedDirSet.Add($podRel)
                 $ownedDirs.Add($podRel)
             }
