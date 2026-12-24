@@ -31,9 +31,13 @@ mutable local state, and `std.mem.Arena`.
 - **Modern result envelope & caching:** every `2026-07-28` result includes `"resultType":"complete"`
   and `_meta["io.modelcontextprotocol/serverInfo"]`. `CacheableResult` methods (`server/discover`,
   `tools/list`, `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`)
-  also include `ttlMs` and `cacheScope` configured via `Session.Config.cache` (`CachePolicy` and
-  `CachePolicy.Scope`; `ttl: .None` emits `"ttlMs":0`, negative durations fail `Session.new` with
-  `Error.Kind.InvalidConfig`). `tools/call` and `prompts/get` are uncached.
+  also include `ttlMs` and `cacheScope` configured session-wide via `Session.Config.cache`
+  (`CachePolicy` and `CachePolicy.Scope`, defaulting to `ttl: .None` / `"ttlMs":0` and `.Private`).
+  Negative durations fail `Session.new` with `Error.Kind.InvalidConfig`; sub-millisecond durations
+  truncate toward zero. Because this setting covers dynamic `resources/read` contents as well as
+  discovery and lists, set `.Public` only when no cacheable response is user-specific (it allows
+  shared caches to reuse responses across authorization contexts). `tools/call` and `prompts/get`
+  are uncached.
 - **Primitives:** tools (`inputSchema`, `outputSchema`, `structuredContent`, `Tool.Annotations`,
   `isError`), resources (static or dynamic), static URI templates, prompts (static or dynamic, with
   `Vec<(str, str)>` arguments to avoid unseeded map HashDoS), and cursor-based `Page<T>`. On modern
