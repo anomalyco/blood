@@ -2654,6 +2654,47 @@ static int test_blending(void) {
     return 0;
 }
 
+static int g_vb_create_calls = 0;
+static int g_vb_destroy_calls = 0;
+static int g_vb_alloc_calls = 0;
+static VkResult g_vb_alloc_rc = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+static uint32_t g_vb_mem_type_bits = 1u;
+
+static VkResult VKAPI_CALL stub_vb_CreateBuffer(
+    VkDevice d, const VkBufferCreateInfo *ci, const VkAllocationCallbacks *a, VkBuffer *out) {
+    (void)d; (void)ci; (void)a;
+    g_vb_create_calls++;
+    *out = FAKE_HANDLE(VkBuffer, 900u);
+    return VK_SUCCESS;
+}
+
+static void VKAPI_CALL stub_vb_DestroyBuffer(
+    VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) {
+    (void)d; (void)b; (void)a;
+    g_vb_destroy_calls++;
+}
+
+static void VKAPI_CALL stub_vb_GetBufferMemoryRequirements(
+    VkDevice d, VkBuffer b, VkMemoryRequirements *req) {
+    (void)d; (void)b;
+    memset(req, 0, sizeof(*req));
+    req->size = 4096u;
+    req->memoryTypeBits = g_vb_mem_type_bits;
+}
+
+static VkResult VKAPI_CALL stub_vb_AllocateMemory(
+    VkDevice d, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *out) {
+    (void)d; (void)ai; (void)a; (void)out;
+    g_vb_alloc_calls++;
+    return g_vb_alloc_rc;
+}
+
+static VkResult VKAPI_CALL stub_GetSurfaceCapsFail(
+    VkPhysicalDevice pd, VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *caps) {
+    (void)pd; (void)s; (void)caps;
+    return VK_ERROR_SURFACE_LOST_KHR;
+}
+
 static int run_renderer_tests(void) {
     if (test_blending()) return 1;
     // 1. Renderer ops table exposes the Android Vulkan entry points.
@@ -3050,6 +3091,116 @@ static int run_renderer_tests(void) {
     CHECK(g_text_destroy_calls == 1);
     CHECK(g_text_destroy_last_safe == false);
     CHECK(g_destroy_device_calls == 0);
+
+    // 18. Missing host-visible coherent vertex buffer memory latches device_lost once.
+    struct BloodAndroidRenderer r_vb;
+    init_renderer(&r_vb);
+    r_vb.frames[0].vb = VK_NULL_HANDLE;
+    r_vb.frames[0].vb_mapped = NULL;
+    r_vb.frames[0].vb_capacity = 0u;
+    r_vb.frames[0].pixel_capacity = 0u;
+    r_vb.mem_props.memoryTypeCount = 1u;
+    r_vb.mem_props.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    r_vb.vk.CreateBuffer = stub_vb_CreateBuffer;
+    r_vb.vk.DestroyBuffer = stub_vb_DestroyBuffer;
+    r_vb.vk.GetBufferMemoryRequirements = stub_vb_GetBufferMemoryRequirements;
+    r_vb.vk.AllocateMemory = stub_vb_AllocateMemory;
+    g_vb_create_calls = 0;
+    g_vb_destroy_calls = 0;
+    g_vb_alloc_calls = 0;
+    g_vb_mem_type_bits = 1u;
+    CHECK(present_frame(&r_vb, &q, 1u) == 0u);
+    CHECK(r_vb.device_lost == true);
+    CHECK(r_vb.dropped_frames == 0u);
+    CHECK(r_vb.err_logged == VK_ERR_VB_MEM_TYPE);
+    CHECK(g_vb_create_calls == 1);
+    CHECK(g_vb_destroy_calls == 1);
+    CHECK(g_vb_alloc_calls == 0);
+    CHECK(present_frame(&r_vb, &q, 1u) == 0u);
+    CHECK(r_vb.dropped_frames == 0u);
+    CHECK(g_vb_create_calls == 1);
+    free(r_vb.quad_scratch);
+
+    // 19. Transient vertex buffer allocation failure records the log bit once and stays retryable.
+    struct BloodAndroidRenderer r_oom;
+    init_renderer(&r_oom);
+    r_oom.frames[0].vb = VK_NULL_HANDLE;
+    r_oom.frames[0].vb_mapped = NULL;
+    r_oom.frames[0].vb_capacity = 0u;
+    r_oom.frames[0].pixel_capacity = 0u;
+    r_oom.mem_props.memoryTypeCount = 1u;
+    r_oom.mem_props.memoryTypes[0].propertyFlags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    r_oom.vk.CreateBuffer = stub_vb_CreateBuffer;
+    r_oom.vk.DestroyBuffer = stub_vb_DestroyBuffer;
+    r_oom.vk.GetBufferMemoryRequirements = stub_vb_GetBufferMemoryRequirements;
+    r_oom.vk.AllocateMemory = stub_vb_AllocateMemory;
+    g_vb_create_calls = 0;
+    g_vb_destroy_calls = 0;
+    g_vb_alloc_calls = 0;
+    g_vb_alloc_rc = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    CHECK(present_frame(&r_oom, &q, 1u) == 0u);
+    CHECK(r_oom.device_lost == false);
+    CHECK(r_oom.dropped_frames == 1u);
+    CHECK(r_oom.err_logged == VK_ERR_VB_ALLOC);
+    CHECK(g_vb_destroy_calls == 1);
+    CHECK(present_frame(&r_oom, &q, 1u) == 0u);
+    CHECK(r_oom.dropped_frames == 2u);
+    CHECK(r_oom.err_logged == VK_ERR_VB_ALLOC);
+    CHECK(g_vb_destroy_calls == 2);
+    free(r_oom.quad_scratch);
+
+    // 20. Missing frame sync handle latches device_lost and records VK_ERR_SYNC.
+    struct BloodAndroidRenderer r_sync;
+    init_renderer(&r_sync);
+    r_sync.frames[0].in_flight = VK_NULL_HANDLE;
+    CHECK(present_frame(&r_sync, NULL, 0u) == 0u);
+    CHECK(r_sync.device_lost == true);
+    CHECK(r_sync.dropped_frames == 0u);
+    CHECK(r_sync.err_logged == VK_ERR_SYNC);
+
+    // 21. VK_TIMEOUT uses VK_ERR_ACQUIRE_TIMEOUT and does not mask a real acquire error.
+    struct BloodAndroidRenderer r_acq;
+    init_renderer(&r_acq);
+    r_acq.text_disabled = true;
+    g_acquire_rc = VK_TIMEOUT;
+    CHECK(present_frame(&r_acq, NULL, 0u) == 0u);
+    CHECK(r_acq.err_logged == VK_ERR_ACQUIRE_TIMEOUT);
+    CHECK((r_acq.err_logged & VK_ERR_ACQUIRE) == 0u);
+    CHECK(r_acq.device_lost == false);
+    g_acquire_rc = VK_ERROR_DEVICE_LOST;
+    CHECK(present_frame(&r_acq, NULL, 0u) == 0u);
+    CHECK(r_acq.err_logged == (VK_ERR_ACQUIRE_TIMEOUT | VK_ERR_ACQUIRE));
+    CHECK(r_acq.device_lost == true);
+    g_acquire_rc = VK_SUCCESS;
+
+    // 22. Swapchain recreate retry limit logs VK_ERR_DEVICE_LOST after VK_ERR_SWAPCHAIN.
+    struct BloodAndroidRenderer r_sc;
+    init_renderer(&r_sc);
+    r_sc.swapchain = VK_NULL_HANDLE;
+    r_sc.image_views = NULL;
+    r_sc.framebuffers = NULL;
+    r_sc.render_finished = NULL;
+    r_sc.images_in_flight = NULL;
+    r_sc.image_count = 0u;
+    r_sc.recreate_fails = BLOOD_VK_MAX_RECREATE_FAILS - 1u;
+    r_sc.vk.DeviceWaitIdle = stub_DeviceWaitIdle;
+    r_sc.vk.GetPhysicalDeviceSurfaceCapabilitiesKHR = stub_GetSurfaceCapsFail;
+    g_device_wait_idle_rc = VK_SUCCESS;
+    CHECK(vk_recreate_swapchain(&r_sc) == false);
+    CHECK(r_sc.device_lost == true);
+    CHECK(r_sc.err_logged == (VK_ERR_SWAPCHAIN | VK_ERR_DEVICE_LOST));
+
+    // 23. Terminal vkDeviceWaitIdle failure logs VK_ERR_DEVICE_LOST even after VK_ERR_SWAPCHAIN.
+    struct BloodAndroidRenderer r_idle;
+    init_renderer(&r_idle);
+    r_idle.err_logged = VK_ERR_SWAPCHAIN;
+    r_idle.vk.DeviceWaitIdle = stub_DeviceWaitIdle;
+    g_device_wait_idle_rc = VK_ERROR_OUT_OF_HOST_MEMORY;
+    CHECK(vk_recreate_swapchain(&r_idle) == false);
+    CHECK(r_idle.device_lost == true);
+    CHECK(r_idle.err_logged == (VK_ERR_SWAPCHAIN | VK_ERR_DEVICE_LOST));
+    g_device_wait_idle_rc = VK_SUCCESS;
 
     printf("vulkan_android_test[renderer]: ok\n");
     return 0;
