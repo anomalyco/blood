@@ -170,6 +170,149 @@ priv fn compute_last_uses(ctx: OptCtx, fi: u64) -> (Vec<u32>, Vec<u32>, Vec<u32>
     (fi_first, fi_last, ff_first, ff_last, fv_first, fv_last)
 }
 
+priv const CONCAT_TAKE_SCAN_LIMIT: u64 = 128
+
+@derive(Copy, std.Eq)
+priv enum ScalarSlot {
+    Global { slot: u32 },
+    Local { slot: u32 },
+}
+
+priv fn is_straight_line_stop(kind: IrKind) -> bool {
+    match kind {
+        .Nop | .ConstI | .ConstF | .ConstS | .ConstU
+        | .MovI | .MovF | .MovV
+        | .I2F | .F2I | .V2I | .V2F | .I2V | .F2V | .ToStr | .PinV
+        | .AddI | .SubI | .MulI | .DivModF | .AddF | .SubF | .MulF | .NegF | .PowF
+        | .ConcatAppend | .ConcatTake | .CmpI | .CmpF | .CmpV | .CmpFieldNum
+        | .LdG | .StG | .LdL | .StL | .LdSpec | .StSpec
+        | .LdFldV | .LdFldNum | .StFld | .IncFld
+        | .ArrLd | .ArrSt | .ArrAdd | .ArrIn | .ArrDel | .ArrDelAll | .ArrLen
+        | .MatchConst | .MatchDyn | .CallBuiltin => false,
+        _ => true,
+    }
+}
+
+priv fn inst_reads_vreg(ctx: OptCtx, ins: IrInst, v: u32) -> bool {
+    match ins.kind {
+        .StG => (ins.flags & 0x0fu8) != BANK_F && ins.a == v,
+        .MovV | .V2I | .V2F | .StL | .StSpec | .ArrDel | .MatchConst | .StFld | .ArrAdd => ins.a == v,
+        .ToStr => ins.flags != BANK_I && ins.flags != BANK_F && ins.a == v,
+        .PinV => ins.flags == 0u8 && ins.dst == v,
+        .CmpV | .ConcatTake | .MatchDyn | .ArrSt => ins.a == v || ins.b == v,
+        .ConcatAppend => ins.dst == v || ins.a == v,
+        .ArrLd | .ArrIn => ins.b == v,
+        .CallBuiltin => {
+            let al = ins.a.to_u64()
+            for k in 0..ctx.arg_lists[al].regs.len() {
+                if ctx.arg_lists[al].regs[k] == v { return true }
+            }
+            false
+        },
+        .Nop | .ConstI | .ConstF | .ConstS | .ConstU | .MovI | .MovF
+        | .I2F | .F2I | .I2V | .F2V
+        | .AddI | .SubI | .MulI | .DivModF | .AddF | .SubF | .MulF | .NegF | .PowF
+        | .CmpI | .CmpF | .CmpFieldNum
+        | .LdG | .LdL | .LdSpec | .LdFldV | .LdFldNum | .IncFld
+        | .ArrDelAll | .ArrLen => false,
+        _ => true,
+    }
+}
+
+/// True when `target` is definitely overwritten in the same straight-line block after `start`
+/// with no intervening read of `target`, and `loaded_v` feeds a consuming `ConcatTake` LHS first.
+priv fn slot_overwritten_after_concat(insts: Vec<IrInst>, start: u64, target: ScalarSlot, loaded_v: u32) -> bool {
+    let n = insts.len()
+    let end = if n - start > CONCAT_TAKE_SCAN_LIMIT { start + CONCAT_TAKE_SCAN_LIMIT } else { n }
+    let saw_concat = false
+    for j in start..end {
+        let ins = insts[j]
+        if is_straight_line_stop(ins.kind) { return false }
+        match target {
+            .Global { slot } => match ins.kind {
+                .LdG => if ins.a == slot { return false },
+                .ArrLen => if (ins.flags & 3u8) == ARR_KIND_GLOBAL && ins.a == slot { return false },
+                .StG => if ins.dst == slot {
+                    return saw_concat && (ins.flags & 0x0fu8) == BANK_V
+                },
+                _ => (),
+            },
+            .Local { slot } => match ins.kind {
+                .LdL => if ins.a == slot { return false },
+                .ArrLen => if (ins.flags & 3u8) == ARR_KIND_LOCAL && ins.a == slot { return false },
+                .StL => if ins.dst == slot { return saw_concat },
+                _ => (),
+            },
+        }
+        if ins.kind is .ConcatTake && ins.a == loaded_v && (ins.flags & 1u8) != 0u8 {
+            saw_concat = true
+        } else if !saw_concat {
+            let (db, dr) = inst_def_bank_reg(ins)
+            if db == BANK_V && dr == loaded_v { return false }
+        }
+    }
+    false
+}
+
+/// True when `v` is definitely overwritten in the same straight-line block starting at `start`
+/// before any read of `v`. When `need_concat_lhs` is `.Some(r)`, `r` must also feed a consuming
+/// `ConcatTake` LHS before that overwrite.
+priv fn vreg_overwritten_before_read(ctx: OptCtx, fi: u64, start: u64, v: u32, need_concat_lhs: Option<u32>) -> bool {
+    let n = ctx.funcs[fi].insts.len()
+    let end = if n - start > CONCAT_TAKE_SCAN_LIMIT { start + CONCAT_TAKE_SCAN_LIMIT } else { n }
+    let saw_concat = need_concat_lhs is .None
+    for j in start..end {
+        let ins = ctx.funcs[fi].insts[j]
+        if is_straight_line_stop(ins.kind) { return false }
+        if inst_reads_vreg(ctx, ins, v) { return false }
+        if need_concat_lhs is .Some(r) && !saw_concat {
+            if ins.kind is .ConcatTake && ins.a == r && (ins.flags & 1u8) != 0u8 {
+                saw_concat = true
+            }
+        }
+        let (db, dr) = inst_def_bank_reg(ins)
+        if db == BANK_V && dr == v { return saw_concat }
+        if need_concat_lhs is .Some(r) && !saw_concat && db == BANK_V && dr == r {
+            return false
+        }
+    }
+    false
+}
+
+/// Moves a scalar out of its global, local, or loop-carried vreg when it feeds a `ConcatTake`
+/// LHS and the same slot is unconditionally overwritten before any intervening read, keeping
+/// `StrPool` refcount at 1 across multi-operand appends like `s = s $1 "\n"` and inlined locals.
+priv fn mark_concat_load_takes(mut ctx: OptCtx, fi: u64) {
+    let n = ctx.funcs[fi].insts.len()
+    for i in 0..n {
+        let ins = ctx.funcs[fi].insts[i]
+        match ins.kind {
+            .LdG => if ins.flags == BANK_V
+                && !is_pure_num_type(ctx.global_ty[ins.a.to_u64()])
+                && slot_overwritten_after_concat(ctx.funcs[fi].insts, i + 1, .Global { slot: ins.a }, ins.dst)
+            {
+                ctx.funcs[fi].insts[i].flags = BANK_V | LOAD_TAKE
+            },
+            .LdL => if ins.flags == BANK_V
+                && slot_overwritten_after_concat(ctx.funcs[fi].insts, i + 1, .Local { slot: ins.a }, ins.dst)
+            {
+                ctx.funcs[fi].insts[i].flags = BANK_V | LOAD_TAKE
+            },
+            .MovV => if ins.flags == 0u8 && ins.dst != ins.a
+                && vreg_overwritten_before_read(ctx, fi, i + 1, ins.a, .Some(ins.dst))
+            {
+                ctx.funcs[fi].insts[i].flags = 1u8
+            },
+            .ConcatTake => if (ins.flags & 1u8) == 0u8 && ins.a != ins.b
+                && (ins.dst == ins.a || vreg_overwritten_before_read(ctx, fi, i + 1, ins.a, .None))
+            {
+                ctx.funcs[fi].insts[i].flags = ins.flags | 1u8
+            },
+            _ => (),
+        }
+    }
+}
+
 priv fn pass8_ownership_and_pin(mut ctx: OptCtx, fi: u64) fails { CompileError } {
     let n: u64 = ctx.funcs[fi].insts.len()
     if n == 0 { return }
@@ -213,6 +356,8 @@ priv fn pass8_ownership_and_pin(mut ctx: OptCtx, fi: u64) fails { CompileError }
             }
         }
     }
+
+    mark_concat_load_takes(mut ctx, fi)
 
     // Step 8b: Whole-program-dead `sprintf` + `print` fusion.
     let nl: u64 = ctx.funcs[fi].local_names.len()
