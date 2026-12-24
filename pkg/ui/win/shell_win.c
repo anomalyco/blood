@@ -181,7 +181,11 @@ static INIT_ONCE            g_win_init_once = INIT_ONCE_STATIC_INIT;
 static INIT_ONCE            g_qpc_once = INIT_ONCE_STATIC_INIT;
 static PFN_GetDpiForMonitor g_get_dpi_for_monitor = NULL;
 static LARGE_INTEGER        g_qpc_freq = { 0 };
-static bool                 g_wndclass_ready = false;
+static const wchar_t        g_wndclass_name[] = L"BloodUiWindowClass";
+static SRWLOCK              g_wndclass_lock = SRWLOCK_INIT;
+static HINSTANCE            g_wndclass_hinst = NULL;
+static uint32_t             g_wndclass_refs = 0u;
+static bool                 g_wndclass_owned = false;
 
 static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
@@ -192,23 +196,81 @@ static BOOL CALLBACK win_global_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx
     if (shcore) {
         g_get_dpi_for_monitor = (PFN_GetDpiForMonitor)(void *)GetProcAddress(shcore, "GetDpiForMonitor");
     }
+    // Resolve this image's HMODULE (not the host EXE's) so multiple Blood UI DLLs in one process
+    // register separate application-local (hInstance, className) entries instead of sharing a WndProc.
+    HMODULE self_mod = NULL;
+    if (GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            g_wndclass_name,
+            &self_mod
+        ) && self_mod) {
+        g_wndclass_hinst = self_mod;
+    }
+    return TRUE;
+}
+
+static void ensure_win_init(void) {
+    InitOnceExecuteOnce(&g_win_init_once, win_global_init_cb, NULL, NULL);
+}
+
+static bool win_wndclass_acquire(void) {
+    HINSTANCE hinst = g_wndclass_hinst;
+    if (!hinst) return false;
+    AcquireSRWLockExclusive(&g_wndclass_lock);
+    if (g_wndclass_refs == UINT32_MAX) {
+        ReleaseSRWLockExclusive(&g_wndclass_lock);
+        return false;
+    }
+    if (g_wndclass_refs > 0u) {
+        g_wndclass_refs++;
+        ReleaseSRWLockExclusive(&g_wndclass_lock);
+        return true;
+    }
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
     wc.cbSize = sizeof(wc);
     // Deliver repeated client clicks as WM_*BUTTONDOWN (EV_DOWN) rather than WM_*BUTTONDBLCLK.
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = blood_win_wndproc;
-    wc.hInstance = GetModuleHandleW(NULL);
+    wc.hInstance = hinst;
     wc.hCursor = NULL; // Managed per-window in WM_SETCURSOR
     wc.hbrBackground = NULL; // Avoid white GDI flash before first D3D12 frame
-    wc.lpszClassName = L"BloodUiWindowClass";
-    ATOM a = RegisterClassExW(&wc);
-    g_wndclass_ready = (a != 0) || (GetLastError() == ERROR_CLASS_ALREADY_EXISTS);
-    return TRUE;
+    wc.lpszClassName = g_wndclass_name;
+    bool ok = false;
+    if (RegisterClassExW(&wc) != 0) {
+        g_wndclass_owned = true;
+        ok = true;
+    } else if (GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+        // Reuse an existing class only when it already targets this module's WndProc;
+        // fail closed instead of unregistering or dispatching into a foreign class.
+        WNDCLASSEXW existing;
+        memset(&existing, 0, sizeof(existing));
+        existing.cbSize = sizeof(existing);
+        if (GetClassInfoExW(hinst, g_wndclass_name, &existing)
+            && existing.lpfnWndProc == blood_win_wndproc) {
+            // Preserve g_wndclass_owned so a prior failed UnregisterClassW retries on next close.
+            ok = true;
+        }
+    }
+    if (ok) g_wndclass_refs = 1u;
+    ReleaseSRWLockExclusive(&g_wndclass_lock);
+    return ok;
 }
 
-static void ensure_win_init(void) {
-    InitOnceExecuteOnce(&g_win_init_once, win_global_init_cb, NULL, NULL);
+static void win_wndclass_release(void) {
+    HINSTANCE hinst = g_wndclass_hinst;
+    AcquireSRWLockExclusive(&g_wndclass_lock);
+    if (g_wndclass_refs > 0u) {
+        g_wndclass_refs--;
+        if (g_wndclass_refs == 0u && g_wndclass_owned && hinst) {
+            // Unregister when the last window closes so DLL unload leaves no stale class behind
+            // without running UnregisterClassW under DllMain's loader lock.
+            if (UnregisterClassW(g_wndclass_name, hinst)) {
+                g_wndclass_owned = false;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_wndclass_lock);
 }
 
 static BOOL CALLBACK win_qpc_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
@@ -1803,7 +1865,7 @@ static void clamp_window_to_work(
 }
 
 static bool init_windowed_surface(WinShell *s) {
-    if (!g_wndclass_ready) return false;
+    if (!win_wndclass_acquire()) return false;
 
     wchar_t wtitle[256];
     int tn = MultiByteToWideChar(CP_UTF8, 0u, s->title, -1, wtitle, 255);
@@ -1828,13 +1890,13 @@ static bool init_windowed_surface(WinShell *s) {
         tl_win_creating_hwnd = NULL;
         HWND hwnd = CreateWindowExW(
             ex_style,
-            L"BloodUiWindowClass",
+            g_wndclass_name,
             wtitle,
             style,
             CW_USEDEFAULT, CW_USEDEFAULT,
             wr.right - wr.left,
             wr.bottom - wr.top,
-            NULL, NULL, GetModuleHandleW(NULL), s
+            NULL, NULL, g_wndclass_hinst, s
         );
         if (!hwnd) {
             tl_win_creating_hwnd = NULL;
@@ -1928,6 +1990,7 @@ static bool init_windowed_surface(WinShell *s) {
     }
 
     if (dcomp_dev) (void)dcomp_dev->lpVtbl->Release(dcomp_dev);
+    if (!s->hwnd) win_wndclass_release();
     return false;
 }
 
@@ -1982,6 +2045,7 @@ static void destroy_shell(WinShell *s, bool save_png) {
     if (s->hwnd) {
         DestroyWindow(s->hwnd);
         s->hwnd = NULL;
+        win_wndclass_release();
     }
 
     if (s->wake_event) {
