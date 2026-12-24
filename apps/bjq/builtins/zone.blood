@@ -1,86 +1,164 @@
-namespace bjq;
+namespace bjq
 
 /// Host offsets include daylight saving. The command layer converts seconds
 /// to the host's signed nanosecond Timestamp only in its representable range.
 priv fn host_offset(seconds: i64) -> Option<i64> needs { std.sys.Clock } {
     if seconds < -9223372036 || seconds > 9223372036 { return .None }
     let stamp = std.time.Timestamp { ns: seconds * 1000000000 }
-    let offset = std.sys.Clock.zone_offset(stamp) ?? return .None;
+    let offset = std.sys.Clock.zone_offset(stamp) ?? return .None
     .Some(offset)
 }
 
-/// Only a zone abbreviation needs the local zoneinfo table. Read the
-/// non-DST ttinfo names from the portable TZif header (RFC 9636 §3).
-/// Never index from a file count until the entire section fits.
-priv fn zone_u32(data: [u8], at: u64) -> u64 {
-    let a = data[at].to_u64() * 256 + data[at + 1].to_u64()
-    let b = data[at + 2].to_u64() * 256 + data[at + 3].to_u64()
-    a * 65536 + b
-}
-
-priv fn zone_abbreviation(data: [u8], offset: i64) -> Option<str> {
-    if data.len < 44 || zone_u32(data, 0) != 0x545a6966 { return .None }
-    let times = zone_u32(data, 32)
-    let types = zone_u32(data, 36)
-    let info = 44 + 5 * times
-    let names = info + 6 * types
-    let end = names + zone_u32(data, 40)
-    if end > data.len || types > 256 { return .None }
-    let n = types
-    while n > 0 {
-        n -= 1
-        let pos = info + n * 6
-        let v = zone_u32(data, pos)
-        let seconds = if v >= 2147483648 { v.to_i64() - 4294967296 } else { v.to_i64() }
-        if data[pos + 4] != 0 || seconds != offset { continue }
-        let start = names + data[pos + 5].to_u64()
-        if start >= end { continue }
-        let stop = std.bytes.find_byte(data, start, end, 0)
-        if stop > start && stop < end {
-            return .Some(std.text.from_utf8_lossy(data[start..stop]))
-        }
-    }
-    .None
-}
-
-priv fn host_zone_name(offset: i64) -> str needs { std.sys.Env, std.sys.Fs } {
+/// Active zone abbreviation at `seconds`, verified against `offset` so a UTC
+/// fallback never prints a mismatched zone label.
+priv fn host_zone_name(seconds: i64, offset: i64) -> str needs { std.sys.Env, std.sys.Fs } {
     let spec = std.sys.Env.var("TZ") ?? "/etc/localtime"
     if spec == "" || spec == "UTC" { return "UTC" }
-    let tz = if spec.starts_with(":") { spec[1..spec.len].clone() } else { spec.clone() }
-    let path = if tz.starts_with("/") { tz.clone() } else { "/usr/share/zoneinfo/".concat(tz) }
-    // TZ may also be a POSIX rule such as EST5EDT rather than an IANA name.
-    let fallback = local_label(tz)
-    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.clone())) ?? return fallback
-    if !(stat.kind is .File) || stat.len > 1048576 { return fallback }
-    let data = std.sys.Fs.read(path) ?? return fallback
-    zone_abbreviation(data.view_of(), offset) ?? fallback
+    let tz = if spec.starts_with(":") { spec[1..].clone() } else { spec.clone() }
+    if tz == "" || tz == "UTC" { return "UTC" }
+    let base = match std.sys.Env.var("TZDIR") {
+        .Some(dir) if dir.len() > 0 => dir,
+        _ => time.DEFAULT_ZONEINFO_DIR,
+    }
+    let path = if tz.starts_with("/") { tz.clone() } else { "${base}/${tz}" }
+    let fallback = local_label(tz, offset)
+    let data = std.sys.Fs.read_regular_bounded(path, time.MAX_TZIF_BYTES) ?? return fallback
+    let zone = time.TimeZone.parse(data.view_of()) ?? return fallback
+    let info = zone.offset_at(seconds)
+    if info.offset_secs.to_i64() == offset && info.abbrev.len() > 0 {
+        info.abbrev
+    } else {
+        fallback
+    }
 }
 
-priv fn local_label(tz: str) -> str {
-    let end = 0u64
-    while end < tz.len && is_ascii_letter(tz.byte(end)) { end += 1 }
-    if end >= 3 && (end == tz.len || tz.byte(end) != '/') { return tz[0..end].clone() }
+/// Reads a POSIX TZ designation (either angle-bracket quoted or 3+ ASCII letters).
+priv fn posix_abbr(tz: str, mut at: u64) -> Option<str> {
+    let n = tz.len()
+    if at >= n { return .None }
+    if tz.byte(at) == '<' {
+        let start = at + 1
+        let stop = start
+        while stop < n && is_posix_quoted_byte(tz.byte(stop)) { stop += 1 }
+        if stop >= n || tz.byte(stop) != '>' || stop - start < 3 { return .None }
+        at = stop + 1
+        return .Some(tz[start..stop].clone())
+    }
+    let start = at
+    while at < n && is_ascii_letter(tz.byte(at)) { at += 1 }
+    if at - start < 3 { return .None }
+    .Some(tz[start..at].clone())
+}
+
+/// Reads 1 or 2 ASCII decimal digits for a POSIX TZ offset component.
+priv fn posix_pair(tz: str, mut at: u64) -> Option<i64> {
+    let start = at
+    let val: i64 = 0
+    while at < tz.len() && at - start < 2 && strptime_digit(tz.byte(at)) {
+        val = val * 10 + (tz.byte(at) - '0').to_i64()
+        at += 1
+    }
+    if at == start { .None } else { .Some(val) }
+}
+
+/// Reads a POSIX TZ offset (`[+-]h[:m[:s]]`) and converts it to seconds east of UTC,
+/// clamping each component the way glibc `tzset` does (24h, 59m, 59s).
+priv fn posix_offset(tz: str, mut at: u64) -> Option<i64> {
+    let n = tz.len()
+    if at >= n { return .None }
+    let sign: i64 = if tz.byte(at) == '-' {
+        at += 1
+        1
+    } else if tz.byte(at) == '+' {
+        at += 1
+        -1
+    } else {
+        -1
+    }
+    let hours = std.num.min(posix_pair(tz, mut at)?, 24)
+    let mins = if at < n && tz.byte(at) == ':' {
+        at += 1
+        std.num.min(posix_pair(tz, mut at)?, 59)
+    } else {
+        0
+    }
+    let secs = if at < n && tz.byte(at) == ':' {
+        at += 1
+        std.num.min(posix_pair(tz, mut at)?, 59)
+    } else {
+        0
+    }
+    .Some(sign * (hours * 3600 + mins * 60 + secs))
+}
+
+/// Picks the standard or DST abbreviation matching `offset` from a POSIX TZ rule.
+priv fn local_label(tz: str, offset: i64) -> str {
+    let at: u64 = 0
+    let .Some(std_name) = posix_abbr(tz, mut at) else { return "UTC" }
+    if at < tz.len() && tz.byte(at) == '/' { return "UTC" }
+    let .Some(std_off) = posix_offset(tz, mut at) else {
+        return if offset == 0 { std_name } else { "UTC" }
+    }
+    if offset == std_off { return std_name }
+    if at < tz.len() && tz.byte(at) != ',' {
+        if posix_abbr(tz, mut at) is .Some(dst_name) {
+            let dst_off = posix_offset(tz, mut at) ?? (std_off + 3600)
+            if offset == dst_off { return dst_name }
+        }
+    }
     "UTC"
 }
 
-priv fn calendar_seconds(seconds: i64, local: bool) -> CivilTime needs { QueryHost } fails { Fault } {
-    if !local { return civil_of_seconds(seconds)? }
+/// A UTC instant projected into local civil time alongside its active offset.
+priv struct LocalInstant {
+    priv civil: CivilTime,
+    priv seconds: i64,
+    priv offset: i64,
+}
+
+/// Projects UTC epoch `seconds` into local civil time and its active UTC offset.
+priv fn local_instant(seconds: i64) -> LocalInstant needs { QueryHost } fails { Fault } {
     if seconds < -CIVIL_SECS_LIMIT || seconds > CIVIL_SECS_LIMIT {
         fail runtime("error converting number of seconds since epoch to datetime")
     }
-    let offset = QueryHost.zone_offset(seconds) ?? 0i64
-    civil_of_seconds(seconds + offset)?
+    let offset = QueryHost.zone_offset(seconds) ?? 0
+    LocalInstant { civil: civil_of_seconds(seconds + offset)?, seconds, offset }
 }
 
-/// jq reconstructs a `tm` with isdst=0 and gmtoff=0 for strftime, even
-/// for fields first produced by localtime. `%z` is therefore +0000; `%Z`
-/// and `%s` use local standard time. Sample both seasons for that year.
+/// Resolves a naive local wall time to UTC seconds (matching `mktime` with `tm_isdst = -1`).
+/// Returns `.None` if a probe leaves the host clock's representable range so callers fall
+/// back to UTC instead of inventing a phantom DST shift.
+priv fn local_wall_epoch(wall: i64) -> Option<i64> needs { QueryHost } {
+    let off0 = QueryHost.zone_offset(wall)?
+    let t0 = wall - off0
+    let off1 = QueryHost.zone_offset(t0)?
+    if off1 == off0 { return .Some(t0) }
+    let t1 = wall - off1
+    let off2 = QueryHost.zone_offset(t1)?
+    if off2 == off1 { return .Some(t1) }
+    .Some(wall - std.num.min(off0, off1))
+}
+
+/// Resolves a naive local wall time into local civil time and its active UTC offset.
+priv fn local_wall_instant(wall: i64) -> LocalInstant needs { QueryHost } fails { Fault } {
+    let .Some(seconds) = local_wall_epoch(wall) else {
+        return LocalInstant { civil: civil_of_seconds(wall)?, seconds: wall, offset: 0 }
+    }
+    local_instant(seconds)?
+}
+
+/// Local standard-time offset for the year of `c`. In glibc, `strftime("%s")` on a
+/// `timegm`-populated `tm` (`tm_isdst = 0`) re-interprets the fields in local standard time.
 priv fn standard_offset(c: CivilTime) -> i64 needs { QueryHost } {
-    let winter = QueryHost.zone_offset(days_of_civil(c.y, 0, 15) * 86400) ?? 0i64
+    let winter = QueryHost.zone_offset(days_of_civil(c.y, 0, 15) * 86400) ?? 0
     let summer = QueryHost.zone_offset(days_of_civil(c.y, 6, 15) * 86400) ?? winter
     if winter < summer { winter } else { summer }
 }
 
 priv fn is_ascii_letter(c: u8) -> bool {
     (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn is_posix_quoted_byte(c: u8) -> bool {
+    is_ascii_letter(c) || strptime_digit(c) || c is '+' | '-'
 }
