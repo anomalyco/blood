@@ -51,6 +51,13 @@ Return `surface.requests` after every event. Use `blood_android_snapshot` to
 save app state for activity recreation. Losing the Surface alone keeps the
 same app and images.
 
+BloodView asks Android for the highest refresh rate at the current resolution
+during touch, fling and continuous animation. It clears the request after
+250 ms of rest. Android still applies battery saver and display preferences.
+When only a spinner or other decorative animation is running, call
+`view.setBoostAnimations(false)` on the UI thread. Touch and fling still
+request high refresh. Set it back to `true` for other animations.
+
 The View refreshes the `reduce_motion` argument at attachment and whenever
 the window regains focus. When it is true, use instant transitions.
 
@@ -67,8 +74,9 @@ blending. Use the same colors and alpha as ordinary Android Views; remove any
 manual alpha compensation. Blood still accepts linear premultiplied scene colors
 and straight-alpha sRGB images.
 
-This mode uses a translucent media-overlay surface so a camera or video SurfaceView
-behind it can show through unpainted areas. A native blendable UNORM swapchain
+Both modes default to an opaque surface in normal order with black uncovered pixels.
+Use `new BloodView(context, blending, BloodView.SurfaceMode.TRANSLUCENT)` for a
+media overlay that shows video through uncovered pixels. A native blendable UNORM swapchain
 is required for encoded blending; otherwise the renderer uses its usual linear
 target. Rebuild the Java and native parts together.
 
