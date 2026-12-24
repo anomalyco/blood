@@ -1135,6 +1135,39 @@ static void resize_hwnd_for_shell(WinShell *s) {
     if (s->resizing_programmatic_depth > 0u) s->resizing_programmatic_depth--;
 }
 
+static void track_mouse_leave(WinShell *s, HWND hwnd) {
+    if (!s || s->mouse_tracked || !hwnd) return;
+    TRACKMOUSEEVENT tme = {
+        .cbSize = sizeof(TRACKMOUSEEVENT),
+        .dwFlags = TME_LEAVE,
+        .hwndTrack = hwnd,
+        .dwHoverTime = HOVER_DEFAULT,
+    };
+    if (TrackMouseEvent(&tme)) s->mouse_tracked = true;
+}
+
+// Match macOS: a wheel event may arrive before any WM_MOUSEMOVE, after a zoom, or after the window
+// moved under the cursor, so emit EV_MOVE at its screen-to-client logical position first.
+static void push_wheel_pointer(WinShell *s, HWND hwnd, LPARAM lp, uint32_t mods, uint64_t ts) {
+    if (!s || !hwnd) return;
+    POINT pt = { win_lparam_x(lp), win_lparam_y(lp) };
+    if (!ScreenToClient(hwnd, &pt)) return;
+    if (!s->mouse_tracked) {
+        RECT cr = { 0 };
+        if (IsWindowVisible(hwnd) && GetClientRect(hwnd, &cr) && PtInRect(&cr, pt)) {
+            track_mouse_leave(s, hwnd);
+        }
+    }
+    float es = effective_scale(s);
+    (void)push_event_shell(s, (HostEvent){
+        .kind = EV_MOVE,
+        .mods = mods,
+        .a = clamp_fp16((double)pt.x / (double)es),
+        .b = clamp_fp16((double)pt.y / (double)es),
+        .t_ns = ts,
+    });
+}
+
 // -----------------------------------------------------------------------------
 // Win32 Window Procedure
 // -----------------------------------------------------------------------------
@@ -1361,15 +1394,7 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return 0;
 
         case WM_MOUSEMOVE: {
-            if (!s->mouse_tracked) {
-                TRACKMOUSEEVENT tme = {
-                    .cbSize = sizeof(TRACKMOUSEEVENT),
-                    .dwFlags = TME_LEAVE,
-                    .hwndTrack = hwnd,
-                    .dwHoverTime = HOVER_DEFAULT,
-                };
-                if (TrackMouseEvent(&tme)) s->mouse_tracked = true;
-            }
+            track_mouse_leave(s, hwnd);
             float es = effective_scale(s);
             double x_pt = (double)win_lparam_x(lp) / (double)es;
             double y_pt = (double)win_lparam_y(lp) / (double)es;
@@ -1385,6 +1410,16 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
         case WM_MOUSELEAVE:
             s->mouse_tracked = false;
+            // Match macOS/Wayland: move pointer off-window to clear hover unless captured by a drag.
+            if (GetCapture() != hwnd) {
+                (void)push_event_shell(s, (HostEvent){
+                    .kind = EV_MOVE,
+                    .mods = win_current_mods(),
+                    .a = clamp_fp16(-1.0),
+                    .b = clamp_fp16(-1.0),
+                    .t_ns = mono_ns(),
+                });
+            }
             return 0;
 
         // Primary button only until the host event wire carries button identity (matches macOS/X11/Wayland).
@@ -1419,27 +1454,33 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         }
 
         case WM_MOUSEWHEEL: {
+            uint32_t mods = win_current_mods();
+            uint64_t ts = mono_ns();
+            push_wheel_pointer(s, hwnd, lp, mods, ts);
             short delta = (short)HIWORD(wp);
             double dy = ((double)delta / (double)WHEEL_DELTA) * 24.0;
             (void)push_event_shell(s, (HostEvent){
                 .kind = EV_SCROLL,
-                .mods = win_current_mods(),
+                .mods = mods,
                 .a = 0,
                 .b = clamp_fp16(dy),
-                .t_ns = mono_ns(),
+                .t_ns = ts,
             });
             return 0;
         }
 
         case WM_MOUSEHWHEEL: {
+            uint32_t mods = win_current_mods();
+            uint64_t ts = mono_ns();
+            push_wheel_pointer(s, hwnd, lp, mods, ts);
             short delta = (short)HIWORD(wp);
             double dx = -((double)delta / (double)WHEEL_DELTA) * 24.0;
             (void)push_event_shell(s, (HostEvent){
                 .kind = EV_SCROLL,
-                .mods = win_current_mods(),
+                .mods = mods,
                 .a = clamp_fp16(dx),
                 .b = 0,
-                .t_ns = mono_ns(),
+                .t_ns = ts,
             });
             return 0;
         }
