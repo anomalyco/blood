@@ -267,12 +267,99 @@ priv fn bk_drain(mut p: Pager, mut b: Builder, mut space: BkSpace, first: Demand
     }
 }
 
-@inline
-priv fn bk_leaf_put(mut cur: std.bytes.Bytes, count: u64, top: u64, src: [u8], off: u64, raw_len: u64, cell_sz: u64) {
-    cur.copy_from_slice(top, src, off, raw_len)
-    let k = raw_len
-    while k < cell_sz { cur.set(top + k, 0); k += 1 }
-    cur.put_u16_be(8 + 2 * count, top.to_u16())
+/// Copy one cell of `raw_len` bytes from `src[off..]` into `dst[top..]`,
+/// zero-padding up to `cell_sz`, and write its cell pointer at slot `count`.
+/// Caller guarantees `raw_len <= cell_sz`, `off + raw_len <= src.len()`,
+/// `top + cell_sz <= dst.len()`, and `8 + (count + 1) * 2 <= top`.
+@inline(always) @overflow(wrap)
+priv fn bk_leaf_put(mut dst: [u8], count: u64, top: u64, src: [u8], off: u64, raw_len: u64, cell_sz: u64) {
+    if raw_len >= 32 && raw_len <= 128 {
+        std.simd.u8x32.store(std.simd.u8x32.load(src, off), mut dst, top)
+        if raw_len > 64 {
+            std.simd.u8x32.store(std.simd.u8x32.load(src, off + 32), mut dst, top + 32)
+            if raw_len > 96 {
+                std.simd.u8x32.store(std.simd.u8x32.load(src, off + 64), mut dst, top + 64)
+            }
+        }
+        let tail = raw_len - 32
+        std.simd.u8x32.store(std.simd.u8x32.load(src, off + tail), mut dst, top + tail)
+    } else {
+        let _ = std.slice.copy_bytes(mut dst[top..top + raw_len], src[off..off + raw_len])
+    }
+    if raw_len < cell_sz {
+        let k = raw_len
+        while k < cell_sz { dst[top + k] = 0; k += 1 }
+    }
+    std.bytes.store_u16_be_slice(mut dst, 8 + (count << 1), top.to_u16())
+}
+
+/// Copy local cells from one source `TableLeaf` slice directly into the
+/// destination leaf's mutable byte slice, stopping at leaf end, destination
+/// flush, or the first overflow cell. Kept out of line so `bk_rebuild_table`'s
+/// owned-buffer drop paths stay outside the per-cell loop.
+@inline(never) @overflow(wrap)
+priv fn bk_copy_leaf_cells(page: [u8], mut dst: [u8], g: Geometry, pg_id: PageId,
+    first: u64, content: u64, ncount: u32, mut slot: u32,
+    mut cur_count: u64, mut cur_top: u64, mut cur_last: i64,
+    mut has_prev: bool, mut prev_rowid: i64) -> BkLeafStep fails { Error } {
+    let u = page.len()
+    let end = ncount.to_u64()
+    if u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE || dst.len() < u ||
+       first > u || content > u || end > ((u - first) >> 1) ||
+       cur_top > u || cur_count > ((u - 8) >> 1) {
+        fail .Corrupt
+    }
+    let max_local = u - 35
+    let s = slot.to_u64()
+    let cnt = cur_count
+    let top = cur_top
+    let last = cur_last
+    let seen = has_prev
+    let prev = prev_rowid
+    let out: BkLeafStep = .Done
+    while s < end {
+        let off = std.bytes.load_u16_be(page, first + (s << 1)).to_u64()
+        if off < content || off >= u { fail .Corrupt }
+        let (total, key_u, body) = (0u64, 0u64, 0u64)
+        if !fast_short_leaf_cell(page, u, off, mut total, mut key_u, mut body) {
+            let (t, at) = varint(page, off)?
+            if t == 0 || t > 2_147_483_647 { fail .Corrupt }
+            let (k, next) = varint(page, at)?
+            total = t; key_u = k; body = next
+        }
+        let rowid = key_u.to_i64()
+        if seen && rowid <= prev { fail .Corrupt }
+        if total <= max_local {
+            if total > u - body { fail .Corrupt }
+            let raw_len = (body + total) - off
+            let cell_sz = if raw_len < 4 { 4 } else { raw_len }
+            if 8 + ((cnt + 1) << 1) + cell_sz > top {
+                if cnt == 0 { fail .Corrupt }
+                out = .Flush
+                break
+            }
+            top -= cell_sz
+            bk_leaf_put(mut dst, cnt, top, page, off, raw_len, cell_sz)
+            cnt += 1
+            last = rowid
+            seen = true
+            prev = rowid
+            s += 1
+        } else {
+            let local = local_payload_size(.Table, total, u)
+            if local >= total || local + 4 > u - body { fail .Corrupt }
+            let first_ov = node_page_ref(g, pg_id, be32(page, body + local)?)?
+            out = .Overflow(rowid, body, total, first_ov.raw)
+            break
+        }
+    }
+    slot = s.to_u32()
+    cur_count = cnt
+    cur_top = top
+    cur_last = last
+    has_prev = seen
+    prev_rowid = prev
+    out
 }
 
 priv fn bk_leaf_finish(mut cur: std.bytes.Bytes, count: u64, top: u64) {
@@ -308,7 +395,6 @@ priv fn bk_rebuild_table(mut p: Pager, spec: TreeSpec, mut space: BkSpace, mut w
     let g = p.pool.geometry
     let size = g.size
     let u = g.usable
-    let max_local = u - 35
     let branch_cap = node_capacity(.TableBranch, u, .Child)?
     let old = space.old
     let root = bk_claim(mut p, mut space)?
@@ -360,42 +446,9 @@ priv fn bk_rebuild_table(mut p: Pager, spec: TreeSpec, mut space: BkSpace, mut w
                         .Pool(tk) => slot_bytes(p.pool, tk.slot)
                         .Win(off) => win.buf.view_range(off, off + size)
                     }
-                    let page = raw_page[0..u]
-                    let out: BkLeafStep = .Done
-                    while slot < ncount {
-                        let ptr = first + 2 * slot.to_u64()
-                        let off = (page[ptr].to_u64() << 8) | page[ptr + 1].to_u64()
-                        if off < content || off >= u { fail Error.Corrupt }
-                        let (total, at) = varint(page, off)?
-                        if total == 0 || total > 2_147_483_647 { fail Error.Corrupt }
-                        let (key_u, body) = varint(page, at)?
-                        let rowid = key_u.to_i64()
-                        if has_prev && rowid <= prev_rowid { fail Error.Corrupt }
-                        if total <= max_local {
-                            if total > u - body { fail Error.Corrupt }
-                            let raw_len = (body + total) - off
-                            let cell_sz = if raw_len < 4 { 4u64 } else { raw_len }
-                            if 8 + (cur_count + 1) * 2 + cell_sz > cur_top {
-                                if cur_count == 0 { fail Error.Corrupt }
-                                out = .Flush
-                                break
-                            }
-                            cur_top -= cell_sz
-                            bk_leaf_put(mut cur, cur_count, cur_top, page, off, raw_len, cell_sz)
-                            cur_count += 1
-                            cur_last = rowid
-                            has_prev = true
-                            prev_rowid = rowid
-                            slot += 1
-                        } else {
-                            let local = local_payload_size(.Table, total, u)
-                            if local >= total || local + 4 > u - body { fail Error.Corrupt }
-                            let first_ov = node_page_ref(g, pg_id, be32(page, body + local)?)?
-                            out = .Overflow(rowid, body, total, first_ov.raw)
-                            break
-                        }
-                    }
-                    out
+                    let dst = cur.slice_mut(0, u)
+                    bk_copy_leaf_cells(raw_page[0..u], mut dst, g, pg_id, first, content, ncount,
+                        mut slot, mut cur_count, mut cur_top, mut cur_last, mut has_prev, mut prev_rowid)?
                 }
                 match step {
                     .Done => break
@@ -442,7 +495,10 @@ priv fn bk_rebuild_table(mut p: Pager, spec: TreeSpec, mut space: BkSpace, mut w
                         }
                         if 8 + (cur_count + 1) * 2 + cell_sz > cur_top { fail Error.Corrupt }
                         cur_top -= cell_sz
-                        bk_leaf_put(mut cur, cur_count, cur_top, ov_buf.view_of(), 0, raw_len, cell_sz)
+                        {
+                            let dst = cur.slice_mut(0, u)
+                            bk_leaf_put(mut dst, cur_count, cur_top, ov_buf.view_of(), 0, raw_len, cell_sz)
+                        }
                         cur_count += 1
                         cur_last = rowid
                         has_prev = true
