@@ -33,11 +33,24 @@ Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, eng
 - Safe ignoring of `accTitle:`, `accDescr:`, `link`, `links`, and `properties`.
 - Top and bottom participant headers, dashed lifelines, and the same `Limits` bounds (`max_nodes` for participants, `max_edges` for messages and notes, `max_subgraphs` and `max_depth` for blocks).
 
+## Supported scope (state diagrams)
+
+- `stateDiagram` and `stateDiagram-v2` headers (case-insensitive, rejecting trailing tokens), YAML front matter `title:`, `%%` comments (including trailing comments outside quotes and note bodies), and `%%{...}%%` directives.
+- Default direction `TB` (`Dir.Down`), with `direction TB|TD|BT|LR|RL` at top level and inside composite states (mapped onto `Subgraph.dir`, so inner `direction` applies to isolated composites and composites with crossing edges inherit the enclosing direction).
+- Implicit states from transitions, bare `state id`, `state "Label" as id`, and `id : Description` (sets the label when unset, or appends a new line when a label or description is already present), with HTML entity and `<br>` decoding.
+- Pseudo-states: `[*]` start and end markers scoped per enclosing composite (and root), plus `state id <<choice>>`, `<<fork>>`, and `<<join>>` (and `[[choice]]`, `[[fork]]`, `[[join]]`).
+- Nested composite states (`state id { ... }`, `state "Label" as id { ... }`, and single-line `state id {}`), including empty composites, transitions to and from composite borders, and promoting a previously referenced state into a composite without leaving a duplicate leaf node.
+- Transitions `A --> B` and `A --> B : label` (optional whitespace around `-->` and `:`), including self-loops and parallel transitions.
+- Inline (`note left|right of X : text`) and multi-line (`note left|right of X` ... `end note`) notes, case-insensitive. Targeting an unseen identifier implicitly creates that state (and attaches to the composite box if it is later declared as a composite). Multiple notes on the same side of one target stack vertically, and the scene shifts and expands to keep all coordinates non-negative and within bounds.
+- Safe ignoring of `accTitle:`, `accDescr:`, multi-line `accDescr { ... }`, and `classDef` / `class` / `style` lines.
+- Layout lowers `StateDiagram` into the flowchart Sugiyama layout and edge router, compacts pseudo-state markers (filled circle for start, bullseye double circle for end, diamond for choice, solid bar for fork/join), and enforces the same `Limits` bounds (`max_nodes` for leaf states and pseudo-states, `max_edges` for transitions plus notes, `max_subgraphs` and `max_depth` for composite states).
+
 ## Public API
 
-- `parse`, `parse_with_limits`, `parse_flowchart`, `parse_sequence`: parse source text into a `Diagram`, `Flowchart`, or `Sequence` with structured `Error` values and bounded `Limits`.
+- `parse`, `parse_with_limits`, `parse_flowchart`, `parse_sequence`, `parse_state`: parse source text into a `Diagram`, `Flowchart`, `Sequence`, or `StateDiagram` with structured `Error` values and bounded `Limits`.
 - `may_draw`: cheap source check for whether a streaming preview is ready to draw.
-- `layout`, `layout_with`, `layout_flowchart`, `layout_sequence`: lay out a diagram into a `Scene` using a `Style` (and a caller-supplied `TextMeasure` via `layout_with` / `layout_flowchart` / `layout_sequence`).
+- `layout`, `layout_with`, `layout_flowchart`, `layout_sequence`, `layout_state`: lay out a diagram into a `Scene` using a `Style` (and a caller-supplied `TextMeasure` via `layout_with` / `layout_flowchart` / `layout_sequence` / `layout_state`).
+- `StateDiagram` and its companion types (`StateDiagram.Node`, `StateDiagram.NodeKind`, `StateDiagram.Composite`, `StateDiagram.Transition`, `StateDiagram.Note`, `StateDiagram.NotePosition`).
 - `to_svg`, `to_svg_bare`, `render_svg`, `render_svg_bare`, `render_svg_with`: export a `Scene` as a standalone SVG document or a bare SVG fragment.
 - `TextMeasure`, `HeadlessMeasure`: zero-FFI text measurement trait and deterministic headless implementation.
 - `Style.dark`, `Style.light`: built-in dark and light palettes.
@@ -84,6 +97,6 @@ The planned adapter maps the `Scene` IR onto `pkg/ui` as follows:
 
 ## Limitations
 
-- Only flowcharts (`flowchart`, `flowchart-v2`, and `graph` headers) parse. Other diagram kinds, such as `sequenceDiagram`, `stateDiagram-v2`, `classDiagram`, and `erDiagram`, fail with `Error.UnsupportedDiagram`, and `may_draw` returns `false` for them.
+- Only flowcharts (`flowchart`, `flowchart-v2`, and `graph`), sequence diagrams (`sequenceDiagram`), and state diagrams (`stateDiagram` and `stateDiagram-v2`) parse. Other diagram kinds, such as `classDiagram` and `erDiagram`, fail with `Error.UnsupportedDiagram`, and `may_draw` returns `false` for them.
 - No streaming scene caches; each `layout` call lays out the whole diagram.
 - No Unicode or ANSI terminal cell output; `Scene` and SVG are the only outputs.
