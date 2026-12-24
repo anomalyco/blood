@@ -2,6 +2,8 @@ package org.bloodlang.ui;
 
 import android.content.Context;
 import android.graphics.Insets;
+import android.hardware.display.DisplayManager;
+import android.view.Display;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -31,7 +33,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 /** Load the application's Blood library before constructing this view. */
-public final class BloodView extends FrameLayout implements SurfaceHolder.Callback {
+public final class BloodView extends FrameLayout implements SurfaceHolder.Callback, DisplayManager.DisplayListener {
     private static native long open(Context context, byte[] state, boolean encoded, boolean translucent);
     private static native android.graphics.Typeface typeface(long token, int face);
     private static native void close(long token);
@@ -153,6 +155,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
     @Override protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        getContext().getSystemService(DisplayManager.class).registerDisplayListener(this, main);
         if (thread == null) {
             thread = new HandlerThread("BloodView");
             thread.start();
@@ -181,6 +184,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         boolean[] live = surfaceLive;
         Handler owner = worker;
         ready = true;
+        target = surface;
+        refreshRate();
         owner.post(() -> {
             cancelTouch(System.nanoTime());
             synchronized (live) {
@@ -216,6 +221,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     @Override public void surfaceDestroyed(SurfaceHolder holder) {
         ready = false;
         stopFrames();
+        target = null;
+        voted = 0;
         synchronized (surfaceLive) {
             surfaceLive[LIVE] = false;
             long end = android.os.SystemClock.uptimeMillis() + 400;
@@ -291,6 +298,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         pendingKeys.clear();
         changingFocus = false;
         ready = visible = inFlight = false;
+        getContext().getSystemService(DisplayManager.class).unregisterDisplayListener(this);
         super.onDetachedFromWindow();
     }
 
@@ -361,6 +369,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     @Override protected void onConfigurationChanged(android.content.res.Configuration config) {
         super.onConfigurationChanged(config);
         if (worker != null) reportTextScale();
+        refreshRate();
     }
 
     private void updateEdges(WindowInsets current) {
@@ -605,6 +614,60 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         });
     }
 
+    // UI thread. Only vote on the Vulkan surface, never change the window mode.
+    private Surface target;
+    private float voted;
+    private boolean touching, flinging, animating, boosting, boostAnimations = true;
+    private final Runnable releaseRate = () -> vote(0);
+
+    /** UI thread: disable while only decorative animation needs ticks. */
+    public void setBoostAnimations(boolean enabled) {
+        boostAnimations = enabled;
+        updateRate();
+    }
+
+    private void updateRate() {
+        if (!visible || !ready || target == null || Build.VERSION.SDK_INT < 30) return;
+        boolean active = touching || flinging || (animating && boostAnimations);
+        if (active == boosting) return;
+        boosting = active;
+        if (active) {
+            main.removeCallbacks(releaseRate);
+            refreshRate();
+        } else {
+            main.postDelayed(releaseRate, 250);
+        }
+    }
+
+    private void refreshRate() {
+        Display display = getDisplay();
+        if (!boosting || display == null) return;
+        Display.Mode current = display.getMode();
+        float peak = current.getRefreshRate();
+        for (Display.Mode mode : display.getSupportedModes()) {
+            if (mode.getPhysicalWidth() == current.getPhysicalWidth()
+                    && mode.getPhysicalHeight() == current.getPhysicalHeight()) {
+                peak = Math.max(peak, mode.getRefreshRate());
+            }
+        }
+        vote(peak);
+    }
+
+    private void vote(float hz) {
+        if (Build.VERSION.SDK_INT < 30 || hz == voted || target == null || !target.isValid()) return;
+        // Two arguments request seamless changes only. AT_LEAST (API 36) is
+        // the UI compatibility value; keep compilation with SDK 30 possible.
+        int compatibility = Build.VERSION.SDK_INT >= 36 && hz > 0 ? 2 : Surface.FRAME_RATE_COMPATIBILITY_DEFAULT;
+        target.setFrameRate(hz, compatibility);
+        voted = hz;
+    }
+
+    @Override public void onDisplayAdded(int id) {}
+    @Override public void onDisplayRemoved(int id) {}
+    @Override public void onDisplayChanged(int id) {
+        refreshRate();
+    }
+
     /** Request a single display tick on the UI thread. */
     public void requestFrame() {
         pending = true;
@@ -614,6 +677,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     private void stopFrames() {
+        main.removeCallbacks(releaseRate);
+        touching = flinging = animating = boosting = false;
+        vote(0);
         clock.removeFrameCallback(frame);
         scheduled = false;
         stopTouch();
@@ -648,6 +714,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             post(() -> {
                 if (worker != owner) return;
                 if (visible && ready && surfaceLive == live) {
+                    flinging = moving;
+                    animating = pending || (flags & FRAME) != 0;
+                    updateRate();
                     editor.sync(state, density, font);
                     if (afterTab) resumeKeys();
                     if (tree != null) reader.update(tree, density);
@@ -665,6 +734,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private int flingX, flingY;
 
     private void stopTouch() {
+        touching = flinging = false;
+        updateRate();
         if (latestMove != null) {
             latestMove.recycle();
             latestMove = null;
@@ -739,6 +810,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     @Override public boolean onTouchEvent(MotionEvent e) {
         if (!ready) return false;
+        int action = e.getActionMasked();
+        touching = action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL;
+        updateRate();
         if (e.getActionMasked() == MotionEvent.ACTION_MOVE && e.getPointerCount() == 1) {
             if (latestMove != null) {
                 for (int i = 0; i < e.getHistorySize(); i++) {
