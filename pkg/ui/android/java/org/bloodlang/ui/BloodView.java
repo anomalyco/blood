@@ -2,6 +2,7 @@ package org.bloodlang.ui;
 
 import android.content.Context;
 import android.graphics.Insets;
+import android.hardware.SensorManager;
 import android.hardware.display.DisplayManager;
 import android.view.Display;
 import android.os.Build;
@@ -22,7 +23,6 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsAnimation;
 import android.view.WindowInsetsController;
 import android.widget.FrameLayout;
-import android.widget.OverScroller;
 
 import android.view.KeyEvent;
 import java.nio.ByteBuffer;
@@ -53,8 +53,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private static final int PRECISE = 1 << 22;
     private final Choreographer clock = Choreographer.getInstance();
     private final ViewConfiguration config;
-    // OverScroller exposes speed magnitude only. Keep Android's spline per axis.
-    private final OverScroller horizontal, vertical;
+    // OverScroller reads AnimationUtils.currentAnimationTimeMillis(), which falls
+    // back to uptimeMillis() on the render thread and jitters with scheduling.
+    private final FlingAxis horizontal = new FlingAxis(), vertical = new FlingAxis();
     private static final int STOP_FLING = CAPTURE; // SCROLL reply only
     private volatile Handler worker;
     private HandlerThread thread;
@@ -92,8 +93,6 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         this.blending = blending;
         this.surfaceMode = surfaceMode;
         config = ViewConfiguration.get(context);
-        horizontal = new OverScroller(context);
-        vertical = new OverScroller(context);
         SurfaceView canvas = new SurfaceView(context);
         if (surfaceMode == SurfaceMode.TRANSLUCENT) {
             canvas.setZOrderMediaOverlay(true);
@@ -747,8 +746,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     private void cancelTouch(long ns) {
         if (coasting()) {
-            horizontal.forceFinished(true);
-            vertical.forceFinished(true);
+            horizontal.finish();
+            vertical.finish();
             send(SCROLL, PRECISE | CANCELLED << 19, 0, 0, ns, null);
         }
         if (velocity != null) {
@@ -761,13 +760,112 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         dragging = scrolling = scrubbing = false;
     }
 
-    private boolean coasting() {
-        return !horizontal.isFinished() || !vertical.isFinished();
+    // Matches android.widget.OverScroller.SplineOverScroller (and Compose's
+    // AndroidFlingSpline), stepped with Choreographer's nanosecond frame time
+    // so 60/90/120 Hz flings neither jitter on the render thread nor round to 1 ms.
+    private static final class FlingAxis {
+        private static final float INFLEXION = 0.35f;
+        private static final float START_TENSION = 0.5f;
+        private static final float END_TENSION = 1.0f;
+        private static final float P1 = START_TENSION * INFLEXION;
+        private static final float P2 = 1.0f - END_TENSION * (1.0f - INFLEXION);
+        private static final float DECELERATION_RATE = (float)(Math.log(0.78) / Math.log(0.9));
+        private static final int SAMPLES = 100;
+        private static final float[] SPLINE = new float[SAMPLES + 1];
+
+        static {
+            float xMin = 0.0f;
+            for (int i = 0; i < SAMPLES; i++) {
+                float alpha = (float)i / SAMPLES;
+                float xMax = 1.0f;
+                float x, coef;
+                while (true) {
+                    x = xMin + (xMax - xMin) / 2.0f;
+                    coef = 3.0f * x * (1.0f - x);
+                    float tx = coef * ((1.0f - x) * P1 + x * P2) + x * x * x;
+                    if (Math.abs(tx - alpha) < 1e-5f) break;
+                    if (tx > alpha) xMax = x;
+                    else xMin = x;
+                }
+                SPLINE[i] = coef * ((1.0f - x) * START_TENSION + x) + x * x * x;
+            }
+            SPLINE[SAMPLES] = 1.0f;
+        }
+
+        boolean finished = true;
+        int position;
+        private boolean started;
+        private long startNs;
+        private double durationNs;
+        private double distance;
+        private float velocity;
+
+        void fling(int initialVelocity, float density) {
+            finish();
+            if (initialVelocity == 0 || !(density > 0)) return;
+            float friction = ViewConfiguration.getScrollFriction();
+            float physicalCoeff = SensorManager.GRAVITY_EARTH * 39.37f * (density * 160.0f) * 0.84f;
+            double l = Math.log(INFLEXION * Math.abs((double)initialVelocity) / (friction * physicalCoeff));
+            double decelMinusOne = DECELERATION_RATE - 1.0;
+            durationNs = 1_000_000_000.0 * Math.exp(l / decelMinusOne);
+            double total = friction * physicalCoeff * Math.exp(DECELERATION_RATE / decelMinusOne * l);
+            distance = initialVelocity < 0 ? -total : total;
+            if (!(durationNs > 0) || Math.round(distance) == 0) {
+                finish();
+                return;
+            }
+            velocity = initialVelocity;
+            finished = false;
+        }
+
+        void update(long frameNs) {
+            if (finished) return;
+            if (!started) {
+                startNs = frameNs;
+                started = true;
+                return;
+            }
+            long elapsedNs = frameNs - startNs;
+            if (elapsedNs <= 0) return;
+            if (elapsedNs >= durationNs) {
+                position = (int)Math.round(distance);
+                velocity = 0;
+                finished = true;
+                return;
+            }
+            double t = elapsedNs / durationNs;
+            int index = (int)(SAMPLES * t);
+            double distanceCoef = 1.0;
+            double velocityCoef = 0.0;
+            if (index < SAMPLES) {
+                double tInf = (double)index / SAMPLES;
+                double tSup = (double)(index + 1) / SAMPLES;
+                double dInf = SPLINE[index];
+                double dSup = SPLINE[index + 1];
+                velocityCoef = (dSup - dInf) / (tSup - tInf);
+                distanceCoef = dInf + (t - tInf) * velocityCoef;
+            }
+            position = (int)Math.round(distanceCoef * distance);
+            velocity = (float)(velocityCoef * distance * 1_000_000_000.0 / durationNs);
+        }
+
+        float viewportSpeed() {
+            return finished ? 0 : -velocity;
+        }
+
+        void finish() {
+            finished = true;
+            started = false;
+            startNs = 0;
+            durationNs = 0;
+            distance = 0;
+            position = 0;
+            velocity = 0;
+        }
     }
 
-    private static float viewportSpeed(OverScroller axis) {
-        if (axis.isFinished()) return 0;
-        return Math.copySign(axis.getCurrVelocity(), -axis.getFinalX());
+    private boolean coasting() {
+        return !horizontal.finished || !vertical.finished;
     }
 
     private static byte[] speeds(float vx, float vy) {
@@ -776,21 +874,21 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     private void finishFling(long ns) {
-        horizontal.forceFinished(true);
-        vertical.forceFinished(true);
+        horizontal.finish();
+        vertical.finish();
         send(SCROLL, PRECISE | ENDED << 19, 0, 0, ns, null);
     }
 
     private void advanceFling(Handler owner, long ns) {
         if (!coasting()) return;
-        horizontal.computeScrollOffset();
-        vertical.computeScrollOffset();
-        int nextX = horizontal.getCurrX(), nextY = vertical.getCurrX();
+        horizontal.update(ns);
+        vertical.update(ns);
+        int nextX = horizontal.position, nextY = vertical.position;
         if (coasting() && nextX == flingX && nextY == flingY) return;
         int phase = coasting() ? CHANGED : ENDED;
-        byte[] speed = phase == ENDED ? null : speeds(viewportSpeed(horizontal), viewportSpeed(vertical));
+        byte[] speed = phase == ENDED ? null : speeds(horizontal.viewportSpeed(), vertical.viewportSpeed());
         int flags = dispatch(owner, SCROLL, PRECISE | phase << 19,
-                dp(nextX - flingX), dp(nextY - flingY), ns, speed);
+                dp(nextX) - dp(flingX), dp(nextY) - dp(flingY), ns, speed);
         if (phase == CHANGED && ((flags & STOP_FLING) != 0 || (flags & FRAME) == 0)) {
             finishFling(ns);
         }
@@ -924,9 +1022,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                     if ((flags & STOP_FLING) != 0) {
                         finishFling(ns);
                     } else {
-                        horizontal.fling(0, 0, vx, 0, Integer.MIN_VALUE, Integer.MAX_VALUE, 0, 0);
-                        vertical.fling(0, 0, vy, 0, Integer.MIN_VALUE, Integer.MAX_VALUE, 0, 0);
-                        post(this::requestFrame);
+                        horizontal.fling(vx, density);
+                        vertical.fling(vy, density);
+                        if (coasting()) post(this::requestFrame);
+                        else finishFling(ns);
                     }
                 }
             } else send(UP, 0, dp(e.getX()), dp(e.getY()), ns, null);
