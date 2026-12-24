@@ -260,6 +260,10 @@ shortcuts in the focused field. The Activity keeps its own Back callbacks.
 
 ### Screen readers
 
+Call `v.describe_heading()` immediately after `v.text(...)` or `v.text_box(...)`
+to make that text a TalkBack heading. It keeps the same key, style and
+named actions. It has no default click action.
+
 `BloodView` listens for Android accessibility services. `EV_ACCESS` sets
 `ev.a` to 1 when a service requests the tree and 0 when the last one disconnects.
 On this event store the flag returned by `surface.reader_enabled(ev)`.
