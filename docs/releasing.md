@@ -47,7 +47,7 @@ from the AUR or `anomalyco/tap/<tool>` with Homebrew.
 The version is in [`compiler/ir/version.blood`](../compiler/ir/version.blood) and the tag is
 `v<version>`.
 
-1. Bump `compiler/ir/version.blood` and `BLOOD_VERSION` in `.github/workflows/windows.yml`.
+1. Bump `compiler/ir/version.blood` (`.github/workflows/windows.yml` reads it automatically).
 2. Run `sh tools/release-diff.sh`. It lists API changes, commits and breaking changes. Write
    `releases/pending/v<version>.md` from them, 4 KB at most, and check it with
    `blood-dev release-diff --check releases/pending/v<version>.md`.
@@ -75,13 +75,13 @@ To try `blood pkg add` before the tag is public, export `BLOOD_PKG_OFFICIAL_REPO
 | `publish` | Off by default: build and check the archives, publish nothing |
 | `release_sha` | Release an earlier commit on the same branch |
 | `include_linux_arm64` | On by default |
-| `include_windows`, `windows_artifact_run` | Add the experimental Windows archive ([below](#windows)) |
+| `include_windows` | On by default: build and include the experimental Windows x86-64 archive ([below](#windows)) |
 | `open_seed_pr` | On by default: open the pull request in step 4 |
 | `initial_release` | For a check run with no earlier release to compare against |
 | `mirror_tag` | Public repository only, with `publish` off: copy a published tag to the release service without rebuilding it |
 
-A release holds the Linux x86-64, Linux arm64 and macOS arm64 archives, `SHA256SUMS.txt`,
-`UPGRADE.md` (your notes), `api-diff.txt` and `api-sigs.tar.gz`.
+A release holds the Linux x86-64, Linux arm64, macOS arm64 and Windows x86-64 archives,
+`SHA256SUMS.txt`, `UPGRADE.md` (your notes), `api-diff.txt` and `api-sigs.tar.gz`.
 
 ### When a release fails
 
@@ -92,14 +92,11 @@ A release holds the Linux x86-64, Linux arm64 and macOS arm64 archives, `SHA256S
 
 ### Windows
 
-Windows x86-64 is experimental in `0.x`. Run `windows.yml` with `cold_bootstrap=true` on the exact
-commit and branch you will release. It builds the compiler until two stages match, then tests the
-installer. Pass that run to the release, because assets can't be added later:
-
-```sh
-gh workflow run compiler-release.yml --ref dev -f publish=true -f tag=v<version> \
-  -f include_windows=true -f windows_artifact_run=<run-id>
-```
+Windows x86-64 is experimental in `0.x` and is built automatically during `compiler-release.yml`
+by calling `.github/workflows/windows.yml` cold-bootstrap on the release commit (builds the compiler
+until two stages match, verifies the archive, and tests the installer). Both GitHub Releases and
+`anoma.ly/release` (`windows-x64`) include it by default; pass `-f include_windows=false` to omit
+it.
 
 ### Before you change an archive
 
@@ -118,9 +115,10 @@ gh workflow run compiler-release.yml --ref dev -f publish=true -f tag=v<version>
 - `tools/build-linux-compiler-release.sh` documents the Linux build. It links against glibc 2.28,
   so `blood` needs no symbol newer than 2.27.
 
-On Linux with glibc 2.28, Blood can't start a process in another directory, so native tests that
-need their own directory fail with `ENOSYS`; use 2.29 or newer for those. The archive doesn't run
-on musl systems such as Alpine. Programs you build link against your own machine's C library.
+On Linux, glibc 2.28 or earlier lacks `posix_spawn_file_actions_addchdir_np`: `std.sys.Command`
+starts a child in another directory via `fork`, `chdir`, and `execve`; direct `std.sys.actions_dir`
+callers (`bbench`, `bconform`, `scheduler-eval`) get `ENOSYS`. The archive doesn't run on musl
+systems such as Alpine. Programs you build link against your own machine's C library.
 
 ## Security
 
@@ -134,8 +132,9 @@ on musl systems such as Alpine. Programs you build link against your own machine
 ## Use a release in another repository
 
 Pin a compiler with `toolchain: "X.Y.Z"` in the root `workspace.blood` or `package.blood`, and manage
-installed versions with `blood toolchain install|list|default|use`. `install` works on Linux x86-64 and
-macOS arm64. On Windows, install that version into its own folder instead:
+installed versions with `blood toolchain install|list|default|use`. `install` works on macOS arm64 and
+Linux x86-64, and on Linux arm64 if the release has that archive. On Windows, install that version into
+its own folder instead:
 
 ```powershell
 pwsh -File tools/install/install.ps1 -Version X.Y.Z `
