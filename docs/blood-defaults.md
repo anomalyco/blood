@@ -115,10 +115,10 @@ A package you fetch gets nothing until you grant it:
 - **C callbacks:** a fetched package may define `@export` or `@c_fn` functions only if you list each
   exact name in `allow_callbacks`.
 
-`package.lock` pins the contents of every fetched package. Blood refuses a copy in `.blood/pkgs/`
-if any pinned file changes or disappears. If the only difference is extra files, such as
-`.DS_Store`, Blood can replace the whole copy from the verified cache on macOS and Linux.
-Keep your own files outside these directories.
+`package.lock` pins every fetched package's contents. Blood verifies and reads fetched packages
+directly from the read-only per-user package cache (`~/.cache/blood/v1/pkgs`,
+`%LOCALAPPDATA%\blood\cache\v1\pkgs` on Windows) without copying them into the checkout, and
+refuses any entry that does not match the lock.
 
 ### Using a dependency's C service
 
