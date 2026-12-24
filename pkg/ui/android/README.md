@@ -113,6 +113,15 @@ Escape down and up on the app thread. Android can decide where Back goes
 even if that thread is busy. At the root, omit the bit so Android handles
 leaving the Activity with its normal animation.
 
+For interactive previews, return `ui.android.REQ_BACK_PREVIEW` instead of
+`REQ_BACK` until the layer closes. Handle `ui.android.EV_BACK` on the app
+thread. On Android 14+ a swipe sends `BACK_START`, then `BACK_PROGRESS`,
+then `BACK_CANCEL` or `BACK_COMMIT` in `mods`. The progress is
+`a.to_f32() / 10000.0` and `b` is the swipe edge (0 left, 1 right).
+Restore the layer on cancel. Dismiss it only on commit, which can also
+arrive alone with edge -1 for buttons and older Android versions. These
+callbacks replace the Escape pair. Request a frame for each visual update.
+
 ### NativeActivity
 
 Back arrives as Escape, so the `v.key(.Escape, ui.Mods {}, .CloseDialog)` that closes a dialog on desktop also closes it here. When no binding or `on_input` handler uses the press, Android gets it and leaves the activity. The answer travels in `REQ_HANDLED`, which `Surface.requests` sets for you; a `blood_android_event` that builds its reply by hand must set it too. A Back that ends in `cmds.quit()` also goes to Android, so the activity closes with the scene. While the soft keyboard is open, Back closes the keyboard first and the app doesn't see it.
