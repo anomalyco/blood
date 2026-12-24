@@ -342,17 +342,35 @@ priv fn cow_expose_all(mut bits: buf<bool>) -> bool {
     true
 }
 
-/// Propagates any set bit in `bits` to other slots sharing the same non-empty `SlotStorage.Ptr` name.
-priv fn cow_spread_joined_ptr(frame: ValueFrame, mut bits: buf<bool>) {
+/// Marks `slot` in `bits` (reusing [[mark_slot]]), or saturates every slot and returns `true`
+/// when `slot` is out of range.
+priv fn cow_mark_exposed_slot(mut bits: buf<bool>, slot: u32) -> bool {
+    if slot.to_u64() >= bits.len() { return cow_expose_all(mut bits) }
+    mark_slot(mut bits, slot)
+    false
+}
+
+/// Propagates exposure across [[cow_same_storage]] aliases. Any exposed indirect/view slot
+/// (`IndirectPtr` / `SsaView`, such as an H4 `LendingTemp` borrowing another slot) or a frame
+/// shorter than `bits` saturates every slot so aliasing lenders fail closed. Exposed `Ptr` slots
+/// mark matching non-empty `Ptr` names and indirect/view slots without transitively saturating
+/// unrelated `Ptr` slots.
+priv fn cow_spread_exposed_aliases(frame: ValueFrame, mut bits: buf<bool>) {
     let n = bits.len()
-    let any = for si in 0u64..n { if bits.get(si) { break true } } else { false }
-    if !any || frame.slots.len() < n { return }
+    let any = false
     for si in 0u64..n {
         if !bits.get(si) { continue }
-        let .Ptr { name: sn } = frame.slots[si] else { continue }
-        if sn.len() == 0u64 { continue }
+        any = true
+        if frame.slots.len() < n || !(frame.slots[si] is .Ptr { .. } | .SsaSlice { .. }) {
+            let _ = cow_expose_all(mut bits)
+            return
+        }
+    }
+    if !any { return }
+    for si in 0u64..n {
+        if !bits.get(si) || !(frame.slots[si] is .Ptr { .. }) { continue }
         for sj in 0u64..n {
-            if !bits.get(sj) && frame.slots[sj] is .Ptr { name: tn } && tn == sn {
+            if !bits.get(sj) && cow_same_storage(frame, si.to_u32(), sj.to_u32()) {
                 bits.set(sj, true)
             }
         }
@@ -367,51 +385,21 @@ priv fn cow_is_call_exposed(exposed: buf<bool>, ns: u64, slot: u32) -> bool {
     su >= ns || exposed.len() < ns || exposed.len() - ns < ns || exposed.get(su) || exposed.get(ns + su)
 }
 
-/// Marks any slot backing `reg`'s homed cell when `reg` crosses a potentially escaping pointer
+/// Marks the slot backing `reg`'s homed cell when `reg` crosses a potentially escaping pointer
 /// argument, returning `true` when it fails closed across every slot in `call_bits`.
-priv fn cow_expose_reg_home(frame: ValueFrame, ops: Vec<BirOp>, base: u64, j: u64, reg: u32, mut call_bits: buf<bool>) -> bool {
-    let cur = reg
-    let hi = j
-    for _step in 0u64..16u64 {
-        let cu = cur.to_u64()
-        if cu >= frame.homes.len() { return cow_expose_all(mut call_bits) }
-        match frame.homes[cu] {
-            .ScratchAlloca | .Dead => return false
-            .BorrowedPtr { slot } | .BorrowPlace { slot } | .DestPlace { slot, .. } => {
-                mark_slot(mut call_bits, slot)
-                return false
-            }
-            .DestField { parent, .. } => { cur = parent }
-            .InlinePlace => {
-                let found = false
-                let next_reg = cur
-                let next_hi = hi
-                for off in 0u64..hi {
-                    let pj = hi - 1u64 - off
-                    let pk = base + pj
-                    if pk >= ops.len() { return cow_expose_all(mut call_bits) }
-                    match ops[pk] {
-                        .LoadPlace { dst, place } if dst == cur => {
-                            mark_slot(mut call_bits, place.root)
-                            return false
-                        }
-                        .ExtractEnumField { dst, src, .. } if dst == cur => {
-                            next_reg = src
-                            next_hi = pj
-                            found = true
-                            break
-                        }
-                        _ => ()
-                    }
-                }
-                if !found { return cow_expose_all(mut call_bits) }
-                cur = next_reg
-                hi = next_hi
-            }
-            _ => return cow_expose_all(mut call_bits)
-        }
+/// `InlinePlace` is excluded from call uses by H5 (`home/place_spans.blood`), and `DestField` /
+/// `DestSret` / `DestBuf` are backed by enclosing destinations; all fail closed here rather than
+/// duplicating `inline_chain_root`.
+priv fn cow_expose_reg_home(frame: ValueFrame, reg: u32, mut call_bits: buf<bool>) -> bool {
+    let cu = reg.to_u64()
+    if cu >= frame.homes.len() { return cow_expose_all(mut call_bits) }
+    match frame.homes[cu] {
+        .ScratchAlloca | .Dead => false
+        .BorrowedPtr { slot } | .BorrowPlace { slot } | .DestPlace { slot, .. } =>
+            cow_mark_exposed_slot(mut call_bits, slot)
+        .DestField { .. } | .InlinePlace { .. } | .DestSret | .DestBuf { .. } =>
+            cow_expose_all(mut call_bits)
     }
-    cow_expose_all(mut call_bits)
 }
 
 /// Computes the two-lane slot exposure table cached opaquely by `body/function.blood` (keeping
@@ -419,16 +407,19 @@ priv fn cow_expose_reg_home(frame: ValueFrame, ops: Vec<BirOp>, base: u64, j: u6
 /// - `[0..ns)` — direct exposure (`AtomicAddr`, `CCall`, `MakeStackFn`, atomics, `RtBindBorrow`,
 ///   `RtSliceFromParts`, `BeginEdit`/`CommitEdit`). Blocks recording and loop hoisting outright.
 /// - `[ns..2*ns)` — call/lend exposure (`Lend`/`LendPlace`, `CallFn`, and direct `Call` args
-///   whose cached `FnAbi.escape` is not proven `PtrEscape.Cannot`, reusing [[escape_at]],
-///   [[mark_slot]], and [[by_place_escapes]] from `home/escape.blood` without mutating `abi`;
-///   uncached callees fail closed). Checked only by [[cow_call_preserves_key]] so an earlier
-///   external call does not suppress CoW dedup between subsequent call-free writes, while any
-///   later `Call` (which could write a captured `AtomicAddr` via `CellStore`) fails closed.
-/// A `setjmp`-family `CCall` saturates both lanes. Both lanes propagate across joined `Ptr` slots.
+///   whose cached `FnAbi.escape` is not proven `PtrEscape.Cannot`, reusing [[escape_at]] and
+///   [[mark_slot]] without mutating `abi`; uncached callees, out-of-range slots, and non-scalar /
+///   non-coerced `ByValue` borrowed/enclosing homes fail closed via [[cow_expose_reg_home]]).
+///   Checked only by [[cow_call_preserves_key]] so an earlier external call does not suppress
+///   CoW dedup between subsequent call-free writes, while any later `Call` (which could write a
+///   captured `AtomicAddr` via `CellStore`) fails closed.
+/// A `setjmp`-family `CCall` saturates both lanes. Both lanes propagate via
+/// [[cow_spread_exposed_aliases]] (saturating when an indirect/view slot or short frame is hit).
 priv fn cow_build_exposed_slots(f: BirFunction, abi: AbiMemo, frame: ValueFrame, ops: Vec<BirOp>, start: buf<u64>) -> buf<bool> {
     let ns = f.slots.len()
     let hard: buf<bool> = std.buf.filled(ns, false)
     let call_bits: buf<bool> = std.buf.filled(ns, false)
+    let hard_all = false
     let call_all = false
     let defs: Vec<u32> = Vec.new()
     let reads: Vec<u32> = Vec.new()
@@ -441,37 +432,39 @@ priv fn cow_build_exposed_slots(f: BirFunction, abi: AbiMemo, frame: ValueFrame,
             let op = ops[base + j]
             if inst.ownership is .Some(own) {
                 match own {
-                    .BeginEdit { access, .. } | .CommitEdit { access, .. } => mark_slot(mut hard, access_place(access).root)
-                    .Lend { access, .. } => if !call_all { mark_slot(mut call_bits, access_place(access).root) }
+                    .BeginEdit { access, .. } | .CommitEdit { access, .. } =>
+                        if !hard_all && cow_mark_exposed_slot(mut hard, access_place(access).root) { hard_all = true }
+                    .Lend { access, .. } =>
+                        if !call_all && cow_mark_exposed_slot(mut call_bits, access_place(access).root) { call_all = true }
                     _ => ()
                 }
             }
             match op {
-                .AtomicAddr { place, .. } => mark_slot(mut hard, place.root)
-                .LendPlace { place, .. } => if !call_all { mark_slot(mut call_bits, place.root) }
+                .AtomicAddr { place, .. } =>
+                    if !hard_all && cow_mark_exposed_slot(mut hard, place.root) { hard_all = true }
+                .LendPlace { place, .. } =>
+                    if !call_all && cow_mark_exposed_slot(mut call_bits, place.root) { call_all = true }
                 .Call { callee, args, .. } if !call_all => {
                     let opt_abi = abi.fn_abis.lookup(callee)
                     for i in 0u64..args.len() {
                         if opt_abi is .Some(fa) && escape_at(fa, i) is .Cannot { continue }
-                        match args[i] {
-                            .ByPlace { place, .. } => mark_slot(mut call_bits, place.root)
+                        let sat = match args[i] {
+                            .ByPlace { place, .. } => cow_mark_exposed_slot(mut call_bits, place.root)
                             .ByValue { reg, .. } => {
                                 let by_val = opt_abi is .Some(fa) && i < fa.params.len() && fa.params[i] is .Scalar { .. } | .Coerced
-                                if !by_val && cow_expose_reg_home(frame, ops, base, j, reg, mut call_bits) {
-                                    call_all = true
-                                    break
-                                }
+                                !by_val && cow_expose_reg_home(frame, reg, mut call_bits)
                             }
                         }
+                        if sat { call_all = true; break }
                     }
                 }
                 .CallFn { args, .. } if !call_all => {
-                    by_place_escapes(args, mut call_bits)
                     for arg in args {
-                        if arg is .ByValue { reg, .. } && cow_expose_reg_home(frame, ops, base, j, reg, mut call_bits) {
-                            call_all = true
-                            break
+                        let sat = match arg {
+                            .ByPlace { place, .. } => cow_mark_exposed_slot(mut call_bits, place.root)
+                            .ByValue { reg, .. } => cow_expose_reg_home(frame, reg, mut call_bits)
                         }
+                        if sat { call_all = true; break }
                     }
                 }
                 .MakeStackFn { .. } | .CCall { .. } | .AtomicStore { .. } | .AtomicRmw { .. }
@@ -480,16 +473,20 @@ priv fn cow_build_exposed_slots(f: BirFunction, abi: AbiMemo, frame: ValueFrame,
                     if op is .CCall { sig, .. } && is_setjmp_sym(sig.symbol) {
                         return std.buf.filled(ns * 2u64, true)
                     }
-                    defs.clear(); reads.clear(); slots.clear()
-                    home_push_operands(op, mut defs, mut reads, mut slots)
-                    for s in slots { mark_slot(mut hard, s) }
+                    if !hard_all {
+                        defs.clear(); reads.clear(); slots.clear()
+                        home_push_operands(op, mut defs, mut reads, mut slots)
+                        for s in slots {
+                            if cow_mark_exposed_slot(mut hard, s) { hard_all = true; break }
+                        }
+                    }
                 }
                 _ => ()
             }
         }
     }
-    cow_spread_joined_ptr(frame, mut hard)
-    if !call_all { cow_spread_joined_ptr(frame, mut call_bits) }
+    if !hard_all { cow_spread_exposed_aliases(frame, mut hard) }
+    if !call_all { cow_spread_exposed_aliases(frame, mut call_bits) }
     for si in 0u64..ns { hard.push(call_bits.get(si)) }
     hard
 }
@@ -667,7 +664,7 @@ priv fn cow_home_preserves_root(frame: ValueFrame, reg: u32, root: u32) -> bool 
     match frame.homes[ru] {
         .ScratchAlloca | .Dead => true
         .DestPlace { slot, .. } | .BorrowedPtr { slot } | .BorrowPlace { slot } => !cow_same_storage(frame, slot, root)
-        _ => false
+        .DestField { .. } | .InlinePlace { .. } | .DestSret | .DestBuf { .. } => false
     }
 }
 
