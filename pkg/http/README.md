@@ -5,7 +5,7 @@
 
 WebSocket handshakes use `std.crypto` even without TLS.
 
-`pkg/http` provides HTTP/1.1 and HTTP/2 clients and servers, HPACK, TLS 1.3 over `pkg/tls`, routing, forms, cookies, HTML and SSE, all in Blood over `std`, `pkg/tls`, `pkg/tls/io` and `pkg/schedule`; `Conn`, `Reader`, `H2Conn` and `Hpack` operate on bytes without sockets, clocks or randomness.
+`pkg/http` provides HTTP/1.1 and HTTP/2 clients and servers, HPACK, TLS 1.3 over `pkg/tls`, routing, forms, cookies, HTML and SSE, all in Blood over `std`, `pkg/html`, `pkg/tls`, `pkg/tls/io` and `pkg/schedule`; `Conn`, `Reader`, `H2Conn` and `Hpack` operate on bytes without sockets, clocks or randomness.
 
 ## HTTP/1.1 client
 
@@ -203,7 +203,7 @@ Call `socket.next(deadline)` until streams complete; match replies by stream ID.
 
 ## TLS 1.3, package shape and tests
 
-TLS 1.3 comes from `pkg/tls` and `pkg/tls/io`, used by `ClientFetch`, `HttpStream` (via `http.Tls`/`http.tls.Live`), `H2Socket`, `http.accept_tls` and `BoundServer.run_tls`/`run_tls_on_signals`; `http.TlsNone` omits native TLS. `pkg/http` declares `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` and depends on `schedule`, `tls` and `tls.io`. Explore with `blood map pkg/http` / `blood show <sym>`.
+TLS 1.3 comes from `pkg/tls` and `pkg/tls/io`, used by `ClientFetch`, `HttpStream` (via `http.Tls`/`http.tls.Live`), `H2Socket`, `http.accept_tls` and `BoundServer.run_tls`/`run_tls_on_signals`; `http.TlsNone` omits native TLS. `pkg/http` declares `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` and depends on `html`, `schedule`, `tls` and `tls.io`. Explore with `blood map pkg/http` / `blood show <sym>`.
 
 ```sh
 blood test pkg/http/

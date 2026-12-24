@@ -8,7 +8,7 @@ C build: `Ffi.{common,macos,linux,windows}` `Link`s: `c_sources`, `include_dirs`
 
 `extern service Name { fn op(p: T) -> R = "c_symbol"; }`
 
-- `[T]`/`mut [T]`: `(ptr, size_t)`; `@ptr [T]`/`Option<[T]>`: flat `T *` (`None` -> `NULL`).
+- `x: [T]`/`mut x: [T]`: `(ptr, size_t)`. `@ptr x: [T]`, `@ptr mut x: [T]` and `@ptr x: Option<[T]>`: flat `T *` (`.None` is `NULL`).
 - Flat `@repr(C)` structs/tagged enums: `s: S` is `const S *`, `mut s: S` `S *`, `move s: S` `S` by value (`NSRange`); `@repr(transparent)` by value unless `mut`; returns by value (`@export` too).
 - A buffer is freed after its last use, even if C still holds its address. To keep it until the block ends, write `defer keep(v)`, where `priv fn keep<T>(_v: T) {}`.
 - `std.ffi.CStr`: NUL-terminated `const char *`; `c"..."` static; `from_str`/`from_bytes` need `std.mem.Arena`, fail `std.Malformed` on NUL.
@@ -19,11 +19,11 @@ C build: `Ffi.{common,macos,linux,windows}` `Link`s: `c_sources`, `include_dirs`
 
 ## Exports: `@export`, `@c_fn`
 
-`@export("f") pub fn f(s: [u8], mut e: [u8]) -> i32`: non-generic, no `fails`, `needs` only non-`@indirect` `extern service`s. Wire `provide { L }` in a needs-free local-FFI export (nest `std.Unsafe` if needed).
+`@export("f") pub fn f(s: [u8], mut e: [u8]) -> i32`: non-generic, no `fails`, `needs` only non-`@indirect` `extern service`s. One without `needs` can wire `provide { L }` itself (nest `std.Unsafe` if needed), except in a fetched package. In Blood, only `main`, a test or another such export of the package can call it, so put shared code in a plain `fn`.
 
 - `[T]`/`mut [T]`: `(ptr, size_t)`; `(NULL, 0)` empty, `(NULL, n>0)` traps; `mut` disjoint. No slice returns: `Ptr<u8>` + `mut u32`, or pack `u64`.
 - Only `@c_fn` callbacks marked `signal_safe: true` can be signal handlers.
-- A null `CStr` traps on entry, including wasm32; use `Option<CStr>` if nullable. Native `staticlib`/`cdylib` entries (except `signal_safe`) return zero on trap. Check `blood_last_trap_code()` immediately on the same thread (0 = success).
+- `NULL` for a `CStr`, `std.ffi.Ptr`, `std.ffi.MutPtr` or struct traps on entry, including wasm32. If C may pass `NULL`, write `p: Option<std.ffi.Ptr<T>>` (`MutPtr` and `CStr` too). Native `staticlib`/`cdylib` entries (except `signal_safe`) return zero on trap. Check `blood_last_trap_code()` immediately on the same thread (0 = success).
 
 ## `abi.C`, `bind.Pack`
 

@@ -10,7 +10,7 @@ Syntax grammars and editor extensions for Blood.
 | `editors/textmate/` | TextMate grammar (`source.blood` in `blood.tmLanguage.json`), `language-configuration.json`, VS Code extension manifest (`package.json`), `README.md`, and `LICENSE`. |
 | `editors/sublime/` | Sublime Text XML plist grammar (`blood.tmLanguage`, generated from `editors/textmate/blood.tmLanguage.json` with `fileTypes: ["blood"]`) and `README.md`. |
 | `editors/zed/` | Zed extension (`extension.toml`) and language configuration (`languages/blood/`). The `*.scm` query files are plain byte-identical copies of `editors/tree-sitter/queries/`. |
-| `editors/nvim/` | Neovim filetype detection (`ftdetect/blood.lua`) and `nvim-treesitter` setup instructions (`README.md`). |
+| `editors/nvim/` | Neovim filetype detection (`ftdetect/blood.lua`), `nvim-treesitter`, and `blood lsp` setup instructions (`README.md`). |
 
 ## Tree-sitter
 
@@ -68,4 +68,4 @@ To test locally in Zed:
 
 ## Neovim
 
-See [editors/nvim/README.md](./nvim/README.md) for filetype detection (`ftdetect/blood.lua`) and `nvim-treesitter` registration.
+See [editors/nvim/README.md](./nvim/README.md) for filetype detection (`ftdetect/blood.lua`), `nvim-treesitter` registration, and `blood lsp` setup.

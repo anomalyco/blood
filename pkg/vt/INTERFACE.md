@@ -109,20 +109,33 @@ pub fn screen_reflow_resize(
   trim trailing blank rows below the cursor and retain the last `new_rows` emitted rows so `scrollback_len() == 0`).
 
 ### 3.2 `marks` (`pkg/vt/protocol/marks.blood`)
-- `MAX_PROMPT_MARKS = 2000`. Entries stay sorted in ascending `(abs_row, col, seq)` order so navigation
-  stays exact after backward cursor motion, while insertion sequence `seq` tracks chronological age.
-- `PromptMarks.record(mut m, mark)`: inserts `mark` in sorted order, replacing an existing mark with the same
-  `(abs_row, col)` and phase kind in place (keeping distinct phase kinds); if `len() == MAX_PROMPT_MARKS`,
-  drops the chronologically oldest `seq` entry first.
+- `MAX_PROMPT_MARKS = 2000`. Entries live in a ring buffer sorted in ascending `(abs_row, col, seq)` order (prior to `u64`
+  rollover) so navigation stays exact after backward cursor motion, while nonzero insertion sequence `seq` (starting at `1`,
+  skipping `0` on `u64` rollover) tracks chronological age. Eviction and `remap` sorting compare unsigned `seq` values, and
+  `record` places new or replaced marks at the end of their `(abs_row, col)` group, so chronological eviction and ascending
+  `seq` order at equal coordinates are not guaranteed across `u64` rollover.
+- `PromptMarks.record(mut m, mark)`: inserts `mark` in sorted order. When an entry with the same `(abs_row, col)` and phase
+  kind already exists, replaces it at the end of its `(abs_row, col)` group (keeping distinct phase kinds and clearing its
+  associated exit code) without evicting; only a new insertion when `len() == MAX_PROMPT_MARKS` drops the entry with the
+  smallest unsigned `seq` first (chronologically oldest prior to rollover). Recording `.Output { exit_code: .Some(code) }`
+  also attaches `code` as the latest explicit exit code on the most recently recorded `.Prompt` entry if it is still
+  retained, before any insertion or eviction (matching by `seq`; guaranteed prior to `u64` rollover).
 - `PromptMarks.evict_before(mut m, evicted_rows)`: called automatically by `ops.blood` (`screen_scroll_up_ext`, `ED 3`)
   and `Terminal.clear_scrollback` whenever rows are evicted from the front of `PageList` (only when `len() > 0`).
   No-op when `evicted_rows == 0` or empty. Drops entries with `abs_row < evicted_rows`; subtracts `evicted_rows` from survivors.
 - `PromptMarks.remap(mut m, targets: [Option<MarkTarget>])`: `targets.len() == m.len()` (if shorter, treat missing as `.None`).
-  Replaces `(abs_row, col, row_id)` for `.Some(t)`, drops `.None` entries, preserves `phase`, and re-sorts
-  into ascending `(abs_row, col, seq)` order if remapping reordered any entries.
-- `PromptMarks.get(m, idx)`: returns `m.entries.get_cloned(idx)`.
+  Replaces `(abs_row, col, row_id)` for `.Some(t)`, drops `.None` entries, preserves `phase`, `seq`, and associated
+  prompt exit codes, and re-sorts into ascending `(abs_row, col, seq)` order if remapping reordered any entries.
+- `PromptMarks.get(m, idx)`: returns the `PromptMark` at sorted `(abs_row, col, seq)` index `idx`, or `.None` if out of bounds.
+- `PromptMarks.exit_code_at(m, index)`: returns the latest explicit `OSC 133 ; D ; <code>` exit code associated
+  chronologically (prior to `u64` rollover) with the `.Prompt` entry at sorted `index`, or `.None` for non-`.Prompt` entries (including `.Output`,
+  whose own code lives on `PromptPhase.Output`), unfinished prompts, and out-of-bounds `index`.
+- `PromptMarks.sequence_at(m, index)`: returns the emission sequence number `seq` of the mark at sorted `index`, or `.None`
+  if out of bounds.
 - `PromptMarks.prev_prompt(m, abs_row)`: returns the largest `e.abs_row < abs_row` where `e.phase is .Prompt`, else `.None`.
 - `PromptMarks.next_prompt(m, abs_row)`: returns the smallest `e.abs_row > abs_row` where `e.phase is .Prompt`, else `.None`.
+- `Terminal.prompt_marks(t) -> view PromptMarks from { t }`: borrows the active screen's `PromptMarks` in sorted
+  `(abs_row, col, seq)` order.
 
 ### 3.3 `snapshot` (`pkg/vt/snapshot.blood`)
 ```blood
