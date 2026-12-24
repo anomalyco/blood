@@ -604,6 +604,92 @@ priv fn fast_agg_hdr_miss(page: [u8], body: u64, total: u64, need: u64,
 /// first row the general loop must handle (keeping `has_last`/`last_id` and
 /// `regs` untouched for it) or at the end of the leaf. Caller keeps `ft.need`
 /// constant across calls sharing `hc`.
+/// Reverts already-applied `COUNT`/`SUM`/`TOTAL`/`AVG` terms `0..applied` for
+/// a row that bailed on term `applied` (non-integer value or `i64` overflow).
+@cold @overflow(wrap)
+priv fn fast_agg_undo_sums(page: [u8], u: u64, body: u64, rowid: i64, types: u64, offs: u64,
+                           ft: FastAggTerms, applied: u64, mut sums: [i64; 8], mut counts: [u64; 8]) {
+    for ti in 0..applied {
+        let op = ft.op[ti]
+        if op == 0 {
+            counts[ti] -= 1
+            continue
+        }
+        let sl = ft.slot[ti]
+        let v = rowid
+        if sl != RANGE_ROWID {
+            let sh = (sl.to_u64() & 7) << 3
+            let st = ((types >> sh) & 0xff).to_u8()
+            if st == 0 { continue }
+            if op > 1 {
+                v = fast_page_int_short(page, u, body + ((offs >> sh) & 0xff), st)
+            }
+        }
+        if op > 1 { sums[ti] -= v }
+        counts[ti] -= 1
+    }
+}
+
+/// Two-pass fold for rows whose term list includes `MIN` or `MAX` (`op >= 5`),
+/// kept out of the single-pass `COUNT`/`SUM` loop so `regs` stays untouched on
+/// bail without widening register pressure.
+@inline(never) @overflow(wrap)
+priv fn fast_agg_fold_minmax_row(page: [u8], u: u64, body: u64, rowid: i64, types: u64, offs: u64,
+                                 ft: FastAggTerms, n_terms: u64, mut regs: [IntAcc; 8]) -> bool {
+    let staged = [0i64; 8]
+    let skip_mask = 0u64
+    for ti in 0..n_terms {
+        let op = ft.op[ti]
+        if op == 0 { continue }
+        let sl = ft.slot[ti]
+        let v = rowid
+        if sl != RANGE_ROWID {
+            let sh = (sl.to_u64() & 7) << 3
+            let st = ((types >> sh) & 0xff).to_u8()
+            if st == 0 { skip_mask = skip_mask | (1u64 << ti); continue }
+            if st == 7 || st > 9 { return false }
+            if op == 1 { continue }
+            v = fast_page_int_short(page, u, body + ((offs >> sh) & 0xff), st)
+        } else if op == 1 {
+            continue
+        }
+        if op <= 4 {
+            let cur = regs[ti].isum
+            let nxt = cur + v
+            if ((cur ^ nxt) & (v ^ nxt)) < 0 { return false }
+            staged[ti] = nxt
+        } else {
+            staged[ti] = v
+        }
+    }
+    for ti in 0..n_terms {
+        if (skip_mask & (1u64 << ti)) == 0 {
+            let op = ft.op[ti]
+            if op <= 1 {
+                regs[ti].count += 1
+            } else if op <= 4 {
+                regs[ti].isum = staged[ti]
+                regs[ti].count += 1
+            } else {
+                let v = staged[ti]
+                if op == 5 {
+                    match regs[ti].best {
+                        .Some(b) => if v < b { regs[ti].best = .Some(v) },
+                        .None => regs[ti].best = .Some(v),
+                    }
+                } else {
+                    match regs[ti].best {
+                        .Some(b) => if v > b { regs[ti].best = .Some(v) },
+                        .None => regs[ti].best = .Some(v),
+                    }
+                }
+                regs[ti].count += 1
+            }
+        }
+    }
+    true
+}
+
 @overflow(wrap)
 priv fn fast_agg_leaf_int(page: [u8], first: u64, content: u64, start: u64, end: u64, bounded: bool,
                   lo: i64, hi: i64, ung_ready: bool, fp: FastAggPreds, ft: FastAggTerms,
@@ -616,8 +702,19 @@ priv fn fast_agg_leaf_int(page: [u8], first: u64, content: u64, start: u64, end:
     let n_preds = fp.len.to_u64()
     let n_terms = ft.len.to_u64()
     if n_preds > fp.slot.len() || n_terms > ft.slot.len() { return start }
+    if !ung_ready && !bounded && n_preds == 0 { return start }
+    let has_minmax = false
+    let sums = [0i64; 8]
+    let counts = [0u64; 8]
+    for ti in 0..n_terms {
+        if ft.op[ti] > 4 { has_minmax = true }
+        sums[ti] = regs[ti].isum
+        counts[ti] = regs[ti].count
+    }
+    let seen_last = has_last
+    let prev_id = last_id
+    let (last_key, last_total, last_types, last_offs) = (0u64, 0u64, 0u64, 0u64)
     let ptr = first + (start << 1)
-    let staged = [0i64; 8]
     let i = start
     while i < end {
         let off = std.bytes.load_u16_be(page, ptr).to_u64()
@@ -627,10 +724,10 @@ priv fn fast_agg_leaf_int(page: [u8], first: u64, content: u64, start: u64, end:
         let body = 0u64
         if !fast_short_leaf_cell(page, u, off, mut total, mut raw_id, mut body) { break }
         let rowid = raw_id.to_i64()
-        if has_last && rowid <= last_id { break }
+        if seen_last && rowid <= prev_id { break }
         if bounded && (rowid < lo || rowid > hi) {
-            has_last = true
-            last_id = rowid
+            seen_last = true
+            prev_id = rowid
             ptr += 2
             i += 1
             continue
@@ -642,11 +739,21 @@ priv fn fast_agg_leaf_int(page: [u8], first: u64, content: u64, start: u64, end:
             if total < 128 && u - body >= 8 {
                 let key = hdr_cache_key(std.bytes.load_u64_le(page, body))
                 if key != 0 {
-                    let ci = hdr_cache_slot(key)
-                    if hc.keys[ci] == key && hc.total[ci] == total {
-                        types = hc.types[ci]
-                        offs = hc.offs[ci]
+                    if key == last_key && total == last_total {
+                        types = last_types
+                        offs = last_offs
                         hit = true
+                    } else {
+                        let ci = hdr_cache_slot(key)
+                        if hc.keys[ci] == key && hc.total[ci] == total {
+                            types = hc.types[ci]
+                            offs = hc.offs[ci]
+                            last_key = key
+                            last_total = total
+                            last_types = types
+                            last_offs = offs
+                            hit = true
+                        }
                     }
                 }
             }
@@ -665,10 +772,8 @@ priv fn fast_agg_leaf_int(page: [u8], first: u64, content: u64, start: u64, end:
             if sl == RANGE_ROWID {
                 if op >= 6 {
                     if op == 6 { matched = false; break }
-                } else {
-                    let v = rowid
-                    let rhs = fp.rhs[pi]
-                    if !fast_int_cmp(op, v, rhs) { matched = false; break }
+                } else if !fast_int_cmp(op, rowid, fp.rhs[pi]) {
+                    matched = false; break
                 }
             } else {
                 let sh = (sl.to_u64() & 7) << 3
@@ -683,102 +788,74 @@ priv fn fast_agg_leaf_int(page: [u8], first: u64, content: u64, start: u64, end:
                 } else {
                     if st == 0 { matched = false; break }
                     if st == 7 || st > 9 { bail = true; break }
-                    let foff = (offs >> sh) & 0xff
-                    let v = fast_page_int_short(page, u, body + foff, st)
-                    let rhs = fp.rhs[pi]
-                    if !fast_int_cmp(op, v, rhs) { matched = false; break }
+                    let v = fast_page_int_short(page, u, body + ((offs >> sh) & 0xff), st)
+                    if !fast_int_cmp(op, v, fp.rhs[pi]) { matched = false; break }
                 }
             }
             pi += 1
         }
         if bail { break }
         if !matched {
-            has_last = true
-            last_id = rowid
+            seen_last = true
+            prev_id = rowid
             ptr += 2
             i += 1
             continue
         }
         if !ung_ready { break }
-        let skip_mask = 0u64
-        let t_bail = false
-        let ti = 0u64
-        while ti < n_terms {
-            let op = ft.op[ti]
-            if op == 0 {
-                ti += 1
-                continue
-            }
-            let sl = ft.slot[ti]
-            let v = rowid
-            if sl != RANGE_ROWID {
-                let sh = (sl.to_u64() & 7) << 3
-                let st = ((types >> sh) & 0xff).to_u8()
-                if st == 0 {
-                    skip_mask = skip_mask | (1u64 << ti)
-                    ti += 1
-                    continue
-                }
-                if st == 7 || st > 9 {
-                    t_bail = true
-                    break
-                }
-                if op == 1 {
-                    ti += 1
-                    continue
-                }
-                let foff = (offs >> sh) & 0xff
-                v = fast_page_int_short(page, u, body + foff, st)
-            } else if op == 1 {
-                ti += 1
-                continue
-            }
-            if op <= 4 {
-                let cur = regs[ti].isum
-                let nxt = cur + v
-                if ((cur ^ nxt) & (v ^ nxt)) < 0i64 {
-                    t_bail = true
-                    break
-                }
-                staged[ti] = nxt
-            } else {
-                staged[ti] = v
-            }
-            ti += 1
-        }
-        if t_bail { break }
-        ti = 0
-        while ti < n_terms {
-            if (skip_mask & (1u64 << ti)) == 0 {
+        if !has_minmax {
+            let t_bail = false
+            let ti = 0u64
+            let wide = body + total <= u - 8
+            while ti < n_terms {
                 let op = ft.op[ti]
-                if op <= 1 {
-                    regs[ti].count += 1
-                } else if op <= 4 {
-                    regs[ti].isum = staged[ti]
-                    regs[ti].count += 1
-                } else {
-                    let v = staged[ti]
-                    if op == 5 {
-                        match regs[ti].best {
-                            .Some(b) => if v < b { regs[ti].best = .Some(v) },
-                            .None => regs[ti].best = .Some(v),
-                        }
-                    } else {
-                        match regs[ti].best {
-                            .Some(b) => if v > b { regs[ti].best = .Some(v) },
-                            .None => regs[ti].best = .Some(v),
-                        }
-                    }
-                    regs[ti].count += 1
+                if op == 0 {
+                    counts[ti] += 1
+                    ti += 1
+                    continue
                 }
+                let sl = ft.slot[ti]
+                let v = rowid
+                if sl != RANGE_ROWID {
+                    let sh = (sl.to_u64() & 7) << 3
+                    let st = ((types >> sh) & 0xff).to_u8()
+                    if st == 0 { ti += 1; continue }
+                    if st == 7 || st > 9 { t_bail = true; break }
+                    if op == 1 { counts[ti] += 1; ti += 1; continue }
+                    let at = body + ((offs >> sh) & 0xff)
+                    v = if wide { fast_page_int8(page, at, st) } else { fast_page_int_short(page, u, at, st) }
+                } else if op == 1 {
+                    counts[ti] += 1
+                    ti += 1
+                    continue
+                }
+                let cur = sums[ti]
+                let nxt = cur + v
+                if ((cur ^ nxt) & (v ^ nxt)) < 0 { t_bail = true; break }
+                sums[ti] = nxt
+                counts[ti] += 1
+                ti += 1
             }
-            ti += 1
+            if t_bail {
+                fast_agg_undo_sums(page, u, body, rowid, types, offs, ft, ti, mut sums, mut counts)
+                break
+            }
+        } else if !fast_agg_fold_minmax_row(page, u, body, rowid, types, offs, ft, n_terms, mut regs) {
+            break
         }
-        has_last = true
-        last_id = rowid
+        seen_last = true
+        prev_id = rowid
         ptr += 2
         i += 1
     }
+    if !has_minmax {
+        for ti in 0..n_terms {
+            regs[ti].isum = sums[ti]
+            regs[ti].count = counts[ti]
+        }
+    }
+    has_last = seen_last
+    last_id = prev_id
     i
 }
 
