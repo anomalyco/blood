@@ -6,8 +6,8 @@
  *
  * Blood treats newlines as statement separators; whitespace (including newlines)
  * stays in `extras`, while `src/scanner.c` enforces the compiler's line-break
- * guards for postfix `[`, `(`, and `.Variant`/`.{` (matching `parse/expr.blood`).
- * Line-leading `-`, `|`, and `{` remain lenient.
+ * guards for postfix `[`, `(`, closure-header `{`, and `.Variant`/`.{`
+ * (matching `parse/expr.blood`). Other line-leading `-`, `|`, and `{` remain lenient.
  *
  * Comments are `//` (line) and `///` (doc) to end of line; block comments do not exist.
  */
@@ -55,12 +55,14 @@ module.exports = grammar({
   ],
 
   // Scanned in src/scanner.c: plain and raw string tokens, line-break guards
-  // for `[`, `(`, and `.`, plus contextual-keyword and error-recovery sentinels.
+  // for `[`, `(`, closure-header `{`, and `.`, plus contextual-keyword and
+  // error-recovery sentinels.
   externals: $ => [
     $.string_content,
     $.raw_string,
     $._no_nl_lbracket,
     $._no_nl_lparen,
+    $._no_nl_closure_lbrace,
     $._member_dot,
     $._no_postfix_open,
     $._no_detached_dot,
@@ -71,6 +73,7 @@ module.exports = grammar({
   conflicts: $ => [
     [$.closure_type_parameter, $.tuple_type],
     [$.primary, $.construct_expr],
+    [$.primary, $.call_block_expr],
     [$.path],
     [$._postfix, $.call_block_expr],
     [$._view_atom_type, $.view_type, $._binder, $._ident],
@@ -171,7 +174,7 @@ module.exports = grammar({
     ),
 
     _fn_body: $ => choice(
-      field('body', $.block),
+      field('body', alias($._header_block, $.block)),
       seq('=', field('body', choice($._expr, $.attribute)), optional(';')),
       ';',
     ),
@@ -420,6 +423,7 @@ module.exports = grammar({
     // `view |A| -> B`, `view ||`, `view (mut A) -> B`) stay inside `view`.
     // The `*_nfa` variants suppress unenclosed trailing `=>` in brace-closure
     // parameter and return types while enclosed `(...)`/`[...]`/`<...>` stay on `_type`.
+    // Keep `scan_type_until` in src/scanner.c in sync when extending type syntax.
     _type_non_tuple_atom: $ => choice(
       $.type_path,
       $.scalar_type,
@@ -719,9 +723,40 @@ module.exports = grammar({
       field('property', $._member_name),
     )),
 
-    call_block_expr: $ => seq(
-      field('function', choice($.call_expr, $.generic_call_expr)),
-      field('body', $.block),
+    _closure_block: $ => seq(
+      alias($._no_nl_closure_lbrace, '{'),
+      $._block_tail,
+    ),
+
+    // Header-followed blocks (`if`, `while`, `for`, `fn`, `scope`, `fork`, `quote`)
+    // also accept `NO_NL_CLOSURE_LBRACE` so a closure-shaped body following a
+    // condition or clause (e.g. `if x.ok { a => 1 }`) stays attached to its
+    // enclosing construct instead of turning into a trailing-closure call.
+    _header_block: $ => seq(
+      choice(alias($._no_nl_closure_lbrace, '{'), '{'),
+      $._block_tail,
+    ),
+
+    // Explicit calls (`f(...) { ... }`, `f<T>(...) { ... }`) take any block.
+    // Paren-less calls (`x.with { b => ... }`, `Mod<T>.run { ... }`,
+    // `xs.map<T> { ... }`, `f { ... }`, `f<T> { ... }`) require a same-line
+    // `{` opening a brace-closure header (matching `parse/expr.blood`).
+    // Negative dynamic precedence keeps enclosing header/contextual-head blocks
+    // ahead of paren-less calls, and prefers `member_expr` (-1) over `path` (-2)
+    // so dotted calls keep the same callee shape as `x.with() { ... }`.
+    call_block_expr: $ => choice(
+      seq(
+        field('function', choice($.call_expr, $.generic_call_expr)),
+        field('body', alias($._header_block, $.block)),
+      ),
+      prec.dynamic(-1, seq(
+        field('function', choice($.member_expr, $.applied_member_expr, $.applied_head)),
+        field('body', alias($._closure_block, $.block)),
+      )),
+      prec.dynamic(-2, seq(
+        field('function', $.path),
+        field('body', alias($._closure_block, $.block)),
+      )),
     ),
 
     argument: $ => choice(
@@ -914,14 +949,14 @@ module.exports = grammar({
     if_expr: $ => prec.right(seq(
       'if',
       field('condition', $._expr),
-      field('then', $.block),
+      field('then', alias($._header_block, $.block)),
       optional(seq('else', choice($.if_expr, field('else', $.block)))),
     )),
 
     match_expr: $ => seq(
       'match',
       field('value', $._expr),
-      '{',
+      choice(alias($._no_nl_closure_lbrace, '{'), '{'),
       repeat(seq($.match_arm, optional(','))),
       '}',
     ),
@@ -955,14 +990,14 @@ module.exports = grammar({
     while_expr: $ => seq(
       'while',
       field('condition', $._expr),
-      field('body', $.block),
+      field('body', alias($._header_block, $.block)),
     ),
 
     for_expr: $ => prec.right(seq(
       $._comp_for,
       $._in_kw,
       field('iterable', $._expr),
-      field('body', $.block),
+      field('body', alias($._header_block, $.block)),
       optional(seq('else', field('else', $.block))),
     )),
 
@@ -1001,12 +1036,12 @@ module.exports = grammar({
         field('max_concurrency', $.number),
         ')',
       )),
-      field('body', $.block),
+      field('body', alias($._header_block, $.block)),
     )),
 
     fork_expr: $ => prec.dynamic(1, seq(
       'fork',
-      field('body', $.block),
+      field('body', alias($._header_block, $.block)),
     )),
 
     all_expr: $ => prec.dynamic(1, seq('all', $._arm_block)),
@@ -1024,7 +1059,7 @@ module.exports = grammar({
     )),
 
     // `quote` is a keyword only when `{` follows it as a quote expression; otherwise an identifier.
-    quote_expr: $ => prec.dynamic(1, seq($.quote_open, $.block)),
+    quote_expr: $ => prec.dynamic(1, seq($.quote_open, alias($._header_block, $.block))),
 
     quote_open: _ => 'quote',
 
@@ -1087,6 +1122,7 @@ module.exports = grammar({
     // =====================================================================
 
     // Contextual words accepted as plain identifiers (compiler/syntax/parse_words.blood).
+    // Keep `is_hard_keyword` in src/scanner.c in sync with hard keywords excluded here.
     // Most stay at prec(-1) so the keyword form wins without a GLR fork when followed
     // by its construct; words still used as variables before `{`, `(`, or uncomma'd
     // match arms stay at default precedence with explicit `conflicts:` entries above.
