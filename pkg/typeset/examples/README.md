@@ -114,8 +114,8 @@ width, `660 pt` height, `24 pt` top and bottom padding) and `330 pt` overscan. I
 reported separately.
 
 The compositor blends glyph coverage in Q0.14 integer linear light via `pkg/color` lookup tables.
-Cross-platform SSIM between Linux and macOS PNGs checks determinism only; visual quality should be
-reviewed against native OS text rendering such as CoreText using `specimen_manifest.tsv`.
+Byte-identical Linux and macOS outputs verify determinism only; visual quality should be reviewed
+against native OS text rendering such as CoreText using `specimen_manifest.tsv`.
 
 ## Red-letter highlight note
 
