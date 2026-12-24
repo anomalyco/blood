@@ -6,7 +6,7 @@ project that checks, tests and builds. Then read these examples, smallest first.
 ## Starter programs
 
 The small single-file starters live with the Blood skill, where
-[`check-examples`](../skills/blood/check-examples) checks them and runs their tests:
+`blood-dev check-examples` checks them and runs their tests:
 
 | Example | What it shows |
 |---|---|

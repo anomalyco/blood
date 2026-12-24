@@ -446,7 +446,10 @@ static bool apply_paint(
     // Paint shapes the full string, including joining scripts and emoji sequences.
     uint32_t spacing = face >> 8;
     face &= 255u;
-    float em = (float)(spacing & 1023u) / 4096.0f;
+    // Mirrors Font.feature_bits: three units per step above 1/16 em.
+    uint32_t magnitude = spacing & 511u;
+    if (magnitude > 256u) magnitude = 256u + (magnitude - 256u) * 3u;
+    float em = (float)magnitude / 4096.0f;
     (*env)->CallVoidMethod(env, t->paint, t->paint_set_spacing, (spacing & 1024u) ? -em : em);
     if (jni_clear_exc(env)) return false;
     uint32_t slot = face < BLOOD_TEXT_FACE_SLOTS ? face : 0u;
@@ -484,7 +487,7 @@ static bool apply_paint(
     jni_unref_local(env, custom);
     if (jni_clear_exc(env)) return false;
 
-    (*env)->CallVoidMethod(env, t->paint, t->paint_set_features, (slot == 6u) ? t->tnum_str : NULL);
+    (*env)->CallVoidMethod(env, t->paint, t->paint_set_features, (slot == 6u || (spacing & 512u)) ? t->tnum_str : NULL);
     return !jni_clear_exc(env);
 }
 
