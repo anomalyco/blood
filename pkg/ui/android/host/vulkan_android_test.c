@@ -2506,6 +2506,68 @@ static void VKAPI_CALL trial_properties(VkPhysicalDevice d, VkFormat fmt, VkForm
         props->optimalTilingFeatures = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
 }
 
+static VkResult VKAPI_CALL no_card_memory(VkDevice d, const VkImageCreateInfo *info,
+    const VkAllocationCallbacks *alloc, VkImage *out) {
+    (void)d; (void)info; (void)alloc; (void)out;
+    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+
+static void VKAPI_CALL sampled_format(VkPhysicalDevice d, VkFormat fmt, VkFormatProperties *props) {
+    (void)d; (void)fmt;
+    *props = (VkFormatProperties){ .optimalTilingFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT };
+}
+
+static VKAPI_ATTR void VKAPI_CALL free_card_image(VkDevice d, VkImage image, const VkAllocationCallbacks *alloc) {
+    (void)d; (void)image; (void)alloc;
+}
+
+static int test_card(void) {
+    BloodAndroidRenderer r = { .max_image_dim_2d = 2048 };
+    r.vk.GetPhysicalDeviceFormatProperties = sampled_format;
+    r.vk.CreateImage = no_card_memory;
+    QuadInst marker = make_valid_quad();
+    marker.kind = 0x524f5400u;
+    marker.clip = (blood_f32x4){ 3, .5f, .5f, 1 };
+    VkDraws draws = { .marker = marker };
+    draws.counts[RECT][1] = 1;
+    VkQuadGpu rect = { .rect = {4,5,16,12} };
+    BloodVkFrame f = { .vb_mapped = &rect };
+    VkTextQuadGpu glyph = { .rect = {7,8,5,6} };
+    BloodVkTextFramePrep text = { .vertices = &glyph };
+    text.band_counts[1] = 1;
+    CardRange range;
+    CHECK(!card_prepare(&r, &f, &draws, &text, 2.625f, &range));
+    CHECK(rect.rect[0] == 4 && glyph.rect[0] == 7 && !r.card.image);
+    r.card.image = FAKE_HANDLE(VkImage, 1);
+    r.card.size = (VkExtent2D){58,48};
+    CHECK(card_prepare(&r, &f, &draws, &text, 2.625f, &range));
+    CHECK(range.pose.pivot[0] == 12 && range.pose.pivot[1] == 11);
+    uint64_t key = r.card.pending;
+    marker.rect[0] += 13.375f;
+    marker.clip[0] = 8;
+    draws.marker = marker;
+    rect.rect[0] = 17.375f;
+    rect.rect[1] = 5;
+    glyph.rect[0] = 20.375f;
+    glyph.rect[1] = 8;
+    CHECK(card_prepare(&r, &f, &draws, &text, 2.625f, &range));
+    CHECK(r.card.pending == key && range.pose.pivot[0] == 25.375f);
+    rect.rect[0] = 17.375f;
+    rect.rect[1] = 5;
+    glyph.rect[0] = 20.375f;
+    glyph.rect[1] = 8;
+    glyph.uv[0] = .75f;
+    CHECK(card_prepare(&r, &f, &draws, &text, 2.625f, &range));
+    CHECK(r.card.pending != key);
+    r.vk.WaitForFences = stub_WaitForFences;
+    r.vk.DestroyImage = free_card_image;
+    draws.marker.kind = 0;
+    r.card.content = key;
+    CHECK(!card_prepare(&r, &f, &draws, &text, 2.625f, &range));
+    CHECK(!r.card.image && !r.card.pending && !r.card.content);
+    return 0;
+}
+
 static int test_blending(void) {
     BloodAndroidRenderer r = {0};
     r.vk.GetPhysicalDeviceSurfaceFormatsKHR = trial_formats;
@@ -2991,6 +3053,7 @@ static int run_scene_tests(void) {
 }
 
 int main(void) {
+    if (test_card()) return 1;
     if (run_renderer_tests()) return 1;
     return run_scene_tests();
 }
