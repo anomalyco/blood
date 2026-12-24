@@ -238,6 +238,10 @@ blood test pkg/ui/android/
 
 ## Native text fields
 
+Before handling a shortcut in the Activity, check `view.isComposingText()`
+on the UI thread. If true, let the keyboard finish the current word first.
+This reads the live Android editor without waiting for Blood.
+
 Keep a `ui.android.Editor` per editable value in the model. Set its keyboard
 (Text, Message, Password, Link or Number), action (Done, Send, Next or Newline)
 and style. On `ui.android.EV_TEXT_SCALE`, convert each base size and
