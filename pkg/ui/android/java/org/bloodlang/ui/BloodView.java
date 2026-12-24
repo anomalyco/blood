@@ -412,6 +412,14 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         }
     }
 
+    @Override public boolean dispatchKeyEventPreIme(KeyEvent e) {
+        // Keep physical keys out of the old input connection while Tab changes fields.
+        if (changingFocus && e.getKeyCode() != KeyEvent.KEYCODE_BACK) {
+            return dispatchKeyEvent(e);
+        }
+        return super.dispatchKeyEventPreIme(e);
+    }
+
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
         if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) {
             if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0) {
