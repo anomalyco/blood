@@ -9,7 +9,7 @@ pub struct Item {
     pub name: str,
 }
 
-provide { sql.sqlite.Memory } {
+provide { std.sys.Clock.Live, sql.sqlite.Memory } {
     sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
     let name = "alpha"
     let created = sql"INSERT INTO items(name) VALUES($name) RETURNING id, name".returning_one<Item>()?
@@ -29,7 +29,7 @@ blood pkg add sql
 blood pkg add sql.sqlite
 ```
 
-Use `sql.pg` instead of `sql.sqlite` for PostgreSQL. These packages ask for capabilities such as the clock and file access, so each command changes nothing at first and prints the `Dep` and `Grant` lines they need. Paste those lines into `package.blood`, then run `blood pkg lock`. [Packages](../../docs/guide/packages.md) explains capabilities and grants.
+Use `sql.pg` instead of `sql.sqlite` for PostgreSQL. These packages ask for capabilities such as the clock and file access, so each command changes nothing at first and prints the `Dep` and `Grant` lines they need. Paste the first command's lines into `package.blood` (in a workspace, `grants` go in `workspace.blood`), run the second and paste its lines too, then run `blood pkg lock`. [Packages](../../docs/guide/packages.md) explains capabilities and grants.
 
 ## Pick a database
 
@@ -189,12 +189,11 @@ Layers you can stack on any database:
 ## Limits
 
 - `sql.pg` uses Blood's cryptography and TLS, which are early pre-alpha and unaudited. Don't use them in production. See [sql.pg](pg/README.md).
-- With `sql.sqlite`, `CURRENT_TIMESTAMP`, `datetime('now')` and similar return a fixed date, `2026-12-15 16:00:00`, not the current time. Pass the time in as a value.
 - `sql.sqlite.Open` can lose the last few commits if the machine loses power. To flush every commit, run `sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")` after opening. It is slower.
 - `sql.sqlite` groups and joins with a fixed hash key, so crafted data can make queries slow. Take care with values from untrusted users.
 - Adapters exist for SQLite and PostgreSQL only. `Mysql` and `Duckdb` are dialects that queries can render for, with no adapter. `sql.migrate` can't apply migrations on MySQL.
 - `sql.frag` and `sql.unsafe_raw` paste text into SQL. Never pass user input to them.
-- Migrations only go forward, and only one migrator may run at a time. Versions must be positive and ascending. A new version lower than one already applied fails with `Usage`, and so does a script with its own `BEGIN`, `COMMIT` or other transaction statement. SQLite `CREATE TRIGGER ... BEGIN ...; END;` bodies are split at their inner semicolons.
+- Migrations only go forward, and only one migrator may run at a time. Versions must be positive and ascending. A new version lower than one already applied fails with `Usage`, and so does a script with its own `BEGIN`, `COMMIT` or other transaction statement.
 - Run a nested `sql.tx`, `sql.tx_write` or `sql.tx_retry` inside `provide { sql.InTx(tx.id()) }`, from a separate `needs { sql.Db }` function, not directly in that block. Without `InTx` it starts a second transaction. SQLite then fails with `Busy`, and PostgreSQL runs it on another connection.
 - If a savepoint inside `sql.InTx` fails to roll back, the transaction is marked broken and later calls fail with `Transaction`. Don't catch that error and carry on, because the outer commit can still succeed.
 - `u64` values above `std.i64.MAX` fail with `Usage`.
