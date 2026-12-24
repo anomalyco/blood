@@ -1,0 +1,1142 @@
+/// First-class `blood prove` driver (`dispatch_prove_v2`).
+///
+/// Shares `blood`'s `BinaryIdentity`, staged K2 store (`--db`, `--store-branch`,
+/// `--frozen`), `--json` (`schema_version: 1`), and `RunProfile`. Closes the exact
+/// requested `pub` and `priv` functions directly via `CloseTarget.exports` (one
+/// minimal library bundle, `UnitFaults.Refuse`, zero `entry_link_root_check` weakening).
+///
+/// Contract sources (in priority order for a selected function):
+/// 1. Native `@verify.Contract(target: ..., pre: ..., post: ..., mode: ..., injective: ..., relaxed: ...)`
+///    marker struct (zero runtime cost; `pre`/`post` are K2-typechecked before elaboration).
+/// 2. Built-in registered formal contracts (`blood.proof.specs`, e.g. `pkg/tls` and `std/crypto/ct.blood`).
+/// 3. Native `requires` / `ensures` clauses on the function's own `DefFn` (plus `@verify.Secret`
+///    on parameters).
+///
+/// Separates:
+/// - `SPEC_LOCK` (implementation-independent: `Origin.Spec` helpers, authenticated
+///   nominal layouts, axioms, and `Contract` digests including bindings, taint,
+///   categoricity, fallibility, and injectivity) — written/checked by `--write-lock` / `--check-lock`.
+/// - `VC_LOCK` (per-run extracted BIR VC laws) — every VC law must have a fresh
+///   zero-axiom `ProofReceipt` or (unless `--no-cache`) an image-keyed, root-verified,
+///   `read_set`-verified `CachedEntry` stored in K2's cache dir (`proof-receipts.v1`).
+///
+/// Honest trust boundary: proves properties of lowered BIR (before LLVM/native codegen)
+/// and checks BIR-level secret taint (not machine-code CT; use `tools/binsec` / `tools/ctgrind`
+/// on compiled binaries). Modular callee summaries must all be proved in the same run
+/// unless `--allow-assumed` is explicitly passed.
+namespace blood.drive
+
+@derive(Copy, std.Json)
+priv struct ProveJsonTiming {
+    pub admit: u64,
+    pub inspect: u64,
+    pub link: u64,
+    pub prove: u64,
+    pub audit: u64,
+    pub mutate: u64,
+}
+
+@derive(std.Json)
+priv struct ProveJsonItem {
+    pub symbol: str,
+    pub source: str,
+    pub status: str,
+    pub paths: u64,
+    pub traps: u64,
+    pub safety: u64,
+    pub fresh: u64,
+    pub cached: u64,
+    pub steps: u64,
+    pub taint_clean: bool,
+    pub witnesses: str,
+    pub time_us: u64,
+    pub error: str,
+}
+
+@derive(std.Json)
+priv struct ProveJsonReport {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub targets: u64,
+    pub linked_fns: u64,
+    pub proved: u64,
+    pub cached_fns: u64,
+    pub failures: u64,
+    pub fresh_receipts: u64,
+    pub cached_receipts: u64,
+    pub axioms: u64,
+    pub vc_lock_root: str,
+    pub spec_lock_root: str,
+    pub modular_edges: u64,
+    pub unproved_callees: u64,
+    pub audit_strong: u64,
+    pub unique: u64,
+    pub relaxed: u64,
+    pub injective: u64,
+    pub fallible: u64,
+    pub der_len_inj_receipts: u64,
+    pub composed_mont_unique: bool,
+    pub degen_caught: u64,
+    pub degen_total: u64,
+    pub mutate_caught: u64,
+    pub mutate_total: u64,
+    pub mutate_skipped: u64,
+    pub lock_drift: u64,
+    pub timing_ms: ProveJsonTiming,
+    pub results: Vec<ProveJsonItem>,
+    pub errors: Vec<str>,
+}
+
+priv struct ProveSpecBinding {
+    pub spec_id: blood_core.DefId,
+    pub target_id: blood_core.DefId,
+    pub pre_id: Option<blood_core.DefId>,
+    pub post_id: Option<blood_core.DefId>,
+    pub mode: blood.proof.native.SpecModeHint,
+    pub injective: bool,
+    pub relaxed: Option<str>,
+}
+
+priv struct ProveTarget {
+    pub symbol: str,
+    pub id: blood_core.DefId,
+    pub name: blood_core.DefName,
+    pub spec: Option<ProveSpecBinding>,
+}
+
+priv struct ProveBundle {
+    pub module: compiler.BirModule,
+    pub labels: Map<u32, str>,
+    /// Authenticated `"<pkg>:<full_name>"` keys for `BirStructDef.def`.
+    /// `"std:..."` is only stamped when the owning package holds `PackageTrust.Std`.
+    pub struct_names: Map<u32, str>,
+}
+
+priv fn prove_hash_bytes32(h: blood.Hash) -> [u8; 32] {
+    let words: [u64; 4] = [h.a, h.b, h.c, h.d]
+    let out: [u8; 32] = [0; 32]
+    for wi in 0..4u64 {
+        let w = words[wi]
+        for bi in 0..8u64 {
+            out[wi * 8 + bi] = ((w >> (bi * 8)) & 0xff).to_u8()
+        }
+    }
+    out
+}
+
+priv fn prove_norm_path(p: str) -> str {
+    let s = std.text.replace(p, "\\", "/")
+    while s.len() > 1 && s.ends_with("/") {
+        s = s[0..s.len() - 1].clone()
+    }
+    if s.starts_with("./") { s = s[2..s.len()].clone() }
+    s
+}
+
+priv fn prove_looks_like_path(t: str) -> bool {
+    t == "." || t.ends_with(".blood") || t.contains("/") || t.contains("\\")
+}
+
+priv fn prove_read_content(
+    mut owner: blood.store_v2.Session,
+    fence: blood_core.PublishFence,
+    id: blood_core.DefId,
+) -> Option<blood_core.DefContent> needs { std.sys.Fs } {
+    let raw = owner.fetch_input(fence, blood.store_v2.member(id, .Form)) ?? return .None
+    let bytes = raw.bytes ?? return .None
+    (try blood_core.unpacked<blood_core.DefContent>(bytes)).ok()
+}
+
+priv fn prove_decode_def(name: blood_core.DefName, content: blood_core.DefContent) -> Option<blood.Def> {
+    let input = blood.query.decode_form(name.clone(), content) ?? return .None
+    let d = blood.ingest.hydrate_slot_def(input.form, input.targets) ?? return .None
+    .Some(d)
+}
+
+priv fn prove_slot_of(slots: [blood_core.DefId], want: blood_core.DefId) -> Option<u16> {
+    for i in 0..slots.len() {
+        if slots[i] == want { return .Some(i.to_u16()) }
+    }
+    .None
+}
+
+priv fn prove_target_id(targets: [blood.ingest.Target], slot: u16) -> Option<blood_core.DefId> {
+    let i = slot.to_u64()
+    if i >= targets.len() { return .None }
+    match targets[i] {
+        .Follow { lineage } => .Some(blood_core.DefId { hi: lineage.hi, lo: lineage.lo })
+        .Pinned { .. } => .None
+    }
+}
+
+priv fn prove_try_parse_spec(
+    full: str,
+    did: blood_core.DefId,
+    name: blood_core.DefName,
+    content: blood_core.DefContent,
+    spec_trait_id: blood_core.DefId,
+) -> Result<Option<ProveSpecBinding>, str> {
+    // Fast pre-filter before decoding: `spec_trait_id` must appear in `content.slots`.
+    if prove_slot_of(content.slots.view_of(), spec_trait_id) is .None { return .Ok(.None) }
+    let input = blood.query.decode_form(name.clone(), content) ?? return .Err("$full: could not decode `@verify.Contract` form")
+    let owner_opt: Option<u16> = for i in 0..input.targets.len() {
+        if input.targets[i] is blood.ingest.Target.Follow { lineage } {
+            if lineage.hi == spec_trait_id.hi && lineage.lo == spec_trait_id.lo { break .Some(i.to_u16()) }
+        }
+    } else { .None }
+    let .Some(owner_slot) = owner_opt else { return .Ok(.None) }
+    let d = blood.ingest.hydrate_slot_def(input.form, input.targets) ?? return .Err("$full: could not hydrate `@verify.Contract` form")
+    let meta_opt = match (try blood.proof.native.parse_verify_spec_attr(full, d, owner_slot)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e.msg)
+    }
+    let .Some(meta) = meta_opt else { return .Ok(.None) }
+    let .Some(target_id) = prove_target_id(input.targets.view_of(), meta.target_slot) else { return .Err("$full: target slot is not a live definition") }
+    let pre_id: Option<blood_core.DefId> = match meta.pre_slot {
+        .Some(s) => match prove_target_id(input.targets.view_of(), s) { .Some(v) => .Some(v), .None => return .Err("$full: pre slot is not a live definition") }
+        .None => .None
+    }
+    let post_id: Option<blood_core.DefId> = match meta.post_slot {
+        .Some(s) => match prove_target_id(input.targets.view_of(), s) { .Some(v) => .Some(v), .None => return .Err("$full: post slot is not a live definition") }
+        .None => .None
+    }
+    .Ok(.Some(ProveSpecBinding {
+        spec_id: did,
+        target_id,
+        pre_id,
+        post_id,
+        mode: meta.mode,
+        injective: meta.injective,
+        relaxed: meta.relaxed,
+    }))
+}
+
+priv fn prove_const_u64_from_def(d: blood.Def) -> Option<u64> {
+    let .Const { value, .. } = d.kind else { return .None }
+    if value.id >= d.exprs.len() { return .None }
+    match d.exprs[value.id] {
+        .Uint { value: v } | .LitU64 { value: v } => .Some(v)
+        .Lit { lit } => match lit {
+            .U8 { value: v } => .Some(v.to_u64())
+            .U16 { value: v } => .Some(v.to_u64())
+            .U32 { value: v } => .Some(v.to_u64())
+            .U64 { value: v } => .Some(v)
+            .Int { high: 0, low } => .Some(low)
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn prove_is_trusted_std(params: Map<blood_core.InputKey, Vec<u8>>, pkg: str) -> bool {
+    if pkg != "std" { return false }
+    match prof_k2_pkg_meta(params, pkg) {
+        .Some(meta) => meta.trust is blood.PackageTrust.Std
+        .None => false
+    }
+}
+
+priv fn prove_load_pred(
+    mut cs: blood.query.QuerySession,
+    params: Map<blood_core.InputKey, Vec<u8>>,
+    id: blood_core.DefId,
+    secret_trait_id: Option<blood_core.DefId>,
+) -> Result<blood.proof.native.PredDef, str> needs { std.sys.Fs } {
+    let .Some(dn) = cs.binding(id) else { return .Err("missing binding for definition") }
+    let content = match (try cs.form_at(id)) {
+        .Ok(.Some(c)) => c
+        .Ok(.None) => return .Err("missing stored form for `${dn.label}`")
+        .Err(f) => return .Err(qv2_query_fault_text(f))
+    }
+    let input = try { blood.query.decode_form(dn.clone(), content)? } catch {
+        _ => return .Err("could not decode stored form for `${dn.label}`")
+    }
+    let dot_calls = Map.new<u32, str>()
+    for op in input.form.open {
+        if op is blood.Open.DotCall { expr, member } {
+            dot_calls.insert(expr, member.clone())
+        }
+    }
+    let d = try { blood.ingest.hydrate_slot_def(input.form, input.targets)? } catch {
+        _ => return .Err("could not hydrate stored form for `${dn.label}`")
+    }
+    let slot_names = Map.new<u16, str>()
+    let const_vals = Map.new<u16, u64>()
+    let secret_slot: Option<u16> = .None
+    for si in 0..input.targets.len() {
+        let blood.ingest.Target.Follow { lineage } = input.targets[si] else { continue }
+        let tid = blood_core.DefId { hi: lineage.hi, lo: lineage.lo }
+        let su = si.to_u16()
+        if secret_trait_id == .Some(tid) { secret_slot = .Some(su) }
+        if cs.binding(tid) is .Some(tdn) {
+            let full = blood.declared_join(tdn.ns, tdn.label)
+            // Only stamp `std.*` slot names when owned by a `PackageTrust.Std` package.
+            if !full.starts_with("std.") || prove_is_trusted_std(params, tdn.pkg) {
+                slot_names.insert(su, full)
+            }
+            if cs.form(tid) is .Some(tc) {
+                if prove_decode_def(tdn, tc) is .Some(td) {
+                    if prove_const_u64_from_def(td) is .Some(cv) {
+                        const_vals.insert(su, cv)
+                    }
+                }
+            }
+        }
+    }
+    .Ok(blood.proof.native.PredDef { def: move d, slot_names: move slot_names, const_vals: move const_vals, dot_calls: move dot_calls, secret_slot })
+}
+
+priv fn prove_link_bundle(
+    mut cs: blood.query.QuerySession,
+    product: blood_core.Product,
+    params: Map<blood_core.InputKey, Vec<u8>>,
+) -> Result<ProveBundle, str> needs { std.sys.Fs } {
+    let prog = try { cs.closed(product)? } catch { fault => return .Err(qv2_query_fault_text(fault)) }
+    let link = try { cs.selected_link(product)? } catch { fault => return .Err(qv2_query_fault_text(fault)) }
+    let unit_names = prof_k2_unit_names(link)
+    let name_by_hash = Map.new<blood.Hash, str>()
+    let units: Vec<blood.link.LinkUnit> = Vec.with_capacity(prog.units.len())
+    for cu in prog.units {
+        if unit_names.lookup(cu.id) is .Some(dn) {
+            name_by_hash.insert(cu.unit.id, blood.declared_join(dn.ns, dn.label))
+        }
+        units.push(cu.unit.clone())
+    }
+    let consts: Vec<blood.Baked> = [c.baked.clone() for c in prog.consts]
+    let rt: Vec<blood.link.RtBinding> = Vec.with_capacity(prog.runtime.len())
+    for rb in prog.runtime {
+        if rb.unit_index >= prog.units.len() { return .Err("runtime binding out of bounds") }
+        rt.push(blood.link.RtBinding { name: rb.name.clone(), id: prog.units[rb.unit_index].content })
+    }
+    let linked = try {
+        blood.link.link_bir_named(
+            units, prog.sigs, consts, [], rt, prog.target,
+            compiler.EntryAbi.Library, Option<blood.Hash>.None,
+            blood.link.LinearPolicy.AllowWithProof, blood.link.UnitFaults.Refuse,
+        )?
+    } catch {
+        blood.Unsupported { .. } => return .Err("link refused: unsupported construct")
+        std.Malformed { at } => return .Err("link refused: malformed at $at")
+        compiler.InvalidBir { .. } => return .Err("link refused: invalid BIR")
+        compiler.BodyGap { reason } => return .Err("link refused: $reason")
+        blood.link.RtMissing { names, .. } => { let j = std.text.join(names, ", "); return .Err("link refused: missing runtime $j") }
+    }
+    let labels = Map.new<u32, str>()
+    for i in 0..linked.row_hashes.len() {
+        if name_by_hash.get_view(linked.row_hashes[i]) is .Some(n) {
+            labels.insert(i.to_u32(), n.to_owned())
+        }
+    }
+    let struct_names = Map.new<u32, str>()
+    let m = linked.wire.module
+    for sd in m.structs {
+        let di = sd.def.to_u64()
+        if di >= linked.row_hashes.len() { continue }
+        let rh = linked.row_hashes[di]
+        let .Some(row) = prog.def_rows.lookup(rh) else { continue }
+        let ru = row.to_u64()
+        if ru >= prog.sigs.lineages.len() { continue }
+        let blood.DefSubject.Definition { hi, lo } = prog.sigs.lineages[ru] else { continue }
+        let .Some(dn) = cs.binding(blood_core.DefId { hi, lo }) else { continue }
+        if dn.pkg == "std" && !prove_is_trusted_std(params, dn.pkg) { continue }
+        struct_names.insert(sd.def, "${dn.pkg}:${blood.declared_join(dn.ns, dn.label)}")
+    }
+    .Ok(ProveBundle { module: move m, labels: move labels, struct_names: move struct_names })
+}
+
+priv fn prove_find_fn_def(b: ProveBundle, sym: str) -> Result<u32, str> {
+    let found: Option<u32> = .None
+    for fe in b.module.functions {
+        if b.labels.lookup(fe.def) is .Some(nm) && nm == sym {
+            if found is .Some(_) { return .Err("$sym: ambiguous function rows in linked BIR") }
+            found = .Some(fe.def)
+        }
+    }
+    match found {
+        .Some(d) => .Ok(d)
+        .None => .Err("$sym: function row missing from linked BIR")
+    }
+}
+
+priv fn prove_push_target(mut out: Vec<ProveTarget>, sym: str, id: blood_core.DefId, name: blood_core.DefName, spec: Option<ProveSpecBinding>) {
+    for i in 0..out.len() {
+        if out[i].id == id {
+            if out[i].spec is .None && spec is .Some(_) { out[i].spec = spec.clone() }
+            return
+        }
+    }
+    out.push(ProveTarget { symbol: sym.clone(), id, name: name.clone(), spec: spec.clone() })
+}
+
+priv fn prove_fetch_binding_bytes(
+    mut owner: blood.store_v2.Session,
+    fence: blood_core.PublishFence,
+    id: blood_core.DefId,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let raw = owner.fetch_input(fence, blood.store_v2.member(id, .Binding)) ?? return .None
+    raw.bytes
+}
+
+priv fn prove_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let txt = std.sys.Fs.read_text(path) ?? return .None
+    .Some(txt)
+}
+
+priv fn prove_binding_name(
+    mut owner: blood.store_v2.Session,
+    fence: blood_core.PublishFence,
+    id: blood_core.DefId,
+    decls: [V2Decl],
+) -> Option<blood_core.DefName> needs { std.sys.Fs } {
+    if prove_fetch_binding_bytes(mut owner, fence, id) is .Some(bs) {
+        if (try blood_core.unpacked<blood_core.DefName>(bs)) is .Ok(dn) { return .Some(dn) }
+    }
+    for d in decls {
+        if d.is_test { continue }
+        if (try qv2_id(mut owner, d.name)) is .Ok(did) && did == id { return .Some(d.name.clone()) }
+    }
+    .None
+}
+
+priv fn prove_select_targets(
+    mut owner: blood.store_v2.Session,
+    root: str,
+    decls: [V2Decl],
+    raw_targets: [str],
+) -> Result<(Vec<ProveTarget>, Option<blood_core.DefId>), HostRefusal> needs { std.sys.Fs } {
+    let fence = owner.view().fence()
+    let reg_list = blood.proof.specs.registered_symbols()
+    let reg_set = Set.new<str>()
+    for s in reg_list { let _ = reg_set.insert_str_view(s) }
+
+    let spec_trait_id: Option<blood_core.DefId> = .None
+    let secret_trait_id: Option<blood_core.DefId> = .None
+    for d in decls {
+        if d.is_test || d.name.pkg != "verify" || d.name.ns != "verify" { continue }
+        if d.name.label == "Contract" {
+            if (try qv2_id(mut owner, d.name)) is .Ok(id) { spec_trait_id = .Some(id) }
+        } else if d.name.label == "Secret" {
+            if (try qv2_id(mut owner, d.name)) is .Ok(id) { secret_trait_id = .Some(id) }
+        }
+    }
+
+    let selected: Vec<ProveTarget> = []
+    if raw_targets.len() == 0 {
+        // Bare `blood prove`: all registered contracts present in this checkout + all non-test `@verify.Contract`s.
+        let by_full = Map.new<str, (blood_core.DefId, blood_core.DefName)>()
+        for d in decls {
+            if d.is_test { continue }
+            let full = blood.declared_join(d.name.ns, d.name.label)
+            if reg_set.contains(full) {
+                let did = try { qv2_id(mut owner, d.name)? } catch { e => return .Err(e) }
+                by_full.insert(full, (did, d.name.clone()))
+            } else if spec_trait_id is .Some(stid) && d.name.pkg != "std" && !d.path.ends_with("_tests.blood") {
+                if d.name.label.len() > 0 && d.name.label.byte(0) >= 'A' && d.name.label.byte(0) <= 'Z' && !d.name.label.contains(".") {
+                    let .Ok(did) = (try qv2_id(mut owner, d.name)) else { continue }
+                    let .Some(cnt) = prove_read_content(mut owner, fence, did) else { continue }
+                    match prove_try_parse_spec(full, did, d.name, cnt, stid) {
+                        .Ok(.Some(sb)) => {
+                            let .Some(tdn) = prove_binding_name(mut owner, fence, sb.target_id, decls) else {
+                                return .Err(HostRefusal { text: "$full: cannot resolve `@verify.Contract` target" })
+                            }
+                            let tfull = blood.declared_join(tdn.ns, tdn.label)
+                            let tid = sb.target_id; prove_push_target(mut selected, tfull, tid, tdn, .Some(sb))
+                        }
+                        .Ok(.None) => ()
+                        .Err(msg) => return .Err(HostRefusal { text: msg })
+                    }
+                }
+            }
+        }
+        // Preserve canonical registration order for deterministic output and locks.
+        let ordered: Vec<ProveTarget> = []
+        for sym in reg_list {
+            if by_full.lookup(sym) is .Some((did, dn)) {
+                prove_push_target(mut ordered, sym, did, dn, .None)
+            }
+        }
+        for st in selected {
+            prove_push_target(mut ordered, st.symbol, st.id, st.name, st.spec)
+        }
+        if ordered.len() == 0 {
+            return .Err(HostRefusal { text: "no formal contracts or `@verify.Contract` targets found (pass a FILE.blood or SYM with `ensures`)", reason: .EmptySelection })
+        }
+        return .Ok((move ordered, secret_trait_id))
+    }
+
+    for t in raw_targets {
+        if prove_looks_like_path(t) {
+            let rel = prove_norm_path(qv2_target(root, t))
+            let before = selected.len()
+            let matched_any = false
+            for d in decls {
+                if d.is_test { continue }
+                let dp = prove_norm_path(d.path)
+                let in_scope = rel == "." || rel == "" || dp == rel || dp.starts_with("$rel/")
+                if !in_scope { continue }
+                let full = blood.declared_join(d.name.ns, d.name.label)
+                let did = try { qv2_id(mut owner, d.name)? } catch { e => return .Err(e) }
+                if reg_set.contains(full) {
+                    prove_push_target(mut selected, full, did, d.name, .None)
+                    matched_any = true
+                    continue
+                }
+                let .Some(cnt) = prove_read_content(mut owner, fence, did) else { continue }
+                if spec_trait_id is .Some(stid) {
+                    match prove_try_parse_spec(full, did, d.name, cnt, stid) {
+                        .Ok(.Some(sb)) => {
+                            let .Some(tdn) = prove_binding_name(mut owner, fence, sb.target_id, decls) else {
+                                return .Err(HostRefusal { text: "$full: cannot resolve `@verify.Contract` target" })
+                            }
+                            let tid = sb.target_id; prove_push_target(mut selected, blood.declared_join(tdn.ns, tdn.label), tid, tdn, .Some(sb))
+                            matched_any = true
+                            continue
+                        }
+                        .Ok(.None) => ()
+                        .Err(msg) => return .Err(HostRefusal { text: msg })
+                    }
+                }
+                if prove_decode_def(d.name, cnt) is .Some(df) {
+                    if df.kind is .Fn { func } && func.post.len() > 0 {
+                        prove_push_target(mut selected, full, did, d.name, .None)
+                        matched_any = true
+                    }
+                }
+            }
+            if !matched_any && selected.len() == before {
+                return .Err(HostRefusal { text: "no provable functions (registered contract, `@verify.Contract`, or `ensures`) in `$t`", reason: .EmptySelection })
+            }
+        } else {
+            let hits: Vec<(blood_core.DefId, V2Decl)> = []
+            for d in decls {
+                if d.is_test { continue }
+                if blood.declared_join(d.name.ns, d.name.label) == t {
+                    let did = try { qv2_id(mut owner, d.name)? } catch { e => return .Err(e) }
+                    hits.push((did, d.clone()))
+                }
+            }
+            if hits.len() == 0 { return .Err(HostRefusal { text: "symbol not found: `$t`", reason: .EmptySelection }) }
+            if hits.len() > 1 { return .Err(HostRefusal { text: "ambiguous symbol `$t` (${hits.len()} definitions)" }) }
+            let (did, decl) = hits[0]
+            // If `t` itself is a `@verify.Contract` struct, select its target; otherwise check sibling decls in the same file for a `@verify.Contract` targeting `did`.
+            let handled = false
+            if spec_trait_id is .Some(stid) {
+                if prove_read_content(mut owner, fence, did) is .Some(cnt) {
+                    match prove_try_parse_spec(t, did, decl.name, cnt, stid) {
+                        .Ok(.Some(sb)) => {
+                            let .Some(tdn) = prove_binding_name(mut owner, fence, sb.target_id, decls) else {
+                                return .Err(HostRefusal { text: "$t: cannot resolve `@verify.Contract` target" })
+                            }
+                            let tid = sb.target_id; prove_push_target(mut selected, blood.declared_join(tdn.ns, tdn.label), tid, tdn, .Some(sb))
+                            handled = true
+                        }
+                        .Ok(.None) => ()
+                        .Err(msg) => return .Err(HostRefusal { text: msg })
+                    }
+                }
+                if !handled {
+                    let found_sb: Option<ProveSpecBinding> = .None
+                    for sd in decls {
+                        if sd.is_test || sd.path != decl.path { continue }
+                        let .Ok(sdid) = (try qv2_id(mut owner, sd.name)) else { continue }
+                        let .Some(scnt) = prove_read_content(mut owner, fence, sdid) else { continue }
+                        let sfull = blood.declared_join(sd.name.ns, sd.name.label)
+                        match prove_try_parse_spec(sfull, sdid, sd.name, scnt, stid) {
+                            .Ok(.Some(sb)) if sb.target_id == did => { found_sb = .Some(sb); break }
+                            .Ok(_) => ()
+                            .Err(msg) => return .Err(HostRefusal { text: msg })
+                        }
+                    }
+                    prove_push_target(mut selected, t, did, decl.name, found_sb)
+                    handled = true
+                }
+            }
+            if !handled {
+                prove_push_target(mut selected, t, did, decl.name, .None)
+            }
+        }
+    }
+    .Ok((move selected, secret_trait_id))
+}
+
+priv fn exec_prove_v2(
+    run_inv: CliInvocation,
+    req: ProveRequest,
+    root: str,
+    mut lib: QueryStd,
+    identity: blood.emit.BinaryIdentity,
+    mut prof: blood.drive_core.RunProfile,
+) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let t0 = std.rt.monotonic_ns()
+    let fmt = run_inv.format
+    let image_digest = prove_hash_bytes32(identity.image)
+    let disk = blood.drive_core.system_disk()
+
+    let request = qv2_request(run_inv.db, run_inv.cmd, identity)
+    request.copy_answers = false
+    let store_dir = k2_store_dir(run_inv.db)
+    let oracle = blood.drive.admit.OracleMode.from_cache(request.mode)
+    let policy = if run_inv.frozen { blood.drive.admit.AdmitPolicy.frozen_with(oracle) }
+        else { blood.drive.admit.AdmitPolicy.stage(oracle) }
+    let owner = if policy.is_frozen() {
+        match admit_open_frozen(store_dir, blood.query.K2_WRITER, run_inv.branch) {
+            .Ok(v) => v
+            .Err(err) => return qv2_b2b_open_err(err, fmt)
+        }
+    } else {
+        match admit_open_store(mut disk, policy, .Some(run_inv.db.clone()), store_dir, blood.query.K2_WRITER, run_inv.branch, .CreateIfMissing, run_inv.verb) {
+            .Ok(v) => v
+            .Err(err) => return qv2_b2b_open_err(err, fmt)
+        }
+    }
+    let phase = blood.drive_core.start_span(mut prof, .Discover)
+    defer { let _ = blood.drive_core.finish_span(mut prof, phase) }
+    let pre_edit_pin = blood.query.CacheStamp.of(owner)
+    let stage_target = blood.query.CloseTarget { triple: blood.drive_core.host_target_triple(), dev_image: false }
+    let prepared = try {
+        qv2_admit_and_stage_checkout(mut disk, run_inv, root, mut lib, mut owner, mut request, mut prof, mut phase, move stage_target, [])?
+    } catch {
+        HostRefusal { text, reason } => return qv2_host_refused(HostRefusal { text, reason }, fmt, 1u8)
+        _ => ?
+    }
+    let K2PreparedCheckout { decls: raw_decls, sites, edits_len, staged_genesis, .. } = prepared
+    if staged_genesis is .Some(_) { request.staged_genesis = move staged_genesis }
+    let decls = k2_prepared_decls(mut owner, request.cache_dir, move raw_decls, sites)
+    match qv2_b2b_close_target(mut owner, sites, decls.view_of(), mut request, fmt) {
+        .Ok(_) => ()
+        .Err(e) => return e
+    }
+    let staged_edit = qv2_edited_from_staged(run_inv.db, pre_edit_pin, request, sites)
+
+    let (targets, secret_trait_id) = match prove_select_targets(mut owner, root, decls.view_of(), req.targets.view_of()) {
+        .Ok(v) => v
+        .Err(refusal) => return qv2_host_refused(refusal, fmt, 2u8)
+    }
+    let target_ids: Vec<blood_core.DefId> = [t.id for t in targets]
+    let tkey = blood.query.close_target_key()
+    let .Some(traw) = request.parameters.get_cloned(tkey) else {
+        return qv2_host_refused(HostRefusal { text: "missing close target" }, fmt, 1u8)
+    }
+    let base_target = blood_core.unpacked<blood.query.CloseTarget>(traw)
+        ?? return qv2_host_refused(HostRefusal { text: "invalid close target" }, fmt, 1u8)
+    let lib_target = blood.query.CloseTarget { exports: target_ids.clone(), ..base_target }
+    request.parameters.insert(tkey, blood_core.packed(lib_target))
+    let anchor_prod = blood.query.member_product(target_ids[0], blood_core.Phase.Link)
+    let scope_roots: Vec<blood_core.Product> = [anchor_prod]
+    // Ensure every `@verify.Contract` marker struct and its `pre`/`post` predicate functions are typechecked by K2.
+    for t in targets {
+        if t.spec is .Some(sb) {
+            scope_roots.push(blood.query.member_product(sb.spec_id, blood_core.Phase.Check))
+            if sb.pre_id is .Some(pid) { scope_roots.push(blood.query.member_product(pid, blood_core.Phase.Check)) }
+            if sb.post_id is .Some(qid) { scope_roots.push(blood.query.member_product(qid, blood_core.Phase.Check)) }
+        }
+    }
+    request.scope = blood.query.QueryScope.Roots(move scope_roots)
+    prof_k2_attach_std_proofs(disk, lib, sites, staged_edit, mut request)
+    let t_admit = std.rt.monotonic_ns()
+
+    let cache_dir = request.cache_dir.clone()
+    let params_snap = request.parameters.clone()
+    let cs = try {
+        blood.query.QuerySession.inspect(move owner, request)?
+    } catch {
+        fault => return qv2_host_refused(HostRefusal { text: qv2_query_fault_text(fault) }, fmt, 1u8)
+    }
+    defer cs.close()
+    if !cs.is_clean() {
+        return prof_k2_prove_verdict(mut cs, sites, edits_len, request, fmt)
+    }
+    let t_inspect = std.rt.monotonic_ns()
+
+    let bundle = match prove_link_bundle(mut cs, anchor_prod, params_snap) {
+        .Ok(b) => b
+        .Err(e) => return qv2_host_refused(HostRefusal { text: e }, fmt, 1u8)
+    }
+    let t_link = std.rt.monotonic_ns()
+
+    let admit_ms = blood.drive_core.profile_since_ns(t0, t_admit) / 1_000_000u64
+    let inspect_ms = blood.drive_core.profile_since_ns(t_admit, t_inspect) / 1_000_000u64
+    let link_ms = blood.drive_core.profile_since_ns(t_inspect, t_link) / 1_000_000u64
+
+    let me = match (try blood.proof.specs.make_mont_env()) {
+        .Ok(v) => v
+        .Err(e) => return qv2_host_refused(HostRefusal { text: "make_mont_env: $e" }, fmt, 1u8)
+    }
+    let budget = blood.proof.kernel.Budget.default_budget()
+    budget.max_steps = 2_000_000
+
+    let use_cache = !req.no_cache && cache_dir != ""
+    let cache_path = "$cache_dir/proof-receipts.v1"
+    let cache = blood.proof.audit.ReceiptCache.new(image_digest)
+    if use_cache {
+        let txt_opt = prove_read_text_opt(cache_path)
+        if txt_opt is .Some(txt) {
+            if (try blood.proof.audit.ReceiptCache.decode(txt)) is .Ok(loaded) {
+                if loaded.image_digest == image_digest { cache = loaded }
+            }
+        }
+    }
+
+    let out = "K2 direct-lib: ${targets.len()} target(s), ${bundle.module.functions.len()} linked fn(s) (admit=${admit_ms}ms inspect=${inspect_ms}ms link=${link_ms}ms)\n"
+    let errors: Vec<str> = []
+    let jitems: Vec<ProveJsonItem> = []
+    let all_receipts: Vec<blood.proof.kernel.ProofReceipt> = []
+    let all_cached: Vec<blood.proof.audit.CachedEntry> = []
+    let contract_refs: Vec<blood.proof.kernel.DigestRef> = []
+    let contracts: Vec<(blood.proof.audit.Contract, u32, bool)> = []
+    let assumed_callees: Vec<(str, str)> = []
+    let proved_fns: u64 = 0
+    let cached_fns: u64 = 0
+    let failures: u64 = 0
+
+    let t_prove0 = std.rt.monotonic_ns()
+    for tgt in targets {
+        let sym = tgt.symbol
+        let (c_res, src_tag, is_native): (Result<blood.proof.audit.Contract, str>, str, bool) = if tgt.spec is .Some(sb) {
+            let r: Result<blood.proof.audit.Contract, str> = match prove_load_pred(mut cs, params_snap, tgt.id, secret_trait_id) {
+                .Err(e) => .Err("$sym: $e")
+                .Ok(tp) => {
+                    let pre_r: Result<Option<blood.proof.native.PredDef>, str> = match sb.pre_id {
+                        .Some(pid) => match prove_load_pred(mut cs, params_snap, pid, secret_trait_id) { .Ok(v) => .Ok(.Some(v)), .Err(e) => .Err("$sym: pre: $e") }
+                        .None => .Ok(.None)
+                    }
+                    let post_r: Result<Option<blood.proof.native.PredDef>, str> = match sb.post_id {
+                        .Some(qid) => match prove_load_pred(mut cs, params_snap, qid, secret_trait_id) { .Ok(v) => .Ok(.Some(v)), .Err(e) => .Err("$sym: post: $e") }
+                        .None => .Ok(.None)
+                    }
+                    match pre_r {
+                        .Err(e) => .Err(e)
+                        .Ok(ep) => match post_r {
+                            .Err(e) => .Err(e)
+                            .Ok(eq) => match (try blood.proof.native.elaborate_native_contract(sym, tp, ep, eq, sb.mode, sb.injective, sb.relaxed)) {
+                                .Ok(c) => .Ok(c)
+                                .Err(e) => .Err(e.msg)
+                            }
+                        }
+                    }
+                }
+            }
+            (r, "verify.Contract", true)
+        } else {
+            match (try blood.proof.specs.contract_for(me, sym)) {
+                .Ok(.Some(c)) => (.Ok(c), "registered", false)
+                .Err(e) => (.Err("$sym: contract: $e"), "registered", false)
+                .Ok(.None) => {
+                    let r: Result<blood.proof.audit.Contract, str> = match prove_load_pred(mut cs, params_snap, tgt.id, secret_trait_id) {
+                        .Err(e) => .Err("$sym: $e")
+                        .Ok(tp) => match (try blood.proof.native.elaborate_native_contract(sym, tp, .None, .None, .Auto, false, .None)) {
+                            .Ok(c) => .Ok(c)
+                            .Err(e) => .Err(e.msg)
+                        }
+                    }
+                    (r, "ensures", true)
+                }
+            }
+        }
+        let c = match c_res {
+            .Ok(v) => v
+            .Err(msg) => {
+                if req.dump_bir {
+                    if prove_find_fn_def(bundle, sym) is .Ok(dd) {
+                        out.push(blood.proof.bir.dump_bir_summary(bundle.module, bundle.labels, dd))
+                    }
+                }
+                out.push("FAIL $msg\n"); errors.push(msg.clone()); failures += 1
+                jitems.push(ProveJsonItem { symbol: sym.clone(), source: src_tag, status: "fail", paths: 0, traps: 0, safety: 0, fresh: 0, cached: 0, steps: 0, taint_clean: false, witnesses: "", time_us: 0, error: msg })
+                continue
+            }
+        }
+        let cdig = match (try c.digest(me.env)) {
+            .Ok(d) => d
+            .Err(e) => {
+                let msg = "$sym: contract digest: $e"
+                out.push("FAIL $msg\n"); errors.push(msg); failures += 1; continue
+            }
+        }
+        contract_refs.push(blood.proof.kernel.DigestRef { name: c.name.clone(), digest: cdig })
+        let def = match prove_find_fn_def(bundle, sym) {
+            .Ok(d) => d
+            .Err(e) => { out.push("FAIL $e\n"); errors.push(e); failures += 1; continue }
+        }
+        if req.dump_bir {
+            out.push(blood.proof.bir.dump_bir_summary(bundle.module, bundle.labels, def))
+        }
+        let ts = std.rt.monotonic_ns()
+        match (try blood.proof.bir.verify_contract(bundle.module, bundle.labels, bundle.struct_names, def, c, mut me.env, budget, image_digest, use_cache, mut cache)) {
+            .Ok(rep) => {
+                let us = blood.drive_core.profile_since_ns(ts, std.rt.monotonic_ns()) / 1_000u64
+                let tc = if rep.taint_clean { "clean" } else { "LEAK(${rep.taint_findings.len()})" }
+                let is_cached = rep.receipts.len() == 0 && rep.cached.len() > 0
+                let status = if is_cached { cached_fns += 1; "CACHED" } else { proved_fns += 1; "PROVED" }
+                let src_note = if is_native { " [$src_tag]" } else { "" }
+                out.push("$status ${rep.symbol}$src_note: paths=${rep.return_paths} traps=${rep.trap_paths_proved} safety=${rep.safety_proved} fresh=${rep.receipts.len()} cached=${rep.cached.len()} steps=${rep.total_steps} taint=$tc time=${us}us\n")
+                for note in rep.notes { out.push("  note: $note\n") }
+                if !rep.taint_clean {
+                    for tf in rep.taint_findings {
+                        let tm = "${rep.symbol}: taint: $tf"
+                        out.push("  taint: $tf\n"); errors.push(tm)
+                    }
+                    failures += 1
+                }
+                for rc in rep.receipts { all_receipts.push(rc.clone()) }
+                for ce in rep.cached { all_cached.push(ce.clone()) }
+                for cu in rep.callees_used { assumed_callees.push((rep.symbol.clone(), cu.clone())) }
+                jitems.push(ProveJsonItem {
+                    symbol: rep.symbol.clone(), source: src_tag, status: if is_cached { "cached" } else { "proved" },
+                    paths: rep.return_paths, traps: rep.trap_paths_proved, safety: rep.safety_proved,
+                    fresh: rep.receipts.len(), cached: rep.cached.len(), steps: rep.total_steps,
+                    taint_clean: rep.taint_clean, witnesses: if is_native { "synthesized" } else { "oracle" },
+                    time_us: us, error: "",
+                })
+                contracts.push((move c, def, is_native))
+            }
+            .Err(e) => {
+                out.push("FAIL ${e.msg}\n")
+                out.push(blood.proof.bir.dump_bir_summary(bundle.module, bundle.labels, def))
+                errors.push(e.msg.clone()); failures += 1
+                jitems.push(ProveJsonItem { symbol: sym.clone(), source: src_tag, status: "fail", paths: 0, traps: 0, safety: 0, fresh: 0, cached: 0, steps: 0, taint_clean: false, witnesses: "", time_us: 0, error: e.msg })
+            }
+        }
+    }
+    let prove_ms = blood.drive_core.profile_since_ns(t_prove0, std.rt.monotonic_ns()) / 1_000_000u64
+
+    // Modular callee closure: fail closed unless `--allow-assumed` is explicitly passed.
+    let unproved_callees: u64 = 0
+    for (caller, callee) in assumed_callees {
+        let proved = for (pc, _, _) in contracts { if pc.symbol == callee { break true } } else { false }
+        if !proved {
+            unproved_callees += 1
+            if req.allow_assumed {
+                out.push("  ASSUMED (--allow-assumed): $caller -> $callee\n")
+            } else {
+                let msg = "unproved modular callee: $caller -> $callee (include `$callee` or pass --allow-assumed)"
+                out.push("FAIL $msg\n"); errors.push(msg); failures += 1
+            }
+        }
+    }
+    if assumed_callees.len() > 0 && unproved_callees == 0 {
+        out.push("MODULAR_CLOSURE ok (${assumed_callees.len()} callee edge(s), all proved in this run)\n")
+    }
+
+    // Track B: always-on spec-strength audit (oracle/synthesized witnesses, vacuity/tautology/sensitivity,
+    // fallible accept/reject completeness, uniqueness, injectivity, and `verify.breaks` degenerate mutants).
+    let t_audit0 = std.rt.monotonic_ns()
+    let audit_ok: u64 = 0
+    let degen_caught: u64 = 0
+    let degen_total: u64 = 0
+    let uniq_proved: u64 = 0
+    let uniq_relaxed: u64 = 0
+    let inj_proved: u64 = 0
+    let fallible_cnt: u64 = 0
+    let saved_rows: Vec<Vec<Vec<std.bigint.BigInt>>> = []
+    for (c, def, is_native) in contracts {
+        let rows = if is_native {
+            blood.proof.mutate.synthesize_scalar_witnesses(me.env, bundle.module, def, c, budget)
+        } else {
+            blood.proof.specs.oracle_rows_for(c.symbol)
+        }
+        let labeled: Vec<(str, Vec<std.bigint.BigInt>)> = []
+        for ri in 0..rows.len() { labeled.push(("v$ri", rows[ri].clone())) }
+        let oerrs = blood.proof.audit.check_oracle_vectors(me.env, c, labeled.view_of(), budget)
+        let srep = blood.proof.audit.audit_contract(me.env, c, rows.view_of(), c.unfolds.view_of(), 7, 16, budget)
+        let findings = srep.findings()
+        if c.fallibility is .Fallible { .. } { fallible_cnt += 1 }
+        let uniq_ok = match c.categoricity {
+            .Relaxed { reason } => {
+                uniq_relaxed += 1
+                out.push("  audit ${c.name}: RELAXED ($reason)\n")
+                true
+            }
+            .Unique => match blood.proof.specs.check_registered_uniqueness(me.env, c, rows.view_of(), budget) {
+                .Unique { .. } => { uniq_proved += 1; true }
+                .Ambiguous { witness } => {
+                    let msg = "${c.name}: ambiguous output `${witness.output}`"
+                    out.push("  AUDIT FAIL $msg\n"); errors.push(msg); false
+                }
+                .Inconclusive { unproved_outputs } => {
+                    let msg = "${c.name}: uniqueness inconclusive (${unproved_outputs.len()} output(s))"
+                    out.push("  AUDIT FAIL $msg\n"); errors.push(msg); false
+                }
+            }
+        }
+        let inj_ok = match c.injectivity {
+            .None => true
+            .Some(inj) => match blood.proof.audit.check_injectivity_auto(me.env, c, inj, rows.view_of(), budget) {
+                .Injective { .. } => { inj_proved += 1; true }
+                .Collision { key_var, .. } => {
+                    let msg = "${c.name}: injectivity collision on var $key_var"
+                    out.push("  AUDIT FAIL $msg\n"); errors.push(msg); false
+                }
+                .Inconclusive { unproved_keys } => {
+                    let msg = "${c.name}: injectivity inconclusive (${unproved_keys.len()} key(s))"
+                    out.push("  AUDIT FAIL $msg\n"); errors.push(msg); false
+                }
+            }
+        }
+        let mvs = blood.proof.audit.run_degenerate_mutants(me.env, c, rows.view_of(), budget)
+        let m_surv: u64 = 0
+        for mv in mvs {
+            degen_total += 1
+            match mv {
+                .Caught { .. } => degen_caught += 1
+                .Survived { mutant, .. } | .WrongFailure { mutant, .. } => {
+                    m_surv += 1
+                    let msg = "${c.name}: degenerate mutant `$mutant` survived"
+                    out.push("  AUDIT FAIL $msg\n"); errors.push(msg)
+                }
+            }
+        }
+        if oerrs.len() == 0 && srep.is_strong() && uniq_ok && inj_ok && m_surv == 0 {
+            audit_ok += 1
+        } else {
+            for oe in oerrs { let msg = "${c.name}: oracle $oe"; out.push("  AUDIT FAIL $msg\n"); errors.push(msg) }
+            for fd in findings { let msg = "${c.name}: $fd"; out.push("  AUDIT FAIL $msg\n"); errors.push(msg) }
+            failures += 1
+        }
+        saved_rows.push(move rows)
+    }
+
+    let composed_ok = false
+    let has_raw = for (c, _, _) in contracts { if c.symbol == "tls.mont_mul_raw" { break true } } else { false }
+    let has_red = for (c, _, _) in contracts { if c.symbol == "tls.mont_reduce" { break true } } else { false }
+    if has_raw && has_red {
+        let cenv = blood.proof.kernel.SpecEnv.new()
+        match (try blood.proof.specs.prove_composed_mont_mul_unique(mut cenv, "tls.mont_mul_composed.unique", budget)) {
+            .Ok(crec) => {
+                composed_ok = true
+                out.push("  composed-unique tls.mont_mul_raw;tls.mont_reduce: PROVED (steps=${crec.steps()}, axioms=${crec.axioms().len()})\n")
+            }
+            .Err(e) => { let msg = "composed-unique: $e"; out.push("  AUDIT FAIL $msg\n"); errors.push(msg); failures += 1 }
+        }
+    }
+    let der_len_inj_n: u64 = 0
+    let has_next = for (c, _, _) in contracts { if c.symbol == "tls.DerReader.next" { break true } } else { false }
+    if has_next {
+        let denv = blood.proof.kernel.SpecEnv.new()
+        match (try blood.proof.specs.prove_der_length_injective(mut denv, budget)) {
+            .Ok(drecs) => {
+                der_len_inj_n = drecs.len()
+                let dsteps: u64 = 0
+                for dr in drecs { dsteps += dr.steps() }
+                out.push("  der-length-injective (X.690 §10.1): PROVED (${drecs.len()}/25 pairs, steps=$dsteps, axioms=0)\n")
+            }
+            .Err(e) => { let msg = "der-length-injective: $e"; out.push("  AUDIT FAIL $msg\n"); errors.push(msg); failures += 1 }
+        }
+    }
+    let audit_ms = blood.drive_core.profile_since_ns(t_audit0, std.rt.monotonic_ns()) / 1_000_000u64
+    out.push("AUDIT strong=${audit_ok}/${contracts.len()} unique=${uniq_proved} relaxed=${uniq_relaxed} injective=${inj_proved} fallible=${fallible_cnt} degen_mutants=${degen_caught}/${degen_total} time=${audit_ms}ms\n")
+
+    // Optional real BIR-level mutation gate + negative controls (`--mutate`).
+    let tot_m: u64 = 0
+    let tot_c: u64 = 0
+    let mut_skipped: u64 = 0
+    let mut_ms: u64 = 0
+    if req.mutate {
+        let t_mut0 = std.rt.monotonic_ns()
+        for ci in 0..contracts.len() {
+            let (c, def, _) = contracts[ci]
+            let rows = saved_rows[ci]
+            if c.symbol == "tls.mont_addmul_row" {
+                let bad_c = c.clone(); bad_c.call_guards.truncate(2)
+                if (try blood.proof.specs.make_mont_env()) is .Ok(bad_me) {
+                    let dc = blood.proof.audit.ReceiptCache.new(image_digest)
+                    match (try blood.proof.bir.verify_contract(bundle.module, bundle.labels, bundle.struct_names, def, bad_c, mut bad_me.env, budget, image_digest, false, mut dc)) {
+                        .Err(be) => out.push("  neg-control tls.mont_addmul_row (no k<=MAX-4): REJECTED as expected (${be.msg})\n")
+                        .Ok(_) => { let msg = "neg-control: mont_addmul_row verified without k<=MAX-4"; out.push("  MUTATE FAIL: $msg\n"); errors.push(msg); failures += 1 }
+                    }
+                }
+            }
+            if c.symbol == "tls.sealed_len" {
+                let bad_c = c.clone()
+                bad_c.call_guards = [.ParamLeConst { param: 0, max: blood.proof.specs.SEALED_LEN_MAX + 1 }]
+                if (try blood.proof.specs.make_mont_env()) is .Ok(bad_me) {
+                    let dc = blood.proof.audit.ReceiptCache.new(image_digest)
+                    match (try blood.proof.bir.verify_contract(bundle.module, bundle.labels, bundle.struct_names, def, bad_c, mut bad_me.env, budget, image_digest, false, mut dc)) {
+                        .Err(be) => out.push("  neg-control tls.sealed_len (SEALED_LEN_MAX+1): REJECTED as expected (${be.msg})\n")
+                        .Ok(_) => { let msg = "neg-control: sealed_len verified at SEALED_LEN_MAX+1"; out.push("  MUTATE FAIL: $msg\n"); errors.push(msg); failures += 1 }
+                    }
+                }
+            }
+            if c.symbol == "tls.der_bool" {
+                let we = blood.proof.specs.contract_der_bool_weak_always_err()
+                let ae_surv = for mv in blood.proof.audit.run_degenerate_mutants(me.env, we, rows.view_of(), budget) {
+                    if mv is .Survived { mutant, .. } && mutant == "always_err" { break true }
+                } else { false }
+                let wb = blood.proof.specs.contract_der_bool_weak_ber()
+                let ber_col = match wb.injectivity.clone() {
+                    .Some(bi) => blood.proof.audit.check_injectivity_auto(me.env, wb, bi, rows.view_of(), budget) is .Collision { .. }
+                    .None => false
+                }
+                if ae_surv && ber_col {
+                    out.push("  neg-control tls.der_bool (weak_always_err + weak_ber): CAUGHT as expected\n")
+                } else {
+                    let msg = "neg-control: der_bool weak specs not caught (ae=$ae_surv ber=$ber_col)"
+                    out.push("  MUTATE FAIL: $msg\n"); errors.push(msg); failures += 1
+                }
+            }
+            if !blood.proof.mutate.can_mutate_contract(c) {
+                mut_skipped += 1
+                continue
+            }
+            let ms = blood.proof.mutate.run_bir_mutation_gate(me.env, bundle.module, bundle.labels, def, c, rows.view_of(), budget)
+            if !ms.baseline_ok {
+                let msg = "mutate ${ms.symbol}: baseline failed: ${ms.baseline_err}"
+                out.push("MUTATE FAIL $msg\n"); errors.push(msg); failures += 1; continue
+            }
+            tot_m += ms.total; tot_c += ms.caught
+            out.push("MUTATE ${ms.symbol}: caught=${ms.caught}/${ms.total} survived_body=${ms.survived_body.len()} survived_guard=${ms.survived_guard.len()}\n")
+            for sb in ms.survived_body { out.push("  survived(body): $sb\n") }
+            for sg in ms.survived_guard { out.push("  survived(guard): $sg\n") }
+            if c.symbol == "tls.mont_adc" {
+                let weak = blood.proof.specs.contract_mont_adc_weak_no_hi(me)
+                let wms = blood.proof.mutate.run_bir_mutation_gate(me.env, bundle.module, bundle.labels, def, weak, rows.view_of(), budget)
+                out.push("  neg-control ${wms.symbol}: caught=${wms.caught}/${wms.total} survived_body=${wms.survived_body.len()}\n")
+                if wms.survived_body.len() == 0 {
+                    let msg = "neg-control: mont_adc.weak_no_hi did not let a mutant survive"
+                    out.push("  MUTATE FAIL: $msg\n"); errors.push(msg); failures += 1
+                }
+            }
+        }
+        mut_ms = blood.drive_core.profile_since_ns(t_mut0, std.rt.monotonic_ns()) / 1_000_000u64
+        out.push("MUTATE_TOTAL caught=${tot_c}/${tot_m} skipped_non_scalar=${mut_skipped} time=${mut_ms}ms\n")
+    }
+
+    // 1. Per-run VC_LOCK.
+    let vc_lock = blood.proof.audit.SpecLock.from_env(me.env)
+    let raw_issues = blood.proof.audit.verify_receipts(vc_lock, all_receipts.view_of(), [])
+    let vc_issues: Vec<blood.proof.audit.LockIssue> = []
+    for iss in move raw_issues {
+        if use_cache && iss is .MissingProof { law } {
+            let covered = for ce in all_cached {
+                if ce.law_name == law {
+                    let ok = for e in vc_lock.entries {
+                        if e.kind is .Law && e.name == law && e.digest == ce.law_digest { break true }
+                    } else { false }
+                    if ok { break true }
+                }
+            } else { false }
+            if covered { continue }
+        }
+        vc_issues.push(move iss)
+    }
+    let used_prop = false
+    let used_arith = false
+    let used_bv = false
+    for rc in all_receipts {
+        for rt in rc.rules() {
+            match rt { .Prop => used_prop = true, .Arith => used_arith = true, .BvLrat => used_bv = true }
+        }
+    }
+    let rtags: Vec<str> = []
+    if used_prop { rtags.push("prop") }
+    if used_arith { rtags.push("arith") }
+    if used_bv { rtags.push("bv_lrat") }
+    let rules_txt = if rtags.len() == 0 { "cached" } else { std.text.join(rtags, ",") }
+    let vc_root_hex = std.enc.hex_32(vc_lock.root_digest)
+    out.push("VC_LOCK root=$vc_root_hex fresh=${all_receipts.len()} cached=${all_cached.len()} rules=$rules_txt issues=${vc_issues.len()} axioms=0 prove_total=${prove_ms}ms\n")
+    for iss in vc_issues {
+        let msg = "vc-issue: $iss"
+        out.push("  $msg\n"); errors.push(msg); failures += 1
+    }
+
+    // 2. Implementation-independent SPEC_LOCK.
+    let spec_lock = blood.proof.audit.SpecLock.spec_only(me.env, contract_refs.view_of())
+    let spec_root_hex = std.enc.hex_32(spec_lock.root_digest)
+    out.push("SPEC_LOCK root=$spec_root_hex entries=${spec_lock.entries.len()} contracts=${contract_refs.len()}\n")
+    if req.write_lock is .Some(path) {
+        let wr: Result<(), std.os.Errno> = try std.fs_ops.write_atomic(path, spec_lock.encode())
+        if wr is .Err(err) {
+            return qv2_host_refused(HostRefusal { text: "failed to write spec lock $path (errno ${err.code})" }, fmt, 1u8)
+        }
+        out.push("  wrote spec lock -> $path\n")
+    }
+    let lock_drift: u64 = 0
+    if req.check_lock is .Some(path) {
+        let txt = std.sys.Fs.read_text(path)
+            ?? return qv2_host_refused(HostRefusal { text: "failed to read spec lock $path" }, fmt, 1u8)
+        let base = match (try blood.proof.audit.SpecLock.decode(txt)) {
+            .Ok(l) => l
+            .Err(e) => return qv2_host_refused(HostRefusal { text: "invalid spec lock $path: $e" }, fmt, 1u8)
+        }
+        let diff = blood.proof.audit.diff_locks(base, spec_lock)
+        lock_drift = diff.len()
+        if lock_drift > 0 {
+            out.push("  SPEC LOCK DRIFT: $lock_drift change(s)\n")
+            for ch in diff {
+                let msg = "spec lock drift: ${ch.change} ${ch.kind} ${ch.name}"
+                out.push("    ${ch.change} ${ch.kind} ${ch.name}\n"); errors.push(msg)
+            }
+            failures += 1
+        } else {
+            out.push("  spec lock matches $path\n")
+        }
+    }
+
+    if use_cache && !run_inv.frozen && failures == 0 && all_receipts.len() > 0 {
+        let mk: Result<(), std.os.Errno> = try std.os.mkdir_all(cache_dir)
+        if mk is .Err(err) { out.push("  warn: could not create cache dir $cache_dir (errno ${err.code})\n") }
+        let wr: Result<(), std.os.Errno> = try std.fs_ops.write_atomic(cache_path, cache.encode())
+        if wr is .Err(err) { out.push("  warn: could not write receipt cache $cache_path (errno ${err.code})\n") }
+    }
+
+    let code: u8 = if failures > 0 { 1u8 } else { 0u8 }
+    if fmt is .Json {
+        return blood.diag.Rendered.json(ProveJsonReport {
+            schema_version: 1,
+            ok: failures == 0,
+            targets: targets.len(),
+            linked_fns: bundle.module.functions.len(),
+            proved: proved_fns,
+            cached_fns,
+            failures,
+            fresh_receipts: all_receipts.len(),
+            cached_receipts: all_cached.len(),
+            axioms: 0,
+            vc_lock_root: vc_root_hex,
+            spec_lock_root: spec_root_hex,
+            modular_edges: assumed_callees.len(),
+            unproved_callees,
+            audit_strong: audit_ok,
+            unique: uniq_proved,
+            relaxed: uniq_relaxed,
+            injective: inj_proved,
+            fallible: fallible_cnt,
+            der_len_inj_receipts: der_len_inj_n,
+            composed_mont_unique: composed_ok,
+            degen_caught,
+            degen_total,
+            mutate_caught: tot_c,
+            mutate_total: tot_m,
+            mutate_skipped: mut_skipped,
+            lock_drift,
+            timing_ms: ProveJsonTiming { admit: admit_ms, inspect: inspect_ms, link: link_ms, prove: prove_ms, audit: audit_ms, mutate: mut_ms },
+            results: move jitems,
+            errors: move errors,
+        }, code)
+    }
+    blood.diag.Rendered { text: move out, code }
+}
+
+/// Entry point for `blood prove` from `dispatch_query_v2`.
+pub fn dispatch_prove_v2(
+    inv: CliInvocation,
+    identity: blood.emit.BinaryIdentity,
+    mut prof: blood.drive_core.RunProfile,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    let Command.Prove { req } = inv.cmd.clone() else {
+        return cli_usage_refusal("expected `prove` command", inv.format)
+    }
+    let disk = blood.drive_core.system_disk()
+    try {
+        let (run_inv, lib, root) = match qv2_prepare_dispatch(mut disk, inv, identity.image, mut prof)? {
+            .Ok(v) => v
+            .Err(e) => return cli_usage_refusal(e, inv.format)
+        }
+        provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+            exec_prove_v2(run_inv, req, root, mut lib, identity, mut prof)?
+        }
+    } catch {
+        blood.drive_core.BackingRefused { dir, .. } => qv2_b2b_host_fault("$dir: backing refused", inv.format)
+        blood.drive_core.IoFailed { path, code } => qv2_b2b_host_fault(blood.drive_core.io_code_text(path, code), inv.format)
+    }
+}

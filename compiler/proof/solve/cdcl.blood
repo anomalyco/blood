@@ -1,0 +1,446 @@
+/// Untrusted, deterministic 1-UIP CDCL SAT solver emitting exact LRAT-RUP proofs.
+///
+/// Trust boundary: OUTSIDE the TCB. Every `SatResult.Unsat` certificate must be
+/// replayed by `blood.proof.kernel.check_lrat` (or `check_bv_lrat` / `check_law`).
+/// Uses integer-only VSIDS (no floats, no randomness) and two-watched literals.
+namespace blood.proof.solve
+
+/// Outcome of solving a `Cnf` within `max_conflicts`.
+@derive(Eq, Show)
+pub enum SatResult {
+    /// Satisfying assignment indexed by 1-based variable ID (`model[0]` unused).
+    Sat { model: Vec<bool> },
+    /// Unsatisfiable, accompanied by a replayable LRAT-RUP proof of the empty clause.
+    Unsat { steps: Vec<blood.proof.kernel.LratStep> },
+    /// Conflict budget exhausted without deciding.
+    Unknown { conflicts: u64 },
+}
+
+priv const S_UNDEF: u8 = 0
+priv const S_TRUE: u8 = 1
+priv const S_FALSE: u8 = 2
+priv const NO_CLAUSE: u32 = 0xffff_ffffu32
+
+priv struct Clause {
+    pub id: u64,
+    pub lits: Vec<i32>,
+}
+
+priv fn lit_var(lit: i32) -> u32 {
+    if lit > 0 { lit.to_u32() } else { (0i32 - lit).to_u32() }
+}
+
+/// Dense index `0 .. 2 * (num_vars + 1)` for a non-zero literal.
+priv fn lit_code(lit: i32) -> u64 {
+    let v = lit_var(lit).to_u64()
+    if lit > 0 { v * 2 } else { v * 2 + 1 }
+}
+
+priv struct Solver {
+    pub num_vars: u32,
+    pub clauses: Vec<Clause>,
+    pub watches: Vec<Vec<u32>>,
+    pub assign: Vec<u8>,
+    pub level: Vec<u32>,
+    pub reason: Vec<u32>,
+    pub seen: Vec<bool>,
+    pub phase: Vec<bool>,
+    pub activity: Vec<u64>,
+    pub act_inc: u64,
+    pub trail: Vec<i32>,
+    pub trail_lim: Vec<u64>,
+    pub qhead: u64,
+    pub next_id: u64,
+    pub steps: Vec<blood.proof.kernel.LratStep>,
+}
+
+priv fn solver_val(s: Solver, lit: i32) -> u8 {
+    let a = s.assign[lit_var(lit).to_u64()]
+    if a == S_UNDEF { return S_UNDEF }
+    if lit > 0 { a } else if a == S_TRUE { S_FALSE } else { S_TRUE }
+}
+
+priv fn solver_dl(s: Solver) -> u32 {
+    s.trail_lim.len().to_u32()
+}
+
+priv fn solver_enqueue(mut s: Solver, lit: i32, reason_idx: u32) {
+    let v = lit_var(lit).to_u64()
+    s.assign[v] = if lit > 0 { S_TRUE } else { S_FALSE }
+    s.level[v] = solver_dl(s)
+    s.reason[v] = reason_idx
+    s.phase[v] = lit > 0
+    s.trail.push(lit)
+}
+
+priv fn solver_bump(mut s: Solver, v: u32) {
+    let vi = v.to_u64()
+    s.activity[vi] += s.act_inc
+    if s.activity[vi] > (1u64 << 56) {
+        for i in 1..=s.num_vars.to_u64() {
+            s.activity[i] = s.activity[i] >> 32
+        }
+        s.act_inc = s.act_inc >> 32
+        if s.act_inc == 0 { s.act_inc = 1 }
+    }
+}
+
+priv fn solver_decay(mut s: Solver) {
+    // Multiply increment by ~1.0625 (17/16) in exact integer arithmetic.
+    let step = s.act_inc >> 4
+    s.act_inc += if step == 0 { 1 } else { step }
+    if s.act_inc > (1u64 << 52) {
+        for i in 1..=s.num_vars.to_u64() {
+            s.activity[i] = s.activity[i] >> 32
+        }
+        s.act_inc = s.act_inc >> 32
+        if s.act_inc == 0 { s.act_inc = 1 }
+    }
+}
+
+priv fn solver_backtrack(mut s: Solver, target_dl: u32) {
+    let td = target_dl.to_u64()
+    if s.trail_lim.len() <= td { return }
+    let stop = s.trail_lim[td]
+    while s.trail.len() > stop {
+        let lit = s.trail.pop() catch { std.NotFound => break }
+        let v = lit_var(lit).to_u64()
+        s.assign[v] = S_UNDEF
+        s.reason[v] = NO_CLAUSE
+    }
+    s.qhead = stop
+    s.trail_lim.truncate(td)
+}
+
+/// Propagate queued literals; returns conflicting clause index or `NO_CLAUSE`.
+priv fn solver_propagate(mut s: Solver) -> u32 {
+    while s.qhead < s.trail.len() {
+        let p = s.trail[s.qhead]
+        s.qhead += 1
+        let false_lit = 0i32 - p
+        let wc = lit_code(false_lit)
+        let wlen = s.watches[wc].len()
+        let confl = NO_CLAUSE
+        let i: u64 = 0
+        let j: u64 = 0
+        while i < wlen {
+            let ci = s.watches[wc][i]
+            i += 1
+            let cidx = ci.to_u64()
+            if s.clauses[cidx].lits[0] == false_lit {
+                let tmp = s.clauses[cidx].lits[1]
+                s.clauses[cidx].lits[0] = tmp
+                s.clauses[cidx].lits[1] = false_lit
+            }
+            let first = s.clauses[cidx].lits[0]
+            if solver_val(s, first) == S_TRUE {
+                s.watches[wc][j] = ci
+                j += 1
+                continue
+            }
+            let found = false
+            let clen = s.clauses[cidx].lits.len()
+            let k: u64 = 2
+            while k < clen {
+                let cand = s.clauses[cidx].lits[k]
+                if solver_val(s, cand) != S_FALSE {
+                    s.clauses[cidx].lits[1] = cand
+                    s.clauses[cidx].lits[k] = false_lit
+                    // `cand != false_lit` because `solver_val(false_lit) == S_FALSE`.
+                    s.watches[lit_code(cand)].push(ci)
+                    found = true
+                    break
+                }
+                k += 1
+            }
+            if found { continue }
+            s.watches[wc][j] = ci
+            j += 1
+            if solver_val(s, first) == S_FALSE {
+                confl = ci
+                while i < wlen {
+                    let rem_ci = s.watches[wc][i]
+                    s.watches[wc][j] = rem_ci
+                    i += 1
+                    j += 1
+                }
+                break
+            } else {
+                solver_enqueue(mut s, first, ci)
+            }
+        }
+        s.watches[wc].truncate(j)
+        if confl != NO_CLAUSE {
+            s.qhead = s.trail.len()
+            return confl
+        }
+    }
+    NO_CLAUSE
+}
+
+priv fn reverse_u64(mut xs: Vec<u64>) {
+    let n = xs.len()
+    let i: u64 = 0
+    while i < n / 2 {
+        let j = n - 1 - i
+        let tmp = xs[i]
+        xs[i] = xs[j]
+        xs[j] = tmp
+        i += 1
+    }
+}
+
+/// Append level-0 reason clause IDs (in reverse trail order) for every level-0
+/// variable currently marked in `s.seen`, clearing their `seen` flags.
+priv fn collect_level0_reasons(mut s: Solver, lvl0_end: u64, mut rev_hints: Vec<u64>) {
+    let i = lvl0_end
+    while i > 0 {
+        i -= 1
+        let v = lit_var(s.trail[i])
+        let vi = v.to_u64()
+        if s.seen[vi] {
+            s.seen[vi] = false
+            let rc = s.reason[vi]
+            if rc != NO_CLAUSE {
+                let rci = rc.to_u64()
+                rev_hints.push(s.clauses[rci].id)
+                for q in s.clauses[rci].lits {
+                    let qv = lit_var(q).to_u64()
+                    if qv != vi { s.seen[qv] = true }
+                }
+            }
+        }
+    }
+}
+
+/// Emit the final LRAT-RUP step deriving the empty clause from a level-0 conflict.
+priv fn emit_empty_from_level0(mut s: Solver, confl_idx: u32) {
+    let ci = confl_idx.to_u64()
+    let rev_hints: Vec<u64> = [s.clauses[ci].id]
+    for q in s.clauses[ci].lits {
+        s.seen[lit_var(q).to_u64()] = true
+    }
+    let end = if s.trail_lim.len() == 0 { s.trail.len() } else { s.trail_lim[0] }
+    collect_level0_reasons(mut s, end, mut rev_hints)
+    reverse_u64(mut rev_hints)
+    let id = s.next_id
+    s.next_id += 1
+    s.steps.push(.AddRup { id, lits: [], hints: move rev_hints })
+}
+
+/// 1-UIP conflict analysis returning `(learnt_lits, backtrack_level, lrat_hints)`.
+priv fn solver_analyze(mut s: Solver, confl_idx: u32) -> (Vec<i32>, u32, Vec<u64>) {
+    let dl = solver_dl(s)
+    let learnt: Vec<i32> = [0i32]
+    let rev_hints: Vec<u64> = []
+    let path_c: u32 = 0
+    let p: i32 = 0
+    let c = confl_idx
+    let index = s.trail.len()
+    loop {
+        let ci = c.to_u64()
+        rev_hints.push(s.clauses[ci].id)
+        let clen = s.clauses[ci].lits.len()
+        for k in 0..clen {
+            let q = s.clauses[ci].lits[k]
+            if q == p { continue }
+            let v = lit_var(q)
+            let vi = v.to_u64()
+            if s.seen[vi] { continue }
+            s.seen[vi] = true
+            let lv = s.level[vi]
+            if lv == 0 {
+                // Kept marked in `seen` for `collect_level0_reasons`.
+                ()
+            } else {
+                solver_bump(mut s, v)
+                if lv == dl {
+                    path_c += 1
+                } else {
+                    learnt.push(q)
+                }
+            }
+        }
+        while index > 0 {
+            index -= 1
+            if s.seen[lit_var(s.trail[index]).to_u64()] { break }
+        }
+        p = s.trail[index]
+        let pv = lit_var(p).to_u64()
+        c = s.reason[pv]
+        s.seen[pv] = false
+        path_c -= 1
+        if path_c == 0 { break }
+    }
+    learnt[0] = 0i32 - p
+    let lvl0_end = s.trail_lim[0]
+    collect_level0_reasons(mut s, lvl0_end, mut rev_hints)
+    for k in 1..learnt.len() {
+        s.seen[lit_var(learnt[k]).to_u64()] = false
+    }
+    reverse_u64(mut rev_hints)
+    let bt: u32 = 0
+    if learnt.len() > 1 {
+        let max_i: u64 = 1
+        let max_l = s.level[lit_var(learnt[1]).to_u64()]
+        for k in 2..learnt.len() {
+            let lv = s.level[lit_var(learnt[k]).to_u64()]
+            if lv > max_l { max_l = lv; max_i = k }
+        }
+        if max_i != 1 {
+            let tmp = learnt[1]
+            learnt[1] = learnt[max_i]
+            learnt[max_i] = tmp
+        }
+        bt = max_l
+    }
+    (learnt, bt, rev_hints)
+}
+
+priv fn solver_pick_branch(s: Solver) -> i32 {
+    let best_v: u32 = 0
+    let best_a: u64 = 0
+    for v in 1..=s.num_vars {
+        let vi = v.to_u64()
+        if s.assign[vi] == S_UNDEF {
+            let a = s.activity[vi]
+            if best_v == 0 || a > best_a {
+                best_v = v
+                best_a = a
+            }
+        }
+    }
+    if best_v == 0 { return 0 }
+    let iv = best_v.to_i32()
+    if s.phase[best_v.to_u64()] { iv } else { 0i32 - iv }
+}
+
+/// Solve `cnf` deterministically, producing an LRAT-RUP proof on UNSAT.
+pub fn solve_cnf(cnf: blood.proof.kernel.Cnf, max_conflicts: u64) -> SatResult {
+    let nv = cnf.num_vars
+    let n1 = nv.to_u64() + 1
+    let watches: Vec<Vec<u32>> = Vec.with_capacity(n1 * 2)
+    for _ in 0..(n1 * 2) { watches.push([]) }
+    let s = Solver {
+        num_vars: nv,
+        clauses: Vec.with_capacity(cnf.clauses.len()),
+        watches: move watches,
+        assign: Vec.filled(n1, S_UNDEF),
+        level: Vec.filled(n1, 0u32),
+        reason: Vec.filled(n1, NO_CLAUSE),
+        seen: Vec.filled(n1, false),
+        phase: Vec.filled(n1, false),
+        activity: Vec.filled(n1, 0u64),
+        act_inc: 64,
+        trail: [],
+        trail_lim: [],
+        qhead: 0,
+        next_id: cnf.clauses.len() + 1,
+        steps: [],
+    }
+    // Load initial clauses, preserving exact 1-based LRAT IDs.
+    let init_confl = NO_CLAUSE
+    for i in 0..cnf.clauses.len() {
+        let id = i + 1
+        let raw = cnf.clauses[i]
+        let dedup: Vec<i32> = []
+        let taut = false
+        for lit in raw {
+            let dup = false
+            for prev in dedup {
+                if prev == lit { dup = true; break }
+                if prev == 0i32 - lit { taut = true; break }
+            }
+            if taut { break }
+            if !dup { dedup.push(lit) }
+        }
+        if taut { continue }
+        if dedup.len() == 0 {
+            return .Unsat { steps: [] }
+        }
+        let ci = s.clauses.len().to_u32()
+        for lit in dedup {
+            s.activity[lit_var(lit).to_u64()] += 1
+        }
+        if dedup.len() == 1 {
+            let u = dedup[0]
+            s.clauses.push(Clause { id, lits: move dedup })
+            let uv = solver_val(s, u)
+            if uv == S_FALSE && init_confl == NO_CLAUSE {
+                init_confl = ci
+            } else if uv == S_UNDEF {
+                solver_enqueue(mut s, u, ci)
+            }
+        } else {
+            let l0 = dedup[0]
+            let l1 = dedup[1]
+            s.clauses.push(Clause { id, lits: move dedup })
+            s.watches[lit_code(l0)].push(ci)
+            s.watches[lit_code(l1)].push(ci)
+        }
+    }
+    if init_confl != NO_CLAUSE {
+        emit_empty_from_level0(mut s, init_confl)
+        return .Unsat { steps: move s.steps }
+    }
+    let conflicts: u64 = 0
+    let restart_limit: u64 = 128
+    let since_restart: u64 = 0
+    loop {
+        let confl = solver_propagate(mut s)
+        if confl != NO_CLAUSE {
+            conflicts += 1
+            since_restart += 1
+            if solver_dl(s) == 0 {
+                emit_empty_from_level0(mut s, confl)
+                return .Unsat { steps: move s.steps }
+            }
+            if conflicts > max_conflicts {
+                return .Unknown { conflicts }
+            }
+            let (learnt, bt, hints) = solver_analyze(mut s, confl)
+            solver_decay(mut s)
+            let id = s.next_id
+            s.next_id += 1
+            s.steps.push(.AddRup { id, lits: learnt.clone(), hints: move hints })
+            solver_backtrack(mut s, bt)
+            let ci = s.clauses.len().to_u32()
+            let asserting = learnt[0]
+            if learnt.len() >= 2 {
+                let l1 = learnt[1]
+                s.watches[lit_code(asserting)].push(ci)
+                s.watches[lit_code(l1)].push(ci)
+            }
+            s.clauses.push(Clause { id, lits: move learnt })
+            solver_enqueue(mut s, asserting, ci)
+        } else {
+            if since_restart >= restart_limit && solver_dl(s) > 0 {
+                solver_backtrack(mut s, 0)
+                since_restart = 0
+                restart_limit = restart_limit + (restart_limit >> 1)
+            }
+            let next = solver_pick_branch(s)
+            if next == 0 {
+                let model: Vec<bool> = [a == S_TRUE for a in s.assign]
+                return .Sat { model: move model }
+            }
+            s.trail_lim.push(s.trail.len())
+            solver_enqueue(mut s, next, NO_CLAUSE)
+        }
+    }
+}
+
+/// Decode a `SatResult.Sat` model into `(var_id, u64_value)` pairs using `Blasted.vars`.
+pub fn decode_bv_model(vars: [blood.proof.kernel.BvVarBits], model: [bool]) -> Vec<(u32, u64)> {
+    let out: Vec<(u32, u64)> = Vec.with_capacity(vars.len())
+    for vb in vars {
+        let val: u64 = 0
+        for k in 0..vb.lits.len() {
+            let lit = vb.lits[k]
+            let bit = if lit > 0 { model[lit.to_u64()] } else { !model[(0i32 - lit).to_u64()] }
+            if bit { val = val | (1u64 << k) }
+        }
+        out.push((vb.var_id, val))
+    }
+    out
+}

@@ -1,0 +1,530 @@
+/// Fail-closed Floyd-Hoare natural-loop cutpoint extractor, modular callee-contract
+/// engine, and checked `powB` / `limbs` / versioned-slice theory (Step 2).
+///
+/// Trust boundary: part of the v1 verification TCB (alongside `bir_vc.blood` and
+/// `blood.proof.kernel`). Every `TheoryState.lemma_*` rule mirrors a theorem
+/// machine-checked in `tools/verify/kernel-lean/Kernel.lean` (Part 3) and proves
+/// its index side-condition in `blood.proof.kernel.check_law` before adding any
+/// equality or inequality.
+///
+/// Soundness invariants:
+/// - Computes dominators, finds every back-edge `u -> h`, and rejects irreducible
+///   CFGs (any remaining cycle) and nested loops (for v1).
+/// - Automatically computes `mod_slots`, `mod_slice_slots`, and `def_regs` over
+///   each natural loop body and havocs ALL of them at the cutpoint (callers
+///   cannot omit a modified slot or slice).
+/// - Never blindly trusts `Bounds.Proved`, `Bounds.IndexMax`, or `Int*NoWrap`.
+/// - Modular `Call`s emit the callee's preconditions as kernel-checked safety
+///   obligations, record `callees_used` so the runner verifies every assumed
+///   callee is itself proved, and produce a fresh `SliceOrigin.WriteRange` for
+///   every `mut` slice argument.
+namespace blood.proof.bir
+
+/// Canonical affine slice-index expression `base_pos - base_neg + off`.
+@derive(Copy, Eq, Show)
+pub struct IdxExpr {
+    pub base_pos: Option<u32>,
+    pub base_neg: Option<u32>,
+    pub off: i64,
+}
+
+pub fn idx_const(c: i64) -> IdxExpr {
+    IdxExpr { base_pos: .None, base_neg: .None, off: c }
+}
+
+pub fn idx_var(v: u32) -> IdxExpr {
+    IdxExpr { base_pos: .Some(v), base_neg: .None, off: 0 }
+}
+
+pub fn idx_of_sym(s: SymInt) -> IdxExpr fails { VerifyErr } {
+    match s {
+        .Var { id } => idx_var(id)
+        .Const { val } => {
+            if val > 0x7fff_ffff_ffff_ffffu64 {
+                fail verr("index constant $val exceeds i64.MAX")
+            }
+            idx_const(val.to_i64())
+        }
+    }
+}
+
+pub fn idx_add(e: IdxExpr, d: i64) -> IdxExpr {
+    IdxExpr { base_pos: e.base_pos, base_neg: e.base_neg, off: e.off + d }
+}
+
+pub fn idx_sub(a: IdxExpr, b: IdxExpr) -> Option<IdxExpr> {
+    if a.base_pos == b.base_pos && a.base_neg == b.base_neg {
+        return .Some(idx_const(a.off - b.off))
+    }
+    if b.base_pos is .None && b.base_neg is .None {
+        return .Some(IdxExpr { base_pos: a.base_pos, base_neg: a.base_neg, off: a.off - b.off })
+    }
+    if a.base_neg is .None && b.base_neg is .None {
+        if a.base_pos == b.base_pos { return .Some(idx_const(a.off - b.off)) }
+        return .Some(IdxExpr { base_pos: a.base_pos, base_neg: b.base_pos, off: a.off - b.off })
+    }
+    .None
+}
+
+pub fn idx_term(mut f: blood.proof.kernel.Formula, e: IdxExpr) -> u32 {
+    let cur: Option<u32> = .None
+    if e.base_pos is .Some(vp) { cur = .Some(f.v(vp)) }
+    if e.base_neg is .Some(vn) {
+        let tn = f.v(vn)
+        cur = match cur {
+            .Some(c) => .Some(f.sub(c, tn))
+            .None => .Some(f.neg(tn))
+        }
+    }
+    match cur {
+        .None => f.c_i64(e.off)
+        .Some(c) => {
+            if e.off == 0 { c }
+            else if e.off > 0 { let to = f.c_i64(e.off); f.add(c, to) }
+            else { let to = f.c_i64(0i64 - e.off); f.sub(c, to) }
+        }
+    }
+}
+
+pub fn idx_eq_f(a: IdxExpr, b: IdxExpr) -> blood.proof.kernel.Formula {
+    let f = blood.proof.kernel.Formula.new()
+    let ta = idx_term(mut f, a); let tb = idx_term(mut f, b); let _ = f.eq(ta, tb)
+    f
+}
+
+pub fn idx_le_f(a: IdxExpr, b: IdxExpr) -> blood.proof.kernel.Formula {
+    let f = blood.proof.kernel.Formula.new()
+    let ta = idx_term(mut f, a); let tb = idx_term(mut f, b); let _ = f.le(ta, tb)
+    f
+}
+
+pub fn idx_lt_f(a: IdxExpr, b: IdxExpr) -> blood.proof.kernel.Formula {
+    let f = blood.proof.kernel.Formula.new()
+    let ta = idx_term(mut f, a); let tb = idx_term(mut f, b); let _ = f.lt(ta, tb)
+    f
+}
+
+/// Lineage of an immutable symbolic `[u64]` slice version.
+@derive(Copy, Eq, Show)
+pub enum SliceOrigin {
+    Root { param_pos: u32, len_var: u32 },
+    Havoc { param_pos: u32, len_var: u32, loop_idx: u32 },
+    WriteOne { base: u32, len_var: u32, idx: IdxExpr, val: SymInt },
+    WriteRange { base: u32, len_var: u32, lo: IdxExpr, hi: IdxExpr },
+}
+
+pub fn SliceOrigin.len_var(o: SliceOrigin) -> u32 {
+    match o {
+        .Root { len_var, .. } | .Havoc { len_var, .. }
+        | .WriteOne { len_var, .. } | .WriteRange { len_var, .. } => len_var
+    }
+}
+
+/// Pointwise equality `forall p, lo <= p < hi => s_{v1}[p] = s_{v2}[p]`.
+@derive(Copy, Eq, Show)
+pub struct EqRange {
+    pub v1: u32,
+    pub v2: u32,
+    pub lo: IdxExpr,
+    pub hi: IdxExpr,
+}
+
+/// Untrusted trace of modular calls along a segment (helps tactics locate `q`, `rc`, etc.).
+@derive(Eq, Show)
+pub struct CallRecord {
+    pub callee: str,
+    pub scalar_args: Vec<SymInt>,
+    pub ret_vars: Vec<u32>,
+    pub slice_before: Option<u32>,
+    pub slice_after: Option<u32>,
+}
+
+/// Symbolic state + checked `powB` / `limbs` / `elem` theory table.
+@derive(Eq, Show)
+pub struct TheoryState {
+    pub next_var: u32,
+    pub hyps: Vec<blood.proof.kernel.Formula>,
+    pub versions: Vec<SliceOrigin>,
+    pub eq_ranges: Vec<EqRange>,
+    pub pows: Vec<(IdxExpr, u32)>,
+    pub limbs: Vec<(u32, IdxExpr, IdxExpr, u32)>,
+    pub elems: Vec<(u32, IdxExpr, u32)>,
+    pub callees_used: Vec<str>,
+    pub calls: Vec<CallRecord>,
+    pub wraps: Vec<WrapEvent>,
+    pub steps: u64,
+}
+
+pub fn TheoryState.new() -> TheoryState {
+    TheoryState {
+        next_var: 0, hyps: [], versions: [], eq_ranges: [],
+        pows: [], limbs: [], elems: [], callees_used: [], calls: [], wraps: [], steps: 0,
+    }
+}
+
+pub fn TheoryState.fresh_int(mut st: TheoryState) -> u32 {
+    let v = st.next_var
+    st.next_var += 1
+    v
+}
+
+pub fn TheoryState.fresh_u64(mut st: TheoryState) -> u32 {
+    let v = st.fresh_int()
+    st.hyps.push(mk_in_u64(v))
+    v
+}
+
+pub fn TheoryState.fresh_bit(mut st: TheoryState) -> u32 {
+    let v = st.fresh_int()
+    st.hyps.push(mk_in_bit(v))
+    v
+}
+
+pub fn TheoryState.pow_of(mut st: TheoryState, e: IdxExpr) -> u32 {
+    for (pe, v) in st.pows { if pe == e { return v } }
+    let v = st.fresh_int()
+    st.pows.push((e, v))
+    v
+}
+
+pub fn TheoryState.limbs_of(mut st: TheoryState, ver: u32, lo: IdxExpr, hi: IdxExpr) -> u32 {
+    for (lv, llo, lhi, v) in st.limbs {
+        if lv == ver && llo == lo && lhi == hi { return v }
+    }
+    let v = st.fresh_int()
+    st.limbs.push((ver, lo, hi, v))
+    v
+}
+
+pub fn TheoryState.elem_of(mut st: TheoryState, ver: u32, idx: IdxExpr) -> u32 {
+    for (ev, ei, v) in st.elems {
+        if ev == ver && ei == idx { return v }
+    }
+    let v = st.fresh_u64()
+    st.elems.push((ver, idx, v))
+    v
+}
+
+pub fn TheoryState.record_callee(mut st: TheoryState, name: str) {
+    for c in st.callees_used { if c == name { return } }
+    st.callees_used.push(name.clone())
+}
+
+/// Proof-sink bundling `SpecEnv`, `Budget`, `ReceiptCache`, and emitted receipts for one function.
+pub struct ProofSink {
+    pub prefix: str,
+    pub seq: u64,
+    pub budget: blood.proof.kernel.Budget,
+    pub image_digest: [u8; 32],
+    pub use_cache: bool,
+    pub receipts: Vec<blood.proof.kernel.ProofReceipt>,
+    pub cached: Vec<blood.proof.audit.CachedEntry>,
+    pub total_steps: u64,
+}
+
+pub fn ProofSink.new(prefix: str, budget: blood.proof.kernel.Budget, image_digest: [u8; 32], use_cache: bool) -> ProofSink {
+    ProofSink { prefix: prefix.clone(), seq: 0, budget, image_digest, use_cache, receipts: [], cached: [], total_steps: 0 }
+}
+
+pub fn ProofSink.prove(
+    mut sink: ProofSink,
+    mut env: blood.proof.kernel.SpecEnv,
+    mut cache: blood.proof.audit.ReceiptCache,
+    tag: str,
+    st: TheoryState,
+    goal: blood.proof.kernel.Formula,
+    unfolds: [u32],
+) fails { VerifyErr } {
+    let name = "${sink.prefix}.${sink.seq}.$tag"
+    sink.seq += 1
+    let tr = blood.proof.kernel.Formula.new(); let _ = tr.prop(.True)
+    prove_or_cache(
+        mut env, name, st.next_var, [], tr, st.hyps.view_of(), goal, unfolds,
+        sink.budget, sink.image_digest, sink.use_cache, mut cache,
+        mut sink.receipts, mut sink.cached, mut sink.total_steps,
+    )?
+}
+
+pub fn ProofSink.prove_with_dag(
+    mut sink: ProofSink,
+    mut env: blood.proof.kernel.SpecEnv,
+    mut cache: blood.proof.audit.ReceiptCache,
+    tag: str,
+    st: TheoryState,
+    goal: blood.proof.kernel.Formula,
+    dag: blood.proof.kernel.ProofDag,
+) fails { VerifyErr } {
+    let name = "${sink.prefix}.${sink.seq}.$tag"
+    sink.seq += 1
+    let tr = blood.proof.kernel.Formula.new(); let _ = tr.prop(.True)
+    let lid = add_imp_law(mut env, name, st.next_var, [], tr, st.hyps.view_of(), goal)?
+    let ldig = env.laws_view()[lid.to_u64()].digest
+    if sink.use_cache {
+        if cache.lookup(sink.image_digest, env, name, ldig) is .Some(hit) {
+            sink.total_steps += hit.steps
+            sink.cached.push(move hit)
+            return
+        }
+    }
+    let kb = sink.budget
+    let rec = blood.proof.kernel.check_law(env, lid, ldig, dag, mut kb) catch {
+        e => fail verr("$name: check_law failed: $e")
+    }
+    sink.total_steps += rec.steps()
+    if sink.use_cache { cache.record(rec) }
+    sink.receipts.push(move rec)
+}
+
+/// Prove `goal` with a freshly added law ID so a custom tactic can inspect `lower_arith_sequent`.
+pub fn ProofSink.register_law(
+    mut sink: ProofSink,
+    mut env: blood.proof.kernel.SpecEnv,
+    tag: str,
+    st: TheoryState,
+    goal: blood.proof.kernel.Formula,
+) -> (u32, str, [u8; 32]) fails { VerifyErr } {
+    let name = "${sink.prefix}.${sink.seq}.$tag"
+    sink.seq += 1
+    let tr = blood.proof.kernel.Formula.new(); let _ = tr.prop(.True)
+    let lid = add_imp_law(mut env, name, st.next_var, [], tr, st.hyps.view_of(), goal)?
+    let ldig = env.laws_view()[lid.to_u64()].digest
+    (lid, name, ldig)
+}
+
+pub fn ProofSink.accept_receipt(
+    mut sink: ProofSink,
+    mut cache: blood.proof.audit.ReceiptCache,
+    move rec: blood.proof.kernel.ProofReceipt,
+) {
+    sink.total_steps += rec.steps()
+    if sink.use_cache { cache.record(rec) }
+    sink.receipts.push(move rec)
+}
+
+priv fn mk_var_eq(a: u32, b: u32) -> blood.proof.kernel.Formula {
+    let f = blood.proof.kernel.Formula.new()
+    let ta = f.v(a); let tb = f.v(b); let _ = f.eq(ta, tb)
+    f
+}
+
+priv fn mk_var_eq_u64(a: u32, c: u64) -> blood.proof.kernel.Formula {
+    let f = blood.proof.kernel.Formula.new()
+    let ta = f.v(a); let tc = f.c_u64(c); let _ = f.eq(ta, tc)
+    f
+}
+
+priv fn mk_disjoint_f(lo: IdxExpr, hi: IdxExpr, wlo: IdxExpr, whi: IdxExpr) -> blood.proof.kernel.Formula {
+    let f = blood.proof.kernel.Formula.new()
+    let tlo = idx_term(mut f, lo); let thi = idx_term(mut f, hi)
+    let twlo = idx_term(mut f, wlo); let twhi = idx_term(mut f, whi)
+    let l = f.le(thi, twlo); let r = f.le(twhi, tlo); let _ = f.or(l, r)
+    f
+}
+
+priv fn mk_and_all(parts: [blood.proof.kernel.Formula]) -> blood.proof.kernel.Formula fails { VerifyErr } {
+    blood.proof.kernel.Formula.all_of(parts) catch { e => fail verr("all_of: $e") }
+}
+
+// --- Checked `powB` / `limbs` / `elem` lemma rules (mirrored in `Kernel.lean` Part 3) ---
+
+pub fn lemma_pow_zero(mut st: TheoryState, mut sink: ProofSink, mut env: blood.proof.kernel.SpecEnv, mut cache: blood.proof.audit.ReceiptCache, e: IdxExpr) -> u32 fails { VerifyErr } {
+    sink.prove(mut env, mut cache, "sc.pow_zero", st, idx_eq_f(e, idx_const(0)), [])?
+    let pv = st.pow_of(e)
+    st.hyps.push(mk_var_eq_u64(pv, 1))
+    pv
+}
+
+pub fn lemma_pow_pos(mut st: TheoryState, mut sink: ProofSink, mut env: blood.proof.kernel.SpecEnv, mut cache: blood.proof.audit.ReceiptCache, e: IdxExpr) -> u32 fails { VerifyErr } {
+    sink.prove(mut env, mut cache, "sc.pow_pos", st, idx_le_f(idx_const(0), e), [])?
+    let pv = st.pow_of(e)
+    let f = blood.proof.kernel.Formula.new()
+    let t1 = f.c_u64(1); let tp = f.v(pv); let _ = f.le(t1, tp)
+    st.hyps.push(move f)
+    pv
+}
+
+pub fn lemma_pow_step(mut st: TheoryState, mut sink: ProofSink, mut env: blood.proof.kernel.SpecEnv, mut cache: blood.proof.audit.ReceiptCache, e: IdxExpr, d: u64) -> u32 fails { VerifyErr } {
+    if d == 0 || d > 4 { fail verr("lemma_pow_step: d=$d out of 1..=4") }
+    sink.prove(mut env, mut cache, "sc.pow_step$d", st, idx_le_f(idx_const(0), e), [])?
+    let p0 = st.pow_of(e)
+    let p1 = st.pow_of(idx_add(e, d.to_i64()))
+    let f = blood.proof.kernel.Formula.new()
+    let tp1 = f.v(p1); let tp0 = f.v(p0); let tb = f.c_big(blood.proof.kernel.two_pow(64 * d))
+    let rhs = f.mul(tb, tp0); let _ = f.eq(tp1, rhs)
+    st.hyps.push(move f)
+    p1
+}
+
+pub fn lemma_pow_eq(mut st: TheoryState, mut sink: ProofSink, mut env: blood.proof.kernel.SpecEnv, mut cache: blood.proof.audit.ReceiptCache, e1: IdxExpr, e2: IdxExpr) fails { VerifyErr } {
+    if e1 == e2 { return }
+    sink.prove(mut env, mut cache, "sc.pow_eq", st, idx_eq_f(e1, e2), [])?
+    let p1 = st.pow_of(e1); let p2 = st.pow_of(e2)
+    st.hyps.push(mk_var_eq(p1, p2))
+}
+
+pub fn lemma_limbs_empty(mut st: TheoryState, mut sink: ProofSink, mut env: blood.proof.kernel.SpecEnv, mut cache: blood.proof.audit.ReceiptCache, ver: u32, lo: IdxExpr, hi: IdxExpr) -> u32 fails { VerifyErr } {
+    sink.prove(mut env, mut cache, "sc.limbs_empty", st, idx_eq_f(lo, hi), [])?
+    let lv = st.limbs_of(ver, lo, hi)
+    st.hyps.push(mk_var_eq_u64(lv, 0))
+    lv
+}
+
+pub fn lemma_limbs_single(mut st: TheoryState, mut sink: ProofSink, mut env: blood.proof.kernel.SpecEnv, mut cache: blood.proof.audit.ReceiptCache, ver: u32, lo: IdxExpr, hi: IdxExpr, idx: IdxExpr) -> u32 fails { VerifyErr } {
+    let lenv = idx_var(st.versions[ver.to_u64()].len_var())
+    let sc = mk_and_all([idx_le_f(idx_const(0), lo), idx_eq_f(hi, idx_add(lo, 1)), idx_eq_f(lo, idx), idx_lt_f(lo, lenv)])?
+    sink.prove(mut env, mut cache, "sc.limbs_single", st, sc, [])?
+    let lv = st.limbs_of(ver, lo, hi)
+    let ev = st.elem_of(ver, idx)
+    st.hyps.push(mk_var_eq(lv, ev))
+    lv
+}
+
+pub fn lemma_limbs_split(mut st: TheoryState, mut sink: ProofSink, mut env: blood.proof.kernel.SpecEnv, mut cache: blood.proof.audit.ReceiptCache, ver: u32, lo: IdxExpr, mid: IdxExpr, hi: IdxExpr) -> u32 fails { VerifyErr } {
+    let .Some(diff) = idx_sub(mid, lo) else { fail verr("lemma_limbs_split: non-affine mid - lo") }
+    let lenv = idx_var(st.versions[ver.to_u64()].len_var())
+    let sc = mk_and_all([idx_le_f(idx_const(0), lo), idx_le_f(lo, mid), idx_le_f(mid, hi), idx_le_f(hi, lenv)])?
+    sink.prove(mut env, mut cache, "sc.limbs_split", st, sc, [])?
+    let l_all = st.limbs_of(ver, lo, hi)
+    let l_lo = st.limbs_of(ver, lo, mid)
+    let l_hi = st.limbs_of(ver, mid, hi)
+    let pw = st.pow_of(diff)
+    let f = blood.proof.kernel.Formula.new()
+    let ta = f.v(l_all); let tl = f.v(l_lo); let th = f.v(l_hi); let tp = f.v(pw)
+    let pth = f.mul(tp, th); let rhs = f.add(tl, pth); let _ = f.eq(ta, rhs)
+    st.hyps.push(move f)
+    l_all
+}
+
+pub fn lemma_limbs_bounds(mut st: TheoryState, mut sink: ProofSink, mut env: blood.proof.kernel.SpecEnv, mut cache: blood.proof.audit.ReceiptCache, ver: u32, lo: IdxExpr, hi: IdxExpr) -> u32 fails { VerifyErr } {
+    let .Some(diff) = idx_sub(hi, lo) else { fail verr("lemma_limbs_bounds: non-affine hi - lo") }
+    let lenv = idx_var(st.versions[ver.to_u64()].len_var())
+    let sc = mk_and_all([idx_le_f(idx_const(0), lo), idx_le_f(lo, hi), idx_le_f(hi, lenv)])?
+    sink.prove(mut env, mut cache, "sc.limbs_bounds", st, sc, [])?
+    let lv = st.limbs_of(ver, lo, hi)
+    let pw = st.pow_of(diff)
+    let f = blood.proof.kernel.Formula.new()
+    let tz = f.c_u64(0); let tl = f.v(lv); let tp = f.v(pw)
+    let p1 = f.le(tz, tl); let p2 = f.lt(tl, tp); let _ = f.and(p1, p2)
+    st.hyps.push(move f)
+    lv
+}
+
+pub fn lemma_limbs_eq_idx(mut st: TheoryState, mut sink: ProofSink, mut env: blood.proof.kernel.SpecEnv, mut cache: blood.proof.audit.ReceiptCache, ver: u32, lo1: IdxExpr, hi1: IdxExpr, lo2: IdxExpr, hi2: IdxExpr) fails { VerifyErr } {
+    if lo1 == lo2 && hi1 == hi2 { return }
+    let sc = mk_and_all([idx_eq_f(lo1, lo2), idx_eq_f(hi1, hi2)])?
+    sink.prove(mut env, mut cache, "sc.limbs_eq_idx", st, sc, [])?
+    let l1 = st.limbs_of(ver, lo1, hi1); let l2 = st.limbs_of(ver, lo2, hi2)
+    st.hyps.push(mk_var_eq(l1, l2))
+}
+
+pub fn lemma_limbs_frame(mut st: TheoryState, mut sink: ProofSink, mut env: blood.proof.kernel.SpecEnv, mut cache: blood.proof.audit.ReceiptCache, ver: u32, lo: IdxExpr, hi: IdxExpr) -> u32 fails { VerifyErr } {
+    let (base, wlo, whi) = match st.versions[ver.to_u64()] {
+        .WriteOne { base, idx, .. } => (base, idx, idx_add(idx, 1))
+        .WriteRange { base, lo: wl, hi: wh, .. } => (base, wl, wh)
+        _ => fail verr("lemma_limbs_frame: version $ver is not a write")
+    }
+    sink.prove(mut env, mut cache, "sc.limbs_frame", st, mk_disjoint_f(lo, hi, wlo, whi), [])?
+    let l1 = st.limbs_of(ver, lo, hi); let l0 = st.limbs_of(base, lo, hi)
+    st.hyps.push(mk_var_eq(l1, l0))
+    base
+}
+
+pub fn lemma_limbs_eq_range(mut st: TheoryState, mut sink: ProofSink, mut env: blood.proof.kernel.SpecEnv, mut cache: blood.proof.audit.ReceiptCache, v1: u32, v2: u32, lo: IdxExpr, hi: IdxExpr) fails { VerifyErr } {
+    if v1 == v2 { return }
+    let found: Option<(IdxExpr, IdxExpr)> = for er in st.eq_ranges {
+        if (er.v1 == v1 && er.v2 == v2) || (er.v1 == v2 && er.v2 == v1) { break .Some((er.lo, er.hi)) }
+    } else { .None }
+    let .Some((rlo, rhi)) = found else { fail verr("lemma_limbs_eq_range: no EqRange($v1, $v2)") }
+    let sc = mk_and_all([idx_le_f(rlo, lo), idx_le_f(lo, hi), idx_le_f(hi, rhi)])?
+    sink.prove(mut env, mut cache, "sc.limbs_eq_range", st, sc, [])?
+    let l1 = st.limbs_of(v1, lo, hi); let l2 = st.limbs_of(v2, lo, hi)
+    st.hyps.push(mk_var_eq(l1, l2))
+}
+
+pub fn lemma_elem_write_hit(mut st: TheoryState, mut sink: ProofSink, mut env: blood.proof.kernel.SpecEnv, mut cache: blood.proof.audit.ReceiptCache, ver: u32, idx: IdxExpr) -> u32 fails { VerifyErr } {
+    let .WriteOne { idx: widx, val, .. } = st.versions[ver.to_u64()] else {
+        fail verr("lemma_elem_write_hit: version $ver is not WriteOne")
+    }
+    sink.prove(mut env, mut cache, "sc.elem_hit", st, idx_eq_f(idx, widx), [])?
+    let ev = st.elem_of(ver, idx)
+    let f = blood.proof.kernel.Formula.new()
+    let te = f.v(ev); let tv = sym_term(mut f, val); let _ = f.eq(te, tv)
+    st.hyps.push(move f)
+    ev
+}
+
+pub fn lemma_elem_frame(mut st: TheoryState, mut sink: ProofSink, mut env: blood.proof.kernel.SpecEnv, mut cache: blood.proof.audit.ReceiptCache, ver: u32, idx: IdxExpr) -> u32 fails { VerifyErr } {
+    let (base, wlo, whi) = match st.versions[ver.to_u64()] {
+        .WriteOne { base, idx: wi, .. } => (base, wi, idx_add(wi, 1))
+        .WriteRange { base, lo: wl, hi: wh, .. } => (base, wl, wh)
+        _ => fail verr("lemma_elem_frame: version $ver is not a write")
+    }
+    sink.prove(mut env, mut cache, "sc.elem_frame", st, mk_disjoint_f(idx, idx_add(idx, 1), wlo, whi), [])?
+    let e1 = st.elem_of(ver, idx); let e0 = st.elem_of(base, idx)
+    st.hyps.push(mk_var_eq(e1, e0))
+    base
+}
+
+pub fn lemma_elem_eq_idx(mut st: TheoryState, mut sink: ProofSink, mut env: blood.proof.kernel.SpecEnv, mut cache: blood.proof.audit.ReceiptCache, ver: u32, i1: IdxExpr, i2: IdxExpr) fails { VerifyErr } {
+    if i1 == i2 { return }
+    sink.prove(mut env, mut cache, "sc.elem_eq_idx", st, idx_eq_f(i1, i2), [])?
+    let e1 = st.elem_of(ver, i1); let e2 = st.elem_of(ver, i2)
+    st.hyps.push(mk_var_eq(e1, e2))
+}
+
+pub fn lemma_elem_eq_range(mut st: TheoryState, mut sink: ProofSink, mut env: blood.proof.kernel.SpecEnv, mut cache: blood.proof.audit.ReceiptCache, v1: u32, v2: u32, idx: IdxExpr) fails { VerifyErr } {
+    if v1 == v2 { return }
+    let found: Option<(IdxExpr, IdxExpr)> = for er in st.eq_ranges {
+        if (er.v1 == v1 && er.v2 == v2) || (er.v1 == v2 && er.v2 == v1) { break .Some((er.lo, er.hi)) }
+    } else { .None }
+    let .Some((rlo, rhi)) = found else { fail verr("lemma_elem_eq_range: no EqRange($v1, $v2)") }
+    let sc = mk_and_all([idx_le_f(rlo, idx), idx_lt_f(idx, rhi)])?
+    sink.prove(mut env, mut cache, "sc.elem_eq_range", st, sc, [])?
+    let e1 = st.elem_of(v1, idx); let e2 = st.elem_of(v2, idx)
+    st.hyps.push(mk_var_eq(e1, e2))
+}
+
+/// Prove `EqRange(ver_cur, ver_orig, lo, hi)` by walking `WriteOne`/`WriteRange` back to `ver_orig`
+/// (or to a havoced version holding an enclosing `EqRange(..., ver_orig, rlo, rhi)`).
+pub fn prove_eq_range(
+    st: TheoryState,
+    mut sink: ProofSink,
+    mut env: blood.proof.kernel.SpecEnv,
+    mut cache: blood.proof.audit.ReceiptCache,
+    tag: str,
+    ver_cur: u32,
+    ver_orig: u32,
+    lo: IdxExpr,
+    hi: IdxExpr,
+) fails { VerifyErr } {
+    let cur = ver_cur
+    for _ in 0..32u64 {
+        if cur == ver_orig { return }
+        match st.versions[cur.to_u64()] {
+            .WriteOne { base, idx, .. } => {
+                let goal = mk_disjoint_f(lo, hi, idx, idx_add(idx, 1))
+                sink.prove(mut env, mut cache, "$tag.w1", st, goal, [])?
+                cur = base
+            }
+            .WriteRange { base, lo: wl, hi: wh, .. } => {
+                let goal = mk_disjoint_f(lo, hi, wl, wh)
+                sink.prove(mut env, mut cache, "$tag.wr", st, goal, [])?
+                cur = base
+            }
+            .Havoc { .. } | .Root { .. } => {
+                let found: Option<(IdxExpr, IdxExpr)> = for er in st.eq_ranges {
+                    if (er.v1 == cur && er.v2 == ver_orig) || (er.v1 == ver_orig && er.v2 == cur) {
+                        break .Some((er.lo, er.hi))
+                    }
+                } else { .None }
+                let .Some((rlo, rhi)) = found else {
+                    fail verr("$tag: cannot prove EqRange($ver_cur, $ver_orig); stopped at $cur")
+                }
+                let sc = mk_and_all([idx_le_f(rlo, lo), idx_le_f(hi, rhi)])?
+                sink.prove(mut env, mut cache, "$tag.sub", st, sc, [])?
+                return
+            }
+        }
+    }
+    fail verr("$tag: slice version chain exceeded 32")
+}

@@ -1,0 +1,1421 @@
+/// Untrusted, deterministic, proof-producing automation:
+/// - `ring` substitution + base-`2^64` `GeDiv` carry/quotient peeling
+/// - exact-`BigInt` Fourier-Motzkin linear arithmetic with Farkas + `GeDiv` certificates
+/// - `bv` bit-blasting + `cdcl` LRAT-RUP wrapper
+/// - `prove_law_auto` sequent driver sharing `lower_arith_sequent` with the kernel.
+///
+/// Trust boundary: OUTSIDE the TCB.
+namespace blood.proof.solve
+
+/// Check whether `p` is linear (every monomial has total degree <= 1).
+priv fn is_linear(p: blood.proof.kernel.Poly) -> bool {
+    for t in p.terms_view() {
+        if t.mono.len() > 1 { return false }
+        if t.mono.len() == 1 && t.mono[0].exp > 1 { return false }
+    }
+    true
+}
+
+/// Extract `(const, sorted (var, coeff))` from a linear polynomial.
+priv fn poly_to_lin(p: blood.proof.kernel.Poly) -> (std.bigint.BigInt, Vec<(u32, std.bigint.BigInt)>) {
+    let c = std.bigint.BigInt.zero()
+    let vs: Vec<(u32, std.bigint.BigInt)> = []
+    for t in p.terms_view() {
+        if t.mono.len() == 0 {
+            c = t.coeff.clone()
+        } else {
+            vs.push((t.mono[0].var, t.coeff.clone()))
+        }
+    }
+    (c, vs)
+}
+
+/// One row of Fourier-Motzkin: `c + sum(coeff * x_v) >= 0`, equal to
+/// `sum(weights[i] * base_ge[i]) + w_neg * (-goal - 1)`.
+priv struct FmRow {
+    pub c: std.bigint.BigInt,
+    pub terms: Vec<(u32, std.bigint.BigInt)>,
+    pub weights: Vec<(u32, std.bigint.BigInt)>,
+    pub w_neg: std.bigint.BigInt,
+}
+
+priv fn merge_sparse_add(
+    a: [(u32, std.bigint.BigInt)],
+    sa: std.bigint.BigInt,
+    b: [(u32, std.bigint.BigInt)],
+    sb: std.bigint.BigInt,
+) -> Vec<(u32, std.bigint.BigInt)> {
+    let out: Vec<(u32, std.bigint.BigInt)> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let (va, ca) = a[i]
+        let (vb, cb) = b[j]
+        if va < vb {
+            let v = ca.mul(sa)
+            if !v.is_zero() { out.push((va, move v)) }
+            i += 1
+        } else if vb < va {
+            let v = cb.mul(sb)
+            if !v.is_zero() { out.push((vb, move v)) }
+            j += 1
+        } else {
+            let v = ca.mul(sa).add(cb.mul(sb))
+            if !v.is_zero() { out.push((va, move v)) }
+            i += 1
+            j += 1
+        }
+    }
+    while i < a.len() {
+        let (va, ca) = a[i]
+        let v = ca.mul(sa)
+        if !v.is_zero() { out.push((va, move v)) }
+        i += 1
+    }
+    while j < b.len() {
+        let (vb, cb) = b[j]
+        let v = cb.mul(sb)
+        if !v.is_zero() { out.push((vb, move v)) }
+        j += 1
+    }
+    out
+}
+
+priv fn row_coeff(r: FmRow, v: u32) -> std.bigint.BigInt {
+    for (rv, rc) in r.terms {
+        if rv == v { return rc.clone() }
+        if rv > v { break }
+    }
+    std.bigint.BigInt.zero()
+}
+
+priv fn fm_combine(pos: FmRow, neg: FmRow, v: u32) -> FmRow {
+    let cp0 = row_coeff(pos, v)       // > 0
+    let cn0 = row_coeff(neg, v).neg() // > 0
+    let g = big_gcd(cp0, cn0)
+    let (cp, cn) = if g > std.bigint.BigInt.one() {
+        let (qp, _) = cp0.div_rem(g) catch { std.DivByZero => (cp0.clone(), std.bigint.BigInt.zero()) }
+        let (qn, _) = cn0.div_rem(g) catch { std.DivByZero => (cn0.clone(), std.bigint.BigInt.zero()) }
+        (qp, qn)
+    } else { (cp0, cn0) }
+    // Scale `pos` by `cn`, `neg` by `cp` to cancel `v`.
+    let c = pos.c.mul(cn).add(neg.c.mul(cp))
+    let terms = merge_sparse_add(pos.terms.view_of(), cn, neg.terms.view_of(), cp)
+    let weights = merge_sparse_add(pos.weights.view_of(), cn, neg.weights.view_of(), cp)
+    let w_neg = pos.w_neg.mul(cn).add(neg.w_neg.mul(cp))
+    FmRow { c, terms, weights, w_neg }
+}
+
+/// Drop rows with identical `terms` that are strictly weaker (larger `c`).
+priv fn fm_dedup(move rows: Vec<FmRow>) -> Vec<FmRow> {
+    let out: Vec<FmRow> = []
+    for r in move rows {
+        let placed = false
+        for i in 0..out.len() {
+            if out[i].terms == r.terms {
+                if r.c < out[i].c { out[i] = r.clone() }
+                placed = true
+                break
+            }
+        }
+        if !placed { out.push(move r) }
+    }
+    out
+}
+
+priv fn fm_find_neg_const(move rows: Vec<FmRow>, max_rows: u64) -> Option<FmRow> {
+    let cur = fm_dedup(move rows)
+    for _ in 0..64u64 {
+        for r in cur {
+            if r.terms.len() == 0 && r.c.is_neg() {
+                return .Some(r.clone())
+            }
+        }
+        // Collect candidate variables and pick minimum `pos * neg`.
+        let vars: Vec<u32> = []
+        for r in cur {
+            for (v, _) in r.terms {
+                let seen = for ev in vars { if ev == v { break true } } else { false }
+                if !seen { vars.push(v) }
+            }
+        }
+        if vars.len() == 0 { return .None }
+        let best_v = vars[0]
+        let best_cost = std.u64.MAX
+        for v in vars {
+            let np: u64 = 0
+            let nn: u64 = 0
+            for r in cur {
+                let cv = row_coeff(r, v)
+                if cv.is_pos() { np += 1 }
+                else if cv.is_neg() { nn += 1 }
+            }
+            let cost = np * nn
+            if cost < best_cost { best_cost = cost; best_v = v }
+        }
+        let pos: Vec<FmRow> = []
+        let neg: Vec<FmRow> = []
+        let next: Vec<FmRow> = []
+        for r in move cur {
+            if r.terms.len() == 0 { continue } // non-negative constant, redundant
+            let cv = row_coeff(r, best_v)
+            if cv.is_pos() { pos.push(move r) }
+            else if cv.is_neg() { neg.push(move r) }
+            else { next.push(move r) }
+        }
+        if pos.len() * neg.len() > max_rows * 4 { return .None }
+        for pr in pos {
+            for nr in neg {
+                let comb = fm_combine(pr, nr, best_v)
+                if comb.terms.len() == 0 && comb.c.is_neg() {
+                    return .Some(move comb)
+                }
+                if comb.c.bit_len() > 2048 || comb.w_neg.bit_len() > 2048 {
+                    return .None
+                }
+                if comb.terms.len() > 0 {
+                    next.push(move comb)
+                }
+            }
+        }
+        let ded = fm_dedup(move next)
+        if ded.len() > max_rows { return .None }
+        cur = move ded
+    }
+    .None
+}
+
+priv fn replay_farkas(mut cb: CertBuilder, base_ge: [u32], weights: [(u32, std.bigint.BigInt)]) -> u32 fails { SolveErr } {
+    let acc: Option<u32> = .None
+    for (idx, w) in weights {
+        if w.is_zero() { continue }
+        let s = cb.ge_scale_nonneg(base_ge[idx.to_u64()], w)?
+        acc = match acc {
+            .None => .Some(s)
+            .Some(prev) => .Some(cb.ge_add(prev, s)?)
+        }
+    }
+    match acc {
+        .Some(s) => s
+        .None => cb.const_ge(std.bigint.BigInt.zero())
+    }
+}
+
+/// Filter linear `base_ge` rows to the connected component touching `seed_vars` (or all if empty).
+priv fn select_component(all: [FmRow], seed_vars: [u32]) -> Vec<FmRow> {
+    if seed_vars.len() == 0 {
+        return [r.clone() for r in all]
+    }
+    let active = Map.new<u32, bool>()
+    for v in seed_vars { active.insert(v, true) }
+    let taken: Vec<bool> = Vec.filled(all.len(), false)
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..all.len() {
+            if taken[i] { continue }
+            let hit = false
+            for (v, _) in all[i].terms {
+                if active.lookup(v) is .Some(_) { hit = true; break }
+            }
+            if hit {
+                taken[i] = true
+                for (v, _) in all[i].terms {
+                    if active.lookup(v) is .None {
+                        active.insert(v, true)
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    let out: Vec<FmRow> = []
+    for i in 0..all.len() {
+        if taken[i] || all[i].terms.len() == 0 { out.push(all[i].clone()) }
+    }
+    out
+}
+
+priv fn build_fm_rows(cb: CertBuilder, base_ge: [u32]) -> Vec<FmRow> fails { SolveErr } {
+    let rows: Vec<FmRow> = []
+    let one = std.bigint.BigInt.one()
+    let zero = std.bigint.BigInt.zero()
+    for i in 0..base_ge.len() {
+        let p = cb.ge_poly(base_ge[i])?
+        if !is_linear(p) { continue }
+        let (c, terms) = poly_to_lin(p)
+        rows.push(FmRow { c, terms, weights: [(i.to_u32(), one.clone())], w_neg: zero.clone() })
+    }
+    rows
+}
+
+/// Try to prove `False` from linear `base_ge` via FM (returns step of `Fact.False`).
+priv fn fm_prove_false(mut cb: CertBuilder, base_ge: [u32]) -> Option<u32> fails { SolveErr } {
+    let all = build_fm_rows(cb, base_ge)?
+    // Try each connected component separately so unrelated 30-var limb bounds don't blow up FM.
+    let visited = Map.new<u32, bool>()
+    for r in all {
+        if r.terms.len() == 0 && r.c.is_neg() {
+            let s = replay_farkas(mut cb, base_ge, r.weights.view_of())?
+            return .Some(cb.contra(s))
+        }
+        if r.terms.len() == 0 { continue }
+        let v0 = r.terms[0].0
+        if visited.lookup(v0) is .Some(_) { continue }
+        let comp = select_component(all.view_of(), [v0])
+        for cr in comp {
+            for (cv, _) in cr.terms { visited.insert(cv, true) }
+        }
+        if comp.len() <= 256 {
+            if fm_find_neg_const(move comp, 512) is .Some(bad) {
+                let s = replay_farkas(mut cb, base_ge, bad.weights.view_of())?
+                return .Some(cb.contra(s))
+            }
+        }
+    }
+    .None
+}
+
+/// Try to prove `GeZero(g)` from linear `base_ge` via FM + Farkas + `GeDiv`.
+/// Returns `Some((is_false, step))` where `is_false` means `step` proves `False`.
+priv fn fm_prove_ge(mut cb: CertBuilder, base_ge: [u32], g: blood.proof.kernel.Poly) -> Option<(bool, u32)> fails { SolveErr } {
+    if !is_linear(g) { return .None }
+    let all = build_fm_rows(cb, base_ge)?
+    let ng = g.neg(mut cb.budget) catch { e => fail SolveErr.Kernel { err: e } }
+    let neg_g = ng.sub(blood.proof.kernel.Poly.one(), mut cb.budget) catch { e => fail SolveErr.Kernel { err: e } }
+    let (nc, nterms) = poly_to_lin(neg_g)
+    let seeds: Vec<u32> = [v for (v, _) in nterms]
+    let comp = select_component(all.view_of(), seeds.view_of())
+    comp.push(FmRow { c: nc, terms: nterms, weights: [], w_neg: std.bigint.BigInt.one() })
+    let .Some(bad) = fm_find_neg_const(move comp, 512) else { return .None }
+    let s = replay_farkas(mut cb, base_ge, bad.weights.view_of())?
+    if bad.w_neg.is_zero() {
+        return .Some((true, cb.contra(s)))
+    }
+    // `s` proves `w_neg * g + (w_neg + bad.c) >= 0` with `bad.c <= -1`, so `rem < w_neg`.
+    let gs = cb.ge_div(s, bad.w_neg, g)?
+    .Some((false, gs))
+}
+
+/// A unit-coefficient rewrite rule `EqZero(v - rhs)` (represented by `step` proving `v - rhs = 0`).
+@derive(Copy)
+priv struct Rewrite {
+    pub var: u32,
+    /// `step` proves `EqZero(sign * v + rest)` where `sign` is `+1` or `-1` and `v` is absent from `rest`.
+    pub step: u32,
+    pub pos_sign: bool,
+}
+
+priv fn poly_has_var(p: blood.proof.kernel.Poly, v: u32) -> bool {
+    for t in p.terms_view() {
+        for f in t.mono {
+            if f.var == v { return true }
+        }
+    }
+    false
+}
+
+/// Pick the largest variable `v` appearing solely as a single term `±1 * v` in `p`.
+priv fn pick_unit_var(p: blood.proof.kernel.Poly) -> Option<(u32, bool)> {
+    let one = std.bigint.BigInt.one()
+    let mone = std.bigint.BigInt.from_i64(-1)
+    let ts = p.terms_view()
+    let best: Option<(u32, bool)> = .None
+    for i in 0..ts.len() {
+        let t = ts[i]
+        if t.mono.len() != 1 || t.mono[0].exp != 1 { continue }
+        let is_pos = t.coeff == one
+        let is_neg = t.coeff == mone
+        if !is_pos && !is_neg { continue }
+        let v = t.mono[0].var
+        let elsewhere = false
+        for j in 0..ts.len() {
+            if j == i { continue }
+            for f in ts[j].mono {
+                if f.var == v { elsewhere = true; break }
+            }
+            if elsewhere { break }
+        }
+        if elsewhere { continue }
+        match best {
+            .None => best = .Some((v, is_pos))
+            .Some((bv, _)) => if v > bv { best = .Some((v, is_pos)) }
+        }
+    }
+    best
+}
+
+/// Collect the quotient `q` such that `p = v * q + r` with `v` not in `r`.
+priv fn factor_out_var(
+    p: blood.proof.kernel.Poly,
+    v: u32,
+    mut budget: blood.proof.kernel.Budget,
+) -> blood.proof.kernel.Poly fails { SolveErr } {
+    let qt: Vec<blood.proof.kernel.Term> = []
+    for t in p.terms_view() {
+        let found = false
+        let nm: Vec<blood.proof.kernel.Factor> = []
+        for f in t.mono {
+            if f.var == v && !found {
+                found = true
+                if f.exp > 1 { nm.push(blood.proof.kernel.Factor { var: f.var, exp: f.exp - 1 }) }
+            } else {
+                nm.push(f)
+            }
+        }
+        if found {
+            qt.push(blood.proof.kernel.Term { coeff: t.coeff.clone(), mono: move nm })
+        }
+    }
+    blood.proof.kernel.Poly.from_terms(qt.view_of(), mut budget) catch { e => fail SolveErr.Kernel { err: e } }
+}
+
+/// Reduce `target` using `rules` (highest `var` first), returning `(rem, acc_step)`
+/// where `acc_step` proves `EqZero(target - rem)`.
+priv fn ring_reduce(
+    mut cb: CertBuilder,
+    rules: [Rewrite],
+    target: blood.proof.kernel.Poly,
+) -> (blood.proof.kernel.Poly, u32) fails { SolveErr } {
+    let cur = target.clone()
+    let acc = cb.eq_refl()
+    for _ in 0..128u64 {
+        let applied = false
+        for rw in rules {
+            if !poly_has_var(cur, rw.var) { continue }
+            let q = factor_out_var(cur, rw.var, mut cb.budget)?
+            if q.is_zero() { continue }
+            // `rw.step` proves `sign * v + rest = 0`.
+            // If `pos_sign`: `q * (v + rest) = 0`, so `cur - q*(v+rest)` removes `v`.
+            // If `!pos_sign`: `(-q) * (-v + rest) = 0`, so `cur - (-q)*(-v+rest)` removes `v`.
+            let factor = if rw.pos_sign {
+                q
+            } else {
+                q.neg(mut cb.budget) catch { e => fail SolveErr.Kernel { err: e } }
+            }
+            let rp = cb.eq_poly(rw.step)?
+            if factor.len() * rp.len() > 512 { continue }
+            let .Ok(delta) = (try cb.eq_scale(rw.step, factor)) else { continue }
+            let dp = cb.eq_poly(delta)?
+            cur = cur.sub(dp, mut cb.budget) catch { e => fail SolveErr.Kernel { err: e } }
+            acc = cb.eq_add(acc, delta)?
+            if cur.len() > 256 { return (cur, acc) }
+            applied = true
+            break
+        }
+        if !applied { break }
+    }
+    (cur, acc)
+}
+
+/// Repeatedly peel `EqZero(B * q + r)` into `EqZero(q)` and `EqZero(r)` when `|r| < B`.
+priv fn peel_base_eq(
+    mut cb: CertBuilder,
+    bt: BoundsTable,
+    eq_step: u32,
+    base: std.bigint.BigInt,
+    mut out_eqs: Vec<u32>,
+) fails { SolveErr } {
+    let cur = eq_step
+    for _ in 0..8u64 {
+        let p = cb.eq_poly(cur)?
+        if p.is_zero() { break }
+        let (q, r) = extract_div_part(p, base, mut cb.budget)?
+        if q.is_zero() { break }
+        let .Some(q_eq) = prove_quot_zero(mut cb, bt, cur, base, q)? else { break }
+        out_eqs.push(q_eq)
+        if !r.is_zero() {
+            let bq = cb.eq_scale_big(q_eq, base)?
+            let r_eq = cb.eq_sub(cur, bq)?
+            out_eqs.push(r_eq)
+        }
+        cur = q_eq
+    }
+}
+
+priv fn has_nonlinear_term(p: blood.proof.kernel.Poly) -> bool {
+    !is_linear(p)
+}
+
+priv fn big_abs(a: std.bigint.BigInt) -> std.bigint.BigInt {
+    if a.is_neg() { a.neg() } else { a.clone() }
+}
+
+priv fn big_gcd(a0: std.bigint.BigInt, b0: std.bigint.BigInt) -> std.bigint.BigInt {
+    let a = big_abs(a0)
+    let b = big_abs(b0)
+    while !b.is_zero() {
+        let (_, r) = a.div_rem(b) catch { std.DivByZero => break }
+        a = move b
+        b = move r
+    }
+    a
+}
+
+/// GCD of all non-constant term coefficients of `p` (`0` if `p` is constant).
+priv fn poly_nonconst_gcd(p: blood.proof.kernel.Poly) -> std.bigint.BigInt {
+    let g = std.bigint.BigInt.zero()
+    let one = std.bigint.BigInt.one()
+    for t in p.terms_view() {
+        if t.mono.len() == 0 { continue }
+        g = if g.is_zero() { big_abs(t.coeff) } else { big_gcd(g, t.coeff) }
+        if g == one { return one }
+    }
+    g
+}
+
+priv fn poly_has_big_coeff(p: blood.proof.kernel.Poly) -> bool {
+    let one = std.bigint.BigInt.one()
+    for t in p.terms_view() {
+        if t.mono.len() > 0 && big_abs(t.coeff) > one { return true }
+    }
+    false
+}
+
+priv fn poly_const_term(p: blood.proof.kernel.Poly) -> std.bigint.BigInt {
+    let ts = p.terms_view()
+    if ts.len() > 0 && ts[0].mono.len() == 0 { ts[0].coeff.clone() } else { std.bigint.BigInt.zero() }
+}
+
+/// If `p >= 0` has non-constant coefficient GCD `d > 1` and `c mod d != 0`, emit
+/// the strictly tighter `GeDiv` step `(p - c)/d + floor(c/d) >= 0`.
+priv fn try_ge_gcd_tighten(
+    mut cb: CertBuilder,
+    step: u32,
+    p: blood.proof.kernel.Poly,
+) -> Option<(u32, blood.proof.kernel.Poly)> fails { SolveErr } {
+    if !is_linear(p) { return .None }
+    let d = poly_nonconst_gcd(p)
+    if d <= std.bigint.BigInt.one() { return .None }
+    let c = poly_const_term(p)
+    let fc = floor_div(c, d)?
+    if fc.mul(d) == c { return .None }
+    let p_nc = if c.is_zero() { p.clone() } else {
+        p.sub(blood.proof.kernel.Poly.from_big(c), mut cb.budget) catch { e => fail SolveErr.Kernel { err: e } }
+    }
+    let (q_nc, rem) = extract_div_part(p_nc, d, mut cb.budget)?
+    if !rem.is_zero() { return .None }
+    let q = if fc.is_zero() { q_nc } else {
+        q_nc.add(blood.proof.kernel.Poly.from_big(fc), mut cb.budget) catch { e => fail SolveErr.Kernel { err: e } }
+    }
+    let ns = cb.ge_div(step, d, q)?
+    .Some((ns, q))
+}
+
+/// Certified Presburger/Gomory GCD-tightening on linear `GeZero`s (single + pairwise sums
+/// that cancel a shared variable), plus `Antisym` + unit-equality propagation for chained
+/// Euclidean divisions (e.g. `d1*q1 <= x <= d1*q1 + d1 - 1` and `d2*q2 <= q1 + 1 <= ...`).
+priv fn tighten_ge_gcd(
+    mut cb: CertBuilder,
+    mut bt: BoundsTable,
+    mut eq_steps: Vec<u32>,
+    mut ge_steps: Vec<u32>,
+) fails { SolveErr } {
+    let one = std.bigint.BigInt.one()
+    let neg1 = std.bigint.BigInt.from_i64(-1)
+    let eq_rules: Vec<Rewrite> = []
+    for es in eq_steps {
+        let ep = cb.eq_poly(es)?
+        if !is_linear(ep) || ep.len() > 3 || poly_has_big_coeff(ep) { continue }
+        let (rem, acc) = ring_reduce(mut cb, eq_rules.view_of(), ep)?
+        if rem.is_zero() || rem.len() > 3 || poly_has_big_coeff(rem) { continue }
+        if pick_unit_var(rem) is .Some((v, ps)) {
+            let dup = for r in eq_rules { if r.var == v { break true } } else { false }
+            if !dup {
+                let us = if rem == ep { es } else { cb.eq_sub(es, acc)? }
+                eq_rules.push(Rewrite { var: v, step: us, pos_sign: ps })
+            }
+        }
+    }
+    let seen_q: Vec<blood.proof.kernel.Poly> = []
+    let tightened: Vec<(u32, blood.proof.kernel.Poly)> = []
+    for _ in 0u64..3u64 {
+        let big_ge: Vec<(u32, blood.proof.kernel.Poly)> = []
+        let unit_ge: Vec<(u32, blood.proof.kernel.Poly)> = []
+        for gs in ge_steps {
+            let gp = cb.ge_poly(gs)?
+            if !is_linear(gp) || gp.len() > 8 { continue }
+            if poly_has_big_coeff(gp) {
+                if eq_rules.len() > 0 {
+                    let (rem, acc) = ring_reduce(mut cb, eq_rules.view_of(), gp)?
+                    if rem != gp && rem.len() <= 8 && !rem.is_zero() {
+                        let rs = cb.ge_add(gs, cb.eq_to_ge(acc, true)?)?
+                        big_ge.push((rs, rem))
+                        continue
+                    }
+                }
+                big_ge.push((gs, gp))
+            } else if gp.len() <= 2 {
+                unit_ge.push((gs, gp))
+            }
+        }
+        if big_ge.len() == 0 || big_ge.len() > 36 { break }
+        let added: u64 = 0
+        // 1. Single-inequality GCD tightening.
+        for (gs, gp) in big_ge {
+            if try_ge_gcd_tighten(mut cb, gs, gp)? is .Some((ns, q)) {
+                let dup = for sq in seen_q { if sq == q { break true } } else { false }
+                if !dup {
+                    seen_q.push(q.clone()); bt.ingest_ge(q, ns); ge_steps.push(ns)
+                    tightened.push((ns, q)); added += 1
+                }
+            }
+        }
+        // 2. Pairwise sums among `big_ge` (e.g. `x - d*q1 >= 0` + `d*q2 + d - 1 - x >= 0`)
+        //    and `big_ge` + `unit_ge` (e.g. `M - x >= 0` + `x - 1 - d*q >= 0` -> `q <= floor((M-1)/d)`).
+        for i in 0..big_ge.len() {
+            let (si, pi) = big_ge[i]
+            for j in (i + 1)..big_ge.len() {
+                let (sj, pj) = big_ge[j]
+                let sm = pi.add(pj, mut cb.budget) catch { e => fail SolveErr.Kernel { err: e } }
+                if sm.is_zero() || sm.len() >= pi.len() + pj.len() { continue }
+                let d = poly_nonconst_gcd(sm)
+                if d <= one { continue }
+                let c = poly_const_term(sm)
+                if floor_div(c, d)?.mul(d) == c { continue }
+                let ss = cb.ge_add(si, sj)?
+                if try_ge_gcd_tighten(mut cb, ss, sm)? is .Some((ns, q)) {
+                    let dup = for sq in seen_q { if sq == q { break true } } else { false }
+                    if !dup {
+                        seen_q.push(q.clone()); bt.ingest_ge(q, ns); ge_steps.push(ns)
+                        tightened.push((ns, q)); added += 1
+                    }
+                }
+            }
+            if unit_ge.len() <= 160 {
+                for (su, pu) in unit_ge {
+                    let shares = for tu in pu.terms_view() {
+                        if tu.mono.len() == 1 {
+                            let uv = tu.mono[0].var
+                            let hit = for ti in pi.terms_view() { if ti.mono.len() == 1 && ti.mono[0].var == uv { break true } } else { false }
+                            if hit { break true }
+                        }
+                    } else { false }
+                    if !shares { continue }
+                    let sm = pi.add(pu, mut cb.budget) catch { e => fail SolveErr.Kernel { err: e } }
+                    if sm.is_zero() || sm.len() >= pi.len() + pu.len() { continue }
+                    let d = poly_nonconst_gcd(sm)
+                    if d <= one { continue }
+                    let c = poly_const_term(sm)
+                    if floor_div(c, d)?.mul(d) == c { continue }
+                    let ss = cb.ge_add(si, su)?
+                    if try_ge_gcd_tighten(mut cb, ss, sm)? is .Some((ns, q)) {
+                        let dup = for sq in seen_q { if sq == q { break true } } else { false }
+                        if !dup {
+                            seen_q.push(q.clone()); bt.ingest_ge(q, ns); ge_steps.push(ns)
+                            tightened.push((ns, q)); added += 1
+                        }
+                    }
+                }
+            }
+        }
+        // 3. Turn opposite tightened pairs `q >= 0` and `-q >= 0` into `EqZero(q)`.
+        let new_eq = false
+        for i in 0..tightened.len() {
+            let (si, qi) = tightened[i]
+            for j in (i + 1)..tightened.len() {
+                let (sj, qj) = tightened[j]
+                let sm = qi.add(qj, mut cb.budget) catch { e => fail SolveErr.Kernel { err: e } }
+                if !sm.is_zero() { continue }
+                let es = cb.antisym(si, sj)?
+                let dup_e = for oe in eq_steps { if cb.eq_poly(oe)? == qi { break true } } else { false }
+                if !dup_e {
+                    eq_steps.push(es)
+                    let ts = qi.terms_view()
+                    let all_unit = for t in ts { if t.mono.len() > 0 && t.coeff != one && t.coeff != neg1 { break false } } else { true }
+                    if all_unit {
+                        let (rrem, racc) = ring_reduce(mut cb, eq_rules.view_of(), qi)?
+                        if !rrem.is_zero() && pick_unit_var(rrem) is .Some((v, ps)) {
+                            let us = if rrem == qi { es } else { cb.eq_sub(es, racc)? }
+                            eq_rules.push(Rewrite { var: v, step: us, pos_sign: ps })
+                            new_eq = true
+                        }
+                    }
+                }
+            }
+        }
+        if added == 0 && !new_eq { break }
+    }
+}
+
+/// Eliminate `lin_rules` from every linear `GeZero` in `ge_steps`, dropping trivial
+/// non-negative constants, returning `Some(bot)` immediately on a negative constant,
+/// applying single-row GCD tightening, and closing `IntTrunc`/carry `hi == 0` bounds
+/// on the collapsed system.
+priv fn reduce_ge_with_rules(
+    mut cb: CertBuilder,
+    mut bt: BoundsTable,
+    ge_steps: [u32],
+    lin_rules: [Rewrite],
+) -> (Vec<u32>, Option<u32>) fails { SolveErr } {
+    let out: Vec<u32> = []
+    let out_terms: Vec<(Vec<(u32, std.bigint.BigInt)>, std.bigint.BigInt)> = []
+    for gs in ge_steps {
+        let gp = cb.ge_poly(gs)?
+        if !is_linear(gp) { continue }
+        let (rem, rs) = if lin_rules.len() == 0 {
+            (gp, gs)
+        } else {
+            let (rm, acc) = ring_reduce(mut cb, lin_rules, gp)?
+            if rm == gp { (gp, gs) } else {
+                let neg_acc = cb.eq_to_ge(acc, true)? // rm - gp >= 0
+                (rm, cb.ge_add(gs, neg_acc)?)
+            }
+        }
+        if rem.as_const() is .Some(c) {
+            if c.is_neg() { return ([], .Some(cb.contra(rs))) }
+            continue
+        }
+        let (use_p, use_s) = match try_ge_gcd_tighten(mut cb, rs, rem)? {
+            .Some((ts, tp)) => (tp, ts)
+            .None => (rem, rs)
+        }
+        bt.ingest_ge(use_p, use_s)
+        let (c, ts) = poly_to_lin(use_p)
+        let placed = false
+        for i in 0..out_terms.len() {
+            if out_terms[i].0 == ts {
+                if c < out_terms[i].1 { out_terms[i] = (ts.clone(), c.clone()); out[i] = use_s }
+                placed = true
+                break
+            }
+        }
+        if !placed {
+            out_terms.push((move ts, move c))
+            out.push(use_s)
+        }
+    }
+    // Check collapsed/inverted bounds after elimination (catches `x >= 1` + `x <= 0` instantly).
+    for (ts, _) in out_terms {
+        if ts.len() == 1 {
+            let v = ts[0].0
+            if bt.lo.lookup(v) is .Some(blo) && bt.hi.lookup(v) is .Some(bhi) {
+                if blo.val > bhi.val {
+                    return ([], .Some(cb.contra(cb.ge_add(blo.step, bhi.step)?)))
+                }
+            }
+        }
+    }
+    // Probe `hi == 0` for remaining `2^32`/`2^16`/`2^8` truncation quotients (`0 <= hi`) on the collapsed system.
+    let b32 = std.bigint.BigInt.from_u64(0x1_0000_0000u64)
+    let b16 = std.bigint.BigInt.from_u64(65536u64)
+    let b8 = std.bigint.BigInt.from_u64(256u64)
+    let zero_b = std.bigint.BigInt.zero()
+    let cands: Vec<u32> = []
+    for (ts, _) in out_terms {
+        for (v, cf) in ts {
+            let ac = big_abs(cf)
+            if ac == b32 || ac == b16 || ac == b8 {
+                if bt.lo.lookup(v) is .Some(blo) && blo.val == zero_b {
+                    let already_z = match bt.hi.lookup(v) { .Some(bh) => bh.val.is_zero(), .None => false }
+                    let dup = for cv in cands { if cv == v { break true } } else { false }
+                    if !already_z && !dup { cands.push(v) }
+                }
+            }
+        }
+    }
+    if cands.len() > 0 && cands.len() <= 16 && out.len() <= 128 {
+        for cv in cands {
+            let nc = blood.proof.kernel.Poly.var(cv).neg(mut cb.budget) catch { e => fail SolveErr.Kernel { err: e } }
+            if fm_prove_ge(mut cb, out.view_of(), nc)? is .Some((is_f, ns)) {
+                if is_f { return ([], .Some(ns)) }
+                bt.record_hi(cv, zero_b, ns)
+                out.push(ns)
+            }
+        }
+    }
+    (move out, .None)
+}
+
+/// Automatically synthesize an `ArithStep` certificate for `hyps |- goal`.
+pub fn prove_arith_auto(
+    hyps: [blood.proof.kernel.Fact],
+    goal: blood.proof.kernel.Fact,
+    budget: blood.proof.kernel.Budget,
+) -> Vec<blood.proof.kernel.ArithStep> fails { SolveErr } {
+    let cb = CertBuilder.new(hyps, budget)
+    let bt = BoundsTable.new()
+    let eq_steps: Vec<u32> = []
+    let ge_steps: Vec<u32> = []
+    let bounded_vars: Vec<u32> = []
+
+    for i in 0..hyps.len() {
+        let s = cb.hyp(i.to_u32())
+        match hyps[i] {
+            .False => {
+                let ef = cb.ex_falso(s, goal)
+                return cb.finish_at(ef)?
+            }
+            .EqZero { p } => {
+                if p.as_const() is .Some(c) {
+                    if !c.is_zero() {
+                        let bot = cb.contra(s)
+                        let ef = cb.ex_falso(bot, goal)
+                        return cb.finish_at(ef)?
+                    }
+                }
+                eq_steps.push(s)
+                if is_linear(p) {
+                    ge_steps.push(cb.eq_to_ge(s, false)?)
+                    ge_steps.push(cb.eq_to_ge(s, true)?)
+                }
+            }
+            .GeZero { p } => {
+                if p.as_const() is .Some(c) {
+                    if c.is_neg() {
+                        let bot = cb.contra(s)
+                        let ef = cb.ex_falso(bot, goal)
+                        return cb.finish_at(ef)?
+                    }
+                }
+                bt.ingest_ge(p, s)
+                for t in p.terms_view() {
+                    if t.mono.len() == 1 && t.mono[0].exp == 1 {
+                        let v = t.mono[0].var
+                        let seen = false
+                        for bv in bounded_vars { if bv == v { seen = true; break } }
+                        if !seen { bounded_vars.push(v) }
+                    }
+                }
+                ge_steps.push(s)
+            }
+            .ModZero { .. } => ()
+        }
+    }
+
+    // Check collapsed or inverted single-variable intervals.
+    for v in bounded_vars {
+        let .Some(blo) = bt.lo.lookup(v) else { continue }
+        let .Some(bhi) = bt.hi.lookup(v) else { continue }
+        if blo.val > bhi.val {
+            let sum = cb.ge_add(blo.step, bhi.step)?
+            let bot = cb.contra(sum)
+            let ef = cb.ex_falso(bot, goal)
+            return cb.finish_at(ef)?
+        }
+        if blo.val == bhi.val {
+            let eq = cb.antisym(blo.step, bhi.step)?
+            eq_steps.push(eq)
+        }
+    }
+
+    // Peel base-2^64 quotients on individual equalities and matching pairs
+    // (handles `hi + B*c - cout = 0`, `mul_hi`/`wrapping_mul` pairing, and limb-wise uniqueness).
+    let b64 = blood.proof.kernel.two_pow(64)
+    let orig_n = eq_steps.len()
+    let extra_eqs: Vec<u32> = []
+    for i in 0..orig_n {
+        peel_base_eq(mut cb, bt, eq_steps[i], b64, mut extra_eqs)?
+    }
+    if orig_n <= 64 {
+        for i in 0..orig_n {
+            let pi = cb.eq_poly(eq_steps[i])?
+            for j in (i + 1)..orig_n {
+                let pj = cb.eq_poly(eq_steps[j])?
+                // Only pair equalities that cancel a shared non-linear term or share >= 2 terms.
+                let diff = pi.sub(pj, mut cb.budget) catch { e => fail SolveErr.Kernel { err: e } }
+                let use_add = false
+                if has_nonlinear_term(diff) {
+                    if has_nonlinear_term(pi) && has_nonlinear_term(pj) {
+                        let sm = pi.add(pj, mut cb.budget) catch { e => fail SolveErr.Kernel { err: e } }
+                        if !has_nonlinear_term(sm) { diff = sm; use_add = true } else { continue }
+                    } else { continue }
+                }
+                if !(has_nonlinear_term(pi) || diff.len() < pi.len() + pj.len()) { continue }
+                let (q, _) = extract_div_part(diff, b64, mut cb.budget)?
+                if !q.is_zero() {
+                    let ds = if use_add { cb.eq_add(eq_steps[i], eq_steps[j])? } else { cb.eq_sub(eq_steps[i], eq_steps[j])? }
+                    peel_base_eq(mut cb, bt, ds, b64, mut extra_eqs)?
+                } else {
+                    // Also peel common power-of-two bases (`2^32`, `2^16`, `256`, `128`, `32`, `2`)
+                    // for `IntTrunc`, `SwapBytes`, bit-mask decompositions, and parity (`x & 1`).
+                    let ds_opt: Option<u32> = .None
+                    for base_u in [0x1_0000_0000u64, 65536u64, 256u64, 128u64, 32u64, 2u64] {
+                        let bd = std.bigint.BigInt.from_u64(base_u)
+                        let (qb, _) = extract_div_part(diff, bd, mut cb.budget)?
+                        if !qb.is_zero() {
+                            let ds = match ds_opt {
+                                .Some(x) => x
+                                .None => {
+                                    let x = if use_add { cb.eq_add(eq_steps[i], eq_steps[j])? } else { cb.eq_sub(eq_steps[i], eq_steps[j])? }
+                                    ds_opt = .Some(x)
+                                    x
+                                }
+                            }
+                            let before = extra_eqs.len()
+                            peel_base_eq(mut cb, bt, ds, bd, mut extra_eqs)?
+                            if extra_eqs.len() > before { break }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for es in extra_eqs {
+        let ep = cb.eq_poly(es)?
+        if ep.is_zero() { continue }
+        eq_steps.push(es)
+        if is_linear(ep) {
+            ge_steps.push(cb.eq_to_ge(es, false)?)
+            ge_steps.push(cb.eq_to_ge(es, true)?)
+        }
+    }
+
+    // FM-assisted `GeDiv` carry-zero pass: for any `{0, 1}` variable `c` appearing with
+    // coefficient `±2^64` in a linear equality (e.g. `jp4 + B*c = j + 4` with `j <= k <= B - 5`),
+    // try proving `-c >= 0` via FM + `GeDiv` so `c = 0` is available to subsequent FM/ring steps.
+    let nb64 = b64.neg()
+    let b32 = std.bigint.BigInt.from_u64(0x1_0000_0000u64)
+    let b16 = std.bigint.BigInt.from_u64(65536u64)
+    let b8 = std.bigint.BigInt.from_u64(256u64)
+    let zero_b = std.bigint.BigInt.zero()
+    let one_b = std.bigint.BigInt.one()
+    let carry_cands: Vec<(u32, u32)> = []
+    for es in eq_steps {
+        let ep = cb.eq_poly(es)?
+        if !is_linear(ep) { continue }
+        for t in ep.terms_view() {
+            if t.mono.len() == 1 && t.mono[0].exp == 1 {
+                let is_64 = t.coeff == b64 || t.coeff == nb64
+                let ac = big_abs(t.coeff)
+                let is_sub = ac == b32 || ac == b16 || ac == b8
+                if !is_64 && !is_sub { continue }
+                let cv = t.mono[0].var
+                let .Some(blo) = bt.lo.lookup(cv) else { continue }
+                if blo.val != zero_b { continue }
+                if is_64 {
+                    let .Some(bhi) = bt.hi.lookup(cv) else { continue }
+                    if bhi.val != one_b { continue }
+                }
+                let dup = for (ev, _) in carry_cands { if ev == cv { break true } } else { false }
+                if !dup { carry_cands.push((cv, blo.step)) }
+            }
+        }
+    }
+    if carry_cands.len() <= 24 {
+        let cc_rows = build_fm_rows(cb, ge_steps.view_of())?
+        for (cv, c_ge0) in carry_cands {
+            // Skip if `c = 0` is already known in `eq_steps`.
+            let known = for es in eq_steps {
+                let ep = cb.eq_poly(es)?
+                if ep.len() == 1 && ep.terms_view()[0].mono.len() == 1 && ep.terms_view()[0].mono[0].var == cv { break true }
+            } else { false }
+            if known { continue }
+            // Only probe small linear components (index wrap guards like `j + 4`, `k - 1`),
+            // skipping large multi-limb data-path carry chains (handled by `GeDiv` on `B^k`).
+            if select_component(cc_rows.view_of(), [cv]).len() > 36 { continue }
+            let neg_c = blood.proof.kernel.Poly.var(cv).neg(mut cb.budget) catch { e => fail SolveErr.Kernel { err: e } }
+            if fm_prove_ge(mut cb, ge_steps.view_of(), neg_c)? is .Some((is_f, ns)) {
+                if is_f {
+                    let ef = cb.ex_falso(ns, goal)
+                    return cb.finish_at(ef)?
+                }
+                let ceq = cb.antisym(c_ge0, ns)?
+                bt.record_hi(cv, zero_b, ns)
+                eq_steps.push(ceq)
+                ge_steps.push(ns)
+            }
+        }
+    }
+
+    // Propagate constant equalities `±v + c = 0` into nonlinear `EqZero`s so newly
+    // linearized equations (e.g. `T = T_lo + R * tk` when `tk = 0` or `1`) enter FM
+    // and `keep = iz * bw` simplifies to a constant.
+    let const_rules: Vec<Rewrite> = []
+    for es in eq_steps {
+        let ep = cb.eq_poly(es)?
+        let ts = ep.terms_view()
+        if ts.len() == 1 && ts[0].mono.len() == 1 && ts[0].mono[0].exp == 1 {
+            if ts[0].coeff == one_b || ts[0].coeff == std.bigint.BigInt.from_i64(-1) {
+                const_rules.push(Rewrite { var: ts[0].mono[0].var, step: es, pos_sign: ts[0].coeff == one_b })
+            }
+        } else if ts.len() == 2 && ts[0].mono.len() == 0 && ts[1].mono.len() == 1 && ts[1].mono[0].exp == 1 {
+            if ts[1].coeff == one_b || ts[1].coeff == std.bigint.BigInt.from_i64(-1) {
+                const_rules.push(Rewrite { var: ts[1].mono[0].var, step: es, pos_sign: ts[1].coeff == one_b })
+            }
+        }
+    }
+    if const_rules.len() > 0 {
+        let cur_n = eq_steps.len()
+        for i in 0..cur_n {
+            let ep = cb.eq_poly(eq_steps[i])?
+            if is_linear(ep) { continue }
+            let (rem, acc) = ring_reduce(mut cb, const_rules.view_of(), ep)?
+            if rem == ep { continue }
+            let ns = cb.eq_sub(eq_steps[i], acc)? // proves `EqZero(rem)`
+            if rem.as_const() is .Some(rc) {
+                if !rc.is_zero() {
+                    let bot = cb.contra(ns)
+                    let ef = cb.ex_falso(bot, goal)
+                    return cb.finish_at(ef)?
+                }
+            } else if is_linear(rem) {
+                eq_steps.push(ns)
+                ge_steps.push(cb.eq_to_ge(ns, false)?)
+                ge_steps.push(cb.eq_to_ge(ns, true)?)
+            }
+        }
+    }
+
+    // Certified GCD-tightening on linear `GeZero`s (Euclidean quotient uniqueness & floor bounds).
+    tighten_ge_gcd(mut cb, mut bt, mut eq_steps, mut ge_steps)?
+
+    // Build an inter-reduced (triangular, acyclic) set of unit-coefficient rewrite rules:
+    // process shortest equalities first, reduce each against already-accepted rules so
+    // two equations sharing a highest unit variable (e.g. `limbs_split` + `limbs_frame`)
+    // never overwrite and discard one another.
+    let ordered_eqs: Vec<(u64, u32)> = []
+    for es in eq_steps {
+        let ep = cb.eq_poly(es)?
+        if !ep.is_zero() { ordered_eqs.push((ep.len(), es)) }
+    }
+    ordered_eqs.sort_by(|a, b| match std.Ord.cmp(a.0, b.0) { .Equal => std.Ord.cmp(a.1, b.1), o => o })
+    let rules: Vec<Rewrite> = []
+    for (_, es) in ordered_eqs {
+        let ep = cb.eq_poly(es)?
+        let (rem, acc) = ring_reduce(mut cb, rules.view_of(), ep)?
+        if rem.is_zero() { continue }
+        if rem.len() > 64 { continue }
+        let use_step = if rem == ep { es } else { cb.eq_sub(es, acc)? }
+        if rem.as_const() is .Some(rc) {
+            if !rc.is_zero() {
+                let bot = cb.contra(use_step)
+                let ef = cb.ex_falso(bot, goal)
+                return cb.finish_at(ef)?
+            }
+            continue
+        }
+        if is_linear(rem) && poly_has_big_coeff(rem) && rem.len() <= 8 {
+            let peeled: Vec<u32> = []
+            for base_u in [0x1_0000_0000u64, 65536u64, 256u64, 128u64, 32u64] {
+                let bd = std.bigint.BigInt.from_u64(base_u)
+                let (qb, _) = extract_div_part(rem, bd, mut cb.budget)?
+                if !qb.is_zero() {
+                    let before = peeled.len()
+                    peel_base_eq(mut cb, bt, use_step, bd, mut peeled)?
+                    if peeled.len() > before { break }
+                }
+            }
+            for ps_id in peeled {
+                let pp = cb.eq_poly(ps_id)?
+                if pp.is_zero() { continue }
+                let (pr, pa) = ring_reduce(mut cb, rules.view_of(), pp)?
+                if pr.is_zero() || pr.len() > 32 { continue }
+                let pu = if pr == pp { ps_id } else { cb.eq_sub(ps_id, pa)? }
+                if pr.as_const() is .Some(rc) {
+                    if !rc.is_zero() {
+                        let bot = cb.contra(pu)
+                        let ef = cb.ex_falso(bot, goal)
+                        return cb.finish_at(ef)?
+                    }
+                    continue
+                }
+                ge_steps.push(cb.eq_to_ge(pu, false)?)
+                ge_steps.push(cb.eq_to_ge(pu, true)?)
+                if pick_unit_var(pr) is .Some((pv, pps)) {
+                    let pdup = for r in rules { if r.var == pv { break true } } else { false }
+                    if !pdup { rules.push(Rewrite { var: pv, step: pu, pos_sign: pps }) }
+                }
+            }
+            // Re-reduce `rem` against any newly peeled rules so `rules` stays strictly acyclic.
+            if peeled.len() > 0 {
+                let (r2, a2) = ring_reduce(mut cb, rules.view_of(), rem)?
+                if r2.is_zero() { continue }
+                use_step = if r2 == rem { use_step } else { cb.eq_sub(use_step, a2)? }
+                rem = r2
+            }
+        }
+        if pick_unit_var(rem) is .Some((v, pos_sign)) {
+            let dup = for r in rules { if r.var == v { break true } } else { false }
+            if !dup {
+                // Prepend? No: `rem` contains NO earlier rule's `var`, while earlier rules
+                // may contain `v`; appending keeps `rules` in strictly acyclic DAG order!
+                rules.push(Rewrite { var: v, step: use_step, pos_sign })
+            }
+        }
+    }
+
+    // Fast-path before building reduced FM rows: direct `EqZero` / `GeZero` ring reduction.
+    let lin_rules: Vec<Rewrite> = []
+    for rw in rules {
+        if is_linear(cb.eq_poly(rw.step)?) { lin_rules.push(rw) }
+    }
+
+    match goal.clone() {
+        .False => {
+            let (red_ge, bot_opt) = reduce_ge_with_rules(mut cb, mut bt, ge_steps.view_of(), lin_rules.view_of())?
+            if bot_opt is .Some(bot) { return cb.finish_at(bot)? }
+            if fm_prove_false(mut cb, red_ge.view_of())? is .Some(bot) {
+                return cb.finish_at(bot)?
+            }
+            fail SolveErr.Unsolved { detail: "could not derive False" }
+        }
+        .EqZero { p: g } => {
+            if g.is_zero() {
+                let z = cb.eq_refl()
+                return cb.finish_at(z)?
+            }
+            let (rem, acc) = ring_reduce(mut cb, rules.view_of(), g)?
+            if rem.is_zero() {
+                return cb.finish_at(acc)?
+            }
+            // Try cancelling a leftover `2^(64*k) * q` carry term via `GeDiv` on `g - rem = 0`.
+            let k: u64 = 8
+            while k >= 1 {
+                let d = blood.proof.kernel.two_pow(64 * k)
+                let (q, r) = extract_div_part(rem, d, mut cb.budget)?
+                if !q.is_zero() && r.is_zero() {
+                    let nq = q.neg(mut cb.budget) catch { e => fail SolveErr.Kernel { err: e } }
+                    if prove_quot_zero(mut cb, bt, acc, d, nq)? is .Some(nq_eq) {
+                        let dnq = cb.eq_scale_big(nq_eq, d)?
+                        let done = cb.eq_sub(acc, dnq)?
+                        return cb.finish_at(done)?
+                    }
+                }
+                k -= 1
+            }
+            // Also try cancelling a leftover `d * q` for any non-constant GCD `d > 1` (e.g. `32`, `256`, `2^32`).
+            let rd = poly_nonconst_gcd(rem)
+            if rd > std.bigint.BigInt.one() {
+                let (q, r) = extract_div_part(rem, rd, mut cb.budget)?
+                if !q.is_zero() && r.is_zero() {
+                    let nq = q.neg(mut cb.budget) catch { e => fail SolveErr.Kernel { err: e } }
+                    if prove_quot_zero(mut cb, bt, acc, rd, nq)? is .Some(nq_eq) {
+                        let dnq = cb.eq_scale_big(nq_eq, rd)?
+                        let done = cb.eq_sub(acc, dnq)?
+                        return cb.finish_at(done)?
+                    }
+                }
+            }
+            // Eliminate all linear equalities before FM (collapses chains of SSA temp vars).
+            let (red_ge, bot_opt) = reduce_ge_with_rules(mut cb, mut bt, ge_steps.view_of(), lin_rules.view_of())?
+            if bot_opt is .Some(bot) { let ef = cb.ex_falso(bot, goal); return cb.finish_at(ef)? }
+            if is_linear(rem) {
+                // If `rem = d * q` (e.g. `-2^32 * hi` from `IntTrunc`), prove `q = 0` via FM+`GeDiv` first!
+                let (tgt_p, scale_d) = if rd > std.bigint.BigInt.one() {
+                    let (q, r) = extract_div_part(rem, rd, mut cb.budget)?
+                    if !q.is_zero() && r.is_zero() { (q, rd.clone()) } else { (rem.clone(), std.bigint.BigInt.one()) }
+                } else { (rem.clone(), std.bigint.BigInt.one()) }
+                if fm_prove_ge(mut cb, red_ge.view_of(), tgt_p)? is .Some((is_f, ps)) {
+                    if is_f { let ef = cb.ex_falso(ps, goal); return cb.finish_at(ef)? }
+                    let nt = tgt_p.neg(mut cb.budget) catch { e => fail SolveErr.Kernel { err: e } }
+                    if fm_prove_ge(mut cb, red_ge.view_of(), nt)? is .Some((is_f2, ns)) {
+                        if is_f2 { let ef = cb.ex_falso(ns, goal); return cb.finish_at(ef)? }
+                        let teq = cb.antisym(ps, ns)?
+                        let req = if scale_d > std.bigint.BigInt.one() { cb.eq_scale_big(teq, scale_d)? } else { teq }
+                        let done = cb.eq_add(acc, req)?
+                        return cb.finish_at(done)?
+                    }
+                }
+            }
+            if is_linear(g) {
+                let (lrem, lacc) = ring_reduce(mut cb, lin_rules.view_of(), g)?
+                if lrem != rem && is_linear(lrem) {
+                    if fm_prove_ge(mut cb, red_ge.view_of(), lrem)? is .Some((is_f, ps)) {
+                        if is_f { let ef = cb.ex_falso(ps, goal); return cb.finish_at(ef)? }
+                        let nl = lrem.neg(mut cb.budget) catch { e => fail SolveErr.Kernel { err: e } }
+                        if fm_prove_ge(mut cb, red_ge.view_of(), nl)? is .Some((is_f2, ns)) {
+                            if is_f2 { let ef = cb.ex_falso(ns, goal); return cb.finish_at(ef)? }
+                            let done = cb.eq_add(lacc, cb.antisym(ps, ns)?)?
+                            return cb.finish_at(done)?
+                        }
+                    }
+                }
+            }
+            if fm_prove_false(mut cb, red_ge.view_of())? is .Some(bot) {
+                let ef = cb.ex_falso(bot, goal)
+                return cb.finish_at(ef)?
+            }
+            fail SolveErr.Unsolved { detail: "could not prove EqZero (rem terms=${rem.len()})" }
+        }
+        .GeZero { p: g } => {
+            if bound_poly_lo(mut cb, bt, g)? is .Some((lo, st)) {
+                if !lo.is_neg() {
+                    let done = if lo.is_zero() { st } else { let c = cb.const_ge(lo); cb.ge_add(st, c)? }
+                    return cb.finish_at(done)?
+                }
+            }
+            let (rem, acc) = ring_reduce(mut cb, rules.view_of(), g)?
+            if bound_poly_lo(mut cb, bt, rem)? is .Some((lo, st)) {
+                if !lo.is_neg() {
+                    let rem_ge = if lo.is_zero() { st } else { let c = cb.const_ge(lo); cb.ge_add(st, c)? }
+                    let acc_ge = cb.eq_to_ge(acc, false)? // g - rem >= 0
+                    let done = cb.ge_add(acc_ge, rem_ge)?
+                    return cb.finish_at(done)?
+                }
+            }
+            let (red_ge, bot_opt) = reduce_ge_with_rules(mut cb, mut bt, ge_steps.view_of(), lin_rules.view_of())?
+            if bot_opt is .Some(bot) { let ef = cb.ex_falso(bot, goal); return cb.finish_at(ef)? }
+            if is_linear(rem) {
+                if fm_prove_ge(mut cb, red_ge.view_of(), rem)? is .Some((is_f, gs)) {
+                    if is_f { let ef = cb.ex_falso(gs, goal); return cb.finish_at(ef)? }
+                    let acc_ge = cb.eq_to_ge(acc, false)?
+                    return cb.finish_at(cb.ge_add(acc_ge, gs)?)?
+                }
+            } else if is_linear(g) {
+                let (lrem, lacc) = ring_reduce(mut cb, lin_rules.view_of(), g)?
+                if fm_prove_ge(mut cb, red_ge.view_of(), lrem)? is .Some((is_f, gs)) {
+                    if is_f { let ef = cb.ex_falso(gs, goal); return cb.finish_at(ef)? }
+                    let acc_ge = cb.eq_to_ge(lacc, false)?
+                    return cb.finish_at(cb.ge_add(acc_ge, gs)?)?
+                }
+            }
+            if fm_prove_false(mut cb, red_ge.view_of())? is .Some(bot) {
+                let ef = cb.ex_falso(bot, goal)
+                return cb.finish_at(ef)?
+            }
+            fail SolveErr.Unsolved { detail: "could not prove GeZero" }
+        }
+        .ModZero { p: g, m } => {
+            let (rem, acc) = ring_reduce(mut cb, rules.view_of(), g)?
+            let (q, r) = extract_div_part(rem, m, mut cb.budget)?
+            if r.is_zero() {
+                let am = cb.eq_to_mod(acc, m)? // m | (g - m*q)
+                if q.is_zero() { return cb.finish_at(am)? }
+                let ms = cb.mod_self(m)
+                let mq = cb.mod_scale(ms, q)?
+                let done = cb.mod_add(am, mq)?
+                return cb.finish_at(done)?
+            }
+            let (red_ge, bot_opt) = reduce_ge_with_rules(mut cb, mut bt, ge_steps.view_of(), lin_rules.view_of())?
+            if bot_opt is .Some(bot) { let ef = cb.ex_falso(bot, goal); return cb.finish_at(ef)? }
+            if fm_prove_false(mut cb, red_ge.view_of())? is .Some(bot) {
+                let ef = cb.ex_falso(bot, goal)
+                return cb.finish_at(ef)?
+            }
+            fail SolveErr.Unsolved { detail: "could not prove ModZero" }
+        }
+    }
+}
+
+/// Outcome of deciding a bitvector entailment via `bitblast_entails` + `solve_cnf`.
+@derive(Eq, Show)
+pub enum BvOutcome {
+    Proved { steps: Vec<blood.proof.kernel.LratStep> },
+    Counterexample { values: Vec<(u32, u64)> },
+    Unknown { conflicts: u64 },
+}
+
+pub fn decide_bv(
+    hyps: [(blood.proof.kernel.BvArena, blood.proof.kernel.BvId)],
+    goal: blood.proof.kernel.BvArena,
+    goal_root: blood.proof.kernel.BvId,
+    max_conflicts: u64,
+    mut budget: blood.proof.kernel.Budget,
+) -> BvOutcome fails { SolveErr } {
+    let blasted = blood.proof.kernel.bitblast_entails(hyps, goal, goal_root, mut budget) catch {
+        e => fail SolveErr.Kernel { err: e }
+    }
+    match solve_cnf(blasted.cnf, max_conflicts) {
+        .Unsat { steps } => .Proved { steps: move steps }
+        .Sat { model } => .Counterexample { values: decode_bv_model(blasted.vars.view_of(), model.view_of()) }
+        .Unknown { conflicts } => .Unknown { conflicts }
+    }
+}
+
+priv const AUTO_MAX_SPLIT_DEPTH: u32 = 12
+priv const AUTO_MAX_SPLITS: u32 = 512
+
+priv fn auto_split_hyp(
+    env: blood.proof.kernel.SpecEnv,
+    num_vars: u32,
+    mut pool: Vec<blood.proof.kernel.Formula>,
+    hyps: Vec<blood.proof.kernel.PropRef>,
+    target: blood.proof.kernel.PropRef,
+    false_ref: blood.proof.kernel.PropRef,
+    unfolds: [u32],
+    split_used: Vec<u32>,
+    split_depth: u32,
+    mut splits: u32,
+    mut dag: blood.proof.kernel.ProofDag,
+    budget: blood.proof.kernel.Budget,
+) -> Option<u32> fails { SolveErr } {
+    if split_depth >= AUTO_MAX_SPLIT_DEPTH || splits >= AUTO_MAX_SPLITS { return .None }
+    // Prefer splitting `Or` hypotheses before `Not(Eq)` so disjoint spec branches prune early.
+    for pass in 0u8..2u8 {
+        for hi in 0..hyps.len() {
+            let hiu = hi.to_u32()
+            let already = for su in split_used { if su == hiu { break true } } else { false }
+            if already { continue }
+            let hr = hyps[hi]
+            let hn = pool[hr.form.to_u64()].props[hr.node.to_u64()].clone()
+            if pass == 0u8 && hn is .Or { p, q } {
+                splits += 1
+                let su2 = split_used.clone(); su2.push(hiu)
+                let hl = hyps.clone(); let hri = hyps.clone()
+                let b2 = budget
+                blood.proof.kernel.push_flat_hyp(pool.view_of(), mut hl, blood.proof.kernel.PropRef { form: hr.form, node: p }, mut b2) catch { e => fail SolveErr.Kernel { err: e } }
+                blood.proof.kernel.push_flat_hyp(pool.view_of(), mut hri, blood.proof.kernel.PropRef { form: hr.form, node: q }, mut b2) catch { e => fail SolveErr.Kernel { err: e } }
+                let l = auto_goal(env, num_vars, mut pool, hl, target, false_ref, unfolds, su2, split_depth + 1, mut splits, mut dag, budget)?
+                let r = auto_goal(env, num_vars, mut pool, hri, target, false_ref, unfolds, su2, split_depth + 1, mut splits, mut dag, budget)?
+                return .Some(dag.push(.Cases { hyp: hiu, left: l, right: r }))
+            }
+            if pass == 1u8 && hn is .Not { p: inner } {
+                if pool[hr.form.to_u64()].props[inner.to_u64()] is .Eq { a, b: y } {
+                    splits += 1
+                    let su2 = split_used.clone(); su2.push(hiu)
+                    let fi = hr.form.to_u64()
+                    let id_lt = pool[fi].props.len().to_u32()
+                    pool[fi].props.push(.Lt { a, b: y })
+                    let id_gt = pool[fi].props.len().to_u32()
+                    pool[fi].props.push(.Lt { a: y, b: a })
+                    let hl = hyps.clone(); let hg = hyps.clone()
+                    hl.push(blood.proof.kernel.PropRef { form: hr.form, node: id_lt })
+                    hg.push(blood.proof.kernel.PropRef { form: hr.form, node: id_gt })
+                    let l = auto_goal(env, num_vars, mut pool, hl, target, false_ref, unfolds, su2, split_depth + 1, mut splits, mut dag, budget)?
+                    let r = auto_goal(env, num_vars, mut pool, hg, target, false_ref, unfolds, su2, split_depth + 1, mut splits, mut dag, budget)?
+                    return .Some(dag.push(.CaseNe { hyp: hiu, lt: l, gt: r }))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn auto_goal(
+    env: blood.proof.kernel.SpecEnv,
+    num_vars: u32,
+    mut pool: Vec<blood.proof.kernel.Formula>,
+    hyps: Vec<blood.proof.kernel.PropRef>,
+    target: blood.proof.kernel.PropRef,
+    false_ref: blood.proof.kernel.PropRef,
+    unfolds: [u32],
+    split_used: Vec<u32>,
+    split_depth: u32,
+    mut splits: u32,
+    mut dag: blood.proof.kernel.ProofDag,
+    budget: blood.proof.kernel.Budget,
+) -> u32 fails { SolveErr } {
+    let tn = pool[target.form.to_u64()].props[target.node.to_u64()].clone()
+    if tn is .True { return dag.push(.Trivial) }
+    for hr in hyps {
+        if hr == target || pool[hr.form.to_u64()].props[hr.node.to_u64()] is .False {
+            return dag.push(.Trivial)
+        }
+    }
+    match tn {
+        .Implies { p, q } => {
+            let nh = hyps.clone()
+            let b = budget
+            blood.proof.kernel.push_flat_hyp(pool.view_of(), mut nh, blood.proof.kernel.PropRef { form: target.form, node: p }, mut b) catch {
+                e => fail SolveErr.Kernel { err: e }
+            }
+            let body = auto_goal(env, num_vars, mut pool, nh, blood.proof.kernel.PropRef { form: target.form, node: q }, false_ref, unfolds, split_used, split_depth, mut splits, mut dag, budget)?
+            return dag.push(.Intro { body })
+        }
+        .Not { p } => {
+            let nh = hyps.clone()
+            let b = budget
+            blood.proof.kernel.push_flat_hyp(pool.view_of(), mut nh, blood.proof.kernel.PropRef { form: target.form, node: p }, mut b) catch {
+                e => fail SolveErr.Kernel { err: e }
+            }
+            let body = auto_goal(env, num_vars, mut pool, nh, false_ref, false_ref, unfolds, split_used, split_depth, mut splits, mut dag, budget)?
+            return dag.push(.Intro { body })
+        }
+        .And { p, q } => {
+            let l = auto_goal(env, num_vars, mut pool, hyps, blood.proof.kernel.PropRef { form: target.form, node: p }, false_ref, unfolds, split_used, split_depth, mut splits, mut dag, budget)?
+            let r = auto_goal(env, num_vars, mut pool, hyps, blood.proof.kernel.PropRef { form: target.form, node: q }, false_ref, unfolds, split_used, split_depth, mut splits, mut dag, budget)?
+            return dag.push(.Split { left: l, right: r })
+        }
+        .Iff { p, q } => {
+            let hl = hyps.clone()
+            let hr = hyps.clone()
+            let b = budget
+            blood.proof.kernel.push_flat_hyp(pool.view_of(), mut hl, blood.proof.kernel.PropRef { form: target.form, node: p }, mut b) catch { e => fail SolveErr.Kernel { err: e } }
+            blood.proof.kernel.push_flat_hyp(pool.view_of(), mut hr, blood.proof.kernel.PropRef { form: target.form, node: q }, mut b) catch { e => fail SolveErr.Kernel { err: e } }
+            let l = auto_goal(env, num_vars, mut pool, hl, blood.proof.kernel.PropRef { form: target.form, node: q }, false_ref, unfolds, split_used, split_depth, mut splits, mut dag, budget)?
+            let r = auto_goal(env, num_vars, mut pool, hr, blood.proof.kernel.PropRef { form: target.form, node: p }, false_ref, unfolds, split_used, split_depth, mut splits, mut dag, budget)?
+            return dag.push(.Split { left: l, right: r })
+        }
+        .Bv { arena, root } => {
+            let bvh: Vec<(blood.proof.kernel.BvArena, blood.proof.kernel.BvId)> = []
+            for hr in hyps {
+                match pool[hr.form.to_u64()].props[hr.node.to_u64()] {
+                    .Bv { arena: ha, root: hrt } => bvh.push((ha.clone(), hrt))
+                    .Not { p: inner } => {
+                        if pool[hr.form.to_u64()].props[inner.to_u64()] is .Bv { arena: ha, root: hrt } {
+                            let na = ha.clone()
+                            let nr = na.push(.Not { a: hrt }) catch { e => fail SolveErr.Kernel { err: e } }
+                            bvh.push((move na, nr))
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            let b = budget
+            match decide_bv(bvh.view_of(), arena, root, 20_000, mut b)? {
+                .Proved { steps } => return dag.push(.BvLrat { steps: move steps })
+                .Counterexample { .. } => fail SolveErr.Unsolved { detail: "bv counterexample found" }
+                .Unknown { conflicts } => fail SolveErr.Unsolved { detail: "bv unknown after $conflicts conflicts" }
+            }
+        }
+        .Eq { .. } | .Le { .. } | .Lt { .. } | .ModEq { .. } | .False => {
+            let b = budget
+            let low = blood.proof.kernel.lower_arith_sequent(env, num_vars, pool.view_of(), hyps.view_of(), target, unfolds, mut b) catch {
+                e => fail SolveErr.Kernel { err: e }
+            }
+            match (try prove_arith_auto(low.hyps.view_of(), low.goal, budget)) {
+                .Ok(steps) => return dag.push(.Arith { unfolds: [u for u in unfolds], steps: move steps })
+                .Err(err) => {
+                    if auto_split_hyp(env, num_vars, mut pool, hyps, target, false_ref, unfolds, split_used, split_depth, mut splits, mut dag, budget)? is .Some(nid) {
+                        return nid
+                    }
+                    fail err
+                }
+            }
+        }
+        .Or { p, q } => {
+            // Try each disjunct directly without splitting hypotheses first; if neither holds
+            // outright, split an `Or` or `Not(Eq)` hypothesis once at the outer `Or` goal.
+            let snap_pool = pool.clone()
+            let snap_dag = dag.clone()
+            let sp_l = splits
+            if (try auto_goal(env, num_vars, mut pool, hyps, blood.proof.kernel.PropRef { form: target.form, node: p }, false_ref, unfolds, split_used, AUTO_MAX_SPLIT_DEPTH, mut sp_l, mut dag, budget)) is .Ok(l) {
+                return dag.push(.Left { body: l })
+            }
+            pool = snap_pool.clone()
+            dag = snap_dag.clone()
+            let sp_r = splits
+            if (try auto_goal(env, num_vars, mut pool, hyps, blood.proof.kernel.PropRef { form: target.form, node: q }, false_ref, unfolds, split_used, AUTO_MAX_SPLIT_DEPTH, mut sp_r, mut dag, budget)) is .Ok(r) {
+                return dag.push(.Right { body: r })
+            }
+            pool = move snap_pool
+            dag = move snap_dag
+            if auto_split_hyp(env, num_vars, mut pool, hyps, target, false_ref, unfolds, split_used, split_depth, mut splits, mut dag, budget)? is .Some(nid) {
+                return nid
+            }
+            fail SolveErr.Unsolved { detail: "could not prove Or goal" }
+        }
+        .True => return dag.push(.Trivial)
+    }
+}
+
+/// Automatically build a `ProofDag` for `env.laws[law_id]` and check it in the kernel.
+pub fn prove_law_auto(
+    env: blood.proof.kernel.SpecEnv,
+    law_id: u32,
+    unfolds: [u32],
+    budget: blood.proof.kernel.Budget,
+) -> blood.proof.kernel.ProofReceipt fails { SolveErr } {
+    let laws = env.laws_view()
+    if law_id.to_u64() >= laws.len() {
+        fail SolveErr.Kernel { err: .UnknownDef { kind: "law", id: law_id } }
+    }
+    let law = laws[law_id.to_u64()]
+    let pool: Vec<blood.proof.kernel.Formula> = [law.stmt.clone()]
+    let fid = pool[0].props.len().to_u32()
+    pool[0].props.push(.False)
+    let false_ref = blood.proof.kernel.PropRef { form: 0, node: fid }
+    let dag = blood.proof.kernel.ProofDag.new()
+    let splits: u32 = 0
+    let root = auto_goal(
+        env, law.num_vars, mut pool, [],
+        blood.proof.kernel.PropRef { form: 0, node: law.stmt.root },
+        false_ref, unfolds, [], 0, mut splits, mut dag, budget,
+    )?
+    dag.root = root
+    let kb = budget
+    blood.proof.kernel.check_law(env, law_id, law.digest, dag, mut kb) catch {
+        e => fail SolveErr.Kernel { err: e }
+    }
+}

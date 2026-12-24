@@ -1,0 +1,690 @@
+/// Zero-search sequent proof checker and unforgeable `ProofReceipt` minter.
+///
+/// Trust boundary: part of `blood.proof.kernel`. Replays a flat `ProofDag` over
+/// an explicit work stack, delegating leaf goals to `check_arith` and `check_bv_lrat`.
+/// Exposes `lower_arith_sequent` so untrusted solvers and the kernel share one
+/// deterministic lowering (no dual-checker drift).
+namespace blood.proof.kernel
+
+/// Which trusted leaf rule family a proof invoked.
+@derive(Copy, Eq, Ord, Show)
+pub enum RuleTag {
+    Prop,
+    Arith,
+    BvLrat,
+}
+
+/// Named content digest pair recorded inside a `ProofReceipt`.
+@derive(Eq, Show)
+pub struct DigestRef {
+    pub name: str,
+    pub digest: [u8; 32],
+}
+
+/// Unforgeable proof certificate minted solely by `check_law` (private fields).
+@derive(Eq, Show)
+pub struct ProofReceipt {
+    priv law_name: str,
+    priv law_digest: [u8; 32],
+    priv axioms_used: Vec<DigestRef>,
+    priv unfolded: Vec<DigestRef>,
+    priv rules_used: Vec<RuleTag>,
+    priv steps_used: u64,
+    priv cache_key: [u8; 32],
+}
+
+pub fn ProofReceipt.name(r: ProofReceipt) -> str { r.law_name.clone() }
+pub fn ProofReceipt.digest(r: ProofReceipt) -> [u8; 32] { r.law_digest }
+pub fn ProofReceipt.axioms(r: ProofReceipt) -> [DigestRef] from { r } { r.axioms_used.view_of() }
+pub fn ProofReceipt.read_set(r: ProofReceipt) -> [DigestRef] from { r } { r.unfolded.view_of() }
+pub fn ProofReceipt.rules(r: ProofReceipt) -> [RuleTag] from { r } { r.rules_used.view_of() }
+pub fn ProofReceipt.steps(r: ProofReceipt) -> u64 { r.steps_used }
+pub fn ProofReceipt.key(r: ProofReceipt) -> [u8; 32] { r.cache_key }
+
+/// One node of a flat, acyclic proof DAG.
+@derive(Eq, Show)
+pub enum ProofNode {
+    /// Closes `|- True`, `..., False |- G`, or `..., G |- G` (same `PropRef`).
+    Trivial,
+    /// `|- P => Q` from `P |- Q`, or `|- ~P` from `P |- False` (flattens top-level `And` in `P`).
+    Intro { body: u32 },
+    /// `|- P /\ Q` from `|- P` and `|- Q`, or `|- P <=> Q` from `P |- Q` and `Q |- P`.
+    Split { left: u32, right: u32 },
+    /// `|- P \/ Q` from `|- P`.
+    Left { body: u32 },
+    /// `|- P \/ Q` from `|- Q`.
+    Right { body: u32 },
+    /// `hyps[hyp] = P \/ Q`: proves `G` from `hyps, P |- G` and `hyps, Q |- G`.
+    Cases { hyp: u32, left: u32, right: u32 },
+    /// `hyps[hyp] = ~(a = b)` over `Z`: proves `G` from `a < b |- G` and `b < a |- G`.
+    CaseNe { hyp: u32, lt: u32, gt: u32 },
+    /// Total order over `Z`: proves `G` from `a <= b |- G` and `b < a |- G`.
+    CaseLe { a: TermDag, b: TermDag, le_branch: u32, gt_branch: u32 },
+    /// Instantiate a statement-hashed axiom (pinned by `expected_digest`) and add it to `hyps`.
+    UseAxiom { id: u32, expected_digest: [u8; 32], args: Vec<TermDag>, body: u32 },
+    /// Close an arithmetic goal (`Eq`, `Le`, `Lt`, `ModEq`, `False`) via `check_arith`.
+    /// Only `SpecDef` IDs listed in `unfolds` are opened; others stay opaque (uninterpreted).
+    Arith { unfolds: Vec<u32>, steps: Vec<ArithStep> },
+    /// Close a bitvector goal (`Bv` or `False`) via `check_bv_lrat`.
+    BvLrat { steps: Vec<LratStep> },
+}
+
+/// Flat proof DAG passed to `check_law`.
+@derive(Eq, Show)
+pub struct ProofDag {
+    pub nodes: Vec<ProofNode>,
+    pub root: u32,
+}
+
+pub fn ProofDag.new() -> ProofDag {
+    ProofDag { nodes: [], root: 0 }
+}
+
+pub fn ProofDag.push(mut d: ProofDag, move n: ProofNode) -> u32 {
+    let id = d.nodes.len().to_u32()
+    d.nodes.push(move n)
+    d.root = id
+    id
+}
+
+/// Reference to a proposition node inside a `Formula` pool.
+@derive(Copy, Eq, Show)
+pub struct PropRef {
+    pub form: u32,
+    pub node: u32,
+}
+
+/// Lowered `Z[x]` arithmetic sequent produced by `lower_arith_sequent`.
+pub struct LoweredArith {
+    pub hyps: Vec<Fact>,
+    pub goal: Fact,
+    pub next_var: u32,
+    pub unfolded: Vec<u32>,
+}
+
+priv struct OpaqueCall {
+    pub def: u32,
+    pub args: Vec<Poly>,
+    pub var: u32,
+}
+
+priv struct LowerCtx {
+    pub unfolds: Vec<u32>,
+    pub next_var: u32,
+    pub opaque_calls: Vec<OpaqueCall>,
+    pub unfolded: Vec<u32>,
+}
+
+priv fn contains_u32(xs: [u32], v: u32) -> bool {
+    for x in xs { if x == v { return true } }
+    false
+}
+
+priv fn push_unique_u32(mut xs: Vec<u32>, v: u32) {
+    if !contains_u32(xs.view_of(), v) { xs.push(v) }
+}
+
+priv fn push_unique_rule(mut xs: Vec<RuleTag>, r: RuleTag) {
+    for x in xs { if x == r { return } }
+    xs.push(r)
+}
+
+priv fn push_unique_ref(mut xs: Vec<DigestRef>, name: str, digest: [u8; 32]) {
+    for x in xs {
+        if x.name == name && x.digest == digest { return }
+    }
+    xs.push(DigestRef { name: name.clone(), digest })
+}
+
+priv fn lower_terms(
+    defs: [SpecDef],
+    nodes: [TermNode],
+    var_polys: [Poly],
+    mut ctx: LowerCtx,
+    depth: u32,
+    mut budget: Budget,
+) -> Vec<Poly> fails { KernelErr } {
+    budget.check_depth(depth)?
+    let out: Vec<Poly> = Vec.with_capacity(nodes.len())
+    for n in nodes {
+        budget.tick(1)?
+        let p: Poly = match n {
+            .Var { idx } => {
+                let i = idx.to_u64()
+                if i >= var_polys.len() {
+                    fail KernelErr.UnboundVar { detail: "lower var $idx" }
+                }
+                var_polys[i].clone()
+            }
+            .Const { val } => {
+                budget.check_coeff(val)?
+                Poly.from_big(val)
+            }
+            .Neg { a } => out[a.to_u64()].neg(mut budget)?
+            .Add { a, b } => out[a.to_u64()].add(out[b.to_u64()], mut budget)?
+            .Sub { a, b } => out[a.to_u64()].sub(out[b.to_u64()], mut budget)?
+            .Mul { a, b } => out[a.to_u64()].mul(out[b.to_u64()], mut budget)?
+            .Call { def, args } => {
+                let di = def.to_u64()
+                if di >= defs.len() { fail KernelErr.UnknownDef { kind: "def", id: def } }
+                let d = defs[di]
+                let apolys: Vec<Poly> = [out[a.to_u64()].clone() for a in args]
+                if contains_u32(ctx.unfolds.view_of(), def) {
+                    if d.sealed { fail KernelErr.OpaqueUnfold { name: d.name.clone() } }
+                    push_unique_u32(mut ctx.unfolded, def)
+                    let sub = lower_terms(defs, d.body.nodes.view_of(), apolys.view_of(), mut ctx, depth + 1, mut budget)?
+                    sub[d.body.root.to_u64()].clone()
+                } else {
+                    // Opaque: treat as an uninterpreted function; identical canonical
+                    // `(def, args)` share one fresh variable (congruence).
+                    let found: Option<u32> = .None
+                    for oc in ctx.opaque_calls {
+                        if oc.def == def && oc.args == apolys {
+                            found = .Some(oc.var)
+                            break
+                        }
+                    }
+                    let v = match found {
+                        .Some(ev) => ev
+                        .None => {
+                            if ctx.next_var == std.u32.MAX {
+                                fail KernelErr.BudgetExceeded { what: "vars" }
+                            }
+                            let fv = ctx.next_var
+                            ctx.next_var += 1
+                            ctx.opaque_calls.push(OpaqueCall { def, args: move apolys, var: fv })
+                            fv
+                        }
+                    }
+                    Poly.var(v)
+                }
+            }
+        }
+        out.push(move p)
+    }
+    out
+}
+
+
+priv fn ensure_form_terms(
+    defs: [SpecDef],
+    pool: [Formula],
+    form_idx: u32,
+    base_vars: [Poly],
+    mut cache: Vec<Option<Vec<Poly>>>,
+    mut ctx: LowerCtx,
+    mut budget: Budget,
+) fails { KernelErr } {
+    let fi = form_idx.to_u64()
+    if cache[fi] is .None {
+        let ts = lower_terms(defs, pool[fi].terms.view_of(), base_vars, mut ctx, 0, mut budget)?
+        cache[fi] = .Some(move ts)
+    }
+}
+
+priv fn cached_term(cache: [Option<Vec<Poly>>], form_idx: u32, term_idx: u32) -> Poly fails { KernelErr } {
+    let .Some(ts) = cache[form_idx.to_u64()] else {
+        fail KernelErr.InvalidProof { detail: "missing lowered term cache" }
+    }
+    ts[term_idx.to_u64()].clone()
+}
+
+/// Deterministically lower a sequent `(hyps |- target)` into `Z[x]` `Fact`s.
+/// Shared by `check_law` and untrusted proof-producing solvers.
+pub fn lower_arith_sequent(
+    env: SpecEnv,
+    num_vars: u32,
+    pool: [Formula],
+    hyps: [PropRef],
+    target: PropRef,
+    unfolds: [u32],
+    mut budget: Budget,
+) -> LoweredArith fails { KernelErr } {
+    let defs = env.defs_view()
+    for uid in unfolds {
+        let ui = uid.to_u64()
+        if ui >= defs.len() { fail KernelErr.UnknownDef { kind: "def", id: uid } }
+        if defs[ui].sealed { fail KernelErr.OpaqueUnfold { name: defs[ui].name.clone() } }
+    }
+    let base_vars: Vec<Poly> = Vec.with_capacity(num_vars.to_u64())
+    for i in 0..num_vars {
+        base_vars.push(Poly.var(i))
+    }
+    let ctx = LowerCtx {
+        unfolds: [u for u in unfolds],
+        next_var: num_vars,
+        opaque_calls: [],
+        unfolded: [],
+    }
+    let cache: Vec<Option<Vec<Poly>>> = Vec.with_capacity(pool.len())
+    for _ in 0..pool.len() { cache.push(.None) }
+    let one = Poly.one()
+    let out_hyps: Vec<Fact> = []
+    for hr in hyps {
+        let pn = pool[hr.form.to_u64()].props[hr.node.to_u64()]
+        match pn {
+            .False => out_hyps.push(Fact.False)
+            .Eq { a, b } => {
+                ensure_form_terms(defs, pool, hr.form, base_vars.view_of(), mut cache, mut ctx, mut budget)?
+                let pa = cached_term(cache.view_of(), hr.form, a)?
+                let pb = cached_term(cache.view_of(), hr.form, b)?
+                out_hyps.push(Fact.EqZero { p: pa.sub(pb, mut budget)? })
+            }
+            .Le { a, b } => {
+                ensure_form_terms(defs, pool, hr.form, base_vars.view_of(), mut cache, mut ctx, mut budget)?
+                let pa = cached_term(cache.view_of(), hr.form, a)?
+                let pb = cached_term(cache.view_of(), hr.form, b)?
+                out_hyps.push(Fact.GeZero { p: pb.sub(pa, mut budget)? })
+            }
+            .Lt { a, b } => {
+                ensure_form_terms(defs, pool, hr.form, base_vars.view_of(), mut cache, mut ctx, mut budget)?
+                let pa = cached_term(cache.view_of(), hr.form, a)?
+                let pb = cached_term(cache.view_of(), hr.form, b)?
+                let d = pb.sub(pa, mut budget)?
+                out_hyps.push(Fact.GeZero { p: d.sub(one, mut budget)? })
+            }
+            .ModEq { a, b, modulus } => {
+                ensure_form_terms(defs, pool, hr.form, base_vars.view_of(), mut cache, mut ctx, mut budget)?
+                let pa = cached_term(cache.view_of(), hr.form, a)?
+                let pb = cached_term(cache.view_of(), hr.form, b)?
+                if ctx.next_var == std.u32.MAX { fail KernelErr.BudgetExceeded { what: "vars" } }
+                let kv = Poly.var(ctx.next_var)
+                ctx.next_var += 1
+                let mk = kv.scale(modulus, mut budget)?
+                let d = pa.sub(pb, mut budget)?
+                out_hyps.push(Fact.EqZero { p: d.sub(mk, mut budget)? })
+            }
+            .Not { p: inner } => {
+                match pool[hr.form.to_u64()].props[inner.to_u64()] {
+                    .Le { a, b } => {
+                        ensure_form_terms(defs, pool, hr.form, base_vars.view_of(), mut cache, mut ctx, mut budget)?
+                        let pa = cached_term(cache.view_of(), hr.form, a)?
+                        let pb = cached_term(cache.view_of(), hr.form, b)?
+                        let d = pa.sub(pb, mut budget)?
+                        out_hyps.push(Fact.GeZero { p: d.sub(one, mut budget)? })
+                    }
+                    .Lt { a, b } => {
+                        ensure_form_terms(defs, pool, hr.form, base_vars.view_of(), mut cache, mut ctx, mut budget)?
+                        let pa = cached_term(cache.view_of(), hr.form, a)?
+                        let pb = cached_term(cache.view_of(), hr.form, b)?
+                        out_hyps.push(Fact.GeZero { p: pa.sub(pb, mut budget)? })
+                    }
+                    _ => () // Sound weakening of non-atomic negated hypotheses.
+                }
+            }
+            _ => () // Sound weakening of non-arithmetic hypotheses.
+        }
+    }
+    let goal_fact: Fact = match pool[target.form.to_u64()].props[target.node.to_u64()] {
+        .False => Fact.False
+        .Eq { a, b } => {
+            ensure_form_terms(defs, pool, target.form, base_vars.view_of(), mut cache, mut ctx, mut budget)?
+            let pa = cached_term(cache.view_of(), target.form, a)?
+            let pb = cached_term(cache.view_of(), target.form, b)?
+            Fact.EqZero { p: pa.sub(pb, mut budget)? }
+        }
+        .Le { a, b } => {
+            ensure_form_terms(defs, pool, target.form, base_vars.view_of(), mut cache, mut ctx, mut budget)?
+            let pa = cached_term(cache.view_of(), target.form, a)?
+            let pb = cached_term(cache.view_of(), target.form, b)?
+            Fact.GeZero { p: pb.sub(pa, mut budget)? }
+        }
+        .Lt { a, b } => {
+            ensure_form_terms(defs, pool, target.form, base_vars.view_of(), mut cache, mut ctx, mut budget)?
+            let pa = cached_term(cache.view_of(), target.form, a)?
+            let pb = cached_term(cache.view_of(), target.form, b)?
+            let d = pb.sub(pa, mut budget)?
+            Fact.GeZero { p: d.sub(one, mut budget)? }
+        }
+        .ModEq { a, b, modulus } => {
+            ensure_form_terms(defs, pool, target.form, base_vars.view_of(), mut cache, mut ctx, mut budget)?
+            let pa = cached_term(cache.view_of(), target.form, a)?
+            let pb = cached_term(cache.view_of(), target.form, b)?
+            Fact.ModZero { p: pa.sub(pb, mut budget)?, m: modulus.clone() }
+        }
+        _ => fail KernelErr.InvalidProof { detail: "Arith cannot close non-arithmetic goal" }
+    }
+    LoweredArith {
+        hyps: move out_hyps,
+        goal: move goal_fact,
+        next_var: ctx.next_var,
+        unfolded: move ctx.unfolded,
+    }
+}
+
+/// Flatten top-level conjunctions of `r` in left-to-right order onto `hyps`.
+pub fn push_flat_hyp(pool: [Formula], mut hyps: Vec<PropRef>, r: PropRef, mut budget: Budget) fails { KernelErr } {
+    let stack: Vec<PropRef> = [r]
+    while stack.len() > 0 {
+        budget.tick(1)?
+        let cur = stack.pop() catch { std.NotFound => break }
+        match pool[cur.form.to_u64()].props[cur.node.to_u64()] {
+            .And { p, q } => {
+                stack.push(PropRef { form: cur.form, node: q })
+                stack.push(PropRef { form: cur.form, node: p })
+            }
+            .True => ()
+            _ => hyps.push(cur)
+        }
+    }
+}
+
+priv fn embed_term_dag(mut f: Formula, d: TermDag) -> u32 {
+    let off = f.terms.len().to_u32()
+    for n in d.nodes {
+        let m: TermNode = match n {
+            .Var { idx } => .Var { idx }
+            .Const { val } => .Const { val: val.clone() }
+            .Neg { a } => .Neg { a: a + off }
+            .Add { a, b } => .Add { a: a + off, b: b + off }
+            .Sub { a, b } => .Sub { a: a + off, b: b + off }
+            .Mul { a, b } => .Mul { a: a + off, b: b + off }
+            .Call { def, args } => .Call { def, args: [x + off for x in args] }
+        }
+        f.terms.push(move m)
+    }
+    d.root + off
+}
+
+priv fn instantiate_axiom(defs: [SpecDef], ax: AxiomDef, args: [TermDag], num_vars: u32) -> Formula fails { KernelErr } {
+    if args.len() != ax.num_vars.to_u64() {
+        fail KernelErr.ArityMismatch { name: ax.name.clone(), expected: ax.num_vars, got: args.len() }
+    }
+    let out = Formula.new()
+    let arg_roots: Vec<u32> = Vec.with_capacity(args.len())
+    for a in args {
+        if a.nodes.len() == 0 || a.root.to_u64() >= a.nodes.len() {
+            fail KernelErr.InvalidProof { detail: "empty axiom arg" }
+        }
+        validate_terms(defs, a.nodes.view_of(), num_vars, false)?
+        arg_roots.push(embed_term_dag(mut out, a))
+    }
+    let term_map: Vec<u32> = Vec.with_capacity(ax.stmt.terms.len())
+    for n in ax.stmt.terms {
+        let id: u32 = match n {
+            .Var { idx } => arg_roots[idx.to_u64()]
+            .Const { val } => out.term(.Const { val: val.clone() })
+            .Neg { a } => out.term(.Neg { a: term_map[a.to_u64()] })
+            .Add { a, b } => out.term(.Add { a: term_map[a.to_u64()], b: term_map[b.to_u64()] })
+            .Sub { a, b } => out.term(.Sub { a: term_map[a.to_u64()], b: term_map[b.to_u64()] })
+            .Mul { a, b } => out.term(.Mul { a: term_map[a.to_u64()], b: term_map[b.to_u64()] })
+            .Call { def, args: ca } => out.term(.Call { def, args: [term_map[x.to_u64()] for x in ca] })
+        }
+        term_map.push(id)
+    }
+    for p in ax.stmt.props {
+        let mp: PropNode = match p {
+            .True => .True
+            .False => .False
+            .Eq { a, b } => .Eq { a: term_map[a.to_u64()], b: term_map[b.to_u64()] }
+            .Le { a, b } => .Le { a: term_map[a.to_u64()], b: term_map[b.to_u64()] }
+            .Lt { a, b } => .Lt { a: term_map[a.to_u64()], b: term_map[b.to_u64()] }
+            .ModEq { a, b, modulus } => .ModEq { a: term_map[a.to_u64()], b: term_map[b.to_u64()], modulus: modulus.clone() }
+            .Bv { .. } => fail KernelErr.InvalidProof { detail: "axiom instantiation does not support Bv terms" }
+            .Not { p: x } => .Not { p: x }
+            .And { p: x, q: y } => .And { p: x, q: y }
+            .Or { p: x, q: y } => .Or { p: x, q: y }
+            .Implies { p: x, q: y } => .Implies { p: x, q: y }
+            .Iff { p: x, q: y } => .Iff { p: x, q: y }
+        }
+        out.props.push(move mp)
+    }
+    out.root = ax.stmt.root
+    out
+}
+
+priv struct WorkGoal {
+    pub hyps: Vec<PropRef>,
+    pub target: PropRef,
+    pub proof_idx: u32,
+}
+
+priv fn append_prop(mut pool: Vec<Formula>, form: u32, move p: PropNode) -> PropRef {
+    let fi = form.to_u64()
+    let id = pool[fi].props.len().to_u32()
+    pool[fi].props.push(move p)
+    PropRef { form, node: id }
+}
+
+/// Check `proof` against `env.laws[law_id]` (verifying `expected_digest` first)
+/// and mint an unforgeable `ProofReceipt`.
+pub fn check_law(
+    env: SpecEnv,
+    law_id: u32,
+    expected_digest: [u8; 32],
+    proof: ProofDag,
+    mut budget: Budget,
+) -> ProofReceipt fails { KernelErr } {
+    let laws = env.laws_view()
+    if law_id.to_u64() >= laws.len() {
+        fail KernelErr.UnknownDef { kind: "law", id: law_id }
+    }
+    let law = laws[law_id.to_u64()]
+    if law.digest != expected_digest {
+        fail KernelErr.DigestMismatch { kind: "law", name: law.name.clone() }
+    }
+    if proof.nodes.len() == 0 || proof.root.to_u64() >= proof.nodes.len() {
+        fail KernelErr.EmptyCertificate
+    }
+    let defs = env.defs_view()
+    let axioms = env.axioms_view()
+    let pool: Vec<Formula> = [law.stmt.clone()]
+    let false_ref = append_prop(mut pool, 0, .False)
+    let work: Vec<WorkGoal> = [WorkGoal {
+        hyps: [],
+        target: PropRef { form: 0, node: law.stmt.root },
+        proof_idx: proof.root,
+    }]
+    let axioms_used: Vec<DigestRef> = []
+    let unfolded: Vec<DigestRef> = []
+    let rules_used: Vec<RuleTag> = []
+
+    while work.len() > 0 {
+        budget.tick(1)?
+        let g = work.pop() catch { std.NotFound => break }
+        let pi = g.proof_idx.to_u64()
+        if pi >= proof.nodes.len() {
+            fail KernelErr.InvalidProof { detail: "proof node ${g.proof_idx} out of range" }
+        }
+        let target_node = pool[g.target.form.to_u64()].props[g.target.node.to_u64()].clone()
+        match proof.nodes[pi] {
+            .Trivial => {
+                push_unique_rule(mut rules_used, .Prop)
+                let ok = target_node is .True
+                if !ok {
+                    for hr in g.hyps {
+                        if hr == g.target { ok = true; break }
+                        if pool[hr.form.to_u64()].props[hr.node.to_u64()] is .False { ok = true; break }
+                    }
+                }
+                if !ok { fail KernelErr.InvalidProof { detail: "Trivial does not close goal" } }
+            }
+            .Intro { body } => {
+                push_unique_rule(mut rules_used, .Prop)
+                let nh = g.hyps.clone()
+                match target_node {
+                    .Implies { p, q } => {
+                        push_flat_hyp(pool.view_of(), mut nh, PropRef { form: g.target.form, node: p }, mut budget)?
+                        work.push(WorkGoal { hyps: move nh, target: PropRef { form: g.target.form, node: q }, proof_idx: body })
+                    }
+                    .Not { p } => {
+                        push_flat_hyp(pool.view_of(), mut nh, PropRef { form: g.target.form, node: p }, mut budget)?
+                        work.push(WorkGoal { hyps: move nh, target: false_ref, proof_idx: body })
+                    }
+                    _ => fail KernelErr.InvalidProof { detail: "Intro expects Implies or Not" }
+                }
+            }
+            .Split { left, right } => {
+                push_unique_rule(mut rules_used, .Prop)
+                match target_node {
+                    .And { p, q } => {
+                        work.push(WorkGoal { hyps: g.hyps.clone(), target: PropRef { form: g.target.form, node: q }, proof_idx: right })
+                        work.push(WorkGoal { hyps: g.hyps.clone(), target: PropRef { form: g.target.form, node: p }, proof_idx: left })
+                    }
+                    .Iff { p, q } => {
+                        let hl = g.hyps.clone()
+                        let hr = g.hyps.clone()
+                        push_flat_hyp(pool.view_of(), mut hl, PropRef { form: g.target.form, node: p }, mut budget)?
+                        push_flat_hyp(pool.view_of(), mut hr, PropRef { form: g.target.form, node: q }, mut budget)?
+                        work.push(WorkGoal { hyps: move hr, target: PropRef { form: g.target.form, node: p }, proof_idx: right })
+                        work.push(WorkGoal { hyps: move hl, target: PropRef { form: g.target.form, node: q }, proof_idx: left })
+                    }
+                    _ => fail KernelErr.InvalidProof { detail: "Split expects And or Iff" }
+                }
+            }
+            .Left { body } => {
+                push_unique_rule(mut rules_used, .Prop)
+                let .Or { p, .. } = target_node else {
+                    fail KernelErr.InvalidProof { detail: "Left expects Or" }
+                }
+                work.push(WorkGoal { hyps: g.hyps.clone(), target: PropRef { form: g.target.form, node: p }, proof_idx: body })
+            }
+            .Right { body } => {
+                push_unique_rule(mut rules_used, .Prop)
+                let .Or { q, .. } = target_node else {
+                    fail KernelErr.InvalidProof { detail: "Right expects Or" }
+                }
+                work.push(WorkGoal { hyps: g.hyps.clone(), target: PropRef { form: g.target.form, node: q }, proof_idx: body })
+            }
+            .Cases { hyp, left, right } => {
+                push_unique_rule(mut rules_used, .Prop)
+                if hyp.to_u64() >= g.hyps.len() {
+                    fail KernelErr.BadHypIndex { idx: hyp, len: g.hyps.len() }
+                }
+                let hr = g.hyps[hyp.to_u64()]
+                let .Or { p, q } = pool[hr.form.to_u64()].props[hr.node.to_u64()] else {
+                    fail KernelErr.InvalidProof { detail: "Cases expects Or hypothesis" }
+                }
+                let hl = g.hyps.clone()
+                let hri = g.hyps.clone()
+                push_flat_hyp(pool.view_of(), mut hl, PropRef { form: hr.form, node: p }, mut budget)?
+                push_flat_hyp(pool.view_of(), mut hri, PropRef { form: hr.form, node: q }, mut budget)?
+                work.push(WorkGoal { hyps: move hri, target: g.target, proof_idx: right })
+                work.push(WorkGoal { hyps: move hl, target: g.target, proof_idx: left })
+            }
+            .CaseNe { hyp, lt, gt } => {
+                push_unique_rule(mut rules_used, .Prop)
+                if hyp.to_u64() >= g.hyps.len() {
+                    fail KernelErr.BadHypIndex { idx: hyp, len: g.hyps.len() }
+                }
+                let hr = g.hyps[hyp.to_u64()]
+                let .Not { p: inner } = pool[hr.form.to_u64()].props[hr.node.to_u64()] else {
+                    fail KernelErr.InvalidProof { detail: "CaseNe expects Not(Eq) hypothesis" }
+                }
+                let .Eq { a, b } = pool[hr.form.to_u64()].props[inner.to_u64()] else {
+                    fail KernelErr.InvalidProof { detail: "CaseNe expects Not(Eq) hypothesis" }
+                }
+                let r_lt = append_prop(mut pool, hr.form, .Lt { a, b })
+                let r_gt = append_prop(mut pool, hr.form, .Lt { a: b, b: a })
+                let hl = g.hyps.clone()
+                let hg = g.hyps.clone()
+                hl.push(r_lt)
+                hg.push(r_gt)
+                work.push(WorkGoal { hyps: move hg, target: g.target, proof_idx: gt })
+                work.push(WorkGoal { hyps: move hl, target: g.target, proof_idx: lt })
+            }
+            .CaseLe { a, b, le_branch, gt_branch } => {
+                push_unique_rule(mut rules_used, .Prop)
+                if a.nodes.len() == 0 || a.root.to_u64() >= a.nodes.len() || b.nodes.len() == 0 || b.root.to_u64() >= b.nodes.len() {
+                    fail KernelErr.InvalidProof { detail: "empty CaseLe term" }
+                }
+                validate_terms(defs, a.nodes.view_of(), law.num_vars, false)?
+                validate_terms(defs, b.nodes.view_of(), law.num_vars, false)?
+                let cf = Formula.new()
+                let ta = embed_term_dag(mut cf, a)
+                let tb = embed_term_dag(mut cf, b)
+                let ple = cf.le(ta, tb)
+                let pgt = cf.lt(tb, ta)
+                let fi = pool.len().to_u32()
+                pool.push(move cf)
+                let hl = g.hyps.clone()
+                let hg = g.hyps.clone()
+                hl.push(PropRef { form: fi, node: ple })
+                hg.push(PropRef { form: fi, node: pgt })
+                work.push(WorkGoal { hyps: move hg, target: g.target, proof_idx: gt_branch })
+                work.push(WorkGoal { hyps: move hl, target: g.target, proof_idx: le_branch })
+            }
+            .UseAxiom { id, expected_digest: ax_dig, args, body } => {
+                if id.to_u64() >= axioms.len() {
+                    fail KernelErr.UnknownDef { kind: "axiom", id }
+                }
+                let ax = axioms[id.to_u64()]
+                if ax.digest != ax_dig {
+                    fail KernelErr.DigestMismatch { kind: "axiom", name: ax.name.clone() }
+                }
+                push_unique_ref(mut axioms_used, ax.name, ax.digest)
+                let inst = instantiate_axiom(defs, ax, args.view_of(), law.num_vars)?
+                let root = inst.root
+                let fi = pool.len().to_u32()
+                pool.push(move inst)
+                let nh = g.hyps.clone()
+                push_flat_hyp(pool.view_of(), mut nh, PropRef { form: fi, node: root }, mut budget)?
+                work.push(WorkGoal { hyps: move nh, target: g.target, proof_idx: body })
+            }
+            .Arith { unfolds, steps } => {
+                push_unique_rule(mut rules_used, .Arith)
+                let low = lower_arith_sequent(
+                    env, law.num_vars, pool.view_of(), g.hyps.view_of(),
+                    g.target, unfolds.view_of(), mut budget,
+                )?
+                for uid in low.unfolded {
+                    let d = defs[uid.to_u64()]
+                    push_unique_ref(mut unfolded, d.name, d.digest)
+                }
+                check_arith(low.hyps.view_of(), steps.view_of(), low.goal, mut budget)?
+            }
+            .BvLrat { steps } => {
+                push_unique_rule(mut rules_used, .BvLrat)
+                let bv_hyps: Vec<(BvArena, BvId)> = []
+                for hr in g.hyps {
+                    match pool[hr.form.to_u64()].props[hr.node.to_u64()] {
+                        .Bv { arena, root } => bv_hyps.push((arena.clone(), root))
+                        .Not { p: inner } => {
+                            if pool[hr.form.to_u64()].props[inner.to_u64()] is .Bv { arena, root } {
+                                let na = arena.clone()
+                                let nr = na.push(.Not { a: root })?
+                                bv_hyps.push((move na, nr))
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+                match target_node {
+                    .Bv { arena, root } => {
+                        check_bv_lrat(bv_hyps.view_of(), arena, root, steps.view_of(), mut budget)?
+                    }
+                    .False => {
+                        let fa = BvArena.new()
+                        let fr = fa.push(.Const { val: 0, width: 1 })?
+                        check_bv_lrat(bv_hyps.view_of(), fa, fr, steps.view_of(), mut budget)?
+                    }
+                    _ => fail KernelErr.InvalidProof { detail: "BvLrat expects Bv or False goal" }
+                }
+            }
+        }
+    }
+
+    axioms_used.sort_by(|a, b| std.Ord.cmp(a.name, b.name))
+    unfolded.sort_by(|a, b| std.Ord.cmp(a.name, b.name))
+    rules_used.sort()
+    let h = std.hash.Blake3.derive_key(DOMAIN_RECEIPT)
+    h.update(law.digest)
+    hash_u64(mut h, unfolded.len())
+    for u in unfolded { hash_str(mut h, u.name); h.update(u.digest) }
+    hash_u64(mut h, axioms_used.len())
+    for a in axioms_used { hash_str(mut h, a.name); h.update(a.digest) }
+    hash_u64(mut h, rules_used.len())
+    for r in rules_used {
+        hash_u8(mut h, match r { .Prop => 1u8, .Arith => 2u8, .BvLrat => 3u8 })
+    }
+    let cache_key = h.finish()
+    ProofReceipt {
+        law_name: law.name.clone(),
+        law_digest: law.digest,
+        axioms_used: move axioms_used,
+        unfolded: move unfolded,
+        rules_used: move rules_used,
+        steps_used: budget.used(),
+        cache_key,
+    }
+}

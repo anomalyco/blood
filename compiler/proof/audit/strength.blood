@@ -1,0 +1,1226 @@
+/// Spec-strength and anti-weak-spec audit suite (Track B).
+///
+/// Defends against weak, incomplete, vacuous, tautological, and under-constrained
+/// specifications by combining:
+/// 1. Precondition vacuity audit (witness search + kernel-checked `pre => False`).
+/// 2. Sub-clause polarity flip (non-tautology + independence) and `Implies` antecedent coverage.
+/// 3. Input and output sensitivity (catches ignored inputs and unconstrained outputs).
+/// 4. Two-output uniqueness / categoricity (`pre(x) /\ post(x, y1) /\ post(x, y2) => y1 = y2`),
+///    either kernel-proved (`ProofReceipt`) or refuted by an `eval_formula`-verified ambiguity witness.
+/// 5. Degenerate-implementation and mutant gate reusing `verify.breaks` (`pkg/verify/break_gate.blood`).
+/// 6. Executable-spec oracle vector checking.
+namespace blood.proof.audit
+
+/// Sampling domain for a contract variable (used by witness/ambiguity search, not trusted in proofs).
+@derive(Eq, Show)
+pub enum VarDomain {
+    Bool,
+    U64,
+    OddU64,
+    Range { lo: std.bigint.BigInt, hi: std.bigint.BigInt },
+}
+
+@derive(Eq, Show)
+pub struct NamedVar {
+    pub name: str,
+    pub idx: u32,
+    pub domain: VarDomain,
+}
+
+@derive(Eq, Show)
+pub struct NamedClause {
+    pub name: str,
+    pub formula: blood.proof.kernel.Formula,
+}
+
+pub const DOMAIN_CONTRACT: str = "blood.proof.v1.contract"
+
+/// Which kernel theory extracts and checks this contract against BIR.
+@derive(Copy, Eq, Show)
+pub enum ContractMode {
+    Arith,
+    Bv { width: u8 },
+    /// Variable-length slice/loop contract verified via `loop_vc.blood` + `cutpoint.blood`
+    /// (inductive loop invariants, termination variants, modular callee summaries, `powB`/`limbs`).
+    Loop,
+    /// Multi-width / enum / `fails` / `mut`-struct / byte-slice protocol & parser contract
+    /// verified via generalized `bir_vc.blood` (and `tls_verify.blood`).
+    Proto,
+}
+
+/// Whether a contract represents a total or fallible (`Ok`/`Err`, `Some`/`None`) operation.
+/// Fallible contracts are audited for BOTH accept (`ok == 1`) and reject (`ok == 0`)
+/// completeness and tested against `always_err` and `always_ok` degenerate mutants.
+@derive(Copy, Eq, Show)
+pub enum Fallibility {
+    Total,
+    Fallible { ok_var: u32 },
+}
+
+/// Optional injectivity (canonicity / no-collision) claim — the dual of output uniqueness:
+/// `pre(x1) /\ pre(x2) /\ fixed(x1)=fixed(x2) /\ post(x1,y1) /\ post(x2,y2) /\
+///  [ok1=1 /\ ok2=1] /\ match_out(y1)=match_out(y2) => key_in(x1)=key_in(x2)`.
+/// Hashed into `Contract.digest` so removing an injectivity claim breaks `SpecLock`.
+@derive(Eq, Show)
+pub struct InjectivitySpec {
+    pub key_inputs: Vec<u32>,
+    pub fixed_inputs: Vec<u32>,
+    pub match_outputs: Vec<u32>,
+    pub when_ok: Option<u32> = .None,
+}
+
+@derive(Eq, Show)
+pub enum InjectivityVerdict {
+    Injective { receipts: Vec<blood.proof.kernel.ProofReceipt> },
+    Collision { key_var: u32, row1: Vec<std.bigint.BigInt>, row2: Vec<std.bigint.BigInt> },
+    Inconclusive { unproved_keys: Vec<u32> },
+}
+
+/// Whether a contract must uniquely determine every output (`y1 = y2`), or is an
+/// explicitly relaxed internal contract (e.g. unreduced `mont_mul_raw` `< 2n`).
+/// Hashed into `Contract.digest` so downgrading `Unique -> Relaxed` breaks `SpecLock`.
+@derive(Eq, Show)
+pub enum Categoricity {
+    Unique,
+    Relaxed { reason: str },
+}
+
+/// Locked BIR-level secret-taint expectation for one function parameter.
+@derive(Copy, Eq, Show)
+pub enum TaintSpec {
+    Public,
+    Secret,
+    Slice { len_secret: bool, elem_secret: bool },
+}
+
+/// Generic, hash-locked binding from a `Contract` input variable to a BIR parameter or slice read.
+@derive(Eq, Show)
+pub enum InputBind {
+    Unbound,
+    ParamU64 { pos: u32, param: str },
+    ParamBool { pos: u32, param: str },
+    SliceRead { pos: u32, param: str, base_param: u32, offset: u64 },
+    SliceFrameIn { pos: u32, param: str },
+}
+
+/// Generic, hash-locked binding from a `Contract` output variable to a BIR return or slice write.
+@derive(Eq, Show)
+pub enum OutputBind {
+    Unbound,
+    RetU64,
+    /// Requires the returned struct's authenticated nominal key (`"<pkg>:<full_name>"`)
+    /// to equal `layout` and reads `field` by name.
+    RetFieldU64 { layout: str, field: str },
+    RetTupleU64 { idx: u32 },
+    SliceWrite { pos: u32, param: str, base_param: u32, offset: u64 },
+    /// Every write to slice `pos` must be proved distinct from any `k` outside `[base, base + count)`.
+    SliceFrameOut { pos: u32, param: str, base_param: u32, count: u64 },
+    /// Final value of a `mut` `u64` (`Inout`) parameter at `pos` (e.g. `rec_fold_mask`).
+    InoutParamU64 { pos: u32, param: str },
+}
+
+/// Exact-`Z` call-site index/length precondition over BIR parameter positions
+/// (hashed into `Contract.digest`, kept separate from value-sensitivity inputs).
+@derive(Copy, Eq, Show)
+pub enum CallGuard {
+    ParamLe { lhs: u32, rhs: u32 },
+    ParamAddLeLen { param: u32, add: u64, slice_param: u32 },
+    ParamGeConst { param: u32, min: u64 },
+    ParamLeConst { param: u32, max: u64 },
+}
+
+/// Relational specification `pre(x) => /\ clauses(x, y)` over variables `0..num_vars`,
+/// together with its locked BIR binding, taint policy, and categoricity claim.
+@derive(Eq, Show)
+pub struct Contract {
+    pub name: str,
+    pub symbol: str = "",
+    pub mode: ContractMode = .Arith,
+    pub categoricity: Categoricity = .Unique,
+    pub fallibility: Fallibility = .Total,
+    pub injectivity: Option<InjectivitySpec> = .None,
+    pub num_vars: u32,
+    pub inputs: Vec<NamedVar>,
+    pub outputs: Vec<NamedVar>,
+    pub in_binds: Vec<InputBind> = [],
+    pub out_binds: Vec<OutputBind> = [],
+    pub call_guards: Vec<CallGuard> = [],
+    pub taint: Vec<TaintSpec> = [],
+    pub unfolds: Vec<u32> = [],
+    pub pre: blood.proof.kernel.Formula,
+    pub clauses: Vec<NamedClause>,
+    pub layouts: Vec<u32>,
+}
+
+priv fn ch_u8(mut h: std.hash.Blake3, v: u8) {
+    let b: [u8; 1] = [v]
+    h.update(b)
+}
+
+priv fn ch_u32(mut h: std.hash.Blake3, v: u32) {
+    let b: [u8; 4] = [
+        (v & 0xff).to_u8(), ((v >> 8) & 0xff).to_u8(),
+        ((v >> 16) & 0xff).to_u8(), ((v >> 24) & 0xff).to_u8(),
+    ]
+    h.update(b)
+}
+
+priv fn ch_u64(mut h: std.hash.Blake3, v: u64) {
+    let b: [u8; 8] = [
+        (v & 0xff).to_u8(), ((v >> 8) & 0xff).to_u8(), ((v >> 16) & 0xff).to_u8(), ((v >> 24) & 0xff).to_u8(),
+        ((v >> 32) & 0xff).to_u8(), ((v >> 40) & 0xff).to_u8(), ((v >> 48) & 0xff).to_u8(), ((v >> 56) & 0xff).to_u8(),
+    ]
+    h.update(b)
+}
+
+priv fn ch_str(mut h: std.hash.Blake3, s: str) {
+    ch_u64(mut h, s.len())
+    h.update(s)
+}
+
+priv fn ch_domain(mut h: std.hash.Blake3, d: VarDomain) {
+    match d {
+        .Bool => ch_u8(mut h, 1)
+        .U64 => ch_u8(mut h, 2)
+        .OddU64 => ch_u8(mut h, 3)
+        .Range { lo, hi } => { ch_u8(mut h, 4); ch_str(mut h, lo.to_str()); ch_str(mut h, hi.to_str()) }
+    }
+}
+
+/// Compute the implementation-independent, transitive-closure BLAKE3 digest of `c`.
+/// Rejects any `Origin.Impl` helper call inside `pre` or `clauses`, and commits to
+/// bindings, call guards, taint policy, categoricity, layouts, and unfolded helpers.
+pub fn Contract.digest(c: Contract, env: blood.proof.kernel.SpecEnv) -> [u8; 32] fails { blood.proof.kernel.KernelErr } {
+    let pre_d = blood.proof.kernel.formula_digest(env, c.pre, c.num_vars)?
+    let defs = env.defs_view()
+    let layouts = env.layouts_view()
+    let h = std.hash.Blake3.derive_key(DOMAIN_CONTRACT)
+    ch_str(mut h, c.name)
+    ch_str(mut h, c.symbol)
+    match c.mode {
+        .Arith => ch_u8(mut h, 1)
+        .Bv { width } => { ch_u8(mut h, 2); ch_u8(mut h, width) }
+        .Loop => ch_u8(mut h, 3)
+        .Proto => ch_u8(mut h, 4)
+    }
+    match c.categoricity {
+        .Unique => ch_u8(mut h, 1)
+        .Relaxed { reason } => { ch_u8(mut h, 2); ch_str(mut h, reason) }
+    }
+    match c.fallibility {
+        .Total => ch_u8(mut h, 0)
+        .Fallible { ok_var } => { ch_u8(mut h, 1); ch_u32(mut h, ok_var) }
+    }
+    match c.injectivity {
+        .None => ch_u8(mut h, 0)
+        .Some(inj) => {
+            ch_u8(mut h, 1)
+            ch_u64(mut h, inj.key_inputs.len()); for v in inj.key_inputs { ch_u32(mut h, v) }
+            ch_u64(mut h, inj.fixed_inputs.len()); for v in inj.fixed_inputs { ch_u32(mut h, v) }
+            ch_u64(mut h, inj.match_outputs.len()); for v in inj.match_outputs { ch_u32(mut h, v) }
+            match inj.when_ok { .None => ch_u8(mut h, 0), .Some(okv) => { ch_u8(mut h, 1); ch_u32(mut h, okv) } }
+        }
+    }
+    ch_u32(mut h, c.num_vars)
+    ch_u64(mut h, c.inputs.len())
+    for iv in c.inputs { ch_str(mut h, iv.name); ch_u32(mut h, iv.idx); ch_domain(mut h, iv.domain) }
+    ch_u64(mut h, c.outputs.len())
+    for ov in c.outputs { ch_str(mut h, ov.name); ch_u32(mut h, ov.idx); ch_domain(mut h, ov.domain) }
+    ch_u64(mut h, c.in_binds.len())
+    for ib in c.in_binds {
+        match ib {
+            .Unbound => ch_u8(mut h, 0)
+            .ParamU64 { pos, param } => { ch_u8(mut h, 1); ch_u32(mut h, pos); ch_str(mut h, param) }
+            .ParamBool { pos, param } => { ch_u8(mut h, 2); ch_u32(mut h, pos); ch_str(mut h, param) }
+            .SliceRead { pos, param, base_param, offset } => {
+                ch_u8(mut h, 3); ch_u32(mut h, pos); ch_str(mut h, param); ch_u32(mut h, base_param); ch_u64(mut h, offset)
+            }
+            .SliceFrameIn { pos, param } => { ch_u8(mut h, 4); ch_u32(mut h, pos); ch_str(mut h, param) }
+        }
+    }
+    ch_u64(mut h, c.out_binds.len())
+    for ob in c.out_binds {
+        match ob {
+            .Unbound => ch_u8(mut h, 0)
+            .RetU64 => ch_u8(mut h, 1)
+            .RetFieldU64 { layout, field } => { ch_u8(mut h, 2); ch_str(mut h, layout); ch_str(mut h, field) }
+            .RetTupleU64 { idx } => { ch_u8(mut h, 3); ch_u32(mut h, idx) }
+            .SliceWrite { pos, param, base_param, offset } => {
+                ch_u8(mut h, 4); ch_u32(mut h, pos); ch_str(mut h, param); ch_u32(mut h, base_param); ch_u64(mut h, offset)
+            }
+            .SliceFrameOut { pos, param, base_param, count } => {
+                ch_u8(mut h, 5); ch_u32(mut h, pos); ch_str(mut h, param); ch_u32(mut h, base_param); ch_u64(mut h, count)
+            }
+            .InoutParamU64 { pos, param } => { ch_u8(mut h, 6); ch_u32(mut h, pos); ch_str(mut h, param) }
+        }
+    }
+    ch_u64(mut h, c.call_guards.len())
+    for g in c.call_guards {
+        match g {
+            .ParamLe { lhs, rhs } => { ch_u8(mut h, 1); ch_u32(mut h, lhs); ch_u32(mut h, rhs) }
+            .ParamAddLeLen { param, add, slice_param } => { ch_u8(mut h, 2); ch_u32(mut h, param); ch_u64(mut h, add); ch_u32(mut h, slice_param) }
+            .ParamGeConst { param, min } => { ch_u8(mut h, 3); ch_u32(mut h, param); ch_u64(mut h, min) }
+            .ParamLeConst { param, max } => { ch_u8(mut h, 4); ch_u32(mut h, param); ch_u64(mut h, max) }
+        }
+    }
+    ch_u64(mut h, c.taint.len())
+    for ts in c.taint {
+        match ts {
+            .Public => ch_u8(mut h, 1)
+            .Secret => ch_u8(mut h, 2)
+            .Slice { len_secret, elem_secret } => {
+                ch_u8(mut h, 3)
+                ch_u8(mut h, if len_secret { 1u8 } else { 0u8 })
+                ch_u8(mut h, if elem_secret { 1u8 } else { 0u8 })
+            }
+        }
+    }
+    ch_u64(mut h, c.layouts.len())
+    for lid in c.layouts {
+        if lid.to_u64() >= layouts.len() { fail .UnknownDef { kind: "layout", id: lid } }
+        h.update(layouts[lid.to_u64()].digest)
+    }
+    ch_u64(mut h, c.unfolds.len())
+    for uid in c.unfolds {
+        if uid.to_u64() >= defs.len() { fail .UnknownDef { kind: "def", id: uid } }
+        if defs[uid.to_u64()].origin is .Impl { fail .ImplHelperInSpec { name: defs[uid.to_u64()].name.clone() } }
+        h.update(defs[uid.to_u64()].digest)
+    }
+    h.update(pre_d)
+    ch_u64(mut h, c.clauses.len())
+    for cl in c.clauses {
+        let cd = blood.proof.kernel.formula_digest(env, cl.formula, c.num_vars)?
+        ch_str(mut h, cl.name)
+        h.update(cd)
+    }
+    h.finish()
+}
+
+pub fn Contract.post_formula(c: Contract) -> blood.proof.kernel.Formula fails { blood.proof.kernel.KernelErr } {
+    let parts: Vec<blood.proof.kernel.Formula> = [cl.formula.clone() for cl in c.clauses]
+    blood.proof.kernel.Formula.all_of(parts.view_of())?
+}
+
+/// Build the variable-renaming map for the second output copy `y2` (every non-input
+/// variable gets a fresh index `>= c.num_vars`; inputs stay shared).
+priv fn second_copy_map(c: Contract) -> (u32, Vec<u32>) {
+    let map: Vec<u32> = Vec.with_capacity(c.num_vars.to_u64())
+    let next = c.num_vars
+    for v in 0..c.num_vars {
+        let is_in = false
+        for iv in c.inputs { if iv.idx == v { is_in = true; break } }
+        if is_in {
+            map.push(v)
+        } else {
+            map.push(next)
+            next += 1
+        }
+    }
+    (next, map)
+}
+
+/// Build `pre(x) /\ post(x, y1) /\ post(x, y2) => y1[out_pos] = y2[out_pos]`.
+pub fn Contract.uniqueness_formula(c: Contract, out_pos: u64) -> (u32, blood.proof.kernel.Formula) fails { blood.proof.kernel.KernelErr } {
+    let (total_vars, map) = second_copy_map(c)
+    let post = c.post_formula()?
+    let f = blood.proof.kernel.Formula.new()
+    let p_pre = f.embed(c.pre, [])?
+    let p_y1 = f.embed(post, [])?
+    let p_y2 = f.embed(post, map.view_of())?
+    let h1 = f.and(p_pre, p_y1)
+    let h = f.and(h1, p_y2)
+    let ov = c.outputs[out_pos].idx
+    let t1 = f.v(ov)
+    let t2 = f.v(map[ov.to_u64()])
+    let eq = f.eq(t1, t2)
+    let _ = f.imp(h, eq)
+    (total_vars, f)
+}
+
+/// Build the bitvector form of two-output uniqueness (`y1[out_pos] == y2[out_pos]` at `width` bits).
+pub fn Contract.bv_uniqueness_formula(c: Contract, out_pos: u64, width: u8) -> (u32, blood.proof.kernel.Formula) fails { blood.proof.kernel.KernelErr } {
+    let (total_vars, map) = second_copy_map(c)
+    let post = c.post_formula()?
+    let f = blood.proof.kernel.Formula.new()
+    let p_pre = f.embed(c.pre, [])?
+    let p_y1 = f.embed(post, [])?
+    let p_y2 = f.embed(post, map.view_of())?
+    let h1 = f.and(p_pre, p_y1)
+    let h = f.and(h1, p_y2)
+    let ov = c.outputs[out_pos].idx
+    let ba = blood.proof.kernel.BvArena.new()
+    let v1 = ba.push(.Var { id: ov, width })?
+    let v2 = ba.push(.Var { id: map[ov.to_u64()], width })?
+    let eq = ba.push(.Eq { a: v1, b: v2 })?
+    let peq = f.prop(.Bv { arena: move ba, root: eq })
+    let _ = f.imp(h, peq)
+    (total_vars, f)
+}
+
+/// Build the injectivity formula for `key_var` in `inj` (arith or `Bv` at `bv_width`).
+pub fn Contract.injectivity_formula(
+    c: Contract,
+    inj: InjectivitySpec,
+    key_var: u32,
+    bv_width: Option<u8>,
+) -> (u32, blood.proof.kernel.Formula) fails { blood.proof.kernel.KernelErr } {
+    let map: Vec<u32> = Vec.with_capacity(c.num_vars.to_u64())
+    let next = c.num_vars
+    for v in 0..c.num_vars {
+        let is_fixed = for fv in inj.fixed_inputs { if fv == v { break true } } else { false }
+        if is_fixed { map.push(v) } else { map.push(next); next += 1 }
+    }
+    let post = c.post_formula()?
+    let f = blood.proof.kernel.Formula.new()
+    let p1 = f.embed(c.pre, [])?
+    let p2 = f.embed(c.pre, map.view_of())?
+    let q1 = f.embed(post, [])?
+    let q2 = f.embed(post, map.view_of())?
+    let h = f.and(f.and(p1, p2), f.and(q1, q2))
+    if inj.when_ok is .Some(okv) {
+        let ok2 = map[okv.to_u64()]
+        let e1 = f.eq(f.v(okv), f.c_u64(1))
+        let e2 = f.eq(f.v(ok2), f.c_u64(1))
+        h = f.and(h, f.and(e1, e2))
+    }
+    for mv in inj.match_outputs {
+        let mv2 = map[mv.to_u64()]
+        let eqp = match bv_width {
+            .Some(w) => {
+                let ba = blood.proof.kernel.BvArena.new()
+                let a = ba.push(.Var { id: mv, width: w })?
+                let b = ba.push(.Var { id: mv2, width: w })?
+                let e = ba.push(.Eq { a, b })?
+                f.prop(.Bv { arena: move ba, root: e })
+            }
+            .None => f.eq(f.v(mv), f.v(mv2))
+        }
+        h = f.and(h, eqp)
+    }
+    let kv2 = map[key_var.to_u64()]
+    let goal = match bv_width {
+        .Some(w) => {
+            let ba = blood.proof.kernel.BvArena.new()
+            let a = ba.push(.Var { id: key_var, width: w })?
+            let b = ba.push(.Var { id: kv2, width: w })?
+            let e = ba.push(.Eq { a, b })?
+            f.prop(.Bv { arena: move ba, root: e })
+        }
+        .None => f.eq(f.v(key_var), f.v(kv2))
+    }
+    let _ = f.imp(h, goal)
+    (next, f)
+}
+
+/// Check `c.injectivity`: tries kernel-checked `prove_law_auto` for every `key_inputs`
+/// variable, and on failure searches `witnesses` (+ single-key perturbations) for an
+/// `eval_formula`-verified collision `(row1, row2)`.
+pub fn check_injectivity_auto(
+    env: blood.proof.kernel.SpecEnv,
+    c: Contract,
+    inj: InjectivitySpec,
+    witnesses: [Vec<std.bigint.BigInt>],
+    budget: blood.proof.kernel.Budget,
+) -> InjectivityVerdict {
+    let bw: Option<u8> = match c.mode { .Bv { width } => .Some(width), _ => .None }
+    let receipts: Vec<blood.proof.kernel.ProofReceipt> = []
+    let unproved: Vec<u32> = []
+    for kv in inj.key_inputs {
+        let .Ok((nv, f)) = (try c.injectivity_formula(inj, kv, bw)) else {
+            unproved.push(kv); continue
+        }
+        match try_prove_formula(env, "${c.name}.inj.$kv", nv, f, c.unfolds.view_of(), budget) {
+            .Some(rec) => receipts.push(rec)
+            .None => unproved.push(kv)
+        }
+    }
+    if unproved.len() == 0 { return .Injective { receipts: move receipts } }
+    // Search valid witnesses and single-key perturbations for a concrete collision.
+    let one = std.bigint.BigInt.one()
+    let valid: Vec<Vec<std.bigint.BigInt>> = []
+    let rng: u64 = 0x9e37_79b9_1234_5678u64
+    for w in witnesses {
+        if w.len() != c.num_vars.to_u64() { continue }
+        if !eval_ok(env, c.pre, w.view_of(), budget) || !eval_all_clauses(env, c, w.view_of(), budget) { continue }
+        if inj.when_ok is .Some(okv) { if w[okv.to_u64()] != one { continue } }
+        valid.push(w.clone())
+        for kv in unproved {
+            let dom_opt: Option<VarDomain> = for iv in c.inputs { if iv.idx == kv { break .Some(iv.domain.clone()) } } else { .None }
+            let .Some(dom) = dom_opt else { continue }
+            for cv in domain_candidates(dom, w[kv.to_u64()], mut rng) {
+                if cv == w[kv.to_u64()] { continue }
+                let m = w.clone(); m[kv.to_u64()] = cv.clone()
+                if eval_ok(env, c.pre, m.view_of(), budget) && eval_all_clauses(env, c, m.view_of(), budget) {
+                    return .Collision { key_var: kv, row1: w.clone(), row2: move m }
+                }
+            }
+        }
+    }
+    for i in 0..valid.len() {
+        for j in (i + 1)..valid.len() {
+            let a = valid[i]; let b = valid[j]
+            let fix_eq = for fv in inj.fixed_inputs { if a[fv.to_u64()] != b[fv.to_u64()] { break false } } else { true }
+            let out_eq = for mv in inj.match_outputs { if a[mv.to_u64()] != b[mv.to_u64()] { break false } } else { true }
+            if fix_eq && out_eq {
+                for kv in unproved {
+                    if a[kv.to_u64()] != b[kv.to_u64()] {
+                        return .Collision { key_var: kv, row1: a.clone(), row2: b.clone() }
+                    }
+                }
+            }
+        }
+    }
+    .Inconclusive { unproved_keys: move unproved }
+}
+
+/// Deterministic SplitMix64 step for reproducible audit sampling.
+@overflow(wrap)
+priv fn splitmix64(mut state: u64) -> u64 {
+    state = state + 0x9e37_79b9_7f4a_7c15u64
+    let z = state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11ebu64
+    z ^ (z >> 31)
+}
+
+priv fn domain_candidates(d: VarDomain, cur: std.bigint.BigInt, mut rng: u64) -> Vec<std.bigint.BigInt> {
+    let out: Vec<std.bigint.BigInt> = []
+    let zero = std.bigint.BigInt.zero()
+    let one = std.bigint.BigInt.one()
+    let max64 = std.bigint.BigInt.from_u64(std.u64.MAX)
+    match d {
+        .Bool => {
+            out.push(zero)
+            out.push(one)
+        }
+        .U64 => {
+            let vals: [u64; 8] = [0, 1, 2, 3, (1u64 << 63) - 1, 1u64 << 63, std.u64.MAX - 1, std.u64.MAX]
+            for v in vals { out.push(std.bigint.BigInt.from_u64(v)) }
+            let cw = cur.to_u64_wrapping()
+            out.push(std.bigint.BigInt.from_u64(cw ^ 1u64))
+            out.push(std.bigint.BigInt.from_u64(cw.wrapping_add(1)))
+            out.push(std.bigint.BigInt.from_u64(cw.wrapping_sub(1)))
+            out.push(std.bigint.BigInt.from_u64(cw ^ (1u64 << 63)))
+            out.push(std.bigint.BigInt.from_u64(splitmix64(mut rng)))
+            out.push(std.bigint.BigInt.from_u64(splitmix64(mut rng)))
+        }
+        .OddU64 => {
+            let vals: [u64; 6] = [1, 3, 5, (1u64 << 63) - 1, (1u64 << 63) + 1, std.u64.MAX]
+            for v in vals { out.push(std.bigint.BigInt.from_u64(v)) }
+            let cw = cur.to_u64_wrapping() | 1u64
+            out.push(std.bigint.BigInt.from_u64(cw.wrapping_add(2)))
+            out.push(std.bigint.BigInt.from_u64(splitmix64(mut rng) | 1u64))
+        }
+        .Range { lo, hi } => {
+            out.push(lo.clone())
+            out.push(hi.clone())
+            let lp = lo.add(one)
+            if lp <= hi { out.push(lp) }
+            let hm = hi.sub(one)
+            if hm >= lo { out.push(hm) }
+            let cp = cur.add(one)
+            if cp >= lo && cp <= hi { out.push(cp) }
+            let cm = cur.sub(one)
+            if cm >= lo && cm <= hi { out.push(cm) }
+            if lo <= zero && zero <= hi { out.push(zero) }
+            if lo <= max64 && max64 <= hi { out.push(max64) }
+        }
+    }
+    out
+}
+
+priv fn sample_domain(d: VarDomain, trial: u64, mut rng: u64) -> std.bigint.BigInt {
+    match d {
+        .Bool => std.bigint.BigInt.from_u64(splitmix64(mut rng) & 1u64)
+        .U64 => {
+            let r = splitmix64(mut rng)
+            let v: u64 = match trial % 8 {
+                0 => 0
+                1 => 1
+                2 => std.u64.MAX
+                3 => std.u64.MAX - 1
+                4 => 1u64 << 63
+                5 => (1u64 << 63) - 1
+                _ => r
+            }
+            std.bigint.BigInt.from_u64(v)
+        }
+        .OddU64 => {
+            let r = splitmix64(mut rng) | 1u64
+            let v: u64 = match trial % 5 {
+                0 => 1
+                1 => 3
+                2 => std.u64.MAX
+                3 => (1u64 << 63) + 1
+                _ => r
+            }
+            std.bigint.BigInt.from_u64(v)
+        }
+        .Range { lo, hi } => {
+            if lo >= hi { return lo.clone() }
+            let span = hi.sub(lo).add(std.bigint.BigInt.one())
+            let r = std.bigint.BigInt.from_u64(splitmix64(mut rng))
+            let rem = r.rem(span) catch { std.DivByZero => std.bigint.BigInt.zero() }
+            lo.add(rem)
+        }
+    }
+}
+
+priv fn clone_env_defs(src: blood.proof.kernel.SpecEnv) -> blood.proof.kernel.SpecEnv fails { blood.proof.kernel.KernelErr } {
+    let dst = blood.proof.kernel.SpecEnv.new()
+    for d in src.defs_view() {
+        let _ = dst.add_def(d.name, d.origin, d.arity, d.sealed, d.body.clone())?
+    }
+    for l in src.layouts_view() {
+        let _ = dst.add_layout(l.name, l.fields.clone())?
+    }
+    for a in src.axioms_view() {
+        let _ = dst.add_axiom(a.name, a.num_vars, a.stmt.clone())?
+    }
+    dst
+}
+
+priv fn try_prove_formula(
+    env: blood.proof.kernel.SpecEnv,
+    label: str,
+    num_vars: u32,
+    move stmt: blood.proof.kernel.Formula,
+    unfolds: [u32],
+    budget: blood.proof.kernel.Budget,
+) -> Option<blood.proof.kernel.ProofReceipt> {
+    let .Ok(tmp) = (try clone_env_defs(env)) else { return .None }
+    let .Ok(lid) = (try tmp.add_law(label, num_vars, [], move stmt)) else { return .None }
+    match (try blood.proof.solve.prove_law_auto(tmp, lid, unfolds, budget)) {
+        .Ok(r) => .Some(r)
+        .Err(_) => .None
+    }
+}
+
+priv fn eval_ok(env: blood.proof.kernel.SpecEnv, f: blood.proof.kernel.Formula, vars: [std.bigint.BigInt], budget: blood.proof.kernel.Budget) -> bool {
+    let b = budget
+    blood.proof.kernel.eval_formula(env, f, vars, mut b) ?? false
+}
+
+priv fn eval_all_clauses(env: blood.proof.kernel.SpecEnv, c: Contract, vars: [std.bigint.BigInt], budget: blood.proof.kernel.Budget) -> bool {
+    for cl in c.clauses {
+        if !eval_ok(env, cl.formula, vars, budget) { return false }
+    }
+    true
+}
+
+@derive(Eq, Show)
+pub enum PreStatus {
+    Satisfiable { witness: Vec<std.bigint.BigInt> },
+    ProvedVacuous { receipt: blood.proof.kernel.ProofReceipt },
+    NoWitnessFound,
+}
+
+@derive(Eq, Show)
+pub struct ClauseAudit {
+    pub name: str,
+    /// Found `(x, y)` with `pre(x)` true and this clause false (not a tautology).
+    pub falsifiable: bool,
+    /// Found `(x, y)` with `pre(x)` true, all other clauses true, and this clause false.
+    pub independent: bool,
+    /// Kernel proved `pre(x) => clause(x, y)` (definitely tautological/vacuous!).
+    pub proved_tautology: bool,
+    /// Number of `Implies(a, b)` sub-nodes in this clause, and how many saw `a = true` / `a = false`.
+    pub antecedents_total: u64,
+    pub antecedents_true: u64,
+    pub antecedents_false: u64,
+}
+
+@derive(Eq, Show)
+pub struct AmbiguityWitness {
+    pub output: str,
+    pub x: Vec<std.bigint.BigInt>,
+    pub y1: Vec<std.bigint.BigInt>,
+    pub y2: Vec<std.bigint.BigInt>,
+}
+
+@derive(Eq, Show)
+pub enum UniquenessVerdict {
+    Unique { receipts: Vec<blood.proof.kernel.ProofReceipt> },
+    Ambiguous { witness: AmbiguityWitness },
+    Inconclusive { unproved_outputs: Vec<str> },
+}
+
+@derive(Copy, Eq, Show)
+pub enum InputSens {
+    /// Perturbing this input alone (preserving `pre`) falsified `post`.
+    Sensitive,
+    /// Every single-input perturbation violated `pre` (e.g. `sum == a + b`),
+    /// while the input still takes >= 2 distinct values across valid witnesses
+    /// that produce >= 2 distinct outputs.
+    CoupledByPre,
+    /// Input only ever took <= 1 value across valid witnesses and could not be perturbed under `pre`.
+    PinnedByPre,
+    /// Perturbing this input alone preserved `pre` without ever falsifying `post`.
+    Insensitive,
+}
+
+@derive(Eq, Show)
+pub struct StrengthReport {
+    pub contract: str,
+    pub pre_status: PreStatus,
+    pub clauses: Vec<ClauseAudit>,
+    pub input_sensitive: Vec<(str, InputSens)>,
+    pub output_sensitive: Vec<(str, bool)>,
+    pub ambiguity: Option<AmbiguityWitness>,
+    pub relaxed: bool = false,
+    pub is_fallible: bool = false,
+    pub saw_accept: bool = false,
+    pub saw_reject: bool = false,
+}
+
+pub fn StrengthReport.findings(r: StrengthReport) -> Vec<str> {
+    let out: Vec<str> = []
+    match r.pre_status {
+        .Satisfiable { .. } => ()
+        .ProvedVacuous { .. } => out.push("vacuous precondition (kernel-proved pre => False)")
+        .NoWitnessFound => out.push("no witness found satisfying precondition")
+    }
+    if r.clauses.len() == 0 {
+        out.push("empty postcondition (0 clauses)")
+    }
+    for cl in r.clauses {
+        if cl.proved_tautology {
+            out.push("clause `${cl.name}` is a kernel-proved tautology under pre")
+        } else if !cl.falsifiable {
+            out.push("clause `${cl.name}` was never falsified under pre (possible tautology)")
+        }
+        if cl.antecedents_true < cl.antecedents_total {
+            out.push("clause `${cl.name}` has uncovered implication antecedent (never true)")
+        }
+        if cl.antecedents_false < cl.antecedents_total {
+            out.push("clause `${cl.name}` has always-true implication antecedent (never false)")
+        }
+    }
+    for (nm, st) in r.input_sensitive {
+        match st {
+            .Sensitive | .CoupledByPre => ()
+            .PinnedByPre => out.push("input `$nm` is pinned to a single value by precondition (or missing witness variety)")
+            .Insensitive => out.push("input `$nm` is unconstrained / insensitive in postcondition")
+        }
+    }
+    for (nm, ok) in r.output_sensitive {
+        if !ok { out.push("output `$nm` is unconstrained / insensitive in postcondition") }
+    }
+    if !r.relaxed && r.ambiguity is .Some(w) {
+        out.push("spec is ambiguous on output `${w.output}` (two distinct valid outputs for one input)")
+    }
+    if r.is_fallible {
+        if !r.saw_accept { out.push("fallible spec has no accepting (ok=1) witness (anti-always-Err)") }
+        if !r.saw_reject { out.push("fallible spec has no rejecting (ok=0) witness (anti-always-Ok)") }
+    }
+    out
+}
+
+pub fn StrengthReport.is_strong(r: StrengthReport) -> bool {
+    r.findings().len() == 0
+}
+
+priv fn extract_vals(vars: [std.bigint.BigInt], spec: [NamedVar]) -> Vec<std.bigint.BigInt> {
+    [vars[nv.idx.to_u64()].clone() for nv in spec]
+}
+
+priv fn make_ambiguity(c: Contract, out_name: str, v1: [std.bigint.BigInt], v2: [std.bigint.BigInt]) -> AmbiguityWitness {
+    AmbiguityWitness {
+        output: out_name.clone(),
+        x: extract_vals(v1, c.inputs.view_of()),
+        y1: extract_vals(v1, c.outputs.view_of()),
+        y2: extract_vals(v2, c.outputs.view_of()),
+    }
+}
+
+priv fn collect_antecedents(f: blood.proof.kernel.Formula) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for p in f.props {
+        if p is .Implies { p: ant, .. } { out.push(ant) }
+    }
+    out
+}
+
+/// Run vacuity, tautology, sub-clause polarity-flip, antecedent coverage,
+/// input/output sensitivity, and bounded ambiguity-witness search on `c`.
+pub fn audit_contract(
+    env: blood.proof.kernel.SpecEnv,
+    c: Contract,
+    ref_witnesses: [Vec<std.bigint.BigInt>],
+    unfolds: [u32],
+    seed: u64,
+    trials: u64,
+    budget: blood.proof.kernel.Budget,
+) -> StrengthReport {
+    let rng = seed ^ 0x243f_6a88_85a3_08d3u64
+    let pre_witnesses: Vec<Vec<std.bigint.BigInt>> = []
+    let full_witnesses: Vec<Vec<std.bigint.BigInt>> = []
+
+    for w in ref_witnesses {
+        if w.len() != c.num_vars.to_u64() { continue }
+        if eval_ok(env, c.pre, w.view_of(), budget) {
+            pre_witnesses.push(w.clone())
+            if eval_all_clauses(env, c, w.view_of(), budget) {
+                full_witnesses.push(w.clone())
+            }
+        }
+    }
+    for t in 0..trials {
+        let cand: Vec<std.bigint.BigInt> = Vec.filled(c.num_vars.to_u64(), std.bigint.BigInt.zero())
+        for iv in c.inputs {
+            cand[iv.idx.to_u64()] = sample_domain(iv.domain, t, mut rng)
+        }
+        for ov in c.outputs {
+            cand[ov.idx.to_u64()] = sample_domain(ov.domain, t + 3, mut rng)
+        }
+        if eval_ok(env, c.pre, cand.view_of(), budget) {
+            if pre_witnesses.len() < 64 { pre_witnesses.push(cand.clone()) }
+            if full_witnesses.len() < 32 && eval_all_clauses(env, c, cand.view_of(), budget) {
+                full_witnesses.push(cand)
+            }
+        }
+    }
+
+    let pre_status: PreStatus = if pre_witnesses.len() > 0 {
+        .Satisfiable { witness: pre_witnesses[0].clone() }
+    } else {
+        // Attempt a kernel-checked proof of `pre => False`.
+        let vf = blood.proof.kernel.Formula.new()
+        let ok_embed = (try vf.embed(c.pre, [])).is_ok()
+        if ok_embed {
+            let pr = vf.root
+            let fl = vf.prop(.False)
+            let _ = vf.imp(pr, fl)
+            match try_prove_formula(env, "__audit_vacuity", c.num_vars, move vf, unfolds, budget) {
+                .Some(rec) => .ProvedVacuous { receipt: rec }
+                .None => .NoWitnessFound
+            }
+        } else {
+            .NoWitnessFound
+        }
+    }
+
+    // Build probe points (valid `pre` witnesses + single-output perturbations + out-of-range Z probes).
+    let probes: Vec<Vec<std.bigint.BigInt>> = [w.clone() for w in pre_witnesses]
+    let b64 = blood.proof.kernel.two_pow(64)
+    let neg1 = std.bigint.BigInt.from_i64(-1)
+    let in_sens: Vec<bool> = Vec.filled(c.inputs.len(), false)
+    let in_feasible: Vec<bool> = Vec.filled(c.inputs.len(), false)
+    let out_sens: Vec<bool> = Vec.filled(c.outputs.len(), false)
+    let ambiguity: Option<AmbiguityWitness> = .None
+    let is_bv = c.mode is .Bv { .. }
+
+    for w in full_witnesses {
+        // Input sensitivity.
+        for ii in 0..c.inputs.len() {
+            if in_sens[ii] { continue }
+            let iv = c.inputs[ii]
+            let cands = domain_candidates(iv.domain, w[iv.idx.to_u64()], mut rng)
+            for cv in cands {
+                if cv == w[iv.idx.to_u64()] { continue }
+                let m = w.clone()
+                m[iv.idx.to_u64()] = cv.clone()
+                if eval_ok(env, c.pre, m.view_of(), budget) {
+                    in_feasible[ii] = true
+                    if !eval_all_clauses(env, c, m.view_of(), budget) {
+                        in_sens[ii] = true
+                        if probes.len() < 256 { probes.push(move m) }
+                        break
+                    }
+                }
+            }
+        }
+        // Output sensitivity + single-output ambiguity search (in-domain).
+        for oi in 0..c.outputs.len() {
+            let ov = c.outputs[oi]
+            let cands = domain_candidates(ov.domain, w[ov.idx.to_u64()], mut rng)
+            for cv in cands {
+                if cv == w[ov.idx.to_u64()] { continue }
+                let m = w.clone()
+                m[ov.idx.to_u64()] = cv.clone()
+                if !eval_ok(env, c.pre, m.view_of(), budget) { continue }
+                if eval_all_clauses(env, c, m.view_of(), budget) {
+                    if ambiguity is .None {
+                        ambiguity = .Some(make_ambiguity(c, ov.name, w.view_of(), m.view_of()))
+                    }
+                } else {
+                    out_sens[oi] = true
+                    if probes.len() < 256 { probes.push(move m) }
+                }
+            }
+            // Out-of-domain probes (`-1`, `2^64`) for `Z` contracts (BV contracts evaluate mod `2^width`).
+            if !is_bv {
+                for ext in [neg1.clone(), b64.clone()] {
+                    let m = w.clone()
+                    m[ov.idx.to_u64()] = ext.clone()
+                    if eval_ok(env, c.pre, m.view_of(), budget) && probes.len() < 320 {
+                        probes.push(move m)
+                    }
+                }
+            }
+        }
+        // Paired output probes `(y_i + B, y_j - 1)` to test independence of limb-range clauses
+        // and catch missing limb-range bounds in `lo + B*hi = ...` specs.
+        if !is_bv {
+            for oi in 0..c.outputs.len() {
+                for oj in 0..c.outputs.len() {
+                    if oi == oj { continue }
+                    let m = w.clone()
+                    let vi = c.outputs[oi].idx.to_u64()
+                    let vj = c.outputs[oj].idx.to_u64()
+                    m[vi] = m[vi].add(b64)
+                    m[vj] = m[vj].sub(std.bigint.BigInt.one())
+                    if eval_ok(env, c.pre, m.view_of(), budget) {
+                        if eval_all_clauses(env, c, m.view_of(), budget) && ambiguity is .None {
+                            ambiguity = .Some(make_ambiguity(c, c.outputs[oi].name, w.view_of(), m.view_of()))
+                        }
+                        if probes.len() < 384 { probes.push(move m) }
+                    }
+                }
+            }
+        }
+    }
+
+    // Sub-clause polarity flip, independence, tautology proof, and antecedent coverage.
+    let clause_audits: Vec<ClauseAudit> = []
+    for ci in 0..c.clauses.len() {
+        let cl = c.clauses[ci]
+        let ants = collect_antecedents(cl.formula)
+        let ant_t: Vec<bool> = Vec.filled(ants.len(), false)
+        let ant_f: Vec<bool> = Vec.filled(ants.len(), false)
+        let falsifiable = false
+        let independent = false
+        for p in probes {
+            for ai in 0..ants.len() {
+                if ant_t[ai] && ant_f[ai] { continue }
+                let af = cl.formula.clone()
+                af.root = ants[ai]
+                if eval_ok(env, af, p.view_of(), budget) { ant_t[ai] = true } else { ant_f[ai] = true }
+            }
+            if !eval_ok(env, cl.formula, p.view_of(), budget) {
+                falsifiable = true
+                if !independent {
+                    let others_ok = true
+                    for cj in 0..c.clauses.len() {
+                        if cj == ci { continue }
+                        if !eval_ok(env, c.clauses[cj].formula, p.view_of(), budget) {
+                            others_ok = false
+                            break
+                        }
+                    }
+                    if others_ok { independent = true }
+                }
+            }
+        }
+        let proved_taut = false
+        if !falsifiable {
+            let tf = blood.proof.kernel.Formula.new()
+            let ok1 = (try tf.embed(c.pre, [])).is_ok()
+            let pr = tf.root
+            let ok2 = (try tf.embed(cl.formula, [])).is_ok()
+            let cr = tf.root
+            if ok1 && ok2 {
+                let _ = tf.imp(pr, cr)
+                if try_prove_formula(env, "__audit_taut", c.num_vars, move tf, unfolds, budget) is .Some(_) {
+                    proved_taut = true
+                }
+            }
+        }
+        let nt: u64 = 0
+        let nf: u64 = 0
+        for b in ant_t { if b { nt += 1 } }
+        for b in ant_f { if b { nf += 1 } }
+        clause_audits.push(ClauseAudit {
+            name: cl.name.clone(),
+            falsifiable,
+            independent,
+            proved_tautology: proved_taut,
+            antecedents_total: ants.len(),
+            antecedents_true: nt,
+            antecedents_false: nf,
+        })
+    }
+
+    let in_res: Vec<(str, InputSens)> = []
+    for i in 0..c.inputs.len() {
+        let vi = c.inputs[i].idx.to_u64()
+        let st: InputSens = if in_sens[i] {
+            .Sensitive
+        } else if in_feasible[i] {
+            .Insensitive
+        } else {
+            let varied = for a in 0..full_witnesses.len() {
+                let hit = for b in (a + 1)..full_witnesses.len() {
+                    if full_witnesses[a][vi] != full_witnesses[b][vi]
+                        && extract_vals(full_witnesses[a].view_of(), c.outputs.view_of())
+                            != extract_vals(full_witnesses[b].view_of(), c.outputs.view_of()) {
+                        break true
+                    }
+                } else { false }
+                if hit { break true }
+            } else { false }
+            if varied { .CoupledByPre } else { .PinnedByPre }
+        }
+        in_res.push((c.inputs[i].name.clone(), st))
+    }
+    let out_res: Vec<(str, bool)> = []
+    for i in 0..c.outputs.len() { out_res.push((c.outputs[i].name.clone(), out_sens[i])) }
+
+    StrengthReport {
+        contract: c.name.clone(),
+        pre_status,
+        clauses: move clause_audits,
+        input_sensitive: move in_res,
+        output_sensitive: move out_res,
+        ambiguity,
+        relaxed: c.categoricity is .Relaxed { .. },
+        is_fallible: c.fallibility is .Fallible { .. },
+        saw_accept: match c.fallibility {
+            .Total => true
+            .Fallible { ok_var } => for w in full_witnesses { if w[ok_var.to_u64()] == std.bigint.BigInt.one() { break true } } else { false }
+        },
+        saw_reject: match c.fallibility {
+            .Total => true
+            .Fallible { ok_var } => for w in full_witnesses { if w[ok_var.to_u64()].is_zero() { break true } } else { false }
+        },
+    }
+}
+
+/// Check two-output uniqueness (`pre(x) /\ post(x, y1) /\ post(x, y2) => y1 = y2`).
+/// First checks any known ambiguity via `audit_contract` witnesses; otherwise tries
+/// kernel-checked `prove_law_auto` on every output (or accepts pre-supplied proofs).
+pub fn check_uniqueness_auto(
+    env: blood.proof.kernel.SpecEnv,
+    c: Contract,
+    ref_witnesses: [Vec<std.bigint.BigInt>],
+    unfolds: [u32],
+    bv_width: Option<u8>,
+    budget: blood.proof.kernel.Budget,
+) -> UniquenessVerdict {
+    let receipts: Vec<blood.proof.kernel.ProofReceipt> = []
+    let unproved: Vec<str> = []
+    for oi in 0..c.outputs.len() {
+        let oname = c.outputs[oi].name.clone()
+        let built = match bv_width {
+            .Some(w) => try c.bv_uniqueness_formula(oi, w)
+            .None => try c.uniqueness_formula(oi)
+        }
+        let .Ok((nv, f)) = built else {
+            unproved.push(oname)
+            continue
+        }
+        match try_prove_formula(env, "${c.name}.unique.${oname}", nv, f, unfolds, budget) {
+            .Some(rec) => receipts.push(rec)
+            .None => unproved.push(oname)
+        }
+    }
+    if unproved.len() == 0 {
+        return .Unique { receipts: move receipts }
+    }
+    // Search for a concrete, `eval_formula`-verified ambiguity witness.
+    let rep = audit_contract(env, c, ref_witnesses, unfolds, 0x517c_c1b7_2722_0a95u64, 64, budget)
+    if rep.ambiguity is .Some(w) {
+        return .Ambiguous { witness: w }
+    }
+    .Inconclusive { unproved_outputs: move unproved }
+}
+
+/// Evaluate a candidate mutant assignment batch against `c` and feed the verdict
+/// straight through `pkg/verify`'s canonical `verify.breaks` fail-first gate.
+pub fn check_mutant_gate(
+    env: blood.proof.kernel.SpecEnv,
+    c: Contract,
+    mutant_name: str,
+    mutant_rows: [Vec<std.bigint.BigInt>],
+    options: verify.BreakOptions,
+    budget: blood.proof.kernel.Budget,
+) -> verify.BreakVerdict {
+    let accepted: u64 = 0
+    let rejected: u64 = 0
+    for i in 0..mutant_rows.len() {
+        let row = mutant_rows[i]
+        if row.len() != c.num_vars.to_u64() || !eval_ok(env, c.pre, row.view_of(), budget) {
+            rejected += 1
+            continue
+        }
+        accepted += 1
+        for cl in c.clauses {
+            if !eval_ok(env, cl.formula, row.view_of(), budget) {
+                let id = verify.FailureId.in_suite(c.name, cl.name, .Custom("spec.violated"))
+                let pf: verify.Proof<u64> = .Violated {
+                    id,
+                    detail: "mutant `$mutant_name` violated `${c.name}.${cl.name}` at row $i",
+                    witness: .Trace { steps: [i] },
+                    secondary: [],
+                }
+                return verify.breaks(mutant_name, pf, options)
+            }
+        }
+    }
+    let pf: verify.Proof<u64> = if accepted == 0 {
+        .Unknown { reason: .AllRejected, detail: "no mutant row satisfied precondition" }
+    } else {
+        .Sampled { accepted, rejected, masked: 0 }
+    }
+    verify.breaks(mutant_name, pf, options)
+}
+
+priv fn domain_max(d: VarDomain) -> std.bigint.BigInt {
+    match d {
+        .Bool => std.bigint.BigInt.one()
+        .U64 | .OddU64 => std.bigint.BigInt.from_u64(std.u64.MAX)
+        .Range { hi, .. } => hi.clone()
+    }
+}
+
+priv fn domain_zero(d: VarDomain) -> std.bigint.BigInt {
+    match d {
+        .Bool | .U64 => std.bigint.BigInt.zero()
+        .OddU64 => std.bigint.BigInt.one()
+        .Range { lo, .. } => lo.clone()
+    }
+}
+
+priv fn domain_flip_lsb(d: VarDomain, v: std.bigint.BigInt) -> std.bigint.BigInt {
+    match d {
+        .Bool => if v.is_zero() { std.bigint.BigInt.one() } else { std.bigint.BigInt.zero() }
+        .U64 => std.bigint.BigInt.from_u64(v.to_u64_wrapping() ^ 1u64)
+        .OddU64 => std.bigint.BigInt.from_u64(v.to_u64_wrapping() ^ 2u64)
+        .Range { lo, hi } => {
+            let p = v.add(std.bigint.BigInt.one())
+            if p <= hi { p } else { lo.clone() }
+        }
+    }
+}
+
+/// Run the built-in degenerate-implementation mutant battery against `c` using `verify.breaks`.
+pub fn run_degenerate_mutants(
+    env: blood.proof.kernel.SpecEnv,
+    c: Contract,
+    valid_witnesses: [Vec<std.bigint.BigInt>],
+    budget: blood.proof.kernel.Budget,
+) -> Vec<verify.BreakVerdict> {
+    let verdicts: Vec<verify.BreakVerdict> = []
+    let opts = verify.BreakOptions {}
+
+    // 1. All-zero (or domain-min) outputs.
+    let z_rows: Vec<Vec<std.bigint.BigInt>> = []
+    for w in valid_witnesses {
+        let m = w.clone()
+        for ov in c.outputs { m[ov.idx.to_u64()] = domain_zero(ov.domain) }
+        z_rows.push(move m)
+    }
+    verdicts.push(check_mutant_gate(env, c, "all_zero", z_rows.view_of(), opts, budget))
+
+    // 2. All-max outputs.
+    let mx_rows: Vec<Vec<std.bigint.BigInt>> = []
+    for w in valid_witnesses {
+        let m = w.clone()
+        for ov in c.outputs { m[ov.idx.to_u64()] = domain_max(ov.domain) }
+        mx_rows.push(move m)
+    }
+    verdicts.push(check_mutant_gate(env, c, "all_max", mx_rows.view_of(), opts, budget))
+
+    // 3. Copy first input into every output (skipped ONLY for a 1-in/1-out getter whose
+    //    contract is kernel-proved equivalent to `out == in0` across >=2 distinct inputs).
+    if c.inputs.len() > 0 {
+        let i0 = c.inputs[0].idx.to_u64()
+        let cp_rows: Vec<Vec<std.bigint.BigInt>> = []
+        let any_diff = false
+        for w in valid_witnesses {
+            let m = w.clone()
+            for ov in c.outputs {
+                if w[ov.idx.to_u64()] != w[i0] { any_diff = true }
+                m[ov.idx.to_u64()] = w[i0].clone()
+            }
+            cp_rows.push(move m)
+        }
+        let proved_id = if !any_diff && c.inputs.len() == 1 && c.outputs.len() == 1 && valid_witnesses.len() >= 2 && !(c.mode is .Bv { .. }) {
+            let distinct = for k in 1..valid_witnesses.len() { if valid_witnesses[k][i0] != valid_witnesses[0][i0] { break true } } else { false }
+            if distinct {
+                match (try c.post_formula()) {
+                    .Ok(post) => {
+                        let f = blood.proof.kernel.Formula.new()
+                        let ok = (try {
+                            let pr = f.embed(c.pre, [])?
+                            let qr = f.embed(post, [])?
+                            let eq = f.eq(f.v(c.outputs[0].idx), f.v(c.inputs[0].idx))
+                            let _ = f.imp(f.and(pr, qr), eq)
+                        }).is_ok()
+                        ok && try_prove_formula(env, "__audit_id", c.num_vars, move f, c.unfolds.view_of(), budget) is .Some(_)
+                    }
+                    .Err(_) => false
+                }
+            } else { false }
+        } else { false }
+        if !proved_id {
+            verdicts.push(check_mutant_gate(env, c, "copy_first_input", cp_rows.view_of(), opts, budget))
+        }
+    }
+
+    // 4. Per-output: drop-to-zero (e.g. drop carry) and flip-LSB (e.g. clobber frame slot).
+    for ov in c.outputs {
+        let drop_rows: Vec<Vec<std.bigint.BigInt>> = []
+        let flip_rows: Vec<Vec<std.bigint.BigInt>> = []
+        let vi = ov.idx.to_u64()
+        for w in valid_witnesses {
+            let md = w.clone()
+            md[vi] = domain_zero(ov.domain)
+            drop_rows.push(move md)
+            let mf = w.clone()
+            mf[vi] = domain_flip_lsb(ov.domain, w[vi])
+            flip_rows.push(move mf)
+        }
+        let zval = domain_zero(ov.domain)
+        let any_nonzero = for w in valid_witnesses { if w[vi] != zval { break true } } else { false }
+        if any_nonzero {
+            verdicts.push(check_mutant_gate(env, c, "zero_${ov.name}", drop_rows.view_of(), opts, budget))
+        }
+        verdicts.push(check_mutant_gate(env, c, "flip_${ov.name}", flip_rows.view_of(), opts, budget))
+    }
+
+    // 5. Fallible-spec completeness mutants: `always_err` (ok=0, zeroed payload) and `always_ok` (ok=1).
+    if c.fallibility is .Fallible { ok_var } {
+        let oki = ok_var.to_u64()
+        let err_rows: Vec<Vec<std.bigint.BigInt>> = []
+        let ok_rows: Vec<Vec<std.bigint.BigInt>> = []
+        for w in valid_witnesses {
+            let me_r = w.clone()
+            for ov in c.outputs { me_r[ov.idx.to_u64()] = domain_zero(ov.domain) }
+            me_r[oki] = std.bigint.BigInt.zero()
+            err_rows.push(move me_r)
+            let mo_r = w.clone()
+            mo_r[oki] = std.bigint.BigInt.one()
+            ok_rows.push(move mo_r)
+        }
+        verdicts.push(check_mutant_gate(env, c, "always_err", err_rows.view_of(), opts, budget))
+        verdicts.push(check_mutant_gate(env, c, "always_ok", ok_rows.view_of(), opts, budget))
+    }
+    verdicts
+}
+
+/// Check independent oracle vectors `(label, full_assignment)` against the executable spec.
+pub fn check_oracle_vectors(
+    env: blood.proof.kernel.SpecEnv,
+    c: Contract,
+    vectors: [(str, Vec<std.bigint.BigInt>)],
+    budget: blood.proof.kernel.Budget,
+) -> Vec<str> {
+    let errs: Vec<str> = []
+    for (label, row) in vectors {
+        if row.len() != c.num_vars.to_u64() {
+            errs.push("$label: wrong arity ${row.len()} != ${c.num_vars}")
+            continue
+        }
+        if !eval_ok(env, c.pre, row.view_of(), budget) {
+            errs.push("$label: precondition failed")
+            continue
+        }
+        for cl in c.clauses {
+            if !eval_ok(env, cl.formula, row.view_of(), budget) {
+                errs.push("$label: clause `${cl.name}` failed")
+            }
+        }
+    }
+    errs
+}

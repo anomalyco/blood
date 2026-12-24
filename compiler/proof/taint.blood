@@ -1,0 +1,687 @@
+/// Fail-closed, BIR-level secret-taint analysis for constant-time code.
+///
+/// Trust boundary & honest scope: checks the lowered `compiler.BirModule` BEFORE
+/// LLVM / direct-native codegen. Flags secret-dependent `Branch`/`Switch`,
+/// secret-dependent memory/slice indices, secret-dependent division/remainder,
+/// secret-dependent shift/rotate counts, and trapping checked arithmetic on
+/// secrets. `BlackBox` preserves taint (never declassifies). Any unmodeled op,
+/// `needs`, `interior_mut`, `Union`, `Deref`, recursion, or missing callee body
+/// fails closed with `TaintFinding.Unsupported`.
+///
+/// This is NOT a machine-code or microarchitectural constant-time proof: LLVM
+/// and hardware still require binary-level `tools/binsec` / `tools/ctgrind`.
+namespace blood.proof.bir
+
+@derive(Copy, Eq, Show)
+pub enum Taint {
+    Public,
+    Secret,
+}
+
+pub fn taint_join(a: Taint, b: Taint) -> Taint {
+    if a is .Secret || b is .Secret { .Secret } else { .Public }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ParamTaint {
+    Public,
+    Secret,
+    Slice { len: Taint, elem: Taint },
+}
+
+@derive(Eq, Show)
+pub enum ValTaint {
+    Uninit,
+    Scalar { t: Taint },
+    Slice { len: Taint, elem: Taint, origin: Option<u32> = .None },
+    Agg { fields: Vec<ValTaint> },
+}
+
+priv fn vt_flat(v: ValTaint) -> Taint {
+    match v {
+        .Uninit => .Public
+        .Scalar { t } => t
+        .Slice { len, elem, .. } => taint_join(len, elem)
+        .Agg { fields } => {
+            let acc = Taint.Public
+            for f in fields { acc = taint_join(acc, vt_flat(f)) }
+            acc
+        }
+    }
+}
+
+priv fn vt_join(a: ValTaint, b: ValTaint) -> ValTaint {
+    match (a, b) {
+        (.Uninit, other) => other.clone()
+        (other, .Uninit) => other.clone()
+        (.Scalar { t: x }, .Scalar { t: y }) => .Scalar { t: taint_join(x, y) }
+        (.Slice { len: l1, elem: e1, origin: o1 }, .Slice { len: l2, elem: e2, origin: o2 }) =>
+            .Slice { len: taint_join(l1, l2), elem: taint_join(e1, e2), origin: if o1 == o2 { o1 } else { .None } }
+        (.Agg { fields: f1 }, .Agg { fields: f2 }) => {
+            if f1.len() != f2.len() {
+                return .Scalar { t: taint_join(vt_flat(a), vt_flat(b)) }
+            }
+            let out: Vec<ValTaint> = Vec.with_capacity(f1.len())
+            for i in 0..f1.len() { out.push(vt_join(f1[i], f2[i])) }
+            .Agg { fields: move out }
+        }
+        _ => .Scalar { t: taint_join(vt_flat(a), vt_flat(b)) }
+    }
+}
+
+@derive(Eq, Show)
+pub enum TaintFinding {
+    SecretBranch { fn_name: str, block: u32, in_contract: bool },
+    SecretIndex { fn_name: str, block: u32, detail: str },
+    SecretVarTimeOp { fn_name: str, block: u32, op: str },
+    Unsupported { fn_name: str, detail: str },
+}
+
+@derive(Eq, Show)
+pub struct TaintReport {
+    pub fn_name: str,
+    pub ret_taint: ValTaint,
+    pub findings: Vec<TaintFinding>,
+}
+
+pub fn TaintReport.is_clean(r: TaintReport) -> bool {
+    r.findings.len() == 0
+}
+
+priv fn push_finding(mut out: Vec<TaintFinding>, move f: TaintFinding) {
+    for e in out { if e == f { return } }
+    out.push(move f)
+}
+
+pub fn find_bir_fn(m: compiler.BirModule, def: u32) -> Option<u64> {
+    for i in 0..m.functions.len() {
+        if m.functions[i].def == def { return .Some(i) }
+    }
+    .None
+}
+
+pub fn find_bir_struct(m: compiler.BirModule, def: u32) -> Option<u64> {
+    for i in 0..m.structs.len() {
+        if m.structs[i].def == def { return .Some(i) }
+    }
+    .None
+}
+
+pub fn bir_label(labels: Map<u32, str>, def: u32) -> str {
+    match labels.lookup(def) {
+        .Some(s) => s
+        .None => "def#$def"
+    }
+}
+
+/// Look up a `BirEnumDef` by `def` in `m.enums` or any function's inline `fails` enum.
+/// Returns `(enum_def, is_fails_enum)`.
+pub fn find_bir_enum(m: compiler.BirModule, def: u32) -> Option<(compiler.BirEnumDef, bool)> {
+    for e in m.enums {
+        if e.def == def { return .Some((e.clone(), false)) }
+    }
+    for fe in m.functions {
+        if fe.function.fails is .Some(ed) {
+            if ed.def == def { return .Some((ed.clone(), true)) }
+        }
+    }
+    .None
+}
+
+/// Strictly look up a baked constant definition (`baked: .Some(.Value { value })`).
+/// Fails closed (`.None`) for missing, unbaked, trapping, or failed constants.
+pub fn find_baked_const(m: compiler.BirModule, def_hash: u32) -> Option<(u32, u32)> {
+    for cd in m.consts {
+        if cd.def == def_hash {
+            if cd.baked is .Some(.Value { value }) {
+                if value.to_u64() < m.baked.len() { return .Some((cd.ty, value)) }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Shared fail-closed admissibility gate for a `BirEnumDef`.
+pub fn check_enum_admissible(e: compiler.BirEnumDef) -> Option<str> {
+    if e.linear { return .Some("enum is linear") }
+    match e.repr {
+        .Default | .C { .. } | .Transparent | .Tag { .. } => .None
+        .Union => .Some("enum has @repr(C, union)")
+        _ => .Some("enum has unsupported @repr")
+    }
+}
+
+/// Shared fail-closed admissibility gate for a `BirFunction` header.
+pub fn check_fn_header_opts(f: compiler.BirFunction, allow_fails: bool) -> Option<str> {
+    if f.budget is .Some(_) { return .Some("function has @budget (unmodeled trap)") }
+    if f.target_mask != 255u8 { return .Some("function has target_mask != 255") }
+    if f.signal_safe { return .Some("function is signal_safe") }
+    if f.target_features != 0u16 { return .Some("function has target_features != 0") }
+    if f.uses_arena { return .Some("function uses arena (unmodeled OOM)") }
+    if f.fails is .Some(fe) {
+        if !allow_fails { return .Some("function has fails row (unmodeled)") }
+        if check_enum_admissible(fe) is .Some(why) { return .Some("fails $why") }
+    }
+    if f.needs.len() > 0 { return .Some("function has non-empty needs") }
+    if f.wired.len() > 0 { return .Some("function has wired services") }
+    if f.call_caps.len() > 0 { return .Some("function has call_caps") }
+    if f.blocks.len() == 0 { return .Some("function has 0 blocks") }
+    .None
+}
+
+/// Shared fail-closed admissibility gate for an infallible `BirFunction` header.
+pub fn check_fn_header(f: compiler.BirFunction) -> Option<str> {
+    check_fn_header_opts(f, false)
+}
+
+/// Admissibility gate for a read-only borrowed `BirStructDef` (allows `linear` ONLY when
+/// callers keep linear fields `Opaque` and never read, move, construct, or drop them).
+pub fn check_struct_borrow_admissible(s: compiler.BirStructDef) -> Option<str> {
+    if s.interior_mut { return .Some("struct has interior_mut") }
+    match s.repr {
+        .Default | .C { .. } | .Transparent => .None
+        .Union => .Some("struct has @repr(C, union)")
+        _ => .Some("struct has unsupported @repr")
+    }
+}
+
+/// Shared fail-closed admissibility gate for a `BirStructDef`.
+pub fn check_struct_admissible(s: compiler.BirStructDef) -> Option<str> {
+    if s.linear { return .Some("struct is linear") }
+    check_struct_borrow_admissible(s)
+}
+
+/// Whether `ty` is trivially droppable (no destructor / no heap buffer / no linear ownership).
+pub fn is_trivial_drop_type(m: compiler.BirModule, ty: u32, depth: u32) -> bool {
+    if depth > 16 || ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        .Unit | .Bool | .Scalar { .. } | .Slice { .. } | .View { .. } | .Mut { .. } => true
+        .Tuple { items } => {
+            for it in items { if !is_trivial_drop_type(m, it, depth + 1) { return false } }
+            true
+        }
+        .Array { elem, .. } => is_trivial_drop_type(m, elem, depth + 1)
+        .Struct { def } => {
+            let .Some(si) = find_bir_struct(m, def) else { return false }
+            let sd = m.structs[si]
+            if check_struct_admissible(sd) is .Some(_) || !sd.copy { return false }
+            for fl in sd.fields { if !is_trivial_drop_type(m, fl.ty, depth + 1) { return false } }
+            true
+        }
+        .Enum { def } => {
+            let .Some((ed, is_fails)) = find_bir_enum(m, def) else { return false }
+            if check_enum_admissible(ed) is .Some(_) { return false }
+            if !ed.copy && !is_fails {
+                // Non-linear enums whose variants hold only trivially droppable Copy/scalar/slice
+                // payloads (e.g. monomorphized `Option<u8>` or `Result` without `copy` flag) have no drop glue.
+                for vr in ed.variants {
+                    for fl in vr.fields { if !is_trivial_drop_type(m, fl.ty, depth + 1) { return false } }
+                }
+                return true
+            }
+            for vr in ed.variants {
+                for fl in vr.fields { if !is_trivial_drop_type(m, fl.ty, depth + 1) { return false } }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn read_place_taint(
+    fn_name: str,
+    bb: u32,
+    slots: [ValTaint],
+    regs: [ValTaint],
+    place: compiler.BirPlace,
+    mut findings: Vec<TaintFinding>,
+) -> ValTaint {
+    let ri = place.root.to_u64()
+    if ri >= slots.len() {
+        push_finding(mut findings, .Unsupported { fn_name: fn_name.clone(), detail: "slot out of range" })
+        return .Scalar { t: .Secret }
+    }
+    let cur = slots[ri].clone()
+    for pr in place.projections {
+        match pr {
+            .Field { field_idx, .. } => {
+                cur = match cur {
+                    .Agg { fields } => if field_idx < fields.len() { fields[field_idx].clone() } else { .Scalar { t: .Secret } }
+                    other => .Scalar { t: vt_flat(other) }
+                }
+            }
+            .Index { index, .. } => {
+                let it = if index.to_u64() < regs.len() { vt_flat(regs[index.to_u64()]) } else { Taint.Secret }
+                if it is .Secret {
+                    push_finding(mut findings, .SecretIndex { fn_name: fn_name.clone(), block: bb, detail: "place read index" })
+                }
+                cur = match cur {
+                    .Slice { elem, .. } => .Scalar { t: elem }
+                    other => .Scalar { t: vt_flat(other) }
+                }
+            }
+            .Deref { .. } => {
+                push_finding(mut findings, .Unsupported { fn_name: fn_name.clone(), detail: "BirProj.Deref" })
+                return .Scalar { t: .Secret }
+            }
+            .UnionField { .. } => {
+                push_finding(mut findings, .Unsupported { fn_name: fn_name.clone(), detail: "BirProj.UnionField" })
+                return .Scalar { t: .Secret }
+            }
+            .Variant { .. } => {
+                cur = .Scalar { t: vt_flat(cur) }
+            }
+        }
+    }
+    cur
+}
+
+priv fn write_place_taint(
+    fn_name: str,
+    bb: u32,
+    mut slots: Vec<ValTaint>,
+    regs: [ValTaint],
+    place: compiler.BirPlace,
+    val: ValTaint,
+    mut findings: Vec<TaintFinding>,
+) {
+    let ri = place.root.to_u64()
+    if ri >= slots.len() {
+        push_finding(mut findings, .Unsupported { fn_name: fn_name.clone(), detail: "write slot out of range" })
+        return
+    }
+    if place.projections.len() == 0 {
+        slots[ri] = val.clone()
+        return
+    }
+    if place.projections.len() == 1 {
+        match place.projections[0] {
+            .Index { index, .. } => {
+                let it = if index.to_u64() < regs.len() { vt_flat(regs[index.to_u64()]) } else { Taint.Secret }
+                if it is .Secret {
+                    push_finding(mut findings, .SecretIndex { fn_name: fn_name.clone(), block: bb, detail: "place write index" })
+                }
+                let vt = vt_flat(val)
+                let orig: Option<u32> = match slots[ri] { .Slice { origin, .. } => origin, _ => .None }
+                slots[ri] = match slots[ri] {
+                    .Slice { len, elem, origin } => .Slice { len, elem: taint_join(elem, vt), origin }
+                    other => .Scalar { t: taint_join(vt_flat(other), vt) }
+                }
+                if orig is .Some(os) && os.to_u64() < slots.len() {
+                    let oi = os.to_u64()
+                    slots[oi] = .Scalar { t: taint_join(vt_flat(slots[oi]), vt) }
+                }
+                return
+            }
+            .Field { field_idx, .. } => {
+                if slots[ri] is .Agg { fields } {
+                    if field_idx < fields.len() {
+                        let nf = fields.clone()
+                        nf[field_idx] = val.clone()
+                        slots[ri] = .Agg { fields: move nf }
+                        return
+                    }
+                }
+                slots[ri] = .Scalar { t: taint_join(vt_flat(slots[ri]), vt_flat(val)) }
+                return
+            }
+            _ => ()
+        }
+    }
+    push_finding(mut findings, .Unsupported { fn_name: fn_name.clone(), detail: "nested place write projection" })
+}
+
+priv fn find_block_pos(f: compiler.BirFunction, id: u32) -> Option<u64> {
+    for i in 0..f.blocks.len() {
+        if f.blocks[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn merge_state(mut dst: Vec<ValTaint>, src: [ValTaint]) -> bool {
+    let changed = false
+    for i in 0..dst.len() {
+        let j = vt_join(dst[i], src[i])
+        if j != dst[i] { dst[i] = move j; changed = true }
+    }
+    changed
+}
+
+priv fn analyze_fn(
+    m: compiler.BirModule,
+    labels: Map<u32, str>,
+    def: u32,
+    param_vals: [ValTaint],
+    depth: u32,
+    mut findings: Vec<TaintFinding>,
+) -> (ValTaint, Vec<ValTaint>) {
+    let fn_name = bir_label(labels, def)
+    if depth > 8 {
+        push_finding(mut findings, .Unsupported { fn_name, detail: "call depth > 8 (possible recursion)" })
+        return (.Scalar { t: .Secret }, [v.clone() for v in param_vals])
+    }
+    let .Some(fi) = find_bir_fn(m, def) else {
+        push_finding(mut findings, .Unsupported { fn_name, detail: "missing callee body in BirModule" })
+        return (.Scalar { t: .Secret }, [v.clone() for v in param_vals])
+    }
+    let f = m.functions[fi].function
+    if check_fn_header_opts(f, true) is .Some(why) {
+        push_finding(mut findings, .Unsupported { fn_name, detail: why })
+        return (.Scalar { t: .Secret }, [v.clone() for v in param_vals])
+    }
+    if f.params.len() != param_vals.len() {
+        push_finding(mut findings, .Unsupported { fn_name, detail: "param taint arity mismatch" })
+        return (.Scalar { t: .Secret }, [v.clone() for v in param_vals])
+    }
+    let nb = f.blocks.len()
+    let ns = f.slots.len()
+    let nr = f.reg_types.len()
+    let in_slots: Vec<Vec<ValTaint>> = Vec.with_capacity(nb)
+    let in_regs: Vec<Vec<ValTaint>> = Vec.with_capacity(nb)
+    let in_contract: Vec<bool> = Vec.filled(nb, false)
+    let reached: Vec<bool> = Vec.filled(nb, false)
+    for _ in 0..nb {
+        in_slots.push(Vec.filled(ns, ValTaint.Uninit))
+        in_regs.push(Vec.filled(nr, ValTaint.Uninit))
+    }
+    for i in 0..f.params.len() {
+        in_slots[0][f.params[i].slot.to_u64()] = param_vals[i].clone()
+    }
+    reached[0] = true
+    let work: Vec<u64> = [0]
+    let ret_t = ValTaint.Uninit
+    let out_params: Vec<ValTaint> = [v.clone() for v in param_vals]
+    let iters: u64 = 0
+    let max_iters = nb * 32 + 64
+
+    while work.len() > 0 {
+        iters += 1
+        if iters > max_iters {
+            push_finding(mut findings, .Unsupported { fn_name, detail: "taint fixpoint iteration cap" })
+            break
+        }
+        let bi = work.pop() catch { std.NotFound => break }
+        let blk = f.blocks[bi]
+        let slots = in_slots[bi].clone()
+        let regs = in_regs[bi].clone()
+        let ic = in_contract[bi]
+        for inst in blk.insts {
+            match inst.op {
+                .Const { dst, .. } => regs[dst.to_u64()] = .Scalar { t: .Public }
+                .LoadConstDef { dst, def_hash } => {
+                    if find_baked_const(m, def_hash) is .None {
+                        push_finding(mut findings, .Unsupported { fn_name: fn_name.clone(), detail: "unbaked LoadConstDef $def_hash" })
+                    }
+                    regs[dst.to_u64()] = .Scalar { t: .Public }
+                }
+                .TraceFail { .. } => ()
+                .Copy { dst, src } | .BlackBox { dst, src, .. } => regs[dst.to_u64()] = regs[src.to_u64()].clone()
+                .ContractBegin => ic = true
+                .ContractEnd => ic = false
+                .Unary { dst, op, src, .. } => {
+                    let st = vt_flat(regs[src.to_u64()])
+                    match op {
+                        .BoolNot | .BitNot | .IntNegWrap | .IntNegNoWrap | .SwapBytes => ()
+                        .IntNegChecked => {
+                            if st is .Secret {
+                                push_finding(mut findings, .SecretVarTimeOp { fn_name: fn_name.clone(), block: blk.id, op: "IntNegChecked" })
+                            }
+                        }
+                        _ => push_finding(mut findings, .Unsupported { fn_name: fn_name.clone(), detail: "unary op" })
+                    }
+                    regs[dst.to_u64()] = .Scalar { t: st }
+                }
+                .Binary { dst, op, lhs, rhs, .. } => {
+                    let lt = vt_flat(regs[lhs.to_u64()])
+                    let rt = vt_flat(regs[rhs.to_u64()])
+                    let jt = taint_join(lt, rt)
+                    match op {
+                        .IntAddWrap | .IntSubWrap | .IntMulWrap | .IntMulHigh
+                        | .IntAddNoWrap | .IntSubNoWrap | .IntMulNoWrap
+                        | .BitAnd | .BitOr | .BitXor
+                        | .Eq | .Ne | .Lt | .Le | .Gt | .Ge => ()
+                        .ShlChecked | .ShrChecked | .ShlInRange | .ShrInRange | .ShlWrap | .ShrWrap
+                        | .RotateLeft | .RotateRight => {
+                            if rt is .Secret {
+                                push_finding(mut findings, .SecretVarTimeOp { fn_name: fn_name.clone(), block: blk.id, op: "variable shift/rotate" })
+                            }
+                        }
+                        .IntAddChecked | .IntSubChecked | .IntMulChecked => {
+                            if jt is .Secret {
+                                push_finding(mut findings, .SecretVarTimeOp { fn_name: fn_name.clone(), block: blk.id, op: "checked int arith" })
+                            }
+                        }
+                        .IntDivChecked | .IntRemChecked | .IntDivNonZero | .IntRemNonZero => {
+                            if jt is .Secret {
+                                push_finding(mut findings, .SecretVarTimeOp { fn_name: fn_name.clone(), block: blk.id, op: "int div/rem" })
+                            }
+                        }
+                        _ => push_finding(mut findings, .Unsupported { fn_name: fn_name.clone(), detail: "binary op" })
+                    }
+                    regs[dst.to_u64()] = .Scalar { t: jt }
+                }
+                .Cast { dst, kind, src, .. } => {
+                    match kind {
+                        .IntExtendSigned | .IntExtendUnsigned | .IntTrunc =>
+                            regs[dst.to_u64()] = .Scalar { t: vt_flat(regs[src.to_u64()]) }
+                        _ => push_finding(mut findings, .Unsupported { fn_name: fn_name.clone(), detail: "cast kind" })
+                    }
+                }
+                .CarryArith { dst, lhs, rhs, carry, .. } => {
+                    let jt = taint_join(taint_join(vt_flat(regs[lhs.to_u64()]), vt_flat(regs[rhs.to_u64()])), vt_flat(regs[carry.to_u64()]))
+                    regs[dst.to_u64()] = .Agg { fields: [.Scalar { t: jt }, .Scalar { t: jt }] }
+                }
+                .MakeStruct { dst, struct_hash, fields } => {
+                    if find_bir_struct(m, struct_hash) is .Some(si) {
+                        if check_struct_admissible(m.structs[si]) is .Some(why) {
+                            push_finding(mut findings, .Unsupported { fn_name: fn_name.clone(), detail: why })
+                        }
+                    } else {
+                        push_finding(mut findings, .Unsupported { fn_name: fn_name.clone(), detail: "unknown struct" })
+                    }
+                    regs[dst.to_u64()] = .Agg { fields: [regs[r.to_u64()].clone() for r in fields] }
+                }
+                .MakeTuple { dst, elems, .. } => {
+                    regs[dst.to_u64()] = .Agg { fields: [regs[r.to_u64()].clone() for r in elems] }
+                }
+                .ExtractField { dst, base, field_idx, .. } => {
+                    regs[dst.to_u64()] = match regs[base.to_u64()] {
+                        .Agg { fields } => if field_idx < fields.len() { fields[field_idx].clone() } else { .Scalar { t: .Secret } }
+                        other => .Scalar { t: vt_flat(other) }
+                    }
+                }
+                .LoadPlace { dst, place } => {
+                    regs[dst.to_u64()] = read_place_taint(fn_name, blk.id, slots.view_of(), regs.view_of(), place, mut findings)
+                }
+                .StorePlace { place, src } => {
+                    let v = regs[src.to_u64()].clone()
+                    write_place_taint(fn_name, blk.id, mut slots, regs.view_of(), place, v, mut findings)
+                }
+                .TakeSlot { dst, slot } => {
+                    regs[dst.to_u64()] = slots[slot.to_u64()].clone()
+                    slots[slot.to_u64()] = .Uninit
+                }
+                .DropSlot { slot } => {
+                    if !is_trivial_drop_type(m, f.slots[slot.to_u64()].ty, 0) {
+                        push_finding(mut findings, .Unsupported { fn_name: fn_name.clone(), detail: "DropSlot on non-trivial type" })
+                    }
+                    slots[slot.to_u64()] = .Uninit
+                }
+                .MakeEnum { dst, enum_hash, fields, .. } => {
+                    match find_bir_enum(m, enum_hash) {
+                        .Some((ed, _)) => {
+                            if check_enum_admissible(ed) is .Some(why) {
+                                push_finding(mut findings, .Unsupported { fn_name: fn_name.clone(), detail: why })
+                            }
+                        }
+                        .None => push_finding(mut findings, .Unsupported { fn_name: fn_name.clone(), detail: "unknown enum $enum_hash" })
+                    }
+                    let acc = Taint.Public
+                    for r in fields { acc = taint_join(acc, vt_flat(regs[r.to_u64()])) }
+                    regs[dst.to_u64()] = .Scalar { t: acc }
+                }
+                .ExtractEnumTag { dst, src, .. } | .ExtractEnumField { dst, src, .. } => {
+                    regs[dst.to_u64()] = .Scalar { t: vt_flat(regs[src.to_u64()]) }
+                }
+                .MakeArrayRepeat { dst, elem, .. } => {
+                    regs[dst.to_u64()] = .Slice { len: .Public, elem: vt_flat(regs[elem.to_u64()]) }
+                }
+                .SliceSub { dst, src, start, end, .. } => {
+                    let st_t = vt_flat(regs[start.to_u64()])
+                    let en_t = vt_flat(regs[end.to_u64()])
+                    if st_t is .Secret || en_t is .Secret {
+                        push_finding(mut findings, .SecretIndex { fn_name: fn_name.clone(), block: blk.id, detail: "SliceSub bounds" })
+                    }
+                    let bnd = taint_join(st_t, en_t)
+                    regs[dst.to_u64()] = match regs[src.to_u64()] {
+                        .Slice { len, elem, origin } => .Slice { len: taint_join(len, bnd), elem, origin }
+                        other => .Slice { len: bnd, elem: vt_flat(other) }
+                    }
+                }
+                .BufSlice { dst, place, start, end, writable, .. } => {
+                    let st_t = vt_flat(regs[start.to_u64()])
+                    let en_t = vt_flat(regs[end.to_u64()])
+                    if st_t is .Secret || en_t is .Secret {
+                        push_finding(mut findings, .SecretIndex { fn_name: fn_name.clone(), block: blk.id, detail: "BufSlice bounds" })
+                    }
+                    let pt = read_place_taint(fn_name, blk.id, slots.view_of(), regs.view_of(), place, mut findings)
+                    let bnd = taint_join(st_t, en_t)
+                    let orig: Option<u32> = if writable { .Some(place.root) } else { .None }
+                    regs[dst.to_u64()] = match pt {
+                        .Slice { len, elem, .. } => .Slice { len: taint_join(len, bnd), elem, origin: orig }
+                        other => .Slice { len: bnd, elem: vt_flat(other), origin: orig }
+                    }
+                }
+                .LoadLe { dst, src, index, .. } => {
+                    if vt_flat(regs[index.to_u64()]) is .Secret {
+                        push_finding(mut findings, .SecretIndex { fn_name: fn_name.clone(), block: blk.id, detail: "LoadLe index" })
+                    }
+                    let et = match regs[src.to_u64()] { .Slice { elem, .. } => elem, other => vt_flat(other) }
+                    regs[dst.to_u64()] = .Scalar { t: et }
+                }
+                .StoreLe { place, value, index, .. } => {
+                    if vt_flat(regs[index.to_u64()]) is .Secret {
+                        push_finding(mut findings, .SecretIndex { fn_name: fn_name.clone(), block: blk.id, detail: "StoreLe index" })
+                    }
+                    let vt = vt_flat(regs[value.to_u64()])
+                    let cur = read_place_taint(fn_name, blk.id, slots.view_of(), regs.view_of(), place, mut findings)
+                    let orig: Option<u32> = match cur { .Slice { origin, .. } => origin, _ => .None }
+                    let upd: ValTaint = match cur {
+                        .Slice { len, elem, origin } => .Slice { len, elem: taint_join(elem, vt), origin }
+                        other => .Scalar { t: taint_join(vt_flat(other), vt) }
+                    }
+                    write_place_taint(fn_name, blk.id, mut slots, regs.view_of(), place, upd, mut findings)
+                    if orig is .Some(os) && os.to_u64() < slots.len() {
+                        let oi = os.to_u64()
+                        slots[oi] = .Scalar { t: taint_join(vt_flat(slots[oi]), vt) }
+                    }
+                }
+                .SliceLen { dst, place } => {
+                    let pt = read_place_taint(fn_name, blk.id, slots.view_of(), regs.view_of(), place, mut findings)
+                    let lt = match pt { .Slice { len, .. } => len, other => vt_flat(other) }
+                    regs[dst.to_u64()] = .Scalar { t: lt }
+                }
+                .CheckBounds { index, .. } => {
+                    if vt_flat(regs[index.to_u64()]) is .Secret {
+                        push_finding(mut findings, .SecretIndex { fn_name: fn_name.clone(), block: blk.id, detail: "CheckBounds" })
+                    }
+                }
+                .Call { dst, callee, args } => {
+                    let avals: Vec<ValTaint> = []
+                    for a in args {
+                        match a {
+                            .ByValue { reg, .. } => avals.push(regs[reg.to_u64()].clone())
+                            .ByPlace { place, .. } => avals.push(read_place_taint(fn_name, blk.id, slots.view_of(), regs.view_of(), place, mut findings))
+                        }
+                    }
+                    let callee_args: Vec<ValTaint> = [match v {
+                        .Slice { len, elem, .. } => ValTaint.Slice { len, elem, origin: .None }
+                        other => other.clone()
+                    } for v in avals]
+                    let (cr, cout) = analyze_fn(m, labels, callee, callee_args.view_of(), depth + 1, mut findings)
+                    regs[dst.to_u64()] = cr
+                    for ai in 0..args.len() {
+                        if args[ai] is .ByPlace { place, convention } {
+                            if convention is .Inout {
+                                let prev_orig: Option<u32> = match avals[ai] { .Slice { origin, .. } => origin, _ => .None }
+                                write_place_taint(fn_name, blk.id, mut slots, regs.view_of(), place, cout[ai], mut findings)
+                                if prev_orig is .Some(os) && os.to_u64() < slots.len() {
+                                    let oi = os.to_u64()
+                                    slots[oi] = .Scalar { t: taint_join(vt_flat(slots[oi]), vt_flat(cout[ai])) }
+                                }
+                            }
+                        }
+                    }
+                }
+                other => {
+                    let nm = compiler.bir_op_name(other)
+                    push_finding(mut findings, .Unsupported { fn_name: fn_name.clone(), detail: "op $nm" })
+                }
+            }
+        }
+        let succs: Vec<u32> = []
+        match blk.term {
+            .Jump { target } => succs.push(target)
+            .Branch { cond, then_bb, else_bb, .. } => {
+                if vt_flat(regs[cond.to_u64()]) is .Secret {
+                    push_finding(mut findings, .SecretBranch { fn_name: fn_name.clone(), block: blk.id, in_contract: ic })
+                }
+                succs.push(then_bb)
+                succs.push(else_bb)
+            }
+            .Switch { discr, cases, default_bb, .. } => {
+                if vt_flat(regs[discr.to_u64()]) is .Secret {
+                    push_finding(mut findings, .SecretBranch { fn_name: fn_name.clone(), block: blk.id, in_contract: ic })
+                }
+                for cs in cases { succs.push(cs.block) }
+                succs.push(default_bb)
+            }
+            .Return { value, .. } => {
+                ret_t = vt_join(ret_t, regs[value.to_u64()])
+                for pi in 0..f.params.len() {
+                    out_params[pi] = vt_join(out_params[pi], slots[f.params[pi].slot.to_u64()])
+                }
+            }
+            .Trap { .. } => ()
+            .Interrupt { .. } => {
+                push_finding(mut findings, .Unsupported { fn_name: fn_name.clone(), detail: "Interrupt terminator" })
+            }
+        }
+        for sid in succs {
+            let .Some(sp) = find_block_pos(f, sid) else {
+                push_finding(mut findings, .Unsupported { fn_name: fn_name.clone(), detail: "missing block $sid" })
+                continue
+            }
+            let c1 = merge_state(mut in_slots[sp], slots.view_of())
+            let c2 = merge_state(mut in_regs[sp], regs.view_of())
+            let c3 = ic && !in_contract[sp]
+            if c3 { in_contract[sp] = true }
+            if !reached[sp] || c1 || c2 || c3 {
+                reached[sp] = true
+                work.push(sp)
+            }
+        }
+    }
+    (ret_t, out_params)
+}
+
+/// Run fail-closed BIR-level secret-taint analysis on `def` with caller-declared `params`.
+pub fn check_bir_taint(
+    m: compiler.BirModule,
+    labels: Map<u32, str>,
+    def: u32,
+    params: [ParamTaint],
+) -> TaintReport {
+    let pvals: Vec<ValTaint> = []
+    for p in params {
+        pvals.push(match p {
+            .Public => .Scalar { t: .Public }
+            .Secret => .Scalar { t: .Secret }
+            .Slice { len, elem } => .Slice { len, elem }
+        })
+    }
+    let findings: Vec<TaintFinding> = []
+    let (ret_taint, _) = analyze_fn(m, labels, def, pvals.view_of(), 0, mut findings)
+    TaintReport { fn_name: bir_label(labels, def), ret_taint, findings: move findings }
+}

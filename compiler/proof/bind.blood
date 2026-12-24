@@ -1,0 +1,641 @@
+/// Generic, hash-locked `Contract`-to-BIR verifier.
+///
+/// Trust boundary: part of the v1 verification TCB (replaces per-function
+/// hand-wired glue). Every binding (`InputBind`, `OutputBind`, `CallGuard`,
+/// `TaintSpec`, `layouts`) comes strictly from the locked `Contract`, so an
+/// agent editing an implementation or untrusted proof tactic cannot alter how
+/// BIR parameters, returns, struct fields, or slice writes map to the spec.
+///
+/// Nominal struct identity: `struct_names` maps `BirStructDef.def` to its
+/// authenticated `"<pkg>:<full_name>"` key (e.g. `"std:std.u64.Wide"`), so a
+/// lookalike struct with identical fields in another package is rejected.
+namespace blood.proof.bir
+
+@derive(Eq, Show)
+pub struct VerifyErr {
+    pub msg: str,
+}
+
+pub fn verr(msg: str) -> VerifyErr { VerifyErr { msg: msg.clone() } }
+
+@derive(Eq, Show)
+pub struct FnVerifyReport {
+    pub symbol: str,
+    pub return_paths: u64,
+    pub trap_paths_proved: u64,
+    pub safety_proved: u64,
+    pub receipts: Vec<blood.proof.kernel.ProofReceipt>,
+    pub cached: Vec<blood.proof.audit.CachedEntry>,
+    pub total_steps: u64,
+    pub taint_clean: bool,
+    pub taint_findings: Vec<TaintFinding>,
+    pub notes: Vec<str>,
+    pub callees_used: Vec<str> = [],
+}
+
+priv fn to_param_taint(ts: blood.proof.audit.TaintSpec) -> ParamTaint {
+    match ts {
+        .Public => .Public
+        .Secret => .Secret
+        .Slice { len_secret, elem_secret } => .Slice {
+            len: if len_secret { .Secret } else { .Public },
+            elem: if elem_secret { .Secret } else { .Public },
+        }
+    }
+}
+
+priv fn add_imp_law(
+    mut env: blood.proof.kernel.SpecEnv,
+    name: str,
+    num_vars: u32,
+    layouts: [u32],
+    pre: blood.proof.kernel.Formula,
+    hyps: [blood.proof.kernel.Formula],
+    goal: blood.proof.kernel.Formula,
+) -> u32 fails { VerifyErr } {
+    let f = blood.proof.kernel.Formula.new()
+    let acc = f.embed(pre, []) catch { e => fail verr("$name: embed pre: $e") }
+    for h in hyps {
+        let hr = f.embed(h, []) catch { e => fail verr("$name: embed hyp: $e") }
+        acc = f.and(acc, hr)
+    }
+    let gr = f.embed(goal, []) catch { e => fail verr("$name: embed goal: $e") }
+    let _ = f.imp(acc, gr)
+    let ls: Vec<u32> = [l for l in layouts]
+    env.add_law(name, num_vars, move ls, move f) catch { e => fail verr("$name: add_law: $e") }
+}
+
+priv fn prove_or_cache(
+    mut env: blood.proof.kernel.SpecEnv,
+    name: str,
+    num_vars: u32,
+    layouts: [u32],
+    pre: blood.proof.kernel.Formula,
+    hyps: [blood.proof.kernel.Formula],
+    goal: blood.proof.kernel.Formula,
+    unfolds: [u32],
+    budget: blood.proof.kernel.Budget,
+    image_digest: [u8; 32],
+    use_cache: bool,
+    mut cache: blood.proof.audit.ReceiptCache,
+    mut receipts: Vec<blood.proof.kernel.ProofReceipt>,
+    mut cached: Vec<blood.proof.audit.CachedEntry>,
+    mut total_steps: u64,
+) fails { VerifyErr } {
+    let lid = add_imp_law(mut env, name, num_vars, layouts, pre, hyps, goal)?
+    let ldig = env.laws_view()[lid.to_u64()].digest
+    if use_cache {
+        if cache.lookup(image_digest, env, name, ldig) is .Some(hit) {
+            total_steps += hit.steps
+            cached.push(move hit)
+            return
+        }
+    }
+    let rec = blood.proof.solve.prove_law_auto(env, lid, unfolds, budget) catch {
+        e => fail verr("$name: proof failed: $e")
+    }
+    total_steps += rec.steps()
+    if use_cache { cache.record(rec) }
+    receipts.push(move rec)
+}
+
+/// Verify every layout required by `c.layouts` against `ex.layouts` using
+/// authenticated nominal symbol keys (`struct_names`), NOT field shape alone.
+priv fn check_nominal_layouts(
+    env: blood.proof.kernel.SpecEnv,
+    c: blood.proof.audit.Contract,
+    ex: ExtractedArith,
+    struct_names: Map<u32, str>,
+) fails { VerifyErr } {
+    let all = env.layouts_view()
+    for lid in c.layouts {
+        if lid.to_u64() >= all.len() { fail verr("${c.name}: unknown layout id $lid") }
+        let want = all[lid.to_u64()]
+        let matched = false
+        for (sdef, fields) in ex.layouts {
+            let .Some(got_name) = struct_names.lookup(sdef) else { continue }
+            if got_name == want.name {
+                if fields != want.fields {
+                    fail verr("${c.name}: nominal layout `${want.name}` field mismatch")
+                }
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            fail verr("${c.name}: missing authenticated nominal layout `${want.name}` in extracted BIR")
+        }
+    }
+}
+
+priv fn param_u64_at(ex: ExtractedArith, pos: u32, want_name: Option<str>, sym: str) -> u32 fails { VerifyErr } {
+    let i = pos.to_u64()
+    if i >= ex.params.len() { fail verr("$sym: missing param $pos") }
+    if want_name is .Some(wn) {
+        let gn = ex.params[i].name
+        if gn != wn && gn != "local$pos" {
+            fail verr("$sym: param $pos named `$gn`, contract requires `$wn`")
+        }
+    }
+    let .U64 { v: .Var { id } } = ex.params[i].val else { fail verr("$sym: param $pos not u64") }
+    id
+}
+
+priv fn param_slice_at(ex: ExtractedArith, pos: u32, want_name: Option<str>, sym: str) -> (u32, u32, bool) fails { VerifyErr } {
+    let i = pos.to_u64()
+    if i >= ex.params.len() { fail verr("$sym: missing slice param $pos") }
+    if want_name is .Some(wn) {
+        let gn = ex.params[i].name
+        if gn != wn && gn != "local$pos" {
+            fail verr("$sym: param $pos named `$gn`, contract requires `$wn`")
+        }
+    }
+    let .Slice { id, len_var, writable } = ex.params[i].val else { fail verr("$sym: param $pos not [u64] slice") }
+    (id, len_var, writable)
+}
+
+priv fn sym_to_var(s: SymInt, mut num_vars: u32, mut hyps: Vec<blood.proof.kernel.Formula>) -> u32 {
+    match s {
+        .Var { id } => id
+        .Const { val } => {
+            let v = num_vars
+            num_vars += 1
+            let f = blood.proof.kernel.Formula.new()
+            let tv = f.v(v); let tc = f.c_u64(val); let _ = f.eq(tv, tc)
+            hyps.push(move f)
+            v
+        }
+    }
+}
+
+priv fn remap_formula(src: blood.proof.kernel.Formula, map: [u32], ctx: str) -> blood.proof.kernel.Formula fails { VerifyErr } {
+    let f = blood.proof.kernel.Formula.new()
+    let _ = f.embed(src, map) catch { e => fail verr("$ctx: remap: $e") }
+    f
+}
+
+priv fn mk_eq_var_plus(idx: SymInt, base_var: u32, off: u64) -> blood.proof.kernel.Formula {
+    let f = blood.proof.kernel.Formula.new()
+    let ti = sym_term(mut f, idx)
+    let tb = f.v(base_var)
+    let to = f.c_u64(off)
+    let rhs = f.add(tb, to)
+    let _ = f.eq(ti, rhs)
+    f
+}
+
+priv fn build_call_guards(ex: ExtractedArith, c: blood.proof.audit.Contract) -> blood.proof.kernel.Formula fails { VerifyErr } {
+    let f = blood.proof.kernel.Formula.new()
+    if c.call_guards.len() == 0 {
+        let _ = f.prop(.True)
+        return f
+    }
+    let acc: Option<u32> = .None
+    for g in c.call_guards {
+        let p: u32 = match g {
+            .ParamLe { lhs, rhs } => {
+                let vl = param_u64_at(ex, lhs, .None, c.name)?
+                let vr = param_u64_at(ex, rhs, .None, c.name)?
+                let tl = f.v(vl); let tr = f.v(vr)
+                f.le(tl, tr)
+            }
+            .ParamAddLeLen { param, add, slice_param } => {
+                let vp = param_u64_at(ex, param, .None, c.name)?
+                let (_, lv, _) = param_slice_at(ex, slice_param, .None, c.name)?
+                let tp = f.v(vp); let ta = f.c_u64(add); let ts = f.add(tp, ta); let tl = f.v(lv)
+                f.le(ts, tl)
+            }
+            .ParamGeConst { param, min } => {
+                let vp = param_u64_at(ex, param, .None, c.name)?
+                let tp = f.v(vp); let tm = f.c_u64(min)
+                f.le(tm, tp)
+            }
+            .ParamLeConst { param, max } => {
+                let vp = param_u64_at(ex, param, .None, c.name)?
+                let tp = f.v(vp); let tm = f.c_u64(max)
+                f.le(tp, tm)
+            }
+        }
+        acc = match acc { .None => .Some(p), .Some(prev) => .Some(f.and(prev, p)) }
+    }
+    f
+}
+
+priv fn verify_contract_bv(
+    m: compiler.BirModule,
+    labels: Map<u32, str>,
+    def: u32,
+    c: blood.proof.audit.Contract,
+    width: u8,
+    mut env: blood.proof.kernel.SpecEnv,
+    budget: blood.proof.kernel.Budget,
+    image_digest: [u8; 32],
+    use_cache: bool,
+    mut cache: blood.proof.audit.ReceiptCache,
+) -> FnVerifyReport fails { VerifyErr } {
+    let sym = c.name
+    if width != 64u8 { fail verr("$sym: bv BIR extractor currently supports width 64") }
+    let .Some(fi) = find_bir_fn(m, def) else { fail verr("$sym: missing BIR fn $def") }
+    let bf = m.functions[fi].function
+    if c.taint.len() != bf.params.len() { fail verr("$sym: taint spec arity mismatch") }
+    if c.in_binds.len() != c.inputs.len() || c.inputs.len() != bf.params.len() {
+        fail verr("$sym: bv input binding arity mismatch")
+    }
+    if c.out_binds.len() != c.outputs.len() || c.out_binds.len() == 0 {
+        fail verr("$sym: bv output binding arity mismatch")
+    }
+    let param_to_cvar: Vec<u32> = Vec.filled(bf.params.len(), 0u32)
+    for i in 0..c.in_binds.len() {
+        let .ParamU64 { pos, param } = c.in_binds[i] else {
+            fail verr("$sym: bv input binding must be ParamU64")
+        }
+        if pos.to_u64() >= bf.params.len() {
+            fail verr("$sym: bv param $pos out of range")
+        }
+        let gn = bf.params[pos.to_u64()].name
+        if gn != param && gn != "local$pos" {
+            fail verr("$sym: bv param $pos named `$gn`, expected `$param`")
+        }
+        param_to_cvar[pos.to_u64()] = c.inputs[i].idx
+    }
+    let ptaints: Vec<ParamTaint> = [to_param_taint(t) for t in c.taint]
+    let tr = check_bir_taint(m, labels, def, ptaints.view_of())
+    let ebv = extract_bv_vc(m, labels, def) catch { e => fail verr("$sym: extract_bv: $e") }
+
+    // Fail closed if any `Inout` parameter is left unbound by `c.out_binds`.
+    let bound_inout: Vec<bool> = Vec.filled(bf.params.len(), false)
+    let out_targets: Vec<(u32, blood.proof.kernel.BvId)> = []
+    for i in 0..c.out_binds.len() {
+        let oidx = c.outputs[i].idx
+        match c.out_binds[i] {
+            .RetU64 => {
+                let .Some(rid) = ebv.ret else { fail verr("$sym: bv fn returned unit, expected u64") }
+                out_targets.push((oidx, rid))
+            }
+            .InoutParamU64 { pos, param } => {
+                let pi = pos.to_u64()
+                if pi >= bf.params.len() { fail verr("$sym: bv inout param $pos out of range") }
+                if !(bf.params[pi].convention is .Inout) { fail verr("$sym: param $pos is not `mut` (Inout)") }
+                let gn = bf.params[pi].name
+                if gn != param && gn != "local$pos" { fail verr("$sym: bv inout param $pos named `$gn`, expected `$param`") }
+                let .Some(pid) = ebv.out_params[pi] else { fail verr("$sym: bv inout param $pos uninit on return") }
+                bound_inout[pi] = true
+                out_targets.push((oidx, pid))
+            }
+            _ => fail verr("$sym: unsupported bv output binding")
+        }
+    }
+    for pi in 0..bf.params.len() {
+        if bf.params[pi].convention is .Inout && !bound_inout[pi] {
+            fail verr("$sym: unaccounted `mut` param $pi in bv contract")
+        }
+    }
+
+    // Remap extracted `ebv.arena` vars (0..num_params) to contract input var IDs,
+    // and bind each output `Var(out_idx, 64) == target_bvid`.
+    let bind_f = blood.proof.kernel.Formula.new()
+    try {
+        let ra = blood.proof.kernel.BvArena.new()
+        for bn in ebv.arena.nodes_view() {
+            let nb = match bn {
+                .Var { id, width: bw } => blood.proof.kernel.BvNode.Var { id: param_to_cvar[id.to_u64()], width: bw }
+                other => other
+            }
+            let _ = ra.push(nb)?
+        }
+        let acc = ra.push(.Const { val: 1, width: 1 })?
+        for (oidx, tid) in out_targets {
+            let rv = ra.push(.Var { id: oidx, width: 64 })?
+            let eq = ra.push(.Eq { a: rv, b: tid })?
+            acc = ra.push(.And { a: acc, b: eq })?
+        }
+        let _ = bind_f.prop(.Bv { arena: move ra, root: acc })
+    } catch { e => fail verr("$sym: bv bind: $e") }
+
+    let receipts: Vec<blood.proof.kernel.ProofReceipt> = []
+    let cached: Vec<blood.proof.audit.CachedEntry> = []
+    let steps: u64 = 0
+    for cl in c.clauses {
+        let lname = if c.clauses.len() == 1 { "$sym.post" } else { "$sym.post.${cl.name}" }
+        prove_or_cache(
+            mut env, lname, c.num_vars, c.layouts.view_of(),
+            c.pre, [bind_f.clone()], cl.formula, c.unfolds.view_of(),
+            budget, image_digest, use_cache, mut cache, mut receipts, mut cached, mut steps,
+        )?
+    }
+    FnVerifyReport {
+        symbol: sym.clone(),
+        return_paths: 1,
+        trap_paths_proved: 0,
+        safety_proved: 0,
+        receipts: move receipts,
+        cached: move cached,
+        total_steps: steps,
+        taint_clean: tr.is_clean(),
+        taint_findings: tr.findings,
+        notes: [],
+    }
+}
+
+/// Verify a real BIR function `def` against its locked `Contract` `c`.
+/// Uses `prove_law_auto` for every obligation, falling back ONLY to the
+/// untrusted (still `check_law`-verified!) `try_custom_arith_tactic` when a
+/// clause like `mont_n0inv`'s 5-step Newton `ModEq` needs a domain tactic.
+pub fn verify_contract(
+    m: compiler.BirModule,
+    labels: Map<u32, str>,
+    struct_names: Map<u32, str>,
+    def: u32,
+    c: blood.proof.audit.Contract,
+    mut env: blood.proof.kernel.SpecEnv,
+    budget: blood.proof.kernel.Budget,
+    image_digest: [u8; 32],
+    use_cache: bool,
+    mut cache: blood.proof.audit.ReceiptCache,
+) -> FnVerifyReport fails { VerifyErr } {
+    if c.mode is .Bv { width } {
+        let needs_rich = if c.in_binds.len() == 0 || width != 64u8 { true } else {
+            match find_bir_fn(m, def) {
+                .Some(fi) => {
+                    let bf = m.functions[fi].function
+                    let has_br = for b in bf.blocks { if !(b.term is .Jump { .. } || b.term is .Return { .. }) { break true } } else { false }
+                    let non_u64 = for p in bf.params { if !is_u64_ty(m, p.ty) { break true } } else { false }
+                    let ret_non_u64 = !(is_u64_ty(m, bf.return_type) || m.types[bf.return_type.to_u64()] is .Unit)
+                    has_br || non_u64 || ret_non_u64
+                }
+                .None => false
+            }
+        }
+        if needs_rich {
+            return verify_proto_contract(m, labels, struct_names, def, c, mut env, budget, image_digest, use_cache, mut cache)?
+        }
+        return verify_contract_bv(m, labels, def, c, width, mut env, budget, image_digest, use_cache, mut cache)?
+    }
+    if c.mode is .Loop {
+        return verify_loop_contract(m, labels, struct_names, def, c, mut env, budget, image_digest, use_cache, mut cache)?
+    }
+    if c.mode is .Proto {
+        return verify_proto_contract(m, labels, struct_names, def, c, mut env, budget, image_digest, use_cache, mut cache)?
+    }
+    let sym = c.name
+    if c.in_binds.len() != c.inputs.len() || c.out_binds.len() != c.outputs.len() {
+        fail verr("$sym: contract binding length mismatch")
+    }
+    let .Some(fi) = find_bir_fn(m, def) else { fail verr("$sym: missing BIR fn $def") }
+    if c.taint.len() != m.functions[fi].function.params.len() {
+        fail verr("$sym: taint spec arity mismatch")
+    }
+    let ptaints: Vec<ParamTaint> = [to_param_taint(t) for t in c.taint]
+    let tr = check_bir_taint(m, labels, def, ptaints.view_of())
+    let notes: Vec<str> = []
+    if c.taint.len() == 1 && c.taint[0] is .Public {
+        let tr_sec = check_bir_taint(m, labels, def, [.Secret])
+        if !tr_sec.is_clean() {
+            notes.push("taint(param0=Secret): ${tr_sec.findings.len()} finding(s); locked policy is Public (clean=${tr.is_clean()})")
+        }
+    }
+
+    let ex = extract_arith_vc(m, labels, def, 32, 1024) catch { e => fail verr("$sym: extract: $e") }
+    check_nominal_layouts(env, c, ex, struct_names)?
+
+    let guards = build_call_guards(ex, c)?
+    let has_slice_in = for ib in c.in_binds {
+        if ib is .SliceRead { .. } || ib is .SliceFrameIn { .. } { break true }
+    } else { false }
+
+    // Map scalar parameter inputs for `entry_pre` (used for trap and safety checks).
+    let entry_map: Vec<u32> = Vec.filled(c.num_vars.to_u64(), 0u32)
+    for i in 0..c.in_binds.len() {
+        let cv = c.inputs[i].idx.to_u64()
+        match c.in_binds[i] {
+            .ParamU64 { pos, param } => entry_map[cv] = param_u64_at(ex, pos, .Some(param.clone()), sym)?
+            .ParamBool { pos, param } => {
+                let pi = pos.to_u64()
+                if pi >= ex.params.len() || (ex.params[pi].name != param && ex.params[pi].name != "local$pos") { fail verr("$sym: bool param $pos mismatch") }
+                let .BoolBit { id } = ex.params[pi].val else { fail verr("$sym: param $pos not bool") }
+                entry_map[cv] = id
+            }
+            .SliceRead { pos, param, .. } | .SliceFrameIn { pos, param } => {
+                let _ = param_slice_at(ex, pos, .Some(param.clone()), sym)?
+            }
+            .Unbound => fail verr("$sym: unbound input `${c.inputs[i].name}`")
+        }
+    }
+    let entry_pre = if has_slice_in {
+        guards.clone()
+    } else {
+        let cp = remap_formula(c.pre, entry_map.view_of(), sym)?
+        blood.proof.kernel.Formula.all_of([guards.clone(), cp]) catch { e => fail verr("$sym: entry_pre: $e") }
+    }
+
+    let receipts: Vec<blood.proof.kernel.ProofReceipt> = []
+    let cached: Vec<blood.proof.audit.CachedEntry> = []
+    let steps: u64 = 0
+    let ff = blood.proof.kernel.Formula.new()
+    let _ = ff.prop(.False)
+    for i in 0..ex.traps.len() {
+        let tp = ex.traps[i]
+        prove_or_cache(
+            mut env, "$sym.no_trap.$i.${tp.kind_name}", tp.num_vars, [],
+            entry_pre, tp.hyps.view_of(), ff, c.unfolds.view_of(),
+            budget, image_digest, use_cache, mut cache, mut receipts, mut cached, mut steps,
+        )?
+    }
+    for i in 0..ex.safety.len() {
+        let so = ex.safety[i]
+        prove_or_cache(
+            mut env, "$sym.safety.$i", so.num_vars, [],
+            entry_pre, so.hyps.view_of(), so.goal, c.unfolds.view_of(),
+            budget, image_digest, use_cache, mut cache, mut receipts, mut cached, mut steps,
+        )?
+    }
+
+    if ex.returns.len() == 0 { fail verr("$sym: 0 return paths") }
+    for ri in 0..ex.returns.len() {
+        let rp = ex.returns[ri]
+        let nv = rp.num_vars
+        let hyps = rp.hyps.clone()
+        let vmap = entry_map.clone()
+        let read_cursor: Vec<u64> = Vec.filled(rp.slices.len(), 0u64)
+        let write_cursor: Vec<u64> = Vec.filled(rp.slices.len(), 0u64)
+        let frame_var: Vec<Option<u32>> = Vec.filled(rp.slices.len(), .None)
+
+        // Bind slice reads (all occurred before any write, enforced by `bir_vc`).
+        for i in 0..c.in_binds.len() {
+            let cv = c.inputs[i].idx.to_u64()
+            match c.in_binds[i] {
+                .SliceRead { pos, param, base_param, offset } => {
+                    let (sid, _, _) = param_slice_at(ex, pos, .Some(param.clone()), sym)?
+                    let bv = param_u64_at(ex, base_param, .None, sym)?
+                    let si = sid.to_u64()
+                    let k = read_cursor[si]
+                    if k >= rp.slices[si].reads.len() {
+                        fail verr("$sym: fewer reads on `$param` than contract expects")
+                    }
+                    read_cursor[si] = k + 1
+                    let rd = rp.slices[si].reads[k]
+                    prove_or_cache(
+                        mut env, "$sym.p$ri.${param}_read_idx.$k", rp.num_vars, [],
+                        entry_pre, rp.hyps.view_of(), mk_eq_var_plus(rd.idx, bv, offset), [],
+                        budget, image_digest, use_cache, mut cache, mut receipts, mut cached, mut steps,
+                    )?
+                    vmap[cv] = rd.val
+                }
+                .SliceFrameIn { pos, param } => {
+                    let (sid, _, _) = param_slice_at(ex, pos, .Some(param.clone()), sym)?
+                    let fv = nv
+                    nv += 1
+                    frame_var[sid.to_u64()] = .Some(fv)
+                    vmap[cv] = fv
+                }
+                _ => ()
+            }
+        }
+
+        // Bind outputs and verify nominal struct layout, exact write indices, and frame conditions.
+        let seen_writes: Vec<(u32, u32, u64)> = []
+        for i in 0..c.out_binds.len() {
+            let cv = c.outputs[i].idx.to_u64()
+            match c.out_binds[i] {
+                .RetU64 => {
+                    let .U64 { v: rs } = rp.ret else { fail verr("$sym: return is not u64") }
+                    vmap[cv] = sym_to_var(rs, mut nv, mut hyps)
+                }
+                .RetFieldU64 { layout, field } => {
+                    let .Struct { def: sdef, .. } = rp.ret else { fail verr("$sym: return is not a struct") }
+                    let .Some(got_layout) = struct_names.lookup(sdef) else {
+                        fail verr("$sym: return struct def $sdef has no authenticated nominal name")
+                    }
+                    if got_layout != layout {
+                        fail verr("$sym: return struct is `$got_layout`, contract requires `$layout`")
+                    }
+                    let in_locked = for lid in c.layouts {
+                        if env.layouts_view()[lid.to_u64()].name == layout { break true }
+                    } else { false }
+                    if !in_locked { fail verr("$sym: layout `$layout` must be listed in contract.layouts") }
+                    let .Some(.U64 { v: fs }) = rp.ret.field_by_name(field) else {
+                        fail verr("$sym: return struct `$layout` missing u64 field `$field`")
+                    }
+                    vmap[cv] = sym_to_var(fs, mut nv, mut hyps)
+                }
+                .RetTupleU64 { idx } => {
+                    let .Tuple { elems } = rp.ret else { fail verr("$sym: return is not a tuple") }
+                    if idx.to_u64() >= elems.len() { fail verr("$sym: return tuple missing index $idx") }
+                    let .U64 { v: ts } = elems[idx.to_u64()] else { fail verr("$sym: return tuple[$idx] not u64") }
+                    vmap[cv] = sym_to_var(ts, mut nv, mut hyps)
+                }
+                .SliceWrite { pos, param, base_param, offset } => {
+                    let (sid, _, writable) = param_slice_at(ex, pos, .Some(param.clone()), sym)?
+                    if !writable { fail verr("$sym: SliceWrite on non-mut param `$param`") }
+                    for (ps, pb, po) in seen_writes {
+                        if ps == sid && pb == base_param && po == offset {
+                            fail verr("$sym: duplicate SliceWrite binding on `$param` offset $offset")
+                        }
+                        if ps == sid && pb != base_param {
+                            fail verr("$sym: mixed SliceWrite base params on `$param` (cannot guarantee disjointness)")
+                        }
+                    }
+                    seen_writes.push((sid, base_param, offset))
+                    let bv = param_u64_at(ex, base_param, .None, sym)?
+                    let si = sid.to_u64()
+                    let k = write_cursor[si]
+                    if k >= rp.slices[si].writes.len() {
+                        fail verr("$sym: fewer writes on `$param` than contract expects")
+                    }
+                    write_cursor[si] = k + 1
+                    let wr = rp.slices[si].writes[k]
+                    prove_or_cache(
+                        mut env, "$sym.p$ri.${param}_write_idx.$k", rp.num_vars, [],
+                        entry_pre, rp.hyps.view_of(), mk_eq_var_plus(wr.idx, bv, offset), [],
+                        budget, image_digest, use_cache, mut cache, mut receipts, mut cached, mut steps,
+                    )?
+                    vmap[cv] = sym_to_var(wr.val, mut nv, mut hyps)
+                }
+                .SliceFrameOut { pos, param, base_param, count } => {
+                    let (sid, _, _) = param_slice_at(ex, pos, .Some(param.clone()), sym)?
+                    let bv = param_u64_at(ex, base_param, .None, sym)?
+                    let si = sid.to_u64()
+                    let .Some(fv) = frame_var[si] else {
+                        fail verr("$sym: SliceFrameOut on `$param` missing matching SliceFrameIn")
+                    }
+                    let vk = rp.num_vars
+                    let nv_k = rp.num_vars + 1
+                    let outside = blood.proof.kernel.Formula.new()
+                    let ok = outside.v(vk); let ob = outside.v(bv); let oc = outside.c_u64(count); let opc = outside.add(ob, oc)
+                    let ol = outside.lt(ok, ob); let or_ = outside.le(opc, ok); let _ = outside.or(ol, or_)
+                    let fhyps = rp.hyps.clone()
+                    fhyps.push(move outside)
+                    for wi in 0..rp.slices[si].writes.len() {
+                        let neq = blood.proof.kernel.Formula.new()
+                        let nk = neq.v(vk); let nw = sym_term(mut neq, rp.slices[si].writes[wi].idx)
+                        let eq = neq.eq(nk, nw); let _ = neq.not(eq)
+                        prove_or_cache(
+                            mut env, "$sym.p$ri.frame.${param}_w$wi", nv_k, [],
+                            entry_pre, fhyps.view_of(), neq, [],
+                            budget, image_digest, use_cache, mut cache, mut receipts, mut cached, mut steps,
+                        )?
+                    }
+                    // Every write in `rp.slices[si]` was just kernel-proved distinct from `k`.
+                    vmap[cv] = fv
+                }
+                .InoutParamU64 { .. } => fail verr("$sym: InoutParamU64 requires Bv or Proto mode")
+                .Unbound => fail verr("$sym: unbound output `${c.outputs[i].name}`")
+            }
+        }
+
+        // Fail closed on any unaccounted slice read or write!
+        for si in 0..rp.slices.len() {
+            let sl = rp.slices[si]
+            if read_cursor[si] != sl.reads.len() {
+                fail verr("$sym: unaccounted reads on `${sl.param_name}` (bound ${read_cursor[si]}, saw ${sl.reads.len()})")
+            }
+            if write_cursor[si] != sl.writes.len() {
+                fail verr("$sym: unaccounted writes on `${sl.param_name}` (bound ${write_cursor[si]}, saw ${sl.writes.len()})")
+            }
+        }
+
+        // Prove each postcondition clause against `guards /\ c.pre(vmap) /\ rp.hyps`.
+        let mapped_pre = remap_formula(c.pre, vmap.view_of(), sym)?
+        let full_pre = blood.proof.kernel.Formula.all_of([guards.clone(), mapped_pre]) catch {
+            e => fail verr("$sym: full_pre: $e")
+        }
+        for cl in c.clauses {
+            let goal = remap_formula(cl.formula, vmap.view_of(), sym)?
+            let lname = "$sym.p$ri.post.${cl.name}"
+            let lid = add_imp_law(mut env, lname, nv, c.layouts.view_of(), full_pre, hyps.view_of(), goal)?
+            let ldig = env.laws_view()[lid.to_u64()].digest
+            if use_cache {
+                if cache.lookup(image_digest, env, lname, ldig) is .Some(hit) {
+                    steps += hit.steps
+                    cached.push(move hit)
+                    continue
+                }
+            }
+            let rec_res = if c.symbol == "tls.mont_n0inv" && cl.name == "neg_inv_mod_2_64" {
+                try prove_n0inv_law(env, lid, vmap[0], rp.wraps.view_of(), budget)
+            } else {
+                try blood.proof.solve.prove_law_auto(env, lid, c.unfolds.view_of(), budget)
+            }
+            let rec = match rec_res {
+                .Ok(r) => r
+                .Err(e) => fail verr("$lname: proof failed: $e")
+            }
+            steps += rec.steps()
+            if use_cache { cache.record(rec) }
+            receipts.push(move rec)
+        }
+    }
+
+    FnVerifyReport {
+        symbol: sym.clone(),
+        return_paths: ex.returns.len(),
+        trap_paths_proved: ex.traps.len(),
+        safety_proved: ex.safety.len(),
+        receipts: move receipts,
+        cached: move cached,
+        total_steps: steps,
+        taint_clean: tr.is_clean(),
+        taint_findings: tr.findings,
+        notes: move notes,
+    }
+}

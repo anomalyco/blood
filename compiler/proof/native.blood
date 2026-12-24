@@ -1,0 +1,975 @@
+/// Elaboration of native Blood contracts (`requires` / `ensures` on `DefFn`,
+/// `@verify.Secret` on parameters, and zero-runtime-cost `@verify.Contract(...)`
+/// marker structs) into hash-locked `blood.proof.audit.Contract`s.
+///
+/// Zero new keywords, zero parser edits, and zero wire-format changes: reads
+/// the exact stored `blood.Def` AST already resolved and typechecked by K2.
+/// Any unsupported expression, type, or attribute key fails closed with a
+/// concrete diagnostic string.
+namespace blood.proof.native
+
+@derive(Copy, Eq, Show)
+pub enum SpecModeHint {
+    Auto,
+    Arith,
+    Bv,
+}
+
+/// Parsed `@verify.Contract(...)` metadata attached to a marker `struct`.
+@derive(Eq, Show)
+pub struct NativeSpecMeta {
+    pub spec_name: str,
+    pub target_slot: u16,
+    pub pre_slot: Option<u16>,
+    pub post_slot: Option<u16>,
+    pub mode: SpecModeHint,
+    pub injective: bool,
+    pub relaxed: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct ElabErr {
+    pub msg: str,
+}
+
+priv fn eerr(msg: str) -> ElabErr { ElabErr { msg: msg.clone() } }
+
+/// Resolve a `std.meta.Def` inside `d` to its external slot index.
+pub fn external_slot(d: blood.Def, r: std.meta.Def) -> Option<u16> {
+    if r.id >= d.refs.len() { return .None }
+    match d.refs[r.id] {
+        .External { slot } => .Some(slot)
+        _ => .None
+    }
+}
+
+/// Parse a `@verify.Contract(...)` attribute from a `DefKind.Struct`, given the
+/// caller-authenticated slot index of `verify:verify.Contract` in `d`.
+pub fn parse_verify_spec_attr(
+    spec_name: str,
+    d: blood.Def,
+    spec_owner_slot: u16,
+) -> Option<NativeSpecMeta> fails { ElabErr } {
+    let .Struct { attrs, .. } = d.kind else { return .None }
+    let found: Option<NativeSpecMeta> = .None
+    for a in attrs {
+        if external_slot(d, a.owner) != .Some(spec_owner_slot) { continue }
+        if found is .Some(_) { fail eerr("$spec_name: duplicate `@verify.Contract` attribute") }
+        let target_slot: Option<u16> = .None
+        let pre_slot: Option<u16> = .None
+        let post_slot: Option<u16> = .None
+        let mode = SpecModeHint.Auto
+        let injective = false
+        let relaxed: Option<str> = .None
+        for arg in a.args {
+            if arg.key == "target" {
+                let .Fn { def } = arg.value else { fail eerr("$spec_name: `@verify.Contract(target: ...)` must name a function") }
+                let .Some(sl) = external_slot(d, def) else { fail eerr("$spec_name: `target` must be an external function") }
+                target_slot = .Some(sl)
+            } else if arg.key == "pre" {
+                let .Fn { def } = arg.value else { fail eerr("$spec_name: `@verify.Contract(pre: ...)` must name a function") }
+                let .Some(sl) = external_slot(d, def) else { fail eerr("$spec_name: `pre` must be an external function") }
+                pre_slot = .Some(sl)
+            } else if arg.key == "post" {
+                let .Fn { def } = arg.value else { fail eerr("$spec_name: `@verify.Contract(post: ...)` must name a function") }
+                let .Some(sl) = external_slot(d, def) else { fail eerr("$spec_name: `post` must be an external function") }
+                post_slot = .Some(sl)
+            } else if arg.key == "mode" {
+                let .Variant { name } = arg.value else { fail eerr("$spec_name: `mode` must be `.Arith` or `.Bv`") }
+                if name == "Arith" { mode = .Arith }
+                else if name == "Bv" { mode = .Bv }
+                else { fail eerr("$spec_name: unknown `mode: .$name` (expected `.Arith` or `.Bv`)") }
+            } else if arg.key == "injective" {
+                let .Bool { value } = arg.value else { fail eerr("$spec_name: `injective` must be a bool") }
+                injective = value
+            } else if arg.key == "relaxed" {
+                let .Str { value } = arg.value else { fail eerr("$spec_name: `relaxed` must be a non-empty reason string") }
+                if value.len() == 0 { fail eerr("$spec_name: `relaxed` reason must not be empty") }
+                relaxed = .Some(value.clone())
+            } else {
+                fail eerr("$spec_name: unknown `@verify.Contract` key `${arg.key}`")
+            }
+        }
+        let .Some(ts) = target_slot else { fail eerr("$spec_name: `@verify.Contract` requires `target: fn`") }
+        found = .Some(NativeSpecMeta { spec_name: spec_name.clone(), target_slot: ts, pre_slot, post_slot, mode, injective, relaxed })
+    }
+    found
+}
+
+/// Scalar shape of a supported parameter or return element (`0` = `bool`, `8/16/32/64` = `uN`).
+priv fn scalar_bits(d: blood.Def, ty: std.meta.Ty) -> Option<u8> {
+    if ty.id >= d.types.len() { return .None }
+    match d.types[ty.id] {
+        .Bool => .Some(0u8)
+        .Scalar { kind } => match kind {
+            .U8 => .Some(8u8)
+            .U16 => .Some(16u8)
+            .U32 => .Some(32u8)
+            .U64 => .Some(64u8)
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn domain_of_bits(w: u8) -> blood.proof.audit.VarDomain {
+    if w == 0u8 { .Bool }
+    else if w == 64u8 { .U64 }
+    else { .Range { lo: std.bigint.BigInt.zero(), hi: std.bigint.BigInt.from_u64(blood.proof.kernel.bv_mask(w)) } }
+}
+
+priv fn binder_ty(b: std.meta.Binder) -> (std.meta.Ty, bool) {
+    match b {
+        .View { ty } | .Move { ty } => (ty, false)
+        .Mut { ty } => (ty, true)
+    }
+}
+
+priv fn expr_uses_bitwise(d: blood.Def, e: std.meta.Expr, depth: u32) -> bool {
+    if depth > 64 || e.id >= d.exprs.len() { return false }
+    match d.exprs[e.id] {
+        .Unary { op, operand } => (op is .BitNot) || expr_uses_bitwise(d, operand, depth + 1)
+        .Binary { op, lhs, rhs } => match op {
+            .BitAnd | .BitOr | .BitXor | .Shl | .Shr => true
+            _ => expr_uses_bitwise(d, lhs, depth + 1) || expr_uses_bitwise(d, rhs, depth + 1)
+        }
+        .Let { value, body, .. } => expr_uses_bitwise(d, value, depth + 1) || expr_uses_bitwise(d, body, depth + 1)
+        .Block { has_tail, tail, .. } => has_tail && expr_uses_bitwise(d, tail, depth + 1)
+        .If { cond, then_branch, else_branch } =>
+            expr_uses_bitwise(d, cond, depth + 1) || expr_uses_bitwise(d, then_branch, depth + 1) || expr_uses_bitwise(d, else_branch, depth + 1)
+        .Quoted { expr, .. } | .Move { value: expr } => expr_uses_bitwise(d, expr, depth + 1)
+        .Call { args, .. } => for a in args { if expr_uses_bitwise(d, a.value, depth + 1) { break true } } else { false }
+        _ => false
+    }
+}
+
+priv fn lit_to_big(lit: std.meta.Literal) -> Option<std.bigint.BigInt> {
+    match lit {
+        .U8 { value } => .Some(std.bigint.BigInt.from_u64(value.to_u64()))
+        .U16 { value } => .Some(std.bigint.BigInt.from_u64(value.to_u64()))
+        .U32 { value } => .Some(std.bigint.BigInt.from_u64(value.to_u64()))
+        .U64 { value } => .Some(std.bigint.BigInt.from_u64(value))
+        .I8 { value } => .Some(std.bigint.BigInt.from_i64(value.to_i64()))
+        .I16 { value } => .Some(std.bigint.BigInt.from_i64(value.to_i64()))
+        .I32 { value } => .Some(std.bigint.BigInt.from_i64(value.to_i64()))
+        .I64 { value } => .Some(std.bigint.BigInt.from_i64(value))
+        .Int { high, low } => {
+            if high == 0 { .Some(std.bigint.BigInt.from_u64(low)) }
+            else {
+                let b64 = blood.proof.kernel.two_pow(64)
+                .Some(std.bigint.BigInt.from_i64(high).mul(b64).add(std.bigint.BigInt.from_u64(low)))
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn lit_to_u64(lit: std.meta.Literal) -> Option<u64> {
+    match lit {
+        .U8 { value } => .Some(value.to_u64())
+        .U16 { value } => .Some(value.to_u64())
+        .U32 { value } => .Some(value.to_u64())
+        .U64 { value } => .Some(value)
+        .Int { high: 0, low } => .Some(low)
+        _ => .None
+    }
+}
+
+priv fn parse_tuple_idx(s: str) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    let bs: [u8] = s
+    let acc: u64 = 0
+    for b in bs {
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10 + (b - '0').to_u64()
+        if acc > 64 { return .None }
+    }
+    .Some(acc)
+}
+
+@derive(Eq, Show)
+priv enum ABind {
+    Term { id: u32, is_big: bool = false },
+    BoolVar { var: u32 },
+    Prop { id: u32 },
+    Tuple { vars: Vec<(u32, u8)> },
+}
+
+priv struct ACtx {
+    pub d: blood.Def,
+    pub slot_names: Map<u16, str>,
+    pub const_vals: Map<u16, u64>,
+    pub dot_calls: Map<u32, str>,
+    pub env: Vec<(str, ABind)>,
+    pub sym: str,
+}
+
+priv fn expr_var_name(d: blood.Def, e: std.meta.Expr) -> Option<str> {
+    if e.id >= d.exprs.len() { return .None }
+    match d.exprs[e.id] {
+        .Local { name } => .Some(name.clone())
+        .Param { index } => .Some(blood.codec.expr_local_name(index.to_u64()))
+        _ => .None
+    }
+}
+
+priv fn call_member(dot_calls: Map<u32, str>, eid: u64, has_member: bool, member: str) -> str {
+    if has_member && member != "" { return member.clone() }
+    dot_calls.lookup(eid.to_u32()) ?? ""
+}
+
+priv fn a_lookup(cx: ACtx, name: str) -> Option<ABind> {
+    let i = cx.env.len()
+    while i > 0 {
+        i -= 1
+        if cx.env[i].0 == name { return .Some(cx.env[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn a_neg_prop(mut f: blood.proof.kernel.Formula, p: u32) -> u32 {
+    match f.props[p.to_u64()].clone() {
+        .True => f.prop(.False)
+        .False => f.prop(.True)
+        .Not { p: inner } => inner
+        .Lt { a, b } => f.le(b, a)
+        .Le { a, b } => f.lt(b, a)
+        .And { p: x, q: y } => { let nx = a_neg_prop(mut f, x); let ny = a_neg_prop(mut f, y); f.or(nx, ny) }
+        .Or { p: x, q: y } => { let nx = a_neg_prop(mut f, x); let ny = a_neg_prop(mut f, y); f.and(nx, ny) }
+        _ => f.not(p)
+    }
+}
+
+priv fn a_unwrap(d: blood.Def, e: std.meta.Expr) -> std.meta.Expr {
+    let cur = e
+    for _ in 0u64..16u64 {
+        if cur.id >= d.exprs.len() { break }
+        match d.exprs[cur.id] {
+            .Block { stmts, has_tail: true, tail } if stmts.len() == 0 => cur = tail
+            .Quoted { expr, .. } | .Move { value: expr } => cur = expr
+            _ => break
+        }
+    }
+    cur
+}
+
+priv fn a_is_bool_expr(cx: ACtx, e0: std.meta.Expr) -> bool {
+    let e = a_unwrap(cx.d, e0)
+    if e.id >= cx.d.exprs.len() { return false }
+    match cx.d.exprs[e.id] {
+        .Bool { .. } | .Lit { lit: .Bool { .. } } => true
+        .Unary { op: .Not, .. } => true
+        .Binary { op, .. } => match op { .And | .Or | .Eq | .Ne | .Lt | .Le | .Gt | .Ge => true, _ => false }
+        .Local { .. } | .Param { .. } => match expr_var_name(cx.d, e) {
+            .Some(name) => match a_lookup(cx, name) { .Some(.BoolVar { .. }) | .Some(.Prop { .. }) => true, _ => false }
+            .None => false
+        }
+        .Field { base, field } => {
+            let bu = a_unwrap(cx.d, base)
+            if expr_var_name(cx.d, bu) is .Some(name) {
+                if a_lookup(cx, name) is .Some(.Tuple { vars }) {
+                    if parse_tuple_idx(field) is .Some(k) && k < vars.len() { return vars[k].1 == 0u8 }
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn a_is_bigint(cx: ACtx, e0: std.meta.Expr, depth: u32) -> bool {
+    if depth > 64 { return false }
+    let e = a_unwrap(cx.d, e0)
+    if e.id >= cx.d.exprs.len() { return false }
+    match cx.d.exprs[e.id] {
+        .Local { .. } | .Param { .. } => match expr_var_name(cx.d, e) {
+            .Some(name) => match a_lookup(cx, name) { .Some(.Term { is_big, .. }) => is_big, _ => false }
+            .None => false
+        }
+        .Call { callee, has_member, member, args, .. } => {
+            let cname = match external_slot(cx.d, callee) { .Some(sl) => cx.slot_names.lookup(sl) ?? "", .None => "" }
+            if cname.starts_with("std.bigint.BigInt.") { return true }
+            let m = call_member(cx.dot_calls, e.id, has_member, member)
+            (m == "add" || m == "sub" || m == "mul" || m == "clone")
+                && args.len() >= 1 && a_is_bigint(cx, args[0].value, depth + 1)
+        }
+        _ => false
+    }
+}
+
+priv fn a_elab_term(mut cx: ACtx, mut f: blood.proof.kernel.Formula, e0: std.meta.Expr, depth: u32) -> u32 fails { ElabErr } {
+    if depth > 64 { fail eerr("${cx.sym}: contract expression too deep") }
+    let e = a_unwrap(cx.d, e0)
+    if e.id >= cx.d.exprs.len() { fail eerr("${cx.sym}: invalid expr id") }
+    match cx.d.exprs[e.id].clone() {
+        .Lit { lit } => {
+            if lit is .Bool { value } { return f.c_u64(if value { 1 } else { 0 }) }
+            let .Some(b) = lit_to_big(lit) else { fail eerr("${cx.sym}: unsupported literal in contract term") }
+            f.c_big(b)
+        }
+        .Bool { value } => f.c_u64(if value { 1 } else { 0 })
+        .Uint { value } | .LitU64 { value } => f.c_u64(value)
+        .Int { value } | .LitI64 { value } => f.c_big(std.bigint.BigInt.from_i64(value))
+        .Local { name } => match a_lookup(cx, name) {
+            .Some(.Term { id, .. }) => id
+            .Some(.BoolVar { var }) => f.v(var)
+            _ => fail eerr("${cx.sym}: unbound/non-integer local `$name` in contract term")
+        }
+        .Param { index } => match a_lookup(cx, blood.codec.expr_local_name(index.to_u64())) {
+            .Some(.Term { id, .. }) => id
+            .Some(.BoolVar { var }) => f.v(var)
+            _ => fail eerr("${cx.sym}: unbound param $index in contract term")
+        }
+        .Def { target, .. } => {
+            let .Some(sl) = external_slot(cx.d, target) else { fail eerr("${cx.sym}: unsupported def ref in contract") }
+            let .Some(cv) = cx.const_vals.lookup(sl) else { fail eerr("${cx.sym}: unbaked/non-uint const in contract") }
+            f.c_u64(cv)
+        }
+        .Field { base, field } => {
+            let bu = a_unwrap(cx.d, base)
+            let .Some(name) = expr_var_name(cx.d, bu) else { fail eerr("${cx.sym}: unsupported field access `.$field`") }
+            let .Some(.Tuple { vars }) = a_lookup(cx, name) else { fail eerr("${cx.sym}: `.$field` only supported on tuple return") }
+            let .Some(k) = parse_tuple_idx(field) else { fail eerr("${cx.sym}: bad tuple index `.$field`") }
+            if k >= vars.len() { fail eerr("${cx.sym}: tuple index `.$field` out of range") }
+            f.v(vars[k].0)
+        }
+        .Unary { op: .Neg, operand } => {
+            let t = a_elab_term(mut cx, mut f, operand, depth + 1)?
+            f.sub(f.c_u64(0), t)
+        }
+        .Binary { op, lhs, rhs } => {
+            let l = a_elab_term(mut cx, mut f, lhs, depth + 1)?
+            let r = a_elab_term(mut cx, mut f, rhs, depth + 1)?
+            match op {
+                .Add => f.add(l, r)
+                .Sub => f.sub(l, r)
+                .Mul => f.mul(l, r)
+                _ => fail eerr("${cx.sym}: unsupported binary op in arithmetic contract term (try `mode: .Bv` for bitwise ops)")
+            }
+        }
+        .Let { name, value, body, .. } => {
+            let ib = a_is_bigint(cx, value, depth + 1)
+            let tv = a_elab_term(mut cx, mut f, value, depth + 1)?
+            cx.env.push((name, .Term { id: tv, is_big: ib }))
+            let res = a_elab_term(mut cx, mut f, body, depth + 1)?
+            let _ = cx.env.pop() catch { std.NotFound => ("", ABind.Term { id: 0 }) }
+            res
+        }
+        .Call { callee, has_member, member, args, .. } => {
+            let cname = match external_slot(cx.d, callee) { .Some(sl) => cx.slot_names.lookup(sl) ?? "", .None => "" }
+            let mem = call_member(cx.dot_calls, e.id, has_member, member)
+            // Only `.to_u64()` (always widening on `u8/u16/u32/u64`) and authenticated `std.u*.to_u*`
+            // widenings are identity in `Z`; narrowing casts are rejected (use `mode: .Bv`).
+            let is_widen = args.len() == 1 && (
+                mem == "to_u64"
+                || cname == "std.u8.to_u16" || cname == "std.u8.to_u32" || cname == "std.u8.to_u64"
+                || cname == "std.u16.to_u32" || cname == "std.u16.to_u64"
+                || cname == "std.u32.to_u64" || cname == "std.u64.to_u64"
+                || cname == "std.bigint.BigInt.from_u64" || cname == "std.bigint.BigInt.from_i64"
+                || (mem == "clone" && a_is_bigint(cx, args[0].value, depth + 1))
+            )
+            if is_widen {
+                return a_elab_term(mut cx, mut f, args[0].value, depth + 1)?
+            }
+            if cname == "std.bigint.BigInt.zero" && args.len() == 0 { return f.c_u64(0) }
+            if cname == "std.bigint.BigInt.one" && args.len() == 0 { return f.c_u64(1) }
+            let recv_bi = args.len() == 2 && mem != "" && a_is_bigint(cx, args[0].value, depth + 1)
+            if (cname == "std.bigint.BigInt.add" || (recv_bi && mem == "add")) && args.len() == 2 {
+                let l = a_elab_term(mut cx, mut f, args[0].value, depth + 1)?
+                let r = a_elab_term(mut cx, mut f, args[1].value, depth + 1)?
+                return f.add(l, r)
+            }
+            if (cname == "std.bigint.BigInt.sub" || (recv_bi && mem == "sub")) && args.len() == 2 {
+                let l = a_elab_term(mut cx, mut f, args[0].value, depth + 1)?
+                let r = a_elab_term(mut cx, mut f, args[1].value, depth + 1)?
+                return f.sub(l, r)
+            }
+            if (cname == "std.bigint.BigInt.mul" || (recv_bi && mem == "mul")) && args.len() == 2 {
+                let l = a_elab_term(mut cx, mut f, args[0].value, depth + 1)?
+                let r = a_elab_term(mut cx, mut f, args[1].value, depth + 1)?
+                return f.mul(l, r)
+            }
+            fail eerr("${cx.sym}: unsupported call `$cname` (member `$mem`) in contract term")
+        }
+        _ => fail eerr("${cx.sym}: unsupported expression in arithmetic contract term")
+    }
+}
+
+priv fn a_elab_cmp(mut cx: ACtx, mut f: blood.proof.kernel.Formula, op: std.meta.BinOp, lhs0: std.meta.Expr, rhs0: std.meta.Expr, depth: u32) -> u32 fails { ElabErr } {
+    if depth > 64 { fail eerr("${cx.sym}: contract comparison too deep") }
+    let lhs = a_unwrap(cx.d, lhs0)
+    let rhs = a_unwrap(cx.d, rhs0)
+    // Lift `if c { t } else { e }` inside comparisons (e.g. `r == if x < lo { lo } else { x }`).
+    if lhs.id < cx.d.exprs.len() && cx.d.exprs[lhs.id] is .If { cond, then_branch, else_branch } {
+        let cp = a_elab_prop(mut cx, mut f, cond, depth + 1)?
+        let ncp = a_neg_prop(mut f, cp)
+        let tp = a_elab_cmp(mut cx, mut f, op, then_branch, rhs, depth + 1)?
+        let ep = a_elab_cmp(mut cx, mut f, op, else_branch, rhs, depth + 1)?
+        return f.or(f.and(cp, tp), f.and(ncp, ep))
+    }
+    if rhs.id < cx.d.exprs.len() && cx.d.exprs[rhs.id] is .If { cond, then_branch, else_branch } {
+        let cp = a_elab_prop(mut cx, mut f, cond, depth + 1)?
+        let ncp = a_neg_prop(mut f, cp)
+        let tp = a_elab_cmp(mut cx, mut f, op, lhs, then_branch, depth + 1)?
+        let ep = a_elab_cmp(mut cx, mut f, op, lhs, else_branch, depth + 1)?
+        return f.or(f.and(cp, tp), f.and(ncp, ep))
+    }
+    if (op is .Eq || op is .Ne) && (a_is_bool_expr(cx, lhs) || a_is_bool_expr(cx, rhs)) {
+        let lp = a_elab_prop(mut cx, mut f, lhs, depth + 1)?
+        let rp = a_elab_prop(mut cx, mut f, rhs, depth + 1)?
+        let nlp = a_neg_prop(mut f, lp)
+        let nrp = a_neg_prop(mut f, rp)
+        return if op is .Eq { f.or(f.and(lp, rp), f.and(nlp, nrp)) }
+            else { f.or(f.and(lp, nrp), f.and(nlp, rp)) }
+    }
+    let l = a_elab_term(mut cx, mut f, lhs, depth + 1)?
+    let r = a_elab_term(mut cx, mut f, rhs, depth + 1)?
+    match op {
+        .Eq => f.eq(l, r)
+        .Ne => f.or(f.lt(l, r), f.lt(r, l))
+        .Lt => f.lt(l, r)
+        .Le => f.le(l, r)
+        .Gt => f.lt(r, l)
+        .Ge => f.le(r, l)
+        _ => fail eerr("${cx.sym}: not a comparison op")
+    }
+}
+
+priv fn a_elab_prop(mut cx: ACtx, mut f: blood.proof.kernel.Formula, e0: std.meta.Expr, depth: u32) -> u32 fails { ElabErr } {
+    if depth > 64 { fail eerr("${cx.sym}: contract formula too deep") }
+    let e = a_unwrap(cx.d, e0)
+    if e.id >= cx.d.exprs.len() { fail eerr("${cx.sym}: invalid expr id") }
+    match cx.d.exprs[e.id].clone() {
+        .Bool { value } | .Lit { lit: .Bool { value } } => f.prop(if value { .True } else { .False })
+        .Local { .. } | .Param { .. } => {
+            let .Some(name) = expr_var_name(cx.d, e) else { fail eerr("${cx.sym}: bad var") }
+            match a_lookup(cx, name) {
+                .Some(.BoolVar { var }) => f.eq(f.v(var), f.c_u64(1))
+                .Some(.Prop { id }) => id
+                _ => fail eerr("${cx.sym}: expected bool local `$name`")
+            }
+        }
+        .Field { base, field } => {
+            let bu = a_unwrap(cx.d, base)
+            let .Some(name) = expr_var_name(cx.d, bu) else { fail eerr("${cx.sym}: unsupported bool field") }
+            let .Some(.Tuple { vars }) = a_lookup(cx, name) else { fail eerr("${cx.sym}: expected tuple") }
+            let .Some(k) = parse_tuple_idx(field) else { fail eerr("${cx.sym}: bad tuple index") }
+            if k >= vars.len() || vars[k].1 != 0u8 { fail eerr("${cx.sym}: tuple `.$field` not bool") }
+            f.eq(f.v(vars[k].0), f.c_u64(1))
+        }
+        .Unary { op: .Not, operand } => {
+            let ou = a_unwrap(cx.d, operand)
+            if expr_var_name(cx.d, ou) is .Some(name) {
+                if a_lookup(cx, name) is .Some(.BoolVar { var }) {
+                    return f.eq(f.v(var), f.c_u64(0))
+                }
+            }
+            let p = a_elab_prop(mut cx, mut f, operand, depth + 1)?
+            a_neg_prop(mut f, p)
+        }
+        .Binary { op, lhs, rhs } => match op {
+            .And => { let l = a_elab_prop(mut cx, mut f, lhs, depth + 1)?; let r = a_elab_prop(mut cx, mut f, rhs, depth + 1)?; f.and(l, r) }
+            .Or => { let l = a_elab_prop(mut cx, mut f, lhs, depth + 1)?; let r = a_elab_prop(mut cx, mut f, rhs, depth + 1)?; f.or(l, r) }
+            .Eq | .Ne | .Lt | .Le | .Gt | .Ge => a_elab_cmp(mut cx, mut f, op, lhs, rhs, depth + 1)?
+            _ => fail eerr("${cx.sym}: non-boolean binary op in contract proposition")
+        }
+        .If { cond, then_branch, else_branch } => {
+            let cp = a_elab_prop(mut cx, mut f, cond, depth + 1)?
+            let ncp = a_neg_prop(mut f, cp)
+            let tp = a_elab_prop(mut cx, mut f, then_branch, depth + 1)?
+            let ep = a_elab_prop(mut cx, mut f, else_branch, depth + 1)?
+            f.or(f.and(cp, tp), f.and(ncp, ep))
+        }
+        .Let { name, value, body, .. } => {
+            let bd: ABind = if a_is_bool_expr(cx, value) {
+                .Prop { id: a_elab_prop(mut cx, mut f, value, depth + 1)? }
+            } else {
+                let ib = a_is_bigint(cx, value, depth + 1)
+                .Term { id: a_elab_term(mut cx, mut f, value, depth + 1)?, is_big: ib }
+            }
+            cx.env.push((name, bd))
+            let res = a_elab_prop(mut cx, mut f, body, depth + 1)?
+            let _ = cx.env.pop() catch { std.NotFound => ("", ABind.Term { id: 0 }) }
+            res
+        }
+        _ => fail eerr("${cx.sym}: unsupported expression in arithmetic contract")
+    }
+}
+
+// --- Bitvector elaboration ---
+
+priv fn b_push(mut a: blood.proof.kernel.BvArena, n: blood.proof.kernel.BvNode, sym: str) -> blood.proof.kernel.BvId fails { ElabErr } {
+    a.push(n) catch { e => fail eerr("$sym: bv: $e") }
+}
+
+priv fn b_elab(
+    d: blood.Def,
+    const_vals: Map<u16, u64>,
+    dot_calls: Map<u32, str>,
+    mut env: Vec<(str, blood.proof.kernel.BvId, u8)>,
+    width: u8,
+    sym: str,
+    mut a: blood.proof.kernel.BvArena,
+    e0: std.meta.Expr,
+    depth: u32,
+) -> (blood.proof.kernel.BvId, u8, Option<u64>) fails { ElabErr } {
+    if depth > 64 { fail eerr("$sym: bv contract too deep") }
+    let e = a_unwrap(d, e0)
+    if e.id >= d.exprs.len() { fail eerr("$sym: invalid expr id") }
+    let mask = blood.proof.kernel.bv_mask(width)
+    match d.exprs[e.id].clone() {
+        .Bool { value } | .Lit { lit: .Bool { value } } => {
+            let v = if value { 1u64 } else { 0u64 }
+            (b_push(mut a, .Const { val: v, width: 1u8 }, sym)?, 1u8, .Some(v))
+        }
+        .Lit { lit } => {
+            let .Some(v) = lit_to_u64(lit) else { fail eerr("$sym: unsupported literal in bv contract") }
+            if v > mask { fail eerr("$sym: literal $v overflows u$width in bv contract") }
+            (b_push(mut a, .Const { val: v, width }, sym)?, width, .Some(v))
+        }
+        .Uint { value } | .LitU64 { value } => {
+            if value > mask { fail eerr("$sym: literal $value overflows u$width") }
+            (b_push(mut a, .Const { val: value, width }, sym)?, width, .Some(value))
+        }
+        .Int { value } | .LitI64 { value } if value >= 0 => {
+            let uv = value.to_u64()
+            if uv > mask { fail eerr("$sym: literal $uv overflows u$width") }
+            (b_push(mut a, .Const { val: uv, width }, sym)?, width, .Some(uv))
+        }
+        .Local { .. } | .Param { .. } => {
+            let .Some(name) = expr_var_name(d, e) else { fail eerr("$sym: bad var in bv contract") }
+            let i = env.len()
+            while i > 0 {
+                i -= 1
+                if env[i].0 == name { return (env[i].1, env[i].2, .None) }
+            }
+            fail eerr("$sym: unbound local `$name` in bv contract")
+        }
+        .Def { target, .. } => {
+            let .Some(sl) = external_slot(d, target) else { fail eerr("$sym: unsupported def in bv contract") }
+            let .Some(cv) = const_vals.lookup(sl) else { fail eerr("$sym: unbaked const in bv contract") }
+            if cv > mask { fail eerr("$sym: const $cv overflows u$width") }
+            (b_push(mut a, .Const { val: cv, width }, sym)?, width, .Some(cv))
+        }
+        .Unary { op, operand } => {
+            let (x, xw, _) = b_elab(d, const_vals, dot_calls, mut env, width, sym, mut a, operand, depth + 1)?
+            match op {
+                .Not | .BitNot => (b_push(mut a, .Not { a: x }, sym)?, xw, .None)
+                .Neg => {
+                    let z = b_push(mut a, .Const { val: 0, width: xw }, sym)?
+                    (b_push(mut a, .Sub { a: z, b: x }, sym)?, xw, .None)
+                }
+            }
+        }
+        .Binary { op, lhs, rhs } => {
+            let (l0, lw, _) = b_elab(d, const_vals, dot_calls, mut env, width, sym, mut a, lhs, depth + 1)?
+            let (r0, rw, rc) = b_elab(d, const_vals, dot_calls, mut env, width, sym, mut a, rhs, depth + 1)?
+            let (l, r, w) = if lw == rw { (l0, r0, lw) }
+                else if lw < rw { (b_push(mut a, .ZeroExt { a: l0, width: rw }, sym)?, r0, rw) }
+                else { (l0, b_push(mut a, .ZeroExt { a: r0, width: lw }, sym)?, lw) }
+            match op {
+                .Add => (b_push(mut a, .Add { a: l, b: r }, sym)?, w, .None)
+                .Sub => (b_push(mut a, .Sub { a: l, b: r }, sym)?, w, .None)
+                .BitAnd | .And => (b_push(mut a, .And { a: l, b: r }, sym)?, w, .None)
+                .BitOr | .Or => (b_push(mut a, .Or { a: l, b: r }, sym)?, w, .None)
+                .BitXor => (b_push(mut a, .Xor { a: l, b: r }, sym)?, w, .None)
+                .Shl => {
+                    let .Some(amt) = rc else { fail eerr("$sym: non-const `<<` in bv contract") }
+                    if amt >= w.to_u64() { fail eerr("$sym: `<< $amt` out of range for u$w") }
+                    (b_push(mut a, .Shl { a: l, amt: amt.to_u8() }, sym)?, w, .None)
+                }
+                .Shr => {
+                    let .Some(amt) = rc else { fail eerr("$sym: non-const `>>` in bv contract") }
+                    if amt >= w.to_u64() { fail eerr("$sym: `>> $amt` out of range for u$w") }
+                    (b_push(mut a, .Lshr { a: l, amt: amt.to_u8() }, sym)?, w, .None)
+                }
+                .Eq => (b_push(mut a, .Eq { a: l, b: r }, sym)?, 1u8, .None)
+                .Ne => { let eq = b_push(mut a, .Eq { a: l, b: r }, sym)?; (b_push(mut a, .Not { a: eq }, sym)?, 1u8, .None) }
+                .Lt => (b_push(mut a, .Ult { a: l, b: r }, sym)?, 1u8, .None)
+                .Gt => (b_push(mut a, .Ult { a: r, b: l }, sym)?, 1u8, .None)
+                .Le => { let g = b_push(mut a, .Ult { a: r, b: l }, sym)?; (b_push(mut a, .Not { a: g }, sym)?, 1u8, .None) }
+                .Ge => { let lt = b_push(mut a, .Ult { a: l, b: r }, sym)?; (b_push(mut a, .Not { a: lt }, sym)?, 1u8, .None) }
+                _ => fail eerr("$sym: unsupported binary op in bv contract (mul/div/rem require `mode: .Arith`)")
+            }
+        }
+        .If { cond, then_branch, else_branch } => {
+            let (c, cw, _) = b_elab(d, const_vals, dot_calls, mut env, width, sym, mut a, cond, depth + 1)?
+            if cw != 1u8 { fail eerr("$sym: `if` cond must be bool") }
+            let (t, tw, _) = b_elab(d, const_vals, dot_calls, mut env, width, sym, mut a, then_branch, depth + 1)?
+            let (el, ew, _) = b_elab(d, const_vals, dot_calls, mut env, width, sym, mut a, else_branch, depth + 1)?
+            if tw != ew { fail eerr("$sym: `if` branch width mismatch") }
+            (b_push(mut a, .Ite { cond: c, t, e: el }, sym)?, tw, .None)
+        }
+        .Let { name, value, body, .. } => {
+            let (v, vw, _) = b_elab(d, const_vals, dot_calls, mut env, width, sym, mut a, value, depth + 1)?
+            env.push((name, v, vw))
+            let res = b_elab(d, const_vals, dot_calls, mut env, width, sym, mut a, body, depth + 1)?
+            let _ = env.pop() catch { std.NotFound => ("", v, 1u8) }
+            res
+        }
+        .Call { has_member, member, args, .. } if args.len() == 1 => {
+            let mem = call_member(dot_calls, e.id, has_member, member)
+            let tw: u8 = if mem == "to_u8" { 8u8 } else if mem == "to_u16" { 16u8 } else if mem == "to_u32" { 32u8 } else if mem == "to_u64" { 64u8 }
+                else { fail eerr("$sym: unsupported call `.$mem` in bv contract") }
+            let (x, xw, xc) = b_elab(d, const_vals, dot_calls, mut env, width, sym, mut a, args[0].value, depth + 1)?
+            if tw < xw {
+                let tr = b_push(mut a, .Trunc { a: x, width: tw }, sym)?
+                let ex = b_push(mut a, .ZeroExt { a: tr, width: xw }, sym)?
+                let nc: Option<u64> = match xc { .Some(v) => .Some(v & blood.proof.kernel.bv_mask(tw)), .None => .None }
+                (ex, xw, nc)
+            } else {
+                (x, xw, xc)
+            }
+        }
+        _ => fail eerr("$sym: unsupported expression in bv contract")
+    }
+}
+
+/// Optional standalone predicate function (`pre` or `post`) from `@verify.Contract`.
+pub struct PredDef {
+    pub def: blood.Def,
+    pub slot_names: Map<u16, str>,
+    pub const_vals: Map<u16, u64>,
+    pub dot_calls: Map<u32, str> = Map.new(),
+    pub secret_slot: Option<u16>,
+}
+
+priv fn b_make_env(
+    mut a: blood.proof.kernel.BvArena,
+    in_bits: [u8],
+    out_bits: [u8],
+    outputs: [blood.proof.audit.NamedVar],
+    max_w: u8,
+    include_out: bool,
+    sym: str,
+) -> Vec<(str, blood.proof.kernel.BvId, u8)> fails { ElabErr } {
+    let ev: Vec<(str, blood.proof.kernel.BvId, u8)> = []
+    for i in 0..in_bits.len() {
+        let v = b_push(mut a, .Var { id: i.to_u32(), width: max_w }, sym)?
+        let nm = blood.codec.expr_local_name(i)
+        if in_bits[i] == 0u8 {
+            ev.push((nm, b_push(mut a, .Trunc { a: v, width: 1u8 }, sym)?, 1u8))
+        } else {
+            ev.push((nm, v, max_w))
+        }
+    }
+    if include_out {
+        for k in 0..out_bits.len() {
+            let oi = outputs[k].idx
+            let v = b_push(mut a, .Var { id: oi, width: max_w }, sym)?
+            let nm = blood.codec.expr_local_name(in_bits.len() + k)
+            if out_bits[k] == 0u8 {
+                ev.push((nm, b_push(mut a, .Trunc { a: v, width: 1u8 }, sym)?, 1u8))
+            } else {
+                ev.push((nm, v, max_w))
+            }
+        }
+    }
+    ev
+}
+
+priv fn a_conjoin_bool_outs(mut qf: blood.proof.kernel.Formula, root: u32, out_bits: [u8], outputs: [blood.proof.audit.NamedVar]) -> u32 {
+    let acc = root
+    for k in 0..out_bits.len() {
+        if out_bits[k] == 0u8 {
+            let tv = qf.v(outputs[k].idx)
+            let rng = qf.and(qf.le(qf.c_u64(0), tv), qf.le(tv, qf.c_u64(1)))
+            acc = qf.and(acc, rng)
+        }
+    }
+    acc
+}
+
+priv fn param_is_secret(d: blood.Def, p: blood.Param, secret_slot: Option<u16>) -> bool {
+    let .Some(ss) = secret_slot else { return false }
+    for a in p.attrs { if external_slot(d, a.owner) == .Some(ss) { return true } }
+    false
+}
+
+/// Elaborate a target function's `requires`/`ensures` (plus optional `@verify.Contract`
+/// `pre`/`post` predicates and options) into a `blood.proof.audit.Contract`.
+pub fn elaborate_native_contract(
+    sym: str,
+    target: PredDef,
+    extra_pre: Option<PredDef>,
+    extra_post: Option<PredDef>,
+    mode_hint: SpecModeHint,
+    injective: bool,
+    relaxed: Option<str>,
+) -> blood.proof.audit.Contract fails { ElabErr } {
+    let .Fn { func } = target.def.kind else { fail eerr("$sym: target is not a function") }
+    if func.type_params.len() > 0 { fail eerr("$sym: generic functions are not yet supported by `blood prove`") }
+    if func.errors.len() > 0 { fail eerr("$sym: native `ensures` on `fails` functions is not yet supported") }
+    if func.services.len() > 0 { fail eerr("$sym: function has `needs` (only pure functions can be proved)") }
+    if func.post.len() == 0 && extra_post is .None {
+        fail eerr("$sym: no formal contract (add `ensures { r => ... }` or `@verify.Contract(target: $sym, post: ...)`)")
+    }
+
+    let inputs: Vec<blood.proof.audit.NamedVar> = []
+    let in_binds: Vec<blood.proof.audit.InputBind> = []
+    let in_bits: Vec<u8> = []
+    let in_mut: Vec<u32> = []
+    let taint: Vec<blood.proof.audit.TaintSpec> = []
+    let max_w: u8 = 8u8
+    for i in 0..func.params.len() {
+        let p = func.params[i]
+        let (ty, is_mut) = binder_ty(p.binder)
+        let .Some(w) = scalar_bits(target.def, ty) else {
+            fail eerr("$sym: param $i must be bool/u8/u16/u32/u64 for native contract elaboration")
+        }
+        if w > max_w { max_w = w }
+        let idx = i.to_u32()
+        let pname = "local$i"
+        inputs.push(blood.proof.audit.NamedVar { name: "arg$i", idx, domain: domain_of_bits(w) })
+        in_binds.push(if w == 0u8 { .ParamBool { pos: idx, param: pname } } else { .ParamU64 { pos: idx, param: pname } })
+        in_bits.push(w)
+        if is_mut { in_mut.push(idx) }
+        let sec = param_is_secret(target.def, p, target.secret_slot)
+        taint.push(if sec { .Secret } else { .Public })
+    }
+    if extra_post is .Some(ep) {
+        if ep.def.kind is .Fn { func: pf } {
+            if pf.services.len() > 0 || pf.errors.len() > 0 { fail eerr("$sym: `@verify.Contract` `post` must be pure and infallible") }
+            for i in 0..func.params.len() {
+                if i < pf.params.len() && param_is_secret(ep.def, pf.params[i], ep.secret_slot) {
+                    taint[i] = .Secret
+                }
+            }
+        }
+    }
+
+    let outputs: Vec<blood.proof.audit.NamedVar> = []
+    let out_binds: Vec<blood.proof.audit.OutputBind> = []
+    let out_bits: Vec<u8> = []
+    let next_v: u32 = func.params.len().to_u32()
+    let ret_is_tuple = false
+    let ret_tuple_vars: Vec<(u32, u8)> = []
+    let ret_node = target.def.types[func.ret.id]
+    match ret_node {
+        .Unit => {
+            if in_mut.len() == 0 { fail eerr("$sym: `()`-returning function has no `mut` outputs to specify") }
+            for mp in in_mut {
+                let w = in_bits[mp.to_u64()]
+                outputs.push(blood.proof.audit.NamedVar { name: "arg${mp}_out", idx: next_v, domain: domain_of_bits(w) })
+                out_binds.push(.InoutParamU64 { pos: mp, param: "local$mp" })
+                out_bits.push(w)
+                next_v += 1
+            }
+        }
+        .Tuple { items } => {
+            if in_mut.len() > 0 { fail eerr("$sym: tuple return + `mut` params not yet combined") }
+            ret_is_tuple = true
+            for k in 0..items.len() {
+                let .Some(w) = scalar_bits(target.def, items[k]) else {
+                    fail eerr("$sym: tuple return elem $k must be bool/u8/u16/u32/u64")
+                }
+                if w > max_w { max_w = w }
+                outputs.push(blood.proof.audit.NamedVar { name: "ret_$k", idx: next_v, domain: domain_of_bits(w) })
+                out_binds.push(.RetTupleU64 { idx: k.to_u32() })
+                out_bits.push(w)
+                ret_tuple_vars.push((next_v, w))
+                next_v += 1
+            }
+        }
+        _ => {
+            if in_mut.len() > 0 { fail eerr("$sym: scalar return + `mut` params not yet combined") }
+            let .Some(w) = scalar_bits(target.def, func.ret) else {
+                fail eerr("$sym: return type must be bool/u8/u16/u32/u64 or tuple thereof")
+            }
+            if w > max_w { max_w = w }
+            outputs.push(blood.proof.audit.NamedVar { name: "ret", idx: next_v, domain: domain_of_bits(w) })
+            out_binds.push(.RetU64)
+            out_bits.push(w)
+            next_v += 1
+        }
+    }
+
+    let use_bv = match mode_hint {
+        .Bv => true
+        .Arith => false
+        .Auto => {
+            let hit = for e in func.pre { if expr_uses_bitwise(target.def, e, 0) { break true } } else { false }
+            let hit2 = hit || (for e in func.post { if expr_uses_bitwise(target.def, e, 0) { break true } } else { false })
+            let hit3 = hit2 || match extra_post {
+                .Some(ep) => match ep.def.kind { .Fn { func: pf } => expr_uses_bitwise(ep.def, pf.body, 0), _ => false }
+                .None => false
+            }
+            hit3 || match extra_pre {
+                .Some(ep) => match ep.def.kind { .Fn { func: pf } => expr_uses_bitwise(ep.def, pf.body, 0), _ => false }
+                .None => false
+            }
+        }
+    }
+    if use_bv && ret_is_tuple { fail eerr("$sym: tuple return requires `mode: .Arith`") }
+
+    let cat: blood.proof.audit.Categoricity = match relaxed {
+        .Some(reason) => .Relaxed { reason: reason.clone() }
+        .None => .Unique
+    }
+    let inj: Option<blood.proof.audit.InjectivitySpec> = if injective {
+        .Some(blood.proof.audit.InjectivitySpec {
+            key_inputs: [iv.idx for iv in inputs],
+            fixed_inputs: [],
+            match_outputs: [ov.idx for ov in outputs],
+        })
+    } else { .None }
+
+    if use_bv {
+        let pa = blood.proof.kernel.BvArena.new()
+        let pacc = b_push(mut pa, .Const { val: 1, width: 1u8 }, sym)?
+        for i in 0..in_bits.len() {
+            let w = in_bits[i]
+            let eff = if w == 0u8 { 1u8 } else { w }
+            if eff < max_w {
+                let v = b_push(mut pa, .Var { id: i.to_u32(), width: max_w }, sym)?
+                let lim = b_push(mut pa, .Const { val: 1u64 << eff.to_u64(), width: max_w }, sym)?
+                let lt = b_push(mut pa, .Ult { a: v, b: lim }, sym)?
+                pacc = b_push(mut pa, .And { a: pacc, b: lt }, sym)?
+            }
+        }
+        for pe in func.pre {
+            let ev = b_make_env(mut pa, in_bits.view_of(), out_bits.view_of(), outputs.view_of(), max_w, false, sym)?
+            let (pid, pw, _) = b_elab(target.def, target.const_vals, target.dot_calls, mut ev, max_w, sym, mut pa, pe, 0)?
+            if pw != 1u8 { fail eerr("$sym: `requires` must be bool") }
+            pacc = b_push(mut pa, .And { a: pacc, b: pid }, sym)?
+        }
+        if extra_pre is .Some(ep) {
+            let .Fn { func: pf } = ep.def.kind else { fail eerr("$sym: `pre` is not a function") }
+            if pf.params.len() != inputs.len() { fail eerr("$sym: `pre` arity ${pf.params.len()} != ${inputs.len()}") }
+            let ev = b_make_env(mut pa, in_bits.view_of(), out_bits.view_of(), outputs.view_of(), max_w, false, sym)?
+            let (pid, pw, _) = b_elab(ep.def, ep.const_vals, ep.dot_calls, mut ev, max_w, sym, mut pa, pf.body, 0)?
+            if pw != 1u8 { fail eerr("$sym: `pre` must return bool") }
+            pacc = b_push(mut pa, .And { a: pacc, b: pid }, sym)?
+        }
+        let pre_f = blood.proof.kernel.Formula.new()
+        let _ = pre_f.prop(.Bv { arena: move pa, root: pacc })
+
+        let clauses: Vec<blood.proof.audit.NamedClause> = []
+        for ci in 0..func.post.len() {
+            let qa = blood.proof.kernel.BvArena.new()
+            let ev = b_make_env(mut qa, in_bits.view_of(), out_bits.view_of(), outputs.view_of(), max_w, true, sym)?
+            let (qid, qw, _) = b_elab(target.def, target.const_vals, target.dot_calls, mut ev, max_w, sym, mut qa, func.post[ci], 0)?
+            if qw != 1u8 { fail eerr("$sym: `ensures` must be bool") }
+            let qroot = qid
+            if ci == 0 {
+                for k in 0..out_bits.len() {
+                    let eff = if out_bits[k] == 0u8 { 1u8 } else { out_bits[k] }
+                    if eff < max_w {
+                        let v = b_push(mut qa, .Var { id: outputs[k].idx, width: max_w }, sym)?
+                        let lim = b_push(mut qa, .Const { val: 1u64 << eff.to_u64(), width: max_w }, sym)?
+                        qroot = b_push(mut qa, .And { a: qroot, b: b_push(mut qa, .Ult { a: v, b: lim }, sym)? }, sym)?
+                    }
+                }
+            }
+            let qf = blood.proof.kernel.Formula.new(); let _ = qf.prop(.Bv { arena: move qa, root: qroot })
+            clauses.push(blood.proof.audit.NamedClause { name: "ensures_$ci", formula: move qf })
+        }
+        if extra_post is .Some(ep) {
+            let .Fn { func: pf } = ep.def.kind else { fail eerr("$sym: `post` is not a function") }
+            if pf.params.len() != inputs.len() + outputs.len() {
+                fail eerr("$sym: `post` arity ${pf.params.len()} != ${inputs.len() + outputs.len()} (params + outputs)")
+            }
+            let qa = blood.proof.kernel.BvArena.new()
+            let ev = b_make_env(mut qa, in_bits.view_of(), out_bits.view_of(), outputs.view_of(), max_w, true, sym)?
+            let (qid, qw, _) = b_elab(ep.def, ep.const_vals, ep.dot_calls, mut ev, max_w, sym, mut qa, pf.body, 0)?
+            if qw != 1u8 { fail eerr("$sym: `post` must return bool") }
+            let qroot = qid
+            if clauses.len() == 0 {
+                for k in 0..out_bits.len() {
+                    let eff = if out_bits[k] == 0u8 { 1u8 } else { out_bits[k] }
+                    if eff < max_w {
+                        let v = b_push(mut qa, .Var { id: outputs[k].idx, width: max_w }, sym)?
+                        let lim = b_push(mut qa, .Const { val: 1u64 << eff.to_u64(), width: max_w }, sym)?
+                        qroot = b_push(mut qa, .And { a: qroot, b: b_push(mut qa, .Ult { a: v, b: lim }, sym)? }, sym)?
+                    }
+                }
+            }
+            let qf = blood.proof.kernel.Formula.new(); let _ = qf.prop(.Bv { arena: move qa, root: qroot })
+            clauses.push(blood.proof.audit.NamedClause { name: "spec_post", formula: move qf })
+        }
+        return blood.proof.audit.Contract {
+            name: sym.clone(), symbol: sym.clone(), mode: .Bv { width: max_w },
+            categoricity: cat, injectivity: inj, num_vars: next_v,
+            inputs, outputs, in_binds, out_binds, taint, pre: move pre_f, clauses, layouts: [],
+        }
+    }
+
+    // Arithmetic (`Z` / `ContractMode.Proto`) elaboration.
+    let pre_f = blood.proof.kernel.Formula.new()
+    let p_env: Vec<(str, ABind)> = []
+    let p_acc = pre_f.prop(.True)
+    for i in 0..in_bits.len() {
+        let vi = i.to_u32()
+        let w = in_bits[i]
+        let hi = if w == 0u8 { 1u64 } else { blood.proof.kernel.bv_mask(w) }
+        let tv = pre_f.v(vi)
+        let rng = pre_f.and(pre_f.le(pre_f.c_u64(0), tv), pre_f.le(tv, pre_f.c_u64(hi)))
+        p_acc = if i == 0 { rng } else { pre_f.and(p_acc, rng) }
+        let nm = blood.codec.expr_local_name(i)
+        p_env.push((nm, if w == 0u8 { ABind.BoolVar { var: vi } } else { ABind.Term { id: tv } }))
+    }
+    if func.pre.len() > 0 {
+        let cx = ACtx { d: target.def.clone(), slot_names: target.slot_names.clone(), const_vals: target.const_vals.clone(), dot_calls: target.dot_calls.clone(), env: p_env.clone(), sym: sym.clone() }
+        for pe in func.pre {
+            let pp = a_elab_prop(mut cx, mut pre_f, pe, 0)?
+            p_acc = pre_f.and(p_acc, pp)
+        }
+    }
+    if extra_pre is .Some(ep) {
+        let .Fn { func: pf } = ep.def.kind else { fail eerr("$sym: `pre` is not a function") }
+        if pf.params.len() != inputs.len() { fail eerr("$sym: `pre` arity ${pf.params.len()} != ${inputs.len()}") }
+        let cx = ACtx { d: ep.def.clone(), slot_names: ep.slot_names.clone(), const_vals: ep.const_vals.clone(), dot_calls: ep.dot_calls.clone(), env: p_env, sym: sym.clone() }
+        let pp = a_elab_prop(mut cx, mut pre_f, pf.body, 0)?
+        p_acc = pre_f.and(p_acc, pp)
+    }
+    pre_f.root = p_acc
+
+    let clauses: Vec<blood.proof.audit.NamedClause> = []
+    for ci in 0..func.post.len() {
+        let qf = blood.proof.kernel.Formula.new()
+        let qenv: Vec<(str, ABind)> = []
+        for i in 0..in_bits.len() {
+            let nm = blood.codec.expr_local_name(i)
+            qenv.push((nm, if in_bits[i] == 0u8 { ABind.BoolVar { var: i.to_u32() } } else { ABind.Term { id: qf.v(i.to_u32()) } }))
+        }
+        let rnm = blood.codec.expr_local_name(in_bits.len())
+        if ret_is_tuple {
+            qenv.push((rnm, .Tuple { vars: ret_tuple_vars.clone() }))
+        } else if out_bits.len() == 1 {
+            qenv.push((rnm, if out_bits[0] == 0u8 { .BoolVar { var: outputs[0].idx } } else { .Term { id: qf.v(outputs[0].idx) } }))
+        }
+        let cx = ACtx { d: target.def.clone(), slot_names: target.slot_names.clone(), const_vals: target.const_vals.clone(), dot_calls: target.dot_calls.clone(), env: move qenv, sym: sym.clone() }
+        let qr = a_elab_prop(mut cx, mut qf, func.post[ci], 0)?
+        qf.root = if ci == 0 { a_conjoin_bool_outs(mut qf, qr, out_bits.view_of(), outputs.view_of()) } else { qr }
+        clauses.push(blood.proof.audit.NamedClause { name: "ensures_$ci", formula: move qf })
+    }
+    if extra_post is .Some(ep) {
+        let .Fn { func: pf } = ep.def.kind else { fail eerr("$sym: `post` is not a function") }
+        let qf = blood.proof.kernel.Formula.new()
+        let qenv: Vec<(str, ABind)> = []
+        for i in 0..in_bits.len() {
+            let nm = blood.codec.expr_local_name(i)
+            qenv.push((nm, if in_bits[i] == 0u8 { ABind.BoolVar { var: i.to_u32() } } else { ABind.Term { id: qf.v(i.to_u32()) } }))
+        }
+        if ret_is_tuple && pf.params.len() == inputs.len() + 1 {
+            qenv.push((blood.codec.expr_local_name(in_bits.len()), .Tuple { vars: ret_tuple_vars.clone() }))
+        } else if pf.params.len() == inputs.len() + outputs.len() {
+            for k in 0..out_bits.len() {
+                let nm = blood.codec.expr_local_name(in_bits.len() + k)
+                qenv.push((nm, if out_bits[k] == 0u8 { .BoolVar { var: outputs[k].idx } } else { .Term { id: qf.v(outputs[k].idx) } }))
+            }
+        } else {
+            fail eerr("$sym: `post` arity ${pf.params.len()} does not match params + outputs")
+        }
+        let cx = ACtx { d: ep.def.clone(), slot_names: ep.slot_names.clone(), const_vals: ep.const_vals.clone(), dot_calls: ep.dot_calls.clone(), env: move qenv, sym: sym.clone() }
+        let qr = a_elab_prop(mut cx, mut qf, pf.body, 0)?
+        qf.root = if clauses.len() == 0 { a_conjoin_bool_outs(mut qf, qr, out_bits.view_of(), outputs.view_of()) } else { qr }
+        clauses.push(blood.proof.audit.NamedClause { name: "spec_post", formula: move qf })
+    }
+
+    blood.proof.audit.Contract {
+        name: sym.clone(), symbol: sym.clone(), mode: .Proto,
+        categoricity: cat, injectivity: inj, num_vars: next_v,
+        inputs, outputs, in_binds, out_binds, taint, pre: move pre_f, clauses, layouts: [],
+    }
+}

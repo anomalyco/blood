@@ -1,0 +1,1100 @@
+/// Fail-closed BIR-to-VC extractor (arithmetic `Z` mode and 64-bit `Bv` mode).
+///
+/// Trust boundary: part of the v1 verification TCB (alongside `blood.proof.kernel`
+/// and LLVM/backend codegen). Closes every Slice 1 fail-open gap:
+/// - Rejects `@budget`, `target_mask != 255`, `signal_safe`, `target_features != 0`,
+///   `uses_arena`, `fails`, `needs`, `wired`, `call_caps`.
+/// - Rejects `interior_mut`, `linear`, and `@repr(C, union)` structs; tracks struct
+///   fields by canonical name from `BirStructDef.fields` (never assuming field order).
+/// - Rejects `LoadConstDef`, `Deref`, `UnionField`, `Variant`, `Interrupt`, `CCall`,
+///   `CallFn`, and every unmodeled `BirOp`.
+/// - Allows `DropSlot` only on trivially droppable (`Copy`/scalar/slice-view) types
+///   and marks the slot `Uninit` so any subsequent read fails closed.
+/// - Never blindly trusts `Bounds.Proved`, `Bounds.IndexMax`, or `Int*NoWrap`: emits
+///   explicit `SafetyObligation`s (including `idx <= max` for `Bounds.IndexMax`).
+/// - Never silently drops a branch or loop iteration: exceeding `max_paths` or
+///   `max_steps` fails closed with `VcErr.BoundExceeded`.
+namespace blood.proof.bir
+
+@derive(Eq, Show)
+pub enum VcErr {
+    MissingFn { def: u32 },
+    Inadmissible { fn_name: str, reason: str },
+    Unsupported { fn_name: str, detail: str },
+    UninitRead { fn_name: str, detail: str },
+    TypeMismatch { fn_name: str, detail: str },
+    BoundExceeded { fn_name: str, what: str },
+    Kernel { err: blood.proof.kernel.KernelErr },
+}
+
+@derive(Copy, Eq, Show)
+pub enum SymInt {
+    Const { val: u64 },
+    Var { id: u32 },
+}
+
+pub fn sym_term(mut f: blood.proof.kernel.Formula, s: SymInt) -> u32 {
+    match s {
+        .Const { val } => f.c_u64(val)
+        .Var { id } => f.v(id)
+    }
+}
+
+@derive(Eq, Show)
+pub enum SymVal {
+    Uninit,
+    Unit,
+    U64 { v: SymInt },
+    BoolConst { b: bool },
+    BoolBit { id: u32 },
+    BoolProp { prop: blood.proof.kernel.Formula },
+    Tuple { elems: Vec<SymVal> },
+    Struct { def: u32, names: Vec<str>, fields: Vec<SymVal> },
+    Slice { id: u32, len_var: u32, writable: bool },
+}
+
+pub fn SymVal.field_by_name(v: SymVal, name: str) -> Option<SymVal> {
+    let .Struct { names, fields, .. } = v else { return .None }
+    for i in 0..names.len() {
+        if names[i] == name { return .Some(fields[i].clone()) }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct SliceRead {
+    pub idx: SymInt,
+    pub val: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SliceWrite {
+    pub idx: SymInt,
+    pub val: SymInt,
+}
+
+@derive(Eq, Show)
+pub struct SliceLog {
+    pub id: u32,
+    pub param_name: str,
+    pub len_var: u32,
+    pub writable: bool,
+    pub reads: Vec<SliceRead>,
+    pub writes: Vec<SliceWrite>,
+}
+
+/// Untrusted metadata recording wrapping `u64` operations along a path (helps
+/// tactics like `mont_n0inv`'s Newton proof locate step variables without
+/// hardcoding IDs; never trusted by the kernel).
+@derive(Copy, Eq, Show)
+pub enum WrapEvent {
+    Add { a: SymInt, b: SymInt, res: u32, carry: u32, in_contract: bool },
+    Sub { a: SymInt, b: SymInt, res: u32, borrow: u32, in_contract: bool },
+    Mul { a: SymInt, b: SymInt, lo: u32, hi: u32, in_contract: bool },
+}
+
+@derive(Eq, Show)
+pub struct SafetyObligation {
+    pub label: str,
+    pub num_vars: u32,
+    pub hyps: Vec<blood.proof.kernel.Formula>,
+    pub goal: blood.proof.kernel.Formula,
+}
+
+@derive(Eq, Show)
+pub struct ReturnPath {
+    pub num_vars: u32,
+    pub hyps: Vec<blood.proof.kernel.Formula>,
+    pub ret: SymVal,
+    pub slices: Vec<SliceLog>,
+    pub wraps: Vec<WrapEvent>,
+}
+
+@derive(Eq, Show)
+pub struct TrapPath {
+    pub kind_name: str,
+    pub in_contract: bool,
+    pub num_vars: u32,
+    pub hyps: Vec<blood.proof.kernel.Formula>,
+}
+
+@derive(Eq, Show)
+pub struct ParamBinding {
+    pub name: str,
+    pub val: SymVal,
+}
+
+@derive(Eq, Show)
+pub struct ExtractedArith {
+    pub fn_name: str,
+    pub params: Vec<ParamBinding>,
+    pub returns: Vec<ReturnPath>,
+    pub traps: Vec<TrapPath>,
+    pub safety: Vec<SafetyObligation>,
+    pub layouts: Vec<(u32, Vec<(str, str)>)>,
+}
+
+pub fn trap_kind_name(k: compiler.BirTrapKind) -> str {
+    for r in compiler.TRAPS {
+        if r.kind is .Some(rk) {
+            if rk == k { return r.name.clone() }
+        }
+    }
+    "trap"
+}
+
+priv fn type_desc(m: compiler.BirModule, ty: u32) -> str {
+    if ty.to_u64() >= m.types.len() { return "?" }
+    match m.types[ty.to_u64()] {
+        .Unit => "()"
+        .Bool => "bool"
+        .Scalar { scalar } => match scalar {
+            .U8 => "u8", .U16 => "u16", .U32 => "u32", .U64 => "u64",
+            .I8 => "i8", .I16 => "i16", .I32 => "i32", .I64 => "i64",
+            .F16 => "f16", .F32 => "f32", .F64 => "f64",
+        }
+        _ => "other"
+    }
+}
+
+/// Extract ordered `(field_name, type_desc)` pairs for a `BirStructDef`, checking admissibility.
+pub fn struct_layout_fields(m: compiler.BirModule, fn_name: str, def: u32) -> Vec<(str, str)> fails { VcErr } {
+    let .Some(si) = find_bir_struct(m, def) else {
+        fail VcErr.Unsupported { fn_name: fn_name.clone(), detail: "unknown struct def $def" }
+    }
+    let sd = m.structs[si]
+    if check_struct_admissible(sd) is .Some(why) {
+        fail VcErr.Inadmissible { fn_name: fn_name.clone(), reason: why }
+    }
+    let out: Vec<(str, str)> = []
+    for fl in sd.fields {
+        out.push((fl.name.clone(), type_desc(m, fl.ty)))
+    }
+    out
+}
+
+priv fn is_u64_ty(m: compiler.BirModule, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    m.types[ty.to_u64()] is .Scalar { scalar: .U64 }
+}
+
+priv fn is_bool_ty(m: compiler.BirModule, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    m.types[ty.to_u64()] is .Bool
+}
+
+priv fn mk_in_u64(v: u32) -> blood.proof.kernel.Formula {
+    let f = blood.proof.kernel.Formula.new()
+    let tv = f.v(v)
+    let _ = f.in_u64(tv)
+    f
+}
+
+priv fn mk_in_bit(v: u32) -> blood.proof.kernel.Formula {
+    let f = blood.proof.kernel.Formula.new()
+    let tv = f.v(v)
+    let _ = f.in_bit(tv)
+    f
+}
+
+priv fn mk_not(p: blood.proof.kernel.Formula) -> blood.proof.kernel.Formula fails { VcErr } {
+    if p.props[p.root.to_u64()] is .Not { p: inner } {
+        let f = p.clone()
+        f.root = inner
+        return f
+    }
+    let f = blood.proof.kernel.Formula.new()
+    let r = f.embed(p, []) catch { e => fail VcErr.Kernel { err: e } }
+    let _ = f.not(r)
+    f
+}
+
+priv fn mk_lt_sym(a: SymInt, b: SymInt) -> blood.proof.kernel.Formula {
+    let f = blood.proof.kernel.Formula.new()
+    let ta = sym_term(mut f, a); let tb = sym_term(mut f, b)
+    let _ = f.lt(ta, tb)
+    f
+}
+
+priv fn mk_le_sym(a: SymInt, b: SymInt) -> blood.proof.kernel.Formula {
+    let f = blood.proof.kernel.Formula.new()
+    let ta = sym_term(mut f, a); let tb = sym_term(mut f, b)
+    let _ = f.le(ta, tb)
+    f
+}
+
+priv fn mk_eq_sym(a: SymInt, b: SymInt) -> blood.proof.kernel.Formula {
+    let f = blood.proof.kernel.Formula.new()
+    let ta = sym_term(mut f, a); let tb = sym_term(mut f, b)
+    let _ = f.eq(ta, tb)
+    f
+}
+
+priv struct ExecState {
+    pub next_var: u32,
+    pub hyps: Vec<blood.proof.kernel.Formula>,
+    pub slices: Vec<SliceLog>,
+    pub wraps: Vec<WrapEvent>,
+    pub in_contract: bool,
+    pub steps: u64,
+}
+
+priv fn fresh_u64(mut st: ExecState) -> u32 {
+    let v = st.next_var
+    st.next_var += 1
+    st.hyps.push(mk_in_u64(v))
+    v
+}
+
+priv fn fresh_bit(mut st: ExecState) -> u32 {
+    let v = st.next_var
+    st.next_var += 1
+    st.hyps.push(mk_in_bit(v))
+    v
+}
+
+priv fn expect_u64(fn_name: str, v: SymVal, what: str) -> SymInt fails { VcErr } {
+    match v {
+        .U64 { v: s } => s
+        .Uninit => fail VcErr.UninitRead { fn_name: fn_name.clone(), detail: what.clone() }
+        _ => fail VcErr.TypeMismatch { fn_name: fn_name.clone(), detail: "expected u64 for $what" }
+    }
+}
+
+priv fn bool_as_bit(fn_name: str, mut st: ExecState, v: SymVal) -> SymInt fails { VcErr } {
+    match v {
+        .BoolConst { b } => .Const { val: if b { 1u64 } else { 0u64 } }
+        .BoolBit { id } => .Var { id }
+        .BoolProp { prop } => {
+            let bv = fresh_bit(mut st)
+            let f = blood.proof.kernel.Formula.new()
+            let neg_prop = mk_not(prop)?
+            let pr = f.embed(prop, []) catch { e => fail VcErr.Kernel { err: e } }
+            let npr = f.embed(neg_prop, []) catch { e => fail VcErr.Kernel { err: e } }
+            let tb = f.v(bv); let t0 = f.c_u64(0); let t1 = f.c_u64(1)
+            let be1 = f.eq(tb, t1); let be0 = f.eq(tb, t0)
+            let left = f.and(pr, be1)
+            let right = f.and(npr, be0)
+            let _ = f.or(left, right)
+            st.hyps.push(move f)
+            .Var { id: bv }
+        }
+        .Uninit => fail VcErr.UninitRead { fn_name: fn_name.clone(), detail: "bool" }
+        _ => fail VcErr.TypeMismatch { fn_name: fn_name.clone(), detail: "expected bool" }
+    }
+}
+
+priv fn emit_bounds_safety(
+    fn_name: str,
+    label: str,
+    st: ExecState,
+    idx: SymInt,
+    len_var: u32,
+    bounds: compiler.Bounds,
+    mut safety: Vec<SafetyObligation>,
+) {
+    // Always check `idx < len`, even for `Bounds.Proved` (never blindly trust earlier pass).
+    safety.push(SafetyObligation {
+        label: "$fn_name: $label idx < len",
+        num_vars: st.next_var,
+        hyps: st.hyps.clone(),
+        goal: mk_lt_sym(idx, .Var { id: len_var }),
+    })
+    if bounds is .IndexMax { max } {
+        safety.push(SafetyObligation {
+            label: "$fn_name: $label idx <= IndexMax($max)",
+            num_vars: st.next_var,
+            hyps: st.hyps.clone(),
+            goal: mk_le_sym(idx, .Const { val: max }),
+        })
+    }
+}
+
+priv fn record_layout(mut layouts: Vec<(u32, Vec<(str, str)>)>, def: u32, fields: Vec<(str, str)>) {
+    for (d, _) in layouts { if d == def { return } }
+    layouts.push((def, fields.clone()))
+}
+
+priv fn exec_read_place(
+    fn_name: str,
+    mut st: ExecState,
+    slots: [SymVal],
+    regs: [SymVal],
+    place: compiler.BirPlace,
+    mut safety: Vec<SafetyObligation>,
+) -> SymVal fails { VcErr } {
+    let ri = place.root.to_u64()
+    if ri >= slots.len() { fail VcErr.Unsupported { fn_name: fn_name.clone(), detail: "slot out of range" } }
+    let cur = slots[ri].clone()
+    if cur is .Uninit { fail VcErr.UninitRead { fn_name: fn_name.clone(), detail: "slot ${place.root}" } }
+    for pr in place.projections {
+        match pr {
+            .Field { field_idx, .. } => {
+                cur = match cur {
+                    .Tuple { elems } => {
+                        if field_idx >= elems.len() { fail VcErr.TypeMismatch { fn_name: fn_name.clone(), detail: "tuple field" } }
+                        elems[field_idx].clone()
+                    }
+                    .Struct { fields, .. } => {
+                        if field_idx >= fields.len() { fail VcErr.TypeMismatch { fn_name: fn_name.clone(), detail: "struct field" } }
+                        fields[field_idx].clone()
+                    }
+                    _ => fail VcErr.TypeMismatch { fn_name: fn_name.clone(), detail: "field on non-aggregate" }
+                }
+            }
+            .Index { index, bounds, .. } => {
+                let .Slice { id, len_var, .. } = cur else {
+                    fail VcErr.Unsupported { fn_name: fn_name.clone(), detail: "index on non-slice" }
+                }
+                let idx = expect_u64(fn_name, regs[index.to_u64()], "slice index")?
+                emit_bounds_safety(fn_name, "read", st, idx, len_var, bounds, mut safety)
+                let si = id.to_u64()
+                if st.slices[si].writes.len() > 0 {
+                    fail VcErr.Unsupported { fn_name: fn_name.clone(), detail: "read-after-write on symbolic slice" }
+                }
+                let found: Option<u32> = .None
+                for rd in st.slices[si].reads {
+                    if rd.idx == idx { found = .Some(rd.val); break }
+                }
+                let rv = match found {
+                    .Some(ev) => ev
+                    .None => {
+                        let fv = fresh_u64(mut st)
+                        st.slices[si].reads.push(SliceRead { idx, val: fv })
+                        fv
+                    }
+                }
+                cur = .U64 { v: .Var { id: rv } }
+            }
+            .Deref { .. } => fail VcErr.Unsupported { fn_name: fn_name.clone(), detail: "BirProj.Deref" }
+            .UnionField { .. } => fail VcErr.Unsupported { fn_name: fn_name.clone(), detail: "BirProj.UnionField" }
+            .Variant { .. } => fail VcErr.Unsupported { fn_name: fn_name.clone(), detail: "BirProj.Variant" }
+        }
+    }
+    if cur is .Uninit { fail VcErr.UninitRead { fn_name: fn_name.clone(), detail: "projected place" } }
+    cur
+}
+
+priv fn exec_write_place(
+    fn_name: str,
+    mut st: ExecState,
+    mut slots: Vec<SymVal>,
+    regs: [SymVal],
+    place: compiler.BirPlace,
+    val: SymVal,
+    mut safety: Vec<SafetyObligation>,
+) fails { VcErr } {
+    let ri = place.root.to_u64()
+    if ri >= slots.len() { fail VcErr.Unsupported { fn_name: fn_name.clone(), detail: "write slot out of range" } }
+    if place.projections.len() == 0 {
+        slots[ri] = val.clone()
+        return
+    }
+    if place.projections.len() == 1 {
+        match place.projections[0] {
+            .Index { index, bounds, .. } => {
+                let .Slice { id, len_var, writable } = slots[ri] else {
+                    fail VcErr.Unsupported { fn_name: fn_name.clone(), detail: "store index on non-slice" }
+                }
+                if !writable {
+                    fail VcErr.Unsupported { fn_name: fn_name.clone(), detail: "store to read-only slice" }
+                }
+                let idx = expect_u64(fn_name, regs[index.to_u64()], "store index")?
+                let sv = expect_u64(fn_name, val, "store elem")?
+                emit_bounds_safety(fn_name, "write", st, idx, len_var, bounds, mut safety)
+                st.slices[id.to_u64()].writes.push(SliceWrite { idx, val: sv })
+                return
+            }
+            _ => ()
+        }
+    }
+    fail VcErr.Unsupported { fn_name: fn_name.clone(), detail: "unsupported store projection" }
+}
+
+priv struct PathFrame {
+    pub bb_pos: u64,
+    pub slots: Vec<SymVal>,
+    pub regs: Vec<SymVal>,
+    pub st: ExecState,
+}
+
+priv fn exec_fn_paths(
+    m: compiler.BirModule,
+    labels: Map<u32, str>,
+    def: u32,
+    args: [SymVal],
+    move init_st: ExecState,
+    depth: u32,
+    max_paths: u64,
+    max_steps: u64,
+    mut traps: Vec<TrapPath>,
+    mut safety: Vec<SafetyObligation>,
+    mut layouts: Vec<(u32, Vec<(str, str)>)>,
+) -> Vec<(ExecState, SymVal)> fails { VcErr } {
+    let fn_name = bir_label(labels, def)
+    if depth > 8 { fail VcErr.BoundExceeded { fn_name, what: "inline depth" } }
+    let .Some(fi) = find_bir_fn(m, def) else { fail VcErr.MissingFn { def } }
+    let f = m.functions[fi].function
+    if check_fn_header(f) is .Some(why) {
+        fail VcErr.Inadmissible { fn_name, reason: why }
+    }
+    if f.params.len() != args.len() {
+        fail VcErr.TypeMismatch { fn_name, detail: "param arity mismatch" }
+    }
+    let slots0: Vec<SymVal> = Vec.filled(f.slots.len(), SymVal.Uninit)
+    let regs0: Vec<SymVal> = Vec.filled(f.reg_types.len(), SymVal.Uninit)
+    for i in 0..f.params.len() {
+        slots0[f.params[i].slot.to_u64()] = args[i].clone()
+    }
+    let work: Vec<PathFrame> = [PathFrame { bb_pos: 0, slots: move slots0, regs: move regs0, st: move init_st }]
+    let rets: Vec<(ExecState, SymVal)> = []
+    let b64 = blood.proof.kernel.two_pow(64)
+
+    while work.len() > 0 {
+        if rets.len() + traps.len() + work.len() > max_paths {
+            fail VcErr.BoundExceeded { fn_name, what: "paths" }
+        }
+        let fr = work.pop() catch { std.NotFound => break }
+        let blk = f.blocks[fr.bb_pos]
+        let slots = fr.slots
+        let regs = fr.regs
+        let st = fr.st
+        for inst in blk.insts {
+            st.steps += 1
+            if st.steps > max_steps {
+                fail VcErr.BoundExceeded { fn_name, what: "steps" }
+            }
+            match inst.op {
+                .Const { dst, value } => {
+                    regs[dst.to_u64()] = match value {
+                        .Unit => .Unit
+                        .Bool { value: bv } => .BoolConst { b: bv }
+                        .Scalar { scalar: .U64, bits } => .U64 { v: .Const { val: bits } }
+                        .Scalar { .. } => fail VcErr.Unsupported { fn_name, detail: "non-u64 scalar const" }
+                    }
+                }
+                .Copy { dst, src } | .BlackBox { dst, src, .. } => {
+                    let sv = regs[src.to_u64()].clone()
+                    if sv is .Uninit { fail VcErr.UninitRead { fn_name, detail: "reg $src" } }
+                    regs[dst.to_u64()] = sv
+                }
+                .ContractBegin => st.in_contract = true
+                .ContractEnd => st.in_contract = false
+                .Unary { dst, op, src, .. } => {
+                    match op {
+                        .BoolNot => {
+                            regs[dst.to_u64()] = match regs[src.to_u64()] {
+                                .BoolConst { b } => .BoolConst { b: !b }
+                                .BoolProp { prop } => .BoolProp { prop: mk_not(prop)? }
+                                .BoolBit { id } => .BoolProp { prop: mk_eq_sym(.Var { id }, .Const { val: 0 }) }
+                                _ => fail VcErr.TypeMismatch { fn_name, detail: "BoolNot" }
+                            }
+                        }
+                        _ => fail VcErr.Unsupported { fn_name, detail: "unary op in arith VC" }
+                    }
+                }
+                .Binary { dst, operand_ty, op, lhs, rhs } => {
+                    if is_bool_ty(m, operand_ty) {
+                        fail VcErr.Unsupported { fn_name, detail: "bool binary op" }
+                    }
+                    if !is_u64_ty(m, operand_ty) {
+                        fail VcErr.Unsupported { fn_name, detail: "non-u64 binary op" }
+                    }
+                    let a = expect_u64(fn_name, regs[lhs.to_u64()], "lhs")?
+                    let b = expect_u64(fn_name, regs[rhs.to_u64()], "rhs")?
+                    match op {
+                        .IntAddWrap => {
+                            if a is .Const { val: av } && b is .Const { val: bv } {
+                                regs[dst.to_u64()] = .U64 { v: .Const { val: av.wrapping_add(bv) } }
+                            } else {
+                                let r = fresh_u64(mut st)
+                                let c = fresh_bit(mut st)
+                                let fm = blood.proof.kernel.Formula.new()
+                                let tr = fm.v(r); let tc = fm.v(c); let tb = fm.c_big(b64)
+                                let ta = sym_term(mut fm, a); let ty = sym_term(mut fm, b)
+                                let bc = fm.mul(tb, tc); let l = fm.add(tr, bc); let rh = fm.add(ta, ty)
+                                let _ = fm.eq(l, rh)
+                                st.hyps.push(move fm)
+                                st.wraps.push(.Add { a, b, res: r, carry: c, in_contract: st.in_contract })
+                                regs[dst.to_u64()] = .U64 { v: .Var { id: r } }
+                            }
+                        }
+                        .IntSubWrap => {
+                            if a is .Const { val: av } && b is .Const { val: bv } {
+                                regs[dst.to_u64()] = .U64 { v: .Const { val: av.wrapping_sub(bv) } }
+                            } else {
+                                let r = fresh_u64(mut st)
+                                let bw = fresh_bit(mut st)
+                                let fm = blood.proof.kernel.Formula.new()
+                                let tr = fm.v(r); let tbw = fm.v(bw); let tb = fm.c_big(b64)
+                                let ta = sym_term(mut fm, a); let ty = sym_term(mut fm, b)
+                                let l = fm.add(tr, ty); let bbw = fm.mul(tb, tbw); let rh = fm.add(ta, bbw)
+                                let _ = fm.eq(l, rh)
+                                st.hyps.push(move fm)
+                                st.wraps.push(.Sub { a, b, res: r, borrow: bw, in_contract: st.in_contract })
+                                regs[dst.to_u64()] = .U64 { v: .Var { id: r } }
+                            }
+                        }
+                        .IntMulWrap | .IntMulHigh => {
+                            let want_hi = op is .IntMulHigh
+                            if a is .Const { val: av } && b is .Const { val: bv } {
+                                let rv = if want_hi { av.mul_hi(bv) } else { av.wrapping_mul(bv) }
+                                regs[dst.to_u64()] = .U64 { v: .Const { val: rv } }
+                            } else {
+                                let lo = fresh_u64(mut st)
+                                let hi = fresh_u64(mut st)
+                                let fm = blood.proof.kernel.Formula.new()
+                                let tlo = fm.v(lo); let thi = fm.v(hi); let tb = fm.c_big(b64)
+                                let ta = sym_term(mut fm, a); let ty = sym_term(mut fm, b)
+                                let bhi = fm.mul(tb, thi); let l = fm.add(tlo, bhi); let rh = fm.mul(ta, ty)
+                                let _ = fm.eq(l, rh)
+                                st.hyps.push(move fm)
+                                if !want_hi {
+                                    st.wraps.push(.Mul { a, b, lo, hi, in_contract: st.in_contract })
+                                }
+                                regs[dst.to_u64()] = .U64 { v: .Var { id: if want_hi { hi } else { lo } } }
+                            }
+                        }
+                        .IntAddChecked | .IntAddNoWrap => {
+                            if a is .Const { val: av } && b is .Const { val: bv } {
+                                if av > std.u64.MAX - bv {
+                                    let ff = blood.proof.kernel.Formula.new(); let _ = ff.prop(.False)
+                                    safety.push(SafetyObligation { label: "$fn_name: const add overflow", num_vars: st.next_var, hyps: st.hyps.clone(), goal: move ff })
+                                    regs[dst.to_u64()] = .U64 { v: .Const { val: av.wrapping_add(bv) } }
+                                } else {
+                                    regs[dst.to_u64()] = .U64 { v: .Const { val: av + bv } }
+                                }
+                            } else {
+                                let gf = blood.proof.kernel.Formula.new()
+                                let ga = sym_term(mut gf, a); let gb = sym_term(mut gf, b); let gs = gf.add(ga, gb); let gm = gf.c_big(b64)
+                                let _ = gf.lt(gs, gm)
+                                safety.push(SafetyObligation { label: "$fn_name: add no overflow", num_vars: st.next_var, hyps: st.hyps.clone(), goal: move gf })
+                                let r = fresh_u64(mut st)
+                                let fm = blood.proof.kernel.Formula.new()
+                                let tr = fm.v(r); let ta = sym_term(mut fm, a); let ty = sym_term(mut fm, b); let s = fm.add(ta, ty)
+                                let _ = fm.eq(tr, s)
+                                st.hyps.push(move fm)
+                                regs[dst.to_u64()] = .U64 { v: .Var { id: r } }
+                            }
+                        }
+                        .IntSubChecked | .IntSubNoWrap => {
+                            if a is .Const { val: av } && b is .Const { val: bv } {
+                                if av < bv {
+                                    let ff = blood.proof.kernel.Formula.new(); let _ = ff.prop(.False)
+                                    safety.push(SafetyObligation { label: "$fn_name: const sub underflow", num_vars: st.next_var, hyps: st.hyps.clone(), goal: move ff })
+                                    regs[dst.to_u64()] = .U64 { v: .Const { val: av.wrapping_sub(bv) } }
+                                } else {
+                                    regs[dst.to_u64()] = .U64 { v: .Const { val: av - bv } }
+                                }
+                            } else {
+                                safety.push(SafetyObligation { label: "$fn_name: sub no underflow", num_vars: st.next_var, hyps: st.hyps.clone(), goal: mk_le_sym(b, a) })
+                                let r = fresh_u64(mut st)
+                                let fm = blood.proof.kernel.Formula.new()
+                                let tr = fm.v(r); let ta = sym_term(mut fm, a); let ty = sym_term(mut fm, b); let s = fm.add(tr, ty)
+                                let _ = fm.eq(s, ta)
+                                st.hyps.push(move fm)
+                                regs[dst.to_u64()] = .U64 { v: .Var { id: r } }
+                            }
+                        }
+                        .BitAnd => {
+                            if a is .Const { val: av } && b is .Const { val: bv } {
+                                regs[dst.to_u64()] = .U64 { v: .Const { val: av & bv } }
+                            } else if b is .Const { val: 1u64 } || a is .Const { val: 1u64 } {
+                                let x = if b is .Const { val: 1u64 } { a } else { b }
+                                let q = fresh_u64(mut st)
+                                let r = fresh_bit(mut st)
+                                let fm = blood.proof.kernel.Formula.new()
+                                let tx = sym_term(mut fm, x); let tq = fm.v(q); let tr = fm.v(r); let t2 = fm.c_u64(2)
+                                let q2 = fm.mul(t2, tq); let rhs_t = fm.add(q2, tr)
+                                let _ = fm.eq(tx, rhs_t)
+                                st.hyps.push(move fm)
+                                regs[dst.to_u64()] = .U64 { v: .Var { id: r } }
+                            } else {
+                                fail VcErr.Unsupported { fn_name, detail: "general BitAnd in arith VC (use BV mode)" }
+                            }
+                        }
+                        .Eq => {
+                            regs[dst.to_u64()] = if a is .Const { val: av } && b is .Const { val: bv } {
+                                .BoolConst { b: av == bv }
+                            } else { .BoolProp { prop: mk_eq_sym(a, b) } }
+                        }
+                        .Ne => {
+                            regs[dst.to_u64()] = if a is .Const { val: av } && b is .Const { val: bv } {
+                                .BoolConst { b: av != bv }
+                            } else { .BoolProp { prop: mk_not(mk_eq_sym(a, b))? } }
+                        }
+                        .Lt => {
+                            regs[dst.to_u64()] = if a is .Const { val: av } && b is .Const { val: bv } {
+                                .BoolConst { b: av < bv }
+                            } else { .BoolProp { prop: mk_lt_sym(a, b) } }
+                        }
+                        .Le => {
+                            regs[dst.to_u64()] = if a is .Const { val: av } && b is .Const { val: bv } {
+                                .BoolConst { b: av <= bv }
+                            } else { .BoolProp { prop: mk_le_sym(a, b) } }
+                        }
+                        .Gt => {
+                            regs[dst.to_u64()] = if a is .Const { val: av } && b is .Const { val: bv } {
+                                .BoolConst { b: av > bv }
+                            } else { .BoolProp { prop: mk_lt_sym(b, a) } }
+                        }
+                        .Ge => {
+                            regs[dst.to_u64()] = if a is .Const { val: av } && b is .Const { val: bv } {
+                                .BoolConst { b: av >= bv }
+                            } else { .BoolProp { prop: mk_le_sym(b, a) } }
+                        }
+                        _ => fail VcErr.Unsupported { fn_name, detail: "binary op in arith VC" }
+                    }
+                }
+                .CarryArith { dst, scalar, op, lhs, rhs, carry } => {
+                    if !(scalar is .U64) {
+                        fail VcErr.Unsupported { fn_name, detail: "non-u64 CarryArith" }
+                    }
+                    let a = expect_u64(fn_name, regs[lhs.to_u64()], "carry lhs")?
+                    let b = expect_u64(fn_name, regs[rhs.to_u64()], "carry rhs")?
+                    let cin = bool_as_bit(fn_name, mut st, regs[carry.to_u64()])?
+                    let lo = fresh_u64(mut st)
+                    let cout = fresh_bit(mut st)
+                    let fm = blood.proof.kernel.Formula.new()
+                    let tlo = fm.v(lo); let tco = fm.v(cout); let tb = fm.c_big(b64)
+                    let ta = sym_term(mut fm, a); let ty = sym_term(mut fm, b); let tci = sym_term(mut fm, cin)
+                    match op {
+                        .Add => {
+                            let bc = fm.mul(tb, tco); let l = fm.add(tlo, bc)
+                            let ab = fm.add(ta, ty); let rh = fm.add(ab, tci)
+                            let _ = fm.eq(l, rh)
+                        }
+                        .Sub => {
+                            let lb = fm.add(tlo, ty); let l = fm.add(lb, tci)
+                            let bc = fm.mul(tb, tco); let rh = fm.add(ta, bc)
+                            let _ = fm.eq(l, rh)
+                        }
+                    }
+                    st.hyps.push(move fm)
+                    regs[dst.to_u64()] = .Tuple { elems: [.U64 { v: .Var { id: lo } }, .BoolBit { id: cout }] }
+                }
+                .MakeStruct { dst, struct_hash, fields } => {
+                    let lf = struct_layout_fields(m, fn_name, struct_hash)?
+                    if lf.len() != fields.len() {
+                        fail VcErr.TypeMismatch { fn_name, detail: "MakeStruct field count" }
+                    }
+                    let names: Vec<str> = [nm.clone() for (nm, _) in lf]
+                    record_layout(mut layouts, struct_hash, lf)
+                    let vals: Vec<SymVal> = [regs[r.to_u64()].clone() for r in fields]
+                    regs[dst.to_u64()] = .Struct { def: struct_hash, names: move names, fields: move vals }
+                }
+                .MakeTuple { dst, elems, .. } => {
+                    regs[dst.to_u64()] = .Tuple { elems: [regs[r.to_u64()].clone() for r in elems] }
+                }
+                .ExtractField { dst, base, field_idx, .. } => {
+                    regs[dst.to_u64()] = match regs[base.to_u64()] {
+                        .Tuple { elems } => {
+                            if field_idx >= elems.len() { fail VcErr.TypeMismatch { fn_name, detail: "ExtractField tuple" } }
+                            elems[field_idx].clone()
+                        }
+                        .Struct { fields, .. } => {
+                            if field_idx >= fields.len() { fail VcErr.TypeMismatch { fn_name, detail: "ExtractField struct" } }
+                            fields[field_idx].clone()
+                        }
+                        _ => fail VcErr.TypeMismatch { fn_name, detail: "ExtractField non-agg" }
+                    }
+                }
+                .LoadPlace { dst, place } => {
+                    regs[dst.to_u64()] = exec_read_place(fn_name, mut st, slots.view_of(), regs.view_of(), place, mut safety)?
+                }
+                .StorePlace { place, src } => {
+                    let sv = regs[src.to_u64()].clone()
+                    if sv is .Uninit { fail VcErr.UninitRead { fn_name, detail: "store reg $src" } }
+                    exec_write_place(fn_name, mut st, mut slots, regs.view_of(), place, sv, mut safety)?
+                }
+                .TakeSlot { dst, slot } => {
+                    let sv = slots[slot.to_u64()].clone()
+                    if sv is .Uninit { fail VcErr.UninitRead { fn_name, detail: "TakeSlot $slot" } }
+                    regs[dst.to_u64()] = sv
+                    slots[slot.to_u64()] = .Uninit
+                }
+                .DropSlot { slot } => {
+                    if !is_trivial_drop_type(m, f.slots[slot.to_u64()].ty, 0) {
+                        fail VcErr.Unsupported { fn_name, detail: "DropSlot on non-trivial type" }
+                    }
+                    slots[slot.to_u64()] = .Uninit
+                }
+                .SliceLen { dst, place } => {
+                    let pv = exec_read_place(fn_name, mut st, slots.view_of(), regs.view_of(), place, mut safety)?
+                    let .Slice { len_var, .. } = pv else {
+                        fail VcErr.TypeMismatch { fn_name, detail: "SliceLen on non-slice" }
+                    }
+                    regs[dst.to_u64()] = .U64 { v: .Var { id: len_var } }
+                }
+                .CheckBounds { place, index } => {
+                    let pv = exec_read_place(fn_name, mut st, slots.view_of(), regs.view_of(), place, mut safety)?
+                    let .Slice { len_var, .. } = pv else {
+                        fail VcErr.TypeMismatch { fn_name, detail: "CheckBounds on non-slice" }
+                    }
+                    let idx = expect_u64(fn_name, regs[index.to_u64()], "CheckBounds index")?
+                    emit_bounds_safety(fn_name, "CheckBounds", st, idx, len_var, .Checked, mut safety)
+                }
+                .Call { dst, callee, args: cargs } => {
+                    let avals: Vec<SymVal> = []
+                    for ca in cargs {
+                        match ca {
+                            .ByValue { reg, convention } => {
+                                if convention is .Inout {
+                                    fail VcErr.Unsupported { fn_name, detail: "inout ByValue call arg" }
+                                }
+                                avals.push(regs[reg.to_u64()].clone())
+                            }
+                            .ByPlace { place, convention } => {
+                                if convention is .Inout {
+                                    fail VcErr.Unsupported { fn_name, detail: "inout call arg in arith VC" }
+                                }
+                                avals.push(exec_read_place(fn_name, mut st, slots.view_of(), regs.view_of(), place, mut safety)?)
+                            }
+                        }
+                    }
+                    let sub_rets = exec_fn_paths(m, labels, callee, avals.view_of(), st.clone(), depth + 1, max_paths, max_steps, mut traps, mut safety, mut layouts)?
+                    if sub_rets.len() != 1 {
+                        fail VcErr.Unsupported { fn_name, detail: "multi-path callee inlining (${sub_rets.len()} paths)" }
+                    }
+                    let (nst, rval) = sub_rets[0].clone()
+                    st = nst
+                    regs[dst.to_u64()] = rval
+                }
+                other => {
+                    let nm = compiler.bir_op_name(other)
+                    fail VcErr.Unsupported { fn_name, detail: "op $nm" }
+                }
+            }
+        }
+        match blk.term {
+            .Jump { target } => {
+                let .Some(tp) = find_block_pos(f, target) else {
+                    fail VcErr.Unsupported { fn_name, detail: "missing block $target" }
+                }
+                work.push(PathFrame { bb_pos: tp, slots: move slots, regs: move regs, st: move st })
+            }
+            .Branch { cond, then_bb, else_bb, .. } => {
+                let .Some(tp) = find_block_pos(f, then_bb) else { fail VcErr.Unsupported { fn_name, detail: "missing block $then_bb" } }
+                let .Some(ep) = find_block_pos(f, else_bb) else { fail VcErr.Unsupported { fn_name, detail: "missing block $else_bb" } }
+                match regs[cond.to_u64()].clone() {
+                    .BoolConst { b } => {
+                        let next_p = if b { tp } else { ep }
+                        work.push(PathFrame { bb_pos: next_p, slots: move slots, regs: move regs, st: move st })
+                    }
+                    .BoolBit { id } => {
+                        let st_t = st.clone()
+                        st_t.hyps.push(mk_eq_sym(.Var { id }, .Const { val: 1 }))
+                        let st_e = move st
+                        st_e.hyps.push(mk_eq_sym(.Var { id }, .Const { val: 0 }))
+                        work.push(PathFrame { bb_pos: ep, slots: slots.clone(), regs: regs.clone(), st: move st_e })
+                        work.push(PathFrame { bb_pos: tp, slots: move slots, regs: move regs, st: move st_t })
+                    }
+                    .BoolProp { prop } => {
+                        let st_t = st.clone()
+                        st_t.hyps.push(prop.clone())
+                        let st_e = move st
+                        st_e.hyps.push(mk_not(prop)?)
+                        work.push(PathFrame { bb_pos: ep, slots: slots.clone(), regs: regs.clone(), st: move st_e })
+                        work.push(PathFrame { bb_pos: tp, slots: move slots, regs: move regs, st: move st_t })
+                    }
+                    _ => fail VcErr.TypeMismatch { fn_name, detail: "Branch cond not bool" }
+                }
+            }
+            .Return { value, .. } => {
+                let rv = regs[value.to_u64()].clone()
+                if rv is .Uninit { fail VcErr.UninitRead { fn_name, detail: "return reg $value" } }
+                rets.push((move st, move rv))
+            }
+            .Trap { kind, .. } => {
+                traps.push(TrapPath {
+                    kind_name: trap_kind_name(kind),
+                    in_contract: st.in_contract,
+                    num_vars: st.next_var,
+                    hyps: move st.hyps,
+                })
+            }
+            .Switch { .. } => fail VcErr.Unsupported { fn_name, detail: "Switch terminator" }
+            .Interrupt { .. } => fail VcErr.Unsupported { fn_name, detail: "Interrupt terminator" }
+        }
+    }
+    rets
+}
+
+/// Extract exact arithmetic VCs (return paths, trap paths, safety obligations,
+/// and referenced struct layouts) from `def` in `m`.
+pub fn extract_arith_vc(
+    m: compiler.BirModule,
+    labels: Map<u32, str>,
+    def: u32,
+    max_paths: u64,
+    max_steps: u64,
+) -> ExtractedArith fails { VcErr } {
+    let fn_name = bir_label(labels, def)
+    let .Some(fi) = find_bir_fn(m, def) else { fail VcErr.MissingFn { def } }
+    let f = m.functions[fi].function
+    if check_fn_header(f) is .Some(why) {
+        fail VcErr.Inadmissible { fn_name, reason: why }
+    }
+    let st = ExecState { next_var: 0, hyps: [], slices: [], wraps: [], in_contract: false, steps: 0 }
+    let params: Vec<ParamBinding> = []
+    let args: Vec<SymVal> = []
+    for p in f.params {
+        let pv: SymVal = match m.types[p.ty.to_u64()] {
+            .Scalar { scalar: .U64 } => .U64 { v: .Var { id: fresh_u64(mut st) } }
+            .Bool => .BoolBit { id: fresh_bit(mut st) }
+            .Slice { elem } => {
+                if !is_u64_ty(m, elem) {
+                    fail VcErr.Unsupported { fn_name, detail: "non-u64 slice param `${p.name}`" }
+                }
+                let lv = fresh_u64(mut st)
+                let sid = st.slices.len().to_u32()
+                let writable = p.convention is .Inout
+                st.slices.push(SliceLog { id: sid, param_name: p.name.clone(), len_var: lv, writable, reads: [], writes: [] })
+                .Slice { id: sid, len_var: lv, writable }
+            }
+            _ => fail VcErr.Unsupported { fn_name, detail: "param `${p.name}` type" }
+        }
+        params.push(ParamBinding { name: p.name.clone(), val: pv.clone() })
+        args.push(move pv)
+    }
+    let traps: Vec<TrapPath> = []
+    let safety: Vec<SafetyObligation> = []
+    let layouts: Vec<(u32, Vec<(str, str)>)> = []
+    let raw_rets = exec_fn_paths(m, labels, def, args.view_of(), move st, 0, max_paths, max_steps, mut traps, mut safety, mut layouts)?
+    let returns: Vec<ReturnPath> = []
+    for (rs, rv) in move raw_rets {
+        returns.push(ReturnPath {
+            num_vars: rs.next_var,
+            hyps: move rs.hyps,
+            ret: move rv,
+            slices: move rs.slices,
+            wraps: move rs.wraps,
+        })
+    }
+    ExtractedArith { fn_name, params, returns, traps, safety, layouts }
+}
+
+/// Extracted straight-line 64-bit bitvector expression for a pure `u64` BIR function
+/// (including `()`-returning functions that mutate `mut u64` `Inout` parameters).
+pub struct ExtractedBv {
+    pub fn_name: str,
+    pub num_params: u32,
+    pub arena: blood.proof.kernel.BvArena,
+    pub ret: Option<blood.proof.kernel.BvId>,
+    pub out_params: Vec<Option<blood.proof.kernel.BvId>>,
+}
+
+priv fn bv_push(mut a: blood.proof.kernel.BvArena, n: blood.proof.kernel.BvNode) -> blood.proof.kernel.BvId fails { VcErr } {
+    a.push(n) catch { e => fail VcErr.Kernel { err: e } }
+}
+
+priv fn exec_bv_fn(
+    m: compiler.BirModule,
+    labels: Map<u32, str>,
+    def: u32,
+    args: [blood.proof.kernel.BvId],
+    mut arena: blood.proof.kernel.BvArena,
+    depth: u32,
+) -> (Option<blood.proof.kernel.BvId>, Vec<Option<blood.proof.kernel.BvId>>) fails { VcErr } {
+    let fn_name = bir_label(labels, def)
+    if depth > 8 { fail VcErr.BoundExceeded { fn_name, what: "bv inline depth" } }
+    let .Some(fi) = find_bir_fn(m, def) else { fail VcErr.MissingFn { def } }
+    let f = m.functions[fi].function
+    if check_fn_header(f) is .Some(why) { fail VcErr.Inadmissible { fn_name, reason: why } }
+    if f.params.len() != args.len() { fail VcErr.TypeMismatch { fn_name, detail: "bv arity" } }
+    let slots: Vec<Option<blood.proof.kernel.BvId>> = Vec.filled(f.slots.len(), .None)
+    let regs: Vec<Option<blood.proof.kernel.BvId>> = Vec.filled(f.reg_types.len(), .None)
+    let units: Vec<bool> = Vec.filled(f.reg_types.len(), false)
+    let consts: Vec<Option<u64>> = Vec.filled(f.reg_types.len(), .None)
+    for i in 0..f.params.len() { slots[f.params[i].slot.to_u64()] = .Some(args[i]) }
+    let bb_pos: u64 = 0
+    let steps: u64 = 0
+    loop {
+        let blk = f.blocks[bb_pos]
+        for inst in blk.insts {
+            steps += 1
+            if steps > 2048 { fail VcErr.BoundExceeded { fn_name, what: "bv steps" } }
+            match inst.op {
+                .ContractBegin | .ContractEnd => ()
+                .Const { dst, value } => {
+                    match value {
+                        .Unit => {
+                            regs[dst.to_u64()] = .None
+                            units[dst.to_u64()] = true
+                            consts[dst.to_u64()] = .None
+                        }
+                        .Scalar { scalar: .U64, bits } => {
+                            regs[dst.to_u64()] = .Some(bv_push(mut arena, .Const { val: bits, width: 64 })?)
+                            units[dst.to_u64()] = false
+                            consts[dst.to_u64()] = .Some(bits)
+                        }
+                        _ => fail VcErr.Unsupported { fn_name, detail: "non-u64 const in bv VC" }
+                    }
+                }
+                .Copy { dst, src } | .BlackBox { dst, src, .. } => {
+                    if units[src.to_u64()] {
+                        regs[dst.to_u64()] = .None; units[dst.to_u64()] = true; consts[dst.to_u64()] = .None
+                    } else {
+                        let .Some(v) = regs[src.to_u64()] else { fail VcErr.UninitRead { fn_name, detail: "bv reg $src" } }
+                        regs[dst.to_u64()] = .Some(v)
+                        units[dst.to_u64()] = false
+                        consts[dst.to_u64()] = consts[src.to_u64()]
+                    }
+                }
+                .Unary { dst, op, src, .. } => {
+                    let .Some(v) = regs[src.to_u64()] else { fail VcErr.UninitRead { fn_name, detail: "bv unary" } }
+                    let r = match op {
+                        .BitNot => bv_push(mut arena, .Not { a: v })?
+                        .IntNegWrap => {
+                            let z = bv_push(mut arena, .Const { val: 0, width: 64 })?
+                            bv_push(mut arena, .Sub { a: z, b: v })?
+                        }
+                        _ => fail VcErr.Unsupported { fn_name, detail: "bv unary op" }
+                    }
+                    regs[dst.to_u64()] = .Some(r)
+                    consts[dst.to_u64()] = .None
+                }
+                .Binary { dst, operand_ty, op, lhs, rhs } => {
+                    if !is_u64_ty(m, operand_ty) { fail VcErr.Unsupported { fn_name, detail: "non-u64 bv binop" } }
+                    let .Some(a) = regs[lhs.to_u64()] else { fail VcErr.UninitRead { fn_name, detail: "bv lhs" } }
+                    let .Some(b) = regs[rhs.to_u64()] else { fail VcErr.UninitRead { fn_name, detail: "bv rhs" } }
+                    let r = match op {
+                        .BitAnd => bv_push(mut arena, .And { a, b })?
+                        .BitOr => bv_push(mut arena, .Or { a, b })?
+                        .BitXor => bv_push(mut arena, .Xor { a, b })?
+                        .IntAddWrap => bv_push(mut arena, .Add { a, b })?
+                        .IntSubWrap => bv_push(mut arena, .Sub { a, b })?
+                        .ShlChecked | .ShlInRange | .ShlWrap => {
+                            let .Some(amt) = consts[rhs.to_u64()] else {
+                                fail VcErr.Unsupported { fn_name, detail: "non-const shl in bv VC" }
+                            }
+                            if amt >= 64 { fail VcErr.Unsupported { fn_name, detail: "shl amt >= 64" } }
+                            bv_push(mut arena, .Shl { a, amt: amt.to_u8() })?
+                        }
+                        .ShrChecked | .ShrInRange | .ShrWrap => {
+                            let .Some(amt) = consts[rhs.to_u64()] else {
+                                fail VcErr.Unsupported { fn_name, detail: "non-const shr in bv VC" }
+                            }
+                            if amt >= 64 { fail VcErr.Unsupported { fn_name, detail: "shr amt >= 64" } }
+                            bv_push(mut arena, .Lshr { a, amt: amt.to_u8() })?
+                        }
+                        _ => fail VcErr.Unsupported { fn_name, detail: "bv binary op" }
+                    }
+                    regs[dst.to_u64()] = .Some(r)
+                    consts[dst.to_u64()] = .None
+                }
+                .LoadPlace { dst, place } => {
+                    if place.projections.len() != 0 { fail VcErr.Unsupported { fn_name, detail: "bv place proj" } }
+                    let .Some(v) = slots[place.root.to_u64()] else { fail VcErr.UninitRead { fn_name, detail: "bv slot" } }
+                    regs[dst.to_u64()] = .Some(v)
+                    consts[dst.to_u64()] = .None
+                }
+                .StorePlace { place, src } => {
+                    if place.projections.len() != 0 { fail VcErr.Unsupported { fn_name, detail: "bv store proj" } }
+                    let .Some(v) = regs[src.to_u64()] else { fail VcErr.UninitRead { fn_name, detail: "bv store reg" } }
+                    slots[place.root.to_u64()] = .Some(v)
+                }
+                .TakeSlot { dst, slot } => {
+                    let .Some(v) = slots[slot.to_u64()] else { fail VcErr.UninitRead { fn_name, detail: "bv take slot" } }
+                    regs[dst.to_u64()] = .Some(v)
+                    consts[dst.to_u64()] = .None
+                    slots[slot.to_u64()] = .None
+                }
+                .DropSlot { slot } => {
+                    if !is_trivial_drop_type(m, f.slots[slot.to_u64()].ty, 0) {
+                        fail VcErr.Unsupported { fn_name, detail: "bv DropSlot non-trivial" }
+                    }
+                    slots[slot.to_u64()] = .None
+                }
+                .Call { dst, callee, args: cargs } => {
+                    let avals: Vec<blood.proof.kernel.BvId> = []
+                    for ca in cargs {
+                        match ca {
+                            .ByValue { reg, convention } => {
+                                if convention is .Inout { fail VcErr.Unsupported { fn_name, detail: "bv inout arg" } }
+                                let .Some(v) = regs[reg.to_u64()] else { fail VcErr.UninitRead { fn_name, detail: "bv arg" } }
+                                avals.push(v)
+                            }
+                            .ByPlace { place, .. } => {
+                                if place.projections.len() != 0 {
+                                    fail VcErr.Unsupported { fn_name, detail: "bv place arg" }
+                                }
+                                let .Some(v) = slots[place.root.to_u64()] else { fail VcErr.UninitRead { fn_name, detail: "bv slot arg" } }
+                                avals.push(v)
+                            }
+                        }
+                    }
+                    let (cr, cout) = exec_bv_fn(m, labels, callee, avals.view_of(), mut arena, depth + 1)?
+                    for ai in 0..cargs.len() {
+                        if cargs[ai] is .ByPlace { place, convention: .Inout } {
+                            slots[place.root.to_u64()] = cout[ai]
+                        }
+                    }
+                    regs[dst.to_u64()] = cr
+                    units[dst.to_u64()] = cr is .None
+                    consts[dst.to_u64()] = .None
+                }
+                other => fail VcErr.Unsupported { fn_name, detail: "bv op ${compiler.bir_op_name(other)}" }
+            }
+        }
+        match blk.term {
+            .Jump { target } => {
+                let .Some(tp) = find_block_pos(f, target) else { fail VcErr.Unsupported { fn_name, detail: "missing block" } }
+                bb_pos = tp
+            }
+            .Return { value, .. } => {
+                let outs: Vec<Option<blood.proof.kernel.BvId>> = [slots[p.slot.to_u64()] for p in f.params]
+                if units[value.to_u64()] { return (.None, move outs) }
+                let .Some(rv) = regs[value.to_u64()] else { fail VcErr.UninitRead { fn_name, detail: "bv ret" } }
+                return (.Some(rv), move outs)
+            }
+            _ => fail VcErr.Unsupported { fn_name, detail: "non-straight-line terminator in bv VC" }
+        }
+    }
+}
+
+pub fn extract_bv_vc(m: compiler.BirModule, labels: Map<u32, str>, def: u32) -> ExtractedBv fails { VcErr } {
+    let fn_name = bir_label(labels, def)
+    let .Some(fi) = find_bir_fn(m, def) else { fail VcErr.MissingFn { def } }
+    let f = m.functions[fi].function
+    if check_fn_header(f) is .Some(why) { fail VcErr.Inadmissible { fn_name, reason: why } }
+    let arena = blood.proof.kernel.BvArena.new()
+    let args: Vec<blood.proof.kernel.BvId> = []
+    for i in 0..f.params.len() {
+        if !is_u64_ty(m, f.params[i].ty) {
+            fail VcErr.Unsupported { fn_name, detail: "non-u64 bv param" }
+        }
+        args.push(bv_push(mut arena, .Var { id: i.to_u32(), width: 64 })?)
+    }
+    let (ret, out_params) = exec_bv_fn(m, labels, def, args.view_of(), mut arena, 0)?
+    ExtractedBv { fn_name, num_params: f.params.len().to_u32(), arena: move arena, ret, out_params: move out_params }
+}
+
+/// Compact summary of a BIR function's ops (for diagnosing extraction gaps).
+pub fn dump_bir_summary(m: compiler.BirModule, labels: Map<u32, str>, def: u32) -> str {
+    let .Some(fi) = find_bir_fn(m, def) else { return "missing def $def\n" }
+    let f = m.functions[fi].function
+    let out = "fn ${bir_label(labels, def)} (def=$def, blocks=${f.blocks.len()}, params=${f.params.len()}, slots=${f.slots.len()})\n"
+    for blk in f.blocks {
+        out.push("  bb${blk.id} (${blk.label}):")
+        for inst in blk.insts {
+            out.push(" ")
+            if inst.op is .Call { callee, .. } {
+                out.push("Call(${bir_label(labels, callee)})")
+            } else {
+                out.push(compiler.bir_op_name(inst.op))
+            }
+        }
+        out.push(" -> ")
+        out.push(match blk.term {
+            .Jump { target } => "jump bb$target"
+            .Branch { then_bb, else_bb, .. } => "br bb$then_bb/bb$else_bb"
+            .Switch { .. } => "switch"
+            .Return { .. } => "ret"
+            .Trap { kind, .. } => "trap(${trap_kind_name(kind)})"
+            .Interrupt { .. } => "interrupt"
+        })
+        out.push("\n")
+    }
+    out
+}
