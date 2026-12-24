@@ -114,7 +114,6 @@ if [ -n "$naga_bin" ]; then
     trap 'rm -rf "$tmp"' EXIT
     cp "$wgsl" "$tmp/ui.wgsl"
     if ! "$naga_bin" "$tmp/ui.wgsl" >/dev/null; then
-        printf 'shader-parity: naga validation failed for %s\n' "$wgsl" >&2
         naga_note="naga validation failed for $wgsl"
         fail=1
     else
