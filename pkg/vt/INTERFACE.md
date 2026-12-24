@@ -138,14 +138,25 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
   - Else `.Visible { row: s.cursor.row + s.scroll_offset, col: s.cursor.col, shape: s.cursor.shape, blink: s.cursor.blink }`.
 - Incremental reuse: `Terminal.instance_id()` returns a process-unique nonzero `u64` (via `std.sync.next_unique_id()`,
   preserved across `RIS`) so callers reusing `out` across terminals cannot alias cached rows.
+  Callers reusing `out` must leave its cached `RowSnapshot` contents unmodified (or pass
+  `Snapshot.empty()`).
   If `out.size == size && out.screen == screen && out.rows.len() == rows` (and `instance_id` matches),
-  for each row `r`, compare `s.row_meta(abs_r).key()` with `out.rows[r].key`.
-  - If equal (and `out.dirty` wasn't invalidated by a resize/screen switch), keep `bg_spans`/`runs`/`links` untouched
-    and set `out.rows[r].dirty = false`.
+  first check for a full-viewport scroll (`rows >= 2`): when slot `0` kept neither its exact
+  `RowKey` nor its nonzero `RowId`, look for an exact `RowKey` match (with a nonzero `RowId`) for
+  the first visible row in `out.rows[1..rows]`, or else (when slot `rows - 1` kept neither its exact
+  `RowKey` nor its nonzero `RowId`) for the last visible row in `out.rows[0..rows - 1]`. When one
+  matches, every visible page is non-cold, and every slot changed `RowKey`, `out.rows` is rotated in
+  place before matching; otherwise rotation is skipped (for example on cold pages or partial scrolls
+  where any slot kept its `RowKey`). Then, for each row `r`, compare the row's `RowKey` with
+  `out.rows[r].key`:
+  - If equal (and, after rotation, the row has a nonzero `RowId`), keep `bg_spans`/`runs`/`links`
+    untouched, refresh `wrapped` and `line_size`, and set `out.rows[r].dirty = true` when rotated or
+    `false` otherwise.
   - Otherwise rebuild `bg_spans`, `runs`, `links` in place (clearing and reusing existing `Vec` capacity),
-    update `key` and `wrapped`, and set `dirty = true`.
-- `out.dirty`: `.Clean` if zero rows rebuilt and cursor/scroll/size/screen/generation match; `.Full` if size/screen changed
-  or all rows rebuilt (or `out.rows` was empty); otherwise `.Partial`.
+    update `key`, `wrapped`, and `line_size`, and set `dirty = true`.
+- `out.dirty`: `.Clean` if zero rows were dirtied and cursor/scroll/size/screen/generation match;
+  `.Full` if `instance_id`/size/screen changed, `out.rows` was empty, or all rows were dirtied
+  (including after a scroll rotation); otherwise `.Partial`.
 - `bg_spans`: merge adjacent columns with identical non-default background `Color` (from `resolve_cell_style`).
   Does not emit a separate span for `ATTR_REVERSE` when the cell's foreground is `Color.Default`
   (renderers inspect `ATTR_REVERSE` on `CellRun.style` and swap against the theme fg/bg).
@@ -327,7 +338,19 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
   - `Terminal.allocated_cell_bytes` sums `cells.len() * 8` across `primary` and `alt` (drops when cold or pruned free-list pages release their cell slabs).
 - `BVTP` v1 binary codec (`cm_` prefix):
   - 46-byte header: magic `BVTP`, version `1u8`, reserved `0u8`, little-endian `cols`, `rows_cap`, `start_row`, `row_count`, `epoch`.
-  - Followed by live cells (`start_row..row_count`, raw `u64` LE), live `RowMeta` (`id`, `gen`, `flags`, `used_cols`), `StyleTable.entries` (buckets rebuilt on decode), `GraphemePool` (`scalars` + `spans`), and `LinkPool` (`epoch`, entries with UTF-8 validation, refcounts, and aggregate byte cap `MAX_PAGE_LINK_BYTES` matching `LinkPool.intern_and_bind`, `free_ids`, and strictly ascending sparse `(cell_off: u16, link_id: u16)` bindings with refcount reconciliation; buckets rebuilt on decode).
+  - Followed by live cells (`start_row..row_count`, raw `u64` LE), live `RowMeta` (`id`, `gen`,
+    `flags`, `used_cols`), `StyleTable.entries` (at most `MAX_STYLE_ID + 1` entries; rejecting
+    non-canonical `PackedColor` encodings via `PackedColor.from_canonical_raw`, `attrs` bits outside
+    `STYLE_ATTR_MASK`, invalid underline tags, a non-default entry at index `0` or any default style
+    at index `>= 1`, and duplicate entries in `1..len` when rebuilding buckets via
+    `StyleTable.rebuild_buckets`), `GraphemePool` (`scalars` + `spans`, at most
+    `MAX_PAGE_GRAPHEMES * MAX_GRAPHEME_SCALARS` scalars and `MAX_PAGE_GRAPHEMES` spans; rejecting
+    nonzero `pad`, zero-length spans, `len > MAX_GRAPHEME_SCALARS`, and out-of-bounds spans), and
+    `LinkPool` (`epoch`, entries with
+    UTF-8 validation, refcounts, and aggregate byte cap `MAX_PAGE_LINK_BYTES` matching
+    `LinkPool.intern_and_bind`, `free_ids`, and strictly ascending sparse
+    `(cell_off: u16, link_id: u16)` bindings with refcount reconciliation; buckets rebuilt via
+    `LinkPool.rebuild_buckets`, rejecting duplicate live hyperlinks sharing `(id, uri)`).
   - Compressed with `std.compress.zstd.compress_with_scratch_into` (checksummed RFC 8878 frame: single-segment up to 4 MiB, or windowed with an exact 4 MiB `Window_Descriptor` when `live_bytes > 4 MiB`) into an exact-sized `std.bytes.Bytes`. When `compressed.len() >= live_bytes`, the page stays resident and is marked `PageStorage.Incompressible` (`pages_skipped += 1`) so future ticks skip it.
   - Decoded with `scan_frame` (single frame, exact EOF, `dict_id == 0`, checksum present, `single_segment == true` — including previously encoded frames above 4 MiB — or `!single_segment` only when `live_bytes > 4 MiB` and `window == 4 MiB`, `content_size == Some(live_bytes)`), `DecodeOptions.strict_window(live_bytes, max(live_bytes, 128 KiB))`, `live_bytes <= 16 MiB`, and `decompress_with_scratch_into(..., live_bytes, ...)`, followed by strict structural validation, exact EOF, and owner verification (`cols == PageList.cols`, `rows_cap == PageList.rows_cap`, and `bump_link_epoch(decoded.links.epoch)` equal to the retained hollow `Page.links.epoch`).
 - Eligibility & transparent access:

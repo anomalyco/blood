@@ -74,7 +74,13 @@ static_assert(offsetof(BloodVkTextPush, viewport_dp) == 0u, "BloodVkTextPush.vie
 static_assert(offsetof(BloodVkTextPush, scale) == 8u, "BloodVkTextPush.scale");
 static_assert(offsetof(BloodVkTextPush, flags) == 12u, "BloodVkTextPush.flags");
 
+typedef struct VkTextQuadGpu {
+    float rect[4], uv[4], color[4], clip[4], clip_radii[4], fade[3], pad;
+} VkTextQuadGpu;
+
 typedef struct BloodVkTextFramePrep {
+    VkTextQuadGpu *vertices;
+    uint64_t mask_generation, color_generation;
     uint32_t total_quads;
     uint32_t band_counts[BLOOD_VK_TEXT_BUCKETS];
     uint32_t upload_y0;

@@ -11,7 +11,7 @@ Pure-Blood Android surface driver (`namespace ui.android`; `caps: []`) pairing `
 - `host/android_renderer.h` — pluggable C23 renderer vtable (`BloodAndroidRendererOps`) and `blood_android_set_renderer_ops` registration hook (defaults to an inert headless fallback when unset)
 - `host/native_activity.c` — C23 `ANativeActivity` host shell (`ALooper`, `AInputQueue`, `AChoreographer`, soft keyboard toggles, Back, instance-state snapshot round-trip, and handle-keyed synchronous `WindowHost` ABI bridge)
 - `host/bootstrap_android.c` — opt-in `__attribute__((constructor))` translation unit that auto-registers `blood_android_vulkan_renderer_ops()` during `dlopen` for zero-Java `android:hasCode="false"` `NativeActivity` APKs (list it in `c_sources` so `.init_array` is retained; omit for headless or custom registration)
-- `host/vulkan_android.{h,c}`, `host/vulkan_text_android.{h,c}`, `host/shaders_spv.h`, `host/shaders_text_spv.h`, and `host/shaders/{quad,text}.{vert,frag}` — C23 Vulkan 1.1 `VK_KHR_android_surface` renderer. It loads `libvulkan.so` dynamically and draws quads, triangles, images, strokes, icons, then text within each layer and draw band. Call `blood_android_vulkan_set_jvm(vm)` before renderer creation for text and icons. Icons use the Linux Unicode fallbacks in `ui_icons.h` and the density-scaled Android text atlas.
+- `host/vulkan_android.{h,c}`, `host/vulkan_text_android.{h,c}`, `host/shaders_spv.h`, `host/shaders_text_spv.h`, `host/shaders_card_spv.h`, and `host/shaders/{quad,text,card}.{vert,frag}` — C23 Vulkan 1.1 `VK_KHR_android_surface` renderer. It loads `libvulkan.so` dynamically and draws quads, triangles, images, strokes, icons, then text within each layer and draw band. Call `blood_android_vulkan_set_jvm(vm)` before renderer creation for text and icons. Icons use the Linux Unicode fallbacks in `ui_icons.h` and the density-scaled Android text atlas.
 - `host/image_store.h` — the activity retains up to 1,024 straight-alpha RGBA8 uploads totaling 16 MiB. Upload and release through the active event handle. Each Vulkan frame slot copies the pixels after a change or surface replacement; release unused images to reclaim space.
 - `host/text_android.{h,c}` — C23 JNI text measurement, font metrics, and ARGB rasterization backend for Android API 28+ (`android.graphics.{Paint,Typeface,Rect,Bitmap,Canvas}`); strictly decodes RFC 3629 UTF-8 to UTF-16 and requires no `-ljnigraphics` link dependency
 - `host/text_atlas_android.{h,c}` — Shelf-packed R8 masks for ordinary text. The first line with intrinsic color creates a separate RGBA8 atlas. Android shapes whole lines so mixed text, flags and joined emoji retain their original placement. The color cache keys on foreground RGB; opacity, clipping and selection backgrounds remain independent. Both samplers share one draw in the original run order. At the default width the mask is 2048×2048 (4 MiB) and color is 2048×1024 (8 MiB), each with one CPU copy, one GPU image and up to two staging copies. The color atlas keeps full line width and evicts independently.
@@ -79,6 +79,21 @@ Use `new BloodView(context, blending, BloodView.SurfaceMode.TRANSLUCENT)` for a
 media overlay that shows video through uncovered pixels. A native blendable UNORM swapchain
 is required for encoded blending; otherwise the renderer uses its usual linear
 target. Rebuild the Java and native parts together.
+
+### Rotating a card
+
+On Android, set `rotation` in clockwise degrees on the card container. The pivot uses the same fractions as `scale`: `(0, 0)` is the top left and `(0.5, 0.5)` is the center.
+
+```blood
+let style = v.style(ui.Style { rotation: 3.0, anchor_x: 0.5, anchor_y: 0.5 })
+v.col("card", ui.Box { w: .Fixed(288.0), h: .Fixed(224.0), style }) { mut v =>
+    v.text("title", "Catch Up", ui.StyleId.none())
+}
+```
+
+For a moving card, use `cmds.animate(ui.key("card"), ui.Prop.Rotation, degrees, ui.motion.SWIFT)` with the card's full key. This updates the angle on paint frames. Animate back to `0.0` to return to direct drawing and release the texture.
+
+The Android Vulkan host caches one rotating subtree per frame (the first nonzero angle in declaration order). Keep its contents in one layer and place it outside scrolling or clipping parents: inherited clips rotate with the card. The card, border, shadow and children rotate together. Taps use the inverse transform. At zero the ordinary path draws directly. Other hosts ignore rotation. If texture allocation fails Android draws the card unrotated.
 
 ### Callbacks from other threads
 

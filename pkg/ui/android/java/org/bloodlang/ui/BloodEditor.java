@@ -179,6 +179,9 @@ final class BloodEditor extends EditText {
             params.width = w;
             params.height = h;
             setLayoutParams(params);
+        } else if ((getX() != x || getY() != y) && !isLayoutRequested()) {
+            // Recompute the window's transparent region over the SurfaceView.
+            requestLayout();
         }
         setX(x);
         setY(y);
