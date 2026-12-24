@@ -144,4 +144,4 @@ They have no TLS 1.2 and don't check whether a certificate was revoked. They are
 
 `blood` ships with `std` already compiled and checked, in a `std-store` directory. Inside a checkout
 of Blood itself, it builds from the checkout's `std/`. `BLOOD_STD_STORE=DIR` uses another copy, and fails if
-it can't read it. `BLOOD_STD_STORE=0` uses none.
+it can't read it. `BLOOD_STD_STORE=0` loads none (no `std` fallback); unset it to restore.
