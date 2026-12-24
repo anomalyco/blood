@@ -43,6 +43,14 @@ const uint TRIANGLE = 100u;
 const uint IMAGE = 101u;
 const uint STROKE = 102u;
 
+// Convert straight color before interpolation. Coverage and alpha stay linear.
+vec4 encoded(vec4 c) {
+    if (c.a <= 0.0) return vec4(0.0);
+    vec3 l = max(c.rgb / c.a, vec3(0.0));
+    vec3 rgb = mix(l * 12.92, 1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, greaterThan(l, vec3(0.0031308)));
+    return vec4(rgb * c.a, c.a);
+}
+
 void main() {
     v_rect = in_rect;
     v_clip = in_clip;
@@ -79,6 +87,10 @@ void main() {
             pad = in_shadow.x * 2.4 + abs(in_shadow.y) + max(in_shadow.z, 0.0) + 2.0;
         }
         pt = mix(in_rect.xy - pad, in_rect.xy + in_rect.zw + pad, k_corners[gl_VertexIndex]);
+    }
+    if ((pc.flags & 4u) != 0u) {
+        v_fill = encoded(v_fill);
+        v_second_ink = encoded(v_second_ink);
     }
     vec2 vp = max(pc.viewport_dp, vec2(1.0));
 

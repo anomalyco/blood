@@ -414,11 +414,15 @@ static void fake_draw_text(FakeObject *canvas, jstring string, float x, FakeObje
 }
 
 static float g_spacing;
+static jstring g_features;
 static void fake_CallVoidMethod(JNIEnv *env, jobject obj, jmethodID mid, ...) {
     (void)env;
     va_list ap;
     va_start(ap, mid);
     switch ((FakeMethod)(uintptr_t)mid) {
+        case FM_PAINT_SET_FEATURES:
+            g_features = va_arg(ap, jstring);
+            break;
         case FM_PAINT_SET_SPACING:
             g_spacing = (float)va_arg(ap, double);
             break;
@@ -617,7 +621,19 @@ static int run_android_text_tests(void) {
     CHECK(nearf(g_spacing, -1.0f / 64.0f));
     blood_android_text_free_bitmap(&tracked);
     CHECK(blood_android_text_measure(text, word, 3, 18, 0, NULL, 0) > 0);
-    CHECK(g_spacing == 0.0f);
+    CHECK(g_spacing == 0.0f && !g_features);
+    uint32_t digits = tight | (512u << 8);
+    calls = g_width_calls;
+    CHECK(blood_android_text_measure(text, word, 3, 14, digits, NULL, 0) > 0);
+    CHECK(g_width_calls == calls + 1 && g_features == text->tnum_str);
+    CHECK(blood_android_text_rasterize(text, word, 3, 14, digits, NULL, 0, 2, UINT32_MAX, &tracked));
+    CHECK(g_features == text->tnum_str && nearf(g_spacing, -1.0f / 64.0f));
+    blood_android_text_free_bitmap(&tracked);
+    CHECK(blood_android_text_rasterize(text, word, 3, 14, tight, NULL, 0, 2, UINT32_MAX, &tracked));
+    CHECK(!g_features);
+    blood_android_text_free_bitmap(&tracked);
+    CHECK(blood_android_text_measure(text, word, 3, 14, 384u << 8, NULL, 0) > 0);
+    CHECK(!g_features && nearf(g_spacing, 640.0f / 4096.0f));
 
     const float scales[] = { 1.0f, 2.0f, 2.625f, 2.75f, 3.0f };
     for (size_t i = 0; i < sizeof(scales) / sizeof(scales[0]); ++i) {
@@ -885,7 +901,8 @@ void blood_android_text_set_fonts(BloodAndroidText *t, struct BloodAndroidFonts 
     (void)t; (void)fonts;
 }
 
-BloodAndroidText *blood_android_text_create(JavaVM *vm) {
+BloodAndroidText *blood_android_text_create_for_target(JavaVM *vm, bool encoded) {
+    (void)encoded;
     (void)vm;
     BloodAndroidText *t = calloc(1u, sizeof(*t));
     if (t == NULL) return NULL;
@@ -981,6 +998,10 @@ void blood_android_text_atlas_destroy(BloodAndroidTextAtlas *a) {
 
 void blood_android_text_atlas_clear(BloodAndroidTextAtlas *a) {
     (void)a;
+}
+
+void blood_android_text_atlas_set_encoded(BloodAndroidTextAtlas *a, bool encoded) {
+    (void)a; (void)encoded;
 }
 
 bool blood_android_text_atlas_set_scale(BloodAndroidTextAtlas *a, float scale) {
@@ -1479,7 +1500,7 @@ static int run_text_tests(void) {
     CHECK(g_atlas_create_scale == 2.5f);
     BloodAndroidText *fake_text = g_last_text;
     CHECK(fake_text != NULL);
-    CHECK(g_atlas_create_src.ctx == (void *)fake_text);
+    CHECK(g_atlas_create_src.ctx == vt);
     CHECK(g_atlas_create_src.free_bitmap == blood_android_text_free_bitmap);
     CHECK(g_atlas_create_src.rasterize != NULL);
     CHECK(g_atlas_create_src.font_metrics != NULL);
@@ -1979,7 +2000,7 @@ static int run_text_tests(void) {
     g_destroy_pipeline_calls = 0;
     g_destroy_shader_module_calls = 0;
     bool pdl = false;
-    CHECK(blood_vk_text_rebuild_pipeline(vtup, rp, &pdl) == false);
+    CHECK(blood_vk_text_rebuild_pipeline(vtup, rp, false, &pdl) == false);
     CHECK(pdl == true);
     CHECK(vtup->pipeline == VK_NULL_HANDLE);
     CHECK(g_destroy_pipeline_calls == 1);
@@ -2098,7 +2119,8 @@ void blood_vk_text_destroy(BloodVkText *vt, bool safe_to_destroy_gpu) {
 }
 
 bool blood_vk_text_rebuild_pipeline(
-    BloodVkText *vt, VkRenderPass render_pass, bool *out_device_lost) {
+    BloodVkText *vt, VkRenderPass render_pass, bool encoded, bool *out_device_lost) {
+    (void)encoded;
     (void)vt; (void)render_pass;
     g_text_rebuild_calls++;
     if (out_device_lost != NULL) *out_device_lost = false;
@@ -2462,7 +2484,44 @@ static QuadInst make_valid_quad(void) {
     return q;
 }
 
+static bool supports_unorm;
+static bool lists_unorm;
+
+static VkResult VKAPI_CALL trial_formats(VkPhysicalDevice d, VkSurfaceKHR s, uint32_t *count, VkSurfaceFormatKHR *list) {
+    (void)d; (void)s;
+    *count = lists_unorm ? 2 : 1;
+    if (list) {
+        list[0] = (VkSurfaceFormatKHR){ VK_FORMAT_R8G8B8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+        if (lists_unorm) list[1] = (VkSurfaceFormatKHR){ VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+    }
+    return VK_SUCCESS;
+}
+
+static void VKAPI_CALL trial_properties(VkPhysicalDevice d, VkFormat fmt, VkFormatProperties *props) {
+    (void)d;
+    *props = (VkFormatProperties){0};
+    if (supports_unorm || fmt == VK_FORMAT_R8G8B8A8_SRGB)
+        props->optimalTilingFeatures = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+}
+
+static int test_blending(void) {
+    BloodAndroidRenderer r = {0};
+    r.vk.GetPhysicalDeviceSurfaceFormatsKHR = trial_formats;
+    r.vk.GetPhysicalDeviceFormatProperties = trial_properties;
+    VkChosenFormat fmt;
+    lists_unorm = supports_unorm = true;
+    CHECK(vk_choose_format(&r, &fmt) && fmt.view_format == VK_FORMAT_R8G8B8A8_SRGB);
+    r.prefer_encoded = true;
+    CHECK(vk_choose_format(&r, &fmt) && fmt.view_format == VK_FORMAT_R8G8B8A8_UNORM);
+    supports_unorm = false;
+    CHECK(vk_choose_format(&r, &fmt) && fmt.view_format == VK_FORMAT_R8G8B8A8_SRGB);
+    lists_unorm = false;
+    CHECK(vk_choose_format(&r, &fmt) && fmt.view_format == VK_FORMAT_R8G8B8A8_SRGB);
+    return 0;
+}
+
 static int run_renderer_tests(void) {
+    if (test_blending()) return 1;
     // 1. Renderer ops table exposes the Android Vulkan entry points.
     const BloodAndroidRendererOps *ops = blood_android_vulkan_renderer_ops();
     CHECK(ops != NULL);

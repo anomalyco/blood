@@ -27,6 +27,9 @@ extern "C" {
 // Returns the static Vulkan 1.1 renderer vtable (valid for the lifetime of the DSO).
 BLOOD_ANDROID_EXPORT const BloodAndroidRendererOps *blood_android_vulkan_renderer_ops(void);
 
+// Optional View creator. Falls back to linear blending without a blendable UNORM surface.
+BloodAndroidRenderer *blood_android_vulkan_create_srgb(ANativeWindow *, uint32_t, uint32_t, float);
+
 // Set the process-wide `JavaVM` used to initialize the JNI text backend for subsequent
 // renderer creations (mutex-protected). Calling this explicitly (including with `NULL`)
 // pins the choice and prevents `on_activity_create` from overwriting it automatically;
