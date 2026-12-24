@@ -285,6 +285,70 @@ function Get-BloodNormalizedExtendedPath {
     return $ext
 }
 
+function Resolve-BloodFileSystemPath {
+    <#
+    .SYNOPSIS
+        Resolves a filesystem path against PowerShell's current FileSystem
+        location rather than the process working directory, allowing paths that
+        do not exist yet and rejecting non-FileSystem PowerShell providers.
+        Matches Resolve-BloodUninstallFileSystemPath in uninstall.ps1 because
+        install.ps1 is distributed standalone.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [string]$ParameterName = "Path"
+    )
+
+    if ($Path.StartsWith('\\?\', [System.StringComparison]::Ordinal) -or $Path.StartsWith('\\.\', [System.StringComparison]::Ordinal)) {
+        return $Path
+    }
+    if ($Path.StartsWith('\\', [System.StringComparison]::Ordinal) -or $Path.StartsWith('//', [System.StringComparison]::Ordinal)) {
+        try {
+            return [System.IO.Path]::GetFullPath($Path)
+        } catch {
+            throw "Invalid -$ParameterName '$Path': $($_.Exception.Message)"
+        }
+    }
+    $provider = $null
+    $drive = $null
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        $ex = $_.Exception
+        $isDriveMissing = $false
+        while ($null -ne $ex) {
+            if ($ex -is [System.Management.Automation.DriveNotFoundException]) {
+                $isDriveMissing = $true
+                break
+            }
+            $ex = $ex.InnerException
+        }
+        if ($isDriveMissing -and $Path -match '\A[A-Za-z]:[\\/]') {
+            try {
+                return [System.IO.Path]::GetFullPath($Path)
+            } catch {
+                throw "Invalid -$ParameterName '$Path': $($_.Exception.Message)"
+            }
+        }
+        throw "Invalid -$ParameterName '$Path': $($_.Exception.Message)"
+    }
+    if ($null -eq $provider -or $provider.Name -ne "FileSystem") {
+        $providerName = if ($null -ne $provider) { $provider.Name } else { "unknown" }
+        throw "Invalid -$ParameterName '$Path': resolves to PowerShell provider '$providerName', expected 'FileSystem'."
+    }
+    if ([string]::IsNullOrWhiteSpace($resolved)) {
+        throw "Invalid -$ParameterName '$Path': resolved to an empty filesystem path."
+    }
+    if ($resolved.StartsWith('\\?\', [System.StringComparison]::Ordinal) -or $resolved.StartsWith('\\.\', [System.StringComparison]::Ordinal)) {
+        return $resolved
+    }
+    try {
+        return [System.IO.Path]::GetFullPath($resolved)
+    } catch {
+        throw "Invalid -$ParameterName '$Path': $($_.Exception.Message)"
+    }
+}
+
 function Get-BloodAttributesOrNull {
     <#
     .SYNOPSIS
@@ -1721,10 +1785,17 @@ function Invoke-BloodInstall {
     } else {
         Join-Path ([System.Environment]::GetFolderPath("LocalApplicationData")) "Programs\Blood"
     }
-    $resolvedRoot = if ([string]::IsNullOrWhiteSpace($InstallRoot)) {
-        [System.IO.Path]::GetFullPath($defaultRoot)
+    $defaultRootFull = $null
+    if ([string]::IsNullOrWhiteSpace($InstallRoot)) {
+        $defaultRootFull = Resolve-BloodFileSystemPath -Path $defaultRoot -ParameterName "InstallRoot"
+        $resolvedRoot = $defaultRootFull
     } else {
-        [System.IO.Path]::GetFullPath($InstallRoot)
+        $resolvedRoot = Resolve-BloodFileSystemPath -Path $InstallRoot -ParameterName "InstallRoot"
+        try {
+            $defaultRootFull = Resolve-BloodFileSystemPath -Path $defaultRoot -ParameterName "InstallRoot"
+        } catch {
+            $defaultRootFull = $null
+        }
     }
     Assert-BloodSupportedInstallRoot -Root $resolvedRoot
 
@@ -1768,12 +1839,12 @@ function Invoke-BloodInstall {
         $resolvedVersion = $Version
 
         if (-not [string]::IsNullOrWhiteSpace($ArchivePath)) {
-            $localArchive = [System.IO.Path]::GetFullPath($ArchivePath)
+            $localArchive = Resolve-BloodFileSystemPath -Path $ArchivePath -ParameterName "ArchivePath"
             if (-not (Test-Path -LiteralPath $localArchive)) {
                 throw "Archive not found: $localArchive"
             }
             if (-not [string]::IsNullOrWhiteSpace($ChecksumsPath)) {
-                $localChecksums = [System.IO.Path]::GetFullPath($ChecksumsPath)
+                $localChecksums = Resolve-BloodFileSystemPath -Path $ChecksumsPath -ParameterName "ChecksumsPath"
             } else {
                 $localChecksums = Join-Path ([System.IO.Path]::GetDirectoryName($localArchive)) "SHA256SUMS.txt"
             }
@@ -2164,7 +2235,7 @@ function Invoke-BloodInstall {
         # 7. Write ownership manifest atomically BEFORE updating HKCU\Environment\Path so a
         #    registry failure never leaves live installed files without an ownership manifest.
         #    Preserve prior path_updated across upgrades so uninstall still cleans up PATH.
-        $pathToken = if ($resolvedRoot.Equals([System.IO.Path]::GetFullPath($defaultRoot), [System.StringComparison]::OrdinalIgnoreCase)) {
+        $pathToken = if ($null -ne $defaultRootFull -and $resolvedRoot.Equals($defaultRootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
             "%LOCALAPPDATA%\Programs\Blood\bin"
         } else {
             $liveBinDir

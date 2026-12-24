@@ -543,6 +543,48 @@ public static class BloodInstallerTestSparse {
     $trimChain = Get-BloodOwnedPathChain -Root "C:\tmp\blood\" -Path "C:\tmp\blood\share\blood\std-store\"
     Assert-True ($trimChain.RootPath -eq "\\?\C:\tmp\blood" -and $trimChain.FullPath -eq "\\?\C:\tmp\blood\share\blood\std-store" -and $trimChain.RelativePath -eq "share\blood\std-store") "Get-BloodOwnedPathChain trims non-root trailing separators"
 
+
+    # Regression (#2757): Resolve-BloodFileSystemPath / Resolve-BloodUninstallFileSystemPath
+    $instFsAst = (Get-Command Resolve-BloodFileSystemPath).ScriptBlock.Ast.Body
+    $uninstFsAst = (Get-Command Resolve-BloodUninstallFileSystemPath).ScriptBlock.Ast.Body
+    Assert-True ($instFsAst.ParamBlock.Extent.Text -ceq $uninstFsAst.ParamBlock.Extent.Text) "Resolve-BloodFileSystemPath matches Resolve-BloodUninstallFileSystemPath parameters"
+    Assert-True ($instFsAst.EndBlock.Extent.Text -ceq $uninstFsAst.EndBlock.Extent.Text) "Resolve-BloodFileSystemPath matches Resolve-BloodUninstallFileSystemPath body"
+    $relUnitDir = Join-Path $WorkDir "rel-path-unit [1]"
+    New-Item -ItemType Directory -Force -Path $relUnitDir | Out-Null
+    $relSavedLoc = Get-Location
+    $relProcCwd = [System.Environment]::CurrentDirectory
+    try {
+        Set-Location -LiteralPath $relUnitDir
+        Assert-True (-not $relProcCwd.Equals($relUnitDir, [System.StringComparison]::OrdinalIgnoreCase)) "Process working directory differs from PowerShell location after Set-Location"
+        Assert-True ((Resolve-BloodFileSystemPath -Path "root [a]\sub" -ParameterName "InstallRoot") -eq (Join-Path $relUnitDir "root [a]\sub")) "Resolve-BloodFileSystemPath resolves nonexistent bracketed relative path against PowerShell location"
+        Assert-True ((Resolve-BloodUninstallFileSystemPath -Path "dist [b]/blood.zip" -ParameterName "ArchivePath") -eq (Join-Path $relUnitDir "dist [b]\blood.zip")) "Resolve-BloodUninstallFileSystemPath resolves forward-slash relative path against PowerShell location"
+        Assert-True ((Resolve-BloodFileSystemPath -Path "..\sibling" -ParameterName "InstallRoot") -eq (Join-Path $WorkDir "sibling")) "Resolve-BloodFileSystemPath collapses parent traversal against PowerShell location"
+        $missingDrive = $null
+        foreach ($code in 90..68) {
+            $dl = [char]$code
+            if ($null -eq (Get-PSDrive -Name ([string]$dl) -ErrorAction SilentlyContinue)) { $missingDrive = $dl; break }
+        }
+        if ($null -ne $missingDrive) {
+            $missingDrivePath = "$($missingDrive):\absent\blood"
+            Assert-True ((Resolve-BloodFileSystemPath -Path $missingDrivePath -ParameterName "InstallRoot") -eq $missingDrivePath) "Resolve-BloodFileSystemPath preserves rooted missing-drive path"
+        }
+        $regExplicitThrew = $false
+        try { [void](Resolve-BloodFileSystemPath -Path "HKCU:\Software\Blood" -ParameterName "InstallRoot") } catch { $regExplicitThrew = ($_.Exception.Message -match "Registry.*FileSystem") }
+        Assert-True $regExplicitThrew "Resolve-BloodFileSystemPath rejects explicit Registry provider path"
+        Set-Location -LiteralPath "HKCU:\"
+        $regRelThrew = $false
+        try { [void](Resolve-BloodFileSystemPath -Path "root" -ParameterName "InstallRoot") } catch { $regRelThrew = ($_.Exception.Message -match "Registry.*FileSystem") }
+        Assert-True $regRelThrew "Resolve-BloodFileSystemPath rejects relative path from Registry provider location"
+        $uninstRegRelThrew = $false
+        try { [void](Resolve-BloodUninstallFileSystemPath -Path "root" -ParameterName "InstallRoot") } catch { $uninstRegRelThrew = ($_.Exception.Message -match "Registry.*FileSystem") }
+        Assert-True $uninstRegRelThrew "Resolve-BloodUninstallFileSystemPath rejects relative path from Registry provider location"
+        Assert-True ((Resolve-BloodFileSystemPath -Path "C:\abs\blood" -ParameterName "InstallRoot") -eq "C:\abs\blood") "Resolve-BloodFileSystemPath accepts absolute drive path from Registry location"
+        Assert-True ((Resolve-BloodFileSystemPath -Path "\\server\share\blood" -ParameterName "InstallRoot") -eq "\\server\share\blood") "Resolve-BloodFileSystemPath accepts UNC path from Registry location"
+        Assert-True ((Resolve-BloodFileSystemPath -Path "\\?\C:\abs\blood" -ParameterName "InstallRoot") -eq "\\?\C:\abs\blood") "Resolve-BloodFileSystemPath accepts extended-length path from Registry location"
+    } finally {
+        Set-Location -LiteralPath $relSavedLoc.Path
+    }
+
     $missingCleanupPath = Join-Path $WorkDir "missing-cleanup-path"
     Remove-BloodPathForce -Root $WorkDir -Path $missingCleanupPath
     Assert-True (-not [System.IO.Directory]::Exists($missingCleanupPath)) "Remove-BloodPathForce treats missing path as a no-op"
@@ -2085,6 +2127,66 @@ function Remove-BloodFileNonRecursive {
         } finally {
             $env:TEMP = $savedTemp
             $env:TMP = $savedTmp
+        }
+    }
+
+
+    # Regression (#2757): install.ps1 and uninstall.ps1 resolve relative paths against PowerShell's
+    # current location (not [Environment]::CurrentDirectory) after Set-Location, including brackets.
+    $relWork = Join-Path $WorkDir "rel-e2e [loc]"
+    $relDist = Join-Path $relWork "dist [pkg]"
+    $relSumsDir = Join-Path $relWork "sums [chk]"
+    New-Item -ItemType Directory -Force -Path $relDist, $relSumsDir | Out-Null
+    Copy-Item -LiteralPath $pkg1.ArchivePath -Destination (Join-Path $relDist $pkg1.ArchiveName)
+    Copy-Item -LiteralPath $pkg1.ChecksumsPath -Destination (Join-Path $relSumsDir "custom.sha256")
+    $relSavedE2e = Get-Location
+    $relSavedProcCwd = [System.Environment]::CurrentDirectory
+    try {
+        Set-Location -LiteralPath $relWork
+        $relExpectedRoot = Join-Path $relWork "root [1]"
+        & $installScript -ArchivePath "dist [pkg]\$($pkg1.ArchiveName)" -ChecksumsPath "sums [chk]\custom.sha256" -InstallRoot "root [1]" -NoPathUpdate -SkipDoctor | Out-Null
+        Assert-True (Test-Path -LiteralPath (Join-Path $relExpectedRoot "bin\blood.exe")) "install.ps1 installs into relative bracketed -InstallRoot after Set-Location"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $relSavedProcCwd "root [1]"))) "install.ps1 did not create relative -InstallRoot under process working directory"
+        & $uninstallScript -InstallRoot "root [1]" -NoPathUpdate | Out-Null
+        Assert-True (-not (Test-Path -LiteralPath $relExpectedRoot)) "uninstall.ps1 removes relative bracketed -InstallRoot after Set-Location"
+        # Also test inferred sibling SHA256SUMS.txt with relative -ArchivePath
+        Copy-Item -LiteralPath $pkg1.ChecksumsPath -Destination (Join-Path $relDist "SHA256SUMS.txt")
+        $relExpectedRoot2 = Join-Path $relWork "root [2]"
+        & $installScript -ArchivePath "dist [pkg]\$($pkg1.ArchiveName)" -InstallRoot "root [2]" -NoPathUpdate -SkipDoctor | Out-Null
+        Assert-True (Test-Path -LiteralPath (Join-Path $relExpectedRoot2 "bin\blood.exe")) "install.ps1 resolves sibling SHA256SUMS.txt from relative -ArchivePath after Set-Location"
+        & $uninstallScript -InstallRoot "root [2]" -NoPathUpdate | Out-Null
+        Assert-True (-not (Test-Path -LiteralPath $relExpectedRoot2)) "uninstall.ps1 removes second relative bracketed -InstallRoot after Set-Location"
+        Set-Location -LiteralPath "HKCU:\"
+        $relHkcuThrew = $false
+        try {
+            & $installScript -ArchivePath "dist [pkg]\$($pkg1.ArchiveName)" -InstallRoot "root [hkcu]" -NoPathUpdate -SkipDoctor | Out-Null
+        } catch {
+            $relHkcuThrew = ($_.Exception.Message -match "Registry.*FileSystem")
+        }
+        Assert-True $relHkcuThrew "install.ps1 rejects relative paths when invoked from Registry provider location"
+        $relUninstHkcuThrew = $false
+        try {
+            & $uninstallScript -InstallRoot "root [hkcu]" -NoPathUpdate | Out-Null
+        } catch {
+            $relUninstHkcuThrew = ($_.Exception.Message -match "Registry.*FileSystem")
+        }
+        Assert-True $relUninstHkcuThrew "uninstall.ps1 rejects relative paths when invoked from Registry provider location"
+        # Explicit absolute -InstallRoot succeeds from HKCU:\ even when LOCALAPPDATA is relative
+        $savedLocalAppData = $env:LOCALAPPDATA
+        try {
+            $env:LOCALAPPDATA = "relative-localappdata"
+            $relAbsRoot = Join-Path $relWork "root [abs]"
+            & $installScript -ArchivePath (Join-Path $relDist $pkg1.ArchiveName) -InstallRoot $relAbsRoot -NoPathUpdate -SkipDoctor | Out-Null
+            Assert-True (Test-Path -LiteralPath (Join-Path $relAbsRoot ".blood-install-manifest.json")) "install.ps1 with explicit absolute -InstallRoot succeeds from HKCU:\ even when LOCALAPPDATA is relative"
+            & $uninstallScript -InstallRoot $relAbsRoot -NoPathUpdate | Out-Null
+            Assert-True (-not (Test-Path -LiteralPath $relAbsRoot)) "uninstall.ps1 with explicit absolute -InstallRoot succeeds from HKCU:\ even when LOCALAPPDATA is relative"
+        } finally {
+            $env:LOCALAPPDATA = $savedLocalAppData
+        }
+    } finally {
+        Set-Location -LiteralPath $relSavedE2e.Path
+        if (Test-Path -LiteralPath $relWork) {
+            Remove-Item -LiteralPath $relWork -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
 
