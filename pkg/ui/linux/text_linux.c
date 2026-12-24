@@ -37,7 +37,11 @@ _Static_assert((SHAPE_CACHE_SETS & (SHAPE_CACHE_SETS - 1u)) == 0u, "SHAPE_CACHE_
 _Static_assert(SHAPE_CACHE_MAX_GLYPHS <= SHAPE_CAP, "SHAPE_CACHE_MAX_GLYPHS must fit SHAPE_CAP");
 #define MAX_LINES    64u
 #define PATH_CAP     1024u
-#define GLYPH_MAX_PX 256u
+// Largest glyph that fits an empty atlas with its 1 px border under `shelf + dim + 1 < UI_ATLAS_DIM`,
+// so an oversized glyph is cached empty instead of triggering an atlas_full reset every frame.
+#define GLYPH_MAX_PX        (UI_ATLAS_DIM - 3u)
+// Above 128 px, keep one raster per glyph instead of four subpixel bins (matches metal_mac.m).
+#define GLYPH_SINGLE_BIN_PX 128u
 // The fallback face takes the slot after the last registrable one.
 #define FALLBACK_SLOT UI_FACE_SLOTS
 
@@ -365,36 +369,41 @@ static const GlyphEntry *raster(UiText *t, SizedFont *f, uint32_t gid, uint32_t 
     uint32_t gw = err ? 0u : bm->width;
     uint32_t gh = err ? 0u : bm->rows;
     size_t stride = bm->pitch >= 0 ? (size_t)bm->pitch : (size_t)(-(ptrdiff_t)bm->pitch);
-    if (gw == 0 || gh == 0 || gw > GLYPH_MAX_PX || gh > GLYPH_MAX_PX || !bm->buffer || stride < gw || bm->pixel_mode != FT_PIXEL_MODE_GRAY) {
-        // Nothing to draw (a space, a colour bitmap): remember that, so it is not loaded again.
+    FT_Int bl = err ? 0 : f->ft->glyph->bitmap_left;
+    FT_Int bt = err ? 0 : f->ft->glyph->bitmap_top;
+    if (gw == 0 || gh == 0 || gw > GLYPH_MAX_PX || gh > GLYPH_MAX_PX ||
+        bl < INT16_MIN || bl > INT16_MAX || bt < INT16_MIN || bt > INT16_MAX ||
+        !bm->buffer || stride < gw || bm->pixel_mode != FT_PIXEL_MODE_GRAY) {
+        // Nothing to draw (a space, a colour bitmap, or larger than the atlas): remember that, so it is not loaded again.
         *e = (GlyphEntry){ .key = key, .used = true };
         return e;
     }
-    if (t->shelf_x + gw + 1u >= UI_ATLAS_DIM) {
-        t->shelf_x = 1u;
-        t->shelf_y += t->shelf_h + 1u;
-        t->shelf_h = 0u;
+    uint32_t ax = t->shelf_x, ay = t->shelf_y, sh = t->shelf_h;
+    if (ax + gw + 1u >= UI_ATLAS_DIM) {
+        ax = 1u;
+        ay += sh + 1u;
+        sh = 0u;
     }
-    if (t->shelf_y + gh + 1u >= UI_ATLAS_DIM) {
+    if (ay + gh + 1u >= UI_ATLAS_DIM) {
         // Never wipe here: glyphs this frame already placed name these texels.
         t->atlas_full = true;
         return NULL;
     }
-    uint32_t ax = t->shelf_x, ay = t->shelf_y;
     for (uint32_t r = 0; r < gh; r++) {
         // A negative pitch is FreeType's bottom-up flow: the buffer holds the last row first, so
         // top row r sits (gh - 1 - r) rows of |pitch| bytes past the buffer, never before it.
         size_t row = (size_t)(bm->pitch >= 0 ? r : gh - 1u - r) * stride;
         memcpy(t->atlas + (size_t)(ay + r) * UI_ATLAS_DIM + ax, bm->buffer + row, gw);
     }
-    t->shelf_x += gw + 1u;
-    if (gh > t->shelf_h) t->shelf_h = gh;
+    t->shelf_x = ax + gw + 1u;
+    t->shelf_y = ay;
+    t->shelf_h = gh > sh ? gh : sh;
     if (ay < t->dirty_y0) t->dirty_y0 = ay;
     if (ay + gh > t->dirty_y1) t->dirty_y1 = ay + gh;
     *e = (GlyphEntry){
         .key = key,
         .x = (uint16_t)ax, .y = (uint16_t)ay, .w = (uint16_t)gw, .h = (uint16_t)gh,
-        .bx = (int16_t)f->ft->glyph->bitmap_left, .by = (int16_t)f->ft->glyph->bitmap_top,
+        .bx = (int16_t)bl, .by = (int16_t)bt,
         .used = true,
     };
     return e;
@@ -510,8 +519,9 @@ typedef struct {
 
 static void emit_glyph(UiText *t, Emit *em, SizedFont *f, uint32_t gid, float gx, float base_px, float dy) {
     if (em->n >= em->cap || !isfinite(gx) || !isfinite(base_px) || !isfinite(dy)) return;
-    float fl = floorf(gx);
-    uint32_t subbin = (uint32_t)floorf((gx - fl) * 4.0f) & 3u;
+    bool single_bin = (f->key & 0xFFFFu) > GLYPH_SINGLE_BIN_PX * 4u;
+    float fl = single_bin ? roundf(gx) : floorf(gx);
+    uint32_t subbin = single_bin ? 0u : ((uint32_t)floorf((gx - fl) * 4.0f) & 3u);
     const GlyphEntry *e = raster(t, f, gid, subbin);
     if (!e || e->w == 0 || e->h == 0) return;
     float inv = 1.0f / (float)UI_ATLAS_DIM;
