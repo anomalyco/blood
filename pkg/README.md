@@ -118,6 +118,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `svg`: parses SVG and draws it on the CPU
 - `time`: time zones
 - `timeline`: frame and shutter timing for video
+- `typeset` (early): paragraph layout and galley
 
 ## Systems and testing
 
