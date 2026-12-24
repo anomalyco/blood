@@ -3236,7 +3236,7 @@ else
 fi
 
 # Check #16: compiler/ parity (shipped compiler modules, excluded test/manifest paths, and
-# the two compiler-shipped `*_test.blood` runners from Check #10).
+# Check #10's two reserved `*_test.blood` runner paths).
 new_repo
 expect_ok_grep "Check #16 passes cleanly with no compiler files" \
     "ok   no inline test declarations in shipped compiler/ (0 file(s))" --strict
@@ -3279,7 +3279,7 @@ if [ "$_rc" -eq 1 ] \
     && grep -qF "compiler/untracked.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
     && ! grep -qF "compiler/eval/other_test.blood" "$out" \
     && ! grep -qF "ok   no inline test declarations in shipped compiler/" "$out"; then
-    ok "Check #16 catches tracked, untracked, workspace.blood, and shipped *_test runner inline tests in compiler/"
+    ok "Check #16 catches tracked, untracked, workspace.blood, and reserved *_test runner inline tests in compiler/"
 else
     no "Check #16 expected 6 inline test hits in compiler/ (rc=$_rc)"
 fi
@@ -3338,6 +3338,30 @@ if [ "$_kz_rc" -eq 2 ] && [ -f "$_cand_hit" ] && ! grep -qF "ok   no inline test
     ok "Check #16 fails closed with exit 2 on compiler_inline_cand_z redirection failure"
 else
     no "Check #16 expected exit 2 on compiler_inline_cand_z redirection failure (rc=$_kz_rc)"
+fi
+
+new_repo
+mkdir -p "$repo/compiler"
+_nl_clean=$(printf 'compiler/ok\nline.blood')
+printf 'namespace compiler;\npub fn ok() -> u64 { 1 }\n' > "$repo/$_nl_clean"
+GIT_LITERAL_PATHSPECS=1 git -C "$repo" add -- "$_nl_clean"
+expect_ok_grep "Check #16 counts a newline-containing filename as 1 file" \
+    "ok   no inline test declarations in shipped compiler/ (1 file(s))" --strict
+_nl_bad=$(printf 'compiler/bad\nline.blood')
+_nl_nul=$(printf 'compiler/nul\nline.blood')
+printf 'namespace compiler;\ntest "nl" {}\n' > "$repo/$_nl_bad"
+printf '// \0\ntest "nl_nul" {}\n' > "$repo/$_nl_nul"
+GIT_LITERAL_PATHSPECS=1 git -C "$repo" add -- "$_nl_bad" "$_nl_nul"
+_rc=0
+(cd "$repo" && sh "$tool" --strict >"$out" 2>&1) || _rc=$?
+if [ "$_rc" -eq 1 ] \
+    && grep -qF "FAIL NUL byte in shipped compiler/ (1 file(s))" "$out" \
+    && grep -qF '  compiler/nul\nline.blood: NUL byte in shipped compiler/ (1 byte(s); Check #16 refuses NUL bytes)' "$out" \
+    && grep -qF "FAIL inline test declaration in shipped compiler/ (1 line(s))" "$out" \
+    && grep -qF '  compiler/bad\nline.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)' "$out"; then
+    ok "Check #16 escapes newline-containing filenames and keeps exact counts"
+else
+    no "Check #16 expected escaped newline-containing diagnostics and counts (rc=$_rc)"
 fi
 
 # Check #17: dual-accept shim ratchet.
