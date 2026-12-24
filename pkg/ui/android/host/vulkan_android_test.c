@@ -2284,10 +2284,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL stub_EndCommandBuffer(VkCommandBuffer cmd)
     return VK_SUCCESS;
 }
 
+static VkClearValue g_clear;
 static VKAPI_ATTR void VKAPI_CALL stub_CmdBeginRenderPass(
     VkCommandBuffer cmd, const VkRenderPassBeginInfo *info,
     VkSubpassContents contents) {
-    (void)cmd; (void)info; (void)contents;
+    (void)cmd; (void)contents;
+    g_clear = info->pClearValues[0];
 }
 
 static VKAPI_ATTR void VKAPI_CALL stub_CmdEndRenderPass(VkCommandBuffer cmd) {
@@ -2946,6 +2948,16 @@ static int run_scene_tests(void) {
     g_text_device_lost = false;
     g_text_total_quads = g_text_band0 = 0;
     g_acquire_rc = VK_SUCCESS;
+    for (int mode = 0; mode < 4; mode++) {
+        BloodAndroidRenderer r;
+        init_renderer(&r);
+        r.prefer_encoded = (mode & 1) != 0;
+        r.translucent = (mode & 2) != 0;
+        CHECK(present_frame(&r, NULL, 0));
+        const float *rgba = g_clear.color.float32;
+        CHECK(rgba[0] == 0 && rgba[1] == 0 && rgba[2] == 0);
+        CHECK(rgba[3] == (r.translucent ? 0 : 1));
+    }
     for (int pass = 0; pass < 2; pass++) {
         BloodAndroidRenderer r;
         init_renderer(&r);
