@@ -1,73 +1,97 @@
 /// Runtime backend for dedicated, joinable OS threads (`std.sys.Threads` / `std.sys.Thread<T>`).
 ///
-/// Each spawned thread owns a 16-byte-aligned control block allocated through
-/// [[cell_alloc_aligned]] (so ASan, `--guard`, and `BLOOD_RT_SCRUB` cover it) containing
-/// parent-only join metadata, immutable startup fields, a `u32` completion word, the copied
-/// `rt_job_parts` payload, and an optional NUL-terminated thread name (UTF-8 on POSIX, UTF-16 on
-/// Windows).
+/// Each spawned thread owns a 16-byte-aligned control block (and an argument/return slot) allocated
+/// directly from the host allocator via [[host_cell_alloc_into]] so [[host_cell_free_from]] stays
+/// step-uncounted even under `BLOOD_RT_GUARD=1`. Both allocations still charge
+/// `STATE_HEAP_ALLOCS` / `STATE_HEAP_BYTES` and remain covered by ASan and TSan, while user
+/// allocations inside the thread still route through the guarded vault. The control block holds
+/// parent-only join metadata, immutable startup fields, `u32` completion and profiler-state words,
+/// the copied `rt_job_parts` payload, and an optional NUL-terminated thread name (UTF-8 on POSIX,
+/// UTF-16LE on Windows).
 ///
-/// The six functions registered in `compiler.unit_name_is_step_uncounted` (`thread_entry`,
-/// `thread_entry_win`, `thread_worker_run`, `thread_posix_create`, `thread_win_create`, and
-/// `thread_join_reap`) are `pub`, `@cold`, and non-generic (with `@overflow(wrap)` on every one
-/// except `thread_entry`, which performs no arithmetic). Outside
-/// `JobSys.run` (and the guarded-vault `rt_free` fallback in `thread_join_reap`), they call only
-/// intrinsics, externs, and other step-uncounted runtime boundaries.
+/// Eight functions in this file are registered in `compiler.unit_name_is_step_uncounted`:
+/// `thread_entry`, `thread_entry_win`, `thread_worker_run`, `thread_posix_create`,
+/// `thread_win_create`, `thread_join_reap`, `thread_alloc_arena_into`, and
+/// `thread_release_staged`. Each is `pub`, `@cold`, and non-generic (with `@overflow(wrap)` on
+/// those performing arithmetic). Outside `JobSys.run` (via [[rt_job_run_uncounted]]), they call
+/// only intrinsics, externs, and other step-uncounted runtime boundaries.
 namespace std.rt
 
 /// Alignment of every dedicated-thread control block (`<= CELL_DIRECT_ALIGN`, so the cell address
 /// is the underlying allocator base and `THREAD_HEADER_BYTES` stays 16-byte aligned).
-priv const THREAD_CONTROL_ALIGN: u64 = 16u64
+priv const THREAD_CONTROL_ALIGN: u64 = 16
 
 /// Control block byte offsets.
 ///
 /// `0..32` are parent-only and never read or written by the child thread.
 /// `32..64` are written by the parent before OS thread creation; `THREAD_ARENA_BASE_OFF` is then
 /// owned and cleared by the child once installed into `STATE_ARENA_BASE`.
-/// `64..76` are accessed strictly as `u32` atomics (one width per word).
+/// `64..80` are accessed strictly as `u32` atomics (one width per word); `THREAD_PROF_STATE_OFF`
+/// is child-only after creation.
 /// `80..` holds the copied `rt_job_parts` payload followed by an optional 8-byte-aligned name.
-priv const THREAD_OS_HANDLE_OFF: u64 = 0u64
-priv const THREAD_OS_TID_OFF: u64 = 8u64
-priv const THREAD_SLOT_ADDR_OFF: u64 = 16u64
-priv const THREAD_SLOT_ALIGN_OFF: u64 = 24u64
-priv const THREAD_JOB_CODE_OFF: u64 = 32u64
-priv const THREAD_JOB_PAY_OFF: u64 = 40u64
-priv const THREAD_ARENA_BASE_OFF: u64 = 48u64
-priv const THREAD_NAME_OFF_OFF: u64 = 56u64
-priv const THREAD_DONE_OFF: u64 = 64u64
-priv const THREAD_HAS_RET_OFF: u64 = 68u64
-priv const THREAD_TRAP_OFF: u64 = 72u64
-priv const THREAD_HEADER_BYTES: u64 = 80u64
+priv const THREAD_OS_HANDLE_OFF: u64 = 0
+priv const THREAD_OS_TID_OFF: u64 = 8
+priv const THREAD_SLOT_ADDR_OFF: u64 = 16
+priv const THREAD_SLOT_ALIGN_OFF: u64 = 24
+priv const THREAD_JOB_CODE_OFF: u64 = 32
+priv const THREAD_JOB_PAY_OFF: u64 = 40
+priv const THREAD_ARENA_BASE_OFF: u64 = 48
+priv const THREAD_NAME_OFF_OFF: u64 = 56
+priv const THREAD_DONE_OFF: u64 = 64
+priv const THREAD_HAS_RET_OFF: u64 = 68
+priv const THREAD_TRAP_OFF: u64 = 72
+priv const THREAD_PROF_STATE_OFF: u64 = 76
+priv const THREAD_HEADER_BYTES: u64 = 80
 
-/// Number of isolated `JobSys.run` teardown steps in [[thread_worker_run]].
-priv const THREAD_EXIT_STEPS: u64 = 4u64
+/// Bits stored in `THREAD_PROF_STATE_OFF` by the child thread.
+priv const THREAD_PROF_ENTERED: u32 = 1
+priv const THREAD_PROF_FLUSH_FAILED: u32 = 2
+
+/// Number of isolated `JobSys.run` teardown steps in [[thread_worker_run]], and the index of the
+/// fallback profiler flush step whose trap marks the profile incomplete before leaving.
+priv const THREAD_EXIT_PROF_FLUSH_STEP: u64 = 4
+priv const THREAD_EXIT_STEPS: u64 = 7
 
 /// Platform stack-size floors, page-size fallbacks, and `sysconf` keys.
-priv const THREAD_POSIX_STACK_MIN: u64 = 16384u64
-priv const THREAD_LINUX_ARM64_STACK_MIN: u64 = 131072u64
-priv const THREAD_WIN_STACK_MIN: u64 = 65536u64
-priv const THREAD_LINUX_PAGE_FALLBACK: u64 = 4096u64
-priv const THREAD_MACOS_PAGE_FALLBACK: u64 = 16384u64
-priv const THREAD_LINUX_SC_STACK_MIN: i32 = 75i32
-priv const THREAD_MACOS_SC_STACK_MIN: i32 = 93i32
+priv const THREAD_POSIX_STACK_MIN: u64 = 16384
+priv const THREAD_LINUX_ARM64_STACK_MIN: u64 = 131072
+priv const THREAD_WIN_STACK_MIN: u64 = 65536
+priv const THREAD_LINUX_PAGE_FALLBACK: u64 = 4096
+priv const THREAD_MACOS_PAGE_FALLBACK: u64 = 16384
+priv const THREAD_LINUX_SC_STACK_MIN: i32 = 75
+priv const THREAD_MACOS_SC_STACK_MIN: i32 = 93
 
 /// Maximum UTF-8 thread-name bytes excluding the trailing NUL on POSIX.
-priv const THREAD_LINUX_NAME_MAX: u64 = 15u64
-priv const THREAD_MACOS_NAME_MAX: u64 = 63u64
-
-/// Win32 `WAIT_TIMEOUT` returned by a zero-timeout `WaitForSingleObject` probe.
-priv const THREAD_WIN_WAIT_TIMEOUT: u32 = 258u32
+priv const THREAD_LINUX_NAME_MAX: u64 = 15
+priv const THREAD_MACOS_NAME_MAX: u64 = 63
 
 /// Ownership phases recorded in [[ThreadSpawnParts]] for pre-publication trap cleanup.
-priv const SPAWN_PHASE_PREPARING: u64 = 0u64
-priv const SPAWN_PHASE_PUBLISHED: u64 = 1u64
-priv const SPAWN_PHASE_RELEASED: u64 = 2u64
+priv const SPAWN_PHASE_PREPARING: u64 = 0
+priv const SPAWN_PHASE_PUBLISHED: u64 = 1
+priv const SPAWN_PHASE_RELEASED: u64 = 2
 
 /// Byte offsets inside [[ThreadSpawnParts]].
-priv const SPAWN_PARTS_SLOT_ADDR_OFF: u64 = 0u64
-priv const SPAWN_PARTS_SLOT_ALIGN_OFF: u64 = 8u64
-priv const SPAWN_PARTS_CB_OFF: u64 = 16u64
-priv const SPAWN_PARTS_ARENA_OFF: u64 = 24u64
-priv const SPAWN_PARTS_PHASE_OFF: u64 = 32u64
+pub const SPAWN_PARTS_SLOT_OFF: u64 = 0
+priv const SPAWN_PARTS_SLOT_ALIGN_OFF: u64 = 8
+priv const SPAWN_PARTS_CB_OFF: u64 = 16
+priv const SPAWN_PARTS_ARENA_OFF: u64 = 24
+priv const SPAWN_PARTS_PHASE_OFF: u64 = 32
+
+/// Ownership phases recorded in [[ThreadJoinParts]] for post-reap trap cleanup.
+priv const JOIN_PHASE_UNREAPED: u64 = 0
+priv const JOIN_PHASE_SLOT_READY: u64 = 1
+priv const JOIN_PHASE_DONE: u64 = 2
+
+/// Byte offsets inside [[ThreadJoinParts]]. `JOIN_PARTS_TOK_OFF` begins a contiguous 24-byte
+/// `(page_id, slot, gen)` sub-record matching [[BlockTokenOut]].
+priv const JOIN_PARTS_CB_OFF: u64 = 0
+pub const JOIN_PARTS_SLOT_OFF: u64 = 8
+priv const JOIN_PARTS_SLOT_ALIGN_OFF: u64 = 16
+priv const JOIN_PARTS_PHASE_OFF: u64 = 24
+priv const JOIN_PARTS_TOK_OFF: u64 = 32
+priv const JOIN_PARTS_TOK_PAGE_OFF: u64 = 32
+priv const JOIN_PARTS_TOK_SLOT_OFF: u64 = 40
+priv const JOIN_PARTS_TOK_GEN_OFF: u64 = 48
 
 /// Result of a raw dedicated-thread spawn attempt (`cb == 0` and `id == 0` on failure).
 @derive(Copy)
@@ -103,33 +127,51 @@ pub enum ThreadJoinReap {
 /// recoverable trap unwinds an `@export` frame before OS thread creation commits.
 @repr(C)
 @interior_mut
-priv struct ThreadSpawnParts {
-    priv slot_addr: u64 = 0u64,
-    priv slot_align: u64 = 0u64,
-    priv cb: u64 = 0u64,
-    priv arena_base: u64 = 0u64,
-    priv phase: u64 = 0u64,
+pub struct ThreadSpawnParts {
+    priv slot_addr: u64 = 0,
+    priv slot_align: u64 = 0,
+    priv cb: u64 = 0,
+    priv arena_base: u64 = 0,
+    priv phase: u64 = 0,
 }
 
-/// Stack-pinned `TLS_UNWIND_CLEANUP_HEAD` node (`[prev, code, env, depth]`, matching `CNODE_*`).
+/// Stack-pinned join ownership and blocking-token record inspected by [[thread_join_cleanup]] when
+/// a recoverable trap unwinds an `@export` frame inside `std.sys.Thread.join`.
 @repr(C)
 @interior_mut
-priv struct ThreadCleanupNode {
-    priv prev: u64 = 0u64,
-    priv code: u64 = 0u64,
-    priv env: u64 = 0u64,
-    priv depth: u64 = 0u64,
+pub struct ThreadJoinParts {
+    priv cb: u64 = 0,
+    priv slot_addr: u64 = 0,
+    priv slot_align: u64 = 0,
+    priv phase: u64 = 0,
+    priv tok_page: u64 = 0,
+    priv tok_slot: u64 = 0,
+    priv tok_gen: u64 = 0,
 }
 
 /// Stack-pinned `DWORD` out-parameter for `CreateThread`'s `lpThreadId`.
 @repr(C)
 @interior_mut
 priv struct ThreadTidOut {
-    priv value: u32 = 0u32,
+    priv value: u32 = 0,
 }
 
-priv fn thread_spawn_parts_addr(parts: ThreadSpawnParts) -> u64 = @intrinsic("atomic_addr");
-priv fn thread_cleanup_node_addr(node: ThreadCleanupNode) -> u64 = @intrinsic("atomic_addr");
+/// Returns a fresh [[ThreadSpawnParts]] in `SPAWN_PHASE_PREPARING` for `slot_align`.
+@inline
+pub fn thread_spawn_parts_new(slot_align: u64) -> ThreadSpawnParts {
+    ThreadSpawnParts { slot_align, phase: SPAWN_PHASE_PREPARING }
+}
+
+/// Returns a fresh [[ThreadJoinParts]] in `JOIN_PHASE_UNREAPED` for control block `cb`.
+@inline
+pub fn thread_join_parts_new(cb: u64) -> ThreadJoinParts {
+    ThreadJoinParts { cb, phase: JOIN_PHASE_UNREAPED }
+}
+
+/// Raw stack address of a pinned [[ThreadSpawnParts]].
+pub fn thread_spawn_parts_addr(parts: ThreadSpawnParts) -> u64 = @intrinsic("atomic_addr");
+/// Raw stack address of a pinned [[ThreadJoinParts]].
+pub fn thread_join_parts_addr(parts: ThreadJoinParts) -> u64 = @intrinsic("atomic_addr");
 priv fn thread_tid_out_addr(out: ThreadTidOut) -> u64 = @intrinsic("atomic_addr");
 
 @target(os: "linux", os: "macos")
@@ -159,24 +201,31 @@ priv shareable extern service ThreadNameWinCall {
 
 @inline
 priv fn thread_spawn_failed(errno: i32) -> ThreadSpawnResult {
-    ThreadSpawnResult { cb: 0u64, id: 0u64, errno }
+    ThreadSpawnResult { cb: 0, id: 0, errno }
 }
 
 @inline
 priv fn thread_name_has_nul(name: str) -> bool {
-    let len: u64 = name.len()
-    std.text.find_byte_in(name, 0u64, len, 0u8) < len
+    let len = name.len()
+    std.text.find_byte_in(name, 0, len, 0) < len
 }
 
 @inline
 priv fn thread_page_fallback() -> u64 {
-    if std.os.target_os() == 2u8 {
+    if std.os.target() is .Windows {
         THREAD_WIN_STACK_MIN
-    } else if std.os.target_os() == 1u8 {
+    } else if std.os.target() is .MacOs {
         THREAD_MACOS_PAGE_FALLBACK
     } else {
         THREAD_LINUX_PAGE_FALLBACK
     }
+}
+
+@inline
+@overflow(wrap)
+priv fn thread_page_align(queried: u64) -> u64 {
+    let fallback = thread_page_fallback()
+    if queried >= fallback && (queried & (queried - 1)) == 0 { queried } else { fallback }
 }
 
 /// Clamps `raw` up to `min_bytes` and rounds up to power-of-two `align`, returning `.None` on
@@ -184,70 +233,68 @@ priv fn thread_page_fallback() -> u64 {
 @inline
 @overflow(wrap)
 priv fn thread_clamp_and_round(raw: u64, min_bytes: u64, align: u64) -> std.Option<u64> {
-    let clamped: u64 = if raw < min_bytes { min_bytes } else { raw }
-    let mask: u64 = align - 1u64
+    let clamped = std.num.max(raw, min_bytes)
+    let mask = align - 1
     if clamped > std.u64.MAX - mask { return .None }
     .Some((clamped + mask) & (mask ^ std.u64.MAX))
 }
 
-/// Pure, zero-host-reach validation run by `std.sys.Thread.spawn` before allocating the argument
-/// slot. Returns `0` when valid, or an `errno` code (`ENOTSUP` on Wasm/BIR VM, `EINVAL` on an
-/// interior NUL, zero `stack_bytes`, or rounding overflow against the known page granularity).
+/// Sole option validator run by `std.sys.Thread.spawn` before registering unwind cleanup or
+/// allocating the argument slot. Returns `0` when valid, or an `errno` code (`ENOTSUP` on Wasm/BIR
+/// VM, `EINVAL` on an interior NUL, zero `stack_bytes`, or rounding overflow against the cached
+/// page granularity).
+///
+/// Reads [[rt_cached_page_bytes]] rather than [[rt_page_bytes]] or `sysconf` so `Thread.spawn`
+/// stays free of foreign-service host reach before `Threads.spawn_raw` (preserving `caps: []`
+/// under `Threads.Denied`). [[thread_resolve_stack_bytes]] re-runs [[thread_clamp_and_round]] with
+/// the live [[rt_page_bytes]] and platform minimum to handle cold-cache 64 KiB-page hosts.
 @overflow(wrap)
 pub fn thread_precheck_options(name: std.Option<str>, stack_bytes: std.Option<u64>) -> i32 {
-    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 {
+    if std.os.target() is .Wasm || std.perf.steps() != 0 {
         return std.os.ENOTSUP
     }
     if name is .Some(text) {
         if thread_name_has_nul(text) { return std.os.EINVAL }
     }
     if stack_bytes is .Some(raw) {
-        if raw == 0u64 { return std.os.EINVAL }
-        let fallback: u64 = thread_page_fallback()
-        let cached: u64 = rt_atomic_load_u64(root_at(ROOT_PAGE_BYTES), 0u64)
-        let align: u64 = if cached >= fallback && (cached & (cached - 1u64)) == 0u64 {
-            cached
-        } else {
-            fallback
-        }
-        if thread_clamp_and_round(raw, 1u64, align) is .None {
+        if raw == 0 { return std.os.EINVAL }
+        let align = thread_page_align(rt_cached_page_bytes())
+        if thread_clamp_and_round(raw, 1, align) is .None {
             return std.os.EINVAL
         }
     }
-    0i32
+    0
 }
 
 /// Resolves the OS stack size from `requested`, clamping to the platform minimum and rounding up
-/// to the host page size (64 KiB reservation granularity on Windows). Returns `.None` on `0`,
-/// Wasm, or overflow.
+/// to the live host page size (64 KiB reservation granularity on Windows) via the same
+/// [[thread_page_align]] and [[thread_clamp_and_round]] helpers as [[thread_precheck_options]].
+/// Returns `.None` on `0`, Wasm, or overflow (including cold-cache 64 KiB-page hosts).
 @overflow(wrap)
 priv fn thread_resolve_stack_bytes(requested: std.Option<u64>) -> std.Option<u64> {
-    if std.os.target_os() == 3u8 { return .None }
-    let raw: u64 = match requested {
+    if std.os.target() is .Wasm { return .None }
+    let raw = match requested {
         .None => WORKER_STACK_BYTES,
-        .Some(0u64) => return .None,
+        .Some(0) => return .None,
         .Some(bytes) => bytes,
     }
-    let fallback: u64 = thread_page_fallback()
-    let queried_page: u64 = rt_page_bytes()
-    let align: u64 = if queried_page >= fallback { queried_page } else { fallback }
-    if std.os.target_os() == 2u8 {
+    let align = thread_page_align(rt_page_bytes())
+    if std.os.target() is .Windows {
         return thread_clamp_and_round(raw, THREAD_WIN_STACK_MIN, align)
     }
-    let arch_min: u64 = if std.os.target_os() == 0u8 && std.os.host_cpu() is .Aarch64 {
+    let arch_min = if std.os.target() is .Linux && std.os.host_cpu() is .Aarch64 {
         THREAD_LINUX_ARM64_STACK_MIN
     } else {
         THREAD_POSIX_STACK_MIN
     }
-    let key: i32 = if std.os.target_os() == 0u8 {
+    let key = if std.os.target() is .Linux {
         THREAD_LINUX_SC_STACK_MIN
     } else {
         THREAD_MACOS_SC_STACK_MIN
     }
-    let sys_raw: i64 = provide { ThreadSys } { ThreadSys.config(key) }
-    let sys_min: u64 = if sys_raw > 0i64 { sys_raw.to_u64() } else { 0u64 }
-    let min_bytes: u64 = if sys_min > arch_min { sys_min } else { arch_min }
-    thread_clamp_and_round(raw, min_bytes, align)
+    let sys_raw = provide { ThreadSys } { ThreadSys.config(key) }
+    let sys_min = if sys_raw > 0 { sys_raw.to_u64() } else { 0 }
+    thread_clamp_and_round(raw, std.num.max(sys_min, arch_min), align)
 }
 
 /// Reserves a unique non-zero id in `1..=JOB_ID_MASK` from `ROOT_UNIQUE_ID` via checked CAS,
@@ -255,12 +302,12 @@ priv fn thread_resolve_stack_bytes(requested: std.Option<u64>) -> std.Option<u64
 /// Returns `0` on exhaustion without modifying the counter.
 @overflow(wrap)
 priv fn thread_reserve_id() -> u64 {
-    let addr: u64 = root_at(ROOT_UNIQUE_ID)
-    let cur: u64 = std.rt.atomic_load_at<u64>(addr, .Relaxed)
+    let addr = root_at(ROOT_UNIQUE_ID)
+    let cur = std.rt.atomic_load_at<u64>(addr, .Relaxed)
     loop {
-        if cur >= JOB_ID_MASK { return 0u64 }
-        let next: u64 = cur + 1u64
-        let (seen, won): (u64, bool) = std.rt.atomic_cas_at<u64>(addr, cur, next, .Relaxed, .Relaxed)
+        if cur >= JOB_ID_MASK { return 0 }
+        let next = cur + 1
+        let (seen, won) = std.rt.atomic_cas_at<u64>(addr, cur, next, .Relaxed, .Relaxed)
         if won { return next }
         cur = seen
     }
@@ -268,32 +315,47 @@ priv fn thread_reserve_id() -> u64 {
 
 /// Computes `(total_bytes, name_off)` for a control block holding `pay_len` payload bytes and
 /// `name_bytes` encoded name bytes (`0` when unnamed), returning `.None` on `u64` overflow.
+/// `name_off` is 8-byte aligned whenever `name_bytes != 0` (so also 2-byte aligned for `PCWSTR`).
 @overflow(wrap)
-priv fn thread_control_layout(pay_len: u64, name_bytes: u64) -> std.Option<(u64, u64)> {
+pub fn thread_control_layout(pay_len: u64, name_bytes: u64) -> std.Option<(u64, u64)> {
     if pay_len > std.u64.MAX - THREAD_HEADER_BYTES { return .None }
-    let pay_end: u64 = THREAD_HEADER_BYTES + pay_len
-    if name_bytes == 0u64 { return .Some((pay_end, 0u64)) }
-    if pay_end > std.u64.MAX - 7u64 { return .None }
-    let name_off: u64 = (pay_end + 7u64) & (7u64 ^ std.u64.MAX)
+    let pay_end = THREAD_HEADER_BYTES + pay_len
+    if name_bytes == 0 { return .Some((pay_end, 0)) }
+    if pay_end > std.u64.MAX - 7 { return .None }
+    let name_off = (pay_end + 7) & (7u64 ^ std.u64.MAX)
     if name_bytes > std.u64.MAX - name_off { return .None }
     .Some((name_off + name_bytes, name_off))
 }
 
-/// Allocates a control block sized for `pay_len` and `name_bytes` and records it in `parts_addr`.
+/// Allocates a control block sized for `pay_len` and `name_bytes` and records it in `parts_addr`
+/// indivisibly via [[host_cell_alloc_into]].
 priv fn thread_alloc_control_block(pay_len: u64, name_bytes: u64, parts_addr: u64) -> (u64, u64) {
     let .Some((total_bytes, name_off)) = thread_control_layout(pay_len, name_bytes) else {
-        return (0u64, 0u64)
+        return (0, 0)
     }
-    let cb: u64 = cell_alloc_aligned(total_bytes, THREAD_CONTROL_ALIGN)
-    if cb != 0u64 {
-        rt_store_u64(parts_addr, SPAWN_PARTS_CB_OFF, cb)
-    }
+    let cb = host_cell_alloc_into(total_bytes, THREAD_CONTROL_ALIGN, parts_addr, SPAWN_PARTS_CB_OFF)
     (cb, name_off)
 }
 
-/// Allocates a control block, records it in `parts_addr`, and copies the encoded optional thread
-/// name into it. Keeping the Windows UTF-16 buffer scoped here drops it before `CreateThread`.
-/// Returns `(cb, name_off, errno)`.
+/// Allocates a control block sized for `pay_len` and `text` encoded as NUL-terminated UTF-16LE,
+/// records it in `parts_addr`, and encodes `text` directly into `cb + name_off` with zero temporary
+/// heap allocation. Returns `(cb, name_off, errno)`.
+@overflow(wrap)
+pub fn thread_alloc_control_utf16(pay_len: u64, text: str, parts_addr: u64) -> (u64, u64, i32) {
+    let .Some(units) = std.rt.utf8_utf16_nul_units(text) else {
+        return (0, 0, std.os.ENOMEM)
+    }
+    if units > std.u64.MAX / 2 { return (0, 0, std.os.ENOMEM) }
+    let name_bytes = units * 2
+    let (cb, name_off) = thread_alloc_control_block(pay_len, name_bytes, parts_addr)
+    if cb == 0 { return (0, 0, std.os.ENOMEM) }
+    std.rt.utf8_encode_utf16_nul_at(text, cb, name_off)
+    (cb, name_off, 0)
+}
+
+/// Allocates a control block, records it in `parts_addr`, and encodes the optional thread name
+/// directly into it (precondition: `name` has already passed [[thread_precheck_options]] and holds
+/// no interior NUL). Returns `(cb, name_off, errno)`.
 @overflow(wrap)
 priv fn thread_alloc_control(
     pay_len: u64,
@@ -301,73 +363,92 @@ priv fn thread_alloc_control(
     parts_addr: u64,
 ) -> (u64, u64, i32) {
     let .Some(text) = name else {
-        let (cb, name_off) = thread_alloc_control_block(pay_len, 0u64, parts_addr)
-        return (cb, name_off, if cb == 0u64 { std.os.ENOMEM } else { 0i32 })
+        let (cb, name_off) = thread_alloc_control_block(pay_len, 0, parts_addr)
+        return (cb, name_off, if cb == 0 { std.os.ENOMEM } else { 0 })
     }
-    if thread_name_has_nul(text) { return (0u64, 0u64, std.os.EINVAL) }
-    if std.os.target_os() == 2u8 {
-        if text.len() > std.u64.MAX / 4u64 { return (0u64, 0u64, std.os.ENOMEM) }
-        let wide: std.Vec<u16> = std.sys.utf8_to_utf16_nul(text)
-        let name_bytes: u64 = wide.len() * 2u64
-        let (cb, name_off) = thread_alloc_control_block(pay_len, name_bytes, parts_addr)
-        if cb == 0u64 { return (0u64, 0u64, std.os.ENOMEM) }
-        let wide_ptr: u64 = wink_u16_slice_ptr(wide.view_of())
-        rt_memcpy(cb, name_off, wide_ptr, 0u64, name_bytes)
-        let _ = std.u64.black_box(wide_ptr)
-        (cb, name_off, 0i32)
+    if std.os.target() is .Windows {
+        thread_alloc_control_utf16(pay_len, text, parts_addr)
     } else {
-        let limit: u64 = if std.os.target_os() == 1u8 {
+        let limit = if std.os.target() is .MacOs {
             THREAD_MACOS_NAME_MAX
         } else {
             THREAD_LINUX_NAME_MAX
         }
-        let utf8_len: u64 = std.text.floor_char_boundary(text, limit)
-        let (cb, name_off) = thread_alloc_control_block(pay_len, utf8_len + 1u64, parts_addr)
-        if cb == 0u64 { return (0u64, 0u64, std.os.ENOMEM) }
-        for i in 0u64..utf8_len {
+        let utf8_len = std.text.floor_char_boundary(text, limit)
+        let (cb, name_off) = thread_alloc_control_block(pay_len, utf8_len + 1, parts_addr)
+        if cb == 0 { return (0, 0, std.os.ENOMEM) }
+        for i in 0..utf8_len {
             rt_store_u8(cb, name_off + i, text.byte(i))
         }
-        rt_store_u8(cb, name_off + utf8_len, 0u8)
-        (cb, name_off, 0i32)
+        rt_store_u8(cb, name_off + utf8_len, 0)
+        (cb, name_off, 0)
     }
 }
 
-/// Releases staged `arena_base` and `cb` on a returned spawn failure, leaving `slot_addr` intact
-/// for `std.sys.Thread.spawn` to move `arg` back out. Clears each slot before freeing so an
-/// intervening trap cannot double-free it.
-priv fn thread_release_staged(parts_addr: u64) {
-    let arena_base: u64 = rt_load_u64(parts_addr, SPAWN_PARTS_ARENA_OFF)
-    if arena_base != 0u64 {
-        rt_store_u64(parts_addr, SPAWN_PARTS_ARENA_OFF, 0u64)
+/// Allocates a `cap`-byte child arena block via [[arena_block_new]] and records it at
+/// `parts_addr + SPAWN_PARTS_ARENA_OFF` with no intervening step-trap point.
+///
+/// Registered in `compiler.unit_name_is_step_uncounted`: calls only intrinsics and
+/// [[arena_block_new]].
+@cold
+pub fn thread_alloc_arena_into(cap: u64, parts_addr: u64) -> u64 {
+    let base = arena_block_new(cap)
+    if base != 0 && parts_addr != 0 {
+        rt_store_u64(parts_addr, SPAWN_PARTS_ARENA_OFF, base)
+    }
+    base
+}
+
+/// Releases staged `arena_base` and `cb` on a returned spawn failure (or from
+/// [[thread_spawn_cleanup]]), leaving `slot_addr` intact for `std.sys.Thread.spawn` to move `arg`
+/// back out. Clears and frees each slot with no intervening step-trap point.
+///
+/// Registered in `compiler.unit_name_is_step_uncounted`: calls only intrinsics,
+/// [[arena_block_free]], and [[host_cell_free_from]].
+@cold
+pub fn thread_release_staged(parts_addr: u64) {
+    let arena_base = rt_load_u64(parts_addr, SPAWN_PARTS_ARENA_OFF)
+    if arena_base != 0 {
+        rt_store_u64(parts_addr, SPAWN_PARTS_ARENA_OFF, 0)
         arena_block_free(arena_base)
     }
-    let cb: u64 = rt_load_u64(parts_addr, SPAWN_PARTS_CB_OFF)
-    if cb != 0u64 {
-        rt_store_u64(parts_addr, SPAWN_PARTS_CB_OFF, 0u64)
-        cell_free_aligned(cb, THREAD_CONTROL_ALIGN)
-    }
+    host_cell_free_from(parts_addr, SPAWN_PARTS_CB_OFF, THREAD_CONTROL_ALIGN)
 }
 
-/// Unwind cleanup invoked from `unwind_cleanups` if a recoverable trap exits [[thread_spawn_raw]]
+/// Unwind cleanup invoked from `unwind_cleanups` if a recoverable trap exits `std.sys.Thread.spawn`
 /// before OS thread creation commits. Never frees anything once `SPAWN_PHASE_PUBLISHED` is set.
-priv fn thread_spawn_cleanup(parts_addr: u64) {
+pub fn thread_spawn_cleanup(parts_addr: u64) {
     if rt_load_u64(parts_addr, SPAWN_PARTS_PHASE_OFF) != SPAWN_PHASE_PREPARING { return }
     rt_store_u64(parts_addr, SPAWN_PARTS_PHASE_OFF, SPAWN_PHASE_RELEASED)
     thread_release_staged(parts_addr)
-    let slot_addr: u64 = rt_load_u64(parts_addr, SPAWN_PARTS_SLOT_ADDR_OFF)
-    let slot_align: u64 = rt_load_u64(parts_addr, SPAWN_PARTS_SLOT_ALIGN_OFF)
-    rt_store_u64(parts_addr, SPAWN_PARTS_SLOT_ADDR_OFF, 0u64)
-    if slot_addr != 0u64 {
-        cell_free_aligned(slot_addr, slot_align)
+    let slot_align = rt_load_u64(parts_addr, SPAWN_PARTS_SLOT_ALIGN_OFF)
+    host_cell_free_from(parts_addr, SPAWN_PARTS_SLOT_OFF, slot_align)
+}
+
+/// Unwind cleanup invoked from `unwind_cleanups` if a recoverable trap exits `std.sys.Thread.join`.
+/// Frees `slot_addr` only after [[thread_join_reap]] reaches `JOIN_PHASE_SLOT_READY` (never
+/// touching `cb` or `slot_addr` while `JOIN_PHASE_UNREAPED`), then settles any recorded
+/// `PoolTasks` blocking token through idempotent [[exit_blocking]].
+pub fn thread_join_cleanup(jparts_addr: u64) {
+    if rt_load_u64(jparts_addr, JOIN_PARTS_PHASE_OFF) == JOIN_PHASE_SLOT_READY {
+        rt_store_u64(jparts_addr, JOIN_PARTS_PHASE_OFF, JOIN_PHASE_DONE)
+        let slot_align = rt_load_u64(jparts_addr, JOIN_PARTS_SLOT_ALIGN_OFF)
+        host_cell_free_from(jparts_addr, JOIN_PARTS_SLOT_OFF, slot_align)
+    }
+    let gen = rt_load_u64(jparts_addr, JOIN_PARTS_TOK_GEN_OFF)
+    if gen != 0 {
+        let page_id = rt_load_u64(jparts_addr, JOIN_PARTS_TOK_PAGE_OFF)
+        let slot = rt_load_u64(jparts_addr, JOIN_PARTS_TOK_SLOT_OFF)
+        rt_store_u64(jparts_addr, JOIN_PARTS_TOK_GEN_OFF, 0)
+        exit_blocking(BlockToken { page_id, slot, gen })
     }
 }
 
-/// Allocates and configures `pthread_attr_t`, calls `pthread_create`, and atomically commits
-/// `os_handle`, `os_tid`, and `SPAWN_PHASE_PUBLISHED` in one step-uncounted frame.
+/// Allocates and configures `pthread_attr_t`, calls `pthread_create`, and commits `os_handle`,
+/// `os_tid`, and `SPAWN_PHASE_PUBLISHED` with no intervening trap point.
 ///
 /// Registered in `compiler.unit_name_is_step_uncounted`: calls only intrinsics and externs.
 @cold
-@overflow(wrap)
 pub fn thread_posix_create(
     entry_addr: u64,
     cb: u64,
@@ -375,57 +456,56 @@ pub fn thread_posix_create(
     stack_bytes: u64,
     parts_addr: u64,
 ) -> ThreadSpawnResult {
-    if std.os.target_os() >= 2u8 {
-        return ThreadSpawnResult { cb: 0u64, id: 0u64, errno: std.os.ENOTSUP }
+    if std.os.target() is .Windows | .Wasm {
+        return ThreadSpawnResult { cb: 0, id: 0, errno: std.os.ENOTSUP }
     }
-    let attr_mem: u64 = rt_alloc_host(THREAD_ATTR_BYTES)
-    if attr_mem == 0u64 {
-        return ThreadSpawnResult { cb: 0u64, id: 0u64, errno: std.os.ENOMEM }
+    let attr_mem = rt_alloc_host(THREAD_ATTR_BYTES)
+    if attr_mem == 0 {
+        return ThreadSpawnResult { cb: 0, id: 0, errno: std.os.ENOMEM }
     }
-    let attr = ThreadPtr.Raw { addr: attr_mem }
-    let init_rc: i32 = provide { ThreadAttrSys } { ThreadAttrSys.init(attr) }
-    if init_rc != 0i32 {
+    let attr = ThreadPtr.Raw(attr_mem)
+    let init_rc = provide { ThreadAttrSys } { ThreadAttrSys.init(attr) }
+    if init_rc != 0 {
         rt_free_host(attr_mem)
-        return ThreadSpawnResult { cb: 0u64, id: 0u64, errno: init_rc }
+        return ThreadSpawnResult { cb: 0, id: 0, errno: init_rc }
     }
-    let stack_rc: i32 = provide { ThreadAttrSys } { ThreadAttrSys.stack(attr, stack_bytes) }
-    let guard_rc: i32 = if stack_rc == 0i32 {
+    let stack_rc = provide { ThreadAttrSys } { ThreadAttrSys.stack(attr, stack_bytes) }
+    let guard_rc = if stack_rc == 0 {
         provide { ThreadAttrSys } { ThreadAttrSys.guard(attr, WORKER_GUARD_BYTES) }
     } else {
         stack_rc
     }
-    let tid: u64 = 0u64
-    let rc: i32 = if guard_rc == 0i32 {
+    let tid: u64 = 0
+    let rc = if guard_rc == 0 {
         provide { ThreadSys } {
-            ThreadSys.create(mut tid, .Some(attr), ThreadPtr.Raw { addr: entry_addr }, ThreadPtr.Raw { addr: cb })
+            ThreadSys.create(mut tid, .Some(attr), .Raw(entry_addr), .Raw(cb))
         }
     } else {
         guard_rc
     }
-    if rc == 0i32 {
+    if rc == 0 {
         rt_store_u64(cb, THREAD_OS_HANDLE_OFF, tid)
         rt_store_u64(cb, THREAD_OS_TID_OFF, tid)
-        if parts_addr != 0u64 {
+        if parts_addr != 0 {
             rt_store_u64(parts_addr, SPAWN_PARTS_PHASE_OFF, SPAWN_PHASE_PUBLISHED)
         }
     }
     let _ = provide { ThreadAttrSys } { ThreadAttrSys.destroy(attr) }
     rt_free_host(attr_mem)
-    if rc == 0i32 {
-        ThreadSpawnResult { cb, id, errno: 0i32 }
+    if rc == 0 {
+        ThreadSpawnResult { cb, id, errno: 0 }
     } else {
-        ThreadSpawnResult { cb: 0u64, id: 0u64, errno: rc }
+        ThreadSpawnResult { cb: 0, id: 0, errno: rc }
     }
 }
 
 /// Calls `CreateThread` with `STACK_SIZE_PARAM_IS_A_RESERVATION`, captures `GetLastError()`
 /// immediately on failure, and commits `os_handle`, `os_tid`, and `SPAWN_PHASE_PUBLISHED` on
-/// success in one step-uncounted frame.
+/// success with no intervening trap point.
 ///
 /// Registered in `compiler.unit_name_is_step_uncounted`: calls only intrinsics, externs, and
 /// `win_opt_ptr_uncounted`.
 @cold
-@overflow(wrap)
 pub fn thread_win_create(
     entry_addr: u64,
     cb: u64,
@@ -433,15 +513,15 @@ pub fn thread_win_create(
     stack_bytes: u64,
     parts_addr: u64,
 ) -> ThreadWinCreateResult {
-    if std.os.target_os() != 2u8 {
-        return ThreadWinCreateResult { cb: 0u64, id: 0u64, win_error: 0u32 }
+    if !(std.os.target() is .Windows) {
+        return ThreadWinCreateResult { cb: 0, id: 0, win_error: 0 }
     }
     let tid_out = ThreadTidOut {}
-    let tid_addr: u64 = thread_tid_out_addr(tid_out)
+    let tid_addr = thread_tid_out_addr(tid_out)
     let entry_ptr = std.rt.win_opt_ptr_uncounted(entry_addr)
     let param_ptr = std.rt.win_opt_ptr_uncounted(cb)
     let tid_ptr = std.rt.win_opt_ptr_uncounted(tid_addr)
-    let handle: u64 = provide { WinRtSys } {
+    let handle = provide { WinRtSys } {
         WinRtSys.create_thread(
             .None,
             stack_bytes,
@@ -451,104 +531,93 @@ pub fn thread_win_create(
             tid_ptr,
         )
     }
-    if handle == 0u64 {
-        let win_error: u32 = provide { WinKernelSys } { WinKernelSys.get_last_error() }
+    if handle == 0 {
+        let win_error = provide { WinKernelSys } { WinKernelSys.get_last_error() }
         let _ = std.u64.black_box(tid_addr)
-        return ThreadWinCreateResult { cb: 0u64, id: 0u64, win_error }
+        return ThreadWinCreateResult { cb: 0, id: 0, win_error }
     }
-    let tid: u32 = std.rt.atomic_load_at<u32>(tid_addr, .Relaxed)
+    let tid = std.rt.atomic_load_at<u32>(tid_addr, .Relaxed)
     let _ = std.u64.black_box(tid_addr)
     rt_store_u64(cb, THREAD_OS_HANDLE_OFF, handle)
     rt_store_u64(cb, THREAD_OS_TID_OFF, tid.to_u64())
-    if parts_addr != 0u64 {
+    if parts_addr != 0 {
         rt_store_u64(parts_addr, SPAWN_PARTS_PHASE_OFF, SPAWN_PHASE_PUBLISHED)
     }
-    ThreadWinCreateResult { cb, id, win_error: 0u32 }
+    ThreadWinCreateResult { cb, id, win_error: 0 }
 }
 
-/// Spawns a dedicated joinable OS thread executing `job` with `slot_addr` (`slot_align`-aligned)
-/// already holding the moved argument `A`. On a returned failure (`cb == 0`), `slot_addr` remains
-/// owned by the caller with `A` untouched.
+/// Spawns a dedicated joinable OS thread executing `job` using the caller-pinned
+/// [[ThreadSpawnParts]] at `parts_addr` (whose `slot_addr` already holds the moved argument `A`
+/// and whose [[CleanupNode]] is already pushed when `TLS_EXPORT_DEPTH != 0`).
+///
+/// Precondition: the caller (`std.sys.Thread.spawn`) has already validated `name` and
+/// `stack_bytes` via [[thread_precheck_options]] (no interior NUL, non-zero `stack_bytes`, native
+/// non-Wasm execution). On a returned failure (`cb == 0`), `cb` and `arena_base` are already
+/// released and `slot_addr` remains owned by the caller with `A` untouched.
 @overflow(wrap)
 pub fn thread_spawn_raw(
     job: () -> (),
-    slot_addr: u64,
-    slot_align: u64,
+    parts_addr: u64,
     name: std.Option<str>,
     stack_bytes: std.Option<u64>,
 ) -> ThreadSpawnResult {
-    if std.os.target_os() == 3u8 { return thread_spawn_failed(std.os.ENOTSUP) }
-    if std.perf.steps() != 0u64 { return thread_spawn_failed(std.os.ENOTSUP) }
-    // Root the strong `blood_rt_scope_unwind` definition so `TLS_UNWIND_CLEANUP_HEAD` runs in
-    // native libraries that do not otherwise link `std.tasks`.
-    if false { scope_unwind(0u64) }
-    let staged = ThreadSpawnParts { slot_addr, slot_align, phase: SPAWN_PHASE_PREPARING }
-    let parts_addr: u64 = thread_spawn_parts_addr(staged)
-    let node = ThreadCleanupNode {}
-    let node_addr: u64 = thread_cleanup_node_addr(node)
-    let cleanup = rt_job_parts_fn({ => thread_spawn_cleanup(parts_addr) })
-    let cleanup_env: u64 = if cleanup.2 == 0u64 { 0u64 } else { cleanup.1 }
-    let tracked: bool = tls_get(std.sync.TLS_EXPORT_DEPTH) != 0u64
-    if tracked { unwind_cleanup_push(node_addr, cleanup.0, cleanup_env) }
-    defer {
-        if tracked { unwind_cleanup_pop(node_addr) }
-        let _ = std.u64.black_box(cleanup.1)
-        let _ = std.u64.black_box(node_addr)
-        let _ = std.u64.black_box(parts_addr)
-    }
+    if std.os.target() is .Wasm { return thread_spawn_failed(std.os.ENOTSUP) }
+    if std.perf.steps() != 0 { return thread_spawn_failed(std.os.ENOTSUP) }
 
     let .Some(resolved_stack) = thread_resolve_stack_bytes(stack_bytes) else {
         return thread_spawn_failed(std.os.EINVAL)
     }
-    let job_parts: (u64, u64, u64) = rt_job_parts_fn(job)
-    let pay_len: u64 = job_parts.2
+    let slot_addr = rt_load_u64(parts_addr, SPAWN_PARTS_SLOT_OFF)
+    let slot_align = rt_load_u64(parts_addr, SPAWN_PARTS_SLOT_ALIGN_OFF)
+    let job_parts = rt_job_parts_fn(job)
+    let pay_len = job_parts.2
 
     // Latch multi-threaded slow frees and resolve sanitizer flags before allocating or spawning.
     rt_latch_slow_free()
 
     let (cb, name_off, alloc_errno) = thread_alloc_control(pay_len, name, parts_addr)
-    if cb == 0u64 {
+    if cb == 0 {
         return thread_spawn_failed(alloc_errno)
     }
 
-    let arena_cap: u64 = rt_state_get(STATE_ARENA_CAP)
-    let arena_base: u64 = arena_block_new(arena_cap)
-    if arena_cap >= ARENA_TAIL_BYTES && arena_base == 0u64 {
+    let arena_cap = rt_state_get(STATE_ARENA_CAP)
+    let arena_base = thread_alloc_arena_into(arena_cap, parts_addr)
+    if arena_cap >= ARENA_TAIL_BYTES && arena_base == 0 {
         thread_release_staged(parts_addr)
         return thread_spawn_failed(std.os.ENOMEM)
     }
-    rt_store_u64(parts_addr, SPAWN_PARTS_ARENA_OFF, arena_base)
 
-    let id: u64 = thread_reserve_id()
-    if id == 0u64 {
+    let id = thread_reserve_id()
+    if id == 0 {
         thread_release_staged(parts_addr)
         return thread_spawn_failed(std.os.EAGAIN)
     }
 
-    rt_store_u64(cb, THREAD_OS_HANDLE_OFF, 0u64)
-    rt_store_u64(cb, THREAD_OS_TID_OFF, 0u64)
+    rt_store_u64(cb, THREAD_OS_HANDLE_OFF, 0)
+    rt_store_u64(cb, THREAD_OS_TID_OFF, 0)
     rt_store_u64(cb, THREAD_SLOT_ADDR_OFF, slot_addr)
     rt_store_u64(cb, THREAD_SLOT_ALIGN_OFF, slot_align)
     rt_store_u64(cb, THREAD_JOB_CODE_OFF, job_parts.0)
     rt_store_u64(cb, THREAD_JOB_PAY_OFF, pay_len)
     rt_store_u64(cb, THREAD_ARENA_BASE_OFF, arena_base)
     rt_store_u64(cb, THREAD_NAME_OFF_OFF, name_off)
-    std.rt.atomic_store_at<u32>(cb + THREAD_DONE_OFF, 0u32, .Relaxed)
-    std.rt.atomic_store_at<u32>(cb + THREAD_HAS_RET_OFF, 0u32, .Relaxed)
-    std.rt.atomic_store_at<u32>(cb + THREAD_TRAP_OFF, 0u32, .Relaxed)
-    if pay_len != 0u64 {
-        rt_memcpy(cb, THREAD_HEADER_BYTES, job_parts.1, 0u64, pay_len)
+    std.rt.atomic_store_at<u32>(cb + THREAD_DONE_OFF, 0, .Relaxed)
+    std.rt.atomic_store_at<u32>(cb + THREAD_HAS_RET_OFF, 0, .Relaxed)
+    std.rt.atomic_store_at<u32>(cb + THREAD_TRAP_OFF, 0, .Relaxed)
+    std.rt.atomic_store_at<u32>(cb + THREAD_PROF_STATE_OFF, 0, .Relaxed)
+    if pay_len != 0 {
+        rt_memcpy(cb, THREAD_HEADER_BYTES, job_parts.1, 0, pay_len)
     }
     let _ = std.u64.black_box(job_parts.1)
 
-    if std.os.target_os() == 2u8 {
-        if false { let _ = thread_entry_win(0u64) }
-        let entry_addr: u64 = std.ffi.CFn.raw(provide { ThreadEntryWinSys } { ThreadEntryWinSys.entry() })
-        let created: ThreadWinCreateResult = thread_win_create(entry_addr, cb, id, resolved_stack, parts_addr)
-        if created.cb != 0u64 {
-            return ThreadSpawnResult { cb: created.cb, id: created.id, errno: 0i32 }
+    if std.os.target() is .Windows {
+        if false { let _ = thread_entry_win(0) }
+        let entry_addr = std.ffi.CFn.raw(provide { ThreadEntryWinSys } { ThreadEntryWinSys.entry() })
+        let created = thread_win_create(entry_addr, cb, id, resolved_stack, parts_addr)
+        if created.cb != 0 {
+            return ThreadSpawnResult { cb: created.cb, id: created.id, errno: 0 }
         }
-        let errno: i32 = if created.win_error != 0u32 {
+        let errno = if created.win_error != 0 {
             std.sys.win32_error_to_errno(created.win_error)
         } else {
             std.os.EAGAIN
@@ -556,10 +625,10 @@ pub fn thread_spawn_raw(
         thread_release_staged(parts_addr)
         thread_spawn_failed(errno)
     } else {
-        if false { let _ = thread_entry(0u64) }
-        let entry_addr: u64 = std.ffi.CFn.raw(provide { ThreadEntryPosixSys } { ThreadEntryPosixSys.entry() })
-        let created: ThreadSpawnResult = thread_posix_create(entry_addr, cb, id, resolved_stack, parts_addr)
-        if created.cb != 0u64 {
+        if false { let _ = thread_entry(0) }
+        let entry_addr = std.ffi.CFn.raw(provide { ThreadEntryPosixSys } { ThreadEntryPosixSys.entry() })
+        let created = thread_posix_create(entry_addr, cb, id, resolved_stack, parts_addr)
+        if created.cb != 0 {
             return created
         }
         thread_release_staged(parts_addr)
@@ -571,15 +640,15 @@ pub fn thread_spawn_raw(
 /// Windows releases without the export still load the binary cleanly.
 @overflow(wrap)
 priv fn thread_win_set_description_fn() -> u64 {
-    if std.os.target_os() != 2u8 { return 0u64 }
+    if !(std.os.target() is .Windows) { return 0 }
     provide { WinKernelSys } {
-        let kernel32: u64 = win_opt_ptr_raw(WinKernelSys.get_module_handle_a("kernel32.dll"))
-        if kernel32 != 0u64 {
-            let fp: u64 = win_opt_ptr_raw(WinKernelSys.get_proc_address(kernel32, "SetThreadDescription"))
-            if fp != 0u64 { return fp }
+        let kernel32 = win_opt_ptr_raw(WinKernelSys.get_module_handle_a("kernel32.dll"))
+        if kernel32 != 0 {
+            let fp = win_opt_ptr_raw(WinKernelSys.get_proc_address(kernel32, "SetThreadDescription"))
+            if fp != 0 { return fp }
         }
-        let kernelbase: u64 = win_opt_ptr_raw(WinKernelSys.get_module_handle_a("kernelbase.dll"))
-        if kernelbase == 0u64 { return 0u64 }
+        let kernelbase = win_opt_ptr_raw(WinKernelSys.get_module_handle_a("kernelbase.dll"))
+        if kernelbase == 0 { return 0 }
         win_opt_ptr_raw(WinKernelSys.get_proc_address(kernelbase, "SetThreadDescription"))
     }
 }
@@ -587,40 +656,41 @@ priv fn thread_win_set_description_fn() -> u64 {
 /// Applies the pre-encoded, NUL-terminated thread name at `name_addr` on a best-effort basis.
 @overflow(wrap)
 priv fn thread_apply_name(name_addr: u64) {
-    if std.os.target_os() == 0u8 {
+    if std.os.target() is .Linux {
         provide { ThreadSys, ThreadNameLinuxSys } {
-            let self_id: u64 = ThreadSys.self_id()
-            let _ = ThreadNameLinuxSys.set_name(
-                ThreadPtr.Raw { addr: self_id },
-                ThreadPtr.Raw { addr: name_addr },
-            )
+            let self_id = ThreadSys.self_id()
+            let _ = ThreadNameLinuxSys.set_name(.Raw(self_id), .Raw(name_addr))
         }
-    } else if std.os.target_os() == 1u8 {
+    } else if std.os.target() is .MacOs {
         provide { ThreadNameMacSys } {
-            let _ = ThreadNameMacSys.set_name(ThreadPtr.Raw { addr: name_addr })
+            let _ = ThreadNameMacSys.set_name(.Raw(name_addr))
         }
-    } else if std.os.target_os() == 2u8 {
-        let fp: u64 = thread_win_set_description_fn()
-        if fp != 0u64 {
+    } else if std.os.target() is .Windows {
+        let fp = thread_win_set_description_fn()
+        if fp != 0 {
             provide { WinKernelSys, ThreadNameWinCall } {
-                let current: u64 = WinKernelSys.get_current_thread()
+                let current = WinKernelSys.get_current_thread()
                 let _ = ThreadNameWinCall.set_description(fp, current, name_addr)
             }
         }
     }
 }
 
-/// Child initialization executed inside `JobSys.run`. Leaves `POOL_WORKER_BIT` and
-/// `BLK_WORKER_BIT` clear so a dedicated thread is never treated as a pool or blocking carrier.
+/// Child initialization executed inside `JobSys.run`. Enters allocation-profiler in-flight
+/// accounting before any allocation or `rt_sanitize_init`, and leaves `POOL_WORKER_BIT` and
+/// `BLK_WORKER_BIT` clear (`DEDICATED_THREAD_BIT` is already set by [[thread_worker_run]]).
 @overflow(wrap)
 priv fn thread_worker_init(cb: u64) {
+    if rt_prof_job_enter() {
+        std.rt.atomic_store_at<u32>(cb + THREAD_PROF_STATE_OFF, THREAD_PROF_ENTERED, .Relaxed)
+    }
     provide { ThreadSys } { ThreadSys.thread_init() }
-    let arena_base: u64 = rt_load_u64(cb, THREAD_ARENA_BASE_OFF)
-    rt_store_u64(cb, THREAD_ARENA_BASE_OFF, 0u64)
+    let arena_base = rt_load_u64(cb, THREAD_ARENA_BASE_OFF)
+    rt_store_u64(cb, THREAD_ARENA_BASE_OFF, 0)
     rt_state_set(STATE_ARENA_BASE, arena_base)
-    rt_state_set(STATE_ARENA_WM, 0u64)
-    let name_off: u64 = rt_load_u64(cb, THREAD_NAME_OFF_OFF)
-    if name_off != 0u64 {
+    rt_state_set(STATE_ARENA_WM, 0)
+    let name_off = rt_load_u64(cb, THREAD_NAME_OFF_OFF)
+    if name_off != 0 {
         thread_apply_name(cb + name_off)
     }
 }
@@ -629,110 +699,113 @@ priv fn thread_worker_init(cb: u64) {
 /// indirectly through `POOL_HOOK_OFF`, without linking `PoolTasks` into `Threads`-only binaries.
 @overflow(wrap)
 priv fn thread_pool_exit() {
-    if std.os.target_os() == 3u8 { return }
-    let page: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire)
-    if page == 0u64 { return }
-    let fp: u64 = std.rt.atomic_load_at<u64>(page + POOL_HOOK_OFF, .Acquire)
-    if fp == 0u64 { return }
+    if std.os.target() is .Wasm { return }
+    let page = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire)
+    if page == 0 { return }
+    let fp = std.rt.atomic_load_at<u64>(page + POOL_HOOK_OFF, .Acquire)
+    if fp == 0 { return }
     let _ = provide { PoolHookCall } {
-        PoolHookCall.call(fp, POOL_HOOK_THREAD_EXIT, page, 0u64, 0u64, 0u64)
+        PoolHookCall.call(fp, POOL_HOOK_THREAD_EXIT, page, 0, 0, 0)
     }
 }
 
-/// One isolated teardown step for [[thread_worker_run]]:
+/// One isolated teardown step for [[thread_worker_run]], wrapping [[worker_release_step]] with
+/// dedicated-thread-only work:
 /// 0: indirect `POOL_HOOK_THREAD_EXIT` (before flushing TLS caches or releasing the arena);
-/// 1: `worker_teardown(true)`;
-/// 2: free an uninstalled pre-allocated arena block and run `worker_teardown(false)` if needed;
-/// 3: release the thread's lockdep slot when active.
+/// 1: free any uninstalled pre-allocated arena block (non-zero only if init trapped early);
+/// 2: `worker_release_step(0)` (`worker_teardown(true)`);
+/// 3: `worker_release_step(1)` (fallback `worker_teardown(false)` if `STATE_ARENA_BASE != 0`);
+/// 4: fallback `rt_prof_flush_thread(true)` if step 2 trapped before flushing with no arena;
+/// 5: balance `rt_prof_job_enter` (marking the profile incomplete first if step 4 trapped);
+/// 6: `worker_release_step(2)` (release the thread's lockdep slot when active).
 @overflow(wrap)
 priv fn thread_worker_exit_step(cb: u64, step: u64) {
-    if step == 0u64 {
+    if step == 0 {
         thread_pool_exit()
-    } else if step == 1u64 {
-        worker_teardown(true)
-    } else if step == 2u64 {
-        let pending: u64 = rt_load_u64(cb, THREAD_ARENA_BASE_OFF)
-        if pending != 0u64 {
-            rt_store_u64(cb, THREAD_ARENA_BASE_OFF, 0u64)
+    } else if step == 1 {
+        let pending = rt_load_u64(cb, THREAD_ARENA_BASE_OFF)
+        if pending != 0 {
+            rt_store_u64(cb, THREAD_ARENA_BASE_OFF, 0)
             arena_block_free(pending)
         }
-        if rt_state_get(STATE_ARENA_BASE) != 0u64 {
-            worker_teardown(false)
+    } else if step == 2 {
+        worker_release_step(0)
+    } else if step == 3 {
+        worker_release_step(1)
+    } else if step == THREAD_EXIT_PROF_FLUSH_STEP {
+        if rt_prof_active() { rt_prof_flush_thread(true) }
+    } else if step == 5 {
+        let prof = std.rt.atomic_load_at<u32>(cb + THREAD_PROF_STATE_OFF, .Relaxed)
+        if prof != 0 {
+            std.rt.atomic_store_at<u32>(cb + THREAD_PROF_STATE_OFF, 0, .Relaxed)
+            if (prof & THREAD_PROF_FLUSH_FAILED) != 0 { prof_mark_incomplete() }
+            if (prof & THREAD_PROF_ENTERED) != 0 { rt_prof_job_leave() }
         }
-    } else if std.rt.lockdep_active_tls() {
-        std.rt.lockdep_thread_exit()
+    } else {
+        worker_release_step(2)
     }
 }
 
-/// Runs child initialization, the copied entry packet, and four separate teardown boundaries for
-/// the control block at `cb`, recording the first caught trap and publishing `THREAD_DONE_OFF`
-/// with `Release` ordering last.
+/// Marks this thread with [[DEDICATED_THREAD_BIT]], runs child initialization, the copied entry
+/// packet, and `THREAD_EXIT_STEPS` separate teardown boundaries for the control block at `cb`,
+/// recording the first caught trap and publishing `THREAD_DONE_OFF` with `Release` ordering last.
 ///
-/// Registered in `compiler.unit_name_is_step_uncounted`: calls only intrinsics and `JobSys.run`.
+/// Registered in `compiler.unit_name_is_step_uncounted`: calls only intrinsics and
+/// [[rt_job_run_uncounted]].
 @cold
 @overflow(wrap)
 pub fn thread_worker_run(cb: u64) {
-    let tls: u64 = rt_tls_addr<RtTls>()
-    let prev_box: u64 = rt_load_u64(tls, TLS_PENDING_BOX)
-    let prev_drop: u64 = rt_load_u64(tls, TLS_PENDING_DROP)
-    rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64)
-    let first_trap: u32 = 0u32
+    let tls = rt_tls_addr<RtTls>()
+    rt_store_u64(tls, TLS_FLAGS, rt_load_u64(tls, TLS_FLAGS) | DEDICATED_THREAD_BIT)
+    let first_trap: u32 = 0
 
     let init = rt_job_parts_fn({ => thread_worker_init(cb) })
-    let init_env: u64 = if init.2 == 0u64 { 0u64 } else { init.1 }
-    rt_store_u64(tls, TLS_PENDING_BOX, 0u64)
-    rt_store_u64(tls, TLS_PENDING_DROP, 0u64)
-    provide { JobSys } { JobSys.run(init.0, init_env) }
+    let init_env = if init.2 == 0 { 0 } else { init.1 }
+    let init_trap = rt_job_run_uncounted(init.0, init_env)
     let _ = std.u64.black_box(init.1)
-    let init_trap: u32 = (rt_load_u64(tls, TLS_JOB_TRAP_CODE) & 0x7Fu64).to_u32()
-    rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64)
-    rt_store_u64(tls, TLS_PENDING_BOX, prev_box)
-    rt_store_u64(tls, TLS_PENDING_DROP, prev_drop)
-    if init_trap != 0u32 {
+    if init_trap != 0 {
         first_trap = init_trap
         std.rt.atomic_store_at<u32>(cb + THREAD_TRAP_OFF, init_trap, .Relaxed)
     }
 
-    if first_trap == 0u32 {
-        let code: u64 = rt_load_u64(cb, THREAD_JOB_CODE_OFF)
-        let pay_len: u64 = rt_load_u64(cb, THREAD_JOB_PAY_OFF)
-        let env: u64 = if pay_len == 0u64 { 0u64 } else { cb + THREAD_HEADER_BYTES }
-        rt_store_u64(tls, TLS_PENDING_BOX, 0u64)
-        rt_store_u64(tls, TLS_PENDING_DROP, 0u64)
-        provide { JobSys } { JobSys.run(code, env) }
-        let entry_trap: u32 = (rt_load_u64(tls, TLS_JOB_TRAP_CODE) & 0x7Fu64).to_u32()
-        rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64)
-        rt_store_u64(tls, TLS_PENDING_BOX, prev_box)
-        rt_store_u64(tls, TLS_PENDING_DROP, prev_drop)
-        if entry_trap == 0u32 {
-            std.rt.atomic_store_at<u32>(cb + THREAD_HAS_RET_OFF, 1u32, .Relaxed)
+    if first_trap == 0 {
+        let code = rt_load_u64(cb, THREAD_JOB_CODE_OFF)
+        let pay_len = rt_load_u64(cb, THREAD_JOB_PAY_OFF)
+        let env = if pay_len == 0 { 0 } else { cb + THREAD_HEADER_BYTES }
+        let entry_trap = rt_job_run_uncounted(code, env)
+        if entry_trap == 0 {
+            std.rt.atomic_store_at<u32>(cb + THREAD_HAS_RET_OFF, 1, .Relaxed)
         } else {
             first_trap = entry_trap
             std.rt.atomic_store_at<u32>(cb + THREAD_TRAP_OFF, entry_trap, .Relaxed)
         }
     }
 
-    let step: u64 = 0u64
+    let step: u64 = 0
     while step < THREAD_EXIT_STEPS {
-        let current: u64 = step
+        let current = step
         let leave = rt_job_parts_fn({ => thread_worker_exit_step(cb, current) })
-        let leave_env: u64 = if leave.2 == 0u64 { 0u64 } else { leave.1 }
-        rt_store_u64(tls, TLS_PENDING_BOX, 0u64)
-        rt_store_u64(tls, TLS_PENDING_DROP, 0u64)
-        provide { JobSys } { JobSys.run(leave.0, leave_env) }
+        let leave_env = if leave.2 == 0 { 0 } else { leave.1 }
+        let step_trap = rt_job_run_uncounted(leave.0, leave_env)
         let _ = std.u64.black_box(leave.1)
-        let step_trap: u32 = (rt_load_u64(tls, TLS_JOB_TRAP_CODE) & 0x7Fu64).to_u32()
-        rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64)
-        rt_store_u64(tls, TLS_PENDING_BOX, prev_box)
-        rt_store_u64(tls, TLS_PENDING_DROP, prev_drop)
-        if step_trap != 0u32 && first_trap == 0u32 {
-            first_trap = step_trap
-            std.rt.atomic_store_at<u32>(cb + THREAD_TRAP_OFF, step_trap, .Relaxed)
+        if step_trap != 0 {
+            if current == THREAD_EXIT_PROF_FLUSH_STEP {
+                let prof = std.rt.atomic_load_at<u32>(cb + THREAD_PROF_STATE_OFF, .Relaxed)
+                std.rt.atomic_store_at<u32>(
+                    cb + THREAD_PROF_STATE_OFF,
+                    prof | THREAD_PROF_FLUSH_FAILED,
+                    .Relaxed,
+                )
+            }
+            if first_trap == 0 {
+                first_trap = step_trap
+                std.rt.atomic_store_at<u32>(cb + THREAD_TRAP_OFF, step_trap, .Relaxed)
+            }
         }
-        step += 1u64
+        step += 1
     }
 
-    std.rt.atomic_store_at<u32>(cb + THREAD_DONE_OFF, 1u32, .Release)
+    std.rt.atomic_store_at<u32>(cb + THREAD_DONE_OFF, 1, .Release)
 }
 
 /// POSIX `pthread_create` start routine for dedicated OS threads.
@@ -741,9 +814,9 @@ pub fn thread_worker_run(cb: u64) {
 @c_fn("blood_rt_thread_entry")
 @cold
 pub fn thread_entry(cb: u64) -> u64 {
-    if cb == 0u64 { return 0u64 }
+    if cb == 0 { return 0 }
     thread_worker_run(cb)
-    0u64
+    0
 }
 
 /// Windows `LPTHREAD_START_ROUTINE` trampoline for dedicated OS threads: reserves the 32 KiB
@@ -752,119 +825,119 @@ pub fn thread_entry(cb: u64) -> u64 {
 /// Registered in `compiler.unit_name_is_step_uncounted` and `INTERNAL_EXPORT_HOOKS`.
 @c_fn("blood_rt_thread_entry_win")
 @cold
-@overflow(wrap)
 pub fn thread_entry_win(cb: u64) -> u32 {
-    if cb == 0u64 { return 0u32 }
-    if std.os.target_os() == 2u8 {
-        let guarantee: u32 = WIN_STACK_GUARANTEE_BYTES
+    if cb == 0 { return 0 }
+    if std.os.target() is .Windows {
+        let guarantee = WIN_STACK_GUARANTEE_BYTES
         let _ = provide { WinRtSys } { WinRtSys.set_thread_stack_guarantee(mut guarantee) }
     }
     thread_worker_run(cb)
-    0u32
+    0
 }
 
 /// Non-blocking `Acquire` read of the child's completion flag. Zero host reach.
 @inline
 @overflow(wrap)
 pub fn thread_is_finished(cb: u64) -> bool {
-    std.rt.atomic_load_at<u32>(cb + THREAD_DONE_OFF, .Acquire) != 0u32
+    std.rt.atomic_load_at<u32>(cb + THREAD_DONE_OFF, .Acquire) != 0
 }
 
-/// Performs the OS join, closes the Windows thread handle, reads the child's outcome, and frees
-/// `cb` (plus `slot_addr` when the child did not return normally) in one step-uncounted frame.
+/// Performs the OS join for the control block recorded in `jparts_addr`, closes the Windows thread
+/// handle, reads the child's outcome, frees `cb` (and `slot_addr` when the child did not return
+/// normally), and advances `JOIN_PARTS_PHASE_OFF` in one step-uncounted frame.
 ///
-/// Registered in `compiler.unit_name_is_step_uncounted`: calls only intrinsics, externs, and the
-/// guarded-vault `rt_free` fallback when `ROOT_GUARD_STATE == GUARD_STATE_READY`.
+/// Registered in `compiler.unit_name_is_step_uncounted`: calls only intrinsics, externs, and
+/// [[host_cell_free_from]].
 @cold
 @overflow(wrap)
-pub fn thread_join_reap(cb: u64) -> ThreadJoinReap {
-    if std.os.target_os() == 3u8 { return .JoinFailed }
-    let os_handle: u64 = rt_load_u64(cb, THREAD_OS_HANDLE_OFF)
-    if std.os.target_os() == 2u8 {
-        let waited: u32 = provide { WinKernelSys } {
+pub fn thread_join_reap(jparts_addr: u64) -> ThreadJoinReap {
+    if std.os.target() is .Wasm { return .JoinFailed }
+    let cb = rt_load_u64(jparts_addr, JOIN_PARTS_CB_OFF)
+    let os_handle = rt_load_u64(cb, THREAD_OS_HANDLE_OFF)
+    if std.os.target() is .Windows {
+        let waited = provide { WinKernelSys } {
             WinKernelSys.wait_for_single_object(os_handle, WIN_WAIT_FOREVER)
         }
         if waited != WIN_WAIT_OBJECT_0 { return .JoinFailed }
         let _ = provide { WinKernelSys } { WinKernelSys.close_handle(os_handle) }
     } else {
-        let rc: i32 = provide { ThreadSys } {
-            ThreadSys.join(ThreadPtr.Raw { addr: os_handle }, .None)
+        let rc = provide { ThreadSys } {
+            ThreadSys.join(.Raw(os_handle), .None)
         }
-        if rc != 0i32 { return .JoinFailed }
+        if rc != 0 { return .JoinFailed }
     }
 
-    let trap_raw: u32 = std.rt.atomic_load_at<u32>(cb + THREAD_TRAP_OFF, .Acquire)
-    let has_ret: u32 = std.rt.atomic_load_at<u32>(cb + THREAD_HAS_RET_OFF, .Acquire)
-    let slot_addr: u64 = rt_load_u64(cb, THREAD_SLOT_ADDR_OFF)
-    let slot_align: u64 = rt_load_u64(cb, THREAD_SLOT_ALIGN_OFF)
-    let trap: u8 = (trap_raw & 0x7Fu32).to_u8()
-    let guarded: bool = std.rt.atomic_load_at<u32>(
-        rt_root_addr<RtRoot>() + ROOT_GUARD_STATE,
-        .Acquire,
-    ) == GUARD_STATE_READY
-    if guarded { rt_free(cb) } else { rt_free_host(cb) }
+    let trap_raw = std.rt.atomic_load_at<u32>(cb + THREAD_TRAP_OFF, .Acquire)
+    let has_ret = std.rt.atomic_load_at<u32>(cb + THREAD_HAS_RET_OFF, .Acquire)
+    let slot_addr = rt_load_u64(cb, THREAD_SLOT_ADDR_OFF)
+    let slot_align = rt_load_u64(cb, THREAD_SLOT_ALIGN_OFF)
+    let trap = (trap_raw & 0x7F).to_u8()
+    host_cell_free_from(jparts_addr, JOIN_PARTS_CB_OFF, THREAD_CONTROL_ALIGN)
+    rt_store_u64(jparts_addr, JOIN_PARTS_SLOT_OFF, slot_addr)
+    rt_store_u64(jparts_addr, JOIN_PARTS_SLOT_ALIGN_OFF, slot_align)
 
-    if trap != 0u8 || has_ret == 0u32 {
-        if slot_addr != 0u64 {
-            let base: u64 = if slot_align <= CELL_DIRECT_ALIGN {
-                slot_addr
-            } else {
-                rt_load_u64(slot_addr - CELL_BASE_WORD, 0u64)
-            }
-            if guarded { rt_free(base) } else { rt_free_host(base) }
-        }
-        if trap != 0u8 { .Trapped { trap } } else { .MissingReturn }
+    if trap != 0 || has_ret == 0 {
+        host_cell_free_from(jparts_addr, JOIN_PARTS_SLOT_OFF, slot_align)
+        rt_store_u64(jparts_addr, JOIN_PARTS_PHASE_OFF, JOIN_PHASE_DONE)
+        if trap != 0 { .Trapped(trap) } else { .MissingReturn }
     } else {
+        rt_store_u64(jparts_addr, JOIN_PARTS_PHASE_OFF, JOIN_PHASE_SLOT_READY)
         .Ready { slot_addr, slot_align }
     }
 }
 
-/// Checks for direct self-join, yields any `PoolTasks` runnable token across [[thread_join_reap]],
-/// re-raises a caught child trap (or `TRAP_ASSERTION_FAILED` on missing return / OS join error),
-/// and returns `(slot_addr, slot_align)` holding the initialized return value.
+/// Checks for direct self-join, yields any `PoolTasks` runnable token across [[thread_join_reap]]
+/// (recording the token directly in `jparts_addr` for [[thread_join_cleanup]]), re-raises a caught
+/// child trap (or `TRAP_ASSERTION_FAILED` on missing return / OS join error), and returns
+/// `(slot_addr, slot_align)` holding the initialized return value.
 @overflow(wrap)
-pub fn thread_join(cb: u64) -> (u64, u64) {
-    if std.os.target_os() == 3u8 {
-        rt_trap(TRAP_ASSERTION_FAILED, 0u64)
-        return (0u64, 0u64)
+pub fn thread_join(jparts_addr: u64) -> (u64, u64) {
+    if std.os.target() is .Wasm {
+        rt_trap(TRAP_ASSERTION_FAILED, 0)
+        return (0, 0)
     }
-    if cb == 0u64 {
-        rt_trap(TRAP_ASSERTION_FAILED, 0u64)
-        return (0u64, 0u64)
+    // Root the strong `blood_rt_scope_unwind` definition so `TLS_UNWIND_CLEANUP_HEAD` runs in
+    // native libraries that join a handle without linking `std.tasks`.
+    if false { scope_unwind(0) }
+    let cb = rt_load_u64(jparts_addr, JOIN_PARTS_CB_OFF)
+    if cb == 0 {
+        rt_trap(TRAP_ASSERTION_FAILED, 0)
+        return (0, 0)
     }
-    let os_tid: u64 = rt_load_u64(cb, THREAD_OS_TID_OFF)
-    if std.os.target_os() == 2u8 {
-        let self_tid: u64 = provide { WinKernelSys } { WinKernelSys.get_current_thread_id().to_u64() }
+    let os_tid = rt_load_u64(cb, THREAD_OS_TID_OFF)
+    if std.os.target() is .Windows {
+        let self_tid = provide { WinKernelSys } { WinKernelSys.get_current_thread_id().to_u64() }
         // Windows can recycle a thread id after exit while the old handle stays joinable, so
         // require both an unfinished flag and a live (`WAIT_TIMEOUT`) zero-timeout handle probe.
-        if self_tid == os_tid && std.rt.atomic_load_at<u32>(cb + THREAD_DONE_OFF, .Acquire) == 0u32 {
-            let os_handle: u64 = rt_load_u64(cb, THREAD_OS_HANDLE_OFF)
-            let probe: u32 = provide { WinKernelSys } {
-                WinKernelSys.wait_for_single_object(os_handle, 0u32)
+        if self_tid == os_tid && std.rt.atomic_load_at<u32>(cb + THREAD_DONE_OFF, .Acquire) == 0 {
+            let os_handle = rt_load_u64(cb, THREAD_OS_HANDLE_OFF)
+            let probe = provide { WinKernelSys } {
+                WinKernelSys.wait_for_single_object(os_handle, 0)
             }
-            if probe == THREAD_WIN_WAIT_TIMEOUT {
-                rt_trap(TRAP_DEADLOCK, 0u64)
+            if probe == WIN_WAIT_TIMEOUT {
+                rt_trap(TRAP_DEADLOCK, 0)
             }
         }
     } else {
-        let self_tid: u64 = provide { ThreadSys } { ThreadSys.self_id() }
-        if self_tid == os_tid && std.rt.atomic_load_at<u32>(cb + THREAD_DONE_OFF, .Acquire) == 0u32 {
-            rt_trap(TRAP_DEADLOCK, 0u64)
+        let self_tid = provide { ThreadSys } { ThreadSys.self_id() }
+        if self_tid == os_tid && std.rt.atomic_load_at<u32>(cb + THREAD_DONE_OFF, .Acquire) == 0 {
+            rt_trap(TRAP_DEADLOCK, 0)
         }
     }
 
-    let token: BlockToken = enter_blocking(.Syscall)
-    let outcome: ThreadJoinReap = thread_join_reap(cb)
+    let token = enter_blocking_into(.Syscall, jparts_addr + JOIN_PARTS_TOK_OFF)
+    let outcome = thread_join_reap(jparts_addr)
     exit_blocking(token)
+    rt_store_u64(jparts_addr, JOIN_PARTS_TOK_GEN_OFF, 0)
     match outcome {
         .Ready { slot_addr, slot_align } => (slot_addr, slot_align),
-        .Trapped { trap } => {
-            rt_trap(trap, 0u64)
-            (0u64, 0u64)
+        .Trapped(trap) => {
+            rt_trap(trap, 0)
+            (0, 0)
         }
         .MissingReturn | .JoinFailed => {
-            rt_trap(TRAP_ASSERTION_FAILED, 0u64)
-            (0u64, 0u64)
+            rt_trap(TRAP_ASSERTION_FAILED, 0)
+            (0, 0)
         }
     }
 }
