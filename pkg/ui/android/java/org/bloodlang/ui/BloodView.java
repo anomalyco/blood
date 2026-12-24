@@ -32,7 +32,7 @@ import java.util.concurrent.TimeUnit;
 
 /** Load the application's Blood library before constructing this view. */
 public final class BloodView extends FrameLayout implements SurfaceHolder.Callback {
-    private static native long open(Context context, byte[] state, boolean encoded);
+    private static native long open(Context context, byte[] state, boolean encoded, boolean translucent);
     private static native android.graphics.Typeface typeface(long token, int face);
     private static native void close(long token);
     private static native boolean window(long token, Surface surface, int w, int h, float scale);
@@ -73,20 +73,27 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private boolean configured, dragging;
 
     public enum Blending { LINEAR, SRGB }
+    public enum SurfaceMode { OPAQUE, TRANSLUCENT }
     private final Blending blending;
+    private final SurfaceMode surfaceMode;
 
     public BloodView(Context context) {
         this(context, Blending.LINEAR);
     }
 
     public BloodView(Context context, Blending blending) {
+        this(context, blending, SurfaceMode.OPAQUE);
+    }
+
+    public BloodView(Context context, Blending blending, SurfaceMode surfaceMode) {
         super(context);
         this.blending = blending;
+        this.surfaceMode = surfaceMode;
         config = ViewConfiguration.get(context);
         horizontal = new OverScroller(context);
         vertical = new OverScroller(context);
         SurfaceView canvas = new SurfaceView(context);
-        if (blending == Blending.SRGB) {
+        if (surfaceMode == SurfaceMode.TRANSLUCENT) {
             canvas.setZOrderMediaOverlay(true);
             canvas.getHolder().setFormat(android.graphics.PixelFormat.TRANSLUCENT);
         }
@@ -151,7 +158,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             thread.start();
         }
         Handler owner = new Handler(thread.getLooper());
-        owner.post(() -> token = open(getContext(), restored, blending == Blending.SRGB));
+        owner.post(() -> token = open(getContext(), restored,
+                blending == Blending.SRGB, surfaceMode == SurfaceMode.TRANSLUCENT));
         worker = owner;
         reduced = !android.animation.ValueAnimator.areAnimatorsEnabled();
         lastFontScale = 0;

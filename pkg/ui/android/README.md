@@ -67,8 +67,9 @@ blending. Use the same colors and alpha as ordinary Android Views; remove any
 manual alpha compensation. Blood still accepts linear premultiplied scene colors
 and straight-alpha sRGB images.
 
-This mode uses a translucent media-overlay surface so a camera or video SurfaceView
-behind it can show through unpainted areas. A native blendable UNORM swapchain
+Both modes default to an opaque surface in normal order with black uncovered pixels.
+Use `new BloodView(context, blending, BloodView.SurfaceMode.TRANSLUCENT)` for a
+media overlay that shows video through uncovered pixels. A native blendable UNORM swapchain
 is required for encoded blending; otherwise the renderer uses its usual linear
 target. Rebuild the Java and native parts together.
 
