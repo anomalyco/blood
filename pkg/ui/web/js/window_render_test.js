@@ -9,7 +9,7 @@ import {
   RUN, RUN_BANDED, RUN_CLIP_INDEX, RUN_OVERLAY, NO_CLIP, CLIP, EDIT_OP,
 } from './abi.js'
 import { openWindow } from './window.js'
-import { decodeHalf, drawQuads2d, drawStrokes2d, hasOverlayQuads, isSuppressedQuad, labels, readRuns, partitionQuads, renderer } from './render.js'
+import { decodeHalf, drawQuads2d, hasOverlayQuads, isSuppressedQuad, labels, readRuns, partitionQuads, renderer } from './render.js'
 import { decodeTrap, formatTrap } from './trap.js'
 import { bindEditor } from './editor.js'
 import { MAX_TIMEOUT_MS, clampTimeoutMs, ensureOverlayCanvases, ensureHostStyle, ensureLiveRegions, createAnnouncer, semantics, start } from './host.js'
@@ -6945,7 +6945,7 @@ function makeMockWindow() {
   })
 }
 
-// 37. StrokeInst rendering: Canvas 2D drawStrokes2d/renderer order and WebGPU strokePass paths.
+// 37. StrokeInst rendering: Canvas 2D renderer order and WebGPU strokePipeline paths.
 {
   const BAND = (b, overlay = false) => ((overlay ? QUAD_OVERLAY : 0) | (b << QUAD_OVERLAY_BAND_SHIFT))
 
@@ -6953,12 +6953,19 @@ function makeMockWindow() {
     const p = byteOffset + idx * STRIDE.stroke
     assert.ok(p + STRIDE.stroke <= buf.byteLength)
     const dv = new DataView(buf, p, STRIDE.stroke)
-    dv.setFloat32(STROKE.ctrl, opts.x0 ?? 0, true)
-    dv.setFloat32(STROKE.ctrl + 4, opts.y0 ?? 0, true)
-    dv.setFloat32(STROKE.ctrl + 8, opts.cx ?? 0, true)
-    dv.setFloat32(STROKE.ctrl + 12, opts.cy ?? 0, true)
-    dv.setFloat32(STROKE.endW, opts.x1 ?? 10, true)
-    dv.setFloat32(STROKE.endW + 4, opts.y1 ?? 0, true)
+    const kind = opts.kind ?? STROKE_KIND.line
+    const x0 = opts.x0 ?? 0
+    const y0 = opts.y0 ?? 0
+    const x1 = opts.x1 ?? 10
+    const y1 = opts.y1 ?? 0
+    const cx = opts.cx ?? (kind === STROKE_KIND.line ? (x0 + x1) * 0.5 : 0)
+    const cy = opts.cy ?? (kind === STROKE_KIND.line ? (y0 + y1) * 0.5 : 0)
+    dv.setFloat32(STROKE.ctrl, x0, true)
+    dv.setFloat32(STROKE.ctrl + 4, y0, true)
+    dv.setFloat32(STROKE.ctrl + 8, cx, true)
+    dv.setFloat32(STROKE.ctrl + 12, cy, true)
+    dv.setFloat32(STROKE.endW, x1, true)
+    dv.setFloat32(STROKE.endW + 4, y1, true)
     dv.setFloat32(STROKE.endW + 8, opts.hw ?? 1, true)
     dv.setFloat32(STROKE.endW + 12, opts.lenPt ?? 0, true)
     const arc = opts.arc ?? [0, 1, 0, 1]
@@ -6969,7 +6976,7 @@ function makeMockWindow() {
     dv.setUint32(STROKE.meta, opts.clipIx ?? NO_CLIP, true)
     dv.setUint32(STROKE.meta + 4, opts.dutyQ8 ?? 255, true)
     dv.setUint32(STROKE.meta + 8, opts.caps ?? 0, true)
-    dv.setUint32(STROKE.meta + 12, opts.kind ?? STROKE_KIND.line, true)
+    dv.setUint32(STROKE.meta + 12, kind, true)
   }
 
   function writeClip(buf, idx, rect, radii = [0, 0, 0, 0], byteOffset = 0) {
@@ -7106,11 +7113,33 @@ function makeMockWindow() {
     approx(Math.cos(mid), ux, eps)
     approx(Math.sin(mid), uy, eps)
   }
-  const drawSingle = opts => {
+  const mk2dCanvas = ctx => ({
+    cloneNode() { return mk2dCanvas(ctx) },
+    replaceWith() {},
+    getContext(kind) { return kind === '2d' ? ctx : null },
+  })
+  async function drawStrokes(ctx, frame, width, height, scale = 1, layer = 'all') {
+    const nav = globalThis.navigator
+    const origGpu = nav ? Object.getOwnPropertyDescriptor(nav, 'gpu') : undefined
+    if (nav) Object.defineProperty(nav, 'gpu', { configurable: true, value: undefined })
+    try {
+      const backCtx = layer === 'overlay' ? makeStrokeCtx().ctx : ctx
+      const ovCanvas = layer === 'all' ? null : mk2dCanvas(layer === 'overlay' ? ctx : makeStrokeCtx().ctx)
+      const [backend, draw] = await renderer(mk2dCanvas(backCtx), err => assert.fail(String(err)), ovCanvas)
+      assert.equal(backend, 'Canvas 2D')
+      draw(frame, width, height, scale)
+    } finally {
+      if (nav) {
+        if (origGpu) Object.defineProperty(nav, 'gpu', origGpu)
+        else delete nav.gpu
+      }
+    }
+  }
+  const drawSingle = async opts => {
     const buf = new ArrayBuffer(STRIDE.stroke)
     writeStroke(buf, 0, opts)
     const rec = makeStrokeCtx()
-    drawStrokes2d(rec.ctx, mkStrokeFrame(buf), 200, 200, 1)
+    await drawStrokes(rec.ctx, mkStrokeFrame(buf), 200, 200, 1)
     assert.equal(rec.saves, rec.restores)
     return rec
   }
@@ -7123,7 +7152,7 @@ function makeMockWindow() {
       ink: [1, 0, 0, 1], caps: 0, kind: STROKE_KIND.line,
     })
     const rec = makeStrokeCtx()
-    drawStrokes2d(rec.ctx, mkStrokeFrame(buf), 200, 100, 1)
+    await drawStrokes(rec.ctx, mkStrokeFrame(buf), 200, 100, 1)
     assert.equal(rec.ops.length, 1)
     const op = rec.ops[0]
     assert.equal(op.op, 'stroke')
@@ -7142,7 +7171,7 @@ function makeMockWindow() {
       caps: CAP_ROUND, kind: STROKE_KIND.line,
     })
     const round = makeStrokeCtx()
-    drawStrokes2d(round.ctx, mkStrokeFrame(buf), 200, 100, 1)
+    await drawStrokes(round.ctx, mkStrokeFrame(buf), 200, 100, 1)
     assert.equal(round.ops[0].lineCap, 'round')
   }
   {
@@ -7152,7 +7181,7 @@ function makeMockWindow() {
       arc: [0, 1, 0, 1], kind: STROKE_KIND.bezier,
     })
     const full = makeStrokeCtx()
-    drawStrokes2d(full.ctx, mkStrokeFrame(buf), 200, 100, 1)
+    await drawStrokes(full.ctx, mkStrokeFrame(buf), 200, 100, 1)
     assert.equal(full.ops.length, 1)
     assert.deepEqual(full.ops[0].cmds, [
       ['moveTo', 10, 10],
@@ -7197,7 +7226,7 @@ function makeMockWindow() {
       arc: [0.2, 0.8, 0, 1], kind: STROKE_KIND.bezier,
     })
     const trimmed = makeStrokeCtx()
-    drawStrokes2d(trimmed.ctx, mkStrokeFrame(buf), 200, 100, 1)
+    await drawStrokes(trimmed.ctx, mkStrokeFrame(buf), 200, 100, 1)
     assert.equal(trimmed.ops.length, 1)
     const cmds = trimmed.ops[0].cmds
     assert.equal(cmds.length, 2)
@@ -7219,7 +7248,7 @@ function makeMockWindow() {
       arc: [0.25, 0.75, 0, 1], kind: STROKE_KIND.arc,
     })
     const pos = makeStrokeCtx()
-    drawStrokes2d(pos.ctx, mkStrokeFrame(buf), 200, 100, 1)
+    await drawStrokes(pos.ctx, mkStrokeFrame(buf), 200, 100, 1)
     assert.equal(pos.ops.length, 1)
     assert.deepEqual(pos.ops[0].cmds, [['arc', 50, 50, 20, -0.5, 0.5, false]])
 
@@ -7228,7 +7257,7 @@ function makeMockWindow() {
       arc: [0.25, 0.75, 0, 1], kind: STROKE_KIND.arc,
     })
     const neg = makeStrokeCtx()
-    drawStrokes2d(neg.ctx, mkStrokeFrame(buf), 200, 100, 1)
+    await drawStrokes(neg.ctx, mkStrokeFrame(buf), 200, 100, 1)
     assert.deepEqual(neg.ops[0].cmds, [['arc', 50, 50, 20, 0.5, -0.5, true]])
 
     writeStroke(buf, 0, {
@@ -7236,7 +7265,7 @@ function makeMockWindow() {
       arc: [0, 1, 0, 1], kind: STROKE_KIND.arc,
     })
     const full = makeStrokeCtx()
-    drawStrokes2d(full.ctx, mkStrokeFrame(buf), 200, 100, 1)
+    await drawStrokes(full.ctx, mkStrokeFrame(buf), 200, 100, 1)
     const arcOp = full.ops[0].cmds[0]
     assert.equal(arcOp[0], 'arc')
     approx(arcOp[3], 20, 1e-6)
@@ -7246,114 +7275,114 @@ function makeMockWindow() {
 
     // sweep === 0 is skipped before ctx.save() (both butt and round caps).
     for (const [ang, caps] of [[0, 0], [1.5, CAP_ROUND]]) {
-      const zeroSweep = drawSingle({ x0: 50, y0: 50, cx: ang, cy: ang, x1: 20, hw: 2, caps, kind: STROKE_KIND.arc })
+      const zeroSweep = await drawSingle({ x0: 50, y0: 50, cx: ang, cy: ang, x1: 20, hw: 2, caps, kind: STROKE_KIND.arc })
       assert.equal(zeroSweep.ops.length, 0)
       assert.equal(zeroSweep.saves, 0)
     }
 
     // |sweep| > 2*pi clamps full spans to one signed turn and preserves shorter trimmed sub-arcs.
-    const overPos = drawSingle({ x0: 50, y0: 50, cx: 0.5, cy: 0.5 + 3 * Math.PI, x1: 20, hw: 2, kind: STROKE_KIND.arc })
+    const overPos = await drawSingle({ x0: 50, y0: 50, cx: 0.5, cy: 0.5 + 3 * Math.PI, x1: 20, hw: 2, kind: STROKE_KIND.arc })
     assert.equal(overPos.ops.length, 1)
     approx(overPos.ops[0].cmds[0][4], 0.5, 1e-5)
     approx(overPos.ops[0].cmds[0][5], 0.5 + 2 * Math.PI, 1e-5)
     assert.equal(overPos.ops[0].cmds[0][6], false)
 
-    const overNeg = drawSingle({ x0: 50, y0: 50, cx: 0.5, cy: 0.5 - 3 * Math.PI, x1: 20, hw: 2, kind: STROKE_KIND.arc })
+    const overNeg = await drawSingle({ x0: 50, y0: 50, cx: 0.5, cy: 0.5 - 3 * Math.PI, x1: 20, hw: 2, kind: STROKE_KIND.arc })
     assert.equal(overNeg.ops.length, 1)
     approx(overNeg.ops[0].cmds[0][4], 0.5, 1e-5)
     approx(overNeg.ops[0].cmds[0][5], 0.5 - 2 * Math.PI, 1e-5)
     assert.equal(overNeg.ops[0].cmds[0][6], true)
 
-    const subPos = drawSingle({ x0: 50, y0: 50, cx: 0, cy: 4 * Math.PI, x1: 20, hw: 2, arc: [0.25, 0.5, 0, 1], kind: STROKE_KIND.arc })
+    const subPos = await drawSingle({ x0: 50, y0: 50, cx: 0, cy: 4 * Math.PI, x1: 20, hw: 2, arc: [0.25, 0.5, 0, 1], kind: STROKE_KIND.arc })
     approx(subPos.ops[0].cmds[0][4], Math.PI, 1e-5)
     approx(subPos.ops[0].cmds[0][5], 2 * Math.PI, 1e-5)
     assert.equal(subPos.ops[0].cmds[0][6], false)
 
-    const subNeg = drawSingle({ x0: 50, y0: 50, cx: 0, cy: -4 * Math.PI, x1: 20, hw: 2, arc: [0.25, 0.5, 0, 1], kind: STROKE_KIND.arc })
+    const subNeg = await drawSingle({ x0: 50, y0: 50, cx: 0, cy: -4 * Math.PI, x1: 20, hw: 2, arc: [0.25, 0.5, 0, 1], kind: STROKE_KIND.arc })
     approx(subNeg.ops[0].cmds[0][4], -Math.PI, 1e-5)
     approx(subNeg.ops[0].cmds[0][5], -2 * Math.PI, 1e-5)
     assert.equal(subNeg.ops[0].cmds[0][6], true)
 
-    const subWide = drawSingle({ x0: 50, y0: 50, cx: 0, cy: 4 * Math.PI, x1: 20, hw: 2, arc: [0.125, 0.875, 0, 1], kind: STROKE_KIND.arc })
+    const subWide = await drawSingle({ x0: 50, y0: 50, cx: 0, cy: 4 * Math.PI, x1: 20, hw: 2, arc: [0.125, 0.875, 0, 1], kind: STROKE_KIND.arc })
     approx(subWide.ops[0].cmds[0][4], 0.5 * Math.PI, 1e-5)
     approx(subWide.ops[0].cmds[0][5], 2.5 * Math.PI, 1e-5)
     assert.equal(subWide.ops[0].cmds[0][6], false)
 
     // [s0, s1] clamps to [0, 1]; disjoint windows are skipped before ctx.save().
-    const clamped = drawSingle({ x0: 10, y0: 0, x1: 50, y1: 0, arc: [-0.5, 1.5, 0, 0] })
+    const clamped = await drawSingle({ x0: 10, y0: 0, x1: 50, y1: 0, arc: [-0.5, 1.5, 0, 0] })
     assert.deepEqual(clamped.ops[0].cmds, [['moveTo', 10, 0], ['lineTo', 50, 0]])
     for (const arc of [[1.5, 2, 0, 0], [-2, -0.5, 0, 0]]) {
-      const out = drawSingle({ x0: 10, y0: 0, x1: 50, y1: 0, arc })
+      const out = await drawSingle({ x0: 10, y0: 0, x1: 50, y1: 0, arc })
       assert.equal(out.ops.length, 0)
       assert.equal(out.saves, 0)
     }
   }
   {
     // Coincident-endpoint zero-length strokes match stroke_fs (bezier_t stays at 0.5).
-    const buttFull = drawSingle({ x0: 40, y0: 40, cx: 40, cy: 40, x1: 40, y1: 40, hw: 4, caps: 0 })
+    const buttFull = await drawSingle({ x0: 40, y0: 40, cx: 40, cy: 40, x1: 40, y1: 40, hw: 4, caps: 0 })
     assert.equal(buttFull.ops.length, 1)
     assertDisc(buttFull.ops[0], 40, 40, 4)
     for (const arc of [[0, 0.5, 0, 0], [0.5, 1, 0, 0]]) {
-      const edge = drawSingle({ x0: 40, y0: 40, x1: 40, y1: 40, hw: 4, arc, caps: 0 })
+      const edge = await drawSingle({ x0: 40, y0: 40, x1: 40, y1: 40, hw: 4, arc, caps: 0 })
       assert.equal(edge.ops.length, 1)
       assertDisc(edge.ops[0], 40, 40, 4)
     }
     for (const arc of [[0, 0.25, 0, 0], [0.75, 1, 0, 0]]) {
-      const miss = drawSingle({ x0: 40, y0: 40, x1: 40, y1: 40, hw: 4, arc, caps: 0 })
+      const miss = await drawSingle({ x0: 40, y0: 40, x1: 40, y1: 40, hw: 4, arc, caps: 0 })
       assert.equal(miss.ops.length, 0)
       assert.equal(miss.saves, 0)
     }
-    const roundSide = drawSingle({ x0: 40, y0: 40, x1: 40, y1: 40, hw: 4, arc: [0, 0.25, 0, 0], caps: CAP_ROUND })
+    const roundSide = await drawSingle({ x0: 40, y0: 40, x1: 40, y1: 40, hw: 4, arc: [0, 0.25, 0, 0], caps: CAP_ROUND })
     assert.equal(roundSide.ops.length, 1)
     assertDisc(roundSide.ops[0], 40, 40, 4)
 
     // Zero-length dashed line: lenPt === 0 is solid; lenPt > 0 checks t = 0.5 (if in [lo, hi]) else lo.
-    const zDashSolid = drawSingle({ x0: 40, y0: 40, x1: 40, y1: 40, hw: 4, lenPt: 0, arc: [0, 1, 0, 4], caps: CAP_DASH, dutyQ8: 0 })
+    const zDashSolid = await drawSingle({ x0: 40, y0: 40, x1: 40, y1: 40, hw: 4, lenPt: 0, arc: [0, 1, 0, 4], caps: CAP_DASH, dutyQ8: 0 })
     assertDisc(zDashSolid.ops[0], 40, 40, 4)
     for (const caps of [CAP_DASH, CAP_ROUND | CAP_DASH]) {
-      const zMidOff = drawSingle({ x0: 40, y0: 40, x1: 40, y1: 40, hw: 4, lenPt: 10, arc: [0, 1, 0, 4], caps, dutyQ8: 0 })
+      const zMidOff = await drawSingle({ x0: 40, y0: 40, x1: 40, y1: 40, hw: 4, lenPt: 10, arc: [0, 1, 0, 4], caps, dutyQ8: 0 })
       assert.equal(zMidOff.ops.length, 0)
       assert.equal(zMidOff.saves, 0)
     }
-    const zMidOn = drawSingle({ x0: 40, y0: 40, x1: 40, y1: 40, hw: 4, lenPt: 8, arc: [0, 1, 0, 4], caps: CAP_DASH, dutyQ8: 0 })
+    const zMidOn = await drawSingle({ x0: 40, y0: 40, x1: 40, y1: 40, hw: 4, lenPt: 8, arc: [0, 1, 0, 4], caps: CAP_DASH, dutyQ8: 0 })
     assertDisc(zMidOn.ops[0], 40, 40, 4)
-    const zLoOn = drawSingle({ x0: 40, y0: 40, x1: 40, y1: 40, hw: 4, lenPt: 10, arc: [0, 0.25, 0, 4], caps: CAP_ROUND | CAP_DASH, dutyQ8: 0 })
+    const zLoOn = await drawSingle({ x0: 40, y0: 40, x1: 40, y1: 40, hw: 4, lenPt: 10, arc: [0, 0.25, 0, 4], caps: CAP_ROUND | CAP_DASH, dutyQ8: 0 })
     assertDisc(zLoOn.ops[0], 40, 40, 4)
-    const zLoOff = drawSingle({ x0: 40, y0: 40, x1: 40, y1: 40, hw: 4, lenPt: 10, arc: [0.25, 0.375, 0, 4], caps: CAP_ROUND | CAP_DASH, dutyQ8: 0 })
+    const zLoOff = await drawSingle({ x0: 40, y0: 40, x1: 40, y1: 40, hw: 4, lenPt: 10, arc: [0.25, 0.375, 0, 4], caps: CAP_ROUND | CAP_DASH, dutyQ8: 0 })
     assert.equal(zLoOff.ops.length, 0)
     assert.equal(zLoOff.saves, 0)
 
     // Zero-length Bezier (p0 === ctrl === p1) vs non-degenerate hairpin (p0 === p1 !== ctrl).
-    const zbButt = drawSingle({ x0: 15, y0: 25, cx: 15, cy: 25, x1: 15, y1: 25, hw: 3, kind: STROKE_KIND.bezier })
+    const zbButt = await drawSingle({ x0: 15, y0: 25, cx: 15, cy: 25, x1: 15, y1: 25, hw: 3, kind: STROKE_KIND.bezier })
     assertDisc(zbButt.ops[0], 15, 25, 3)
-    const zbMiss = drawSingle({ x0: 15, y0: 25, cx: 15, cy: 25, x1: 15, y1: 25, hw: 3, arc: [0, 0.25, 0, 0], kind: STROKE_KIND.bezier })
+    const zbMiss = await drawSingle({ x0: 15, y0: 25, cx: 15, cy: 25, x1: 15, y1: 25, hw: 3, arc: [0, 0.25, 0, 0], kind: STROKE_KIND.bezier })
     assert.equal(zbMiss.ops.length, 0)
-    const zbRound = drawSingle({ x0: 15, y0: 25, cx: 15, cy: 25, x1: 15, y1: 25, hw: 3, arc: [0, 0.25, 0, 0], caps: CAP_ROUND, kind: STROKE_KIND.bezier })
+    const zbRound = await drawSingle({ x0: 15, y0: 25, cx: 15, cy: 25, x1: 15, y1: 25, hw: 3, arc: [0, 0.25, 0, 0], caps: CAP_ROUND, kind: STROKE_KIND.bezier })
     assertDisc(zbRound.ops[0], 15, 25, 3)
-    const hairpin = drawSingle({ x0: 15, y0: 25, cx: 35, cy: 25, x1: 15, y1: 25, hw: 3, kind: STROKE_KIND.bezier })
+    const hairpin = await drawSingle({ x0: 15, y0: 25, cx: 35, cy: 25, x1: 15, y1: 25, hw: 3, kind: STROKE_KIND.bezier })
     assert.equal(hairpin.ops.length, 1)
     assert.equal(hairpin.ops[0].op, 'stroke')
     assert.equal(hairpin.ops[0].cmds[1][0], 'quadraticCurveTo')
 
     // Zero-radius arc (r === 0, sweep !== 0): disc for round cap or full turn, wedge for partial butt.
-    const r0Round = drawSingle({ x0: 30, y0: 30, cx: 0, cy: Math.PI, x1: 0, hw: 5, lenPt: 0, caps: CAP_ROUND, kind: STROKE_KIND.arc })
+    const r0Round = await drawSingle({ x0: 30, y0: 30, cx: 0, cy: Math.PI, x1: 0, hw: 5, lenPt: 0, caps: CAP_ROUND, kind: STROKE_KIND.arc })
     assertDisc(r0Round.ops[0], 30, 30, 5)
-    const r0Full = drawSingle({ x0: 30, y0: 30, cx: 0, cy: 2 * Math.PI, x1: 0, hw: 5, lenPt: 0, caps: 0, kind: STROKE_KIND.arc })
+    const r0Full = await drawSingle({ x0: 30, y0: 30, cx: 0, cy: 2 * Math.PI, x1: 0, hw: 5, lenPt: 0, caps: 0, kind: STROKE_KIND.arc })
     assertDisc(r0Full.ops[0], 30, 30, 5)
-    const r0Wedge = drawSingle({ x0: 30, y0: 30, cx: 0, cy: Math.PI, x1: 0, hw: 5, lenPt: 0, caps: 0, kind: STROKE_KIND.arc })
+    const r0Wedge = await drawSingle({ x0: 30, y0: 30, cx: 0, cy: Math.PI, x1: 0, hw: 5, lenPt: 0, caps: 0, kind: STROKE_KIND.arc })
     assert.equal(r0Wedge.ops.length, 1)
     assert.equal(r0Wedge.ops[0].op, 'fill')
     assert.deepEqual(r0Wedge.ops[0].cmds[0], ['moveTo', 30, 30])
     approx(r0Wedge.ops[0].cmds[1][4], 0, 1e-5)
     approx(r0Wedge.ops[0].cmds[1][5], Math.PI, 1e-5)
     assert.equal(r0Wedge.ops[0].cmds[1][6], false)
-    const r0DashButt = drawSingle({ x0: 30, y0: 30, cx: 0, cy: Math.PI, x1: 0, hw: 5, lenPt: 40, arc: [0, 1, 0, 8], caps: CAP_DASH, dutyQ8: 0, kind: STROKE_KIND.arc })
+    const r0DashButt = await drawSingle({ x0: 30, y0: 30, cx: 0, cy: Math.PI, x1: 0, hw: 5, lenPt: 40, arc: [0, 1, 0, 8], caps: CAP_DASH, dutyQ8: 0, kind: STROKE_KIND.arc })
     assert.equal(r0DashButt.ops.length, 0)
     assert.equal(r0DashButt.saves, 0)
-    const r0DashFull = drawSingle({ x0: 30, y0: 30, cx: 0, cy: 2 * Math.PI, x1: 0, hw: 5, lenPt: 40, arc: [0, 1, 0, 8], caps: CAP_ROUND | CAP_DASH, dutyQ8: 0, kind: STROKE_KIND.arc })
+    const r0DashFull = await drawSingle({ x0: 30, y0: 30, cx: 0, cy: 2 * Math.PI, x1: 0, hw: 5, lenPt: 40, arc: [0, 1, 0, 8], caps: CAP_ROUND | CAP_DASH, dutyQ8: 0, kind: STROKE_KIND.arc })
     assert.equal(r0DashFull.ops.length, 0)
     assert.equal(r0DashFull.saves, 0)
-    const r0DashOut = drawSingle({ x0: 30, y0: 30, cx: 0, cy: Math.PI, x1: 0, hw: 5, lenPt: 40, arc: [0, 1, 0, 8], caps: CAP_ROUND | CAP_DASH, dutyQ8: 0, kind: STROKE_KIND.arc })
+    const r0DashOut = await drawSingle({ x0: 30, y0: 30, cx: 0, cy: Math.PI, x1: 0, hw: 5, lenPt: 40, arc: [0, 1, 0, 8], caps: CAP_ROUND | CAP_DASH, dutyQ8: 0, kind: STROKE_KIND.arc })
     assert.equal(r0DashOut.ops.length, 1)
     assert.deepEqual(r0DashOut.ops[0].cmds[0], ['moveTo', 30, 30])
     approx(r0DashOut.ops[0].cmds[1][4], Math.PI, 1e-5)
@@ -7369,7 +7398,7 @@ function makeMockWindow() {
       arc: [0, 1, 0, 4], caps: CAP_DASH, dutyQ8: 0, kind: STROKE_KIND.line,
     })
     const zero = makeStrokeCtx()
-    drawStrokes2d(zero.ctx, mkStrokeFrame(buf), 100, 100, 1)
+    await drawStrokes(zero.ctx, mkStrokeFrame(buf), 100, 100, 1)
     assert.equal(zero.ops.length, 0)
 
     writeStroke(buf, 0, {
@@ -7377,7 +7406,7 @@ function makeMockWindow() {
       arc: [0, 1, 0, 4], caps: CAP_DASH, dutyQ8: 128, kind: STROKE_KIND.line,
     })
     const half = makeStrokeCtx()
-    drawStrokes2d(half.ctx, mkStrokeFrame(buf), 100, 100, 1)
+    await drawStrokes(half.ctx, mkStrokeFrame(buf), 100, 100, 1)
     assert.equal(half.ops.length, 1)
     const hd = half.ops[0].lineDash
     assert.equal(hd.length, 2)
@@ -7392,7 +7421,7 @@ function makeMockWindow() {
       arc: [0.25, 0.75, 0, 8], caps: CAP_DASH, dutyQ8: 128, kind: STROKE_KIND.line,
     })
     const trim = makeStrokeCtx()
-    drawStrokes2d(trim.ctx, mkStrokeFrame(buf), 100, 100, 1)
+    await drawStrokes(trim.ctx, mkStrokeFrame(buf), 100, 100, 1)
     assert.equal(trim.ops.length, 1)
     approx(trim.ops[0].lineDashOffset, 7.5, 1e-9)
     assert.ok(trim.ops[0].lineDashOffset > 0)
@@ -7403,13 +7432,13 @@ function makeMockWindow() {
       arc: [0, 1, 0, 4], caps: CAP_DASH, dutyQ8: 255, kind: STROKE_KIND.line,
     })
     const solid = makeStrokeCtx()
-    drawStrokes2d(solid.ctx, mkStrokeFrame(buf), 100, 100, 1)
+    await drawStrokes(solid.ctx, mkStrokeFrame(buf), 100, 100, 1)
     assert.equal(solid.ops.length, 1)
     assert.deepEqual(solid.ops[0].lineDash, [])
     assert.equal(solid.ops[0].lineDashOffset, 0)
 
     // dutyQ8 > 255 clamps to solid.
-    const overDuty = drawSingle({ x0: 0, y0: 0, x1: 40, y1: 0, lenPt: 40, arc: [0, 1, 0, 4], caps: CAP_DASH, dutyQ8: 500 })
+    const overDuty = await drawSingle({ x0: 0, y0: 0, x1: 40, y1: 0, lenPt: 40, arc: [0, 1, 0, 4], caps: CAP_DASH, dutyQ8: 500 })
     assert.equal(overDuty.ops.length, 1)
     assert.deepEqual(overDuty.ops[0].lineDash, [])
 
@@ -7417,22 +7446,22 @@ function makeMockWindow() {
     // 0x211f is min f16 > 0.01, which is what 0.01 rounds to in binary16).
     assert.ok(decodeHalf(0x211e) <= 0.01 && decodeHalf(0x211f) > 0.01)
     for (const p of [0, -4, NaN, Infinity, -Infinity]) {
-      const r = drawSingle({ x0: 0, y0: 0, x1: 40, y1: 0, lenPt: 40, arc: [0, 1, 0, p], caps: CAP_DASH, dutyQ8: 0 })
+      const r = await drawSingle({ x0: 0, y0: 0, x1: 40, y1: 0, lenPt: 40, arc: [0, 1, 0, p], caps: CAP_DASH, dutyQ8: 0 })
       assert.equal(r.ops.length, 1, `expected solid for period=${p}`)
       assert.deepEqual(r.ops[0].lineDash, [])
       assert.ok(r.dashCalls.every(d => d.length === 0))
     }
-    const pLe = drawSingle({ x0: 0, y0: 0, x1: 40, y1: 0, lenPt: 40, arc: [0, 1, 0, 0], rawPeriod: 0x211e, caps: CAP_DASH, dutyQ8: 0 })
+    const pLe = await drawSingle({ x0: 0, y0: 0, x1: 40, y1: 0, lenPt: 40, arc: [0, 1, 0, 0], rawPeriod: 0x211e, caps: CAP_DASH, dutyQ8: 0 })
     assert.equal(pLe.ops.length, 1)
     assert.deepEqual(pLe.ops[0].lineDash, [])
-    const pGt = drawSingle({ x0: 0, y0: 0, x1: 40, y1: 0, lenPt: 40, arc: [0, 1, 0, 0], rawPeriod: 0x211f, caps: CAP_DASH, dutyQ8: 0 })
+    const pGt = await drawSingle({ x0: 0, y0: 0, x1: 40, y1: 0, lenPt: 40, arc: [0, 1, 0, 0], rawPeriod: 0x211f, caps: CAP_DASH, dutyQ8: 0 })
     assert.equal(pGt.ops.length, 0)
     assert.equal(pGt.saves, 0)
 
     // lenPt === 0 (or non-finite) yields fract(0) = 0 <= duty, so dashed strokes render solid.
     for (const lenPt of [0, -0, NaN, Infinity, -Infinity]) {
       for (const dutyQ8 of [0, 128]) {
-        const r = drawSingle({ x0: 0, y0: 0, x1: 40, y1: 0, lenPt, arc: [0, 1, 0, 4], caps: CAP_ROUND | CAP_DASH, dutyQ8 })
+        const r = await drawSingle({ x0: 0, y0: 0, x1: 40, y1: 0, lenPt, arc: [0, 1, 0, 4], caps: CAP_ROUND | CAP_DASH, dutyQ8 })
         assert.equal(r.ops.length, 1, `expected solid for lenPt=${lenPt} dutyQ8=${dutyQ8}`)
         assert.equal(r.ops[0].op, 'stroke')
         assert.equal(r.ops[0].lineCap, 'round')
@@ -7443,27 +7472,27 @@ function makeMockWindow() {
     }
 
     // Negative lenPt runs fract(t * lenPt / period) backwards (shifts on-interval by period * duty).
-    const negZero = drawSingle({ x0: 0, y0: 0, x1: 40, y1: 0, lenPt: -40, arc: [0, 1, 0, 4], caps: CAP_DASH, dutyQ8: 0 })
+    const negZero = await drawSingle({ x0: 0, y0: 0, x1: 40, y1: 0, lenPt: -40, arc: [0, 1, 0, 4], caps: CAP_DASH, dutyQ8: 0 })
     assert.equal(negZero.ops.length, 0)
-    const negHalf = drawSingle({ x0: 0, y0: 0, x1: 30, y1: 0, lenPt: -30, arc: [0.25, 0.75, 0, 8], caps: CAP_DASH, dutyQ8: 128 })
+    const negHalf = await drawSingle({ x0: 0, y0: 0, x1: 30, y1: 0, lenPt: -30, arc: [0.25, 0.75, 0, 8], caps: CAP_DASH, dutyQ8: 128 })
     assert.equal(negHalf.ops.length, 1)
     approx(negHalf.ops[0].lineDashOffset, (7.5 + 8 * (128 / 255)) % 8, 1e-9)
 
     // Dash-offset wrap when lo * lenPt > period and when it is an exact multiple of period.
-    const wrap = drawSingle({ x0: 0, y0: 0, x1: 30, y1: 0, lenPt: 30, arc: [0.5, 1, 0, 8], caps: CAP_DASH, dutyQ8: 128 })
+    const wrap = await drawSingle({ x0: 0, y0: 0, x1: 30, y1: 0, lenPt: 30, arc: [0.5, 1, 0, 8], caps: CAP_DASH, dutyQ8: 128 })
     approx(wrap.ops[0].lineDashOffset, 7, 1e-9)
-    const exactMult = drawSingle({ x0: 0, y0: 0, x1: 64, y1: 0, lenPt: 64, arc: [0.25, 1, 0, 16], caps: CAP_DASH, dutyQ8: 128 })
+    const exactMult = await drawSingle({ x0: 0, y0: 0, x1: 64, y1: 0, lenPt: 64, arc: [0.25, 1, 0, 16], caps: CAP_DASH, dutyQ8: 128 })
     assert.equal(exactMult.ops[0].lineDashOffset, 0)
 
     // CAP_ROUND | CAP_DASH: butt-capped dashed body + endpoint-only outward semicircles gated by dash phase.
-    const zeroLead = drawSingle({
+    const zeroLead = await drawSingle({
       x0: 40, y0: 40, x1: 160, y1: 40, hw: 4, lenPt: 120,
       arc: [0, 1, 0, 64], ink: [1, 0, 0, 1], caps: CAP_ROUND | CAP_DASH, dutyQ8: 0,
     })
     assert.equal(zeroLead.ops.length, 1)
     assertSemiCap(zeroLead.ops[0], 40, 40, 4, -1, 0, 'rgba(255,0,0,1)')
 
-    const zeroBoth = drawSingle({
+    const zeroBoth = await drawSingle({
       x0: 40, y0: 40, x1: 168, y1: 40, hw: 4, lenPt: 128,
       arc: [0, 1, 0, 64], caps: CAP_ROUND | CAP_DASH, dutyQ8: 0,
     })
@@ -7471,7 +7500,7 @@ function makeMockWindow() {
     assertSemiCap(zeroBoth.ops[0], 40, 40, 4, -1, 0)
     assertSemiCap(zeroBoth.ops[1], 168, 40, 4, 1, 0)
 
-    const zeroTrimExact = drawSingle({
+    const zeroTrimExact = await drawSingle({
       x0: 0, y0: 0, x1: 64, y1: 0, hw: 3, lenPt: 64,
       arc: [0.25, 0.75, 0, 16], caps: CAP_ROUND | CAP_DASH, dutyQ8: 0,
     })
@@ -7479,14 +7508,14 @@ function makeMockWindow() {
     assertSemiCap(zeroTrimExact.ops[0], 16, 0, 3, -1, 0)
     assertSemiCap(zeroTrimExact.ops[1], 48, 0, 3, 1, 0)
 
-    const zeroSkip = drawSingle({
+    const zeroSkip = await drawSingle({
       x0: 0, y0: 0, x1: 100, y1: 0, hw: 3, lenPt: 100,
       arc: [0.25, 0.75, 0, 64], caps: CAP_ROUND | CAP_DASH, dutyQ8: 0,
     })
     assert.equal(zeroSkip.ops.length, 0)
     assert.equal(zeroSkip.saves, 0)
 
-    const leadOnly = drawSingle({
+    const leadOnly = await drawSingle({
       x0: 0, y0: 0, x1: 38, y1: 0, hw: 2, lenPt: 38,
       arc: [0, 1, 0, 10], caps: CAP_ROUND | CAP_DASH, dutyQ8: 128,
     })
@@ -7497,7 +7526,7 @@ function makeMockWindow() {
     assertSemiCap(leadOnly.ops[1], 0, 0, 2, -1, 0)
 
     // 0.1875 * 40 / 10 = 0.75 (> 128/255, skip start); 0.5625 * 40 / 10 = 2.25 (<= 128/255, keep end).
-    const trailOnly = drawSingle({
+    const trailOnly = await drawSingle({
       x0: 0, y0: 0, x1: 40, y1: 0, hw: 2, lenPt: 40,
       arc: [0.1875, 0.5625, 0, 10], caps: CAP_ROUND | CAP_DASH, dutyQ8: 128,
     })
@@ -7506,7 +7535,7 @@ function makeMockWindow() {
     assertSemiCap(trailOnly.ops[1], 22.5, 0, 2, 1, 0)
 
     // Bezier endpoint tangents (including ctrl === p0 and ctrl === p1 chord fallbacks).
-    const bezCaps = drawSingle({
+    const bezCaps = await drawSingle({
       x0: 0, y0: 0, cx: 0, cy: 50, x1: 50, y1: 50, hw: 3, lenPt: 80,
       arc: [0, 1, 0, 16], caps: CAP_ROUND | CAP_DASH, dutyQ8: 128, kind: STROKE_KIND.bezier,
     })
@@ -7516,7 +7545,7 @@ function makeMockWindow() {
     assertSemiCap(bezCaps.ops[2], 50, 50, 3, 1, 0)
 
     for (const [cx, cy] of [[0, 0], [100, 0]]) {
-      const fb = drawSingle({
+      const fb = await drawSingle({
         x0: 0, y0: 0, cx, cy, x1: 100, y1: 0, hw: 2, lenPt: 100,
         arc: [0, 1, 0, 20], caps: CAP_ROUND | CAP_DASH, dutyQ8: 0, kind: STROKE_KIND.bezier,
       })
@@ -7526,7 +7555,7 @@ function makeMockWindow() {
     }
 
     // Arc endpoint tangents follow signed sweep; full circles omit outward endpoint caps.
-    const arcPosCaps = drawSingle({
+    const arcPosCaps = await drawSingle({
       x0: 0, y0: 0, cx: 0, cy: Math.PI / 2, x1: 10, hw: 2, lenPt: 16,
       arc: [0, 1, 0, 8], caps: CAP_ROUND | CAP_DASH, dutyQ8: 128, kind: STROKE_KIND.arc,
     })
@@ -7535,7 +7564,7 @@ function makeMockWindow() {
     assertSemiCap(arcPosCaps.ops[1], 10, 0, 2, 0, -1)
     assertSemiCap(arcPosCaps.ops[2], 0, 10, 2, -1, 0)
 
-    const arcNegCaps = drawSingle({
+    const arcNegCaps = await drawSingle({
       x0: 0, y0: 0, cx: 0, cy: -Math.PI / 2, x1: 10, hw: 2, lenPt: 16,
       arc: [0, 1, 0, 8], caps: CAP_ROUND | CAP_DASH, dutyQ8: 128, kind: STROKE_KIND.arc,
     })
@@ -7544,7 +7573,7 @@ function makeMockWindow() {
     assertSemiCap(arcNegCaps.ops[1], 10, 0, 2, 0, 1)
     assertSemiCap(arcNegCaps.ops[2], 0, -10, 2, -1, 0)
 
-    const arcFullDash = drawSingle({
+    const arcFullDash = await drawSingle({
       x0: 0, y0: 0, cx: 0, cy: 2 * Math.PI, x1: 10, hw: 2, lenPt: 64,
       arc: [0, 1, 0, 16], caps: CAP_ROUND | CAP_DASH, dutyQ8: 128, kind: STROKE_KIND.arc,
     })
@@ -7552,7 +7581,7 @@ function makeMockWindow() {
     assert.equal(arcFullDash.ops[0].op, 'stroke')
     assert.equal(arcFullDash.ops[0].lineCap, 'butt')
 
-    const arcFullZero = drawSingle({
+    const arcFullZero = await drawSingle({
       x0: 0, y0: 0, cx: 0, cy: 2 * Math.PI, x1: 10, hw: 2, lenPt: 64,
       arc: [0, 1, 0, 16], caps: CAP_ROUND | CAP_DASH, dutyQ8: 0, kind: STROKE_KIND.arc,
     })
@@ -7560,7 +7589,7 @@ function makeMockWindow() {
     assert.equal(arcFullZero.saves, 0)
   }
 
-  // 37c. Clips, OOB indexed clips, invalid/degenerate strokes, layer and band filters.
+  // 37c. Clips, OOB indexed clips, invalid/degenerate strokes, layer split and band order.
   {
     const clipBuf = new ArrayBuffer(2 * STRIDE.clip)
     const cdv = new DataView(clipBuf)
@@ -7581,14 +7610,14 @@ function makeMockWindow() {
     writeStroke(buf, 2, { x0: 3, x1: 13, clipIx: 1 })
     writeStroke(buf, 3, { x0: 4, x1: 14, clipIx: NO_CLIP })
     const rec = makeStrokeCtx()
-    drawStrokes2d(rec.ctx, mkStrokeFrame(buf, clips, 2), 200, 200, 1)
+    await drawStrokes(rec.ctx, mkStrokeFrame(buf, clips, 2), 200, 200, 1)
     assert.deepEqual(strokeXs(rec), [1, 3, 4])
     assert.equal(rec.clips.length, 2)
     assert.deepEqual(rec.clips[0], { kind: 'rect', rect: [10, 20, 30, 40], radii: null })
     assert.deepEqual(rec.clips[1], { kind: 'roundRect', rect: [5, 6, 70, 80], radii: [4, 4, 4, 4] })
 
     const noClips = makeStrokeCtx()
-    drawStrokes2d(noClips.ctx, mkStrokeFrame(buf, null, 0), 200, 200, 1)
+    await drawStrokes(noClips.ctx, mkStrokeFrame(buf, null, 0), 200, 200, 1)
     assert.deepEqual(strokeXs(noClips), [4])
     assert.deepEqual(noClips.clips, [])
   }
@@ -7597,7 +7626,7 @@ function makeMockWindow() {
     writeStroke(buf, 0, { hw: 0 })
     writeStroke(buf, 1, { hw: -2 })
     writeStroke(buf, 2, { x0: NaN })
-    writeStroke(buf, 3, { x1: Infinity })
+    writeStroke(buf, 3, { x1: Infinity, cx: 0 })
     writeStroke(buf, 4, { arc: [0.5, 0.5, 0, 1] })
     writeStroke(buf, 5, { arc: [0.6, 0.4, 0, 1] })
     writeStroke(buf, 6, { kind: 3 })
@@ -7605,7 +7634,7 @@ function makeMockWindow() {
     writeStroke(buf, 8, { kind: STROKE_KIND.arc, cx: -1, cy: 1, x1: -5 })
     writeStroke(buf, 9, { arc: [NaN, 1, 0, 1] })
     const rec = makeStrokeCtx()
-    drawStrokes2d(rec.ctx, mkStrokeFrame(buf), 100, 100, 1)
+    await drawStrokes(rec.ctx, mkStrokeFrame(buf), 100, 100, 1)
     assert.equal(rec.ops.length, 0)
     assert.deepEqual(rec.clears, [[0, 0, 100, 100]])
   }
@@ -7618,39 +7647,21 @@ function makeMockWindow() {
     const frame = mkStrokeFrame(buf)
 
     const all = makeStrokeCtx()
-    drawStrokes2d(all.ctx, frame, 100, 100, 1, 'all')
+    await drawStrokes(all.ctx, frame, 100, 100, 1, 'all')
     assert.deepEqual(strokeXs(all), [10, 20, 30, 40])
     const base = makeStrokeCtx()
-    drawStrokes2d(base.ctx, frame, 100, 100, 1, 'base')
+    await drawStrokes(base.ctx, frame, 100, 100, 1, 'base')
     assert.deepEqual(strokeXs(base), [10, 20])
     const ov = makeStrokeCtx()
-    drawStrokes2d(ov.ctx, frame, 100, 100, 1, 'overlay')
+    await drawStrokes(ov.ctx, frame, 100, 100, 1, 'overlay')
     assert.deepEqual(strokeXs(ov), [30, 40])
-    const b0 = makeStrokeCtx()
-    drawStrokes2d(b0.ctx, frame, 100, 100, 1, 'all', true, 0)
-    assert.deepEqual(strokeXs(b0), [10, 30])
-    const b1 = makeStrokeCtx()
-    drawStrokes2d(b1.ctx, frame, 100, 100, 1, 'all', true, 1)
-    assert.deepEqual(strokeXs(b1), [20, 40])
-    const b1ov = makeStrokeCtx()
-    drawStrokes2d(b1ov.ctx, frame, 100, 100, 1, 'overlay', true, 1)
-    assert.deepEqual(strokeXs(b1ov), [40])
-    const negBand = makeStrokeCtx()
-    drawStrokes2d(negBand.ctx, frame, 100, 100, 1, 'all', true, -2)
-    assert.deepEqual(strokeXs(negBand), [10, 20, 30, 40])
-    for (const badBand of [256, 1.5, NaN, Infinity]) {
-      const bad = makeStrokeCtx()
-      drawStrokes2d(bad.ctx, frame, 100, 100, 1, 'all', true, badBand)
-      assert.equal(bad.ops.length, 0)
-      assert.deepEqual(bad.clears, [[0, 0, 100, 100]])
-    }
 
     // Empty requested layer skips drawing and save/restore even when the other layer is unsorted.
     const ovOnlyBuf = new ArrayBuffer(2 * STRIDE.stroke)
     writeStroke(ovOnlyBuf, 0, { x0: 20, x1: 30, caps: BAND(2, true) })
     writeStroke(ovOnlyBuf, 1, { x0: 10, x1: 20, caps: BAND(0, true) })
     const emptyBase = makeStrokeCtx()
-    drawStrokes2d(emptyBase.ctx, mkStrokeFrame(ovOnlyBuf), 100, 100, 1, 'base')
+    await drawStrokes(emptyBase.ctx, mkStrokeFrame(ovOnlyBuf), 100, 100, 1, 'base')
     assert.equal(emptyBase.ops.length, 0)
     assert.equal(emptyBase.saves, 0)
     assert.deepEqual(emptyBase.clears, [[0, 0, 100, 100]])
@@ -7665,7 +7676,7 @@ function makeMockWindow() {
     writeStroke(buf, 0, { x0: 1, x1: 11, clipIx: 0 })
     writeStroke(buf, 1, { x0: 2, x1: 12, clipIx: 1 })
     const rec = makeStrokeCtx()
-    drawStrokes2d(rec.ctx, mkStrokeFrame(buf, clips, 2), 100, 100, 1)
+    await drawStrokes(rec.ctx, mkStrokeFrame(buf, clips, 2), 100, 100, 1)
     assert.deepEqual(strokeXs(rec), [1, 2])
     assert.deepEqual(rec.clips, [{ kind: 'rect', rect: [-1, -1, 0, 0], radii: null }])
   }
@@ -7684,7 +7695,7 @@ function makeMockWindow() {
     writeStroke(rawStrokes, 1, { x0: 99, x1: 109, caps: BAND(1), clipIx: 1 }, sOff)
     writeStroke(rawStrokes, 2, { x0: 10, x1: 20, caps: BAND(0), clipIx: NO_CLIP }, sOff)
     const unaligned = makeStrokeCtx()
-    drawStrokes2d(unaligned.ctx, {
+    await drawStrokes(unaligned.ctx, {
       strokes: new Uint8Array(rawStrokes, sOff, 3 * STRIDE.stroke),
       strokeCount: 3, clips: clipView, clipCount: 1,
     }, 200, 100, 1)
@@ -7697,7 +7708,7 @@ function makeMockWindow() {
     writeStroke(rawAligned, 0, { x0: 5, x1: 15, caps: BAND(0), clipIx: 0 }, aOff)
     writeStroke(rawAligned, 1, { x0: 25, x1: 35, caps: BAND(0, true), clipIx: NO_CLIP }, aOff)
     const aligned = makeStrokeCtx()
-    drawStrokes2d(aligned.ctx, {
+    await drawStrokes(aligned.ctx, {
       strokes: new Uint32Array(rawAligned, aOff, (2 * STRIDE.stroke) / 4),
       strokeCount: 2, clips: clipView, clipCount: 1,
     }, 200, 100, 1)
@@ -7728,7 +7739,7 @@ function makeMockWindow() {
     writeStroke(buf, 0, { x0: 0, y0: 0, x1: 20, y1: 0, hw: 2, ink: [0, 1, 0, 1] })
     const solid = makeStrokeCtx()
     dirtyStrokeCtx(solid.ctx)
-    drawStrokes2d(solid.ctx, mkStrokeFrame(buf), 100, 100, 1)
+    await drawStrokes(solid.ctx, mkStrokeFrame(buf), 100, 100, 1)
     assert.equal(solid.ops.length, 1)
     assertResetPaint(solid.ops[0])
     assert.equal(solid.ops[0].lineDashOffset, 0)
@@ -7744,7 +7755,7 @@ function makeMockWindow() {
     })
     const capped = makeStrokeCtx()
     dirtyStrokeCtx(capped.ctx)
-    drawStrokes2d(capped.ctx, mkStrokeFrame(buf), 100, 100, 1)
+    await drawStrokes(capped.ctx, mkStrokeFrame(buf), 100, 100, 1)
     assert.equal(capped.ops.length, 2)
     assert.equal(capped.ops[0].globalAlpha, 1)
     assert.equal(capped.ops[0].globalCompositeOperation, 'source-over')
@@ -7762,7 +7773,7 @@ function makeMockWindow() {
     writeStroke(buf, 0, { x0: 10, y0: 10, x1: 10, y1: 10, hw: 3, ink: [1, 0, 0, 1] })
     const disc = makeStrokeCtx()
     dirtyStrokeCtx(disc.ctx)
-    drawStrokes2d(disc.ctx, mkStrokeFrame(buf), 100, 100, 1)
+    await drawStrokes(disc.ctx, mkStrokeFrame(buf), 100, 100, 1)
     assert.equal(disc.ops.length, 1)
     assertResetPaint(disc.ops[0])
     assert.equal(disc.ops[0].lineDashOffset, 0)
@@ -7776,11 +7787,6 @@ function makeMockWindow() {
     const origWarn = console.warn
     console.warn = () => {}
     Object.defineProperty(globalThis.navigator, 'gpu', { configurable: true, value: undefined })
-    const mk2dCanvas = ctx => ({
-      cloneNode() { return mk2dCanvas(ctx) },
-      replaceWith() {},
-      getContext() { return ctx },
-    })
     try {
       // Non-interleaved multi-band quad+stroke ordering: quad b0 -> stroke b0 -> quad b1 -> stroke b1.
       {
@@ -7952,6 +7958,40 @@ function makeMockWindow() {
         assert.deepEqual(dirRec.ops.map(o => o.op === 'fill' ? ['fill', o.x] : ['stroke', o.cmds[0][1]]), [
           ['fill', 1], ['stroke', 11], ['stroke', 21], ['fill', 2], ['stroke', 22],
         ])
+      }
+      // Single-canvas crossLayer (unmasked): only base text (band 0) and overlay stroke (band 0).
+      {
+        const sbuf = new ArrayBuffer(STRIDE.stroke)
+        writeStroke(sbuf, 0, { x0: 60, x1: 70, caps: BAND(0, true) })
+        const back = makeStrokeCtx()
+        const ink = makeStrokeCtx()
+        const [, draw] = await renderer(mk2dCanvas(back.ctx), () => {})
+        const baseFrame = {
+          quads: new Uint8Array(0), count: 0,
+          strokes: new Uint8Array(sbuf), strokeCount: 1,
+          clips: null, clipCount: 0,
+        }
+        const targets = { baseInk: ink.ctx, showShapes: true, showLabels: true }
+        // Prime baseDirty without base text so the cross-layer draw clears the backing canvas.
+        assert.equal(draw({ ...baseFrame, runs: [] }, 200, 100, 1, targets), false)
+        assert.deepEqual(strokeXs(back), [60])
+        assert.equal(ink.ops.length, 0)
+        back.ops.length = 0
+        back.clears.length = 0
+        ink.ops.length = 0
+        ink.clears.length = 0
+        const crossed = draw({
+          ...baseFrame,
+          runs: [mkRun('base0', 0, 0, 20, 12, 0, false)],
+        }, 200, 100, 1, targets)
+        assert.equal(crossed, true)
+        assert.deepEqual(back.clears, [[0, 0, 200, 100]])
+        assert.equal(back.ops.length, 0)
+        assert.deepEqual(ink.clears, [[0, 0, 200, 100]])
+        assert.deepEqual(
+          ink.ops.map(o => o.op === 'text' ? ['text', o.text] : o.op === 'stroke' ? ['stroke', o.cmds[0][1]] : [o.op, o.x]),
+          [['text', 'base0'], ['stroke', 60]],
+        )
       }
       // Single-canvas crossLayer: base stroke + base text under overlay quad/stroke/text across bands.
       {
