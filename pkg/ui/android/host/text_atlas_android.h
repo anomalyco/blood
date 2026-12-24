@@ -53,6 +53,7 @@ typedef struct BloodAndroidTextSource {
     bool (*font_metrics)(void *ctx, float size_pt, uint32_t face, float out[4]);
     // Release a bitmap returned by a successful `rasterize` call.
     void (*free_bitmap)(BloodAndroidTextBitmap *bmp);
+    bool encoded;
 } BloodAndroidTextSource;
 
 typedef struct BloodAndroidTextQuad {
@@ -85,6 +86,7 @@ BLOOD_ANDROID_EXPORT void blood_android_text_atlas_destroy(BloodAndroidTextAtlas
 // Zero the pixel buffer, reset shelf packing, evict all cached runs and font metrics,
 // mark `[0, dim)` dirty, and increment the atlas generation. Safe to call with `NULL`.
 BLOOD_ANDROID_EXPORT void blood_android_text_atlas_clear(BloodAndroidTextAtlas *a);
+void blood_android_text_atlas_set_encoded(BloodAndroidTextAtlas *a, bool encoded);
 
 // Update the display scale (px/dp). If `scale` differs from the current scale (and is
 // finite and `> 0`), calls `blood_android_text_atlas_clear` and returns `true`. Returns

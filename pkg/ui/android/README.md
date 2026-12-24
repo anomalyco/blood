@@ -59,6 +59,19 @@ The worker caches a snapshot on that request. During Activity save the View
 allows the worker up to 16 ms for a newer snapshot, then uses the last
 completed one. Close runs asynchronously on the worker after detach.
 
+### Blend like Android Views
+
+`new BloodView(context)` keeps linear-light blending. Choose
+`new BloodView(context, BloodView.Blending.SRGB)` at startup for encoded sRGB
+blending. Use the same colors and alpha as ordinary Android Views; remove any
+manual alpha compensation. Blood still accepts linear premultiplied scene colors
+and straight-alpha sRGB images.
+
+This mode uses a translucent media-overlay surface so a camera or video SurfaceView
+behind it can show through unpainted areas. A native blendable UNORM swapchain
+is required for encoded blending; otherwise the renderer uses its usual linear
+target. Rebuild the Java and native parts together.
+
 ### Callbacks from other threads
 
 Call `view.postEvent(code, data)` from any thread while the View is attached.

@@ -32,7 +32,7 @@ import java.util.concurrent.TimeUnit;
 
 /** Load the application's Blood library before constructing this view. */
 public final class BloodView extends FrameLayout implements SurfaceHolder.Callback {
-    private static native long open(Context context, byte[] state);
+    private static native long open(Context context, byte[] state, boolean encoded);
     private static native android.graphics.Typeface typeface(long token, int face);
     private static native void close(long token);
     private static native boolean window(long token, Surface surface, int w, int h, float scale);
@@ -70,11 +70,23 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private long token;
     private boolean configured, dragging;
 
+    public enum Blending { LINEAR, SRGB }
+    private final Blending blending;
+
     public BloodView(Context context) {
+        this(context, Blending.LINEAR);
+    }
+
+    public BloodView(Context context, Blending blending) {
         super(context);
+        this.blending = blending;
         config = ViewConfiguration.get(context);
         fling = new OverScroller(context);
         SurfaceView canvas = new SurfaceView(context);
+        if (blending == Blending.SRGB) {
+            canvas.setZOrderMediaOverlay(true);
+            canvas.getHolder().setFormat(android.graphics.PixelFormat.TRANSLUCENT);
+        }
         canvas.getHolder().addCallback(this);
         addView(canvas, LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT);
         reader = new BloodAccessibility(this);
@@ -136,7 +148,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             thread.start();
         }
         Handler owner = new Handler(thread.getLooper());
-        owner.post(() -> token = open(getContext(), restored));
+        owner.post(() -> token = open(getContext(), restored, blending == Blending.SRGB));
         worker = owner;
         reduced = !android.animation.ValueAnimator.areAnimatorsEnabled();
         lastFontScale = 0;
