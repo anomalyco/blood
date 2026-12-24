@@ -1,4 +1,5 @@
-// C23 shelf-packed RGBA8 text-run atlas, collision-free run cache, and `TextRun` quad emitter.
+// C23 shelf-packed text-run atlas (R8 mask and lazy RGBA8), collision-free run cache, and
+// `TextRun` quad emitter.
 #include "text_atlas_android.h"
 
 #include <math.h>

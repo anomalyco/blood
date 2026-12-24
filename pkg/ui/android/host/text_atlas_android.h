@@ -1,4 +1,5 @@
-// C23 shelf-packed R8 text-run atlas, collision-free run cache, and `TextRun` quad emitter.
+// C23 shelf-packed text-run atlas (R8 mask and lazy RGBA8), collision-free run cache, and
+// `TextRun` quad emitter.
 //
 // Shapes single-line `TextRun` entries into normalized textured quads backed by an R8 mask
 // and a lazy RGBA8 atlas (1 px outer zero-alpha border and 1 px gutter between packed
@@ -36,8 +37,8 @@ typedef struct BloodAndroidTextAtlas BloodAndroidTextAtlas;
 typedef struct BloodAndroidTextSource {
     void *ctx;
     // Rasterize `text[0..text_len)` at `size_pt` (logical dp) and `scale` (px/dp) into
-    // `*out` (zeroed on entry). Returning `true` transfers `out->argb` ownership until
-    // `free_bitmap(out)` is called.
+    // `*out` (zeroed on entry). Returning `true` transfers ownership of whichever pixel
+    // buffer is set (`out->alpha` or `out->argb`) until `free_bitmap(out)` is called.
     bool (*rasterize)(
         void *ctx,
         const uint8_t *text,
