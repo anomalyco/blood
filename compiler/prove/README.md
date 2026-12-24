@@ -26,9 +26,8 @@ via `VerifiedModule.new` (immutably borrowing `BirModule` beside its private `Ow
 - **Zero-search witness replay.** The trusted core in `compiler/prove/witness.blood`
   (`replay_diff_witness_scoped`, `replay_neg_cycle_i64`) performs no search,
   recursion, allocation, or calls into `compiler/prove/kernel.blood` or
-  `compiler/prove/kernel/sssp.blood`. Under `DiffScratch.shadow_verify` (off by default), every newly
-  reconstructed path or cycle passes that core, while cached certificates skip replay; fallback
-  searches clamp to `min(check_n, solve_n)` (same vertex domain). Empty path witnesses pass iff
+  `compiler/prove/kernel/sssp.blood`. It serves as a standalone test and property oracle and is
+  not called on the production solver path. Empty path witnesses pass iff
   `active_len <= edges.len() && src == dst && 0 <= bound` (bypassing `node_limit`, as `v - v = 0`),
   and empty negative-cycle witnesses always fail.
 - **`CAP_LIMIT` ceiling (`< 2^48`).** `CAP_LIMIT` (`compiler/codegen/layout.blood`, matching
