@@ -311,7 +311,7 @@ test "BoundServer rejects foreign SseHub, serves TCP deterministically, and reje
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, SseHub.Memory(SseHubConfig { max_pending_per_conn: 8u64 }), WorkerLane.None, PipeLane.None } {
         provide { MinimalServerEx, Ticker.None } {
             // 1. Foreign-owned SseHub fails closed; handle still flips done.
-            assert SseHub.claim_reactor(777u64)
+            assert SseHub.claim_reactor(777, OffloadWake.none())
             let (s_bad, h_bad): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig {})?
             defer h_bad.release()
             let rejected: bool = try {
@@ -363,7 +363,7 @@ test "BoundServer rejects foreign SseHub, serves TCP deterministically, and reje
         assert h_ok.is_done()
 
         // 4. SseHub claim is released on exit.
-        assert SseHub.claim_reactor(888u64)
+        assert SseHub.claim_reactor(888, OffloadWake.none())
         SseHub.release_reactor(888u64)
 
         // 5. Unix-domain bind_unix rejects run() and serves GET /ok via run_unix() (skipped on ENOSYS).
@@ -907,5 +907,169 @@ test "BoundServer rejects foreign WorkerLane without releasing it and rolls back
             defer { if reclaimed { WorkerLane.release_reactor(reclaim_worker) } }
             assert reclaimed
         }
+    }
+}
+
+priv shareable service SseWakeSlot {
+    fn record(id: ConnId)
+    fn get() -> Option<ConnId>
+    fn clear()
+}
+
+priv layer SseWakeSlot.Memory: SseWakeSlot {
+    let st: std.sync.Mutex<Option<ConnId>> = std.sync.Mutex.new<Option<ConnId>>(.None)
+    fn record(id: ConnId) {
+        std.sync.Mutex.with<Option<ConnId>, ()>(st, { mut slot: Option<ConnId> => slot = .Some(id) })
+    }
+    fn get() -> Option<ConnId> {
+        std.sync.Mutex.with<Option<ConnId>, Option<ConnId>>(st, { mut slot: Option<ConnId> => slot })
+    }
+    fn clear() {
+        std.sync.Mutex.with<Option<ConnId>, ()>(st, { mut slot: Option<ConnId> => slot = .None })
+    }
+}
+
+priv layer Exchange.SseWake: Exchange needs { SseHub, SseWakeSlot } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add_stream(.Get, "/events", 1)?
+    }
+    fn handle(meta: RequestMeta, mut _req: Request, _body: CompletedBody) -> Outcome {
+        let _ = SseHub.subscribe(meta.conn_id, "events")
+        SseWakeSlot.record(meta.conn_id)
+        .Sse {
+            head: ResponseHead.sse(),
+            config: SseConfig { heartbeat_ms: 60_000 },
+            flight: FlightId.new(1),
+        }
+    }
+}
+
+priv fn read_until_contains(fd: std.os.Fd, mut buf: std.bytes.Bytes, needle: str, timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let deadline = read_deadline(std.sys.Clock.now(), timeout_ms)
+    loop {
+        if std.text.contains(std.bytes.to_str(buf.view_of())?, needle) {
+            return true
+        }
+        if std.sys.Clock.now() >= deadline {
+            return false
+        }
+        let got: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut buf, 1024)?)
+        } catch {
+            io => if io.kind is .WouldBlock || fetch_is_errno(io, std.os.EINTR) {
+                .None
+            } else {
+                fail io
+            },
+        }
+        match got {
+            .Some(0) => return false,
+            .Some => (),
+            .None => er_sleep_ms(1),
+        }
+    }
+}
+
+priv fn drive_sse_wake_client(port: u16) -> str needs { std.sys.Net, std.sys.Clock, SseHub, SseWakeSlot } {
+    try {
+        let c = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), .None)?
+        defer std.sys.Net.close_quiet(move c)
+        std.sys.Net.send(c, "GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+        std.sys.Net.set_nonblocking(c, true)?
+        let buf = std.bytes.Bytes.new()
+        if !read_until_contains(c, mut buf, "\r\n\r\n", 5_000)? {
+            return "no-head"
+        }
+        if !std.text.contains(std.bytes.to_str(buf.view_of())?, "HTTP/1.1 200 OK") {
+            return "bad-status"
+        }
+        let cid = match SseWakeSlot.get() {
+            .None => return "no-conn",
+            .Some(cid) => cid,
+        }
+        er_sleep_ms(50)
+        if SseHub.publish("events", SseFrame.data("via-publish")) != 1 {
+            return "publish-count"
+        }
+        if !read_until_contains(c, mut buf, "data: via-publish\n\n", 5_000)? {
+            return "no-publish"
+        }
+        er_sleep_ms(50)
+        if !SseHub.push_to(cid, SseFrame.data("via-push")) {
+            return "push-rejected"
+        }
+        if !read_until_contains(c, mut buf, "data: via-push\n\n", 5_000)? {
+            return "no-push"
+        }
+        "ok"
+    } catch {
+        std.sys.IoError => "io-err",
+        std.Malformed => "utf8-err",
+    }
+}
+
+test "SseHub.publish and push_to from a forked task wake idle BoundServer and serve_exchange_on" {
+    let key = std.crypto.SipKey.from_bytes([11; 16])
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        SseWakeSlot.Memory,
+        SseHub.MemoryWithKey(key, SseHubConfig { max_pending_per_conn: 8 }),
+        WorkerLane.None,
+        PipeLane.None,
+    } {
+        let (srv, handle) = BoundServer.bind(ServerConfig { drain_ms: 200 })?
+        defer handle.release()
+        let port = srv.port()
+        let h_cli = handle.share()
+        defer h_cli.release()
+        let (srv_ok, c_res): (bool, str) = scope {
+            let t_cli = fork {
+                let res = drive_sse_wake_client(port)
+                h_cli.shutdown()
+                res
+            }
+            let s_ok: bool = provide { Exchange.SseWake, Ticker.None } {
+                let r: Option<()> = try srv.run()
+                r is .Some
+            }
+            let c_res: str = match std.tasks.Task.join<str, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v,
+                .Err => "task-err",
+            }
+            (s_ok, c_res)
+        }
+        assert srv_ok
+        assert c_res == "ok"
+        assert SseHub.claim_reactor(999, OffloadWake.none())
+        SseHub.release_reactor(999)
+
+        SseWakeSlot.clear()
+        let listener = listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port2 = std.sys.Net.local_port(listener)?
+        let (srv_ok2, c_res2): (bool, str) = scope {
+            let tok = std.tasks.scope_token()
+            let t_cli = fork {
+                let res = drive_sse_wake_client(port2)
+                std.tasks.CancelToken.cancel(tok)
+                res
+            }
+            let s_ok: bool = provide { Exchange.SseWake, Ticker.None } {
+                let r: Option<()> = try serve_exchange_on(listener, ServeOptions { drain_ms: 200 })
+                r is .Some
+            }
+            let c_res: str = match std.tasks.Task.join<str, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v,
+                .Err => "task-err",
+            }
+            (s_ok, c_res)
+        }
+        assert srv_ok2
+        assert c_res2 == "ok"
+        assert SseHub.claim_reactor(1000, OffloadWake.none())
+        SseHub.release_reactor(1000)
     }
 }

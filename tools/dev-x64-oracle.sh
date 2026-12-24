@@ -6,12 +6,13 @@
 # BLOOD_ORACLE_PROFILE=1 adds `--self-profile-json` and echoes each leg's on-mode profile line, so
 # `tools/ci-receipt run` keeps one step-perf row per leg; unset, every command is unchanged.
 set -eu -o pipefail
-: "${BLOOD_COMPILER:?stage-1 compiler}" "${BLOOD_DB:?private store}" "${BLOOD_ORACLE_DIR:?new output directory}"
+: "${BLOOD_COMPILER:?stage-1 compiler}" "${BLOOD_CACHE_DIR:?private cache directory}" "${BLOOD_ORACLE_DIR:?new output directory}"
+unset BLOOD_DB
 test "$#" -gt 0 || { echo "usage: $0 TEST_PATH..." >&2; exit 2; }
 export LC_ALL=C.UTF-8 BLOOD_TEST_VM=0 BLOOD_NO_VERDICT_CACHE=1 BLOOD_BACKTRACE=${BLOOD_BACKTRACE:-0}
 umask 077
 mkdir "$BLOOD_ORACLE_DIR"
-out=$(cd "$BLOOD_ORACLE_DIR" && pwd)
+out=$(cd "$BLOOD_ORACLE_DIR" && pwd -P)
 printf '%s\n' "$@" >"$out/selection"
 # Milliseconds since the epoch: GNU date has %N; BSD date prints it literally, so fall back to
 # whole seconds there.
@@ -26,7 +27,7 @@ now_ms() {
 prof=
 if test "${BLOOD_ORACLE_PROFILE:-0}" = 1; then prof=--self-profile-json; fi
 run_leg() {
-    local tag=$1 lane=$2 fresh=$3 db=$4 rc=0
+    local tag=$1 lane=$2 fresh=$3 cache_dir=$4 rc=0
     shift 4
     local file=$out/$tag
     # Strict requests a direct backend. The LLVM reference must run as a child;
@@ -48,8 +49,8 @@ run_leg() {
     }
     trap 'child_sig=TERM' TERM
     trap 'child_sig=INT' INT
-    BLOOD_DEV_STRICT=$strict BLOOD_DEV_BACKEND=$lane BLOOD_DEV_FRESH=$fresh BLOOD_DEV_CAPTURE="$file.raw" BLOOD_DEV_STATS="$file.stats" \
-        bash -c 'export BLOOD_DEV_CAPTURE_PID=$$; exec "$@"' _ "$BLOOD_COMPILER" --db "$db" ${prof:+"$prof"} test --show-output "$@" >"$file.log" 2>&1 &
+    BLOOD_CACHE_DIR="$cache_dir" BLOOD_DEV_STRICT=$strict BLOOD_DEV_BACKEND=$lane BLOOD_DEV_FRESH=$fresh BLOOD_DEV_CAPTURE="$file.raw" BLOOD_DEV_STATS="$file.stats" \
+        bash -c 'export BLOOD_DEV_CAPTURE_PID=$$; exec "$@"' _ "$BLOOD_COMPILER" ${prof:+"$prof"} test --show-output "$@" >"$file.log" 2>&1 &
     child_pid=$!
     trap 'reap_child TERM' TERM
     trap 'reap_child INT' INT
@@ -94,10 +95,10 @@ run_leg() {
 # Run the independent LLVM reference leg concurrently with the sequential x64 cold -> warm
 # pair in two separate unguarded subshells (so `set -e` stays active inside every command of
 # `run_leg`, unlike `run_leg ... || rc=$?`). LLVM uses an isolated clone of the resolved
-# `BLOOD_DB` directory so cold -> warm share `BLOOD_DB` without concurrent writes. Outputs
-# print in strict llvm, cold, warm order and comparisons run after both sides join.
-llvm_stage=$(mktemp -d "$out/.db-llvm.XXXXXX")
-llvm_db=$llvm_stage/db
+# `BLOOD_CACHE_DIR` directory so cold -> warm share `BLOOD_CACHE_DIR` without concurrent writes.
+# Outputs print in strict llvm, cold, warm order and comparisons run after both sides join.
+llvm_stage=$(mktemp -d "$out/.cache-llvm.XXXXXX")
+llvm_cache=$llvm_stage/cache
 llvm_pid=''
 x64_pid=''
 cleanup_oracle() {
@@ -118,15 +119,18 @@ cleanup_oracle() {
 trap cleanup_oracle EXIT
 trap 'cleanup_oracle; trap - TERM EXIT; kill -TERM $$' TERM
 trap 'cleanup_oracle; trap - INT EXIT; kill -INT $$' INT
-if test -e "$BLOOD_DB" || test -L "$BLOOD_DB"; then
-    test -d "$BLOOD_DB" || { echo "BLOOD_DB is not a directory: $BLOOD_DB" >&2; exit 2; }
-    db_src=$(cd -- "$BLOOD_DB" && pwd -P)
-    if cp --version 2>/dev/null | grep -q 'GNU'; then
-        cp -a --reflink=auto -- "$db_src" "$llvm_db"
-    else
-        cp -a -- "$db_src" "$llvm_db"
+if test -e "$BLOOD_CACHE_DIR" || test -L "$BLOOD_CACHE_DIR"; then
+    if test ! -d "$BLOOD_CACHE_DIR" || test -L "$BLOOD_CACHE_DIR"; then
+        echo "BLOOD_CACHE_DIR is not a real directory: $BLOOD_CACHE_DIR" >&2
+        exit 2
     fi
-    test -d "$llvm_db" && test ! -L "$llvm_db"
+    cache_src=$(cd -- "$BLOOD_CACHE_DIR" && pwd -P)
+    if cp --version 2>/dev/null | grep -q 'GNU'; then
+        cp -a --reflink=auto -- "$cache_src" "$llvm_cache"
+    else
+        cp -a -- "$cache_src" "$llvm_cache"
+    fi
+    test -d "$llvm_cache" && test ! -L "$llvm_cache"
 fi
 # Defer TERM/INT while recording each background PID so neither child can escape cleanup.
 pending_sig=''
@@ -138,7 +142,7 @@ trap 'pending_sig=TERM' TERM
 trap 'pending_sig=INT' INT
 (
     set -eu -o pipefail
-    run_leg llvm llvm 0 "$llvm_db" "$@" >"$out/llvm.out" 2>"$out/llvm.err"
+    run_leg llvm llvm 0 "$llvm_cache" "$@" >"$out/llvm.out" 2>"$out/llvm.err"
 ) &
 llvm_pid=$!
 arm_parent_traps
@@ -147,8 +151,8 @@ trap 'pending_sig=TERM' TERM
 trap 'pending_sig=INT' INT
 (
     set -eu -o pipefail
-    run_leg cold x64 1 "$BLOOD_DB" "$@" >"$out/cold.out" 2>"$out/cold.err"
-    run_leg warm x64 0 "$BLOOD_DB" "$@" >"$out/warm.out" 2>"$out/warm.err"
+    run_leg cold x64 1 "$BLOOD_CACHE_DIR" "$@" >"$out/cold.out" 2>"$out/cold.err"
+    run_leg warm x64 0 "$BLOOD_CACHE_DIR" "$@" >"$out/warm.out" 2>"$out/warm.err"
 ) &
 x64_pid=$!
 arm_parent_traps

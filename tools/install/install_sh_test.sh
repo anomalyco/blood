@@ -1199,4 +1199,312 @@ chmod +x "$tmp/bin40/tar"
 [ -f "$tmp/r40/toolchains/v0.0.90/.smoke-ran" ] || { echo "FAIL: did not smoke-run the staged executable" >&2; exit 1; }
 [ -z "$(find -P "$tmp/r40/toolchains" -name '.stage-*')" ] || { echo "FAIL: left private staging directory" >&2; exit 1; }
 
-echo "ok: install_sh_test (40/40)"
+# 41. Smoke check and system commands execute absolute binaries, bypassing builtins and caller PATH
+mkdir -p "$tmp/bin41" "$tmp/tmp41" "$tmp/empty41" "$tmp/sys41" "$tmp/cwd41/rel41"
+printf '#!/bin/sh\necho HIJACKED_ENV >&2\nexit 99\n' > "$tmp/bin41/env"
+chmod +x "$tmp/bin41/env"
+cp "$tmp/bin41/env" "$tmp/cwd41/env"
+cp "$tmp/bin41/env" "$tmp/cwd41/rel41/env"
+if [ "$host" = macos-arm64 ]; then
+  cat > "$tmp/bin41/chmod" <<'CHMOD41'
+#!/bin/sh
+case "${1:-}" in
+  -N|0700) echo HIJACKED_CHMOD >&2; exit 98 ;;
+esac
+exec /bin/chmod "$@"
+CHMOD41
+  cat > "$tmp/bin41/stat" <<'STAT41'
+#!/bin/sh
+if [ "${1:-}" = "-f" ]; then echo HIJACKED_STAT >&2; exit 97; fi
+exec /usr/bin/stat "$@"
+STAT41
+  chmod +x "$tmp/bin41/chmod" "$tmp/bin41/stat"
+fi
+PATH="$tmp/bin41:$PATH" TMPDIR="$tmp/tmp41" HOME="$fake_home" \
+  sh "$INSTALLER" --version 0.0.99 --no-default --root "$tmp/r41-path" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" >/dev/null
+[ -x "$tmp/r41-path/toolchains/v0.0.99/blood" ] || { echo "FAIL: hijacked PATH env broke install" >&2; exit 1; }
+for artifact41 in .smoke.err .smoke.mark; do
+  [ ! -e "$tmp/r41-path/toolchains/v0.0.99/$artifact41" ] && [ ! -L "$tmp/r41-path/toolchains/v0.0.99/$artifact41" ] || {
+    echo "FAIL: left $artifact41 in published toolchain" >&2; exit 1
+  }
+done
+
+block41=":"
+for tool41 in env uname chmod stat; do
+  if [ -f "/usr/bin/$tool41" ] && [ -x "/usr/bin/$tool41" ]; then
+    ln -s "/usr/bin/$tool41" "$tmp/sys41/$tool41"
+    block41="$block41$tool41:"
+  elif [ -f "/bin/$tool41" ] && [ -x "/bin/$tool41" ]; then
+    ln -s "/bin/$tool41" "$tmp/sys41/$tool41"
+    block41="$block41$tool41:"
+  fi
+done
+
+# Simulate a failing shell builtin on `command -p` for every tool present in /usr/bin or /bin.
+if command -v bash >/dev/null 2>&1; then
+  for bash_mode41 in default posix; do
+    if [ "$bash_mode41" = posix ]; then
+      set -- --posix -c
+    else
+      set -- -c
+    fi
+    BASH_ENV= PATH="$tmp/bin41:$PATH" TMPDIR="$tmp/tmp41" HOME="$fake_home" TEST_BLOCK41="$block41" \
+      bash "$@" '
+        env() { return 1; }
+        command() {
+          if [ "${1:-}" = "-p" ]; then
+            case "$TEST_BLOCK41" in
+              *":${2:-}:"*) return 1 ;;
+            esac
+          fi
+          builtin command "$@"
+        }
+        inst=$1; shift
+        . "$inst"
+      ' bash "$INSTALLER" --version 0.0.99 --no-default --root "$tmp/r41-builtin-$bash_mode41" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" >/dev/null
+    [ -x "$tmp/r41-builtin-$bash_mode41/toolchains/v0.0.99/blood" ] || {
+      echo "FAIL: simulated command -p builtin ($bash_mode41) broke install" >&2; exit 1
+    }
+  done
+else
+  echo "note: skipping bash command -p builtin simulation in test 41 (bash not found)" >&2
+fi
+
+# Exercise `getconf PATH` resolution in pure POSIX sh: skip relative, empty (`::`), and `//` entries.
+sed \
+  -e 's|for _sys_dir in /usr/bin /bin;|for _sys_dir in "$TEST_EMPTY_SYS";|' \
+  -e 's|/usr/bin/getconf|"$TEST_GETCONF"|g' \
+  -e 's|/bin/getconf|"$TEST_GETCONF"|g' \
+  "$INSTALLER" > "$tmp/install-41.sh"
+[ "$(grep -c -e 'TEST_EMPTY_SYS' "$tmp/install-41.sh")" -eq 1 ] || { echo "FAIL: install-41.sh TEST_EMPTY_SYS drift" >&2; exit 1; }
+[ "$(grep -c -e 'TEST_GETCONF' "$tmp/install-41.sh")" -eq 4 ] || { echo "FAIL: install-41.sh TEST_GETCONF drift" >&2; exit 1; }
+cat > "$tmp/getconf41" <<'GC41'
+#!/bin/sh
+[ "${1:-}" = "PATH" ] || exit 1
+: > "$TEST_GC_MARK"
+printf '%s\n' "$TEST_SYS_PATH"
+GC41
+cat > "$tmp/getconf41-fail" <<'GCF41'
+#!/bin/sh
+: > "$TEST_GC_MARK"
+printf '%s\n' "$TEST_BAD_PATH"
+exit 1
+GCF41
+chmod +x "$tmp/getconf41" "$tmp/getconf41-fail"
+
+case "$tmp" in
+  *:*) echo "note: skipping getconf PATH test (tmp path contains ':')" >&2 ;;
+  *)
+    if [ -x "$tmp/sys41/env" ] && [ -x "$tmp/sys41/uname" ]; then
+      (cd "$tmp/cwd41" && PATH="$tmp/bin41:$PATH" TMPDIR="$tmp/tmp41" HOME="$fake_home" \
+        TEST_EMPTY_SYS="$tmp/empty41" TEST_GETCONF="$tmp/getconf41" TEST_GC_MARK="$tmp/gc41.called" \
+        TEST_SYS_PATH="rel41::/$tmp/bin41:$tmp/sys41//:" \
+        sh "$tmp/install-41.sh" --version 0.0.99 --no-default --root "$tmp/r41-getconf" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" >/dev/null)
+      [ -f "$tmp/gc41.called" ] || { echo "FAIL: getconf41 was not invoked" >&2; exit 1; }
+      [ -x "$tmp/r41-getconf/toolchains/v0.0.99/blood" ] || { echo "FAIL: getconf PATH lookup did not find system tools" >&2; exit 1; }
+
+      # A failing getconf that prints a path to stdout must have its output discarded.
+      PATH="$tmp/bin41:$PATH" TMPDIR="$tmp/tmp41" HOME="$fake_home" \
+        TEST_EMPTY_SYS="$tmp/empty41" TEST_GETCONF="$tmp/getconf41-fail" TEST_GC_MARK="$tmp/gc41-fail.called" \
+        TEST_BAD_PATH="$tmp/bin41" \
+        sh "$tmp/install-41.sh" --version 0.0.99 --no-default --root "$tmp/r41-gcfail" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" >/dev/null
+      [ -f "$tmp/gc41-fail.called" ] || { echo "FAIL: getconf41-fail was not invoked" >&2; exit 1; }
+      [ -x "$tmp/r41-gcfail/toolchains/v0.0.99/blood" ] || { echo "FAIL: failing getconf stdout was not discarded" >&2; exit 1; }
+    else
+      echo "note: skipping getconf PATH test (env or uname absent from /usr/bin and /bin)" >&2
+    fi
+    ;;
+esac
+
+if [ "$host" = macos-arm64 ] && [ -x /bin/ksh ]; then
+  mkdir -p "$tmp/bin41-ksh"
+  cat > "$tmp/bin41-ksh/curl" <<'CURL41'
+#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+case "$out" in
+  */SHA256SUMS.txt) cp "$TEST_KSH_SUMS" "$out" ;;
+  *) cp "$TEST_KSH_ARCH" "$out" ;;
+esac
+CURL41
+  chmod +x "$tmp/bin41-ksh/curl"
+  PATH="$tmp/bin41-ksh:$tmp/bin41:$PATH" TMPDIR="$tmp/tmp41" HOME="$fake_home" \
+    TEST_KSH_SUMS="$tmp/SHA256SUMS.txt" TEST_KSH_ARCH="$arch99" \
+    /bin/ksh -c '
+      set -eu
+      builtin getconf chmod uname
+      case "$(whence -v chmod)" in
+        *builtin*) ;;
+        *) echo "FAIL: ksh chmod is not a builtin" >&2; exit 1 ;;
+      esac
+      inst=$1; shift
+      . "$inst"
+    ' ksh "$INSTALLER" --version 0.0.99 --no-default --root "$tmp/r41-ksh" >/dev/null
+  [ -x "$tmp/r41-ksh/toolchains/v0.0.99/blood" ] || { echo "FAIL: ksh builtin chmod/uname broke install" >&2; exit 1; }
+fi
+left41=$(ls -A "$tmp/tmp41") || { echo "FAIL: could not list tmp41" >&2; exit 1; }
+[ -z "$left41" ] || { echo "FAIL: test 41 left temp files: $left41" >&2; exit 1; }
+
+# 42. Smoke check distinguishes pre-exec launch failures and preserves stdout and stderr
+mkdir -p "$tmp/tmp42" "$tmp/empty42" "$tmp/env42"
+HOME="$fake_home" TMPDIR="$tmp/tmp42" sh "$INSTALLER" --version 0.0.99 --root "$tmp/r42" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" >/dev/null
+
+# Pre-exec launch failures in pure POSIX sh via instrumented resolver pointing env at a stub.
+cat > "$tmp/env42/env" <<'ENV42'
+#!/bin/sh
+: > "$TEST_ENV_MARK"
+[ -z "${TEST_ENV_ERR:-}" ] || printf '%s\n' "$TEST_ENV_ERR" >&2
+[ -z "${TEST_ENV_OUT:-}" ] || printf '%s\n' "$TEST_ENV_OUT"
+exit "$TEST_ENV_RC"
+ENV42
+cat > "$tmp/getconf42" <<'GC42'
+#!/bin/sh
+[ "${1:-}" = "PATH" ] || exit 1
+printf '%s\n' "$TEST_SYS42"
+GC42
+chmod +x "$tmp/env42/env" "$tmp/getconf42"
+sed \
+  -e 's|for _sys_dir in /usr/bin /bin;|for _sys_dir in "$TEST_EMPTY_SYS";|' \
+  -e 's|/usr/bin/getconf|"$TEST_GETCONF"|g' \
+  -e 's|/bin/getconf|"$TEST_GETCONF"|g' \
+  "$INSTALLER" > "$tmp/install-42.sh"
+[ "$(grep -c -e 'TEST_EMPTY_SYS' "$tmp/install-42.sh")" -eq 1 ] || { echo "FAIL: install-42.sh drift" >&2; exit 1; }
+
+case "$tmp" in
+  *:*) echo "note: skipping pre-exec test 42 (tmp path contains ':')" >&2 ;;
+  *)
+    for case42 in silent-exit1:1:: both-exit73:73:ENV_ERR:ENV_OUT noop-exit0:0::ENV_NOOP; do
+      IFS=: read -r name42 code42 serr42 sout42 <<CASE42
+$case42
+CASE42
+      rm -f "$tmp/env42.called"
+      rc42=0
+      err42=$(TMPDIR="$tmp/tmp42" HOME="$fake_home" TEST_EMPTY_SYS="$tmp/empty42" \
+        TEST_GETCONF="$tmp/getconf42" TEST_SYS42="$tmp/env42:$tmp/sys41" \
+        TEST_ENV_MARK="$tmp/env42.called" TEST_ENV_RC="$code42" TEST_ENV_ERR="$serr42" TEST_ENV_OUT="$sout42" \
+        sh "$tmp/install-42.sh" --version 0.0.100 --root "$tmp/r42" --archive "$arch100" --checksums "$tmp/SHA256SUMS.txt" 2>&1 >/dev/null) || rc42=$?
+      [ -f "$tmp/env42.called" ] || { echo "FAIL: pre-exec $name42 did not invoke env stub" >&2; exit 1; }
+      [ "$rc42" -ne 0 ] || { echo "FAIL: pre-exec $name42 succeeded" >&2; exit 1; }
+      printf '%s\n' "$err42" | grep -qF -e "failed to launch smoke check for staged blood binary (exit $code42;" || { echo "FAIL: pre-exec $name42 wrong message: $err42" >&2; exit 1; }
+      if printf '%s\n' "$err42" | grep -qF -e "incompatible CPU/libc"; then
+        echo "FAIL: pre-exec $name42 blamed CPU/libc: $err42" >&2; exit 1
+      fi
+      if [ -n "$serr42" ] && [ -n "$sout42" ]; then
+        printf '%s\n' "$err42" | grep -qF -e "stderr: $serr42" || { echo "FAIL: pre-exec $name42 dropped stderr label: $err42" >&2; exit 1; }
+        printf '%s\n' "$err42" | grep -qF -e "stdout: $sout42" || { echo "FAIL: pre-exec $name42 dropped stdout label: $err42" >&2; exit 1; }
+      elif [ -n "$sout42" ]; then
+        printf '%s\n' "$err42" | grep -qF -e "$sout42" || { echo "FAIL: pre-exec $name42 dropped stdout: $err42" >&2; exit 1; }
+        if printf '%s\n' "$err42" | grep -qF -e "stderr:"; then
+          echo "FAIL: pre-exec $name42 added empty stderr label: $err42" >&2; exit 1
+        fi
+      else
+        printf '%s\n' "$err42" | grep -qF -e "<empty>" || { echo "FAIL: pre-exec $name42 missing <empty>: $err42" >&2; exit 1; }
+      fi
+    done
+    [ ! -e "$tmp/r42/toolchains/v0.0.100" ] && [ ! -L "$tmp/r42/toolchains/v0.0.100" ] || { echo "FAIL: pre-exec failure published toolchain" >&2; exit 1; }
+    [ "$(readlink "$tmp/r42/default")" = "toolchains/v0.0.99" ] || { echo "FAIL: pre-exec failure moved default symlink" >&2; exit 1; }
+    stage42=$(find -P "$tmp/r42/toolchains" -name '.stage-*') || { echo "FAIL: could not scan staging dirs" >&2; exit 1; }
+    [ -z "$stage42" ] || { echo "FAIL: pre-exec failure left staging dir: $stage42" >&2; exit 1; }
+    ;;
+esac
+
+# Post-checkpoint failures (capture stderr only to prove stdout is routed through die).
+make_smoke_case42() {
+  _mc_name=$1 _mc_ver=$2
+  mkdir -p "$tmp/p42-$_mc_name/std-store"
+  printf 'k2\n' > "$tmp/p42-$_mc_name/std-store/sysroot.k2"
+  chmod +x "$tmp/p42-$_mc_name/blood"
+  _mc_arch="$tmp/blood-$_mc_ver-$host.tar.gz"
+  tar -czf "$_mc_arch" -C "$tmp/p42-$_mc_name" blood std-store
+  printf '%s  blood-%s-%s.tar.gz\n' "$(sha_of "$_mc_arch")" "$_mc_ver" "$host" > "$tmp/SUMS42-$_mc_name.txt"
+}
+
+mkdir -p "$tmp/p42-both" "$tmp/p42-stdout" "$tmp/p42-empty" "$tmp/p42-ws" "$tmp/p42-special" "$tmp/p42-badinterp" "$tmp/p42-okerr"
+cat > "$tmp/p42-both/blood" <<'B42'
+#!/bin/sh
+printf '%s\n' 'LOADER_WARN' >&2
+printf '%s\n' 'STDOUT_DETAIL'
+exit 42
+B42
+cat > "$tmp/p42-stdout/blood" <<'B42'
+#!/bin/sh
+printf '%s\n' 'ONLY_STDOUT'
+exit 1
+B42
+cat > "$tmp/p42-empty/blood" <<'B42'
+#!/bin/sh
+exit 1
+B42
+cat > "$tmp/p42-ws/blood" <<'B42'
+#!/bin/sh
+printf '   \t  \n' >&2
+printf '   \n'
+exit 1
+B42
+cat > "$tmp/p42-special/blood" <<'B42'
+#!/bin/sh
+printf '%s\n' '-flag %s \literal' >&2
+exit 7
+B42
+printf '#!/nonexistent/blood-missing-interp\n' > "$tmp/p42-badinterp/blood"
+cat > "$tmp/p42-okerr/blood" <<'B42'
+#!/bin/sh
+printf '%s\n' 'DIAG_STDERR' >&2
+printf '%s\n' 'wrong 1.2.3'
+exit 0
+B42
+
+make_smoke_case42 both 0.0.89
+make_smoke_case42 stdout 0.0.88
+make_smoke_case42 empty 0.0.87
+make_smoke_case42 ws 0.0.86
+make_smoke_case42 special 0.0.85
+make_smoke_case42 badinterp 0.0.84
+make_smoke_case42 okerr 0.0.83
+
+run_smoke_fail42() {
+  _rf_name=$1 _rf_ver=$2
+  _rf_rc=0
+  err42b=$(TMPDIR="$tmp/tmp42" HOME="$fake_home" \
+    sh "$INSTALLER" --version "$_rf_ver" --no-default --root "$tmp/r42" \
+    --archive "$tmp/blood-$_rf_ver-$host.tar.gz" --checksums "$tmp/SUMS42-$_rf_name.txt" 2>&1 >/dev/null) || _rf_rc=$?
+  [ "$_rf_rc" -ne 0 ] || { echo "FAIL: post-exec $_rf_name succeeded" >&2; exit 1; }
+  [ ! -e "$tmp/r42/toolchains/v$_rf_ver" ] && [ ! -L "$tmp/r42/toolchains/v$_rf_ver" ] || {
+    echo "FAIL: post-exec $_rf_name published toolchain" >&2; exit 1
+  }
+}
+
+run_smoke_fail42 both 0.0.89
+printf '%s\n' "$err42b" | grep -qF -e "staged blood binary failed to run --version (exit 42; incompatible CPU/libc or corrupt archive):" || { echo "FAIL: both prefix: $err42b" >&2; exit 1; }
+printf '%s\n' "$err42b" | grep -qF -e "stderr: LOADER_WARN" || { echo "FAIL: both stderr: $err42b" >&2; exit 1; }
+printf '%s\n' "$err42b" | grep -qF -e "stdout: STDOUT_DETAIL" || { echo "FAIL: both stdout: $err42b" >&2; exit 1; }
+
+run_smoke_fail42 stdout 0.0.88
+printf '%s\n' "$err42b" | grep -qF -e "staged blood binary failed to run --version (exit 1; incompatible CPU/libc or corrupt archive): ONLY_STDOUT" || { echo "FAIL: stdout-only: $err42b" >&2; exit 1; }
+
+run_smoke_fail42 empty 0.0.87
+printf '%s\n' "$err42b" | grep -qF -e "staged blood binary failed to run --version (exit 1; incompatible CPU/libc or corrupt archive): <empty>" || { echo "FAIL: empty: $err42b" >&2; exit 1; }
+
+run_smoke_fail42 ws 0.0.86
+printf '%s\n' "$err42b" | grep -qF -e "staged blood binary failed to run --version (exit 1; incompatible CPU/libc or corrupt archive): <empty>" || { echo "FAIL: ws-only: $err42b" >&2; exit 1; }
+
+run_smoke_fail42 special 0.0.85
+printf '%s\n' "$err42b" | grep -qF -e '(exit 7; incompatible CPU/libc or corrupt archive): -flag %s \literal' || { echo "FAIL: special chars: $err42b" >&2; exit 1; }
+
+run_smoke_fail42 badinterp 0.0.84
+printf '%s\n' "$err42b" | grep -qE 'staged blood binary failed to run --version \(exit (1|126|127); incompatible CPU/libc or corrupt archive\):' || { echo "FAIL: badinterp: $err42b" >&2; exit 1; }
+
+run_smoke_fail42 okerr 0.0.83
+printf '%s\n' "$err42b" | grep -qF -e "staged blood --version produced unexpected output: wrong 1.2.3 (stderr: DIAG_STDERR)" || { echo "FAIL: okerr: $err42b" >&2; exit 1; }
+
+stage42b=$(find -P "$tmp/r42/toolchains" -name '.stage-*') || { echo "FAIL: could not scan staging dirs" >&2; exit 1; }
+[ -z "$stage42b" ] || { echo "FAIL: post-exec failure left staging dir: $stage42b" >&2; exit 1; }
+left42=$(ls -A "$tmp/tmp42") || { echo "FAIL: could not list tmp42" >&2; exit 1; }
+[ -z "$left42" ] || { echo "FAIL: test 42 left temp files: $left42" >&2; exit 1; }
+
+echo "ok: install_sh_test (42/42)"

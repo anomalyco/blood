@@ -16,8 +16,10 @@
 #     pkg/http/tls/, compiler/own/, or compiler/prove/, and for any non-test .blood edit
 #     under pkg/verify/.
 #   - Named test exceptions for std/os/ktls* (std/os/ktls_tests.blood), std/sys/*tls_roots*
-#     (std/sys/tls_roots_tests.blood, std/sys/pal/win/tls_roots_tests.blood), and non-test
-#     .blood edits under std/sync/ (pkg/verify/sync_linear_tests.blood).
+#     (std/sys/tls_roots_tests.blood, std/sys/pal/win/tls_roots_tests.blood), non-test
+#     .blood edits under std/sync/ (pkg/verify/sync_linear_tests.blood), and
+#     std/tape/shrink.blood (pkg/verify/ shrinker suites: shrink_cursor_tests, verify_tests,
+#     internal_tests, walk_tests, and pbt_tests).
 #   - compiler/codegen/hot_sizes_tests.blood for any non-test .blood edit under compiler/, std/,
 #     or pkg/core/.
 #   - Host-input manifest entries from `tools/ci-host-test-inputs.tsv` (read from HEAD, format
@@ -472,6 +474,13 @@ while IFS= read -r f; do
         pick "pkg/verify/sync_linear_tests.blood"
       fi
       ;;
+    std/tape/shrink.blood)
+      pick "pkg/verify/shrink_cursor_tests.blood"
+      pick "pkg/verify/verify_tests.blood"
+      pick "pkg/verify/internal_tests.blood"
+      pick "pkg/verify/walk_tests.blood"
+      pick "pkg/verify/pbt_tests.blood"
+      ;;
     std/sys/*tls_roots*) pick "std/sys/tls_roots_tests.blood"; pick "std/sys/pal/win/tls_roots_tests.blood" ;;
     pkg/tls/*) printf 'pkg/tls/\n' >> "$tmp/prefixes"; expanded=1 ;;
     pkg/http/tls/*) printf 'pkg/http/tls/\n' >> "$tmp/prefixes"; expanded=1 ;;
@@ -491,12 +500,15 @@ while IFS= read -r f; do
     compiler/drive/guide_data.blood) pick "compiler/drive/cli_parse_tests.blood"; pick "compiler/drive/cli_tests.blood" ;;
     compiler/drive/scalpel_cli.blood|compiler/drive/terminal.blood|compiler/drive/test_run/receipt.blood|compiler/drive/packages/cli/authority.blood|compiler/drive/lint/cache.blood|compiler/drive/qv2/evidence.blood) pick "compiler/drive/scalpel_tests.blood" ;;
     compiler/codec/expr/read_work.blood) pick "compiler/codec/tests/codec_expr_read_stack_tests.blood" ;;
-    # compiler/eval/ has no eval_tests.blood or value_tests.blood, so value.blood edits otherwise
-    # select zero suites and miss regressions such as interp_seq_tests.blood (caught on #11745).
-    compiler/eval/value.blood)
-      for _et in audit_soundness_vm budget buf_write interp interp_edges interp_host interp_place interp_rt_cells interp_seq interp_seq_bytes interp_seq_place value_view vm_fibers; do
-        pick "compiler/eval/${_et}_tests.blood"
-      done
+    # compiler/eval/ has no eval_tests.blood or value_tests.blood, so value.blood and
+    # value/*.blood edits otherwise select zero eval suites and miss regressions such as
+    # interp_seq_tests.blood; nested test edits skip this extra eval mapping.
+    compiler/eval/value.blood|compiler/eval/value/*.blood)
+      if ! is_test_file "$f"; then
+        for _et in audit_soundness_vm budget buf_write interp interp_edges interp_host interp_place interp_rt_cells interp_seq interp_seq_bytes interp_seq_place value_view vm_fibers; do
+          pick "compiler/eval/${_et}_tests.blood"
+        done
+      fi
       ;;
     compiler/eval/interp_seq.blood)
       for _et in budget consts interp interp_rt_cells interp_scalar interp_seq_bytes interp_seq_place vm_exec; do
@@ -504,6 +516,16 @@ while IFS= read -r f; do
       done
       ;;
     compiler/eval/interp.blood) pick "compiler/eval/budget_tests.blood"; pick "compiler/eval/interp_edges_tests.blood" ;;
+    compiler/eval/vm_exec.blood) pick "compiler/eval/audit_soundness_vm_tests.blood" ;;
+    # Keep meta_adapt_tests.blood and meta_adapt_guard_tests.blood selected for
+    # meta_adapt.blood and meta_adapt/*.blood (stem matching omits
+    # meta_adapt_guard_tests.blood); nested test edits skip this mapping.
+    compiler/eval/meta_adapt.blood|compiler/eval/meta_adapt/*.blood)
+      if ! is_test_file "$f"; then
+        pick "compiler/eval/meta_adapt_tests.blood"
+        pick "compiler/eval/meta_adapt_guard_tests.blood"
+      fi
+      ;;
     # compiler/llvm/ keeps its *_tests.blood at the package root after subfolder moves;
     # map non-identical stems back to those root suites (specific paths before folder globs,
     # test-file arms excluded above so nested test edits stay direct-only).
@@ -544,7 +566,7 @@ while IFS= read -r f; do
     compiler/llvm/llvm_rt_glue.blood) pick "compiler/llvm/llvm_type_glue_tests.blood"; pick "compiler/llvm/llvm_rt_views_tests.blood"; pick "compiler/llvm/llvm_str_byte_tests.blood"; pick "compiler/llvm/llvm_str_push_tests.blood" ;;
     compiler/llvm/llvm_rt_views.blood) pick "compiler/llvm/llvm_rt_views_tests.blood"; pick "compiler/llvm/llvm_str_byte_tests.blood"; pick "compiler/llvm/llvm_str_push_tests.blood"; pick "compiler/llvm/llvm_rt_region_tests.blood" ;;
     compiler/llvm/llvm_crash_unwind.blood|compiler/llvm/runtime/symbolize.blood|compiler/llvm/runtime/export_frame.blood) pick "compiler/llvm/llvm_unit_unwind_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood"; pick "compiler/llvm/crash_trace_tests.blood"; pick "compiler/llvm/stack_cap_unwind_tests.blood"; pick "compiler/llvm/llvm_hot_unwind_tests.blood"; pick "compiler/llvm/llvm_mutex_unwind_tests.blood" ;;
-    compiler/llvm/runtime/freestanding.blood|compiler/llvm/runtime/wasm.blood|compiler/llvm/runtime/wasm_math.blood) pick "compiler/llvm/llvm_wasm_rt_tests.blood"; pick "compiler/llvm/llvm_wasm32_tests.blood"; pick "compiler/llvm/llvm_wasm32_gep_tests.blood" ;;
+    compiler/llvm/body/wasm.blood|compiler/llvm/runtime/freestanding.blood|compiler/llvm/runtime/wasm.blood|compiler/llvm/runtime/wasm_math.blood) pick "compiler/llvm/llvm_wasm_rt_tests.blood"; pick "compiler/llvm/llvm_wasm32_tests.blood"; pick "compiler/llvm/llvm_wasm32_gep_tests.blood" ;;
     compiler/llvm/runtime/libc.blood) pick "compiler/llvm/llvm_runtime_c_tests.blood" ;;
     compiler/llvm/llvm_unit_input/verify.blood) pick "compiler/llvm/llvm_unit_keys_tests.blood" ;;
     compiler/lint/*_tests.blood|compiler/lint/*_test.blood|compiler/lint/*_spec.blood|compiler/lint/*/tests.blood|compiler/lint/tests.blood) ;;

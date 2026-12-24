@@ -100,8 +100,9 @@ A budget can block inlining; put it on a small private test wrapper `fn` instead
 
 ## What a package may do
 
-Your own package may do what its `needs {}` say. `caps` in `package.blood` narrows that (`caps: []`
-allows nothing), and `test_caps` adds access for tests. Other packages in your workspace work the same way.
+To limit what a workspace package can `provide` or grant and its `main` can need, set `caps` in its
+`package.blood`. Without it, there's no such limit. Callers can pass more: `needs { std.sys.Env }` works
+with `caps: []`. Tests also get `test_caps`.
 
 A package you fetch gets nothing until you grant it:
 
@@ -121,9 +122,8 @@ Keep your own files outside these directories.
 
 ### Using a dependency's C service
 
-Your root package can `provide` a C service without an `ffi` block of its own when a direct dependency
-owns the service and you gave that dependency `allow_ffi: true`. For example, `provide { ui.WindowHost }`
-for a desktop app.
+Your root package can `provide` a C service without an `ffi` block when a direct dependency owns the
+service and you gave it `allow_ffi: true`. For example, `provide { ui.WindowHost }` for a desktop app.
 
 The `provide` must be written in the body of the root `main` or a test. It doesn't work in a helper, a
 closure or a forked task. It also doesn't cover:
@@ -144,4 +144,4 @@ They have no TLS 1.2 and don't check whether a certificate was revoked. They are
 
 `blood` ships with `std` already compiled and checked, in a `std-store` directory. Inside a checkout
 of Blood itself, it builds from the checkout's `std/`. `BLOOD_STD_STORE=DIR` uses another copy, and fails if
-it can't read it. `BLOOD_STD_STORE=0` uses none.
+it can't read it. `BLOOD_STD_STORE=0` loads none (no `std` fallback); unset it to restore.

@@ -58,7 +58,7 @@ Name tuned kernels by their behavior. Keep public APIs free of `_fast`. When tun
 | `csv.parse_csv` | `csv.parse_row` |
 | `tls.hs_client` | `tls.Handshake.client` |
 | `image.Value` when the thing is an image | `image.Image` |
-| `http.SafeHtml` *(redundant `Safe`)* | bare `Html` + `raw_trusted` *(target)* |
+| `http.SafeHtml` *(redundant `Safe`)* | `html.Html`, with `Html.raw_trusted` as the escape hatch |
 
 An error variant names the condition: `.Closed`, `.Timeout`, `.InvalidHeader`. Never `.ClosedError`. Always spell out `Error` on error type names, never `*Err` (`.Err` is only for `Result`). Use a flat `enum Error` when variants share no metadata; otherwise use `struct Error` starting with `kind: Error.Kind` plus whichever standard fields apply, in order (`at`, `line`, `column`, `message`), unifying `ErrorKind` and codec `Fault` *(locked target)*.
 
@@ -76,7 +76,7 @@ Generated companions follow the same form. `@deriver` outputs of kind `fn`, `str
 and `impl` may declare dotted patterns (`{T}.Companion`); `const` stays single-segment. A `@deriver` may
 target a service (its `{op}` patterns expand per operation), but `service` is not an output kind. Live
 examples: `@derive(sql.Table)` emits `User.Cols`, `@derive(sql.Params)` emits `PairParams.Slots`, and
-`@derive(http.Api)` emits `ApiTodos.Routes`, `ApiTodos.Route`, `ApiTodos.Url` and `layer ApiTodos.App` today *(target: nested under `ApiTodos.Http.*` below)*.
+`@derive(http.Api)` emits `ApiTodos.Http.Routes`, `ApiTodos.Http.Route`, `ApiTodos.Http.Url` and `layer ApiTodos.Http.App`.
 Generated adapters use the derive target (`ApiTodos`) as owner even though they implement another service (`http.App`). `@derive(std.SoA)` emits `Particle.SoA`, `Particle.SoA.View`, `Particle.SoA.Ref` and `Particle.SoA.Iter`.
 
 ### Derive and attribute naming
@@ -164,7 +164,7 @@ Every linear handle has a named acquisition and a consuming terminal operation.
 
 | Kind | Acquire or construct | Use or advance | Complete or release |
 |---|---|---|---|
-| Pure value | `new`, `empty`, `default`, `from_*` | Ordinary methods | Scope drop |
+| Pure value | `new`, `empty`, `default`, `from_*` | Ordinary methods | Freed after last use |
 | Builder | `builder`, `new` | `set_*`, `with_*` | `finish` |
 | Incremental codec or hasher | `new` | `feed`, `step` (`std.crypto` uses `update` today) | `finish` |
 | File or store | `open` | `read`, `write`, `flush` | `close`, `abort` |
@@ -174,12 +174,12 @@ Every linear handle has a named acquisition and a consuming terminal operation.
 | Lease or lock | `acquire` | Borrowed use | `release` |
 | Secret | `generate`, `from_*` | Restricted access | `wipe` |
 | Transaction | `begin` | `query`, `exec` | `commit`, `rollback` |
-| Iterator | `iter`, `iter_mut`, `into_iter` | `next` | Scope drop |
+| Iterator | `iter`, `iter_mut`, `into_iter` | `next` | Freed after last use |
 | `std.sync.Channel` | `new`, `unbounded` | `send`, `recv`, `try_send`, `try_recv`; `close` (shared borrow) | `release`, `close_drain`, `into_vec` (each consumes `move ch`) |
 | `std.tasks.CancelSource` | `new`, `share` | `cancel` (shared borrow), `token` (borrowed) | `close(move s)` |
 | `std.tasks.Task` | `fork { .. }` | `id` | `join`, `join_ok`, or `cancel` (all consume; `cancel` needs a discardable result and is not `abort`) |
 | Process (`std.sys.IoChild`) | `std.sys.spawn_io` | `read_*`, `write_*`, `try_wait`, `wait_within` | `wait`, `close`, `close_exit`, `abort`, `detach` (each consumes) |
-| Cache | `new` | `get`, `insert`, `evict` | `clear` or scope drop |
+| Cache | `new` | `get`, `insert`, `evict` | `clear`, or freed after last use |
 
 ### Lifecycle promises
 
@@ -350,7 +350,7 @@ Every operation follows one fixed grammar. Omit unused slots.
 | 5 | `s.trim()` copies; `bytes.view_span`, `std.bytes.of_str`, bare `active()` | `trimmed()`, `slice_in(span)`, `from_*`, `is_active()` | The word says what you get. |
 | 6 | Copying `as_str` (6 byte-backed + 3 enum labels), `as_str_view` | Rename to `to_str`; borrow `as_str` on `json.Value`/`msgpack.Value` (and proven UTF-8 once `[u8] -> view str` lands) | `as_*` borrows only. |
 | 7 | `std.json.Bad`, `cap()`, 6 `Vec.*_linear` wrappers, 5 public `*Ctx`, flat `ClientRequest`/`ErrorKind`/`Fault` | `std.json.Error`, `capacity()`, ordinary `Vec` methods, `*Context`, `Client.Request`, `Error { kind: Error.Kind, .. }` | One canonical shape. |
-| 8 | `Safe*` prefixes, `<Trait>Attrs` / `std.json.Attrs`, `rename`/`rename_all`/`text`/`help`/`summary`, bare `http.Api` outputs, `std.Pinned` | Bare safe names + `raw_trusted`, `{Trait}.Attrs`, `name`/`case`/`description`, `{T}.{Protocol}.*`, `@thread_pinned` | Safety by default; one DSL shape. |
+| 8 | `Safe*` prefixes, `<Trait>Attrs` / `std.json.Attrs`, `rename`/`rename_all`/`text`/`help`/`summary`, `std.Pinned` | Bare safe names + `raw_trusted`, `{Trait}.Attrs`, `name`/`case`/`description`, `@thread_pinned` | Safety by default; one DSL shape. |
 
 Update `docs/blood-style.md` alongside these APIs so examples teach the same rules as the compiler.
 

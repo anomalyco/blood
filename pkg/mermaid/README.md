@@ -31,7 +31,7 @@ Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, eng
 - `Note left of`, `Note right of`, and `Note over` (single participant or `A,B` span).
 - Nested `loop`, `alt`/`else`, `opt`, `par`/`and`, `critical`/`option`, `break`, and `rect <color>` blocks.
 - Safe ignoring of `accTitle:`, `accDescr:`, `link`, `links`, and `properties`.
-- Top and bottom participant headers, dashed lifelines, and the same `Limits` bounds (`max_nodes` for participants, `max_edges` for messages and notes, `max_subgraphs` and `max_depth` for blocks).
+- Top and bottom participant headers, dashed lifelines, and the same `Limits` bounds (`max_nodes` for participants, `max_edges` for messages and notes, `max_subgraphs` and `max_depth` for blocks). `activate`, `deactivate`, and `else`/`and`/`option` block dividers share a separate `4 * max_edges` cap and report `LimitKind.Edges` with `limit = 4 * max_edges`.
 
 ## Supported scope (state diagrams)
 
@@ -65,7 +65,7 @@ The planned adapter maps the `Scene` IR onto `pkg/ui` as follows:
 - `Stroke` maps to chunked `ui.View.canvas` (`<= ui.canvas.CTX_STROKES = 256` strokes per box) calling `ui.canvas.Ctx.{line, quad_bezier, arc}` with `ui.canvas.StrokeStyle`, `ui.CAP_ROUND`, and `ui.CAP_DASH`.
 - `Label` maps to `ui.View.text_box` with `ui.Font` (`size_pt`, `align: ui.TextAlign.{Left, Center, Right}`).
 
-`pkg/ui` uses the fixed pass order `quads -> tris -> images -> strokes -> glyphs`. When building a `Scene`, `pkg/mermaid` cuts edge strokes around label rectangles and unrelated node boxes.
+`pkg/ui` uses the fixed pass order `quads -> tris -> images -> strokes -> glyphs`. When building a `Scene`, `pkg/mermaid` cuts edge strokes around label rectangles and unrelated node boxes, and cuts sequence lifelines around activation bars, notes, and block tag badges.
 
 ## Resource limits
 
@@ -76,6 +76,8 @@ The planned adapter maps the `Scene` IR onto `pkg/ui` as follows:
 | Input bytes | 262,144 (256 KiB) | 1,048,576 (1 MiB) |
 | Nodes | 400 | 1,500 |
 | Edges | 1,500 | 4,000 |
+| Sequence control events (`activate`, `deactivate`, `else`/`and`/`option`) | 6,000 (`4 * max_edges`) | 16,000 (`4 * max_edges`, reports `LimitKind.Edges`) |
+| Sequence lifeline cuts | 65,536 | 65,536 (fixed layout cap, reports `LimitKind.Canvas`) |
 | Subgraphs | 200 | 400 |
 | Subgraph depth | 8 | 32 |
 | Virtual dummy nodes | 3,000 | 3,000 (fixed layout cap) |

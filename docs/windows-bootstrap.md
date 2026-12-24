@@ -34,10 +34,10 @@ Blood yourself.
 The first compiler comes from a machine that already runs Blood.
 
 1. On macOS, Linux or WSL2, write the compiler's LLVM IR from a checkout. That machine needs Clang 16
-   or newer too, on `PATH` or named in `BLOOD_CC`:
+   or newer, on `PATH` or in `BLOOD_CC`:
 
    ```sh
-   blood load .
+   blood load --stage-only .
    blood build blood.drive.main --emit-ir --target x86_64-pc-windows-msvc -o ir-win
    ```
 
@@ -49,10 +49,10 @@ The first compiler comes from a machine that already runs Blood.
    $seed = (Resolve-Path .\ir-win\blood0.exe).Path
    ```
 
-3. In a checkout on Windows, use it to build the real compiler, `bdev`, and its standard library:
+3. In a Windows checkout, build the real compiler, `bdev`, and its standard library:
 
    ```powershell
-   & $seed load .
+   & $seed load --stage-only .
    & $seed build blood.drive.main -o .\blood.exe
    .\blood.exe build --std-store .\std-store
    $env:BLOOD_STD_STORE = (Resolve-Path .\std-store).Path

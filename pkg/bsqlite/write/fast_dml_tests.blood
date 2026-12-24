@@ -217,6 +217,136 @@ test "fast UPDATE rewrites equal, larger and smaller records with exact counters
     }
 }
 
+priv fn fd_seed_splice_rows(mut db: Database, specs: [(i64, u64, i64, u64)]) needs { std.sys.Fs } fails { Error } {
+    let _ = db.exec("CREATE TABLE s(id INTEGER PRIMARY KEY, pre TEXT, n INT, suf TEXT);")?
+    let ins = db.prepare("INSERT INTO s VALUES(?1, ?2, ?3, ?4)")?
+    let seeded = try {
+        for (id, plen, nv, slen) in specs {
+            ins.bind(1, .Int(id))?
+            ins.bind(2, .Text(fd_word(plen)))?
+            ins.bind(3, .Int(nv))?
+            ins.bind(4, .Text(fd_word(slen)))?
+            assert fd_step(mut ins, mut db)? == .Done
+        }
+    }
+    checked_finish(move ins, mut db)?
+    if seeded is .Err(e) { fail e }
+}
+
+test "fast UPDATE single-int splice handles 96-byte stack and 97-byte heap boundary" {
+    provide { std.sys.MemFs } {
+        // 4 columns (id alias + pre + n + suf) => 5-byte record header.
+        // Keeping pre and suf <= 57 bytes ensures 1-byte serial types (2*len + 13 <= 127)
+        // so fd_update_row takes the single-SET integer fast path.
+        // Row 1: 5 + 42 + 0 + 41 = 88B (96B with 8B int: exact stack limit).
+        // Row 2: 5 + 42 + 0 + 42 = 89B (97B with 8B int: first heap-staged size).
+        // Row 3: 5 + 50 + 8 + 50 = 113B (106B when shrunk to 1B int: heap shrink, delta 7 > 3).
+        // Row 4: 5 + 50 + 0 + 0 = 55B (empty tail; 63B with 8B int).
+        let specs: [(i64, u64, i64, u64); 4] = [
+            (1, 42, 0, 41),
+            (2, 42, 0, 42),
+            (3, 50, std.i64.MAX, 50),
+            (4, 50, 0, 0),
+        ]
+        {
+            let db0 = Database.open_writer("/fast", "")?
+            defer Database.close(move db0)
+            fd_seed_splice_rows(mut db0, specs[0..4])?
+        }
+        let slow = Database.open_writer("/slow", "")?
+        defer Database.close(move slow)
+        slow.session.pager.fast_paths = false
+        fd_seed_splice_rows(mut slow, specs[0..4])?
+
+        // Writes with new_total <= 96 (never allocating s.insert.record.bytes), covering
+        // 0/1/3/6/8-byte widths and non-empty/empty tails.
+        let stack_ops: [(i64, i64); 7] = [
+            (1, std.i64.MAX),            // 88 -> 96 (8B, exact stack limit)
+            (1, 0),                      // 96 -> 88 (0B, delta 8 > 3)
+            (1, 500_000),                // 88 -> 91 (3B)
+            (1, 5),                      // 91 -> 89 (1B, delta 2; stack splice or in-place shrink)
+            (1, -140_737_488_355_328),   // 89 -> 94 (6B)
+            (1, std.i64.MAX),            // 94 -> 96 (8B)
+            (4, -0x0102_0304_0506_0708), // 55 -> 63 (8B, empty tail)
+        ]
+        // Heap-staged writes (new_total >= 97) and transitions back across 96.
+        let heap_ops: [(i64, i64); 5] = [
+            (2, std.i64.MIN),      // 89 -> 97 (8B, first heap-staged size)
+            (2, 0),                 // 97 -> 89 (0B, back to stack)
+            (2, 0x0102_0304_0506),  // 89 -> 95 (6B, stack)
+            (2, std.i64.MIN),       // 95 -> 97 (8B, heap)
+            (3, -7),                // 113 -> 106 (1B, heap shrink, delta 7 > 3)
+        ]
+
+        // Reopen so s.insert.record.bytes starts with zero capacity.
+        let fast = Database.open_writer("/fast", "")?
+        defer Database.close(move fast)
+        assert fast.session.insert.record.bytes.cap() == 0
+        let _ = fast.exec("BEGIN IMMEDIATE")?
+        let _ = slow.exec("BEGIN IMMEDIATE")?
+        // Disable class-histogram tracking on n so fd_update_row enters the !tracked single-SET fast path.
+        let _ = std.mem.replace(mut fast.session.facts.current, .Unavailable)
+        {
+            let uf = fast.prepare("UPDATE s SET n = ?1 WHERE id = ?2")?
+            let run_f = try {
+                for (id, nv) in stack_ops {
+                    fd_bind2(mut uf, .Int(nv), .Int(id))?
+                    assert fd_try(mut uf, mut fast)?
+                    assert fast.session.insert.record.bytes.cap() == 0
+                    assert fast.session.insert.cells.cap() == 0
+                }
+                for (id, nv) in heap_ops {
+                    fd_bind2(mut uf, .Int(nv), .Int(id))?
+                    assert fd_try(mut uf, mut fast)?
+                    assert fast.session.insert.record.bytes.cap() >= 97
+                    assert fast.session.insert.record.bytes.len() == 0
+                    assert fast.session.insert.cells.cap() == 0
+                }
+            }
+            checked_finish(move uf, mut fast)?
+            if run_f is .Err(e) { fail e }
+        }
+        {
+            let us = slow.prepare("UPDATE s SET n = ?1 WHERE id = ?2")?
+            let run_s = try {
+                for (id, nv) in stack_ops {
+                    fd_bind2(mut us, .Int(nv), .Int(id))?
+                    assert fd_step(mut us, mut slow)? == .Done
+                }
+                for (id, nv) in heap_ops {
+                    fd_bind2(mut us, .Int(nv), .Int(id))?
+                    assert fd_step(mut us, mut slow)? == .Done
+                }
+            }
+            checked_finish(move us, mut slow)?
+            if run_s is .Err(e) { fail e }
+        }
+
+        let cmp_sql = "SELECT group_concat(r, ',') FROM (SELECT id || ':' || length(pre) || ':' || pre || ':' || n || ':' || length(suf) || ':' || suf AS r FROM s ORDER BY id)"
+        assert fd_same(mut fast, mut slow, cmp_sql)?
+        assert fd_ok(mut fast)?
+        let _ = fast.exec("COMMIT")?
+        let _ = slow.exec("COMMIT")?
+        assert fd_same(mut fast, mut slow, cmp_sql)?
+        assert fd_ok(mut fast)?
+
+        // put_int_be_slice writes strictly w bytes without zeroing trailing bytes.
+        let width_cases: [(u64, i64); 6] = [
+            (1, -7), (2, 0x1234), (3, -500_000),
+            (4, std.i32.MIN.to_i64()), (6, 0x0102_0304_0506), (8, std.i64.MIN),
+        ]
+        for (w, v) in width_cases {
+            let buf = [0xa5u8; 16]
+            assert put_int_be_slice(mut buf[0..16], 3, v, w)
+            for k in 0..3u64 { assert buf[k] == 0xa5 }
+            for k in (3 + w)..16u64 { assert buf[k] == 0xa5 }
+            let want = std.bytes.Bytes.new()
+            tr_put_int(mut want, v, w)
+            assert buf[3..(3 + w)].eq(want.view_of())
+        }
+    }
+}
+
 test "fast UPDATE arithmetic matches SQLite, including NULL and i64 overflow" {
     provide { std.sys.MemFs } {
         let db = Database.open_writer("/db", "")?
@@ -6856,6 +6986,130 @@ test "proven_changed skips same_as_committed only for single-level first differi
         let _ = slow.exec("UPDATE t SET n = 100000 WHERE id = 2")?
         assert fast.session.pager.snap.head.header.change_counter == slow.session.pager.snap.head.header.change_counter
         assert fd_same(mut fast, mut slow, "SELECT id || ':' || x || ':' || n FROM t ORDER BY id")?
+
+        // tr_edit_slow: first single-level .Append / .InsertGap / .Remove sets proven_changed;
+        // a second edit in the same tx clears it, and SAVEPOINT (levels > 1) never sets it.
+        let ti_setup = "CREATE TABLE ti(id INTEGER PRIMARY KEY, a INT NOT NULL); INSERT INTO ti VALUES(10, 1), (30, 3)"
+        let _ = fast.exec(ti_setup)?
+        let _ = slow.exec(ti_setup)?
+        let cci = fast.session.pager.snap.head.header.change_counter
+        assert cci == slow.session.pager.snap.head.header.change_counter
+
+        let ins = fast.prepare("INSERT INTO ti VALUES(?1, ?2)")?
+        let ins_run: Result<(), Error> = try {
+            let del = fast.prepare("DELETE FROM ti WHERE id = ?1")?
+            let del_run: Result<(), Error> = try {
+                // Right-edge .Append sets proven_changed; second append in same tx clears it.
+                let _ = fast.exec("BEGIN")?
+                ins.bind(1, .Int(40))?; ins.bind(2, .Int(4))?; assert fd_step(mut ins, mut fast)? == .Done
+                assert fdt_any_proven_changed(fast.session.pager)
+                ins.bind(1, .Int(50))?; ins.bind(2, .Int(5))?; assert fd_step(mut ins, mut fast)? == .Done
+                assert !fdt_any_proven_changed(fast.session.pager)
+                let _ = fast.exec("COMMIT")?
+                let _ = slow.exec("BEGIN; INSERT INTO ti VALUES(40, 4); INSERT INTO ti VALUES(50, 5); COMMIT")?
+                assert fast.session.pager.snap.head.header.change_counter == cci + 1
+                assert slow.session.pager.snap.head.header.change_counter == cci + 1
+
+                // Single-edit right-edge .Append commits with proven_changed set.
+                let _ = fast.exec("BEGIN")?
+                ins.bind(1, .Int(60))?; ins.bind(2, .Int(6))?; assert fd_step(mut ins, mut fast)? == .Done
+                assert fdt_any_proven_changed(fast.session.pager)
+                let _ = fast.exec("COMMIT")?
+                let _ = slow.exec("INSERT INTO ti VALUES(60, 6)")?
+                assert fast.session.pager.snap.head.header.change_counter == cci + 2
+                assert slow.session.pager.snap.head.header.change_counter == cci + 2
+
+                // Middle-key .InsertGap sets proven_changed.
+                let _ = fast.exec("BEGIN")?
+                ins.bind(1, .Int(20))?; ins.bind(2, .Int(2))?; assert fd_step(mut ins, mut fast)? == .Done
+                assert fdt_any_proven_changed(fast.session.pager)
+                let _ = fast.exec("COMMIT")?
+                let _ = slow.exec("INSERT INTO ti VALUES(20, 2)")?
+                assert fast.session.pager.snap.head.header.change_counter == cci + 3
+                assert slow.session.pager.snap.head.header.change_counter == cci + 3
+
+                // .Append followed by .Remove on the same leaf clears proven_changed.
+                let _ = fast.exec("BEGIN")?
+                ins.bind(1, .Int(70))?; ins.bind(2, .Int(7))?; assert fd_step(mut ins, mut fast)? == .Done
+                assert fdt_any_proven_changed(fast.session.pager)
+                del.bind(1, .Int(70))?; assert fd_step(mut del, mut fast)? == .Done
+                assert !fdt_any_proven_changed(fast.session.pager)
+                let _ = fast.exec("COMMIT")?
+                let _ = slow.exec("BEGIN; INSERT INTO ti VALUES(70, 7); DELETE FROM ti WHERE id = 70; COMMIT")?
+                assert fast.session.pager.snap.head.header.change_counter == slow.session.pager.snap.head.header.change_counter
+                let cc_after = fast.session.pager.snap.head.header.change_counter
+
+                // Single-edit .Remove sets proven_changed and bumps change_counter.
+                let _ = fast.exec("BEGIN")?
+                del.bind(1, .Int(60))?; assert fd_step(mut del, mut fast)? == .Done
+                assert fdt_any_proven_changed(fast.session.pager)
+                let _ = fast.exec("COMMIT")?
+                let _ = slow.exec("DELETE FROM ti WHERE id = 60")?
+                assert fast.session.pager.snap.head.header.change_counter == cc_after + 1
+                assert slow.session.pager.snap.head.header.change_counter == cc_after + 1
+
+                // First-write INSERT and DELETE inside SAVEPOINT (levels > 1) never set proven_changed.
+                let _ = fast.exec("BEGIN; SAVEPOINT s")?
+                ins.bind(1, .Int(80))?; ins.bind(2, .Int(8))?; assert fd_step(mut ins, mut fast)? == .Done
+                assert !fdt_any_proven_changed(fast.session.pager)
+                let _ = fast.exec("ROLLBACK")?
+                let _ = fast.exec("BEGIN; SAVEPOINT s")?
+                del.bind(1, .Int(50))?; assert fd_step(mut del, mut fast)? == .Done
+                assert !fdt_any_proven_changed(fast.session.pager)
+                let _ = fast.exec("ROLLBACK")?
+            }
+            checked_finish(move del, mut fast)?
+            if del_run is .Err(e) { fail e }
+        }
+        checked_finish(move ins, mut fast)?
+        if ins_run is .Err(e) { fail e }
+
+        // IndexLeaf .InsertGap (WITHOUT ROWID primary B-tree) sets proven_changed and clears on second insert.
+        let tw_setup = "CREATE TABLE tw(k INT PRIMARY KEY, v INT NOT NULL) WITHOUT ROWID; INSERT INTO tw VALUES(1, 10), (3, 30)"
+        let _ = fast.exec(tw_setup)?
+        let _ = slow.exec(tw_setup)?
+        let ccw = fast.session.pager.snap.head.header.change_counter
+        let iw = fast.prepare("INSERT INTO tw VALUES(?1, ?2)")?
+        let iw_run: Result<(), Error> = try {
+            let _ = fast.exec("BEGIN")?
+            iw.bind(1, .Int(2))?; iw.bind(2, .Int(20))?; assert fd_step(mut iw, mut fast)? == .Done
+            assert fdt_any_proven_changed(fast.session.pager)
+            let _ = fast.exec("COMMIT")?
+            let _ = slow.exec("INSERT INTO tw VALUES(2, 20)")?
+            assert fast.session.pager.snap.head.header.change_counter == ccw + 1
+            assert slow.session.pager.snap.head.header.change_counter == ccw + 1
+
+            let _ = fast.exec("BEGIN")?
+            iw.bind(1, .Int(4))?; iw.bind(2, .Int(40))?; assert fd_step(mut iw, mut fast)? == .Done
+            assert fdt_any_proven_changed(fast.session.pager)
+            iw.bind(1, .Int(5))?; iw.bind(2, .Int(50))?; assert fd_step(mut iw, mut fast)? == .Done
+            assert !fdt_any_proven_changed(fast.session.pager)
+            let _ = fast.exec("COMMIT")?
+            let _ = slow.exec("BEGIN; INSERT INTO tw VALUES(4, 40); INSERT INTO tw VALUES(5, 50); COMMIT")?
+            assert fast.session.pager.snap.head.header.change_counter == ccw + 2
+            assert slow.session.pager.snap.head.header.change_counter == ccw + 2
+        }
+        checked_finish(move iw, mut fast)?
+        if iw_run is .Err(e) { fail e }
+
+        // Secondary-index autocommit INSERT preserves change_counter and index parity.
+        let tix_setup = "CREATE TABLE tix(id INTEGER PRIMARY KEY, k INT NOT NULL); CREATE INDEX tix_k ON tix(k); INSERT INTO tix VALUES(1, 10), (3, 30)"
+        let _ = fast.exec(tix_setup)?
+        let _ = slow.exec(tix_setup)?
+        let ccx = fast.session.pager.snap.head.header.change_counter
+        let ix = fast.prepare("INSERT INTO tix VALUES(?1, ?2)")?
+        let ix_run: Result<(), Error> = try {
+            ix.bind(1, .Int(2))?; ix.bind(2, .Int(20))?; assert fd_step(mut ix, mut fast)? == .Done
+            let _ = slow.exec("INSERT INTO tix VALUES(2, 20)")?
+            assert fast.session.pager.snap.head.header.change_counter == ccx + 1
+            assert slow.session.pager.snap.head.header.change_counter == ccx + 1
+        }
+        checked_finish(move ix, mut fast)?
+        if ix_run is .Err(e) { fail e }
+
+        assert fd_same(mut fast, mut slow, "SELECT group_concat(s, ',') FROM (SELECT id || ':' || a AS s FROM ti ORDER BY id)")?
+        assert fd_same(mut fast, mut slow, "SELECT group_concat(s, ',') FROM (SELECT k || ':' || v AS s FROM tw ORDER BY k)")?
+        assert fd_same(mut fast, mut slow, "SELECT group_concat(s, ',') FROM (SELECT id || ':' || k AS s FROM tix ORDER BY k)")?
         assert fd_ok(mut fast)? && fd_ok(mut slow)?
     }
 }
@@ -7513,5 +7767,155 @@ test "fast_append_ints and fast_insert_inside INSERT OR IGNORE parity and raw tu
         assert done_d && parity_d && val_d && same_d
         assert fd_ok(mut fast)?
         assert fd_ok(mut slow)?
+    }
+}
+
+test "fast_append_ints shape edge cases, fa_put_int_buf tail, slab_append_leaf_sized bounds, and WAL restamp" {
+    // 1. fa_put_int_buf: at <= 88 trailing-zero contract, at > 88 byte loop, and invalid widths.
+    let buf = [0xaau8; 96]
+    assert fa_put_int_buf(mut buf, 0, 0x1234, 2) == 2
+    assert page_int_inline(buf[0..96], 0, 2, 2) == 0x1234
+    for k in 2..8 { assert buf[k] == 0 }
+    assert buf[8] == 0xaa
+    assert fa_put_int_buf(mut buf, 88, std.i64.MIN, 8) == 96
+    assert page_int_inline(buf[0..96], 88, 6, 8) == std.i64.MIN
+    let tail = [0x55u8; 96]
+    assert fa_put_int_buf(mut tail, 89, 0x0102_0304_0506, 6) == 95
+    assert page_int_inline(tail[0..96], 89, 5, 6) == 0x0102_0304_0506
+    assert tail[95] == 0x55
+    assert fa_put_int_buf(mut tail, 90, -0x0102_0304_0506, 6) == 96
+    assert page_int_inline(tail[0..96], 90, 5, 6) == -0x0102_0304_0506
+    assert fa_put_int_buf(mut tail, 92, std.i32.MIN.to_i64(), 4) == 96
+    assert page_int_inline(tail[0..96], 92, 4, 4) == std.i32.MIN.to_i64()
+    assert fa_put_int_buf(mut tail, 93, -500_000, 3) == 96
+    assert page_int_inline(tail[0..96], 93, 3, 3) == -500_000
+    assert fa_put_int_buf(mut tail, 94, -1234, 2) == 96
+    assert page_int_inline(tail[0..96], 94, 2, 2) == -1234
+    assert fa_put_int_buf(mut tail, 95, -7, 1) == 96
+    assert page_int_inline(tail[0..96], 95, 1, 1) == -7
+    assert fa_put_int_buf(mut tail, 0, 1, 0) == 0
+    assert fa_put_int_buf(mut tail, 0, 1, 9) == 0
+    assert fa_put_int_buf(mut tail, 91, 1, 6) == 91
+    assert fa_put_int_buf(mut tail, 89, 1, 8) == 89
+
+    // 2. slab_append_leaf_sized rejects nbyte < 4 and cell_len > nbyte without mutating the slab.
+    let zeros = [0u8; 512]
+    let slab = std.bytes.Bytes.new()
+    slab.push_bytes(zeros[0..512])
+    let payload = b"\x02\x08"
+    assert (try slab_append_leaf_sized(mut slab, 0, 0, 512, 508, 8, 1, 1, payload, 3, 3)) is .Err(.Corrupt)
+    assert slab.view_of() == zeros[0..512]
+    assert (try slab_append_leaf_sized(mut slab, 0, 0, 512, 508, 8, 1, 1, payload, 5, 4)) is .Err(.Corrupt)
+    assert slab.view_of() == zeros[0..512]
+    slab_append_leaf_sized(mut slab, 0, 0, 512, 508, 8, 1, 1, payload, 4, 4)?
+    assert std.bytes.load_u16_be(slab.view_of(), 3) == 1
+    assert std.bytes.load_u16_be(slab.view_of(), 5) == 508
+    assert std.bytes.load_u16_be(slab.view_of(), 8) == 508
+
+    // 3. fast_int_slot_masks and FastInsert.IntShape builder edge cases.
+    assert fast_int_slot_masks([], 2) == .Some((0, 0))
+    let mixed: [Field; 3] = [.NullAlias, .Column(ColumnId { raw: 1 }), .Rowid]
+    assert fast_int_slot_masks(mixed[0..3], 3) == .Some((1, 4))
+    assert fast_int_slot_masks(mixed[0..3], 2) is .None
+    let swapped: [Field; 2] = [.Column(ColumnId { raw: 1 }), .Column(ColumnId { raw: 0 })]
+    assert fast_int_slot_masks(swapped[0..2], 2) is .None
+
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/fi_shape", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE ta(id INTEGER PRIMARY KEY, v INT); CREATE TABLE tp(a INT, b INT); CREATE TABLE tt(a INT, b TEXT); CREATE TABLE tr(a INT, b REAL); CREATE TABLE ts(a INT, b INT) STRICT; CREATE TABLE t9(c1 INT, c2 INT, c3 INT, c4 INT, c5 INT, c6 INT, c7 INT, c8 INT, c9 INT);")?
+        fresh_catalog(mut db.session)?
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let .Some(ta_i) = cat.schema.table_index("ta") else { fail Error.NotFound }
+        let .Some(tp_i) = cat.schema.table_index("tp") else { fail Error.NotFound }
+        let ta_id = TableId { raw: ta_i.to_u32() }
+        let tp_id = TableId { raw: tp_i.to_u32() }
+        // Alias table: valid [.Rowid, .Column(1)], rejected duplicate targets and alias without .Rowid.
+        let ok_ins = InsertProgram {
+            target: .Table(ta_id), policy: .None,
+            targets: [.Rowid, .Column(ColumnId { raw: 1 })],
+            input: .Values, returning: .None,
+            tuples: ValueList { fields: [.Slot(ParamId { raw: 0 }), .Slot(ParamId { raw: 1 })], expressions: [] },
+        }
+        let .Some(ok_shape) = fast_insert_int_shape(cat, ta_id, ok_ins) else { fail Error.Corrupt }
+        assert ok_shape.ncols == 2 && ok_shape.alias_col == .Some(0) && ok_shape.null_alias_mask == 1 && ok_shape.rowid_mask == 0
+        assert ok_shape.primary == cat.tables[ta_i].primary
+        let no_rowid_ins = InsertProgram {
+            target: .Table(ta_id), policy: .None,
+            targets: [.Column(ColumnId { raw: 0 }), .Column(ColumnId { raw: 1 })],
+            input: .Values, returning: .None,
+            tuples: ValueList { fields: [.Slot(ParamId { raw: 0 }), .Slot(ParamId { raw: 1 })], expressions: [] },
+        }
+        assert fast_insert_int_shape(cat, ta_id, no_rowid_ins) is .None
+        let dup_ins = InsertProgram {
+            target: .Table(tp_id), policy: .None,
+            targets: [.Column(ColumnId { raw: 0 }), .Column(ColumnId { raw: 0 })],
+            input: .Values, returning: .None,
+            tuples: ValueList { fields: [.Slot(ParamId { raw: 0 }), .Slot(ParamId { raw: 1 })], expressions: [] },
+        }
+        assert fast_insert_int_shape(cat, tp_id, dup_ins) is .None
+        let bad_rowid_ins = InsertProgram {
+            target: .Table(tp_id), policy: .None,
+            targets: [.Rowid, .Column(ColumnId { raw: 1 })],
+            input: .Values, returning: .None,
+            tuples: ValueList { fields: [.Slot(ParamId { raw: 0 }), .Slot(ParamId { raw: 1 })], expressions: [] },
+        }
+        assert fast_insert_int_shape(cat, tp_id, bad_rowid_ins) is .None
+        // Slot >= 256, literal, TEXT, REAL, STRICT, and 9-column plans leave int_shape as .None.
+        let st_hi = db.prepare("INSERT INTO tp VALUES(?1, ?257)")?
+        let hi_run = try {
+            let .Some(.Insert(fi)) = st_hi.plan.fast else { fail Error.Corrupt }
+            assert fi.int_shape is .None
+            st_hi.bind(1, .Int(11))?
+            st_hi.bind(257, .Int(22))?
+            assert st_hi.step(mut db)? == .Done
+        }
+        checked_finish(move st_hi, mut db)?
+        if hi_run is .Err(e) { fail e }
+        assert connection_int(mut db, "SELECT b FROM tp WHERE a = 11")? == 22
+        let no_shape_sql = [
+            "INSERT INTO tp VALUES(?1, 7)",
+            "INSERT INTO tt VALUES(?1, ?2)",
+            "INSERT INTO tr VALUES(?1, ?2)",
+            "INSERT INTO ts VALUES(?1, ?2)",
+            "INSERT INTO t9 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        ]
+        for sql in no_shape_sql {
+            let st = db.prepare(sql)?
+            let is_none = st.plan.fast is .Some(.Insert(fi)) && fi.int_shape is .None
+            checked_finish(move st, mut db)?
+            assert is_none
+        }
+
+        // 4. WAL publication advances schema_epoch and ss_restamp updates the catalog
+        // to match while keeping Statement.plan.stamp valid; subsequent DDL bumps the
+        // stamp, rebinds the statement, and populates the new index.
+        let st_wal = db.prepare("INSERT INTO ta VALUES(?1, ?2)")?
+        let wal_run = try {
+            let .Some(.Insert(fi)) = st_wal.plan.fast else { fail Error.Corrupt }
+            assert fi.int_shape is .Some
+            let stamp0 = st_wal.plan.stamp
+            let epoch0 = db.session.pager.schema_epoch
+            for id in 1..6i64 {
+                st_wal.bind(1, .Int(id))?
+                st_wal.bind(2, .Int(id * 10))?
+                assert st_wal.step(mut db)? == .Done
+                assert catalog_current(db.session)
+                st_wal.reset(mut db)?
+            }
+            assert db.session.pager.schema_epoch.raw != epoch0.raw
+            assert st_wal.plan.stamp == stamp0
+            assert db.session.insert.mark is .Some
+            let _ = db.exec("CREATE INDEX ta_v ON ta(v)")?
+            st_wal.bind(1, .Int(6))?
+            st_wal.bind(2, .Int(60))?
+            assert st_wal.step(mut db)? == .Done
+            assert st_wal.plan.stamp != stamp0
+        }
+        checked_finish(move st_wal, mut db)?
+        if wal_run is .Err(e) { fail e }
+        assert connection_int(mut db, "SELECT count(*) FROM ta")? == 6
+        assert connection_int(mut db, "SELECT id FROM ta INDEXED BY ta_v WHERE v = 60")? == 6
+        assert fd_ok(mut db)?
     }
 }
