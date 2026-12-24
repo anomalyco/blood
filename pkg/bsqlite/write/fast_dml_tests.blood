@@ -217,6 +217,136 @@ test "fast UPDATE rewrites equal, larger and smaller records with exact counters
     }
 }
 
+priv fn fd_seed_splice_rows(mut db: Database, specs: [(i64, u64, i64, u64)]) needs { std.sys.Fs } fails { Error } {
+    let _ = db.exec("CREATE TABLE s(id INTEGER PRIMARY KEY, pre TEXT, n INT, suf TEXT);")?
+    let ins = db.prepare("INSERT INTO s VALUES(?1, ?2, ?3, ?4)")?
+    let seeded = try {
+        for (id, plen, nv, slen) in specs {
+            ins.bind(1, .Int(id))?
+            ins.bind(2, .Text(fd_word(plen)))?
+            ins.bind(3, .Int(nv))?
+            ins.bind(4, .Text(fd_word(slen)))?
+            assert fd_step(mut ins, mut db)? == .Done
+        }
+    }
+    checked_finish(move ins, mut db)?
+    if seeded is .Err(e) { fail e }
+}
+
+test "fast UPDATE single-int splice handles 96-byte stack and 97-byte heap boundary" {
+    provide { std.sys.MemFs } {
+        // 4 columns (id alias + pre + n + suf) => 5-byte record header.
+        // Keeping pre and suf <= 57 bytes ensures 1-byte serial types (2*len + 13 <= 127)
+        // so fd_update_row takes the single-SET integer fast path.
+        // Row 1: 5 + 42 + 0 + 41 = 88B (96B with 8B int: exact stack limit).
+        // Row 2: 5 + 42 + 0 + 42 = 89B (97B with 8B int: first heap-staged size).
+        // Row 3: 5 + 50 + 8 + 50 = 113B (106B when shrunk to 1B int: heap shrink, delta 7 > 3).
+        // Row 4: 5 + 50 + 0 + 0 = 55B (empty tail; 63B with 8B int).
+        let specs: [(i64, u64, i64, u64); 4] = [
+            (1, 42, 0, 41),
+            (2, 42, 0, 42),
+            (3, 50, std.i64.MAX, 50),
+            (4, 50, 0, 0),
+        ]
+        {
+            let db0 = Database.open_writer("/fast", "")?
+            defer Database.close(move db0)
+            fd_seed_splice_rows(mut db0, specs[0..4])?
+        }
+        let slow = Database.open_writer("/slow", "")?
+        defer Database.close(move slow)
+        slow.session.pager.fast_paths = false
+        fd_seed_splice_rows(mut slow, specs[0..4])?
+
+        // Writes with new_total <= 96 (never allocating s.insert.record.bytes), covering
+        // 0/1/3/6/8-byte widths and non-empty/empty tails.
+        let stack_ops: [(i64, i64); 7] = [
+            (1, std.i64.MAX),            // 88 -> 96 (8B, exact stack limit)
+            (1, 0),                      // 96 -> 88 (0B, delta 8 > 3)
+            (1, 500_000),                // 88 -> 91 (3B)
+            (1, 5),                      // 91 -> 89 (1B, delta 2; stack splice or in-place shrink)
+            (1, -140_737_488_355_328),   // 89 -> 94 (6B)
+            (1, std.i64.MAX),            // 94 -> 96 (8B)
+            (4, -0x0102_0304_0506_0708), // 55 -> 63 (8B, empty tail)
+        ]
+        // Heap-staged writes (new_total >= 97) and transitions back across 96.
+        let heap_ops: [(i64, i64); 5] = [
+            (2, std.i64.MIN),      // 89 -> 97 (8B, first heap-staged size)
+            (2, 0),                 // 97 -> 89 (0B, back to stack)
+            (2, 0x0102_0304_0506),  // 89 -> 95 (6B, stack)
+            (2, std.i64.MIN),       // 95 -> 97 (8B, heap)
+            (3, -7),                // 113 -> 106 (1B, heap shrink, delta 7 > 3)
+        ]
+
+        // Reopen so s.insert.record.bytes starts with zero capacity.
+        let fast = Database.open_writer("/fast", "")?
+        defer Database.close(move fast)
+        assert fast.session.insert.record.bytes.cap() == 0
+        let _ = fast.exec("BEGIN IMMEDIATE")?
+        let _ = slow.exec("BEGIN IMMEDIATE")?
+        // Disable class-histogram tracking on n so fd_update_row enters the !tracked single-SET fast path.
+        let _ = std.mem.replace(mut fast.session.facts.current, .Unavailable)
+        {
+            let uf = fast.prepare("UPDATE s SET n = ?1 WHERE id = ?2")?
+            let run_f = try {
+                for (id, nv) in stack_ops {
+                    fd_bind2(mut uf, .Int(nv), .Int(id))?
+                    assert fd_try(mut uf, mut fast)?
+                    assert fast.session.insert.record.bytes.cap() == 0
+                    assert fast.session.insert.cells.cap() == 0
+                }
+                for (id, nv) in heap_ops {
+                    fd_bind2(mut uf, .Int(nv), .Int(id))?
+                    assert fd_try(mut uf, mut fast)?
+                    assert fast.session.insert.record.bytes.cap() >= 97
+                    assert fast.session.insert.record.bytes.len() == 0
+                    assert fast.session.insert.cells.cap() == 0
+                }
+            }
+            checked_finish(move uf, mut fast)?
+            if run_f is .Err(e) { fail e }
+        }
+        {
+            let us = slow.prepare("UPDATE s SET n = ?1 WHERE id = ?2")?
+            let run_s = try {
+                for (id, nv) in stack_ops {
+                    fd_bind2(mut us, .Int(nv), .Int(id))?
+                    assert fd_step(mut us, mut slow)? == .Done
+                }
+                for (id, nv) in heap_ops {
+                    fd_bind2(mut us, .Int(nv), .Int(id))?
+                    assert fd_step(mut us, mut slow)? == .Done
+                }
+            }
+            checked_finish(move us, mut slow)?
+            if run_s is .Err(e) { fail e }
+        }
+
+        let cmp_sql = "SELECT group_concat(r, ',') FROM (SELECT id || ':' || length(pre) || ':' || pre || ':' || n || ':' || length(suf) || ':' || suf AS r FROM s ORDER BY id)"
+        assert fd_same(mut fast, mut slow, cmp_sql)?
+        assert fd_ok(mut fast)?
+        let _ = fast.exec("COMMIT")?
+        let _ = slow.exec("COMMIT")?
+        assert fd_same(mut fast, mut slow, cmp_sql)?
+        assert fd_ok(mut fast)?
+
+        // put_int_be_slice writes strictly w bytes without zeroing trailing bytes.
+        let width_cases: [(u64, i64); 6] = [
+            (1, -7), (2, 0x1234), (3, -500_000),
+            (4, std.i32.MIN.to_i64()), (6, 0x0102_0304_0506), (8, std.i64.MIN),
+        ]
+        for (w, v) in width_cases {
+            let buf = [0xa5u8; 16]
+            assert put_int_be_slice(mut buf[0..16], 3, v, w)
+            for k in 0..3u64 { assert buf[k] == 0xa5 }
+            for k in (3 + w)..16u64 { assert buf[k] == 0xa5 }
+            let want = std.bytes.Bytes.new()
+            tr_put_int(mut want, v, w)
+            assert buf[3..(3 + w)].eq(want.view_of())
+        }
+    }
+}
+
 test "fast UPDATE arithmetic matches SQLite, including NULL and i64 overflow" {
     provide { std.sys.MemFs } {
         let db = Database.open_writer("/db", "")?

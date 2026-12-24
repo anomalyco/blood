@@ -81,7 +81,7 @@ Blood's own packages lock to `refs/tags/vX.Y.Z`, so run `blood pkg update` after
 
 - `BLOOD_TOOLCHAIN_REPO=owner/repo`: the GitHub repository for compilers and Blood's own packages, normally `anomalyco/blood`. If it's unset, compiler downloads try `BLOOD_RELEASE_REPO`.
 - `BLOOD_PKG_OFFICIAL_REPO`: changes the official repository URL, keeping the release tag for `.Blood`. Use `https://` or a clone's full path.
-- `BLOOD_PKG_CACHE`: where fetched packages are kept, normally `~/.cache/blood/pkgs` (`%LOCALAPPDATA%\blood\pkgs` on Windows).
+- `BLOOD_PKG_CACHE`: package cache (outside checkout); default `~/.cache/blood/v1/pkgs` (`%LOCALAPPDATA%\blood\cache\v1\pkgs` on Windows).
 - `BLOOD_PKG_ALLOW_LOCAL=1`: for testing, lets packages you fetch depend on local `file://` repositories. Your own `deps` never need it.
 - `BLOOD_STD_STORE`: the precompiled standard library, normally the `std-store` folder beside `blood`. Outside a workspace with `std/package.blood` (and for single-file `blood run`), `0`, lowercase `off`/`none`, or blank turns it off with no `std` fallback until you unset it or set it to a `std-store` path. A path is ignored when `blood` switches versions (disabled values stay set).
 

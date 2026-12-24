@@ -282,7 +282,12 @@ function makeFakeCtx() {
   const ops = []
   const clips = []
   const clears = []
+  const transforms = []
   const stack = []
+  let ctm = [1, 0, 0, 1, 0, 0]
+  let activeClips = []
+  let saves = 0
+  let restores = 0
   const ctx = {
     fillStyle: '',
     strokeStyle: '',
@@ -299,26 +304,55 @@ function makeFakeCtx() {
     textAlign: '',
     font: '',
     setLineDash(dash) { ctx.lineDash = [...dash] },
-    setTransform() {},
+    setTransform(a = 1, b = 0, c = 0, d = 1, e = 0, f = 0) {
+      ctm = [a, b, c, d, e, f]
+    },
+    translate(x, y) {
+      transforms.push(['translate', x, y])
+      ctm = [
+        ctm[0], ctm[1], ctm[2], ctm[3],
+        ctm[4] + x * ctm[0] + y * ctm[2],
+        ctm[5] + x * ctm[1] + y * ctm[3],
+      ]
+    },
+    scale(sx, sy) {
+      transforms.push(['scale', sx, sy])
+      ctm = [ctm[0] * sx, ctm[1] * sx, ctm[2] * sy, ctm[3] * sy, ctm[4], ctm[5]]
+    },
     clearRect(x, y, w, h) { clears.push([x, y, w, h]) },
     beginPath() { ctx._path = null },
     rect(x, y, w, h) { ctx._path = { kind: 'rect', rect: [x, y, w, h], radii: null } },
-    clip() { if (ctx._path) clips.push(ctx._path) },
+    clip() {
+      if (ctx._path) {
+        clips.push(ctx._path)
+        activeClips.push(ctx._path)
+      }
+    },
     save() {
+      saves++
       stack.push({
-        globalAlpha: ctx.globalAlpha,
-        globalCompositeOperation: ctx.globalCompositeOperation,
-        shadowColor: ctx.shadowColor,
-        shadowBlur: ctx.shadowBlur,
-        shadowOffsetX: ctx.shadowOffsetX,
-        shadowOffsetY: ctx.shadowOffsetY,
-        filter: ctx.filter,
-        lineDash: [...ctx.lineDash],
+        state: {
+          globalAlpha: ctx.globalAlpha,
+          globalCompositeOperation: ctx.globalCompositeOperation,
+          shadowColor: ctx.shadowColor,
+          shadowBlur: ctx.shadowBlur,
+          shadowOffsetX: ctx.shadowOffsetX,
+          shadowOffsetY: ctx.shadowOffsetY,
+          filter: ctx.filter,
+          lineDash: [...ctx.lineDash],
+        },
+        ctm: [...ctm],
+        activeClips: [...activeClips],
       })
     },
     restore() {
+      restores++
       const top = stack.pop()
-      if (top) Object.assign(ctx, top)
+      if (top) {
+        Object.assign(ctx, top.state)
+        ctm = top.ctm
+        activeClips = top.activeClips
+      }
     },
     createLinearGradient(x0, y0, x1, y1) {
       const stops = []
@@ -358,9 +392,13 @@ function makeFakeCtx() {
         lineDash: [...ctx.lineDash],
       })
     },
-    fillText(text, x, y) {
+    fillText(...args) {
+      const [text, x, y] = args
       ops.push({
         op: 'text', text, x, y,
+        argCount: args.length,
+        ctm: [...ctm],
+        activeClips: [...activeClips],
         globalAlpha: ctx.globalAlpha,
         globalCompositeOperation: ctx.globalCompositeOperation,
         shadowBlur: ctx.shadowBlur,
@@ -372,7 +410,13 @@ function makeFakeCtx() {
       })
     },
   }
-  return { ctx, ops, clips, clears }
+  return {
+    ctx, ops, clips, clears, transforms,
+    get ctm() { return [...ctm] },
+    get activeClips() { return [...activeClips] },
+    get saves() { return saves },
+    get restores() { return restores },
+  }
 }
 
 const RESET_PAINT_STATE = {
@@ -1787,15 +1831,20 @@ function makeMockWindow() {
     [[-1, -1, 0, 0], null],
     [[-1, -1, 0, 0], null],
   ])
+  const runBox = { kind: 'rect', rect: [0, 0, 20, 12], radii: null }
   const lblCtx = makeFakeCtx()
   labels(lblCtx.ctx, runs, 200, 200, 1)
   assert.deepEqual(lblCtx.clips, [
-    { kind: 'roundRect', rect: [10, 20, 100, 50], radii: [4, 6, 8, 10] },
-    { kind: 'roundRect', rect: [-5, -10, 40, 30], radii: [8, 0, 0, 0] },
+    { kind: 'roundRect', rect: [10, 20, 100, 50], radii: [4, 6, 8, 10] }, runBox,
+    { kind: 'roundRect', rect: [-5, -10, 40, 30], radii: [8, 0, 0, 0] }, runBox,
+    runBox,
     hidden, hidden, hidden, hidden,
-    { kind: 'rect', rect: [10, 20, 30, 40], radii: null },
+    { kind: 'rect', rect: [10, 20, 30, 40], radii: null }, runBox,
     hidden, hidden,
   ])
+  assert.equal(lblCtx.ops.length, 4)
+  assert.ok(lblCtx.ops.every(o => o.argCount === 3))
+  assert.equal(lblCtx.saves, lblCtx.restores)
   const runsNoClips = readRuns(runBuf, 256, 1, 0, textBytes.length, null, 1)
   assert.deepEqual([runsNoClips[0].bounds, runsNoClips[0].radii], [[-1, -1, 0, 0], null])
   const runsTrunc = readRuns(runBuf, 256, 1, 0, textBytes.length, new Uint8Array(8), 1)
@@ -1829,7 +1878,9 @@ function makeMockWindow() {
   const bandedCtx = makeFakeCtx()
   labels(bandedCtx.ctx, bandedRuns, 200, 200, 1)
   assert.deepEqual(bandedCtx.clips, [
+    runBox,
     { kind: 'roundRect', rect: [10, 20, 100, 50], radii: [4, 6, 8, 10] },
+    runBox,
   ])
 
   // Banded indexed runs carry presentation scale in clip lane 2 (matching ui_run_scale in
@@ -1874,6 +1925,7 @@ function makeMockWindow() {
   })
   const scaledRuns = readRuns(scaleBuf, 256, scaleCases.length, 0, textBytes.length, clipBytes, slotSpecs.length)
   assert.deepEqual(scaledRuns.map(r => r.size), scaleCases.map(c => c.wantSize))
+  assert.ok(scaledRuns.every(r => r.scaleY === 1))
   // Screen-space rect, shift, and clip bounds are not rescaled by readRuns.
   assert.deepEqual([scaledRuns[3].x, scaledRuns[3].y, scaledRuns[3].w, scaledRuns[3].h], [15, 18, 4, 10])
   assert.deepEqual([scaledRuns[4].x, scaledRuns[4].y, scaledRuns[4].w, scaledRuns[4].h], [15, 18, 4, 10])
@@ -1898,9 +1950,249 @@ function makeMockWindow() {
     [19, 23, 'right', `400 ${16 * Math.fround(0.97)}px system-ui,sans-serif`],
     [17, 23, 'center', '400 24px system-ui,sans-serif'],
   ])
+  assert.deepEqual(scaleCtx.ops.map(o => o.argCount), [3, 3, 3])
+  assert.deepEqual(scaleCtx.transforms, [])
+  const scaledRunBox = { kind: 'rect', rect: [15, 18, 4, 10], radii: null }
   assert.deepEqual(scaleCtx.clips, [
+    scaledRunBox,
+    scaledRunBox,
     { kind: 'roundRect', rect: [10, 20, 100, 50], radii: [4, 6, 8, 10] },
+    scaledRunBox,
   ])
+
+  // Banded indexed runs carry total vertical presentation scale in clip lane 3 (RUN.clip + 12),
+  // matching ui_run_scale_y in pkg/ui/ui_clips.h; zero, negative, and non-finite inherit lane 2.
+  const bandedFlag = RUN_CLIP_INDEX | RUN_BANDED
+  const f32MinSub = 2 ** -149
+  const f32Max = (2 - 2 ** -23) * 2 ** 127
+  const scaleYCases = [
+    { align: bandedFlag, slot: NO_CLIP, lane2: 0.5, lane3: 2, wantSize: 8, wantScaleY: 4 },
+    { align: bandedFlag | 1, slot: 0, lane2: 2, lane3: 1, wantSize: 32, wantScaleY: 0.5 },
+    { align: bandedFlag | 2, slot: NO_CLIP, lane2: 0, lane3: 1.25, wantSize: 16, wantScaleY: 1.25 },
+    {
+      align: bandedFlag, slot: NO_CLIP, lane2: 0.9, lane3: 1.2,
+      wantSize: 16 * Math.fround(0.9), wantScaleY: Math.fround(1.2) / Math.fround(0.9),
+    },
+    { align: bandedFlag, slot: NO_CLIP, lane2: NaN, lane3: 1.5, wantSize: 16, wantScaleY: 1.5 },
+    { align: bandedFlag, slot: NO_CLIP, lane2: 1.5, lane3: 1.5, wantSize: 24, wantScaleY: 1 },
+    { align: bandedFlag, slot: NO_CLIP, lane2: 1.5, lane3: 0, wantSize: 24, wantScaleY: 1 },
+    { align: bandedFlag, slot: NO_CLIP, lane2: 1.5, lane3: -0, wantSize: 24, wantScaleY: 1 },
+    { align: bandedFlag, slot: NO_CLIP, lane2: 1.5, lane3: -2, wantSize: 24, wantScaleY: 1 },
+    { align: bandedFlag, slot: NO_CLIP, lane2: 1.5, lane3: NaN, wantSize: 24, wantScaleY: 1 },
+    { align: bandedFlag, slot: NO_CLIP, lane2: 1.5, lane3: Infinity, wantSize: 24, wantScaleY: 1 },
+    { align: bandedFlag, slot: NO_CLIP, lane2: 1.5, lane3: -Infinity, wantSize: 24, wantScaleY: 1 },
+    {
+      align: bandedFlag, slot: NO_CLIP, lane2: f32MinSub, lane3: f32Max,
+      wantSize: 16 * f32MinSub, wantScaleY: f32Max / f32MinSub,
+    },
+    {
+      align: bandedFlag, slot: NO_CLIP, lane2: f32Max, lane3: f32MinSub,
+      wantSize: 16 * f32Max, wantScaleY: f32MinSub / f32Max,
+    },
+    { align: RUN_CLIP_INDEX, slot: 0, lane2: 2, lane3: 3, wantSize: 16, wantScaleY: 1 },
+    { align: RUN_BANDED, inlineClip: [1, 2, 2.5, 9], wantSize: 16, wantScaleY: 1 },
+    { align: 0, inlineClip: [10, 20, 80, 30], wantSize: 16, wantScaleY: 1 },
+  ]
+  const syBuf = new ArrayBuffer(256 + scaleYCases.length * STRIDE.run)
+  new Uint8Array(syBuf, 0, textBytes.length).set(textBytes)
+  const sydv = new DataView(syBuf)
+  scaleYCases.forEach((spec, i) => {
+    const p = 256 + i * STRIDE.run
+    sydv.setFloat32(p + RUN.rect, 12, true)
+    sydv.setFloat32(p + RUN.rect + 4, 20.25, true)
+    sydv.setFloat32(p + RUN.rect + 8, 40, true)
+    sydv.setFloat32(p + RUN.rect + 12, 10, true)
+    if (spec.inlineClip) {
+      spec.inlineClip.forEach((v, k) => sydv.setFloat32(p + RUN.clip + k * 4, v, true))
+    } else {
+      sydv.setUint32(p + RUN.clip, spec.slot, true)
+      sydv.setUint32(p + RUN.clip + 4, 0, true)
+      sydv.setFloat32(p + RUN.clip + 8, spec.lane2, true)
+      sydv.setFloat32(p + RUN.clip + 12, spec.lane3, true)
+    }
+    sydv.setUint32(p + RUN.byteOff, 0, true)
+    sydv.setUint32(p + RUN.byteLen, 2, true)
+    sydv.setUint16(p + RUN.sizeMilli, 16 * 16, true)
+    sydv.setUint8(p + RUN.align, spec.align)
+  })
+  const syRuns = readRuns(
+    syBuf, 256, scaleYCases.length, 0, textBytes.length, clipBytes, slotSpecs.length,
+  )
+  assert.deepEqual(syRuns.map(r => r.size), scaleYCases.map(c => c.wantSize))
+  assert.deepEqual(syRuns.map(r => r.scaleY), scaleYCases.map(c => c.wantScaleY))
+
+  // Distinct lane 3 translates to pixel-snapped cy, scales Y, calls 3-arg fillText at y = 0,
+  // clips in screen space beforehand, and restores before the next run.
+  const syCtx = makeFakeCtx()
+  const clipCtms = []
+  const origSyClip = syCtx.ctx.clip
+  syCtx.ctx.clip = () => {
+    clipCtms.push(syCtx.ctm)
+    return origSyClip()
+  }
+  const syDrawn = [
+    syRuns[0], syRuns[5], syRuns[1], syRuns[2],
+    syRuns[6], syRuns[8], syRuns[9], syRuns[10], syRuns[11],
+  ]
+  const dpr = 2
+  const wantCy = Math.round((20.25 + 10 / 2) * dpr) / dpr
+  labels(syCtx.ctx, syDrawn, 200, 200, dpr)
+  assert.deepEqual(syCtx.transforms, [
+    ['translate', 0, wantCy], ['scale', 1, 4],
+    ['translate', 0, wantCy], ['scale', 1, 0.5],
+    ['translate', 0, wantCy], ['scale', 1, 1.25],
+  ])
+  const baseCtm = [dpr, 0, 0, dpr, 0, 0]
+  assert.ok(clipCtms.length > 0 && clipCtms.every(m => m.join(',') === baseCtm.join(',')))
+  assert.deepEqual(syCtx.ops.map(o => [o.argCount, o.x, o.y, o.ctm]), [
+    [3, 12, 0, [dpr, 0, 0, dpr * 4, 0, dpr * wantCy]],
+    [3, 12, wantCy, baseCtm],
+    [3, 32, 0, [dpr, 0, 0, dpr * 0.5, 0, dpr * wantCy]],
+    [3, 52, 0, [dpr, 0, 0, dpr * 1.25, 0, dpr * wantCy]],
+    [3, 12, wantCy, baseCtm],
+    [3, 12, wantCy, baseCtm],
+    [3, 12, wantCy, baseCtm],
+    [3, 12, wantCy, baseCtm],
+    [3, 12, wantCy, baseCtm],
+  ])
+  const syBox = { kind: 'rect', rect: [12, 20.25, 40, 10], radii: null }
+  assert.deepEqual(syCtx.ops[0].activeClips, [syBox])
+  assert.deepEqual(syCtx.ops[2].activeClips, [
+    { kind: 'roundRect', rect: [10, 20, 100, 50], radii: [4, 6, 8, 10] },
+    syBox,
+  ])
+  assert.deepEqual(syCtx.ctm, baseCtm)
+  assert.deepEqual(syCtx.activeClips, [])
+  assert.equal(syCtx.saves, syDrawn.length)
+  assert.equal(syCtx.restores, syDrawn.length)
+
+  // Run-box clipping: NO_CLIP, wider, rounded, partial, narrower/equal (no redundant clip),
+  // f64 right-edge overflow, cancellation, and rounded-endpoint ties all clip cleanly.
+  const mkClipRun = (overrides = {}) => ({
+    text: 'overflowing label', face: 0, size: 12, align: 0, overlay: false, ink: '#fff',
+    x: 10, y: 20, w: 30, h: 12, bounds: [0, 0, 0, 0], radii: null, band: 0, ...overrides,
+  })
+  const box = { kind: 'rect', rect: [10, 20, 30, 12], radii: null }
+  const clipRuns = [
+    mkClipRun({ bounds: [0, 0, 0, 0] }),
+    mkClipRun({ bounds: [0, 0, 100, 100] }),
+    mkClipRun({ bounds: [0, 0, 100, 100], radii: [8, 6, 4, 2] }),
+    mkClipRun({ bounds: [10, 20, 30, 12] }),
+    mkClipRun({ bounds: [12, 22, 20, 8] }),
+    mkClipRun({ bounds: [12, 22, 20, 8], radii: [3, 3, 3, 3] }),
+    mkClipRun({ bounds: [12, 22, 29, 8] }),
+    mkClipRun({ bounds: [12, 22, 20, 11] }),
+    mkClipRun({ bounds: [9, 22, 20, 8] }),
+    mkClipRun({ bounds: [12, 19, 20, 8] }),
+    mkClipRun({ x: 1e308, y: 0, w: 1e308, h: 10, bounds: [1.5e308, 0, 1e308, 10] }),
+    // Exact f32 cancellation: run ends at 0, parent ends at 48, yet w - (b0 - x) rounds to 128.
+    mkClipRun({ x: -(2 ** 60), y: 0, w: 2 ** 60, h: 10, bounds: [-80, 0, 128, 10] }),
+    // Exact f32 endpoint tie: both sums round to 2**60, yet parent extends 1 past the run.
+    mkClipRun({ x: 2 ** 60, y: 0, w: 1, h: 10, bounds: [2 ** 60, 0, 2, 10] }),
+    // Same tie with parent strictly narrower skips the extra clip.
+    mkClipRun({ x: 2 ** 60, y: 0, w: 2, h: 10, bounds: [2 ** 60, 0, 1, 10] }),
+    // Vertical cancellation check (same rule on Y).
+    mkClipRun({ x: 0, y: -(2 ** 60), w: 10, h: 2 ** 60, bounds: [0, -80, 10, 128] }),
+  ]
+  const rcCtx = makeFakeCtx()
+  labels(rcCtx.ctx, clipRuns, 200, 200, 1)
+  assert.ok(rcCtx.ops.every(o => o.argCount === 3))
+  assert.deepEqual(rcCtx.ops.map(o => o.activeClips), [
+    [box],
+    [{ kind: 'rect', rect: [0, 0, 100, 100], radii: null }, box],
+    [{ kind: 'roundRect', rect: [0, 0, 100, 100], radii: [8, 6, 4, 2] }, box],
+    [{ kind: 'rect', rect: [10, 20, 30, 12], radii: null }],
+    [{ kind: 'rect', rect: [12, 22, 20, 8], radii: null }],
+    [{ kind: 'roundRect', rect: [12, 22, 20, 8], radii: [3, 3, 3, 3] }],
+    [{ kind: 'rect', rect: [12, 22, 29, 8], radii: null }, box],
+    [{ kind: 'rect', rect: [12, 22, 20, 11], radii: null }, box],
+    [{ kind: 'rect', rect: [9, 22, 20, 8], radii: null }, box],
+    [{ kind: 'rect', rect: [12, 19, 20, 8], radii: null }, box],
+    [
+      { kind: 'rect', rect: [1.5e308, 0, 1e308, 10], radii: null },
+      { kind: 'rect', rect: [1e308, 0, 1e308, 10], radii: null },
+    ],
+    [
+      { kind: 'rect', rect: [-80, 0, 128, 10], radii: null },
+      { kind: 'rect', rect: [-(2 ** 60), 0, 2 ** 60, 10], radii: null },
+    ],
+    [
+      { kind: 'rect', rect: [2 ** 60, 0, 2, 10], radii: null },
+      { kind: 'rect', rect: [2 ** 60, 0, 1, 10], radii: null },
+    ],
+    [{ kind: 'rect', rect: [2 ** 60, 0, 1, 10], radii: null }],
+    [
+      { kind: 'rect', rect: [0, -80, 10, 128], radii: null },
+      { kind: 'rect', rect: [0, -(2 ** 60), 10, 2 ** 60], radii: null },
+    ],
+  ])
+  assert.deepEqual(rcCtx.activeClips, [])
+
+  // Empty, non-positive, and non-finite run boxes never save, clip, or paint.
+  const badBoxes = [
+    { w: 0 }, { h: 0 }, { w: -5 }, { h: -1 }, { w: NaN }, { h: NaN },
+    { w: Infinity }, { h: Infinity }, { w: -Infinity }, { h: -Infinity },
+    { x: NaN }, { x: Infinity }, { x: -Infinity },
+    { y: NaN }, { y: Infinity }, { y: -Infinity },
+  ]
+  const badRuns = badBoxes.map((b, i) => mkClipRun({ ...b, band: i % 2 === 0 ? 1 : 0 }))
+  for (const band of [-1, 0, 1]) {
+    const bc = makeFakeCtx()
+    labels(bc.ctx, badRuns, 200, 200, 1, 'all', true, band)
+    assert.deepEqual([bc.ops.length, bc.clips.length, bc.saves, bc.restores], [0, 0, 0, 0])
+  }
+  // Ordered path: scanRuns ignores badRuns' alternating bands, so info.ordered stays true.
+  const orderedCtx = makeFakeCtx()
+  labels(orderedCtx.ctx, [
+    mkClipRun({ text: 'b0', band: 0 }),
+    ...badRuns,
+    mkClipRun({ text: 'b2', band: 2 }),
+  ], 200, 200, 1)
+  assert.deepEqual(orderedCtx.ops.map(o => o.text), ['b0', 'b2'])
+  assert.deepEqual([orderedCtx.saves, orderedCtx.restores], [2, 2])
+  // Bucketed path: descending valid bands force bucketRunsByBand.
+  const mixedCtx = makeFakeCtx()
+  labels(mixedCtx.ctx, [
+    mkClipRun({ text: 'b2', band: 2 }),
+    ...badRuns,
+    mkClipRun({ text: 'b0', band: 0 }),
+  ], 200, 200, 1)
+  assert.deepEqual(mixedCtx.ops.map(o => o.text), ['b0', 'b2'])
+  assert.deepEqual([mixedCtx.saves, mixedCtx.restores], [2, 2])
+
+  // Shifted runs decoded via readRuns clip to [rect.x + shift.x, rect.y + shift.y, w, h].
+  // Scrolled fields widen rect.w to cover the viewport clip; non-finite shift is dropped today
+  // (native hosts coerce it to 0; left for follow-up).
+  const shiftSpecs = [
+    { rect: [10, 4, 120, 16], shift: [-40, 0], clip: [10, 4, 50, 16] },
+    { rect: [10, 4, 50, 16], shift: [-20, 2], clip: [0, 0, 100, 40] },
+    { rect: [10, 4, 50, 16], shift: [NaN, 0], clip: [0, 0, 0, 0] },
+    { rect: [10, 4, 50, 16], shift: [0, Infinity], clip: [0, 0, 0, 0] },
+  ]
+  const shBuf = new ArrayBuffer(256 + shiftSpecs.length * STRIDE.run)
+  new Uint8Array(shBuf, 0, textBytes.length).set(textBytes)
+  const shdv = new DataView(shBuf)
+  shiftSpecs.forEach((spec, i) => {
+    const p = 256 + i * STRIDE.run
+    spec.rect.forEach((v, k) => shdv.setFloat32(p + RUN.rect + k * 4, v, true))
+    spec.clip.forEach((v, k) => shdv.setFloat32(p + RUN.clip + k * 4, v, true))
+    shdv.setFloat32(p + RUN.shift, spec.shift[0], true)
+    shdv.setFloat32(p + RUN.shift + 4, spec.shift[1], true)
+    shdv.setUint32(p + RUN.byteOff, 0, true)
+    shdv.setUint32(p + RUN.byteLen, 2, true)
+    shdv.setUint16(p + RUN.sizeMilli, 12 * 16, true)
+  })
+  const shRuns = readRuns(shBuf, 256, shiftSpecs.length, 0, textBytes.length)
+  const shCtx = makeFakeCtx()
+  labels(shCtx.ctx, shRuns, 200, 200, 1)
+  assert.deepEqual(shCtx.ops.map(o => [o.argCount, o.x, o.y, o.activeClips]), [
+    [3, -30, 12, [{ kind: 'rect', rect: [10, 4, 50, 16], radii: null }]],
+    [3, -10, 14, [
+      { kind: 'rect', rect: [0, 0, 100, 40], radii: null },
+      { kind: 'rect', rect: [-10, 6, 50, 16], radii: null },
+    ]],
+  ])
+  assert.deepEqual([shCtx.saves, shCtx.restores], [2, 2])
 }
 
 // 20. render.js WebGPU shapePass (staging, growth, destroy) and overlayDirty transitions (WebGPU + Canvas 2D).
@@ -2539,7 +2831,9 @@ function makeMockWindow() {
   ], 100, 100, 1)
   assert.deepEqual(lc.clips, [
     { kind: 'roundRect', rect: [1, 2, 30, 20], radii: [4, 0, 0, 0] },
+    { kind: 'rect', rect: [0, 0, 20, 12], radii: null },
     { kind: 'rect', rect: [1, 2, 30, 20], radii: null },
+    { kind: 'rect', rect: [0, 0, 20, 12], radii: null },
   ])
 }
 
@@ -5969,6 +6263,16 @@ function makeMockWindow() {
       setTransform(a, b, c, d, e, f) {
         view.a = a; view.b = b; view.c = c; view.d = d; view.e = e; view.f = f
       },
+      translate(x, y) {
+        view.e += x * view.a + y * view.c
+        view.f += x * view.b + y * view.d
+      },
+      scale(sx, sy) {
+        view.a *= sx
+        view.b *= sx
+        view.c *= sy
+        view.d *= sy
+      },
       clearRect(x, y, w, h) {
         const { w: cw, h: ch, px } = syncBuf()
         const [dx, dy, dw, dh] = devRect(x, y, w, h)
@@ -6026,12 +6330,14 @@ function makeMockWindow() {
         paintDevRect(dx, dy, dw, dh, parseColor(ctx.fillStyle))
       },
       stroke() {},
-      fillText(text, x, y, maxWidth) {
+      fillText(...args) {
+        assert.equal(args.length, 3, 'fillText must omit maxWidth')
+        const [text, x, y] = args
         const color = parseColor(ctx.fillStyle)
         if (!color) return
         const fm = /([0-9.]+)px/.exec(ctx.font || '')
         const size = fm ? parseFloat(fm[1]) : 12
-        const w = maxWidth ?? 10
+        const w = text.length * size
         let x0 = x
         if (ctx.textAlign === 'center') x0 = x - w / 2
         else if (ctx.textAlign === 'right') x0 = x - w
@@ -6246,6 +6552,58 @@ function makeMockWindow() {
       if (origGpu) Object.defineProperty(globalThis.navigator, 'gpu', origGpu)
       else delete globalThis.navigator.gpu
     }
+  }
+
+  // --- 30d1. Overflowing text is clipped to the run box intersected with bounds ---
+  {
+    const pxCanvas = makePixelCanvas(60, 40)
+    const pxCtx = pxCanvas.getContext('2d')
+    const mkPxRun = (overrides = {}) => ({
+      text: 'ABCDEFGHIJ', face: 0, size: 10, align: 0, overlay: false,
+      ink: 'rgba(255,0,0,1)', x: 10, y: 10, w: 20, h: 8,
+      bounds: [0, 0, 0, 0], radii: null, band: 0, ...overrides,
+    })
+    const assertRed = (x, y) => assert.deepEqual(pixelAt(pxCanvas, x, y), RED)
+    for (const bounds of [[0, 0, 0, 0], [0, 0, 60, 40]]) {
+      for (const align of [0, 1, 2]) {
+        labels(pxCtx, [mkPxRun({ bounds, align })], 60, 40, 1)
+        assertRed(10, 10)
+        assertRed(29, 17)
+        assertTransparent(pxCanvas, 9, 14)
+        assertTransparent(pxCanvas, 30, 14)
+        assertTransparent(pxCanvas, 20, 9)
+        assertTransparent(pxCanvas, 20, 18)
+      }
+    }
+    // Narrower bounds tighten the clip inside the run box.
+    labels(pxCtx, [mkPxRun({ bounds: [14, 12, 10, 4] })], 60, 40, 1)
+    assertRed(14, 12)
+    assertRed(23, 15)
+    assertTransparent(pxCanvas, 13, 14)
+    assertTransparent(pxCanvas, 24, 14)
+    assertTransparent(pxCanvas, 18, 11)
+    assertTransparent(pxCanvas, 18, 16)
+    // Disjoint bounds clip out all pixels.
+    labels(pxCtx, [mkPxRun({ bounds: [40, 10, 10, 8] })], 60, 40, 1)
+    assertTransparent(pxCanvas, 20, 14)
+    assertTransparent(pxCanvas, 45, 14)
+    // scaleY stretches glyphs (6px * 2 = 12px) while the run-box clip stays at h = 8.
+    labels(pxCtx, [mkPxRun({ size: 6, scaleY: 2 })], 60, 40, 1)
+    assertRed(20, 10)
+    assertRed(20, 17)
+    assertTransparent(pxCanvas, 20, 9)
+    assertTransparent(pxCanvas, 20, 18)
+    assertTransparent(pxCanvas, 30, 14)
+    // Shifted runs: widened scrolled field fills its viewport; un-widened clips at x + w.
+    labels(pxCtx, [mkPxRun({ x: -20, w: 80, h: 10, bounds: [10, 10, 20, 10] })], 60, 40, 1)
+    assertRed(10, 14)
+    assertRed(29, 14)
+    assertTransparent(pxCanvas, 9, 14)
+    assertTransparent(pxCanvas, 30, 14)
+    labels(pxCtx, [mkPxRun({ x: -5, w: 20, h: 10, bounds: [0, 0, 60, 40] })], 60, 40, 1)
+    assertRed(0, 14)
+    assertRed(14, 14)
+    assertTransparent(pxCanvas, 15, 14)
   }
 
   // --- 30d2. Pre-bucketed Canvas 2D interleaved bands, stable ties, and suppression ---

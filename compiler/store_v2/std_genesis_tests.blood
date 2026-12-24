@@ -2211,13 +2211,21 @@ test "reset_stale_backing stays recoverable across every crash cut" {
     }
 }
 
-/// Shared state tracking whether `sync_dir_os` ran before mutating `backing`.
+@derive(Copy)
+priv enum BackingRemovePhase { Removed, Synced }
+
+/// Shared state tracking whether `sync_dir_os` ran before mutating `backing`,
+/// and again between removing `backing` and renaming `HEAD`.
 priv shareable service SgSyncOrder {
     fn reset(dir: str)
     fn note_sync(dir: str)
     fn note_touch(path: str)
+    fn note_remove(path: str)
+    fn note_rename(to: str)
     fn saw_sync_before_touch() -> bool
     fn saw_touch_without_sync() -> bool
+    fn saw_sync_before_head() -> bool
+    fn saw_head_without_remove_sync() -> bool
 }
 
 priv struct SgSyncOrderState {
@@ -2225,6 +2233,9 @@ priv struct SgSyncOrderState {
     priv synced: bool = false
     priv sync_before_touch: bool = false
     priv touch_without_sync: bool = false
+    priv remove_phase: Option<BackingRemovePhase> = .None
+    priv sync_before_head: bool = false
+    priv head_without_remove_sync: bool = false
 }
 
 priv layer SgSyncOrderStore(): SgSyncOrder {
@@ -2237,13 +2248,32 @@ priv layer SgSyncOrderStore(): SgSyncOrder {
     }
     fn note_sync(dir: str) {
         std.sync.Shared.with_mutex<SgSyncOrderState, ()>(state, { mut s: SgSyncOrderState =>
-            if dir == s.target_dir { s.synced = true }
+            if dir == s.target_dir {
+                s.synced = true
+                if s.remove_phase is .Some(.Removed) { s.remove_phase = .Some(.Synced) }
+            }
         })
     }
     fn note_touch(path: str) {
         std.sync.Shared.with_mutex<SgSyncOrderState, ()>(state, { mut s: SgSyncOrderState =>
             if path == "${s.target_dir}/backing" {
                 if s.synced { s.sync_before_touch = true } else { s.touch_without_sync = true }
+            }
+        })
+    }
+    fn note_remove(path: str) {
+        std.sync.Shared.with_mutex(state, { mut s: SgSyncOrderState =>
+            if path == "${s.target_dir}/backing" { s.remove_phase = .Some(.Removed) }
+        })
+    }
+    fn note_rename(to: str) {
+        std.sync.Shared.with_mutex(state, { mut s: SgSyncOrderState =>
+            if to == "${s.target_dir}/HEAD" {
+                match s.remove_phase {
+                    .None => ()
+                    .Some(.Removed) => s.head_without_remove_sync = true
+                    .Some(.Synced) => s.sync_before_head = true
+                }
             }
         })
     }
@@ -2257,6 +2287,14 @@ priv layer SgSyncOrderStore(): SgSyncOrder {
             state, { mut s: SgSyncOrderState => s.touch_without_sync },
         )
     }
+    fn saw_sync_before_head() -> bool {
+        std.sync.Shared.with_mutex(state, { mut s: SgSyncOrderState => s.sync_before_head })
+    }
+    fn saw_head_without_remove_sync() -> bool {
+        std.sync.Shared.with_mutex(
+            state, { mut s: SgSyncOrderState => s.head_without_remove_sync },
+        )
+    }
 }
 
 priv layer SgSyncOrderFs: std.sys.Fs needs { std.sys.Fs, SgSyncOrder } {
@@ -2267,9 +2305,11 @@ priv layer SgSyncOrderFs: std.sys.Fs needs { std.sys.Fs, SgSyncOrder } {
     fn remove(path: str) fails { std.sys.IoError } {
         SgSyncOrder.note_touch(path)
         std.sys.Fs.remove(path)?
+        SgSyncOrder.note_remove(path)
     }
     fn rename(from: str, to: str) fails { std.sys.IoError } {
         SgSyncOrder.note_touch(to)
+        SgSyncOrder.note_rename(to)
         std.sys.Fs.rename(from, to)?
     }
     fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
@@ -2277,6 +2317,35 @@ priv layer SgSyncOrderFs: std.sys.Fs needs { std.sys.Fs, SgSyncOrder } {
         std.sys.Fs.link_os(from, to)?
     }
     ..
+}
+
+/// Publish a genesis-backed gen-1 store at `dir`, cut `reset_stale_backing` at
+/// `stop`, and return whether the cut left `HEAD` at generation 0 with a
+/// leftover `$dir/backing` pack.
+priv fn cut_reset_with_backing(
+    dir: str,
+    key1: blood_core.ContentDigest,
+    key2: blood_core.ContentDigest,
+    target: blood_core.DefId,
+    stop: u64,
+) -> bool needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError, Demand } {
+    let setup = Cuts {}
+    initialize(dir, 7, "main", mut setup)?
+    let session = recover_tip(dir)?
+    let .Ok(_) = session.prepare_genesis(
+        open_fixture(key1, 29)?, [k2_create(0, "x", [1], [.Bound(target)])],
+    )? else { fail damaged() }
+    session.publish(mut setup)?
+    let cut = Cuts { stop }
+    let stopped = try {
+        let _ = session.reset_stale_backing(key2, 7, "main", mut cut)?
+        false
+    } catch {
+        DiskFault.Interrupted => true
+        _ => ?
+    }
+    stopped && disk_anchor(dir)?.fence.generation.value == 0
+        && std.sys.Fs.exists("$dir/backing")?
 }
 
 test "reset_stale_backing blocks pre-reset reanchor and clears backing on compact" {
@@ -2422,8 +2491,9 @@ test "reset_stale_backing blocks pre-reset reanchor and clears backing on compac
             assert !rec_div.view().knows(snap_x)
 
             // 4. Cutting reset after HEAD rename (before dir sync) leaves HEAD at gen 0
-            //    and `$dir/backing` present; the next gen 0 -> 1 publish must sync `dir`
-            //    before touching the leftover `$dir/backing`.
+            //    and `$dir/backing` present; the next gen 0 -> 1 publish or checkpoint
+            //    must sync `dir` before touching the leftover `$dir/backing`, and when
+            //    discarding it, sync `dir` again before renaming `HEAD`.
             let mdir = "/sr-measure"
             initialize(mdir, 7, "main", mut cuts)?
             let ms = recover_tip(mdir)?
@@ -2436,24 +2506,7 @@ test "reset_stale_backing blocks pre-reset reanchor and clears backing on compac
             let hit_unsettled = false
             for stop in 1..=measure.steps {
                 let ldir = "/sr-left-$stop"
-                let setup = Cuts {}
-                initialize(ldir, 7, "main", mut setup)?
-                let ls = recover_tip(ldir)?
-                let .Ok(_) = ls.prepare_genesis(
-                    open_fixture(key1, 29)?, [k2_create(0, "x", [1], [.Bound(target)])],
-                )? else { fail damaged() }
-                ls.publish(mut setup)?
-                let cut = Cuts { stop }
-                let stopped = try {
-                    let _ = ls.reset_stale_backing(key2, 7, "main", mut cut)?
-                    false
-                } catch {
-                    DiskFault.Interrupted => true
-                    _ => ?
-                }
-                if stopped && disk_anchor(ldir)?.fence.generation.value == 0
-                    && std.sys.Fs.exists("$ldir/backing")?
-                {
+                if cut_reset_with_backing(ldir, key1, key2, target, stop)? {
                     hit_unsettled = true
                     let after_crash = recover_tip(ldir)?
                     let g2 = StdGenesis.open("/sr-c2", key2, 29)?
@@ -2467,6 +2520,50 @@ test "reset_stale_backing blocks pre-reset reanchor and clears backing on compac
                     }
                     assert SgSyncOrder.saw_sync_before_touch()
                     assert !SgSyncOrder.saw_touch_without_sync()
+
+                    // 4b. Unbacked `install_with` discards the leftover pack and syncs
+                    //     `dir` both before unlinking it and before renaming `HEAD`.
+                    let plain_dir = "/sr-left-plain-$stop"
+                    assert cut_reset_with_backing(plain_dir, key1, key2, target, stop)?
+                    let plain = recover_tip(plain_dir)?
+                    let .Ok(_) = plain.prepare(
+                        plain.current(), [k2_create(0, "y", [2], [])],
+                    )? else { fail damaged() }
+                    SgSyncOrder.reset(plain_dir)
+                    provide { SgSyncOrderFs } {
+                        let fin = Cuts {}
+                        plain.publish(mut fin)?
+                    }
+                    assert SgSyncOrder.saw_sync_before_touch()
+                    assert !SgSyncOrder.saw_touch_without_sync()
+                    assert SgSyncOrder.saw_sync_before_head()
+                    assert !SgSyncOrder.saw_head_without_remove_sync()
+                    assert !std.sys.Fs.exists("$plain_dir/backing")?
+                    assert disk_anchor(plain_dir)?.fence.generation.value == 1
+                    let plain_rec = recover_tip(plain_dir)?
+                    plain_rec.audit()?
+
+                    // 4c. `swap_checkpoint` (`commit_checkpoint_parts` with `at_genesis`)
+                    //     likewise syncs `dir` before unlinking and before renaming `HEAD`.
+                    let ckpt_dir = "/sr-left-ckpt-$stop"
+                    assert cut_reset_with_backing(ckpt_dir, key1, key2, target, stop)?
+                    let ckpt = recover(ckpt_dir)?
+                    let .Ok(_) = ckpt.prepare(
+                        ckpt.current(), [k2_create(0, "z", [3], [])],
+                    )? else { fail damaged() }
+                    SgSyncOrder.reset(ckpt_dir)
+                    provide { SgSyncOrderFs } {
+                        let fin = Cuts {}
+                        swap_checkpoint(mut ckpt, true, mut fin)?
+                    }
+                    assert SgSyncOrder.saw_sync_before_touch()
+                    assert !SgSyncOrder.saw_touch_without_sync()
+                    assert SgSyncOrder.saw_sync_before_head()
+                    assert !SgSyncOrder.saw_head_without_remove_sync()
+                    assert !std.sys.Fs.exists("$ckpt_dir/backing")?
+                    assert disk_anchor(ckpt_dir)?.fence.generation.value == 1
+                    let ckpt_rec = recover_tip(ckpt_dir)?
+                    ckpt_rec.audit()?
                 }
             }
             assert hit_unsettled
@@ -2791,6 +2888,137 @@ test "stage_private_pack_copy strips 0755 bits and propagates non-permissive set
         assert got_ebadf
         for entry in std.sys.Fs.list(dir)? {
             assert !entry.name.starts_with(".dst.pack.blood-tmp-")
+        }
+    }
+}
+
+/// Forwarding `std.sys.Fs` wrapper that fails `sync_dir_os` on `target_dir`
+/// once its leftover `backing` entry has been removed, simulating a failed
+/// directory sync right after `discard_backing` unlinks the pack.
+priv layer Fs.FailSyncWhenBackingGone(target_dir: str): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let path = dir.display_safe()
+        if path == target_dir && !std.sys.Fs.exists("$target_dir/backing")? {
+            fail std.sys.io_of(std.os.EIO, path)
+        }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+/// Initialize `dir` and crash its first backed publish at `Cuts { stop: 1 }`,
+/// leaving `HEAD` at generation 0 with an orphan `$dir/backing` pack.
+priv fn seed_orphan_backing(dir: str, cache: str, tag: [u8])
+needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError, Demand } {
+    let cuts = Cuts {}
+    initialize(dir, 7, "main", mut cuts)?
+    let s = recover_tip(dir)?
+    let library = blood_core.DraftId { index: 1 }
+    let shared: Set<blood_core.DraftId> = []
+    let _ = shared.insert(library)
+    let batch: Vec<blood_core.EditOp> = [
+        k2_create(0, "main", [1], [.Local(library)]),
+        k2_create(1, "library", b"orphan-body", []),
+    ]
+    let .Ok(_) = s.prepare_layers(batch, shared, 29)? else { fail damaged() }
+    s.seal_backing_in(blood_core.digest("test.seal", tag), .Some(cache.clone()))
+    let crash = Cuts { stop: 1 }
+    let stopped = try {
+        s.publish(mut crash)?
+        false
+    } catch {
+        DiskFault.Interrupted => true
+        _ => ?
+    }
+    assert stopped
+    assert disk_anchor(dir)?.fence.generation.value == 0
+    assert std.sys.Fs.exists("$dir/backing")?
+}
+
+test "unbacked gen-0 publish syncs dir after declined pin or prior unsynced unlink" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test, SgSyncOrderStore } {
+            // 1. Declined `pin_backing_bytes` (source drift during copy) removes the
+            //    orphan `$dir/backing` before returning `.None`; `install_with` must
+            //    still sync `dir` before renaming `HEAD` to generation 1.
+            let drift_dir = "/od-drift"
+            seed_orphan_backing(drift_dir, "/od-cache", b"orphan-drift")?
+            let drift = recover_tip(drift_dir)?
+            let library = blood_core.DraftId { index: 1 }
+            let shared: Set<blood_core.DraftId> = []
+            let _ = shared.insert(library)
+            let batch: Vec<blood_core.EditOp> = [
+                k2_create(0, "main", [2], [.Local(library)]),
+                k2_create(1, "library", b"fresh-body", []),
+            ]
+            let .Ok(drift_tip) = drift.prepare_layers(batch, shared, 29)? else { fail damaged() }
+            drift.seal_backing_in(
+                blood_core.digest("test.seal", b"drift-decline"), .Some("/od-cache"),
+            )
+            SgSyncOrder.reset(drift_dir)
+            provide { SgSyncOrderFs } {
+                provide { SourceDriftPinCopy } {
+                    provide { TamperedPinFs } {
+                        let fin = Cuts {}
+                        drift.publish(mut fin)?
+                    }
+                }
+            }
+            assert SgSyncOrder.saw_sync_before_touch()
+            assert !SgSyncOrder.saw_touch_without_sync()
+            assert SgSyncOrder.saw_sync_before_head()
+            assert !SgSyncOrder.saw_head_without_remove_sync()
+            assert !std.sys.Fs.exists("$drift_dir/backing")?
+            for entry in std.sys.Fs.list(drift_dir)? {
+                assert !entry.name.starts_with(".backing.blood-tmp-")
+            }
+            assert disk_anchor(drift_dir)?.fence.generation.value == 1
+            let drift_rec = recover_tip(drift_dir)?
+            assert drift_rec.current() == drift_tip
+            drift_rec.audit()?
+
+            // 2. If `sync_dir_os` fails right after `discard_backing` unlinks the
+            //    orphan pack, a retried unbacked gen-0 publish sees `$dir/backing`
+            //    already absent and must still sync `dir` before renaming `HEAD`.
+            let retry_dir = "/od-retry"
+            seed_orphan_backing(retry_dir, "/od-cache", b"orphan-retry")?
+            let first = recover_tip(retry_dir)?
+            let .Ok(_) = first.prepare(
+                first.current(), [k2_create(0, "retry", [3], [])],
+            )? else { fail damaged() }
+            SgSyncOrder.reset(retry_dir)
+            let want_eio = std.sys.io_of(std.os.EIO, "").kind
+            let failed_sync = provide { SgSyncOrderFs } {
+                provide { Fs.FailSyncWhenBackingGone(retry_dir) } {
+                    try {
+                        let fin = Cuts {}
+                        first.publish(mut fin)?
+                        false
+                    } catch {
+                        std.sys.IoError { kind, .. } => kind == want_eio
+                        _ => ?
+                    }
+                }
+            }
+            assert failed_sync
+            assert !std.sys.Fs.exists("$retry_dir/backing")?
+            assert disk_anchor(retry_dir)?.fence.generation.value == 0
+            assert !SgSyncOrder.saw_sync_before_head()
+
+            let second = recover_tip(retry_dir)?
+            let .Ok(retry_tip) = second.prepare(
+                second.current(), [k2_create(0, "retry", [3], [])],
+            )? else { fail damaged() }
+            provide { SgSyncOrderFs } {
+                let fin = Cuts {}
+                second.publish(mut fin)?
+            }
+            assert SgSyncOrder.saw_sync_before_head()
+            assert !SgSyncOrder.saw_head_without_remove_sync()
+            assert disk_anchor(retry_dir)?.fence.generation.value == 1
+            let retry_rec = recover_tip(retry_dir)?
+            assert retry_rec.current() == retry_tip
+            retry_rec.audit()?
         }
     }
 }
