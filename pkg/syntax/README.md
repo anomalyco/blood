@@ -13,3 +13,5 @@ Zero-C, zero-allocation line-oriented syntax lexer (`namespace syntax`) for 13 l
 blood check pkg/syntax/
 blood test pkg/syntax/
 ```
+
+Use `start("generic")` for unlabeled code when a caller wants common keywords, quoted strings, numbers, and both `//` and `#` comments. Unknown names and empty hints still select plain text.
