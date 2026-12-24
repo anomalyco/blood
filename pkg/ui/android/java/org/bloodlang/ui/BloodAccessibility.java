@@ -36,6 +36,7 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
     private final AccessibilityManager manager;
     private final AccessibilityManager.AccessibilityStateChangeListener listener = this::enable;
     private LinkedHashMap<Integer, Node> nodes = new LinkedHashMap<>();
+    private final ArrayList<Long> openers = new ArrayList<>();
     private byte[] last;
     private int next = 1, focused, hovered, input;
     volatile boolean enabled;
@@ -60,6 +61,7 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         host.accessChanged();
         if (!active) {
             nodes.clear();
+            openers.clear();
             last = null;
             focused = hovered = input = 0;
         }
@@ -77,6 +79,12 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         last = bytes;
         ByteBuffer data = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
         long focus = data.getLong();
+        int depth = data.getInt();
+        // The opener is absent from the sheet, so keep its Blood key.
+        Node opener = nodes.get(focused);
+        while (openers.size() < depth) openers.add(opener == null ? 0L : opener.key);
+        long restore = 0;
+        while (openers.size() > depth) restore = openers.remove(openers.size() - 1);
         LinkedHashMap<Long, Integer> previous = new LinkedHashMap<>();
         for (Node n : nodes.values()) previous.put(n.key, n.id);
         LinkedHashMap<Integer, Node> current = new LinkedHashMap<>();
@@ -107,6 +115,14 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         nodes = current;
         host.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
         if (input != oldInput && input != 0) emit(input, AccessibilityEvent.TYPE_VIEW_FOCUSED);
+        if (restore != 0) {
+            for (Node n : nodes.values()) {
+                if (n.key == restore) {
+                    performAction(n.id, ACTION_ACCESSIBILITY_FOCUS, null);
+                    break;
+                }
+            }
+        }
     }
 
     @Override public AccessibilityNodeInfo createAccessibilityNodeInfo(int id) {
