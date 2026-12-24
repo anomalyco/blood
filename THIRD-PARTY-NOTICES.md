@@ -204,6 +204,191 @@ upstream `wayland-protocols` XML definitions and retain their upstream MIT heade
 - Licensed under the MIT License (text below)
 - Source: <https://gitlab.freedesktop.org/wayland/wayland-protocols>
 
+## WHATWG HTML named character references — CC BY 4.0 / BSD 3-Clause
+
+`pkg/html/entity/table.blood` embeds the WHATWG HTML Living Standard named character-reference
+dataset (2,125 semicolon-terminated entries and the 106 semicolon-less legacy names). Copyright ©
+WHATWG (Apple, Google, Mozilla, Microsoft). The dataset is licensed under CC BY 4.0, with
+source-code portions under the BSD 3-Clause License.
+Source: <https://html.spec.whatwg.org/entities.json>
+(linked from <https://html.spec.whatwg.org/multipage/named-characters.html>); the WHATWG license is
+at <https://github.com/whatwg/html/blob/main/LICENSE>.
+
+## Pandoc templates — BSD 3-Clause License
+
+`bpandoc` embeds or adapts template chrome and default styles from Pandoc 3.15's `data/templates`
+directory (tag `3.15`, commit `b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9`):
+
+- `apps/bpandoc/core/cli/batch2_options.blood`: exact default template outputs from the already-listed `data/templates` files (html5, latex, beamer, revealjs, slidy, dzslides, s5, slideous, typst, man, ms, rtf, docbook4, docbook5, org, tei, t2t, vimdoc, jats_archiving, jats_publishing, jats_articleauthoring, texinfo) printed by `-D`/`--print-default-template`; trivial `$body$` templates for BBCode-family and Haddock
+- `apps/bpandoc/html/template.blood`: `data/templates/default.html5` and `data/templates/styles.html`
+- `apps/bpandoc/citeproc.blood`: citation CSS from `data/templates/styles.citations.html`,
+  included by `data/templates/styles.html` under `$if(csl-css)$` (lines 242--244)
+- `apps/bpandoc/latex.blood`: `data/templates/default.latex` and its rendered partials
+  `passoptions.latex`, `fonts.latex`, `font-settings.latex`, `common.latex`,
+  `after-header-includes.latex`, and `hypersetup.latex`
+- `apps/bpandoc/ast/beamer.blood`: standalone Beamer template chrome from
+  `data/templates/default.beamer` and its rendered `*.latex` partials
+- `apps/bpandoc/ast/slidy_template.blood`: standalone Slidy template chrome from
+  `data/templates/default.slidy` and the base/display/syntax-highlight partials from
+  `data/templates/styles.html` (BSD 3-Clause option as described above).
+- `apps/bpandoc/ast/dzslides_template.blood`: standalone DZSlides template chrome and inline
+  default CSS from `data/templates/default.dzslides`, plus the shared base/display/
+  syntax-highlight `styles.html` partial (BSD 3-Clause option). Pandoc's `$dzslides-core$`
+  resource originates in `data/dzslides/template.html`, outside `data/templates`, has no
+  copyright/license header, and is **not** copied or embedded here.
+- `apps/bpandoc/ast/s5_template.blood`: standalone S5 template chrome from
+  `data/templates/default.s5` and the shared `styles.html` partial (BSD 3-Clause option).
+  External S5 scripts/stylesheets are referenced only through URL variables and are not
+  copied or embedded.
+- `apps/bpandoc/ast/slideous_template.blood`: standalone Slideous template chrome from
+  `data/templates/default.slideous` and the shared `styles.html` partial (BSD 3-Clause
+  option). External Slideous scripts/stylesheets are referenced only through URL variables
+  and are not copied or embedded.
+- `apps/bpandoc/ast/revealjs_template.blood`: standalone Reveal.js template chrome from
+  `data/templates/default.revealjs`, the base partial from `data/templates/styles.html`,
+  and the default syntax-highlighting CSS emitted by that styles partial for highlighted code
+- `apps/bpandoc/ast/chunkedhtml_template.blood`: standalone chunked HTML template chrome from
+  `data/templates/default.chunkedhtml`, the base/display styles from
+  `data/templates/styles.html`, and the default syntax-highlighting CSS emitted for highlighted code
+- `apps/bpandoc/man.blood`: standalone template chrome from `data/templates/default.man`
+- `apps/bpandoc/roff/ms.blood`: standalone template chrome from `data/templates/default.ms`
+- `apps/bpandoc/rtf/writer.blood`: standalone template chrome from `data/templates/default.rtf`
+- `apps/bpandoc/jats/writer_meta.blood`: JATS standalone template chrome and front-matter
+  layout from `data/templates/default.jats_archiving`, `default.jats_publishing`,
+  `default.jats_articleauthoring`, `article.jats_publishing`, and `affiliations.jats`
+- `apps/bpandoc/outputs/texinfo.blood`: standalone template chrome from `data/templates/default.texinfo`
+- `apps/bpandoc/docbook/writer.blood`: standalone template chrome from `data/templates/default.docbook4`
+  and `data/templates/default.docbook5`
+- `apps/bpandoc/org/writer.blood`: standalone template chrome from `data/templates/default.org`
+- `apps/bpandoc/t2t/writer.blood`: standalone default template chrome from
+  `data/templates/default.t2t`
+- `apps/bpandoc/tei/writer.blood`: standalone TEI template chrome from
+  `data/templates/default.tei` (BSD 3-Clause option as described above).
+- `apps/bpandoc/typst/template.blood`: the static Typst template prefix from
+  `data/templates/default.typst` and its rendered partial `data/templates/template.typst`.
+  The localized abstract-title strings in that file were independently obtained from
+  black-box Pandoc 3.15 CLI observations on synthetic JSON inputs, not copied from Pandoc
+  source or GPL data files.
+- `apps/bpandoc/vimdoc/writer.blood`: standalone Vimdoc template chrome from
+  `data/templates/default.vimdoc`.
+- `apps/bpandoc/context/template.blood`: standalone ConTeXt template chrome from
+  `data/templates/default.context` (BSD 3-Clause option as described above).
+
+Pinned upstream template paths at commit
+`b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9`:
+[`default.html5`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/default.html5),
+[`styles.html`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/styles.html),
+[`styles.citations.html`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/styles.citations.html),
+[`default.latex`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/default.latex),
+[`default.beamer`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/default.beamer),
+[`default.revealjs`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/default.revealjs),
+[`default.chunkedhtml`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/default.chunkedhtml),
+[`default.slidy`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/default.slidy),
+[`default.dzslides`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/default.dzslides),
+[`default.s5`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/default.s5),
+[`default.slideous`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/default.slideous),
+[`passoptions.latex`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/passoptions.latex),
+[`fonts.latex`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/fonts.latex),
+[`font-settings.latex`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/font-settings.latex),
+[`common.latex`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/common.latex),
+[`after-header-includes.latex`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/after-header-includes.latex),
+[`hypersetup.latex`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/hypersetup.latex),
+[`default.man`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/default.man),
+[`default.ms`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/default.ms),
+[`default.rtf`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/default.rtf),
+[`default.texinfo`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/default.texinfo),
+[`default.context`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/default.context),
+[`default.docbook4`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/default.docbook4),
+[`default.docbook5`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/default.docbook5),
+[`default.org`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/default.org),
+[`default.tei`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/default.tei),
+[`default.t2t`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/default.t2t),
+[`default.typst`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/default.typst),
+[`default.vimdoc`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/default.vimdoc),
+[`template.typst`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/template.typst),
+[`default.jats_archiving`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/default.jats_archiving),
+[`default.jats_publishing`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/default.jats_publishing),
+[`default.jats_articleauthoring`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/default.jats_articleauthoring),
+[`article.jats_publishing`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/article.jats_publishing),
+and
+[`affiliations.jats`](https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/data/templates/affiliations.jats).
+
+Pandoc's upstream `COPYRIGHT` states: "Pandoc's templates (in `data/templates`) are dual-licensed
+as either GPL (v2 or higher, same as pandoc) or (at your option) the BSD 3-clause license." This
+repository takes the BSD 3-Clause option for those template materials only. Pandoc's core code,
+including its writers, is GPL-2.0-or-later and is not covered by this notice.
+
+Verification of embedded JS/CSS headers for the HTML slide templates: `default.dzslides`
+contains inline CSS only (part of the `data/templates` BSD-3-Clause material) and no separate
+copyright header; `default.s5` and `default.slideous` embed no JavaScript or stylesheet code
+and reference external S5/Slideous assets only through template URL variables. The
+`$dzslides-core$` JavaScript/CSS block is not part of `data/templates`; it is sourced from
+`data/dzslides/template.html` with no clear copyright/license header, so it is not copied.
+DZSlides standalone output therefore omits that core block unless the user supplies it through
+`-V dzslides-core=...` or metadata.
+
+- Copyright (c) 2014--2024, John MacFarlane
+- Licensed under the BSD 3-Clause License (text below)
+- Source: <https://github.com/jgm/pandoc/blob/b9c90f7a582ebfc4ae4b5b8a9bd10c6e1ed92ab9/COPYRIGHT#L70-L75>
+
+## Independently implemented bpandoc math/list helpers - provenance note (not a license grant)
+
+The TeX math symbol tables, scanner and shared event stream in
+`apps/bpandoc/shared/tex_symbols.blood`, the man and RTF math-emitter scopes in
+`apps/bpandoc/man.blood` and `apps/bpandoc/rtf.blood`, and the RTF
+list-item/list-definition scaffolding in `apps/bpandoc/rtf.blood` and
+`apps/bpandoc/rtf/fields.blood` are independently written for `bpandoc`.
+They are not part of the BSD-3-Clause Pandoc template materials listed above.
+
+Exact references and methods:
+
+- **LaTeX commands and math classes:** command names, argument conventions and
+  operator classes follow the standard references "LaTeX2e: An unofficial
+  reference manual" (latex2e-help-texinfo; distributed under the Latex2e
+  License, SPDX identifier Latex2e, not LPPL) and "User's Guide for the
+  amsmath Package (Version 2.1)" (American Mathematical Society and LaTeX
+  Project, 2020; included in the amsmath bundle, whose README states the
+  contents are under LPPL 1.3c or later). These titles are cited only as
+  public convention references; no LaTeX source or manual text was copied or
+  bundled.
+- **Unicode scalar values and style alphabets:** Greek and Coptic, Mathematical
+  Operators (U+2200..U+22FF), Combining Diacritical Marks
+  (U+0300..U+036F), and Mathematical Alphanumeric Symbols
+  (U+1D400..U+1D7FF) follow the Unicode Character Database and Standard charts
+  (`https://www.unicode.org/Public/UCD/latest/ucd/UnicodeData.txt` and the
+  Unicode code charts), under the Unicode License V3 already included in
+  `UNICODE-LICENSE.txt`. No UCD files are bundled by these helpers.
+- **roff/man syntax:** output syntax for `groff_man(7)` and `groff(7)`
+  font escapes, `^...^`/`~...~`, `.RS`/`.RE` display blocks and groff
+  `--ascii` escapes follows the groff project manual pages
+  (GPL-3.0-or-later); used as syntax documentation only, with no groff source
+  or manual text copied.
+- **RTF syntax:** "Rich Text Format (RTF) Specification, Version 1.9.1"
+  (Microsoft Corporation, March 2008) was used as the syntax reference for
+  list-table, list-override, list-item and HYPERLINK fields; no RTF
+  implementation source was copied. This Microsoft white paper is marked
+  copyright 2008 Microsoft Corporation, all rights reserved; no text from it
+  is reproduced here.
+- **Black-box behavior checks:** supported/fallback math forms and exact output
+  byte layouts were checked by running the local Pandoc 3.15 CLI
+  (GPL-2.0-or-later) on synthetic inputs. No upstream Pandoc or texmath source,
+  GPL data file or fixture text was read or copied for these replacements;
+  existing `bpandoc` tests were used only as verification interfaces.
+
+Method: the tables map independently documented command names to Unicode
+scalar values; the parser is a new bounded scanner/event builder; the man/RTF
+emitters and RTF list scaffolding are new writers over those events and
+standard roff/RTF syntax. Before growth, the parser charges aggregate work
+(TEX_MATH_MAX_WORK = 100000), event count (TEX_MATH_MAX_EVENTS = 4000), and
+expanded slice bytes (TEX_MATH_MAX_EXPANDED_BYTES = 65536) in addition to the
+128-level depth cap; exceeding any bound aborts the whole math parse so the
+writer emits complete escaped TeX fallback with no truncation. Standalone
+template chrome in `man.blood` and `rtf.blood` remains under the
+BSD-3-Clause Pandoc template notice above.
+This note records provenance and method transparently; it is not legal advice
+or a legal-clearance opinion, and it does not alter the licenses of any
+third-party specification or software mentioned.
+
 ## MIT License
 
 The MIT License below applies to each component above marked "MIT License", with the copyright
@@ -493,5 +678,41 @@ DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
 SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+## BSD 3-Clause License (Pandoc templates)
+
+The BSD 3-Clause License below applies to the Pandoc template materials listed above:
+
+```text
+Copyright (c) 2014--2024, John MacFarlane
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+    * Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+
+    * Redistributions in binary form must reproduce the above
+      copyright notice, this list of conditions and the following
+      disclaimer in the documentation and/or other materials provided
+      with the distribution.
+
+    * Neither the name of John MacFarlane nor the names of other
+      contributors may be used to endorse or promote products derived
+      from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```

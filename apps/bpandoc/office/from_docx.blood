@@ -1,0 +1,3972 @@
+/// DOCX -> shared IR mapping: delegates WordprocessingML parsing to `pkg/docx` and maps
+/// paragraphs, list kinds, native tables (readable flattened fallback) and nested list depths
+/// into shared IR blocks.
+namespace bpandoc
+
+/// Map a `pkg/docx` failure onto the application's fault vocabulary.
+priv fn docx_fault(error: docx.Error) -> Fault {
+    match error {
+        .Zip(_) => Fault.Zip,
+        .MissingDocument => Fault.Zip,
+        .Xml(_) => Fault.Xml,
+        .LevelOutOfRange { .. } => Fault.Format,
+        .InvalidTable | .TableTooLarge { .. } | .DepthLimit { .. } | .RenderLimit { .. } | .ReadLimit { .. } => Fault.Format,
+    }
+}
+
+priv const DOCX_LEGACY_MAX_WORK: u64 = 2_000_000u64
+priv const DOCX_LEGACY_MAX_TEXT_BYTES: u64 = 33_554_432u64
+priv const DOCX_LEGACY_MAX_OUTPUT_NODES: u64 = 600_000u64
+priv const DOCX_LEGACY_MAX_PART_EXPANSIONS: u64 = 4_096u64
+
+@derive(Copy)
+priv struct DocxLegacyBudget {
+    priv work: u64
+    priv text_bytes: u64
+    priv output_nodes: u64
+    priv table_cells: u64
+    priv part_expansions: u64
+}
+
+priv fn docx_legacy_budget_new() -> DocxLegacyBudget {
+    DocxLegacyBudget {
+        work: 0u64,
+        text_bytes: 0u64,
+        output_nodes: 0u64,
+        table_cells: 0u64,
+        part_expansions: 0u64,
+    }
+}
+
+priv fn docx_legacy_charge_work(mut budget: DocxLegacyBudget, n: u64) fails { Fault } {
+    if n > DOCX_LEGACY_MAX_WORK || budget.work > DOCX_LEGACY_MAX_WORK - n {
+        fail Fault.Format
+    }
+    budget.work += n
+}
+
+priv fn docx_legacy_charge_text(mut budget: DocxLegacyBudget, n: u64) fails { Fault } {
+    if n > DOCX_LEGACY_MAX_TEXT_BYTES || budget.text_bytes > DOCX_LEGACY_MAX_TEXT_BYTES - n {
+        fail Fault.Format
+    }
+    budget.text_bytes += n
+}
+
+priv fn docx_legacy_charge_output(mut budget: DocxLegacyBudget, n: u64) fails { Fault } {
+    if n > DOCX_LEGACY_MAX_OUTPUT_NODES || budget.output_nodes > DOCX_LEGACY_MAX_OUTPUT_NODES - n {
+        fail Fault.Format
+    }
+    budget.output_nodes += n
+}
+
+priv fn docx_legacy_part_enter(mut budget: DocxLegacyBudget) fails { Fault } {
+    if budget.part_expansions >= DOCX_LEGACY_MAX_PART_EXPANSIONS { fail Fault.Format }
+    docx_legacy_charge_work(mut budget, 1u64)?
+    budget.part_expansions += 1u64
+}
+
+priv fn docx_legacy_charge_table(table: docx.Table, mut budget: DocxLegacyBudget) fails { Fault } {
+    let cols: u64 = table.columns.len()
+    let rows_len: u64 = table.rows.len()
+    if cols == 0u64 || cols > 65_536u64 { fail Fault.Format }
+    if rows_len > 65_536u64 / cols { fail Fault.Format }
+    let cells: u64 = cols * rows_len
+    if cells > 65_536u64 || budget.table_cells > 65_536u64 - cells { fail Fault.Format }
+    budget.table_cells += cells
+    docx_legacy_charge_work(mut budget, 1u64 + cols)?
+}
+
+/// Parse a DOCX archive into the shared IR (default accept track changes).
+pub fn parse_docx(data: [u8]) -> Document fails { Fault } {
+    let doc: Document = parse_docx_with_track_changes(data, DocxTrackChanges.Accept)?
+    doc
+}
+
+/// Parse a DOCX archive into the shared IR with explicit track-changes run filtering.
+pub fn parse_docx_with_track_changes(
+    data: [u8],
+    track_changes: DocxTrackChanges,
+) -> Document fails { Fault } {
+    let word: docx.Document = try { docx.parse(data)? } catch {
+        e => fail docx_fault(e),
+    }
+    let budget: DocxLegacyBudget = docx_legacy_budget_new()
+    let docx.Document { blocks: word_blocks, numbering: _, page_text_width: _, comments: word_comments, notes: word_notes } = word
+    let comment_index: Map<str, u64> = Map.new<str, u64>()
+    docx_legacy_charge_work(mut budget, 1u64 + word_comments.len())?
+    for i in 0..word_comments.len() {
+        docx_legacy_charge_text(mut budget, word_comments[i].id.len)?
+        let id: str = word_comments[i].id.clone()
+        comment_index.insert_str_view(id, i)
+    }
+    let footnote_index: Map<str, u64> = Map.new<str, u64>()
+    let endnote_index: Map<str, u64> = Map.new<str, u64>()
+    docx_legacy_charge_work(mut budget, 1u64 + word_notes.len())?
+    for i in 0..word_notes.len() {
+        docx_legacy_charge_text(mut budget, word_notes[i].id.len)?
+        let id: str = word_notes[i].id.clone()
+        if word_notes[i].endnote {
+            endnote_index.insert_str_view(id, i)
+        } else {
+            footnote_index.insert_str_view(id, i)
+        }
+    }
+    let blocks: Vec<Block> = Vec.new<Block>()
+    let pending_para: Option<docx.Paragraph> = Option.None
+    let pending_runs: Vec<docx.Run> = Vec.new<docx.Run>()
+    let pending_has_content: bool = false
+    for i in 0..word_blocks.len() {
+        match word_blocks[i] {
+            .Paragraph { paragraph } => {
+                let mergeable: bool = docx_ast_para_is_mergeable(paragraph)
+                if track_changes != .All && mergeable
+                    && docx_ast_para_mark_is_target(paragraph, track_changes) {
+                    match pending_para {
+                        .Some(_) => {
+                            if pending_has_content {
+                                docx_legacy_charge_work(mut budget, 1u64)?
+                                docx_legacy_charge_output(mut budget, 1u64)?
+                                docx_legacy_charge_text(mut budget, 1u64)?
+                                pending_runs.push(docx.Run { text: " " })
+                            }
+                        },
+                        .None => {
+                            pending_para = Option.Some(docx_ast_template_paragraph(paragraph))
+                        },
+                    }
+                    if docx_ast_runs_have_visible_content(paragraph.runs) {
+                        pending_has_content = true
+                    }
+                    docx_legacy_clone_runs_into(mut budget, mut pending_runs, paragraph.runs)?
+                    continue
+                } else if pending_para is Option.Some { .. } {
+                    if !mergeable {
+                        pending_para = Option.None
+                        pending_runs = Vec.new<docx.Run>()
+                        pending_has_content = false
+                        append_docx_paragraph(
+                            paragraph, track_changes, word_notes.view_of(),
+                            word_comments.view_of(), footnote_index, endnote_index,
+                            comment_index, mut budget, mut blocks,
+                        )?
+                        continue
+                    }
+                    let template: docx.Paragraph = match pending_para {
+                        Option.Some(p) => p,
+                        Option.None => paragraph,
+                    }
+                    if pending_has_content {
+                        docx_legacy_charge_work(mut budget, 1u64)?
+                        docx_legacy_charge_output(mut budget, 1u64)?
+                        docx_legacy_charge_text(mut budget, 1u64)?
+                        pending_runs.push(docx.Run { text: " " })
+                    }
+                    docx_legacy_clone_runs_into(mut budget, mut pending_runs, paragraph.runs)?
+                    let merged: docx.Paragraph = docx.Paragraph {
+                        runs: move pending_runs,
+                        style_id: template.style_id.clone(),
+                        list: template.list.clone(),
+                        rule_after: template.rule_after,
+                        style_name: template.style_name.clone(),
+                        custom_style: template.custom_style,
+                        mark_revision: Option.None,
+                    }
+                    append_docx_paragraph(
+                        merged, track_changes, word_notes.view_of(),
+                        word_comments.view_of(), footnote_index, endnote_index,
+                        comment_index, mut budget, mut blocks,
+                    )?
+                    pending_para = Option.None
+                    pending_runs = Vec.new<docx.Run>()
+                    pending_has_content = false
+                    continue
+                }
+                append_docx_paragraph(
+                    paragraph, track_changes, word_notes.view_of(),
+                    word_comments.view_of(), footnote_index, endnote_index,
+                    comment_index, mut budget, mut blocks,
+                )?
+            },
+            .Table { table } => {
+                if pending_para is Option.Some { .. } {
+                    pending_para = Option.None
+                    pending_runs = Vec.new<docx.Run>()
+                    pending_has_content = false
+                }
+                append_docx_table_fallback(
+                    table, track_changes, mut budget, mut blocks, 1u64,
+                )?
+            },
+        }
+    }
+    Document { blocks }
+}
+
+priv fn docx_legacy_clone_runs_into(
+    mut budget: DocxLegacyBudget,
+    mut dst: Vec<docx.Run>,
+    src: [docx.Run],
+) fails { Fault } {
+    let add_text: u64 = 0u64
+    for i in 0..src.len() {
+        let lengths: Vec<u64> = [
+            src[i].text.len, src[i].link.len, src[i].anchor.len,
+            src[i].image_target.len, src[i].image_alt.len,
+        ]
+        for k in 0..lengths.len() {
+            let n: u64 = lengths[k]
+            if n > DOCX_LEGACY_MAX_TEXT_BYTES || add_text > DOCX_LEGACY_MAX_TEXT_BYTES - n {
+                fail Fault.Format
+            }
+            add_text += n
+        }
+        for ri in 0..src[i].revisions.len() {
+            match src[i].revisions[ri].author {
+                .Some(v) => {
+                    if v.len > DOCX_LEGACY_MAX_TEXT_BYTES
+                        || add_text > DOCX_LEGACY_MAX_TEXT_BYTES - v.len {
+                        fail Fault.Format
+                    }
+                    add_text += v.len
+                },
+                .None => {},
+            }
+            match src[i].revisions[ri].date {
+                .Some(v) => {
+                    if v.len > DOCX_LEGACY_MAX_TEXT_BYTES
+                        || add_text > DOCX_LEGACY_MAX_TEXT_BYTES - v.len {
+                        fail Fault.Format
+                    }
+                    add_text += v.len
+                },
+                .None => {},
+            }
+        }
+    }
+    docx_legacy_charge_work(mut budget, 1u64 + src.len)?
+    docx_legacy_charge_output(mut budget, src.len)?
+    docx_legacy_charge_text(mut budget, add_text)?
+    for i in 0..src.len() {
+        dst.push(src[i].clone())
+    }
+}
+
+priv fn docx_legacy_runs_text(
+    runs: [docx.Run],
+    track_changes: DocxTrackChanges,
+    mut budget: DocxLegacyBudget,
+) -> str fails { Fault } {
+    let total: u64 = 0u64
+    for i in 0..runs.len() {
+        let r: docx.Run = runs[i]
+        if !docx_run_selected(r, track_changes) { continue }
+        if r.kind == docx.RunKind.Normal || r.kind == docx.RunKind.MathInline
+            || r.kind == docx.RunKind.MathDisplay {
+            if r.text.len > DOCX_LEGACY_MAX_TEXT_BYTES
+                || total > DOCX_LEGACY_MAX_TEXT_BYTES - r.text.len {
+                fail Fault.Format
+            }
+            total += r.text.len
+        }
+    }
+    docx_legacy_charge_work(mut budget, 1u64 + runs.len())?
+    docx_legacy_charge_text(mut budget, total)?
+    let out: str = ""
+    for i in 0..runs.len() {
+        let r: docx.Run = runs[i]
+        if !docx_run_selected(r, track_changes) { continue }
+        if (r.kind == docx.RunKind.Normal || r.kind == docx.RunKind.MathInline
+            || r.kind == docx.RunKind.MathDisplay) && r.text.len > 0u64 {
+            out.push(r.text)
+        }
+    }
+    out
+}
+
+priv fn docx_legacy_comment_text(
+    blocks: [docx.Block],
+    track_changes: DocxTrackChanges,
+    mut budget: DocxLegacyBudget,
+) -> str fails { Fault } {
+    let out: str = ""
+    docx_legacy_charge_work(mut budget, 1u64 + blocks.len())?
+    for i in 0..blocks.len() {
+        match blocks[i] {
+            .Paragraph { paragraph } => {
+                let raw: str = docx_legacy_runs_text(
+                    paragraph.runs, track_changes, mut budget,
+                )?
+                let trimmed: str = std.text.trim(raw)
+                if trimmed.len > 0u64 {
+                    if out.len > 0u64 {
+                        docx_legacy_charge_text(mut budget, 1u64)?
+                        out.push("\n")
+                    }
+                    docx_legacy_charge_text(mut budget, trimmed.len)?
+                    out.push(trimmed)
+                }
+            },
+            .Table { .. } => {},
+        }
+    }
+    out
+}
+
+priv fn docx_legacy_blocks_text(
+    blocks: [docx.Block],
+    track_changes: DocxTrackChanges,
+    mut budget: DocxLegacyBudget,
+) -> str fails { Fault } {
+    let out: str = ""
+    docx_legacy_charge_work(mut budget, 1u64 + blocks.len())?
+    for i in 0..blocks.len() {
+        if i > 0u64 && out.len > 0u64 {
+            docx_legacy_charge_text(mut budget, 2u64)?
+            out.push("\n\n")
+        }
+        match blocks[i] {
+            .Paragraph { paragraph } => {
+                let raw: str = docx_legacy_runs_text(
+                    paragraph.runs, track_changes, mut budget,
+                )?
+                docx_legacy_charge_text(mut budget, raw.len)?
+                out.push(raw)
+            },
+            .Table { .. } => {},
+        }
+    }
+    out
+}
+
+priv fn map_runs_policy(
+    runs: [docx.Run],
+    track_changes: DocxTrackChanges,
+    notes: [docx.Note],
+    comments: [docx.Comment],
+    footnote_index: Map<str, u64>,
+    endnote_index: Map<str, u64>,
+    comment_index: Map<str, u64>,
+    mut budget: DocxLegacyBudget,
+) -> Vec<Run> fails { Fault } {
+    let out: Vec<Run> = Vec.new<Run>()
+    for i in 0..runs.len() {
+        let r: docx.Run = runs[i]
+        let marker: bool = r.kind == docx.RunKind.CommentStart
+            || r.kind == docx.RunKind.CommentEnd
+        if marker {
+            if track_changes != .All { continue }
+        } else if !docx_run_selected(r, track_changes) {
+            continue
+        }
+        if r.kind == docx.RunKind.CommentStart {
+            match comment_index.lookup_str(r.text) {
+                Option.Some(ci) => {
+                    let has_author: bool = match comments[ci].author {
+                        Option.Some(_) => true,
+                        Option.None => false,
+                    }
+                    if has_author {
+                        docx_legacy_part_enter(mut budget)?
+                        let body: str = docx_legacy_comment_text(
+                            comments[ci].blocks.view_of(), track_changes, mut budget,
+                        )?
+                        if body.len > 0u64 {
+                            docx_legacy_charge_work(mut budget, 1u64)?
+                            docx_legacy_charge_output(mut budget, 1u64)?
+                            out.push(Run { text: body, kind: "text" })
+                        }
+                    }
+                },
+                Option.None => {},
+            }
+        } else if r.kind == docx.RunKind.CommentEnd {
+        } else if r.kind == docx.RunKind.MathInline || r.kind == docx.RunKind.MathDisplay {
+            let k: str = if r.kind == docx.RunKind.MathInline { "math" } else { "displaymath" }
+            docx_legacy_charge_work(mut budget, 1u64)?
+            docx_legacy_charge_output(mut budget, 1u64)?
+            docx_legacy_charge_text(mut budget, r.text.len)?
+            out.push(Run { text: r.text.clone(), bold: r.bold, italic: r.italic, kind: k })
+        } else if r.kind == docx.RunKind.FootnoteRef || r.kind == docx.RunKind.EndnoteRef {
+            let found: Option<u64> = if r.kind == docx.RunKind.FootnoteRef {
+                footnote_index.lookup_str(r.text)
+            } else {
+                endnote_index.lookup_str(r.text)
+            }
+            let body: str = match found {
+                Option.Some(ni) => {
+                    docx_legacy_part_enter(mut budget)?
+                    docx_legacy_blocks_text(
+                        notes[ni].blocks.view_of(), track_changes, mut budget,
+                    )?
+                },
+                Option.None => "",
+            }
+            docx_legacy_charge_work(mut budget, 1u64)?
+            docx_legacy_charge_output(mut budget, 1u64)?
+            out.push(Run { text: body, bold: r.bold, italic: r.italic, kind: "note" })
+        } else if r.kind == docx.RunKind.Normal {
+            if r.text.len == 0 { continue }
+            docx_legacy_charge_work(mut budget, 1u64)?
+            docx_legacy_charge_output(mut budget, 1u64)?
+            docx_legacy_charge_text(mut budget, r.text.len)?
+            if r.link.len > 0u64 || r.link_wrap {
+                docx_legacy_charge_text(mut budget, r.link.len)?
+                out.push(Run {
+                    text: r.text.clone(),
+                    bold: r.bold,
+                    italic: r.italic,
+                    kind: "link",
+                    target: r.link.clone(),
+                })
+            } else {
+                out.push(Run {
+                    text: r.text.clone(),
+                    bold: r.bold,
+                    italic: r.italic,
+                    kind: "text",
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn append_docx_paragraph(
+    para: docx.Paragraph,
+    track_changes: DocxTrackChanges,
+    notes: [docx.Note],
+    comments: [docx.Comment],
+    footnote_index: Map<str, u64>,
+    endnote_index: Map<str, u64>,
+    comment_index: Map<str, u64>,
+    mut budget: DocxLegacyBudget,
+    mut blocks: Vec<Block>,
+) fails { Fault } {
+    let lvl: u64 = para.heading_level()
+    docx_legacy_charge_work(mut budget, 1u64)?
+    docx_legacy_charge_output(mut budget, 1u64)?
+    if lvl > 0 {
+        let runs: Vec<Run> = map_runs_policy(
+            para.runs, track_changes, notes, comments,
+            footnote_index, endnote_index, comment_index, mut budget,
+        )?
+        blocks.push(Block.Heading { level: lvl, runs: move runs })
+    } else {
+        match para.list {
+            .Some(info) => {
+                let runs: Vec<Run> = map_runs_policy(
+                    para.runs, track_changes, notes, comments,
+                    footnote_index, endnote_index, comment_index, mut budget,
+                )?
+                let ordered: bool = match info.kind {
+                    .Ordered => true,
+                    .Bullet => false,
+                    .Unknown => info.format.len > 0,
+                }
+                let depth: u64 = docx_list_depth(info.level)
+                blocks.push(Block.ListItem { ordered, runs: move runs, depth })
+            },
+            .None => {
+                let runs: Vec<Run> = map_runs_policy(
+                    para.runs, track_changes, notes, comments,
+                    footnote_index, endnote_index, comment_index, mut budget,
+                )?
+                blocks.push(Block.Para { runs: move runs })
+            },
+        }
+    }
+}
+
+/// Readable legacy-IR fallback for a native table: one paragraph per row with " | " cell
+/// separators (empty padded cells omitted); cell paragraphs join with " / " and nested tables
+/// flatten inline.
+priv fn append_docx_table_fallback(
+    table: docx.Table,
+    track_changes: DocxTrackChanges,
+    mut budget: DocxLegacyBudget,
+    mut blocks: Vec<Block>,
+    depth: u64,
+) fails { Fault } {
+    if depth > docx.MAX_TABLE_DEPTH { fail Fault.Format }
+    docx_legacy_charge_table(table, mut budget)?
+    for r in 0..table.rows.len() {
+        let row: docx.TableRow = table.rows[r]
+        let runs: Vec<Run> = Vec.new<Run>()
+        let emitted_cell: bool = false
+        for c in 0..row.cells.len() {
+            let cell: docx.TableCell = row.cells[c]
+            let cell_runs: Vec<Run> = Vec.new<Run>()
+            docx_cell_fallback_runs(
+                cell, track_changes, mut budget, mut cell_runs, depth,
+            )?
+            if cell_runs.len() > 0u64 {
+                if emitted_cell {
+                    docx_legacy_charge_work(mut budget, 1u64)?
+                    docx_legacy_charge_output(mut budget, 1u64)?
+                    docx_legacy_charge_text(mut budget, 3u64)?
+                    runs.push(Run { text: " | " })
+                }
+                for k in 0..cell_runs.len() {
+                    docx_legacy_charge_work(mut budget, 1u64)?
+                    docx_legacy_charge_output(mut budget, 1u64)?
+                    docx_legacy_charge_text(mut budget, cell_runs[k].text.len)?
+                    runs.push(Run {
+                        text: cell_runs[k].text.clone(),
+                        bold: cell_runs[k].bold,
+                        italic: cell_runs[k].italic,
+                    })
+                }
+                emitted_cell = true
+            }
+        }
+        if runs.len() > 0u64 {
+            docx_legacy_charge_output(mut budget, 1u64)?
+            blocks.push(Block.Para { runs: move runs })
+        }
+    }
+}
+
+priv fn docx_cell_fallback_runs(
+    cell: docx.TableCell,
+    track_changes: DocxTrackChanges,
+    mut budget: DocxLegacyBudget,
+    mut runs: Vec<Run>,
+    depth: u64,
+) fails { Fault } {
+    if depth > docx.MAX_TABLE_DEPTH { fail Fault.Format }
+    for bi in 0..cell.blocks.len() {
+        if bi > 0u64 {
+            docx_legacy_charge_work(mut budget, 1u64)?
+            docx_legacy_charge_output(mut budget, 1u64)?
+            docx_legacy_charge_text(mut budget, 3u64)?
+            runs.push(Run { text: " / " })
+        }
+        match cell.blocks[bi] {
+            .Paragraph { paragraph } => {
+                let para: docx.Paragraph = paragraph
+                for ri in 0..para.runs.len() {
+                    let r: docx.Run = para.runs[ri]
+                    if r.text.len == 0u64 { continue }
+                    if !(r.kind == docx.RunKind.Normal
+                        || r.kind == docx.RunKind.MathInline
+                        || r.kind == docx.RunKind.MathDisplay) { continue }
+                    if !docx_run_selected(r, track_changes) { continue }
+                    docx_legacy_charge_work(mut budget, 1u64)?
+                    docx_legacy_charge_output(mut budget, 1u64)?
+                    docx_legacy_charge_text(mut budget, r.text.len)?
+                    runs.push(Run { text: r.text.clone(), bold: r.bold, italic: r.italic })
+                }
+            },
+            .Table { table } => docx_table_fallback_runs(
+                table, track_changes, mut budget, mut runs, depth + 1u64,
+            )?,
+        }
+    }
+}
+
+priv fn docx_table_fallback_runs(
+    table: docx.Table,
+    track_changes: DocxTrackChanges,
+    mut budget: DocxLegacyBudget,
+    mut runs: Vec<Run>,
+    depth: u64,
+) fails { Fault } {
+    if depth > docx.MAX_TABLE_DEPTH { fail Fault.Format }
+    docx_legacy_charge_table(table, mut budget)?
+    let emitted_row: bool = false
+    for r in 0..table.rows.len() {
+        let row: docx.TableRow = table.rows[r]
+        let row_runs: Vec<Run> = Vec.new<Run>()
+        let emitted_cell: bool = false
+        for c in 0..row.cells.len() {
+            let cell: docx.TableCell = row.cells[c]
+            let cell_runs: Vec<Run> = Vec.new<Run>()
+            docx_cell_fallback_runs(
+                cell, track_changes, mut budget, mut cell_runs, depth,
+            )?
+            if cell_runs.len() > 0u64 {
+                if emitted_cell {
+                    docx_legacy_charge_work(mut budget, 1u64)?
+                    docx_legacy_charge_output(mut budget, 1u64)?
+                    docx_legacy_charge_text(mut budget, 3u64)?
+                    row_runs.push(Run { text: " | " })
+                }
+                for k in 0..cell_runs.len() {
+                    docx_legacy_charge_work(mut budget, 1u64)?
+                    docx_legacy_charge_output(mut budget, 1u64)?
+                    docx_legacy_charge_text(mut budget, cell_runs[k].text.len)?
+                    row_runs.push(Run {
+                        text: cell_runs[k].text.clone(),
+                        bold: cell_runs[k].bold,
+                        italic: cell_runs[k].italic,
+                    })
+                }
+                emitted_cell = true
+            }
+        }
+        if row_runs.len() > 0u64 {
+            if emitted_row {
+                docx_legacy_charge_work(mut budget, 1u64)?
+                docx_legacy_charge_output(mut budget, 1u64)?
+                docx_legacy_charge_text(mut budget, 3u64)?
+                runs.push(Run { text: " ; " })
+            }
+            for k in 0..row_runs.len() {
+                docx_legacy_charge_work(mut budget, 1u64)?
+                docx_legacy_charge_output(mut budget, 1u64)?
+                docx_legacy_charge_text(mut budget, row_runs[k].text.len)?
+                runs.push(Run {
+                    text: row_runs[k].text.clone(),
+                    bold: row_runs[k].bold,
+                    italic: row_runs[k].italic,
+                })
+            }
+            emitted_row = true
+        }
+    }
+}
+
+/// Word levels are 0..8; keep malformed input depth bounded for downstream writers.
+priv fn docx_list_depth(level: u64) -> u64 {
+    if level > docx.MAX_LIST_LEVEL { docx.MAX_LIST_LEVEL } else { level }
+}
+
+priv fn map_runs_heading(runs: [docx.Run], track_changes: DocxTrackChanges) -> Vec<Run> {
+    let out: Vec<Run> = Vec.new<Run>()
+    for i in 0..runs.len() {
+        let r = runs[i]
+        if r.text.len == 0 { continue }
+        if r.kind == docx.RunKind.CommentStart || r.kind == docx.RunKind.CommentEnd
+            || r.kind == docx.RunKind.FootnoteRef || r.kind == docx.RunKind.EndnoteRef {
+            continue
+        }
+        if !docx_run_selected(r, track_changes) { continue }
+        out.push(Run { text: r.text.clone(), bold: r.bold, italic: r.italic })
+    }
+    out
+}
+
+
+// ---------------------------------------------------------------------------
+// Native typed DOCX -> AstDocument mapping
+// ---------------------------------------------------------------------------
+
+/// Reader limits for the typed DOCX -> AST mapping; independent of pkg/docx.
+pub const DOCX_AST_MAX_DEPTH: u64 = AST_MAX_DEPTH
+pub const DOCX_AST_MAX_WORK: u64 = 2_000_000u64
+pub const DOCX_AST_MAX_OUTPUT_NODES: u64 = 600_000u64
+pub const DOCX_AST_MAX_TEXT_BYTES: u64 = 33_554_432u64
+pub const DOCX_AST_MAX_TABLE_CELLS: u64 = 65_536u64
+/// Aggregate generated heading-ID candidate bytes allowed across one parse.
+pub const DOCX_AST_MAX_ID_BYTES: u64 = 8_388_608u64
+/// Aggregate note/comment reference expansions allowed across one parse (plus cycle rejection).
+pub const DOCX_AST_MAX_PART_EXPANSIONS: u64 = 4_096u64
+/// Aggregate revision records and metadata bytes copied into tokens across one parse.
+pub const DOCX_AST_MAX_REVISION_ENTRIES: u64 = 131_072u64
+pub const DOCX_AST_MAX_REVISION_BYTES: u64 = 8_388_608u64
+
+/// CLI/reader policy for tracked changes and comments in DOCX input.
+@derive(Copy, Eq)
+pub enum DocxTrackChanges {
+    Accept
+    Reject
+    All
+}
+
+priv struct DocxAstParts {
+    priv comments: Vec<docx.Comment>
+    priv comment_index: Map<str, u64>
+    priv notes: Vec<docx.Note>
+    priv footnote_index: Map<str, u64>
+    priv endnote_index: Map<str, u64>
+    priv comment_rich: Vec<DxeParaRunIndex>
+    priv note_rich: Vec<DxeParaRunIndex>
+}
+
+priv struct DocxAstBudget {
+    priv work: u64
+    priv nodes: u64
+    priv text_bytes: u64
+    priv used_ids: Set<str>
+    priv id_cursors: Map<str, u64>
+    priv id_bytes: u64
+    priv meta: Vec<AstMetaEntry>
+    priv docx_styles: bool
+    priv page_text_width: u64
+    priv track_changes: DocxTrackChanges
+    priv table_cells: u64
+    priv part_expansions: u64
+    priv active_parts: Vec<u64>
+    priv revision_entries: u64
+    priv revision_bytes: u64
+    priv styles: DxeStyles
+    priv rich_index: DxeParaRunIndex
+    priv numbering: docx.Numbering
+    priv heading_anchors: Map<str, str>
+}
+
+priv fn docx_ast_budget_new() -> DocxAstBudget {
+    DocxAstBudget {
+        work: 0u64,
+        nodes: 0u64,
+        text_bytes: 0u64,
+        used_ids: Set.new<str>(),
+        id_cursors: Map.new<str, u64>(),
+        id_bytes: 0u64,
+        meta: Vec.new<AstMetaEntry>(),
+        docx_styles: false,
+        page_text_width: 9350u64,
+        track_changes: DocxTrackChanges.Accept,
+        table_cells: 0u64,
+        part_expansions: 0u64,
+        active_parts: Vec.new<u64>(),
+        revision_entries: 0u64,
+        revision_bytes: 0u64,
+        styles: dxe_styles_empty(),
+        rich_index: dxe_para_index_new(),
+        numbering: docx.Numbering.new(),
+        heading_anchors: Map.new<str, str>(),
+    }
+}
+
+priv fn docx_ast_part_key_comment(comment_index: u64) -> u64 {
+    comment_index
+}
+
+priv fn docx_ast_part_key_note(note_index: u64) -> u64 {
+    (1u64 << 62u64) + note_index
+}
+
+priv fn docx_ast_part_enter(
+    mut budget: DocxAstBudget,
+    key: u64,
+    depth: u64,
+) fails { Fault } {
+    docx_ast_check_depth(depth)?
+    if budget.part_expansions >= DOCX_AST_MAX_PART_EXPANSIONS { fail Fault.Format }
+    for i in 0..budget.active_parts.len() {
+        if budget.active_parts[i] == key { fail Fault.Format }
+    }
+    docx_ast_charge_work(mut budget, 1u64)?
+    budget.part_expansions += 1u64
+    budget.active_parts.push(key)
+}
+
+priv fn docx_ast_part_leave(mut budget: DocxAstBudget, key: u64) {
+    if budget.active_parts.len() > 0u64 {
+        let last: u64 = budget.active_parts[budget.active_parts.len() - 1u64]
+        if last == key { let _ = budget.active_parts.pop() ?? 0u64 }
+    }
+}
+
+/// Shared run/revision selection policy for typed tokens and legacy IR paths.
+priv fn docx_revisions_selected(
+    revisions: [docx.Revision],
+    track_changes: DocxTrackChanges,
+) -> bool {
+    if track_changes is .Accept {
+        for i in 0..revisions.len() {
+            if revisions[i].deleted { return false }
+        }
+    } else if track_changes is .Reject {
+        for i in 0..revisions.len() {
+            if !revisions[i].deleted { return false }
+        }
+    }
+    true
+}
+
+priv fn docx_run_selected(run: docx.Run, track_changes: DocxTrackChanges) -> bool {
+    docx_revisions_selected(run.revisions.view_of(), track_changes)
+}
+
+priv fn docx_ast_push_meta_inlines(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    key: str,
+    move inlines: Vec<AstInlineId>,
+) fails { Fault } {
+    docx_ast_charge_work(mut budget, 1u64)?
+    docx_ast_charge_output(mut budget, 1u64)?
+    let index: u64 = arena.metas.len()
+    arena.metas.push(move AstMetaValue.Inlines { inlines })
+    budget.meta.push(AstMetaEntry { key: key.clone(), value: AstMetaId { index } })
+}
+
+priv fn docx_ast_check_depth(depth: u64) fails { Fault } {
+    if depth > DOCX_AST_MAX_DEPTH { fail Fault.Format }
+}
+
+priv fn docx_ast_charge_work(mut budget: DocxAstBudget, n: u64) fails { Fault } {
+    if n > DOCX_AST_MAX_WORK || budget.work > DOCX_AST_MAX_WORK - n { fail Fault.Format }
+    budget.work += n
+}
+
+priv fn docx_ast_charge_output(mut budget: DocxAstBudget, n: u64) fails { Fault } {
+    if n > DOCX_AST_MAX_OUTPUT_NODES || budget.nodes > DOCX_AST_MAX_OUTPUT_NODES - n {
+        fail Fault.Format
+    }
+    budget.nodes += n
+}
+
+priv fn docx_ast_charge_text(mut budget: DocxAstBudget, n: u64) fails { Fault } {
+    if n > DOCX_AST_MAX_TEXT_BYTES || budget.text_bytes > DOCX_AST_MAX_TEXT_BYTES - n {
+        fail Fault.Format
+    }
+    budget.text_bytes += n
+}
+
+priv fn docx_ast_charge_revision_meta(
+    mut budget: DocxAstBudget,
+    entries: u64,
+    bytes: u64,
+) fails { Fault } {
+    if entries > DOCX_AST_MAX_REVISION_ENTRIES
+        || budget.revision_entries > DOCX_AST_MAX_REVISION_ENTRIES - entries
+        || bytes > DOCX_AST_MAX_REVISION_BYTES
+        || budget.revision_bytes > DOCX_AST_MAX_REVISION_BYTES - bytes {
+        fail Fault.Format
+    }
+    docx_ast_charge_work(mut budget, entries)?
+    docx_ast_charge_text(mut budget, bytes)?
+    budget.revision_entries += entries
+    budget.revision_bytes += bytes
+}
+
+priv fn docx_ast_empty_attr() -> AstAttr {
+    AstAttr { id: "", classes: Vec.new<str>(), keyvals: Vec.new<AstKeyVal>() }
+}
+
+priv fn docx_ast_push_block(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    move block: AstBlock,
+) -> AstBlockId fails { Fault } {
+    docx_ast_charge_work(mut budget, 1u64)?
+    docx_ast_charge_output(mut budget, 1u64)?
+    let index: u64 = arena.blocks.len()
+    arena.blocks.push(move block)
+    AstBlockId { index }
+}
+
+priv fn docx_ast_push_inline(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    move inline: AstInline,
+) -> AstInlineId fails { Fault } {
+    docx_ast_charge_work(mut budget, 1u64)?
+    docx_ast_charge_output(mut budget, 1u64)?
+    let index: u64 = arena.inlines.len()
+    arena.inlines.push(move inline)
+    AstInlineId { index }
+}
+
+priv fn docx_ast_alignment(a: docx.TableAlignment) -> AstAlignment {
+    match a {
+        .Left => .AlignLeft,
+        .Center => .AlignCenter,
+        .Right => .AlignRight,
+        .Default => .AlignDefault,
+    }
+}
+
+priv fn docx_ast_list_ordered(info: docx.ListInfo) -> bool {
+    match info.kind {
+        .Ordered => true,
+        .Bullet => false,
+        .Unknown => info.format.len > 0u64,
+    }
+}
+
+priv fn docx_ast_list_style(info: docx.ListInfo) -> AstListNumberStyle {
+    let f: str = info.format
+    if f == "decimal" { return .Decimal }
+    if f == "lowerRoman" { return .LowerRoman }
+    if f == "upperRoman" { return .UpperRoman }
+    if f == "lowerLetter" { return .LowerAlpha }
+    if f == "upperLetter" { return .UpperAlpha }
+    if f == "example" { return .Example }
+    .Decimal
+}
+
+priv const DOCX_AST_TOKEN_TEXT: u8 = 0u8
+priv const DOCX_AST_TOKEN_SPACE: u8 = 1u8
+priv const DOCX_AST_TOKEN_BREAK: u8 = 2u8
+priv const DOCX_AST_TOKEN_IMAGE: u8 = 3u8
+priv const DOCX_AST_TOKEN_ANCHOR: u8 = 4u8
+priv const DOCX_AST_TOKEN_MATH_INLINE: u8 = 5u8
+priv const DOCX_AST_TOKEN_MATH_DISPLAY: u8 = 6u8
+priv const DOCX_AST_TOKEN_COMMENT_START: u8 = 7u8
+priv const DOCX_AST_TOKEN_COMMENT_END: u8 = 8u8
+priv const DOCX_AST_TOKEN_FOOTNOTE_REF: u8 = 9u8
+priv const DOCX_AST_TOKEN_ENDNOTE_REF: u8 = 10u8
+priv const DOCX_AST_TOKEN_LINEBREAK: u8 = 11u8
+
+@derive(Copy)
+priv struct DocxAstEffStyle {
+    priv bold: bool
+    priv italic: bool
+    priv underline: bool
+    priv strike: bool
+    priv vert: u8
+    priv smallcaps: bool
+    priv code: bool
+}
+
+priv fn docx_ast_eff_from_run(run: docx.Run) -> DocxAstEffStyle {
+    DocxAstEffStyle {
+        bold: run.bold,
+        italic: run.italic,
+        underline: run.underline,
+        strike: false,
+        vert: 0u8,
+        smallcaps: false,
+        code: false,
+    }
+}
+
+priv struct DocxAstToken {
+    priv kind: u8
+    priv text: str
+    priv bold: bool
+    priv italic: bool
+    priv underline: bool
+    priv strike: bool
+    priv vert: u8
+    priv smallcaps: bool
+    priv code: bool
+    priv link: str
+    priv link_wrap: bool
+    priv image_target: str
+    priv image_alt: str
+    priv image_width_emu: u64
+    priv image_height_emu: u64
+    priv revisions: Vec<docx.Revision>
+}
+
+priv fn docx_ast_token_is_space_kind(kind: u8) -> bool {
+    kind == DOCX_AST_TOKEN_SPACE || kind == DOCX_AST_TOKEN_BREAK || kind == DOCX_AST_TOKEN_LINEBREAK
+}
+
+priv fn docx_ast_decimal_digits(value: u64) -> u64 {
+    let v: u64 = value
+    let digits: u64 = 1u64
+    while v >= 10u64 {
+        v /= 10u64
+        digits += 1u64
+    }
+    digits
+}
+
+/// Charge one generated candidate (`base-n`) before it is constructed, overflow-safe.
+priv fn docx_ast_charge_id_candidate(
+    mut budget: DocxAstBudget,
+    base_len: u64,
+    suffix: u64,
+) fails { Fault } {
+    let digits: u64 = docx_ast_decimal_digits(suffix)
+    if base_len > DOCX_AST_MAX_ID_BYTES { fail Fault.Format }
+    let extra: u64 = digits + 1u64
+    if extra > DOCX_AST_MAX_ID_BYTES - base_len { fail Fault.Format }
+    let candidate_bytes: u64 = base_len + extra
+    if budget.id_bytes > DOCX_AST_MAX_ID_BYTES - candidate_bytes { fail Fault.Format }
+    budget.id_bytes += candidate_bytes
+}
+
+/// Unique heading ID with per-base next-suffix cursors and an explicit used-ID set.
+/// Cursors avoid rescanning suffixes for repeated headings; conflicts from explicitly
+/// suffixed heading bases are checked in encounter order and skipped monotonically.
+priv fn docx_ast_unique_heading_id(
+    mut budget: DocxAstBudget,
+    base: str,
+) -> str fails { Fault } {
+    docx_ast_charge_work(mut budget, 1u64)?
+    if !budget.used_ids.contains_str(base) {
+        budget.used_ids.insert_str_view(base)
+        if !budget.id_cursors.contains_str(base) {
+            budget.id_cursors.insert_str_view(base, 1u64)
+        }
+        return base.clone()
+    }
+    let start: u64 = match budget.id_cursors.get_cloned_str(base) {
+        .Some(v) => if v < 1u64 { 1u64 } else { v },
+        .None => 1u64,
+    }
+    let n: u64 = start
+    loop {
+        if n == std.u64.MAX { fail Fault.Format }
+        docx_ast_charge_work(mut budget, 1u64)?
+        docx_ast_charge_id_candidate(mut budget, base.len, n)?
+        let candidate: str = "${base}-${n}"
+        if !budget.used_ids.contains_str(candidate) {
+            budget.used_ids.insert_str_view(candidate)
+            budget.id_cursors.insert_str_view(base, n + 1u64)
+            return candidate
+        }
+        n += 1u64
+    }
+}
+
+/// Copy one token's revision metadata after charging all growth; app bound.
+priv fn docx_ast_token_revisions(
+    mut budget: DocxAstBudget,
+    src: [docx.Revision],
+) -> Vec<docx.Revision> fails { Fault } {
+    if src.len == 0u64 { return Vec.new<docx.Revision>() }
+    let add_bytes: u64 = 0u64
+    for i in 0..src.len() {
+        match src[i].author {
+            .Some(v) => {
+                if v.len > DOCX_AST_MAX_REVISION_BYTES
+                    || add_bytes > DOCX_AST_MAX_REVISION_BYTES - v.len {
+                    fail Fault.Format
+                }
+                add_bytes += v.len
+            },
+            .None => {},
+        }
+        match src[i].date {
+            .Some(v) => {
+                if v.len > DOCX_AST_MAX_REVISION_BYTES
+                    || add_bytes > DOCX_AST_MAX_REVISION_BYTES - v.len {
+                    fail Fault.Format
+                }
+                add_bytes += v.len
+            },
+            .None => {},
+        }
+    }
+    docx_ast_charge_revision_meta(mut budget, src.len, add_bytes)?
+    let out: Vec<docx.Revision> = Vec.with_capacity<docx.Revision>(src.len)
+    for i in 0..src.len() {
+        let author: Option<str> = match src[i].author {
+            .Some(v) => Option.Some(v.clone()),
+            .None => Option.None,
+        }
+        let date: Option<str> = match src[i].date {
+            .Some(v) => Option.Some(v.clone()),
+            .None => Option.None,
+        }
+        out.push(docx.Revision { deleted: src[i].deleted, author, date })
+    }
+    out
+}
+
+priv fn docx_ast_push_special_token(
+    mut budget: DocxAstBudget,
+    mut tokens: Vec<DocxAstToken>,
+    kind: u8,
+    text: str,
+    revisions: [docx.Revision],
+) fails { Fault } {
+    if tokens.len() >= DOCX_AST_MAX_OUTPUT_NODES { fail Fault.Format }
+    docx_ast_charge_work(mut budget, 1u64)?
+    docx_ast_charge_text(mut budget, text.len)?
+    tokens.push(DocxAstToken {
+        kind,
+        text: text.clone(),
+        bold: false,
+        italic: false,
+        underline: false,
+        strike: false,
+        vert: 0u8,
+        smallcaps: false,
+        code: false,
+        link: "",
+        link_wrap: false,
+        image_target: "",
+        image_alt: "",
+        image_width_emu: 0u64,
+        image_height_emu: 0u64,
+        revisions: docx_ast_token_revisions(mut budget, revisions)?,
+    })
+}
+
+priv fn docx_ast_token_add_text(
+    mut budget: DocxAstBudget,
+    mut tokens: Vec<DocxAstToken>,
+    kind: u8,
+    text: str,
+    run: docx.Run,
+    style: DocxAstEffStyle,
+) fails { Fault } {
+    if tokens.len() >= DOCX_AST_MAX_OUTPUT_NODES { fail Fault.Format }
+    docx_ast_charge_work(mut budget, 1u64)?
+    docx_ast_charge_text(mut budget, run.link.len)?
+    tokens.push(DocxAstToken {
+        kind,
+        text: text.clone(),
+        bold: style.bold,
+        italic: style.italic,
+        underline: style.underline,
+        strike: style.strike,
+        vert: style.vert,
+        smallcaps: style.smallcaps,
+        code: style.code,
+        link: run.link.clone(),
+        link_wrap: run.link_wrap,
+        image_target: "",
+        image_alt: "",
+        image_width_emu: 0u64,
+        image_height_emu: 0u64,
+        revisions: docx_ast_token_revisions(mut budget, run.revisions.view_of())?,
+    })
+}
+
+/// Split one DOCX run into styled text/space/break/image tokens, collapsing repeated spaces.
+priv fn docx_ast_tokenize_run(
+    mut budget: DocxAstBudget,
+    run: docx.Run,
+    style: DocxAstEffStyle,
+    mut tokens: Vec<DocxAstToken>,
+) fails { Fault } {
+    if run.anchor.len > 0u64 {
+        docx_ast_push_anchor_token(mut budget, mut tokens, run.anchor, run.revisions.view_of())?
+    }
+    if run.kind == docx.RunKind.MathInline {
+        docx_ast_push_special_token(
+            mut budget, mut tokens, DOCX_AST_TOKEN_MATH_INLINE, run.text, run.revisions.view_of(),
+        )?
+        return
+    }
+    if run.kind == docx.RunKind.MathDisplay {
+        docx_ast_push_special_token(
+            mut budget, mut tokens, DOCX_AST_TOKEN_MATH_DISPLAY, run.text, run.revisions.view_of(),
+        )?
+        return
+    }
+    if run.kind == docx.RunKind.CommentStart {
+        docx_ast_push_special_token(
+            mut budget, mut tokens, DOCX_AST_TOKEN_COMMENT_START, run.text, run.revisions.view_of(),
+        )?
+        return
+    }
+    if run.kind == docx.RunKind.CommentEnd {
+        docx_ast_push_special_token(
+            mut budget, mut tokens, DOCX_AST_TOKEN_COMMENT_END, run.text, run.revisions.view_of(),
+        )?
+        return
+    }
+    if run.kind == docx.RunKind.FootnoteRef {
+        docx_ast_push_special_token(
+            mut budget, mut tokens, DOCX_AST_TOKEN_FOOTNOTE_REF, run.text, run.revisions.view_of(),
+        )?
+        return
+    }
+    if run.kind == docx.RunKind.EndnoteRef {
+        docx_ast_push_special_token(
+            mut budget, mut tokens, DOCX_AST_TOKEN_ENDNOTE_REF, run.text, run.revisions.view_of(),
+        )?
+        return
+    }
+    if run.text.len == 0u64 && run.image_target.len == 0u64 { return }
+    docx_ast_charge_work(mut budget, 1u64)?
+    if run.image_target.len > 0u64 {
+        docx_ast_charge_text(mut budget, run.image_target.len)?
+        docx_ast_charge_text(mut budget, run.image_alt.len)?
+        if tokens.len() >= DOCX_AST_MAX_OUTPUT_NODES { fail Fault.Format }
+        docx_ast_charge_work(mut budget, 1u64)?
+        tokens.push(DocxAstToken {
+            kind: DOCX_AST_TOKEN_IMAGE,
+            text: "",
+            bold: false,
+            italic: false,
+            underline: false,
+            strike: false,
+            vert: 0u8,
+            smallcaps: false,
+            code: false,
+            link: "",
+            link_wrap: false,
+            image_target: run.image_target.clone(),
+            image_alt: run.image_alt.clone(),
+            image_width_emu: run.image_width_emu,
+            image_height_emu: run.image_height_emu,
+            revisions: docx_ast_token_revisions(mut budget, run.revisions.view_of())?,
+        })
+    }
+    if run.text.len == 0u64 { return }
+    docx_ast_charge_text(mut budget, run.text.len)?
+    let bytes: [u8] = run.text
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == '\n' || b == '\r' {
+            if b == '\r' && i + 1u64 < bytes.len() && bytes[i + 1u64] == '\n' {
+                i += 1u64
+            }
+            i += 1u64
+            let ti: u64 = if tokens.len() > 0u64 { tokens.len() - 1u64 } else { 0u64 }
+            if tokens.len() > 0u64 && tokens[ti].kind == DOCX_AST_TOKEN_SPACE {
+                docx_ast_charge_text(mut budget, run.link.len)?
+                tokens[ti].kind = DOCX_AST_TOKEN_BREAK
+                tokens[ti].text = ""
+                tokens[ti].bold = style.bold
+                tokens[ti].italic = style.italic
+                tokens[ti].underline = style.underline
+                tokens[ti].strike = style.strike
+                tokens[ti].vert = style.vert
+                tokens[ti].smallcaps = style.smallcaps
+                tokens[ti].code = style.code
+                tokens[ti].link = run.link.clone()
+                tokens[ti].link_wrap = run.link_wrap
+                tokens[ti].revisions = docx_ast_token_revisions(
+                    mut budget, run.revisions.view_of(),
+                )?
+            } else {
+                docx_ast_token_add_text(mut budget, mut tokens, DOCX_AST_TOKEN_BREAK, "", run, style)?
+            }
+        } else if b == ' ' || b == '\t' {
+            while i < bytes.len() && (bytes[i] == ' ' || bytes[i] == '\t') {
+                i += 1u64
+            }
+            let skip: bool = tokens.len() > 0u64 && docx_ast_token_is_space_kind(
+                tokens[tokens.len() - 1u64].kind,
+            )
+            if !skip {
+                docx_ast_token_add_text(mut budget, mut tokens, DOCX_AST_TOKEN_SPACE, "", run, style)?
+            }
+        } else {
+            let start: u64 = i
+            while i < bytes.len() {
+                let c: u8 = bytes[i]
+                if c == ' ' || c == '\t' || c == '\n' || c == '\r' { break }
+                i += 1u64
+            }
+            let word: str = run.text[start..i].clone()
+            docx_ast_token_add_text(mut budget, mut tokens, DOCX_AST_TOKEN_TEXT, word, run, style)?
+        }
+    }
+}
+
+priv fn docx_ast_emu_inches(mut budget: DocxAstBudget, emu: u64) -> str fails { Fault } {
+    // Shortest f64 decimal plus inch suffix is bounded well below 32 bytes.
+    docx_ast_charge_text(mut budget, 32u64)?
+    let out: str = ""
+    let v: f64 = emu.to_f64() / 914400.0f64
+    std.text.push_f64_shortest(mut out, v)
+    out.push("in")
+    out
+}
+
+priv fn docx_ast_alt_inlines(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    alt: str,
+) -> Vec<AstInlineId> fails { Fault } {
+    docx_ast_charge_text(mut budget, alt.len)?
+    let out: Vec<AstInlineId> = Vec.new<AstInlineId>()
+    let bytes: [u8] = alt
+    let i: u64 = 0u64
+    while i < bytes.len {
+        docx_ast_charge_work(mut budget, 1u64)?
+        let b: u8 = bytes[i]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1u64
+            continue
+        }
+        let start: u64 = i
+        while i < bytes.len {
+            let c: u8 = bytes[i]
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' { break }
+            i += 1u64
+        }
+        let word: str = alt[start..i].clone()
+        let sid: AstInlineId = docx_ast_push_inline(
+            mut budget, mut arena, move AstInline.Str { text: word },
+        )?
+        out.push(sid)
+        while i < bytes.len {
+            let c: u8 = bytes[i]
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                i += 1u64
+            } else {
+                break
+            }
+        }
+        if i < bytes.len {
+            let sp: AstInlineId = docx_ast_push_inline(
+                mut budget, mut arena, move AstInline.Space,
+            )?
+            out.push(sp)
+        }
+    }
+    out
+}
+
+/// Map comment body blocks to inline children: non-empty paragraphs joined by LineBreak.
+priv fn docx_ast_comment_inlines(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    parts: DocxAstParts,
+    comment_index: u64,
+    depth: u64,
+) -> Vec<AstInlineId> fails { Fault } {
+    docx_ast_check_depth(depth)?
+    let key: u64 = docx_ast_part_key_comment(comment_index)
+    docx_ast_part_enter(mut budget, key, depth)?
+    let saved_rich: DxeParaRunIndex = budget.rich_index.clone()
+    if comment_index < parts.comment_rich.len() {
+        budget.rich_index = parts.comment_rich[comment_index].clone()
+    }
+    let out: Vec<AstInlineId> = Vec.new<AstInlineId>()
+    let emitted: bool = false
+    for bi in 0..parts.comments[comment_index].blocks.len() {
+        docx_ast_charge_work(mut budget, 1u64)?
+        match parts.comments[comment_index].blocks[bi] {
+            .Paragraph { paragraph } => {
+                let ids: Vec<AstInlineId> = docx_ast_paragraph_inlines(
+                    mut budget, mut arena, parts, paragraph, depth + 1u64,
+                )?
+                if ids.len() > 0u64 {
+                    if emitted {
+                        let br: AstInlineId = docx_ast_push_inline(
+                            mut budget, mut arena, move AstInline.LineBreak,
+                        )?
+                        out.push(br)
+                    }
+                    for k in 0..ids.len() { out.push(ids[k]) }
+                    emitted = true
+                }
+            },
+            .Table { .. } => {},
+        }
+    }
+    budget.rich_index = saved_rich
+    docx_ast_part_leave(mut budget, key)
+    out
+}
+
+/// Build Span attrs for an inline revision or paragraph-mark revision.
+priv fn docx_ast_revision_attr(
+    mut budget: DocxAstBudget,
+    rev: docx.Revision,
+    paragraph_mark: bool,
+) -> AstAttr fails { Fault } {
+    let class_name: str = if rev.deleted {
+        if paragraph_mark { "paragraph-deletion" } else { "deletion" }.clone()
+    } else {
+        if paragraph_mark { "paragraph-insertion" } else { "insertion" }.clone()
+    }
+    let keyvals: Vec<AstKeyVal> = Vec.new<AstKeyVal>()
+    match rev.author {
+        .Some(v) => {
+            docx_ast_charge_text(mut budget, v.len)?
+            keyvals.push(AstKeyVal { key: "author", value: v.clone() })
+        },
+        .None => {},
+    }
+    match rev.date {
+        .Some(v) => {
+            docx_ast_charge_text(mut budget, v.len)?
+            keyvals.push(AstKeyVal { key: "date", value: v.clone() })
+        },
+        .None => {},
+    }
+    AstAttr { id: "", classes: [class_name], keyvals }
+}
+
+priv fn docx_ast_emit_token(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    parts: DocxAstParts,
+    tokens: [DocxAstToken],
+    idx: u64,
+    depth: u64,
+    mut out: Vec<AstInlineId>,
+) fails { Fault } {
+    let kind: u8 = tokens[idx].kind
+    if kind == DOCX_AST_TOKEN_SPACE {
+        let id: AstInlineId = docx_ast_push_inline(mut budget, mut arena, move AstInline.Space)?
+        out.push(id)
+    } else if kind == DOCX_AST_TOKEN_BREAK {
+        let id: AstInlineId = docx_ast_push_inline(mut budget, mut arena, move AstInline.SoftBreak)?
+        out.push(id)
+    } else if kind == DOCX_AST_TOKEN_LINEBREAK {
+        let id: AstInlineId = docx_ast_push_inline(mut budget, mut arena, move AstInline.LineBreak)?
+        out.push(id)
+    } else if kind == DOCX_AST_TOKEN_IMAGE {
+        docx_ast_charge_text(mut budget, tokens[idx].image_target.len)?
+        let target: str = tokens[idx].image_target.clone()
+        let attr: AstAttr = docx_ast_empty_attr()
+        if tokens[idx].image_width_emu > 0u64 {
+            let w: str = docx_ast_emu_inches(mut budget, tokens[idx].image_width_emu)?
+            attr.keyvals.push(AstKeyVal { key: "width", value: w })
+        }
+        if tokens[idx].image_height_emu > 0u64 {
+            let h: str = docx_ast_emu_inches(mut budget, tokens[idx].image_height_emu)?
+            attr.keyvals.push(AstKeyVal { key: "height", value: h })
+        }
+        let alt_ids: Vec<AstInlineId> = docx_ast_alt_inlines(
+            mut budget, mut arena, tokens[idx].image_alt,
+        )?
+        let tid: AstInlineId = docx_ast_push_inline(
+            mut budget, mut arena,
+            move AstInline.Image {
+                attr,
+                inlines: alt_ids,
+                target: AstTarget { url: target, title: "" },
+            },
+        )?
+        out.push(tid)
+    } else if kind == DOCX_AST_TOKEN_ANCHOR {
+        let name: str = tokens[idx].text.clone()
+        docx_ast_charge_text(mut budget, name.len)?
+        let attr: AstAttr = AstAttr {
+            id: name,
+            classes: ["anchor"],
+            keyvals: Vec.new<AstKeyVal>(),
+        }
+        let sid: AstInlineId = docx_ast_push_inline(
+            mut budget, mut arena,
+            move AstInline.Span { attr, inlines: Vec.new<AstInlineId>() },
+        )?
+        out.push(sid)
+    } else if kind == DOCX_AST_TOKEN_MATH_INLINE || kind == DOCX_AST_TOKEN_MATH_DISPLAY {
+        let text: str = tokens[idx].text.clone()
+        docx_ast_charge_text(mut budget, text.len)?
+        let math_type: AstMathType = if kind == DOCX_AST_TOKEN_MATH_INLINE {
+            .InlineMath
+        } else {
+            .DisplayMath
+        }
+        let mid: AstInlineId = docx_ast_push_inline(
+            mut budget, mut arena, move AstInline.Math { math_type, text },
+        )?
+        out.push(mid)
+    } else if kind == DOCX_AST_TOKEN_COMMENT_START {
+        let cid: str = tokens[idx].text.clone()
+        let found: Option<u64> = parts.comment_index.lookup_str(cid)
+        match found {
+            .Some(ci) => {
+                let has_author: bool = match parts.comments[ci].author {
+                    .Some(_) => true,
+                    .None => false,
+                }
+                if has_author {
+                    let keyvals: Vec<AstKeyVal> = Vec.new<AstKeyVal>()
+                    let cid_out: str = if cid == DXE_EMPTY_COMMENT_ID { "" } else { cid.clone() }
+                    docx_ast_charge_text(mut budget, cid_out.len)?
+                    keyvals.push(AstKeyVal { key: "comment-id", value: cid_out })
+                    match parts.comments[ci].author {
+                        .Some(v) => {
+                            docx_ast_charge_text(mut budget, v.len)?
+                            keyvals.push(AstKeyVal { key: "author", value: v.clone() })
+                        },
+                        .None => {},
+                    }
+                    match parts.comments[ci].date {
+                        .Some(v) => {
+                            docx_ast_charge_text(mut budget, v.len)?
+                            keyvals.push(AstKeyVal { key: "date", value: v.clone() })
+                        },
+                        .None => {},
+                    }
+                    let kids: Vec<AstInlineId> = docx_ast_comment_inlines(
+                        mut budget, mut arena, parts, ci, depth + 1u64,
+                    )?
+                    let attr: AstAttr = AstAttr {
+                        id: "",
+                        classes: ["comment-start"],
+                        keyvals,
+                    }
+                    let sid: AstInlineId = docx_ast_push_inline(
+                        mut budget, mut arena,
+                        move AstInline.Span { attr, inlines: kids },
+                    )?
+                    out.push(sid)
+                }
+            },
+            .None => {},
+        }
+    } else if kind == DOCX_AST_TOKEN_COMMENT_END {
+        let cid: str = tokens[idx].text.clone()
+        let cid_out: str = if cid == DXE_EMPTY_COMMENT_ID { "" } else { cid.clone() }
+        docx_ast_charge_text(mut budget, cid_out.len)?
+        let keyvals: Vec<AstKeyVal> = [
+            AstKeyVal { key: "comment-id", value: cid_out },
+        ]
+        let attr: AstAttr = AstAttr {
+            id: "",
+            classes: ["comment-end"],
+            keyvals,
+        }
+        let sid: AstInlineId = docx_ast_push_inline(
+            mut budget, mut arena,
+            move AstInline.Span { attr, inlines: Vec.new<AstInlineId>() },
+        )?
+        out.push(sid)
+    } else if kind == DOCX_AST_TOKEN_FOOTNOTE_REF || kind == DOCX_AST_TOKEN_ENDNOTE_REF {
+        let nid: str = tokens[idx].text.clone()
+        let found: Option<u64> = if kind == DOCX_AST_TOKEN_FOOTNOTE_REF {
+            parts.footnote_index.lookup_str(nid)
+        } else {
+            parts.endnote_index.lookup_str(nid)
+        }
+        let blocks: Vec<AstBlockId> = Vec.new<AstBlockId>()
+        match found {
+            .Some(ni) => {
+                let key: u64 = docx_ast_part_key_note(ni)
+                docx_ast_part_enter(mut budget, key, depth + 1u64)?
+                let saved_note_rich: DxeParaRunIndex = budget.rich_index.clone()
+                if ni < parts.note_rich.len() {
+                    budget.rich_index = parts.note_rich[ni].clone()
+                }
+                blocks = docx_ast_map_blocks(
+                    mut budget, mut arena, parts, parts.notes[ni].blocks.view_of(),
+                    depth + 1u64,
+                )?
+                budget.rich_index = saved_note_rich
+                docx_ast_part_leave(mut budget, key)
+            },
+            .None => {},
+        }
+        let nid_out: AstInlineId = docx_ast_push_inline(
+            mut budget, mut arena, move AstInline.Note { blocks },
+        )?
+        out.push(nid_out)
+    } else {
+        let word: str = tokens[idx].text.clone()
+        let id: AstInlineId = docx_ast_push_inline(
+            mut budget, mut arena, move AstInline.Str { text: word },
+        )?
+        out.push(id)
+    }
+}
+
+/// Emit one merged Str for adjacent same-style word tokens without quadratic concatenation.
+priv fn docx_ast_emit_text_merged(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    tokens: [DocxAstToken],
+    start: u64,
+    limit: u64,
+    mut out: Vec<AstInlineId>,
+) -> u64 fails { Fault } {
+    let fin: u64 = start + 1u64
+    while fin < limit && tokens[fin].kind == DOCX_AST_TOKEN_TEXT
+        && tokens[fin].bold == tokens[start].bold && tokens[fin].italic == tokens[start].italic
+        && tokens[fin].underline == tokens[start].underline
+        && tokens[fin].strike == tokens[start].strike && tokens[fin].vert == tokens[start].vert
+        && tokens[fin].smallcaps == tokens[start].smallcaps
+        && tokens[fin].code == tokens[start].code
+        && tokens[fin].link == tokens[start].link {
+        fin += 1u64
+    }
+    if fin == start + 1u64 {
+        let word: str = tokens[start].text.clone()
+        let id: AstInlineId = docx_ast_push_inline(
+            mut budget, mut arena, move AstInline.Str { text: word },
+        )?
+        out.push(id)
+        return fin
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let k: u64 = start
+    while k < fin {
+        buf.push_str(tokens[k].text)
+        k += 1u64
+    }
+    let text: str = buf.into_str_lossy()
+    let id: AstInlineId = docx_ast_push_inline(
+        mut budget, mut arena, move AstInline.Str { text },
+    )?
+    out.push(id)
+    fin
+}
+
+@derive(Copy)
+priv struct DocxAstActiveStyle {
+    priv bold: bool
+    priv italic: bool
+    priv underline: bool
+    priv strike: bool
+    priv sup: bool
+    priv sub: bool
+    priv smallcaps: bool
+    priv code: bool
+}
+
+priv fn docx_ast_active_none() -> DocxAstActiveStyle {
+    DocxAstActiveStyle {
+        bold: false, italic: false, underline: false, strike: false,
+        sup: false, sub: false, smallcaps: false, code: false,
+    }
+}
+
+priv fn docx_ast_token_flag(t: DocxAstToken, which: u8) -> bool {
+    if which == 0u8 { return t.bold }
+    if which == 1u8 { return t.italic }
+    if which == 2u8 { return t.underline }
+    if which == 3u8 { return t.strike }
+    if which == 4u8 { return t.vert == 1u8 }
+    if which == 5u8 { return t.vert == 2u8 }
+    if which == 6u8 { return t.smallcaps }
+    if which == 7u8 { return t.code }
+    false
+}
+
+priv fn docx_ast_token_any_style(t: DocxAstToken) -> bool {
+    t.bold || t.italic || t.underline || t.strike || t.vert != 0u8 || t.smallcaps || t.code
+}
+
+priv fn docx_ast_active_flag(a: DocxAstActiveStyle, which: u8) -> bool {
+    if which == 0u8 { return a.bold }
+    if which == 1u8 { return a.italic }
+    if which == 2u8 { return a.underline }
+    if which == 3u8 { return a.strike }
+    if which == 4u8 { return a.sup }
+    if which == 5u8 { return a.sub }
+    if which == 6u8 { return a.smallcaps }
+    if which == 7u8 { return a.code }
+    false
+}
+
+priv fn docx_ast_active_with(a: DocxAstActiveStyle, which: u8) -> DocxAstActiveStyle {
+    let r: DocxAstActiveStyle = a
+    if which == 0u8 { r.bold = true }
+    else if which == 1u8 { r.italic = true }
+    else if which == 2u8 { r.underline = true }
+    else if which == 3u8 { r.strike = true }
+    else if which == 4u8 { r.sup = true }
+    else if which == 5u8 { r.sub = true }
+    else if which == 6u8 { r.smallcaps = true }
+    else if which == 7u8 { r.code = true }
+    r
+}
+
+priv fn docx_ast_style_span_end(
+    tokens: [DocxAstToken],
+    start: u64,
+    limit: u64,
+    which: u8,
+) -> u64 {
+    let i: u64 = start
+    while i < limit {
+        if !docx_ast_token_flag(tokens[i], which) { break }
+        i += 1u64
+    }
+    i
+}
+
+priv fn docx_ast_render_styled(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    parts: DocxAstParts,
+    tokens: [DocxAstToken],
+    lo: u64,
+    hi: u64,
+    active: DocxAstActiveStyle,
+    depth: u64,
+    mut out: Vec<AstInlineId>,
+) fails { Fault } {
+    let i: u64 = lo
+    while i < hi {
+        let mut_needed: bool = for which in 0u8..8u8 {
+            if docx_ast_token_flag(tokens[i], which) && !docx_ast_active_flag(active, which) {
+                break true
+            }
+        } else { false }
+        if !mut_needed {
+            if tokens[i].kind == DOCX_AST_TOKEN_TEXT {
+                i = docx_ast_emit_text_merged(
+                    mut budget, mut arena, tokens, i, hi, mut out,
+                )?
+            } else {
+                docx_ast_emit_token(mut budget, mut arena, parts, tokens, i, depth, mut out)?
+                i += 1u64
+            }
+        } else {
+            let order: [u8] = [1u8, 0u8, 2u8, 6u8, 3u8, 4u8, 5u8, 7u8]
+            let choice: u8 = 255u8
+            let best: u64 = 0u64
+            for oi in 0..order.len {
+                let which: u8 = order[oi]
+                let need: bool = docx_ast_token_flag(tokens[i], which)
+                    && !docx_ast_active_flag(active, which)
+                if need {
+                    let e: u64 = docx_ast_style_span_end(tokens, i, hi, which)
+                    if e > best {
+                        choice = which
+                        best = e
+                    }
+                }
+            }
+            if choice == 255u8 || best <= i { fail Fault.Format }
+            let end: u64 = best
+            if choice == 7u8 {
+                let ctext: str = ""
+                for k in i..end {
+                    let kk: u8 = tokens[k].kind
+                    if kk == DOCX_AST_TOKEN_TEXT {
+                        ctext.push(tokens[k].text)
+                    } else if kk == DOCX_AST_TOKEN_SPACE || kk == DOCX_AST_TOKEN_BREAK {
+                        ctext.push(" ")
+                    } else if kk == DOCX_AST_TOKEN_LINEBREAK {
+                        ctext.push("\n")
+                    }
+                }
+                let code_id: AstInlineId = docx_ast_push_inline(
+                    mut budget, mut arena,
+                    move AstInline.Code { attr: docx_ast_empty_attr(), text: ctext },
+                )?
+                out.push(code_id)
+                i = end
+                continue
+            }
+            let kids: Vec<AstInlineId> = Vec.new<AstInlineId>()
+            let next_active: DocxAstActiveStyle = docx_ast_active_with(active, choice)
+            docx_ast_render_styled(
+                mut budget, mut arena, parts, tokens, i, end,
+                next_active, depth, mut kids,
+            )?
+            let wid: AstInlineId = if choice == 0u8 {
+                docx_ast_push_inline(
+                    mut budget, mut arena, move AstInline.Strong { inlines: kids },
+                )?
+            } else if choice == 1u8 {
+                docx_ast_push_inline(
+                    mut budget, mut arena, move AstInline.Emph { inlines: kids },
+                )?
+            } else if choice == 2u8 {
+                docx_ast_push_inline(
+                    mut budget, mut arena, move AstInline.Underline { inlines: kids },
+                )?
+            } else if choice == 3u8 {
+                docx_ast_push_inline(
+                    mut budget, mut arena, move AstInline.Strikeout { inlines: kids },
+                )?
+            } else if choice == 4u8 {
+                docx_ast_push_inline(
+                    mut budget, mut arena, move AstInline.Superscript { inlines: kids },
+                )?
+            } else if choice == 5u8 {
+                docx_ast_push_inline(
+                    mut budget, mut arena, move AstInline.Subscript { inlines: kids },
+                )?
+            } else {
+                docx_ast_push_inline(
+                    mut budget, mut arena, move AstInline.SmallCaps { inlines: kids },
+                )?
+            }
+            out.push(wid)
+            i = end
+        }
+    }
+}
+
+priv fn docx_ast_render_plain_range(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    parts: DocxAstParts,
+    tokens: [DocxAstToken],
+    lo: u64,
+    hi: u64,
+    depth: u64,
+    mut out: Vec<AstInlineId>,
+) fails { Fault } {
+    let i: u64 = lo
+    while i < hi {
+        docx_ast_charge_work(mut budget, 1u64)?
+        if !docx_ast_token_any_style(tokens[i]) {
+            if tokens[i].kind == DOCX_AST_TOKEN_TEXT {
+                i = docx_ast_emit_text_merged(
+                    mut budget, mut arena, tokens, i, hi, mut out,
+                )?
+            } else {
+                docx_ast_emit_token(mut budget, mut arena, parts, tokens, i, depth, mut out)?
+                i += 1u64
+            }
+        } else {
+            let j: u64 = i
+            while j < hi && docx_ast_token_any_style(tokens[j]) {
+                j += 1u64
+            }
+            let gs: u64 = i
+            while gs < j && docx_ast_token_is_space_kind(tokens[gs].kind) {
+                docx_ast_emit_token(mut budget, mut arena, parts, tokens, gs, depth, mut out)?
+                gs += 1u64
+            }
+            if gs < j {
+                let ge: u64 = j
+                while ge > gs && docx_ast_token_is_space_kind(tokens[ge - 1u64].kind) {
+                    ge -= 1u64
+                }
+                if gs < ge {
+                    docx_ast_render_styled(
+                        mut budget, mut arena, parts, tokens, gs, ge,
+                        docx_ast_active_none(), depth, mut out,
+                    )?
+                }
+                let k: u64 = ge
+                while k < j {
+                    docx_ast_emit_token(mut budget, mut arena, parts, tokens, k, depth, mut out)?
+                    k += 1u64
+                }
+            }
+            i = j
+        }
+    }
+}
+
+priv fn docx_ast_push_anchor_token(
+    mut budget: DocxAstBudget,
+    mut tokens: Vec<DocxAstToken>,
+    name: str,
+    revisions: [docx.Revision],
+) fails { Fault } {
+    if tokens.len() >= DOCX_AST_MAX_OUTPUT_NODES { fail Fault.Format }
+    docx_ast_charge_work(mut budget, 1u64)?
+    docx_ast_charge_text(mut budget, name.len)?
+    tokens.push(DocxAstToken {
+        kind: DOCX_AST_TOKEN_ANCHOR,
+        text: name.clone(),
+        bold: false,
+        italic: false,
+        underline: false,
+        strike: false,
+        vert: 0u8,
+        smallcaps: false,
+        code: false,
+        link: "",
+        link_wrap: false,
+        image_target: "",
+        image_alt: "",
+        image_width_emu: 0u64,
+        image_height_emu: 0u64,
+        revisions: docx_ast_token_revisions(mut budget, revisions)?,
+    })
+}
+
+priv fn docx_ast_opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x == y,
+            .None => false,
+        },
+        .None => match b {
+            .Some(_) => false,
+            .None => true,
+        },
+    }
+}
+
+priv fn docx_ast_revision_equal(a: docx.Revision, b: docx.Revision) -> bool {
+    a.deleted == b.deleted && docx_ast_opt_str_eq(a.author, b.author)
+        && docx_ast_opt_str_eq(a.date, b.date)
+}
+
+priv fn docx_ast_filter_tokens(
+    track_changes: DocxTrackChanges,
+    move raw: Vec<DocxAstToken>,
+) -> Vec<DocxAstToken> {
+    let out: Vec<DocxAstToken> = Vec.with_capacity<DocxAstToken>(raw.len())
+    for token in move raw {
+        let comment_marker: bool = token.kind == DOCX_AST_TOKEN_COMMENT_START
+            || token.kind == DOCX_AST_TOKEN_COMMENT_END
+        let keep: bool = docx_revisions_selected(
+            token.revisions.view_of(), track_changes,
+        ) && !(comment_marker && track_changes != .All)
+        if keep {
+            if track_changes != .All {
+                token.revisions = Vec.new<docx.Revision>()
+            }
+            let is_space: bool = docx_ast_token_is_space_kind(token.kind)
+            let prev_space: bool = out.len() > 0u64
+                && docx_ast_token_is_space_kind(out[out.len() - 1u64].kind)
+            if token.kind == DOCX_AST_TOKEN_LINEBREAK {
+                if out.len() > 0u64 && out[out.len() - 1u64].kind == DOCX_AST_TOKEN_SPACE {
+                    let _ = out.pop() ?? DocxAstToken {
+                        kind: DOCX_AST_TOKEN_TEXT, text: "", bold: false, italic: false,
+                        underline: false, strike: false, vert: 0u8, smallcaps: false,
+                        code: false, link: "", link_wrap: false, image_target: "",
+                        image_alt: "", image_width_emu: 0u64, image_height_emu: 0u64,
+                        revisions: Vec.new<docx.Revision>(),
+                    }
+                }
+                out.push(token)
+                continue
+            }
+            if is_space && prev_space {
+                if token.kind == DOCX_AST_TOKEN_BREAK
+                    && out[out.len() - 1u64].kind == DOCX_AST_TOKEN_SPACE {
+                    let last: u64 = out.len() - 1u64
+                    out[last].kind = DOCX_AST_TOKEN_BREAK
+                    out[last].text = ""
+                    out[last].bold = token.bold
+                    out[last].italic = token.italic
+                    out[last].underline = token.underline
+                    out[last].link = token.link.clone()
+                    out[last].link_wrap = token.link_wrap
+                    out[last].revisions = token.revisions
+                }
+                continue
+            }
+            out.push(token)
+        }
+    }
+    out
+}
+
+/// Render a revision-free token slice: group links then text styles/leaves.
+priv fn docx_ast_render_token_range(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    parts: DocxAstParts,
+    tokens: [DocxAstToken],
+    lo: u64,
+    hi: u64,
+    depth: u64,
+    mut out: Vec<AstInlineId>,
+) fails { Fault } {
+    let pos: u64 = lo
+    while pos < hi {
+        docx_ast_charge_work(mut budget, 1u64)?
+        let link_active: bool = tokens[pos].link.len > 0u64 || tokens[pos].link_wrap
+        if link_active {
+            let link: str = tokens[pos].link.clone()
+            let wrap: bool = tokens[pos].link_wrap
+            let lend: u64 = pos
+            while lend < hi && tokens[lend].link == link && tokens[lend].link_wrap == wrap {
+                lend += 1u64
+            }
+            let kids: Vec<AstInlineId> = Vec.new<AstInlineId>()
+            docx_ast_render_plain_range(
+                mut budget, mut arena, parts, tokens, pos, lend, depth, mut kids,
+            )?
+            docx_ast_charge_text(mut budget, link.len)?
+            let lid: AstInlineId = docx_ast_push_inline(
+                mut budget, mut arena,
+                move AstInline.Link {
+                    attr: docx_ast_empty_attr(),
+                    inlines: kids,
+                    target: AstTarget { url: link, title: "" },
+                },
+            )?
+            out.push(lid)
+            pos = lend
+        } else {
+            let j: u64 = pos
+            while j < hi && tokens[j].link.len == 0u64 && !tokens[j].link_wrap {
+                j += 1u64
+            }
+            docx_ast_render_plain_range(
+                mut budget, mut arena, parts, tokens, pos, j, depth, mut out,
+            )?
+            pos = j
+        }
+    }
+}
+
+/// Render tokens with nested revision Span wrappers for --track-changes=all.
+priv fn docx_ast_render_revision_range(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    parts: DocxAstParts,
+    tokens: [DocxAstToken],
+    lo: u64,
+    hi: u64,
+    level: u64,
+    depth: u64,
+    mut out: Vec<AstInlineId>,
+) fails { Fault } {
+    let i: u64 = lo
+    while i < hi {
+        docx_ast_charge_work(mut budget, 1u64)?
+        if tokens[i].revisions.len() <= level {
+            let j: u64 = i
+            while j < hi && tokens[j].revisions.len() <= level { j += 1u64 }
+            docx_ast_render_token_range(
+                mut budget, mut arena, parts, tokens, i, j, depth, mut out,
+            )?
+            i = j
+        } else {
+            let rev: docx.Revision = tokens[i].revisions[level]
+            let j: u64 = i
+            while j < hi && tokens[j].revisions.len() > level
+                && docx_ast_revision_equal(tokens[j].revisions[level], rev) {
+                j += 1u64
+            }
+            let kids: Vec<AstInlineId> = Vec.new<AstInlineId>()
+            docx_ast_render_revision_range(
+                mut budget, mut arena, parts, tokens, i, j, level + 1u64, depth, mut kids,
+            )?
+            let attr: AstAttr = docx_ast_revision_attr(mut budget, rev, false)?
+            let sid: AstInlineId = docx_ast_push_inline(
+                mut budget, mut arena,
+                move AstInline.Span { attr, inlines: kids },
+            )?
+            out.push(sid)
+            i = j
+        }
+    }
+}
+
+priv fn docx_ast_para_key(para: docx.Paragraph) -> str {
+    let key: str = ""
+    key.push(para.style_id)
+    for i in 0..para.runs.len() {
+        let r: docx.Run = para.runs[i]
+        if r.kind == docx.RunKind.Normal && r.text.len > 0u64 {
+            key.push_byte(31u8)
+            key.push(r.text)
+        }
+    }
+    key
+}
+
+priv fn docx_ast_lookup_rich(mut budget: DocxAstBudget, para: docx.Paragraph) -> Option<DxeParaRich> {
+    let key: str = docx_ast_para_key(para)
+    dxe_rich_lookup(mut budget.rich_index, key)
+}
+
+priv fn docx_ast_eff_for_rich(run: docx.Run, rt: DxeRichText) -> DocxAstEffStyle {
+    let b: bool = if rt.b_mode == 1u8 { true } else if rt.b_mode == 2u8 { false } else { run.bold }
+    let it: bool = if rt.i_mode == 1u8 { true } else if rt.i_mode == 2u8 { false } else { run.italic }
+    let ul: bool = if rt.u_mode == 1u8 { true } else if rt.u_mode == 2u8 { false } else { run.underline }
+    DocxAstEffStyle {
+        bold: b,
+        italic: it,
+        underline: ul,
+        strike: rt.strike,
+        vert: rt.vert,
+        smallcaps: rt.smallcaps,
+        code: rt.code,
+    }
+}
+
+priv fn docx_ast_runs_inlines_mode(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    parts: DocxAstParts,
+    runs: [docx.Run],
+    rich_opt: Option<DxeParaRich>,
+    depth: u64,
+    trim_leading: bool,
+    trim_trailing: bool,
+) -> Vec<AstInlineId> fails { Fault } {
+    docx_ast_check_depth(depth)?
+    let raw_tokens: Vec<DocxAstToken> = Vec.new<DocxAstToken>()
+    let has_rich: bool = rich_opt is Option.Some(_)
+    let rich_empty: DxeParaRich = DxeParaRich {
+        style_id: "", key: "", texts: Vec.new<DxeRichText>(), maths: Vec.new<DxeMathTex>(),
+        breaks_leading: 0u64,
+    }
+    let rich: DxeParaRich = match rich_opt {
+        Option.Some(r) => r,
+        Option.None => rich_empty,
+    }
+    if has_rich && rich.breaks_leading > 0u64 {
+        if rich.breaks_leading > 65_536u64 { fail Fault.Format }
+        for _ in 0..rich.breaks_leading {
+            docx_ast_push_special_token(
+                mut budget, mut raw_tokens, DOCX_AST_TOKEN_LINEBREAK, "", [],
+            )?
+        }
+    }
+    let text_cursor: u64 = 0u64
+    let math_cursor: u64 = 0u64
+    for i in 0..runs.len() {
+        let run: docx.Run = runs[i]
+        if run.kind == docx.RunKind.MathInline || run.kind == docx.RunKind.MathDisplay {
+            let want_kind: u8 = if run.kind == docx.RunKind.MathInline { 1u8 } else { 2u8 }
+            let token_kind: u8 = if run.kind == docx.RunKind.MathInline {
+                DOCX_AST_TOKEN_MATH_INLINE
+            } else {
+                DOCX_AST_TOKEN_MATH_DISPLAY
+            }
+            let mut_used: bool = false
+            if has_rich {
+                while math_cursor < rich.maths.len() && rich.maths[math_cursor].kind != want_kind {
+                    math_cursor += 1u64
+                }
+                if math_cursor < rich.maths.len() {
+                    let mtex: str = rich.maths[math_cursor].tex.clone()
+                    math_cursor += 1u64
+                    docx_ast_push_special_token(
+                        mut budget, mut raw_tokens, token_kind, mtex, run.revisions.view_of(),
+                    )?
+                    mut_used = true
+                }
+            }
+            if !mut_used {
+                docx_ast_tokenize_run(mut budget, run, docx_ast_eff_from_run(run), mut raw_tokens)?
+            }
+            continue
+        }
+        let mut_style: DocxAstEffStyle = docx_ast_eff_from_run(run)
+        let mut_breaks: u64 = 0u64
+        let is_text_run: bool = run.kind == docx.RunKind.Normal && run.text.len > 0u64
+        if is_text_run && has_rich {
+            while text_cursor < rich.texts.len() && rich.texts[text_cursor].text != run.text {
+                text_cursor += 1u64
+            }
+            if text_cursor < rich.texts.len() {
+                let rt: DxeRichText = rich.texts[text_cursor]
+                mut_style = docx_ast_eff_for_rich(run, rt)
+                mut_breaks = rt.break_after
+                text_cursor += 1u64
+            }
+            if mut_breaks > 65_536u64 { fail Fault.Format }
+        }
+        docx_ast_tokenize_run(mut budget, run, mut_style, mut raw_tokens)?
+        if mut_breaks > 0u64 {
+            for _ in 0..mut_breaks {
+                docx_ast_push_special_token(
+                    mut budget, mut raw_tokens, DOCX_AST_TOKEN_LINEBREAK, "",
+                    run.revisions.view_of(),
+                )?
+            }
+        }
+    }
+    let tokens_raw: Vec<DocxAstToken> = docx_ast_filter_tokens(
+        budget.track_changes, move raw_tokens,
+    )
+    let tokens: Vec<DocxAstToken> = Vec.with_capacity<DocxAstToken>(tokens_raw.len())
+    for ti in 0..tokens_raw.len() {
+        let tok: DocxAstToken = tokens_raw[ti].clone()
+        let skip_tok: bool = if tok.kind == DOCX_AST_TOKEN_COMMENT_START {
+            match parts.comment_index.lookup_str(tok.text) {
+                .Some(ci) => match parts.comments[ci].author {
+                    .Some(_) => false,
+                    .None => true,
+                },
+                .None => true,
+            }
+        } else {
+            false
+        }
+        if !skip_tok { tokens.push(tok) }
+    }
+    let start_idx: u64 = 0u64
+    let end_idx: u64 = tokens.len()
+    let s_idx: u64 = start_idx
+    if trim_leading {
+        while s_idx < end_idx && docx_ast_token_is_space_kind(tokens[s_idx].kind) {
+            s_idx += 1u64
+        }
+    }
+    let e_idx: u64 = end_idx
+    if trim_trailing {
+        while e_idx > s_idx && docx_ast_token_is_space_kind(tokens[e_idx - 1u64].kind) {
+            e_idx -= 1u64
+        }
+    }
+    let out: Vec<AstInlineId> = Vec.new<AstInlineId>()
+    docx_ast_render_revision_range(
+        mut budget, mut arena, parts, tokens.view_of(), s_idx, e_idx, 0u64, depth, mut out,
+    )?
+    out
+}
+
+priv fn docx_ast_paragraph_inlines_trim(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    parts: DocxAstParts,
+    para: docx.Paragraph,
+    depth: u64,
+    trim_trailing: bool,
+) -> Vec<AstInlineId> fails { Fault } {
+    docx_ast_check_depth(depth)?
+    docx_ast_charge_work(mut budget, 1u64)?
+    let rich_opt: Option<DxeParaRich> = docx_ast_lookup_rich(mut budget, para)
+    let ids: Vec<AstInlineId> = docx_ast_runs_inlines_mode(
+        mut budget, mut arena, parts, para.runs, rich_opt, depth, true, trim_trailing,
+    )?
+    if budget.track_changes == .All && docx_ast_para_is_mergeable_styled(budget, para) {
+        match para.mark_revision {
+            .Some(rev) => {
+                docx_ast_charge_work(mut budget, 1u64)?
+                let attr: AstAttr = docx_ast_revision_attr(mut budget, rev, true)?
+                let sid: AstInlineId = docx_ast_push_inline(
+                    mut budget, mut arena,
+                    move AstInline.Span { attr, inlines: Vec.new<AstInlineId>() },
+                )?
+                ids.push(sid)
+            },
+            .None => {},
+        }
+    }
+    ids
+}
+
+priv fn docx_ast_paragraph_inlines(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    parts: DocxAstParts,
+    para: docx.Paragraph,
+    depth: u64,
+) -> Vec<AstInlineId> fails { Fault } {
+    let ids: Vec<AstInlineId> = docx_ast_paragraph_inlines_trim(
+        mut budget, mut arena, parts, para, depth, true,
+    )?
+    ids
+}
+
+priv fn docx_ast_heading_inlines_trim(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    parts: DocxAstParts,
+    para: docx.Paragraph,
+    depth: u64,
+    trim_trailing: bool,
+) -> Vec<AstInlineId> fails { Fault } {
+    docx_ast_check_depth(depth)?
+    docx_ast_charge_work(mut budget, 1u64)?
+    let rich_opt: Option<DxeParaRich> = docx_ast_lookup_rich(mut budget, para)
+    let filtered: Vec<docx.Run> = Vec.with_capacity<docx.Run>(para.runs.len())
+    for i in 0..para.runs.len() {
+        let r: docx.Run = para.runs[i]
+        if r.anchor.len > 0u64 && r.text.len == 0u64 && r.image_target.len == 0u64 {
+            continue
+        }
+        filtered.push(r.clone())
+    }
+    let ids: Vec<AstInlineId> = docx_ast_runs_inlines_mode(
+        mut budget, mut arena, parts, filtered.view_of(), rich_opt, depth, true, trim_trailing,
+    )?
+    ids
+}
+
+priv fn docx_ast_map_paragraph_block_trim(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    parts: DocxAstParts,
+    para: docx.Paragraph,
+    depth: u64,
+    trim_trailing: bool,
+) -> AstBlockId fails { Fault } {
+    docx_ast_check_depth(depth)?
+    let level: u64 = docx_ast_para_heading_level(budget, para)
+    if level > 0u64 {
+        let ir_runs: Vec<Run> = map_runs_heading(para.runs, budget.track_changes)
+        let base_id: str = heading_id_base(ir_runs.view_of())
+        let hid: str = docx_ast_unique_heading_id(mut budget, base_id)?
+        for ri in 0..para.runs.len() {
+            let an: str = para.runs[ri].anchor.clone()
+            if an.len > 0u64 {
+                budget.heading_anchors.insert_str_view(an, hid.clone())
+            }
+        }
+        let attr: AstAttr = AstAttr { id: hid.clone(), classes: Vec.new<str>(), keyvals: Vec.new<AstKeyVal>() }
+        let inlines: Vec<AstInlineId> = docx_ast_heading_inlines_trim(
+            mut budget, mut arena, parts, para, depth + 1u64, trim_trailing,
+        )?
+        let bid: AstBlockId = docx_ast_push_block(
+            mut budget, mut arena,
+            move AstBlock.Header { level: level.to_i64(), attr, inlines },
+        )?
+        bid
+    } else {
+        let inlines: Vec<AstInlineId> = docx_ast_paragraph_inlines_trim(
+            mut budget, mut arena, parts, para, depth + 1u64, trim_trailing,
+        )?
+        let bid: AstBlockId = docx_ast_push_block(
+            mut budget, mut arena, move AstBlock.Para { inlines },
+        )?
+        bid
+    }
+}
+
+priv fn docx_ast_map_paragraph_block(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    parts: DocxAstParts,
+    para: docx.Paragraph,
+    depth: u64,
+) -> AstBlockId fails { Fault } {
+    let bid: AstBlockId = docx_ast_map_paragraph_block_trim(
+        mut budget, mut arena, parts, para, depth, true,
+    )?
+    bid
+}
+
+priv fn docx_ast_block_is_table(block: docx.Block) -> bool {
+    match block {
+        .Table { .. } => true,
+        .Paragraph { .. } => false,
+    }
+}
+
+priv struct DocxListItem {
+    priv ordered: bool
+    priv level: u64
+    priv style: AstListNumberStyle
+    priv start: i64
+    priv delim: AstListNumberDelim
+    priv compact: bool
+    priv inlines: Vec<AstInlineId>
+}
+
+priv struct DocxListFrame {
+    priv level: u64
+    priv ordered: bool
+    priv style: AstListNumberStyle
+    priv start: i64
+    priv delim: AstListNumberDelim
+    priv items: Vec<Vec<AstBlockId>>
+    priv current: Vec<AstBlockId>
+    priv has_current: bool
+}
+
+priv fn docx_ast_list_frame_new(
+    level: u64,
+    ordered: bool,
+    style: AstListNumberStyle,
+    start: i64,
+    delim: AstListNumberDelim,
+) -> DocxListFrame {
+    DocxListFrame {
+        level,
+        ordered,
+        style,
+        start,
+        delim,
+        items: Vec.new<Vec<AstBlockId>>(),
+        current: Vec.new<AstBlockId>(),
+        has_current: false,
+    }
+}
+
+priv fn docx_ast_list_dummy_frame() -> DocxListFrame {
+    DocxListFrame {
+        level: 0u64,
+        ordered: false,
+        style: AstListNumberStyle.DefaultStyle,
+        start: 1i64,
+        delim: AstListNumberDelim.Period,
+        items: Vec.new<Vec<AstBlockId>>(),
+        current: Vec.new<AstBlockId>(),
+        has_current: false,
+    }
+}
+
+priv fn docx_ast_list_close(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    mut frames: Vec<DocxListFrame>,
+    mut root: Vec<AstBlockId>,
+    depth: u64,
+) fails { Fault } {
+    if frames.len() == 0u64 { return }
+    docx_ast_check_depth(depth)?
+    let frame: DocxListFrame = frames.pop() ?? docx_ast_list_dummy_frame()
+    let DocxListFrame {
+        level: _,
+        ordered,
+        style,
+        start,
+        delim,
+        items,
+        current,
+        has_current,
+    } = frame
+    let list_items: Vec<Vec<AstBlockId>> = items
+    if has_current { list_items.push(current) }
+    if list_items.len() == 0u64 { return }
+    let block: AstBlock = if ordered {
+        AstBlock.OrderedList {
+            attrs: AstListAttributes {
+                start,
+                style,
+                delim,
+            },
+            items: list_items,
+        }
+    } else {
+        AstBlock.BulletList { items: list_items }
+    }
+    let bid: AstBlockId = docx_ast_push_block(mut budget, mut arena, move block)?
+    if frames.len() > 0u64 {
+        let pi: u64 = frames.len() - 1u64
+        frames[pi].current.push(bid)
+    } else {
+        root.push(bid)
+    }
+}
+
+priv fn docx_ast_list_delim(num: docx.Numbering, num_id: str, level: u64) -> AstListNumberDelim {
+    let found_num: bool = false
+    let abstract_id: str = ""
+    let last: u64 = std.u64.MAX
+    for i in 0..num.nums.len() {
+        if num.nums[i].num_id == num_id {
+            found_num = true
+            last = i
+        }
+    }
+    let _ = found_num
+    if last == std.u64.MAX { return AstListNumberDelim.Period }
+    abstract_id = num.nums[last].abstract_id.clone()
+    for ai in 0..num.abstracts.len() {
+        if num.abstracts[ai].abstract_id == abstract_id {
+            for li in 0..num.abstracts[ai].levels.len() {
+                if num.abstracts[ai].levels[li].level == level {
+                    let t: str = num.abstracts[ai].levels[li].text.clone()
+                    if t.len >= 2u64 && std.text.starts_with(t, "(") && std.text.ends_with(t, ")") {
+                        return AstListNumberDelim.TwoParens
+                    }
+                    if t.len >= 1u64 && std.text.ends_with(t, ")") {
+                        return AstListNumberDelim.OneParen
+                    }
+                    return AstListNumberDelim.Period
+                }
+            }
+        }
+    }
+    AstListNumberDelim.Period
+}
+
+priv fn docx_ast_build_list(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    entries: Vec<DocxListItem>,
+    depth: u64,
+    mut out_blocks: Vec<AstBlockId>,
+) fails { Fault } {
+    docx_ast_check_depth(depth)?
+    if entries.len() == 0u64 { return }
+    let min_level: u64 = entries[0].level
+    for i in 1..entries.len() {
+        if entries[i].level < min_level { min_level = entries[i].level }
+    }
+    let frames: Vec<DocxListFrame> = Vec.new<DocxListFrame>()
+    let root: Vec<AstBlockId> = Vec.new<AstBlockId>()
+    for ei in 0..entries.len() {
+        docx_ast_charge_work(mut budget, 1u64)?
+        let rel: u64 = if entries[ei].level >= min_level {
+            entries[ei].level - min_level
+        } else {
+            0u64
+        }
+        let ordered: bool = entries[ei].ordered
+        let style: AstListNumberStyle = entries[ei].style
+        loop {
+            if frames.len() == 0u64 { break }
+            let ti: u64 = frames.len() - 1u64
+            let tl: u64 = frames[ti].level
+            if tl > rel {
+                docx_ast_list_close(mut budget, mut arena, mut frames, mut root, depth + 1u64)?
+                continue
+            }
+            if tl == rel && (frames[ti].ordered != ordered || frames[ti].style != style
+                || frames[ti].start != entries[ei].start || frames[ti].delim != entries[ei].delim) {
+                docx_ast_list_close(mut budget, mut arena, mut frames, mut root, depth + 1u64)?
+                continue
+            }
+            break
+        }
+        if frames.len() == 0u64 {
+            frames.push(docx_ast_list_frame_new(rel, ordered, style, entries[ei].start, entries[ei].delim))
+        } else {
+            let ti: u64 = frames.len() - 1u64
+            if frames[ti].level < rel {
+                let eff: u64 = if rel > frames[ti].level + 1u64 {
+                    frames[ti].level + 1u64
+                } else {
+                    rel
+                }
+                frames.push(docx_ast_list_frame_new(eff, ordered, style, entries[ei].start, entries[ei].delim))
+            }
+        }
+        let ti: u64 = frames.len() - 1u64
+        if frames[ti].has_current {
+            let old: Vec<AstBlockId> = std.mem.replace<Vec<AstBlockId>>(
+                mut frames[ti].current,
+                Vec.new<AstBlockId>(),
+            )
+            frames[ti].items.push(old)
+        }
+        let inlines: Vec<AstInlineId> = entries[ei].inlines.clone()
+        let pid: AstBlockId = if entries[ei].compact {
+            docx_ast_push_block(mut budget, mut arena, move AstBlock.Plain { inlines })?
+        } else {
+            docx_ast_push_block(mut budget, mut arena, move AstBlock.Para { inlines })?
+        }
+        frames[ti].current.push(pid)
+        frames[ti].has_current = true
+    }
+    while frames.len() > 0u64 {
+        docx_ast_list_close(mut budget, mut arena, mut frames, mut root, depth + 1u64)?
+    }
+    for k in 0..root.len() { out_blocks.push(root[k]) }
+}
+
+priv fn docx_ast_check_table_layout(
+    table: docx.Table,
+    depth: u64,
+    mut budget: DocxAstBudget,
+) fails { Fault } {
+    docx_ast_check_depth(depth)?
+    let cols: u64 = table.columns.len()
+    if cols == 0u64 || cols > DOCX_AST_MAX_TABLE_CELLS { fail Fault.Format }
+    let rows_len: u64 = table.rows.len()
+    if rows_len > DOCX_AST_MAX_TABLE_CELLS / cols { fail Fault.Format }
+    let grid_cells: u64 = cols * rows_len
+    if grid_cells > DOCX_AST_MAX_TABLE_CELLS
+        || budget.table_cells > DOCX_AST_MAX_TABLE_CELLS - grid_cells {
+        fail Fault.Format
+    }
+    budget.table_cells += grid_cells
+    docx_ast_charge_work(mut budget, cols)?
+    docx_ast_charge_work(mut budget, grid_cells)?
+    docx_ast_charge_work(mut budget, rows_len)?
+    if rows_len == 0u64 { return }
+    let occ: Vec<u64> = Vec.with_capacity<u64>(cols)
+    for _ in 0..cols { occ.push(0u64) }
+    let remaining: u64 = rows_len
+    for r in 0..rows_len {
+        let row: docx.TableRow = table.rows[r]
+        if row.cells.len() > cols { fail Fault.Format }
+        let positions: Vec<u64> = Vec.new<u64>()
+        let spans: Vec<u64> = Vec.new<u64>()
+        let cursor: u64 = 0u64
+        for c in 0..row.cells.len() {
+            docx_ast_charge_work(mut budget, 1u64)?
+            let cell: docx.TableCell = row.cells[c]
+            let cs: u64 = cell.colspan
+            let rs: u64 = cell.rowspan
+            if cs == 0u64 || rs == 0u64 { fail Fault.Format }
+            if cs > DOCX_AST_MAX_TABLE_CELLS || rs > DOCX_AST_MAX_TABLE_CELLS { fail Fault.Format }
+            if rs > remaining { fail Fault.Format }
+            while cursor < cols && occ[cursor] > 0u64 { cursor += 1u64 }
+            if cursor >= cols { fail Fault.Format }
+            if cs > cols - cursor { fail Fault.Format }
+            for j in cursor..cursor + cs {
+                if occ[j] > 0u64 { fail Fault.Format }
+            }
+            positions.push(cursor)
+            spans.push(cs)
+            cursor += cs
+        }
+        for p in 0..positions.len() {
+            let pos: u64 = positions[p]
+            let cs: u64 = spans[p]
+            let rs: u64 = row.cells[p].rowspan
+            if rs > 1u64 {
+                for j in pos..pos + cs { occ[j] = rs }
+            }
+        }
+        for j in 0..cols {
+            if occ[j] > 0u64 { occ[j] -= 1u64 }
+        }
+        remaining -= 1u64
+    }
+}
+
+priv fn docx_ast_table_is_simple(budget: DocxAstBudget, table: docx.Table) -> bool {
+    for r in 0..table.rows.len() {
+        let row: docx.TableRow = table.rows[r]
+        for c in 0..row.cells.len() {
+            let cell: docx.TableCell = row.cells[c]
+            if cell.colspan != 1u64 || cell.rowspan != 1u64 { return false }
+            if cell.blocks.len() > 1u64 { return false }
+            if cell.blocks.len() == 1u64 {
+                let first_ok: bool = match cell.blocks[0] {
+                    .Paragraph { paragraph } => {
+                        paragraph.list is Option.None
+                            && docx_ast_para_heading_level(budget, paragraph) == 0u64
+                    },
+                    .Table { .. } => false,
+                }
+                if !first_ok { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn docx_ast_map_cell_blocks(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    parts: DocxAstParts,
+    cell: docx.TableCell,
+    simple: bool,
+    depth: u64,
+) -> Vec<AstBlockId> fails { Fault } {
+    docx_ast_check_depth(depth)?
+    let _ = simple
+    if cell.blocks.len() == 1u64 {
+        match cell.blocks[0] {
+            .Paragraph { paragraph } => {
+                if paragraph.list is Option.None && docx_ast_para_heading_level(budget, paragraph) == 0u64 {
+                    let inlines: Vec<AstInlineId> = docx_ast_paragraph_inlines(
+                        mut budget, mut arena, parts, paragraph, depth + 1u64,
+                    )?
+                    let pid: AstBlockId = docx_ast_push_block(
+                        mut budget, mut arena, move AstBlock.Plain { inlines },
+                    )?
+                    let out: Vec<AstBlockId> = [pid]
+                    return out
+                }
+            },
+            .Table { .. } => {},
+        }
+    }
+    let out: Vec<AstBlockId> = docx_ast_map_blocks(
+        mut budget, mut arena, parts, cell.blocks.view_of(), depth,
+    )?
+    out
+}
+
+priv fn docx_ast_map_table(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    parts: DocxAstParts,
+    table: docx.Table,
+    move caption_blocks: Vec<AstBlockId>,
+    depth: u64,
+) -> AstBlockId fails { Fault } {
+    docx_ast_check_depth(depth)?
+    docx_ast_check_table_layout(table, depth, mut budget)?
+    let cols: u64 = table.columns.len()
+    let rows_len: u64 = table.rows.len()
+    docx_ast_charge_work(mut budget, rows_len)?
+    docx_ast_charge_work(mut budget, cols * rows_len)?
+    let col_aligns: Vec<AstAlignment> = Vec.with_capacity<AstAlignment>(cols)
+    for i in 0..cols {
+        col_aligns.push(docx_ast_alignment(table.columns[i].alignment))
+    }
+    let simple: bool = docx_ast_table_is_simple(budget, table)
+    let first_header: i64 = if table.first_row && rows_len > 0u64 { 0i64 } else { -1i64 }
+    for r in 0..rows_len {
+        if table.rows[r].header && first_header < 0i64 {
+            first_header = r.to_i64()
+        }
+    }
+    let head_count: u64 = 0u64
+    for r in 0..rows_len {
+        if first_header >= 0i64 && (table.rows[r].header || r.to_i64() <= first_header) {
+            head_count += 1u64
+        }
+    }
+    let body_exists: bool = head_count < rows_len
+    let head_rows: Vec<AstRow> = Vec.new<AstRow>()
+    let body_rows: Vec<AstRow> = Vec.new<AstRow>()
+    let occ: Vec<u64> = Vec.with_capacity<u64>(cols)
+    for _ in 0..cols { occ.push(0u64) }
+    let remaining: u64 = rows_len
+    for r in 0..rows_len {
+        docx_ast_charge_work(mut budget, 1u64)?
+        let row: docx.TableRow = table.rows[r]
+        if row.cells.len() > cols { fail Fault.Format }
+        let positions: Vec<u64> = Vec.new<u64>()
+        let spans: Vec<u64> = Vec.new<u64>()
+        let cells: Vec<AstCell> = Vec.with_capacity<AstCell>(row.cells.len())
+        let cursor: u64 = 0u64
+        for c in 0..row.cells.len() {
+            docx_ast_charge_work(mut budget, 1u64)?
+            docx_ast_charge_output(mut budget, 1u64)?
+            let cell: docx.TableCell = row.cells[c]
+            let cs: u64 = cell.colspan
+            let rs: u64 = cell.rowspan
+            if cs == 0u64 || rs == 0u64 { fail Fault.Format }
+            if cs > DOCX_AST_MAX_TABLE_CELLS || rs > DOCX_AST_MAX_TABLE_CELLS { fail Fault.Format }
+            if rs > remaining { fail Fault.Format }
+            while cursor < cols && occ[cursor] > 0u64 { cursor += 1u64 }
+            if cursor >= cols { fail Fault.Format }
+            if cs > cols - cursor { fail Fault.Format }
+            for j in cursor..cursor + cs {
+                if occ[j] > 0u64 { fail Fault.Format }
+            }
+            let align: AstAlignment = docx_ast_alignment(cell.alignment)
+            let is_head_row: bool = first_header >= 0i64
+                && (row.header || r.to_i64() <= first_header)
+            let from_align_row: bool = (body_exists && !is_head_row)
+                || (!body_exists && is_head_row)
+            if align != .AlignDefault && from_align_row {
+                for j in cursor..cursor + cs {
+                    if col_aligns[j] == .AlignDefault {
+                        col_aligns[j] = align
+                    }
+                }
+            }
+            let blocks: Vec<AstBlockId> = docx_ast_map_cell_blocks(
+                mut budget, mut arena, parts, cell, simple, depth + 1u64,
+            )?
+            cells.push(AstCell {
+                attr: docx_ast_empty_attr(),
+                alignment: align,
+                rowspan: rs.to_i64(),
+                colspan: cs.to_i64(),
+                blocks,
+            })
+            positions.push(cursor)
+            spans.push(cs)
+            cursor += cs
+        }
+        for p in 0..positions.len() {
+            let pos: u64 = positions[p]
+            let cs: u64 = spans[p]
+            let rs: u64 = row.cells[p].rowspan
+            if rs > 1u64 {
+                for j in pos..pos + cs { occ[j] = rs }
+            }
+        }
+        for j in 0..cols {
+            if occ[j] > 0u64 { occ[j] -= 1u64 }
+        }
+        remaining -= 1u64
+        let ast_row: AstRow = AstRow { attr: docx_ast_empty_attr(), cells }
+        let is_head_row: bool = first_header >= 0i64
+            && (row.header || r.to_i64() <= first_header)
+        if is_head_row { head_rows.push(ast_row) } else { body_rows.push(ast_row) }
+    }
+    let grid_total: u64 = 0u64
+    let all_widths_positive: bool = cols > 0u64
+    for i in 0..cols {
+        let w: u64 = table.columns[i].width
+        if w == 0u64 { all_widths_positive = false }
+        if grid_total > std.u64.MAX - w {
+            grid_total = std.u64.MAX
+        } else {
+            grid_total += w
+        }
+    }
+    let width_denom: u64 = 0u64
+    if all_widths_positive && grid_total > 0u64 {
+        let eff_page: u64 = if budget.page_text_width > 10u64 {
+            budget.page_text_width - 10u64
+        } else {
+            budget.page_text_width
+        }
+        width_denom = if eff_page > grid_total {
+            eff_page
+        } else {
+            grid_total
+        }
+    }
+    let colspecs: Vec<AstColSpec> = Vec.with_capacity<AstColSpec>(cols)
+    for i in 0..cols {
+        let width: AstColWidth = if width_denom > 0u64 {
+            docx_ast_charge_work(mut budget, 1u64)?
+            let frac: f64 = table.columns[i].width.to_f64() / width_denom.to_f64()
+            let text: str = ""
+            std.text.push_f64_shortest(mut text, frac)
+            docx_ast_charge_text(mut budget, text.len)?
+            AstColWidth.ColWidth { text }
+        } else {
+            AstColWidth.ColWidthDefault
+        }
+        colspecs.push(AstColSpec { alignment: col_aligns[i], width })
+    }
+    let bodies: Vec<AstTableBody> = Vec.new<AstTableBody>()
+    if body_rows.len() > 0u64 {
+        bodies.push(AstTableBody {
+            attr: docx_ast_empty_attr(),
+            row_head_columns: 0i64,
+            head: Vec.new<AstRow>(),
+            body: body_rows,
+        })
+    } else if head_rows.len() > 0u64 {
+        bodies.push(AstTableBody {
+            attr: docx_ast_empty_attr(),
+            row_head_columns: 0i64,
+            head: Vec.new<AstRow>(),
+            body: Vec.new<AstRow>(),
+        })
+    }
+    let caption: AstCaption = AstCaption { short: Option.None, blocks: caption_blocks }
+    let head: AstTableHead = AstTableHead { attr: docx_ast_empty_attr(), rows: head_rows }
+    let foot: AstTableFoot = AstTableFoot { attr: docx_ast_empty_attr(), rows: Vec.new<AstRow>() }
+    let table_attr: AstAttr = if budget.docx_styles && table.style_id.len > 0u64 {
+        docx_ast_charge_text(mut budget, table.style_id.len)?
+        let keyvals: Vec<AstKeyVal> = [
+            AstKeyVal { key: "custom-style", value: table.style_id.clone() },
+        ]
+        AstAttr { id: "", classes: Vec.new<str>(), keyvals }
+    } else {
+        docx_ast_empty_attr()
+    }
+    let tid: AstBlockId = docx_ast_push_block(
+        mut budget, mut arena,
+        move AstBlock.Table {
+            attr: table_attr,
+            caption,
+            colspecs,
+            head,
+            bodies,
+            foot,
+        },
+    )?
+    tid
+}
+
+priv fn docx_ast_lower_style(style_name: str, style_id: str) -> str {
+    let raw: str = if style_name.len > 0u64 { style_name } else { style_id }
+    std.text.ascii_lower_str(std.text.trim(raw))
+}
+
+priv fn docx_ast_style_key(para: docx.Paragraph) -> str {
+    docx_ast_lower_style(para.style_name, para.style_id)
+}
+
+priv fn docx_ast_is_caption_style(style_id: str) -> bool {
+    let low: str = std.text.ascii_lower_str(style_id)
+    low == "tablecaption" || low == "table caption" || low == "caption"
+}
+
+priv fn docx_ast_is_caption_para(para: docx.Paragraph) -> bool {
+    docx_ast_is_caption_style(para.style_id)
+        || docx_ast_is_caption_style(para.style_name)
+}
+
+priv fn docx_ast_is_source_code_para(para: docx.Paragraph) -> bool {
+    let key: str = docx_ast_style_key(para)
+    key == "source code" || key == "sourcecode"
+}
+
+priv fn docx_ast_is_title_para(para: docx.Paragraph) -> bool {
+    docx_ast_style_key(para) == "title"
+}
+
+priv fn docx_ast_para_style_name(para: docx.Paragraph) -> str {
+    if para.style_name.len > 0u64 { para.style_name.clone() } else { para.style_id.clone() }
+}
+
+priv fn docx_ast_style_info(budget: DocxAstBudget, para: docx.Paragraph) -> DxeResolvedStyle {
+    dxe_resolve_style(budget.styles, para.style_id, para.style_name)
+}
+
+priv fn docx_ast_para_heading_level(budget: DocxAstBudget, para: docx.Paragraph) -> u64 {
+    let info: DxeResolvedStyle = docx_ast_style_info(budget, para)
+    if info.heading > 0u64 { return info.heading }
+    para.heading_level()
+}
+
+priv fn docx_ast_para_style_name_eff(budget: DocxAstBudget, para: docx.Paragraph) -> str {
+    let info: DxeResolvedStyle = docx_ast_style_info(budget, para)
+    if info.name.len > 0u64 { return info.name.clone() }
+    if para.style_name.len > 0u64 { return para.style_name.clone() }
+    para.style_id.clone()
+}
+
+priv fn docx_ast_is_caption_para_eff(budget: DocxAstBudget, para: docx.Paragraph) -> bool {
+    let info: DxeResolvedStyle = docx_ast_style_info(budget, para)
+    info.caption || docx_ast_is_caption_para(para)
+}
+
+priv fn docx_ast_is_source_code_para_eff(budget: DocxAstBudget, para: docx.Paragraph) -> bool {
+    let info: DxeResolvedStyle = docx_ast_style_info(budget, para)
+    info.source_code || docx_ast_is_source_code_para(para)
+}
+
+priv fn docx_ast_is_compact_para(budget: DocxAstBudget, para: docx.Paragraph) -> bool {
+    let info: DxeResolvedStyle = docx_ast_style_info(budget, para)
+    let nlow: str = std.text.ascii_lower_str(std.text.trim(info.name))
+    nlow == "compact" || para.style_id == "Compact"
+}
+
+priv fn docx_ast_para_is_mergeable_styled(budget: DocxAstBudget, para: docx.Paragraph) -> bool {
+    let info: DxeResolvedStyle = docx_ast_style_info(budget, para)
+    docx_ast_para_heading_level(budget, para) == 0u64
+        && para.list is Option.None
+        && !info.title && !info.subtitle && !info.author && !info.date
+        && !info.caption && !info.source_code && !info.quote
+        && !info.def_term && !info.definition
+        && !docx_ast_is_title_para(para)
+        && !docx_ast_is_caption_para(para)
+        && !docx_ast_is_source_code_para(para)
+}
+
+priv fn docx_ast_charged_style_name(
+    mut budget: DocxAstBudget,
+    para: docx.Paragraph,
+) -> str fails { Fault } {
+    let name: str = docx_ast_para_style_name_eff(budget, para)
+    docx_ast_charge_text(mut budget, name.len)?
+    name
+}
+
+priv fn docx_ast_text_is_decimal(text: str) -> bool {
+    let t: str = std.text.trim(text)
+    if t.len == 0u64 { return false }
+    let bytes: [u8] = t
+    for i in 0..bytes.len {
+        if bytes[i] < '0' || bytes[i] > '9' { return false }
+    }
+    true
+}
+
+priv fn docx_ast_caption_para_filtered(
+    mut budget: DocxAstBudget,
+    para: docx.Paragraph,
+) -> docx.Paragraph fails { Fault } {
+    let first_idx: u64 = std.u64.MAX
+    let second_idx: u64 = std.u64.MAX
+    for i in 0..para.runs.len() {
+        if para.runs[i].anchor.len > 0u64 { continue }
+        if first_idx == std.u64.MAX {
+            first_idx = i
+        } else if second_idx == std.u64.MAX {
+            second_idx = i
+            break
+        }
+    }
+    let drop_label: bool = first_idx != std.u64.MAX && second_idx != std.u64.MAX
+        && (para.runs[first_idx].text == "Table " || para.runs[first_idx].text == "Figure ")
+        && docx_ast_text_is_decimal(para.runs[second_idx].text)
+    let drop_count: u64 = if drop_label { 2u64 } else { 0u64 }
+    let clone_bytes: u64 = para.style_id.len + para.style_name.len
+    for i in 0..para.runs.len() {
+        if drop_label && (i == first_idx || i == second_idx) { continue }
+        clone_bytes += para.runs[i].text.len + para.runs[i].link.len
+        clone_bytes += para.runs[i].anchor.len + para.runs[i].image_target.len
+        clone_bytes += para.runs[i].image_alt.len
+    }
+    docx_ast_charge_text(mut budget, clone_bytes)?
+    let runs: Vec<docx.Run> = Vec.with_capacity<docx.Run>(para.runs.len() - drop_count)
+    for i in 0..para.runs.len() {
+        if drop_label && (i == first_idx || i == second_idx) { continue }
+        runs.push(para.runs[i].clone())
+    }
+    let paragraph: docx.Paragraph = docx.Paragraph {
+        runs,
+        style_id: para.style_id.clone(),
+        list: Option.None,
+        rule_after: false,
+        style_name: para.style_name.clone(),
+        custom_style: para.custom_style,
+    }
+    paragraph
+}
+
+priv fn docx_ast_map_caption_block(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    parts: DocxAstParts,
+    para: docx.Paragraph,
+    depth: u64,
+) -> AstBlockId fails { Fault } {
+    let filtered: docx.Paragraph = docx_ast_caption_para_filtered(mut budget, para)?
+    let bid: AstBlockId = docx_ast_map_paragraph_block(
+        mut budget, mut arena, parts, filtered, depth,
+    )?
+    bid
+}
+
+priv fn docx_ast_paragraph_image_only(budget: DocxAstBudget, para: docx.Paragraph) -> bool {
+    if docx_ast_para_heading_level(budget, para) > 0u64 || para.list is Option.Some(_) { return false }
+    let images: u64 = 0u64
+    let has_text: bool = false
+    for i in 0..para.runs.len() {
+        let r: docx.Run = para.runs[i]
+        if r.image_target.len > 0u64 {
+            images += 1u64
+        } else if r.text.len > 0u64 {
+            has_text = true
+        }
+    }
+    images == 1u64 && !has_text
+}
+
+
+priv fn docx_ast_code_para_text(
+    mut budget: DocxAstBudget,
+    para: docx.Paragraph,
+) -> str fails { Fault } {
+    let rich_opt: Option<DxeParaRich> = docx_ast_lookup_rich(mut budget, para)
+    let rich_ok: bool = rich_opt is Option.Some(_)
+    let rich: DxeParaRich = match rich_opt {
+        Option.Some(r) => r,
+        Option.None => DxeParaRich {
+            style_id: "", key: "", texts: Vec.new<DxeRichText>(),
+            maths: Vec.new<DxeMathTex>(), breaks_leading: 0u64,
+        },
+    }
+    let total: u64 = 0u64
+    let cursor: u64 = 0u64
+    for i in 0..para.runs.len() {
+        let r: docx.Run = para.runs[i]
+        if r.image_target.len == 0u64 {
+            if r.text.len > DOCX_AST_MAX_TEXT_BYTES - total { fail Fault.Format }
+            total += r.text.len
+            if rich_ok {
+                while cursor < rich.texts.len() && rich.texts[cursor].text != r.text {
+                    cursor += 1u64
+                }
+                if cursor < rich.texts.len() {
+                    let b: u64 = rich.texts[cursor].break_after
+                    if b > DOCX_AST_MAX_TEXT_BYTES - total { fail Fault.Format }
+                    total += b
+                    cursor += 1u64
+                }
+            }
+        }
+    }
+    docx_ast_charge_text(mut budget, total)?
+    let out: str = ""
+    cursor = 0u64
+    for i in 0..para.runs.len() {
+        let r: docx.Run = para.runs[i]
+        if r.image_target.len == 0u64 {
+            out.push(r.text)
+            if rich_ok {
+                while cursor < rich.texts.len() && rich.texts[cursor].text != r.text {
+                    cursor += 1u64
+                }
+                if cursor < rich.texts.len() {
+                    let b: u64 = rich.texts[cursor].break_after
+                    for _ in 0..b { out.push("\n") }
+                    cursor += 1u64
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn docx_ast_wrap_custom_style(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    inner: AstBlockId,
+    style_name: str,
+) -> AstBlockId fails { Fault } {
+    docx_ast_charge_text(mut budget, style_name.len)?
+    let keyvals: Vec<AstKeyVal> = [
+        AstKeyVal { key: "custom-style", value: style_name.clone() },
+    ]
+    let attr: AstAttr = AstAttr { id: "", classes: Vec.new<str>(), keyvals }
+    let children: Vec<AstBlockId> = [inner]
+    let did: AstBlockId = docx_ast_push_block(
+        mut budget, mut arena,
+        move AstBlock.Div { attr, blocks: children },
+    )?
+    did
+}
+
+priv fn docx_ast_table_caption_end(
+    mut budget: DocxAstBudget,
+    blocks: [docx.Block],
+    start: u64,
+) -> u64 fails { Fault } {
+    let j: u64 = start
+    while j < blocks.len() {
+        docx_ast_charge_work(mut budget, 1u64)?
+        match blocks[j] {
+            .Paragraph { paragraph } => {
+                if docx_ast_is_caption_para_eff(budget, paragraph) {
+                    j += 1u64
+                } else {
+                    break
+                }
+            },
+            .Table { .. } => break,
+        }
+    }
+    j
+}
+
+priv fn docx_ast_runs_have_visible_content(runs: [docx.Run]) -> bool {
+    for i in 0..runs.len() {
+        let r: docx.Run = runs[i]
+        if r.text.len > 0u64 || r.image_target.len > 0u64 || r.kind != docx.RunKind.Normal {
+            return true
+        }
+    }
+    false
+}
+
+priv fn docx_ast_clone_para_runs_into(
+    mut budget: DocxAstBudget,
+    mut dst: Vec<docx.Run>,
+    src: [docx.Run],
+) fails { Fault } {
+    let rev_entries: u64 = 0u64
+    let rev_bytes: u64 = 0u64
+    for i in 0..src.len() {
+        let n: u64 = src[i].revisions.len()
+        if n > DOCX_AST_MAX_REVISION_ENTRIES || rev_entries > DOCX_AST_MAX_REVISION_ENTRIES - n {
+            fail Fault.Format
+        }
+        rev_entries += n
+        for ri in 0..src[i].revisions.len() {
+            match src[i].revisions[ri].author {
+                .Some(v) => {
+                    if v.len > DOCX_AST_MAX_REVISION_BYTES
+                        || rev_bytes > DOCX_AST_MAX_REVISION_BYTES - v.len {
+                        fail Fault.Format
+                    }
+                    rev_bytes += v.len
+                },
+                .None => {},
+            }
+            match src[i].revisions[ri].date {
+                .Some(v) => {
+                    if v.len > DOCX_AST_MAX_REVISION_BYTES
+                        || rev_bytes > DOCX_AST_MAX_REVISION_BYTES - v.len {
+                        fail Fault.Format
+                    }
+                    rev_bytes += v.len
+                },
+                .None => {},
+            }
+        }
+    }
+    docx_ast_charge_work(mut budget, src.len)?;
+    for i in 0..src.len() {
+        docx_ast_charge_work(mut budget, 1u64)?
+        docx_ast_charge_text(mut budget, src[i].text.len)?
+        docx_ast_charge_text(mut budget, src[i].link.len)?
+        docx_ast_charge_text(mut budget, src[i].anchor.len)?
+        docx_ast_charge_text(mut budget, src[i].image_target.len)?
+        docx_ast_charge_text(mut budget, src[i].image_alt.len)?
+    }
+    docx_ast_charge_revision_meta(mut budget, rev_entries, rev_bytes)?
+    for i in 0..src.len() {
+        dst.push(src[i].clone())
+    }
+}
+
+priv fn docx_ast_run_visible(run: docx.Run, track_changes: DocxTrackChanges) -> bool {
+    if run.kind == docx.RunKind.CommentStart || run.kind == docx.RunKind.CommentEnd {
+        return false
+    }
+    if !docx_run_selected(run, track_changes) { return false }
+    if run.anchor.len > 0u64 { return true }
+    if run.image_target.len > 0u64 { return true }
+    if run.text.len > 0u64 { return true }
+    run.kind != docx.RunKind.Normal
+}
+
+priv fn docx_ast_para_visible(para: docx.Paragraph, track_changes: DocxTrackChanges) -> bool {
+    for i in 0..para.runs.len() {
+        if docx_ast_run_visible(para.runs[i], track_changes) { return true }
+    }
+    false
+}
+
+priv fn docx_ast_para_is_mergeable(para: docx.Paragraph) -> bool {
+    para.heading_level() == 0u64
+        && para.list is Option.None
+        && !docx_ast_is_title_para(para)
+        && !docx_ast_is_caption_para(para)
+        && !docx_ast_is_source_code_para(para)
+}
+
+priv fn docx_ast_para_mark_is_target(para: docx.Paragraph, track_changes: DocxTrackChanges) -> bool {
+    match para.mark_revision {
+        .Some(rev) => {
+            if track_changes is .Accept { rev.deleted }
+            else if track_changes is .Reject { !rev.deleted }
+            else { false }
+        },
+        .None => false,
+    }
+}
+
+priv fn docx_ast_template_paragraph(para: docx.Paragraph) -> docx.Paragraph {
+    docx.Paragraph {
+        runs: Vec.new<docx.Run>(),
+        style_id: para.style_id.clone(),
+        list: para.list.clone(),
+        rule_after: para.rule_after,
+        style_name: para.style_name.clone(),
+        custom_style: para.custom_style,
+        mark_revision: Option.None,
+    }
+}
+
+priv fn docx_ast_emit_merged_paragraph(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    parts: DocxAstParts,
+    paragraph: docx.Paragraph,
+    depth: u64,
+    keep_trailing: bool,
+    mut out: Vec<AstBlockId>,
+) fails { Fault } {
+    if budget.track_changes != .All
+        && !docx_ast_para_visible(paragraph, budget.track_changes)
+        && !paragraph.rule_after {
+        return
+    }
+    let bid: AstBlockId = docx_ast_map_paragraph_block_trim(
+        mut budget, mut arena, parts, paragraph, depth, !keep_trailing,
+    )?
+    let wrapped: AstBlockId = if budget.docx_styles
+        && paragraph.custom_style
+        && paragraph.rule_after == false {
+        let style_name: str = docx_ast_charged_style_name(mut budget, paragraph)?
+        docx_ast_wrap_custom_style(mut budget, mut arena, bid, style_name)?
+    } else {
+        bid
+    }
+    out.push(wrapped)
+    if paragraph.rule_after {
+        let rid: AstBlockId = docx_ast_push_block(
+            mut budget, mut arena, move AstBlock.HorizontalRule,
+        )?
+        out.push(rid)
+    }
+}
+
+priv fn docx_ast_map_blocks(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    parts: DocxAstParts,
+    blocks: [docx.Block],
+    depth: u64,
+) -> Vec<AstBlockId> fails { Fault } {
+    docx_ast_check_depth(depth)?
+    let out: Vec<AstBlockId> = Vec.new<AstBlockId>()
+    let pending_runs: Vec<docx.Run> = Vec.new<docx.Run>()
+    let pending_para: Option<docx.Paragraph> = Option.None
+    let pending_has_content: bool = false
+    let i: u64 = 0u64
+    while i < blocks.len() {
+        docx_ast_charge_work(mut budget, 1u64)?
+        if budget.track_changes != .All {
+            match blocks[i] {
+                .Paragraph { paragraph } => {
+                    let mergeable: bool = docx_ast_para_is_mergeable_styled(budget, paragraph)
+                    if mergeable && docx_ast_para_mark_is_target(paragraph, budget.track_changes) {
+                        match pending_para {
+                            .Some(_) => {
+                                if pending_has_content {
+                                    docx_ast_charge_text(mut budget, 1u64)?
+                                    pending_runs.push(docx.Run { text: " " })
+                                }
+                            },
+                            .None => {
+                                pending_para = Option.Some(docx_ast_template_paragraph(paragraph))
+                            },
+                        }
+                        if docx_ast_runs_have_visible_content(paragraph.runs) {
+                            pending_has_content = true
+                        }
+                        docx_ast_clone_para_runs_into(
+                            mut budget, mut pending_runs, paragraph.runs,
+                        )?
+                        i += 1u64
+                        continue
+                    } else {
+                        match pending_para {
+                            .Some(template) => {
+                                if !mergeable {
+                                    // Non-Para blocks cannot merge; Pandoc drops the active group.
+                                    pending_para = Option.None
+                                    pending_runs = Vec.new<docx.Run>()
+                                    pending_has_content = false
+                                } else {
+                                    let current_empty: bool =
+                                        !docx_ast_runs_have_visible_content(paragraph.runs)
+                                    let keep_trailing: bool = pending_has_content && current_empty
+                                    if pending_has_content {
+                                        docx_ast_charge_text(mut budget, 1u64)?
+                                        pending_runs.push(docx.Run { text: " " })
+                                    }
+                                    docx_ast_clone_para_runs_into(
+                                        mut budget, mut pending_runs, paragraph.runs,
+                                    )?
+                                    let merged: docx.Paragraph = docx.Paragraph {
+                                        runs: move pending_runs,
+                                        style_id: template.style_id.clone(),
+                                        list: template.list.clone(),
+                                        rule_after: template.rule_after,
+                                        style_name: template.style_name.clone(),
+                                        custom_style: template.custom_style,
+                                        mark_revision: Option.None,
+                                    }
+                                    docx_ast_emit_merged_paragraph(
+                                        mut budget, mut arena, parts, merged, depth, keep_trailing,
+                                        mut out,
+                                    )?
+                                    pending_para = Option.None
+                                    pending_runs = Vec.new<docx.Run>()
+                                    pending_has_content = false
+                                    i += 1u64
+                                    continue
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                },
+                _ => {
+                    if pending_para is Option.Some { .. } {
+                        pending_para = Option.None
+                        pending_runs = Vec.new<docx.Run>()
+                        pending_has_content = false
+                    }
+                },
+            }
+        }
+        match blocks[i] {
+            .Paragraph { paragraph } => {
+                if budget.track_changes == .All {
+                    if paragraph.runs.len() == 0u64 && !paragraph.rule_after {
+                        i += 1u64
+                        continue
+                    }
+                } else if !docx_ast_para_visible(paragraph, budget.track_changes)
+                    && !paragraph.rule_after {
+                    i += 1u64
+                    continue
+                }
+                if paragraph.rule_after && !docx_ast_para_visible(paragraph, budget.track_changes) {
+                    let rid: AstBlockId = docx_ast_push_block(
+                        mut budget, mut arena, move AstBlock.HorizontalRule,
+                    )?
+                    out.push(rid)
+                    i += 1u64
+                    continue
+                }
+                let sinfo: DxeResolvedStyle = docx_ast_style_info(budget, paragraph)
+                if sinfo.title || sinfo.subtitle || sinfo.author || sinfo.date {
+                    if sinfo.author {
+                        let author_vals: Vec<Vec<AstInlineId>> = Vec.new<Vec<AstInlineId>>()
+                        let aj: u64 = i
+                        while aj < blocks.len() {
+                            match blocks[aj] {
+                                .Paragraph { paragraph: ap } => {
+                                    let ainfo: DxeResolvedStyle = docx_ast_style_info(budget, ap)
+                                    if !ainfo.author { break }
+                                    if budget.track_changes != .All
+                                        && !docx_ast_para_visible(ap, budget.track_changes)
+                                        && !ap.rule_after {
+                                        aj += 1u64
+                                        continue
+                                    }
+                                    let aids: Vec<AstInlineId> = docx_ast_paragraph_inlines(
+                                        mut budget, mut arena, parts, ap, depth + 1u64,
+                                    )?
+                                    author_vals.push(aids)
+                                    aj += 1u64
+                                },
+                                .Table { .. } => break,
+                            }
+                        }
+                        if author_vals.len() > 0u64 {
+                            docx_ast_push_meta_list(
+                                mut budget, mut arena, "author", author_vals,
+                            )?
+                        }
+                        i = aj
+                        continue
+                    }
+                    let meta_key: str = if sinfo.title { "title" }
+                        else if sinfo.subtitle { "subtitle" }
+                        else { "date" }
+                    let inlines: Vec<AstInlineId> = docx_ast_paragraph_inlines(
+                        mut budget, mut arena, parts, paragraph, depth + 1u64,
+                    )?
+                    docx_ast_push_meta_inlines(
+                        mut budget, mut arena, meta_key, move inlines,
+                    )?
+                    i += 1u64
+                    continue
+                }
+                if sinfo.quote && paragraph.list is Option.None
+                    && docx_ast_para_heading_level(budget, paragraph) == 0u64
+                    && !sinfo.caption && !sinfo.source_code {
+                    let quote_blocks: Vec<AstBlockId> = Vec.new<AstBlockId>()
+                    let qj: u64 = i
+                    while qj < blocks.len() {
+                        match blocks[qj] {
+                            .Paragraph { paragraph: qp } => {
+                                let qinfo: DxeResolvedStyle = docx_ast_style_info(budget, qp)
+                                if !qinfo.quote || qp.list is Option.Some(_)
+                                    || docx_ast_para_heading_level(budget, qp) > 0u64
+                                    || qinfo.caption || qinfo.source_code || qinfo.title
+                                    || qinfo.subtitle || qinfo.author || qinfo.date {
+                                    break
+                                }
+                                if budget.track_changes != .All
+                                    && !docx_ast_para_visible(qp, budget.track_changes)
+                                    && !qp.rule_after {
+                                    qj += 1u64
+                                    continue
+                                }
+                                let qbid: AstBlockId = docx_ast_map_paragraph_block_trim(
+                                    mut budget, mut arena, parts, qp, depth, true,
+                                )?
+                                quote_blocks.push(qbid)
+                                qj += 1u64
+                            },
+                            .Table { .. } => break,
+                        }
+                    }
+                    if quote_blocks.len() > 0u64 {
+                        let qblock: AstBlockId = docx_ast_push_block(
+                            mut budget, mut arena,
+                            move AstBlock.BlockQuote { blocks: quote_blocks },
+                        )?
+                        out.push(qblock)
+                        i = qj
+                        continue
+                    }
+                }
+                if sinfo.def_term {
+                    let term_inlines: Vec<AstInlineId> = docx_ast_paragraph_inlines(
+                        mut budget, mut arena, parts, paragraph, depth + 1u64,
+                    )?
+                    let defs: Vec<Vec<AstBlockId>> = Vec.new<Vec<AstBlockId>>()
+                    let dj: u64 = i + 1u64
+                    while dj < blocks.len() {
+                        match blocks[dj] {
+                            .Paragraph { paragraph: dp } => {
+                                let dinfo: DxeResolvedStyle = docx_ast_style_info(budget, dp)
+                                if !dinfo.definition { break }
+                                if budget.track_changes != .All
+                                    && !docx_ast_para_visible(dp, budget.track_changes)
+                                    && !dp.rule_after {
+                                    dj += 1u64
+                                    continue
+                                }
+                                let dbid: AstBlockId = docx_ast_map_paragraph_block_trim(
+                                    mut budget, mut arena, parts, dp, depth, true,
+                                )?
+                                let dbvec: Vec<AstBlockId> = [dbid]
+                                defs.push(dbvec)
+                                dj += 1u64
+                            },
+                            .Table { .. } => break,
+                        }
+                    }
+                    if defs.len() > 0u64 {
+                        let ditem: AstDefinition = AstDefinition {
+                            term: term_inlines,
+                            definitions: defs,
+                        }
+                        let ditems: Vec<AstDefinition> = [ditem]
+                        let dblock: AstBlockId = docx_ast_push_block(
+                            mut budget, mut arena,
+                            move AstBlock.DefinitionList { items: ditems },
+                        )?
+                        out.push(dblock)
+                        i = dj
+                        continue
+                    }
+                }
+                if docx_ast_is_caption_para_eff(budget, paragraph) {
+                    let j: u64 = docx_ast_table_caption_end(mut budget, blocks, i)?
+                    if j < blocks.len() && docx_ast_block_is_table(blocks[j]) {
+                        let caption_blocks: Vec<AstBlockId> = Vec.new<AstBlockId>()
+                        let k: u64 = i
+                        while k < j {
+                            match blocks[k] {
+                                .Paragraph { paragraph: cp } => {
+                                    let cid: AstBlockId = docx_ast_map_caption_block(
+                                        mut budget, mut arena, parts, cp, depth + 1u64,
+                                    )?
+                                    caption_blocks.push(cid)
+                                },
+                                .Table { .. } => {},
+                            }
+                            k += 1u64
+                        }
+                        match blocks[j] {
+                            .Table { table } => {
+                                let tid: AstBlockId = docx_ast_map_table(
+                                    mut budget, mut arena, parts, table,
+                                    move caption_blocks, depth,
+                                )?
+                                out.push(tid)
+                            },
+                            .Paragraph { .. } => {},
+                        }
+                        i = j + 1u64
+                        continue
+                    }
+                }
+                if docx_ast_is_caption_para_eff(budget, paragraph) {
+                    let filtered: docx.Paragraph = docx_ast_caption_para_filtered(
+                        mut budget, paragraph,
+                    )?
+                    let bid: AstBlockId = docx_ast_map_paragraph_block(
+                        mut budget, mut arena, parts, filtered, depth,
+                    )?
+                    let wrapped: AstBlockId = if budget.docx_styles
+                        && paragraph.custom_style
+                        && paragraph.rule_after == false {
+                        let style_name: str = docx_ast_charged_style_name(
+                            mut budget, paragraph,
+                        )?
+                        docx_ast_wrap_custom_style(
+                            mut budget, mut arena, bid, style_name,
+                        )?
+                    } else {
+                        bid
+                    }
+                    out.push(wrapped)
+                    if paragraph.rule_after {
+                        let rid: AstBlockId = docx_ast_push_block(
+                            mut budget, mut arena, move AstBlock.HorizontalRule,
+                        )?
+                        out.push(rid)
+                    }
+                    i += 1u64
+                    continue
+                }
+                if docx_ast_paragraph_image_only(budget, paragraph) {
+                    let has_following_caption: bool = i + 1u64 < blocks.len()
+                        && match blocks[i + 1u64] {
+                            .Paragraph { paragraph: cp } => docx_ast_is_caption_para_eff(budget, cp),
+                            .Table { .. } => false,
+                        }
+                    if has_following_caption {
+                        let image_inlines: Vec<AstInlineId> = docx_ast_paragraph_inlines(
+                            mut budget, mut arena, parts, paragraph, depth + 1u64,
+                        )?
+                        let child: AstBlockId = docx_ast_push_block(
+                            mut budget, mut arena,
+                            move AstBlock.Plain { inlines: image_inlines },
+                        )?
+                        let children: Vec<AstBlockId> = [child]
+                        let cap_end: u64 = docx_ast_table_caption_end(mut budget, blocks, i + 1u64)?
+                        let caption_blocks: Vec<AstBlockId> = Vec.new<AstBlockId>()
+                        let k: u64 = i + 1u64
+                        while k < cap_end {
+                            match blocks[k] {
+                                .Paragraph { paragraph: cp } => {
+                                    let cid: AstBlockId = docx_ast_map_caption_block(
+                                        mut budget, mut arena, parts, cp, depth + 1u64,
+                                    )?
+                                    caption_blocks.push(cid)
+                                },
+                                .Table { .. } => {},
+                            }
+                            k += 1u64
+                        }
+                        let caption: AstCaption = AstCaption {
+                            short: Option.None,
+                            blocks: caption_blocks,
+                        }
+                        let fid: AstBlockId = docx_ast_push_block(
+                            mut budget, mut arena,
+                            move AstBlock.Figure {
+                                attr: docx_ast_empty_attr(),
+                                caption,
+                                blocks: children,
+                            },
+                        )?
+                        out.push(fid)
+                        i = cap_end
+                        continue
+                    }
+                }
+                if docx_ast_is_source_code_para_eff(budget, paragraph) {
+                    let code_text: str = ""
+                    let custom_name: str = if budget.docx_styles && paragraph.custom_style {
+                        docx_ast_charged_style_name(mut budget, paragraph)?
+                    } else {
+                        ""
+                    }
+                    let j: u64 = i
+                    while j < blocks.len() {
+                        match blocks[j] {
+                            .Paragraph { paragraph: lp } => {
+                                if !docx_ast_is_source_code_para_eff(budget, lp) { break }
+                                docx_ast_charge_work(mut budget, 1u64)?
+                                let line: str = docx_ast_code_para_text(mut budget, lp)?
+                                if j > i {
+                                    docx_ast_charge_text(mut budget, 1u64)?
+                                    code_text.push("\n")
+                                }
+                                code_text.push(line)
+                                j += 1u64
+                            },
+                            .Table { .. } => break,
+                        }
+                    }
+                    let attr: AstAttr = docx_ast_empty_attr()
+                    let bid: AstBlockId = docx_ast_push_block(
+                        mut budget, mut arena,
+                        move AstBlock.CodeBlock { attr, text: code_text },
+                    )?
+                    let wrapped: AstBlockId = if custom_name.len > 0u64 {
+                        docx_ast_wrap_custom_style(mut budget, mut arena, bid, custom_name)?
+                    } else {
+                        bid
+                    }
+                    out.push(wrapped)
+                    i = j
+                    continue
+                }
+                match paragraph.list {
+                    Option.Some(_) => {
+                        let entries: Vec<DocxListItem> = Vec.new<DocxListItem>()
+                        let j: u64 = i
+                        while j < blocks.len() {
+                            match blocks[j] {
+                                .Paragraph { paragraph: lp } => {
+                                    match lp.list {
+                                        Option.Some(info) => {
+                                            docx_ast_charge_work(mut budget, 1u64)?
+                                            if entries.len() >= DOCX_AST_MAX_OUTPUT_NODES {
+                                                fail Fault.Format
+                                            }
+                                            let ordered: bool = docx_ast_list_ordered(info)
+                                            let style: AstListNumberStyle = docx_ast_list_style(info)
+                                            let lvl: u64 = docx_list_depth(info.level)
+                                            let start_u: u64 = budget.numbering.start(info.num_id, info.level)
+                                            let start_i: i64 = if start_u > 1_000_000u64 { 1i64 } else { start_u.to_i64() }
+                                            let delim: AstListNumberDelim = docx_ast_list_delim(budget.numbering, info.num_id, info.level)
+                                            let item_inlines: Vec<AstInlineId> =
+                                                docx_ast_paragraph_inlines(
+                                                    mut budget, mut arena, parts, lp,
+                                                    depth + 1u64,
+                                                )?
+                                            entries.push(DocxListItem {
+                                                ordered,
+                                                level: lvl,
+                                                style,
+                                                start: start_i,
+                                                delim,
+                                                compact: docx_ast_is_compact_para(budget, lp),
+                                                inlines: item_inlines,
+                                            })
+                                            j += 1u64
+                                        },
+                                        Option.None => break,
+                                    }
+                                },
+                                .Table { .. } => break,
+                            }
+                        }
+                        docx_ast_build_list(
+                            mut budget, mut arena, entries, depth + 1u64, mut out,
+                        )?
+                        i = j
+                        continue
+                    },
+                    Option.None => {
+                        let bid: AstBlockId = docx_ast_map_paragraph_block(
+                            mut budget, mut arena, parts, paragraph, depth,
+                        )?
+                        let wrapped: AstBlockId = if budget.docx_styles
+                            && paragraph.custom_style
+                            && paragraph.rule_after == false {
+                            let style_name: str = docx_ast_charged_style_name(
+                                mut budget, paragraph,
+                            )?
+                            docx_ast_wrap_custom_style(
+                                mut budget, mut arena, bid, style_name,
+                            )?
+                        } else {
+                            bid
+                        }
+                        out.push(wrapped)
+                        if paragraph.rule_after {
+                            let rid: AstBlockId = docx_ast_push_block(
+                                mut budget, mut arena, move AstBlock.HorizontalRule,
+                            )?
+                            out.push(rid)
+                        }
+                    },
+                }
+            },
+            .Table { table } => {
+                let cap_end: u64 = docx_ast_table_caption_end(mut budget, blocks, i + 1u64)?
+                let caption_blocks: Vec<AstBlockId> = Vec.new<AstBlockId>()
+                let k: u64 = i + 1u64
+                while k < cap_end {
+                    match blocks[k] {
+                        .Paragraph { paragraph: cp } => {
+                            let cid: AstBlockId = docx_ast_map_caption_block(
+                                mut budget, mut arena, parts, cp, depth + 1u64,
+                            )?
+                            caption_blocks.push(cid)
+                        },
+                        .Table { .. } => {},
+                    }
+                    k += 1u64
+                }
+                let tid: AstBlockId = docx_ast_map_table(
+                    mut budget, mut arena, parts, table,
+                    move caption_blocks, depth,
+                )?
+                out.push(tid)
+                i = cap_end
+                continue
+            },
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn docx_ast_push_meta_list(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    key: str,
+    values: Vec<Vec<AstInlineId>>,
+) fails { Fault } {
+    if values.len() == 1u64 {
+        let only: Vec<AstInlineId> = values[0].clone()
+        docx_ast_push_meta_inlines(mut budget, mut arena, key, move only)?
+        return
+    }
+    docx_ast_charge_work(mut budget, 1u64 + values.len())?
+    docx_ast_charge_output(mut budget, 1u64 + values.len())?
+    let items: Vec<AstMetaId> = Vec.with_capacity<AstMetaId>(values.len())
+    for i in 0..values.len() {
+        let inlines: Vec<AstInlineId> = values[i].clone()
+        let idx: u64 = arena.metas.len()
+        arena.metas.push(move AstMetaValue.Inlines { inlines })
+        items.push(AstMetaId { index: idx })
+    }
+    let list_idx: u64 = arena.metas.len()
+    arena.metas.push(move AstMetaValue.List { items })
+    budget.meta.push(AstMetaEntry { key: key.clone(), value: AstMetaId { index: list_idx } })
+}
+
+priv fn docx_ast_meta_has_key(budget: DocxAstBudget, key: str) -> bool {
+    for i in 0..budget.meta.len() {
+        if budget.meta[i].key == key { return true }
+    }
+    false
+}
+
+priv fn docx_ast_append_core_meta(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+    core: DxeCoreMeta,
+) fails { Fault } {
+    if core.title.len > 0u64 && !docx_ast_meta_has_key(budget, "title") {
+        let ids: Vec<AstInlineId> = docx_ast_alt_inlines(mut budget, mut arena, core.title)?
+        docx_ast_push_meta_inlines(mut budget, mut arena, "title", move ids)?
+    }
+    if core.creator.len > 0u64 && !docx_ast_meta_has_key(budget, "author") {
+        let ids: Vec<AstInlineId> = docx_ast_alt_inlines(mut budget, mut arena, core.creator)?
+        docx_ast_push_meta_inlines(mut budget, mut arena, "author", move ids)?
+    }
+    if core.subject.len > 0u64 && !docx_ast_meta_has_key(budget, "subject") {
+        let ids: Vec<AstInlineId> = docx_ast_alt_inlines(mut budget, mut arena, core.subject)?
+        docx_ast_push_meta_inlines(mut budget, mut arena, "subject", move ids)?
+    }
+    if core.description.len > 0u64 && !docx_ast_meta_has_key(budget, "description") {
+        let ids: Vec<AstInlineId> = docx_ast_alt_inlines(mut budget, mut arena, core.description)?
+        docx_ast_push_meta_inlines(mut budget, mut arena, "description", move ids)?
+    }
+    if core.keywords.len > 0u64 && !docx_ast_meta_has_key(budget, "keywords") {
+        let ids: Vec<AstInlineId> = docx_ast_alt_inlines(mut budget, mut arena, core.keywords)?
+        docx_ast_push_meta_inlines(mut budget, mut arena, "keywords", move ids)?
+    }
+}
+
+priv fn docx_ast_resolve_heading_links(
+    mut budget: DocxAstBudget,
+    mut arena: AstArena,
+) {
+    let count: u64 = arena.inlines.len()
+    for i in 0..count {
+        match arena.inlines[i] {
+            .Link { attr, inlines, target } => {
+                if target.url.len > 1u64 && std.text.starts_with(target.url, "#") {
+                    let anchor_name: str = target.url[1..target.url.len].clone()
+                    match budget.heading_anchors.get_cloned_str(anchor_name) {
+                        Option.Some(hid) => {
+                            let new_url: str = "#"
+                            new_url.push(hid)
+                            let nt: AstTarget = AstTarget {
+                                url: new_url,
+                                title: target.title.clone(),
+                            }
+                            arena.inlines[i] = AstInline.Link {
+                                attr: attr.clone(),
+                                inlines: inlines.clone(),
+                                target: nt,
+                            }
+                        },
+                        Option.None => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn docx_document_to_ast_extended(
+    move word: docx.Document,
+    styles: DxeStyles,
+    doc_rich: DxeParaRunIndex,
+    comment_containers: [DxeRichContainer],
+    comment_ids: Map<str, u64>,
+    footnote_containers: [DxeRichContainer],
+    footnote_ids: Map<str, u64>,
+    endnote_containers: [DxeRichContainer],
+    endnote_ids: Map<str, u64>,
+    core: DxeCoreMeta,
+    styles_flag: bool,
+    track_changes: DocxTrackChanges,
+) -> AstDocument fails { Fault } {
+    let arena: AstArena = AstArena {
+        blocks: Vec.new<AstBlock>(),
+        inlines: Vec.new<AstInline>(),
+        metas: Vec.new<AstMetaValue>(),
+    }
+    let budget: DocxAstBudget = docx_ast_budget_new()
+    budget.docx_styles = styles_flag
+    budget.track_changes = track_changes
+    budget.page_text_width = word.page_text_width
+    budget.styles = styles.clone()
+    budget.rich_index = doc_rich.clone()
+    let docx.Document { blocks: word_blocks, numbering: word_numbering, page_text_width: _, comments: word_comments, notes: word_notes } = word
+    budget.numbering = word_numbering.clone()
+    let comment_index: Map<str, u64> = Map.new<str, u64>()
+    docx_ast_charge_work(mut budget, 1u64 + word_comments.len())?
+    let comment_rich: Vec<DxeParaRunIndex> = Vec.new<DxeParaRunIndex>()
+    for i in 0..word_comments.len() {
+        docx_ast_charge_text(mut budget, word_comments[i].id.len())?
+        match word_comments[i].author {
+            .Some(v) => docx_ast_charge_text(mut budget, v.len())?,
+            .None => {},
+        }
+        match word_comments[i].date {
+            .Some(v) => docx_ast_charge_text(mut budget, v.len())?,
+            .None => {},
+        }
+        let id: str = word_comments[i].id.clone()
+        let cid: str = id.clone()
+        comment_index.insert_str_view(id, i)
+        match comment_ids.lookup_str(cid) {
+            .Some(ci) => {
+                if ci < comment_containers.len() {
+                    comment_rich.push(comment_containers[ci].index.clone())
+                } else {
+                    comment_rich.push(dxe_para_index_new())
+                }
+            },
+            .None => comment_rich.push(dxe_para_index_new()),
+        }
+    }
+    let footnote_index: Map<str, u64> = Map.new<str, u64>()
+    let endnote_index: Map<str, u64> = Map.new<str, u64>()
+    docx_ast_charge_work(mut budget, 1u64 + word_notes.len())?
+    let note_rich: Vec<DxeParaRunIndex> = Vec.new<DxeParaRunIndex>()
+    for i in 0..word_notes.len() {
+        docx_ast_charge_text(mut budget, word_notes[i].id.len())?
+        let id: str = word_notes[i].id.clone()
+        let nid: str = id.clone()
+        if word_notes[i].endnote {
+            endnote_index.insert_str_view(id, i)
+            match endnote_ids.lookup_str(nid) {
+                .Some(ni) => {
+                    if ni < endnote_containers.len() {
+                        note_rich.push(endnote_containers[ni].index.clone())
+                    } else {
+                        note_rich.push(dxe_para_index_new())
+                    }
+                },
+                .None => note_rich.push(dxe_para_index_new()),
+            }
+        } else {
+            footnote_index.insert_str_view(id, i)
+            match footnote_ids.lookup_str(nid) {
+                .Some(ni) => {
+                    if ni < footnote_containers.len() {
+                        note_rich.push(footnote_containers[ni].index.clone())
+                    } else {
+                        note_rich.push(dxe_para_index_new())
+                    }
+                },
+                .None => note_rich.push(dxe_para_index_new()),
+            }
+        }
+    }
+    let parts: DocxAstParts = DocxAstParts {
+        comments: word_comments,
+        comment_index,
+        notes: word_notes,
+        footnote_index,
+        endnote_index,
+        comment_rich,
+        note_rich,
+    }
+    let blocks: Vec<AstBlockId> = docx_ast_map_blocks(
+        mut budget, mut arena, parts, word_blocks.view_of(), 1u64,
+    )?
+    docx_ast_resolve_heading_links(mut budget, mut arena)
+    if budget.meta.len() == 0u64 {
+        docx_ast_append_core_meta(mut budget, mut arena, core)?
+    }
+    let meta: Vec<AstMetaEntry> = std.mem.replace<Vec<AstMetaEntry>>(
+        mut budget.meta, Vec.new<AstMetaEntry>(),
+    )
+    AstDocument { blocks, meta, arena }
+}
+
+priv fn docx_document_to_ast_with_options_track(
+    move word: docx.Document,
+    styles: bool,
+    track_changes: DocxTrackChanges,
+) -> AstDocument fails { Fault } {
+    let ec: Vec<DxeRichContainer> = Vec.new<DxeRichContainer>()
+    let en: Vec<DxeRichContainer> = Vec.new<DxeRichContainer>()
+    let ast: AstDocument = docx_document_to_ast_extended(
+        move word,
+        dxe_styles_empty(),
+        dxe_para_index_new(),
+        ec.view_of(),
+        Map.new<str, u64>(),
+        ec.view_of(),
+        Map.new<str, u64>(),
+        en.view_of(),
+        Map.new<str, u64>(),
+        dxe_core_empty(),
+        styles,
+        track_changes,
+    )?
+    ast
+}
+
+/// Convert a parsed pkg/docx document into the complete typed AstDocument model.
+pub fn docx_document_to_ast(move word: docx.Document) -> AstDocument fails { Fault } {
+    let ast: AstDocument = docx_document_to_ast_with_options_track(
+        move word, false, DocxTrackChanges.Accept,
+    )?
+    ast
+}
+
+priv fn parse_docx_ast_with_options_track(
+    data: [u8],
+    styles: bool,
+    track_changes: DocxTrackChanges,
+) -> AstDocument fails { Fault } {
+    let prepared: DxePrepared = dxe_prepare(data)?
+    let rebuilt: Option<Vec<u8>> = prepared.rebuilt
+    let word: docx.Document = match rebuilt {
+        Option.Some(bytes) => {
+            let w: docx.Document = try { docx.parse(bytes.view_of())? } catch {
+                e => fail docx_fault(e),
+            }
+            w
+        },
+        Option.None => {
+            let w: docx.Document = try { docx.parse(data)? } catch {
+                e => fail docx_fault(e),
+            }
+            w
+        },
+    }
+    if !styles && track_changes is .Accept && dxe_prepared_is_plain(prepared) {
+        let plain_ast: AstDocument = docx_document_to_ast(move word)?
+        return plain_ast
+    }
+    let ast: AstDocument = docx_document_to_ast_extended(
+        move word,
+        prepared.styles,
+        prepared.doc_rich,
+        prepared.comment_containers.view_of(),
+        prepared.comment_ids,
+        prepared.footnote_containers.view_of(),
+        prepared.footnote_ids,
+        prepared.endnote_containers.view_of(),
+        prepared.endnote_ids,
+        prepared.core,
+        styles,
+        track_changes,
+    )?
+    ast
+}
+
+/// Parse a DOCX archive directly into the typed AstDocument model.
+pub fn parse_docx_ast(data: [u8]) -> AstDocument fails { Fault } {
+    let ast: AstDocument = parse_docx_ast_with_options_track(
+        data, false, DocxTrackChanges.Accept,
+    )?
+    ast
+}

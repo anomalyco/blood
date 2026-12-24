@@ -24,6 +24,7 @@ Build any app from the repository root with `blood build <entry> -o <name>` (see
 | [`blood-tools`](blood-tools/) | Adoption switcher for the Blood CLI suite |
 | [`bmd`](bmd/) | Markdown renderer for terminal ANSI or semantic HTML5 |
 | [`bpm`](bpm/) | Process list viewer |
+| [`bpandoc`](bpandoc/) | Native Blood document converter targeting a Pandoc 3.15 subset: Markdown/GFM/CommonMark, HTML, JSON, DOCX, EPUB, PDF, LaTeX/RST/Org readers and writers, RTF/man writers, Office/CSV readers, and a fixture-based oracle harness |
 | [`bproto`](bproto/) | Protobuf v3 schema binding generator (`.pb.blood`) |
 | [`bsed`](bsed/) | POSIX and GNU `sed` stream editor |
 | [`bsort`](bsort/) | C-locale text and binary record sorter |

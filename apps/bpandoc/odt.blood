@@ -1,0 +1,501 @@
+/// Native app-local ODT (OpenDocument Text) reader/writer over the typed AstDocument model.
+///
+/// Existing pkg/zip and pkg/xml handle container and XML tokenization; this module maps the
+/// bounded office:document-content/styles/meta parts to and from Pandoc 3.15's typed arena.
+namespace bpandoc
+
+priv const ODT_MIMETYPE: str = "application/vnd.oasis.opendocument.text"
+
+priv const ODT_MAX_ENTRIES: u64 = 4096u64
+priv const ODT_MAX_ARCHIVE_BYTES: u64 = 67_108_864u64
+priv const ODT_MAX_ENTRY_BYTES: u64 = 33_554_432u64
+priv const ODT_MAX_INFLATED_BYTES: u64 = 67_108_864u64
+priv const ODT_MAX_INFLATE_BYTES: u64 = 33_554_432u64
+priv const ODT_MAX_XML_TOKEN: u64 = 4_194_304u64
+priv const ODT_MAX_XML_ATTRS: u64 = 256u64
+priv const ODT_MAX_XML_DEPTH: u64 = 256u64
+priv const ODT_MAX_XML_NODES: u64 = 262_144u64
+priv const ODT_MAX_XML_TOKENS: u64 = 1_000_000u64
+priv const ODT_MAX_XML_TEXT: u64 = 16_777_216u64
+priv const ODT_MAX_BLOCKS: u64 = 100_000u64
+priv const ODT_MAX_INLINES: u64 = 500_000u64
+priv const ODT_MAX_WRITE_NODES: u64 = 1_000_000u64
+priv const ODT_MAX_TEXT_BYTES: u64 = 33_554_432u64
+priv const ODT_MAX_TABLE_CELLS: u64 = 65_536u64
+priv const ODT_MAX_STYLES: u64 = 8192u64
+priv const ODT_MAX_FORMULAS: u64 = 4096u64
+priv const ODT_MAX_SPACES: u64 = 1_000_000u64
+priv const ODT_MAX_OUTPUT_BYTES: u64 = 67_108_864u64
+/// Total unique-ID suffix probes allowed across one parse; collision-heavy input fails closed.
+priv const ODT_MAX_ID_PROBES: u64 = 2_400_000u64
+
+priv struct OdtAstBudget {
+    priv blocks: u64
+    priv inlines: u64
+    priv text_bytes: u64
+    priv used_ids: Set<str>
+    priv bookmark_ids: Map<str, str>
+    priv id_cursors: Map<str, u64>
+    priv id_probes: u64
+    /// Document-wide rectangular table cells parsed (flat FODT aggregate guard).
+    priv table_cells: u64
+    /// Flat `.fodt` reader semantics: direct style properties, no parent inheritance, Pandoc quirks.
+    priv flat: bool
+}
+
+priv fn odt_budget_new() -> OdtAstBudget {
+    OdtAstBudget {
+        blocks: 0u64,
+        inlines: 0u64,
+        text_bytes: 0u64,
+        used_ids: Set.new<str>(),
+        bookmark_ids: Map.new<str, str>(),
+        id_cursors: Map.new<str, u64>(),
+        id_probes: 0u64,
+        table_cells: 0u64,
+        flat: false,
+    }
+}
+
+priv fn odt_budget_new_flat() -> OdtAstBudget {
+    let b: OdtAstBudget = odt_budget_new()
+    b.flat = true
+    b
+}
+
+priv fn odt_budget_block(mut b: OdtAstBudget) fails { Fault } {
+    if b.blocks >= ODT_MAX_BLOCKS { fail Fault.Format }
+    b.blocks += 1u64
+}
+
+priv fn odt_budget_inline(mut b: OdtAstBudget, bytes: u64) fails { Fault } {
+    if b.inlines >= ODT_MAX_INLINES { fail Fault.Format }
+    if b.text_bytes > ODT_MAX_TEXT_BYTES || bytes > ODT_MAX_TEXT_BYTES - b.text_bytes {
+        fail Fault.Format
+    }
+    b.inlines += 1u64
+    b.text_bytes += bytes
+}
+
+priv fn odt_budget_text(mut b: OdtAstBudget, bytes: u64) fails { Fault } {
+    if b.text_bytes > ODT_MAX_TEXT_BYTES || bytes > ODT_MAX_TEXT_BYTES - b.text_bytes {
+        fail Fault.Format
+    }
+    b.text_bytes += bytes
+}
+
+priv fn odt_check_depth(depth: u64) fails { Fault } {
+    if depth > AST_MAX_DEPTH { fail Fault.Format }
+}
+
+priv fn odt_push_block(mut arena: AstArena, move block: AstBlock) -> AstBlockId {
+    let index: u64 = arena.blocks.len()
+    arena.blocks.push(move block)
+    AstBlockId { index }
+}
+
+priv fn odt_push_inline(mut arena: AstArena, move inline: AstInline) -> AstInlineId {
+    let index: u64 = arena.inlines.len()
+    arena.inlines.push(move inline)
+    AstInlineId { index }
+}
+
+priv fn odt_push_meta(mut arena: AstArena, move value: AstMetaValue) -> AstMetaId {
+    let index: u64 = arena.metas.len()
+    arena.metas.push(move value)
+    AstMetaId { index }
+}
+
+priv fn odt_empty_attr() -> AstAttr {
+    AstAttr { id: "", classes: Vec.new<str>(), keyvals: Vec.new<AstKeyVal>() }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded XML DOM over pkg/xml's token scanner
+// ---------------------------------------------------------------------------
+
+priv struct OdtAttr {
+    priv name: str
+    priv value: str
+}
+
+priv enum OdtXmlItem {
+    Elem { index: u64 }
+    Text { text: str }
+}
+
+priv struct OdtXmlNode {
+    priv name: str
+    priv qname: str
+    /// Resolved namespace URI for flat OpenDocument input; empty for ODT package XML.
+    priv uri: str
+    priv attrs: Vec<OdtAttr>
+    priv kids: Vec<OdtXmlItem>
+}
+
+priv struct OdtXmlDoc {
+    priv nodes: Vec<OdtXmlNode>
+    priv root: u64
+    priv formulas: Map<str, str>
+}
+
+priv fn odt_text_is_ws(s: str) -> bool {
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' { return false }
+    }
+    true
+}
+
+priv fn odt_xml_name(bytes: [u8]) -> str fails { Fault } {
+    try { std.text.from_utf8_slice(bytes)? } catch {
+        std.Malformed { .. } => fail Fault.Xml,
+    }
+}
+
+priv fn odt_xml_parse(data: [u8]) -> OdtXmlDoc fails { Fault } {
+    let feed: [u8] = if data.len() >= 3u64 && data[0] == 0xEFu8 && data[1] == 0xBBu8 && data[2] == 0xBFu8 {
+        data[3..data.len()]
+    } else {
+        data
+    }
+    let opts: xml.Options = xml.Options {
+        max_token_bytes: ODT_MAX_XML_TOKEN,
+        max_attributes: ODT_MAX_XML_ATTRS,
+    }
+    let sc = xml.Scanner.with_options(opts)
+    sc.push(feed)
+    sc.finish()
+    let nodes: Vec<OdtXmlNode> = Vec.new<OdtXmlNode>()
+    let stack: Vec<u64> = Vec.new<u64>()
+    let qstack: Vec<str> = Vec.new<str>()
+    let root: Option<u64> = Option.None
+    let tokens: u64 = 0u64
+    let text_bytes: u64 = 0u64
+    loop {
+        let step: xml.Step = try { sc.next()? } catch {
+            e => { let _ = e; fail Fault.Xml },
+        }
+        match step {
+            .Token { token } => {
+                tokens += 1u64
+                if tokens > ODT_MAX_XML_TOKENS { fail Fault.Format }
+                let buf: [u8] = sc.buffer()
+                match token.kind {
+                    .Text => {
+                        let raw: [u8] = token.content(buf)
+                        if raw.len() == 0 { continue }
+                        if raw.len() > ODT_MAX_TEXT_BYTES - text_bytes { fail Fault.Format }
+                        text_bytes += raw.len()
+                        let text: str = xml.decode(raw)
+                        if stack.len() == 0 {
+                            if !odt_text_is_ws(text) { fail Fault.Xml }
+                            continue
+                        }
+                        let parent: u64 = stack[stack.len() - 1u64]
+                        nodes[parent].kids.push(OdtXmlItem.Text { text })
+                    },
+                    .Cdata => {
+                        let raw: [u8] = token.content(buf)
+                        if stack.len() == 0 { fail Fault.Xml }
+                        if raw.len() > ODT_MAX_TEXT_BYTES - text_bytes { fail Fault.Format }
+                        text_bytes += raw.len()
+                        let text: str = odt_xml_name(raw)?
+                        let parent: u64 = stack[stack.len() - 1u64]
+                        nodes[parent].kids.push(OdtXmlItem.Text { text })
+                    },
+                    .StartTag | .EmptyTag => {
+                        let name: str = odt_xml_name(token.local(buf))?
+                        let qname: str = odt_xml_name(token.qualified(buf))?
+                        let attrs: Vec<OdtAttr> = Vec.new<OdtAttr>()
+                        let it = token.attrs(buf)
+                        while it.next(buf) is .Some(a) {
+                            if attrs.len() >= ODT_MAX_XML_ATTRS { fail Fault.Format }
+                            let aname: str = odt_xml_name(a.local(buf))?
+                            let aval: str = a.value(buf)
+                            attrs.push(OdtAttr { name: aname, value: aval })
+                        }
+                        let idx: u64 = nodes.len()
+                        if idx >= ODT_MAX_XML_NODES { fail Fault.Format }
+                        nodes.push(OdtXmlNode {
+                            name,
+                            qname: qname.clone(),
+                            uri: "",
+                            attrs,
+                            kids: Vec.new<OdtXmlItem>(),
+                        })
+                        if stack.len() == 0 {
+                            match root {
+                                .Some(_) => fail Fault.Xml,
+                                .None => root = Option.Some(idx),
+                            }
+                        } else {
+                            let parent: u64 = stack[stack.len() - 1u64]
+                            nodes[parent].kids.push(OdtXmlItem.Elem { index: idx })
+                        }
+                        if token.kind is .StartTag {
+                            if stack.len() >= ODT_MAX_XML_DEPTH { fail Fault.Format }
+                            stack.push(idx)
+                            qstack.push(qname)
+                        }
+                    },
+                    .EndTag => {
+                        let qname: str = odt_xml_name(token.qualified(buf))?
+                        if stack.len() == 0 { fail Fault.Xml }
+                        let top: str = qstack.pop() ?? ""
+                        if top != qname { fail Fault.Xml }
+                        let _ = stack.pop() ?? 0u64
+                    },
+                    .Comment | .Pi | .Declaration => {},
+                }
+            },
+            .NeedMore => fail Fault.Xml,
+            .Eof => break,
+        }
+    }
+    if stack.len() != 0 { fail Fault.Xml }
+    let root_id: u64 = match root {
+        .Some(r) => r,
+        .None => fail Fault.Xml,
+    }
+    OdtXmlDoc { nodes, root: root_id, formulas: Map.new<str, str>() }
+}
+
+priv fn odt_attr(node: OdtXmlNode, name: str) -> Option<str> {
+    for i in 0..node.attrs.len() {
+        if node.attrs[i].name == name { return Option.Some(node.attrs[i].value.clone()) }
+    }
+    Option.None
+}
+
+priv fn odt_attr_or(node: OdtXmlNode, name: str) -> str {
+    match odt_attr(node, name) {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+}
+
+priv fn odt_attr_u64(node: OdtXmlNode, name: str) -> Option<u64> {
+    let raw: str = odt_attr_or(node, name)
+    if raw.len() == 0 { return Option.None }
+    let t: str = std.text.trim(raw)
+    if t.len() == 0 { return Option.None }
+    try { Option.Some(std.text.parse_u64(t)?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None,
+    }
+}
+
+priv fn odt_attr_i64(node: OdtXmlNode, name: str) -> Option<i64> {
+    let raw: str = odt_attr_or(node, name)
+    if raw.len() == 0 { return Option.None }
+    let t: str = std.text.trim(raw)
+    if t.len() == 0 { return Option.None }
+    try { Option.Some(std.text.parse_i64(t)?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None,
+    }
+}
+
+priv fn odt_kid_elem(doc: OdtXmlDoc, node_id: u64, at: u64) -> Option<u64> {
+    match doc.nodes[node_id].kids[at] {
+        .Elem { index } => Option.Some(index),
+        .Text { .. } => Option.None,
+    }
+}
+
+priv fn odt_find_child(doc: OdtXmlDoc, node_id: u64, name: str) -> Option<u64> {
+    let kids: [OdtXmlItem] = doc.nodes[node_id].kids.view_of()
+    for i in 0..kids.len() {
+        match kids[i] {
+            .Elem { index } => {
+                if doc.nodes[index].name == name { return Option.Some(index) }
+            },
+            .Text { .. } => {},
+        }
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------
+// XML output helpers
+// ---------------------------------------------------------------------------
+
+priv fn odt_escape_text(mut out: std.bytes.Bytes, s: str) {
+    xml.escape_text(mut out, s)
+}
+
+priv fn odt_escape_attr(mut out: std.bytes.Bytes, s: str) {
+    xml.escape_attr(mut out, s)
+}
+
+priv fn odt_put_attr(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_byte(' ')
+    out.push_str(name)
+    out.push_str("=\"")
+    odt_escape_attr(mut out, value)
+    out.push_byte('"')
+}
+
+// ---------------------------------------------------------------------------
+// Plain text / DOM helpers
+// ---------------------------------------------------------------------------
+
+priv fn odt_append_bounded(mut out: str, s: str) fails { Fault } {
+    if out.len() > ODT_MAX_TEXT_BYTES || s.len() > ODT_MAX_TEXT_BYTES - out.len() {
+        fail Fault.Format
+    }
+    out.push(s)
+}
+
+priv fn odt_dom_collapse_spaces(text: str) -> str fails { Fault } {
+    let bytes: [u8] = text
+    let has_run: bool = for i in 0..bytes.len {
+        if bytes[i] == ' ' || bytes[i] == '\t' {
+            if i + 1u64 < bytes.len && (bytes[i + 1u64] == ' ' || bytes[i + 1u64] == '\t') {
+                break true
+            }
+        }
+    } else { false }
+    if !has_run { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        if b == ' ' || b == '\t' {
+            out.push_byte(' ')
+            while i < bytes.len && (bytes[i] == ' ' || bytes[i] == '\t') { i += 1u64 }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    try { std.text.from_utf8_slice(out.view_of())? } catch {
+        std.Malformed { .. } => fail Fault.Xml,
+    }
+}
+
+priv fn odt_dom_text(doc: OdtXmlDoc, node_id: u64, depth: u64) -> str fails { Fault } {
+    odt_check_depth(depth)?
+    let out: str = ""
+    let kids: [OdtXmlItem] = doc.nodes[node_id].kids.view_of()
+    for i in 0..kids.len() {
+        match kids[i] {
+            .Text { text } => {
+                let piece: str = odt_dom_collapse_spaces(text)?
+                odt_append_bounded(mut out, piece)?
+            },
+            .Elem { index } => {
+                let nd: OdtXmlNode = doc.nodes[index]
+                if nd.name == "s" {
+                    let count: u64 = match odt_attr_u64(nd, "c") {
+                        .Some(v) => v,
+                        .None => 1u64,
+                    }
+                    if count > ODT_MAX_SPACES || out.len() > ODT_MAX_TEXT_BYTES - count {
+                        fail Fault.Format
+                    }
+                    let j: u64 = 0u64
+                    while j < count {
+                        out.push_byte(' ')
+                        j += 1u64
+                    }
+                } else if nd.name == "tab" {
+                    odt_append_bounded(mut out, "\t")?
+                } else if nd.name == "line-break" {
+                    odt_append_bounded(mut out, "\n")?
+                } else if nd.name == "note" || nd.name == "bookmark" || nd.name == "bookmark-start" || nd.name == "bookmark-end" || nd.name == "reference-mark-start" || nd.name == "reference-mark-end" {
+                    // Anchors and notes are not part of plain DOM text extraction.
+                } else {
+                    let piece: str = odt_dom_text(doc, index, depth + 1u64)?
+                    odt_append_bounded(mut out, piece)?
+                }
+            },
+        }
+    }
+    out
+}
+
+priv fn odt_inline_is_edge_space(arena: AstArena, id: AstInlineId) -> bool {
+    let inlines: [AstInline] = arena.inlines.view_of()
+    if id.index >= inlines.len() { return false }
+    match inlines[id.index] {
+        .Space | .SoftBreak | .LineBreak => true,
+        _ => false,
+    }
+}
+
+/// Append word/space inlines for plain XML text (ASCII whitespace runs become one Space).
+priv fn odt_push_text_inlines(
+    mut arena: AstArena,
+    mut out: Vec<AstInlineId>,
+    text: str,
+    mut budget: OdtAstBudget,
+) fails { Fault } {
+    let bytes: [u8] = text
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            while i < bytes.len() {
+                let c: u8 = bytes[i]
+                if c != ' ' && c != '\t' && c != '\n' && c != '\r' { break }
+                i += 1u64
+            }
+            let prev_space: bool = out.len() > 0u64 && odt_inline_is_edge_space(arena, out[out.len() - 1u64])
+            if !prev_space {
+                odt_budget_inline(mut budget, 1u64)?
+                let sid: AstInlineId = odt_push_inline(mut arena, move AstInline.Space)
+                out.push(sid)
+            }
+        } else {
+            let start: u64 = i
+            while i < bytes.len() {
+                let c: u8 = bytes[i]
+                if c == ' ' || c == '\t' || c == '\n' || c == '\r' { break }
+                i += 1u64
+            }
+            let word: str = try { std.text.from_utf8_slice(bytes[start..i])? } catch {
+                std.Malformed { .. } => fail Fault.Xml,
+            }
+            let merged: bool = false
+            if out.len() > 0u64 {
+                let last_id: AstInlineId = out[out.len() - 1u64]
+                match arena.inlines[last_id.index] {
+                    .Str { text: prev } => {
+                        let joined: str = prev.clone()
+                        joined.push(word)
+                        odt_budget_text(mut budget, word.len())?
+                        arena.inlines[last_id.index] = AstInline.Str { text: joined }
+                        merged = true
+                    },
+                    _ => {},
+                }
+            }
+            if !merged {
+                odt_budget_inline(mut budget, word.len())?
+                let wid: AstInlineId = odt_push_inline(mut arena, move AstInline.Str { text: word })
+                out.push(wid)
+            }
+        }
+    }
+}
+
+priv fn odt_plain_inlines(mut arena: AstArena, text: str, mut budget: OdtAstBudget) -> Vec<AstInlineId> fails { Fault } {
+    let out: Vec<AstInlineId> = Vec.new<AstInlineId>()
+    odt_push_text_inlines(mut arena, mut out, text, mut budget)?
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Parse an ODT package into a validated typed AstDocument.
+pub fn parse_odt(data: [u8]) -> AstDocument fails { Fault } {
+    odt_reader_parse(data)?
+}
+
+/// Render a typed AstDocument as a minimal valid ODT package.
+pub fn render_odt(doc: AstDocument) -> Vec<u8> fails { Fault } {
+    odt_writer_render(doc)?
+}

@@ -1,6 +1,6 @@
 # pdf
 
-Foundational pure-Blood PDF 1.4–1.7 library for lexing, parsing, structural validation, bounded raw text extraction, and page split/merge serialization over in-memory byte slices.
+Foundational pure-Blood PDF 1.4–1.7 library for lexing, parsing, structural validation, bounded raw text extraction, page split/merge serialization, and deterministic paginated text PDF writing over in-memory byte slices.
 
 **Status:** `alpha` (early / foundational subset) · `caps: []` · zero `unsafe` · zero FFI
 
@@ -29,6 +29,26 @@ fn take_pages(data: [u8], spec: str) -> Vec<u8> fails { pdf.Error } {
 
 Callers own all file I/O; pass PDF bytes as `[u8]` and reuse `Writer` across multiple `append_doc_pages` calls to merge documents.
 
+### Generate text PDFs
+
+`write_text_pdf(blocks, options)` is a pure, deterministic, capability-free text writer with styled spans, word wrapping, pagination, classic-xref PDF 1.7 serialization, and optional safe comment annotations:
+
+```blood
+let spans: Vec<pdf.TextSpan> = Vec.new<pdf.TextSpan>()
+spans.push(pdf.TextSpan { text: "Plain " })
+spans.push(pdf.TextSpan { text: "bold", bold: true })
+spans.push(pdf.TextSpan { text: " and (escaped) \\ text" })
+let blocks: Vec<pdf.TextBlock> = Vec.new<pdf.TextBlock>()
+blocks.push(pdf.TextBlock { spans: move spans })
+
+let bytes: Vec<u8> = pdf.write_text_pdf(blocks.view_of(), pdf.TextPdfOptions.default())?
+```
+
+- `TextBlock` controls point `size`, `leading`, `space_after`, `force_bold`, optional `prefix` (for list markers), `continuation_indent`, and optional `continuation_width`; default text is 11pt Helvetica on US Letter with 72pt margins.
+- Four standard Type1 resources are used: Helvetica, Helvetica-Bold, Helvetica-Oblique, and Helvetica-BoldOblique. Fonts are not embedded.
+- Text and annotations are printable ASCII (`0x20..0x7E`). Other bytes fail with typed `Error.UnsupportedText`, `Error.InvalidAnnotation`, `Error.InvalidLayout`, or `Error.LimitExceeded`; `format_pdf_error` renders them.
+- Optional annotations on `TextPdfOptions`, `TextBlock`, `TextSpan`, and block prefixes emit `%<annotation>` PDF comments (without a leading `%` in the value) for callers that need their own invisible structure markers. Annotation bytes are validated to exclude line breaks and control characters.
+
 ## Supported vs Missing
 
 | Area | Status | Notes |
@@ -41,6 +61,7 @@ Callers own all file I/O; pass PDF bytes as `[u8]` and reuse `Writer` across mul
 | Structural check | Supported | `check_doc` returns version, page, object, stream, and compressed-object counts with typed `Error` variants |
 | Raw text extraction | Partial | `BT`/`ET`, `Tj`/`TJ`/`'`/`"`, `Td`/`TD`/`T*`/`Tm` with cumulative decode/output budgets (ASCII single-byte text; `pdftotext -raw` style) |
 | Page split & merge serialization | Supported | Single-pass PDF 1.7 writer (`Writer`) with dense reference renumbering, `/ObjStm` unpacking, inherited attribute materialization, and cross-page link pruning |
+| Paginated text PDF writing | Supported | Pure deterministic `write_text_pdf` for styled spans, prefixes, wrapping, page breaks, validated comment annotations, and classic-xref PDF 1.7; printable ASCII only with typed `Error` failures |
 | Page rendering / rasterization | Missing | No graphics state interpreter, vector rasterizer, or image output |
 | Encryption, passwords & signatures | Missing | Documents with `/Encrypt` fail with `Error.Unsupported`; no digital signature verification or signing |
 | AcroForm & annotations editing | Missing | No form-field or annotation creation/modification APIs |
@@ -64,6 +85,7 @@ Font lookups charge `max(1, len)` entries per dictionary search (1 for empty or 
 - `MAX_OBJSTM_SIZE` (64 MiB), `MAX_OBJSTM_N` (500,000), `MAX_TOTAL_OBJSTM_SLOTS` (2,000,000 cumulative)
 - `MAX_STREAM_DECODE` (128 MiB), `MAX_DEFLATE_BLOCKS` (1,000,000)
 - `MAX_DOC_TEXT_DECODE` (256 MiB cumulative), `MAX_DOC_TEXT_OUTPUT` (256 MiB cumulative); overridable via `extract_all_text_with_limits`
+- `write_text_pdf` validates printable-ASCII text/annotations and page/block geometry, and rejects classic xref offsets at or beyond the 10-digit 10 GB limit with `Error.LimitExceeded`
 - Text extraction caps live content-stream and `TJ` operands at 1,048,576 each, independently of output size
 - Object arenas cap objects and array/dict storage at 4,000,000 entries; one array or dictionary caps at 1,048,576 elements
 

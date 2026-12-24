@@ -222,3 +222,67 @@ Every non-`_into` `escape_*` helper returns a `str` (`escape_css_value` also dec
   leading ASCII bytes `<= 0x20`, preserves valid `%XX` and safe RFC 3986 URL bytes, and
   percent-encodes all other bytes. Wrap with `escape_attr` (or `escape_attr_unquoted_into`) before
   writing into HTML markup so `&colon;` or `&#58;` cannot decode into `:`.
+
+## Tolerant parser and flat-arena DOM
+
+Alongside the sealed builder types, `pkg/html` includes a separate tolerant HTML tokenizer,
+bounded flat-arena tree builder and iterative traversal helpers. It shares
+`decode_entities_into` from this package (no second entity table) and does no I/O, FFI or
+external entity loading.
+
+```blood
+let tree: html.Tree = html.parse(bytes)?
+let script_id: u64 = tree.find_first(0, "script") ?? 0
+let embedded_json: str = tree.text_content(script_id)
+let textarea_id: u64 = tree.find_first(0, "textarea") ?? 0
+let default_value: str = tree.text_content(textarea_id)
+let all_text: str = tree.text_content(0)
+```
+
+- `parse(data: [u8]) -> Tree fails { ParseError }` parses UTF-8 HTML bytes with standard options.
+- `parse_with(data: [u8], options: ParseOptions) -> Tree fails { ParseError }` accepts explicit limits.
+- `decode_bytes(src: [u8]) -> str` decodes character references using `DecodeContext.Attribute`
+  rules (exact semicolon-terminated names and numeric references decode; a semicolon-less legacy
+  name followed by an ASCII alphanumeric or `=` stays literal, as does an unknown name such as
+  `&notit;`; ill-formed UTF-8 becomes U+FFFD). Use `decode_entities`/`decode_entities_in` for
+  full WHATWG context rules.
+- `Tree.attr(id, name) -> Option<str>`, `Tree.has_attr(id, name) -> bool`,
+  `Tree.children(id) -> [u64]`, `Tree.find_first(id, tag) -> Option<u64>`,
+  `Tree.title() -> Option<str>`, `Tree.text_content(id) -> str`,
+  `Tree.walk(id, visit)`. Traversals are iterative.
+- `is_void_tag`, `is_raw_text_tag`, `is_rcdata_tag`, `is_block_tag`, `heading_level`
+  classify lowercase HTML tag names.
+- `Node { kind, tag, text, attrs, children }` exposes `NodeKind.Document | Element | Text`;
+  attributes are decoded into `NodeAttr { name, value }` with lowercase names.
+
+### Parsing behavior
+
+- Input is validated as UTF-8 first (`ParseError.InvalidUtf8 { at }`) and a leading UTF-8 BOM is
+  stripped.
+- The parser is tolerant rather than an HTML5 tree-construction algorithm: it accepts
+  comments, declarations, CDATA, quoted/unquoted/boolean attributes, void and self-closing tags,
+  decodes entities in text and attributes, and implies closing of `p`, `li` and an open
+  `head` on `body`.
+- `script` and `style` are raw text elements: their element node keeps content in `Node.text`
+  without markup parsing or entity decoding.
+- `title` and `textarea` are RCDATA elements: their element node keeps content in
+  `Node.text`, decoded for character references but not parsed as child markup.
+  `Tree.title()` returns the first title element's text (including an empty title).
+- `template` and `noscript` are preserved as ordinary elements whose contents are parsed into
+  child nodes. This keeps their text and markup queryable; it does not implement an HTML5
+  template-contents fragment or the scripting-dependent raw-text mode for `noscript`.
+- `Tree.text_content(id)` concatenates the node text and every descendant's text, including
+  all raw text/RCDATA content and template/noscript children; `<br>` contributes a newline.
+- Element nesting depth is bounded at construction by `ParseOptions.max_depth` (default 128; root
+  document node is depth 0), including raw text/RCDATA element nodes. Exceeding it fails
+  `ParseError.DepthLimit { limit }`. Iterative construction and traversal avoid call-stack growth
+  when a caller selects a large custom `max_depth`.
+
+### Parser errors and limits
+
+`ParseError` has `InvalidUtf8 { at }` and `DepthLimit { limit }`. No other input is rejected; the
+tokenizer treats unknown markup as text. Raw/RCDATA end tags are matched case-insensitively at
+the first matching `</name` boundary (there is no HTML5 script-data escaping state machine).
+Comments are ignored and template/noscript tree shapes are simplified as described above. The
+parser is unsupported for untrusted full-page sanitization: attribute values, raw text and tree
+shape are exposed as parsed, not sanitized.

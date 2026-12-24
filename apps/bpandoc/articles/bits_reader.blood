@@ -1,0 +1,1591 @@
+/// Native Pandoc 3.15 BITS (Book Interchange Tag Suite) XML reader.
+///
+/// BITS is parsed through the shared bounded XML tree and JATS/BITS AST builders so the
+/// JATS book constructs share one implementation. This module adds strict XML 1.0 checking
+/// (canonical pkg/xml scanner, internal DTD entities via std.Map, external/undeclared entity
+/// rejection, no external loads), Pandoc-compatible Invalid XML diagnostics, BITS book
+/// metadata extraction, and the small BITS-specific AST differences (book/part metadata,
+/// abstracts, captions, cross-reference ids, URI/email links, edition/publisher refs).
+namespace bpandoc
+
+pub const BITS_MAX_INPUT_BYTES: u64 = 33_554_432u64
+priv const BITS_MAX_TOKEN_BYTES: u64 = 8_388_608u64
+priv const BITS_MAX_ATTRS_PER_TAG: u64 = 4_096u64
+priv const BITS_MAX_TOTAL_ATTRS: u64 = 2_000_000u64
+priv const BITS_MAX_TOKENS: u64 = 2_000_000u64
+priv const BITS_MAX_WORK: u64 = 32_000_000u64
+priv const BITS_MAX_EXPANDED_BYTES: u64 = 67_108_864u64
+priv const BITS_MAX_ENTITY_DECLS: u64 = 4_096u64
+priv const BITS_MAX_ENTITY_DEPTH: u64 = 16u64
+priv const BITS_MAX_ENTITY_EXPANSIONS: u64 = 262_144u64
+priv const BITS_MAX_ENTITY_BYTES: u64 = 16_777_216u64
+priv const BITS_MAX_VALUE_BYTES: u64 = 4_194_304u64
+
+/// Accepted BITS reader extension names; east_asian_line_breaks is an inert no-op.
+pub fn bits_extension_supported(ext: str) -> bool {
+    let name: str = std.text.ascii_lower_str(ext)
+    name == "east_asian_line_breaks"
+}
+
+pub fn bits_extensions_text() -> str {
+    "-east_asian_line_breaks\n"
+}
+
+priv struct BitsEntity {
+    priv value: str,
+    priv external: bool,
+}
+
+@derive(Copy)
+priv struct BitsBudget {
+    priv work: u64,
+    priv tokens: u64,
+    priv total_attrs: u64,
+    priv entity_expansions: u64,
+    priv entity_bytes: u64,
+    priv expanded_bytes: u64,
+}
+
+priv fn bits_budget_new() -> BitsBudget {
+    BitsBudget {
+        work: 0u64,
+        tokens: 0u64,
+        total_attrs: 0u64,
+        entity_expansions: 0u64,
+        entity_bytes: 0u64,
+        expanded_bytes: 0u64,
+    }
+}
+
+priv fn bits_charge_work(mut b: BitsBudget, units: u64) fails { Fault } {
+    if units > BITS_MAX_WORK || b.work > BITS_MAX_WORK - units {
+        fail Fault.Format
+    }
+    b.work += units
+}
+
+priv fn bits_charge_scan(mut b: BitsBudget, bytes: u64) fails { Fault } {
+    let ticks: u64 = bytes / 64u64
+    if bytes % 64u64 != 0u64 { ticks += 1u64 }
+    let cost: u64 = if ticks == 0u64 { 1u64 } else { ticks }
+    bits_charge_work(mut b, cost)?
+}
+
+priv fn bits_charge_expanded(mut b: BitsBudget, bytes: u64) fails { Fault } {
+    if bytes > BITS_MAX_EXPANDED_BYTES || b.expanded_bytes > BITS_MAX_EXPANDED_BYTES - bytes {
+        fail Fault.Format
+    }
+    b.expanded_bytes += bytes
+}
+
+priv fn bits_pos_line_col(data: [u8], pos_in: u64) -> (u64, u64) {
+    let pos: u64 = if pos_in > data.len { data.len } else { pos_in }
+    let line: u64 = 1u64
+    let col: u64 = 1u64
+    let i: u64 = 0u64
+    while i < pos {
+        if data[i] == 10u8 {
+            line += 1u64
+            col = 1u64
+        } else {
+            col += 1u64
+        }
+        i += 1u64
+    }
+    (line, col)
+}
+
+priv fn bits_invalid_at(data: [u8], at: u64, message: str) -> Fault {
+    let (l, c) = bits_pos_line_col(data, at)
+    Fault.InvalidXml { message: "${l}:${c}: ${message}" }
+}
+
+priv fn bits_eof_line(data: [u8]) -> u64 {
+    let n: u64 = data.len
+    if n == 0u64 { return 2u64 }
+    let lf: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if data[i] == 10u8 { lf += 1u64 }
+        i += 1u64
+    }
+    let lines: u64 = if data[n - 1u64] == 10u8 { lf } else { lf + 1u64 }
+    lines + 2u64
+}
+
+priv fn bits_eof_invalid_col(data: [u8], col: u64, message: str) -> Fault {
+    let l: u64 = bits_eof_line(data)
+    Fault.InvalidXml { message: "${l}:${col}: ${message}" }
+}
+
+priv fn bits_starts_at(bytes: [u8], pos: u64, text: str) -> bool {
+    let tb: [u8] = text
+    if pos > bytes.len || tb.len > bytes.len - pos { return false }
+    let i: u64 = 0u64
+    while i < tb.len {
+        if bytes[pos + i] != tb[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bits_is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn bits_is_xml_char(cp: u32) -> bool {
+    cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Du32
+        || (cp >= 0x20u32 && cp <= 0xD7FFu32)
+        || (cp >= 0xE000u32 && cp <= 0xFFFDu32)
+        || (cp >= 0x10000u32 && cp <= 0x10FFFFu32)
+}
+
+priv fn bits_push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn bits_name_start_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == ':' || b >= 0x80u8
+}
+
+priv fn bits_name_char_byte(b: u8) -> bool {
+    bits_name_start_byte(b) || (b >= '0' && b <= '9') || b == '-' || b == '.'
+}
+
+priv fn bits_decode_into(
+    mut out: std.bytes.Bytes,
+    data: [u8],
+    raw: [u8],
+    at_base: u64,
+    entities: std.Map<str, u64>,
+    entity_list: [BitsEntity],
+    mut budget: BitsBudget,
+    depth: u64,
+    attr_mode: bool,
+) fails { Fault } {
+    let n: u64 = raw.len
+    bits_charge_scan(mut budget, n)?
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c == '&' {
+            if i + 1u64 >= n {
+                fail bits_invalid_at(data, at_base + i + 1u64, "expected a name")
+            }
+            let nb: u8 = raw[i + 1u64]
+            if nb == '#' {
+                let j: u64 = i + 2u64
+                if j >= n {
+                    fail bits_invalid_at(data, at_base + j, "expected digits in character reference")
+                }
+                let is_hex: bool = raw[j] == 'x'
+                if raw[j] == 'X' {
+                    fail bits_invalid_at(data, at_base + j, "expected digits in character reference")
+                }
+                if is_hex { j += 1u64 }
+                let dstart: u64 = j
+                let cp: u64 = 0u64
+                let too_big: bool = false
+                let stop: bool = false
+                while j < n && !stop {
+                    let d: u8 = raw[j]
+                    let dv: i64 = if d >= '0' && d <= '9' {
+                        (d - '0').to_i64()
+                    } else if is_hex && d >= 'a' && d <= 'f' {
+                        (d - 'a').to_i64() + 10i64
+                    } else if is_hex && d >= 'A' && d <= 'F' {
+                        (d - 'A').to_i64() + 10i64
+                    } else {
+                        -1i64
+                    }
+                    if dv < 0i64 { stop = true } else {
+                        let base: u64 = if is_hex { 16u64 } else { 10u64 }
+                        if !too_big {
+                            if cp > 11_184_810u64 {
+                                too_big = true
+                            } else {
+                                cp = cp * base + dv.to_u64()
+                                if cp > 0x10FFFFu64 { too_big = true }
+                            }
+                        }
+                        j += 1u64
+                    }
+                }
+                if j == dstart {
+                    fail bits_invalid_at(data, at_base + j, "expected digits in character reference")
+                }
+                if j >= n || raw[j] != ';' {
+                    fail bits_invalid_at(data, at_base + j, "expected ';' after character reference")
+                }
+                if too_big || !bits_is_xml_char(cp.to_u32()) {
+                    fail bits_invalid_at(data, at_base + j + 1u64, "character reference to illegal character #${cp}")
+                }
+                bits_push_utf8(mut out, cp.to_u32())
+                i = j + 1u64
+                continue
+            }
+            if !bits_name_start_byte(nb) {
+                fail bits_invalid_at(data, at_base + i + 1u64, "expected a name")
+            }
+            let j: u64 = i + 1u64
+            while j < n && bits_name_char_byte(raw[j]) { j += 1u64 }
+            if j >= n || raw[j] != ';' {
+                fail bits_invalid_at(data, at_base + j, "expected ';' after entity reference")
+            }
+            let name: str = std.text.from_utf8_lossy(raw[i + 1u64..j])
+            if name == "amp" {
+                out.push_byte('&')
+            } else if name == "lt" {
+                out.push_byte('<')
+            } else if name == "gt" {
+                out.push_byte('>')
+            } else if name == "quot" {
+                out.push_byte('"')
+            } else if name == "apos" {
+                out.push_byte('\'')
+            } else {
+                match std.Map.lookup_str(entities, name) {
+                    .Some(ei) => {
+                        let ext: bool = entity_list[ei].external
+                        if ext {
+                            fail bits_invalid_at(
+                                data,
+                                at_base + j + 1u64,
+                                "reference to external entity '${name}' (external entities are not loaded)",
+                            )
+                        }
+                        if depth >= BITS_MAX_ENTITY_DEPTH { fail Fault.Format }
+                        if budget.entity_expansions >= BITS_MAX_ENTITY_EXPANSIONS { fail Fault.Format }
+                        budget.entity_expansions += 1u64
+                        let val: str = entity_list[ei].value.clone()
+                        let vb: [u8] = val
+                        if vb.len > BITS_MAX_VALUE_BYTES { fail Fault.Format }
+                        bits_charge_scan(mut budget, vb.len)?
+                        if vb.len > BITS_MAX_ENTITY_BYTES || budget.entity_bytes > BITS_MAX_ENTITY_BYTES - vb.len {
+                            fail Fault.Format
+                        }
+                        budget.entity_bytes += vb.len
+                        bits_decode_into(
+                            mut out, data, vb, at_base, entities, entity_list, mut budget, depth + 1u64, attr_mode,
+                        )?
+                    },
+                    .None => {
+                        fail bits_invalid_at(data, at_base + j + 1u64, "undeclared entity '${name}'")
+                    },
+                }
+            }
+            i = j + 1u64
+            continue
+        }
+        if c == '\r' {
+            if i + 1u64 < n && raw[i + 1u64] == '\n' {
+                if attr_mode { out.push_byte(' ') } else { out.push_byte('\n') }
+                i += 2u64
+            } else {
+                if attr_mode { out.push_byte(' ') }
+                i += 1u64
+            }
+            continue
+        }
+        if attr_mode && (c == '\t' || c == '\n') {
+            out.push_byte(' ')
+            i += 1u64
+            continue
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+}
+
+priv fn bits_decode_text(
+    data: [u8],
+    raw: [u8],
+    at_base: u64,
+    entities: std.Map<str, u64>,
+    entity_list: [BitsEntity],
+    mut budget: BitsBudget,
+    attr_mode: bool,
+) -> str fails { Fault } {
+    let out = std.bytes.Bytes.with_capacity(if raw.len > 16u64 { raw.len } else { 16u64 })
+    bits_decode_into(mut out, data, raw, at_base, entities, entity_list, mut budget, 0u64, attr_mode)?
+    out.into_str_lossy()
+}
+
+priv fn bits_decode_cdata(raw: [u8]) -> str fails { Fault } {
+    let out = std.bytes.Bytes.with_capacity(if raw.len > 16u64 { raw.len } else { 16u64 })
+    let n: u64 = raw.len
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c == '\r' {
+            if i + 1u64 < n && raw[i + 1u64] == '\n' {
+                out.push_byte('\n')
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    try {
+        std.text.from_utf8_slice(out.view_of())?
+    } catch {
+        std.Malformed { .. } => fail Fault.Utf8,
+    }
+}
+
+priv fn bits_skip_decl_tag(bytes: [u8], pos_in: u64, end: u64) -> u64 {
+    let pos: u64 = pos_in
+    let quote: u8 = 0u8
+    while pos < end {
+        let c: u8 = bytes[pos]
+        if quote != 0u8 {
+            if c == quote { quote = 0u8 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '>' {
+            return pos + 1u64
+        }
+        pos += 1u64
+    }
+    end
+}
+
+priv fn bits_parse_attrs(
+    data: [u8],
+    token: xml.Token,
+    buf: [u8],
+    entities: std.Map<str, u64>,
+    entity_list: [BitsEntity],
+    mut budget: BitsBudget,
+) -> Vec<AxAttr> fails { Fault } {
+    let attrs = Vec.new<AxAttr>()
+    let it = token.attrs(buf)
+    loop {
+        match it.next(buf) {
+            .Some(a) => {
+                if attrs.len() >= BITS_MAX_ATTRS_PER_TAG { fail Fault.Format }
+                if budget.total_attrs >= BITS_MAX_TOTAL_ATTRS { fail Fault.Format }
+                budget.total_attrs += 1u64
+                bits_charge_work(mut budget, 1u64)?
+                let name: str = ax_utf8(a.qualified(buf))?
+                let local: str = ax_utf8(a.local(buf))?
+                let raw: [u8] = a.raw_value(buf)
+                let value: str = bits_decode_text(data, raw, a.value_start, entities, entity_list, mut budget, true)?
+                if name.len + value.len > BITS_MAX_VALUE_BYTES { fail Fault.Format }
+                bits_charge_expanded(mut budget, name.len + value.len)?
+                attrs.push(AxAttr { name, local, value })
+            },
+            .None => break,
+        }
+    }
+    attrs
+}
+
+priv fn bits_has_non_xml_ws(text: str) -> bool {
+    let bytes: [u8] = text
+    let i: u64 = 0u64
+    while i < bytes.len {
+        if !bits_is_ws_byte(bytes[i]) { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bits_hex_u32(cp: u32) -> str {
+    let digits: str = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    let started: bool = false
+    let shift: i64 = 28i64
+    let n: u64 = 0u64
+    while n < 8u64 {
+        let v: u32 = if shift >= 0i64 { (cp >> shift.to_u32()) & 0xFu32 } else { 0u32 }
+        if v != 0u32 || started || n == 4u64 {
+            let vv: [u8] = digits
+            out.push_byte(vv[v.to_u64()])
+            started = true
+        }
+        shift -= 4i64
+        n += 1u64
+    }
+    if !started {
+        let vv: [u8] = digits
+        out.push_byte(vv[0u64])
+    }
+    out.into_str_lossy()
+}
+
+priv fn bits_in_markup_context(data: [u8], at: u64) -> bool {
+    let lt: Option<u64> = Option.None
+    let i: u64 = at
+    while i > 0u64 {
+        i -= 1u64
+        if data[i] == '<' {
+            lt = Option.Some(i)
+            break
+        }
+    }
+    match lt {
+        Option.None => false,
+        Option.Some(start) => {
+            if bits_starts_at(data, start, "<!--") {
+                let k: u64 = start + 4u64
+                while k + 2u64 < at {
+                    if data[k] == '-' && data[k + 1u64] == '-' && data[k + 2u64] == '>' { return false }
+                    k += 1u64
+                }
+                return true
+            }
+            if bits_starts_at(data, start, "<![CDATA[") {
+                let k: u64 = start + 9u64
+                while k + 2u64 < at {
+                    if data[k] == ']' && data[k + 1u64] == ']' && data[k + 2u64] == '>' { return false }
+                    k += 1u64
+                }
+                return true
+            }
+            if bits_starts_at(data, start, "<?") {
+                let k: u64 = start + 2u64
+                while k + 1u64 < at {
+                    if data[k] == '?' && data[k + 1u64] == '>' { return false }
+                    k += 1u64
+                }
+                return true
+            }
+            let k: u64 = start + 1u64
+            while k < at {
+                if data[k] == '>' { return false }
+                k += 1u64
+            }
+            true
+        },
+    }
+}
+
+priv fn bits_decode_first_scalar(data: [u8], at: u64) -> u32 {
+    let b: u8 = data[at]
+    if b < 0x80u8 { return b.to_u32() }
+    let n: u64 = data.len
+    match b {
+        x if x >= 0xC0u8 && x < 0xE0u8 => {
+            if at + 1u64 < n {
+                return (((b & 0x1Fu8).to_u32()) << 6u32) | ((data[at + 1u64] & 0x3Fu8).to_u32())
+            }
+            0u32
+        },
+        x if x >= 0xE0u8 && x < 0xF0u8 => {
+            if at + 2u64 < n {
+                return (((b & 0x0Fu8).to_u32()) << 12u32)
+                    | (((data[at + 1u64] & 0x3Fu8).to_u32()) << 6u32)
+                    | ((data[at + 2u64] & 0x3Fu8).to_u32())
+            }
+            0u32
+        },
+        x if x >= 0xF0u8 => {
+            if at + 3u64 < n {
+                return (((b & 0x07u8).to_u32()) << 18u32)
+                    | (((data[at + 1u64] & 0x3Fu8).to_u32()) << 12u32)
+                    | (((data[at + 2u64] & 0x3Fu8).to_u32()) << 6u32)
+                    | ((data[at + 3u64] & 0x3Fu8).to_u32())
+            }
+            0u32
+        },
+        _ => 0u32,
+    }
+}
+
+priv fn bits_invalid_char_message(data: [u8], at: u64) -> str {
+    if !bits_in_markup_context(data, at) {
+        return "illegal character in content"
+    }
+    let cp: u32 = if at < data.len {
+        if data[at] < 0x80u8 { data[at].to_u32() } else { bits_decode_first_scalar(data, at) }
+    } else {
+        0u32
+    }
+    "illegal character U+${bits_hex_u32(cp)}"
+}
+
+priv fn bits_duplicate_attr_error(data: [u8], at: u64) -> Fault {
+    let n: u64 = data.len
+    let ne: u64 = at
+    while ne < n {
+        let b: u8 = data[ne]
+        if b == '=' || bits_is_ws_byte(b) || b == '>' || b == '/' { break }
+        ne += 1u64
+    }
+    let name: str = std.text.from_utf8_lossy(data[at..ne])
+    let j: u64 = ne
+    while j < n && data[j] != '=' { j += 1u64 }
+    let qpos: u64 = if j < n { j + 1u64 } else { j }
+    let k: u64 = qpos
+    while k < n && data[k] != '"' && data[k] != 39u8 { k += 1u64 }
+    let errpos: u64 = if k < n {
+        let q: u8 = data[k]
+        let m: u64 = k + 1u64
+        while m < n && data[m] != q { m += 1u64 }
+        if m < n { m + 1u64 } else { m }
+    } else {
+        j
+    }
+    bits_invalid_at(data, errpos, "duplicate attribute '${name}'")
+}
+
+priv fn bits_map_xml_fault(data: [u8], at: u64, fault: xml.Fault) -> Fault {
+    match fault {
+        .MissingName | .BadName => bits_invalid_at(data, at, "expected a name"),
+        .MissingQuote => bits_invalid_at(data, at, "expected a quoted attribute value"),
+        .MissingEquals => bits_invalid_at(data, at, "expected '=' after attribute name"),
+        .BadAttribute => {
+            if at < data.len && data[at] == '<' {
+                bits_invalid_at(data, at, "'<' is not allowed in attribute values")
+            } else {
+                bits_duplicate_attr_error(data, at)
+            }
+        },
+        .BadMarkup => bits_invalid_at(data, at, "expected '>' at end of document type declaration"),
+        .InvalidComment => bits_invalid_at(data, at, "'--' is not allowed inside a comment"),
+        .InvalidPi => bits_invalid_at(data, at, "invalid processing instruction"),
+        .UnexpectedCdataEnd => bits_invalid_at(data, at, "']]>' is not allowed in character data"),
+        .InvalidUtf8 => Fault.Utf8,
+        .InvalidChar => bits_invalid_at(data, at, bits_invalid_char_message(data, at)),
+    }
+}
+
+priv fn bits_doctype_bad_offset(decl: [u8]) -> Option<u64> {
+    let n: u64 = decl.len
+    if n < 7u64 { return Option.Some(0u64) }
+    let i: u64 = 7u64
+    while i < n && bits_is_ws_byte(decl[i]) { i += 1u64 }
+    if i >= n { return Option.Some(i) }
+    if !bits_name_start_byte(decl[i]) { return Option.Some(i) }
+    i += 1u64
+    while i < n && bits_name_char_byte(decl[i]) { i += 1u64 }
+    while i < n && bits_is_ws_byte(decl[i]) { i += 1u64 }
+    if i >= n { return Option.None }
+    if decl[i] == '[' {
+        let quote: u8 = 0u8
+        let depth: u64 = 1u64
+        i += 1u64
+        while i < n {
+            let c: u8 = decl[i]
+            if quote != 0u8 {
+                if c == quote { quote = 0u8 }
+            } else if c == '"' || c == 39u8 {
+                quote = c
+            } else if c == '[' {
+                depth += 1u64
+            } else if c == ']' {
+                depth -= 1u64
+                if depth == 0u64 {
+                    i += 1u64
+                    break
+                }
+            }
+            i += 1u64
+        }
+        if depth != 0u64 { return Option.Some(n) }
+        while i < n && bits_is_ws_byte(decl[i]) { i += 1u64 }
+        if i < n { return Option.Some(i) }
+        return Option.None
+    }
+    if bits_starts_at(decl, i, "SYSTEM") || bits_starts_at(decl, i, "PUBLIC") {
+        let k: u64 = i
+        let quote: u8 = 0u8
+        while k < n {
+            let c: u8 = decl[k]
+            if quote != 0u8 {
+                if c == quote { quote = 0u8 }
+            } else if c == '"' || c == 39u8 {
+                quote = c
+            } else if c == '<' || c == ']' {
+                return Option.Some(k)
+            }
+            k += 1u64
+        }
+        return Option.None
+    }
+    Option.Some(i)
+}
+
+priv fn bits_parse_declaration(
+    data: [u8],
+    token: xml.Token,
+    decl: [u8],
+    mut entities: std.Map<str, u64>,
+    mut entity_list: Vec<BitsEntity>,
+    mut budget: BitsBudget,
+) fails { Fault } {
+    let n: u64 = decl.len
+    if !bits_starts_at(decl, 0u64, "DOCTYPE") {
+        fail bits_invalid_at(data, token.start, "expected '<!--' or '<![CDATA['")
+    }
+    match bits_doctype_bad_offset(decl) {
+        Option.Some(off) => fail bits_invalid_at(data, token.body_start + off, "expected '>' at end of document type declaration"),
+        Option.None => {},
+    }
+    let open: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        if decl[i] == '[' { open = i; break }
+        i += 1u64
+    }
+    if open >= n { return }
+    let close: u64 = open + 1u64
+    let quote: u8 = 0u8
+    let depth: u64 = 1u64
+    let j: u64 = open + 1u64
+    while j < n {
+        let c: u8 = decl[j]
+        if quote != 0u8 {
+            if c == quote { quote = 0u8 }
+        } else if c == '"' || c == 39u8 {
+            quote = c
+        } else if c == '[' {
+            depth += 1u64
+        } else if c == ']' {
+            if depth == 1u64 {
+                close = j
+                break
+            }
+            depth -= 1u64
+        }
+        j += 1u64
+    }
+    if close == open + 1u64 && (close >= n || decl[close] != ']') { close = n }
+    let p: u64 = open + 1u64
+    while p < close {
+        while p < close && bits_is_ws_byte(decl[p]) { p += 1u64 }
+        if p >= close { break }
+        if bits_starts_at(decl, p, "<!--") {
+            p += 4u64
+            while p + 2u64 < close {
+                if decl[p] == '-' && decl[p + 1u64] == '-' && decl[p + 2u64] == '>' {
+                    p += 3u64
+                    break
+                }
+                p += 1u64
+            }
+            if p + 2u64 >= close { p = close }
+            continue
+        }
+        if bits_starts_at(decl, p, "<!ENTITY") {
+            p += 8u64
+            while p < close && bits_is_ws_byte(decl[p]) { p += 1u64 }
+            if p < close && decl[p] == '%' {
+                p = bits_skip_decl_tag(decl, p, close)
+                continue
+            }
+            let nstart: u64 = p
+            while p < close {
+                let c: u8 = decl[p]
+                if bits_is_ws_byte(c) || c == '>' || c == '/' { break }
+                p += 1u64
+            }
+            if p == nstart {
+                p = bits_skip_decl_tag(decl, p, close)
+                continue
+            }
+            let name: str = std.text.from_utf8_lossy(decl[nstart..p]).clone()
+            while p < close && bits_is_ws_byte(decl[p]) { p += 1u64 }
+            if p < close && (decl[p] == '"' || decl[p] == 39u8) {
+                let q: u8 = decl[p]
+                p += 1u64
+                let vstart: u64 = p
+                while p < close && decl[p] != q { p += 1u64 }
+                let vend: u64 = p
+                if p < close { p += 1u64 }
+                let val: str = std.text.from_utf8_lossy(decl[vstart..vend]).clone()
+                if val.len > BITS_MAX_VALUE_BYTES { fail Fault.Format }
+                if entity_list.len() >= BITS_MAX_ENTITY_DECLS { fail Fault.Format }
+                bits_charge_work(mut budget, 1u64 + val.len / 64u64)?
+                let idx: u64 = entity_list.len()
+                entity_list.push(BitsEntity { value: val, external: false })
+                let _ = std.Map.put(mut entities, name, idx)
+                p = bits_skip_decl_tag(decl, p, close)
+                continue
+            }
+            if bits_starts_at(decl, p, "SYSTEM") || bits_starts_at(decl, p, "PUBLIC") {
+                if entity_list.len() >= BITS_MAX_ENTITY_DECLS { fail Fault.Format }
+                let idx: u64 = entity_list.len()
+                entity_list.push(BitsEntity { value: "", external: true })
+                let _ = std.Map.put(mut entities, name, idx)
+                p = bits_skip_decl_tag(decl, p, close)
+                continue
+            }
+            p = bits_skip_decl_tag(decl, p, close)
+            continue
+        }
+        if decl[p] == '<' {
+            p = bits_skip_decl_tag(decl, p, close)
+            continue
+        }
+        p += 1u64
+    }
+}
+
+priv fn bits_truncated_fault(data: [u8], at: u64) -> Fault {
+    let tail: [u8] = if at <= data.len { data[at..data.len] } else { data[0..0] }
+    if bits_starts_at(tail, 0u64, "<![CDATA[") {
+        return bits_eof_invalid_col(data, 5u64, "unterminated CDATA section")
+    }
+    if bits_starts_at(tail, 0u64, "<?") {
+        return bits_eof_invalid_col(data, 5u64, "unterminated processing instruction")
+    }
+    if bits_starts_at(tail, 0u64, "<!--") {
+        return bits_eof_invalid_col(data, 5u64, "unterminated comment")
+    }
+    if bits_starts_at(tail, 0u64, "<!DOCTYPE") {
+        let has_bracket: bool = false
+        for i in 0..tail.len {
+            if tail[i] == '[' { has_bracket = true }
+        }
+        if has_bracket {
+            return bits_eof_invalid_col(data, 1u64, "expected ']' at end of internal subset")
+        }
+        return bits_eof_invalid_col(data, 1u64, "expected '>' at end of document type declaration")
+    }
+    if bits_starts_at(tail, 0u64, "</") {
+        return bits_eof_invalid_col(data, 1u64, "expected '>' at end of end tag")
+    }
+    if tail.len > 0u64 && tail[0] == '<' {
+        let last_eq: Option<u64> = Option.None
+        for i in 0..tail.len {
+            if tail[i] == '=' { last_eq = Option.Some(i) }
+        }
+        match last_eq {
+            .Some(eq) => {
+                let k: u64 = eq + 1u64
+                while k < tail.len && bits_is_ws_byte(tail[k]) { k += 1u64 }
+                if k >= tail.len {
+                    return bits_eof_invalid_col(data, 1u64, "expected a quoted attribute value")
+                }
+                let q: u8 = tail[k]
+                if q != '"' && q != '\'' {
+                    return bits_eof_invalid_col(data, 1u64, "expected a quoted attribute value")
+                }
+                let m: u64 = k + 1u64
+                while m < tail.len && tail[m] != q { m += 1u64 }
+                if m >= tail.len {
+                    return bits_eof_invalid_col(data, 1u64, "expected a quoted attribute value")
+                }
+                return bits_eof_invalid_col(data, 1u64, "expected a name, found end of input")
+            },
+            .None => return bits_eof_invalid_col(data, 1u64, "expected a name, found end of input"),
+        }
+    }
+    bits_eof_invalid_col(data, 1u64, "unexpected end of input")
+}
+
+priv fn bits_flush_root_text(
+    mut tree: AxTree,
+    mut pending: std.bytes.Bytes,
+    mut budget: BitsBudget,
+) fails { Fault } {
+    if pending.len() == 0u64 { return }
+    let text: str = ax_utf8(pending.view_of())?
+    pending.clear()
+    if !bits_has_non_xml_ws(text) { return }
+    bits_charge_expanded(mut budget, text.len)?
+    if tree.elements.len() >= AX_MAX_ELEMENTS { fail Fault.Format }
+    let kids: Vec<AxChild> = Vec.new<AxChild>()
+    kids.push(AxChild.Text { text })
+    let idx: u64 = tree.elements.len()
+    tree.elements.push(AxElement {
+        name: "bits_root_text",
+        qname: "bits_root_text",
+        attrs: Vec.new<AxAttr>(),
+        children: kids,
+        xlink_bound: false,
+        mml_bound: false,
+        dbfo_width: Option.None,
+    })
+    tree.roots.push(AxElementId { index: idx })
+}
+
+priv fn bits_parse_tree(data: [u8]) -> AxTree fails { Fault } {
+    if data.len() > BITS_MAX_INPUT_BYTES { fail Fault.Format }
+    let budget: BitsBudget = bits_budget_new()
+    let opts: xml.Options = xml.Options {
+        max_token_bytes: BITS_MAX_TOKEN_BYTES,
+        max_attributes: BITS_MAX_ATTRS_PER_TAG,
+        max_buffer_bytes: 0u64,
+        reject_duplicate_attrs: true,
+    }
+    let sc: xml.Scanner = xml.Scanner.with_options(opts)
+    sc.push(data)
+    sc.finish()
+    let tree: AxTree = AxTree {
+        elements: Vec.new<AxElement>(),
+        roots: Vec.new<AxElementId>(),
+    }
+    let stack: Vec<AxElementId> = Vec.new<AxElementId>()
+    let entities: std.Map<str, u64> = std.Map.new<str, u64>()
+    let entity_list: Vec<BitsEntity> = Vec.new<BitsEntity>()
+    let pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let step: xml.Step = try {
+            sc.next()?
+        } catch {
+            xml.Error.Malformed { at, fault } => fail bits_map_xml_fault(data, at, fault),
+            xml.Error.Truncated { at } => fail bits_truncated_fault(data, at),
+            xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => fail Fault.Format,
+        }
+        match step {
+            .Eof => break,
+            .NeedMore => continue,
+            .Token { token } => {
+                budget.tokens += 1u64
+                if budget.tokens > BITS_MAX_TOKENS { fail Fault.Format }
+                bits_charge_work(mut budget, 1u64)?
+                let buf: [u8] = sc.buffer()
+                match token.kind {
+                    .StartTag | .EmptyTag => {
+                        if stack.len() == 0u64 {
+                            bits_flush_root_text(mut tree, mut pending, mut budget)?
+                        }
+                        let is_start: bool = token.kind is .StartTag
+                        let name: str = ax_utf8(token.local(buf))?
+                        let qname: str = ax_utf8(token.qualified(buf))?
+                        let attrs: Vec<AxAttr> = bits_parse_attrs(
+                            data, token, buf, entities, entity_list.view_of(), mut budget,
+                        )?
+                        let inherited: bool = if stack.len() > 0u64 {
+                            tree.elements[stack[stack.len() - 1u64].index].xlink_bound
+                        } else {
+                            false
+                        }
+                        let inherited_mml: bool = if stack.len() > 0u64 {
+                            tree.elements[stack[stack.len() - 1u64].index].mml_bound
+                        } else {
+                            false
+                        }
+                        let bound: bool = ax_attrs_xlink(attrs.view_of(), inherited)
+                        let mml_bound: bool = ax_attrs_mathml(attrs.view_of(), inherited_mml)
+                        let parent: Option<AxElementId> = if stack.len() > 0u64 {
+                            Option.Some(stack[stack.len() - 1u64])
+                        } else {
+                            Option.None
+                        }
+                        let id: AxElementId = ax_add_element(
+                            mut tree, parent, move name, move qname, move attrs, bound, mml_bound,
+                        )?
+                        if is_start {
+                            if stack.len() >= AX_MAX_DEPTH { fail Fault.Format }
+                            stack.push(id)
+                        }
+                    },
+                    .EndTag => {
+                        let name: str = ax_utf8(token.local(buf))?
+                        if stack.len() == 0u64 {
+                            fail bits_invalid_at(
+                                data,
+                                token.name_start,
+                                "mismatched end tag: expected </w>, found </${name}>",
+                            )
+                        }
+                        let top: AxElementId = stack.pop() ?? AxElementId { index: 0u64 }
+                        let expected: str = tree.elements[top.index].name.clone()
+                        if expected != name {
+                            fail bits_invalid_at(
+                                data,
+                                token.name_start,
+                                "mismatched end tag: expected </${expected}>, found </${name}>",
+                            )
+                        }
+                    },
+                    .Text => {
+                        let raw: [u8] = token.content(buf)
+                        let bom_skip: u64 = if token.start == 0u64 && raw.len >= 3u64
+                            && raw[0] == 0xEFu8 && raw[1] == 0xBBu8 && raw[2] == 0xBFu8 {
+                            3u64
+                        } else {
+                            0u64
+                        }
+                        let trimmed_raw: [u8] = if bom_skip > 0u64 { raw[bom_skip..raw.len] } else { raw }
+                        let text: str = bits_decode_text(
+                            data, trimmed_raw, token.body_start + bom_skip, entities, entity_list.view_of(),
+                            mut budget, false,
+                        )?
+                        if text.len > 0u64 {
+                            bits_charge_expanded(mut budget, text.len)?
+                            if stack.len() == 0u64 {
+                                pending.push_str(text)
+                            } else {
+                                let top: AxElementId = stack[stack.len() - 1u64]
+                                tree.elements[top.index].children.push(AxChild.Text { text })
+                            }
+                        }
+                    },
+                    .Cdata => {
+                        let raw: [u8] = token.content(buf)
+                        let text: str = bits_decode_cdata(raw)?
+                        if text.len > 0u64 {
+                            bits_charge_expanded(mut budget, text.len)?
+                            if stack.len() == 0u64 {
+                                pending.push_str(text)
+                            } else {
+                                let top: AxElementId = stack[stack.len() - 1u64]
+                                tree.elements[top.index].children.push(AxChild.Text { text })
+                            }
+                        }
+                    },
+                    .Comment => {},
+                    .Pi => {
+                        let target: str = std.text.from_utf8_lossy(token.local(buf))
+                        if target == "xml" {
+                            let bom_offset: u64 = if data.len >= 3u64
+                                && data[0] == 0xEFu8 && data[1] == 0xBBu8 && data[2] == 0xBFu8 {
+                                3u64
+                            } else {
+                                0u64
+                            }
+                            if token.start != 0u64 && token.start != bom_offset {
+                                fail bits_invalid_at(
+                                    data,
+                                    token.name_end,
+                                    "the XML declaration is only allowed at the very start of the document",
+                                )
+                            }
+                        }
+                    },
+                    .Declaration => {
+                        let decl: [u8] = token.content(buf)
+                        bits_parse_declaration(
+                            data, token, decl, mut entities, mut entity_list, mut budget,
+                        )?
+                    },
+                }
+            },
+        }
+    }
+    if stack.len() > 0u64 {
+        let top: AxElementId = stack[stack.len() - 1u64]
+        let expected: str = tree.elements[top.index].name.clone()
+        fail bits_eof_invalid_col(
+            data,
+            3u64,
+            "mismatched end tag: expected </${expected}>, found </w>",
+        )
+    }
+    bits_flush_root_text(mut tree, mut pending, mut budget)?
+    tree
+}
+
+// ---------------------------------------------------------------------------
+// BITS metadata
+// ---------------------------------------------------------------------------
+
+priv fn bits_parse_num(s: str) -> Option<u64> {
+    let t: str = std.text.trim(s)
+    let b: [u8] = t
+    if b.len == 0u64 { return Option.None }
+    let n: u64 = 0u64
+    for i in 0..b.len {
+        let c: u8 = b[i]
+        if c < '0' || c > '9' { return Option.None }
+        let d: u64 = (c - '0').to_u64()
+        if n > (std.u64.MAX - d) / 10u64 { return Option.None }
+        n = n * 10u64 + d
+    }
+    Option.Some(n)
+}
+
+priv fn bits_pad2_num(n: u64) -> str {
+    if n < 10u64 { return "0${n}" }
+    "${n}"
+}
+
+priv fn bits_string_date_inlines(
+    tree: AxTree,
+    sd: AxElementId,
+    mut out: AxOut,
+) -> Vec<AstInlineId> fails { Fault } {
+    let raw: str = ax_direct_text(tree, sd)
+    let b: AxInlineBuf = ax_inline_buf_new()
+    ax_inline_add_text(mut b, raw)
+    ax_inline_finish(mut out, mut b, false)?
+}
+
+priv fn bits_meta_extract(
+    tree: AxTree,
+    ids: [AxIdRef],
+    fns: [AxIdRef],
+    meta_el: AxElementId,
+    book_mode: bool,
+    meta_base: i64,
+    mut out: AxOut,
+    depth: u64,
+) fails { Fault } {
+    let pref_group: str = if book_mode { "book-title-group" } else { "title-group" }
+    let alt_group: str = if book_mode { "title-group" } else { "book-title-group" }
+    let title_name: str = if book_mode { "book-title" } else { "article-title" }
+    match ax_first_child(tree, meta_el, pref_group) {
+        .Some(tg) => match ax_first_child(tree, tg, title_name) {
+            .Some(t) => {
+                let inlines: Vec<AstInlineId> = jats_inlines_element(tree, ids, fns, t, mut out, depth + 1u64)?
+                if inlines.len() > 0u64 {
+                    ax_meta_set(mut out, "title", ax_meta_inlines(mut out, inlines)?)
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    let sub_tg_opt: Option<AxElementId> = match ax_first_child(tree, meta_el, pref_group) {
+        .Some(g) => Option.Some(g),
+        .None => ax_first_child(tree, meta_el, alt_group),
+    }
+    match sub_tg_opt {
+        .Some(tg) => match ax_first_child(tree, tg, "subtitle") {
+            .Some(st) => {
+                let sin: Vec<AstInlineId> = jats_inlines_element(tree, ids, fns, st, mut out, depth + 1u64)?
+                let combined: Vec<AstInlineId> = Vec.new<AstInlineId>()
+                combined.push(ax_push_inline(mut out, move AstInline.Str { text: ":" })?)
+                combined.push(ax_push_inline(mut out, move AstInline.Space)?)
+                for k in 0..sin.len() { combined.push(sin[k]) }
+                ax_meta_set(mut out, "subtitle", ax_meta_inlines(mut out, combined)?)
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    // Authors from direct contrib-groups.
+    let author_items: Vec<AstMetaId> = Vec.new<AstMetaId>()
+    let n: u64 = ax_children_len(tree, meta_el)
+    for i in 0..n {
+        match ax_child_element_at(tree, meta_el, i) {
+            .Some(cg) => {
+                if ax_el_name(tree, cg) == "contrib-group" {
+                    let cn: u64 = ax_children_len(tree, cg)
+                    for j in 0..cn {
+                        match ax_child_element_at(tree, cg, j) {
+                            .Some(c) => {
+                                if ax_el_name(tree, c) == "contrib" {
+                                    let ctype: str = ax_attr_local(tree, c, "contrib-type") ?? ""
+                                    if ctype == "author" {
+                                        let gin_opt: Option<AxElementId> = ax_first_descendant(tree, c, "given-names", 0u64)?
+                                        let sin_opt: Option<AxElementId> = ax_first_descendant(tree, c, "surname", 0u64)?
+                                        let gids: Vec<AstInlineId> = match gin_opt {
+                                            .Some(g) => jats_inlines_element(tree, ids, fns, g, mut out, depth + 1u64)?,
+                                            .None => Vec.new<AstInlineId>(),
+                                        }
+                                        let sids: Vec<AstInlineId> = match sin_opt {
+                                            .Some(s) => jats_inlines_element(tree, ids, fns, s, mut out, depth + 1u64)?,
+                                            .None => Vec.new<AstInlineId>(),
+                                        }
+                                        let ai: Vec<AstInlineId> = Vec.new<AstInlineId>()
+                                        for k in 0..gids.len() { ai.push(gids[k]) }
+                                        if gids.len() > 0u64 && sids.len() > 0u64 {
+                                            ai.push(ax_push_inline(mut out, move AstInline.Space)?)
+                                        }
+                                        for k in 0..sids.len() { ai.push(sids[k]) }
+                                        author_items.push(ax_meta_inlines(mut out, ai)?)
+                                    }
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    if author_items.len() > 0u64 {
+        ax_meta_set(mut out, "author", ax_meta_list(mut out, author_items)?)
+    }
+    // Institutes from direct aff elements.
+    let aff_items: Vec<AstMetaId> = Vec.new<AstMetaId>()
+    for i in 0..n {
+        match ax_child_element_at(tree, meta_el, i) {
+            .Some(a) => {
+                if ax_el_name(tree, a) == "aff" {
+                    let ain: Vec<AstInlineId> = jats_inlines_element(tree, ids, fns, a, mut out, depth + 1u64)?
+                    aff_items.push(ax_meta_inlines(mut out, ain)?)
+                }
+            },
+            .None => {},
+        }
+    }
+    if aff_items.len() > 0u64 {
+        ax_meta_set(mut out, "institute", ax_meta_list(mut out, aff_items)?)
+    }
+    // First abstract.
+    match ax_first_child(tree, meta_el, "abstract") {
+        .Some(ab) => {
+            let ab_blocks: Vec<AstBlockId> = jats_blocks_children(tree, ids, fns, ab, meta_base, mut out, depth + 1u64)?
+            ax_meta_set(mut out, "abstract", ax_meta_blocks(mut out, ab_blocks)?)
+        },
+        .None => {},
+    }
+    // First pub-date.
+    match ax_first_child(tree, meta_el, "pub-date") {
+        .Some(pd) => {
+            let date_inlines: Vec<AstInlineId> = Vec.new<AstInlineId>()
+            let done: bool = false
+            match ax_first_child(tree, pd, "year") {
+                .Some(yel) => {
+                    match bits_parse_num(ax_text_trim(tree, yel)?) {
+                        .Some(yv) => {
+                            let month_opt: Option<AxElementId> = ax_first_child(tree, pd, "month")
+                            let day_opt: Option<AxElementId> = ax_first_child(tree, pd, "day")
+                            let month_num: Option<u64> = Option.None
+                            match month_opt {
+                                .Some(mel) => { month_num = bits_parse_num(ax_text_trim(tree, mel)?) },
+                                .None => {},
+                            }
+                            let date_text: str = "${yv}"
+                            if month_opt is .Some(_) {
+                                match month_num {
+                                    .Some(mv) => {
+                                        date_text.push("-")
+                                        date_text.push(bits_pad2_num(mv))
+                                    },
+                                    .None => {},
+                                }
+                            }
+                            let bad: bool = false
+                            match day_opt {
+                                .Some(del) => {
+                                    let dnum: Option<u64> = bits_parse_num(ax_text_trim(tree, del)?)
+                                    match month_num {
+                                        .Some(_mv) => match dnum {
+                                            .Some(dv) => {
+                                                date_text.push("-")
+                                                date_text.push(bits_pad2_num(dv))
+                                            },
+                                            .None => bad = true,
+                                        },
+                                        .None => bad = true,
+                                    }
+                                },
+                                .None => {},
+                            }
+                            if !bad && date_text.len() > 0u64 {
+                                date_inlines.push(ax_push_inline(mut out, move AstInline.Str { text: date_text })?)
+                            }
+                            done = true
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            if !done {
+                match ax_first_child(tree, pd, "string-date") {
+                    .Some(sd) => {
+                        date_inlines = bits_string_date_inlines(tree, sd, mut out)?
+                    },
+                    .None => {},
+                }
+            }
+            ax_meta_set(mut out, "date", ax_meta_inlines(mut out, date_inlines)?)
+        },
+        .None => {},
+    }
+    bits_meta_rights(tree, meta_el, mut out)?
+}
+
+priv fn bits_rights_add_first(
+    mut kv: Vec<AxMetaKv>,
+    key: str,
+    value: str,
+    mut out: AxOut,
+) fails { Fault } {
+    for i in 0..kv.len() {
+        if kv[i].key == key { return }
+    }
+    kv.push(AxMetaKv { key: key.clone(), value: ax_meta_string(mut out, value)? })
+}
+
+priv fn bits_rights_scan(
+    tree: AxTree,
+    container: AxElementId,
+    mut ck: Vec<AxMetaKv>,
+    mut lk: Vec<AxMetaKv>,
+    mut license_seen: bool,
+    mut out: AxOut,
+    depth: u64,
+) fails { Fault } {
+    if depth > AX_MAX_DEPTH { fail Fault.Format }
+    let n: u64 = ax_children_len(tree, container)
+    for i in 0..n {
+        match ax_child_element_at(tree, container, i) {
+            .Some(c) => {
+                let cn: str = ax_el_name(tree, c)
+                if cn == "copyright-statement" {
+                    bits_rights_add_first(mut ck, "statement", ax_text_trim(tree, c)?, mut out)?
+                } else if cn == "copyright-year" {
+                    bits_rights_add_first(mut ck, "year", ax_text_trim(tree, c)?, mut out)?
+                } else if cn == "copyright-holder" {
+                    bits_rights_add_first(mut ck, "holder", ax_text_trim(tree, c)?, mut out)?
+                } else if cn == "license" && !license_seen {
+                    license_seen = true
+                    match ax_attr_local(tree, c, "license-type") {
+                        .Some(lt) => jats_meta_kv_set(mut lk, "type", ax_meta_string(mut out, lt)?),
+                        .None => {},
+                    }
+                    match ax_first_child(tree, c, "license-p") {
+                        .Some(lp) => {
+                            let txt: str = ax_direct_text(tree, lp)
+                            jats_meta_kv_set(mut lk, "text", ax_meta_string(mut out, txt)?)
+                        },
+                        .None => {},
+                    }
+                    let ln: u64 = ax_children_len(tree, c)
+                    for li in 0..ln {
+                        match ax_child_element_at(tree, c, li) {
+                            .Some(lr) => {
+                                if ax_is_prefixed_local(tree, lr, "license_ref") {
+                                    let txt: str = ax_direct_text(tree, lr)
+                                    jats_meta_kv_set(mut lk, "link", ax_meta_string(mut out, txt)?)
+                                    break
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                } else if cn == "permissions" {
+                    bits_rights_scan(tree, c, mut ck, mut lk, mut license_seen, mut out, depth + 1u64)?
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+priv fn bits_meta_rights(
+    tree: AxTree,
+    meta_el: AxElementId,
+    mut out: AxOut,
+) fails { Fault } {
+    let ck: Vec<AxMetaKv> = Vec.new<AxMetaKv>()
+    let lk: Vec<AxMetaKv> = Vec.new<AxMetaKv>()
+    let license_seen: bool = false
+    bits_rights_scan(tree, meta_el, mut ck, mut lk, mut license_seen, mut out, 0u64)?
+    if ck.len() > 0u64 {
+        ax_meta_set(mut out, "copyright", ax_meta_map(mut out, mut ck)?)
+    }
+    if lk.len() > 0u64 {
+        ax_meta_set(mut out, "license", ax_meta_map(mut out, mut lk)?)
+    }
+}
+
+priv fn bits_collect_meta(
+    tree: AxTree,
+    id: AxElementId,
+    target: str,
+    mut found: Vec<AxElementId>,
+    depth: u64,
+) fails { Fault } {
+    if depth > AX_MAX_DEPTH { fail Fault.Format }
+    let n: u64 = ax_children_len(tree, id)
+    for i in 0..n {
+        match ax_child_element_at(tree, id, i) {
+            .Some(c) => {
+                if ax_el_name(tree, c) == target {
+                    found.push(c)
+                } else {
+                    bits_collect_meta(tree, c, target, mut found, depth + 1u64)?
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+priv fn bits_meta_roots(
+    tree: AxTree,
+    ids: [AxIdRef],
+    fns: [AxIdRef],
+    mut out: AxOut,
+) fails { Fault } {
+    for i in 0..tree.roots.len() {
+        let root: AxElementId = tree.roots[i]
+        let rn: str = ax_el_name(tree, root)
+        if rn == "article-meta" || rn == "book-meta" {
+            bits_meta_extract(tree, ids, fns, root, false, 0i64, mut out, 0u64)?
+            continue
+        }
+        if rn == "book" || rn == "book-part-wrapper" {
+            let metas: Vec<AxElementId> = Vec.new<AxElementId>()
+            bits_collect_meta(tree, root, "book-meta", mut metas, 0u64)?
+            for j in 0..metas.len() {
+                bits_meta_extract(tree, ids, fns, metas[j], true, 1i64, mut out, 0u64)?
+            }
+            continue
+        }
+        if rn == "article" || rn == "front" {
+            let metas: Vec<AxElementId> = Vec.new<AxElementId>()
+            bits_collect_meta(tree, root, "article-meta", mut metas, 0u64)?
+            for j in 0..metas.len() {
+                bits_meta_extract(tree, ids, fns, metas[j], false, 0i64, mut out, 0u64)?
+            }
+            continue
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BITS reference metadata
+// ---------------------------------------------------------------------------
+
+priv fn bits_ref_meta(
+    tree: AxTree,
+    ids: [AxIdRef],
+    fns: [AxIdRef],
+    ref_el: AxElementId,
+    mut out: AxOut,
+    depth: u64,
+) -> AstMetaId fails { Fault } {
+    let entries: Vec<AxMetaKv> = Vec.new<AxMetaKv>()
+    let raw_rid: str = ax_id(tree, ref_el)
+    let rid: str = if std.text.starts_with(raw_rid, "ref-") {
+        let b: [u8] = raw_rid
+        std.text.from_utf8_slice(b[4u64..b.len]) ?? ""
+    } else {
+        raw_rid.clone()
+    }
+    jats_meta_kv_set(mut entries, "id", ax_meta_string(mut out, rid)?)
+    match ax_first_child(tree, ref_el, "element-citation") {
+        .Some(ec) => {
+            let ptype: str = ax_attr_local(tree, ec, "publication-type") ?? ""
+            let csl_type: str = if ptype == "journal" { "article-journal" }
+                else if ptype == "book" { "book" }
+                else if ptype == "chapter" { "chapter" }
+                else { ptype }
+            jats_meta_kv_set(mut entries, "type", ax_meta_string(mut out, csl_type)?)
+            let n: u64 = ax_children_len(tree, ec)
+            for i in 0..n {
+                match ax_child_element_at(tree, ec, i) {
+                    .Some(c) => {
+                        let cn: str = ax_el_name(tree, c)
+                        if cn == "person-group" {
+                            let pg_type: str = ax_attr_local(tree, c, "person-group-type") ?? ""
+                            let names: Vec<AstMetaId> = Vec.new<AstMetaId>()
+                            let nn: u64 = ax_children_len(tree, c)
+                            for j in 0..nn {
+                                match ax_child_element_at(tree, c, j) {
+                                    .Some(ne) => {
+                                        if ax_el_name(tree, ne) == "name" {
+                                            let fam_kv: Vec<AxMetaKv> = Vec.new<AxMetaKv>()
+                                            let sn: Option<AxElementId> = ax_first_descendant(tree, ne, "surname", 0u64)?
+                                            let gn: Option<AxElementId> = ax_first_descendant(tree, ne, "given-names", 0u64)?
+                                            let fam_in: Vec<AstInlineId> = match sn {
+                                                .Some(s) => jats_inlines_element(tree, ids, fns, s, mut out, depth + 1u64)?,
+                                                .None => Vec.new<AstInlineId>(),
+                                            }
+                                            let giv_in: Vec<AstInlineId> = match gn {
+                                                .Some(g) => jats_inlines_element(tree, ids, fns, g, mut out, depth + 1u64)?,
+                                                .None => Vec.new<AstInlineId>(),
+                                            }
+                                            fam_kv.push(AxMetaKv { key: "family", value: ax_meta_inlines(mut out, fam_in)? })
+                                            fam_kv.push(AxMetaKv { key: "given", value: ax_meta_inlines(mut out, giv_in)? })
+                                            names.push(ax_meta_map(mut out, mut fam_kv)?)
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                            }
+                            jats_meta_kv_set(mut entries, pg_type, ax_meta_list(mut out, names)?)
+                        } else if cn == "article-title" {
+                            let ti: Vec<AstInlineId> = jats_inlines_element(tree, ids, fns, c, mut out, depth + 1u64)?
+                            jats_meta_kv_set(mut entries, "title", ax_meta_inlines(mut out, ti)?)
+                        } else if cn == "volume" || cn == "issue" {
+                            let ti: Vec<AstInlineId> = jats_inlines_element(tree, ids, fns, c, mut out, depth + 1u64)?
+                            jats_meta_kv_set(mut entries, cn, ax_meta_inlines(mut out, ti)?)
+                        } else if cn == "edition" {
+                            let raw_e: str = ax_raw_text(tree, c)?
+                            let eb: [u8] = raw_e
+                            let ed = std.bytes.Bytes.with_capacity(16u64)
+                            for k in 0..eb.len {
+                                let d: u8 = eb[k]
+                                if d >= '0' && d <= '9' { ed.push_byte(d) }
+                            }
+                            let et: str = ed.into_str_lossy()
+                            jats_meta_kv_set(mut entries, "edition", ax_meta_string(mut out, et)?)
+                        } else if cn == "uri" {
+                            let ti: Vec<AstInlineId> = jats_inlines_element(tree, ids, fns, c, mut out, depth + 1u64)?
+                            jats_meta_kv_set(mut entries, "url", ax_meta_inlines(mut out, ti)?)
+                        } else if cn == "publisher-name" {
+                            let ti: Vec<AstInlineId> = jats_inlines_element(tree, ids, fns, c, mut out, depth + 1u64)?
+                            jats_meta_kv_set(mut entries, "publisher", ax_meta_inlines(mut out, ti)?)
+                        } else if cn == "publisher-loc" {
+                            let ti: Vec<AstInlineId> = jats_inlines_element(tree, ids, fns, c, mut out, depth + 1u64)?
+                            jats_meta_kv_set(mut entries, "publisher-place", ax_meta_inlines(mut out, ti)?)
+                        } else if cn == "pub-id" {
+                            let pt: str = ax_attr_local(tree, c, "pub-id-type") ?? ""
+                            let txt: str = ax_text_trim(tree, c)?
+                            if pt == "doi" {
+                                jats_meta_kv_set(mut entries, "DOI", ax_meta_string(mut out, txt)?)
+                            } else if pt == "pmid" {
+                                jats_meta_kv_set(mut entries, "PMID", ax_meta_string(mut out, txt)?)
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            let article_title_el: Option<AxElementId> = ax_first_child(tree, ec, "article-title")
+            match ax_first_child(tree, ec, "source") {
+                .Some(src) => {
+                    let ti: Vec<AstInlineId> = jats_inlines_element(tree, ids, fns, src, mut out, depth + 1u64)?
+                    if article_title_el is .Some(_) {
+                        jats_meta_kv_set(mut entries, "container-title", ax_meta_inlines(mut out, ti)?)
+                    } else {
+                        jats_meta_kv_set(mut entries, "title", ax_meta_inlines(mut out, ti)?)
+                    }
+                },
+                .None => {},
+            }
+            match ax_first_child(tree, ec, "year") {
+                .Some(y) => {
+                    let yt: str = ax_text_trim(tree, y)?
+                    let mut_date: str = yt
+                    match ax_first_child(tree, ec, "month") {
+                        .Some(m) => {
+                            let mt: str = ax_text_trim(tree, m)?
+                            mut_date.push("-")
+                            mut_date.push(mt)
+                        },
+                        .None => {},
+                    }
+                    let dids: Vec<AstInlineId> = Vec.new<AstInlineId>()
+                    if mut_date.len() > 0u64 {
+                        let sid: AstInlineId = ax_push_inline(mut out, move AstInline.Str { text: mut_date })?
+                        dids.push(sid)
+                    }
+                    jats_meta_kv_set(mut entries, "issued", ax_meta_inlines(mut out, dids)?)
+                },
+                .None => {},
+            }
+            let fp_el: Option<AxElementId> = ax_first_child(tree, ec, "fpage")
+            let lp_el: Option<AxElementId> = ax_first_child(tree, ec, "lpage")
+            let fp: str = match fp_el { .Some(e) => ax_text_trim(tree, e)?, .None => "" }
+            let lp: str = match lp_el { .Some(e) => ax_text_trim(tree, e)?, .None => "" }
+            if fp_el is .Some(_) {
+                if lp_el is .Some(_) {
+                    let page: str = "${fp}-${lp}"
+                    let pids: Vec<AstInlineId> = Vec.new<AstInlineId>()
+                    let sid: AstInlineId = ax_push_inline(mut out, move AstInline.Str { text: page })?
+                    pids.push(sid)
+                    jats_meta_kv_set(mut entries, "page", ax_meta_inlines(mut out, pids)?)
+                } else {
+                    let pids: Vec<AstInlineId> = Vec.new<AstInlineId>()
+                    if fp.len() > 0u64 {
+                        let sid: AstInlineId = ax_push_inline(mut out, move AstInline.Str { text: fp })?
+                        pids.push(sid)
+                    }
+                    jats_meta_kv_set(mut entries, "page-first", ax_meta_inlines(mut out, pids)?)
+                }
+            }
+        },
+        .None => {},
+    }
+    ax_meta_map(mut out, mut entries)?
+}
+
+// ---------------------------------------------------------------------------
+// Map-indexed ids and footnotes
+// ---------------------------------------------------------------------------
+
+priv fn bits_collect_ids(
+    tree: AxTree,
+    id: AxElementId,
+    mut idx: std.Map<str, u64>,
+    depth: u64,
+) fails { Fault } {
+    if depth > AX_MAX_DEPTH { fail Fault.Format }
+    let eid: str = ax_id(tree, id)
+    if eid.len() > 0u64 {
+        let _ = std.Map.put(mut idx, eid, id.index)
+    }
+    let n: u64 = ax_children_len(tree, id)
+    for i in 0..n {
+        match ax_child_element_at(tree, id, i) {
+            .Some(c) => bits_collect_ids(tree, c, mut idx, depth + 1u64)?,
+            .None => {},
+        }
+    }
+}
+
+priv fn bits_collect_fns(
+    tree: AxTree,
+    id: AxElementId,
+    in_group: bool,
+    in_meta: bool,
+    mut idx: std.Map<str, u64>,
+    depth: u64,
+) fails { Fault } {
+    if depth > AX_MAX_DEPTH { fail Fault.Format }
+    let name: str = ax_el_name(tree, id)
+    let meta_region: bool = in_meta || name == "front" || name == "article-meta"
+        || name == "book-meta" || name == "journal-meta"
+    let group_region: bool = in_group || name == "fn-group"
+    if name == "fn" && group_region && !meta_region {
+        let fid: str = ax_id(tree, id)
+        if fid.len() > 0u64 {
+            let _ = std.Map.put(mut idx, fid, id.index)
+        }
+    }
+    let n: u64 = ax_children_len(tree, id)
+    for i in 0..n {
+        match ax_child_element_at(tree, id, i) {
+            .Some(c) => bits_collect_fns(tree, c, group_region, meta_region, mut idx, depth + 1u64)?,
+            .None => {},
+        }
+    }
+}
+
+priv fn bits_map_to_sorted_refs(idx: std.Map<str, u64>) -> Vec<AxIdRef> {
+    let keys: Vec<str> = Vec.new<str>()
+    let kv: [str] = std.Map.keys_view(idx)
+    for i in 0..kv.len { keys.push(kv[i].clone()) }
+    keys.sort_by({ (a: str, b: str) -> Ordering => std.text.cmp(a, b) })
+    let out: Vec<AxIdRef> = Vec.new<AxIdRef>()
+    for i in 0..keys.len() {
+        match std.Map.lookup_str(idx, keys[i]) {
+            .Some(el_idx) => out.push(AxIdRef { id: keys[i].clone(), el: AxElementId { index: el_idx } }),
+            .None => {},
+        }
+    }
+    out
+}
+
+/// Parse BITS XML bytes into the typed Pandoc AST, rejecting malformed XML and external entities.
+pub fn parse_bits_xml(data: [u8]) -> AstDocument fails { Fault } {
+    let tree: AxTree = bits_parse_tree(data)?
+    let id_map: std.Map<str, u64> = std.Map.new<str, u64>()
+    for i in 0..tree.roots.len() {
+        bits_collect_ids(tree, tree.roots[i], mut id_map, 0u64)?
+    }
+    let ids: Vec<AxIdRef> = bits_map_to_sorted_refs(id_map)
+    let fn_map: std.Map<str, u64> = std.Map.new<str, u64>()
+    for i in 0..tree.roots.len() {
+        bits_collect_fns(tree, tree.roots[i], false, false, mut fn_map, 0u64)?
+    }
+    let fns: Vec<AxIdRef> = bits_map_to_sorted_refs(fn_map)
+    let out: AxOut = ax_out_new()
+    out.bits_mode = true
+    out.fn_index = fn_map
+    bits_meta_roots(tree, ids.view_of(), fns.view_of(), mut out)?
+    let blocks: Vec<AstBlockId> = jats_root_blocks(tree, ids.view_of(), fns.view_of(), mut out)?
+    ax_finish(move out, move blocks)
+}

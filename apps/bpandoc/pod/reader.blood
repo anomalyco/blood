@@ -1,0 +1,1368 @@
+/// Native Pandoc 3.15 POD reader directly into the typed AstDocument model.
+///
+/// Covers POD commands (headings, over/item/back lists, for/begin raw blocks,
+/// pod/cut/encoding), paragraphs, verbatim code, formatting codes B/I/C/F/S/L/E/X/Z,
+/// links, entities and whitespace normalization. Black-box Pandoc observations only;
+/// bounded input/lines/depth/work/expansions/output/nodes and no filesystem or network IO.
+namespace bpandoc
+
+priv const POD_MAX_INPUT_BYTES: u64 = 16777216u64
+priv const POD_MAX_LINES: u64 = 131072u64
+priv const POD_MAX_DEPTH: u64 = AST_MAX_DEPTH
+priv const POD_MAX_WORK: u64 = 4000000u64
+priv const POD_SCAN_BYTES_PER_TICK: u64 = 32u64
+priv const POD_MAX_EXPANSIONS: u64 = 131072u64
+priv const POD_MAX_EXPANDED_BYTES: u64 = 4000000u64
+priv const POD_MAX_OUTPUT_BYTES: u64 = 67108864u64
+priv const POD_MAX_NODES: u64 = 500000u64
+priv const POD_MAX_HEADINGS: u64 = 4096u64
+priv const POD_MAX_LIST_ITEMS: u64 = 65536u64
+
+priv struct PodReader {
+    priv arena: AstArena
+    priv lines: Vec<str>
+    priv pos: u64
+    priv work: u64
+    priv expansions: u64
+    priv expanded_bytes: u64
+    priv output_bytes: u64
+    priv nodes: u64
+    priv headings: u64
+    priv list_items: u64
+    priv pod_active: bool
+}
+
+priv struct PodRawItem {
+    priv label: str
+    priv blocks: Vec<AstBlockId>
+}
+
+// ---------------------------------------------------------------------------
+// Budgets and helpers
+// ---------------------------------------------------------------------------
+
+priv fn pod_charge(mut r: PodReader, units: u64) fails { Fault } {
+    if units > POD_MAX_WORK || r.work > POD_MAX_WORK - units { fail Fault.Format }
+    r.work += units
+}
+
+priv fn pod_tick(mut r: PodReader) fails { Fault } {
+    pod_charge(mut r, 1u64)?
+}
+
+priv fn pod_scan_bytes(mut r: PodReader, bytes: u64) fails { Fault } {
+    let units: u64 = bytes / POD_SCAN_BYTES_PER_TICK
+        + (if bytes % POD_SCAN_BYTES_PER_TICK != 0u64 { 1u64 } else { 0u64 })
+    let cost: u64 = if units == 0u64 { 1u64 } else { units }
+    pod_charge(mut r, cost)?
+}
+
+priv fn pod_depth(depth: u64) fails { Fault } {
+    if depth > POD_MAX_DEPTH { fail Fault.Format }
+}
+
+priv fn pod_expand_begin(mut r: PodReader) fails { Fault } {
+    if r.expansions >= POD_MAX_EXPANSIONS { fail Fault.Format }
+    r.expansions += 1u64
+}
+
+priv fn pod_expand_bytes(mut r: PodReader, bytes: u64) fails { Fault } {
+    if bytes > POD_MAX_EXPANDED_BYTES || r.expanded_bytes > POD_MAX_EXPANDED_BYTES - bytes {
+        fail Fault.Format
+    }
+    r.expanded_bytes += bytes
+}
+
+priv fn pod_output_bytes(mut r: PodReader, bytes: u64) fails { Fault } {
+    if bytes > POD_MAX_OUTPUT_BYTES || r.output_bytes > POD_MAX_OUTPUT_BYTES - bytes {
+        fail Fault.Format
+    }
+    r.output_bytes += bytes
+}
+
+priv fn pod_node(mut r: PodReader) fails { Fault } {
+    if r.nodes >= POD_MAX_NODES { fail Fault.Format }
+    r.nodes += 1u64
+    pod_tick(mut r)?
+}
+
+priv fn pod_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0bu8 || b == 0x0cu8
+}
+
+priv fn pod_is_blank(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if !pod_is_ws(b[i]) { return false }
+    }
+    true
+}
+
+priv fn pod_starts_ws(s: str) -> bool {
+    let b: [u8] = s
+    b.len() > 0u64 && (b[0] == ' ' || b[0] == '\t')
+}
+
+priv fn pod_ltrim(s: str) -> str {
+    let start: u64 = std.text.skip_bytes(s, 0u64, pod_is_ws)
+    if start == 0u64 { return s.clone() }
+    s[start..s.len()].clone()
+}
+
+priv fn pod_rtrim(s: str) -> str {
+    let end: u64 = std.text.rskip_bytes(s, s.len(), pod_is_ws)
+    if end == s.len() { return s.clone() }
+    s[0u64..end].clone()
+}
+
+priv fn pod_trim(s: str) -> str {
+    std.text.trim_bytes(s, pod_is_ws)
+}
+
+priv fn pod_utf8(bytes: [u8]) -> str {
+    std.text.from_utf8_slice(bytes) ?? ""
+}
+
+priv fn pod_empty_attr() -> AstAttr {
+    AstAttr { id: "", classes: Vec.new<str>(), keyvals: Vec.new<AstKeyVal>() }
+}
+
+priv fn pod_filename_attr() -> AstAttr {
+    let attr: AstAttr = pod_empty_attr()
+    attr.classes.push("filename")
+    attr
+}
+
+priv fn pod_append_checked(mut r: PodReader, mut out: std.bytes.Bytes, text: str) fails { Fault } {
+    pod_output_bytes(mut r, text.len())?
+    out.push_str(text)
+}
+
+priv fn pod_append_line_nl(mut r: PodReader, mut out: std.bytes.Bytes, text: str) fails { Fault } {
+    if text.len() > POD_MAX_OUTPUT_BYTES - 1u64 { fail Fault.Format }
+    pod_output_bytes(mut r, text.len() + 1u64)?
+    out.push_str(text)
+    out.push_byte(0x0au8)
+}
+
+priv fn pod_push_inline(mut r: PodReader, move node: AstInline) -> AstInlineId fails { Fault } {
+    pod_node(mut r)?
+    let id: u64 = r.arena.inlines.len()
+    r.arena.inlines.push(move node)
+    AstInlineId { index: id }
+}
+
+priv fn pod_push_block(mut r: PodReader, move node: AstBlock) -> AstBlockId fails { Fault } {
+    pod_node(mut r)?
+    let id: u64 = r.arena.blocks.len()
+    r.arena.blocks.push(move node)
+    AstBlockId { index: id }
+}
+
+priv fn pod_push_str(mut r: PodReader, mut out: Vec<AstInlineId>, text: str) fails { Fault } {
+    if text.len() == 0u64 { return }
+    if out.len() > 0u64 {
+        let prev: AstInlineId = out[out.len() - 1u64]
+        if prev.index < r.arena.inlines.len() {
+            let is_str: bool = match r.arena.inlines[prev.index] {
+                .Str { .. } => true,
+                _ => false,
+            }
+            if is_str {
+                pod_output_bytes(mut r, text.len())?
+                let old: str = match r.arena.inlines[prev.index] {
+                    .Str { text: old_text } => old_text,
+                    _ => "",
+                }
+                r.arena.inlines[prev.index] = AstInline.Str { text: "${old}${text}" }
+                return
+            }
+        }
+    }
+    pod_output_bytes(mut r, text.len())?
+    let id: AstInlineId = pod_push_inline(mut r, move AstInline.Str { text: text.clone() })?
+    out.push(id)
+}
+
+priv fn pod_push_space(mut r: PodReader, mut out: Vec<AstInlineId>) fails { Fault } {
+    if out.len() > 0u64 {
+        let prev: AstInlineId = out[out.len() - 1u64]
+        if prev.index < r.arena.inlines.len() {
+            let is_space: bool = match r.arena.inlines[prev.index] {
+                .Space => true,
+                _ => false,
+            }
+            if is_space { return }
+        }
+    }
+    let id: AstInlineId = pod_push_inline(mut r, move AstInline.Space)?
+    out.push(id)
+}
+
+priv fn pod_push_wrapped(mut r: PodReader, mut out: Vec<AstInlineId>, kind: u8, move kids: Vec<AstInlineId>) fails { Fault } {
+    let merged: bool = false
+    if out.len() > 0u64 {
+        let prev: AstInlineId = out[out.len() - 1u64]
+        if prev.index < r.arena.inlines.len() {
+            let all: Vec<AstInlineId> = Vec.new<AstInlineId>()
+            let compatible: bool = match r.arena.inlines[prev.index] {
+                .Strong { inlines: old } => {
+                    if kind == 1u8 {
+                        for k in 0..old.len() { all.push(old[k]) }
+                        true
+                    } else { false }
+                },
+                .Emph { inlines: old } => {
+                    if kind == 2u8 {
+                        for k in 0..old.len() { all.push(old[k]) }
+                        true
+                    } else { false }
+                },
+                _ => false,
+            }
+            if compatible {
+                for k in 0..kids.len() { all.push(kids[k]) }
+                if kind == 1u8 {
+                    r.arena.inlines[prev.index] = AstInline.Strong { inlines: all }
+                } else {
+                    r.arena.inlines[prev.index] = AstInline.Emph { inlines: all }
+                }
+                merged = true
+            }
+        }
+    }
+    if !merged {
+        let node: AstInline = if kind == 1u8 {
+            AstInline.Strong { inlines: kids }
+        } else {
+            AstInline.Emph { inlines: kids }
+        }
+        let id: AstInlineId = pod_push_inline(mut r, move node)?
+        out.push(id)
+    }
+}
+
+priv fn pod_flush_word(mut r: PodReader, mut out: Vec<AstInlineId>, mut word: std.bytes.Bytes) fails { Fault } {
+    if word.len() == 0u64 { return }
+    let text: str = pod_utf8(word.view_of())
+    pod_push_str(mut r, mut out, text)?
+    word.clear()
+}
+
+priv fn pod_append_existing(mut r: PodReader, mut out: Vec<AstInlineId>, id: AstInlineId) fails { Fault } {
+    if id.index >= r.arena.inlines.len() { fail Fault.Format }
+    let kind: u8 = 0u8
+    let text: str = ""
+    let kids: Vec<AstInlineId> = Vec.new<AstInlineId>()
+    {
+        let inlines: [AstInline] = r.arena.inlines.view_of()
+        match inlines[id.index] {
+            .Str { text: t } => { kind = 1u8; text = t.clone() },
+            .Strong { inlines: k } => {
+                kind = 2u8
+                for j in 0..k.len() { kids.push(k[j]) }
+            },
+            .Emph { inlines: k } => {
+                kind = 3u8
+                for j in 0..k.len() { kids.push(k[j]) }
+            },
+            _ => {},
+        }
+    }
+    if kind == 1u8 {
+        pod_push_str(mut r, mut out, text)?
+        return
+    }
+    if kind == 2u8 {
+        pod_push_wrapped(mut r, mut out, 1u8, move kids)?
+        return
+    }
+    if kind == 3u8 {
+        pod_push_wrapped(mut r, mut out, 2u8, move kids)?
+        return
+    }
+    out.push(id)
+}
+
+// ---------------------------------------------------------------------------
+// Inline flattening and entity decoding
+// ---------------------------------------------------------------------------
+
+priv fn pod_append_expanded(mut r: PodReader, mut out: std.bytes.Bytes, text: str) fails { Fault } {
+    pod_expand_bytes(mut r, text.len())?
+    pod_output_bytes(mut r, text.len())?
+    out.push_str(text)
+}
+
+priv fn pod_flatten_into(
+    mut r: PodReader,
+    mut out: std.bytes.Bytes,
+    ids: [AstInlineId],
+    depth: u64,
+) fails { Fault } {
+    pod_depth(depth)?
+    for i in 0..ids.len() {
+        pod_tick(mut r)?
+        let id: AstInlineId = ids[i]
+        if id.index >= r.arena.inlines.len() { fail Fault.Format }
+        let piece: str = ""
+        let kids: Vec<AstInlineId> = Vec.new<AstInlineId>()
+        let has_kids: bool = false
+        {
+            let inlines: [AstInline] = r.arena.inlines.view_of()
+            match inlines[id.index] {
+                .Str { text } => { piece = text.clone() },
+                .Space | .SoftBreak | .LineBreak => { piece = " " },
+                .Code { text, .. } | .Math { text, .. } => { piece = text.clone() },
+                .Emph { inlines: k } | .Underline { inlines: k } | .Strong { inlines: k }
+                | .Strikeout { inlines: k } | .Superscript { inlines: k } | .Subscript { inlines: k }
+                | .SmallCaps { inlines: k } | .Quoted { inlines: k, .. } | .Cite { inlines: k, .. }
+                | .Link { inlines: k, .. } | .Image { inlines: k, .. } | .Span { inlines: k, .. } => {
+                    for j in 0..k.len() { kids.push(k[j]) }
+                    has_kids = true
+                },
+                .RawInline { .. } | .Note { .. } => {},
+            }
+        }
+        if has_kids {
+            pod_flatten_into(mut r, mut out, kids.view_of(), depth + 1u64)?
+        } else if piece.len() > 0u64 {
+            pod_append_expanded(mut r, mut out, piece)?
+        }
+    }
+}
+
+priv fn pod_flatten_inlines(mut r: PodReader, ids: [AstInlineId], depth: u64) -> str fails { Fault } {
+    pod_depth(depth)?
+    pod_expand_begin(mut r)?
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    pod_flatten_into(mut r, mut out, ids, depth)?
+    pod_utf8(out.view_of())
+}
+
+priv fn pod_scalar_valid(code: u64) -> bool {
+    code > 0u64 && code <= 0x10FFFFu64 && !(code >= 0xD800u64 && code <= 0xDFFFu64)
+}
+
+priv fn pod_decode_numeric(mut r: PodReader, raw: str, radix: u64, start: u64) -> Option<str> fails { Fault } {
+    let b: [u8] = raw
+    if start >= b.len() { return Option.None }
+    let value: u64 = 0u64
+    let overflow: bool = false
+    for i in start..b.len() {
+        let c: u8 = b[i]
+        let digit: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if radix == 16u64 && c >= 'a' && c <= 'f' {
+            (c - 'a').to_u64() + 10u64
+        } else if radix == 16u64 && c >= 'A' && c <= 'F' {
+            (c - 'A').to_u64() + 10u64
+        } else {
+            return Option.None
+        }
+        if digit >= radix { return Option.None }
+        if value > (std.u64.MAX - digit) / radix {
+            overflow = true
+        } else if !overflow {
+            value = value * radix + digit
+            if value > 0x110000u64 { overflow = true }
+        }
+    }
+    pod_expand_begin(mut r)?
+    let code: u64 = if !overflow && pod_scalar_valid(value) { value } else { 0xFFFDu64 }
+    let text: str = std.text.from_scalar(code.to_u32())
+    pod_output_bytes(mut r, text.len())?
+    pod_expand_bytes(mut r, text.len())?
+    Option.Some(text)
+}
+
+priv fn pod_decode_entity(mut r: PodReader, raw: str) -> str fails { Fault } {
+    let b: [u8] = raw
+    if b.len() == 0u64 { return "E<>" }
+    // Numeric forms: 0xHEX, leading-zero OCTAL (above 0), or DECIMAL.
+    if b.len() > 2u64 && b[0] == '0' && b[1] == 'x' {
+        match pod_decode_numeric(mut r, raw, 16u64, 2u64)? {
+            Option.Some(decoded) => return decoded,
+            Option.None => return "E<${raw}>",
+        }
+    }
+    if b[0] == '0' && b.len() > 1u64 {
+        match pod_decode_numeric(mut r, raw, 8u64, 1u64)? {
+            Option.Some(decoded) => return decoded,
+            Option.None => return "E<${raw}>",
+        }
+    }
+    if b[0] >= '0' && b[0] <= '9' {
+        match pod_decode_numeric(mut r, raw, 10u64, 0u64)? {
+            Option.Some(decoded) => return decoded,
+            Option.None => return "E<${raw}>",
+        }
+    }
+    // Named entity (case-sensitive WHATWG table via the shared pkg/html helper).
+    let inp = std.bytes.Bytes.with_capacity(raw.len() + 2u64)
+    inp.push_byte('&')
+    inp.push_str(raw)
+    inp.push_byte(';')
+    let lit: str = pod_utf8(inp.view_of())
+    let decoded: str = html.decode_bytes(inp.view_of())
+    if decoded != lit {
+        pod_expand_begin(mut r)?
+        pod_output_bytes(mut r, decoded.len())?
+        pod_expand_bytes(mut r, decoded.len())?
+        return decoded
+    }
+    "E<${raw}>"
+}
+
+// ---------------------------------------------------------------------------
+// Delimiter extraction
+// ---------------------------------------------------------------------------
+
+priv fn pod_code_known(c: u8) -> bool {
+    c == 'B' || c == 'C' || c == 'E' || c == 'F' || c == 'I' || c == 'L'
+        || c == 'S' || c == 'X' || c == 'Z'
+}
+
+priv fn pod_upper(c: u8) -> bool {
+    c >= 'A' && c <= 'Z'
+}
+
+/// Extract the raw content of a POD formatting code whose uppercase letter is at
+/// letter_pos and whose opening '<' is at letter_pos+1. Returns (content_start,
+/// content_end, next_after_closing_angle). Supports repeated-angle syntax X<< ... >>
+/// (whitespace-delimited at both ends) with single-angle fallback matching Pandoc.
+priv fn pod_extract_code(
+    mut r: PodReader,
+    src: str,
+    letter_pos: u64,
+    depth: u64,
+) -> (u64, u64, u64) fails { Fault } {
+    pod_depth(depth)?
+    pod_tick(mut r)?
+    let b: [u8] = src
+    let n: u64 = b.len()
+    let open: u64 = letter_pos + 1u64
+    if open >= n || b[open] != '<' { fail Fault.Format }
+    let run: u64 = 0u64
+    let k: u64 = open
+    let open_units: u64 = 0u64
+    while k < n && b[k] == '<' {
+        run += 1u64
+        k += 1u64
+        open_units += 1u64
+        if open_units == 32u64 {
+            pod_tick(mut r)?
+            open_units = 0u64
+        }
+    }
+    if open_units > 0u64 { pod_tick(mut r)? }
+    if run >= 2u64 && k < n && pod_is_ws(b[k]) {
+        let content_start: u64 = k
+        let mut_j: u64 = k
+        let has_content: bool = false
+        let first_gt: u64 = n
+        let steps: u64 = 0u64
+        while mut_j < n {
+            steps += 1u64
+            if steps % 32u64 == 0u64 { pod_tick(mut r)? }
+            let c: u8 = b[mut_j]
+            if pod_upper(c) && mut_j + 1u64 < n && b[mut_j + 1u64] == '<' {
+                let ext = pod_extract_code(mut r, src, mut_j, depth + 1u64)?
+                mut_j = ext.2
+                has_content = true
+                continue
+            }
+            if c == '>' {
+                if first_gt == n { first_gt = mut_j }
+                let q: u64 = mut_j
+                let run2: u64 = 0u64
+                let run_units: u64 = 0u64
+                while q < n && b[q] == '>' {
+                    q += 1u64
+                    run2 += 1u64
+                    run_units += 1u64
+                    if run_units == 32u64 {
+                        pod_tick(mut r)?
+                        run_units = 0u64
+                    }
+                }
+                if run_units > 0u64 { pod_tick(mut r)? }
+                if run2 >= run && has_content && mut_j > content_start && pod_is_ws(b[mut_j - 1u64]) {
+                    return (content_start, mut_j, mut_j + run)
+                }
+                // No later '>' in this contiguous run can close (its predecessor is '>').
+                has_content = true
+                mut_j = q
+                continue
+            }
+            if !pod_is_ws(c) { has_content = true }
+            mut_j += 1u64
+        }
+        // Double-angle attempt failed: fall back using the first top-level '>'
+        // seen above without rescanning the content.
+        if first_gt < n {
+            return (open + 1u64, first_gt, first_gt + 1u64)
+        }
+        fail Fault.Format
+    }
+    // Single-angle fallback: the first opening '<' is the delimiter, extra '<' are content.
+    let content_start: u64 = open + 1u64
+    let j: u64 = content_start
+    let steps: u64 = 0u64
+    while j < n {
+        steps += 1u64
+        if steps % 32u64 == 0u64 { pod_tick(mut r)? }
+        let c: u8 = b[j]
+        if pod_upper(c) && j + 1u64 < n && b[j + 1u64] == '<' {
+            let ext = pod_extract_code(mut r, src, j, depth + 1u64)?
+            j = ext.2
+            continue
+        }
+        if c == '>' {
+            return (content_start, j, j + 1u64)
+        }
+        j += 1u64
+    }
+    fail Fault.Format
+}
+/// Find the first top-level occurrence of wanted byte in src starting at from,
+/// skipping nested POD formatting-code constructs.
+priv fn pod_find_top_byte(
+    mut r: PodReader,
+    src: str,
+    from: u64,
+    wanted: u8,
+    depth: u64,
+) -> Option<u64> fails { Fault } {
+    pod_depth(depth)?
+    let b: [u8] = src
+    let n: u64 = b.len()
+    let j: u64 = from
+    let steps: u64 = 0u64
+    while j < n {
+        steps += 1u64
+        if steps % 32u64 == 0u64 { pod_tick(mut r)? }
+        let c: u8 = b[j]
+        if c == wanted { return Option.Some(j) }
+        if pod_upper(c) && j + 1u64 < n && b[j + 1u64] == '<' {
+            let ext = pod_extract_code(mut r, src, j, depth + 1u64)?
+            j = ext.2
+            continue
+        }
+        j += 1u64
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------
+// Link parsing
+// ---------------------------------------------------------------------------
+
+priv fn pod_is_url(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() < 3u64 { return false }
+    let c0: u8 = b[0]
+    if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) { return false }
+    let i: u64 = 1u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '.' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if i >= b.len() || b[i] != ':' { return false }
+    if i + 1u64 >= b.len() || b[i + 1u64] == ':' { return false }
+    // A URL-ish target may not contain whitespace.
+    for k in 0..b.len() {
+        if pod_is_ws(b[k]) { return false }
+    }
+    true
+}
+
+priv fn pod_has_ws(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len {
+        if pod_is_ws(b[i]) { return true }
+    }
+    false
+}
+
+priv fn pod_has_url_prefix(s: str) -> bool {
+    let b: [u8] = s
+    if b.len < 3u64 { return false }
+    let c0: u8 = b[0]
+    if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) { return false }
+    let i: u64 = 1u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '.' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if i >= b.len || b[i] != ':' { return false }
+    if i + 1u64 >= b.len || b[i + 1u64] == ':' { return false }
+    true
+}
+
+priv fn pod_strip_section_quotes(raw: str) -> str {
+    let b: [u8] = raw
+    if b.len >= 3u64 && b[0] == 34u8 && b[b.len - 1u64] == 34u8 {
+        return raw[1u64..b.len - 1u64].clone()
+    }
+    raw.clone()
+}
+
+priv fn pod_parse_link(mut r: PodReader, raw: str, depth: u64) -> AstInline fails { Fault } {
+    pod_depth(depth)?
+    pod_expand_begin(mut r)?
+    let rb: [u8] = raw
+    let starts_ws: bool = rb.len > 0u64 && pod_is_ws(rb[0])
+    let ends_ws: bool = rb.len > 0u64 && pod_is_ws(rb[rb.len - 1u64])
+    if ends_ws && !starts_ws { fail Fault.Format }
+    let content: str = if starts_ws && ends_ws { pod_trim(raw) } else { pod_rtrim(raw) }
+    let bar: Option<u64> = pod_find_top_byte(mut r, content, 0u64, '|', depth)?
+    let attr: AstAttr = pod_empty_attr()
+    let inlines: Vec<AstInlineId> = Vec.new<AstInlineId>()
+    let target: AstTarget = AstTarget { url: "", title: "" }
+    match bar {
+        Option.Some(bar_pos) => {
+            let left: str = content[0u64..bar_pos].clone()
+            let spec: str = content[bar_pos + 1u64..content.len()].clone()
+            if !pod_is_url(spec) && pod_has_url_prefix(spec) && pod_has_ws(spec) {
+                fail Fault.Format
+            }
+            if pod_is_url(spec) {
+                pod_output_bytes(mut r, spec.len())?
+                target.url = spec
+                let ids: Vec<AstInlineId> = pod_parse_inline_slice(mut r, pod_ltrim(left), depth + 1u64, false)?
+                for i in 0..ids.len() { inlines.push(ids[i]) }
+            } else {
+                let slash: Option<u64> = pod_find_top_byte(mut r, spec, 0u64, '/', depth)?
+                let manual_raw: str = match slash {
+                    Option.Some(sp) => {
+                        if sp + 1u64 >= spec.len { fail Fault.Format }
+                        let sraw: str = pod_strip_section_quotes(spec[sp + 1u64..spec.len].clone())
+                        let ids: Vec<AstInlineId> = pod_parse_inline_slice(mut r, sraw, depth + 1u64, false)?
+                        let txt: str = pod_flatten_inlines(mut r, ids, depth + 1u64)?
+                        pod_output_bytes(mut r, txt.len())?
+                        attr.keyvals.push(AstKeyVal { key: "section", value: txt })
+                        spec[0u64..sp].clone()
+                    },
+                    Option.None => spec.clone(),
+                }
+                let man_ids: Vec<AstInlineId> = pod_parse_inline_slice(mut r, manual_raw, depth + 1u64, false)?
+                let man_txt: str = pod_flatten_inlines(mut r, man_ids, depth + 1u64)?
+                pod_output_bytes(mut r, man_txt.len())?
+                let kvs: Vec<AstKeyVal> = Vec.new<AstKeyVal>()
+                kvs.push(AstKeyVal { key: "manual", value: man_txt })
+                for i in 0..attr.keyvals.len() {
+                    kvs.push(AstKeyVal { key: attr.keyvals[i].key.clone(), value: attr.keyvals[i].value.clone() })
+                }
+                attr.keyvals = kvs
+                let ids: Vec<AstInlineId> = pod_parse_inline_slice(mut r, pod_ltrim(left), depth + 1u64, false)?
+                for i in 0..ids.len() { inlines.push(ids[i]) }
+            }
+        },
+        Option.None => {
+            let b: [u8] = content
+            if b.len > 0u64 && b[0] == '/' {
+                if content.len <= 1u64 { fail Fault.Format }
+                let section_raw: str = content[1u64..content.len].clone()
+                let sec_ids: Vec<AstInlineId> = pod_parse_inline_slice(mut r, section_raw, depth + 1u64, false)?
+                let qid: AstInlineId = pod_push_inline(mut r, move AstInline.Quoted {
+                    quote_type: AstQuoteType.DoubleQuote,
+                    inlines: sec_ids,
+                })?
+                inlines.push(qid)
+                pod_output_bytes(mut r, section_raw.len() + 1u64)?
+                let out = std.bytes.Bytes.with_capacity(section_raw.len() + 1u64)
+                out.push_byte('#')
+                let sb: [u8] = section_raw
+                for i in 0..sb.len {
+                    if sb[i] != '/' { out.push_byte(sb[i]) }
+                }
+                target.url = pod_utf8(out.view_of())
+            } else if pod_is_url(content) {
+                pod_output_bytes(mut r, content.len())?
+                target.url = content.clone()
+                let ids: Vec<AstInlineId> = pod_parse_inline_slice(mut r, content, depth + 1u64, true)?
+                for i in 0..ids.len() { inlines.push(ids[i]) }
+            } else if pod_has_url_prefix(content) && pod_has_ws(content) {
+                fail Fault.Format
+            } else {
+                let slash: Option<u64> = pod_find_top_byte(mut r, content, 0u64, '/', depth)?
+                match slash {
+                    Option.Some(sp) => {
+                        if sp + 1u64 >= content.len { fail Fault.Format }
+                        let name_raw: str = content[0u64..sp].clone()
+                        let sec_raw: str = pod_strip_section_quotes(content[sp + 1u64..content.len].clone())
+                        let attr_name_ids: Vec<AstInlineId> = pod_parse_inline_slice(mut r, name_raw, depth + 1u64, false)?
+                        let name_flat: str = pod_flatten_inlines(mut r, attr_name_ids, depth + 1u64)?
+                        let sec_ids: Vec<AstInlineId> = pod_parse_inline_slice(mut r, sec_raw, depth + 1u64, false)?
+                        let sec_flat: str = pod_flatten_inlines(mut r, sec_ids, depth + 1u64)?
+                        pod_output_bytes(mut r, name_flat.len())?
+                        pod_output_bytes(mut r, sec_flat.len())?
+                        attr.keyvals.push(AstKeyVal { key: "manual", value: name_flat })
+                        attr.keyvals.push(AstKeyVal { key: "section", value: sec_flat })
+                        let qid: AstInlineId = pod_push_inline(mut r, move AstInline.Quoted {
+                            quote_type: AstQuoteType.DoubleQuote,
+                            inlines: sec_ids,
+                        })?
+                        inlines.push(qid)
+                        let sp1: AstInlineId = pod_push_inline(mut r, move AstInline.Space)?
+                        inlines.push(sp1)
+                        let in_id: AstInlineId = pod_push_inline(mut r, move AstInline.Str { text: "in" })?
+                        inlines.push(in_id)
+                        let sp2: AstInlineId = pod_push_inline(mut r, move AstInline.Space)?
+                        inlines.push(sp2)
+                        let display_name_ids: Vec<AstInlineId> = pod_parse_inline_slice(mut r, pod_ltrim(name_raw), depth + 1u64, false)?
+                        for i in 0..display_name_ids.len() { inlines.push(display_name_ids[i]) }
+                    },
+                    Option.None => {
+                        let attr_ids: Vec<AstInlineId> = pod_parse_inline_slice(mut r, content, depth + 1u64, false)?
+                        let flat: str = pod_flatten_inlines(mut r, attr_ids, depth + 1u64)?
+                        pod_output_bytes(mut r, flat.len())?
+                        attr.keyvals.push(AstKeyVal { key: "manual", value: flat })
+                        let display_ids: Vec<AstInlineId> = pod_parse_inline_slice(mut r, pod_ltrim(content), depth + 1u64, false)?
+                        for i in 0..display_ids.len() { inlines.push(display_ids[i]) }
+                    },
+                }
+            }
+        },
+    }
+    AstInline.Link { attr, inlines, target }
+}
+
+// ---------------------------------------------------------------------------
+// Inline parser
+// ---------------------------------------------------------------------------
+
+priv fn pod_normalize_code(mut r: PodReader, text: str) -> str fails { Fault } {
+    pod_expand_begin(mut r)?
+    if text.len() == 0u64 { return "" }
+    let b: [u8] = text
+    let all_ws: bool = pod_is_blank(text)
+    if all_ws {
+        let one: str = " "
+        pod_output_bytes(mut r, 1u64)?
+        pod_expand_bytes(mut r, 1u64)?
+        return one
+    }
+    if pod_is_ws(b[0]) && pod_is_ws(b[b.len - 1u64]) {
+        let trimmed: str = pod_trim(text)
+        pod_output_bytes(mut r, trimmed.len())?
+        pod_expand_bytes(mut r, trimmed.len())?
+        return trimmed
+    }
+    pod_output_bytes(mut r, text.len())?
+    pod_expand_bytes(mut r, text.len())?
+    text.clone()
+}
+
+priv fn pod_parse_inline_slice(
+    mut r: PodReader,
+    src: str,
+    depth: u64,
+    trim_outer: bool,
+) -> Vec<AstInlineId> fails { Fault } {
+    pod_depth(depth)?
+    pod_scan_bytes(mut r, src.len())?
+    let work: str = if trim_outer { pod_trim(src) } else { src.clone() }
+    let out: Vec<AstInlineId> = Vec.new<AstInlineId>()
+    if work.len() == 0u64 { return out }
+    let b: [u8] = work
+    let n: u64 = b.len()
+    let word = std.bytes.Bytes.with_capacity(16u64)
+    let pending_space: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        pod_tick(mut r)?
+        let c: u8 = b[i]
+        if pod_is_ws(c) {
+            pod_flush_word(mut r, mut out, mut word)?
+            pending_space = true
+            i += 1u64
+            continue
+        }
+        if pod_upper(c) && i + 1u64 < n && b[i + 1u64] == '<' {
+            pod_flush_word(mut r, mut out, mut word)?
+            if !pod_code_known(c) { fail Fault.Format }
+            let ext = pod_extract_code(mut r, work, i, depth + 1u64)?
+            let cs: u64 = ext.0
+            let ce: u64 = ext.1
+            let next_i: u64 = ext.2
+            let raw: str = work[cs..ce].clone()
+            if c == 'X' || c == 'Z' {
+                let _discard: Vec<AstInlineId> = pod_parse_inline_slice(mut r, raw, depth + 1u64, false)?
+                i = next_i
+                continue
+            }
+            if c == 'S' {
+                let kids: Vec<AstInlineId> = pod_parse_inline_slice(mut r, raw, depth + 1u64, true)?
+                if kids.len() > 0u64 {
+                    if pending_space {
+                        if !trim_outer || out.len() > 0u64 { pod_push_space(mut r, mut out)? }
+                        pending_space = false
+                    }
+                    for j in 0..kids.len() {
+                        pod_append_existing(mut r, mut out, kids[j])?
+                    }
+                }
+                i = next_i
+                continue
+            }
+            if pending_space {
+                if !trim_outer || out.len() > 0u64 { pod_push_space(mut r, mut out)? }
+                pending_space = false
+            }
+            if c == 'B' {
+                let kids: Vec<AstInlineId> = pod_parse_inline_slice(mut r, raw, depth + 1u64, true)?
+                pod_push_wrapped(mut r, mut out, 1u8, move kids)?
+            } else if c == 'I' {
+                let kids: Vec<AstInlineId> = pod_parse_inline_slice(mut r, raw, depth + 1u64, true)?
+                pod_push_wrapped(mut r, mut out, 2u8, move kids)?
+            } else if c == 'C' {
+                let rawsrc: str = if raw.len > 0u64 && !pod_is_blank(raw)
+                    && pod_is_ws(raw.byte(0u64)) && pod_is_ws(raw.byte(raw.len - 1u64)) {
+                    pod_trim(raw)
+                } else {
+                    raw.clone()
+                }
+                let raw_kids: Vec<AstInlineId> = pod_parse_inline_slice(mut r, rawsrc, depth + 1u64, false)?
+                let flat: str = pod_flatten_inlines(mut r, raw_kids, depth + 1u64)?
+                let code_text: str = pod_normalize_code(mut r, flat)?
+                pod_output_bytes(mut r, code_text.len())?
+                let cid: AstInlineId = pod_push_inline(mut r, move AstInline.Code {
+                    attr: pod_empty_attr(),
+                    text: code_text,
+                })?
+                out.push(cid)
+            } else if c == 'F' {
+                let kids: Vec<AstInlineId> = pod_parse_inline_slice(mut r, raw, depth + 1u64, true)?
+                let sid: AstInlineId = pod_push_inline(mut r, move AstInline.Span {
+                    attr: pod_filename_attr(),
+                    inlines: kids,
+                })?
+                out.push(sid)
+            } else if c == 'L' {
+                let node: AstInline = pod_parse_link(mut r, raw, depth + 1u64)?
+                let lid: AstInlineId = pod_push_inline(mut r, move node)?
+                out.push(lid)
+            } else if c == 'E' {
+                let decoded: str = pod_decode_entity(mut r, raw)?
+                pod_push_str(mut r, mut out, decoded)?
+            }
+            i = next_i
+            continue
+        }
+        if pending_space {
+            if !trim_outer || out.len() > 0u64 { pod_push_space(mut r, mut out)? }
+            pending_space = false
+        }
+        word.push_byte(c)
+        i += 1u64
+    }
+    pod_flush_word(mut r, mut out, mut word)?
+    if pending_space && !trim_outer { pod_push_space(mut r, mut out)? }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Block parsing
+// ---------------------------------------------------------------------------
+
+priv fn pod_cmd_end(line: str) -> u64 {
+    let b: [u8] = line
+    if b.len() == 0u64 || b[0] != '=' { return 0u64 }
+    let i: u64 = 1u64
+    while i < b.len() && !pod_is_ws(b[i]) { i += 1u64 }
+    i
+}
+
+priv fn pod_cmd_name(line: str) -> str {
+    let b: [u8] = line
+    if b.len() == 0u64 || b[0] != '=' { return "" }
+    let e: u64 = pod_cmd_end(line)
+    if e <= 1u64 { return "" }
+    line[1u64..e].clone()
+}
+
+priv fn pod_line_is_cmd(line: str) -> bool {
+    let b: [u8] = line
+    b.len() > 0u64 && b[0] == '='
+}
+
+priv fn pod_skip_paragraph(mut r: PodReader) fails { Fault } {
+    r.pos += 1u64
+    while r.pos < r.lines.len() && !pod_is_blank(r.lines[r.pos]) {
+        pod_tick(mut r)?
+        r.pos += 1u64
+    }
+}
+
+priv fn pod_parse_paragraph(mut r: PodReader) -> AstBlock fails { Fault } {
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    let first: bool = true
+    while r.pos < r.lines.len() && !pod_is_blank(r.lines[r.pos]) {
+        pod_tick(mut r)?
+        let line: str = r.lines[r.pos]
+        if !first { pod_output_bytes(mut r, 1u64)?; buf.push_byte(0x0au8) }
+        pod_append_checked(mut r, mut buf, line)?
+        first = false
+        r.pos += 1u64
+    }
+    let text: str = pod_utf8(buf.view_of())
+    let ids: Vec<AstInlineId> = pod_parse_inline_slice(mut r, text, 1u64, true)?
+    AstBlock.Para { inlines: ids }
+}
+
+priv fn pod_parse_heading(mut r: PodReader, level: i64, rest: str, depth: u64) -> AstBlock fails { Fault } {
+    pod_depth(depth)?
+    if r.headings >= POD_MAX_HEADINGS { fail Fault.Format }
+    r.headings += 1u64
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    pod_append_checked(mut r, mut buf, rest)?
+    r.pos += 1u64
+    while r.pos < r.lines.len() && !pod_is_blank(r.lines[r.pos]) {
+        pod_tick(mut r)?
+        pod_output_bytes(mut r, 1u64)?
+        buf.push_byte(0x0au8)
+        pod_append_checked(mut r, mut buf, r.lines[r.pos])?
+        r.pos += 1u64
+    }
+    let text: str = pod_utf8(buf.view_of())
+    if pod_trim(text).len() == 0u64 {
+        // Pandoc's POD reader folds the paragraph after a blank line into an
+        // otherwise empty heading, preserving a leading Space; two blank lines fail.
+        let blanks: u64 = 0u64
+        let scan: u64 = r.pos
+        while scan < r.lines.len() && pod_is_blank(r.lines[scan]) {
+            pod_tick(mut r)?
+            blanks += 1u64
+            scan += 1u64
+        }
+        if blanks > 1u64 { fail Fault.Format }
+        if blanks == 1u64 && scan < r.lines.len() {
+            let q = std.bytes.Bytes.with_capacity(64u64)
+            pod_output_bytes(mut r, 1u64)?
+            q.push_byte(0x0au8)
+            let first: bool = true
+            r.pos = scan
+            while r.pos < r.lines.len() && !pod_is_blank(r.lines[r.pos]) {
+                pod_tick(mut r)?
+                if !first {
+                    pod_output_bytes(mut r, 1u64)?
+                    q.push_byte(0x0au8)
+                }
+                pod_append_checked(mut r, mut q, r.lines[r.pos])?
+                first = false
+                r.pos += 1u64
+            }
+            let folded: str = pod_rtrim(pod_utf8(q.view_of()))
+            let fids: Vec<AstInlineId> = pod_parse_inline_slice(mut r, folded, 1u64, false)?
+            return AstBlock.Header { level, attr: pod_empty_attr(), inlines: fids }
+        }
+        r.pos = scan
+        let empty_ids: Vec<AstInlineId> = Vec.new<AstInlineId>()
+        return AstBlock.Header { level, attr: pod_empty_attr(), inlines: empty_ids }
+    }
+    let ids: Vec<AstInlineId> = pod_parse_inline_slice(mut r, text, 1u64, true)?
+    AstBlock.Header { level, attr: pod_empty_attr(), inlines: ids }
+}
+
+priv fn pod_parse_verbatim(mut r: PodReader) -> AstBlock fails { Fault } {
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    while true {
+        while r.pos < r.lines.len() && !pod_is_blank(r.lines[r.pos]) {
+            pod_tick(mut r)?
+            pod_append_line_nl(mut r, mut buf, r.lines[r.pos])?
+            r.pos += 1u64
+        }
+        if r.pos >= r.lines.len() { break }
+        let blanks: u64 = 0u64
+        while r.pos < r.lines.len() && pod_is_blank(r.lines[r.pos]) {
+            pod_tick(mut r)?
+            blanks += 1u64
+            r.pos += 1u64
+        }
+        if r.pos >= r.lines.len() { break }
+        if pod_starts_ws(r.lines[r.pos]) {
+            for _k in 0..blanks {
+                pod_output_bytes(mut r, 1u64)?
+                buf.push_byte(0x0au8)
+            }
+            continue
+        }
+        break
+    }
+    let text: str = pod_utf8(buf.view_of())
+    AstBlock.CodeBlock { attr: pod_empty_attr(), text }
+}
+
+priv fn pod_is_pod_region_fmt(fmt: str) -> bool {
+    fmt.len >= 2u64 && fmt.byte(0u64) == 58u8
+}
+
+priv fn pod_parse_for(mut r: PodReader, depth: u64) -> AstBlock fails { Fault } {
+    let line_len: u64 = r.lines[r.pos].len()
+    pod_output_bytes(mut r, line_len)?
+    let line: str = r.lines[r.pos].clone()
+    let e: u64 = pod_cmd_end(line)
+    let b: [u8] = line
+    let mut_f: u64 = e
+    while mut_f < b.len() && pod_is_ws(b[mut_f]) { mut_f += 1u64 }
+    if mut_f >= b.len() { fail Fault.Format }
+    let fstart: u64 = mut_f
+    while mut_f < b.len() && !pod_is_ws(b[mut_f]) { mut_f += 1u64 }
+    let fmt_len: u64 = mut_f - fstart
+    pod_output_bytes(mut r, fmt_len)?
+    let fmt: str = line[fstart..mut_f].clone()
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    let rem_len: u64 = if mut_f < b.len() { b.len() - mut_f } else { 0u64 }
+    if rem_len > POD_MAX_OUTPUT_BYTES - 1u64 { fail Fault.Format }
+    pod_output_bytes(mut r, rem_len + 1u64)?
+    if rem_len > 0u64 { buf.push_bytes(b[mut_f..b.len()]) }
+    buf.push_byte(0x0au8)
+    r.pos += 1u64
+    while r.pos < r.lines.len() && !pod_is_blank(r.lines[r.pos]) {
+        pod_tick(mut r)?
+        pod_append_line_nl(mut r, mut buf, r.lines[r.pos])?
+        r.pos += 1u64
+    }
+    let text: str = pod_utf8(buf.view_of())
+    if pod_is_pod_region_fmt(fmt) {
+        if pod_trim(text).len() == 0u64 { fail Fault.Format }
+        let inlines: Vec<AstInlineId> = pod_parse_inline_slice(mut r, text, depth + 1u64, true)?
+        let blocks: Vec<AstBlockId> = Vec.new<AstBlockId>()
+        if inlines.len() > 0u64 {
+            let bid: AstBlockId = pod_push_block(mut r, move AstBlock.Para { inlines: inlines })?
+            blocks.push(bid)
+        }
+        let attr: AstAttr = pod_empty_attr()
+        attr.classes.push(fmt[1u64..fmt.len].clone())
+        return AstBlock.Div { attr, blocks }
+    }
+    AstBlock.RawBlock { format: fmt, text }
+}
+
+priv fn pod_parse_begin(mut r: PodReader, depth: u64) -> AstBlock fails { Fault } {
+    let line_len: u64 = r.lines[r.pos].len()
+    pod_output_bytes(mut r, line_len)?
+    let line: str = r.lines[r.pos].clone()
+    let e: u64 = pod_cmd_end(line)
+    let b: [u8] = line
+    let mut_f: u64 = e
+    while mut_f < b.len() && pod_is_ws(b[mut_f]) { mut_f += 1u64 }
+    if mut_f >= b.len() { fail Fault.Format }
+    let fstart: u64 = mut_f
+    while mut_f < b.len() && !pod_is_ws(b[mut_f]) { mut_f += 1u64 }
+    let fmt_len: u64 = mut_f - fstart
+    pod_output_bytes(mut r, fmt_len)?
+    let fmt: str = line[fstart..mut_f].clone()
+    r.pos += 1u64
+    if r.pos >= r.lines.len() || !pod_is_blank(r.lines[r.pos]) { fail Fault.Format }
+    r.pos += 1u64
+    if pod_is_pod_region_fmt(fmt) {
+        let saved_active: bool = r.pod_active
+        let blocks: Vec<AstBlockId> = pod_parse_blocks_until(
+            mut r, false, depth + 1u64, Option.Some(fmt.clone()),
+        )?
+        r.pod_active = saved_active
+        let attr: AstAttr = pod_empty_attr()
+        attr.classes.push(fmt[1u64..fmt.len].clone())
+        return AstBlock.Div { attr, blocks }
+    }
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    let closed: bool = false
+    while r.pos < r.lines.len() {
+        pod_tick(mut r)?
+        let ln: str = r.lines[r.pos]
+        let lb: [u8] = ln
+        if lb.len() > 0u64 && lb[0] == '=' {
+            if ln.starts_with("=end ") {
+                pod_output_bytes(mut r, ln.len() - 5u64)?
+                let tail: str = ln[5u64..ln.len()].clone()
+                let tb: [u8] = tail
+                if tb.len() == 0u64 { fail Fault.Format }
+                for i in 0..tb.len() {
+                    if pod_is_ws(tb[i]) { fail Fault.Format }
+                }
+                if tail != fmt { fail Fault.Format }
+                r.pos += 1u64
+                closed = true
+                break
+            }
+            fail Fault.Format
+        }
+        pod_append_line_nl(mut r, mut buf, ln)?
+        r.pos += 1u64
+    }
+    if !closed { fail Fault.Format }
+    let text: str = pod_utf8(buf.view_of())
+    AstBlock.RawBlock { format: fmt, text }
+}
+
+priv fn pod_label_ordered(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 { return false }
+    let end: u64 = if b[b.len() - 1u64] == '.' { b.len() - 1u64 } else { b.len() }
+    if end == 0u64 { return false }
+    for i in 0..end {
+        if b[i] < '0' || b[i] > '9' { return false }
+    }
+    true
+}
+
+priv fn pod_parse_list(mut r: PodReader, depth: u64) -> AstBlock fails { Fault } {
+    pod_depth(depth)?
+    r.pos += 1u64
+    if r.pos >= r.lines.len() || !pod_is_blank(r.lines[r.pos]) { fail Fault.Format }
+    let items: Vec<PodRawItem> = Vec.new<PodRawItem>()
+    let closed: bool = false
+    while true {
+        while r.pos < r.lines.len() && pod_is_blank(r.lines[r.pos]) {
+            pod_tick(mut r)?
+            r.pos += 1u64
+        }
+        if r.pos >= r.lines.len() { fail Fault.Format }
+        let line: str = r.lines[r.pos]
+        if !pod_line_is_cmd(line) { fail Fault.Format }
+        let name: str = pod_cmd_name(line)
+        if name == "back" {
+            let e: u64 = pod_cmd_end(line)
+            let tail: str = pod_trim(line[e..line.len()].clone())
+            if tail.len() > 0u64 { fail Fault.Format }
+            r.pos += 1u64
+            closed = true
+            break
+        }
+        if name != "item" { fail Fault.Format }
+        if r.list_items >= POD_MAX_LIST_ITEMS { fail Fault.Format }
+        r.list_items += 1u64
+        let e: u64 = pod_cmd_end(line)
+        let label_buf = std.bytes.Bytes.with_capacity(32u64)
+        pod_append_checked(mut r, mut label_buf, line[e..line.len()].clone())?
+        r.pos += 1u64
+        while r.pos < r.lines.len() && !pod_is_blank(r.lines[r.pos]) {
+            pod_tick(mut r)?
+            pod_output_bytes(mut r, 1u64)?
+            label_buf.push_byte(0x0au8)
+            pod_append_checked(mut r, mut label_buf, r.lines[r.pos])?
+            r.pos += 1u64
+        }
+        let label: str = pod_trim(pod_utf8(label_buf.view_of()))
+        let item_blocks: Vec<AstBlockId> = pod_parse_blocks_until(mut r, true, depth + 1u64, Option.None)?
+        items.push(PodRawItem { label, blocks: item_blocks })
+    }
+    if !closed { fail Fault.Format }
+    if items.len() == 0u64 {
+        return AstBlock.BlockQuote { blocks: Vec.new<AstBlockId>() }
+    }
+    let all_bullet: bool = true
+    for i in 0..items.len() {
+        let l: str = items[i].label
+        if l != "" && l != "*" { all_bullet = false }
+    }
+    if all_bullet {
+        let out_items: Vec<Vec<AstBlockId>> = Vec.with_capacity<Vec<AstBlockId>>(items.len())
+        for i in 0..items.len() { out_items.push(items[i].blocks.clone()) }
+        return AstBlock.BulletList { items: out_items }
+    }
+    let ordered: bool = (items[0u64].label == "1" || items[0u64].label == "1.")
+    if ordered {
+        for i in 0..items.len() {
+            if !pod_label_ordered(items[i].label) { ordered = false }
+        }
+    }
+    if ordered {
+        let out_items: Vec<Vec<AstBlockId>> = Vec.with_capacity<Vec<AstBlockId>>(items.len())
+        for i in 0..items.len() { out_items.push(items[i].blocks.clone()) }
+        return AstBlock.OrderedList {
+            attrs: AstListAttributes {
+                start: 1i64,
+                style: AstListNumberStyle.DefaultStyle,
+                delim: AstListNumberDelim.DefaultDelim,
+            },
+            items: out_items,
+        }
+    }
+    let defs: Vec<AstDefinition> = Vec.with_capacity<AstDefinition>(items.len())
+    for i in 0..items.len() {
+        let term_ids: Vec<AstInlineId> = pod_parse_inline_slice(mut r, items[i].label, depth + 1u64, true)?
+        let span: AstInline = AstInline.Span { attr: pod_empty_attr(), inlines: term_ids }
+        let span_id: AstInlineId = pod_push_inline(mut r, move span)?
+        let term_vec: Vec<AstInlineId> = Vec.new<AstInlineId>()
+        term_vec.push(span_id)
+        let groups: Vec<Vec<AstBlockId>> = Vec.new<Vec<AstBlockId>>()
+        groups.push(items[i].blocks.clone())
+        defs.push(AstDefinition { term: term_vec, definitions: groups })
+    }
+    AstBlock.DefinitionList { items: defs }
+}
+
+priv fn pod_parse_blocks_until(
+    mut r: PodReader,
+    stop_for_list: bool,
+    depth: u64,
+    stop_end: Option<str>,
+) -> Vec<AstBlockId> fails { Fault } {
+    pod_depth(depth)?
+    let blocks: Vec<AstBlockId> = Vec.new<AstBlockId>()
+    while true {
+        while r.pos < r.lines.len() && pod_is_blank(r.lines[r.pos]) {
+            pod_tick(mut r)?
+            r.pos += 1u64
+        }
+        if r.pos >= r.lines.len() { break }
+        let line: str = r.lines[r.pos].clone()
+        if pod_line_is_cmd(line) {
+            let name: str = pod_cmd_name(line)
+            if name.len() == 0u64 { fail Fault.Format }
+            if stop_for_list && (name == "item" || name == "back") { break }
+            if name == "end" {
+                match stop_end {
+                    Option.Some(fmt) => {
+                        let ln: str = line
+                        if ln.len <= 5u64 || !ln.starts_with("=end ") { fail Fault.Format }
+                        let tail: str = ln[5u64..ln.len].clone()
+                        let tb: [u8] = tail
+                        if tb.len == 0u64 { fail Fault.Format }
+                        for wi in 0..tb.len {
+                            if pod_is_ws(tb[wi]) { fail Fault.Format }
+                        }
+                        if tail != fmt { fail Fault.Format }
+                        pod_output_bytes(mut r, ln.len())?
+                        r.pos += 1u64
+                        return blocks
+                    },
+                    Option.None => fail Fault.Format,
+                }
+            }
+            if name == "item" || name == "back" { fail Fault.Format }
+            if name == "head1" || name == "head2" || name == "head3"
+                || name == "head4" || name == "head5" || name == "head6" {
+                let level_byte: u8 = name.byte(4u64)
+                let level: i64 = (level_byte - '0').to_u64().to_i64()
+                let e: u64 = pod_cmd_end(line)
+                let rest: str = line[e..line.len()].clone()
+                r.pod_active = true
+                let blk: AstBlock = pod_parse_heading(mut r, level, rest, depth)?
+                let bid: AstBlockId = pod_push_block(mut r, move blk)?
+                blocks.push(bid)
+            } else if name == "over" {
+                r.pod_active = true
+                let blk: AstBlock = pod_parse_list(mut r, depth + 1u64)?
+                let bid: AstBlockId = pod_push_block(mut r, move blk)?
+                blocks.push(bid)
+            } else if name == "for" {
+                r.pod_active = true
+                let blk: AstBlock = pod_parse_for(mut r, depth + 1u64)?
+                let bid: AstBlockId = pod_push_block(mut r, move blk)?
+                blocks.push(bid)
+            } else if name == "begin" {
+                r.pod_active = true
+                let blk: AstBlock = pod_parse_begin(mut r, depth + 1u64)?
+                let bid: AstBlockId = pod_push_block(mut r, move blk)?
+                blocks.push(bid)
+            } else if name == "pod" {
+                pod_skip_paragraph(mut r)?
+                r.pod_active = true
+            } else if name == "cut" {
+                pod_skip_paragraph(mut r)?
+                r.pod_active = false
+            } else if name == "encoding" {
+                pod_tick(mut r)?
+                r.pos += 1u64
+                r.pod_active = true
+            } else {
+                fail Fault.Format
+            }
+            continue
+        }
+        if !r.pod_active {
+            pod_tick(mut r)?
+            r.pos += 1u64
+            continue
+        }
+        if pod_starts_ws(line) {
+            let blk: AstBlock = pod_parse_verbatim(mut r)?
+            let bid: AstBlockId = pod_push_block(mut r, move blk)?
+            blocks.push(bid)
+        } else {
+            let blk: AstBlock = pod_parse_paragraph(mut r)?
+            let bid: AstBlockId = pod_push_block(mut r, move blk)?
+            blocks.push(bid)
+        }
+    }
+    match stop_end {
+        Option.Some(_) => fail Fault.Format,
+        Option.None => {},
+    }
+    blocks
+}
+
+priv fn pod_split_lines(text: str) -> Vec<str> fails { Fault } {
+    let b: [u8] = text
+    if b.len() == 0u64 { return Vec.new<str>() }
+    let nl: u64 = std.bytes.count_byte(b, 0x0au8)
+    let extra: u64 = if b[b.len() - 1u64] == 0x0au8 { 0u64 } else { 1u64 }
+    if nl > POD_MAX_LINES || (nl == POD_MAX_LINES && extra > 0u64) { fail Fault.Format }
+    let out: Vec<str> = Vec.with_capacity<str>(nl + extra)
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 0x0au8 {
+            let e: u64 = if i > start && b[i - 1u64] == 0x0du8 { i - 1u64 } else { i }
+            out.push(text[start..e].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < b.len() {
+        let e: u64 = if b[b.len() - 1u64] == 0x0du8 { b.len() - 1u64 } else { b.len() }
+        out.push(text[start..e].clone())
+    }
+    out
+}
+
+/// Parse POD bytes directly into the typed Pandoc 3.15 AstDocument model.
+pub fn parse_pod_ast(data: [u8]) -> AstDocument fails { Fault } {
+    if data.len() > POD_MAX_INPUT_BYTES { fail Fault.Format }
+    let start: u64 = if data.len() >= 3u64 && data[0] == 0xEFu8 && data[1] == 0xBBu8 && data[2] == 0xBFu8 {
+        3u64
+    } else {
+        0u64
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(data[start..data.len()])?
+    } catch {
+        std.Malformed { .. } => fail Fault.Utf8,
+    }
+    let lines: Vec<str> = pod_split_lines(text)?
+    let r: PodReader = PodReader {
+        arena: AstArena {
+            blocks: Vec.new<AstBlock>(),
+            inlines: Vec.new<AstInline>(),
+            metas: Vec.new<AstMetaValue>(),
+        },
+        lines,
+        pos: 0u64,
+        work: 0u64,
+        expansions: 0u64,
+        expanded_bytes: 0u64,
+        output_bytes: 0u64,
+        nodes: 0u64,
+        headings: 0u64,
+        list_items: 0u64,
+        pod_active: false,
+    }
+    let blocks: Vec<AstBlockId> = pod_parse_blocks_until(mut r, false, 0u64, Option.None)?
+    let PodReader { arena, .. } = r
+    AstDocument { blocks, meta: Vec.new<AstMetaEntry>(), arena }
+}
