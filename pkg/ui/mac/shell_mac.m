@@ -1360,7 +1360,60 @@ static _Thread_local bool     tl_test_ime_skip_saw_repeat = false;
 @property (nonatomic, assign) uint64_t shellHandle;
 @end
 
+@interface UiMetalView () <NSUserInterfaceValidations>
+@end
+
 static uint32_t translate_mods(NSEventModifierFlags flags);
+
+// Maps standard Edit menu responder actions to the EV_KEY chords Blood handles for keyboard
+// shortcuts (shared by action dispatch and NSUserInterfaceValidations).
+static bool ui_edit_action_key(SEL action, uint32_t *mods_out, int32_t *ch_out, int32_t *kc_out) {
+    uint32_t mods = UI_MOD_CMD;
+    int32_t ch = 0;
+    int32_t kc = 0;
+    if (action == @selector(undo:))           { ch = 'z'; kc = kVK_ANSI_Z; }
+    else if (action == @selector(redo:))      { mods = UI_MOD_CMD | UI_MOD_SHIFT; ch = 'z'; kc = kVK_ANSI_Z; }
+    else if (action == @selector(cut:))       { ch = 'x'; kc = kVK_ANSI_X; }
+    else if (action == @selector(copy:))      { ch = 'c'; kc = kVK_ANSI_C; }
+    else if (action == @selector(paste:))     { ch = 'v'; kc = kVK_ANSI_V; }
+    else if (action == @selector(selectAll:)) { ch = 'a'; kc = kVK_ANSI_A; }
+    else return false;
+    if (mods_out) *mods_out = mods;
+    if (ch_out) *ch_out = ch;
+    if (kc_out) *kc_out = kc;
+    return true;
+}
+
+// Reject nil-target AppKit fallback from a different key window (e.g. a sheet or floating panel)
+// onto a background main window; allow hidden/windowless calls when no window is key or attached.
+static bool edit_action_targets_view(NSView *view) {
+    NSWindow *win = view.window;
+    NSWindow *kw = NSApp ? [NSApp keyWindow] : nil;
+    return !kw || !win || kw == win;
+}
+
+static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
+    if (!edit_action_targets_view(view)) return;
+    uint32_t mods = 0u;
+    int32_t ch = 0;
+    int32_t kc = 0;
+    if (!ui_edit_action_key(action, &mods, &ch, &kc)) return;
+    bool wake = false;
+    {
+        BORROW_SHELL(s, handle);
+        if (!s || ui_shell_core_is_closing(&s->core)) return;
+        HostEvent ev = {
+            .kind = UI_INBOX_EV_KEY,
+            .mods = mods,
+            .a = ch,
+            .b = kc,
+            .t_ns = shell_now_ns(s),
+        };
+        bool pushed = inbox_push(s, ev);
+        wake = pushed && !s->headless && !tl_live_poll.in_appkit_send;
+    }
+    if (wake) post_wakeup_event();
+}
 
 @implementation UiMetalView
 - (CALayer *)makeBackingLayer { return [CAMetalLayer layer]; }
@@ -1809,6 +1862,25 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
     (void)point;
     return NSNotFound;
 }
+
+// --- Standard Edit menu actions (keyboard Cmd chords skip g_edit_menu in menu_bar_perform_key) ---
+- (BOOL)validateUserInterfaceItem:(id<NSValidatedUserInterfaceItem>)item {
+    SEL action = item ? item.action : NULL;
+    if (!action) return NO;
+    if (ui_edit_action_key(action, NULL, NULL, NULL)) {
+        if (!edit_action_targets_view(self)) return NO;
+        BORROW_SHELL(s, self.shellHandle);
+        return (s != NULL && !ui_shell_core_is_closing(&s->core)) ? YES : NO;
+    }
+    return [self respondsToSelector:action];
+}
+
+- (void)undo:(id)sender      { (void)sender; dispatch_edit_action(self, self.shellHandle, _cmd); }
+- (void)redo:(id)sender      { (void)sender; dispatch_edit_action(self, self.shellHandle, _cmd); }
+- (void)cut:(id)sender       { (void)sender; dispatch_edit_action(self, self.shellHandle, _cmd); }
+- (void)copy:(id)sender      { (void)sender; dispatch_edit_action(self, self.shellHandle, _cmd); }
+- (void)paste:(id)sender     { (void)sender; dispatch_edit_action(self, self.shellHandle, _cmd); }
+- (void)selectAll:(id)sender { (void)sender; dispatch_edit_action(self, self.shellHandle, _cmd); }
 @end
 
 typedef struct {

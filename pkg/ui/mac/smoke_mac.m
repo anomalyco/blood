@@ -20,8 +20,11 @@
 #import <AppKit/NSAccessibilityElement.h>
 #import <AppKit/NSCursor.h>
 #import <AppKit/NSEvent.h>
+#import <AppKit/NSMenuItem.h>
+#import <AppKit/NSUserInterfaceValidation.h>
 #import <AppKit/NSView.h>
 #import <AppKit/NSWindow.h>
+#import <Carbon/Carbon.h>
 #import <objc/runtime.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreVideo/CoreVideo.h>
@@ -3374,6 +3377,10 @@ static bool verify_scroll_phase_encoding(void) {
 }
 @end
 
+@interface NSView (SmokeCursorMetalHandle)
+@property (nonatomic, assign) uint64_t shellHandle;
+@end
+
 #ifdef UI_METAL_TEST
 typedef struct {
     __unsafe_unretained SmokeFakeCursorWindow *win;
@@ -3405,10 +3412,6 @@ static void smoke_mv_add_cursor_rect(id self, SEL _cmd, NSRect rect, NSCursor *c
 static void smoke_mv_discard_cursor_rects(id self, SEL _cmd) {
     (void)self; (void)_cmd;
 }
-
-@interface NSView (SmokeCursorMetalHandle)
-@property (nonatomic, assign) uint64_t shellHandle;
-@end
 
 static Class smoke_cursor_metal_view_class(void) {
     static Class sub = Nil;
@@ -3877,6 +3880,95 @@ static bool verify_pointer_cursor_and_a11y_rects(void) {
     }
 }
 
+// Exercises UiMetalView's standard Edit menu responder actions and validation without AppKit windows.
+static bool verify_edit_menu_actions(void) {
+    @autoreleasepool {
+        Class mvCls = NSClassFromString(@"UiMetalView");
+        if (!mvCls) return false;
+        static const char title[] = "Edit";
+        uint64_t h = blood_ui_open(128u, 64u, (const uint8_t *)title, sizeof(title) - 1,
+            UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+        if (!h) return false;
+        bool ok = true;
+        // Switch headless shell out of scripted mode so blood_ui_poll drains queued inbox events.
+        HostEvent ev[16];
+        memset(ev, 0, sizeof(ev));
+        if (blood_ui_post_event(h, 1uLL, 0uLL, 0, 0) != 1uLL) ok = false;
+        if (blood_ui_poll(h, 0uLL, ev, 16uLL) != 1uLL) ok = false;
+
+        NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 128, 64)];
+        NSView *mv = [[mvCls alloc] initWithFrame:NSMakeRect(0, 0, 128, 64)];
+        NSView *sib = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 64, 32)];
+        mv.shellHandle = h;
+        [root addSubview:mv];
+        [root addSubview:sib];
+
+        const struct {
+            SEL sel;
+            uint32_t mods;
+            int32_t ch;
+            int32_t kc;
+        } cases[] = {
+            { @selector(undo:),      UI_MOD_CMD,                'z', kVK_ANSI_Z },
+            { @selector(redo:),      UI_MOD_CMD | UI_MOD_SHIFT, 'z', kVK_ANSI_Z },
+            { @selector(cut:),       UI_MOD_CMD,                'x', kVK_ANSI_X },
+            { @selector(copy:),      UI_MOD_CMD,                'c', kVK_ANSI_C },
+            { @selector(paste:),     UI_MOD_CMD,                'v', kVK_ANSI_V },
+            { @selector(selectAll:), UI_MOD_CMD,                'a', kVK_ANSI_A },
+        };
+        const size_t ncases = sizeof(cases) / sizeof(cases[0]);
+        id<NSUserInterfaceValidations> val = [mv conformsToProtocol:@protocol(NSUserInterfaceValidations)]
+            ? (id<NSUserInterfaceValidations>)mv : nil;
+        ok = ok && val != nil;
+
+        for (size_t i = 0; i < ncases && ok; i++) {
+            NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:@"" action:cases[i].sel keyEquivalent:@""];
+            ok = [mv respondsToSelector:cases[i].sel]
+                && [val validateUserInterfaceItem:item]
+                && [mv tryToPerform:cases[i].sel with:item]
+                && ![sib tryToPerform:cases[i].sel with:item];
+        }
+        if (ok) {
+            id nil_item = nil;
+            NSMenuItem *null_act = [[NSMenuItem alloc] initWithTitle:@"" action:NULL keyEquivalent:@""];
+            NSMenuItem *unknown = [[NSMenuItem alloc] initWithTitle:@"" action:@selector(performClose:) keyEquivalent:@""];
+            NSMenuItem *inherited = [[NSMenuItem alloc] initWithTitle:@"" action:@selector(print:) keyEquivalent:@""];
+            ok = ![val validateUserInterfaceItem:nil_item]
+                && ![val validateUserInterfaceItem:null_act]
+                && ![val validateUserInterfaceItem:unknown]
+                && [val validateUserInterfaceItem:inherited];
+        }
+        if (ok) {
+            uint64_t n = blood_ui_poll(h, 0uLL, ev, 16uLL);
+            ok = (n == (uint64_t)ncases);
+            for (size_t i = 0; i < ncases && ok; i++) {
+                ok = ev[i].kind == 7u
+                    && ev[i].mods == cases[i].mods
+                    && ev[i].a == cases[i].ch
+                    && ev[i].b == cases[i].kc
+                    && ev[i].t_ns > 0uLL;
+            }
+        }
+        // Detached and closed handles disable validation and drop dispatches without queuing.
+        mv.shellHandle = 0uLL;
+        for (size_t i = 0; i < ncases && ok; i++) {
+            NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:@"" action:cases[i].sel keyEquivalent:@""];
+            if ([val validateUserInterfaceItem:item]) ok = false;
+            [mv tryToPerform:cases[i].sel with:item];
+        }
+        if (ok && blood_ui_poll(h, 0uLL, ev, 16uLL) != 0uLL) ok = false;
+
+        mv.shellHandle = h;
+        (void)blood_ui_close(h);
+        for (size_t i = 0; i < ncases && ok; i++) {
+            NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:@"" action:cases[i].sel keyEquivalent:@""];
+            if ([val validateUserInterfaceItem:item]) ok = false;
+            [mv tryToPerform:cases[i].sel with:item];
+        }
+        return ok;
+    }
+}
+
 // Exercises custom headless inbox override, cross-thread blood_ui_post_event coalescing,
 // blood_mac_nswindow (NULL when headless), UI_WINDOW_START_HIDDEN, and blood_mac_set_post_pass.
 static bool verify_hooks_headless(const char *png, int frames_arg) {
@@ -4048,6 +4140,7 @@ static bool verify_hooks_headless(const char *png, int frames_arg) {
     ok = ok && verify_fullscreen_fail_delegate();
     ok = ok && verify_scroll_phase_encoding();
     ok = ok && verify_pointer_cursor_and_a11y_rects();
+    ok = ok && verify_edit_menu_actions();
 
     // Custom material slot registration, rendering, and clearing + document vs panel ui_scale clamp.
     uint64_t hmat = blood_ui_open(64u, 64u, (const uint8_t *)htitle, sizeof(htitle) - 1,
