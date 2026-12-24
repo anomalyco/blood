@@ -45,7 +45,7 @@ typedef struct AtlasEntry {
     uint16_t y;
     uint16_t w;
     uint16_t h;
-    uint8_t face;
+    uint32_t face;
     bool used;
 } AtlasEntry;
 
@@ -118,10 +118,11 @@ static uint64_t fnv1a_step(uint64_t h, const uint8_t *data, size_t len) {
     return h;
 }
 
-static uint64_t hash_run_key(uint8_t face, uint16_t size_milli, uint32_t scale_bits,
+static uint64_t hash_run_key(uint32_t face, uint16_t size_milli, uint32_t scale_bits,
                              const uint8_t *text, uint32_t byte_len) {
     uint8_t hdr[11];
-    hdr[0] = face;
+    hdr[0] = (uint8_t)face;
+    scale_bits ^= face >> 8;
     memcpy(hdr + 1, &size_milli, sizeof(size_milli));
     memcpy(hdr + 3, &scale_bits, sizeof(scale_bits));
     memcpy(hdr + 7, &byte_len, sizeof(byte_len));
@@ -165,7 +166,7 @@ static BloodAndroidTextAtlas *create_atlas(uint32_t dim, float scale,
                                            const BloodAndroidTextSource *src, bool color);
 
 // Return either a matching entry or the insertion slot in this plane.
-static AtlasEntry *find_slot(BloodAndroidTextAtlas *a, uint64_t h, uint8_t face,
+static AtlasEntry *find_slot(BloodAndroidTextAtlas *a, uint64_t h, uint32_t face,
                              uint16_t size_milli, const uint8_t *text, uint32_t byte_len,
                              uint32_t ink) {
     uint32_t idx = (uint32_t)h & BLOOD_ATLAS_HASH_MASK;
@@ -181,7 +182,7 @@ static AtlasEntry *find_slot(BloodAndroidTextAtlas *a, uint64_t h, uint8_t face,
     return NULL;
 }
 
-static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint8_t face, uint16_t size_milli,
+static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face, uint16_t size_milli,
                                         const uint8_t *text, uint32_t byte_len, const uint8_t rgba[4],
                                         const AtlasEntry **out_entry, BloodAndroidTextAtlas **plane) {
     uint64_t h = hash_run_key(face, size_milli, a->scale_bits, text, byte_len);
@@ -588,7 +589,12 @@ restart:
         if (!resolve_run_clip(tr, clips, fb_cn, rx, ry, rw, rh,
                               clip_box, clip_radii, &fade_y, fade_clip_y)) continue;
 
-        uint8_t face_slot = tr->face;
+        uint32_t face_slot = tr->face;
+        if ((tr->align & (UI_RUN_CLIP_INDEX | UI_RUN_BANDED)) == (UI_RUN_CLIP_INDEX | UI_RUN_BANDED)) {
+            uint32_t style;
+            memcpy(&style, (const uint8_t *)&tr->clip + sizeof(uint32_t), sizeof(style));
+            face_slot |= style & 0x7ff00u;
+        }
         const AtlasEntry *entry = NULL;
         BloodAndroidTextAtlas *plane = a;
         LookupStatus st = atlas_get_or_insert(
@@ -618,7 +624,7 @@ restart:
         float asc_dp;
         float desc_dp;
         float cap_dp;
-        if (atlas_font_metrics(a, face_slot, size_milli, fm)) {
+        if (atlas_font_metrics(a, tr->face, size_milli, fm)) {
             asc_dp = fm[0] * zoom;
             desc_dp = fm[1] * zoom;
             cap_dp = fm[3] * zoom;

@@ -238,6 +238,10 @@ blood test pkg/ui/android/
 
 ## Native text fields
 
+Before handling a shortcut in the Activity, check `view.isComposingText()`
+on the UI thread. If true, let the keyboard finish the current word first.
+This reads the live Android editor without waiting for Blood.
+
 Keep a `ui.android.Editor` per editable value in the model. Set its keyboard
 (Text, Message, Password, Link or Number), action (Done, Send, Next or Newline)
 and style. On `ui.android.EV_TEXT_SCALE`, convert each base size and
@@ -253,9 +257,22 @@ Message, set `max_height`; the editor scrolls past that height. Use
 s.entry.declare(mut v, "entry", "Message", ui.Style {})
 ```
 
-In the event callback, pass the field id, event and payload to
-`model.entry.receive(id, ev, text)` before normal routing. Invalidate the
-scene on true. On `EV_SUBMIT`, check the id and revision in the first two
+Pass the field name to `declare`. For a different empty-field example, set
+`Editor.placeholder` (for example, `"At least 12 characters"`) and keep
+`"Password"` as the label. Android exposes the name even when the example
+is visible. An empty placeholder uses the label as before.
+
+Before normal routing, call `model.entry.receive_checked(id, ev, text)`.
+Invalidate the scene on `.Applied`. A `.Conflict { revision, value, selection }`
+is a whole keyboard snapshot based on an older app revision of this field.
+The app's current value stays intact. Compare with the saved base revision
+before deciding what to keep. Use `entry.set` for a resolved value and
+invalidate the scene. Android restarts composition on the new revision.
+Selection changes can repeat the same text, so never append the snapshot
+blindly. The boolean `receive` helper returns true only for `.Applied`
+and discards conflicts.
+
+On `EV_SUBMIT`, check the id and revision in the first two
 little-endian u64s of the payload, then use the model's current value.
 `ev.a` is 0 for Done, 1 for Next, 2 for Send or 3 for Ctrl+Enter on a
 newline field. Next also sends Tab. Call `entry.set(move value, anchor, caret)`

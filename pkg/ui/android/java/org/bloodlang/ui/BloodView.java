@@ -288,6 +288,12 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         send(focused ? FOCUS : BLUR, 0, 0, 0, System.nanoTime(), null);
     }
 
+    /** Read on the UI thread before handling an Activity shortcut. */
+    public boolean isComposingText() {
+        return editor.hasFocus() &&
+                android.view.inputmethod.BaseInputConnection.getComposingSpanStart(editor.getText()) >= 0;
+    }
+
     /** Set the status bar foreground without changing the navigation bar or Activity callbacks. */
     public void setDarkStatusBarIcons(boolean dark) {
         darkIcons = dark;

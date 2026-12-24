@@ -8,8 +8,8 @@ zero bundled font bytes.
 |---|---|---|
 | `math_tex.blood` | `typeset`, `typeset_with`, `typeset_font`, `layout_default` | parse-and-layout convenience entry points |
 | `types.blood` | `MathDoc`, `Node`, `NodeId`, `MathBox`, `PlacedItem`, `LayoutOptions`, `StyleState` | flat-arena AST, display primitives, style transitions, typed errors, hard caps |
-| `metrics.blood` | `MathMetrics`, `MathConstants`, `MathFont`, `FallbackMetrics`, `GlyphMetrics` | OpenType `MATH` metric trait, font storage, deterministic normalized fallback |
-| `sfnt.blood` | `parse_font` | bounds-checked SFNT reader (`head`, `hhea`, `maxp`, `hmtx`, `cmap` 4/12, `MATH` v1.0) |
+| `metrics.blood` | `MathMetrics`, `MathMetrics.Axis`, `MathConstants`, `MathFont`, `FallbackMetrics`, `GlyphMetrics` | OpenType `MATH` metric trait (unified vertical/horizontal `MathVariants`), font storage, deterministic normalized fallback |
+| `sfnt.blood` | `parse_font` | bounds-checked SFNT reader (`head`, `hhea`, `maxp`, `hmtx`, `cmap` 4/12, `MATH` v1.0 vertical and horizontal `MathVariants`) |
 | `symbols.blood` | `lookup_symbol`, `lookup_operator`, `lookup_delimiter_*`, `map_math_alnum`, `tex_space_mu` | Greek, operators, delimiters, Unicode Math Alphanumerics, 8x8 TeX spacing |
 | `lexer.blood` | `lex_next`, `lex_text_group`, `decode_utf8_at` | bounded streaming LaTeX tokenizer, `%` comments, strict UTF-8 decoder |
 | `parser.blood` | `parse`, `parse_bytes` | bounded recursive-descent parser into flat `MathDoc` |
@@ -29,6 +29,8 @@ let box = math.tex.typeset("x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}", math.tex
   external OpenType `MATH` font file (for example macOS's preinstalled `STIXTwoMath.otf` or a
   packaged sidecar) to `parse_font`, or implement `MathMetrics` directly to supply host-queried
   tight glyph bounding boxes for CFF fonts (which omit `glyf` `yMin`/`yMax` headers).
+  `MathMetrics` exposes axis-parameterized `MathVariants` lookups via `MathMetrics.Axis`
+  (`.Vertical`, `.Horizontal`): `variant_count`, `variant`, `assembly_info`, and `assembly_part`.
   `FallbackMetrics` provides deterministic normalized proportions matching STIX Two Math when no
   font file is loaded.
 - **Unicode mapping.** ASCII math identifiers map to Unicode Mathematical Alphanumeric Symbols
@@ -57,13 +59,21 @@ let box = math.tex.typeset("x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}", math.tex
   `\thickspace`, `\negthinspace`, `\negmedspace`, `\negthickspace`, `\enspace`, `\quad`, `\qquad`),
   `\text{...}` and `\textrm{...}` (with `~` preserved as a space), alphabets (`\mathrm`, `\mathbf`,
   `\mathit`, `\mathbb`, `\mathcal`, `\mathfrak`, `\mathsf`, `\mathtt`, `\boldsymbol`,
-  `\mathnormal`), accents and bars (`\hat`, `\bar`, `\vec`, `\tilde`, `\dot`, `\ddot`, `\acute`,
-  `\grave`, `\breve`, `\check`, `\mathring`, `\overline`, `\underline`; glyph accents emit spacing
-  modifier code points matching `\hat`/`\tilde` except `\vec` which emits the arrow `U+2192`,
-  `\underline` reuses `overbar_*` constants, barless fractions (`\binom`/`\dbinom`/`\tbinom`) reuse
-  `fraction_*` shift constants because `MathConstants` has no `stack_*` shift fields yet, and wide
-  `\widehat`/`\widetilde`/`\overbrace`/`\underbrace` are deferred pending horizontal
-  `MathVariants`), common Greek/relation/arrow/harpoon/binary/miscellaneous symbols,
+  `\mathnormal`), accents, bars, and horizontal braces (`\hat`, `\widehat`, `\bar`, `\vec`, `\tilde`,
+  `\widetilde`, `\dot`, `\ddot`, `\acute`, `\grave`, `\breve`, `\check`, `\mathring`, `\overline`,
+  `\underline`, `\overbrace`, `\underbrace`; narrow glyph accents emit spacing modifier code points
+  matching `\hat`/`\tilde` except `\vec` which emits `U+2192`, wide `\widehat`/`\widetilde` query
+  horizontal `MathVariants` on `U+0302`/`U+0303` and fall back to the widest available glyph at the
+  current font size (or spacing `U+02C6`/`U+02DC` when present in the font, no assembly reaches the
+  target, and neither the base nor any available variant has positive width),
+  `\overbrace`/`\underbrace` query `U+23DE`/`U+23DF` as `AtomKind.Op` with
+  `LimitMode.Limits` and fall back to a 4-rule brace when wider than the base glyph, `\underline`
+  and braces reuse `overbar_*` constants, and barless fractions (`\binom`/`\dbinom`/`\tbinom`) reuse
+  `fraction_*` shift constants because `MathConstants` has no `stack_*` shift fields yet),
+  extensible arrows (`\xrightarrow[below]{above}` on `U+2192` and `\xleftarrow[below]{above}` on
+  `U+2190` as `AtomKind.Rel`, stretching via horizontal `MathVariants` or a rule shaft plus arrow
+  glyph fallback with `0.5 em` total label padding and `upper_limit_*`/`lower_limit_*` spacing),
+  common Greek/relation/arrow/harpoon/binary/miscellaneous symbols,
   `\substack{...}`, and environments (`matrix`, `pmatrix`, `bmatrix`, `Bmatrix`, `vmatrix`,
   `Vmatrix`, their starred `matrix*`..`Vmatrix*` variants with optional `[l]`/`[c]`/`[r]` alignment,
   `smallmatrix`, `cases`, `aligned`, `align`, `align*`, `split`, `gather`, `gather*`, `gathered`,

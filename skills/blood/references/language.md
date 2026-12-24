@@ -63,9 +63,9 @@ file that declares a private helper can use its qualified name. A private compan
 Inside a type, `priv` has a different job. If `p.Code` has `priv raw: u64`, keep construction,
 struct updates, struct patterns, writes and `mut` borrows at home: in the same package, bound
 directly in `p` or on `p.Code`. A companion on `p.Other` is outside that home. A test title
-starting with `Name.` can also put it outside. Plain reads of a user type's field can work
-elsewhere, but application code cannot read the private fields of standard library or compiler
-types.
+starting with `Name.` can also put it outside. Plain reads can cross namespaces in the
+declaring package, but cannot cross into another user package or between user and platform
+packages. The vouched standard library and compiler can read each other's private fields.
 
 ## Write Idiomatic Blood (Prefer → Avoid)
 
@@ -495,7 +495,7 @@ list which failed with concrete value diffs (e.g. `"one" != "two"`, truncated wh
 
 ## Live today
 
-`skills/blood/check-examples` keeps the example programs checking and passing their tests.
+`blood-dev check-examples` keeps the example programs checking and passing their tests.
 
 - **Slices & bytes:** `[T; N]` literals/`const`s, `str`, `Vec<T>`, and `Bytes` auto-borrow to `[T]`/`[u8]`; `mut [T; N]` coerces to `mut [T]`; open/bounded slicing and `[u8]` dot-calls (`std.bytes.*`) work -> `blood guide bytes`.
 - **Resources & files:** `linear` `std.os.{Fd, DirFd}` and `std.ReadMap` (`Fs.{mmap_ro_os, mmap_ro_fd}`, `std.os.mmap_ro`), `BorrowedFd`, `Fs.write_atomic`, symlink-safe `std.os.remove_all` -> `blood show --docs std.sys.Fs std.sys.Fs.write_atomic std.os.remove_all`.
