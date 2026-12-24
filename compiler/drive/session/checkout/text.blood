@@ -162,7 +162,12 @@ priv fn checkout_text_target_dir(dir: str) -> str {
     if std.os.target() is .Linux | .MacOs { checkout_text_trim_posix_dir(dir) } else { dir.clone() }
 }
 
-priv fn checkout_text_open_host_with(dir: str, expected_parent: std.sys.FileId, mode: CheckoutTextHostOpen) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+/// Opens `dir/presentations-v2` via `O_DIRECTORY | O_NOFOLLOW` so every host read, write and prune
+/// stays pinned to the owned directory inode without path-resolution TOCTOU races. Requires `dir`
+/// to match `expected_parent` (captured while an `Fs.native_fd`-witnessed descriptor on `dir` is
+/// open) so a concurrent swap or path-remapping `Fs` wrapper fails closed. `.Existing` never creates
+/// `presentations-v2`, while `.Create` creates it on `ENOENT`.
+priv fn checkout_text_open_host(dir: str, expected_parent: std.sys.FileId, mode: CheckoutTextHostOpen) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
     let parent = std.os.DirFd.open_dir_nofollow(dir)?
     defer std.os.DirFd.close_quiet(move parent)
     let parent_fid = std.sys.stat_meta(parent.borrow().fstat()?).file_id()
@@ -191,51 +196,52 @@ priv fn checkout_text_open_host_with(dir: str, expected_parent: std.sys.FileId, 
     move pfd
 }
 
-/// Opens `dir/presentations-v2` via `O_DIRECTORY | O_NOFOLLOW` so every host write and prune stays
-/// pinned to the owned directory inode without path-resolution TOCTOU races. Requires `dir` to
-/// match `expected_parent` (captured while an `Fs.native_fd`-witnessed descriptor on `dir` is
-/// open) so a concurrent swap or path-remapping `Fs` wrapper fails closed.
-fn checkout_text_open_host(dir: str, expected_parent: std.sys.FileId) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
-    checkout_text_open_host_with(dir, expected_parent, .Create)?
+/// Whether a `.Existing` probe open failure means the active `std.sys.Fs` layer cannot open a
+/// directory with `O_NOFOLLOW` and the caller should stay on the path-based `std.sys.Fs` loop.
+priv fn checkout_text_open_uses_fs(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Denied | .IsDir => true
+        .Other(code) => code == std.os.ENOSYS || code == std.os.ENOTSUP
+            || (std.os.target() is .MacOs && code == std.rt.TH_EOPNOTSUPP)
+        _ => false
+    }
 }
 
 /// Decides whether a host read or write may pin `presentations-v2` through `std.os.DirFd` directly
 /// or must stay on `std.sys.Fs`. POSIX hosts open `target_dir` read-only without following a final
-/// link, and a native descriptor without the mutation grant is closed and answered by `mode`.
+/// link; `.Existing` runs only under an unwrapped [[std.sys.Fs.is_system]] layer and falls back
+/// to `std.sys.Fs` on a search-only directory or an unopenable directory probe, while `.Create`
+/// requires native child mutations and fails closed.
 priv fn checkout_text_probe_host(target_dir: str, mode: CheckoutTextHostOpen) -> CheckoutTextHostProbe needs { std.sys.Fs } {
     if !(std.os.target() is .Linux | .MacOs) { return .UseFs }
+    if mode is .Existing && !std.sys.Fs.is_system() { return .UseFs }
     let probe = try {
         std.sys.Fs.open(target_dir, .ReadNonBlockNoFollow)?
     } catch {
-        std.sys.IoError => return .Unavailable
+        std.sys.IoError { kind, .. } => {
+            if mode is .Existing && checkout_text_open_uses_fs(kind) { return .UseFs }
+            return .Unavailable
+        }
     }
     if std.sys.Fs.native_fd(probe) is .None {
         std.sys.Fs.close_quiet(move probe)
         return .UseFs
     }
-    if !std.sys.Fs.allow_native_child_mutations(probe) {
+    if mode is .Create && !std.sys.Fs.allow_native_child_mutations(probe) {
         std.sys.Fs.close_quiet(move probe)
-        // `std.sys.Fs` has no separate native child-read gate: writes fail closed, while reads fall
-        // back to `std.sys.Fs` so a decorator forwarding `native_fd` still observes child opens.
-        return match mode {
-            .Create => .Unavailable
-            .Existing => .UseFs
-        }
+        return .Unavailable
     }
     let probe_fid: Option<std.sys.FileId> = match (try std.sys.Fs.stat_fd(probe)).ok() {
         .Some(st) => st.file_id()
         .None => .None
     }
-    let fid = match probe_fid {
-        .Some(f) => f
-        .None => {
-            std.sys.Fs.close_quiet(move probe)
-            return .Unavailable
-        }
+    let .Some(fid) = probe_fid else {
+        std.sys.Fs.close_quiet(move probe)
+        return .Unavailable
     }
     let opened: Result<std.os.DirFd, std.os.Errno> = provide { std.os.Libc } {
         try {
-            .Ok(checkout_text_open_host_with(target_dir, fid, mode)?)
+            .Ok(checkout_text_open_host(target_dir, fid, mode)?)
         } catch {
             std.os.Errno { code } => .Err(std.os.Errno { code })
         }
@@ -243,7 +249,11 @@ priv fn checkout_text_probe_host(target_dir: str, mode: CheckoutTextHostOpen) ->
     std.sys.Fs.close_quiet(move probe)
     match move opened {
         .Ok(pfd) => .Host(move pfd)
-        .Err => .Unavailable
+        .Err(std.os.Errno { code }) => if mode is .Existing && (code == std.os.EACCES || code == std.os.EPERM) {
+            .UseFs
+        } else {
+            .Unavailable
+        }
     }
 }
 
@@ -352,8 +362,9 @@ priv fn checkout_text_load_page_with(
 }
 
 /// Opens one page under the pinned `pfd` (`open_at_bytes` sets `O_CLOEXEC` and retries `EINTR`) and
-/// reads it through `read_regular_fd`, which checks regular-file kind, `MAX_OBJECT`, and a
-/// concurrent size change before closing `fd`.
+/// reads it through `read_regular_fd`, which skips a separate leaf `lstat`, checks regular-file
+/// kind and `MAX_OBJECT` via `fstat`, and reads `held.len + 1` bytes to reject concurrent growth
+/// or truncation before closing `fd`.
 priv fn checkout_text_load_page_at(pfd: std.os.DirFd, policy: blood_core.ContentDigest, catalog: blood_core.ContentDigest, path: str, source: blood_core.ContentDigest, mut key_buf: Vec<u8>, mut key_hasher: std.hash.Blake3) -> Option<CheckoutText> needs { std.os.Libc } {
     let key_name = checkout_text_page_key_into(policy, catalog, path, source, mut key_buf, mut key_hasher)
     let key_bytes = std.bytes.of_str(key_name)
@@ -363,7 +374,7 @@ priv fn checkout_text_load_page_at(pfd: std.os.DirFd, policy: blood_core.Content
     } catch {
         std.os.Errno => return .None
     }
-    let .Bytes { bytes } = read_regular_fd(move fd, .Some(blood.store_v2.MAX_OBJECT)) else { return .None }
+    let .Bytes(bytes) = read_regular_fd(move fd, .Some(blood.store_v2.MAX_OBJECT)) else { return .None }
     checkout_text_decode_page(bytes.view_of(), policy, catalog, path, source)
 }
 
@@ -922,6 +933,7 @@ fn checkout_text_library(mut sites: ImportSites, lib: QueryStd, std_cache: Optio
 }
 
 /// One page a load must read: `names[name_idx]` keyed by `source`.
+@derive(Copy)
 priv struct CheckoutTextLoadItem { priv name_idx: u64, priv source: blood_core.ContentDigest }
 
 /// Loads one contiguous tile of `items` under the pinned `pfd`, reusing one key buffer and hasher
@@ -952,21 +964,19 @@ priv fn checkout_text_load_host(move pfd: std.os.DirFd, policy: blood_core.Conte
             checkout_text_load_range(pfd, policy, catalog, names, items, span)
         }
     }
-    for chunk in chunks {
-        if chunk is .None { return .None }
-    }
     let pages: Vec<CheckoutText> = Vec.with_capacity(n)
     for chunk in move chunks {
-        if move chunk is .Some(part) {
-            pages.append_move(move part)
-        }
+        let part = move chunk ?? return .None
+        pages.append_move(move part)
     }
     .Some(move pages)
 }
 
-/// Loads `items` as one batch: empty work never probes `dir`, a POSIX host with native child
-/// mutations pins `dir/presentations-v2` once and reads in parallel, and non-POSIX targets or
-/// virtual and decorator `Fs` layers keep the serial `std.sys.Fs` loop.
+/// Loads `items` as one batch: empty work never probes `dir`, an unwrapped POSIX `SystemFs`
+/// (`std.sys.Fs.is_system()`) pins `dir/presentations-v2` once and reads in parallel, and non-POSIX
+/// targets or virtual and decorator `Fs` layers keep the serial `std.sys.Fs` loop. Search-only
+/// directories fall back to `std.sys.Fs` through `.UseFs`, and `checkout_text_target_dir` trims
+/// trailing separators so a symlinked parent with a trailing slash is still refused.
 priv fn checkout_text_load_many(dir: str, policy: blood_core.ContentDigest, catalog: blood_core.ContentDigest, names: [str], items: Vec<CheckoutTextLoadItem>) -> Option<Vec<CheckoutText>> needs { std.sys.Fs } {
     if items.len() == 0u64 { return .Some([]) }
     let target_dir = checkout_text_target_dir(dir)
