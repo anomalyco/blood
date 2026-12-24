@@ -72,12 +72,13 @@ struct BloodAndroidText {
     jclass cls_paint, cls_fm, cls_typeface, cls_rect, cls_bitmap, cls_config, cls_canvas;
     jobject paint, fm, rect, argb_8888, default_tf;
     jstring tnum_str, cap_h_str;
+    jfloatArray widths_buf;
     jobject typefaces[BLOOD_TEXT_FACE_SLOTS];
     BloodAndroidFonts *fonts;
 
     // Cached method and field IDs (not object references; never freed).
     jmethodID paint_init, paint_set_color, paint_set_text_size, paint_set_spacing, paint_set_typeface;
-    jmethodID paint_set_features, paint_measure_text, paint_get_fm, paint_get_text_bounds;
+    jmethodID paint_set_features, paint_get_text_widths, paint_get_fm, paint_get_text_bounds;
     jmethodID fm_init, tf_create_weight, tf_create_family, rect_init;
     jmethodID bmp_create, bmp_get_pixels, bmp_recycle, canvas_init, canvas_draw_text;
     jfieldID fm_ascent, fm_descent, fm_leading, tf_default, tf_sans_serif, tf_monospace;
@@ -273,7 +274,7 @@ static float size_milli_quantize(float size_pt) {
 
 static void text_release_refs(BloodAndroidText *t, JNIEnv *env) {
     jobject *slots[] = {
-        &t->cap_h_str, &t->tnum_str, &t->default_tf, &t->argb_8888, &t->rect, &t->fm, &t->paint,
+        &t->widths_buf, &t->cap_h_str, &t->tnum_str, &t->default_tf, &t->argb_8888, &t->rect, &t->fm, &t->paint,
         &t->cls_canvas, &t->cls_config, &t->cls_bitmap, &t->cls_rect,
         &t->cls_typeface, &t->cls_fm, &t->cls_paint,
     };
@@ -309,7 +310,7 @@ static bool text_resolve_ids(BloodAndroidText *t, JNIEnv *env) {
             "(Landroid/graphics/Typeface;)Landroid/graphics/Typeface;", &t->paint_set_typeface)
         && jni_mid(env, t->cls_paint, "setFontFeatureSettings",
             "(Ljava/lang/String;)V", &t->paint_set_features)
-        && jni_mid(env, t->cls_paint, "measureText", "(Ljava/lang/String;)F", &t->paint_measure_text)
+        && jni_mid(env, t->cls_paint, "getTextWidths", "(Ljava/lang/String;[F)I", &t->paint_get_text_widths)
         && jni_mid(env, t->cls_paint, "getFontMetrics",
             "(Landroid/graphics/Paint$FontMetrics;)F", &t->paint_get_fm)
         && jni_mid(env, t->cls_paint, "getTextBounds",
@@ -362,7 +363,9 @@ static bool text_init_objects(BloodAndroidText *t, JNIEnv *env, bool encoded) {
         || !(t->default_tf = jni_take_global(
             env, (*env)->GetStaticObjectField(env, t->cls_typeface, t->tf_default)))
         || !(t->tnum_str = jni_new_jchar_global(env, k_tnum, 4))
-        || !(t->cap_h_str = jni_new_jchar_global(env, k_cap_h, 1))) {
+        || !(t->cap_h_str = jni_new_jchar_global(env, k_cap_h, 1))
+        || !(t->widths_buf = (jfloatArray)jni_take_global(
+            env, (*env)->NewFloatArray(env, (jsize)BLOOD_TEXT_STACK_UTF16)))) {
         goto done;
     }
 
@@ -569,6 +572,49 @@ static bool width_known(const TextWidth *w, const uint8_t *text, uint64_t len, f
     return w->len == len && w->pt == pt && w->face == face && memcmp(w->text, text, (size_t)len) == 0;
 }
 
+// Paint.measureText calls Math.ceil on the total advance, rounding every word
+// and space up and making wrapped lines break early. Paint.getTextWidths returns
+// the same per-cluster advances without rounding.
+static bool paint_advance(
+    BloodAndroidText *t, JNIEnv *env, jstring jstr, jsize utf16_len, float *out) {
+    if (utf16_len <= 0) {
+        *out = 0.0f;
+        return true;
+    }
+    jfloatArray arr = t->widths_buf;
+    bool own_arr = false;
+    if ((size_t)utf16_len > BLOOD_TEXT_STACK_UTF16) {
+        arr = (*env)->NewFloatArray(env, utf16_len);
+        if (jni_clear_exc(env) || arr == NULL) return false;
+        own_arr = true;
+    }
+    jint count = (*env)->CallIntMethod(env, t->paint, t->paint_get_text_widths, jstr, arr);
+    if (jni_clear_exc(env) || count < 0 || count > utf16_len) {
+        if (own_arr) jni_unref_local(env, arr);
+        return false;
+    }
+    jfloat stack[BLOOD_TEXT_STACK_UTF16];
+    jfloat *vals = stack;
+    if ((size_t)count > BLOOD_TEXT_STACK_UTF16) {
+        vals = (jfloat *)malloc((size_t)count * sizeof(jfloat));
+        if (vals == NULL) {
+            if (own_arr) jni_unref_local(env, arr);
+            return false;
+        }
+    }
+    if (count > 0) (*env)->GetFloatArrayRegion(env, arr, 0, count, vals);
+    bool failed = jni_clear_exc(env);
+    if (own_arr) jni_unref_local(env, arr);
+    double total = 0.0;
+    if (!failed) {
+        for (jint i = 0; i < count; ++i) total += (double)vals[i];
+    }
+    if (vals != stack) free(vals);
+    if (failed || !isfinite(total) || total < 0.0) return false;
+    *out = (float)total;
+    return true;
+}
+
 float blood_android_text_measure(
     BloodAndroidText *t, const uint8_t *text, uint64_t text_len, float size_pt,
     uint32_t face, const uint8_t *family, uint64_t family_len) {
@@ -589,11 +635,13 @@ float blood_android_text_measure(
 
     float width = 0.0f;
     if (apply_paint(t, env, pt, face, family, family_len)) {
-        jstring jstr = jni_new_string_utf8(env, text, (size_t)text_len, NULL);
+        jsize utf16_len = 0;
+        jstring jstr = jni_new_string_utf8(env, text, (size_t)text_len, &utf16_len);
         if (jstr != NULL) {
-            jfloat w = (*env)->CallFloatMethod(env, t->paint, t->paint_measure_text, jstr);
+            float w = 0.0f;
+            bool ok = paint_advance(t, env, jstr, utf16_len, &w);
             jni_unref_local(env, jstr);
-            if (!jni_clear_exc(env) && isfinite(w) && w > 0.0f) width = w;
+            if (ok && isfinite(w) && w > 0.0f) width = w;
         }
     }
     if (slot != NULL && width > 0.0f) {
@@ -693,8 +741,8 @@ bool blood_android_text_rasterize(
     jstr = jni_new_string_utf8(env, text, (size_t)text_len, &utf16_len);
     if (jstr == NULL || utf16_len <= 0) goto cleanup;
 
-    jfloat adv_px = (*env)->CallFloatMethod(env, t->paint, t->paint_measure_text, jstr);
-    if (jni_clear_exc(env) || !isfinite(adv_px) || adv_px < 0.0f) goto cleanup;
+    float adv_px = 0.0f;
+    if (!paint_advance(t, env, jstr, utf16_len, &adv_px) || !isfinite(adv_px)) goto cleanup;
     float adv_dp = (adv_px == 0.0f) ? 0.0f : (adv_px / scale);
     if (!isfinite(adv_dp) || adv_dp < 0.0f) goto cleanup;
 

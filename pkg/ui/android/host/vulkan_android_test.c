@@ -32,6 +32,7 @@ typedef FakeObject *jobject;
 typedef jobject jclass;
 typedef jobject jstring;
 typedef jobject jintArray;
+typedef jobject jfloatArray;
 typedef int32_t jint;
 typedef int32_t jsize;
 typedef uint16_t jchar;
@@ -78,6 +79,8 @@ struct JNINativeInterface_ {
     jint (*GetIntField)(JNIEnv *, jobject, jfieldID);
     jintArray (*NewIntArray)(JNIEnv *, jsize);
     void (*GetIntArrayRegion)(JNIEnv *, jintArray, jsize, jsize, jint *);
+    jfloatArray (*NewFloatArray)(JNIEnv *, jsize);
+    void (*GetFloatArrayRegion)(JNIEnv *, jfloatArray, jsize, jsize, jfloat *);
 };
 
 #include "text_android.h"
@@ -94,6 +97,7 @@ typedef enum FakeKind {
     FK_CANVAS,
     FK_STRING,
     FK_INT_ARRAY,
+    FK_FLOAT_ARRAY,
 } FakeKind;
 
 typedef enum FakeMethod {
@@ -104,6 +108,7 @@ typedef enum FakeMethod {
     FM_PAINT_SET_TYPEFACE,
     FM_PAINT_SET_FEATURES,
     FM_PAINT_MEASURE_TEXT,
+    FM_PAINT_GET_TEXT_WIDTHS,
     FM_PAINT_GET_FONT_METRICS,
     FM_PAINT_GET_TEXT_BOUNDS,
     FM_FONT_METRICS_INIT,
@@ -143,6 +148,7 @@ struct FakeObject {
         struct { FakeObject *bitmap; } canvas;
         struct { jsize len; } string;
         struct { jsize len; jint *values; } array;
+        struct { jsize len; jfloat *values; } farray;
     } as;
 };
 
@@ -186,6 +192,7 @@ static void fake_delete(JNIEnv *env, jobject obj) {
     }
     if (obj->kind == FK_BITMAP) free(obj->as.bitmap.pixels);
     if (obj->kind == FK_INT_ARRAY) free(obj->as.array.values);
+    if (obj->kind == FK_FLOAT_ARRAY) free(obj->as.farray.values);
     free(obj);
     g_live_objects--;
 }
@@ -241,6 +248,7 @@ static jmethodID fake_GetMethodID(
     else if (strcmp(name, "setTypeface") == 0) id = FM_PAINT_SET_TYPEFACE;
     else if (strcmp(name, "setFontFeatureSettings") == 0) id = FM_PAINT_SET_FEATURES;
     else if (strcmp(name, "measureText") == 0) id = FM_PAINT_MEASURE_TEXT;
+    else if (strcmp(name, "getTextWidths") == 0) id = FM_PAINT_GET_TEXT_WIDTHS;
     else if (strcmp(name, "getFontMetrics") == 0) id = FM_PAINT_GET_FONT_METRICS;
     else if (strcmp(name, "getTextBounds") == 0) id = FM_PAINT_GET_TEXT_BOUNDS;
     else if (strcmp(name, "getPixels") == 0) id = FM_BITMAP_GET_PIXELS;
@@ -475,7 +483,8 @@ static jfloat fake_CallFloatMethod(JNIEnv *env, jobject obj, jmethodID mid, ...)
     if ((FakeMethod)(uintptr_t)mid == FM_PAINT_MEASURE_TEXT) {
         FakeObject *string = va_arg(ap, FakeObject *);
         g_width_calls++;
-        result = fake_measure(obj, string);
+        // Real Android Paint.measureText rounds the total advance up.
+        result = ceilf(fake_measure(obj, string));
     } else if ((FakeMethod)(uintptr_t)mid == FM_PAINT_GET_FONT_METRICS) {
         g_metrics_calls++;
         FakeObject *metrics = va_arg(ap, FakeObject *);
@@ -527,6 +536,41 @@ static void fake_GetIntArrayRegion(
     memcpy(out, array->as.array.values + start, (size_t)len * sizeof(jint));
 }
 
+static jint fake_CallIntMethod(JNIEnv *env, jobject obj, jmethodID mid, ...) {
+    (void)env;
+    if ((FakeMethod)(uintptr_t)mid != FM_PAINT_GET_TEXT_WIDTHS) return 0;
+    va_list ap;
+    va_start(ap, mid);
+    FakeObject *string = va_arg(ap, FakeObject *);
+    FakeObject *array = va_arg(ap, FakeObject *);
+    va_end(ap);
+    g_width_calls++;
+    jsize len = string->as.string.len;
+    if (len > array->as.farray.len) len = array->as.farray.len;
+    float per_glyph = len > 0 ? fake_measure(obj, string) / (float)string->as.string.len : 0.0f;
+    for (jsize i = 0; i < len; ++i) array->as.farray.values[i] = per_glyph;
+    return len;
+}
+
+static jfloatArray fake_NewFloatArray(JNIEnv *env, jsize len) {
+    (void)env;
+    FakeObject *array = fake_new(FK_FLOAT_ARRAY);
+    if (array == NULL) return NULL;
+    array->as.farray.len = len;
+    array->as.farray.values = (jfloat *)calloc((size_t)len, sizeof(jfloat));
+    if (array->as.farray.values == NULL) {
+        fake_delete(env, array);
+        return NULL;
+    }
+    return array;
+}
+
+static void fake_GetFloatArrayRegion(
+    JNIEnv *env, jfloatArray array, jsize start, jsize len, jfloat *out) {
+    (void)env;
+    memcpy(out, array->as.farray.values + start, (size_t)len * sizeof(jfloat));
+}
+
 static jint fake_GetEnv(JavaVM *vm, void **out, jint version) {
     (void)vm;
     (void)version;
@@ -563,6 +607,7 @@ static const struct JNINativeInterface_ g_fake_env_table = {
     .CallVoidMethod = fake_CallVoidMethod,
     .CallObjectMethod = fake_CallObjectMethod,
     .CallStaticObjectMethod = fake_CallStaticObjectMethod,
+    .CallIntMethod = fake_CallIntMethod,
     .CallFloatMethod = fake_CallFloatMethod,
     .GetStaticObjectField = fake_GetStaticObjectField,
     .IsSameObject = fake_IsSameObject,
@@ -570,6 +615,8 @@ static const struct JNINativeInterface_ g_fake_env_table = {
     .GetIntField = fake_GetIntField,
     .NewIntArray = fake_NewIntArray,
     .GetIntArrayRegion = fake_GetIntArrayRegion,
+    .NewFloatArray = fake_NewFloatArray,
+    .GetFloatArrayRegion = fake_GetFloatArrayRegion,
 };
 static const struct JNIInvokeInterface_ g_fake_vm_table = {
     .GetEnv = fake_GetEnv,
@@ -636,6 +683,19 @@ static int run_android_text_tests(void) {
     blood_android_text_free_bitmap(&tracked);
     CHECK(blood_android_text_measure(text, word, 3, 14, 384u << 8, NULL, 0) > 0);
     CHECK(!g_features && nearf(g_spacing, 640.0f / 4096.0f));
+
+    // Fractional word and space advances are not rounded up to whole pixels/dp,
+    // so summing words matches measuring the whole phrase (including >256 UTF-16 units).
+    float w_one = blood_android_text_measure(text, (const uint8_t *)"one", 3, 14, 0, NULL, 0);
+    float w_sp = blood_android_text_measure(text, (const uint8_t *)" ", 1, 14, 0, NULL, 0);
+    float w_two = blood_android_text_measure(text, (const uint8_t *)"two", 3, 14, 0, NULL, 0);
+    float w_all = blood_android_text_measure(text, (const uint8_t *)"one two", 7, 14, 0, NULL, 0);
+    CHECK(nearf(w_one, 3.0f * 14.0f * 0.52f));
+    CHECK(nearf(w_one + w_sp + w_two, w_all));
+    uint8_t long_text[300];
+    memset(long_text, 'a', sizeof(long_text));
+    float w_long = blood_android_text_measure(text, long_text, sizeof(long_text), 14, 0, NULL, 0);
+    CHECK(fabsf(w_long - 300.0f * 14.0f * 0.52f) <= 0.01f);
 
     const float scales[] = { 1.0f, 2.0f, 2.625f, 2.75f, 3.0f };
     for (size_t i = 0; i < sizeof(scales) / sizeof(scales[0]); ++i) {
