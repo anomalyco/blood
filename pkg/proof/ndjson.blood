@@ -1,0 +1,1040 @@
+/// Strict, bounded `lean4export` v3.1.0 NDJSON importer and emitter.
+///
+/// Trust boundary:
+/// - Importer is a thin, fail-closed parser that feeds every declaration through
+///   `Env.add_*`. It NEVER trusts exported `quot` types or exported `inductive`
+///   recursors/flags (`isRec`, `isReflexive`, `cidx`, `numFields`, `k`); the
+///   kernel derives them from scratch and then cross-checks that any exported
+///   `quot`/`rec` metadata matches (alpha-equivalently).
+/// - Rejects duplicate JSON object keys, trailing bytes, non-sequential/OOB
+///   `in`/`il`/`ie` indices, integer overflow (including `proj.idx >= 2^32`),
+///   invalid UTF-8/surrogate escapes, `isUnsafe: true`, `safety != "safe"`,
+///   and `mdata` (unless `allow_mdata` is set, which strips it).
+/// - Emitter produces canonical `lean4export` v3.1.0 NDJSON for independent
+///   rechecking by Lean 4's C++ kernel (`CheckExport.lean`) or `nanoda`.
+namespace proof
+
+pub const LEAN_EXPORT_FORMAT_VERSION: str = "3.1.0"
+
+@derive(Eq, Show)
+pub enum WireErr {
+    Syntax { line: u64, msg: str },
+    Unsupported { line: u64, msg: str },
+    Mismatch { line: u64, msg: str },
+    BadFrame { msg: str },
+    Kernel { line: u64, decl: str, err: KernelErr },
+}
+
+@derive(Copy, Eq, Show)
+pub struct ImportOptions {
+    pub allow_mdata: bool = false,
+    pub verify_exported_recs: bool = true,
+    pub verify_exported_quot: bool = true,
+}
+
+@derive(Eq, Show)
+pub struct ImportReport {
+    pub lines: u64,
+    pub format_version: str,
+    pub lean_version: str,
+    pub axioms: u64,
+    pub defs: u64,
+    pub thms: u64,
+    pub opaques: u64,
+    pub inductives: u64,
+    pub quot_decls: u64,
+    pub used_nat_reduce: bool,
+    pub used_unpinned_nat: bool,
+    pub steps: u64,
+}
+
+// --- Minimal strict JSON parser (one NDJSON line at a time, bounded depth) ---
+
+@derive(Eq)
+priv enum JVal {
+    Null,
+    Bool { v: bool },
+    Uint { v: u64 },
+    Str { v: str },
+    Arr { items: Vec<JVal> },
+    Obj { fields: Vec<(str, JVal)> },
+}
+
+priv fn JVal.get(jv: JVal, key: str) -> Option<JVal> {
+    let .Obj { fields } = jv else { return .None }
+    for (k, v) in fields {
+        if k == key { return .Some(v.clone()) }
+    }
+    .None
+}
+
+priv fn JVal.has(jv: JVal, key: str) -> bool {
+    let .Obj { fields } = jv else { return false }
+    for (k, _) in fields { if k == key { return true } }
+    false
+}
+
+priv fn j_req(jv: JVal, key: str, line: u64) -> JVal fails { WireErr } {
+    jv.get(key) ?? fail .Syntax { line, msg: "missing key `$key`" }
+}
+
+priv fn j_u64(jv: JVal, key: str, line: u64) -> u64 fails { WireErr } {
+    let .Uint { v } = j_req(jv, key, line)? else { fail .Syntax { line, msg: "`$key` must be unsigned int" } }
+    v
+}
+
+priv fn j_u32(jv: JVal, key: str, line: u64) -> u32 fails { WireErr } {
+    let v = j_u64(jv, key, line)?
+    if v > 0xffff_ffffu64 { fail .Syntax { line, msg: "`$key` overflows u32 ($v)" } }
+    v.to_u32()
+}
+
+priv fn j_bool(jv: JVal, key: str, line: u64) -> bool fails { WireErr } {
+    let .Bool { v } = j_req(jv, key, line)? else { fail .Syntax { line, msg: "`$key` must be bool" } }
+    v
+}
+
+priv fn j_str(jv: JVal, key: str, line: u64) -> str fails { WireErr } {
+    let .Str { v } = j_req(jv, key, line)? else { fail .Syntax { line, msg: "`$key` must be string" } }
+    v
+}
+
+priv fn j_u64_arr(jv: JVal, key: str, line: u64) -> Vec<u64> fails { WireErr } {
+    let .Arr { items } = j_req(jv, key, line)? else { fail .Syntax { line, msg: "`$key` must be array" } }
+    let out: Vec<u64> = []
+    for it in items {
+        let .Uint { v } = it else { fail .Syntax { line, msg: "`$key` element must be unsigned int" } }
+        out.push(v)
+    }
+    out
+}
+
+priv fn skip_ws(bs: [u8], mut pos: u64) {
+    while pos < bs.len() {
+        let b = bs[pos]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { pos += 1 } else { break }
+    }
+}
+
+priv fn push_utf8(mut out: str, cp: u32) {
+    std.text.push_scalar(mut out, cp)
+}
+
+priv fn parse_hex4(bs: [u8], mut pos: u64, line: u64) -> u32 fails { WireErr } {
+    if pos + 4 > bs.len() { fail .Syntax { line, msg: "truncated \\u escape" } }
+    let acc: u32 = 0
+    for _ in 0u64..4u64 {
+        let b = bs[pos]; pos += 1
+        let d: u32 = if b >= '0' && b <= '9' { (b - '0').to_u32() }
+            else if b >= 'a' && b <= 'f' { (b - 'a' + 10u8).to_u32() }
+            else if b >= 'A' && b <= 'F' { (b - 'A' + 10u8).to_u32() }
+            else { fail .Syntax { line, msg: "invalid hex digit in \\u escape" } }
+        acc = (acc << 4) | d
+    }
+    acc
+}
+
+priv fn parse_jstr(bs: [u8], mut pos: u64, line: u64) -> str fails { WireErr } {
+    if pos >= bs.len() || bs[pos] != '"' { fail .Syntax { line, msg: "expected `\"`" } }
+    pos += 1
+    let out = ""
+    while pos < bs.len() {
+        let b = bs[pos]
+        if b == '"' { pos += 1; return out }
+        if b == '\\' {
+            pos += 1
+            if pos >= bs.len() { fail .Syntax { line, msg: "unterminated escape" } }
+            let e = bs[pos]; pos += 1
+            if e == '"' { out.push_byte('"') }
+            else if e == '\\' { out.push_byte('\\') }
+            else if e == '/' { out.push_byte('/') }
+            else if e == 'b' { out.push_byte(8u8) }
+            else if e == 'f' { out.push_byte(12u8) }
+            else if e == 'n' { out.push_byte('\n') }
+            else if e == 'r' { out.push_byte('\r') }
+            else if e == 't' { out.push_byte('\t') }
+            else if e == 'u' {
+                let u1 = parse_hex4(bs, mut pos, line)?
+                if u1 >= 0xd800 && u1 <= 0xdbff {
+                    if pos + 2 > bs.len() || bs[pos] != '\\' || bs[pos + 1] != 'u' {
+                        fail .Syntax { line, msg: "unpaired high surrogate" }
+                    }
+                    pos += 2
+                    let u2 = parse_hex4(bs, mut pos, line)?
+                    if u2 < 0xdc00 || u2 > 0xdfff { fail .Syntax { line, msg: "invalid low surrogate" } }
+                    let cp = 0x10000u32 + (((u1 - 0xd800) << 10) | (u2 - 0xdc00))
+                    push_utf8(mut out, cp)
+                } else if u1 >= 0xdc00 && u1 <= 0xdfff {
+                    fail .Syntax { line, msg: "unpaired low surrogate" }
+                } else {
+                    push_utf8(mut out, u1)
+                }
+            } else {
+                fail .Syntax { line, msg: "invalid escape" }
+            }
+        } else if b < 0x20 {
+            fail .Syntax { line, msg: "unescaped control byte in string" }
+        } else if b < 0x80 {
+            out.push_byte(b); pos += 1
+        } else {
+            // Validate UTF-8 sequence inline.
+            let need: u64 = if (b & 0xe0u8) == 0xc0u8 { 2 }
+                else if (b & 0xf0u8) == 0xe0u8 { 3 }
+                else if (b & 0xf8u8) == 0xf0u8 { 4 }
+                else { fail .Syntax { line, msg: "invalid UTF-8 lead byte" } }
+            if pos + need > bs.len() { fail .Syntax { line, msg: "truncated UTF-8" } }
+            for k in 1..need {
+                if (bs[pos + k] & 0xc0u8) != 0x80u8 { fail .Syntax { line, msg: "invalid UTF-8 continuation" } }
+            }
+            let cp: u32 = if need == 2 {
+                ((b.to_u32() & 0x1f) << 6) | (bs[pos + 1].to_u32() & 0x3f)
+            } else if need == 3 {
+                ((b.to_u32() & 0x0f) << 12) | ((bs[pos + 1].to_u32() & 0x3f) << 6) | (bs[pos + 2].to_u32() & 0x3f)
+            } else {
+                ((b.to_u32() & 0x07) << 18) | ((bs[pos + 1].to_u32() & 0x3f) << 12) | ((bs[pos + 2].to_u32() & 0x3f) << 6) | (bs[pos + 3].to_u32() & 0x3f)
+            }
+            if (need == 2 && cp < 0x80) || (need == 3 && (cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff))) || (need == 4 && (cp < 0x10000 || cp > 0x10ffff)) {
+                fail .Syntax { line, msg: "overlong/surrogate UTF-8" }
+            }
+            std.text.push_scalar(mut out, cp)
+            pos += need
+        }
+    }
+    fail .Syntax { line, msg: "unterminated string" }
+}
+
+priv fn parse_jval(bs: [u8], mut pos: u64, line: u64, depth: u32) -> JVal fails { WireErr } {
+    if depth > 32 { fail .Syntax { line, msg: "JSON nesting depth > 32" } }
+    skip_ws(bs, mut pos)
+    if pos >= bs.len() { fail .Syntax { line, msg: "unexpected end of line" } }
+    let b = bs[pos]
+    if b == '"' { return .Str { v: parse_jstr(bs, mut pos, line)? } }
+    if b == '{' {
+        pos += 1
+        skip_ws(bs, mut pos)
+        let fields: Vec<(str, JVal)> = []
+        if pos < bs.len() && bs[pos] == '}' { pos += 1; return .Obj { fields } }
+        loop () {
+            skip_ws(bs, mut pos)
+            let k = parse_jstr(bs, mut pos, line)?
+            for (ek, _) in fields {
+                if ek == k { fail .Syntax { line, msg: "duplicate JSON key `$k`" } }
+            }
+            skip_ws(bs, mut pos)
+            if pos >= bs.len() || bs[pos] != ':' { fail .Syntax { line, msg: "expected `:`" } }
+            pos += 1
+            let v = parse_jval(bs, mut pos, line, depth + 1)?
+            fields.push((k, v))
+            skip_ws(bs, mut pos)
+            if pos >= bs.len() { fail .Syntax { line, msg: "unterminated object" } }
+            if bs[pos] == '}' { pos += 1; break }
+            if bs[pos] != ',' { fail .Syntax { line, msg: "expected `,` or `}`" } }
+            pos += 1
+        }
+        return .Obj { fields }
+    }
+    if b == '[' {
+        pos += 1
+        skip_ws(bs, mut pos)
+        let items: Vec<JVal> = []
+        if pos < bs.len() && bs[pos] == ']' { pos += 1; return .Arr { items } }
+        loop () {
+            items.push(parse_jval(bs, mut pos, line, depth + 1)?)
+            skip_ws(bs, mut pos)
+            if pos >= bs.len() { fail .Syntax { line, msg: "unterminated array" } }
+            if bs[pos] == ']' { pos += 1; break }
+            if bs[pos] != ',' { fail .Syntax { line, msg: "expected `,` or `]`" } }
+            pos += 1
+        }
+        return .Arr { items }
+    }
+    if b >= '0' && b <= '9' {
+        if b == '0' && pos + 1 < bs.len() && bs[pos + 1] >= '0' && bs[pos + 1] <= '9' {
+            fail .Syntax { line, msg: "leading zero in integer" }
+        }
+        let acc: u64 = 0
+        while pos < bs.len() && bs[pos] >= '0' && bs[pos] <= '9' {
+            let d = (bs[pos] - '0').to_u64()
+            if acc > (std.u64.MAX - d) / 10 { fail .Syntax { line, msg: "integer overflows u64" } }
+            acc = acc * 10 + d
+            pos += 1
+        }
+        if pos < bs.len() && (bs[pos] == '.' || bs[pos] == 'e' || bs[pos] == 'E') {
+            fail .Syntax { line, msg: "floats not allowed in export format" }
+        }
+        return .Uint { v: acc }
+    }
+    if pos + 4 <= bs.len() && bs[pos] == 't' && bs[pos+1] == 'r' && bs[pos+2] == 'u' && bs[pos+3] == 'e' {
+        pos += 4; return .Bool { v: true }
+    }
+    if pos + 5 <= bs.len() && bs[pos] == 'f' && bs[pos+1] == 'a' && bs[pos+2] == 'l' && bs[pos+3] == 's' && bs[pos+4] == 'e' {
+        pos += 5; return .Bool { v: false }
+    }
+    if pos + 4 <= bs.len() && bs[pos] == 'n' && bs[pos+1] == 'u' && bs[pos+2] == 'l' && bs[pos+3] == 'l' {
+        pos += 4; return .Null
+    }
+    fail .Syntax { line, msg: "unexpected token" }
+}
+
+priv fn parse_line_obj(bs: [u8], line: u64) -> JVal fails { WireErr } {
+    let pos: u64 = 0
+    let v = parse_jval(bs, mut pos, line, 0)?
+    skip_ws(bs, mut pos)
+    if pos != bs.len() { fail .Syntax { line, msg: "trailing bytes after JSON object" } }
+    if !(v is .Obj { .. }) { fail .Syntax { line, msg: "expected top-level JSON object" } }
+    v
+}
+
+priv fn parse_bi(s: str, line: u64) -> BinderInfo fails { WireErr } {
+    if s == "default" { .Default }
+    else if s == "implicit" { .Implicit }
+    else if s == "strictImplicit" { .StrictImplicit }
+    else if s == "instImplicit" { .InstImplicit }
+    else { fail .Syntax { line, msg: "unknown binderInfo `$s`" } }
+}
+
+priv fn parse_hints(jv: JVal, line: u64) -> ReducibilityHints fails { WireErr } {
+    match jv {
+        .Str { v } => {
+            if v == "opaque" { .Opaque }
+            else if v == "abbrev" { .Abbrev }
+            else { fail .Syntax { line, msg: "unknown hints `$v`" } }
+        }
+        .Obj { .. } => .Regular { height: j_u32(jv, "regular", line)? }
+        _ => fail .Syntax { line, msg: "invalid hints" }
+    }
+}
+
+priv fn parse_safety(s: str, line: u64) -> DefSafety fails { WireErr } {
+    if s == "safe" { .Safe }
+    else if s == "partial" { .Partial }
+    else if s == "unsafe" { .Unsafe }
+    else { fail .Syntax { line, msg: "unknown safety `$s`" } }
+}
+
+priv fn parse_nat_dec(s: str, line: u64, max_bits: u64) -> std.bigint.BigInt fails { WireErr } {
+    let bs: [u8] = s
+    if bs.len() == 0 { fail .Syntax { line, msg: "empty natVal" } }
+    for b in bs {
+        if b < '0' || b > '9' { fail .Syntax { line, msg: "non-digit in natVal" } }
+    }
+    // 1 decimal digit <= 4 bits; quick guard before BigInt.parse.
+    if bs.len() > max_bits / 3 + 2 {
+        fail .Unsupported { line, msg: "natVal exceeds max_nat_bits" }
+    }
+    let v = std.bigint.BigInt.parse(s) catch { std.Malformed => fail .Syntax { line, msg: "malformed natVal" } }
+    if v.bit_len() > max_bits { fail .Unsupported { line, msg: "natVal exceeds max_nat_bits" } }
+    v
+}
+
+priv fn lookup_name(tbl: [NameId], idx: u64, line: u64) -> NameId fails { WireErr } {
+    if idx >= tbl.len() { fail .Syntax { line, msg: "name index $idx out of range" } }
+    tbl[idx]
+}
+
+priv fn lookup_level(tbl: [LevelId], idx: u64, line: u64) -> LevelId fails { WireErr } {
+    if idx >= tbl.len() { fail .Syntax { line, msg: "level index $idx out of range" } }
+    tbl[idx]
+}
+
+priv fn lookup_expr(tbl: [ExprId], idx: u64, line: u64) -> ExprId fails { WireErr } {
+    if idx >= tbl.len() { fail .Syntax { line, msg: "expr index $idx out of range" } }
+    tbl[idx]
+}
+
+priv fn lookup_names(tbl: [NameId], idxs: [u64], line: u64) -> Vec<NameId> fails { WireErr } {
+    let out: Vec<NameId> = []
+    for i in idxs { out.push(lookup_name(tbl, i, line)?) }
+    out
+}
+
+priv fn kerr(line: u64, decl: str, move err: KernelErr) -> WireErr {
+    WireErr.Kernel { line, decl: decl.clone(), err }
+}
+
+/// Import and kernel-check a `lean4export` v3.1.0 NDJSON byte stream into `env`.
+pub fn import_ndjson_into(
+    mut env: Env,
+    bytes: [u8],
+    options: ImportOptions,
+    mut budget: Budget,
+) -> ImportReport fails { WireErr } {
+    let names: Vec<NameId> = [NAME_ANON]
+    let levels: Vec<LevelId> = [LEVEL_ZERO]
+    let exprs: Vec<ExprId> = []
+    let rep = ImportReport {
+        lines: 0, format_version: "", lean_version: "",
+        axioms: 0, defs: 0, thms: 0, opaques: 0, inductives: 0, quot_decls: 0,
+        used_nat_reduce: false, used_unpinned_nat: false, steps: 0,
+    }
+    let s0 = budget.steps
+    let cap = if budget.max_nat_bits > MAX_NAT_BITS_HARD { MAX_NAT_BITS_HARD } else { budget.max_nat_bits }
+    let pos: u64 = 0
+    let line_no: u64 = 0
+    let saw_meta = false
+    let n = bytes.len()
+    while pos < n {
+        let start = pos
+        while pos < n && bytes[pos] != '\n' { pos += 1 }
+        let end = if pos > start && bytes[pos - 1] == '\r' { pos - 1 } else { pos }
+        if pos < n { pos += 1 }
+        line_no += 1
+        if end == start { continue }
+        rep.lines += 1
+        let obj = parse_line_obj(bytes[start..end], line_no)?
+
+        if obj.has("meta") {
+            if saw_meta || rep.lines != 1 { fail .Syntax { line: line_no, msg: "unexpected `meta` line" } }
+            saw_meta = true
+            let m = j_req(obj, "meta", line_no)?
+            let fmt = j_req(m, "format", line_no)?
+            let fv = j_str(fmt, "version", line_no)?
+            if fv != "3.1.0" && fv != "3.0.0" {
+                fail .Unsupported { line: line_no, msg: "unsupported lean4export format version `$fv` (expected 3.1.0)" }
+            }
+            rep.format_version = fv
+            if m.get("lean") is .Some(lm) {
+                if lm.get("version") is .Some(.Str { v }) { rep.lean_version = v }
+            }
+            continue
+        }
+        if !saw_meta { fail .Syntax { line: line_no, msg: "missing initial `meta` header line" } }
+
+        if obj.has("in") {
+            let idx = j_u64(obj, "in", line_no)?
+            if idx != names.len() { fail .Syntax { line: line_no, msg: "non-sequential `in` index $idx (expected ${names.len()})" } }
+            let nid = if obj.get("str") is .Some(so) {
+                let pre = lookup_name(names.view_of(), j_u64(so, "pre", line_no)?, line_no)?
+                let s = j_str(so, "str", line_no)?
+                env.arena.name_str(pre, s)
+            } else if obj.get("num") is .Some(no) {
+                let pre = lookup_name(names.view_of(), j_u64(no, "pre", line_no)?, line_no)?
+                let k = j_u64(no, "i", line_no)?
+                env.arena.name_num(pre, k)
+            } else {
+                fail .Syntax { line: line_no, msg: "invalid name node" }
+            }
+            names.push(nid)
+        } else if obj.has("il") {
+            let idx = j_u64(obj, "il", line_no)?
+            if idx != levels.len() { fail .Syntax { line: line_no, msg: "non-sequential `il` index $idx (expected ${levels.len()})" } }
+            let lid = if obj.has("succ") {
+                let l = lookup_level(levels.view_of(), j_u64(obj, "succ", line_no)?, line_no)?
+                env.arena.mk_succ(l)
+            } else if obj.has("max") {
+                let arr = j_u64_arr(obj, "max", line_no)?
+                if arr.len() != 2 { fail .Syntax { line: line_no, msg: "`max` expects 2 elements" } }
+                let a = lookup_level(levels.view_of(), arr[0], line_no)?
+                let b = lookup_level(levels.view_of(), arr[1], line_no)?
+                env.arena.mk_max_raw(a, b)
+            } else if obj.has("imax") {
+                let arr = j_u64_arr(obj, "imax", line_no)?
+                if arr.len() != 2 { fail .Syntax { line: line_no, msg: "`imax` expects 2 elements" } }
+                let a = lookup_level(levels.view_of(), arr[0], line_no)?
+                let b = lookup_level(levels.view_of(), arr[1], line_no)?
+                env.arena.mk_imax_raw(a, b)
+            } else if obj.has("param") {
+                let nm = lookup_name(names.view_of(), j_u64(obj, "param", line_no)?, line_no)?
+                env.arena.mk_param(nm)
+            } else {
+                fail .Syntax { line: line_no, msg: "invalid level node" }
+            }
+            levels.push(lid)
+        } else if obj.has("ie") {
+            let idx = j_u64(obj, "ie", line_no)?
+            if idx != exprs.len() { fail .Syntax { line: line_no, msg: "non-sequential `ie` index $idx (expected ${exprs.len()})" } }
+            let eid = parse_expr_node(mut env.arena, obj, names.view_of(), levels.view_of(), exprs.view_of(), options, cap, line_no)?
+            exprs.push(eid)
+        } else if obj.get("axiom") is .Some(ao) {
+            let nm = lookup_name(names.view_of(), j_u64(ao, "name", line_no)?, line_no)?
+            let lps = lookup_names(names.view_of(), j_u64_arr(ao, "levelParams", line_no)?.view_of(), line_no)?
+            let ty = lookup_expr(exprs.view_of(), j_u64(ao, "type", line_no)?, line_no)?
+            let is_u = j_bool(ao, "isUnsafe", line_no)?
+            let dn = env.arena.format_name(nm)
+            let rec = env.add_axiom(nm, move lps, ty, is_u, .All, mut budget) catch { e => fail kerr(line_no, dn, e) }
+            if rec.used_nat_reduce() { rep.used_nat_reduce = true }
+            if rec.used_unpinned_nat() { rep.used_unpinned_nat = true }
+            rep.axioms += 1
+        } else if obj.get("def") is .Some(do_) {
+            let nm = lookup_name(names.view_of(), j_u64(do_, "name", line_no)?, line_no)?
+            let lps = lookup_names(names.view_of(), j_u64_arr(do_, "levelParams", line_no)?.view_of(), line_no)?
+            let ty = lookup_expr(exprs.view_of(), j_u64(do_, "type", line_no)?, line_no)?
+            let val = lookup_expr(exprs.view_of(), j_u64(do_, "value", line_no)?, line_no)?
+            let hints = parse_hints(j_req(do_, "hints", line_no)?, line_no)?
+            let safety = parse_safety(j_str(do_, "safety", line_no)?, line_no)?
+            let dn = env.arena.format_name(nm)
+            let rec = env.add_def(nm, move lps, ty, val, hints, safety, .All, mut budget) catch { e => fail kerr(line_no, dn, e) }
+            if rec.used_nat_reduce() { rep.used_nat_reduce = true }
+            if rec.used_unpinned_nat() { rep.used_unpinned_nat = true }
+            rep.defs += 1
+        } else if obj.get("thm") is .Some(to_) {
+            let nm = lookup_name(names.view_of(), j_u64(to_, "name", line_no)?, line_no)?
+            let lps = lookup_names(names.view_of(), j_u64_arr(to_, "levelParams", line_no)?.view_of(), line_no)?
+            let ty = lookup_expr(exprs.view_of(), j_u64(to_, "type", line_no)?, line_no)?
+            let val = lookup_expr(exprs.view_of(), j_u64(to_, "value", line_no)?, line_no)?
+            let dn = env.arena.format_name(nm)
+            let rec = env.add_thm(nm, move lps, ty, val, .All, mut budget) catch { e => fail kerr(line_no, dn, e) }
+            if rec.used_nat_reduce() { rep.used_nat_reduce = true }
+            if rec.used_unpinned_nat() { rep.used_unpinned_nat = true }
+            rep.thms += 1
+        } else if obj.get("opaque") is .Some(oo) {
+            let nm = lookup_name(names.view_of(), j_u64(oo, "name", line_no)?, line_no)?
+            let lps = lookup_names(names.view_of(), j_u64_arr(oo, "levelParams", line_no)?.view_of(), line_no)?
+            let ty = lookup_expr(exprs.view_of(), j_u64(oo, "type", line_no)?, line_no)?
+            let val = lookup_expr(exprs.view_of(), j_u64(oo, "value", line_no)?, line_no)?
+            let is_u = j_bool(oo, "isUnsafe", line_no)?
+            let dn = env.arena.format_name(nm)
+            let rec = env.add_opaque(nm, move lps, ty, val, is_u, .All, mut budget) catch { e => fail kerr(line_no, dn, e) }
+            if rec.used_nat_reduce() { rep.used_nat_reduce = true }
+            if rec.used_unpinned_nat() { rep.used_unpinned_nat = true }
+            rep.opaques += 1
+        } else if obj.get("quot") is .Some(qo) {
+            let nm = lookup_name(names.view_of(), j_u64(qo, "name", line_no)?, line_no)?
+            let lps = lookup_names(names.view_of(), j_u64_arr(qo, "levelParams", line_no)?.view_of(), line_no)?
+            let ty = lookup_expr(exprs.view_of(), j_u64(qo, "type", line_no)?, line_no)?
+            let dn = env.arena.format_name(nm)
+            env.add_quot() catch { e => fail kerr(line_no, dn, e) }
+            if options.verify_exported_quot {
+                let .Some(ci_idx) = env.consts.find_idx(nm) else {
+                    fail .Mismatch { line: line_no, msg: "unknown quot constant `$dn`" }
+                }
+                let ci = env.consts.entry(ci_idx)
+                if !(ci.kind is .Quot { .. }) || ci.lparams != lps || !env.arena.alpha_eq(ci.ty, ty) {
+                    fail .Mismatch { line: line_no, msg: "exported quot `$dn` disagrees with kernel-derived `Quot`" }
+                }
+            }
+            rep.quot_decls += 1
+        } else if obj.get("inductive") is .Some(io) {
+            import_inductive(mut env, io, names.view_of(), exprs.view_of(), options, line_no, mut budget)?
+            rep.inductives += 1
+        } else {
+            fail .Syntax { line: line_no, msg: "unknown NDJSON record kind" }
+        }
+    }
+    if !saw_meta { fail .Syntax { line: 0, msg: "empty NDJSON (missing `meta` header)" } }
+    rep.steps = budget.steps - s0
+    rep
+}
+
+priv fn parse_expr_node(
+    mut a: Arena,
+    obj: JVal,
+    names: [NameId],
+    levels: [LevelId],
+    exprs: [ExprId],
+    opts: ImportOptions,
+    max_nat_bits: u64,
+    line: u64,
+) -> ExprId fails { WireErr } {
+    if obj.has("bvar") {
+        let i = j_u32(obj, "bvar", line)?
+        return a.mk_bvar(i) catch { e => fail kerr(line, "<bvar>", e) }
+    }
+    if obj.has("sort") {
+        let l = lookup_level(levels, j_u64(obj, "sort", line)?, line)?
+        return a.mk_sort(l) catch { e => fail kerr(line, "<sort>", e) }
+    }
+    if obj.get("const") is .Some(co) {
+        let nm = lookup_name(names, j_u64(co, "name", line)?, line)?
+        let uidxs = j_u64_arr(co, "us", line)?
+        let us: Vec<LevelId> = []
+        for ui in uidxs { us.push(lookup_level(levels, ui, line)?) }
+        return a.mk_const(nm, us.view_of()) catch { e => fail kerr(line, "<const>", e) }
+    }
+    if obj.get("app") is .Some(ao) {
+        let f = lookup_expr(exprs, j_u64(ao, "fn", line)?, line)?
+        let x = lookup_expr(exprs, j_u64(ao, "arg", line)?, line)?
+        return a.mk_app(f, x) catch { e => fail kerr(line, "<app>", e) }
+    }
+    if obj.get("lam") is .Some(lo) {
+        let nm = lookup_name(names, j_u64(lo, "name", line)?, line)?
+        let ty = lookup_expr(exprs, j_u64(lo, "type", line)?, line)?
+        let bd = lookup_expr(exprs, j_u64(lo, "body", line)?, line)?
+        let bi = parse_bi(j_str(lo, "binderInfo", line)?, line)?
+        return a.mk_lam(nm, ty, bd, bi) catch { e => fail kerr(line, "<lam>", e) }
+    }
+    if obj.get("forallE") is .Some(po) {
+        let nm = lookup_name(names, j_u64(po, "name", line)?, line)?
+        let ty = lookup_expr(exprs, j_u64(po, "type", line)?, line)?
+        let bd = lookup_expr(exprs, j_u64(po, "body", line)?, line)?
+        let bi = parse_bi(j_str(po, "binderInfo", line)?, line)?
+        return a.mk_pi(nm, ty, bd, bi) catch { e => fail kerr(line, "<forallE>", e) }
+    }
+    if obj.get("letE") is .Some(lo) {
+        let nm = lookup_name(names, j_u64(lo, "name", line)?, line)?
+        let ty = lookup_expr(exprs, j_u64(lo, "type", line)?, line)?
+        let vl = lookup_expr(exprs, j_u64(lo, "value", line)?, line)?
+        let bd = lookup_expr(exprs, j_u64(lo, "body", line)?, line)?
+        return a.mk_let(nm, ty, vl, bd) catch { e => fail kerr(line, "<letE>", e) }
+    }
+    if obj.get("proj") is .Some(po) {
+        let tn = lookup_name(names, j_u64(po, "typeName", line)?, line)?
+        let idx = j_u32(po, "idx", line)?
+        let st = lookup_expr(exprs, j_u64(po, "struct", line)?, line)?
+        return a.mk_proj(tn, idx, st) catch { e => fail kerr(line, "<proj>", e) }
+    }
+    if obj.has("natVal") {
+        let v = parse_nat_dec(j_str(obj, "natVal", line)?, line, max_nat_bits)?
+        return a.mk_nat_lit(v) catch { e => fail kerr(line, "<natVal>", e) }
+    }
+    if obj.has("strVal") {
+        let s = j_str(obj, "strVal", line)?
+        return a.mk_str_lit(s) catch { e => fail kerr(line, "<strVal>", e) }
+    }
+    if obj.get("mdata") is .Some(mo) {
+        if !opts.allow_mdata { fail .Unsupported { line, msg: "`mdata` rejected in strict import" } }
+        return lookup_expr(exprs, j_u64(mo, "expr", line)?, line)?
+    }
+    fail .Syntax { line, msg: "unknown expr node kind" }
+}
+
+priv fn import_inductive(
+    mut env: Env,
+    io: JVal,
+    names: [NameId],
+    exprs: [ExprId],
+    opts: ImportOptions,
+    line: u64,
+    mut budget: Budget,
+) fails { WireErr } {
+    let .Arr { items: t_items } = j_req(io, "types", line)? else { fail .Syntax { line, msg: "`types` must be array" } }
+    let .Arr { items: c_items } = j_req(io, "ctors", line)? else { fail .Syntax { line, msg: "`ctors` must be array" } }
+    let .Arr { items: r_items } = j_req(io, "recs", line)? else { fail .Syntax { line, msg: "`recs` must be array" } }
+    if t_items.len() == 0 { fail .Syntax { line, msg: "empty inductive `types`" } }
+
+    // Index exported constructors by name.
+    let ctor_map: Map<u32, (NameId, ExprId, bool)> = Map.new()
+    for ci in c_items {
+        let cn = lookup_name(names, j_u64(ci, "name", line)?, line)?
+        let ind = lookup_name(names, j_u64(ci, "induct", line)?, line)?
+        let cty = lookup_expr(exprs, j_u64(ci, "type", line)?, line)?
+        let cu = j_bool(ci, "isUnsafe", line)?
+        if ctor_map.contains(cn.raw) { fail .Syntax { line, msg: "duplicate ctor in inductive block" } }
+        ctor_map.insert(cn.raw, (ind, cty, cu))
+    }
+
+    let lparams = lookup_names(names, j_u64_arr(t_items[0], "levelParams", line)?.view_of(), line)?
+    let num_params = j_u32(t_items[0], "numParams", line)?
+    let any_unsafe = false
+    let specs: Vec<IndTypeSpec> = []
+    let total_ctors: u64 = 0
+    for ti in t_items {
+        let tn = lookup_name(names, j_u64(ti, "name", line)?, line)?
+        let tlps = lookup_names(names, j_u64_arr(ti, "levelParams", line)?.view_of(), line)?
+        if tlps != lparams { fail .Syntax { line, msg: "mismatched levelParams in mutual inductive" } }
+        if j_u32(ti, "numParams", line)? != num_params { fail .Syntax { line, msg: "mismatched numParams in mutual inductive" } }
+        let _ = j_u32(ti, "numNested", line)?
+        if j_bool(ti, "isUnsafe", line)? { any_unsafe = true }
+        let tty = lookup_expr(exprs, j_u64(ti, "type", line)?, line)?
+        let cnames = lookup_names(names, j_u64_arr(ti, "ctors", line)?.view_of(), line)?
+        let cs: Vec<CtorSpec> = []
+        for cn in cnames {
+            let .Some((cind, cty, cu)) = ctor_map.lookup(cn.raw) else {
+                fail .Syntax { line, msg: "missing ctor `${env.arena.format_name(cn)}` in `ctors`" }
+            }
+            if cind != tn { fail .Syntax { line, msg: "ctor `${env.arena.format_name(cn)}` wrong `induct`" } }
+            if cu { any_unsafe = true }
+            cs.push(CtorSpec { name: cn, ty: cty })
+            total_ctors += 1
+        }
+        specs.push(IndTypeSpec { name: tn, ty: tty, ctors: move cs })
+    }
+    if total_ctors != c_items.len() {
+        fail .Syntax { line, msg: "unreferenced constructor(s) in inductive block" }
+    }
+    let head_name = env.arena.format_name(specs[0].name)
+    env.add_inductive(move lparams, num_params, specs.view_of(), any_unsafe, .All, mut budget) catch {
+        e => fail kerr(line, head_name, e)
+    }
+
+    if opts.verify_exported_recs {
+        let derived_nn: u64 = match env.consts.find_idx(specs[0].name) {
+            .Some(fi) => match env.consts.entry(fi).kind { .Inductive { num_nested, .. } => num_nested.to_u64(), _ => 0 }
+            .None => 0
+        }
+        let want_recs = specs.len() + derived_nn
+        if r_items.len() != want_recs {
+            fail .Mismatch { line, msg: "inductive `$head_name`: exported ${r_items.len()} recs, derived $want_recs" }
+        }
+        for ri in r_items {
+            let rn = lookup_name(names, j_u64(ri, "name", line)?, line)?
+            let rname = env.arena.format_name(rn)
+            let .Some(idx) = env.consts.find_idx(rn) else {
+                fail .Mismatch { line, msg: "exported rec `$rname` was not derived by kernel" }
+            }
+            let rci = env.consts.entry(idx)
+            let .Rec { num_params: dp, num_indices: di, num_motives: dm, num_minors: dn, rules: drules, is_k: dk, .. } = rci.kind else {
+                fail .Mismatch { line, msg: "`$rname` is not a derived recursor" }
+            }
+            let rlps = lookup_names(names, j_u64_arr(ri, "levelParams", line)?.view_of(), line)?
+            let rty = lookup_expr(exprs, j_u64(ri, "type", line)?, line)?
+            let rk = j_bool(ri, "k", line)?
+            if rci.lparams != rlps || dp != j_u32(ri, "numParams", line)? || di != j_u32(ri, "numIndices", line)?
+                || dm != j_u32(ri, "numMotives", line)? || dn != j_u32(ri, "numMinors", line)? || dk != rk {
+                fail .Mismatch { line, msg: "exported rec `$rname` header/k/lparams disagree with kernel" }
+            }
+            let rci_ty = rci.ty
+            let drules_c = drules.clone()
+            let rlps_c = rlps.clone()
+            if !env.arena.alpha_eq(rci_ty, rty) {
+                let rtc = Checker.new(rlps_c.clone(), .All)
+                let ok_ty = (try {
+                    let _ = rtc.check(env.consts, mut env.arena, mut budget, rty)?
+                    rtc.is_def_eq(env.consts, mut env.arena, mut budget, rci_ty, rty)?
+                })
+                if !(ok_ty is .Ok(true)) {
+                    let got_s = format_expr(env.arena, rci_ty, 16)
+                    let exp_s = format_expr(env.arena, rty, 16)
+                    fail .Mismatch { line, msg: "exported rec `$rname` type disagrees:\n  derived:  $got_s\n  exported: $exp_s" }
+                }
+            }
+            let .Arr { items: erules } = j_req(ri, "rules", line)? else { fail .Syntax { line, msg: "`rules` must be array" } }
+            if erules.len() != drules_c.len() {
+                fail .Mismatch { line, msg: "exported rec `$rname` rule count disagrees" }
+            }
+            for k in 0..erules.len() {
+                let ec = lookup_name(names, j_u64(erules[k], "ctor", line)?, line)?
+                let enf = j_u32(erules[k], "nfields", line)?
+                let erhs = lookup_expr(exprs, j_u64(erules[k], "rhs", line)?, line)?
+                if ec != drules_c[k].ctor || enf != drules_c[k].nfields {
+                    fail .Mismatch { line, msg: "exported rec `$rname` rule #$k ctor/nfields disagrees with kernel" }
+                }
+                if !env.arena.alpha_eq(drules_c[k].rhs, erhs) {
+                    let rtc = Checker.new(rlps_c.clone(), .All)
+                    let ok_r = try {
+                        let _ = rtc.check(env.consts, mut env.arena, mut budget, erhs)?
+                        rtc.is_def_eq(env.consts, mut env.arena, mut budget, drules_c[k].rhs, erhs)?
+                    }
+                    if !(ok_r is .Ok(true)) {
+                        fail .Mismatch { line, msg: "exported rec `$rname` rule #$k rhs disagrees with kernel" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- Canonical `lean4export` v3.1.0 NDJSON emitter ---
+
+pub fn json_push_str(mut out: str, s: str) {
+    let hex: [u8] = "0123456789abcdef"
+    let bs: [u8] = s
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < bs.len() {
+        let b = bs[i]
+        if b == '"' { out.push("\\\""); i += 1 }
+        else if b == '\\' { out.push("\\\\"); i += 1 }
+        else if b == '\n' { out.push("\\n"); i += 1 }
+        else if b == '\r' { out.push("\\r"); i += 1 }
+        else if b == '\t' { out.push("\\t"); i += 1 }
+        else if b < 0x20 {
+            out.push("\\u00")
+            out.push_byte(hex[(b >> 4).to_u64()] & 0x7fu8)
+            out.push_byte(hex[(b & 0x0fu8).to_u64()] & 0x7fu8)
+            i += 1
+        } else if b < 0x80 {
+            out.push_byte(b)
+            i += 1
+        } else {
+            let start = i
+            while i < bs.len() && bs[i] >= 0x80 { i += 1 }
+            out.push(std.text.from_utf8_lossy(bs[start..i]))
+        }
+    }
+    out.push_byte('"')
+}
+
+priv struct Emitter {
+    pub names: Map<u32, u64>,
+    pub levels: Map<u32, u64>,
+    pub exprs: Map<u32, u64>,
+    pub emitted_consts: Set<u32>,
+    pub next_name: u64,
+    pub next_level: u64,
+    pub next_expr: u64,
+    pub out: str,
+}
+
+priv fn Emitter.new() -> Emitter {
+    let em = Emitter {
+        names: Map.new(), levels: Map.new(), exprs: Map.new(),
+        emitted_consts: Set.new(), next_name: 1, next_level: 1, next_expr: 0, out: "",
+    }
+    em.names.insert(NAME_ANON.raw, 0)
+    em.levels.insert(LEVEL_ZERO.raw, 0)
+    em
+}
+
+priv fn Emitter.dump_name(mut em: Emitter, a: Arena, n0: NameId) -> u64 {
+    if em.names.lookup(n0.raw) is .Some(i) { return i }
+    let chain: Vec<NameId> = []
+    let cur = n0
+    while !em.names.contains(cur.raw) {
+        chain.push(cur)
+        cur = match a.names[cur.raw.to_u64()] { .Str { pre, .. } | .Num { pre, .. } => pre, .Anon => NAME_ANON }
+    }
+    let k = chain.len()
+    while k > 0 {
+        k -= 1
+        let n = chain[k]
+        let id = em.next_name; em.next_name += 1
+        match a.names[n.raw.to_u64()] {
+            .Str { pre, s } => {
+                let pi = em.names.lookup(pre.raw) ?? 0
+                em.out.push("{\"in\":$id,\"str\":{\"pre\":$pi,\"str\":")
+                json_push_str(mut em.out, s)
+                em.out.push("}}\n")
+            }
+            .Num { pre, n: v } => {
+                let pi = em.names.lookup(pre.raw) ?? 0
+                em.out.push("{\"in\":$id,\"num\":{\"i\":$v,\"pre\":$pi}}\n")
+            }
+            .Anon => ()
+        }
+        em.names.insert(n.raw, id)
+    }
+    em.names.lookup(n0.raw) ?? 0
+}
+
+priv fn Emitter.dump_level(mut em: Emitter, a: Arena, l0: LevelId) -> u64 {
+    if em.levels.lookup(l0.raw) is .Some(i) { return i }
+    let stack: Vec<(LevelId, bool)> = [(l0, false)]
+    while stack.len() > 0 {
+        let (l, done) = stack.pop() catch { std.NotFound => break }
+        if em.levels.contains(l.raw) { continue }
+        let nd = a.levels[l.raw.to_u64()]
+        if !done {
+            match nd {
+                .Succ { l: x } => { stack.push((l, true)); stack.push((x, false)); continue }
+                .Max { a: x, b: y } | .IMax { a: x, b: y } => { stack.push((l, true)); stack.push((y, false)); stack.push((x, false)); continue }
+                _ => ()
+            }
+        }
+        let id = em.next_level; em.next_level += 1
+        match nd {
+            .Zero => ()
+            .Succ { l: x } => { let xi = em.levels.lookup(x.raw) ?? 0; em.out.push("{\"il\":$id,\"succ\":$xi}\n") }
+            .Max { a: x, b: y } => { let xi = em.levels.lookup(x.raw) ?? 0; let yi = em.levels.lookup(y.raw) ?? 0; em.out.push("{\"il\":$id,\"max\":[$xi,$yi]}\n") }
+            .IMax { a: x, b: y } => { let xi = em.levels.lookup(x.raw) ?? 0; let yi = em.levels.lookup(y.raw) ?? 0; em.out.push("{\"il\":$id,\"imax\":[$xi,$yi]}\n") }
+            .Param { name } => { let ni = em.dump_name(a, name); em.out.push("{\"il\":$id,\"param\":$ni}\n") }
+        }
+        em.levels.insert(l.raw, id)
+    }
+    em.levels.lookup(l0.raw) ?? 0
+}
+
+priv fn bi_str(bi: BinderInfo) -> str {
+    match bi { .Default => "default", .Implicit => "implicit", .StrictImplicit => "strictImplicit", .InstImplicit => "instImplicit" }
+}
+
+priv fn push_u64_arr(mut out: str, xs: [u64]) {
+    out.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push("${xs[i]}")
+    }
+    out.push_byte(']')
+}
+
+priv fn Emitter.dump_expr(mut em: Emitter, a: Arena, e0: ExprId) -> u64 {
+    if em.exprs.lookup(e0.raw) is .Some(i) { return i }
+    let stack: Vec<(ExprId, bool)> = [(e0, false)]
+    while stack.len() > 0 {
+        let (e, done) = stack.pop() catch { std.NotFound => break }
+        if em.exprs.contains(e.raw) { continue }
+        let nd = a.node(e)
+        if !done {
+            match nd {
+                .App { fn_e, arg } => { stack.push((e, true)); stack.push((arg, false)); stack.push((fn_e, false)); continue }
+                .Lam { ty, body, .. } | .Pi { ty, body, .. } => { stack.push((e, true)); stack.push((body, false)); stack.push((ty, false)); continue }
+                .Let { ty, val, body, .. } => { stack.push((e, true)); stack.push((body, false)); stack.push((val, false)); stack.push((ty, false)); continue }
+                .Proj { expr, .. } => { stack.push((e, true)); stack.push((expr, false)); continue }
+                _ => ()
+            }
+        }
+        // Emit any name/level deps before allocating `ie`.
+        let id = em.next_expr; em.next_expr += 1
+        match nd {
+            .BVar { idx } => em.out.push("{\"bvar\":$idx,\"ie\":$id}\n")
+            .FVar { .. } => ()
+            .Sort { lvl } => { let li = em.dump_level(a, lvl); em.out.push("{\"ie\":$id,\"sort\":$li}\n") }
+            .Const { name, levels_off, levels_len } => {
+                let ni = em.dump_name(a, name)
+                let us: Vec<u64> = []
+                for k in 0..levels_len.to_u64() { us.push(em.dump_level(a, a.level_pool[levels_off.to_u64() + k])) }
+                em.out.push("{\"const\":{\"name\":$ni,\"us\":")
+                push_u64_arr(mut em.out, us.view_of())
+                em.out.push("},\"ie\":$id}\n")
+            }
+            .App { fn_e, arg } => {
+                let fi = em.exprs.lookup(fn_e.raw) ?? 0; let ai = em.exprs.lookup(arg.raw) ?? 0
+                em.out.push("{\"app\":{\"arg\":$ai,\"fn\":$fi},\"ie\":$id}\n")
+            }
+            .Lam { name, ty, body, bi } => {
+                let ni = em.dump_name(a, name); let ti = em.exprs.lookup(ty.raw) ?? 0; let bi_e = em.exprs.lookup(body.raw) ?? 0
+                em.out.push("{\"ie\":$id,\"lam\":{\"binderInfo\":\"${bi_str(bi)}\",\"body\":$bi_e,\"name\":$ni,\"type\":$ti}}\n")
+            }
+            .Pi { name, ty, body, bi } => {
+                let ni = em.dump_name(a, name); let ti = em.exprs.lookup(ty.raw) ?? 0; let bi_e = em.exprs.lookup(body.raw) ?? 0
+                em.out.push("{\"forallE\":{\"binderInfo\":\"${bi_str(bi)}\",\"body\":$bi_e,\"name\":$ni,\"type\":$ti},\"ie\":$id}\n")
+            }
+            .Let { name, ty, val, body } => {
+                let ni = em.dump_name(a, name); let ti = em.exprs.lookup(ty.raw) ?? 0
+                let vi = em.exprs.lookup(val.raw) ?? 0; let bi_e = em.exprs.lookup(body.raw) ?? 0
+                em.out.push("{\"ie\":$id,\"letE\":{\"body\":$bi_e,\"name\":$ni,\"nondep\":false,\"type\":$ti,\"value\":$vi}}\n")
+            }
+            .Proj { type_name, idx, expr } => {
+                let ni = em.dump_name(a, type_name); let ei = em.exprs.lookup(expr.raw) ?? 0
+                em.out.push("{\"ie\":$id,\"proj\":{\"idx\":$idx,\"struct\":$ei,\"typeName\":$ni}}\n")
+            }
+            .NatLit { idx } => {
+                let s = a.nats[idx.to_u64()].to_str()
+                em.out.push("{\"ie\":$id,\"natVal\":\"$s\"}\n")
+            }
+            .StrLit { idx } => {
+                em.out.push("{\"ie\":$id,\"strVal\":")
+                json_push_str(mut em.out, a.strs[idx.to_u64()])
+                em.out.push("}\n")
+            }
+        }
+        em.exprs.insert(e.raw, id)
+    }
+    em.exprs.lookup(e0.raw) ?? 0
+}
+
+priv fn Emitter.dump_names(mut em: Emitter, a: Arena, ns: [NameId]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in ns { out.push(em.dump_name(a, n)) }
+    out
+}
+
+/// Export all declarations of `env` (in checked topological order) as `lean4export` v3.1.0 NDJSON.
+pub fn export_ndjson(env: Env) -> str {
+    let em = Emitter.new()
+    em.out.push("{\"meta\":{\"exporter\":{\"name\":\"blood-proof\",\"version\":\"3.1.0\"},\"format\":{\"version\":\"3.1.0\"},\"lean\":{\"githash\":\"\",\"version\":\"4.34.0-rc1\"}}}\n")
+    let a = env.arena
+    let ct = env.consts
+    for i in 0..ct.len() {
+        let ci = ct.entry(i)
+        if em.emitted_consts.contains(ci.name.raw) { continue }
+        match ci.kind {
+            .Axiom => {
+                let _ = em.emitted_consts.insert(ci.name.raw)
+                let ni = em.dump_name(a, ci.name)
+                let lps = em.dump_names(a, ci.lparams.view_of())
+                let ti = em.dump_expr(a, ci.ty)
+                em.out.push("{\"axiom\":{\"isUnsafe\":false,\"levelParams\":")
+                push_u64_arr(mut em.out, lps.view_of())
+                em.out.push(",\"name\":$ni,\"type\":$ti}}\n")
+            }
+            .Def { value, hints } => {
+                let _ = em.emitted_consts.insert(ci.name.raw)
+                let ni = em.dump_name(a, ci.name)
+                let lps = em.dump_names(a, ci.lparams.view_of())
+                let ti = em.dump_expr(a, ci.ty)
+                let vi = em.dump_expr(a, value)
+                let hs = match hints { .Opaque => "\"opaque\"", .Abbrev => "\"abbrev\"", .Regular { height } => "{\"regular\":$height}" }
+                em.out.push("{\"def\":{\"all\":[$ni],\"hints\":$hs,\"levelParams\":")
+                push_u64_arr(mut em.out, lps.view_of())
+                em.out.push(",\"name\":$ni,\"safety\":\"safe\",\"type\":$ti,\"value\":$vi}}\n")
+            }
+            .Thm { value } => {
+                let _ = em.emitted_consts.insert(ci.name.raw)
+                let ni = em.dump_name(a, ci.name)
+                let lps = em.dump_names(a, ci.lparams.view_of())
+                let ti = em.dump_expr(a, ci.ty)
+                let vi = em.dump_expr(a, value)
+                em.out.push("{\"thm\":{\"all\":[$ni],\"levelParams\":")
+                push_u64_arr(mut em.out, lps.view_of())
+                em.out.push(",\"name\":$ni,\"type\":$ti,\"value\":$vi}}\n")
+            }
+            .Opaque { value } => {
+                let _ = em.emitted_consts.insert(ci.name.raw)
+                let ni = em.dump_name(a, ci.name)
+                let lps = em.dump_names(a, ci.lparams.view_of())
+                let ti = em.dump_expr(a, ci.ty)
+                let vi = em.dump_expr(a, value)
+                em.out.push("{\"opaque\":{\"all\":[$ni],\"isUnsafe\":false,\"levelParams\":")
+                push_u64_arr(mut em.out, lps.view_of())
+                em.out.push(",\"name\":$ni,\"type\":$ti,\"value\":$vi}}\n")
+            }
+            .Quot { kind } => {
+                let _ = em.emitted_consts.insert(ci.name.raw)
+                let ni = em.dump_name(a, ci.name)
+                let lps = em.dump_names(a, ci.lparams.view_of())
+                let ti = em.dump_expr(a, ci.ty)
+                let ks = match kind { .Type => "type", .Ctor => "ctor", .Lift => "lift", .Ind => "ind" }
+                em.out.push("{\"quot\":{\"kind\":\"$ks\",\"levelParams\":")
+                push_u64_arr(mut em.out, lps.view_of())
+                em.out.push(",\"name\":$ni,\"type\":$ti}}\n")
+            }
+            .Inductive { all, .. } => {
+                // Pre-dump all primitive indices for the whole mutual block, then emit one JSON line.
+                let all_ids = em.dump_names(a, all.view_of())
+                let t_json = ""
+                let c_json = ""
+                let r_json = ""
+                for tn in all {
+                    let _ = em.emitted_consts.insert(tn.raw)
+                    let .Some(tidx) = ct.find_idx(tn) else { continue }
+                    let tci = ct.entry(tidx)
+                    let .Inductive { num_params, num_indices, num_nested, ctors, is_rec, is_reflexive, .. } = tci.kind else { continue }
+                    let tni = em.dump_name(a, tn)
+                    let tlps = em.dump_names(a, tci.lparams.view_of())
+                    let tty = em.dump_expr(a, tci.ty)
+                    let cids = em.dump_names(a, ctors.view_of())
+                    if t_json.len() > 0 { t_json.push_byte(',') }
+                    t_json.push("{\"all\":"); push_u64_arr(mut t_json, all_ids.view_of())
+                    t_json.push(",\"ctors\":"); push_u64_arr(mut t_json, cids.view_of())
+                    t_json.push(",\"isRec\":$is_rec,\"isReflexive\":$is_reflexive,\"isUnsafe\":false,\"levelParams\":")
+                    push_u64_arr(mut t_json, tlps.view_of())
+                    t_json.push(",\"name\":$tni,\"numIndices\":$num_indices,\"numNested\":$num_nested,\"numParams\":$num_params,\"type\":$tty}")
+                    for cn in ctors {
+                        let _ = em.emitted_consts.insert(cn.raw)
+                        let .Some(cidx_e) = ct.find_idx(cn) else { continue }
+                        let cci = ct.entry(cidx_e)
+                        let .Ctor { cidx, num_params: cp, num_fields: cf, .. } = cci.kind else { continue }
+                        let cni = em.dump_name(a, cn)
+                        let clps = em.dump_names(a, cci.lparams.view_of())
+                        let cty = em.dump_expr(a, cci.ty)
+                        if c_json.len() > 0 { c_json.push_byte(',') }
+                        c_json.push("{\"cidx\":$cidx,\"induct\":$tni,\"isUnsafe\":false,\"levelParams\":")
+                        push_u64_arr(mut c_json, clps.view_of())
+                        c_json.push(",\"name\":$cni,\"numFields\":$cf,\"numParams\":$cp,\"type\":$cty}")
+                    }
+                    // Emit all matching `.rec` (and nested `.rec_k`) entries in the contiguous block.
+                    let j = i + 1
+                    while j < ct.len() {
+                        let rci = ct.entry(j)
+                        j += 1
+                        if rci.kind is .Rec { num_params: rp, num_indices: ri_n, num_motives: rm, num_minors: rn_m, rules, is_k, major_induct, .. } {
+                            if major_induct != tn || em.emitted_consts.contains(rci.name.raw) { continue }
+                            let _ = em.emitted_consts.insert(rci.name.raw)
+                            let rni = em.dump_name(a, rci.name)
+                            let rlps = em.dump_names(a, rci.lparams.view_of())
+                            let rty = em.dump_expr(a, rci.ty)
+                            let rl_json = ""
+                            for rl in rules {
+                                let rcni = em.dump_name(a, rl.ctor)
+                                let rrhs = em.dump_expr(a, rl.rhs)
+                                if rl_json.len() > 0 { rl_json.push_byte(',') }
+                                rl_json.push("{\"ctor\":$rcni,\"nfields\":${rl.nfields},\"rhs\":$rrhs}")
+                            }
+                            if r_json.len() > 0 { r_json.push_byte(',') }
+                            r_json.push("{\"all\":"); push_u64_arr(mut r_json, all_ids.view_of())
+                            r_json.push(",\"isUnsafe\":false,\"k\":$is_k,\"levelParams\":")
+                            push_u64_arr(mut r_json, rlps.view_of())
+                            r_json.push(",\"name\":$rni,\"numIndices\":$ri_n,\"numMinors\":$rn_m,\"numMotives\":$rm,\"numParams\":$rp,\"rules\":[$rl_json],\"type\":$rty}")
+                        } else if !(rci.kind is .Inductive { .. }) && !(rci.kind is .Ctor { .. }) {
+                            break
+                        }
+                    }
+                }
+                em.out.push("{\"inductive\":{\"ctors\":[$c_json],\"recs\":[$r_json],\"types\":[$t_json]}}\n")
+            }
+            .Ctor { .. } | .Rec { .. } => ()
+        }
+    }
+    em.out
+}

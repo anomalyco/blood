@@ -130,6 +130,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `metrics` (early): Prometheus counters, gauges and histograms
 - `objc`: Objective-C interop
 - `otel` (early): OpenTelemetry tracing
+- `proof` (early): pCIC proof kernel and `.bproof`
 - `verify`: property tests, model checking and simulation
 - `walk`: walks directories, following `.gitignore`
 - `watch`, `watch.cabi`: watches a directory tree for changes, also from C

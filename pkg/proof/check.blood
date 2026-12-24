@@ -1,0 +1,1300 @@
+/// Lean-4-compatible pCIC type checker, WHNF reducer, and definitional equality.
+///
+/// Mirrors Lean 4.34's `src/kernel/type_checker.cpp`, `quot.h`, and `inductive.h`
+/// with:
+/// - `normalizes_to_zero` for every `Prop` check (closes the `imax 1 0` projection trap).
+/// - Strict `UnfoldPolicy` + exact per-declaration `unfolded` (`read_set`) recording.
+/// - Deterministic `Budget` (steps, recursion depth, arena size, `Nat` bit width).
+/// - Iterative loops for `whnf`, `whnf_core` tails, `infer_app`, `infer_lambda`,
+///   `infer_pi`, `infer_let`, `is_def_eq_binding`, `is_def_eq_args`,
+///   `is_def_eq_offset`, `lazy_delta_reduction`, and `lazy_delta_proj_reduction`
+///   (safe on 1 MiB Windows stacks).
+/// - Zero `reduce_native` (`Lean.reduceBool` / `Lean.reduceNat` are never reduced).
+namespace proof
+
+@derive(Copy, Eq, Show)
+pub struct LocalDecl {
+    pub id: u32,
+    pub user_name: NameId,
+    pub ty: ExprId,
+    pub val: Option<ExprId>,
+    pub bi: BinderInfo,
+}
+
+/// Scoped local context with strictly monotonic `FVar` IDs (never reused across
+/// sibling scopes, so per-declaration `Checker` caches can never alias).
+pub struct LocalCtx {
+    pub decls: Vec<LocalDecl>,
+    priv by_id: Map<u32, u32>,
+    pub next_id: u32,
+}
+
+pub fn LocalCtx.new() -> LocalCtx {
+    LocalCtx { decls: [], by_id: Map.new(), next_id: 0u32 }
+}
+
+pub fn LocalCtx.save(lc: LocalCtx) -> u64 { lc.decls.len() }
+
+pub fn LocalCtx.restore(mut lc: LocalCtx, mark: u64) {
+    while lc.decls.len() > mark {
+        let d = lc.decls.pop() catch { std.NotFound => break }
+        let _ = lc.by_id.remove(d.id)
+    }
+}
+
+pub fn LocalCtx.push_decl(mut lc: LocalCtx, mut a: Arena, user_name: NameId, ty: ExprId, val: Option<ExprId>, bi: BinderInfo) -> (u32, ExprId) fails { KernelErr } {
+    let id = lc.next_id
+    lc.next_id += 1
+    let pos = lc.decls.len().to_u32()
+    lc.by_id.insert(id, pos)
+    lc.decls.push(LocalDecl { id, user_name, ty, val, bi })
+    let e = a.mk_fvar(id)?
+    (id, e)
+}
+
+pub fn LocalCtx.find(lc: LocalCtx, id: u32) -> Option<LocalDecl> {
+    match lc.by_id.lookup(id) {
+        .Some(pos) => .Some(lc.decls[pos.to_u64()])
+        .None => .None
+    }
+}
+
+priv fn lc_mk_binding(lc: LocalCtx, mut a: Arena, fvar_ids: [u32], body: ExprId, is_lam: bool, remove_dead_let: bool) -> ExprId fails { KernelErr } {
+    let r = a.abstract_fvars(body, fvar_ids)?
+    let i = fvar_ids.len()
+    while i > 0 {
+        i -= 1
+        let .Some(d) = lc.find(fvar_ids[i]) else { fail .UnknownFVar { id: fvar_ids[i] } }
+        let pref = fvar_ids[0..i]
+        if d.val is .Some(v) {
+            if !remove_dead_let || a.has_loose_bvar(r, 0u32) {
+                let ty = a.abstract_fvars(d.ty, pref)?
+                let val = a.abstract_fvars(v, pref)?
+                r = a.mk_let(d.user_name, ty, val, r)?
+            } else {
+                r = a.lower_loose_bvars(r, 1u32, 1u32)?
+            }
+        } else if is_lam {
+            let ty = a.abstract_fvars(d.ty, pref)?
+            r = a.mk_lam(d.user_name, ty, r, d.bi)?
+        } else {
+            let ty = a.abstract_fvars(d.ty, pref)?
+            r = a.mk_pi(d.user_name, ty, r, d.bi)?
+        }
+    }
+    r
+}
+
+/// Union-find cache of proved-defeq `ExprId`s (scoped to one `Checker`).
+priv struct EqvMgr {
+    pub parent: Map<u32, u32>,
+}
+
+priv fn EqvMgr.new() -> EqvMgr { EqvMgr { parent: Map.new() } }
+
+priv fn EqvMgr.root(mut m: EqvMgr, x: u32) -> u32 {
+    let cur = x
+    loop () {
+        let .Some(p) = m.parent.lookup(cur) else { break }
+        if p == cur { break }
+        cur = p
+    }
+    let r = cur
+    let c2 = x
+    while c2 != r {
+        let .Some(p) = m.parent.lookup(c2) else { break }
+        m.parent.insert(c2, r)
+        c2 = p
+    }
+    r
+}
+
+priv fn EqvMgr.is_equiv(mut m: EqvMgr, a: Arena, x: ExprId, y: ExprId) -> bool {
+    if x == y { return true }
+    if m.root(x.raw) == m.root(y.raw) { return true }
+    if a.alpha_eq(x, y) {
+        m.union(x, y)
+        return true
+    }
+    false
+}
+
+priv fn EqvMgr.union(mut m: EqvMgr, x: ExprId, y: ExprId) {
+    let rx = m.root(x.raw)
+    let ry = m.root(y.raw)
+    if rx != ry { m.parent.insert(rx, ry) }
+}
+
+@derive(Copy, Eq)
+priv enum LBool { True, False, Undef }
+
+priv fn to_lbool(b: bool) -> LBool { if b { .True } else { .False } }
+
+@derive(Copy, Eq)
+priv enum RedStatus { Continue, DefUnknown, DefEqual, DefDiff }
+
+priv fn pair_key(x: u32, y: u32) -> u64 {
+    if x <= y { (x.to_u64() << 32) | y.to_u64() } else { (y.to_u64() << 32) | x.to_u64() }
+}
+
+/// Per-declaration pCIC type checker.
+pub struct Checker {
+    pub lctx: LocalCtx,
+    pub lparams: Vec<NameId>,
+    pub check_lparams: bool,
+    pub policy: UnfoldPolicy,
+    pub unfolded: Set<u32>,
+    pub used_nat_reduce: bool,
+    pub used_unpinned_nat: bool,
+    priv eager_reduce: bool,
+    priv infer_check_cache: Map<u32, u32>,
+    priv infer_only_cache: Map<u32, u32>,
+    priv whnf_cache: Map<u32, u32>,
+    priv whnf_core_cache: Map<u32, u32>,
+    priv unfold_cache: Map<u32, u32>,
+    priv eqv: EqvMgr,
+    priv fail_cache: Set<u64>,
+}
+
+pub fn Checker.new(move lparams: Vec<NameId>, policy: UnfoldPolicy) -> Checker {
+    Checker {
+        lctx: LocalCtx.new(),
+        lparams: move lparams,
+        check_lparams: true,
+        policy: match policy {
+            .All => .All
+            .Explicit { allowed } => .Explicit { allowed: allowed.clone() }
+        },
+        unfolded: Set.new(),
+        used_nat_reduce: false,
+        used_unpinned_nat: false,
+        eager_reduce: false,
+        infer_check_cache: Map.new(),
+        infer_only_cache: Map.new(),
+        whnf_cache: Map.new(),
+        whnf_core_cache: Map.new(),
+        unfold_cache: Map.new(),
+        eqv: EqvMgr.new(),
+        fail_cache: Set.new(),
+    }
+}
+
+priv fn Checker.verify_level(tc: Checker, a: Arena, l: LevelId) fails { KernelErr } {
+    if !tc.check_lparams { return }
+    if a.find_undef_level_param(l, tc.lparams.view_of()) is .Some(p) {
+        fail .UndefinedLevelParam { param: a.format_name(p) }
+    }
+}
+
+pub fn Checker.ensure_sort(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, e: ExprId, ctx: str) -> LevelId fails { KernelErr } {
+    if a.node(e) is .Sort { lvl } { return lvl }
+    let w = tc.whnf(ct, mut a, mut b, e)?
+    if a.node(w) is .Sort { lvl } { return lvl }
+    fail .ExpectedSort { ctx: ctx.clone() }
+}
+
+pub fn Checker.ensure_pi(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, e: ExprId, ctx: str) -> (NameId, ExprId, ExprId, BinderInfo) fails { KernelErr } {
+    if a.node(e) is .Pi { name, ty, body, bi } { return (name, ty, body, bi) }
+    let w = tc.whnf(ct, mut a, mut b, e)?
+    if a.node(w) is .Pi { name, ty, body, bi } { return (name, ty, body, bi) }
+    fail .ExpectedPi { ctx: ctx.clone() }
+}
+
+pub fn Checker.ensure_type(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, e: ExprId) -> LevelId fails { KernelErr } {
+    let t = tc.infer_core(ct, mut a, mut b, e, true)?
+    tc.ensure_sort(ct, mut a, mut b, t, "ensure_type")?
+}
+
+pub fn Checker.check(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, e: ExprId) -> ExprId fails { KernelErr } {
+    tc.infer_core(ct, mut a, mut b, e, false)?
+}
+
+pub fn Checker.infer(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, e: ExprId) -> ExprId fails { KernelErr } {
+    tc.infer_core(ct, mut a, mut b, e, true)?
+}
+
+pub fn Checker.is_prop(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, e: ExprId) -> bool fails { KernelErr } {
+    let t = tc.infer_core(ct, mut a, mut b, e, true)?
+    let s = tc.whnf(ct, mut a, mut b, t)?
+    if a.node(s) is .Sort { lvl } { a.level_norm_zero(lvl) } else { false }
+}
+
+priv fn is_eager_reduce(a: Arena, e: ExprId) -> bool {
+    a.is_const_named(a.get_app_fn(e), a.wk.eager_reduce) && a.get_app_num_args(e) == 2
+}
+
+priv fn Checker.infer_core(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, e: ExprId, infer_only: bool) -> ExprId fails { KernelErr } {
+    if a.has_loose_bvars(e) { fail .HasLooseBVar { ctx: "infer_core" } }
+    if tc.infer_check_cache.lookup(e.raw) is .Some(r) { return ExprId { raw: r } }
+    if infer_only {
+        if tc.infer_only_cache.lookup(e.raw) is .Some(r) { return ExprId { raw: r } }
+    }
+    b.enter()?
+    let res = try tc.infer_uncached(ct, mut a, mut b, e, infer_only)
+    b.leave()
+    let r = match res { .Ok(v) => v, .Err(err) => fail err }
+    if infer_only { tc.infer_only_cache.insert(e.raw, r.raw) }
+    else { tc.infer_check_cache.insert(e.raw, r.raw) }
+    r
+}
+
+priv fn Checker.infer_uncached(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, e: ExprId, infer_only: bool) -> ExprId fails { KernelErr } {
+    match a.node(e) {
+        .BVar { .. } => fail .HasLooseBVar { ctx: "bvar in infer" }
+        .FVar { id } => {
+            let .Some(d) = tc.lctx.find(id) else { fail .UnknownFVar { id } }
+            d.ty
+        }
+        .Sort { lvl } => {
+            if !infer_only { tc.verify_level(a, lvl)? }
+            let sl = a.mk_succ(lvl)
+            a.mk_sort(sl)?
+        }
+        .NatLit { .. } => {
+            if !ct.nat_ok { fail .InvalidLiteral { ctx: "Nat literal before canonical `Nat` is declared" } }
+            a.mk_const(a.wk.nat, [])?
+        }
+        .StrLit { .. } => {
+            if !ct.str_ok { fail .InvalidLiteral { ctx: "String literal before canonical `String` is declared" } }
+            a.mk_const(a.wk.string_ty, [])?
+        }
+        .Const { name, levels_len, .. } => {
+            let .Some(ci_idx) = ct.find_idx(name) else { fail .UnknownConst { name: a.format_name(name) } }
+            let ci = ct.entries[ci_idx]
+            if ci.lparams.len() != levels_len.to_u64() {
+                fail .LevelArity { name: a.format_name(name), expected: ci.lparams.len().to_u32(), got: levels_len }
+            }
+            let us = a.const_levels(e)
+            if !infer_only {
+                for u in us { tc.verify_level(a, u)? }
+            }
+            a.instantiate_lparams(ci.ty, ci.lparams.view_of(), us.view_of())?
+        }
+        .Lam { .. } => {
+            let mark = tc.lctx.save()
+            let res = try tc.infer_lam(ct, mut a, mut b, e, infer_only)
+            tc.lctx.restore(mark)
+            match res { .Ok(v) => v, .Err(err) => fail err }
+        }
+        .Pi { .. } => {
+            let mark = tc.lctx.save()
+            let res = try tc.infer_pi(ct, mut a, mut b, e, infer_only)
+            tc.lctx.restore(mark)
+            match res { .Ok(v) => v, .Err(err) => fail err }
+        }
+        .Let { .. } => {
+            let mark = tc.lctx.save()
+            let res = try tc.infer_let(ct, mut a, mut b, e, infer_only)
+            tc.lctx.restore(mark)
+            match res { .Ok(v) => v, .Err(err) => fail err }
+        }
+        .App { .. } => tc.infer_app(ct, mut a, mut b, e, infer_only)?
+        .Proj { type_name, idx, expr } => tc.infer_proj(ct, mut a, mut b, type_name, idx, expr, infer_only)?
+    }
+}
+
+priv fn Checker.infer_lam(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, e0: ExprId, infer_only: bool) -> ExprId fails { KernelErr } {
+    let fvar_ids: Vec<u32> = []
+    let fvars: Vec<ExprId> = []
+    let e = e0
+    while a.node(e) is .Lam { name, ty, body, bi } {
+        b.tick()?
+        let d = a.instantiate_rev(ty, fvars.view_of())?
+        if !infer_only {
+            let dt = tc.infer_core(ct, mut a, mut b, d, false)?
+            let _ = tc.ensure_sort(ct, mut a, mut b, dt, "lambda domain")?
+        }
+        let (fid, fe) = tc.lctx.push_decl(mut a, name, d, .None, bi)?
+        fvar_ids.push(fid); fvars.push(fe)
+        e = body
+    }
+    let body_i = a.instantiate_rev(e, fvars.view_of())?
+    let r0 = tc.infer_core(ct, mut a, mut b, body_i, infer_only)?
+    let r = a.cheap_beta_reduce(r0)?
+    lc_mk_binding(tc.lctx, mut a, fvar_ids.view_of(), r, false, false)?
+}
+
+priv fn Checker.infer_pi(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, e0: ExprId, infer_only: bool) -> ExprId fails { KernelErr } {
+    let fvars: Vec<ExprId> = []
+    let us: Vec<LevelId> = []
+    let e = e0
+    while a.node(e) is .Pi { name, ty, body, bi } {
+        b.tick()?
+        let d = a.instantiate_rev(ty, fvars.view_of())?
+        let dt = tc.infer_core(ct, mut a, mut b, d, infer_only)?
+        let u = tc.ensure_sort(ct, mut a, mut b, dt, "pi domain")?
+        us.push(u)
+        let (_, fe) = tc.lctx.push_decl(mut a, name, d, .None, bi)?
+        fvars.push(fe)
+        e = body
+    }
+    let body_i = a.instantiate_rev(e, fvars.view_of())?
+    let bt = tc.infer_core(ct, mut a, mut b, body_i, infer_only)?
+    let r = tc.ensure_sort(ct, mut a, mut b, bt, "pi body")?
+    let i = us.len()
+    while i > 0 {
+        i -= 1
+        r = a.mk_imax(us[i], r)
+    }
+    a.mk_sort(r)?
+}
+
+priv fn Checker.infer_let(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, e0: ExprId, infer_only: bool) -> ExprId fails { KernelErr } {
+    let fvar_ids: Vec<u32> = []
+    let fvars: Vec<ExprId> = []
+    let e = e0
+    while a.node(e) is .Let { name, ty, val, body } {
+        b.tick()?
+        let t = a.instantiate_rev(ty, fvars.view_of())?
+        let v = a.instantiate_rev(val, fvars.view_of())?
+        if !infer_only {
+            let tt = tc.infer_core(ct, mut a, mut b, t, false)?
+            let _ = tc.ensure_sort(ct, mut a, mut b, tt, "let type")?
+            let vt = tc.infer_core(ct, mut a, mut b, v, false)?
+            if !tc.is_def_eq(ct, mut a, mut b, vt, t)? {
+                fail .TypeMismatch { ctx: "let `${a.format_name(name)}` value/type mismatch" }
+            }
+        }
+        let (fid, fe) = tc.lctx.push_decl(mut a, name, t, .Some(v), .Default)?
+        fvar_ids.push(fid); fvars.push(fe)
+        e = body
+    }
+    let body_i = a.instantiate_rev(e, fvars.view_of())?
+    let r0 = tc.infer_core(ct, mut a, mut b, body_i, infer_only)?
+    let r = a.cheap_beta_reduce(r0)?
+    lc_mk_binding(tc.lctx, mut a, fvar_ids.view_of(), r, false, true)?
+}
+
+priv fn Checker.infer_app(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, e: ExprId, infer_only: bool) -> ExprId fails { KernelErr } {
+    if !infer_only {
+        // Walk the spine iteratively, stopping at the first already-checked prefix and caching each step.
+        let spine: Vec<(ExprId, ExprId)> = []
+        let cur = e
+        let cached_ty: Option<ExprId> = .None
+        while a.node(cur) is .App { fn_e, arg } {
+            if cur != e {
+                if tc.infer_check_cache.lookup(cur.raw) is .Some(rt) {
+                    cached_ty = .Some(ExprId { raw: rt })
+                    break
+                }
+            }
+            spine.push((cur, arg))
+            cur = fn_e
+        }
+        let f_ty = match cached_ty {
+            .Some(rt) => rt
+            .None => tc.infer_core(ct, mut a, mut b, cur, false)?
+        }
+        let k = spine.len()
+        while k > 0 {
+            k -= 1
+            b.tick()?
+            let (app_e, arg) = spine[k]
+            let (_, dom, body, _) = tc.ensure_pi(ct, mut a, mut b, f_ty, "application")?
+            let a_ty = tc.infer_core(ct, mut a, mut b, arg, false)?
+            let ok = if is_eager_reduce(a, arg) {
+                let prev = tc.eager_reduce
+                tc.eager_reduce = true
+                let r = try tc.is_def_eq(ct, mut a, mut b, a_ty, dom)
+                tc.eager_reduce = prev
+                match r { .Ok(v) => v, .Err(err) => fail err }
+            } else {
+                tc.is_def_eq(ct, mut a, mut b, a_ty, dom)?
+            }
+            if !ok {
+                fail .TypeMismatch { ctx: "application arg type mismatch" }
+            }
+            f_ty = a.instantiate_one(body, arg)?
+            if app_e != e { tc.infer_check_cache.insert(app_e.raw, f_ty.raw) }
+        }
+        return f_ty
+    }
+    let args: Vec<ExprId> = []
+    let f = a.get_app_args(e, mut args)
+    let f_ty = tc.infer_core(ct, mut a, mut b, f, true)?
+    let j: u64 = 0
+    let nargs = args.len()
+    for i in 0..nargs {
+        if a.node(f_ty) is .Pi { body, .. } {
+            f_ty = body
+        } else {
+            let inst = a.instantiate_rev(f_ty, args[j..i])?
+            let (_, _, body, _) = tc.ensure_pi(ct, mut a, mut b, inst, "application (infer)")?
+            f_ty = body
+            j = i
+        }
+    }
+    a.instantiate_rev(f_ty, args[j..nargs])?
+}
+
+priv fn Checker.infer_proj(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, sname: NameId, idx: u32, struct_e: ExprId, infer_only: bool) -> ExprId fails { KernelErr } {
+    let raw_ty = tc.infer_core(ct, mut a, mut b, struct_e, infer_only)?
+    let ty = tc.whnf(ct, mut a, mut b, raw_ty)?
+    let args: Vec<ExprId> = []
+    let head = a.get_app_args(ty, mut args)
+    let .Const { name: i_name, .. } = a.node(head) else {
+        fail .InvalidProj { ctx: "projection on non-inductive" }
+    }
+    if i_name != sname {
+        fail .InvalidProj { ctx: "projection type `${a.format_name(sname)}` != `${a.format_name(i_name)}`" }
+    }
+    let .Some(ii) = ct.find_idx(i_name) else { fail .InvalidProj { ctx: "unknown struct" } }
+    let .Inductive { num_params, num_indices, ctors, .. } = ct.entries[ii].kind else {
+        fail .InvalidProj { ctx: "not an inductive" }
+    }
+    if ctors.len() != 1 || args.len() != num_params.to_u64() + num_indices.to_u64() {
+        fail .InvalidProj { ctx: "not a single-constructor saturated inductive" }
+    }
+    let .Some(ci_idx) = ct.find_idx(ctors[0]) else { fail .InvalidProj { ctx: "missing ctor" } }
+    let c_info = ct.entries[ci_idx]
+    let us = a.const_levels(head)
+    if us.len() != c_info.lparams.len() { fail .InvalidProj { ctx: "ctor level arity" } }
+    let r = a.instantiate_lparams(c_info.ty, c_info.lparams.view_of(), us.view_of())?
+    for i in 0..num_params.to_u64() {
+        r = tc.whnf(ct, mut a, mut b, r)?
+        let .Pi { body, .. } = a.node(r) else { fail .InvalidProj { ctx: "ctor param pi" } }
+        r = a.instantiate_one(body, args[i])?
+    }
+    let is_prop_ty = tc.is_prop(ct, mut a, mut b, ty)?
+    for i in 0..idx.to_u64() {
+        r = tc.whnf(ct, mut a, mut b, r)?
+        let .Pi { ty: dom, body, .. } = a.node(r) else { fail .InvalidProj { ctx: "proj idx $idx out of range" } }
+        if a.has_loose_bvars(body) {
+            if is_prop_ty && !tc.is_prop(ct, mut a, mut b, dom)? {
+                fail .InvalidProj { ctx: "cannot project dependent non-Prop field from Prop `${a.format_name(sname)}`" }
+            }
+            let pi_e = a.mk_proj(i_name, i.to_u32(), struct_e)?
+            r = a.instantiate_one(body, pi_e)?
+        } else {
+            r = body
+        }
+    }
+    r = tc.whnf(ct, mut a, mut b, r)?
+    let .Pi { ty: dom, .. } = a.node(r) else { fail .InvalidProj { ctx: "proj idx $idx out of range" } }
+    if is_prop_ty && !tc.is_prop(ct, mut a, mut b, dom)? {
+        fail .InvalidProj { ctx: "cannot project non-Prop field $idx from Prop `${a.format_name(sname)}`" }
+    }
+    dom
+}
+
+// --- Literal-to-constructor helpers ---
+
+priv fn nat_lit_to_ctor(mut a: Arena, e: ExprId) -> ExprId fails { KernelErr } {
+    let .NatLit { idx } = a.node(e) else { return e }
+    let v = a.nats[idx.to_u64()].clone()
+    if v.is_zero() {
+        a.mk_const(a.wk.nat_zero, [])?
+    } else {
+        let succ = a.mk_const(a.wk.nat_succ, [])?
+        let pred = a.mk_nat_lit(v.sub(std.bigint.BigInt.one()))?
+        a.mk_app(succ, pred)?
+    }
+}
+
+priv fn decode_utf8_scalars(s: str) -> Vec<u32> fails { KernelErr } {
+    let bs: [u8] = s
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < bs.len() {
+        let b0 = bs[i].to_u32()
+        if b0 < 0x80 {
+            out.push(b0); i += 1
+        } else if (b0 & 0xe0) == 0xc0 && i + 1 < bs.len() {
+            let b1 = bs[i + 1].to_u32()
+            if (b1 & 0xc0) != 0x80 { fail .InvalidLiteral { ctx: "invalid UTF-8 in String literal" } }
+            let cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f)
+            if cp < 0x80 { fail .InvalidLiteral { ctx: "overlong UTF-8" } }
+            out.push(cp); i += 2
+        } else if (b0 & 0xf0) == 0xe0 && i + 2 < bs.len() {
+            let b1 = bs[i + 1].to_u32(); let b2 = bs[i + 2].to_u32()
+            if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 { fail .InvalidLiteral { ctx: "invalid UTF-8" } }
+            let cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f)
+            if cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff) { fail .InvalidLiteral { ctx: "invalid UTF-8 scalar" } }
+            out.push(cp); i += 3
+        } else if (b0 & 0xf8) == 0xf0 && i + 3 < bs.len() {
+            let b1 = bs[i + 1].to_u32(); let b2 = bs[i + 2].to_u32(); let b3 = bs[i + 3].to_u32()
+            if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 || (b3 & 0xc0) != 0x80 { fail .InvalidLiteral { ctx: "invalid UTF-8" } }
+            let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f)
+            if cp < 0x10000 || cp > 0x10ffff { fail .InvalidLiteral { ctx: "invalid UTF-8 scalar" } }
+            out.push(cp); i += 4
+        } else {
+            fail .InvalidLiteral { ctx: "truncated/invalid UTF-8" }
+        }
+    }
+    out
+}
+
+priv fn str_lit_to_ctor(mut a: Arena, e: ExprId) -> ExprId fails { KernelErr } {
+    let .StrLit { idx } = a.node(e) else { return e }
+    let s = a.strs[idx.to_u64()].clone()
+    let cps = decode_utf8_scalars(s)?
+    let wk = a.wk.clone()
+    let char_e = a.mk_const(wk.char_ty, [])?
+    let nil_c = a.mk_const(wk.list_nil, [LEVEL_ZERO])?
+    let cons_c = a.mk_const(wk.list_cons, [LEVEL_ZERO])?
+    let cons_char = a.mk_app(cons_c, char_e)?
+    let char_of_nat = a.mk_const(wk.char_of_nat, [])?
+    let r = a.mk_app(nil_c, char_e)?
+    let i = cps.len()
+    while i > 0 {
+        i -= 1
+        let nl = a.mk_nat_u64(cps[i].to_u64())?
+        let ch = a.mk_app(char_of_nat, nl)?
+        let rc = a.mk_app(cons_char, ch)?
+        r = a.mk_app(rc, r)?
+    }
+    let of_list = a.mk_const(wk.string_of_list, [])?
+    a.mk_app(of_list, r)?
+}
+
+// --- Reduction: quot, inductive recursor, proj, delta, nat, whnf ---
+
+priv fn Checker.reduce_quot_rec(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, e: ExprId) -> Option<ExprId> fails { KernelErr } {
+    if !ct.quot_init { return .None }
+    let fn_e = a.get_app_fn(e)
+    let .Const { name, .. } = a.node(fn_e) else { return .None }
+    let (mk_pos, arg_pos): (u64, u64) = if name == a.wk.quot_lift { (5, 3) }
+        else if name == a.wk.quot_ind { (4, 3) }
+        else { return .None }
+    let args: Vec<ExprId> = []
+    let _ = a.get_app_args(e, mut args)
+    if args.len() <= mk_pos { return .None }
+    let mk = tc.whnf(ct, mut a, mut b, args[mk_pos])?
+    let mk_fn = a.get_app_fn(mk)
+    if !a.is_const_named(mk_fn, a.wk.quot_mk) || a.get_app_num_args(mk) != 3 { return .None }
+    let .App { arg: inner_a, .. } = a.node(mk) else { return .None }
+    let r = a.mk_app(args[arg_pos], inner_a)?
+    if args.len() > mk_pos + 1 {
+        r = a.mk_app_slice(r, args[(mk_pos + 1)..args.len()])?
+    }
+    .Some(r)
+}
+
+priv fn mk_nullary_ctor(ct: ConstTable, mut a: Arena, ty: ExprId, num_params: u32) -> Option<ExprId> fails { KernelErr } {
+    let args: Vec<ExprId> = []
+    let head = a.get_app_args(ty, mut args)
+    let .Const { name, .. } = a.node(head) else { return .None }
+    let .Some(ii) = ct.find_idx(name) else { return .None }
+    let .Inductive { ctors, .. } = ct.entries[ii].kind else { return .None }
+    if ctors.len() != 1 || args.len() < num_params.to_u64() { return .None }
+    let .Some(ci) = ct.find_idx(ctors[0]) else { return .None }
+    let .Ctor { num_fields: 0, .. } = ct.entries[ci].kind else { return .None }
+    let us = a.const_levels(head)
+    let c = a.mk_const(ctors[0], us.view_of())?
+    .Some(a.mk_app_slice(c, args[0..num_params.to_u64()])?)
+}
+
+priv fn expand_eta_struct(ct: ConstTable, mut a: Arena, e_ty: ExprId, e: ExprId) -> Option<ExprId> fails { KernelErr } {
+    let args: Vec<ExprId> = []
+    let head = a.get_app_args(e_ty, mut args)
+    let .Const { name: i_name, .. } = a.node(head) else { return .None }
+    let .Some(ii) = ct.find_idx(i_name) else { return .None }
+    let .Inductive { ctors, .. } = ct.entries[ii].kind else { return .None }
+    if ctors.len() != 1 { return .None }
+    let .Some(ci) = ct.find_idx(ctors[0]) else { return .None }
+    let .Ctor { num_params, num_fields, .. } = ct.entries[ci].kind else { return .None }
+    if args.len() < num_params.to_u64() { return .None }
+    let us = a.const_levels(head)
+    let r = a.mk_const(ctors[0], us.view_of())?
+    r = a.mk_app_slice(r, args[0..num_params.to_u64()])?
+    for k in 0..num_fields {
+        let p = a.mk_proj(i_name, k, e)?
+        r = a.mk_app(r, p)?
+    }
+    .Some(r)
+}
+
+priv fn is_ctor_app(ct: ConstTable, a: Arena, e: ExprId) -> Option<NameId> {
+    let f = a.get_app_fn(e)
+    let .Const { name, .. } = a.node(f) else { return .None }
+    let .Some(i) = ct.find_idx(name) else { return .None }
+    if ct.entries[i].is_ctor() { .Some(name) } else { .None }
+}
+
+priv fn Checker.whnf_for_rec(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, e: ExprId, cheap_rec: bool, cheap_proj: bool) -> ExprId fails { KernelErr } {
+    if cheap_rec { tc.whnf_core(ct, mut a, mut b, e, cheap_rec, cheap_proj)? }
+    else { tc.whnf(ct, mut a, mut b, e)? }
+}
+
+priv fn Checker.reduce_recursor(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, e: ExprId, cheap_rec: bool, cheap_proj: bool) -> Option<ExprId> fails { KernelErr } {
+    if tc.reduce_quot_rec(ct, mut a, mut b, e)? is .Some(qr) { return .Some(qr) }
+    let rec_fn = a.get_app_fn(e)
+    let .Const { name: rec_name, levels_len, .. } = a.node(rec_fn) else { return .None }
+    let .Some(ri) = ct.find_idx(rec_name) else { return .None }
+    let rci = ct.entries[ri]
+    let .Rec { num_params, num_indices, num_motives, num_minors, rules, is_k, major_induct, .. } = rci.kind else { return .None }
+    let major_idx = num_params.to_u64() + num_motives.to_u64() + num_minors.to_u64() + num_indices.to_u64()
+    let rec_args: Vec<ExprId> = []
+    let _ = a.get_app_args(e, mut rec_args)
+    if major_idx >= rec_args.len() { return .None }
+    let major = rec_args[major_idx]
+    if is_k {
+        let mt0 = tc.infer_core(ct, mut a, mut b, major, true)?
+        let app_ty = tc.whnf_for_rec(ct, mut a, mut b, mt0, cheap_rec, cheap_proj)?
+        if a.is_const_named(a.get_app_fn(app_ty), major_induct) {
+            if mk_nullary_ctor(ct, mut a, app_ty, num_params)? is .Some(nc) {
+                let nc_ty = tc.infer_core(ct, mut a, mut b, nc, true)?
+                if tc.is_def_eq(ct, mut a, mut b, app_ty, nc_ty)? {
+                    major = nc
+                }
+            }
+        }
+    }
+    major = tc.whnf_for_rec(ct, mut a, mut b, major, cheap_rec, cheap_proj)?
+    if a.node(major) is .NatLit { .. } {
+        if !ct.nat_ok { return .None }
+        major = nat_lit_to_ctor(mut a, major)?
+    } else if a.node(major) is .StrLit { .. } {
+        if !ct.str_ok { return .None }
+        let sc = str_lit_to_ctor(mut a, major)?
+        major = tc.whnf_for_rec(ct, mut a, mut b, sc, cheap_rec, cheap_proj)?
+    } else if ct.is_non_rec_structure(major_induct) && is_ctor_app(ct, a, major) is .None {
+        let et0 = tc.infer_core(ct, mut a, mut b, major, true)?
+        let et = tc.whnf_for_rec(ct, mut a, mut b, et0, cheap_rec, cheap_proj)?
+        if a.is_const_named(a.get_app_fn(et), major_induct) {
+            let s0 = tc.infer_core(ct, mut a, mut b, et, true)?
+            let s = tc.whnf_for_rec(ct, mut a, mut b, s0, cheap_rec, cheap_proj)?
+            let is_p = a.node(s) is .Sort { lvl } && a.level_norm_zero(lvl)
+            if !is_p {
+                if expand_eta_struct(ct, mut a, et, major)? is .Some(ex) { major = ex }
+            }
+        }
+    }
+    let .Const { name: m_ctor, .. } = a.node(a.get_app_fn(major)) else { return .None }
+    let rule_opt: Option<RecRule> = for rl in rules { if rl.ctor == m_ctor { break .Some(rl) } } else { .None }
+    let .Some(rule) = rule_opt else { return .None }
+    let major_args: Vec<ExprId> = []
+    let _ = a.get_app_args(major, mut major_args)
+    if rule.nfields.to_u64() > major_args.len() { return .None }
+    if levels_len.to_u64() != rci.lparams.len() { return .None }
+    let us = a.const_levels(rec_fn)
+    let rhs = a.instantiate_lparams(rule.rhs, rci.lparams.view_of(), us.view_of())?
+    let pmm = num_params.to_u64() + num_motives.to_u64() + num_minors.to_u64()
+    rhs = a.mk_app_slice(rhs, rec_args[0..pmm])?
+    let fstart = major_args.len() - rule.nfields.to_u64()
+    rhs = a.mk_app_slice(rhs, major_args[fstart..major_args.len()])?
+    if rec_args.len() > major_idx + 1 {
+        rhs = a.mk_app_slice(rhs, rec_args[(major_idx + 1)..rec_args.len()])?
+    }
+    .Some(rhs)
+}
+
+priv fn Checker.reduce_proj_core(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, c0: ExprId, sname: NameId, idx: u32) -> Option<ExprId> fails { KernelErr } {
+    let c = if a.node(c0) is .StrLit { .. } {
+        if !ct.str_ok { return .None }
+        let sc = str_lit_to_ctor(mut a, c0)?
+        tc.whnf(ct, mut a, mut b, sc)?
+    } else { c0 }
+    let args: Vec<ExprId> = []
+    let mk = a.get_app_args(c, mut args)
+    let .Const { name, .. } = a.node(mk) else { return .None }
+    let .Some(ci) = ct.find_idx(name) else { return .None }
+    let .Ctor { induct, num_params, .. } = ct.entries[ci].kind else { return .None }
+    if induct != sname { return .None }
+    let pos = num_params.to_u64() + idx.to_u64()
+    if pos < args.len() { .Some(args[pos]) } else { .None }
+}
+
+priv fn Checker.is_let_fvar(tc: Checker, id: u32) -> bool {
+    match tc.lctx.find(id) { .Some(d) => d.val is .Some(_), .None => false }
+}
+
+priv fn Checker.whnf_core(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, e0: ExprId, cheap_rec: bool, cheap_proj: bool) -> ExprId fails { KernelErr } {
+    match a.node(e0) {
+        .BVar { .. } | .Sort { .. } | .Pi { .. } | .Const { .. } | .Lam { .. } | .NatLit { .. } | .StrLit { .. } => return e0
+        .FVar { id } => if !tc.is_let_fvar(id) { return e0 }
+        _ => ()
+    }
+    if tc.whnf_core_cache.lookup(e0.raw) is .Some(r) { return ExprId { raw: r } }
+    b.enter()?
+    let res = try tc.whnf_core_loop(ct, mut a, mut b, e0, cheap_rec, cheap_proj)
+    b.leave()
+    let r = match res { .Ok(v) => v, .Err(err) => fail err }
+    if !cheap_rec && !cheap_proj {
+        tc.whnf_core_cache.insert(e0.raw, r.raw)
+    }
+    r
+}
+
+priv fn Checker.whnf_core_loop(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, e0: ExprId, cheap_rec: bool, cheap_proj: bool) -> ExprId fails { KernelErr } {
+    let e = e0
+    loop () {
+        b.tick()?
+        match a.node(e) {
+            .BVar { .. } | .Sort { .. } | .Pi { .. } | .Const { .. } | .Lam { .. } | .NatLit { .. } | .StrLit { .. } => return e
+            .FVar { id } => {
+                match tc.lctx.find(id) {
+                    .Some(d) => match d.val { .Some(v) => e = v, .None => return e }
+                    .None => return e
+                }
+            }
+            .Let { val, body, .. } => {
+                e = a.instantiate_one(body, val)?
+            }
+            .Proj { type_name, idx, expr } => {
+                let c = if cheap_proj { tc.whnf_core(ct, mut a, mut b, expr, cheap_rec, cheap_proj)? }
+                    else { tc.whnf(ct, mut a, mut b, expr)? }
+                match tc.reduce_proj_core(ct, mut a, mut b, c, type_name, idx)? {
+                    .Some(m) => e = m
+                    .None => return e
+                }
+            }
+            .App { .. } => {
+                let rev_args: Vec<ExprId> = []
+                let f0 = a.get_app_rev_args(e, mut rev_args)
+                let f = tc.whnf_core(ct, mut a, mut b, f0, cheap_rec, cheap_proj)?
+                if a.node(f) is .Lam { .. } {
+                    let num_args = rev_args.len()
+                    let m: u64 = 0
+                    let cur = f
+                    while m < num_args {
+                        if a.node(cur) is .Lam { body, .. } { cur = body; m += 1 } else { break }
+                    }
+                    let inst = a.instantiate(cur, rev_args[(num_args - m)..num_args])?
+                    e = a.mk_rev_app(inst, rev_args[0..(num_args - m)])?
+                } else if f == f0 {
+                    match tc.reduce_recursor(ct, mut a, mut b, e, cheap_rec, cheap_proj)? {
+                        .Some(r) => e = r
+                        .None => return e
+                    }
+                } else {
+                    e = a.mk_rev_app(f, rev_args.view_of())?
+                }
+            }
+        }
+    }
+}
+
+priv fn Checker.is_delta(tc: Checker, ct: ConstTable, a: Arena, e: ExprId) -> Option<(u64, ReducibilityHints)> {
+    let f = a.get_app_fn(e)
+    let .Const { name, levels_len, .. } = a.node(f) else { return .None }
+    if !tc.policy.allows(name) { return .None }
+    let .Some(i) = ct.find_idx(name) else { return .None }
+    let ci = ct.entries[i]
+    if ci.lparams.len() != levels_len.to_u64() { return .None }
+    match ci.kind {
+        .Def { hints, .. } => .Some((i, hints))
+        _ => .None
+    }
+}
+
+priv fn Checker.unfold_const(mut tc: Checker, ct: ConstTable, mut a: Arena, f: ExprId) -> Option<ExprId> fails { KernelErr } {
+    let .Some((ci_idx, _)) = tc.is_delta(ct, a, f) else { return .None }
+    let ci = ct.entries[ci_idx]
+    let .Def { value, .. } = ci.kind else { return .None }
+    let _ = tc.unfolded.insert(ci.name.raw)
+    if ci.lparams.len() == 0 { return .Some(value) }
+    if tc.unfold_cache.lookup(f.raw) is .Some(r) { return .Some(ExprId { raw: r }) }
+    let us = a.const_levels(f)
+    let r = a.instantiate_lparams(value, ci.lparams.view_of(), us.view_of())?
+    tc.unfold_cache.insert(f.raw, r.raw)
+    .Some(r)
+}
+
+priv fn Checker.unfold_def(mut tc: Checker, ct: ConstTable, mut a: Arena, e: ExprId) -> Option<ExprId> fails { KernelErr } {
+    if a.node(e) is .App { .. } {
+        let rev_args: Vec<ExprId> = []
+        let f0 = a.get_app_rev_args(e, mut rev_args)
+        let .Some(f) = tc.unfold_const(ct, mut a, f0)? else { return .None }
+        .Some(a.mk_rev_app(f, rev_args.view_of())?)
+    } else {
+        tc.unfold_const(ct, mut a, e)?
+    }
+}
+
+priv fn get_nat_val_ext(a: Arena, e: ExprId) -> Option<std.bigint.BigInt> {
+    match a.node(e) {
+        .NatLit { idx } => .Some(a.nats[idx.to_u64()].clone())
+        .Const { name, levels_len: 0, .. } if name == a.wk.nat_zero => .Some(std.bigint.BigInt.zero())
+        _ => .None
+    }
+}
+
+priv fn nat_bit_cap(b: Budget) -> u64 {
+    if b.max_nat_bits > MAX_NAT_BITS_HARD { MAX_NAT_BITS_HARD } else { b.max_nat_bits }
+}
+
+priv fn Checker.reduce_nat(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, e: ExprId) -> Option<ExprId> fails { KernelErr } {
+    if !ct.nat_ok { return .None }
+    let nargs = a.get_app_num_args(e)
+    if nargs == 1 {
+        let .App { fn_e, arg } = a.node(e) else { return .None }
+        if a.node(fn_e) is .Const { name, levels_len: 0, .. } && name == a.wk.nat_succ {
+            let wa = tc.whnf(ct, mut a, mut b, arg)?
+            let .Some(v) = get_nat_val_ext(a, wa) else { return .None }
+            let r = v.add(std.bigint.BigInt.one())
+            if r.bit_len() > nat_bit_cap(b) { fail .BudgetExceeded { what: "max_nat_bits" } }
+            return .Some(a.mk_nat_lit(r)?)
+        }
+        return .None
+    }
+    if nargs != 2 { return .None }
+    let .App { fn_e: fa, arg: arg2 } = a.node(e) else { return .None }
+    let .App { fn_e: f, arg: arg1 } = a.node(fa) else { return .None }
+    let .Const { name, levels_len: 0, .. } = a.node(f) else { return .None }
+    let bit = nat_op_bit(a.wk, name)
+    if !ct.can_reduce_nat_bit(bit) || !tc.policy.allows(name) { return .None }
+    let w1 = tc.whnf(ct, mut a, mut b, arg1)?
+    let .Some(v1) = get_nat_val_ext(a, w1) else { return .None }
+    let w2 = tc.whnf(ct, mut a, mut b, arg2)?
+    let .Some(v2) = get_nat_val_ext(a, w2) else { return .None }
+    let cap = nat_bit_cap(b)
+    let _ = tc.unfolded.insert(name.raw)
+    tc.used_nat_reduce = true
+    if ct.is_unpinned_nat_bit(bit) { tc.used_unpinned_nat = true }
+    if bit == 7u8 {
+        return .Some(a.mk_const(if v1 == v2 { a.wk.bool_true } else { a.wk.bool_false }, [])?)
+    }
+    if bit == 8u8 {
+        return .Some(a.mk_const(if v1 <= v2 { a.wk.bool_true } else { a.wk.bool_false }, [])?)
+    }
+    let res: std.bigint.BigInt = match bit {
+        0u8 => {
+            let r = v1.add(v2)
+            if r.bit_len() > cap { fail .BudgetExceeded { what: "max_nat_bits (add)" } }
+            r
+        }
+        1u8 => if v1 <= v2 { std.bigint.BigInt.zero() } else { v1.sub(v2) }
+        2u8 => {
+            if v1.bit_len() + v2.bit_len() > cap { fail .BudgetExceeded { what: "max_nat_bits (mul)" } }
+            v1.mul(v2)
+        }
+        3u8 => {
+            if v2.is_zero() { std.bigint.BigInt.one() }
+            else if v1.is_zero() { std.bigint.BigInt.zero() }
+            else if v1 == std.bigint.BigInt.one() { std.bigint.BigInt.one() }
+            else {
+                let .Ok(exp_u) = (try v2.to_u64_checked()) else { fail .BudgetExceeded { what: "max_nat_bits (pow)" } }
+                let bl = v1.bit_len()
+                if exp_u > 0xffff_ffffu64 || bl > cap || exp_u > cap / bl {
+                    fail .BudgetExceeded { what: "max_nat_bits (pow)" }
+                }
+                v1.pow(exp_u.to_u32())
+            }
+        }
+        4u8 => {
+            let x = v1; let y = v2
+            while !y.is_zero() {
+                b.tick()?
+                let rem = x.rem(y) catch { std.DivByZero => std.bigint.BigInt.zero() }
+                x = y; y = rem
+            }
+            x
+        }
+        5u8 => if v2.is_zero() { std.bigint.BigInt.zero() } else { v1.div(v2) catch { std.DivByZero => std.bigint.BigInt.zero() } }
+        6u8 => if v2.is_zero() { v1 } else { v1.rem(v2) catch { std.DivByZero => v1 } }
+        9u8 => v1.bit_and(v2)
+        10u8 => v1.bit_or(v2)
+        11u8 => v1.bit_xor(v2)
+        12u8 => {
+            if v1.is_zero() { std.bigint.BigInt.zero() }
+            else {
+                let .Ok(sh) = (try v2.to_u64_checked()) else { fail .BudgetExceeded { what: "max_nat_bits (shl)" } }
+                if sh > cap || v1.bit_len() > cap - sh { fail .BudgetExceeded { what: "max_nat_bits (shl)" } }
+                v1.shl(sh)
+            }
+        }
+        13u8 => {
+            if v1.is_zero() { std.bigint.BigInt.zero() }
+            else {
+                match (try v2.to_u64_checked()) {
+                    .Ok(sh) => if sh >= v1.bit_len() { std.bigint.BigInt.zero() } else { v1.shr(sh) }
+                    .Err(_) => std.bigint.BigInt.zero()
+                }
+            }
+        }
+        _ => return .None
+    }
+    .Some(a.mk_nat_lit(res)?)
+}
+
+pub fn Checker.whnf(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, e: ExprId) -> ExprId fails { KernelErr } {
+    match a.node(e) {
+        .BVar { .. } | .Sort { .. } | .Pi { .. } | .NatLit { .. } | .StrLit { .. } => return e
+        .FVar { id } => if !tc.is_let_fvar(id) { return e }
+        _ => ()
+    }
+    if tc.whnf_cache.lookup(e.raw) is .Some(r) { return ExprId { raw: r } }
+    b.enter()?
+    let res = try tc.whnf_loop(ct, mut a, mut b, e)
+    b.leave()
+    let r = match res { .Ok(v) => v, .Err(err) => fail err }
+    tc.whnf_cache.insert(e.raw, r.raw)
+    r
+}
+
+priv fn Checker.whnf_loop(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, e0: ExprId) -> ExprId fails { KernelErr } {
+    let t = e0
+    loop () {
+        b.tick()?
+        let t1 = tc.whnf_core(ct, mut a, mut b, t, false, false)?
+        if tc.reduce_nat(ct, mut a, mut b, t1)? is .Some(v) { return v }
+        if tc.unfold_def(ct, mut a, t1)? is .Some(nt) { t = nt }
+        else { return t1 }
+    }
+}
+
+// --- Definitional equality ---
+
+priv fn levels_eqv(mut a: Arena, e1: ExprId, e2: ExprId) -> bool {
+    let u1 = a.const_levels(e1)
+    let u2 = a.const_levels(e2)
+    if u1.len() != u2.len() { return false }
+    for i in 0..u1.len() {
+        if !a.level_eqv(u1[i], u2[i]) { return false }
+    }
+    true
+}
+
+priv fn Checker.is_def_eq_binding(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, t0: ExprId, s0: ExprId, is_lam: bool) -> bool fails { KernelErr } {
+    let mark = tc.lctx.save()
+    let res = try tc.is_def_eq_binding_inner(ct, mut a, mut b, t0, s0, is_lam)
+    tc.lctx.restore(mark)
+    match res { .Ok(v) => v, .Err(err) => fail err }
+}
+
+priv fn Checker.is_def_eq_binding_inner(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, t0: ExprId, s0: ExprId, is_lam: bool) -> bool fails { KernelErr } {
+    let subst: Vec<ExprId> = []
+    let t = t0; let s = s0
+    loop () {
+        b.tick()?
+        let (td, tb) = match a.node(t) {
+            .Lam { ty, body, .. } if is_lam => (ty, body)
+            .Pi { ty, body, .. } if !is_lam => (ty, body)
+            _ => break
+        }
+        let (sn, sd, sb, sbi) = match a.node(s) {
+            .Lam { name, ty, body, bi } if is_lam => (name, ty, body, bi)
+            .Pi { name, ty, body, bi } if !is_lam => (name, ty, body, bi)
+            _ => break
+        }
+        let s_ty_opt: Option<ExprId> = .None
+        if !a.alpha_eq(td, sd) {
+            let st = a.instantiate_rev(sd, subst.view_of())?
+            let tt = a.instantiate_rev(td, subst.view_of())?
+            if !tc.is_def_eq(ct, mut a, mut b, tt, st)? { return false }
+            s_ty_opt = .Some(st)
+        }
+        if a.has_loose_bvars(tb) || a.has_loose_bvars(sb) {
+            let st = match s_ty_opt { .Some(v) => v, .None => a.instantiate_rev(sd, subst.view_of())? }
+            let (_, fe) = tc.lctx.push_decl(mut a, sn, st, .None, sbi)?
+            subst.push(fe)
+        } else {
+            subst.push(a.wk.dont_care)
+        }
+        t = tb; s = sb
+    }
+    let ti = a.instantiate_rev(t, subst.view_of())?
+    let si = a.instantiate_rev(s, subst.view_of())?
+    tc.is_def_eq(ct, mut a, mut b, ti, si)?
+}
+
+priv fn Checker.quick_is_def_eq(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, t: ExprId, s: ExprId) -> LBool fails { KernelErr } {
+    if tc.eqv.is_equiv(a, t, s) { return .True }
+    match (a.node(t), a.node(s)) {
+        (.Lam { .. }, .Lam { .. }) => to_lbool(tc.is_def_eq_binding(ct, mut a, mut b, t, s, true)?)
+        (.Pi { .. }, .Pi { .. }) => to_lbool(tc.is_def_eq_binding(ct, mut a, mut b, t, s, false)?)
+        (.Sort { lvl: l1 }, .Sort { lvl: l2 }) => to_lbool(a.level_eqv(l1, l2))
+        (.NatLit { idx: i1 }, .NatLit { idx: i2 }) => to_lbool(i1 == i2)
+        (.StrLit { idx: i1 }, .StrLit { idx: i2 }) => to_lbool(i1 == i2)
+        _ => .Undef
+    }
+}
+
+priv fn Checker.is_def_eq_args(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, t0: ExprId, s0: ExprId) -> bool fails { KernelErr } {
+    let t = t0; let s = s0
+    while a.node(t) is .App { fn_e: tf, arg: ta } && a.node(s) is .App { fn_e: sf, arg: sa } {
+        if !tc.is_def_eq(ct, mut a, mut b, ta, sa)? { return false }
+        t = tf; s = sf
+    }
+    !(a.node(t) is .App { .. }) && !(a.node(s) is .App { .. })
+}
+
+priv fn Checker.is_def_eq_app(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, t: ExprId, s: ExprId) -> bool fails { KernelErr } {
+    if !(a.node(t) is .App { .. }) || !(a.node(s) is .App { .. }) { return false }
+    let ta: Vec<ExprId> = []; let sa: Vec<ExprId> = []
+    let tf = a.get_app_args(t, mut ta)
+    let sf = a.get_app_args(s, mut sa)
+    if ta.len() != sa.len() { return false }
+    if !tc.is_def_eq(ct, mut a, mut b, tf, sf)? { return false }
+    for i in 0..ta.len() {
+        if !tc.is_def_eq(ct, mut a, mut b, ta[i], sa[i])? { return false }
+    }
+    true
+}
+
+priv fn Checker.try_eta_exp_core(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, t: ExprId, s: ExprId) -> bool fails { KernelErr } {
+    if !(a.node(t) is .Lam { .. }) || (a.node(s) is .Lam { .. }) { return false }
+    let st0 = tc.infer_core(ct, mut a, mut b, s, true)?
+    let st = tc.whnf(ct, mut a, mut b, st0)?
+    let .Pi { name, ty, bi, .. } = a.node(st) else { return false }
+    let b0 = a.mk_bvar(0)?
+    let sb = a.mk_app(s, b0)?
+    let ns = a.mk_lam(name, ty, sb, bi)?
+    tc.is_def_eq(ct, mut a, mut b, t, ns)?
+}
+
+priv fn Checker.try_eta_struct_core(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, t: ExprId, s: ExprId) -> bool fails { KernelErr } {
+    let f = a.get_app_fn(s)
+    let .Const { name, .. } = a.node(f) else { return false }
+    let .Some(fi) = ct.find_idx(name) else { return false }
+    let .Ctor { induct, num_params, num_fields, .. } = ct.entries[fi].kind else { return false }
+    if a.get_app_num_args(s) != num_params.to_u64() + num_fields.to_u64() { return false }
+    if !ct.is_non_rec_structure(induct) { return false }
+    let tt = tc.infer_core(ct, mut a, mut b, t, true)?
+    if tc.is_prop(ct, mut a, mut b, tt)? { return false }
+    let st = tc.infer_core(ct, mut a, mut b, s, true)?
+    if !tc.is_def_eq(ct, mut a, mut b, tt, st)? { return false }
+    let sa: Vec<ExprId> = []
+    let _ = a.get_app_args(s, mut sa)
+    for i in num_params.to_u64()..sa.len() {
+        let p = a.mk_proj(induct, (i - num_params.to_u64()).to_u32(), t)?
+        if !tc.is_def_eq(ct, mut a, mut b, p, sa[i])? { return false }
+    }
+    true
+}
+
+priv fn Checker.is_def_eq_proof_irrel(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, t: ExprId, s: ExprId) -> LBool fails { KernelErr } {
+    let tt = tc.infer_core(ct, mut a, mut b, t, true)?
+    if !tc.is_prop(ct, mut a, mut b, tt)? { return .Undef }
+    let st = tc.infer_core(ct, mut a, mut b, s, true)?
+    to_lbool(tc.is_def_eq(ct, mut a, mut b, tt, st)?)
+}
+
+priv fn Checker.try_unfold_proj_app(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, e: ExprId) -> Option<ExprId> fails { KernelErr } {
+    let f = a.get_app_fn(e)
+    if a.node(f) is .Proj { .. } {
+        let en = tc.whnf_core(ct, mut a, mut b, e, false, false)?
+        if en != e { return .Some(en) }
+    }
+    .None
+}
+
+priv fn Checker.lazy_delta_step(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, mut t_n: ExprId, mut s_n: ExprId) -> RedStatus fails { KernelErr } {
+    let dt = tc.is_delta(ct, a, t_n)
+    let ds = tc.is_delta(ct, a, s_n)
+    match (dt, ds) {
+        (.None, .None) => return .DefUnknown
+        (.Some(_), .None) => {
+            if tc.try_unfold_proj_app(ct, mut a, mut b, s_n)? is .Some(sn) { s_n = sn }
+            else {
+                let .Some(ut) = tc.unfold_def(ct, mut a, t_n)? else { return .DefUnknown }
+                t_n = tc.whnf_core(ct, mut a, mut b, ut, false, true)?
+            }
+        }
+        (.None, .Some(_)) => {
+            if tc.try_unfold_proj_app(ct, mut a, mut b, t_n)? is .Some(tn) { t_n = tn }
+            else {
+                let .Some(us) = tc.unfold_def(ct, mut a, s_n)? else { return .DefUnknown }
+                s_n = tc.whnf_core(ct, mut a, mut b, us, false, true)?
+            }
+        }
+        (.Some((ti, th)), .Some((si, sh))) => {
+            let c = compare_hints(th, sh)
+            if c < 0 {
+                let .Some(ut) = tc.unfold_def(ct, mut a, t_n)? else { return .DefUnknown }
+                t_n = tc.whnf_core(ct, mut a, mut b, ut, false, true)?
+            } else if c > 0 {
+                let .Some(us) = tc.unfold_def(ct, mut a, s_n)? else { return .DefUnknown }
+                s_n = tc.whnf_core(ct, mut a, mut b, us, false, true)?
+            } else {
+                if ti == si && (th is .Regular { .. }) && (a.node(t_n) is .App { .. }) && (a.node(s_n) is .App { .. }) {
+                    let fk = pair_key(t_n.raw, s_n.raw)
+                    if !tc.fail_cache.contains(fk) {
+                        if levels_eqv(mut a, a.get_app_fn(t_n), a.get_app_fn(s_n)) && tc.is_def_eq_args(ct, mut a, mut b, t_n, s_n)? {
+                            return .DefEqual
+                        }
+                        let _ = tc.fail_cache.insert(fk)
+                    }
+                }
+                let .Some(ut) = tc.unfold_def(ct, mut a, t_n)? else { return .DefUnknown }
+                let .Some(us) = tc.unfold_def(ct, mut a, s_n)? else { return .DefUnknown }
+                t_n = tc.whnf_core(ct, mut a, mut b, ut, false, true)?
+                s_n = tc.whnf_core(ct, mut a, mut b, us, false, true)?
+            }
+        }
+    }
+    match tc.quick_is_def_eq(ct, mut a, mut b, t_n, s_n)? {
+        .True => .DefEqual
+        .False => .DefDiff
+        .Undef => .Continue
+    }
+}
+
+priv fn is_nat_zero(a: Arena, e: ExprId) -> bool {
+    match a.node(e) {
+        .Const { name, levels_len: 0, .. } => name == a.wk.nat_zero
+        .NatLit { idx } => a.nats[idx.to_u64()].is_zero()
+        _ => false
+    }
+}
+
+priv fn is_nat_succ(mut a: Arena, e: ExprId) -> Option<ExprId> fails { KernelErr } {
+    match a.node(e) {
+        .NatLit { idx } => {
+            let v = a.nats[idx.to_u64()].clone()
+            if v.is_zero() { .None } else { .Some(a.mk_nat_lit(v.sub(std.bigint.BigInt.one()))?) }
+        }
+        .App { fn_e, arg } => {
+            if a.node(fn_e) is .Const { name, levels_len: 0, .. } && name == a.wk.nat_succ { .Some(arg) }
+            else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn Checker.is_def_eq_offset(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, t0: ExprId, s0: ExprId) -> LBool fails { KernelErr } {
+    if !ct.nat_ok { return .Undef }
+    let t = t0; let s = s0
+    let peeled = false
+    loop () {
+        if is_nat_zero(a, t) && is_nat_zero(a, s) { return .True }
+        if a.node(t) is .NatLit { idx: i1 } && a.node(s) is .NatLit { idx: i2 } { return to_lbool(i1 == i2) }
+        let pt = is_nat_succ(mut a, t)?
+        let ps = is_nat_succ(mut a, s)?
+        if pt is .Some(nt) && ps is .Some(ns) {
+            b.tick()?
+            t = nt; s = ns; peeled = true
+        } else {
+            break
+        }
+    }
+    if peeled { to_lbool(tc.is_def_eq_core(ct, mut a, mut b, t, s)?) } else { .Undef }
+}
+
+priv fn Checker.lazy_delta_reduction(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, mut t_n: ExprId, mut s_n: ExprId) -> LBool fails { KernelErr } {
+    loop () {
+        b.tick()?
+        let ro = tc.is_def_eq_offset(ct, mut a, mut b, t_n, s_n)?
+        if !(ro is .Undef) { return ro }
+        if (!a.has_fvar(t_n) && !a.has_fvar(s_n)) || tc.eager_reduce {
+            if tc.reduce_nat(ct, mut a, mut b, t_n)? is .Some(tv) {
+                return to_lbool(tc.is_def_eq_core(ct, mut a, mut b, tv, s_n)?)
+            }
+            if tc.reduce_nat(ct, mut a, mut b, s_n)? is .Some(sv) {
+                return to_lbool(tc.is_def_eq_core(ct, mut a, mut b, t_n, sv)?)
+            }
+        }
+        match tc.lazy_delta_step(ct, mut a, mut b, mut t_n, mut s_n)? {
+            .Continue => ()
+            .DefUnknown => return .Undef
+            .DefEqual => return .True
+            .DefDiff => return .False
+        }
+    }
+}
+
+priv fn Checker.lazy_delta_proj(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, t0: ExprId, s0: ExprId, sname: NameId, idx: u32) -> bool fails { KernelErr } {
+    let t_n = t0; let s_n = s0
+    loop () {
+        b.tick()?
+        match tc.lazy_delta_step(ct, mut a, mut b, mut t_n, mut s_n)? {
+            .Continue => ()
+            .DefEqual => return true
+            .DefUnknown | .DefDiff => {
+                if tc.reduce_proj_core(ct, mut a, mut b, t_n, sname, idx)? is .Some(tp) {
+                    if tc.reduce_proj_core(ct, mut a, mut b, s_n, sname, idx)? is .Some(sp) {
+                        return tc.is_def_eq_core(ct, mut a, mut b, tp, sp)?
+                    }
+                }
+                return tc.is_def_eq_core(ct, mut a, mut b, t_n, s_n)?
+            }
+        }
+    }
+}
+
+priv fn Checker.try_str_lit_exp_core(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, t: ExprId, s: ExprId) -> LBool fails { KernelErr } {
+    if !ct.str_ok { return .Undef }
+    if (a.node(t) is .StrLit { .. }) && (a.node(s) is .App { fn_e, .. }) && a.is_const_named(fn_e, a.wk.string_of_list) {
+        let sc = str_lit_to_ctor(mut a, t)?
+        let w = tc.whnf(ct, mut a, mut b, sc)?
+        return to_lbool(tc.is_def_eq_core(ct, mut a, mut b, w, s)?)
+    }
+    .Undef
+}
+
+priv fn Checker.is_def_eq_unit_like(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, t: ExprId, s: ExprId) -> bool fails { KernelErr } {
+    let tt0 = tc.infer_core(ct, mut a, mut b, t, true)?
+    let tt = tc.whnf(ct, mut a, mut b, tt0)?
+    let head = a.get_app_fn(tt)
+    let .Const { name, .. } = a.node(head) else { return false }
+    if !ct.is_non_rec_structure(name) { return false }
+    let .Some(ii) = ct.find_idx(name) else { return false }
+    let .Inductive { ctors, .. } = ct.entries[ii].kind else { return false }
+    let .Some(ci) = ct.find_idx(ctors[0]) else { return false }
+    let .Ctor { num_fields: 0, .. } = ct.entries[ci].kind else { return false }
+    let st = tc.infer_core(ct, mut a, mut b, s, true)?
+    tc.is_def_eq_core(ct, mut a, mut b, tt, st)?
+}
+
+priv fn Checker.is_def_eq_core(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, t: ExprId, s: ExprId) -> bool fails { KernelErr } {
+    b.enter()?
+    let res = try tc.is_def_eq_core_inner(ct, mut a, mut b, t, s)
+    b.leave()
+    match res { .Ok(v) => v, .Err(err) => fail err }
+}
+
+priv fn Checker.is_def_eq_core_inner(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, t0: ExprId, s0: ExprId) -> bool fails { KernelErr } {
+    let t = t0; let s = s0
+    loop () {
+        let q0 = tc.quick_is_def_eq(ct, mut a, mut b, t, s)?
+        if !(q0 is .Undef) { return q0 is .True }
+
+        // Fast path for `decide` / proof by reflection (`t =?= Bool.true`).
+        if (!a.has_fvar(t) || tc.eager_reduce) && a.is_const_named(s, a.wk.bool_true) {
+            let wt = tc.whnf(ct, mut a, mut b, t)?
+            if a.is_const_named(wt, a.wk.bool_true) { return true }
+        }
+
+        let t_n = tc.whnf_core(ct, mut a, mut b, t, false, true)?
+        let s_n = tc.whnf_core(ct, mut a, mut b, s, false, true)?
+        if t_n != t || s_n != s {
+            let q1 = tc.quick_is_def_eq(ct, mut a, mut b, t_n, s_n)?
+            if !(q1 is .Undef) { return q1 is .True }
+        }
+
+        let pi_r = tc.is_def_eq_proof_irrel(ct, mut a, mut b, t_n, s_n)?
+        if !(pi_r is .Undef) { return pi_r is .True }
+
+        let ld = tc.lazy_delta_reduction(ct, mut a, mut b, mut t_n, mut s_n)?
+        if !(ld is .Undef) { return ld is .True }
+
+        if a.node(t_n) is .Const { name: n1, .. } && a.node(s_n) is .Const { name: n2, .. } {
+            if n1 == n2 && levels_eqv(mut a, t_n, s_n) { return true }
+        }
+        if a.node(t_n) is .FVar { id: i1 } && a.node(s_n) is .FVar { id: i2 } && i1 == i2 {
+            return true
+        }
+        if a.node(t_n) is .Proj { type_name: sn1, idx: i1, expr: e1 }
+            && a.node(s_n) is .Proj { type_name: sn2, idx: i2, expr: e2 }
+            && sn1 == sn2 && i1 == i2 {
+            if tc.lazy_delta_proj(ct, mut a, mut b, e1, e2, sn1, i1)? { return true }
+        }
+
+        let t_nn = tc.whnf_core(ct, mut a, mut b, t_n, false, false)?
+        let s_nn = tc.whnf_core(ct, mut a, mut b, s_n, false, false)?
+        if t_nn != t_n || s_nn != s_n {
+            t = t_nn; s = s_nn
+            continue
+        }
+
+        if tc.is_def_eq_app(ct, mut a, mut b, t_n, s_n)? { return true }
+        if tc.try_eta_exp_core(ct, mut a, mut b, t_n, s_n)? || tc.try_eta_exp_core(ct, mut a, mut b, s_n, t_n)? {
+            return true
+        }
+        if tc.try_eta_struct_core(ct, mut a, mut b, t_n, s_n)? || tc.try_eta_struct_core(ct, mut a, mut b, s_n, t_n)? {
+            return true
+        }
+        let sr1 = tc.try_str_lit_exp_core(ct, mut a, mut b, t_n, s_n)?
+        if !(sr1 is .Undef) { return sr1 is .True }
+        let sr2 = tc.try_str_lit_exp_core(ct, mut a, mut b, s_n, t_n)?
+        if !(sr2 is .Undef) { return sr2 is .True }
+        return tc.is_def_eq_unit_like(ct, mut a, mut b, t_n, s_n)?
+    }
+}
+
+pub fn Checker.is_def_eq(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, t: ExprId, s: ExprId) -> bool fails { KernelErr } {
+    let r = tc.is_def_eq_core(ct, mut a, mut b, t, s)?
+    if r { tc.eqv.union(t, s) }
+    r
+}

@@ -19,6 +19,7 @@ Build any app from the repository root with `blood build <entry> -o <name>` (see
 | [`bgrep`](bgrep/) | Recursive line-oriented searcher with `ripgrep`-compatible output |
 | [`bhash`](bhash/) | Streaming BLAKE3 and SHA-256 checksum printer and verifier |
 | [`bjq`](bjq/) | `jq`-style JSON filter processor |
+| [`blood-check-proof`](blood-check-proof/) | Standalone, zero-cache pCIC proof-bundle rechecker (`.bproof` and `lean4export` NDJSON) |
 | [`blood-loc`](blood-loc/) | Code line counter with language breakdown and JSON output |
 | [`blood-sd`](blood-sd/) | Find-and-replace CLI over stdin or files (atomic in-place rename) |
 | [`blood-tools`](blood-tools/) | Adoption switcher for the Blood CLI suite |

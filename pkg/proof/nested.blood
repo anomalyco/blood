@@ -1,0 +1,547 @@
+/// Nested-inductive elimination and restoration (mirrors Lean 4.34's
+/// `elim_nested_inductive_fn` in `src/kernel/inductive.cpp`).
+///
+/// Trust boundary: part of `pkg/proof`.
+/// - Rejects any declaration mentioning the reserved `_nested` prefix (in either
+///   `Const` or `Proj.type_name`, closing Lean's `_nested` escape).
+/// - Eliminates nested occurrences `I Ds is` into auxiliary mutual types
+///   `_nested.I_k As is`, checks the resulting mutual block with
+///   `add_inductive_inner` (strict positivity, universes, large-elim, recursors),
+///   rolls back the temporary `_nested.*` constants, restores the original
+///   nested types and `<main>.rec_1`, `<main>.rec_2`, ..., and finally
+///   re-typechecks every `I Ds` parametric application, restored constructor
+///   type, restored recursor type, and restored recursor rule RHS in the final
+///   environment.
+namespace proof
+
+priv fn name_prepend(mut a: Arena, pref: NameId, n: NameId) -> NameId {
+    let segs: Vec<NameNode> = []
+    let cur = n
+    while cur != NAME_ANON {
+        let nd = a.names[cur.raw.to_u64()].clone()
+        cur = match nd { .Str { pre, .. } | .Num { pre, .. } => pre, .Anon => NAME_ANON }
+        segs.push(move nd)
+    }
+    let out = pref
+    let i = segs.len()
+    while i > 0 {
+        i -= 1
+        out = match segs[i].clone() {
+            .Str { s, .. } => a.name_str(out, s)
+            .Num { n: k, .. } => a.name_num(out, k)
+            .Anon => out
+        }
+    }
+    out
+}
+
+priv fn check_no_nested_prefix(a: Arena, nested_pref: NameId, decl: NameId, e0: ExprId) fails { KernelErr } {
+    if a.name_is_prefix(nested_pref, decl) {
+        fail .InvalidInductive { ctx: "declaration `${a.format_name(decl)}` uses reserved `_nested` prefix" }
+    }
+    let seen: Set<u32> = Set.new()
+    let stack: Vec<ExprId> = [e0]
+    while stack.len() > 0 {
+        let e = stack.pop() catch { std.NotFound => break }
+        if seen.contains(e.raw) { continue }
+        let _ = seen.insert(e.raw)
+        match a.node(e) {
+            .Const { name, .. } => {
+                if a.name_is_prefix(nested_pref, name) {
+                    fail .InvalidInductive { ctx: "`${a.format_name(decl)}` references reserved `_nested` constant" }
+                }
+            }
+            .Proj { type_name, expr, .. } => {
+                if a.name_is_prefix(nested_pref, type_name) {
+                    fail .InvalidInductive { ctx: "`${a.format_name(decl)}` projects reserved `_nested` type" }
+                }
+                stack.push(expr)
+            }
+            .App { fn_e, arg } => { stack.push(arg); stack.push(fn_e) }
+            .Lam { ty, body, .. } | .Pi { ty, body, .. } => { stack.push(body); stack.push(ty) }
+            .Let { ty, val, body, .. } => { stack.push(body); stack.push(val); stack.push(ty) }
+            _ => ()
+        }
+    }
+}
+
+priv struct NestedElim {
+    pub nested_pref: NameId,
+    pub next_fvar: u32,
+    pub next_idx: u64,
+    pub params_lctx: LocalCtx,
+    pub param_ids: Vec<u32>,
+    pub param_exprs: Vec<ExprId>,
+    pub lvls: Vec<LevelId>,
+    pub nested_aux: Vec<(ExprId, NameId)>, // (I Ds with m_params fvars, auxI_name)
+    pub new_types: Vec<IndTypeSpec>,
+}
+
+priv fn NestedElim.mk_unique(mut ne: NestedElim, ct: ConstTable, mut a: Arena, base: NameId) -> NameId {
+    loop () {
+        let r = a.name_append_after(base, "_${ne.next_idx}")
+        ne.next_idx += 1
+        if !ct.contains(r) {
+            let dup = for (_, an) in ne.nested_aux { if an == r { break true } } else { false }
+            if !dup { return r }
+        }
+    }
+}
+
+priv fn NestedElim.replace_params(ne: NestedElim, mut a: Arena, e: ExprId, as_ids: [u32]) -> ExprId fails { KernelErr } {
+    let ab = a.abstract_fvars(e, as_ids)?
+    a.instantiate_rev(ab, ne.param_exprs.view_of())?
+}
+
+priv fn NestedElim.peel_params(mut ne: NestedElim, mut a: Arena, ty0: ExprId, nparams: u32, mut lc: LocalCtx, mut ids: Vec<u32>, mut exprs: Vec<ExprId>) -> ExprId fails { KernelErr } {
+    lc.next_id = ne.next_fvar
+    let t = ty0
+    for _ in 0..nparams {
+        let .Pi { name, ty: dom, body, bi } = a.node(t) else {
+            fail .InvalidInductive { ctx: "invalid inductive declaration: fewer Pi binders than num_params" }
+        }
+        let (fid, fe) = lc.push_decl(mut a, name, dom, .None, bi)?
+        ids.push(fid); exprs.push(fe)
+        t = a.instantiate_one(body, fe)?
+    }
+    ne.next_fvar = lc.next_id
+    t
+}
+
+priv fn instantiate_pi_params(mut a: Arena, e0: ExprId, params: [ExprId]) -> ExprId fails { KernelErr } {
+    let e = e0
+    for _ in 0..params.len() {
+        let .Pi { body, .. } = a.node(e) else {
+            fail .InvalidInductive { ctx: "ill-formed nested inductive parameter list" }
+        }
+        e = body
+    }
+    a.instantiate_rev(e, params)?
+}
+
+priv fn NestedElim.replace_if_nested(
+    mut ne: NestedElim,
+    ct: ConstTable,
+    mut a: Arena,
+    lc: LocalCtx,
+    as_ids: [u32],
+    as_exprs: [ExprId],
+    e: ExprId,
+) -> Option<ExprId> fails { KernelErr } {
+    if !(a.node(e) is .App { .. }) { return .None }
+    let args: Vec<ExprId> = []
+    let fn_e = a.get_app_args(e, mut args)
+    let .Const { name: i_name, .. } = a.node(fn_e) else { return .None }
+    let .Some(ii) = ct.find_idx(i_name) else { return .None }
+    let i_ci = ct.entry(ii)
+    let .Inductive { num_params: i_np, all: i_all, .. } = i_ci.kind else { return .None }
+    let np = i_np.to_u64()
+    if np > args.len() { return .None }
+    let cur_names: Vec<NameId> = [t.name for t in ne.new_types]
+    let is_nested = false
+    let has_lbv = false
+    for k in 0..np {
+        if a.has_loose_bvars(args[k]) { has_lbv = true }
+        if a.contains_any_const(args[k], cur_names.view_of()) { is_nested = true }
+    }
+    if !is_nested { return .None }
+    if has_lbv {
+        fail .InvalidInductive { ctx: "nested inductive `${a.format_name(i_name)}` parameters cannot contain local variables" }
+    }
+    let i_lvls = a.const_levels(fn_e)
+    if i_lvls.len() != i_ci.lparams.len() {
+        fail .LevelArity { name: a.format_name(i_name), expected: i_ci.lparams.len().to_u32(), got: i_lvls.len().to_u32() }
+    }
+    let i_ds = a.mk_app_slice(fn_e, args[0..np])?
+    let i_params = ne.replace_params(mut a, i_ds, as_ids)?
+    let existing: Option<NameId> = for (pe, pn) in ne.nested_aux {
+        if a.alpha_eq(pe, i_params) { break .Some(pn) }
+    } else { .None }
+    if existing is .Some(aux_n) {
+        let ac = a.mk_const(aux_n, ne.lvls.view_of())?
+        let a1 = a.mk_app_slice(ac, as_exprs)?
+        return .Some(a.mk_app_slice(a1, args[np..args.len()])?)
+    }
+    let i_all_c = i_all.clone()
+    let result: Option<ExprId> = .None
+    for j_name in i_all_c {
+        let .Some(ji) = ct.find_idx(j_name) else { fail .InvalidInductive { ctx: "missing mutual nested type" } }
+        let j_ci = ct.entry(ji)
+        let .Inductive { ctors: j_ctors, .. } = j_ci.kind else { fail .InvalidInductive { ctx: "not inductive" } }
+        if j_ci.lparams.len() != i_lvls.len() { fail .InvalidInductive { ctx: "nested level arity" } }
+        let j_c = a.mk_const(j_name, i_lvls.view_of())?
+        let j_ds = a.mk_app_slice(j_c, args[0..np])?
+        let pref_j = name_prepend(mut a, ne.nested_pref, j_name)
+        let aux_j = ne.mk_unique(ct, mut a, pref_j)
+        let jt0 = a.instantiate_lparams(j_ci.ty, j_ci.lparams.view_of(), i_lvls.view_of())?
+        let jt1 = instantiate_pi_params(mut a, jt0, args[0..np])?
+        let aux_j_ty = lc_mk_binding(lc, mut a, as_ids, jt1, false, false)?
+        let j_params = ne.replace_params(mut a, j_ds, as_ids)?
+        ne.nested_aux.push((j_params, aux_j))
+        if j_name == i_name {
+            let ac = a.mk_const(aux_j, ne.lvls.view_of())?
+            let a1 = a.mk_app_slice(ac, as_exprs)?
+            result = .Some(a.mk_app_slice(a1, args[np..args.len()])?)
+        }
+        let aux_cs: Vec<CtorSpec> = []
+        let j_ctors_c = j_ctors.clone()
+        for jc_name in j_ctors_c {
+            let .Some(jci) = ct.find_idx(jc_name) else { fail .InvalidInductive { ctx: "missing nested ctor" } }
+            let jc = ct.entry(jci)
+            let aux_cn = a.name_replace_prefix(jc_name, j_name, aux_j)
+            let ct0 = a.instantiate_lparams(jc.ty, jc.lparams.view_of(), i_lvls.view_of())?
+            let ct1 = instantiate_pi_params(mut a, ct0, args[0..np])?
+            let aux_ct = lc_mk_binding(lc, mut a, as_ids, ct1, false, false)?
+            aux_cs.push(CtorSpec { name: aux_cn, ty: aux_ct })
+        }
+        ne.new_types.push(IndTypeSpec { name: aux_j, ty: aux_j_ty, ctors: move aux_cs })
+    }
+    result
+}
+
+/// Top-down memoized replacement of nested inductive occurrences (matches Lean's `replace`).
+priv fn NestedElim.replace_all(
+    mut ne: NestedElim,
+    ct: ConstTable,
+    mut a: Arena,
+    lc: LocalCtx,
+    as_ids: [u32],
+    as_exprs: [ExprId],
+    e0: ExprId,
+) -> ExprId fails { KernelErr } {
+    let cache: Map<u32, u32> = Map.new()
+    let stack: Vec<(ExprId, bool)> = [(e0, false)]
+    while stack.len() > 0 {
+        let (e, done) = stack.pop() catch { std.NotFound => break }
+        if cache.contains(e.raw) { continue }
+        if !done {
+            if ne.replace_if_nested(ct, mut a, lc, as_ids, as_exprs, e)? is .Some(rep) {
+                cache.insert(e.raw, rep.raw)
+                continue
+            }
+            match a.node(e) {
+                .App { fn_e, arg } => { stack.push((e, true)); stack.push((arg, false)); stack.push((fn_e, false)) }
+                .Lam { ty, body, .. } | .Pi { ty, body, .. } => { stack.push((e, true)); stack.push((body, false)); stack.push((ty, false)) }
+                .Let { ty, val, body, .. } => { stack.push((e, true)); stack.push((body, false)); stack.push((val, false)); stack.push((ty, false)) }
+                .Proj { expr, .. } => { stack.push((e, true)); stack.push((expr, false)) }
+                _ => cache.insert(e.raw, e.raw)
+            }
+        } else {
+            let r = rebuild_u32(mut a, e, cache)?
+            cache.insert(e.raw, r.raw)
+        }
+    }
+    ExprId { raw: cache.lookup(e0.raw) ?? e0.raw }
+}
+
+priv fn rebuild_u32(mut a: Arena, e: ExprId, cache: Map<u32, u32>) -> ExprId fails { KernelErr } {
+    match a.node(e) {
+        .App { fn_e, arg } => {
+            let nf = ExprId { raw: cache.lookup(fn_e.raw) ?? fn_e.raw }
+            let na = ExprId { raw: cache.lookup(arg.raw) ?? arg.raw }
+            if nf == fn_e && na == arg { e } else { a.mk_app(nf, na)? }
+        }
+        .Lam { name, ty, body, bi } => {
+            let nt = ExprId { raw: cache.lookup(ty.raw) ?? ty.raw }
+            let nb = ExprId { raw: cache.lookup(body.raw) ?? body.raw }
+            if nt == ty && nb == body { e } else { a.mk_lam(name, nt, nb, bi)? }
+        }
+        .Pi { name, ty, body, bi } => {
+            let nt = ExprId { raw: cache.lookup(ty.raw) ?? ty.raw }
+            let nb = ExprId { raw: cache.lookup(body.raw) ?? body.raw }
+            if nt == ty && nb == body { e } else { a.mk_pi(name, nt, nb, bi)? }
+        }
+        .Let { name, ty, val, body } => {
+            let nt = ExprId { raw: cache.lookup(ty.raw) ?? ty.raw }
+            let nv = ExprId { raw: cache.lookup(val.raw) ?? val.raw }
+            let nb = ExprId { raw: cache.lookup(body.raw) ?? body.raw }
+            if nt == ty && nv == val && nb == body { e } else { a.mk_let(name, nt, nv, nb)? }
+        }
+        .Proj { type_name, idx, expr } => {
+            let ne = ExprId { raw: cache.lookup(expr.raw) ?? expr.raw }
+            if ne == expr { e } else { a.mk_proj(type_name, idx, ne)? }
+        }
+        _ => e
+    }
+}
+
+priv fn restore_nested_expr(
+    mut a: Arena,
+    e0: ExprId,
+    param_ids: [u32],
+    mut next_fvar: u32,
+    aux2nested: Map<u32, ExprId>,
+    aux_ctor_ind: Map<u32, NameId>,
+    aux_rec_map: Map<u32, NameId>,
+) -> ExprId fails { KernelErr } {
+    let lc = LocalCtx.new()
+    lc.next_id = next_fvar
+    let as_ids: Vec<u32> = []; let as_exprs: Vec<ExprId> = []
+    let is_pi_root = a.node(e0) is .Pi { .. }
+    let body0 = e0
+    for _ in 0..param_ids.len() {
+        let (nm, dom, bd, bi) = match a.node(body0) {
+            .Pi { name, ty, body, bi } | .Lam { name, ty, body, bi } => (name, ty, body, bi)
+            _ => fail .InvalidInductive { ctx: "restore_nested: fewer binders than params" }
+        }
+        let (fid, fe) = lc.push_decl(mut a, nm, dom, .None, bi)?
+        as_ids.push(fid); as_exprs.push(fe)
+        body0 = a.instantiate_one(bd, fe)?
+    }
+    next_fvar = lc.next_id
+
+    let cache: Map<u32, u32> = Map.new()
+    let stack: Vec<(ExprId, bool)> = [(body0, false)]
+    let np = param_ids.len()
+    while stack.len() > 0 {
+        let (t, done) = stack.pop() catch { std.NotFound => break }
+        if cache.contains(t.raw) { continue }
+        if !done {
+            let replaced: Option<ExprId> = .None
+            if a.node(t) is .Const { name, .. } {
+                if aux_rec_map.lookup(name.raw) is .Some(new_rn) {
+                    let us = a.const_levels(t)
+                    replaced = .Some(a.mk_const(new_rn, us.view_of())?)
+                }
+            }
+            if replaced is .None {
+                let fn_e = a.get_app_fn(t)
+                if a.node(fn_e) is .Const { name: fn_n, .. } {
+                    if aux2nested.lookup(fn_n.raw) is .Some(nested) {
+                        let args: Vec<ExprId> = []
+                        let _ = a.get_app_args(t, mut args)
+                        if args.len() < np { fail .InvalidInductive { ctx: "restore_nested: unsaturated aux type" } }
+                        let ab = a.abstract_fvars(nested, param_ids)?
+                        let nt = a.instantiate_rev(ab, as_exprs.view_of())?
+                        replaced = .Some(a.mk_app_slice(nt, args[np..args.len()])?)
+                    } else if aux_ctor_ind.lookup(fn_n.raw) is .Some(aux_i) {
+                        let .Some(nested) = aux2nested.lookup(aux_i.raw) else {
+                            fail .InvalidInductive { ctx: "restore_nested: missing aux type for ctor" }
+                        }
+                        let args: Vec<ExprId> = []
+                        let _ = a.get_app_args(t, mut args)
+                        if args.len() < np { fail .InvalidInductive { ctx: "restore_nested: unsaturated aux ctor" } }
+                        let ab = a.abstract_fvars(nested, param_ids)?
+                        let nn = a.instantiate_rev(ab, as_exprs.view_of())?
+                        let i_args: Vec<ExprId> = []
+                        let i_head = a.get_app_args(nn, mut i_args)
+                        let .Const { name: i_name, .. } = a.node(i_head) else {
+                            fail .InvalidInductive { ctx: "restore_nested: nested head not const" }
+                        }
+                        let i_us = a.const_levels(i_head)
+                        let new_cn = a.name_replace_prefix(fn_n, aux_i, i_name)
+                        let new_fn = a.mk_const(new_cn, i_us.view_of())?
+                        let r0 = a.mk_app_slice(new_fn, i_args.view_of())?
+                        replaced = .Some(a.mk_app_slice(r0, args[np..args.len()])?)
+                    }
+                }
+            }
+            if replaced is .Some(rep) {
+                cache.insert(t.raw, rep.raw)
+                continue
+            }
+            match a.node(t) {
+                .App { fn_e, arg } => { stack.push((t, true)); stack.push((arg, false)); stack.push((fn_e, false)) }
+                .Lam { ty, body, .. } | .Pi { ty, body, .. } => { stack.push((t, true)); stack.push((body, false)); stack.push((ty, false)) }
+                .Let { ty, val, body, .. } => { stack.push((t, true)); stack.push((body, false)); stack.push((val, false)); stack.push((ty, false)) }
+                .Proj { expr, .. } => { stack.push((t, true)); stack.push((expr, false)) }
+                _ => cache.insert(t.raw, t.raw)
+            }
+        } else {
+            let r = rebuild_u32(mut a, t, cache)?
+            cache.insert(t.raw, r.raw)
+        }
+    }
+    let out_body = ExprId { raw: cache.lookup(body0.raw) ?? body0.raw }
+    lc_mk_binding(lc, mut a, as_ids.view_of(), out_body, !is_pi_root, false)?
+}
+
+/// Entry point handling single, mutual, and nested inductive declarations.
+priv fn add_inductive_dispatch(
+    mut env: Env,
+    move lparams: Vec<NameId>,
+    num_params: u32,
+    types: [IndTypeSpec],
+    policy: UnfoldPolicy,
+    mut budget: Budget,
+) -> Vec<NameId> fails { KernelErr } {
+    if types.len() == 0 { fail .InvalidInductive { ctx: "empty inductive declaration" } }
+    let nested_pref = env.arena.name_str(NAME_ANON, "_nested")
+    for it in types {
+        check_closed(env.arena, it.name, it.ty)?
+        check_no_nested_prefix(env.arena, nested_pref, it.name, it.ty)?
+        for c in it.ctors {
+            check_closed(env.arena, c.name, c.ty)?
+            check_no_nested_prefix(env.arena, nested_pref, c.name, c.ty)?
+        }
+    }
+    let lvls: Vec<LevelId> = [env.arena.mk_param(lp) for lp in lparams]
+    let ne = NestedElim {
+        nested_pref, next_fvar: 0, next_idx: 1,
+        params_lctx: LocalCtx.new(), param_ids: [], param_exprs: [],
+        lvls: move lvls, nested_aux: [],
+        new_types: [t.clone() for t in types],
+    }
+    let p_lc = LocalCtx.new(); let p_ids: Vec<u32> = []; let p_exprs: Vec<ExprId> = []
+    let _ = ne.peel_params(mut env.arena, types[0].ty, num_params, mut p_lc, mut p_ids, mut p_exprs)?
+    ne.params_lctx = move p_lc; ne.param_ids = move p_ids; ne.param_exprs = move p_exprs
+
+    let qhead: u64 = 0
+    while qhead < ne.new_types.len() {
+        let it = ne.new_types[qhead].clone()
+        let new_cs: Vec<CtorSpec> = []
+        for c in it.ctors {
+            let lc = LocalCtx.new(); let as_ids: Vec<u32> = []; let as_exprs: Vec<ExprId> = []
+            let cbody = ne.peel_params(mut env.arena, c.ty, num_params, mut lc, mut as_ids, mut as_exprs)?
+            let rep = ne.replace_all(env.consts, mut env.arena, lc, as_ids.view_of(), as_exprs.view_of(), cbody)?
+            let nct = lc_mk_binding(lc, mut env.arena, as_ids.view_of(), rep, false, false)?
+            new_cs.push(CtorSpec { name: c.name, ty: nct })
+        }
+        ne.new_types[qhead] = IndTypeSpec { name: it.name, ty: it.ty, ctors: move new_cs }
+        qhead += 1
+    }
+
+    let nnested = ne.nested_aux.len()
+    if nnested == 0 {
+        return add_inductive_inner(mut env, move lparams, num_params, 0u32, types, policy, mut budget)?
+    }
+
+    // Check the expanded mutual inductive in `env.consts`, snapshot its entries, then roll back `_nested.*`.
+    let saved = env.consts.len()
+    let all_aux_names = add_inductive_inner(mut env, lparams.clone(), num_params, nnested.to_u32(), ne.new_types.view_of(), policy, mut budget)?
+    let aux_entries: Vec<ConstInfo> = []
+    let aux_idx: Map<u32, u64> = Map.new()
+    for i in saved..env.consts.len() {
+        let ci = env.consts.entry(i).to_owned()
+        aux_idx.insert(ci.name.raw, aux_entries.len())
+        aux_entries.push(move ci)
+    }
+    ct_rollback_to(mut env.consts, saved)
+
+    let aux2nested: Map<u32, ExprId> = Map.new()
+    for (ne_e, an) in ne.nested_aux { aux2nested.insert(an.raw, ne_e) }
+    let aux_ctor_ind: Map<u32, NameId> = Map.new()
+    for ci in aux_entries {
+        if ci.kind is .Ctor { induct, .. } && aux2nested.contains(induct.raw) {
+            aux_ctor_ind.insert(ci.name.raw, induct)
+        }
+    }
+
+    let orig_names: Vec<NameId> = [t.name for t in types]
+    let main_rec = env.arena.name_str(types[0].name, "rec")
+    let aux_rec_names: Vec<NameId> = []
+    let aux_rec_map: Map<u32, NameId> = Map.new()
+    let next_r: u64 = 1
+    for i in types.len()..all_aux_names.len() {
+        let old_rn = env.arena.name_str(all_aux_names[i], "rec")
+        let new_rn = env.arena.name_append_after(main_rec, "_$next_r")
+        next_r += 1
+        aux_rec_names.push(old_rn)
+        aux_rec_map.insert(old_rn.raw, new_rn)
+    }
+
+    let block_digest = compute_ind_block_digest(env.consts, env.arena, lparams.view_of(), num_params, types, orig_names.view_of())
+    let all_orig_exprs: Vec<ExprId> = []
+    for it in types { all_orig_exprs.push(it.ty); for c in it.ctors { all_orig_exprs.push(c.ty) } }
+    let block_axioms = collect_transitive_axioms(env.consts, env.arena, all_orig_exprs.view_of(), .None)
+
+    let nf = ne.next_fvar
+    let empty_rm: Map<u32, NameId> = Map.new()
+    let new_rec_names: Vec<NameId> = []
+    let recs_to_process: Vec<NameId> = []
+    for it in types {
+        let .Some(ai) = aux_idx.lookup(it.name.raw) else { fail .InvalidInductive { ctx: "missing aux ind" } }
+        let ici = aux_entries[ai].clone()
+        let .Inductive { num_indices, ctors, is_rec, is_reflexive, .. } = ici.kind else {
+            fail .InvalidInductive { ctx: "aux entry not inductive" }
+        }
+        check_fresh_name(env.consts, env.arena, it.name)?
+        let md = compute_decl_digest(env.arena, 6u8, it.name, lparams.view_of(), block_digest, .None)
+        ct_push_raw(mut env.consts, ConstInfo {
+            name: it.name, lparams: lparams.clone(), ty: ici.ty,
+            kind: .Inductive { num_params, num_indices, num_nested: nnested.to_u32(), all: orig_names.clone(), ctors: ctors.clone(), is_rec, is_reflexive },
+            type_digest: md, full_digest: md, axioms: block_axioms.clone(),
+        })
+        for cn in ctors {
+            let .Some(ci_i) = aux_idx.lookup(cn.raw) else { fail .InvalidInductive { ctx: "missing aux ctor" } }
+            let cci = aux_entries[ci_i].clone()
+            let .Ctor { induct, cidx, num_fields, .. } = cci.kind else { fail .InvalidInductive { ctx: "not ctor" } }
+            let nty = restore_nested_expr(mut env.arena, cci.ty, ne.param_ids.view_of(), mut nf, aux2nested, aux_ctor_ind, empty_rm)?
+            check_fresh_name(env.consts, env.arena, cn)?
+            let cmd = compute_decl_digest(env.arena, 7u8, cn, lparams.view_of(), block_digest, .None)
+            ct_push_raw(mut env.consts, ConstInfo {
+                name: cn, lparams: lparams.clone(), ty: nty,
+                kind: .Ctor { induct, cidx, num_params, num_fields },
+                type_digest: cmd, full_digest: cmd, axioms: block_axioms.clone(),
+            })
+        }
+        recs_to_process.push(env.arena.name_str(it.name, "rec"))
+    }
+    for ar in aux_rec_names { recs_to_process.push(ar) }
+
+    for old_rn in recs_to_process {
+        let new_rn = aux_rec_map.lookup(old_rn.raw) ?? old_rn
+        let .Some(ri) = aux_idx.lookup(old_rn.raw) else { fail .InvalidInductive { ctx: "missing aux rec" } }
+        let rci = aux_entries[ri].clone()
+        let .Rec { num_indices, num_motives, num_minors, rules, is_k, .. } = rci.kind else {
+            fail .InvalidInductive { ctx: "not rec" }
+        }
+        let nty = restore_nested_expr(mut env.arena, rci.ty, ne.param_ids.view_of(), mut nf, aux2nested, aux_ctor_ind, aux_rec_map)?
+        let nrules: Vec<RecRule> = []
+        for rl in rules {
+            let nrhs = restore_nested_expr(mut env.arena, rl.rhs, ne.param_ids.view_of(), mut nf, aux2nested, aux_ctor_ind, aux_rec_map)?
+            let ncn = if new_rn != old_rn {
+                let .Some(aux_i) = aux_ctor_ind.lookup(rl.ctor.raw) else { fail .InvalidInductive { ctx: "bad aux rec ctor" } }
+                let .Some(nested) = aux2nested.lookup(aux_i.raw) else { fail .InvalidInductive { ctx: "bad aux rec nested" } }
+                let .Const { name: i_name, .. } = env.arena.node(env.arena.get_app_fn(nested)) else {
+                    fail .InvalidInductive { ctx: "bad aux rec nested head" }
+                }
+                env.arena.name_replace_prefix(rl.ctor, aux_i, i_name)
+            } else { rl.ctor }
+            nrules.push(RecRule { ctor: ncn, nfields: rl.nfields, rhs: nrhs })
+        }
+        let maj_ind = match env.arena.names[new_rn.raw.to_u64()] {
+            .Str { pre, .. } | .Num { pre, .. } => pre
+            .Anon => types[0].name
+        }
+        check_fresh_name(env.consts, env.arena, new_rn)?
+        let rmd = compute_decl_digest(env.arena, 8u8, new_rn, rci.lparams.view_of(), block_digest, .None)
+        ct_push_raw(mut env.consts, ConstInfo {
+            name: new_rn, lparams: rci.lparams.clone(), ty: nty,
+            kind: .Rec {
+                all: orig_names.clone(), num_params, num_indices, num_motives, num_minors,
+                rules: move nrules, is_k, major_induct: maj_ind,
+            },
+            type_digest: rmd, full_digest: rmd, axioms: block_axioms.clone(),
+        })
+        new_rec_names.push(new_rn)
+    }
+
+    // Defense-in-depth (matches Lean 4.34): type-check every `I Ds` in `params_lctx`,
+    // plus every restored constructor type, recursor type, and recursor rule RHS!
+    let ptc = Checker.new(lparams.clone(), policy)
+    ptc.lctx = move ne.params_lctx
+    for (nested_e, _) in ne.nested_aux {
+        let _ = ptc.check(env.consts, mut env.arena, mut budget, nested_e)?
+    }
+    let rtc = Checker.new(lparams.clone(), policy)
+    for it in types {
+        for c in it.ctors {
+            let .Some(ci) = env.consts.find_idx(c.name) else { continue }
+            let cty = env.consts.entry(ci).ty
+            let _ = rtc.check(env.consts, mut env.arena, mut budget, cty)?
+        }
+    }
+    for rn in new_rec_names {
+        let .Some(ri) = env.consts.find_idx(rn) else { continue }
+        let rci = env.consts.entry(ri).clone()
+        let rt = Checker.new(rci.lparams.clone(), policy)
+        let _ = rt.check(env.consts, mut env.arena, mut budget, rci.ty)?
+        if rci.kind is .Rec { rules, .. } {
+            for rl in rules {
+                let _ = rt.check(env.consts, mut env.arena, mut budget, rl.rhs)?
+            }
+        }
+    }
+    orig_names
+}
