@@ -1049,6 +1049,75 @@ priv fn count_index_cells(mut p: Pager, root: u32) -> u64 needs { std.sys.Fs } f
     total
 }
 
+@derive(Copy)
+priv struct CountDrain {
+    priv next: u64,
+    priv reqs: u64,
+    priv added: u64,
+    priv pending: u32,
+    priv err: Option<Error>,
+}
+
+/// Drain consecutive warm, resident, freeblock-free table leaf children of one
+/// interior page without mutating `p` or calling out-of-line `page_layout`.
+/// Any non-resident, interior, freeblock-bearing, or invalid child header stops
+/// with `pending = child` so `count_cells` handles it through `count_fetch` and
+/// `page_layout` with identical request-count and error semantics.
+@overflow(wrap)
+priv fn count_drain_resident_leaves(p: Pager, page: [u8], u: u64, gen: u64,
+                                   f_pgno: u32, f_hdr: u64, f_layout: PageLayout,
+                                   start_idx: u64, remaining: u64, max_reqs: u64) -> CountDrain {
+    let f_first = f_layout.first
+    let f_count = f_layout.count
+    let f_content = f_layout.content
+    if u < 12 || u > p.pool.geometry.size || page.len() < u || f_hdr > u - 12 ||
+       f_first > f_content || f_content > u || f_count > (f_content - f_first) >> 1 ||
+       p.memo.pages.len() == 0 {
+        return CountDrain { next: start_idx, reqs: 0, added: 0, pending: 0, err: .None }
+    }
+    let n_slabs = p.pool.slabs.len()
+    let idx = start_idx
+    let ptr = f_first + (idx << 1)
+    let reqs = 0u64
+    let added = 0u64
+    let rem = remaining
+    let pending = 0u32
+    let err: Option<Error> = .None
+    while idx <= f_count {
+        let child: u32 = if idx == f_count {
+            std.bytes.load_u32_be(page, f_hdr + 8)
+        } else {
+            let off = std.bytes.load_u16_be(page, ptr).to_u64()
+            if off < f_content || off > u - 4 { err = .Some(Error.Corrupt); break }
+            std.bytes.load_u32_be(page, off)
+        }
+        if child < 2 || child == f_pgno { err = .Some(Error.Corrupt); break }
+        let .Some(ct) = memo_frame(p, child, gen) else { pending = child; break }
+        let .Some(cf) = p.pool.frames[ct.slot.raw] else { pending = child; break }
+        if !(cf.heat is .Referenced | .Branch) { pending = child; break }
+        if rem == 0 { err = .Some(Error.Corrupt); break }
+        if reqs == max_reqs { err = .Some(Error.ResourceLimit); break }
+        let cnt: u64 = if cf.layout is .Table(epoch, s) && epoch == ct.content {
+            if s.header.kind != PAGE_LEAF_TABLE { pending = child; break }
+            s.header.count
+        } else {
+            let slot = ct.slot.raw.to_u64()
+            if slot >= n_slabs { pending = child; break }
+            let .Some(c) = page_leaf_count_fast(p.pool.slabs[slot].view_of(), u) else {
+                pending = child
+                break
+            }
+            c
+        }
+        rem -= 1
+        reqs += 1
+        added += cnt
+        idx += 1
+        ptr += 2
+    }
+    CountDrain { next: idx, reqs, added, pending, err }
+}
+
 /// Counts every row of a table b-tree on pooled pages without decoding a cell.
 /// Uses a bounded depth-first stack (at most `MAX_BTREE_DEPTH` frames) reused
 /// across calls, preserving page-budget, depth and child-pointer checks.
@@ -1113,46 +1182,18 @@ priv fn count_cells(mut p: Pager, root: u32) -> u64 needs { std.sys.Fs } fails {
             let batch_err: Option<Error> = .None
             let max_reqs = std.u64.MAX - p.requests
             if gen != 0 {
-                // Hoist one slice of the parent frame and drain warm resident
-                // leaf children without mutating `p` or re-checking `ft`.
                 let page = slot_bytes(p.pool, ft.slot)[0..u]
-                let f_pgno = frame.pgno
-                let f_hdr = frame.hdr
-                let f_layout = frame.layout
-                let f_count = f_layout.count
-                let idx = frame.next
-                while idx <= f_count {
-                    let child_res: Result<u32, Error> = try {
-                        if idx == f_count { page_right_child(page, f_hdr)? }
-                        else { interior_table_child(page, f_layout.cell(page, idx)?)? }
-                    }
-                    let child = match child_res {
-                        .Ok(c) => c,
-                        .Err(e) => { batch_err = .Some(e); break },
-                    }
-                    if child < 2 || child == f_pgno { batch_err = .Some(Error.Corrupt); break }
-                    let .Some(ct) = memo_frame(p, child, gen) else { pending_child = child; break }
-                    let .Some(cf) = p.pool.frames[ct.slot.raw] else { pending_child = child; break }
-                    if !(cf.heat is .Referenced | .Branch) { pending_child = child; break }
-                    if remaining == 0 { batch_err = .Some(Error.Corrupt); break }
-                    if batch_reqs == max_reqs { batch_err = .Some(Error.ResourceLimit); break }
-                    let ch_res: Result<PageLayout, Error> = if cf.layout is .Table(epoch, s) && epoch == ct.content {
-                        Result.Ok(s.header)
-                    } else {
-                        try page_layout(slot_bytes(p.pool, ct.slot)[0..u], 0)
-                    }
-                    let ch = match ch_res {
-                        .Ok(lh) => lh,
-                        .Err(e) => { batch_reqs += 1; batch_err = .Some(e); break },
-                    }
-                    if ch.kind != PAGE_LEAF_TABLE { pending_child = child; break }
-                    remaining -= 1
-                    queued -= 1
-                    batch_reqs += 1
-                    total += ch.count
-                    idx += 1
-                }
-                frame.next = idx
+                let d = count_drain_resident_leaves(
+                    p, page, u, gen, frame.pgno, frame.hdr, frame.layout,
+                    frame.next, remaining, max_reqs,
+                )
+                remaining -= d.reqs
+                queued -= d.reqs
+                batch_reqs = d.reqs
+                total += d.added
+                frame.next = d.next
+                pending_child = d.pending
+                batch_err = d.err
             }
             if batch_reqs != 0 { p.requests += batch_reqs }
             if batch_err is .Some(e) { fail e }
