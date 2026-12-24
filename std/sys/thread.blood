@@ -1,0 +1,210 @@
+/// Dedicated, joinable OS threads outside `std.tasks.PoolTasks`.
+///
+/// `Threads` is gated by `Cap.Scheduler` and excluded from `std.sys.Host`; callers wire it via
+/// `default Threads.Live` on `main` or an explicit `provide { std.sys.Threads.Live }`.
+///
+/// # Soundness and service rules
+///
+/// Because a [[Thread]] handle can outlive the frame that spawned it, `Thread.spawn` requires
+/// `entry` to capture zero locals and to use only `shareable` ambient services (plus
+/// `std.tasks.Tasks`) backed exclusively by stateless layers. That stateless requirement
+/// (`ServiceStateless`) propagates through open `needs`: any function reaching `Thread.spawn`
+/// whose `entry` uses a service `S` cannot be wired with a stateful `S` layer, directly or
+/// transitively. Non-`shareable` services such as `Env`, `Unix`, `Signals`, and `Tty` cannot be
+/// used in `entry`.
+///
+/// # Traps, library unloading, and foreign exits
+///
+/// - In `RtMode.Program`, `RtMode.HostExport`, and `RtMode.Resident`, a trap in the child aborts
+///   the process (no per-job trap firewall is installed). `RtMode.Shared` inherits the host
+///   runtime's job runner.
+/// - In native `RtMode.Library`, a trap during child initialization, `entry`, or teardown is
+///   caught on the child thread, teardown still runs, and [[Thread.join]] re-raises the first
+///   caught trap.
+/// - A caught heap-budget, step-budget, or self-join trap in `RtMode.Library` abandons live
+///   linear values and handles, matching the export-frame unwind contract. Hosts must not
+///   `dlclose` or unload a native library while any dedicated thread is live or after a caught
+///   parent trap has abandoned a live `Thread<T>` handle.
+/// - Nonlocal foreign termination (`pthread_exit` or `ExitThread`) inside `entry` is unsupported
+///   FFI because it bypasses active scopes, mutex cleanup, cancellation registrations, and
+///   runtime teardown. As defense in depth, [[Thread.join]] traps `TRAP_ASSERTION_FAILED` if a
+///   thread exits without recording a return value or trap.
+namespace std.sys
+
+@derive(Copy)
+priv struct RawSpawn {
+    priv cb: u64,
+    priv id: u64,
+    priv errno: i32,
+}
+
+/// Capability to spawn dedicated, joinable OS threads outside `std.tasks.PoolTasks`.
+///
+/// Sealed: `spawn_raw` is `priv`, so external packages cannot call, override, or forward it.
+/// An external layer implementing `Threads` inherits the default body and denies every spawn
+/// with `IoKind.Denied`.
+pub shareable service Threads default Threads.Live {
+    priv fn spawn_raw(
+        _job: () -> (),
+        slot_addr: u64,
+        slot_align: u64,
+        options: Thread.Options,
+    ) -> RawSpawn {
+        let _ = slot_addr
+        let _ = slot_align
+        let _ = options
+        RawSpawn { cb: 0u64, id: 0u64, errno: std.os.EACCES }
+    }
+}
+
+/// Machine provider backed by `pthread_create` (Linux and macOS) and `CreateThread` (Windows).
+/// Gated by `Cap.Scheduler`.
+pub layer Threads.Live: Threads {
+    fn spawn_raw(
+        job: () -> (),
+        slot_addr: u64,
+        slot_align: u64,
+        options: Thread.Options,
+    ) -> RawSpawn {
+        let res = std.rt.thread_spawn_raw(job, slot_addr, slot_align, options.name, options.stack_bytes)
+        RawSpawn { cb: res.cb, id: res.id, errno: res.errno }
+    }
+}
+
+/// Stateless provider that refuses every spawn on native targets with `IoKind.Denied` and returns
+/// the unconsumed argument.
+///
+/// This is a service provider, not a sandbox: code that holds `Cap.Scheduler` authority can still
+/// explicitly write `provide { Threads.Live }`.
+pub layer Threads.Denied: Threads {}
+
+/// Non-zero, never-recycled identifier for a spawned [[Thread]], unique per runtime root
+/// (`RtRoot`). Backed by `std.NonZeroU64`, so `Option<ThreadId>` stays 8 bytes.
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct ThreadId {
+    priv raw: std.NonZeroU64,
+}
+
+/// Per-spawn configuration for [[Thread.spawn]].
+///
+/// `name` rejects interior NUL bytes with `IoKind.Invalid` and is applied best-effort on the
+/// child thread, truncated on a UTF-8 boundary to the OS limit (15 bytes on Linux, 63 bytes on
+/// macOS; full UTF-16 on Windows when `SetThreadDescription` is available).
+///
+/// `stack_bytes: .None` uses the runtime default of 8 MiB. `.Some(0)` and values that overflow
+/// when rounded up to the platform page size (64 KiB on Windows) fail with `IoKind.Invalid`;
+/// smaller non-zero values clamp up to the platform minimum and round up to the page size.
+@derive(std.Eq, std.Show)
+pub struct Thread.Options {
+    pub name: std.Option<str> = .None,
+    pub stack_bytes: std.Option<u64> = .None,
+}
+
+/// Returned when [[Thread.spawn]] cannot start the OS thread, preserving the unconsumed `arg`.
+pub struct Thread.SpawnError<A> {
+    pub arg: A,
+    pub error: std.sys.IoError,
+}
+
+/// Owned, joinable handle to a dedicated OS thread.
+///
+/// Linear (must be consumed by [[Thread.join]] on normal paths), `Portable`, and not `Shareable`.
+pub linear struct Thread<T> {
+    priv cb: u64,
+    priv id: ThreadId,
+}
+
+/// Spawns a dedicated OS thread running `entry(move arg)`.
+///
+/// Returns `.Err(Thread.SpawnError { arg, error })` with `arg` unconsumed on any returned
+/// failure, including Wasm and the BIR VM (`ENOTSUP`), invalid options (`IoKind.Invalid`),
+/// `Threads.Denied` (`IoKind.Denied`), allocation failure (`ENOMEM`), id exhaustion or OS thread
+/// limits (`IoKind.WouldBlock` / `EAGAIN`). A caught heap-budget or step-budget trap in
+/// `RtMode.Library` unwinds instead of returning and abandons live linear values.
+///
+/// Example:
+/// ```blood
+/// let handle = match std.sys.Thread.spawn(21u64, { move value => value * 2u64 }) {
+///     .Ok(thread) => thread,
+///     .Err(err) => fail err.error,
+/// }
+/// let answer = std.sys.Thread.join(move handle)
+/// ```
+pub fn Thread.spawn<A: ?Discard + std.Portable, T: ?Discard + std.Portable>(
+    move arg: A,
+    options: Thread.Options = Thread.Options {},
+    entry: (move A) -> T,
+) -> std.Result<Thread<T>, Thread.SpawnError<A>> needs { Threads } {
+    let check_errno: i32 = std.rt.thread_precheck_options(options.name, options.stack_bytes)
+    if check_errno != 0i32 {
+        return .Err(Thread.SpawnError<A> { arg: move arg, error: std.sys.io_of(check_errno, "") })
+    }
+    let size_a: u64 = std.mem.size_of<A>()
+    let size_t: u64 = std.mem.size_of<T>()
+    let max_size: u64 = if size_a > size_t { size_a } else { size_t }
+    let slot_size: u64 = if max_size == 0u64 { 1u64 } else { max_size }
+    let align_a: u64 = std.mem.align_of<A>()
+    let align_t: u64 = std.mem.align_of<T>()
+    let max_align: u64 = if align_a > align_t { align_a } else { align_t }
+    let slot_align: u64 = if max_align < std.rt.CELL_DIRECT_ALIGN {
+        std.rt.CELL_DIRECT_ALIGN
+    } else {
+        max_align
+    }
+    let slot_addr: u64 = std.rt.cell_alloc_aligned(slot_size, slot_align)
+    if slot_addr == 0u64 {
+        return .Err(Thread.SpawnError<A> { arg: move arg, error: std.sys.io_of(std.os.ENOMEM, "") })
+    }
+    std.rt.cell_store_at<A>(slot_addr, move arg)
+    let raw: RawSpawn = Threads.spawn_raw(
+        { =>
+            let a: A = std.rt.cell_load_at<A>(slot_addr)
+            let out: T = entry(move a)
+            std.rt.cell_store_at<T>(slot_addr, move out)
+        },
+        slot_addr,
+        slot_align,
+        options,
+    )
+    if raw.cb != 0u64 && raw.id != 0u64 {
+        if std.NonZeroU64.new(raw.id) is .Some(nz) {
+            return .Ok(Thread<T> { cb: raw.cb, id: ThreadId { raw: nz } })
+        }
+    }
+    assert raw.cb == 0u64
+    let restored: A = std.rt.cell_load_at<A>(slot_addr)
+    std.rt.cell_free_aligned(slot_addr, slot_align)
+    let code: i32 = if raw.errno != 0i32 { raw.errno } else { std.os.EAGAIN }
+    .Err(Thread.SpawnError<A> { arg: move restored, error: std.sys.io_of(code, "") })
+}
+
+/// Blocks until `t` exits, reaps the OS thread handle, and returns `T`.
+///
+/// Requires no `needs { Threads }`: the sealed linear handle is the capability witness, so
+/// joining still works inside `provide { Threads.Denied }`. Yields a `PoolTasks` carrier's
+/// runnable token while waiting.
+///
+/// Traps `TRAP_DEADLOCK` on direct self-join (mutual join, such as A joining B while B joins A,
+/// is not detected and will deadlock). In native `RtMode.Library`, re-raises the first trap
+/// caught in the child. Traps `TRAP_ASSERTION_FAILED` if the OS join fails or the thread exited
+/// without recording a return value or trap.
+pub fn Thread.join<T: ?Discard + std.Portable>(move t: Thread<T>) -> T {
+    let Thread { cb, .. } = move t
+    let (slot_addr, slot_align) = std.rt.thread_join(cb)
+    let out: T = std.rt.cell_load_at<T>(slot_addr)
+    std.rt.cell_free_aligned(slot_addr, slot_align)
+    out
+}
+
+/// Returns `t`'s identifier without blocking or dereferencing the control block.
+@inline
+pub fn Thread.id<T: ?Discard + std.Portable>(t: Thread<T>) -> ThreadId {
+    t.id
+}
+
+/// Non-blocking `Acquire` check for whether `entry` and runtime teardown have completed.
+/// [[Thread.join]] is still required to reap the OS handle and consume `t`.
+@inline
+pub fn Thread.is_finished<T: ?Discard + std.Portable>(t: Thread<T>) -> bool {
+    std.rt.thread_is_finished(t.cb)
+}
