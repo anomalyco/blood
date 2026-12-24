@@ -1,6 +1,6 @@
 # syntax
 
-Zero-C, zero-allocation line-oriented syntax lexer (`namespace syntax`) for 12 languages: Blood, Rust, Swift, Kotlin, TypeScript/JS, Python, Shell, JSON, C, SQL, Diff, and plain text.
+Zero-C, zero-allocation line-oriented syntax lexer (`namespace syntax`) for 13 languages: Blood, Rust, Swift, Kotlin, TypeScript/JS, Python, Shell, JSON, C, SQL, YAML/TOML, Diff, and plain text.
 
 ## Key exports (`syntax.blood`)
 
