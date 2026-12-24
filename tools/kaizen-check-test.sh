@@ -3694,6 +3694,18 @@ expect_fail_grep "Check #18 flags a row without a package" "pkg/README.md: no pa
 expect_fail_grep "Check #18 flags a manifest it can't read" "pkg/bar/package.blood: cannot read the package name" --strict
 
 drift_repo
+mkdir -p "$repo/pkg/foo/examples" "$repo/pkg/ui/examples"
+printf 'Package { name: "foo.examples" }\n' > "$repo/pkg/foo/examples/package.blood"
+printf 'Package { name: "ui.examples" }\n' > "$repo/pkg/ui/examples/package.blood"
+git -C "$repo" add pkg
+expect_ok "Check #18 skips nested .examples packages in pkg/README.md" --strict
+mkdir -p "$repo/pkg/foo/examples_extra"
+printf 'Package { name: "foo.examples_extra" }\n' > "$repo/pkg/foo/examples_extra/package.blood"
+git -C "$repo" add pkg
+expect_fail_grep "Check #18 still flags non-suffix examples packages" \
+    "pkg/README.md: no row for package foo.examples_extra" --strict
+
+drift_repo
 rm "$repo/tools/docs-budget.tsv"
 expect_fail_grep "Check #18 fails closed without its cap file" "tools/docs-budget.tsv: missing" --strict
 

@@ -1,0 +1,1393 @@
+/// Deterministic linear-light glyph-atlas compositor, RGBA8 surface primitives, and layout painter.
+namespace typeset.demo
+
+/// Q0.14 fixed-point scale for linear-light channel blending (`1.0 == 16_384`).
+priv const LINEAR_SCALE: u32 = 16_384
+priv const LUMINANCE_BUCKET_MAX: u32 = 15
+priv const ATLAS_WIDTH: u16 = 1024
+priv const ATLAS_INITIAL_HEIGHT: u16 = 256
+priv const ATLAS_MAX_HEIGHT: u16 = 2048
+priv const ATLAS_MAX_PAGES: u16 = 4
+
+/// Span tags resolved against `Palette` when no paint role overrides the foreground ink.
+priv const TAG_BODY: u32 = 0
+priv const TAG_VERSE_NUM: u32 = 1
+priv const TAG_HEADING: u32 = 2
+priv const TAG_AUTHOR: u32 = 3
+priv const TAG_MUTED: u32 = 4
+
+/// Semantic `typeset.RoleRange` identifiers applied without reshaping or relayout.
+priv const ROLE_RED_LETTER: u32 = 1
+priv const ROLE_CODE_PILL: u32 = 2
+priv const ROLE_MENTION_PILL: u32 = 3
+
+/// Package-wide failure type shared by rendering, fixture loading, and the CLI.
+@derive(Eq, Show)
+priv enum Error {
+    Io { path: str, message: str },
+    MissingFont { path: str, message: str },
+    Font { label: str, detail: str, at: u64 },
+    FaceMismatch { name: str, shaper_id: u32, raster_id: u32 },
+    UnknownFace(font.FaceId),
+    UnknownStyle(u32),
+    AtlasState,
+    InvalidSize,
+    Typeset { paragraph: u32, detail: str },
+    Galley(str),
+    Image(image.Error),
+    UploadFailed,
+}
+
+/// Formats a four-byte OpenType tag as printable ASCII, replacing control bytes with `?`.
+priv fn format_tag(tag: font.Tag) -> str {
+    let raw = tag.to_u32()
+    let out: str = ""
+    let shifts: [u32; 4] = [24, 16, 8, 0]
+    for shift in shifts {
+        let byte = ((raw >> shift) & 0xFF).to_u8()
+        let printable: u32 = if byte >= 0x20 && byte <= 0x7E { byte.to_u32() } else { '?' }
+        out.push_scalar(printable)
+    }
+    out
+}
+
+/// Formats a `typeset.Error` with the triggering OpenType tag or font offset when present.
+priv fn format_typeset_error(err: typeset.Error) -> str {
+    match err {
+        .Shape(shape_err) => match shape_err {
+            .UnsupportedFeature(tag) => "${shape_err.message()} (${format_tag(tag)})",
+            .Font(font_err) => "${font_err.message()} at byte ${font_err.at}",
+            .InvalidUtf8(at) => "${shape_err.message()} at byte ${at}",
+            .UnknownFace(_) | .InvalidRange | .InvalidSize
+            | .UnsupportedScript(_) | .UnsupportedDirection(_) | .LimitExceeded => {
+                shape_err.message()
+            }
+        },
+        .InvalidUtf8(at) => "${err.message()} at byte ${at}",
+        .InvalidInlineBox(at) => "${err.message()} at byte ${at}",
+        .InvalidRange { start, end, len } => "${err.message()} (${start}..${end}, len ${len})",
+        .InvalidSpan | .UnknownStyle(_) | .InvalidSize | .UnknownParagraph(_)
+        | .IncompleteLayout | .LimitExceeded => err.message(),
+    }
+}
+
+/// Formats a package `Error` for stderr reporting.
+priv fn error_message(err: Error) -> str {
+    match err {
+        .Io { path, message } => "${path}: ${message}",
+        .MissingFont { path, message } => "missing or unreadable font ${path}: ${message}",
+        .Font { label, detail, at } => "font ${label}: ${detail} (byte ${at})",
+        .FaceMismatch { name, shaper_id, raster_id } => {
+            "face id mismatch for ${name}: shaper=${shaper_id}, raster=${raster_id}"
+        }
+        .UnknownFace(id) => "unknown font face id ${id.to_u32()}",
+        .UnknownStyle(index) => "unknown style index ${index}",
+        .AtlasState => "glyph atlas returned a placement without matching page metadata",
+        .InvalidSize => "invalid non-positive or overflowing layout or surface dimension",
+        .Typeset { paragraph, detail } => "paragraph ${paragraph}: ${detail}",
+        .Galley(detail) => "galley error: ${detail}",
+        .Image(image_err) => match image_err {
+            .Malformed => "PNG encoding failed: malformed image buffer",
+            .Unsupported => "PNG encoding failed: unsupported image format",
+            .PixelLimit { w, h } => "PNG encoding failed: pixel limit exceeded (${w}x${h})",
+        },
+        .UploadFailed => "failed to upload RGBA8 canvas image to native window host",
+    }
+}
+
+/// Opaque gamma-encoded sRGB color triplet (`0..=255` per channel).
+@derive(Copy, Eq, Show)
+priv struct Srgb {
+    priv r: u8,
+    priv g: u8,
+    priv b: u8,
+}
+
+@inline
+priv fn srgb(r: u8, g: u8, b: u8) -> Srgb {
+    Srgb { r, g, b }
+}
+
+/// Packs an opaque `Srgb` into a little-endian `RGBA8` word (`[r, g, b, 255]` in memory).
+@inline
+priv fn pack_rgba_le(value: Srgb) -> u32 {
+    value.r.to_u32()
+        | (value.g.to_u32() << 8)
+        | (value.b.to_u32() << 16)
+        | 0xFF00_0000
+}
+
+/// Appends `#RRGGBB` in uppercase ASCII to `out`.
+priv fn push_srgb_code(mut out: std.bytes.Bytes, value: Srgb) {
+    out.push_byte('#')
+    let channels: [u8; 3] = [value.r, value.g, value.b]
+    for channel in channels {
+        out.push_hex(channel.to_u64(), 2, .Upper)
+    }
+}
+
+/// Color theme for the Book and Messages views and interactive window chrome.
+@derive(Copy, Eq, Show)
+priv enum ThemeMode {
+    Light,
+    Dark,
+}
+
+/// Compact 40-byte color palette (`<= 64` bytes, so `Copy`).
+@derive(Copy, Eq, Show)
+priv struct Palette {
+    priv background: Srgb,
+    priv divider: Srgb,
+    priv body: Srgb,
+    priv heading: Srgb,
+    priv muted: Srgb,
+    priv verse_num: Srgb,
+    priv author: Srgb,
+    priv red_letter: Srgb,
+    priv code_ink: Srgb,
+    priv code_background: Srgb,
+    priv mention_ink: Srgb,
+    priv mention_background: Srgb,
+    priv selection_background: Srgb,
+    priv selection_alpha: u8,
+}
+
+priv fn palette_for_theme(theme: ThemeMode) -> Palette {
+    match theme {
+        .Light => Palette {
+            background: srgb(0xFF, 0xFF, 0xFF),
+            divider: srgb(0xE4, 0xE4, 0xE7),
+            body: srgb(0x11, 0x11, 0x13),
+            heading: srgb(0x09, 0x09, 0x0B),
+            muted: srgb(0x52, 0x52, 0x5B),
+            verse_num: srgb(0x71, 0x71, 0x7A),
+            author: srgb(0x09, 0x09, 0x0B),
+            red_letter: srgb(0xB9, 0x1C, 0x1C),
+            code_ink: srgb(0x9F, 0x12, 0x39),
+            code_background: srgb(0xF4, 0xF4, 0xF5),
+            mention_ink: srgb(0x1D, 0x4E, 0xD8),
+            mention_background: srgb(0xDB, 0xEA, 0xFE),
+            selection_background: srgb(0x25, 0x63, 0xEB),
+            selection_alpha: 64,
+        },
+        .Dark => Palette {
+            background: srgb(0x11, 0x11, 0x13),
+            divider: srgb(0x27, 0x27, 0x2A),
+            body: srgb(0xF4, 0xF4, 0xF5),
+            heading: srgb(0xFF, 0xFF, 0xFF),
+            muted: srgb(0xA1, 0xA1, 0xAA),
+            verse_num: srgb(0xA1, 0xA1, 0xAA),
+            author: srgb(0xFF, 0xFF, 0xFF),
+            red_letter: srgb(0xF8, 0x71, 0x71),
+            code_ink: srgb(0xFD, 0xA4, 0xAF),
+            code_background: srgb(0x27, 0x27, 0x2A),
+            mention_ink: srgb(0x93, 0xC5, 0xFD),
+            mention_background: srgb(0x1E, 0x3A, 0x5F),
+            selection_background: srgb(0x3B, 0x82, 0xF6),
+            selection_alpha: 92,
+        },
+    }
+}
+
+/// Foreground ink policy for `draw_layout`.
+@derive(Copy, Eq, Show)
+priv enum InkPolicy {
+    FromPalette,
+    Solid(Srgb),
+}
+
+/// Precomputed Q0.14 sRGB <-> linear-light lookup tables for integer-only pixel blending.
+priv struct SrgbLut {
+    priv to_linear: Vec<u16>,
+    priv to_srgb: Vec<u8>,
+}
+
+priv fn new_srgb_lut() -> SrgbLut {
+    let to_linear = Vec.with_capacity(256)
+    let scale_f64 = LINEAR_SCALE.to_f64()
+    for i in 0..256u32 {
+        let lin = color.from_srgb_u8(i.to_u8()).to_f64()
+        let rounded = std.f64.round(lin * scale_f64)
+        let clamped = std.f64.clamp(rounded, 0.0, scale_f64)
+        to_linear.push(clamped.to_u16())
+    }
+    let count = LINEAR_SCALE.to_u64() + 1
+    let to_srgb = Vec.with_capacity_u8(count)
+    let scale_f32 = LINEAR_SCALE.to_f32()
+    for i in 0..=LINEAR_SCALE {
+        to_srgb.push(color.to_srgb_u8(i.to_f32() / scale_f32))
+    }
+    SrgbLut { to_linear: move to_linear, to_srgb: move to_srgb }
+}
+
+/// Blends one sRGB background channel with a Q0.14 linear foreground channel using integer math.
+@inline
+priv fn blend_channel(
+    lut: SrgbLut,
+    background_srgb: u8,
+    foreground_linear: u16,
+    coverage: u8,
+) -> u8 {
+    let cov = coverage.to_u32()
+    let inv = 255 - cov
+    let bg_lin = lut.to_linear[background_srgb.to_u64()].to_u32()
+    let fg_lin = foreground_linear.to_u32()
+    let out_q14 = (bg_lin * inv + fg_lin * cov + 127) / 255
+    lut.to_srgb[out_q14.to_u64()]
+}
+
+/// Computes Rec. 709 linear-light luminance quantized to 16 buckets (`0..=15`).
+/// `pkg/color` exposes `Primaries.to_xyz` matrices rather than a scalar luminance helper, so this
+/// uses exact integer Rec. 709 weights `(2126 * r + 7152 * g + 722 * b) / 10_000`.
+@inline
+priv fn ink_luminance_bucket(lut: SrgbLut, foreground: Srgb) -> u8 {
+    let r_lin = lut.to_linear[foreground.r.to_u64()].to_u32()
+    let g_lin = lut.to_linear[foreground.g.to_u64()].to_u32()
+    let b_lin = lut.to_linear[foreground.b.to_u64()].to_u32()
+    let lum_q14 = (2126 * r_lin + 7152 * g_lin + 722 * b_lin) / 10_000
+    let bucket = (lum_q14 * LUMINANCE_BUCKET_MAX + (LINEAR_SCALE / 2)) / LINEAR_SCALE
+    if bucket > LUMINANCE_BUCKET_MAX { LUMINANCE_BUCKET_MAX.to_u8() } else { bucket.to_u8() }
+}
+
+/// Maps a quantized luminance bucket (`0..=15`) back to `[0.0, 1.0]`.
+@inline
+priv fn ink_luminance_f32(bucket: u8) -> f32 {
+    let limit = LUMINANCE_BUCKET_MAX.to_u8()
+    let clamped = if bucket > limit { limit } else { bucket }
+    clamped.to_f32() / LUMINANCE_BUCKET_MAX.to_f32()
+}
+
+/// Integer pixel rectangle with signed top-left origin and unsigned extent.
+@derive(Copy, Eq, Show)
+priv struct PixelRect {
+    priv x: i32,
+    priv y: i32,
+    priv width: u32,
+    priv height: u32,
+}
+
+/// Half-open integer pixel clip rectangle `[x0, x1) x [y0, y1)`.
+@derive(Copy, Eq, Show)
+priv struct ClipRect {
+    priv x0: i32,
+    priv y0: i32,
+    priv x1: i32,
+    priv y1: i32,
+}
+
+@inline
+priv fn clip_is_empty(clip: ClipRect) -> bool {
+    clip.x0 >= clip.x1 || clip.y0 >= clip.y1
+}
+
+@inline
+priv fn intersect_clip(left: ClipRect, right: ClipRect) -> ClipRect {
+    ClipRect {
+        x0: if left.x0 > right.x0 { left.x0 } else { right.x0 },
+        y0: if left.y0 > right.y0 { left.y0 } else { right.y0 },
+        x1: if left.x1 < right.x1 { left.x1 } else { right.x1 },
+        y1: if left.y1 < right.y1 { left.y1 } else { right.y1 },
+    }
+}
+
+/// Clips `rect` against `clip` and `(surface_width, surface_height)` using `i64` to avoid overflow.
+@inline
+priv fn clip_pixel_rect(
+    rect: PixelRect,
+    clip: ClipRect,
+    surface_width: u32,
+    surface_height: u32,
+) -> Option<(u64, u64, u64, u64)> {
+    if rect.width == 0 || rect.height == 0 || surface_width == 0 || surface_height == 0 {
+        return .None
+    }
+    let rx0 = rect.x.to_i64()
+    let ry0 = rect.y.to_i64()
+    let rx1 = rx0 + rect.width.to_i64()
+    let ry1 = ry0 + rect.height.to_i64()
+    let sw = surface_width.to_i64()
+    let sh = surface_height.to_i64()
+    let cx0 = if clip.x0.to_i64() > 0 { clip.x0.to_i64() } else { 0 }
+    let cy0 = if clip.y0.to_i64() > 0 { clip.y0.to_i64() } else { 0 }
+    let cx1 = if clip.x1.to_i64() < sw { clip.x1.to_i64() } else { sw }
+    let cy1 = if clip.y1.to_i64() < sh { clip.y1.to_i64() } else { sh }
+    let x0 = if rx0 > cx0 { rx0 } else { cx0 }
+    let y0 = if ry0 > cy0 { ry0 } else { cy0 }
+    let x1 = if rx1 < cx1 { rx1 } else { cx1 }
+    let y1 = if ry1 < cy1 { ry1 } else { cy1 }
+    if x0 >= x1 || y0 >= y1 { return .None }
+    .Some((x0.to_u64(), y0.to_u64(), x1.to_u64(), y1.to_u64()))
+}
+
+/// Strided 1-byte-per-pixel grayscale coverage sub-rectangle inside a backing slice.
+@derive(Copy, Eq, Show)
+priv struct CoverageMask {
+    priv offset: u64,
+    priv width: u32,
+    priv height: u32,
+    priv stride: u32,
+}
+
+/// Opaque straight-alpha sRGB `RGBA8` pixel buffer (`a == 255`).
+priv struct Surface {
+    priv width: u32,
+    priv height: u32,
+    priv pixels: Vec<u8>,
+}
+
+priv fn new_surface(width: u32, height: u32) -> Surface {
+    let byte_len = width.to_u64() * height.to_u64() * 4
+    let pixels = Vec.with_capacity_u8(byte_len)
+    pixels.resize_u8(byte_len, 0)
+    Surface { width, height, pixels: move pixels }
+}
+
+@inline
+priv fn surface_clip(surface: Surface) -> ClipRect {
+    ClipRect {
+        x0: 0,
+        y0: 0,
+        x1: surface.width.to_i32(),
+        y1: surface.height.to_i32(),
+    }
+}
+
+/// Resizes `surface` in place, reusing existing capacity when unchanged or smaller.
+priv fn resize_surface(mut surface: Surface, width: u32, height: u32) {
+    let byte_len = width.to_u64() * height.to_u64() * 4
+    surface.width = width
+    surface.height = height
+    if surface.pixels.len() != byte_len {
+        surface.pixels.resize_u8(byte_len, 0)
+    }
+}
+
+/// Fills every pixel of `surface` with opaque `background`.
+priv fn clear_surface(mut surface: Surface, background: Srgb) {
+    let packed = pack_rgba_le(background)
+    let total = surface.pixels.len()
+    let dst = surface.pixels.view_of_mut()
+    let offset: u64 = 0
+    while offset + 4 <= total {
+        std.bytes.store_u32_le_slice(mut dst, offset, packed)
+        offset += 4
+    }
+}
+
+@inline
+priv fn blend_pixel_at(
+    mut dst: [u8],
+    offset: u64,
+    lut: SrgbLut,
+    foreground: Srgb,
+    fg_r_lin: u16,
+    fg_g_lin: u16,
+    fg_b_lin: u16,
+    coverage: u8,
+) {
+    if coverage == 0 { return }
+    if coverage == 255 {
+        std.bytes.store_u32_le_slice(mut dst, offset, pack_rgba_le(foreground))
+        return
+    }
+    dst[offset] = blend_channel(lut, dst[offset], fg_r_lin, coverage)
+    dst[offset + 1] = blend_channel(lut, dst[offset + 1], fg_g_lin, coverage)
+    dst[offset + 2] = blend_channel(lut, dst[offset + 2], fg_b_lin, coverage)
+    dst[offset + 3] = 255
+}
+
+/// Fills `rect` with opaque `fill`, clipped to `clip` and `surface` bounds.
+priv fn fill_rect_clipped(mut surface: Surface, rect: PixelRect, fill: Srgb, clip: ClipRect) {
+    let .Some((x0, y0, x1, y1)) = clip_pixel_rect(rect, clip, surface.width, surface.height)
+        else { return }
+    let packed = pack_rgba_le(fill)
+    let stride = surface.width.to_u64() * 4
+    let dst = surface.pixels.view_of_mut()
+    for y in y0..y1 {
+        let row_base = y * stride
+        for x in x0..x1 {
+            std.bytes.store_u32_le_slice(mut dst, row_base + x * 4, packed)
+        }
+    }
+}
+
+/// Fills `rect` with opaque `fill`, clipped to `surface` bounds.
+priv fn fill_rect(mut surface: Surface, rect: PixelRect, fill: Srgb) {
+    let clip = surface_clip(surface)
+    fill_rect_clipped(mut surface, rect, fill, clip)
+}
+
+/// Draws a 1-pixel opaque border inside `rect`.
+priv fn stroke_rect(mut surface: Surface, rect: PixelRect, stroke: Srgb) {
+    if rect.width == 0 || rect.height == 0 { return }
+    let top = PixelRect { x: rect.x, y: rect.y, width: rect.width, height: 1 }
+    let bottom_y = (rect.y.to_i64() + rect.height.to_i64() - 1).to_i32()
+    let bottom = PixelRect { x: rect.x, y: bottom_y, width: rect.width, height: 1 }
+    let left = PixelRect { x: rect.x, y: rect.y, width: 1, height: rect.height }
+    let right_x = (rect.x.to_i64() + rect.width.to_i64() - 1).to_i32()
+    let right = PixelRect { x: right_x, y: rect.y, width: 1, height: rect.height }
+    fill_rect(mut surface, top, stroke)
+    fill_rect(mut surface, bottom, stroke)
+    fill_rect(mut surface, left, stroke)
+    fill_rect(mut surface, right, stroke)
+}
+
+/// Blends `rect` with `fill` at linear-light `alpha` (`0..=255`), clipped to `clip` and `surface`.
+priv fn blend_rect(
+    mut surface: Surface,
+    lut: SrgbLut,
+    rect: PixelRect,
+    fill: Srgb,
+    alpha: u8,
+    clip: ClipRect,
+) {
+    if alpha == 0 { return }
+    if alpha == 255 {
+        fill_rect_clipped(mut surface, rect, fill, clip)
+        return
+    }
+    let .Some((x0, y0, x1, y1)) = clip_pixel_rect(rect, clip, surface.width, surface.height)
+        else { return }
+    let fg_r = lut.to_linear[fill.r.to_u64()]
+    let fg_g = lut.to_linear[fill.g.to_u64()]
+    let fg_b = lut.to_linear[fill.b.to_u64()]
+    let stride = surface.width.to_u64() * 4
+    let dst = surface.pixels.view_of_mut()
+    for y in y0..y1 {
+        let row_base = y * stride
+        for x in x0..x1 {
+            let offset = row_base + x * 4
+            dst[offset] = blend_channel(lut, dst[offset], fg_r, alpha)
+            dst[offset + 1] = blend_channel(lut, dst[offset + 1], fg_g, alpha)
+            dst[offset + 2] = blend_channel(lut, dst[offset + 2], fg_b, alpha)
+            dst[offset + 3] = 255
+        }
+    }
+}
+
+/// Fills a rounded rectangle with anti-aliased SDF corner coverage in linear light.
+priv fn fill_rounded_rect(
+    mut surface: Surface,
+    lut: SrgbLut,
+    rect: PixelRect,
+    radius_px: f32,
+    fill: Srgb,
+    clip: ClipRect,
+) {
+    let .Some((x0, y0, x1, y1)) = clip_pixel_rect(rect, clip, surface.width, surface.height)
+        else { return }
+    let half_w = rect.width.to_f64() * 0.5
+    let half_h = rect.height.to_f64() * 0.5
+    let max_r = std.f64.min(half_w, half_h)
+    let raw_r = if std.f32.is_finite(radius_px) { radius_px.to_f64() } else { 0.0 }
+    let radius = std.f64.clamp(raw_r, 0.0, max_r)
+    if radius <= 0.0 {
+        fill_rect_clipped(mut surface, rect, fill, clip)
+        return
+    }
+    let mid_x = rect.x.to_f64() + half_w
+    let mid_y = rect.y.to_f64() + half_h
+    let inner_w = half_w - radius
+    let inner_h = half_h - radius
+    let packed = pack_rgba_le(fill)
+    let fg_r = lut.to_linear[fill.r.to_u64()]
+    let fg_g = lut.to_linear[fill.g.to_u64()]
+    let fg_b = lut.to_linear[fill.b.to_u64()]
+    let stride = surface.width.to_u64() * 4
+    let dst = surface.pixels.view_of_mut()
+    for y in y0..y1 {
+        let cy = y.to_f64() + 0.5
+        let dy = std.f64.abs(cy - mid_y) - inner_h
+        let row_base = y * stride
+        if dy <= 0.0 {
+            for x in x0..x1 {
+                std.bytes.store_u32_le_slice(mut dst, row_base + x * 4, packed)
+            }
+        } else {
+            for x in x0..x1 {
+                let cx = x.to_f64() + 0.5
+                let dx = std.f64.abs(cx - mid_x) - inner_w
+                let offset = row_base + x * 4
+                if dx <= 0.0 {
+                    std.bytes.store_u32_le_slice(mut dst, offset, packed)
+                } else {
+                    let dist = std.f64.sqrt(dx * dx + dy * dy) - radius
+                    let alpha = std.f64.clamp(0.5 - dist, 0.0, 1.0)
+                    let cov = std.f64.round(alpha * 255.0).to_u8()
+                    blend_pixel_at(mut dst, offset, lut, fill, fg_r, fg_g, fg_b, cov)
+                }
+            }
+        }
+    }
+}
+
+/// Composites a strided 8-bit coverage mask in linear light at `(dst_x, dst_y)`, clipped cleanly.
+priv fn blit_coverage(
+    mut surface: Surface,
+    lut: SrgbLut,
+    mask_bytes: [u8],
+    mask: CoverageMask,
+    dst_x: i32,
+    dst_y: i32,
+    foreground: Srgb,
+    clip: ClipRect,
+) {
+    let rect = PixelRect { x: dst_x, y: dst_y, width: mask.width, height: mask.height }
+    let .Some((x0, y0, x1, y1)) = clip_pixel_rect(rect, clip, surface.width, surface.height)
+        else { return }
+    let src_x0 = (x0.to_i64() - dst_x.to_i64()).to_u64()
+    let src_y0 = (y0.to_i64() - dst_y.to_i64()).to_u64()
+    let span_w = x1 - x0
+    let span_h = y1 - y0
+    let src_stride = mask.stride.to_u64()
+    let dst_stride = surface.width.to_u64() * 4
+    let packed = pack_rgba_le(foreground)
+    let fg_r = lut.to_linear[foreground.r.to_u64()]
+    let fg_g = lut.to_linear[foreground.g.to_u64()]
+    let fg_b = lut.to_linear[foreground.b.to_u64()]
+    let dst = surface.pixels.view_of_mut()
+    for row in 0..span_h {
+        let src_row = mask.offset + (src_y0 + row) * src_stride + src_x0
+        let dst_row = (y0 + row) * dst_stride + x0 * 4
+        for col in 0..span_w {
+            let cov = mask_bytes[src_row + col]
+            if cov == 0 { continue }
+            let offset = dst_row + col * 4
+            if cov == 255 {
+                std.bytes.store_u32_le_slice(mut dst, offset, packed)
+            } else {
+                dst[offset] = blend_channel(lut, dst[offset], fg_r, cov)
+                dst[offset + 1] = blend_channel(lut, dst[offset + 1], fg_g, cov)
+                dst[offset + 2] = blend_channel(lut, dst[offset + 2], fg_b, cov)
+                dst[offset + 3] = 255
+            }
+        }
+    }
+}
+
+/// Copies a sub-rectangle of `source` into `destination` at `(dst_x, dst_y)`, clipped to both.
+priv fn blit_surface_rect(
+    mut destination: Surface,
+    source: Surface,
+    src_rect: PixelRect,
+    dst_x: i32,
+    dst_y: i32,
+) {
+    let src_clip = surface_clip(source)
+    let .Some((sx0, sy0, sx1, sy1)) =
+        clip_pixel_rect(src_rect, src_clip, source.width, source.height)
+        else { return }
+    let shift_x = sx0.to_i64() - src_rect.x.to_i64()
+    let shift_y = sy0.to_i64() - src_rect.y.to_i64()
+    let placed_x = dst_x.to_i64() + shift_x
+    let placed_y = dst_y.to_i64() + shift_y
+    if placed_x < std.i32.MIN.to_i64() || placed_x > std.i32.MAX.to_i64() { return }
+    if placed_y < std.i32.MIN.to_i64() || placed_y > std.i32.MAX.to_i64() { return }
+    let dst_rect = PixelRect {
+        x: placed_x.to_i32(),
+        y: placed_y.to_i32(),
+        width: (sx1 - sx0).to_u32(),
+        height: (sy1 - sy0).to_u32(),
+    }
+    let dst_clip = surface_clip(destination)
+    let .Some((dx0, dy0, dx1, dy1)) =
+        clip_pixel_rect(dst_rect, dst_clip, destination.width, destination.height)
+        else { return }
+    let read_x0 = sx0 + (dx0.to_i64() - placed_x).to_u64()
+    let read_y0 = sy0 + (dy0.to_i64() - placed_y).to_u64()
+    let copy_bytes = (dx1 - dx0) * 4
+    let rows = dy1 - dy0
+    let src_stride = source.width.to_u64() * 4
+    let dst_stride = destination.width.to_u64() * 4
+    let src_view = source.pixels.view_of()
+    let dst_view = destination.pixels.view_of_mut()
+    for row in 0..rows {
+        let s_off = (read_y0 + row) * src_stride + read_x0 * 4
+        let d_off = (dy0 + row) * dst_stride + dx0 * 4
+        let _ = std.slice.copy_from(
+            mut dst_view[d_off..d_off + copy_bytes],
+            src_view[s_off..s_off + copy_bytes],
+        )
+    }
+}
+
+/// Returns a new `Surface` containing the clipped `src_rect` of `source`.
+priv fn crop_surface(source: Surface, src_rect: PixelRect) -> Surface {
+    let out = new_surface(src_rect.width, src_rect.height)
+    blit_surface_rect(mut out, source, src_rect, 0, 0)
+    out
+}
+
+/// Copies `src_rect` of `source` into `destination` at `(dst_x, dst_y)` scaled by integer `factor`
+/// using nearest-neighbor replication, clipped cleanly to both surfaces.
+priv fn blit_zoom_nearest(
+    mut destination: Surface,
+    source: Surface,
+    src_rect: PixelRect,
+    dst_x: i32,
+    dst_y: i32,
+    factor: u32,
+) {
+    if factor == 0 { return }
+    let src_clip = surface_clip(source)
+    let .Some((sx0, sy0, sx1, sy1)) =
+        clip_pixel_rect(src_rect, src_clip, source.width, source.height)
+        else { return }
+    let zoom = factor.to_i64()
+    let src_w = sx1 - sx0
+    let src_h = sy1 - sy0
+    let origin_x = dst_x.to_i64() + (sx0.to_i64() - src_rect.x.to_i64()) * zoom
+    let origin_y = dst_y.to_i64() + (sy0.to_i64() - src_rect.y.to_i64()) * zoom
+    let dw = destination.width.to_i64()
+    let dh = destination.height.to_i64()
+    let src_stride = source.width.to_u64() * 4
+    let dst_stride = destination.width.to_u64() * 4
+    let src_view = source.pixels.view_of()
+    let dst_view = destination.pixels.view_of_mut()
+    for sy in 0..src_h {
+        let by0 = origin_y + sy.to_i64() * zoom
+        let by1 = by0 + zoom
+        if by1 <= 0 || by0 >= dh { continue }
+        let cy0 = (if by0 > 0 { by0 } else { 0 }).to_u64()
+        let cy1 = (if by1 < dh { by1 } else { dh }).to_u64()
+        let s_row = (sy0 + sy) * src_stride
+        for sx in 0..src_w {
+            let bx0 = origin_x + sx.to_i64() * zoom
+            let bx1 = bx0 + zoom
+            if bx1 <= 0 || bx0 >= dw { continue }
+            let cx0 = (if bx0 > 0 { bx0 } else { 0 }).to_u64()
+            let cx1 = (if bx1 < dw { bx1 } else { dw }).to_u64()
+            let s_off = s_row + (sx0 + sx) * 4
+            let pixel = srgb(src_view[s_off], src_view[s_off + 1], src_view[s_off + 2])
+            let packed = pack_rgba_le(pixel)
+            for dy in cy0..cy1 {
+                let d_row = dy * dst_stride
+                for dx in cx0..cx1 {
+                    std.bytes.store_u32_le_slice(mut dst_view, d_row + dx * 4, packed)
+                }
+            }
+        }
+    }
+}
+
+@inline
+priv fn segment_distance(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let abx = bx - ax
+    let aby = by - ay
+    let len_sq = abx * abx + aby * aby
+    let t = if len_sq > 0.0 {
+        std.f64.clamp(((px - ax) * abx + (py - ay) * aby) / len_sq, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let dx = px - (ax + t * abx)
+    let dy = py - (ay + t * aby)
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+@inline
+priv fn triangle_sdf(
+    px: f64,
+    py: f64,
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    cx: f64,
+    cy: f64,
+) -> f64 {
+    let d0 = segment_distance(px, py, ax, ay, bx, by)
+    let d1 = segment_distance(px, py, bx, by, cx, cy)
+    let d2 = segment_distance(px, py, cx, cy, ax, ay)
+    let edge = std.f64.min(d0, std.f64.min(d1, d2))
+    let c0 = (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+    let c1 = (cx - bx) * (py - by) - (cy - by) * (px - bx)
+    let c2 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx)
+    let inside = (c0 >= 0.0 && c1 >= 0.0 && c2 >= 0.0) || (c0 <= 0.0 && c1 <= 0.0 && c2 <= 0.0)
+    if inside { -edge } else { edge }
+}
+
+@inline
+priv fn sdf_coverage(dist_norm: f64, half_px: f64) -> u8 {
+    let alpha = std.f64.clamp(0.5 - dist_norm * half_px, 0.0, 1.0)
+    std.f64.round(alpha * 255.0).to_u8()
+}
+
+/// Evaluates the primary normalized SDF (`[-1, 1]^2`) for inline icon `kind` (`0..=5`).
+priv fn icon_primary_sdf(kind: u32, nx: f64, ny: f64) -> f64 {
+    let radial = std.f64.sqrt(nx * nx + ny * ny)
+    match kind {
+        0 => {
+            // Sun: center disk plus four cardinal and four diagonal rays.
+            let disk = radial - 0.38
+            let ax = std.f64.abs(nx)
+            let ay = std.f64.abs(ny)
+            let ray_h = segment_distance(ax, ay, 0.56, 0.0, 0.80, 0.0) - 0.09
+            let ray_v = segment_distance(ax, ay, 0.0, 0.56, 0.0, 0.80) - 0.09
+            let ray_d = segment_distance(ax, ay, 0.40, 0.40, 0.57, 0.57) - 0.09
+            std.f64.min(disk, std.f64.min(ray_h, std.f64.min(ray_v, ray_d)))
+        }
+        1 => radial - 0.78,
+        2 => {
+            // Four-point spark built from two overlapping orthogonal diamonds.
+            let ax = std.f64.abs(nx)
+            let ay = std.f64.abs(ny)
+            let tall = triangle_sdf(ax, ay, 0.0, 0.0, 0.24, 0.0, 0.0, 0.82)
+            let wide = triangle_sdf(ax, ay, 0.0, 0.0, 0.82, 0.0, 0.0, 0.24)
+            std.f64.min(tall, wide)
+        }
+        3 => {
+            // Heart: symmetric upper lobes joined to a tapered lower triangle.
+            let ax = std.f64.abs(nx)
+            let lx = ax - 0.31
+            let ly = ny + 0.18
+            let lobe = std.f64.sqrt(lx * lx + ly * ly) - 0.34
+            let tip = triangle_sdf(ax, ny, 0.0, -0.22, 0.62, -0.02, 0.0, 0.68)
+            std.f64.min(lobe, tip)
+        }
+        4 => {
+            // Dot-ring: crisp outer ring around a centered dot.
+            let ring = std.f64.abs(radial - 0.62) - 0.13
+            let dot = radial - 0.24
+            std.f64.min(ring, dot)
+        }
+        _ => {
+            // Bolt: two counter-angled triangles forming a crisp lightning glyph.
+            let upper = triangle_sdf(nx, ny, 0.16, -0.80, -0.44, 0.06, 0.08, 0.06)
+            let lower = triangle_sdf(nx, ny, -0.08, -0.06, 0.44, -0.06, -0.16, 0.80)
+            std.f64.min(upper, lower)
+        }
+    }
+}
+
+@inline
+priv fn icon_color(kind: u32) -> Srgb {
+    match kind {
+        0 => srgb(0xD9, 0x77, 0x06),
+        1 => srgb(0x05, 0x96, 0x69),
+        2 => srgb(0x25, 0x63, 0xEB),
+        3 => srgb(0xDC, 0x26, 0x26),
+        4 => srgb(0x7C, 0x3A, 0xED),
+        _ => srgb(0x0D, 0x94, 0x88),
+    }
+}
+
+/// Draws one of 6 deterministic anti-aliased inline icons (`id % 6`) inside `rect`.
+priv fn draw_inline_icon(
+    mut surface: Surface,
+    lut: SrgbLut,
+    rect: PixelRect,
+    id: u32,
+    clip: ClipRect,
+) {
+    let .Some((x0, y0, x1, y1)) = clip_pixel_rect(rect, clip, surface.width, surface.height)
+        else { return }
+    let kind = id % 6
+    let color_fg = icon_color(kind)
+    let fg_r = lut.to_linear[color_fg.r.to_u64()]
+    let fg_g = lut.to_linear[color_fg.g.to_u64()]
+    let fg_b = lut.to_linear[color_fg.b.to_u64()]
+    let white = srgb(0xFF, 0xFF, 0xFF)
+    let white_lin = LINEAR_SCALE.to_u16()
+    let half_w = rect.width.to_f64() * 0.5
+    let half_h = rect.height.to_f64() * 0.5
+    let half_px = std.f64.min(half_w, half_h)
+    if half_px <= 0.0 { return }
+    let mid_x = rect.x.to_f64() + half_w
+    let mid_y = rect.y.to_f64() + half_h
+    let stride = surface.width.to_u64() * 4
+    let dst = surface.pixels.view_of_mut()
+    for y in y0..y1 {
+        let ny = (y.to_f64() + 0.5 - mid_y) / half_px
+        let row_base = y * stride
+        for x in x0..x1 {
+            let nx = (x.to_f64() + 0.5 - mid_x) / half_px
+            let offset = row_base + x * 4
+            let cov = sdf_coverage(icon_primary_sdf(kind, nx, ny), half_px)
+            blend_pixel_at(mut dst, offset, lut, color_fg, fg_r, fg_g, fg_b, cov)
+            if kind == 1 {
+                let left_leg = segment_distance(nx, ny, -0.36, 0.02, -0.08, 0.30)
+                let right_leg = segment_distance(nx, ny, -0.08, 0.30, 0.38, -0.24)
+                let mark_sdf = std.f64.min(left_leg, right_leg) - 0.11
+                let mark_cov = sdf_coverage(mark_sdf, half_px)
+                blend_pixel_at(
+                    mut dst, offset, lut, white, white_lin, white_lin, white_lin, mark_cov,
+                )
+            }
+        }
+    }
+}
+
+/// Encodes `surface` as PNG bytes without copying its pixel buffer.
+priv fn encode_png(mut surface: Surface) -> Vec<u8> fails { Error } {
+    let pixels = std.mem.replace(mut surface.pixels, Vec.new())
+    let wrapped = image.Image { w: surface.width, h: surface.height, pixels: move pixels }
+    let outcome = try image.png_encode(wrapped)
+    surface.pixels = std.mem.replace(mut wrapped.pixels, Vec.new())
+    match move outcome {
+        .Ok(bytes) => bytes,
+        .Err(err) => fail .Image(err),
+    }
+}
+
+/// Key uniquely identifying one rasterized glyph mask in `GlyphCache` (16 bytes).
+@derive(Copy, Eq, Hash, Show)
+priv struct GlyphKey {
+    priv face: font.FaceId,
+    priv glyph: font.GlyphId,
+    priv ppem_q6: u32,
+    priv phase_x: u8,
+    priv lum_bucket: u8,
+    priv mode: font.RenderingMode,
+}
+
+/// Stored glyph entry in `GlyphCache`; `Empty` avoids allocating atlas space for blank glyphs.
+@derive(Copy, Eq, Show)
+priv enum CachedGlyph {
+    Empty,
+    Placed {
+        left: i32,
+        top: i32,
+        slot: font.Atlas.Region,
+        generation: u64,
+    },
+}
+
+/// Location of a resolved glyph bitmap after a cache lookup or rasterization.
+@derive(Copy, Eq, Show)
+priv enum ResolvedGlyph {
+    Empty,
+    Atlas {
+        left: i32,
+        top: i32,
+        slot: font.Atlas.Region,
+        stride: u32,
+    },
+    Scratch(font.Placement),
+}
+
+/// Backing 1-byte-per-pixel coverage storage paired with the last synced atlas page generation.
+priv struct PageBuffer {
+    priv generation: u64,
+    priv pixels: Vec<u8>,
+}
+
+/// Multi-page LRU glyph coverage cache wrapping `font.Rasterizer` and `font.Atlas`.
+priv struct GlyphCache {
+    priv rasterizer: font.Rasterizer,
+    priv atlas: font.Atlas,
+    priv pages: Vec<PageBuffer>,
+    priv scratch: Vec<u8>,
+    priv entries: std.Map<GlyphKey, CachedGlyph>,
+    priv frame: u64,
+}
+
+priv fn new_glyph_cache_with(config: font.Atlas.Config) -> GlyphCache fails { Error } {
+    let atlas_result = try font.Atlas.new(config)
+    let atlas = match move atlas_result {
+        .Ok(built) => built,
+        .Err(err) => fail .Font { label: "atlas", detail: err.message(), at: err.at },
+    }
+    GlyphCache {
+        rasterizer: font.Rasterizer.new(),
+        atlas: move atlas,
+        pages: Vec.new(),
+        scratch: Vec.new(),
+        entries: std.Map.new(),
+        frame: 1,
+    }
+}
+
+priv fn new_glyph_cache() -> GlyphCache fails { Error } {
+    let config = font.Atlas.Config {
+        width: ATLAS_WIDTH,
+        initial_height: ATLAS_INITIAL_HEIGHT,
+        max_height: ATLAS_MAX_HEIGHT,
+        max_pages: ATLAS_MAX_PAGES,
+    }
+    new_glyph_cache_with(config)?
+}
+
+/// Advances the cache frame counter so pages used on earlier frames become eligible for eviction.
+@inline
+priv fn begin_frame(mut cache: GlyphCache) {
+    cache.frame = cache.frame.saturating_add(1)
+}
+
+@inline
+priv fn quantize_ppem_q6(ppem: f32) -> u32 {
+    if !std.f32.is_finite(ppem) || !(ppem > 0.0) { return 0 }
+    let scaled = std.f64.round(ppem.to_f64() * 64.0)
+    if scaled < 1.0 { return 1 }
+    let limit = (font.MAX_DIMENSION_PIXELS.to_u64() * 64).to_f64()
+    if scaled > limit { limit.to_u32() } else { scaled.to_u32() }
+}
+
+@inline
+priv fn find_cached_glyph(cache: GlyphCache, key: GlyphKey) -> Option<CachedGlyph> {
+    let .Some(found) = cache.entries.get_view(key) else { return .None }
+    let copied: CachedGlyph = match found {
+        .Empty => .Empty,
+        .Placed { left, top, slot, generation } => .Placed { left, top, slot, generation },
+    }
+    .Some(copied)
+}
+
+priv fn sync_page_and_copy(
+    mut pages: Vec<PageBuffer>,
+    page_meta: font.Atlas.Page,
+    slot: font.Atlas.Region,
+    mask: [u8],
+) {
+    let page_index = slot.page.to_u64()
+    let needed_pages = page_index + 1
+    if pages.len() < needed_pages {
+        let missing = needed_pages - pages.len()
+        pages.reserve(missing)
+        for _ in 0..missing {
+            pages.push(PageBuffer { generation: 0, pixels: Vec.new() })
+        }
+    }
+    let page_w = page_meta.width.to_u64()
+    let needed_bytes = page_w * page_meta.height.to_u64()
+    let page = std.mem.replace(
+        mut pages[page_index],
+        PageBuffer { generation: 0, pixels: Vec.new() },
+    )
+    if page.generation != page_meta.generation {
+        page.pixels.clear()
+        page.pixels.resize_u8(needed_bytes, 0)
+        page.generation = page_meta.generation
+    } else if page.pixels.len() < needed_bytes {
+        page.pixels.resize_u8(needed_bytes, 0)
+    }
+    let rect_w = slot.width.to_u64()
+    let rect_h = slot.height.to_u64()
+    let dst_x = slot.x.to_u64()
+    let dst_y = slot.y.to_u64()
+    {
+        let dst = page.pixels.view_of_mut()
+        for row in 0..rect_h {
+            let s_off = row * rect_w
+            let d_off = (dst_y + row) * page_w + dst_x
+            let _ = std.slice.copy_from(mut dst[d_off..d_off + rect_w], mask[s_off..s_off + rect_w])
+        }
+    }
+    pages[page_index] = move page
+}
+
+/// Resolves `key` from `cache`, rasterizing and placing into the atlas on a miss or stale entry.
+/// Performs zero heap allocations on a cache hit.
+priv fn resolve_glyph(
+    mut cache: GlyphCache,
+    store: font.Store,
+    key: GlyphKey,
+) -> ResolvedGlyph fails { Error } {
+    match find_cached_glyph(cache, key) {
+        .Some(.Empty) => return .Empty,
+        .Some(.Placed { left, top, slot, generation }) => {
+            if cache.atlas.page(slot.page) is .Some(page_meta) {
+                if page_meta.generation == generation {
+                    cache.atlas.touch(slot.page, cache.frame)
+                    return .Atlas { left, top, slot, stride: page_meta.width.to_u32() }
+                }
+            }
+        }
+        .None => {}
+    }
+    let .Some(face) = store.face(key.face) else { fail .UnknownFace(key.face) }
+    let options = font.Rasterizer.Options {
+        pixels_per_em: key.ppem_q6.to_f32() / 64.0,
+        subpixel_phase_x: key.phase_x,
+        ink_luminance: ink_luminance_f32(key.lum_bucket),
+        mode: key.mode,
+    }
+    let scratch = std.mem.replace(mut cache.scratch, Vec.new())
+    let raster_result = try cache.rasterizer.rasterize_into(face, key.glyph, options, mut scratch)
+    let placement = match raster_result {
+        .Ok(placed) => placed,
+        .Err(err) => {
+            cache.scratch = move scratch
+            fail .Font { label: "rasterize", detail: err.message(), at: err.at }
+        }
+    }
+    if placement.width == 0 || placement.height == 0 {
+        cache.scratch = move scratch
+        cache.entries.insert(key, .Empty)
+        return .Empty
+    }
+    let fits_u16 = placement.width <= std.u16.MAX.to_u32()
+        && placement.height <= std.u16.MAX.to_u32()
+    let placed_slot: Option<font.Atlas.Region> = if fits_u16 {
+        cache.atlas.place(placement.width.to_u16(), placement.height.to_u16(), cache.frame)
+    } else {
+        .None
+    }
+    let .Some(slot) = placed_slot else {
+        // Oversized glyph or every page pinned to the current frame: blit directly from scratch.
+        cache.scratch = move scratch
+        return .Scratch(placement)
+    }
+    let .Some(page_meta) = cache.atlas.page(slot.page) else {
+        cache.scratch = move scratch
+        fail .AtlasState
+    }
+    sync_page_and_copy(mut cache.pages, page_meta, slot, scratch.view_of())
+    cache.scratch = move scratch
+    cache.entries.insert(key, .Placed {
+        left: placement.left,
+        top: placement.top,
+        slot,
+        generation: page_meta.generation,
+    })
+    .Atlas { left: placement.left, top: placement.top, slot, stride: page_meta.width.to_u32() }
+}
+
+@inline
+priv fn add_i32_checked(base: i32, delta: i32) -> Option<i32> {
+    let sum = base.to_i64() + delta.to_i64()
+    if sum < std.i32.MIN.to_i64() || sum > std.i32.MAX.to_i64() {
+        .None
+    } else {
+        .Some(sum.to_i32())
+    }
+}
+
+priv fn blit_cached_glyph(
+    mut surface: Surface,
+    lut: SrgbLut,
+    store: font.Store,
+    mut cache: GlyphCache,
+    key: GlyphKey,
+    pen_x: i32,
+    pen_y: i32,
+    foreground: Srgb,
+    clip: ClipRect,
+) fails { Error } {
+    let resolved = resolve_glyph(mut cache, store, key)?
+    match resolved {
+        .Empty => {}
+        .Atlas { left, top, slot, stride } => {
+            let .Some(dst_x) = add_i32_checked(pen_x, left) else { return }
+            let .Some(dst_y) = add_i32_checked(pen_y, top) else { return }
+            let offset = slot.y.to_u64() * stride.to_u64() + slot.x.to_u64()
+            let mask = CoverageMask {
+                offset,
+                width: slot.width.to_u32(),
+                height: slot.height.to_u32(),
+                stride,
+            }
+            let page_bytes = cache.pages[slot.page.to_u64()].pixels.view_of()
+            blit_coverage(mut surface, lut, page_bytes, mask, dst_x, dst_y, foreground, clip)
+        }
+        .Scratch(placement) => {
+            let .Some(dst_x) = add_i32_checked(pen_x, placement.left) else { return }
+            let .Some(dst_y) = add_i32_checked(pen_y, placement.top) else { return }
+            let mask = CoverageMask {
+                offset: 0,
+                width: placement.width,
+                height: placement.height,
+                stride: placement.width,
+            }
+            let scratch_bytes = cache.scratch.view_of()
+            blit_coverage(mut surface, lut, scratch_bytes, mask, dst_x, dst_y, foreground, clip)
+        }
+    }
+}
+
+/// Reusable per-frame buffers for `draw_layout` so warm compositing allocates zero heap memory.
+priv struct PaintScratch {
+    priv slices: Vec<typeset.PaintSlice>,
+    priv selection_rects: Vec<typeset.Rect>,
+}
+
+priv fn new_paint_scratch() -> PaintScratch {
+    PaintScratch { slices: Vec.new(), selection_rects: Vec.new() }
+}
+
+/// Placement and rendering parameters for one `draw_layout` call (40 bytes, `Copy`).
+/// `origin_y_units` is already translated into canvas-relative `i64` units before `f64` scaling.
+@derive(Copy, Eq, Show)
+priv struct DrawParams {
+    priv origin_x_px: f64,
+    priv origin_y_units: typeset.Unit,
+    priv top_offset_px: f64,
+    priv scale: f32,
+    priv mode: font.RenderingMode,
+    priv ink: InkPolicy,
+}
+
+@inline
+priv fn unit_to_pt_f64(unit: typeset.Unit) -> f64 {
+    unit.raw().to_f64() / typeset.Unit.PER_POINT.to_f64()
+}
+
+@inline
+priv fn unit_to_px(unit: typeset.Unit, scale: f64) -> f64 {
+    unit_to_pt_f64(unit) * scale
+}
+
+@inline
+priv fn round_to_i32(value: f64) -> Option<i32> {
+    if !std.f64.is_finite(value) { return .None }
+    let rounded = std.f64.round(value)
+    if rounded < std.i32.MIN.to_f64() || rounded > std.i32.MAX.to_f64() {
+        .None
+    } else {
+        .Some(rounded.to_i32())
+    }
+}
+
+@inline
+priv fn pixel_rect_from_edges(left: f64, top: f64, right: f64, bottom: f64) -> Option<PixelRect> {
+    let .Some(x0) = round_to_i32(left) else { return .None }
+    let .Some(y0) = round_to_i32(top) else { return .None }
+    let .Some(x1) = round_to_i32(right) else { return .None }
+    let .Some(y1) = round_to_i32(bottom) else { return .None }
+    if x1 <= x0 || y1 <= y0 { return .None }
+    let width = (x1.to_i64() - x0.to_i64()).to_u32()
+    let height = (y1.to_i64() - y0.to_i64()).to_u32()
+    .Some(PixelRect { x: x0, y: y0, width, height })
+}
+
+@inline
+priv fn resolve_tag_ink(policy: InkPolicy, palette: Palette, tag: u32) -> Srgb {
+    match policy {
+        .Solid(fixed) => fixed,
+        .FromPalette => {
+            if tag == TAG_VERSE_NUM { palette.verse_num }
+            else if tag == TAG_HEADING { palette.heading }
+            else if tag == TAG_AUTHOR { palette.author }
+            else if tag == TAG_MUTED { palette.muted }
+            else { palette.body }
+        }
+    }
+}
+
+@inline
+priv fn resolve_glyph_ink(
+    slices: [typeset.PaintSlice],
+    cluster: u32,
+    palette: Palette,
+    fallback: Srgb,
+) -> Srgb {
+    for slice in slices {
+        if cluster >= slice.start && cluster < slice.end {
+            if slice.role is .Some(role) {
+                if role == ROLE_RED_LETTER { return palette.red_letter }
+                if role == ROLE_CODE_PILL { return palette.code_ink }
+                if role == ROLE_MENTION_PILL { return palette.mention_ink }
+            }
+            return fallback
+        }
+    }
+    fallback
+}
+
+priv fn draw_line_pills(
+    mut surface: Surface,
+    lut: SrgbLut,
+    slices: [typeset.PaintSlice],
+    origin_x_px: f64,
+    line_top_px: f64,
+    line_bottom_px: f64,
+    scale: f64,
+    palette: Palette,
+    clip: ClipRect,
+) {
+    let inset = 1.5 * scale
+    let pill_top = if line_bottom_px - line_top_px > inset * 2.0 + 1.0 {
+        line_top_px + inset
+    } else {
+        line_top_px
+    }
+    let pill_bottom = if line_bottom_px - line_top_px > inset * 2.0 + 1.0 {
+        line_bottom_px - inset
+    } else {
+        line_bottom_px
+    }
+    for slice in slices {
+        let .Some(role) = slice.role else { continue }
+        let fill = if role == ROLE_CODE_PILL {
+            palette.code_background
+        } else if role == ROLE_MENTION_PILL {
+            palette.mention_background
+        } else {
+            continue
+        }
+        let left = origin_x_px + unit_to_px(slice.x, scale)
+        let right = origin_x_px + unit_to_px(slice.x.saturating_add(slice.width), scale)
+        if pixel_rect_from_edges(left, pill_top, right, pill_bottom) is .Some(rect) {
+            fill_rounded_rect(mut surface, lut, rect, 4.0 * scale.to_f32(), fill, clip)
+        }
+    }
+}
+
+priv fn draw_line_selection(
+    mut surface: Surface,
+    lut: SrgbLut,
+    selection_rects: [typeset.Rect],
+    line_y_raw: i64,
+    line_end_raw: i64,
+    params: DrawParams,
+    scale: f64,
+    palette: Palette,
+    clip: ClipRect,
+) {
+    for sel in selection_rects {
+        let sy = sel.y.raw()
+        if sy < line_y_raw || sy >= line_end_raw || sel.width.raw() <= 0 { continue }
+        let left = params.origin_x_px + unit_to_px(sel.x, scale)
+        let right = params.origin_x_px + unit_to_px(sel.x.saturating_add(sel.width), scale)
+        let top_u = params.origin_y_units.saturating_add(sel.y)
+        let top = params.top_offset_px + unit_to_px(top_u, scale)
+        let bottom = params.top_offset_px + unit_to_px(top_u.saturating_add(sel.height), scale)
+        if pixel_rect_from_edges(left, top, right, bottom) is .Some(rect) {
+            blend_rect(
+                mut surface,
+                lut,
+                rect,
+                palette.selection_background,
+                palette.selection_alpha,
+                clip,
+            )
+        }
+    }
+}
+
+priv fn draw_run_glyphs(
+    mut surface: Surface,
+    lut: SrgbLut,
+    store: font.Store,
+    mut cache: GlyphCache,
+    all_glyphs: [typeset.Layout.Glyph],
+    glyph_range: typeset.Range,
+    face: font.FaceId,
+    ppem: f32,
+    default_ink: Srgb,
+    slices: [typeset.PaintSlice],
+    params: DrawParams,
+    scale: f64,
+    palette: Palette,
+    clip: ClipRect,
+) fails { Error } {
+    let ppem_q6 = quantize_ppem_q6(ppem)
+    if ppem_q6 == 0 { return }
+    let ppem_quantized = ppem_q6.to_f32() / 64.0
+    let start = glyph_range.start.to_u64()
+    let end = glyph_range.end.to_u64()
+    for glyph_index in start..end {
+        let glyph = all_glyphs[glyph_index]
+        let gx_px = params.origin_x_px + unit_to_px(glyph.x, scale)
+        let gy_px = params.top_offset_px
+            + unit_to_px(params.origin_y_units.saturating_add(glyph.y), scale)
+        let .Some((pen_x, phase_x)) = font.quantize_subpixel_x(gx_px.to_f32(), ppem_quantized)
+            else { continue }
+        let .Some(pen_y) = round_to_i32(gy_px) else { continue }
+        let foreground = resolve_glyph_ink(slices, glyph.cluster, palette, default_ink)
+        let lum_bucket = ink_luminance_bucket(lut, foreground)
+        let key = GlyphKey {
+            face,
+            glyph: glyph.id,
+            ppem_q6,
+            phase_x,
+            lum_bucket,
+            mode: params.mode,
+        }
+        blit_cached_glyph(mut surface, lut, store, mut cache, key, pen_x, pen_y, foreground, clip)?
+    }
+}
+
+/// Renders one `typeset.Layout` onto `surface` in linear light: role pills, selection highlights,
+/// then subpixel-X / baseline-snapped-Y glyphs and inline icon boxes. Allocates zero heap memory
+/// once `cache`, `paint`, and `surface` are warm.
+priv fn draw_layout(
+    mut surface: Surface,
+    lut: SrgbLut,
+    store: font.Store,
+    mut cache: GlyphCache,
+    layout: typeset.Layout,
+    styles: [typeset.Style],
+    params: DrawParams,
+    palette: Palette,
+    clip: ClipRect,
+    roles: [typeset.RoleRange],
+    selection: Option<(u32, u32)>,
+    mut paint: PaintScratch,
+) fails { Error } {
+    if !std.f32.is_finite(params.scale) || !(params.scale > 0.0) { return }
+    let active_clip = intersect_clip(clip, surface_clip(surface))
+    if clip_is_empty(active_clip) { return }
+    let scale = params.scale.to_f64()
+    let rel_para_y = params.origin_y_units
+    let clip_top = active_clip.y0.to_f64()
+    let clip_bottom = active_clip.y1.to_f64()
+    let para_top = params.top_offset_px + unit_to_px(rel_para_y, scale)
+    let para_bottom = params.top_offset_px
+        + unit_to_px(rel_para_y.saturating_add(layout.height()), scale)
+    if para_bottom <= clip_top || para_top >= clip_bottom { return }
+
+    if selection is .Some((anchor, caret)) && anchor != caret {
+        layout.selection_rects_into(anchor, caret, mut paint.selection_rects)
+    } else {
+        paint.selection_rects.clear()
+    }
+
+    let all_items = layout.items()
+    let all_glyphs = layout.glyphs()
+    let line_count = layout.line_count()
+    for line_index in 0..line_count {
+        let .Some(line) = layout.line(line_index) else { continue }
+        let line_top_u = rel_para_y.saturating_add(line.y)
+        let line_top_px = params.top_offset_px + unit_to_px(line_top_u, scale)
+        let line_bottom_px = params.top_offset_px
+            + unit_to_px(line_top_u.saturating_add(line.height), scale)
+        if line_bottom_px <= clip_top || line_top_px >= clip_bottom { continue }
+
+        layout.paint_slices_into(line_index, roles, mut paint.slices)
+        if !roles.is_empty() {
+            draw_line_pills(
+                mut surface, lut, paint.slices.view_of(), params.origin_x_px,
+                line_top_px, line_bottom_px, scale, palette, active_clip,
+            )
+        }
+        if !paint.selection_rects.is_empty() {
+            let line_y_raw = line.y.raw()
+            let line_end_raw = line_y_raw.saturating_add(line.height.raw())
+            draw_line_selection(
+                mut surface, lut, paint.selection_rects.view_of(), line_y_raw, line_end_raw,
+                params, scale, palette, active_clip,
+            )
+        }
+
+        let item_start = line.items.start.to_u64()
+        let item_end = line.items.end.to_u64()
+        for item_index in item_start..item_end {
+            match all_items[item_index] {
+                .Run { style, tag, glyphs, .. } => {
+                    let style_index = style.to_u32().to_u64()
+                    if style_index >= styles.len() { fail .UnknownStyle(style.to_u32()) }
+                    let run_face = styles[style_index].face
+                    let ppem = styles[style_index].size.to_points_f32() * params.scale
+                    let default_ink = resolve_tag_ink(params.ink, palette, tag)
+                    draw_run_glyphs(
+                        mut surface, lut, store, mut cache, all_glyphs, glyphs, run_face, ppem,
+                        default_ink, paint.slices.view_of(), params, scale, palette,
+                        active_clip,
+                    )?
+                }
+                .Box { id, x, y, width, height, .. } => {
+                    let left = params.origin_x_px + unit_to_px(x, scale)
+                    let right = params.origin_x_px + unit_to_px(x.saturating_add(width), scale)
+                    let top_u = rel_para_y.saturating_add(y)
+                    let top = params.top_offset_px + unit_to_px(top_u, scale)
+                    let bottom = params.top_offset_px
+                        + unit_to_px(top_u.saturating_add(height), scale)
+                    if pixel_rect_from_edges(left, top, right, bottom) is .Some(rect) {
+                        draw_inline_icon(mut surface, lut, rect, id, active_clip)
+                    }
+                }
+            }
+        }
+    }
+}
