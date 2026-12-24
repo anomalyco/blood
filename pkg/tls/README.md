@@ -14,7 +14,7 @@ widens from `.Fs` because manifests have no dedicated `.TlsRoots` word; the mani
 permits `.Fs`, though no non-test function in `pkg/tls` requests `std.sys.Fs` or any other host
 service).
 
-Both roles support all three RFC 8446 §B.4 suites, X25519/P-256, at most one HelloRetryRequest and
+Both roles support all three RFC 8446 §B.4 suites, X25519/P-256/P-384, at most one HelloRetryRequest and
 ALPN. The server selects an SNI identity with optional fallback and signs CertificateVerify with
 Ed25519, ECDSA P-256/P-384 (RFC 6979), or RSA-PSS (`rsa_pss_rsae_sha256/384/512`) for
 2048–4096-bit two-prime keys. RSA-PSS signing is blinded and post-checked (a failed post-check wipes the candidate signature before returning `BadSignature`); signing failures (blinding
@@ -55,7 +55,9 @@ fn connect(move cfg: ClientConfig, seed: [u8; 32], now: std.time.Timestamp, mut 
 `TlsHandshake.client` consumes its configuration without copying the trust store. To reuse one
 configuration for several connections, build a `Client.from_config(move cfg)`, start each with
 `client.handshake(seed, now)`, and call `client.close()` when done. In-flight handshakes keep the
-shared roots alive independently of the client owner.
+shared roots alive independently of the client owner. Default ClientHello bytes still offer
+X25519/P-256; `ClientConfig.groups` controls custom ordering and opt-in P-384 offers, with a key
+share for the first group only.
 
 Call `tx.reserve(tls.sealed_len(plain.len))` before `session.seal(plain, mut tx)`. Writes become
 records of at most 16,384 content bytes. The receiver checks the 16,640-byte ciphertext ceiling
