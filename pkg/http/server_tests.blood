@@ -1130,3 +1130,602 @@ test "listen and listen_on request SHARD_BACKLOG matching sharded listeners" {
     }
 }
 
+@derive(Copy)
+priv struct SrvDrainData {
+    priv watch_fd: i32 = -1,
+    priv refs: u64 = 0,
+    priv closes: u64 = 0,
+    priv shutdowns: u64 = 0,
+    priv last_fd: i32 = -1,
+    priv last_port: u16 = 0,
+}
+
+priv shareable service SrvDrainSpy {
+    fn reset()
+    fn watch(fd: i32, refs: u64)
+    fn on_listen(fd: i32, port: u16)
+    fn on_close(fd: i32) -> bool
+    fn on_shutdown(fd: i32)
+    fn snapshot() -> SrvDrainData
+}
+
+priv layer SrvDrainSpyMem: SrvDrainSpy {
+    let st: std.sync.Mutex<SrvDrainData> = std.sync.Mutex.new<SrvDrainData>(SrvDrainData {})
+
+    fn reset() {
+        std.sync.Mutex.with(st) { mut d => d = SrvDrainData {} }
+    }
+
+    fn watch(fd: i32, refs: u64) {
+        std.sync.Mutex.with(st) { mut d =>
+            d.watch_fd = fd
+            d.refs = refs
+            d.closes = 0
+            d.shutdowns = 0
+        }
+    }
+
+    fn on_listen(fd: i32, port: u16) {
+        std.sync.Mutex.with(st) { mut d =>
+            d.last_fd = fd
+            d.last_port = port
+        }
+    }
+
+    fn on_close(fd: i32) -> bool {
+        std.sync.Mutex.with(st) { mut d =>
+            if fd != d.watch_fd {
+                true
+            } else {
+                d.closes += 1
+                if d.refs > 1 {
+                    d.refs -= 1
+                    false
+                } else {
+                    d.refs = 0
+                    true
+                }
+            }
+        }
+    }
+
+    fn on_shutdown(fd: i32) {
+        std.sync.Mutex.with(st) { mut d =>
+            if fd == d.watch_fd { d.shutdowns += 1 }
+        }
+    }
+
+    fn snapshot() -> SrvDrainData {
+        std.sync.Mutex.with(st) { d =>
+            SrvDrainData {
+                watch_fd: d.watch_fd,
+                refs: d.refs,
+                closes: d.closes,
+                shutdowns: d.shutdowns,
+                last_fd: d.last_fd,
+                last_port: d.last_port,
+            }
+        }
+    }
+}
+
+priv layer SrvDrainNet: std.sys.Net needs { std.sys.Net, SrvDrainSpy } {
+    fn listen(
+        addr: std.sys.SocketAddr,
+        options: std.sys.ListenOptions,
+    ) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Net.listen(addr, options)?
+        let port = (try std.sys.Net.local_port(fd)).ok() ?? 0
+        SrvDrainSpy.on_listen(fd.borrow().raw_fd(), port)
+        move fd
+    }
+
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } {
+        SrvDrainSpy.on_shutdown(fd.borrow().raw_fd())
+        std.sys.Net.shutdown_write(fd)?
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        if SrvDrainSpy.on_close(fd.borrow().raw_fd()) {
+            std.sys.Net.close(move fd)?
+        } else {
+            let _ = std.os.into_raw(move fd)
+        }
+    }
+    ..
+}
+
+priv layer TaggedDrainEx(tag: str): Exchange {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(.Get, "/ok", 1)?
+        b.add(.Post, "/hold", 2)?
+    }
+
+    fn handle(_meta: RequestMeta, mut _req: Request, _body: CompletedBody) -> Outcome {
+        .Reply(Response.text(200, tag.clone()))
+    }
+}
+
+priv layer TaggedDrainApp: App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(.Post, "/hold", 1)?
+    }
+
+    fn handle(mut _req: Request) -> Response {
+        Response.text(200, "app-ok")
+    }
+}
+
+priv shareable service DrainStopGate {
+    fn reset()
+    fn arm()
+    fn armed() -> bool
+}
+
+priv layer DrainStopGateMem: DrainStopGate {
+    let flag: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn reset() { flag.store(0, .Release) }
+    fn arm() { flag.store(1, .Release) }
+    fn armed() -> bool { flag.load(.Acquire) != 0 }
+}
+
+priv layer DrainGateTicker: Ticker needs { DrainStopGate } {
+    fn on_tick(_now_ms: u64) -> TickAction {
+        if DrainStopGate.armed() { .Stop } else { .Continue }
+    }
+}
+
+/// Sleeps 1 ms on the ambient clock.
+priv fn srv_sleep_ms() needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+}
+
+/// Reads from `fd` until `needle` appears or EOF/limit, returning accumulated text.
+priv fn srv_read_until(
+    fd: std.os.Fd,
+    needle: str,
+) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < 4096 {
+        let got = std.sys.Net.recv_upto(fd, mut buf, 4096 - buf.len())?
+        if got == 0 { break }
+        let s = std.bytes.to_str(buf.view_of())?
+        if s.contains(needle) { return s }
+    }
+    std.bytes.to_str(buf.view_of())?
+}
+
+/// Opens a `POST /hold` using `Expect: 100-continue` and waits for `100 Continue`.
+priv fn srv_open_held(
+    port: u16,
+) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let to = Option.Some(std.os.Timespec { sec: 1, nsec: 0 })
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), to)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let req = "POST /hold HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n"
+    let tail = "Expect: 100-continue\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(fd, "${req}${tail}")?
+    let interim = srv_read_until(fd, "\r\n\r\n")?
+    if !interim.starts_with("HTTP/1.1 100 ") {
+        fail std.sys.io(.Invalid, "expected 100 Continue")
+    }
+    move fd
+}
+
+/// Polls until `SrvDrainSpy.snapshot().closes >= want` or deadline expires.
+priv fn srv_wait_closes(want: u64) -> bool needs { SrvDrainSpy, std.sys.Clock } {
+    let dl = std.sys.Clock.now() + 2_000_000_000
+    while SrvDrainSpy.snapshot().closes < want && std.sys.Clock.now() < dl {
+        srv_sleep_ms()
+    }
+    SrvDrainSpy.snapshot().closes >= want
+}
+
+/// Polls until `SrvDrainSpy.snapshot().last_port != 0` or deadline expires.
+priv fn srv_wait_port() -> u16 needs { SrvDrainSpy, std.sys.Clock } {
+    let dl = std.sys.Clock.now() + 2_000_000_000
+    while SrvDrainSpy.snapshot().last_port == 0 && std.sys.Clock.now() < dl {
+        srv_sleep_ms()
+    }
+    SrvDrainSpy.snapshot().last_port
+}
+
+/// Polls until `handle.is_ready()` becomes true.
+priv fn srv_wait_ready(handle: ServerHandle) -> bool needs { std.sys.Clock } {
+    let dl = std.sys.Clock.now() + 2_000_000_000
+    while !handle.is_ready() && std.sys.Clock.now() < dl {
+        srv_sleep_ms()
+    }
+    handle.is_ready()
+}
+
+/// Sends one `GET /ok` with `Connection: close` and a 500 ms connect timeout.
+priv fn srv_get_ok(
+    port: u16,
+) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let to = Option.Some(std.os.Timespec { sec: 0, nsec: 500_000_000 })
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), to)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET /ok HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+    read_all_reply(fd)?
+}
+
+/// Returns true when connecting to `port` fails within 500 ms.
+priv fn srv_connect_refused(port: u16) -> bool needs { std.sys.Net } {
+    let to = Option.Some(std.os.Timespec { sec: 0, nsec: 500_000_000 })
+    match (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), to)) {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            false
+        },
+        .Err => true,
+    }
+}
+
+test "BoundServer closes owned listener on drain entry for single, reuseport, and shared fds" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        WorkerLane.None, PipeLane.None, SseHub.None, Ticker.None,
+        SrvDrainSpyMem,
+    } {
+        provide { SrvDrainNet } {
+            // 1. Single listener: new connects are refused immediately while in-flight finishes.
+            SrvDrainSpy.reset()
+            let (s1, h1) = BoundServer.bind(ServerConfig { drain_ms: 5_000 })?
+            defer h1.release()
+            let p1 = s1.port()
+            SrvDrainSpy.watch(SrvDrainSpy.snapshot().last_fd, 1)
+            let h1_c = h1.share()
+            defer h1_c.release()
+            let ok1 = scope {
+                let tc = fork {
+                    if !srv_wait_ready(h1_c) { "not-ready" }
+                    else {
+                        let held_opt: Option<std.os.Fd> = try srv_open_held(p1)
+                        match move held_opt {
+                            .None => { h1_c.shutdown(); "hold-err" },
+                            .Some(held) => {
+                                defer std.sys.Net.close_quiet(move held)
+                                h1_c.shutdown()
+                                let closed = srv_wait_closes(1)
+                                let done_early = h1_c.is_done()
+                                let shuts = SrvDrainSpy.snapshot().shutdowns
+                                let refused = srv_connect_refused(p1)
+                                let _ = try std.sys.Net.send(held, "ok")
+                                let rep = { let o: Option<str> = try read_all_reply(held); o ?? "" }
+                                if !closed { "not-closed" }
+                                else if done_early { "done-early" }
+                                else if shuts != 0 { "used-shutdown" }
+                                else if !refused { "not-refused" }
+                                else if !rep.ends_with("s1") { "bad:${rep}" }
+                                else { "ok" }
+                            },
+                        }
+                    }
+                }
+                let so = provide { TaggedDrainEx("s1") } {
+                    let r: Option<()> = try s1.run()
+                    r is .Some
+                }
+                let co = match std.tasks.Task.join<str, std.tasks.NoError>(move tc) {
+                    .Ok(v) => v,
+                    .Err => "join",
+                }
+                so && co == "ok"
+            }
+            assert ok1
+            assert h1.is_done()
+
+            // 2. Shared listener via from_listener: draining closes only its own descriptor.
+            SrvDrainSpy.reset()
+            let shared_fd = listen(0)?
+            errdefer std.sys.Net.close_quiet(move shared_fd)
+            let p_sh = std.sys.Net.local_port(shared_fd)?
+            let raw_sh = std.os.into_raw(move shared_fd)
+            SrvDrainSpy.watch(raw_sh, 2)
+            let (sa, ha) = BoundServer.from_listener(
+                std.os.from_raw(raw_sh),
+                BoundAddr.Tcp { addr: LOOPBACK, port: p_sh },
+                ServerConfig { drain_ms: 5_000 },
+            )
+            defer ha.release()
+            let ha_c = ha.share()
+            defer ha_c.release()
+            let start_b = std.sync.Channel.new<u64>(1)
+            defer { let _ = std.sync.Channel.into_vec<u64>(move start_b) }
+            let hb_ch = std.sync.Channel.new<ServerHandle>(1)
+            defer hb_ch.close_drain({ move h => h.release() })
+            let ok_sh = scope {
+                let tb = fork {
+                    let _ = (try start_b.recv()).ok()
+                    let (sb, hb) = BoundServer.from_listener(
+                        std.os.from_raw(raw_sh),
+                        BoundAddr.Tcp { addr: LOOPBACK, port: p_sh },
+                        ServerConfig { drain_ms: 2_000 },
+                    )
+                    defer hb.release()
+                    match hb_ch.try_send(hb.share()) {
+                        .Ok => (),
+                        .Err(e) => match move e {
+                            .Full { item } | .Closed { item } => item.release(),
+                        },
+                    }
+                    provide { TaggedDrainEx("s2") } {
+                        let r: Option<()> = try sb.run()
+                        r is .Some
+                    }
+                }
+                let tc = fork {
+                    if !srv_wait_ready(ha_c) {
+                        let _ = start_b.send(1)
+                        match (try hb_ch.recv()).ok() {
+                            .Some(h) => { h.shutdown(); h.release() },
+                            .None => (),
+                        }
+                        "a-not-ready"
+                    } else {
+                        let held_opt: Option<std.os.Fd> = try srv_open_held(p_sh)
+                        match move held_opt {
+                            .None => {
+                                ha_c.shutdown()
+                                let _ = start_b.send(1)
+                                match (try hb_ch.recv()).ok() {
+                                    .Some(h) => { h.shutdown(); h.release() },
+                                    .None => (),
+                                }
+                                "hold-err"
+                            },
+                            .Some(held) => {
+                                defer std.sys.Net.close_quiet(move held)
+                                let _ = start_b.send(1)
+                                match (try hb_ch.recv()).ok() {
+                                    .None => { ha_c.shutdown(); "no-hb" },
+                                    .Some(hb_c) => {
+                                        defer hb_c.release()
+                                        let b_ok = srv_wait_ready(hb_c)
+                                        ha_c.shutdown()
+                                        let closed = srv_wait_closes(1)
+                                        let shuts = SrvDrainSpy.snapshot().shutdowns
+                                        let o2: Option<str> = try srv_get_ok(p_sh)
+                                        let r2 = o2 ?? ""
+                                        let _ = try std.sys.Net.send(held, "ok")
+                                        let o1: Option<str> = try read_all_reply(held)
+                                        let r1 = o1 ?? ""
+                                        let _ = ha_c.wait_timeout(2_000)
+                                        hb_c.shutdown()
+                                        if !b_ok { "b-not-ready" }
+                                        else if !closed { "a-not-closed" }
+                                        else if shuts != 0 { "shutdown-called" }
+                                        else if !r2.ends_with("s2") { "r2:${r2}" }
+                                        else if !r1.ends_with("s1") { "r1:${r1}" }
+                                        else { "ok" }
+                                    },
+                                }
+                            },
+                        }
+                    }
+                }
+                let so_a = provide { TaggedDrainEx("s1") } {
+                    let r: Option<()> = try sa.run()
+                    r is .Some
+                }
+                let so_b = match std.tasks.Task.join<bool, std.tasks.NoError>(move tb) {
+                    .Ok(v) => v,
+                    .Err => false,
+                }
+                let co = match std.tasks.Task.join<str, std.tasks.NoError>(move tc) {
+                    .Ok(v) => v,
+                    .Err => "join",
+                }
+                so_a && so_b && co == "ok"
+            }
+            assert ok_sh
+            assert SrvDrainSpy.snapshot().closes == 2
+            assert SrvDrainSpy.snapshot().shutdowns == 0
+        }
+    }
+}
+
+test "BoundServer with reuseport stops taking new connections during drain" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        WorkerLane.None, PipeLane.None, SseHub.None, Ticker.None,
+        SrvDrainSpyMem,
+    } {
+        provide { SrvDrainNet } {
+            SrvDrainSpy.reset()
+            let (s1, h1) = BoundServer.bind(ServerConfig { reuseport: true, drain_ms: 5_000 })?
+            defer h1.release()
+            let port = s1.port()
+            SrvDrainSpy.watch(SrvDrainSpy.snapshot().last_fd, 1)
+            let h1_c = h1.share()
+            defer h1_c.release()
+            let start_b = std.sync.Channel.new<u64>(1)
+            defer { let _ = std.sync.Channel.into_vec<u64>(move start_b) }
+            let h2_ch = std.sync.Channel.new<ServerHandle>(1)
+            defer h2_ch.close_drain({ move h => h.release() })
+            let ok = scope {
+                let tb = fork {
+                    let _ = (try start_b.recv()).ok()
+                    let r: Option<()> = try {
+                        let (s2, h2) = BoundServer.bind(
+                            ServerConfig { port, reuseport: true, drain_ms: 2_000 },
+                        )?
+                        defer h2.release()
+                        match h2_ch.try_send(h2.share()) {
+                            .Ok => (),
+                            .Err(e) => match move e {
+                                .Full { item } | .Closed { item } => item.release(),
+                            },
+                        }
+                        provide { TaggedDrainEx("s2") } { s2.run()? }
+                    }
+                    r is .Some
+                }
+                let tc = fork {
+                    if !srv_wait_ready(h1_c) {
+                        let _ = start_b.send(1)
+                        match (try h2_ch.recv()).ok() {
+                            .Some(h) => { h.shutdown(); h.release() },
+                            .None => (),
+                        }
+                        "s1-not-ready"
+                    } else {
+                        let held_opt: Option<std.os.Fd> = try srv_open_held(port)
+                        match move held_opt {
+                            .None => {
+                                h1_c.shutdown()
+                                let _ = start_b.send(1)
+                                match (try h2_ch.recv()).ok() {
+                                    .Some(h) => { h.shutdown(); h.release() },
+                                    .None => (),
+                                }
+                                "hold-err"
+                            },
+                            .Some(held) => {
+                                defer std.sys.Net.close_quiet(move held)
+                                let _ = start_b.send(1)
+                                match (try h2_ch.recv()).ok() {
+                                    .None => { h1_c.shutdown(); "no-h2" },
+                                    .Some(h2_c) => {
+                                        defer h2_c.release()
+                                        let _ = srv_wait_ready(h2_c)
+                                        h1_c.shutdown()
+                                        let closed = srv_wait_closes(1)
+                                        let all_s2 = true
+                                        for _ in 0..8 {
+                                            let o: Option<str> = try srv_get_ok(port)
+                                            let rep = o ?? ""
+                                            if !rep.ends_with("s2") { all_s2 = false }
+                                        }
+                                        let _ = try std.sys.Net.send(held, "ok")
+                                        let o1: Option<str> = try read_all_reply(held)
+                                        let r1 = o1 ?? ""
+                                        h2_c.shutdown()
+                                        if !closed { "not-closed" }
+                                        else if !all_s2 { "missed-s2" }
+                                        else if !r1.ends_with("s1") { "r1:${r1}" }
+                                        else { "ok" }
+                                    },
+                                }
+                            },
+                        }
+                    }
+                }
+                let so1 = provide { TaggedDrainEx("s1") } {
+                    let r: Option<()> = try s1.run()
+                    r is .Some
+                }
+                let so2 = match std.tasks.Task.join<bool, std.tasks.NoError>(move tb) {
+                    .Ok(v) => v,
+                    .Err => false,
+                }
+                let co = match std.tasks.Task.join<str, std.tasks.NoError>(move tc) {
+                    .Ok(v) => v,
+                    .Err => "join",
+                }
+                so1 && so2 && co == "ok"
+            }
+            assert ok
+        }
+    }
+}
+
+test "serve_with and serve_exchange close owned listeners when drain begins" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        WorkerLane.None, PipeLane.None, SseHub.None,
+        SrvDrainSpyMem, DrainStopGateMem,
+    } {
+        provide { SrvDrainNet } {
+            // 1. serve_exchange
+            SrvDrainSpy.reset()
+            DrainStopGate.reset()
+            let opts = ServeOptions { tick_ms: .Some(5), drain_ms: 5_000 }
+            let ok_ex = scope {
+                let tc = fork {
+                    let port = srv_wait_port()
+                    if port == 0 {
+                        DrainStopGate.arm()
+                        "no-port"
+                    } else {
+                        SrvDrainSpy.watch(SrvDrainSpy.snapshot().last_fd, 1)
+                        let held_opt: Option<std.os.Fd> = try srv_open_held(port)
+                        match move held_opt {
+                            .None => { DrainStopGate.arm(); "hold-err" },
+                            .Some(held) => {
+                                defer std.sys.Net.close_quiet(move held)
+                                DrainStopGate.arm()
+                                let closed = srv_wait_closes(1)
+                                let refused = srv_connect_refused(port)
+                                let _ = try std.sys.Net.send(held, "ok")
+                                let rep = { let o: Option<str> = try read_all_reply(held); o ?? "" }
+                                if !closed { "not-closed" }
+                                else if !refused { "not-refused" }
+                                else if !rep.ends_with("ex-ok") { "rep:${rep}" }
+                                else { "ok" }
+                            },
+                        }
+                    }
+                }
+                let so = provide { TaggedDrainEx("ex-ok"), DrainGateTicker } {
+                    let r: Option<()> = try serve_exchange(0, opts)
+                    r is .Some
+                }
+                let co = match std.tasks.Task.join<str, std.tasks.NoError>(move tc) {
+                    .Ok(v) => v,
+                    .Err => "join",
+                }
+                so && co == "ok"
+            }
+            assert ok_ex
+
+            // 2. serve_with
+            SrvDrainSpy.reset()
+            DrainStopGate.reset()
+            let ok_app = scope {
+                let tc = fork {
+                    let port = srv_wait_port()
+                    if port == 0 {
+                        DrainStopGate.arm()
+                        "no-port"
+                    } else {
+                        SrvDrainSpy.watch(SrvDrainSpy.snapshot().last_fd, 1)
+                        let held_opt: Option<std.os.Fd> = try srv_open_held(port)
+                        match move held_opt {
+                            .None => { DrainStopGate.arm(); "hold-err" },
+                            .Some(held) => {
+                                defer std.sys.Net.close_quiet(move held)
+                                DrainStopGate.arm()
+                                let closed = srv_wait_closes(1)
+                                let refused = srv_connect_refused(port)
+                                let _ = try std.sys.Net.send(held, "ok")
+                                let rep = { let o: Option<str> = try read_all_reply(held); o ?? "" }
+                                if !closed { "not-closed" }
+                                else if !refused { "not-refused" }
+                                else if !rep.ends_with("app-ok") { "rep:${rep}" }
+                                else { "ok" }
+                            },
+                        }
+                    }
+                }
+                let so = provide { TaggedDrainApp } {
+                    let r: Option<()> = try serve_with(0, opts, { _ =>
+                        if DrainStopGate.armed() { .Stop } else { .Continue }
+                    })
+                    r is .Some
+                }
+                let co = match std.tasks.Task.join<str, std.tasks.NoError>(move tc) {
+                    .Ok(v) => v,
+                    .Err => "join",
+                }
+                so && co == "ok"
+            }
+            assert ok_app
+        }
+    }
+}
