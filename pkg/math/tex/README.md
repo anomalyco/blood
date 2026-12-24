@@ -73,7 +73,10 @@ let box = math.tex.typeset("x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}", math.tex
   `fraction_*` shift constants because `MathConstants` has no `stack_*` shift fields yet),
   extensible arrows (`\xrightarrow[below]{above}` on `U+2192` and `\xleftarrow[below]{above}` on
   `U+2190` as `AtomKind.Rel`, stretching via horizontal `MathVariants` or a rule shaft plus arrow
-  glyph fallback with `0.5 em` total label padding and `upper_limit_*`/`lower_limit_*` spacing),
+  glyph fallback with `0.5 em` total label padding and `upper_limit_*`/`lower_limit_*` spacing;
+  groups of zero-extent, itemless empty atoms such as `{}` or `\phantom{}` stay empty while
+  item-emitting or non-zero-extent groups such as `\text{}` are still placed and spacing-only
+  labels still widen the arrow),
   phantoms (`\phantom`, `\hphantom`, `\vphantom`), framed boxes (`\boxed`), diagonal cancellations
   (`\cancel`, `\bcancel`, `\xcancel`), colors (`\color{...}`, `\textcolor{...}{...}`), top-level
   equation tags (`\tag{...}`, `\tag*{...}`; `\label` remains unsupported and fails with
