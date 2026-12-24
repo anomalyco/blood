@@ -36,7 +36,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private static native android.graphics.Typeface typeface(long token, int face);
     private static native void close(long token);
     private static native boolean window(long token, Surface surface, int w, int h, float scale);
-    private static native int event(long token, int kind, int mods, int a, int b, long ns, byte[] text, boolean[] surface);
+    private static native int event(long token, int kind, int mods, int a, int b, long ns, byte[] text, boolean[] surface, boolean reduced);
     final BloodEditor editor;
     private static native byte[] readerState(long token);
     private static native byte[] editorState(long token);
@@ -59,6 +59,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private boolean[] surfaceLive;
     private volatile float density;
     private volatile boolean visible, ready;
+    private volatile boolean reduced;
     private boolean scheduled, inFlight, pending;
     private Boolean darkIcons;
     private WindowInsets edges;
@@ -109,6 +110,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         Handler owner = new Handler(thread.getLooper());
         owner.post(() -> token = open(getContext(), restored));
         worker = owner;
+        reduced = !android.animation.ValueAnimator.areAnimatorsEnabled();
         lastFontScale = 0;
         reportTextScale();
         reader.attach();
@@ -138,7 +140,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 post(() -> { if (worker == owner) ready = false; });
                 return;
             }
-            event(token, RESIZE, 0, Math.round(16 * w / d), Math.round(16 * h / d), System.nanoTime(), null, null);
+            event(token, RESIZE, 0, Math.round(16 * w / d), Math.round(16 * h / d), System.nanoTime(), null, null, reduced);
         });
         accessChanged();
         edges = null;
@@ -226,8 +228,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
-        if (focused) applyIcons();
-        else stopTouch();
+        if (focused) {
+            reduced = !android.animation.ValueAnimator.areAnimatorsEnabled();
+            applyIcons();
+        } else stopTouch();
         send(focused ? FOCUS : BLUR, 0, 0, 0, System.nanoTime(), null);
     }
 
@@ -436,7 +440,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     private int dispatch(Handler owner, int kind, int mods, int a, int b, long ns, byte[] bytes) {
-        int flags = event(token, kind, mods, a, b, ns, bytes, null);
+        int flags = event(token, kind, mods, a, b, ns, bytes, null, reduced);
         if ((flags & SNAPSHOT) != 0) snapshot();
         reportBack(owner, flags);
         if (kind == DOWN) {
@@ -500,7 +504,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         owner.post(() -> {
             if (visible && ready) advanceFling(owner, ns);
             boolean moving = !fling.isFinished();
-            int flags = visible && ready && configured ? event(token, TICK, 0, 0, 0, ns, null, live) : 0;
+            int flags = visible && ready && configured ? event(token, TICK, 0, 0, 0, ns, null, live, reduced) : 0;
             if ((flags & SNAPSHOT) != 0) snapshot();
             if (visible && ready) reportBack(owner, flags);
             byte[] tree = reader.enabled && visible && ready ? readerState(token) : null;
