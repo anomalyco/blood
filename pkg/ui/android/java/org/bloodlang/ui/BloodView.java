@@ -7,6 +7,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Parcelable;
+import android.util.TypedValue;
 import android.view.Choreographer;
 import android.view.DisplayCutout;
 import android.view.MotionEvent;
@@ -118,6 +119,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         Handler owner = new Handler(thread.getLooper());
         owner.post(() -> token = open(getContext(), restored));
         worker = owner;
+        lastFontScale = 0;
+        reportTextScale();
         reader.attach();
         if (getRootView().findFocus() == null) requestFocus();
         applyIcons();
@@ -261,6 +264,27 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     @Override public WindowInsets onApplyWindowInsets(WindowInsets current) {
         if (animations == 0) updateEdges(current);
         return current;
+    }
+
+    private static final int TEXT_SCALE = 266;
+    private int lastFontScale;
+
+    private void reportTextScale() {
+        android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
+        int scale = Math.round(getResources().getConfiguration().fontScale * 1000);
+        if (scale == lastFontScale) return;
+        lastFontScale = scale;
+        ByteBuffer table = ByteBuffer.allocate(101 * 4).order(ByteOrder.LITTLE_ENDIAN);
+        for (int sp = 0; sp <= 100; sp++) {
+            float pixels = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp, metrics);
+            table.putFloat(pixels / metrics.density);
+        }
+        send(TEXT_SCALE, 0, scale, 0, System.nanoTime(), table.array());
+    }
+
+    @Override protected void onConfigurationChanged(android.content.res.Configuration config) {
+        super.onConfigurationChanged(config);
+        if (worker != null) reportTextScale();
     }
 
     private void updateEdges(WindowInsets current) {

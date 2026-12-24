@@ -212,8 +212,11 @@ blood test pkg/ui/android/
 
 Keep a `ui.android.Editor` per editable value in the model. Set its keyboard
 (Text, Message, Password, Link or Number), action (Done, Send, Next or Newline)
-and style. Scale size and line height from their base values by
-`ev.a.to_f32() / 1000.0` on `EV_EDGES` to follow Android's text setting. For a
+and style. On `ui.android.EV_TEXT_SCALE`, convert each base size and
+line height from sp to dp using `ui.android.scaled_size(data, base_sp)`.
+Use the result for both painted text and the editor. The View sends this
+curve on attachment and when text scale changes. On Android 14 and newer,
+larger text can scale less than smaller text. For a
 Message, set `max_height`; the editor scrolls past that height.
 
 ```blood
