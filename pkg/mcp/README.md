@@ -70,13 +70,12 @@ mutable local state, and `std.mem.Arena`.
   as the single source of truth for inbound line length. `mcp.stdio.Config` only sets
   `read_chunk_bytes` (default 64 KiB).
 
-## POSIX `SIGPIPE` note
+## Broken pipes and stderr
 
-`std.sys.Stdio.write_out_or_broken_pipe` does not suppress `SIGPIPE` on POSIX. Until
-`Stdio.write_out_bytes_no_sigpipe` lands as a separate follow-up, POSIX callers should call
-`std.sys.Process.ignore_sigpipe()` (or hold `std.sys.ignore_sigpipe_scoped()`) before driving
-`mcp.stdio.Runner` so a closed stdout pipe yields `StopReason.BrokenPipe` instead of terminating
-the process. `Runner` never writes to stderr.
+`mcp.stdio.Runner` writes outbound frames through `std.sys.Stdio.write_out_no_sigpipe`, so a closed
+stdout pipe yields `StopReason.BrokenPipe` instead of terminating the process with `SIGPIPE` on
+POSIX. Callers do not need `std.sys.Process` or `ignore_sigpipe()`. `Runner` never writes to
+stderr.
 
 ## Minimal stdio example
 
@@ -89,8 +88,7 @@ pub struct GreetArgs {
     pub name: str
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process } {
-    std.sys.Process.ignore_sigpipe()
+pub fn main() -> u8 needs { std.sys.Stdio } {
     try {
         let schema = mcp.Schema.parse(
             r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#,

@@ -112,6 +112,14 @@ layout and changes outside animations.
 
 ## Touch gestures
 
+On `EV_SCROLL`, read `let (vx, vy) = ui.android.scroll_velocity(text)` before
+routing. Direct Ended and momentum Began/Changed carry two little-endian
+f32 speeds in physical pixels per second. As with `ui.Input.Wheel`, positive
+means viewport right/down. Other samples return zero. Use the display scale
+to convert to dp. OR `ui.android.REQ_STOP_FLING` into the scroll reply to
+prevent a fling on release or end active momentum after absorbing its speed.
+You can still request frames for the spring. The bit means capture only on DOWN.
+
 For a control such as a selection handle, return `ui.android.REQ_CAPTURE`
 with the reply to `EV_DOWN` on the handle. Every move, including vertical
 motion below touch slop, goes to Blood until release or cancellation. Leave
