@@ -37,7 +37,7 @@ via `VerifiedModule.new` (immutably borrowing `BirModule` beside its private `Ow
   mints `str`, `[T]`, and `buf<T>` lengths as `[0, CAP_LIMIT - 1]`. Raw-part constructors and foreign
   slice ingress enforce this across LLVM 64-bit, Wasm 32-bit (`PtrWidth.B32`, adding tighter 32-bit
   pointer, non-ZST byte-span, and non-SSO `str` bounds), native dev, comptime wire, and the BIR VM
-  (`compiler/eval/value.blood` caps `RtBufFromParts`; `compiler/eval/interp.blood` rejects raw
+  (`compiler/eval/value/rt.blood` caps `RtBufFromParts`; `compiler/eval/interp.blood` rejects raw
   slice/string builders). Writable `Bytes`/`Vec` pointers passed to `extern` C callees are trusted to
   keep `len <= cap < CAP_LIMIT` (or `cap == 0` with `len < CAP_LIMIT` for non-empty static buffers);
   production `CCall` epilogues do not recheck buffer capacities.
@@ -51,8 +51,9 @@ via `VerifiedModule.new` (immutably borrowing `BirModule` beside its private `Ow
   wrapping ops even when proved in `0..bits`; only their abstract transfer uses `ShlInRange` /
   `ShrInRange` semantics (masking by `bits - 1` agrees only there). Unproved binary wrapping ops stay
   wrapping and yield a fresh register. `uspan_cmp_bound` returns `None` when empty,
-  when `other` is inverted, or on `CmpOp.Ne`: `compiler/check/cfg_passes.blood` skips `Ne` and maps
-  `None` to `range_empty_span()`, while `compiler/check/sig/law.blood` yields `SigLawClause.Unread`.
+  when `other` is inverted, or on `CmpOp.Ne`: `compiler/check/cfg_passes/range.blood` skips `Ne`
+  and maps `None` to `range_empty_span()`, while `compiler/check/sig/law.blood` yields
+  `SigLawClause.Unread`.
 
 ## Code the prover can follow
 
