@@ -167,7 +167,7 @@ struct BloodAndroidRenderer {
     VkDevice device;
     VkQueue queue;
     VkFormat swapchain_format, view_format;
-    bool prefer_encoded;
+    bool prefer_encoded, translucent;
     VkSurfaceTransformFlagBitsKHR pre_transform;
     VkExtent2D extent;
     bool has_mutable_swapchain, swapchain_dirty;
@@ -814,7 +814,7 @@ static bool vk_recreate_swapchain(BloodAndroidRenderer *r) {
         goto fail;
     }
 
-    if (r->prefer_encoded && (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR))
+    if (r->translucent && (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR))
         alpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
     const VkFormat view_fmts[2] = { fmt.swapchain_format, fmt.view_format };
     const VkImageFormatListCreateInfoKHR fmt_list = {
@@ -1156,7 +1156,7 @@ static bool vk_record_frame(
     if (tprep->has_upload) {
         blood_vk_text_record_upload(r->text_pass, f->cmd_buf, frame_idx, tprep->upload_y0, tprep->upload_y1);
     }
-    const VkClearValue clear = { .color = { .float32 = { 0.0f, 0.0f, 0.0f, r->prefer_encoded ? 0.0f : 1.0f } } };
+    const VkClearValue clear = { .color = { .float32 = { 0.0f, 0.0f, 0.0f, r->translucent ? 0.0f : 1.0f } } };
     const VkRenderPassBeginInfo rp = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = r->render_pass, .framebuffer = r->framebuffers[img_idx], .renderArea = { .extent = r->extent }, .clearValueCount = 1u, .pClearValues = &clear };
     const VkViewport vp = { 0.0f, 0.0f, (float)r->extent.width, (float)r->extent.height, 0.0f, 1.0f };
     const VkRect2D sc = { .extent = r->extent };
@@ -1338,11 +1338,13 @@ static void blood_vk_destroy(BloodAndroidRenderer *r) {
     free(r);
 }
 
-static BloodAndroidRenderer *vk_create(ANativeWindow *window, uint32_t w_px, uint32_t h_px, float scale, bool encoded) {
+BloodAndroidRenderer *blood_android_vulkan_create_view(ANativeWindow *window, uint32_t w_px, uint32_t h_px,
+                                                       float scale, bool encoded, bool translucent) {
     if (window == NULL || w_px == 0u || h_px == 0u || !isfinite(scale) || scale <= 0.0f) return NULL;
     BloodAndroidRenderer *r = calloc(1u, sizeof(*r));
     if (r == NULL) return NULL;
     r->prefer_encoded = encoded;
+    r->translucent = translucent;
     r->window = window; r->width_px = w_px; r->height_px = h_px; r->scale = scale;
     r->swapchain_format = VK_FORMAT_UNDEFINED; r->view_format = VK_FORMAT_UNDEFINED;
     r->pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
@@ -1687,11 +1689,7 @@ static void blood_vk_set_images(BloodAndroidRenderer *r, const AndroidImages *im
 }
 
 static BloodAndroidRenderer *blood_vk_create(ANativeWindow *w, uint32_t width, uint32_t height, float scale) {
-    return vk_create(w, width, height, scale, false);
-}
-
-BloodAndroidRenderer *blood_android_vulkan_create_srgb(ANativeWindow *w, uint32_t width, uint32_t height, float scale) {
-    return vk_create(w, width, height, scale, true);
+    return blood_android_vulkan_create_view(w, width, height, scale, false, false);
 }
 
 static const BloodAndroidRendererOps k_blood_android_vulkan_ops = {
