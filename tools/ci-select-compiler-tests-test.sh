@@ -1496,6 +1496,7 @@ put_file r37 compiler/llvm/buf/resize.blood 'fn resize() -> u32 { 1 }'
 put_file r37 compiler/llvm/llvm_unit_entry.blood 'fn unit_entry() -> u32 { 1 }'
 put_file r37 compiler/llvm/llvm_unit_input/verify.blood 'fn verify() -> u32 { 1 }'
 put_file r37 compiler/llvm/runtime/freestanding.blood 'fn freestanding() -> u32 { 1 }'
+put_file r37 compiler/llvm/body/wasm.blood 'priv fn body_wasm() -> u32 { 1 }'
 put_file r37 compiler/llvm/runtime/wasm.blood 'fn wasm() -> u32 { 1 }'
 put_file r37 compiler/llvm/runtime/libc.blood 'fn libc() -> u32 { 1 }'
 put_file r37 compiler/llvm/runtime/sigs.blood 'fn sigs() -> u32 { 1 }'
@@ -1647,6 +1648,14 @@ put_file r37 compiler/llvm/llvm_unit_input/verify.blood 'fn verify() -> u32 { 2 
 commit_all r37 edit-unit-verify
 check_select r37 "llvm move: llvm_unit_input/verify.blood selects unit-keys suite" HEAD~1 HEAD 0 <<'EOF'
 compiler/llvm/llvm_unit_keys_tests.blood
+EOF
+put_file r37 compiler/llvm/body/wasm.blood 'priv fn body_wasm() -> u32 { 2 }'
+commit_all r37 edit-body-wasm
+check_select r37 "llvm move: body/wasm.blood selects wasm and body suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/llvm/llvm_body_tests.blood
+compiler/llvm/llvm_wasm32_gep_tests.blood
+compiler/llvm/llvm_wasm32_tests.blood
+compiler/llvm/llvm_wasm_rt_tests.blood
 EOF
 put_file r37 compiler/llvm/runtime/wasm.blood 'fn wasm() -> u32 { 2 }'
 commit_all r37 edit-runtime-wasm
