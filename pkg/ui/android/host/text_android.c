@@ -51,11 +51,22 @@ typedef struct {
     uint8_t text[BLOOD_TEXT_WIDTH_BYTES];
 } TextWidth;
 
+// Font metrics that Android gave before. An empty text box asks for them in every frame.
+#define BLOOD_TEXT_METRICS 32u
+
+typedef struct {
+    float pt; // 0 when the slot is empty
+    uint32_t face;
+    float values[4];
+} TextMetrics;
+
 struct BloodAndroidText {
     pthread_mutex_t mu;
     bool mu_init;
     JavaVM *vm;
+    bool encoded;
     TextWidth widths[BLOOD_TEXT_WIDTHS]; // guarded by mu
+    TextMetrics metrics[BLOOD_TEXT_METRICS]; // guarded by mu
 
     // Cached global references (released in `text_release_refs`).
     jclass cls_paint, cls_fm, cls_typeface, cls_rect, cls_bitmap, cls_config, cls_canvas;
@@ -330,7 +341,7 @@ static bool text_resolve_ids(BloodAndroidText *t, JNIEnv *env) {
             "(Ljava/lang/String;FFLandroid/graphics/Paint;)V", &t->canvas_draw_text);
 }
 
-static bool text_init_objects(BloodAndroidText *t, JNIEnv *env) {
+static bool text_init_objects(BloodAndroidText *t, JNIEnv *env, bool encoded) {
     static const jchar k_tnum[4] = { 't', 'n', 'u', 'm' };
     static const jchar k_cap_h[1] = { 'H' };
     jobject sans = NULL, mono = NULL;
@@ -338,10 +349,10 @@ static bool text_init_objects(BloodAndroidText *t, JNIEnv *env) {
 
     t->paint = jni_take_global(env, (*env)->NewObject(
         env, t->cls_paint, t->paint_init,
-        // Measurement uses logical points while rasterization uses device pixels. Linear
-        // advances keep the measured TextRun wide enough for the rasterized right edge.
-        (jint)(BLOOD_PAINT_ANTI_ALIAS_FLAG | BLOOD_PAINT_LINEAR_TEXT_FLAG
-            | BLOOD_PAINT_SUBPIXEL_TEXT_FLAG)));
+        // The default measures in logical points and needs linear advances.
+        // Encoded mode uses Android's hinted advances at device size.
+        (jint)(BLOOD_PAINT_ANTI_ALIAS_FLAG | (encoded ? 0 :
+            BLOOD_PAINT_LINEAR_TEXT_FLAG | BLOOD_PAINT_SUBPIXEL_TEXT_FLAG))));
     if (t->paint == NULL) goto done;
 
     if (!(t->fm = jni_take_global(env, (*env)->NewObject(env, t->cls_fm, t->fm_init)))
@@ -446,7 +457,10 @@ static bool apply_paint(
     // Paint shapes the full string, including joining scripts and emoji sequences.
     uint32_t spacing = face >> 8;
     face &= 255u;
-    float em = (float)(spacing & 1023u) / 4096.0f;
+    // Mirrors Font.feature_bits: three units per step above 1/16 em.
+    uint32_t magnitude = spacing & 511u;
+    if (magnitude > 256u) magnitude = 256u + (magnitude - 256u) * 3u;
+    float em = (float)magnitude / 4096.0f;
     (*env)->CallVoidMethod(env, t->paint, t->paint_set_spacing, (spacing & 1024u) ? -em : em);
     if (jni_clear_exc(env)) return false;
     uint32_t slot = face < BLOOD_TEXT_FACE_SLOTS ? face : 0u;
@@ -484,7 +498,7 @@ static bool apply_paint(
     jni_unref_local(env, custom);
     if (jni_clear_exc(env)) return false;
 
-    (*env)->CallVoidMethod(env, t->paint, t->paint_set_features, (slot == 6u) ? t->tnum_str : NULL);
+    (*env)->CallVoidMethod(env, t->paint, t->paint_set_features, (slot == 6u || (spacing & 512u)) ? t->tnum_str : NULL);
     return !jni_clear_exc(env);
 }
 
@@ -496,10 +510,15 @@ static bool valid_text_args(
 }
 
 BloodAndroidText *blood_android_text_create(JavaVM *vm) {
+    return blood_android_text_create_for_target(vm, false);
+}
+
+BloodAndroidText *blood_android_text_create_for_target(JavaVM *vm, bool encoded) {
     if (vm == NULL) return NULL;
     BloodAndroidText *t = (BloodAndroidText *)calloc(1u, sizeof(*t));
     if (t == NULL) return NULL;
     t->vm = vm;
+    t->encoded = encoded;
 
     JNIEnv *env = NULL;
     bool attached = false;
@@ -507,7 +526,7 @@ BloodAndroidText *blood_android_text_create(JavaVM *vm) {
     if (pthread_mutex_init(&t->mu, NULL) != 0) { jni_detach(vm, attached); free(t); return NULL; }
     t->mu_init = true;
 
-    if (!text_resolve_ids(t, env) || !text_init_objects(t, env)) {
+    if (!text_resolve_ids(t, env) || !text_init_objects(t, env, encoded)) {
         (void)jni_clear_exc(env);
         text_release_refs(t, env);
         jni_detach(vm, attached);
@@ -598,6 +617,14 @@ bool blood_android_text_font_metrics(
     bool attached = false;
     if (!text_enter(t, &env, &attached)) return false;
 
+    uint32_t size = (uint32_t)(pt * 16.0f);
+    TextMetrics *slot = &t->metrics[(size ^ (size >> 4) ^ face) % BLOOD_TEXT_METRICS];
+    if (slot->pt == pt && slot->face == face) {
+        memcpy(out, slot->values, sizeof(slot->values));
+        text_leave(t, attached);
+        return true;
+    }
+
     bool ok = false;
     if (!apply_paint(t, env, pt, face, NULL, 0u)) goto cleanup;
     (void)(*env)->CallFloatMethod(env, t->paint, t->paint_get_fm, t->fm);
@@ -621,6 +648,9 @@ bool blood_android_text_font_metrics(
     float cap = (float)fmax((double)((int64_t)rbot - (int64_t)rtop), 0.0);
     if (isfinite(ascent) && ascent > 0.0f && isfinite(descent) && isfinite(leading) && isfinite(cap)) {
         out[0] = ascent; out[1] = descent; out[2] = leading; out[3] = cap;
+        slot->pt = pt;
+        slot->face = face;
+        memcpy(slot->values, out, sizeof(slot->values));
         ok = true;
     }
 
@@ -720,9 +750,8 @@ bool blood_android_text_rasterize(
         arr, (jint)0, (jint)w_px, (jint)0, (jint)0, (jint)w_px, (jint)h_px);
     if (jni_clear_exc(env)) goto cleanup;
 
-    // Probe white Paint in the same bounded chunks as ordinary mask extraction.
-    // A non-white pixel belongs to the font. Preserve the entire shaped line.
-    bool color = ink != UINT32_MAX;
+    // Compare premultiplied channels: getPixels rounds when undoing premultiplication.
+    bool color = !t->encoded && ink != UINT32_MAX;
     if (!color) {
         alpha = malloc((size_t)total_px);
         if (!alpha) goto cleanup;
@@ -735,10 +764,16 @@ bool blood_android_text_rasterize(
             for (jsize k = 0; k < n; ++k) {
                 uint32_t p = (uint32_t)chunk[k];
                 alpha[off + k] = (uint8_t)(p >> 24);
-                if ((p >> 24) && (p & 0xffffffu) != 0xffffffu) {
+                if (!(p >> 24) || (p & 0xffffffu) == (ink & 0xffffffu)) continue;
+                if (!t->encoded) {
                     color = true;
                     break;
                 }
+                for (unsigned shift = 0; shift < 24; shift += 8) {
+                    int delta = (int)((p >> shift) & 255) - (int)((ink >> shift) & 255);
+                    if (abs(delta) * (int)(p >> 24) > 255) color = true;
+                }
+                if (color) break;
             }
             off += (size_t)n;
         }

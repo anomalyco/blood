@@ -543,17 +543,22 @@ priv fn k2_observe_disk_fence(store_dir: str) -> Option<blood_core.PublishFence>
     if anchor is .Some(a) { .Some(a.fence) } else { .None }
 }
 
-/// True only when an external writer has moved `$store_dir/HEAD` strictly forward in the same
-/// scope (`now.scope == before.scope && now.generation.value > before.generation.value`).
-/// Rollbacks, same-generation replacements, scope changes, and unreadable/uncertain states fail
-/// closed (`false`).
-priv fn k2_external_fence_advanced(
+/// True when `$store_dir/HEAD` strictly advanced in lexicographic
+/// `(format, generation)` order within the same scope, reading `HEAD` once so
+/// cross-incarnation rollbacks (higher generation at an older format),
+/// same-generation replacements, scope changes, and unreadable states fail
+/// closed.
+priv fn k2_external_head_advanced(
     store_dir: str,
-    observed: Option<blood_core.PublishFence>,
+    observed: Option<blood.store_v2.Anchor>,
 ) -> bool needs { std.sys.Fs } {
     let .Some(before) = observed else { return false }
-    let .Some(now) = k2_observe_disk_fence(store_dir) else { return false }
-    now.scope == before.scope && now.generation.value > before.generation.value
+    let now_opt: Option<blood.store_v2.Anchor> = try blood.store_v2.disk_anchor(store_dir)
+    let .Some(now) = now_opt else { return false }
+    now.fence.scope == before.fence.scope
+        && (now.format > before.format
+            || (now.format == before.format
+                && now.fence.generation.value > before.fence.generation.value))
 }
 
 /// Whether `why` is a retryable superseded or stale-cache refusal produced by a concurrent writer
@@ -637,18 +642,26 @@ priv fn k2_test_checkout_in_scope(
 } {
     let can_retry = system_fs && !run_inv.frozen && run_inv.db != "" && disk.is_system()
     if !can_retry {
-        let unused_fence: Option<blood_core.PublishFence> = .None
+        let unused_anchor: Option<blood.store_v2.Anchor> = .None
+        let unused_accepted: Option<u64> = .None
         return k2_test_checkout_once(
             mut disk, run_inv, req, root, cwd, mut lib, identity, mut prof,
-            move partial, system_fs, move failed_replays, lock_scope, mut unused_fence,
+            move partial, system_fs, move failed_replays, lock_scope,
+            .Allow, mut unused_anchor, mut unused_accepted,
         )?
     }
     let store = k2_store_dir(run_inv.db)
     let held_partial: Option<K2PartialReplay> = move partial
     let has_replays = failed_replays.len() != 0
+    let accepted_prior_format: Option<u64> = .None
     loop (attempt: u64 = 0) {
-        // Populated immediately after `admit_open_store` succeeds (every open error is non-retryable).
-        let observed_fence: Option<blood_core.PublishFence> = .None
+        // Populated right after `admit_open_store` succeeds (open errors do not retry).
+        let observed_anchor: Option<blood.store_v2.Anchor> = .None
+        let reset_policy = if attempt == 0 {
+            BackingResetPolicy.Allow
+        } else {
+            BackingResetPolicy.Skip
+        }
         // A partial replay belongs to the prior fence only; failed-replay witnesses are input-only
         // tokens cloned for retries and consumed on the final attempt.
         let cur_partial = std.mem.replace<Option<K2PartialReplay>>(mut held_partial, .None)
@@ -662,7 +675,8 @@ priv fn k2_test_checkout_in_scope(
         let outcome: Result<K2Receipt, HostRefusal> = try {
             .Ok(k2_test_checkout_once(
                 mut disk, run_inv, req, root, cwd, mut lib, identity, mut prof,
-                move cur_partial, system_fs, move cur_replays, lock_scope, mut observed_fence,
+                move cur_partial, system_fs, move cur_replays, lock_scope,
+                reset_policy, mut observed_anchor, mut accepted_prior_format,
             )?)
         } catch {
             HostRefusal { text, reason } => .Err(HostRefusal { text, reason })
@@ -670,18 +684,133 @@ priv fn k2_test_checkout_in_scope(
         }
         match move outcome {
             .Ok(r) => {
-                if !r.ok && attempt < K2_TEST_SUPERSEDED_MAX_RETRIES && k2_receipt_was_superseded(r) && k2_external_fence_advanced(store, observed_fence) {
+                if !r.ok && attempt < K2_TEST_SUPERSEDED_MAX_RETRIES
+                    && k2_receipt_was_superseded(r)
+                    && k2_external_head_advanced(store, observed_anchor)
+                {
                     continue(attempt + 1)
                 }
                 break move r
             }
             .Err(refusal) => {
-                if attempt < K2_TEST_SUPERSEDED_MAX_RETRIES && k2_is_retryable_superseded_refusal(refusal.text) && k2_external_fence_advanced(store, observed_fence) {
+                if attempt < K2_TEST_SUPERSEDED_MAX_RETRIES
+                    && k2_is_retryable_superseded_refusal(refusal.text)
+                    && k2_external_head_advanced(store, observed_anchor)
+                {
                     continue(attempt + 1)
                 }
                 fail refusal
             }
         }
+    }
+}
+
+/// Append `extra` notices into `dst`, sort canonically, and deduplicate exact
+/// duplicates (matching `k2_plan`'s notice ordering).
+priv fn k2_merge_notices(mut dst: Vec<K2Notice>, extra: [K2Notice]) {
+    for n in extra { dst.push(n.clone()) }
+    dst.sort_by({ a: K2Notice, b: K2Notice => a.cmp(b) })
+    let out: Vec<K2Notice> = []
+    for n in dst {
+        let dup = if out.len() != 0 { out[out.len() - 1] == n } else { false }
+        if !dup { out.push(n.clone()) }
+    }
+    dst = move out
+}
+
+/// Finalize a targeted selection widened after resetting an accepted baseline:
+/// mark scope `.Reaching`, preserve live ambiguous-target refusals and any live
+/// requested dependency (e.g. `std`) test targets, and enforce
+/// `WIDE_TEST_RUN_CAP` unless `--all-reaching` is set.
+priv fn k2_apply_reset_widening(
+    mut owner: blood.store_v2.Session,
+    decls: Vec<V2Decl>,
+    q: blood.query.QueryRequest,
+    req: TestRequest,
+    args: Vec<K2TargetArg>,
+    dir: str,
+    mut selection: K2Selection,
+) needs { std.sys.Fs } fails { HostRefusal } {
+    selection.plan.scope = .Reaching
+    let requested = k2_targets(selection.roots, req, args, K2Change {}, .PathsOrNames)
+    let live_ambiguous: Vec<K2Notice> = []
+    for n in requested.refused {
+        // Keep live ambiguity refusals from `k2_name` / `k2_by_name`; omit
+        // `unknown test target` refusals since they may name retired targets.
+        if n.why.starts_with("ambiguous: ") { live_ambiguous.push(n.clone()) }
+    }
+    if live_ambiguous.len() != 0 {
+        k2_merge_notices(mut selection.plan.refused, live_ambiguous.view_of())
+    }
+    let dep_ids = Set.new<blood_core.DefId>()
+    let dep_id_list: Vec<blood_core.DefId> = []
+    for r in selection.roots {
+        if r.dependency && !(r.kind is .Definition) && requested.direct.contains(r.id) {
+            if dep_ids.insert(r.id) { dep_id_list.push(r.id) }
+        }
+    }
+    let dep_targets: Vec<str> = []
+    let dep_args: Vec<K2TargetArg> = []
+    if dep_id_list.len() != 0 {
+        for idx in 0u64..args.len() {
+            let one_req = TestRequest { targets: [req.targets[idx].clone()], ..req.clone() }
+            let one_ask = k2_targets(
+                selection.roots, one_req, [args[idx].clone()], K2Change {}, .PathsOrNames,
+            )
+            let hits_dep = for id in dep_id_list {
+                if one_ask.direct.contains(id) { break true }
+            } else { false }
+            if hits_dep {
+                dep_targets.push(req.targets[idx].clone())
+                dep_args.push(args[idx].clone())
+            }
+        }
+    }
+    let has_dep_targets = dep_targets.len() != 0
+    if has_dep_targets {
+        let dep_req = TestRequest { targets: dep_targets, ..req.clone() }
+        let dep_sel = k2_select(mut owner, .None, decls, q, dep_req, dep_args, dir, true)?
+        let have = Set.new<blood_core.DefId>()
+        for p in selection.plan.picks { let _ = have.insert(p.id) }
+        for p in dep_sel.plan.picks {
+            if dep_ids.contains(p.id) && have.insert(p.id) {
+                selection.plan.picks.push(p.clone())
+            }
+        }
+        let dep_roots = Map.new<blood_core.DefId, K2TestRoot>()
+        for dr in dep_sel.roots {
+            if dep_ids.contains(dr.id) { dep_roots.insert(dr.id, dr.clone()) }
+        }
+        for s_idx in 0u64..selection.roots.len() {
+            if dep_roots.get_cloned(selection.roots[s_idx].id) is .Some(dr) {
+                selection.roots[s_idx] = dr
+            }
+        }
+        selection.plan.picks.sort_by({ a: K2Pick, b: K2Pick => k2_pick_order(a, b) })
+        k2_merge_notices(mut selection.plan.skipped, dep_sel.plan.skipped.view_of())
+        k2_merge_notices(mut selection.plan.refused, dep_sel.plan.refused.view_of())
+        if dep_sel.plan.wide { selection.plan.wide = true }
+    }
+    if has_dep_targets || live_ambiguous.len() != 0 {
+        let has_real = selection.plan.picks.len() != 0
+            || selection.plan.skipped.len() != 0
+            || (for n in selection.plan.refused {
+                if n.why != "no matching tests" { break true }
+            } else { false })
+        if has_real {
+            let kept: Vec<K2Notice> = []
+            for n in selection.plan.refused {
+                if n.why != "no matching tests" { kept.push(n.clone()) }
+            }
+            selection.plan.refused = kept
+        }
+    }
+    if !req.all_reaching && !selection.plan.wide
+        && selection.plan.picks.len() > WIDE_TEST_RUN_CAP
+    {
+        selection.plan.wide = true
+        let wide: Vec<K2Notice> = [k2_wide_refusal()]
+        k2_merge_notices(mut selection.plan.refused, wide.view_of())
     }
 }
 
@@ -698,7 +827,9 @@ priv fn k2_test_checkout_once(
     system_fs: bool,
     move failed_replays: Map<str, K2FailedReplay>,
     lock_scope: K2TestLockScope,
-    mut observed_fence: Option<blood_core.PublishFence>,
+    reset_policy: BackingResetPolicy,
+    mut observed_anchor: Option<blood.store_v2.Anchor>,
+    mut accepted_prior_format: Option<u64>,
 ) -> K2Receipt needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails {
     blood.drive_core.IoFailed, blood.drive_core.BackingRefused, HostRefusal
 } {
@@ -719,7 +850,8 @@ priv fn k2_test_checkout_once(
         .Err(.WrongBranch) => fail HostRefusal { text: "this K2 store belongs to another branch" }
         .Err(.OpenFailed { message }) => fail HostRefusal { text: "cannot open $store: $message" }
     }
-    observed_fence = .Some(owner.owner())
+    let open_anchor = owner.anchor()
+    observed_anchor = .Some(open_anchor)
     // A cold-staged head (`k2-staged-checkout` without `BranchGreen`) accelerates `checkout_edit` only and is not an accepted reachability baseline, so fixing an initial typo cannot trap subsequent runs on `prior incomplete reach`.
     let pre_edit_pin = blood.query.CacheStamp.of(owner)
     let staged_only = k2_head_is_staged_only(inv.db, pre_edit_pin)
@@ -727,15 +859,61 @@ priv fn k2_test_checkout_once(
     let prior: Option<blood.store_v2.Session> = if req.cases is .Default && req.targets.len() != 0 && owner.owner().generation.value != 0 && !staged_only {
         .Some(owner.clone())
     } else { .None }
+    if prior is .Some(_) { accepted_prior_format = .Some(open_anchor.format) }
     let target = blood.drive_core.host_target_triple()
     let stage_target = blood.query.CloseTarget { triple: target.clone(), dev_image: false }
     let base = k2_checkout_root_base(disk, root, cwd)
     let args = [k2_target_arg(raw, k2_checkout_key(disk, root, base, cwd, raw)) for raw in req.targets]
-    let K2PreparedCheckout { projection, program, decls: raw_decls, sites, sources: admitted, checkout_digests, staged_genesis, was_cold, staged_pub_uncertain, .. } = qv2_admit_and_stage_checkout(mut disk, inv, root, mut lib, mut owner, mut q, mut prof, mut phase, move stage_target, args.view_of())?
-    // If staged publication hit a non-superseded I/O fault (such as a post-rename dir sync error),
-    // HEAD on disk may have been installed by this invocation without updating `owner.owner()`.
-    // Mark `observed_fence` unreadable so we fail closed instead of mistaking it for an external advance.
-    observed_fence = if staged_pub_uncertain { .None } else { .Some(owner.owner()) }
+    let reset_uncertain = false
+    let K2PreparedCheckout {
+        projection, program, decls: raw_decls, sites, sources: admitted, checkout_digests,
+        staged_genesis, was_cold, pre_edit_pin: admitted_pin, reloaded_prior, owner_reset,
+        staged_pub_uncertain, ..
+    } = {
+        errdefer {
+            if reset_uncertain || owner.anchor() != open_anchor { observed_anchor = .None }
+        }
+        qv2_admit_and_stage_checkout_tracked(
+            mut disk, inv, root, mut lib, mut owner, mut q, mut prof, mut phase,
+            move stage_target, args.view_of(), reset_policy, mut reset_uncertain,
+        )?
+    }
+    let widened_after_reset = false
+    if owner_reset is .Changed {
+        if admitted_pin is .Some(next_pin) { pre_edit_pin = next_pin }
+        staged_only = k2_head_is_staged_only(inv.db, pre_edit_pin)
+        admitted_seal = if was_cold {
+            .None
+        } else {
+            k2_sealed_checkout_digests(inv.db, pre_edit_pin.fence)
+        }
+        prior = if req.cases is .Default && req.targets.len() != 0 && !was_cold && !staged_only {
+            move reloaded_prior
+        } else { .None }
+    }
+    // If staged publication or reset hit an uncertain I/O fault, HEAD on disk
+    // may have moved without updating `owner`. Mark `observed_anchor` unreadable
+    // before any early refusal so it is never mistaken for an external advance.
+    let cur_anchor = owner.anchor()
+    observed_anchor = if staged_pub_uncertain { .None } else { .Some(cur_anchor) }
+    // Derive baseline loss from the previously observed accepted prior format
+    // and the actual reopened/post-reset state so a rotation between retry
+    // classification and reopen (when `reset_policy` is `.Skip`) still widens.
+    let lost_accepted_prior = match accepted_prior_format {
+        .Some(prev_fmt) => cur_anchor.format > prev_fmt && (was_cold || staged_only)
+        .None => false
+    }
+    if prior is .Some(_) { accepted_prior_format = .Some(cur_anchor.format) }
+    if lost_accepted_prior && req.cases is .Default
+        && req.targets.len() != 0 && req.exact_targets.len() == 0
+    {
+        if projection is .Projected(text) { fail HostRefusal { text: text.clone() } }
+        if req.update {
+            let msg = "cannot run `--update` on targeted tests while resetting a stale stdlib store"
+            fail HostRefusal { text: "$msg; run `blood check` first or re-run without targets" }
+        }
+        widened_after_reset = true
+    }
     if staged_genesis is .Some(_) { q.staged_genesis = move staged_genesis }
     let sealed_files: Option<Map<str, blood_core.ContentDigest>> = if projection is .Complete {
         k2_sealed_checkout_map(admitted_seal, program)
@@ -766,10 +944,25 @@ priv fn k2_test_checkout_once(
     let cache_mode = k2_reach_cache_mode(inv.frozen, move reach_dir, blood.drive_core.VerifyMode.from_env())
     let run_workers = q.workers
     let run_mode = q.mode
+    // Resetting an accepted baseline discards the prior call graph and retired
+    // targets, so widen a targeted run to all non-dependency workspace tests
+    // (preserving filters/tags) rather than silently omitting former callers.
+    let sel_req = if widened_after_reset {
+        TestRequest { targets: [], ..req.clone() }
+    } else { req.clone() }
+    let sel_args: Vec<K2TargetArg> = if widened_after_reset { [] } else { args.clone() }
     let selection = if projection is .Projected(_) {
-        k2_select(mut owner, move prior, decls, q, req, args, dir, unaccepted_reach, projection)?
+        k2_select(
+            mut owner, move prior, decls, q, sel_req, sel_args, dir, unaccepted_reach, projection,
+        )?
     } else {
-        k2_select_cached(mut owner, move prior, decls, q, req, args, dir, move cache_mode, move cold_std_proofs, unaccepted_reach)?
+        k2_select_cached(
+            mut owner, move prior, decls, q, sel_req, sel_args, dir,
+            move cache_mode, move cold_std_proofs, unaccepted_reach,
+        )?
+    }
+    if widened_after_reset {
+        k2_apply_reset_widening(mut owner, decls, q, req, args, dir, mut selection)?
     }
     if blood.drive_core.env_text("BLOOD_QUERY_PROFILE") == "1" {
         let info = match selection.reach {
@@ -812,7 +1005,22 @@ priv fn k2_test_checkout_once(
     }
     let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
     let r = k2_run_selected_with(mut disk, owner, selection, move h, mut prof, mut phase)
-    r.admitted = .Some(admitted)
+    if widened_after_reset {
+        let wide_note = k2_wide_refusal()
+        let hit_wide = !r.ok && (for n in r.refusals {
+            if n == wide_note { break true }
+        } else { false })
+        if hit_wide {
+            let a = "warning: reset stale stdlib store; widened targeted selection exceeded"
+            let b = "$WIDE_TEST_RUN_CAP tests; run `blood test` without targets or `--all-reaching`"
+            r.warnings.push("$a $b")
+        } else {
+            let note = "warning: reset stale stdlib store; widened targeted selection to workspace"
+            r.warnings.push("$note tests for this run")
+        }
+    }
+    // Never cache a widened receipt under the caller's targeted request slot.
+    r.admitted = if widened_after_reset { .None } else { .Some(admitted) }
     if req.update { r.sealed_files = captured_files }
     r
 }

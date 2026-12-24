@@ -71,7 +71,7 @@ struct BloodAndroidTextAtlas {
     BloodAndroidTextSource src;
 
     uint8_t *pixels;
-    float linear[256];
+    float channel[256];
     uint32_t cursor_x;
     uint32_t shelf_y;
     uint32_t shelf_h;
@@ -187,7 +187,9 @@ static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face,
                                         const AtlasEntry **out_entry, BloodAndroidTextAtlas **plane) {
     uint64_t h = hash_run_key(face, size_milli, a->scale_bits, text, byte_len);
     uint32_t ink = 0xff000000u | ((uint32_t)rgba[0] << 16) | ((uint32_t)rgba[1] << 8) | rgba[2];
-    AtlasEntry *empty = find_slot(a, h, face, size_milli, text, byte_len, 0);
+    // Let Android apply its foreground-dependent glyph coverage when blending in sRGB.
+    uint32_t paint = a->src.encoded ? ink : UINT32_MAX;
+    AtlasEntry *empty = find_slot(a, h, face, size_milli, text, byte_len, a->src.encoded ? ink : 0);
     if (empty && empty->used) {
         *out_entry = empty;
         return LOOKUP_OK;
@@ -204,11 +206,10 @@ static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face,
 
     BloodAndroidTextBitmap bmp = {0};
     float size_pt = (float)size_milli / 16.0f;
-    if (!a->src.rasterize(a->src.ctx, text, byte_len, size_pt, face, a->scale, UINT32_MAX, &bmp)) {
+    if (!a->src.rasterize(a->src.ctx, text, byte_len, size_pt, face, a->scale, paint, &bmp)) {
         return LOOKUP_SKIP;
     }
-    // Keep Android's clusters intact. Only a line with intrinsic color needs
-    // a second pass to apply the requested foreground to its ordinary letters.
+    // Keep the shaped line intact when it includes a color glyph.
     float probe_scale = a->scale;
     bool color = bmp.argb != NULL;
     if (color) {
@@ -223,7 +224,7 @@ static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face,
         a = a->color;
         *plane = a;
         empty = colored;
-        if (ink != UINT32_MAX || a->scale != probe_scale) {
+        if (ink != paint || a->scale != probe_scale) {
             a->src.free_bitmap(&bmp);
             if (!a->src.rasterize(a->src.ctx, text, byte_len, size_pt, face, a->scale, ink, &bmp)) {
                 return LOOKUP_SKIP;
@@ -239,8 +240,8 @@ static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face,
         return LOOKUP_SKIP;
     }
 
-    // Only color keys store the foreground. Keep the ordinary cache entry layout.
-    uint32_t key_size = byte_len + (color ? sizeof(ink) : 0u);
+    bool keyed = color || a->src.encoded;
+    uint32_t key_size = byte_len + (keyed ? sizeof(ink) : 0u);
     if (empty == NULL
         || a->entry_count >= BLOOD_ATLAS_MAX_LOAD
         || key_size > a->key_cap - a->key_used) {
@@ -267,15 +268,15 @@ static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face,
             uint8_t alpha = (uint8_t)(p >> 24);
             dst[3] = alpha;
             // Premultiply before bilinear sampling, including translucent edges.
-            dst[0] = (uint8_t)(a->linear[(p >> 16) & 255] * alpha + 0.5f);
-            dst[1] = (uint8_t)(a->linear[(p >> 8) & 255] * alpha + 0.5f);
-            dst[2] = (uint8_t)(a->linear[p & 255] * alpha + 0.5f);
+            dst[0] = (uint8_t)(a->channel[(p >> 16) & 255] * alpha + 0.5f);
+            dst[1] = (uint8_t)(a->channel[(p >> 8) & 255] * alpha + 0.5f);
+            dst[2] = (uint8_t)(a->channel[p & 255] * alpha + 0.5f);
         }
     }
 
     uint32_t key_off = a->key_used;
     memcpy(a->key_arena + key_off, text, (size_t)byte_len);
-    if (color) memcpy(a->key_arena + key_off + byte_len, &ink, sizeof(ink));
+    if (keyed) memcpy(a->key_arena + key_off + byte_len, &ink, sizeof(ink));
     a->key_used = key_off + key_size;
 
     *empty = (AtlasEntry){
@@ -441,6 +442,13 @@ BloodAndroidTextAtlas *blood_android_text_atlas_color(BloodAndroidTextAtlas *a, 
     return color;
 }
 
+static void set_channels(BloodAndroidTextAtlas *a, bool encoded) {
+    a->src.encoded = encoded;
+    for (unsigned c = 0; c < 256; ++c) {
+        a->channel[c] = encoded ? c / 255.0f : srgb_u8_to_lin((uint8_t)c);
+    }
+}
+
 static BloodAndroidTextAtlas *create_atlas(uint32_t dim, float scale,
                                            const BloodAndroidTextSource *src, bool color) {
     if (dim == 0u) dim = BLOOD_ANDROID_ATLAS_DEFAULT_DIM;
@@ -456,7 +464,7 @@ static BloodAndroidTextAtlas *create_atlas(uint32_t dim, float scale,
     a->height = color && dim > 1024u ? 1024u : dim;
     a->stride = color ? 4u : 1u;
     a->pixels = calloc((size_t)dim * a->height, a->stride);
-    for (unsigned c = 0; c < 256; ++c) a->linear[c] = srgb_u8_to_lin((uint8_t)c);
+    set_channels(a, src->encoded);
     a->key_arena = (uint8_t *)malloc(BLOOD_ATLAS_KEY_ARENA_CAP);
     if (a->pixels == NULL || a->key_arena == NULL) {
         blood_android_text_atlas_destroy(a);
@@ -505,6 +513,13 @@ void blood_android_text_atlas_clear(BloodAndroidTextAtlas *a) {
     if (!a) return;
     clear_plane(a);
     clear_plane(a->color);
+}
+
+void blood_android_text_atlas_set_encoded(BloodAndroidTextAtlas *a, bool encoded) {
+    if (a->src.encoded == encoded) return;
+    blood_android_text_atlas_clear(a);
+    set_channels(a, encoded);
+    if (a->color) set_channels(a->color, encoded);
 }
 
 bool blood_android_text_atlas_set_scale(BloodAndroidTextAtlas *a, float scale) {
@@ -619,25 +634,27 @@ restart:
 
         // Keep the atlas key and font metrics at the declared point size.
         float zoom = ui_run_scale(tr);
-        float density = plane->scale / zoom;
+        float zoom_y = ui_run_scale_y(tr, zoom);
+        float density_x = plane->scale / zoom;
+        float density_y = plane->scale / zoom_y;
         float fm[4];
         float asc_dp;
         float desc_dp;
         float cap_dp;
         if (atlas_font_metrics(a, tr->face, size_milli, fm)) {
-            asc_dp = fm[0] * zoom;
-            desc_dp = fm[1] * zoom;
-            cap_dp = fm[3] * zoom;
+            asc_dp = fm[0] * zoom_y;
+            desc_dp = fm[1] * zoom_y;
+            cap_dp = fm[3] * zoom_y;
         } else {
-            asc_dp = (float)entry->baseline_y / density;
-            desc_dp = (float)((int64_t)entry->h - (int64_t)entry->baseline_y) / density;
+            asc_dp = (float)entry->baseline_y / density_y;
+            desc_dp = (float)((int64_t)entry->h - (int64_t)entry->baseline_y) / density_y;
             cap_dp = 0.0f;
         }
 
         // Snap resting baseline/origin in device pixels before applying shift, blending the
         // rounding residual by TextRun.loose (matching pkg/ui/linux/text_linux.c:416-423).
         float loose = isfinite(tr->loose) ? fminf(fmaxf(tr->loose, 0.0f), 1.0f) : 0.0f;
-        if (zoom != 1.0f) loose = 1.0f;
+        if (zoom != 1.0f || zoom_y != 1.0f) loose = 1.0f;
         float rest_base_px = ((tr->align & UI_RUN_TRIM_CAP) != 0u && cap_dp > 0.0f)
             ? (rect[1] * sc + (rh * sc + cap_dp * sc) * 0.5f)
             : (rect[1] * sc + (rh * sc + (asc_dp - desc_dp) * sc) * 0.5f);
@@ -656,11 +673,12 @@ restart:
         float snap_ox_px = floorf(rest_ox_px);
         float ox_px = snap_ox_px + shift_x * sc + loose * (rest_ox_px - snap_ox_px);
 
-        float ratio = sc / density;
-        float qx = (ox_px + (float)entry->offset_x * ratio) / sc;
-        float qy = (base_px - (float)entry->baseline_y * ratio) / sc;
-        float qw = (float)entry->w / density;
-        float qh = (float)entry->h / density;
+        float ratio_x = sc / density_x;
+        float ratio_y = sc / density_y;
+        float qx = (ox_px + (float)entry->offset_x * ratio_x) / sc;
+        float qy = (base_px - (float)entry->baseline_y * ratio_y) / sc;
+        float qw = (float)entry->w / density_x;
+        float qh = (float)entry->h / density_y;
         if (!rect4_finite(qx, qy, qw, qh)) continue;
 
         float alpha_f = (float)tr->rgba[3] / 255.0f;
@@ -675,9 +693,9 @@ restart:
                 (float)((uint32_t)entry->y + (uint32_t)entry->h) * inv_height,
             },
             .color = {
-                plane != a ? 0.0f : a->linear[tr->rgba[0]] * alpha_f,
-                plane != a ? 0.0f : a->linear[tr->rgba[1]] * alpha_f,
-                plane != a ? 0.0f : a->linear[tr->rgba[2]] * alpha_f,
+                plane != a ? 0.0f : a->channel[tr->rgba[0]] * alpha_f,
+                plane != a ? 0.0f : a->channel[tr->rgba[1]] * alpha_f,
+                plane != a ? 0.0f : a->channel[tr->rgba[2]] * alpha_f,
                 alpha_f,
             },
             .clip = { clip_box[0], clip_box[1], clip_box[2], clip_box[3] },

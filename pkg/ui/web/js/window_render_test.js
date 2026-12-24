@@ -1831,6 +1831,76 @@ function makeMockWindow() {
   assert.deepEqual(bandedCtx.clips, [
     { kind: 'roundRect', rect: [10, 20, 100, 50], radii: [4, 6, 8, 10] },
   ])
+
+  // Banded indexed runs carry presentation scale in clip lane 2 (matching ui_run_scale in
+  // pkg/ui/ui_clips.h); rect, shift, and clip bounds remain in screen space.
+  const scaleCases = [
+    { align: RUN_CLIP_INDEX | RUN_BANDED, slot: NO_CLIP, lane2: 0, wantSize: 16 },
+    { align: RUN_CLIP_INDEX | RUN_BANDED, slot: NO_CLIP, lane2: -0, wantSize: 16 },
+    { align: RUN_CLIP_INDEX | RUN_BANDED, slot: NO_CLIP, lane2: 1, wantSize: 16 },
+    { align: RUN_CLIP_INDEX | RUN_BANDED, slot: NO_CLIP, lane2: 0.5, wantSize: 8 },
+    { align: RUN_CLIP_INDEX | RUN_BANDED | RUN_OVERLAY | 1, slot: 0, band: 2, lane2: 1.5, wantSize: 24 },
+    { align: RUN_CLIP_INDEX | RUN_BANDED | 2, slot: NO_CLIP, lane2: 0.97, wantSize: 16 * Math.fround(0.97) },
+    { align: RUN_CLIP_INDEX | RUN_BANDED, slot: NO_CLIP, lane2: -2, wantSize: 16 },
+    { align: RUN_CLIP_INDEX | RUN_BANDED, slot: NO_CLIP, lane2: NaN, wantSize: 16 },
+    { align: RUN_CLIP_INDEX | RUN_BANDED, slot: NO_CLIP, lane2: Infinity, wantSize: 16 },
+    { align: RUN_CLIP_INDEX | RUN_BANDED, slot: NO_CLIP, lane2: -Infinity, wantSize: 16 },
+    { align: RUN_CLIP_INDEX, slot: 0, lane2: 2.5, wantSize: 16 },
+    { align: RUN_BANDED, inlineClip: [1, 2, 2.5, 9], wantSize: 16 },
+    { align: 0, inlineClip: [10, 20, 80, 30], wantSize: 16 },
+  ]
+  const scaleBuf = new ArrayBuffer(256 + scaleCases.length * STRIDE.run)
+  new Uint8Array(scaleBuf, 0, textBytes.length).set(textBytes)
+  const sdv = new DataView(scaleBuf)
+  scaleCases.forEach((spec, i) => {
+    const p = 256 + i * STRIDE.run
+    sdv.setFloat32(p + RUN.rect, 12, true)
+    sdv.setFloat32(p + RUN.rect + 4, 20, true)
+    sdv.setFloat32(p + RUN.rect + 8, 4, true)
+    sdv.setFloat32(p + RUN.rect + 12, 10, true)
+    sdv.setFloat32(p + RUN.shift, 3, true)
+    sdv.setFloat32(p + RUN.shift + 4, -2, true)
+    if (spec.inlineClip) {
+      spec.inlineClip.forEach((v, k) => sdv.setFloat32(p + RUN.clip + k * 4, v, true))
+    } else {
+      sdv.setUint32(p + RUN.clip, spec.slot, true)
+      sdv.setUint32(p + RUN.clip + 4, spec.band ?? 0, true)
+      sdv.setFloat32(p + RUN.clip + 8, spec.lane2, true)
+    }
+    sdv.setUint32(p + RUN.byteOff, 0, true)
+    sdv.setUint32(p + RUN.byteLen, 2, true)
+    sdv.setUint16(p + RUN.sizeMilli, 16 * 16, true)
+    sdv.setUint8(p + RUN.align, spec.align)
+  })
+  const scaledRuns = readRuns(scaleBuf, 256, scaleCases.length, 0, textBytes.length, clipBytes, slotSpecs.length)
+  assert.deepEqual(scaledRuns.map(r => r.size), scaleCases.map(c => c.wantSize))
+  // Screen-space rect, shift, and clip bounds are not rescaled by readRuns.
+  assert.deepEqual([scaledRuns[3].x, scaledRuns[3].y, scaledRuns[3].w, scaledRuns[3].h], [15, 18, 4, 10])
+  assert.deepEqual([scaledRuns[4].x, scaledRuns[4].y, scaledRuns[4].w, scaledRuns[4].h], [15, 18, 4, 10])
+  assert.deepEqual([Array.from(scaledRuns[4].bounds), scaledRuns[4].radii, scaledRuns[4].band], [
+    [10, 20, 100, 50], [4, 6, 8, 10], 2,
+  ])
+  assert.deepEqual(Array.from(scaledRuns[11].bounds), [1, 2, 2.5, 9])
+  assert.deepEqual(Array.from(scaledRuns[12].bounds), [10, 20, 80, 30])
+
+  // labels() applies the decoded presentation-scaled font size while preserving alignment and
+  // screen-space anchors.
+  const scaleCtx = makeFakeCtx()
+  const fillCalls = []
+  const origFill = scaleCtx.ctx.fillText
+  scaleCtx.ctx.fillText = (...args) => {
+    fillCalls.push({ x: args[1], y: args[2], font: scaleCtx.ctx.font, textAlign: scaleCtx.ctx.textAlign })
+    return origFill(...args)
+  }
+  labels(scaleCtx.ctx, [scaledRuns[3], scaledRuns[4], scaledRuns[5]], 200, 200, 1)
+  assert.deepEqual(fillCalls.map(c => [c.x, c.y, c.textAlign, c.font]), [
+    [15, 23, 'left', '400 8px system-ui,sans-serif'],
+    [19, 23, 'right', `400 ${16 * Math.fround(0.97)}px system-ui,sans-serif`],
+    [17, 23, 'center', '400 24px system-ui,sans-serif'],
+  ])
+  assert.deepEqual(scaleCtx.clips, [
+    { kind: 'roundRect', rect: [10, 20, 100, 50], radii: [4, 6, 8, 10] },
+  ])
 }
 
 // 20. render.js WebGPU shapePass (staging, growth, destroy) and overlayDirty transitions (WebGPU + Canvas 2D).

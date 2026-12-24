@@ -491,12 +491,15 @@ while IFS= read -r f; do
     compiler/drive/guide_data.blood) pick "compiler/drive/cli_parse_tests.blood"; pick "compiler/drive/cli_tests.blood" ;;
     compiler/drive/scalpel_cli.blood|compiler/drive/terminal.blood|compiler/drive/test_run/receipt.blood|compiler/drive/packages/cli/authority.blood|compiler/drive/lint/cache.blood|compiler/drive/qv2/evidence.blood) pick "compiler/drive/scalpel_tests.blood" ;;
     compiler/codec/expr/read_work.blood) pick "compiler/codec/tests/codec_expr_read_stack_tests.blood" ;;
-    # compiler/eval/ has no eval_tests.blood or value_tests.blood, so value.blood edits otherwise
-    # select zero suites and miss regressions such as interp_seq_tests.blood (caught on #11745).
-    compiler/eval/value.blood)
-      for _et in audit_soundness_vm budget buf_write interp interp_edges interp_host interp_place interp_rt_cells interp_seq interp_seq_bytes interp_seq_place value_view vm_fibers; do
-        pick "compiler/eval/${_et}_tests.blood"
-      done
+    # compiler/eval/ has no eval_tests.blood or value_tests.blood, so value.blood and
+    # value/*.blood edits otherwise select zero eval suites and miss regressions such as
+    # interp_seq_tests.blood; nested test edits skip this extra eval mapping.
+    compiler/eval/value.blood|compiler/eval/value/*.blood)
+      if ! is_test_file "$f"; then
+        for _et in audit_soundness_vm budget buf_write interp interp_edges interp_host interp_place interp_rt_cells interp_seq interp_seq_bytes interp_seq_place value_view vm_fibers; do
+          pick "compiler/eval/${_et}_tests.blood"
+        done
+      fi
       ;;
     compiler/eval/interp_seq.blood)
       for _et in budget consts interp interp_rt_cells interp_scalar interp_seq_bytes interp_seq_place vm_exec; do
@@ -504,6 +507,7 @@ while IFS= read -r f; do
       done
       ;;
     compiler/eval/interp.blood) pick "compiler/eval/budget_tests.blood"; pick "compiler/eval/interp_edges_tests.blood" ;;
+    compiler/eval/vm_exec.blood) pick "compiler/eval/audit_soundness_vm_tests.blood" ;;
     # compiler/llvm/ keeps its *_tests.blood at the package root after subfolder moves;
     # map non-identical stems back to those root suites (specific paths before folder globs,
     # test-file arms excluded above so nested test edits stay direct-only).
