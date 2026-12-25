@@ -298,6 +298,12 @@ extern void ui_metal_test_set_fail_large_glyph_alloc(UiMetal *, bool);
 extern uint32_t ui_metal_test_large_glyph_alloc_attempts(UiMetal *);
 extern void ui_metal_test_set_fail_glyph_stage(UiMetal *, bool);
 extern uint32_t ui_metal_test_glyph_stage_attempts(UiMetal *);
+extern void ui_metal_test_set_fail_color_atlas(UiMetal *, bool);
+extern uint32_t ui_metal_test_color_atlas_attempts(UiMetal *);
+extern void ui_metal_test_set_fail_raster_scratch(UiMetal *, bool);
+extern uint32_t ui_metal_test_raster_scratch_attempts(UiMetal *);
+extern void ui_metal_test_set_fail_color_raster_scratch(UiMetal *, bool);
+extern uint32_t ui_metal_test_color_raster_scratch_attempts(UiMetal *);
 extern uint64_t ui_metal_test_instance_grows(UiMetal *);
 extern bool ui_metal_test_used_metallib(UiMetal *);
 extern uint32_t ui_metal_test_pipeline_count(UiMetal *);
@@ -2826,6 +2832,7 @@ static bool verify_large_glyphs(const char *png) {
     size_t oom_box_ink = oom_ok ? lit(&oom_img, 0, 40, 400, 380) : 0;
     oom_ok = oom_ok && oom_small_ink > 0 && oom_box_ink > 40 && oom_box_ink < 384 &&
              ui_metal_test_large_glyph_alloc_attempts(m) == 1u &&
+             ui_metal_test_glyph_uploads(m) == 1u &&
              ui_metal_test_large_glyph_count(m) == 0u &&
              ui_metal_test_cached_fallback_count(m) == 0u &&
              !ui_metal_test_glyph_budget_short(m);
@@ -2834,6 +2841,7 @@ static bool verify_large_glyphs(const char *png) {
     bool oom_recovered = glyph_frame(m, &oom_runs[0], 1, oom_text, 2, png, &oom_rec);
     size_t oom_rec_ink = oom_recovered ? lit(&oom_rec, 0, 40, 400, 380) : 0;
     oom_ok = oom_ok && oom_recovered && oom_rec_ink >= 200u * 4u &&
+             ui_metal_test_glyph_uploads(m) == 2u &&
              ui_metal_test_large_glyph_count(m) == 1u &&
              ui_metal_test_cached_fallback_count(m) == 0u;
     printf("large_glyphs: alloc_fail=%s small_ink=%zu box_ink=%zu rec_ink=%zu\n",
@@ -2856,6 +2864,7 @@ static bool verify_large_glyphs(const char *png) {
     bool stage_ok = glyph_frame(m, stage_runs, 10, stage_text, 10, png, &stage_img);
     uint32_t stage_attempts = ui_metal_test_glyph_stage_attempts(m);
     stage_ok = stage_ok && stage_attempts == 2u &&
+               ui_metal_test_glyph_uploads(m) == 0u &&
                ui_metal_test_glyph_budget_short(m) &&
                ui_metal_test_cached_fallback_count(m) == 0u;
     ui_metal_test_set_fail_glyph_stage(m, false);
@@ -2863,11 +2872,74 @@ static bool verify_large_glyphs(const char *png) {
     bool stage_recovered = glyph_frame(m, stage_runs, 10, stage_text, 10, png, &stage_rec);
     size_t stage_rec_ink = stage_recovered ? lit(&stage_rec, 0, 0, 400, 80) : 0;
     stage_ok = stage_ok && stage_recovered && stage_rec_ink > 200u &&
+               ui_metal_test_glyph_uploads(m) == 10u &&
                ui_metal_test_cached_fallback_count(m) == 0u;
     printf("large_glyphs: stage_fail=%s attempts=%u rec_ink=%zu\n",
            stage_ok ? "ok" : "FAILED", stage_attempts, stage_rec_ink);
     ok = ok && stage_ok;
     free(stage_img.px); free(stage_rec.px);
+    ui_metal_destroy(m);
+    // Color-atlas and mono/color raster-scratch allocation failures retry at most once per frame,
+    // still reuse an already-allocated smaller scratch buffer, and recover on the next frame.
+    m = ui_metal_create(NULL, 400, 320, 2, true);
+    if (!m) return false;
+    const uint8_t emoji_text[] = "\xF0\x9F\x98\x80\xF0\x9F\x98\x81";
+    TextRun emoji_runs[11];
+    for (uint32_t i = 0; i < 10; i++) {
+        emoji_runs[i] = run((float)(8u + i * 32u), 8, 30, 36, 0, 4, 24, 0);
+    }
+    ui_metal_test_set_fail_color_atlas(m, true);
+    ui_metal_render(m, NULL, 0, emoji_runs, 10, emoji_text, 8, NULL, 0, NULL, 0, false, 0);
+    bool ca_ok = ui_metal_test_color_atlas_attempts(m) == 1u &&
+                 ui_metal_test_glyph_uploads(m) == 0u &&
+                 ui_metal_test_cached_fallback_count(m) == 0u;
+    ui_metal_test_set_fail_color_atlas(m, false);
+    ui_metal_render(m, NULL, 0, &emoji_runs[0], 1, emoji_text, 8, NULL, 0, NULL, 0, false, 0);
+    ca_ok = ca_ok && ui_metal_test_glyph_uploads(m) == 1u &&
+            ui_metal_test_cached_fallback_count(m) == 0u;
+
+    // Color raster scratch is now sized for 24 pt U+1F600: failing growth for 10x 120 pt U+1F600
+    // attempts once while 12 pt U+1F601 still reuses the existing scratch and uploads.
+    uint32_t cs_before = ui_metal_test_color_raster_scratch_attempts(m);
+    for (uint32_t i = 0; i < 10; i++) {
+        emoji_runs[i] = run(8, 48, 240, 240, 0, 4, 120, 0);
+    }
+    emoji_runs[10] = run(8, 8, 30, 36, 4, 4, 12, 0);
+    ui_metal_test_set_fail_color_raster_scratch(m, true);
+    ui_metal_render(m, NULL, 0, emoji_runs, 11, emoji_text, 8, NULL, 0, NULL, 0, false, 0);
+    bool cs_ok = (ui_metal_test_color_raster_scratch_attempts(m) - cs_before) == 1u &&
+                 ui_metal_test_glyph_uploads(m) == 2u &&
+                 ui_metal_test_cached_fallback_count(m) == 0u;
+    ui_metal_test_set_fail_color_raster_scratch(m, false);
+    ui_metal_render(m, NULL, 0, &emoji_runs[0], 1, emoji_text, 8, NULL, 0, NULL, 0, false, 0);
+    cs_ok = cs_ok && ui_metal_test_glyph_uploads(m) == 3u &&
+            ui_metal_test_cached_fallback_count(m) == 0u;
+
+    // Mono raster scratch: warm with 24 pt 'M', fail growth for 10x 200 pt 'Q' (1 attempt), keep
+    // reusing the existing scratch for 12 pt 'i', then recover on the next frame.
+    const uint8_t mono_text[] = "MQi";
+    TextRun mono_warm = run(8, 8, 40, 40, 0, 1, 24, 0);
+    ui_metal_render(m, NULL, 0, &mono_warm, 1, mono_text, 3, NULL, 0, NULL, 0, false, 0);
+    uint64_t mu_before = ui_metal_test_glyph_uploads(m);
+    uint32_t ms_before = ui_metal_test_raster_scratch_attempts(m);
+    TextRun mono_runs[11];
+    for (uint32_t i = 0; i < 10; i++) {
+        mono_runs[i] = run(8, 48, 300, 260, 1, 1, 200, 0);
+    }
+    mono_runs[10] = run(8, 8, 40, 40, 2, 1, 12, 0);
+    ui_metal_test_set_fail_raster_scratch(m, true);
+    ui_metal_render(m, NULL, 0, mono_runs, 11, mono_text, 3, NULL, 0, NULL, 0, false, 0);
+    bool ms_ok = mu_before == 4u &&
+                 (ui_metal_test_raster_scratch_attempts(m) - ms_before) == 1u &&
+                 ui_metal_test_glyph_uploads(m) == 5u &&
+                 ui_metal_test_cached_fallback_count(m) == 0u;
+    ui_metal_test_set_fail_raster_scratch(m, false);
+    ui_metal_render(m, NULL, 0, &mono_runs[0], 1, mono_text, 3, NULL, 0, NULL, 0, false, 0);
+    ms_ok = ms_ok && ui_metal_test_glyph_uploads(m) == 6u &&
+            ui_metal_test_cached_fallback_count(m) == 0u;
+    printf("large_glyphs: color_atlas_fail=%s color_scratch_fail=%s mono_scratch_fail=%s\n",
+           ca_ok ? "ok" : "FAILED", cs_ok ? "ok" : "FAILED", ms_ok ? "ok" : "FAILED");
+    ok = ok && ca_ok && cs_ok && ms_ok;
     ui_metal_destroy(m);
 #endif
 
