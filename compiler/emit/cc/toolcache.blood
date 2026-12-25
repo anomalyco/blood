@@ -378,7 +378,24 @@ priv fn tool_content(store_dir: str, path: str, lane: str) -> Option<blood.Hash>
     Option.Some { value: content }
 }
 
-priv const CC_IDENTITY_CACHE: str = "cc-identity.v4.cache"
+priv const CC_IDENTITY_CACHE: str = "cc-identity.v5.cache"
+
+priv const CLANG_CONFIG_SLOTS_MAX: u64 = 8u64
+
+/// One cached Clang default-config guard keyed by invoked path, binary digest, and target flag.
+@derive(bind.Pack)
+priv struct ClangConfigSlot {
+    priv path: str
+    priv content: blood.Hash
+    priv target_flag: str
+    priv guard: blood.drive_core.ClangConfigGuard
+}
+
+/// Target flag source for a `ClangProbe` default-config check.
+priv enum CcConfigTarget {
+    Explicit { flag: str }
+    FromProbedTarget
+}
 
 @derive(bind.Pack)
 priv struct ClangProbe {
@@ -386,6 +403,7 @@ priv struct ClangProbe {
     priv content: blood.Hash
     priv version: str
     priv target: Option<str>
+    priv configs: Vec<ClangConfigSlot> = []
 }
 
 /// Query `path --version` and `path -dumpmachine` without trusting `--version`'s `Target:` line,
@@ -419,10 +437,88 @@ priv fn emit_cc_version_and_target(path: str) -> (str, str) needs { std.os.Libc 
     (version, target)
 }
 
+/// Revalidate the cached Clang default-config guard matching `(path, content, target_flag)`,
+/// returning `.None` when no slot matches or its guard is stale.
+priv fn clang_config_slot_lookup(configs: Vec<ClangConfigSlot>, path: str, content: blood.Hash, target_flag: str) -> Option<blood.drive_core.ClangConfigState> needs { std.os.Libc } {
+    for slot in configs {
+        if slot.path == path && slot.content.eq(content) && slot.target_flag == target_flag {
+            return slot.guard.revalidate()
+        }
+    }
+    Option.None
+}
+
+/// Store `slot`, replacing any existing slot with the same key, and keep the newest
+/// `CLANG_CONFIG_SLOTS_MAX` slots in order.
+priv fn clang_config_slot_upsert(mut configs: Vec<ClangConfigSlot>, move slot: ClangConfigSlot) {
+    let kept: Vec<ClangConfigSlot> = []
+    for entry in move std.mem.take(mut configs) {
+        if !(entry.path == slot.path && entry.content.eq(slot.content)
+            && entry.target_flag == slot.target_flag)
+        {
+            kept.push(move entry)
+        }
+    }
+    let drop_n: u64 = if kept.len() >= CLANG_CONFIG_SLOTS_MAX {
+        kept.len() - (CLANG_CONFIG_SLOTS_MAX - 1u64)
+    } else {
+        0u64
+    }
+    let trimmed: Vec<ClangConfigSlot> = Vec.with_capacity(CLANG_CONFIG_SLOTS_MAX)
+    let idx: u64 = 0u64
+    for entry in move kept {
+        if idx >= drop_n { trimmed.push(move entry) }
+        idx += 1u64
+    }
+    trimmed.push(move slot)
+    configs = trimmed
+}
+
+/// Return the cached Clang default-config state for `(cc_prog, content, target_flag)` without
+/// spawning when a live guard matches; on a miss, probe once and store the verified slot.
+priv fn probe_cc_clang_config_cached(store_dir: str, cc_prog: str, content: blood.Hash, target_flag: str) -> blood.drive_core.ClangConfigState needs { std.os.Libc } {
+    if blood.drive_core.clang_default_config_disabled() { return .Absent }
+    let allow_fast = store_dir != "" && tool_fast_identity_allowed()
+    let cache = if allow_fast { "$store_dir/${blood.drive_core.TOOLCHAIN_DERIVED_LEAF}/$CC_IDENTITY_CACHE" } else { "" }
+    let existing: Option<ClangProbe> = if allow_fast { tool_cached<ClangProbe>(cache) } else { .None }
+    if existing is .Some { value: hit } {
+        match clang_config_slot_lookup(hit.configs, cc_prog, content, target_flag) {
+            Option.Some { value: state } => return state
+            Option.None => ()
+        }
+    }
+    let probed = blood.drive_core.clang_config_probe(cc_prog, target_flag)
+    if allow_fast && !(probed.state is .Unverified)
+        && blood.drive_core.path_has_sep_or_drive(cc_prog)
+    {
+        if !(tool_content(store_dir, cc_prog, "clang") is .Some(found) && found.eq(content)) {
+            return .Unverified
+        }
+        match move probed.guard {
+            Option.Some { value: guard } => {
+                let slot = ClangConfigSlot {
+                    path: cc_prog.clone(),
+                    content,
+                    target_flag: target_flag.clone(),
+                    guard,
+                }
+                let updated = match move existing {
+                    Option.Some { value: hit } => hit
+                    Option.None => ClangProbe { path: "", content: blood.zero_hash(), version: "", target: Option.None }
+                }
+                clang_config_slot_upsert(mut updated.configs, move slot)
+                let _ = blood.drive_core.toolchain_cache_write<ClangProbe>(cache, updated)
+            }
+            Option.None => ()
+        }
+    }
+    probed.state
+}
+
 /// Resolve and probe the compiler binary, sharing `ClangProbe` through
-/// `cc-identity.v4.cache` only in shared identity modes (`Remember` and `Dirty`); under
+/// `cc-identity.v5.cache` only in shared identity modes (`Remember` and `Dirty`); under
 /// `Verify` (`1` / `full`) the cache is neither read nor written.
-priv fn probe_cc_meta_with(store_dir: str, cc_path: str, need_target: bool) -> (str, str, str) needs { std.os.Libc } fails { EmitFault } {
+priv fn probe_cc_meta_with(store_dir: str, cc_path: str, need_target: bool, cfg_target: CcConfigTarget) -> (str, str, str, CcTrust) needs { std.os.Libc } fails { EmitFault } {
     let Option.Some { value: path } = cc_resolve_path(cc_path) else {
         fail EmitFault.CcSpawn { at: "compiler identity", path: cc_path.clone() }
     }
@@ -431,15 +527,22 @@ priv fn probe_cc_meta_with(store_dir: str, cc_path: str, need_target: bool) -> (
     }
     let allow_fast = tool_fast_identity_allowed()
     let cache = "$store_dir/${blood.drive_core.TOOLCHAIN_DERIVED_LEAF}/$CC_IDENTITY_CACHE"
-    let cached = if allow_fast {
-        match tool_cached<ClangProbe>(cache) {
-            Option.Some { value: hit } if hit.path == path && hit.content.eq(content) => Option.Some { value: hit }
-            _ => Option<ClangProbe>.None
+    let raw_cached: Option<ClangProbe> = if allow_fast { tool_cached<ClangProbe>(cache) } else { .None }
+    let cached: Option<ClangProbe> = Option.None
+    let prior_configs: Vec<ClangConfigSlot> = []
+    match move raw_cached {
+        Option.Some { value: hit } => {
+            if hit.path == path && hit.content.eq(content) {
+                cached = Option.Some { value: hit }
+            } else {
+                let ClangProbe { configs, .. } = move hit
+                prior_configs = configs
+            }
         }
-    } else {
-        Option<ClangProbe>.None
+        Option.None => ()
     }
-    let probe = match cached {
+    let dirty = false
+    let probe = match move cached {
         Option.Some { value: hit } => {
             if !need_target || hit.target is Option.Some { .. } {
                 hit
@@ -448,9 +551,8 @@ priv fn probe_cc_meta_with(store_dir: str, cc_path: str, need_target: bool) -> (
                 if !(tool_content(store_dir, path, "clang") is .Some(found) && found.eq(content)) {
                     fail EmitFault.CcSpawn { at: "compiler changed during probe", path: path.clone() }
                 }
-                let fresh = ClangProbe { path: path.clone(), content, version: hit.version, target: Option.Some { value: target } }
-                if allow_fast { let _ = blood.drive_core.toolchain_cache_write<ClangProbe>(cache, fresh) }
-                fresh
+                dirty = true
+                ClangProbe { path: path.clone(), content, version: hit.version, target: Option.Some { value: target }, configs: hit.configs }
             }
         }
         Option.None => {
@@ -463,32 +565,81 @@ priv fn probe_cc_meta_with(store_dir: str, cc_path: str, need_target: bool) -> (
             if !(tool_content(store_dir, path, "clang") is .Some(found) && found.eq(content)) {
                 fail EmitFault.CcSpawn { at: "compiler changed during probe", path: path.clone() }
             }
-            let fresh = ClangProbe { path: path.clone(), content, version, target }
-            if allow_fast { let _ = blood.drive_core.toolchain_cache_write<ClangProbe>(cache, fresh) }
-            fresh
+            dirty = true
+            ClangProbe { path: path.clone(), content, version, target, configs: prior_configs }
         }
     }
-    let version = cc_version_normalized(probe.version)
-    version.push("\nblake3:${content.hex()}")
     let target = match probe.target {
-        Option.Some { value: t } => cc_target_normalized(t)
-        Option.None => ""
+        Option.Some { value: t } => cc_target_normalized(t),
+        Option.None => "",
     }
-    (path, version, target)
+    let version = cc_version_normalized(probe.version)
+    let trust = CcTrust.Verified
+    if blood.drive_core.clang_version_is_apple(probe.version) is .Some {
+        if blood.drive_core.clang_default_config_disabled() {
+            version.push("\nclang-cfg:disabled")
+        } else {
+            let eff_tf = match cfg_target {
+                .Explicit { flag } => flag.clone(),
+                .FromProbedTarget => cc_compile_target_flag_with(target, blood.drive_core.env_text(MACOS_DEPLOYMENT_TARGET_ENV)),
+            }
+            let cached_state: Option<blood.drive_core.ClangConfigState> = if allow_fast {
+                clang_config_slot_lookup(probe.configs, path, content, eff_tf)
+            } else {
+                Option.None
+            }
+            let state = match move cached_state {
+                Option.Some { value: st } => st,
+                Option.None => {
+                    let cp = blood.drive_core.clang_config_probe(path, eff_tf)
+                    if !(tool_content(store_dir, path, "clang") is .Some(found) && found.eq(content)) {
+                        fail EmitFault.CcSpawn { at: "compiler changed during probe", path: path.clone() }
+                    }
+                    if allow_fast && !(cp.state is .Unverified) {
+                        match move cp.guard {
+                            Option.Some { value: guard } => {
+                                clang_config_slot_upsert(mut probe.configs, ClangConfigSlot {
+                                    path: path.clone(),
+                                    content,
+                                    target_flag: eff_tf,
+                                    guard,
+                                })
+                                dirty = true
+                            }
+                            Option.None => ()
+                        }
+                    }
+                    cp.state
+                }
+            }
+            match state {
+                .Absent => ()
+                .Hashed { digest, .. } => version.push("\nclang-cfg:${digest.hex()}")
+                .Unverified => {
+                    trust = CcTrust.Unverified
+                }
+            }
+        }
+    }
+    if allow_fast && dirty && store_dir != "" {
+        let _ = blood.drive_core.toolchain_cache_write<ClangProbe>(cache, probe)
+    }
+    version.push("\nblake3:${content.hex()}")
+    (path, version, target, trust)
 }
 
-/// Cached `(resolved_path, version_with_blake3)` for `cc_path` when the caller supplies the
-/// target triple directly, skipping `-dumpmachine` and leaving `ClangProbe.target` unprobed.
-priv fn probe_cc_version(store_dir: str, cc_path: str) -> (str, str) needs { std.os.Libc } fails { EmitFault } {
-    let (path, version, _) = probe_cc_meta_with(store_dir, cc_path, false)?
-    (path, version)
+/// Cached `(resolved_path, version_with_blake3, trust)` for `cc_path` when the caller supplies the
+/// target flag directly, skipping `-dumpmachine` and leaving `ClangProbe.target` unprobed.
+priv fn probe_cc_version(store_dir: str, cc_path: str, target_flag: str = "") -> (str, str, CcTrust) needs { std.os.Libc } fails { EmitFault } {
+    let (path, version, _, trust) = probe_cc_meta_with(store_dir, cc_path, false, .Explicit { flag: target_flag.clone() })?
+    (path, version, trust)
 }
 
-/// Cached `(resolved_path, version_with_blake3, normalized_target)` for `cc_path`, without
+/// Cached `(resolved_path, version_with_blake3, normalized_target, trust)` for `cc_path`, without
 /// computing target flags so callers building flags for a different target skip redundant
 /// CPU/LTO probes while reusing the exact hashed binary path.
-priv fn probe_cc_meta(store_dir: str, cc_path: str) -> (str, str, str) needs { std.os.Libc } fails { EmitFault } {
-    probe_cc_meta_with(store_dir, cc_path, true)?
+priv fn probe_cc_meta(store_dir: str, cc_path: str, target_flag: str = "") -> (str, str, str, CcTrust) needs { std.os.Libc } fails { EmitFault } {
+    probe_cc_meta_with(store_dir, cc_path, true, .Explicit { flag: target_flag.clone() })?
 }
 
 /// The probe cache skips both clang children on a hit. Under `Remember` and `Dirty`, the
@@ -496,13 +647,13 @@ priv fn probe_cc_meta(store_dir: str, cc_path: str) -> (str, str, str) needs { s
 /// or thin Mach-O 64 `LC_UUID` when present (trusted-toolchain contract: post-link in-place
 /// patching preserving the embedded ID requires `BLOOD_VERIFY=1` / `full`), falling back to
 /// `ToolMemo` plus full-file unkeyed BLAKE3 otherwise; under `Verify` (`1` / `full`),
-/// embedded IDs and `ToolMemo` read/write are skipped and `cc-identity.v4.cache` is not read
-/// or written. The path selects a local probe; only normalized version, `tool_content` identity, target, flags
-/// and backend reach the object key.
+/// embedded IDs and `ToolMemo` read/write are skipped and `cc-identity.v5.cache` is not read
+/// or written. The path selects a local probe; only normalized version, `tool_content`
+/// identity, target, flags and backend reach the object key.
 priv fn probe_cc_cached(store_dir: str, cc_path: str, purpose: blood.drive_core.EmitPurpose) -> CcIdentity needs { std.os.Libc } fails { EmitFault } {
-    let (path, version, target) = probe_cc_meta(store_dir, cc_path)?
+    let (path, version, target, trust) = probe_cc_meta_with(store_dir, cc_path, true, .FromProbedTarget)?
     let resolved = cc_cpu_override_for(path, target)
     let lto = cc_lto_policy_with_raw(cc_path, path, target, purpose, .Executable, .None)
     let flags = cc_identity_flags_resolved_with(purpose, target, resolved, lto, blood.drive_core.env_text(MACOS_DEPLOYMENT_TARGET_ENV))
-    CcIdentity { version, target, flags }
+    CcIdentity { version, target, flags, trust }
 }
