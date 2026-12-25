@@ -75,7 +75,7 @@ priv struct StreamDeadline {
 }
 
 /// Owned underlying transport for one `HttpStream`. `Closed` allows `next_chunk` / `next_sse` /
-/// `for_each_*` to release the socket or `TlsStream` immediately upon EOF, cancellation, or error
+/// `for_each_*` to release the socket or `TlsStream` immediately upon EOF, cancellation, or terminal error
 /// while the linear `HttpStream` handle remains inspectable until the caller calls `close`.
 priv enum StreamTransport {
     Closed,
@@ -94,8 +94,11 @@ priv enum StreamTransport {
 ///
 /// Inspect status and headers immediately after opening (non-2xx and 3xx responses are returned
 /// rather than turned into errors). Consume the stream via `HttpStream.close(move s)` on every
-/// path; underlying transports are also closed eagerly on clean EOF, cancellation, timeout, or
-/// protocol error.
+/// path; underlying transports are also closed eagerly on clean EOF, cancellation, `total_ms`
+/// timeout, or protocol/transport error. On `next_chunk` and `next_sse`, `TimeoutPhase.Idle`
+/// leaves the stream open and buffered state intact so callers can poll again or close it;
+/// `for_each_sse` and `read_all_*` still close on `TimeoutPhase.Idle` because they drop local
+/// parser or output state.
 pub linear struct HttpStream {
     priv transport: StreamTransport,
     priv head: ReplyHead,
@@ -343,25 +346,14 @@ priv fn stream_enrich_tls_connect_err(
     stream_enrich_tls_err(method, url, move err, deadline)
 }
 
-priv fn stream_io_err(
-    method: Method,
-    url: str,
-    err: std.sys.IoError,
-    deadline: Option<StreamDeadline>,
-) -> ClientError {
-    match err.kind {
-        std.sys.IoKind.TimedOut => {
-            let phase: TimeoutPhase = match deadline {
-                .Some(d) => d.phase,
-                .None => TimeoutPhase.Idle,
-            }
-            stream_req_err(method, url, RequestError.Timeout { phase })
-        },
-        _ => if client_fetch_is_connect_io(err) {
-            stream_req_err(method, url, RequestError.Connect { detail: std.text.show(err) })
-        } else {
-            stream_req_err(method, url, RequestError.Transport { detail: std.text.show(err) })
-        },
+/// Maps a non-blocking socket or poller syscall error onto `ClientError`. Wait expiry is reported
+/// via `EAGAIN` / `Poll.wait` returning `0` and `stream_wait_slice`, so `IoKind.TimedOut`
+/// (`ETIMEDOUT`) here is a fatal transport failure, not a resumable `TimeoutPhase.Idle`.
+priv fn stream_io_err(method: Method, url: str, err: std.sys.IoError) -> ClientError {
+    if client_fetch_is_connect_io(err) {
+        stream_req_err(method, url, RequestError.Connect { detail: std.text.show(err) })
+    } else {
+        stream_req_err(method, url, RequestError.Transport { detail: std.text.show(err) })
     }
 }
 
@@ -432,7 +424,7 @@ priv fn stream_wait_fd(
         } catch {
             err => {
                 stream_check_cancel(cancel, method, url)?
-                fail stream_io_err(method, url, err, deadline)
+                fail stream_io_err(method, url, err)
             },
         }
         interest = want
@@ -449,7 +441,7 @@ priv fn stream_wait_fd(
         } catch {
             err => {
                 stream_check_cancel(cancel, method, url)?
-                fail stream_io_err(method, url, err, deadline)
+                fail stream_io_err(method, url, err)
             },
         }
         stream_check_cancel(cancel, method, url)?
@@ -486,7 +478,7 @@ priv fn stream_write_fd(
                     Option.None
                 } else {
                     stream_check_cancel(cancel, method, url)?
-                    fail stream_io_err(method, url, err, deadline)
+                    fail stream_io_err(method, url, err)
                 }
             },
         }
@@ -550,7 +542,7 @@ priv fn stream_read_fd(
                     Option.None
                 } else {
                     stream_check_cancel(cancel, method, url)?
-                    fail stream_io_err(method, url, err, deadline)
+                    fail stream_io_err(method, url, err)
                 }
             },
         }
@@ -1525,7 +1517,9 @@ priv fn stream_fill_body_inner(
             got
         },
         .Err(error) => {
-            stream_finish_discard(mut s)
+            if !(error is .Request { kind: .Timeout { phase: .Idle }, .. }) {
+                stream_finish_discard(mut s)
+            }
             fail error
         },
     }
@@ -1598,8 +1592,10 @@ priv fn stream_next_sse_inner(
 
 /// Pulls the next decoded response body chunk (at most `read_chunk_bytes`), or `None` at clean EOF
 /// or after `abort`/cancel/error. Enforces `total_ms` and the enclosing native task cancellation
-/// scope (`std.tasks.scope_cancelled`) before delivering buffered bytes, and immediately closes the
-/// underlying transport and discards pending buffers upon EOF, timeout, cancel, or error.
+/// scope (`std.tasks.scope_cancelled`) before delivering buffered bytes. Immediately closes the
+/// underlying transport and discards pending buffers upon EOF, `TimeoutPhase.Total`, cancel, or
+/// other terminal error; `RequestError.Timeout { phase: TimeoutPhase.Idle }` leaves `s` open with
+/// buffered and framing-decoder state intact so callers can poll again (or call `abort`/`close`).
 pub fn HttpStream.next_chunk(mut s: HttpStream) -> Option<Vec<u8>> from {}
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { ClientError } {
@@ -1621,7 +1617,9 @@ pub fn HttpStream.next_chunk_with_cancel(
 /// Pulls the next parsed WHATWG §9.2.6 SSE event using `parser`, or `None` at clean EOF.
 /// Enforces `total_ms` and the enclosing native task cancellation scope before delivering buffered events. If `parser.cancelled` is already `true`
 /// (for example after `SseParser.feed` returned `false`), closes and finishes `s` and returns
-/// `None` immediately without reading the transport.
+/// `None` immediately without reading the transport. Like `next_chunk`, `TimeoutPhase.Idle` leaves
+/// `s` open and preserves `parser`'s partial-event state so callers can poll again with the same
+/// `parser` (or call `abort`/`close`).
 pub fn HttpStream.next_sse(mut s: HttpStream, mut parser: SseParser) -> Option<SseEvent> from {}
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { ClientError } {
@@ -1662,13 +1660,18 @@ pub fn HttpStream.close(move s: HttpStream) needs { http.Tls, std.sys.Net, std.s
 }
 
 /// Streams parsed SSE events from `s` to `on_event` until EOF or `on_event` returns `false`.
+/// Closes `s`'s underlying transport on any error (including `TimeoutPhase.Idle`) because the
+/// internal `SseParser` is discarded; use `HttpStream.next_sse` to poll across idle timeouts.
 @inline
 pub fn HttpStream.for_each_sse(mut s: HttpStream, on_event: |SseEvent| -> bool)
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { ClientError } {
     let parser: SseParser = SseParser.new()
     loop {
-        let .Some(ev) = s.next_sse(mut parser)? else { break () }
+        let next: Option<SseEvent> = try { s.next_sse(mut parser)? } catch {
+            err => { s.abort(); fail move err },
+        }
+        let .Some(ev) = next else { break () }
         if !on_event(ev) {
             s.abort()
             break ()
@@ -1685,7 +1688,10 @@ pub fn HttpStream.for_each_sse_with_cancel(
 ) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { ClientError } {
     let parser: SseParser = SseParser.new()
     loop {
-        let .Some(ev) = s.next_sse_with_cancel(mut parser, cancel)? else { break () }
+        let next: Option<SseEvent> = try { s.next_sse_with_cancel(mut parser, cancel)? } catch {
+            err => { s.abort(); fail move err },
+        }
+        let .Some(ev) = next else { break () }
         if !on_event(ev) {
             s.abort()
             break ()
@@ -1837,6 +1843,7 @@ priv fn stream_read_all_bytes_inner(
             stream_fill_body_inner(mut s, cancel, .Some(StreamReadBudget { max_add: rem, cap }))?
         } catch {
             err => {
+                if !s.finished { stream_finish_discard(mut s) }
                 stream_check_cancel(cancel, s.req_method, s.req_url)?
                 fail move err
             },
