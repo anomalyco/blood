@@ -521,6 +521,7 @@ while IFS= read -r f; do
       ;;
     compiler/eval/interp.blood) pick "compiler/eval/budget_tests.blood"; pick "compiler/eval/interp_edges_tests.blood"; pick "compiler/eval/value_gc_tests.blood" ;;
     compiler/eval/vm_exec.blood) pick "compiler/eval/audit_soundness_vm_tests.blood"; pick "compiler/eval/value_gc_tests.blood" ;;
+    compiler/eval/vm_fibers.blood|compiler/eval/vm_fibers/tape.blood) pick "compiler/eval/value_gc_tests.blood" ;;
     # Keep meta_adapt_tests.blood and meta_adapt_guard_tests.blood selected for
     # meta_adapt.blood and meta_adapt/*.blood (stem matching omits
     # meta_adapt_guard_tests.blood); nested test edits skip this mapping.

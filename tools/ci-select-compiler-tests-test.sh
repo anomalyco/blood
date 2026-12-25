@@ -1368,6 +1368,8 @@ put_file r35 compiler/eval/interp_scalar_tests.blood 'test "sc" {}'
 put_file r35 compiler/eval/vm_exec_tests.blood 'test "ve" {}'
 put_file r35 compiler/eval/interp_seq_bytes_tests.blood 'test "sb" {}'
 put_file r35 compiler/eval/interp_seq_place_tests.blood 'test "sp" {}'
+put_file r35 compiler/eval/vm_fibers.blood 'fn vm_fibers() -> u32 { 1 }'
+put_file r35 compiler/eval/vm_fibers/tape.blood 'fn tape() -> u32 { 1 }'
 put_file r35 compiler/eval/value_gc_tests.blood 'test "vg" {}'
 put_file r35 compiler/eval/value_view_tests.blood 'test "v" {}'
 put_file r35 compiler/eval/vm_fibers_tests.blood 'test "f" {}'
@@ -1425,6 +1427,18 @@ check_select r35 "compiler/eval/vm_exec.blood selects audit_soundness_vm_tests, 
 compiler/eval/audit_soundness_vm_tests.blood
 compiler/eval/value_gc_tests.blood
 compiler/eval/vm_exec_tests.blood
+EOF
+put_file r35 compiler/eval/vm_fibers.blood 'fn vm_fibers() -> u32 { 2 }'
+commit_all r35 edit-vm-fibers
+check_select r35 "compiler/eval/vm_fibers.blood selects value_gc and vm_fibers tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/eval/value_gc_tests.blood
+compiler/eval/vm_fibers_tests.blood
+EOF
+put_file r35 compiler/eval/vm_fibers/tape.blood 'fn tape() -> u32 { 2 }'
+commit_all r35 edit-vm-fibers-tape
+check_select r35 "compiler/eval/vm_fibers/tape.blood selects value_gc and vm_fibers tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/eval/value_gc_tests.blood
+compiler/eval/vm_fibers_tests.blood
 EOF
 put_file r35 compiler/eval/meta_adapt.blood 'fn meta_adapt() -> u32 { 2 }'
 commit_all r35 edit-meta-adapt
