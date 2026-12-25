@@ -1,0 +1,944 @@
+/// Incremental-vs-fresh world model, isolated child environments, workspace tree edits,
+/// and per-workspace snapshot materialization for `diff-fuzz --incremental`.
+namespace diff_fuzz
+
+priv const MAX_INCREMENTAL_CHAINS: u64 = 1000
+priv const MAX_INCREMENTAL_CHAIN_STEPS: u64 = 256
+priv const MAX_REPLAY_SLEEP_NS: i64 = 60_000_000_000
+
+/// Cache-bypass and verification knobs stripped from `.Fresh` (and from `.Cold` except
+/// `BLOOD_QUERY_V2_COLD=1`) so the fresh oracle stays strictly bypass-free.
+priv const ORACLE_BYPASS_ENV_KEYS: [str; 6] = [
+    "BLOOD_QUERY_V2_COLD",
+    "BLOOD_QUERY_V2_STRICT",
+    "BLOOD_VERIFY",
+    "BLOOD_DEV_FRESH",
+    "BLOOD_NO_VERDICT_CACHE",
+    "BLOOD_RT_NOCACHE",
+]
+
+@derive(Copy, Eq)
+priv enum OracleMode {
+    Fresh
+    Cold
+    Both
+}
+
+priv fn parse_oracle_mode(raw: str) -> OracleMode fails { Problem } {
+    let trimmed = raw.trim()
+    if trimmed == "fresh" { return .Fresh }
+    if trimmed == "cold" { return .Cold }
+    if trimmed == "both" { return .Both }
+    fail Problem { message: "unknown --oracle '$raw' (expected fresh, cold, or both)" }
+}
+
+priv fn oracle_mode_name(mode: OracleMode) -> str {
+    match mode {
+        .Fresh => "fresh"
+        .Cold => "cold"
+        .Both => "both"
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ArmKind {
+    Warm
+    Fresh
+    Cold
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum ObjectCacheMode {
+    SharedDir
+    DefaultRoot
+    Disabled
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum CacheRootMode {
+    Explicit
+    XdgOnly
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum DaemonMode {
+    Off
+    On
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum WriteMode {
+    Normal
+    Backdate
+    InplaceSameMtime
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum LibKind {
+    Cdylib
+    Staticlib
+}
+
+priv fn lib_kind_name(kind: LibKind) -> str {
+    match kind {
+        .Cdylib => "cdylib"
+        .Staticlib => "staticlib"
+    }
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum StepAction {
+    WipeWorkspaceStore
+    WipeLocalAndHostObjects
+    RemoveOutput
+    RemoveHeader
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum StepExpect {
+    /// Compiler exits `code(0)` and any built binary/driver exits with a normal `code(N)`.
+    Succeed
+    /// Compiler exits `code(0)` and the built binary traps (`blood trap:` on stderr, non-zero exit).
+    RuntimeTrap
+    /// Compiler exits with a normal non-zero `code(N)` (no signal/timeout) and emits diagnostics.
+    CompileFail
+    /// `blood test` exits with a normal non-zero `code(N)`, `parsed_ok == false`, `failed > 0`,
+    /// `refused == 0`, and no `Crash` verdict.
+    TestFail
+    /// `blood lint --json` produces a parsed report whose exit matches `lint_warnings` (0 or 1).
+    LintReport
+    /// `blood run` exits with a normal `code(N)` matching `expected_exit` (no signal/timeout).
+    RunExit
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum CompareMode {
+    Skip
+    Compare
+    CompareAndDifferFrom(u64)
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum CacheCheck {
+    Any
+    ForbidCached
+    RequireCached(u64)
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum HitCheck {
+    Any
+    RequireSameOutput
+    RequireNewOutput
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum CacheRoutingCheck {
+    HomeEmpty
+    HomeAndXdgEmpty
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum HostRequirement {
+    Any
+    Posix
+    CCompiler
+    LinuxX64
+}
+
+@derive(Copy, Eq)
+priv enum BisectMode {
+    Off
+    On
+}
+
+@derive(Copy, Eq)
+priv enum ShrinkMode {
+    Off
+    On
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum ByteCheckMode {
+    Report
+    Strict
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum TimeoutPhase {
+    Compiler
+    Executable
+    DriverCompile
+    DriverRun
+    TestCase
+}
+
+priv fn timeout_phase_name(phase: TimeoutPhase) -> str {
+    match phase {
+        .Compiler => "compiler"
+        .Executable => "executable"
+        .DriverCompile => "driver_compile"
+        .DriverRun => "driver_run"
+        .TestCase => "test_case"
+    }
+}
+
+@derive(Copy, Eq)
+priv enum CacheLayer {
+    WorkspaceStore
+    HostObjects
+    ObjectReceipts
+    LocalObjects
+    LocalAndHostObjects
+    FinishedProducts
+    PlanSidecars
+    QueryCache
+    SourcesStat
+    TestVerdicts
+    TestRuns
+    TestVerdictsAndRuns
+    RunCache
+    ToolchainCache
+    ThinLto
+    AllCaches
+    QueryColdEnv
+    DevFreshEnv
+}
+
+priv fn cache_layer_name(layer: CacheLayer) -> str {
+    match layer {
+        .WorkspaceStore => "workspace_store"
+        .HostObjects => "host_objects"
+        .ObjectReceipts => "object_receipts"
+        .LocalObjects => "local_objects"
+        .LocalAndHostObjects => "local_and_host_objects"
+        .FinishedProducts => "finished_products"
+        .PlanSidecars => "plan_sidecars"
+        .QueryCache => "query_cache"
+        .SourcesStat => "sources_stat"
+        .TestVerdicts => "test_verdicts"
+        .TestRuns => "test_runs"
+        .TestVerdictsAndRuns => "test_verdicts_and_runs"
+        .RunCache => "run_cache"
+        .ToolchainCache => "toolchain_cache"
+        .ThinLto => "thinlto"
+        .AllCaches => "all_caches"
+        .QueryColdEnv => "query_cold_env"
+        .DevFreshEnv => "dev_fresh_env"
+    }
+}
+
+@derive(std.Json, Eq)
+priv struct FileEntry {
+    priv path: str
+    priv content: str
+}
+
+priv fn file_entry(path: str, content: str) -> FileEntry {
+    FileEntry { path: path.clone(), content: content.clone() }
+}
+
+@derive(std.Json, Eq)
+priv enum EnvEdit {
+    Set { key: str, value: str }
+    Unset(str)
+}
+
+@derive(Eq)
+priv enum TreeEdit {
+    Keep
+    Replace(Vec<FileEntry>)
+    Patch { writes: Vec<FileEntry>, deletes: Vec<str> }
+}
+
+@derive(std.Json, Eq)
+priv enum StepVerb {
+    Build { entry: str, args: Vec<str>, output_name: str }
+    BuildLib { entry: str, kind: LibKind, args: Vec<str>, output_name: str, header_name: str, driver_c: str }
+    Test(Vec<str>)
+    Run(Vec<str>)
+    Check(Vec<str>)
+    Lint(Vec<str>)
+}
+
+priv fn step_verb_name(verb: StepVerb) -> str {
+    match verb {
+        .Build => "build"
+        .BuildLib => "build_lib"
+        .Test => "test"
+        .Run => "run"
+        .Check => "check"
+        .Lint => "lint"
+    }
+}
+
+priv struct EditStep {
+    priv label: str
+    priv workspace: str = "ws"
+    priv tree: TreeEdit = .Keep
+    priv write_mode: WriteMode = .Normal
+    priv pre_sleep: Option<std.time.Duration> = .None
+    priv actions: Vec<StepAction> = []
+    priv verb: StepVerb
+    /// Shared compile-input environment edits applied to warm and oracle arms (bypass knobs are
+    /// still stripped from `.Fresh` and `.Cold`).
+    priv env: Vec<EnvEdit> = []
+    /// Warm-only environment edits (such as cache-bypass knobs or alternate warm cache roots).
+    priv warm_env: Vec<EnvEdit> = []
+    priv object_cache: ObjectCacheMode = .SharedDir
+    priv cache_root: CacheRootMode = .Explicit
+    priv daemon: DaemonMode = .Off
+    priv expect: StepExpect = .Succeed
+    priv expected_exit: Option<u8> = .None
+    /// Exit code signaling an unmet fixture precondition (reported as `FIXTURE_WARN`, never
+    /// `MISMATCH`, even if only the warm arm returns it).
+    priv precondition_exit: Option<u8> = .None
+    priv compare: CompareMode = .Skip
+    priv cache_check: CacheCheck = .Any
+    priv hit_check: HitCheck = .Any
+    priv routing_check: Option<CacheRoutingCheck> = .None
+}
+
+priv struct HistoryCase {
+    priv id: str
+    priv family: str
+    priv description: str
+    priv requirement: HostRequirement = .Any
+    priv steps: Vec<EditStep>
+}
+
+@derive(Copy, Eq)
+priv enum HostPlatform {
+    LinuxX64
+    Other
+}
+
+@derive(Copy, Eq)
+priv enum OutputFormat {
+    Text
+    Json
+}
+
+priv struct HostTools {
+    priv compiler: str
+    priv self_binary: str = "diff-fuzz"
+    priv std_store: str
+    priv c_compiler: str
+    priv path_env: str
+    priv platform: HostPlatform
+}
+
+priv struct IncrementalConfig {
+    priv tools: HostTools
+    priv oracle: OracleMode
+    priv bisect: BisectMode
+    priv shrink: ShrinkMode
+    priv byte_check: ByteCheckMode
+    priv output_format: OutputFormat
+    priv max_shrink_steps: u64
+    priv blood_jobs: u64
+    priv timeout_sec: u64
+    priv seed: u64
+}
+
+priv struct SlotDirs {
+    priv root: str
+    priv home: str
+    priv xdg: str
+    priv blood_cache: str
+    priv objects: str
+    priv packages: str
+    priv temp: str
+    priv runtime: str
+    priv outputs: str
+}
+
+/// Cache roots derived directly from a step's resolved child environment (the single source of
+/// truth for routing checks, store discovery, and cache-layer ablation).
+@derive(Eq)
+priv struct EffectiveCacheRoots {
+    priv home: str
+    priv xdg: str
+    priv blood_cache: Option<str>
+    priv objects: Option<str>
+}
+
+priv struct PathContext {
+    priv slot: str
+    priv workspace: str
+    priv output: str
+    priv header: str
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum ReceiptKind {
+    Absent
+    Check
+    Test
+    Lint
+    Malformed
+}
+
+priv fn receipt_kind_name(kind: ReceiptKind) -> str {
+    match kind {
+        .Absent => "absent"
+        .Check => "check"
+        .Test => "test"
+        .Lint => "lint"
+        .Malformed => "malformed"
+    }
+}
+
+@derive(std.Json, Eq)
+priv struct Observation {
+    priv verb: str = ""
+    priv command_exit: str = ""
+    priv timeout: Option<TimeoutPhase> = .None
+    priv receipt_kind: ReceiptKind = .Absent
+    priv parsed_ok: Option<bool> = .None
+    priv command_stdout: str = ""
+    priv command_stderr: str = ""
+    priv diagnostics: Vec<str> = []
+    priv run_exit: str = ""
+    priv run_stdout: str = ""
+    priv run_stderr: str = ""
+    priv driver_compile_exit: str = ""
+    priv header_text: str = ""
+    priv artifact_hash: str = ""
+    priv passed: u64 = 0
+    priv failed: u64 = 0
+    priv skipped: u64 = 0
+    priv refused: u64 = 0
+    priv cached: u64 = 0
+    priv executed: u64 = 0
+    priv test_policy: str = ""
+    priv test_verdicts: Vec<str> = []
+    priv exclusions: Vec<str> = []
+    priv refusals: Vec<str> = []
+    priv lint_count: u64 = 0
+    priv lint_warnings: u64 = 0
+    priv lint_advice: u64 = 0
+    priv lint_findings: Vec<str> = []
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum CaseStatus {
+    Pass
+    Mismatch
+    OracleDiff
+    FixtureWarn
+    Skipped
+    Error
+}
+
+priv fn case_status_name(status: CaseStatus) -> str {
+    match status {
+        .Pass => "PASS"
+        .Mismatch => "MISMATCH"
+        .OracleDiff => "ORACLE_DIFF"
+        .FixtureWarn => "FIXTURE_WARN"
+        .Skipped => "SKIPPED"
+        .Error => "ERROR"
+    }
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum AblationStatus {
+    Fixed
+    StillFails
+    NoTarget
+    Invalid
+    ControlFailed
+    Error
+}
+
+@derive(std.Json, Eq)
+priv struct AblationRecord {
+    priv layer: str
+    priv status: AblationStatus
+    priv detail: str
+}
+
+@derive(std.Json, Eq)
+priv struct StepMismatch {
+    priv step_index: u64
+    priv step_label: str
+    priv diffs: Vec<str>
+    priv cold_vs_fresh: Vec<str> = []
+    priv warm: Observation
+    priv oracle: Observation
+}
+
+@derive(std.Json, Eq)
+priv struct CaseResult {
+    priv id: str
+    priv family: str
+    priv status: CaseStatus
+    priv compared_steps: u64 = 0
+    priv elapsed_ms: u64 = 0
+    priv skip_reason: str = ""
+    priv error: str = ""
+    priv fixture_issues: Vec<str> = []
+    priv byte_diffs: Vec<str> = []
+    priv oracle_diffs: Vec<str> = []
+    priv mismatches: Vec<StepMismatch> = []
+    priv ablations: Vec<AblationRecord> = []
+    priv original_steps: u64 = 0
+    priv shrunk_steps: u64 = 0
+    priv shrink_probes: u64 = 0
+    priv kept_step_indices: Vec<u64> = []
+    priv repro_dir: str = ""
+}
+
+@derive(std.Json, Eq)
+priv struct IncrementalSummary {
+    priv compiler: str
+    priv oracle: str
+    priv seed: u64
+    priv total: u64
+    priv passed: u64
+    priv mismatched: u64
+    priv oracle_diffs: u64
+    priv fixture_warnings: u64
+    priv skipped: u64
+    priv errors: u64
+    priv compared_steps: u64
+    priv byte_diffs: u64
+    priv elapsed_ms: u64
+    priv repro_dir: str
+    priv results: Vec<CaseResult>
+}
+
+/// Fixed past timestamp (2023-11-14T22:13:20Z) used by `WriteMode.Backdate` to place files well
+/// outside any recent-mtime guard window without sleeping.
+priv const BACKDATE_NS: i64 = 1_700_000_000_000_000_000
+
+priv const SLOT_HOME: str = "h"
+priv const SLOT_XDG: str = "x"
+priv const SLOT_BLOOD_CACHE: str = "c"
+priv const SLOT_OBJECTS: str = "o"
+priv const SLOT_PACKAGES: str = "p"
+priv const SLOT_TEMP: str = "t"
+priv const SLOT_RUNTIME: str = "r"
+priv const SLOT_OUTPUTS: str = "u"
+
+/// Single source of truth for per-slot subdirectories, shared by [[slot_dirs_for]],
+/// [[create_slot_dirs]], and replay workspace/cache-root collision checks.
+priv const SLOT_SUBDIRS: [str; 8] = [
+    SLOT_HOME,
+    SLOT_XDG,
+    SLOT_BLOOD_CACHE,
+    SLOT_OBJECTS,
+    SLOT_PACKAGES,
+    SLOT_TEMP,
+    SLOT_RUNTIME,
+    SLOT_OUTPUTS,
+]
+
+priv fn is_reserved_slot_name(name: str) -> bool {
+    slice_contains_str(SLOT_SUBDIRS, name)
+}
+
+priv fn slot_dirs_for(root: str) -> SlotDirs {
+    SlotDirs {
+        root: root.clone(),
+        home: std.path.join(root, SLOT_HOME),
+        xdg: std.path.join(root, SLOT_XDG),
+        blood_cache: std.path.join(root, SLOT_BLOOD_CACHE),
+        objects: std.path.join(root, SLOT_OBJECTS),
+        packages: std.path.join(root, SLOT_PACKAGES),
+        temp: std.path.join(root, SLOT_TEMP),
+        runtime: std.path.join(root, SLOT_RUNTIME),
+        outputs: std.path.join(root, SLOT_OUTPUTS),
+    }
+}
+
+priv fn create_slot_dirs(root: str) -> SlotDirs needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree(root)?
+    std.sys.Fs.create_dir_mode(root, 0o700)?
+    for leaf in SLOT_SUBDIRS {
+        std.sys.Fs.create_dir_mode(std.path.join(root, leaf), 0o700)?
+    }
+    slot_dirs_for(root)
+}
+
+priv fn step_output_name(verb: StepVerb) -> str {
+    match verb {
+        .Build { output_name, .. } => output_name.clone()
+        .BuildLib { output_name, .. } => output_name.clone()
+        .Test | .Run | .Check | .Lint => ""
+    }
+}
+
+priv fn step_header_name(verb: StepVerb) -> str {
+    match verb {
+        .BuildLib { header_name, .. } => header_name.clone()
+        .Build | .Test | .Run | .Check | .Lint => ""
+    }
+}
+
+priv fn expand_placeholders(text: str, context: PathContext) -> str {
+    text.replace("{SLOT}", context.slot)
+        .replace("{WS}", context.workspace)
+        .replace("{OUT}", context.output)
+        .replace("{HDR}", context.header)
+}
+
+priv fn env_lookup(entries: [(str, str)], key: str) -> Option<str> {
+    for (entry_key, entry_value) in entries {
+        if entry_key == key { return .Some(entry_value.clone()) }
+    }
+    .None
+}
+
+/// Matches `blood.drive_core.env_value_disabled` (`compiler/drive_core/host.blood`): exact
+/// lowercase `"0"`, `"off"`, or `"none"` after trimming. Blank values return `false` and mean
+/// default/unset (per `compiler/emit/cc/objcache.blood`). Replay never accepts raw
+/// `BLOOD_OBJ_CACHE` overrides; callers use `ObjectCacheMode` instead.
+priv fn is_disabled_cache_value(raw: str) -> bool {
+    let trimmed = raw.trim()
+    trimmed == "0" || trimmed == "off" || trimmed == "none"
+}
+
+priv fn effective_cache_roots(entries: [(str, str)]) -> EffectiveCacheRoots {
+    let home = env_lookup(entries, "HOME") ?? ""
+    let xdg = env_lookup(entries, "XDG_CACHE_HOME") ?? ""
+    let blood_cache: Option<str> = match env_lookup(entries, "BLOOD_CACHE_DIR") {
+        .Some(value) if value.trim().len() > 0 => .Some(value)
+        _ => .None
+    }
+    let objects: Option<str> = match env_lookup(entries, "BLOOD_OBJ_CACHE") {
+        .Some(value) if value.trim().len() > 0 && !is_disabled_cache_value(value) => .Some(value)
+        _ => .None
+    }
+    EffectiveCacheRoots { home, xdg, blood_cache, objects }
+}
+
+priv fn record_effective_roots(mut seen: Vec<EffectiveCacheRoots>, roots: EffectiveCacheRoots) {
+    if !seen.contains(roots) {
+        seen.push(roots.clone())
+    }
+}
+
+priv fn set_env_entry(mut entries: Vec<(str, str)>, key: str, value: str) {
+    for index in 0..entries.len() {
+        if entries[index].0 == key {
+            entries[index] = (key.clone(), value.clone())
+            return
+        }
+    }
+    entries.push((key.clone(), value.clone()))
+}
+
+priv fn remove_env_entry(mut entries: Vec<(str, str)>, key: str) {
+    let kept: Vec<(str, str)> = Vec.with_capacity(entries.len())
+    for (entry_key, entry_value) in entries {
+        if entry_key != key {
+            kept.push((entry_key.clone(), entry_value.clone()))
+        }
+    }
+    entries = kept
+}
+
+priv fn apply_env_edits(mut pairs: Vec<(str, str)>, edits: [EnvEdit], context: PathContext) {
+    for edit in edits {
+        match edit {
+            .Set { key, value } => set_env_entry(mut pairs, key, expand_placeholders(value, context))
+            .Unset(key) => remove_env_entry(mut pairs, key)
+        }
+    }
+}
+
+priv fn format_env_pairs(pairs: [(str, str)]) -> Vec<str> {
+    let formatted: Vec<str> = Vec.with_capacity(pairs.len())
+    for (key, value) in pairs {
+        formatted.push("$key=$value")
+    }
+    formatted
+}
+
+/// Builds the ordered `(key, value)` replacement child environment used for `execute_step_with_env`,
+/// daemon status/stop queries, and effective cache-root resolution, so no ambient host `BLOOD_*`,
+/// `HOME`, `XDG_*`, `CC`, or cache variable leaks into any arm.
+priv fn build_isolated_env_pairs(
+    config: IncrementalConfig,
+    dirs: SlotDirs,
+    context: PathContext,
+    step: EditStep,
+    arm: ArmKind,
+) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    set_env_entry(mut pairs, "PATH", config.tools.path_env)
+    set_env_entry(mut pairs, "LANG", "C.UTF-8")
+    set_env_entry(mut pairs, "LC_ALL", "C.UTF-8")
+    set_env_entry(mut pairs, "HOME", dirs.home)
+    set_env_entry(mut pairs, "XDG_CACHE_HOME", dirs.xdg)
+    if step.cache_root is .Explicit {
+        set_env_entry(mut pairs, "BLOOD_CACHE_DIR", dirs.blood_cache)
+    }
+    set_env_entry(mut pairs, "TMPDIR", dirs.temp)
+    set_env_entry(mut pairs, "XDG_RUNTIME_DIR", dirs.runtime)
+    set_env_entry(mut pairs, "BLOOD_JOBS", "${config.blood_jobs}")
+    if config.tools.std_store.len() > 0 {
+        set_env_entry(mut pairs, "BLOOD_STD_STORE", config.tools.std_store)
+    }
+    // `ObjectCacheMode.Disabled` is a warm-only intervention; oracle arms always get their own
+    // fresh empty object-cache directory (or the default root) with no `BLOOD_OBJ_CACHE=0` bypass.
+    match step.object_cache {
+        .SharedDir => set_env_entry(mut pairs, "BLOOD_OBJ_CACHE", dirs.objects)
+        .Disabled => {
+            if arm is .Warm {
+                set_env_entry(mut pairs, "BLOOD_OBJ_CACHE", "0")
+            } else {
+                set_env_entry(mut pairs, "BLOOD_OBJ_CACHE", dirs.objects)
+            }
+        }
+        .DefaultRoot => ()
+    }
+    // Keep only daemon-allowlisted `BLOOD_*` variables on warm daemon steps so the client does not
+    // silently bypass the daemon into an in-process build. Non-daemon arms (including the fresh
+    // oracle) also set `BLOOD_PKG_CACHE`, `BLOOD_OFFLINE`, `BLOOD_TOOLCHAIN_AUTO`, and short
+    // worker idle timeouts; daemon fixtures have zero external dependencies, so this asymmetry
+    // does not alter compilation inputs.
+    if step.daemon is .On && arm is .Warm {
+        set_env_entry(mut pairs, "BLOOD_DAEMON", "1")
+        set_env_entry(mut pairs, "BLOOD_DAEMON_IDLE_MS", "15000")
+    } else {
+        set_env_entry(mut pairs, "BLOOD_PKG_CACHE", dirs.packages)
+        set_env_entry(mut pairs, "BLOOD_OFFLINE", "1")
+        set_env_entry(mut pairs, "BLOOD_TOOLCHAIN_AUTO", "0")
+        set_env_entry(mut pairs, "BLOOD_WORKER_IDLE_MS", "3000")
+        set_env_entry(mut pairs, "BLOOD_COMPTIME_IDLE_MS", "3000")
+        set_env_entry(mut pairs, "BLOOD_DAEMON", "0")
+    }
+    apply_env_edits(mut pairs, step.env.view_of(), context)
+    match arm {
+        .Warm => apply_env_edits(mut pairs, step.warm_env.view_of(), context)
+        .Fresh | .Cold => {
+            for key in ORACLE_BYPASS_ENV_KEYS {
+                remove_env_entry(mut pairs, key)
+            }
+            if env_lookup(pairs.view_of(), "BLOOD_OBJ_CACHE") is .Some(value) && is_disabled_cache_value(value) {
+                set_env_entry(mut pairs, "BLOOD_OBJ_CACHE", dirs.objects)
+            }
+            if arm is .Cold {
+                set_env_entry(mut pairs, "BLOOD_QUERY_V2_COLD", "1")
+            }
+            set_env_entry(mut pairs, "BLOOD_DAEMON", "0")
+            remove_env_entry(mut pairs, "BLOOD_DAEMON_IDLE_MS")
+        }
+    }
+    pairs
+}
+
+/// Environment variable and value set by an env-var [[CacheLayer]] ablation, if any.
+/// Both knobs are read via `blood.drive_core.env_is_one` (`== "1"`, `compiler/drive_core/host.blood`).
+priv fn env_ablation_override(layer: CacheLayer) -> Option<(str, str)> {
+    match layer {
+        .QueryColdEnv => .Some(("BLOOD_QUERY_V2_COLD", "1"))
+        .DevFreshEnv => .Some(("BLOOD_DEV_FRESH", "1"))
+        .WorkspaceStore | .HostObjects | .ObjectReceipts | .LocalObjects |
+        .LocalAndHostObjects | .FinishedProducts | .PlanSidecars | .QueryCache |
+        .SourcesStat | .TestVerdicts | .TestRuns | .TestVerdictsAndRuns |
+        .RunCache | .ToolchainCache | .ThinLto | .AllCaches => .None
+    }
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) ?? ""
+    if parent.len() > 0 {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+}
+
+priv fn write_workspace_file(full_path: str, content: str, mode: WriteMode) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_parent_dir(full_path)?
+    let bytes = std.bytes.of_str(content)
+    let exists = std.sys.Fs.exists(full_path)?
+    match mode {
+        .Normal => {
+            if exists && std.sys.Fs.read(full_path)? == bytes { return }
+            std.sys.Fs.write_atomic(full_path, bytes.view_of())?
+        }
+        .Backdate => {
+            std.sys.Fs.write_atomic(full_path, bytes.view_of())?
+            std.sys.Fs.set_times_nofollow(full_path, .Omit, .At(std.time.Timestamp { ns: BACKDATE_NS }))?
+        }
+        .InplaceSameMtime => {
+            if exists {
+                let previous = std.sys.Fs.stat(full_path)?
+                if previous.kind is .File {
+                    if std.sys.Fs.read(full_path)? == bytes { return }
+                    let fd = std.sys.Fs.open(full_path, .ReadWriteNoFollow)?
+                    defer { let _ = try std.sys.Fs.close(move fd) }
+                    std.sys.Fs.write_all(fd, bytes.view_of())?
+                    std.sys.Fs.truncate(fd, bytes.len())?
+                    std.sys.Fs.set_times_fd(fd, .Omit, .At(previous.modified))?
+                    return
+                }
+            }
+            std.sys.Fs.write_atomic(full_path, bytes.view_of())?
+        }
+    }
+}
+
+priv fn collect_relative_files(mut found: Vec<str>, slot_root: str, root: str, prefix: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    let current = if prefix.len() == 0 { root.clone() } else { std.path.join(root, prefix) }
+    let .Some(entries) = list_slot_dir_nofollow(slot_root, current)? else { return }
+    for entry in entries {
+        if prefix.len() == 0 && entry.name == ".blood" { continue }
+        let relative = if prefix.len() == 0 { entry.name.clone() } else { "$prefix/${entry.name}" }
+        match entry.kind {
+            .Dir => collect_relative_files(mut found, slot_root, root, relative)?
+            .File | .Symlink | .Other => found.push(relative)
+        }
+    }
+}
+
+priv fn prune_empty_dirs(slot_root: str, root: str, prefix: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    let current = if prefix.len() == 0 { root.clone() } else { std.path.join(root, prefix) }
+    let .Some(entries) = list_slot_dir_nofollow(slot_root, current)? else { return }
+    for entry in entries {
+        if prefix.len() == 0 && entry.name == ".blood" { continue }
+        if entry.kind is .Dir {
+            let relative = if prefix.len() == 0 { entry.name.clone() } else { "$prefix/${entry.name}" }
+            prune_empty_dirs(slot_root, root, relative)?
+            let child = std.path.join(root, relative)
+            if list_slot_dir_nofollow(slot_root, child)? is .Some(remaining) && remaining.len() == 0 {
+                let _ = remove_tree_if_present(slot_root, child)?
+            }
+        }
+    }
+}
+
+priv fn apply_tree_edit(
+    workspace_dir: str,
+    edit: TreeEdit,
+    mode: WriteMode,
+    context: PathContext,
+) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(workspace_dir)?
+    match edit {
+        .Keep => ()
+        .Replace(files) => {
+            let wanted = Set.new<str>()
+            for item in files {
+                let _ = wanted.insert(item.path.clone())
+            }
+            let existing: Vec<str> = []
+            collect_relative_files(mut existing, context.slot, workspace_dir, "")?
+            for relative in existing {
+                if !wanted.contains(relative) {
+                    let _ = remove_tree_if_present(context.slot, std.path.join(workspace_dir, relative))?
+                }
+            }
+            prune_empty_dirs(context.slot, workspace_dir, "")?
+            for item in files {
+                let expanded = expand_placeholders(item.content, context)
+                write_workspace_file(std.path.join(workspace_dir, item.path), expanded, mode)?
+            }
+        }
+        .Patch { writes, deletes } => {
+            for relative in deletes {
+                let target = std.path.join(workspace_dir, relative)
+                let _ = remove_tree_if_present(context.slot, target)?
+            }
+            prune_empty_dirs(context.slot, workspace_dir, "")?
+            for item in writes {
+                let expanded = expand_placeholders(item.content, context)
+                write_workspace_file(std.path.join(workspace_dir, item.path), expanded, mode)?
+            }
+        }
+    }
+}
+
+priv fn apply_edit_to_snapshot(mut snapshot: Map<str, str>, edit: TreeEdit) {
+    match edit {
+        .Keep => ()
+        .Replace(files) => {
+            snapshot.clear()
+            for item in files {
+                snapshot.insert(item.path.clone(), item.content.clone())
+            }
+        }
+        .Patch { writes, deletes } => {
+            for relative in deletes {
+                let _ = snapshot.remove(relative)
+            }
+            for item in writes {
+                snapshot.insert(item.path.clone(), item.content.clone())
+            }
+        }
+    }
+}
+
+priv fn snapshot_entries(snapshot: Map<str, str>) -> Vec<FileEntry> {
+    let keys = snapshot.keys()
+    keys.sort()
+    let entries: Vec<FileEntry> = Vec.with_capacity(keys.len())
+    for key in keys {
+        if snapshot.get_cloned(key) is .Some(content) {
+            entries.push(FileEntry { path: key.clone(), content })
+        }
+    }
+    entries
+}
+
+/// Converts every step's `TreeEdit` into a self-contained `TreeEdit.Replace` snapshot of that
+/// step's workspace so `ddmin` can drop arbitrary prefix steps while keeping every remaining step
+/// (and the final failing step's oracle tree) exact.
+priv fn materialize_steps(steps: [EditStep]) -> Vec<EditStep> {
+    let workspaces = Map.new<str, Map<str, str>>()
+    let out: Vec<EditStep> = Vec.with_capacity(steps.len())
+    for step in steps {
+        let current = workspaces.get_cloned(step.workspace) ?? Map.new<str, str>()
+        apply_edit_to_snapshot(mut current, step.tree)
+        let files = snapshot_entries(current)
+        workspaces.insert(step.workspace.clone(), current)
+        out.push(EditStep { tree: .Replace(files), ..step.clone() })
+    }
+    out
+}
+
+priv fn remap_compare_mode(mode: CompareMode, chosen: [u64], slot: u64) -> CompareMode {
+    match mode {
+        .Skip => .Skip
+        .Compare => .Compare
+        .CompareAndDifferFrom(earlier) => {
+            for candidate_slot in 0..slot {
+                if chosen[candidate_slot] == earlier {
+                    return .CompareAndDifferFrom(candidate_slot)
+                }
+            }
+            .Compare
+        }
+    }
+}
+
+priv fn select_steps_by_indices(materialized: [EditStep], chosen: [u64]) -> Vec<EditStep> {
+    let out: Vec<EditStep> = Vec.with_capacity(chosen.len())
+    for slot in 0..chosen.len() {
+        let step = materialized[chosen[slot]].clone()
+        step.compare = remap_compare_mode(step.compare, chosen, slot)
+        out.push(step)
+    }
+    out
+}
+
+priv fn select_materialized_steps(materialized: [EditStep], kept_prefix: [u64], fail_index: u64) -> Vec<EditStep> {
+    let chosen: Vec<u64> = Vec.with_capacity(kept_prefix.len() + 1)
+    for index in kept_prefix {
+        if index < fail_index {
+            chosen.push(index)
+        }
+    }
+    chosen.push(fail_index)
+    select_steps_by_indices(materialized, chosen.view_of())
+}
+
+priv fn workspace_snapshot_at(materialized: [EditStep], index: u64) -> Vec<FileEntry> {
+    match materialized[index].tree {
+        .Replace(files) => files.clone()
+        .Keep | .Patch => []
+    }
+}

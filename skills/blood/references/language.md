@@ -301,8 +301,9 @@ poisoned or locked, freeing a poisoned box first).
 
 ## Closures
 
-A closure is second-class: pass the literal directly as a call argument. It cannot be stored in a
-local or a field, and a closure literal cannot name a failure set (a closure *type* can only forward `fails E`).
+Pass a capturing closure straight to a call. Only a function or closure with no captures, `needs` or
+`fails` can be stored, as `fn(T) -> R` (call a field: `let run = job.run; run(2)`); wrap a generic one or
+one with `requires`: `{ x => f(x) }`. No literal can name a failure set (a type can only forward `fails E`).
 
 Canonical syntax (`v0.0.17`+) uses brace closures and arrow types; unambiguous legacy pipe literals
 (`|x| ...`), pipe/fat-arrow types (`|T| -> R`, `(T) => R`), and `ensures |r| cond` remain accepted.
@@ -329,15 +330,16 @@ Canonical syntax (`v0.0.17`+) uses brace closures and arrow types; unambiguous l
   (parenthesized headers without `-> R` such as `{ (x, y) => ... }` or `{ () => ... }`, and
   unparenthesized `{ x -> R => ... }`, are rejected). Inside brace-closure parameter types, `(A, B)`
   is always a tuple; use `->` for callback-typed parameters.
-- **Closure types:** Write `A -> B` for a single bare read-borrow parameter (right-associative:
-  `A -> B -> C` is `A -> (B -> C)`; use `(A -> B) -> C` to take a closure). Keep zero, multi, tuple,
-  and modified parameters parenthesized: `() -> R`, `(A, B) -> R`, `((A, B)) -> R`, `(mut T) -> R`,
-  `(move T) -> R`. Prefix `view` and `dyn` bind tighter than bare `->` (`view [T] -> R` is
-  `(view [T]) -> R`, `dyn Shape -> R` is `(dyn Shape) -> R`; write `view (A -> R)` to wrap the
-  closure), while `fn(A) -> B` is a function pointer (`fn(A) -> B -> C` is `fn(A) -> (B -> C)`).
-  Optional clauses appear in the order `from { ... }` then `fails E` (`A -> B from { x } fails E`),
-  attaching to the rightmost `->` without parens (write `A -> (B -> C) from { x } fails E` to attach
-  to the outer closure); unbraced `from x` remains on the enclosing `fn` signature.
+- **Closure types:** Write `A -> B` for one bare read-borrow parameter (right-associative:
+  `A -> B -> C` is `A -> (B -> C)`; `(A -> B) -> C` takes a closure). Parenthesize zero, multi,
+  tuple, and modified parameters: `() -> R`, `(A, B) -> R`, `((A, B)) -> R`, `(mut T) -> R`,
+  `(move T) -> R`. Prefix `view` binds tighter than bare `->` (`view [T] -> R` is
+  `(view [T]) -> R`; `view (A -> R)` wraps the closure); `dyn` parses tighter too (`dyn Shape -> R`
+  as `(dyn Shape) -> R`), but fails `unsupported_type` (no trait objects yet: use `enum`,
+  `<T: Trait>`, or `service` + `layer`). `fn(A) -> B` is a function pointer (`fn(A) -> B -> C` is
+  `fn(A) -> (B -> C)`). Optional `from { ... }` then `fails E` (`A -> B from { x } fails E`) bind
+  to the rightmost `->` (`A -> (B -> C) from { x } fails E` for the outer); unbraced `from x` stays
+  on the enclosing `fn`.
 
 When a callee accepts an inline callback forwarding `fails E` — such as
 `std.sync.Shared.with_mutex` (`-> R fails E`) or `try_with_mutex` (`-> Option<R> fails E`) — the
@@ -347,8 +349,7 @@ failing; `try_with_mutex` returns `.None` on contention and traps if poisoned. A
 callback parameter can also be passed directly to another compatible callback slot by view (for
 example,
 `fn ordered(mut xs: [u64], cmp: (u64, u64) -> std.Ordering fails E) fails E { xs.sort_by(cmp)? }`):
-pass `cmp` by view and forward `fails E` (propagating with `?`) through the wrapper. The
-restriction on storing a closure in a local or field still applies.
+pass `cmp` by view and forward `fails E` with `?`.
 
 ```blood
 fn twice<T>(x: T, f: T -> T from { f }) -> T { f(f(x)) }
