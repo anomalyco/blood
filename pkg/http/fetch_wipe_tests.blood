@@ -1,16 +1,370 @@
-/// Behavioral and helper regression tests for `fetch_once` and `fetch_attempt` zeroization parity
-/// with `pool_exchange_once` and `pool_reply_zeroize` (raw freed-memory and slot-byte probes are
+/// Behavioral and helper regression tests for `fetch_once`, `fetch_attempt`, and `reply_zeroize`
+/// zeroization (raw freed-memory and slot-byte probes are
 /// sealed outside `std`, so byte-level zeroing is verified inside `std`):
-/// - `pool_reply_zeroize` clears headers, body, and trailers across empty, inline SSO, static, and
+/// - `reply_zeroize` clears headers, body, and trailers across empty, inline SSO, static, and
 ///   heap replies without allocating.
 /// - Zeroizing `Reader.plain` and `Reader.body` after `Reader.reply()` preserves returned reply
 ///   bytes across sized, chunked (with trailers), until-close, empty 204, and HEAD responses.
-/// - `fetch_once` matches `Pool.send` output, retries once on pre-byte drops, and never retries
+/// - `fetch_once` preserves sized and chunked replies, retries once on pre-byte drops, and never retries
 ///   after partial body bytes or an interim 100 head (the retry check runs before
 ///   `reader.plain` is wiped).
 /// - `fetch_attempt` and `fetch_once` return `FetchError.Cancelled` on post-reply cancellation
 ///   (while `socket_close_before` closes the socket) without leaking or double-closing sockets.
 namespace http;
+
+priv const PT_FD_BASE: i32 = 1001
+priv const PT_OK_R2: str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nr2"
+priv const PT_HEAD_OK: str = "HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n"
+
+@derive(Copy)
+priv enum PtSend { Ok, WouldBlock, BrokenPipe, Reset, Aborted }
+
+priv enum PtRecv { Data { text: str }, Eof, Reset, Aborted }
+
+priv struct PtConn {
+    sends: Vec<PtSend> = [],
+    send_at: u64 = 0,
+    send_calls: u64 = 0,
+    blocking_waits: u64 = 0,
+    recvs: Vec<PtRecv> = [],
+    recv_at: u64 = 0,
+    readable: u64 = 0,
+    poll_ready: bool = false,
+    closed: bool = false,
+}
+
+@derive(Copy)
+priv struct PtStats {
+    opened: u64,
+    closed: u64,
+    double_closes: u64,
+    sent_count: u64,
+    blocking_waits: u64,
+}
+
+priv struct PtState {
+    conns: Vec<PtConn> = [],
+    next_dial: u64 = 0,
+    opened: u64 = 0,
+    closed: u64 = 0,
+    double_closes: u64 = 0,
+    blocking_waits: u64 = 0,
+    connect_timeout: bool = false,
+    sent: Vec<str> = [],
+}
+
+priv shareable service PtNetCtrl {
+    fn reset()
+    fn push(move conn: PtConn) -> u64
+    fn set_readable(slot: u64, bytes: u64)
+    fn set_poll_ready(slot: u64, ready: bool)
+    fn set_connect_timeout(on: bool)
+    fn conn_count() -> u64
+    fn send_calls(slot: u64) -> u64
+    fn blocking_waits(slot: u64) -> u64
+    fn stats() -> PtStats
+    fn sent_at(index: u64) -> str
+    fn on_connect() -> i32 fails { std.sys.IoError }
+    fn on_send(raw: i32, text: str) fails { std.sys.IoError }
+    fn on_recv(raw: i32) -> PtRecv
+    fn on_readable(raw: i32) -> u64
+    fn on_poll_ready(raw: i32) -> bool
+    fn on_blocking_wait(raw: i32)
+    fn on_close(raw: i32)
+}
+
+priv fn pt_slot(raw: i32) -> Option<u64> {
+    if raw < PT_FD_BASE { .None } else { .Some((raw - PT_FD_BASE).to_u64()) }
+}
+
+priv layer PtNetCtrlMem(): PtNetCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<PtState>> = std.sync.Shared.new_mutex<PtState>(PtState {})
+    fn reset() {
+        std.sync.Shared.with_mutex<PtState, ()>(state, |mut st: PtState| {
+            st.conns.clear()
+            st.next_dial = 0
+            st.opened = 0
+            st.closed = 0
+            st.double_closes = 0
+            st.blocking_waits = 0
+            st.connect_timeout = false
+            st.sent.clear()
+        })
+    }
+    fn push(move conn: PtConn) -> u64 {
+        std.sync.Shared.with_mutex<PtState, u64>(state, |mut st: PtState| -> u64 {
+            let id: u64 = st.conns.len()
+            st.conns.push(move conn)
+            id
+        })
+    }
+    fn set_readable(slot: u64, bytes: u64) {
+        std.sync.Shared.with_mutex<PtState, ()>(state, |mut st: PtState| {
+            if slot < st.conns.len() { st.conns[slot].readable = bytes }
+        })
+    }
+    fn set_poll_ready(slot: u64, ready: bool) {
+        std.sync.Shared.with_mutex<PtState, ()>(state, |mut st: PtState| {
+            if slot < st.conns.len() { st.conns[slot].poll_ready = ready }
+        })
+    }
+    fn set_connect_timeout(on: bool) {
+        std.sync.Shared.with_mutex<PtState, ()>(state, |mut st: PtState| { st.connect_timeout = on })
+    }
+    fn conn_count() -> u64 {
+        std.sync.Shared.with_mutex<PtState, u64>(state, |mut st: PtState| -> u64 { st.conns.len() })
+    }
+    fn send_calls(slot: u64) -> u64 {
+        std.sync.Shared.with_mutex<PtState, u64>(state, |mut st: PtState| -> u64 {
+            if slot < st.conns.len() { st.conns[slot].send_calls } else { 0 }
+        })
+    }
+    fn blocking_waits(slot: u64) -> u64 {
+        std.sync.Shared.with_mutex<PtState, u64>(state, |mut st: PtState| -> u64 {
+            if slot < st.conns.len() { st.conns[slot].blocking_waits } else { 0 }
+        })
+    }
+    fn stats() -> PtStats {
+        std.sync.Shared.with_mutex<PtState, PtStats>(state, |mut st: PtState| -> PtStats {
+            PtStats {
+                opened: st.opened,
+                closed: st.closed,
+                double_closes: st.double_closes,
+                sent_count: st.sent.len(),
+                blocking_waits: st.blocking_waits,
+            }
+        })
+    }
+    fn sent_at(index: u64) -> str {
+        std.sync.Shared.with_mutex<PtState, str>(state, |mut st: PtState| -> str {
+            if index < st.sent.len() { st.sent[index].clone() } else { "" }
+        })
+    }
+    fn on_connect() -> i32 fails { std.sys.IoError } {
+        let res: Option<i32> = std.sync.Shared.with_mutex<PtState, Option<i32>>(state, |mut st: PtState| -> Option<i32> {
+            if st.connect_timeout {
+                Option<i32>.None
+            } else if st.next_dial >= st.conns.len() {
+                Option<i32>.Some(-1)
+            } else {
+                let slot: u64 = st.next_dial
+                st.next_dial += 1
+                st.opened += 1
+                Option<i32>.Some(PT_FD_BASE + slot.to_i32())
+            }
+        })
+        match res {
+            .None => fail std.sys.io_of(std.os.ETIMEDOUT, "mock connect timeout"),
+            .Some(raw) => if raw < 0 { fail std.sys.io_of(std.os.ECONNREFUSED, "no scripted conn") } else { raw },
+        }
+    }
+    fn on_send(raw: i32, text: str) fails { std.sys.IoError } {
+        let step: PtSend = std.sync.Shared.with_mutex<PtState, PtSend>(state, |mut st: PtState| -> PtSend {
+            if text.len() > 0 { st.sent.push(text.clone()) }
+            match pt_slot(raw) {
+                .None => PtSend.Ok,
+                .Some(slot) => if slot >= st.conns.len() {
+                    PtSend.Ok
+                } else {
+                    let idx: u64 = st.conns[slot].send_at
+                    st.conns[slot].send_at += 1
+                    st.conns[slot].send_calls += 1
+                    if idx < st.conns[slot].sends.len() { st.conns[slot].sends[idx] } else { PtSend.Ok }
+                },
+            }
+        })
+        match step {
+            .Ok => (),
+            .WouldBlock => fail std.sys.io(std.sys.IoKind.WouldBlock, "mock eagain"),
+            .BrokenPipe => fail std.sys.io(std.sys.IoKind.BrokenPipe, "mock epipe"),
+            .Reset => fail std.sys.io_of(std.os.ECONNRESET, "mock reset"),
+            .Aborted => fail std.sys.io_of(std.os.ECONNABORTED, "mock connaborted"),
+        }
+    }
+    fn on_recv(raw: i32) -> PtRecv {
+        std.sync.Shared.with_mutex<PtState, PtRecv>(state, |mut st: PtState| -> PtRecv {
+            match pt_slot(raw) {
+                .None => PtRecv.Eof,
+                .Some(slot) => if slot >= st.conns.len() {
+                    PtRecv.Eof
+                } else {
+                    let idx: u64 = st.conns[slot].recv_at
+                    st.conns[slot].recv_at += 1
+                    if idx >= st.conns[slot].recvs.len() {
+                        PtRecv.Eof
+                    } else {
+                        match st.conns[slot].recvs[idx] {
+                            .Data { text } => .Data { text: text.clone() },
+                            .Eof => .Eof,
+                            .Reset => .Reset,
+                            .Aborted => .Aborted,
+                        }
+                    }
+                },
+            }
+        })
+    }
+    fn on_readable(raw: i32) -> u64 {
+        std.sync.Shared.with_mutex<PtState, u64>(state, |mut st: PtState| -> u64 {
+            match pt_slot(raw) {
+                .None => 0,
+                .Some(slot) => if slot < st.conns.len() { st.conns[slot].readable } else { 0 },
+            }
+        })
+    }
+    fn on_poll_ready(raw: i32) -> bool {
+        std.sync.Shared.with_mutex<PtState, bool>(state, |mut st: PtState| -> bool {
+            match pt_slot(raw) {
+                .None => false,
+                .Some(slot) => if slot < st.conns.len() {
+                    st.conns[slot].poll_ready || st.conns[slot].readable > 0
+                } else {
+                    false
+                },
+            }
+        })
+    }
+    fn on_blocking_wait(raw: i32) {
+        std.sync.Shared.with_mutex<PtState, ()>(state, |mut st: PtState| {
+            st.blocking_waits += 1
+            if pt_slot(raw) is .Some(slot) && slot < st.conns.len() {
+                st.conns[slot].blocking_waits += 1
+            }
+        })
+    }
+    fn on_close(raw: i32) {
+        std.sync.Shared.with_mutex<PtState, ()>(state, |mut st: PtState| {
+            if pt_slot(raw) is .Some(slot) && slot < st.conns.len() {
+                if st.conns[slot].closed {
+                    st.double_closes += 1
+                } else {
+                    st.conns[slot].closed = true
+                    st.closed += 1
+                }
+            }
+        })
+    }
+}
+
+priv layer PtMockNet: std.sys.Net needs { PtNetCtrl } {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        std.os.from_raw(PtNetCtrl.on_connect()?)
+    }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 0 }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let recorded = if bytes.len() > 0 { std.bytes.to_str(bytes) ?? "<binary>" } else { "" }
+        PtNetCtrl.on_send(fd.borrow().raw_fd(), recorded)?
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let recorded = if from == 0 { std.bytes.to_str(tx.view_of()) ?? "<binary>" } else { "" }
+        PtNetCtrl.on_send(fd.borrow().raw_fd(), recorded)?
+        tx.len() - from
+    }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { 0 }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, spare: u64) -> u64 fails { std.sys.IoError } {
+        let _ = spare
+        match PtNetCtrl.on_recv(fd.borrow().raw_fd()) {
+            .Data { text } => {
+                into.reserve(text.len())
+                into.push_str(text)
+                text.len()
+            },
+            .Eof => 0,
+            .Reset => fail std.sys.io_of(std.os.ECONNRESET, "mock reset"),
+            .Aborted => fail std.sys.io_of(std.os.ECONNABORTED, "mock connaborted"),
+        }
+    }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        PtNetCtrl.on_readable(fd.borrow().raw_fd())
+    }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {}
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { 0 }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        std.sys.DatagramInfo { addr: std.sys.SocketAddr.unspecified(0u16), len: 0 }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        PtNetCtrl.on_close(std.os.into_raw(move fd))
+    }
+}
+
+priv layer PtMockPoll: std.sys.Poll needs { PtNetCtrl } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.open()? }
+    }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.register(mut p, fd, token, interest)? }
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.modify(mut p, fd, token, interest)? }
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.deregister(mut p, fd)? }
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        if timeout_ns is .Some(0) {
+            let count = PtNetCtrl.conn_count()
+            for slot in 0..count {
+                let raw = PT_FD_BASE + slot.to_i32()
+                if std.sys.test_poll_interest(p, raw) is .Some && PtNetCtrl.on_poll_ready(raw) {
+                    std.sys.test_poll_ready(mut p, raw, std.sys.ReadySet.of(.Readable).with(.Hangup))?
+                }
+            }
+            return provide { std.sys.Poll.Test } { std.sys.Poll.wait(mut p, mut out, timeout_ns)? }
+        }
+        let count = PtNetCtrl.conn_count()
+        for slot in 0..count {
+            let raw = PT_FD_BASE + slot.to_i32()
+            if std.sys.test_poll_interest(p, raw) is .Some {
+                PtNetCtrl.on_blocking_wait(raw)
+            }
+        }
+        out.clear()
+        1
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.close(mut p)? }
+    }
+}
+
+priv layer PtMockLookup: HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { FetchError } {
+        if host.eq_ignore_ascii_case("api.example.test") { ["93.184.216.34"] }
+        else if host.eq_ignore_ascii_case("cdn.example.test") { ["93.184.216.35"] }
+        else if host.eq_ignore_ascii_case("img.cdn.example.test") { ["93.184.216.36"] }
+        else if host.eq_ignore_ascii_case("other.example.test") { ["93.184.216.37"] }
+        else if host.eq_ignore_ascii_case("priv.example.test") { ["10.0.0.5"] }
+        else if host.eq_ignore_ascii_case("mixed.example.test") { ["93.184.216.34", "127.0.0.1"] }
+        else if parse_ip(host) is .Some { [host.clone()] }
+        else { fail FetchError.NoAddress { host: host.clone() } }
+    }
+}
+
+priv fn pt_push_replies(replies: [str]) -> u64 needs { PtNetCtrl } {
+    let recvs: Vec<PtRecv> = []
+    for r in replies { recvs.push(.Data { text: r.clone() }) }
+    PtNetCtrl.push(PtConn { recvs })
+}
+
+priv fn pt_assert_no_leaks() needs { PtNetCtrl } {
+    let st = PtNetCtrl.stats()
+    assert st.double_closes == 0
+    assert st.closed == st.opened
+}
+
+priv fn pt_body_eq(body: Vec<u8>, expected: str) -> bool {
+    let text = std.bytes.to_str(body.view_of()) ?? return false
+    text == expected
+}
 
 priv const FW_SIZED_HDR: str = "Content-Length: 32\r\nX-Header-Value: 0123456789abcdef0123456789ab\r\n"
 priv const FW_SIZED_BODY: str = "payload-0123456789abcdef01234567"
@@ -241,10 +595,10 @@ priv layer FwCancelOnCloseNet: std.sys.Net needs { PtNetCtrl, FwCancelGate } {
     }
 }
 
-test "pool_reply_zeroize clears headers, body, and trailers without allocating" {
+test "reply_zeroize clears headers, body, and trailers without allocating" {
     let empty: Reply = Reply { status: 204u16, headers: "", body: Vec.new<u8>(), trailers: "" }
     let a0: u64 = std.perf.heap_allocs()
-    pool_reply_zeroize(mut empty)
+    reply_zeroize(mut empty)
     assert std.perf.heap_allocs() == a0
     assert empty.status == 204u16 && empty.headers.len() == 0u64 && empty.body.len() == 0u64 && empty.trailers.len() == 0u64
 
@@ -255,7 +609,7 @@ test "pool_reply_zeroize clears headers, body, and trailers without allocating" 
         trailers: std.text.repeat("t", 48u64),
     }
     let a1: u64 = std.perf.heap_allocs()
-    pool_reply_zeroize(mut heap_r)
+    reply_zeroize(mut heap_r)
     assert std.perf.heap_allocs() == a1
     assert heap_r.status == 200u16 && heap_r.headers.len() == 0u64 && heap_r.body.len() == 0u64 && heap_r.trailers.len() == 0u64
 
@@ -270,7 +624,7 @@ test "pool_reply_zeroize clears headers, body, and trailers without allocating" 
         trailers: inline_trl,
     }
     let a2: u64 = std.perf.heap_allocs()
-    pool_reply_zeroize(mut inline_r)
+    reply_zeroize(mut inline_r)
     assert std.perf.heap_allocs() == a2
     assert inline_r.status == 201u16 && inline_r.headers.len() == 0u64 && inline_r.body.len() == 0u64 && inline_r.trailers.len() == 0u64
 
@@ -281,7 +635,7 @@ test "pool_reply_zeroize clears headers, body, and trailers without allocating" 
         trailers: "X-Static-Trailer: fedcba9876543210fedcba9876\r\n",
     }
     let a3: u64 = std.perf.heap_allocs()
-    pool_reply_zeroize(mut static_r)
+    reply_zeroize(mut static_r)
     assert std.perf.heap_allocs() == a3
     assert static_r.headers.len() == 0u64 && static_r.body.len() == 0u64 && static_r.trailers.len() == 0u64
 }
@@ -345,7 +699,7 @@ test "Reader plain and body zeroize after reply preserves sized, chunked, until-
     assert rep_h.status == 200u16 && rep_h.body.len() == 0u64
 }
 
-test "fetch_once preserves replies on parity with Pool.send and checks retry before deferred reader wipe" {
+test "fetch_once preserves replies and checks retry before deferred reader wipe" {
     provide { PtNetCtrlMem, std.sys.Clock.Test } {
         provide { PtMockNet, PtMockPoll, PtMockLookup, std.sys.Random.Live } {
             std.sys.Clock.Test.reset()
@@ -353,31 +707,17 @@ test "fetch_once preserves replies on parity with Pool.send and checks retry bef
             let roots: tls.TrustStore = tls.TrustStore.new()
             let u: Url = parse_url("http://api.example.test/parity")?
 
-            // 1. Sized reply parity between fetch_once and Pool.send.
-            let _ = pt_push_replies([FW_SIZED_WIRE])
+            // 1. Sized reply preserved across deferred reader wipe.
             let _ = pt_push_replies([FW_SIZED_WIRE])
             let fs: Reply = fetch_once(u, Method.Get, "", ClientBody.Empty, FETCH_MAX_BYTES, 30_000u64, true, false, roots)?
-            {
-                let p: Pool = Pool.new(0u64, 0u64)
-                defer p.close()
-                let ps: FetchReply = p.send(FetchRequest { url: "http://api.example.test/parity", allow_http: true }, roots)?
-                assert fs.status == ps.status && fs.headers == ps.headers && fs.body == ps.body && fs.trailers == ps.trailers
-                assert fs.status == 200u16 && fs.headers == FW_SIZED_HDR && pt_body_eq(fs.body, FW_SIZED_BODY)
-            }
+            assert fs.status == 200u16 && fs.headers == FW_SIZED_HDR && pt_body_eq(fs.body, FW_SIZED_BODY) && fs.trailers == ""
             pt_assert_no_leaks()
 
-            // 2. Chunked reply with trailers parity between fetch_once and Pool.send.
+            // 2. Chunked reply with trailers preserved across deferred reader wipe.
             PtNetCtrl.reset()
             let _ = pt_push_replies([FW_CHUNK_WIRE])
-            let _ = pt_push_replies([FW_CHUNK_WIRE])
             let fc: Reply = fetch_once(u, Method.Get, "", ClientBody.Empty, FETCH_MAX_BYTES, 30_000u64, true, false, roots)?
-            {
-                let p: Pool = Pool.new(0u64, 0u64)
-                defer p.close()
-                let pc: FetchReply = p.send(FetchRequest { url: "http://api.example.test/parity", allow_http: true }, roots)?
-                assert fc.status == pc.status && fc.headers == pc.headers && fc.body == pc.body && fc.trailers == pc.trailers
-                assert fc.status == 200u16 && fc.headers == FW_CHUNK_HDR && pt_body_eq(fc.body, FW_CHUNK_BODY) && fc.trailers == FW_CHUNK_TRL
-            }
+            assert fc.status == 200u16 && fc.headers == FW_CHUNK_HDR && pt_body_eq(fc.body, FW_CHUNK_BODY) && fc.trailers == FW_CHUNK_TRL
             pt_assert_no_leaks()
 
             // 3. Pre-byte ECONNRESET on GET retries once (`reader.plain` is wiped, then reused).
@@ -502,6 +842,35 @@ test "fetch_attempt and fetch_once fail Cancelled when cancelled during post-rep
                 (got, fired)
             }
             assert once_cancelled && once_fired && PtNetCtrl.stats().opened == 1u64
+            pt_assert_no_leaks()
+        }
+    }
+}
+
+test "fetch_once retries ECONNABORTED on pre-byte drop and never retries after partial bytes" {
+    provide { PtNetCtrlMem, std.sys.Clock.Test } {
+        provide { PtMockNet, PtMockPoll, PtMockLookup, std.sys.Random.Live } {
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.set_step(std.time.nanos(0))
+            let roots = tls.TrustStore.new()
+            let u: Url = parse_url("http://api.example.test/aborted")?
+
+            let _ = PtNetCtrl.push(PtConn { recvs: [.Aborted] })
+            let _ = pt_push_replies([PT_OK_R2])
+            let fr: Reply = fetch_once(u, .Get, "", .Empty, FETCH_MAX_BYTES, 30_000u64, true, false, roots)?
+            assert fr.status == 200u16 && pt_body_eq(fr.body, "r2") && PtNetCtrl.stats().opened == 2u64
+            pt_assert_no_leaks()
+
+            PtNetCtrl.reset()
+            let _ = PtNetCtrl.push(PtConn {
+                recvs: [.Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi" }, .Aborted],
+            })
+            let _ = pt_push_replies([PT_OK_R2])
+            let partial_err: bool = match (try fetch_once(u, .Get, "", .Empty, FETCH_MAX_BYTES, 30_000u64, true, false, roots)) {
+                .Err(.Network { err: io }) => fetch_is_errno(io, std.os.ECONNABORTED),
+                _ => false,
+            }
+            assert partial_err && PtNetCtrl.stats().opened == 1u64
             pt_assert_no_leaks()
         }
     }
