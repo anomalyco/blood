@@ -301,7 +301,8 @@ priv fn qv2_read_usable_seal(dir: str, kind: blood.query.IndexKind, request: blo
 
 priv fn qv2_read_usable_staged(cache_root: str, request: blood.query.QueryRequest) -> Option<StagedCatalog> needs { std.sys.Fs } {
     let .Some(staged) = read_staged_catalog(cache_root) else { return .None }
-    if staged.pin.fence.generation.value != 0 &&
+    if staged.origin is .Disposable(_) &&
+        staged.pin.fence.generation.value != 0 &&
         staged.domains == request.domains &&
         staged.opened.permits(request.ban, request.domains.check.space) {
         .Some(staged)
@@ -712,7 +713,10 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         qv2_read_usable_staged(cache_root, request)
     } else { .None }
     let staged_has_tests: Option<bool> = match staged_borrow {
-        .Some(st) => qv2_observed_has_test_units(cache_root, .Staged, st.checkout)
+        .Some(st) => match st.origin {
+            .Disposable(held) => qv2_observed_has_test_units(cache_root, .Staged, held)
+            .PendingAccept => .None
+        }
         .None => .None
     }
     let has_selected_seal = has_store_head && ws_seal is .None &&
@@ -1443,15 +1447,37 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     decls = []
     capture.delta.ops = []
     let select_ns = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
-    let evaluated = match std.mem.replace<Option<blood.query.ResidentState>>(mut resident, .None) {
+    let pending = PendingCatalog {}
+    let pending_lock: Option<std.os.Fd> = .None
+    let pending_cap: Option<blood.drive.admit.CertifyCap> =
+        if accept_head { policy.certify_cap() } else { .None }
+    let pending_dir = if pending_cap is .Some(_) { request.cache_dir.clone() } else { "" }
+    let pending_domains = request.domains
+    let pending_ban = request.ban
+    let pending_clock: PendingClock =
+        if blood.drive_core.RunProfile.record_sub_stages(prof) { .On } else { .Off }
+    let evaluated: Result<blood.query.QuerySession, blood.query.QueryFault> =
+        match std.mem.replace<Option<blood.query.ResidentState>>(mut resident, .None) {
         .Some(st) => {
             let r = move st
-            let res = try {
+            let res: Result<blood.query.QuerySession, blood.query.QueryFault> = try {
                 // `--frozen` judges the snapshot read-only: no seal, verdict or cache record is written.
                 if inv.frozen {
                     Result<blood.query.QuerySession, blood.query.QueryFault>.Ok { value: blood.query.QuerySession.inspect_resident(mut r, move owner, request)? }
                 } else {
-                    Result<blood.query.QuerySession, blood.query.QueryFault>.Ok { value: blood.query.QuerySession.check_resident(mut r, move owner, request)? }
+                    let checked = if pending_cap is .Some(ccap) {
+                        blood.query.QuerySession.check_resident_with_commit(
+                            mut r, move owner, request,
+                        ) { step =>
+                            admit_pending_commit_step(
+                                step, ccap, db, pending_dir, pending_domains, pending_ban,
+                                catalog, pending_clock, mut pending, mut pending_lock,
+                            )
+                        }?
+                    } else {
+                        blood.query.QuerySession.check_resident(mut r, move owner, request)?
+                    }
+                    .Ok(checked)
                 }
             } catch {
                 fault => Result<blood.query.QuerySession, blood.query.QueryFault>.Err { error: fault }
@@ -1464,7 +1490,17 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
             if inv.frozen {
                 Result<blood.query.QuerySession, blood.query.QueryFault>.Ok { value: blood.query.QuerySession.inspect(move owner, request)? }
             } else {
-                Result<blood.query.QuerySession, blood.query.QueryFault>.Ok { value: blood.query.QuerySession.check(move owner, request)? }
+                let checked = if pending_cap is .Some(ccap) {
+                    blood.query.QuerySession.check_with_commit(move owner, request) { step =>
+                        admit_pending_commit_step(
+                            step, ccap, db, pending_dir, pending_domains, pending_ban,
+                            catalog, pending_clock, mut pending, mut pending_lock,
+                        )
+                    }?
+                } else {
+                    blood.query.QuerySession.check(move owner, request)?
+                }
+                .Ok(checked)
             }
         } catch {
             fault => Result<blood.query.QuerySession, blood.query.QueryFault>.Err { error: fault }
@@ -1473,11 +1509,20 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     let cs = match evaluated {
         Result.Ok { value } => value
         Result.Err { error } => {
+            if pending_cap is .Some(ccap) {
+                admit_drop_uncommitted_catalog(
+                    ccap, db, pending_dir, pending.pin, move pending_lock,
+                )
+            } else {
+                admit_close_staged_lock(move pending_lock)
+            }
+            admit_record_pending_profile(pending, mut prof, 0, 0)
             if error is .Cache(_) { blood.drive_core.RunProfile.add_receipt_stats(mut prof, 0, 1, 1) }
             blood.drive_core.advance_span(mut prof, mut phase, .Render)
             return k2_render_query_fault(error, fmt)
         }
     }
+    admit_close_staged_lock(move pending_lock)
     let cs_guard = Qv2SessionGuard {}
     if cs.is_clean() { if policy.store_cap() is .Some(scap) { admit_remember_root(scap, mut disk, db, branch, root) } }
     let fence_matches = cs.result.owner == cs.result.evaluated.fence
@@ -1487,7 +1532,8 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     let next = if wcap is .Some || cert is .Some || publish_staged { blood.drive_core.ProfileStage.CheckoutPublish } else { blood.drive_core.ProfileStage.Render }
     let publish_ns: u64 = 0
     let engine = cs.result.stats
-    let nested = engine.wave_ns + engine.commit_ns + engine.install_ns
+    let charged_pending = if next is .CheckoutPublish { pending.ns } else { 0 }
+    let nested = engine.wave_ns + engine.commit_ns + engine.install_ns + charged_pending
     let dispatch_ns = blood.drive_core.advance_excluding(mut prof, mut phase, next, nested)
     let saved_stats = (wcap is .Some) || seeded_staged
     if wcap is .Some || cert is .Some || publish_staged {
@@ -1518,6 +1564,8 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         }
         publish_ns = blood.drive_core.advance_span(mut prof, mut phase, .Render)
     }
+    admit_record_pending_profile(pending, mut prof, publish_ns, charged_pending)
+    publish_ns += charged_pending
     if !saved_stats && read_stats { if policy.write_cap() is .Some(stat_cap) { admit_save_stats(stat_cap, mut disk, stat_path, stat_key, stats) } }
     if fallback is blood.drive_core.QueryFallback.NoFallback && cs.result.stats.library_changed {
         fallback = blood.drive_core.QueryFallback.LibraryChanged
