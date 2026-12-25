@@ -47,7 +47,7 @@ Three switches help find memory bugs (keep the `BLOOD_RT_` prefix):
 | Set | Effect |
 |---|---|
 | `BLOOD_RT_SCRUB=1` | Fills freed memory with `0xDD` and checks it before reuse |
-| `BLOOD_RT_NOCACHE=1` | Sends every allocation to the system allocator, for `leaks` and Instruments; `--asan` implies it on Linux and macOS |
+| `BLOOD_RT_NOCACHE=1` | System allocator (`leaks`/Instruments; `--asan` implies it on Linux/macOS); 64-bit Linux KDF scratch >=128 KiB may still use `mmap` |
 | `BLOOD_RT_GUARD=1` | Puts allocations next to guard pages |
 
 ## CPU
