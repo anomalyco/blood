@@ -105,6 +105,7 @@ struct UiGpu {
     WGPURenderPipeline  glyph_pso;
     WGPURenderPipeline  stroke_pso;
     WGPURenderPipeline  image_pso;
+    WGPURenderPipeline  srgb_premul_pso;
     WGPUBuffer          uni_buf;
     WGPUBuffer          quad_buf;
     WGPUBuffer          glyph_buf;
@@ -123,6 +124,11 @@ struct UiGpu {
     // Headless: the offscreen target every frame draws into and save_png reads.
     WGPUTexture         target_tex;
     WGPUTextureView     target_view;
+    // Windowed transparent sRGB surfaces render here before resolving to premultiplied sRGB.
+    WGPUTexture         comp_tex;
+    WGPUTextureView     comp_view;
+    WGPUBindGroup       comp_bg;
+    uint32_t            comp_w, comp_h;
     WGPUBuffer          readback_buf;
     uint64_t            readback_cap;
     // Instances that fit each buffer and its CPU copy, and the largest storage buffer a shader may read.
@@ -439,6 +445,59 @@ static bool probe_device_lost(UiGpu *g) {
     return is_device_lost(g);
 }
 
+static bool is_srgb_fmt(WGPUTextureFormat f) {
+    return f == WGPUTextureFormat_BGRA8UnormSrgb || f == WGPUTextureFormat_RGBA8UnormSrgb;
+}
+
+static bool needs_srgb_premul(const UiGpu *g) {
+    return g && !g->headless && is_srgb_fmt(g->view_fmt) &&
+           (g->alpha_mode == WGPUCompositeAlphaMode_Premultiplied ||
+            g->alpha_mode == WGPUCompositeAlphaMode_Inherit);
+}
+
+static void drop_comp_target(UiGpu *g) {
+    if (g->comp_bg) { wgpuBindGroupRelease(g->comp_bg); g->comp_bg = NULL; }
+    if (g->comp_view) { wgpuTextureViewRelease(g->comp_view); g->comp_view = NULL; }
+    if (g->comp_tex) { wgpuTextureRelease(g->comp_tex); g->comp_tex = NULL; }
+    g->comp_w = 0u;
+    g->comp_h = 0u;
+}
+
+static bool ensure_comp_target(UiGpu *g, uint32_t pw, uint32_t ph, bool needed) {
+    if (!needed) {
+        drop_comp_target(g);
+        return true;
+    }
+    if (g->comp_tex && g->comp_view && g->comp_bg && g->comp_w == pw && g->comp_h == ph) return true;
+    drop_comp_target(g);
+    if (!g->image_bgl || !g->linear) return false;
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
+    td.size = (WGPUExtent3D){ pw, ph, 1 };
+    td.format = g->view_fmt;
+    bool failed = false;
+    push_scopes(g);
+    g->comp_tex = wgpuDeviceCreateTexture(g->device, &td);
+    g->comp_view = g->comp_tex ? wgpuTextureCreateView(g->comp_tex, NULL) : NULL;
+    if (g->comp_view) {
+        WGPUBindGroupEntry be[2];
+        memset(be, 0, sizeof(be));
+        be[0].binding = 0; be[0].textureView = g->comp_view;
+        be[1].binding = 1; be[1].sampler = g->linear;
+        WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        bgd.layout = g->image_bgl; bgd.entryCount = 2; bgd.entries = be;
+        g->comp_bg = wgpuDeviceCreateBindGroup(g->device, &bgd);
+    }
+    pop_scopes(g, &failed);
+    if (failed || !g->comp_bg) {
+        drop_comp_target(g);
+        return false;
+    }
+    g->comp_w = pw;
+    g->comp_h = ph;
+    return true;
+}
+
 // Sizes the swapchain (windowed) or the offscreen target (headless) to the window in pixels.
 static bool configure_targets(UiGpu *g) {
     if (is_device_lost(g)) return false;
@@ -466,7 +525,9 @@ static bool configure_targets(UiGpu *g) {
         g->target_tex = NULL;
         return false;
     }
-    if (g->surface_ok && g->px_w == pw && g->px_h == ph) return true;
+    bool need_comp = needs_srgb_premul(g);
+    bool comp_ready = !need_comp ? !g->comp_tex : (g->comp_bg != NULL && g->comp_w == pw && g->comp_h == ph);
+    if (g->surface_ok && g->px_w == pw && g->px_h == ph && comp_ready) return true;
     if (probe_device_lost(g)) return false;
     WGPUSurfaceConfiguration cfg = WGPU_SURFACE_CONFIGURATION_INIT;
     cfg.device = g->device;
@@ -480,8 +541,12 @@ static bool configure_targets(UiGpu *g) {
     cfg.presentMode = WGPUPresentMode_Fifo;
     wgpuSurfaceConfigure(g->surface, &cfg);
     g->px_w = pw; g->px_h = ph;
-    g->surface_ok = true;
     g->surface_configured = true;
+    if (!ensure_comp_target(g, pw, ph, need_comp)) {
+        g->surface_ok = false;
+        return false;
+    }
+    g->surface_ok = true;
     return true;
 }
 
@@ -538,7 +603,12 @@ static bool make_pipelines(UiGpu *g) {
     g->tri_pso = make_pso(g, g->frame_pl, "tri_vs", "tri_fs");
     g->stroke_pso = make_pso(g, g->frame_pl, "stroke_vs", "stroke_fs");
     g->image_pso = make_pso(g, g->image_pl, "image_vs", "image_fs");
-    return g->tri_pso && g->quad_pso && g->vibrancy_pso && g->glyph_pso && g->stroke_pso && g->image_pso;
+    WGPUBlendState replace_blend = {
+        .color = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_One, .dstFactor = WGPUBlendFactor_Zero },
+        .alpha = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_One, .dstFactor = WGPUBlendFactor_Zero },
+    };
+    g->srgb_premul_pso = make_pso_with_blend(g, g->image_pl, "srgb_premul_vs", "srgb_premul_fs", replace_blend);
+    return g->tri_pso && g->quad_pso && g->vibrancy_pso && g->glyph_pso && g->stroke_pso && g->image_pso && g->srgb_premul_pso;
 }
 
 static WGPUBindGroup make_frame_group(UiGpu *g) {
@@ -1463,6 +1533,10 @@ uint64_t ui_gpu_render_scene(
         release_unpresented_frame(g, view, frame_tex);
         return 0;
     }
+    // Rebind view only for ca.view below (post_next is headless-only and takes g->target_tex).
+    bool convert_srgb = needs_srgb_premul(g) && g->comp_view && g->comp_bg && g->srgb_premul_pso;
+    WGPUTextureView present_view = view;
+    if (convert_srgb) view = g->comp_view;
 
     bool transparent = g->alpha_mode == WGPUCompositeAlphaMode_Premultiplied ||
                        g->alpha_mode == WGPUCompositeAlphaMode_Inherit;
@@ -1481,7 +1555,7 @@ uint64_t ui_gpu_render_scene(
     if (!rp) {
         wgpuCommandEncoderRelease(enc);
         pop_scopes(g, &failed);
-        release_unpresented_frame(g, view, frame_tex);
+        release_unpresented_frame(g, present_view, frame_tex);
         return 0;
     }
     wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);
@@ -1499,6 +1573,29 @@ uint64_t ui_gpu_render_scene(
         ov_max_band ? ov_g_first : NULL, ov_max_band ? ov_g_count : NULL);
     wgpuRenderPassEncoderEnd(rp);
     wgpuRenderPassEncoderRelease(rp);
+    if (convert_srgb && !is_device_lost(g)) {
+        WGPURenderPassColorAttachment pca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        pca.view = present_view;
+        pca.loadOp = WGPULoadOp_Clear;
+        pca.storeOp = WGPUStoreOp_Store;
+        pca.clearValue = (WGPUColor){ 0 };
+        WGPURenderPassDescriptor prpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        prpd.colorAttachmentCount = 1;
+        prpd.colorAttachments = &pca;
+        WGPURenderPassEncoder prp = wgpuCommandEncoderBeginRenderPass(enc, &prpd);
+        if (!prp) {
+            wgpuCommandEncoderRelease(enc);
+            pop_scopes(g, &failed);
+            release_unpresented_frame(g, present_view, frame_tex);
+            return 0;
+        }
+        wgpuRenderPassEncoderSetPipeline(prp, g->srgb_premul_pso);
+        wgpuRenderPassEncoderSetBindGroup(prp, 0, g->frame_bg, 0, NULL);
+        wgpuRenderPassEncoderSetBindGroup(prp, 1, g->comp_bg, 0, NULL);
+        wgpuRenderPassEncoderDraw(prp, 3, 1, 0, 0);
+        wgpuRenderPassEncoderEnd(prp);
+        wgpuRenderPassEncoderRelease(prp);
+    }
     if (g->post_next && !is_device_lost(g)) {
         UiLinuxPostPass fn = g->post_next;
         void *ctx = g->post_ctx;
@@ -1511,7 +1608,7 @@ uint64_t ui_gpu_render_scene(
     pop_scopes(g, &failed);
     if (!cb || failed || is_device_lost(g)) {
         if (cb) wgpuCommandBufferRelease(cb);
-        release_unpresented_frame(g, view, frame_tex);
+        release_unpresented_frame(g, present_view, frame_tex);
         return 0;
     }
     wgpuQueueSubmit(g->queue, 1, &cb);
@@ -1521,18 +1618,18 @@ uint64_t ui_gpu_render_scene(
         if (is_device_lost(g)) {
             presented = false;
             g->surface_ok = false;
-            release_unpresented_frame(g, view, frame_tex);
+            release_unpresented_frame(g, present_view, frame_tex);
         } else {
             presented = wgpuSurfacePresent(g->surface) == WGPUStatus_Success;
             if (presented) {
-                wgpuTextureViewRelease(view);
+                wgpuTextureViewRelease(present_view);
                 wgpuTextureRelease(frame_tex);
             } else {
                 g->surface_ok = false;
                 // wgpuSurfacePresent returns Error without firing deviceLostCallbackInfo on a lost
                 // device; release_unpresented_frame probes before releasing the texture so
                 // surface_discard cannot abort.
-                release_unpresented_frame(g, view, frame_tex);
+                release_unpresented_frame(g, present_view, frame_tex);
             }
         }
     }
@@ -1955,6 +2052,7 @@ void ui_gpu_destroy(UiGpu *g) {
     if (g->tri_pso) wgpuRenderPipelineRelease(g->tri_pso);
     free(g->quads); free(g->glyphs); free(g->clips); free(g->strokes); free(g->imgs);
     if (g->readback_buf) wgpuBufferRelease(g->readback_buf);
+    drop_comp_target(g);
     if (g->target_view) wgpuTextureViewRelease(g->target_view);
     if (g->target_tex) wgpuTextureRelease(g->target_tex);
     if (g->frame_bg) wgpuBindGroupRelease(g->frame_bg);
@@ -1964,6 +2062,7 @@ void ui_gpu_destroy(UiGpu *g) {
     if (g->atlas_tex) wgpuTextureRelease(g->atlas_tex);
     WGPUBuffer bufs[6] = { g->uni_buf, g->quad_buf, g->glyph_buf, g->clip_buf, g->stroke_buf, g->image_buf };
     for (int i = 0; i < 6; i++) if (bufs[i]) wgpuBufferRelease(bufs[i]);
+    if (g->srgb_premul_pso) wgpuRenderPipelineRelease(g->srgb_premul_pso);
     WGPURenderPipeline psos[5] = { g->quad_pso, g->vibrancy_pso, g->glyph_pso, g->stroke_pso, g->image_pso };
     for (int i = 0; i < 5; i++) if (psos[i]) wgpuRenderPipelineRelease(psos[i]);
     if (g->image_pl) wgpuPipelineLayoutRelease(g->image_pl);

@@ -816,3 +816,26 @@ fn tri_fs(in: TriVOut) -> @location(0) vec4f {
     }
     return in.color * clip_cov;
 }
+
+// Resolve pass for transparent Linux sRGB swapchains: un-premultiply linear-light texels from
+// image_tex, encode to sRGB, premultiply by alpha, and decode back so the sRGB store writes
+// alpha * sRGB bytes (within 8-bit intermediate sRGB precision) for Linux compositors.
+@vertex
+fn srgb_premul_vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let x = f32(vid & 2u) * 2.0 - 1.0;
+    let y = 1.0 - f32((vid << 1u) & 2u) * 2.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+
+@fragment
+fn srgb_premul_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dim = max(textureDimensions(image_tex), vec2<u32>(1u));
+    let xy = min(vec2<u32>(max(pos.xy, vec2<f32>(0.0))), dim - vec2<u32>(1u));
+    let p = textureLoad(image_tex, xy, 0);
+    if (p.a <= 0.0) { return vec4<f32>(0.0); }
+    if (p.a >= 1.0) { return vec4<f32>(p.rgb, 1.0); }
+    let a = clamp(p.a, 0.0, 1.0);
+    let lin = clamp(p.rgb / a, vec3<f32>(0.0), vec3<f32>(1.0));
+    let srgb = vec3<f32>(txb_srgb_encode(lin.r), txb_srgb_encode(lin.g), txb_srgb_encode(lin.b)) * a;
+    return vec4<f32>(txb_srgb_decode(srgb.r), txb_srgb_decode(srgb.g), txb_srgb_decode(srgb.b), a);
+}
