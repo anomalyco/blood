@@ -28,7 +28,7 @@ blood load --stage-only .
    ```
 
 2. Run `blood check PATH` and `blood lint PATH` on what you changed. `blood lint --fix --dry-run`
-   shows the fixes it can make for you, and `blood-dev ci ratchet-diff --ratchet lint` compares findings with a base
+   previews fixes; `blood-dev ci ratchet-diff --ratchet lint` compares findings to a base
    commit.
 3. If you touched the driver, code generation, linking or the runtime, build the compiler and try it:
 
