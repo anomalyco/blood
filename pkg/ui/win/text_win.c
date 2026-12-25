@@ -38,7 +38,6 @@
 #define FACE_ID_CAP           UI_FACE_SLOTS
 _Static_assert(FACE_ID_CAP >= UI_FACE_SLOTS && FACE_ID_CAP <= 0x3FFFu, "face_cache must hold every slot with non-zero 14-bit IDs");
 #define SHAPE_CAP             4096u
-#define MAX_LINES             64u
 #define GLYPH_MAX_PX          256u
 #define FAMILY_CAP            128u
 #define PATH_CAP              1024u
@@ -1308,7 +1307,6 @@ static void emit_wrapped(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *
     face_metrics_px(&slot->metrics, em_px, &asc, &desc, &line);
     float pitch = line;
     float base = tr->rect[1] * sc + pitch - desc;
-    uint32_t lines = 0u;
     uint32_t p0 = 0u;
     while (p0 <= utf8_len) {
         uint32_t p1 = p0;
@@ -1318,7 +1316,7 @@ static void emit_wrapped(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *
         uint32_t n = p1 > p0 ? shape_cached(t, fslot, utf8 + p0, p1 - p0, em_px, &glyphs, &pw) : 0u;
         uint32_t start = 0u;
         do {
-            if (base + desc > bottom + 0.5f || lines >= MAX_LINES) return;
+            if (base + desc > bottom + 0.5f) return;
             float w = 0.0f;
             uint32_t i = start, brk = UINT32_MAX;
             while (i < n) {
@@ -1336,7 +1334,6 @@ static void emit_wrapped(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *
             uint32_t end = i, next = i;
             if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1u; }
             emit_range(t, em, glyphs, start, end, box_x, base);
-            lines++;
             base += pitch;
             start = next;
         } while (start < n);
