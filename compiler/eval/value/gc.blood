@@ -10,19 +10,26 @@ priv const GC_BILL_LOG_DRAIN: u64 = 4_096
 /// keep reporting use-after-free and double-free and never ABA-collide with later `rt_alloc` blocks.
 /// `AtomicAddr` uses `hi == 0, lo = id + 1` (pinned in `exposed`), and slid `Val.Cell` entries are
 /// never flagged in `rt_headers`, so the three address spaces cannot alias.
-/// `pruned_olders` preserves the inclusive `[lo, hi]` range of positive older `Prefix` lengths
-/// removed from `h.olders[b]` during compaction so `heap_floor_peek` / `heap_floor` and
-/// guest-visible buffer-copy accounting stay identical to an uncompacted run.
+/// `pruned_banks` and `pruned_byte_locked` preserve snapshot and lock facts removed from
+/// `h.olders`, `h.byte_olders`, and `h.cells` during compaction so `heap_floor_peek` /
+/// `heap_floor`, `heap_bank_has_snapshot`, `heap_has_locked_older`, and guest-visible buffer-copy
+/// accounting stay identical to an uncompacted run.
 priv struct HeapGc {
     priv mode: HeapGc.Mode = .Off,
     priv next_bytes: u64 = NO_LIMIT,
     priv last_bytes: u64 = 0,
     priv last_step: u64 = NO_LIMIT,
     priv arena_floor: u64 = 0,
+    priv entry_cells: u64 = 0,
+    priv entry_banks: u64 = 0,
+    priv entry_bytes: u64 = 0,
+    priv transient_billed: u64 = 0,
+    priv skip_step_trace: bool = false,
     priv cell_billed: Vec<u64> = [],
     priv bank_billed: Vec<u64> = [],
     priv byte_billed: Vec<u64> = [],
-    priv pruned_olders: Vec<Option<HeapGc.OlderSpan>> = [],
+    priv pruned_banks: Vec<HeapGc.PrunedBank> = [],
+    priv pruned_byte_locked: Vec<Option<u64>> = [],
     priv bill_log: Vec<HeapGc.Undo> = [],
     priv rt_freed: Set<u32> = Set.new(),
 }
@@ -36,11 +43,25 @@ priv enum HeapGc.Guard { Inactive, Started, Paused { prev_next: u64 } }
 @derive(Copy, Eq)
 priv enum HeapGc.BillTarget { Cell, Bank, Byte }
 
-/// Whether an in-place billing or `pruned_olders` update pushes an undo record to `bill_log`.
+/// Whether an in-place billing or `pruned_banks` update pushes an undo record to `bill_log`.
 /// `.Unlogged` is valid only outside any `HeapMark` rollback scope on paths that are infallible
-/// after reserving (`heap_buf_push_fast` and `heap_buf_pop_fast`).
+/// after reserving (`heap_buf_push_fast` and `heap_buf_pop_fast` while `mode` is `.On`).
 @derive(Copy, Eq)
 priv enum GcLogMode { Logged, Unlogged }
+
+/// Snapshot taken before a slow-path instruction or `eval_store` so a `VM byte cap spent` failure
+/// can roll back cleanly, collect once, and retry. Allocates nothing when `alloc_chain`,
+/// `meta_seen`, and `saved_slot` are empty.
+priv struct GcRetryMark {
+    priv heap: HeapMark,
+    priv clock: EvalClockMark,
+    priv steps: u64,
+    priv left: u64,
+    priv f_steps: u64,
+    priv const_fresh_len: u64,
+    priv meta_seen: Vec<bool>,
+    priv saved_slot: Option<(u64, Val)>,
+}
 
 /// Inclusive range `[lo, hi]` of positive older `Prefix` lengths pruned from one item bank.
 /// Item banks only append to `h.olders[b]` on +1 pushes and trim all lengths `>= n` on pop/truncate,
@@ -51,17 +72,63 @@ priv struct HeapGc.OlderSpan {
     priv hi: u64,
 }
 
+/// Whether a pruned locked snapshot reached an `.Arena` or `.Writable` `Prefix` directly (hits
+/// `.AnyOther`/`.LockedOnly` only while `h.banks[b].len() > 0`) or through a non-empty `View`/`Diff`
+/// chain (hits `.AnyOther`/`.LockedOnly` unconditionally, matching `heap_snapshot_chain_hit`).
 @derive(Copy, Eq)
-priv enum HeapGc.Undo {
-    Bill { target: HeapGc.BillTarget, index: u32, delta: u64 },
-    OlderSpan { bank: u32, prev: HeapGc.OlderSpan },
+priv enum HeapGc.AliasedLock { Clear, Prefix, Chain }
+
+/// Per-item-bank summary of dead older prefixes, snapshots, and locked chains removed by GC.
+/// Kept non-`Copy` because its 64-bit layout exceeds `LARGE_COPY_STRUCT_MAX_BYTES` (64 bytes).
+@derive(Eq)
+priv struct HeapGc.PrunedBank {
+    priv olders: Option<HeapGc.OlderSpan> = .None,
+    priv locked_older: Option<u64> = .None,
+    priv shared: bool = false,
+    priv aliased: HeapGc.AliasedLock = .Clear,
+    priv locked_chain_any: bool = false,
+    priv locked_top: Option<u32> = .None,
+    priv locked_top_len: u64 = 0,
+    priv locked_other_len: u64 = 0,
 }
 
 @derive(Copy, Eq)
-priv enum HeapGc.Preflight { Skip, Need { bytes: u64 }, NearCap }
+priv enum HeapGc.SnapMemo {
+    Unseen,
+    Visiting,
+    Bank { bank: u32, cell: u32 },
+    Dead,
+}
+
+@derive(Copy, Eq)
+priv enum HeapGc.Undo {
+    Bill { target: HeapGc.BillTarget, index: u32, delta: u64 },
+    Transient { delta: u64 },
+    Transfer { bank: u32, cell: u32, delta: u64 },
+    OlderSpan { bank: u32, prev: HeapGc.OlderSpan },
+}
 
 @inline
 priv fn heap_bill_active(h: Heap) -> bool { h.gc.mode is .On | .Paused }
+
+/// Fast-path push/pop may skip `bill_log` only while `mode` is `.On`; `.Paused` nested runs can
+/// sit inside an outer `HeapMark` and must record undo entries.
+@inline
+priv fn heap_gc_fast_log_mode(h: Heap) -> GcLogMode {
+    if h.gc.mode is .On { .Unlogged } else { .Logged }
+}
+
+@inline
+priv fn heap_gc_push_bank(mut h: Heap, billed: u64) {
+    h.gc.bank_billed.push(billed)
+    h.gc.pruned_banks.push(HeapGc.PrunedBank {})
+}
+
+@inline
+priv fn heap_gc_push_byte(mut h: Heap, billed: u64) {
+    h.gc.byte_billed.push(billed)
+    h.gc.pruned_byte_locked.push(.None)
+}
 
 @inline
 priv fn heap_bill_bump(mut table: Vec<u64>, idx: u64, delta: u64) -> u64 {
@@ -96,41 +163,192 @@ priv fn heap_bill_add_bank(mut h: Heap, b: u64, delta: u64, log: GcLogMode) {
     }
 }
 
-/// Credits `delta` to a pre-existing byte bank and records an undo entry for `heap_rollback`.
+/// Credits `delta` to a pre-existing byte bank; records an undo entry when `log` is `.Logged`.
 @inline
-priv fn heap_bill_add_byte(mut h: Heap, y: u64, delta: u64) {
+priv fn heap_bill_add_byte(mut h: Heap, y: u64, delta: u64, log: GcLogMode) {
     if delta == 0 || !heap_bill_active(h) || y > std.u32.MAX.to_u64() { return }
     let added = heap_bill_bump(mut h.gc.byte_billed, y, delta)
-    if added > 0 {
+    if added > 0 && log is .Logged {
         h.gc.bill_log.push(.Bill { target: .Byte, index: y.to_u32(), delta: added })
+    }
+}
+
+/// Credits `delta` for temporary host scratch dropped before the instruction finishes so the next
+/// GC refunds it instead of pinning it to a live bank forever.
+@inline
+priv fn heap_bill_add_transient(mut h: Heap, delta: u64, log: GcLogMode) {
+    if delta == 0 || !heap_bill_active(h) { return }
+    let prev = h.gc.transient_billed
+    let next = seq_cap_add(prev, delta)
+    h.gc.transient_billed = next
+    let added = next - prev
+    if added > 0 && log is .Logged {
+        h.gc.bill_log.push(.Transient(added))
+    }
+}
+
+/// Moves up to `want` billed bytes from item bank `b` onto `Diff` cell `k`, keeping a deterministic
+/// floor of `max(EMPTY_BUF_BYTES, 8 * h.banks[b].len())` on `b` (independent of host allocator
+/// capacity) so popped or overwritten payloads stay billed while `k` is live and refund when `k` dies.
+priv fn heap_bill_transfer_bank_to_cell(mut h: Heap, b: u64, k: u64, want: u64, log: GcLogMode) {
+    if want == 0 || !heap_bill_active(h) || b < h.gc.entry_banks || b >= h.gc.bank_billed.len() || k >= h.gc.cell_billed.len() || b > std.u32.MAX.to_u64() || k > std.u32.MAX.to_u64() { return }
+    let len_floor = if b < h.banks.len() { seq_cap_mul(8, h.banks[b].len()) } else { 0 }
+    let floor = if len_floor > EMPTY_BUF_BYTES { len_floor } else { EMPTY_BUF_BYTES }
+    let cur = h.gc.bank_billed[b]
+    if cur <= floor { return }
+    let avail = cur - floor
+    let take = if want < avail { want } else { avail }
+    let added = heap_bill_bump(mut h.gc.cell_billed, k, take)
+    h.gc.bank_billed[b] = cur - added
+    if added > 0 && log is .Logged {
+        h.gc.bill_log.push(.Transfer { bank: b.to_u32(), cell: k.to_u32(), delta: added })
+    }
+}
+
+@inline
+priv fn heap_gc_pruned_bank_empty(p: HeapGc.PrunedBank) -> bool {
+    p.olders is .None
+        && p.locked_older is .None
+        && !p.shared
+        && p.aliased is .Clear
+        && !p.locked_chain_any
+        && p.locked_top is .None
+        && p.locked_top_len == 0
+        && p.locked_other_len == 0
+}
+
+@inline
+priv fn heap_gc_widen_opt_max(cur: Option<u64>, val: u64) -> Option<u64> {
+    match cur {
+        .Some(prev) => .Some(if val > prev { val } else { prev }),
+        .None => .Some(val),
+    }
+}
+
+/// Folds a pruned locked snapshot terminating at a `Fixed(len)` prefix into `p`, matching
+/// `BankLockHint.note` (`term == .None` when the terminal cell is dead or detached).
+priv fn heap_gc_note_pruned_fixed(mut p: HeapGc.PrunedBank, term: Option<CellId>, len: u64) {
+    if len == 0 { return }
+    match term {
+        .None => if len > p.locked_other_len { p.locked_other_len = len },
+        .Some(cid) => {
+            if p.locked_top is .Some(cur) && cur == cid.raw {
+                if len > p.locked_top_len { p.locked_top_len = len }
+            } else if len > p.locked_top_len {
+                if p.locked_top_len > p.locked_other_len { p.locked_other_len = p.locked_top_len }
+                p.locked_top = .Some(cid.raw)
+                p.locked_top_len = len
+            } else if len > p.locked_other_len {
+                p.locked_other_len = len
+            }
+        }
     }
 }
 
 /// Highest positive older `Prefix` length pruned from item bank `b` by an earlier GC, or `0`.
 @inline
 priv fn heap_gc_pruned_floor(h: Heap, b: u64) -> u64 {
-    if b < h.gc.pruned_olders.len() && h.gc.pruned_olders[b] is .Some(span) { span.hi } else { 0 }
+    if b < h.gc.pruned_banks.len() && h.gc.pruned_banks[b].olders is .Some(span) { span.hi } else { 0 }
+}
+
+/// Maximum length of any pruned locked entry removed from `h.olders[b]` or `h.byte_olders[b]`.
+@inline
+priv fn heap_gc_pruned_locked_older(h: Heap, b: u64, table: OlderTable) -> Option<u64> {
+    match table {
+        .Items => if b < h.gc.pruned_banks.len() { h.gc.pruned_banks[b].locked_older } else { .None },
+        .Bytes => if b < h.gc.pruned_byte_locked.len() { h.gc.pruned_byte_locked[b] } else { .None },
+    }
+}
+
+priv fn heap_gc_resolve_pruned_top(h: Heap, bk: u64, tid: CellId, fallback_len: u64) -> (Option<u64>, BankKind) {
+    let tk = tid.raw.to_u64()
+    if tk >= h.cells.len() { return (.None, .Fixed(fallback_len)) }
+    if h.cells[tk] is .Prefix { bank, kind } {
+        return if bank.raw.to_u64() == bk { (.Some(tk), kind) } else { (.None, .Fixed(fallback_len)) }
+    }
+    if heap_snapshot_step(h, tk) is .Some {
+        let visited = Set.new()
+        if heap_snapshot_bank(h, tid, mut visited) is .Bank { bank, cell } && bank.raw.to_u64() == bk && h.cells[cell] is .Prefix { kind, .. } {
+            return (.Some(cell), kind)
+        }
+    }
+    (.None, .Fixed(fallback_len))
+}
+
+/// Whether any snapshot or locked chain previously pruned from item bank `bk` matches `scope` and
+/// `skip`, preserving `heap_bank_has_snapshot` parity with an uncompacted run.
+priv fn heap_gc_pruned_bank_hits(h: Heap, bk: u64, skip: Option<u64>, scope: SnapshotScope) -> bool {
+    if bk >= h.gc.pruned_banks.len() { return false }
+    let p = h.gc.pruned_banks[bk]
+    let aliased_hits_any = p.aliased is .Chain || (p.aliased is .Prefix && bk < h.banks.len() && h.banks[bk].len() > 0)
+    match scope {
+        .AnyOther => p.shared || aliased_hits_any,
+        .LockedOnly => p.locked_other_len > 0 || p.locked_top_len > 0 || p.locked_chain_any || aliased_hits_any,
+        .LockedOtherAt(at) => {
+            if p.locked_other_len > at { return true }
+            if p.aliased is .Prefix | .Chain && bk < h.banks.len() && h.banks[bk].len() > at { return true }
+            if p.locked_top is .Some(raw) {
+                let (term_opt, kind) = heap_gc_resolve_pruned_top(h, bk, CellId { raw }, p.locked_top_len)
+                if !(term_opt is .Some(tc) && skip is .Some(sk) && tc == sk) {
+                    let len = match kind {
+                        .Fixed(flen) => flen,
+                        .Arena | .Writable => if bk < h.banks.len() { h.banks[bk].len() } else { 0 },
+                    }
+                    if len > at { return true }
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Folds pruned locked-snapshot summaries into `h.bank_locked_hint` during `heap_refresh_locked_hint`.
+priv fn heap_gc_fold_pruned_locks(mut h: Heap) {
+    let end = if h.gc.pruned_banks.len() < h.banks.len() { h.gc.pruned_banks.len() } else { h.banks.len() }
+    let dead_id = CellId { raw: std.u32.MAX }
+    for bk in 0..end {
+        let aliased = h.gc.pruned_banks[bk].aliased
+        let chain_any = h.gc.pruned_banks[bk].locked_chain_any
+        let other_len = h.gc.pruned_banks[bk].locked_other_len
+        let top = h.gc.pruned_banks[bk].locked_top
+        let top_len = h.gc.pruned_banks[bk].locked_top_len
+        let bank = BufBank { raw: bk.to_u32() }
+        if aliased is .Prefix | .Chain {
+            heap_mark_bank_locked(mut h, bank, dead_id, .Arena)
+        }
+        if other_len > 0 || chain_any {
+            heap_mark_bank_locked(mut h, bank, dead_id, .Fixed(other_len))
+        }
+        if top is .Some(raw) {
+            let (term_opt, kind) = heap_gc_resolve_pruned_top(h, bk, CellId { raw }, top_len)
+            let cid = match term_opt {
+                .Some(tc) => CellId { raw: tc.to_u32() },
+                .None => dead_id,
+            }
+            heap_mark_bank_locked(mut h, bank, cid, kind)
+        }
+    }
 }
 
 /// Drops pruned older `Prefix` lengths `>= n` when item bank `b` shrinks in place to `n`.
 /// Records an undo entry in `bill_log` when `log` is `.Logged` so `heap_rollback` restores it.
 @inline
 priv fn heap_gc_trim_pruned_olders(mut h: Heap, b: u64, n: u64, log: GcLogMode) {
-    if b >= h.gc.pruned_olders.len() { return }
-    let .Some(prev) = h.gc.pruned_olders[b] else { return }
+    if b >= h.gc.pruned_banks.len() { return }
+    let .Some(prev) = h.gc.pruned_banks[b].olders else { return }
     if prev.hi < n { return }
     if log is .Logged && b <= std.u32.MAX.to_u64() {
         h.gc.bill_log.push(.OlderSpan { bank: b.to_u32(), prev })
     }
-    h.gc.pruned_olders[b] = if n == 0 || prev.lo >= n {
+    h.gc.pruned_banks[b].olders = if n == 0 || prev.lo >= n {
         .None
     } else {
         .Some(HeapGc.OlderSpan { lo: prev.lo, hi: n - 1 })
     }
 }
 
-/// Unwinds `bill_log` back to `mk.bill_log` and truncates `pruned_olders` (even when `.Off`) and
-/// active per-entry billing tables back to `mk`.
+/// Unwinds `bill_log` back to `mk.bill_log` and truncates `pruned_banks` / `pruned_byte_locked`
+/// (even when `.Off`) and active per-entry billing tables back to `mk`.
 priv fn heap_bill_rollback(mut h: Heap, mk: HeapMark) {
     while h.gc.bill_log.len() > mk.bill_log {
         let entry = h.gc.bill_log.pop() ?? break
@@ -143,13 +361,23 @@ priv fn heap_bill_rollback(mut h: Heap, mk: HeapMark) {
                     .Byte => if idx < h.gc.byte_billed.len() { h.gc.byte_billed[idx] = std.u64.saturating_sub(h.gc.byte_billed[idx], delta) },
                 }
             }
+            .Transient(delta) => {
+                h.gc.transient_billed = std.u64.saturating_sub(h.gc.transient_billed, delta)
+            }
+            .Transfer { bank, cell, delta } => {
+                let b = bank.to_u64()
+                let k = cell.to_u64()
+                if b < h.gc.bank_billed.len() { h.gc.bank_billed[b] = seq_cap_add(h.gc.bank_billed[b], delta) }
+                if k < h.gc.cell_billed.len() { h.gc.cell_billed[k] = std.u64.saturating_sub(h.gc.cell_billed[k], delta) }
+            }
             .OlderSpan { bank, prev } => {
                 let b = bank.to_u64()
-                if b < h.gc.pruned_olders.len() { h.gc.pruned_olders[b] = .Some(prev) }
+                if b < h.gc.pruned_banks.len() { h.gc.pruned_banks[b].olders = .Some(prev) }
             }
         }
     }
-    if h.gc.pruned_olders.len() > mk.banks { h.gc.pruned_olders.truncate(mk.banks) }
+    if h.gc.pruned_banks.len() > mk.banks { h.gc.pruned_banks.truncate(mk.banks) }
+    if h.gc.pruned_byte_locked.len() > mk.bytes { h.gc.pruned_byte_locked.truncate(mk.bytes) }
     if !heap_bill_active(h) { return }
     if h.gc.cell_billed.len() > mk.cells { h.gc.cell_billed.truncate(mk.cells) }
     if h.gc.bank_billed.len() > mk.banks { h.gc.bank_billed.truncate(mk.banks) }
@@ -158,7 +386,7 @@ priv fn heap_bill_rollback(mut h: Heap, mk: HeapMark) {
 
 /// Enables GC for a top-level bounded program-mode `eval_run_loop`, or pauses collection (while
 /// keeping billing aligned) across a nested `eval_run_loop` whose caller frames are not passed in.
-priv fn heap_gc_enter(mut h: Heap, clk: EvalClock) -> HeapGc.Guard {
+priv fn heap_gc_enter(mut h: Heap, clk: EvalClock, entry_hmk: HeapMark) -> HeapGc.Guard {
     match h.gc.mode {
         .On => {
             let prev_next = h.gc.next_bytes
@@ -174,13 +402,25 @@ priv fn heap_gc_enter(mut h: Heap, clk: EvalClock) -> HeapGc.Guard {
             h.gc.cell_billed = Vec.filled(h.cells.len(), 0)
             h.gc.bank_billed = Vec.filled(h.banks.len(), 0)
             h.gc.byte_billed = Vec.filled(h.bytes.len(), 0)
-            if h.gc.pruned_olders.len() > h.banks.len() {
-                h.gc.pruned_olders.truncate(h.banks.len())
+            if h.gc.pruned_banks.len() > h.banks.len() {
+                h.gc.pruned_banks.truncate(h.banks.len())
             } else {
-                compiler.grow_to(mut h.gc.pruned_olders, h.banks.len(), .None)
+                while h.gc.pruned_banks.len() < h.banks.len() {
+                    h.gc.pruned_banks.push(HeapGc.PrunedBank {})
+                }
+            }
+            if h.gc.pruned_byte_locked.len() > h.bytes.len() {
+                h.gc.pruned_byte_locked.truncate(h.bytes.len())
+            } else {
+                compiler.grow_to(mut h.gc.pruned_byte_locked, h.bytes.len(), .None)
             }
             h.gc.bill_log.clear()
             h.gc.arena_floor = 0
+            h.gc.entry_cells = entry_hmk.cells
+            h.gc.entry_banks = entry_hmk.banks
+            h.gc.entry_bytes = entry_hmk.bytes
+            h.gc.transient_billed = 0
+            h.gc.skip_step_trace = false
             h.gc.last_bytes = 0
             h.gc.last_step = NO_LIMIT
             h.gc.next_bytes = if clk.bytes_max / 4 > 0 { clk.bytes_max / 4 } else { 1 }
@@ -191,7 +431,7 @@ priv fn heap_gc_enter(mut h: Heap, clk: EvalClock) -> HeapGc.Guard {
 }
 
 /// Restores the prior GC mode when `eval_run_loop` exits; keeps `rt_freed` (and any non-empty
-/// `pruned_olders` spans) intact for later checks on the same `Heap`.
+/// `pruned_banks` / `pruned_byte_locked` entries) intact for later checks on the same `Heap`.
 priv fn heap_gc_leave(mut h: Heap, guard: HeapGc.Guard) {
     match guard {
         .Inactive => (),
@@ -205,11 +445,18 @@ priv fn heap_gc_leave(mut h: Heap, guard: HeapGc.Guard) {
             h.gc.last_bytes = 0
             h.gc.last_step = NO_LIMIT
             h.gc.arena_floor = 0
+            h.gc.entry_cells = 0
+            h.gc.entry_banks = 0
+            h.gc.entry_bytes = 0
+            h.gc.transient_billed = 0
+            h.gc.skip_step_trace = false
             h.gc.cell_billed = []
             h.gc.bank_billed = []
             h.gc.byte_billed = []
-            let keep_pruned = for opt in h.gc.pruned_olders { if opt is .Some { break true } } else { false }
-            if !keep_pruned { h.gc.pruned_olders = [] }
+            let keep_banks = for p in h.gc.pruned_banks { if !heap_gc_pruned_bank_empty(p) { break true } } else { false }
+            if !keep_banks { h.gc.pruned_banks = [] }
+            let keep_bytes = for opt in h.gc.pruned_byte_locked { if opt is .Some { break true } } else { false }
+            if !keep_bytes { h.gc.pruned_byte_locked = [] }
             h.gc.bill_log = []
         }
     }
@@ -226,288 +473,70 @@ priv fn heap_gc_used(clk: EvalClock, active_lent: u64) -> u64 {
 }
 
 @inline
+priv fn heap_gc_drain_log(mut h: Heap) {
+    if h.gc.mode is .On && h.gc.bill_log.len() >= GC_BILL_LOG_DRAIN { h.gc.bill_log.clear() }
+}
+
+@inline
 priv fn heap_gc_due(h: Heap, clk: EvalClock, active_lent: u64) -> bool {
     if !(h.gc.mode is .On) || h.gc.next_bytes == NO_LIMIT || clk.const_stack.len() > 0 { return false }
     if clk.steps == h.gc.last_step && clk.bytes <= h.gc.last_bytes { return false }
     heap_gc_used(clk, active_lent) >= h.gc.next_bytes
 }
 
-priv fn heap_gc_place_store_bytes(h: Heap, place: compiler.BirPlace, f: EvalFrame, dst_id: CellId) -> u64 fails { Trap, Gap } {
-    if place.projections.len() == 0 { return 0 }
-    let (plan, _, _, _) = seq_store_plan(h, place, f, dst_id)?
-    plan.host_bytes
-}
-
-priv fn heap_gc_store_place_bytes(h: Heap, place: compiler.BirPlace, f: EvalFrame) -> Option<u64> fails { Trap, Gap } {
-    let parents: Vec<Val> = []
-    let indices: Vec<u64> = []
-    let cur = place_slot(f, place.root)?
-    for proj in place.projections {
-        if proj is .Deref { continue }
-        let at = place_proj_index(proj, f)?
-        let child = place_child(cur, proj, f, h)?
-        parents.push(cur)
-        indices.push(at)
-        cur = child
-    }
-    if parents.len() == 0 { return .None }
-    let (compacted, compact_hb) = place_compact_plan(h, parents, place)
-    let chain = heap_replace_chain_plan(h, parents, indices, compacted)?
-    .Some(seq_cap_add(compact_hb, chain.host_bytes))
-}
-
-priv fn heap_gc_reg_may_clone(m: compiler.BirModule, mut bc: ByteCode, h: Heap, f: EvalFrame, reg: u32) -> bool {
-    let i = reg.to_u64()
-    if i >= f.kinds.len() || !(f.kinds[i] is .Boxed) { return false }
-    if i < f.boxed.len() && f.boxed[i] is .Str { s, cap, .. } {
-        return cap > 0 && s.len() > compiler.SSO_MAX_LEN
-    }
-    if !h.has_reserved_str && !h.has_enum_cell && h.bytes.len() == 0 && h.banks.len() == 0 { return false }
-    match eval_reg_type_of(m, f.func, reg) {
-        .Some(ty) => bc_ty_clone_mask(mut bc, m, ty) != 0,
-        .None => true,
-    }
-}
-
-priv fn heap_gc_call_plan(m: compiler.BirModule, index: Vec<Option<u32>>, mut bc: ByteCode, h: Heap, f: EvalFrame, callee: u32, args: Vec<compiler.BirCallArg>) -> HeapGc.Preflight fails { Gap } {
-    let func = eval_callee(m, index, callee)?
-    if bc.cstr_ops.rt_alloc is .Some(ra) && ra == func {
-        if args.len() == 1 && args[0] is .ByValue { reg, .. } {
-            let bytes = seq_index(f, reg)?
-            let _ = heap_rt_plan(h, bytes)?
-            return .Need(buf_host_bytes(bytes, bytes))
-        }
-        return .NearCap
-    }
-    if bc.cstr_ops.str_with_capacity is .Some(sw) && sw == func {
-        if args.len() == 2 && args[0] is .ByValue { reg, .. } {
-            let cap = seq_index(f, reg)?
-            if cap == 0 || cap >= std.rt.BUF_CAP_LIMIT { return .Skip }
-            return .Need(str_usable_cap(cap))
-        }
-        return .NearCap
-    }
-    let fi = func.to_u64()
-    if (bc.cstr_ops.str_reserve is .Some(sr) && sr == func)
-        || (bc.cstr_ops.cstr_to_str is .Some(ct) && ct == func)
-        || (bc.tape_pick is .Some(tp) && tp == func)
-        || (fi < bc.fiber_ops.len() && bc.fiber_ops[fi] is .Some) {
-        return .NearCap
-    }
-    if f.lent_bytes != 0 { return .NearCap }
-    let has_heap_clone = h.has_reserved_str || h.has_enum_cell || h.bytes.len() > 0 || h.banks.len() > 0
-    for arg in args {
-        match arg {
-            .ByValue { reg, .. } => if heap_gc_reg_may_clone(m, mut bc, h, f, reg) { return .NearCap },
-            .ByPlace { place, .. } => if has_heap_clone && bc_ty_clone_mask(mut bc, m, eval_place_ty(m, f.func, place)) != 0 { return .NearCap },
-        }
-    }
-    .Skip
-}
-
-/// Computes the exact host-byte need (reusing the VM's own plan helpers) or `.NearCap` pressure
-/// class for one slow-path `BirOp`. Any `Trap`/`Gap` is treated as `.Skip` by `heap_gc_preflight`
-/// so the real instruction reports the exact diagnostic without a wasted collection.
-priv fn heap_gc_op_plan(m: compiler.BirModule, index: Vec<Option<u32>>, mut bc: ByteCode, h: Heap, f: EvalFrame, op: compiler.BirOp) -> HeapGc.Preflight fails { Trap, Gap } {
-    match op {
-        .BufFilled { count, elem_ty, elem, .. } => {
-            let n = seq_index(f, count)?
-            let item = eval_reg(f, elem)?
-            let (elem_kind, _, _, host) = seq_buf_filled_plan(m, h, item, elem_ty, n)?
-            if (elem_kind is .Byte && n > SEQ_MAX_BYTES) || (elem_kind is .Value && n > SEQ_MAX_ITEMS) {
-                return .Skip
-            }
-            .Need(host)
-        }
-        .ArenaAllocSlice { len, init, .. } => {
-            let n = seq_index(f, len)?
-            if n > SEQ_MAX_ITEMS { return .Skip }
-            let item = eval_reg(f, init)?
-            .Need(heap_arena_alloc_host_bytes(n, item))
-        }
-        .ArenaEmptySlice => .Need(seq_cap_add(EMPTY_BUF_BYTES, DIFF_CELL_BYTES)),
-        .BufNew => .Need(EMPTY_BUF_BYTES),
-        .BufDropFrom { place, .. } => {
-            let buf = eval_load(place, f, h)?
-            if !(heap_cap(h, buf)? is .Some(cap) && cap > 0) { return .Skip }
-            let store_hb = heap_gc_place_store_bytes(h, place, f, heap_id(buf)?)?
-            .Need(seq_cap_add(EMPTY_BUF_BYTES, store_hb))
-        }
-        .BufGrowU8 { place, used, new_cap, .. } => {
-            let buf = eval_load(place, f, h)?
-            let n = heap_buf_len(h, buf)?
-            let u = seq_index(f, used)?
-            if u > n { return .Skip }
-            let cap = seq_index(f, new_cap)?
-            let target = if n > cap { n } else { cap }
-            if target == 0 { return .Skip }
-            let elem = match eval_type_at(m, eval_place_ty(m, f.func, place), "grow")? {
-                .Buf(e) => e,
-                _ => return .Skip,
-            }
-            let is_u8 = eval_type_at(m, elem, "grow element")? is .Scalar(.U8)
-            let leaf_opt: Option<u64> = if is_u8 {
-                match seq_grow_bytes_plan(h, buf, u, target)? {
-                    .Some(sp) => .Some(sp.host_bytes),
-                    .None => .None,
-                }
-            } else {
-                match seq_reserve_items_plan(h, buf, target)? {
-                    .Some((sp, _)) => .Some(seq_cap_add(sp.host_bytes, heap_plan_span_str_bytes(h, buf, 0, n))),
-                    .None => .None,
-                }
-            }
-            let .Some(leaf_hb) = leaf_opt else { return .Skip }
-            let store_hb = heap_gc_place_store_bytes(h, place, f, heap_id(buf)?)?
-            .Need(seq_cap_add(leaf_hb, store_hb))
-        }
-        .BufCopyBytes { place, at, src, from, count, .. } => {
-            let cnt = seq_index(f, count)?
-            if cnt == 0 { return .Skip }
-            let dst = eval_load(place, f, h)?
-            let dst_id = heap_check_id(h, heap_id(dst)?)?
-            let off = seq_index(f, at)?
-            let elem_opt = seq_place_buf_elem(m, f, place)
-            let byte_elem = match elem_opt {
-                .Some(e) => seq_ty_is_u8(m, e),
-                .None => true,
-            }
-            let wm: WriteMode = if seq_place_is_stack_array(m, f, place) { .NoAlloc } else { .Native }
-            if byte_elem {
-                if cnt > SEQ_MAX_BYTES || off > SEQ_MAX_BYTES - cnt { return .Skip }
-                match seq_buf_copy_bytes_plan(h, dst, dst_id, off, cnt, wm)? {
-                    .Some((sp, _)) => .Need(seq_cap_add(sp.host_bytes, heap_gc_place_store_bytes(h, place, f, dst_id)?)),
-                    .None => .Need(cnt),
-                }
-            } else {
-                if cnt > SEQ_MAX_ITEMS || off > SEQ_MAX_ITEMS - cnt { return .Skip }
-                let plan = heap_buf_copy_items_plan(h, dst, off, cnt, wm)?
-                let total_hb = seq_cap_add(plan.host_bytes, heap_gc_place_store_bytes(h, place, f, dst_id)?)
-                let chunk_bytes = seq_cap_mul(8, cnt)
-                let need_hb = if total_hb > chunk_bytes { total_hb } else { chunk_bytes }
-                let chunk_str = if heap_is_bytes_checked(h, dst_id)? {
-                    0
-                } else {
-                    let source = if src is .Some(sr) { eval_reg(f, sr)? } else { Val.Cell(dst_id) }
-                    let src_off = seq_index(f, from)?
-                    let slen = heap_live_len(h, source)?
-                    if src_off > slen || cnt > slen - src_off { return .Skip }
-                    heap_buf_span_str_bytes(h, source, src_off, cnt)?
-                }
-                .Need(seq_cap_add(need_hb, chunk_str))
-            }
-        }
-        .BufSlice { place, writable, .. } => if writable {
-            let buf = eval_load(place, f, h)?
-            let leaf_hb = heap_writable_slice_host_bytes(h, buf)?
-            let store_hb = heap_gc_place_store_bytes(h, place, f, heap_id(buf)?)?
-            .Need(seq_cap_add(leaf_hb, store_hb))
-        } else {
-            .Need(DIFF_CELL_BYTES)
-        },
-        .SliceSub => .Need(DIFF_CELL_BYTES),
-        .MakeArrayRepeat { elem_ty, len, elem, .. } => {
-            let n = len.to_u64()
-            if n > SEQ_MAX_ITEMS { return .Skip }
-            let item = eval_reg(f, elem)?
-            if n > 0 && item is .Cell {
-                let mask = bc_ty_clone_mask(mut bc, m, elem_ty)
-                let want_u8 = (h.bytes.len() > 0 || h.banks.len() > 0) && (mask & BC_CLONE_U8_BUF) != 0
-                let want_cell = h.has_enum_cell && (mask & BC_CLONE_CELL) != 0
-                if want_u8 || want_cell {
-                    let mode = (if h.has_reserved_str { BC_CLONE_STR } else { 0 }) | BC_CLONE_U8_BUF | BC_CLONE_CELL
-                    return .Need(heap_array_repeat_clone_host_bytes(m, h, n, item, elem_ty, mode)?)
-                }
-            }
-            if n > 0 && heap_val_may_clone_str(h, item) {
-                return .Need(heap_array_repeat_clone_host_bytes(m, h, n, item, elem_ty, BC_CLONE_STR)?)
-            }
-            .Need(heap_record_fill_host_bytes(n, item))
-        }
-        .MakeStruct { fields, .. } | .MakeTuple { elems: fields, .. } | .MakeEnum { fields, .. } | .ConstructRec { fields, .. } => {
-            .Need(heap_agg_host_bytes(f, fields))
-        }
-        .MakeFn { captures, .. } => if captures.len() == 0 { .Skip } else { .Need(heap_agg_host_bytes(f, captures)) },
-        .MakeStackFn { captures, .. } => .Need(heap_cell_bytes(captures.len())),
-        .RtAlloc { size, .. } => {
-            let bytes = seq_index(f, size)?
-            let _ = heap_rt_plan(h, bytes)?
-            .Need(buf_host_bytes(bytes, bytes))
-        }
-        .BufSet { place, index: idx, elem, .. } => {
-            let buf = eval_load(place, f, h)?
-            let i = seq_index(f, idx)?
-            let x = eval_reg(f, elem)?
-            let wm: WriteMode = if seq_place_is_stack_array(m, f, place) { .NoAlloc } else { .Native }
-            let plan = heap_buf_set_plan(h, buf, i, wm)?
-            let id = heap_check_id(h, heap_id(buf)?)?
-            let extra_str = if heap_is_bytes_checked(h, id)? { 0 } else { val_host_str_bytes(x) }
-            let store_hb = heap_gc_place_store_bytes(h, place, f, id)?
-            .Need(seq_cap_add(seq_cap_add(plan.host_bytes, extra_str), store_hb))
-        }
-        .StorePlace { place, src } => {
-            if place.projections.len() == 0 { return .Skip }
-            let .Some(store_hb) = heap_gc_store_place_bytes(h, place, f)? else { return .Skip }
-            let v = eval_reg(f, src)?
-            .Need(seq_cap_add(store_hb, val_host_str_bytes(v)))
-        }
-        .StrConcat { lhs, rhs, .. } => {
-            let .Str { s: a, .. } = eval_reg(f, lhs)? else { return .Skip }
-            let .Str { s: b, .. } = eval_reg(f, rhs)? else { return .Skip }
-            .Need(str_owned_plan(seq_cap_add(a.len(), b.len())).1.host_bytes)
-        }
-        .StrPush { place, src } => {
-            let .Str { s, cap, .. } = eval_load(place, f, h)? else { return .Skip }
-            let .Str { s: tail, .. } = eval_reg(f, src)? else { return .Skip }
-            if tail.len() == 0 { return .Skip }
-            let root_only = place.projections.len() == 0
-            let (_, sp) = str_push_plan(f, s.len(), cap, tail.len(), root_only)?
-            let store_hb = if root_only { 0 } else { heap_gc_store_place_bytes(h, place, f)? ?? 0 }
-            .Need(seq_cap_add(sp.host_bytes, store_hb))
-        }
-        .Copy { src, .. } => if heap_gc_reg_may_clone(m, mut bc, h, f, src) { .NearCap } else { .Skip },
-        .Call { callee, args, .. } => heap_gc_call_plan(m, index, mut bc, h, f, callee, args)?,
-        .BufPush | .BufPushWithinCap | .BufPop | .BufTruncate | .StoreLe | .VolatileZero
-        | .StrSlice | .StrFromChar | .StrFromUtf8Unchecked | .BufStrView | .BufIntoStr
-        | .RtBufFromParts | .RtStrFromParts | .RtStrParts | .RtJobParts | .RtSliceFromParts | .RtCellAddr
-        | .SwapPlaces | .CellStore | .LoadConstDef | .QuoteDef | .HostIo | .CarryArith
-        | .LaneBinary | .LaneSplat | .LaneOp
-        | .CryptoSha256Blocks | .CryptoAesCtrXor | .CryptoGhashBlocks | .CryptoSha512Blocks | .CryptoSha1Blocks
-        | .TakeRec | .CallFn | .CCall => .NearCap,
-        _ => .Skip,
-    }
-}
-
-/// Pure check before a slow-path allocating op so dead garbage below `next_bytes` (or dropped after
-/// an earlier collection at the same `clk.bytes`, including when `next_bytes == NO_LIMIT` at
-/// `bytes_max`) is collected once before failing `VM byte cap spent`.
-priv fn heap_gc_preflight(m: compiler.BirModule, index: Vec<Option<u32>>, mut bc: ByteCode, h: Heap, clk: EvalClock, f: EvalFrame, op: compiler.BirOp) -> bool {
-    if !(h.gc.mode is .On) || clk.const_stack.len() > 0 || clk.bytes == 0 { return false }
-    if clk.steps == h.gc.last_step && clk.bytes <= h.gc.last_bytes { return false }
-    let plan: HeapGc.Preflight = try {
-        heap_gc_op_plan(m, index, mut bc, h, f, op)?
-    } catch {
-        Trap { .. } => .Skip,
-        Gap { .. } => .Skip,
-    }
-    match plan {
-        .Skip => false,
-        .Need(bytes) => bytes > 0 && !heap_bytes_fit(clk, f.lent_bytes, bytes),
-        .NearCap => {
-            let min_step = heap_gc_min_step(clk.bytes_max)
-            seq_cap_add(heap_gc_used(clk, f.lent_bytes), min_step) > clk.bytes_max
-        }
-    }
-}
-
-/// Slow-path safe-point predicate combining `bill_log` draining, threshold check, and preflight.
 @inline
-priv fn heap_gc_should_collect(m: compiler.BirModule, index: Vec<Option<u32>>, mut bc: ByteCode, mut h: Heap, clk: EvalClock, f: EvalFrame, op: compiler.BirOp) -> bool {
+priv fn heap_gc_poll(mut h: Heap, clk: EvalClock, active_lent: u64) -> bool {
     if !(h.gc.mode is .On) { return false }
-    if h.gc.bill_log.len() >= GC_BILL_LOG_DRAIN { h.gc.bill_log.clear() }
-    if clk.const_stack.len() > 0 { return false }
-    if heap_gc_due(h, clk, f.lent_bytes) { return true }
-    heap_gc_preflight(m, index, mut bc, h, clk, f, op)
+    heap_gc_drain_log(mut h)
+    heap_gc_due(h, clk, active_lent)
+}
+
+@inline
+priv fn heap_gc_can_retry_at(h: Heap, clk: EvalClock, pre_step: u64, pre_bytes: u64) -> bool {
+    h.gc.mode is .On && clk.const_stack.len() == 0 && pre_bytes > 0 && !(pre_step == h.gc.last_step && pre_bytes <= h.gc.last_bytes)
+}
+
+priv fn heap_gc_retry_mark_at(h: Heap, clk: EvalClock, f: EvalFrame, pre_step: u64, move saved_slot: Option<(u64, Val)>) -> Option<GcRetryMark> {
+    if !heap_gc_can_retry_at(h, clk, pre_step, clk.bytes) { return .None }
+    .Some(GcRetryMark {
+        heap: heap_mark(h),
+        clock: eval_clock_mark(clk),
+        steps: clk.steps,
+        left: clk.left,
+        f_steps: f.steps,
+        const_fresh_len: clk.const_fresh.len(),
+        meta_seen: if h.meta_seen.len() > 0 { h.meta_seen.clone() } else { [] },
+        saved_slot,
+    })
+}
+
+priv fn heap_gc_retry_restore(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame, move mk: GcRetryMark) {
+    let GcRetryMark { heap, clock, steps, left, f_steps, const_fresh_len, meta_seen, saved_slot } = move mk
+    while clk.const_fresh.len() > const_fresh_len {
+        let row = clk.const_fresh.pop() ?? break
+        let ck = row.to_u64()
+        if const_slot_ok(clk, ck) {
+            clk.const_memo[ck] = .None
+            clk.const_phase[ck] = .Cold
+        }
+    }
+    heap_rollback(mut h, heap)
+    eval_clock_restore(mut clk, move clock)
+    if meta_seen.len() > 0 { h.meta_seen = move meta_seen }
+    clk.steps = steps
+    clk.left = left
+    f.steps = f_steps
+    match move saved_slot {
+        .Some((idx, old)) => if idx < f.slots.len() { f.slots[idx] = old },
+        .None => (),
+    }
+}
+
+priv fn heap_gc_take_retry(what: str, move retry_mk: Option<GcRetryMark>, mut h: Heap, mut clk: EvalClock, mut f: EvalFrame) -> bool {
+    if !heap_is_byte_cap_gap(what, clk.bytes_max) { return false }
+    let .Some(mk) = move retry_mk else { return false }
+    heap_gc_retry_restore(mut h, mut clk, mut f, move mk)
+    true
 }
 
 @inline
@@ -543,28 +572,78 @@ priv fn heap_gc_remap_id(id: CellId, cell_map: Vec<u32>) -> CellId {
     CellId { raw: heap_gc_remap_raw(id.raw, cell_map) }
 }
 
-priv fn heap_gc_remap_olders(list: Vec<CellId>, marked: Vec<bool>, cell_map: Vec<u32>) -> Vec<CellId> {
-    let out: Vec<CellId> = []
-    for id in list {
-        let k = id.raw.to_u64()
-        if k < marked.len() && marked[k] { out.push(CellId { raw: cell_map[k] }) }
+/// Iteratively resolves `start` through `View.base` / `Diff.next` to its terminal `Prefix` item
+/// bank, memoizing every visited cell in `memo` so shared tails across dead cells stay O(N) and
+/// never report a false cycle.
+priv fn heap_gc_resolve_snap(h: Heap, start: u64, mut memo: Vec<HeapGc.SnapMemo>, mut trail: Vec<u32>) -> HeapGc.SnapMemo {
+    let n_cells = h.cells.len()
+    if start >= n_cells { return .Dead }
+    if !(memo[start] is .Unseen) { return memo[start] }
+    trail.clear()
+    let res: HeapGc.SnapMemo = loop (cur: u64 = start) {
+        if cur >= n_cells { break .Dead }
+        match memo[cur] {
+            .Unseen => (),
+            .Visiting => break .Dead,
+            .Bank { bank, cell } => break .Bank { bank, cell },
+            .Dead => break .Dead,
+        }
+        if h.cells[cur] is .Prefix { bank, .. } {
+            let out: HeapGc.SnapMemo = if bank.raw.to_u64() < h.banks.len() {
+                .Bank { bank: bank.raw, cell: cur.to_u32() }
+            } else {
+                .Dead
+            }
+            memo[cur] = out
+            break out
+        }
+        match heap_snapshot_step(h, cur) {
+            .Some(next) => {
+                memo[cur] = .Visiting
+                trail.push(cur.to_u32())
+                continue(next.raw.to_u64())
+            }
+            .None => {
+                memo[cur] = .Dead
+                break .Dead
+            }
+        }
     }
-    out
+    for raw in trail { memo[raw.to_u64()] = res }
+    res
 }
 
-priv fn heap_gc_remap_item_olders(h: Heap, b: u64, list: Vec<CellId>, marked: Vec<bool>, cell_map: Vec<u32>, mut span: Option<HeapGc.OlderSpan>) -> Vec<CellId> {
+priv fn heap_gc_remap_byte_olders(h: Heap, y: u64, list: Vec<CellId>, marked: Vec<bool>, cell_map: Vec<u32>, mut locked_max: Option<u64>) -> Vec<CellId> {
     let out: Vec<CellId> = []
     for id in list {
         let k = id.raw.to_u64()
         if k < marked.len() && marked[k] {
             out.push(CellId { raw: cell_map[k] })
-        } else if heap_older_len(h, b, id) is .Some(olen) && olen > 0 {
-            span = match span {
-                .Some(cur) => .Some(HeapGc.OlderSpan {
-                    lo: if olen < cur.lo { olen } else { cur.lo },
-                    hi: if olen > cur.hi { olen } else { cur.hi },
-                }),
-                .None => .Some(HeapGc.OlderSpan { lo: olen, hi: olen }),
+        } else if heap_locked(h, k) && heap_byte_older_len(h, y, id) is .Some(olen) {
+            locked_max = heap_gc_widen_opt_max(locked_max, olen)
+        }
+    }
+    out
+}
+
+priv fn heap_gc_remap_item_olders(h: Heap, b: u64, list: Vec<CellId>, marked: Vec<bool>, cell_map: Vec<u32>, mut pb: HeapGc.PrunedBank) -> Vec<CellId> {
+    let out: Vec<CellId> = []
+    for id in list {
+        let k = id.raw.to_u64()
+        if k < marked.len() && marked[k] {
+            out.push(CellId { raw: cell_map[k] })
+        } else if heap_older_len(h, b, id) is .Some(olen) {
+            if olen > 0 {
+                pb.olders = match pb.olders {
+                    .Some(cur) => .Some(HeapGc.OlderSpan {
+                        lo: if olen < cur.lo { olen } else { cur.lo },
+                        hi: if olen > cur.hi { olen } else { cur.hi },
+                    }),
+                    .None => .Some(HeapGc.OlderSpan { lo: olen, hi: olen }),
+                }
+            }
+            if heap_locked(h, k) {
+                pb.locked_older = heap_gc_widen_opt_max(pb.locked_older, olen)
             }
         }
     }
@@ -643,16 +722,130 @@ priv fn heap_gc_top_up_tombstone(mut cell_billed: Vec<u64>, s: u64, tombstone: u
     }
 }
 
-/// Handles `EvalStep.Gc` in `eval_run_loop`; returns `false` so the active fiber keeps running.
-priv fn heap_gc_step(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame, mut stack: Vec<EvalResume>, mut fib: Fibers, entry_hmk: HeapMark) -> bool {
-    heap_gc_collect(mut h, mut clk, mut f, mut stack, mut fib, entry_hmk)
-    false
+/// Stores `val` into `place`, retrying once after GC (keeping both `val` and `keep` rooted and
+/// rewritten) when the first attempt hits `VM byte cap spent`.
+priv fn heap_gc_eval_store(place: compiler.BirPlace, mut val: Val, mut keep: Val, mut f: EvalFrame, mut stack: Vec<EvalResume>, mut fib: Fibers, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+    let retry_mk = heap_gc_retry_mark_at(h, clk, f, clk.steps, .None)
+    let retry = try {
+        eval_store(place, val, mut f, mut h, mut clk)?
+        false
+    } catch {
+        Trap { kind, func, steps, site, detail } => fail Trap { kind, func, steps, site, detail },
+        Gap { what } => {
+            if !heap_gc_take_retry(what, move retry_mk, mut h, mut clk, mut f) { fail Gap { what } }
+            true
+        }
+    }
+    if retry {
+        let empty_f = EvalFrame { words: [], kinds: [], boxed: [], slots: [], func: 0, steps: 0 }
+        let active_lent = f.lent_bytes
+        heap_gc_collect_roots(mut h, mut clk, mut f, mut empty_f, mut val, mut keep, active_lent, mut stack, mut fib)
+        eval_store(place, val, mut f, mut h, mut clk)?
+    }
 }
 
-/// Deterministically marks reachable cells and banks from all VM roots, slides unpinned cells above
-/// `pin_floor` and banks/byte banks above `entry_hmk`, rewrites every surviving reference, and
-/// refunds only the exact `*_billed` bytes of reclaimed entries from `clk.bytes`.
-priv fn heap_gc_collect(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame, mut stack: Vec<EvalResume>, mut fib: Fibers, entry_hmk: HeapMark) {
+/// Runs a dual-projected `SwapPlaces` (`a` and `b` both have projections, so neither touches
+/// `slot_lent`), retrying each store once after GC while keeping the other loaded value rooted.
+priv fn heap_gc_swap_step(m: compiler.BirModule, a: compiler.BirPlace, b: compiler.BirPlace, origin: Option<u32>, mut f: EvalFrame, pc: EvalPc, mut stack: Vec<EvalResume>, mut fib: Fibers, mut h: Heap, mut clk: EvalClock, mut cap: TraceCapture) -> bool fails { Trap, Gap } {
+    try {
+        let va = eval_load(a, f, h)?
+        let vb = eval_load(b, f, h)?
+        heap_gc_eval_store(a, mut vb, mut va, mut f, mut stack, mut fib, mut h, mut clk)?
+        let unused: Val = .Unit
+        heap_gc_eval_store(b, mut va, mut unused, mut f, mut stack, mut fib, mut h, mut clk)?
+        false
+    } catch {
+        Trap { kind, func, steps, site, detail } => {
+            let at = eval_site(site, func, f, origin)
+            let t = eval_fault_trap(m, f, pc, stack, h, clk.trace, mut cap, kind, func, steps, at, detail)
+            if !clk.trace.on { eval_prepend_leaf_trap_frame(m, mut cap, func, at) }
+            fail t
+        }
+        Gap { what } => {
+            eval_fault_gap(m, f, pc, stack, h, clk.trace, mut cap)
+            fail Gap { what }
+        }
+    }
+}
+
+/// Rewinds the single `eval_tick` and `pc.ip += 1` of a `Call`/`CallFn` that hit
+/// `VM byte cap spent`, collects once, and returns `true` so `eval_run_loop` retries it.
+priv fn heap_gc_retry_call(what: str, move retry_mk: Option<GcRetryMark>, mut h: Heap, mut clk: EvalClock, mut f: EvalFrame, mut pc: EvalPc, mut stack: Vec<EvalResume>, mut fib: Fibers) -> bool {
+    if !heap_gc_take_retry(what, move retry_mk, mut h, mut clk, mut f) { return false }
+    pc.ip -= 1
+    clk.steps -= 1
+    if clk.left != NO_LIMIT { clk.left += 1 }
+    f.steps = clk.steps
+    if clk.trace.on { h.gc.skip_step_trace = true }
+    heap_gc_collect(mut h, mut clk, mut f, mut stack, mut fib)
+    true
+}
+
+priv fn heap_gc_store_wb_once(owner: StackOwnerAt, place: compiler.BirPlace, at: u64, child: EvalFrame, mut saved_caller: EvalFrame, mut stack: Vec<EvalResume>, mut fib: Fibers, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+    match owner {
+        .Caller(d) => eval_store_wb_paused(place, child, at, mut stack[d].caller, saved_caller.lent_bytes, mut h, mut clk)?,
+        .Top => eval_store_wb(place, child, at, mut saved_caller, mut h, mut clk)?,
+        .Fiber { fiber, at: .Some(d) } => eval_store_wb_paused(place, child, at, mut fib.all[fiber].stack[d].caller, saved_caller.lent_bytes, mut h, mut clk)?,
+        .Fiber { fiber, at: .None } => eval_store_wb_paused(place, child, at, mut fib.all[fiber].f, saved_caller.lent_bytes, mut h, mut clk)?,
+    }
+}
+
+/// Writes one `inout` argument or stack-closure capture back to `owner`, retrying once after GC
+/// (keeping `saved_caller`, `child`, and `ret_val` rooted and rewritten) on `VM byte cap spent`.
+priv fn heap_gc_store_wb(owner: StackOwnerAt, place: compiler.BirPlace, at: u64, mut child: EvalFrame, mut saved_caller: EvalFrame, mut ret_val: Val, mut stack: Vec<EvalResume>, mut fib: Fibers, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+    let retry_mk = heap_gc_retry_mark_at(h, clk, saved_caller, clk.steps, .None)
+    let retry = try {
+        heap_gc_store_wb_once(owner, place, at, child, mut saved_caller, mut stack, mut fib, mut h, mut clk)?
+        false
+    } catch {
+        Trap { kind, func, steps, site, detail } => fail Trap { kind, func, steps, site, detail },
+        Gap { what } => {
+            if !heap_gc_take_retry(what, move retry_mk, mut h, mut clk, mut saved_caller) { fail Gap { what } }
+            true
+        }
+    }
+    if retry {
+        let unused: Val = .Unit
+        let active_lent = saved_caller.lent_bytes
+        heap_gc_collect_roots(mut h, mut clk, mut saved_caller, mut child, mut ret_val, mut unused, active_lent, mut stack, mut fib)
+        heap_gc_store_wb_once(owner, place, at, child, mut saved_caller, mut stack, mut fib, mut h, mut clk)?
+    }
+}
+
+/// Clones recursive-enum cells returned by an unbaked const initializer, retrying once after GC
+/// (keeping `caller`, `child`, and `out` rooted and rewritten) on `VM byte cap spent`.
+priv fn heap_gc_clone_const_ret(m: compiler.BirModule, mut bc: ByteCode, mut h: Heap, move out: Val, dst: u32, const_k: u64, mut clk: EvalClock, mut child: EvalFrame, mut caller: EvalFrame, mut stack: Vec<EvalResume>, mut fib: Fibers) -> Val fails { Trap, Gap } {
+    if !(out is .Cell) { return out }
+    let root = out
+    let retry_mk = heap_gc_retry_mark_at(h, clk, caller, clk.steps, .None)
+    try {
+        return eval_clone_const_cells(m, mut bc, mut h, move root.clone(), dst, const_k, mut clk, caller)?
+    } catch {
+        Trap { kind, func, steps, site, detail } => fail Trap { kind, func, steps, site, detail },
+        Gap { what } => {
+            if !heap_gc_take_retry(what, move retry_mk, mut h, mut clk, mut caller) { fail Gap { what } }
+        }
+    }
+    let unused: Val = .Unit
+    let active_lent = caller.lent_bytes
+    heap_gc_collect_roots(mut h, mut clk, mut caller, mut child, mut root, mut unused, active_lent, mut stack, mut fib)
+    eval_clone_const_cells(m, mut bc, mut h, move root, dst, const_k, mut clk, caller)?
+}
+
+/// Collects with the active frame, call stack, fibers, `const_memo`, and harness handles as roots.
+priv fn heap_gc_collect(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame, mut stack: Vec<EvalResume>, mut fib: Fibers) {
+    let empty_f = EvalFrame { words: [], kinds: [], boxed: [], slots: [], func: 0, steps: 0 }
+    let extra_a: Val = .Unit
+    let extra_b: Val = .Unit
+    let active_lent = f.lent_bytes
+    heap_gc_collect_roots(mut h, mut clk, mut f, mut empty_f, mut extra_a, mut extra_b, active_lent, mut stack, mut fib)
+}
+
+/// Deterministically marks reachable cells and banks from all VM roots (plus optional `extra_f`,
+/// `extra_a`, `extra_b`), slides unpinned cells above `pin_floor` and banks/byte banks above the
+/// entry mark recorded in `heap_gc_enter`, rewrites every surviving reference, and refunds only
+/// the exact `*_billed` bytes of reclaimed entries (plus `transient_billed`) from `clk.bytes`.
+priv fn heap_gc_collect_roots(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame, mut extra_f: EvalFrame, mut extra_a: Val, mut extra_b: Val, active_lent: u64, mut stack: Vec<EvalResume>, mut fib: Fibers) {
     if !(h.gc.mode is .On) || clk.const_stack.len() > 0 { return }
     let n_cells = h.cells.len()
     let n_banks = h.banks.len()
@@ -663,13 +856,13 @@ priv fn heap_gc_collect(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame, mut s
         h.gc.last_step = clk.steps
         return
     }
-    let entry_cells = if entry_hmk.cells < n_cells { entry_hmk.cells } else { n_cells }
+    let entry_cells = if h.gc.entry_cells < n_cells { h.gc.entry_cells } else { n_cells }
     let raw_root = if h.frozen > entry_cells { h.frozen } else { entry_cells }
     let root_floor = if raw_root < n_cells { raw_root } else { n_cells }
     let raw_pin = if h.gc.arena_floor > root_floor { h.gc.arena_floor } else { root_floor }
     let pin_floor = if raw_pin < n_cells { raw_pin } else { n_cells }
-    let entry_banks = if entry_hmk.banks < n_banks { entry_hmk.banks } else { n_banks }
-    let entry_bytes = if entry_hmk.bytes < n_bytes { entry_hmk.bytes } else { n_bytes }
+    let entry_banks = if h.gc.entry_banks < n_banks { h.gc.entry_banks } else { n_banks }
+    let entry_bytes = if h.gc.entry_bytes < n_bytes { h.gc.entry_bytes } else { n_bytes }
 
     let marked = Vec.filled(n_cells, false)
     let pinned = Vec.filled(n_cells, false)
@@ -708,6 +901,9 @@ priv fn heap_gc_collect(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame, mut s
     }
 
     heap_gc_mark_frame(f, mut marked, mut work)
+    heap_gc_mark_frame(extra_f, mut marked, mut work)
+    heap_gc_mark_val(extra_a, mut marked, mut work)
+    heap_gc_mark_val(extra_b, mut marked, mut work)
     for r in stack { heap_gc_mark_frame(r.caller, mut marked, mut work) }
     for i in 0..fib.all.len() {
         if i == fib.cur.to_u64() || fib.all[i].state is .Done { continue }
@@ -803,19 +999,93 @@ priv fn heap_gc_collect(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame, mut s
         }
     }
 
-    // Remap weak side tables against pre-compaction `h.cells` before sliding.
+    // Remap weak side tables and summarize dead snapshots/locks against pre-compaction `h.cells`.
+    let snap_memo: Vec<HeapGc.SnapMemo> = Vec.filled(n_cells, .Unseen)
+    let snap_trail: Vec<u32> = []
     for b in 0..n_banks {
         if b < entry_banks || bank_live[b] {
-            let span = h.gc.pruned_olders[b]
-            let remapped = heap_gc_remap_item_olders(h, b, h.olders[b], marked, cell_map, mut span)
+            let prev = std.mem.replace(mut h.gc.pruned_banks[b], HeapGc.PrunedBank {})
+            let pb = HeapGc.PrunedBank {
+                olders: prev.olders,
+                locked_older: prev.locked_older,
+                shared: prev.shared,
+                aliased: prev.aliased,
+                locked_chain_any: prev.locked_chain_any,
+                locked_top: .None,
+                locked_top_len: 0,
+                locked_other_len: prev.locked_other_len,
+            }
+            if prev.locked_top is .Some(raw) {
+                let resolved = heap_gc_resolve_snap(h, raw.to_u64(), mut snap_memo, mut snap_trail)
+                if resolved is .Bank { bank, cell } && bank.to_u64() == b && h.cells[cell.to_u64()] is .Prefix { kind, .. } {
+                    match kind {
+                        .Arena | .Writable => { pb.aliased = .Chain }
+                        .Fixed(flen) => if flen > 0 {
+                            let ck = cell.to_u64()
+                            let term: Option<CellId> = if marked[ck] { .Some(CellId { raw: cell_map[ck] }) } else { .None }
+                            heap_gc_note_pruned_fixed(mut pb, term, flen)
+                        } else if prev.locked_top_len > 0 {
+                            pb.locked_chain_any = true
+                        },
+                    }
+                } else {
+                    heap_gc_note_pruned_fixed(mut pb, .None, prev.locked_top_len)
+                }
+            }
+            let remapped = heap_gc_remap_item_olders(h, b, h.olders[b], marked, cell_map, mut pb)
             h.olders[b] = move remapped
-            h.gc.pruned_olders[b] = span
+            h.gc.pruned_banks[b] = move pb
+        }
+    }
+    for j in 0..n_cells {
+        if marked[j] { continue }
+        let locked = heap_locked(h, j)
+        let prefix_info: Option<(u64, BankKind)> = if h.cells[j] is .Prefix { bank, kind } { .Some((bank.raw.to_u64(), kind)) } else { .None }
+        if prefix_info is .Some((b, kind)) {
+            if b < n_banks && (b < entry_banks || bank_live[b]) {
+                match kind {
+                    .Fixed(len) => if len > 0 {
+                        h.gc.pruned_banks[b].shared = true
+                        if locked { heap_gc_note_pruned_fixed(mut h.gc.pruned_banks[b], .None, len) }
+                    },
+                    .Arena | .Writable => if locked && h.gc.pruned_banks[b].aliased is .Clear {
+                        h.gc.pruned_banks[b].aliased = .Prefix
+                    },
+                }
+            }
+            continue
+        }
+        let is_chain = match h.cells[j] {
+            .Diff { len, .. } => len > 0,
+            .View { len, .. } => len > 0 && locked,
+            _ => false,
+        }
+        if is_chain && heap_gc_resolve_snap(h, j, mut snap_memo, mut snap_trail) is .Bank { bank, cell } {
+            let b = bank.to_u64()
+            if b < n_banks && (b < entry_banks || bank_live[b]) {
+                let ck = cell.to_u64()
+                let term_kind: Option<BankKind> = if locked && h.cells[ck] is .Prefix { kind, .. } { .Some(kind) } else { .None }
+                h.gc.pruned_banks[b].shared = true
+                if term_kind is .Some(kind) {
+                    match kind {
+                        .Arena | .Writable => { h.gc.pruned_banks[b].aliased = .Chain }
+                        .Fixed(flen) => if flen > 0 {
+                            let term: Option<CellId> = if marked[ck] { .Some(CellId { raw: cell_map[ck] }) } else { .None }
+                            heap_gc_note_pruned_fixed(mut h.gc.pruned_banks[b], term, flen)
+                        } else {
+                            h.gc.pruned_banks[b].locked_chain_any = true
+                        },
+                    }
+                }
+            }
         }
     }
     for y in 0..n_bytes {
         if y < entry_bytes || byte_live[y] {
-            let remapped = heap_gc_remap_olders(h.byte_olders[y], marked, cell_map)
+            let locked_max = h.gc.pruned_byte_locked[y]
+            let remapped = heap_gc_remap_byte_olders(h, y, h.byte_olders[y], marked, cell_map, mut locked_max)
             h.byte_olders[y] = move remapped
+            h.gc.pruned_byte_locked[y] = locked_max
             let raw = h.byte_newest[y].raw.to_u64()
             let newest = if raw < n_cells && marked[raw] && h.cells[raw] is .Bytes { bank, .. } && bank.to_u64() == y {
                 CellId { raw: cell_map[raw] }
@@ -826,9 +1096,10 @@ priv fn heap_gc_collect(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame, mut s
         }
     }
 
-    // Sum dead-cell refunds and clear surviving tombstones before sliding overwrites dead slots.
+    // Sum dead-cell refunds (plus transient scratch) and clear surviving tombstones before sliding.
     let tombstone = heap_cell_bytes(0)
-    let refund: u64 = 0
+    let refund: u64 = h.gc.transient_billed
+    h.gc.transient_billed = 0
     for k in 0..n_cells {
         if marked[k] { continue }
         let billed = h.gc.cell_billed[k]
@@ -882,6 +1153,13 @@ priv fn heap_gc_collect(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame, mut s
         let to = bank_map[b].to_u64()
         let items = std.mem.replace(mut h.banks[b], [])
         heap_gc_rewrite_bank(mut items, bank_max_live[b], cell_map)
+        if items.len() == 0 {
+            items = []
+        } else if items.cap() > 64 && items.len() < items.cap() / 4 {
+            let tight: Vec<Val> = Vec.with_capacity(items.len())
+            for v in move items { tight.push(move v) }
+            items = move tight
+        }
         let billed = h.gc.bank_billed[b]
         h.gc.bank_billed[b] = 0
         // Only `.Arena`-only banks wiped by `heap_arena_restore` have no live `Diff` snapshot
@@ -898,14 +1176,15 @@ priv fn heap_gc_collect(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame, mut s
             h.caps[to] = h.caps[b]
             let moved_olders = std.mem.replace(mut h.olders[b], [])
             h.olders[to] = move moved_olders
-            h.gc.pruned_olders[to] = h.gc.pruned_olders[b]
+            let moved_pb = std.mem.replace(mut h.gc.pruned_banks[b], HeapGc.PrunedBank {})
+            h.gc.pruned_banks[to] = move moved_pb
         }
     }
     h.banks.truncate(new_banks)
     h.caps.truncate(new_banks)
     h.olders.truncate(new_banks)
     h.gc.bank_billed.truncate(new_banks)
-    h.gc.pruned_olders.truncate(new_banks)
+    h.gc.pruned_banks.truncate(new_banks)
 
     for y in entry_bytes..n_bytes {
         if !byte_live[y] {
@@ -923,6 +1202,8 @@ priv fn heap_gc_collect(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame, mut s
             h.byte_olders[to] = move moved_olders
             h.gc.byte_billed[to] = h.gc.byte_billed[y]
             h.gc.byte_billed[y] = 0
+            h.gc.pruned_byte_locked[to] = h.gc.pruned_byte_locked[y]
+            h.gc.pruned_byte_locked[y] = .None
         }
     }
     h.bytes.truncate(new_bytes)
@@ -930,6 +1211,7 @@ priv fn heap_gc_collect(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame, mut s
     h.byte_newest.truncate(new_bytes)
     h.byte_olders.truncate(new_bytes)
     h.gc.byte_billed.truncate(new_bytes)
+    h.gc.pruned_byte_locked.truncate(new_bytes)
 
     // Top up under-billed stranded interior tombstones and moved-from holes out of `refund` so
     // retained empty slots (e.g. below `arena_floor` or a pinned `exposed`/`rt_alloc` cell) stay
@@ -951,6 +1233,9 @@ priv fn heap_gc_collect(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame, mut s
     }
 
     heap_gc_rewrite_frame(mut f, cell_map)
+    heap_gc_rewrite_frame(mut extra_f, cell_map)
+    if extra_a is .Cell(id) { extra_a = .Cell(heap_gc_remap_id(id, cell_map)) }
+    if extra_b is .Cell(id) { extra_b = .Cell(heap_gc_remap_id(id, cell_map)) }
     for r in mut stack { heap_gc_rewrite_frame(mut r.caller, cell_map) }
     for i in 0..fib.all.len() {
         if i == fib.cur.to_u64() || fib.all[i].state is .Done { continue }
@@ -977,7 +1262,7 @@ priv fn heap_gc_collect(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame, mut s
     h.frozen_banks_at = h.frozen
 
     clk.bytes = std.u64.saturating_sub(clk.bytes, refund)
-    let live = heap_gc_used(clk, f.lent_bytes)
+    let live = heap_gc_used(clk, active_lent)
     let min_step = heap_gc_min_step(clk.bytes_max)
     let floor = if clk.bytes_max / 4 > 0 { clk.bytes_max / 4 } else { 1 }
     let min_next = seq_cap_add(live, min_step)
