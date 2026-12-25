@@ -1,5 +1,6 @@
 /// Migration-file loading, strict read-only workspace staging, `Migration.Origin` classification,
-/// and atomic two-phase planning (one initial stage + one real `QueryStd.stage` re-stage) for
+/// and atomic two-phase planning (one initial stage, one real `QueryStd.stage` re-stage, and one
+/// conditional follow-up re-stage and re-verify if edits change) for
 /// `blood rewrite RULES.blood`.
 namespace blood.drive
 
@@ -87,7 +88,8 @@ priv fn load_rewrite_std(mut disk: blood.drive_core.Disk, root: str) -> Result<Q
         .Err(err) => {
             let f = blood.emit.emit_fault_to_fault(err, "emitter")
             let msg = blood.drive_core.diag_row_message(blood.drive_core.diag_row(f.why, blood.drive_core.slot_names_of(.None)))
-            return .Err("cannot resolve compiler image identity: $msg")
+            let detail = if f.item != "" && f.item != "emitter" { "${f.item}: $msg" } else { msg }
+            return .Err("cannot resolve compiler image identity: $detail")
         }
     }
     let env_override = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_STD_STORE") }
@@ -178,7 +180,7 @@ priv fn fault_offset(lf: blood.ingest.LocatedFault) -> Option<u64> {
     let has_span = lf.span.lo < lf.span.hi
     if lf.diags.len() > 0 && lf.diags[0].site is .Text { lo, hi } {
         // Ignore `0..0` sentinels (no fake `1:1`) and stub-relative sites outside `lf.span`.
-        if (lo < hi || lo > 0) && (!has_span || (lf.span.lo <= lo && lo <= lf.span.hi)) {
+        if (lo < hi || lo > 0) && (!has_span || (lf.span.lo <= lo && lo <= lf.span.hi && hi <= lf.span.hi)) {
             return .Some(lo.to_u64())
         }
     }
@@ -289,14 +291,15 @@ priv fn std_collision_blocker(migration_path: str, name: str) -> RewriteBlockedJ
 priv fn stage_candidate(
     lib: QueryStd, base_delta: blood.ingest.IngestDelta,
     drafts: Map<u64, blood.rewrite.Migration.FilePlan>, locs: BlockerSites,
-    filters: [(str, str)], fmt: blood.diag.RenderFormat,
+    filters: [(str, str)], assumed_public: Vec<str>, fmt: blood.diag.RenderFormat,
 ) -> Result<StagedPost, blood.diag.Rendered> needs { std.os.Libc } {
     let cand_delta = match splice_candidate_delta(base_delta, drafts, filters, fmt) {
         .Ok(.Some(d)) => d
         .Ok(.None) => return .Ok(.NoEdits)
         .Err(err) => return .Err(err)
     }
-    let post_cand = try { lib.stage(cand_delta, .WhenClean, ingest_workers(), .Projection)? } catch {
+    let meta = blood.ingest.StageMeta.Projection { assumed_public: assumed_public.clone() }
+    let post_cand = try { lib.stage(cand_delta, .WhenClean, ingest_workers(), meta)? } catch {
         blood.drive_core.Corrupt { what, .. } => return .Err(rewrite_error("resolve_failed", "candidate staging failed: $what", fmt, 1))
         blood.Unsupported { .. } => return .Ok(.Blocked([
             to_blocked_json(locs.migration_path, "", .None, "", "rewritten workspace hit an unsupported construct during staging"),
@@ -317,32 +320,11 @@ priv fn stage_candidate(
     .Ok(.Ready { proj, faults, collision })
 }
 
-priv fn is_expected_ext_unbound(
-    lf: blood.ingest.LocatedFault, drafts: Map<u64, blood.rewrite.Migration.FilePlan>, locs: BlockerSites,
-) -> bool {
-    if lf.whole_file || lf.duplicate_owner() is .Some || lf.diags.len() == 0 { return false }
-    let .Some(oi) = locs.op_by_path.get_cloned(lf.path) else { return false }
-    let .Some(fp) = drafts.get_view(oi) else { return false }
-    if fp.external_move_spans.len() == 0 { return false }
-    let has_span = lf.span.lo < lf.span.hi
-    for d in lf.diags {
-        if !(d.code is .UnboundName) { return false }
-        let .Text { lo, hi } = d.site else { return false }
-        if lo >= hi || (has_span && (lo < lf.span.lo || hi > lf.span.hi)) { return false }
-        let dlo = lo.to_u64()
-        let dhi = hi.to_u64()
-        let hit = for (elo, ehi) in fp.external_move_spans {
-            if dlo < ehi && elo < dhi { break true }
-        } else { false }
-        if !hit { return false }
-    }
-    true
-}
-
-/// Phase 2: splice `drafts`, run `QueryStd.stage` with `StageMeta.Projection`, verify every scanned
-/// file against the real post-stage `NameProjector`, re-stage once more only if `verify_file`
-/// changed any file's edits (e.g. `.Short -> .Full` or dropped `.Merge`/`.External` edits), and
-/// block on every remaining staging fault except expected `UnboundName`s on `.External` `.Move`s.
+/// Phase 2: splice `drafts`, run `QueryStd.stage` with `StageMeta.Projection` (overlaying
+/// `plan.external_destinations` for M2 only so absent external targets neither fail nor
+/// short-circuit derive checks), and verify every scanned file against the real post-stage
+/// `NameProjector`. If `verify_file` changes any file's edits, re-stage and re-verify once more
+/// (blocking if edits change again); once settled, block on every surviving staging fault.
 priv fn verify_staged_plan(
     lib: QueryStd, base_delta: blood.ingest.IngestDelta,
     plan: blood.rewrite.Migration.Plan, scan_order: [u64],
@@ -350,79 +332,79 @@ priv fn verify_staged_plan(
     filters: [(str, str)], fmt: blood.diag.RenderFormat,
     mut session: Option<blood.resolve.Session>,
 ) -> Result<Vec<RewriteBlockedJson>, blood.diag.Rendered> needs { std.os.Libc } {
-    let (post_proj, post_faults, post_collision) = match stage_candidate(lib, base_delta, drafts, locs, filters, fmt) {
-        .Ok(.NoEdits) => return .Ok([])
-        .Ok(.Blocked(b)) => return .Ok(b)
-        .Ok(.Ready { proj, faults, collision }) => (proj, faults, collision)
-        .Err(err) => return .Err(err)
-    }
     let ops = base_delta.ops.view_of()
     let blocked: Vec<RewriteBlockedJson> = []
-    for lf in post_faults {
-        if lf.whole_file || lf.duplicate_owner() is .Some {
-            blocked.push(fault_to_blocked(lf, ops, drafts, locs))
-        }
-    }
-    if blocked.len() > 0 {
-        if post_collision is .Some(name) { blocked.push(std_collision_blocker(locs.migration_path, name)) }
-        return .Ok(blocked)
-    }
-
-    let remap: Map<blood.Hash, blood.Hash> = Map.with_capacity(plan.local_moves.len())
-    for mv in plan.local_moves {
-        match post_proj.find_public(mv.to) {
-            .Some(sym) => remap.insert(mv.target, blood.ingest.slot_target_handle(.Follow { lineage: sym.lineage }))
-            .None => push_rule_blocker(
-                mut blocked, .Some(mv.target), mv.from,
-                "cannot rename to `${blood.print.escape_path(mv.to)}`: destination declaration was not found after staging",
-                ops, locs,
-            )
-        }
-    }
-    if remap.len() != plan.local_moves.len() {
-        if post_collision is .Some(name) { blocked.push(std_collision_blocker(locs.migration_path, name)) }
-        return .Ok(blocked)
-    }
-
-    let edits_changed = false
-    for oi in scan_order {
-        let .Upsert { unit } = ops[oi] else { continue }
-        let .Some(fp) = drafts.remove(oi) else { continue }
-        let prev_edits = fp.edits.clone()
-        let meta = make_unit(unit, base_delta.pkgs, filters)
-        if (try plan.verify_file(unit.text, meta, mut fp, remap, mut session) { surf =>
-            post_proj.project(surf, unit.path)
-        }) is .Err(blood.rewrite.Error { message, .. }) {
-            return .Err(rewrite_error("resolve_failed", "`${unit.path}`: $message", fmt, 1))
-        }
-        if fp.edits != prev_edits { edits_changed = true }
-        for b in fp.blocked { blocked.push(to_blocked_json(unit.path, unit.text, b.at, b.symbol, b.message)) }
-        drafts.insert(oi, move fp)
-    }
-    if blocked.len() > 0 {
-        if post_collision is .Some(name) { blocked.push(std_collision_blocker(locs.migration_path, name)) }
-        return .Ok(blocked)
-    }
-
-    if edits_changed {
-        match stage_candidate(lib, base_delta, drafts, locs, filters, fmt) {
+    for round in 0u64..2u64 {
+        let (post_proj, post_faults, post_collision) = match stage_candidate(
+            lib, base_delta, drafts, locs, filters, plan.external_destinations, fmt,
+        ) {
             .Ok(.NoEdits) => return .Ok([])
             .Ok(.Blocked(b)) => return .Ok(b)
-            .Ok(.Ready { faults, collision, .. }) => { post_faults = faults; post_collision = collision }
+            .Ok(.Ready { proj, faults, collision }) => (proj, faults, collision)
             .Err(err) => return .Err(err)
         }
-    }
-    if post_collision is .Some(name) { blocked.push(std_collision_blocker(locs.migration_path, name)) }
-    for lf in post_faults {
-        if !is_expected_ext_unbound(lf, drafts, locs) {
-            blocked.push(fault_to_blocked(lf, ops, drafts, locs))
+        for lf in post_faults {
+            if lf.whole_file || lf.duplicate_owner() is .Some {
+                blocked.push(fault_to_blocked(lf, ops, drafts, locs))
+            }
+        }
+        if blocked.len() > 0 {
+            if post_collision is .Some(name) { blocked.push(std_collision_blocker(locs.migration_path, name)) }
+            return .Ok(blocked)
+        }
+
+        let remap: Map<blood.Hash, blood.Hash> = Map.with_capacity(plan.local_moves.len())
+        for mv in plan.local_moves {
+            match post_proj.find_public(mv.to) {
+                .Some(sym) => remap.insert(mv.target, blood.ingest.slot_target_handle(.Follow { lineage: sym.lineage }))
+                .None => push_rule_blocker(
+                    mut blocked, .Some(mv.target), mv.from,
+                    "cannot rename to `${blood.print.escape_path(mv.to)}`: destination declaration was not found after staging",
+                    ops, locs,
+                )
+            }
+        }
+        if remap.len() != plan.local_moves.len() {
+            if post_collision is .Some(name) { blocked.push(std_collision_blocker(locs.migration_path, name)) }
+            return .Ok(blocked)
+        }
+
+        let edits_changed = false
+        for oi in scan_order {
+            let .Upsert { unit } = ops[oi] else { continue }
+            let .Some(fp) = drafts.remove(oi) else { continue }
+            let prev_edits = fp.edits.clone()
+            let meta = make_unit(unit, base_delta.pkgs, filters)
+            if (try plan.verify_file(unit.text, meta, mut fp, remap, mut session) { surf =>
+                post_proj.project(surf, unit.path)
+            }) is .Err(blood.rewrite.Error { message, .. }) {
+                return .Err(rewrite_error("resolve_failed", "`${unit.path}`: $message", fmt, 1))
+            }
+            if fp.edits != prev_edits {
+                edits_changed = true
+                if round == 1 {
+                    blocked.push(to_blocked_json(unit.path, unit.text, .None, "", "rewritten edits did not settle after follow-up staging"))
+                }
+            }
+            for b in fp.blocked { blocked.push(to_blocked_json(unit.path, unit.text, b.at, b.symbol, b.message)) }
+            drafts.insert(oi, move fp)
+        }
+        if blocked.len() > 0 {
+            if post_collision is .Some(name) { blocked.push(std_collision_blocker(locs.migration_path, name)) }
+            return .Ok(blocked)
+        }
+        if !edits_changed {
+            if post_collision is .Some(name) { blocked.push(std_collision_blocker(locs.migration_path, name)) }
+            for lf in post_faults { blocked.push(fault_to_blocked(lf, ops, drafts, locs)) }
+            return .Ok(blocked)
         }
     }
     .Ok(blocked)
 }
 
 /// Stage the already-discovered workspace in memory (no `.blood` store writes), scan matching
-/// local files once, and verify the spliced workspace via `QueryStd.stage` (re-staging once more only if edits change).
+/// local files once, and verify the spliced workspace via `QueryStd.stage` (re-staging and
+/// re-verifying once more only if edits change).
 priv fn build_rewrite_plan(
     mut disk: blood.drive_core.Disk, root: str, move discovered: blood.drive_core.ToolDiscovery,
     migration_path: str, migration: blood.rewrite.Migration, exclude_id: Option<std.sys.FileId>,
@@ -459,7 +441,7 @@ priv fn build_rewrite_plan(
         let mf = program.files[i]
         if !blood.drive_core.pkg_external_dir(mf.path) { digests.insert(mf.path.clone(), capture.digests[i]) }
     }
-    let pre_cand = try { lib.stage(capture.delta, .WhenClean, ingest_workers(), .Projection)? } catch {
+    let pre_cand = try { lib.stage(capture.delta, .WhenClean, ingest_workers(), .Projection {})? } catch {
         blood.drive_core.Corrupt { what, .. } => return .Err(rewrite_error("resolve_failed", "staging failed: $what", fmt, 1))
         blood.Unsupported { .. } => return .Err(rewrite_error("resolve_failed", "staging hit an unsupported construct", fmt, 1))
     }

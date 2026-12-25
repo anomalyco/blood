@@ -3,23 +3,25 @@
 ///
 /// Two-phase and atomic for workspace-local moves:
 /// 1. `scan_file` resolves each candidate file against the original staged `blood.Names`, emits
-///    initial edits (short spellings when unshadowed at module scope), `notes`, and `blocked`
-///    findings, and snapshots tracked items' `RefSite`s, exact-companion `DotCandidate`s, and `Def`
-///    bytes.
-/// 2. After one real `stage_v3` re-stage of the spliced workspace (enforcing M1 collisions,
+///    initial edits (preferred short spellings, upgraded on capture in phase 2), `notes`, and
+///    `blocked` findings, and snapshots tracked items' `RefSite`s, exact-companion `DotCandidate`s,
+///    and `Def` bytes.
+/// 2. After a real `stage_v3` re-stage of the spliced workspace (enforcing M1 collisions,
 ///    members, `impl` markers, and namespace rules), `verify_file` re-resolves touched and
 ///    capture-candidate items against the post-stage `blood.Names` (plus an overlay for `.External`
 ///    `.Move` destinations absent from the old workspace). Shadowed short spellings upgrade to full
 ///    paths; remaining `.Local` `.Move` failures record `blocked` (caller writes zero files), while
-///    `.Merge` and `.External` rules drop only the failing site and record a `Note`.
+///    `.Merge` and `.External` rules drop only the failing site and record a `Note`. If any file's
+///    edits change, callers re-stage and re-verify once more against the updated `NameProjector`.
 ///
 /// Scope: `RefSite` covers resolve-time references, not `@derive(...)` trait arguments, trait paths
-/// inside `@deriver(..., outputs: [...])` strings, or type-directed `x.method()` calls (reported as
-/// `blocked` for local moves and `notes` otherwise).
+/// inside `@deriver(..., outputs: [...])` strings, or type-directed `x.method()` calls (paired
+/// owner-plus-companion `.Move`s stay allowed; other calls report `blocked` for local moves and
+/// `notes` otherwise).
 namespace blood.rewrite
 
-/// Pass 0 upgrades shadowed short spellings (or drops failing `.Merge`/`.External` full edits);
-/// pass 1 drops failing upgraded `.Merge`/`.External` edits; pass 2 verifies the surviving set.
+/// Passes 0 and 1 run `.UpgradeOrFail` (upgrading shadowed short spellings or dropping failing
+/// `.Merge`/`.External` full edits); pass 2 runs `.FailOnly` to verify the surviving set.
 priv const MAX_VERIFY_PASSES: u64 = 3
 priv const RESOLVE_FAIL_MSG: str = "replacement is shadowed or fails name resolution here"
 
@@ -61,6 +63,9 @@ pub struct Migration.Unit {
 pub struct Migration.Plan {
     /// Workspace-local `.Move` rules (excluding rules already rejected in `blocked`).
     pub local_moves: Vec<Migration.Move>
+    /// Destination names of `.External` `.Move` rules, deduplicated by canonical
+    /// `std.test`/`std.testing` key, for `StageMeta.Projection.assumed_public`.
+    pub external_destinations: Vec<str>
     /// Rule-level blockers detected while binding (duplicate or retained destinations).
     pub blocked: Vec<Migration.Note>
     priv renames: Map<blood.Hash, u64>
@@ -68,7 +73,6 @@ pub struct Migration.Plan {
     priv notes: Map<blood.Hash, Vec<NoteEntry>>
     priv needles: Vec<str>
     priv to_leaves: Vec<str>
-    priv has_ext_move: bool
     priv ext_owners: Vec<(str, blood.Hash)>
     priv prelude: Map<str, str>
 }
@@ -82,9 +86,6 @@ pub struct Migration.FilePlan {
     /// `(target, byte_offset)` for every renamed local declaration seen in this file (including
     /// rules blocked before staging), so callers can report exact `line:col`.
     pub decl_sites: Vec<(blood.Hash, u64)> = []
-    /// Half-open `(from, to)` byte offsets in the spliced candidate text of surviving `.External` `.Move`
-    /// references, whose `UnboundName` faults are expected before the external package upgrades.
-    pub external_move_spans: Vec<(u64, u64)> = []
     /// `true` when at least one active edit belongs to a `.Local` `.Move` rule.
     pub has_local_edit: bool = false
     priv candidates: Vec<CandidateEdit> = []
@@ -289,7 +290,8 @@ pub fn Migration.Plan.new(
     }
 
     let local_moves: Vec<Migration.Move> = []
-    let has_ext_move = false
+    let external_destinations: Vec<str> = []
+    let ext_dest_seen: std.BTreeSet<str> = std.BTreeSet.new()
     let ext_owners: Vec<(str, blood.Hash)> = []
     let needle_set: std.BTreeSet<str> = std.BTreeSet.new()
     let needles: Vec<str> = []
@@ -305,10 +307,13 @@ pub fn Migration.Plan.new(
             if entry.scope is .Local {
                 local_moves.push(Migration.Move { target: entry.target, from: entry.from.clone(), to: entry.to.clone() })
             } else {
-                has_ext_move = true
+                if ext_dest_seen.insert(canon_dest_key(entry.to)) {
+                    external_destinations.push(entry.to.clone())
+                }
                 let (owner, _) = split_qualified(entry.to)
-                if owner != "" {
-                    if find_symbol(owner) is .Some(os) { ext_owners.push((owner, os.target)) }
+                if owner != "" && find_symbol(owner) is .Some(os) {
+                    let owner_moves = renames.get_cloned(os.target) is .Some(ori) && rename_list[ori].mode is .Move
+                    if !owner_moves { ext_owners.push((owner, os.target)) }
                 }
             }
             let to_segs = entry.to.split(".")
@@ -326,8 +331,8 @@ pub fn Migration.Plan.new(
         notes.push_entry(sym.target, NoteEntry { symbol: symbol.clone(), message: message.clone() })
     }
     Migration.Plan {
-        local_moves, blocked, renames, rename_list, notes, needles, to_leaves,
-        has_ext_move, ext_owners, prelude: blood.resolve.std_prelude(),
+        local_moves, external_destinations, blocked, renames, rename_list, notes, needles, to_leaves,
+        ext_owners, prelude: blood.resolve.std_prelude(),
     }
 }
 
@@ -394,18 +399,19 @@ pub fn Migration.Plan.scan_file(
 
     let sink = move st.sink
     let deduped = dedup_candidates(plan, move st.candidates, mut sink)
-    let (edits, moved_decls, external_move_spans, has_local_edit) = materialize_edits(plan, deduped.view_of())
+    let (edits, moved_decls, has_local_edit) = materialize_edits(plan, deduped.view_of())
     Migration.FilePlan {
         edits, notes: sort_dedup(move sink.notes), blocked: sort_dedup(move sink.blocked),
-        moved_decls, decl_sites: st.decl_sites, external_move_spans, has_local_edit,
+        moved_decls, decl_sites: st.decl_sites, has_local_edit,
         candidates: deduped, orig_items, capture_items,
     }
 }
 
 /// Phase 2: verify `file`'s edits and untouched capture-candidate items against the real
 /// post-stage `blood.Names` returned by `project`. `remap` maps each `.Local` `.Move`'s original
-/// target handle to its newly staged handle. Callers must re-stage if `file.edits` changes and keep
-/// enforcing non-external-move `stage_v3` faults directly.
+/// target handle to its newly staged handle. Callers pass `plan.external_destinations` as
+/// `StageMeta.Projection.assumed_public`, re-stage and re-verify if `file.edits` changes, and
+/// enforce all surviving `stage_v3` faults directly.
 pub fn Migration.Plan.verify_file(
     plan: Migration.Plan,
     text: str,
@@ -417,7 +423,7 @@ pub fn Migration.Plan.verify_file(
 ) fails { Error } {
     if file.candidates.len() == 0 && file.capture_items.len() == 0 { return }
     let item_count = file.orig_items.len()
-    let has_moves = plan.local_moves.len() > 0 || plan.has_ext_move
+    let has_moves = plan.local_moves.len() > 0 || plan.external_destinations.len() > 0
     let vs = VerifyState {
         mode: .UpgradeOrFail,
         candidates: std.mem.replace(mut file.candidates, []),
@@ -452,7 +458,7 @@ pub fn Migration.Plan.verify_file(
         if post_self.len() != item_count {
             fail Error { kind: .Resolve, message: "post-stage name projection returned misaligned item targets" }
         }
-        if plan.has_ext_move { overlay_external_moves(plan, mut post_names) }
+        if plan.external_destinations.len() > 0 { overlay_external_moves(plan, mut post_names) }
 
         let touched: Map<u64, Vec<u64>> = Map.new()
         for ai in 0..active.len() {
@@ -504,10 +510,9 @@ pub fn Migration.Plan.verify_file(
             })
         }
     }
-    let (edits, moved_decls, external_move_spans, has_local_edit) = materialize_edits(plan, vs.candidates.view_of())
+    let (edits, moved_decls, has_local_edit) = materialize_edits(plan, vs.candidates.view_of())
     file.edits = move edits
     file.moved_decls = move moved_decls
-    file.external_move_spans = move external_move_spans
     file.has_local_edit = has_local_edit
     file.notes = sort_dedup(move vs.kept_notes)
     file.blocked = sort_dedup(move vs.kept_blocked)
@@ -621,29 +626,21 @@ priv fn fail_candidate(plan: Migration.Plan, ci: u64, mode: FailMode, reason: st
     }
 }
 
-priv fn materialize_edits(plan: Migration.Plan, candidates: [CandidateEdit]) -> (Vec<SpanEdit>, Vec<blood.Hash>, Vec<(u64, u64)>, bool) {
+priv fn materialize_edits(plan: Migration.Plan, candidates: [CandidateEdit]) -> (Vec<SpanEdit>, Vec<blood.Hash>, bool) {
     let edits: Vec<SpanEdit> = []
-    let ext_spans: Vec<(u64, u64)> = []
     let decl_seen: std.BTreeSet<u64> = std.BTreeSet.new()
     let has_local = false
-    let src_at: u64 = 0
-    let out_at: u64 = 0
     for c in candidates {
         let after = match c.state { .Short => c.short_after.clone(), .Full => c.full_after.clone(), .Dropped => continue }
-        let entry = plan.rename_list[c.rule_idx]
-        let new_lo = out_at + (c.lo - src_at)
-        let new_hi = new_lo + after.len()
-        if is_local_move(entry) { has_local = true }
-        if is_ext_move(entry) { ext_spans.push((new_lo + c.ref_offset, new_hi)) }
+        if is_local_move(plan.rename_list[c.rule_idx]) { has_local = true }
         if c.kind is .Decl { let _ = decl_seen.insert(c.rule_idx) }
         edits.push(SpanEdit { lo: c.lo, hi: c.hi, after })
-        src_at = c.hi; out_at = new_hi
     }
     let moved_decls: Vec<blood.Hash> = []
     for ri in 0..plan.rename_list.len() {
         if decl_seen.contains(ri) { moved_decls.push(plan.rename_list[ri].target) }
     }
-    (edits, moved_decls, ext_spans, has_local)
+    (edits, moved_decls, has_local)
 }
 
 priv fn split_qualified(full: str) -> (str, str) {
@@ -943,7 +940,7 @@ priv fn stranded_dot_owner_rule(plan: Migration.Plan, dc: blood.DotCandidate) ->
     let want = "${oe.to}.${dc.member}"
     if plan.renames.get_cloned(dc.target) is .Some(tri) {
         let te = plan.rename_list[tri]
-        if !(te.mode is .Blocked) && te.to == want { return .None }
+        if !(te.mode is .Blocked) && canon_dest_key(te.to) == canon_dest_key(want) { return .None }
     }
     .Some(ori)
 }
@@ -970,7 +967,7 @@ priv fn collect_open_dot_notes(plan: Migration.Plan, surf: blood.Surface, pres: 
                         && plan.renames.get_cloned(hash) is .Some(ori)
                         && plan.rename_list[ori].mode is .Move
                         && plan.rename_list[ori].scope == e.scope
-                        && e.to == "${plan.rename_list[ori].to}.${dc.member}"
+                        && canon_dest_key(e.to) == canon_dest_key("${plan.rename_list[ori].to}.${dc.member}")
                     if !(e.mode is .Blocked) && !paired {
                         st.sink.skip(e, at, "receiver dot call `.$member(...)` may target `${e.from_spell}` (rename to `${e.to_spell}` needs type-directed resolution)")
                     }
