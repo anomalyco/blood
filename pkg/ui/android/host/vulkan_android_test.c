@@ -2842,6 +2842,42 @@ static int run_renderer_tests(void) {
                           r_on.width_px, r_on.height_px);
     CHECK(size.width == 48u && size.height == 96u);
 
+    // Swapchain image count keeps triple-buffering for min < 3 and avoids an extra buffer for min >= 3.
+    caps.minImageCount = 2u; caps.maxImageCount = 0u;
+    CHECK(vk_pick_image_count(&caps) == 3u);
+    caps.minImageCount = 2u; caps.maxImageCount = 2u;
+    CHECK(vk_pick_image_count(&caps) == 2u);
+    caps.minImageCount = 3u; caps.maxImageCount = 8u;
+    CHECK(vk_pick_image_count(&caps) == 3u);
+    caps.minImageCount = 4u; caps.maxImageCount = 8u;
+    CHECK(vk_pick_image_count(&caps) == 4u);
+    caps.minImageCount = 4u; caps.maxImageCount = 0u;
+    CHECK(vk_pick_image_count(&caps) == 4u);
+    caps.minImageCount = 4u; caps.maxImageCount = 3u;
+    CHECK(vk_pick_image_count(&caps) == 4u);
+
+    // Vertex buffer memory selection prefers HOST_COHERENT | HOST_CACHED and never drops HOST_COHERENT.
+    VkPhysicalDeviceMemoryProperties mp = { .memoryTypeCount = 4u };
+    mp.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    mp.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    mp.memoryTypes[2].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    mp.memoryTypes[3].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                      VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    CHECK(vk_pick_vb_memory_type(&mp, 0xFu) == 3u);
+    CHECK(vk_pick_vb_memory_type(&mp, 0x7u) == 1u);
+    CHECK(vk_pick_vb_memory_type(&mp, 0x5u) == UINT32_MAX);
+
+    // Grow-only scratch rejects overflow without discarding the existing buffer.
+    size_t sc_cap = 0u;
+    void *sc = vk_grow_scratch(NULL, &sc_cap, 4u, 8u, 128u);
+    CHECK(sc != NULL && sc_cap == 32u);
+    CHECK(vk_grow_scratch(sc, &sc_cap, 3u, 8u, 128u) == sc && sc_cap == 32u);
+    CHECK(vk_grow_scratch(sc, &sc_cap, SIZE_MAX, 8u, 128u) == NULL && sc_cap == 32u);
+    CHECK(vk_grow_scratch(sc, &sc_cap, 17u, 8u, 128u) == NULL && sc_cap == 32u);
+    void *sc2 = vk_grow_scratch(sc, &sc_cap, 12u, 8u, 128u);
+    CHECK(sc2 != NULL && sc_cap == 128u);
+    free(sc2);
+
     // 10. Resize while text_disabled does not update text scale.
     scale_before = g_set_scale_calls;
     blood_vk_resize(&r, 128u, 256u, 2.0f);
@@ -3014,7 +3050,10 @@ static int run_renderer_tests(void) {
     rd->text_pass = (BloodVkText *)(uintptr_t)8u;
     rd->text_disabled = true;
     rd->quad_scratch = calloc(1u, sizeof(QuadInst));
-    CHECK(rd->quad_scratch != NULL);
+    rd->text_run_scratch = calloc(1u, sizeof(TextRun));
+    rd->text_byte_scratch = calloc(1u, 16u);
+    rd->text_clip_scratch = calloc(1u, sizeof(ClipRect));
+    CHECK(rd->quad_scratch && rd->text_run_scratch && rd->text_byte_scratch && rd->text_clip_scratch);
     rd->vk.DestroyDevice = stub_DestroyDevice;
     rd->vk.DeviceWaitIdle = stub_DeviceWaitIdle;
     g_device_wait_idle_rc = VK_SUCCESS;
@@ -3111,6 +3150,20 @@ static int run_scene_tests(void) {
         CHECK(android_image_put(&store, 1, rgba, 4, 1, 1) == 1);
         vk_upload_images(&r.frames[0], &store);
         CHECK(*(uint8_t *)g_vb_storage[0] == 4);
+        // Second frame with the same icon/text load reuses the scratch buffers in place.
+        TextRun *prev_runs = r.text_run_scratch;
+        uint8_t *prev_bytes = r.text_byte_scratch;
+        ClipRect *prev_clips = r.text_clip_scratch;
+        CHECK(prev_runs && prev_bytes && prev_clips);
+        saw_icon = false;
+        CHECK(blood_vk_present(&r, &q, 1, tri, 2, &icon, 1, &text, 1, (const uint8_t *)"star.fill", 9,
+                               lines, 2, &image, 1, &clip, 1, false));
+        CHECK(saw_icon);
+        CHECK(r.text_run_scratch == prev_runs && r.text_byte_scratch == prev_bytes &&
+              r.text_clip_scratch == prev_clips);
+        free(r.text_clip_scratch);
+        free(r.text_byte_scratch);
+        free(r.text_run_scratch);
         free(r.quad_scratch);
     }
     CHECK(android_image_release(&store, 1) && !android_image_release(&store, 1));

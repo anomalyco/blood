@@ -209,6 +209,10 @@ struct BloodAndroidRenderer {
     VkPipeline pipeline;
     BloodVkText *text_pass;
     QuadInst *quad_scratch;
+    TextRun *text_run_scratch;
+    uint8_t *text_byte_scratch;
+    ClipRect *text_clip_scratch;
+    size_t text_run_scratch_bytes, text_byte_scratch_bytes, text_clip_scratch_bytes;
     BloodVkFrame frames[BLOOD_VK_FRAMES];
     uint64_t dropped_frames;
 };
@@ -326,6 +330,15 @@ static VkExtent2D vk_pick_extent(
         vk_clamp_u32(phys_w, caps->minImageExtent.width, caps->maxImageExtent.width),
         vk_clamp_u32(phys_h, caps->minImageExtent.height, caps->maxImageExtent.height),
     };
+}
+
+// Keep triple-buffering when minImageCount < 3 without allocating an extra
+// buffer on drivers that already require 3 or more (e.g. 4 on Adreno).
+static uint32_t vk_pick_image_count(const VkSurfaceCapabilitiesKHR *caps) {
+    uint32_t want = caps->minImageCount < 3u ? 3u : caps->minImageCount;
+    if (caps->maxImageCount > 0u && want > caps->maxImageCount) want = caps->maxImageCount;
+    if (want < caps->minImageCount) want = caps->minImageCount;
+    return want;
 }
 
 static uint64_t vk_elapsed_us(struct timespec t0, struct timespec t1) {
@@ -941,8 +954,7 @@ static bool vk_recreate_swapchain(BloodAndroidRenderer *r) {
         goto fail;
     }
 
-    uint32_t req_imgs = caps.minImageCount == UINT32_MAX ? UINT32_MAX : caps.minImageCount + 1u;
-    if (caps.maxImageCount > 0u && req_imgs > caps.maxImageCount) req_imgs = caps.maxImageCount;
+    uint32_t req_imgs = vk_pick_image_count(&caps);
     if (req_imgs == 0u) {
         r->surface_lost = true;
         goto fail;
@@ -1136,6 +1148,22 @@ static void vk_destroy_vb(const BloodAndroidRenderer *r, BloodVkFrame *f) {
     f->vb_capacity = 0u;
 }
 
+// Prefer HOST_CACHED while keeping HOST_COHERENT so rotated-card CPU readback
+// avoids uncached memory without requiring explicit flush/invalidate calls.
+static uint32_t vk_pick_vb_memory_type(const VkPhysicalDeviceMemoryProperties *props, uint32_t type_bits) {
+    const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const VkMemoryPropertyFlags cached = want | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    uint32_t mt = UINT32_MAX;
+    uint32_t mcount = props->memoryTypeCount < VK_MAX_MEMORY_TYPES ? props->memoryTypeCount : VK_MAX_MEMORY_TYPES;
+    for (uint32_t i = 0u; i < mcount; i++) {
+        if ((type_bits & (1u << i)) == 0u) continue;
+        VkMemoryPropertyFlags flags = props->memoryTypes[i].propertyFlags;
+        if ((flags & cached) == cached) return i;
+        if (mt == UINT32_MAX && (flags & want) == want) mt = i;
+    }
+    return mt;
+}
+
 static bool vk_ensure_vb(BloodAndroidRenderer *r, BloodVkFrame *f, uint32_t needed) {
     uint32_t pixels = r->images ? r->images->bytes : 0;
     if (needed == 0 || (needed <= f->vb_capacity && pixels <= f->pixel_capacity)) return true;
@@ -1153,11 +1181,7 @@ static bool vk_ensure_vb(BloodAndroidRenderer *r, BloodVkFrame *f, uint32_t need
 
     VkMemoryRequirements req;
     r->vk.GetBufferMemoryRequirements(r->device, buf, &req);
-    const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    uint32_t mt = UINT32_MAX, mcount = r->mem_props.memoryTypeCount < VK_MAX_MEMORY_TYPES ? r->mem_props.memoryTypeCount : VK_MAX_MEMORY_TYPES;
-    for (uint32_t i = 0u; i < mcount; i++) {
-        if ((req.memoryTypeBits & (1u << i)) != 0u && (r->mem_props.memoryTypes[i].propertyFlags & want) == want) { mt = i; break; }
-    }
+    uint32_t mt = vk_pick_vb_memory_type(&r->mem_props, req.memoryTypeBits);
     if (mt == UINT32_MAX) { r->vk.DestroyBuffer(r->device, buf, NULL); return false; }
 
     const VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = mt };
@@ -1613,6 +1637,9 @@ static void blood_vk_destroy(BloodAndroidRenderer *r) {
         if (r->instance != VK_NULL_HANDLE && r->vk.DestroyInstance != NULL) r->vk.DestroyInstance(r->instance, NULL);
         if (r->vk_lib != NULL) (void)dlclose(r->vk_lib);
     }
+    free(r->text_clip_scratch);
+    free(r->text_byte_scratch);
+    free(r->text_run_scratch);
     free(r->quad_scratch);
     free(r);
 }
@@ -1727,22 +1754,52 @@ static bool vk_icon_run(BloodAndroidRenderer *r, const IconRun *ic, const uint8_
     return true;
 }
 
+// Grow-only scratch buffer that skips copying stale bytes from the previous frame.
+// Returns NULL on overflow or OOM while leaving cur and *cap intact.
+static void *vk_grow_scratch(void *cur, size_t *cap, size_t count, size_t elem, size_t max_bytes) {
+    if (count == 0u || elem == 0u || count > max_bytes / elem) return NULL;
+    size_t need = count * elem;
+    if (need <= *cap) return cur;
+    size_t next = *cap == 0u ? need : *cap;
+    while (next < need) {
+        if (next > max_bytes / 2u) { next = max_bytes; break; }
+        next *= 2u;
+    }
+    void *mem = malloc(next);
+    if (mem == NULL) return NULL;
+    free(cur);
+    *cap = next;
+    return mem;
+}
+
 static bool vk_prepare_text(BloodAndroidRenderer *r, const IconRun *icons, uint32_t ni,
     const TextRun *runs, uint32_t nr, const uint8_t *bytes, uint64_t nb, const ClipRect *clips,
     uint32_t nc, const QuadInst *marker, BloodVkTextFramePrep *prep) {
+    const size_t max_input_bytes = 16u * 1024u * 1024u;
     // Leave caller text intact when there is no room for the icon prefix.
-    if (!icons || !ni || !bytes || nb > 16u * 1024u * 1024u || (nr && !runs) ||
+    if (!icons || !ni || !bytes || nb > max_input_bytes || (nr && !runs) ||
         nr >= BLOOD_ANDROID_ATLAS_MAX_RUNS) {
         return blood_vk_text_prepare(r->text_pass, r->frame_index, runs, nr, bytes, nb, clips, nc, prep);
     }
     if (ni > BLOOD_ANDROID_ATLAS_MAX_RUNS - nr) ni = BLOOD_ANDROID_ATLAS_MAX_RUNS - nr;
-    TextRun *merged = malloc((ni + nr) * sizeof(TextRun));
-    uint8_t *text = malloc(nb + ni * 4u);
-    uint32_t cap = nc + ni < UI_CLIP_CAP ? nc + ni : UI_CLIP_CAP;
-    ClipRect *slots = malloc(cap * sizeof(ClipRect));
-    bool ok = false;
-    if (!merged || !text || !slots) goto done;
-    memcpy(text, bytes, nb);
+    if (nc > UI_CLIP_CAP) nc = UI_CLIP_CAP;
+    uint32_t cap = ni < UI_CLIP_CAP - nc ? nc + ni : UI_CLIP_CAP;
+    const size_t max_run_bytes = (size_t)BLOOD_ANDROID_ATLAS_MAX_RUNS * sizeof(TextRun);
+    const size_t max_text_bytes = max_input_bytes + (size_t)BLOOD_ANDROID_ATLAS_MAX_RUNS * 4u;
+    const size_t max_clip_bytes = (size_t)UI_CLIP_CAP * sizeof(ClipRect);
+    TextRun *merged = vk_grow_scratch(r->text_run_scratch, &r->text_run_scratch_bytes,
+        (size_t)ni + nr, sizeof(TextRun), max_run_bytes);
+    if (!merged) return false;
+    r->text_run_scratch = merged;
+    uint8_t *text = vk_grow_scratch(r->text_byte_scratch, &r->text_byte_scratch_bytes,
+        (size_t)nb + (size_t)ni * 4u, 1u, max_text_bytes);
+    if (!text) return false;
+    r->text_byte_scratch = text;
+    ClipRect *slots = vk_grow_scratch(r->text_clip_scratch, &r->text_clip_scratch_bytes,
+        cap, sizeof(ClipRect), max_clip_bytes);
+    if (!slots) return false;
+    r->text_clip_scratch = slots;
+    if (nb) memcpy(text, bytes, (size_t)nb);
     if (nc) memcpy(slots, clips, nc * sizeof(ClipRect));
     uint32_t count = 0, used = nc;
     uint64_t len = nb;
@@ -1780,12 +1837,7 @@ static bool vk_prepare_text(BloodAndroidRenderer *r, const IconRun *icons, uint3
         merged[count++] = tr;
     }
     if (nr) memcpy(merged + count, runs, nr * sizeof(TextRun));
-    ok = blood_vk_text_prepare(r->text_pass, r->frame_index, merged, count + nr, text, len, slots, used, prep);
-done:
-    free(slots);
-    free(text);
-    free(merged);
-    return ok;
+    return blood_vk_text_prepare(r->text_pass, r->frame_index, merged, count + nr, text, len, slots, used, prep);
 }
 
 static uint64_t blood_vk_present(
