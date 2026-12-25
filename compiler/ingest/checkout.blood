@@ -1,7 +1,10 @@
-/// Rebinding a sealed file never admits a declaration. Match every M1 row to
-/// the sealed owner and key before letting M2 use its lineage; only a file the
-/// seal never held may declare new names (`admit_added`). A miss asks for a full
-/// stage, where the usual duplicate, move and derive rules decide the edit.
+/// Incremental checkout binding matches M1 rows of edited files against sealed
+/// owners and keys before running M2. Added files admit plain undotted `fn`/`test`
+/// items via `admit_added`; edited existing files admit new pending plain undotted
+/// `fn`/`test` items via `admit_pending` and tombstone verified claimless removals
+/// via `admit_removed` (called before `admit_added`/`admit_pending` when moving a
+/// `priv fn` between edited files). Isolated parse and M2 faults return directly on
+/// `.WhenClean`; anything else falls back to a full stage.
 namespace blood.ingest;
 
 @derive(Copy, Eq)
@@ -65,11 +68,14 @@ pub struct CheckoutBind {
     priv members: Set<Lineage> = Set.new()
     /// Sealed rows of edited files that had no M1 row; must all be verified before `finish`.
     priv unmatched_sealed: Vec<CheckoutUnmatched> = []
+    priv unmatched_mode: UnmatchedMode = .ClaimsOnly
     priv unmatched_lins: Set<Lineage> = Set.new()
     priv verified_unmatched: Set<Lineage> = Set.new()
+    priv removed_lins: Set<Lineage> = Set.new()
     priv primary_patches: Vec<CheckoutPrimaryPatch> = []
     priv claims_verified: bool = false
     priv synth_admitted: bool = false
+    priv born_admitted: bool = false
     /// Every lineage streamed via `include` / `include_scoped` (including unedited privates and `.Impl` rows).
     priv sealed_lineages: Set<Lineage> = Set.new()
     priv lineages: Vec<Vec<Lineage>> = []
@@ -77,6 +83,16 @@ pub struct CheckoutBind {
     priv namespaces: Set<str> = Set.new()
     priv dots: DotIndex = DotIndex {}
     priv ext_owners: Vec<ExternalCompanionOwner> = []
+}
+
+/// Whether [[checkout_bind]] and [[checkout_bind_indexed]]
+/// accept unmatched sealed rows only on files carrying `@derive` claims or on
+/// all edited files (so claimless removed plain functions can be admitted via
+/// [[CheckoutBind.admit_removed]]).
+@derive(Copy, Eq)
+pub enum UnmatchedMode {
+    ClaimsOnly
+    CollectAll
 }
 
 /// Result of opening an incremental checkout bind over the edited files.
@@ -259,7 +275,7 @@ priv fn checkout_collect_bound_faults(move bound: Vec<ParBindOut>) -> Vec<Locate
 }
 
 priv fn checkout_bind_open(
-    delta: IngestDelta, mode: BindMode, reserve_entries: u64,
+    delta: IngestDelta, mode: BindMode, reserve_entries: u64, unmatched_mode: UnmatchedMode,
 ) -> CheckoutOpenOutcome {
     let units = stage_v3_affected_units(delta)
     if units.len() != delta.ops.len() { return .Fallback }
@@ -287,7 +303,7 @@ priv fn checkout_bind_open(
     } else {
         Set.new<Lineage>()
     }
-    let bind = CheckoutBind { mode, units, infos, surfaces, sealed_lineages, names }
+    let bind = CheckoutBind { mode, unmatched_mode, units, infos, surfaces, sealed_lineages, names }
     let any_ext = pkgs_any_external(bind.names.pkgs)
     for i in 0..bind.infos.len() {
         let info = bind.infos[i]
@@ -320,6 +336,9 @@ priv fn checkout_bind_open(
                 unit_has_claims = true
                 let _ = bind.namespaces.insert(head.lex.clone())
             }
+            if d.key is .Item { scope: .Private, ns, .. } {
+                let _ = bind.namespaces.insert(ns.clone())
+            }
             if d.fold_companion && d.projection is .Some(proj) {
                 let _ = bind.namespaces.insert(proj.lexical.clone())
             }
@@ -336,17 +355,19 @@ priv fn checkout_bind_open(
 
 /// Start a streaming checkout bind, returning `.ParseFaults` when every edited
 /// file aborted whole-file parsing with zero declarations.
-pub fn checkout_bind(delta: IngestDelta, count: u64) -> CheckoutOpenOutcome {
-    checkout_bind_open(delta, .Streaming, count)
+pub fn checkout_bind(
+    delta: IngestDelta, count: u64, unmatched_mode: UnmatchedMode = .ClaimsOnly,
+) -> CheckoutOpenOutcome {
+    checkout_bind_open(delta, .Streaming, count, unmatched_mode)
 }
 
 /// Start a checkout bind against a `FrozenCheckoutIndex`, touching only the
 /// edited files' sealed rows and the dot-member buckets their bodies reference.
 pub fn checkout_bind_indexed(
-    delta: IngestDelta, index: FrozenCheckoutIndex,
+    delta: IngestDelta, index: FrozenCheckoutIndex, unmatched_mode: UnmatchedMode = .ClaimsOnly,
 ) -> CheckoutOpenOutcome {
     if frozen_checkout_index_is_corrupt(index) { return .Fallback }
-    let bind = match checkout_bind_open(delta, .Indexed, 0) {
+    let bind = match checkout_bind_open(delta, .Indexed, 0, unmatched_mode) {
         .Ready(b) => move b
         .ParseFaults(fs) => return .ParseFaults(move fs)
         .Fallback => return .Fallback
@@ -354,12 +375,14 @@ pub fn checkout_bind_indexed(
     for i in 0..bind.units.len() {
         let entries = index.file_entries(bind.units[i].path)
         if frozen_checkout_index_is_corrupt(index) { return .Fallback }
+        let unit_claims = i < bind.has_claims.len() && bind.has_claims[i]
         for e in move entries {
             if !checkout_match_edited(
                 mut bind, e.key, e.stored, e.path, e.lineage, e.file_only, true,
             ) {
                 return .Fallback
             }
+            if !unit_claims && bind.unmatched_lins.contains(e.lineage) { continue }
             if e.key is .Item { scope: .Private, .. } {
                 let owner = sv3_origin(e.path)
                 bind.names.entries.insert(e.key, NameEntry { lineage: e.lineage, owner })
@@ -385,7 +408,11 @@ priv fn checkout_match_edited(mut b: CheckoutBind, key: BindKey, stored: str, pa
     }
     if !allow_unmatched { return false }
     let unit_idx = b.edited_unit.get_cloned(path) ?? return false
-    if unit_idx >= b.has_claims.len() || !b.has_claims[unit_idx] { return false }
+    if unit_idx >= b.has_claims.len()
+        || (!b.has_claims[unit_idx] && !(b.unmatched_mode is .CollectAll))
+    {
+        return false
+    }
     if b.members.contains(lin) || !b.unmatched_lins.insert(lin) { return false }
     b.unmatched_sealed.push(CheckoutUnmatched {
         unit_idx, key: key.clone(), stored: stored.clone(), path: path.clone(), lineage: lin, file_only,
@@ -428,7 +455,14 @@ pub fn CheckoutBind.include_scoped(mut b: CheckoutBind, key: BindKey, stored: st
     let edited = b.edited.contains(path)
     if edited && !checkout_match_edited(mut b, key, stored, path, lin, file_only, true) { return false }
     if !b.sealed_lineages.insert(lin) { return false }
-    let _ = checkout_record_key(mut b, key, stored, path, lin, edited, file_only)
+    let skip_record = edited && b.unmatched_lins.contains(lin)
+        && match b.edited_unit.get_cloned(path) {
+        .Some(u) => u < b.has_claims.len() && !b.has_claims[u]
+        .None => false
+    }
+    if !skip_record {
+        let _ = checkout_record_key(mut b, key, stored, path, lin, edited, file_only)
+    }
     b.claims_verified = false
     true
 }
@@ -450,40 +484,95 @@ pub fn CheckoutBind.include(mut b: CheckoutBind, key: BindKey, stored: str, path
     true
 }
 
-priv fn checkout_admit_added(mut b: CheckoutBind, added: Set<str>, index: FrozenCheckoutIndex) -> Option<Map<Lineage, BindKey>> {
+@derive(Copy, Eq)
+priv enum AdmitScope {
+    AddedOnly
+    PendingOnly
+}
+
+priv fn checkout_admit_added(
+    mut b: CheckoutBind,
+    added: Set<str>,
+    index: FrozenCheckoutIndex,
+    scope: AdmitScope = .AddedOnly,
+) -> Option<Map<Lineage, BindKey>> {
     let born = Map.new<Lineage, BindKey>()
     let any_ext = pkgs_any_external(b.names.pkgs)
     for i in 0..b.units.len() {
         let path = b.units[i].path
-        if !added.contains(path) { continue }
-        let .Some(s) = b.surfaces[i] else { return .None }
+        if scope is .AddedOnly && !added.contains(path) { continue }
         let info = b.infos[i]
-        if info.lin_count.to_u64() != s.items.len() || info.decls.len() != s.items.len() { return .None }
-        for it in s.items { if !checkout_plain_item(it) { return .None } }
+        if scope is .PendingOnly && !info.decls.any({ d => b.pending.contains(d.store_name) }) {
+            continue
+        }
+        let .Some(s) = b.surfaces[i] else { return .None }
+        if scope is .AddedOnly {
+            if info.lin_count.to_u64() != s.items.len() || info.decls.len() != s.items.len() {
+                return .None
+            }
+            for it in s.items { if !checkout_plain_item(it) { return .None } }
+        }
         let ext_name = external_pkg_name(b.names.pkgs, path)
         let decl_pkg_slot = if any_ext { dir_pkg_slot(b.names.pkgs, path) } else { 0u64 }
         for j in 0..info.decls.len() {
             let d = info.decls[j]
+            if scope is .PendingOnly {
+                if !b.pending.contains(d.store_name) { continue }
+                let slot = d.item_idx.to_u64()
+                if slot >= s.items.len() || !checkout_plain_item(s.items[slot])
+                    || d.is_non_fn || d.type_owner || d.fold_companion || d.key is .Impl
+                {
+                    return .None
+                }
+            }
             if is_spoofed_private_key(d.key, d.store_name) { return .None }
-            if ext_name is .Some(pkg_name) && is_external_foreign_decl(pkg_name, d.key, d.store_name) { return .None }
-            if any_ext && ext_name is .None && is_local_taken_ns(b.names.pkgs, d.key, d.store_name) { return .None }
-            if any_ext && d.is_non_fn && is_external_head_clash(b.names.pkgs, decl_pkg_slot, d.key) { return .None }
+            if ext_name is .Some(pkg_name)
+                && is_external_foreign_decl(pkg_name, d.key, d.store_name)
+            {
+                return .None
+            }
+            if any_ext && ext_name is .None
+                && is_local_taken_ns(b.names.pkgs, d.key, d.store_name)
+            {
+                return .None
+            }
+            if any_ext && d.is_non_fn
+                && is_external_head_clash(b.names.pkgs, decl_pkg_slot, d.key)
+            {
+                return .None
+            }
             let (at, row) = b.pending.remove(d.store_name) ?? return .None
             let dup_key = b.names.entries.contains(d.key) || match d.key {
                 .Item { scope: .Public, ns, name } => index.public_exact(ns, name) is .Hit
                 .Item { scope: .Private { unit_path }, ns, name } => {
                     let pkg = pkg_id_of_path(b.names.pkgs, unit_path)
                     let trust = sv3_owner_trust(b.names.pkgs, path)
-                    !(lookup_priv_over(b.names, index, b.namespaces, unit_path, pkg, ns, name, trust, true) is .Missing)
+                    let hit = lookup_priv_over(
+                        b.names, index, b.namespaces, unit_path, pkg, ns, name,
+                        trust, true, b.removed_lins,
+                    )
+                    !(hit is .Missing)
                 }
-                _ => false
+                .Impl => false
             }
-            if frozen_checkout_index_is_corrupt(index) || at != i || row != j || d.claim is .Some || d.impl_slot is .Some || dup_key { return .None }
+            if frozen_checkout_index_is_corrupt(index) || at != i || row != j
+                || d.claim is .Some || d.impl_slot is .Some || dup_key
+            {
+                return .None
+            }
             let lin = BindKey.lineage(d.key, 0)
             let dup_lin = index.row_of(lin) is .Some
-            if frozen_checkout_index_is_corrupt(index) || dup_lin || b.sealed_lineages.contains(lin) || b.unmatched_lins.contains(lin) || !b.members.insert(lin) { return .None }
+            if frozen_checkout_index_is_corrupt(index) || dup_lin
+                || b.sealed_lineages.contains(lin) || b.unmatched_lins.contains(lin)
+                || b.removed_lins.contains(lin) || !b.members.insert(lin)
+            {
+                return .None
+            }
             b.lineages[i][d.item_idx.to_u64()] = lin
-            if !checkout_record_key(mut b, d.key, d.store_name, path, lin, true, false) { return .None }
+            if !checkout_record_key(mut b, d.key, d.store_name, path, lin, true, false) {
+                return .None
+            }
+            b.born_admitted = true
             b.claims_verified = false
             born.insert(lin, d.key.clone())
         }
@@ -493,18 +582,42 @@ priv fn checkout_admit_added(mut b: CheckoutBind, added: Set<str>, index: Frozen
 
 /// Bind the declarations of files the sealed catalog never held, as a full stage would:
 /// each key takes the lineage a cold bind mints first, and the binder sees it beside every
-/// sealed name. Only files that declare plain functions and tests (no attribute, claim or
+/// sealed name. Only files that declare plain undotted functions and tests (no attribute, claim or
 /// impl slot) qualify; the driver proves no other file can reach the new names. Returns
 /// each admitted lineage with its key, or `.None` for a full stage.
-pub fn CheckoutBind.admit_added(mut b: CheckoutBind, added: Set<str>) -> Option<Map<Lineage, BindKey>> {
+pub fn CheckoutBind.admit_added(
+    mut b: CheckoutBind, added: Set<str>,
+) -> Option<Map<Lineage, BindKey>> {
     if b.mode != .Streaming { return .None }
-    checkout_admit_added(mut b, added, frozen_checkout_index_empty())
+    checkout_admit_added(mut b, added, frozen_checkout_index_empty(), .AddedOnly)
 }
 
 /// Indexed counterpart of `admit_added` for a bind opened with `checkout_bind_indexed`.
-pub fn checkout_bind_admit_added_indexed(mut b: CheckoutBind, added: Set<str>, index: FrozenCheckoutIndex) -> Option<Map<Lineage, BindKey>> {
+pub fn checkout_bind_admit_added_indexed(
+    mut b: CheckoutBind, added: Set<str>, index: FrozenCheckoutIndex,
+) -> Option<Map<Lineage, BindKey>> {
     if b.mode != .Indexed || frozen_checkout_index_is_corrupt(index) { return .None }
-    let res = checkout_admit_added(mut b, added, index)?
+    let res = checkout_admit_added(mut b, added, index, .AddedOnly)?
+    if frozen_checkout_index_is_corrupt(index) { return .None }
+    .Some(move res)
+}
+
+/// Admit remaining pending plain `fn`/`test` declarations in edited existing files.
+/// Call [[CheckoutBind.admit_removed]] first so moving a `priv fn` between edited files
+/// in the same package and namespace agrees on streaming and indexed binds.
+/// Returns `.None` if any pending declaration is not a plain undotted `fn`/`test`
+/// or collides with an existing name or lineage.
+pub fn CheckoutBind.admit_pending(mut b: CheckoutBind) -> Option<Map<Lineage, BindKey>> {
+    if b.mode != .Streaming { return .None }
+    checkout_admit_added(mut b, Set.new(), frozen_checkout_index_empty(), .PendingOnly)
+}
+
+/// Indexed counterpart of [[CheckoutBind.admit_pending]] (call `admit_removed` first).
+pub fn checkout_bind_admit_pending_indexed(
+    mut b: CheckoutBind, index: FrozenCheckoutIndex,
+) -> Option<Map<Lineage, BindKey>> {
+    if b.mode != .Indexed || frozen_checkout_index_is_corrupt(index) { return .None }
+    let res = checkout_admit_added(mut b, Set.new(), index, .PendingOnly)?
     if frozen_checkout_index_is_corrupt(index) { return .None }
     .Some(move res)
 }
@@ -512,15 +625,14 @@ pub fn checkout_bind_admit_added_indexed(mut b: CheckoutBind, added: Set<str>, i
 /// A function or test reaches other files only through its name: no intrinsic or extern
 /// binding, no attribute on functions (`test` and `prop` items may carry built-in attributes
 /// accepted by `blood.test_attr_known`: `@skip`, `@timeout`, `@tag`, `@target`, and on `prop`,
-/// `@trials` and `@seed`), and a plain (undotted) function name.
+/// `@trials` and `@seed`), and a plain (undotted) function or test name.
 priv fn checkout_plain_item(it: blood.SurfaceItem) -> bool {
     if it.intrinsic is .Some || it.extern_binding is .Some { return false }
     match it.kind {
-        blood.SurfaceItemKind.Fn { .. } => it.attrs.len() == 0 && !it.name.contains(".")
-        blood.SurfaceItemKind.Test { .. } => {
-            if vis_is_private(it.name) { return false }
-            for a in it.attrs { if !blood.test_attr_known(a.path) { return false } }
-            true
+        .Fn => it.attrs.len() == 0 && !it.name.contains(".")
+        .Test => {
+            !vis_is_private(it.name) && !it.name.contains(".")
+                && !it.attrs.any({ a => !blood.test_attr_known(a.path) })
         }
         _ => false
     }
@@ -565,13 +677,19 @@ priv fn checkout_companion_owner_candidates(b: CheckoutBind, index: FrozenChecko
                 if owner_ns.len >= cur.len { break }
                 if owner_leaf != "" {
                     if probed_pub.insert(cur.clone()) {
-                        if lookup_public_exact(b.names, index, owner_ns, owner_leaf) is .Hit { lineage } {
+                        let ph = lookup_public_exact(
+                            b.names, index, b.removed_lins, owner_ns, owner_leaf,
+                        )
+                        if ph is .Hit { lineage } {
                             checkout_push_owner_candidate(b, lineage, mut seen, mut out)
                         }
                         if frozen_checkout_index_is_corrupt(index) { return [] }
                     }
                     if owner_ns == proj.lexical && probed_priv.insert(cur.clone()) {
-                        if lookup_priv_over(b.names, index, b.namespaces, file, pkg, owner_ns, owner_leaf, trust, false) is .Hit { lineage } {
+                        if lookup_priv_over(
+                            b.names, index, b.namespaces, file, pkg, owner_ns, owner_leaf,
+                            trust, false, b.removed_lins,
+                        ) is .Hit { lineage } {
                             checkout_push_owner_candidate(b, lineage, mut seen, mut out)
                         }
                         if frozen_checkout_index_is_corrupt(index) { return [] }
@@ -612,6 +730,59 @@ pub fn CheckoutBind.has_unmatched_sealed(b: CheckoutBind) -> bool { b.unmatched_
 /// Sealed rows belonging to edited files that M1 did not produce directly.
 pub fn CheckoutBind.unmatched_sealed(b: CheckoutBind) -> Vec<CheckoutUnmatched> { b.unmatched_sealed.clone() }
 
+/// Unmatched sealed rows in edited files that carry no `@derive` claims
+/// (candidates for [[CheckoutBind.admit_removed]]).
+pub fn CheckoutBind.claimless_unmatched(b: CheckoutBind) -> Vec<CheckoutUnmatched> {
+    let out: Vec<CheckoutUnmatched> = []
+    for u in b.unmatched_sealed {
+        if u.unit_idx < b.has_claims.len() && !b.has_claims[u.unit_idx] {
+            out.push(u.clone())
+        }
+    }
+    out
+}
+
+/// Tombstone verified removed sealed rows belonging to claimless edited files
+/// so M2 binding hides them (both in indexed `FrozenCheckoutLookup` and in
+/// `dots.by_member` buckets) before `admit_added`, `admit_pending`, and
+/// [[CheckoutBind.admit_synth_derives]] run.
+pub fn CheckoutBind.admit_removed(mut b: CheckoutBind, removed: Set<Lineage>) -> bool {
+    if b.synth_admitted || b.born_admitted { return false }
+    if removed.len() == 0 { return true }
+    let matched = 0u64
+    for u in b.unmatched_sealed {
+        if !removed.contains(u.lineage) { continue }
+        if u.unit_idx >= b.has_claims.len() || b.has_claims[u.unit_idx]
+            || b.verified_unmatched.contains(u.lineage) || b.members.contains(u.lineage)
+        {
+            return false
+        }
+        matched += 1
+    }
+    if matched != removed.len() { return false }
+    let kept: Vec<CheckoutUnmatched> = Vec.with_capacity(b.unmatched_sealed.len() - matched)
+    for u in move std.mem.take(mut b.unmatched_sealed) {
+        if !removed.contains(u.lineage) {
+            kept.push(move u)
+            continue
+        }
+        let _ = b.unmatched_lins.remove(u.lineage)
+        let _ = b.removed_lins.insert(u.lineage)
+        if u.key is .Item { scope: .Public, name, .. } {
+            if b.dots.by_member.get_cloned(name) is .Some(bucket) {
+                let filtered: Vec<str> = Vec.with_capacity(bucket.len())
+                for s in move bucket {
+                    if s != u.stored { filtered.push(move s) }
+                }
+                b.dots.by_member.insert(name.clone(), move filtered)
+            }
+        }
+    }
+    b.unmatched_sealed = move kept
+    b.claims_verified = false
+    true
+}
+
 priv fn checkout_resolve_claims_with<N: NameLookup>(b: CheckoutBind, lookup: N) -> Option<Vec<CheckoutResolvedClaim>> {
     let faults: Vec<LocatedFault> = []
     let children = resolve_child_claims(lookup, b.infos, b.lineages, b.names.pkgs, mut faults)
@@ -640,7 +811,9 @@ pub fn CheckoutBind.resolve_claims(mut b: CheckoutBind) -> Option<Vec<CheckoutRe
 /// Resolve and verify all matched `@derive` claims for an indexed checkout bind.
 pub fn checkout_bind_resolve_claims_frozen(mut b: CheckoutBind, index: FrozenCheckoutIndex) -> Option<Vec<CheckoutResolvedClaim>> {
     if b.mode != .Indexed || b.pending.len() != 0 || frozen_checkout_index_is_corrupt(index) { return .None }
-    let lookup = FrozenCheckoutLookup { names: b.names, index, namespaces: b.namespaces }
+    let lookup = FrozenCheckoutLookup {
+        names: b.names, index, namespaces: b.namespaces, removed: b.removed_lins,
+    }
     let out = checkout_resolve_claims_with(b, lookup)?
     if frozen_checkout_index_is_corrupt(index) { return .None }
     b.claims_verified = true
@@ -841,7 +1014,9 @@ pub fn checkout_bind_finish_frozen(
         return .Fallback
     }
     let reject = checkout_reject_policy(b)
-    let lookup = FrozenCheckoutLookup { names: b.names, index, namespaces: b.namespaces }
+    let lookup = FrozenCheckoutLookup {
+        names: b.names, index, namespaces: b.namespaces, removed: b.removed_lins,
+    }
     let (bound, faults) = checkout_bind_bodies(
         b.units, b.infos, move b.surfaces, b.lineages, b.names.pkgs,
         move b.dots, lookup, b.claims_verified, b.primary_patches,

@@ -72,8 +72,9 @@ slice whose family is not selected rather than packaging it silently. For every 
 that the file is exactly arm64 and carries the destination's exact Mach-O platform and minimum OS.
 It also requires a module map with exactly one `header "<Module>.h"` line, refuses a stale
 `BloodCDylib.h`, stages the new XCFramework, and only replaces the old product after `xcodebuild`
-writes exactly the requested members, each carrying the validated header and module map and one
-`Info.plist` entry. A rejected slice leaves the previous XCFramework byte-for-byte intact.
+writes exactly the requested members, each carrying the validated header and module map under
+`Headers/C<Module>/` and one `Info.plist` entry. A rejected slice leaves the previous XCFramework
+byte-for-byte intact.
 
 ## Apple destination matrix
 
