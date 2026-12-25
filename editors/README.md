@@ -2,6 +2,17 @@
 
 Syntax grammars and editor extensions for Blood.
 
+| Editor | What you get | How to set it up |
+| --- | --- | --- |
+| VS Code, Cursor, Windsurf, VSCodium | Highlighting, auto-closing brackets and quotes, toggling `//` comments, brace indentation | [Package the extension and install it](textmate/README.md#install) |
+| Zed | Highlighting, auto-closing brackets and quotes, toggling `//` comments, indentation, outline | In Zed, run **zed: install dev extension** and choose `editors/zed/` in a checkout of this repository |
+| Neovim | Highlighting, folds, indentation, toggling `//` comments, language server | [Install the plugin and the parser](nvim/README.md) |
+| Sublime Text | Highlighting | [Copy one file](sublime/README.md#install) |
+
+`blood lsp` is the language server. It runs over stdin and stdout, shows errors while you type, and answers hover, go to definition, symbols and folding. Completion, rename and find references aren't there yet. So far only the Neovim page shows how to start it.
+
+The rest of this page is for working on the grammars.
+
 ## Layout
 
 | Path | Purpose |
@@ -10,7 +21,7 @@ Syntax grammars and editor extensions for Blood.
 | `editors/textmate/` | TextMate grammar (`source.blood` in `blood.tmLanguage.json`), `language-configuration.json`, VS Code extension manifest (`package.json`), `README.md`, and `LICENSE`. |
 | `editors/sublime/` | Sublime Text XML plist grammar (`blood.tmLanguage`, generated from `editors/textmate/blood.tmLanguage.json` with `fileTypes: ["blood"]`) and `README.md`. |
 | `editors/zed/` | Zed extension (`extension.toml`) and language configuration (`languages/blood/`). The `*.scm` query files are plain byte-identical copies of `editors/tree-sitter/queries/`. |
-| `editors/nvim/` | Neovim filetype detection (`ftdetect/blood.lua`) and `nvim-treesitter` setup instructions (`README.md`). |
+| `editors/nvim/` | Neovim filetype detection (`ftdetect/blood.lua`), settings (`ftplugin/blood.lua`), indentation (`indent/blood.lua`, `lua/blood/indent.lua`), queries (`queries/blood/`), and `nvim-treesitter` and `blood lsp` setup instructions (`README.md`). |
 
 ## Tree-sitter
 
@@ -25,11 +36,14 @@ npx tree-sitter parse -q -s ../../compiler/syntax/*.blood
 
 ### Query sync rule
 
-`editors/tree-sitter/queries/*.scm` is the single authoring copy. Whenever you edit a query there, copy it verbatim into `editors/zed/languages/blood/` (plain copies rather than symlinks, for cross-platform compatibility) and verify zero diff:
+`editors/tree-sitter/queries/*.scm` is the single authoring copy. Whenever you edit a query there, copy it verbatim into `editors/zed/languages/blood/`, and `highlights.scm` also into `editors/nvim/queries/blood/` (plain copies rather than symlinks, for cross-platform compatibility), and verify zero diff:
 
 ```sh
 diff -ru editors/tree-sitter/queries/ editors/zed/languages/blood/ --exclude=config.toml
+diff editors/tree-sitter/queries/highlights.scm editors/nvim/queries/blood/highlights.scm
 ```
+
+`folds.scm` exists only for Neovim, which takes its indentation from `editors/nvim/lua/blood/indent.lua` instead of `indents.scm`.
 
 ### Known deviations
 
@@ -43,7 +57,7 @@ diff -ru editors/tree-sitter/queries/ editors/zed/languages/blood/ --exclude=con
 
 `editors/textmate/` is a standalone VS Code extension providing `source.blood` highlighting (`blood.tmLanguage.json`) and bracket/comment rules (`language-configuration.json`). It also works in Cursor, Windsurf, VSCodium, and any TextMate-compatible highlighter (such as Shiki).
 
-See [editors/textmate/README.md](./textmate/README.md) for local symlink and `.vsix` packaging instructions (`bunx @vscode/vsce package`).
+See [editors/textmate/README.md](./textmate/README.md) for how to package it as a `.vsix` or link it.
 
 ## Sublime Text
 
@@ -68,4 +82,10 @@ To test locally in Zed:
 
 ## Neovim
 
-See [editors/nvim/README.md](./nvim/README.md) for filetype detection (`ftdetect/blood.lua`) and `nvim-treesitter` registration.
+See [editors/nvim/README.md](./nvim/README.md) for filetype detection, indentation, `nvim-treesitter` registration, and `blood lsp` setup.
+
+After a change to the indentation, run its test. CI doesn't have Neovim, so nothing else runs it:
+
+```sh
+nvim --clean --headless --cmd 'set rtp^=editors/nvim' -l editors/nvim/test/indent.lua
+```

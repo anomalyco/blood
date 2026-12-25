@@ -222,12 +222,13 @@ function readClipSlot(clips, clipCount, slot) {
 }
 
 function clip(ctx, [x, y, w, h], radii = null) {
-  if (x === 0 && y === 0 && w === 0 && h === 0) return
+  if (x === 0 && y === 0 && w === 0 && h === 0) return 'none'
   const cw = finiteNonNeg(w)
   const ch = finiteNonNeg(h)
   const safeRadii = sanitizeRadii(radii)
+  const empty = !Number.isFinite(x) || !Number.isFinite(y) || cw === 0 || ch === 0
   ctx.beginPath()
-  if (!Number.isFinite(x) || !Number.isFinite(y) || cw === 0 || ch === 0) {
+  if (empty) {
     ctx.rect(-1, -1, 0, 0)
   } else if (safeRadii) {
     ctx.roundRect(x, y, cw, ch, safeRadii)
@@ -235,6 +236,7 @@ function clip(ctx, [x, y, w, h], radii = null) {
     ctx.rect(x, y, cw, ch)
   }
   ctx.clip()
+  return empty ? 'empty' : 'box'
 }
 
 function readQuadFlags(data, off, clipCount, field, pointerFocus) {
@@ -302,11 +304,34 @@ function scanStrokes(strokes, count, clipCount) {
   return scanBanded(strokes, count, STRIDE.stroke, (data, off) => readStrokeCaps(data, off, clipCount))
 }
 
+function hasRunBox(r) {
+  return Number.isFinite(r.x) && Number.isFinite(r.y) &&
+    Number.isFinite(r.w) && Number.isFinite(r.h) && r.w > 0 && r.h > 0
+}
+
+// Knuth TwoSum rounding residual for s = fl(a + b).
+function sumError(a, b, s) {
+  const v = s - a
+  return (a - (s - v)) + (b - v)
+}
+
+// Returns true when a + aw > b + bw in exact arithmetic, or conservatively on f64 overflow,
+// so cancellation or rounding never hides a parent clip that extends past the run box.
+function endExceeds(a, aw, b, bw) {
+  const ae = a + aw
+  const be = b + bw
+  if (!Number.isFinite(ae) || !Number.isFinite(be)) return true
+  if (ae !== be) return ae > be
+  const aErr = sumError(a, aw, ae)
+  const bErr = sumError(b, bw, be)
+  return !Number.isFinite(aErr) || !Number.isFinite(bErr) || aErr > bErr
+}
+
 function scanRuns(runs, wantOverlay) {
   const info = { count: 0, minBand: 256, maxBand: 0, ordered: true, present: null }
   if (!runs || !runs.length) return info
   for (const r of runs) {
-    if (!!r.overlay !== wantOverlay || !(r.w > 0 && r.h > 0)) continue
+    if (!!r.overlay !== wantOverlay || !hasRunBox(r)) continue
     const b = runBand(r)
     if (b < info.maxBand) info.ordered = false
     else if (b > info.maxBand) info.maxBand = b
@@ -333,7 +358,7 @@ function bucketRunsByBand(runs, wantOverlay, info) {
   const buckets = new Array(Math.max(info.maxBand, 0) + 1)
   if (!runs || !runs.length || !info.count) return buckets
   for (const r of runs) {
-    if (!!r.overlay !== wantOverlay || !(r.w > 0 && r.h > 0)) continue
+    if (!!r.overlay !== wantOverlay || !hasRunBox(r)) continue
     const b = runBand(r)
     if (b > info.maxBand) continue
     ;(buckets[b] ??= []).push(r)
@@ -1190,15 +1215,36 @@ export async function renderer(back, fail, overlay = null) {
 }
 
 function paintRun(ink, r, scale) {
-  const { text, face, size, align, ink: fill, x, y, w, h, bounds, radii } = r
+  if (!hasRunBox(r)) return
+  const { text, face, size, scaleY = 1, align, ink: fill, x, y, w, h, bounds, radii } = r
   ink.save()
   try {
     reset2dPaintState(ink)
-    clip(ink, bounds, radii)
+    const clipState = clip(ink, bounds, radii)
+    if (clipState === 'empty') return
+    // Intersect with the shifted screen-space run box (before scaleY) instead of passing `w`
+    // as fillText's maxWidth, which horizontally squeezes overflowing text.
+    if (
+      clipState === 'none' ||
+      bounds[0] < x || bounds[1] < y ||
+      endExceeds(bounds[0], bounds[2], x, w) || endExceeds(bounds[1], bounds[3], y, h)
+    ) {
+      ink.beginPath()
+      ink.rect(x, y, w, h)
+      ink.clip()
+    }
     ink.font = (FACES[face] ?? FACES[0]).replace('{s}', String(size))
     ink.textAlign = ['left', 'center', 'right'][align] ?? 'left'
     ink.fillStyle = fill
-    ink.fillText(text, x + (align & 3) * w / 2, Math.round((y + h / 2) * scale) / scale, w)
+    const tx = x + (align & 3) * w / 2
+    const cy = Math.round((y + h / 2) * scale) / scale
+    if (scaleY !== 1) {
+      ink.translate(0, cy)
+      ink.scale(1, scaleY)
+      ink.fillText(text, tx, 0)
+    } else {
+      ink.fillText(text, tx, cy)
+    }
   } finally {
     ink.restore()
   }
@@ -1227,7 +1273,7 @@ export function labels(ink, runs, width, height, scale, layer = 'all', clear = t
   for (const wantOverlay of passes) {
     if (wantBand >= 0) {
       for (const r of runs) {
-        if (!!r.overlay !== wantOverlay || !(r.w > 0 && r.h > 0) || runBand(r) !== wantBand) continue
+        if (!!r.overlay !== wantOverlay || runBand(r) !== wantBand) continue
         paint(r)
       }
       continue
@@ -1236,7 +1282,7 @@ export function labels(ink, runs, width, height, scale, layer = 'all', clear = t
     if (!info.count) continue
     if (info.ordered) {
       for (const r of runs) {
-        if (!!r.overlay !== wantOverlay || !(r.w > 0 && r.h > 0)) continue
+        if (!!r.overlay !== wantOverlay) continue
         paint(r)
       }
     } else {
@@ -1277,14 +1323,18 @@ export function readRuns(buffer, r, nr, text, nt, clips = null, clipCount = 0) {
       bounds = new Float32Array(buffer, p + RUN.clip, 4).slice()
     }
     const band = banded ? (data.getUint32(p + RUN.clip + 4, true) & 0xff) : 0
-    // Matches `ui_run_scale` in pkg/ui/ui_clips.h: lane 2 carries presentation scale (0 is 1:1).
+    // Matches `ui_run_scale` / `ui_run_scale_y` in pkg/ui/ui_clips.h: lane 2 is X/uniform scale
+    // (0 is 1:1), lane 3 is total Y scale (0 inherits lane 2).
     const rawScale = banded ? data.getFloat32(p + RUN.clip + 8, true) : 1
     const runScale = Number.isFinite(rawScale) && rawScale > 0 ? rawScale : 1
+    const rawScaleY = banded ? data.getFloat32(p + RUN.clip + 12, true) : 0
+    const runScaleY = Number.isFinite(rawScaleY) && rawScaleY > 0 ? rawScaleY : runScale
     const face = data.getUint8(p + RUN.face)
     runs.push({
       x: x + data.getFloat32(p + RUN.shift, true), y: y + data.getFloat32(p + RUN.shift + 4, true), w, h,
       bounds, radii, band,
       size: (data.getUint16(p + RUN.sizeMilli, true) / 16) * runScale,
+      scaleY: runScaleY / runScale,
       face,
       weight: face === 1 ? 500 : face === 2 ? 600 : face === 3 ? 700 : face === 5 ? 300 : 400,
       align: rawAlign & 3,
