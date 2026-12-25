@@ -3602,5 +3602,62 @@ std/sys/tls_roots_tests.blood
 EOF
 done
 
+# 52. Editing link_proof/prove.blood, link_proof.blood, or lld.blood selects
+# compiler/emit/link_proof_compiler_path_tests.blood (while test-only edits stay direct-only).
+if git -C "$repo" ls-files --error-unmatch \
+  compiler/emit/link_proof_compiler_path_tests.blood >/dev/null 2>&1; then
+  printf 'ok   live link_proof_compiler_path_tests.blood target is tracked\n'
+  pass=$((pass + 1))
+else
+  printf 'FAIL: live link_proof_compiler_path_tests.blood target is missing from tracked files\n' >&2
+  fail=$((fail + 1))
+fi
+
+init_repo r52
+put_file r52 compiler/emit/link_proof.blood 'fn lp() -> u32 { 1 }'
+put_file r52 compiler/emit/link_proof/prove.blood 'fn pr() -> u32 { 1 }'
+put_file r52 compiler/emit/link_proof_tests.blood 'test "lp" {}'
+put_file r52 compiler/emit/thinlto_partition_tests.blood 'test "tp" {}'
+put_file r52 compiler/emit/link_proof_compiler_path_tests.blood 'test "cp" {}'
+put_file r52 compiler/drive_core/toolchain/lld.blood 'fn lld() -> u32 { 1 }'
+put_file r52 compiler/drive_core/toolchain/lld_tests.blood 'test "lld" {}'
+put_file r52 compiler/drive_core/toolchain/link_exec_tests.blood 'test "le" {}'
+commit_all r52 base
+
+put_file r52 compiler/emit/link_proof/prove.blood 'fn pr() -> u32 { 2 }'
+commit_all r52 edit-prove
+check_select r52 \
+  "link_proof/prove.blood selects link_proof_tests, link_proof_compiler_path_tests, thinlto_partition_tests" \
+  HEAD~1 HEAD 0 <<'EOF'
+compiler/emit/link_proof_compiler_path_tests.blood
+compiler/emit/link_proof_tests.blood
+compiler/emit/thinlto_partition_tests.blood
+EOF
+
+put_file r52 compiler/emit/link_proof.blood 'fn lp() -> u32 { 2 }'
+commit_all r52 edit-link-proof
+check_select r52 \
+  "link_proof.blood selects link_proof_compiler_path_tests and link_proof_tests" \
+  HEAD~1 HEAD 0 <<'EOF'
+compiler/emit/link_proof_compiler_path_tests.blood
+compiler/emit/link_proof_tests.blood
+EOF
+
+put_file r52 compiler/drive_core/toolchain/lld.blood 'fn lld() -> u32 { 2 }'
+commit_all r52 edit-lld
+check_select r52 \
+  "lld.blood selects link_exec_tests, lld_tests, and link_proof_compiler_path_tests" \
+  HEAD~1 HEAD 0 <<'EOF'
+compiler/drive_core/toolchain/link_exec_tests.blood
+compiler/drive_core/toolchain/lld_tests.blood
+compiler/emit/link_proof_compiler_path_tests.blood
+EOF
+
+put_file r52 compiler/drive_core/toolchain/lld_tests.blood 'test "lld2" {}'
+commit_all r52 edit-lld-tests
+check_select r52 "lld_tests.blood edit stays direct-only" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive_core/toolchain/lld_tests.blood
+EOF
+
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
