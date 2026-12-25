@@ -35,13 +35,13 @@ The `v0.0.22` snapshot matches the syntax below.
 | `f(mut x)`, `f(move x)` (dot `mut` is automatic) | `f(x)` for `mut`/`move` |
 | `fn f(x: T) -> U needs { S } fails { E }` | `needs`/`fails` before `-> U` |
 | `if x is .Some(v)`, `let .Some(v) = x else { return }` | 2-arm `match` -> `bool` |
-| `std.u64.MAX`, `fail .NotFound` | `u64::MAX`, `fail MyErr.NotFound` |
+| `std.u64.MAX`, `fail .BadInput` | `u64::MAX`, `fail MyError.BadInput` |
 | `'\n'`, `x + 1`, `[]`, `Map.new()` (omit inferred types) | `10u8`, `Vec.new<T>()` |
 | `x.to_u64()`, `"hi $name (${u.age + 1})"`, `s.push(t)` | `as`, `"$u.age"`, `+` on `str` |
 | `for i in 0..n`, `1..=n`; `match` guards `x if ...` | typed binder / range patterns |
 | `xs.filter { x => x.ok }`, `A -> B`, `ensures { r => r > 0 }` | `\|x\|`, `\|A\| -> B` |
 
-Closures (`v0.0.17`+): `retry() { ... }` for 0-arg; parens in `if`/`while`/`match`/`for` headers ([language.md](references/language.md#closures)). `@prelude` (`Vec`, `Option`, `Map`, `Ordering`, `NotFound`) resolves bare. Idioms: `std.mem.take`/`replace`, `Vec.replace`/`take`, `errdefer`/`defer`, `@ptr` FFI slices, `std.bytes.validate_utf8`, `to_str()` already owns, `r"..."`/`"""`, `@overflow(wrap)` for wrapping math only, `@budget(max_heap_allocs: 0)` in test wrappers, `.clear()` loop reuse. Omit trailing `;`.
+Closures (`v0.0.17`+): `retry() { ... }` for 0-arg; parens in `if`/`while`/`match`/`for` headers ([language.md](references/language.md#closures)). `@prelude` (`Vec`, `Option`, `Map`, `Ordering`, struct `NotFound`) resolves bare. Idioms: `std.mem.take`/`replace`, `Vec.replace`/`take`, `errdefer`/`defer`, `@ptr` FFI slices, `std.bytes.validate_utf8`, `to_str()` owns, `r"..."`/`"""`, `@overflow(wrap)` for wrapping math only, `@budget(max_heap_allocs: 0)` in test wrappers, `.clear()` loop reuse. No trailing `;`.
 
 ## Everyday `std` signatures
 

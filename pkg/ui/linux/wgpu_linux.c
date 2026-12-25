@@ -766,6 +766,19 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
             ui_gpu_destroy(g);
             return NULL;
         }
+        // wgpu-native v29 panics and aborts in wgpuInstanceCreateSurface instead of returning
+        // NULL when no backend can create a surface; check for a Vulkan adapter first (the only
+        // backend requested below). Passing NULL for adapters drops them after counting.
+        WGPUInstanceEnumerateAdapterOptions enumerate_options = {
+            .nextInChain = NULL,
+            .backends = WGPUInstanceBackend_Vulkan,
+        };
+        if (wgpuInstanceEnumerateAdapters(g->instance, &enumerate_options, NULL) == 0u) {
+            fprintf(stderr, "ui wgpu: no Vulkan graphics adapter; install a Vulkan driver and "
+                            "loader (libvulkan.so.1)\n");
+            ui_gpu_destroy(g);
+            return NULL;
+        }
         g->surface = wgpuInstanceCreateSurface(g->instance, &sd);
         if (!g->surface) {
             fprintf(stderr, "ui wgpu: no surface for the window\n");

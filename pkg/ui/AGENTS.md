@@ -30,7 +30,7 @@ Retained UI toolkit layered over `abi`, `ui.authority`, `ui.doc`, `ui.handoff`, 
 - `gpu/abi.blood`, `gpu/encode.blood`, `gpu/render_queue.blood`, `canvas.blood` — GPU ABI structs, frame encoder, resource ledger, and 2D vector canvas
 - `motion/motion.blood`, `motion/spring.blood`, `motion/tokens.blood`, `slab/motion.blood`, `motion/style.blood`, `motion/size.blood` — closed-form springs, motion tokens, and commit-phase transitions
 - `text/edit_core.blood`, `field/field.blood`, `text/metrics.blood`, `host/text.blood` — shared editing core, single-line `TextField`, and font/text metrics
-- `a11y.blood`, `interaction.blood`, `layers.blood`, `theme_scope.blood`, `inspect/audit.blood`, `inspect/layout_lint.blood` — accessibility diffing, key routing, layering, theming, and layout auditing
+- `a11y.blood`, `interaction.blood`, `layers.blood`, `inspect/audit.blood`, `inspect/layout_lint.blood` — accessibility diffing, key routing, layering, and layout auditing
 - `host/abi.blood`, `window/core.blood`, `window/shell.blood`, `window/run.blood`, `ios/surface.blood` — `WindowHost` ABI, in-process `Window` shell, event-loop helpers, and UIKit host bridge
 - `inspect/tape.blood`, `inspect/test.blood` — headless host (`FakeShell`, `OutlineText`, `Tape`) and deterministic text metrics
 - `kit/` — reusable `ui.kit` widgets and widget tests
@@ -51,8 +51,8 @@ Retained UI toolkit layered over `abi`, `ui.authority`, `ui.doc`, `ui.handoff`, 
   above and returns `.Pass`, right-button traversal continues to same-node `on_right_click` or
   lower `.Down` handlers and `on_right_click`; right-button presses stop at modal blockers and
   revoked or stale-frozen controls, including right-click-only ones), and a right-click-only node
-  does not enter `Tab`/focus order or intercept primary clicks; desktop shells currently emit
-  left-button only, so right-click reaches it when delivered on the wire.
+  does not enter `Tab`/focus order or intercept primary clicks; native desktop shells (macOS, X11,
+  Wayland, and Win32) deliver right-button `EV_DOWN`/`EV_UP` via `HostEvent.mods` bits 16-17.
 - **Multi-window `ui.app.Runner` & `Shell`** — `Runner.next<WinId, S, Msg>(mut r, mut state, shell, draw, update) -> bool needs { ui.WindowHost }` takes `shell: |S, mut ui.app.Shell<WinId, Msg>| -> ()`, `draw: |WinId, S, mut ui.View<Msg>| -> ()`, and `update: |mut S, move Msg, mut ui.Cmds<Msg>| -> ()` (`update` does not take `WinId` while `Runner.send` takes `id: WinId`; `ui.app.run` is unchanged). `ui.app.Shell` (`pkg/ui/app/sinks.blood`) declares windows and wakes via `window`, `window_with`, `on_close`, `on_change(|ui.WindowInfo| -> Msg)` (`w`, `h`, `scale`, `focused`), `on_quit`, `every`, `at`, `fd`, and `frame`, replacing the removed `Windows`/`Wakes`/`WakeId`/`Runner.new_wake`/`woke`/`close_requested` helpers.
 - **`v.on_input(send)`** - `View.on_input<Msg>(mut v, send: |move ui.InputEvent| -> ui.Reply<Msg>)`
   (using `ui.Button`, `ui.InputKind`, and `ui.Reply` variants `.Send`/`.Take`/`.Pass`;
@@ -81,15 +81,16 @@ Retained UI toolkit layered over `abi`, `ui.authority`, `ui.doc`, `ui.handoff`, 
   `v.node_count()` checks or un-invalidated `scope -> col` transitions. `Spacer`/`Icon` `on_input`
   nodes expose `Role.Group`, `Effect.Focus` / `pending_focus` work on non-`Button` `on_input` nodes,
   focused offscreen `on_input` nodes retain keyboard/IME routing, and the native desktop shells
-  deliver only left-button `EV_DOWN`/`EV_UP` (macOS forwards right clicks to AppKit and ignores
-  other buttons; X11, Wayland and Win32 drop every button but left), so right and middle presses
-  never reach `on_input`. `v.on_input_masked(mask, send)` takes a `ui.InputMask`
-  (`ui.InputMask.Flag` variants `.Down`..`.Blur` via `of`/`with`/`without`/`union`/`difference`,
-  plus `pointer()`, `keys()`, `ime()`, `focus_change()`, `all()`, `empty()`, `from_kind()`, and
-  checked `from_bits()`), skips probe draws for unselected `InputKind`s, treats an empty mask as a
-  no-op, keeps the first non-empty handler and mask, and still latches capture until `Up`/`Cancel`
-  when `Down` returns `.Send`/`.Take` even without `.Up`/`.Cancel`. `.Leave`-only handlers (without
-  `.Move`) still track uncaptured hover exits without running `Move` probes.
+  (macOS, X11, Wayland, and Win32) pack left, right, and middle buttons into `EV_DOWN`/`EV_UP`
+  `HostEvent.mods` bits 16-17 (`UI_BUTTON_SHIFT`/`UI_BUTTON_MASK`), so right and middle presses
+  reach `on_input` (extra mouse buttons above middle are not delivered as `EV_DOWN`/`EV_UP`).
+  `v.on_input_masked(mask, send)` takes a `ui.InputMask` (`ui.InputMask.Flag` variants
+  `.Down`..`.Blur` via `of`/`with`/`without`/`union`/`difference`, plus `pointer()`, `keys()`,
+  `ime()`, `focus_change()`, `all()`, `empty()`, `from_kind()`, and checked `from_bits()`), skips
+  probe draws for unselected `InputKind`s, treats an empty mask as a no-op, keeps the first
+  non-empty handler and mask, and still latches capture until `Up`/`Cancel` when `Down` returns
+  `.Send`/`.Take` even without `.Up`/`.Cancel`. `.Leave`-only handlers (without `.Move`) still
+  track uncaptured hover exits without running `Move` probes.
 - **Padding & bounds** — `Insets.specified` defaults `true`, so `Insets.zero()` clears default padding while `Insets.unset()` leaves it to `Style.pad` or the control default; `Box.min_w`/`min_h` win over `max_w`/`max_h`, `Style.clip_children` clips both drawing and hits inset by `border_w`, and window minimums come from `SurfaceMode` or `Window.set_min_size`.
 - **Styles & state colors** — `ui.Style` is reusable across frames, whereas a 4-byte `ui.StyleId` is frame-scoped and must not be cached across rebuilds; `Style.with_*` helpers are not `@inline` and return whole-`Style` copies, and fields without `with_*` helpers (such as `overlay`, `blocks_input`, `clip_children`, `frost`, `glass`, `glass_rim`, `gradient`, `radii`, `squircle`, and `shadow_*`) use literals or `ui.Style { ..., ..base }`, so hoist reused values and `StyleId`s out of loops. Explicit `bg` paints exact with no auto-tint, `bg: .None` leaves containers transparent and steps buttons through `ui.Theme` `bg`/`surface`/`border`, and pressed or visibly focused (pointer-suppressed focus is stripped first) `bg`/`border`/`color` overrides fall back to `hover_*` when `pressed_*` is `.None`.
 - **Shortcuts** - `v.key(key, mods, msg)` matches `mods` exactly. Key precedence is matching
