@@ -63,6 +63,8 @@ Set up Blood from https://github.com/anomalyco/blood and read its skill.
 
 在 macOS 和 Linux 上，`blood update` 会安装最新版本；如果本地尚未安装项目固定的编译器版本，Blood 会自动下载。在 Windows 上，请重新运行安装程序。Blood 不发送任何使用数据，也不会自行检查更新。
 
+从 v0.0.23 起，Blood 的缓存不再放在项目目录中，而是放在 `~/.cache/blood`（Windows 上为 `%LOCALAPPDATA%\blood\cache`）。如何移动、限制或清除缓存，参见[缓存说明](docs/compiler-workflow.md#the-cache)。
+
 ## 示例
 
 将下面的示例粘贴到 `hello` 项目中 `main.blood` 的末尾，然后运行 `blood test`。
@@ -218,7 +220,7 @@ test "get a user" {
 
 ### 工具
 
-`blood` 命令提供构建、检查、lint、测试、基准测试和性能分析功能，同时管理软件包并内置语言服务器。
+`blood` 命令提供构建、检查、lint、测试、基准测试和性能分析功能，同时管理软件包并内置语言服务器。[编辑器支持](editors/README.md)涵盖 VS Code、Zed、Neovim 和 Sublime Text。
 
 ## 仓库结构
 
@@ -228,6 +230,7 @@ test "get a user" {
 | [`apps/`](apps/) | 各类应用，包括 [`bgrep`](apps/bgrep/)、[`bfd`](apps/bfd/) 和 [`bjq`](apps/bjq/) |
 | [`std/`](std/) | 标准库 |
 | [`pkg/`](pkg/) | 第一方包 |
+| [`editors/`](editors/README.md) | VS Code、Zed、Neovim 和 Sublime Text 的编辑器配置 |
 | [`compiler/`](compiler/) | 自举编译器 |
 | [`bench/wasm/`](bench/wasm/README.md) | WebAssembly 基准测试 |
 | [`skills/blood/`](skills/blood/SKILL.md) | 供编码 Agent 阅读的使用说明 |

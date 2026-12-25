@@ -63,6 +63,8 @@ To build for older CPUs, set `BLOOD_CPU=generic`. WebAssembly builds need `wasm-
 
 On macOS and Linux, `blood update` installs the latest release, and Blood downloads the compiler version a project pins if you don't have it. On Windows, run the installer again. Blood sends no usage data and never checks for updates by itself.
 
+Starting in v0.0.23, Blood keeps its cache outside your projects, in `~/.cache/blood` (`%LOCALAPPDATA%\blood\cache` on Windows). See [how to move, limit or clear it](docs/compiler-workflow.md#the-cache).
+
 ## Examples
 
 Paste an example at the end of `main.blood` in the `hello` project and run `blood test`.
@@ -218,7 +220,7 @@ test "get a user" {
 
 ### Tools
 
-The `blood` command builds, checks, lints, tests, benchmarks and profiles code. It also manages packages and includes a language server.
+The `blood` command builds, checks, lints, tests, benchmarks and profiles code. It also manages packages and includes a language server. [Editor support](editors/README.md) covers VS Code, Zed, Neovim and Sublime Text.
 
 ## Repository
 
@@ -228,6 +230,7 @@ The `blood` command builds, checks, lints, tests, benchmarks and profiles code. 
 | [`apps/`](apps/) | Applications including [`bgrep`](apps/bgrep/), [`bfd`](apps/bfd/) and [`bjq`](apps/bjq/) |
 | [`std/`](std/) | Standard library |
 | [`pkg/`](pkg/) | First-party packages |
+| [`editors/`](editors/README.md) | Editor setup for VS Code, Zed, Neovim and Sublime Text |
 | [`compiler/`](compiler/) | Self-hosting compiler |
 | [`bench/wasm/`](bench/wasm/README.md) | WebAssembly benchmarks |
 | [`skills/blood/`](skills/blood/SKILL.md) | Instructions for coding agents |

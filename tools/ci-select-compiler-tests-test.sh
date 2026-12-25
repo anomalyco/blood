@@ -1368,6 +1368,9 @@ put_file r35 compiler/eval/interp_scalar_tests.blood 'test "sc" {}'
 put_file r35 compiler/eval/vm_exec_tests.blood 'test "ve" {}'
 put_file r35 compiler/eval/interp_seq_bytes_tests.blood 'test "sb" {}'
 put_file r35 compiler/eval/interp_seq_place_tests.blood 'test "sp" {}'
+put_file r35 compiler/eval/vm_fibers.blood 'fn vm_fibers() -> u32 { 1 }'
+put_file r35 compiler/eval/vm_fibers/tape.blood 'fn tape() -> u32 { 1 }'
+put_file r35 compiler/eval/value_gc_tests.blood 'test "vg" {}'
 put_file r35 compiler/eval/value_view_tests.blood 'test "v" {}'
 put_file r35 compiler/eval/vm_fibers_tests.blood 'test "f" {}'
 put_file r35 compiler/eval/plan_tests.blood 'test "pl" {}'
@@ -1391,6 +1394,7 @@ compiler/eval/interp_seq_bytes_tests.blood
 compiler/eval/interp_seq_place_tests.blood
 compiler/eval/interp_seq_tests.blood
 compiler/eval/interp_tests.blood
+compiler/eval/value_gc_tests.blood
 compiler/eval/value_view_tests.blood
 compiler/eval/vm_fibers_tests.blood
 EOF
@@ -1408,6 +1412,7 @@ compiler/eval/interp_seq_bytes_tests.blood
 compiler/eval/interp_seq_place_tests.blood
 compiler/eval/interp_seq_tests.blood
 compiler/eval/interp_tests.blood
+compiler/eval/value_gc_tests.blood
 compiler/eval/value_view_tests.blood
 compiler/eval/vm_fibers_tests.blood
 EOF
@@ -1418,9 +1423,22 @@ compiler/eval/value/nested_tests.blood
 EOF
 put_file r35 compiler/eval/vm_exec.blood 'fn vm_exec() -> u32 { 2 }'
 commit_all r35 edit-vm-exec
-check_select r35 "compiler/eval/vm_exec.blood selects audit_soundness_vm_tests and vm_exec tests" HEAD~1 HEAD 0 <<'EOF'
+check_select r35 "compiler/eval/vm_exec.blood selects audit_soundness_vm_tests, value_gc and vm_exec tests" HEAD~1 HEAD 0 <<'EOF'
 compiler/eval/audit_soundness_vm_tests.blood
+compiler/eval/value_gc_tests.blood
 compiler/eval/vm_exec_tests.blood
+EOF
+put_file r35 compiler/eval/vm_fibers.blood 'fn vm_fibers() -> u32 { 2 }'
+commit_all r35 edit-vm-fibers
+check_select r35 "compiler/eval/vm_fibers.blood selects value_gc and vm_fibers tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/eval/value_gc_tests.blood
+compiler/eval/vm_fibers_tests.blood
+EOF
+put_file r35 compiler/eval/vm_fibers/tape.blood 'fn tape() -> u32 { 2 }'
+commit_all r35 edit-vm-fibers-tape
+check_select r35 "compiler/eval/vm_fibers/tape.blood selects value_gc and vm_fibers tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/eval/value_gc_tests.blood
+compiler/eval/vm_fibers_tests.blood
 EOF
 put_file r35 compiler/eval/meta_adapt.blood 'fn meta_adapt() -> u32 { 2 }'
 commit_all r35 edit-meta-adapt
@@ -1441,7 +1459,7 @@ compiler/eval/meta_adapt/nested_tests.blood
 EOF
 put_file r35 compiler/eval/interp_seq.blood 'fn interp_seq() -> u32 { 2 }'
 commit_all r35 edit-interp-seq
-check_select r35 "compiler/eval/interp_seq.blood selects budget, consts, interp, interp_rt_cells, interp_scalar, interp_seq, interp_seq_bytes, interp_seq_place and vm_exec tests" HEAD~1 HEAD 0 <<'EOF'
+check_select r35 "compiler/eval/interp_seq.blood selects budget, consts, interp, interp_rt_cells, interp_scalar, interp_seq, interp_seq_bytes, interp_seq_place, value_gc and vm_exec tests" HEAD~1 HEAD 0 <<'EOF'
 compiler/eval/budget_tests.blood
 compiler/eval/consts_tests.blood
 compiler/eval/interp_rt_cells_tests.blood
@@ -1450,14 +1468,16 @@ compiler/eval/interp_seq_bytes_tests.blood
 compiler/eval/interp_seq_place_tests.blood
 compiler/eval/interp_seq_tests.blood
 compiler/eval/interp_tests.blood
+compiler/eval/value_gc_tests.blood
 compiler/eval/vm_exec_tests.blood
 EOF
 put_file r35 compiler/eval/interp.blood 'fn interp() -> u32 { 2 }'
 commit_all r35 edit-interp
-check_select r35 "compiler/eval/interp.blood selects budget, interp_edges and interp tests" HEAD~1 HEAD 0 <<'EOF'
+check_select r35 "compiler/eval/interp.blood selects budget, interp_edges, interp and value_gc tests" HEAD~1 HEAD 0 <<'EOF'
 compiler/eval/budget_tests.blood
 compiler/eval/interp_edges_tests.blood
 compiler/eval/interp_tests.blood
+compiler/eval/value_gc_tests.blood
 EOF
 put_file r35 compiler/eval/budget_tests.blood 'test "b" { assert true }'
 commit_all r35 edit-budget-test
@@ -3197,6 +3217,47 @@ EOF
 put_file r_inc compiler/print/print.blood 'fn f() -> u32 { 2 }'
 commit_all r_inc edit-unrelated
 check_select r_inc "unrelated compiler/print/ edit does not select incremental suites" HEAD~1 HEAD 0 <<'EOF'
+EOF
+
+# Shared ThinLTO partition digest and linker-proof tests follow cc.blood and link_proof/prove.blood
+# without shadowing sibling cc_tests.blood / link_proof_tests.blood selection.
+if git -C "$repo" ls-files --error-unmatch \
+  compiler/emit/thinlto_partition_tests.blood >/dev/null 2>&1; then
+  printf 'ok   live thinlto_partition_tests.blood target is tracked\n'
+  pass=$((pass + 1))
+else
+  printf 'FAIL: live thinlto_partition_tests.blood target is missing from tracked files\n' >&2
+  fail=$((fail + 1))
+fi
+
+init_repo r_thinlto
+put_file r_thinlto compiler/emit/thinlto_partition_tests.blood 'test "tp" {}'
+put_file r_thinlto compiler/emit/cc.blood 'fn cc() -> u32 { 1 }'
+put_file r_thinlto compiler/emit/cc_tests.blood 'test "cc" {}'
+put_file r_thinlto compiler/emit/link_proof/prove.blood 'fn pr() -> u32 { 1 }'
+put_file r_thinlto compiler/emit/link_proof_tests.blood 'test "lp" {}'
+put_file r_thinlto compiler/print/print.blood 'fn p() -> u32 { 1 }'
+commit_all r_thinlto base
+
+put_file r_thinlto compiler/emit/cc.blood 'fn cc() -> u32 { 2 }'
+commit_all r_thinlto edit-cc
+check_select r_thinlto "cc.blood selects cc_tests and thinlto_partition_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/emit/cc_tests.blood
+compiler/emit/thinlto_partition_tests.blood
+EOF
+
+put_file r_thinlto compiler/emit/link_proof/prove.blood 'fn pr() -> u32 { 2 }'
+commit_all r_thinlto edit-prove
+check_select r_thinlto \
+  "link_proof/prove.blood selects link_proof_tests and thinlto_partition_tests" \
+  HEAD~1 HEAD 0 <<'EOF'
+compiler/emit/link_proof_tests.blood
+compiler/emit/thinlto_partition_tests.blood
+EOF
+
+put_file r_thinlto compiler/print/print.blood 'fn p() -> u32 { 2 }'
+commit_all r_thinlto edit-unrelated
+check_select r_thinlto "unrelated edit skips thinlto_partition_tests" HEAD~1 HEAD 0 <<'EOF'
 EOF
 
 # 45. compiler/codegen/hot_sizes_tests.blood selection on non-test .blood edits under
