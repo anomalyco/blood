@@ -604,10 +604,10 @@ while IFS= read -r f; do
     compiler/lint/*) pick "compiler/drive/cli/eval_dx_tests.blood" ;;
     # pkg/verify/ suites do not all match module stems (e.g. shrink_cursor_tests,
     # sweep_tests, walk_tests, conc_models_tests); expand any
-    # non-test .blood edit (including verify_walks.blood and package.blood) to the whole
-    # package, while keeping test-only edits direct.
+    # non-test .blood edit (including package.blood) or shared 0-test helper
+    # walk_models_tests.blood to the whole package, while keeping test-only edits direct.
     pkg/verify/*)
-      if ! is_test_file "$f"; then
+      if ! is_test_file "$f" || [ "$f" = "pkg/verify/walk_models_tests.blood" ]; then
         printf 'pkg/verify/\n' >> "$tmp/prefixes"
         expanded=1
       fi
