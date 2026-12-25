@@ -43,8 +43,8 @@ export function jumps() {
     const at = e.target instanceof HTMLElement || e.target instanceof SVGElement ? e.target : null
     if (at?.closest("input,textarea")) return
     if (document.querySelector(".bs-tools-trigger[aria-expanded=true]")) return
-    // Someone who tabbed to a control is steering it, except while the song is playing.
-    if (tabbed && !groovePlaying() && at?.closest("[role=slider],[role=radio],[role=img],svg [role=button],canvas[role=button],.draggable-star")) return
+    // A focused arrow-key control handles its own keys, except while the song is playing.
+    if (!groovePlaying() && at?.closest("[role=slider],[role=radio],[role=img],svg [role=button],canvas[role=button],.draggable-star")) return
     e.preventDefault()
     e.stopPropagation()
     if (e.repeat && performance.now()-pressed < 260) return
