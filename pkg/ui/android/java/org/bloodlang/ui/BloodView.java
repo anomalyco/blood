@@ -10,6 +10,8 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Parcelable;
+import android.os.PerformanceHintManager;
+import android.os.SystemClock;
 import android.util.TypedValue;
 import android.view.Choreographer;
 import android.view.DisplayCutout;
@@ -200,12 +202,25 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         super.onAttachedToWindow();
         getContext().getSystemService(DisplayManager.class).registerDisplayListener(this, main);
         if (thread == null) {
-            thread = new HandlerThread("BloodView", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY);
+            thread = new HandlerThread("BloodView");
             thread.start();
         }
+        refreshRate();
+        Context appContext = getContext().getApplicationContext();
         Handler owner = new Handler(thread.getLooper());
-        owner.post(() -> token = open(getContext(), restored,
-                blending == Blending.SRGB, surfaceMode == SurfaceMode.TRANSLUCENT));
+        owner.post(() -> {
+            // Keep default priority during open() so native worker threads
+            // spawned there do not inherit URGENT_DISPLAY and contend with
+            // the render thread (including on quick reattach).
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT);
+            try {
+                token = open(getContext(), restored,
+                        blending == Blending.SRGB, surfaceMode == SurfaceMode.TRANSLUCENT);
+            } finally {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY);
+            }
+            openHintSession(appContext);
+        });
         worker = owner;
         reduced = !android.animation.ValueAnimator.areAnimatorsEnabled();
         lastFontScale = 0;
@@ -227,7 +242,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         boolean[] live = surfaceLive;
         Handler owner = worker;
         ready = true;
-        target = surface;
+        if (target != surface) {
+            target = surface;
+            voted = 0;
+        }
         refreshRate();
         owner.post(() -> {
             cancelTouch(System.nanoTime());
@@ -280,8 +298,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 }
             }
         }
-        if (worker == null) return;
-        worker.post(() -> {
+        Handler owner = worker;
+        if (owner == null) return;
+        owner.post(() -> {
+            cancelReaderFlush(owner);
             window(token, null, 0, 0, 0);
             configured = false;
         });
@@ -325,6 +345,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         Handler owner = worker;
         worker = null;
         owner.post(() -> {
+            cancelReaderFlush(owner);
+            lastReaderSyncMs = 0;
+            readerUrgent = false;
+            closeHintSession();
             snapshot();
             if (token != 0) close(token);
             token = 0;
@@ -520,12 +544,79 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     private final BloodAccessibility reader;
+    // Match Compose's 100 ms recurring accessibility sync interval so enabled
+    // services (including non-touch-exploration ones) do not serialize the full
+    // semantic tree on every 60/120 Hz scroll or animation frame.
+    private static final long READER_INTERVAL_MS = 100L;
+    private volatile boolean readerUrgent;
+    // Worker thread only.
+    private long lastReaderSyncMs;
+    private boolean readerDirty, readerFlushScheduled;
+    private boolean[] readerLive;
+    private final Runnable flushReader = this::runReaderFlush;
+
+    private void runReaderFlush() {
+        readerFlushScheduled = false;
+        Handler owner = worker;
+        if (owner == null || !owner.getLooper().isCurrentThread()) return;
+        boolean[] live = readerLive;
+        if (!readerDirty || !reader.enabled || !visible || !ready || !configured || token == 0 || live == null) {
+            readerDirty = false;
+            readerLive = null;
+            return;
+        }
+        readerDirty = false;
+        readerLive = null;
+        readerUrgent = false;
+        lastReaderSyncMs = SystemClock.uptimeMillis();
+        byte[] tree = readerState(token);
+        if (tree == null) return;
+        main.post(() -> {
+            if (worker == owner && visible && ready && surfaceLive == live) {
+                reader.update(tree, density);
+            }
+        });
+    }
+
+    private void cancelReaderFlush(Handler owner) {
+        if (readerFlushScheduled) {
+            owner.removeCallbacks(flushReader);
+            readerFlushScheduled = false;
+        }
+        readerDirty = false;
+        readerLive = null;
+    }
+
+    private byte[] sampleReader(Handler owner, boolean[] live, boolean busy, boolean urgent) {
+        if (!reader.enabled || !visible || !ready || !configured || token == 0) {
+            cancelReaderFlush(owner);
+            return null;
+        }
+        long nowMs = SystemClock.uptimeMillis();
+        boolean due = lastReaderSyncMs == 0 || nowMs - lastReaderSyncMs >= READER_INTERVAL_MS;
+        if (due || !busy || urgent || readerUrgent) {
+            cancelReaderFlush(owner);
+            readerUrgent = false;
+            lastReaderSyncMs = nowMs;
+            return readerState(token);
+        }
+        readerDirty = true;
+        readerLive = live;
+        if (!readerFlushScheduled) {
+            readerFlushScheduled = true;
+            long delay = Math.max(1L, READER_INTERVAL_MS - (nowMs - lastReaderSyncMs));
+            owner.postDelayed(flushReader, delay);
+        }
+        return null;
+    }
 
     void accessChanged() {
+        if (reader.enabled) readerUrgent = true;
         if (ready) send(263, 0, reader.enabled ? 1 : 0, 0, System.nanoTime(), null);
     }
 
     void accessAction(int action, long key, String text) {
+        readerUrgent = true;
         byte[] payload = text == null ? null : text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
         send(action <= 2 ? 17 : 264, action, (int)key, (int)(key >>> 32), System.nanoTime(), payload);
     }
@@ -747,7 +838,63 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private Surface target;
     private float voted;
     private boolean touching, flinging, animating, boosting, boostAnimations = true;
-    private final Runnable releaseRate = () -> vote(0);
+    private final Runnable releaseRate = () -> {
+        vote(0);
+        refreshRate();
+    };
+
+    // ADPF render-thread session (API 31+). Session is owned by the worker
+    // thread; desiredHintTargetNs is written on the UI thread.
+    private static final long MIN_HINT_TARGET_NS = 4_000_000L;
+    private static final long MAX_HINT_TARGET_NS = 16_666_667L;
+    private volatile long desiredHintTargetNs = hintTargetNs(60f);
+    private PerformanceHintManager.Session hintSession;
+    private long appliedHintTargetNs;
+
+    private static long hintTargetNs(float hz) {
+        if (!(hz > 0f)) hz = 60f;
+        long target = Math.round(850_000_000.0 / hz);
+        return Math.max(MIN_HINT_TARGET_NS, Math.min(MAX_HINT_TARGET_NS, target));
+    }
+
+    private void openHintSession(Context context) {
+        if (Build.VERSION.SDK_INT < 31 || context == null) return;
+        try {
+            PerformanceHintManager manager = context.getSystemService(PerformanceHintManager.class);
+            if (manager == null) return;
+            int tid = android.os.Process.myTid();
+            if (tid <= 0) return;
+            long target = desiredHintTargetNs;
+            hintSession = manager.createHintSession(new int[] { tid }, target);
+            appliedHintTargetNs = target;
+        } catch (RuntimeException ignored) {
+            hintSession = null;
+        }
+    }
+
+    private void reportHintWork(long elapsedNs) {
+        if (Build.VERSION.SDK_INT < 31 || hintSession == null || elapsedNs <= 0) return;
+        try {
+            long target = desiredHintTargetNs;
+            if (target != appliedHintTargetNs) {
+                hintSession.updateTargetWorkDuration(target);
+                appliedHintTargetNs = target;
+            }
+            hintSession.reportActualWorkDuration(elapsedNs);
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private void closeHintSession() {
+        if (Build.VERSION.SDK_INT < 31 || hintSession == null) return;
+        PerformanceHintManager.Session session = hintSession;
+        hintSession = null;
+        appliedHintTargetNs = 0;
+        try {
+            session.close();
+        } catch (RuntimeException ignored) {
+        }
+    }
 
     /** UI thread: disable while only decorative animation needs ticks. */
     public void setBoostAnimations(boolean enabled) {
@@ -770,7 +917,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     private void refreshRate() {
         Display display = getDisplay();
-        if (!boosting || display == null) return;
+        if (display == null) return;
         Display.Mode current = display.getMode();
         float peak = current.getRefreshRate();
         for (Display.Mode mode : display.getSupportedModes()) {
@@ -779,7 +926,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 peak = Math.max(peak, mode.getRefreshRate());
             }
         }
-        vote(peak);
+        desiredHintTargetNs = hintTargetNs(boosting ? peak : display.getRefreshRate());
+        if (boosting) vote(peak);
     }
 
     @android.annotation.SuppressLint("WrongConstant")
@@ -952,16 +1100,22 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         boolean afterTab = changingFocus;
         final boolean frameImeMoving = imeAnimations > 0;
         inFlightImeMoving = frameImeMoving;
+        final long intervalNs = frameIntervalNs();
         boolean[] live = surfaceLive;
         Handler owner = worker;
         owner.post(() -> {
+            final long workStartNs = System.nanoTime();
             final boolean moving;
+            final boolean rendered;
             final int flags;
             try {
                 seenSeq[0] = drainInsets(owner, false);
-                if (visible && ready) advanceFling(owner, ns);
+                boolean hadDragMove = scrolledSinceTick;
+                scrolledSinceTick = false;
+                if (visible && ready) advanceFling(owner, ns, intervalNs, hadDragMove);
                 moving = coasting();
-                flags = visible && ready && configured ? tick(ns, live) : 0;
+                rendered = visible && ready && configured;
+                flags = rendered ? tick(ns, live) : 0;
             } finally {
                 presented.countDown();
             }
@@ -969,15 +1123,18 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             if (visible && ready) reportBack(owner, flags);
             // A long press asks for the finger after it came down. It gets every move unless a scroll has begun.
             if (velocity != null && !scrolling && (flags & CAPTURE) != 0) scrubbing = true;
-            byte[] tree = reader.enabled && visible && ready ? readerState(token) : null;
+            boolean readerBusy = velocity != null || moving || frameImeMoving || (flags & FRAME) != 0;
+            byte[] tree = sampleReader(owner, live, readerBusy, afterTab);
             byte[] state = (flags & 2) != 0 ? editorState(token) : null;
             android.graphics.Typeface font = state == null ? null : typeface(token, state[68] & 255);
             boolean hasSpans = state != null && state.length >= 96
                     && (state[92] | state[93] | state[94] | state[95]) != 0;
             android.graphics.Typeface mediumFont = hasSpans ? typeface(token, 1) : null;
+            if (rendered) reportHintWork(System.nanoTime() - workStartNs);
             main.post(() -> {
                 if (worker != owner) return;
-                if (visible && ready && surfaceLive == live) {
+                boolean currentSurface = visible && ready && surfaceLive == live;
+                if (currentSurface) {
                     flinging = moving;
                     animating = pending || (flags & FRAME) != 0 || imeAnimating;
                     updateRate();
@@ -985,14 +1142,15 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                     if (frameImeMoving) editor.commitImeMove(true);
                     else if (imeAnimations == 0) editor.commitImeMove(false);
                     if (afterTab) resumeKeys();
-                    if (tree != null) reader.update(tree, density);
                 }
-                if (inFlightId != frameId) return;
-                inFlight = false;
-                inFlightDone = null;
-                inFlightInsetsSeq = null;
-                inFlightImeMoving = false;
-                if (pending || (flags & FRAME) != 0 || moving) requestFrame();
+                if (inFlightId == frameId) {
+                    inFlight = false;
+                    inFlightDone = null;
+                    inFlightInsetsSeq = null;
+                    inFlightImeMoving = false;
+                    if (pending || (flags & FRAME) != 0 || moving) requestFrame();
+                }
+                if (currentSurface && tree != null) reader.update(tree, density);
             });
         });
     }
@@ -1000,7 +1158,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private VelocityTracker velocity;
 
     private float x, y;
-    private boolean scrolling, scrubbing;
+    private boolean scrolling, scrubbing, scrolledSinceTick;
     private int flingX, flingY;
 
     private void stopTouch() {
@@ -1027,7 +1185,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             velocity = null;
         }
         span = 0;
-        dragging = scrolling = scrubbing = false;
+        dragging = scrolling = scrubbing = scrolledSinceTick = false;
     }
 
     // Matches android.widget.OverScroller.SplineOverScroller (and Compose's
@@ -1088,12 +1246,17 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             finished = false;
         }
 
-        void update(long frameNs) {
+        void update(long frameNs, long intervalNs, boolean hadDragMove) {
             if (finished) return;
             if (!started) {
-                startNs = frameNs;
                 started = true;
-                return;
+                if (hadDragMove) {
+                    startNs = frameNs;
+                    return;
+                }
+                // ACTION_UP arrived without a drag delta on this vsync; step one
+                // frame interval right away instead of dropping a vsync at lift.
+                startNs = frameNs - intervalNs;
             }
             long elapsedNs = frameNs - startNs;
             if (elapsedNs <= 0) return;
@@ -1149,10 +1312,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         send(SCROLL, PRECISE | ENDED << 19, 0, 0, ns, null);
     }
 
-    private void advanceFling(Handler owner, long ns) {
+    private void advanceFling(Handler owner, long ns, long intervalNs, boolean hadDragMove) {
         if (!coasting()) return;
-        horizontal.update(ns);
-        vertical.update(ns);
+        horizontal.update(ns, intervalNs, hadDragMove);
+        vertical.update(ns, intervalNs, hadDragMove);
         int nextX = horizontal.position, nextY = vertical.position;
         if (coasting() && nextX == flingX && nextY == flingY) return;
         int phase = coasting() ? CHANGED : ENDED;
@@ -1258,8 +1421,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (scrubbing) {
             send(MOVE, 0, dp(e.getX()), dp(e.getY()), ns, null);
         } else {
-            send(SCROLL, PRECISE | (scrolling ? CHANGED : BEGAN) << 16,
-                    dp(e.getX()) - dp(x), dp(e.getY()) - dp(y), ns, null);
+            int ddx = dp(e.getX()) - dp(x), ddy = dp(e.getY()) - dp(y);
+            send(SCROLL, PRECISE | (scrolling ? CHANGED : BEGAN) << 16, ddx, ddy, ns, null);
+            if (ddx != 0 || ddy != 0) scrolledSinceTick = true;
             scrolling = true;
             x = e.getX();
             y = e.getY();
