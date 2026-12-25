@@ -504,9 +504,9 @@ while IFS= read -r f; do
     compiler/drive/guide_data.blood) pick "compiler/drive/cli_parse_tests.blood"; pick "compiler/drive/cli_tests.blood" ;;
     compiler/drive/scalpel_cli.blood|compiler/drive/terminal.blood|compiler/drive/test_run/receipt.blood|compiler/drive/packages/cli/authority.blood|compiler/drive/lint/cache.blood|compiler/drive/qv2/evidence.blood) pick "compiler/drive/scalpel_tests.blood" ;;
     compiler/codec/expr/read_work.blood) pick "compiler/codec/tests/codec_expr_read_stack_tests.blood" ;;
-    compiler/link/nominal_instances.blood|compiler/link/nominal.blood) pick "compiler/link/nominal_tests.blood"; pick "compiler/link/nominal_handoff_tests.blood"; pick "compiler/link/nominal_pipeline_tests.blood"; pick "compiler/drive/generic_recursive_e2e_tests.blood" ;;
-    compiler/link/plan_unit/refs_types.blood) pick "compiler/link/plan_unit_tests.blood"; pick "compiler/link/plan_nominal_tests.blood"; pick "compiler/link/nominal_tests.blood"; pick "compiler/drive/generic_recursive_e2e_tests.blood" ;;
-    compiler/link/types.blood) pick "compiler/link/types_tests.blood"; pick "compiler/link/nominal_tests.blood"; pick "compiler/link/const_handoff_tests.blood"; pick "compiler/drive/generic_recursive_e2e_tests.blood" ;;
+    compiler/link/nominal_instances.blood|compiler/link/nominal.blood) pick "compiler/link/nominal_tests.blood"; pick "compiler/link/nominal_handoff_tests.blood"; pick "compiler/link/nominal_pipeline_tests.blood"; pick "compiler/drive/generic_recursive_e2e_tests.blood"; pick "compiler/emit/cdylib_header_tests.blood" ;;
+    compiler/link/plan_unit/refs_types.blood) pick "compiler/link/plan_unit_tests.blood"; pick "compiler/link/plan_nominal_tests.blood"; pick "compiler/link/nominal_tests.blood"; pick "compiler/drive/generic_recursive_e2e_tests.blood"; pick "compiler/emit/cdylib_header_tests.blood" ;;
+    compiler/link/types.blood) pick "compiler/link/types_tests.blood"; pick "compiler/link/nominal_tests.blood"; pick "compiler/link/const_handoff_tests.blood"; pick "compiler/drive/generic_recursive_e2e_tests.blood"; pick "compiler/emit/cdylib_header_tests.blood" ;;
     # compiler/eval/ has no eval_tests.blood or value_tests.blood, so value.blood and
     # value/*.blood edits otherwise select zero eval suites and miss regressions such as
     # interp_seq_tests.blood; nested test edits skip this extra eval mapping.
