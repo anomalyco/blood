@@ -1847,7 +1847,7 @@ if [ "$pe_ok" = 1 ]; then
             expect_fail "movbe in Windows compiler blood.exe fails isa" "wincompiler-movbe/$compiler_zip" isa
             expect_fail "popcnt in Windows compiler blood.exe fails isa" "wincompiler-popcnt/$compiler_zip" isa
         else
-            skip "objdump lacks pei-x86-64 support; Windows compiler ISA controls skipped"
+            skipped "objdump lacks pei-x86-64 support; Windows compiler ISA controls skipped"
         fi
     else
         no "Windows x86-64-v3 PE fixture failed to build: $(head -n 1 win/v3.err)"
@@ -2466,7 +2466,7 @@ expect_args_exit2 "--aarch64-sysroot leading dash exits 2 on stderr" --aarch64-s
 
 win_wf=$here/../.github/workflows/windows.yml
 if [ ! -f "$win_wf" ]; then
-    skip ".github/workflows/windows.yml is absent (Windows release CPU baseline control skipped)"
+    skipped ".github/workflows/windows.yml is absent (Windows release CPU baseline control skipped)"
 else
     if awk '
         /^  [a-zA-Z0-9_-]+:/ {

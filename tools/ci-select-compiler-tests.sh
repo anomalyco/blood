@@ -16,10 +16,16 @@
 #     pkg/http/tls/, compiler/own/, or compiler/prove/, and for any non-test .blood edit
 #     under pkg/verify/.
 #   - Named test exceptions for std/os/ktls* (std/os/ktls_tests.blood), std/sys/*tls_roots*
-#     (std/sys/tls_roots_tests.blood, std/sys/pal/win/tls_roots_tests.blood), and non-test
-#     .blood edits under std/sync/ (pkg/verify/sync_linear_tests.blood).
+#     (std/sys/tls_roots_tests.blood, std/sys/pal/win/tls_roots_tests.blood), non-test
+#     .blood edits under std/sync/ (pkg/verify/sync_linear_tests.blood), and
+#     std/tape/shrink.blood (pkg/verify/ shrinker suites: shrink_cursor_tests, verify_tests,
+#     internal_tests, walk_tests, and pbt_tests).
 #   - compiler/codegen/hot_sizes_tests.blood for any non-test .blood edit under compiler/, std/,
 #     or pkg/core/.
+#   - compiler/emit/cache_key_prop_tests.blood for non-test .blood edits to emitter cache-key and
+#     digest modules, and compiler/drive/build/{ref_swap,incremental_diff}_tests.blood for non-test
+#     .blood edits to incremental shard, object-cache, build-product, checkout, close, or test
+#     verdict-cache modules (scanned separately so existing per-file `case` arms stay unshadowed).
 #   - Host-input manifest entries from `tools/ci-host-test-inputs.tsv` (read from HEAD, format
 #     `test<TAB>required_os<TAB>input_roots`): selected when any changed, added, deleted, or
 #     renamed path (including non-.blood files) matches one of `input_roots`, or when
@@ -472,6 +478,13 @@ while IFS= read -r f; do
         pick "pkg/verify/sync_linear_tests.blood"
       fi
       ;;
+    std/tape/shrink.blood)
+      pick "pkg/verify/shrink_cursor_tests.blood"
+      pick "pkg/verify/verify_tests.blood"
+      pick "pkg/verify/internal_tests.blood"
+      pick "pkg/verify/walk_tests.blood"
+      pick "pkg/verify/pbt_tests.blood"
+      ;;
     std/sys/*tls_roots*) pick "std/sys/tls_roots_tests.blood"; pick "std/sys/pal/win/tls_roots_tests.blood" ;;
     pkg/tls/*) printf 'pkg/tls/\n' >> "$tmp/prefixes"; expanded=1 ;;
     pkg/http/tls/*) printf 'pkg/http/tls/\n' >> "$tmp/prefixes"; expanded=1 ;;
@@ -491,19 +504,33 @@ while IFS= read -r f; do
     compiler/drive/guide_data.blood) pick "compiler/drive/cli_parse_tests.blood"; pick "compiler/drive/cli_tests.blood" ;;
     compiler/drive/scalpel_cli.blood|compiler/drive/terminal.blood|compiler/drive/test_run/receipt.blood|compiler/drive/packages/cli/authority.blood|compiler/drive/lint/cache.blood|compiler/drive/qv2/evidence.blood) pick "compiler/drive/scalpel_tests.blood" ;;
     compiler/codec/expr/read_work.blood) pick "compiler/codec/tests/codec_expr_read_stack_tests.blood" ;;
-    # compiler/eval/ has no eval_tests.blood or value_tests.blood, so value.blood edits otherwise
-    # select zero suites and miss regressions such as interp_seq_tests.blood (caught on #11745).
-    compiler/eval/value.blood)
-      for _et in audit_soundness_vm budget buf_write interp interp_edges interp_host interp_place interp_rt_cells interp_seq interp_seq_bytes interp_seq_place value_view vm_fibers; do
-        pick "compiler/eval/${_et}_tests.blood"
-      done
+    # compiler/eval/ has no eval_tests.blood or value_tests.blood, so value.blood and
+    # value/*.blood edits otherwise select zero eval suites and miss regressions such as
+    # interp_seq_tests.blood; nested test edits skip this extra eval mapping.
+    compiler/eval/value.blood|compiler/eval/value/*.blood)
+      if ! is_test_file "$f"; then
+        for _et in audit_soundness_vm budget buf_write interp interp_edges interp_host interp_place interp_rt_cells interp_seq interp_seq_bytes interp_seq_place value_gc value_view vm_fibers; do
+          pick "compiler/eval/${_et}_tests.blood"
+        done
+      fi
       ;;
     compiler/eval/interp_seq.blood)
-      for _et in budget consts interp interp_rt_cells interp_scalar interp_seq_bytes interp_seq_place vm_exec; do
+      for _et in budget consts interp interp_rt_cells interp_scalar interp_seq_bytes interp_seq_place value_gc vm_exec; do
         pick "compiler/eval/${_et}_tests.blood"
       done
       ;;
-    compiler/eval/interp.blood) pick "compiler/eval/budget_tests.blood"; pick "compiler/eval/interp_edges_tests.blood" ;;
+    compiler/eval/interp.blood) pick "compiler/eval/budget_tests.blood"; pick "compiler/eval/interp_edges_tests.blood"; pick "compiler/eval/value_gc_tests.blood" ;;
+    compiler/eval/vm_exec.blood) pick "compiler/eval/audit_soundness_vm_tests.blood"; pick "compiler/eval/value_gc_tests.blood" ;;
+    compiler/eval/vm_fibers.blood|compiler/eval/vm_fibers/tape.blood) pick "compiler/eval/value_gc_tests.blood" ;;
+    # Keep meta_adapt_tests.blood and meta_adapt_guard_tests.blood selected for
+    # meta_adapt.blood and meta_adapt/*.blood (stem matching omits
+    # meta_adapt_guard_tests.blood); nested test edits skip this mapping.
+    compiler/eval/meta_adapt.blood|compiler/eval/meta_adapt/*.blood)
+      if ! is_test_file "$f"; then
+        pick "compiler/eval/meta_adapt_tests.blood"
+        pick "compiler/eval/meta_adapt_guard_tests.blood"
+      fi
+      ;;
     # compiler/llvm/ keeps its *_tests.blood at the package root after subfolder moves;
     # map non-identical stems back to those root suites (specific paths before folder globs,
     # test-file arms excluded above so nested test edits stay direct-only).
@@ -645,6 +672,49 @@ while IFS= read -r hf; do
       ;;
   esac
 done < "$tmp/all_changed"
+
+# Incremental cache-key property tests and warm-vs-cold differential suites span multiple emitter,
+# driver, and close modules whose stems do not match those test files. Scan `changed` separately so
+# existing per-file `case $f in` arms (such as `compiler/drive/test_run/replay.blood`) are never
+# shadowed, and skip test-only edits.
+while IFS= read -r cf; do
+  case $cf in
+    *.blood|*.blood\") ;;
+    *) continue ;;
+  esac
+  if is_test_file "$cf"; then continue; fi
+  case $cf in
+    # Shared triggers: keep std_archive/filter.blood before std_archive/* below.
+    compiler/emit/shard/*|compiler/emit/object_receipt.blood|compiler/emit/cc_digest.blood|\
+    compiler/emit/cc/objcache.blood|compiler/emit/frozen_ctx.blood|\
+    compiler/emit/unit_ir_cache.blood|compiler/emit/unit_ir_cache/*|\
+    compiler/emit/direct/bucket/cache.blood|compiler/emit/direct/bucket/buf_facts.blood|\
+    compiler/emit/direct/leaves.blood|compiler/emit/std_archive/filter.blood|\
+    compiler/query/closed_bundle.blood)
+      pick "compiler/emit/cache_key_prop_tests.blood"
+      pick "compiler/drive/build/ref_swap_tests.blood"
+      pick "compiler/drive/build/incremental_diff_tests.blood"
+      ;;
+    # Property-only triggers: key helpers, size-recipe tag, worker threshold, and shared types.
+    compiler/emit/cc/ir.blood|compiler/emit/direct/bucket/global_buf.blood|\
+    compiler/emit/dev/projection.blood|compiler/emit/types.blood|compiler/emit/glue.blood|\
+    compiler/bir/symbol_id.blood)
+      pick "compiler/emit/cache_key_prop_tests.blood"
+      ;;
+    # Driver differential triggers: object publish/receipts, build products, checkout, close, verdicts.
+    compiler/emit/direct/receipt.blood|compiler/emit/direct/publish.blood|compiler/emit/build.blood|\
+    compiler/emit/std_archive/*|compiler/drive/build/product/*|\
+    compiler/drive/test_run/verdicts.blood|compiler/drive/test_run/replay.blood|\
+    compiler/drive/test_run/graph.blood|compiler/drive/session/checkout/*|\
+    compiler/query/close.blood|compiler/query/close/*)
+      pick "compiler/drive/build/ref_swap_tests.blood"
+      pick "compiler/drive/build/incremental_diff_tests.blood"
+      ;;
+    compiler/emit/cc.blood|compiler/emit/link_proof/prove.blood)
+      pick "compiler/emit/thinlto_partition_tests.blood"
+      ;;
+  esac
+done < "$tmp/changed"
 
 if [ -s "$tmp/prefixes" ]; then
   sort -u "$tmp/prefixes" > "$tmp/prefixes.u"

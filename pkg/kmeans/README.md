@@ -48,9 +48,8 @@ follow the crate's `KMeansConfig::default()`.
   init and the mini-batch schedule). Rows are cut into blocks whose bounds depend only on the
   shape, and partial sums reduce in block order, so one thread and the whole pool give the same
   bits.
-- **Precision.** `f32` fits compute distances in `f32`. For 8+ features and up to 16 clusters,
-  Lloyd sums tiles of at most 32 rows in `f32` before widening. All other accumulation,
-  block reductions, means and stopping decisions use `f64`; centers round back to `f32`.
+- **Precision.** `f32` fits compute distances in `f32`. All accumulation, block reductions,
+  means and stopping decisions use `f64`; centers round back to `f32`.
 - **Exact pruning.** For wide rows, if the previous center is closer than a conservative
   fraction of its nearest neighbor gap, the triangle inequality rules out every other center.
   The dense path scores five samples against 16 centers at a time (8 for `f64`) using dot products.
