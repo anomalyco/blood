@@ -85,23 +85,85 @@ priv fn ExchangeUringTest.enter_ok(rc: i32) -> bool {
     rc >= 0 || rc == -std.os.EBUSY || rc == -std.os.EAGAIN || rc == -std.os.ENOMEM || rc == -std.os.EINTR
 }
 
-/// Probes whether `io_uring` can be opened, entered via `submit_and_wait`, and (when requested)
-/// paired with a `UringWake` descriptor so restricted kernels that legitimately fall back to
-/// `Poll` are classified accurately.
+priv fn ExchangeUringTest.wait_probe_cqe(mut ring: std.sys.Uring, want_ud: u64) -> Option<i32> {
+    let attempts = 0u32
+    while attempts < 64u32 {
+        attempts += 1u32
+        let rc = ring.submit_and_wait(1u32)
+        if !ExchangeUringTest.enter_ok(rc) { return .None }
+        let found: Option<i32> = .None
+        loop {
+            let cqe = ring.pop_cqe()
+            if !cqe.ok { break }
+            if cqe.user_data == want_ud { found = .Some(cqe.res) }
+        }
+        ring.commit_cq()
+        if found is .Some { return found }
+    }
+    .None
+}
+
+priv fn ExchangeUringTest.submit_wait_ok(mut ring: std.sys.Uring, min_complete: u32) {
+    let attempts = 0u32
+    loop {
+        assert attempts < 256u32
+        attempts += 1u32
+        let rc = ring.submit_and_wait(min_complete)
+        assert ExchangeUringTest.enter_ok(rc)
+        if rc >= 0 { break }
+    }
+}
+
+/// Probes whether `io_uring` can be opened, genuinely entered in the kernel via a blocking
+/// `submit_and_wait(1)` on a short timeout (an empty `submit_and_wait(0)` skips the syscall on the
+/// `COOP_TASKRUN` fallback), and (when requested) woken through a real `UringWake` poll so
+/// restricted kernels that legitimately fall back to `Poll` are classified accurately.
 priv fn ExchangeUringTest.probe_backend(
     listener: std.os.Fd,
     wake_need: ExchangeUringWake,
 ) -> ExchangeUringBackend needs { std.sys.Net } {
     let lraw = listener.borrow().raw_fd()
     let .Some(ring) = open_uring(lraw) else { return .Poll }
-    let rc = ring.submit_and_wait(0u32)
-    std.sys.Uring.close(move ring)
-    if !ExchangeUringTest.enter_ok(rc) { return .Poll }
-    if wake_need is .WithWake {
-        let .Some(wake) = open_uring_wake(lraw) else { return .Poll }
-        wake.release()
+    let tud = http.uring.user_data(http.uring.TAG_TIMEOUT, 1u64, 0u64)
+    if !ring.push_timeout(100_000u64, tud) {
+        std.sys.Uring.close(move ring)
+        return .Poll
     }
-    .Uring
+    // Linux IORING_OP_TIMEOUT completes with -ETIME (-62) on expiry (or 0).
+    let timeout_ok = match ExchangeUringTest.wait_probe_cqe(mut ring, tud) {
+        .Some(res) => res == -62 || res == 0
+        .None => false
+    }
+    if !timeout_ok {
+        std.sys.Uring.close(move ring)
+        return .Poll
+    }
+    if wake_need is .Plain {
+        std.sys.Uring.close(move ring)
+        return .Uring
+    }
+    let .Some(wake) = open_uring_wake(lraw) else {
+        std.sys.Uring.close(move ring)
+        return .Poll
+    }
+    // Keep wake alive strictly past Uring.close(move ring).
+    defer wake.release()
+    wake.signal()
+    let probe_st = new_uring_state(Config {}, 1u64, 0u64)
+    let armed = !arm_uring_wake(mut ring, mut probe_st, wake) && probe_st.wake_armed
+    let wake_ok = if armed {
+        match ExchangeUringTest.wait_probe_cqe(mut ring, probe_st.wake_ud) {
+            .Some(res) => {
+                wake.drain()
+                res >= 0
+            }
+            .None => false
+        }
+    } else {
+        false
+    }
+    std.sys.Uring.close(move ring)
+    if wake_ok { .Uring } else { .Poll }
 }
 
 priv fn ExchangeUringTest.assert_routing(
@@ -905,6 +967,170 @@ test "uring exchange: FIFO staging on full SQ, unstalled head exemption, late CQ
         assert b1.view_of() == want1.view_of()
 
         assert ur_test_expect_closed(c5, dl)?
+    }
+}
+
+priv layer Exchange.UringUpgradeSeq: Exchange needs { std.sys.Net } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(.Get, "/up", 0u32)?
+    }
+
+    fn handle(_meta: RequestMeta, mut _req: Request, _body: CompletedBody) -> Outcome {
+        .Upgrade { head: ExchangeUringTest.upgrade_head(), flight: FlightId.new(1u64) }
+    }
+
+    fn on_upgrade(_meta: RequestMeta, flight: FlightId, move detached: DetachedConn) -> Option<DetachedConn> {
+        let (fd, _buffered) = DetachedConn.into_fd(move detached)
+        std.sys.Net.set_nonblocking(fd, false) ?? ()
+        let tag = if flight.raw() == 1u64 { b"A-OK" } else { b"B-OK" }
+        std.sys.Net.send(fd, tag) ?? ()
+        std.sys.Net.close_quiet(move fd)
+        .None
+    }
+}
+
+priv fn ExchangeUringTest.run_detach_reuse_check(
+    mut ring: std.sys.Uring,
+    mut st: UringState,
+    lraw: i32,
+    router: Router,
+    session: ExchangeSession,
+    cur: Now,
+) needs { Exchange, SseHub, WorkerLane, PipeLane, std.sys.Net } {
+    let no_owned: Option<std.os.Fd> = .None
+    defer drop_owned_listener(move no_owned)
+    let no_wake = OffloadWake.none()
+    defer no_wake.release()
+    provide { ExchangeDispatchOps(session, 14u64) } {
+        let id_a = uring_conn_id(st, 0u64)
+        std.sync.Mutex.with<ExchangeState, ()>(session.state) { mut es =>
+            let _ = es.upgrades.put(0u32, ActiveExchange {
+                meta: RequestMeta { conn_id: id_a },
+                flight: FlightId.new(1u64),
+            })
+        }
+        // Complete upgrade A's SEND into the CQ first, then queue and complete B's ACCEPT behind it
+        // in the same unconsumed CQ batch.
+        ur_kick_send(mut ring, mut st, 0u64)
+        assert st.slots[0u64].tx_inflight
+        ExchangeUringTest.submit_wait_ok(mut ring, 1u32)
+
+        let aud = http.uring.user_data(http.uring.TAG_ACCEPT, 50u64, 0u64)
+        let (pushed, native) = ur_push_accept_once(mut ring, lraw, aud)
+        assert pushed && native
+        st.accept_armed = true
+        st.accept_ud = aud
+        ExchangeUringTest.submit_wait_ok(mut ring, 2u32)
+
+        // First reap detaches A and yields before popping B's ACCEPT so slot 0 cannot be reused yet.
+        reap_uring_turn(mut ring, mut st, mut no_owned, lraw, router, cur, no_wake)
+        assert st.detached.len() == 1u64 && st.detached[0u64].id == id_a
+        assert st.cqe_more
+        assert st.slots[0u64].fd < 0
+
+        // Calling reap again with st.detached still pending (as after ur_flush_pending) also yields.
+        reap_uring_turn(mut ring, mut st, mut no_owned, lraw, router, cur, no_wake)
+        assert st.detached.len() == 1u64 && st.cqe_more && st.slots[0u64].fd < 0
+
+        // Delivering A clears st.detached and removes A's slot-0 entry before B reuses slot 0.
+        uring_deliver_exchange(mut st, session, 14u64)
+        assert st.detached.is_empty()
+
+        reap_uring_turn(mut ring, mut st, mut no_owned, lraw, router, cur, no_wake)
+        assert st.slots[0u64].fd >= 0 && st.slots[0u64].conn_gen == next_gen(id_a.gen)
+
+        // Upgrade B on the reused slot 0 and verify B's handoff is also delivered.
+        let id_b = uring_conn_id(st, 0u64)
+        std.sync.Mutex.with<ExchangeState, ()>(session.state) { mut es =>
+            let _ = es.upgrades.put(0u32, ActiveExchange {
+                meta: RequestMeta { conn_id: id_b },
+                flight: FlightId.new(2u64),
+            })
+        }
+        st.slots[0u64].conn.state.mode = PHASE_UPGRADED
+        st.slots[0u64].kind = .Detach { until_ms: sat_add_ms(cur.ms, 500u64) }
+        uring_settle_detach(mut ring, mut st, 0u64, cur.ms)
+        let attempts = 0u32
+        while st.detached.is_empty() {
+            assert attempts < 256u32
+            attempts += 1u32
+            ExchangeUringTest.submit_wait_ok(mut ring, 1u32)
+            reap_uring_turn(mut ring, mut st, mut no_owned, lraw, router, cur, no_wake)
+        }
+        assert st.detached.len() == 1u64 && st.detached[0u64].id == id_b
+        uring_deliver_exchange(mut st, session, 14u64)
+        assert st.detached.is_empty()
+    }
+}
+
+test "uring exchange: pre-service teardown discards unsubmitted accept and detach yields before slot reuse" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, SseHub.None, WorkerLane.None, PipeLane.None, Exchange.UringUpgradeSeq } {
+        // 1. Pre-service .Unavailable teardown must not submit a queued ACCEPT and drop a waiter.
+        let l1 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move l1)
+        if ExchangeUringTest.probe_backend(l1, .Plain) is .Poll { return }
+        std.sys.Net.set_nonblocking(l1, true)?
+        let port1 = std.sys.Net.local_port(l1)?
+        let cli_wait = ur_test_connect(port1)?
+        defer std.sys.Net.close_quiet(move cli_wait)
+        let l1_raw = l1.borrow().raw_fd()
+        let .Some(ring1) = open_uring(l1_raw) else { return }
+        let st1 = new_uring_state(Config {}, 4u64, 13u64)
+        ur_maybe_arm_accept(mut ring1, mut st1, l1_raw)
+        assert st1.accept_armed && ring1.sq_pending_count() == 1u32
+        st1.fatal_err = .Some(std.sys.io_of(std.os.EPERM, "io_uring enter"))
+        assert classify_uring_exit(st1) is .Unavailable
+        teardown_uring(move ring1, mut st1)
+
+        // The waiting client must still be in the listen backlog for the Poll fallback to accept.
+        let srv_wait = std.sys.Net.accept_nonblocking(l1)?
+        defer std.sys.Net.close_quiet(move srv_wait)
+        std.sys.Net.send(srv_wait, b"still-here")?
+        let dl = read_deadline(std.sys.Clock.now(), 2_000u64)
+        let bw = std.bytes.Bytes.new()
+        assert ur_test_read_until(cli_wait, mut bw, "still-here", dl)?
+
+        // 2. Two successive upgrades sharing slot 0 (max_conns = 1) must both reach on_upgrade.
+        let l2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move l2)
+        let port2 = std.sys.Net.local_port(l2)?
+        let router = compile_exchange()?
+        let cli_a = ur_test_connect(port2)?
+        defer std.sys.Net.close_quiet(move cli_a)
+        let srv_a_opt: Option<std.os.Fd> = .Some(ExchangeUringTest.accept_nonblocking(l2)?)
+        defer drop_owned_listener(move srv_a_opt)
+        let cli_b = ur_test_connect(port2)?
+        defer std.sys.Net.close_quiet(move cli_b)
+        std.sys.Net.set_nonblocking(l2, true)?
+
+        let l2_raw = l2.borrow().raw_fd()
+        let .Some(ring2) = open_uring(l2_raw) else { return }
+        let cfg = Config {}
+        let st2 = new_uring_state(cfg, 1u64, 14u64)
+        let conn_a = Conn.open(cfg, 10u64)
+        conn_a.state.mode = PHASE_UPGRADED
+        conn_a.tx.push_bytes(b"101-A:")
+        st2.slots.push(UrSlot {
+            fd: ExchangeUringTest.take_raw(mut srv_a_opt),
+            gen: 1u64,
+            conn_gen: 1u32,
+            conn: move conn_a,
+            kind: .Detach { until_ms: 500u64 },
+        })
+        st2.open = 1u64
+        let dc = DateCache.new()
+        let cur = Now { ms: 10u64, date: dc.now().date }
+        let session = ExchangeSession.new()
+        defer session.close()
+        ExchangeUringTest.run_detach_reuse_check(mut ring2, mut st2, l2_raw, router, session, cur)
+        teardown_uring(move ring2, mut st2)
+
+        let ba = std.bytes.Bytes.new()
+        assert ur_test_read_to_eof(cli_a, mut ba, dl)?
+        assert ba.view_of() == b"101-A:A-OK"
+        let bb = std.bytes.Bytes.new()
+        assert ur_test_read_to_eof(cli_b, mut bb, dl)?
+        assert bb.view_of() == b"B-OK"
     }
 }
 

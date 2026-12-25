@@ -210,6 +210,16 @@ priv fn uring_write_deadline_expired(kind: UrSlot.Kind, now_ms: u64) -> bool {
     }
 }
 
+/// Returns the close reason when a non-HTTP slot's armed write deadline or the reactor's drain
+/// deadline has expired at `now_ms`.
+@inline
+priv fn uring_deadline_close_reason(st: UringState, idx: u64, now_ms: u64) -> Option<StreamCloseReason> {
+    let kind = st.slots[idx].kind
+    if uring_write_deadline_expired(kind, now_ms) { return .Some(.WriteTimeout) }
+    if !(kind is .Http) && uring_drain_expired(st, now_ms) { return .Some(.Shutdown) }
+    .None
+}
+
 @inline
 priv fn ur_slot_inflight(s: UrSlot) -> u32 {
     (if s.rx_armed { 1u32 } else { 0u32 }) + (if s.tx_inflight { 1u32 } else { 0u32 })
@@ -1067,17 +1077,13 @@ priv fn ur_on_poll_cqe(
             uring_settle_detach(mut ring, mut st, idx, cur.ms)
             return
         }
-        .ResumeHttp { until_ms } => {
+        .ResumeHttp { .. } => {
             if st.slots[idx].peer_err {
                 begin_uring_close(mut ring, mut st, idx, .IoError)
                 return
             }
-            if cur.ms >= until_ms {
-                begin_uring_close(mut ring, mut st, idx, .WriteTimeout)
-                return
-            }
-            if uring_drain_expired(st, cur.ms) {
-                begin_uring_close(mut ring, mut st, idx, .Shutdown)
+            if uring_deadline_close_reason(st, idx, cur.ms) is .Some(reason) {
+                begin_uring_close(mut ring, mut st, idx, reason)
                 return
             }
             st.slots[idx].poll_ready = true
@@ -1124,16 +1130,10 @@ priv fn ur_on_send_cqe(
         return
     }
     // Enforce armed write and drain deadlines before a late CQE can refresh, promote, or detach.
-    if uring_write_deadline_expired(st.slots[idx].kind, cur.ms) {
+    if uring_deadline_close_reason(st, idx, cur.ms) is .Some(reason) {
         ur_put_tx(mut st.tx_pool, move tx_buf)
         st.slots[idx].tx_aborted = true
-        begin_uring_close(mut ring, mut st, idx, .WriteTimeout)
-        return
-    }
-    if !(st.slots[idx].kind is .Http) && uring_drain_expired(st, cur.ms) {
-        ur_put_tx(mut st.tx_pool, move tx_buf)
-        st.slots[idx].tx_aborted = true
-        begin_uring_close(mut ring, mut st, idx, .Shutdown)
+        begin_uring_close(mut ring, mut st, idx, reason)
         return
     }
     if http.uring.is_transient_cqe(cqe.res) {
@@ -1628,7 +1628,9 @@ priv fn wait_uring_turn(
 }
 
 /// Reaps up to [[http.uring.MAX_CQES_PER_TURN]] completions (draining `wake` immediately on
-/// `TAG_STOP` before callers scan shared queues) and runs timer/drain expiry.
+/// `TAG_STOP` before callers scan shared queues) and runs timer/drain expiry. Yields with
+/// `st.cqe_more = true` whenever `st.detached` is non-empty so callers deliver upgrades before a
+/// later `ACCEPT` can reuse the detached slot and overwrite slot-keyed `ExchangeState.upgrades`.
 priv fn reap_uring_turn(
     mut ring: std.sys.Uring,
     mut st: UringState,
@@ -1641,7 +1643,7 @@ priv fn reap_uring_turn(
     st.cqe_more = false
     let cqe_count: u32 = 0u32
     loop {
-        if cqe_count >= http.uring.MAX_CQES_PER_TURN {
+        if cqe_count >= http.uring.MAX_CQES_PER_TURN || !st.detached.is_empty() {
             st.cqe_more = true
             break
         }
@@ -1690,12 +1692,17 @@ priv fn reap_uring_turn(
     ur_expire_timers_and_drain(mut ring, mut st, cur)
 }
 
-/// Cancels and drains all in-flight SQEs, closes `ring`, closes every remaining slot descriptor
-/// (recording `.Shutdown` for any still-open stream and wiping `STATE_WIPE_RX` buffers), closes any
-/// undelivered detached descriptors, and clears buffer pools. Preserves `st.closed_streams` so
-/// callers can deliver `on_close` notifications after sockets close.
+/// Cancels and drains all in-flight SQEs once the reactor has served (or holds open slots), closes
+/// `ring`, closes every remaining slot descriptor (recording `.Shutdown` for any still-open stream
+/// and wiping `STATE_WIPE_RX` buffers), closes any undelivered detached descriptors, and clears
+/// buffer pools. On a pre-service exit (`!st.ever_entered && st.open == 0`, such as `.Unavailable`
+/// fallback), skips [[ur_shutdown_drain]] so [[std.sys.Uring.close]] discards queued-but-unsubmitted
+/// SQEs (including an unsubmitted `ACCEPT`) instead of submitting and dropping a waiting client.
+/// Preserves `st.closed_streams` so callers can deliver `on_close` notifications after sockets close.
 priv fn teardown_uring(move ring: std.sys.Uring, mut st: UringState) needs { std.sys.Net } {
-    ur_shutdown_drain(mut ring, mut st)
+    if st.ever_entered || st.open > 0u64 {
+        ur_shutdown_drain(mut ring, mut st)
+    }
     std.sys.Uring.close(move ring)
     for i in 0..st.slots.len() {
         if st.slots[i].fd >= 0 {
