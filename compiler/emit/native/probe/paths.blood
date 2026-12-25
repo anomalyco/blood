@@ -1046,15 +1046,244 @@ priv fn np_push_windows_target_headers(mut out: Vec<str>, mut memo: NativeProbeM
     }
 }
 
-/// Canonical system header roots an external `allow_ffi` package may read from (computed once per
-/// `NativeProbeMemo`, zero `clang` spawns): host OS/toolchain include and framework trees, Clang's
-/// own resolved installation prefix (`<prefix>/lib/clang`, `<prefix>/include`), compiler-emitted
-/// `-isysroot`/`--sysroot` from `plan.cc.flags` on non-musl targets, macOS SDK env vars
-/// (`SDKROOT`/`DEVELOPER_DIR`), strictly when targeting Linux musl—validated musl confinement
-/// dirs from `musl_validate_sysroot_override` (reading effective `--sysroot` from `plan.c_flags`
-/// then `plan.cc.flags`) or `musl_resolve_layout` on all hosts (skipping generic sysroot header
-/// expansion), and strictly when targeting Windows MSVC—Windows SDK/CRT roots (`INCLUDE` and
-/// VS/SDK env vars).
+priv const NP_SYS_INC_HEADER: str = "#include <...> search starts here:"
+priv const NP_SYS_INC_END: str = "End of search list."
+priv const NP_SYS_INC_FW_TAG: str = " (framework directory)"
+
+/// Cached default system include directories reported by `clang -E -Wp,-v`.
+@derive(bind.Pack)
+priv struct NpSysIncCacheEntry {
+    priv key: str
+    priv dirs: Vec<str>
+}
+
+/// Parse the `#include <...> search starts here:` list from `clang -E -Wp,-v` stderr, failing
+/// closed (`.None`) when the header or `End of search list.` terminator is missing or a
+/// non-indented line interrupts the list. Strips only trailing `\r`, the single leading space
+/// Clang emits, and an optional ` (framework directory)` tag so trailing spaces stay verbatim.
+priv fn np_parse_clang_system_include_dirs(stderr: str) -> Option<Vec<str>> {
+    let dirs: Vec<str> = []
+    let in_list = false
+    for raw_line in stderr.split("\n") {
+        let line = if raw_line.ends_with("\r") {
+            raw_line[0..(raw_line.len() - 1)].clone()
+        } else {
+            raw_line.clone()
+        }
+        if !in_list {
+            if line == NP_SYS_INC_HEADER { in_list = true }
+            continue
+        }
+        if line == NP_SYS_INC_END { return .Some(dirs) }
+        if !line.starts_with(" ") { return .None }
+        let entry = line[1..line.len()].clone()
+        if entry.ends_with(NP_SYS_INC_FW_TAG) {
+            entry = entry[0..(entry.len() - NP_SYS_INC_FW_TAG.len())].clone()
+        }
+        if entry != "" { dirs.push(entry) }
+    }
+    .None
+}
+
+/// Push one probed directory verbatim (without `.trim()`) when it is absolute under the host
+/// flavor and canonicalizes to an existing non-root directory.
+priv fn np_push_probed_sys_dir(
+    mut out: Vec<str>,
+    mut memo: NativeProbeMemo,
+    raw: str,
+) needs { std.os.Libc } {
+    if raw == "" || !np_is_abs_sys_path_in(std.path.host_flavor(), raw) { return }
+    let .Some(canon) = np_canon_path(mut memo, raw) else { return }
+    if np_is_fs_root(canon) || !np_is_existing_dir(canon) { return }
+    np_push_validated_sys_root(mut out, canon)
+}
+
+/// Whether `name` equals `base` or starts with `"<base>_"` (matching Nix role/salt suffixes).
+priv fn np_env_is_or_prefixed(name: view str, base: str) -> bool {
+    name == base
+        || (name.len() > base.len() && name.starts_with(base) && name.byte(base.len()) == '_')
+}
+
+/// Digest of toolchain-owned variables in `env` (already scrubbed of `NATIVE_SCRUBBED_ENV`)
+/// that can alter `clang`'s default system include list: Apple SDKs (`SDKROOT`,
+/// `DEVELOPER_DIR`), `INCLUDE`, `COMPILER_PATH`, Clang config discovery env vars, and the
+/// `cc-wrapper` `NIX_*` variables affecting compile/include flags (excluding volatile shell vars
+/// such as `NIX_BUILD_TOP` and `NIX_BUILD_CORES`).
+priv fn np_sys_inc_env_digest(env: Vec<str>) -> str {
+    let kept: Vec<str> = []
+    for entry in env {
+        let .Some(eq) = (try entry.find("=")).ok() else { continue }
+        let name: view str = entry[0..eq]
+        let relevant = name == "SDKROOT"
+            || name == "DEVELOPER_DIR"
+            || name == "INCLUDE"
+            || name == "COMPILER_PATH"
+            || name == "CLANG_CONFIG_PATH"
+            || name == "CLANG_NO_DEFAULT_CONFIG"
+            || name == "CLANG_CONFIG_FILE_USER_DIR"
+            || name == "CLANG_CONFIG_FILE_SYSTEM_DIR"
+            || name == "NIX_ENFORCE_PURITY"
+            || name == "NIX_STORE"
+            || np_env_is_or_prefixed(name, "NIX_CFLAGS_COMPILE")
+            || np_env_is_or_prefixed(name, "NIX_CC")
+            || np_env_is_or_prefixed(name, "NIX_BINTOOLS")
+        if relevant { kept.push(entry.clone()) }
+    }
+    kept.sort()
+    let m = std.bytes.Bytes.new()
+    for entry in kept { native_field(mut m, entry) }
+    blood.digest("blood.clang-sys-inc.env.v1", m.view_of()).hex()
+}
+
+/// Copy `base_env` with `LC_ALL=C` so localized drivers cannot translate search-list sentinels.
+priv fn np_sys_inc_probe_env(base_env: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(base_env.len() + 1)
+    for entry in base_env {
+        if !entry.starts_with("LC_ALL=") { out.push(entry.clone()) }
+    }
+    out.push("LC_ALL=C")
+    out
+}
+
+/// Cache file path for one `(cc_path, cc_bin, triple, env_digest)` tag under `cache_dir/derived`.
+priv fn np_sys_inc_cache_path(cache_dir: str, tag: str) -> str {
+    let flavor = std.path.host_flavor()
+    std.path.join_in(
+        flavor,
+        std.path.join_in(flavor, cache_dir, "derived"),
+        "clang-sys-inc.v1-$tag.cache",
+    )
+}
+
+/// Compute `(filename_tag, validation_key)` for the cached `clang -E -Wp,-v` probe.
+/// Includes `cc_version` so wrapper shims whose own bytes stay unchanged when the backing
+/// toolchain updates still invalidate cleanly.
+priv fn np_sys_inc_cache_key(
+    cc_path: str,
+    cc_bin: str,
+    content: blood.Hash,
+    cc_version: str,
+    triple: str,
+    env_digest: str,
+) -> (str, str) {
+    let pm = std.bytes.Bytes.new()
+    native_field(mut pm, cc_path)
+    native_field(mut pm, cc_bin)
+    native_field(mut pm, triple)
+    native_field(mut pm, env_digest)
+    let tag = blood.digest("blood.clang-sys-inc.path.v1", pm.view_of()).hex()
+    let km = std.bytes.Bytes.new()
+    native_field(mut km, cc_path)
+    native_field(mut km, cc_bin)
+    native_field(mut km, content.hex())
+    native_field(mut km, cc_version)
+    native_field(mut km, triple)
+    native_field(mut km, env_digest)
+    let key = blood.digest("blood.clang-sys-inc.key.v1", km.view_of()).hex()
+    (tag, key)
+}
+
+/// Probe `plan.cc_path`'s own default system include dirs via `-E -x c -Wp,-v` against the null
+/// device with `native_cc_env()` and zero package/user flags (`plan.c_flags` and
+/// `plan.include_dirs` are never passed). Host-owned wrapper env such as `NIX_CFLAGS_COMPILE`
+/// stays in the same trust tier as `SDKROOT` and `INCLUDE` (note `-Wp,-v` merges `-I` and
+/// `-isystem` under `#include <...>`). Cached under `cache_dir` by compiler path, canonical
+/// binary content digest, compiler version, target triple, and relevant toolchain env digest;
+/// bypassed when `cache_dir` is empty or `BLOOD_VERIFY` is `1`/`full`.
+priv fn np_probe_clang_system_include_dirs_in(
+    cache_dir: str,
+    plan: NativePlan,
+    cc_bin: str,
+) -> Vec<str> needs { std.os.Libc } {
+    if plan.cc_path == "" { return [] }
+    let base_env = native_cc_env()
+    let triple = np_plan_target_triple(plan)
+    let env_digest = np_sys_inc_env_digest(base_env)
+    let use_cache = tool_fast_identity_allowed() && cache_dir != ""
+    let before_key: Option<(str, str, blood.Hash)> = if use_cache {
+        match tool_content(cache_dir, cc_bin, "clang") {
+            .Some(content) => {
+                let (tag, key) = np_sys_inc_cache_key(
+                    plan.cc_path, cc_bin, content, plan.cc.version, triple, env_digest,
+                )
+                .Some((tag, key, content))
+            }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    if before_key is .Some((tag, key, _)) {
+        let cpath = np_sys_inc_cache_path(cache_dir, tag)
+        if blood.drive_core.toolchain_cache_read<NpSysIncCacheEntry>(cpath) is .Some(hit)
+            && hit.key == key
+        {
+            return hit.dirs
+        }
+    }
+    let probe_env = np_sys_inc_probe_env(base_env)
+    let max_ns = blood.drive_core.CLANG_PROBE_TIMEOUT_NS
+    let timeout_ns = if plan.probe_timeout_ns > 0 && plan.probe_timeout_ns < max_ns {
+        plan.probe_timeout_ns
+    } else {
+        max_ns
+    }
+    let null_dev = np_null_out()
+    let out_opt = provide { std.sys.SystemProcess } {
+        let cmd = std.sys.command(plan.cc_path)
+        cmd.env = .Some(probe_env)
+        std.sys.timeout(mut cmd, timeout_ns)
+        std.sys.arg(mut cmd, "-E")
+        std.sys.arg(mut cmd, "-x")
+        std.sys.arg(mut cmd, "c")
+        if triple != "" { std.sys.arg(mut cmd, "--target=$triple") }
+        std.sys.arg(mut cmd, "-Wp,-v")
+        std.sys.arg(mut cmd, "-o")
+        std.sys.arg(mut cmd, null_dev)
+        std.sys.arg(mut cmd, null_dev)
+        (try std.sys.Process.run_status(cmd)).ok()
+    }
+    let .Some(out) = out_opt else { return [] }
+    if out.timed_out || blood.drive_core.exit_code(out.status) != 0 { return [] }
+    let .Some(dirs) = np_parse_clang_system_include_dirs(out.stderr) else { return [] }
+    if before_key is .Some((tag, key, content)) {
+        if np_resolve_cc_no_xcrun(plan.cc_path) is .Some(after_bin)
+            && after_bin == cc_bin
+            && tool_content(cache_dir, cc_bin, "clang") is .Some(after_content)
+            && after_content.eq(content)
+        {
+            let _ = blood.drive_core.toolchain_cache_write<NpSysIncCacheEntry>(
+                np_sys_inc_cache_path(cache_dir, tag),
+                NpSysIncCacheEntry { key, dirs: dirs.clone() },
+            )
+        }
+    }
+    dirs
+}
+
+/// Append validated default system include directories reported by `plan.cc_path` (cached via
+/// `emit_toolchain_cache_dir()`), re-validating every cached path before admitting it.
+priv fn np_push_clang_system_include_dirs(
+    mut out: Vec<str>,
+    mut memo: NativeProbeMemo,
+    plan: NativePlan,
+    cc_bin: str,
+) needs { std.os.Libc } {
+    let dirs = np_probe_clang_system_include_dirs_in(emit_toolchain_cache_dir(), plan, cc_bin)
+    for d in dirs { np_push_probed_sys_dir(mut out, mut memo, d) }
+}
+
+/// Canonical system header roots an external `allow_ffi` package may read from (memoized once per
+/// `NativeProbeMemo`): host OS/toolchain include and framework trees, Clang's own resolved
+/// installation prefix (`<prefix>/lib/clang`, `<prefix>/include`), Clang's own default system
+/// include dirs on non-musl, non-MSVC targets (probed via cached `-E -x c -Wp,-v` under
+/// `native_cc_env()` with zero user flags, covering layouts such as NixOS `/nix/store`),
+/// compiler-emitted `-isysroot`/`--sysroot` from `plan.cc.flags` on non-musl targets, macOS SDK
+/// env vars (`SDKROOT`/`DEVELOPER_DIR`), strictly when targeting Linux musl: validated musl
+/// confinement dirs from `musl_validate_sysroot_override` (reading effective `--sysroot` from
+/// `plan.c_flags` then `plan.cc.flags`) or `musl_resolve_layout` on all hosts (skipping generic
+/// sysroot header expansion), and strictly when targeting Windows MSVC: Windows SDK/CRT roots
+/// (`INCLUDE` and VS/SDK env vars).
 /// Optional OS-level compile-time sandboxing (`sandbox-exec`, Landlock, `bwrap`) is left as a
 /// future defense-in-depth layer outside this portable post-check.
 priv fn np_system_header_roots(plan: NativePlan, mut memo: NativeProbeMemo) -> (Vec<str>, Vec<str>) needs { std.os.Libc } {
@@ -1130,12 +1359,16 @@ priv fn np_system_header_roots(plan: NativePlan, mut memo: NativeProbeMemo) -> (
             }
         }
     }
-    if np_is_windows_target(plan) {
+    let is_win_target = np_is_windows_target(plan)
+    if is_win_target {
         np_push_windows_target_headers(mut out, mut memo)
     }
     if np_resolve_cc_no_xcrun(plan.cc_path) is .Some(cc_bin) {
         let cc_dir = blood.drive_core.path_parent_dir(np_clean_dir_slashes(cc_bin))
         np_push_cc_prefix_headers(mut out, mut memo, cc_dir)
+        if !is_musl_target && !is_win_target {
+            np_push_clang_system_include_dirs(mut out, mut memo, plan, cc_bin)
+        }
     }
     if !is_musl_target && np_last_link_sysroot_in(plan.cc.flags) is .Some(sr) {
         np_push_sysroot_headers(mut out, mut memo, sr)
