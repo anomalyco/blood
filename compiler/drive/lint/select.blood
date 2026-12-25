@@ -20,6 +20,7 @@ priv enum LintDomainScan {
 /// only when an enabled rule can read them.
 priv fn lint_subject_spans(
     ctx: view Option<blood.diag.StoreSpanContext>,
+    path: str,
     source: str,
     cfg: blood.lint.LintConfig,
     mode: LintSpanMode,
@@ -28,9 +29,7 @@ priv fn lint_subject_spans(
     let want_interp = mode is .Checked
         && !blood.lint.LintConfig.is_allowed(cfg, .BareInterpAccess)
         && source.contains("$")
-    let want_sort_waiver = cfg.cache_keys
-        && !blood.lint.LintConfig.is_allowed(cfg, .CacheKeySortInHash)
-        && source.contains("cache-key: order-independent:")
+    let want_sort_waiver = blood.lint.cache_key_needs_spans(cfg, path, source)
     if !want_interp && !want_sort_waiver { return ([], 0) }
     match ctx {
         .Some(c) => (c.smap.expr_spans.clone(), c.smap.prefix_bytes)
@@ -57,44 +56,28 @@ priv fn lint_k2_same_file_name(
     Option.Some(blood.declared_join(centry.name.ns, centry.name.label))
 }
 
-@derive(Copy, Eq)
-priv enum LintHelperMode {
-    ChecksOnly
-    All
+/// Direct facts and outgoing same-file edges for one `DefKind.Fn` helper. `contract_check_callees`
+/// carries checked `requires`/`ensures`-only callees (disjoint from `body_callees`) so `checks`
+/// preserves full-CFG reachability while `hashes` and `sorts` stay restricted to `func.body`.
+priv struct LintHelperStep {
+    priv facts: blood.lint.HelperFacts = blood.lint.HelperFacts {}
+    priv body_callees: Vec<blood_core.DefId> = []
+    priv contract_check_callees: Vec<blood_core.DefId> = []
 }
 
-priv fn is_cache_key_hash_rules_enabled(cfg: blood.lint.LintConfig) -> bool {
-    cfg.cache_keys
-        && (!blood.lint.LintConfig.is_allowed(cfg, .CacheKeySortInHash)
-            || !blood.lint.LintConfig.is_allowed(cfg, .CacheKeyPushStrInHash)
-            || !blood.lint.LintConfig.is_allowed(cfg, .CacheKeyZeroHashInHash))
-}
-
-/// Strictly a function of `(cfg, path)` so every caller inside one file shares the same helper-fact
-/// mode and the single `helper_facts` cache never stores a partial entry.
-priv fn lint_k2_helper_mode(cfg: blood.lint.LintConfig, path: str) -> LintHelperMode {
-    if is_cache_key_hash_rules_enabled(cfg) && blood.lint.is_cache_key_path(path) {
-        .All
-    } else {
-        .ChecksOnly
-    }
-}
-
-priv fn merge_helper_facts(
-    left: blood.lint.HelperFacts,
-    right: blood.lint.HelperFacts,
-) -> blood.lint.HelperFacts {
-    blood.lint.HelperFacts {
-        checks: left.checks || right.checks,
-        hashes: left.hashes || right.hashes,
-        sorts: left.sorts || right.sorts,
-    }
-}
-
-priv fn is_helper_facts_saturated(facts: blood.lint.HelperFacts, mode: LintHelperMode) -> bool {
-    match mode {
-        .ChecksOnly => facts.checks
-        .All => facts.checks && facts.hashes && facts.sorts
+priv fn lint_k2_intern_helper_node(
+    id: blood_core.DefId,
+    mut nodes: Vec<blood_core.DefId>,
+    mut node_index: Map<blood_core.DefId, u64>,
+) -> u64 {
+    match node_index.get_cloned(id) {
+        .Some(existing) => existing
+        .None => {
+            let added = nodes.len()
+            node_index.insert(id, added)
+            nodes.push(id)
+            added
+        }
     }
 }
 
@@ -175,10 +158,10 @@ priv fn lint_k2_def_lineage(def: blood.Def, slot_index: u64) -> Option<blood.ing
     blood.ingest.slot_handle_lineage(def.slots[slot_index].target)
 }
 
-/// Direct body facts and outgoing same-file callee edges for one `DefKind.Fn` helper.
-/// Scans `func.body` only (excluding `requires`/`ensures` calls via `fn_body_callee_slots`) so
-/// checked and unchecked summaries match the intrinsic rule's per-root evaluation and a
-/// contract-only hash never masks a sort-only body.
+/// Direct facts and outgoing same-file callee edges for one `DefKind.Fn` helper.
+/// For checked helpers, `checks` walks the full `cfg` (including `requires`/`ensures` calls,
+/// matching the snippet oracle), while `hashes` and `sorts` inspect `func.body` only (via
+/// `fn_body_callee_slots`) so a contract-only hash never masks a sort-only body.
 priv fn lint_k2_helper_step(
     mut cs: blood.query.QuerySession,
     sites: ImportSites,
@@ -187,58 +170,85 @@ priv fn lint_k2_helper_step(
     mounted_std: bool,
     file: LintFileKey,
     id: blood_core.DefId,
-    mode: LintHelperMode,
+    mode: blood.lint.HelperFacts.Mode,
     entry_at: Map<blood_core.DefId, u64>,
     decl_at: Map<blood_core.DefName, u64>,
     mut names: Map<blood_core.DefId, str>,
-) -> (blood.lint.HelperFacts, Vec<blood_core.DefId>) needs { std.sys.Fs } fails { blood.query.QueryFault } {
-    let empty = blood.lint.HelperFacts {}
-    let .Some(input) = cs.member_at(id)? else { return (empty, []) }
-    if mounted_std && input.trust is .Std { return (empty, []) }
+) -> LintHelperStep needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let .Some(input) = cs.member_at(id)? else { return LintHelperStep {} }
+    if mounted_std && input.trust is .Std { return LintHelperStep {} }
     let targets = move input.targets
     let draft = try { blood.ingest.hydrate_slot_draft(move input.form, targets)? } catch {
-        blood.Unsupported { .. } => return (empty, [])
+        blood.Unsupported { .. } => return LintHelperStep {}
         blood.drive_core.Corrupt { .. } => fail .Invalid
     }
-    let .Fn { func } = draft.def.kind else { return (empty, []) }
-    if func.intrinsic is .Some { return (empty, []) }
+    let .Fn { func } = draft.def.kind else { return LintHelperStep {} }
+    if func.intrinsic is .Some { return LintHelperStep {} }
+    let want_all = !(mode is .ChecksOnly)
     let slot_names = lint_k2_slot_names(targets.view_of(), draft.def.slots.len(), entries, entry_at, mut names)
     // In `ChecksOnly` mode, scan the draft first so direct-`assert` helpers skip loading `TypedCore`.
-    let early_draft: Option<(blood.lint.HelperFacts, Vec<u16>)> = if mode is .ChecksOnly {
+    let early_draft: Option<(blood.lint.HelperFacts, Vec<u16>)> = if !want_all {
         let (early, early_slots) = blood.lint.fn_body_facts_scan(
             draft.def, draft.open.view_of(), slot_names.view_of(), func.body, .ChecksOnly,
         )
-        if early.checks { return (early, []) }
+        if early.checks { return LintHelperStep { facts: early } }
         .Some((early, early_slots))
     } else {
         .None
     }
-    let out: Vec<blood_core.DefId> = []
+    let body_callees: Vec<blood_core.DefId> = []
     let seen = Set.new<blood_core.DefId>()
     if lint_k2_core(mut cs, id)? is .Some(core) {
         if core.types is .Checked { cfg, slot_lineages, .. } {
-            let facts = match mode {
-                .ChecksOnly => empty
-                .All => blood.lint.fn_body_facts_scan(
+            let facts = if want_all {
+                blood.lint.fn_body_facts_scan(
                     draft.def, draft.open.view_of(), slot_names.view_of(), func.body, .AllChecked,
                 ).0
+            } else {
+                blood.lint.HelperFacts {}
             }
-            if is_helper_facts_saturated(facts, mode) { return (facts, []) }
-            let cfg_slots = blood.lint.fn_body_callee_slots(draft.def, func, cfg)
-            let pairs = lint_k2_slot_pairs(cfg_slots.view_of(), { index =>
+            if facts.is_saturated(mode) { return LintHelperStep { facts } }
+            let has_contracts = func.pre.len() != 0 || func.post.len() != 0
+            let primary_slots = if want_all && has_contracts {
+                blood.lint.fn_body_callee_slots(draft.def, func, cfg)
+            } else {
+                blood.lint.cfg_callee_slots(cfg)
+            }
+            let primary_pairs = lint_k2_slot_pairs(primary_slots.view_of(), { index =>
                 lint_k2_slice_lineage(slot_lineages.view_of(), index)
             })
-            for (_slot, callee_id) in pairs {
+            for (_slot, callee_id) in primary_pairs {
+                if !seen.insert(callee_id) { continue }
                 let callee_name = lint_k2_name(entries, entry_at, callee_id, mut names)
-                let direct = blood.lint.HelperFacts.from_name(callee_name)
-                facts = merge_helper_facts(facts, direct)
-                if is_helper_facts_saturated(facts, mode) { return (facts, []) }
-                if callee_id == id || !seen.insert(callee_id) { continue }
+                facts = facts.merge(blood.lint.HelperFacts.from_name(callee_name))
+                if facts.is_saturated(mode) { return LintHelperStep { facts } }
+                if callee_id == id { continue }
                 if lint_k2_same_file_name(sites, entries, decls, mounted_std, file, callee_id, entry_at, decl_at) is .Some {
-                    out.push(callee_id)
+                    body_callees.push(callee_id)
                 }
             }
-            return (facts, out)
+            let contract_check_callees: Vec<blood_core.DefId> = []
+            if want_all && has_contracts && !facts.checks {
+                let all_slots = blood.lint.cfg_callee_slots(cfg)
+                let all_pairs = lint_k2_slot_pairs(all_slots.view_of(), { index =>
+                    lint_k2_slice_lineage(slot_lineages.view_of(), index)
+                })
+                for (_slot, callee_id) in all_pairs {
+                    if !seen.insert(callee_id) { continue }
+                    let callee_name = lint_k2_name(entries, entry_at, callee_id, mut names)
+                    if blood.lint.HelperFacts.from_name(callee_name).checks {
+                        facts.checks = true
+                        contract_check_callees.clear()
+                        break
+                    }
+                    if callee_id == id { continue }
+                    if lint_k2_same_file_name(sites, entries, decls, mounted_std, file, callee_id, entry_at, decl_at) is .Some {
+                        contract_check_callees.push(callee_id)
+                    }
+                }
+            }
+            if facts.is_saturated(mode) { return LintHelperStep { facts } }
+            return LintHelperStep { facts, body_callees, contract_check_callees }
         }
     }
     let (facts, draft_slots) = match move early_draft {
@@ -247,22 +257,24 @@ priv fn lint_k2_helper_step(
             draft.def, draft.open.view_of(), slot_names.view_of(), func.body, .AllUnchecked,
         )
     }
-    if is_helper_facts_saturated(facts, mode) { return (facts, []) }
+    if facts.is_saturated(mode) { return LintHelperStep { facts } }
     let pairs = lint_k2_slot_pairs(draft_slots.view_of(), { index =>
         lint_k2_target_lineage(targets.view_of(), index)
     })
     for (_slot, callee_id) in pairs {
         if callee_id == id || !seen.insert(callee_id) { continue }
         if lint_k2_same_file_name(sites, entries, decls, mounted_std, file, callee_id, entry_at, decl_at) is .Some {
-            out.push(callee_id)
+            body_callees.push(callee_id)
         }
     }
-    (facts, out)
+    LintHelperStep { facts, body_callees }
 }
 
-/// Exact transitive same-file helper facts (`checks`, plus `hashes`/`sorts` in `.All` mode) for
-/// `start`. Expands the uncached same-file subgraph once, solves exact reverse-BFS reachability,
-/// and caches every visited node so cycles and shared SCCs are exact and each helper decodes once.
+/// Exact transitive same-file helper facts (`checks`, plus `hashes`/`sorts` when `mode` is not
+/// `.ChecksOnly`) for `start`. Expands the uncached same-file subgraph once, solves exact
+/// reverse-BFS reachability (keeping `checks` over body + contract edges and `hashes`/`sorts` over
+/// body edges only), and caches every visited node so cycles and shared SCCs are exact and each
+/// helper decodes once.
 priv fn lint_k2_helper_facts(
     mut cs: blood.query.QuerySession,
     sites: ImportSites,
@@ -271,64 +283,72 @@ priv fn lint_k2_helper_facts(
     mounted_std: bool,
     file: LintFileKey,
     start: blood_core.DefId,
-    mode: LintHelperMode,
+    mode: blood.lint.HelperFacts.Mode,
     entry_at: Map<blood_core.DefId, u64>,
     decl_at: Map<blood_core.DefName, u64>,
     mut names: Map<blood_core.DefId, str>,
     mut cache: Map<blood_core.DefId, blood.lint.HelperFacts>,
 ) -> blood.lint.HelperFacts needs { std.sys.Fs } fails { blood.query.QueryFault } {
     if cache.get_cloned(start) is .Some(cached) { return cached }
-    let want_all = mode is .All
+    let want_all = !(mode is .ChecksOnly)
     let nodes: Vec<blood_core.DefId> = [start]
     let node_index = Map.new<blood_core.DefId, u64>()
     node_index.insert(start, 0)
     let init_checks: Vec<bool> = []
     let init_hashes: Vec<bool> = []
     let init_sorts: Vec<bool> = []
-    let edges: Vec<Vec<u64>> = []
+    let check_edges: Vec<Vec<u64>> = []
+    let body_edges: Vec<Vec<u64>> = []
     let head: u64 = 0
     while head < nodes.len() {
         let current = nodes[head]
         head += 1
-        let (direct, callees) = lint_k2_helper_step(
+        let step = lint_k2_helper_step(
             mut cs, sites, entries, decls, mounted_std, file, current, mode, entry_at, decl_at, mut names,
         )?
-        let seed = direct
-        let outs: Vec<u64> = []
-        if !is_helper_facts_saturated(seed, mode) {
-            for next in callees {
+        let seed = step.facts
+        let check_outs: Vec<u64> = []
+        let body_outs: Vec<u64> = []
+        if !seed.is_saturated(mode) {
+            for next in step.body_callees {
                 if cache.get_cloned(next) is .Some(cached) {
-                    seed = merge_helper_facts(seed, cached)
-                    if is_helper_facts_saturated(seed, mode) { break }
+                    seed = seed.merge(cached)
+                    if seed.is_saturated(mode) { break }
                     continue
                 }
-                let next_index = match node_index.get_cloned(next) {
-                    .Some(existing) => existing
-                    .None => {
-                        let added = nodes.len()
-                        node_index.insert(next, added)
-                        nodes.push(next)
-                        added
+                let next_index = lint_k2_intern_helper_node(next, mut nodes, mut node_index)
+                if !seed.checks { check_outs.push(next_index) }
+                if want_all && (!seed.hashes || !seed.sorts) { body_outs.push(next_index) }
+            }
+            if !seed.checks {
+                for next in step.contract_check_callees {
+                    if cache.get_cloned(next) is .Some(cached) {
+                        if cached.checks {
+                            seed.checks = true
+                            break
+                        }
+                        continue
                     }
+                    check_outs.push(lint_k2_intern_helper_node(next, mut nodes, mut node_index))
                 }
-                outs.push(next_index)
             }
         }
         init_checks.push(seed.checks)
+        check_edges.push(if seed.checks { [] } else { check_outs })
         if want_all {
             init_hashes.push(seed.hashes)
             init_sorts.push(seed.sorts)
+            body_edges.push(if seed.hashes && seed.sorts { [] } else { body_outs })
         }
-        edges.push(if is_helper_facts_saturated(seed, mode) { [] } else { outs })
     }
-    let resolved_checks = blood.lint.ft_propagate_helper_checks(init_checks, edges)
+    let resolved_checks = blood.lint.ft_propagate_helper_checks(init_checks, check_edges)
     let resolved_hashes: Vec<bool> = if want_all {
-        blood.lint.ft_propagate_helper_checks(init_hashes, edges)
+        blood.lint.ft_propagate_helper_checks(init_hashes, body_edges)
     } else {
         []
     }
     let resolved_sorts: Vec<bool> = if want_all {
-        blood.lint.ft_propagate_helper_checks(init_sorts, edges)
+        blood.lint.ft_propagate_helper_checks(init_sorts, body_edges)
     } else {
         []
     }
@@ -353,7 +373,7 @@ priv fn lint_k2_test_check_callees(
     decls: [V2Decl],
     mounted_std: bool,
     file: LintFileKey,
-    mode: LintHelperMode,
+    mode: blood.lint.HelperFacts.Mode,
     entry_at: Map<blood_core.DefId, u64>,
     decl_at: Map<blood_core.DefName, u64>,
     mut names: Map<blood_core.DefId, str>,
@@ -385,41 +405,9 @@ priv fn lint_k2_test_check_callees(
     out
 }
 
-priv fn is_cache_key_callees_needed(cfg: blood.lint.LintConfig, path: str, def: blood.Def) -> bool {
-    if def.exprs.len() == 0 || !is_cache_key_hash_rules_enabled(cfg) || !blood.lint.is_cache_key_path(path) {
-        return false
-    }
-    match def.kind {
-        .Test | .Struct | .Enum | .Bundle | .Unsupported | .Impl { derive_site: .Some, .. } => false
-        _ => true
-    }
-}
-
-priv fn is_dup_domain_rule_enabled(cfg: blood.lint.LintConfig) -> bool {
-    cfg.cache_keys && !blood.lint.LintConfig.is_allowed(cfg, .CacheKeyDuplicateDomain)
-}
-
-priv fn is_any_domain_rule_enabled(cfg: blood.lint.LintConfig) -> bool {
-    cfg.cache_keys
-        && (!blood.lint.LintConfig.is_allowed(cfg, .CacheKeyDomainLiteral)
-            || !blood.lint.LintConfig.is_allowed(cfg, .CacheKeyDuplicateDomain))
-}
-
-/// Caller-side resolved call slots across `checked.cfg`, `checked.ops`, and `layer` `step_cfg`
-/// (unlike `DefKind.Fn` helper summaries, callers attach summaries for every root that
-/// `check_cache_key_rules` evaluates independently, including contracts and `layer` steps).
-priv fn lint_k2_checked_callee_slots(checked: blood.Checked) -> Vec<u16> {
-    let slots = blood.lint.resolved_callee_slots(checked)
-    if checked.step_cfg is .Some(step_cfg) {
-        let seen = Set.new<u16>()
-        for slot in slots { let _ = seen.insert(slot) }
-        for slot in blood.lint.cfg_callee_slots(step_cfg) {
-            if seen.insert(slot) { slots.push(slot) }
-        }
-    }
-    slots
-}
-
+/// Caller-side call slots across every root (`cfg`, `ops`, and `layer` `step_cfg` via
+/// `resolved_callee_slots`, or `def_root_call_slots` when unchecked) because
+/// `check_cache_key_rules` evaluates each root independently, including contracts and `layer` steps.
 priv fn lint_k2_cache_key_call_pairs(
     def: blood.Def,
     checked: view Option<blood.Checked>,
@@ -427,7 +415,7 @@ priv fn lint_k2_cache_key_call_pairs(
 ) -> Vec<(u16, blood_core.DefId)> {
     match checked {
         .Some(graph) => {
-            let slots = lint_k2_checked_callee_slots(graph)
+            let slots = blood.lint.resolved_callee_slots(graph)
             lint_k2_slot_pairs(slots.view_of(), checked_lineage)
         }
         .None => {
@@ -484,14 +472,14 @@ priv fn lint_k2_attach_cache_key_pairs(
         let .Some(callee_name) = lint_k2_same_file_name(sites, entries, decls, mounted_std, file, callee_id, entry_at, decl_at) else { continue }
         if callee_name == "" { continue }
         let facts = lint_k2_helper_facts(
-            mut cs, sites, entries, decls, mounted_std, file, callee_id, .All, entry_at, decl_at, mut names, mut cache,
+            mut cs, sites, entries, decls, mounted_std, file, callee_id, .AllChecked, entry_at, decl_at, mut names, mut cache,
         )?
         lint_k2_merge_cache_key_callee(mut callees, slot, callee_name, file.path, facts)
     }
 }
 
 /// Selected-definition domain sites and deferred span contexts for `CacheKeyDuplicateDomain`
-/// (kept for defs with zero intrinsic findings, such as `blood.*` domains in canonical owners).
+/// (kept for defs with zero intrinsic findings, such as `blood.*` domains in exempt owner files).
 priv struct LintDomainState {
     priv enabled: bool = false
     priv selected_ids: Set<blood_core.DefId> = Set.new()
@@ -499,6 +487,12 @@ priv struct LintDomainState {
     priv pending_ctx: Map<str, blood.diag.StoreSpanContext> = Map.new()
     priv pending_paths: Map<str, str> = Map.new()
 }
+
+/// Above this many distinct selected domain literals, scoped duplicate detection skips repeated
+/// per-needle byte searches and instead decodes each eligible unselected form once with a
+/// `needle_set` lookup, bounding work to O(unselected bytes) rather than
+/// O(unselected bytes * selected domains).
+priv const DOMAIN_PREFILTER_MAX_NEEDLES: u64 = 8
 
 /// `DefContent` and `SlotForm` are uncompressed `bind.Pack` records, and `Literal.Str` stores raw
 /// decoded UTF-8 bytes (`compiler/codec/expr.blood`), so any form containing a candidate domain
@@ -550,7 +544,7 @@ priv fn lint_k2_finish_duplicate_domains(
         } else {
             Map.new<blood_core.DefName, u64>()
         }
-        let has_empty_needle = needle_set.contains("")
+        let use_prefilter = !needle_set.contains("") && needles.len() <= DOMAIN_PREFILTER_MAX_NEEDLES
         for entry in entries {
             if mounted_std && entry.id.hi == blood.query.LIBRARY_WRITER { continue }
             if state.selected_ids.contains(entry.id) { continue }
@@ -567,7 +561,7 @@ priv fn lint_k2_finish_duplicate_domains(
             }
             if !blood.lint.is_cache_key_path(path) { continue }
             let .Some(raw_form) = cs.form_raw_at(entry.id)? else { continue }
-            if !has_empty_needle && !has_any_domain_bytes(raw_form.view_of(), needles.view_of()) { continue }
+            if use_prefilter && !has_any_domain_bytes(raw_form.view_of(), needles.view_of()) { continue }
             // Matches `QuerySession.member_at`: skip an unreadable form while keeping store/IO faults fatal.
             let .Some(content) = (try blood.query.decode_answer<blood_core.DefContent>(raw_form.view_of())).ok() else { continue }
             let .Some(input) = (try blood.query.decode_form(entry.name.clone(), content)).ok() else { continue }
@@ -576,6 +570,7 @@ priv fn lint_k2_finish_duplicate_domains(
                 blood.Unsupported { .. } => continue
                 blood.drive_core.Corrupt { .. } => fail .Invalid
             }
+            if draft.def.exprs.len() == 0 { continue }
             let full = blood.declared_join(entry.name.ns, entry.name.label)
             let key = lint_k2_key(input.visibility, path, full)
             let slot_names = lint_k2_slot_names(input.targets.view_of(), draft.def.slots.len(), entries, entry_at, mut names)
@@ -832,12 +827,12 @@ priv fn lint_k2_batch_wave2(
     let ctx = sites.context(name)
     let source = match ctx { Option.Some(c) => c.item_text.clone(), Option.None => "" }
     let span_mode: LintSpanMode = if checked is .Some { .Checked } else { .Unchecked }
-    let (expr_spans, source_prefix) = lint_subject_spans(ctx, source, cfg, span_mode)
+    let (expr_spans, source_prefix) = lint_subject_spans(ctx, path, source, cfg, span_mode)
     let presentation: Option<blood.Presentation> = match ctx {
         Option.Some(c) => Option.Some(lint_k2_presentation(c, full, targets, def.slots.len(), entries, entry_at, mut names)),
         Option.None => Option<blood.Presentation>.None
     }
-    let fallback_slots: Vec<str> = if presentation is .None && is_any_domain_rule_enabled(cfg) && blood.lint.is_cache_key_path(path) {
+    let fallback_slots: Vec<str> = if presentation is .None && blood.lint.cache_key_needs_domains(cfg, path) {
         lint_k2_slot_names(targets.view_of(), def.slots.len(), entries, entry_at, mut names)
     } else { [] }
     let wired = wiring.get_cloned(id) ?? blood.lint.Wiring.Live
@@ -989,7 +984,7 @@ priv fn lint_k2_stream_one(
     let vis = m.vis
     let ctx_opt = m.ctx
     let span_mode: LintSpanMode = if m.checked is .Some { .Checked } else { .Unchecked }
-    let (expr_spans, source_prefix) = lint_subject_spans(ctx_opt, m.source, cfg, span_mode)
+    let (expr_spans, source_prefix) = lint_subject_spans(ctx_opt, m.path, m.source, cfg, span_mode)
     let test_body: Option<std.meta.Expr> = match m.def.kind {
         blood.DefKind.Test { body, .. } => Option.Some(body)
         _ => Option.None
@@ -1004,9 +999,9 @@ priv fn lint_k2_stream_one(
     if subject.path != "" {
         if test_body is Option.Some(body) && blood.lint.test_needs_callee_checks(subject, body, cfg) {
             let file = LintFileKey { path: subject.path.clone(), pkg: entry.name.pkg.clone() }
-            let mode = lint_k2_helper_mode(cfg, file.path)
+            let mode = blood.lint.cache_key_helper_mode(cfg, file.path)
             subject.callees = lint_k2_test_check_callees(mut cs, sites, entries, decls, mounted_std, file, mode, entry_at, decl_at, mut names, mut helper_facts, subject, body)?
-        } else if is_cache_key_callees_needed(cfg, subject.path, subject.def) {
+        } else if blood.lint.cache_key_needs_callees(cfg, subject.path, subject.def) {
             let file = LintFileKey { path: subject.path.clone(), pkg: entry.name.pkg.clone() }
             let pairs = lint_k2_cache_key_call_pairs(subject.def, subject.checked, { index =>
                 lint_k2_env_lineage(subject.env, index)
@@ -1017,7 +1012,7 @@ priv fn lint_k2_stream_one(
             )?
         }
     }
-    let fallback_slots: Vec<str> = if subject.presentation is .None && is_any_domain_rule_enabled(cfg) && blood.lint.is_cache_key_path(subject.path) {
+    let fallback_slots: Vec<str> = if subject.presentation is .None && blood.lint.cache_key_needs_domains(cfg, subject.path) {
         lint_k2_def_slot_names(subject.def, entries, entry_at, mut names)
     } else { [] }
     let done_path = subject.path.clone()
@@ -1075,7 +1070,7 @@ priv fn lint_k2_stream_report_with(
     let finding_paths = Map.new<str, str>()
     let callee_facts = Map.new<blood_core.DefId, blood.lint.LintCalleeFacts>()
     let helper_facts = Map.new<blood_core.DefId, blood.lint.HelperFacts>()
-    let domain_state = LintDomainState { enabled: is_dup_domain_rule_enabled(cfg) }
+    let domain_state = LintDomainState { enabled: cfg.cache_keys && !blood.lint.LintConfig.is_allowed(cfg, .CacheKeyDuplicateDomain) }
     let domain_scan: LintDomainScan = if target_paths is .Some || sel_names is .Some { .Scoped } else { .FullBranch }
     let cands: Vec<u64> = []
     for i in 0..entries.len() {
@@ -1255,7 +1250,7 @@ priv fn lint_k2_stream_report_with(
             let shashes = std.mem.replace<Vec<blood.Hash>>(mut slots[si].shashes, Vec.new<blood.Hash>())
             let job_callees: Vec<blood.lint.LintCalleeSummary> = []
             if w2 is .Some(item) {
-                if is_cache_key_callees_needed(cfg, item.path, item.def) {
+                if blood.lint.cache_key_needs_callees(cfg, item.path, item.def) {
                     let file = LintFileKey { path: item.path.clone(), pkg: item.name.pkg.clone() }
                     let pairs = lint_k2_cache_key_call_pairs(item.def, item.checked, { index =>
                         lint_k2_slice_lineage(slins.view_of(), index)
