@@ -68,18 +68,19 @@ need_val() {
 
 is_uint() {
     case "$1" in
-        ''|*[!0-9]*) return 1 ;;
+        0) return 0 ;;
+        ''|0*|*[!0-9]*) return 1 ;;
         *) return 0 ;;
     esac
 }
 
 check_pos_int() {
-    is_uint "$2" || die_usage "$1 must be a positive integer (got '$2')"
+    is_uint "$2" || die_usage "$1 must be a positive decimal integer without leading zeros (got '$2')"
     [ "$2" -ge 1 ] || die_usage "$1 must be >= 1 (got '$2')"
 }
 
 check_nonneg_int() {
-    is_uint "$2" || die_usage "$1 must be a non-negative integer (got '$2')"
+    is_uint "$2" || die_usage "$1 must be a non-negative decimal integer without leading zeros (got '$2')"
 }
 
 check_cpu_spec() {
@@ -259,6 +260,10 @@ trap 'trap - EXIT; cleanup; exit 130' INT
 trap 'trap - EXIT; cleanup; exit 143' TERM
 
 probe_json=$("$bin" probe)
+if ! printf '%s' "$probe_json" | jq -se 'length == 1 and (.[0] | type == "object" and (.uring_available | type == "boolean"))' >/dev/null 2>&1; then
+    printf 'error: invalid probe JSON from %s: %s\n' "$bin" "$probe_json" >&2
+    exit 1
+fi
 uring_avail=$(printf '%s' "$probe_json" | jq -r '.uring_available')
 if [ "$uring_avail" != "true" ] && [ -n "$require_uring" ]; then
     printf 'error: io_uring is unavailable on this host (probe: %s)\n' "$probe_json" >&2
@@ -444,13 +449,25 @@ run_trial() {
     if [ "$fd_inspected" -eq 1 ]; then fd_inspected_json=true; else fd_inspected_json=false; fi
     if [ "$server_alive" -eq 1 ]; then server_alive_json=true; else server_alive_json=false; fi
 
-    if [ -z "$cli_out" ] || ! printf '%s' "$cli_out" | jq -e '
-        type == "object"
-        and (.outcome | type == "string")
-        and (.errors | type == "number")
-        and (.completed | type == "number")
-        and (.requests | type == "number")
-        and (.parity_ok | type == "boolean")
+    if [ -z "$cli_out" ] || ! printf '%s' "$cli_out" | jq -se --arg wl "$wl" --argjson reqs "$requests" '
+        length == 1 and (.[0] | (
+            type == "object"
+            and .workload == $wl
+            and .requests == $reqs
+            and (.outcome == "ok" or .outcome == "error" or .outcome == "parity_failed")
+            and (.errors | type == "number" and isfinite and . >= 0 and floor == .)
+            and (.completed | type == "number" and isfinite and . >= 0 and floor == . and . <= $reqs)
+            and (.parity_ok | type == "boolean")
+            and (.digest | type == "string" and test("^[0-9a-f]{16}$"))
+            and (.expected_digest | type == "string" and test("^[0-9a-f]{16}$"))
+            and (.elapsed_ns | type == "number" and isfinite and . >= 0)
+            and (.rps | type == "number" and isfinite and . >= 0)
+            and (.p50_us | type == "number" and isfinite and . >= 0)
+            and (.p95_us | type == "number" and isfinite and . >= 0)
+            and (.p99_us | type == "number" and isfinite and . >= 0)
+            and (.min_us | type == "number" and isfinite and . >= 0)
+            and (.max_us | type == "number" and isfinite and . >= 0)
+        ))
     ' >/dev/null 2>&1; then
         printf 'error: %s (%s, round %s) client failed without valid report JSON (rc=%s)\n' "$wl" "$backend" "$round" "$cli_rc" >&2
         [ ! -s "$slog" ] || cat "$slog" >&2
@@ -559,13 +576,17 @@ jq -s \
         and .digest == .expected_digest;
     def is_parity_mismatch:
         .outcome == "parity_failed"
-        or (.errors == 0 and .completed == .requests and (.parity_ok == false or .digest != .expected_digest));
-    def is_valid_perf:
+        or (.outcome != "error" and .errors == 0 and .completed == .requests and (.parity_ok == false or .digest != .expected_digest));
+    def is_valid_perf($must_uring):
         is_completed_ok
         and .backend_verified == true
-        and (if .requested_backend == "poll" then (.actual_backend == "poll" and .uring_fds == 0 and .epoll_fds >= $shards) else true end);
-    def side($rows):
-        ($rows | map(select(is_valid_perf))) as $ok |
+        and (if .requested_backend == "poll"
+             then (.actual_backend == "poll" and .uring_fds == 0 and .epoll_fds >= $shards)
+             elif $must_uring then (.actual_backend == "io_uring")
+             else true
+             end);
+    def side($rows; $must_uring):
+        ($rows | map(select(is_valid_perf($must_uring)))) as $ok |
         ($rows | map(select(.fd_inspected == true))) as $insp |
         {
             runs: ($rows | length),
@@ -591,8 +612,9 @@ jq -s \
         ($trials | map(select(.workload == $wl and .requested_backend == "poll"))) as $p |
         ($trials | map(select(.workload == $wl and .requested_backend == "uring"))) as $u |
         ($p + $u) as $both |
-        side($p) as $ps |
-        side($u) as $us |
+        (($reqs | index($wl)) != null) as $must_uring |
+        side($p; $must_uring) as $ps |
+        side($u; $must_uring) as $us |
         ($both | map(select(is_completed_ok)) | map(.digest) | unique) as $ok_d |
         (($both | any(is_parity_mismatch)) or (($ok_d | length) > 1)) as $any_mismatch |
         (($p | length) == $rounds and ($u | length) == $rounds) as $all_present |
@@ -600,8 +622,7 @@ jq -s \
         ($all_present and ($both | all(.backend_verified == true))) as $all_verified |
         ($all_present and ($p | all(.backend_verified == true and .actual_backend == "poll" and .uring_fds == 0 and .epoll_fds >= $shards))) as $poll_clean |
         (if $all_verified then ($u | any(.actual_backend != "io_uring")) else null end) as $fallback |
-        (if $any_mismatch then false elif $all_completed then true else null end) as $pok |
-        (($reqs | index($wl)) != null) as $must_uring |
+        (if $any_mismatch then false elif ($all_completed and $all_verified and $poll_clean) then true else null end) as $pok |
         {
             workload: $wl,
             poll: $ps,

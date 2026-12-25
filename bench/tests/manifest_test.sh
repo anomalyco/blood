@@ -565,6 +565,19 @@ else
 fi
 iu_expect_usage "io-uring/build.sh rejects STAGE_DIR inside repo" "inside the repository" env STAGE_DIR="$REPO/bench/io-uring/out-stage-test" sh "$BENCH_DIR/io-uring/build.sh" check
 
+if [ "$(id -u)" -ne 0 ]; then
+    mkdir -p "$WORK/iu-noread/ws/std"
+    printf 'sentinel\n' >"$WORK/iu-noread/ws/std/keep"
+    chmod 0300 "$WORK/iu-noread"
+    iu_expect_usage "io-uring/build.sh rejects unreadable STAGE_DIR" "not readable" env STAGE_DIR="$WORK/iu-noread" sh "$BENCH_DIR/io-uring/build.sh" check
+    chmod 0700 "$WORK/iu-noread"
+    if [ -f "$WORK/iu-noread/ws/std/keep" ]; then
+        ok "io-uring/build.sh leaves unreadable STAGE_DIR contents intact"
+    else
+        fail "io-uring/build.sh leaves unreadable STAGE_DIR contents intact" "sentinel deleted"
+    fi
+fi
+
 while IFS='|' read -r iu_args iu_msg; do
     [ -n "$iu_args" ] || continue
     # shellcheck disable=SC2086
@@ -578,6 +591,8 @@ done <<'EOF'
 --require-uring nope|unknown workload in --require-uring
 --workloads http_exchange --require-uring http_app|not in --workloads
 --conns 70000|--conns must be <= 65536
+--conns 08|without leading zeros
+--warmup 00|without leading zeros
 --server-cpus 0;id|taskset CPU list
 --max-load abc|--max-load must be a non-negative number
 --max-load .|--max-load must be a non-negative number
@@ -648,6 +663,12 @@ case "$sub" in
                 printf '{"workload":"%s","conns":1,"threads":1,"streams":1,"warmup":0,"requests":%s,"completed":1,"errors":1,"elapsed_ns":1000000,"rps":999999,"p50_us":999,"p95_us":999,"p99_us":999,"min_us":999,"max_us":999,"digest":"0000000000000002","expected_digest":"0000000000000001","outcome":"parity_failed","parity_ok":false,"error":"mismatch"}\n' "$wl" "$reqs"
                 exit 1
                 ;;
+            missing_digest)
+                printf '{"workload":"%s","requests":%s,"completed":%s,"errors":0,"elapsed_ns":1,"rps":1,"p50_us":1,"p95_us":1,"p99_us":1,"min_us":1,"max_us":1,"outcome":"ok","parity_ok":true}\n' "$wl" "$reqs" "$reqs"
+                ;;
+            wrong_reqs)
+                printf '{"workload":"%s","requests":0,"completed":0,"errors":0,"elapsed_ns":1,"rps":1,"p50_us":1,"p95_us":1,"p99_us":1,"min_us":1,"max_us":1,"digest":"0000000000000001","expected_digest":"0000000000000001","outcome":"ok","parity_ok":true}\n' "$wl"
+                ;;
         esac
         ;;
 esac
@@ -656,7 +677,7 @@ EOF
 
     iu_rc=0
     IU_FAKE_SRV=exit sh "$BENCH_DIR/io-uring/run.sh" --tier smoke --rounds 1 --workloads http_exchange --requests 10 --bin "$iu_fake" --no-table --out "$WORK/iu-dead.json" >"$WORK/out" 2>"$WORK/err" || iu_rc=$?
-    if [ "$iu_rc" -eq 1 ] && jq -e '.status == "error" and .workloads[0].status == "error" and .workloads[0].fallback_to_poll == null and .workloads[0].uring.actual_backends == ["unknown"] and (.trials | all(.server_alive == false and .backend_verified == false)) and .workloads[0].uring.median_rps == null and .parity.mismatches == 0' "$WORK/iu-dead.json" >/dev/null 2>&1; then
+    if [ "$iu_rc" -eq 1 ] && jq -e '.status == "error" and .workloads[0].status == "error" and .workloads[0].fallback_to_poll == null and .workloads[0].uring.actual_backends == ["unknown"] and (.trials | all(.server_alive == false and .backend_verified == false)) and .workloads[0].uring.median_rps == null and .workloads[0].parity_ok == null and .parity.mismatches == 0 and .parity.incomplete == 1 and .parity.ok == false' "$WORK/iu-dead.json" >/dev/null 2>&1; then
         ok "io-uring/run.sh flags exited server as error (not fallback)"
     else
         fail "io-uring/run.sh flags exited server as error (not fallback)" "rc=$iu_rc"
@@ -664,7 +685,7 @@ EOF
 
     iu_rc=0
     IU_FAKE_SRV=sleep sh "$BENCH_DIR/io-uring/run.sh" --tier smoke --rounds 1 --workloads http_exchange --requests 10 --bin "$iu_fake" --no-table --out "$WORK/iu-nofd.json" >"$WORK/out" 2>"$WORK/err" || iu_rc=$?
-    if [ "$iu_rc" -eq 1 ] && jq -e '.status == "error" and .workloads[0].status == "error" and .workloads[0].uring.actual_backends == ["unknown"] and .workloads[0].uring.median_rps == null and .parity.mismatches == 0' "$WORK/iu-nofd.json" >/dev/null 2>&1; then
+    if [ "$iu_rc" -eq 1 ] && jq -e '.status == "error" and .workloads[0].status == "error" and .workloads[0].uring.actual_backends == ["unknown"] and .workloads[0].uring.median_rps == null and .workloads[0].parity_ok == null and .parity.mismatches == 0 and .parity.incomplete == 1 and .parity.ok == false' "$WORK/iu-nofd.json" >/dev/null 2>&1; then
         ok "io-uring/run.sh flags live server with 0 reactor fds as error (not fallback)"
     else
         fail "io-uring/run.sh flags live server with 0 reactor fds as error (not fallback)" "rc=$iu_rc"
@@ -685,6 +706,16 @@ EOF
     else
         fail "io-uring/run.sh classifies parity mismatch as parity_failed and excludes it from medians" "rc=$iu_rc"
     fi
+
+    for iu_bad_cli in missing_digest wrong_reqs; do
+        iu_rc=0
+        IU_FAKE_SRV=sleep IU_FAKE_CLI="$iu_bad_cli" sh "$BENCH_DIR/io-uring/run.sh" --tier smoke --rounds 1 --workloads http_exchange --requests 10 --bin "$iu_fake" --no-table --out "$WORK/iu-$iu_bad_cli.json" >"$WORK/out" 2>"$WORK/err" || iu_rc=$?
+        if [ "$iu_rc" -eq 1 ] && jq -e '.status == "error" and (.trials | length) == 0 and .parity.mismatches == 0 and .parity.incomplete == 1 and .parity.ok == false' "$WORK/iu-$iu_bad_cli.json" >/dev/null 2>&1; then
+            ok "io-uring/run.sh rejects malformed client report ($iu_bad_cli)"
+        else
+            fail "io-uring/run.sh rejects malformed client report ($iu_bad_cli)" "rc=$iu_rc"
+        fi
+    done
 
     if command -v cc >/dev/null 2>&1; then
         cat >"$WORK/iu-epoll.c" <<'EOF'
@@ -708,14 +739,21 @@ EOF
         if cc "$WORK/iu-epoll.c" -o "$WORK/iu-epoll-hold" 2>/dev/null; then
             iu_rc=0
             IU_FAKE_SRV=epoll1 IU_EPOLL_HOLD="$WORK/iu-epoll-hold" sh "$BENCH_DIR/io-uring/run.sh" --tier smoke --rounds 1 --shards 2 --workloads http_exchange --requests 10 --bin "$iu_fake" --no-table --out "$WORK/iu-partial.json" >"$WORK/out" 2>"$WORK/err" || iu_rc=$?
-            if [ "$iu_rc" -eq 1 ] && jq -e '.status == "error" and .workloads[0].status == "error" and .workloads[0].uring.actual_backends == ["partial"] and .workloads[0].fallback_to_poll == null' "$WORK/iu-partial.json" >/dev/null 2>&1; then
+            if [ "$iu_rc" -eq 1 ] && jq -e '.status == "error" and .workloads[0].status == "error" and .workloads[0].uring.actual_backends == ["partial"] and .workloads[0].fallback_to_poll == null and .workloads[0].parity_ok == null and .parity.mismatches == 0 and .parity.incomplete == 1 and .parity.ok == false' "$WORK/iu-partial.json" >/dev/null 2>&1; then
                 ok "io-uring/run.sh flags partial shard reactor fds as error"
             else
                 fail "io-uring/run.sh flags partial shard reactor fds as error" "rc=$iu_rc"
             fi
 
             iu_rc=0
-            : >"$WORK/iu-cnt"
+            IU_FAKE_SRV=epoll1 IU_EPOLL_HOLD="$WORK/iu-epoll-hold" sh "$BENCH_DIR/io-uring/run.sh" --tier smoke --rounds 1 --shards 1 --workloads http_exchange --require-uring http_exchange --requests 10 --bin "$iu_fake" --no-table --out "$WORK/iu-req-fb.json" >"$WORK/out" 2>"$WORK/err" || iu_rc=$?
+            if [ "$iu_rc" -eq 1 ] && jq -e '.status == "error" and .workloads[0].status == "fallback_error" and .workloads[0].poll.ok_runs == 1 and .workloads[0].poll.median_rps == 100 and .workloads[0].uring.runs == 1 and .workloads[0].uring.ok_runs == 0 and .workloads[0].uring.median_rps == null and .workloads[0].uring.epoll_fds == 1 and .workloads[0].ratio_uring_over_poll == null and (.trials | length) == 2' "$WORK/iu-req-fb.json" >/dev/null 2>&1; then
+                ok "io-uring/run.sh excludes --require-uring fallback trials from uring medians"
+            else
+                fail "io-uring/run.sh excludes --require-uring fallback trials from uring medians" "rc=$iu_rc"
+            fi
+
+            iu_rc=0
             printf '0\n' >"$WORK/iu-cnt"
             IU_FAKE_SRV=epoll1 IU_EPOLL_HOLD="$WORK/iu-epoll-hold" IU_FAKE_CLI=fail_second IU_FAKE_CNT="$WORK/iu-cnt" sh "$BENCH_DIR/io-uring/run.sh" --tier smoke --rounds 2 --shards 1 --workloads http_exchange --requests 10 --bin "$iu_fake" --no-table --out "$WORK/iu-excl.json" >"$WORK/out" 2>"$WORK/err" || iu_rc=$?
             if [ "$iu_rc" -eq 1 ] && jq -e '.status == "error" and .workloads[0].poll.runs == 2 and .workloads[0].poll.ok_runs == 1 and .workloads[0].poll.median_rps == 100 and .workloads[0].uring.median_rps == 100 and .parity.mismatches == 0 and .parity.incomplete == 1' "$WORK/iu-excl.json" >/dev/null 2>&1; then

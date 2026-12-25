@@ -132,8 +132,19 @@ if [ -n "${STAGE_DIR:-}" ]; then
         base=$(cd -- "$raw_base" && pwd -P)
         check_no_repo_overlap "$base"
         reject_symlink "$base/$stage_marker"
-        if [ -n "$(ls -A "$base")" ] && [ ! -f "$base/$stage_marker" ]; then
-            die_stage "STAGE_DIR is non-empty and not owned by build.sh (missing $stage_marker): $base"
+        if [ -e "$base/$stage_marker" ] && [ ! -f "$base/$stage_marker" ]; then
+            die_stage "STAGE_DIR marker is not a regular file: $base/$stage_marker"
+        fi
+        if ! entries=$(ls -A -- "$base"); then
+            die_stage "STAGE_DIR is not readable: $base"
+        fi
+        if [ -n "$entries" ]; then
+            if [ ! -f "$base/$stage_marker" ]; then
+                die_stage "STAGE_DIR is non-empty and not owned by build.sh (missing $stage_marker): $base"
+            fi
+            if ! marker_val=$(cat -- "$base/$stage_marker") || [ "$marker_val" != "io-uring-bench-stage-v1" ]; then
+                die_stage "STAGE_DIR marker is invalid or unreadable: $base/$stage_marker"
+            fi
         fi
         for d in "$base/ws" "$base/db" "$base/ws/pkg" "$base/ws/bench"; do
             check_existing_stage_dir "$d"
@@ -141,6 +152,9 @@ if [ -n "${STAGE_DIR:-}" ]; then
         for e in "$base/ws/std" "$base/ws/bench/io-uring" "$base/ws/workspace.blood"; do
             check_stage_entry "$e"
         done
+        if [ -e "$base/ws/workspace.blood" ] && [ ! -f "$base/ws/workspace.blood" ]; then
+            die_stage "STAGE_DIR workspace.blood is not a regular file: $base/ws/workspace.blood"
+        fi
         for p in $stage_pkgs; do
             check_stage_entry "$base/ws/pkg/$p"
         done
@@ -183,8 +197,8 @@ if [ "$keep_stage" -eq 1 ]; then
         base=$(cd -- "$raw_base" && pwd -P)
         check_no_repo_overlap "$base"
     fi
-    if [ ! -f "$base/$stage_marker" ]; then
-        printf 'io-uring-bench-stage-v1\n' >"$base/$stage_marker"
+    if [ ! -e "$base/$stage_marker" ]; then
+        (set -C; printf 'io-uring-bench-stage-v1\n' >"$base/$stage_marker")
     fi
 else
     base=$(mktemp -d "${TMPDIR:-/tmp}/io-uring-bench.XXXXXX")
@@ -226,14 +240,23 @@ done
 cp -R "$here" "$ws/bench/io-uring"
 rm -rf "$ws/bench/io-uring/io-uring-bench" "$ws/bench/io-uring/out"
 
-cat >"$ws/workspace.blood" <<'EOF'
+if [ -e "$ws/workspace.blood" ] && [ ! -f "$ws/workspace.blood" ]; then
+    die_stage "STAGE_DIR workspace.blood is not a regular file: $ws/workspace.blood"
+fi
+# Write a fresh file and rename so a hard-linked workspace.blood is never truncated.
+ws_tmp=$(mktemp "$ws/.workspace.blood.XXXXXX")
+cat >"$ws_tmp" <<'EOF'
 Workspace {
     members: ["std", "pkg/html", "pkg/schedule", "pkg/tls", "pkg/tls/io", "pkg/http", "pkg/proto", "pkg/grpc", "pkg/bsqlite", "pkg/verify", "bench/io-uring"]
 }
 EOF
+mv -f "$ws_tmp" "$ws/workspace.blood"
 
 cd -- "$ws"
-if [ ! -e "$db/store" ] && [ -z "$(ls -A "$db" 2>/dev/null)" ]; then
+if ! db_entries=$(ls -A -- "$db"); then
+    die_stage "STAGE_DIR/db is not readable: $db"
+fi
+if [ ! -e "$db/store" ] && [ -z "$db_entries" ]; then
     BLOOD_STD_STORE=0 "$blood" --db "$db" load --stage-only .
     frozen="--frozen"
 else
