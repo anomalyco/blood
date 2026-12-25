@@ -31,6 +31,22 @@ priv struct LeafPoolBudget {
     priv wops: u64 = 0
 }
 
+/// Append `rid` to `out` and charge `budget` when `budget` has room; returns whether it fit.
+priv fn emit_direct_admit_one(
+    rid: blood.link.UnitId, meta: Map<blood.link.UnitId, LeafMeta>,
+    mut budget: LeafPoolBudget, mut out: Vec<blood.link.UnitId>,
+) -> bool {
+    if budget.max_count is .Some(limit) && budget.count >= limit { return false }
+    let cops = match meta.get_cloned(rid) { .Some(m) => m.ops, .None => 0 }
+    if budget.max_wops is .Some(limit) && (budget.wops > limit || cops > limit - budget.wops) {
+        return false
+    }
+    out.push(rid)
+    budget.count += 1
+    budget.wops += cops
+    true
+}
+
 /// Sort `pri` and append fitting leaves to `out`, charging `budget`. Stops once `budget.max_count`
 /// is reached and skips entries that would push `budget.wops` past `budget.max_wops`.
 priv fn emit_direct_admit_pool(
@@ -40,12 +56,7 @@ priv fn emit_direct_admit_pool(
     emit_direct_pri_sort(mut pri, all)
     for (_key, ri) in pri {
         if budget.max_count is .Some(limit) && budget.count >= limit { break }
-        let rid = all[ri].id
-        let cops = match meta.get_cloned(rid) { .Some(m) => m.ops, .None => 0 }
-        if budget.max_wops is .Some(limit) && budget.wops + cops > limit { continue }
-        out.push(rid)
-        budget.count += 1
-        budget.wops += cops
+        let _ = emit_direct_admit_one(all[ri].id, meta, mut budget, mut out)
     }
 }
 
@@ -208,9 +219,11 @@ priv fn emit_direct_is_always(sel: LeafSelect, id: blood.link.UnitId) -> bool {
 
 /// One bucket's admitted cross-shard leaves, ordered as the Tier 0+1 fast pool, the uncapped
 /// direct `@inline(always)` pool, the dedicated strictly-`@inline(always)` chain pool, the
-/// budgeted marked pool (`@inline(always)` entries before tiny soft `@inline` hints), then the
-/// Tier-2 budget. All three `@inline(always)` pools are decided first so non-`@inline(always)`
-/// split wrappers are skipped before spending any pool's count or w-op budget, and a final
+/// budgeted marked pool (depth 1 before deeper, then tiny, same clique, and ops; non-`rt_leaf_set`
+/// tiny soft `@inline` hints calling an unowned, as-yet-unadmitted `@inline(always)` callee wait
+/// until the end of the `marked_pri` pass, once `admitted_always` is final), then the Tier-2
+/// budget. Every `@inline(always)` decision finishes before gating non-`@inline(always)` split
+/// wrappers, so split wrappers never spend any pool's count or w-op budget, and a final
 /// reachability pass drops leaves left unreachable from depth-1 seeds. Tier 2 ranks leaves by
 /// benefit per op: call sites (loop calls weigh more), doubled for the same clique and for a soft
 /// `@inline`, and four times higher for a non-calling leaf that takes a fixed array. Only hot
@@ -289,8 +302,7 @@ priv fn emit_direct_bucket_leaf_ids(
     let n_reached = reached.len()
     let t0_pri: Vec<(u64, u64)> = Vec.with_capacity(n_reached); let t1_pri: Vec<(u64, u64)> = Vec.with_capacity(n_reached)
     let ai_direct: Vec<(u64, u64)> = Vec.with_capacity(n_reached)
-    let ai_always_pri: Vec<(u64, u64)> = Vec.with_capacity(n_reached)
-    let ai_hint_pri: Vec<(u64, u64)> = Vec.with_capacity(n_reached)
+    let marked_pri: Vec<(u64, u64)> = Vec.with_capacity(n_reached)
     // Tier-2 candidates `(unit index, reach depth, same clique, meta)`; `meta.ops` reads `1` for a leaf without facts.
     let t2_cands: Vec<(u64, u64, bool, LeafMeta)> = Vec.with_capacity(n_reached)
     let rkeys = reached.keys_view(); let rvals = reached.values_view()
@@ -319,8 +331,7 @@ priv fn emit_direct_bucket_leaf_ids(
                 let dep_d: u64 = if rdep == 1u64 { 0u64 } else { 1u64 }
                 let tiny_d: u64 = if tiny { 0u64 } else { 1u64 }
                 let clique_d: u64 = if same_clique { 0u64 } else { 1u64 }
-                let entry = (((dep_d * 2 + tiny_d) * 2 + clique_d) * DIRECT_LEAF_OPS_KEY_SPAN + ops_key, ri)
-                if always { ai_always_pri.push(entry) } else { ai_hint_pri.push(entry) }
+                marked_pri.push((((dep_d * 2 + tiny_d) * 2 + clique_d) * DIRECT_LEAF_OPS_KEY_SPAN + ops_key, ri))
             }
         } else if (m.flags & LEAF_TIER0) != 0u8 {
             if rdep <= DIRECT_SHARD_TIER1_MAX_DEPTH { t0_pri.push((ops_key, ri)) }
@@ -349,7 +360,7 @@ priv fn emit_direct_bucket_leaf_ids(
             ai_chain.push(((adep * 2u64 + clique_d) * DIRECT_LEAF_OPS_KEY_SPAN + ops_key, ri))
         }
     }
-    let has_marked = ai_always_pri.len() > 0 || ai_hint_pri.len() > 0
+    let has_marked = marked_pri.len() > 0
     let shard_wops: u64 = 0
     if has_marked || t2_cands.len() > 0 {
         for li in 0..list.len() {
@@ -359,32 +370,55 @@ priv fn emit_direct_bucket_leaf_ids(
             shard_wops += sel.all_wops.get_cloned(fu.id) ?? (fu.unit.body.len() / DIRECT_SHARD_BYTES_PER_WOP + 1)
         }
     }
-    // Decide every `@inline(always)` pool before gating non-always wrappers so split wrappers
-    // cannot spend any pool's count or w-op budget.
-    let always_out: Vec<blood.link.UnitId> = Vec.with_capacity(ai_direct.len() + ai_chain.len() + ai_always_pri.len())
+    // Decide direct and strictly-`@inline(always)` chain pools first, then walk the shared marked
+    // pool in priority order so tiny soft `@inline` leaves (especially depth 1) are not starved by
+    // deeper transitive `@inline(always)` leaves. Hints that are currently split wrappers wait in
+    // `deferred_hints` until the `marked_pri` pass ends and `admitted_always` is final, so split
+    // wrappers never spend `marked_budget`.
+    let always_out: Vec<blood.link.UnitId> = Vec.with_capacity(ai_direct.len() + ai_chain.len())
     let direct_budget = LeafPoolBudget {}
     emit_direct_admit_pool(move ai_direct, sel.meta, all, mut direct_budget, mut always_out)
     if ai_chain.len() > 0 {
         let chain_budget = LeafPoolBudget { max_wops: .Some(DIRECT_SHARD_AI_CHAIN_MAX_WOPS) }
         emit_direct_admit_pool(move ai_chain, sel.meta, all, mut chain_budget, mut always_out)
     }
-    let marked_budget = LeafPoolBudget {
-        max_wops: .Some(emit_direct_wop_budget(shard_wops, DIRECT_SHARD_AI_MIN_WOPS, DIRECT_SHARD_AI_MAX_WOPS)),
-    }
-    if ai_always_pri.len() > 0 {
-        emit_direct_admit_pool(move ai_always_pri, sel.meta, all, mut marked_budget, mut always_out)
-    }
     let admitted_always = Set.with_capacity<blood.link.UnitId>(always_out.len())
     for id in always_out { let _ = admitted_always.insert(id) }
+    let marked_out: Vec<blood.link.UnitId> = Vec.with_capacity(marked_pri.len())
+    if has_marked {
+        let marked_budget = LeafPoolBudget {
+            max_wops: .Some(emit_direct_wop_budget(shard_wops, DIRECT_SHARD_AI_MIN_WOPS, DIRECT_SHARD_AI_MAX_WOPS)),
+        }
+        emit_direct_pri_sort(mut marked_pri, all)
+        let deferred_hints: Vec<u64> = []
+        for (_key, ri) in marked_pri {
+            let rid = all[ri].id
+            if emit_direct_is_always(sel, rid) {
+                if emit_direct_admit_one(rid, sel.meta, mut marked_budget, mut marked_out) {
+                    let _ = admitted_always.insert(rid)
+                }
+            } else if emit_direct_is_split_wrapper(sel, own_set, admitted_always, rid) {
+                deferred_hints.push(ri)
+            } else {
+                // `admitted_always` only grows, so a non-split hint stays non-split.
+                let _ = emit_direct_admit_one(rid, sel.meta, mut marked_budget, mut marked_out)
+            }
+        }
+        // `deferred_hints` keeps `marked_pri`'s sorted order and `admitted_always` is now final.
+        for ri in deferred_hints {
+            let rid = all[ri].id
+            if !emit_direct_is_split_wrapper(sel, own_set, admitted_always, rid) {
+                let _ = emit_direct_admit_one(rid, sel.meta, mut marked_budget, mut marked_out)
+            }
+        }
+    }
 
     let out: Vec<blood.link.UnitId> = Vec.with_capacity(n_reached + always_out.len())
     let fast_budget = LeafPoolBudget { max_count: .Some(DIRECT_SHARD_FAST_MAX_LEAVES) }
     emit_direct_admit_pool(emit_direct_drop_split_pri(move t0_pri, sel, own_set, admitted_always, all), sel.meta, all, mut fast_budget, mut out)
     emit_direct_admit_pool(emit_direct_drop_split_pri(move t1_pri, sel, own_set, admitted_always, all), sel.meta, all, mut fast_budget, mut out)
     for id in move always_out { out.push(id) }
-    if ai_hint_pri.len() > 0 {
-        emit_direct_admit_pool(emit_direct_drop_split_pri(move ai_hint_pri, sel, own_set, admitted_always, all), sel.meta, all, mut marked_budget, mut out)
-    }
+    for id in move marked_out { out.push(id) }
     let live_t2: Vec<(u64, u64, bool, LeafMeta)> = Vec.with_capacity(t2_cands.len())
     let t2_set = Set.with_capacity<blood.link.UnitId>(t2_cands.len())
     for cand in move t2_cands {
