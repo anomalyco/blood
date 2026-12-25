@@ -359,6 +359,7 @@ priv struct ScriptSourceOverride {
 
 priv struct Qv2RunOpts {
     build_resolved: bool = false
+    priv build_manifest_origin: BuildManifestOrigin = .Unset
     force_scratch_artifacts: bool = false
     disable_dev_image: bool = false
     emit_retention: EmitSessionRetention = .Release
@@ -475,6 +476,510 @@ priv fn qv2_refusal_for(
     }
 }
 
+/// Replay the original whole-checkout load refusal saved before a projected retry, restoring the
+/// caller's original `CacheMode` so JSON refusals preserve `cold`.
+priv fn qv2_projected_refusal(
+    mut capture: QueryCapture,
+    pin: blood_core.PublishFence,
+    request: blood.query.QueryRequest,
+    orig_mode: blood.query.CacheMode,
+    fmt: blood.diag.RenderFormat,
+    errors: blood.diag.ErrorLimit,
+    ov: Option<ScriptSourceOverride>,
+    fallback_text: str,
+) -> blood.diag.Rendered {
+    let fault_opt = std.mem.replace<Option<ImportFault>>(mut capture.projected_fault, .None)
+    let delta_opt = std.mem.replace<Option<blood.ingest.IngestDelta>>(
+        mut capture.projected_delta, .None,
+    )
+    if fault_opt is .Some(fault) && delta_opt is .Some(delta) {
+        let digests = std.mem.take(mut capture.projected_digests)
+        let orig = QueryCapture { delta, faults: [], digests, omitted: Set.new() }
+        let req = request.clone()
+        req.mode = orig_mode
+        return qv2_refusal_for(fault, pin, mut orig, req, fmt, errors, ov)
+    }
+    qv2_host_refused(HostRefusal { text: fallback_text.clone() }, fmt, 1)
+}
+
+/// Whether `pkg_name` resolves to a workspace package inside `blocked` (failing closed if unnamed).
+priv fn qv2_pkg_name_blocked(
+    program: blood.drive_core.PkgProgram, pkg_name: str, blocked: Set<blood.PackageId>,
+) -> bool {
+    let .Some(pid) = qv2_pkg_id_by_name(program, pkg_name) else { return true }
+    blocked.contains(pid)
+}
+
+/// Whether the checkout root (`.`) itself is a listed workspace member (or the sole package of a
+/// single-package checkout) and sits in `blocked`. Reads only `member_dirs` and `pkgs` so warm
+/// discovery (which clears `program.root`) and cold aggregate roots (where `.` is not a member)
+/// behave identically.
+priv fn qv2_root_member_blocked(
+    program: blood.drive_core.PkgProgram,
+    blocked: Set<blood.PackageId>,
+) -> bool {
+    let has_root = program.member_dirs.len() == 0
+    if !has_root {
+        for m in program.member_dirs {
+            let mk = qv2_path_key(m)
+            if mk == "" || mk == "." { has_root = true; break () }
+        }
+    }
+    if !has_root { return false }
+    for pkg in program.pkgs {
+        if pkg.is_external { continue }
+        let pr = qv2_path_key(pkg.root)
+        let under_other = for other in program.member_dirs {
+            let ok = qv2_path_key(other)
+            if ok != "" && ok != "." && (pr == ok || pr.starts_with("$ok/")) { break true }
+        } else { false }
+        if !under_other && blocked.contains(pkg.id) { return true }
+    }
+    false
+}
+
+priv fn qv2_stat_dir_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)).ok() {
+        .Some(st) => st.file_id()
+        .None => .None
+    }
+}
+
+/// Whether non-root canonical manifest directory `mdir` belongs to a blocked workspace member (or
+/// cannot be matched to any member). On system disks, falls back to canonical path and filesystem
+/// `FileId` matching so case-insensitive APFS aliases (e.g. `B/` vs `b`) resolve to the member
+/// itself rather than falling through to surviving descendant files.
+priv fn qv2_manifest_dir_blocked(
+    disk: blood.drive_core.Disk,
+    root: str,
+    program: blood.drive_core.PkgProgram,
+    mdir: str,
+    blocked: Set<blood.PackageId>,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let bs_sep = qv2_backslash_is_sep(disk.is_system(), flavor)
+    if !bs_sep && mdir.contains("\\") { return true }
+    let mkey = qv2_path_key_in(flavor, mdir)
+    if mkey == "" || mkey == "." { return qv2_root_member_blocked(program, blocked) }
+    let exact_member = for member in program.member_dirs {
+        if (!bs_sep && member.contains("\\")) { continue }
+        if qv2_path_key_in(flavor, member) == mkey { break true }
+    } else { false }
+    if exact_member && qv2_target_package(program, "$mkey/") is .Some(pname) {
+        return qv2_pkg_name_blocked(program, pname, blocked)
+    }
+    if !disk.is_system() { return true }
+    let mpath = std.path.join_in(flavor, root, mkey)
+    let mcanon = checkout_dir_key(disk, mpath)
+    let mfid = qv2_stat_dir_id(mpath)
+    if (mcanon is .Some && checkout_dir_key(disk, root) == mcanon)
+        || (mfid is .Some(fid) && qv2_stat_dir_id(root) == .Some(fid))
+    {
+        return qv2_root_member_blocked(program, blocked)
+    }
+    for member in program.member_dirs {
+        if !bs_sep && member.contains("\\") { continue }
+        let mk = qv2_path_key_in(flavor, member)
+        if mk == "" || mk == "." { continue }
+        let cpath = std.path.join_in(flavor, root, mk)
+        let same = (mcanon is .Some && checkout_dir_key(disk, cpath) == mcanon)
+            || (mfid is .Some(fid) && qv2_stat_dir_id(cpath) == .Some(fid))
+        if same {
+            return match qv2_target_package(program, "$mk/") {
+                .Some(pname) => qv2_pkg_name_blocked(program, pname, blocked)
+                .None => true
+            }
+        }
+    }
+    true
+}
+
+/// Whether any resolved build root, manifest origin, library scope, or non-IR `--state-type`
+/// hits `blocked` (or expands to a non-package namespace that could span an omitted broken file).
+priv fn qv2_build_hits_blocked(
+    disk: blood.drive_core.Disk,
+    root: str,
+    program: blood.drive_core.PkgProgram,
+    decls: Vec<V2Decl>,
+    selected: Vec<V2Root>,
+    shape: V2BuildShape,
+    manifest_origin: BuildManifestOrigin,
+    cmd: Command,
+    blocked: Set<blood.PackageId>,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
+    match manifest_origin {
+        .Unset => ()
+        .Unresolved => return true
+        .Root => if qv2_root_member_blocked(program, blocked) { return true }
+        .Dir(mdir) => if qv2_manifest_dir_blocked(disk, root, program, mdir, blocked) {
+            return true
+        }
+    }
+    for r in selected {
+        if r.path != "" && blocked.contains(blood.ingest.pkg_id_of_path(program.pkgs, r.path)) {
+            return true
+        }
+    }
+    if cmd is .Build { kind, emit_ir, state_type, .. } {
+        if blood.drive_core.link_is_library(kind) {
+            if shape.exact_path is .Some(ep)
+                && blocked.contains(blood.ingest.pkg_id_of_path(program.pkgs, ep))
+            {
+                return true
+            }
+            match shape.scope_kind {
+                .ExactSingle => {
+                    let .Some(ap) = shape.anchor_path else { return true }
+                    if blocked.contains(blood.ingest.pkg_id_of_path(program.pkgs, ap)) {
+                        return true
+                    }
+                }
+                .Package => if qv2_pkg_name_blocked(program, shape.canonical_name, blocked) {
+                    return true
+                }
+                .Namespace => return true
+            }
+        }
+        if !emit_ir && state_type is .Some(sname) {
+            let .Some(si) = qv2_exact(decls, sname) else { return true }
+            let pid = blood.ingest.pkg_id_of_path(program.pkgs, decls[si].path)
+            if blocked.contains(pid) { return true }
+        }
+    }
+    false
+}
+
+/// Map `blocked` package ids to their manifest names, returning `.None` if any id is unnamed.
+priv fn qv2_blocked_pkg_names(
+    program: blood.drive_core.PkgProgram, blocked: Set<blood.PackageId>,
+) -> Option<Set<str>> {
+    let out = Set.new<str>()
+    let matched: u64 = 0
+    for pkg in program.pkgs {
+        if blocked.contains(pkg.id) {
+            matched += 1
+            let .Some(pname) = program.names.get_cloned(pkg.id) else { return .None }
+            let _ = out.insert(pname)
+        }
+    }
+    if matched != blocked.len() { return .None }
+    .Some(move out)
+}
+
+/// Whether `id` belongs to the immutable sealed mounted sysroot library (cannot reference
+/// workspace packages). Self-contained local `.Std` builds can also use `LIBRARY_WRITER` at
+/// genesis, so `lib.paths.len() != 0 && lib.rows != 0` ensures only a verified mounted sysroot is
+/// exempted; local workspace packages named `std` (both `.User` and `.Std`) are still traversed.
+priv fn qv2_is_mounted_lib_def(lib: QueryStd, id: blood_core.DefId) -> bool {
+    lib.paths.len() != 0 && lib.rows != 0 && id.hi == blood.query.LIBRARY_WRITER
+        && id.lo != 0 && id.lo <= lib.rows
+}
+
+/// Record `dep` into the blocked-package walk; returns `true` when `dep` hits `blocked_names` or
+/// its binding cannot be resolved.
+priv fn qv2_visit_dep(
+    mut cs: blood.query.QuerySession,
+    lib: QueryStd,
+    dep: blood_core.DefId,
+    blocked_names: Set<str>,
+    mut visited: Set<blood_core.DefId>,
+    mut work: Vec<blood_core.DefId>,
+) -> bool needs { std.sys.Fs } {
+    if !visited.insert(dep) { return false }
+    let .Some(dn) = cs.binding(dep) else { return true }
+    if blocked_names.contains(dn.pkg) { return true }
+    if !qv2_is_mounted_lib_def(lib, dep) { work.push(dep) }
+    false
+}
+
+/// Whether `prog`'s full closed bundle plus transitive non-mounted-library slot targets and
+/// checked `slot_lineages` (catching const-eval calls, including public dot-methods, trait impls,
+/// and local `std` callers) references any package in `blocked_names`, failing closed on missing
+/// bindings, member inputs, or non-literal const cores.
+priv fn qv2_closed_bundle_hits_blocked(
+    mut cs: blood.query.QuerySession,
+    link: blood.query.LinkInputs,
+    prog: blood.query.ClosedBundle,
+    shape: V2BuildShape,
+    lib: QueryStd,
+    blocked_names: Set<str>,
+) -> bool needs { std.sys.Fs } {
+    let ids = build_product_closure_ids(link, prog, shape)
+    let .Some(names) = build_product_resolve_bindings(mut cs, ids.defs.view_of(), link)
+        else { return true }
+    let visited = Set.with_capacity<blood_core.DefId>(ids.defs.len())
+    let work: Vec<blood_core.DefId> = []
+    for i in 0..ids.defs.len() {
+        if blocked_names.contains(names[i].pkg) { return true }
+        let id = ids.defs[i]
+        let _ = visited.insert(id)
+        if !qv2_is_mounted_lib_def(lib, id) { work.push(id) }
+    }
+    for node in link.graph {
+        for lin in node.summary.consts {
+            let dep = blood.query.as_id(lin)
+            if qv2_visit_dep(mut cs, lib, dep, blocked_names, mut visited, mut work) {
+                return true
+            }
+        }
+    }
+    let head: u64 = 0
+    while head < work.len() {
+        let id = work[head]
+        head += 1
+        let member_opt = (try cs.member_at(id)).ok() ?? return true
+        let .Some(member) = move member_opt else { return true }
+        let direct_targets = query_direct_targets(member.form.slots.view_of(), move member.targets)
+        for target in direct_targets {
+            match target {
+                .Follow { lineage } => {
+                    let dep = blood.query.as_id(lineage)
+                    if qv2_visit_dep(mut cs, lib, dep, blocked_names, mut visited, mut work) {
+                        return true
+                    }
+                }
+                .Pinned { .. } => return true
+            }
+        }
+        let check_prod = blood.query.member_product(id, .Check)
+        let raw_opt = (try cs.output_nocache(check_prod, .TypedCore)).ok() ?? return true
+        if raw_opt is .Some(raw) {
+            let .Ok(core) = (try blood.query.decode_answer<blood.query.CheckCore>(raw.view_of()))
+                else { return true }
+            if core.types is blood.query.FrontTypesAnswer.Checked { slot_lineages, .. } {
+                for sl in slot_lineages {
+                    if sl is .Some(lin) {
+                        let dep = blood.query.as_id(lin)
+                        if qv2_visit_dep(mut cs, lib, dep, blocked_names, mut visited, mut work) {
+                            return true
+                        }
+                    }
+                }
+            }
+        } else {
+            let row_opt = (try cs.contract_row(id)).ok() ?? return true
+            if row_opt is .Some(row)
+                && row.sig.node is blood.SigNode.Const { value, .. } && !(value is .Bits)
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Open a disposable empty K2 store in a fresh scratch directory for projected/deferred builds.
+priv fn qv2_open_scratch_store(
+    mut disk: blood.drive_core.Disk, writer: u64, label: str, verb: str,
+    mut out_dir: Option<str>,
+) -> Result<blood.store_v2.Session, str> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let dir = try { blood.drive_core.scratch_work_dir("blood-proj-store")? } catch {
+        blood.drive_core.IoFailed { path, code } => {
+            let why = blood.drive_core.io_code_text(path, code)
+            return .Err("cannot create scratch store: $why")
+        }
+    }
+    let stage = blood.drive.admit.AdmitPolicy.stage(.Cold)
+    let opened = admit_open_store(
+        mut disk, stage, .Some(dir.clone()), "$dir/k2", writer, label, .CreateIfMissing, verb,
+    )
+    match move opened {
+        .Ok(sess) => { out_dir = .Some(move dir); .Ok(move sess) }
+        .Err(err) => {
+            std.os.remove_all(dir) ?? ()
+            let msg = match err {
+                .MissingHead => "missing scratch store head"
+                .WrongBranch => "wrong scratch store branch"
+                .OpenFailed { message } => message
+            }
+            .Err(msg)
+        }
+    }
+}
+
+/// Open the persistent writable store (creating target/db directories when needed and taking any
+/// matching resident session from `daemon`).
+priv fn qv2_open_writable_store(
+    mut daemon: Option<DaemonState>,
+    mut resident: Option<blood.query.ResidentState>,
+    mut res_store: str,
+    res_db: str,
+    res_branch: str,
+    mut disk: blood.drive_core.Disk,
+    policy: blood.drive.admit.AdmitPolicy,
+    db: str,
+    store_dir: str,
+    cache_dir: str,
+    index: blood.query.IndexKind,
+    target_digest: Option<str>,
+    is_build: bool,
+    image: bool,
+    writer: u64,
+    label: str,
+    verb: str,
+    fmt: blood.diag.RenderFormat,
+) -> Result<blood.store_v2.Session, blood.diag.Rendered>
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process }
+{
+    if !policy.is_frozen() && daemon is .Some && resident is .None {
+        res_store = store_dir.clone()
+        resident = daemon_opt_take_store(mut daemon, res_db, res_branch, res_store)
+    }
+    let create_dir: Option<str> = if index is .Selection {
+        .Some(cache_dir.clone())
+    } else {
+        .Some(db.clone())
+    }
+    let euid = blood.drive_core.dir_cache_euid()
+    let target_pin: Option<Qv2TargetDirPin> = if disk.is_system() {
+        if target_digest is .Some(hex) && index is .Selection {
+            let leaf: str = if image { "image" } else { "build" }
+            let pin = try {
+                qv2_open_target_cache_dir_for(db, hex, leaf, .EnsureCreated, euid)?
+            } catch {
+                refusal => return .Err(qv2_host_refused(refusal, fmt, 2))
+            }
+            create_dir = .None
+            move pin
+        } else if target_digest is .Some(_) && is_build {
+            try {
+                qv2_ensure_db_and_cache(db, euid)?
+            } catch {
+                refusal => return .Err(qv2_host_refused(refusal, fmt, 2))
+            }
+            create_dir = .None
+            .None
+        } else {
+            .None
+        }
+    } else { .None }
+    defer { if move target_pin is .Some(pin) { qv2_close_target_dir_pin(move pin) } }
+    let opened = daemon_open_store(
+        mut resident, mut disk, policy, create_dir, store_dir, writer, label,
+        .CreateIfMissing, verb,
+    )
+    let session = match opened {
+        .Ok(value) => value
+        .Err(err) => return .Err(qv2_run_open_err(err, store_dir, fmt))
+    }
+    if target_pin is .Some(pin) {
+        try {
+            qv2_verify_target_dir_pin(pin, cache_dir, store_dir, euid)?
+        } catch {
+            refusal => {
+                daemon_close_resident_opt(mut resident)
+                return .Err(qv2_host_refused(refusal, fmt, 2))
+            }
+        }
+    }
+    .Ok(move session)
+}
+
+/// Open the initial store session before import, deferring persistent creation/reset when an
+/// unfrozen multi-member build may project past an unrelated syntax error.
+priv fn qv2_open_initial_owner(
+    move frozen_owner: Option<blood.store_v2.Session>,
+    mut defer_cold_store: bool,
+    mut defer_backing_reset: bool,
+    mut proj_scratch_dir: Option<str>,
+    mut daemon: Option<DaemonState>,
+    mut resident: Option<blood.query.ResidentState>,
+    mut res_store: str,
+    res_db: str,
+    res_branch: str,
+    mut disk: blood.drive_core.Disk,
+    policy: blood.drive.admit.AdmitPolicy,
+    db: str,
+    store_dir: str,
+    cache_dir: str,
+    index: blood.query.IndexKind,
+    target_digest: Option<str>,
+    is_build: bool,
+    image: bool,
+    writer: u64,
+    label: str,
+    verb: str,
+    fmt: blood.diag.RenderFormat,
+) -> Result<blood.store_v2.Session, blood.diag.Rendered>
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process }
+{
+    if move frozen_owner is .Some(value) { return .Ok(move value) }
+    if defer_cold_store {
+        let sc = qv2_open_scratch_store(mut disk, writer, label, verb, mut proj_scratch_dir)
+        return match move sc {
+            .Ok(sess) => .Ok(move sess)
+            .Err(msg) => .Err(qv2_host_refused(HostRefusal { text: msg }, fmt, 2))
+        }
+    }
+    if defer_backing_reset {
+        let euid = blood.drive_core.dir_cache_euid()
+        let need_pin = disk.is_system() && target_digest is .Some && index is .Selection
+        let target_pin: Option<Qv2TargetDirPin> = if disk.is_system()
+            && target_digest is .Some(hex) && index is .Selection
+        {
+            let leaf: str = if image { "image" } else { "build" }
+            let pin = try {
+                qv2_open_target_cache_dir_for(db, hex, leaf, .VerifyExisting, euid)?
+            } catch {
+                refusal => return .Err(qv2_host_refused(refusal, fmt, 2))
+            }
+            move pin
+        } else { .None }
+        defer { if move target_pin is .Some(pin) { qv2_close_target_dir_pin(move pin) } }
+        if need_pin && target_pin is .None {
+            // Target directory vanished after `admit_has_head`; treat as cold so a replacement
+            // cannot bypass pin verification before `daemon_open_frozen`.
+            defer_backing_reset = false
+            defer_cold_store = true
+            let sc = qv2_open_scratch_store(mut disk, writer, label, verb, mut proj_scratch_dir)
+            return match move sc {
+                .Ok(sess) => .Ok(move sess)
+                .Err(msg) => .Err(qv2_host_refused(HostRefusal { text: msg }, fmt, 2))
+            }
+        }
+        if !policy.is_frozen() && daemon is .Some {
+            res_store = store_dir.clone()
+            resident = daemon_opt_take_store(mut daemon, res_db, res_branch, res_store)
+        }
+        // Use `daemon_open_frozen` so a concurrent removal of `HEAD` cannot race into
+        // `initialize_atomic` and create a persistent head before projection is decided.
+        let opened = daemon_open_frozen(mut resident, store_dir, writer, label)
+        if opened is .Ok {
+            if target_pin is .Some(pin) {
+                try {
+                    qv2_verify_target_dir_pin(pin, cache_dir, store_dir, euid)?
+                } catch {
+                    refusal => {
+                        daemon_close_resident_opt(mut resident)
+                        return .Err(qv2_host_refused(refusal, fmt, 2))
+                    }
+                }
+            }
+            return match move opened {
+                .Ok(sess) => .Ok(move sess)
+                .Err(err) => .Err(qv2_run_open_err(err, store_dir, fmt))
+            }
+        }
+        if !(opened is .Err(.MissingHead)) {
+            return match move opened {
+                .Ok(sess) => .Ok(move sess)
+                .Err(err) => .Err(qv2_run_open_err(err, store_dir, fmt))
+            }
+        }
+        defer_backing_reset = false
+        defer_cold_store = true
+        let sc = qv2_open_scratch_store(mut disk, writer, label, verb, mut proj_scratch_dir)
+        return match move sc {
+            .Ok(sess) => .Ok(move sess)
+            .Err(msg) => .Err(qv2_host_refused(HostRefusal { text: msg }, fmt, 2))
+        }
+    }
+    qv2_open_writable_store(
+        mut daemon, mut resident, mut res_store, res_db, res_branch, mut disk, policy,
+        db, store_dir, cache_dir, index, target_digest, is_build, image, writer, label, verb, fmt,
+    )
+}
+
 /// Artifact cache policy and whether a build uses the private `<target_root>/image/cursor` lane.
 /// Shared by [[qv2_run_in_resident_body]] and [[run_cursor_lock_key]] so `blood run` locks the
 /// exact cursor lane its build will open.
@@ -493,8 +998,15 @@ priv fn qv2_select_image_lane(
     (cache, image)
 }
 
-priv fn qv2_run_in(raw_inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, build_resolved: bool) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
-    qv2_run_in_with(raw_inv, root, mut lib, identity, mut prof, Qv2RunOpts { build_resolved })?
+priv fn qv2_run_in(
+    raw_inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity,
+    mut prof: blood.drive_core.RunProfile, build_resolved: bool,
+    build_manifest_origin: BuildManifestOrigin = .Unset,
+) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process }
+    fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused }
+{
+    let opts = Qv2RunOpts { build_resolved, build_manifest_origin: build_manifest_origin.clone() }
+    qv2_run_in_with(raw_inv, root, mut lib, identity, mut prof, opts)?
 }
 
 priv fn qv2_run_in_with(raw_inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, opts: Qv2RunOpts) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
@@ -603,11 +1115,15 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     defer { let _ = blood.drive_core.finish_span(mut prof, phase) }
     let fmt = inv.format
     let bdisk = blood.drive_core.system_disk()
+    let build_manifest_origin = opts.build_manifest_origin.clone()
     if !opts.build_resolved && inv.cmd is .Build { .. } {
         let start = cli_build_launch_dir(mut bdisk, root)
-        match qv2_resolve_build_cmd(mut bdisk, root, inv.cmd, start) {
-            Result.Ok { value } => { inv = CliInvocation { cmd: value, ..inv } }
-            Result.Err { error } => return cli_usage_refusal(error, fmt)
+        match qv2_resolve_build_cmd_with_dir(mut bdisk, root, inv.cmd, start) {
+            .Ok((value, origin)) => {
+                inv = CliInvocation { cmd: value, ..inv }
+                build_manifest_origin = origin
+            }
+            .Err(error) => return cli_usage_refusal(error, fmt)
         }
     }
     let cmd = match qv2_normalize_cmd(mut bdisk, root, inv.cmd) {
@@ -901,61 +1417,30 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         label = blood.query.IMAGE_BRANCH
         stat_path = "${request.cache_dir}/sources.stat"
     }
-    if !policy.is_frozen() && daemon is .Some {
-        res_store = store_dir.clone()
-        resident = daemon_opt_take_store(mut daemon, res_db, res_branch, res_store)
+    let can_defer_build_store = frozen_owner is .None && !policy.is_frozen()
+        && cmd is .Build && program.member_dirs.len() >= 2 && capture.faults.len() == 0
+        && !(qv2_check_retry(disk, root, cmd, policy) is .Disabled)
+    let real_has_head = if can_defer_build_store {
+        match move admit_has_head(store_dir) { .Ok(v) => v, .Err(_) => true }
+    } else { true }
+    let defer_cold_store = can_defer_build_store && !real_has_head
+    let defer_backing_reset = can_defer_build_store && real_has_head
+    let proj_scratch_dir: Option<str> = .None
+    defer {
+        if move proj_scratch_dir is .Some(d) { std.os.remove_all(d) ?? () }
     }
-    // A cold K2 store is created under the driver's own database directory, which this verb
-    // owns because the shadow path never opens the legacy store.
-    let owner = match move frozen_owner {
-        .Some(value) => value
-        .None => {
-            let create_dir: Option<str> = if request.index is .Selection {
-                .Some(request.cache_dir.clone())
-            } else {
-                .Some(db.clone())
-            }
-            let euid = blood.drive_core.dir_cache_euid()
-            let target_pin: Option<Qv2TargetDirPin> = if disk.is_system() {
-                if target_digest is .Some(hex) && request.index is .Selection {
-                    let leaf: str = if image { "image" } else { "build" }
-                    let pin = try {
-                        qv2_open_target_cache_dir_for(db, hex, leaf, .EnsureCreated, euid)?
-                    } catch {
-                        refusal => return qv2_host_refused(refusal, fmt, 2)
-                    }
-                    create_dir = .None
-                    move pin
-                } else if target_digest is .Some(_) && cmd is .Build { .. } {
-                    try {
-                        qv2_ensure_db_and_cache(db, euid)?
-                    } catch {
-                        refusal => return qv2_host_refused(refusal, fmt, 2)
-                    }
-                    create_dir = .None
-                    .None
-                } else {
-                    .None
-                }
-            } else { .None }
-            defer { if move target_pin is .Some(pin) { qv2_close_target_dir_pin(move pin) } }
-            let opened = daemon_open_store(mut resident, mut disk, policy, create_dir, store_dir, writer, label, .CreateIfMissing, inv.verb)
-            let session = match opened {
-                .Ok(value) => value
-                .Err(err) => return qv2_run_open_err(err, store_dir, fmt)
-            }
-            if target_pin is .Some(pin) {
-                try {
-                    qv2_verify_target_dir_pin(pin, request.cache_dir, store_dir, euid)?
-                } catch {
-                    refusal => {
-                        daemon_close_resident_opt(mut resident)
-                        return qv2_host_refused(refusal, fmt, 2)
-                    }
-                }
-            }
-            move session
-        }
+    // A cold K2 store is created under the driver's own database directory, unless an unfrozen
+    // multi-member build may project past an unrelated syntax error; in that case import against a
+    // disposable scratch store first so a projected build never creates or resets persistent HEADs.
+    let opened_owner = qv2_open_initial_owner(
+        move frozen_owner, mut defer_cold_store, mut defer_backing_reset, mut proj_scratch_dir,
+        mut daemon, mut resident, mut res_store, res_db, res_branch, mut disk, policy,
+        db, store_dir, request.cache_dir, request.index, target_digest, cmd is .Build,
+        image, writer, label, inv.verb, fmt,
+    )
+    let owner = match move opened_owner {
+        .Ok(sess) => move sess
+        .Err(rendered) => return rendered
     }
     request.scope = qv2_scope(cmd, program, lib.packages, request.upstream)
     qv2_pkg_parameters(program.names, capture.delta.pkgs, lib.packages, mut request)
@@ -966,7 +1451,9 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         qv2_put_resident_session(mut resident, move owner)
         return out
     }
-    if !script_default_ns && !borrowed && policy.store_cap() is .Some(scap) {
+    if !defer_cold_store && !defer_backing_reset
+        && !script_default_ns && !borrowed && policy.store_cap() is .Some(scap)
+    {
         let can_stage_scoped = request.index is .BranchGreen
             && cmd is .Check { names, .. } && names.len() != 0
             && qv2_root_matches_recorded(mut disk, db, branch, root)
@@ -1084,6 +1571,9 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         fallback_ns += blood.drive_core.advance_span(mut prof, mut phase, .Stage)
     }
     if patch is .None {
+        let prev_lib_frozen = lib.frozen
+        if defer_cold_store || defer_backing_reset { lib.frozen = true }
+        defer { lib.frozen = prev_lib_frozen }
         patch = lib.overlay(mut disk, root, std_cache, cmd, mut owner, capture.delta, workers, program.names, mut decls, mut sites, capture.test_paths)
         if patch is .Some { admit_path = "overlay" }
     }
@@ -1099,7 +1589,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
             qv2_sub_end(mut prof, blood.drive_core.ProfileStage.FallbackFullStage, full_t0)
             blood.drive_core.advance_span(mut prof, mut phase, .Render)
             let out = qv2_refusal_for(fault, owner.owner(), mut capture, request, fmt, inv.errors, opts.script_source)
-            if !(fault is .Query(_)) {
+            if !(fault is .Query(_)) && !defer_cold_store {
                 qv2_put_resident_session(mut resident, move owner)
             }
             return out
@@ -1108,9 +1598,203 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         staged_edit = qv2_edited_from_staged(db, pre_edit_pin, request, sites)
         result
     }
-    // A path-only retry must never publish the original workspace index or seed its head.
-    let projected = projection is .Projected(_)
+    // A projected retry must never publish the original workspace index or seed its head;
+    // projected builds also stay strictly read-only, scratch-cached, and off the resident store.
+    let projected = projection is .Projected
+    let projected_build = projected && cmd is .Build
+    let orig_mode = request.mode
+    let orig_pin = owner.owner()
+    let held_resident: Option<blood.query.ResidentState> = .None
+    defer {
+        let back = std.mem.replace<Option<blood.query.ResidentState>>(mut held_resident, .None)
+        if projected_build { resident = move back }
+    }
     if projected { checkout = .None; scoped_checkout = .None }
+    if projected_build {
+        if !defer_cold_store {
+            // `qv2_import_checkout` left `owner` untouched; return it to `resident` and park
+            // `held_resident` immediately so even a scratch-open or re-import failure restores it.
+            qv2_put_resident_session(mut resident, move owner)
+            held_resident = std.mem.replace<Option<blood.query.ResidentState>>(mut resident, .None)
+            let sc = qv2_open_scratch_store(
+                mut disk, writer, label, inv.verb, mut proj_scratch_dir,
+            )
+            owner = match move sc {
+                .Ok(sess) => move sess
+                .Err(msg) => return qv2_host_refused(HostRefusal { text: msg }, fmt, 2)
+            }
+            if orig_pin.generation.value != 0 {
+                decls = []
+                sites = ImportSites {}
+                let imp_res = try import_query_edits(
+                    mut owner, lib, capture.delta, rule, [], workers, program.names,
+                    mut decls, mut sites, capture.test_paths,
+                )
+                match move imp_res {
+                    .Ok(edits) => { imported = move edits }
+                    .Err(_) => {
+                        let ft = match projection { .Projected(t) => t, .Complete => "" }
+                        return qv2_projected_refusal(
+                            mut capture, orig_pin, request, orig_mode, fmt, inv.errors,
+                            opts.script_source, ft,
+                        )
+                    }
+                }
+            }
+        }
+        use_stats = false
+        read_stats = false
+        staged_edit = false
+        request.checkout = .None
+        request.catalog = .None
+        request.cache_dir = ""
+        request.borrow_dir = .None
+        request.mode = .Cold
+        product = BuildProduct {}
+        cache = .Scratch
+        build = false
+        image = false
+    } else if defer_cold_store {
+        let real_sess = match qv2_open_writable_store(
+            mut daemon, mut resident, mut res_store, res_db, res_branch, mut disk, policy,
+            db, store_dir, request.cache_dir, request.index, target_digest, true,
+            image, writer, label, inv.verb, fmt,
+        ) {
+            .Ok(sess) => move sess
+            .Err(rendered) => return rendered
+        }
+        owner = move real_sess
+        if std.mem.replace<Option<str>>(mut proj_scratch_dir, .None) is .Some(d) {
+            std.os.remove_all(d) ?? ()
+        }
+        if !script_default_ns && !borrowed && policy.store_cap() is .Some(scap)
+            && (accept_head || request.index is .Selection)
+        {
+            let reset = admit_reset_stale_backing(
+                scap, policy, mut owner, request.upstream,
+                writer, label, inv.verb, request.sync,
+            )
+            if reset is .Changed || reset is .Uncertain {
+                daemon_close_resident_opt(mut resident)
+            }
+        }
+        if owner.owner().generation.value != 0 {
+            lib.load(mut disk, std_cache)?
+            decls = []
+            sites = ImportSites {}
+            let imp_res = try import_query_edits(
+                mut owner, lib, capture.delta, rule, [], workers, program.names,
+                mut decls, mut sites, capture.test_paths,
+            )
+            match move imp_res {
+                .Ok(edits) => { imported = move edits }
+                .Err(fault) => {
+                    return qv2_refusal_for(
+                        fault, owner.owner(), mut capture, request, fmt, inv.errors,
+                        opts.script_source,
+                    )
+                }
+            }
+        }
+        pre_edit_pin = blood.query.CacheStamp.of(owner)
+    } else if defer_backing_reset {
+        owner.set_owner_label(inv.verb)
+        if disk.is_system() && target_digest is .Some(_) && !(request.index is .Selection) {
+            try {
+                qv2_ensure_db_and_cache(db, blood.drive_core.dir_cache_euid())?
+            } catch {
+                refusal => return qv2_host_refused(refusal, fmt, 2)
+            }
+        }
+        if !script_default_ns && !borrowed && policy.store_cap() is .Some(scap)
+            && (accept_head || request.index is .Selection)
+        {
+            let reset = admit_reset_stale_backing(
+                scap, policy, mut owner, request.upstream,
+                writer, label, inv.verb, request.sync,
+            )
+            if reset is .Changed || reset is .Uncertain {
+                daemon_close_resident_opt(mut resident)
+            }
+            if reset is .Changed {
+                if capture.omitted.len() != 0 {
+                    capture = query_v2_capture_profiled(
+                        mut disk, root, program, mut stats, false, mut prof,
+                    )
+                    if opts.script_source is .Some(s) {
+                        script_source_apply_default_ns(s, mut capture)
+                    }
+                    if capture.faults.len() != 0 {
+                        let faults = std.mem.replace<Vec<blood.ingest.LocatedFault>>(
+                            mut capture.faults, [],
+                        )
+                        return qv2_refusal_for(
+                            .Rejected(move faults), owner.owner(), mut capture, request, fmt,
+                            inv.errors, opts.script_source,
+                        )
+                    }
+                    checkout = .None
+                    scoped_checkout = .None
+                    request.checkout = .None
+                    request.catalog = .None
+                    qv2_reset_pkg_parameters(program, capture.delta.pkgs, lib.packages, mut request)
+                    if read_stats {
+                        checkout = checkout_index(
+                            lib.key, capture.delta, capture.digests, program.files.view_of(),
+                            program.names, request, cmd, root,
+                        )
+                        if checkout is .Some(ix) {
+                            let digest = checkout_digest(ix)
+                            if use_stats { request.checkout = .Some(digest) }
+                            else { scoped_checkout = .Some(digest) }
+                        }
+                    }
+                    product.slot = .None
+                    product.key = .None
+                    if build || image {
+                        let content = checkout_content_digest(
+                            lib.key, capture.delta, capture.digests, program,
+                        )
+                        if build_product_key(disk, inv, root, lib, identity, request, content)
+                            is .Some((slot, key))
+                        {
+                            product.slot = .Some(slot)
+                            product.key = .Some(key)
+                        }
+                    }
+                }
+                decls = []
+                sites = ImportSites {}
+                let overlay_ops = lib.overlay(
+                    mut disk, root, std_cache, cmd, mut owner, capture.delta, workers,
+                    program.names, mut decls, mut sites, capture.test_paths,
+                )
+                if move overlay_ops is .Some(edits) {
+                    imported = move edits
+                    admit_path = "overlay"
+                } else {
+                    lib.load(mut disk, std_cache)?
+                    decls = []
+                    sites = ImportSites {}
+                    let imp_res = try import_query_edits(
+                        mut owner, lib, capture.delta, rule, [], workers, program.names,
+                        mut decls, mut sites, capture.test_paths,
+                    )
+                    match move imp_res {
+                        .Ok(edits) => { imported = move edits }
+                        .Err(fault) => {
+                            return qv2_refusal_for(
+                                fault, owner.owner(), mut capture, request, fmt, inv.errors,
+                                opts.script_source,
+                            )
+                        }
+                    }
+                }
+                staged_edit = false
+                pre_edit_pin = blood.query.CacheStamp.of(owner)
+            }
+        }
+    }
     let records = imported.len() + sites.library.records()
     if blood.drive_core.env_text("BLOOD_QUERY_PROFILE") == "1" {
         provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("admit verb=$verb path=$admit_path edits=$records") }
@@ -1241,11 +1925,20 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     // while the catalog is still in hand: both travel in the packed target, so the link cone and the
     // seal answer exactly the roots and state contract this checkout was asked for.
     let shape = try { qv2_build_shape(mut owner, decls, program, cmd)? } catch {
-        HostRefusal { text, reason } => return qv2_host_refused(HostRefusal { text, reason }, fmt, 1u8)
+        HostRefusal { text, reason } => {
+            if projection is .Projected(fault_text) && cmd is .Build {
+                return qv2_projected_refusal(
+                    mut capture, orig_pin, request, orig_mode, fmt, inv.errors,
+                    opts.script_source, fault_text,
+                )
+            }
+            return qv2_host_refused(HostRefusal { text, reason }, fmt, 1u8)
+        }
     }
     let closed = if sites.reuse is .Some((_, runtime)) { blood.query.CloseTarget { runtime: runtime.clone(), ..target } }
         else if sites.library.catalog is .Some(c) { blood.query.CloseTarget { runtime: c.runtime.clone(), ..target } }
         else { qv2_runtime(mut owner, decls, target) }
+    if projected_build { closed.dev_image = false }
     closed.exports = shape.exports.clone()
     closed.state = shape.state
     request.parameters.insert(key, blood_core.packed(closed))
@@ -1312,21 +2005,43 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     }
     if cmd is .Build || (cmd is .Check { names, .. } && names.len() != 0) {
         selected = try { qv2_host_roots(mut disk, root, mut owner, mut request, cmd, decls, shape)? }
-            catch { HostRefusal { text, reason } => return qv2_host_refused(HostRefusal { text, reason }, fmt, 1u8) }
+            catch {
+                HostRefusal { text, reason } => {
+                    if projection is .Projected(fault_text) && cmd is .Build {
+                        return qv2_projected_refusal(
+                            mut capture, orig_pin, request, orig_mode, fmt, inv.errors,
+                            opts.script_source, fault_text,
+                        )
+                    }
+                    return qv2_host_refused(HostRefusal { text, reason }, fmt, 1u8)
+                }
+            }
     }
-    if !sites.registry_is_subset && sites.reuse is .Some((reuse_key, _)) &&
+    if projected_build { request.cache_dir = "" }
+    if projection is .Projected(fault_text) && cmd is .Build &&
+        qv2_build_hits_blocked(
+            disk, root, program, decls, selected, shape, build_manifest_origin, cmd,
+            capture.projected_blocked,
+        )
+    {
+        return qv2_projected_refusal(
+            mut capture, orig_pin, request, orig_mode, fmt, inv.errors, opts.script_source,
+            fault_text,
+        )
+    }
+    if !projected && !sites.registry_is_subset && sites.reuse is .Some((reuse_key, _)) &&
         cmd is .Check { names, .. } && names.len() != 0 && policy.write_cap() is .Some(wcap)
     {
         qv2_scoped_decls_write(wcap, cache_root, reuse_key, sites.reuse_slot, [qv2_target(root, arg) for arg in names], decls)
     }
-    if request.index is .BranchGreen && cmd is .Build {
+    if request.index is .BranchGreen && cmd is .Build && !projected_build {
         request.cache_dir = "$target_root/selected-build"
         if request.mode is .Incremental { request.borrow_dir = .Some(cache_root.clone()) }
     } else if request.index is .BranchGreen && request.mode is .Incremental &&
         cmd is .Check { names, .. } && names.len() != 0 && request.cache_dir != cache_root {
         request.borrow_dir = .Some(cache_root.clone())
     }
-    if !inv.frozen {
+    if !inv.frozen && !projected_build {
         let is_sys_cross = disk.is_system() && target_digest is .Some(_)
         if is_sys_cross && target_digest is .Some(hex) && request.index is .BranchGreen && cmd is .Build { .. } {
             try {
@@ -1444,7 +2159,9 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         .Some(qv2_lazy_paths_from_decls(std.mem.replace<Vec<V2Decl>>(mut decls, []), changed, lib))
     } else { .None }
     let catalog: Option<CatalogImage> = .None
-    if (use_stats && checkout is .Some && !borrowed) || accept_head || can_stage_catalog {
+    if !projected_build
+        && ((use_stats && checkout is .Some && !borrowed) || accept_head || can_stage_catalog)
+    {
         let table = if sites.reuse is .Some((key, _)) {
             let staged_bytes = move sites.reuse_bytes
             sites.reuse_bytes = .None
@@ -1465,23 +2182,29 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     // partial edit may still need other files from the same observation.
     decls = []
     capture.delta.ops = []
+    if !projected_build {
+        capture.projected_fault = .None
+        capture.projected_delta = .None
+        capture.projected_digests = []
+    }
     let select_ns = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
     let pending = PendingCatalog {}
     let pending_lock: Option<std.os.Fd> = .None
     let pending_cap: Option<blood.drive.admit.CertifyCap> =
-        if accept_head { policy.certify_cap() } else { .None }
+        if accept_head && !projected_build { policy.certify_cap() } else { .None }
     let pending_dir = if pending_cap is .Some(_) { request.cache_dir.clone() } else { "" }
     let pending_domains = request.domains
     let pending_ban = request.ban
     let pending_clock: PendingClock =
         if blood.drive_core.RunProfile.record_sub_stages(prof) { .On } else { .Off }
+    let inspect_only = inv.frozen || projected_build
     let evaluated: Result<blood.query.QuerySession, blood.query.QueryFault> =
         match std.mem.replace<Option<blood.query.ResidentState>>(mut resident, .None) {
         .Some(st) => {
             let r = move st
             let res: Result<blood.query.QuerySession, blood.query.QueryFault> = try {
                 // `--frozen` judges the snapshot read-only: no seal, verdict or cache record is written.
-                if inv.frozen {
+                if inspect_only {
                     Result<blood.query.QuerySession, blood.query.QueryFault>.Ok { value: blood.query.QuerySession.inspect_resident(mut r, move owner, request)? }
                 } else {
                     let checked = if pending_cap is .Some(ccap) {
@@ -1506,7 +2229,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         }
         .None => try {
             // `--frozen` judges the snapshot read-only: no seal, verdict or cache record is written.
-            if inv.frozen {
+            if inspect_only {
                 Result<blood.query.QuerySession, blood.query.QueryFault>.Ok { value: blood.query.QuerySession.inspect(move owner, request)? }
             } else {
                 let checked = if pending_cap is .Some(ccap) {
@@ -1543,11 +2266,20 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     }
     admit_close_staged_lock(move pending_lock)
     let cs_guard = Qv2SessionGuard {}
-    if cs.is_clean() { if policy.store_cap() is .Some(scap) { admit_remember_root(scap, mut disk, db, branch, root) } }
+    if cs.is_clean() && !projected_build {
+        if policy.store_cap() is .Some(scap) {
+            admit_remember_root(scap, mut disk, db, branch, root)
+        }
+    }
     let fence_matches = cs.result.owner == cs.result.evaluated.fence
     let wcap: Option<blood.drive.admit.WriteCap> = if cs.is_clean() && use_stats && !borrowed { policy.write_cap() } else { .None }
-    let cert = policy.certify(blood.drive.admit.CertCriteria { clean: cs.is_clean(), workspace_roots: accept_head, fence_matches })
-    let publish_staged = can_stage_catalog && cs.is_clean() && fence_matches && cs.result.evaluated == staged_pin && !policy.is_frozen()
+    let cert = if projected_build { Option<blood.drive.admit.CertProof>.None } else {
+        policy.certify(blood.drive.admit.CertCriteria {
+            clean: cs.is_clean(), workspace_roots: accept_head, fence_matches,
+        })
+    }
+    let publish_staged = !projected_build && can_stage_catalog && cs.is_clean()
+        && fence_matches && cs.result.evaluated == staged_pin && !policy.is_frozen()
     let next = if wcap is .Some || cert is .Some || publish_staged { blood.drive_core.ProfileStage.CheckoutPublish } else { blood.drive_core.ProfileStage.Render }
     let publish_ns: u64 = 0
     let engine = cs.result.stats
@@ -1601,6 +2333,14 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
             std.sys.Stdio.eprintln("ns discover=$discover_ns read=$read_ns open_index=$open_ns import=$import_ns prepare=$prepare_ns select_catalog=$select_ns dispatch=$dispatch_ns checkout_publish=${seed_publish_ns + publish_ns} wave=${s.wave_ns} commit=${seed_commit_ns + s.commit_ns} install=${s.install_ns}")
         }
     }
+    if projection is .Projected(fault_text) && projected_build && !cs.is_clean() {
+        let out = qv2_projected_refusal(
+            mut capture, orig_pin, request, orig_mode, fmt, inv.errors, opts.script_source,
+            fault_text,
+        )
+        qv2_return_query_session(move cs_guard, mut resident, move cs)
+        return out
+    }
     if cmd is .Build && cs.is_clean() {
         let lazy = if demand is .LazySource {
             if sites.reuse is .Some((cat_key, _)) && checkout is .Some(ix) {
@@ -1623,6 +2363,20 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         // decode the same `.LinkInputs` facet a second time; dropped on every early return and
         // immediately after consumption / before emission inside `qv2_artifacts`.
         let prefetched_links = Map.new<blood_core.Product, blood.query.LinkInputs>()
+        let blocked_pkgs = Set.new<str>()
+        if projection is .Projected(fault_text) && projected_build {
+            match qv2_blocked_pkg_names(program, capture.projected_blocked) {
+                .Some(names) => { blocked_pkgs = move names }
+                .None => {
+                    let out = qv2_projected_refusal(
+                        mut capture, orig_pin, request, orig_mode, fmt, inv.errors,
+                        opts.script_source, fault_text,
+                    )
+                    qv2_return_query_session(move cs_guard, mut resident, move cs)
+                    return out
+                }
+            }
+        }
         if lazy.active && selected.len() != 0 {
             let need = Set.new<blood_core.DefName>()
             for sel_root in selected {
@@ -1686,6 +2440,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
             digests: capture.digests
             emit_retention: opts.emit_retention
             output_mode: opts.output_mode
+            blocked_pkgs
         }
         product.cc_capture = opts.cc_capture
         let built = try qv2_artifacts(mut cs, artifacts_env, mut sites, mut lazy, mut disk, mut prof, mut phase, mut product, move prefetched_links)
@@ -1699,6 +2454,15 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         }
         blood.drive_core.advance_span(mut prof, mut phase, .Render)
         match move built {
+            .Ok(.Blocked) => {
+                let ft = match projection { .Projected(t) => t, .Complete => "" }
+                let out = qv2_projected_refusal(
+                    mut capture, orig_pin, request, orig_mode, fmt, inv.errors,
+                    opts.script_source, ft,
+                )
+                qv2_return_query_session(move cs_guard, mut resident, move cs)
+                return out
+            }
             .Err(reason) => {
                 qv2_return_query_session(move cs_guard, mut resident, move cs)
                 return qv2_host_refused(reason, fmt, 1u8)
