@@ -21,7 +21,7 @@ It lives outside root `workspace.blood` (registered as `status: "planned"` in `b
   - `anon_inode:[io_uring]` counts populate `uring_fds`; `anon_inode:[eventpoll]` counts populate `epoll_fds`; `VmHWM` from `/proc/<pid>/status` populates `peak_rss_mib`.
   - The server must still be alive (not exited or zombie), `/proc/<pid>/fd` must be readable, and `uring_fds + epoll_fds` must be at least `--shards`; otherwise the trial is marked `unknown` or `partial` and fails (never `fallback`): `status: "parity_failed"` if a parity mismatch was also observed, and `status: "error"` otherwise.
   - A `poll` trial that opens any `io_uring` descriptor or fewer than `--shards` `eventpoll` descriptors fails: `status: "parity_failed"` if a parity mismatch was also observed, and `status: "error"` otherwise.
-  - A verified `uring` trial that does not run purely on `io_uring` (`uring_fds < shards` or `epoll_fds > 0`) is reported honestly as `status: "fallback"` (and fails with `fallback_error` when listed in `--require-uring`, whose entries must be a subset of `--workloads`). Before `#2942` lands, `http_exchange` and `http_worker` both stay on `epoll` and serve as a direct control measuring any overhead from `Net.PollOnly`.
+  - A verified `uring` trial that does not run purely on `io_uring` (`uring_fds < shards` or `epoll_fds > 0`) is reported honestly as `status: "fallback"` (and fails with `fallback_error` when listed in `--require-uring`, whose entries must be a subset of `--workloads`).
 
 ## Build, check, and run
 
@@ -35,17 +35,17 @@ sh bench/io-uring/build.sh test
 BLOOD_CPU=x86-64-v3 sh bench/io-uring/build.sh
 
 # Quick smoke run (2 paired ABBA rounds per workload)
-sh bench/io-uring/run.sh --tier smoke --require-uring http_app,grpc_unary
+sh bench/io-uring/run.sh --tier smoke --require-uring all
 
 # Standard pinned run on a quiet 8-core Linux host (6 paired ABBA rounds)
 sh bench/io-uring/run.sh --tier standard \
   --server-cpus 0-3 --client-cpus 4-7 \
   --check-quiet --max-load 0.5 \
-  --require-uring http_app,grpc_unary \
+  --require-uring all \
   --out bench/io-uring/out/run.json
 ```
 
-Pass `--require-uring all` once `http_exchange` and `http_worker` are wired onto `io_uring` (`#2942`). For single-reactor `http_app`, `http_exchange`, and `grpc_unary`, pin `--server-cpus 0` and `--client-cpus 4-7`; for `http_worker`, give the server enough cores for the reactor plus `--workers` (for example `--server-cpus 0-3 --workers 2`).
+All four workloads use `io_uring` on Linux when available; pass `--require-uring all` to fail if any workload falls back to `epoll`. For single-reactor `http_app`, `http_exchange`, and `grpc_unary`, pin `--server-cpus 0` and `--client-cpus 4-7`; for `http_worker`, give the server enough cores for the reactor plus `--workers` (for example `--server-cpus 0-3 --workers 2`).
 
 ## Fairness and parity
 
