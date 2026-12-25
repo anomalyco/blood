@@ -278,6 +278,14 @@ priv const ARRAY_DERIVE_DEPTH_CAP: u64 = 32
 /// built-in type in `derive_default`, keeping generated AST size and expansion work bounded.
 priv const DEFAULT_ARRAY_EXPAND_CAP: u64 = 256
 
+/// Maximum total fixed-size array layers unwrapped across all fields of one `derive_default` item,
+/// bounding `.Repeat` and singleton-layer AST construction under `@budget(max_steps: 500000)`.
+priv const DEFAULT_ARRAY_LAYER_CAP: u64 = 512
+
+/// Aggregate probe/scan budget for `default_has_impl` when `s.types.len() > TAG_TY_CACHE_CAP` (so
+/// `impl_mask_for` is empty), refusing cleanly on excessive lookup work.
+priv const DEFAULT_IMPL_PROBE_BUDGET: u64 = 16384
+
 priv fn ty_has_impl_in(s: std.meta.Schema, mask: buf<u8>, ty: std.meta.Ty) -> bool {
     if ty.id < mask.len() {
         mask.get(ty.id) != 0u8
@@ -286,31 +294,21 @@ priv fn ty_has_impl_in(s: std.meta.Schema, mask: buf<u8>, ty: std.meta.Ty) -> bo
     }
 }
 
-/// First element type implementing `s.trait_def` beneath at most `ARRAY_DERIVE_DEPTH_CAP`
-/// fixed-size array layers, or `.None` when `ty` is not such an array.
-priv fn array_ty_leaf_in(
-    s: std.meta.Schema,
-    mask: buf<u8>,
-    ty: std.meta.Ty,
-) -> std.Option<std.meta.Ty> {
-    let cur = ty
-    for _ in 0..ARRAY_DERIVE_DEPTH_CAP {
-        if cur.id >= s.types.len() { return .None }
-        match s.types[cur.id] {
-            .Array { elem, .. } => {
-                if ty_has_impl_in(s, mask, elem) { return .Some(elem) }
-                cur = elem
-            },
-            _ => return .None,
-        }
-    }
-    .None
-}
-
 /// Whether `ty` is a (possibly nested) fixed-size array `[T; N]` whose inner element type
 /// implements `s.trait_def`, within `ARRAY_DERIVE_DEPTH_CAP`.
 priv fn array_ty_supported_in(s: std.meta.Schema, mask: buf<u8>, ty: std.meta.Ty) -> bool {
-    array_ty_leaf_in(s, mask, ty) is .Some
+    let cur: std.meta.Ty = ty
+    for _: u64 in 0..ARRAY_DERIVE_DEPTH_CAP {
+        if cur.id >= s.types.len() { return false }
+        match s.types[cur.id] {
+            std.meta.TyNode.Array { elem, .. } => {
+                if ty_has_impl_in(s, mask, elem) { return true }
+                cur = elem
+            },
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Whether `f` should derive element-wise through a `TailLoop` rather than a direct trait call:
@@ -807,81 +805,87 @@ priv enum DefaultArrayMode {
     Expand,
 }
 
-priv fn mark_copy_stack_false(mut memo: buf<u8>, stack: std.Vec<u64>) {
-    for i in 0..stack.len() {
-        let entry = stack[i]
-        if (entry & 1) != 0 {
-            memo.set(entry >> 1, 1)
+/// Checks `s.implemented` membership for `derive_default` arrays via `mask` when available, else a
+/// lazily built one-pass `O(1)` bitset covering IDs below `TAG_TY_CACHE_CAP * 64` (262,144; fixed
+/// `TAG_TY_CACHE_CAP` `u64` words, independent of `s.types.len()` and collision-free), or a
+/// `budget`-bounded linear scan for IDs at or above that range or when `s.implemented` exceeds
+/// `TAG_TY_CACHE_CAP`.
+priv fn default_has_impl(
+    s: std.meta.Schema,
+    mask: buf<u8>,
+    mut bits: buf<u64>,
+    mut budget: u64,
+    field: str,
+    ty: std.meta.Ty,
+) -> bool fails { std.meta.Refused } {
+    if ty.id < mask.len() { return mask.get(ty.id) != 0 }
+    let n_imp = s.implemented.items.len()
+    if n_imp == 0 { return false }
+    let w = ty.id >> 6
+    if w < TAG_TY_CACHE_CAP && n_imp <= TAG_TY_CACHE_CAP {
+        if bits.len() == 0 {
+            bits = std.buf.filled<u64>(TAG_TY_CACHE_CAP, 0)
+            for i in 0..n_imp {
+                let id = s.implemented.items.get(i).id
+                let iw = id >> 6
+                if iw < TAG_TY_CACHE_CAP {
+                    bits.set(iw, bits.get(iw) | (1u64 << (id & 63)))
+                }
+            }
         }
+        return (bits.get(w) & (1u64 << (ty.id & 63))) != 0
     }
+    for i in 0..n_imp {
+        if budget == 0 {
+            fail std.meta.Refused {
+                field: field.clone(),
+                reason: "array default exceeded the impl lookup budget; write `Default` by hand",
+            }
+        }
+        budget -= 1
+        if s.implemented.items.get(i).id == ty.id { return true }
+    }
+    false
 }
 
-/// Whether `ty` is unconditionally `Copy` from its built-in shape (unit, bool, scalar, SIMD, and
-/// fixed arrays or tuples thereof), matching `compiler/own/types/`. Memoizes per `Ty.id` in `memo`
-/// (0 unvisited, 1 false, 2 true, 3 active) up to `TAG_TY_CACHE_CAP` so DAG tuples stay linear.
-priv fn ty_is_builtin_copy(s: std.meta.Schema, ty: std.meta.Ty, mut memo: buf<u8>) -> bool {
-    let n = s.types.len()
-    if ty.id >= n { return false }
-    if s.types[ty.id] is .Unit | .Bool | .Scalar | .Simd { return true }
-    if n > TAG_TY_CACHE_CAP { return false }
-    if memo.len() == 0 { memo = std.buf.filled<u8>(n, 0) }
-    let cached = memo.get(ty.id)
-    if cached != 0 { return cached == 2 }
-    let stack: std.Vec<u64> = [ty.id << 1]
-    while (try stack.pop()).ok() is .Some(entry) {
-        let id = entry >> 1
-        if (entry & 1) != 0 {
-            memo.set(id, 2)
-            continue
+/// First element type implementing `s.trait_def` beneath at most `ARRAY_DERIVE_DEPTH_CAP` array
+/// layers, charging each unwrapped layer to `layer_budget`.
+priv fn default_array_leaf(
+    s: std.meta.Schema,
+    mask: buf<u8>,
+    mut bits: buf<u64>,
+    mut impl_budget: u64,
+    mut layer_budget: u64,
+    field: str,
+    ty: std.meta.Ty,
+) -> std.Option<std.meta.Ty> fails { std.meta.Refused } {
+    let cur = ty
+    for _ in 0..ARRAY_DERIVE_DEPTH_CAP {
+        if cur.id >= s.types.len() { return .None }
+        let .Array { elem, .. } = s.types[cur.id] else { return .None }
+        if layer_budget == 0 {
+            let reason = "fixed-size array default exceeds the "
+            reason.push("${DEFAULT_ARRAY_LAYER_CAP} total array-layer limit; ")
+            reason.push("write `Default` by hand")
+            fail std.meta.Refused { field: field.clone(), reason }
         }
-        let st = memo.get(id)
-        if st == 2 { continue }
-        if st != 0 {
-            mark_copy_stack_false(mut memo, stack)
-            return false
+        layer_budget -= 1
+        if default_has_impl(s, mask, mut bits, mut impl_budget, field, elem)? {
+            return .Some(elem)
         }
-        match s.types[id] {
-            .Unit | .Bool | .Scalar | .Simd => memo.set(id, 2),
-            .Array { elem, .. } => {
-                if elem.id >= n {
-                    memo.set(id, 1)
-                    mark_copy_stack_false(mut memo, stack)
-                    return false
-                }
-                memo.set(id, 3)
-                stack.push((id << 1) | 1)
-                stack.push(elem.id << 1)
-            },
-            .Tuple { items } => {
-                memo.set(id, 3)
-                stack.push((id << 1) | 1)
-                for i in 0..items.len() {
-                    let cid = items[i].id
-                    if cid >= n {
-                        mark_copy_stack_false(mut memo, stack)
-                        return false
-                    }
-                    stack.push(cid << 1)
-                }
-            },
-            _ => {
-                memo.set(id, 1)
-                mark_copy_stack_false(mut memo, stack)
-                return false
-            },
-        }
+        cur = elem
     }
-    true
+    .None
 }
 
-/// Builds the default initializer for a (possibly nested) fixed-size array whose inner element
-/// implements `s.trait_def`. Empty arrays emit `[]`; `.Repeat` emits `[elem]` for length 1 and
-/// `[elem; len]` otherwise; `.Expand` emits distinct element calls up to `remaining` total list
-/// items (including intermediate nested list wrappers).
+/// Builds the default initializer for a (possibly nested) fixed-size array down to the resolved
+/// `leaf` implementing `s.trait_def`. Empty arrays emit `[]`; `.Repeat` emits `[elem]` for length
+/// 1 and `[elem; len]` otherwise; `.Expand` emits distinct element calls up to `remaining` total
+/// list items (including intermediate nested list wrappers).
 priv fn default_array_expr(
     mut b: std.meta.Builder,
     s: std.meta.Schema,
-    mask: buf<u8>,
+    leaf: std.meta.Ty,
     sig: std.meta.FnSig,
     field: str,
     ty: std.meta.Ty,
@@ -889,14 +893,14 @@ priv fn default_array_expr(
     mode: DefaultArrayMode,
     mut remaining: u64,
 ) -> std.meta.Expr fails { std.meta.Refused } {
-    if depth < ARRAY_DERIVE_DEPTH_CAP && !ty_has_impl_in(s, mask, ty) && ty.id < s.types.len() {
+    if depth < ARRAY_DERIVE_DEPTH_CAP && ty.id != leaf.id && ty.id < s.types.len() {
         if s.types[ty.id] is .Array { elem, len } {
             if len == 0 {
                 return std.meta.push_expr(mut b, .List { items: [], clause: .None })
             }
             if mode is .Repeat {
                 let item = default_array_expr(
-                    mut b, s, mask, sig, field, elem, depth + 1, mode, mut remaining,
+                    mut b, s, leaf, sig, field, elem, depth + 1, mode, mut remaining,
                 )?
                 if len == 1 {
                     let items: std.Vec<std.meta.ListItem> = [.Value { expr: item }]
@@ -915,7 +919,7 @@ priv fn default_array_expr(
             let items: std.Vec<std.meta.ListItem> = std.Vec.with_capacity(count)
             for _ in 0..count {
                 let item = default_array_expr(
-                    mut b, s, mask, sig, field, elem, depth + 1, mode, mut remaining,
+                    mut b, s, leaf, sig, field, elem, depth + 1, mode, mut remaining,
                 )?
                 items.push(.Value { expr: item })
             }
@@ -935,7 +939,9 @@ priv fn default_field_inits(
     fields: std.Vec<std.meta.Field>,
 ) -> std.Vec<std.meta.FieldInit> fails { std.meta.Refused } {
     let mask: buf<u8> = impl_mask_for(s)
-    let copy_memo: buf<u8> = std.buf.new<u8>()
+    let impl_bits: buf<u64> = std.buf.new()
+    let impl_budget: u64 = DEFAULT_IMPL_PROBE_BUDGET
+    let layer_budget: u64 = DEFAULT_ARRAY_LAYER_CAP
     let remaining: u64 = DEFAULT_ARRAY_EXPAND_CAP
     let inits: std.Vec<std.meta.FieldInit> = std.Vec.new()
     let n: u64 = fields.len()
@@ -948,16 +954,32 @@ priv fn default_field_inits(
         if f.refined is std.Option.Some { value: r } {
             fail std.meta.Refused { field: f.name.clone(), reason: "a refined field cannot default: its base's `default` may break `${std.meta.refined_what(r)}`; write `Default` by hand, or make the field its base type" }
         }
-        let val: std.meta.Expr = if !ty_has_impl_in(s, mask, f.ty)
-            && array_ty_leaf_in(s, mask, f.ty) is .Some(leaf)
+        let val: std.meta.Expr = if f.ty.id < s.types.len()
+            && s.types[f.ty.id] is .Array { len, .. }
         {
-            if f.ty.id < s.types.len() && s.types[f.ty.id] is .Array { len: 0, .. } {
-                std.meta.push_expr(mut b, .List { items: [], clause: .None })
+            if default_has_impl(s, mask, mut impl_bits, mut impl_budget, f.name, f.ty)? {
+                quote { $(s.trait_def).$(sig.name)() }
+            } else if default_array_leaf(
+                s, mask, mut impl_bits, mut impl_budget, mut layer_budget, f.name, f.ty,
+            )? is .Some(leaf) {
+                if len == 0 {
+                    std.meta.push_expr(mut b, .List { items: [], clause: .None })
+                } else {
+                    // Interim check until `std.meta.Schema` exposes `Copy` metadata: only primitive
+                    // leaves repeat (at most 32 layers, so even `.Simd` at height 1 stays well
+                    // below `MAX_TYPE_DEPTH = 64` in `compiler/own/types.blood`).
+                    let can_repeat = sig.needs.len() == 0
+                        && leaf.id < s.types.len()
+                        && s.types[leaf.id] is .Unit | .Bool | .Scalar | .Simd
+                    let mode: DefaultArrayMode = if can_repeat { .Repeat } else { .Expand }
+                    default_array_expr(mut b, s, leaf, sig, f.name, f.ty, 0, mode, mut remaining)?
+                }
             } else {
-                let can_repeat = sig.needs.len() == 0
-                    && ty_is_builtin_copy(s, leaf, mut copy_memo)
-                let mode: DefaultArrayMode = if can_repeat { .Repeat } else { .Expand }
-                default_array_expr(mut b, s, mask, sig, f.name, f.ty, 0, mode, mut remaining)?
+                let tname = std.meta.def_info(s, s.trait_def).name
+                fail std.meta.Refused {
+                    field: f.name.clone(),
+                    reason: "its type has no `${tname}` impl",
+                }
             }
         } else if field_takes_part_in(s, mask, f)? {
             quote { $(s.trait_def).$(sig.name)() }
