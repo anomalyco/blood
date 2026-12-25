@@ -27,7 +27,7 @@ uses SipHash-1-3 with a random key (`needs { std.sys.Random }`). In `caps: []` c
 `std.BTreeMap`/`std.BTreeSet` over a fixed-key `with_key(key)` (tests and compile-time code only).
 
 `pkg/http` never puts request headers in a map. It scans them in order and limits how many it accepts: 32
-for HTTP/1.1, unless you raise `ConnLimits.max_headers`.
+for HTTP/1.1, unless you raise `Config.max_headers`.
 
 ## Memory
 

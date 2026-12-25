@@ -16,11 +16,11 @@ const K2_VERDICT_DOMAIN: str = "b2.drive.k2-verdict.v3"
 const K2_VERDICT_KEY_DOMAIN: str = "b2.drive.k2-verdict.key.v5"
 priv const K2_VERDICT_CONTEXT_DOMAIN: str = "b2.drive.k2-verdict.context.v8"
 priv const K2_VERDICT_PURE_CONTEXT_DOMAIN: str = "b2.drive.k2-verdict.pure-context.v3"
-const K2_VERDICT_NATIVE_DOMAIN: str = "b2.drive.k2-verdict.native.v5"
+priv const K2_VERDICT_NATIVE_DOMAIN: str = "b2.drive.k2-verdict.native.v6"
 /// Bump whenever K2_VERDICT_CONTEXT_DOMAIN changes; cached compiler digests are keyed by it.
 priv const K2_VERDICT_CC_MEMO_DOMAIN: str = "b2.drive.k2-verdict.cc-memo.v6"
 /// Bump whenever K2_VERDICT_NATIVE_DOMAIN changes; cached per-file digests are keyed by it.
-const K2_VERDICT_NATIVE_MEMO_DOMAIN: str = "b2.drive.k2-verdict.native-memo.v2"
+priv const K2_VERDICT_NATIVE_MEMO_DOMAIN: str = "b2.drive.k2-verdict.native-memo.v3"
 const K2_VERDICT_FILE_LIMIT: u64 = 1048576
 /// Byte ceiling for a per-row native file-stamp memo (fits `K2_VERDICT_TREE_FILES` entries plus framing).
 const K2_VERDICT_NATIVE_MEMO_LIMIT: u64 = 4_194_304
@@ -64,6 +64,7 @@ fn VerdictAccess.can_write(a: VerdictAccess) -> bool {
 
 /// Why a package's native link inputs could not be fingerprinted, disabling verdict caching
 /// for that package during this run.
+@derive(Eq)
 priv enum K2NativeSkip {
     InvalidDirs
     UnresolvedInputs
@@ -76,6 +77,9 @@ priv enum K2NativeSkip {
     SymlinkCycle { path: str }
     Unreadable { path: str }
     Changed { path: str }
+    Unprovable
+    InitSections { path: str }
+    UninspectableObject { path: str }
 }
 
 priv fn K2NativeSkip.summary(why: K2NativeSkip) -> str {
@@ -91,6 +95,9 @@ priv fn K2NativeSkip.summary(why: K2NativeSkip) -> str {
         .SymlinkCycle { path } => "symbolic link cycle at $path"
         .Unreadable { path } => "unreadable input: $path"
         .Changed { path } => "input changed while reading: $path"
+        .Unprovable => "native link inputs could not be proved"
+        .InitSections { path } => "native object has constructor or destructor sections: $path"
+        .UninspectableObject { path } => "native object could not be inspected for init sections: $path"
     }
     k2_sanitize_terminal_text(move text, false)
 }
@@ -123,6 +130,126 @@ struct K2VerdictStore {
     rows: Vec<K2NativeRow> = []
     /// Shared per-run and stat-keyed memo for `k2_native_fingerprint_with`.
     native_memo: K2NativeMemo = K2NativeMemo {}
+    /// Non-empty native-package lookup state keyed by `(pkg, route)` so siblings with different
+    /// direct-backend eligibility never share another route's proof. Fresh writable lookups,
+    /// declared-tree skips, conflicting link proofs, failed or uncaptured LLVM builds, and
+    /// unconfirmed non-x64 direct attempts drop `.Proved` entries for the same package or native
+    /// config so later tests re-prove against disk. Empty packages and route-independent failures
+    /// stay in `native`.
+    priv native_routes: Map<(str, NativeCcRoute), NativeRouteEntry> = Map.new()
+    /// Combined `K2NativeRow.print` values already appended to `rows` (deduplicates hits and
+    /// deferred settlements of the same package).
+    priv recorded_row_prints: Set<blood.Hash> = Set.new()
+    /// Non-empty native `(pkg, route)` entries with at least one executed verdict miss awaiting
+    /// post-execution settlement against the actual link's [[ObservedNativeProof]].
+    priv pending_pkgs: Map<(str, NativeCcRoute), PendingNativePkg> = Map.new()
+    /// `([[k2_native_cfg_digest]], route)` pairs already rejected (`.Skip` or non-`c_sources`
+    /// `.Unprovable`) so cohort builders skip redundant pre/post-link proofs on that route.
+    priv declined_cfgs: Set<(blood.Hash, NativeCcRoute)> = Set.new()
+    /// Cacheable tests awaiting an entry in `pending_pkgs` for post-execution settlement.
+    priv pending_tests: Vec<PendingNativeTest> = []
+    /// Queued test -> probed `(pkg, route)` for `pending_tests` so queueing, singleton capture,
+    /// and singleton route lookup for invalidation stay O(1) per test.
+    priv pending_seen: Map<blood_core.DefId, (str, NativeCcRoute)> = Map.new()
+    /// Pre/post-link `NativeBuildProof` outcomes captured by test builders, keyed by the built
+    /// test's `DefId` so an unproved executable never inherits another executable's proof.
+    priv observed_native: Map<blood_core.DefId, ObservedNativeProof> = Map.new()
+}
+
+/// Whether [[native_proof_check]] may invoke toolchain/native proof probes. `.ReadOnly` declines
+/// every non-empty native row because `emit_cc_digest_for_build` and `prove_native_inputs` may
+/// write shared toolchain-cache entries or `#b2-hdr4:` receipts on a probe miss.
+@derive(Copy, Eq)
+priv enum NativeProofMode { ReadOnly, Writable }
+
+/// Map a non-frozen store's [[VerdictAccess]] to whether native proof probes may write caches.
+priv fn native_proof_mode_for(access: VerdictAccess) -> NativeProofMode {
+    if access.can_write() { .Writable } else { .ReadOnly }
+}
+
+/// How [[k2_verdict_settle]] handles an executed observation for a [[K2VerdictProbe]].
+@derive(Copy, Eq)
+priv enum VerdictSettleMode {
+    /// Write a passing verdict immediately and evict `key` on a submitted non-pass.
+    Immediate
+    /// Deferred non-empty native miss with a pre-execution lookup key: on a submitted non-pass,
+    /// evict `key`, and if the test's recorded link proof does not match `(route, digest)`, also
+    /// revoke stored verdicts by `(id, name)`. Passes wait for
+    /// [[k2_verdict_settle_pending_native]].
+    EvictKeyOnly { test_id: blood_core.DefId, route: NativeCcRoute, digest: blood.Hash }
+    /// Deferred (`.Cold`) or declined (`.Declined`) non-empty native miss without a pre-execution
+    /// lookup key: revoke stored verdicts by `(id, name)` on a submitted non-pass. `.Cold` misses
+    /// are queued for [[k2_verdict_settle_pending_native]]; `.Declined` misses are not queued, so
+    /// their passes are discarded.
+    EvictByNameOnly
+}
+
+/// Whether [[k2_verdict_probe]] may return a cached passing hit or must treat the test as a miss
+/// (for example under `VerdictBypass.SkipRead`, so queued native misses still defer to link
+/// evidence).
+@derive(Copy, Eq)
+priv enum VerdictReadMode { Allow, Skip }
+
+/// Whether a test-image builder captures a pre/post-link [[ObservedNativeProof]].
+@derive(Copy, Eq)
+priv enum NativeProofCapture { Off, Record }
+
+/// Which test-builder compiler identity compiled a package's `c_sources` into `$db/k2-objects`.
+@derive(Copy, Eq, Hash, bind.Pack)
+priv enum NativeCcRoute {
+    /// LLVM test binary (`k2_emit_cached_test_binary`, `EmitPurpose.Test`).
+    LlvmTest
+    /// Direct arm64 dev image (`dev_package`, `blood.emit.dev_provider_cc`).
+    DevProvider
+}
+
+@derive(Eq)
+priv enum NativeProofOutcome {
+    Ok { digest: blood.Hash }
+    Unprovable
+    Skip { why: K2NativeSkip }
+}
+
+/// Cached per-`(pkg, route)` lookup outcome for a non-empty native package. `.Proved` authorizes
+/// verdict *reads* (hits) only when no conflicting [[ObservedNativeProof]] is recorded for the
+/// test, and is dropped when a later writable lookup, declared-tree skip, LLVM build, or non-x64
+/// direct attempt for the same package or native config does not confirm its `(route, digest)`. On
+/// an executed writable miss, `.Proved` and `.Cold` defer publication until the builder records a
+/// matching proof; `.Declined` suppresses publication.
+priv enum NativeRouteEntry {
+    Proved { print: blood.Hash, digest: blood.Hash, pending: PendingNativePkg }
+    Cold { pending: PendingNativePkg }
+    Declined
+}
+
+/// Native-input proof captured around an actual test link for one built test executable.
+@derive(Eq)
+priv enum ObservedNativeProof {
+    Missing
+    Proved { route: NativeCcRoute, digest: blood.Hash }
+    Skipped { why: K2NativeSkip }
+    Declined
+}
+
+/// Tagged single-value input hashed under `K2_VERDICT_NATIVE_DOMAIN` so declared-tree digests and
+/// combined `(route, tree, proof)` digests cannot collide and share one derived `bind.Pack` codec.
+@derive(bind.Pack)
+priv enum NativeDigestInput {
+    Tree(Vec<u8>)
+    Combined { route: NativeCcRoute, tree: blood.Hash, proof: blood.Hash }
+}
+
+priv struct PendingNativePkg {
+    priv row: K2NativeRow
+    priv target: str
+    priv pre_tree: blood.Hash
+}
+
+priv struct PendingNativeTest {
+    priv pkg: str
+    priv route: NativeCcRoute
+    priv id: blood_core.DefId
+    priv selected: blood.runner.SelectedTest
 }
 
 /// What one run may do with remembered passes: disabled, or backed by an active store with
@@ -1009,6 +1136,7 @@ struct K2NativeRow {
     frameworks: Vec<str> = []
     ld_flags: Vec<str> = []
     print: blood.Hash = blood.Hash { a: 0u64, b: 0u64, c: 0u64, d: 0u64 }
+    priv cc_route: NativeCcRoute = .LlvmTest
 }
 
 fn k2_native_row(spec: blood.emit.NativeLinkSpec) -> K2NativeRow {
@@ -1018,6 +1146,23 @@ fn k2_native_row(spec: blood.emit.NativeLinkSpec) -> K2NativeRow {
         units: spec.units.clone()
         native_objs: ins.native_objs.clone(), libs: ins.libs.clone(), lib_dirs: ins.lib_dirs.clone()
         frameworks: ins.frameworks.clone(), ld_flags: ins.ld_flags.clone()
+    }
+}
+
+/// Inverse of [[k2_native_row]], dropping the cached `print` and `cc_route` metadata.
+priv fn k2_native_spec(row: K2NativeRow) -> blood.emit.NativeLinkSpec {
+    blood.emit.NativeLinkSpec {
+        inputs: blood.drive_core.LinkInputs {
+            native_objs: row.native_objs.clone()
+            libs: row.libs.clone()
+            lib_dirs: row.lib_dirs.clone()
+            frameworks: row.frameworks.clone()
+            ld_flags: row.ld_flags.clone()
+        }
+        c_sources: row.c_sources.clone()
+        include_dirs: row.include_dirs.clone()
+        c_flags: row.c_flags.clone()
+        units: row.units.clone()
     }
 }
 
@@ -1302,11 +1447,11 @@ priv fn k2_native_fingerprint_outcome(row: K2NativeRow, memo_dir: str, read_memo
         return .Ok { hash: blood.zero_hash() }
     }
     let .Some(plan) = k2_native_dirs_plan(row) else { return .Skip { why: .InvalidDirs } }
-    let spelled = K2NativeRow { print: blood.zero_hash(), ..row.clone() }
+    let spelled = K2NativeRow { print: blood.zero_hash(), cc_route: .LlvmTest, ..row.clone() }
     let out: Vec<u8> = []
     bind.Pack.pack(spelled, mut out.items)
     if row.c_sources.len() == 0 && row.native_objs.len() == 0 && plan.dirs.len() == 0 {
-        return .Ok { hash: blood.digest(K2_VERDICT_NATIVE_DOMAIN, out.view_of()) }
+        return .Ok { hash: native_tree_print(move out) }
     }
     let row_key = blood.digest(K2_VERDICT_NATIVE_MEMO_DOMAIN, out.view_of())
     let read_disk = read_memo && memo_dir != "" && !std.os.windows()
@@ -1355,7 +1500,7 @@ priv fn k2_native_fingerprint_outcome(row: K2NativeRow, memo_dir: str, read_memo
             return .Skip { why: skip }
         }
     }
-    let result = blood.digest(K2_VERDICT_NATIVE_DOMAIN, out.view_of())
+    let result = native_tree_print(move out)
     if walk.write_disk && walk.row_entries.len() > 0 && (walk.dirty || walk.row_entries.len() != walk.row_loaded.len()) {
         if k2_pack_enveloped(K2_VERDICT_NATIVE_MEMO_DOMAIN, walk.row_entries) is .Some(framed) {
             if framed.len() <= K2_VERDICT_NATIVE_MEMO_LIMIT && (try std.sys.Fs.make_dir_all(memo_dir)).is_ok() {
@@ -1526,6 +1671,10 @@ struct K2VerdictProbe {
     hit: Option<blood.runner.TestObservation> = .None
     /// Why an earlier pass of this exact key cut over from the VM to native code.
     cut: Option<str> = .None
+    /// Controls whether [[k2_verdict_settle]] publishes passes immediately or only evicts on a
+    /// submitted non-pass. Only queued misses (`.Proved` and `.Cold`) later publish via
+    /// [[k2_verdict_settle_pending_native]]; `.Declined` misses discard their passes.
+    priv settle_mode: VerdictSettleMode = .Immediate
 }
 
 fn k2_verdict_apply_row(mut probe: K2VerdictProbe, key: blood.Hash, t: blood.runner.SelectedTest, row: K2VerdictRow, allow_cutover: bool) -> bool {
@@ -1541,48 +1690,106 @@ fn k2_verdict_apply_row(mut probe: K2VerdictProbe, key: blood.Hash, t: blood.run
     true
 }
 
-/// Look `t` up. The native fingerprint is the package's, memoized per package for the run; a
-/// package whose link inputs cannot be fingerprinted neither reads nor writes.
-fn k2_verdict_probe(mut disk: blood.drive_core.Disk, mut h: K2TestHost, mut native_memo: Map<(str, str), blood.emit.NativeLinkSpec>, id: blood_core.DefId, t: blood.runner.SelectedTest, path: str) -> K2VerdictProbe needs { std.os.Libc, std.sys.Fs } {
+/// Look `t` up. Empty native rows and route-independent failures are memoized per package in
+/// `store.native`; non-empty native rows are memoized per `(pkg, route)` in `store.native_routes`.
+/// A warm native proof authorizes verdict *reads* (hits) only when no conflicting
+/// [[ObservedNativeProof]] is already recorded for `id`. On a writable non-empty miss (including
+/// `WriteOnly` and `SkipRead`), `.Proved` returns an `.EvictKeyOnly` probe and `.Cold` returns an
+/// `.EvictByNameOnly` probe, both deferring pass publication to
+/// [[k2_verdict_settle_pending_native]]; `.Declined` returns `.EvictByNameOnly` without queueing
+/// publication. Read-only and `--frozen` misses return an empty probe.
+priv fn k2_verdict_probe(
+    mut disk: blood.drive_core.Disk,
+    mut h: K2TestHost,
+    mut native_memo: Map<(str, str), blood.emit.NativeLinkSpec>,
+    id: blood_core.DefId,
+    t: blood.runner.SelectedTest,
+    path: str,
+    read_mode: VerdictReadMode = .Allow,
+    proof_override: Option<NativeProofMode> = .None,
+) -> K2VerdictProbe needs { std.os.Libc, std.sys.Fs } {
     let access = match h.verdicts {
         .Off => return K2VerdictProbe {}
         .On(store) => store.access
     }
     // `RevokeOnly` never reads cached passes, writes passes, or populates `c.recallable`/`store.rows`.
     // Returning an empty probe here avoids hashing FFI inputs or touching `ffi-symbols`/`native-memo`.
-    if access is .RevokeOnly { .. } { return K2VerdictProbe {} }
+    if access is .RevokeOnly { return K2VerdictProbe {} }
     if !k2_verdict_cone(t) { return K2VerdictProbe {} }
     let pkg = k2_native_pkg_key(mut disk, mut h, path) ?? "path:$path"
-    let cached: Option<Option<blood.Hash>> = match h.verdicts {
+    let cached_pkg: Option<Option<blood.Hash>> = match h.verdicts {
         .Off => .None
         .On(store) => store.native.get_cloned(pkg)
     }
-    let native = if cached is .Some(held) { held } else {
-        let spec: Option<blood.emit.NativeLinkSpec> = (try k2_native_inputs_cached(mut disk, mut h, t.target, path, mut native_memo)).ok()
-        let row = if spec is .Some(s) { Option<K2NativeRow>.Some(k2_native_row(s)) } else { Option<K2NativeRow>.None }
-        match move row {
-            .Some(r) => {
-                let (outcome, recorded) = k2_verdicts_fingerprint_native_detail(mut h.verdicts, disk.is_system(), move r)
-                match move outcome {
-                    .Ok { hash } => {
-                        k2_verdicts_record_native(mut h.verdicts, move pkg, Option<blood.Hash>.Some(hash), move recorded)
-                        Option<blood.Hash>.Some(hash)
+    let can_record = !h.frozen && access.can_write()
+    let empty_print: Option<blood.Hash> = match cached_pkg {
+        .Some(.Some(held)) => .Some(held)
+        .Some(.None) => return K2VerdictProbe {}
+        .None => {
+            let route = k2_native_cc_route(disk, h, t)
+            let route_key = (pkg.clone(), route)
+            let cached_route: Option<NativeRouteEntry> = match h.verdicts {
+                .Off => .None
+                .On(store) => store.native_routes.get_cloned(route_key)
+            }
+            if move cached_route is .Some(entry) {
+                return k2_verdict_probe_native_entry(mut h, access, read_mode, pkg, route, move entry, id, t)
+            }
+            let spec: Option<blood.emit.NativeLinkSpec> = (try k2_native_inputs_cached(mut disk, mut h, t.target, path, mut native_memo)).ok()
+            let .Some(s) = move spec else {
+                k2_verdicts_record_native(mut h.verdicts, pkg.clone(), .None, .None)
+                if can_record { k2_verdicts_record_native_skip(mut h.verdicts, move pkg, .UnresolvedInputs) }
+                return K2VerdictProbe {}
+            }
+            let (outcome, recorded) = k2_verdicts_fingerprint_native_detail(mut h.verdicts, disk.is_system(), k2_native_row(s))
+            match move outcome {
+                .Skip { why } => {
+                    k2_verdicts_invalidate_native_routes(mut h.verdicts, s, .Declined)
+                    k2_verdicts_record_native(mut h.verdicts, pkg.clone(), .None, .None)
+                    if can_record { k2_verdicts_record_native_skip(mut h.verdicts, move pkg, move why) }
+                    return K2VerdictProbe {}
+                }
+                .Ok { hash } => match move recorded {
+                    .None => {
+                        k2_verdicts_record_native(mut h.verdicts, move pkg, .Some(hash), .None)
+                        .Some(hash)
                     }
-                    .Skip { why } => {
-                        k2_verdicts_record_native(mut h.verdicts, pkg.clone(), Option<blood.Hash>.None, Option<K2NativeRow>.None)
-                        k2_verdicts_record_native_skip(mut h.verdicts, move pkg, move why)
-                        Option<blood.Hash>.None
+                    .Some(rec_row) => {
+                        let proof_mode: NativeProofMode = proof_override ?? (if h.frozen { .ReadOnly } else { native_proof_mode_for(access) })
+                        let pending = PendingNativePkg {
+                            row: rec_row.clone(), target: t.target.clone(), pre_tree: hash,
+                        }
+                        let cfg_key = k2_native_cfg_digest(k2_native_spec(rec_row))
+                        let checked = native_proof_check(disk, h.db, t.target, rec_row, route, proof_mode)
+                        let entry: NativeRouteEntry = match move checked {
+                            .Ok { digest } => .Proved { print: native_combined_print(route, hash, digest), digest, pending }
+                            .Unprovable => {
+                                if can_record && rec_row.c_sources.len() > 0 {
+                                    .Cold { pending }
+                                } else {
+                                    if can_record {
+                                        k2_verdicts_mark_declined_cfg(mut h.verdicts, cfg_key, route)
+                                        k2_verdicts_record_native_skip(mut h.verdicts, pkg.clone(), .Unprovable)
+                                    }
+                                    .Declined
+                                }
+                            }
+                            .Skip { why } => {
+                                if can_record {
+                                    k2_verdicts_mark_declined_cfg(mut h.verdicts, cfg_key, route)
+                                    k2_verdicts_record_native_skip(mut h.verdicts, pkg.clone(), move why)
+                                }
+                                .Declined
+                            }
+                        }
+                        k2_verdicts_record_native_route(mut h.verdicts, route_key, cfg_key, proof_mode, entry.clone())
+                        return k2_verdict_probe_native_entry(mut h, access, read_mode, pkg, route, move entry, id, t)
                     }
                 }
             }
-            .None => {
-                k2_verdicts_record_native(mut h.verdicts, pkg.clone(), Option<blood.Hash>.None, Option<K2NativeRow>.None)
-                k2_verdicts_record_native_skip(mut h.verdicts, move pkg, .UnresolvedInputs)
-                Option<blood.Hash>.None
-            }
         }
     }
-    let .Some(print) = native else { return K2VerdictProbe {} }
+    let .Some(print) = empty_print else { return K2VerdictProbe {} }
     let pure_vm = k2_verdict_is_pure(t, print)
     let (dir, key, native_key) = match h.verdicts {
         .Off => return K2VerdictProbe {}
@@ -1594,7 +1801,7 @@ fn k2_verdict_probe(mut disk: blood.drive_core.Disk, mut h: K2TestHost, mut nati
     }
     let (shard, file_path) = k2_verdict_path(dir, key)
     let probe = K2VerdictProbe { shard, path: file_path.clone(), key: .Some(key), pure_vm, native_key }
-    if !access.can_read() { return probe }
+    if !access.can_read() || read_mode is .Skip { return probe }
     if k2_verdict_read(file_path, key) is .Some(row) {
         if k2_verdict_apply_row(mut probe, key, t, row, !pure_vm) { return probe }
     }
@@ -1634,7 +1841,8 @@ fn k2_choice_cacheable(c: K2Choice) -> bool {
 
 /// Evict cached verdict rows whose recorded test `name` belongs to a failing cacheable choice (or
 /// an initial batch failure captured in `extra_targets` whose bisection rerun refused or stopped
-/// with `Gap`/`Drift`), scanning `dir` at most once per run and doing zero I/O when nothing failed.
+/// with `Gap`/`Drift`), scanning `dir` at most once per call and doing zero I/O when nothing
+/// failed.
 /// Matching by `K2VerdictRow.name` handles key shifts across `dev_image` (`--fuzz`/`--replay`/
 /// `--engine vm`/`--trace` vs default direct runs), engine routing, spans, and `--timeout` when
 /// combined with a non-default flag (plain `--timeout` stays `ReadWrite`).
@@ -1726,8 +1934,14 @@ fn k2_verdict_revoke_failed_choices(
 /// records cannot replay.
 /// Only ever called for an observation this run actually executed. `RevokeOnly` stores skip this
 /// per-test hook (because `can_write()` is false) and flush evictions once via
-/// [[k2_verdict_revoke_failed_choices]] after `k2_execute` completes.
-fn k2_verdict_settle(h: K2TestHost, probe: K2VerdictProbe, c: K2Choice) needs { std.sys.Fs } {
+/// [[k2_verdict_revoke_failed_choices]] after `k2_execute` completes. Non-empty native miss
+/// probes (`.EvictKeyOnly` / `.EvictByNameOnly`) still evict here on every submitted non-pass so
+/// the executor's settlement decision stays authoritative, and never write a pass here: `.Proved`
+/// and `.Cold` misses wait for [[k2_verdict_settle_pending_native]], while `.Declined` misses are
+/// not queued and discard their passes. `.EvictKeyOnly` also revokes by name when the test's
+/// recorded link proof does not match the probed `(route, digest)` (for example after an input
+/// change before linking, a direct-to-LLVM fallback, or an unproved build).
+priv fn k2_verdict_settle(h: K2TestHost, probe: K2VerdictProbe, c: K2Choice) needs { std.sys.Fs } {
     let (dir, runs_dir, access) = match h.verdicts {
         .Off => return
         .On(store) => {
@@ -1735,21 +1949,45 @@ fn k2_verdict_settle(h: K2TestHost, probe: K2VerdictProbe, c: K2Choice) needs { 
             (store.dir.clone(), store.runs_dir.clone(), store.access)
         }
     }
-    let .Some(key) = probe.key else { return }
     let .Some(o) = c.observation else { return }
+    let passed = c.refusal is .None && k2_default_pass(c, o)
+    match probe.settle_mode {
+        .EvictByNameOnly => {
+            if !passed {
+                k2_verdict_revoke_failed_choices(dir, runs_dir, [], [(c.id.clone(), c.name.clone())], access is .WriteOnly)
+            }
+            return
+        }
+        .Immediate | .EvictKeyOnly => ()
+    }
+    let .Some(key) = probe.key else { return }
     let native_path = if probe.native_key is .Some(nk) {
         let (_, np) = k2_verdict_path(dir, nk)
         np
     } else { "" }
-    let passed = c.refusal is .None && k2_default_pass(c, o)
     if !passed {
         let removed_main = k2_verdict_remove(probe.path)
         let removed_native = if native_path != probe.path { k2_verdict_remove(native_path) } else { false }
-        if removed_main || removed_native || access is .WriteOnly || k2_runs_mentions_test(runs_dir, c.id, c.name) {
+        let removed = removed_main || removed_native
+        if probe.settle_mode is .EvictKeyOnly { test_id, route, digest } {
+            let same_link = match h.verdicts {
+                .Off => false
+                .On(store) => match store.observed_native.get_view(test_id) {
+                    .None => false
+                    .Some(obs) => observed_proof_matches(obs, route, digest)
+                }
+            }
+            if !same_link && c.name != "" {
+                k2_verdict_revoke_failed_choices(dir, runs_dir, [], [(c.id.clone(), c.name.clone())], removed || access is .WriteOnly)
+                return
+            }
+        }
+        if removed || access is .WriteOnly || k2_runs_mentions_test(runs_dir, c.id, c.name) {
             k2_run_revoke(runs_dir, key)
         }
         return
     }
+    if probe.settle_mode is .EvictKeyOnly { return }
     let cut_native = probe.pure_vm && !(o.engine is .Vm)
     let (target_key, target_shard, target_path) = if cut_native {
         let .Some(nk) = probe.native_key else { return }
@@ -1763,5 +2001,572 @@ fn k2_verdict_settle(h: K2TestHost, probe: K2VerdictProbe, c: K2Choice) needs { 
     if probe.pure_vm {
         let sibling = if cut_native { probe.path.clone() } else { native_path }
         if sibling != target_path && k2_verdict_remove(sibling) { k2_run_revoke(runs_dir, target_key) }
+    }
+}
+
+/// Canonical `K2Choice.id` spelling shared by test-receipt construction and deferred settlement.
+priv fn k2_def_id_text(id: blood_core.DefId) -> str {
+    "${id.hi}:${id.lo}"
+}
+
+priv fn native_tree_print(move payload: Vec<u8>) -> blood.Hash {
+    let packed = blood_core.packed(NativeDigestInput.Tree(move payload))
+    blood.digest(K2_VERDICT_NATIVE_DOMAIN, packed.view_of())
+}
+
+/// Bind the compiler route, declared-tree fingerprint, and canonical `prove_native_inputs` digest
+/// through one derived `bind.Pack` enum under `K2_VERDICT_NATIVE_DOMAIN`.
+priv fn native_combined_print(route: NativeCcRoute, tree: blood.Hash, proof: blood.Hash) -> blood.Hash {
+    let packed = blood_core.packed(NativeDigestInput.Combined { route, tree, proof })
+    blood.digest(K2_VERDICT_NATIVE_DOMAIN, packed.view_of())
+}
+
+priv fn k2_native_spec_is_empty(spec: blood.emit.NativeLinkSpec) -> bool {
+    k2_native_row_is_empty(k2_native_row(spec))
+}
+
+/// Map a resolved direct backend to its native C-compilation route. `dev_x64` declines all packages
+/// with native inputs (`compiler/emit/dev/selection.blood`), so only `.Arm64` uses
+/// `dev_provider_cc`.
+priv fn native_route_for_backend(backend: blood.emit.DevBackend) -> NativeCcRoute {
+    match backend {
+        .Arm64 => .DevProvider
+        .Llvm | .X64 => .LlvmTest
+    }
+}
+
+/// Select the compiler route a native test build for `t` uses, sharing [[k2_direct_step]] with
+/// [[k2_resolve_direct_step]].
+priv fn k2_native_cc_route(disk: blood.drive_core.Disk, h: K2TestHost, t: blood.runner.SelectedTest) -> NativeCcRoute needs { std.os.Libc } {
+    let picked = k2_direct_step(K2DirectInputs {
+        engine: .Native, direct: h.direct, system_disk: disk.is_system(),
+        eligible: blood.runner.direct_native_eligible(t, h.policy), auto: blood.emit.dev_test_auto_backend(),
+        strict: h.policy.strict, jit: h.policy.jit,
+    })
+    match picked {
+        .Ok(.Assemble(backend)) => native_route_for_backend(backend)
+        .Ok(.Declined) | .Ok(.NotAttempted) | .Err => .LlvmTest
+    }
+}
+
+priv fn native_proof_cc(target: str, route: NativeCcRoute) -> Option<(str, blood.emit.CcIdentity)> needs { std.os.Libc } {
+    match route {
+        .LlvmTest => {
+            let parsed = (try blood.drive_core.Target.parse_or_host(target)).ok() ?? return .None
+            let cc_path = (try blood.drive_core.cc_program_for_link(parsed, .Executable, .None)).ok() ?? return .None
+            let info = (try blood.emit.emit_cc_digest_for_build(
+                cc_path, target, .Test, .Executable, .None, blood.drive_core.BuildKnobs {},
+            )).ok() ?? return .None
+            .Some((cc_path, blood.emit.cc_identity_from_digest(info)))
+        }
+        .DevProvider => {
+            let cc_path = blood.drive_core.cc_program()
+            let cc = (try blood.emit.dev_provider_cc(cc_path, target)).ok() ?? return .None
+            .Some((cc_path, cc))
+        }
+    }
+}
+
+priv fn native_proof_outcome_of(move proof: Option<blood.emit.NativeBuildProof>) -> NativeProofOutcome {
+    let .Some(p) = move proof else { return .Unprovable }
+    match p.init_sections {
+        .Absent => .Ok { digest: p.input_digest }
+        .Present { path } => .Skip { why: .InitSections { path: path.clone() } }
+        .Unknown { path } => .Skip { why: .UninspectableObject { path: path.clone() } }
+    }
+}
+
+priv fn observed_native_of(route: NativeCcRoute, move proof: Option<blood.emit.NativeBuildProof>) -> ObservedNativeProof {
+    match native_proof_outcome_of(move proof) {
+        .Ok { digest } => .Proved { route, digest }
+        .Skip { why } => .Skipped { why }
+        .Unprovable => .Declined
+    }
+}
+
+/// Whether a recorded [[ObservedNativeProof]] confirms the exact `(route, digest)` from lookup.
+priv fn observed_proof_matches(obs: ObservedNativeProof, route: NativeCcRoute, digest: blood.Hash) -> bool {
+    match obs {
+        .Proved { route: r, digest: d } => r == route && d == digest
+        .Missing | .Skipped | .Declined => false
+    }
+}
+
+/// Prove a non-empty `K2NativeRow` with [[blood.emit.prove_native_inputs]] for a single explicit
+/// `route` (covering Clang `-MD` depfiles, `#embed`, `LIBRARY_PATH`, `-l<lib>`, frameworks,
+/// `force`/`uncertain` TUs, and constructor/destructor sections scanned from the exact bytes
+/// authenticated into `input_digest`). Under `.ReadOnly`, every non-empty row fails closed before
+/// invoking compiler or link probes so neither `$db/k2-objects` nor shared toolchain caches are
+/// written.
+priv fn native_proof_check(
+    disk: blood.drive_core.Disk,
+    db: str,
+    target: str,
+    row: K2NativeRow,
+    route: NativeCcRoute,
+    mode: NativeProofMode,
+) -> NativeProofOutcome needs { std.os.Libc, std.sys.Fs } {
+    if !disk.is_system() || db == "" || mode is .ReadOnly { return .Unprovable }
+    let objs_dir = "$db/k2-objects"
+    if row.c_sources.len() > 0 && !(std.sys.Fs.exists(objs_dir) ?? false) {
+        return .Unprovable
+    }
+    let (cc_path, cc) = native_proof_cc(target, route) ?? return .Unprovable
+    let spec = k2_native_spec(row)
+    let sys_disk = blood.drive_core.system_disk()
+    native_proof_outcome_of(blood.emit.prove_native_inputs(spec, .Test, .Executable, target, objs_dir, cc_path, cc, mut sys_disk))
+}
+
+priv fn k2_verdict_probe_native_entry(
+    mut h: K2TestHost,
+    access: VerdictAccess,
+    read_mode: VerdictReadMode,
+    pkg: str,
+    route: NativeCcRoute,
+    move entry: NativeRouteEntry,
+    id: blood_core.DefId,
+    t: blood.runner.SelectedTest,
+) -> K2VerdictProbe needs { std.sys.Fs } {
+    let can_record = !h.frozen && access.can_write()
+    match move entry {
+        .Declined => if can_record { K2VerdictProbe { settle_mode: .EvictByNameOnly } } else { K2VerdictProbe {} }
+        .Cold { pending } => {
+            if can_record {
+                k2_verdicts_defer_native_test(mut h.verdicts, pkg, route, move pending, id, t)
+                K2VerdictProbe { settle_mode: .EvictByNameOnly }
+            } else {
+                K2VerdictProbe {}
+            }
+        }
+        .Proved { print, digest, pending } => {
+            let (dir, nk, obs_allows_hit) = match h.verdicts {
+                .Off => return K2VerdictProbe {}
+                .On(store) => {
+                    let allows = match store.observed_native.get_view(id) {
+                        .None => true
+                        .Some(obs) => observed_proof_matches(obs, route, digest)
+                    }
+                    (store.dir.clone(), k2_verdict_key_native(store.context, id, t, print), allows)
+                }
+            }
+            let (shard, file_path) = k2_verdict_path(dir, nk)
+            let probe = K2VerdictProbe { shard, path: file_path.clone(), key: .Some(nk) }
+            if obs_allows_hit && access.can_read() && read_mode is .Allow {
+                if k2_verdict_read(file_path, nk) is .Some(row) {
+                    if k2_verdict_apply_row(mut probe, nk, t, row, true) {
+                        let saved = K2NativeRow { print, cc_route: route, ..pending.row }
+                        k2_verdicts_push_native_row(mut h.verdicts, move saved)
+                        return probe
+                    }
+                }
+            }
+            if can_record {
+                k2_verdicts_defer_native_test(mut h.verdicts, pkg, route, move pending, id, t)
+                return K2VerdictProbe {
+                    shard: probe.shard, path: probe.path, key: .Some(nk),
+                    settle_mode: .EvictKeyOnly { test_id: id, route, digest },
+                }
+            }
+            K2VerdictProbe {}
+        }
+    }
+}
+
+/// Whether this host can capture pre/post-link native proofs for writable test verdicts.
+priv fn k2_verdicts_can_capture_native(disk: blood.drive_core.Disk, h: K2TestHost) -> bool {
+    if h.frozen || !disk.is_system() { return false }
+    match h.verdicts {
+        .Off => false
+        .On(store) => store.access.can_write()
+    }
+}
+
+/// Whether a singleton test-binary build for `test_id` should capture a pre/post-link proof.
+/// Singletons are always probed before building, so only a test queued in `pending_seen` records;
+/// skipped packages and uncacheable siblings pay no extra proof passes.
+priv fn k2_verdicts_proof_capture(
+    disk: blood.drive_core.Disk,
+    h: K2TestHost,
+    native: blood.emit.NativeLinkSpec,
+    test_id: blood_core.DefId,
+) -> NativeProofCapture {
+    if !k2_verdicts_can_capture_native(disk, h) || k2_native_spec_is_empty(native) { return .Off }
+    match h.verdicts {
+        .Off => .Off
+        .On(store) => if store.pending_seen.contains(test_id) { .Record } else { .Off }
+    }
+}
+
+/// Whether a shared cohort build for `native` on `route` should capture a pre/post-link proof.
+/// Any already-pending member takes precedence over `declined_cfgs`. Because a cohort is built
+/// lazily on its first member (which may be uncacheable while a later picked sibling is cacheable
+/// and not yet probed), this also records when any picked member satisfies [[k2_verdict_cone]]
+/// unless `(native, route)` was already declined.
+priv fn k2_verdicts_cohort_proof_capture(
+    disk: blood.drive_core.Disk,
+    h: K2TestHost,
+    native: blood.emit.NativeLinkSpec,
+    route: NativeCcRoute,
+    eligible_ids: [blood_core.DefId],
+    eligible_tests: [blood.runner.SelectedTest],
+    picked_ids: Set<blood_core.DefId>,
+) -> NativeProofCapture {
+    if !k2_verdicts_can_capture_native(disk, h) || k2_native_spec_is_empty(native) { return .Off }
+    match h.verdicts {
+        .Off => .Off
+        .On(store) => {
+            for i in 0..eligible_ids.len() {
+                if store.pending_seen.contains(eligible_ids[i]) { return .Record }
+            }
+            let cfg_key = k2_native_cfg_digest(native)
+            if store.declined_cfgs.contains((cfg_key, route)) { return .Off }
+            for i in 0..eligible_ids.len() {
+                if picked_ids.contains(eligible_ids[i]) && k2_verdict_cone(eligible_tests[i]) {
+                    return .Record
+                }
+            }
+            .Off
+        }
+    }
+}
+
+/// Combine a test's prior and newly observed link proof. An unproved build (`.Missing`, such as a
+/// scratch `selected_test_binary` link) becomes `.Declined` so it can never inherit an earlier
+/// executable's proof.
+priv fn merge_observed_native(
+    existing: Option<ObservedNativeProof>,
+    move next: ObservedNativeProof,
+) -> ObservedNativeProof {
+    let incoming: ObservedNativeProof = if next is .Missing { .Declined } else { move next }
+    match existing {
+        .None => incoming
+        .Some(.Declined) => .Declined
+        .Some(prev) => if prev == incoming { incoming } else { .Declined }
+    }
+}
+
+/// Drop memoized `.Proved` entries in `native_routes` belonging to `pkg` or sharing `cfg_key`
+/// whenever `obs` does not confirm their `(route, digest)`, so later singletons or separate cohorts
+/// re-prove against disk instead of replaying a stale lookup proof. `.Missing` leaves shared
+/// entries untouched (for callers without a native-consuming build, such as `.X64` direct); callers
+/// that linked or proved native inputs without capturing a proof pass `.Declined`. `.Proved` on
+/// another route also drops sibling-route entries because a different compiler's digest cannot
+/// confirm they stay current.
+priv fn invalidate_conflicting_native_routes(
+    mut native_routes: Map<(str, NativeCcRoute), NativeRouteEntry>,
+    pkg: Option<str>,
+    cfg_key: Option<blood.Hash>,
+    obs: ObservedNativeProof,
+) {
+    if obs is .Missing || native_routes.is_empty() { return }
+    let stale: Vec<(str, NativeCcRoute)> = []
+    {
+        let keys = native_routes.keys_view()
+        let vals = native_routes.values_view()
+        for i in 0..keys.len() {
+            let .Proved { digest, pending, .. } = vals[i] else { continue }
+            let (k_pkg, k_route) = keys[i]
+            if observed_proof_matches(obs, k_route, digest) { continue }
+            let same_pkg = match pkg {
+                .Some(p) => k_pkg == p
+                .None => false
+            }
+            let same_cfg = !same_pkg && match cfg_key {
+                .Some(ck) => k2_native_cfg_digest(k2_native_spec(pending.row)) == ck
+                .None => false
+            }
+            if same_pkg || same_cfg {
+                stale.push((k_pkg.clone(), k_route))
+            }
+        }
+    }
+    for k in stale {
+        let _ = native_routes.remove(k)
+    }
+}
+
+/// Drop memoized `.Proved` entries in `native_routes` sharing `native`'s config digest that `obs`
+/// does not confirm, without recording `observed_native` for any test so a later successful
+/// fallback executable can still publish its own link proof. Failures and uncaptured or scratch
+/// LLVM builds pass `.Declined` (dropping every `.Proved` entry with that config digest, including
+/// for uncacheable singletons outside `pending_seen`); a discarded built cohort passes its captured
+/// proof so entries accepted by [[observed_proof_matches]] stay; `.Missing` is a no-op.
+priv fn k2_verdicts_invalidate_native_routes(
+    mut verdicts: K2Verdicts,
+    native: blood.emit.NativeLinkSpec,
+    obs: ObservedNativeProof,
+) {
+    if obs is .Missing || k2_native_spec_is_empty(native) { return }
+    let prev = std.mem.replace<K2Verdicts>(mut verdicts, .Off)
+    match move prev {
+        .Off => ()
+        .On(store) => {
+            if !store.native_routes.is_empty() {
+                let cfg_key = k2_native_cfg_digest(native)
+                invalidate_conflicting_native_routes(mut store.native_routes, .None, .Some(cfg_key), obs)
+            }
+            verdicts = .On(move store)
+        }
+    }
+}
+
+/// Reconcile shared `native_routes` after a direct-backend attempt that returned no image, was
+/// discarded before execution, or succeeded without capturing a `.Test` proof, without touching
+/// `observed_native`. On non-`.X64` backends, `blood.emit.dev_package` runs `prove_native_inputs`
+/// and `dev_selection_image` folds both `proved: false` and `dev_arm64.provision` fallbacks (such
+/// as a failed `dev_native_pin_holds` check or provider I/O error) into `.None`, so `.Missing`
+/// conservatively invalidates as `.Declined`. On `.X64`, `dev_package` skips native inputs, so
+/// `.Missing` remains a no-op. A non-`.Missing` `obs` keeps entries it confirms.
+priv fn k2_verdicts_invalidate_direct_native(
+    mut verdicts: K2Verdicts,
+    backend: blood.emit.DevBackend,
+    native: blood.emit.NativeLinkSpec,
+    obs: ObservedNativeProof,
+) {
+    let effective: ObservedNativeProof = if obs is .Missing {
+        match backend {
+            .Arm64 | .Llvm => .Declined
+            .X64 => .Missing
+        }
+    } else {
+        obs.clone()
+    }
+    k2_verdicts_invalidate_native_routes(mut verdicts, native, effective)
+}
+
+/// Record the link-proof outcome for a singleton executable built for `test_id`, dropping any
+/// conflicting shared `.Proved` entry in `native_routes` for its package or native config. Only
+/// tests in `pending_seen` are tracked here, and `.Missing` leaves `native_routes` untouched;
+/// callers that ran a native-consuming build without capturing a proof separately invalidate via
+/// [[k2_verdicts_invalidate_native_routes]] (LLVM cached or scratch) or
+/// [[k2_verdicts_invalidate_direct_native]] (direct backends).
+priv fn k2_verdicts_record_observed_native(
+    mut verdicts: K2Verdicts,
+    test_id: blood_core.DefId,
+    move next: ObservedNativeProof,
+) {
+    let prev = std.mem.replace<K2Verdicts>(mut verdicts, .Off)
+    match move prev {
+        .Off => ()
+        .On(store) => {
+            if store.pending_seen.get_cloned(test_id) is .Some((pkg, probed_route)) {
+                if !(next is .Missing) && !store.native_routes.is_empty() {
+                    let cfg_key: Option<blood.Hash> = match store.pending_pkgs.get_view((pkg.clone(), probed_route)) {
+                        .Some(p) => .Some(k2_native_cfg_digest(k2_native_spec(p.row)))
+                        .None => .None
+                    }
+                    invalidate_conflicting_native_routes(mut store.native_routes, .Some(pkg), cfg_key, next)
+                }
+                let merged = merge_observed_native(store.observed_native.get_cloned(test_id), move next)
+                store.observed_native.insert(test_id, move merged)
+            }
+            verdicts = .On(move store)
+        }
+    }
+}
+
+/// Record the link-proof outcome for every member of a built cohort executable, including picked
+/// cacheable siblings not yet probed into `pending_seen`, and drop any conflicting shared
+/// `.Proved` entry in `native_routes` sharing `native`'s config digest. `.Missing` merges to
+/// `.Declined` per member without touching `native_routes`; LLVM and direct cohort callers
+/// separately invalidate shared routes when no proof was captured.
+priv fn k2_verdicts_record_observed_native_cohort(
+    mut verdicts: K2Verdicts,
+    native: blood.emit.NativeLinkSpec,
+    eligible_ids: [blood_core.DefId],
+    move next: ObservedNativeProof,
+) {
+    if k2_native_spec_is_empty(native) { return }
+    let prev = std.mem.replace<K2Verdicts>(mut verdicts, .Off)
+    match move prev {
+        .Off => ()
+        .On(store) => {
+            if store.access.can_write() {
+                if !(next is .Missing) && !store.native_routes.is_empty() {
+                    let cfg_key = k2_native_cfg_digest(native)
+                    invalidate_conflicting_native_routes(mut store.native_routes, .None, .Some(cfg_key), next)
+                }
+                for id in eligible_ids {
+                    let merged = merge_observed_native(store.observed_native.get_cloned(id), next.clone())
+                    store.observed_native.insert(id, move merged)
+                }
+            }
+            verdicts = .On(move store)
+        }
+    }
+}
+
+/// Commit a fresh per-`(pkg, route)` lookup outcome. Under `NativeProofMode.Writable`, first drop
+/// any existing `.Proved` entry for the same package or `cfg_key` that `entry` does not confirm
+/// (including sibling-route entries, since another compiler's digest cannot confirm they stay
+/// current). Under `.ReadOnly`, no disk proof ran, so existing entries stay untouched.
+priv fn k2_verdicts_record_native_route(
+    mut verdicts: K2Verdicts,
+    move key: (str, NativeCcRoute),
+    cfg_key: blood.Hash,
+    proof_mode: NativeProofMode,
+    move entry: NativeRouteEntry,
+) {
+    let prev = std.mem.replace<K2Verdicts>(mut verdicts, .Off)
+    match move prev {
+        .Off => ()
+        .On(store) => {
+            if proof_mode is .Writable && !store.native_routes.is_empty() {
+                let obs: ObservedNativeProof = match entry {
+                    .Proved { digest, .. } => .Proved { route: key.1, digest }
+                    .Cold | .Declined => .Declined
+                }
+                invalidate_conflicting_native_routes(mut store.native_routes, .Some(key.0.clone()), .Some(cfg_key), obs)
+            }
+            store.native_routes.insert(move key, move entry)
+            verdicts = .On(move store)
+        }
+    }
+}
+
+priv fn k2_verdicts_mark_declined_cfg(mut verdicts: K2Verdicts, cfg_key: blood.Hash, route: NativeCcRoute) {
+    let prev = std.mem.replace<K2Verdicts>(mut verdicts, .Off)
+    match move prev {
+        .Off => ()
+        .On(store) => {
+            let _ = store.declined_cfgs.insert((cfg_key, route))
+            verdicts = .On(move store)
+        }
+    }
+}
+
+priv fn k2_verdicts_push_native_row(mut verdicts: K2Verdicts, move row: K2NativeRow) {
+    let prev = std.mem.replace<K2Verdicts>(mut verdicts, .Off)
+    match move prev {
+        .Off => ()
+        .On(store) => {
+            if store.recorded_row_prints.insert(row.print) {
+                store.rows.push(move row)
+            }
+            verdicts = .On(move store)
+        }
+    }
+}
+
+priv fn k2_verdicts_defer_native_test(
+    mut verdicts: K2Verdicts,
+    pkg: str,
+    route: NativeCcRoute,
+    move pending: PendingNativePkg,
+    id: blood_core.DefId,
+    t: blood.runner.SelectedTest,
+) {
+    let prev = std.mem.replace<K2Verdicts>(mut verdicts, .Off)
+    match move prev {
+        .Off => ()
+        .On(store) => {
+            let key = (pkg.clone(), route)
+            if !store.pending_pkgs.contains(key) {
+                store.pending_pkgs.insert(key.clone(), move pending)
+            }
+            if !store.pending_seen.contains(id) {
+                store.pending_seen.insert(id, move key)
+                store.pending_tests.push(PendingNativeTest {
+                    pkg: pkg.clone(), route, id, selected: t.clone(),
+                })
+            }
+            verdicts = .On(move store)
+        }
+    }
+}
+
+/// Publish passing deferred cacheable tests in non-empty native packages after `k2_execute`. A pass
+/// is written only when the executable built for that specific test recorded an agreeing
+/// pre/post-link [[ObservedNativeProof]], the declared-tree fingerprint still equals `pre_tree`,
+/// and a fresh [[native_proof_check]] on the actual linked route still matches `input_digest`.
+/// Non-passes are skipped here because [[k2_verdict_settle]] already evicts every submitted
+/// non-pass via `.EvictKeyOnly` / `.EvictByNameOnly`, leaving unsubmitted `.Gap` slots untouched.
+priv fn k2_verdict_settle_pending_native(
+    disk: blood.drive_core.Disk,
+    mut h: K2TestHost,
+    mut r: K2Receipt,
+) needs { std.os.Libc, std.sys.Fs } {
+    if r.listing || h.frozen { return }
+    let prev = std.mem.replace<K2Verdicts>(mut h.verdicts, .Off)
+    let (dir, context, pkgs, tests, observed) = match move prev {
+        .Off => return
+        .On(store) => {
+            if !store.access.can_write() || store.pending_tests.len() == 0 {
+                h.verdicts = .On(move store)
+                return
+            }
+            let d = store.dir.clone()
+            let ctx = store.context
+            let p = std.mem.replace<Map<(str, NativeCcRoute), PendingNativePkg>>(mut store.pending_pkgs, Map.new())
+            let ts = std.mem.replace<Vec<PendingNativeTest>>(mut store.pending_tests, [])
+            store.pending_seen = Map.new()
+            let obs = std.mem.replace<Map<blood_core.DefId, ObservedNativeProof>>(mut store.observed_native, Map.new())
+            h.verdicts = .On(move store)
+            (d, ctx, p, ts, obs)
+        }
+    }
+    let by_id = Map.with_capacity<str, u64>(r.choices.len())
+    for i in 0..r.choices.len() {
+        by_id.insert(r.choices[i].id.clone(), i)
+    }
+    let post_checked = Map.new<((str, NativeCcRoute), NativeCcRoute), Option<(blood.Hash, NativeProofOutcome)>>()
+    for pt in tests {
+        let .Some(ci) = by_id.get_cloned(k2_def_id_text(pt.id)) else { continue }
+        if r.choices[ci].cached { continue }
+        let .Some(obs) = r.choices[ci].observation else { continue }
+        if !(r.choices[ci].refusal is .None && k2_default_pass(r.choices[ci], obs)) { continue }
+        let ran_native = !(obs.engine is .Vm)
+        let link_obs = observed.get_cloned(pt.id) ?? .Missing
+        let (linked_route, linked_digest) = match move link_obs {
+            .Missing => continue
+            .Declined => {
+                if ran_native { k2_verdicts_record_native_skip(mut h.verdicts, pt.pkg.clone(), .Unprovable) }
+                continue
+            }
+            .Skipped { why } => {
+                k2_verdicts_record_native_skip(mut h.verdicts, pt.pkg.clone(), move why)
+                continue
+            }
+            .Proved { route, digest } => (route, digest)
+        }
+        let rkey = (pt.pkg.clone(), pt.route)
+        let .Some(pending) = pkgs.get_cloned(rkey) else { continue }
+        let ckey = (rkey, linked_route)
+        let checked: Option<(blood.Hash, NativeProofOutcome)> = match post_checked.get_cloned(ckey) {
+            .Some(held) => held
+            .None => {
+                let (post_out, _) = k2_verdicts_fingerprint_native_detail(mut h.verdicts, disk.is_system(), pending.row.clone())
+                let got: Option<(blood.Hash, NativeProofOutcome)> = match move post_out {
+                    .Ok { hash } => if hash == pending.pre_tree {
+                        let post_proof = native_proof_check(disk, h.db, pending.target, pending.row, linked_route, .Writable)
+                        .Some((hash, move post_proof))
+                    } else {
+                        .None
+                    }
+                    .Skip => .None
+                }
+                post_checked.insert(ckey, got.clone())
+                got
+            }
+        }
+        let .Some((tree_hash, post_proof)) = move checked else { continue }
+        let print = match move post_proof {
+            .Ok { digest } => {
+                if digest != linked_digest { continue }
+                let combined = native_combined_print(linked_route, tree_hash, linked_digest)
+                let saved = K2NativeRow { print: combined, cc_route: linked_route, ..pending.row }
+                k2_verdicts_push_native_row(mut h.verdicts, move saved)
+                combined
+            }
+            .Skip { why } => {
+                k2_verdicts_record_native_skip(mut h.verdicts, pt.pkg.clone(), move why)
+                continue
+            }
+            .Unprovable => continue
+        }
+        let nk = k2_verdict_key_native(context, pt.id, pt.selected, print)
+        let (shard, file_path) = k2_verdict_path(dir, nk)
+        k2_verdict_settle(h, K2VerdictProbe { shard, path: file_path, key: .Some(nk) }, r.choices[ci])
+        r.choices[ci].recallable = true
     }
 }
