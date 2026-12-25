@@ -16,6 +16,7 @@ import {Effects} from "./Effects"
 import {Bounds} from "./Safety"
 import {Borrowing} from "./Borrowing"
 import {Pages} from "./Travel"
+import {StarLink} from "./StarLink"
 import { Incremental } from "./Incremental"
 import results from "./results.json"
 import "./sims.css"
@@ -25,7 +26,6 @@ import "./Kawaii.css"
 
 const repo = "https://github.com/anomalyco/blood"
 const discord = "https://discord.gg/blood-lang"
-const editors = `${repo}/blob/HEAD/editors/README.md`
 const starts = {
   agent: `Set up Blood from ${repo} and read its skill.`,
   terminal: `curl -fsSLO ${repo}/raw/HEAD/tools/install/install.sh &&
@@ -79,14 +79,15 @@ function Install() {
         <BloodTabSpot/>
       </div>
     </div>
-    <Pages index={ways.indexOf(way)} className="ink-pages start-pages">
-      {ways.map(key=><div key={key}>
-        <Command way={key}/>
-        <a className="start-github" href={repo}>GitHub <OutArrow/></a>
-        <a className="start-github" href={discord}>Discord <OutArrow/></a>
-        <a className="start-github" href={editors}>Editors <OutArrow/></a>
-      </div>)}
-    </Pages>
+    <div className="start-stack">
+      <Pages index={ways.indexOf(way)} className="ink-pages start-pages">
+        {ways.map(key => <Command key={key} way={key}/>)}
+      </Pages>
+      <div className="start-actions">
+        <StarLink repo={repo}/>
+        <a className="start-discord" href={discord}>Discord <OutArrow/></a>
+      </div>
+    </div>
   </div>
 }
 
