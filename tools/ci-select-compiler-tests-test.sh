@@ -3199,6 +3199,47 @@ commit_all r_inc edit-unrelated
 check_select r_inc "unrelated compiler/print/ edit does not select incremental suites" HEAD~1 HEAD 0 <<'EOF'
 EOF
 
+# Shared ThinLTO partition digest and linker-proof tests follow cc.blood and link_proof/prove.blood
+# without shadowing sibling cc_tests.blood / link_proof_tests.blood selection.
+if git -C "$repo" ls-files --error-unmatch \
+  compiler/emit/thinlto_partition_tests.blood >/dev/null 2>&1; then
+  printf 'ok   live thinlto_partition_tests.blood target is tracked\n'
+  pass=$((pass + 1))
+else
+  printf 'FAIL: live thinlto_partition_tests.blood target is missing from tracked files\n' >&2
+  fail=$((fail + 1))
+fi
+
+init_repo r_thinlto
+put_file r_thinlto compiler/emit/thinlto_partition_tests.blood 'test "tp" {}'
+put_file r_thinlto compiler/emit/cc.blood 'fn cc() -> u32 { 1 }'
+put_file r_thinlto compiler/emit/cc_tests.blood 'test "cc" {}'
+put_file r_thinlto compiler/emit/link_proof/prove.blood 'fn pr() -> u32 { 1 }'
+put_file r_thinlto compiler/emit/link_proof_tests.blood 'test "lp" {}'
+put_file r_thinlto compiler/print/print.blood 'fn p() -> u32 { 1 }'
+commit_all r_thinlto base
+
+put_file r_thinlto compiler/emit/cc.blood 'fn cc() -> u32 { 2 }'
+commit_all r_thinlto edit-cc
+check_select r_thinlto "cc.blood selects cc_tests and thinlto_partition_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/emit/cc_tests.blood
+compiler/emit/thinlto_partition_tests.blood
+EOF
+
+put_file r_thinlto compiler/emit/link_proof/prove.blood 'fn pr() -> u32 { 2 }'
+commit_all r_thinlto edit-prove
+check_select r_thinlto \
+  "link_proof/prove.blood selects link_proof_tests and thinlto_partition_tests" \
+  HEAD~1 HEAD 0 <<'EOF'
+compiler/emit/link_proof_tests.blood
+compiler/emit/thinlto_partition_tests.blood
+EOF
+
+put_file r_thinlto compiler/print/print.blood 'fn p() -> u32 { 2 }'
+commit_all r_thinlto edit-unrelated
+check_select r_thinlto "unrelated edit skips thinlto_partition_tests" HEAD~1 HEAD 0 <<'EOF'
+EOF
+
 # 45. compiler/codegen/hot_sizes_tests.blood selection on non-test .blood edits under
 # compiler/, std/, and pkg/core/ (without shadowing existing case arms).
 if git -C "$repo" ls-files --error-unmatch compiler/codegen/hot_sizes_tests.blood >/dev/null 2>&1; then

@@ -709,6 +709,9 @@ while IFS= read -r cf; do
       pick "compiler/drive/build/ref_swap_tests.blood"
       pick "compiler/drive/build/incremental_diff_tests.blood"
       ;;
+    compiler/emit/cc.blood|compiler/emit/link_proof/prove.blood)
+      pick "compiler/emit/thinlto_partition_tests.blood"
+      ;;
   esac
 done < "$tmp/changed"
 
