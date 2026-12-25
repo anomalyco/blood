@@ -1,0 +1,1311 @@
+/// Tests for Linux `io_uring` routing and stream/worker/upgrade support in [[serve_exchange_on]],
+/// [[serve_exchange]], and [[BoundServer.run]] (`uring_stream.blood`, `uring_reactor.blood`,
+/// `exchange.blood`, `server.blood`).
+namespace http
+
+priv fn urex_sleep_ms(ms: u64) {
+    let f = std.sync.WaitFlag.new()
+    let _ = f.wait_timeout(ms * 1_000_000u64)
+    f.close()
+}
+
+priv fn urex_counts(spy: std.sync.Shared<std.sync.Mutex<UrPollCounts>>) -> UrPollCounts {
+    std.sync.Shared.with_mutex<UrPollCounts, UrPollCounts>(spy) { mut st => st }
+}
+
+priv fn urex_reason_code(reason: StreamCloseReason) -> u64 {
+    match reason {
+        .PeerClosed => 1u64
+        .Overflow => 2u64
+        .WriteTimeout => 3u64
+        .IoError => 4u64
+        .Closed => 5u64
+        .Shutdown => 6u64
+    }
+}
+
+priv fn urex_hex_val(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u64())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 97u8 + 10u8).to_u64())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 65u8 + 10u8).to_u64())
+    } else {
+        .None
+    }
+}
+
+/// Decodes a chunked HTTP/1.1 response (starting at the status line) and returns the decoded body
+/// when headers end cleanly and the terminating `0\r\n\r\n` chunk is present with no trailing bytes.
+priv fn urex_decode_chunked_response(raw: [u8]) -> Option<std.bytes.Bytes> {
+    let n = raw.len()
+    let pos = 0u64
+    let found_head = false
+    while pos + 3u64 < n {
+        if raw[pos] == 13u8 && raw[pos + 1u64] == 10u8 && raw[pos + 2u64] == 13u8 && raw[pos + 3u64] == 10u8 {
+            pos += 4u64
+            found_head = true
+            break
+        }
+        pos += 1u64
+    }
+    if !found_head { return .None }
+    let out = std.bytes.Bytes.new()
+    loop {
+        let size = 0u64
+        let digits = 0u64
+        while pos < n {
+            let b = raw[pos]
+            if b == 13u8 { break }
+            let .Some(v) = urex_hex_val(b) else { return .None }
+            if size > (u64.MAX - v) / 16u64 { return .None }
+            size = size * 16u64 + v
+            digits += 1u64
+            pos += 1u64
+        }
+        if digits == 0u64 || pos + 1u64 >= n || raw[pos] != 13u8 || raw[pos + 1u64] != 10u8 {
+            return .None
+        }
+        pos += 2u64
+        if size == 0u64 {
+            if pos + 2u64 != n || raw[pos] != 13u8 || raw[pos + 1u64] != 10u8 {
+                return .None
+            }
+            return .Some(move out)
+        }
+        if size > n - pos || pos + size + 1u64 >= n { return .None }
+        for i in 0u64..size {
+            out.push_byte(raw[pos + i])
+        }
+        pos += size
+        if raw[pos] != 13u8 || raw[pos + 1u64] != 10u8 { return .None }
+        pos += 2u64
+    }
+}
+
+priv fn urex_upgrade_head() -> ResponseHead {
+    let res: Result<ResponseHead, InvalidHeader> = try {
+        let h = ResponseHead.new(101u16)
+        let h = h.with_header("Connection", "Upgrade")?
+        h.with_header("Upgrade", "echo")?
+    }
+    match res {
+        .Ok(h) => h
+        .Err(_) => ResponseHead.new(500u16)
+    }
+}
+
+priv fn urex_find_bytes(hay: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len() == 0u64 { return .Some(0u64) }
+    if hay.len() < needle.len() { return .None }
+    let limit = hay.len() - needle.len()
+    for i in 0u64..=limit {
+        let same = true
+        for j in 0u64..needle.len() {
+            if hay[i + j] != needle[j] {
+                same = false
+                break
+            }
+        }
+        if same { return .Some(i) }
+    }
+    .None
+}
+
+priv fn urex_wait_until(timeout_ms: u64, pred: () -> bool) -> bool needs { std.sys.Clock } {
+    let dl = read_deadline(std.sys.Clock.now(), timeout_ms)
+    loop {
+        if pred() { return true }
+        if std.sys.Clock.now() >= dl { return false }
+        urex_sleep_ms(2u64)
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum UrExBackend { Uring, Poll }
+
+priv fn urex_backend(listener: std.os.Fd) -> UrExBackend needs { std.sys.Net } {
+    if ur_probe_available(listener) { .Uring } else { .Poll }
+}
+
+priv fn urex_assert_routing(spy: std.sync.Shared<std.sync.Mutex<UrPollCounts>>, backend: UrExBackend) {
+    let c = urex_counts(spy)
+    match backend {
+        .Uring => assert c.opens == 1u64 && c.registers == 0u64 && c.waits == 0u64 && c.closes == 1u64
+        .Poll => assert c.opens >= 1u64 && c.opens == c.closes && c.waits >= 1u64
+    }
+}
+
+priv layer Ticker.UrExStop: Ticker {
+    fn on_tick(_now_ms: u64) -> TickAction { .Stop }
+}
+
+priv layer Ticker.UrExDone: Ticker needs { UrExLog } {
+    fn on_tick(_now_ms: u64) -> TickAction {
+        if UrExLog.is_done() { .Stop } else { .Continue }
+    }
+}
+
+priv layer Exchange.UrExPlain: Exchange {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(.Get, "/hello", 0u32)?
+    }
+
+    fn handle(_meta: RequestMeta, mut req: Request, _body: CompletedBody) -> Outcome {
+        if unmatched_response(req) is .Some(res) { return .Reply(res) }
+        .Reply(Response.text(200u16, move "world"))
+    }
+}
+
+priv shareable service UrExLog {
+    fn next_pull_big() -> u64
+    fn next_pull_abort() -> u64
+    fn set_close(route_id: u32, reason: StreamCloseReason)
+    fn get_close(route_id: u32) -> u64
+    fn set_upgrade_ok()
+    fn upgrade_ok() -> bool
+    fn set_pull_waiting()
+    fn pull_waiting() -> bool
+    fn set_pull_go()
+    fn pull_go() -> bool
+    fn set_v2()
+    fn is_v2() -> bool
+    fn reset_gate()
+    fn mark_gate_started()
+    fn gate_started() -> u64
+    fn mark_gate_finished()
+    fn gate_finished() -> u64
+    fn open_gate()
+    fn gate_open() -> bool
+    fn next_worker_pull() -> u64
+    fn set_done()
+    fn is_done() -> bool
+}
+
+priv layer UrExLog.Mem: UrExLog {
+    let pull_big: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let pull_abort: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let close_sse_tiny: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let close_sse_peer: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let close_pull_big: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let close_pull_abort: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let close_w_gate: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let up_ok: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let p_wait: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let p_go: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let v2: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let g_started: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let g_finished: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let g_open: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let w_pull: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
+    fn next_pull_big() -> u64 { pull_big.fetch_add(1u64, .AcqRel) }
+    fn next_pull_abort() -> u64 { pull_abort.fetch_add(1u64, .AcqRel) }
+    fn set_close(route_id: u32, reason: StreamCloseReason) {
+        let code = urex_reason_code(reason)
+        if route_id == 3u32 { close_sse_tiny.store(code, .Release) }
+        else if route_id == 4u32 { close_sse_peer.store(code, .Release) }
+        else if route_id == 5u32 { close_pull_big.store(code, .Release) }
+        else if route_id == 6u32 { close_pull_abort.store(code, .Release) }
+        else if route_id == 2u32 { close_w_gate.store(code, .Release) }
+    }
+    fn get_close(route_id: u32) -> u64 {
+        if route_id == 3u32 { close_sse_tiny.load(.Acquire) }
+        else if route_id == 4u32 { close_sse_peer.load(.Acquire) }
+        else if route_id == 5u32 { close_pull_big.load(.Acquire) }
+        else if route_id == 6u32 { close_pull_abort.load(.Acquire) }
+        else if route_id == 2u32 { close_w_gate.load(.Acquire) }
+        else { 0u64 }
+    }
+    fn set_upgrade_ok() { up_ok.store(true, .Release) }
+    fn upgrade_ok() -> bool { up_ok.load(.Acquire) }
+    fn set_pull_waiting() { p_wait.store(true, .Release) }
+    fn pull_waiting() -> bool { p_wait.load(.Acquire) }
+    fn set_pull_go() { p_go.store(true, .Release) }
+    fn pull_go() -> bool { p_go.load(.Acquire) }
+    fn set_v2() { v2.store(true, .Release) }
+    fn is_v2() -> bool { v2.load(.Acquire) }
+    fn reset_gate() {
+        g_open.store(false, .Release)
+        g_started.store(0u64, .Release)
+        g_finished.store(0u64, .Release)
+        close_w_gate.store(0u64, .Release)
+    }
+    fn mark_gate_started() { let _ = g_started.fetch_add(1u64, .AcqRel) }
+    fn gate_started() -> u64 { g_started.load(.Acquire) }
+    fn mark_gate_finished() { let _ = g_finished.fetch_add(1u64, .AcqRel) }
+    fn gate_finished() -> u64 { g_finished.load(.Acquire) }
+    fn open_gate() { g_open.store(true, .Release) }
+    fn gate_open() -> bool { g_open.load(.Acquire) }
+    fn next_worker_pull() -> u64 { w_pull.fetch_add(1u64, .AcqRel) }
+    fn set_done() { done.store(true, .Release) }
+    fn is_done() -> bool { done.load(.Acquire) }
+}
+
+priv layer Exchange.UrExSuite: Exchange needs { SseHub, UrExLog, std.sys.Net } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(.Get, "/hello", 0u32)?
+        b.add(.Get, "/pipe", 1u32)?
+        b.add(.Get, "/abort", 2u32)?
+        b.add(.Get, "/sse-tiny", 3u32)?
+        b.add(.Get, "/sse-peer", 4u32)?
+        b.add(.Get, "/pull-big", 5u32)?
+        b.add(.Get, "/pull-abort", 6u32)?
+        b.add(.Get, "/upgrade-ok", 7u32)?
+        b.add(.Get, "/upgrade-decline", 8u32)?
+    }
+
+    fn handle(meta: RequestMeta, mut req: Request, _body: CompletedBody) -> Outcome {
+        if unmatched_response(req) is .Some(res) { return .Reply(res) }
+        if meta.route_id == 0u32 {
+            .Reply(Response.text(200u16, move "world"))
+        } else if meta.route_id == 1u32 {
+            .Pipe { upstream: ClientRequest.get("http://127.0.0.1:1/nope") }
+        } else if meta.route_id == 2u32 {
+            .Abort
+        } else if meta.route_id == 3u32 {
+            let _ = SseHub.subscribe(meta.conn_id, "tiny")
+            let _ = SseHub.publish("tiny", SseFrame.data(move "hi"))
+            .Sse {
+                head: ResponseHead.sse(),
+                config: SseConfig { max_queue_bytes: 32u64, heartbeat_ms: 30u64 },
+                flight: FlightId.new(10u64),
+            }
+        } else if meta.route_id == 4u32 {
+            let _ = SseHub.subscribe(meta.conn_id, "peer")
+            let _ = SseHub.publish("peer", SseFrame.data(move "open"))
+            .Sse {
+                head: ResponseHead.sse(),
+                config: SseConfig { max_queue_bytes: 1024u64 },
+                flight: FlightId.new(11u64),
+            }
+        } else if meta.route_id == 5u32 {
+            .Pull { head: ResponseHead.ok(), flight: FlightId.new(20u64) }
+        } else if meta.route_id == 6u32 {
+            .Pull { head: ResponseHead.ok(), flight: FlightId.new(21u64) }
+        } else if meta.route_id == 7u32 {
+            .Upgrade { head: urex_upgrade_head(), flight: FlightId.new(30u64) }
+        } else {
+            .Upgrade { head: urex_upgrade_head(), flight: FlightId.new(31u64) }
+        }
+    }
+
+    fn pull(_meta: RequestMeta, flight: FlightId, mut out: std.bytes.Bytes) -> PullStep {
+        if flight.raw() == 20u64 {
+            let step = UrExLog.next_pull_big()
+            if step == 10u64 { return .Wait }
+            if step >= 21u64 { return .Done }
+            for _i in 0u64..64u64 {
+                out.push_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            }
+            .More
+        } else {
+            let step = UrExLog.next_pull_abort()
+            if step == 0u64 {
+                out.push_str("partial-chunk")
+                .More
+            } else {
+                .Abort
+            }
+        }
+    }
+
+    fn on_upgrade(_meta: RequestMeta, flight: FlightId, move detached: DetachedConn) -> Option<DetachedConn> {
+        if flight.raw() != 30u64 {
+            return .Some(move detached)
+        }
+        let (fd, buffered) = DetachedConn.into_fd(move detached)
+        let trail = std.bytes.to_str(buffered.view_of()) ?? ""
+        if trail == "PING-TRAIL" {
+            UrExLog.set_upgrade_ok()
+        }
+        let reply = std.bytes.Bytes.new()
+        reply.push_str("PONG:")
+        reply.push_bytes(buffered.view_of())
+        std.sys.Net.set_nonblocking(fd, false) ?? ()
+        std.sys.Net.send(fd, reply.view_of()) ?? ()
+        std.sys.Net.close_quiet(move fd)
+        .None
+    }
+
+    fn on_close(meta: RequestMeta, reason: StreamCloseReason) {
+        UrExLog.set_close(meta.route_id, reason)
+    }
+}
+
+priv layer Exchange.UrExReload: Exchange needs { UrExLog } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(.Get, "/v1", 0u32)?
+        b.add(.Get, "/pull-wait", 1u32)?
+        if UrExLog.is_v2() {
+            b.add(.Get, "/v2", 2u32)?
+        }
+    }
+
+    fn handle(meta: RequestMeta, mut req: Request, _body: CompletedBody) -> Outcome {
+        if unmatched_response(req) is .Some(res) { return .Reply(res) }
+        if meta.route_id == 0u32 {
+            .Reply(Response.text(200u16, move "one"))
+        } else if meta.route_id == 1u32 {
+            .Pull { head: ResponseHead.ok(), flight: FlightId.new(1u64) }
+        } else {
+            .Reply(Response.text(200u16, move "two"))
+        }
+    }
+
+    fn pull(_meta: RequestMeta, _flight: FlightId, mut out: std.bytes.Bytes) -> PullStep {
+        if !UrExLog.pull_go() {
+            UrExLog.set_pull_waiting()
+            return .Wait
+        }
+        out.push_str("woke")
+        .Done
+    }
+}
+
+priv layer Exchange.UrExWorker: Exchange needs { UrExLog } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(.Get, "/hello", 0u32)?
+        b.add_with_plan(.Get, "/w-ok", 1u32, .Worker {})?
+        b.add_with_plan(.Get, "/w-gate", 2u32, .Worker {})?
+        b.add_with_plan(.Get, "/w-sse", 3u32, .Worker {})?
+        b.add_with_plan(.Get, "/w-pull", 4u32, .Worker {})?
+        b.add_with_plan(.Get, "/w-upgrade", 5u32, .Worker {})?
+        b.add_with_plan(.Get, "/w-pipe", 6u32, .Worker {})?
+        b.add_with_plan(.Get, "/w-abort", 7u32, .Worker {})?
+        b.add(.Get, "/bye", 8u32)?
+    }
+
+    fn handle(meta: RequestMeta, mut req: Request, _body: CompletedBody) -> Outcome {
+        if unmatched_response(req) is .Some(res) { return .Reply(res) }
+        if meta.route_id == 0u32 {
+            .Reply(Response.text(200u16, move "inline-start"))
+        } else if meta.route_id == 8u32 {
+            .Reply(Response.text(200u16, move "inline-end"))
+        } else {
+            .Reply(Response.status(500u16))
+        }
+    }
+
+    fn pull(_meta: RequestMeta, _flight: FlightId, mut out: std.bytes.Bytes) -> PullStep {
+        let step = UrExLog.next_worker_pull()
+        if step == 0u64 {
+            out.push_str("part1-")
+            .More
+        } else {
+            out.push_str("part2")
+            .Done
+        }
+    }
+
+    fn on_close(meta: RequestMeta, reason: StreamCloseReason) {
+        UrExLog.set_close(meta.route_id, reason)
+    }
+}
+
+priv layer WorkerHandler.UrEx: WorkerHandler needs { SseHub, UrExLog, std.sys.Clock } {
+    fn handle(meta: RequestMeta, mut _req: Request, _body: CompletedBody) -> Outcome {
+        if meta.route_id == 1u32 {
+            .Reply(Response.text(200u16, move "worker-ok"))
+        } else if meta.route_id == 2u32 {
+            UrExLog.mark_gate_started()
+            let _ = urex_wait_until(5_000u64) { => UrExLog.gate_open() }
+            UrExLog.mark_gate_finished()
+            .Reply(Response.text(200u16, move "worker-gated"))
+        } else if meta.route_id == 3u32 {
+            let _ = SseHub.subscribe(meta.conn_id, "wsse")
+            .Sse {
+                head: ResponseHead.sse(),
+                config: SseConfig { max_queue_bytes: 64u64 },
+                flight: FlightId.new(41u64),
+            }
+        } else if meta.route_id == 4u32 {
+            .Pull { head: ResponseHead.ok(), flight: FlightId.new(40u64) }
+        } else if meta.route_id == 5u32 {
+            .Upgrade { head: urex_upgrade_head(), flight: FlightId.new(42u64) }
+        } else if meta.route_id == 6u32 {
+            .Pipe { upstream: ClientRequest.get("http://127.0.0.1:1/nope") }
+        } else {
+            .Abort
+        }
+    }
+}
+
+priv fn urex_promote_resume_http_checks(
+    mut ring: std.sys.Uring,
+    mut st: UringState,
+    lraw: i32,
+    router: Router,
+    session: ExchangeSession,
+    cur: Now,
+) needs { Exchange, SseHub, WorkerLane, PipeLane, std.sys.Net } {
+    provide { ExchangeDispatchOps(session, 11u64) } {
+        st.slots[1u64].tx_inflight = false
+        st.slots[1u64].tx_inflight_len = 0u64
+        uring_promote_resume_http(mut ring, mut st, router, 1u64, cur)
+        assert st.slots[1u64].kind == .Http
+        assert st.slots[1u64].tx_staged is .None
+        assert st.slots[1u64].conn.phase() is .Writing { keep: true, .. }
+        assert st.slots[1u64].tx_inflight
+
+        st.phase = .Draining { until_ms: sat_add_ms(cur.ms, 5_000u64) }
+        st.slots[2u64].tx_inflight = false
+        st.slots[2u64].tx_inflight_len = 0u64
+        uring_promote_resume_http(mut ring, mut st, router, 2u64, cur)
+        assert st.slots[2u64].kind == .Http
+        assert st.slots[2u64].tx_staged is .None
+        assert st.slots[2u64].conn.phase() is .Writing { keep: false, .. }
+        assert st.slots[2u64].tx_inflight
+
+        let _ = ring.submit_and_wait(2u32)
+        let no_owned: Option<std.os.Fd> = .None
+        defer drop_owned_listener(move no_owned)
+        let no_wake = OffloadWake.none()
+        defer no_wake.release()
+        ur_reap_turn(mut ring, mut st, mut no_owned, lraw, router, cur, no_wake)
+    }
+}
+
+test "uring exchange: pending accounting, staged tx head charge, and ResumeHttp promotion" {
+    // Pure cross-platform checks for uring_slot_pending and uring_resolve_stream.
+    let cfg = Config {}
+    let st0 = ur_state_new(cfg, 4u64, 7u64)
+    let slot0 = UrSlot { fd: 9, gen: 3u64, conn: Conn.open(cfg, 0u64) }
+    slot0.conn.tx.push_bytes(b"0123456789")
+    slot0.conn.sent = 4u64
+    assert uring_slot_pending(slot0) == 6u64
+    let staged0 = std.bytes.Bytes.new()
+    staged0.push_bytes(b"abc")
+    slot0.tx_staged = .Some(move staged0)
+    assert uring_slot_pending(slot0) == 9u64
+    slot0.tx_inflight = true
+    slot0.tx_inflight_len = 20u64
+    assert uring_slot_pending(slot0) == 23u64
+    slot0.tx_inflight_len = u64.MAX
+    assert uring_slot_pending(slot0) == u64.MAX
+    st0.slots.push(move slot0)
+    let id0 = ConnId { slot: 0u32, gen: 3u32 }
+    assert uring_resolve_stream(st0, id0) is .None
+    st0.slots[0u64].kind = .Stream
+    st0.slots[0u64].stream = .Some(sse_slot_from_config(cfg, SseConfig { max_queue_bytes: 64u64 }, 0u64))
+    assert uring_resolve_stream(st0, id0) is .Some
+    assert uring_resolve_stream(st0, ConnId { slot: 0u32, gen: 4u32 }) is .None
+    assert uring_resolve_stream(st0, ConnId { slot: 5u32, gen: 3u32 }) is .None
+    st0.slots[0u64].closing = true
+    assert uring_resolve_stream(st0, id0) is .None
+
+    // Live-ring checks for staged tx overflow with tx_head_uncounted and ResumeHttp promotion.
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, SseHub.None, WorkerLane.None, PipeLane.None, Exchange.UrExPlain } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        if !ur_probe_available(listener) { return }
+        let lraw = listener.borrow().raw_fd()
+        let port = std.sys.Net.local_port(listener)?
+        let router = compile_exchange()?
+
+        let c0 = ur_test_connect(port)?
+        defer std.sys.Net.close_quiet(move c0)
+        let s0_opt: Option<std.os.Fd> = .Some(std.sys.Net.accept(listener)?)
+        defer drop_owned_listener(move s0_opt)
+        if s0_opt is .Some(fd) { std.sys.Net.set_nonblocking(fd, true)? }
+        let c1 = ur_test_connect(port)?
+        defer std.sys.Net.close_quiet(move c1)
+        let s1_opt: Option<std.os.Fd> = .Some(std.sys.Net.accept(listener)?)
+        defer drop_owned_listener(move s1_opt)
+        if s1_opt is .Some(fd) { std.sys.Net.set_nonblocking(fd, true)? }
+        let c2 = ur_test_connect(port)?
+        defer std.sys.Net.close_quiet(move c2)
+        let s2_opt: Option<std.os.Fd> = .Some(std.sys.Net.accept(listener)?)
+        defer drop_owned_listener(move s2_opt)
+        if s2_opt is .Some(fd) { std.sys.Net.set_nonblocking(fd, true)? }
+
+        let .Some(ring) = ur_open_ring(lraw) else { return }
+        let st = ur_state_new(cfg, 4u64, 11u64)
+        let raw0 = match s0_opt.take() { .Some(fd) => std.os.into_raw(move fd), .None => -1 }
+        let raw1 = match s1_opt.take() { .Some(fd) => std.os.into_raw(move fd), .None => -1 }
+        let raw2 = match s2_opt.take() { .Some(fd) => std.os.into_raw(move fd), .None => -1 }
+
+        // Slot 0: uncounted in-flight SSE head (100B) allows 10B body under 16B cap, rejects +7B.
+        let sse0 = sse_slot_from_config(cfg, SseConfig { max_queue_bytes: 16u64 }, 10u64)
+        st.slots.push(UrSlot {
+            fd: raw0,
+            gen: 1u64,
+            conn: Conn.open(cfg, 10u64),
+            kind: .Stream,
+            stream: .Some(sse0),
+            tx_inflight: true,
+            tx_inflight_len: 100u64,
+            tx_head_uncounted: 100u64,
+        })
+        st.open = 1u64
+        assert uring_queue_stream_bytes(mut ring, mut st, 0u64, 16u64, b"0123456789", .Body)
+        assert uring_slot_pending(st.slots[0u64]) == 110u64
+        assert !uring_queue_stream_bytes(mut ring, mut st, 0u64, 16u64, b"abcdefg", .Body)
+        assert st.slots[0u64].closing
+        assert st.closed_streams.len() == 1u64 && st.closed_streams[0u64].reason == .Overflow
+        // Clear the synthetic in-flight flag so ur_teardown never waits on a non-existent CQE.
+        st.slots[0u64].tx_inflight = false
+        st.slots[0u64].tx_inflight_len = 0u64
+        ur_maybe_finish_close(ring, mut st, 0u64)
+
+        // Slot 1: worker keep-alive reply staged behind an in-flight SEND promotes with keep=true.
+        let sse1 = SseSlot { pause_reads: true, ..sse_slot_from_config(cfg, SseConfig { max_queue_bytes: 256u64 }, 10u64) }
+        st.slots.push(UrSlot {
+            fd: raw1,
+            gen: 2u64,
+            conn: Conn.open(cfg, 10u64),
+            kind: .Stream,
+            stream: .Some(sse1),
+            tx_inflight: true,
+            tx_inflight_len: 10u64,
+        })
+        st.open += 1u64
+        let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        let id1 = ConnId { slot: 1u32, gen: 2u32 }
+        assert uring_finish_worker_keepalive(mut ring, mut st, id1, reply, 100u64) == .Queued
+        assert st.slots[1u64].kind == .ResumeHttp
+        assert st.slots[1u64].stream is .None
+        assert uring_slot_pending(st.slots[1u64]) == 10u64 + reply.len()
+
+        // Slot 2: same transition promoted while draining clears keep-alive (keep=false).
+        let sse2 = SseSlot { pause_reads: true, ..sse_slot_from_config(cfg, SseConfig { max_queue_bytes: 256u64 }, 10u64) }
+        st.slots.push(UrSlot {
+            fd: raw2,
+            gen: 3u64,
+            conn: Conn.open(cfg, 10u64),
+            kind: .Stream,
+            stream: .Some(sse2),
+            tx_inflight: true,
+            tx_inflight_len: 4u64,
+        })
+        st.open += 1u64
+        let id2 = ConnId { slot: 2u32, gen: 3u32 }
+        assert uring_finish_worker_keepalive(mut ring, mut st, id2, reply, 100u64) == .Queued
+        assert st.slots[2u64].kind == .ResumeHttp
+
+        let session = ExchangeSession.new()
+        defer session.close()
+        let dc = DateCache.new()
+        let cur = dc.now()
+        urex_promote_resume_http_checks(mut ring, mut st, lraw, router, session, cur)
+        ur_teardown(move ring, mut st)
+
+        let dl = read_deadline(std.sys.Clock.now(), 2_000u64)
+        let b1 = std.bytes.Bytes.new()
+        assert ur_test_read_to_eof(c1, mut b1, dl)?
+        assert (std.bytes.to_str(b1.view_of()) ?? "") == "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        let b2 = std.bytes.Bytes.new()
+        assert ur_test_read_to_eof(c2, mut b2, dl)?
+        assert (std.bytes.to_str(b2.view_of()) ?? "") == "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+    }
+}
+
+test "uring exchange: routing, fallbacks, claim failures, pre-run shutdown, and Poll scope cancel" {
+    // 1. Mock Poll.Test + Net.Live reuses the probed Poller (no double-open) for serve_exchange_on
+    //    and BoundServer.run; Poll.open failure propagates immediately.
+    provide { std.sys.Net.Live, std.sys.Clock.Live, Exchange.UrExPlain, Ticker.UrExStop, SseHub.None, WorkerLane.None, PipeLane.None } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let backend = urex_backend(listener)
+
+        let spy1 = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+        defer std.sync.Shared.release_mutex<UrPollCounts>(move spy1)
+        provide { std.sys.Poll.Test } {
+            provide { UrBasePollFwd } {
+                provide { UrSpyPoll(spy1) } {
+                    serve_exchange_on(listener, ServeOptions { tick_ms: .None, drain_ms: 50u64 })?
+                }
+            }
+        }
+        let c1 = urex_counts(spy1)
+        assert c1.opens == 1u64 && c1.registers == 1u64 && c1.waits == 1u64 && c1.closes == 1u64
+
+        let (bs_mock, bh_mock) = BoundServer.bind(ServerConfig { tick_ms: .None, drain_ms: 50u64 })?
+        defer bh_mock.release()
+        let spy_bm = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+        defer std.sync.Shared.release_mutex<UrPollCounts>(move spy_bm)
+        provide { std.sys.Poll.Test } {
+            provide { UrBasePollFwd } {
+                provide { UrSpyPoll(spy_bm) } {
+                    bs_mock.run()?
+                }
+            }
+        }
+        let cbm = urex_counts(spy_bm)
+        assert cbm.opens == 1u64 && cbm.registers >= 1u64 && cbm.waits >= 1u64 && cbm.closes == 1u64
+
+        let fail1 = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+        defer std.sync.Shared.release_mutex<UrPollCounts>(move fail1)
+        let got_emfile1 = provide { UrFailOpenPoll(fail1) } {
+            try {
+                serve_exchange_on(listener, ServeOptions { tick_ms: .None, drain_ms: 50u64 })?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind is .Other { code } && code == std.os.EMFILE
+                _ => ?
+            }
+        }
+        let f1 = urex_counts(fail1)
+        assert got_emfile1 && f1.opens == 1u64 && f1.closes == 0u64
+
+        let (bs_fail, bh_fail) = BoundServer.bind(ServerConfig { tick_ms: .None, drain_ms: 50u64 })?
+        defer bh_fail.release()
+        let fail2 = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+        defer std.sync.Shared.release_mutex<UrPollCounts>(move fail2)
+        let got_emfile2 = provide { UrFailOpenPoll(fail2) } {
+            try {
+                bs_fail.run()?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind is .Other { code } && code == std.os.EMFILE
+                _ => ?
+            }
+        }
+        let f2 = urex_counts(fail2)
+        assert got_emfile2 && f2.opens == 1u64 && f2.closes == 0u64 && bh_fail.is_done()
+
+        // 2. serve_exchange(0) routes to io_uring when available.
+        let spy_se = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+        defer std.sync.Shared.release_mutex<UrPollCounts>(move spy_se)
+        provide { std.sys.Poll.Live } {
+            provide { UrBasePollFwd } {
+                provide { UrSpyPoll(spy_se) } {
+                    serve_exchange(0u16, ServeOptions { tick_ms: .Some(1u64), drain_ms: 50u64 })?
+                }
+            }
+        }
+        urex_assert_routing(spy_se, backend)
+
+        // 3. Pre-run ServerHandle.shutdown() stops cleanly without falling back to Poll.
+        let (bs_pre, bh_pre) = BoundServer.bind(ServerConfig { tick_ms: .None, drain_ms: 50u64 })?
+        defer bh_pre.release()
+        bh_pre.shutdown()
+        let spy_pre = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+        defer std.sync.Shared.release_mutex<UrPollCounts>(move spy_pre)
+        provide { std.sys.Poll.Live } {
+            provide { UrBasePollFwd } {
+                provide { UrSpyPoll(spy_pre) } {
+                    bs_pre.run()?
+                }
+            }
+        }
+        assert bh_pre.is_done() && !bh_pre.is_ready()
+        let cpre = urex_counts(spy_pre)
+        if backend is .Uring {
+            assert cpre.opens == 1u64 && cpre.registers == 0u64 && cpre.waits == 0u64 && cpre.closes == 1u64
+        } else {
+            assert cpre.opens >= 1u64 && cpre.opens == cpre.closes
+        }
+
+        // 4. Active PipeLane.Live keeps both serve_exchange_on and BoundServer.run on Poll (1 open).
+        provide { std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+            let spy_p1 = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+            defer std.sync.Shared.release_mutex<UrPollCounts>(move spy_p1)
+            provide { UrBasePollFwd } {
+                provide { UrSpyPoll(spy_p1) } {
+                    provide { http.PipeLane.Live(PipeConfig {}) } {
+                        serve_exchange_on(listener, ServeOptions { tick_ms: .Some(1u64), drain_ms: 50u64 })?
+                    }
+                }
+            }
+            let cp1 = urex_counts(spy_p1)
+            assert cp1.opens == 1u64 && cp1.registers >= 1u64 && cp1.waits >= 1u64 && cp1.closes == 1u64
+
+            let (bs_p, bh_p) = BoundServer.bind(ServerConfig { tick_ms: .Some(1u64), drain_ms: 50u64 })?
+            defer bh_p.release()
+            let spy_p2 = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+            defer std.sync.Shared.release_mutex<UrPollCounts>(move spy_p2)
+            provide { UrBasePollFwd } {
+                provide { UrSpyPoll(spy_p2) } {
+                    provide { http.PipeLane.Live(PipeConfig {}) } {
+                        bs_p.run()?
+                    }
+                }
+            }
+            let cp2 = urex_counts(spy_p2)
+            assert cp2.opens == 1u64 && cp2.registers >= 1u64 && cp2.waits >= 1u64 && cp2.closes == 1u64
+        }
+
+        // 5. SseHub claim failure propagates without falling back to Poll.
+        provide { std.sys.Poll.Live, std.sys.Random.Fixed } {
+            provide { SseHub.Memory(SseHubConfig { max_pending_per_conn: 4u64 }) } {
+                assert SseHub.claim_reactor(999_999u64, OffloadWake.none())
+                defer SseHub.release_reactor(999_999u64)
+
+                let spy_sh1 = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+                defer std.sync.Shared.release_mutex<UrPollCounts>(move spy_sh1)
+                let bad_sh1 = provide { UrBasePollFwd } {
+                    provide { UrSpyPoll(spy_sh1) } {
+                        try {
+                            serve_exchange_on(listener, ServeOptions { tick_ms: .Some(1u64), drain_ms: 50u64 })?
+                            false
+                        } catch {
+                            std.sys.IoError { kind, .. } => kind is .Invalid
+                            _ => ?
+                        }
+                    }
+                }
+                assert bad_sh1
+                let csh1 = urex_counts(spy_sh1)
+                if backend is .Uring {
+                    assert csh1.opens == 1u64 && csh1.registers == 0u64 && csh1.waits == 0u64 && csh1.closes == 1u64
+                }
+
+                let (bs_sh, bh_sh) = BoundServer.bind(ServerConfig { tick_ms: .Some(1u64), drain_ms: 50u64 })?
+                defer bh_sh.release()
+                let spy_sh2 = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+                defer std.sync.Shared.release_mutex<UrPollCounts>(move spy_sh2)
+                let bad_sh2 = provide { UrBasePollFwd } {
+                    provide { UrSpyPoll(spy_sh2) } {
+                        try {
+                            bs_sh.run()?
+                            false
+                        } catch {
+                            std.sys.IoError { kind, .. } => kind is .Invalid
+                            _ => ?
+                        }
+                    }
+                }
+                assert bad_sh2 && bh_sh.is_done()
+                let csh2 = urex_counts(spy_sh2)
+                if backend is .Uring {
+                    assert csh2.opens == 1u64 && csh2.registers == 0u64 && csh2.waits == 0u64 && csh2.closes == 1u64
+                }
+            }
+
+            // 6. WorkerLane claim failure propagates without Poll fallback and releases SseHub.
+            provide { std.tasks.Tasks = std.tasks.PoolTasks, SseHub.Memory(SseHubConfig { max_pending_per_conn: 4u64 }) } {
+                let pool = WorkerPool.new(WorkerConfig { workers: 1u64 })?
+                defer pool.release()
+                pool.close()
+                provide { http.WorkerLane.FromPool(pool) } {
+                    let spy_wl1 = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+                    defer std.sync.Shared.release_mutex<UrPollCounts>(move spy_wl1)
+                    let bad_wl1 = provide { UrBasePollFwd } {
+                        provide { UrSpyPoll(spy_wl1) } {
+                            try {
+                                serve_exchange_on(listener, ServeOptions { tick_ms: .Some(1u64), drain_ms: 50u64 })?
+                                false
+                            } catch {
+                                std.sys.IoError { kind, .. } => kind is .Invalid
+                                _ => ?
+                            }
+                        }
+                    }
+                    assert bad_wl1
+                    let cwl1 = urex_counts(spy_wl1)
+                    if backend is .Uring {
+                        assert cwl1.opens == 1u64 && cwl1.registers == 0u64 && cwl1.waits == 0u64 && cwl1.closes == 1u64
+                    }
+                    assert SseHub.claim_reactor(999_998u64, OffloadWake.none())
+                    SseHub.release_reactor(999_998u64)
+
+                    let (bs_wl, bh_wl) = BoundServer.bind(ServerConfig { tick_ms: .Some(1u64), drain_ms: 50u64 })?
+                    defer bh_wl.release()
+                    let spy_wl2 = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+                    defer std.sync.Shared.release_mutex<UrPollCounts>(move spy_wl2)
+                    let bad_wl2 = provide { UrBasePollFwd } {
+                        provide { UrSpyPoll(spy_wl2) } {
+                            try {
+                                bs_wl.run()?
+                                false
+                            } catch {
+                                std.sys.IoError { kind, .. } => kind is .Invalid
+                                _ => ?
+                            }
+                        }
+                    }
+                    assert bad_wl2 && bh_wl.is_done()
+                    let cwl2 = urex_counts(spy_wl2)
+                    if backend is .Uring {
+                        assert cwl2.opens == 1u64 && cwl2.registers == 0u64 && cwl2.waits == 0u64 && cwl2.closes == 1u64
+                    }
+                    assert SseHub.claim_reactor(999_997u64, OffloadWake.none())
+                    SseHub.release_reactor(999_997u64)
+                }
+            }
+        }
+    }
+
+    // 7. Virtual Net (native_fd = None) + Poll.Test stays on Poll with 1 open and 1 close.
+    provide { UrMockNet, std.sys.Clock.Live, Exchange.UrExPlain, Ticker.UrExStop, SseHub.None, WorkerLane.None, PipeLane.None } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let spy_v = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+        defer std.sync.Shared.release_mutex<UrPollCounts>(move spy_v)
+        provide { std.sys.Poll.Test } {
+            provide { UrBasePollFwd } {
+                provide { UrSpyPoll(spy_v) } {
+                    serve_exchange_on(listener, ServeOptions { tick_ms: .None, drain_ms: 50u64 })?
+                }
+            }
+        }
+        let cv = urex_counts(spy_v)
+        assert cv.opens == 1u64 && cv.registers == 1u64 && cv.waits == 1u64 && cv.closes == 1u64
+    }
+
+    // 8. Poll-fallback serve_exchange_on still exits promptly on scope cancel without draining.
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks, Exchange.UrExPlain } {
+        let listener = listen(0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = sc_half_request(std.sys.Net.local_port(listener)?)?
+        defer std.sys.Net.close_quiet(move client)
+        let spy_sc = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+        defer std.sync.Shared.release_mutex<UrPollCounts>(move spy_sc)
+        let ticks = scope {
+            provide { ScPollNet, UrBasePollFwd, ScTicksOf(std.tasks.scope_token()), ScTicker, SseHub.None, WorkerLane.None, PipeLane.None } {
+                provide { UrSpyPoll(spy_sc) } {
+                    serve_exchange_on(listener, ServeOptions { tick_ms: .Some(5u64), drain_ms: 60_000u64 })?
+                    ScTicks.count()
+                }
+            }
+        }
+        assert ticks == 2u64
+        assert sc_was_closed(client)?
+        let csc = urex_counts(spy_sc)
+        assert csc.opens == 1u64 && csc.registers >= 1u64 && csc.waits >= 1u64 && csc.closes == 1u64
+    }
+}
+
+test "uring exchange: serve_exchange_on inline, pipelining, Pipe 501, Abort, SSE, Pull, and Upgrade" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Fixed,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        UrExLog.Mem,
+    } {
+        provide { SseHub.Memory(SseHubConfig { max_pending_per_conn: 16u64 }) } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 32 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let backend = urex_backend(listener)
+            let spy = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+            defer std.sync.Shared.release_mutex<UrPollCounts>(move spy)
+
+
+            let err_opt: Option<std.sys.IoError> = try {
+                scope {
+                    let client: std.tasks.Task<(), std.sys.IoError> = fork {
+                        defer UrExLog.set_done()
+                        let dl = read_deadline(std.sys.Clock.now(), 10_000u64)
+
+                        // 1. Keep-alive + pipelining + Outcome.Pipe -> 501.
+                        let c_ka = ur_test_connect(port)?
+                        defer std.sys.Net.close_quiet(move c_ka)
+                        let b_ka = std.bytes.Bytes.new()
+                        std.sys.Net.send(c_ka, b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")?
+                        assert ur_test_read_until(c_ka, mut b_ka, "\r\n\r\nworld", dl)?
+                        b_ka.clear()
+                        std.sys.Net.send(c_ka, b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\nGET /pipe HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                        assert ur_test_read_to_eof(c_ka, mut b_ka, dl)?
+                        let p200 = urex_find_bytes(b_ka.view_of(), b"HTTP/1.1 200 ")
+                        let p501 = urex_find_bytes(b_ka.view_of(), b"HTTP/1.1 501 ")
+                        assert p200 is .Some(i0) && p501 is .Some(i1) && i0 < i1
+
+                        // 2. Outcome.Abort closes without writing a response.
+                        let c_ab = ur_test_connect(port)?
+                        defer std.sys.Net.close_quiet(move c_ab)
+                        std.sys.Net.send(c_ab, b"GET /abort HTTP/1.1\r\nHost: x\r\n\r\n")?
+                        assert ur_test_expect_closed(c_ab, dl)?
+
+                        // 3. Outcome.Sse with 32B max_queue_bytes, same-turn publish, heartbeat, overflow.
+                        let c_sse = ur_test_connect(port)?
+                        defer std.sys.Net.close_quiet(move c_sse)
+                        let b_sse = std.bytes.Bytes.new()
+                        std.sys.Net.send(c_sse, b"GET /sse-tiny HTTP/1.1\r\nHost: x\r\n\r\n")?
+                        assert ur_test_read_until(c_sse, mut b_sse, "data: hi\n\n", dl)?
+                        assert ur_test_read_until(c_sse, mut b_sse, ": keepalive\n\n", dl)?
+                        let big_msg = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                        assert SseHub.publish("tiny", SseFrame.data(move big_msg)) == 1u64
+                        assert ur_test_read_to_eof(c_sse, mut b_sse, dl)?
+                        assert urex_wait_until(2_000u64) { => UrExLog.get_close(3u32) == 2u64 }
+                        assert SseHub.subscriber_count("tiny") == 0u64
+
+                        // 4. Outcome.Sse peer disconnect records PeerClosed and unsubscribes.
+                        let c_peer = ur_test_connect(port)?
+                        let b_peer = std.bytes.Bytes.new()
+                        let peer_ok = try {
+                            std.sys.Net.send(c_peer, b"GET /sse-peer HTTP/1.1\r\nHost: x\r\n\r\n")?
+                            ur_test_read_until(c_peer, mut b_peer, "data: open\n\n", dl)?
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                        std.sys.Net.close_quiet(move c_peer)
+                        assert peer_ok
+                        assert urex_wait_until(2_000u64) { => UrExLog.get_close(4u32) == 1u64 }
+                        assert SseHub.subscriber_count("peer") == 0u64
+
+                        // 5. Outcome.Pull > 64 KiB with More, Wait, and Done.
+                        let c_pb = ur_test_connect(port)?
+                        defer std.sys.Net.close_quiet(move c_pb)
+                        let b_pb = std.bytes.Bytes.new()
+                        std.sys.Net.send(c_pb, b"GET /pull-big HTTP/1.1\r\nHost: x\r\n\r\n")?
+                        assert ur_test_read_to_eof(c_pb, mut b_pb, dl)?
+                        assert urex_find_bytes(b_pb.view_of(), b"HTTP/1.1 200 ") is .Some(0u64)
+                        match urex_decode_chunked_response(b_pb.view_of()) {
+                            .Some(decoded) => {
+                                assert decoded.len() == 81_920u64
+                                let dv = decoded.view_of()
+                                assert dv[0u64] == 97u8 && dv[81_919u64] == 97u8
+                            }
+                            .None => assert false
+                        }
+                        assert urex_wait_until(2_000u64) { => UrExLog.get_close(5u32) == 5u64 }
+
+                        // 6. Outcome.Pull Abort closes without a terminating 0-chunk.
+                        let c_pa = ur_test_connect(port)?
+                        defer std.sys.Net.close_quiet(move c_pa)
+                        let b_pa = std.bytes.Bytes.new()
+                        std.sys.Net.send(c_pa, b"GET /pull-abort HTTP/1.1\r\nHost: x\r\n\r\n")?
+                        let _ = ur_test_read_to_eof(c_pa, mut b_pa, dl) ?? false
+                        assert urex_find_bytes(b_pa.view_of(), b"0\r\n\r\n") is .None
+                        assert urex_wait_until(2_000u64) { => UrExLog.get_close(6u32) != 0u64 }
+
+                        // 7. Outcome.Upgrade preserves buffered trailing bytes; declined upgrade closes.
+                        let c_up = ur_test_connect(port)?
+                        defer std.sys.Net.close_quiet(move c_up)
+                        let b_up = std.bytes.Bytes.new()
+                        std.sys.Net.send(c_up, b"GET /upgrade-ok HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\nPING-TRAIL")?
+                        assert ur_test_read_to_eof(c_up, mut b_up, dl)?
+                        let t_up = std.bytes.to_str(b_up.view_of()) ?? ""
+                        assert t_up.starts_with("HTTP/1.1 101 ") && t_up.ends_with("PONG:PING-TRAIL")
+                        assert UrExLog.upgrade_ok()
+
+                        let c_ud = ur_test_connect(port)?
+                        defer std.sys.Net.close_quiet(move c_ud)
+                        let b_ud = std.bytes.Bytes.new()
+                        std.sys.Net.send(c_ud, b"GET /upgrade-decline HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n")?
+                        assert ur_test_read_to_eof(c_ud, mut b_ud, dl)?
+                        let t_ud = std.bytes.to_str(b_ud.view_of()) ?? ""
+                        assert t_ud.starts_with("HTTP/1.1 101 ") && t_ud.ends_with("\r\n\r\n")
+                    }
+
+                    let s_err: Option<std.sys.IoError> = provide {
+                        UrBasePollFwd, Exchange.UrExSuite, Ticker.UrExDone, WorkerLane.None, PipeLane.None,
+                    } {
+                        provide { UrSpyPoll(spy) } {
+                            try {
+                                serve_exchange_on(listener, ServeOptions { tick_ms: .Some(5u64), drain_ms: 500u64 })?
+                                .None
+                            } catch {
+                                std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path))
+                                _ => {
+                                    assert false
+                                    .None
+                                }
+                            }
+                        }
+                    }
+                    let j = std.tasks.Task.join<(), std.sys.IoError>(move client)
+                    if s_err is .Some(err) { fail err }
+                    if j is .Err(err) { fail err }
+                }
+                .None
+            } catch {
+                err => .Some(err)
+            }
+            if err_opt is .Some(err) { fail err }
+            assert std.sys.Net.local_port(listener)? == port
+            urex_assert_routing(spy, backend)
+        }
+    }
+}
+
+test "uring exchange: BoundServer.run routes to io_uring with wake, reload, and shutdown (no ticker)" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        UrExLog.Mem,
+    } {
+        let probe_fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        let backend = urex_backend(probe_fd)
+        std.sys.Net.close_quiet(move probe_fd)
+        let (srv, handle) = BoundServer.bind(ServerConfig { tick_ms: .None, drain_ms: 500u64 })?
+        defer handle.release()
+        let port = srv.port()
+
+        let spy = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+        defer std.sync.Shared.release_mutex<UrPollCounts>(move spy)
+        let h_cli = handle.share()
+        defer h_cli.release()
+
+        let err_opt: Option<std.sys.IoError> = try {
+            scope {
+                let client: std.tasks.Task<(), std.sys.IoError> = fork {
+                    defer h_cli.shutdown()
+                    let dl = read_deadline(std.sys.Clock.now(), 8_000u64)
+                    assert urex_wait_until(3_000u64) { => h_cli.is_ready() }
+
+                    let c1 = ur_test_connect(port)?
+                    defer std.sys.Net.close_quiet(move c1)
+                    let b1 = std.bytes.Bytes.new()
+                    std.sys.Net.send(c1, b"GET /v2 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                    assert ur_test_read_to_eof(c1, mut b1, dl)?
+                    assert (std.bytes.to_str(b1.view_of()) ?? "").starts_with("HTTP/1.1 404 ")
+
+                    // Reload adds /v2 and wakes the ticker-less reactor.
+                    UrExLog.set_v2()
+                    let gen = h_cli.reload()
+                    assert urex_wait_until(3_000u64) { => h_cli.applied_generation() >= gen }
+
+                    let c2 = ur_test_connect(port)?
+                    defer std.sys.Net.close_quiet(move c2)
+                    let b2 = std.bytes.Bytes.new()
+                    std.sys.Net.send(c2, b"GET /v2 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                    assert ur_test_read_to_eof(c2, mut b2, dl)?
+                    let t2 = std.bytes.to_str(b2.view_of()) ?? ""
+                    assert t2.starts_with("HTTP/1.1 200 ") && t2.ends_with("\r\n\r\ntwo")
+
+                    // Suspended PullStep.Wait resumes on ServerHandle.wake() with no ticker.
+                    let c3 = ur_test_connect(port)?
+                    defer std.sys.Net.close_quiet(move c3)
+                    let b3 = std.bytes.Bytes.new()
+                    std.sys.Net.send(c3, b"GET /pull-wait HTTP/1.1\r\nHost: x\r\n\r\n")?
+                    assert urex_wait_until(3_000u64) { => UrExLog.pull_waiting() }
+                    urex_sleep_ms(5u64)
+                    UrExLog.set_pull_go()
+                    h_cli.wake()
+                    assert ur_test_read_to_eof(c3, mut b3, dl)?
+                    match urex_decode_chunked_response(b3.view_of()) {
+                        .Some(dec) => assert (std.bytes.to_str(dec.view_of()) ?? "") == "woke"
+                        .None => assert false
+                    }
+                }
+
+                let s_err: Option<std.sys.IoError> = provide {
+                    UrBasePollFwd, Exchange.UrExReload, Ticker.None, SseHub.None, WorkerLane.None, PipeLane.None,
+                } {
+                    provide { UrSpyPoll(spy) } {
+                        try {
+                            srv.run()?
+                            .None
+                        } catch {
+                            std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path))
+                            _ => {
+                                assert false
+                                .None
+                            }
+                        }
+                    }
+                }
+                let j = std.tasks.Task.join<(), std.sys.IoError>(move client)
+                if s_err is .Some(err) { fail err }
+                if j is .Err(err) { fail err }
+            }
+            .None
+        } catch {
+            err => .Some(err)
+        }
+        if err_opt is .Some(err) { fail err }
+        assert handle.is_done() && !handle.is_ready()
+        urex_assert_routing(spy, backend)
+    }
+}
+
+test "uring exchange: BodyPlan.Worker keep-alive, pipelining, outcomes, disconnect, and pool-closed sweep" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Fixed,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        UrExLog.Mem,
+    } {
+        if WorkerPool.max_workers() < 2u64 { return }
+        provide { SseHub.Memory(SseHubConfig { max_pending_per_conn: 16u64 }) } {
+            provide { WorkerHandler.UrEx } {
+                let pool = WorkerPool.new(WorkerConfig {
+                    offload: OffloadOptions { max_in_flight: 4u64 },
+                    workers: 1u64,
+                })?
+                defer pool.release()
+
+                let probe_fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+                let backend = urex_backend(probe_fd)
+                std.sys.Net.close_quiet(move probe_fd)
+
+                let spy = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+                defer std.sync.Shared.release_mutex<UrPollCounts>(move spy)
+
+                let err_opt: Option<std.sys.IoError> = scope {
+                    let t_pool = fork { pool.run() }
+                    defer pool.close()
+                    let res: Option<std.sys.IoError> = try {
+                        provide { http.WorkerLane.FromPool(pool) } {
+                            let (srv, handle) = BoundServer.bind(ServerConfig { tick_ms: .None, drain_ms: 1_000u64 })?
+                            defer handle.release()
+                            let port = srv.port()
+                            let h_cli = handle.share()
+                            defer h_cli.release()
+
+                            scope {
+                                let client: std.tasks.Task<(), std.sys.IoError> = fork {
+                                    defer {
+                                        UrExLog.open_gate()
+                                        h_cli.shutdown()
+                                    }
+                                    let dl = read_deadline(std.sys.Clock.now(), 10_000u64)
+
+                                    // 1. Sequential worker keep-alive.
+                                    let c1 = ur_test_connect(port)?
+                                    defer std.sys.Net.close_quiet(move c1)
+                                    let b1 = std.bytes.Bytes.new()
+                                    std.sys.Net.send(c1, b"GET /w-ok HTTP/1.1\r\nHost: x\r\n\r\n")?
+                                    assert ur_test_read_until(c1, mut b1, "\r\n\r\nworker-ok", dl)?
+                                    b1.clear()
+                                    std.sys.Net.send(c1, b"GET /w-ok HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                                    assert ur_test_read_to_eof(c1, mut b1, dl)?
+                                    assert (std.bytes.to_str(b1.view_of()) ?? "").ends_with("\r\n\r\nworker-ok")
+
+                                    // 2. Pipelined rx before worker starts (worker + inline).
+                                    let c2 = ur_test_connect(port)?
+                                    defer std.sys.Net.close_quiet(move c2)
+                                    let b2 = std.bytes.Bytes.new()
+                                    std.sys.Net.send(c2, b"GET /w-ok HTTP/1.1\r\nHost: x\r\n\r\nGET /bye HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                                    assert ur_test_read_to_eof(c2, mut b2, dl)?
+                                    let w2 = urex_find_bytes(b2.view_of(), b"worker-ok")
+                                    let e2 = urex_find_bytes(b2.view_of(), b"inline-end")
+                                    assert w2 is .Some(iw) && e2 is .Some(ie) && iw < ie
+
+                                    // 3. Pipelined inline + worker + inline in one send.
+                                    let c3 = ur_test_connect(port)?
+                                    defer std.sys.Net.close_quiet(move c3)
+                                    let b3 = std.bytes.Bytes.new()
+                                    std.sys.Net.send(c3, b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\nGET /w-ok HTTP/1.1\r\nHost: x\r\n\r\nGET /bye HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                                    assert ur_test_read_to_eof(c3, mut b3, dl)?
+                                    let s3 = urex_find_bytes(b3.view_of(), b"inline-start")
+                                    let w3 = urex_find_bytes(b3.view_of(), b"worker-ok")
+                                    let e3 = urex_find_bytes(b3.view_of(), b"inline-end")
+                                    assert s3 is .Some(is0) && w3 is .Some(iw0) && e3 is .Some(ie0) && is0 < iw0 && iw0 < ie0
+
+                                    // 4. Pipelined rx arriving while worker is blocked on gate.
+                                    UrExLog.reset_gate()
+                                    let c4 = ur_test_connect(port)?
+                                    defer std.sys.Net.close_quiet(move c4)
+                                    let b4 = std.bytes.Bytes.new()
+                                    std.sys.Net.send(c4, b"GET /w-gate HTTP/1.1\r\nHost: x\r\n\r\n")?
+                                    assert urex_wait_until(3_000u64) { => UrExLog.gate_started() == 1u64 }
+                                    std.sys.Net.send(c4, b"GET /bye HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                                    urex_sleep_ms(10u64)
+                                    UrExLog.open_gate()
+                                    assert ur_test_read_to_eof(c4, mut b4, dl)?
+                                    let g4 = urex_find_bytes(b4.view_of(), b"worker-gated")
+                                    let e4 = urex_find_bytes(b4.view_of(), b"inline-end")
+                                    assert g4 is .Some(ig) && e4 is .Some(ie4) && ig < ie4
+
+                                    // 5. Worker Outcome.Sse + SseHub wake (no ticker).
+                                    let c5 = ur_test_connect(port)?
+                                    let b5 = std.bytes.Bytes.new()
+                                    let sse_ok = try {
+                                        std.sys.Net.send(c5, b"GET /w-sse HTTP/1.1\r\nHost: x\r\n\r\n")?
+                                        let got_head = ur_test_read_until(c5, mut b5, "\r\n\r\n", dl)?
+                                        let pub_n = SseHub.publish("wsse", SseFrame.data(move "from-worker"))
+                                        let got_ev = ur_test_read_until(c5, mut b5, "data: from-worker\n\n", dl)?
+                                        got_head && pub_n == 1u64 && got_ev
+                                    } catch {
+                                        std.sys.IoError { .. } => false
+                                    }
+                                    std.sys.Net.close_quiet(move c5)
+                                    assert sse_ok
+
+                                    // 6. Worker Outcome.Pull.
+                                    let c6 = ur_test_connect(port)?
+                                    defer std.sys.Net.close_quiet(move c6)
+                                    let b6 = std.bytes.Bytes.new()
+                                    std.sys.Net.send(c6, b"GET /w-pull HTTP/1.1\r\nHost: x\r\n\r\n")?
+                                    assert ur_test_read_to_eof(c6, mut b6, dl)?
+                                    match urex_decode_chunked_response(b6.view_of()) {
+                                        .Some(dec6) => assert (std.bytes.to_str(dec6.view_of()) ?? "") == "part1-part2"
+                                        .None => assert false
+                                    }
+
+                                    // 7. Worker Outcome.Upgrade -> 501, Outcome.Pipe -> 501, Outcome.Abort -> EOF.
+                                    let c7 = ur_test_connect(port)?
+                                    defer std.sys.Net.close_quiet(move c7)
+                                    let b7 = std.bytes.Bytes.new()
+                                    std.sys.Net.send(c7, b"GET /w-upgrade HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n")?
+                                    assert ur_test_read_to_eof(c7, mut b7, dl)?
+                                    assert (std.bytes.to_str(b7.view_of()) ?? "").starts_with("HTTP/1.1 501 ")
+
+                                    let c8 = ur_test_connect(port)?
+                                    defer std.sys.Net.close_quiet(move c8)
+                                    let b8 = std.bytes.Bytes.new()
+                                    std.sys.Net.send(c8, b"GET /w-pipe HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                                    assert ur_test_read_to_eof(c8, mut b8, dl)?
+                                    assert (std.bytes.to_str(b8.view_of()) ?? "").starts_with("HTTP/1.1 501 ")
+
+                                    let c9 = ur_test_connect(port)?
+                                    defer std.sys.Net.close_quiet(move c9)
+                                    std.sys.Net.send(c9, b"GET /w-abort HTTP/1.1\r\nHost: x\r\n\r\n")?
+                                    assert ur_test_expect_closed(c9, dl)?
+
+                                    // 8. Client disconnect while worker is blocked.
+                                    UrExLog.reset_gate()
+                                    let c_disc = ur_test_connect(port)?
+                                    let sent10 = try {
+                                        std.sys.Net.send(c_disc, b"GET /w-gate HTTP/1.1\r\nHost: x\r\n\r\n")?
+                                        true
+                                    } catch {
+                                        std.sys.IoError { .. } => false
+                                    }
+                                    let started10 = sent10 && urex_wait_until(3_000u64) { => UrExLog.gate_started() == 1u64 }
+                                    std.sys.Net.close_quiet(move c_disc)
+                                    assert started10
+                                    assert urex_wait_until(3_000u64) { => UrExLog.get_close(2u32) == 1u64 }
+                                    UrExLog.open_gate()
+                                    assert urex_wait_until(3_000u64) { => UrExLog.gate_finished() == 1u64 }
+
+                                    // 9. Pool-closed sweep closes a stranded worker slot with Shutdown.
+                                    UrExLog.reset_gate()
+                                    let c_sweep = ur_test_connect(port)?
+                                    defer std.sys.Net.close_quiet(move c_sweep)
+                                    std.sys.Net.send(c_sweep, b"GET /w-gate HTTP/1.1\r\nHost: x\r\n\r\n")?
+                                    assert urex_wait_until(3_000u64) { => UrExLog.gate_started() == 1u64 }
+                                    pool.close()
+                                    assert ur_test_expect_closed(c_sweep, dl)?
+                                    assert urex_wait_until(3_000u64) { => UrExLog.get_close(2u32) == 6u64 }
+                                    UrExLog.open_gate()
+                                }
+
+                                let s_err: Option<std.sys.IoError> = provide {
+                                    UrBasePollFwd, Exchange.UrExWorker, Ticker.None, PipeLane.None,
+                                } {
+                                    provide { UrSpyPoll(spy) } {
+                                        try {
+                                            srv.run()?
+                                            .None
+                                        } catch {
+                                            std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path))
+                                            _ => {
+                                                assert false
+                                                .None
+                                            }
+                                        }
+                                    }
+                                }
+                                let j = std.tasks.Task.join<(), std.sys.IoError>(move client)
+                                if s_err is .Some(err) { fail err }
+                                if j is .Err(err) { fail err }
+                            }
+                        }
+                        .None
+                    } catch {
+                        err => .Some(err)
+                    }
+                    UrExLog.open_gate()
+                    pool.close()
+                    std.tasks.Task.join_ok<()>(move t_pool)
+                    res
+                }
+                if err_opt is .Some(err) { fail err }
+                urex_assert_routing(spy, backend)
+            }
+        }
+    }
+}
