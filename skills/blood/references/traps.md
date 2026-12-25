@@ -27,8 +27,7 @@ optional `"verb"` and `"flag"` fields (`error` is a snake_case code such as `mis
 `unknown_command`, `retired_command`, `unknown_flag`, `missing_value`, `missing_operand`,
 `extra_operand`, or `bad_operand`, distinct from the uncoded post-parse `{"ok":false,"error":"..."}`
 usage-refusal shape above; `"flag"` appears on `unknown_flag` and `missing_value`). For lint findings,
-`blood --json lint` emits its own JSON schema with structured `findings` and `diagnostics`
-(`ws.Diagnostic`) objects.
+`blood --json lint` emits `schema_version: 1`, `count`, `errors`, `warnings`, `advice`, and `findings`.
 
 Common diagnostics and CLI refusals:
 
