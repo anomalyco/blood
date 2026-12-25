@@ -51,6 +51,16 @@
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
+#ifndef DWMWA_SYSTEMBACKDROP_TYPE
+#define DWMWA_SYSTEMBACKDROP_TYPE 38
+#endif
+#ifndef DWMSBT_NONE
+#define DWMSBT_NONE 1
+#define DWMSBT_MAINWINDOW 2
+#endif
+#ifndef DWMSBT_TRANSIENTWINDOW
+#define DWMSBT_TRANSIENTWINDOW 3
+#endif
 
 static const GUID TEST_IID_IUnknown =
     { 0x00000000u, 0x0000u, 0x0000u, { 0xC0u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x46u } };
@@ -264,9 +274,10 @@ static VOID CALLBACK open_visible_timer_proc(HWND hw_unused, UINT msg_unused, UI
 // -----------------------------------------------------------------------------
 static bool test_offscreen_shell_and_43_symbols(void) {
     uint64_t caps = blood_ui_capabilities();
-    bool caps_ok = (caps == UI_CAP_WIN_ALL)
+    bool has_glass = (caps & UI_CAP_GLASS) != 0uLL;
+    bool caps_ok = ((caps & ~UI_CAP_GLASS) == UI_CAP_WIN_BASE)
         && ((caps & UI_CAP_TRIS) != 0uLL)
-        && ((caps & UI_CAP_GLASS) == 0uLL)
+        && ((caps & UI_CAP_QUAD_FROST) == 0uLL)
         && ((caps & UI_CAP_HOTKEYS) != 0uLL)
         && ((caps & UI_CAP_EXTERNAL_TEX) != 0uLL)
         && ((caps & UI_CAP_UI_SCALE) != 0uLL)
@@ -377,7 +388,9 @@ static bool test_offscreen_shell_and_43_symbols(void) {
                && (blood_ui_clear_external_texture(host, 1uLL) == 1uLL);
 
     GlassKnobs gk = { .glass_opacity = 0.8f, .frost_opacity = 0.4f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Dark };
-    bool glass_ok = blood_ui_set_glass(host, &gk, 1uLL) == 0uLL;
+    bool glass_ok = (blood_ui_set_glass(host, &gk, 1uLL) == (has_glass ? 1uLL : 0uLL))
+                 && (blood_ui_set_glass(host, NULL, 1uLL) == 0uLL)
+                 && (blood_ui_set_glass(host, &gk, 0uLL) == 0uLL);
     bool lvl_ok = blood_ui_set_window_level(host, UI_WINDOW_LEVEL_FLOATING) == 1uLL;
     bool theme_ok = (blood_ui_set_theme(host, 0uLL) == 1uLL)
                  && (blood_ui_set_theme(host, 1uLL) == 1uLL)
@@ -1381,6 +1394,13 @@ static bool test_live_hidden_win32_dcomp_and_leaks(void) {
         fprintf(stderr, "smoke_shell_win[win32_dcomp]: warm blood_ui_open failed\n");
         return false;
     }
+    bool has_glass = (blood_ui_capabilities() & UI_CAP_GLASS) != 0uLL;
+    if (has_glass) {
+        GlassKnobs warm_gk = { .glass_opacity = 0.7f, .frost_opacity = 0.3f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Dark };
+        GlassKnobs warm_off = { 0 };
+        (void)blood_ui_set_glass(warm, &warm_gk, 1uLL);
+        (void)blood_ui_set_glass(warm, &warm_off, 1uLL);
+    }
     (void)blood_ui_close(warm);
 
     DWORD h_before = 0u, h_after = 0u;
@@ -1399,7 +1419,10 @@ static bool test_live_hidden_win32_dcomp_and_leaks(void) {
                 && ((dm_win.flags & UI_DISPLAY_TOP_LEFT_ORIGIN) != 0u);
 
     GlassKnobs gk = { .glass_opacity = 0.7f, .frost_opacity = 0.3f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Dark };
-    bool dwm_ok = (blood_ui_set_glass(host, &gk, 1uLL) == 0uLL)
+    GlassKnobs gk_off = { 0 };
+    uint64_t want_glass_rc = has_glass ? 1uLL : 0uLL;
+    bool dwm_ok = (blood_ui_set_glass(host, &gk, 1uLL) == want_glass_rc)
+               && (blood_ui_set_glass(host, &gk_off, 1uLL) == want_glass_rc)
                && (blood_ui_set_screen_share_private(host, 1uLL) == 1uLL)
                && (blood_ui_set_screen_share_private(host, 0uLL) == 1uLL);
 
@@ -2009,6 +2032,186 @@ static bool test_pointer_leave_and_wheel(void) {
     return ok;
 }
 
+#ifdef UI_WIN_TEST
+void ui_win_test_set_backdrop_override(int mode);
+void ui_win_test_force_no_dcomp(bool enable);
+#endif
+
+static bool dwm_dark_is(HWND hw, bool want_dark) {
+    BOOL v = want_dark ? FALSE : TRUE;
+    return SUCCEEDED(DwmGetWindowAttribute(hw, DWMWA_USE_IMMERSIVE_DARK_MODE, &v, sizeof(v)))
+        && ((v != FALSE) == want_dark);
+}
+
+static bool dwm_backdrop_is(HWND hw, int want_bd) {
+    int v = -99;
+    return SUCCEEDED(DwmGetWindowAttribute(hw, DWMWA_SYSTEMBACKDROP_TYPE, &v, sizeof(v)))
+        && (v == want_bd);
+}
+
+static bool test_dcomp_glass_and_theme(void) {
+    uint64_t caps = blood_ui_capabilities();
+    bool has_glass = (caps & UI_CAP_GLASS) != 0uLL;
+    bool probe_supported = false;
+    {
+        BOOL comp = FALSE;
+        if (SUCCEEDED(DwmIsCompositionEnabled(&comp)) && comp) {
+            HWND probe = CreateWindowExW(0u, L"STATIC", L"", WS_POPUP, 0, 0, 1, 1, NULL, NULL, NULL, NULL);
+            if (probe) {
+                int bd = DWMSBT_TRANSIENTWINDOW;
+                probe_supported = SUCCEEDED(DwmSetWindowAttribute(probe, DWMWA_SYSTEMBACKDROP_TYPE, &bd, sizeof(bd)));
+                DestroyWindow(probe);
+            }
+        }
+    }
+    bool probe_ok = (has_glass == probe_supported) && ((caps & UI_CAP_QUAD_FROST) == 0uLL);
+
+    static const uint8_t title[] = "Blood Glass Smoke";
+    uint64_t h = blood_ui_open(240uLL, 160uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
+    HWND hw = h != 0uLL ? (HWND)ui_win_hwnd_for_host(h) : NULL;
+    if (h == 0uLL || !hw) {
+        if (h != 0uLL) (void)blood_ui_close(h);
+        printf("smoke_shell_win[glass]: open=0 -> FAILED\n");
+        return false;
+    }
+
+    GlassKnobs off_light = { .glass_opacity = 0.0f, .frost_opacity = 0.0f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Light };
+    GlassKnobs off_dark = { .glass_opacity = 0.0f, .frost_opacity = 0.0f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Dark };
+    GlassKnobs edge_off = { .glass_opacity = 0.002f, .frost_opacity = 0.002f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Light };
+    GlassKnobs nan_off = { .glass_opacity = NAN, .frost_opacity = INFINITY, .style = GlassStyle_Regular, .appearance = GlassAppearance_Light };
+    GlassKnobs dark_glass = { .glass_opacity = 1.0f, .frost_opacity = 0.0f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Dark };
+    GlassKnobs light_glass = { .glass_opacity = 0.8f, .frost_opacity = 0.0f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Light };
+    GlassKnobs frost_only = { .glass_opacity = 0.0f, .frost_opacity = 0.5f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Dark };
+
+    bool args_ok = (blood_ui_set_glass(0uLL, &dark_glass, 1uLL) == 0uLL)
+                && (blood_ui_set_glass(h, NULL, 1uLL) == 0uLL)
+                && (blood_ui_set_glass(h, &dark_glass, 0uLL) == 0uLL);
+
+    bool dcomp_ok = true;
+    bool theme_ok = true;
+    bool noop_ok = true;
+    bool overlay_ok = true;
+    bool panel_ok = true;
+    if (has_glass) {
+        // Off / threshold / non-finite on a fresh dark window leaves DWM dark + DWMSBT_MAINWINDOW.
+        dcomp_ok = (blood_ui_set_glass(h, &off_light, 1uLL) == 1uLL)
+                && (blood_ui_set_glass(h, &edge_off, 1uLL) == 1uLL)
+                && (blood_ui_set_glass(h, &nan_off, 1uLL) == 1uLL)
+                && dwm_dark_is(hw, true)
+                && dwm_backdrop_is(hw, DWMSBT_MAINWINDOW);
+
+        // GlassKnobs.glass (frost_opacity == 0) enables DWMSBT_TRANSIENTWINDOW and overrides theme.
+        theme_ok = (blood_ui_set_theme(h, 1uLL) == 1uLL)
+                && dwm_dark_is(hw, false)
+                && (blood_ui_set_glass(h, &dark_glass, 1uLL) == 1uLL)
+                && dwm_backdrop_is(hw, DWMSBT_TRANSIENTWINDOW)
+                && dwm_dark_is(hw, true);
+
+        // set_theme while glass is active updates DWM immediately and survives WM_SETTINGCHANGE.
+        theme_ok = theme_ok
+                && (blood_ui_set_theme(h, 1uLL) == 1uLL)
+                && dwm_dark_is(hw, false);
+        (void)SendMessageW(hw, WM_SETTINGCHANGE, 0u, (LPARAM)L"ImmersiveColorSet");
+        theme_ok = theme_ok
+                && dwm_dark_is(hw, false)
+                && dwm_backdrop_is(hw, DWMSBT_TRANSIENTWINDOW);
+
+        // Redundant set_glass with matching (wants_glass, glass_dark) skips re-applying DWM attrs.
+        int sentinel_bd = DWMSBT_MAINWINDOW;
+        noop_ok = SUCCEEDED(DwmSetWindowAttribute(hw, DWMWA_SYSTEMBACKDROP_TYPE, &sentinel_bd, sizeof(sentinel_bd)))
+               && (blood_ui_set_glass(h, &light_glass, 1uLL) == 1uLL)
+               && dwm_backdrop_is(hw, DWMSBT_MAINWINDOW);
+
+        // Dark theme + light glass override -> off restores window's own dark theme + MAINWINDOW.
+        theme_ok = theme_ok
+                && (blood_ui_set_theme(h, 0uLL) == 1uLL)
+                && dwm_dark_is(hw, true)
+                && (blood_ui_set_glass(h, &light_glass, 1uLL) == 1uLL)
+                && dwm_backdrop_is(hw, DWMSBT_TRANSIENTWINDOW)
+                && dwm_dark_is(hw, false)
+                && (blood_ui_set_glass(h, &off_light, 1uLL) == 1uLL)
+                && dwm_backdrop_is(hw, DWMSBT_MAINWINDOW)
+                && dwm_dark_is(hw, true);
+
+        // Light theme + frost-only dark glass -> off (with Dark appearance) restores light theme.
+        theme_ok = theme_ok
+                && (blood_ui_set_theme(h, 1uLL) == 1uLL)
+                && (blood_ui_set_glass(h, &frost_only, 1uLL) == 1uLL)
+                && dwm_backdrop_is(hw, DWMSBT_TRANSIENTWINDOW)
+                && dwm_dark_is(hw, true)
+                && (blood_ui_set_glass(h, &off_dark, 1uLL) == 1uLL)
+                && dwm_backdrop_is(hw, DWMSBT_MAINWINDOW)
+                && dwm_dark_is(hw, false);
+
+        // Overlay HUD rejects glass activation without mutating DWM state; off stays a no-op.
+        uint64_t ov = blood_ui_open(160uLL, 80uLL, title, sizeof(title) - 1u, UI_WINDOW_OVERLAY_HUD | UI_WINDOW_START_HIDDEN);
+        HWND ov_hw = ov != 0uLL ? (HWND)ui_win_hwnd_for_host(ov) : NULL;
+        overlay_ok = (ov != 0uLL && ov_hw != NULL)
+                  && (blood_ui_set_glass(ov, &light_glass, 1uLL) == 0uLL)
+                  && dwm_backdrop_is(ov_hw, DWMSBT_NONE)
+                  && dwm_dark_is(ov_hw, true)
+                  && (blood_ui_set_glass(ov, &off_light, 1uLL) == 1uLL);
+        if (ov != 0uLL) (void)blood_ui_close(ov);
+
+        // Non-overlay floating panel (WS_POPUP + DComp) accepts glass and restores MAINWINDOW.
+        uint64_t fp = blood_ui_open(160uLL, 80uLL, title, sizeof(title) - 1u, UI_WINDOW_FLOATING_PANEL | UI_WINDOW_START_HIDDEN);
+        HWND fp_hw = fp != 0uLL ? (HWND)ui_win_hwnd_for_host(fp) : NULL;
+        panel_ok = (fp != 0uLL && fp_hw != NULL)
+                && (blood_ui_set_glass(fp, &dark_glass, 1uLL) == 1uLL)
+                && dwm_backdrop_is(fp_hw, DWMSBT_TRANSIENTWINDOW)
+                && (blood_ui_set_glass(fp, &off_dark, 1uLL) == 1uLL)
+                && dwm_backdrop_is(fp_hw, DWMSBT_MAINWINDOW);
+        if (fp != 0uLL) (void)blood_ui_close(fp);
+    } else {
+        dcomp_ok = (blood_ui_set_glass(h, &dark_glass, 1uLL) == 0uLL)
+                && (blood_ui_set_glass(h, &off_dark, 1uLL) == 0uLL);
+    }
+
+    bool nodcomp_ok = true;
+    bool pre22h2_ok = true;
+#ifdef UI_WIN_TEST
+    ui_win_test_force_no_dcomp(true);
+    uint64_t nd = blood_ui_open(160uLL, 100uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
+    ui_win_test_force_no_dcomp(false);
+    HWND nd_hw = nd != 0uLL ? (HWND)ui_win_hwnd_for_host(nd) : NULL;
+    if (nd != 0uLL && nd_hw != NULL) {
+        LONG_PTR ex = GetWindowLongPtrW(nd_hw, GWL_EXSTYLE);
+        nodcomp_ok = ((ex & WS_EX_NOREDIRECTIONBITMAP) == 0)
+                  && (blood_ui_set_glass(nd, &light_glass, 1uLL) == 0uLL)
+                  && (!has_glass || (dwm_backdrop_is(nd_hw, DWMSBT_MAINWINDOW) && dwm_dark_is(nd_hw, true)))
+                  && (blood_ui_set_glass(nd, &off_light, 1uLL) == (has_glass ? 1uLL : 0uLL));
+        (void)blood_ui_close(nd);
+    } else {
+        if (nd != 0uLL) (void)blood_ui_close(nd);
+        nodcomp_ok = false;
+    }
+
+    uint64_t hl = blood_ui_open(128uLL, 96uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+    ui_win_test_set_backdrop_override(0);
+    pre22h2_ok = (blood_ui_capabilities() == UI_CAP_WIN_BASE)
+              && (blood_ui_set_glass(h, &dark_glass, 1uLL) == 0uLL)
+              && (blood_ui_set_glass(h, &off_dark, 1uLL) == 0uLL)
+              && (hl != 0uLL)
+              && (blood_ui_set_glass(hl, &dark_glass, 1uLL) == 0uLL);
+    ui_win_test_set_backdrop_override(-1);
+    if (hl != 0uLL) (void)blood_ui_close(hl);
+    pre22h2_ok = pre22h2_ok && (blood_ui_capabilities() == caps);
+#endif
+
+    (void)blood_ui_close(h);
+    bool ok = probe_ok && args_ok && dcomp_ok && theme_ok && noop_ok && overlay_ok && panel_ok && nodcomp_ok && pre22h2_ok;
+#ifdef UI_WIN_TEST
+    printf("smoke_shell_win[glass]: supported=%d probe=%d args=%d dcomp=%d theme=%d noop=%d overlay=%d panel=%d nodcomp=%d pre22h2=%d -> %s\n",
+           has_glass, probe_ok, args_ok, dcomp_ok, theme_ok, noop_ok, overlay_ok, panel_ok, nodcomp_ok, pre22h2_ok,
+           ok ? "ok" : "FAILED");
+#else
+    printf("smoke_shell_win[glass]: supported=%d probe=%d args=%d dcomp=%d theme=%d noop=%d overlay=%d panel=%d nodcomp=skip pre22h2=skip -> %s\n",
+           has_glass, probe_ok, args_ok, dcomp_ok, theme_ok, noop_ok, overlay_ok, panel_ok,
+           ok ? "ok" : "FAILED");
+#endif
+    return ok;
+}
+
 int main(void) {
     bool ok = true;
     ok &= test_offscreen_shell_and_43_symbols();
@@ -2019,6 +2222,7 @@ int main(void) {
     ok &= test_live_hidden_win32_dcomp_and_leaks();
     ok &= test_set_logical_size_clamp();
     ok &= test_pointer_leave_and_wheel();
+    ok &= test_dcomp_glass_and_theme();
     printf("smoke_shell_win: overall -> %s\n", ok ? "ok" : "FAILED");
     return ok ? 0 : 1;
 }
