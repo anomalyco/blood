@@ -35,7 +35,6 @@ Repository verification scripts, conformance harnesses, fuzzers, release helpers
 - `release-tarball-lib.sh`, `release-readme.sh` (`release-readme-test.sh`), `check-release-tarball.sh` (`check-release-tarball-test.sh`) — tarball packaging, generated READMEs, and verification
 - `win-release-readme.md`, `win-release-smoke.sh`, `win-release-targets.tsv` — Windows release packaging and smoke tests
 - `stage-compiler-share.sh` (`stage-compiler-share-test.sh`) — stage the `share/` directory and migration metadata for a compiler release
-- `release-diff.sh` — pre-tag helper for drafting `UPGRADE.md` (max 4 KB) in a release PR
 - `check-packaged-std.sh`, `smoke-linux-compiler-release.sh`, `smoke-real-pkg.sh` (`smoke-real-pkg-test.sh`) — release and package smoke checks
 - `dev-x64-oracle.sh`, `dev-x64-edit-oracle.sh`, `dev-x64-trace.sh`, `query-arm64-test.sh` — development backend and incremental query oracles
 - `tls-audit-dump.sh` — dumps TLS audit artifacts
