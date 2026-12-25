@@ -3307,7 +3307,8 @@ function Remove-BloodPathForce {
     [System.IO.File]::WriteAllText($deferDriver, $deferDriverSrc, $utf8NoBom3048)
     $deferUp = Invoke-PwshSubprocess -Arguments @("-File", $deferDriver, "-ScriptPath", $installScript, "-ZipPath", $pkg2.ArchivePath, "-SumsPath", $pkg2.ChecksumsPath, "-TargetRoot", $deferTombRoot)
     if ($deferUp.ExitCode -ne 0) { Write-Host "DEFER TOMB STDOUT: $($deferUp.Stdout)"; Write-Host "DEFER TOMB STDERR: $($deferUp.Stderr)" }
-    Assert-True ($deferUp.ExitCode -eq 0) "Upgrade with deferred directory tombstones exits 0"
+    $deferUpOut = ConvertTo-NormalizedProcessOutput ($deferUp.Stdout + " " + $deferUp.Stderr)
+    Assert-True ($deferUp.ExitCode -eq 0 -and $deferUpOut -match 'Deferred removal of retired directory tombstone') "Upgrade with deferred directory tombstones exits 0 and warns"
     $deferAfterM = [System.IO.File]::ReadAllText($deferTombMp) | ConvertFrom-Json
     $deferAfterDirs = @($deferAfterM.owned_dirs)
     $deferAfterTombs = @($deferAfterM.owned_tombstones)
@@ -4046,7 +4047,9 @@ function Remove-BloodPathForce {
         param(
             [string]$TargetRoot,
             [string]$HookMode,
-            [string]$Tag
+            [string]$Tag,
+            [string]$TargetArchive = $extrasZip2,
+            [string]$TargetChecksums = $extrasSums2
         )
         $readyPath = Join-Path $WorkDir "stop-$Tag.ready"
         if (Test-Path -LiteralPath $readyPath) { Remove-Item -LiteralPath $readyPath -Force }
@@ -4108,7 +4111,7 @@ if ($HookMode -eq "before-manifest" -or $HookMode -eq "after-manifest") {
 }
 [void](Invoke-BloodInstall -ArchivePath $TargetArchive -ChecksumsPath $TargetChecksums -InstallRoot $TargetRoot -NoPathUpdate -SkipDoctor)
 '@
-            [void]$ps.AddScript($scriptBody).AddArgument($installScript).AddArgument($extrasZip2).AddArgument($extrasSums2).AddArgument($TargetRoot).AddArgument($WorkDir).AddArgument($readyPath).AddArgument($HookMode)
+            [void]$ps.AddScript($scriptBody).AddArgument($installScript).AddArgument($TargetArchive).AddArgument($TargetChecksums).AddArgument($TargetRoot).AddArgument($WorkDir).AddArgument($readyPath).AddArgument($HookMode)
             $ar = $ps.BeginInvoke()
             $deadline = [DateTime]::UtcNow.AddSeconds(30)
             while (-not (Test-Path -LiteralPath $readyPath) -and (-not $ar.IsCompleted) -and ([DateTime]::UtcNow -lt $deadline)) {
@@ -4229,6 +4232,184 @@ if ($HookMode -eq "before-manifest" -or $HookMode -eq "after-manifest") {
     }
     $atomicTmpLeft = @(Get-ChildItem -LiteralPath $resumeRoot -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^empty\.txt\.(tmp|bak)-' })
     Assert-True ($atomicThrew -and (-not $atomicFailRes["Written"]) -and ($atomicTmpLeft.Count -eq 0)) "Write-BloodUtf8FileAtomic reports Written=false and removes temp files when replace fails"
+
+    # 7d2. Step 6g orphan directory retirement rolls back on manifest fault and pipeline stop
+    #      (including nested parent/child, 6f orphan files inside 6g dirs, and a 255-char
+    #      relocated orphan dir with a >260-char nested file), reaps tombstones on commit,
+    #      and keeps the step 7 manifest valid for uninstall if stopped before step 9.
+    $rbDirRoot = Join-Path $WorkDir "rb-od"
+    try {
+        $rbDirV1 = Invoke-PwshSubprocess -Arguments @(
+            "-File", $installScript,
+            "-ArchivePath", $extrasZip1,
+            "-ChecksumsPath", $extrasSums1,
+            "-InstallRoot", $rbDirRoot,
+            "-NoPathUpdate",
+            "-SkipDoctor"
+        )
+        Assert-True ($rbDirV1.ExitCode -eq 0) "Orphan-dir rollback fixture installed v1 cleanly"
+        $rbDirOutFile = Join-Path $rbDirRoot "extra\old-out\keep.txt"
+        $rbDirOutOrphan = Join-Path $rbDirRoot "extra\old-out\orphan.txt"
+        $rbDirNestedDeep = Join-Path $rbDirRoot "extra\nested\child\deep.txt"
+        $rbDirNestedOrphan = Join-Path $rbDirRoot "extra\nested\child\orphan-child.txt"
+        $rbDirInOrphan = Join-Path $rbDirRoot "share\blood\old-in\orphan-in.txt"
+        $rbDirSkillOrphan = Join-Path $rbDirRoot "share\blood\skill\orphan-skill.txt"
+        foreach ($seedPair in @(
+            @{ Path = $rbDirOutFile; Body = "keep-out`n" },
+            @{ Path = $rbDirOutOrphan; Body = "orphan-out`n" },
+            @{ Path = $rbDirNestedDeep; Body = "keep-deep`n" },
+            @{ Path = $rbDirNestedOrphan; Body = "orphan-child`n" },
+            @{ Path = $rbDirInOrphan; Body = "orphan-in`n" },
+            @{ Path = $rbDirSkillOrphan; Body = "orphan-skill`n" }
+        )) {
+            New-Item -ItemType Directory -Force -Path ([System.IO.Path]::GetDirectoryName($seedPair.Path)) | Out-Null
+            [System.IO.File]::WriteAllText($seedPair.Path, $seedPair.Body, $utf8NoBom3048)
+        }
+        $rbLongPrefixLen = $rbDirRoot.Length + 1 + "extra\".Length
+        $rbLongRem = 255 - $rbLongPrefixLen - 3
+        Assert-True ($rbLongRem -ge 20 -and $rbLongRem -le 500) "Orphan-dir rollback 255-char fixture fits under WorkDir (root=$($rbDirRoot.Length))"
+        $rbLongSeg1 = [int]($rbLongRem / 2)
+        $rbLongSeg2 = $rbLongRem - $rbLongSeg1
+        $rbLongRel = "extra\" + ("r" * $rbLongSeg1) + "\" + ("s" * $rbLongSeg2) + "\e"
+        $rbLongFull = Join-Path $rbDirRoot $rbLongRel
+        Assert-True ($rbLongFull.Length -eq 255) "Orphan-dir rollback long fixture is exactly 255 chars (got $($rbLongFull.Length))"
+        $rbLongExt = ConvertTo-BloodExtendedPath -Path $rbLongFull
+        $rbLongNestedExt = $rbLongExt + "\" + ("n" * 40) + ".txt"
+        [void][System.IO.Directory]::CreateDirectory($rbLongExt)
+        [System.IO.File]::WriteAllText($rbLongNestedExt, "deep-rollback`n", $utf8NoBom3048)
+
+        $rbDirMp = Join-Path $rbDirRoot ".blood-install-manifest.json"
+        $rbDirM1 = [System.IO.File]::ReadAllText($rbDirMp) | ConvertFrom-Json
+        $rbDirM1.owned_dirs = @($rbDirM1.owned_dirs) + @("extra\old-out", "extra\nested", "extra\nested\child", "share\blood\old-in", $rbLongRel)
+        $rbDirM1.owned_files = @($rbDirM1.owned_files) + @("extra\old-out\orphan.txt", "extra\nested\child\orphan-child.txt", "share\blood\old-in\orphan-in.txt", "share\blood\skill\orphan-skill.txt")
+        [System.IO.File]::WriteAllText($rbDirMp, ($rbDirM1 | ConvertTo-Json -Depth 4), $utf8NoBom3048)
+        $rbDirM1Bytes = [System.IO.File]::ReadAllBytes($rbDirMp)
+
+        $rbDirLock = [System.IO.File]::Open($rbDirMp, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+        try {
+            $rbDirFail = Invoke-PwshSubprocess -Arguments @(
+                "-File", $installScript,
+                "-ArchivePath", $pkg2.ArchivePath,
+                "-ChecksumsPath", $pkg2.ChecksumsPath,
+                "-InstallRoot", $rbDirRoot,
+                "-NoPathUpdate",
+                "-SkipDoctor"
+            )
+        } finally {
+            $rbDirLock.Dispose()
+        }
+        $rbDirFailOut = ConvertTo-NormalizedProcessOutput ($rbDirFail.Stdout + " " + $rbDirFail.Stderr)
+        Assert-True ($rbDirFail.ExitCode -ne 0 -and $rbDirFailOut -match 'rolled back cleanly') "Held-manifest upgrade with 6g orphan dirs fails and rolls back cleanly ($rbDirFailOut)"
+        Assert-True (((& (Join-Path $rbDirRoot "bin\blood.exe") --version).Trim() -eq "blood 0.0.1 (mock-v1)") -and (Test-Path -LiteralPath (Join-Path $rbDirRoot "bin\legacy.exe"))) "Orphan-dir rollback restored v1 blood.exe and legacy.exe"
+        Assert-True (([System.IO.File]::ReadAllText((Join-Path $rbDirRoot "share\blood\skill\SKILL.md")) -eq "skill-v1`n") -and ([System.IO.File]::ReadAllText($rbDirSkillOrphan) -eq "orphan-skill`n") -and (Test-Path -LiteralPath (Join-Path $rbDirRoot "share\blood\migrations\UPGRADE.md"))) "Orphan-dir rollback restored share\blood\skill, its 6f orphan file, and migrations"
+        Assert-True (([System.IO.File]::ReadAllText($rbDirInOrphan) -eq "orphan-in`n") -and ([System.IO.File]::ReadAllText($rbDirOutFile) -eq "keep-out`n") -and ([System.IO.File]::ReadAllText($rbDirOutOrphan) -eq "orphan-out`n")) "Orphan-dir rollback restored inside and outside 6g orphan dirs and 6f orphan files inside them"
+        Assert-True (([System.IO.File]::ReadAllText($rbDirNestedDeep) -eq "keep-deep`n") -and ([System.IO.File]::ReadAllText($rbDirNestedOrphan) -eq "orphan-child`n")) "Orphan-dir rollback restored nested parent/child orphan dirs and 6f orphan file"
+        Assert-True (($null -ne (Get-BloodAttributesOrNull -Path $rbLongExt)) -and ([System.IO.File]::ReadAllText($rbLongNestedExt) -eq "deep-rollback`n")) "Orphan-dir rollback restored 255-char relocated orphan dir and >260-char nested file"
+        $rbDirM1AfterBytes = [System.IO.File]::ReadAllBytes($rbDirMp)
+        $rbDirSameManifest = ($rbDirM1AfterBytes.Length -eq $rbDirM1Bytes.Length)
+        if ($rbDirSameManifest) {
+            for ($bi = 0; $bi -lt $rbDirM1AfterBytes.Length; $bi++) {
+                if ($rbDirM1AfterBytes[$bi] -ne $rbDirM1Bytes[$bi]) { $rbDirSameManifest = $false; break }
+            }
+        }
+        Assert-True $rbDirSameManifest "Orphan-dir rollback preserved prior manifest byte-for-byte"
+        Assert-True ((@(& $findOldEntriesExtended $rbDirRoot).Count -eq 0)) "Orphan-dir rollback left zero .old-* entries"
+
+        # Rerun after releasing lock: commit succeeds and step 9 reaps all 6g tombstones
+        $rbDirOk = Invoke-PwshSubprocess -Arguments @(
+            "-File", $installScript,
+            "-ArchivePath", $pkg2.ArchivePath,
+            "-ChecksumsPath", $pkg2.ChecksumsPath,
+            "-InstallRoot", $rbDirRoot,
+            "-NoPathUpdate",
+            "-SkipDoctor"
+        )
+        if ($rbDirOk.ExitCode -ne 0) { Write-Host "RB-OD RETRY STDOUT: $($rbDirOk.Stdout)"; Write-Host "RB-OD RETRY STDERR: $($rbDirOk.Stderr)" }
+        Assert-True ($rbDirOk.ExitCode -eq 0) "Orphan-dir rerun after rollback exits 0"
+        Assert-True (((& (Join-Path $rbDirRoot "bin\blood.exe") --version).Trim() -eq "blood 0.0.2 (mock-v2)") -and (-not (Test-Path -LiteralPath (Join-Path $rbDirRoot "share\blood\skill"))) -and (-not (Test-Path -LiteralPath (Join-Path $rbDirRoot "share\blood\migrations"))) -and (-not (Test-Path -LiteralPath (Join-Path $rbDirRoot "share\blood\old-in"))) -and (-not (Test-Path -LiteralPath (Join-Path $rbDirRoot "extra\old-out"))) -and (-not (Test-Path -LiteralPath (Join-Path $rbDirRoot "extra\nested"))) -and ($null -eq (Get-BloodAttributesOrNull -Path $rbLongExt))) "Orphan-dir rerun retired and removed all 6g orphan dirs"
+        Assert-True ((@(& $findOldEntriesExtended $rbDirRoot).Count -eq 0)) "Orphan-dir rerun reaped all 6g tombstones (zero .old-* entries)"
+        $rbDirM2 = [System.IO.File]::ReadAllText($rbDirMp) | ConvertFrom-Json
+        Assert-True ((@($rbDirM2.owned_dirs).Count -eq 1) -and (@($rbDirM2.owned_dirs)[0] -like "share\blood\std-store-0.0.2-*") -and (@($rbDirM2.owned_tombstones).Count -eq 0)) "Orphan-dir rerun pruned retired dirs and tombstones from final manifest"
+    } finally {
+        if (Test-Path -LiteralPath $rbDirRoot) {
+            Remove-BloodPathForce -Root $WorkDir -Path $rbDirRoot
+        }
+    }
+
+    # PipelineStoppedException before manifest commit restores retired 6g orphan dirs and 6f files inside them
+    $rbDirStopRoot = Join-Path $WorkDir "rb-od-stop"
+    Assert-True ((Invoke-PwshSubprocess -Arguments @("-File", $installScript, "-ArchivePath", $pkg1.ArchivePath, "-ChecksumsPath", $pkg1.ChecksumsPath, "-InstallRoot", $rbDirStopRoot, "-NoPathUpdate", "-SkipDoctor")).ExitCode -eq 0) "Orphan-dir stop-before fixture installed v1 cleanly"
+    New-Item -ItemType Directory -Force -Path (Join-Path $rbDirStopRoot "extra\old-out"), (Join-Path $rbDirStopRoot "share\blood\old-in") | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $rbDirStopRoot "extra\old-out\orphan.txt"), "stop-out`n", $utf8NoBom3048)
+    [System.IO.File]::WriteAllText((Join-Path $rbDirStopRoot "share\blood\old-in\in.txt"), "stop-in`n", $utf8NoBom3048)
+    $rbDirStopMp = Join-Path $rbDirStopRoot ".blood-install-manifest.json"
+    $rbDirStopM = [System.IO.File]::ReadAllText($rbDirStopMp) | ConvertFrom-Json
+    $rbDirStopM.owned_dirs = @($rbDirStopM.owned_dirs) + @("extra\old-out", "share\blood\old-in")
+    $rbDirStopM.owned_files = @($rbDirStopM.owned_files) + @("extra\old-out\orphan.txt")
+    [System.IO.File]::WriteAllText($rbDirStopMp, ($rbDirStopM | ConvertTo-Json -Depth 4), $utf8NoBom3048)
+    $rbDirStopWarns = Invoke-BloodStopAtHook -TargetRoot $rbDirStopRoot -HookMode "before-manifest" -Tag "od-before-manifest" -TargetArchive $pkg2.ArchivePath -TargetChecksums $pkg2.ChecksumsPath
+    Assert-True ((($rbDirStopWarns -join " | ") -match 'rolled back cleanly') -and ([System.IO.File]::ReadAllText((Join-Path $rbDirStopRoot "extra\old-out\orphan.txt")) -eq "stop-out`n") -and ([System.IO.File]::ReadAllText((Join-Path $rbDirStopRoot "share\blood\old-in\in.txt")) -eq "stop-in`n") -and (@(& $findOldEntriesExtended $rbDirStopRoot).Count -eq 0)) "Stop before manifest commit restores 6g orphan dirs and 6f files with zero .old-* leftovers"
+
+    # PipelineStoppedException after manifest commit (before step 9) leaves a valid manifest for uninstall.ps1
+    $rbDirPostRoot = Join-Path $WorkDir "rb-od-post"
+    Assert-True ((Invoke-PwshSubprocess -Arguments @("-File", $installScript, "-ArchivePath", $pkg1.ArchivePath, "-ChecksumsPath", $pkg1.ChecksumsPath, "-InstallRoot", $rbDirPostRoot, "-NoPathUpdate", "-SkipDoctor")).ExitCode -eq 0) "Orphan-dir stop-after fixture installed v1 cleanly"
+    New-Item -ItemType Directory -Force -Path (Join-Path $rbDirPostRoot "extra\old-out"), (Join-Path $rbDirPostRoot "share\blood\old-in") | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $rbDirPostRoot "extra\old-out\orphan.txt"), "post-out`n", $utf8NoBom3048)
+    [System.IO.File]::WriteAllText((Join-Path $rbDirPostRoot "share\blood\old-in\in.txt"), "post-in`n", $utf8NoBom3048)
+    $rbDirPostMp = Join-Path $rbDirPostRoot ".blood-install-manifest.json"
+    $rbDirPostM = [System.IO.File]::ReadAllText($rbDirPostMp) | ConvertFrom-Json
+    $rbDirPostM.owned_dirs = @($rbDirPostM.owned_dirs) + @("extra\old-out", "share\blood\old-in")
+    $rbDirPostM.owned_files = @($rbDirPostM.owned_files) + @("extra\old-out\orphan.txt")
+    [System.IO.File]::WriteAllText($rbDirPostMp, ($rbDirPostM | ConvertTo-Json -Depth 4), $utf8NoBom3048)
+    $rbDirPostWarns = Invoke-BloodStopAtHook -TargetRoot $rbDirPostRoot -HookMode "after-commit" -Tag "od-after-commit" -TargetArchive $pkg2.ArchivePath -TargetChecksums $pkg2.ChecksumsPath
+    Assert-True ((-not (($rbDirPostWarns -join " | ") -match 'roll(?:ing|ed) back')) -and ((& (Join-Path $rbDirPostRoot "bin\blood.exe") --version).Trim() -eq "blood 0.0.2 (mock-v2)")) "Stop after commit with 6g orphan dirs preserves committed v2 without rolling back"
+    $rbDirPostAfter = [System.IO.File]::ReadAllText($rbDirPostMp) | ConvertFrom-Json
+    $rbDirPostDirs = @($rbDirPostAfter.owned_dirs)
+    $rbDirPostTombs = @($rbDirPostAfter.owned_tombstones)
+    $postOutMatches = @($rbDirPostDirs | Where-Object { $_ -like 'extra\.old-out.old-*' })
+    $postInMatches = @($rbDirPostTombs | Where-Object { $_ -like 'share\blood\.old-in.old-*' })
+    Assert-True (($postOutMatches.Count -eq 1) -and (@($rbDirPostTombs | Where-Object { $_ -like 'extra\.old-out.old-*' }).Count -eq 0)) "Step 7 manifest keeps outside 6g dir tombstone in owned_dirs when stopped before step 9"
+    Assert-True (($postInMatches.Count -eq 1) -and (@($rbDirPostDirs | Where-Object { $_ -like 'share\blood\.old-in.old-*' }).Count -eq 0)) "Step 7 manifest keeps share\blood 6g dir tombstone in owned_tombstones when stopped before step 9"
+    Assert-True ((@($rbDirPostTombs | Where-Object { $_ -like 'extra\old-out\*' }).Count -eq 0)) "Step 7 manifest omits dangling 6f file tombstone moved inside a 6g orphan dir"
+    Assert-True ((Test-Path -LiteralPath (Join-Path $rbDirPostRoot $postOutMatches[0]) -PathType Container) -and (Test-Path -LiteralPath (Join-Path $rbDirPostRoot $postInMatches[0]) -PathType Container)) "Both unreaped 6g directory tombstones exist on disk before uninstall"
+    $rbDirPostUn = Invoke-PwshSubprocess -Arguments @("-File", (Join-Path $rbDirPostRoot "uninstall.ps1"), "-InstallRoot", $rbDirPostRoot, "-NoPathUpdate")
+    if ($rbDirPostUn.ExitCode -ne 0) { Write-Host "RB-OD POST UNINSTALL STDOUT: $($rbDirPostUn.Stdout)"; Write-Host "RB-OD POST UNINSTALL STDERR: $($rbDirPostUn.Stderr)" }
+    Assert-True ($rbDirPostUn.ExitCode -eq 0 -and (-not (Test-Path -LiteralPath (Join-Path $rbDirPostRoot "extra\old-out"))) -and (@(Get-ChildItem -LiteralPath (Join-Path $rbDirPostRoot "extra") -Force -ErrorAction SilentlyContinue).Count -eq 0) -and (-not (Test-Path -LiteralPath (Join-Path $rbDirPostRoot "share\blood"))) -and (-not (Test-Path -LiteralPath $rbDirPostMp))) "Uninstall removes all unreaped 6g dir tombstones after stop before step 9"
+
+    # Remove-BloodTombstones reaps >= 248 and >= 260-char dir tombstones via extended paths and skips traversal
+    $longReapRoot = Join-Path $WorkDir "lr"
+    $longReapOutside = Join-Path $WorkDir "lr-outside"
+    try {
+        New-Item -ItemType Directory -Force -Path $longReapRoot, $longReapOutside | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $longReapOutside "keep.txt"), "keep`n", $utf8NoBom3048)
+        $lrStamp = "20261224T000000000Z-abcdef"
+        $lrLeaf = ".d.old-$lrStamp"
+        $lrRels = New-Object 'System.Collections.Generic.List[string]'
+        $lrExts = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($targetLen in @(255, 270)) {
+            $lrNeed = $targetLen - $longReapRoot.Length - 1 - "extra\".Length - 1 - $lrLeaf.Length - 1
+            Assert-True ($lrNeed -ge 2 -and $lrNeed -le 500) "Long-reap fixture fits under WorkDir (root=$($longReapRoot.Length), target=$targetLen, need=$lrNeed)"
+            $lrS1 = [int]($lrNeed / 2)
+            $lrS2 = $lrNeed - $lrS1
+            $lrRel = "extra\" + ("a" * $lrS1) + "\" + ("b" * $lrS2) + "\" + $lrLeaf
+            $lrFull = $longReapRoot + "\" + $lrRel
+            Assert-True ($lrFull.Length -eq $targetLen) "Long-reap fixture has exact length $targetLen (got $($lrFull.Length))"
+            $lrExt = ConvertTo-BloodExtendedPath -Path $lrFull
+            [void][System.IO.Directory]::CreateDirectory($lrExt)
+            [System.IO.File]::WriteAllText(($lrExt + "\nested.txt"), "deep`n", $utf8NoBom3048)
+            $lrRels.Add($lrRel)
+            $lrExts.Add($lrExt)
+        }
+        $lrTravRel = "extra\" + ("x" * 230) + "\..\..\..\lr-outside"
+        Assert-True (($longReapRoot.Length + 1 + $lrTravRel.Length) -ge 248) "Long-reap traversal fixture is >= 248 chars"
+        Assert-True ($null -eq (ConvertTo-BloodContainedExtendedPath -RootFull $longReapRoot -RelativePath $lrTravRel)) "ConvertTo-BloodContainedExtendedPath rejects >= 248-char traversal entry"
+        Remove-BloodTombstones -Root $longReapRoot -OwnedTombstones @($lrRels[0], $lrTravRel, $lrRels[1])
+        Assert-True (($null -eq (Get-BloodAttributesOrNull -Path $lrExts[0])) -and ($null -eq (Get-BloodAttributesOrNull -Path $lrExts[1]))) "Remove-BloodTombstones reaps 255-char and 270-char dir tombstones across traversal entry"
+        Assert-True ([System.IO.File]::ReadAllText((Join-Path $longReapOutside "keep.txt")) -eq "keep`n") "Remove-BloodTombstones skips >= 248-char traversal entry"
+    } finally {
+        if (Test-Path -LiteralPath $longReapRoot) { Remove-BloodPathForce -Root $WorkDir -Path $longReapRoot }
+        if (Test-Path -LiteralPath $longReapOutside) { Remove-BloodPathForce -Root $WorkDir -Path $longReapOutside }
+    }
 
     # 7e. Real CTRL_C_EVENT against install.ps1 -File exits 130 (non-zero) instead of 0
     $ctrlCDir = Join-Path $WorkDir "ctrlc-exit"
