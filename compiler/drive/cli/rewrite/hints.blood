@@ -1,0 +1,247 @@
+/// Best-effort `UnboundName` rename and removal hints loaded from bundled
+/// `share/migrations/to-*.blood` files on cold load-refusal paths.
+///
+/// Keeps `qv2_refusal` pure: callers pass `ImportFault` through `enrich_migration_hints` (gated on
+/// `disk.is_system()`, no whole-file parse fault, and at least one `UnboundName`) before rendering.
+/// Unmatched names keep their resolver hint, including `retired_std_replacement` in
+/// `compiler/resolve/near_bound.blood`.
+namespace blood.drive
+
+/// Per-file and cumulative read caps for cold diagnostic hint loading.
+priv const HINT_MAX_FILE_BYTES: u64 = 1024 * 1024
+priv const HINT_MAX_TOTAL_BYTES: u64 = REWRITE_MAX_FILE_BYTES
+
+/// One bundled release migration's simultaneous rename and note maps, keyed by `canon_symbol_key`.
+/// A `.None` rename value marks conflicting destinations across origins (never guessed).
+priv struct MigrationHintStep {
+    priv version: str
+    priv renames: std.BTreeMap<str, Option<str>>
+    priv notes: std.BTreeMap<str, str>
+}
+
+/// Ascending newest-window table of bundled migration steps with a union key set for fast misses.
+priv struct MigrationHintTable {
+    priv steps: Vec<MigrationHintStep> = []
+    priv keys: std.BTreeSet<str> = std.BTreeSet.new()
+}
+
+@derive(Eq)
+priv struct MigrationHint {
+    priv to: Option<(str, str)> = .None
+    priv note: Option<(str, str)> = .None
+}
+
+priv fn migration_hint_step(
+    version: str,
+    mig: blood.rewrite.Migration,
+    mut keys: std.BTreeSet<str>,
+) -> MigrationHintStep {
+    let renames: std.BTreeMap<str, Option<str>> = std.BTreeMap.new()
+    let notes: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for rule in mig.rules {
+        if rule is .Rename { from, to, .. } {
+            let fk = canon_symbol_key(from)
+            let tk = canon_symbol_key(to)
+            let _ = keys.insert(fk.clone())
+            match renames.get_cloned(fk) {
+                .None => renames.insert(fk, .Some(to.clone()))
+                .Some(.Some(prev)) => if canon_symbol_key(prev) != tk { renames.insert(fk, .None) }
+                .Some(.None) => ()
+            }
+        } else if rule is .Note { symbol, message, .. } {
+            let sk = canon_symbol_key(symbol)
+            let _ = keys.insert(sk.clone())
+            if !notes.contains(sk) { notes.insert(sk, message.clone()) }
+        }
+    }
+    MigrationHintStep { version: version.clone(), renames, notes }
+}
+
+priv fn build_migration_hint_table(entries: [(str, blood.rewrite.Migration)]) -> MigrationHintTable {
+    let keys: std.BTreeSet<str> = std.BTreeSet.new()
+    let steps: Vec<MigrationHintStep> = Vec.with_capacity(entries.len())
+    for (ver, mig) in entries {
+        steps.push(migration_hint_step(ver, mig, mut keys))
+    }
+    MigrationHintTable { steps, keys }
+}
+
+/// Read at most the newest `max_files` bundled `to-*.blood` files (sorted ascending via
+/// `list_bundled_migrations` / `lock_semver` / `lock_later`), stopping on the first unreadable,
+/// over-budget, or invalid file while walking newest-to-oldest so only a contiguous newest suffix
+/// is kept (never suggesting a stale intermediate name when a newer migration could not be read).
+priv fn load_migration_hints_in(
+    move dir: blood.host.StageDir,
+    dir_label: str,
+    max_files: u64 = MAX_BUNDLED_MIGRATIONS,
+    max_file_bytes: u64 = HINT_MAX_FILE_BYTES,
+    max_total_bytes: u64 = HINT_MAX_TOTAL_BYTES,
+) -> MigrationHintTable needs { std.sys.Fs } {
+    defer blood.host.StageDir.close(move dir)
+    let .Ok(rows) = list_bundled_migrations(dir, dir_label) else { return MigrationHintTable {} }
+    let start = if rows.len() > max_files { rows.len() - max_files } else { 0 }
+    let keys: std.BTreeSet<str> = std.BTreeSet.new()
+    let steps: Vec<MigrationHintStep> = Vec.with_capacity(rows.len() - start)
+    let remaining = max_total_bytes
+    loop (i: u64 = rows.len()) {
+        if i <= start || remaining == 0 { break }
+        let idx = i - 1
+        let row = rows[idx]
+        let cap = if max_file_bytes < remaining { max_file_bytes } else { remaining }
+        let .Ok(bytes) = (try dir.read_bounded(row.leaf, cap)) else { break }
+        let display = "$dir_label/${row.leaf}"
+        let .Ok(mig) = parse_migration_bytes(display, bytes.view_of()) else { break }
+        let matches_to = match mig.to {
+            .Some(tv) => tv == row.version_text
+            .None => false
+        }
+        if !matches_to { break }
+        remaining -= bytes.len()
+        steps.push(migration_hint_step(row.version_text, mig, mut keys))
+        continue(idx)
+    }
+    steps.reverse()
+    MigrationHintTable { steps, keys }
+}
+
+priv fn load_migration_hints(
+    override_dir: Option<str>,
+    exe_path: Option<str>,
+) -> MigrationHintTable needs { std.sys.Fs } {
+    match move open_bundled_migrations_dir(override_dir, exe_path) {
+        .Ok((dir, label)) => load_migration_hints_in(move dir, label)
+        .Err(_) => MigrationHintTable {}
+    }
+}
+
+/// Step `missed` sequentially across ascending migrations (simultaneous within each step).
+/// Resolves non-start cycles (`A -> B -> C -> B` -> `B`) and cancels round-trips (`cur == start`)
+/// along with any note recorded at or before the reverting move.
+priv fn lookup_migration_hint(table: MigrationHintTable, missed: str) -> Option<MigrationHint> {
+    if table.steps.len() == 0 { return .None }
+    let start = canon_symbol_key(missed)
+    if !table.keys.contains(start) { return .None }
+    let cur = start.clone()
+    let cur_spell = ""
+    let rename_ver = ""
+    let moved = false
+    let last_move_step: u64 = 0
+    let note: Option<(str, str, u64)> = .None
+    for si in 0..table.steps.len() {
+        let step = table.steps[si]
+        if step.notes.get_cloned(cur) is .Some(msg) {
+            note = .Some((msg, step.version.clone(), si))
+        }
+        match step.renames.get_cloned(cur) {
+            .Some(.Some(to)) => {
+                cur = canon_symbol_key(to)
+                cur_spell = to
+                rename_ver = step.version.clone()
+                moved = true
+                last_move_step = si
+            }
+            .Some(.None) => return .None
+            .None => ()
+        }
+    }
+    let reverted = moved && cur == start
+    let to_opt: Option<(str, str)> = if moved && !reverted { .Some((cur_spell, rename_ver)) } else { .None }
+    let note_opt: Option<(str, str)> = match move note {
+        .Some((msg, ver, nsi)) => if reverted && nsi <= last_move_step { .None } else { .Some((msg, ver)) }
+        .None => .None
+    }
+    if to_opt is .None {
+        if note_opt is .None { return .None }
+    }
+    .Some(MigrationHint { to: to_opt, note: note_opt })
+}
+
+priv fn can_suggest_rewrite_to(ver: str, cur_sv: Option<blood.drive_core.LockSemver>) -> bool {
+    if !blood.drive_core.pkg_toolchain_version_ok(ver) { return false }
+    let .Some(cur) = cur_sv else { return false }
+    let .Ok(target) = (try blood.drive_core.lock_semver(ver)) else { return false }
+    !blood.drive_core.lock_later(target, cur)
+}
+
+priv fn format_migration_hint(
+    hint: blood.resolve.UnboundHint,
+    found: MigrationHint,
+    cur_sv: Option<blood.drive_core.LockSemver>,
+) -> str {
+    let head = match hint.kind {
+        .Name => "${hint.missed} is not bound"
+        .Layer => blood.resolve.unknown_layer_message(hint.missed, "")
+    }
+    match found.to {
+        .Some((to, ver)) => {
+            let to_spell = blood.print.escape_path(to)
+            let cmd = if can_suggest_rewrite_to(ver, cur_sv) { " (run `blood rewrite --to $ver`)" } else { "" }
+            let out = "$head; renamed to $to_spell in $ver$cmd"
+            if found.note is .Some((msg, nver)) {
+                let clean = k2_sanitize_terminal_text(msg.clone(), false)
+                if nver == ver { out.push("; $clean") } else { out.push("; in $nver: $clean") }
+            }
+            out
+        }
+        .None => match found.note {
+            .Some((msg, nver)) => "$head; in $nver: ${k2_sanitize_terminal_text(msg.clone(), false)}"
+            .None => ""
+        }
+    }
+}
+
+priv fn should_enrich_migration_hints(faults: [blood.ingest.LocatedFault]) -> bool {
+    if !faults_have_unbound(faults) { return false }
+    // Match `UnboundHints.Skip`: skip hint I/O and work when a whole-file parse error masks names.
+    for lf in faults {
+        if qv2_is_whole_file_parse(lf) { return false }
+    }
+    true
+}
+
+priv fn apply_migration_hints(
+    mut faults: Vec<blood.ingest.LocatedFault>,
+    table: MigrationHintTable,
+    current_version: str,
+) {
+    let cur_sv: Option<blood.drive_core.LockSemver> = (try blood.drive_core.lock_semver(current_version)).ok()
+    for fi in 0..faults.len() {
+        for di in 0..faults[fi].diags.len() {
+            let .Some(hint) = blood.resolve.UnboundHint.parse(faults[fi].diags[di]) else { continue }
+            // Keep bare 1-segment local-binder typo hints; an exact dotted migration match wins.
+            if hint.means_local && !hint.missed.contains(".") { continue }
+            let .Some(found) = lookup_migration_hint(table, hint.missed) else { continue }
+            let body = format_migration_hint(hint, found, cur_sv)
+            if body != "" { hint.apply(mut faults[fi].diags[di], body) }
+        }
+    }
+}
+
+priv fn enrich_migration_hints_with(
+    disk: blood.drive_core.Disk,
+    move fault: ImportFault,
+    override_dir: Option<str>,
+    current_version: str,
+) -> ImportFault needs { std.os.Libc, std.sys.Fs } {
+    if !disk.is_system() { return fault }
+    match move fault {
+        .Rejected(rows) => {
+            if !should_enrich_migration_hints(rows.view_of()) { return .Rejected(move rows) }
+            let exe_path: Option<str> = if override_dir is .Some { .None } else { blood.drive_core.self_image_path() }
+            let table = load_migration_hints(override_dir, exe_path)
+            if table.steps.len() == 0 { return .Rejected(move rows) }
+            apply_migration_hints(mut rows, table, current_version)
+            .Rejected(move rows)
+        }
+        other => other
+    }
+}
+
+/// Enrich `UnboundName` diagnostics inside `fault` from bundled `share/migrations/to-*.blood`
+/// files when `disk` is the host filesystem. Never fails or alters non-`.Rejected` faults.
+priv fn enrich_migration_hints(
+    disk: blood.drive_core.Disk,
+    move fault: ImportFault,
+) -> ImportFault needs { std.os.Libc, std.sys.Fs } {
+    enrich_migration_hints_with(disk, move fault, .None, blood.BLOOD_VERSION)
+}
