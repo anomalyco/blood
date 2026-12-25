@@ -2395,30 +2395,35 @@ static bool event_is_close_key(NSEvent *e) {
     return e.keyCode == 13; // kVK_ANSI_W: covers non-Latin layouts where AppKit falls back to ANSI keyCode.
 }
 
-static bool event_matches_edit_char(NSEvent *e, unichar lower, int32_t ansi_kc) {
-    for (int i = 0; i < 2; i++) {
-        NSString *s = (i == 0)
-            ? e.charactersIgnoringModifiers
-            : [e charactersByApplyingModifiers:0];
-        if (s.length == 0) continue;
-        unichar c = [s characterAtIndex:0];
-        if (c >= 'A' && c <= 'Z') c = (unichar)(c + 32u);
-        if (c == lower) return true;
-        // Stop on printable ASCII so remapped Latin layouts (e.g. Dvorak) do not hit ANSI fallback.
-        if (c >= 0x20u && c < 0x7Fu) return false;
-    }
-    // Non-Latin layouts: AppKit falls back to the ANSI keyCode for standard shortcuts.
-    return ansi_kc >= 0 && (int32_t)e.keyCode == ansi_kc;
+static unichar ascii_lower(unichar c) {
+    return (c >= 'A' && c <= 'Z') ? (unichar)(c + 32u) : c;
 }
 
-static int32_t ansi_keycode_for_lower(unichar c) {
-    static const uint8_t kLetters[26] = {
-        kVK_ANSI_A, kVK_ANSI_B, kVK_ANSI_C, kVK_ANSI_D, kVK_ANSI_E, kVK_ANSI_F, kVK_ANSI_G,
-        kVK_ANSI_H, kVK_ANSI_I, kVK_ANSI_J, kVK_ANSI_K, kVK_ANSI_L, kVK_ANSI_M, kVK_ANSI_N,
-        kVK_ANSI_O, kVK_ANSI_P, kVK_ANSI_Q, kVK_ANSI_R, kVK_ANSI_S, kVK_ANSI_T, kVK_ANSI_U,
-        kVK_ANSI_V, kVK_ANSI_W, kVK_ANSI_X, kVK_ANSI_Y, kVK_ANSI_Z,
-    };
-    return (c >= 'a' && c <= 'z') ? (int32_t)kLetters[c - 'a'] : -1;
+static bool is_ascii_lower(unichar c) {
+    return c >= 'a' && c <= 'z';
+}
+
+static bool event_matches_edit_char(NSEvent *e, unichar lower, bool has_cmd) {
+    if (!e || e.type != NSEventTypeKeyDown) return false;
+    // Use the Command layer for Cmd chords (handles non-Latin layouts such as Russian and
+    // Tifinagh-AZERTY without misfiring on non-ASCII letters like Turkish o-umlaut) and the
+    // unshifted layer otherwise.
+    NSString *tr = [e charactersByApplyingModifiers:has_cmd ? NSEventModifierFlagCommand : 0];
+    if (tr.length > 0) {
+        if (tr.length == 1) {
+            unichar tc = ascii_lower([tr characterAtIndex:0]);
+            if (tc == lower) return true;
+            // Keep ASCII letters on Command chords bound to the Command layer so layouts like
+            // Dvorak-QWERTY Cmd do not cross-match base-layer letters or punctuation.
+            if (has_cmd && (is_ascii_lower(lower) || is_ascii_lower(tc))) return false;
+        } else if (has_cmd && is_ascii_lower(lower)) {
+            return false;
+        }
+    }
+    // Also check charactersIgnoringModifiers for shifted punctuation (e.g. "!" vs "1"),
+    // 0xF700..0xF8FF function/nav keys (where UCKeyTranslate yields control codes), and empty tr.
+    NSString *ign = e.charactersIgnoringModifiers;
+    return ign.length == 1 && ascii_lower([ign characterAtIndex:0]) == lower;
 }
 
 // Matches one of the six nil-target Edit items Blood handles itself (ui_edit_action_key) and writes
@@ -2426,29 +2431,36 @@ static int32_t ansi_keycode_for_lower(unichar c) {
 // edit_core.blood expects while other Edit items (Emoji & Symbols, Dictation, custom) still run.
 static bool match_blood_edit_key(NSEvent *e, uint32_t *mods_out, int32_t *ch_out) {
     NSMenu *bar = [NSApp mainMenu];
-    if (!bar || !g_edit_menu || g_edit_menu.supermenu != bar) return false;
+    if (!bar || !e || e.type != NSEventTypeKeyDown) return false;
+    if (!g_edit_menu || g_edit_menu.supermenu != bar) return false;
     const NSEventModifierFlags mask =
         NSEventModifierFlagCommand | NSEventModifierFlagShift |
         NSEventModifierFlagOption | NSEventModifierFlagControl |
         NSEventModifierFlagFunction;
     NSEventModifierFlags ev_mods = e.modifierFlags & mask;
+    bool has_cmd = (ev_mods & NSEventModifierFlagCommand) != 0;
     bool auto_en = g_edit_menu.autoenablesItems;
     for (NSMenuItem *it in g_edit_menu.itemArray) {
         uint32_t def_mods = 0u;
         int32_t def_ch = 0;
-        if (it.target != nil || (it.isHidden && !it.allowsKeyEquivalentWhenHidden)) continue;
+        if (it.target != nil
+            || (it.isHiddenOrHasHiddenAncestor && !it.allowsKeyEquivalentWhenHidden)) continue;
         if (!auto_en && !it.isEnabled) continue;
         if (!ui_edit_action_key(it.action, &def_mods, &def_ch, NULL)) continue;
         NSString *eq = it.keyEquivalent;
-        if (eq.length == 0) continue;
+        if (eq.length != 1) continue;
         unichar ec = [eq characterAtIndex:0];
         NSEventModifierFlags want_mods = it.keyEquivalentModifierMask & mask;
         if (ec >= 'A' && ec <= 'Z') {
             ec = (unichar)(ec + 32u);
             want_mods |= NSEventModifierFlagShift;
         }
-        if (ev_mods != want_mods) continue;
-        if (event_matches_edit_char(e, ec, ansi_keycode_for_lower(ec))) {
+        // AppKit sets Function on 0xF700..0xF8FF events even when menu items omit it; keep
+        // Function for ordinary keys so Fn+Cmd+C stays distinct from Cmd+C.
+        NSEventModifierFlags cmp_mask = mask;
+        if (ec >= 0xF700u && ec <= 0xF8FFu) cmp_mask &= ~NSEventModifierFlagFunction;
+        if ((ev_mods & cmp_mask) != (want_mods & cmp_mask)) continue;
+        if (event_matches_edit_char(e, ec, has_cmd)) {
             if (mods_out) *mods_out = def_mods;
             if (ch_out) *ch_out = def_ch;
             return true;
