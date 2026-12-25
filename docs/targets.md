@@ -18,15 +18,15 @@ The compiler reads every target from `TARGET_PROFILES` in
 | `windows-arm64` | `aarch64-pc-windows-msvc` | `exe`, `cdylib`, `dylib`, `ir` | Experimental, cross-compile only (ABI checks only) |
 | `wasm32-unknown` | `wasm32-unknown-unknown` | `exe`, `cdylib`, `ir` | Tested in CI (`ui-preview`); needs `wasm-ld` |
 | `wasm32-wasi` | `wasm32-wasip1` | `exe`, `cdylib`, `ir` | Cross-compile (no syscalls linked); needs `wasm-ld` |
-| `ios-arm64` | `arm64-apple-ios17.0` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
-| `ios-sim-arm64` | `arm64-apple-ios17.0-simulator` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
-| `maccatalyst-arm64` | `arm64-apple-ios17.0-macabi` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
-| `tvos-arm64` | `arm64-apple-tvos17.0` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
-| `tvos-sim-arm64` | `arm64-apple-tvos17.0-simulator` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
-| `visionos-arm64` | `arm64-apple-xros1.0` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
-| `visionos-sim-arm64` | `arm64-apple-xros1.0-simulator` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
+| `ios-arm64` | `arm64-apple-ios17.4` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
+| `ios-sim-arm64` | `arm64-apple-ios17.4-simulator` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
+| `maccatalyst-arm64` | `arm64-apple-ios17.4-macabi` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
+| `tvos-arm64` | `arm64-apple-tvos17.4` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
+| `tvos-sim-arm64` | `arm64-apple-tvos17.4-simulator` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
+| `visionos-arm64` | `arm64-apple-xros1.1` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
+| `visionos-sim-arm64` | `arm64-apple-xros1.1-simulator` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
 | `watchos-arm64` | `arm64-apple-watchos26.0` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK; 26.0+ only) |
-| `watchos-sim-arm64` | `arm64-apple-watchos10.0-simulator` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
+| `watchos-sim-arm64` | `arm64-apple-watchos10.4-simulator` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
 | `android-arm64` | `aarch64-unknown-linux-android28` | `exe`, `cdylib`, `dylib`, `ir` | Cross-compile (Android NDK API 28+, no `staticlib`) |
 
 ## Other accepted spellings
@@ -41,6 +41,6 @@ The compiler reads every target from `TARGET_PROFILES` in
 - `staticlib` works only for arm64 Apple and Linux ELF (glibc/musl) targets.
 - Linux musl builds isolate `c_sources` via `-nostdlibinc -isystem` (`musl-dev`, native musl, or `BLOOD_MUSL_SYSROOT`); `--emit ir` stays host-free.
 - Apple app targets (iOS, Mac Catalyst, tvOS, visionOS, watchOS) link only `--emit staticlib` (`--emit ir` also works).
-- `dylib` is a hot-reload image paired with a native host built with `--export-rt`.
+- `dylib` (`--emit dylib`) is a hot-reload image paired with a native `--export-rt` host built by the same Blood version.
 - WebAssembly objects and linking (`--emit exe`, `cdylib`; not `ir`) need Clang with `wasm32` and `wasm-ld`; on macOS, Apple CLT lacks `wasm32`, so install Homebrew LLVM/LLD (`brew install llvm lld`) or set `BLOOD_CC` and `BLOOD_WASM_LD`.
 - See [`guide/ffi.md`](guide/ffi.md) for C library, Apple SDK and WebAssembly details, and [`windows-bootstrap.md`](windows-bootstrap.md) for building on Windows.
