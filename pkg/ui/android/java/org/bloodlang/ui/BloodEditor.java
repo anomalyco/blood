@@ -18,6 +18,7 @@ import android.view.Menu;
 import android.view.MenuItem;
 import android.view.MotionEvent;
 import android.view.ViewConfiguration;
+import android.view.ViewTreeObserver;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
@@ -50,7 +51,22 @@ final class BloodEditor extends EditText {
     private int kind, action;
     private boolean updating, holdIme, heldDirty, noCapSentences, showImeWhileHeld;
     private boolean imeSuspendWanted, imeSuspended;
-    private long drawnField;
+    private long drawnField, pendingDrawnField;
+    private int pendingDrawnGen;
+    private boolean pendingSawDraw, preDrawArmed;
+    private Runnable pendingCommit;
+    private final ViewTreeObserver.OnPreDrawListener preDraw = () -> {
+        if (holdIme || imeSuspendWanted || imeSuspended || field == 0
+                || drawnField == field || pendingDrawnField == field) {
+            disarmPreDraw();
+            return true;
+        }
+        if (canReportDrawn(true)) {
+            disarmPreDraw();
+            scheduleDrawn(field, false);
+        }
+        return true;
+    };
     private ActionMode activeActionMode;
     private float density;
     private int lastHeight;
@@ -95,23 +111,118 @@ final class BloodEditor extends EditText {
         setCustomInsertionActionModeCallback(guardActionMode);
     }
 
+    private boolean canReportDrawn(boolean requireCleanLayout) {
+        if (holdIme || imeSuspendWanted || imeSuspended || field == 0
+                || drawnField == field || getVisibility() != VISIBLE
+                || getWidth() <= 0 || getHeight() <= 0 || getLayout() == null) {
+            return false;
+        }
+        if (requireCleanLayout && isLayoutRequested()) return false;
+        Rect clip = getClipBounds();
+        return clip == null || !clip.isEmpty();
+    }
+
+    private void armPreDraw() {
+        if (preDrawArmed || Build.VERSION.SDK_INT < 29 || !isAttachedToWindow()
+                || holdIme || imeSuspendWanted || imeSuspended || field == 0
+                || drawnField == field || pendingDrawnField == field) {
+            return;
+        }
+        ViewTreeObserver observer = getViewTreeObserver();
+        if (!observer.isAlive()) return;
+        preDrawArmed = true;
+        observer.addOnPreDrawListener(preDraw);
+    }
+
+    private void disarmPreDraw() {
+        if (!preDrawArmed) return;
+        preDrawArmed = false;
+        ViewTreeObserver observer = getViewTreeObserver();
+        if (observer.isAlive()) observer.removeOnPreDrawListener(preDraw);
+    }
+
+    private void cancelPendingDrawn() {
+        disarmPreDraw();
+        pendingDrawnField = 0;
+        pendingSawDraw = false;
+        pendingDrawnGen++;
+        if (pendingCommit == null) return;
+        Runnable commit = pendingCommit;
+        pendingCommit = null;
+        if (Build.VERSION.SDK_INT >= 29) {
+            ViewTreeObserver observer = getViewTreeObserver();
+            if (observer.isAlive()) observer.unregisterFrameCommitCallback(commit);
+        }
+        removeCallbacks(commit);
+    }
+
     private void clearDrawn() {
+        cancelPendingDrawn();
         if (drawnField == 0) return;
         drawnField = 0;
         owner.editorReady(0);
     }
 
+    private void finishDrawn(long id, int gen) {
+        if (gen != pendingDrawnGen || pendingDrawnField != id) return;
+        boolean sawDraw = pendingSawDraw;
+        pendingDrawnField = 0;
+        pendingSawDraw = false;
+        pendingCommit = null;
+        if (!isAttachedToWindow() || field != id || !canReportDrawn(false)) return;
+        if (!sawDraw) {
+            armPreDraw();
+            invalidate();
+            return;
+        }
+        drawnField = id;
+        owner.editorReady(id);
+    }
+
+    // onDraw only records the display list; keep the SurfaceView painting the
+    // field until RenderThread has committed a frame containing this editor.
+    // Registering from OnPreDrawListener catches the current frame before
+    // ViewRootImpl snapshots frame-commit callbacks; the onDraw fallback
+    // requests one follow-up draw.
+    private void scheduleDrawn(long id, boolean needFollowUpDraw) {
+        cancelPendingDrawn();
+        pendingDrawnField = id;
+        final int gen = pendingDrawnGen;
+        if (Build.VERSION.SDK_INT >= 29) {
+            ViewTreeObserver observer = getViewTreeObserver();
+            if (observer.isAlive()) {
+                Runnable commit = () -> owner.postMain(() -> finishDrawn(id, gen));
+                pendingCommit = commit;
+                observer.registerFrameCommitCallback(commit);
+                if (needFollowUpDraw) postInvalidateOnAnimation();
+                return;
+            }
+        }
+        Runnable commit = () -> finishDrawn(id, gen);
+        pendingCommit = commit;
+        postOnAnimation(commit);
+    }
+
+    @Override protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        armPreDraw();
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        cancelPendingDrawn();
+        super.onDetachedFromWindow();
+    }
+
     @Override protected void onDraw(Canvas canvas) {
         if (holdIme || imeSuspended) return;
         super.onDraw(canvas);
-        if (!imeSuspendWanted && field != 0 && drawnField != field && getVisibility() == VISIBLE
-                && getWidth() > 0 && getHeight() > 0 && !isLayoutRequested()
-                && getLayout() != null) {
-            Rect clip = getClipBounds();
-            if (clip == null || !clip.isEmpty()) {
-                drawnField = field;
-                owner.editorReady(field);
-            }
+        if (pendingDrawnField == field && field != 0) {
+            pendingSawDraw = true;
+            return;
+        }
+        if (canReportDrawn(true)) {
+            scheduleDrawn(field, true);
+            pendingSawDraw = true;
         }
     }
 
@@ -223,6 +334,7 @@ final class BloodEditor extends EditText {
             clearDrawn();
         }
         updatePaintVisibility();
+        if (!hold) armPreDraw();
         invalidate();
     }
 
@@ -232,6 +344,7 @@ final class BloodEditor extends EditText {
     boolean beginImeMove() {
         if (imeSuspendWanted) return false;
         imeSuspendWanted = true;
+        cancelPendingDrawn();
         if (drawnField == 0) {
             if (!imeSuspended) {
                 imeSuspended = true;
@@ -260,6 +373,7 @@ final class BloodEditor extends EditText {
         imeSuspendWanted = false;
         imeSuspended = false;
         updatePaintVisibility();
+        armPreDraw();
         invalidate();
     }
 
@@ -277,7 +391,10 @@ final class BloodEditor extends EditText {
 
     @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
         super.onLayout(changed, l, t, r, b);
-        if (field != 0 && !holdIme && !imeSuspendWanted && drawnField != field) invalidate();
+        if (field != 0 && !holdIme && !imeSuspendWanted && drawnField != field) {
+            armPreDraw();
+            invalidate();
+        }
         if (field == 0 || holdIme || kind != 1 || getLayout() == null) return;
         int height = Math.round(16 * getLayout().getHeight() / density) + 128;
         if (height == lastHeight) return;
@@ -347,7 +464,8 @@ final class BloodEditor extends EditText {
         boolean noCaps = (actionWord & ACTION_NO_CAP_SENTENCES) != 0;
         boolean showWhileHeld = (actionWord & ACTION_SHOW_IME_WHILE_HELD) != 0;
         boolean wasHeld = holdIme;
-        if (drawnField != 0 && (drawnField != id || (!hold && (clipW <= 0 || clipH <= 0)))) {
+        long activeDrawn = drawnField != 0 ? drawnField : pendingDrawnField;
+        if (activeDrawn != 0 && (activeDrawn != id || (!hold && (clipW <= 0 || clipH <= 0)))) {
             clearDrawn();
         }
         if (imeSuspendWanted && !imeSuspended && field != id) {
@@ -447,6 +565,7 @@ final class BloodEditor extends EditText {
         }
         lastHeight = 0;
         setVisibility(VISIBLE);
+        armPreDraw();
         requestFocus();
         updating = false;
         ime.restartInput(this);

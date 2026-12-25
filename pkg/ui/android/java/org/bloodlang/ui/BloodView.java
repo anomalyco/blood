@@ -67,15 +67,33 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private volatile float density;
     private volatile boolean visible, ready;
     private volatile boolean reduced;
-    private boolean scheduled, inFlight, pending, imeAnimating, imePending;
+    private static final long IME_SYNC_WAIT_MS = 12L;
+    private boolean scheduled, inFlight, pending, imeAnimating;
+    private boolean inFlightImeMoving;
+    private long nextFrameId, inFlightId, inFlightStartNs;
+    private CountDownLatch inFlightDone;
+    private int[] inFlightInsetsSeq;
+    private final Object insetsLock = new Object();
+    private int insetsSeq;
+    private int pendingEdgesFont;
+    private long pendingEdgesNs;
+    private byte[] pendingEdges;
+    private boolean hasPendingIme;
+    private int pendingImePhase, pendingImeHeight, pendingImeLow;
+    private long pendingImeNs;
+    private byte[] pendingImeUpper;
     private int imeAnimations;
     private long deferredNs, lastFrameNs;
     private final Runnable flushDeferred = () -> {
         long ns = deferredNs;
         if (ns == 0) return;
         deferredNs = 0;
-        if (visible && ready && !inFlight && worker != null) drawFrame(ns);
-        else if (inFlight) pending = true;
+        if (inFlight) {
+            pending = true;
+        } else if (visible && ready && worker != null) {
+            if (drewThisVsync(System.nanoTime())) requestFrame();
+            else drawFrame(ns);
+        }
     };
     private Boolean darkIcons;
     private WindowInsets edges;
@@ -133,14 +151,17 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 int height = dp(Math.max(0, ime - nav));
                 byte[] upper = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
                         .putInt(dp(Math.max(0, high - nav))).array();
-                send(IME, phase, height, dp(Math.max(0, low - nav)), System.nanoTime(), upper);
+                queueIme(phase, height, dp(Math.max(0, low - nav)), System.nanoTime(), upper);
             }
 
             @Override public void onPrepare(WindowInsetsAnimation animation) {
                 animations++;
                 if ((animation.getTypeMask() & WindowInsets.Type.ime()) != 0) {
                     imeAnimations++;
-                    if (editor.beginImeMove()) drawInsetsFrame();
+                    // Schedule the handoff tick on the next vsync (or let a
+                    // same-vsync onProgress drive it) so onPrepare never stacks
+                    // a second buffer into the FIFO swapchain after doFrame.
+                    if (editor.beginImeMove()) requestFrame();
                 }
             }
             @Override public WindowInsetsAnimation.Bounds onStart(WindowInsetsAnimation animation,
@@ -157,7 +178,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 updateEdges(current);
                 if (keyboard != null && running.contains(keyboard)) {
                     reportKeyboard(current, 1);
-                    drawInsetsFrame();
+                    drawInsetsFrame(true);
                 }
                 return current;
             }
@@ -171,7 +192,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                     reportKeyboard(getRootWindowInsets(), 0);
                 }
                 if (--animations == 0) updateEdges(getRootWindowInsets());
-                if (wasKeyboard || (isIme && imeAnimations == 0)) drawInsetsFrame();
+                if (wasKeyboard || (isIme && imeAnimations == 0)) drawInsetsFrame(false);
             }
         });
     }
@@ -319,7 +340,15 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         reader.detach();
         pendingKeys.clear();
         changingFocus = false;
-        ready = visible = inFlight = imeAnimating = false;
+        ready = visible = inFlight = imeAnimating = inFlightImeMoving = false;
+        inFlightId = 0;
+        inFlightDone = null;
+        inFlightInsetsSeq = null;
+        synchronized (insetsLock) {
+            pendingEdges = null;
+            hasPendingIme = false;
+            pendingImeUpper = null;
+        }
         imeAnimations = 0;
         editor.commitImeMove(false);
         animations = 0;
@@ -404,7 +433,64 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (Build.VERSION.SDK_INT >= 30) putEdges(data, current);
         else putLegacyEdges(data, current);
         int fontScale = Math.round(getResources().getConfiguration().fontScale * 1000);
-        send(EDGES, 0, fontScale, 0, System.nanoTime(), data.array());
+        queueEdges(fontScale, System.nanoTime(), data.array());
+    }
+
+    private void queueEdges(int fontScale, long ns, byte[] data) {
+        Handler owner = worker;
+        if (owner == null) return;
+        synchronized (insetsLock) {
+            pendingEdgesFont = fontScale;
+            pendingEdgesNs = ns;
+            pendingEdges = data;
+            insetsSeq++;
+        }
+        owner.post(() -> drainInsets(owner, true));
+    }
+
+    private void queueIme(int phase, int height, int low, long ns, byte[] upper) {
+        Handler owner = worker;
+        if (owner == null) return;
+        synchronized (insetsLock) {
+            hasPendingIme = true;
+            pendingImePhase = phase;
+            pendingImeHeight = height;
+            pendingImeLow = low;
+            pendingImeNs = ns;
+            pendingImeUpper = upper;
+            insetsSeq++;
+        }
+        owner.post(() -> drainInsets(owner, true));
+    }
+
+    private int drainInsets(Handler owner, boolean request) {
+        byte[] edgeBytes;
+        int edgeFont;
+        long edgeNs;
+        boolean ime;
+        int imePhase, imeHeight, imeLow;
+        long imeNs;
+        byte[] imeUpper;
+        int seq;
+        synchronized (insetsLock) {
+            edgeBytes = pendingEdges;
+            edgeFont = pendingEdgesFont;
+            edgeNs = pendingEdgesNs;
+            pendingEdges = null;
+            ime = hasPendingIme;
+            imePhase = pendingImePhase;
+            imeHeight = pendingImeHeight;
+            imeLow = pendingImeLow;
+            imeNs = pendingImeNs;
+            imeUpper = pendingImeUpper;
+            hasPendingIme = false;
+            pendingImeUpper = null;
+            seq = insetsSeq;
+        }
+        if (worker != owner || token == 0) return seq;
+        if (edgeBytes != null) dispatch(owner, EDGES, 0, edgeFont, 0, edgeNs, edgeBytes, request);
+        if (ime) dispatch(owner, IME, imePhase, imeHeight, imeLow, imeNs, imeUpper, request);
+        return seq;
     }
 
     private void putLegacyEdges(ByteBuffer data, WindowInsets current) {
@@ -453,27 +539,20 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         return super.dispatchHoverEvent(event);
     }
 
+    void postMain(Runnable action) {
+        main.post(action);
+    }
+
     void editorEvent(int kind, int a, int b, byte[] data) {
         send(kind, 0, a, b, System.nanoTime(), data);
     }
 
-    // Queue the handoff tick right behind EV_EDITOR_READY so the painted text
-    // drops as soon as the native editor draws, without waiting an extra vsync.
+    // Schedule the handoff tick on the next vsync instead of calling drawFrame
+    // immediately; presenting twice in one vsync leaves a permanent extra frame
+    // of backlog in the FIFO swapchain during continuous animations.
     void editorReady(long id) {
         send(269, 0, (int) id, (int) (id >>> 32), System.nanoTime(), null);
-        if (id == 0 || !visible || !ready || worker == null) return;
-        if (inFlight) {
-            pending = true;
-            return;
-        }
-        long ns = deferredNs != 0 ? deferredNs : System.nanoTime();
-        deferredNs = 0;
-        main.removeCallbacks(flushDeferred);
-        if (scheduled) {
-            clock.removeFrameCallback(frame);
-            scheduled = false;
-        }
-        drawFrame(ns);
+        if (id != 0) requestFrame();
     }
 
     // Tab changes Blood's focus on the render thread. Hold subsequent keys until
@@ -619,6 +698,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     private int dispatch(Handler owner, int kind, int mods, int a, int b, long ns, byte[] bytes) {
+        return dispatch(owner, kind, mods, a, b, ns, bytes, true);
+    }
+
+    private int dispatch(Handler owner, int kind, int mods, int a, int b, long ns, byte[] bytes, boolean request) {
         int flags = event(token, kind, mods, a, b, ns, bytes, null, reduced);
         if ((flags & SNAPSHOT) != 0) snapshot();
         reportBack(owner, flags);
@@ -626,7 +709,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             dragging = (flags & DRAGGING) != 0;
             scrubbing = (flags & CAPTURE) != 0;
         }
-        if ((flags & FRAME) != 0) main.post(() -> {
+        if (request && (flags & FRAME) != 0) main.post(() -> {
             if (worker == owner) requestFrame();
         });
         return flags;
@@ -721,12 +804,84 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         clock.postFrameCallback(frame);
     }
 
+    private long frameIntervalNs() {
+        Display display = getDisplay();
+        float hz = display == null ? 60f : display.getRefreshRate();
+        if (!(hz > 0f)) hz = 60f;
+        return Math.round(1_000_000_000.0 / hz);
+    }
+
+    private boolean drewThisVsync(long nowNs) {
+        return inFlightStartNs != 0 && nowNs - inFlightStartNs < frameIntervalNs() / 2;
+    }
+
+    private static boolean awaitUntil(CountDownLatch latch, long deadlineNs) {
+        if (latch == null) return true;
+        long remaining = deadlineNs - System.nanoTime();
+        if (remaining <= 0) return latch.getCount() == 0;
+        try {
+            return latch.await(remaining, TimeUnit.NANOSECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return latch.getCount() == 0;
+        }
+    }
+
+    private void deferFrame(long ns) {
+        if (!visible || !ready || worker == null) return;
+        if (deferredNs == 0) {
+            deferredNs = ns;
+            main.post(flushDeferred);
+        }
+    }
+
     // Queue a tick directly behind the EDGES/IME events on the same vsync
     // instead of waiting for a worker -> main -> next-vsync round trip.
-    private void drawInsetsFrame() {
+    // During onProgress, wait briefly for the worker to present before
+    // ViewRootImpl's traversal submits the IME leash transaction, so both
+    // surfaces target the same vsync without queuing extra FIFO buffers.
+    private void drawInsetsFrame(boolean sync) {
         if (!visible || !ready || worker == null) return;
+        long intervalNs = frameIntervalNs();
+        long budgetMs = Math.min(IME_SYNC_WAIT_MS, Math.max(4L, intervalNs / 1_000_000L - 3L));
+        long entryNs = System.nanoTime();
+        long deadlineNs = entryNs + budgetMs * 1_000_000L;
+        int targetSeq;
+        synchronized (insetsLock) {
+            targetSeq = insetsSeq;
+        }
+        boolean sameVsync = inFlightStartNs != 0 && entryNs - inFlightStartNs < intervalNs / 2;
         if (inFlight) {
-            pending = imePending = true;
+            if (!sync) {
+                pending = true;
+                return;
+            }
+            boolean done = awaitUntil(inFlightDone, deadlineNs);
+            if (!done) {
+                // Worker is still presenting an earlier frame; let it finish
+                // without stacking a second buffer into the FIFO swapchain.
+                pending = true;
+                return;
+            }
+            if (inFlightInsetsSeq != null && inFlightInsetsSeq[0] >= targetSeq) {
+                if (inFlightImeMoving) editor.commitImeMove(true);
+                else if (imeAnimations > 0) pending = true;
+                deferredNs = 0;
+                main.removeCallbacks(flushDeferred);
+                return;
+            }
+            if (sameVsync) {
+                // A frame was already presented on this vsync; wait for the
+                // next vsync instead of adding a frame of FIFO backlog.
+                pending = true;
+                return;
+            }
+        } else if (sameVsync) {
+            // An earlier frame already started and finished on this vsync;
+            // defer to the next vsync to keep FIFO swapchain depth at zero.
+            deferredNs = 0;
+            main.removeCallbacks(flushDeferred);
+            requestFrame();
             return;
         }
         long ns = deferredNs != 0 ? deferredNs : System.nanoTime();
@@ -741,13 +896,16 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         // IME moves, BloodEditor hands painting back to the SurfaceView so the
         // field text and its card always move in the same frame.
         drawFrame(ns);
+        if (sync && awaitUntil(inFlightDone, deadlineNs) && inFlightImeMoving) {
+            editor.commitImeMove(true);
+        }
     }
 
     private void stopFrames() {
         main.removeCallbacks(releaseRate);
         main.removeCallbacks(flushDeferred);
         deferredNs = 0;
-        imePending = false;
+        inFlightStartNs = 0;
         touching = flinging = animating = boosting = false;
         vote(0);
         clock.removeFrameCallback(frame);
@@ -756,14 +914,13 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     private final Choreographer.FrameCallback frame = ns -> {
-        if (imeAnimating) {
+        if (imeAnimating || imeAnimations > 0) {
             // CALLBACK_ANIMATION runs before CALLBACK_INSETS_ANIMATION inside
             // the same Choreographer.doFrame. Let onProgress trigger the draw
             // with this vsync's inset; flushDeferred runs right after doFrame
             // if an interactive drag is stationary and emits no onProgress.
             scheduled = false;
-            deferredNs = ns;
-            main.post(flushDeferred);
+            deferFrame(ns);
             return;
         }
         drawFrame(ns);
@@ -783,14 +940,29 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         flushMove();
         scheduled = pending = false;
         inFlight = true;
+        final long frameId = ++nextFrameId;
+        inFlightId = frameId;
+        inFlightStartNs = System.nanoTime();
+        final CountDownLatch presented = new CountDownLatch(1);
+        final int[] seenSeq = new int[] { -1 };
+        inFlightDone = presented;
+        inFlightInsetsSeq = seenSeq;
         boolean afterTab = changingFocus;
         final boolean frameImeMoving = imeAnimations > 0;
+        inFlightImeMoving = frameImeMoving;
         boolean[] live = surfaceLive;
         Handler owner = worker;
         owner.post(() -> {
-            if (visible && ready) advanceFling(owner, ns);
-            boolean moving = coasting();
-            int flags = visible && ready && configured ? tick(ns, live) : 0;
+            final boolean moving;
+            final int flags;
+            try {
+                seenSeq[0] = drainInsets(owner, false);
+                if (visible && ready) advanceFling(owner, ns);
+                moving = coasting();
+                flags = visible && ready && configured ? tick(ns, live) : 0;
+            } finally {
+                presented.countDown();
+            }
             if ((flags & SNAPSHOT) != 0) snapshot();
             if (visible && ready) reportBack(owner, flags);
             // A long press asks for the finger after it came down. It gets every move unless a scroll has begun.
@@ -813,11 +985,12 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                     if (afterTab) resumeKeys();
                     if (tree != null) reader.update(tree, density);
                 }
+                if (inFlightId != frameId) return;
                 inFlight = false;
-                boolean now = imePending;
-                imePending = false;
-                if (now && visible && ready && worker != null) drawFrame(System.nanoTime());
-                else if (pending || (flags & FRAME) != 0 || moving) requestFrame();
+                inFlightDone = null;
+                inFlightInsetsSeq = null;
+                inFlightImeMoving = false;
+                if (pending || (flags & FRAME) != 0 || moving) requestFrame();
             });
         });
     }
