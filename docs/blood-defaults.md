@@ -27,7 +27,7 @@ uses SipHash-1-3 with a random key (`needs { std.sys.Random }`). In `caps: []` c
 `std.BTreeMap`/`std.BTreeSet` over a fixed-key `with_key(key)` (tests and compile-time code only).
 
 `pkg/http` never puts request headers in a map. It scans them in order and limits how many it accepts: 32
-for HTTP/1.1, unless you raise `ConnLimits.max_headers`.
+for HTTP/1.1, unless you raise `Config.max_headers`.
 
 ## Memory
 
@@ -47,7 +47,7 @@ Three switches help find memory bugs (keep the `BLOOD_RT_` prefix):
 | Set | Effect |
 |---|---|
 | `BLOOD_RT_SCRUB=1` | Fills freed memory with `0xDD` and checks it before reuse |
-| `BLOOD_RT_NOCACHE=1` | Sends every allocation to the system allocator, for `leaks` and Instruments; `--asan` implies it on Linux and macOS |
+| `BLOOD_RT_NOCACHE=1` | System allocator (`leaks`/Instruments; `--asan` implies it on Linux/macOS); 64-bit Linux KDF scratch >=128 KiB may still use `mmap` |
 | `BLOOD_RT_GUARD=1` | Puts allocations next to guard pages |
 
 ## CPU

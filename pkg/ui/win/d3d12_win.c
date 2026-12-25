@@ -532,23 +532,36 @@ struct UiGpu {
     uint32_t                    icon_run_prefix;
 };
 
+// Call the explicit out-parameter vtable slot directly: both the Windows SDK
+// (DirectX-Headers under _WIN32) and MinGW-w64 (v10+) declare the 2-argument
+// hidden-sret signature, while MinGW-w64's COBJMACROS wrapper takes 1 argument
+// (and fails to compile without WIDL_C_INLINE_WRAPPERS).
+static D3D12_CPU_DESCRIPTOR_HANDLE heap_cpu_start(ID3D12DescriptorHeap *heap) {
+    D3D12_CPU_DESCRIPTOR_HANDLE h = {0};
+    (void)heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap, &h);
+    return h;
+}
+
+static D3D12_GPU_DESCRIPTOR_HANDLE heap_gpu_start(ID3D12DescriptorHeap *heap) {
+    D3D12_GPU_DESCRIPTOR_HANDLE h = {0};
+    (void)heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(heap, &h);
+    return h;
+}
+
 static D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu(UiGpu *g, uint32_t slot) {
-    D3D12_CPU_DESCRIPTOR_HANDLE h;
-    ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(g->srv_heap, &h);
+    D3D12_CPU_DESCRIPTOR_HANDLE h = heap_cpu_start(g->srv_heap);
     h.ptr += (SIZE_T)slot * (SIZE_T)g->srv_inc;
     return h;
 }
 
 static D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu(UiGpu *g, uint32_t slot) {
-    D3D12_GPU_DESCRIPTOR_HANDLE h;
-    ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(g->srv_heap, &h);
+    D3D12_GPU_DESCRIPTOR_HANDLE h = heap_gpu_start(g->srv_heap);
     h.ptr += (UINT64)slot * (UINT64)g->srv_inc;
     return h;
 }
 
 static D3D12_CPU_DESCRIPTOR_HANDLE rtv_cpu(UiGpu *g, uint32_t slot) {
-    D3D12_CPU_DESCRIPTOR_HANDLE h;
-    ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(g->rtv_heap, &h);
+    D3D12_CPU_DESCRIPTOR_HANDLE h = heap_cpu_start(g->rtv_heap);
     h.ptr += (SIZE_T)slot * (SIZE_T)g->rtv_inc;
     return h;
 }
