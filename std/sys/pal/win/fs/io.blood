@@ -467,8 +467,8 @@ priv fn win_set_file_size_info_raw(h: u64, info_class: u32, len: u64) -> Option<
     }
 }
 
-/// True when Win32 `gle` from `SetFileInformationByHandle(FileAllocationInfo)` indicates the
-/// filesystem does not support that info class.
+/// True when Win32 `gle` from a file-info-by-handle call indicates the filesystem does not
+/// support that info class.
 priv fn win_alloc_info_unsupported(gle: u32) -> bool {
     gle == WIN_ERR_INVALID_FUNCTION
         || gle == WIN_ERR_NOT_SUPPORTED
@@ -485,20 +485,110 @@ priv fn win_set_file_size_info(h: u64, info_class: u32, len: u64) fails { std.os
     }
 }
 
-/// Truncates open disk handle `h` to zero bytes in a single successful size-changing call. Tries
-/// `FileAllocationInfo(0)` first (which also drops `EndOfFile` to `0`, releases clusters
-/// immediately, and updates modification time on non-empty files on MS-FSA filesystems) and falls
-/// back to `FileEndOfFileInfo(0)` only on unsupported info-class errors.
-priv fn win_truncate_disk_handle(h: u64) fails { std.os.Errno } {
+/// Queries `FileStandardInfo` `(AllocationSize, EndOfFile)` on open handle `h`, returning the
+/// Win32 error code on failure (`WIN_ERR_CALL_NOT_IMPLEMENTED` off Windows).
+priv fn win_query_std_sizes_raw(h: u64) -> Result<(i64, i64), u32> {
+    if std.os.target() is .Windows {
+        let info = win_zero_std_info()
+        let addr = win_std_info_addr(info)
+        let ok = provide { WinFsSys } {
+            WinFsSys.get_file_information_by_handle_ex(
+                h, WIN_FILE_INFO_STANDARD, std.rt.win_opt_ptr(addr), WIN_FSI_SIZE.to_u32(),
+            )
+        }
+        if ok == 0 {
+            .Err(provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() })
+        } else {
+            .Ok((win_fs_load_u64(addr, 0).to_i64(), win_fs_load_u64(addr, 8).to_i64()))
+        }
+    } else {
+        .Err(WIN_ERR_CALL_NOT_IMPLEMENTED)
+    }
+}
+
+/// Whether an existing disk file was already zero-length before deferred `O_TRUNC`.
+@derive(Copy, Eq)
+priv enum WinTruncatePriorSize {
+    Empty,
+    NonEmpty,
+}
+
+/// Size-changing call sequence chosen for deferred `O_TRUNC` on an existing disk handle.
+@derive(Copy, Eq)
+priv enum WinTruncatePlan {
+    EofOnly,
+    AllocOnly,
+    AllocThenEof,
+}
+
+/// Selects the deferred `O_TRUNC` plan from a `FileStandardInfo` `(AllocationSize, EndOfFile)`
+/// snapshot of a file previously observed empty.
+priv fn win_truncate_plan_from_std_sizes(alloc_size: i64, eof_size: i64) -> WinTruncatePlan {
+    if eof_size > 0 {
+        .AllocOnly
+    } else if alloc_size > 0 {
+        .AllocThenEof
+    } else {
+        .EofOnly
+    }
+}
+
+/// Queries `FileStandardInfo` on `h` to select the deferred `O_TRUNC` plan for a file previously
+/// observed empty, falling back to `EofOnly` only when the info class is unsupported.
+priv fn win_empty_truncate_plan(h: u64) -> WinTruncatePlan fails { std.os.Errno } {
+    match win_query_std_sizes_raw(h) {
+        .Ok((alloc_size, eof_size)) => win_truncate_plan_from_std_sizes(alloc_size, eof_size),
+        .Err(gle) => {
+            if win_alloc_info_unsupported(gle) {
+                .EofOnly
+            } else {
+                fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+            }
+        },
+    }
+}
+
+/// Truncates open disk handle `h` to zero bytes, releasing allocated clusters immediately when
+/// supported and refreshing modification time even when `prior` is `Empty`.
+priv fn win_truncate_disk_handle(h: u64, prior: WinTruncatePriorSize) fails { std.os.Errno } {
     if !(std.os.target() is .Windows) {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
-    if win_set_file_size_info_raw(h, WIN_FILE_INFO_ALLOCATION, 0) is .Some(gle) {
-        if win_alloc_info_unsupported(gle) {
+    // Only query FileStandardInfo on the empty-file path so non-empty truncates pay no extra
+    // syscall. If a concurrent writer grew EndOfFile since GetFileInformationByHandle, AllocOnly
+    // shrinks both AllocationSize and EndOfFile and updates LastWriteTime in one call.
+    let plan = match prior {
+        .NonEmpty => WinTruncatePlan.AllocOnly,
+        .Empty => win_empty_truncate_plan(h)?,
+    }
+    match plan {
+        .EofOnly => {
+            // Ordinary empty files (AllocationSize == 0, EndOfFile == 0) take a single
+            // size-changing call: per MS-FSA 2.1.5.15.5 and 2.1.4.17, FileEndOfFileInfo(0) marks
+            // the file modified using the filesystem clock without setting UserSetModificationTime,
+            // avoiding a double-truncate race under FILE_SHARE_WRITE.
             win_set_file_size_info(h, WIN_FILE_INFO_END_OF_FILE, 0)?
-        } else {
-            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
-        }
+        },
+        .AllocOnly | .AllocThenEof => {
+            if win_set_file_size_info_raw(h, WIN_FILE_INFO_ALLOCATION, 0) is .Some(gle) {
+                if win_alloc_info_unsupported(gle) {
+                    win_set_file_size_info(h, WIN_FILE_INFO_END_OF_FILE, 0)?
+                } else {
+                    fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+                }
+                return
+            }
+            if plan is .AllocThenEof {
+                // Preallocated empty files (AllocationSize > 0, EndOfFile == 0) still need both
+                // calls: on NTFS, FileEndOfFileInfo(0) alone leaves AllocationSize > 0 while
+                // another handle stays open, while FileAllocationInfo(0) alone leaves
+                // LastWriteTime unchanged when EndOfFile is already 0. Under FILE_SHARE_WRITE,
+                // this case retains a window between the two calls where a concurrent writer's
+                // second write can be truncated, or a failure on the second call can report a
+                // failed open after clusters were already released.
+                win_set_file_size_info(h, WIN_FILE_INFO_END_OF_FILE, 0)?
+            }
+        },
     }
 }
 

@@ -708,6 +708,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             int flags = visible && ready && configured ? tick(ns, live) : 0;
             if ((flags & SNAPSHOT) != 0) snapshot();
             if (visible && ready) reportBack(owner, flags);
+            // A long press asks for the finger after it came down. It gets every move unless a scroll has begun.
+            if (velocity != null && !scrolling && (flags & CAPTURE) != 0) scrubbing = true;
             byte[] tree = reader.enabled && visible && ready ? readerState(token) : null;
             byte[] state = (flags & 2) != 0 ? editorState(token) : null;
             android.graphics.Typeface font = state == null ? null : typeface(token, state[68] & 255);
