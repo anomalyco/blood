@@ -39,7 +39,8 @@ final class BloodEditor extends EditText {
     private static final int SPAN_MEDIUM = 1;
     private static final int ACTION_HOLD_IME = 0x40000000;
     private static final int ACTION_NO_CAP_SENTENCES = 0x20000000;
-    private static final int ACTION_MASK = 0x1fffffff;
+    private static final int ACTION_SHOW_IME_WHILE_HELD = 0x10000000;
+    private static final int ACTION_MASK = 0x0fffffff;
     private static final Rect EMPTY_CLIP = new Rect(0, 0, 0, 0);
     private static final byte[] EMPTY_SPANS = new byte[0];
 
@@ -47,7 +48,8 @@ final class BloodEditor extends EditText {
     private final InputMethodManager ime;
     private long field, revision;
     private int kind, action;
-    private boolean updating, holdIme, heldDirty, noCapSentences;
+    private boolean updating, holdIme, heldDirty, noCapSentences, showImeWhileHeld;
+    private long drawnField;
     private ActionMode activeActionMode;
     private float density;
     private int lastHeight;
@@ -92,9 +94,24 @@ final class BloodEditor extends EditText {
         setCustomInsertionActionModeCallback(guardActionMode);
     }
 
+    private void clearDrawn() {
+        if (drawnField == 0) return;
+        drawnField = 0;
+        owner.editorReady(0);
+    }
+
     @Override protected void onDraw(Canvas canvas) {
         if (holdIme) return;
         super.onDraw(canvas);
+        if (field != 0 && drawnField != field && getVisibility() == VISIBLE
+                && getWidth() > 0 && getHeight() > 0 && !isLayoutRequested()
+                && getLayout() != null) {
+            Rect clip = getClipBounds();
+            if (clip == null || !clip.isEmpty()) {
+                drawnField = field;
+                owner.editorReady(field);
+            }
+        }
     }
 
     @Override public boolean dispatchTouchEvent(MotionEvent event) {
@@ -196,6 +213,7 @@ final class BloodEditor extends EditText {
                 activeActionMode.finish();
                 activeActionMode = null;
             }
+            clearDrawn();
             setCursorVisible(false);
             setAlpha(0f);
         } else {
@@ -219,6 +237,7 @@ final class BloodEditor extends EditText {
 
     @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
         super.onLayout(changed, l, t, r, b);
+        if (field != 0 && !holdIme && drawnField != field) invalidate();
         if (field == 0 || holdIme || kind != 1 || getLayout() == null) return;
         int height = Math.round(16 * getLayout().getHeight() / density) + 128;
         if (height == lastHeight) return;
@@ -257,9 +276,11 @@ final class BloodEditor extends EditText {
         if (bytes == null) {
             if (field == 0) return;
             field = 0;
+            clearDrawn();
             setHoldIme(false);
             heldDirty = false;
             noCapSentences = false;
+            showImeWhileHeld = false;
             ownedSpans.clear();
             lastSpans = EMPTY_SPANS;
             lastSpanText = null;
@@ -284,7 +305,11 @@ final class BloodEditor extends EditText {
         int enter = actionWord & ACTION_MASK;
         boolean hold = (actionWord & ACTION_HOLD_IME) != 0;
         boolean noCaps = (actionWord & ACTION_NO_CAP_SENTENCES) != 0;
+        boolean showWhileHeld = (actionWord & ACTION_SHOW_IME_WHILE_HELD) != 0;
         boolean wasHeld = holdIme;
+        if (drawnField != 0 && (drawnField != id || (!hold && (clipW <= 0 || clipH <= 0)))) {
+            clearDrawn();
+        }
         if (hold) {
             setClipBounds(EMPTY_CLIP);
         } else {
@@ -325,6 +350,8 @@ final class BloodEditor extends EditText {
             }
             lastCaret = caretColor;
         }
+        boolean requestHeldIme = hold && showWhileHeld && !showImeWhileHeld;
+        showImeWhileHeld = hold && showWhileHeld;
         boolean changed = field != id || keyboard != kind || action != enter || noCapSentences != noCaps;
         boolean restore = wasHeld && !hold && heldDirty;
         // An echo, even one several frames old, must never reset the live Editable.
@@ -333,6 +360,13 @@ final class BloodEditor extends EditText {
             if (fontChanged) {
                 configure(face, size, line, font);
                 if (hold) setCursorVisible(false);
+            }
+            if (requestHeldIme) {
+                if (getVisibility() != VISIBLE) setVisibility(VISIBLE);
+                if (!hasFocus()) requestFocus();
+                post(() -> {
+                    if (hasFocus() && field == id) ime.showSoftInput(this, 0);
+                });
             }
             if (spanCount == 0 && ownedSpans.isEmpty()) return;
             Editable live = getText();
@@ -372,8 +406,8 @@ final class BloodEditor extends EditText {
         requestFocus();
         updating = false;
         ime.restartInput(this);
-        if (changed && !hold) post(() -> {
-            if (hasFocus()) ime.showSoftInput(this, 0);
+        if ((changed && (!hold || showWhileHeld)) || requestHeldIme) post(() -> {
+            if (hasFocus() && field == id) ime.showSoftInput(this, 0);
         });
     }
 
