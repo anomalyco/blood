@@ -1,0 +1,1367 @@
+/// Cache-key soundness scanner for `blood-dev ci ratchet-diff --ratchet cache-key`.
+///
+/// Scans non-test `.blood` sources under `compiler/` and `pkg/core/` using
+/// `apps/bdev/kaizen/lex.blood` (`kz_lex_strip_line`) to strip comments before tokenizing code,
+/// plain string literals, and `${...}` interpolations. Enforces seven monotonic rules (plus
+/// cross-file domain uniqueness paired with `domain-literal`):
+///   1. `cache-key.sort-in-hash`: sorting inside a hashing function without an inline
+///      `// cache-key: order-independent: <reason>` comment on the sort line or preceding line.
+///   2. `cache-key.domain-literal` and `cache-key.duplicate-domain`: versioned domain string
+///      literals (`blood.*`, `b2.*`, `k2.*` ending in `.vN` or `/vN`, plus string literals in
+///      `*_DOMAIN` / `*_DOMAINS` constants) and duplicates across `compiler/` and `pkg/core/`.
+///   3. `cache-key.raw-blake3`: raw BLAKE3 calls outside the canonical digest owners
+///      (`pkg/core/identity.blood` and `compiler/ir/hash.blood`).
+///   4. `cache-key.push-str-in-hash`: unframed `push_str` calls inside a hashing function.
+///   5. `cache-key.zero-hash-in-hash`: `zero_hash` or `ContentDigest.zero` inside a hashing
+///      function.
+///   6. `cache-key.truncated-digest`: `hash_hex` / `digest_hex` / `symbol_hex` / `layout_hex` /
+///      `state_abi_hex` with a width other than a literal `>= 64`, or a `0..` / `0..=` slice of a
+///      hex digest shorter than 64 digits.
+///   7. `cache-key.silent-some-pack`: `if ... is .Some ... { ... Pack.pack(...) / .pack(mut ...) ... }`
+///      without an `else` branch.
+namespace bdev
+
+priv const CACHE_KEY_RULE: str = "cache-key"
+priv const CACHE_KEY_SORT_RULE: str = "cache-key.sort-in-hash"
+priv const CACHE_KEY_DOMAIN_RULE: str = "cache-key.domain-literal"
+priv const CACHE_KEY_DUPLICATE_DOMAIN_RULE: str = "cache-key.duplicate-domain"
+priv const CACHE_KEY_RAW_BLAKE3_RULE: str = "cache-key.raw-blake3"
+priv const CACHE_KEY_PUSH_STR_RULE: str = "cache-key.push-str-in-hash"
+priv const CACHE_KEY_ZERO_HASH_RULE: str = "cache-key.zero-hash-in-hash"
+priv const CACHE_KEY_TRUNCATED_RULE: str = "cache-key.truncated-digest"
+priv const CACHE_KEY_SILENT_SOME_RULE: str = "cache-key.silent-some-pack"
+
+priv const SORT_JUSTIFICATION_MARKER: str = "cache-key: order-independent:"
+priv const FULL_HEX_DIGITS: u64 = 64
+
+/// One lex-verified domain string literal found in a scoped non-test source file.
+@derive(Eq)
+priv struct DomainOccurrence {
+    priv domain: str
+    priv file: str
+    priv definition: str
+    priv line: u64
+}
+
+@derive(Copy, Eq)
+priv enum CacheKeyScanMode {
+    Full
+    DomainsOnly
+}
+
+@derive(Copy, Eq)
+priv enum CacheKeyDomainContext {
+    General
+    DomainConst
+}
+
+@derive(Copy, Eq)
+priv enum CacheKeyTokenKind {
+    Ident
+    Number
+    StrLit
+    Punct
+    InterpOpen
+    InterpClose
+}
+
+priv struct CacheKeyToken {
+    priv kind: CacheKeyTokenKind
+    priv text: str
+    priv line: u64
+}
+
+@derive(Copy, Eq)
+priv enum CacheKeyStringKind {
+    Normal
+    Triple
+    Plain
+}
+
+priv struct CacheKeyStringFrame {
+    priv kind: CacheKeyStringKind
+    /// `None` while reading string literal text; `Some(depth)` while inside `${...}`.
+    priv interp_depth: Option<u64>
+    priv start_line: u64
+    priv interpolated: bool
+    priv escaped: bool
+    priv buffer: std.bytes.Bytes
+}
+
+priv struct CacheKeyRawString {
+    priv hashes: u64
+    priv start_line: u64
+    priv buffer: std.bytes.Bytes
+}
+
+priv struct CacheKeyContainer {
+    priv depth: u64
+    priv name: str
+}
+
+priv struct CacheKeyConstScope {
+    priv depth: u64
+    priv name: str
+    priv is_domain_const: bool
+}
+
+priv struct CacheKeyFunction {
+    priv name: str
+    /// Token index immediately after the opening `(` of the parameter list (for default args/contracts).
+    priv sig_start: u64
+    /// Token index immediately after the opening `{` of the function body.
+    priv body_start: u64
+    /// Token index of the closing `}` of the function body.
+    priv body_end: u64
+}
+
+priv struct CacheKeyScanner {
+    priv file: str
+    priv mode: CacheKeyScanMode
+    priv digest_owner: bool
+    priv tokens: Vec<CacheKeyToken>
+    /// 1-based line numbers carrying a real `// cache-key: order-independent: <reason>` comment.
+    priv justified_lines: Set<u64>
+    priv findings: Vec<RatchetFinding>
+    priv domains: Vec<DomainOccurrence>
+}
+
+priv struct CacheKeyTokenizer {
+    priv raw_string: Option<CacheKeyRawString>
+    priv frames: Vec<CacheKeyStringFrame>
+    priv tokens: Vec<CacheKeyToken>
+}
+
+/// Whether `path` is a non-test, non-fixture `.blood` source under `compiler/` or `pkg/core/`.
+priv fn cache_key_is_scoped_path(path: str) -> bool {
+    if !ci_pkg_path_no_traversal(path) { return false }
+    if !path.starts_with("compiler/") && !path.starts_with("pkg/core/") { return false }
+    if !path.ends_with(".blood") { return false }
+    if ci_basename(path) == "package.blood" { return false }
+    if kaizen_compat_is_test(path) || path.ends_with("_bench.blood") { return false }
+    let segments = path.split("/")
+    for segment in segments {
+        if segment.len() == 0 || segment.byte(0) == '.' { return false }
+        if segment == "fixtures" || segment == "testdata" { return false }
+    }
+    true
+}
+
+/// Scans `text` for all seven per-file cache-key rules and collects its domain string occurrences.
+priv fn cache_key_scan_file_into(
+    file: str,
+    text: str,
+    mut findings: Vec<RatchetFinding>,
+    mut domains: Vec<DomainOccurrence>,
+) {
+    let scanner = CacheKeyScanner.run(file, text, .Full)
+    for finding in move scanner.findings {
+        findings.push(finding)
+    }
+    for occurrence in move scanner.domains {
+        domains.push(occurrence)
+    }
+}
+
+/// Scans `text` for domain string occurrences only (used to verify cross-file duplicates).
+priv fn cache_key_scan_domains_into(file: str, text: str, mut domains: Vec<DomainOccurrence>) {
+    let scanner = CacheKeyScanner.run(file, text, .DomainsOnly)
+    for occurrence in move scanner.domains {
+        domains.push(occurrence)
+    }
+}
+
+/// Appends each unique domain string from `occurrences` into `out` (caller may sort/dedup further).
+priv fn cache_key_collect_domain_names_into(occurrences: [DomainOccurrence], mut out: Vec<str>) {
+    for occurrence in occurrences {
+        out.push(occurrence.domain.clone())
+    }
+    ci_sort_dedup(mut out)
+}
+
+/// Emits `cache-key.duplicate-domain` findings for every entry in `changed` whose domain string
+/// appears at least twice in `all_occurrences` (the lex-verified snapshot across `compiler/` and
+/// `pkg/core/`). Including the domain in `definition` stops a swap from one duplicated domain to
+/// another from borrowing baseline credit while preserving rename and subfolder-split credit.
+priv fn cache_key_duplicate_domains_into(
+    changed: [DomainOccurrence],
+    all_occurrences: [DomainOccurrence],
+    mut findings: Vec<RatchetFinding>,
+) {
+    if changed.len() == 0 { return }
+    let counts = Map.new<str, u64>()
+    for occurrence in all_occurrences {
+        let previous = counts.get_cloned(occurrence.domain) ?? 0
+        counts.insert_str_view(occurrence.domain, previous + 1)
+    }
+    for occurrence in changed {
+        let total = counts.get_cloned(occurrence.domain) ?? 0
+        if total < 2 { continue }
+        let other = CacheKeyScanner.first_other_location(occurrence, all_occurrences)
+        let detail = match other {
+            .Some(location) => " (also at ${location})"
+            .None => ""
+        }
+        findings.push(RatchetFinding {
+            rule: CACHE_KEY_DUPLICATE_DOMAIN_RULE,
+            file: occurrence.file.clone(),
+            definition: "${occurrence.definition} (${occurrence.domain})",
+            line: occurrence.line,
+            message: "domain string '${occurrence.domain}' appears ${total} times across compiler/ and pkg/core/${detail}",
+        })
+    }
+}
+
+priv fn CacheKeyScanner.first_other_location(
+    target: DomainOccurrence,
+    all_occurrences: [DomainOccurrence],
+) -> Option<str> {
+    let best_file = ""
+    let best_line: u64 = 0
+    let found = false
+    for candidate in all_occurrences {
+        if candidate.domain != target.domain { continue }
+        if candidate.file == target.file && candidate.line == target.line { continue }
+        let is_earlier = if !found {
+            true
+        } else {
+            let file_order = std.text.cmp(candidate.file, best_file)
+            file_order == .Less || (file_order == .Equal && candidate.line < best_line)
+        }
+        if is_earlier {
+            best_file = candidate.file.clone()
+            best_line = candidate.line
+            found = true
+        }
+    }
+    if found { .Some("${best_file}:${best_line}") } else { .None }
+}
+
+priv fn CacheKeyScanner.is_digest_owner(file: str) -> bool {
+    file == "pkg/core/identity.blood" || file == "compiler/ir/hash.blood"
+}
+
+priv fn CacheKeyScanner.strip_cr(line: str) -> str {
+    let length = line.len()
+    if length > 0 && line.byte(length - 1) == '\r' {
+        line[0..(length - 1)].clone()
+    } else {
+        line.clone()
+    }
+}
+
+/// Returns true when `line` (starting outside any multi-line string or block comment) has a
+/// top-level `//` comment containing `cache-key: order-independent:` followed by a non-empty
+/// reason.
+priv fn CacheKeyScanner.line_has_sort_justification(line: str) -> bool {
+    if !line.contains(SORT_JUSTIFICATION_MARKER) { return false }
+    let bytes: [u8] = line
+    let length = bytes.len()
+    let cursor: u64 = 0
+    while cursor + 1 < length {
+        let .Some(slash_at) = kz_find_from(bytes, cursor, "//") else { return false }
+        let probe = kz_lex_state()
+        let prefix = line[0..slash_at].clone()
+        let _ = kz_lex_strip_line(mut probe, prefix, true)
+        if !kz_lex_unterminated(probe) {
+            let comment = line[(slash_at + 2)..length].clone()
+            let comment_bytes: [u8] = comment
+            let .Some(marker_at) = kz_find_from(comment_bytes, 0, SORT_JUSTIFICATION_MARKER) else {
+                return false
+            }
+            let reason_start = marker_at + SORT_JUSTIFICATION_MARKER.len()
+            return comment[reason_start..comment.len()].trim().len() > 0
+        }
+        cursor = slash_at + 1
+    }
+    false
+}
+
+priv fn CacheKeyTokenizer.has_hashes(bytes: [u8], start: u64, count: u64) -> bool {
+    if start + count > bytes.len() { return false }
+    for offset in 0..count {
+        if bytes[start + offset] != '#' { return false }
+    }
+    true
+}
+
+priv fn CacheKeyTokenizer.skip_char_literal(bytes: [u8], start: u64) -> u64 {
+    let length = bytes.len()
+    let index = start + 1
+    while index < length {
+        let current = bytes[index]
+        if current == '\\' && index + 1 < length {
+            index += 2
+            continue
+        }
+        index += 1
+        if current == '\'' { break }
+    }
+    index
+}
+
+priv fn CacheKeyTokenizer.push(mut tokenizer: CacheKeyTokenizer, kind: CacheKeyTokenKind, move text: str, line: u64) {
+    tokenizer.tokens.push(CacheKeyToken { kind, text, line })
+}
+
+priv fn CacheKeyTokenizer.push_string_byte(mut frame: CacheKeyStringFrame, byte: u8) {
+    // Domain literals are short; cap retained payload so huge embedded strings stay cheap.
+    if frame.buffer.len() <= 256 {
+        frame.buffer.push_byte(byte)
+    }
+}
+
+priv fn CacheKeyTokenizer.finish_frame(mut tokenizer: CacheKeyTokenizer, frame: CacheKeyStringFrame) {
+    if !(frame.kind is .Plain) && !frame.interpolated && !frame.escaped && frame.buffer.len() <= 256 {
+        let value = std.text.from_utf8_lossy(frame.buffer.view_of())
+        tokenizer.push(.StrLit, value, frame.start_line)
+    }
+}
+
+/// Tokenizes one comment-stripped line produced by `kz_lex_strip_line(..., true)`.
+priv fn CacheKeyTokenizer.scan_line(mut tokenizer: CacheKeyTokenizer, line: str, line_number: u64) {
+    let bytes: [u8] = line
+    let length = bytes.len()
+    let index: u64 = 0
+    while index < length {
+        if tokenizer.raw_string is .Some(raw) {
+            let hashes = raw.hashes
+            if bytes[index] == '"' && CacheKeyTokenizer.has_hashes(bytes, index + 1, hashes) {
+                let taken = std.mem.replace<Option<CacheKeyRawString>>(mut tokenizer.raw_string, .None)
+                if taken is .Some(done) && done.buffer.len() <= 256 {
+                    let value = std.text.from_utf8_lossy(done.buffer.view_of())
+                    tokenizer.push(.StrLit, value, done.start_line)
+                }
+                index = index + 1 + hashes
+                continue
+            }
+            if tokenizer.raw_string is .Some(active) && active.buffer.len() <= 256 {
+                let taken = std.mem.replace<Option<CacheKeyRawString>>(mut tokenizer.raw_string, .None)
+                if taken is .Some(updated) {
+                    updated.buffer.push_byte(bytes[index])
+                    tokenizer.raw_string = .Some(updated)
+                }
+            }
+            index += 1
+            continue
+        }
+
+        let frame_count = tokenizer.frames.len()
+        if frame_count > 0 && tokenizer.frames[frame_count - 1].interp_depth is .None {
+            let top = frame_count - 1
+            let kind = tokenizer.frames[top].kind
+            let current = bytes[index]
+            let next: u8 = if index + 1 < length { bytes[index + 1] } else { 0 }
+            let can_interp = !(kind is .Plain)
+            if current == '\\' && index + 1 < length {
+                tokenizer.frames[top].escaped = true
+                index += 2
+                continue
+            }
+            if can_interp && current == '$' && next == '$' {
+                tokenizer.frames[top].escaped = true
+                index += 2
+                continue
+            }
+            if can_interp && current == '$' && next == '{' {
+                tokenizer.frames[top].interpolated = true
+                tokenizer.frames[top].interp_depth = .Some(0)
+                tokenizer.push(.InterpOpen, "$${", line_number)
+                index += 2
+                continue
+            }
+            if can_interp && current == '$' && kz_is_ident_start(next) {
+                tokenizer.frames[top].interpolated = true
+                index += 1
+                continue
+            }
+            if kind is .Triple && kz_has_at(bytes, index, "\"\"\"") {
+                if (try tokenizer.frames.pop()) is .Ok(done) {
+                    tokenizer.finish_frame(done)
+                }
+                index += 3
+                continue
+            }
+            if !(kind is .Triple) && current == '"' {
+                if (try tokenizer.frames.pop()) is .Ok(done) {
+                    tokenizer.finish_frame(done)
+                }
+                index += 1
+                continue
+            }
+            CacheKeyTokenizer.push_string_byte(mut tokenizer.frames[top], current)
+            index += 1
+            continue
+        }
+
+        let current = bytes[index]
+        let next: u8 = if index + 1 < length { bytes[index + 1] } else { 0 }
+        if current == ' ' || current == '\t' || current == '\r' || current == '\n' {
+            index += 1
+            continue
+        }
+        // Raw identifier `r#name`
+        if current == 'r' && next == '#' && index + 2 < length && kz_is_ident_start(bytes[index + 2]) {
+            let end = index + 3
+            while end < length && kz_isword(bytes[end]) { end += 1 }
+            tokenizer.push(.Ident, line[index..end].clone(), line_number)
+            index = end
+            continue
+        }
+        // Raw string `r"..."` or `r#"..."#`
+        if current == 'r' {
+            let cursor = index + 1
+            while cursor < length && bytes[cursor] == '#' { cursor += 1 }
+            if cursor < length && bytes[cursor] == '"' {
+                tokenizer.raw_string = .Some(CacheKeyRawString {
+                    hashes: cursor - index - 1,
+                    start_line: line_number,
+                    buffer: std.bytes.Bytes.new(),
+                })
+                index = cursor + 1
+                continue
+            }
+        }
+        // Byte/C string literals `b"..."` and `c"..."` (never `str` cache-key domains).
+        if (current == 'b' || current == 'c') && next == '"' {
+            tokenizer.frames.push(CacheKeyStringFrame {
+                kind: .Plain,
+                interp_depth: .None,
+                start_line: line_number,
+                interpolated: false,
+                escaped: false,
+                buffer: std.bytes.Bytes.new(),
+            })
+            index += 2
+            continue
+        }
+        if current == '"' {
+            let triple = kz_has_at(bytes, index, "\"\"\"")
+            tokenizer.frames.push(CacheKeyStringFrame {
+                kind: if triple { .Triple } else { .Normal },
+                interp_depth: .None,
+                start_line: line_number,
+                interpolated: false,
+                escaped: false,
+                buffer: std.bytes.Bytes.new(),
+            })
+            index += if triple { 3 } else { 1 }
+            continue
+        }
+        if current == '\'' {
+            index = CacheKeyTokenizer.skip_char_literal(bytes, index)
+            continue
+        }
+        if kz_is_ident_start(current) {
+            let end = index + 1
+            while end < length && kz_isword(bytes[end]) { end += 1 }
+            tokenizer.push(.Ident, line[index..end].clone(), line_number)
+            index = end
+            continue
+        }
+        if kz_digit(current) {
+            let end = index + 1
+            while end < length && kz_isword(bytes[end]) { end += 1 }
+            tokenizer.push(.Number, line[index..end].clone(), line_number)
+            index = end
+            continue
+        }
+        if frame_count > 0 && current == '{' {
+            let top = frame_count - 1
+            if tokenizer.frames[top].interp_depth is .Some(depth) {
+                tokenizer.frames[top].interp_depth = .Some(depth + 1)
+            }
+            tokenizer.push(.Punct, "{", line_number)
+            index += 1
+            continue
+        }
+        if frame_count > 0 && current == '}' {
+            let top = frame_count - 1
+            if tokenizer.frames[top].interp_depth is .Some(depth) {
+                if depth == 0 {
+                    tokenizer.frames[top].interp_depth = .None
+                    tokenizer.push(.InterpClose, "}", line_number)
+                    index += 1
+                    continue
+                }
+                tokenizer.frames[top].interp_depth = .Some(depth - 1)
+            }
+            tokenizer.push(.Punct, "}", line_number)
+            index += 1
+            continue
+        }
+        if current == '.' && next == '.' {
+            if index + 2 < length && bytes[index + 2] == '=' {
+                tokenizer.push(.Punct, "..=", line_number)
+                index += 3
+            } else {
+                tokenizer.push(.Punct, "..", line_number)
+                index += 2
+            }
+            continue
+        }
+        if (current == '&' && next == '&')
+            || (current == '|' && next == '|')
+            || (current == '=' && next == '=')
+            || (current == '!' && next == '=')
+            || (current == '-' && next == '>')
+            || (current == '=' && next == '>')
+            || (current == ':' && next == ':')
+        {
+            tokenizer.push(.Punct, line[index..(index + 2)].clone(), line_number)
+            index += 2
+            continue
+        }
+        if current < 0x80 {
+            tokenizer.push(.Punct, line[index..(index + 1)].clone(), line_number)
+        }
+        index += 1
+    }
+    // Preserve newline inside an open multi-line string so it cannot look like a domain string.
+    if tokenizer.raw_string is .Some(active) && active.buffer.len() <= 256 {
+        let taken = std.mem.replace<Option<CacheKeyRawString>>(mut tokenizer.raw_string, .None)
+        if taken is .Some(updated) {
+            updated.buffer.push_byte('\n')
+            tokenizer.raw_string = .Some(updated)
+        }
+    } else if tokenizer.frames.len() > 0 {
+        let top = tokenizer.frames.len() - 1
+        if tokenizer.frames[top].interp_depth is .None {
+            CacheKeyTokenizer.push_string_byte(mut tokenizer.frames[top], '\n')
+        }
+    }
+}
+
+priv fn CacheKeyScanner.run(file: str, text: str, mode: CacheKeyScanMode) -> CacheKeyScanner {
+    let lex = kz_lex_state()
+    let tokenizer = CacheKeyTokenizer { raw_string: .None, frames: [], tokens: [] }
+    let justified_lines = Set.new<u64>()
+    let lines = text.split("\n")
+    let line_number: u64 = 1
+    for raw_line in lines {
+        let clean = CacheKeyScanner.strip_cr(raw_line)
+        let started_inside = kz_lex_unterminated(lex)
+        if mode is .Full && !started_inside && CacheKeyScanner.line_has_sort_justification(clean) {
+            let _ = justified_lines.insert(line_number)
+        }
+        let stripped = kz_lex_strip_line(mut lex, clean, true)
+        tokenizer.scan_line(stripped, line_number)
+        line_number += 1
+    }
+    let scanner = CacheKeyScanner {
+        file: file.clone(),
+        mode,
+        digest_owner: CacheKeyScanner.is_digest_owner(file),
+        tokens: move tokenizer.tokens,
+        justified_lines,
+        findings: [],
+        domains: [],
+    }
+    scanner.analyze()
+    scanner
+}
+
+priv fn CacheKeyScanner.is_ident(scanner: CacheKeyScanner, index: u64, word: str) -> bool {
+    index < scanner.tokens.len()
+        && scanner.tokens[index].kind is .Ident
+        && scanner.tokens[index].text == word
+}
+
+priv fn CacheKeyScanner.is_punct(scanner: CacheKeyScanner, index: u64, symbol: str) -> bool {
+    index < scanner.tokens.len()
+        && scanner.tokens[index].kind is .Punct
+        && scanner.tokens[index].text == symbol
+}
+
+priv fn CacheKeyScanner.after_dot(scanner: CacheKeyScanner, index: u64) -> bool {
+    index > 0 && scanner.is_punct(index - 1, ".")
+}
+
+priv fn CacheKeyScanner.preceded_by_member_of(scanner: CacheKeyScanner, index: u64, owner: str) -> bool {
+    index >= 2 && scanner.is_punct(index - 1, ".") && scanner.is_ident(index - 2, owner)
+}
+
+priv fn CacheKeyScanner.matching_close(scanner: CacheKeyScanner, open_index: u64, open: str, close: str) -> Option<u64> {
+    let count = scanner.tokens.len()
+    let depth: u64 = 0
+    let index = open_index
+    while index < count {
+        if scanner.is_punct(index, open) {
+            depth += 1
+        } else if scanner.is_punct(index, close) {
+            depth -= 1
+            if depth == 0 { return .Some(index) }
+        }
+        index += 1
+    }
+    .None
+}
+
+priv fn CacheKeyScanner.matching_open_paren(scanner: CacheKeyScanner, close_index: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let index = close_index
+    loop {
+        if scanner.is_punct(index, ")") {
+            depth += 1
+        } else if scanner.is_punct(index, "(") {
+            depth -= 1
+            if depth == 0 { return .Some(index) }
+        }
+        if index == 0 { return .None }
+        index -= 1
+    }
+}
+
+/// Skips balanced `<...>` type arguments starting at `start`, failing closed on statement/block
+/// delimiters so comparison operators like `a < b` are not mistaken for generics.
+priv fn CacheKeyScanner.skip_angles(scanner: CacheKeyScanner, start: u64) -> Option<u64> {
+    if !scanner.is_punct(start, "<") { return .None }
+    let count = scanner.tokens.len()
+    let depth: u64 = 0
+    let index = start
+    while index < count {
+        if scanner.is_punct(index, "<") {
+            depth += 1
+        } else if scanner.is_punct(index, ">") {
+            depth -= 1
+            if depth == 0 { return .Some(index + 1) }
+        } else if scanner.is_punct(index, "{")
+            || scanner.is_punct(index, "}")
+            || scanner.is_punct(index, ";")
+            || scanner.is_punct(index, "&&")
+            || scanner.is_punct(index, "||")
+        {
+            return .None
+        }
+        index += 1
+    }
+    .None
+}
+
+/// Returns the index of the opening `(` when token `index` is a callee identifier (allowing
+/// optional `<...>` type arguments), or `None` otherwise.
+priv fn CacheKeyScanner.call_open_paren(scanner: CacheKeyScanner, index: u64) -> Option<u64> {
+    let next = index + 1
+    if scanner.is_punct(next, "(") { return .Some(next) }
+    if scanner.is_punct(next, "<") {
+        if scanner.skip_angles(next) is .Some(after) && scanner.is_punct(after, "(") {
+            return .Some(after)
+        }
+    }
+    .None
+}
+
+priv fn CacheKeyScanner.read_dotted_name(scanner: CacheKeyScanner, start: u64) -> Option<(str, u64)> {
+    if start >= scanner.tokens.len() || !(scanner.tokens[start].kind is .Ident) {
+        return .None
+    }
+    let name = scanner.tokens[start].text.clone()
+    let index = start + 1
+    while scanner.is_punct(index, ".")
+        && index + 1 < scanner.tokens.len()
+        && scanner.tokens[index + 1].kind is .Ident
+    {
+        name.push(".")
+        name.push(scanner.tokens[index + 1].text)
+        index += 2
+    }
+    .Some((name, index))
+}
+
+priv fn CacheKeyScanner.is_item_boundary(scanner: CacheKeyScanner, index: u64) -> bool {
+    if scanner.is_punct(index, ";") || scanner.is_punct(index, "}") || scanner.is_punct(index, "@") {
+        return true
+    }
+    if index >= scanner.tokens.len() || !(scanner.tokens[index].kind is .Ident) || scanner.after_dot(index) {
+        return false
+    }
+    let word = scanner.tokens[index].text
+    if word == "const" || word == "fn" {
+        // `const [T]` and `fn(A) -> B` are types, not new item declarations.
+        return index + 1 < scanner.tokens.len() && scanner.tokens[index + 1].kind is .Ident
+    }
+    match word {
+        "pub" | "priv" | "struct" | "enum" | "trait" | "impl"
+        | "type" | "service" | "layer" | "bundle" | "namespace" | "extern" | "test" => true
+        _ => false
+    }
+}
+
+priv fn CacheKeyScanner.qualify_name(containers: [CacheKeyContainer], name: str) -> str {
+    if name.contains(".") || containers.len() == 0 { return name.clone() }
+    let owner = containers[containers.len() - 1].name
+    "${owner}.${name}"
+}
+
+priv fn CacheKeyScanner.is_domain_const_name(name: str) -> bool {
+    let parts = name.split(".")
+    let leaf = if parts.len() > 0 { parts[parts.len() - 1] } else { name }
+    leaf == "DOMAIN" || leaf.ends_with("_DOMAIN") || leaf.ends_with("_DOMAINS")
+}
+
+/// Parses a `fn` declaration starting at `fn_index`. Returns `(Some(fn_span), next_index)` when
+/// the declaration has a body, or `(None, next_index)` for bodyless trait/service/extern items.
+priv fn CacheKeyScanner.parse_function(
+    scanner: CacheKeyScanner,
+    fn_index: u64,
+    containers: [CacheKeyContainer],
+) -> (Option<CacheKeyFunction>, u64) {
+    let .Some((raw_name, after_name)) = scanner.read_dotted_name(fn_index + 1) else {
+        return (.None, fn_index + 1)
+    }
+    let cursor = after_name
+    if scanner.is_punct(cursor, "<") {
+        let .Some(after_generics) = scanner.skip_angles(cursor) else {
+            return (.None, fn_index + 1)
+        }
+        cursor = after_generics
+    }
+    if !scanner.is_punct(cursor, "(") { return (.None, fn_index + 1) }
+    let sig_start = cursor + 1
+    let .Some(close_params) = scanner.matching_close(cursor, "(", ")") else {
+        return (.None, fn_index + 1)
+    }
+    cursor = close_params + 1
+    let count = scanner.tokens.len()
+    while cursor < count {
+        if (scanner.is_ident(cursor, "needs")
+            || scanner.is_ident(cursor, "fails")
+            || scanner.is_ident(cursor, "from"))
+            && scanner.is_punct(cursor + 1, "{")
+        {
+            let .Some(close_clause) = scanner.matching_close(cursor + 1, "{", "}") else {
+                return (.None, count)
+            }
+            cursor = close_clause + 1
+            continue
+        }
+        if scanner.is_punct(cursor, "(") {
+            let .Some(close_paren) = scanner.matching_close(cursor, "(", ")") else {
+                return (.None, count)
+            }
+            cursor = close_paren + 1
+            continue
+        }
+        if scanner.is_punct(cursor, "[") {
+            let .Some(close_bracket) = scanner.matching_close(cursor, "[", "]") else {
+                return (.None, count)
+            }
+            cursor = close_bracket + 1
+            continue
+        }
+        if scanner.is_punct(cursor, "{") {
+            let .Some(close_body) = scanner.matching_close(cursor, "{", "}") else {
+                return (.None, count)
+            }
+            let name = CacheKeyScanner.qualify_name(containers, raw_name)
+            return (.Some(CacheKeyFunction { name, sig_start, body_start: cursor + 1, body_end: close_body }), close_body + 1)
+        }
+        if scanner.is_item_boundary(cursor) {
+            return (.None, cursor)
+        }
+        cursor += 1
+    }
+    (.None, count)
+}
+
+/// Extracts the target type/item name for `struct`, `trait`, `layer`, or `impl` before its `{`.
+priv fn CacheKeyScanner.parse_container_name(scanner: CacheKeyScanner, keyword_index: u64) -> Option<(str, u64)> {
+    let keyword = scanner.tokens[keyword_index].text
+    let cursor = keyword_index + 1
+    if scanner.is_punct(cursor, "<") {
+        let .Some(after_generics) = scanner.skip_angles(cursor) else { return .None }
+        cursor = after_generics
+    }
+    let .Some((first_name, after_first)) = scanner.read_dotted_name(cursor) else { return .None }
+    let chosen = first_name
+    cursor = after_first
+    let count = scanner.tokens.len()
+    while cursor < count {
+        if scanner.is_punct(cursor, "<") {
+            if scanner.skip_angles(cursor) is .Some(after_angles) {
+                cursor = after_angles
+                continue
+            }
+        }
+        if keyword == "impl" && scanner.is_ident(cursor, "for") && !scanner.after_dot(cursor) {
+            if scanner.read_dotted_name(cursor + 1) is .Some((target_name, after_target)) {
+                chosen = target_name
+                cursor = after_target
+                continue
+            }
+        }
+        if (scanner.is_ident(cursor, "needs")
+            || scanner.is_ident(cursor, "fails")
+            || scanner.is_ident(cursor, "from"))
+            && scanner.is_punct(cursor + 1, "{")
+        {
+            let .Some(close_clause) = scanner.matching_close(cursor + 1, "{", "}") else { return .None }
+            cursor = close_clause + 1
+            continue
+        }
+        if scanner.is_punct(cursor, "{") {
+            return .Some((chosen, cursor))
+        }
+        if scanner.is_item_boundary(cursor) { return .None }
+        cursor += 1
+    }
+    .None
+}
+
+priv fn CacheKeyScanner.current_definition(
+    containers: [CacheKeyContainer],
+    active_const: Option<CacheKeyConstScope>,
+) -> str {
+    if active_const is .Some(scope) { return scope.name.clone() }
+    if containers.len() > 0 { return containers[containers.len() - 1].name.clone() }
+    "<module>"
+}
+
+priv fn CacheKeyScanner.analyze(mut scanner: CacheKeyScanner) {
+    let count = scanner.tokens.len()
+    let containers: Vec<CacheKeyContainer> = []
+    let active_const: Option<CacheKeyConstScope> = .None
+    let brace_depth: u64 = 0
+    let group_depth: u64 = 0
+    let index: u64 = 0
+    while index < count {
+        if active_const is .Some(scope)
+            && brace_depth == scope.depth
+            && group_depth == 0
+            && scanner.is_item_boundary(index)
+        {
+            active_const = .None
+        }
+        if scanner.is_ident(index, "fn") && !scanner.after_dot(index) {
+            let (parsed, next_index) = scanner.parse_function(index, containers.view_of())
+            if parsed is .Some(function) {
+                scanner.scan_function(function)
+                index = next_index
+                continue
+            }
+            if next_index > index {
+                index = next_index
+                continue
+            }
+        }
+        if scanner.is_ident(index, "const") && !scanner.after_dot(index) {
+            if scanner.read_dotted_name(index + 1) is .Some((raw_name, after_name)) {
+                let qualified = CacheKeyScanner.qualify_name(containers.view_of(), raw_name)
+                let is_domain_const = CacheKeyScanner.is_domain_const_name(raw_name)
+                active_const = .Some(CacheKeyConstScope { depth: brace_depth, name: qualified, is_domain_const })
+                index = after_name
+                continue
+            }
+        }
+        if !scanner.after_dot(index)
+            && (scanner.is_ident(index, "struct")
+                || scanner.is_ident(index, "impl")
+                || scanner.is_ident(index, "trait")
+                || scanner.is_ident(index, "service")
+                || scanner.is_ident(index, "layer"))
+        {
+            if scanner.parse_container_name(index) is .Some((name, open_brace)) {
+                brace_depth += 1
+                containers.push(CacheKeyContainer { depth: brace_depth, name })
+                index = open_brace + 1
+                continue
+            }
+        }
+        if scanner.is_punct(index, "{") {
+            brace_depth += 1
+            index += 1
+            continue
+        }
+        if scanner.is_punct(index, "}") {
+            while containers.len() > 0 && containers[containers.len() - 1].depth >= brace_depth {
+                containers.truncate(containers.len() - 1)
+            }
+            if active_const is .Some(scope) && scope.depth >= brace_depth {
+                active_const = .None
+            }
+            if brace_depth > 0 { brace_depth -= 1 }
+            index += 1
+            continue
+        }
+        let definition = CacheKeyScanner.current_definition(containers.view_of(), active_const)
+        let domain_context: CacheKeyDomainContext = match active_const {
+            .Some(scope) if scope.is_domain_const => .DomainConst
+            _ => .General
+        }
+        scanner.check_token_everywhere(index, definition, domain_context)
+        if scanner.is_punct(index, "(") || scanner.is_punct(index, "[") {
+            group_depth += 1
+        } else if (scanner.is_punct(index, ")") || scanner.is_punct(index, "]")) && group_depth > 0 {
+            group_depth -= 1
+        }
+        index += 1
+    }
+}
+
+priv fn CacheKeyScanner.is_hash_callee(name: str) -> bool {
+    match name {
+        "digest" | "derive_key" | "derive_key_from_cv" | "derive_key_cv_short"
+        | "blake3_derive_key" | "blake3_keyed" | "blake3_parent_root"
+        | "emit_digest_cv" | "digest_from_cv" | "dev_digest"
+        | "store_core_digest" | "content_digest" | "unit_blob_key" | "blake3"
+        | "hash_from_bytes" => true
+        _ => false
+    }
+}
+
+priv fn CacheKeyScanner.is_sort_callee(name: str) -> bool {
+    match name {
+        "sort" | "sort_by" | "sort_by_key" | "sort_unstable" | "sort_unstable_by"
+        | "sort_unstable_by_key" | "sort_order" | "sort_str" | "radix_sort"
+        | "emit_sort_hashes" => true
+        _ => false
+    }
+}
+
+priv fn CacheKeyScanner.is_trailing_closure_sort(name: str) -> bool {
+    match name {
+        "sort_by" | "sort_by_key" | "sort_unstable_by" | "sort_unstable_by_key" => true
+        _ => false
+    }
+}
+
+priv fn CacheKeyScanner.function_hashes(scanner: CacheKeyScanner, start: u64, end: u64) -> bool {
+    let saw_update = false
+    let saw_finish = false
+    let index = start
+    while index < end {
+        if scanner.tokens[index].kind is .Ident && scanner.call_open_paren(index) is .Some {
+            let name = scanner.tokens[index].text
+            if CacheKeyScanner.is_hash_callee(name) { return true }
+            if (name == "new" || name == "keyed") && scanner.preceded_by_member_of(index, "Blake3") { return true }
+            if name == "update" && scanner.after_dot(index) { saw_update = true }
+            if (name == "finish" || name == "finish_into") && scanner.after_dot(index) { saw_finish = true }
+            if saw_update && saw_finish { return true }
+        }
+        index += 1
+    }
+    false
+}
+
+priv fn CacheKeyScanner.scan_function(mut scanner: CacheKeyScanner, function: CacheKeyFunction) {
+    let sig_index = function.sig_start
+    while sig_index + 1 < function.body_start {
+        scanner.check_token_everywhere(sig_index, function.name, .General)
+        sig_index += 1
+    }
+    let hashes = scanner.mode is .Full && scanner.function_hashes(function.body_start, function.body_end)
+    let index = function.body_start
+    while index < function.body_end {
+        scanner.check_token_everywhere(index, function.name, .General)
+        if scanner.mode is .Full {
+            if hashes {
+                scanner.check_hashing_token(index, function.name)
+            }
+            if scanner.is_ident(index, "if") && !scanner.after_dot(index) {
+                scanner.check_silent_some_pack(index, function.body_end, function.name)
+            }
+        }
+        index += 1
+    }
+}
+
+priv fn CacheKeyScanner.emit(mut scanner: CacheKeyScanner, rule: str, definition: str, line: u64, message: str) {
+    scanner.findings.push(RatchetFinding {
+        rule: rule.clone(),
+        file: scanner.file.clone(),
+        definition: definition.clone(),
+        line,
+        message: message.clone(),
+    })
+}
+
+priv fn CacheKeyScanner.is_domain_char(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z')
+        || (byte >= 'A' && byte <= 'Z')
+        || (byte >= '0' && byte <= '9')
+        || byte == '.' || byte == '_' || byte == '-'
+}
+
+/// Matches `^(blood|b2|k2)\.[A-Za-z0-9._-]+(\.|/)v[0-9]+$`.
+priv fn CacheKeyScanner.is_versioned_domain(text: str) -> bool {
+    let prefix_len: u64 = if text.starts_with("blood.") {
+        6
+    } else if text.starts_with("b2.") || text.starts_with("k2.") {
+        3
+    } else {
+        return false
+    }
+    let length = text.len()
+    let digit_start = length
+    while digit_start > prefix_len && kz_digit(text.byte(digit_start - 1)) {
+        digit_start -= 1
+    }
+    if digit_start == length || digit_start < prefix_len + 3 { return false }
+    if text.byte(digit_start - 1) != 'v' { return false }
+    let separator = text.byte(digit_start - 2)
+    if separator != '.' && separator != '/' { return false }
+    let stem_end = digit_start - 2
+    if stem_end <= prefix_len { return false }
+    for index in prefix_len..stem_end {
+        if !CacheKeyScanner.is_domain_char(text.byte(index)) { return false }
+    }
+    true
+}
+
+priv fn CacheKeyScanner.check_token_everywhere(
+    mut scanner: CacheKeyScanner,
+    index: u64,
+    definition: str,
+    domain_context: CacheKeyDomainContext,
+) {
+    let kind = scanner.tokens[index].kind
+    let line = scanner.tokens[index].line
+    if kind is .StrLit {
+        let value = scanner.tokens[index].text.clone()
+        let is_domain = CacheKeyScanner.is_versioned_domain(value)
+            || (domain_context is .DomainConst && value.len() > 0 && !value.contains("\n"))
+        if is_domain {
+            scanner.domains.push(DomainOccurrence {
+                domain: value.clone(),
+                file: scanner.file.clone(),
+                definition: definition.clone(),
+                line,
+            })
+            if scanner.mode is .Full {
+                scanner.emit(
+                    CACHE_KEY_DOMAIN_RULE,
+                    definition,
+                    line,
+                    "domain string literal '${value}' outside a closed domain registry",
+                )
+            }
+        }
+        return
+    }
+    if scanner.mode is .DomainsOnly { return }
+    if kind is .Ident {
+        scanner.check_raw_blake3(index, definition)
+        scanner.check_hex_call(index, definition)
+        return
+    }
+    if scanner.is_punct(index, "[") {
+        scanner.check_hex_slice(index, definition)
+    }
+}
+
+priv fn CacheKeyScanner.check_raw_blake3(mut scanner: CacheKeyScanner, index: u64, definition: str) {
+    if scanner.digest_owner { return }
+    if scanner.call_open_paren(index) is .None { return }
+    let name = scanner.tokens[index].text.clone()
+    let is_raw = match name {
+        "blake3" | "blake3_keyed" | "blake3_derive_key" | "derive_key_cv_short"
+        | "blake3_chunk_cv" | "blake3_subtree_cv" | "blake3_parent_cv" | "blake3_parent_root" => {
+            !scanner.after_dot(index) || scanner.preceded_by_member_of(index, "hash")
+        }
+        "new" | "keyed" | "derive_key" | "derive_key_from_cv" => {
+            scanner.preceded_by_member_of(index, "Blake3")
+        }
+        _ => false
+    }
+    if is_raw {
+        let line = scanner.tokens[index].line
+        scanner.emit(
+            CACHE_KEY_RAW_BLAKE3_RULE,
+            definition,
+            line,
+            "raw BLAKE3 call '${name}' outside pkg/core/identity.blood and compiler/ir/hash.blood",
+        )
+    }
+}
+
+priv fn CacheKeyScanner.parse_decimal_literal(text: str) -> Option<u64> {
+    if text.len() == 0 || !kz_digit(text.byte(0)) { return .None }
+    if text.len() >= 2 && text.byte(0) == '0' {
+        let second = text.byte(1)
+        if second == 'x' || second == 'X' || second == 'o' || second == 'O' || second == 'b' || second == 'B' {
+            return .None
+        }
+    }
+    let value: u64 = 0
+    let index: u64 = 0
+    while index < text.len() {
+        let byte = text.byte(index)
+        if byte == '_' {
+            index += 1
+            continue
+        }
+        if !kz_digit(byte) { break }
+        let digit = (byte - '0').to_u64()
+        if value <= 1_000_000 {
+            value = value * 10 + digit
+        }
+        index += 1
+    }
+    if index < text.len() {
+        let suffix = text[index..text.len()]
+        if suffix != "u64" && suffix != "u32" && suffix != "u16" && suffix != "u8"
+            && suffix != "i64" && suffix != "i32"
+        {
+            return .None
+        }
+    }
+    .Some(value)
+}
+
+priv fn CacheKeyScanner.check_hex_call(mut scanner: CacheKeyScanner, index: u64, definition: str) {
+    let name = scanner.tokens[index].text.clone()
+    if name != "hash_hex" && name != "digest_hex" && name != "symbol_hex"
+        && name != "layout_hex" && name != "state_abi_hex"
+    {
+        return
+    }
+    let .Some(open_paren) = scanner.call_open_paren(index) else { return }
+    let .Some(close_paren) = scanner.matching_close(open_paren, "(", ")") else { return }
+    // Locate the second argument (between the first depth-0 comma and the next comma or `)`).
+    let depth: u64 = 0
+    let comma_index: Option<u64> = .None
+    let arg_end = close_paren
+    let cursor = open_paren + 1
+    while cursor < close_paren {
+        if scanner.is_punct(cursor, "(") || scanner.is_punct(cursor, "[") || scanner.is_punct(cursor, "{") {
+            depth += 1
+        } else if scanner.is_punct(cursor, ")") || scanner.is_punct(cursor, "]") || scanner.is_punct(cursor, "}") {
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 && scanner.is_punct(cursor, ",") {
+            if comma_index is .None {
+                comma_index = .Some(cursor)
+            } else {
+                arg_end = cursor
+                break
+            }
+        }
+        cursor += 1
+    }
+    let .Some(first_comma) = comma_index else { return }
+    let arg_start = first_comma + 1
+    if arg_start >= arg_end { return }
+    if arg_end == arg_start + 1 && scanner.tokens[arg_start].kind is .Number {
+        if CacheKeyScanner.parse_decimal_literal(scanner.tokens[arg_start].text) is .Some(width) && width >= FULL_HEX_DIGITS {
+            return
+        }
+    }
+    let line = scanner.tokens[index].line
+    scanner.emit(
+        CACHE_KEY_TRUNCATED_RULE,
+        definition,
+        line,
+        "call to '${name}' does not request a full 64-digit hex digest",
+    )
+}
+
+priv fn CacheKeyScanner.is_hex_ident(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower == "hex" || lower.starts_with("hex_") || lower.ends_with("_hex") || lower.contains("_hex_")
+}
+
+priv fn CacheKeyScanner.is_hex_receiver(scanner: CacheKeyScanner, bracket_index: u64) -> bool {
+    if bracket_index == 0 { return false }
+    let previous = bracket_index - 1
+    if scanner.tokens[previous].kind is .Ident {
+        return CacheKeyScanner.is_hex_ident(scanner.tokens[previous].text)
+    }
+    if scanner.is_punct(previous, ")") {
+        let .Some(open_paren) = scanner.matching_open_paren(previous) else { return false }
+        if open_paren == 0 || !(scanner.tokens[open_paren - 1].kind is .Ident) { return false }
+        return match scanner.tokens[open_paren - 1].text {
+            "hex" | "to_hex" | "hex_str" | "hex_32" | "hash_hex" | "digest_hex"
+            | "symbol_hex" | "layout_hex" | "state_abi_hex" => true
+            _ => false
+        }
+    }
+    false
+}
+
+priv fn CacheKeyScanner.check_hex_slice(mut scanner: CacheKeyScanner, bracket_index: u64, definition: str) {
+    if bracket_index + 3 >= scanner.tokens.len() { return }
+    if !(scanner.tokens[bracket_index + 1].kind is .Number) { return }
+    let .Some(start_value) = CacheKeyScanner.parse_decimal_literal(scanner.tokens[bracket_index + 1].text) else { return }
+    if start_value != 0 { return }
+    let inclusive = if scanner.is_punct(bracket_index + 2, "..=") {
+        true
+    } else if scanner.is_punct(bracket_index + 2, "..") {
+        false
+    } else {
+        return
+    }
+    if !scanner.is_hex_receiver(bracket_index) { return }
+    let .Some(close_bracket) = scanner.matching_close(bracket_index, "[", "]") else { return }
+    let end_start = bracket_index + 3
+    if end_start >= close_bracket { return }
+    if close_bracket == end_start + 1 && scanner.tokens[end_start].kind is .Number {
+        let minimum = if inclusive { FULL_HEX_DIGITS - 1 } else { FULL_HEX_DIGITS }
+        if CacheKeyScanner.parse_decimal_literal(scanner.tokens[end_start].text) is .Some(bound) && bound >= minimum {
+            return
+        }
+    }
+    // Allow full-length slices of the same identifier (`hex[0..hex.len()]`).
+    if !inclusive
+        && bracket_index > 0
+        && scanner.tokens[bracket_index - 1].kind is .Ident
+        && close_bracket == end_start + 5
+        && scanner.is_ident(end_start, scanner.tokens[bracket_index - 1].text)
+        && scanner.is_punct(end_start + 1, ".")
+        && scanner.is_ident(end_start + 2, "len")
+        && scanner.is_punct(end_start + 3, "(")
+        && scanner.is_punct(end_start + 4, ")")
+    {
+        return
+    }
+    let line = scanner.tokens[bracket_index].line
+    scanner.emit(
+        CACHE_KEY_TRUNCATED_RULE,
+        definition,
+        line,
+        "prefix slice of a hex digest is shorter than 64 hex digits",
+    )
+}
+
+priv fn CacheKeyScanner.is_sort_justified(scanner: CacheKeyScanner, line: u64) -> bool {
+    scanner.justified_lines.contains(line) || (line > 1 && scanner.justified_lines.contains(line - 1))
+}
+
+priv fn CacheKeyScanner.check_hashing_token(mut scanner: CacheKeyScanner, index: u64, definition: str) {
+    if !(scanner.tokens[index].kind is .Ident) { return }
+    let name = scanner.tokens[index].text.clone()
+    let line = scanner.tokens[index].line
+    let has_call = scanner.call_open_paren(index) is .Some
+    let is_sort_call = has_call
+        || (CacheKeyScanner.is_trailing_closure_sort(name) && scanner.is_punct(index + 1, "{"))
+    if is_sort_call && CacheKeyScanner.is_sort_callee(name) {
+        if !scanner.is_sort_justified(line) {
+            scanner.emit(
+                CACHE_KEY_SORT_RULE,
+                definition,
+                line,
+                "hashing function calls '${name}' without '// ${SORT_JUSTIFICATION_MARKER} <reason>'",
+            )
+        }
+        return
+    }
+    if !has_call { return }
+    if name == "push_str" {
+        scanner.emit(
+            CACHE_KEY_PUSH_STR_RULE,
+            definition,
+            line,
+            "hashing function calls unframed 'push_str'; use length-framed packing",
+        )
+        return
+    }
+    if name == "zero_hash" || (name == "zero" && scanner.preceded_by_member_of(index, "ContentDigest")) {
+        scanner.emit(
+            CACHE_KEY_ZERO_HASH_RULE,
+            definition,
+            line,
+            "hashing function uses a zero-digest sentinel; represent absence with Option",
+        )
+    }
+}
+
+priv fn CacheKeyScanner.matches_is_some(scanner: CacheKeyScanner, is_index: u64) -> bool {
+    let cursor = is_index + 1
+    if scanner.is_ident(cursor, "std") && scanner.is_punct(cursor + 1, ".") {
+        cursor += 2
+    }
+    if scanner.is_ident(cursor, "Option") {
+        cursor += 1
+        if scanner.is_punct(cursor, "<") {
+            let .Some(after_angles) = scanner.skip_angles(cursor) else { return false }
+            cursor = after_angles
+        }
+    }
+    scanner.is_punct(cursor, ".") && scanner.is_ident(cursor + 1, "Some")
+}
+
+priv fn CacheKeyScanner.starts_upper(text: str) -> bool {
+    if text.len() == 0 { return false }
+    let first = text.byte(0)
+    first >= 'A' && first <= 'Z'
+}
+
+priv fn CacheKeyScanner.range_calls_pack(scanner: CacheKeyScanner, start: u64, end: u64) -> bool {
+    let index = start
+    while index < end {
+        if scanner.is_ident(index, "pack") && scanner.call_open_paren(index) is .Some(open_paren) {
+            let is_trait_call = scanner.preceded_by_member_of(index, "Pack")
+            let is_receiver_sink = scanner.after_dot(index) && scanner.is_ident(open_paren + 1, "mut")
+            if is_trait_call || is_receiver_sink {
+                return true
+            }
+        }
+        index += 1
+    }
+    false
+}
+
+priv fn CacheKeyScanner.check_silent_some_pack(
+    mut scanner: CacheKeyScanner,
+    if_index: u64,
+    limit: u64,
+    definition: str,
+) {
+    let cursor = if_index + 1
+    let saw_is_some = false
+    let then_open: Option<u64> = .None
+    while cursor < limit {
+        if scanner.is_punct(cursor, "(") {
+            let .Some(close_paren) = scanner.matching_close(cursor, "(", ")") else { return }
+            cursor = close_paren + 1
+            continue
+        }
+        if scanner.is_punct(cursor, "[") {
+            let .Some(close_bracket) = scanner.matching_close(cursor, "[", "]") else { return }
+            cursor = close_bracket + 1
+            continue
+        }
+        if scanner.is_ident(cursor, "is") && !scanner.after_dot(cursor) && scanner.matches_is_some(cursor) {
+            saw_is_some = true
+            cursor += 1
+            continue
+        }
+        if scanner.is_punct(cursor, "{") {
+            let .Some(close_brace) = scanner.matching_close(cursor, "{", "}") else { return }
+            // Distinguish a pattern/struct payload (`if x is .Some { value } { ... }`) from the
+            // `then` block (`if x is .Some { bind.Pack.pack(...) }`).
+            let after = close_brace + 1
+            let prev_upper = cursor > 0
+                && scanner.tokens[cursor - 1].kind is .Ident
+                && CacheKeyScanner.starts_upper(scanner.tokens[cursor - 1].text)
+            let is_payload = prev_upper && after < limit && (
+                scanner.is_punct(after, "&&")
+                || scanner.is_punct(after, "||")
+                || scanner.is_punct(after, "==")
+                || scanner.is_punct(after, "!=")
+                || (scanner.is_punct(after, "{") && scanner.tokens[after].line == scanner.tokens[close_brace].line)
+            )
+            if is_payload {
+                cursor = after
+                continue
+            }
+            then_open = .Some(cursor)
+            break
+        }
+        if scanner.is_punct(cursor, ";") || scanner.is_punct(cursor, "}") || scanner.is_punct(cursor, "=>") { return }
+        cursor += 1
+    }
+    if !saw_is_some { return }
+    let .Some(open_brace) = then_open else { return }
+    let .Some(close_brace) = scanner.matching_close(open_brace, "{", "}") else { return }
+    if close_brace + 1 < limit && scanner.is_ident(close_brace + 1, "else") && !scanner.after_dot(close_brace + 1) {
+        return
+    }
+    if scanner.range_calls_pack(open_brace + 1, close_brace) {
+        let line = scanner.tokens[if_index].line
+        scanner.emit(
+            CACHE_KEY_SILENT_SOME_RULE,
+            definition,
+            line,
+            "conditional `is .Some` calls Pack.pack without an `else` branch; pack the Option or tag absence",
+        )
+    }
+}

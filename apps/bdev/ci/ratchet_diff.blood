@@ -1,5 +1,5 @@
 /// Git merge-base diff ratchet replacing static shrinking `.tsv` baselines
-/// (supports `std-silent-clone` and `lint` over `blood lint --json`).
+/// (supports `std-silent-clone`, `cache-key`, and `lint` over `blood lint --json`).
 ///
 /// Findings are compared as multisets keyed by `(rule, bucket_file, definition)` with deterministic
 /// 1-based `occurrence` ordinals, matching `tools/lint-ratchet.sh`:
@@ -10,13 +10,14 @@
 ///   - File renames (`R*`) and 1-to-N subfolder splits (`dir/foo.blood` -> `dir/foo/*.blood`
 ///     when `dir/foo.blood` was deleted or lost lines) preserve baseline credit without letting
 ///     unrelated cross-file additions borrow credit.
-///   - `std-silent-clone` reads baseline and commit-mode blobs via `git cat-file blob`; `lint`
+///   - `std-silent-clone` and `cache-key` read baseline and commit-mode blobs via `git cat-file blob`; `lint`
 ///     runs `blood lint --json` in a temporary detached worktree (reused across HEAD and BASE in
 ///     commit mode) or compares pre-computed `--head-json` / `--base-json` reports, never mutating
 ///     the live working tree.
 namespace bdev
 
 priv const LINT_RATCHET_RULE: str = "lint"
+priv const CACHE_KEY_GREP_BATCH: u64 = 64
 
 priv const CI_RATCHET_DIFF_USAGE: str = """
 usage: blood-dev ci ratchet-diff --base REF [--head REF] [--root DIR]
@@ -29,7 +30,7 @@ or I/O errors.
   --base REF         Base ref to compute the merge base against (required)
   --head REF         Compare against commit REF instead of the live working tree
   --root DIR         Repository root (default: git top-level of current directory)
-  --ratchet NAME     Ratchet to evaluate: std-silent-clone (default) or lint
+  --ratchet NAME     Ratchet to evaluate: std-silent-clone (default), cache-key, or lint
   --shadow           Report regressions without failing (exit 0 on added findings)
   --json             Emit a machine-readable JSON report
   -h, --help         Show this help
@@ -144,11 +145,13 @@ priv struct LintOptions {
 
 priv enum RatchetSpec {
     StdSilentClone,
+    CacheKey,
     Lint { options: LintOptions },
 }
 
 priv enum DiffScope {
     StdSilentClone,
+    CacheKey,
     Lint { scopes: Vec<str> },
 }
 
@@ -522,6 +525,7 @@ priv fn DiffScope.is_lint_path(path: str, scopes: [str]) -> Result<bool, str> {
 priv fn DiffScope.matches(scope: DiffScope, path: str) -> Result<bool, str> {
     match scope {
         .StdSilentClone => .Ok(cl_is_std_path(path)),
+        .CacheKey => .Ok(cache_key_is_scoped_path(path)),
         .Lint { scopes } => DiffScope.is_lint_path(path, scopes.view_of()),
     }
 }
@@ -531,6 +535,11 @@ priv fn DiffScope.push_pathspecs(scope: DiffScope, mut args: Vec<str>) {
         .StdSilentClone => {
             args.push("--")
             args.push("std/")
+        },
+        .CacheKey => {
+            args.push("--")
+            args.push("compiler/")
+            args.push("pkg/core/")
         },
         .Lint { scopes } => {
             if scopes.len() > 0u64 {
@@ -778,16 +787,9 @@ pub fn ratchet_diff_std_silent_clone(
 
     let head_findings: Vec<RatchetFinding> = []
     for f in resolved.plan.head_files {
-        let text: str = match resolved.head {
-            .Worktree => match RatchetHead.read_worktree(req.root, f) {
-                .Ok(s) => s,
-                .Err(e) => return .Err(e),
-            },
-            .Commit { rev } => match RatchetHead.read_regular_blob(req.root, rev, f) {
-                .Ok(.Some(s)) => s,
-                .Ok(.None) => return .Err("${rev}:${f}: expected a regular file blob"),
-                .Err(e) => return .Err(e),
-            },
+        let text = match resolved.head.read_required(req.root, f) {
+            .Ok(source) => source
+            .Err(message) => return .Err(message)
         }
         ratchet_scan_std_silent_clone(f, text, mut head_findings)
     }
@@ -803,6 +805,176 @@ pub fn ratchet_diff_std_silent_clone(
     }
 
     .Ok(resolved.finish(STD_SILENT_CLONE_RULE, base_findings.view_of(), head_findings.view_of()))
+}
+
+priv fn RatchetHead.read_required(
+    head: RatchetHead,
+    root: str,
+    path: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    match head {
+        .Worktree => RatchetHead.read_worktree(root, path)
+        .Commit { rev } => match RatchetHead.read_regular_blob(root, rev, path) {
+            .Ok(.Some(source)) => .Ok(source)
+            .Ok(.None) => .Err("${rev}:${path}: expected a regular file blob")
+            .Err(message) => .Err(message)
+        }
+    }
+}
+
+priv fn RatchetHead.read_optional(
+    head: RatchetHead,
+    root: str,
+    path: str,
+) -> Result<Option<str>, str> needs { std.sys.Fs, std.sys.Process } {
+    match head {
+        .Worktree => {
+            if !kz_is_regular_file("${root}/${path}") { return .Ok(.None) }
+            match RatchetHead.read_worktree(root, path) {
+                .Ok(source) => .Ok(.Some(source))
+                .Err(message) => .Err(message)
+            }
+        }
+        .Commit { rev } => RatchetHead.read_regular_blob(root, rev, path)
+    }
+}
+
+/// Finds other scoped files under `compiler/` and `pkg/core/` containing any candidate domain
+/// string via batched `git grep -F -l -z`, then lex-verifies them and appends
+/// `cache-key.duplicate-domain` findings for `changed_domains` into `findings`.
+priv fn ResolvedDiff.scan_duplicate_domains_into(
+    root: str,
+    target: RatchetHead,
+    scanned_files: Set<str>,
+    changed_domains: [DomainOccurrence],
+    mut findings: Vec<RatchetFinding>,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    if changed_domains.len() == 0 { return .Ok(()) }
+    let names: Vec<str> = []
+    cache_key_collect_domain_names_into(changed_domains, mut names)
+    let candidates: Vec<str> = []
+    let rev_prefix = match target {
+        .Commit { rev } => "${rev}:"
+        .Worktree => ""
+    }
+    let offset: u64 = 0
+    while offset < names.len() {
+        let remaining = names.len() - offset
+        let count = if remaining < CACHE_KEY_GREP_BATCH { remaining } else { CACHE_KEY_GREP_BATCH }
+        let args: Vec<str> = [
+            "--literal-pathspecs", "-c", "core.quotepath=false",
+            "grep", "-F", "-l", "-z", "--no-color",
+        ]
+        if target is .Worktree {
+            args.push("--untracked")
+            args.push("--exclude-standard")
+        }
+        for delta in 0..count {
+            args.push("-e")
+            args.push(names[offset + delta].clone())
+        }
+        if target is .Commit { rev } {
+            args.push(rev.clone())
+        }
+        DiffScope.CacheKey.push_pathspecs(mut args)
+        let run = ci_exec_bytes("git", args.view_of(), root, .None)
+        if !run.spawned || run.truncated || (run.code != 0 && run.code != 1) {
+            return .Err("git grep failed for cache-key domains: ${ci_first_output(run.stderr, "")}")
+        }
+        if run.code == 0 {
+            let entries = match ci_split_nul_strings(run.stdout.view_of()) {
+                .Ok(values) => values
+                .Err(message) => return .Err("git grep parse error: ${message}")
+            }
+            for entry in entries {
+                let relative = if rev_prefix.len() > 0 {
+                    if !entry.starts_with(rev_prefix) {
+                        return .Err("unexpected git grep entry '${entry}' (missing '${rev_prefix}')")
+                    }
+                    entry[rev_prefix.len()..entry.len()].clone()
+                } else {
+                    entry.clone()
+                }
+                if cache_key_is_scoped_path(relative) && !scanned_files.contains(relative) {
+                    candidates.push(relative)
+                }
+            }
+        }
+        offset += count
+    }
+    ci_sort_dedup(mut candidates)
+
+    let all_domains: Vec<DomainOccurrence> = Vec.with_capacity(changed_domains.len())
+    for occurrence in changed_domains {
+        all_domains.push(occurrence.clone())
+    }
+    for file in candidates {
+        let text = match target.read_optional(root, file) {
+            .Ok(.Some(source)) => source
+            .Ok(.None) => continue
+            .Err(message) => return .Err(message)
+        }
+        cache_key_scan_domains_into(file, text, mut all_domains)
+    }
+    cache_key_duplicate_domains_into(changed_domains, all_domains.view_of(), mut findings)
+    .Ok(())
+}
+
+/// Evaluates `cache-key` regressions across non-test `compiler/` and `pkg/core/` sources between
+/// the merge base of `request.base_ref` and `request.head` without mutating the working tree.
+priv fn ratchet_diff_cache_key(
+    request: RatchetDiffRequest,
+) -> Result<RatchetDiffReport, str> needs { std.sys.Fs, std.sys.Process } {
+    let resolved = match ResolvedDiff.prepare(request, .CacheKey) {
+        .Ok(value) => value
+        .Err(message) => return .Err(message)
+    }
+
+    let head_findings: Vec<RatchetFinding> = []
+    let head_domains: Vec<DomainOccurrence> = []
+    let head_scanned = Set.new<str>()
+    for file in resolved.plan.head_files {
+        let text = match resolved.head.read_required(request.root, file) {
+            .Ok(source) => source
+            .Err(message) => return .Err(message)
+        }
+        let _ = head_scanned.insert_str_view(file)
+        cache_key_scan_file_into(file, text, mut head_findings, mut head_domains)
+    }
+    if ResolvedDiff.scan_duplicate_domains_into(
+        request.root,
+        resolved.head,
+        head_scanned,
+        head_domains.view_of(),
+        mut head_findings,
+    ) is .Err(message) {
+        return .Err(message)
+    }
+
+    let base_findings: Vec<RatchetFinding> = []
+    let base_domains: Vec<DomainOccurrence> = []
+    let base_scanned = Set.new<str>()
+    let base_target = RatchetHead.Commit { rev: resolved.base_sha.clone() }
+    for file in resolved.plan.base_files {
+        let text = match RatchetHead.read_regular_blob(request.root, resolved.base_sha, file) {
+            .Ok(.Some(source)) => source
+            .Ok(.None) => continue
+            .Err(message) => return .Err(message)
+        }
+        let _ = base_scanned.insert_str_view(file)
+        cache_key_scan_file_into(file, text, mut base_findings, mut base_domains)
+    }
+    if ResolvedDiff.scan_duplicate_domains_into(
+        request.root,
+        base_target,
+        base_scanned,
+        base_domains.view_of(),
+        mut base_findings,
+    ) is .Err(message) {
+        return .Err(message)
+    }
+
+    .Ok(resolved.finish(CACHE_KEY_RULE, base_findings.view_of(), head_findings.view_of()))
 }
 
 priv fn ParsedLintReport.req_str(
@@ -1473,6 +1645,11 @@ priv fn CliOptions.parse(args: [str]) -> ParseResult {
             return .Err { msg: "lint options require --ratchet ${LINT_RATCHET_RULE}" }
         }
         .StdSilentClone
+    } else if ratchet == CACHE_KEY_RULE {
+        if has_lint_flag {
+            return .Err { msg: "lint options require --ratchet ${LINT_RATCHET_RULE}" }
+        }
+        .CacheKey
     } else if ratchet == LINT_RATCHET_RULE {
         let source: LintSource = match head_json {
             .Some(head_path) => {
@@ -1492,7 +1669,7 @@ priv fn CliOptions.parse(args: [str]) -> ParseResult {
         .Lint { options: LintOptions { source, scopes, severity } }
     } else {
         return .Err {
-            msg: "unknown ratchet '${ratchet}' (supported: ${STD_SILENT_CLONE_RULE}, ${LINT_RATCHET_RULE})",
+            msg: "unknown ratchet '${ratchet}' (supported: ${STD_SILENT_CLONE_RULE}, ${CACHE_KEY_RULE}, ${LINT_RATCHET_RULE})",
         }
     }
     .Run { options: CliOptions { base_ref, head_rev, root_dir, spec, mode, format } }
@@ -1535,6 +1712,7 @@ pub fn run_ci_ratchet_diff(
     let req: RatchetDiffRequest = RatchetDiffRequest { root, base_ref: options.base_ref, head }
     let res: Result<RatchetDiffReport, str> = match options.spec {
         .StdSilentClone => ratchet_diff_std_silent_clone(req),
+        .CacheKey => ratchet_diff_cache_key(req),
         .Lint { options: lint_options } => lint_options.run(req),
     }
     let report: RatchetDiffReport = match res {
