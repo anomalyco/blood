@@ -175,19 +175,29 @@ priv fn win_final_path_wide(h: u64) -> Vec<u16> fails { std.os.Errno } {
 }
 
 /// Resolves `(raw_dir, rel_bytes)` to a NUL-terminated Win32 wide path for APIs that take paths
-/// (`CreateHardLinkW`, or `..`/absolute fallback).
+/// (`CreateHardLinkW`, or `..`/absolute fallback), keeping a trailing `\` past the root on
+/// non-verbatim paths ending in `.` or `..` (strict `\\?\` paths stay literal).
 priv fn win_resolve_at_wide_path(raw_dir: i32, rel_bytes: [u8]) -> Vec<u16> fails { std.os.Errno } {
     let rel: str = win_rel_bytes_to_str(rel_bytes)?
     if raw_dir == std.os.AT_FDCWD {
-        return std.sys.to_win32_wide_path(rel)
+        let wide = std.sys.to_win32_wide_path(rel)
+        win_mark_dot_leaf_trailing_dir(mut wide)
+        return wide
     }
     let pin: WinFdPin = win_fd_pin(raw_dir)?
     defer win_fd_unpin(move pin)
     if !(pin.kind is std.os.WinFdKind.Dir) {
         fail std.os.Errno { code: std.os.ENOTDIR }
     }
+    if win_rel_ignores_base(rel) {
+        let wide = std.sys.to_win32_wide_path(rel)
+        win_mark_dot_leaf_trailing_dir(mut wide)
+        return wide
+    }
     let base: Vec<u16> = win_final_path_wide(pin.handle)?
-    std.sys.win_join_wide_path(base.view_of(), rel)
+    let wide = std.sys.win_join_wide_path(base.view_of(), rel)
+    win_mark_dotdot_trailing_dir(mut wide, rel_bytes)
+    wide
 }
 
 /// Translates an `NTSTATUS` code using `win_ntstatus_to_errno`, falling back to
@@ -211,7 +221,7 @@ priv fn win_nt_err(status: u32, rtl_fp: u64) -> i32 {
 /// `(handle, io_status_information)`.
 priv fn win_nt_open_relative_info(
     dir_handle: u64,
-    rel_units: Vec<u16>,
+    rel_units: [u16],
     desired_access: u32,
     create_disp: u32,
     create_opts: u32,
@@ -225,7 +235,7 @@ priv fn win_nt_open_relative_info(
         if byte_len > 65534u64 {
             fail std.os.Errno { code: std.os.ENAMETOOLONG }
         }
-        let buf_ptr: u64 = if rel_units.len() > 0u64 { win_fs_u16_ptr(rel_units.view_of()) } else { 0u64 }
+        let buf_ptr: u64 = if rel_units.len() > 0 { win_fs_u16_ptr(rel_units) } else { 0 }
         provide { std.mem.Arena } {
             // UNICODE_STRING (16B): { Length: u16, MaximumLength: u16, pad: u32, Buffer: u64 }
             let ustr: [u8] = std.slice.new<u8>(WIN_USTR_SIZE, 0u8)
@@ -274,7 +284,7 @@ priv fn win_nt_open_relative_info(
 /// `NtCreateFile(RootDirectory = dir_handle, ObjectName = rel_units)`.
 priv fn win_nt_open_relative(
     dir_handle: u64,
-    rel_units: Vec<u16>,
+    rel_units: [u16],
     desired_access: u32,
     create_disp: u32,
     create_opts: u32,
@@ -283,6 +293,245 @@ priv fn win_nt_open_relative(
         dir_handle, rel_units, desired_access, create_disp, create_opts,
     )?
     h
+}
+
+/// Distinguishes a dangling file symlink (`ENOENT`) or symlink loop (`ELOOP`) from an existing
+/// non-directory (`ENOTDIR`) after `NtCreateFile` rejects a trailing-backslash path with
+/// `STATUS_NOT_A_DIRECTORY` (NTFS rejects the trailing `\` before reparsing file symlinks).
+priv fn win_nt_refine_trailing_notdir(
+    dir_handle: u64,
+    rel_units: [u16],
+    trimmed_len: u64,
+    code: i32,
+) -> i32 {
+    if std.os.target() is .Windows {
+        if code != std.os.ENOTDIR || trimmed_len == 0 || trimmed_len > rel_units.len() {
+            return code
+        }
+        let opts = NT_OPT_OPEN_FOR_BACKUP_INTENT | NT_OPT_SYNCHRONOUS_IO_NONALERT
+        let probe = try win_nt_open_relative(
+            dir_handle,
+            rel_units[0..trimmed_len],
+            WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE,
+            NT_FILE_OPEN,
+            opts,
+        )
+        match probe {
+            .Ok(h) => {
+                let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+                std.os.ENOTDIR
+            },
+            .Err(std.os.Errno { code: probe_code }) => {
+                if probe_code == std.os.ENOENT || probe_code == std.os.ELOOP {
+                    probe_code
+                } else {
+                    std.os.ENOTDIR
+                }
+            },
+        }
+    } else {
+        code
+    }
+}
+
+/// Opens trailing-backslash `rel_units` relative to `dir_handle` with `NT_FILE_OPEN`, refining
+/// `ENOTDIR` on dangling or looping file symlinks via [[win_nt_refine_trailing_notdir]].
+priv fn win_nt_open_trailing_dir(
+    dir_handle: u64,
+    rel_units: [u16],
+    trimmed_len: u64,
+    desired_access: u32,
+    create_opts: u32,
+) -> u64 fails { std.os.Errno } {
+    try {
+        win_nt_open_relative(dir_handle, rel_units, desired_access, NT_FILE_OPEN, create_opts)?
+    } catch {
+        std.os.Errno { code } => fail std.os.Errno {
+            code: win_nt_refine_trailing_notdir(dir_handle, rel_units, trimmed_len, code),
+        },
+    }
+}
+
+/// Verifies that trailing-backslash `rel_units` under `raw_dir` resolves (following links) to an
+/// existing directory, without requesting write, create, or delete access.
+priv fn win_nt_probe_trailing_dir(
+    raw_dir: i32,
+    rel_units: [u16],
+    trimmed_len: u64,
+) fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let opts = NT_OPT_DIRECTORY_FILE
+            | NT_OPT_OPEN_FOR_BACKUP_INTENT
+            | NT_OPT_SYNCHRONOUS_IO_NONALERT
+        let h = {
+            let pin = win_fd_pin(raw_dir)?
+            defer win_fd_unpin(move pin)
+            if !(pin.kind is .Dir) {
+                fail std.os.Errno { code: std.os.ENOTDIR }
+            }
+            win_nt_open_trailing_dir(
+                pin.handle,
+                rel_units,
+                trimmed_len,
+                WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE,
+                opts,
+            )?
+        }
+        let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Appends a trailing `\` (before NUL) to a joined `wide` path when non-standalone `rel_bytes`
+/// ended in a `..` segment, preserving directory-only intent without altering
+/// [[std.sys.win_join_wide_path]]'s output for bare `..`.
+priv fn win_mark_dotdot_trailing_dir(mut wide: Vec<u16>, rel_bytes: [u8]) {
+    let n = rel_bytes.len()
+    let ends_dotdot = n >= 2 && rel_bytes[n - 1] == '.' && rel_bytes[n - 2] == '.'
+        && (n == 2 || rel_bytes[n - 3] == '/' || rel_bytes[n - 3] == '\\')
+    if !ends_dotdot || wide.len() < 2 || wide[wide.len() - 1] != 0 {
+        return
+    }
+    let path_len = wide.len() - 1
+    let root_len = win_wide_slice_root_len(wide.view_of(), path_len)
+    if path_len > root_len && wide[path_len - 1] != 92 {
+        wide[path_len] = 92
+        wide.push(0)
+    }
+}
+
+/// Appends a trailing `\` (before NUL) to a standalone non-verbatim `wide` path whose final
+/// component is `.` or `..`, keeping strict `\\?\` paths literal.
+priv fn win_mark_dot_leaf_trailing_dir(mut wide: Vec<u16>) {
+    if wide.len() < 2 || wide[wide.len() - 1] != 0 {
+        return
+    }
+    let path_len = wide.len() - 1
+    let needs_sep = {
+        let units = wide.view_of()
+        !win_rename_is_strict_verbatim(units, path_len)
+            && win_rename_has_dot_leaf(units[0..path_len])
+    }
+    if needs_sep {
+        wide[path_len] = 92
+        wide.push(0)
+    }
+}
+
+/// Win32 counterpart to [[win_nt_refine_trailing_notdir]] for NUL-terminated fallback wide paths.
+/// Also refines `ENOENT` (from `ERROR_PATH_NOT_FOUND` or `ERROR_INVALID_NAME` on older Windows
+/// builds) to `ENOTDIR` when the trimmed prefix is an existing non-directory (or, under
+/// `.NoFollow`, a symlink or junction, including a dangling one).
+priv fn win_wide_refine_trailing_notdir(
+    wide: [u16],
+    trimmed_len: u64,
+    code: i32,
+    follow: std.sys.WinStatFollow,
+) -> i32 {
+    if std.os.target() is .Windows {
+        let can_refine = code == std.os.ENOTDIR || code == std.os.ENOENT
+        if !can_refine || trimmed_len == 0 || trimmed_len > wide.len() {
+            return code
+        }
+        let cf_flags = match follow {
+            .Follow => WIN_FLAG_BACKUP_SEMANTICS,
+            .NoFollow => WIN_FLAG_BACKUP_SEMANTICS | WIN_FLAG_OPEN_REPARSE_POINT,
+        }
+        provide { std.mem.Arena } {
+            let buf = std.slice.new<u16>(trimmed_len + 1, 0)
+            for i in 0..trimmed_len {
+                buf[i] = wide[i]
+            }
+            let h = provide { std.rt.WinKernelSys } {
+                std.rt.WinKernelSys.create_file_w(
+                    std.rt.win_opt_ptr(win_fs_u16_ptr(buf)),
+                    WIN_FILE_READ_ATTRIBUTES,
+                    std.sys.WIN_SHARE_ALL,
+                    .None,
+                    WIN_OPEN_EXISTING,
+                    cf_flags,
+                    0,
+                )
+            }
+            if h != std.os.WIN_INVALID_HANDLE {
+                let info = win_zero_bhfi()
+                let ok = provide { std.rt.WinKernelSys } {
+                    std.rt.WinKernelSys.get_file_information_by_handle(h, mut info)
+                }
+                let out_code = if ok == 0 {
+                    code
+                } else if follow is .NoFollow {
+                    match (try win_require_real_dir_handle(h, info.attrs)) {
+                        .Ok => code,
+                        .Err(std.os.Errno { code: rc }) => rc,
+                    }
+                } else if (info.attrs & WIN_ATTR_DIRECTORY) == 0 {
+                    std.os.ENOTDIR
+                } else {
+                    code
+                }
+                let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+                return out_code
+            }
+            let gle = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+            let probe_code = std.sys.win32_error_to_errno(gle)
+            if (follow is .Follow)
+                && (probe_code == std.os.ENOENT || probe_code == std.os.ELOOP)
+            {
+                probe_code
+            } else {
+                code
+            }
+        }
+    } else {
+        code
+    }
+}
+
+/// Verifies that NUL-terminated trailing-separator `wide` resolves (following links) to an
+/// existing directory, without requesting write, create, or delete access.
+priv fn win_wide_probe_trailing_dir(wide: [u16], trimmed_len: u64) fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        if wide.len() == 0 || wide[wide.len() - 1] != 0 {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        let h = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.create_file_w(
+                std.rt.win_opt_ptr(win_fs_u16_ptr(wide)),
+                WIN_FILE_READ_ATTRIBUTES,
+                std.sys.WIN_SHARE_ALL,
+                .None,
+                WIN_OPEN_EXISTING,
+                WIN_FLAG_BACKUP_SEMANTICS,
+                0,
+            )
+        }
+        if h == std.os.WIN_INVALID_HANDLE {
+            let gle = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+            let code = std.sys.win32_error_to_errno(gle)
+            let refined = win_wide_refine_trailing_notdir(wide, trimmed_len, code, .Follow)
+            fail std.os.Errno { code: refined }
+        }
+        let info = win_zero_bhfi()
+        let ok = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.get_file_information_by_handle(h, mut info)
+        }
+        let gle = if ok == 0 {
+            provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        } else {
+            0
+        }
+        let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+        if ok == 0 {
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+        }
+        if (info.attrs & WIN_ATTR_DIRECTORY) == 0 {
+            fail std.os.Errno { code: std.os.ENOTDIR }
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
 }
 
 /// Result of registering an opened Win32/NT handle in `win_fd_table`. On failure, `unlink_fallback`
@@ -638,6 +887,13 @@ pub fn std.rt.win_open_at(raw_dir: i32, rel_bytes: [u8], flags: i32, mode: u32) 
         let is_excl: bool = (flags & std.os.O_EXCL) != 0
         let is_nofollow: bool = win_open_nofollow(flags)
         let is_trunc: bool = (flags & std.os.O_TRUNC) != 0
+        let (trimmed_len, trail) = win_rename_trim_trailing_sep(nt_rel.view_of(), nt_rel.len())
+        let requires_dir = trail is .Present
+        if requires_dir && (!is_dir_req || is_trunc || (is_creat && is_excl)) {
+            win_nt_probe_trailing_dir(raw_dir, nt_rel.view_of(), trimmed_len)?
+            let code = if is_creat && is_excl { std.os.EEXIST } else { std.os.EISDIR }
+            fail std.os.Errno { code }
+        }
         let access: u32 = if is_dir_req {
             WIN_FILE_LIST_DIRECTORY | WIN_FILE_TRAVERSE | WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE
         } else if acc_bits == std.os.O_RDWR {
@@ -648,7 +904,9 @@ pub fn std.rt.win_open_at(raw_dir: i32, rel_bytes: [u8], flags: i32, mode: u32) 
             WIN_GENERIC_READ | WIN_SYNCHRONIZE
         }
         let defer_trunc = win_open_defer_trunc(flags)
-        let disp: u32 = if is_creat && is_excl {
+        let disp: u32 = if requires_dir {
+            NT_FILE_OPEN
+        } else if is_creat && is_excl {
             NT_FILE_CREATE
         } else if is_creat && is_trunc && !defer_trunc {
             NT_FILE_OVERWRITE_IF
@@ -665,7 +923,8 @@ pub fn std.rt.win_open_at(raw_dir: i32, rel_bytes: [u8], flags: i32, mode: u32) 
         } else if !is_nofollow {
             opts = opts | NT_OPT_NON_DIRECTORY_FILE
         }
-        if is_nofollow {
+        // A trailing separator or `.` segment traverses a symlink/junction even under O_NOFOLLOW.
+        if is_nofollow && !requires_dir {
             opts = opts | NT_OPT_OPEN_REPARSE_POINT
         }
         let (h, info): (u64, u64) = {
@@ -674,7 +933,14 @@ pub fn std.rt.win_open_at(raw_dir: i32, rel_bytes: [u8], flags: i32, mode: u32) 
             if !(pin.kind is std.os.WinFdKind.Dir) {
                 fail std.os.Errno { code: std.os.ENOTDIR }
             }
-            win_nt_open_relative_info(pin.handle, nt_rel, access, disp, opts)?
+            if requires_dir {
+                let dh = win_nt_open_trailing_dir(
+                    pin.handle, nt_rel.view_of(), trimmed_len, access, opts,
+                )?
+                (dh, 0)
+            } else {
+                win_nt_open_relative_info(pin.handle, nt_rel, access, disp, opts)?
+            }
         }
         let outcome: WinOpenOutcome = if is_creat && info == NT_FILE_CREATED {
             .CreatedNew
@@ -682,7 +948,8 @@ pub fn std.rt.win_open_at(raw_dir: i32, rel_bytes: [u8], flags: i32, mode: u32) 
             .OpenedExisting
         }
         let post = win_open_post_action(flags, outcome)
-        return match win_register_opened_handle(h, flags, post) {
+        let reg_flags = if requires_dir { flags & ~std.os.o_nofollow() } else { flags }
+        return match win_register_opened_handle(h, reg_flags, post) {
             WinRegisterResult.Ok { fd } => fd,
             WinRegisterResult.Fail { code, unlink_fallback } => {
                 if unlink_fallback {
@@ -693,5 +960,23 @@ pub fn std.rt.win_open_at(raw_dir: i32, rel_bytes: [u8], flags: i32, mode: u32) 
         }
     }
     let wide: Vec<u16> = win_resolve_at_wide_path(raw_dir, rel_bytes)?
+    let (trimmed_len, trail) = win_rename_trim_trailing_sep(wide.view_of(), wide.len())
+    if trail is .Present {
+        let is_dir_req = (flags & std.os.o_directory()) != 0
+        let is_trunc = (flags & std.os.O_TRUNC) != 0
+        let is_creat_excl = (flags & std.os.O_CREAT) != 0 && (flags & std.os.O_EXCL) != 0
+        if !is_dir_req || is_trunc || is_creat_excl {
+            win_wide_probe_trailing_dir(wide.view_of(), trimmed_len)?
+            fail std.os.Errno { code: if is_creat_excl { std.os.EEXIST } else { std.os.EISDIR } }
+        }
+        let strip = std.os.O_CREAT | std.os.O_EXCL | std.os.O_TRUNC | std.os.o_nofollow()
+        return try {
+            win_open_wide_vec(wide, flags & ~strip)?
+        } catch {
+            std.os.Errno { code } => fail std.os.Errno {
+                code: win_wide_refine_trailing_notdir(wide.view_of(), trimmed_len, code, .Follow),
+            },
+        }
+    }
     win_open_wide_vec(wide, flags)?
 }
