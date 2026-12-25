@@ -1630,11 +1630,19 @@ UI_LINUX_INTERNAL void teardown_x11(LinuxShell *s) {
     if (s->xkb_st) { xkb_state_unref(s->xkb_st); s->xkb_st = NULL; }
     if (s->xkb_map) { xkb_keymap_unref(s->xkb_map); s->xkb_map = NULL; }
     if (s->xcb) {
+        for (uint32_t i = 0u; i <= UI_CURSOR_RESIZE_NS; i++) {
+            if (s->x11_cursors[i] != XCB_CURSOR_NONE) xcb_free_cursor(s->xcb, s->x11_cursors[i]);
+        }
+        if (s->x11_cursor_font != (xcb_font_t)XCB_NONE) xcb_close_font(s->xcb, s->x11_cursor_font);
         if (s->xwin) { xcb_destroy_window(s->xcb, s->xwin); s->xwin = 0; }
         if (s->x11_argb_colormap) xcb_free_colormap(s->xcb, s->x11_argb_colormap);
         xcb_disconnect(s->xcb);
         s->xcb = NULL;
     }
+    memset(s->x11_cursors, 0, sizeof(s->x11_cursors));
+    s->x11_cursor_font = (xcb_font_t)XCB_NONE;
+    s->x11_cursor_font_failed = false;
+    if (s->kind == UI_SURFACE_XCB) s->cur_kind = UI_CURSOR_DEFAULT;
 }
 
 UI_LINUX_INTERNAL void x11_wait(LinuxShell *s, uint64_t host, int timeout) {
@@ -1698,6 +1706,74 @@ UI_LINUX_INTERNAL uint64_t x11_toggle_fullscreen(LinuxShell *s) {
     xcb_flush(s->xcb);
     s->fullscreen = !s->fullscreen;
     return 1;
+}
+
+// Core X11 "cursor" font glyph indices (<X11/cursorfont.h> XC_*; mask is glyph + 1),
+// kept inline so builds only require libxcb without Xlib headers.
+static uint16_t x11_cursor_glyph(uint32_t kind) {
+    switch (kind) {
+        case UI_CURSOR_POINTER:   return 60u;  // XC_hand2
+        case UI_CURSOR_TEXT:      return 152u; // XC_xterm
+        case UI_CURSOR_RESIZE_EW: return 108u; // XC_sb_h_double_arrow
+        case UI_CURSOR_RESIZE_NS: return 116u; // XC_sb_v_double_arrow
+        default:                  return 0u;
+    }
+}
+
+_Static_assert(XCB_CURSOR_NONE == 0 && XCB_NONE == 0 && UI_CURSOR_DEFAULT == 0u,
+               "X11 cursor state relies on zero-init");
+
+static bool x11_cursor_check(LinuxShell *s, xcb_void_cookie_t cookie) {
+    xcb_generic_error_t *err = xcb_request_check(s->xcb, cookie);
+    bool ok = (err == NULL);
+    free(err);
+    if (xcb_connection_has_error(s->xcb)) { shell_die(s); return false; }
+    return ok;
+}
+
+static bool x11_cursor_valid_xid(LinuxShell *s, uint32_t xid) {
+    if (xid != (uint32_t)XCB_NONE && xid != UINT32_MAX) return true;
+    if (xcb_connection_has_error(s->xcb)) shell_die(s);
+    return false;
+}
+
+UI_LINUX_INTERNAL uint64_t x11_set_cursor(LinuxShell *s, uint32_t kind) {
+    if (!s || s->dead || !s->xcb || !s->xwin || kind > UI_CURSOR_RESIZE_NS) return 0uLL;
+    if (xcb_connection_has_error(s->xcb)) { shell_die(s); return 0uLL; }
+    if (s->cur_kind == kind) return 1uLL;
+    xcb_cursor_t cid = XCB_CURSOR_NONE;
+    if (kind != UI_CURSOR_DEFAULT) {
+        cid = s->x11_cursors[kind];
+        if (cid == XCB_CURSOR_NONE) {
+            uint16_t glyph = x11_cursor_glyph(kind);
+            if (glyph == 0u) return 0uLL;
+            if (s->x11_cursor_font == (xcb_font_t)XCB_NONE) {
+                if (s->x11_cursor_font_failed) return 0uLL;
+                xcb_font_t font = xcb_generate_id(s->xcb);
+                if (!x11_cursor_valid_xid(s, font)) return 0uLL;
+                if (!x11_cursor_check(s, xcb_open_font_checked(s->xcb, font, 6u, "cursor"))) {
+                    if (!s->dead) s->x11_cursor_font_failed = true;
+                    return 0uLL;
+                }
+                s->x11_cursor_font = font;
+            }
+            xcb_cursor_t created = xcb_generate_id(s->xcb);
+            if (!x11_cursor_valid_xid(s, created)) return 0uLL;
+            if (!x11_cursor_check(s, xcb_create_glyph_cursor_checked(
+                s->xcb, created, s->x11_cursor_font, s->x11_cursor_font,
+                glyph, (uint16_t)(glyph + 1u),
+                0u, 0u, 0u, 0xFFFFu, 0xFFFFu, 0xFFFFu
+            ))) return 0uLL;
+            s->x11_cursors[kind] = created;
+            cid = created;
+        }
+    }
+    uint32_t val = cid;
+    if (!x11_cursor_check(s, xcb_change_window_attributes_checked(s->xcb, s->xwin, XCB_CW_CURSOR, &val))) {
+        return 0uLL;
+    }
+    s->cur_kind = kind;
+    return 1uLL;
 }
 
 UI_LINUX_INTERNAL uint64_t fill_x11_display(LinuxShell *s, bool at_pointer, UiDisplayMetrics *out) {

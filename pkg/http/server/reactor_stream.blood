@@ -269,12 +269,17 @@ priv fn sse_keeps_reads(s: SseSlot) -> bool { s.pause_reads && !(s.finish is .Cl
 
 /// Marks `s` to close once queued outbound bytes finish flushing, wiping and dropping any
 /// retained pipelined receive bytes if reads were paused for a deferred reply.
-priv fn sse_arm_close_after_flush(mut r: Reactor, slot: u64, mut s: SseSlot) {
-    s.finish = .Close
-    if s.pause_reads { mark_wipe_rx(mut r.slots[slot].conn) }
-    if wants_wipe_rx(r.slots[slot].conn) {
-        drop_rx(mut r.slots[slot].conn)
+priv fn arm_sse_close(mut conn: Conn, s: SseSlot) -> SseSlot {
+    let next = SseSlot { finish: .Close, ..s }
+    if next.pause_reads { mark_wipe_rx(mut conn) }
+    if wants_wipe_rx(conn) {
+        drop_rx(mut conn)
     }
+    next
+}
+
+priv fn sse_arm_close_after_flush(mut r: Reactor, slot: u64, mut s: SseSlot) {
+    s = arm_sse_close(mut r.slots[slot].conn, s)
     r.sse.insert(slot, s)
 }
 
@@ -288,6 +293,34 @@ priv fn sse_arm_keep_after_flush(mut r: Reactor, slot: u64, mut s: SseSlot) {
 /// What `slot` waits to read: nothing while it holds bytes for the request after a worker's.
 priv fn sse_read_interest(r: Reactor, slot: u64, s: SseSlot) -> std.sys.Interest {
     if sse_keeps_reads(s) && r.slots[slot].conn.owed() { std.sys.Interest.empty() } else { std.sys.Interest.of(.Readable) }
+}
+
+@derive(Copy, std.Eq)
+priv enum StreamRole { Sse, Pull }
+
+@derive(Copy, std.Eq)
+priv enum StreamQueue { Empty, Pending }
+
+@derive(Copy, std.Eq)
+priv enum DrainDeadline { Active, Expired }
+
+/// Close reason for a stream slot during graceful drain, or `.None` when it should stay open.
+priv fn stream_drain_close_reason(
+    slot: Option<SseSlot>,
+    queue: StreamQueue,
+    deadline: DrainDeadline,
+) -> Option<StreamCloseReason> {
+    let (is_pull, close_after) = match slot {
+        .Some(ss) => (ss.is_pull, !(ss.finish is .Open)),
+        .None => (false, false),
+    }
+    let expired = deadline is .Expired
+    let keep_for_pull = !expired && is_pull && !close_after
+    if expired || (queue is .Empty && !keep_for_pull) {
+        .Some(if !expired && close_after { .Closed } else { .Shutdown })
+    } else {
+        .None
+    }
 }
 
 priv fn sse_deadline(s: SseSlot, has_pending: bool) -> Option<u64> {
@@ -345,26 +378,74 @@ priv fn sse_slot_from_config(cfg: Config, scfg: SseConfig, now_ms: u64) -> SseSl
     }
 }
 
-priv fn apply_drive_result(mut r: Reactor, slot: u64, outcome: DriveResult, now_ms: u64) {
+priv enum DriveTransition {
+    Stay
+    Stream(SseSlot)
+    Detach { until_ms: u64 }
+}
+
+/// Shared [[DriveResult]] bookkeeping for both `Poll` and `io_uring` reactors: marks paused
+/// receive buffers for wiping, records `.Closed` for rejected `HEAD` SSE starts, and returns the
+/// slot transition to install.
+priv fn prepare_drive_transition(
+    cfg: Config,
+    mut conn: Conn,
+    mut closed_streams: Vec<ClosedStream>,
+    id: ConnId,
+    outcome: DriveResult,
+    now_ms: u64,
+) -> DriveTransition {
     match outcome {
-        DriveResult.None => (),
-        DriveResult.StartSse { config: scfg, rejected_head, pause_reads } => {
-            let id: ConnId = ConnId { slot: slot.to_u32(), gen: r.gens[slot] }
-            if pause_reads { mark_wipe_rx(mut r.slots[slot].conn) }
+        .None => .Stay
+        .StartSse { config: scfg, rejected_head, pause_reads } => {
+            if pause_reads { mark_wipe_rx(mut conn) }
             if rejected_head {
-                r.closed_streams.push(ClosedStream { id, reason: StreamCloseReason.Closed })
-                return
+                closed_streams.push(ClosedStream { id, reason: .Closed })
+                return .Stay
             }
-            let entry: SseSlot = sse_slot_from_config(r.cfg, scfg, now_ms)
+            let entry = sse_slot_from_config(cfg, scfg, now_ms)
             entry.pause_reads = pause_reads
+            .Stream(entry)
+        }
+        .UpgradeDetach => .Detach { until_ms: sat_add_ms(now_ms, cfg.write_ms) }
+    }
+}
+
+priv fn apply_drive_result(mut r: Reactor, slot: u64, outcome: DriveResult, now_ms: u64) {
+    let id = ConnId { slot: slot.to_u32(), gen: r.gens[slot] }
+    match prepare_drive_transition(r.cfg, mut r.slots[slot].conn, mut r.closed_streams, id, outcome, now_ms) {
+        .Stay => ()
+        .Stream(entry) => {
             r.slot_kind[slot] = KIND_SSE
             r.sse.insert(slot, entry)
         }
-        DriveResult.UpgradeDetach => {
+        .Detach { until_ms } => {
             r.slot_kind[slot] = KIND_DETACH
-            r.timers.set(slot, Option.Some { value: sat_add_ms(now_ms, r.cfg.write_ms) })
+            r.timers.set(slot, .Some(until_ms))
         }
     }
+}
+
+/// Builds a replacement [[SseSlot]] for an already-open stream, disabling heartbeats for pull
+/// streams and preserving any earlier write deadline while outbound bytes remain queued.
+priv fn reconfigure_sse_slot(
+    cfg: Config,
+    prev: SseSlot,
+    scfg: SseConfig,
+    role: StreamRole,
+    queue: StreamQueue,
+    now_ms: u64,
+) -> SseSlot {
+    let s = sse_slot_from_config(cfg, scfg, now_ms)
+    if role is .Pull {
+        s.is_pull = true
+        s.heartbeat_ms = 0u64
+        s.next_heartbeat = .None
+    }
+    if queue is .Pending {
+        s.write_deadline = min_opt_u64(prev.write_deadline, .Some(sat_add_ms(now_ms, s.write_timeout_ms)))
+    }
+    s
 }
 
 priv fn mark_stream_pull(mut r: Reactor, slot: u64) {
@@ -382,17 +463,11 @@ priv fn mark_stream_pull(mut r: Reactor, slot: u64) {
 priv fn reactor_update_stream_config<T: Transport>(mut r: Reactor, mut t: T, id: ConnId, scfg: SseConfig, is_pull: bool, now_ms: u64) -> bool needs { std.sys.Poll, SocketTransportOps } {
     let .Some((slot, fd, prev)) = resolve_sse_slot(r, id) else { return false }
     if !(prev.finish is .Open) { return false }
-    let s: SseSlot = sse_slot_from_config(r.cfg, scfg, now_ms)
-    s.is_pull = is_pull
-    if is_pull {
-        s.heartbeat_ms = 0u64
-        s.next_heartbeat = Option.None
-    }
     let has_pending: bool = r.slots[slot].conn.tx.len() > r.slots[slot].conn.sent
         || SocketTransportOps.interest(fd, std.sys.Interest.empty()).contains(.Writable)
-    if has_pending {
-        s.write_deadline = min_opt_u64(prev.write_deadline, Option.Some { value: sat_add_ms(now_ms, s.write_timeout_ms) })
-    }
+    let role: StreamRole = if is_pull { .Pull } else { .Sse }
+    let queue: StreamQueue = if has_pending { .Pending } else { .Empty }
+    let s: SseSlot = reconfigure_sse_slot(r.cfg, prev, scfg, role, queue, now_ms)
     r.sse.insert(slot, s)
     r.timers.set(slot, sse_deadline(s, has_pending))
     if prev.pause_reads {
@@ -1115,6 +1190,10 @@ pub fn Reactor.take_closed_streams(mut r: Reactor) -> Vec<ClosedStream> {
 pub fn Reactor.take_detached(mut r: Reactor) -> Vec<DetachedConn> {
     let slots: Vec<DetachedSlot> = move r.detached
     r.detached = Vec.new()
+    into_detached_conns(move slots)
+}
+
+priv fn into_detached_conns(move slots: Vec<DetachedSlot>) -> Vec<DetachedConn> {
     let out: Vec<DetachedConn> = Vec.with_capacity<DetachedConn>(slots.len())
     for slot in move slots {
         let DetachedSlot { id, fd, buffered } = move slot
