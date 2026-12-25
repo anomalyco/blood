@@ -40,7 +40,7 @@ package). Native builds link the target OS host from `mac/`, `linux/`, or `win/`
   transitions (closed-form springs and tokens live in `pkg/motion`)
 - `text/edit_core.blood`, `field/field.blood`, `text/metrics.blood`, `host/text.blood` — shared editing core, single-line `TextField`, and font/text metrics
 - `a11y.blood`, `interaction.blood`, `inspect/audit.blood`, `inspect/layout_lint.blood` -
-  accessibility diffing, key routing, and layout auditing
+  accessibility diffing, key chords, and layout auditing
 - `host/abi.blood`, `window/core.blood`, `window/shell.blood`, `window/run.blood`, `ios/surface.blood` — `WindowHost` ABI, in-process `Window` shell, event-loop helpers, and UIKit host bridge
 - `inspect/tape.blood`, `inspect/test.blood` — headless host (`FakeShell`, `OutlineText`, `Tape`) and deterministic text metrics
 - `kit/` — reusable `ui.kit` widgets and widget tests

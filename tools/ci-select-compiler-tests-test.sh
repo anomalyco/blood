@@ -3096,6 +3096,8 @@ inc_shared_paths='
   compiler/emit/direct/bucket/cache.blood
   compiler/emit/direct/bucket/buf_facts.blood
   compiler/emit/direct/leaves.blood
+  compiler/emit/direct/leaves/plan.blood
+  compiler/emit/direct/leaves/select.blood
   compiler/emit/std_archive.blood
   compiler/emit/std_archive/filter.blood
   compiler/query/closed_bundle.blood
@@ -3528,6 +3530,70 @@ for qs_src in compiler/query/stage/sig.blood compiler/query/stage/expand.blood; 
   commit_all r49 "edit-$qs_src"
   check_select r49 "$qs_src selects derive_phantom_discard_e2e_tests" HEAD~1 HEAD 0 <<'EOF'
 compiler/drive/derive_phantom_discard_e2e_tests.blood
+EOF
+done
+
+# 50. Editing drive_core linker/toolchain sources also selects link_exec_tests.blood
+# (and musl.blood also selects direct_ld_tests.blood, which shares target_elf_machine).
+init_repo r50
+put_file r50 compiler/drive_core/link_policy.blood 'fn lp() -> u32 { 1 }'
+put_file r50 compiler/drive_core/link_policy_tests.blood 'test "lp" {}'
+put_file r50 compiler/drive_core/toolchain/direct_ld.blood 'fn dl() -> u32 { 1 }'
+put_file r50 compiler/drive_core/toolchain/direct_ld_tests.blood 'test "dl" {}'
+put_file r50 compiler/drive_core/toolchain/link_toolchain.blood 'fn lt() -> u32 { 1 }'
+put_file r50 compiler/drive_core/toolchain/link_toolchain_tests.blood 'test "lt" {}'
+put_file r50 compiler/drive_core/toolchain/lld.blood 'fn lld() -> u32 { 1 }'
+put_file r50 compiler/drive_core/toolchain/lld_tests.blood 'test "lld" {}'
+put_file r50 compiler/drive_core/toolchain/musl.blood 'fn m() -> u32 { 1 }'
+put_file r50 compiler/drive_core/toolchain/musl_tests.blood 'test "m" {}'
+put_file r50 compiler/drive_core/toolchain/link_exec_tests.blood 'test "le" {}'
+commit_all r50 base
+for stem in compiler/drive_core/link_policy compiler/drive_core/toolchain/direct_ld; do
+  put_file r50 "${stem}.blood" 'fn changed() -> u32 { 2 }'
+  commit_all r50 "edit-$stem"
+  check_select r50 "${stem}.blood selects own suite and link_exec_tests" HEAD~1 HEAD 0 <<EOF
+${stem}_tests.blood
+compiler/drive_core/toolchain/link_exec_tests.blood
+EOF
+done
+for stem in compiler/drive_core/toolchain/link_toolchain compiler/drive_core/toolchain/lld; do
+  put_file r50 "${stem}.blood" 'fn changed() -> u32 { 2 }'
+  commit_all r50 "edit-$stem"
+  check_select r50 "${stem}.blood selects own suite and link_exec_tests" HEAD~1 HEAD 0 <<EOF
+compiler/drive_core/toolchain/link_exec_tests.blood
+${stem}_tests.blood
+EOF
+done
+put_file r50 compiler/drive_core/toolchain/musl.blood 'fn changed() -> u32 { 2 }'
+commit_all r50 "edit-musl"
+check_select r50 "musl.blood selects direct_ld, link_exec, musl tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive_core/toolchain/direct_ld_tests.blood
+compiler/drive_core/toolchain/link_exec_tests.blood
+compiler/drive_core/toolchain/musl_tests.blood
+EOF
+put_file r50 compiler/drive_core/toolchain/direct_ld_tests.blood 'test "dl2" {}'
+commit_all r50 "edit-dl-test"
+check_select r50 "direct_ld_tests.blood edit stays direct-only" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive_core/toolchain/direct_ld_tests.blood
+EOF
+
+# 51. Editing any std/sys/*tls_roots* file selects all three tls_roots test suites
+# (POSIX, Darwin, and Windows).
+init_repo r51
+put_file r51 std/sys/tls_roots.blood 'fn tr() -> u32 { 1 }'
+put_file r51 std/sys/darwin_tls_roots.blood 'fn dtr() -> u32 { 1 }'
+put_file r51 std/sys/pal/win/tls_roots.blood 'fn wtr() -> u32 { 1 }'
+put_file r51 std/sys/tls_roots_tests.blood 'test "t" {}'
+put_file r51 std/sys/darwin_tls_roots_tests.blood 'test "dt" {}'
+put_file r51 std/sys/pal/win/tls_roots_tests.blood 'test "wt" {}'
+commit_all r51 base
+for tls_src in std/sys/tls_roots.blood std/sys/darwin_tls_roots.blood std/sys/pal/win/tls_roots.blood; do
+  put_file r51 "$tls_src" 'fn changed() -> u32 { 2 }'
+  commit_all r51 "edit-$tls_src"
+  check_select r51 "$tls_src selects POSIX, Darwin, and Windows tls_roots tests" HEAD~1 HEAD 0 <<'EOF'
+std/sys/darwin_tls_roots_tests.blood
+std/sys/pal/win/tls_roots_tests.blood
+std/sys/tls_roots_tests.blood
 EOF
 done
 

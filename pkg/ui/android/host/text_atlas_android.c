@@ -21,6 +21,10 @@
 #define BLOOD_ATLAS_KEY_ARENA_CAP (1024u * 1024u)
 #define BLOOD_ATLAS_METRICS_CAP   32u
 #define BLOOD_ATLAS_BUCKETS       (2u * (UI_MAX_DRAW_BAND + 1u))
+// Matches `RUN_LOCALE_MAGIC` in `pkg/ui/gpu/encode.blood` ("LOC\0").
+#define BLOOD_ATLAS_LOCALE_MAGIC  0x4c4f4300u
+#define BLOOD_ATLAS_MAX_LOCALES   128u
+#define BLOOD_ATLAS_MAX_LOC_BYTES 64u
 
 static_assert((BLOOD_ATLAS_HASH_CAP & (BLOOD_ATLAS_HASH_CAP - 1u)) == 0u,
               "hash capacity must be a power of two");
@@ -28,8 +32,11 @@ static_assert(BLOOD_ATLAS_MAX_LOAD < BLOOD_ATLAS_HASH_CAP,
               "hash max load must leave at least one empty slot");
 static_assert((BLOOD_ATLAS_METRICS_CAP & (BLOOD_ATLAS_METRICS_CAP - 1u)) == 0u,
               "metrics cache capacity must be a power of two");
-static_assert(BLOOD_ANDROID_ATLAS_MAX_KEY_BYTES <= BLOOD_ATLAS_KEY_ARENA_CAP,
-              "single key limit must fit within key arena");
+static_assert(BLOOD_ATLAS_MAX_LOC_BYTES <= UINT8_MAX,
+              "locale tag length must fit in uint8_t");
+static_assert(BLOOD_ANDROID_ATLAS_MAX_KEY_BYTES + sizeof(uint32_t) + BLOOD_ATLAS_MAX_LOC_BYTES
+                  <= BLOOD_ATLAS_KEY_ARENA_CAP,
+              "single key with ink and locale must fit within key arena");
 static_assert(BLOOD_ANDROID_ATLAS_MAX_DIM <= UINT16_MAX,
               "atlas dimension must fit in uint16_t entry coordinates");
 
@@ -46,8 +53,16 @@ typedef struct AtlasEntry {
     uint16_t w;
     uint16_t h;
     uint32_t face;
+    uint8_t loc_len;
     bool used;
 } AtlasEntry;
+
+typedef struct LocaleSpan {
+    uint32_t text_off;
+    uint32_t text_len;
+    uint32_t loc_off;
+    uint32_t loc_len;
+} LocaleSpan;
 
 typedef struct MetricsSlot {
     uint16_t size_milli;
@@ -121,7 +136,8 @@ static uint64_t fnv1a_step(uint64_t h, const uint8_t *data, size_t len) {
 }
 
 static uint64_t hash_run_key(uint32_t face, uint16_t size_milli, uint32_t scale_bits,
-                             const uint8_t *text, uint32_t byte_len, uint32_t ink) {
+                             const uint8_t *text, uint32_t byte_len, uint32_t ink,
+                             const uint8_t *locale, uint32_t loc_len) {
     uint8_t hdr[15];
     hdr[0] = (uint8_t)face;
     scale_bits ^= face >> 8;
@@ -131,6 +147,11 @@ static uint64_t hash_run_key(uint32_t face, uint16_t size_milli, uint32_t scale_
     memcpy(hdr + 11, &ink, sizeof(ink));
     uint64_t h = fnv1a_step(14695981039346656037uLL, hdr, sizeof(hdr));
     h = fnv1a_step(h, text, (size_t)byte_len);
+    if (loc_len > 0u) {
+        uint8_t sep[2] = { 0u, (uint8_t)loc_len };
+        h = fnv1a_step(h, sep, sizeof(sep));
+        h = fnv1a_step(h, locale, (size_t)loc_len);
+    }
     return h == 0uLL ? 1uLL : h;
 }
 
@@ -174,20 +195,36 @@ static BloodAndroidTextAtlas *create_atlas(uint32_t dim, float scale,
                                            const BloodAndroidTextSource *src, bool color);
 
 // Return either a matching entry or the insertion slot in this plane.
+// Key arena layout: text[byte_len], optional ink[4] (when ink != 0), optional locale[loc_len].
 static AtlasEntry *find_slot(BloodAndroidTextAtlas *a, uint64_t h, uint32_t face,
                              uint16_t size_milli, const uint8_t *text, uint32_t byte_len,
-                             uint32_t ink) {
+                             uint32_t ink, const uint8_t *locale, uint32_t loc_len) {
     uint32_t idx = (uint32_t)h & BLOOD_ATLAS_HASH_MASK;
+    uint32_t loc_off = byte_len + (ink ? (uint32_t)sizeof(ink) : 0u);
     for (uint32_t probe = 0u; probe < BLOOD_ATLAS_HASH_CAP; ++probe) {
         AtlasEntry *e = &a->entries[(idx + probe) & BLOOD_ATLAS_HASH_MASK];
         if (!e->used) return e;
         if (e->hash == h && e->face == face && e->size_milli == size_milli
-            && e->key_len == byte_len && memcmp(a->key_arena + e->key_off, text, byte_len) == 0
-            && (!ink || memcmp(a->key_arena + e->key_off + byte_len, &ink, sizeof(ink)) == 0)) {
+            && e->key_len == byte_len && e->loc_len == loc_len
+            && memcmp(a->key_arena + e->key_off, text, byte_len) == 0
+            && (!ink || memcmp(a->key_arena + e->key_off + byte_len, &ink, sizeof(ink)) == 0)
+            && (loc_len == 0u
+                || memcmp(a->key_arena + e->key_off + loc_off, locale, loc_len) == 0)) {
             return e;
         }
     }
     return NULL;
+}
+
+static bool atlas_rasterize(const BloodAndroidTextSource *src, const uint8_t *text,
+                            uint32_t byte_len, float size_pt, uint32_t face,
+                            const uint8_t *locale, uint32_t loc_len,
+                            float scale, uint32_t ink, BloodAndroidTextBitmap *out) {
+    if (loc_len > 0u && src->rasterize_locale != NULL) {
+        return src->rasterize_locale(
+            src->ctx, text, byte_len, size_pt, face, locale, loc_len, scale, ink, out);
+    }
+    return src->rasterize(src->ctx, text, byte_len, size_pt, face, scale, ink, out);
 }
 
 static bool plane_has_key_room(const BloodAndroidTextAtlas *a, const AtlasEntry *empty,
@@ -198,14 +235,20 @@ static bool plane_has_key_room(const BloodAndroidTextAtlas *a, const AtlasEntry 
 }
 
 static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face, uint16_t size_milli,
-                                        const uint8_t *text, uint32_t byte_len, const uint8_t rgba[4],
+                                        const uint8_t *text, uint32_t byte_len,
+                                        const uint8_t *locale, uint32_t loc_len,
+                                        const uint8_t rgba[4],
                                         const AtlasEntry **out_entry, BloodAndroidTextAtlas **plane) {
+    if (locale == NULL || loc_len > BLOOD_ATLAS_MAX_LOC_BYTES) {
+        locale = NULL;
+        loc_len = 0u;
+    }
     uint32_t ink = 0xff000000u | ((uint32_t)rgba[0] << 16) | ((uint32_t)rgba[1] << 8) | rgba[2];
     // Let Android apply its foreground-dependent glyph coverage when blending in sRGB.
     uint32_t mask_ink = a->src.encoded ? ink : 0u;
     uint32_t paint = a->src.encoded ? ink : UINT32_MAX;
-    uint64_t h = hash_run_key(face, size_milli, a->scale_bits, text, byte_len, mask_ink);
-    AtlasEntry *empty = find_slot(a, h, face, size_milli, text, byte_len, mask_ink);
+    uint64_t h = hash_run_key(face, size_milli, a->scale_bits, text, byte_len, mask_ink, locale, loc_len);
+    AtlasEntry *empty = find_slot(a, h, face, size_milli, text, byte_len, mask_ink, locale, loc_len);
     if (empty && empty->used) {
         *out_entry = empty;
         return LOOKUP_OK;
@@ -214,9 +257,9 @@ static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face,
     AtlasEntry *colored = NULL;
     if (a->color) {
         if (!a->src.encoded) {
-            color_h = hash_run_key(face, size_milli, a->scale_bits, text, byte_len, ink);
+            color_h = hash_run_key(face, size_milli, a->scale_bits, text, byte_len, ink, locale, loc_len);
         }
-        colored = find_slot(a->color, color_h, face, size_milli, text, byte_len, ink);
+        colored = find_slot(a->color, color_h, face, size_milli, text, byte_len, ink, locale, loc_len);
         if (colored && colored->used) {
             *out_entry = colored;
             *plane = a->color;
@@ -225,14 +268,14 @@ static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face,
     }
 
     // Avoid rasterizing a miss only to discard it when the table or key arena is full.
-    uint32_t mask_key_size = byte_len + (a->src.encoded ? (uint32_t)sizeof(ink) : 0u);
+    uint32_t mask_key_size = byte_len + (a->src.encoded ? (uint32_t)sizeof(ink) : 0u) + loc_len;
     if (!plane_has_key_room(a, empty, mask_key_size)) {
         return LOOKUP_FULL;
     }
 
     BloodAndroidTextBitmap bmp = {0};
     float size_pt = (float)size_milli / 16.0f;
-    if (!a->src.rasterize(a->src.ctx, text, byte_len, size_pt, face, a->scale, paint, &bmp)) {
+    if (!atlas_rasterize(&a->src, text, byte_len, size_pt, face, locale, loc_len, a->scale, paint, &bmp)) {
         return LOOKUP_SKIP;
     }
     // Keep the shaped line intact when it includes a color glyph.
@@ -248,22 +291,22 @@ static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face,
                 return LOOKUP_SKIP;
             }
             if (!a->src.encoded) {
-                color_h = hash_run_key(face, size_milli, a->scale_bits, text, byte_len, ink);
+                color_h = hash_run_key(face, size_milli, a->scale_bits, text, byte_len, ink, locale, loc_len);
             }
-            colored = find_slot(a->color, color_h, face, size_milli, text, byte_len, ink);
+            colored = find_slot(a->color, color_h, face, size_milli, text, byte_len, ink, locale, loc_len);
         }
         a = a->color;
         *plane = a;
         empty = colored;
         h = color_h;
-        key_size = byte_len + (uint32_t)sizeof(ink);
+        key_size = byte_len + (uint32_t)sizeof(ink) + loc_len;
         if (!plane_has_key_room(a, empty, key_size)) {
             a->src.free_bitmap(&bmp);
             return LOOKUP_FULL;
         }
         if (ink != paint || a->scale != probe_scale) {
             a->src.free_bitmap(&bmp);
-            if (!a->src.rasterize(a->src.ctx, text, byte_len, size_pt, face, a->scale, ink, &bmp)) {
+            if (!atlas_rasterize(&a->src, text, byte_len, size_pt, face, locale, loc_len, a->scale, ink, &bmp)) {
                 return LOOKUP_SKIP;
             }
         }
@@ -303,8 +346,13 @@ static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face,
     }
 
     uint32_t key_off = a->key_used;
+    uint32_t tail_off = key_off + byte_len;
     memcpy(a->key_arena + key_off, text, (size_t)byte_len);
-    if (keyed) memcpy(a->key_arena + key_off + byte_len, &ink, sizeof(ink));
+    if (keyed) {
+        memcpy(a->key_arena + tail_off, &ink, sizeof(ink));
+        tail_off += (uint32_t)sizeof(ink);
+    }
+    if (loc_len > 0u) memcpy(a->key_arena + tail_off, locale, (size_t)loc_len);
     a->key_used = key_off + key_size;
 
     *empty = (AtlasEntry){
@@ -312,7 +360,7 @@ static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face,
         .offset_x = bmp.offset_x, .baseline_y = bmp.baseline_y, .advance_dp = bmp.advance_dp,
         .size_milli = size_milli,
         .x = (uint16_t)ax, .y = (uint16_t)ay, .w = (uint16_t)bmp.width, .h = (uint16_t)bmp.height,
-        .face = face, .used = true,
+        .face = face, .loc_len = (uint8_t)loc_len, .used = true,
     };
     a->entry_count++;
 
@@ -366,12 +414,31 @@ static bool ensure_order_cap(BloodAndroidTextAtlas *a, uint32_t need) {
     return true;
 }
 
-static void sort_runs_by_layer_band(const TextRun *runs, uint32_t scan_n, uint32_t *order) {
+static uint32_t sort_runs_by_layer_band(const TextRun *runs, uint32_t scan_n, uint64_t text_len,
+                                        uint32_t *order, LocaleSpan *spans) {
     uint32_t counts[BLOOD_ATLAS_BUCKETS];
     memset(counts, 0, sizeof(counts));
+    uint32_t span_n = 0u;
     for (uint32_t i = 0u; i < scan_n; ++i) {
-        uint32_t ov = (runs[i].align & UI_RUN_OVERLAY) != 0u ? 1u : 0u;
-        counts[(ov << 8u) | ui_run_band(&runs[i])]++;
+        const TextRun *tr = &runs[i];
+        uint32_t ov = (tr->align & UI_RUN_OVERLAY) != 0u ? 1u : 0u;
+        counts[(ov << 8u) | ui_run_band(tr)]++;
+        if (tr->size_milli == 0u && tr->rgba[3] == 0u && tr->align == 0u && tr->face == 0u
+            && tr->byte_len > 0u && tr->byte_len <= BLOOD_ATLAS_MAX_LOC_BYTES
+            && span_n < BLOOD_ATLAS_MAX_LOCALES) {
+            uint32_t meta[4];
+            memcpy(meta, &tr->clip, sizeof(meta));
+            if (meta[0] == BLOOD_ATLAS_LOCALE_MAGIC && meta[3] == 0u && meta[2] > 0u
+                && (uint64_t)tr->byte_off <= text_len
+                && (uint64_t)tr->byte_len <= text_len - (uint64_t)tr->byte_off
+                && (uint64_t)meta[1] <= text_len
+                && (uint64_t)meta[2] <= text_len - (uint64_t)meta[1]) {
+                spans[span_n++] = (LocaleSpan){
+                    .text_off = meta[1], .text_len = meta[2],
+                    .loc_off = tr->byte_off, .loc_len = tr->byte_len,
+                };
+            }
+        }
     }
     uint32_t acc = 0u;
     for (uint32_t b = 0u; b < BLOOD_ATLAS_BUCKETS; ++b) {
@@ -383,6 +450,7 @@ static void sort_runs_by_layer_band(const TextRun *runs, uint32_t scan_n, uint32
         uint32_t ov = (runs[i].align & UI_RUN_OVERLAY) != 0u ? 1u : 0u;
         order[counts[(ov << 8u) | ui_run_band(&runs[i])]++] = i;
     }
+    return span_n;
 }
 
 static bool resolve_run_clip(const TextRun *tr, const ClipRect *clips, uint32_t fb_cn,
@@ -600,7 +668,8 @@ bool blood_android_text_atlas_shape(
 
     uint32_t scan_n = run_count;
     if (!ensure_order_cap(a, scan_n)) return false;
-    sort_runs_by_layer_band(runs, scan_n, a->order);
+    LocaleSpan spans[BLOOD_ATLAS_MAX_LOCALES];
+    uint32_t span_n = sort_runs_by_layer_band(runs, scan_n, text_len, a->order, spans);
 
     uint32_t fb_cn = (clips == NULL) ? 0u : (clip_count > UI_CLIP_CAP ? UI_CLIP_CAP : clip_count);
     float sc = a->scale;
@@ -654,10 +723,24 @@ restart:
             memcpy(&style, (const uint8_t *)&tr->clip + sizeof(uint32_t), sizeof(style));
             face_slot |= style & 0x7ff00u;
         }
+        const uint8_t *loc = NULL;
+        uint32_t loc_len = 0u;
+        if (span_n > 0u) {
+            uint64_t run_end = (uint64_t)byte_off + (uint64_t)byte_len;
+            for (uint32_t s = 0u; s < span_n; ++s) {
+                uint64_t span_end = (uint64_t)spans[s].text_off + (uint64_t)spans[s].text_len;
+                if (byte_off >= spans[s].text_off && run_end <= span_end) {
+                    loc = text_bytes + spans[s].loc_off;
+                    loc_len = spans[s].loc_len;
+                    break;
+                }
+            }
+        }
         const AtlasEntry *entry = NULL;
         BloodAndroidTextAtlas *plane = a;
         LookupStatus st = atlas_get_or_insert(
-            a, face_slot, size_milli, text_bytes + byte_off, byte_len, tr->rgba, &entry, &plane);
+            a, face_slot, size_milli, text_bytes + byte_off, byte_len,
+            loc, loc_len, tr->rgba, &entry, &plane);
         if (st == LOOKUP_FULL) {
             bool *allow_reset = plane == a ? &reset_mask : &reset_color;
             // If the visible lines alone fill a fresh color plane, repack at

@@ -100,6 +100,7 @@ typedef enum FakeKind {
     FK_INT_ARRAY,
     FK_FLOAT_ARRAY,
     FK_XFERMODE,
+    FK_LOCALE_LIST,
 } FakeKind;
 
 typedef enum FakeMethod {
@@ -126,6 +127,10 @@ typedef enum FakeMethod {
     FM_CANVAS_DRAW_TEXT,
     FM_PAINT_SET_XFERMODE,
     FM_XFERMODE_INIT,
+    FM_PAINT_SET_TEXT_LOCALES,
+    FM_LL_FOR_TAGS,
+    FM_LL_GET_DEFAULT,
+    FM_LL_SIZE,
 } FakeMethod;
 
 typedef enum FakeField {
@@ -153,9 +158,10 @@ struct FakeObject {
         struct { jint left, top, right, bottom; } rect;
         struct { jint width, height; jint *pixels; bool recycled; } bitmap;
         struct { FakeObject *bitmap; } canvas;
-        struct { jsize len; } string;
+        struct { jsize len; char ascii[80]; } string;
         struct { jsize len; jint *values; } array;
         struct { jsize len; jfloat *values; } farray;
+        struct { jint size; char tag[80]; } locales;
     } as;
 };
 
@@ -173,7 +179,15 @@ static FakeObject g_argb_config = { .kind = FK_CONFIG, .immortal = true };
 static FakeObject g_pd_mode_class = { .kind = FK_CLASS, .immortal = true };
 static FakeObject g_pd_xfer_class = { .kind = FK_CLASS, .immortal = true };
 static FakeObject g_pd_clear = { .kind = FK_CONFIG, .immortal = true };
+static FakeObject g_locale_list_class = { .kind = FK_CLASS, .immortal = true };
 static FakeObject *g_fake_paint = NULL;
+static int g_ll_find_calls = 0;
+static int g_ll_for_tags_calls = 0;
+static int g_ll_get_default_calls = 0;
+static int g_set_locales_calls = 0;
+static bool g_ll_throw_next = false;
+static bool g_ll_empty_next = false;
+static char g_active_locale[80] = "default";
 static JNIEnv g_fake_env;
 static jint g_created_paint_flags = 0;
 static jint g_bounds_left = 0;
@@ -242,14 +256,25 @@ static jclass fake_FindClass(JNIEnv *env, const char *name) {
     if (strcmp(name, "android/graphics/Canvas") == 0) return &g_canvas_class;
     if (strcmp(name, "android/graphics/PorterDuff$Mode") == 0) return &g_pd_mode_class;
     if (strcmp(name, "android/graphics/PorterDuffXfermode") == 0) return &g_pd_xfer_class;
+    if (strcmp(name, "android/os/LocaleList") == 0) {
+        g_ll_find_calls++;
+        return &g_locale_list_class;
+    }
     return NULL;
 }
 
 static jstring fake_NewString(JNIEnv *env, const jchar *chars, jsize len) {
     (void)env;
-    (void)chars;
     FakeObject *s = fake_new(FK_STRING);
-    if (s != NULL) s->as.string.len = len;
+    if (s != NULL) {
+        s->as.string.len = len;
+        jsize copy = len < (jsize)(sizeof(s->as.string.ascii) - 1u)
+            ? len : (jsize)(sizeof(s->as.string.ascii) - 1u);
+        for (jsize i = 0; i < copy; ++i) {
+            s->as.string.ascii[i] = chars[i] < 0x80u ? (char)chars[i] : '?';
+        }
+        s->as.string.ascii[copy] = '\0';
+    }
     return s;
 }
 
@@ -279,14 +304,27 @@ static jmethodID fake_GetMethodID(
     else if (strcmp(name, "drawRect") == 0) id = FM_CANVAS_DRAW_RECT;
     else if (strcmp(name, "drawText") == 0) id = FM_CANVAS_DRAW_TEXT;
     else if (strcmp(name, "setXfermode") == 0) id = FM_PAINT_SET_XFERMODE;
+    else if (strcmp(name, "setTextLocales") == 0
+             && strcmp(sig, "(Landroid/os/LocaleList;)V") == 0) id = FM_PAINT_SET_TEXT_LOCALES;
+    else if (strcmp(name, "size") == 0 && cls == &g_locale_list_class
+             && strcmp(sig, "()I") == 0) id = FM_LL_SIZE;
     return (jmethodID)(uintptr_t)id;
 }
 
 static jmethodID fake_GetStaticMethodID(
     JNIEnv *env, jclass cls, const char *name, const char *sig) {
     (void)env;
-    (void)cls;
-    (void)name;
+    if (cls == &g_locale_list_class) {
+        if (strcmp(name, "forLanguageTags") == 0
+            && strcmp(sig, "(Ljava/lang/String;)Landroid/os/LocaleList;") == 0) {
+            return (jmethodID)(uintptr_t)FM_LL_FOR_TAGS;
+        }
+        if (strcmp(name, "getDefault") == 0
+            && strcmp(sig, "()Landroid/os/LocaleList;") == 0) {
+            return (jmethodID)(uintptr_t)FM_LL_GET_DEFAULT;
+        }
+        return NULL;
+    }
     FakeMethod id = strcmp(sig, "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;") == 0
         ? FM_BITMAP_CREATE
         : (strstr(sig, "Ljava/lang/String;") != NULL ? FM_TYPEFACE_CREATE_FAMILY : FM_TYPEFACE_CREATE_WEIGHT);
@@ -394,6 +432,30 @@ static jobject fake_CallStaticObjectMethod(JNIEnv *env, jclass cls, jmethodID mi
                 o = NULL;
             }
         }
+    } else if ((FakeMethod)(uintptr_t)mid == FM_LL_FOR_TAGS) {
+        FakeObject *tag = va_arg(ap, FakeObject *);
+        if (g_pending_exc) g_call_with_exc++;
+        g_ll_for_tags_calls++;
+        if (g_ll_throw_next) {
+            g_ll_throw_next = false;
+            g_pending_exc = true;
+        } else {
+            o = fake_new(FK_LOCALE_LIST);
+            if (o != NULL) {
+                o->as.locales.size = g_ll_empty_next ? 0 : 1;
+                g_ll_empty_next = false;
+                snprintf(o->as.locales.tag, sizeof(o->as.locales.tag), "%s",
+                         tag != NULL ? tag->as.string.ascii : "");
+            }
+        }
+    } else if ((FakeMethod)(uintptr_t)mid == FM_LL_GET_DEFAULT) {
+        if (g_pending_exc) g_call_with_exc++;
+        g_ll_get_default_calls++;
+        o = fake_new(FK_LOCALE_LIST);
+        if (o != NULL) {
+            o->as.locales.size = 1;
+            snprintf(o->as.locales.tag, sizeof(o->as.locales.tag), "default");
+        }
     } else {
         o = fake_new(FK_TYPEFACE);
     }
@@ -478,6 +540,16 @@ static void fake_CallVoidMethod(JNIEnv *env, jobject obj, jmethodID mid, ...) {
         case FM_PAINT_SET_TEXT_SIZE:
             obj->as.paint.size = (float)va_arg(ap, double);
             break;
+        case FM_PAINT_SET_TEXT_LOCALES: {
+            FakeObject *ll = va_arg(ap, FakeObject *);
+            g_set_locales_calls++;
+            if (ll == NULL || ll->kind != FK_LOCALE_LIST || ll->as.locales.size <= 0) {
+                g_pending_exc = true;
+            } else {
+                snprintf(g_active_locale, sizeof(g_active_locale), "%s", ll->as.locales.tag);
+            }
+            break;
+        }
         case FM_PAINT_GET_TEXT_BOUNDS: {
             FakeObject *string = va_arg(ap, FakeObject *);
             (void)va_arg(ap, jint);
@@ -611,6 +683,10 @@ static void fake_GetIntArrayRegion(
 
 static jint fake_CallIntMethod(JNIEnv *env, jobject obj, jmethodID mid, ...) {
     (void)env;
+    if (g_pending_exc) g_call_with_exc++;
+    if ((FakeMethod)(uintptr_t)mid == FM_LL_SIZE) {
+        return (obj != NULL && obj->kind == FK_LOCALE_LIST) ? obj->as.locales.size : 0;
+    }
     if ((FakeMethod)(uintptr_t)mid != FM_PAINT_GET_TEXT_WIDTHS) return 0;
     va_list ap;
     va_start(ap, mid);
@@ -854,9 +930,11 @@ static int run_android_text_tests(void) {
 
 typedef struct AtlasFakeCtx {
     uint32_t raster_calls;
+    uint32_t locale_raster_calls;
     uint32_t metrics_calls;
     uint32_t w, h;
     bool color;
+    char last_locale[80];
 } AtlasFakeCtx;
 
 static bool atlas_fake_rasterize(
@@ -883,6 +961,30 @@ static bool atlas_fake_rasterize(
         out->argb = NULL;
     }
     return true;
+}
+
+static bool atlas_fake_rasterize_locale(
+    void *ctx, const uint8_t *text, uint64_t text_len, float size_pt,
+    uint32_t face, const uint8_t *locale, uint64_t locale_len,
+    float scale, uint32_t ink, BloodAndroidTextBitmap *out) {
+    AtlasFakeCtx *fc = (AtlasFakeCtx *)ctx;
+    fc->locale_raster_calls++;
+    size_t n = locale_len < sizeof(fc->last_locale) - 1u
+        ? (size_t)locale_len : sizeof(fc->last_locale) - 1u;
+    memcpy(fc->last_locale, locale, n);
+    fc->last_locale[n] = '\0';
+    return atlas_fake_rasterize(ctx, text, text_len, size_pt, face, scale, ink, out);
+}
+
+static TextRun make_locale_marker(uint32_t text_off, uint32_t text_len,
+                                  uint32_t loc_off, uint32_t loc_len) {
+    TextRun tr;
+    memset(&tr, 0, sizeof(tr));
+    uint32_t meta[4] = { BLOOD_ATLAS_LOCALE_MAGIC, text_off, text_len, 0u };
+    memcpy(&tr.clip, meta, sizeof(meta));
+    tr.byte_off = loc_off;
+    tr.byte_len = loc_len;
+    return tr;
 }
 
 static bool atlas_fake_metrics(void *ctx, float size_pt, uint32_t face, float out[4]) {
@@ -1020,10 +1122,10 @@ static int run_text_atlas_perf_tests(void) {
 
     // 1. hash_run_key mixes 24-bit ink.
     const uint8_t word[] = "hello";
-    uint64_t h0 = hash_run_key(0u, 224u, 0x3f800000u, word, 5u, 0u);
-    uint64_t hr = hash_run_key(0u, 224u, 0x3f800000u, word, 5u, 0xffff0000u);
-    uint64_t hg = hash_run_key(0u, 224u, 0x3f800000u, word, 5u, 0xff00ff00u);
-    uint64_t hb = hash_run_key(0u, 224u, 0x3f800000u, word, 5u, 0xff0000ffu);
+    uint64_t h0 = hash_run_key(0u, 224u, 0x3f800000u, word, 5u, 0u, NULL, 0u);
+    uint64_t hr = hash_run_key(0u, 224u, 0x3f800000u, word, 5u, 0xffff0000u, NULL, 0u);
+    uint64_t hg = hash_run_key(0u, 224u, 0x3f800000u, word, 5u, 0xff00ff00u, NULL, 0u);
+    uint64_t hb = hash_run_key(0u, 224u, 0x3f800000u, word, 5u, 0xff0000ffu, NULL, 0u);
     CHECK(h0 != hr && hr != hg && hg != hb && hr != hb);
 
     // 2. Tight dirty rect: initial, single insert, second insert on same shelf, union, clear_plane.
@@ -1058,10 +1160,10 @@ static int run_text_atlas_perf_tests(void) {
     TextRun cpair[2] = { cr, cg };
     CHECK(blood_android_text_atlas_shape(a, cpair, 2u, buf, 6u, NULL, 0u, q, 3u, &bn, &on) && bn == 2u);
     CHECK(q[0].uv[0] != q[1].uv[0]);
-    const AtlasEntry *er = find_slot(a, hash_run_key(0u, 224u, a->scale_bits, buf, 2u, 0xffff0000u),
-                                     0u, 224u, buf, 2u, 0xffff0000u);
-    const AtlasEntry *eg = find_slot(a, hash_run_key(0u, 224u, a->scale_bits, buf, 2u, 0xff00ff00u),
-                                     0u, 224u, buf, 2u, 0xff00ff00u);
+    const AtlasEntry *er = find_slot(a, hash_run_key(0u, 224u, a->scale_bits, buf, 2u, 0xffff0000u, NULL, 0u),
+                                     0u, 224u, buf, 2u, 0xffff0000u, NULL, 0u);
+    const AtlasEntry *eg = find_slot(a, hash_run_key(0u, 224u, a->scale_bits, buf, 2u, 0xff00ff00u, NULL, 0u),
+                                     0u, 224u, buf, 2u, 0xff00ff00u, NULL, 0u);
     CHECK(er && er->used && eg && eg->used && er->hash != eg->hash);
     (void)blood_android_text_atlas_take_dirty_rect(a, NULL, NULL, NULL, NULL);
 
@@ -1072,13 +1174,13 @@ static int run_text_atlas_perf_tests(void) {
     BloodAndroidTextAtlas *out_p = a;
     const uint8_t white[4] = { 255u, 255u, 255u, 255u };
     a->entry_count = BLOOD_ATLAS_MAX_LOAD;
-    CHECK(atlas_get_or_insert(a, 0u, 224u, (const uint8_t *)"zz", 2u, white, &out_e, &out_p) == LOOKUP_FULL);
+    CHECK(atlas_get_or_insert(a, 0u, 224u, (const uint8_t *)"zz", 2u, NULL, 0u, white, &out_e, &out_p) == LOOKUP_FULL);
     CHECK(fc.raster_calls == raster_before);
     a->entry_count = saved_count;
 
     uint32_t saved_key_used = a->key_used;
     a->key_used = a->key_cap - 5u; // encoded key needs 2 + 4 = 6 bytes
-    CHECK(atlas_get_or_insert(a, 0u, 224u, (const uint8_t *)"zz", 2u, white, &out_e, &out_p) == LOOKUP_FULL);
+    CHECK(atlas_get_or_insert(a, 0u, 224u, (const uint8_t *)"zz", 2u, NULL, 0u, white, &out_e, &out_p) == LOOKUP_FULL);
     CHECK(fc.raster_calls == raster_before);
 
     // 4. In shape(), LOOKUP_FULL clears plane, rasterizes only once, keeps metrics cache,
@@ -1129,7 +1231,7 @@ static int run_text_atlas_perf_tests(void) {
     cp->entry_count = BLOOD_ATLAS_MAX_LOAD;
     const uint8_t blue[4] = { 10u, 10u, 200u, 255u };
     out_p = a;
-    CHECK(atlas_get_or_insert(a, 0u, 224u, buf, 2u, blue, &out_e, &out_p) == LOOKUP_FULL);
+    CHECK(atlas_get_or_insert(a, 0u, 224u, buf, 2u, NULL, 0u, blue, &out_e, &out_p) == LOOKUP_FULL);
     CHECK(out_p == cp && fc.raster_calls == raster_before + 1u);
     // Clearing color plane leaves it non-dirty until the next insert, which is full-width.
     clear_plane(cp);
@@ -1141,10 +1243,202 @@ static int run_text_atlas_perf_tests(void) {
     blood_android_text_atlas_destroy(a);
     return 0;
 }
+static int run_text_locale_tests(void) {
+    // 1. All prior tests were untagged: zero LocaleList / setTextLocales JNI calls.
+    CHECK(g_ll_find_calls == 0);
+    CHECK(g_ll_for_tags_calls == 0);
+    CHECK(g_ll_get_default_calls == 0);
+    CHECK(g_set_locales_calls == 0);
+
+    BloodAndroidText *t = blood_android_text_create(&g_fake_vm);
+    CHECK(t != NULL);
+    BloodAndroidTextBitmap bmp = {0};
+    const uint8_t cjk[] = "\xe8\xaa\x9e"; // U+8A9E
+    float fm[4] = {0};
+
+    // Untagged create/measure/metrics/rasterize stay at zero locale JNI calls.
+    CHECK(blood_android_text_measure(t, cjk, 3u, 16.0f, 0u, NULL, 0u) > 0.0f);
+    CHECK(blood_android_text_font_metrics(t, 16.0f, 0u, fm));
+    CHECK(blood_android_text_rasterize(t, cjk, 3u, 16.0f, 0u, NULL, 0u, 1.0f, UINT32_MAX, &bmp));
+    blood_android_text_free_bitmap(&bmp);
+    CHECK(g_ll_find_calls == 0 && g_set_locales_calls == 0);
+
+    // NULL locale with non-zero length fails closed.
+    CHECK(!blood_android_text_rasterize_locale(
+        t, cjk, 3u, 16.0f, 0u, NULL, 0u, NULL, 2u, 1.0f, UINT32_MAX, &bmp));
+
+    // 2. First "ja" run resolves IDs once, creates LocaleList once, and sets it.
+    CHECK(blood_android_text_rasterize_locale(
+        t, cjk, 3u, 16.0f, 0u, NULL, 0u, (const uint8_t *)"ja", 2u, 1.0f, UINT32_MAX, &bmp));
+    blood_android_text_free_bitmap(&bmp);
+    CHECK(g_ll_find_calls == 1 && g_ll_for_tags_calls == 1 && g_set_locales_calls == 1);
+    CHECK(strcmp(g_active_locale, "ja") == 0);
+
+    // Repeat "ja" run hits active slot with zero extra JNI calls.
+    CHECK(blood_android_text_rasterize_locale(
+        t, cjk, 3u, 16.0f, 0u, NULL, 0u, (const uint8_t *)"ja", 2u, 1.0f, UINT32_MAX, &bmp));
+    blood_android_text_free_bitmap(&bmp);
+    CHECK(g_ll_for_tags_calls == 1 && g_set_locales_calls == 1);
+
+    // 3. Switch to "zh-Hans", then back to cached "ja".
+    CHECK(blood_android_text_rasterize_locale(
+        t, cjk, 3u, 16.0f, 0u, NULL, 0u, (const uint8_t *)"zh-Hans", 7u, 1.0f, UINT32_MAX, &bmp));
+    blood_android_text_free_bitmap(&bmp);
+    CHECK(g_ll_for_tags_calls == 2 && g_set_locales_calls == 2);
+    CHECK(strcmp(g_active_locale, "zh-Hans") == 0);
+
+    CHECK(blood_android_text_rasterize_locale(
+        t, cjk, 3u, 16.0f, 0u, NULL, 0u, (const uint8_t *)"ja", 2u, 1.0f, UINT32_MAX, &bmp));
+    blood_android_text_free_bitmap(&bmp);
+    CHECK(g_ll_for_tags_calls == 2 && g_set_locales_calls == 3);
+    CHECK(strcmp(g_active_locale, "ja") == 0);
+
+    // 4. Subsequent uncached measure restores default once; following default calls do zero.
+    CHECK(blood_android_text_measure(t, (const uint8_t *)"hi", 2u, 16.0f, 0u, NULL, 0u) > 0.0f);
+    CHECK(g_ll_get_default_calls == 1 && g_set_locales_calls == 4);
+    CHECK(strcmp(g_active_locale, "default") == 0);
+    CHECK(blood_android_text_font_metrics(t, 18.0f, 0u, fm));
+    CHECK(blood_android_text_rasterize(t, cjk, 3u, 16.0f, 0u, NULL, 0u, 1.0f, UINT32_MAX, &bmp));
+    blood_android_text_free_bitmap(&bmp);
+    CHECK(g_ll_get_default_calls == 1 && g_set_locales_calls == 4);
+
+    // 5. Throwing or empty forLanguageTags, NUL, and overlong tags clear exceptions and restore default.
+    CHECK(blood_android_text_rasterize_locale(
+        t, cjk, 3u, 16.0f, 0u, NULL, 0u, (const uint8_t *)"ja", 2u, 1.0f, UINT32_MAX, &bmp));
+    blood_android_text_free_bitmap(&bmp);
+    g_ll_throw_next = true;
+    CHECK(blood_android_text_rasterize_locale(
+        t, cjk, 3u, 16.0f, 0u, NULL, 0u, (const uint8_t *)"bad-1", 5u, 1.0f, UINT32_MAX, &bmp));
+    blood_android_text_free_bitmap(&bmp);
+    CHECK(!g_pending_exc && strcmp(g_active_locale, "default") == 0);
+
+    CHECK(blood_android_text_rasterize_locale(
+        t, cjk, 3u, 16.0f, 0u, NULL, 0u, (const uint8_t *)"ja", 2u, 1.0f, UINT32_MAX, &bmp));
+    blood_android_text_free_bitmap(&bmp);
+    g_ll_empty_next = true;
+    CHECK(blood_android_text_rasterize_locale(
+        t, cjk, 3u, 16.0f, 0u, NULL, 0u, (const uint8_t *)"bad-2", 5u, 1.0f, UINT32_MAX, &bmp));
+    blood_android_text_free_bitmap(&bmp);
+    CHECK(!g_pending_exc && strcmp(g_active_locale, "default") == 0);
+
+    uint8_t long_tag[BLOOD_TEXT_MAX_LOCALE_BYTES + 1u];
+    memset(long_tag, 'a', sizeof(long_tag));
+    int tags_before = g_ll_for_tags_calls;
+    CHECK(blood_android_text_rasterize_locale(
+        t, cjk, 3u, 16.0f, 0u, NULL, 0u, (const uint8_t *)"ja\0x", 4u, 1.0f, UINT32_MAX, &bmp));
+    blood_android_text_free_bitmap(&bmp);
+    CHECK(blood_android_text_rasterize_locale(
+        t, cjk, 3u, 16.0f, 0u, NULL, 0u, long_tag, sizeof(long_tag), 1.0f, UINT32_MAX, &bmp));
+    blood_android_text_free_bitmap(&bmp);
+    const char *const bad_tags[] = { "ja\xc3\xa9", "en_US", "ja JP", "-ja", "ja-", ",ja", "ja," };
+    for (size_t i = 0u; i < sizeof(bad_tags) / sizeof(bad_tags[0]); ++i) {
+        CHECK(blood_android_text_rasterize_locale(
+            t, cjk, 3u, 16.0f, 0u, NULL, 0u, (const uint8_t *)"ja", 2u, 1.0f, UINT32_MAX, &bmp));
+        blood_android_text_free_bitmap(&bmp);
+        CHECK(blood_android_text_rasterize_locale(
+            t, cjk, 3u, 16.0f, 0u, NULL, 0u,
+            (const uint8_t *)bad_tags[i], (uint64_t)strlen(bad_tags[i]),
+            1.0f, UINT32_MAX, &bmp));
+        blood_android_text_free_bitmap(&bmp);
+        CHECK(strcmp(g_active_locale, "default") == 0);
+    }
+    CHECK(g_ll_for_tags_calls == tags_before);
+
+    // 6. Evict past BLOOD_TEXT_LOCALE_SLOTS and verify destroy with pending exception releases all refs.
+    for (uint32_t i = 0u; i < BLOOD_TEXT_LOCALE_SLOTS + 6u; ++i) {
+        char tag[16];
+        int n = snprintf(tag, sizeof(tag), "en-x-%u", i);
+        CHECK(blood_android_text_rasterize_locale(
+            t, cjk, 3u, 16.0f, 0u, NULL, 0u, (const uint8_t *)tag, (uint64_t)n, 1.0f, UINT32_MAX, &bmp));
+        blood_android_text_free_bitmap(&bmp);
+    }
+    g_pending_exc = true;
+    blood_android_text_destroy(t);
+    CHECK(g_pending_exc == true);
+    CHECK(g_call_with_exc == 0);
+    g_pending_exc = false;
+    CHECK(g_live_objects == 0);
+
+    // 7. Atlas keys same text separately for ja, zh-Hans, and default (mask + color planes),
+    //    and matches wrapped sub-runs inside a marker's byte span without emitting marker quads.
+    AtlasFakeCtx fc = { .w = 10u, .h = 12u };
+    BloodAndroidTextSource src = {
+        .ctx = &fc,
+        .rasterize = atlas_fake_rasterize,
+        .font_metrics = atlas_fake_metrics,
+        .free_bitmap = blood_android_text_free_bitmap,
+        .encoded = true,
+        .rasterize_locale = atlas_fake_rasterize_locale,
+    };
+    BloodAndroidTextAtlas *a = blood_android_text_atlas_create(256u, 1.0f, &src);
+    CHECK(a != NULL);
+    // [0..3) "語" (ja), [3..6) "語" (zh-Hans), [6..9) "語" (default), [9..11) "ja", [11..18) "zh-Hans", [18..24) "本語" (ja)
+    const uint8_t buf[] = "\xe8\xaa\x9e\xe8\xaa\x9e\xe8\xaa\x9e" "ja" "zh-Hans" "\xe6\x9c\xac\xe8\xaa\x9e";
+    const uint64_t blen = sizeof(buf) - 1u;
+    TextRun runs[5] = {
+        make_locale_marker(0u, 3u, 9u, 2u),
+        make_test_run(0u, 3u, 256u, 0u, 0u, 0u),
+        make_locale_marker(3u, 3u, 11u, 7u),
+        make_test_run(3u, 3u, 256u, 0u, 0u, 0u),
+        make_test_run(6u, 3u, 256u, 0u, 0u, 0u),
+    };
+    BloodAndroidTextQuad q[5];
+    uint32_t bn = 0u, on = 0u;
+    CHECK(blood_android_text_atlas_shape(a, runs, 5u, buf, blen, NULL, 0u, q, 5u, &bn, &on));
+    CHECK(bn == 3u && on == 0u);
+    CHECK(fc.raster_calls == 3u && fc.locale_raster_calls == 2u);
+    CHECK(q[0].uv[0] != q[1].uv[0] && q[1].uv[0] != q[2].uv[0] && q[0].uv[0] != q[2].uv[0]);
+
+    // Repeat frame hits all 3 entries with zero new rasterizations.
+    CHECK(blood_android_text_atlas_shape(a, runs, 5u, buf, blen, NULL, 0u, q, 5u, &bn, &on));
+    CHECK(bn == 3u && fc.raster_calls == 3u);
+
+    // Wrapped sub-run [21..24) ("語") inside marker [18..24) ("ja") inherits "ja" and hits q[0]'s slot.
+    TextRun sub[2] = {
+        make_locale_marker(18u, 6u, 9u, 2u),
+        make_test_run(21u, 3u, 256u, 0u, 0u, 0u),
+    };
+    BloodAndroidTextQuad sq[2];
+    CHECK(blood_android_text_atlas_shape(a, sub, 2u, buf, blen, NULL, 0u, sq, 2u, &bn, &on));
+    CHECK(bn == 1u && fc.raster_calls == 3u && sq[0].uv[0] == q[0].uv[0]);
+
+    // Out-of-bounds marker is ignored (falls back to default, hits q[2]).
+    TextRun oob[2] = {
+        make_locale_marker(6u, 3u, 99u, 2u),
+        make_test_run(6u, 3u, 256u, 0u, 0u, 0u),
+    };
+    CHECK(blood_android_text_atlas_shape(a, oob, 2u, buf, blen, NULL, 0u, sq, 2u, &bn, &on));
+    CHECK(bn == 1u && fc.raster_calls == 3u && sq[0].uv[0] == q[2].uv[0]);
+
+    // Non-encoded color plane also separates ja vs zh-Hans and forwards locale on re-rasterize.
+    blood_android_text_atlas_set_encoded(a, false);
+    fc.color = true;
+    fc.raster_calls = 0u;
+    fc.locale_raster_calls = 0u;
+    fc.last_locale[0] = '\0';
+    TextRun cruns[4] = {
+        make_locale_marker(0u, 3u, 9u, 2u),
+        make_test_run(0u, 3u, 256u, 200u, 10u, 10u),
+        make_locale_marker(3u, 3u, 11u, 7u),
+        make_test_run(3u, 3u, 256u, 200u, 10u, 10u),
+    };
+    CHECK(blood_android_text_atlas_shape(a, cruns, 4u, buf, blen, NULL, 0u, q, 4u, &bn, &on));
+    CHECK(bn == 2u && q[0].uv[0] != q[1].uv[0]);
+    CHECK(fc.raster_calls == 4u && fc.locale_raster_calls == 4u);
+    CHECK(strcmp(fc.last_locale, "zh-Hans") == 0);
+    // Repeat hits color plane cache.
+    CHECK(blood_android_text_atlas_shape(a, cruns, 4u, buf, blen, NULL, 0u, q, 4u, &bn, &on));
+    CHECK(bn == 2u && fc.raster_calls == 4u);
+
+    blood_android_text_atlas_destroy(a);
+    return 0;
+}
+
 int main(void) {
     if (run_android_text_tests() != 0) return 1;
     if (run_text_scratch_tests() != 0) return 1;
     if (run_text_atlas_perf_tests() != 0) return 1;
+    if (run_text_locale_tests() != 0) return 1;
     printf("vulkan_android_test[android-text]: ok\n");
     return 0;
 }
@@ -1380,6 +1674,16 @@ bool blood_android_text_font_metrics(
         out[3] = 7.0f;
     }
     return true;
+}
+
+bool blood_android_text_rasterize_locale(
+    BloodAndroidText *t, const uint8_t *text, uint64_t text_len, float size_pt,
+    uint32_t face, const uint8_t *family, uint64_t family_len,
+    const uint8_t *locale, uint64_t locale_len, float scale,
+    uint32_t ink, BloodAndroidTextBitmap *out) {
+    (void)locale; (void)locale_len;
+    return blood_android_text_rasterize(
+        t, text, text_len, size_pt, face, family, family_len, scale, ink, out);
 }
 
 bool blood_android_text_rasterize(

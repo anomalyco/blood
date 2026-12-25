@@ -16,7 +16,7 @@
 #     pkg/http/tls/, compiler/own/, or compiler/prove/, and for any non-test .blood edit
 #     under pkg/verify/.
 #   - Named test exceptions for std/os/ktls* (std/os/ktls_tests.blood), std/sys/*tls_roots*
-#     (std/sys/tls_roots_tests.blood, std/sys/pal/win/tls_roots_tests.blood), non-test
+#     (std/sys/tls_roots_tests.blood, std/sys/darwin_tls_roots_tests.blood, std/sys/pal/win/tls_roots_tests.blood), non-test
 #     .blood edits under std/sync/ (pkg/verify/sync_linear_tests.blood), and
 #     std/tape/shrink.blood (pkg/verify/ shrinker suites: shrink_cursor_tests, verify_tests,
 #     internal_tests, walk_tests, and pbt_tests).
@@ -485,7 +485,7 @@ while IFS= read -r f; do
       pick "pkg/verify/walk_tests.blood"
       pick "pkg/verify/pbt_tests.blood"
       ;;
-    std/sys/*tls_roots*) pick "std/sys/tls_roots_tests.blood"; pick "std/sys/pal/win/tls_roots_tests.blood" ;;
+    std/sys/*tls_roots*) pick "std/sys/tls_roots_tests.blood"; pick "std/sys/darwin_tls_roots_tests.blood"; pick "std/sys/pal/win/tls_roots_tests.blood" ;;
     pkg/tls/*) printf 'pkg/tls/\n' >> "$tmp/prefixes"; expanded=1 ;;
     pkg/http/tls/*) printf 'pkg/http/tls/\n' >> "$tmp/prefixes"; expanded=1 ;;
     compiler/own/*) printf 'compiler/own/\n' >> "$tmp/prefixes"; expanded=1 ;;
@@ -503,6 +503,18 @@ while IFS= read -r f; do
     compiler/drive/cli_guide.blood) pick "compiler/drive/cli/eval_dx_tests.blood"; pick "compiler/drive/cli/new_tests.blood"; pick "compiler/drive/cli_tests.blood"; pick "compiler/drive/read/query_tests.blood"; pick "compiler/drive/scalpel_tests.blood" ;;
     compiler/drive/guide_data.blood) pick "compiler/drive/cli_parse_tests.blood"; pick "compiler/drive/cli_tests.blood" ;;
     compiler/drive/scalpel_cli.blood|compiler/drive/terminal.blood|compiler/drive/test_run/receipt.blood|compiler/drive/packages/cli/authority.blood|compiler/drive/lint/cache.blood|compiler/drive/qv2/evidence.blood) pick "compiler/drive/scalpel_tests.blood" ;;
+    # link_exec_tests.blood exercises link_objects_with end-to-end across direct_ld, musl,
+    # link_toolchain, lld, and link_policy (stem matching only picks each file's own *_tests).
+    compiler/drive_core/link_policy.blood|compiler/drive_core/toolchain/direct_ld.blood)
+      pick "compiler/drive_core/toolchain/link_exec_tests.blood"
+      ;;
+    compiler/drive_core/toolchain/link_toolchain.blood|compiler/drive_core/toolchain/lld.blood)
+      pick "compiler/drive_core/toolchain/link_exec_tests.blood"
+      ;;
+    compiler/drive_core/toolchain/musl.blood)
+      pick "compiler/drive_core/toolchain/direct_ld_tests.blood"
+      pick "compiler/drive_core/toolchain/link_exec_tests.blood"
+      ;;
     compiler/codec/expr/read_work.blood) pick "compiler/codec/tests/codec_expr_read_stack_tests.blood" ;;
     compiler/link/nominal_instances.blood|compiler/link/nominal.blood) pick "compiler/link/nominal_tests.blood"; pick "compiler/link/nominal_handoff_tests.blood"; pick "compiler/link/nominal_pipeline_tests.blood"; pick "compiler/drive/generic_recursive_e2e_tests.blood"; pick "compiler/emit/cdylib_header_tests.blood" ;;
     compiler/link/plan_unit/refs_types.blood) pick "compiler/link/plan_unit_tests.blood"; pick "compiler/link/plan_nominal_tests.blood"; pick "compiler/link/nominal_tests.blood"; pick "compiler/drive/generic_recursive_e2e_tests.blood"; pick "compiler/emit/cdylib_header_tests.blood" ;;
@@ -702,7 +714,7 @@ while IFS= read -r cf; do
     compiler/emit/cc/objcache.blood|compiler/emit/frozen_ctx.blood|\
     compiler/emit/unit_ir_cache.blood|compiler/emit/unit_ir_cache/*|\
     compiler/emit/direct/bucket/cache.blood|compiler/emit/direct/bucket/buf_facts.blood|\
-    compiler/emit/direct/leaves.blood|compiler/emit/std_archive.blood|compiler/emit/std_archive/filter.blood|\
+    compiler/emit/direct/leaves.blood|compiler/emit/direct/leaves/*|compiler/emit/std_archive.blood|compiler/emit/std_archive/filter.blood|\
     compiler/query/closed_bundle.blood)
       pick "compiler/emit/cache_key_prop_tests.blood"
       pick "compiler/drive/build/ref_swap_tests.blood"
