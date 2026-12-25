@@ -65,9 +65,9 @@ _Static_assert(EV_SCROLL == UI_INBOX_EV_SCROLL, "EV_SCROLL must match UI_INBOX_E
 _Static_assert(EV_KEY == UI_INBOX_EV_KEY, "EV_KEY must match UI_INBOX_EV_KEY");
 _Static_assert(EV_TEXT == UI_INBOX_EV_TEXT, "EV_TEXT must match UI_INBOX_EV_TEXT");
 _Static_assert(EV_QUIT == UI_INBOX_EV_QUIT, "EV_QUIT must match UI_INBOX_EV_QUIT");
+_Static_assert((UI_BUTTON_MASK & (UI_MOD_CMD | UI_MOD_SHIFT | UI_MOD_OPT | UI_MOD_CTRL | UI_MOD_REPEAT)) == 0u, "UI_BUTTON_MASK/UI_MOD_* overlap");
 
 #define INBOX_CAP         256u
-#define MAX_HOTKEYS       16u
 #define BENCH_MAX         4096u
 #define TICK_NS                   8333333uLL // ~120 Hz fallback pacing while animating
 #define FRAME_LATENCY_POLL_CAP_MS 50u        // Bounds waitable-swapchain poll sleep if occluded
@@ -344,6 +344,7 @@ typedef struct WinShell {
     bool              in_fullscreen_toggle;
     bool              screen_share_private;
     bool              mouse_tracked;
+    uint8_t           buttons_down; // bit 0 left, bit 1 right, bit 2 middle
     bool              focused;
     bool              has_origin;
     bool              theme_light;
@@ -397,7 +398,8 @@ typedef struct WinShell {
     uint32_t          gpu_n;
 
     // Hotkeys
-    WinHotkeySlot     hotkeys[MAX_HOTKEYS];
+    WinHotkeySlot    *hotkeys;
+    size_t            hotkeys_cap;
 
     // Event inbox (coalescing ring)
     HostEvent         inbox[INBOX_CAP];
@@ -629,6 +631,14 @@ static uint32_t win_current_mods(void) {
     if ((GetKeyState(VK_SHIFT) & 0x8000) != 0)   m |= UI_MOD_SHIFT;
     if ((GetKeyState(VK_MENU) & 0x8000) != 0)    m |= UI_MOD_OPT;
     if (((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) != 0) m |= UI_MOD_CTRL;
+    return m;
+}
+
+static inline uint8_t win_wparam_buttons(WPARAM wp) {
+    uint8_t m = 0u;
+    if (wp & MK_LBUTTON) m |= (uint8_t)(1u << UI_BUTTON_LEFT);
+    if (wp & MK_RBUTTON) m |= (uint8_t)(1u << UI_BUTTON_RIGHT);
+    if (wp & MK_MBUTTON) m |= (uint8_t)(1u << UI_BUTTON_MIDDLE);
     return m;
 }
 
@@ -1422,15 +1432,33 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             }
             return 0;
 
-        // Primary button only until the host event wire carries button identity (matches macOS/X11/Wayland).
-        case WM_LBUTTONDOWN: {
-            SetCapture(hwnd);
+        case WM_CAPTURECHANGED:
+            s->buttons_down = 0u;
+            return 0;
+
+        case WM_CANCELMODE:
+            s->buttons_down = 0u;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+
+        case WM_LBUTTONDOWN:
+        case WM_RBUTTONDOWN:
+        case WM_MBUTTONDOWN: {
+            uint32_t btn = msg == WM_LBUTTONDOWN ? UI_BUTTON_LEFT
+                : (msg == WM_RBUTTONDOWN ? UI_BUTTON_RIGHT : UI_BUTTON_MIDDLE);
+            uint8_t bit = (uint8_t)(1u << btn);
+            uint8_t held = (uint8_t)(win_wparam_buttons(wp) | bit);
+            if (GetCapture() != hwnd) {
+                s->buttons_down = 0u;
+                SetCapture(hwnd);
+            }
+            s->buttons_down = (GetCapture() == hwnd) ? (uint8_t)(held & 0x07u) : 0u;
             float es = effective_scale(s);
             double x_pt = (double)win_lparam_x(lp) / (double)es;
             double y_pt = (double)win_lparam_y(lp) / (double)es;
             (void)push_event_shell(s, (HostEvent){
                 .kind = EV_DOWN,
-                .mods = win_current_mods(),
+                .mods = win_current_mods() | (btn << UI_BUTTON_SHIFT),
                 .a = clamp_fp16(x_pt),
                 .b = clamp_fp16(y_pt),
                 .t_ns = mono_ns(),
@@ -1438,14 +1466,20 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return 0;
         }
 
-        case WM_LBUTTONUP: {
-            if (GetCapture() == hwnd) ReleaseCapture();
+        case WM_LBUTTONUP:
+        case WM_RBUTTONUP:
+        case WM_MBUTTONUP: {
+            uint32_t btn = msg == WM_LBUTTONUP ? UI_BUTTON_LEFT
+                : (msg == WM_RBUTTONUP ? UI_BUTTON_RIGHT : UI_BUTTON_MIDDLE);
+            uint8_t bit = (uint8_t)(1u << btn);
+            s->buttons_down &= (uint8_t)(win_wparam_buttons(wp) & (uint8_t)~bit);
+            if (s->buttons_down == 0u && GetCapture() == hwnd) ReleaseCapture();
             float es = effective_scale(s);
             double x_pt = (double)win_lparam_x(lp) / (double)es;
             double y_pt = (double)win_lparam_y(lp) / (double)es;
             (void)push_event_shell(s, (HostEvent){
                 .kind = EV_UP,
-                .mods = win_current_mods(),
+                .mods = win_current_mods() | (btn << UI_BUTTON_SHIFT),
                 .a = clamp_fp16(x_pt),
                 .b = clamp_fp16(y_pt),
                 .t_ns = mono_ns(),
@@ -2062,13 +2096,16 @@ static void destroy_shell(WinShell *s, bool save_png) {
     }
 
     if (s->hwnd) {
-        for (uint32_t i = 0u; i < MAX_HOTKEYS; i++) {
+        for (size_t i = 0u; i < s->hotkeys_cap; i++) {
             if (s->hotkeys[i].used) {
                 (void)UnregisterHotKey(s->hwnd, (int)s->hotkeys[i].id);
                 s->hotkeys[i].used = false;
             }
         }
     }
+    free(s->hotkeys);
+    s->hotkeys = NULL;
+    s->hotkeys_cap = 0u;
 
     AcquireSRWLockExclusive(&s->a11y_mu);
     UiWinA11y *old_a11y = s->a11y;
@@ -2444,13 +2481,16 @@ uint64_t blood_ui_adopt(uint64_t host) {
         return 0uLL;
     }
     if (ui_shell_core_live_active(&s->core)) return 0uLL;
-    for (uint32_t i = 0u; i < MAX_HOTKEYS; i++) {
+    for (size_t i = 0u; i < s->hotkeys_cap; i++) {
         if (s->hotkeys[i].used) {
             if (!s->headless && s->hwnd) (void)UnregisterHotKey(s->hwnd, (int)s->hotkeys[i].id);
             s->hotkeys[i].used = false;
             s->hotkeys[i].id = 0u;
         }
     }
+    free(s->hotkeys);
+    s->hotkeys = NULL;
+    s->hotkeys_cap = 0u;
     if (!s->headless && s->hwnd) {
         MSG hm;
         while (PeekMessageW(&hm, s->hwnd, WM_HOTKEY, WM_HOTKEY, PM_REMOVE)) {}
@@ -2506,6 +2546,8 @@ uint64_t blood_ui_adopt(uint64_t host) {
         return 0uLL;
     }
     if (s->headless) s->custom_headless = true;
+    s->buttons_down = 0u;
+    HWND adopt_hwnd = s->headless ? NULL : s->hwnd;
     s->pending_high_surrogate = 0u;
     s->consumed_keys = 0u;
     win_clear_pending_char(s);
@@ -2552,6 +2594,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
     ReleaseSRWLockExclusive(&s->mu);
     ReleaseSRWLockExclusive(&s->a11y_mu);
     if (discard_a11y) ui_win_a11y_destroy(discard_a11y);
+    if (adopt_hwnd && GetCapture() == adopt_hwnd) ReleaseCapture();
     signal_wake_post_hwnd(s);
     return host;
 }
@@ -3495,10 +3538,12 @@ float blood_ui_measure_text(
     const uint8_t *family, uint64_t family_len
 ) {
     BORROW_SHELL(s, host);
-    if (!s || !s->gpu) return 0.0f;
+    if (!s || !s->gpu || weight > (uint64_t)UINT32_MAX) return 0.0f;
+    // Font.measure_key() packs feature bits (0x7ff00) above the 8-bit face slot.
+    _Static_assert(UI_FACE_SLOTS == 256u, "8-bit face slot mask requires 256 slots");
     return ui_text_measure(
         ui_gpu_text(s->gpu), effective_scale(s), text, text_len, size_pt,
-        (uint32_t)(weight < UI_FACE_SLOTS ? weight : 0u), family, family_len
+        (uint32_t)(weight & 255u), family, family_len
     );
 }
 
@@ -3596,7 +3641,7 @@ float blood_ui_ui_scale(uint64_t host) {
 
 // 23. blood_ui_register_hotkey
 static uint64_t unregister_hotkey_locked_slot(WinShell *s, uint32_t id) {
-    for (uint32_t i = 0u; i < MAX_HOTKEYS; i++) {
+    for (size_t i = 0u; i < s->hotkeys_cap; i++) {
         if (s->hotkeys[i].used && s->hotkeys[i].id == id) {
             if (!s->headless && s->hwnd) (void)UnregisterHotKey(s->hwnd, (int)id);
             s->hotkeys[i].used = false;
@@ -3607,14 +3652,25 @@ static uint64_t unregister_hotkey_locked_slot(WinShell *s, uint32_t id) {
     return 0uLL;
 }
 
+static ptrdiff_t reserve_hotkey_slot(WinShell *s) {
+    for (size_t i = 0u; i < s->hotkeys_cap; i++) {
+        if (!s->hotkeys[i].used) return (ptrdiff_t)i;
+    }
+    size_t old_cap = s->hotkeys_cap;
+    if (old_cap >= (size_t)PTRDIFF_MAX) return -1;
+    WinHotkeySlot *grown = (WinHotkeySlot *)win_ensure_buf(
+        s->hotkeys, &s->hotkeys_cap, old_cap + 1u, sizeof(WinHotkeySlot));
+    if (!grown) return -1;
+    s->hotkeys = grown;
+    memset(grown + old_cap, 0, (s->hotkeys_cap - old_cap) * sizeof(WinHotkeySlot));
+    return (ptrdiff_t)old_cap;
+}
+
 uint64_t blood_ui_register_hotkey(uint64_t host, uint64_t id, uint64_t key_code, uint64_t mods) {
     BORROW_SHELL(s, host);
     if (!s || id == 0uLL || id > 0xBFFFuLL || key_code > UINT32_MAX) return 0uLL;
     (void)unregister_hotkey_locked_slot(s, (uint32_t)id);
-    int free_i = -1;
-    for (int i = 0; i < (int)MAX_HOTKEYS && free_i < 0; i++) {
-        if (!s->hotkeys[i].used) free_i = i;
-    }
+    ptrdiff_t free_i = reserve_hotkey_slot(s);
     if (free_i < 0) return 0uLL;
     if (!s->headless && s->hwnd) {
         UINT fs = MOD_NOREPEAT;
