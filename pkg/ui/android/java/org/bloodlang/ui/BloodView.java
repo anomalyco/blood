@@ -67,7 +67,17 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private volatile float density;
     private volatile boolean visible, ready;
     private volatile boolean reduced;
-    private boolean scheduled, inFlight, pending;
+    private boolean scheduled, inFlight, pending, imeAnimating, imePending, editorDocked;
+    private int lastImeBottomPx, editorImePx;
+    private float editorBaseY;
+    private long deferredNs, lastFrameNs;
+    private final Runnable flushDeferred = () -> {
+        long ns = deferredNs;
+        if (ns == 0) return;
+        deferredNs = 0;
+        if (visible && ready && !inFlight && worker != null) drawFrame(ns);
+        else if (inFlight) pending = true;
+    };
     private Boolean darkIcons;
     private WindowInsets edges;
     private int animations;
@@ -134,6 +144,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                     WindowInsetsAnimation.Bounds bounds) {
                 if ((animation.getTypeMask() & WindowInsets.Type.ime()) != 0) {
                     keyboard = animation;
+                    imeAnimating = true;
                     low = bounds.getLowerBound().bottom;
                     high = bounds.getUpperBound().bottom;
                 }
@@ -141,15 +152,21 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             }
             @Override public WindowInsets onProgress(WindowInsets current, List<WindowInsetsAnimation> running) {
                 updateEdges(current);
-                if (keyboard != null && running.contains(keyboard)) reportKeyboard(current, 1);
+                if (keyboard != null && running.contains(keyboard)) {
+                    reportKeyboard(current, 1);
+                    drawInsetsFrame();
+                }
                 return current;
             }
             @Override public void onEnd(WindowInsetsAnimation animation) {
-                if (keyboard == animation) {
+                boolean wasKeyboard = keyboard == animation;
+                if (wasKeyboard) {
                     keyboard = null;
+                    imeAnimating = false;
                     reportKeyboard(getRootWindowInsets(), 0);
                 }
                 if (--animations == 0) updateEdges(getRootWindowInsets());
+                if (wasKeyboard) drawInsetsFrame();
             }
         });
     }
@@ -297,7 +314,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         reader.detach();
         pendingKeys.clear();
         changingFocus = false;
-        ready = visible = inFlight = false;
+        ready = visible = inFlight = imeAnimating = editorDocked = false;
+        lastImeBottomPx = editorImePx = 0;
+        animations = 0;
         getContext().getSystemService(DisplayManager.class).unregisterDisplayListener(this);
         super.onDetachedFromWindow();
     }
@@ -376,7 +395,12 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (!ready || current == null || current.equals(edges)) return;
         edges = current;
         ByteBuffer data = ByteBuffer.allocate(64).order(ByteOrder.LITTLE_ENDIAN);
-        if (Build.VERSION.SDK_INT >= 30) putEdges(data, current);
+        if (Build.VERSION.SDK_INT >= 30) {
+            int nav = current.getInsets(WindowInsets.Type.navigationBars()).bottom;
+            int ime = current.getInsets(WindowInsets.Type.ime()).bottom;
+            lastImeBottomPx = Math.max(0, ime - nav);
+            putEdges(data, current);
+        }
         else putLegacyEdges(data, current);
         int fontScale = Math.round(getResources().getConfiguration().fontScale * 1000);
         send(EDGES, 0, fontScale, 0, System.nanoTime(), data.array());
@@ -582,7 +606,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             dragging = (flags & DRAGGING) != 0;
             scrubbing = (flags & CAPTURE) != 0;
         }
-        if ((flags & FRAME) != 0) post(() -> {
+        if ((flags & FRAME) != 0) main.post(() -> {
             if (worker == owner) requestFrame();
         });
         return flags;
@@ -671,13 +695,44 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     /** Request a single display tick on the UI thread. */
     public void requestFrame() {
         pending = true;
-        if (!visible || !ready || scheduled || inFlight) return;
+        if (!visible || !ready || scheduled || inFlight || deferredNs != 0) return;
         scheduled = true;
         clock.postFrameCallback(frame);
     }
 
+    // Queue a tick directly behind the EDGES/IME events on the same vsync
+    // instead of waiting for a worker -> main -> next-vsync round trip.
+    private void drawInsetsFrame() {
+        if (!visible || !ready || worker == null) return;
+        if (inFlight) {
+            pending = imePending = true;
+            return;
+        }
+        long ns = deferredNs != 0 ? deferredNs : System.nanoTime();
+        deferredNs = 0;
+        main.removeCallbacks(flushDeferred);
+        if (scheduled) {
+            clock.removeFrameCallback(frame);
+            scheduled = false;
+        }
+        // Move a keyboard-docked native editor before CALLBACK_TRAVERSAL on this
+        // vsync so its text stays aligned with its field while the worker
+        // finishes drawing the matching SurfaceView frame.
+        if (editorDocked && editor.getVisibility() == VISIBLE) {
+            float targetY = editorBaseY + (editorImePx - lastImeBottomPx);
+            if (editor.getY() != targetY) {
+                editor.setY(targetY);
+                if (!editor.isLayoutRequested()) editor.requestLayout();
+            }
+        }
+        drawFrame(ns);
+    }
+
     private void stopFrames() {
         main.removeCallbacks(releaseRate);
+        main.removeCallbacks(flushDeferred);
+        deferredNs = 0;
+        imePending = false;
         touching = flinging = animating = boosting = false;
         vote(0);
         clock.removeFrameCallback(frame);
@@ -685,7 +740,19 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         stopTouch();
     }
 
-    private final Choreographer.FrameCallback frame = this::drawFrame;
+    private final Choreographer.FrameCallback frame = ns -> {
+        if (imeAnimating) {
+            // CALLBACK_ANIMATION runs before CALLBACK_INSETS_ANIMATION inside
+            // the same Choreographer.doFrame. Let onProgress trigger the draw
+            // with this vsync's inset; flushDeferred runs right after doFrame
+            // if an interactive drag is stationary and emits no onProgress.
+            scheduled = false;
+            deferredNs = ns;
+            main.post(flushDeferred);
+            return;
+        }
+        drawFrame(ns);
+    };
 
     private int tick(long ns, boolean[] live) {
         try {
@@ -695,11 +762,14 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         }
     }
 
-    private void drawFrame(long ns) {
+    private void drawFrame(long rawNs) {
+        final long ns = Math.max(lastFrameNs, rawNs);
+        lastFrameNs = ns;
         flushMove();
         scheduled = pending = false;
         inFlight = true;
         boolean afterTab = changingFocus;
+        final int frameImePx = lastImeBottomPx;
         boolean[] live = surfaceLive;
         Handler owner = worker;
         owner.post(() -> {
@@ -717,14 +787,20 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 if (worker != owner) return;
                 if (visible && ready && surfaceLive == live) {
                     flinging = moving;
-                    animating = pending || (flags & FRAME) != 0;
+                    animating = pending || (flags & FRAME) != 0 || imeAnimating;
                     updateRate();
                     editor.sync(state, density, font);
+                    editorDocked = state != null && state.length >= 80 && (state[79] & 0x80) != 0;
+                    editorBaseY = editor.getY();
+                    editorImePx = frameImePx;
                     if (afterTab) resumeKeys();
                     if (tree != null) reader.update(tree, density);
                 }
                 inFlight = false;
-                if (pending || (flags & FRAME) != 0 || moving) requestFrame();
+                boolean now = imePending;
+                imePending = false;
+                if (now && visible && ready && worker != null) drawFrame(System.nanoTime());
+                else if (pending || (flags & FRAME) != 0 || moving) requestFrame();
             });
         });
     }

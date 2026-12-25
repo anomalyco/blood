@@ -189,7 +189,7 @@ final class BloodEditor extends EditText {
         setY(y);
         float size = data.getFloat() * scale, line = data.getFloat() * scale;
         int color = data.getInt() | 0xff000000, face = data.getInt();
-        int keyboard = data.getInt(), enter = data.getInt();
+        int keyboard = data.getInt(), enter = data.getInt() & 0x7fffffff;
         if (getCurrentTextColor() != color) setTextColor(color);
         boolean changed = field != id || keyboard != kind || action != enter;
         // An echo, even one several frames old, must never reset the live Editable.
