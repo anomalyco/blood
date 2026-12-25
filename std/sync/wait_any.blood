@@ -73,7 +73,7 @@ priv const WAIT_RECHECK_NS: u64 = 1_000_000_000
 @derive(Copy) priv enum WaitOutcome { Won { i: u32 }, NoWinner, Cancelled }
 
 /// Why [[wait_block]] ended a parked round.
-@derive(std.Eq, Copy)
+@derive(Copy)
 priv enum WaitParkReason {
     /// A source, the cancel node, or Wasm's non-blocking exit claimed the round.
     Claimed,
@@ -83,13 +83,24 @@ priv enum WaitParkReason {
     DeadlineReached,
 }
 
-/// Result of [[wait_parked]]: decoded outcome, completion reason, and nanoseconds of completed
-/// native `park_point` slices that returned with `claim == 0`.
+/// Result of [[wait_parked]]: decoded outcome, completion reason, nanoseconds of completed native
+/// `park_point` slices that returned with `claim == 0`, and the pre-park clock sample `start_now`
+/// (`0` when unread or unavailable).
 @derive(Copy)
 priv struct WaitPark {
     priv outcome: WaitOutcome,
     priv reason: WaitParkReason,
     priv served_ns: u64,
+    priv start_now: u64,
+}
+
+/// Result of [[wait_mixed_poll]]: non-wake descriptor events, host-timeout nanoseconds served, and
+/// the pre-poll clock sample `observed_now` (`0` when untimed, unread, or unavailable).
+@derive(Copy)
+priv struct MixedPoll {
+    priv events: u64,
+    priv served_ns: u64,
+    priv observed_now: u64,
 }
 
 /// The handle that names no source.
@@ -170,7 +181,10 @@ priv fn wait_claim(claim_a: u64, tag: u32) -> bool {
 /// - A slot bound to a pool worker (`std.rt.io_slot_bind`) has its `parked` bit set around every
 ///   block.
 /// - Timers and deadlines run on [[wait_clock_ns]], not on a readiness queue's own clock: a
-///   simulated queue that keeps separate time (`std.sim.SimPoll`) does not drive timed waits.
+///   simulated queue that keeps separate time (`std.sim.SimPoll`) does not drive timed waits. On
+///   native targets, if [[wait_clock_ns]] fails (`0`), stalls, or steps backward, completed host
+///   parks, genuine host-backed poll timeouts, and bounded stalled-clock backoff naps also advance
+///   the earliest timer and `deadline_ns` so the outer wait still makes progress.
 pub fn wait_any(mut s: IoSlot, sources: [WaitSource], deadline_ns: Option<u64>) -> Option<u32> needs { std.sys.Poll } fails { std.sys.IoError, std.tasks.Cancelled } {
     shared_check_live(sources.len() <= WAIT_SOURCES_MAX);
     if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED { fail std.tasks.Cancelled {} }
@@ -367,11 +381,32 @@ priv fn wait_deadline_peek(budget: WaitBudget) -> WaitDeadlineStep {
     WaitDeadlineStep { budget, rem_ns, step_ns, nap_ns: wait_stalled_nap_ns(budget) }
 }
 
-/// Advances a native `wait_any` budget targeting absolute timestamp `until` with clock reading
-/// `now` and `slept_ns` served by the previous step. Expires immediately once `now >= until` or
-/// `budget` drains. When a non-zero `now` arrives without a baseline or shows strictly less time
-/// left than `budget` (such as after a transient `0` reading at entry), re-seeds from `(min(rem,
-/// until - now), now)` without growing `rem`.
+/// Folds an observed monotonic timestamp `now` into an absolute-deadline `budget` (keeping
+/// `last_now + rem == until` once a baseline is set) without incrementing `stalled_retries` on a
+/// stalled or backward reading. Expires immediately when `now >= until`. When a non-zero `now`
+/// shows strictly less time left than `budget` or recovers a missing baseline, re-seeds at
+/// `(new_rem, until - new_rem)` so the already-credited floor `until - rem` is preserved and a
+/// later catch-up reading is never double-charged.
+@overflow(trap)
+priv fn wait_deadline_observe(budget: WaitBudget, until: u64, now: u64) -> WaitBudget {
+    if now >= until {
+        return wait_budget_start(0, now)
+    }
+    let rem = wait_budget_rem(budget)
+    if now == 0 || rem == 0 {
+        return budget
+    }
+    let by_clock = until - now
+    if by_clock < rem || !wait_budget_has_baseline(budget) {
+        let new_rem = std.num.min(rem, by_clock)
+        wait_budget_start(new_rem, until - new_rem)
+    } else {
+        budget
+    }
+}
+
+/// Advances a native `wait_any` absolute-deadline budget targeting `until` with clock reading `now`
+/// and `slept_ns` served by the previous step.
 @overflow(trap)
 priv fn wait_deadline_step(
     budget: WaitBudget,
@@ -379,16 +414,40 @@ priv fn wait_deadline_step(
     now: u64,
     slept_ns: u64,
 ) -> WaitDeadlineStep {
-    let next = wait_budget_charge(budget, now, slept_ns)
-    if now >= until {
-        return WaitDeadlineStep { budget: next, rem_ns: 0, step_ns: 0, nap_ns: 0 }
+    let charged = wait_budget_charge(budget, now, slept_ns)
+    wait_deadline_peek(wait_deadline_observe(charged, until, now))
+}
+
+/// Advances a relative backoff budget (`max_ns` set in [[wait_block]]) optionally capped by an
+/// outer absolute deadline `until`. Unlike [[wait_deadline_step]], a missing baseline stays
+/// sleep-only while `until - now >= rem` because `until - rem` includes the relative cap rather
+/// than a credited absolute floor; once `until - now < rem`, the outer deadline takes over.
+@overflow(trap)
+priv fn wait_backoff_step(
+    budget: WaitBudget,
+    until: Option<u64>,
+    now: u64,
+    slept_ns: u64,
+) -> WaitDeadlineStep {
+    let charged = wait_budget_charge(budget, now, slept_ns)
+    let .Some(u) = until else {
+        let rem = wait_budget_rem(charged)
+        return WaitDeadlineStep { budget: charged, rem_ns: rem, step_ns: rem, nap_ns: 0 }
     }
-    let rem = wait_budget_rem(next)
-    let by_clock = until - now
-    let bounded = if now != 0 && (by_clock < rem || !wait_budget_has_baseline(next)) {
-        wait_budget_start(std.num.min(rem, by_clock), now)
+    if now >= u {
+        return WaitDeadlineStep {
+            budget: wait_budget_start(0, now),
+            rem_ns: 0,
+            step_ns: 0,
+            nap_ns: 0,
+        }
+    }
+    let rem = wait_budget_rem(charged)
+    let by_clock = u - now
+    let bounded = if now != 0 && by_clock < rem {
+        wait_budget_start(by_clock, now)
     } else {
-        next
+        charged
     }
     wait_deadline_peek(bounded)
 }
@@ -406,15 +465,13 @@ priv fn wait_block_budget(until: Option<u64>, max_ns: Option<u64>, start: u64) -
 }
 
 /// Nanoseconds a completed [[io_slot_poll]] is credited on a stalled monotonic clock. Only a
-/// host-backed `TimedOut` earns credit, capped at [[std.sys.poll_timeout_ms]]'s single-call ceiling
-/// so a clamped kernel wait (such as `epoll_wait` or `WSAPoll`) is never over-credited.
-@overflow(trap)
-priv fn wait_poll_served_ns(end: SlotPollEnd, bound: Option<u64>) -> u64 {
-    if end is .TimedOut && bound is .Some(ns) {
-        let cap_ns = std.sys.poll_timeout_ms(.Some(ns)).to_u64() * 1_000_000
-        std.num.min(ns, cap_ns)
-    } else {
-        0
+/// backend-reported `TimedOut(served_ns)` earns credit (already capped to each kernel call's
+/// single-wait ceiling by `std.sys.Poll.Live`).
+@inline
+priv fn wait_poll_served_ns(end: SlotPollEnd) -> u64 {
+    match end {
+        .TimedOut(served_ns) => served_ns,
+        .Ready | .Woken | .Interrupted | .Cancelled | .Simulated => 0,
     }
 }
 
@@ -429,8 +486,9 @@ priv fn wait_backoff_served_ns(parked: WaitPark, rem_opt: Option<u64>) -> u64 {
 }
 
 /// Registration checks readiness under each source lock. A later claim leaves the poller signalled
-/// even if it races the last check before entering the kernel. Returns `(events, served_ns)`, where
-/// `served_ns` is non-zero only when the host-backed poll timed out with no claim.
+/// even if it races the last check before entering the kernel. Returns [[MixedPoll]] so the caller
+/// keeps the pre-poll clock sample (including observed expiry) even if a later clock read fails,
+/// and credits `served_ns` only when `Poll.Live` reported a kernel timeout with no claim.
 priv fn wait_mixed_poll(
     mut s: IoSlot,
     sources: [WaitSource],
@@ -438,7 +496,7 @@ priv fn wait_mixed_poll(
     until: Option<u64>,
     step_span: Option<u64>,
     cap: Option<u64>,
-) -> (u64, u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+) -> MixedPoll needs { std.sys.Poll } fails { std.sys.IoError } {
     let claim_a = s.core
     wait_reset(claim_a)
     let end = wait_register(mut s, sources, .Mixed(poll_cell))
@@ -451,10 +509,11 @@ priv fn wait_mixed_poll(
     }
     if std.rt.atomic_load_at<u32>(claim_a, .Acquire) != 0
         || std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED {
-        return (0, 0)
+        return MixedPoll { events: 0, served_ns: 0, observed_now: 0 }
     }
+    let observed_now = if until is .Some { wait_clock_ns() } else { 0 }
     let live_span: Option<u64> = if until is .Some(u) {
-        .Some(u.saturating_sub(wait_clock_ns()))
+        .Some(u.saturating_sub(observed_now))
     } else {
         .None
     }
@@ -466,7 +525,7 @@ priv fn wait_mixed_poll(
     } else {
         poll.end
     }
-    (poll.events, wait_poll_served_ns(poll_end, bound))
+    MixedPoll { events: poll.events, served_ns: wait_poll_served_ns(poll_end), observed_now }
 }
 
 /// Drop the pin only after the last access to the slot's claim or retained wake cell.
@@ -578,12 +637,19 @@ priv fn wait_polling(mut s: IoSlot, sources: [WaitSource], dl: Option<u64>, scan
             let parked = wait_parked(mut s, sources, until, .Some(slice), scan)
             if parked.outcome is .Cancelled { break .Cancelled }
             let credit = wait_backoff_served_ns(parked, rem_opt)
-            if parked.reason is .DeadlineReached && until is .Some(u) {
-                next_budget = wait_budget_charge(next_budget, u, credit)
+            if until is .Some(u) {
+                let obs = if parked.reason is .DeadlineReached { u } else { parked.start_now }
+                if obs != 0 {
+                    next_budget = wait_deadline_observe(next_budget, u, obs)
+                }
             }
             (io_slot_poll(mut s, .Some(0))?.events, credit)
         } else if poll_cell != 0 {
-            wait_mixed_poll(mut s, sources, poll_cell, until, span, cap)?
+            let mp = wait_mixed_poll(mut s, sources, poll_cell, until, span, cap)?
+            if mp.observed_now != 0 && until is .Some(u) {
+                next_budget = wait_deadline_observe(next_budget, u, mp.observed_now)
+            }
+            (mp.events, mp.served_ns)
         } else {
             let napped = if idle {
                 io_slot_set_parked(s, true)
@@ -601,7 +667,7 @@ priv fn wait_polling(mut s: IoSlot, sources: [WaitSource], dl: Option<u64>, scan
                 wait_min_opt(span, cap)
             }
             let poll = io_slot_poll(mut s, bound)?
-            (poll.events, std.rt.add_sat_u64(napped, wait_poll_served_ns(poll.end, bound)))
+            (poll.events, std.rt.add_sat_u64(napped, wait_poll_served_ns(poll.end)))
         }
         // A full batch of other descriptors may hide one of ours behind it. One slot of a kernel
         // batch may have gone to the queue's own internal wake, which a poll does not report.
@@ -665,11 +731,11 @@ priv fn wait_parked(
     let st = std.rt.cancel_scope_state();
     if st == std.rt.CANCEL_SCOPE_CANCELLED || (st == std.rt.CANCEL_SCOPE_LIVE && !std.rt.cancel_poll_arm(node)) {
         let _ = wait_claim(claim_a, WAIT_TAG_CANCEL);
-        return WaitPark { outcome: .Cancelled, reason: .Claimed, served_ns: 0 }
+        return WaitPark { outcome: .Cancelled, reason: .Claimed, served_ns: 0, start_now: 0 }
     }
     let mode: WaitMode = if scan.io { .Mixed(0) } else { .Direct }
     let armed_end: u64 = if scan.futexy { wait_register(mut s, sources, mode) } else { 0 }
-    let (reason, served_ns) = wait_block(s, claim_a, dl, max_ns, scan)
+    let (reason, served_ns, start_now) = wait_block(s, claim_a, dl, max_ns, scan)
     // Only linked inbox/channel rows increment `firing_a`; the cancel node unregisters via `defer`.
     if armed_end > 0u64 { wait_teardown(mut s, sources, armed_end, firing_a) }
     let outcome: WaitOutcome = match wait_decode(std.rt.atomic_load_at<u32>(claim_a, .Acquire)) {
@@ -686,7 +752,7 @@ priv fn wait_parked(
         .Cancelled => .Cancelled,
     }
     let final_reason: WaitParkReason = if outcome is .Cancelled { .Claimed } else { reason }
-    WaitPark { outcome, reason: final_reason, served_ns }
+    WaitPark { outcome, reason: final_reason, served_ns, start_now }
 }
 
 /// Returns a won inbox signal to pending (after teardown, under the inbox lock); other sources
@@ -731,16 +797,17 @@ priv fn wait_register(mut s: IoSlot, sources: [WaitSource], mode: WaitMode) -> u
 }
 
 /// Parks on `claim` until a source, the cancel node, the earliest timer, `dl`, or the optional
-/// relative `max_ns` backoff claims it. Returns `(reason, served_ns)`, where `served_ns` sums only
-/// native `park_point` slices that returned with `claim == 0`.
+/// relative `max_ns` backoff claims it. Returns `(reason, served_ns, start_now)`, where `served_ns`
+/// sums only native `park_point` slices that returned with `claim == 0` and `start_now` is the
+/// pre-park clock sample (`0` when unread or unavailable).
 priv fn wait_block(
     s: IoSlot,
     claim_a: u64,
     dl: Option<u64>,
     max_ns: Option<u64>,
     scan: WaitScan,
-) -> (WaitParkReason, u64) {
-    if std.rt.atomic_load_at<u32>(claim_a, .Acquire) != 0 { return (.Claimed, 0) }
+) -> (WaitParkReason, u64, u64) {
+    if std.rt.atomic_load_at<u32>(claim_a, .Acquire) != 0 { return (.Claimed, 0, 0) }
     let fibers = chan_fibers_on()
     let wasm = std.os.target_os() == 3
     let until = wait_min_opt(scan.due, dl)
@@ -766,7 +833,6 @@ priv fn wait_block(
     } else {
         wait_budget_start(0, 0)
     }
-    let have_fresh_start = native_timed && !reuse_scan_now
     let waited = false
     let slept: u64 = 0
     let served_ns: u64 = 0
@@ -774,23 +840,23 @@ priv fn wait_block(
     loop {
         if std.rt.atomic_load_at<u32>(claim_a, .Acquire) != 0 { break }
         let span: Option<u64> = if native_timed {
-            let now = if have_fresh_start { start } else { wait_clock_ns() }
-            have_fresh_start = false
-            let ds = match until {
-                .Some(u) => if waited || (now != 0 && (start == 0 || now > start)) {
+            let now = if !waited && !reuse_scan_now { start } else { wait_clock_ns() }
+            let ds = if max_ns is .Some {
+                if waited {
+                    wait_backoff_step(budget, until, now, slept)
+                } else if until is .Some {
+                    wait_deadline_peek(budget)
+                } else {
+                    let rem = wait_budget_rem(budget)
+                    WaitDeadlineStep { budget, rem_ns: rem, step_ns: rem, nap_ns: 0 }
+                }
+            } else {
+                let u = until ?? 0
+                if waited {
                     wait_deadline_step(budget, u, now, slept)
                 } else {
-                    wait_deadline_peek(budget)
-                },
-                .None => {
-                    let next = if waited || (start != 0 && now > start) {
-                        wait_budget_charge(budget, now, slept)
-                    } else {
-                        budget
-                    }
-                    let rem = wait_budget_rem(next)
-                    WaitDeadlineStep { budget: next, rem_ns: rem, step_ns: rem, nap_ns: 0 }
-                },
+                    wait_deadline_peek(wait_deadline_observe(budget, u, now))
+                }
             }
             budget = ds.budget
             if ds.rem_ns == 0 {
@@ -849,7 +915,7 @@ priv fn wait_block(
         }
         io_slot_set_parked(s, false)
     }
-    (reason, served_ns)
+    (reason, served_ns, start)
 }
 
 /// Ends a round once `claim` is non-zero (no source can win any more): unlinks every registration
