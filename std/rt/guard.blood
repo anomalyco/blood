@@ -16,9 +16,10 @@
 /// entry (never in band, so freeing a stack, `.rodata` or interior pointer traps `double_free`
 /// instead of faulting inside `std.rt`). A free moves that entry `LIVE -> FREED` with one
 /// compare-and-swap, so of two racing frees exactly one wins and the other traps. Freed spans go
-/// into a bounded quarantine ring (`BLOOD_RT_GUARD_QUARANTINE` slots, default `65536`) and are
-/// recycled only once the bump cursor runs dry, so a use-after-free keeps faulting for as long as
-/// address space allows.
+/// into a bounded quarantine ring (`BLOOD_RT_GUARD_QUARANTINE` slots, default `65536`); spans are
+/// recycled from the ring once it is full or the bump cursor runs dry, a recycled span wider than
+/// the request is split and its tail requeued, and a one-shot stderr warning marks a fallback to
+/// the host allocator when the vault is exhausted or a page commit is refused.
 ///
 /// Because the page size is a multiple of every alignment the vault serves, the user pointer always
 /// lies in its span's first page, so its meta entry is found in O(1) with no hashing.
@@ -75,6 +76,19 @@ pub const GUARD_CTL_RING_CAP: u64 = 24u64;
 pub const GUARD_CTL_RING_BASE: u64 = 32u64;
 pub const GUARD_CTL_RING_TICKET: u64 = 40u64;
 pub const GUARD_CTL_PAGE_BYTES: u64 = 48u64;
+/// Roving scan head, occupied ring count, publish sequence, cached miss
+/// `(pub << GUARD_MISS_PUB_SHIFT) | min_miss_span`, and one-shot warning bits.
+priv const GUARD_CTL_RING_HEAD: u64 = 56u64
+priv const GUARD_CTL_RING_LIVE: u64 = 64u64
+priv const GUARD_CTL_RING_PUB: u64 = 72u64
+priv const GUARD_CTL_RING_MISS: u64 = 80u64
+priv const GUARD_MISS_PUB_SHIFT: u64 = 25u64
+priv const GUARD_MISS_SPAN_MASK: u64 = (1u64 << 25u64) - 1u64
+priv const GUARD_MISS_PUB_MASK: u64 = (1u64 << 39u64) - 1u64
+priv const GUARD_CTL_WARNED: u64 = 88u64
+priv const GUARD_WARN_EXHAUSTED: u32 = 1u32
+priv const GUARD_WARN_COMMIT: u32 = 2u32
+priv const GUARD_CTL_BYTES: u64 = 96u64
 
 /// `GUARD_CTL_FLAGS` bits.
 pub const GUARD_FLAG_UNDERFLOW: u64 = 1u64;
@@ -400,6 +414,11 @@ priv fn guard_vault_open_into(out_a: u64) -> u64 {
     rt_store_u64(ctl, GUARD_CTL_RING_BASE, ring)
     rt_store_u64(ctl, GUARD_CTL_RING_TICKET, 0u64)
     rt_store_u64(ctl, GUARD_CTL_PAGE_BYTES, page)
+    rt_store_u64(ctl, GUARD_CTL_RING_HEAD, 0u64)
+    rt_store_u64(ctl, GUARD_CTL_RING_LIVE, 0u64)
+    rt_store_u64(ctl, GUARD_CTL_RING_PUB, 0u64)
+    rt_store_u64(ctl, GUARD_CTL_RING_MISS, 0u64)
+    rt_store_u64(ctl, GUARD_CTL_WARNED, 0u64)
     rt_atomic_store_u64(root_at(ROOT_GUARD_BASE), 0u64, base)
     rt_atomic_store_u64(root_at(ROOT_GUARD_PAGES), 0u64, pages)
     rt_atomic_store_u64(root_at(ROOT_GUARD_META), 0u64, meta)
@@ -513,23 +532,29 @@ priv fn guard_tail_intact(end: u64, guard_addr: u64) -> bool {
     guard_fill_intact(end, if n > GUARD_CANARY_BYTES { GUARD_CANARY_BYTES } else { n }, GUARD_TAIL_BYTE)
 }
 
-/// Claims at least `span` contiguous pages from the bump cursor, or recycles a quarantined span
-/// when the vault is exhausted. Answers `(first_page, claimed_span, from_cursor)`, or
-/// `(0, 0, false)` when none fits. `claimed_span` keeps a recycled span's full recorded width so a
-/// failed commit does not shrink it on return; `from_cursor` marks a never-live bump eligible for
-/// in-place rewind while the cursor has not moved. The cursor's compare-and-swap is lock-free: a
-/// lost race means another thread's claim went through.
+/// Claims at least `span` contiguous pages, recycling a quarantined span once the quarantine ring
+/// is full or the bump cursor has no room, else bumping the cursor. Answers
+/// `(first_page, claimed_span, from_cursor)`, or `(0, 0, false)` when none fits. `claimed_span`
+/// keeps a recycled span's full recorded width so a failed commit does not shrink it on return.
+/// `from_cursor` marks a never-live bump eligible for in-place rewind while the cursor has not
+/// moved. The cursor's compare-and-swap is lock-free: a lost race means another thread's claim
+/// went through.
 @overflow(trap)
 priv fn guard_claim_span(ctl: u64, pages: u64, span: u64) -> (u64, u64, bool) {
     if span == 0u64 { return (0u64, 0u64, false) }
+    let cap: u64 = guard_ctl(ctl, GUARD_CTL_RING_CAP)
     let cursor_at: u64 = ctl + GUARD_CTL_CURSOR
-    loop (cur: u64 = std.rt.atomic_load_at<u64>(cursor_at, std.sync.Ordering.Acquire)) {
+    loop (cur: u64 = std.rt.atomic_load_at<u64>(cursor_at, .Acquire)) {
+        if cap != 0u64 && std.rt.atomic_load_at<u64>(ctl + GUARD_CTL_RING_LIVE, .Acquire) >= cap {
+            let (rp0, rgot): (u64, u64) = guard_recycle_span(ctl, span)
+            if rp0 != 0u64 { break (rp0, rgot, false) }
+        }
         if cur >= pages || span > pages - cur {
             let (p0, got): (u64, u64) = guard_recycle_span(ctl, span)
             break (p0, got, false)
         } else {
             let (seen, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
-                cursor_at, cur, cur + span, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+                cursor_at, cur, cur + span, .AcqRel, .Acquire,
             )
             if won { break (cur, span, true) } else { continue(seen) }
         }
@@ -551,67 +576,137 @@ priv fn guard_return_uncommitted(ctl: u64, p0: u64, span: u64, from_cursor: bool
     guard_ring_push(ctl, p0, span)
 }
 
-/// Takes a quarantined span of at least `span` pages, starting from the oldest ticket, answering
-/// `(first_page, recorded_span)` or `(0, 0)` when none fits. One pass over the ring at most: a
-/// slot another thread holds is skipped, never waited on, so no caller spins on another's
-/// progress.
+/// Moves the roving scan head from `head` to `next`, never past `tail` and never rewinding a
+/// newer forward head: a forward hit or leading-empty skip raises it with a CAS loop, while a
+/// wrap-around hit uses one CAS from the stale `head` while `head <= tail`.
+@overflow(trap)
+priv fn guard_update_head(ctl: u64, head: u64, tail: u64, start: u64, next: u64) {
+    if next == head { return }
+    if next > start {
+        loop (cur: u64 = head) {
+            if cur >= next { break () }
+            let (seen, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
+                ctl + GUARD_CTL_RING_HEAD, cur, next, .Release, .Relaxed,
+            )
+            if won { break () } else { continue(seen) }
+        }
+    } else if head <= tail {
+        let _ = std.rt.atomic_cas_at<u64>(ctl + GUARD_CTL_RING_HEAD, head, next, .Release, .Relaxed)
+    }
+}
+
+/// Takes a quarantined span of at least `span` pages, starting at the roving head and scanning at
+/// most one lap over live tickets (peeking slot states instead of compare-and-swapping empty
+/// slots), answering `(first_page, recorded_span)` or `(0, 0)` when none fits. One pass over the
+/// ring at most: a slot another thread holds is skipped, never waited on, so no caller spins on
+/// another's progress. A cached miss and the empty-ring check keep repeated misses O(1), and the
+/// head advances past drained and leading-empty slots.
 @overflow(trap)
 priv fn guard_recycle_span(ctl: u64, span: u64) -> (u64, u64) {
     let cap: u64 = guard_ctl(ctl, GUARD_CTL_RING_CAP)
     if cap == 0u64 { return (0u64, 0u64) }
-    let ring: u64 = guard_ctl(ctl, GUARD_CTL_RING_BASE)
-    let oldest: u64 = std.rt.atomic_load_at<u64>(ctl + GUARD_CTL_RING_TICKET, std.sync.Ordering.Acquire)
-    loop (i: u64 = 0u64) {
-        if i >= cap { break (0u64, 0u64) }
-        else {
-            let slot: u64 = guard_slot_at(ring, cap, oldest + i)
-            let (_, mine): (u64, bool) = std.rt.atomic_cas_at<u64>(
-                slot, GUARD_SLOT_FULL, GUARD_SLOT_RECLAIMING, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed,
-            )
-            if !mine { continue(i + 1u64) }
-            else {
-                let got: u64 = rt_load_u64(slot, GUARD_RING_SPAN)
-                if got < span {
-                    std.rt.atomic_store_at<u64>(slot, GUARD_SLOT_FULL, std.sync.Ordering.Release)
-                    continue(i + 1u64)
-                } else {
-                    let p0: u64 = rt_load_u64(slot, GUARD_RING_PAGE)
-                    std.rt.atomic_store_at<u64>(slot, GUARD_SLOT_EMPTY, std.sync.Ordering.Release)
-                    break (p0, got)
-                }
-            }
-        }
+    if std.rt.atomic_load_at<u64>(ctl + GUARD_CTL_RING_LIVE, .Acquire) == 0u64 { return (0u64, 0u64) }
+    let pub0: u64 = std.rt.atomic_load_at<u64>(ctl + GUARD_CTL_RING_PUB, .Acquire)
+    let miss: u64 = std.rt.atomic_load_at<u64>(ctl + GUARD_CTL_RING_MISS, .Acquire)
+    let miss_span: u64 = miss & GUARD_MISS_SPAN_MASK
+    if miss_span != 0u64 && (miss >> GUARD_MISS_PUB_SHIFT) == (pub0 & GUARD_MISS_PUB_MASK)
+        && span >= miss_span {
+        return (0u64, 0u64)
     }
+    let live0: u64 = std.rt.atomic_load_at<u64>(ctl + GUARD_CTL_RING_LIVE, .Acquire)
+    if live0 == 0u64 { return (0u64, 0u64) }
+    let tail: u64 = std.rt.atomic_load_at<u64>(ctl + GUARD_CTL_RING_TICKET, .Acquire)
+    let floor: u64 = if tail > cap { tail - cap } else { 0u64 }
+    let win: u64 = tail - floor
+    if win == 0u64 { return (0u64, 0u64) }
+    let head: u64 = std.rt.atomic_load_at<u64>(ctl + GUARD_CTL_RING_HEAD, .Acquire)
+    let start: u64 = if head < floor { floor } else if head > tail { tail } else { head }
+    let ring: u64 = guard_ctl(ctl, GUARD_CTL_RING_BASE)
+    let off: u64 = start - floor
+    let lead: u64 = 0u64
+    let seen_full: u64 = 0u64
+    let max_seen: u64 = 0u64
+    let saw_busy: bool = false
+    loop (i: u64 = 0u64) {
+        if i >= win { break () }
+        let ticket: u64 = floor + ((off + i) % win)
+        let slot: u64 = guard_slot_at(ring, cap, ticket)
+        let st: u64 = std.rt.atomic_load_at<u64>(slot, .Acquire)
+        if st == GUARD_SLOT_EMPTY {
+            if !saw_busy && seen_full == 0u64 && ticket >= start { lead = i + 1u64 }
+            continue(i + 1u64)
+        }
+        if st != GUARD_SLOT_FULL {
+            saw_busy = true
+            continue(i + 1u64)
+        }
+        let (_, mine): (u64, bool) = std.rt.atomic_cas_at<u64>(
+            slot, GUARD_SLOT_FULL, GUARD_SLOT_RECLAIMING, .AcqRel, .Relaxed,
+        )
+        if !mine {
+            saw_busy = true
+            continue(i + 1u64)
+        }
+        let got: u64 = rt_load_u64(slot, GUARD_RING_SPAN)
+        if got < span {
+            std.rt.atomic_store_at<u64>(slot, GUARD_SLOT_FULL, .Release)
+            seen_full = seen_full + 1u64
+            if got > max_seen { max_seen = got }
+            if !saw_busy && seen_full >= live0
+                && std.rt.atomic_load_at<u64>(ctl + GUARD_CTL_RING_PUB, .Acquire) == pub0
+                && std.rt.atomic_load_at<u64>(ctl + GUARD_CTL_RING_LIVE, .Acquire) == live0 {
+                break ()
+            }
+            continue(i + 1u64)
+        }
+        let p0: u64 = rt_load_u64(slot, GUARD_RING_PAGE)
+        let _ = std.rt.atomic_fetch_sub_at<u64>(ctl + GUARD_CTL_RING_LIVE, 1u64, .AcqRel)
+        std.rt.atomic_store_at<u64>(slot, GUARD_SLOT_EMPTY, .Release)
+        guard_update_head(ctl, head, tail, start, ticket + 1u64)
+        return (p0, got)
+    }
+    if lead > 0u64 { guard_update_head(ctl, head, tail, start, start + lead) }
+    if !saw_busy && max_seen < GUARD_MISS_SPAN_MASK
+        && std.rt.atomic_load_at<u64>(ctl + GUARD_CTL_RING_PUB, .Acquire) == pub0 {
+        let packed: u64 = ((pub0 & GUARD_MISS_PUB_MASK) << GUARD_MISS_PUB_SHIFT) | (max_seen + 1u64)
+        std.rt.atomic_store_at<u64>(ctl + GUARD_CTL_RING_MISS, packed, .Release)
+    }
+    (0u64, 0u64)
 }
 
 /// Puts the freed span `p0..p0 + span` (its payload pages plus the trailing guard page, exactly as
 /// [[guard_claim_span]] took them) in the quarantine ring. A ticket from one `fetch_add` picks the slot,
 /// which is taken `EMPTY -> FILLING`, or `FULL -> FILLING` to evict the span a lap older. If another
-/// thread holds the slot this instant, the span is simply not queued. A span that is evicted or
-/// never queued keeps its `PROT_NONE` pages for good, so a late read still faults; it is only never
-/// recycled. Two compare-and-swaps at most, never a loop.
+/// thread holds the slot this instant, the span is simply not queued. A fresh slot raises `RING_LIVE`
+/// before publishing `GUARD_SLOT_FULL`, and every publish bumps `RING_PUB` after that store so a
+/// concurrent miss cache is invalidated before returning. A span that is evicted or never queued
+/// keeps its `PROT_NONE` pages for good, so a late read still faults; it is only never recycled.
+/// Two compare-and-swaps at most, never a loop.
 @overflow(trap)
 priv fn guard_ring_push(ctl: u64, p0: u64, span: u64) {
     let cap: u64 = guard_ctl(ctl, GUARD_CTL_RING_CAP)
     if cap == 0u64 { return }
-    let ticket: u64 = rt_atomic_add_i64(ctl, GUARD_CTL_RING_TICKET, 1i64).to_u64()
+    let ticket: u64 = std.rt.atomic_fetch_add_at<u64>(ctl + GUARD_CTL_RING_TICKET, 1u64, .AcqRel)
     let slot: u64 = guard_slot_at(guard_ctl(ctl, GUARD_CTL_RING_BASE), cap, ticket)
     let (_, fresh): (u64, bool) = std.rt.atomic_cas_at<u64>(
-        slot, GUARD_SLOT_EMPTY, GUARD_SLOT_FILLING, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed,
+        slot, GUARD_SLOT_EMPTY, GUARD_SLOT_FILLING, .AcqRel, .Relaxed,
     )
     let owned: bool = if fresh { true } else {
         let (_, evicted): (u64, bool) = std.rt.atomic_cas_at<u64>(
-            slot, GUARD_SLOT_FULL, GUARD_SLOT_FILLING, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed,
+            slot, GUARD_SLOT_FULL, GUARD_SLOT_FILLING, .AcqRel, .Relaxed,
         )
         evicted
     }
     if owned {
         rt_store_u64(slot, GUARD_RING_PAGE, p0)
         rt_store_u64(slot, GUARD_RING_SPAN, span)
-        std.rt.atomic_store_at<u64>(slot, GUARD_SLOT_FULL, std.sync.Ordering.Release)
+        if fresh { let _ = std.rt.atomic_fetch_add_at<u64>(ctl + GUARD_CTL_RING_LIVE, 1u64, .AcqRel) }
+        std.rt.atomic_store_at<u64>(slot, GUARD_SLOT_FULL, .Release)
+        let _ = std.rt.atomic_fetch_add_at<u64>(ctl + GUARD_CTL_RING_PUB, 1u64, .Release)
     }
 }
 
+@derive(Copy)
 priv struct GuardClaim {
     p0: u64 = 0u64,
     claimed_span: u64 = 0u64,
@@ -620,6 +715,7 @@ priv struct GuardClaim {
     rw_base: u64 = 0u64,
     rw_bytes: u64 = 0u64,
     align: u64 = 0u64,
+    exhausted: bool = false,
 }
 
 @inline
@@ -633,8 +729,9 @@ priv fn guard_alloc_claim(ctl: u64, base: u64, pages: u64, bytes: u64, align: u6
     // caller's checked path traps or returns) rather than wrapping `bytes + page - 1`.
     if shift >= 64u64 || (bytes >> shift) >= pages { return GuardClaim {} }
     let rw_pages: u64 = (bytes + page - 1u64) >> shift
+    if pages <= GUARD_FIRST_PAGE || rw_pages >= pages - GUARD_FIRST_PAGE { return GuardClaim {} }
     let (p0, claimed_span, from_cursor): (u64, u64, bool) = guard_claim_span(ctl, pages, rw_pages + 1u64)
-    if p0 == 0u64 { return GuardClaim {} }
+    if p0 == 0u64 { return GuardClaim { exhausted: true } }
     GuardClaim { p0, claimed_span, from_cursor, rw_pages, rw_base: base + (p0 << shift), rw_bytes: rw_pages << shift, align: a }
 }
 
@@ -657,8 +754,25 @@ priv fn guard_alloc_publish(ctl: u64, meta: u64, c: GuardClaim, bytes: u64) -> u
     rt_store_u64(m, GUARD_META_USER, user)
     rt_store_u64(m, GUARD_META_BYTES, bytes)
     let generation: u64 = (last >> GUARD_META_GEN_SHIFT) + 1u64
-    std.rt.atomic_store_at<u64>(m, guard_meta_word(GUARD_LIVE, c.rw_pages, generation), std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u64>(m, guard_meta_word(GUARD_LIVE, c.rw_pages, generation), .Release)
+    let used_span: u64 = c.rw_pages + 1u64
+    if c.claimed_span > used_span && c.claimed_span - used_span >= 2u64 {
+        guard_ring_push(ctl, c.p0 + used_span, c.claimed_span - used_span)
+    }
     user
+}
+
+/// Emits `msg` on stderr once per `bit` in `GuardCtl[GUARD_CTL_WARNED]` without allocating.
+@cold
+@overflow(trap)
+priv fn guard_warn_once(ctl: u64, bit: u32, msg: str) {
+    let at: u64 = ctl + GUARD_CTL_WARNED
+    if (std.rt.atomic_load_at<u32>(at, .Relaxed) & bit) != 0u32 { return }
+    let prev: u32 = std.rt.atomic_fetch_or_at<u32>(at, bit, .AcqRel)
+    if (prev & bit) == 0u32 {
+        let (ptr, len, _): (u64, u64, u64) = rt_str_parts(msg)
+        blood_rt_diag_write(ptr, len)
+    }
 }
 
 /// A guarded block of `bytes` bytes aligned to `align` (at least [[GUARD_MIN_ALIGN]]), or `0` when
@@ -674,9 +788,21 @@ pub fn rt_guard_alloc(bytes: u64, align: u64) -> u64 {
     // Call `guard_commit` directly rather than passing a closure (as `guard_tests.blood` does) to
     // avoid indirect `CallFn` calls in `std.rt`.
     let c: GuardClaim = guard_alloc_claim(ctl, base, pages, bytes, align)
-    if c.p0 == 0u64 { return 0u64 }
+    if c.p0 == 0u64 {
+        if c.exhausted {
+            guard_warn_once(
+                ctl, GUARD_WARN_EXHAUSTED,
+                "blood guard: guarded heap exhausted; falling back to unguarded host allocator\n",
+            )
+        }
+        return 0u64
+    }
     if c.rw_pages > 0u64 && !guard_commit(c.rw_base, c.rw_bytes) {
         guard_return_uncommitted(ctl, c.p0, c.claimed_span, c.from_cursor)
+        guard_warn_once(
+            ctl, GUARD_WARN_COMMIT,
+            "blood guard: page commit refused; falling back to unguarded host allocator\n",
+        )
         return 0u64
     }
     guard_alloc_publish(ctl, meta, c, bytes)
