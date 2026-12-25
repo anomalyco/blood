@@ -35,7 +35,7 @@ via `VerifiedModule.new` (immutably borrowing `BirModule` beside its private `Ow
   `buf<T>` (`str` uses `STR_NICHE_FIRST`; `PtrWidth.B32` disables capacity niches), and `vb_len_of`
   mints `str`, `[T]`, and `buf<T>` lengths as `[0, CAP_LIMIT - 1]`. Raw-part constructors and foreign
   slice ingress enforce this across LLVM 64-bit, Wasm 32-bit (`PtrWidth.B32`, adding tighter 32-bit
-  pointer, non-ZST byte-span, and non-SSO `str` bounds), native dev, comptime wire, and the BIR VM
+  pointer, non-ZST byte-span, and non-SSO `str` bounds), native dev, and the BIR VM
   (`compiler/eval/value/rt.blood` caps `RtBufFromParts`; `compiler/eval/interp.blood` rejects raw
   slice/string builders). Writable `Bytes`/`Vec` pointers passed to `extern` C callees are trusted to
   keep `len <= cap < CAP_LIMIT` (or `cap == 0` with `len < CAP_LIMIT` for non-empty static buffers);
