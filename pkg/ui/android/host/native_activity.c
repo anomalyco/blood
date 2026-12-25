@@ -35,6 +35,8 @@
 
 #include "../AndroidApp.h"
 #include "android_renderer.h"
+#include "image_store.h"
+#include "font_assets.h"
 
 #define BLOOD_ANDROID_LOG_TAG            "BloodAndroid"
 // Keep instance-state snapshots safely below Android's shared ~1 MiB per-process Binder
@@ -66,6 +68,15 @@
 _Static_assert(sizeof(uintptr_t) >= sizeof(uint64_t), "frame token requires 64-bit uintptr_t");
 _Static_assert(UI_MAX_WINDOWS >= 1u, "UI_MAX_WINDOWS must be >= 1");
 _Static_assert(UI_MAX_WINDOWS <= 0xFFFFu, "UI_MAX_WINDOWS must be <= 0xFFFF");
+_Static_assert(BLOOD_ANDROID_REQ_DRAGGING == 16u, "BLOOD_ANDROID_REQ_DRAGGING must be bit 4 (16u)");
+_Static_assert(
+    (BLOOD_ANDROID_REQ_DRAGGING &
+     (BLOOD_ANDROID_REQ_WANTS_FRAME | BLOOD_ANDROID_REQ_WANTS_KEYBOARD |
+      BLOOD_ANDROID_REQ_SNAPSHOT | BLOOD_ANDROID_REQ_HANDLED)) == 0u,
+    "BLOOD_ANDROID_REQ_DRAGGING must not overlap bits 0..3");
+_Static_assert(
+    BLOOD_ANDROID_REQ_DRAGGING < (1u << BLOOD_ANDROID_EDITOR_BYTES_SHIFT),
+    "BLOOD_ANDROID_REQ_DRAGGING must fit below editor byte budget shift");
 
 typedef struct BloodAndroidRetiredNode {
     BloodAndroidRenderer           *renderer;
@@ -103,8 +114,14 @@ typedef struct BloodAndroidHost {
     float                       origin_x_dp;
     float                       origin_y_dp;
     float                       previous_y_dp;
+    AndroidImages               images;
+    BloodAndroidFonts           fonts;
     bool                        has_renderer;
     bool                        dragging;
+    // `grabbed`: EV_DOWN returned BLOOD_ANDROID_REQ_DRAGGING (active View.on_drag).
+    // `sliding`: sideways movement locked this touch to the control instead of scrolling.
+    bool                        grabbed;
+    bool                        sliding;
     bool                        configured;
     bool                        configure_pending;
     bool                        blur_pending;
@@ -126,14 +143,25 @@ typedef struct BloodAndroidHost {
     bool                        keyboard_dismissed;
     bool                        keyboard_shown_in_tap;
     bool                        keyboard_retry_show;
+    bool                        keyboard_show_rejected;
     bool                        keyboard_sync_in_flight;
     uint64_t                    keyboard_dismiss_seq;
+    uint64_t                    keyboard_show_seq;
+    uint64_t                    keyboard_reset_seq;
     // Snapshotted at AMOTION_EVENT_ACTION_DOWN; deliberately not reset by blood_android_reset_pointer (which runs right before EV_UP).
     uint64_t                    tap_keyboard_dismiss_seq;
+    // Set solely around the EV_UP dispatch after a sideways slide; consumed in blood_android_dispatch_pinned.
+    bool                        tap_was_sliding;
     // BLOOD_ANDROID_REQ_HANDLED from the latest BLOOD_ANDROID_EV_KEY.
     bool                        key_handled;
     // The app used the current Back press, so its repeats and UP stay away from Android too.
     bool                        back_captured;
+#ifdef BLOOD_ANDROID_VIEW
+    bool                        encoded, translucent;
+    // Local references borrowed only during the JNI tick call.
+    JNIEnv                     *view_env;
+    jbooleanArray               surface_live;
+#endif
 } BloodAndroidHost;
 
 static void blood_android_pin(BloodAndroidHost *host);
@@ -479,6 +507,7 @@ static bool blood_android_unpin(BloodAndroidHost *host) {
             free(host->saved_state);
             host->saved_state = NULL;
             host->saved_state_len = 0;
+            for (uint32_t id = 1; id <= ANDROID_IMAGE_SLOTS; id++) android_image_release(&host->images, id);
             free(host);
             return false;
         }
@@ -512,9 +541,18 @@ static bool blood_android_unpin(BloodAndroidHost *host) {
             continue;
         }
         if (keyboard_sync_replays < BLOOD_ANDROID_MAX_CONFIGURE_REPLAYS &&
-            blood_android_sync_keyboard(host)) {
-            keyboard_sync_replays++;
-            continue;
+            blood_android_pending_keyboard_action(host) != 0) {
+            if (blood_android_sync_keyboard(host)) {
+                keyboard_sync_replays++;
+                continue;
+            }
+            // A rejected showSoftInput returns false so a plain unpin exits without replaying
+            // or posting frames, but re-entrant teardown, configure, or blur work it triggered
+            // must still drain before pin_depth drops.
+            if (host->destroyed || host->retired_head != NULL ||
+                host->configure_pending || (host->blur_pending && !blur_dispatched)) {
+                continue;
+            }
         }
         break;
     }
@@ -532,22 +570,28 @@ static bool blood_android_unpin(BloodAndroidHost *host) {
 static void blood_android_reset_pointer(BloodAndroidHost *host) {
     host->active_pointer_id = -1;
     host->dragging = false;
+    host->grabbed = false;
+    host->sliding = false;
 }
 
 // Returns +1 to call showSoftInput, -1 to call hideSoftInput, or 0 for no-op.
 // Defers showing until focused, resumed, and not user-dismissed; re-shows when
 // keyboard_retry_show is set; always permits hide while keyboard_open is true.
+// A rejected show attempt suppresses further shows through keyboard_show_rejected until it
+// is cleared by focus gain, resume, an explicit tap, a wants_keyboard false-to-true
+// transition, or a surface reset/replacement.
 static inline int blood_android_keyboard_action(
     bool wants_keyboard,
     bool keyboard_open,
     bool keyboard_dismissed,
     bool keyboard_retry_show,
+    bool keyboard_show_rejected,
     bool window_focused,
     bool paused,
     bool stopped) {
     if (wants_keyboard) {
         if (window_focused && !paused && !stopped && !keyboard_dismissed &&
-            (!keyboard_open || keyboard_retry_show)) {
+            !keyboard_show_rejected && (!keyboard_open || keyboard_retry_show)) {
             return 1;
         }
         return 0;
@@ -562,10 +606,17 @@ static inline bool blood_android_can_sync_keyboard(const BloodAndroidHost *host)
            !host->keyboard_sync_in_flight;
 }
 
+static inline void blood_android_bump_keyboard_show_seq(BloodAndroidHost *host) {
+    host->keyboard_show_rejected = false;
+    host->keyboard_show_seq++;
+}
+
 static void blood_android_reset_surface_keyboard(BloodAndroidHost *host) {
     host->wants_keyboard = false;
     host->keyboard_shown_in_tap = false;
     host->keyboard_retry_show = host->keyboard_open;
+    host->keyboard_reset_seq++;
+    blood_android_bump_keyboard_show_seq(host);
 }
 
 static void blood_android_note_back_dismiss(BloodAndroidHost *host) {
@@ -574,6 +625,7 @@ static void blood_android_note_back_dismiss(BloodAndroidHost *host) {
         host->keyboard_open) {
         host->keyboard_open = false;
         host->keyboard_retry_show = false;
+        blood_android_bump_keyboard_show_seq(host);
         host->keyboard_dismissed = host->wants_keyboard;
         host->keyboard_shown_in_tap = false;
         host->keyboard_dismiss_seq++;
@@ -589,6 +641,7 @@ static int blood_android_pending_keyboard_action(const BloodAndroidHost *host) {
         host->keyboard_open,
         host->keyboard_dismissed,
         host->keyboard_retry_show,
+        host->keyboard_show_rejected,
         host->window_focused,
         host->paused,
         host->stopped);
@@ -693,11 +746,16 @@ done:
     return ok;
 }
 
-// Caller must hold a pin on `host`. Returns true if showSoftInput or hideSoftInput ran.
+// Caller must hold a pin on `host`. Returns true if hide ran, show succeeded, or a re-entrant
+// keyboard lifecycle/trigger transition occurred during the call (`keyboard_show_seq` changed),
+// or false if nothing ran or a show request was rejected with no newer transition.
 static bool blood_android_sync_keyboard(BloodAndroidHost *host) {
     int act = blood_android_pending_keyboard_action(host);
     if (act == 0) return false;
     host->keyboard_retry_show = false;
+    uint64_t show_seq = host->keyboard_show_seq;
+    uint64_t wgen = host->window_gen;
+    uint64_t reset_seq = host->keyboard_reset_seq;
     if (act > 0) {
         host->keyboard_shown_in_tap = true;
     }
@@ -714,12 +772,44 @@ static bool blood_android_sync_keyboard(BloodAndroidHost *host) {
     } else {
         ANativeActivity_hideSoftInput(activity, ANATIVEACTIVITY_HIDE_SOFT_INPUT_IMPLICIT_ONLY);
     }
-    host->keyboard_open = act > 0 ? shown : false;
-    // A rejected request stays retryable through wants_keyboard on the next focus
-    // callback instead of leaving keyboard_open latched to a keyboard never shown.
-    host->keyboard_retry_show = act > 0 && !shown;
+    bool seq_changed = host->keyboard_show_seq != show_seq;
+    if (act < 0) {
+        host->keyboard_open = false;
+    } else if (shown) {
+        if (!seq_changed) {
+            host->keyboard_open = true;
+        } else if (!host->paused && !host->stopped && !host->destroyed &&
+                   !host->trapped && !host->keyboard_dismissed) {
+            // Keep keyboard_open with keyboard_retry_show across a mid-call surface
+            // replacement or focus/pause-resume reset so a replacement or resumed surface
+            // re-shows when it still wants the keyboard (and still hides if it drops
+            // wants_keyboard). The !trapped guard prevents a stale success from
+            // restoring keyboard_open on a trapped host.
+            host->keyboard_open = true;
+            if ((host->window_gen != wgen || host->keyboard_reset_seq != reset_seq) &&
+                (host->window_focused || host->window_gen != wgen)) {
+                host->keyboard_retry_show = true;
+            }
+        }
+    } else {
+        host->keyboard_open = false;
+        if (!seq_changed) {
+            // A rejected showSoftInput must not spin: setting keyboard_retry_show would make
+            // blood_android_unpin replay synchronously up to the configure replay cap and post
+            // AChoreographer frames on every vsync. Latch keyboard_show_rejected instead and
+            // return false so unpin drops the pin with no replay or frame. Guarding on
+            // !seq_changed and live pending-action state avoids dropping re-entrant ABA
+            // transitions (focus 0->1, pause->resume, wants 1->0->1, tap) or latching after
+            // teardown, dismissal, or deconfiguration.
+            host->keyboard_show_rejected =
+                host->wants_keyboard && host->window_focused &&
+                !host->paused && !host->stopped && !host->destroyed &&
+                host->configured && host->window != NULL && !host->trapped &&
+                !host->keyboard_dismissed;
+        }
+    }
     host->keyboard_sync_in_flight = false;
-    return true;
+    return act < 0 || shown || seq_changed;
 }
 
 // Caller must hold a pin on `host`. Returns true if `host` is not destroyed after
@@ -754,6 +844,8 @@ static bool blood_android_dispatch_pinned(
     }
     host->last_now_ns = now_ns;
     uint64_t tap_dismiss_seq = host->tap_keyboard_dismiss_seq;
+    bool tap_was_sliding = host->tap_was_sliding;
+    host->tap_was_sliding = false;
     host->event_in_flight = true;
     uint32_t req = blood_android_event(handle, kind, mods, a, b, now_ns, false, text, text_len);
     blood_android_borrow_remove(slot, handle, host);
@@ -773,6 +865,8 @@ static bool blood_android_dispatch_pinned(
         host->trapped = true;
         host->wants_frame = false;
         host->retry = false;
+        host->grabbed = false;
+        host->sliding = false;
         host->configure_pending = false;
         host->configure_force_resize = false;
         host->blur_pending = false;
@@ -781,6 +875,7 @@ static bool blood_android_dispatch_pinned(
         host->keyboard_dismissed = false;
         host->keyboard_shown_in_tap = false;
         host->keyboard_retry_show = false;
+        blood_android_bump_keyboard_show_seq(host);
         return true;
     }
 
@@ -792,26 +887,42 @@ static bool blood_android_dispatch_pinned(
         host->window == NULL || host->window_gen != wgen) {
         host->wants_frame = false;
         host->retry = false;
+        host->grabbed = false;
+        host->sliding = false;
         return true;
+    }
+
+    if (kind == BLOOD_ANDROID_EV_DOWN && host->active_pointer_id >= 0) {
+        host->grabbed = (req & BLOOD_ANDROID_REQ_DRAGGING) != 0u;
+        if (!host->grabbed) {
+            host->sliding = false;
+        }
+    } else if (kind == BLOOD_ANDROID_EV_BLUR || kind == BLOOD_ANDROID_EV_UP ||
+               kind == BLOOD_ANDROID_EV_RESIZE || kind == BLOOD_ANDROID_EV_SCROLL ||
+               host->active_pointer_id < 0) {
+        host->grabbed = false;
+        host->sliding = false;
     }
 
     bool new_wants_keyboard = (req & BLOOD_ANDROID_REQ_WANTS_KEYBOARD) != 0u;
     host->wants_keyboard = new_wants_keyboard;
     if (!new_wants_keyboard) {
         host->keyboard_dismissed = false;
+        blood_android_bump_keyboard_show_seq(host);
         if (!host->keyboard_open) {
             host->keyboard_retry_show = false;
         }
     } else if (kind == BLOOD_ANDROID_EV_UP && host->window_focused &&
                !host->paused && !host->stopped && !host->keyboard_shown_in_tap &&
-               host->keyboard_dismiss_seq == tap_dismiss_seq) {
-        // Explicit non-drag tap while an editor still wants the keyboard retries
+               !tap_was_sliding && host->keyboard_dismiss_seq == tap_dismiss_seq) {
+        // Explicit non-drag, non-slide tap while an editor still wants the keyboard retries
         // showSoftInput so Back (or API 33+ predictive back / IME collapse buttons
         // that never deliver AKEYCODE_BACK) cannot permanently latch it shut.
         // Keep keyboard_open intact until sync runs so a deferred/re-entrant
         // blur, resize, or Back dismiss still observes it.
         host->keyboard_dismissed = false;
         host->keyboard_retry_show = true;
+        blood_android_bump_keyboard_show_seq(host);
     }
     if (kind == BLOOD_ANDROID_EV_UP) {
         host->keyboard_shown_in_tap = false;
@@ -1050,6 +1161,8 @@ static void blood_android_configure_window_pinned(BloodAndroidHost *host, bool f
         node->renderer = r;
         node->window = win;
         node->ops = ops;
+        if (ops.set_fonts) ops.set_fonts(r, &host->fonts);
+        if (ops.set_images) ops.set_images(r, &host->images);
         host->renderer = r;
         host->renderer_ops = ops;
         host->renderer_retire_node = node;
@@ -1141,6 +1254,16 @@ done:
 
 // --- WindowHost ABI bridge (matching pkg/ui/ios/BloodViewController.m) ---
 
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_font(
+    uint64_t host, uint64_t face, const uint8_t *path, uint64_t len, uint64_t style) {
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (!s) return 0;
+    jobject context = s->activity ? s->activity->clazz : s->fonts.context;
+    bool ok = blood_android_font_asset(&s->fonts, context, face, path, len, style);
+    (void)blood_android_unpin(s);
+    return ok;
+}
+
 BLOOD_ANDROID_EXPORT float blood_ui_measure_text(
     uint64_t host,
     const uint8_t *text_ptr,
@@ -1165,6 +1288,23 @@ BLOOD_ANDROID_EXPORT float blood_ui_measure_text(
     return width;
 }
 
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_image(uint64_t host, uint64_t id,
+    const uint8_t *rgba, uint64_t len, uint64_t w, uint64_t h) {
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (!s) return 0;
+    uint32_t result = android_image_put(&s->images, id, rgba, len, w, h);
+    (void)blood_android_unpin(s);
+    return result;
+}
+
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_image_release(uint64_t host, uint64_t id) {
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (!s) return 0;
+    uint64_t result = android_image_release(&s->images, id);
+    (void)blood_android_unpin(s);
+    return result;
+}
+
 BLOOD_ANDROID_EXPORT uint64_t blood_ui_font_metrics(
     uint64_t host,
     float size_pt,
@@ -1182,6 +1322,32 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_font_metrics(
         if (r_ops.font_metrics(r, size_pt, (uint32_t)face, m)) {
             memcpy(out_ptr, m, sizeof(m));
             written = 4uLL;
+        }
+    }
+    (void)blood_android_unpin(s);
+    return written;
+}
+
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_window_display(
+    uint64_t host,
+    DisplayMetrics *out_ptr,
+    uint64_t out_len) {
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (s == NULL) return 0uLL;
+    uint64_t written = 0uLL;
+    if (out_ptr != NULL && out_len >= 1uLL && s->configured &&
+        !s->stopped && !s->trapped && isfinite(s->scale) && s->scale > 0.0f) {
+        float w_dp = (float)s->width_px / s->scale;
+        float h_dp = (float)s->height_px / s->scale;
+        if (isfinite(w_dp) && isfinite(h_dp) && w_dp > 0.0f && h_dp > 0.0f) {
+            DisplayMetrics dm;
+            memset(&dm, 0, sizeof(dm));
+            dm.frame = (blood_f32x4){ 0.0f, 0.0f, w_dp, h_dp };
+            dm.visible = dm.frame;
+            dm.scale = s->scale;
+            dm.flags = UI_DISPLAY_IS_PRIMARY | UI_DISPLAY_TOP_LEFT_ORIGIN;
+            memcpy(out_ptr, &dm, sizeof(dm));
+            written = 1uLL;
         }
     }
     (void)blood_android_unpin(s);
@@ -1250,6 +1416,19 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_present_frame(
             goto done;
         }
     }
+#ifdef BLOOD_ANDROID_VIEW
+    if (s->view_env && !s->surface_live) goto done;
+    JNIEnv *env = s->view_env;
+    if (s->surface_live) {
+        if ((*env)->MonitorEnter(env, s->surface_live) != JNI_OK) goto done;
+        jboolean live = JNI_FALSE;
+        (*env)->GetBooleanArrayRegion(env, s->surface_live, 0, 1, &live);
+        // BloodView clears BUSY after the enclosing tick returns.
+        if (live) (*env)->SetBooleanArrayRegion(env, s->surface_live, 1, 1, &live);
+        (*env)->MonitorExit(env, s->surface_live);
+        if (!live) goto done;
+    }
+#endif
     us = r_ops.present(
         r,
         quads_ptr,
@@ -1341,24 +1520,33 @@ static bool blood_android_track_touch(
     if (!isfinite(x_dp) || !isfinite(y_dp)) return true;
     int32_t ptr_id = host->active_pointer_id;
     uint64_t wgen = host->window_gen;
-    if (!host->dragging &&
-        hypotf(x_dp - host->origin_x_dp, y_dp - host->origin_y_dp) > BLOOD_ANDROID_DRAG_SLOP_DP) {
-        host->dragging = true;
-        if (!blood_android_dispatch_pinned(
-                host,
-                BLOOD_ANDROID_EV_BLUR,
-                0u,
-                blood_android_fixed16_dp(host->origin_x_dp),
-                blood_android_fixed16_dp(host->origin_y_dp),
-                now_ns,
-                NULL,
-                0,
-                false)) {
-            return false;
-        }
-        if (blood_android_input_valid(token, queue, qgen) == NULL ||
-            host->active_pointer_id != ptr_id || host->window_gen != wgen) {
-            return false;
+    float dx_dp = x_dp - host->origin_x_dp;
+    float dy_dp = y_dp - host->origin_y_dp;
+    if (!host->dragging && !host->sliding &&
+        hypotf(dx_dp, dy_dp) > BLOOD_ANDROID_DRAG_SLOP_DP) {
+        // A sideways drag on a grabbed View.on_drag control belongs to the control;
+        // a vertical drag (or any drag on a non-draggable control) scrolls the list.
+        if (host->grabbed && fabsf(dx_dp) > fabsf(dy_dp)) {
+            host->sliding = true;
+        } else {
+            host->dragging = true;
+            host->grabbed = false;
+            if (!blood_android_dispatch_pinned(
+                    host,
+                    BLOOD_ANDROID_EV_BLUR,
+                    0u,
+                    blood_android_fixed16_dp(host->origin_x_dp),
+                    blood_android_fixed16_dp(host->origin_y_dp),
+                    now_ns,
+                    NULL,
+                    0,
+                    false)) {
+                return false;
+            }
+            if (blood_android_input_valid(token, queue, qgen) == NULL ||
+                host->active_pointer_id != ptr_id || host->window_gen != wgen) {
+                return false;
+            }
         }
     }
     if (host->dragging) {
@@ -1454,6 +1642,8 @@ static int blood_android_handle_motion(
             host->origin_y_dp = y_dp;
             host->previous_y_dp = y_dp;
             host->dragging = false;
+            host->grabbed = false;
+            host->sliding = false;
             host->keyboard_shown_in_tap = false;
             host->tap_keyboard_dismiss_seq = host->keyboard_dismiss_seq;
             if (!blood_android_dispatch_pinned(
@@ -1514,8 +1704,10 @@ static int blood_android_handle_motion(
                 return 1;
             }
             bool was_dragging = host->dragging;
+            bool was_sliding = host->sliding;
             blood_android_reset_pointer(host);
             if (!was_dragging) {
+                host->tap_was_sliding = was_sliding;
                 if (!blood_android_dispatch_pinned(
                         host,
                         BLOOD_ANDROID_EV_UP,
@@ -1528,6 +1720,7 @@ static int blood_android_handle_motion(
                         false)) {
                     return 1;
                 }
+                host->tap_was_sliding = false;
             }
             return 1;
         }
@@ -1867,7 +2060,11 @@ static void blood_android_on_resume(ANativeActivity *activity) {
     BloodAndroidHost *host = blood_android_host(activity);
     if (host == NULL || host->destroyed) return;
     blood_android_pin(host);
+    bool was_paused = host->paused;
     host->paused = false;
+    if (was_paused) {
+        blood_android_bump_keyboard_show_seq(host);
+    }
     if (!host->stopped && host->window != NULL) {
         blood_android_configure_window_pinned(host, true);
     }
@@ -1995,6 +2192,8 @@ static void blood_android_on_pause(ANativeActivity *activity) {
     host->keyboard_dismissed = false;
     host->keyboard_shown_in_tap = false;
     host->keyboard_retry_show = false;
+    host->keyboard_reset_seq++;
+    blood_android_bump_keyboard_show_seq(host);
     blood_android_reset_pointer(host);
     (void)blood_android_unpin(host);
 }
@@ -2013,6 +2212,8 @@ static void blood_android_on_stop(ANativeActivity *activity) {
     host->keyboard_dismissed = false;
     host->keyboard_shown_in_tap = false;
     host->keyboard_retry_show = false;
+    host->keyboard_reset_seq++;
+    blood_android_bump_keyboard_show_seq(host);
     blood_android_reset_pointer(host);
     (void)blood_android_unpin(host);
 }
@@ -2022,6 +2223,7 @@ static void blood_android_on_destroy(ANativeActivity *activity) {
     if (host == NULL) return;
     blood_android_pin(host);
     activity->instance = NULL;
+    blood_android_fonts_close(&host->fonts, activity->env);
     host->activity = NULL;
     blood_android_slot_release(host->frame_token);
     host->frame_token = 0uLL;
@@ -2042,6 +2244,8 @@ static void blood_android_on_destroy(ANativeActivity *activity) {
     host->keyboard_dismissed = false;
     host->keyboard_shown_in_tap = false;
     host->keyboard_retry_show = false;
+    host->keyboard_reset_seq++;
+    blood_android_bump_keyboard_show_seq(host);
     ANativeWindow *old_win = host->window;
     host->window = NULL;
     blood_android_next_gen(&host->window_gen);
@@ -2069,6 +2273,8 @@ static void blood_android_on_window_focus_changed(ANativeActivity *activity, int
         host->window_focused = false;
         host->keyboard_dismissed = false;
         host->keyboard_retry_show = false;
+        host->keyboard_reset_seq++;
+        blood_android_bump_keyboard_show_seq(host);
         host->keyboard_shown_in_tap = false;
         blood_android_reset_pointer(host);
         if (host->event_in_flight || host->configure_in_flight || host->draining_retired) {
@@ -2084,6 +2290,7 @@ static void blood_android_on_window_focus_changed(ANativeActivity *activity, int
         host->blur_pending = false;
         if (!was_focused) {
             host->keyboard_dismissed = false;
+            blood_android_bump_keyboard_show_seq(host);
             if (host->keyboard_open) {
                 host->keyboard_retry_show = true;
             }
@@ -2318,3 +2525,7 @@ BLOOD_ANDROID_EXPORT void ANativeActivity_onCreate(
         ops.on_activity_create(activity->vm);
     }
 }
+
+#ifdef BLOOD_ANDROID_VIEW
+#include "view_jni.inc"
+#endif

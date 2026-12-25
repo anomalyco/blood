@@ -67,10 +67,30 @@ priv fn win_u16_zeroed(count: u64) -> Vec<u16> {
     Vec.filled<u16>(count, 0u16)
 }
 
+priv fn win_is_open_resource_error(code: i32) -> bool {
+    code == std.os.EMFILE || code == std.os.ENFILE || code == std.os.ENOMEM
+}
+
+/// Unknown metadata or tags fail closed as links, but resource exhaustion must remain observable.
+priv fn win_nofollow_errno(code: i32) -> i32 {
+    if win_is_open_resource_error(code) { code } else { std.os.ELOOP }
+}
+
+/// Preserve the first query's error unless only the fallback reports resource exhaustion.
+priv fn win_reparse_query_errno(fati_gle: u32, ioctl_gle: u32) -> i32 {
+    let first = std.sys.win32_error_to_errno(fati_gle)
+    let fallback = std.sys.win32_error_to_errno(ioctl_gle)
+    if fati_gle == 0u32 || (!win_is_open_resource_error(first) && win_is_open_resource_error(fallback)) {
+        fallback
+    } else {
+        first
+    }
+}
+
 /// Queries a guaranteed non-zero reparse tag on open Win32 handle `h` (when
 /// `FILE_ATTRIBUTE_REPARSE_POINT` is set): tries stack `FILE_ATTRIBUTE_TAG_INFO` first (zero
 /// Arena allocation), then falls back to `FSCTL_GET_REPARSE_POINT`, failing closed with
-/// `win32_error_to_errno(gle)` (`0 -> EIO`) if neither yields a non-zero tag.
+/// the resource or first available error (`0 -> EIO`) if neither yields a non-zero tag.
 priv fn win_query_reparse_tag_strict(h: u64) -> u32 fails { std.os.Errno } {
     if std.os.target() is .Windows {
         let fati: std.sys.WinFileAttrTagInfo = std.sys.WinFileAttrTagInfo {
@@ -114,24 +134,10 @@ priv fn win_query_reparse_tag_strict(h: u64) -> u32 fails { std.os.Errno } {
             } else {
                 0u32
             }
-            let gle: u32 = if fati_gle != 0u32 { fati_gle } else { ioctl_gle }
-            if gle == 0u32 {
-                fail std.os.Errno { code: std.os.EIO }
-            }
-            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+            fail std.os.Errno { code: win_reparse_query_errno(fati_gle, ioctl_gle) }
         }
     } else {
         fail std.os.Errno { code: std.os.ENOSYS }
-    }
-}
-
-/// Queries a non-zero reparse tag on open Win32 handle `h`. Returns `None` on failure or zero
-/// tag so `O_NOFOLLOW` fails closed.
-priv fn win_query_reparse_tag_checked(h: u64) -> Option<u32> {
-    try {
-        .Some(win_query_reparse_tag_strict(h)?)
-    } catch {
-        std.os.Errno { .. } => .None,
     }
 }
 
@@ -201,14 +207,15 @@ priv fn win_nt_err(status: u32, rtl_fp: u64) -> i32 {
 /// Opens a handle strictly relative to open kernel directory handle `dir_handle` via
 /// `NtCreateFile(RootDirectory = dir_handle, ObjectName = rel_units)`, eliminating path-based
 /// junction-swap TOCTOU (CVE-2022-21658). Allocates `UNICODE_STRING`, `OBJECT_ATTRIBUTES`, and
-/// `IO_STATUS_BLOCK` on the thread-local `Arena` (zero heap allocation).
-priv fn win_nt_open_relative(
+/// `IO_STATUS_BLOCK` on the thread-local `Arena` (zero heap allocation) and returns
+/// `(handle, io_status_information)`.
+priv fn win_nt_open_relative_info(
     dir_handle: u64,
     rel_units: Vec<u16>,
     desired_access: u32,
     create_disp: u32,
     create_opts: u32,
-) -> u64 fails { std.os.Errno } {
+) -> (u64, u64) fails { std.os.Errno } {
     if std.os.target() is .Windows {
         let (nt_fp, rtl_fp): (u64, u64) = std.rt.win_nt_resolve()
         if nt_fp == 0u64 {
@@ -255,11 +262,27 @@ priv fn win_nt_open_relative(
             if (status & 0x8000_0000u32) != 0u32 {
                 fail std.os.Errno { code: win_nt_err(status, rtl_fp) }
             }
-            out_h
+            let info = std.bytes.load_u64_le(iosb, WIN_IOSB_OFF_INFO)
+            (out_h, info)
         }
     } else {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
+}
+
+/// Opens a handle strictly relative to open kernel directory handle `dir_handle` via
+/// `NtCreateFile(RootDirectory = dir_handle, ObjectName = rel_units)`.
+priv fn win_nt_open_relative(
+    dir_handle: u64,
+    rel_units: Vec<u16>,
+    desired_access: u32,
+    create_disp: u32,
+    create_opts: u32,
+) -> u64 fails { std.os.Errno } {
+    let (h, _): (u64, u64) = win_nt_open_relative_info(
+        dir_handle, rel_units, desired_access, create_disp, create_opts,
+    )?
+    h
 }
 
 /// Result of registering an opened Win32/NT handle in `win_fd_table`. On failure, `unlink_fallback`
@@ -305,12 +328,38 @@ priv fn win_close_failed_open_handle(h: u64, delete_on_fail: bool) -> bool {
     }
 }
 
+/// Whether a successful `CreateFileW` or `NtCreateFile` call created a file or opened one.
+/// `Unknown` means `GetLastError` was not queried (treated as existing if truncation applies).
+@derive(Copy, Eq)
+priv enum WinOpenOutcome {
+    CreatedNew,
+    OpenedExisting,
+    Unknown,
+}
+
+/// Mutually exclusive action run on an opened Win32/NT handle around `O_NOFOLLOW` and
+/// `O_DIRECTORY` validation. `DeleteOnFail` applies only to a newly created `O_CREAT | O_EXCL`
+/// file; `TruncateExisting` applies only to an already-existing file opened with `O_TRUNC`.
+@derive(Copy, Eq)
+priv enum WinOpenPostAction {
+    None,
+    DeleteOnFail,
+    TruncateExisting,
+}
+
 /// Validates an opened Win32/NT handle against `O_NOFOLLOW` (fail-closed on query error or any
-/// name-surrogate reparse tag) and `O_DIRECTORY` / non-directory expectations, then registers it
-/// in `win_fd_table`. Closes `h` on any failure, unlinking via `ReOpenFile(WIN_DELETE)` +
-/// `FileDispositionInfo` when `delete_on_fail` is true.
-priv fn win_register_opened_handle(h: u64, flags: i32, delete_on_fail: bool) -> WinRegisterResult {
+/// name-surrogate reparse tag) and `O_DIRECTORY` / non-directory expectations, applies deferred
+/// handle truncation when `post` is `TruncateExisting` on a disk file (refreshing
+/// modification/change timestamps even when already empty), and registers `h` in
+/// `win_fd_table`. Closes `h` on any failure, unlinking via `ReOpenFile(WIN_DELETE)` +
+/// `FileDispositionInfo` when `post` is `DeleteOnFail`.
+priv fn win_register_opened_handle(
+    h: u64,
+    flags: i32,
+    post: WinOpenPostAction,
+) -> WinRegisterResult {
     if std.os.target() is .Windows {
+        let delete_on_fail = post is .DeleteOnFail
         let acc_bits: i32 = flags & 3
         let is_dir_req: bool = (flags & std.os.o_directory()) != 0
         let is_nofollow: bool = (flags & std.os.o_nofollow()) != 0
@@ -334,22 +383,22 @@ priv fn win_register_opened_handle(h: u64, flags: i32, delete_on_fail: bool) -> 
             if iok == 0 {
                 let gle: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
                 let unlink_fallback: bool = win_close_failed_open_handle(h, delete_on_fail)
-                let code: i32 = if gle == WIN_ERR_ACCESS_DENIED {
-                    std.sys.win32_error_to_errno(gle)
-                } else if is_nofollow {
-                    std.os.ELOOP
+                let mapped = std.sys.win32_error_to_errno(gle)
+                let code: i32 = if is_nofollow && gle != WIN_ERR_ACCESS_DENIED {
+                    win_nofollow_errno(mapped)
                 } else {
-                    std.sys.win32_error_to_errno(gle)
+                    mapped
                 }
                 return WinRegisterResult.Fail { code, unlink_fallback }
             }
             if is_nofollow && (info.attrs & WIN_ATTR_REPARSE_POINT) != 0u32 {
-                match win_query_reparse_tag_checked(h) {
-                    Option.None => {
+                let tag_result: Result<u32, std.os.Errno> = try win_query_reparse_tag_strict(h)
+                match tag_result {
+                    .Err(std.os.Errno { code }) => {
                         let unlink_fallback: bool = win_close_failed_open_handle(h, delete_on_fail)
-                        return WinRegisterResult.Fail { code: std.os.ELOOP, unlink_fallback }
+                        return WinRegisterResult.Fail { code: win_nofollow_errno(code), unlink_fallback }
                     },
-                    Option.Some(tag) => {
+                    .Ok(tag) => {
                         if std.sys.win_is_symlink_or_junction(info.attrs, tag) {
                             let unlink_fallback: bool = win_close_failed_open_handle(h, delete_on_fail)
                             return WinRegisterResult.Fail { code: std.os.ELOOP, unlink_fallback }
@@ -364,6 +413,17 @@ priv fn win_register_opened_handle(h: u64, flags: i32, delete_on_fail: bool) -> 
             if !is_dir_req && (info.attrs & WIN_ATTR_DIRECTORY) != 0u32 {
                 let unlink_fallback: bool = win_close_failed_open_handle(h, delete_on_fail)
                 return WinRegisterResult.Fail { code: std.os.EISDIR, unlink_fallback }
+            }
+            if (post is .TruncateExisting) && ftype == WIN_FILE_TYPE_DISK {
+                let prior = if info.size_hi == 0 && info.size_lo == 0 {
+                    WinTruncatePriorSize.Empty
+                } else {
+                    WinTruncatePriorSize.NonEmpty
+                }
+                if (try win_truncate_disk_handle(h, prior)) is .Err(std.os.Errno { code }) {
+                    let unlink_fallback = win_close_failed_open_handle(h, delete_on_fail)
+                    return WinRegisterResult.Fail { code, unlink_fallback }
+                }
             }
         }
         let fd_flags: u32 = if acc_bits == std.os.O_RDWR {
@@ -390,6 +450,42 @@ priv fn win_register_opened_handle(h: u64, flags: i32, delete_on_fail: bool) -> 
     }
 }
 
+// CREATE_NEW alone follows a dangling symlink and can create its target.
+priv fn win_open_nofollow(flags: i32) -> bool {
+    (flags & std.os.o_nofollow()) != 0
+        || ((flags & std.os.O_CREAT) != 0 && (flags & std.os.O_EXCL) != 0)
+}
+
+/// True when `O_TRUNC` should open with `OPEN_ALWAYS` / `OPEN_EXISTING` (or `FILE_OPEN_IF` /
+/// `FILE_OPEN`) and truncate the validated handle via `win_truncate_disk_handle`.
+/// Win32 `CREATE_ALWAYS` and NT `FILE_OVERWRITE*` fail `ACCESS_DENIED` on existing hidden or
+/// system files when called with `FILE_ATTRIBUTE_NORMAL`, and strip a symlink's reparse point
+/// under `OPEN_REPARSE_POINT` before `O_NOFOLLOW` can return `ELOOP`. Deferred truncation also
+/// preserves existing file attributes, alternate data streams, and extended attributes (matching
+/// POSIX `O_TRUNC`), and leaves `O_RDONLY | O_TRUNC` on existing regular files failing `EACCES`
+/// without truncating (newly created files skip truncation).
+priv fn win_open_defer_trunc(flags: i32) -> bool {
+    let is_dir_req = (flags & std.os.o_directory()) != 0
+    let is_creat = (flags & std.os.O_CREAT) != 0
+    let is_excl = (flags & std.os.O_EXCL) != 0
+    let is_trunc = (flags & std.os.O_TRUNC) != 0
+    is_trunc && !is_dir_req && !(is_creat && is_excl)
+}
+
+/// Returns the mutually exclusive post-open action for `flags` and kernel open `outcome`.
+priv fn win_open_post_action(flags: i32, outcome: WinOpenOutcome) -> WinOpenPostAction {
+    let is_dir_req = (flags & std.os.o_directory()) != 0
+    let is_creat = (flags & std.os.O_CREAT) != 0
+    let is_excl = (flags & std.os.O_EXCL) != 0
+    if is_creat && is_excl && !is_dir_req {
+        .DeleteOnFail
+    } else if win_open_defer_trunc(flags) && (!is_creat || !(outcome is .CreatedNew)) {
+        .TruncateExisting
+    } else {
+        .None
+    }
+}
+
 /// Core Win32 `CreateFileW` open over a caller-pinned NUL-terminated UTF-16 pointer. Always
 /// passes `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` (`7`) and
 /// `lpSecurityAttributes = 0` (`bInheritHandle = FALSE` -> race-free `O_CLOEXEC`). Enforces
@@ -398,9 +494,9 @@ priv fn win_open_ptr(path_ptr: u64, flags: i32) -> i32 fails { std.os.Errno } {
     if std.os.target() is .Windows {
         let acc_bits: i32 = flags & 3
         let is_dir_req: bool = (flags & std.os.o_directory()) != 0
-        let is_nofollow: bool = (flags & std.os.o_nofollow()) != 0
         let is_creat: bool = (flags & std.os.O_CREAT) != 0
         let is_excl: bool = (flags & std.os.O_EXCL) != 0
+        let is_nofollow: bool = win_open_nofollow(flags)
         let is_trunc: bool = (flags & std.os.O_TRUNC) != 0
         let access: u32 = if is_dir_req {
             WIN_FILE_LIST_DIRECTORY | WIN_FILE_TRAVERSE | WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE
@@ -411,13 +507,14 @@ priv fn win_open_ptr(path_ptr: u64, flags: i32) -> i32 fails { std.os.Errno } {
         } else {
             WIN_GENERIC_READ
         }
+        let defer_trunc = win_open_defer_trunc(flags)
         let disp: u32 = if is_creat && is_excl {
             WIN_CREATE_NEW
-        } else if is_creat && is_trunc {
+        } else if is_creat && is_trunc && !defer_trunc {
             WIN_CREATE_ALWAYS
         } else if is_creat {
             WIN_OPEN_ALWAYS
-        } else if is_trunc {
+        } else if is_trunc && !defer_trunc {
             WIN_TRUNCATE_EXISTING
         } else {
             WIN_OPEN_EXISTING
@@ -429,11 +526,25 @@ priv fn win_open_ptr(path_ptr: u64, flags: i32) -> i32 fails { std.os.Errno } {
         if is_nofollow {
             cf_flags = cf_flags | WIN_FLAG_OPEN_REPARSE_POINT
         }
-        let h: u64 = provide { std.rt.WinKernelSys } {
-            std.rt.WinKernelSys.create_file_w(std.rt.win_opt_ptr(path_ptr), access, std.sys.WIN_SHARE_ALL, Option.None, disp, cf_flags, 0u64)
+        let need_exist_gle = defer_trunc && is_creat
+        let (h, gle): (u64, u32) = provide { std.rt.WinKernelSys } {
+            let raw_h = std.rt.WinKernelSys.create_file_w(
+                std.rt.win_opt_ptr(path_ptr),
+                access,
+                std.sys.WIN_SHARE_ALL,
+                .None,
+                disp,
+                cf_flags,
+                0,
+            )
+            let err: u32 = if raw_h == std.os.WIN_INVALID_HANDLE || need_exist_gle {
+                std.rt.WinKernelSys.get_last_error()
+            } else {
+                0
+            }
+            (raw_h, err)
         }
         if h == std.os.WIN_INVALID_HANDLE {
-            let gle: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
             if gle == WIN_ERR_ACCESS_DENIED && !is_dir_req {
                 let attr: std.sys.WinFileAttrData = win_zero_attr_data()
                 let aok: i32 = provide { WinFsSys } {
@@ -445,8 +556,19 @@ priv fn win_open_ptr(path_ptr: u64, flags: i32) -> i32 fails { std.os.Errno } {
             }
             fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
         }
-        let delete_on_fail: bool = is_creat && is_excl && !is_dir_req
-        match win_register_opened_handle(h, flags, delete_on_fail) {
+        // CreateFileW(OPEN_ALWAYS) sets LastError to 0 on creation and ERROR_ALREADY_EXISTS (183)
+        // on opening an existing file; treat any non-zero code as existing (fail closed).
+        let outcome: WinOpenOutcome = if is_creat && is_excl {
+            .CreatedNew
+        } else if !is_creat {
+            .OpenedExisting
+        } else if need_exist_gle {
+            if gle == 0 { .CreatedNew } else { .OpenedExisting }
+        } else {
+            .Unknown
+        }
+        let post = win_open_post_action(flags, outcome)
+        match win_register_opened_handle(h, flags, post) {
             WinRegisterResult.Ok { fd } => fd,
             WinRegisterResult.Fail { code, unlink_fallback } => {
                 if unlink_fallback {
@@ -512,9 +634,9 @@ pub fn std.rt.win_open_at(raw_dir: i32, rel_bytes: [u8], flags: i32, mode: u32) 
     if std.sys.win_nt_rel_wide(rel) is .Some(nt_rel) {
         let acc_bits: i32 = flags & 3
         let is_dir_req: bool = (flags & std.os.o_directory()) != 0
-        let is_nofollow: bool = (flags & std.os.o_nofollow()) != 0
         let is_creat: bool = (flags & std.os.O_CREAT) != 0
         let is_excl: bool = (flags & std.os.O_EXCL) != 0
+        let is_nofollow: bool = win_open_nofollow(flags)
         let is_trunc: bool = (flags & std.os.O_TRUNC) != 0
         let access: u32 = if is_dir_req {
             WIN_FILE_LIST_DIRECTORY | WIN_FILE_TRAVERSE | WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE
@@ -525,13 +647,14 @@ pub fn std.rt.win_open_at(raw_dir: i32, rel_bytes: [u8], flags: i32, mode: u32) 
         } else {
             WIN_GENERIC_READ | WIN_SYNCHRONIZE
         }
+        let defer_trunc = win_open_defer_trunc(flags)
         let disp: u32 = if is_creat && is_excl {
             NT_FILE_CREATE
-        } else if is_creat && is_trunc {
+        } else if is_creat && is_trunc && !defer_trunc {
             NT_FILE_OVERWRITE_IF
         } else if is_creat {
             NT_FILE_OPEN_IF
-        } else if is_trunc {
+        } else if is_trunc && !defer_trunc {
             NT_FILE_OVERWRITE
         } else {
             NT_FILE_OPEN
@@ -545,16 +668,21 @@ pub fn std.rt.win_open_at(raw_dir: i32, rel_bytes: [u8], flags: i32, mode: u32) 
         if is_nofollow {
             opts = opts | NT_OPT_OPEN_REPARSE_POINT
         }
-        let h: u64 = {
+        let (h, info): (u64, u64) = {
             let pin: WinFdPin = win_fd_pin(raw_dir)?
             defer win_fd_unpin(move pin)
             if !(pin.kind is std.os.WinFdKind.Dir) {
                 fail std.os.Errno { code: std.os.ENOTDIR }
             }
-            win_nt_open_relative(pin.handle, nt_rel, access, disp, opts)?
+            win_nt_open_relative_info(pin.handle, nt_rel, access, disp, opts)?
         }
-        let delete_on_fail: bool = is_creat && is_excl && !is_dir_req
-        return match win_register_opened_handle(h, flags, delete_on_fail) {
+        let outcome: WinOpenOutcome = if is_creat && info == NT_FILE_CREATED {
+            .CreatedNew
+        } else {
+            .OpenedExisting
+        }
+        let post = win_open_post_action(flags, outcome)
+        return match win_register_opened_handle(h, flags, post) {
             WinRegisterResult.Ok { fd } => fd,
             WinRegisterResult.Fail { code, unlink_fallback } => {
                 if unlink_fallback {
