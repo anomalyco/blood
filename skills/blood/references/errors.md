@@ -82,7 +82,7 @@ The parser can report a specific code such as `unclosed_delimiter` or fall back 
 | `let_else_falls_through` | a `let ... else` block that does not diverge | end it in `fail`, `break` or `continue` |
 | `unbound_name` | a name nothing declares, or a private name outside its home | fix the spelling or the full path |
 | `unclosed_delimiter` | a `(`, `[` or `{` with no partner | close it |
-| `old_syntax` | a form Blood replaced (e.g. an `as` cast) | write the form the message names |
+| `old_syntax` | a form Blood replaced (e.g. an `as` cast) | write the form the message names; for supported legacy forms, see `blood rewrite` and `blood guide upgrading` |
 | `unterminated_string` | a string literal with no closing quote | close it |
 | `duplicate_definition` | one name declared twice in a scope | rename or delete one |
 | `not_built_yet` | a construct that parses but is not implemented | use the shape the message names |

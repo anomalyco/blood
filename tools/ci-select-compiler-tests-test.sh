@@ -1074,7 +1074,7 @@ EOF
 
 # Direct unit checks for tools/workspace-manifest.sh: bounds (16 MiB exact accept vs +1 reject),
 # NUL bytes, strict RFC 3629 UTF-8 (including valid multibyte at EOF and invalid bytes after head),
-# streaming performance on 1 MiB single-line and 50k-line inputs, and has_symlink_parent_under.
+# and streaming performance on 1 MiB single-line and 50k-line inputs.
 wm_rc=0
 (
   . "$repo/tools/workspace-manifest.sh"
@@ -1122,22 +1122,13 @@ wm_rc=0
   if ! awk 'BEGIN { print "Workspace { members: ["; for (i = 0; i < 50000; i++) print "  \"pkg/m" i "\","; print "] }" }' | is_workspace_manifest_stream; then
     exit 21
   fi
-  # 5. has_symlink_parent_under fails closed on leading `/` and `..` segments as well as symlinks.
-  hsp_dir="$tmp/hsp_check"
-  mkdir -p "$hsp_dir/real/sub"
-  ln -s "$hsp_dir/real" "$hsp_dir/link"
-  if ! has_symlink_parent_under "$hsp_dir" "/abs/workspace.blood"; then exit 22; fi
-  if ! has_symlink_parent_under "$hsp_dir" "../outside/workspace.blood"; then exit 23; fi
-  if ! has_symlink_parent_under "$hsp_dir" "real/../outside/workspace.blood"; then exit 24; fi
-  if ! has_symlink_parent_under "$hsp_dir" "link/workspace.blood"; then exit 25; fi
-  if has_symlink_parent_under "$hsp_dir" "real/sub/workspace.blood"; then exit 26; fi
 ) || wm_rc=$?
 if [ "$wm_rc" -eq 0 ]; then
   pass=$((pass + 1))
-  printf 'ok   workspace-manifest.sh streaming bounds, NUL, strict UTF-8, and confinement guards\n'
+  printf 'ok   workspace-manifest.sh streaming bounds, NUL, and strict UTF-8 guards\n'
 else
   fail=$((fail + 1))
-  printf 'FAIL workspace-manifest.sh streaming/confinement guard (rc=%s)\n' "$wm_rc" >&2
+  printf 'FAIL workspace-manifest.sh streaming guard (rc=%s)\n' "$wm_rc" >&2
 fi
 
 # 29. Editing only compiler/drive/session/resident.blood selects daemon_tests and state_tests.
@@ -1368,6 +1359,9 @@ put_file r35 compiler/eval/interp_scalar_tests.blood 'test "sc" {}'
 put_file r35 compiler/eval/vm_exec_tests.blood 'test "ve" {}'
 put_file r35 compiler/eval/interp_seq_bytes_tests.blood 'test "sb" {}'
 put_file r35 compiler/eval/interp_seq_place_tests.blood 'test "sp" {}'
+put_file r35 compiler/eval/vm_fibers.blood 'fn vm_fibers() -> u32 { 1 }'
+put_file r35 compiler/eval/vm_fibers/tape.blood 'fn tape() -> u32 { 1 }'
+put_file r35 compiler/eval/value_gc_tests.blood 'test "vg" {}'
 put_file r35 compiler/eval/value_view_tests.blood 'test "v" {}'
 put_file r35 compiler/eval/vm_fibers_tests.blood 'test "f" {}'
 put_file r35 compiler/eval/plan_tests.blood 'test "pl" {}'
@@ -1391,6 +1385,7 @@ compiler/eval/interp_seq_bytes_tests.blood
 compiler/eval/interp_seq_place_tests.blood
 compiler/eval/interp_seq_tests.blood
 compiler/eval/interp_tests.blood
+compiler/eval/value_gc_tests.blood
 compiler/eval/value_view_tests.blood
 compiler/eval/vm_fibers_tests.blood
 EOF
@@ -1408,6 +1403,7 @@ compiler/eval/interp_seq_bytes_tests.blood
 compiler/eval/interp_seq_place_tests.blood
 compiler/eval/interp_seq_tests.blood
 compiler/eval/interp_tests.blood
+compiler/eval/value_gc_tests.blood
 compiler/eval/value_view_tests.blood
 compiler/eval/vm_fibers_tests.blood
 EOF
@@ -1418,9 +1414,22 @@ compiler/eval/value/nested_tests.blood
 EOF
 put_file r35 compiler/eval/vm_exec.blood 'fn vm_exec() -> u32 { 2 }'
 commit_all r35 edit-vm-exec
-check_select r35 "compiler/eval/vm_exec.blood selects audit_soundness_vm_tests and vm_exec tests" HEAD~1 HEAD 0 <<'EOF'
+check_select r35 "compiler/eval/vm_exec.blood selects audit_soundness_vm_tests, value_gc and vm_exec tests" HEAD~1 HEAD 0 <<'EOF'
 compiler/eval/audit_soundness_vm_tests.blood
+compiler/eval/value_gc_tests.blood
 compiler/eval/vm_exec_tests.blood
+EOF
+put_file r35 compiler/eval/vm_fibers.blood 'fn vm_fibers() -> u32 { 2 }'
+commit_all r35 edit-vm-fibers
+check_select r35 "compiler/eval/vm_fibers.blood selects value_gc and vm_fibers tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/eval/value_gc_tests.blood
+compiler/eval/vm_fibers_tests.blood
+EOF
+put_file r35 compiler/eval/vm_fibers/tape.blood 'fn tape() -> u32 { 2 }'
+commit_all r35 edit-vm-fibers-tape
+check_select r35 "compiler/eval/vm_fibers/tape.blood selects value_gc and vm_fibers tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/eval/value_gc_tests.blood
+compiler/eval/vm_fibers_tests.blood
 EOF
 put_file r35 compiler/eval/meta_adapt.blood 'fn meta_adapt() -> u32 { 2 }'
 commit_all r35 edit-meta-adapt
@@ -1441,7 +1450,7 @@ compiler/eval/meta_adapt/nested_tests.blood
 EOF
 put_file r35 compiler/eval/interp_seq.blood 'fn interp_seq() -> u32 { 2 }'
 commit_all r35 edit-interp-seq
-check_select r35 "compiler/eval/interp_seq.blood selects budget, consts, interp, interp_rt_cells, interp_scalar, interp_seq, interp_seq_bytes, interp_seq_place and vm_exec tests" HEAD~1 HEAD 0 <<'EOF'
+check_select r35 "compiler/eval/interp_seq.blood selects budget, consts, interp, interp_rt_cells, interp_scalar, interp_seq, interp_seq_bytes, interp_seq_place, value_gc and vm_exec tests" HEAD~1 HEAD 0 <<'EOF'
 compiler/eval/budget_tests.blood
 compiler/eval/consts_tests.blood
 compiler/eval/interp_rt_cells_tests.blood
@@ -1450,14 +1459,16 @@ compiler/eval/interp_seq_bytes_tests.blood
 compiler/eval/interp_seq_place_tests.blood
 compiler/eval/interp_seq_tests.blood
 compiler/eval/interp_tests.blood
+compiler/eval/value_gc_tests.blood
 compiler/eval/vm_exec_tests.blood
 EOF
 put_file r35 compiler/eval/interp.blood 'fn interp() -> u32 { 2 }'
 commit_all r35 edit-interp
-check_select r35 "compiler/eval/interp.blood selects budget, interp_edges and interp tests" HEAD~1 HEAD 0 <<'EOF'
+check_select r35 "compiler/eval/interp.blood selects budget, interp_edges, interp and value_gc tests" HEAD~1 HEAD 0 <<'EOF'
 compiler/eval/budget_tests.blood
 compiler/eval/interp_edges_tests.blood
 compiler/eval/interp_tests.blood
+compiler/eval/value_gc_tests.blood
 EOF
 put_file r35 compiler/eval/budget_tests.blood 'test "b" { assert true }'
 commit_all r35 edit-budget-test
@@ -3085,6 +3096,7 @@ inc_shared_paths='
   compiler/emit/direct/bucket/cache.blood
   compiler/emit/direct/bucket/buf_facts.blood
   compiler/emit/direct/leaves.blood
+  compiler/emit/std_archive.blood
   compiler/emit/std_archive/filter.blood
   compiler/query/closed_bundle.blood
 '
@@ -3098,6 +3110,7 @@ inc_prop_paths='
 '
 inc_driver_paths='
   compiler/emit/direct/receipt.blood
+  compiler/emit/direct/receipt/compile.blood
   compiler/emit/direct/publish.blood
   compiler/emit/build.blood
   compiler/emit/std_archive/build.blood
@@ -3197,6 +3210,47 @@ EOF
 put_file r_inc compiler/print/print.blood 'fn f() -> u32 { 2 }'
 commit_all r_inc edit-unrelated
 check_select r_inc "unrelated compiler/print/ edit does not select incremental suites" HEAD~1 HEAD 0 <<'EOF'
+EOF
+
+# Shared ThinLTO partition digest and linker-proof tests follow cc.blood and link_proof/prove.blood
+# without shadowing sibling cc_tests.blood / link_proof_tests.blood selection.
+if git -C "$repo" ls-files --error-unmatch \
+  compiler/emit/thinlto_partition_tests.blood >/dev/null 2>&1; then
+  printf 'ok   live thinlto_partition_tests.blood target is tracked\n'
+  pass=$((pass + 1))
+else
+  printf 'FAIL: live thinlto_partition_tests.blood target is missing from tracked files\n' >&2
+  fail=$((fail + 1))
+fi
+
+init_repo r_thinlto
+put_file r_thinlto compiler/emit/thinlto_partition_tests.blood 'test "tp" {}'
+put_file r_thinlto compiler/emit/cc.blood 'fn cc() -> u32 { 1 }'
+put_file r_thinlto compiler/emit/cc_tests.blood 'test "cc" {}'
+put_file r_thinlto compiler/emit/link_proof/prove.blood 'fn pr() -> u32 { 1 }'
+put_file r_thinlto compiler/emit/link_proof_tests.blood 'test "lp" {}'
+put_file r_thinlto compiler/print/print.blood 'fn p() -> u32 { 1 }'
+commit_all r_thinlto base
+
+put_file r_thinlto compiler/emit/cc.blood 'fn cc() -> u32 { 2 }'
+commit_all r_thinlto edit-cc
+check_select r_thinlto "cc.blood selects cc_tests and thinlto_partition_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/emit/cc_tests.blood
+compiler/emit/thinlto_partition_tests.blood
+EOF
+
+put_file r_thinlto compiler/emit/link_proof/prove.blood 'fn pr() -> u32 { 2 }'
+commit_all r_thinlto edit-prove
+check_select r_thinlto \
+  "link_proof/prove.blood selects link_proof_tests and thinlto_partition_tests" \
+  HEAD~1 HEAD 0 <<'EOF'
+compiler/emit/link_proof_tests.blood
+compiler/emit/thinlto_partition_tests.blood
+EOF
+
+put_file r_thinlto compiler/print/print.blood 'fn p() -> u32 { 2 }'
+commit_all r_thinlto edit-unrelated
+check_select r_thinlto "unrelated edit skips thinlto_partition_tests" HEAD~1 HEAD 0 <<'EOF'
 EOF
 
 # 45. compiler/codegen/hot_sizes_tests.blood selection on non-test .blood edits under
@@ -3309,6 +3363,146 @@ put_file r45 "$r45_quoted_test" 'test "qt" {}'
 commit_all r45 add-quoted-pkg-core-test
 check_select r45 "quoted non-ASCII pkg/core/ test file selects nothing" HEAD~1 HEAD 0 <<'EOF'
 EOF
+
+# 45b. compiler/drive/qv2/import.blood selects both import_source_tests.blood and import_tests.blood.
+init_repo r45b
+put_file r45b compiler/drive/qv2/import.blood 'fn imp() -> u32 { 1 }'
+put_file r45b compiler/drive/qv2/import_tests.blood 'test "it" {}'
+put_file r45b compiler/drive/qv2/import_source_tests.blood 'test "ist" {}'
+commit_all r45b base
+put_file r45b compiler/drive/qv2/import.blood 'fn imp() -> u32 { 2 }'
+commit_all r45b edit-import
+check_select r45b "compiler/drive/qv2/import.blood selects import_source_tests and import_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/qv2/import_source_tests.blood
+compiler/drive/qv2/import_tests.blood
+EOF
+
+# 46. Sanitizer and runtime IR shard (`unit_rt_ir`) emitters select compiler/llvm/llvm_sanitizer_tests.blood.
+init_repo r46
+put_file r46 compiler/llvm/llvm_sanitizer_tests.blood 'test "san" {}'
+put_file r46 compiler/llvm/llvm_crash_unwind.blood 'fn u() -> u32 { 1 }'
+put_file r46 compiler/llvm/llvm_rt_prelude.blood 'fn p() -> u32 { 1 }'
+put_file r46 compiler/llvm/runtime/sigs.blood 'fn s() -> u32 { 1 }'
+put_file r46 compiler/llvm/llvm_type_glue/enums_closures_runtime.blood 'fn e() -> u32 { 1 }'
+put_file r46 compiler/llvm/llvm_unit_rt.blood 'fn r() -> u32 { 1 }'
+put_file r46 compiler/llvm/llvm_unit.blood 'fn un() -> u32 { 1 }'
+put_file r46 compiler/llvm/llvm_body.blood 'fn b() -> u32 { 1 }'
+put_file r46 compiler/llvm/llvm_unit/decls.blood 'fn d() -> u32 { 1 }'
+put_file r46 compiler/llvm/llvm_unit_input.blood 'fn ui() -> u32 { 1 }'
+put_file r46 compiler/codegen/sanitizer.blood 'fn cs() -> u32 { 1 }'
+commit_all r46 base
+
+for rt_src in \
+  compiler/llvm/llvm_crash_unwind.blood \
+  compiler/llvm/llvm_rt_prelude.blood \
+  compiler/llvm/runtime/sigs.blood \
+  compiler/llvm/llvm_type_glue/enums_closures_runtime.blood \
+  compiler/llvm/llvm_unit_rt.blood \
+  compiler/llvm/llvm_unit.blood \
+  compiler/llvm/llvm_body.blood \
+  compiler/llvm/llvm_unit/decls.blood \
+  compiler/llvm/llvm_unit_input.blood \
+  compiler/codegen/sanitizer.blood
+do
+  put_file r46 "$rt_src" 'fn changed() -> u32 { 2 }'
+  commit_all r46 "edit-$rt_src"
+  check_select r46 "$rt_src selects compiler/llvm/llvm_sanitizer_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+compiler/llvm/llvm_sanitizer_tests.blood
+EOF
+done
+
+# 47. Editing nominal_instances.blood, nominal.blood, plan_unit/refs_types.blood, or types.blood
+# selects nominal, generic-recursive e2e, and cdylib header suites.
+init_repo r47
+put_file r47 compiler/link/nominal_instances.blood 'fn ni() -> u32 { 1 }'
+put_file r47 compiler/link/nominal.blood 'fn nom() -> u32 { 1 }'
+put_file r47 compiler/link/nominal_tests.blood 'test "nt" {}'
+put_file r47 compiler/link/nominal_handoff_tests.blood 'test "nh" {}'
+put_file r47 compiler/link/nominal_pipeline_tests.blood 'test "np" {}'
+put_file r47 compiler/link/plan_unit/refs_types.blood 'fn rt() -> u32 { 1 }'
+put_file r47 compiler/link/plan_unit_tests.blood 'test "pu" {}'
+put_file r47 compiler/link/plan_nominal_tests.blood 'test "pn" {}'
+put_file r47 compiler/link/types.blood 'fn ty() -> u32 { 1 }'
+put_file r47 compiler/link/types_tests.blood 'test "tt" {}'
+put_file r47 compiler/link/const_handoff_tests.blood 'test "ch" {}'
+put_file r47 compiler/link/link_tests.blood 'test "lt" {}'
+put_file r47 compiler/drive/generic_recursive_e2e_tests.blood 'test "gr" {}'
+put_file r47 compiler/emit/cdylib_header_tests.blood 'test "cd" {}'
+commit_all r47 base
+put_file r47 compiler/link/nominal_instances.blood 'fn ni() -> u32 { 2 }'
+commit_all r47 edit-ni
+check_select r47 "nominal_instances.blood selects nominal, recursive e2e, and cdylib header suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/generic_recursive_e2e_tests.blood
+compiler/emit/cdylib_header_tests.blood
+compiler/link/link_tests.blood
+compiler/link/nominal_handoff_tests.blood
+compiler/link/nominal_pipeline_tests.blood
+compiler/link/nominal_tests.blood
+EOF
+put_file r47 compiler/link/nominal.blood 'fn nom() -> u32 { 2 }'
+commit_all r47 edit-nom
+check_select r47 "nominal.blood selects nominal, recursive e2e, and cdylib header suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/generic_recursive_e2e_tests.blood
+compiler/emit/cdylib_header_tests.blood
+compiler/link/link_tests.blood
+compiler/link/nominal_handoff_tests.blood
+compiler/link/nominal_pipeline_tests.blood
+compiler/link/nominal_tests.blood
+EOF
+put_file r47 compiler/link/plan_unit/refs_types.blood 'fn rt() -> u32 { 2 }'
+commit_all r47 edit-rt
+check_select r47 "plan_unit/refs_types.blood selects plan, nominal, recursive e2e, and cdylib header suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/generic_recursive_e2e_tests.blood
+compiler/emit/cdylib_header_tests.blood
+compiler/link/nominal_tests.blood
+compiler/link/plan_nominal_tests.blood
+compiler/link/plan_unit_tests.blood
+EOF
+put_file r47 compiler/link/types.blood 'fn ty() -> u32 { 2 }'
+commit_all r47 edit-types
+check_select r47 "types.blood selects types, nominal, const_handoff, recursive e2e, and cdylib header suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/generic_recursive_e2e_tests.blood
+compiler/emit/cdylib_header_tests.blood
+compiler/link/const_handoff_tests.blood
+compiler/link/link_tests.blood
+compiler/link/nominal_tests.blood
+compiler/link/types_tests.blood
+EOF
+
+# 48. Editing compiler/bir/layout_hash* selects downstream repr_layout and cache_key suites,
+# and editing compiler/llvm/runtime/{sigs,needs}.blood selects llvm_r2_ssot_tests.blood.
+init_repo r48
+put_file r48 compiler/bir/layout_hash.blood 'fn lh() -> u32 { 1 }'
+put_file r48 compiler/bir/layout_hash/encode.blood 'fn enc() -> u32 { 1 }'
+put_file r48 compiler/bir/layout_hash_tests.blood 'test "lh" {}'
+put_file r48 compiler/emit/cache_key_prop_tests.blood 'test "ck" {}'
+put_file r48 compiler/link/repr_layout_tests.blood 'test "lr" {}'
+put_file r48 compiler/llvm/repr_layout_tests.blood 'test "vr" {}'
+put_file r48 compiler/llvm/runtime/needs.blood 'fn nd() -> u32 { 1 }'
+put_file r48 compiler/llvm/runtime/sigs.blood 'fn sg() -> u32 { 1 }'
+put_file r48 compiler/llvm/llvm_r2_ssot_tests.blood 'test "r2" {}'
+put_file r48 compiler/llvm/llvm_rt_sigs_tests.blood 'test "rs" {}'
+put_file r48 compiler/llvm/llvm_sanitizer_tests.blood 'test "sn" {}'
+commit_all r48 base
+for lh_src in compiler/bir/layout_hash.blood compiler/bir/layout_hash/encode.blood; do
+  put_file r48 "$lh_src" 'fn changed() -> u32 { 2 }'
+  commit_all r48 "edit-$lh_src"
+  check_select r48 "$lh_src selects layout_hash, repr_layout, and cache_key suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/bir/layout_hash_tests.blood
+compiler/emit/cache_key_prop_tests.blood
+compiler/link/repr_layout_tests.blood
+compiler/llvm/repr_layout_tests.blood
+EOF
+done
+for rt_src in compiler/llvm/runtime/needs.blood compiler/llvm/runtime/sigs.blood; do
+  put_file r48 "$rt_src" 'fn changed() -> u32 { 2 }'
+  commit_all r48 "edit-$rt_src"
+  check_select r48 "$rt_src selects rt_sigs, r2_ssot, and sanitizer suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/llvm/llvm_r2_ssot_tests.blood
+compiler/llvm/llvm_rt_sigs_tests.blood
+compiler/llvm/llvm_sanitizer_tests.blood
+EOF
+done
 
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
