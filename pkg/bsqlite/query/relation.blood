@@ -51,6 +51,8 @@ priv struct Scope {
     priv spec_work: u64 = 0,
     /// Strictly monotonic query-wide speculative describe/probe work counter.
     priv total_spec_work: u64 = 0,
+    /// Strictly monotonic query-wide optional pushdown probe work counter.
+    priv push_work: u64 = 0,
     /// Strictly monotonic query-wide correlated per-row subquery execution counter.
     priv correlated_execs: u64 = 0,
     priv min_non_trig_depth: u32 = std.u32.MAX,
@@ -60,7 +62,6 @@ priv struct Scope {
     priv tracking: bool = false,
     priv resolved: Vec<BoundUse> = [],
     priv fts_plans: Vec<FtsSourcePlan> = [],
-    priv pushed_compound: Option<PushedCompound> = .None,
     priv hash_key: std.crypto.SipKey,
 }
 
@@ -119,10 +120,10 @@ priv fn apply_relation_real_affinity(mut rel: Relation) {
     }
 }
 
-priv fn child_result(mut p: Pager, s: Schema, mut env: Scope, depth: u64, move q: Query) -> Relation needs { std.sys.Fs } fails { Error } {
+priv fn child_result(mut p: Pager, s: Schema, mut env: Scope, depth: u64, move q: Query, pushed: PushedRef) -> Relation needs { std.sys.Fs } fails { Error } {
     let rel: Relation = relation()
     let sink = Output.memory()
-    let _ = run_query(mut p, mut q, s, mut env, Run { destination: .Typed, depth }, mut rel, mut sink)?
+    let _ = run_query(mut p, mut q, s, mut env, Run { destination: .Typed, depth, pushed }, mut rel, mut sink)?
     apply_relation_real_affinity(mut rel)
     rel
 }
@@ -279,20 +280,34 @@ priv fn defer_nested_sub(mut env: Scope, mut q: Query, i: u64, target: ExprId, s
     q.exprs[target.raw].json_lit = .None
 }
 
+/// Saved state for a speculative `describe_only` bracket that rolls back
+/// `Scope` mutations, temporary CTE descriptions, and dependency tracking.
+priv struct SpecDescribeGuard {
+    priv snap: SpecScopeSnapshot,
+    priv temp_desc: Vec<TempDescEntry>,
+}
+
+priv fn enter_spec_describe(mut env: Scope) -> SpecDescribeGuard {
+    let snap = save_spec_scope(env)
+    env.describe_only = true
+    let temp_desc = enter_temp_desc(mut env)
+    env.cte_cache_floor = std.num.max(snap.cte_cache_floor, env.bindings.len())
+    env.tracking = false
+    SpecDescribeGuard { snap, temp_desc }
+}
+
+priv fn leave_spec_describe(mut env: Scope, move guard: SpecDescribeGuard) {
+    restore_temp_desc(mut env, move guard.temp_desc)
+    restore_spec_scope(mut env, guard.snap)
+}
+
 /// Describe a derived, CTE, or view source's output columns without executing
 /// rows, committing pending CTEs, or recording prepared fragments/token sites.
 priv fn describe_source_cols(mut p: Pager, s: Schema, mut env: Scope, src: Source, depth: u64) -> Option<(Vec<ColSpec>, bool)> needs { std.sys.Fs } {
     if spec_work_exhausted(env) { return .None }
     charge_spec_work(mut env, 1)
-    let snap = save_spec_scope(env)
-    env.describe_only = true
-    let saved_temp_desc: Vec<TempDescEntry> = enter_temp_desc(mut env)
-    env.cte_cache_floor = std.num.max(snap.cte_cache_floor, env.bindings.len())
-    env.tracking = false
-    defer {
-        restore_temp_desc(mut env, saved_temp_desc)
-        restore_spec_scope(mut env, snap)
-    }
+    let guard = enter_spec_describe(mut env)
+    defer { leave_spec_describe(mut env, move guard) }
     let res = try { source_data(mut p, s, mut env, src, std.u64.MAX, depth, [])? }
     let .Ok((sid, is_main)) = res else { return .None }
     let out: Vec<ColSpec> = []
@@ -945,7 +960,7 @@ priv fn read_storage<D: StorageRows>(mut p: Pager, table: Table, rowid: bool, lo
     retained
 }
 
-priv fn source_data(mut p: Pager, s: Schema, mut env: Scope, src: Source, src_idx: u64, depth: u64, move preds: Vec<PushedEq>) -> (u64, bool) needs { std.sys.Fs } fails { Error } {
+priv fn source_data(mut p: Pager, s: Schema, mut env: Scope, src: Source, src_idx: u64, depth: u64, preds: [PushedEq]) -> (u64, bool) needs { std.sys.Fs } fails { Error } {
     if !(src.tvf_kind is .None) {
         return (store_table(mut env, j_tvf_describe_rel())?, false)
     }
@@ -959,10 +974,9 @@ priv fn source_data(mut p: Pager, s: Schema, mut env: Scope, src: Source, src_id
             c
         } else { child_query(mut env, src.sql, src.base)? }
         if src.after_with { env.no_values_merge = true }
-        let saved_pc = attach_source_pushdown(mut p, s, mut env, mut child, [], move preds, .Derived, depth)
-        let res = try { eval_derived_with_outer(mut p, s, mut env, move child, depth)? }
-        env.pushed_compound = move saved_pc
-        let rel: Relation = match move res { .Ok(r) => r, .Err(e) => fail e }
+        let forward = prepare_source_pushdown(mut p, s, mut env, mut child, [], preds, .Derived, depth)
+        let pushed: PushedRef = if forward { .Derived(preds) } else { .None }
+        let rel: Relation = eval_derived_with_outer(mut p, s, mut env, move child, depth, pushed)?
         relation_names(mut rel.cols, env.hash_key)
         return (store_table(mut env, move rel)?, false)
     }
@@ -1004,13 +1018,13 @@ priv fn source_data(mut p: Pager, s: Schema, mut env: Scope, src: Source, src_id
         env.visible = .None
         env.no_values_merge = true
         env.view_stack.push(vi)
-        let saved_pc = std.mem.replace(mut env.pushed_compound, .None)
         let res = try {
             let child: Query = child_query(mut env, view.sql, view.base)?
-            let _ = attach_source_pushdown(mut p, s, mut env, mut child, view.columns.view_of(), move preds, .MainView, depth)
-            child_result(mut p, s, mut env, depth, move child)?
+            let view_cols = view.columns.view_of()
+            let forward = prepare_source_pushdown(mut p, s, mut env, mut child, view_cols, preds, .MainView, depth)
+            let pushed: PushedRef = if forward { .View(preds, view_cols) } else { .None }
+            child_result(mut p, s, mut env, depth, move child, pushed)?
         }
-        env.pushed_compound = move saved_pc
         env.view_stack.truncate(saved_views)
         truncate_outer_refs(mut env, 0)
         env.outer_refs = move saved_outer_refs
@@ -1023,7 +1037,7 @@ priv fn source_data(mut p: Pager, s: Schema, mut env: Scope, src: Source, src_id
     }
     if name_eq(src.name, "sqlite_schema") || name_eq(src.name, "sqlite_master") {
         let child: Query = raw_source(src.name, true)
-        let rel: Relation = child_result(mut p, s, mut env, depth, move child)?
+        let rel: Relation = child_result(mut p, s, mut env, depth, move child, .None)?
         rel.cols[0].visibility = .Rowid
         return (store_table(mut env, move rel)?, true)
     }
@@ -1155,10 +1169,10 @@ priv fn eval_eager_tvfs(mut q: Query, t: TableRef, mut env: Scope, ids: [u64]) -
     true
 }
 
-priv fn prepare_sources(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, depth: u64, exists_only: bool, mut cols: Vec<ColSpec>, mut ids: Vec<u64>) needs { std.sys.Fs } fails { Error } {
+priv fn prepare_sources(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, depth: u64, exists_only: bool, pushed: PushedRef, mut cols: Vec<ColSpec>, mut ids: Vec<u64>) needs { std.sys.Fs } fails { Error } {
     for i in 0..q.sources.len() {
         let id: u64 = if q.arms.len() > 0 {
-            compound_source(mut p, mut q, s, mut env, depth, exists_only)?
+            compound_source(mut p, mut q, s, mut env, depth, exists_only, pushed)?
         } else if !(q.sources[i].tvf_kind is .None) {
             let (need_j, need_r) = tvf_hidden_needs(q, env.bindings.view_of())
             q.sources[i].tvf_need_json = need_j
@@ -1168,7 +1182,7 @@ priv fn prepare_sources(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, d
             store_table(mut env, j_tvf_describe_rel())?
         } else {
             let preds = collect_source_pushdown(q, s, env, i)
-            let (sid, is_main) = source_data(mut p, s, mut env, q.sources[i], i, depth, move preds)?
+            let (sid, is_main) = source_data(mut p, s, mut env, q.sources[i], i, depth, preds.view_of())?
             q.sources[i].is_main_table = is_main
             sid
         }

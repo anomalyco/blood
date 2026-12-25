@@ -1,4 +1,4 @@
-namespace bsqlite;
+namespace bsqlite
 
 /// Maximum equality conjuncts pushed into one view or derived-table source.
 priv const MAX_PUSHED_EQS: u64 = 8
@@ -6,6 +6,11 @@ priv const MAX_PUSHED_EQS: u64 = 8
 /// Maximum byte length of a pushed TEXT or BLOB literal so pushdown never
 /// duplicates oversized constants across compound arms.
 priv const MAX_PUSHED_LIT_BYTES: u64 = 4_096
+
+/// Query-wide monotonic cap on optional pushdown probe work, kept separate
+/// from `MAX_SPEC_WORK` and `MAX_TOTAL_SPEC_WORK` so probes back off silently
+/// without starving mandatory subquery validation.
+priv const MAX_PUSH_WORK: u64 = MAX_SPEC_WORK
 
 /// One outer `col = lit` (or `lit = col`) equality candidate for a single
 /// view or derived-table source. The outer predicate always stays intact;
@@ -20,11 +25,13 @@ priv struct PushedEq {
     priv lit_explicit: Option<Collation>,
 }
 
-/// One-shot handoff of outer equality predicates from `source_data` into the
-/// immediately invoked `compound_source` for a `UNION ALL` view or derived table.
-priv struct PushedCompound {
-    priv preds: Vec<PushedEq>,
-    priv col_names: Vec<str>,
+/// Borrowed outer equality predicates and optional view output column names
+/// passed down by value into a `UNION ALL` compound source.
+@derive(Copy)
+priv enum PushedRef {
+    None,
+    Derived([PushedEq]),
+    View([PushedEq], [str]),
 }
 
 /// Described output-column metadata for one `SELECT` arm before `name_relation`.
@@ -37,12 +44,6 @@ priv struct PushColMeta {
     priv local_col: bool,
 }
 
-/// Described metadata for one `SELECT` query or `UNION ALL` arm.
-priv struct PushArmMeta {
-    priv cols: Vec<PushColMeta>,
-    priv filter_depth: u32,
-}
-
 /// One resolved `(output_col_idx, pred_idx)` assignment for a `UNION ALL` arm.
 @derive(Copy)
 priv struct ArmPushHit {
@@ -50,18 +51,59 @@ priv struct ArmPushHit {
     priv pred_idx: u64,
 }
 
-/// Precomputed per-arm pushdown plan for a `UNION ALL` compound query.
-priv struct CompoundPushPlan {
-    priv preds: Vec<PushedEq>,
-    priv arms: Vec<PushArmMeta>,
-    priv hits: Vec<Vec<ArmPushHit>>,
+/// Described metadata and matched pushdown hits for one `SELECT` query or
+/// `UNION ALL` arm.
+priv struct PushArmMeta {
+    priv cols: Vec<PushColMeta>,
+    priv filter_depth: u32,
+    priv hits: Vec<ArmPushHit> = [],
+}
+
+/// Saved state for an optional pushdown probe. `MAX_SPEC_WORK` and
+/// `MAX_TOTAL_SPEC_WORK` stay enforced during the probe, then the probe's
+/// delta moves into `Scope.push_work` so mandatory admission is unaffected.
+priv struct PushProbeGuard {
+    priv desc: SpecDescribeGuard,
+    priv saved_spec: u64,
+    priv saved_total: u64,
 }
 
 @derive(Copy, Eq)
 priv enum PushSourceKind { Derived, MainView }
 
-@derive(Copy, Eq)
-priv enum FilterOrder { PushedFirst, ExistingFirst }
+priv fn enter_push_probe(mut env: Scope) -> PushProbeGuard {
+    let saved_spec = env.spec_work
+    let saved_total = env.total_spec_work
+    let rem = if env.push_work >= MAX_PUSH_WORK { 0u64 } else { MAX_PUSH_WORK - env.push_work }
+    if rem < MAX_SPEC_WORK {
+        env.spec_work = std.num.max(env.spec_work, MAX_SPEC_WORK - rem)
+    }
+    let desc = enter_spec_describe(mut env)
+    PushProbeGuard { desc, saved_spec, saved_total }
+}
+
+priv fn leave_push_probe(mut env: Scope, move guard: PushProbeGuard) {
+    let saved_spec = guard.saved_spec
+    let saved_total = guard.saved_total
+    leave_spec_describe(mut env, move guard.desc)
+    let delta = if env.total_spec_work > saved_total { env.total_spec_work - saved_total } else { 0u64 }
+    env.spec_work = saved_spec
+    env.total_spec_work = saved_total
+    env.push_work = env.push_work.saturating_add(delta)
+}
+
+priv fn push_probe_exhausted(env: Scope, guard: PushProbeGuard) -> bool {
+    let used_stmts = if env.statements > guard.desc.snap.statements {
+        env.statements - guard.desc.snap.statements
+    } else { 0u64 }
+    let spec_delta = if env.total_spec_work > guard.saved_total {
+        env.total_spec_work - guard.saved_total
+    } else { 0u64 }
+    let spent = spec_delta.saturating_add(used_stmts)
+    env.push_work.saturating_add(spent) >= MAX_PUSH_WORK ||
+        env.spec_work.saturating_add(used_stmts) >= MAX_SPEC_WORK ||
+        env.total_spec_work.saturating_add(used_stmts) >= MAX_TOTAL_SPEC_WORK
+}
 
 /// Classify whether `src` is a derived table or persisted view eligible for
 /// equality pushdown without inspecting base tables, CTEs, FTS5, or TVFs.
@@ -81,26 +123,18 @@ priv fn has_inner_on(q: Query) -> bool {
     false
 }
 
-priv fn pushed_lit_owned(q: Query, v: Val, max_bytes: u64) -> Option<OwnedVal> {
+priv fn to_pushed_lit(q: Query, v: Val, max_bytes: u64) -> Option<OwnedVal> {
     let lits = q.lits.view_of()
     match v {
-        .Null => .Some(.Null),
-        .Int(n) => .Some(.Int(n)),
-        .Real(f) => .Some(.Real(f)),
-        .LitText { off, len } => {
+        .Null | .Int(_) | .Real(_) => (),
+        .LitText { off, len } | .LitBlob { off, len } => {
             let start = off.to_u64()
             let count = len.to_u64()
             if count > max_bytes || start > lits.len() || count > lits.len() - start { return .None }
-            .Some(.Text(own_bytes(lits[start..(start + count)])))
         }
-        .LitBlob { off, len } => {
-            let start = off.to_u64()
-            let count = len.to_u64()
-            if count > max_bytes || start > lits.len() || count > lits.len() - start { return .None }
-            .Some(.Blob(own_bytes(lits[start..(start + count)])))
-        }
-        _ => .None,
+        _ => return .None,
     }
+    .Some(owned_of(v, Buf { row: b"", lits, agg: b"" }))
 }
 
 priv fn unique_source_qualifier(q: Query, src_idx: u64, qual: str) -> bool {
@@ -112,7 +146,7 @@ priv fn unique_source_qualifier(q: Query, src_idx: u64, qual: str) -> bool {
 }
 
 priv fn collect_eq_conjuncts(
-    q: Query, e: ExprId, src_idx: u64, kind: PushSourceKind, max_bytes: u64, depth: u32,
+    q: Query, e: ExprId, src_idx: u64, kind: PushSourceKind, mut spare: u64, depth: u32,
     mut out: Vec<PushedEq>,
 ) {
     if depth >= MAX_EXPR_DEPTH || out.len() >= MAX_PUSHED_EQS { return }
@@ -121,8 +155,8 @@ priv fn collect_eq_conjuncts(
     let sub_hints = EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN
     if (node.hint & sub_hints) != 0 { return }
     if node.kind is .And(lhs, rhs) {
-        collect_eq_conjuncts(q, lhs, src_idx, kind, max_bytes, depth + 1, mut out)
-        collect_eq_conjuncts(q, rhs, src_idx, kind, max_bytes, depth + 1, mut out)
+        collect_eq_conjuncts(q, lhs, src_idx, kind, mut spare, depth + 1, mut out)
+        collect_eq_conjuncts(q, rhs, src_idx, kind, mut spare, depth + 1, mut out)
         return
     }
     let .Bin(bn) = node.kind else { return }
@@ -156,7 +190,9 @@ priv fn collect_eq_conjuncts(
             if q.sources.len() != 1 { return }
         }
     }
-    let .Some(owned) = pushed_lit_owned(q, val, max_bytes) else { return }
+    let max_bytes = std.num.min(MAX_PUSHED_LIT_BYTES, spare)
+    let .Some(owned) = to_pushed_lit(q, val, max_bytes) else { return }
+    spare -= binding_bytes(owned)
     let col = span_str(q.lits.view_of(), span).clone()
     out.push(PushedEq {
         col,
@@ -170,34 +206,53 @@ priv fn collect_eq_conjuncts(
 }
 
 /// Collect outer equality predicates targeting `q.sources[src_idx]` from `WHERE`
-/// and `INNER JOIN ... ON` clauses during row execution.
+/// and `INNER JOIN ... ON` clauses during row execution. Right-hand `LEFT JOIN`
+/// sources are skipped because pruning them without rewriting to `INNER JOIN`
+/// can fabricate NULL-extended rows seen by fallible outer `WHERE` conjuncts.
 priv fn collect_source_pushdown(q: Query, s: Schema, env: Scope, src_idx: u64) -> Vec<PushedEq> {
     if env.pass is .Describe || env.describe_only || env.tracking { return [] }
-    if q.arms.len() > 0 || (q.filter is .None && !has_inner_on(q)) { return [] }
+    if q.arms.len() > 0 || q.sources[src_idx].join is .Left { return [] }
+    if q.filter is .None && !has_inner_on(q) { return [] }
     let .Some(kind) = push_source_kind(s, env, q.sources[src_idx]) else { return [] }
     let spare = if env.retained >= MAX_RETAINED { 0u64 } else { MAX_RETAINED - env.retained }
-    let max_bytes = std.num.min(MAX_PUSHED_LIT_BYTES, spare)
     let out: Vec<PushedEq> = []
     if q.filter is .Some(fe) {
-        collect_eq_conjuncts(q, fe, src_idx, kind, max_bytes, 0, mut out)
+        collect_eq_conjuncts(q, fe, src_idx, kind, mut spare, 0, mut out)
     }
     for src in q.sources {
         if src.join is .Inner && src.on is .Some(oe) {
-            collect_eq_conjuncts(q, oe, src_idx, kind, max_bytes, 0, mut out)
+            collect_eq_conjuncts(q, oe, src_idx, kind, mut spare, 0, mut out)
         }
     }
     out
 }
 
-priv fn can_push_select(q: Query) -> bool {
+/// True when a single-source query forces a partial index via `INDEXED BY`,
+/// where wrapping `WHERE` in an extra `.And` could push `partial_index_implied`
+/// past `PARTIAL_CONJ_BUDGET`.
+priv fn has_forced_partial_index(s: Schema, q: Query) -> bool {
+    if q.sources.len() != 1 { return false }
+    let src = q.sources[0]
+    if src.sql.len() > 0 || !(src.tvf_kind is .None) { return false }
+    let .Force(name) = src.hint else { return false }
+    for ix in s.indexes {
+        if ix.predicate.len() > 0 && name_eq(ix.table, src.name) && name_eq(ix.name, name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn can_push_select(s: Schema, q: Query) -> bool {
     q.arms.len() == 0 && q.sources.len() > 0 && q.value_rows.len() == 0 &&
         !q.distinct && !q.has_limit && !q.has_offset && q.limit is .None &&
         q.offset == 0 && q.bad_limit is .None && q.group_by.len() == 0 &&
-        q.having is .None && q.agg_args.len() == 0 && !has_win(q)
+        q.having is .None && q.agg_args.len() == 0 && !has_win(q) &&
+        !has_forced_partial_index(s, q)
 }
 
 priv fn can_push_compound(q: Query) -> bool {
-    if q.arms.len() == 0 || q.subqueries.len() > 0 { return false }
+    if q.arms.len() == 0 { return false }
     if q.distinct || q.has_limit || q.has_offset || q.limit is .Some || q.offset != 0 || q.bad_limit is .Some {
         return false
     }
@@ -205,6 +260,38 @@ priv fn can_push_compound(q: Query) -> bool {
         if !(q.arms[i].op is .UnionAll) { return false }
     }
     true
+}
+
+/// Upper bound on `probe.filter`'s real-execution `ExprFacts.depth`. Because
+/// `describe_only` yields zero rows, `outer_result` collapses lifted `IN` and
+/// lifted scalar subqueries to depth-1 literals (and `bind_deferred_err` can
+/// turn a literal target into `SetTest(probe)`), so add each collapsed
+/// target's worst-case depth growth and saturate at `MAX_EXPR_DEPTH`.
+priv fn snapshot_filter_depth(probe: Query) -> u32 {
+    let .Some(fe) = probe.filter else { return 0u32 }
+    if fe.raw.to_u64() >= probe.facts.len() { return MAX_EXPR_DEPTH }
+    let depth = probe.facts[fe.raw].depth
+    for sub in probe.subqueries {
+        if sub.target.raw.to_u64() >= probe.exprs.len() { return MAX_EXPR_DEPTH }
+        let tnode = probe.exprs[sub.target.raw]
+        if !(tnode.kind is .Lit) { continue }
+        let p_depth = if sub.probe.raw.to_u64() < probe.facts.len() {
+            probe.facts[sub.probe.raw].depth
+        } else { MAX_EXPR_DEPTH }
+        let extra: u32 = if (tnode.hint & EXPR_HINT_LIFTED_IN) != 0 && sub.kind is .Membership(e, _) {
+            let e_depth = if e.raw.to_u64() < probe.facts.len() {
+                probe.facts[e.raw].depth
+            } else { MAX_EXPR_DEPTH }
+            std.num.max(e_depth, p_depth)
+        } else if ((tnode.hint & EXPR_HINT_SCALAR_SUB) != 0 && sub.kind is .ScalarValue) || sub.kind is .Exists {
+            p_depth
+        } else {
+            0u32
+        }
+        if extra >= MAX_EXPR_DEPTH || depth >= MAX_EXPR_DEPTH - extra { return MAX_EXPR_DEPTH }
+        depth += extra
+    }
+    depth
 }
 
 priv fn snapshot_arm_meta(probe: Query, rel: Relation) -> PushArmMeta {
@@ -228,23 +315,34 @@ priv fn snapshot_arm_meta(probe: Query, rel: Relation) -> PushArmMeta {
             local_col,
         })
     }
-    let filter_depth: u32 = match probe.filter {
-        .None => 0u32,
-        .Some(fe) => if fe.raw.to_u64() < probe.facts.len() { probe.facts[fe.raw].depth } else { MAX_EXPR_DEPTH },
-    }
-    PushArmMeta { cols, filter_depth }
+    PushArmMeta { cols, filter_depth: snapshot_filter_depth(probe) }
 }
 
-priv fn pushed_filter_order(s: Schema, q: Query) -> FilterOrder {
+/// True when `name` (with optional `qual`) may refer to a column whose read can
+/// fail when moved ahead of projection (virtual generated columns, negative
+/// slots, unsupported short-row defaults, or declared columns of an
+/// external-content FTS5 table).
+priv fn is_unsafe_push_col(s: Schema, q: Query, name: str, qual: Option<StrSpan>) -> bool {
     for src in q.sources {
         if src.sql.len() > 0 || !(src.tvf_kind is .None) { continue }
+        if qual is .Some(qs) && !qualifier_matches(src, span_str(q.lits.view_of(), qs)) { continue }
         if s.table_index(src.name) is .Some(ti) {
             for col in s.tables[ti].cols {
-                if col.generated_virtual { return .ExistingFirst }
+                if name_eq(col.name, name) &&
+                    (col.generated_virtual || col.slot < 0 || dflt_short_unsupported(col.dflt)) {
+                    return true
+                }
+            }
+        } else if s.fts_index(src.name) is .Some(fi) {
+            let ft = s.fts[fi]
+            if ft.content is .External {
+                for cname in ft.cols {
+                    if name_eq(cname, name) { return true }
+                }
             }
         }
     }
-    .PushedFirst
+    false
 }
 
 priv fn find_named_col(cols: [ColSpec], name: str) -> Option<u64> {
@@ -258,14 +356,15 @@ priv fn find_named_col(cols: [ColSpec], name: str) -> Option<u64> {
     found
 }
 
-/// Append one pushed equality conjunct to `child.filter` for output column `k`.
-/// Returns silently when the projection cannot be mirrored as a bare local name
-/// or when depth or literal-arena limits would be reached.
+/// Append one pushed equality conjunct after `child.filter` for output column
+/// `k`. Returns silently when the projection cannot be mirrored as a safe bare
+/// local name or when depth or literal-arena limits would be reached.
 priv fn apply_pushed_eq_at(
-    mut child: Query, k: u64, meta: PushColMeta, pred: PushedEq,
-    order: FilterOrder, mut cur_depth: u32,
+    s: Schema, mut child: Query, k: u64, meta: PushColMeta, pred: PushedEq,
+    mut cur_depth: u32,
 ) {
     if !meta.local_col || meta.affinity is .Real || meta.coll is .Unknown { return }
+    if child.filter is .Some && cur_depth >= MAX_EXPR_DEPTH { return }
     let next_depth: u32 = if child.filter is .Some { std.num.max(cur_depth, 2u32) + 1u32 } else { 2u32 }
     if next_depth >= MAX_EXPR_DEPTH { return }
     let lit_len = binding_bytes(pred.val)
@@ -273,6 +372,7 @@ priv fn apply_pushed_eq_at(
         child.sources.len() == 1 && child.sources[0].tvf_kind is .None
     let col_node: ExprNode = if single_star {
         if meta.raw_name.len() == 0 { return }
+        if is_unsafe_push_col(s, child, meta.raw_name, .None) { return }
         if child.lits.len() > MAX_BUFFERED_RECORD { return }
         let rem = MAX_BUFFERED_RECORD - child.lits.len()
         if meta.raw_name.len() > rem || lit_len > rem - meta.raw_name.len() { return }
@@ -296,11 +396,12 @@ priv fn apply_pushed_eq_at(
         if (proj.hint & (EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN | EXPR_HINT_STRIP_DECL_COLL)) != 0 {
             return
         }
-        if is_trigger_qual(child, proj.qualifier, proj.in_main) { return }
+        let col_name = span_str(child.lits.view_of(), span)
         if proj.qualifier is .None && !proj.in_main && (proj.hint & EXPR_HINT_QUOTED) == 0 &&
-            is_truth_name(span_str(child.lits.view_of(), span)) {
+            is_truth_name(col_name) {
             return
         }
+        if is_unsafe_push_col(s, child, col_name, proj.qualifier) { return }
         if child.lits.len() > MAX_BUFFERED_RECORD || lit_len > MAX_BUFFERED_RECORD - child.lits.len() { return }
         ExprNode {
             kind: .Name(span),
@@ -322,32 +423,22 @@ priv fn apply_pushed_eq_at(
     let eq_id = push_node(mut child, .Bin(ExprBin { op: CMP_EQ, lhs, rhs }))
     match child.filter {
         .None => child.filter = .Some(eq_id),
-        .Some(old) => {
-            let pair = if order is .ExistingFirst { ExprKind.And(old, eq_id) } else { ExprKind.And(eq_id, old) }
-            child.filter = .Some(push_node(mut child, pair))
-        }
+        .Some(old) => child.filter = .Some(push_node(mut child, .And(old, eq_id))),
     }
     cur_depth = next_depth
 }
 
-/// Attach outer equality predicates to a derived-table or view `child` query,
-/// either by staging a one-shot `UNION ALL` handoff or by rewriting a single
-/// `SELECT` filter. Returns the prior `env.pushed_compound` for the caller to
-/// restore after `child` finishes.
-priv fn attach_source_pushdown(
+/// Prepare outer equality predicates for a derived-table or view `child` query.
+/// Returns `true` when the caller should forward `preds` into an eligible
+/// `UNION ALL` compound; otherwise rewrites a single `SELECT`'s `WHERE` in place.
+priv fn prepare_source_pushdown(
     mut p: Pager, s: Schema, mut env: Scope, mut child: Query,
-    col_names: [str], move preds: Vec<PushedEq>, kind: PushSourceKind, depth: u64,
-) -> Option<PushedCompound> needs { std.sys.Fs } {
-    let saved = std.mem.replace(mut env.pushed_compound, .None)
-    if preds.len() == 0 { return saved }
-    if can_push_compound(child) {
-        let names: Vec<str> = Vec.with_capacity(col_names.len())
-        for name in col_names { names.push(name.clone()) }
-        env.pushed_compound = .Some(PushedCompound { preds: move preds, col_names: move names })
-    } else {
-        push_into_select(mut p, s, mut env, mut child, col_names, preds.view_of(), kind, depth)
-    }
-    saved
+    col_names: [str], preds: [PushedEq], kind: PushSourceKind, depth: u64,
+) -> bool needs { std.sys.Fs } {
+    if preds.len() == 0 { return false }
+    if can_push_compound(child) { return true }
+    push_into_select(mut p, s, mut env, mut child, col_names, preds, kind, depth)
+    false
 }
 
 /// Speculatively describe a single `SELECT` child and push matching outer
@@ -356,13 +447,10 @@ priv fn push_into_select(
     mut p: Pager, s: Schema, mut env: Scope, mut child: Query,
     col_names: [str], preds: [PushedEq], kind: PushSourceKind, depth: u64,
 ) needs { std.sys.Fs } {
-    if preds.len() == 0 || !can_push_select(child) || spec_work_exhausted(env) { return }
+    if preds.len() == 0 || !can_push_select(s, child) { return }
+    if env.push_work >= MAX_PUSH_WORK || spec_work_exhausted(env) { return }
+    let guard = enter_push_probe(mut env)
     charge_spec_work(mut env, 1)
-    let snap = save_spec_scope(env)
-    env.describe_only = true
-    let saved_temp_desc: Vec<TempDescEntry> = enter_temp_desc(mut env)
-    env.cte_cache_floor = std.num.max(snap.cte_cache_floor, env.bindings.len())
-    env.tracking = false
     let described: Result<(PushArmMeta, Vec<ColSpec>), Error> = try {
         let probe = child.clone()
         if kind is .Derived {
@@ -380,37 +468,34 @@ priv fn push_into_select(
         name_relation(mut rel, col_names, env.hash_key)?
         (move meta, move rel.cols)
     }
-    restore_temp_desc(mut env, saved_temp_desc)
-    restore_spec_scope(mut env, snap)
+    leave_push_probe(mut env, move guard)
     let .Ok((meta, named_cols)) = move described else { return }
-    let order = pushed_filter_order(s, child)
     let cur_depth = meta.filter_depth
     for pred in preds {
         let .Some(k) = find_named_col(named_cols.view_of(), pred.col) else { continue }
         if k >= meta.cols.len() { continue }
-        apply_pushed_eq_at(mut child, k, meta.cols[k], pred, order, mut cur_depth)
+        apply_pushed_eq_at(s, mut child, k, meta.cols[k], pred, mut cur_depth)
     }
 }
 
 /// Speculatively describe every arm of a `UNION ALL` compound, merge their
-/// column metadata through `combine_rows`, and select predicates only for arms
-/// whose affinity and collation match the merged output column.
+/// column metadata through `combine_rows`, and record hits only for arms whose
+/// affinity and collation match the merged output column. Returns an empty
+/// vector when pushdown cannot apply or no arm matches.
 priv fn plan_compound_pushdown(
     mut p: Pager, mut q: Query, s: Schema, mut env: Scope, depth: u64,
-    move pushed: PushedCompound,
-) -> Option<CompoundPushPlan> needs { std.sys.Fs } {
-    if pushed.preds.len() == 0 || !can_push_compound(q) || spec_work_exhausted(env) { return .None }
+    preds: [PushedEq], col_names: [str],
+) -> Vec<PushArmMeta> needs { std.sys.Fs } {
+    if preds.len() == 0 || !can_push_compound(q) { return [] }
+    if env.push_work >= MAX_PUSH_WORK || spec_work_exhausted(env) { return [] }
     let n_arms = q.arms.len()
-    let snap = save_spec_scope(env)
-    env.describe_only = true
-    let saved_temp_desc: Vec<TempDescEntry> = enter_temp_desc(mut env)
-    env.cte_cache_floor = std.num.max(snap.cte_cache_floor, env.bindings.len())
-    env.tracking = false
+    if n_arms > (MAX_PUSH_WORK - env.push_work) / 2 { return [] }
+    let guard = enter_push_probe(mut env)
     let described: Result<(Vec<PushArmMeta>, Relation), Error> = try {
         let arms: Vec<PushArmMeta> = Vec.with_capacity(n_arms)
         let merged = relation()
         for ai in 0..n_arms {
-            if spec_work_exhausted(env) { fail Error.ResourceLimit }
+            if push_probe_exhausted(env, guard) { fail Error.ResourceLimit }
             charge_spec_work(mut env, 1)
             let arm = q.arms[ai]
             if arm.after_with { env.no_values_merge = true }
@@ -434,17 +519,14 @@ priv fn plan_compound_pushdown(
                 combine_rows(mut merged, move rows, arm.op, false)?
             }
         }
-        name_relation(mut merged, pushed.col_names.view_of(), env.hash_key)?
+        name_relation(mut merged, col_names, env.hash_key)?
         (move arms, move merged)
     }
-    restore_temp_desc(mut env, saved_temp_desc)
-    restore_spec_scope(mut env, snap)
-    let .Ok((arms, merged)) = move described else { return .None }
-    let hits: Vec<Vec<ArmPushHit>> = Vec.with_capacity(n_arms)
-    for _ in 0..n_arms { hits.push([]) }
+    leave_push_probe(mut env, move guard)
+    let .Ok((arms, merged)) = move described else { return [] }
     let any_hit = false
-    for pi in 0..pushed.preds.len() {
-        let .Some(k) = find_named_col(merged.cols.view_of(), pushed.preds[pi].col) else { continue }
+    for pi in 0..preds.len() {
+        let .Some(k) = find_named_col(merged.cols.view_of(), preds[pi].col) else { continue }
         let mc = merged.cols[k]
         if mc.affinity is .Real || mc.coll is .Unknown { continue }
         let m_set: Collation = if k < merged.set_coll.len() { merged.set_coll[k] ?? .Binary } else { .Binary }
@@ -455,23 +537,24 @@ priv fn plan_compound_pushdown(
             let a_set = ac.set_coll ?? .Binary
             if ac.local_col && ac.affinity == mc.affinity && ac.coll == mc.coll &&
                 ac.has_coll == mc.has_coll && a_set == m_set {
-                hits[ai].push(ArmPushHit { col_idx: k, pred_idx: pi })
+                arms[ai].hits.push(ArmPushHit { col_idx: k, pred_idx: pi })
                 any_hit = true
             }
         }
     }
-    if !any_hit { return .None }
-    .Some(CompoundPushPlan { preds: move pushed.preds, arms, hits })
+    if !any_hit { return [] }
+    arms
 }
 
-priv fn apply_compound_arm_pushdown(mut child: Query, s: Schema, plan: CompoundPushPlan, ai: u64) {
-    if ai >= plan.hits.len() || plan.hits[ai].len() == 0 || !can_push_select(child) { return }
-    let order = pushed_filter_order(s, child)
-    let cur_depth = plan.arms[ai].filter_depth
-    for hit in plan.hits[ai] {
+priv fn apply_compound_arm_pushdown(
+    mut child: Query, s: Schema, arms: [PushArmMeta], preds: [PushedEq], ai: u64,
+) {
+    if ai >= arms.len() || arms[ai].hits.len() == 0 || !can_push_select(s, child) { return }
+    let cur_depth = arms[ai].filter_depth
+    for hit in arms[ai].hits {
         apply_pushed_eq_at(
-            mut child, hit.col_idx, plan.arms[ai].cols[hit.col_idx],
-            plan.preds[hit.pred_idx], order, mut cur_depth,
+            s, mut child, hit.col_idx, arms[ai].cols[hit.col_idx],
+            preds[hit.pred_idx], mut cur_depth,
         )
     }
 }

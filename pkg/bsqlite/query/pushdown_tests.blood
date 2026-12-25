@@ -1,4 +1,4 @@
-namespace bsqlite;
+namespace bsqlite
 
 priv fn query_first_col_texts(mut db: Database, sql: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
     let rows = db.query(sql)?
@@ -127,12 +127,17 @@ test "equality pushdown skips poison rows in filtered-out view rows and trigger 
         assert query_first_col_texts(mut db, "SELECT body FROM sink ORDER BY kind")? == ["hello world", "alpha beta"]
         assert wr_int(mut db, "SELECT count(*) FROM ft WHERE ft MATCH 'alpha'")? == 1
 
-        // Unindexed poison row in a single-table view is also short-circuited by pushed equality.
+        // Unindexed WHERE poison stays ahead of the pushed equality (matching SQLite),
+        // while SELECT-list poison and indexed WHERE poison are skipped.
         let _ = db.exec("
             CREATE TABLE raw(k TEXT, data TEXT);
             INSERT INTO raw VALUES ('bad', '{not-json'), ('ok', '{\"v\":7}');
             CREATE VIEW vraw AS SELECT k, json_extract(data, '$.v') AS v FROM raw WHERE json_extract(data, '$.v') IS NOT NULL;
+            CREATE VIEW vraw_proj AS SELECT k, json_extract(data, '$.v') AS v FROM raw;
         ")?
+        assert (try db.query("SELECT v FROM vraw WHERE k = 'ok'")) is .Err(_)
+        assert wr_int(mut db, "SELECT v FROM vraw_proj WHERE k = 'ok'")? == 7
+        let _ = db.exec("CREATE INDEX idx_raw_k ON raw(k);")?
         assert wr_int(mut db, "SELECT v FROM vraw WHERE k = 'ok'")? == 7
     }
 }
@@ -217,13 +222,121 @@ test "equality pushdown preserves collation, affinity, REAL rounding, LEFT JOIN,
         // Correlated scalar subquery on RHS must not be mistaken for a literal NULL.
         assert wr_int(mut db, "SELECT count(*) FROM vdup AS v WHERE v.x = (SELECT max(d.a) FROM dup AS d WHERE d.b = v.\"x:1\")")? == 2
 
-        // Virtual generated column keeps the view's own guard filter ahead of the pushed equality.
+        // Virtual generated columns are skipped (false guard, NULL guard, and BETWEEN with ||).
         let _ = db.exec("
-            CREATE TABLE gv(data TEXT);
-            INSERT INTO gv(data) VALUES ('{bad'), ('{\"k\":\"ok\"}');
+            CREATE TABLE gv(flag INT, data TEXT);
+            INSERT INTO gv(flag, data) VALUES (0, '{bad'), (NULL, '{bad'), (1, '{\"k\":\"ok\"}');
             ALTER TABLE gv ADD COLUMN k TEXT GENERATED ALWAYS AS (json_extract(data, '$.k')) VIRTUAL;
-            CREATE VIEW vgv AS SELECT k FROM gv WHERE json_valid(data);
+            CREATE VIEW vgv AS SELECT k FROM gv WHERE flag = 1;
+            CREATE VIEW vgv_star AS SELECT * FROM gv WHERE flag = 1;
+            CREATE TABLE gvb(x INT, s TEXT, k INT GENERATED ALWAYS AS (x + 1) VIRTUAL);
+            INSERT INTO gvb(x, s) VALUES (1, 'ab');
+            CREATE VIEW vgvb AS SELECT k FROM gvb WHERE s BETWEEN 'a' AND ('b' || 'c');
         ")?
         assert wr_int(mut db, "SELECT count(*) FROM vgv WHERE k = 'ok'")? == 1
+        assert wr_int(mut db, "SELECT count(*) FROM vgv_star WHERE k = 'ok'")? == 1
+        assert wr_int(mut db, "SELECT k FROM vgvb WHERE k = 2")? == 2
+    }
+}
+
+test "equality pushdown skips unsafe columns, LEFT JOIN RHS, forced partial indexes, deep lifted subs, and isolates probe budget" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/guard.db", "/")?
+        defer Database.close(move db)
+
+        // External-content FTS5: declared columns are skipped on drifted missing rows; rowid stays pushable.
+        let _ = db.exec("
+            CREATE TABLE src(id INTEGER PRIMARY KEY, body TEXT);
+            CREATE VIRTUAL TABLE ft USING fts5(body, content='src', content_rowid='id');
+            INSERT INTO src VALUES (1, 'ok'), (2, 'ok');
+            INSERT INTO ft(rowid, body) VALUES (1, 'ok'), (2, 'ok');
+            DELETE FROM src WHERE id = 1;
+        ")?
+        assert query_first_col_texts(mut db, "SELECT body FROM (SELECT rowid AS id, body FROM ft WHERE ft MATCH 'ok' AND (rowid + 0) != 1) WHERE body = 'ok'")? == ["ok"]
+        assert query_first_col_texts(mut db, "SELECT body FROM (SELECT rowid AS id, body FROM ft WHERE ft MATCH 'ok' AND nullif(rowid, 1) = 2) WHERE body = 'ok'")? == ["ok"]
+        assert query_first_col_texts(mut db, "SELECT body FROM (SELECT rowid AS id, body FROM ft WHERE ft MATCH 'ok') WHERE id = 2")? == ["ok"]
+
+        // Unsupported short-row default is skipped instead of reading the short row before the guard.
+        let _ = db.exec("
+            CREATE TABLE td(id INT);
+            INSERT INTO td VALUES (NULL), (1);
+            ALTER TABLE td ADD COLUMN k INT DEFAULT 0;
+            INSERT INTO td VALUES (2, 3);
+        ")?
+        {
+            let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+            let .Some(ti) = cat.schema.table_index("td") else { fail Error.Corrupt }
+            cat.schema.tables[ti].cols[1].dflt = .Unsupported
+            let q = parse_bound("SELECT k FROM (SELECT id, k FROM td WHERE id = 2) WHERE k = 3", [])?
+            let env = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: cat.schema.hash_key }
+            let rel = relation()
+            let sink = Output.memory()
+            let _ = run_query(mut db.session.pager, mut q, cat.schema, mut env, Run { destination: .Typed, depth: 0 }, mut rel, mut sink)?
+            assert rel.rows.len() == 1
+        }
+
+        // LEFT JOIN RHS is not pruned without rewriting to INNER JOIN (no fabricated NULL-extended row).
+        let _ = db.exec("
+            CREATE TABLE la(id INT);
+            CREATE TABLE lb(id INT, x INT, n INT);
+            INSERT INTO la VALUES (1);
+            INSERT INTO lb VALUES (1, 2, 0);
+            CREATE VIEW vlb AS SELECT id, x, n FROM lb;
+        ")?
+        assert wr_int(mut db, "SELECT count(*) FROM la LEFT JOIN vlb ON la.id = vlb.id WHERE abs(coalesce(vlb.n, -9223372036854775808)) > 0 AND vlb.x = 1")? == 0
+        assert wr_int(mut db, "SELECT count(*) FROM la LEFT JOIN vlb ON la.id = vlb.id WHERE vlb.x = 1 AND abs(coalesce(vlb.n, -9223372036854775808)) > 0")? == 0
+
+        // Remaining literal spare budget is decremented across conjuncts.
+        {
+            let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+            let q = parse_bound("SELECT id FROM vlb WHERE x = '12345678' AND n = 'abcdefgh'", [])?
+            let env = Scope { tables: [], retained: MAX_RETAINED - 10, statements: 0, params: [], hash_key: cat.schema.hash_key }
+            let preds = collect_source_pushdown(q, cat.schema, env, 0)
+            assert preds.len() == 1
+        }
+
+        // Forced partial index near PARTIAL_CONJ_BUDGET (254 <= 256) is not pushed over budget.
+        let _ = db.exec("
+            CREATE TABLE tp(k INT, z INT, a INT, b INT, c INT, d INT);
+            INSERT INTO tp VALUES (1, 1, 1, 1, 1, 1);
+            CREATE INDEX ix_tp ON tp(k) WHERE a = 1 AND b = 1 AND c = 1 AND d = 1;
+        ")?
+        let z_pad = "z = 1 AND ".repeat(29)
+        let _ = db.exec("CREATE VIEW vtp AS SELECT k FROM tp INDEXED BY ix_tp WHERE ${z_pad}a = 1 AND b = 1 AND c = 1 AND d = 1;")?
+        assert wr_int(mut db, "SELECT k FROM vtp WHERE k = 1")? == 1
+
+        // Collapsed lifted IN and lifted scalar subqueries near MAX_EXPR_DEPTH (96) are not wrapped past the cap.
+        let _ = db.exec("
+            CREATE TABLE tl(k INT, x INT);
+            CREATE TABLE tu(y INT);
+            INSERT INTO tl VALUES (1, 5);
+            INSERT INTO tu VALUES (1);
+        ")?
+        let plus94 = " + 0".repeat(94)
+        let _ = db.exec("CREATE VIEW v_lift_in AS SELECT k FROM tl WHERE (tl.x${plus94}) IN (SELECT tl.x FROM tu);")?
+        assert wr_int(mut db, "SELECT k FROM v_lift_in WHERE k = 1")? == 1
+        let plus93 = " + 0".repeat(93)
+        let _ = db.exec("CREATE VIEW v_lift_sc AS SELECT k FROM tl WHERE ((SELECT tl.x FROM tu)${plus93}) = 5;")?
+        assert wr_int(mut db, "SELECT k FROM v_lift_sc WHERE k = 1")? == 1
+
+        // Optional pushdown probes stay isolated from spec_work / total_spec_work on deep nested UNION ALL views.
+        let _ = db.exec("CREATE TABLE tn(k INT, j TEXT); INSERT INTO tn VALUES (1, '[1]');")?
+        let tail = " UNION ALL SELECT k, j FROM tn WHERE 0".repeat(59)
+        let _ = db.exec("CREATE VIEW vn1 AS SELECT k, j FROM tn${tail};")?
+        for i in 2..8 {
+            let prev = i - 1
+            let _ = db.exec("CREATE VIEW vn$i AS SELECT k, j FROM vn$prev;")?
+        }
+        assert wr_int(mut db, "SELECT (SELECT value FROM json_each(vn7.j)) FROM vn7 WHERE k = 1")? == 1
+        {
+            let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+            let q = parse_bound("SELECT k FROM vn7 WHERE k = 1", [])?
+            let env = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: cat.schema.hash_key }
+            let rel = relation()
+            let sink = Output.memory()
+            let _ = run_query(mut db.session.pager, mut q, cat.schema, mut env, Run { destination: .Typed, depth: 0 }, mut rel, mut sink)?
+            assert rel.rows.len() == 1
+            assert env.spec_work == 0 && env.total_spec_work == 0 && env.push_work > 0
+        }
     }
 }
