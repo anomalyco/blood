@@ -330,12 +330,22 @@ fn admit_write_staged_catalog(
     stats: StatCacheV3,
     mut prof: blood.drive_core.RunProfile,
 ) -> bool needs { std.os.Libc, std.sys.Fs } {
-    // Do not overwrite an unpromoted write-ahead catalog for the live head with a different path
-    // map (for example after a zero-record file move following an interrupted accepting check).
+    let lock: Option<std.os.Fd> = if db != "" {
+        let fd = lock_staged_checkout(db) ?? return false
+        .Some(move fd)
+    } else { .None }
+    defer admit_close_staged_lock(move lock)
+    // Do not overwrite an unpromoted write-ahead catalog for a non-staged-only head (even with the
+    // same catalog key, which would strip `.PendingAccept` provenance) unless `accepted-catalog`
+    // already points to a readable `checkout.pack` for `pin`.
     if read_staged_catalog(cache_root) is .Some(prev) &&
-        prev.pin == pin && prev.checkout == blood_core.ContentDigest.zero() &&
-        prev.catalog != table.key && accepted_catalog_key(cache_root, pin) is .None {
-        return false
+        prev.pin == pin && prev.origin is .PendingAccept &&
+        staged_only_digest(db, pin) is .None {
+        let accepted_ok = match accepted_catalog_key(cache_root, pin) {
+            .Some(held) => catalog_bytes(cache_root, held) is .Some(_)
+            .None => false
+        }
+        if !accepted_ok { return false }
     }
     qv2_publish_staged_catalog(
         mut disk, cache_root, db, pin, request, ix, move table,
@@ -443,7 +453,6 @@ priv fn admit_write_catalog(
 }
 
 /// On-disk `k2/HEAD` probe distinguishing a missing cold head from an unreadable one.
-@derive(Copy, Eq)
 priv enum HeadProbe {
     Absent,
     At(blood_core.PublishFence),
@@ -453,7 +462,7 @@ priv enum HeadProbe {
 priv fn admit_probe_head(db: str) -> HeadProbe needs { std.sys.Fs } {
     try {
         let anchor = blood.store_v2.disk_anchor(k2_store_dir(db))?
-        HeadProbe.At(anchor.fence)
+        .At(anchor.fence)
     } catch {
         std.sys.IoError { kind: .NotFound, .. } => .Absent
         std.sys.IoError { .. } => .Unreadable
@@ -463,16 +472,108 @@ priv fn admit_probe_head(db: str) -> HeadProbe needs { std.sys.Fs } {
     }
 }
 
-/// Promote `prev` into the `Accepted` slot when it is the sole surviving catalog of the live
-/// accepted `k2/HEAD` (for example after an earlier interrupted accepting check), so replacing
-/// `staged-catalog` for a newer candidate cannot drop the live head's path map. Returns `false`
-/// only when `prev` must be kept and could not be promoted.
+/// On-disk `k2-staged-checkout` probe distinguishing a matching marker, an absent or
+/// different-pin marker, and an unreadable or corrupt marker.
+@derive(Copy, Eq)
+priv enum StagedMarkerProbe {
+    Matches,
+    Unmatched,
+    Unreadable,
+}
+
+priv fn admit_probe_staged_marker(
+    db: str,
+    pin: blood.query.CacheStamp,
+) -> StagedMarkerProbe needs { std.sys.Fs } {
+    if db == "" || pin.fence.generation.value == 0 { return .Unmatched }
+    let path = staged_checkout_path(db)
+    let present = try {
+        let _ = std.sys.Fs.lstat(path)?
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false
+        std.sys.IoError { .. } => return .Unreadable
+    }
+    if !present { return .Unmatched }
+    let raw = staged_checkout_file(db).read() ?? return .Unreadable
+    let marker = blood.store_v2.open_envelope<StagedMarker>(
+        STAGED_CHECKOUT_TAG, raw.view_of(),
+    ) ?? return .Unreadable
+    if staged_marker_held(marker, pin) is .Some(_) { .Matches } else { .Unmatched }
+}
+
+/// Whether [[admit_stage_pending_catalog]] samples the monotonic clock for `RunProfile`.
+@derive(Copy, Eq)
+priv enum PendingClock {
+    Off,
+    On,
+}
+
+/// Outcome of [[admit_stage_pending_catalog]]. The linear `k2-staged-checkout.lock` descriptor is
+/// stored in the caller's separate `Option<std.os.Fd>` slot so `PendingCatalog` stays non-linear;
+/// callers must explicitly consume the lock via [[admit_drop_uncommitted_catalog]] or
+/// [[admit_close_staged_lock]] before post-commit `Accepted` promotion.
+priv struct PendingCatalog {
+    priv pin: Option<blood.query.CacheStamp> = .None
+    priv written: u64 = 0
+    priv ns: u64 = 0
+}
+
+priv fn admit_close_staged_lock(move lock: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move lock {
+        .Some(fd) => std.sys.close_quiet(move fd)
+        .None => ()
+    }
+}
+
+priv fn admit_swap_staged_lock(
+    mut slot: Option<std.os.Fd>,
+    move next: Option<std.os.Fd>,
+) needs { std.sys.Fs } {
+    admit_close_staged_lock(std.mem.replace(mut slot, move next))
+}
+
+/// Credit write-ahead bytes and (when `charged_ns > 0`, already excluded from `Dispatch`) duration
+/// to `CheckoutPublish` without incrementing `calls`, since the caller closes the run's single
+/// `CheckoutPublish` span immediately afterward.
+priv fn admit_record_pending_profile(
+    p: PendingCatalog,
+    mut prof: blood.drive_core.RunProfile,
+    charged_ns: u64,
+) needs { std.os.Libc } {
+    if p.written > 0 {
+        checkout_written(mut prof, CheckoutWrite { written: p.written })
+    }
+    if prof.mode is .On && charged_ns > 0 {
+        let ord = blood.drive_core.ProfileStage.CheckoutPublish.wire_ordinal()
+        prof.stats[ord].total_ns += charged_ns
+        if charged_ns > prof.stats[ord].max_ns { prof.stats[ord].max_ns = charged_ns }
+        if p.written > 0 {
+            blood.drive_core.record_stage(mut prof, .PublishCatalog, charged_ns)
+        }
+    }
+}
+
+priv fn pending_elapsed(started: Option<u64>) -> u64 {
+    match started {
+        .Some(t0) => blood.drive_core.profile_since_ns(t0, blood.drive_core.clock_now_ns())
+        .None => 0
+    }
+}
+
+/// Promote `prev` into the `Accepted` slot (via [[save_catalog]]) when it is the sole surviving
+/// catalog of the live accepted `k2/HEAD` (for example after an earlier interrupted accepting
+/// check), so replacing `staged-catalog` for a newer candidate cannot drop the live head's path
+/// map. Fails closed (`false`) on unreadable `k2/HEAD`, non-`Missing` `k2-cache/HEAD` faults, or
+/// an unreadable/corrupt `k2-staged-checkout` marker without a matching seal.
 priv fn admit_preserve_prior_catalog(
+    _cap: blood.drive.admit.CertifyCap,
     db: str,
     cache_dir: str,
     prev: StagedCatalog,
     domains: blood.query.StageDomains,
     ban: blood.query.BanFence,
+    mut written: u64,
 ) -> bool needs { std.sys.Fs } {
     if prev.pin.fence.generation.value == 0 || prev.pin.snapshot.id() != prev.pin.fence.head {
         return true
@@ -482,96 +583,197 @@ priv fn admit_preserve_prior_catalog(
         .Unreadable => return false
         .At(fence) => if fence != prev.pin.fence { return true }
     }
-    if k2_head_is_staged_only(db, prev.pin) { return true }
+    // Probe `k2-staged-checkout` before `BranchGreen` (matching `staged_only_digest`) so a
+    // concurrent acceptance that sealed `HEAD` before clearing the marker is seen as accepted.
+    let marker = admit_probe_staged_marker(db, prev.pin)
+    let matching_seal: Option<blood.query.QueryIndex> = try {
+        let seal = blood.query.read_index(cache_dir, .BranchGreen)?
+        if seal.pin == prev.pin { .Some(seal) } else { .None }
+    } catch {
+        blood.query.CacheFault.Missing => .None
+        blood.query.CacheFault.Damaged | blood.query.CacheFault.Stale
+        | blood.query.CacheFault.Exhausted | blood.query.CacheFault.Storage
+        | blood.query.CacheFault.Invariant => return false
+    }
+    if matching_seal is .None {
+        match marker {
+            .Matches => return true
+            .Unreadable => return false
+            .Unmatched => ()
+        }
+    }
     if accepted_catalog_key(cache_dir, prev.pin) is .Some(held) &&
         catalog_bytes(cache_dir, held) is .Some(_) {
         return true
     }
     if !prev.opened.permits(ban, domains.check.space) { return true }
-    if qv2_read_matching_seal(cache_dir, prev.pin) is .Some(seal) {
-        if seal.catalog != .Some(prev.catalog) { return true }
-    } else if prev.checkout != blood_core.ContentDigest.zero() {
-        return true
+    match matching_seal {
+        .Some(seal) => match seal.catalog {
+            .Some(key) => if key != prev.catalog { return true }
+            .None => if !(prev.origin is .PendingAccept) { return true }
+        }
+        .None => if !(prev.origin is .PendingAccept) { return true }
     }
-    if catalog_bytes(cache_dir, prev.catalog) is .None {
+    let fresh: Option<Vec<u8>> = if catalog_bytes(cache_dir, prev.catalog) is .Some(_) {
+        .None
+    } else {
         let .Some(raw) = catalog_bytes_in(cache_dir, .Staged, prev.catalog) else {
             return true
         }
-        if checkout_file(cache_dir).save(raw).miss is .Some(_) { return false }
+        .Some(move raw)
     }
-    let mark = blood_core.packed((blood.query.CacheStamp.digest(prev.pin), prev.catalog))
-    accepted_file(cache_dir).save(mark).miss is .None
+    let w = save_catalog(
+        cache_dir, .Some(prev.pin), CatalogImage { key: prev.catalog, fresh: move fresh },
+    )
+    written += w.written
+    w.miss is .None
 }
 
-/// Write-ahead `table` into the `Staged` slot right after a clean accepting wave and before
-/// `k2/HEAD` flips or `k2-cache/HEAD` seals a staged-only head. Stores a zero `checkout` digest
-/// because no `staged-sites` is written, so `checkout_edit` and build borrowing never treat it as
-/// a complete staged-sites slot, while `k2_prior_decls` still locates the new head's path map if
-/// the process stops before `accepted-catalog` is saved. Returns `.Some(pin)` only when this call
-/// wrote `staged-catalog`.
-priv fn admit_stage_pending_catalog(
-    _cap: blood.drive.admit.StoreCap,
+priv fn admit_stage_pending_locked(
+    cap: blood.drive.admit.CertifyCap,
     db: str,
     cache_dir: str,
+    base_fence: blood_core.PublishFence,
     pin: blood.query.CacheStamp,
     domains: blood.query.StageDomains,
     ban: blood.query.BanFence,
     table: CatalogImage,
-) -> Option<blood.query.CacheStamp> needs { std.sys.Fs } {
-    if cache_dir == "" || pin.fence.generation.value == 0 || pin.snapshot.id() != pin.fence.head {
-        return .None
+    mut written: u64,
+) -> bool needs { std.sys.Fs } {
+    if db != "" {
+        match admit_probe_head(db) {
+            .At(fence) => if fence != base_fence { return false }
+            .Absent | .Unreadable => return false
+        }
     }
     if accepted_catalog_key(cache_dir, pin) == .Some(table.key) &&
-        catalog_bytes(cache_dir, table.key) is .Some(_) {
-        return .None
+        catalog_header_matches(cache_dir, .Accepted, table.key) {
+        return false
     }
     if read_staged_catalog(cache_dir) is .Some(prev) {
         let same = prev.pin == pin && prev.catalog == table.key &&
             prev.domains == domains && prev.opened == ban
-        if same && (catalog_bytes_in(cache_dir, .Staged, table.key) is .Some(_) ||
-            (table.fresh is .None && catalog_bytes(cache_dir, table.key) is .Some(_))) {
-            return .None
+        let has_pack = catalog_header_matches(cache_dir, .Staged, table.key) ||
+            (table.fresh is .None && catalog_header_matches(cache_dir, .Accepted, table.key))
+        if same && prev.origin is .PendingAccept && has_pack { return false }
+        if !admit_preserve_prior_catalog(cap, db, cache_dir, prev, domains, ban, mut written) {
+            return false
         }
-        if !admit_preserve_prior_catalog(db, cache_dir, prev, domains, ban) {
-            return .None
+        if prev.pin == pin && accepted_catalog_key(cache_dir, pin) == .Some(table.key) &&
+            catalog_header_matches(cache_dir, .Accepted, table.key) {
+            return false
         }
     }
-    if (try blood.drive_core.fs_make_store_dir_checked(cache_dir)) is .Err(_) { return .None }
+    if (try blood.drive_core.fs_make_store_dir_checked(cache_dir)) is .Err(_) { return false }
     if table.fresh is .Some(frame) {
-        let target = checkout_file_in(cache_dir, .Staged)
-        if catalog_header_parse(frame.view_of(), frame.len(), target.limit, table.key) is .None {
-            return .None
+        if !catalog_header_matches(cache_dir, .Staged, table.key) {
+            let w = save_catalog_frame(cache_dir, .Staged, table.key, frame.view_of())
+            written += w.written
+            if w.miss is .Some(_) { return false }
         }
-        if target.save_slice(frame.view_of()).miss is .Some(_) { return .None }
+    } else if !catalog_header_matches(cache_dir, .Accepted, table.key) &&
+        !catalog_header_matches(cache_dir, .Staged, table.key) {
+        return false
     }
     let entry = StagedCatalog {
         pin,
         domains,
         opened: ban,
-        checkout: blood_core.ContentDigest.zero(),
+        origin: .PendingAccept,
         catalog: table.key,
     }
-    if save_staged_catalog(cache_dir, entry).miss is .Some(_) { return .None }
-    .Some(pin)
+    let ptr_w = save_staged_catalog(cache_dir, entry)
+    written += ptr_w.written
+    ptr_w.miss is .None
 }
 
-/// Remove a write-ahead `staged-catalog` after a failed or superseded commit, keeping it whenever
-/// `k2/HEAD` already reached `pin` or cannot be read.
+/// Write-ahead `table` into the `Staged` slot as `.PendingAccept` after a clean accepting wave and
+/// before `k2/HEAD` commits or `k2-cache/HEAD` seals a staged-only head. Checks only the 88-byte
+/// catalog header on warm/reuse paths so comment-only edits and matching `staged-checkout.pack`
+/// files are not re-read, re-hashed, or rewritten. When `db` is non-empty, acquires
+/// `k2-staged-checkout.lock` (strictly outside `k2/owner` and `cache.lock`, rejecting hard-link
+/// aliases to either), verifies `k2/HEAD` still equals `base_fence`, and leaves the lock in
+/// `lock_slot` whenever `pin` is `.Some` (caller must close it before calling
+/// `admit_save_accepted_cache` or `admit_promote_accepted`).
+priv fn admit_stage_pending_catalog(
+    cap: blood.drive.admit.CertifyCap,
+    db: str,
+    cache_dir: str,
+    base_fence: blood_core.PublishFence,
+    pin: blood.query.CacheStamp,
+    domains: blood.query.StageDomains,
+    ban: blood.query.BanFence,
+    table: CatalogImage,
+    clock: PendingClock,
+    mut lock_slot: Option<std.os.Fd>,
+) -> PendingCatalog needs { std.sys.Fs } {
+    admit_swap_staged_lock(mut lock_slot, .None)
+    if cache_dir == "" || pin.fence.generation.value == 0 || pin.snapshot.id() != pin.fence.head {
+        return PendingCatalog {}
+    }
+    let t0: Option<u64> = if clock is .On { .Some(blood.drive_core.clock_now_ns()) } else { .None }
+    if accepted_catalog_key(cache_dir, pin) == .Some(table.key) &&
+        catalog_header_matches(cache_dir, .Accepted, table.key) {
+        return PendingCatalog { ns: pending_elapsed(t0) }
+    }
+    if table.fresh is .None &&
+        !catalog_header_matches(cache_dir, .Accepted, table.key) &&
+        !catalog_header_matches(cache_dir, .Staged, table.key) {
+        return PendingCatalog { ns: pending_elapsed(t0) }
+    }
+    let lock: Option<std.os.Fd> = if db != "" {
+        let fd = lock_staged_checkout(db) ?? return PendingCatalog { ns: pending_elapsed(t0) }
+        let distinct = try {
+            let fid = staged_lock_file_id(db, fd)?
+            staged_lock_distinct_from(fid, "$cache_dir/cache.lock")?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !distinct {
+            std.sys.close_quiet(move fd)
+            return PendingCatalog { ns: pending_elapsed(t0) }
+        }
+        .Some(move fd)
+    } else { .None }
+    let written: u64 = 0
+    if admit_stage_pending_locked(
+        cap, db, cache_dir, base_fence, pin, domains, ban, table, mut written,
+    ) {
+        admit_swap_staged_lock(mut lock_slot, move lock)
+        PendingCatalog { pin: .Some(pin), written, ns: pending_elapsed(t0) }
+    } else {
+        admit_close_staged_lock(move lock)
+        PendingCatalog { written, ns: pending_elapsed(t0) }
+    }
+}
+
+/// Remove a `.PendingAccept` `staged-catalog` after a failed or superseded commit under
+/// `k2-staged-checkout.lock`, keeping it whenever `k2/HEAD` already reached `pin` or cannot be
+/// read. Always consumes and closes `held_lock` before returning.
 priv fn admit_drop_uncommitted_catalog(
+    _cap: blood.drive.admit.CertifyCap,
     db: str,
     cache_dir: str,
     pending: Option<blood.query.CacheStamp>,
+    move held_lock: Option<std.os.Fd>,
 ) needs { std.sys.Fs } {
-    let .Some(pin) = pending else { return }
+    let .Some(pin) = pending else {
+        admit_close_staged_lock(move held_lock)
+        return
+    }
+    let lock: Option<std.os.Fd> = match move held_lock {
+        .Some(fd) => .Some(move fd)
+        .None => if db != "" {
+            let fd = lock_staged_checkout(db) ?? return
+            .Some(move fd)
+        } else { .None }
+    }
+    defer admit_close_staged_lock(move lock)
     match admit_probe_head(db) {
         .At(fence) => if fence == pin.fence { return }
         .Unreadable => return
         .Absent => ()
     }
-    if read_staged_catalog(cache_dir) is .Some(staged) &&
-        staged.pin == pin && staged.checkout == blood_core.ContentDigest.zero() {
-        clear_staged_catalog(cache_dir, pin)
-    }
+    clear_staged_catalog_unlocked(cache_dir, pin, .PendingOnly)
 }
 
 /// Save accepted or selection cache slots under `WriteCap`. Only when `cert` is `.Some` does it
@@ -611,7 +813,7 @@ fn admit_save_accepted_cache(
         }
     }
     if certified && cat_ok && (chk_ok || !has_checkout) {
-        clear_staged_catalog(cache_dir, stamp)
+        clear_staged_catalog(db, cache_dir, stamp)
         return true
     }
     false
@@ -632,7 +834,7 @@ fn admit_promote_accepted(
     let cat_ok = admit_write_catalog(cache_dir, .Some(stamp), move catalog, mut prof)
     if cat_ok {
         clear_staged_checkout(db, stamp)
-        clear_staged_catalog(cache_dir, stamp)
+        clear_staged_catalog(db, cache_dir, stamp)
     }
     cat_ok
 }
