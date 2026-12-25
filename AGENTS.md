@@ -22,10 +22,10 @@ Self-hosting systems language written in Blood (native host bindings where neede
 Iterate with `blood test` (auto-syncs default branch unless `--frozen`; piped output is compact). Run `blood check` and `blood lint` once at the end (plus `blood build` for binaries):
 
 ```sh
-blood load .                                          # once; .blood/store else .blood/store-main (--db / $BLOOD_DB)
+blood load --stage-only .                             # once; store is in the user cache (--db / $BLOOD_DB)
 blood test -k 'name' path/to/file_tests.blood         # inner loop; --help / --help-all for all verbs
 blood check compiler/own/ && blood lint compiler/own/ # finish gate (once at end; covers untested code)
-blood build --dev blood.drive.main -o /tmp/blood-dev  # omit --dev for a release self-build
+blood build --dev blood.drive.main -o /tmp/blood-new  # omit --dev for a release self-build
 ```
 
 Set `BLOOD_STD_STORE=0` (or empty) to disable mounting the sealed `std-store`; an invalid explicit path fails closed.
