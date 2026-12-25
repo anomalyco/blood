@@ -103,7 +103,7 @@ tvOS 17.4, visionOS 1.1 and watchOS 26 (10.4 in the simulator), or newer.
 
 [`compiler/README.md`](../compiler/README.md) maps each compiler stage to its directory, and
 [`compiler/prove/README.md`](../compiler/prove/README.md) covers the prover.
-[`blood-style.md`](blood-style.md) covers naming, folders and house style.
+[`style.md`](style.md) covers naming, folders and house style.
 
 ## Measure
 

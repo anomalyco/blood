@@ -336,20 +336,162 @@ pub fn fn_export_name(form: blood.ingest.SlotForm, targets: Vec<blood.ingest.Tar
     }
 }
 
+priv const PINNED_SET_MIN: u64 = 16
+
+/// Optional lookup sets built once per `scan_form_refs` call when target slices reach
+/// `PINNED_SET_MIN`, avoiding `O(slots * targets)` scans on wide multi-target queries.
+priv struct PinnedWantSets {
+    priv ids: Option<Set<blood_core.DefId>> = .None
+    priv stems: Option<Set<blood.Hash>> = .None
+}
+
+/// Build lookup sets for `want_ids` / `want_stems` once either reaches `PINNED_SET_MIN`.
+priv fn pinned_want_sets(
+    want_ids: [blood_core.DefId], want_stems: [blood.Hash],
+) -> PinnedWantSets {
+    let ids: Option<Set<blood_core.DefId>> = if want_ids.len() >= PINNED_SET_MIN {
+        let s = Set.with_capacity<blood_core.DefId>(want_ids.len())
+        for id in want_ids { let _ = s.insert(id) }
+        .Some(move s)
+    } else { .None }
+    let stems: Option<Set<blood.Hash>> = if want_stems.len() >= PINNED_SET_MIN {
+        let s = Set.with_capacity<blood.Hash>(want_stems.len())
+        for h in want_stems { let _ = s.insert(h) }
+        .Some(move s)
+    } else { .None }
+    PinnedWantSets { ids, stems }
+}
+
+priv fn pinned_ids_contain(
+    want: [blood_core.DefId], set: Option<Set<blood_core.DefId>>, id: blood_core.DefId,
+) -> bool {
+    match set {
+        .Some(s) => s.contains(id)
+        .None => {
+            for w in want { if w == id { return true } }
+            false
+        }
+    }
+}
+
+priv fn pinned_stems_contain(
+    want: [blood.Hash], set: Option<Set<blood.Hash>>, stem: blood.Hash,
+) -> bool {
+    match set {
+        .Some(s) => s.contains(stem)
+        .None => {
+            for w in want { if w == stem { return true } }
+            false
+        }
+    }
+}
+
+/// Advance `r` past the `DefContent.form` byte-vector field and return its `(start, end)` range
+/// inside `bytes` without copying. Shared with `reach.blood`'s `unpack_def_slots_into`.
+priv fn read_def_content_form_span(
+    bytes: [u8], mut r: bind.Reader,
+) -> (u64, u64) fails { std.Malformed } {
+    let count = bind.open_vec_header<u8>(bytes, mut r)?
+    defer bind.leave(mut r)
+    if r.at > bytes.len() || count > bytes.len() - r.at {
+        fail std.Malformed { at: bytes.len() }
+    }
+    let start = r.at
+    r.at = start + count
+    (start, start + count)
+}
+
+/// Split a bucket-indexed `DefContent.form` envelope into `(cut, side_end, buckets)`, where
+/// `bytes[1..cut]` holds the `SlotForm` payload and `bytes[cut..side_end]` holds the packed
+/// `FormSidecar` followed by its 4-byte LE length trailer.
+priv fn split_form_envelope(
+    bytes: [u8],
+) -> (u64, u64, Vec<blood_core.ContentDigest>) fails { std.Malformed } {
+    let (end, buckets) = try { blood.store_v2.form_buckets(bytes)? } catch {
+        _ => fail std.Malformed { at: bytes.len() }
+    }
+    if end == bytes.len() || end < 10 { fail std.Malformed { at: end } }
+    let size = std.bytes.load_u32_le(bytes, end - 4).to_u64()
+    if size > end - 10 { fail std.Malformed { at: end - 4 } }
+    let side_end = end - 4
+    (side_end - size, side_end, buckets)
+}
+
+/// Check only the `FormSidecar` prefix (`version`, `owner`, `kinds`) for a `SlotKind.Pinned`
+/// entry matching `want_stems`, reusing `bind.Pack.unpack` for `SlotKind` instead of hardcoding
+/// variant tag bytes and keeping `FormSidecar`'s 8-field prefix locked in
+/// `wire_variant_lock_tests.blood`.
+priv fn form_sidecar_pinned_matches(
+    form_bytes: [u8], n_follow: u64, want_stems: [blood.Hash], stem_set: Option<Set<blood.Hash>>,
+) -> bool fails { std.Malformed } {
+    let (cut, side_end, _) = split_form_envelope(form_bytes)?
+    let side = form_bytes[cut..side_end]
+    let r = try { bind.reader(side)? } catch {
+        bind.TooLarge => fail std.Malformed { at: 0 }
+    }
+    bind.enter_record(mut r, 8)?
+    defer bind.leave(mut r)
+    let version: u8 = bind.Pack.unpack(side, mut r)?
+    if version != FORM_VERSION { fail std.Malformed { at: 0 } }
+    let _owner: ImplOwnership = bind.Pack.unpack(side, mut r)?
+    let n_kinds = bind.open_vec_header<SlotKind>(side, mut r)?
+    defer bind.leave(mut r)
+    if n_kinds < n_follow { fail std.Malformed { at: r.at } }
+    let follow_seen: u64 = 0
+    let found = false
+    for _ in 0..n_kinds {
+        let kind: SlotKind = bind.Pack.unpack(side, mut r)?
+        match kind {
+            .Follow => follow_seen += 1
+            .Pinned(h) => if !found && pinned_stems_contain(want_stems, stem_set, h) {
+                found = true
+            }
+        }
+    }
+    if follow_seen != n_follow { fail std.Malformed { at: r.at } }
+    found
+}
+
+/// Inspect packed `DefContent` bytes without copying `form` or hydrating `SlotForm`: returns
+/// whether any `.Follow` slot is in `want_ids` or any sidecar `.Pinned` slot is in `want_stems`.
+/// Non-matching rows intentionally skip decoding the inner `SlotForm` payload (matching lazy
+/// `show` / `map --sig`), so `sidecar.kinds.len() == form.slots.len()` is checked only when a
+/// matched candidate is later decoded via [[decode_form]]; `.Follow` matches return right after
+/// verifying the `DefContent` record boundary for the same reason.
+priv fn packed_def_content_refs_any(
+    bytes: [u8], want_ids: [blood_core.DefId], want_stems: [blood.Hash],
+    sets: PinnedWantSets = PinnedWantSets {},
+) -> bool fails { std.Malformed } {
+    let r = try { bind.reader(bytes)? } catch {
+        bind.TooLarge => fail std.Malformed { at: 0 }
+    }
+    bind.enter_record(mut r, 2)?
+    defer bind.leave(mut r)
+    let (form_start, form_end) = read_def_content_form_span(bytes, mut r)?
+    let n_slots = bind.open_vec_header<blood_core.DefId>(bytes, mut r)?
+    let hit = false
+    for _ in 0..n_slots {
+        let id: blood_core.DefId = bind.Pack.unpack(bytes, mut r)?
+        if !hit && pinned_ids_contain(want_ids, sets.ids, id) { hit = true }
+    }
+    bind.leave(mut r)
+    bind.finished(bytes, r)?
+    if hit { return true }
+    if want_stems.len() == 0 { return false }
+    form_sidecar_pinned_matches(bytes[form_start..form_end], n_slots, want_stems, sets.stems)?
+}
+
 /// Decode `content` and keep the validated trailing bucket list so callers parse `form_buckets`
 /// once while still verifying `content.slots` against `sidecar.kinds` in the same order.
 priv fn decode_form_with_buckets(move name: blood_core.DefName, content: blood_core.DefContent) -> (MemberInput, Vec<blood_core.ContentDigest>) fails { blood_core.ReadFault } {
     let bytes = content.form.view_of()
-    let (end, buckets) = blood.store_v2.form_buckets(bytes) ?? fail blood_core.ReadFault.Inconsistent
-    if end == bytes.len || end < 10 { fail blood_core.ReadFault.Inconsistent }
-    let size = std.bytes.load_u32_le(bytes, end - 4).to_u64()
-    if size > end - 10 { fail blood_core.ReadFault.Inconsistent }
-    let cut = end - 4 - size
+    let (cut, side_end, buckets) = split_form_envelope(bytes)
+        ?? fail blood_core.ReadFault.Inconsistent
     let visibility: Visibility = if (bytes[0] & FORM_FLAG_PRIVATE) != 0 { .Private } else { .Public }
     let batch: FormBatch = if (bytes[0] & FORM_FLAG_TEST_BATCH) != 0 { .Test } else { .Ordinary }
     let trust = decode_answer<blood.PackageTrust>([bytes[0] & FORM_REALM_MASK])?
     let form = blood.ingest.slot_form_decode_view(bytes[1..cut]) ?? fail blood_core.ReadFault.Inconsistent
-    let sidecar = decode_answer<FormSidecar>(bytes[cut..end - 4])?
+    let sidecar = decode_answer<FormSidecar>(bytes[cut..side_end])?
     if sidecar.version != FORM_VERSION || sidecar.kinds.len() != form.slots.len() { fail blood_core.ReadFault.Inconsistent }
     let targets: Vec<blood.ingest.Target> = []
     let next: u64 = 0

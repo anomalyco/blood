@@ -310,3 +310,323 @@ test "ObjectReceipts rejects Windows-ambiguous object basenames" {
         }
     }
 }
+
+priv shareable service DevLockProbe {
+    fn configure(config: DevLockProbe.Config)
+    fn on_open(how: std.sys.OpenHow)
+    fn on_stat() -> DevLockProbe.StatAction
+    fn on_lock(how: std.os.FlockMode) -> Option<std.sys.IoKind>
+    fn on_close()
+    fn counts() -> DevLockProbe.Counts
+}
+
+@derive(Copy)
+priv enum DevLockProbe.StatAction {
+    Pass,
+    OverrideKind(std.sys.FileKind),
+    Fail(std.sys.IoKind),
+}
+
+@derive(Copy)
+priv enum DevLockProbe.AttemptAction {
+    Pass,
+    WouldBlock(u64),
+    AlwaysFail(std.sys.IoKind),
+}
+
+@derive(Copy)
+priv struct DevLockProbe.Config {
+    priv stat_action: DevLockProbe.StatAction = .Pass
+    priv lock_action: DevLockProbe.AttemptAction = .Pass
+}
+
+@derive(Copy)
+priv struct DevLockProbe.Counts {
+    priv opens: u64 = 0
+    priv all_nofollow_opens: bool = true
+    priv stats: u64 = 0
+    priv locks: u64 = 0
+    priv all_nonblocking_locks: bool = true
+    priv closes: u64 = 0
+}
+
+@derive(Copy)
+priv struct DevLockProbe.State {
+    priv config: DevLockProbe.Config = DevLockProbe.Config {}
+    priv counts: DevLockProbe.Counts = DevLockProbe.Counts {}
+}
+
+priv layer DevLockProbe.Memory(): DevLockProbe {
+    let state: std.sync.Shared<std.sync.Mutex<DevLockProbe.State>> =
+        std.sync.Shared.new_mutex(DevLockProbe.State {})
+
+    fn configure(config: DevLockProbe.Config) {
+        std.sync.Shared.with_mutex(state, { mut current: DevLockProbe.State =>
+            current.config = config
+        })
+    }
+
+    fn on_open(how: std.sys.OpenHow) {
+        std.sync.Shared.with_mutex(state, { mut current: DevLockProbe.State =>
+            current.counts.opens += 1
+            if !(how is .ReadWriteCreateNoFollow) {
+                current.counts.all_nofollow_opens = false
+            }
+        })
+    }
+
+    fn on_stat() -> DevLockProbe.StatAction {
+        std.sync.Shared.with_mutex(state, { mut current: DevLockProbe.State =>
+            current.counts.stats += 1
+            current.config.stat_action
+        })
+    }
+
+    fn on_lock(how: std.os.FlockMode) -> Option<std.sys.IoKind> {
+        std.sync.Shared.with_mutex(state, { mut current: DevLockProbe.State =>
+            current.counts.locks += 1
+            if !(how is .ExclusiveNonBlocking) {
+                current.counts.all_nonblocking_locks = false
+            }
+            match current.config.lock_action {
+                .Pass => .None
+                .WouldBlock(remaining) => {
+                    if remaining == 0 {
+                        .None
+                    } else {
+                        current.config.lock_action = .WouldBlock(remaining - 1)
+                        .Some(.WouldBlock)
+                    }
+                }
+                .AlwaysFail(kind) => .Some(kind)
+            }
+        })
+    }
+
+    fn on_close() {
+        std.sync.Shared.with_mutex(state, { mut current: DevLockProbe.State =>
+            current.counts.closes += 1
+        })
+    }
+
+    fn counts() -> DevLockProbe.Counts {
+        std.sync.Shared.with_mutex(state, { mut current: DevLockProbe.State => current.counts })
+    }
+}
+
+priv layer DevLockProbe.Fs: std.sys.Fs needs { std.sys.Fs, DevLockProbe } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        DevLockProbe.on_open(how)
+        std.sys.Fs.open(path, how)?
+    }
+
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        match DevLockProbe.on_stat() {
+            .Pass => std.sys.Fs.stat_fd(fd)?
+            .OverrideKind(kind) => {
+                let meta = std.sys.Fs.stat_fd(fd)?
+                std.sys.Stat { kind, ..meta }
+            }
+            .Fail(kind) => fail std.sys.io(kind, "")
+        }
+    }
+
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if DevLockProbe.on_lock(how) is .Some(kind) {
+            fail std.sys.io(kind, "")
+        }
+        std.sys.Fs.lock(fd, how)?
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        DevLockProbe.on_close()
+        std.sys.Fs.close(move fd)?
+    }
+
+    ..
+}
+
+priv fn index_test_dev_stream(base: str, seed: u64) -> DevStream {
+    DevStream {
+        base: base.clone(),
+        testing: true,
+        path: "$base.bin",
+        request: index_test_hash(seed),
+    }
+}
+
+priv fn index_test_probe_dev_lock(
+    stream: DevStream,
+    config: DevLockProbe.Config,
+    timeout_ms: Option<u64>,
+) -> (Option<std.sys.IoError>, DevLockProbe.Counts) needs { std.sys.Fs } {
+    provide { DevLockProbe.Memory } {
+        DevLockProbe.configure(config)
+        let failure: Option<std.sys.IoError> = provide { DevLockProbe.Fs } {
+            let outcome = match timeout_ms {
+                .Some(limit) => try dev_lock_bounded(stream, limit)
+                .None => try dev_lock(stream)
+            }
+            match move outcome {
+                .Ok(fd) => {
+                    dev_unlock(.Some(move fd))
+                    .None
+                }
+                .Err(error) => .Some(error)
+            }
+        }
+        (failure, DevLockProbe.counts())
+    }
+}
+
+test "dev_lock uses non-blocking flock, retries WouldBlock, and propagates other lock errors" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = index_test_temp_dir("blood-dev-lock-retry")?
+        defer { std.os.remove_all(root) ?? () }
+        let stream = index_test_dev_stream("$root/plan", 101)
+        let lock_path = "${stream.base}.lock"
+
+        let retry_config = DevLockProbe.Config { lock_action: .WouldBlock(2) }
+        let (retry_error, retry_counts) = index_test_probe_dev_lock(stream, retry_config, .None)
+        assert retry_error is .None
+        assert retry_counts.opens == 1
+        assert retry_counts.all_nofollow_opens
+        assert retry_counts.stats == 1
+        assert retry_counts.locks == 3
+        assert retry_counts.all_nonblocking_locks
+        assert retry_counts.closes == 1
+
+        let invalid_config = DevLockProbe.Config { lock_action: .AlwaysFail(.Invalid) }
+        let (invalid_error, invalid_counts) =
+            index_test_probe_dev_lock(stream, invalid_config, .None)
+        let .Some(invalid) = invalid_error else { assert false; return }
+        assert invalid.kind is .Invalid
+        assert invalid.path == lock_path
+        assert invalid_counts.opens == 1
+        assert invalid_counts.stats == 1
+        assert invalid_counts.locks == 1
+        assert invalid_counts.all_nonblocking_locks
+        assert invalid_counts.closes == 1
+
+        let denied_config = DevLockProbe.Config { lock_action: .AlwaysFail(.Denied) }
+        let (denied_error, denied_counts) = index_test_probe_dev_lock(stream, denied_config, .None)
+        let .Some(denied) = denied_error else { assert false; return }
+        assert denied.kind is .Denied
+        assert denied.path == lock_path
+        assert denied_counts.locks == 1
+        assert denied_counts.all_nonblocking_locks
+        assert denied_counts.closes == 1
+    }
+}
+
+test "dev_lock rejects non-regular stat_fd and stat_fd errors without locking and closes fd" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = index_test_temp_dir("blood-dev-lock-stat")?
+        defer { std.os.remove_all(root) ?? () }
+        let stream = index_test_dev_stream("$root/plan", 102)
+        let lock_path = "${stream.base}.lock"
+
+        let dir_config = DevLockProbe.Config { stat_action: .OverrideKind(.Dir) }
+        let (dir_error, dir_counts) = index_test_probe_dev_lock(stream, dir_config, .None)
+        let .Some(dir_failure) = dir_error else { assert false; return }
+        assert dir_failure.kind is .IsDir
+        assert dir_failure.path == lock_path
+        assert dir_counts.opens == 1
+        assert dir_counts.stats == 1
+        assert dir_counts.locks == 0
+        assert dir_counts.closes == 1
+
+        for kind in [std.sys.FileKind.Symlink, .Other] {
+            let config = DevLockProbe.Config { stat_action: .OverrideKind(kind) }
+            let (error, counts) = index_test_probe_dev_lock(stream, config, .None)
+            let .Some(failure) = error else { assert false; return }
+            assert failure.kind is .Invalid
+            assert failure.path == lock_path
+            assert counts.opens == 1
+            assert counts.stats == 1
+            assert counts.locks == 0
+            assert counts.closes == 1
+        }
+
+        let stat_fail_config = DevLockProbe.Config { stat_action: .Fail(.Denied) }
+        let (stat_error, stat_counts) = index_test_probe_dev_lock(stream, stat_fail_config, .None)
+        let .Some(stat_failure) = stat_error else { assert false; return }
+        assert stat_failure.kind is .Denied
+        assert stat_failure.path == lock_path
+        assert stat_counts.opens == 1
+        assert stat_counts.stats == 1
+        assert stat_counts.locks == 0
+        assert stat_counts.closes == 1
+
+        let real_dir_stream = index_test_dev_stream("$root/real-dir", 103)
+        std.os.mkdir_all("${real_dir_stream.base}.lock")?
+        let (real_dir_error, real_dir_counts) =
+            index_test_probe_dev_lock(real_dir_stream, DevLockProbe.Config {}, .None)
+        assert real_dir_error is .Some
+        assert real_dir_counts.opens == 1
+        assert real_dir_counts.locks == 0
+        assert real_dir_counts.closes == real_dir_counts.stats
+
+        if std.os.windows() { return }
+
+        let target = "$root/target.lock"
+        std.os.replace_file(target, b"lock", .RenameOnly)?
+        let symlink_stream = index_test_dev_stream("$root/symlink", 104)
+        std.os.symlink(target, "${symlink_stream.base}.lock")?
+        let (symlink_error, symlink_counts) =
+            index_test_probe_dev_lock(symlink_stream, DevLockProbe.Config {}, .None)
+        assert symlink_error is .Some
+        assert symlink_counts.opens == 1
+        assert symlink_counts.all_nofollow_opens
+        assert symlink_counts.stats == 0
+        assert symlink_counts.locks == 0
+        assert symlink_counts.closes == 0
+    }
+}
+
+test "dev_lock_bounded times out on contention, closes fd, and acquires after release" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = index_test_temp_dir("blood-dev-lock-timeout")?
+        defer { std.os.remove_all(root) ?? () }
+        let stream = index_test_dev_stream("$root/plan", 105)
+        let lock_path = "${stream.base}.lock"
+
+        let busy_config = DevLockProbe.Config { lock_action: .AlwaysFail(.WouldBlock) }
+        let (busy_error, busy_counts) = index_test_probe_dev_lock(stream, busy_config, .Some(20))
+        let .Some(busy_failure) = busy_error else { assert false; return }
+        assert busy_failure.kind is .TimedOut
+        assert busy_failure.path == lock_path
+        assert busy_counts.opens == 1
+        assert busy_counts.stats == 1
+        assert busy_counts.locks >= 1
+        assert busy_counts.all_nonblocking_locks
+        assert busy_counts.closes == 1
+
+        if std.os.windows() { return }
+
+        let held = dev_lock(stream)?
+        let (contended_error, contended_counts) =
+            index_test_probe_dev_lock(stream, DevLockProbe.Config {}, .Some(25))
+        dev_unlock(.Some(move held))
+        let .Some(contended_failure) = contended_error else { assert false; return }
+        assert contended_failure.kind is .TimedOut
+        assert contended_failure.path == lock_path
+        assert contended_counts.opens == 1
+        assert contended_counts.stats == 1
+        assert contended_counts.locks >= 1
+        assert contended_counts.all_nonblocking_locks
+        assert contended_counts.closes == 1
+
+        let (fresh_error, fresh_counts) =
+            index_test_probe_dev_lock(stream, DevLockProbe.Config {}, .Some(1_000))
+        assert fresh_error is .None
+        assert fresh_counts.opens == 1
+        assert fresh_counts.stats == 1
+        assert fresh_counts.locks == 1
+        assert fresh_counts.all_nonblocking_locks
+        assert fresh_counts.closes == 1
+    }
+}
