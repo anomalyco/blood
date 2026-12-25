@@ -589,14 +589,70 @@ priv fn fts_intersect_ids(a: [i64], b: [i64]) -> Vec<i64> {
     out
 }
 
-priv fn cmp_rowid(a: i64, b: i64) -> std.Ordering { a.cmp(b) }
+@derive(Copy)
+priv enum CursorStep { Next, SkipTerm }
+
+/// Check `other_bytes + hold + tomb_ret <= MAX_RETAINED` and return `(base, budget)`
+/// where `base = other_bytes + hold` and `budget = base + tomb_ret`.
+priv fn cursor_step_budget(other_bytes: u64, hold: u64, tomb_ret: u64) -> (u64, u64) fails { Error } {
+    let base = 0u64
+    charge(mut base, other_bytes)?
+    charge(mut base, hold)?
+    let budget = base
+    charge(mut budget, tomb_ret)?
+    (base, budget)
+}
+
+/// Advance or skip one cursor while keeping `cursor_bytes` and `tomb_ret` exact
+/// without rescanning sibling cursors.
+priv fn step_bounded_cursor(
+    mut p: Pager,
+    sh: FtsShadows,
+    mut sc: FtsSegCursor,
+    bound: TermBound,
+    pos_mode: PoslistMode,
+    step: CursorStep,
+    hold: u64,
+    mut cursor_bytes: u64,
+    mut tomb_ret: u64,
+    mut d: Decode,
+) needs { std.sys.Fs } fails { Error } {
+    let other = cursor_bytes - fts_sc_bytes(sc)
+    let (base, budget) = cursor_step_budget(other, hold, tomb_ret)?
+    match step {
+        .Next => fts_sc_next(mut p, sh, mut sc, bound, pos_mode, mut budget, mut d)?,
+        .SkipTerm => skip_segment_term(mut p, sh, mut sc, bound, pos_mode, mut budget, mut d)?,
+    }
+    let next_tomb = budget - base
+    let next_self = fts_sc_bytes(sc)
+    let used = budget
+    charge(mut used, next_self)?
+    tomb_ret = next_tomb
+    cursor_bytes = other + next_self
+}
 
 /// Merge `pending` into the sorted, distinct `best` vector, keeping at most
-/// the `cap` smallest rowids.
-priv fn merge_pending_ids(mut best: Vec<i64>, mut pending: Vec<i64>, cap: u64) {
+/// the `cap` smallest rowids. `live_bytes` counts all currently retained
+/// memory, including `best` and `pending` before deduplication.
+priv fn merge_pending_ids(mut best: Vec<i64>, mut pending: Vec<i64>, cap: u64, live_bytes: u64) fails { Error } {
     if pending.len() == 0 { return }
-    pending.sort_by(cmp_rowid)
-    let limit = if best.len() + pending.len() < cap { best.len() + pending.len() } else { cap }
+    let drop_buf = pending.len() > 8_192
+    pending.sort_unstable()
+    pending.dedup()
+    if best.len() == 0 {
+        if pending.len() > cap { pending.truncate(cap) }
+        best = std.mem.replace(mut pending, [])
+        return
+    }
+    let limit = if best.len() >= cap || pending.len() >= cap - best.len() {
+        cap
+    } else {
+        best.len() + pending.len()
+    }
+    if limit > MAX_RETAINED / 8u64 { fail Error.ResourceLimit }
+    let used = 0u64
+    charge(mut used, live_bytes)?
+    charge(mut used, limit * 8u64)?
     let merged: Vec<i64> = Vec.with_capacity(limit)
     let i = 0u64
     let j = 0u64
@@ -615,7 +671,7 @@ priv fn merge_pending_ids(mut best: Vec<i64>, mut pending: Vec<i64>, cap: u64) {
         }
     }
     best = move merged
-    pending.clear()
+    if drop_buf { pending = [] } else { pending.clear() }
 }
 
 /// Stream the smallest `cap` live matching rowids for a single exact or prefix
@@ -641,21 +697,22 @@ priv fn lookup_token_bounded(
     }
     let pos_mode = if col_filter is .Some { PoslistMode.Keep } else { PoslistMode.Skip }
     let tomb_ret = 0u64
+    let cursor_bytes = 0u64
     let cursors: Vec<FtsSegCursor> = Vec.with_capacity(segs.len())
     let si = 0u64
     while si < segs.len() {
-        let base = fts_cursors_bytes(cursors.view_of(), std.u64.MAX)?
-        charge(mut base, base_retained)?
-        let budget = tomb_ret
-        charge(mut budget, base)?
+        let (base, budget) = cursor_step_budget(cursor_bytes, base_retained, tomb_ret)?
         let sc = fts_sc_open(mut p, sh, segs[si], si.to_u32(), bound, pos_mode, mut budget, mut d)?
         tomb_ret = budget - base
-        if !sc.done { cursors.push(move sc) }
+        if !sc.done {
+            let sc_bytes = fts_sc_bytes(sc)
+            let used = budget
+            charge(mut used, sc_bytes)?
+            cursor_bytes += sc_bytes
+            cursors.push(move sc)
+        }
         si += 1
     }
-    let init_used = tomb_ret
-    charge(mut init_used, base_retained)?
-    fts_sc_check_budget(cursors.view_of(), init_used)?
     let best: Vec<i64> = []
     let pending: Vec<i64> = []
     let unused_pos: Vec<u64> = []
@@ -678,25 +735,21 @@ priv fn lookup_token_bounded(
         if past_cap || win_rowid > hi {
             if bound is .Exact { break }
             let skip_term = cursors[bi].cur_term.clone()
-            let hold = base_retained
+            let hold = 0u64
+            charge(mut hold, base_retained)?
             charge(mut hold, ids_bytes)?
             charge(mut hold, skip_term.len())?
             let oi = 0u64
             while oi < cursors.len() {
                 if !cursors[oi].done &&
                     (std.slice.cmp<u8>(cursors[oi].cur_term.view_of(), skip_term.view_of()) is .Equal) {
-                    let base_o = fts_cursors_bytes(cursors.view_of(), oi)?
-                    charge(mut base_o, hold)?
-                    let budget_o = tomb_ret
-                    charge(mut budget_o, base_o)?
-                    skip_segment_term(mut p, sh, mut cursors[oi], bound, pos_mode, mut budget_o, mut d)?
-                    tomb_ret = budget_o - base_o
+                    step_bounded_cursor(
+                        mut p, sh, mut cursors[oi], bound, pos_mode, .SkipTerm,
+                        hold, mut cursor_bytes, mut tomb_ret, mut d,
+                    )?
                 }
                 oi += 1
             }
-            let chk = tomb_ret
-            charge(mut chk, hold)?
-            fts_sc_check_budget(cursors.view_of(), chk)?
             continue
         }
         let live = cursors[bi].has_pos && win_rowid >= lo
@@ -708,49 +761,45 @@ priv fn lookup_token_bounded(
             live = fts_rowid_matches_preds(win_rowid, preds)
         }
         if live {
-            let used = tomb_ret
-            charge(mut used, base_retained)?
+            let (_, used) = cursor_step_budget(cursor_bytes, base_retained, tomb_ret)?
             charge(mut used, ids_bytes)?
             charge(mut used, 8u64)?
-            fts_sc_check_budget(cursors.view_of(), used)?
             if bound is .Exact {
                 best.push(win_rowid)
                 if best.len() == cap { break }
             } else {
                 pending.push(win_rowid)
                 if pending.len() >= cap {
-                    merge_pending_ids(mut best, mut pending, cap)
+                    merge_pending_ids(mut best, mut pending, cap, used)?
                 }
             }
         }
         let win_term = cursors[bi].cur_term.clone()
-        let hold = base_retained
+        let hold = 0u64
+        charge(mut hold, base_retained)?
         charge(mut hold, (best.len() + pending.len()) * 8u64)?
         charge(mut hold, win_term.len())?
-        let base_b = fts_cursors_bytes(cursors.view_of(), bi)?
-        charge(mut base_b, hold)?
-        let budget_b = tomb_ret
-        charge(mut budget_b, base_b)?
-        fts_sc_next(mut p, sh, mut cursors[bi], bound, pos_mode, mut budget_b, mut d)?
-        tomb_ret = budget_b - base_b
+        step_bounded_cursor(
+            mut p, sh, mut cursors[bi], bound, pos_mode, .Next,
+            hold, mut cursor_bytes, mut tomb_ret, mut d,
+        )?
         let oi = 0u64
         while oi < cursors.len() {
             if oi != bi && !cursors[oi].done && cursors[oi].rowid == win_rowid &&
                 (std.slice.cmp<u8>(cursors[oi].cur_term.view_of(), win_term.view_of()) is .Equal) {
-                let base_o = fts_cursors_bytes(cursors.view_of(), oi)?
-                charge(mut base_o, hold)?
-                let budget_o = tomb_ret
-                charge(mut budget_o, base_o)?
-                fts_sc_next(mut p, sh, mut cursors[oi], bound, pos_mode, mut budget_o, mut d)?
-                tomb_ret = budget_o - base_o
+                step_bounded_cursor(
+                    mut p, sh, mut cursors[oi], bound, pos_mode, .Next,
+                    hold, mut cursor_bytes, mut tomb_ret, mut d,
+                )?
             }
             oi += 1
         }
-        let chk = tomb_ret
-        charge(mut chk, hold)?
-        fts_sc_check_budget(cursors.view_of(), chk)?
     }
-    merge_pending_ids(mut best, mut pending, cap)
+    if pending.len() > 0 {
+        let (_, end_used) = cursor_step_budget(cursor_bytes, base_retained, tomb_ret)?
+        charge(mut end_used, (best.len() + pending.len()) * 8u64)?
+        merge_pending_ids(mut best, mut pending, cap, end_used)?
+    }
     best
 }
 
