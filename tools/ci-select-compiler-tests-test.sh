@@ -1349,6 +1349,9 @@ EOF
 # 35. Editing core VM files selects their eval suites without pulling in unrelated eval suites.
 init_repo r35
 put_file r35 compiler/eval/value.blood 'fn value() -> u32 { 1 }'
+put_file r35 compiler/eval/value/write.blood 'fn write() -> u32 { 1 }'
+put_file r35 compiler/eval/value/nested_tests.blood 'test "n" {}'
+put_file r35 compiler/eval/vm_exec.blood 'fn vm_exec() -> u32 { 1 }'
 put_file r35 compiler/eval/interp_seq.blood 'fn interp_seq() -> u32 { 1 }'
 put_file r35 compiler/eval/interp.blood 'fn interp() -> u32 { 1 }'
 put_file r35 compiler/eval/audit_soundness_vm_tests.blood 'test "a" {}'
@@ -1368,6 +1371,11 @@ put_file r35 compiler/eval/interp_seq_place_tests.blood 'test "sp" {}'
 put_file r35 compiler/eval/value_view_tests.blood 'test "v" {}'
 put_file r35 compiler/eval/vm_fibers_tests.blood 'test "f" {}'
 put_file r35 compiler/eval/plan_tests.blood 'test "pl" {}'
+put_file r35 compiler/eval/meta_adapt.blood 'fn meta_adapt() -> u32 { 1 }'
+put_file r35 compiler/eval/meta_adapt/check.blood 'fn check() -> u32 { 1 }'
+put_file r35 compiler/eval/meta_adapt/nested_tests.blood 'test "n" {}'
+put_file r35 compiler/eval/meta_adapt_tests.blood 'test "ma" {}'
+put_file r35 compiler/eval/meta_adapt_guard_tests.blood 'test "g" {}'
 commit_all r35 base
 put_file r35 compiler/eval/value.blood 'fn value() -> u32 { 2 }'
 commit_all r35 edit-value
@@ -1385,6 +1393,51 @@ compiler/eval/interp_seq_tests.blood
 compiler/eval/interp_tests.blood
 compiler/eval/value_view_tests.blood
 compiler/eval/vm_fibers_tests.blood
+EOF
+put_file r35 compiler/eval/value/write.blood 'fn write() -> u32 { 2 }'
+commit_all r35 edit-value-write
+check_select r35 "compiler/eval/value/write.blood selects all core VM eval suites but not plan_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/eval/audit_soundness_vm_tests.blood
+compiler/eval/budget_tests.blood
+compiler/eval/buf_write_tests.blood
+compiler/eval/interp_edges_tests.blood
+compiler/eval/interp_host_tests.blood
+compiler/eval/interp_place_tests.blood
+compiler/eval/interp_rt_cells_tests.blood
+compiler/eval/interp_seq_bytes_tests.blood
+compiler/eval/interp_seq_place_tests.blood
+compiler/eval/interp_seq_tests.blood
+compiler/eval/interp_tests.blood
+compiler/eval/value_view_tests.blood
+compiler/eval/vm_fibers_tests.blood
+EOF
+put_file r35 compiler/eval/value/nested_tests.blood 'test "n2" {}'
+commit_all r35 edit-value-nested-test
+check_select r35 "compiler/eval/value/nested_tests.blood stays direct-only" HEAD~1 HEAD 0 <<'EOF'
+compiler/eval/value/nested_tests.blood
+EOF
+put_file r35 compiler/eval/vm_exec.blood 'fn vm_exec() -> u32 { 2 }'
+commit_all r35 edit-vm-exec
+check_select r35 "compiler/eval/vm_exec.blood selects audit_soundness_vm_tests and vm_exec tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/eval/audit_soundness_vm_tests.blood
+compiler/eval/vm_exec_tests.blood
+EOF
+put_file r35 compiler/eval/meta_adapt.blood 'fn meta_adapt() -> u32 { 2 }'
+commit_all r35 edit-meta-adapt
+check_select r35 "compiler/eval/meta_adapt.blood selects meta_adapt tests and guard tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/eval/meta_adapt_guard_tests.blood
+compiler/eval/meta_adapt_tests.blood
+EOF
+put_file r35 compiler/eval/meta_adapt/check.blood 'fn check() -> u32 { 2 }'
+commit_all r35 edit-meta-adapt-check
+check_select r35 "compiler/eval/meta_adapt/check.blood selects meta_adapt tests and guard tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/eval/meta_adapt_guard_tests.blood
+compiler/eval/meta_adapt_tests.blood
+EOF
+put_file r35 compiler/eval/meta_adapt/nested_tests.blood 'test "n2" {}'
+commit_all r35 edit-meta-adapt-nested-test
+check_select r35 "compiler/eval/meta_adapt/nested_tests.blood stays direct-only" HEAD~1 HEAD 0 <<'EOF'
+compiler/eval/meta_adapt/nested_tests.blood
 EOF
 put_file r35 compiler/eval/interp_seq.blood 'fn interp_seq() -> u32 { 2 }'
 commit_all r35 edit-interp-seq
@@ -1496,6 +1549,7 @@ put_file r37 compiler/llvm/buf/resize.blood 'fn resize() -> u32 { 1 }'
 put_file r37 compiler/llvm/llvm_unit_entry.blood 'fn unit_entry() -> u32 { 1 }'
 put_file r37 compiler/llvm/llvm_unit_input/verify.blood 'fn verify() -> u32 { 1 }'
 put_file r37 compiler/llvm/runtime/freestanding.blood 'fn freestanding() -> u32 { 1 }'
+put_file r37 compiler/llvm/body/wasm.blood 'priv fn body_wasm() -> u32 { 1 }'
 put_file r37 compiler/llvm/runtime/wasm.blood 'fn wasm() -> u32 { 1 }'
 put_file r37 compiler/llvm/runtime/libc.blood 'fn libc() -> u32 { 1 }'
 put_file r37 compiler/llvm/runtime/sigs.blood 'fn sigs() -> u32 { 1 }'
@@ -1647,6 +1701,14 @@ put_file r37 compiler/llvm/llvm_unit_input/verify.blood 'fn verify() -> u32 { 2 
 commit_all r37 edit-unit-verify
 check_select r37 "llvm move: llvm_unit_input/verify.blood selects unit-keys suite" HEAD~1 HEAD 0 <<'EOF'
 compiler/llvm/llvm_unit_keys_tests.blood
+EOF
+put_file r37 compiler/llvm/body/wasm.blood 'priv fn body_wasm() -> u32 { 2 }'
+commit_all r37 edit-body-wasm
+check_select r37 "llvm move: body/wasm.blood selects wasm and body suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/llvm/llvm_body_tests.blood
+compiler/llvm/llvm_wasm32_gep_tests.blood
+compiler/llvm/llvm_wasm32_tests.blood
+compiler/llvm/llvm_wasm_rt_tests.blood
 EOF
 put_file r37 compiler/llvm/runtime/wasm.blood 'fn wasm() -> u32 { 2 }'
 commit_all r37 edit-runtime-wasm
@@ -2145,6 +2207,52 @@ put_file r42 std/other.blood 'fn o() -> u32 { 2 }'
 commit_all r42 edit-std-other
 check_select r42 "unrelated std/ edit does not select sync_linear_tests.blood" HEAD~1 HEAD 0 <<'EOF'
 std/other_tests.blood
+EOF
+
+# 42a. Editing std/tape/shrink.blood selects its sibling/ancestor tape suites plus the pkg/verify/
+# shrinker suites without expanding unrelated pkg/verify/ tests; test-only edits stay direct.
+for shrink_target in \
+  pkg/verify/shrink_cursor_tests.blood \
+  pkg/verify/verify_tests.blood \
+  pkg/verify/internal_tests.blood \
+  pkg/verify/walk_tests.blood \
+  pkg/verify/pbt_tests.blood; do
+  if git -C "$repo" ls-files --error-unmatch "$shrink_target" >/dev/null 2>&1; then
+    printf 'ok   live %s target is tracked\n' "$shrink_target"
+    pass=$((pass + 1))
+  else
+    printf 'FAIL: live %s target is missing from tracked files\n' "$shrink_target" >&2
+    fail=$((fail + 1))
+  fi
+done
+init_repo r42_tape
+put_file r42_tape std/tape/shrink.blood 'fn s() -> u32 { 1 }'
+put_file r42_tape std/tape/shrink_tests.blood 'test "st" {}'
+put_file r42_tape std/tape_tests.blood 'test "tt" {}'
+put_file r42_tape pkg/verify/shrink_cursor_tests.blood 'test "sc" {}'
+put_file r42_tape pkg/verify/verify_tests.blood 'test "vt" {}'
+put_file r42_tape pkg/verify/internal_tests.blood 'test "it" {}'
+put_file r42_tape pkg/verify/walk_tests.blood 'test "wt" {}'
+put_file r42_tape pkg/verify/pbt_tests.blood 'test "pt" {}'
+put_file r42_tape pkg/verify/conc_models_tests.blood 'test "cm" {}'
+commit_all r42_tape base
+
+put_file r42_tape std/tape/shrink.blood 'fn s() -> u32 { 2 }'
+commit_all r42_tape edit-tape-shrink
+check_select r42_tape "std/tape/shrink.blood selects tape and pkg/verify shrinker suites" HEAD~1 HEAD 0 <<'EOF'
+pkg/verify/internal_tests.blood
+pkg/verify/pbt_tests.blood
+pkg/verify/shrink_cursor_tests.blood
+pkg/verify/verify_tests.blood
+pkg/verify/walk_tests.blood
+std/tape/shrink_tests.blood
+std/tape_tests.blood
+EOF
+
+put_file r42_tape std/tape/shrink_tests.blood 'test "st2" {}'
+commit_all r42_tape edit-tape-shrink-test
+check_select r42_tape "std/tape/shrink_tests.blood stays direct" HEAD~1 HEAD 0 <<'EOF'
+std/tape/shrink_tests.blood
 EOF
 
 # 42b. Editing each scalpel subject selects scalpel_tests.blood without suppressing sibling tests;
@@ -2962,6 +3070,133 @@ commit_all r44 edit-prove-test
 check_select r44 "compiler/prove/ test-file edit expands full prefix (matching std/crypto/)" HEAD~1 HEAD 0 <<'EOF'
 compiler/prove/bir/verify_tests.blood
 compiler/prove/domain_tests.blood
+EOF
+
+# 44b. Incremental cache-key property tests and warm-vs-cold differential suites on non-test
+# .blood edits to cache-key, shard, object-cache, build-product, checkout, close, and test-verdict
+# modules (without shadowing existing per-file case arms such as replay.blood).
+inc_shared_paths='
+  compiler/emit/object_receipt.blood
+  compiler/emit/cc_digest.blood
+  compiler/emit/cc/objcache.blood
+  compiler/emit/frozen_ctx.blood
+  compiler/emit/unit_ir_cache.blood
+  compiler/emit/unit_ir_cache/scan.blood
+  compiler/emit/direct/bucket/cache.blood
+  compiler/emit/direct/bucket/buf_facts.blood
+  compiler/emit/direct/leaves.blood
+  compiler/emit/std_archive/filter.blood
+  compiler/query/closed_bundle.blood
+'
+inc_prop_paths='
+  compiler/emit/cc/ir.blood
+  compiler/emit/direct/bucket/global_buf.blood
+  compiler/emit/dev/projection.blood
+  compiler/emit/types.blood
+  compiler/emit/glue.blood
+  compiler/bir/symbol_id.blood
+'
+inc_driver_paths='
+  compiler/emit/direct/receipt.blood
+  compiler/emit/direct/publish.blood
+  compiler/emit/build.blood
+  compiler/emit/std_archive/build.blood
+  compiler/drive/build/product/model.blood
+  compiler/drive/test_run/verdicts.blood
+  compiler/drive/test_run/graph.blood
+  compiler/drive/session/checkout/read.blood
+  compiler/query/close.blood
+  compiler/query/close/graph.blood
+'
+inc_live_failed=0
+for inc_target in \
+  compiler/emit/cache_key_prop_tests.blood \
+  compiler/drive/build/ref_swap_tests.blood \
+  compiler/drive/build/incremental_diff_tests.blood \
+  compiler/emit/shard/plan/deps.blood \
+  compiler/drive/test_run/replay.blood \
+  $inc_shared_paths $inc_prop_paths $inc_driver_paths; do
+  if git -C "$repo" ls-files --error-unmatch "$inc_target" >/dev/null 2>&1; then
+    pass=$((pass + 1))
+  else
+    printf 'FAIL: live incremental selector path missing from tracked files: %s\n' "$inc_target" >&2
+    fail=$((fail + 1))
+    inc_live_failed=1
+  fi
+done
+if [ "$inc_live_failed" -eq 0 ]; then
+  printf 'ok   live incremental selector paths checked\n'
+fi
+
+init_repo r_inc
+put_file r_inc compiler/emit/cache_key_prop_tests.blood 'test "ck" {}'
+put_file r_inc compiler/drive/build/ref_swap_tests.blood 'test "rs" {}'
+put_file r_inc compiler/drive/build/incremental_diff_tests.blood 'test "id" {}'
+put_file r_inc compiler/emit/shard/plan/deps.blood 'fn f() -> u32 { 1 }'
+put_file r_inc compiler/emit/shard/plan/deps_tests.blood 'test "dt" {}'
+put_file r_inc compiler/drive/test_run/replay.blood 'fn f() -> u32 { 1 }'
+put_file r_inc compiler/drive/qv2/staged_tests.blood 'test "st" {}'
+put_file r_inc compiler/drive/test_run/concurrent_tests.blood 'test "ct" {}'
+put_file r_inc compiler/print/print.blood 'fn f() -> u32 { 1 }'
+for inc_path in $inc_shared_paths $inc_prop_paths $inc_driver_paths; do
+  put_file r_inc "$inc_path" 'fn f() -> u32 { 1 }'
+done
+commit_all r_inc base
+
+put_file r_inc compiler/emit/shard/plan/deps.blood 'fn f() -> u32 { 2 }'
+commit_all r_inc edit-shard-deps
+check_select r_inc "shard/plan/deps.blood selects cache_key_prop, ref_swap, and incremental_diff" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/build/incremental_diff_tests.blood
+compiler/drive/build/ref_swap_tests.blood
+compiler/emit/cache_key_prop_tests.blood
+compiler/emit/shard/plan/deps_tests.blood
+EOF
+
+for inc_path in $inc_shared_paths; do
+  put_file r_inc "$inc_path" 'fn f() -> u32 { 2 }'
+  commit_all r_inc "edit-$inc_path"
+  check_select r_inc "$inc_path selects all three incremental suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/build/incremental_diff_tests.blood
+compiler/drive/build/ref_swap_tests.blood
+compiler/emit/cache_key_prop_tests.blood
+EOF
+done
+
+for inc_path in $inc_prop_paths; do
+  put_file r_inc "$inc_path" 'fn f() -> u32 { 2 }'
+  commit_all r_inc "edit-$inc_path"
+  check_select r_inc "$inc_path selects cache_key_prop only" HEAD~1 HEAD 0 <<'EOF'
+compiler/emit/cache_key_prop_tests.blood
+EOF
+done
+
+for inc_path in $inc_driver_paths; do
+  put_file r_inc "$inc_path" 'fn f() -> u32 { 2 }'
+  commit_all r_inc "edit-$inc_path"
+  check_select r_inc "$inc_path selects ref_swap and incremental_diff" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/build/incremental_diff_tests.blood
+compiler/drive/build/ref_swap_tests.blood
+EOF
+done
+
+put_file r_inc compiler/drive/test_run/replay.blood 'fn f() -> u32 { 2 }'
+commit_all r_inc edit-replay
+check_select r_inc "test_run/replay.blood keeps existing arm and adds ref_swap and incremental_diff" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/build/incremental_diff_tests.blood
+compiler/drive/build/ref_swap_tests.blood
+compiler/drive/qv2/staged_tests.blood
+compiler/drive/test_run/concurrent_tests.blood
+EOF
+
+put_file r_inc compiler/emit/shard/plan/deps_tests.blood 'test "dt2" {}'
+commit_all r_inc edit-shard-test-only
+check_select r_inc "test-only edit under emit/shard/ stays direct-only" HEAD~1 HEAD 0 <<'EOF'
+compiler/emit/shard/plan/deps_tests.blood
+EOF
+
+put_file r_inc compiler/print/print.blood 'fn f() -> u32 { 2 }'
+commit_all r_inc edit-unrelated
+check_select r_inc "unrelated compiler/print/ edit does not select incremental suites" HEAD~1 HEAD 0 <<'EOF'
 EOF
 
 # 45. compiler/codegen/hot_sizes_tests.blood selection on non-test .blood edits under

@@ -25,6 +25,7 @@ import "./Kawaii.css"
 
 const repo = "https://github.com/anomalyco/blood"
 const discord = "https://discord.gg/blood-lang"
+const editors = `${repo}/blob/HEAD/editors/README.md`
 const starts = {
   agent: `Set up Blood from ${repo} and read its skill.`,
   terminal: `curl -fsSLO ${repo}/raw/HEAD/tools/install/install.sh &&
@@ -83,6 +84,7 @@ function Install() {
         <Command way={key}/>
         <a className="start-github" href={repo}>GitHub <OutArrow/></a>
         <a className="start-github" href={discord}>Discord <OutArrow/></a>
+        <a className="start-github" href={editors}>Editors <OutArrow/></a>
       </div>)}
     </Pages>
   </div>

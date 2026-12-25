@@ -32,11 +32,15 @@ if [ "$want" = changed ]; then
     if git cat-file -e HEAD^1:.github/release/tools.json 2>/dev/null; then
       old_tools_json=$(git show HEAD^1:.github/release/tools.json) ||
         die "Could not read HEAD^1:.github/release/tools.json"
-      mapfile -t changed_meta < <(jq -rn --argjson old "$old_tools_json" --slurpfile new .github/release/tools.json '
+      changed_meta_out=$(jq -rn --argjson old "$old_tools_json" --slurpfile new .github/release/tools.json '
         ($new[0] // {}) as $n |
         ($n | keys[]) as $k |
         select(($old[$k] // null) != $n[$k]) | $k
       ') || die "Could not diff .github/release/tools.json against HEAD^1"
+      changed_meta=()
+      if [ -n "$changed_meta_out" ]; then
+        mapfile -t changed_meta <<< "$changed_meta_out"
+      fi
       for tool in "${changed_meta[@]}"; do
         [ -n "$tool" ] && add_tool "$tool"
       done
