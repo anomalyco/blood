@@ -119,7 +119,7 @@ the checkout).
 - Auto-pruning trims to 85% once over 10 GiB (`BLOOD_CACHE_MAX_GB`, whole number; `0`, `off` or
   `none` disables), oldest first. It covers default `objs/` (with `object_receipt`, `thinlto`),
   `k2-std/`, `v1/{bin-id,tmp}`, `toolchain/{k2-cc,derived}`, and unlocked `v1/ws/` stores (deleted
-  worktrees, superseded `f<N>`, disposable caches, and whole stores when still over cap). It skips
+  worktrees, superseded `f<N>`, disposable caches, and whole stores when still over 85%). It skips
   `v1/pkgs/`, `v1/run/`, `toolchain/pgo/`, `objs/dev-*`, external overrides, and `--db` stores.
 
 `blood cache prune [--max-gb N] [--dry-run]` also prunes `objs/dev-*` providers, `v1/run/`,
