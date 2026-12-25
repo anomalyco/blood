@@ -48,7 +48,7 @@ blood build --dev diff_fuzz.main -o /tmp/diff-fuzz
 | `--modes LIST` | `vm,llvm-dev,llvm-rel,x64` | Comma-separated backends (`vm`, `llvm-dev`, `llvm-rel`, `x64`, `guarded`). |
 | `--batch K` | `10` | Cases packed into each batch invocation. |
 | `--timeout SEC` | `0` | Per-step timeout in seconds (`0` selects `15` for cross-backend, `60` for `--incremental`). |
-| `--out DIR` | temp dir | Output directory for `repro-seed-<S>.{blood,json}` (or `<case-id>/{repro.json,replay.sh,step-NN/}` under `--incremental`). |
+| `--out DIR` | temp dir | Output directory for `repro-seed-<S>.{blood,json}` (or a newly created `<case-id>[-N]/{repro.json,replay.sh,step-NN/}` under `--incremental`, never deleting existing directories). |
 | `--trap-pct PCT` | `0` | Percentage (`0..=100`) of cases emitting an intentional trap. |
 | `--fork-pct PCT` | `0` | Percentage (`0..=100`) of cases emitting `scope`/`fork` blocks (under `std.tasks.PoolTasks`; cannot include `vm`). |
 | `--max-shrink-steps N` | `60` | Maximum oracle evaluations while shrinking one reproducer. |
@@ -60,16 +60,17 @@ blood build --dev diff_fuzz.main -o /tmp/diff-fuzz
 | `--jobs N` | `1` | Concurrent incremental cases per wave. |
 | `--blood-jobs N` | `2` | `BLOOD_JOBS` passed to each incremental child compiler. |
 | `--std-store DIR` | `""` | Optional `BLOOD_STD_STORE` path for `--incremental`. |
-| `--chains N` | `2` | Number of seeded multi-step edit chains in `--incremental`. |
-| `--chain-steps N` | `8` | Number of edits per seeded chain in `--incremental`. |
+| `--chains N` | `2` | Number of seeded multi-step edit chains in `--incremental` (`0..=1000`). |
+| `--chain-steps N` | `8` | Number of edits per seeded chain in `--incremental` (`0..=256`). |
 | `--bisect` | `false` | Ablate cache layers on the first mismatch of each failing `--incremental` case. |
 | `--no-shrink` | `false` | Skip `ddmin` step-history shrinking on `--incremental` mismatches. |
 | `--strict-bytes` | `false` | Treat warm-vs-oracle artifact BLAKE3 differences as `--incremental` mismatches. |
+| `--replay DIR` | `""` | Replay a saved `--incremental` reproducer directory through the live runner (requires `--incremental`). |
 | `--list` | `false` | List matching `--incremental` cases and exit (requires `--incremental`). |
 | `--self-test` | `false` | Run offline self-tests without invoking the compiler. |
 | `--json` | `false` | Emit the final summary as JSON. |
 
-Exit code is `0` when every generated program checks and agrees on a verdict across all selected modes, `1` on any mismatch, compile rejection, timeout, or unanimous non-verdict, and `2` on usage or host I/O error. Under `--incremental`, exit code is `0` when there are no mismatches, fixture warnings, or errors (`SKIPPED` and `ORACLE_DIFF` under `--oracle both` stay `0`), `1` on any `MISMATCH`, `FIXTURE_WARN`, or `ERROR`, and `2` on usage or host I/O error.
+Exit code is `0` when every generated program checks and agrees on a verdict across all selected modes, `1` on any mismatch, compile rejection, timeout, or unanimous non-verdict, and `2` on usage or host I/O error. Under `--incremental`, exit code is `0` when there are no mismatches, fixture warnings, or errors (`SKIPPED` and `ORACLE_DIFF` under `--oracle both` stay `0`), `1` on any `MISMATCH`, `FIXTURE_WARN`, or `ERROR` (including oracle timeouts or compiler crashes), and `2` on usage or host I/O error. Saved `replay.sh` launchers are POSIX `sh` wrappers around `diff-fuzz --incremental --replay` (override `BLOOD`, `DIFF_FUZZ`, or `STD_STORE` in the environment; set `STD_STORE=""` to omit `--std-store`) so replay uses the exact same execution, write-mode, C-driver, routing, and daemon-cleanup path as the live runner. XDG-only routing, `std.rt` allocator-reuse, and daemon cases require Linux or macOS, C-driver cases require a non-Windows host with `clang`/`cc`/`gcc`, and `x64` cases require Linux x86_64; other hosts report `SKIPPED`.
 
 ## Layout
 
@@ -81,5 +82,5 @@ Exit code is `0` when every generated program checks and agrees on a verdict acr
 - `src/world.blood`: incremental world model, isolated child environments, workspace edits, and snapshot materialization.
 - `src/edits.blood`: curated incremental-soundness corpus and seeded multi-step edit-chain generator.
 - `src/oracle.blood`: incremental step execution, output normalization, warm-vs-oracle comparison, shrinking, bisection, and parallel runner.
-- `src/ablate.blood`: `<cache>/v1/ws`-aware cache-layer ablation, routing checks, and `repro.json`/`replay.sh` writer.
+- `src/ablate.blood`: `<cache>/v1/ws`-aware cache-layer ablation, effective-environment routing checks, and `repro.json`/`replay.sh` save/load.
 - `src/tests.blood` — unit tests (`blood test`) and `--self-test` checks.

@@ -2,14 +2,14 @@
 /// step-history shrinking, and parallel orchestration for `diff-fuzz --incremental`.
 namespace diff_fuzz
 
-priv const MAX_CAPTURED_TEXT: u64 = 4000
+priv const MAX_REPORT_TEXT: u64 = 4000
+priv const DAEMON_NOT_RUNNING: str = "daemon is not running"
 
 @derive(std.Json)
 priv struct IncrementalChoiceJson {
     priv name: str
     priv refusal: str = ""
     priv observation: Option<ObsJson> = .None
-    priv cached: bool = false
 }
 
 @derive(std.Json)
@@ -45,30 +45,126 @@ priv struct LintReportJson {
     priv findings: Vec<LintFindingJson> = []
 }
 
+@derive(std.Json, Copy)
+priv struct DaemonStatusJson {
+    priv ok: bool = false
+    priv pid: u32 = 0
+    priv requests: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv struct DaemonSession {
+    priv pid: u32
+    priv requests: u64
+}
+
+priv struct DaemonTarget {
+    priv workspace: str
+    priv env: Vec<str>
+}
+
+@derive(Eq)
+priv enum ProcessExit {
+    Exited(str)
+    TimedOut
+}
+
 priv struct ProcessResult {
-    priv exit: str
-    priv timed_out: bool
+    priv status: ProcessExit
     priv stdout: str
     priv stderr: str
+}
+
+priv fn process_exit_label(status: ProcessExit) -> str {
+    match status {
+        .Exited(label) => label.clone()
+        .TimedOut => "timeout"
+    }
+}
+
+priv fn is_normal_exit(label: str) -> bool {
+    label.starts_with("code(") && label.ends_with(")")
+}
+
+priv fn is_crash_exit(label: str) -> bool {
+    label.len() > 0 && label != "timeout" && !is_normal_exit(label)
 }
 
 priv fn is_hex_byte(byte: u8) -> bool {
     (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f') || (byte >= 'A' && byte <= 'F')
 }
 
-/// Replaces `0x<hex>` addresses (such as ASLR backtrace frames) with `<ADDR>` while keeping
-/// surrounding blame, trap, and diagnostic text intact.
-priv fn scrub_hex_addresses(text: str) -> str {
+priv fn is_ident_byte(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z')
+        || (byte >= 'A' && byte <= 'Z')
+        || (byte >= '0' && byte <= '9')
+        || byte == '_'
+}
+
+priv fn ends_with_token(text: str, index: u64, token: str) -> bool {
+    if index < token.len() { return false }
+    let start = index - token.len()
+    if text[start..index] != token { return false }
+    start == 0 || !is_ident_byte(text.byte(start - 1))
+}
+
+priv fn has_address_prefix(text: str, index: u64) -> bool {
+    ends_with_token(text, index, "pc=")
+        || ends_with_token(text, index, "addr=")
+        || ends_with_token(text, index, "ip=")
+        || ends_with_token(text, index, "sp=")
+        || ends_with_token(text, index, "fp=")
+        || ends_with_token(text, index, "bp=")
+}
+
+/// Matches Blood's runtime backtrace frame prefix (`^\s*#[0-9]+\s+`) immediately before `index`.
+priv fn is_backtrace_frame_prefix(text: str, index: u64) -> bool {
+    let cursor = index
+    let saw_space = false
+    while cursor > 0 && (text.byte(cursor - 1) == ' ' || text.byte(cursor - 1) == '\t') {
+        cursor -= 1
+        saw_space = true
+    }
+    if !saw_space { return false }
+    let saw_digit = false
+    while cursor > 0 && text.byte(cursor - 1) >= '0' && text.byte(cursor - 1) <= '9' {
+        cursor -= 1
+        saw_digit = true
+    }
+    if !saw_digit || cursor == 0 || text.byte(cursor - 1) != '#' { return false }
+    cursor -= 1
+    while cursor > 0 && (text.byte(cursor - 1) == ' ' || text.byte(cursor - 1) == '\t') {
+        cursor -= 1
+    }
+    cursor == 0 || text.byte(cursor - 1) == '\n'
+}
+
+/// Replaces `0x<hex>` only in explicit address contexts (`pc=`, `addr=`, `ip=`, `sp=`, `fp=`,
+/// `bp=`, bracketed `[0x...]`, `at 0x...`, or backtrace frame lines `  #N 0x...` with >= 6 hex
+/// digits) so ordinary hexadecimal constants in diagnostics, stdout, and generated headers stay intact.
+priv fn scrub_address_contexts(text: str) -> str {
     let out = ""
     let index: u64 = 0
     let length = text.len()
     while index < length {
-        if index + 2 < length && text.byte(index) == '0' && (text.byte(index + 1) == 'x' || text.byte(index + 1) == 'X') && is_hex_byte(text.byte(index + 2)) {
+        if index + 2 < length
+            && text.byte(index) == '0'
+            && (text.byte(index + 1) == 'x' || text.byte(index + 1) == 'X')
+            && is_hex_byte(text.byte(index + 2))
+        {
             let end = index + 2
             while end < length && is_hex_byte(text.byte(end)) {
                 end += 1
             }
-            out.push("<ADDR>")
+            let digits = end - (index + 2)
+            let bracketed = digits >= 6 && index > 0 && text.byte(index - 1) == '[' && end < length && text.byte(end) == ']'
+            let after_at = digits >= 6 && ends_with_token(text, index, "at ")
+            let frame = digits >= 6 && is_backtrace_frame_prefix(text, index)
+            if has_address_prefix(text, index) || bracketed || after_at || frame {
+                out.push("<ADDR>")
+            } else {
+                out.push(text[index..end])
+            }
             index = end
         } else {
             let start = index
@@ -84,28 +180,30 @@ priv fn scrub_hex_addresses(text: str) -> str {
 
 priv fn truncate_text(text: str, limit: u64) -> str {
     if text.len() <= limit { return text.clone() }
-    let end = limit
-    // Step back to a UTF-8 leading byte so slicing never splits a multi-byte scalar.
-    while end > 0 && (text.byte(end) & 0xC0) == 0x80 {
-        end -= 1
-    }
+    let end = text.floor_char_boundary(limit)
     let shortened = text[0..end].clone()
     shortened.push("...[truncated]")
     shortened
 }
 
-priv fn normalize_text(text: str, context: PathContext) -> str {
+/// Losslessly replaces per-arm workspace and slot paths without truncating or scrubbing constants.
+priv fn normalize_paths(text: str, context: PathContext) -> str {
     let replaced = if context.workspace.len() > 0 {
-        std.text.replace(text, context.workspace, "<WS>")
+        text.replace(context.workspace, "<WS>")
     } else {
         text.clone()
     }
-    let without_slot = if context.slot.len() > 0 {
-        std.text.replace(replaced, context.slot, "<SLOT>")
+    if context.slot.len() > 0 {
+        replaced.replace(context.slot, "<SLOT>")
     } else {
         replaced
     }
-    truncate_text(scrub_hex_addresses(without_slot), MAX_CAPTURED_TEXT)
+}
+
+/// Normalizes stderr and diagnostic text (path substitution plus explicit address-context
+/// scrubbing) without truncating; truncation happens only when rendering reports.
+priv fn normalize_stderr(text: str, context: PathContext) -> str {
+    scrub_address_contexts(normalize_paths(text, context))
 }
 
 priv fn last_json_line(text: str) -> str {
@@ -113,7 +211,7 @@ priv fn last_json_line(text: str) -> str {
     if trimmed.starts_with("{") && trimmed.ends_with("}") {
         return trimmed.clone()
     }
-    let lines = std.text.lines(text)
+    let lines = text.lines()
     let index = lines.len()
     while index > 0 {
         index -= 1
@@ -127,10 +225,10 @@ priv fn last_json_line(text: str) -> str {
 
 priv fn extract_diagnostic_lines(text: str, context: PathContext) -> Vec<str> {
     let out: Vec<str> = []
-    for raw in std.text.lines(text) {
+    for raw in text.lines() {
         let line = raw.trim()
         if line.starts_with("[") || line.starts_with("error:") {
-            out.push(normalize_text(line, context))
+            out.push(normalize_stderr(line, context))
         }
     }
     out.sort()
@@ -149,29 +247,29 @@ priv fn parse_check_observation(raw_stdout: str, raw_stderr: str, exit_ok: bool,
             } else {
                 first_line_trim(item.code)
             }
-            diagnostics.push(normalize_text(head, context))
+            diagnostics.push(normalize_stderr(head, context))
         }
         if diagnostics.len() == 0 && !parsed.ok {
             let fallback = pick_line(parsed.message, parsed.why, parsed.error, raw_stderr, "", "")
-            if fallback.len() > 0 { diagnostics.push(normalize_text(fallback, context)) }
+            if fallback.len() > 0 { diagnostics.push(normalize_stderr(fallback, context)) }
         }
         diagnostics.sort()
         return (.Some(parsed.ok), diagnostics)
     }
     if (try std.json.decode<CheckStrJson>(payload)) is .Ok(parsed) {
         for item in parsed.diagnostics {
-            diagnostics.push(normalize_text(first_line_trim(item), context))
+            diagnostics.push(normalize_stderr(first_line_trim(item), context))
         }
         if diagnostics.len() == 0 && !parsed.ok {
             let fallback = pick_line(parsed.message, parsed.why, parsed.error, raw_stderr, "", "")
-            if fallback.len() > 0 { diagnostics.push(normalize_text(fallback, context)) }
+            if fallback.len() > 0 { diagnostics.push(normalize_stderr(fallback, context)) }
         }
         diagnostics.sort()
         return (.Some(parsed.ok), diagnostics)
     }
     let verdict = parse_check_json(exit_ok, exit_text, payload, raw_stderr)
     if verdict.message.len() > 0 {
-        diagnostics.push(normalize_text(verdict.message, context))
+        diagnostics.push(normalize_stderr(verdict.message, context))
     }
     (.Some(verdict.ok), diagnostics)
 }
@@ -197,10 +295,13 @@ priv fn fill_test_observation(mut observation: Observation, raw_stdout: str, raw
                 } else {
                     match choice.observation {
                         .Some(observed) => {
+                            if observed.stop == "Timeout" && observation.timeout is .None {
+                                observation.timeout = .Some(.TestCase)
+                            }
                             if observed.stop == "Complete" || observed.detail.len() == 0 {
                                 observed.stop.clone()
                             } else {
-                                "${observed.stop}:${normalize_text(first_line_trim(observed.detail), context)}"
+                                "${observed.stop}:${normalize_stderr(first_line_trim(observed.detail), context)}"
                             }
                         }
                         .None => "missing"
@@ -211,7 +312,7 @@ priv fn fill_test_observation(mut observation: Observation, raw_stdout: str, raw
             verdicts.sort()
             let refusals: Vec<str> = Vec.with_capacity(parsed.refusals.len())
             for refusal in parsed.refusals {
-                refusals.push("${refusal.name}:${normalize_text(first_line_trim(refusal.why), context)}")
+                refusals.push("${refusal.name}:${normalize_stderr(first_line_trim(refusal.why), context)}")
             }
             refusals.sort()
             observation.test_verdicts = verdicts
@@ -235,7 +336,7 @@ priv fn fill_lint_observation(mut observation: Observation, raw_stdout: str, raw
         let findings: Vec<str> = Vec.with_capacity(parsed.findings.len())
         for finding in parsed.findings {
             let site = match finding.span {
-                .Some(span) => "${normalize_text(span.file, context)}:${span.line}"
+                .Some(span) => "${normalize_paths(span.file, context)}:${span.line}"
                 .None => ":0"
             }
             findings.push("${finding.rule}@$site")
@@ -272,17 +373,16 @@ priv fn run_isolated_process(
     } catch {
         std.sys.IoError { kind, path } => {
             if kind is .TimedOut {
-                return ProcessResult { exit: "timeout", timed_out: true, stdout: "", stderr: "timed out after ${clamped}s" }
+                return ProcessResult { status: .TimedOut, stdout: "", stderr: "timed out after ${clamped}s" }
             }
             fail std.sys.IoError { kind, path }
         }
     }
     if output.timed_out {
-        return ProcessResult { exit: "timeout", timed_out: true, stdout: output.stdout, stderr: output.stderr }
+        return ProcessResult { status: .TimedOut, stdout: output.stdout, stderr: output.stderr }
     }
     ProcessResult {
-        exit: exit_label(output.status),
-        timed_out: false,
+        status: .Exited(exit_label(output.status)),
         stdout: output.stdout,
         stderr: output.stderr,
     }
@@ -361,42 +461,43 @@ priv fn minimal_runtime_env(config: IncrementalConfig, dirs: SlotDirs) -> Vec<st
     ]
 }
 
-priv fn execute_step(
+priv fn execute_step_with_env(
     config: IncrementalConfig,
     dirs: SlotDirs,
     context: PathContext,
     step: EditStep,
-    arm: ArmKind,
-    ablation: Option<CacheLayer>,
+    env: Vec<str>,
 ) -> Observation needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    if ablation is .Some(layer) {
-        apply_cache_layer(layer, dirs, context.workspace)?
-    }
-    let env = build_isolated_env(config, dirs, context, step, arm, ablation)
     let args = build_blood_args(step.verb, context)
     let ran = run_isolated_process(config.tools.compiler, args.view_of(), context.workspace, env, config.timeout_sec)?
+    let command_exit = process_exit_label(ran.status)
     let observation = Observation {
         verb: step_verb_name(step.verb),
-        command_exit: ran.exit.clone(),
-        timed_out: ran.timed_out,
+        command_exit: command_exit.clone(),
+        timeout: if ran.status is .TimedOut { .Some(.Compiler) } else { .None },
     }
-    let exit_ok = ran.exit == "code(0)"
+    if ran.status is .TimedOut {
+        observation.command_stderr = normalize_stderr("${ran.stdout}\n${ran.stderr}", context)
+        return observation
+    }
+    let exit_ok = command_exit == "code(0)"
     let run_timeout = if config.timeout_sec < 30 { config.timeout_sec } else { 30 }
     match step.verb {
-        .Build { run, .. } => {
+        .Build => {
             if exit_ok {
                 observation.artifact_hash = file_blake3_hex(context.output)?
-                if run is .Execute {
-                    let empty: Vec<str> = []
-                    let child = run_isolated_process(context.output, empty.view_of(), dirs.root, minimal_runtime_env(config, dirs), run_timeout)?
-                    observation.run_exit = child.exit
-                    observation.run_stdout = normalize_text(child.stdout, context)
-                    observation.run_stderr = normalize_text(child.stderr, context)
+                let empty: Vec<str> = []
+                let child = run_isolated_process(context.output, empty.view_of(), dirs.root, minimal_runtime_env(config, dirs), run_timeout)?
+                observation.run_exit = process_exit_label(child.status)
+                if child.status is .TimedOut {
+                    observation.timeout = .Some(.Executable)
                 }
+                observation.run_stdout = normalize_paths(child.stdout, context)
+                observation.run_stderr = normalize_stderr(child.stderr, context)
             } else {
                 let combined = "${ran.stdout}\n${ran.stderr}"
                 observation.diagnostics = extract_diagnostic_lines(combined, context)
-                observation.command_stderr = normalize_text(combined, context)
+                observation.command_stderr = normalize_stderr(combined, context)
             }
         }
         .BuildLib { kind, header_name, driver_c, .. } => {
@@ -404,7 +505,7 @@ priv fn execute_step(
                 observation.artifact_hash = file_blake3_hex(context.output)?
                 if header_name.len() > 0 && std.sys.Fs.exists(context.header)? {
                     let raw_header = std.sys.Fs.read_text(context.header) ?? "<non-utf8-header>"
-                    observation.header_text = normalize_text(raw_header, context)
+                    observation.header_text = normalize_paths(raw_header, context)
                 }
                 if driver_c.len() > 0 && config.tools.c_compiler.len() > 0 {
                     let driver_source = std.path.join(dirs.temp, "driver.c")
@@ -423,30 +524,35 @@ priv fn execute_step(
                     compile_args.push("-o")
                     compile_args.push(driver_binary.clone())
                     let compiled = run_isolated_process(config.tools.c_compiler, compile_args.view_of(), dirs.root, minimal_runtime_env(config, dirs), run_timeout)?
-                    observation.driver_compile_exit = compiled.exit.clone()
-                    if compiled.exit == "code(0)" {
+                    observation.driver_compile_exit = process_exit_label(compiled.status)
+                    if compiled.status is .TimedOut {
+                        observation.timeout = .Some(.DriverCompile)
+                    } else if observation.driver_compile_exit == "code(0)" {
                         let empty: Vec<str> = []
                         let child = run_isolated_process(driver_binary, empty.view_of(), dirs.root, minimal_runtime_env(config, dirs), run_timeout)?
-                        observation.run_exit = child.exit
-                        observation.run_stdout = normalize_text(child.stdout, context)
-                        observation.run_stderr = normalize_text(child.stderr, context)
+                        observation.run_exit = process_exit_label(child.status)
+                        if child.status is .TimedOut {
+                            observation.timeout = .Some(.DriverRun)
+                        }
+                        observation.run_stdout = normalize_paths(child.stdout, context)
+                        observation.run_stderr = normalize_stderr(child.stderr, context)
                     } else {
-                        observation.run_stderr = normalize_text("${compiled.stdout}\n${compiled.stderr}", context)
+                        observation.run_stderr = normalize_stderr("${compiled.stdout}\n${compiled.stderr}", context)
                     }
                 }
             } else {
                 let combined = "${ran.stdout}\n${ran.stderr}"
                 observation.diagnostics = extract_diagnostic_lines(combined, context)
-                observation.command_stderr = normalize_text(combined, context)
+                observation.command_stderr = normalize_stderr(combined, context)
             }
         }
         .Test => fill_test_observation(mut observation, ran.stdout, ran.stderr, context)
         .Run => {
-            observation.command_stdout = normalize_text(ran.stdout, context)
-            observation.command_stderr = normalize_text(ran.stderr, context)
+            observation.command_stdout = normalize_paths(ran.stdout, context)
+            observation.command_stderr = normalize_stderr(ran.stderr, context)
         }
         .Check => {
-            let (parsed_ok, diagnostics) = parse_check_observation(ran.stdout, ran.stderr, exit_ok, ran.exit, context)
+            let (parsed_ok, diagnostics) = parse_check_observation(ran.stdout, ran.stderr, exit_ok, command_exit, context)
             observation.parsed_ok = parsed_ok
             observation.diagnostics = diagnostics
         }
@@ -455,17 +561,81 @@ priv fn execute_step(
     observation
 }
 
-priv fn stop_daemon(config: IncrementalConfig, dirs: SlotDirs, workspace_dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    let stop_step = EditStep { label: "stop", verb: .Check([]), daemon: .On }
-    let context = PathContext { slot: dirs.root.clone(), workspace: workspace_dir.clone(), output: "", header: "" }
-    let env = build_isolated_env(config, dirs, context, stop_step, .Warm, .None)
-    let workdir = if std.sys.Fs.exists(workspace_dir)? { workspace_dir.clone() } else { dirs.root.clone() }
-    let _ = run_isolated_process(config.tools.compiler, ["daemon", "stop"], workdir, env, 10)?
+priv fn record_daemon_target(mut targets: Vec<DaemonTarget>, workspace: str, env: Vec<str>) {
+    for target in targets {
+        if target.workspace == workspace && target.env == env { return }
+    }
+    targets.push(DaemonTarget { workspace: workspace.clone(), env: env.clone() })
+}
+
+priv fn verify_daemon_step(
+    mut sessions: Map<str, DaemonSession>,
+    config: IncrementalConfig,
+    workspace: str,
+    env: Vec<str>,
+    step: EditStep,
+    ablation: Option<CacheLayer>,
+) -> Option<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let ran = run_isolated_process(config.tools.compiler, ["--json", "daemon", "status"], workspace, env, 10)?
+    let exit_text = process_exit_label(ran.status)
+    if exit_text != "code(0)" {
+        let detail = truncate_text(first_line_trim("${ran.stdout}\n${ran.stderr}"), 160)
+        return .Some("daemon status failed ($exit_text): $detail")
+    }
+    let payload = last_json_line(ran.stdout)
+    let .Ok(status) = (try std.json.decode<DaemonStatusJson>(payload)) else {
+        return .Some("daemon status returned invalid JSON: ${truncate_text(payload, 160)}")
+    }
+    if !status.ok || status.pid == 0 || status.requests == 0 {
+        return .Some("daemon did not record a served request (ok=${status.ok} pid=${status.pid} requests=${status.requests})")
+    }
+    let allow_restart = step.actions.contains(.WipeWorkspaceStore)
+        || ablation is .Some(.WorkspaceStore)
+        || ablation is .Some(.AllCaches)
+    if sessions.get_cloned(workspace) is .Some(previous) {
+        if !allow_restart && status.pid != previous.pid {
+            return .Some("daemon session changed pid (${previous.pid} -> ${status.pid})")
+        }
+        if status.pid == previous.pid && status.requests <= previous.requests {
+            return .Some("daemon request count did not advance (${previous.requests} -> ${status.requests}); step fell back in-process")
+        }
+    }
+    sessions.insert(workspace.clone(), DaemonSession { pid: status.pid, requests: status.requests })
+    .None
+}
+
+priv fn stop_daemon_target(config: IncrementalConfig, fallback_dir: str, target: DaemonTarget) -> Option<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let workdir = if std.sys.Fs.exists(target.workspace)? { target.workspace.clone() } else { fallback_dir.clone() }
+    let ran = run_isolated_process(config.tools.compiler, ["--json", "daemon", "stop"], workdir, target.env, 10)?
+    let exit_text = process_exit_label(ran.status)
+    if exit_text == "code(0)" { return .None }
+    let combined = "${ran.stdout}\n${ran.stderr}"
+    if combined.contains(DAEMON_NOT_RUNNING) { return .None }
+    let detail = truncate_text(first_line_trim(combined), 160)
+    .Some("daemon stop failed for ${target.workspace} ($exit_text): $detail")
+}
+
+priv fn stop_all_daemons(config: IncrementalConfig, fallback_dir: str, mut targets: Vec<DaemonTarget>) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let pending = std.mem.take(mut targets)
+    let errors: Vec<str> = []
+    for target in pending {
+        let outcome: Option<str> = try {
+            stop_daemon_target(config, fallback_dir, target)?
+        } catch {
+            std.sys.IoError { kind, path } => .Some("daemon stop I/O error ($path: $kind)")
+        }
+        if outcome is .Some(message) {
+            errors.push(message)
+        }
+    }
+    errors
 }
 
 priv fn push_diff_str(mut diffs: Vec<str>, field: str, warm: str, oracle: str) {
     if warm != oracle {
-        diffs.push("$field: warm=$warm oracle=$oracle")
+        let warm_shown = truncate_text(warm, MAX_REPORT_TEXT)
+        let oracle_shown = truncate_text(oracle, MAX_REPORT_TEXT)
+        diffs.push("$field: warm=$warm_shown oracle=$oracle_shown")
     }
 }
 
@@ -477,7 +647,9 @@ priv fn push_diff_u64(mut diffs: Vec<str>, field: str, warm: u64, oracle: u64) {
 
 priv fn push_diff_list(mut diffs: Vec<str>, field: str, warm: Vec<str>, oracle: Vec<str>) {
     if warm != oracle {
-        diffs.push("$field: warm=[${std.text.join(warm, ", ")}] oracle=[${std.text.join(oracle, ", ")}]")
+        let warm_shown = truncate_text(std.text.join(warm, ", "), MAX_REPORT_TEXT)
+        let oracle_shown = truncate_text(std.text.join(oracle, ", "), MAX_REPORT_TEXT)
+        diffs.push("$field: warm=[$warm_shown] oracle=[$oracle_shown]")
     }
 }
 
@@ -488,12 +660,20 @@ priv fn option_bool_label(value: Option<bool>) -> str {
     }
 }
 
+priv fn timeout_label(value: Option<TimeoutPhase>) -> str {
+    match value {
+        .Some(phase) => timeout_phase_name(phase)
+        .None => "none"
+    }
+}
+
 /// Compares a warm observation against an oracle observation for semantic agreement.
-/// `cached` and `executed` are intentionally excluded; callers enforce `CacheCheck` separately.
+/// `cached` and `executed` are intentionally excluded; callers enforce `CacheCheck` separately,
+/// and callers divert oracle timeouts to `CaseStatus.Error` before classifying a `Mismatch`.
 priv fn compare_observations(verb: StepVerb, warm: Observation, oracle: Observation) -> Vec<str> {
     let diffs: Vec<str> = []
-    if warm.timed_out || oracle.timed_out {
-        diffs.push("timeout: warm=${warm.timed_out} oracle=${oracle.timed_out}")
+    if warm.timeout is .Some || oracle.timeout is .Some {
+        diffs.push("timeout: warm=${timeout_label(warm.timeout)} oracle=${timeout_label(oracle.timeout)}")
         return diffs
     }
     push_diff_str(mut diffs, "command_exit", warm.command_exit, oracle.command_exit)
@@ -568,51 +748,129 @@ priv fn step_mismatch_diffs(
     diffs
 }
 
+priv fn observation_detail_suffix(observation: Observation) -> str {
+    let detail = if observation.diagnostics.len() > 0 {
+        observation.diagnostics[0].clone()
+    } else if observation.refusals.len() > 0 {
+        observation.refusals[0].clone()
+    } else {
+        first_line_trim(observation.command_stderr)
+    }
+    if detail.len() > 0 { " (${truncate_text(detail, 180)})" } else { "" }
+}
+
+priv fn has_crashed_test_verdict(verdicts: [str]) -> bool {
+    for verdict in verdicts {
+        if verdict.ends_with("=Crash") || verdict.contains("=Crash:") { return true }
+    }
+    false
+}
+
 priv fn check_fixture_expectations(
+    mut issues: Vec<str>,
     step_index: u64,
     step: EditStep,
-    oracle: Observation,
+    observed: Observation,
     prior_observations: [Observation],
-    mut issues: Vec<str>,
 ) {
     let tag = "step[$step_index:${step.label}]"
-    let exit_ok = oracle.command_exit == "code(0)"
+    if observed.timeout is .Some(phase) {
+        issues.push("$tag unexpected timeout in ${timeout_phase_name(phase)}")
+        return
+    }
+    if is_crash_exit(observed.command_exit) {
+        issues.push("$tag unexpected compiler crash: ${observed.command_exit}${observation_detail_suffix(observed)}")
+        return
+    }
+    let exit_ok = observed.command_exit == "code(0)"
     match step.expect {
-        .Any => ()
         .Succeed => {
             if !exit_ok {
-                let detail = if oracle.diagnostics.len() > 0 {
-                    oracle.diagnostics[0].clone()
-                } else if oracle.refusals.len() > 0 {
-                    oracle.refusals[0].clone()
-                } else {
-                    first_line_trim(oracle.command_stderr)
+                issues.push("$tag expected success, got ${observed.command_exit}${observation_detail_suffix(observed)}")
+            } else {
+                match step.verb {
+                    .Build => {
+                        if !is_normal_exit(observed.run_exit) {
+                            issues.push("$tag built binary did not exit normally: ${observed.run_exit}")
+                        }
+                    }
+                    .BuildLib { driver_c, .. } => {
+                        if driver_c.len() > 0 {
+                            if observed.driver_compile_exit != "code(0)" {
+                                let detail = truncate_text(first_line_trim(observed.run_stderr), 180)
+                                let suffix = if detail.len() > 0 { " ($detail)" } else { "" }
+                                issues.push("$tag C driver failed to compile: ${observed.driver_compile_exit}$suffix")
+                            } else if !is_normal_exit(observed.run_exit) {
+                                issues.push("$tag C driver did not exit normally: ${observed.run_exit}")
+                            }
+                        }
+                    }
+                    .Test => {
+                        if observed.parsed_ok != .Some(true) || observed.failed > 0 || observed.refused > 0 || has_crashed_test_verdict(observed.test_verdicts.view_of()) {
+                            issues.push("$tag expected clean passing test receipt (ok=${option_bool_label(observed.parsed_ok)} failed=${observed.failed} refused=${observed.refused})")
+                        }
+                    }
+                    .Check => {
+                        if observed.parsed_ok != .Some(true) {
+                            issues.push("$tag expected check ok=true, got ${option_bool_label(observed.parsed_ok)}")
+                        }
+                    }
+                    .Lint => {
+                        if observed.parsed_ok != .Some(true) || observed.lint_warnings > 0 {
+                            issues.push("$tag expected clean lint report (ok=${option_bool_label(observed.parsed_ok)} warnings=${observed.lint_warnings})")
+                        }
+                    }
+                    .Run => ()
                 }
-                let suffix = if detail.len() > 0 { " (${truncate_text(detail, 180)})" } else { "" }
-                issues.push("$tag oracle expected success, got ${oracle.command_exit}$suffix")
             }
         }
-        .Fail => {
-            if exit_ok {
-                issues.push("$tag oracle expected failure, got code(0)")
+        .RuntimeTrap => {
+            if !exit_ok {
+                issues.push("$tag expected build success before trap, got ${observed.command_exit}${observation_detail_suffix(observed)}")
+            } else if observed.run_exit.len() == 0 || observed.run_exit == "code(0)" || !observed.run_stderr.contains("blood trap:") {
+                let detail = truncate_text(first_line_trim(observed.run_stderr), 160)
+                issues.push("$tag expected runtime trap ('blood trap:'), got exit=${observed.run_exit} stderr='$detail'")
             }
         }
-    }
-    if step.verb is .BuildLib { driver_c, .. } && exit_ok && driver_c.len() > 0 && oracle.driver_compile_exit != "code(0)" {
-        let detail = truncate_text(first_line_trim(oracle.run_stderr), 180)
-        let suffix = if detail.len() > 0 { " ($detail)" } else { "" }
-        issues.push("$tag C driver failed to compile: ${oracle.driver_compile_exit}$suffix")
+        .CompileFail => {
+            if exit_ok || !is_normal_exit(observed.command_exit) {
+                issues.push("$tag expected normal non-zero compile failure, got ${observed.command_exit}")
+            } else if observed.diagnostics.len() == 0 {
+                issues.push("$tag expected compile-failure diagnostics, got none (${observed.command_exit})")
+            } else if step.verb is .Check && observed.parsed_ok != .Some(false) {
+                issues.push("$tag expected check ok=false, got ${option_bool_label(observed.parsed_ok)}")
+            }
+        }
+        .TestFail => {
+            if exit_ok || !is_normal_exit(observed.command_exit) {
+                issues.push("$tag expected normal non-zero test failure, got ${observed.command_exit}")
+            } else if observed.parsed_ok != .Some(false) || observed.failed == 0 || observed.refused > 0 || has_crashed_test_verdict(observed.test_verdicts.view_of()) {
+                issues.push("$tag expected failing test receipt without refusal/crash (ok=${option_bool_label(observed.parsed_ok)} failed=${observed.failed} refused=${observed.refused})")
+            }
+        }
+        .LintReport => {
+            let valid_exit = (observed.command_exit == "code(0)" && observed.lint_warnings == 0)
+                || (observed.command_exit == "code(1)" && observed.lint_warnings > 0)
+            if observed.parsed_ok != .Some(true) || !valid_exit {
+                issues.push("$tag expected valid lint report, got exit=${observed.command_exit} ok=${option_bool_label(observed.parsed_ok)} warnings=${observed.lint_warnings}")
+            }
+        }
+        .RunExit => {
+            if !is_normal_exit(observed.command_exit) {
+                issues.push("$tag expected normal run exit code, got ${observed.command_exit}")
+            }
+        }
     }
     if step.expected_exit is .Some(wanted) {
-        let actual = if step.verb is .Run { oracle.command_exit.clone() } else { oracle.run_exit.clone() }
+        let actual = if step.verb is .Run { observed.command_exit.clone() } else { observed.run_exit.clone() }
         if actual != "code($wanted)" {
-            issues.push("$tag oracle exit $actual != expected code($wanted)")
+            issues.push("$tag exit $actual != expected code($wanted)")
         }
     }
     if step.compare is .CompareAndDifferFrom(earlier) && earlier < prior_observations.len() {
-        let delta = compare_observations(step.verb, oracle, prior_observations[earlier])
+        let delta = compare_observations(step.verb, observed, prior_observations[earlier])
         if delta.len() == 0 {
-            issues.push("$tag no-op fixture: oracle matches step[$earlier]")
+            issues.push("$tag no-op fixture: matches step[$earlier]")
         }
     }
 }
@@ -628,43 +886,129 @@ priv fn run_oracle_arm(
     defer { let _ = try std.sys.Fs.remove_tree(slot_root) }
     let context = step_path_context(dirs, step)
     apply_tree_edit(context.workspace, .Replace(snapshot.clone()), .Normal, context)?
-    execute_step(config, dirs, context, step, arm, .None)?
+    let env_pairs = build_isolated_env_pairs(config, dirs, context, step, arm, .None)
+    execute_step_with_env(config, dirs, context, step, format_env_pairs(env_pairs.view_of()))?
+}
+
+@derive(Copy, Eq)
+priv enum FailureKind {
+    Semantic
+    Timeout(TimeoutPhase)
+}
+
+priv fn matches_failure_kind(
+    kind: FailureKind,
+    step: EditStep,
+    warm: Observation,
+    oracle: Observation,
+    byte_check: ByteCheckMode,
+    routing: Vec<str>,
+) -> bool {
+    match kind {
+        .Timeout(wanted_phase) => warm.timeout == .Some(wanted_phase)
+        .Semantic => {
+            if warm.timeout is .Some {
+                false
+            } else {
+                step_mismatch_diffs(step, warm, oracle, byte_check, routing).len() > 0
+            }
+        }
+    }
+}
+
+priv struct ReplayOutcome {
+    priv final_observation: Observation = Observation {}
+    priv routing_issues: Vec<str> = []
+    priv prefix_exits: Vec<str> = []
+    priv prefix_error: Option<str> = .None
+    priv ablation_applied: bool = true
 }
 
 priv fn replay_warm_sequence(
     config: IncrementalConfig,
     slot_root: str,
     steps: [EditStep],
+    expected_prefix_exits: Option<Vec<str>>,
     final_ablation: Option<CacheLayer>,
-) -> (Observation, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+) -> ReplayOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let dirs = create_slot_dirs(slot_root)?
-    let used_daemon = false
-    let last_workspace = std.path.join(dirs.root, "ws")
+    let daemon_targets: Vec<DaemonTarget> = []
+    let daemon_sessions = Map.new<str, DaemonSession>()
+    let seen_roots: Vec<EffectiveCacheRoots> = []
     defer {
-        if used_daemon { let _ = try stop_daemon(config, dirs, last_workspace) }
+        let _ = stop_all_daemons(config, dirs.root, mut daemon_targets)
         let _ = try std.sys.Fs.remove_tree(slot_root)
     }
-    let last_observation = Observation {}
-    let last_routing: Vec<str> = []
+    let outcome = ReplayOutcome {}
     let last_index = steps.len() - 1
     for index in 0..steps.len() {
         let step = steps[index]
-        if step.daemon is .On { used_daemon = true }
-        if step.pre_sleep_ms > 0 {
-            std.sys.Clock.sleep(std.time.millis(step.pre_sleep_ms.to_i64()))
+        if step.pre_sleep is .Some(delay) {
+            std.sys.Clock.sleep(delay)
         }
         let context = step_path_context(dirs, step)
-        last_workspace = context.workspace.clone()
-        apply_step_actions(step.actions.view_of(), dirs, context)?
-        apply_tree_edit(context.workspace, step.tree, step.write_mode, context)?
         let ablation: Option<CacheLayer> = if index == last_index { final_ablation } else { .None }
-        let observation = execute_step(config, dirs, context, step, .Warm, ablation)?
-        if index == last_index {
-            last_routing = check_cache_routing(step.routing_check, dirs, context.workspace)?
-            last_observation = observation
+        let env_pairs = build_isolated_env_pairs(config, dirs, context, step, .Warm, ablation)
+        let current_roots = effective_cache_roots(env_pairs.view_of())
+        record_effective_roots(mut seen_roots, current_roots)
+        apply_step_actions(step.actions.view_of(), dirs.root, seen_roots.view_of(), context)?
+        apply_tree_edit(context.workspace, step.tree, step.write_mode, context)?
+        if ablation is .Some(layer) {
+            let applied = apply_cache_layer(layer, dirs.root, seen_roots.view_of(), context.workspace)?
+            if !applied {
+                outcome.ablation_applied = false
+                return outcome
+            }
+        }
+        let inactive_before = if index == last_index {
+            snapshot_inactive_roots(step.routing_check, seen_roots.view_of(), current_roots)?
+        } else {
+            []
+        }
+        let env = format_env_pairs(env_pairs.view_of())
+        if step.daemon is .On {
+            record_daemon_target(mut daemon_targets, context.workspace, env)
+        }
+        let observation = execute_step_with_env(config, dirs, context, step, env)?
+        if step.daemon is .On && observation.timeout is .None && !is_crash_exit(observation.command_exit) {
+            if verify_daemon_step(mut daemon_sessions, config, context.workspace, env, step, ablation)? is .Some(why) {
+                outcome.prefix_error = .Some("step[$index:${step.label}] $why")
+                return outcome
+            }
+        }
+        if index < last_index {
+            if observation.timeout is .Some(phase) {
+                outcome.prefix_error = .Some("prefix step[$index:${step.label}] timed out in ${timeout_phase_name(phase)}")
+                return outcome
+            }
+            if is_crash_exit(observation.command_exit) {
+                outcome.prefix_error = .Some("prefix step[$index:${step.label}] crashed: ${observation.command_exit}")
+                return outcome
+            }
+            if !(step.expect is .RuntimeTrap) && is_crash_exit(observation.run_exit) {
+                outcome.prefix_error = .Some("prefix step[$index:${step.label}] binary crashed: ${observation.run_exit}")
+                return outcome
+            }
+            let exit_stamp = "${observation.command_exit}|${observation.run_exit}"
+            if expected_prefix_exits is .Some(wanted) && index < wanted.len() && exit_stamp != wanted[index] {
+                outcome.prefix_error = .Some("prefix step[$index:${step.label}] exit $exit_stamp != control ${wanted[index]}")
+                return outcome
+            }
+            if expected_prefix_exits is .None && step.expect is .Succeed && observation.command_exit != "code(0)" {
+                outcome.prefix_error = .Some("prefix step[$index:${step.label}] expected code(0), got ${observation.command_exit}")
+                return outcome
+            }
+            outcome.prefix_exits.push(exit_stamp)
+        } else {
+            outcome.routing_issues = check_cache_routing(step.routing_check, current_roots, inactive_before.view_of(), context.workspace)?
+            outcome.final_observation = observation
         }
     }
-    (last_observation, last_routing)
+    let stop_errors = stop_all_daemons(config, dirs.root, mut daemon_targets)
+    if stop_errors.len() > 0 && outcome.prefix_error is .None {
+        outcome.prefix_error = .Some(stop_errors[0].clone())
+    }
+    outcome
 }
 
 priv fn bisect_failing_step(
@@ -672,38 +1016,69 @@ priv fn bisect_failing_step(
     case_scratch: str,
     steps: [EditStep],
     oracle: Observation,
+    failure_kind: FailureKind,
 ) -> Vec<AblationRecord> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let fail_index = steps.len() - 1
     let failing = steps[fail_index]
+    // First confirm the unmodified sequence reproduces the same failure kind in a fresh scratch
+    // slot so transient failures or broken warm-ups cannot falsely blame a cache layer.
+    let control_slot = std.path.join(case_scratch, "b_ctrl")
+    let control_result: Result<ReplayOutcome, str> = try {
+        .Ok(replay_warm_sequence(config, control_slot, steps, .None, .None)?)
+    } catch {
+        std.sys.IoError { kind, path } => .Err("$path: $kind")
+    }
+    let control = match control_result {
+        .Ok(value) => value
+        .Err(detail) => return [AblationRecord { layer: "control", status: .ControlFailed, detail }]
+    }
+    if control.prefix_error is .Some(detail) {
+        return [AblationRecord { layer: "control", status: .ControlFailed, detail }]
+    }
+    if !matches_failure_kind(failure_kind, failing, control.final_observation, oracle, config.byte_check, control.routing_issues) {
+        return [AblationRecord {
+            layer: "control",
+            status: .ControlFailed,
+            detail: "unablated replay did not reproduce the original failure",
+        }]
+    }
+    let control_prefix = control.prefix_exits
+
     let layers = plan_ablations(steps, fail_index)
     let records: Vec<AblationRecord> = Vec.with_capacity(layers.len())
     for index in 0..layers.len() {
         let layer = layers[index]
         let slot_root = std.path.join(case_scratch, "b$index")
-        let outcome = try {
-            let (warm, routing) = replay_warm_sequence(config, slot_root, steps, .Some(layer))?
-            let diffs = step_mismatch_diffs(failing, warm, oracle, config.byte_check, routing)
-            if diffs.len() == 0 {
-                AblationRecord { layer: cache_layer_name(layer), status: "FIXED", detail: "" }
+        let record = try {
+            let probe = replay_warm_sequence(config, slot_root, steps, .Some(control_prefix.clone()), .Some(layer))?
+            if probe.prefix_error is .Some(detail) {
+                AblationRecord { layer: cache_layer_name(layer), status: .Invalid, detail }
+            } else if !probe.ablation_applied {
+                AblationRecord { layer: cache_layer_name(layer), status: .NoTarget, detail: "no matching cache entries existed" }
+            } else if failure_kind is .Semantic && probe.final_observation.timeout is .Some(phase) {
+                AblationRecord {
+                    layer: cache_layer_name(layer),
+                    status: .Invalid,
+                    detail: "probe timed out in ${timeout_phase_name(phase)}",
+                }
             } else {
-                AblationRecord { layer: cache_layer_name(layer), status: "STILL_FAILS", detail: truncate_text(diffs[0], 200) }
+                let diffs = step_mismatch_diffs(failing, probe.final_observation, oracle, config.byte_check, probe.routing_issues)
+                if diffs.len() == 0 {
+                    AblationRecord { layer: cache_layer_name(layer), status: .Fixed, detail: "" }
+                } else {
+                    AblationRecord { layer: cache_layer_name(layer), status: .StillFails, detail: truncate_text(diffs[0], 200) }
+                }
             }
         } catch {
             std.sys.IoError { kind, path } => AblationRecord {
                 layer: cache_layer_name(layer),
-                status: "ERROR",
+                status: .Error,
                 detail: "$path: $kind",
             }
         }
-        records.push(outcome)
+        records.push(record)
     }
     records
-}
-
-@derive(Copy, Eq)
-priv enum FailureKind {
-    Semantic
-    Timeout
 }
 
 priv fn shrink_failing_history(
@@ -723,16 +1098,11 @@ priv fn shrink_failing_history(
         probes += 1
         let subset = select_materialized_steps(materialized, candidate.view_of(), fail_index)
         let holds = try {
-            let (warm, routing) = replay_warm_sequence(config, slot_root, subset.view_of(), .None)?
-            match failure_kind {
-                .Timeout => warm.timed_out
-                .Semantic => {
-                    if warm.timed_out {
-                        false
-                    } else {
-                        step_mismatch_diffs(failing, warm, oracle, config.byte_check, routing).len() > 0
-                    }
-                }
+            let probe = replay_warm_sequence(config, slot_root, subset.view_of(), .None, .None)?
+            if probe.prefix_error is .Some {
+                false
+            } else {
+                matches_failure_kind(failure_kind, failing, probe.final_observation, oracle, config.byte_check, probe.routing_issues)
             }
         } catch {
             std.sys.IoError { .. } => false
@@ -747,11 +1117,18 @@ priv fn shrink_failing_history(
 priv fn host_skip_reason(tools: HostTools, requirement: HostRequirement) -> str {
     match requirement {
         .Any => ""
+        .Posix => {
+            if std.os.target() is .Linux || std.os.target() is .MacOs {
+                ""
+            } else {
+                "requires Linux or macOS host"
+            }
+        }
         .CCompiler => {
             if std.os.windows() {
                 "requires POSIX host for C driver link flags"
             } else if tools.c_compiler.len() == 0 {
-                "no C compiler (clang/cc) found on PATH"
+                "no C compiler (clang/cc/gcc) found on PATH"
             } else {
                 ""
             }
@@ -766,6 +1143,30 @@ priv fn output_file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs }
     stat.file_id()
 }
 
+priv fn append_case_error(mut result: CaseResult, message: str) {
+    if result.error.len() == 0 {
+        result.error = message.clone()
+    } else {
+        result.error.push("; ")
+        result.error.push(message)
+    }
+}
+
+priv fn finalize_daemon_cleanup(
+    config: IncrementalConfig,
+    fallback_dir: str,
+    mut daemon_targets: Vec<DaemonTarget>,
+    mut result: CaseResult,
+) needs { std.sys.Fs, std.sys.Process } {
+    let stop_errors = stop_all_daemons(config, fallback_dir, mut daemon_targets)
+    for message in stop_errors {
+        append_case_error(mut result, message)
+        if !(result.status is .Mismatch) {
+            result.status = .Error
+        }
+    }
+}
+
 priv fn run_history_case_inner(
     config: IncrementalConfig,
     case_scratch: str,
@@ -774,12 +1175,12 @@ priv fn run_history_case_inner(
     let result = CaseResult {
         id: history.id.clone(),
         family: history.family.clone(),
-        status: case_status_name(.Pass),
+        status: .Pass,
         original_steps: history.steps.len(),
     }
     let skip_reason = host_skip_reason(config.tools, history.requirement)
     if skip_reason.len() > 0 {
-        result.status = case_status_name(.Skipped)
+        result.status = .Skipped
         result.skip_reason = skip_reason
         return result
     }
@@ -787,30 +1188,44 @@ priv fn run_history_case_inner(
     std.sys.Fs.create_dir_mode(case_scratch, 0o700)?
     let warm_root = std.path.join(case_scratch, "w")
     let dirs = create_slot_dirs(warm_root)?
-    let used_daemon = false
-    let last_workspace = std.path.join(dirs.root, "ws")
+    let daemon_targets: Vec<DaemonTarget> = []
+    let daemon_sessions = Map.new<str, DaemonSession>()
+    let seen_roots: Vec<EffectiveCacheRoots> = []
     defer {
-        if used_daemon { let _ = try stop_daemon(config, dirs, last_workspace) }
+        let _ = stop_all_daemons(config, dirs.root, mut daemon_targets)
         let _ = try std.sys.Fs.remove_tree(case_scratch)
     }
 
     let materialized = materialize_steps(history.steps.view_of())
     let reference_observations: Vec<Observation> = Vec.with_capacity(history.steps.len())
     let previous_output_id: Option<std.sys.FileId> = .None
-    let first_fail: Option<(u64, Observation)> = .None
+    let first_fail: Option<(u64, Observation, FailureKind)> = .None
+    let aborted_error = false
 
     for index in 0..history.steps.len() {
         let step = history.steps[index]
-        if step.daemon is .On { used_daemon = true }
-        if step.pre_sleep_ms > 0 {
-            std.sys.Clock.sleep(std.time.millis(step.pre_sleep_ms.to_i64()))
+        let tag = "step[$index:${step.label}]"
+        if step.pre_sleep is .Some(delay) {
+            std.sys.Clock.sleep(delay)
         }
         let context = step_path_context(dirs, step)
-        last_workspace = context.workspace.clone()
-        apply_step_actions(step.actions.view_of(), dirs, context)?
+        let env_pairs = build_isolated_env_pairs(config, dirs, context, step, .Warm, .None)
+        let current_roots = effective_cache_roots(env_pairs.view_of())
+        record_effective_roots(mut seen_roots, current_roots)
+        apply_step_actions(step.actions.view_of(), dirs.root, seen_roots.view_of(), context)?
         apply_tree_edit(context.workspace, step.tree, step.write_mode, context)?
-        let warm = execute_step(config, dirs, context, step, .Warm, .None)?
-        let routing_issues = check_cache_routing(step.routing_check, dirs, context.workspace)?
+        let inactive_before = snapshot_inactive_roots(step.routing_check, seen_roots.view_of(), current_roots)?
+        let env = format_env_pairs(env_pairs.view_of())
+        if step.daemon is .On {
+            record_daemon_target(mut daemon_targets, context.workspace, env)
+        }
+        let warm = execute_step_with_env(config, dirs, context, step, env)?
+        if step.daemon is .On && warm.timeout is .None && !is_crash_exit(warm.command_exit) {
+            if verify_daemon_step(mut daemon_sessions, config, context.workspace, env, step, .None)? is .Some(why) {
+                result.fixture_issues.push("$tag $why")
+            }
+        }
+        let routing_issues = check_cache_routing(step.routing_check, current_roots, inactive_before.view_of(), context.workspace)?
 
         let is_build = step.verb is .Build || step.verb is .BuildLib
         if is_build && warm.command_exit == "code(0)" {
@@ -819,23 +1234,39 @@ priv fn run_history_case_inner(
                 .Any => ()
                 .RequireSameOutput => {
                     if !std.os.windows() && (previous_output_id is .None || current_id != previous_output_id) {
-                        result.fixture_issues.push("step[$index:${step.label}] expected warm output hit (same file id)")
+                        result.fixture_issues.push("$tag expected warm output hit (same file id)")
                     }
                 }
                 .RequireNewOutput => {
                     if !std.os.windows() && previous_output_id is .Some && current_id == previous_output_id {
-                        result.fixture_issues.push("step[$index:${step.label}] expected rebuilt output (new file id)")
+                        result.fixture_issues.push("$tag expected rebuilt output (new file id)")
                     }
                 }
             }
             previous_output_id = current_id
         }
         if step.cache_check is .RequireCached(wanted) && warm.cached != wanted {
-            result.fixture_issues.push("step[$index:${step.label}] expected cached=$wanted, got ${warm.cached}")
+            result.fixture_issues.push("$tag expected cached=$wanted, got ${warm.cached}")
         }
 
         if step.compare is .Skip {
-            check_fixture_expectations(index, step, warm, reference_observations.view_of(), mut result.fixture_issues)
+            if warm.timeout is .Some(phase) {
+                append_case_error(mut result, "$tag warm timed out in ${timeout_phase_name(phase)}")
+                aborted_error = true
+                break
+            }
+            if is_crash_exit(warm.command_exit) {
+                append_case_error(mut result, "$tag warm compiler crashed: ${warm.command_exit}")
+                aborted_error = true
+                break
+            }
+            let issues_before = result.fixture_issues.len()
+            check_fixture_expectations(mut result.fixture_issues, index, step, warm, reference_observations.view_of())
+            if index == 0 && result.fixture_issues.len() > issues_before {
+                // Step 0 runs on an empty store; a failed expectation or precondition here means
+                // the fixture is invalid on this host/compiler, not a cache mismatch.
+                break
+            }
             if routing_issues.len() > 0 {
                 result.mismatches.push(StepMismatch {
                     step_index: index,
@@ -844,7 +1275,7 @@ priv fn run_history_case_inner(
                     warm: warm.clone(),
                     oracle: warm.clone(),
                 })
-                if first_fail is .None { first_fail = .Some((index, warm.clone())) }
+                if first_fail is .None { first_fail = .Some((index, warm.clone(), .Semantic)) }
             }
             reference_observations.push(warm)
             continue
@@ -855,24 +1286,58 @@ priv fn run_history_case_inner(
         let primary_arm: ArmKind = if config.oracle is .Cold { .Cold } else { .Fresh }
         let primary_slot = std.path.join(case_scratch, "f$index")
         let oracle = run_oracle_arm(config, primary_slot, step, snapshot, primary_arm)?
+        if oracle.timeout is .Some(phase) {
+            let warm_note = match warm.timeout {
+                .Some(warm_phase) => " (warm also timed out in ${timeout_phase_name(warm_phase)})"
+                .None => ""
+            }
+            append_case_error(mut result, "$tag oracle timed out in ${timeout_phase_name(phase)}$warm_note")
+            aborted_error = true
+            break
+        }
+        if is_crash_exit(oracle.command_exit) {
+            append_case_error(mut result, "$tag oracle compiler crashed: ${oracle.command_exit}${observation_detail_suffix(oracle)}")
+            aborted_error = true
+            break
+        }
+
         let cold_vs_fresh: Vec<str> = []
         if config.oracle is .Both {
             let cold_slot = std.path.join(case_scratch, "c$index")
             let cold = run_oracle_arm(config, cold_slot, step, snapshot, .Cold)?
+            if cold.timeout is .Some(phase) {
+                append_case_error(mut result, "$tag cold oracle timed out in ${timeout_phase_name(phase)}")
+                aborted_error = true
+                break
+            }
+            if is_crash_exit(cold.command_exit) {
+                append_case_error(mut result, "$tag cold oracle compiler crashed: ${cold.command_exit}")
+                aborted_error = true
+                break
+            }
             cold_vs_fresh = compare_observations(step.verb, cold, oracle)
             if cold_vs_fresh.len() > 0 {
-                result.oracle_diffs.push("step[$index:${step.label}] ${cold_vs_fresh[0]}")
+                result.oracle_diffs.push("$tag ${cold_vs_fresh[0]}")
             }
         }
 
-        check_fixture_expectations(index, step, oracle, reference_observations.view_of(), mut result.fixture_issues)
+        let issues_before = result.fixture_issues.len()
+        check_fixture_expectations(mut result.fixture_issues, index, step, oracle, reference_observations.view_of())
+        if result.fixture_issues.len() > issues_before {
+            reference_observations.push(oracle)
+            continue
+        }
         if warm.artifact_hash.len() > 0 && oracle.artifact_hash.len() > 0 && warm.artifact_hash != oracle.artifact_hash {
-            result.byte_diffs.push("step[$index:${step.label}] warm=${warm.artifact_hash} oracle=${oracle.artifact_hash}")
+            result.byte_diffs.push("$tag warm=${warm.artifact_hash} oracle=${oracle.artifact_hash}")
         }
         let diffs = step_mismatch_diffs(step, warm, oracle, config.byte_check, routing_issues)
         if diffs.len() > 0 {
+            let kind: FailureKind = match warm.timeout {
+                .Some(phase) => .Timeout(phase)
+                .None => .Semantic
+            }
             if first_fail is .None {
-                first_fail = .Some((index, oracle.clone()))
+                first_fail = .Some((index, oracle.clone(), kind))
             }
             result.mismatches.push(StepMismatch {
                 step_index: index,
@@ -886,10 +1351,9 @@ priv fn run_history_case_inner(
         reference_observations.push(oracle)
     }
 
-    if first_fail is .Some((fail_index, fail_oracle)) {
-        result.status = case_status_name(.Mismatch)
+    if first_fail is .Some((fail_index, fail_oracle, failure_kind)) {
+        result.status = .Mismatch
         let kept: Vec<u64> = []
-        let failure_kind: FailureKind = if result.mismatches.len() > 0 && result.mismatches[0].warm.timed_out { .Timeout } else { .Semantic }
         if config.shrink is .On && fail_index > 0 {
             let (shrunk_kept, probes) = shrink_failing_history(config, case_scratch, materialized.view_of(), fail_index, fail_oracle, failure_kind)
             kept = shrunk_kept
@@ -902,13 +1366,16 @@ priv fn run_history_case_inner(
         if config.bisect is .On {
             let bisect_steps: Vec<EditStep> = Vec.with_capacity(kept.len())
             for index in kept { bisect_steps.push(materialized[index].clone()) }
-            result.ablations = bisect_failing_step(config, case_scratch, bisect_steps.view_of(), fail_oracle)
+            result.ablations = bisect_failing_step(config, case_scratch, bisect_steps.view_of(), fail_oracle, failure_kind)
         }
+    } else if aborted_error {
+        result.status = .Error
     } else if result.fixture_issues.len() > 0 {
-        result.status = case_status_name(.FixtureWarn)
+        result.status = .FixtureWarn
     } else if result.oracle_diffs.len() > 0 {
-        result.status = case_status_name(.OracleDiff)
+        result.status = .OracleDiff
     }
+    finalize_daemon_cleanup(config, dirs.root, mut daemon_targets, mut result)
     result
 }
 
@@ -926,7 +1393,7 @@ priv fn run_history_case(
         std.sys.IoError { kind, path } => CaseResult {
             id: history.id.clone(),
             family: history.family.clone(),
-            status: case_status_name(.Error),
+            status: .Error,
             error: "$path: $kind",
             original_steps: history.steps.len(),
         }
@@ -944,11 +1411,11 @@ priv fn detect_host_platform(path_env: str) -> HostPlatform needs { std.sys.Proc
     } catch {
         std.sys.IoError { .. } => return .Other
     }
-    if ran.exit == "code(0)" && ran.stdout.trim() == "x86_64" { .LinuxX64 } else { .Other }
+    if process_exit_label(ran.status) == "code(0)" && ran.stdout.trim() == "x86_64" { .LinuxX64 } else { .Other }
 }
 
 priv fn detect_c_compiler() -> str needs { std.sys.Env, std.sys.Fs } {
-    for candidate in ["clang", "clang-23", "cc", "gcc"] {
+    for candidate in ["clang", "cc", "gcc"] {
         if std.sys.which(candidate, .BinaryOnly) is .Some(found) {
             return std.path.resolve(found) ?? found
         }
@@ -979,44 +1446,83 @@ priv fn incremental_exit_code(summary: IncrementalSummary) -> u8 {
 priv fn render_incremental_summary(summary: IncrementalSummary) -> str {
     let out = "diff-fuzz --incremental: oracle=${summary.oracle} seed=${summary.seed} total=${summary.total} passed=${summary.passed} mismatched=${summary.mismatched} oracle_diffs=${summary.oracle_diffs} fixture_warnings=${summary.fixture_warnings} skipped=${summary.skipped} errors=${summary.errors} compared_steps=${summary.compared_steps} byte_diffs=${summary.byte_diffs} elapsed=${format_elapsed(summary.elapsed_ms)}\n"
     for item in summary.results {
-        if item.status == "MISMATCH" {
-            let first = if item.mismatches.len() > 0 && item.mismatches[0].diffs.len() > 0 {
-                "step[${item.mismatches[0].step_index}:${item.mismatches[0].step_label}] ${item.mismatches[0].diffs[0]}"
-            } else {
-                "mismatch"
+        let tag = case_status_name(item.status)
+        match item.status {
+            .Mismatch => {
+                let first = if item.mismatches.len() > 0 && item.mismatches[0].diffs.len() > 0 {
+                    "step[${item.mismatches[0].step_index}:${item.mismatches[0].step_label}] ${truncate_text(item.mismatches[0].diffs[0], 300)}"
+                } else {
+                    "mismatch"
+                }
+                out.push("  $tag ${item.id} (${item.family}): $first")
+                if item.shrunk_steps > 0 {
+                    out.push(" [steps ${item.original_steps}->${item.shrunk_steps}, probes=${item.shrink_probes}]")
+                }
+                if item.repro_dir.len() > 0 {
+                    out.push(" repro=${item.repro_dir}")
+                }
+                out.push("\n")
+                if item.ablations.len() == 1 && item.ablations[0].status is .ControlFailed {
+                    out.push("    bisect_control_failed: ${item.ablations[0].detail}\n")
+                } else if item.ablations.len() > 0 {
+                    let fixed: Vec<str> = []
+                    let invalid: Vec<str> = []
+                    for ablation in item.ablations {
+                        match ablation.status {
+                            .Fixed => fixed.push(ablation.layer.clone())
+                            .Invalid | .Error => invalid.push("${ablation.layer}(${ablation.detail})")
+                            .StillFails | .NoTarget | .ControlFailed => ()
+                        }
+                    }
+                    let label = if fixed.len() > 0 { std.text.join(fixed, ",") } else { "none" }
+                    out.push("    fixed_by: $label\n")
+                    if invalid.len() > 0 {
+                        out.push("    bisect_invalid: ${std.text.join(invalid, "; ")}\n")
+                    }
+                }
+                if item.fixture_issues.len() > 0 {
+                    out.push("    fixture_issues: ${std.text.join(item.fixture_issues, "; ")}\n")
+                }
+                if item.oracle_diffs.len() > 0 {
+                    out.push("    oracle_diffs: ${std.text.join(item.oracle_diffs, "; ")}\n")
+                }
+                if item.error.len() > 0 {
+                    out.push("    error: ${item.error}\n")
+                }
             }
-            out.push("  MISMATCH ${item.id} (${item.family}): $first")
-            if item.shrunk_steps > 0 {
-                out.push(" [steps ${item.original_steps}->${item.shrunk_steps}, probes=${item.shrink_probes}]")
-            }
-            if item.repro_dir.len() > 0 {
-                out.push(" repro=${item.repro_dir}")
-            }
-            out.push("\n")
-            let fixed: Vec<str> = []
-            for ablation in item.ablations {
-                if ablation.status == "FIXED" { fixed.push(ablation.layer.clone()) }
-            }
-            if item.ablations.len() > 0 {
-                let label = if fixed.len() > 0 { std.text.join(fixed, ",") } else { "none" }
-                out.push("    fixed_by: $label\n")
-            }
-        } else if item.status == "FIXTURE_WARN" {
-            out.push("  FIXTURE_WARN ${item.id}: ${std.text.join(item.fixture_issues, "; ")}\n")
-        } else if item.status == "ORACLE_DIFF" {
-            out.push("  ORACLE_DIFF ${item.id}: ${std.text.join(item.oracle_diffs, "; ")}\n")
-        } else if item.status == "ERROR" {
-            out.push("  ERROR ${item.id}: ${item.error}\n")
+            .FixtureWarn => out.push("  $tag ${item.id}: ${std.text.join(item.fixture_issues, "; ")}\n")
+            .OracleDiff => out.push("  $tag ${item.id}: ${std.text.join(item.oracle_diffs, "; ")}\n")
+            .Error => out.push("  $tag ${item.id}: ${item.error}\n")
+            .Pass | .Skipped => ()
         }
     }
     out
 }
 
+priv fn validate_chain_bounds(chains: u64, chain_steps: u64) fails { Problem } {
+    if chains > MAX_INCREMENTAL_CHAINS {
+        fail Problem { message: "--chains must be in 0..=$MAX_INCREMENTAL_CHAINS (got $chains)" }
+    }
+    if chain_steps > MAX_INCREMENTAL_CHAIN_STEPS {
+        fail Problem { message: "--chain-steps must be in 0..=$MAX_INCREMENTAL_CHAIN_STEPS (got $chain_steps)" }
+    }
+}
+
 priv fn run_incremental_mode(options: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     try {
         let oracle = parse_oracle_mode(options.oracle)?
-        let all_cases = build_incremental_suite(options.seed, options.chains, options.chain_steps)
-        let selected = filter_cases(all_cases, options.family, options.filter)
+        let replay_raw = options.replay.trim()
+        let is_replay = replay_raw.len() > 0
+        let selected: Vec<HistoryCase> = if is_replay {
+            if options.family.trim().len() > 0 || options.filter.trim().len() > 0 {
+                fail Problem { message: "--replay cannot be combined with --family or --filter" }
+            }
+            [load_incremental_repro(replay_raw)?]
+        } else {
+            validate_chain_bounds(options.chains, options.chain_steps)?
+            let all_cases = build_incremental_suite(options.seed, options.chains, options.chain_steps)
+            filter_cases(all_cases, options.family, options.filter)
+        }
         if options.list {
             let listing = ""
             for item in selected {
@@ -1031,11 +1537,13 @@ priv fn run_incremental_mode(options: Options) -> u8 needs { std.sys.Env, std.sy
         }
         let timeout_sec = if options.timeout == 0 { 60 } else { options.timeout }
         let runner = runner_new(options.compiler, timeout_sec)?
+        let self_binary = std.sys.Process.self_path() ?? "diff-fuzz"
         let std_store_raw = options.std_store.trim()
         let std_store = if std_store_raw.len() > 0 { std.path.resolve(std_store_raw)? } else { "" }
         let path_env = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
         let tools = HostTools {
             compiler: runner.driver,
+            self_binary,
             std_store,
             c_compiler: detect_c_compiler(),
             path_env: path_env.clone(),
@@ -1043,6 +1551,7 @@ priv fn run_incremental_mode(options: Options) -> u8 needs { std.sys.Env, std.sy
         }
         let jobs = if options.jobs == 0 { 1 } else { options.jobs }
         let blood_jobs = if options.blood_jobs == 0 { 2 } else { options.blood_jobs }
+        let out_dir = options.out.trim().clone()
         let config = IncrementalConfig {
             tools,
             oracle,
@@ -1051,25 +1560,20 @@ priv fn run_incremental_mode(options: Options) -> u8 needs { std.sys.Env, std.sy
             byte_check: if options.strict_bytes { .Strict } else { .Report },
             output_format: if options.json { .Json } else { .Text },
             max_shrink_steps: options.max_shrink_steps,
-            jobs,
             blood_jobs,
             timeout_sec,
             seed: options.seed,
-            chains: options.chains,
-            chain_steps: options.chain_steps,
-            family: options.family.clone(),
-            filter: options.filter.clone(),
-            out_dir: options.out.trim().clone(),
         }
 
         let temp = std.r#test.TempDir.with_prefix("bdf-inc")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let scratch = std.sys.Fs.resolve(temp.path())?
-        let repro_dir = config.out_dir.clone()
+        let repro_dir = out_dir.clone()
+        let save_repros = !is_replay || out_dir.len() > 0
         let started = std.sys.Clock.now()
 
         let results: Vec<CaseResult> = Vec.with_capacity(selected.len())
-        if jobs <= 1 {
+        if jobs <= 1 || selected.len() <= 1 {
             for index in 0..selected.len() {
                 results.push(run_history_case(config, scratch, index, selected[index]))
             }
@@ -1109,21 +1613,20 @@ priv fn run_incremental_mode(options: Options) -> u8 needs { std.sys.Env, std.sy
             let item = results[index].clone()
             summary.compared_steps += item.compared_steps
             summary.byte_diffs += item.byte_diffs.len()
-            if item.status == "PASS" {
-                summary.passed += 1
-            } else if item.status == "MISMATCH" {
-                summary.mismatched += 1
-                let destination = ensure_repro_dir(mut repro_dir)?
-                item.repro_dir = save_incremental_repro(destination, config, selected[index], item)?
-                summary.repro_dir = destination
-            } else if item.status == "ORACLE_DIFF" {
-                summary.oracle_diffs += 1
-            } else if item.status == "FIXTURE_WARN" {
-                summary.fixture_warnings += 1
-            } else if item.status == "SKIPPED" {
-                summary.skipped += 1
-            } else {
-                summary.errors += 1
+            match item.status {
+                .Pass => summary.passed += 1
+                .Mismatch => {
+                    summary.mismatched += 1
+                    if save_repros {
+                        let destination = ensure_repro_dir(mut repro_dir)?
+                        item.repro_dir = save_incremental_repro(destination, config, selected[index], item)?
+                        summary.repro_dir = destination
+                    }
+                }
+                .OracleDiff => summary.oracle_diffs += 1
+                .FixtureWarn => summary.fixture_warnings += 1
+                .Skipped => summary.skipped += 1
+                .Error => summary.errors += 1
             }
             summary.results.push(item)
         }
