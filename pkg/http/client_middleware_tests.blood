@@ -1953,3 +1953,273 @@ test "Retry-After HTTP-date works across formats, clamping, invalid values, and 
         assert mw_u64s_eq(MwClockCtl.sleeps(), [schedule.secs(5)])
     }
 }
+
+priv shareable service RetryHoldControl {
+    fn wait_entered() -> bool;
+    fn release();
+}
+
+@derive(Copy)
+priv enum RetryHoldPoint { Open, CloseBody { advance_ns: u64 } }
+
+@derive(Copy)
+priv enum RetryEntry { Layer, Direct }
+
+/// Virtual clock that records each sleep and pauses until [[RetryHoldControl.release]] so a
+/// sibling task can cancel the enclosing scope deterministically mid-wait without real sleeping.
+priv layer RetryHeldClock(wall_ns: i64): std.sys.Clock, RetryHoldControl needs { MwClockCtl } {
+    let entered: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let released: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    fn now() -> u64 { MwClockCtl.now() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: wall_ns } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {
+        if d.ns > 0 { MwClockCtl.record_sleep(d.ns.to_u64()) }
+        entered.notify_all()
+        let _ = er_wait_flag_ms(released, 3000)
+    }
+    fn wait_entered() -> bool { er_wait_flag_ms(entered, 3000) }
+    fn release() { released.notify_all() }
+}
+
+/// Wraps `Client` and holds `open` or `close_body` after the inner call completes until
+/// [[RetryHoldControl.release]], optionally advancing `MwClockCtl` before `close_body` returns.
+priv layer RetryHeldClient(
+    hold: RetryHoldPoint,
+): Client, RetryHoldControl needs { Client, MwClockCtl } {
+    let entered: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let released: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
+        let outcome = try Client.open(req)
+        if hold is .Open {
+            entered.notify_all()
+            let _ = er_wait_flag_ms(released, 3000)
+        }
+        match move outcome { .Ok(opened) => opened, .Err(err) => fail err }
+    }
+    fn read_body(mut handle: BodyHandle, max_bytes: u64) -> ClientBodyChunk fails { ClientError } {
+        Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: BodyHandle) fails { ClientError } {
+        let outcome = try Client.close_body(move handle)
+        if hold is .CloseBody { advance_ns } {
+            entered.notify_all()
+            let _ = er_wait_flag_ms(released, 3000)
+            if advance_ns > 0 { MwClockCtl.advance(advance_ns) }
+        }
+        match move outcome { .Ok(()) => (), .Err(err) => fail err }
+    }
+    fn execute_all(
+        reqs: [ClientRequest], max_in_flight: u64,
+    ) -> Vec<Result<ClientResponse, ClientError>> {
+        Client.execute_all(reqs, max_in_flight)
+    }
+    fn wait_entered() -> bool { er_wait_flag_ms(entered, 3000) }
+    fn release() { released.notify_all() }
+}
+
+priv fn retry_test_backoff(base_ms: u64) -> RetryConfig {
+    RetryConfig.backoff(BackoffOptions { attempts: 3, base_ms, jitter: false })
+}
+
+priv fn retry_test_error_is_cancelled(err: ClientError, want_url: str) -> bool {
+    match err {
+        .Request { method: .Get, url, kind: .Cancelled } => url == want_url,
+        _ => false,
+    }
+}
+
+priv fn retry_test_is_cancelled(
+    outcome: Result<ClientResponse, ClientError>, want_url: str,
+) -> bool {
+    match outcome { .Err(err) => retry_test_error_is_cancelled(err, want_url), .Ok(_) => false }
+}
+
+priv fn retry_test_is_transport(
+    outcome: Result<ClientResponse, ClientError>, want_detail: str,
+) -> bool {
+    match outcome {
+        .Err(.Request { kind: .Transport { detail }, .. }) => detail == want_detail,
+        _ => false,
+    }
+}
+
+priv fn retry_test_run(
+    entry: RetryEntry, url: str, move config: RetryConfig,
+) -> Result<ClientResponse, ClientError> needs { Client, std.sys.Clock } {
+    match entry {
+        .Layer => provide { Client.Retry(move config) } {
+            try Client.execute(ClientRequest.get(url))
+        },
+        .Direct => try execute_with_retry(ClientRequest.get(url), move config),
+    }
+}
+
+priv fn retry_test_cancel_on_hold(
+    entry: RetryEntry, url: str, move config: RetryConfig,
+) -> Result<ClientResponse, ClientError>
+    needs { std.tasks.Tasks, Client, std.sys.Clock, RetryHoldControl }
+{
+    scope {
+        let token = std.tasks.scope_token()
+        let canceler = fork {
+            let entered = RetryHoldControl.wait_entered()
+            token.cancel()
+            RetryHoldControl.release()
+            entered
+        }
+        let got = retry_test_run(entry, url, move config)
+        assert std.tasks.Task.join_ok<bool>(move canceler)
+        got
+    }
+}
+
+priv fn retry_test_pre_cancelled_requests(entry: RetryEntry) -> u64 {
+    let url = "https://example.test/busy"
+    provide {
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic,
+        Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock,
+    } {
+        ClientStubCtrl.on_get("/busy", 503, "busy")
+        let outcome = scope {
+            std.tasks.scope_token().cancel()
+            retry_test_run(entry, url, retry_test_backoff(100))
+        }
+        assert retry_test_is_cancelled(outcome, url)
+        assert ClientStubCtrl.request_count() == 0
+        assert ClientStubCtrl.open_body_count() == 0
+        assert MwClockCtl.sleeps().len() == 0
+
+        // A tighter positive deadline forces the clone branch, exercising its post-clone check.
+        let req = ClientRequest.get(url)
+        let deadline_ns = schedule.ms(50)
+        assert client_cap_timeout(req.timeout, deadline_ns) != req.timeout
+        let capped_cancelled = scope {
+            std.tasks.scope_token().cancel()
+            match entry {
+                .Layer => match try client_open_capped(req, .Some(deadline_ns)) {
+                    .Ok(opened) => {
+                        let (_, _, body) = OpenedResponse.into_parts(move opened)
+                        Client.close_body_quiet(move body)
+                        false
+                    },
+                    .Err(err) => retry_test_error_is_cancelled(err, url),
+                },
+                .Direct => retry_test_is_cancelled(
+                    try client_execute_capped(req, .Some(deadline_ns)), url,
+                ),
+            }
+        }
+        assert capped_cancelled
+        assert ClientStubCtrl.open_body_count() == 0
+        ClientStubCtrl.request_count()
+    }
+}
+
+priv fn retry_test_assert_wait_cancel(
+    entry: RetryEntry, move cases: Vec<(i64, StubReply, u64, u64)>,
+) needs { std.tasks.Tasks } {
+    let url = "https://example.test/item"
+    for case_item in move cases {
+        let (wall_ns, reply, base_ms, want_sleep_ns) = move case_item
+        provide { Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, RetryHeldClock(wall_ns) } {
+            ClientStubCtrl.add_route(StubRoute.any(.Exact { path: "/item" }, move reply))
+            let outcome = retry_test_cancel_on_hold(entry, url, retry_test_backoff(base_ms))
+            assert retry_test_is_cancelled(outcome, url)
+            assert ClientStubCtrl.request_count() == 1
+            assert ClientStubCtrl.open_body_count() == 0
+            assert mw_u64s_eq(MwClockCtl.sleeps(), [want_sleep_ns])
+        }
+    }
+}
+
+priv fn retry_test_held_client(
+    entry: RetryEntry, hold: RetryHoldPoint, move reply: StubReply, move config: RetryConfig,
+) -> Result<ClientResponse, ClientError> needs { std.tasks.Tasks } {
+    provide {
+        Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock, RetryHeldClient(hold),
+    } {
+        ClientStubCtrl.add_route(StubRoute.any(.Exact { path: "/item" }, move reply))
+        let outcome = retry_test_cancel_on_hold(entry, "https://example.test/item", move config)
+        assert ClientStubCtrl.request_count() == 1
+        assert ClientStubCtrl.open_body_count() == 0
+        assert MwClockCtl.sleeps().len() == 0
+        outcome
+    }
+}
+
+priv fn retry_test_assert_keeps_first_outcome(
+    entry: RetryEntry,
+) needs { std.tasks.Tasks } fails { ClientError } {
+    // Already-received 503 responses and retryable errors are kept without sleeping (as in
+    // execute_all), whether or not retry attempts remain.
+    let ok_out = retry_test_held_client(
+        entry, .Open, mw_reply_text(503, "busy"), retry_test_backoff(100),
+    )
+    let .Ok(resp) = move ok_out else {
+        assert false
+        return
+    }
+    assert resp.status == 503
+    assert resp.text()? == "busy"
+    for attempts in [3u64, 1] {
+        let config = RetryConfig.backoff(BackoffOptions { attempts, base_ms: 100, jitter: false })
+        let reply = StubReply.Err { kind: .Transport { detail: "reset" } }
+        assert retry_test_is_transport(
+            retry_test_held_client(entry, .Open, move reply, move config), "reset",
+        )
+    }
+}
+
+priv fn retry_test_assert_exhausts(entry: RetryEntry) fails { ClientError } {
+    provide {
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic,
+        Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, MwClock,
+    } {
+        ClientStubCtrl.on_get("/busy", 503, "still busy")
+        ClientStubCtrl.on_error(.Get, .Exact { path: "/drop" }, .Transport { detail: "reset" })
+        scope {
+            let ok_out = retry_test_run(entry, "https://example.test/busy", retry_test_backoff(10))
+            let .Ok(resp) = move ok_out else {
+                assert false
+                return
+            }
+            assert resp.status == 503
+            assert resp.text()? == "still busy"
+            assert ClientStubCtrl.request_count() == 3
+            assert MwClockCtl.sleeps().len() == 2
+
+            let err_out = retry_test_run(entry, "https://example.test/drop", retry_test_backoff(10))
+            assert retry_test_is_transport(err_out, "reset")
+            assert ClientStubCtrl.request_count() == 6
+            assert MwClockCtl.sleeps().len() == 4
+        }
+        assert ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "execute_with_retry and client_execute_capped send nothing in a cancelled scope" {
+    if std.perf.steps() != 0 { return } // A scope never reads as cancelled under the VM.
+    assert retry_test_pre_cancelled_requests(.Direct) == 0
+}
+
+test "execute_with_retry stops after cancellation during retry wait on 503 and Transport" {
+    if std.perf.steps() != 0 { return } // A scope never reads as cancelled under the VM.
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        retry_test_assert_wait_cancel(.Direct, [
+            (0, mw_reply_text(503, "busy"), 100, schedule.ms(100)),
+            (0, StubReply.Err { kind: .Transport { detail: "reset" } }, 100, schedule.ms(100)),
+        ])
+    }
+}
+
+test "execute_with_retry keeps first outcome when cancelled before sleep" {
+    if std.perf.steps() != 0 { return } // A scope never reads as cancelled under the VM.
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        retry_test_assert_keeps_first_outcome(.Direct)?
+    }
+}
+
+test "execute_with_retry still exhausts 503 and Transport inside an uncancelled scope" {
+    retry_test_assert_exhausts(.Direct)?
+}

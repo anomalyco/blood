@@ -456,6 +456,25 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         send(kind, 0, a, b, System.nanoTime(), data);
     }
 
+    // Queue the handoff tick right behind EV_EDITOR_READY so the painted text
+    // drops as soon as the native editor draws, without waiting an extra vsync.
+    void editorReady(long id) {
+        send(269, 0, (int) id, (int) (id >>> 32), System.nanoTime(), null);
+        if (id == 0 || !visible || !ready || worker == null) return;
+        if (inFlight) {
+            pending = true;
+            return;
+        }
+        long ns = deferredNs != 0 ? deferredNs : System.nanoTime();
+        deferredNs = 0;
+        main.removeCallbacks(flushDeferred);
+        if (scheduled) {
+            clock.removeFrameCallback(frame);
+            scheduled = false;
+        }
+        drawFrame(ns);
+    }
+
     // Tab changes Blood's focus on the render thread. Hold subsequent keys until
     // a frame that includes the Tab installs the new Editable on this thread.
     private final ArrayDeque<KeyEvent> pendingKeys = new ArrayDeque<>();
@@ -677,6 +696,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         vote(peak);
     }
 
+    @android.annotation.SuppressLint("WrongConstant")
     private void vote(float hz) {
         if (Build.VERSION.SDK_INT < 30 || hz == voted || target == null || !target.isValid()) return;
         // Two arguments request seamless changes only. AT_LEAST (API 36) is

@@ -124,7 +124,9 @@
 #define UI_A11Y_ROLE_TEXT_FIELD  8u
 #define UI_A11Y_ROLE_SWITCH      9u
 #define UI_A11Y_ROLE_DIALOG      10u
-#define UI_A11Y_ROLE_EMBED       11u
+#define UI_A11Y_ROLE_EMBED        11u
+#define UI_A11Y_ROLE_RADIO_BUTTON 12u
+#define UI_A11Y_ROLE_IMAGE        13u
 // UiA11yNode.flags bits matching pkg/ui/a11y.blood's CHECKED/EXPANDED/SELECTED/DISABLED/SELECTABLE/READ_ONLY.
 #define UI_A11Y_FLAG_CHECKED  1u
 #define UI_A11Y_FLAG_EXPANDED 2u
