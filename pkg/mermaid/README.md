@@ -63,11 +63,20 @@ Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, eng
 - Safe ignoring of `accTitle:`, `accDescr:`, `accDescr { ... }`, `click`, `link`, `callback`, `cssClass`, `classDef`, and `style`.
 - Compartment-box layout (header, plus non-empty attribute and method compartments separated by horizontal dividers) reusing the Sugiyama layered layout, edge router, and `Limits` bounds (`max_nodes` for classes, `max_edges` for relations, `max_subgraphs` for namespaces).
 
+## Supported scope (ER diagrams)
+
+- `erDiagram` header (case-insensitive), YAML front matter `title:`, body `title` / `title:`, `direction` (`TB`, `TD`, `BT`, `LR`, `RL`), `%%` comments, and `%%{...}%%` directives.
+- Standalone entities (`CUSTOMER`, `"LINE ITEM"`), optional `["Alias"]` display labels, optional ignored `:::styleClass` suffixes, empty/single-line/multi-line entity blocks (`CUSTOMER { ... }`), re-declaration merging in first-seen order, and implicit entities from relationships.
+- Attribute declarations (`<data_type> <name> [keys] ["comment"]`) supporting parameterized and generic types (`varchar(255)`, `decimal(10, 2)`, `string[]`, `List~string~`), comma-separated `PK`/`FK`/`UK` keys (case-insensitive, deduplicated in first-seen order), quoted comments, and HTML entity decoding.
+- Identifying (`--`, solid) and non-identifying (`..`, dotted) relationships with symbolic crow's-foot cardinalities on either end (`||`, `|o`/`o|`, `}|`/`|{`, `}o`/`o{`), optional quoted or unquoted `: label` (empty `""` omitted), and self-relationships.
+- Safe ignoring of `accTitle:`, `accDescr:`, `accDescr { ... }`, `classDef`, `class`, and `style`.
+- Compartment-box layout (header plus optional attribute compartment) with solid crow's-foot markers (hollow circles pull the shaft back so lines never cross their interior), reusing the Sugiyama layered layout, edge router, and `Limits` bounds (`max_nodes` for entities, `max_edges` for relationships).
+
 ## Public API
 
-- `parse`, `parse_with_limits`, `parse_flowchart`, `parse_sequence`, `parse_state`, `parse_pie`, `parse_class`: parse source text into a `Diagram`, `Flowchart`, `Sequence`, `StateDiagram`, `Pie` (with `Pie.Slice` entries), or `ClassDiagram` with structured `Error` values and bounded `Limits`. `parse_pie` and `parse_class` default `limits` to `Limits {}`.
+- `parse`, `parse_with_limits`, `parse_flowchart`, `parse_sequence`, `parse_state`, `parse_pie`, `parse_class`, `parse_er`: parse source text into a `Diagram`, `Flowchart`, `Sequence`, `StateDiagram`, `Pie` (with `Pie.Slice` entries), `ClassDiagram`, or `ErDiagram` with structured `Error` values and bounded `Limits`. `parse_pie`, `parse_class`, and `parse_er` default `limits` to `Limits {}`.
 - `may_draw`: cheap source check for whether a streaming preview is ready to draw.
-- `layout`, `layout_with`, `layout_flowchart`, `layout_sequence`, `layout_state`, `layout_pie`, `layout_class`: lay out a diagram into a `Scene` using a `Style` (and a caller-supplied `TextMeasure` via `layout_with` / `layout_flowchart` / `layout_sequence` / `layout_state` / `layout_pie` / `layout_class`).
+- `layout`, `layout_with`, `layout_flowchart`, `layout_sequence`, `layout_state`, `layout_pie`, `layout_class`, `layout_er`: lay out a diagram into a `Scene` using a `Style` (and a caller-supplied `TextMeasure` via `layout_with` / `layout_flowchart` / `layout_sequence` / `layout_state` / `layout_pie` / `layout_class` / `layout_er`).
 - `to_svg`, `to_svg_bare`, `render_svg`, `render_svg_bare`, `render_svg_with`: export a `Scene` as a standalone SVG document or a bare SVG fragment.
 - `TextMeasure`, `HeadlessMeasure`: zero-FFI text measurement trait and deterministic headless implementation.
 - `Style.dark`, `Style.light`: built-in dark and light palettes.
@@ -116,6 +125,7 @@ The planned adapter maps the `Scene` IR onto `pkg/ui` as follows:
 
 ## Limitations
 
-- Only flowcharts (`flowchart`, `flowchart-v2`, `graph`), sequence diagrams (`sequenceDiagram`), state diagrams (`stateDiagram`, `stateDiagram-v2`), pie charts (`pie`), and class diagrams (`classDiagram`, `classDiagram-v2`) parse. Other diagram kinds, such as `erDiagram`, fail with `Error.UnsupportedDiagram`, and `may_draw` returns `false` for them.
+- Only flowcharts (`flowchart`, `flowchart-v2`, `graph`), sequence diagrams (`sequenceDiagram`), state diagrams (`stateDiagram`, `stateDiagram-v2`), pie charts (`pie`), class diagrams (`classDiagram`, `classDiagram-v2`), and ER diagrams (`erDiagram`) parse. Other diagram kinds, such as `gantt` and `mindmap`, fail with `Error.UnsupportedDiagram`, and `may_draw` returns `false` for them.
+- ER diagrams support symbolic crow's-foot relationship syntax only (no word-alias cardinalities such as `one or zero` or `to`).
 - No streaming scene caches; each `layout` call lays out the whole diagram.
 - No Unicode or ANSI terminal cell output; `Scene` and SVG are the only outputs.
