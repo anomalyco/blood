@@ -41,7 +41,18 @@ Retained UI toolkit layered over `abi`, `ui.authority`, `ui.doc`, `ui.handoff`, 
 
 ### Conventions & caveats
 
-- **`v.on_click(move msg)`** — attaches to the current target node in `View.scope` (the innermost open container before any children, the node/container just closed including memo replays, or the preceding leaf), makes it pointer- and keyboard-focusable, and replaces any prior message in place; it is a no-op with no node in scope, on a `Scroll` container, or on a text-field `Button`. `v.on_right_click(move msg)` matches `on_click` targeting, also skips unnamed nodes, replaces in place without affecting `on_click`, and dispatches on right-button `Input.Down` with 0 probe draws when no `INPUT_DOWN` `on_input` handler sits at or above it (if one sits at or above and returns `.Pass`, right-button traversal continues to same-node `on_right_click` or lower `INPUT_DOWN` handlers and `on_right_click`; right-button presses stop at modal blockers and revoked or stale-frozen controls, including right-click-only ones), and a right-click-only node does not enter `Tab`/focus order or intercept primary clicks; desktop shells currently emit left-button only, so right-click reaches it when delivered on the wire.
+- **`v.on_click(move msg)`** - attaches to the current target node in `View.scope` (the innermost
+  open container before any children, the node/container just closed including memo replays, or the
+  preceding leaf), makes it pointer- and keyboard-focusable, and replaces any prior message in
+  place; it is a no-op with no node in scope, on a `Scroll` container, or on a text-field `Button`.
+  `v.on_right_click(move msg)` matches `on_click` targeting, also skips unnamed nodes, replaces in
+  place without affecting `on_click`, and dispatches on right-button `Input.Down` with 0 probe
+  draws when no `InputMask.Flag.Down` `on_input` handler sits at or above it (if one sits at or
+  above and returns `.Pass`, right-button traversal continues to same-node `on_right_click` or
+  lower `.Down` handlers and `on_right_click`; right-button presses stop at modal blockers and
+  revoked or stale-frozen controls, including right-click-only ones), and a right-click-only node
+  does not enter `Tab`/focus order or intercept primary clicks; desktop shells currently emit
+  left-button only, so right-click reaches it when delivered on the wire.
 - **Multi-window `ui.app.Runner` & `Shell`** — `Runner.next<WinId, S, Msg>(mut r, mut state, shell, draw, update) -> bool needs { ui.WindowHost }` takes `shell: |S, mut ui.app.Shell<WinId, Msg>| -> ()`, `draw: |WinId, S, mut ui.View<Msg>| -> ()`, and `update: |mut S, move Msg, mut ui.Cmds<Msg>| -> ()` (`update` does not take `WinId` while `Runner.send` takes `id: WinId`; `ui.app.run` is unchanged). `ui.app.Shell` (`pkg/ui/app/sinks.blood`) declares windows and wakes via `window`, `window_with`, `on_close`, `on_change(|ui.WindowInfo| -> Msg)` (`w`, `h`, `scale`, `focused`), `on_quit`, `every`, `at`, `fd`, and `frame`, replacing the removed `Windows`/`Wakes`/`WakeId`/`Runner.new_wake`/`woke`/`close_requested` helpers.
 - **`v.on_input(send)`** - `View.on_input<Msg>(mut v, send: |move ui.InputEvent| -> ui.Reply<Msg>)`
   (using `ui.Button`, `ui.InputKind`, and `ui.Reply` variants `.Send`/`.Take`/`.Pass`;
@@ -49,8 +60,8 @@ Retained UI toolkit layered over `abi`, `ui.authority`, `ui.doc`, `ui.handoff`, 
   node just closed (including memo replays), is ignored on empty containers/scopes and `Scroll`, and
   keeps the first handler when called twice on the same node. A `Down` returning `.Send`/`.Take`
   captures the pointer until the matching `Up` or `Cancel` and moves focus; non-left presses skip
-  built-in click/drag controls and walk to the nearest `on_input` covering `INPUT_DOWN` below (for
-  right-button presses, continuing past `.Pass` to same-node `on_right_click` or lower `INPUT_DOWN`
+  built-in click/drag controls and walk to the nearest `on_input` covering `.Down` below (for
+  right-button presses, continuing past `.Pass` to same-node `on_right_click` or lower `.Down`
   / `on_right_click` handlers, stopping at modal blockers and revoked or stale-frozen controls);
   key precedence is `on_key` > non-`Hotkey` `on_input` (unless it returns `.Pass`) >
   eligible focused single-line field keys (see **Shortcuts**) > `key` > remaining toolkit built-in
@@ -73,11 +84,12 @@ Retained UI toolkit layered over `abi`, `ui.authority`, `ui.doc`, `ui.handoff`, 
   deliver only left-button `EV_DOWN`/`EV_UP` (macOS forwards right clicks to AppKit and ignores
   other buttons; X11, Wayland and Win32 drop every button but left), so right and middle presses
   never reach `on_input`. `v.on_input_masked(mask, send)` takes a `ui.InputMask`
-  (`ui.INPUT_DOWN`..`ui.INPUT_BLUR`, `INPUT_POINTER`, `INPUT_KEYS`, `INPUT_IME`,
-  `INPUT_FOCUS_CHANGE`, `INPUT_ALL`), skips probe draws for unselected `InputKind`s, treats an
-  empty mask as a no-op, keeps the first non-empty handler and mask, and still latches capture
-  until `Up`/`Cancel` when `Down` returns `.Send`/`.Take` even without `INPUT_UP`/`INPUT_CANCEL`.
-  `INPUT_LEAVE`-only handlers (without `INPUT_MOVE`) still track uncaptured hover exits without
+  (`ui.InputMask.Flag` variants `.Down`..`.Blur` via `of`/`with`/`without`/`union`/`difference`,
+  plus `pointer()`, `keys()`, `ime()`, `focus_change()`, `all()`, `empty()`, `from_kind()`, and
+  checked `from_bits()`), skips probe draws for unselected `InputKind`s, treats an empty mask as a
+  no-op, keeps the first non-empty handler and mask, and still latches capture until `Up`/`Cancel`
+  when `Down` returns `.Send`/`.Take` even without `.Up`/`.Cancel`. `.Leave`-only handlers (without
+  `.Move`) still track uncaptured hover exits without
   running `Move` probes.
 - **Padding & bounds** — `Insets.specified` defaults `true`, so `Insets.zero()` clears default padding while `Insets.unset()` leaves it to `Style.pad` or the control default; `Box.min_w`/`min_h` win over `max_w`/`max_h`, `Style.clip_children` clips both drawing and hits inset by `border_w`, and window minimums come from `SurfaceMode` or `Window.set_min_size`.
 - **Styles & state colors** — `ui.Style` is reusable across frames, whereas a 4-byte `ui.StyleId` is frame-scoped and must not be cached across rebuilds; `Style.with_*` helpers are not `@inline` and return whole-`Style` copies, and fields without `with_*` helpers (such as `overlay`, `blocks_input`, `clip_children`, `frost`, `glass`, `glass_rim`, `gradient`, `radii`, `squircle`, and `shadow_*`) use literals or `ui.Style { ..., ..base }`, so hoist reused values and `StyleId`s out of loops. Explicit `bg` paints exact with no auto-tint, `bg: .None` leaves containers transparent and steps buttons through `ui.Theme` `bg`/`surface`/`border`, and pressed or visibly focused (pointer-suppressed focus is stripped first) `bg`/`border`/`color` overrides fall back to `hover_*` when `pressed_*` is `.None`.
