@@ -3096,6 +3096,8 @@ inc_shared_paths='
   compiler/emit/direct/bucket/cache.blood
   compiler/emit/direct/bucket/buf_facts.blood
   compiler/emit/direct/leaves.blood
+  compiler/emit/direct/leaves/plan.blood
+  compiler/emit/direct/leaves/select.blood
   compiler/emit/std_archive.blood
   compiler/emit/std_archive/filter.blood
   compiler/query/closed_bundle.blood

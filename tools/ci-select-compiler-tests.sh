@@ -702,7 +702,7 @@ while IFS= read -r cf; do
     compiler/emit/cc/objcache.blood|compiler/emit/frozen_ctx.blood|\
     compiler/emit/unit_ir_cache.blood|compiler/emit/unit_ir_cache/*|\
     compiler/emit/direct/bucket/cache.blood|compiler/emit/direct/bucket/buf_facts.blood|\
-    compiler/emit/direct/leaves.blood|compiler/emit/std_archive.blood|compiler/emit/std_archive/filter.blood|\
+    compiler/emit/direct/leaves.blood|compiler/emit/direct/leaves/*|compiler/emit/std_archive.blood|compiler/emit/std_archive/filter.blood|\
     compiler/query/closed_bundle.blood)
       pick "compiler/emit/cache_key_prop_tests.blood"
       pick "compiler/drive/build/ref_swap_tests.blood"
