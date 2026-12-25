@@ -66,6 +66,12 @@ need_val() {
     fi
 }
 
+check_nonempty() {
+    if [ -z "$2" ]; then
+        die_usage "$1 must not be empty"
+    fi
+}
+
 is_uint() {
     case "$1" in
         0) return 0 ;;
@@ -102,37 +108,37 @@ while [ "$#" -gt 0 ]; do
         --tier=*) tier=${1#--tier=}; shift ;;
         --workloads) need_val "$#" "$1"; workloads=$2; shift 2 ;;
         --workloads=*) workloads=${1#--workloads=}; shift ;;
-        --rounds) need_val "$#" "$1"; rounds=$2; shift 2 ;;
-        --rounds=*) rounds=${1#--rounds=}; shift ;;
+        --rounds) need_val "$#" "$1"; check_nonempty "$1" "$2"; rounds=$2; shift 2 ;;
+        --rounds=*) rounds=${1#--rounds=}; check_nonempty "--rounds" "$rounds"; shift ;;
         --shards) need_val "$#" "$1"; shards=$2; shift 2 ;;
         --shards=*) shards=${1#--shards=}; shift ;;
         --workers) need_val "$#" "$1"; workers=$2; shift 2 ;;
         --workers=*) workers=${1#--workers=}; shift ;;
-        --conns) need_val "$#" "$1"; conns_override=$2; shift 2 ;;
-        --conns=*) conns_override=${1#--conns=}; shift ;;
+        --conns) need_val "$#" "$1"; check_nonempty "$1" "$2"; conns_override=$2; shift 2 ;;
+        --conns=*) conns_override=${1#--conns=}; check_nonempty "--conns" "$conns_override"; shift ;;
         --client-threads) need_val "$#" "$1"; client_threads=$2; shift 2 ;;
         --client-threads=*) client_threads=${1#--client-threads=}; shift ;;
         --streams) need_val "$#" "$1"; streams=$2; shift 2 ;;
         --streams=*) streams=${1#--streams=}; shift ;;
-        --warmup) need_val "$#" "$1"; warmup_override=$2; shift 2 ;;
-        --warmup=*) warmup_override=${1#--warmup=}; shift ;;
-        --requests) need_val "$#" "$1"; requests_override=$2; shift 2 ;;
-        --requests=*) requests_override=${1#--requests=}; shift ;;
+        --warmup) need_val "$#" "$1"; check_nonempty "$1" "$2"; warmup_override=$2; shift 2 ;;
+        --warmup=*) warmup_override=${1#--warmup=}; check_nonempty "--warmup" "$warmup_override"; shift ;;
+        --requests) need_val "$#" "$1"; check_nonempty "$1" "$2"; requests_override=$2; shift 2 ;;
+        --requests=*) requests_override=${1#--requests=}; check_nonempty "--requests" "$requests_override"; shift ;;
         --timeout-ms) need_val "$#" "$1"; timeout_ms=$2; shift 2 ;;
         --timeout-ms=*) timeout_ms=${1#--timeout-ms=}; shift ;;
-        --server-cpus) need_val "$#" "$1"; server_cpus=$2; shift 2 ;;
-        --server-cpus=*) server_cpus=${1#--server-cpus=}; shift ;;
-        --client-cpus) need_val "$#" "$1"; client_cpus=$2; shift 2 ;;
-        --client-cpus=*) client_cpus=${1#--client-cpus=}; shift ;;
+        --server-cpus) need_val "$#" "$1"; check_nonempty "$1" "$2"; server_cpus=$2; shift 2 ;;
+        --server-cpus=*) server_cpus=${1#--server-cpus=}; check_nonempty "--server-cpus" "$server_cpus"; shift ;;
+        --client-cpus) need_val "$#" "$1"; check_nonempty "$1" "$2"; client_cpus=$2; shift 2 ;;
+        --client-cpus=*) client_cpus=${1#--client-cpus=}; check_nonempty "--client-cpus" "$client_cpus"; shift ;;
         --check-quiet) check_quiet=1; shift ;;
         --max-load) need_val "$#" "$1"; max_load=$2; shift 2 ;;
         --max-load=*) max_load=${1#--max-load=}; shift ;;
-        --require-uring) need_val "$#" "$1"; require_uring=$2; shift 2 ;;
-        --require-uring=*) require_uring=${1#--require-uring=}; shift ;;
-        --bin) need_val "$#" "$1"; bin=$2; shift 2 ;;
-        --bin=*) bin=${1#--bin=}; shift ;;
-        --out) need_val "$#" "$1"; out_file=$2; shift 2 ;;
-        --out=*) out_file=${1#--out=}; shift ;;
+        --require-uring) need_val "$#" "$1"; check_nonempty "$1" "$2"; require_uring=$2; shift 2 ;;
+        --require-uring=*) require_uring=${1#--require-uring=}; check_nonempty "--require-uring" "$require_uring"; shift ;;
+        --bin) need_val "$#" "$1"; check_nonempty "$1" "$2"; bin=$2; shift 2 ;;
+        --bin=*) bin=${1#--bin=}; check_nonempty "--bin" "$bin"; shift ;;
+        --out) need_val "$#" "$1"; check_nonempty "$1" "$2"; out_file=$2; shift 2 ;;
+        --out=*) out_file=${1#--out=}; check_nonempty "--out" "$out_file"; shift ;;
         --no-table) show_table=0; shift ;;
         --list)
             printf 'http_app\nhttp_exchange\nhttp_worker\ngrpc_unary\n'
@@ -371,16 +377,18 @@ run_trial() {
     slog="$tmp/srv.log"
     rm -f "$rf" "$slog"
 
+    set -- "$bin" serve --workload "$wl" --backend "$backend" --port 0 --shards "$shards"
+    if [ "$wl" = "http_worker" ]; then
+        set -- "$@" --workers "$workers"
+    fi
+    if [ "$wl" != "grpc_unary" ]; then
+        set -- "$@" --max-conns "$max_conns"
+    fi
+    set -- "$@" --ready-file "$rf"
     if [ -n "$server_cpus" ]; then
-        taskset -c "$server_cpus" "$bin" serve \
-            --workload "$wl" --backend "$backend" --port 0 \
-            --shards "$shards" --workers "$workers" --max-conns "$max_conns" \
-            --ready-file "$rf" >"$slog" 2>&1 &
+        taskset -c "$server_cpus" "$@" >"$slog" 2>&1 &
     else
-        "$bin" serve \
-            --workload "$wl" --backend "$backend" --port 0 \
-            --shards "$shards" --workers "$workers" --max-conns "$max_conns" \
-            --ready-file "$rf" >"$slog" 2>&1 &
+        "$@" >"$slog" 2>&1 &
     fi
     srv_pid=$!
 
@@ -404,18 +412,15 @@ run_trial() {
     fi
 
     cli_rc=0
+    set -- "$bin" load --workload "$wl" --port "$port" --conns "$conns" --threads "$client_threads"
+    if [ "$wl" = "grpc_unary" ]; then
+        set -- "$@" --streams "$streams"
+    fi
+    set -- "$@" --warmup "$warmup" --requests "$requests" --timeout-ms "$timeout_ms"
     if [ -n "$client_cpus" ]; then
-        cli_out=$(taskset -c "$client_cpus" "$bin" load \
-            --workload "$wl" --port "$port" --conns "$conns" \
-            --threads "$client_threads" --streams "$streams" \
-            --warmup "$warmup" --requests "$requests" \
-            --timeout-ms "$timeout_ms") || cli_rc=$?
+        cli_out=$(taskset -c "$client_cpus" "$@") || cli_rc=$?
     else
-        cli_out=$("$bin" load \
-            --workload "$wl" --port "$port" --conns "$conns" \
-            --threads "$client_threads" --streams "$streams" \
-            --warmup "$warmup" --requests "$requests" \
-            --timeout-ms "$timeout_ms") || cli_rc=$?
+        cli_out=$("$@") || cli_rc=$?
     fi
 
     proc_info=$(inspect_server "$srv_pid")

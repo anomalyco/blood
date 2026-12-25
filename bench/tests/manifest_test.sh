@@ -602,6 +602,9 @@ done <<'EOF'
 --workloads http_app,|no empty entries
 --workloads http_app,http_app|duplicate workload
 --require-uring nope|unknown workload in --require-uring
+--require-uring=|--require-uring must not be empty
+--conns=|--conns must not be empty
+--server-cpus=|--server-cpus must not be empty
 --workloads http_exchange --require-uring http_app|not in --workloads
 --conns 70000|--conns must be <= 65536
 --conns 08|without leading zeros
@@ -611,6 +614,7 @@ done <<'EOF'
 --max-load .|--max-load must be a non-negative number
 --unknown|unknown argument
 EOF
+iu_expect_usage 'io-uring/run.sh rejects --require-uring ""' "--require-uring must not be empty" sh "$BENCH_DIR/io-uring/run.sh" --require-uring ""
 
 if [ "$(uname -s)" = "Linux" ] && command -v jq >/dev/null 2>&1; then
     iu_fake="$WORK/iu-fake-bin"
