@@ -1,0 +1,276 @@
+/// Remap-normalized `Def` comparison and scoped re-resolution for `Migration.Plan.verify_file`.
+///
+/// Isolates unrecorded `.Local` `.Move` rebinds (blocking) from `.Merge` and shared-destination
+/// `.External` `.Move` target shifts and from `.External` `.Move` captures (non-blocking notes).
+namespace blood.rewrite
+
+priv fn is_scope_edit(e: RenameEntry, scope: SpliceScope) -> bool {
+    match scope {
+        .All => true
+        .LocalMoves => is_local_move(e)
+        .UnshiftedMoves => is_local_move(e) || (e.mode is .Move && e.expected == e.target)
+    }
+}
+
+priv fn def_shift_msg(untouched: bool) -> str {
+    if untouched { "rename would change how this untouched declaration resolves" }
+    else { "rename would change how this declaration resolves outside its rewritten references" }
+}
+
+priv fn clear_def_origin(mut d: blood.Def) {
+    let zero: [u8; 16] = [0u8; 16]
+    match move d.kind {
+        .Struct { origin: _, type_params, ownership, fields, repr, align, interior_mut, attrs } =>
+            d.kind = .Struct { origin: zero, type_params, ownership, fields, repr, align, interior_mut, attrs }
+        .Enum { origin: _, type_params, ownership, variants, repr, align, attrs } =>
+            d.kind = .Enum { origin: zero, type_params, ownership, variants, repr, align, attrs }
+        .Const { origin: _, ty, value, budget, export_name } =>
+            d.kind = .Const { origin: zero, ty, value, budget, export_name }
+        .Service { origin: _, ops, shareable, default_layer, defaults, attrs } =>
+            d.kind = .Service { origin: zero, ops, shareable, default_layer, defaults, attrs }
+        .Refined { origin: _, base, rule } =>
+            d.kind = .Refined { origin: zero, base, rule }
+        .Trait { origin: _, type_params, ops, deriver_fn, attrs, uses, outputs, forward_derives, attr_owner, expand_derives, defaults } =>
+            d.kind = .Trait { origin: zero, type_params, ops, deriver_fn, attrs, uses, outputs, forward_derives, attr_owner, expand_derives, defaults }
+        other => d.kind = other
+    }
+}
+
+priv fn clear_const_pat_names(mut d: blood.Def) {
+    for i in 0..d.pats.len() {
+        if d.pats[i] is .Const { ty, name: _ } { d.pats[i] = .Const { ty, name: "" } }
+    }
+}
+
+/// Compare `orig_bytes` (with `.Local` `.Move` slots remapped through `remap` so key-derived
+/// lineage reuse in swaps and open chains cannot match by accident) against `post_def`. Mutates
+/// `post_def` in place before it is recycled.
+priv fn def_matches_remapped(
+    orig_bytes: Option<Vec<u8>>, mut post_def: blood.Def,
+    remap: Map<blood.Hash, blood.Hash>, has_decl: bool, has_ref: bool,
+) -> bool {
+    let .Some(raw_pre) = orig_bytes else { return false }
+    // Nominal origin derives from the declared binding (verified by `check_decl_bindings`), and
+    // `PatNode.Const.name` stores the written spelling of an already-verified `RefSite`.
+    if has_decl { clear_def_origin(mut post_def) }
+    if has_ref { clear_const_pat_names(mut post_def) }
+    let .Some(post_bytes) = encode_def(post_def) else { return false }
+    if remap.len() == 0 && !has_decl && !has_ref { return raw_pre == post_bytes }
+    let pre_opt: Option<blood.Def> = try blood.codec.decode(raw_pre.view_of())
+    let .Some(pre_def) = pre_opt else { return false }
+    if has_decl { clear_def_origin(mut pre_def) }
+    if has_ref { clear_const_pat_names(mut pre_def) }
+    for s in mut pre_def.slots { s.target = remap_hash(remap, s.target) }
+    encode_def(pre_def) is .Some(pre_bytes) && pre_bytes == post_bytes
+}
+
+priv fn active_item_flags(candidates: [CandidateEdit], active: [ActiveSpan]) -> Map<u64, (bool, bool)> {
+    let flags: Map<u64, (bool, bool)> = Map.new()
+    for sp in active {
+        let c = candidates[sp.index]
+        let (hd, hr) = flags.get_cloned(c.item) ?? (false, false)
+        flags.insert(c.item, (hd || c.kind is .Decl, hr || c.kind is .Ref))
+    }
+    flags
+}
+
+priv fn has_pin_zero(s: str) -> bool { s.contains("wpin0_") || s.contains("WPIN0_") }
+
+priv fn note_pin_salts(s: str, mut used: std.BTreeSet<u64>) {
+    for needle in ["wpin", "WPIN"] {
+        if !s.contains(needle) { continue }
+        let parts = s.split(needle)
+        for i in 1..parts.len() {
+            if (try parts[i].find("_")) is .Ok(u) && u > 0 {
+                let parsed: Option<u64> = try std.num.parse_u64(parts[i][0..u])
+                if parsed is .Some(n) { let _ = used.insert(n) }
+            }
+        }
+    }
+}
+
+/// Choose the smallest salt whose `rwpin`/`Rwpin`/`RWPIN` prefix appears nowhere in `text`,
+/// rule destinations, or projected `names` (zero allocation when salt 0 is free; one scan on hit).
+priv fn fresh_pin_salt(plan: Migration.Plan, text: str, names: blood.Names) -> u64 {
+    let hit = has_pin_zero(text)
+    if !hit { for e in plan.rename_list { if has_pin_zero(e.to) { hit = true; break } } }
+    if !hit { for k in names.bindings.keys_view() { if has_pin_zero(k) { hit = true; break } } }
+    if !hit { for k in names.prelude.keys_view() { if has_pin_zero(k) { hit = true; break } } }
+    if !hit { return 0 }
+    let used: std.BTreeSet<u64> = std.BTreeSet.new()
+    note_pin_salts(text, mut used)
+    for e in plan.rename_list { note_pin_salts(e.to, mut used) }
+    for k in names.bindings.keys_view() { note_pin_salts(k, mut used) }
+    for k in names.prelude.keys_view() { note_pin_salts(k, mut used) }
+    loop (salt: u64 = 1) {
+        if !used.contains(salt) { break salt }
+        continue(salt + 1)
+    }
+}
+
+/// Ephemeral in-memory handle for pinned `SelfRef` sites; rewritten back to `DefRef.SelfRef`
+/// before encoding and never persisted or returned.
+priv fn fresh_self_hash(plan: Migration.Plan, names: blood.Names, remap: Map<blood.Hash, blood.Hash>) -> blood.Hash {
+    let m = std.u64.MAX
+    let used: std.BTreeSet<u64> = std.BTreeSet.new()
+    for h in names.bindings.values_view() { if h.b == m && h.c == m && h.d == m { let _ = used.insert(h.a) } }
+    for h in remap.values_view() { if h.b == m && h.c == m && h.d == m { let _ = used.insert(h.a) } }
+    for e in plan.rename_list { if e.target.b == m && e.target.c == m && e.target.d == m { let _ = used.insert(e.target.a) } }
+    loop (a: u64 = 1) {
+        if !used.contains(a) { break blood.Hash { a, b: m, c: m, d: m } }
+        continue(a + 1)
+    }
+}
+
+/// Build an unshadowed alias preserving bare vs dotted shape and `nominal_spelling`/`pat_bare_name`
+/// case class (digits in `kind` keep `RWPIN` free of lowercase bytes).
+priv fn pin_key_for(salt: u64, ri: u64, leaf: str, dotted: bool, self_ref: bool) -> str {
+    let kind = if self_ref { "1" } else { "0" }
+    if dotted { return "rwpin${salt}_q${kind}_${ri}.${leaf}" }
+    let head = if blood.resolve.nominal_spelling(leaf, "a") { "Rwpin" }
+        else if blood.pat_bare_name(leaf) { "RWPIN" }
+        else { "rwpin" }
+    "${head}${salt}_${kind}_${ri}"
+}
+
+priv fn bind_recheck_pins(
+    plan: Migration.Plan, text: str, candidates: [CandidateEdit], to_pin: [u64],
+    remap: Map<blood.Hash, blood.Hash>, mut names: blood.Names,
+) -> (Map<u64, str>, Option<blood.Hash>) {
+    let salt = fresh_pin_salt(plan, text, names)
+    let need_self = for ci in to_pin { if candidates[ci].self_ref { break true } } else { false }
+    let self_pin: Option<blood.Hash> = if need_self { .Some(fresh_self_hash(plan, names, remap)) } else { .None }
+    let sync_inv = names.by_hash.len() > 0
+    let pins: Map<u64, str> = Map.with_capacity(to_pin.len())
+    for ci in to_pin {
+        let c = candidates[ci]
+        let e = plan.rename_list[c.rule_idx]
+        let leaf = e.from_segs[e.from_segs.len() - 1]
+        let key = pin_key_for(salt, c.rule_idx, leaf, text[c.lo..c.hi].contains("."), c.self_ref)
+        let spell = blood.print.escape_path(key)
+        let target = if c.self_ref { self_pin ?? e.target } else { e.target }
+        if !names.bindings.contains(key) {
+            if sync_inv { names.bind(key, target) } else { names.bindings.insert(key, target) }
+        }
+        let after = if c.ref_offset > 0 { "${c.full_after[0..c.ref_offset]}$spell" } else { spell }
+        pins.insert(ci, after)
+    }
+    (pins, self_pin)
+}
+
+priv fn reverted_ref_ok(by_lo: Map<u64, Vec<RecordedRef>>, active: [ActiveSpan], c: CandidateEdit, want: blood.Hash) -> bool {
+    let .Some((lo, hi)) = shift_untouched_span(active, c.lo, c.hi) else { return false }
+    let .Some(list) = by_lo.get_view(lo) else { return false }
+    for r in list.view_of() {
+        if !r.opaque && r.hi == hi && r.self_ref == c.self_ref && r.role == c.role && (c.self_ref || r.target == want) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn restore_self_pin(mut d: blood.Def, sh: blood.Hash) {
+    for j in 0..d.refs.len() {
+        if d.refs[j] is .External { slot } && slot.to_u64() < d.slots.len() && d.slots[slot.to_u64()].target == sh {
+            d.refs[j] = .SelfRef
+        }
+    }
+}
+
+priv fn project_recheck_names(
+    plan: Migration.Plan, tree: blood.Surface, item_count: u64, scope: SpliceScope,
+    project: blood.Surface -> (blood.Names, Vec<Option<blood.Hash>>),
+) -> (blood.Names, Vec<Option<blood.Hash>>) fails { Error } {
+    let (names, selfs) = project(tree)
+    if selfs.len() != item_count {
+        fail Error { kind: .Resolve, message: "post-stage name projection returned misaligned item targets" }
+    }
+    if scope is .UnshiftedMoves { overlay_external_moves(plan, mut names) }
+    (names, selfs)
+}
+
+/// Re-resolve only `pending` items with edits restricted to `scope` (`.LocalMoves` omits the
+/// external overlay). Any reverted already-verified `.Ref` edit whose old spelling gets shadowed,
+/// overlaid, or rejected is re-resolved once via a fresh unshadowed alias bound to its original
+/// target (leaving unrecorded references at their real spellings so true captures still fail).
+priv fn recheck_def_scope(
+    plan: Migration.Plan, remap: Map<blood.Hash, blood.Hash>, text: str, unit: Migration.Unit,
+    orig_items: [OrigItem], candidates: [CandidateEdit], pending: [DefRecheck], scope: SpliceScope,
+    mut session: Option<blood.resolve.Session>, project: blood.Surface -> (blood.Names, Vec<Option<blood.Hash>>),
+) -> Vec<bool> fails { Error } {
+    let matched: Vec<bool> = [false for _ in 0..pending.len()]
+    let .Some((rev_text, active)) = splice_active(plan, text, candidates, scope, Map.new()) else { return matched }
+    let .Ok(tree) = (try parse_unit(rev_text, unit)) else { return matched }
+    if tree.items.len() != orig_items.len() { return matched }
+    let (names, selfs) = project_recheck_names(plan, tree, orig_items.len(), scope, project)?
+    let flags = active_item_flags(candidates, active.view_of())
+    let excl: Map<u64, Vec<u64>> = Map.new()
+    for ci in 0..candidates.len() {
+        let c = candidates[ci]
+        if !(c.state is .Dropped) && c.kind is .Ref && !is_scope_edit(plan.rename_list[c.rule_idx], scope) {
+            excl.push_entry(c.item, ci)
+        }
+    }
+    let to_pin: Vec<u64> = []
+    let retry: Vec<u64> = []
+    let active_session = open_recording_session(mut session, move names, unit)
+    let slot: Vec<blood.Surface> = [move tree]
+    for i in 0..pending.len() {
+        let item = pending[i].item
+        let before_pin = to_pin.len()
+        match move blood.resolve.resolve_session_item(mut active_session, mut slot, item.to_u32()) {
+            .Ok { pres } => {
+                if excl.get_view(item) is .Some(cis) {
+                    let refs = record_item_refs(rev_text, pres.draft.def, pres.ref_sites.view_of(), selfs[item])
+                    let by_lo: Map<u64, Vec<RecordedRef>> = Map.new()
+                    for r in refs { by_lo.push_entry(r.lo, r) }
+                    for ci in cis.view_of() {
+                        let c = candidates[ci]
+                        if !reverted_ref_ok(by_lo, active.view_of(), c, plan.rename_list[c.rule_idx].target) {
+                            to_pin.push(ci)
+                        }
+                    }
+                }
+                if to_pin.len() > before_pin {
+                    retry.push(i)
+                } else {
+                    let (hd, hr) = flags.get_cloned(item) ?? (false, false)
+                    matched[i] = def_matches_remapped(orig_items[item].def_bytes, mut pres.draft.def, remap, hd, hr)
+                }
+                recycle_presented(mut active_session, move pres)
+            }
+            .Rejected | .Unsupported => {
+                if excl.get_view(item) is .Some(cis) {
+                    for ci in cis.view_of() { to_pin.push(ci) }
+                    retry.push(i)
+                }
+            }
+        }
+    }
+    session = .Some(move active_session)
+    if retry.len() == 0 { return matched }
+
+    // Re-project from the unmutated reverted tree so original names (e.g. `std.test.expect`) stay
+    // in scope and fresh pin aliases never pull unrelated workspace bindings into `pin_names`.
+    let .Ok(rev_tree) = (try parse_unit(rev_text, unit)) else { return matched }
+    if rev_tree.items.len() != orig_items.len() { return matched }
+    let (pin_names, _) = project_recheck_names(plan, rev_tree, orig_items.len(), scope, project)?
+    let (pins, self_pin) = bind_recheck_pins(plan, text, candidates, to_pin.view_of(), remap, mut pin_names)
+    let .Some((pin_text, pin_active)) = splice_active(plan, text, candidates, scope, pins) else { return matched }
+    let .Ok(pin_tree) = (try parse_unit(pin_text, unit)) else { return matched }
+    if pin_tree.items.len() != orig_items.len() { return matched }
+    let pin_flags = active_item_flags(candidates, pin_active.view_of())
+    let pin_session = open_recording_session(mut session, move pin_names, unit)
+    let pin_slot: Vec<blood.Surface> = [move pin_tree]
+    for pi in retry {
+        let item = pending[pi].item
+        if blood.resolve.resolve_session_item(mut pin_session, mut pin_slot, item.to_u32()) is .Ok { pres } {
+            if self_pin is .Some(sh) { restore_self_pin(mut pres.draft.def, sh) }
+            let (hd, hr) = pin_flags.get_cloned(item) ?? (false, false)
+            matched[pi] = def_matches_remapped(orig_items[item].def_bytes, mut pres.draft.def, remap, hd, hr)
+            recycle_presented(mut pin_session, move pres)
+        }
+    }
+    session = .Some(move pin_session)
+    matched
+}
