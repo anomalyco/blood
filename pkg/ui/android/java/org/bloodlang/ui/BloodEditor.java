@@ -2,6 +2,8 @@ package org.bloodlang.ui;
 
 import android.graphics.Rect;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
+import android.os.Build;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -29,6 +31,7 @@ final class BloodEditor extends EditText {
     private float density;
     private int lastHeight;
     private int lastFace;
+    private int lastCaret;
     private float lastSize, lastLine;
 
     BloodEditor(BloodView owner) {
@@ -192,9 +195,20 @@ final class BloodEditor extends EditText {
         int keyboard = data.getInt(), enter = data.getInt() & 0x7fffffff;
         if (getCurrentTextColor() != color) setTextColor(color);
         int hintColor = data.getInt() | 0xff000000, length = data.getInt();
-        String hint = new String(bytes, 88, length, StandardCharsets.UTF_8);
+        int caretColor = data.getInt();
+        String hint = new String(bytes, 92, length, StandardCharsets.UTF_8);
         if (getCurrentHintTextColor() != hintColor) setHintTextColor(hintColor);
         if (!android.text.TextUtils.equals(getHint(), hint)) setHint(hint);
+        if (caretColor != lastCaret && Build.VERSION.SDK_INT >= 29) {
+            Drawable cursor = getTextCursorDrawable();
+            if (cursor != null) {
+                cursor = cursor.mutate();
+                if (caretColor == 0) cursor.setTintList(null);
+                else cursor.setTint(caretColor);
+                setTextCursorDrawable(cursor);
+            }
+            lastCaret = caretColor;
+        }
         boolean changed = field != id || keyboard != kind || action != enter;
         // An echo, even one several frames old, must never reset the live Editable.
         if (!changed && revision == version) {
@@ -210,7 +224,7 @@ final class BloodEditor extends EditText {
         action = enter;
         BaseInputConnection.removeComposingSpans(getText());
         configure(face, size, line, font);
-        int start = 88 + length;
+        int start = 92 + length;
         setText(new String(bytes, start, bytes.length - start, StandardCharsets.UTF_8));
         setSelection(new String(bytes, start, anchor, StandardCharsets.UTF_8).length(),
                 new String(bytes, start, caret, StandardCharsets.UTF_8).length());
