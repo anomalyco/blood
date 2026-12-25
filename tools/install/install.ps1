@@ -692,6 +692,48 @@ function Test-BloodStdStoreOwnedDirRelPath {
     return $false
 }
 
+function Get-BloodOrphanDirTombstonePath {
+    <#
+    .SYNOPSIS
+        Chooses a tombstone path for a retired owned directory within the legacy
+        247-character Win32 directory-path limit (below MAX_PATH 260 and the
+        255-character NTFS component limit) so deferred manifest entries stay
+        readable by Path.GetFullPath and Test-Path when LongPathsEnabled is 0.
+        Prefers the original leaf in ParentDir, then a short '.d.old-<Stamp>'
+        leaf in ParentDir, then the first directory in FallbackDirs that fits
+        (or the shortest candidate if every directory already exceeds 247 chars).
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$ParentDir,
+        [Parameter(Mandatory = $true)][string]$LeafName,
+        [Parameter(Mandatory = $true)][string]$Stamp,
+        [string[]]$FallbackDirs = @()
+    )
+
+    $maxPathLen = 247
+    $parentPrefix = $ParentDir.TrimEnd('\') + '\'
+    $fullName = ".$LeafName.old-$Stamp"
+    if (($parentPrefix.Length + $fullName.Length) -le $maxPathLen) {
+        return ($parentPrefix + $fullName)
+    }
+    $shortName = ".d.old-$Stamp"
+    $best = $parentPrefix + $shortName
+    if ($best.Length -le $maxPathLen) {
+        return $best
+    }
+    foreach ($fb in $FallbackDirs) {
+        if ([string]::IsNullOrWhiteSpace($fb)) { continue }
+        $candPath = $fb.TrimEnd('\') + '\' + $shortName
+        if ($candPath.Length -le $maxPathLen) {
+            return $candPath
+        }
+        if ($candPath.Length -lt $best.Length) {
+            $best = $candPath
+        }
+    }
+    return $best
+}
+
 function Test-BloodOwnedTombstoneItem {
     <#
     .SYNOPSIS
@@ -2504,12 +2546,18 @@ function Invoke-BloodInstall {
                 $oTombExt = ""
                 try {
                     Assert-BloodOwnedPathChainSafe -Root $resolvedRoot -Path $cand.Full
-                    $oTomb = Join-Path $oParent (".$oLeaf.old-$ts")
+                    # Fallback parents are already-verified non-reparse ancestors of $cand.Full.
+                    $oFallbackDirs = if ($cand.Rel.StartsWith("share\blood\", [System.StringComparison]::OrdinalIgnoreCase)) {
+                        @($liveShareBloodDir, $resolvedRoot)
+                    } else {
+                        @($resolvedRoot)
+                    }
+                    $oTomb = Get-BloodOrphanDirTombstonePath -ParentDir $oParent -LeafName $oLeaf -Stamp $ts -FallbackDirs $oFallbackDirs
                     $oTombExt = ConvertTo-BloodExtendedPath -Path $oTomb
                     for ($attempt = 0; $attempt -lt 16; $attempt++) {
                         if ($null -eq (Get-BloodAttributesOrNull -Path $oTombExt)) { break }
                         $altTs = [DateTime]::UtcNow.ToString("yyyyMMddTHHmmssfffZ") + "-" + ([guid]::NewGuid().ToString('N').Substring(0, 6))
-                        $oTomb = Join-Path $oParent (".$oLeaf.old-$altTs")
+                        $oTomb = Get-BloodOrphanDirTombstonePath -ParentDir $oParent -LeafName $oLeaf -Stamp $altTs -FallbackDirs $oFallbackDirs
                         $oTombExt = ConvertTo-BloodExtendedPath -Path $oTomb
                     }
                     [System.IO.Directory]::Move($orphanDirExt, $oTombExt)

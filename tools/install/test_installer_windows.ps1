@@ -802,6 +802,27 @@ public static class BloodInstallerTestSparse {
     Assert-True (-not (Test-BloodStdStoreOwnedDirRelPath -RelativePath "share\blood\migrations")) "Std-store owned-dir classifier rejects share\blood\migrations"
     Assert-True (-not (Test-BloodStdStoreOwnedDirRelPath -RelativePath "share\blood\std-store-notes")) "Std-store owned-dir classifier rejects non-owned std-store-notes"
     Assert-True (-not (Test-BloodStdStoreOwnedDirRelPath -RelativePath "share\blood")) "Std-store owned-dir classifier rejects share\blood parent"
+    $tombStamp = "20261212T010203456Z-abcdef"
+    Assert-True ((Get-BloodOrphanDirTombstonePath -ParentDir "C:\b\extra" -LeafName "old-out" -Stamp $tombStamp -FallbackDirs @("C:\b")) -eq "C:\b\extra\.old-out.old-$tombStamp") "Orphan dir tombstone keeps original leaf when within 247 chars"
+    $exact247Leaf = "x" * (247 - 3 - 1 - 5 - $tombStamp.Length)
+    $exact247Tomb = Get-BloodOrphanDirTombstonePath -ParentDir "C:\" -LeafName $exact247Leaf -Stamp $tombStamp -FallbackDirs @("C:\")
+    Assert-True ($exact247Tomb.Length -eq 247 -and $exact247Tomb -eq "C:\.$exact247Leaf.old-$tombStamp") "Orphan dir tombstone keeps original leaf at exact 247-char boundary on drive root"
+    $over247Tomb = Get-BloodOrphanDirTombstonePath -ParentDir "C:\" -LeafName ($exact247Leaf + "x") -Stamp $tombStamp -FallbackDirs @("C:\")
+    Assert-True ($over247Tomb -eq "C:\.d.old-$tombStamp") "Orphan dir tombstone shortens leaf in same parent at 248 chars without double backslash"
+    $over255LeafTomb = Get-BloodOrphanDirTombstonePath -ParentDir "C:\b" -LeafName ("y" * 230) -Stamp $tombStamp -FallbackDirs @("C:\b")
+    Assert-True ($over255LeafTomb -eq "C:\b\.d.old-$tombStamp") "Orphan dir tombstone shortens leaf whose naive tombstone exceeds 255-char NTFS segment limit"
+    $deepShareParent = "C:\b\share\blood\" + ("p" * 205)
+    Assert-True ((Get-BloodOrphanDirTombstonePath -ParentDir $deepShareParent -LeafName "c" -Stamp $tombStamp -FallbackDirs @("C:\b\share\blood", "C:\b")) -eq "C:\b\share\blood\.d.old-$tombStamp") "Orphan dir tombstone falls back to share\blood when parent is too deep"
+    $root197 = "C:\" + ("r" * 194)
+    $root197Share = "$root197\share\blood"
+    $root197Tomb = Get-BloodOrphanDirTombstonePath -ParentDir "$root197Share\pppppppppppppppp" -LeafName "c" -Stamp $tombStamp -FallbackDirs @($root197Share, $root197)
+    Assert-True ($root197Tomb -eq "$root197Share\.d.old-$tombStamp" -and $root197Tomb.Length -le 247) "Orphan dir tombstone fits inside share\blood for 197-char install root"
+    $root205 = "C:\" + ("r" * 202)
+    $root205Tomb = Get-BloodOrphanDirTombstonePath -ParentDir "$root205\share\blood\sub" -LeafName "c" -Stamp $tombStamp -FallbackDirs @("$root205\share\blood", $root205)
+    Assert-True ($root205Tomb -eq "$root205\.d.old-$tombStamp" -and $root205Tomb.Length -le 247) "Orphan dir tombstone falls back to install root when share\blood exceeds 247 chars"
+    $uncRoot = "\\server\share\blood"
+    $uncDeep = "$uncRoot\" + ("u" * 200)
+    Assert-True ((Get-BloodOrphanDirTombstonePath -ParentDir $uncDeep -LeafName "c" -Stamp $tombStamp -FallbackDirs @($uncRoot)) -eq "$uncRoot\.d.old-$tombStamp") "Orphan dir tombstone preserves UNC fallback path cleanly"
     Assert-True (Test-BloodOwnedTombstoneItem -Name ".blood.old-20261212T010203456Z-abcdef.exe" -IsDirectory $false -Scope "bin" -OwnedFiles @("bin\blood.exe")) "Tombstone classifier accepts owned bin\blood.exe tombstone"
     Assert-True (Test-BloodOwnedTombstoneItem -Name ".LICENSE.old-20261212T010203456Z-abcdef" -IsDirectory $false -Scope "root" -OwnedFiles @("LICENSE")) "Tombstone classifier accepts extensionless owned root tombstone"
     Assert-True (-not (Test-BloodOwnedTombstoneItem -Name ".notes.old-draft" -IsDirectory $true -Scope "root" -OwnedFiles @("LICENSE"))) "Tombstone classifier rejects unowned .notes.old-draft dir"
@@ -3225,7 +3246,7 @@ function Remove-BloodFileNonRecursive {
     $legacyOwnRun = Invoke-PwshSubprocess -Arguments @("-File", $installScript, "-ArchivePath", $pkg2.ArchivePath, "-ChecksumsPath", $pkg2.ChecksumsPath, "-InstallRoot", $badOwnRoot, "-NoPathUpdate", "-SkipDoctor")
     Assert-True ($legacyOwnRun.ExitCode -eq 0 -and -not (Test-Path -LiteralPath $legacyDropDir)) "Valid prior Blood manifest without schema_version is still accepted for orphan cleanup"
 
-    # Regression (#3048 R2): near-MAX_PATH prior owned_dirs whose tombstone exceeds 260 chars
+    # Regression (#3048 R2): near-MAX_PATH prior owned_dirs whose naive tombstone exceeds 260 chars
     # retires cleanly without PathTooLongException in Windows PowerShell 5.1 (LongPathsEnabled=0).
     $longOwnRoot = Join-Path $WorkDir "long-own"
     Assert-True ((Invoke-PwshSubprocess -Arguments @("-File", $installScript, "-ArchivePath", $pkg1.ArchivePath, "-ChecksumsPath", $pkg1.ChecksumsPath, "-InstallRoot", $longOwnRoot, "-NoPathUpdate", "-SkipDoctor")).ExitCode -eq 0) "Near-MAX_PATH orphan base install exits 0"
@@ -3294,6 +3315,171 @@ function Remove-BloodPathForce {
     if ($deferUn.ExitCode -ne 0) { Write-Host "DEFER UNINSTALL STDOUT: $($deferUn.Stdout)"; Write-Host "DEFER UNINSTALL STDERR: $($deferUn.Stderr)" }
     Assert-True ($deferUn.ExitCode -eq 0) "Uninstall succeeds after deferred directory tombstones outside share\blood\"
     Assert-True ((@(Get-ChildItem -LiteralPath (Join-Path $deferTombRoot "extra") -Force -ErrorAction SilentlyContinue).Count -eq 0) -and (@(Get-ChildItem -LiteralPath (Join-Path $deferTombRoot "share\blood-other") -Force -ErrorAction SilentlyContinue).Count -eq 0) -and (-not (Test-Path -LiteralPath (Join-Path $deferTombRoot "share\blood")))) "Uninstall removed all three deferred directory tombstones"
+
+    # Regression (#3048 R3): combine near-MAX_PATH prior owned_dirs (both long-leaf and
+    # deep-parent short-leaf, inside and outside share\blood\, plus a 255-char entry that
+    # collides on the root fallback parent and >260-char nested files) with a simulated
+    # Remove-BloodPathForce failure. Verify upgrade 1 keeps every deferred tombstone readable
+    # (<= 247 chars) in the manifest without failing or dropping it in step 7/9, and that both
+    # a subsequent uninstall.ps1 and a subsequent upgrade 2 remove all deferred tombstones.
+    $longDeferDriver = Join-Path $WorkDir "long-defer-tombstone-driver.ps1"
+    $longDeferDriverSrc = @'
+param([string]$ScriptPath, [string]$ZipPath, [string]$SumsPath, [string]$TargetRoot)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+. $ScriptPath
+if ([string]::IsNullOrWhiteSpace($ZipPath) -or [string]::IsNullOrWhiteSpace($SumsPath) -or [string]::IsNullOrWhiteSpace($TargetRoot)) {
+    throw "long-defer-tombstone driver requires non-empty ZipPath, SumsPath, and TargetRoot."
+}
+$script:OrigRemoveBloodPathForce = (Get-Item function:Remove-BloodPathForce).ScriptBlock
+function Remove-BloodPathForce {
+    param([Parameter(Mandatory = $true)][string]$Root, [AllowNull()][AllowEmptyString()][string]$Path)
+    if ($null -ne $Path -and $Path -match '\\\.(d|b+|c|e)\.old-') {
+        throw (New-Object System.IO.IOException "simulated locked long tombstone: $Path")
+    }
+    & $script:OrigRemoveBloodPathForce -Root $Root -Path $Path
+}
+[void](Invoke-BloodInstall -ArchivePath $ZipPath -ChecksumsPath $SumsPath -InstallRoot $TargetRoot -NoPathUpdate -SkipDoctor)
+'@
+    [System.IO.File]::WriteAllText($longDeferDriver, $longDeferDriverSrc, $utf8NoBom3048)
+
+    $findOldEntriesExtended = {
+        param([string]$ScanRoot)
+        $found = New-Object 'System.Collections.Generic.List[string]'
+        $scanRootExt = ConvertTo-BloodExtendedPath -Path $ScanRoot
+        if ($null -eq (Get-BloodAttributesOrNull -Path $scanRootExt)) { return @() }
+        $stack = New-Object 'System.Collections.Generic.Stack[string]'
+        $stack.Push($scanRootExt)
+        while ($stack.Count -gt 0) {
+            $cur = $stack.Pop()
+            foreach ($entry in [System.IO.Directory]::GetFileSystemEntries($cur)) {
+                $entryExt = if ($entry.StartsWith('\\?\')) { $entry } else { ConvertTo-BloodExtendedPath -Path $entry }
+                $name = $entryExt.Substring($entryExt.LastIndexOf('\') + 1)
+                if ($name.IndexOf('.old-', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    $found.Add($entryExt)
+                }
+                $attrs = [System.IO.File]::GetAttributes($entryExt)
+                if ((($attrs -band [System.IO.FileAttributes]::Directory) -ne 0) -and (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)) {
+                    $stack.Push($entryExt)
+                }
+            }
+        }
+        return @($found)
+    }
+
+    $longDeferProbeRoot = Join-Path $WorkDir "ld-un"
+    $longDeferInPrefixLen = $longDeferProbeRoot.Length + 1 + "share\blood\".Length
+    $longDeferInRem = 238 - $longDeferInPrefixLen
+    $longDeferCanFit = ($longDeferInRem -ge 28 -and $longDeferInRem -le 220)
+    Assert-True $longDeferCanFit "Long deferred tombstone regression requires fixture root length 5..197 (got $($longDeferProbeRoot.Length))"
+    if ($longDeferCanFit) {
+        $longDeferOutPrefixLen = $longDeferProbeRoot.Length + 1 + "extra\".Length
+        $longDeferOutRem = 238 - $longDeferOutPrefixLen
+        $longDeferOutRem255 = 255 - $longDeferOutPrefixLen
+
+        $inLeafSeg1 = [Math]::Min([int]($longDeferInRem / 2), 213 - $longDeferInPrefixLen)
+        $inLeafSeg2 = $longDeferInRem - 1 - $inLeafSeg1
+        $inLongLeafParentRel = "share\blood\" + ("a" * $inLeafSeg1)
+        $inLongLeafRel = $inLongLeafParentRel + "\" + ("b" * $inLeafSeg2)
+
+        $inDeepSeg1 = [int](($longDeferInRem - 3) / 2)
+        $inDeepSeg2 = ($longDeferInRem - 3) - $inDeepSeg1
+        $inDeepRel = "share\blood\" + ("p" * $inDeepSeg1) + "\" + ("q" * $inDeepSeg2) + "\c"
+
+        $outLeafSeg1 = [Math]::Min([int]($longDeferOutRem / 2), 213 - $longDeferOutPrefixLen)
+        $outLeafSeg2 = $longDeferOutRem - 1 - $outLeafSeg1
+        $outLongLeafParentRel = "extra\" + ("a" * $outLeafSeg1)
+        $outLongLeafRel = $outLongLeafParentRel + "\" + ("b" * $outLeafSeg2)
+
+        $outDeepSeg1 = [int](($longDeferOutRem - 3) / 2)
+        $outDeepSeg2 = ($longDeferOutRem - 3) - $outDeepSeg1
+        $outDeepRel = "extra\" + ("p" * $outDeepSeg1) + "\" + ("q" * $outDeepSeg2) + "\c"
+
+        $outDeep2Seg1 = [int](($longDeferOutRem255 - 3) / 2)
+        $outDeep2Seg2 = ($longDeferOutRem255 - 3) - $outDeep2Seg1
+        $outDeep2Rel = "extra\" + ("r" * $outDeep2Seg1) + "\" + ("s" * $outDeep2Seg2) + "\e"
+
+        $longDeferRels = @($inLongLeafRel, $inDeepRel, $outLongLeafRel, $outDeepRel, $outDeep2Rel)
+        $deepNestedName = ("n" * 100) + ".txt"
+
+        foreach ($ldMode in @("un", "up")) {
+            $ldRoot = Join-Path $WorkDir "ld-$ldMode"
+            try {
+                Assert-True ((Invoke-PwshSubprocess -Arguments @("-File", $installScript, "-ArchivePath", $pkg1.ArchivePath, "-ChecksumsPath", $pkg1.ChecksumsPath, "-InstallRoot", $ldRoot, "-NoPathUpdate", "-SkipDoctor")).ExitCode -eq 0) "Long deferred tombstone ($ldMode) base install exits 0"
+                foreach ($ldRel in $longDeferRels) {
+                    $ldFull = Join-Path $ldRoot $ldRel
+                    $ldExt = ConvertTo-BloodExtendedPath -Path $ldFull
+                    [void][System.IO.Directory]::CreateDirectory($ldExt)
+                    [System.IO.File]::WriteAllText(($ldExt + "\" + $deepNestedName), "deep-locked`n")
+                }
+                Assert-True (((Join-Path $ldRoot $inLongLeafRel).Length -eq 238) -and ((Join-Path $ldRoot $inDeepRel).Length -eq 238) -and ((Join-Path $ldRoot $outLongLeafRel).Length -eq 238) -and ((Join-Path $ldRoot $outDeepRel).Length -eq 238) -and ((Join-Path $ldRoot $outDeep2Rel).Length -eq 255)) "Long deferred tombstone ($ldMode) fixtures have expected 238/255-char lengths"
+                $ldMp = Join-Path $ldRoot ".blood-install-manifest.json"
+                $ldM = [System.IO.File]::ReadAllText($ldMp) | ConvertFrom-Json
+                $ldM.owned_dirs = @($ldM.owned_dirs) + $longDeferRels
+                [System.IO.File]::WriteAllText($ldMp, ($ldM | ConvertTo-Json -Depth 4), $utf8NoBom3048)
+
+                $ldUp1 = Invoke-PwshSubprocess -Arguments @("-File", $longDeferDriver, "-ScriptPath", $installScript, "-ZipPath", $pkg2.ArchivePath, "-SumsPath", $pkg2.ChecksumsPath, "-TargetRoot", $ldRoot)
+                if ($ldUp1.ExitCode -ne 0) { Write-Host "LONG DEFER UP1 ($ldMode) STDOUT: $($ldUp1.Stdout)"; Write-Host "LONG DEFER UP1 ($ldMode) STDERR: $($ldUp1.Stderr)" }
+                Assert-True ($ldUp1.ExitCode -eq 0) "Long deferred tombstone ($ldMode) upgrade 1 exits 0"
+
+                foreach ($ldRel in $longDeferRels) {
+                    $ldExt = ConvertTo-BloodExtendedPath -Path (Join-Path $ldRoot $ldRel)
+                    Assert-True ($null -eq (Get-BloodAttributesOrNull -Path $ldExt)) "Long deferred tombstone ($ldMode) moved original dir '$ldRel'"
+                }
+
+                $ldAfterM = [System.IO.File]::ReadAllText($ldMp) | ConvertFrom-Json
+                $ldAfterDirs = @($ldAfterM.owned_dirs)
+                $ldAfterTombs = @($ldAfterM.owned_tombstones)
+                $ldInSame = @($ldAfterTombs | Where-Object { $_ -like "$inLongLeafParentRel\.d.old-*" })
+                $ldInReloc = @($ldAfterTombs | Where-Object { $_ -match '^share\\blood\\\.d\.old-' })
+                $ldOutSame = @($ldAfterDirs | Where-Object { $_ -like "$outLongLeafParentRel\.d.old-*" })
+                $ldOutReloc = @($ldAfterDirs | Where-Object { $_ -match '^\.d\.old-' })
+                Assert-True ($ldInSame.Count -eq 1) "Long deferred tombstone ($ldMode) records shortened share\blood long-leaf in owned_tombstones"
+                Assert-True ($ldInReloc.Count -eq 1) "Long deferred tombstone ($ldMode) records relocated share\blood deep-parent in owned_tombstones"
+                Assert-True ($ldOutSame.Count -eq 1) "Long deferred tombstone ($ldMode) records shortened outside long-leaf in owned_dirs"
+                Assert-True ($ldOutReloc.Count -eq 2 -and $ldOutReloc[0] -ne $ldOutReloc[1]) "Long deferred tombstone ($ldMode) records two distinct relocated root tombstones in owned_dirs"
+                Assert-True (@($ldAfterTombs | Where-Object { $_ -notlike 'share\blood\*' -and $_ -like '*.d.old-*' }).Count -eq 0) "Long deferred tombstone ($ldMode) keeps outside dir tombstones out of owned_tombstones"
+                Assert-True (@($ldAfterDirs | Where-Object { $_ -like 'share\blood\*' -and $_ -like '*.d.old-*' }).Count -eq 0) "Long deferred tombstone ($ldMode) keeps share\blood dir tombstones out of owned_dirs"
+
+                $ldRecorded = @($ldInSame + $ldInReloc + $ldOutSame + $ldOutReloc)
+                foreach ($recRel in $ldRecorded) {
+                    $recFull = [System.IO.Path]::GetFullPath((Join-Path $ldRoot $recRel))
+                    $recExt = ConvertTo-BloodExtendedPath -Path $recFull
+                    Assert-True ($recFull.Length -le 247) "Long deferred tombstone ($ldMode) '$recRel' stays <= 247 chars (got $($recFull.Length))"
+                    Assert-True ((Test-Path -LiteralPath $recFull) -and ($null -ne (Get-BloodAttributesOrNull -Path ($recExt + "\" + $deepNestedName)))) "Long deferred tombstone ($ldMode) '$recRel' is readable via Test-Path and retains nested file"
+                }
+
+                if ($ldMode -eq "un") {
+                    $ldUn = Invoke-PwshSubprocess -Arguments @("-File", (Join-Path $ldRoot "uninstall.ps1"), "-InstallRoot", $ldRoot, "-NoPathUpdate")
+                    if ($ldUn.ExitCode -ne 0) { Write-Host "LONG DEFER UN STDOUT: $($ldUn.Stdout)"; Write-Host "LONG DEFER UN STDERR: $($ldUn.Stderr)" }
+                    Assert-True ($ldUn.ExitCode -eq 0) "Long deferred tombstone uninstall exits 0"
+                    foreach ($recRel in $ldRecorded) {
+                        $recExt = ConvertTo-BloodExtendedPath -Path (Join-Path $ldRoot $recRel)
+                        Assert-True ($null -eq (Get-BloodAttributesOrNull -Path $recExt)) "Long deferred tombstone uninstall removed '$recRel'"
+                    }
+                    Assert-True (-not (Test-Path -LiteralPath $ldMp) -and -not (Test-Path -LiteralPath (Join-Path $ldRoot "uninstall.ps1"))) "Long deferred tombstone uninstall removed manifest and uninstall.ps1"
+                    $ldLeftovers = @(& $findOldEntriesExtended $ldRoot)
+                    Assert-True ($ldLeftovers.Count -eq 0) "Long deferred tombstone uninstall left zero .old-* entries"
+                } else {
+                    $ldUp2 = Invoke-PwshSubprocess -Arguments @("-File", $installScript, "-ArchivePath", $pkg2.ArchivePath, "-ChecksumsPath", $pkg2.ChecksumsPath, "-InstallRoot", $ldRoot, "-NoPathUpdate", "-SkipDoctor")
+                    if ($ldUp2.ExitCode -ne 0) { Write-Host "LONG DEFER UP2 STDOUT: $($ldUp2.Stdout)"; Write-Host "LONG DEFER UP2 STDERR: $($ldUp2.Stderr)" }
+                    Assert-True ($ldUp2.ExitCode -eq 0) "Long deferred tombstone upgrade 2 exits 0"
+                    foreach ($recRel in $ldRecorded) {
+                        $recExt = ConvertTo-BloodExtendedPath -Path (Join-Path $ldRoot $recRel)
+                        Assert-True ($null -eq (Get-BloodAttributesOrNull -Path $recExt)) "Long deferred tombstone upgrade 2 removed '$recRel'"
+                    }
+                    $ldUp2M = [System.IO.File]::ReadAllText($ldMp) | ConvertFrom-Json
+                    Assert-True ((@($ldUp2M.owned_dirs | Where-Object { $_ -like '*.old-*' }).Count -eq 0) -and (@($ldUp2M.owned_tombstones | Where-Object { $_ -like '*.old-*' }).Count -eq 0)) "Long deferred tombstone upgrade 2 pruned all deferred tombstones from manifest"
+                    $ldLeftovers = @(& $findOldEntriesExtended $ldRoot)
+                    Assert-True ($ldLeftovers.Count -eq 0) "Long deferred tombstone upgrade 2 left zero .old-* entries"
+                }
+            } finally {
+                if (Test-Path -LiteralPath $ldRoot) {
+                    Remove-BloodPathForce -Root $WorkDir -Path $ldRoot
+                }
+            }
+        }
+    }
 
     # Partial drop: archive with skill only drops migrations and keeps updated skill
     $skillOnlyDist = Join-Path $WorkDir "dist-skill-only"
