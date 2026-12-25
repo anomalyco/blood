@@ -248,7 +248,18 @@ test "wait_register stops once a source or concurrent cancel claims the waiter" 
         assert s.rows[sa].armed && !s.rows[sb].armed && !s.rows[sc].armed;
         assert std.rt.atomic_load_at<u32>(claim_a, Ordering.Acquire) == wait_tag(0u64);
         // Pre-claimed wait_block returns immediately, and wait_teardown clears only 0..armed_end.
-        wait_block(s, claim_a, .None, 0u64, .None);
+        let empty_scan = WaitScan {
+            ready: .None,
+            live: 3,
+            io: false,
+            futexy: true,
+            due_i: 0,
+            due: .None,
+            has_now: false,
+            now: 0,
+        }
+        let (pre_reason, pre_served) = wait_block(s, claim_a, .None, .None, empty_scan)
+        assert pre_reason is .Claimed && pre_served == 0
         wait_teardown(mut s, srcs.view_of(), armed_end, firing_a);
         assert !s.rows[sa].armed;
         // Pre-cancelled claim skips all registrations and returns 0.
@@ -273,7 +284,9 @@ test "a mixed backoff leaves an inbox signal pending until the scan chooses it" 
             assert wt_ready(mut s, 41)
             if early {
                 assert sig.signal()
-                assert wait_parked(mut s, sources, .Some(0), scan) is .NoWinner
+                let parked = wait_parked(mut s, sources, .None, .Some(WT_MS), scan)
+                assert parked.outcome is .NoWinner && parked.reason is .Claimed
+                assert parked.served_ns == 0 && wait_backoff_served_ns(parked, .Some(WT_MS)) == 0
                 assert !sig.signal()
             } else {
                 // Fire twice between linking and teardown, before the descriptor wins.
@@ -285,8 +298,9 @@ test "a mixed backoff leaves an inbox signal pending until the scan chooses it" 
                 let firing = s.core + WAIT_CORE_FIRING
                 wait_teardown(mut s, sources, end, firing)
             }
-            let count = io_slot_poll(mut s, .Some(0)) ?? WT_IOERR
-            assert count == 1
+            let poll = io_slot_poll(mut s, .Some(0)) ?? SlotPoll { events: WT_IOERR, end: .Woken }
+            assert poll.events == 1 && poll.end is .Ready
+            assert wait_poll_served_ns(poll.end, .Some(WT_MS)) == 0
             assert wt_wait(mut s, sources, .Some(0)) == 0
             assert wt_wait(mut s, [ib], .Some(0)) == 0
             assert wt_wait(mut s, [ib], .Some(0)) == WT_NONE
@@ -611,11 +625,39 @@ test "wait_any sleeps through an idle pipe and channel and wakes on send, close,
         let firing = s.core + WAIT_CORE_FIRING
         wait_teardown(mut s, [io, ib], end, firing)
         wait_poll_release(retained)
-        let late = io_slot_poll(mut s, .Some(0)) ?? WT_IOERR
-        assert late == 0
+        let late = io_slot_poll(mut s, .Some(0)) ?? SlotPoll { events: WT_IOERR, end: .TimedOut }
+        assert late.events == 0 && late.end is .Woken
+        assert wait_poll_served_ns(late.end, .Some(10 * WT_MS)) == 0
         assert s.events.len() == 1
         assert s.events[0].token == std.sys.WAKE_TOKEN
         assert wt_wait(mut s, [ib], .Some(0)) == 0
+        // A late wake also leaves `wait_mixed_poll` crediting 0 ns even when `claim` stays 0.
+        let retained2 = wait_poll_cell(mut s.poller)
+        assert retained2 != 0
+        wait_poll_wake(retained2)
+        let (mixed_events, mixed_served) =
+            wait_mixed_poll(
+                mut s,
+                [io, cs],
+                retained2,
+                .None,
+                .Some(50 * WT_MS),
+                .Some(WAIT_RECHECK_NS),
+            )
+            ?? (WT_IOERR, WT_IOERR)
+        assert mixed_events == 0 && mixed_served == 0
+        // A quiet system poll that runs its full bound reports `TimedOut` and credits that bound.
+        let saw_timeout = false
+        for _ in 0..4 {
+            let quiet = io_slot_poll(mut s, .Some(WT_MS))
+                ?? SlotPoll { events: WT_IOERR, end: .Woken }
+            if quiet.end is .Interrupted { continue }
+            assert quiet.events == 0 && quiet.end is .TimedOut
+            assert wait_poll_served_ns(quiet.end, .Some(WT_MS)) == WT_MS
+            saw_timeout = true
+            break
+        }
+        assert saw_timeout
         // The test provider rejects a system queue. Failure must also unlink every source.
         provide { std.sys.Poll.Test } {
             assert wt_wait(mut s, [io, cs, ib], .None) == WT_IOERR
@@ -1328,64 +1370,193 @@ test "wait_any uses Poll.batch_capacity for retry threshold, budget, and custom 
     }
 }
 
+priv layer InterruptedPoll: std.sys.Poll needs { std.sys.Poll } {
+    fn wait(
+        mut p: std.sys.Poller,
+        mut out: Vec<std.sys.PollEvent>,
+        _timeout_ns: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        out.clear()
+        std.sys.test_poll_set_interrupted(mut p, true)?
+        0
+    }
+    ..
+}
+
+test "wait_any credits only host-backed poll timeouts and completed mixed-backoff slices" {
+    // Poll completion classification: only `TimedOut` earns credit, capped at `poll_timeout_ms`.
+    assert wait_poll_served_ns(.Ready, .Some(WT_MS)) == 0
+    assert wait_poll_served_ns(.Woken, .Some(WT_MS)) == 0
+    assert wait_poll_served_ns(.Interrupted, .Some(WT_MS)) == 0
+    assert wait_poll_served_ns(.Cancelled, .Some(WT_MS)) == 0
+    assert wait_poll_served_ns(.Simulated, .Some(WT_MS)) == 0
+    assert wait_poll_served_ns(.TimedOut, .None) == 0
+    assert wait_poll_served_ns(.TimedOut, .Some(500)) == 500
+    assert wait_poll_served_ns(.TimedOut, .Some(std.u64.MAX)) == 2_147_483_647_000_000
+
+    // `Poll.Test` returns `Simulated` (never credited), an `EINTR` wrapper returns `Interrupted`,
+    // and a cancelled scope returns `Cancelled`. `PoolTasks` keeps this test on the native runner
+    // so the native mixed-backoff assertions below always execute (not skipped under VM fibers).
+    if chan_fibers_on() || std.os.target_os() == 3 { return }
+    provide { std.sys.Poll.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = IoSlot.new()
+        let fd = std.os.from_raw(43)
+        let io = wt_io(mut s, fd.borrow())
+        assert io.is_valid() && !s.poller.is_system()
+        let sim = io_slot_poll(mut s, .Some(10 * WT_MS))
+            ?? SlotPoll { events: WT_IOERR, end: .TimedOut }
+        assert sim.events == 0 && sim.end is .Simulated
+        assert wait_poll_served_ns(sim.end, .Some(10 * WT_MS)) == 0
+        provide { InterruptedPoll } {
+            let intr = io_slot_poll(mut s, .Some(10 * WT_MS))
+                ?? SlotPoll { events: WT_IOERR, end: .TimedOut }
+            assert intr.events == 0 && intr.end is .Interrupted
+            assert wait_poll_served_ns(intr.end, .Some(10 * WT_MS)) == 0
+        }
+        let cancelled = scope {
+            std.tasks.scope_token().cancel()
+            io_slot_poll(mut s, .Some(10 * WT_MS))
+                ?? SlotPoll { events: WT_IOERR, end: .TimedOut }
+        }
+        assert cancelled.events == 0 && cancelled.end is .Cancelled
+        assert wait_poll_served_ns(cancelled.end, .Some(10 * WT_MS)) == 0
+
+        // Mixed backoff distinguishes a source recheck, a completed relative slice, and a timer
+        // deadline reached during backoff (leaving the timer for the caller's ordered scan).
+        let ib = s.inbox()
+        let sig = wt_sig(s, ib)
+        let far = s.timer(wait_clock_ns() + 60 * WT_SEC)
+        let srcs: Vec<WaitSource> = [far, io, ib]
+        let scan = wait_scan_now(mut s, srcs, .None, false, 0)
+        assert scan.ready is .None && scan.io && scan.futexy
+        let timed = wait_parked(mut s, srcs, .None, .Some(WT_MS), scan)
+        assert timed.outcome is .NoWinner && timed.reason is .TimedOut
+        assert timed.served_ns == WT_MS
+        assert wait_backoff_served_ns(timed, .Some(60 * WT_SEC)) == WT_MS
+
+        // An already-signalled inbox claims immediately without crediting the backoff slice, even
+        // when an earlier-index timer is present.
+        assert sig.signal()
+        let woken = wait_parked(mut s, srcs, .None, .Some(WT_MS), scan)
+        assert woken.outcome is .NoWinner && woken.reason is .Claimed
+        assert wait_backoff_served_ns(woken, .Some(WT_MS)) == 0
+        assert wt_wait(mut s, [ib], .Some(0)) == 0
+
+        // A timer expiring inside mixed backoff returns `NoWinner` (for ordered scan) with
+        // `DeadlineReached` and credits the full remaining outer span.
+        let saw_deadline = false
+        for _ in 0..4 {
+            let due_at = wait_clock_ns() + 5 * WT_MS
+            assert s.set_timer(far, due_at)
+            let due_scan = wait_scan_now(mut s, srcs, .None, false, 0)
+            if due_scan.ready is .Some { continue }
+            let hit = wait_parked(mut s, srcs, .Some(due_at), .Some(50 * WT_MS), due_scan)
+            assert hit.outcome is .NoWinner && hit.reason is .DeadlineReached
+            assert wait_backoff_served_ns(hit, .Some(20 * WT_MS)) == 20 * WT_MS
+            saw_deadline = true
+            break
+        }
+        assert saw_deadline
+        sig.release()
+        assert wt_remove(mut s, io)
+        let _ = std.os.into_raw(move fd)
+        assert wt_close(move s)
+    }
+
+    // Backoff credit arithmetic for all three completion reasons.
+    let claimed = WaitPark { outcome: .NoWinner, reason: .Claimed, served_ns: 250 }
+    let timed_out = WaitPark { outcome: .NoWinner, reason: .TimedOut, served_ns: 1_000 }
+    let reached = WaitPark { outcome: .NoWinner, reason: .DeadlineReached, served_ns: 400 }
+    assert wait_backoff_served_ns(claimed, .Some(5_000)) == 250
+    assert wait_backoff_served_ns(timed_out, .Some(5_000)) == 1_000
+    assert wait_backoff_served_ns(reached, .Some(5_000)) == 5_000
+    assert wait_backoff_served_ns(reached, .None) == 400
+}
+
 test "wait_any deadline budget terminates on stalled, zero, backward, and recovering clocks" {
-    // Normal advancing clock tracks exact time until the absolute deadline.
+    // Normal advancing clock tracks exact time until the absolute deadline; `peek` does not charge.
     let until: u64 = 10_000
     let b0 = wait_budget_start(until - 1_000, 1_000)
-    let (b1, l1, n1) = wait_deadline_step(b0, until, 4_000, 0)
-    assert l1 == 6_000 && n1 == 0 && until - l1 == 4_000
-    let (_, l2, n2) = wait_deadline_step(b1, until, 10_000, 6_000)
-    assert l2 == 0 && n2 == 0
+    let p0 = wait_deadline_peek(b0)
+    assert p0.rem_ns == 9_000 && p0.step_ns == 9_000 && p0.nap_ns == 0
+    let d1 = wait_deadline_step(p0.budget, until, 4_000, 0)
+    assert d1.rem_ns == 6_000 && d1.step_ns == 6_000 && d1.nap_ns == 0
+    assert until - d1.rem_ns == 4_000
+    let d2 = wait_deadline_step(d1.budget, until, 10_000, 6_000)
+    assert d2.rem_ns == 0 && d2.step_ns == 0 && d2.nap_ns == 0
 
-    // Stalled and backward clocks debit served slices and advance `until - left` to `until` so
+    // Stalled and backward clocks debit served slices and advance `until - rem_ns` to `until` so
     // timers fire and deadlines expire without double-charging a later catch-up.
     let st0 = wait_budget_start(until - 1_000, 1_000)
-    let (st1, sl1, _) = wait_deadline_step(st0, until, 1_000, 0)
-    assert sl1 == 9_000
-    let (st2, sl2, _) = wait_deadline_step(st1, until, 1_000, 4_000)
-    assert sl2 == 5_000 && until - sl2 == 5_000
-    let (st3, sl3, _) = wait_deadline_step(st2, until, 0, 2_000)
-    assert sl3 == 3_000 && until - sl3 == 7_000
-    let (st4, sl4, _) = wait_deadline_step(st3, until, 7_000, 0)
-    assert sl4 == 3_000
-    let (_, sl5, _) = wait_deadline_step(st4, until, 1_000, 3_000)
-    assert sl5 == 0 && until - sl5 == until
+    let st1 = wait_deadline_step(st0, until, 1_000, 0)
+    assert st1.rem_ns == 9_000
+    let st2 = wait_deadline_step(st1.budget, until, 1_000, 4_000)
+    assert st2.rem_ns == 5_000 && until - st2.rem_ns == 5_000
+    let st3 = wait_deadline_step(st2.budget, until, 0, 2_000)
+    assert st3.rem_ns == 3_000 && until - st3.rem_ns == 7_000
+    let st4 = wait_deadline_step(st3.budget, until, 7_000, 0)
+    assert st4.rem_ns == 3_000
+    let st5 = wait_deadline_step(st4.budget, until, 1_000, 3_000)
+    assert st5.rem_ns == 0 && until - st5.rem_ns == until
 
     // Zero clock throughout drains a relative-from-zero deadline purely from served slices.
     let z0 = wait_budget_start(50_000, 0)
-    let (z1, zl1, _) = wait_deadline_step(z0, 50_000, 0, 20_000)
-    assert zl1 == 30_000
-    let (_, zl2, _) = wait_deadline_step(z1, 50_000, 0, 30_000)
-    assert zl2 == 0
+    assert !wait_budget_has_baseline(z0)
+    let z1 = wait_deadline_step(z0, 50_000, 0, 20_000)
+    assert z1.rem_ns == 30_000 && z1.step_ns == 30_000
+    let z2 = wait_deadline_step(z1.budget, 50_000, 0, 30_000)
+    assert z2.rem_ns == 0 && z2.step_ns == 0
 
-    // Transient zero at entry with a real absolute deadline re-seeds once the clock recovers.
-    let abs_until: u64 = 1_000_100_000
+    // Transient zero at entry with a real absolute deadline caps each park to `WAIT_IO_SLICE_NS`
+    // while the baseline is missing (never an uptime-length park), then re-seeds and unclamps once
+    // the clock recovers after a bounded slice.
+    let abs_until: u64 = 1_000_050_000_000
     let r0 = wait_budget_start(abs_until, 0)
-    let (r1, rl1, _) = wait_deadline_step(r0, abs_until, 1_000_030_000, 0)
-    assert rl1 == 70_000
-    let (r2, rl2, _) = wait_deadline_step(r1, abs_until, 1_000_050_000, 0)
-    assert rl2 == 50_000
-    let (_, rl3, _) = wait_deadline_step(r2, abs_until, 1_000_200_000, 0)
-    assert rl3 == 0
+    let rp = wait_deadline_peek(r0)
+    assert rp.rem_ns == abs_until && rp.step_ns == WAIT_IO_SLICE_NS
+    let r_still_zero = wait_deadline_step(rp.budget, abs_until, 0, WAIT_IO_SLICE_NS)
+    assert r_still_zero.rem_ns == abs_until - WAIT_IO_SLICE_NS
+    assert r_still_zero.step_ns == WAIT_IO_SLICE_NS
+    let r1 = wait_deadline_step(r_still_zero.budget, abs_until, 1_000_010_000_000, WAIT_IO_SLICE_NS)
+    assert wait_budget_has_baseline(r1.budget)
+    assert r1.rem_ns == 40_000_000 && r1.step_ns == 40_000_000
+    let r2 = wait_deadline_step(r1.budget, abs_until, 1_000_030_000_000, 0)
+    assert r2.rem_ns == 20_000_000 && r2.step_ns == 20_000_000
+    let r3 = wait_deadline_step(r2.budget, abs_until, 1_000_060_000_000, 0)
+    assert r3.rem_ns == 0 && r3.step_ns == 0
 
-    // Repeated zero-sleep returns on a stalled clock trigger bounded naps and drain to zero.
+    // Nested relative backoff stays bounded by `max_ns` on a transient zero in either direction.
+    let bo_zero = wait_block_budget(.Some(abs_until), .Some(WAIT_IO_SLICE_NS), 0)
+    assert wait_budget_rem(bo_zero) == WAIT_IO_SLICE_NS && !wait_budget_has_baseline(bo_zero)
+    let bo_rec = wait_deadline_step(bo_zero, abs_until, 1_000_000_000_000, 0)
+    assert bo_rec.rem_ns == WAIT_IO_SLICE_NS && wait_budget_has_baseline(bo_rec.budget)
+    let bo_untimed = wait_block_budget(.None, .Some(WAIT_IO_SLICE_NS), 0)
+    let bo_untimed_rec = wait_budget_charge(bo_untimed, 1_000_000_000_000, 0)
+    assert wait_budget_rem(bo_untimed_rec) == WAIT_IO_SLICE_NS
+    let bo_done = wait_budget_charge(bo_untimed_rec, 1_000_000_000_000, WAIT_IO_SLICE_NS)
+    assert wait_budget_rem(bo_done) == 0
+
+    // Repeated zero-sleep returns on a stalled clock trigger the first bounded nap on the 64th
+    // consecutive return (after an uncharged initial `peek`) and drain to zero.
     let nap_cap = std.rt.WAIT_FALLBACK_INIT_NS
     let storm_until = 5_000 + nap_cap + 25_000
-    let cur = wait_budget_start(storm_until - 5_000, 5_000)
+    let cur = wait_deadline_peek(wait_budget_start(storm_until - 5_000, 5_000)).budget
     let naps: u64 = 0
+    let first_nap_at: u64 = 0
     let slept: u64 = 0
     let iters: u64 = 0
     while iters < 300 {
-        let (next, left, nap) = wait_deadline_step(cur, storm_until, 5_000, slept)
-        cur = next
-        if left == 0 { break }
-        if nap != 0 {
+        let ds = wait_deadline_step(cur, storm_until, 5_000, slept)
+        cur = ds.budget
+        if ds.rem_ns == 0 { break }
+        iters += 1
+        if ds.nap_ns != 0 {
+            if first_nap_at == 0 { first_nap_at = iters }
             naps += 1
-            slept = nap
+            slept = ds.nap_ns
         } else {
             slept = 0
         }
-        iters += 1
     }
-    assert wait_budget_rem(cur) == 0 && naps == 2
+    assert wait_budget_rem(cur) == 0 && naps == 2 && first_nap_at == 64
 }
