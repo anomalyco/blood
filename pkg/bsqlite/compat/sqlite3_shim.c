@@ -2963,11 +2963,13 @@ BS_COLD static int bs_sync_dirty_meta_on_err(sqlite3_stmt *stmt, int32_t rc) {
         return 0;
     }
     /* Best-effort: bsqlite_stmt_info is read-only and does not touch the
-     * statement's recorded error info. On non-trap refresh failure, keep
-     * BS_META_DIRTY latched for retry and let the caller record rc. */
+     * statement's recorded error info (a failed info call transiently records
+     * on db before the caller records rc). Keep BS_META_DIRTY latched on
+     * failure; on success re-arm unconditionally because pre-step errors
+     * (such as BSQLITE_FILE_BUSY) can leave the statement ready. */
     (void)bs_refresh_stmt_meta_locked(stmt);
     if (stmt->db->trapped) return 1;
-    if (rc == BSQLITE_BUSY) bs_arm_meta_refresh(stmt);
+    bs_arm_meta_refresh(stmt);
     return 0;
 }
 

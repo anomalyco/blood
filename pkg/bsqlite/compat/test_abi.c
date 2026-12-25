@@ -3412,29 +3412,35 @@ int main(void) {
                 CHECK_EQ_INT(sqlite3_column_count(mst), 9);
                 CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
             }
-            /* Normal step error with REBOUND refreshes metadata and keeps the step error. */
-            g_mock_bas_mode = 6; g_mock_bas_rebound = 1; g_mock_ncol = 4u;
-            CHECK_EQ_INT(sqlite3_step(mst), SQLITE_TOOBIG);
-            CHECK_EQ_INT(sqlite3_errcode(mdb), SQLITE_TOOBIG);
-            CHECK_EQ_INT(sqlite3_column_count(mst), 4);
-            CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
-            /* Pending-bind error path + OOM on refresh keeps step error and latches DIRTY. */
-            g_mock_ncol = 10u; g_mock_calloc_fail_next = 1;
+            /* Pending-bind error (before BS_FLAG_POISONED) + OOM keeps error and latches DIRTY. */
+            int prev_nc = sqlite3_column_count(mst);
             CHECK_EQ_INT(sqlite3_bind_int64(mst, 1, 1), SQLITE_OK);
+            g_mock_bas_mode = 6; g_mock_bas_rebound = 1; g_mock_ncol = 10u; g_mock_calloc_fail_next = 1;
             CHECK_EQ_INT(sqlite3_step(mst), SQLITE_TOOBIG);
+            if (mmodes[i] == SQLITE_OPEN_NOMUTEX) CHECK_EQ_INT((int)g_mock_bas_last_count, 1);
             CHECK_EQ_INT(sqlite3_errcode(mdb), SQLITE_TOOBIG);
-            CHECK_EQ_INT(sqlite3_column_count(mst), 4);
+            CHECK_EQ_INT(sqlite3_column_count(mst), prev_nc);
             g_mock_bas_mode = 0; g_mock_bas_rebound = 0;
             CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
             CHECK_EQ_INT(sqlite3_step(mst), SQLITE_ROW);
             CHECK_EQ_INT(sqlite3_column_count(mst), 10);
             CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
-            /* BSQLITE_FILE_BUSY + REBOUND with busy_handler refreshes across retry. */
+            /* Normal step error refreshes, preserves error, and stays armed without reset. */
+            g_mock_bas_mode = 6; g_mock_bas_rebound = 1; g_mock_ncol = 4u;
+            CHECK_EQ_INT(sqlite3_step(mst), SQLITE_TOOBIG);
+            CHECK_EQ_INT(sqlite3_errcode(mdb), SQLITE_TOOBIG);
+            CHECK_EQ_INT(sqlite3_column_count(mst), 4);
+            g_mock_bas_mode = 0; g_mock_ncol = 5u;
+            CHECK_EQ_INT(sqlite3_step(mst), SQLITE_ROW);
+            CHECK_EQ_INT(sqlite3_column_count(mst), 5);
+            g_mock_bas_rebound = 0;
+            CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
+            /* BSQLITE_FILE_BUSY + REBOUND syncs before busy_handler (even if it interrupts). */
             int bcalls = 0;
             CHECK_EQ_INT(sqlite3_busy_handler(mdb, mock_busy_cb, &bcalls), SQLITE_OK);
-            g_file_busy_left = 1; g_mock_bas_rebound = 1; g_mock_ncol = 2u;
-            CHECK_EQ_INT(sqlite3_step(mst), SQLITE_ROW);
-            CHECK_EQ_INT(bcalls, 1);
+            g_busy_interrupt_db = mdb; g_file_busy_left = 1; g_mock_bas_rebound = 1; g_mock_ncol = 2u;
+            CHECK_EQ_INT(sqlite3_step(mst), SQLITE_INTERRUPT);
+            g_busy_interrupt_db = NULL; CHECK_EQ_INT(bcalls, 1);
             CHECK_EQ_INT(sqlite3_column_count(mst), 2);
             CHECK_EQ_INT(sqlite3_busy_handler(mdb, NULL, NULL), SQLITE_OK);
             CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
@@ -3553,9 +3559,9 @@ static void make_temp_db(char *path, size_t cap) {
     if (!base || !base[0]) base = "/tmp";
     size_t blen = strlen(base);
     while (blen > 0 && base[blen - 1] == '/') blen--;
-    char dir[sizeof(g_tmp_db_dir)];
+    char dir[sizeof(g_tmp_db_dir)]; CHECK(blen < sizeof(dir));
     int n = snprintf(dir, sizeof(dir), "%.*s/bsqlite_abi_XXXXXX", (int)blen, base);
-    CHECK(blen < sizeof(dir) && n > 0 && (size_t)n < sizeof(dir));
+    CHECK(n > 0 && (size_t)n < sizeof(dir));
     CHECK(mkdtemp(dir) != NULL);
     memcpy(g_tmp_db_dir, dir, (size_t)n + 1);
     n = snprintf(path, cap, "%s/t.db", g_tmp_db_dir);
@@ -8914,6 +8920,28 @@ static void run_schema_rebind_case(int mutex_flag) {
     CHECK_EQ_INT(sqlite3_column_int(s, 9), 99);
     CHECK_EQ_INT(sqlite3_reset(s), SQLITE_OK);
 
+    /* Failed step after rebind (before any error sets BS_FLAG_POISONED) refreshes metadata. */
+    sqlite3_stmt *rf = NULL;
+    CHECK_EQ_INT(sqlite3_exec(db, "CREATE TABLE rf(id INTEGER PRIMARY KEY, a TEXT, b INT);"
+        " INSERT INTO rf VALUES(1, 'x', 10);", NULL, NULL, NULL), SQLITE_OK);
+    CHECK_EQ_INT(sqlite3_prepare_v2(db, "INSERT INTO rf(id) VALUES(?1) RETURNING *", -1, &rf, NULL), SQLITE_OK);
+    check_col_str(sqlite3_column_name(rf, 0), "id"); check_col_str(sqlite3_column_name(rf, 2), "b");
+    CHECK_EQ_INT(sqlite3_exec(db, "DROP TABLE rf; CREATE TABLE rf(id INTEGER PRIMARY KEY, z REAL);"
+        " INSERT INTO rf VALUES(1, 2.5);", NULL, NULL, NULL), SQLITE_OK);
+    CHECK_EQ_INT(sqlite3_bind_int(rf, 1, 1), SQLITE_OK);
+    CHECK_EQ_INT(sqlite3_step(rf), SQLITE_CONSTRAINT);
+    CHECK_EQ_INT(sqlite3_column_count(rf), 2);
+    check_col_str(sqlite3_column_name(rf, 1), "z"); check_col_str(sqlite3_column_decltype(rf, 1), "REAL");
+    CHECK(sqlite3_column_name(rf, 2) == NULL);
+    CHECK_EQ_INT(sqlite3_errcode(db), SQLITE_CONSTRAINT);
+    CHECK_EQ_INT(sqlite3_reset(rf), SQLITE_CONSTRAINT);
+    CHECK_EQ_INT(sqlite3_exec(db, "ALTER TABLE rf ADD COLUMN w BLOB;", NULL, NULL, NULL), SQLITE_OK);
+    CHECK_EQ_INT(sqlite3_step(rf), SQLITE_CONSTRAINT);
+    CHECK_EQ_INT(sqlite3_column_count(rf), 3);
+    check_col_str(sqlite3_column_name(rf, 2), "w"); check_col_str(sqlite3_column_decltype(rf, 2), "BLOB");
+    CHECK_EQ_INT(sqlite3_errcode(db), SQLITE_CONSTRAINT);
+    CHECK_EQ_INT(sqlite3_finalize(rf), SQLITE_CONSTRAINT);
+
     /* DROP TABLE -> step error -> reset (returns error) -> recreate -> step succeeds. */
     CHECK_EQ_INT(sqlite3_exec(db, "DROP TABLE fruit;", NULL, NULL, NULL), SQLITE_OK);
     CHECK_EQ_INT(sqlite3_step(s), SQLITE_ERROR);
@@ -9100,33 +9128,6 @@ static void run_schema_rebind_case(int mutex_flag) {
     CHECK_EQ_INT(sqlite3_step(upd), SQLITE_DONE);
     CHECK_EQ_INT(sqlite3_finalize(upd), SQLITE_OK);
     CHECK_EQ_INT(sqlite3_finalize(ins), SQLITE_OK);
-
-    /* Failed step after rebind refreshes column metadata and preserves SQLITE_CONSTRAINT. */
-    sqlite3_stmt *rf = NULL;
-    CHECK_EQ_INT(sqlite3_exec(db,
-        "CREATE TABLE rf(id INTEGER PRIMARY KEY, a TEXT, b INT); INSERT INTO rf VALUES(1, 'x', 10);",
-        NULL, NULL, NULL), SQLITE_OK);
-    CHECK_EQ_INT(sqlite3_prepare_v2(db, "INSERT INTO rf(id) VALUES(?1) RETURNING *", -1, &rf, NULL), SQLITE_OK);
-    check_col_str(sqlite3_column_name(rf, 0), "id");
-    check_col_str(sqlite3_column_name(rf, 2), "b");
-    CHECK_EQ_INT(sqlite3_exec(db,
-        "DROP TABLE rf; CREATE TABLE rf(id INTEGER PRIMARY KEY, z REAL); INSERT INTO rf VALUES(1, 2.5);",
-        NULL, NULL, NULL), SQLITE_OK);
-    CHECK_EQ_INT(sqlite3_bind_int(rf, 1, 1), SQLITE_OK);
-    CHECK_EQ_INT(sqlite3_step(rf), SQLITE_CONSTRAINT);
-    CHECK_EQ_INT(sqlite3_column_count(rf), 2);
-    check_col_str(sqlite3_column_name(rf, 1), "z");
-    check_col_str(sqlite3_column_decltype(rf, 1), "REAL");
-    CHECK(sqlite3_column_name(rf, 2) == NULL);
-    CHECK_EQ_INT(sqlite3_errcode(db), SQLITE_CONSTRAINT);
-    CHECK_EQ_INT(sqlite3_reset(rf), SQLITE_CONSTRAINT);
-    CHECK_EQ_INT(sqlite3_exec(db, "ALTER TABLE rf ADD COLUMN w BLOB;", NULL, NULL, NULL), SQLITE_OK);
-    CHECK_EQ_INT(sqlite3_step(rf), SQLITE_CONSTRAINT);
-    CHECK_EQ_INT(sqlite3_column_count(rf), 3);
-    check_col_str(sqlite3_column_name(rf, 2), "w");
-    check_col_str(sqlite3_column_decltype(rf, 2), "BLOB");
-    CHECK_EQ_INT(sqlite3_errcode(db), SQLITE_CONSTRAINT);
-    CHECK_EQ_INT(sqlite3_finalize(rf), SQLITE_CONSTRAINT);
     CHECK_EQ_INT(sqlite3_close(db), SQLITE_OK);
 }
 
