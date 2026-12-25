@@ -48,6 +48,7 @@ priv struct NativeMemoFile {
     priv digest: blood.Hash
     priv ponce: bool
     priv has_embed: bool = false
+    priv has_nonplain_embed: bool = false
     priv uses_has_embed: bool = false
     priv has_trigraph_bs: bool = false
     priv has_include_uncached: bool = false
@@ -181,8 +182,8 @@ priv enum NpPosixBs { Ok, Force, RefuseExt }
 /// Whether a `-dependency-dot` label with a literal `\` lies outside every search root in `roots`
 /// or names no path bound in `dep_paths` (after header-include entries merge). `label` may be
 /// absolute or stripped of a leading `/` sysroot (Linux Clang); any sysroot flag (direct or
-/// forwarded), `./`/`../` label, or double space (`DOT::EscapeString` folds `\t` to two spaces)
-/// fails closed, and `..` segments resolve through the kernel before matching `dep_paths`.
+/// forwarded), non-empty macOS `SDKROOT`, `./`/`../` label, or double space (`DOT::EscapeString`
+/// folds `\t` to two spaces) fails closed, and `..` segments resolve through the kernel first.
 priv fn dot_bs_outside_roots(
     label: str,
     roots: Vec<str>,
@@ -190,6 +191,7 @@ priv fn dot_bs_outside_roots(
     dep_paths: Vec<str>,
 ) -> bool needs { std.os.Libc } {
     if !np_roots_have_backslash(roots) || label.contains("  ") { return true }
+    if std.os.macos() && std.text.trim_view(blood.drive_core.env_text("SDKROOT")) != "" { return true }
     if cc_flags_have_sysroot(flags) || blood.drive_core.cc_flags_have_apple_sysroot(flags) { return true }
     for fl in flags {
         if fl.contains("sysroot") { return true }
@@ -217,17 +219,89 @@ priv fn dot_bs_outside_roots(
     !bound
 }
 
+/// Whether `path` or its canonical target contains a POSIX literal `\` (or cannot be resolved).
+priv fn path_or_canon_has_bs(path: str, memo: view NativeProbeMemo) -> bool needs { std.os.Libc } {
+    if path.contains("\\") { return true }
+    if memo.resolved.get_view(path) is .Some(hit) {
+        return match hit {
+            .Some(c) => c.contains("\\")
+            .None => true
+        }
+    }
+    match np_resolve_canon(path) {
+        .Some(c) => c.contains("\\")
+        .None => true
+    }
+}
+
+/// Whether `flags` passes an `--embed-dir` value containing `\`.
+priv fn flags_have_bs_embed_dir(flags: Vec<str>) -> bool {
+    let want_next = false
+    for fl in flags {
+        if want_next {
+            if fl.contains("\\") { return true }
+            want_next = false
+            continue
+        }
+        if fl == "--embed-dir" {
+            want_next = true
+        } else if fl.contains("embed-dir") && fl.contains("\\") {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether every raw `-MD` prerequisite in `deps.raw` is unique in `dep_text` and accounted for by
+/// `src_path`, the exact `-header-include-file` log (when `inc_log` is `.Pure`), or a
+/// `-dependency-dot` node label (with optional leading `/` stripped by Linux Clang).
+priv fn embed_deps_covered_by_logs(
+    mut disk: blood.drive_core.Disk,
+    deps: NativeDeps,
+    labels: view std.BTreeSet<str>,
+    inc_log: NpIncLogState,
+    src_path: str,
+    dep_text: str,
+    inc_path: str,
+) -> bool needs { std.os.Libc } {
+    if inc_log is .Failed || depfile_has_dup_prereq(dep_text) { return false }
+    let inc_raw: std.BTreeSet<str> = if inc_log is .Pure {
+        let .Some(set) = read_inc_raw_paths(mut disk, inc_path, NP_HEADER_INCLUDE_MAX_BYTES) else {
+            return false
+        }
+        set
+    } else {
+        std.BTreeSet.new()
+    }
+    let src_key = np_lexical_abs_cmp_key(src_path)
+    for r in deps.raw {
+        if r == src_path { continue }
+        if !np_path_has_dotdot_seg(r) && np_lexical_abs_cmp_key(r) == src_key { continue }
+        if inc_raw.contains(r) || labels.contains(r) { continue }
+        if r.starts_with("/") && labels.contains(r[1..r.len()]) { continue }
+        return false
+    }
+    true
+}
+
 /// Classify whether a POSIX probe must force-rebuild (`Force`) or also refuse external packages
 /// (`RefuseExt`) because Clang's Makefile depfile normalizes `\` to `/` (which can silently alias
 /// a sibling slash path):
 /// - `RefuseExt` when any `-header-include-file` entry opened by Clang contains `\` outside its
-///   search root (`bs_inc_paths`), when the dependency dotfile (`dot_log`) is missing, failed, or
-///   names a backslash label outside the search roots or unbound in `deps.paths`, when the
-///   header-include log is not `.Pure` under a backslash search root, or when any preprocessed
-///   file is missing from `memo.files`.
-/// - `Force` for any preprocessed file with a comment-trigraph `#embed`, `__has_embed`, or
-///   backslash `__has_include`.
+///   search root (`bs_inc_paths`), when `dot_log` is missing, failed, or names a backslash label
+///   outside the search roots or unbound in `deps.paths`, when `inc_log` is not `.Pure` under a
+///   backslash search root, when any preprocessed file is missing from `memo.files`, or when a
+///   `#embed` could spell a backslash (non-plain `#embed` operand, `??/`, or `\` in a search root,
+///   `--embed-dir`, `src_path`, CWD, or embedding file's canonical path) and `inc_log` is
+///   `.Failed`, the raw depfile repeats a prerequisite, or a raw prerequisite is absent from `inc`
+///   and `dot` labels (catching `-dependency-dot` deduplication by `FileEntry` inode without
+///   rejecting plain `#embed` TUs whose system headers probe unincluded files via
+///   `__has_include`). External
+///   callers separately require `inc_log is .Pure`.
+/// - `Force` for any preprocessed file containing `??/`, `__has_embed`, or a backslash
+///   `__has_include`.
 priv fn np_posix_bs_verdict(
+    mut disk: blood.drive_core.Disk,
     roots: Vec<str>,
     deps: NativeDeps,
     pure_embeds: Set<str>,
@@ -235,6 +309,9 @@ priv fn np_posix_bs_verdict(
     bs_inc_paths: Vec<(str, str)>,
     inc_log: NpIncLogState,
     dot_log: view DepDotLog,
+    src_path: str,
+    dep_text: str,
+    inc_path: str,
     memo: view NativeProbeMemo,
 ) -> NpPosixBs needs { std.os.Libc } {
     for (raw_bp, res_bp) in bs_inc_paths {
@@ -242,20 +319,34 @@ priv fn np_posix_bs_verdict(
             return .RefuseExt
         }
     }
-    match dot_log {
-        .Absent | .Failed => return .RefuseExt
-        .Pure(bs_labels) => {
-            for lbl in bs_labels {
-                if dot_bs_outside_roots(lbl, roots, flags, deps.paths) { return .RefuseExt }
-            }
-        }
+    let .Pure { bs_labels, labels } = dot_log else { return .RefuseExt }
+    for lbl in bs_labels {
+        if dot_bs_outside_roots(lbl, roots, flags, deps.paths) { return .RefuseExt }
     }
-    if !(inc_log is .Pure) && np_roots_have_backslash(roots) { return .RefuseExt }
+    let roots_bs = np_roots_have_backslash(roots)
+    if !(inc_log is .Pure) && roots_bs { return .RefuseExt }
     let force = false
+    let has_any_embed = false
+    let check_embed = false
     for p in deps.paths {
         if pure_embeds.contains(p) { continue }
         let .Some(f) = memo.files.get_view(p) else { return .RefuseExt }
+        if f.has_embed {
+            has_any_embed = true
+            if f.has_nonplain_embed || path_or_canon_has_bs(p, memo) { check_embed = true }
+        }
+        if f.has_trigraph_bs { check_embed = true }
         if f.uses_has_embed || f.has_trigraph_bs || f.has_bs_has_include { force = true }
+    }
+    if has_any_embed && !check_embed {
+        if roots_bs || src_path.contains("\\") || flags_have_bs_embed_dir(flags)
+            || path_or_canon_has_bs(np_lexical_abs_preserve_case("."), memo)
+        {
+            check_embed = true
+        }
+    }
+    if check_embed && !embed_deps_covered_by_logs(mut disk, deps, labels, inc_log, src_path, dep_text, inc_path) {
+        return .RefuseExt
     }
     if force { .Force } else { .Ok }
 }
@@ -445,7 +536,7 @@ priv fn np_run_probes(
                     }
                 }
             }
-            np_posix_bs_verdict(roots, deps, pure_embeds, m.flags, bs_inc_paths, inc_log, dot_log, memo)
+            np_posix_bs_verdict(mut disk, roots, deps, pure_embeds, m.flags, bs_inc_paths, inc_log, dot_log, m.src_path, text, "$dir/inc-$k.txt", memo)
         }
         if m.external && (posix_bs is .RefuseExt) {
             fail blood.drive_core.IoFailed {
@@ -727,26 +818,26 @@ priv fn native_verify_compiled_job_unchanged(
     }
     let .Some(deps) = np_parse_depfile_strict_deps(dep_text.clone(), job.src) else { return .None }
     let memo = NativeProbeMemo.new()
-    let (pure_embeds, bs_inc_paths): (Set<str>, Vec<(str, str)>) = match np_resolve_inc_log(
+    let (pure_embeds, bs_inc_paths, inc_log): (Set<str>, Vec<(str, str)>, NpIncLogState) = match np_resolve_inc_log(
         mut disk, deps, job.src, tmp_inc, job.flags, mut memo,
     ) {
         .Pure { pure_embeds, bs_inc_paths } => {
-            if job.pure_embeds is .None { (Set.new(), bs_inc_paths) } else { (pure_embeds, bs_inc_paths) }
+            if job.pure_embeds is .None { (Set.new(), bs_inc_paths, .Pure) } else { (pure_embeds, bs_inc_paths, .Pure) }
         }
-        .Modules { bs_inc_paths } => (Set.new(), bs_inc_paths)
+        .Modules { bs_inc_paths } => (Set.new(), bs_inc_paths, .Unavailable)
         .Absent { mods_enabled } => {
             if !std.os.windows() && np_roots_have_backslash(np_search_roots(job.src, plan.include_dirs, job.flags)) {
                 return .None
             }
             match job.pure_embeds {
-                .None => (Set.new(), [])
+                .None => (Set.new(), [], .Unavailable)
                 .Some(saved_pure) => {
                     if mods_enabled {
-                        (Set.new(), [])
+                        (Set.new(), [], .Unavailable)
                     } else {
                         let fallback = Set.with_capacity<str>(saved_pure.len())
                         for p in saved_pure { let _ = fallback.insert(p.clone()) }
-                        (fallback, [])
+                        (fallback, [], .Unavailable)
                     }
                 }
             }
@@ -756,7 +847,7 @@ priv fn native_verify_compiled_job_unchanged(
                 || (!std.os.windows() && np_roots_have_backslash(np_search_roots(job.src, plan.include_dirs, job.flags))) {
                 return .None
             }
-            (Set.new(), [])
+            (Set.new(), [], .Failed)
         }
     }
     let added = NativeDeps.merge_bs_inc(mut deps, bs_inc_paths)
@@ -768,6 +859,14 @@ priv fn native_verify_compiled_job_unchanged(
     } catch {
         NotFound { .. } => return .None
         blood.drive_core.IoFailed { .. } => return .None
+    }
+    if !std.os.windows() {
+        let dot_log = read_dep_dot(mut disk, "${tmp_inc}.dot", NP_HEADER_INCLUDE_MAX_BYTES)
+        let roots = np_search_roots(job.src, plan.include_dirs, job.flags)
+        let ver = np_posix_bs_verdict(
+            mut disk, roots, deps, pure_embeds, job.flags, bs_inc_paths, inc_log, dot_log, job.src, dep_text, tmp_inc, memo,
+        )
+        if !(ver is .Ok) { return .None }
     }
     let key = native_job_key(plan.cc, plan.target_flag, job.flags, plan.include_dirs, np_env_inc(), job.src, np_c_driver_id(plan, disk), src.view_of(), hdr)
     if !key.eq(job.key) { return .None }
