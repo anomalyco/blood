@@ -444,6 +444,96 @@ priv fn record_sub_outer(mut q: Query, i: u64, min_non_trig: u32, min_outer: u32
     if min_outer < q.min_outer_depth { q.min_outer_depth = min_outer }
 }
 
+/// Maximum outer `LIMIT` (without `WHERE`) for which an indexed correlated
+/// projection subquery skips eager full-table decorrelation for per-row seeks.
+priv const MAX_PER_ROW_SEEK_LIMIT: u64 = 4_096
+
+priv fn base_col_meta(q: Query, tbl: Table, name: str) -> Option<(Option<u32>, Affinity, Collation)> {
+    let ct = TableRef {
+        cols: tbl.cols.view_of(), without_rowid: tbl.without_rowid, root: tbl.root,
+        rowid_alias: tbl.rowid_alias, generated: .Some(tbl.generated.view_of()),
+    }
+    match (try resolve_column_str(q, ct, name, .None, false)) {
+        .Ok(.Some(.Rowid)) => .Some((.None, .Integer, .Binary)),
+        .Ok(.Some(.Col(ci))) if ci.to_u64() < tbl.cols.len() => {
+            let col = tbl.cols[ci]
+            .Some((.Some(ci), col.affinity, col.coll))
+        }
+        _ => .None,
+    }
+}
+
+/// True when `ORDER BY` may reference a projection item containing `target` by
+/// ordinal or alias (in which case `run_correlated_rows` cannot push `LIMIT` down).
+priv fn order_may_ref_proj(q: Query, target: ExprId) -> bool {
+    if q.order.len() == 0 { return false }
+    let root = enclosing_sub_target(q, target)
+    let saw_star = false
+    for ci in 0..q.cols.len() {
+        let c = q.cols[ci]
+        if c.is_star { saw_star = true; continue }
+        if !expr_reaches(q, c.expr, root, 0) { continue }
+        for ok in q.order {
+            if ok.is_ord && (saw_star || ok.ord == (ci + 1).to_i64()) { return true }
+            if c.alias is .Some(_) && expr_matches_mode(q, ok.expr, 0, .UnqualAlias(ci)) { return true }
+        }
+    }
+    false
+}
+
+/// True when a decorrelated `Scalar`/`Exists` subquery can seek its inner base
+/// table by rowid, clustered primary key, or a full leading-column index, and
+/// the outer query is filtered or has a bounded `LIMIT` pushed ahead of it.
+priv fn prefer_per_row_seek(q: Query, target: ExprId, probe: ExprId, child: Query, c: Correlation, s: Schema, env: Scope) -> bool {
+    if !(c.kind is .Scalar(_, _) | .Exists(_)) { return false }
+    if child.sources.len() != 1 || child.subqueries.len() != 0 { return false }
+    let bounded_limit = !q.distinct && q.limit is .Some(lim) && lim <= MAX_PER_ROW_SEEK_LIMIT && !order_may_ref_proj(q, target)
+    if q.filter is .None && !bounded_limit { return false }
+    let src = child.sources[0]
+    if src.hint is .Table || !is_base_table_source(src, env) || is_child_cte([], child.ctes.view_of(), src) { return false }
+    let .Some(ti) = s.table_index(src.name) else { return false }
+    let tbl = s.tables[ti]
+    if tbl.root < 2 { return false }
+    let .Name(in_sp) = child.exprs[c.inner.raw].kind else { return false }
+    let .Some((in_ci, in_aff, in_coll)) = base_col_meta(child, tbl, span_str(child.lits.view_of(), in_sp)) else { return false }
+    // `decorrelate` replaced `child.exprs[c.outer.raw]` with NULL and copied the outer ref to `probe`.
+    let onode = q.exprs[probe.raw]
+    let .Name(out_sp) = onode.kind else { return false }
+    let .Some(out_qsp) = onode.qualifier else { return false }
+    let out_qual = span_str(q.lits.view_of(), out_qsp)
+    let out_src: Option<u64> = .None
+    for si in 0..q.sources.len() {
+        if qualifier_matches(q.sources[si], out_qual) {
+            if out_src is .Some { return false }
+            out_src = .Some(si)
+        }
+    }
+    let .Some(osi) = out_src else { return false }
+    let osrc = q.sources[osi]
+    if !is_base_table_source(osrc, env) { return false }
+    let .Some(oti) = s.table_index(osrc.name) else { return false }
+    let .Some((_, out_aff, out_coll)) = base_col_meta(q, s.tables[oti], span_str(q.lits.view_of(), out_sp)) else { return false }
+    if folded_comparison_affinity(in_aff, out_aff) is .None { return false }
+    let forced = src.hint is .Force
+    let .Some(ci) = in_ci else { return !forced }
+    if !tbl.without_rowid && tbl.rowid_alias == .Some(ci) && !forced { return true }
+    let cmp_coll = if c.inner_first { in_coll } else { out_coll }
+    let col = tbl.cols[ci]
+    if col.generated_virtual || col.slot < 0 || cmp_coll is .Unknown { return false }
+    if tbl.without_rowid && !forced && tbl.cluster is .Some(cl) && cl.ordered &&
+        cl.terms.len() > 0 && cl.terms[0].column == ci && cl.terms[0].coll == cmp_coll {
+        return true
+    }
+    for ix in s.indexes {
+        if !name_eq(ix.table, tbl.name) || ix.predicate.len > 0 || ix.layout.arity == 0 || ix.root < 2 { continue }
+        if src.hint is .Force(nm) && !name_eq(ix.name, nm) { continue }
+        if ix.layout.keys.len() > 0 && ix.layout.keys[0].column == ci && ix.layout.keys[0].coll == cmp_coll {
+            return true
+        }
+    }
+    false
+}
+
 priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, depth: u64, parent_exists: bool) needs { std.sys.Fs } fails { Error } {
     for i in 0..q.subqueries.len() {
         let pre_snap = save_nested_scope(env)
@@ -471,12 +561,15 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
         let saved_child_d: Option<Query> = if !in_empty_in && references_outer(q, child) { .Some(child.clone()) } else { .None }
         let lifted: Option<Correlation> = if in_empty_in { .None } else { decorrelate(mut p, mut q, probe, kind, s, mut env, depth, mut child) }
         let per_row_proj_ok: bool = false
-        let checked_proj: bool = lifted is .Some(c) && child.exprs[c.inner.raw].qualifier is .None && can_per_row_base
-        let unqual_proj: bool = checked_proj && sub_only_in_projection(mut p, q, target, false, s, mut env, depth)
-        let extra_outer: bool = !unqual_proj && lifted is .Some &&
+        let checked_proj: bool = lifted is .Some(c) && can_per_row_base &&
+            (child.exprs[c.inner.raw].qualifier is .None ||
+                (!parent_exists && env.outer is .None && env.outer_extra.len() == 0 &&
+                    saved_child_d is .Some && prefer_per_row_seek(q, target, probe, child, c, s, env)))
+        let defer_proj: bool = checked_proj && sub_only_in_projection(mut p, q, target, false, s, mut env, depth)
+        let extra_outer: bool = !defer_proj && lifted is .Some &&
             has_unqualified_outer_ref_mode(mut p, q, probe, mut child, s, mut env, depth, .None, true)?
-        if unqual_proj || extra_outer {
-            if unqual_proj || (can_per_row_base && !checked_proj && sub_only_in_projection(mut p, q, target, false, s, mut env, depth)) {
+        if defer_proj || extra_outer {
+            if defer_proj || (can_per_row_base && !checked_proj && sub_only_in_projection(mut p, q, target, false, s, mut env, depth)) {
                 if saved_child_d is .Some(orig_child) {
                     q.lits.truncate(saved_lits_d)
                     q.sites.truncate(saved_sites_d)
