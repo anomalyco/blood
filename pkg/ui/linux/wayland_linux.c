@@ -443,6 +443,30 @@ static uint8_t *wl_clip_read_fd(int fd, size_t *out_len) {
     return tmp;
 }
 
+static bool wl_clip_flush_receive(LinuxShell *s, int read_fd) {
+    uint64_t flush_deadline = 0uLL;
+    bool has_flush_deadline = false;
+    while (wl_display_flush(s->wl_dpy) < 0) {
+        if (errno != EAGAIN) {
+            close(read_fd);
+            shell_die(s);
+            return false;
+        }
+        if (!has_flush_deadline) {
+            flush_deadline = wl_clip_add_ns(mono_ns(), WL_CLIP_TIMEOUT_NS);
+            has_flush_deadline = true;
+        }
+        short revents = 0;
+        if (wl_clip_poll_fd(wl_display_get_fd(s->wl_dpy), POLLOUT, flush_deadline, &revents) <= 0
+            || (revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            close(read_fd);
+            if (revents & (POLLERR | POLLHUP | POLLNVAL)) shell_die(s);
+            return false;
+        }
+    }
+    return true;
+}
+
 static void wl_clip_ds_target(void *d, struct wl_data_source *src, const char *mime) { (void)d; (void)src; (void)mime; }
 static void wl_clip_ds_send(void *d, struct wl_data_source *src, const char *mime, int32_t fd) {
     WlClipState *cs = (WlClipState *)d;
@@ -1558,26 +1582,7 @@ UI_LINUX_INTERNAL uint64_t wayland_clipboard_read(LinuxShell *s, uint8_t *out, u
     }
     wl_data_offer_receive(cs->sel_offer, cs->sel_mime, fds[1]);
     close(fds[1]);
-    uint64_t flush_deadline = 0uLL;
-    bool has_flush_deadline = false;
-    while (wl_display_flush(s->wl_dpy) < 0) {
-        if (errno != EAGAIN) {
-            close(fds[0]);
-            shell_die(s);
-            return 0uLL;
-        }
-        if (!has_flush_deadline) {
-            flush_deadline = wl_clip_add_ns(mono_ns(), WL_CLIP_TIMEOUT_NS);
-            has_flush_deadline = true;
-        }
-        short revents = 0;
-        if (wl_clip_poll_fd(wl_display_get_fd(s->wl_dpy), POLLOUT, flush_deadline, &revents) <= 0
-            || (revents & (POLLERR | POLLHUP | POLLNVAL))) {
-            close(fds[0]);
-            if (revents & (POLLERR | POLLHUP | POLLNVAL)) shell_die(s);
-            return 0uLL;
-        }
-    }
+    if (!wl_clip_flush_receive(s, fds[0])) return 0uLL;
     size_t got_len = 0u;
     uint8_t *tmp = wl_clip_read_fd(fds[0], &got_len);
     close(fds[0]);
