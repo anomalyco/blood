@@ -1,12 +1,15 @@
 package org.bloodlang.ui;
 
 import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.Layout;
 import android.text.Spanned;
 import android.text.style.ForegroundColorSpan;
 import android.text.style.TypefaceSpan;
@@ -42,7 +45,8 @@ final class BloodEditor extends EditText {
     private static final int ACTION_NO_CAP_SENTENCES = 0x20000000;
     private static final int ACTION_SHOW_IME_WHILE_HELD = 0x10000000;
     private static final int ACTION_FORWARD_ARROWS = 0x08000000;
-    private static final int ACTION_MASK = 0x07ffffff;
+    private static final int ACTION_TOP_INSET = 0x04000000;
+    private static final int ACTION_MASK = 0x03ffffff;
     private static final Rect EMPTY_CLIP = new Rect(0, 0, 0, 0);
     private static final byte[] EMPTY_SPANS = new byte[0];
 
@@ -51,6 +55,9 @@ final class BloodEditor extends EditText {
     private long field, revision;
     private int kind, action;
     private boolean updating, holdIme, heldDirty, noCapSentences, showImeWhileHeld, forwardArrows;
+    private int topInsetPx;
+    private Path insetHighlightPath;
+    private Paint insetHighlightPaint;
     private boolean imeSuspendWanted, imeSuspended;
     private long drawnField, pendingDrawnField;
     private int pendingDrawnGen;
@@ -214,9 +221,42 @@ final class BloodEditor extends EditText {
         super.onDetachedFromWindow();
     }
 
+    private void drawTopInsetBand(Canvas canvas, Layout layout, int sx, int sy, int w) {
+        int save = canvas.save();
+        canvas.clipRect(sx, sy, sx + w, sy + topInsetPx);
+        canvas.translate(getCompoundPaddingLeft(), topInsetPx);
+        Path highlight = null;
+        Paint highlightPaint = null;
+        int selStart = getSelectionStart(), selEnd = getSelectionEnd();
+        if (selStart >= 0 && selEnd >= 0 && selStart != selEnd && isFocused()) {
+            if (insetHighlightPath == null) insetHighlightPath = new Path();
+            if (insetHighlightPaint == null) insetHighlightPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            insetHighlightPath.reset();
+            layout.getSelectionPath(Math.min(selStart, selEnd), Math.max(selStart, selEnd), insetHighlightPath);
+            insetHighlightPaint.setColor(getHighlightColor());
+            highlight = insetHighlightPath;
+            highlightPaint = insetHighlightPaint;
+        }
+        layout.draw(canvas, highlight, highlightPaint, 0);
+        canvas.restoreToCount(save);
+    }
+
     @Override protected void onDraw(Canvas canvas) {
         if (holdIme || imeSuspended) return;
-        super.onDraw(canvas);
+        int sy = getScrollY();
+        Layout layout = getLayout();
+        if (topInsetPx > 0 && sy > 0 && layout != null && kind == 1) {
+            // TextView clips scrolled text at extendedPaddingTop; split cleanly at that seam
+            // so scrolled lines remain visible inside the top inset band up to mClipBounds.
+            int sx = getScrollX(), w = getWidth(), h = getHeight();
+            int save = canvas.save();
+            canvas.clipRect(sx, sy + topInsetPx, sx + w, sy + h);
+            super.onDraw(canvas);
+            canvas.restoreToCount(save);
+            drawTopInsetBand(canvas, layout, sx, sy, w);
+        } else {
+            super.onDraw(canvas);
+        }
         if (pendingDrawnField == field && field != 0) {
             pendingSawDraw = true;
             return;
@@ -442,6 +482,10 @@ final class BloodEditor extends EditText {
             noCapSentences = false;
             showImeWhileHeld = false;
             forwardArrows = false;
+            if (topInsetPx != 0) {
+                topInsetPx = 0;
+                setPadding(0, 0, 0, 0);
+            }
             ownedSpans.clear();
             lastSpans = EMPTY_SPANS;
             lastSpanText = null;
@@ -458,11 +502,24 @@ final class BloodEditor extends EditText {
         long id = data.getLong(), version = data.getLong();
         int anchor = data.getInt(), caret = data.getInt();
         int x = px(data), y = px(data), w = px(data), h = px(data);
-        int left = px(data) - x, top = px(data) - y;
+        int clipX = px(data), clipY = px(data);
         int clipW = px(data), clipH = px(data);
         float size = data.getFloat() * scale, line = data.getFloat() * scale;
         int color = data.getInt() | 0xff000000, face = data.getInt();
         int keyboard = data.getInt(), actionWord = data.getInt();
+        boolean hasTopInset = (actionWord & ACTION_TOP_INSET) != 0;
+        int tailBytes = hasTopInset ? 4 : 0;
+        if (bytes.length < HEADER_BYTES + tailBytes) return;
+        int nextTopInset = 0;
+        if (hasTopInset && keyboard == 1) {
+            float insetDp = data.getFloat(bytes.length - 4);
+            if (Float.isFinite(insetDp) && insetDp > 0f) {
+                nextTopInset = Math.round(insetDp * scale);
+            }
+        }
+        int viewY = y - nextTopInset;
+        int viewH = h + nextTopInset;
+        int left = clipX - x, top = clipY - viewY;
         int enter = actionWord & ACTION_MASK;
         boolean hold = (actionWord & ACTION_HOLD_IME) != 0;
         boolean noCaps = (actionWord & ACTION_NO_CAP_SENTENCES) != 0;
@@ -480,25 +537,29 @@ final class BloodEditor extends EditText {
         if (hold) {
             setClipBounds(EMPTY_CLIP);
         } else {
+            if (topInsetPx != nextTopInset) {
+                topInsetPx = nextTopInset;
+                setPadding(0, topInsetPx, 0, 0);
+            }
             setClipBounds(new Rect(left, top, left + clipW, top + clipH));
             FrameLayout.LayoutParams params = (FrameLayout.LayoutParams)getLayoutParams();
-            if (params.width != w || params.height != h) {
+            if (params.width != w || params.height != viewH) {
                 params.width = w;
-                params.height = h;
+                params.height = viewH;
                 setLayoutParams(params);
-            } else if ((getX() != x || getY() != y) && !isLayoutRequested()) {
+            } else if ((getX() != x || getY() != viewY) && !isLayoutRequested()) {
                 // Recompute the window's transparent region over the SurfaceView.
                 requestLayout();
             }
             setX(x);
-            setY(y);
+            setY(viewY);
         }
         setHoldIme(hold);
         if (getCurrentTextColor() != color) setTextColor(color);
         int hintColor = data.getInt() | 0xff000000, length = data.getInt();
         int caretColor = data.getInt();
         int spanCount = data.getInt();
-        int bodyLen = bytes.length - HEADER_BYTES;
+        int bodyLen = bytes.length - HEADER_BYTES - tailBytes;
         if (length < 0 || length > bodyLen || spanCount < 0 || spanCount > (bodyLen - length) / SPAN_BYTES) return;
         int spanBytes = spanCount * SPAN_BYTES;
         int valueStart = HEADER_BYTES + length;
