@@ -22,8 +22,10 @@ import static android.view.accessibility.AccessibilityNodeInfo.*;
 final class BloodAccessibility extends AccessibilityNodeProvider {
     private static final String[] CLASSES = {
         "ViewGroup", "GridView", "ScrollView", "ListView", "TextView", "TextView",
-        "TextView", "Button", "EditText", "Switch", "ViewGroup", "View"
+        "TextView", "Button", "EditText", "Switch", "ViewGroup", "View",
+        "RadioButton", "ImageView"
     };
+    private static final int FLAG_LIVE_POLITE = 256;
     // TalkBack treats ids in the Android framework range as system actions.
     private static final int CUSTOM = 0x7f010000;
     private static final class Node {
@@ -33,7 +35,10 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         int scrollY, maxScrollY;
         ArrayList<Integer> children = new ArrayList<>();
         Rect bounds;
-        String label, value, hold;
+        String label, value, hold, clickLabel;
+        int rangeKind, traversal, traversalBefore;
+        float rangeCur, rangeMin, rangeMax;
+        long focusSeq;
         ArrayList<String> actions = new ArrayList<>();
     }
 
@@ -41,9 +46,11 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
     private final AccessibilityManager manager;
     private final AccessibilityManager.AccessibilityStateChangeListener listener = this::enable;
     private LinkedHashMap<Integer, Node> nodes = new LinkedHashMap<>();
+    private final ArrayList<Integer> roots = new ArrayList<>();
     private final ArrayList<Long> openers = new ArrayList<>();
     private byte[] last;
     private int next = 1, focused, hovered, input;
+    private long lastFocusKey, pendingFocusKey, lastFocusReqKey, lastFocusReqSeq;
     volatile boolean enabled;
 
     BloodAccessibility(BloodView view) {
@@ -66,9 +73,11 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         host.accessChanged();
         if (!active) {
             nodes.clear();
+            roots.clear();
             openers.clear();
             last = null;
             focused = hovered = input = 0;
+            lastFocusKey = pendingFocusKey = lastFocusReqKey = lastFocusReqSeq = 0;
         }
     }
 
@@ -80,7 +89,7 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
     }
 
     void update(byte[] bytes, float scale) {
-        if (!enabled || bytes == null || Arrays.equals(bytes, last)) return;
+        if (!enabled || manager == null || !manager.isEnabled() || bytes == null || Arrays.equals(bytes, last)) return;
         last = bytes;
         ByteBuffer data = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
         long focus = data.getLong();
@@ -96,6 +105,9 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         LinkedHashMap<Long, Node> byKey = new LinkedHashMap<>();
         int oldInput = input;
         input = 0;
+        roots.clear();
+        boolean hasTraversal = false;
+        Node reqNode = null;
         while (data.hasRemaining()) {
             Node n = new Node();
             n.key = data.getLong();
@@ -105,6 +117,7 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
             n.flags = data.getInt();
             n.parent = byKey.get(data.getLong());
             if (n.parent != null) n.parent.children.add(n.id);
+            else roots.add(n.id);
             byKey.put(n.key, n);
             if (n.role == 2 || n.role == 3) {
                 n.scrollY = Math.round(data.getFloat() * scale);
@@ -117,8 +130,24 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
             n.value = string(data);
             int action;
             while ((action = data.getInt()) != 0) {
-                if (action == 4) n.hold = string(data);
-                else n.actions.add(string(data));
+                if (action == 4) {
+                    n.hold = string(data);
+                } else if (action == 10) {
+                    n.clickLabel = string(data);
+                } else if (action == 11) {
+                    n.rangeKind = data.getInt() + 1;
+                    n.rangeCur = data.getFloat();
+                    n.rangeMin = data.getFloat();
+                    n.rangeMax = data.getFloat();
+                } else if (action == 12) {
+                    n.traversal = data.getInt();
+                    if (n.traversal != 0) hasTraversal = true;
+                } else if (action == 13) {
+                    n.focusSeq = data.getLong();
+                    if (n.focusSeq != 0) reqNode = n;
+                } else {
+                    n.actions.add(string(data));
+                }
             }
             if (focus == n.key) input = n.id;
             current.put(n.id, n);
@@ -127,31 +156,65 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         if (!current.containsKey(hovered)) hovered = 0;
         LinkedHashMap<Integer, Node> before = nodes;
         nodes = current;
+        if (hasTraversal) {
+            // Keep nodes in draw order for explore(); sort only reading order.
+            java.util.Comparator<Integer> byOrder = (a, b) ->
+                    Integer.compare(nodes.get(a).traversal, nodes.get(b).traversal);
+            roots.sort(byOrder);
+            for (Node n : nodes.values()) if (n.children.size() > 1) n.children.sort(byOrder);
+            ArrayList<Integer> order = new ArrayList<>(nodes.size());
+            collectOrder(roots, order);
+            for (int i = 0; i + 1 < order.size(); i++)
+                nodes.get(order.get(i)).traversalBefore = order.get(i + 1);
+        }
         for (Node n : nodes.values()) {
             Node old = before.get(n.id);
             if (Build.VERSION.SDK_INT >= 30 && n.id == focused && n.role != 8
                     && old != null && !old.value.equals(n.value))
-                emit(n.id, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
+                emit(n.id, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+                        AccessibilityEvent.CONTENT_CHANGE_TYPE_STATE_DESCRIPTION);
+            if ((n.flags & FLAG_LIVE_POLITE) != 0
+                    && (old == null || !old.label.equals(n.label) || !old.value.equals(n.value)))
+                emit(n.id, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+                        AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT
+                                | AccessibilityEvent.CONTENT_CHANGE_TYPE_CONTENT_DESCRIPTION);
             if (old != null && old.scrollY != n.scrollY)
                 emit(n.id, AccessibilityEvent.TYPE_VIEW_SCROLLED);
         }
-        host.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
-        if (input != oldInput && input != 0) emit(input, AccessibilityEvent.TYPE_VIEW_FOCUSED);
-        if (restore != 0) {
-            for (Node n : nodes.values()) {
-                if (n.key == restore) {
-                    performAction(n.id, ACTION_ACCESSIBILITY_FOCUS, null);
-                    break;
-                }
-            }
+        try {
+            host.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
+        } catch (IllegalStateException ex) {
+            // AccessibilityManager can flip disabled on a Binder thread after isEnabled().
+            if (manager.isEnabled()) throw ex;
         }
+        if (focus != lastFocusKey) {
+            lastFocusKey = focus;
+            pendingFocusKey = focus;
+        }
+        if (input != oldInput && input != 0) emit(input, AccessibilityEvent.TYPE_VIEW_FOCUSED);
+        int a11yTarget = 0;
+        if (reqNode != null && (reqNode.key != lastFocusReqKey || reqNode.focusSeq != lastFocusReqSeq)) {
+            lastFocusReqKey = reqNode.key;
+            lastFocusReqSeq = reqNode.focusSeq;
+            a11yTarget = reqNode.id;
+        } else if (pendingFocusKey != 0) {
+            Node pf = byKey.get(pendingFocusKey);
+            if (pf != null) {
+                pendingFocusKey = 0;
+                a11yTarget = pf.id;
+            }
+        } else if (restore != 0) {
+            Node rn = byKey.get(restore);
+            if (rn != null) a11yTarget = rn.id;
+        }
+        if (a11yTarget != 0) performAction(a11yTarget, ACTION_ACCESSIBILITY_FOCUS, null);
     }
 
     @Override public AccessibilityNodeInfo createAccessibilityNodeInfo(int id) {
         if (id == HOST_VIEW_ID) {
             AccessibilityNodeInfo root = AccessibilityNodeInfo.obtain(host);
             host.onInitializeAccessibilityNodeInfo(root);
-            for (Node n : nodes.values()) if (n.parent == null) root.addChild(host, n.id);
+            for (int child : roots) root.addChild(host, child);
             return root;
         }
         Node n = nodes.get(id);
@@ -162,7 +225,12 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         else info.setParent(host, n.parent.id);
         for (int child : n.children) info.addChild(host, child);
         info.setPackageName(host.getContext().getPackageName());
-        info.setClassName((n.role == 0 || n.role >= 10 ? "android.view." : "android.widget.") + CLASSES[n.role]);
+        if (n.rangeKind == 3) {
+            info.setClassName("android.widget.SeekBar");
+        } else {
+            String pkg = (n.role == 0 || n.role == 10 || n.role == 11) ? "android.view." : "android.widget.";
+            info.setClassName(pkg + CLASSES[n.role]);
+        }
         Rect relative = new Rect(n.bounds);
         if (n.parent != null) relative.offset(-n.parent.bounds.left, -n.parent.bounds.top);
         info.setBoundsInParent(relative);
@@ -196,17 +264,29 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         info.setEnabled((n.flags & 8) == 0);
         info.setHeading(n.role == 5);
         info.setSelected((n.flags & 4) != 0);
-        info.setCheckable(n.role == 9);
+        info.setCheckable(n.role == 9 || n.role == 12);
         info.setChecked((n.flags & 1) != 0);
+        if ((n.flags & FLAG_LIVE_POLITE) != 0) info.setLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        if (n.traversalBefore != 0) info.setTraversalBefore(host, n.traversalBefore);
         if ((n.flags & 2) != 0) info.addAction(ACTION_COLLAPSE);
         info.setFocusable(true);
         info.setFocused(id == input);
         info.addAction(ACTION_FOCUS);
         info.setAccessibilityFocused(id == focused);
         info.addAction(id == focused ? ACTION_CLEAR_ACCESSIBILITY_FOCUS : ACTION_ACCESSIBILITY_FOCUS);
-        if (n.role == 7 || n.role == 8 || n.role == 9 || n.role == 4) {
+        if (n.role == 7 || n.role == 8 || n.role == 9 || n.role == 4 || n.role == 12 || n.clickLabel != null) {
             info.setClickable(true);
-            info.addAction(ACTION_CLICK);
+            info.addAction(n.clickLabel != null
+                    ? new AccessibilityAction(ACTION_CLICK, n.clickLabel)
+                    : AccessibilityAction.ACTION_CLICK);
+        }
+        if (n.rangeKind != 0) {
+            info.setRangeInfo(RangeInfo.obtain(RangeInfo.RANGE_TYPE_FLOAT, n.rangeMin, n.rangeMax, n.rangeCur));
+            if (n.rangeKind >= 2 && (n.flags & 8) == 0) {
+                info.addAction(AccessibilityAction.ACTION_SET_PROGRESS);
+                if (n.rangeCur < n.rangeMax) info.addAction(AccessibilityAction.ACTION_SCROLL_FORWARD);
+                if (n.rangeCur > n.rangeMin) info.addAction(AccessibilityAction.ACTION_SCROLL_BACKWARD);
+            }
         }
         if (n.role == 8 && (n.flags & 32) == 0) {
             info.setEditable(true);
@@ -230,14 +310,27 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         return createAccessibilityNodeInfo(type == FOCUS_ACCESSIBILITY ? focused : input);
     }
 
+    private void collectOrder(ArrayList<Integer> ids, ArrayList<Integer> out) {
+        for (int id : ids) {
+            out.add(id);
+            Node n = nodes.get(id);
+            if (n != null && !n.children.isEmpty()) collectOrder(n.children, out);
+        }
+    }
+
     private void emit(int id, int event) {
+        emit(id, event, 0);
+    }
+
+    private void emit(int id, int event, int changeTypes) {
+        if (!enabled || manager == null || !manager.isEnabled()) return;
         if (!nodes.containsKey(id) || host.getParent() == null) return;
         AccessibilityEvent e = AccessibilityEvent.obtain(event);
         e.setSource(host, id);
         e.setPackageName(host.getContext().getPackageName());
         Node n = nodes.get(id);
-        if (event == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && Build.VERSION.SDK_INT >= 30) {
-            e.setContentChangeTypes(AccessibilityEvent.CONTENT_CHANGE_TYPE_STATE_DESCRIPTION);
+        if (event == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && changeTypes != 0) {
+            e.setContentChangeTypes(changeTypes);
         } else {
             e.setContentDescription(n.label);
         }
@@ -247,12 +340,18 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
             e.setScrollY(n.scrollY);
             e.setMaxScrollY(n.maxScrollY);
         }
-        host.getParent().requestSendAccessibilityEvent(host, e);
+        try {
+            host.getParent().requestSendAccessibilityEvent(host, e);
+        } catch (IllegalStateException ex) {
+            // AccessibilityManager can flip disabled on a Binder thread after isEnabled().
+            if (manager.isEnabled()) throw ex;
+        }
     }
 
     private void clearFocus() {
-        if (focused != 0) emit(focused, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED);
+        int old = focused;
         focused = 0;
+        if (old != 0) emit(old, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED);
     }
 
     boolean explore(MotionEvent event) {
@@ -300,6 +399,11 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
                 if (n.role != 8 || (n.flags & 32) != 0 || args == null) return false;
                 text = args.getCharSequence(ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "").toString();
                 op = 7;
+                break;
+            case android.R.id.accessibilityActionSetProgress:
+                if (n.rangeKind < 2 || args == null || !args.containsKey(ACTION_ARGUMENT_PROGRESS_VALUE)) return false;
+                text = Float.toString(args.getFloat(ACTION_ARGUMENT_PROGRESS_VALUE));
+                op = 9;
                 break;
             default:
                 int index = action - CUSTOM;

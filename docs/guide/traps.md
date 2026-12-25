@@ -34,7 +34,7 @@ Native `blood test` prints `blood trap: <code>` and exits 1. Built programs exit
 
 - `std.buf.get<T>` borrows/traps; `Vec.get`, `std.json.Value.get`/`at` clone: use `get_view`/`at_view`. `to_str()` is owned; drop `.clone()`.
 - Avoid slice allocation: `let tail: view str = s[a..b]`.
-- `for x in vec` borrows, `for x in move xs` owns. FIFO drain: `v.reverse()`, `v.pop()`; after `v[last]`, `v.truncate(last)`. No `move v[i]`: use `std.Vec.replace(mut v, i, move x)` / `std.Vec.take(mut v, i)`.
+- `for x in vec` borrows; `for x in move v` owns/drains FIFO (queue: `std.VecDeque`). After `v[last]`, `v.truncate(last)`. No `move v[i]`: `std.Vec.replace(mut v, i, move x)` / `std.Vec.take(mut v, i)`.
 
 ## Not here yet
 - No imports: only `@prelude` items are bare; use full paths for `std`, `bind`, `cli`, `abi`, `ws`.

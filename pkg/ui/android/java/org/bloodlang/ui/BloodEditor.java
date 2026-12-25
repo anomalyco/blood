@@ -38,7 +38,8 @@ final class BloodEditor extends EditText {
     private static final int SPAN_BYTES = 16;
     private static final int SPAN_MEDIUM = 1;
     private static final int ACTION_HOLD_IME = 0x40000000;
-    private static final int ACTION_MASK = 0x3fffffff;
+    private static final int ACTION_NO_CAP_SENTENCES = 0x20000000;
+    private static final int ACTION_MASK = 0x1fffffff;
     private static final Rect EMPTY_CLIP = new Rect(0, 0, 0, 0);
     private static final byte[] EMPTY_SPANS = new byte[0];
 
@@ -46,7 +47,7 @@ final class BloodEditor extends EditText {
     private final InputMethodManager ime;
     private long field, revision;
     private int kind, action;
-    private boolean updating, holdIme, heldDirty;
+    private boolean updating, holdIme, heldDirty, noCapSentences;
     private ActionMode activeActionMode;
     private float density;
     private int lastHeight;
@@ -227,7 +228,10 @@ final class BloodEditor extends EditText {
 
     private void configure(int face, float size, float line, Typeface font) {
         int type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT;
-        if (kind == 1) type |= InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES;
+        if (kind == 1) {
+            type |= InputType.TYPE_TEXT_FLAG_MULTI_LINE;
+            if (!noCapSentences) type |= InputType.TYPE_TEXT_FLAG_CAP_SENTENCES;
+        }
         if (kind == 2) type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD;
         if (kind == 3) type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI;
         if (kind == 4) type = InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL;
@@ -255,6 +259,7 @@ final class BloodEditor extends EditText {
             field = 0;
             setHoldIme(false);
             heldDirty = false;
+            noCapSentences = false;
             ownedSpans.clear();
             lastSpans = EMPTY_SPANS;
             lastSpanText = null;
@@ -278,6 +283,7 @@ final class BloodEditor extends EditText {
         int keyboard = data.getInt(), actionWord = data.getInt();
         int enter = actionWord & ACTION_MASK;
         boolean hold = (actionWord & ACTION_HOLD_IME) != 0;
+        boolean noCaps = (actionWord & ACTION_NO_CAP_SENTENCES) != 0;
         boolean wasHeld = holdIme;
         if (hold) {
             setClipBounds(EMPTY_CLIP);
@@ -319,7 +325,7 @@ final class BloodEditor extends EditText {
             }
             lastCaret = caretColor;
         }
-        boolean changed = field != id || keyboard != kind || action != enter;
+        boolean changed = field != id || keyboard != kind || action != enter || noCapSentences != noCaps;
         boolean restore = wasHeld && !hold && heldDirty;
         // An echo, even one several frames old, must never reset the live Editable.
         if (!changed && !restore && revision == version) {
@@ -345,6 +351,7 @@ final class BloodEditor extends EditText {
         revision = version;
         kind = keyboard;
         action = enter;
+        noCapSentences = noCaps;
         heldDirty = false;
         BaseInputConnection.removeComposingSpans(getText());
         configure(face, size, line, font);
