@@ -294,6 +294,8 @@ extern uint64_t ui_metal_test_glyph_uploads(UiMetal *);
 extern uint32_t ui_metal_test_large_glyph_count(UiMetal *);
 extern uint32_t ui_metal_test_cached_fallback_count(UiMetal *);
 extern bool ui_metal_test_atlas_overflowed(UiMetal *);
+extern void ui_metal_test_set_fail_large_glyph_alloc(UiMetal *, bool);
+extern uint32_t ui_metal_test_large_glyph_alloc_attempts(UiMetal *);
 extern uint64_t ui_metal_test_instance_grows(UiMetal *);
 extern bool ui_metal_test_used_metallib(UiMetal *);
 extern uint32_t ui_metal_test_pipeline_count(UiMetal *);
@@ -2739,8 +2741,8 @@ static bool verify_large_glyphs(const char *png) {
     size_t pixels = fallback ? lit(&box, 0, 0, 400, 500) : 0;
     fallback = fallback && pixels > 40 && pixels < 384;
 #ifdef UI_METAL_TEST
-    // Drawing only the evicted-out glyph finds all 128 earlier slots stale and schedules a reset
-    // without caching GLYPH_FALLBACK under its key.
+    // Drawing only the previously missing 140th glyph finds all 128 earlier slots stale and
+    // schedules a reset without caching GLYPH_FALLBACK under its key.
     fallback = fallback && ui_metal_test_cached_fallback_count(m) == 0u &&
                ui_metal_test_atlas_overflowed(m);
 #endif
@@ -2801,6 +2803,43 @@ static bool verify_large_glyphs(const char *png) {
     ok = ok && sweep_ok;
     free(sweep_img.px);
     ui_metal_destroy(m);
+
+#ifdef UI_METAL_TEST
+    // Persistent dedicated texture allocation failure retries at most once per frame, does not
+    // consume the raster budget to starve later small glyphs or trigger glyph_budget_short, and
+    // recovers on the next frame once allocation succeeds again.
+    m = ui_metal_create(NULL, 400, 420, 2, true);
+    if (!m) return false;
+    const uint8_t oom_text[] = "Qa";
+    TextRun oom_runs[41];
+    for (uint32_t i = 0; i < 40; i++) {
+        oom_runs[i] = run(8, 40, 380, 360, 0, 1, 200, 0);
+    }
+    oom_runs[40] = run(8, 0, 200, 36, 1, 1, 16, 0);
+    ui_metal_test_set_glyph_budget(m, 1u, 1uLL, true);
+    ui_metal_test_set_fail_large_glyph_alloc(m, true);
+    Png oom_img = {0}, oom_rec = {0};
+    bool oom_ok = glyph_frame(m, oom_runs, 41, oom_text, 2, png, &oom_img);
+    size_t oom_small_ink = oom_ok ? lit(&oom_img, 0, 0, 200, 36) : 0;
+    size_t oom_box_ink = oom_ok ? lit(&oom_img, 0, 40, 400, 380) : 0;
+    oom_ok = oom_ok && oom_small_ink > 0 && oom_box_ink > 40 && oom_box_ink < 384 &&
+             ui_metal_test_large_glyph_alloc_attempts(m) == 1u &&
+             ui_metal_test_large_glyph_count(m) == 0u &&
+             ui_metal_test_cached_fallback_count(m) == 0u &&
+             !ui_metal_test_glyph_budget_short(m);
+    ui_metal_test_set_fail_large_glyph_alloc(m, false);
+    ui_metal_test_set_glyph_budget(m, 0u, 0uLL, false);
+    bool oom_recovered = glyph_frame(m, &oom_runs[0], 1, oom_text, 2, png, &oom_rec);
+    size_t oom_rec_ink = oom_recovered ? lit(&oom_rec, 0, 40, 400, 380) : 0;
+    oom_ok = oom_ok && oom_recovered && oom_rec_ink >= 200u * 4u &&
+             ui_metal_test_large_glyph_count(m) == 1u &&
+             ui_metal_test_cached_fallback_count(m) == 0u;
+    printf("large_glyphs: alloc_fail=%s small_ink=%zu box_ink=%zu rec_ink=%zu\n",
+           oom_ok ? "ok" : "FAILED", oom_small_ink, oom_box_ink, oom_rec_ink);
+    ok = ok && oom_ok;
+    free(oom_img.px); free(oom_rec.px);
+    ui_metal_destroy(m);
+#endif
 
     // A raster taller than the supported path still produces a box, never an empty or cached entry.
     // A narrow clip avoids allocating a giant target; width <= 20 disables line truncation.

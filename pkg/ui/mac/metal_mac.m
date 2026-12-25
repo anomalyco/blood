@@ -61,11 +61,14 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 #define GLYPH_RASTER_BUDGET_NS      (4uLL * 1000000uLL)
 #define GLYPH_RASTER_MIN_PER_FRAME  32u
 // Large glyphs keep one full-resolution coverage texture, not four atlas copies. Both limits
-// are per renderer; dedicated large-glyph exhaustion keeps resident glyphs until a face/scale
-// reset, while small-glyph shelf/hash exhaustion triggers a cooldown-gated atlas reset.
+// are per renderer; small-glyph shelf/hash exhaustion (and dedicated large-glyph exhaustion when
+// at least one dedicated slot is stale from an earlier frame) triggers a cooldown-gated atlas
+// reset, while a single frame that keeps every resident dedicated slot live does not thrash.
 #define LARGE_GLYPH_CAP   128
 #define LARGE_GLYPH_BYTES (24u << 20)
 #define GLYPH_MAX_PX      2048
+_Static_assert((size_t)GLYPH_MAX_PX * (size_t)GLYPH_MAX_PX * 4u <= LARGE_GLYPH_BYTES,
+               "single max-size glyph must fit in the dedicated pool");
 #define GLYPH_SINGLE_BIN_PX 128
 #define GLYPH_FALLBACK      (LARGE_GLYPH_CAP + 1)
 #define GLYPH_COLOR_BIT     0x8000u
@@ -424,6 +427,7 @@ struct UiMetal {
     id<MTLTexture>             large_glyph_tex[LARGE_GLYPH_CAP];
     uint64_t                   large_glyph_last_frame[LARGE_GLYPH_CAP];
     uint64_t                   glyph_frame_seq;
+    uint64_t                   dedicated_alloc_fail_frame;
     id<MTLTexture>             glyph_fallback_tex;
     uint32_t                   large_glyph_count;
     size_t                     large_glyph_bytes;
@@ -445,6 +449,8 @@ struct UiMetal {
     uint64_t                   test_glyph_budget_ns;
     uint32_t                   test_glyph_budget_min;
     bool                       test_glyph_budget_force;
+    bool                       test_fail_large_glyph_alloc;
+    uint32_t                   test_large_glyph_alloc_attempts;
     uint64_t                   test_drop_retry_base_ns;
     uint64_t                   test_frame_wait_ns;
 #endif
@@ -2029,7 +2035,8 @@ bool ui_metal_clear_external(UiMetal *m, uint32_t slot) {
 static const AtlasEntry *glyph_fallback(UiMetal *m) {
     static const AtlasEntry box = { .w = 16, .h = 24, .by = -24, .used = true, .texture = GLYPH_FALLBACK };
     if (!m->glyph_limit_reported) {
-        fprintf(stderr, "ui metal: glyph cache or raster limit reached; drawing missing-glyph boxes until atlas reset\n");
+        fprintf(stderr,
+                "ui metal: glyph cache or raster limit reached; drawing missing-glyph boxes\n");
         m->glyph_limit_reported = true;
     }
     return &box;
@@ -2230,6 +2237,12 @@ uint32_t ui_metal_test_cached_fallback_count(UiMetal *m) {
     return count;
 }
 bool ui_metal_test_atlas_overflowed(UiMetal *m) { return m ? m->atlas_overflowed : false; }
+void ui_metal_test_set_fail_large_glyph_alloc(UiMetal *m, bool fail) {
+    if (m) m->test_fail_large_glyph_alloc = fail;
+}
+uint32_t ui_metal_test_large_glyph_alloc_attempts(UiMetal *m) {
+    return m ? m->test_large_glyph_alloc_attempts : 0u;
+}
 uint64_t ui_metal_test_frame_builds(UiMetal *m) { return m->txb_frame_builds; }
 uint64_t ui_metal_test_label_builds(UiMetal *m) { return m->label_builds; }
 uint64_t ui_metal_test_label_trunc_builds(UiMetal *m) { return m->label_trunc_builds; }
@@ -2779,7 +2792,7 @@ miss:;
         if (m->large_glyph_count == LARGE_GLYPH_CAP ||
             bytes > LARGE_GLYPH_BYTES - m->large_glyph_bytes) {
             bool reclaimable = !was_large;
-            if (!reclaimable && bytes <= LARGE_GLYPH_BYTES) {
+            if (!reclaimable) {
                 // Schedule a reset for large glyphs only when a dedicated slot is stale from an
                 // earlier frame, so repeating one overfull frame cannot thrash.
                 for (uint32_t i = 0; i < m->large_glyph_count; i++) {
@@ -2792,6 +2805,9 @@ miss:;
             if (reclaimable) m->atlas_overflowed = true;
             return glyph_fallback(m);
         }
+        // Bound dedicated texture allocation failures to one attempt per frame so persistent OOM
+        // neither re-rasterizes every occurrence nor spins an immediate budget-short redraw loop.
+        if (m->dedicated_alloc_fail_frame == m->glyph_frame_seq) return glyph_fallback(m);
     }
     CGContextRef ctx = NULL;
     uint32_t scratch_h = 0u;
@@ -2831,11 +2847,11 @@ miss:;
     uint64_t raster_t0 = m->glyph_budget_active ? now_ns(m) : 0uLL;
     CTFontDrawGlyphs(font, &glyph, &pos, 1, ctx);
     CGContextRestoreGState(ctx);
+    uint64_t raster_dt = 0uLL;
     if (m->glyph_budget_active) {
         uint64_t raster_t1 = now_ns(m);
         uint64_t dt = raster_t1 >= raster_t0 ? raster_t1 - raster_t0 : 0uLL;
-        m->glyph_raster_ns += dt ? dt : 1uLL;
-        m->glyph_raster_n++;
+        raster_dt = dt ? dt : 1uLL;
     }
 
     // Trim exact-zero outer rasterization padding so GlyphInst bounds match actual ink (glyph_fs
@@ -2844,6 +2860,10 @@ miss:;
     int trim_t = 0, trim_b = gh, trim_l = 0, trim_r = gw;
     while (trim_t < trim_b && !glyph_row_has_ink(scratch + (size_t)trim_t * scratch_stride, gw, bpp)) trim_t++;
     if (trim_t == trim_b) {
+        if (m->glyph_budget_active) {
+            m->glyph_raster_ns += raster_dt;
+            m->glyph_raster_n++;
+        }
         m->glyph_map[idx] = (AtlasEntry){ .key = key, .used = true };
         return &m->glyph_map[idx];
     }
@@ -2869,8 +2889,18 @@ miss:;
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:(NSUInteger)gw height:(NSUInteger)gh mipmapped:NO];
         td.usage = MTLTextureUsageShaderRead;
         td.storageMode = cpu_tex_storage_mode(m->device);
+#ifdef UI_METAL_TEST
+        m->test_large_glyph_alloc_attempts++;
+        id<MTLTexture> tex = m->test_fail_large_glyph_alloc
+            ? nil
+            : [m->device newTextureWithDescriptor:td];
+#else
         id<MTLTexture> tex = [m->device newTextureWithDescriptor:td];
-        if (!tex) goto fallback;
+#endif
+        if (!tex) {
+            m->dedicated_alloc_fail_frame = m->glyph_frame_seq;
+            goto fallback;
+        }
         [tex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)gw, (NSUInteger)gh) mipmapLevel:0 withBytes:src bytesPerRow:scratch_stride];
         m->large_glyph_last_frame[m->large_glyph_count] = m->glyph_frame_seq;
         m->large_glyph_tex[m->large_glyph_count++] = tex;
@@ -2902,6 +2932,12 @@ miss:;
             m->shelf_h = next_sh;
             texture = 0u;
         }
+    }
+    // Charge the per-frame raster budget only once the glyph is committed to glyph_map so a
+    // failed post-raster allocation cannot trigger glyph_budget_short without forward progress.
+    if (m->glyph_budget_active) {
+        m->glyph_raster_ns += raster_dt;
+        m->glyph_raster_n++;
     }
 #ifdef UI_METAL_TEST
     m->glyph_uploads++;
@@ -6097,10 +6133,7 @@ uint64_t ui_metal_render_frame(
                 txb_frame_cache_clear(m);
                 m->glyph_blit_n = 0;
                 m->glyph_stage_used = 0;
-                for (uint32_t i = 0; i < m->large_glyph_count; i++) {
-                    m->large_glyph_tex[i] = nil;
-                    m->large_glyph_last_frame[i] = 0uLL;
-                }
+                for (uint32_t i = 0; i < m->large_glyph_count; i++) m->large_glyph_tex[i] = nil;
                 m->large_glyph_count = 0;
                 m->large_glyph_bytes = 0;
                 m->glyph_limit_reported = false;
