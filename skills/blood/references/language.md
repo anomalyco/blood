@@ -218,9 +218,9 @@ checker refuses them with `invalid_pattern_guard` (`references/errors.md:111`).
 
 ## Failures
 
-Declare the failures a function propagates in its `fails` row. Tests infer their failure rows. `?` passes a failure up, and on an
-`Option`- or `Result`-shaped value, returns `.None` or `.Err(e)` early when the enclosing function
-returns the same enum. `??` turns any failure or `.None` into a default.
+Declare propagated failures in a `fails` row; tests infer theirs. `?` passes a failure up. Inside a
+`try` block, `Result<T, E>?` raises `e`; outside, `Option`-/`Result`-shaped `?` returns `.None`/`.Err(e)`
+if the fn returns that enum (else `Result?` raises `e`). `??` defaults a failure or `.None`.
 
 ```blood
 struct TooBig { n: u64 }
