@@ -144,6 +144,13 @@ validate_stage_base() {
     for p in $stage_pkgs; do
         check_stage_entry "$base/ws/pkg/$p"
     done
+    if ! stage_links=$(find -P "$base" -type l); then
+        die_stage "STAGE_DIR could not be scanned for symlinks: $base"
+    fi
+    if [ -n "$stage_links" ]; then
+        first_link=$(printf '%s\n' "$stage_links" | sed -n '1p')
+        die_stage "STAGE_DIR must not contain symlinks: $first_link"
+    fi
 }
 
 # Validate user-supplied STAGE_DIR before resolving BLOOD or creating/deleting anything.

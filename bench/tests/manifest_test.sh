@@ -563,6 +563,17 @@ if [ -f "$WORK/iu-sym-target/std/keep" ]; then
 else
     fail "io-uring/build.sh leaves symlinked STAGE_DIR/ws target intact" "sentinel deleted"
 fi
+
+mkdir -p "$WORK/iu-db-target" "$WORK/iu-db-stage/db"
+printf 'keep-head\n' >"$WORK/iu-db-target/HEAD"
+printf 'io-uring-bench-stage-v1\n' >"$WORK/iu-db-stage/.io-uring-bench-stage"
+ln -s "$WORK/iu-db-target" "$WORK/iu-db-stage/db/k2"
+iu_expect_usage "io-uring/build.sh rejects symlinked STAGE_DIR/db/k2" "must not contain symlinks" env STAGE_DIR="$WORK/iu-db-stage" sh "$BENCH_DIR/io-uring/build.sh" check
+if [ "$(cat "$WORK/iu-db-target/HEAD")" = "keep-head" ]; then
+    ok "io-uring/build.sh leaves symlinked STAGE_DIR/db/k2 target intact"
+else
+    fail "io-uring/build.sh leaves symlinked STAGE_DIR/db/k2 target intact" "HEAD modified"
+fi
 iu_expect_usage "io-uring/build.sh rejects STAGE_DIR inside repo" "inside the repository" env STAGE_DIR="$REPO/bench/io-uring/out-stage-test" sh "$BENCH_DIR/io-uring/build.sh" check
 
 mkdir -p "$WORK/iu-lp/a/stage" "$WORK/iu-lp/b/sub" "$WORK/iu-lp/b/stage/ws/std"
@@ -615,6 +626,7 @@ done <<'EOF'
 --unknown|unknown argument
 EOF
 iu_expect_usage 'io-uring/run.sh rejects --require-uring ""' "--require-uring must not be empty" sh "$BENCH_DIR/io-uring/run.sh" --require-uring ""
+iu_expect_usage "io-uring/run.sh rejects --workloads '*'" "unknown workload in --workloads: '*'" sh "$BENCH_DIR/io-uring/run.sh" --workloads '*'
 
 if [ "$(uname -s)" = "Linux" ] && command -v jq >/dev/null 2>&1; then
     iu_fake="$WORK/iu-fake-bin"

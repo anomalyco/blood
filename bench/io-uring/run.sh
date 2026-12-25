@@ -22,7 +22,7 @@
 #   --client-cpus SPEC        Pin client process via taskset -c SPEC
 #   --check-quiet             Exit 3 when 1-minute load exceeds --max-load
 #   --max-load FLOAT          Load threshold for --check-quiet (default: 0.5)
-#   --require-uring LIST      Comma-separated workloads (or "all") that must open an io_uring fd
+#   --require-uring LIST      Comma-separated workloads (or "all") where every shard must use io_uring (0 epoll fds)
 #   --bin PATH                Prebuilt io-uring-bench binary (default: bench/io-uring/io-uring-bench)
 #   --out FILE                Write schema 1 JSON report to FILE (default: bench/io-uring/out/run.json)
 #   --no-table                Suppress the human-readable summary table on stdout
@@ -97,7 +97,10 @@ check_cpu_spec() {
 
 valid_workload() {
     case "$1" in
-        http_app|http_exchange|http_worker|grpc_unary) return 0 ;;
+        ''|*,*) return 1 ;;
+    esac
+    case ",$all_workloads," in
+        *",$1,"*) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -141,7 +144,7 @@ while [ "$#" -gt 0 ]; do
         --out=*) out_file=${1#--out=}; check_nonempty "--out" "$out_file"; shift ;;
         --no-table) show_table=0; shift ;;
         --list)
-            printf 'http_app\nhttp_exchange\nhttp_worker\ngrpc_unary\n'
+            printf '%s\n' "$all_workloads" | tr ',' '\n'
             exit 0
             ;;
         -h|--help)
@@ -185,17 +188,21 @@ check_workload_csv() {
     case "$csv" in
         ''|,*|*,|*,,*) die_usage "$flag must be a comma-separated list with no empty entries (got '$csv')" ;;
     esac
-    seen=" "
+    seen=","
     old_ifs=$IFS
     IFS=,
-    for item in $csv; do
-        valid_workload "$item" || { IFS=$old_ifs; die_usage "unknown workload in $flag: '$item'"; }
-        case "$seen" in
-            *" $item "*) IFS=$old_ifs; die_usage "duplicate workload in $flag: '$item'" ;;
-        esac
-        seen="$seen$item "
-    done
+    set -f
+    # shellcheck disable=SC2086
+    set -- $csv
+    set +f
     IFS=$old_ifs
+    for item in "$@"; do
+        valid_workload "$item" || die_usage "unknown workload in $flag: '$item'"
+        case "$seen" in
+            *",$item,"*) die_usage "duplicate workload in $flag: '$item'" ;;
+        esac
+        seen="$seen$item,"
+    done
 }
 
 check_workload_csv "--workloads" "$workloads"
@@ -205,9 +212,16 @@ if [ "$require_uring" = "all" ]; then
     require_uring="$workloads"
 elif [ -n "$require_uring" ]; then
     check_workload_csv "--require-uring" "$require_uring"
-    for item in $(printf '%s' "$require_uring" | tr ',' ' '); do
-        case " $wl_list " in
-            *" $item "*) ;;
+    old_ifs=$IFS
+    IFS=,
+    set -f
+    # shellcheck disable=SC2086
+    set -- $require_uring
+    set +f
+    IFS=$old_ifs
+    for item in "$@"; do
+        case ",$workloads," in
+            *",$item,"*) ;;
             *) die_usage "--require-uring workload '$item' is not in --workloads ($workloads)" ;;
         esac
     done
@@ -353,11 +367,10 @@ inspect_server() {
 }
 
 requires_uring_for() {
-    want=$1
-    for item in $(printf '%s' "$require_uring" | tr ',' ' '); do
-        if [ "$item" = "$want" ]; then return 0; fi
-    done
-    return 1
+    case ",$require_uring," in
+        *",$1,"*) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 trials_file="$tmp/trials.jsonl"

@@ -249,11 +249,104 @@ priv fn sync_interest(
     current = desired
 }
 
+@derive(Copy, std.Eq)
+priv enum HttpRead {
+    Blocked
+    Data
+    DataThenEof
+    Eof
+    Failed
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum ReplyOutcome {
+    Pending
+    Completed
+}
+
 priv fn recv_once(fd: std.os.Fd, mut rx: std.bytes.Bytes, chunk: u64) -> IoStep needs { std.sys.Net } {
     match (try std.sys.Net.recv_upto(fd, mut rx, chunk)) {
         .Ok(n) => if n == 0u64 { .Eof } else { .Done }
         .Err(err) => if is_transient(err) { .Blocked } else { .Failed }
     }
+}
+
+/// Drains all currently readable bytes from a non-blocking HTTP/1.1 socket up
+/// to `MAX_REPLY_BUF + 1` so queued surplus bytes (including across an
+/// `HTTP_READ_CHUNK` boundary) are caught before reusing or retiring the socket.
+priv fn recv_http_available(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> HttpRead needs { std.sys.Net } {
+    let got_any: bool = false
+    loop {
+        if rx.len() > MAX_REPLY_BUF { return .Data }
+        let cap: u64 = std.num.min<u64>(HTTP_READ_CHUNK, (MAX_REPLY_BUF + 1u64) - rx.len())
+        match (try std.sys.Net.recv_upto(fd, mut rx, cap)) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return if got_any { .DataThenEof } else { .Eof }
+                }
+                got_any = true
+            }
+            .Err(err) => {
+                if err.is_interrupted() { continue }
+                if err.kind is .WouldBlock {
+                    return if got_any { .Data } else { .Blocked }
+                }
+                return .Failed
+            }
+        }
+    }
+}
+
+priv fn drain_http_reply(
+    workload: Workload,
+    items: [str],
+    fd: std.os.Fd,
+    mut conn: HttpConn,
+    deadline_ns: u64,
+    mut out: WorkerResult,
+) -> ReplyOutcome needs { std.sys.Net, std.sys.Clock } fails { RunError } {
+    let saw_eof: bool = match recv_http_available(fd, mut conn.rx) {
+        .Blocked => return .Pending
+        .Failed => fail RunError { message: "http recv failed" }
+        .Eof => fail RunError { message: "http server closed keep-alive connection early" }
+        .Data => false
+        .DataThenEof => true
+    }
+    let .Some(flight) = conn.in_flight else {
+        fail parity_error("http unsolicited response bytes")
+    }
+    if conn.rx.len() > MAX_REPLY_BUF {
+        fail parity_error("http response exceeded buffer limit")
+    }
+    let outcome: ReplyOutcome = match step_http_reply(conn.rx.view_of()) {
+        .NeedMore => .Pending
+        .Invalid => fail parity_error("http malformed or unexpected response framing")
+        .Complete { status, body_start, body_len, total } => {
+            let now_ns: u64 = std.sys.Clock.now()
+            let body: [u8] = conn.rx.view_of()[body_start..body_start + body_len]
+            let body_ok: bool = if workload is .HttpWorker {
+                std.bytes.eq(body, items[flight.seq % SEED_ROWS])
+            } else {
+                std.bytes.eq(body, HTTP_OK_BODY)
+            }
+            if status != 200u16 || !body_ok {
+                fail parity_error("http parity mismatch for seq ${flight.seq}: status=${status} len=${body_len}")
+            }
+            check_deadline(now_ns, deadline_ns)?
+            if flight.phase is .Timed {
+                out.digest = out.digest.wrapping_add(digest_entry(flight.seq, status, body))
+                out.latencies.push(if now_ns >= flight.sent_ns { now_ns - flight.sent_ns } else { 0u64 })
+                out.completed += 1u64
+            }
+            conn.rx.consume(total)
+            conn.in_flight = .None
+            .Completed
+        }
+    }
+    if saw_eof {
+        fail RunError { message: "http server closed keep-alive connection early" }
+    }
+    outcome
 }
 
 @inline
@@ -351,41 +444,8 @@ priv fn run_http_phase(
                 }
             }
             if ev.readable || ev.hangup || ev.error {
-                let rstep: IoStep = recv_once(fds[slot], mut conns[slot].rx, HTTP_READ_CHUNK)
-                if rstep is .Failed { fail RunError { message: "http recv failed" } }
-                if rstep is .Eof { fail RunError { message: "http server closed keep-alive connection early" } }
-                if rstep is .Done {
-                    if conns[slot].in_flight is .None {
-                        fail parity_error("http unsolicited response bytes")
-                    }
-                    match step_http_reply(conns[slot].rx.view_of()) {
-                        .NeedMore => ()
-                        .Invalid => fail parity_error("http malformed or unexpected response framing")
-                        .Complete { status, body_start, body_len, total } => {
-                            let .Some(flight) = conns[slot].in_flight else {
-                                fail parity_error("http unsolicited response")
-                            }
-                            let now_ns: u64 = std.sys.Clock.now()
-                            let body: [u8] = conns[slot].rx.view_of()[body_start..body_start + body_len]
-                            let body_ok: bool = if workload is .HttpWorker {
-                                std.bytes.eq(body, items[flight.seq % SEED_ROWS])
-                            } else {
-                                std.bytes.eq(body, HTTP_OK_BODY)
-                            }
-                            if status != 200u16 || !body_ok {
-                                fail parity_error("http parity mismatch for seq ${flight.seq}: status=${status} len=${body_len}")
-                            }
-                            check_deadline(now_ns, deadline_ns)?
-                            if flight.phase is .Timed {
-                                out.digest = out.digest.wrapping_add(digest_entry(flight.seq, status, body))
-                                out.latencies.push(if now_ns >= flight.sent_ns { now_ns - flight.sent_ns } else { 0u64 })
-                                out.completed += 1u64
-                            }
-                            conns[slot].rx.consume(total)
-                            conns[slot].in_flight = .None
-                            done += 1u64
-                        }
-                    }
+                if drain_http_reply(workload, items, fds[slot], mut conns[slot], deadline_ns, mut out)? is .Completed {
+                    done += 1u64
                 }
             }
             http_issue_and_flush(workload, phase, slot, fds[slot], mut conns[slot], mut poller, mut next_seq, end_seq)?
