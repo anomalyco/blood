@@ -208,6 +208,36 @@ priv fn sq_plan_tag(p: Plan) -> str {
     }
 }
 
+/// Run `sql` directly through `run_query` (no `.Describe` pass) with `o.k = 1`
+/// bound in both `env.outer` and `q.outer`, returning the outcome and `q`.
+priv fn run_direct_with_outer(
+    mut db: Database,
+    sql: str,
+) -> (Result<Outcome, Error>, Query) needs { std.sys.Fs } fails { Error } {
+    fresh_catalog(mut db.session)?
+    let .Some(cat) = db.session.catalog else { fail .Corrupt }
+    let q = statement_with_key(sql, [], db.session.hash_key)?
+    let outer = OuterScope {
+        name: "o",
+        cols: [result_column("k", .Integer, .Binary, 0)],
+        vals: [.Int(1)],
+        rowid: 1,
+        without_rowid: true,
+    }
+    q.outer = .Some(outer.clone())
+    let env = Scope {
+        tables: [], retained: 0, statements: 0, params: [],
+        outer: .Some(move outer), hash_key: db.session.hash_key,
+    }
+    let rel = relation()
+    let out = Output.memory()
+    let mode = Run { destination: .Typed, depth: 1, trusted_indexes: db.session.trusted }
+    let res = try {
+        run_query(mut db.session.pager, mut q, cat.schema, mut env, mode, mut rel, mut out)?
+    }
+    (res, q)
+}
+
 /// Assert `inner_plan_with_outer` picks the expected access plan shape.
 priv fn assert_plan(
     mut db: Database,
@@ -226,8 +256,10 @@ test "outer-only aggregate in correlated subquery returns Unsupported" {
         defer Database.close(move db)
         let _ = db.exec("CREATE TABLE u(id INTEGER PRIMARY KEY, k INT);")?
         let _ = db.exec("CREATE TABLE p(id INTEGER PRIMARY KEY, uid INT);")?
+        let _ = db.exec("CREATE TABLE wr(a INT PRIMARY KEY) WITHOUT ROWID;")?
         let _ = db.exec("CREATE TABLE e(z INT);")?
         let _ = db.exec("INSERT INTO p VALUES(1,1),(2,1),(3,2);")?
+        let _ = db.exec("INSERT INTO wr VALUES(10),(20);")?
 
         let rejected_inner: [str] = [
             "(SELECT max(u.id) FROM p WHERE p.uid = u.id)",
@@ -244,6 +276,22 @@ test "outer-only aggregate in correlated subquery returns Unsupported" {
             "(SELECT max((1, u.id) IN (SELECT 1, 2 WHERE 0)) FROM p)",
             "(SELECT max(u.id + ((SELECT p.id) IN ())) FROM p)",
             "(SELECT 1 FROM p GROUP BY p.uid HAVING max(u.id) > 1 LIMIT 1)",
+            // Non-liftable nested subqueries without rowid shadowing (hits scope_ref = .Outer).
+            "(SELECT max((SELECT u.id + 0)))",
+            "(SELECT max((SELECT u.id + 0)) FROM wr)",
+            "(SELECT max((SELECT u.id + 0)) FROM (SELECT 1 AS z))",
+            // Row-value subquery pairs (row_pair == 2) with outer refs on LHS and RHS.
+            "(SELECT max((SELECT u.id, 1) = (SELECT 1, 1)))",
+            "(SELECT max((SELECT u.id, 1) IN (SELECT 1, 1)))",
+            "(SELECT max((SELECT u.id, 1) NOT IN (SELECT 1, 1)))",
+            "(SELECT max((SELECT 1, 1) = (SELECT u.id, 1)))",
+            "(SELECT max((SELECT 1, 1) IN (SELECT u.id, 1)))",
+            "(SELECT max((SELECT u.id, 1) = (SELECT 1, 1)) FROM wr)",
+            "(SELECT max((SELECT u.id, 1) IN (SELECT 1, 1)) FROM wr)",
+            // Lifted IN and deferred runtime-error row-test subqueries.
+            "(SELECT 1 AS c FROM wr GROUP BY 1 HAVING max(1 IN (SELECT c WHERE u.k > 0)) = 1)",
+            "(SELECT max((1, (SELECT abs(-9223372036854775808) + u.id)) = (2, 0)))",
+            "(SELECT max((1, (SELECT u.id + (SELECT abs(-9223372036854775808)))) = (2, 0)))",
         ]
         // Rejected even on an empty outer table and during prepare.
         for inner in rejected_inner {
@@ -291,6 +339,52 @@ test "outer-only aggregate in correlated subquery returns Unsupported" {
         assert tp_exec_err(mut db, "$trig$trig_body") == "OK"
         assert tp_exec_err(mut db, "INSERT INTO u VALUES(3, 7);") == "OK"
         assert tp_rows(mut db, "SELECT v FROM log") == "3"
+
+        // Direct non-describe `run_query` calls must still stamp `scope_ref = .Outer`
+        // and reject outer-only aggregates, including when a nested subquery defers
+        // a runtime error or rewrites a lifted `IN` target to `.Bin`.
+        let direct_cases: [str] = [
+            "SELECT max((SELECT o.k + 0))",
+            "SELECT max((SELECT o.k + 0)) FROM wr",
+            "SELECT max((SELECT o.k + 0)) FROM (SELECT 1 AS z)",
+            "SELECT max((SELECT o.k, 1) = (SELECT 1, 1))",
+            "SELECT max((SELECT o.k, 1) IN (SELECT 1, 1))",
+            "SELECT 1 AS c FROM wr GROUP BY 1 HAVING max(1 IN (SELECT c WHERE o.k > 0)) = 1",
+        ]
+        for sql in direct_cases {
+            let (res, dq) = run_direct_with_outer(mut db, sql)?
+            assert res is .Err(.Unsupported)
+            assert dq.uses_outer
+            assert dq.subqueries.len() >= 1
+            assert dq.subqueries[0].scope_ref == .Outer
+        }
+
+        let ovf = "abs(-9223372036854775808)"
+        let deferred_cases: [str] = [
+            "SELECT max((1, (SELECT $ovf + o.k)) = (2, 0))",
+            "SELECT max((1, (SELECT o.k + (SELECT $ovf))) = (2, 0))",
+            "SELECT max((1, (SELECT x + $ovf FROM (SELECT o.k AS x))) = (2, 0))",
+        ]
+        for sql in deferred_cases {
+            let (res, dq) = run_direct_with_outer(mut db, sql)?
+            assert res is .Err(.Unsupported)
+            assert dq.uses_outer
+            assert dq.subqueries.len() >= 1
+            assert dq.subqueries[0].scope_ref == .Outer
+            let tk = dq.exprs[dq.subqueries[0].target.raw].kind
+            assert tk is .SetTest(st) && st.kind is .DeferredErr(.IntegerOverflow)
+        }
+
+        // `expr_scope_ref` follows `EXPR_HINT_LIFTED_IN` when `outer_result` rewrites
+        // a lifted `.Membership` target to `.Bin` with otherwise constant operands.
+        let lq = empty_query()
+        let lhs = push_node(mut lq, .Lit(.Int(1)))
+        let rhs = push_node(mut lq, .Lit(.Int(1)))
+        let target = push_subquery(mut lq, "SELECT 1", .None, .Membership(lhs, false), [], false)
+        lq.subqueries[0].scope_ref = .Outer
+        lq.exprs[target.raw].kind = .Bin(ExprBin { lhs, rhs, op: CMP_EQ })
+        lq.exprs[target.raw].hint |= EXPR_HINT_LIFTED_IN
+        assert expr_scope_ref(lq, target, 0)? == .Outer
     }
 }
 
@@ -375,6 +469,121 @@ test "derived, CTE, and view REAL columns promote compound integers" {
             let big_cte = "WITH w(r) AS MATERIALIZED ($big_src) "
             let big_q = "${big_cte}SELECT typeof(r) FROM w WHERE r = 9007199254740992"
             assert tp_rows(mut db, big_q) == "real"
+
+            // First-arm bare numeric CAST lowers to NUMERIC in compounds (not REAL),
+            // while later-arm and COLLATE-wrapped CASTs retain REAL affinity.
+            let cast_q = "SELECT typeof(r), r / 4 FROM "
+            let cast_first = "(SELECT CAST(1 AS REAL) AS r UNION ALL SELECT 2)"
+            let cf = db.query("$cast_q$cast_first ORDER BY r")?
+            assert cf.rows.len() == 2
+            assert cf.rows[0].vals[1] is .Real(cf0) && cf0 == 0.25
+            assert cf.rows[1].vals[1] is .Int(cf1) && cf1 == 0
+            assert tp_rows(mut db, "SELECT typeof(r) FROM $cast_first ORDER BY r") ==
+                "real;integer"
+            assert tp_rows(mut db, "SELECT r = '2' FROM $cast_first WHERE r = 2") == "1"
+
+            let cast_second = "(SELECT 2 AS r UNION ALL SELECT CAST(1 AS REAL))"
+            let cs = db.query("$cast_q$cast_second ORDER BY r")?
+            assert cs.rows.len() == 2
+            assert cs.rows[0].vals[1] is .Real(cs0) && cs0 == 0.25
+            assert cs.rows[1].vals[1] is .Real(cs1) && cs1 == 0.5
+            assert tp_rows(mut db, "SELECT typeof(r) FROM $cast_second ORDER BY r") == "real;real"
+
+            let _ = db.exec("CREATE TABLE rnum(z NUMERIC); INSERT INTO rnum VALUES(2);")?
+            let _ = db.exec("CREATE TABLE rt(t TEXT); INSERT INTO rt VALUES('2');")?
+            let _ = db.exec("CREATE TABLE rb(b BLOB); INSERT INTO rb VALUES(2);")?
+            let _ = db.exec(
+                "CREATE VIEW vw_cast AS SELECT CAST(1 AS REAL) AS r UNION ALL SELECT 2;",
+            )?
+            let _ = db.exec("CREATE VIEW vw_v1 AS SELECT x AS r FROM rf UNION ALL VALUES (2);")?
+            let _ = db.exec(
+                "CREATE VIEW vw_v2 AS SELECT x AS r FROM rf UNION ALL VALUES (2), (3);",
+            )?
+            let _ = db.exec(
+                "CREATE VIEW vw_v2_first AS VALUES (2), (3) UNION ALL SELECT x FROM rf;",
+            )?
+
+            let c_union = "(SELECT CAST(1 AS REAL) AS r UNION SELECT 2)"
+            let c_inter = "(SELECT CAST(2 AS REAL) AS r INTERSECT SELECT 2)"
+            let c_except = "(SELECT CAST(1 AS REAL) AS r UNION ALL SELECT 2 EXCEPT SELECT 1)"
+            let c_except2 = "(SELECT 2 AS r EXCEPT SELECT CAST(1 AS REAL))"
+            let c_rf = "(SELECT CAST(1 AS REAL) AS r UNION ALL SELECT x FROM rf UNION ALL SELECT 2)"
+            let c_coll = "(SELECT CAST(1 AS REAL) COLLATE BINARY AS r UNION ALL SELECT 2)"
+            let c_sub = "(SELECT r FROM (SELECT CAST(1 AS REAL) AS r) UNION ALL SELECT 2)"
+            let c_cte = "WITH w(r) AS (SELECT CAST(1 AS REAL) UNION ALL SELECT 2) "
+            let c_mcte = "WITH w(r) AS MATERIALIZED (SELECT CAST(1 AS REAL) UNION ALL SELECT 2) "
+            let v_cte1 = "WITH w(r) AS (SELECT x FROM rf UNION ALL VALUES (2)) "
+            let v_cte2 = "WITH w(r) AS (SELECT x FROM rf UNION ALL VALUES (2), (3)) "
+            let v_mcte2 = "WITH w(r) AS MATERIALIZED (SELECT x FROM rf UNION ALL VALUES (2), (3)) "
+            let v_cteu = "WITH w(r) AS (SELECT x FROM rf UNION VALUES (2), (3)) "
+            let v_ctei = "WITH w(r) AS (SELECT x FROM rf2 INTERSECT VALUES (2), (3)) "
+            let v_ctee = "WITH w(r) AS (VALUES (2), (3) EXCEPT SELECT x FROM rf) "
+            let v_first = "WITH w(r) AS (VALUES (2), (3) UNION ALL SELECT x FROM rf) "
+            let v_casti = "WITH w(r) AS (SELECT x FROM rf UNION ALL VALUES (CAST(2 AS INT)), (3)) "
+            let v_vc1 = "WITH w(r) AS (VALUES (CAST(1 AS REAL)), (2)) "
+            let v_vc2 = "WITH w(r) AS (VALUES (2), (CAST(1 AS REAL))) "
+            let v_2vc1 = "WITH w(r) AS (SELECT 2 UNION ALL VALUES (CAST(1 AS REAL)), (3)) "
+            let v_2vc2 = "WITH w(r) AS (SELECT 2 UNION ALL VALUES (3), (CAST(1 AS REAL))) "
+            let v_rt = "WITH w(r) AS (SELECT 2 UNION ALL VALUES (3), (4)) "
+            let v_tail_b = "SELECT 2 UNION ALL VALUES (3), (4) UNION ALL SELECT x FROM rf"
+            let v_tail = "WITH w(r) AS ($v_tail_b) "
+            let c_null = "(SELECT NULL AS r UNION ALL SELECT CAST(1 AS REAL) UNION ALL SELECT 2)"
+            let rf_num = "(SELECT x AS r FROM rf UNION ALL SELECT z FROM rnum)"
+            let num_rf = "(SELECT z AS r FROM rnum UNION ALL SELECT x FROM rf)"
+            assert merge_col_affinity(.None, .AnyNull, .Real, .CastNum) == (.Real, .Num)
+            assert merge_col_affinity(.Integer, .CastNum, .None, .Num) == (.Numeric, .Num)
+            let r2_cases: [(str, str)] = [
+                ("SELECT typeof(r) FROM $c_null ORDER BY r", "null;real;real"),
+                ("${v_tail}SELECT typeof(r) FROM w ORDER BY r", "real;integer;integer;integer"),
+                ("SELECT typeof(r) FROM vw_cast ORDER BY r", "real;integer"),
+                ("${c_cte}SELECT typeof(r) FROM w ORDER BY r", "real;integer"),
+                ("${c_mcte}SELECT typeof(r) FROM w ORDER BY r", "real;integer"),
+                ("SELECT typeof(r) FROM $c_union ORDER BY r", "real;integer"),
+                ("SELECT typeof(r) FROM $c_inter ORDER BY r", "real"),
+                ("SELECT typeof(r) FROM $c_except ORDER BY r", "integer"),
+                ("SELECT typeof(r) FROM $c_except2 ORDER BY r", "real"),
+                ("SELECT typeof(r) FROM $c_rf ORDER BY r", "real;real;integer"),
+                ("SELECT typeof(r) FROM $c_coll ORDER BY r", "real;real"),
+                ("SELECT typeof(r) FROM $c_sub ORDER BY r", "real;real"),
+                // Non-first multi-row VALUES is wrapped as a derived subquery in SQLite.
+                ("SELECT typeof(r) FROM (SELECT x AS r FROM rf UNION ALL VALUES (2)) ORDER BY r",
+                    "real;real"),
+                ("SELECT typeof(r) FROM (SELECT x r FROM rf UNION ALL VALUES (2), (3)) ORDER BY r",
+                    "real;integer;integer"),
+                ("${v_cte1}SELECT typeof(r) FROM w ORDER BY r", "real;real"),
+                ("${v_cte2}SELECT typeof(r) FROM w ORDER BY r", "real;integer;integer"),
+                ("${v_cte2}SELECT r = '2' FROM w WHERE r = 2", "0"),
+                ("${v_mcte2}SELECT typeof(r) FROM w ORDER BY r", "real;integer;integer"),
+                ("${v_cteu}SELECT typeof(r) FROM w ORDER BY r", "real;integer;integer"),
+                ("${v_ctei}SELECT typeof(r) FROM w ORDER BY r", "real"),
+                ("${v_ctee}SELECT typeof(r) FROM w ORDER BY r", "real;real"),
+                ("${v_first}SELECT typeof(r) FROM w ORDER BY r", "real;real;real"),
+                ("${v_casti}SELECT typeof(r) FROM w ORDER BY r", "real;real;real"),
+                ("${v_vc1}SELECT typeof(r) FROM w ORDER BY r", "real;integer"),
+                ("${v_vc2}SELECT typeof(r) FROM w ORDER BY r", "real;real"),
+                ("${v_2vc1}SELECT typeof(r) FROM w ORDER BY r", "real;integer;integer"),
+                ("${v_2vc2}SELECT typeof(r) FROM w ORDER BY r", "real;real;real"),
+                ("${v_rt}SELECT w.r = rt.t FROM w, rt WHERE w.r = 2", "1"),
+                ("SELECT typeof(r) FROM vw_v1 ORDER BY r", "real;real"),
+                ("SELECT typeof(r) FROM vw_v2 ORDER BY r", "real;integer;integer"),
+                ("SELECT r = '2' FROM vw_v2 WHERE r = 2", "0"),
+                ("SELECT typeof(column1) FROM vw_v2_first ORDER BY column1", "real;real;real"),
+                // REAL combined with NUMERIC, TEXT, BLOB, and untyped columns.
+                ("SELECT typeof(r) FROM $rf_num ORDER BY r", "real;real"),
+                ("SELECT typeof(r) FROM $num_rf ORDER BY r", "real;integer"),
+                ("SELECT typeof(r) FROM (SELECT x r FROM rf UNION ALL SELECT t FROM rt) ORDER BY r",
+                    "real;text"),
+                ("SELECT typeof(r) FROM (SELECT x r FROM rf UNION ALL SELECT b FROM rb) ORDER BY r",
+                    "real;integer"),
+                ("SELECT typeof(r) FROM (SELECT b r FROM rb UNION ALL SELECT x FROM rf) ORDER BY r",
+                    "real;integer"),
+                ("SELECT typeof(r) FROM (SELECT 2 AS r EXCEPT SELECT x FROM rf) ORDER BY r",
+                    "real"),
+            ]
+            for (sql, want) in r2_cases {
+                let got = tp_rows(mut db, sql)
+                assert "$sql => $got" == "$sql => $want"
+            }
         }
     }
 }
