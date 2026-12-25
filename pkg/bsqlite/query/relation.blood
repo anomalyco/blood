@@ -46,6 +46,11 @@ priv struct Scope {
     priv outer_extra: Vec<OuterScope> = [],
     priv used_outer: bool = false,
     priv used_nondet: bool = false,
+    /// Set when `run_bound` aborts on a deferrable `check_query_const_guards` error.
+    priv const_guard_err: bool = false,
+    /// True while running a child already flattened by `existsToJoin`, so SQLite's
+    /// single-pass `existsToJoin` does not recursively flatten a nested `EXISTS`.
+    priv in_exists_join: bool = false,
     /// Speculative describe/probe work counter for the current execution (reset at most once
     /// per outer correlated row while `total_spec_work` remains strictly monotonic).
     priv spec_work: u64 = 0,
@@ -462,6 +467,8 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
         if outer_truth && !route_truth_per_row { fail Error.Unsupported }
         let has_outer_ref: bool = lifted is .None && !outer && references_outer(q, child)
         let outer_ref_safe: bool = has_outer_ref && !child_has_bad_ref(q, child, s, env)
+        let exists_join = !env.in_exists_join && kind is .Exists && can_exists_to_join(q, target, child, s, env)
+        q.subqueries[i].correlated = lifted is .Some || outer
         if lifted is .None && !(kind is .Membership) { clamp_single_row(mut child) }
         let outer_charge: u64 = 0
         defer { env.retained -= outer_charge }
@@ -517,6 +524,7 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
             )
         let after_with: bool = q.subqueries[i].after_with
         let had_ctes: bool = child.ctes.len() > 0
+        let had_arms = child.arms.len() > 0
         let saved_desc: bool = env.describe_only
         let saved_orefs: u64 = env.outer_refs.len()
         let saved_nvm: bool = env.no_values_merge
@@ -536,9 +544,17 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
             }
         }
         if after_with { env.no_values_merge = true }
+        let saved_cge = env.const_guard_err
+        let saved_iej = env.in_exists_join
+        env.const_guard_err = false
+        env.in_exists_join = exists_join
+        let defer_lifted_const = lifted is .Some && !saved_desc && !(env.pass is .Describe)
         let rel: Relation = relation()
         let sink = Output.memory()
-        let run_res = try { run_query(mut p, mut child, s, mut env, Run { destination: .Typed, depth, exists_only, key_proj }, mut rel, mut sink)? }
+        let run_res = try { run_query(mut p, mut child, s, mut env, Run { destination: .Typed, depth, exists_only, key_proj, defer_const_err: defer_lifted_const }, mut rel, mut sink)? }
+        let from_const_guard = env.const_guard_err
+        env.const_guard_err = saved_cge
+        env.in_exists_join = saved_iej
         child.outer = .None
         child.outer_extra = []
         env.retained -= outer_charge
@@ -585,8 +601,11 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
                 // Re-run with `describe_only` when the error happened before `describe` or
                 // skipped `leave_ctes` syntax checks on unused CTEs so compile-time errors
                 // still fail eagerly and output width/affinity are preserved.
+                let can_defer_const = from_const_guard && !in_empty_in && !unresolved_outer &&
+                    !(env.pass is .Describe) && !(outer && kind is .Membership)
+                let defer_this = can_defer_err || can_defer_const
                 let try_per_row_desc: bool = allow_per_row && !has_outer_ref && !(env.pass is .Describe)
-                let need_defer_desc: bool = can_defer_err && (rel.cols.len() == 0 || (had_ctes && !(env.pass is .Execute)))
+                let need_defer_desc: bool = defer_this && !outer && (rel.cols.len() == 0 || ((had_ctes || had_arms) && !(env.pass is .Execute)))
                 if !saved_desc && is_deferrable_sub_err(err) && (need_defer_desc || try_per_row_desc) {
                     if spec_work_exhausted(env) { fail Error.ResourceLimit }
                     let saved_track: bool = env.tracking
@@ -606,6 +625,11 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
                     let dsink = Output.memory()
                     let dres = try {
                         let dchild: Query = parse_subquery(q.subqueries[i], mut env)?
+                        if lifted is .Some(c) {
+                            dchild.exprs[c.outer.raw].kind = .Lit(.Null)
+                            dchild.exprs[c.comparison.raw].kind = .Lit(.Int(1))
+                            if !(c.kind is .SelfIn) && dchild.limit != .Some(0) { dchild.bad_limit = .None }
+                        }
                         let d_charge: u64 = 0
                         defer { env.retained -= d_charge }
                         if dchild.outer is .None {
@@ -648,13 +672,15 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
                         }
                     }
                 }
-                if can_defer_err && !saved_desc && is_deferrable_sub_err(err) && rel.cols.len() > 0 {
+                if defer_this && !saved_desc && is_deferrable_sub_err(err) && rel.cols.len() > 0 {
+                    if exists_join && from_const_guard { q.subqueries[i].exists_join = true }
                     let sub_meta = q.subqueries[i]
                     if sub_meta.row_pair == 1 {
                         let sid: u32 = q.sets.len().to_u32()
                         q.sets.push(empty_row_membership(0, rel.cols.len().to_u32()))
                         q.exprs[target.raw].kind = ExprKind.SetTest(SetTest { probe, id: sid, kind: TestKind.DeferredErr(err) })
                         q.exprs[target.raw].json_lit = .None
+                        q.has_deferred_err = true
                         continue
                     } else if sub_meta.row_pair == 2 {
                         let lhs_target: u64 = sub_meta.row_first.to_u64()
@@ -666,12 +692,7 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
                         continue
                     } else if sub_meta.row_count >= 2 {
                         if rel.cols.len() != sub_meta.row_count.to_u64() { fail Error.Sql { at: sub_meta.row_at.to_u64() } }
-                        let sid: u32 = q.sets.len().to_u32()
-                        let m = empty_row_membership(sub_meta.row_first, sub_meta.row_count)
-                        m.deferred_args = sub_arg_count(sub_meta).to_u32()
-                        q.sets.push(move m)
-                        q.exprs[target.raw].kind = ExprKind.SetTest(SetTest { probe, id: sid, kind: TestKind.DeferredErr(err) })
-                        q.exprs[target.raw].json_lit = .None
+                        bind_deferred_row_err(mut q, target, probe, sub_meta, err)
                         continue
                     }
                     if !(kind is .Exists) && rel.cols.len() != 1 { fail Error.Unsupported }
@@ -681,6 +702,7 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
                 fail err
             }
         }
+        if exists_join && (rel.const_err is .Some || rel.const_false) { q.subqueries[i].exists_join = true }
         if lifted is .Some(c) { bind_set(mut q, target, probe, c.kind, c.inner_first, rel)? }
         else if outer {
             q.exprs[target.raw].kind = outer_result(kind, probe, rel.rows.len() > 0)
@@ -694,6 +716,35 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
         else if kind is .Membership(e, negated) { bind_set(mut q, target, e, TestKind.In(negated), false, rel)? }
         else { bind_result(mut q, target, kind, rel)? }
     }
+}
+
+priv fn is_raw_where_conjunct_in(q: Query, e: ExprId, target: ExprId, depth: u32) -> bool {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return false }
+    let node = q.exprs[e.raw]
+    if node.collate is .Some { return false }
+    if e == target { return true }
+    if node.kind is .And(a, b) {
+        return is_raw_where_conjunct_in(q, a, target, depth + 1) ||
+            is_raw_where_conjunct_in(q, b, target, depth + 1)
+    }
+    false
+}
+
+/// True when SQLite 3.55.0's `existsToJoin` folds a bare top-level `SELECT`
+/// `WHERE EXISTS (SELECT ...)` into the outer `FROM`/`WHERE` (appending the
+/// child's `WHERE` to the end of the outer `WHERE`), so a hoisted constant
+/// guard error inside the child still fires after outer Pass 1 scalar guards
+/// even when the outer table is empty or filtered out.
+priv fn can_exists_to_join(q: Query, target: ExprId, child: Query, s: Schema, env: Scope) -> bool {
+    if q.cols.len() == 0 || q.has_offset || child.sources.len() != 1 { return false }
+    if child.limit is .Some || child.offset != 0 || child.has_offset || child.arms.len() != 0 { return false }
+    if child.group_by.len() != 0 || child.having is .Some || child.agg_args.len() != 0 || has_win(child) { return false }
+    let src = child.sources[0]
+    if !is_base_table_source(src, env) || is_child_cte([], child.ctes.view_of(), src) { return false }
+    if !(s.table_index(src.name) is .Some || name_eq(src.name, "sqlite_schema") || name_eq(src.name, "sqlite_master")) {
+        return false
+    }
+    q.filter is .Some(fe) && is_raw_where_conjunct_in(q, fe, target, 0)
 }
 
 /// Build a table scan without quoting or reparsing a user-supplied table name.
@@ -1034,50 +1085,15 @@ priv fn tvf_hidden_needs(q: Query, bindings: [CteBinding]) -> (bool, bool) {
     (need_j, need_r)
 }
 
-/// Evaluates the leading (`sources[0]`) TVF source after `bind_query` has bound all
-/// names, validated arguments, and indexed sets. Later (`i >= 1`) TVF sources open
-/// lazily on first visit in `join_next` (caching non-lateral results in `Acc.tvf_cache`)
-/// so empty prefixes or falsy outer/ON guards never invoke them.
-/// Returns `false` when Pass 1 or Pass 2 statement-constant guards prove the query emits no
-/// joined rows (leaving shared source tables untouched; the caller substitutes empty scratch tables).
-priv fn eval_eager_tvfs(mut q: Query, t: TableRef, mut env: Scope, ids: [u64]) -> bool fails { Error } {
-    if q.arms.len() > 0 || q.sources.len() == 0 { return true }
-    let has_any_tvf: bool = for src in q.sources { if !(src.tvf_kind is .None) { break true } } else { false }
-    if !has_any_tvf { return true }
-    let empty_tuple = Tuple { values: [], bytes: std.bytes.Bytes.new(), key: std.bytes.Bytes.new(), sql: q.sql }
-    let tmp = std.bytes.Bytes.new()
-    // Pass 1: hoist 0-column pure scalar + Pass-1 row-list constants (WHERE then INNER JOIN ON
-    // in forward order, never LEFT JOIN ON) before scanning any prefix.
-    if q.filter is .Some(fe) && !eval_tvf_const_guards(q, t, fe, empty_tuple, mut tmp)? {
-        return false
-    }
-    for i in 0..q.sources.len() {
-        if q.sources[i].join is .Inner {
-            if q.sources[i].on is .Some(oe) && !eval_tvf_const_guards(q, t, oe, empty_tuple, mut tmp)? {
-                return false
-            }
-        }
-    }
-    // Pass 2: top-level `=`/`IS` RowListCmp 0-column components (INNER JOIN ON in reverse
-    // source order, then WHERE; conjuncts reverse, components forward; never LEFT JOIN ON).
-    // Like Pass 1, SQLite `where.c` hoists deterministic 0-column components independently of
-    // skipped nondeterministic, parameter, or subquery terms, so `pass2: true` ignores `pass2_skip`.
-    let pass2_skip = false
-    let no_pins: PinnedGuardState = new_pinned_guards(q, 0)
-    let ri: u64 = q.sources.len()
-    while ri > 0 {
-        ri -= 1
-        if q.sources[ri].join is .Inner {
-            if q.sources[ri].on is .Some(oe) && !eval_tvf_row_guards(mut q, t, 0, true, oe, empty_tuple, mut pass2_skip, mut no_pins, mut tmp)? {
-                return false
-            }
-        }
-    }
-    if q.filter is .Some(fe) && !eval_tvf_row_guards(mut q, t, 0, true, fe, empty_tuple, mut pass2_skip, mut no_pins, mut tmp)? {
-        return false
-    }
+/// Evaluates the leading (`sources[0]`) TVF source once `check_query_const_guards`
+/// passes. Later (`i >= 1`) TVF sources open lazily on first visit in `join_next`
+/// (caching non-lateral results in `Acc.tvf_cache`) so empty prefixes or falsy
+/// outer/ON guards never invoke them.
+priv fn eval_leading_tvf(q: Query, t: TableRef, mut env: Scope, ids: [u64]) fails { Error } {
+    if q.arms.len() > 0 || q.sources.len() == 0 { return }
     let src0 = q.sources[0]
-    if (src0.tvf_kind is .None) || src0.tvf_args.len() == 0 { return true }
+    if (src0.tvf_kind is .None) || src0.tvf_args.len() == 0 { return }
+    let tmp = std.bytes.Bytes.new()
     let rv = RowView { table: t, payload: b"", types: [], offsets: [], values: [], aggs: [], rowid: 0, sql: q.sql }
     let avals: Vec<OwnedVal> = Vec.with_capacity(src0.tvf_args.len())
     for ae in src0.tvf_args {
@@ -1090,7 +1106,6 @@ priv fn eval_eager_tvfs(mut q: Query, t: TableRef, mut env: Scope, ids: [u64]) -
     let r = j_tvf_eval(src0.tvf_kind, avals.view_of(), src0.tvf_need_json, src0.tvf_need_root, budget)?
     charge(mut env.retained, r.retained)?
     env.tables[ids[0]] = move r
-    true
 }
 
 priv fn prepare_sources(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, depth: u64, exists_only: bool, mut cols: Vec<ColSpec>, mut ids: Vec<u64>) needs { std.sys.Fs } fails { Error } {
