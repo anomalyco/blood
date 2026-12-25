@@ -1162,6 +1162,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private int flingX, flingY;
 
     private void stopTouch() {
+        clearIntercept();
         touching = flinging = false;
         updateRate();
         if (latestMove != null) {
@@ -1337,10 +1338,114 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (latestMove == null) return;
         MotionEvent move = latestMove;
         latestMove = null;
-        postTouch(move);
+        postTouch(move, false);
+    }
+
+    private static final float SELECTION_HANDLE_REACH_DP = 24f;
+    private MotionEvent interceptDown;
+    private int interceptPointerId;
+    private boolean interceptHadSelection;
+    private int interceptSelStart, interceptSelEnd;
+
+    private void clearIntercept() {
+        if (interceptDown != null) {
+            interceptDown.recycle();
+            interceptDown = null;
+        }
+    }
+
+    private boolean pointInEditor(float px, float py) {
+        float lx = px - editor.getX();
+        float ly = py - editor.getY();
+        if (lx < 0 || ly < 0 || lx >= editor.getWidth() || ly >= editor.getHeight()) return false;
+        android.graphics.Rect clip = editor.getClipBounds();
+        return clip == null || (lx >= clip.left && lx < clip.right && ly >= clip.top && ly < clip.bottom);
+    }
+
+    private boolean nearEditorSelection(float px, float py) {
+        if (!editor.hasSelection()) return false;
+        android.text.Layout layout = editor.getLayout();
+        if (layout == null) return true;
+        float reach = SELECTION_HANDLE_REACH_DP * density;
+        float lx = px - editor.getX() - editor.getTotalPaddingLeft() + editor.getScrollX();
+        float ly = py - editor.getY() - editor.getTotalPaddingTop() + editor.getScrollY();
+        return nearOffset(layout, editor.getSelectionStart(), lx, ly, reach)
+                || nearOffset(layout, editor.getSelectionEnd(), lx, ly, reach);
+    }
+
+    private static boolean nearOffset(android.text.Layout layout, int offset, float lx, float ly, float reach) {
+        if (offset < 0 || offset > layout.getText().length()) return false;
+        int line = layout.getLineForOffset(offset);
+        float cx = layout.getPrimaryHorizontal(offset);
+        float top = layout.getLineTop(line);
+        float bottom = layout.getLineBottom(line);
+        return lx >= cx - reach && lx <= cx + reach && ly >= top - reach && ly <= bottom + reach;
+    }
+
+    @Override public void requestDisallowInterceptTouchEvent(boolean disallowIntercept) {
+        if (disallowIntercept) clearIntercept();
+        super.requestDisallowInterceptTouchEvent(disallowIntercept);
+    }
+
+    @Override public boolean onInterceptTouchEvent(MotionEvent e) {
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            clearIntercept();
+            if (!ready || editor.getVisibility() != VISIBLE || !editor.hasFocus()) return false;
+            if (e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) return false;
+            if (!pointInEditor(e.getX(), e.getY())) return false;
+            if (nearEditorSelection(e.getX(), e.getY())) return false;
+            interceptDown = MotionEvent.obtain(e);
+            interceptPointerId = e.getPointerId(0);
+            interceptHadSelection = editor.hasSelection();
+            interceptSelStart = editor.getSelectionStart();
+            interceptSelEnd = editor.getSelectionEnd();
+            return false;
+        }
+        if (interceptDown == null) return false;
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL
+                || action == MotionEvent.ACTION_POINTER_DOWN) {
+            clearIntercept();
+            return false;
+        }
+        if (action != MotionEvent.ACTION_MOVE) return false;
+        if (!ready || e.getPointerCount() != 1 || e.getPointerId(0) != interceptPointerId
+                || editor.getVisibility() != VISIBLE || !editor.hasFocus()) {
+            clearIntercept();
+            return false;
+        }
+        if (e.getEventTime() - interceptDown.getEventTime() >= ViewConfiguration.getLongPressTimeout()) {
+            clearIntercept();
+            return false;
+        }
+        if (editor.hasSelection() && (!interceptHadSelection
+                || editor.getSelectionStart() != interceptSelStart
+                || editor.getSelectionEnd() != interceptSelEnd)) {
+            clearIntercept();
+            return false;
+        }
+        float dx = e.getX() - interceptDown.getX();
+        float dy = e.getY() - interceptDown.getY();
+        if (Math.hypot(dx, dy) <= config.getScaledTouchSlop()) return false;
+        MotionEvent down = interceptDown;
+        interceptDown = null;
+        if (Math.abs(dx) <= Math.abs(dy) || editor.canScrollHorizontally(dx > 0 ? -1 : 1)) {
+            down.recycle();
+            return false;
+        }
+        // ViewGroup cancels the child and skips onTouchEvent for this MOVE.
+        queueTouch(down, true);
+        down.recycle();
+        queueTouch(e, false);
+        return true;
     }
 
     @Override public boolean onTouchEvent(MotionEvent e) {
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN) clearIntercept();
+        return queueTouch(e, false);
+    }
+
+    private boolean queueTouch(MotionEvent e, boolean fromEditor) {
         if (!ready) return false;
         int action = e.getActionMasked();
         touching = action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL;
@@ -1359,12 +1464,12 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             return true;
         }
         flushMove();
-        postTouch(MotionEvent.obtain(e));
+        postTouch(MotionEvent.obtain(e), fromEditor);
         requestFrame();
         return true;
     }
 
-    private void postTouch(MotionEvent copy) {
+    private void postTouch(MotionEvent copy, boolean fromEditor) {
         Handler owner = worker;
         editor.afterTyping(() -> {
             if (worker != owner || !ready) {
@@ -1372,7 +1477,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 return;
             }
             owner.post(() -> {
-                handleTouch(owner, copy);
+                handleTouch(owner, copy, fromEditor);
                 copy.recycle();
             });
         });
@@ -1430,7 +1535,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         }
     }
 
-    private void handleTouch(Handler owner, MotionEvent e) {
+    private void handleTouch(Handler owner, MotionEvent e, boolean fromEditor) {
         long ns = e.getEventTime() * 1000000L;
         int action = e.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
@@ -1439,6 +1544,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             y = e.getY();
             velocity = VelocityTracker.obtain();
             send(DOWN, 0, dp(x), dp(y), ns, null);
+            if (fromEditor && !dragging) {
+                cancelTouch(ns);
+                return;
+            }
         }
         if (action == MotionEvent.ACTION_POINTER_DOWN) cancelTouch(ns);
         if (e.getPointerCount() > 1) {
