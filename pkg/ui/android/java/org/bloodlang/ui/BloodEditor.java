@@ -4,7 +4,11 @@ import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.os.Build;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.TypefaceSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -20,9 +24,16 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
 
 /** Android owns the live Editable, including its composing spans and undo history. */
 final class BloodEditor extends EditText {
+    private static final int HEADER_BYTES = 96;
+    private static final int SPAN_BYTES = 16;
+    private static final int SPAN_MEDIUM = 1;
+    private static final byte[] EMPTY_SPANS = new byte[0];
+
     private final BloodView owner;
     private final InputMethodManager ime;
     private long field, revision;
@@ -33,6 +44,10 @@ final class BloodEditor extends EditText {
     private int lastFace;
     private int lastCaret;
     private float lastSize, lastLine;
+    private final ArrayList<Object> ownedSpans = new ArrayList<>();
+    private byte[] lastSpans = EMPTY_SPANS;
+    private String lastSpanText;
+    private Typeface lastMediumFont;
 
     BloodEditor(BloodView owner) {
         super(owner.getContext());
@@ -107,7 +122,10 @@ final class BloodEditor extends EditText {
 
     @Override protected void onTextChanged(CharSequence text, int start, int before, int count) {
         super.onTextChanged(text, start, before, count);
-        if (field != 0 && !updating) lastEdit = android.os.SystemClock.uptimeMillis();
+        if (field != 0 && !updating) {
+            lastEdit = android.os.SystemClock.uptimeMillis();
+            lastSpanText = null;
+        }
         if (field != 0 && kind == 1) requestLayout();
         publish();
     }
@@ -162,16 +180,21 @@ final class BloodEditor extends EditText {
         lastLine = line;
     }
 
-    void sync(byte[] bytes, float scale, Typeface font) {
+    void sync(byte[] bytes, float scale, Typeface font, Typeface mediumFont) {
         if (bytes == null) {
             if (field == 0) return;
             field = 0;
+            ownedSpans.clear();
+            lastSpans = EMPTY_SPANS;
+            lastSpanText = null;
+            lastMediumFont = null;
             ime.hideSoftInputFromWindow(getWindowToken(), 0);
             setVisibility(GONE);
             setText("");
             owner.requestFocus();
             return;
         }
+        if (bytes.length < HEADER_BYTES) return;
         density = scale;
         ByteBuffer data = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
         long id = data.getLong(), version = data.getLong();
@@ -196,7 +219,14 @@ final class BloodEditor extends EditText {
         if (getCurrentTextColor() != color) setTextColor(color);
         int hintColor = data.getInt() | 0xff000000, length = data.getInt();
         int caretColor = data.getInt();
-        String hint = new String(bytes, 92, length, StandardCharsets.UTF_8);
+        int spanCount = data.getInt();
+        int bodyLen = bytes.length - HEADER_BYTES;
+        if (length < 0 || length > bodyLen || spanCount < 0 || spanCount > (bodyLen - length) / SPAN_BYTES) return;
+        int spanBytes = spanCount * SPAN_BYTES;
+        int valueStart = HEADER_BYTES + length;
+        int valueLen = bodyLen - length - spanBytes;
+        int spansStart = valueStart + valueLen;
+        String hint = new String(bytes, HEADER_BYTES, length, StandardCharsets.UTF_8);
         if (getCurrentHintTextColor() != hintColor) setHintTextColor(hintColor);
         if (!android.text.TextUtils.equals(getHint(), hint)) setHint(hint);
         if (caretColor != lastCaret && Build.VERSION.SDK_INT >= 29) {
@@ -212,9 +242,20 @@ final class BloodEditor extends EditText {
         boolean changed = field != id || keyboard != kind || action != enter;
         // An echo, even one several frames old, must never reset the live Editable.
         if (!changed && revision == version) {
-            if (face != lastFace || size != lastSize || line != lastLine) {
+            boolean fontChanged = face != lastFace || size != lastSize || line != lastLine;
+            if (fontChanged) {
                 configure(face, size, line, font);
             }
+            if (spanCount == 0 && ownedSpans.isEmpty()) return;
+            Editable live = getText();
+            if (live == null) return;
+            String value = new String(bytes, valueStart, valueLen, StandardCharsets.UTF_8);
+            if (!value.equals(live.toString())) return;
+            if (!fontChanged && mediumFont == lastMediumFont && value.equals(lastSpanText)
+                    && sameSpanBytes(bytes, spansStart, spanBytes)) {
+                return;
+            }
+            applySpans(data, bytes, valueStart, valueLen, spansStart, spanCount, value, face, mediumFont);
             return;
         }
         updating = true;
@@ -224,10 +265,17 @@ final class BloodEditor extends EditText {
         action = enter;
         BaseInputConnection.removeComposingSpans(getText());
         configure(face, size, line, font);
-        int start = 92 + length;
-        setText(new String(bytes, start, bytes.length - start, StandardCharsets.UTF_8));
-        setSelection(new String(bytes, start, anchor, StandardCharsets.UTF_8).length(),
-                new String(bytes, start, caret, StandardCharsets.UTF_8).length());
+        ownedSpans.clear();
+        lastSpans = EMPTY_SPANS;
+        lastSpanText = null;
+        lastMediumFont = null;
+        String value = new String(bytes, valueStart, valueLen, StandardCharsets.UTF_8);
+        setText(value);
+        setSelection(utf8ToUtf16(bytes, valueStart, valueLen, anchor, value.length()),
+                utf8ToUtf16(bytes, valueStart, valueLen, caret, value.length()));
+        if (spanCount > 0) {
+            applySpans(data, bytes, valueStart, valueLen, spansStart, spanCount, value, face, mediumFont);
+        }
         lastHeight = 0;
         setVisibility(VISIBLE);
         requestFocus();
@@ -236,6 +284,96 @@ final class BloodEditor extends EditText {
         if (changed) post(() -> {
             if (hasFocus()) ime.showSoftInput(this, 0);
         });
+    }
+
+    private boolean sameSpanBytes(byte[] bytes, int start, int len) {
+        if (lastSpans.length != len) return false;
+        for (int i = 0; i < len; i++) {
+            if (lastSpans[i] != bytes[start + i]) return false;
+        }
+        return true;
+    }
+
+    private void applySpans(ByteBuffer data, byte[] bytes, int valueStart, int valueLen,
+            int spansStart, int spanCount, String value, int face, Typeface mediumFont) {
+        Editable editable = getText();
+        if (editable == null) return;
+        boolean prevUpdating = updating;
+        updating = true;
+        try {
+            // Remove only spans created by BloodEditor so IME composing spans stay intact.
+            for (int i = 0; i < ownedSpans.size(); i++) {
+                editable.removeSpan(ownedSpans.get(i));
+            }
+            ownedSpans.clear();
+            int maxChars = editable.length();
+            Typeface medium = null;
+            for (int i = 0; i < spanCount; i++) {
+                int at = spansStart + i * SPAN_BYTES;
+                int rawStart = data.getInt(at);
+                int rawEnd = data.getInt(at + 4);
+                int rgb = data.getInt(at + 8);
+                int flags = data.getInt(at + 12);
+                int sByte = rawStart < 0 ? valueLen : Math.min(rawStart, valueLen);
+                int eByte = rawEnd < 0 ? valueLen : Math.min(rawEnd, valueLen);
+                if (sByte >= eByte) continue;
+                int s = utf8ToUtf16(bytes, valueStart, valueLen, sByte, maxChars);
+                int e = utf8ToUtf16(bytes, valueStart, valueLen, eByte, maxChars);
+                if (s >= e) continue;
+                Object fg = new ForegroundColorSpan(rgb | 0xff000000);
+                editable.setSpan(fg, s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                ownedSpans.add(fg);
+                if ((flags & SPAN_MEDIUM) != 0) {
+                    if (medium == null) {
+                        if (mediumFont != null && face != 4 && face != 6) {
+                            medium = mediumFont;
+                        } else {
+                            Typeface base = getTypeface();
+                            medium = Typeface.create(base != null ? base : Typeface.SANS_SERIF, 500, false);
+                        }
+                    }
+                    Object tf = new TypefaceSpan(medium);
+                    editable.setSpan(tf, s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    ownedSpans.add(tf);
+                }
+            }
+            int spanBytes = spanCount * SPAN_BYTES;
+            lastSpans = spanBytes == 0 ? EMPTY_SPANS : Arrays.copyOfRange(bytes, spansStart, spansStart + spanBytes);
+            lastSpanText = value;
+            lastMediumFont = mediumFont;
+        } finally {
+            updating = prevUpdating;
+        }
+    }
+
+    private static int utf8ToUtf16(byte[] bytes, int base, int len, int offset, int maxChars) {
+        if (offset <= 0) return 0;
+        int limit = Math.min(offset, len);
+        while (limit > 0 && limit < len && (bytes[base + limit] & 0xc0) == 0x80) {
+            limit--;
+        }
+        int chars = 0;
+        int i = 0;
+        while (i < limit && chars < maxChars) {
+            int b = bytes[base + i] & 0xff;
+            if (b < 0x80) {
+                i += 1;
+                chars += 1;
+            } else if ((b & 0xe0) == 0xc0) {
+                i += 2;
+                chars += 1;
+            } else if ((b & 0xf0) == 0xe0) {
+                i += 3;
+                chars += 1;
+            } else if ((b & 0xf8) == 0xf0) {
+                i += 4;
+                chars += 2;
+            } else {
+                i += 1;
+                chars += 1;
+            }
+        }
+        return Math.min(chars, maxChars);
     }
 
     private int px(ByteBuffer data) { return Math.round(data.getFloat() * density); }

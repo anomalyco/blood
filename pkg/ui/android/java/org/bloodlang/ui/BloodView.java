@@ -783,13 +783,16 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             byte[] tree = reader.enabled && visible && ready ? readerState(token) : null;
             byte[] state = (flags & 2) != 0 ? editorState(token) : null;
             android.graphics.Typeface font = state == null ? null : typeface(token, state[68] & 255);
+            boolean hasSpans = state != null && state.length >= 96
+                    && (state[92] | state[93] | state[94] | state[95]) != 0;
+            android.graphics.Typeface mediumFont = hasSpans ? typeface(token, 1) : null;
             main.post(() -> {
                 if (worker != owner) return;
                 if (visible && ready && surfaceLive == live) {
                     flinging = moving;
                     animating = pending || (flags & FRAME) != 0 || imeAnimating;
                     updateRate();
-                    editor.sync(state, density, font);
+                    editor.sync(state, density, font, mediumFont);
                     editorDocked = state != null && state.length >= 80 && (state[79] & 0x80) != 0;
                     editorBaseY = editor.getY();
                     editorImePx = frameImePx;
