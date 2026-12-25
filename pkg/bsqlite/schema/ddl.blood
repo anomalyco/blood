@@ -884,6 +884,128 @@ priv fn table_definition_with_key_mode(sql: str, mut sites: DefinitionSites, has
     WriteDef { table, required, strict: classes, checks, primary, primary_index, autos, has_references: sites.references.len() != 0 }
 }
 
+/// Parse and validate the optional `WHERE predicate` and trailing token boundary of a
+/// `CREATE INDEX` statement right after `)`. Returns `(predicate, rest_end, bound)` so
+/// cold attribution can inspect the bound `WHERE` without changing ordinary `write_index`
+/// behavior or re-binding the predicate.
+priv fn write_index_tail(sql: str, table: Table, close: u64) -> (str, u64, Option<Query>) fails { Error } {
+    let b: [u8] = sql
+    let rest_end: u64 = close + 1
+    let after: Ddl = Ddl { b, at: rest_end }
+    let predicate: str = ""
+    if after.is_word("WHERE") {
+        let w: Token = after.take()
+        let p_at: u64 = tok_after(w)
+        let p_end: u64 = sql_extent(b, p_at)?.end
+        if p_at >= p_end { fail Error.Sql { at: p_at } }
+        predicate = raw_text(b, Token { kind: TK_IDENT, off: p_at, len: p_end - p_at }).trim()
+        if predicate.len() == 0 { fail Error.Sql { at: p_at } }
+        rest_end = p_end
+    }
+    ddl_finish(b, rest_end)?
+    let bound: Option<Query> = if predicate.len() > 0 {
+        .Some(bind_partial_expr(table, predicate)?)
+    } else {
+        .None
+    }
+    (predicate, rest_end, bound)
+}
+
+/// Whether writer admission should classify and capture the raw name of a blocking
+/// expression index. `Ignore` skips the cold-path classifier on discarded paths.
+priv enum BlockedIndex {
+    Ignore,
+    Capture(Option<str>),
+}
+
+/// Result of parsing one `CREATE INDEX` key item under `write_index`'s plain-column rules.
+@derive(Copy)
+priv enum PlainIndexKey {
+    /// Accepted column with optional `COLLATE` (including quoted names) and `ASC`/`DESC`.
+    Key(IndexKey),
+    /// Rejected as `Error.Unsupported`, eligible for cold-path expression classification.
+    MaybeExpr,
+    /// Rejected as `Error.Unsupported` and ineligible (empty item, unknown collation, or
+    /// trailing tokens after `ASC`/`DESC`).
+    Unsupported,
+}
+
+/// Parse one comma-separated `CREATE INDEX` key item as a plain column key.
+/// Shared by `write_index_in` and `is_valid_expression_index` so plain columns (including
+/// `Ddl.take_name`-accepted quoted collations) behave identically in every position
+/// without constructing a `Query`.
+priv fn parse_plain_index_key(b: [u8], table: Table, item: (u64, u64)) -> PlainIndexKey fails { Error } {
+    let kd: Ddl = Ddl { b, at: item.0 }
+    let t: Token = kd.peek()
+    if !index_column_token(b, t) || tok_after(t) > item.1 {
+        return if tok_after(t) <= item.1 { .MaybeExpr } else { .Unsupported }
+    }
+    let .Some(ci) = table.col_index(span_text(b, t)) else {
+        // This may be a function or a literal, not a broken column reference.
+        // SQLite can store a double-quoted string when no column matches.
+        if tok_punct(b, lex_at(b, tok_after(t)), '(') ||
+            tok_is(b, t, "TRUE") || tok_is(b, t, "FALSE") ||
+            (t.kind == TK_QUOTED && b[t.off] == '"') {
+            return .MaybeExpr
+        }
+        fail Error.Sql { at: t.off }
+    }
+    kd.take()
+    let coll: Collation = table.cols[ci].coll
+    if kd.is_word("COLLATE") {
+        kd.take()
+        let n: Token = kd.take_name()?
+        let c: Collation = collation(span_text(b, n))
+        if c is .Unknown { return .Unsupported }
+        coll = c
+    }
+    let desc: bool = false
+    let saw_dir: bool = false
+    if kd.is_word("DESC") {
+        kd.take()
+        desc = true
+        saw_dir = true
+    } else if kd.is_word("ASC") {
+        kd.take()
+        saw_dir = true
+    }
+    let rest: Token = kd.peek()
+    if rest.kind != TK_END && rest.off < item.1 {
+        return if !saw_dir { .MaybeExpr } else { .Unsupported }
+    }
+    .Key(IndexKey { column: ci.to_u32(), coll, desc })
+}
+
+/// Cold-path check run only when `write_index_in` is capturing a blocking expression index:
+/// confirms `items[from]` and every trailing item validate (reusing `parse_plain_index_key`
+/// for trailing plain columns to avoid parsing a `Query`, and `classify_index_term`
+/// otherwise), at least one item is a genuine non-column expression, and the post-`)` tail
+/// passes `write_index_tail` without a non-empty inline row-value `IN`.
+priv fn is_valid_expression_index(sql: str, table: Table, items: [(u64, u64)], from: u64, close: u64) -> bool {
+    let b: [u8] = sql
+    let saw_expr: bool = false
+    for j in from..items.len() {
+        let seg: (u64, u64) = items[j]
+        if j > from {
+            match (try parse_plain_index_key(b, table, seg)) {
+                .Ok(.Key(_)) => continue,
+                .Ok(.MaybeExpr) => (),
+                .Ok(.Unsupported) => return false,
+                .Err(_) => return false,
+            }
+        }
+        match classify_index_term(table, sql[seg.0..seg.1]) {
+            .Invalid => return false,
+            .Column => (),
+            .Expression => { saw_expr = true }
+        }
+    }
+    if !saw_expr { return false }
+    let .Ok((_, _, bound_where)) = (try write_index_tail(sql, table, close)) else { return false }
+    if bound_where is .Some(wq) && has_nonempty_row_list_in(wq) { return false }
+    true
+}
+
 /// Parses and validates CREATE [UNIQUE] INDEX [IF NOT EXISTS] [main.]name ON table (...) [WHERE predicate].
 /// Expression index keys are refused (only table columns with optional COLLATE and ASC/DESC are accepted).
 /// Partial-index `WHERE` predicates are accepted when non-empty and validated by `bind_partial_expr`
@@ -895,6 +1017,15 @@ priv fn table_definition_with_key_mode(sql: str, mut sites: DefinitionSites, has
 /// stored in `DbIndex.predicate`, and maintained on writes. The planner uses a partial index only for
 /// explicit `INDEXED BY` on a direct single-table query whose `WHERE` syntactically implies its predicate.
 priv fn write_index(sql: str, table: Table) -> DbIndex fails { Error } {
+    let blocked_index: BlockedIndex = .Ignore
+    write_index_in(sql, table, mut blocked_index)?
+}
+
+/// Same as `write_index`, capturing `.Some(name)` inside `blocked_index` when capturing
+/// and rejection is due to a valid expression index (all remaining items and post-`)`
+/// tail validate, with at least one genuine non-column expression).
+priv fn write_index_in(sql: str, table: Table, mut blocked_index: BlockedIndex) -> DbIndex fails { Error } {
+    if blocked_index is .Capture(_) { blocked_index = .Capture(.None) }
     let b: [u8] = sql
     if sql.len() == 0 { fail Error.Sql { at: 0 } }
     if sql.len() > MAX_SQL_BYTES { fail Error.Unsupported }
@@ -923,54 +1054,20 @@ priv fn write_index(sql: str, table: Table) -> DbIndex fails { Error } {
     let items: Vec<(u64, u64)> = split_items(b, open.off + 1, close)
     if items.len() == 0 || items.len() > 2_000 { fail Error.Unsupported }
     let keys: Vec<IndexKey> = []
-    for item in items {
-        let kd: Ddl = Ddl { b, at: item.0 }
-        let t: Token = kd.peek()
-        if !index_column_token(b, t) || tok_after(t) > item.1 { fail Error.Unsupported }
-        let .Some(ci) = table.col_index(span_text(b, t)) else {
-            // This may be a function or a literal, not a broken column reference.
-            // SQLite can store a double-quoted string when no column matches.
-            if tok_punct(b, lex_at(b, tok_after(t)), '(') ||
-                tok_is(b, t, "TRUE") || tok_is(b, t, "FALSE") ||
-                (t.kind == TK_QUOTED && b[t.off] == '"') { fail Error.Unsupported }
-            fail Error.Sql { at: t.off }
+    for i in 0..items.len() {
+        match parse_plain_index_key(b, table, items[i])? {
+            .Key(key) => keys.push(key),
+            .MaybeExpr => {
+                if blocked_index is .Capture(_) &&
+                    is_valid_expression_index(sql, table, items.view_of(), i, close) {
+                    blocked_index = .Capture(.Some(name.clone()))
+                }
+                fail Error.Unsupported
+            }
+            .Unsupported => fail Error.Unsupported,
         }
-        kd.take()
-        let coll: Collation = table.cols[ci].coll
-        if kd.is_word("COLLATE") {
-            kd.take()
-            let n: Token = kd.take_name()?
-            let c: Collation = collation(span_text(b, n))
-            if c is .Unknown { fail Error.Unsupported }
-            coll = c
-        }
-        let desc: bool = false
-        if kd.is_word("DESC") {
-            kd.take()
-            desc = true
-        } else if kd.is_word("ASC") {
-            kd.take()
-        }
-        let rest: Token = kd.peek()
-        if rest.kind != TK_END && rest.off < item.1 { fail Error.Unsupported }
-        keys.push(IndexKey { column: ci.to_u32(), coll, desc })
     }
-    let rest_end: u64 = close + 1
-    let after: Ddl = Ddl { b, at: rest_end }
-    let predicate: str = ""
-    if after.is_word("WHERE") {
-        let w: Token = after.take()
-        let p_at: u64 = tok_after(w)
-        let p_end: u64 = sql_extent(b, p_at)?.end
-        if p_at >= p_end { fail Error.Sql { at: p_at } }
-        predicate = raw_text(b, Token { kind: TK_IDENT, off: p_at, len: p_end - p_at }).trim()
-        if predicate.len == 0 { fail Error.Sql { at: p_at } }
-        rest_end = p_end
-    }
-    ddl_finish(b, rest_end)?
-    if predicate.len > 0 {
-        let _ = bind_partial_expr(table, predicate)?
-    }
+    let (predicate, rest_end, _) = write_index_tail(sql, table, close)?
     let prefix: str = if unique { "CREATE UNIQUE INDEX " } else { "CREATE INDEX " }
     let canonical: str = ddl_canonical(prefix, raw_text(b, q.name), b[after_name..rest_end])?
     DbIndex {
