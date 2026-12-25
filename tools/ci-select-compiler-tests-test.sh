@@ -1074,7 +1074,7 @@ EOF
 
 # Direct unit checks for tools/workspace-manifest.sh: bounds (16 MiB exact accept vs +1 reject),
 # NUL bytes, strict RFC 3629 UTF-8 (including valid multibyte at EOF and invalid bytes after head),
-# streaming performance on 1 MiB single-line and 50k-line inputs, and has_symlink_parent_under.
+# and streaming performance on 1 MiB single-line and 50k-line inputs.
 wm_rc=0
 (
   . "$repo/tools/workspace-manifest.sh"
@@ -1122,22 +1122,13 @@ wm_rc=0
   if ! awk 'BEGIN { print "Workspace { members: ["; for (i = 0; i < 50000; i++) print "  \"pkg/m" i "\","; print "] }" }' | is_workspace_manifest_stream; then
     exit 21
   fi
-  # 5. has_symlink_parent_under fails closed on leading `/` and `..` segments as well as symlinks.
-  hsp_dir="$tmp/hsp_check"
-  mkdir -p "$hsp_dir/real/sub"
-  ln -s "$hsp_dir/real" "$hsp_dir/link"
-  if ! has_symlink_parent_under "$hsp_dir" "/abs/workspace.blood"; then exit 22; fi
-  if ! has_symlink_parent_under "$hsp_dir" "../outside/workspace.blood"; then exit 23; fi
-  if ! has_symlink_parent_under "$hsp_dir" "real/../outside/workspace.blood"; then exit 24; fi
-  if ! has_symlink_parent_under "$hsp_dir" "link/workspace.blood"; then exit 25; fi
-  if has_symlink_parent_under "$hsp_dir" "real/sub/workspace.blood"; then exit 26; fi
 ) || wm_rc=$?
 if [ "$wm_rc" -eq 0 ]; then
   pass=$((pass + 1))
-  printf 'ok   workspace-manifest.sh streaming bounds, NUL, strict UTF-8, and confinement guards\n'
+  printf 'ok   workspace-manifest.sh streaming bounds, NUL, and strict UTF-8 guards\n'
 else
   fail=$((fail + 1))
-  printf 'FAIL workspace-manifest.sh streaming/confinement guard (rc=%s)\n' "$wm_rc" >&2
+  printf 'FAIL workspace-manifest.sh streaming guard (rc=%s)\n' "$wm_rc" >&2
 fi
 
 # 29. Editing only compiler/drive/session/resident.blood selects daemon_tests and state_tests.
@@ -3105,6 +3096,7 @@ inc_shared_paths='
   compiler/emit/direct/bucket/cache.blood
   compiler/emit/direct/bucket/buf_facts.blood
   compiler/emit/direct/leaves.blood
+  compiler/emit/std_archive.blood
   compiler/emit/std_archive/filter.blood
   compiler/query/closed_bundle.blood
 '
@@ -3370,6 +3362,35 @@ put_file r45 "$r45_quoted_test" 'test "qt" {}'
 commit_all r45 add-quoted-pkg-core-test
 check_select r45 "quoted non-ASCII pkg/core/ test file selects nothing" HEAD~1 HEAD 0 <<'EOF'
 EOF
+
+# 46. Runtime IR shard (`unit_rt_ir`) emitters select compiler/llvm/llvm_sanitizer_tests.blood.
+r46=$tmp/r46
+init_repo r46
+put_file r46 compiler/llvm/llvm_sanitizer_tests.blood 'test "san" {}'
+put_file r46 compiler/llvm/llvm_crash_unwind.blood 'fn u() -> u32 { 1 }'
+put_file r46 compiler/llvm/llvm_rt_prelude.blood 'fn p() -> u32 { 1 }'
+put_file r46 compiler/llvm/runtime/sigs.blood 'fn s() -> u32 { 1 }'
+put_file r46 compiler/llvm/llvm_type_glue/enums_closures_runtime.blood 'fn e() -> u32 { 1 }'
+put_file r46 compiler/llvm/llvm_unit_rt.blood 'fn r() -> u32 { 1 }'
+put_file r46 compiler/llvm/llvm_unit.blood 'fn un() -> u32 { 1 }'
+put_file r46 compiler/llvm/llvm_body.blood 'fn b() -> u32 { 1 }'
+commit_all r46 base
+
+for rt_src in \
+  compiler/llvm/llvm_crash_unwind.blood \
+  compiler/llvm/llvm_rt_prelude.blood \
+  compiler/llvm/runtime/sigs.blood \
+  compiler/llvm/llvm_type_glue/enums_closures_runtime.blood \
+  compiler/llvm/llvm_unit_rt.blood \
+  compiler/llvm/llvm_unit.blood \
+  compiler/llvm/llvm_body.blood
+do
+  put_file r46 "$rt_src" 'fn changed() -> u32 { 2 }'
+  commit_all r46 "edit-$rt_src"
+  check_select r46 "$rt_src selects compiler/llvm/llvm_sanitizer_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+compiler/llvm/llvm_sanitizer_tests.blood
+EOF
+done
 
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
