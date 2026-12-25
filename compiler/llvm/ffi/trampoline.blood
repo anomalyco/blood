@@ -706,6 +706,217 @@ priv fn objc_struct(mut out: str, m: BirModule, abi: AbiMemo, def: u32) fails { 
     out.push(buf)
 }
 
+/// Whether a `CParam` or `CRet` integer slot carries Blood `bool` (lowered as `BirScalar.U8`).
+@derive(Copy)
+priv enum ObjcBoolHint {
+    Plain
+    Bool
+}
+
+/// Whether a `CParam` is encoded for a method signature (no offsets; lowered arg 1 is `_cmd`) or a
+/// block descriptor signature (running `getObjCEncodingTypeSize` byte offsets).
+@derive(Copy)
+priv enum ObjcParamForm {
+    Method { arg_index: u64 }
+    Block
+}
+
+/// One `CParam` plus its signature position and `bool` hint for [[objc_encode_param]].
+@derive(Copy)
+priv struct ObjcParamSlot {
+    priv param: CParam
+    priv form: ObjcParamForm
+    priv hint: ObjcBoolHint
+}
+
+/// Whether `ty` (after peeling one `View`/`Mut` wrapper) is `BirTypeNode.Bool`.
+priv fn objc_ty_is_bool(m: BirModule, ty: u32) -> bool {
+    let base = peel_ref_ty(m, ty).to_u64()
+    base < m.types.len() && m.types[base] is .Bool
+}
+
+/// Resolve `cb.target` to its `m.functions` row, failing closed when a named target is missing or
+/// the memo row no longer matches `key`.
+priv fn objc_cb_fn_row(m: BirModule, abi: AbiMemo, cb: CCallback) -> Option<u64> fails { BodyGap } {
+    let .Some(key) = cb.target else { return .None }
+    let row = fn_row_or_gap(abi.functions, key)?
+    if row >= m.functions.len() || m.functions[row].def != key {
+        fail BodyGap { reason: "missing callback target function row" }
+    }
+    .Some(row)
+}
+
+/// Whether `target_row` returns `bool`, reading the `Ok` payload when fallible (matching
+/// `trampoline_emit.blood`).
+priv fn objc_cb_ret_bool(m: BirModule, target_row: Option<u64>) -> ObjcBoolHint {
+    let .Some(row) = target_row else { return .Plain }
+    let f = m.functions[row].function
+    let is_bool = match f.fails {
+        .Some(result) => result.variants.len() > 0
+            && result.variants[0].fields.len() > 0
+            && objc_ty_is_bool(m, result.variants[0].fields[0].ty)
+        .None => objc_ty_is_bool(m, f.return_type)
+    }
+    if is_bool { .Bool } else { .Plain }
+}
+
+/// Whether `target_row`'s `index`-th non-capture parameter is `bool` (or `view`/`mut bool`).
+priv fn objc_cb_param_bool(
+    m: BirModule,
+    target_row: Option<u64>,
+    captures: u64,
+    index: u64,
+) -> ObjcBoolHint {
+    let .Some(row) = target_row else { return .Plain }
+    let f = m.functions[row].function
+    if captures > f.params.len() || index >= f.params.len() - captures { return .Plain }
+    if objc_ty_is_bool(m, f.params[index].ty) { .Bool } else { .Plain }
+}
+
+/// Objective-C `@encode` for an integer or `bool` scalar slot (`bool` is lowered as `U8`).
+priv fn objc_int_code(scalar: BirScalar, hint: ObjcBoolHint) -> str {
+    if scalar is .U8 && hint is .Bool { "B" } else { llvm_scalar_row(scalar).objc }
+}
+
+/// Append the running block frame offset and advance `off` by `size` with overflow checking.
+priv fn objc_push_arg_off(
+    mut out: str,
+    mut off: u64,
+    mut st: ObjcEncState,
+    form: ObjcParamForm,
+    size: u64,
+) fails { BodyGap } {
+    if !(form is .Block) { return }
+    objc_enc_push(mut out, mut st, "$off")?
+    off = checked_add(off, size) ?? fail BodyGap {
+        reason: "Objective-C block type encoding frame offset overflows u64",
+    }
+}
+
+/// Append one encoded C argument piece and, for blocks, its running frame offset.
+priv fn objc_push_arg(
+    mut out: str,
+    mut off: u64,
+    mut st: ObjcEncState,
+    form: ObjcParamForm,
+    code: str,
+    size: u64,
+) fails { BodyGap } {
+    objc_enc_push(mut out, mut st, code)?
+    objc_push_arg_off(mut out, mut off, mut st, form, size)?
+}
+
+/// Append an integer argument using Clang's `getObjCEncodingTypeSize` minimum width of 4 bytes.
+priv fn objc_push_int_arg(
+    mut out: str,
+    mut off: u64,
+    mut st: ObjcEncState,
+    form: ObjcParamForm,
+    scalar: BirScalar,
+    hint: ObjcBoolHint,
+) fails { BodyGap } {
+    let bytes = scalar_row(scalar).bits / 8
+    let size = if bytes < 4 { 4 } else { bytes }
+    objc_push_arg(mut out, mut off, mut st, form, objc_int_code(scalar, hint), size)?
+}
+
+/// Encode a `CRet` into `out` under cumulative budget `st`. Shared by [[objc_type_encoding]] and
+/// [[objc_block_type_encoding]].
+priv fn objc_encode_ret(
+    mut out: str,
+    m: BirModule,
+    mut memo: EmitMemo,
+    target: LlvmTarget,
+    ret: CRet,
+    hint: ObjcBoolHint,
+    mut st: ObjcEncState,
+) fails { BodyGap } {
+    match ret {
+        .Void => objc_enc_push(mut out, mut st, "v")?
+        .Int { scalar } => objc_enc_push(mut out, mut st, objc_int_code(scalar, hint))?
+        .Float { scalar } => objc_enc_push(mut out, mut st, llvm_scalar_row(scalar).objc)?
+        .Handle => objc_enc_push(mut out, mut st, "@")?
+        .NullableCStr => objc_enc_push(mut out, mut st, "*")?
+        .StructVal { def } => {
+            let _ = objc_encode_record(mut out, m, mut memo, target, def, mut st)?
+        }
+        .TargetInt { kind, signed } => {
+            let scalar = c_target_int_scalar(target, kind, signed)
+            objc_enc_push(mut out, mut st, llvm_scalar_row(scalar).objc)?
+        }
+    }
+}
+
+/// Append the encoded C arguments one `CParam` becomes under cumulative budget `st`, advancing
+/// `off` for blocks by Clang's `getObjCEncodingTypeSize` (integers at least 4 bytes, floats their
+/// own size, records their [[c_aggregate]] size, pointers the target pointer width). Shared by
+/// [[objc_type_encoding]] and [[objc_block_type_encoding]].
+priv fn objc_encode_param(
+    mut out: str,
+    mut off: u64,
+    m: BirModule,
+    mut memo: EmitMemo,
+    target: LlvmTarget,
+    slot: ObjcParamSlot,
+    mut st: ObjcEncState,
+) fails { BodyGap } {
+    let ObjcParamSlot { param, form, hint } = slot
+    let ptr_sz = ptr_bytes(memo.abi.ptr)
+    match param {
+        .Int { scalar } => objc_push_int_arg(mut out, mut off, mut st, form, scalar, hint)?
+        .Float { scalar } => {
+            let size = scalar_row(scalar).bits / 8
+            objc_push_arg(mut out, mut off, mut st, form, llvm_scalar_row(scalar).objc, size)?
+        }
+        .ScalarPtr { scalar, .. } => {
+            if scalar is .F16 {
+                // Foundation throws NSInvalidArgumentException on Clang's `"^ "` for `_Float16 *`;
+                // keep the opaque pointer encoding so block and method signatures stay parseable.
+                objc_push_arg(mut out, mut off, mut st, form, "^v", ptr_sz)?
+            } else {
+                // Emit `^c`/`^C` for `mut i8`/`mut u8` rather than Clang's `*`: `NSInvocation`
+                // `retainArguments` calls `strdup` on `*`, over-reading a single-byte out-param.
+                objc_enc_push(mut out, mut st, "^")?
+                objc_enc_push(mut out, mut st, objc_int_code(scalar, hint))?
+                objc_push_arg_off(mut out, mut off, mut st, form, ptr_sz)?
+            }
+        }
+        .Handle => {
+            let code = if form is .Method { arg_index } && arg_index == 1 { ":" } else { "@" }
+            objc_push_arg(mut out, mut off, mut st, form, code, ptr_sz)?
+        }
+        .HandlePtr => objc_push_arg(mut out, mut off, mut st, form, "^@", ptr_sz)?
+        .Block => objc_push_arg(mut out, mut off, mut st, form, "@?", ptr_sz)?
+        .Callback => objc_push_arg(mut out, mut off, mut st, form, "^?", ptr_sz)?
+        .CStr => objc_push_arg(mut out, mut off, mut st, form, "*", ptr_sz)?
+        .Argv => objc_push_arg(mut out, mut off, mut st, form, "^*", ptr_sz)?
+        .StructPtr | .SlicePtr => objc_push_arg(mut out, mut off, mut st, form, "^v", ptr_sz)?
+        .StructVal { def } => {
+            let size = objc_encode_record(mut out, m, mut memo, target, def, mut st)?
+            objc_push_arg_off(mut out, mut off, mut st, form, size)?
+        }
+        .Slice => {
+            let len_enc = if c_abi_ptr(c_abi(target)) is .B32 { "I" } else { "Q" }
+            objc_push_arg(mut out, mut off, mut st, form, "^v", ptr_sz)?
+            objc_push_arg(mut out, mut off, mut st, form, len_enc, ptr_sz)?
+        }
+        .IoVecs => {
+            objc_push_arg(mut out, mut off, mut st, form, "^v", ptr_sz)?
+            objc_push_arg(mut out, mut off, mut st, form, "i", 4)?
+        }
+        .TargetInt { kind, signed } => {
+            let scalar = c_target_int_scalar(target, kind, signed)
+            objc_push_int_arg(mut out, mut off, mut st, form, scalar, .Plain)?
+        }
+        .TargetIntPtr { kind, signed } => {
+            let scalar = c_target_int_scalar(target, kind, signed)
+            objc_enc_push(mut out, mut st, "^")?
+            objc_enc_push(mut out, mut st, llvm_scalar_row(scalar).objc)?
+            objc_push_arg_off(mut out, mut off, mut st, form, ptr_sz)?
+        }
+    }
+}
+
 /// The callback's Objective-C type encoding as a method implementation (`CCallback::
 /// objc_type_encoding`): its return, then each argument, `self` as `@` and `_cmd` as `:`.
 /// Enforces `memo.abi.ptr == target_ptr_width(target)`, suspends `memo.track_types`, validates
@@ -721,39 +932,21 @@ pub fn objc_type_encoding(m: BirModule, mut memo: EmitMemo, target: LlvmTarget, 
     let seen: Vec<u32> = Vec.new()
     let spill = SpillU32Set {}
     tramp_check_cb_records(m, mut memo.abi, cb, "Objective-C method", mut seen, mut spill)?
-    let out: str = ""
+    let target_row = objc_cb_fn_row(m, memo.abi, cb)?
+    let out = ""
     let st = ObjcEncState {}
-    match cb.ret {
-        CRet.Void => objc_enc_push(mut out, mut st, "v")?
-        CRet.Int { scalar } | CRet.Float { scalar } => objc_enc_push(mut out, mut st, llvm_scalar_row(scalar).objc)?
-        CRet.Handle { nullable: _ } => objc_enc_push(mut out, mut st, "@")?
-        CRet.StructVal { def } => { let _ = objc_encode_record(mut out, m, mut memo, target, def, mut st)? }
-        _ => objc_enc_push(mut out, mut st, "?")?
-    }
+    let ret_hint = objc_cb_ret_bool(m, target_row)
+    objc_encode_ret(mut out, m, mut memo, target, cb.ret, ret_hint, mut st)?
     // Lowered C argument index (0 = self, 1 = _cmd), advanced by c_param_arg_count.
-    let i: u64 = 0
-    for param in cb.params {
+    let arg_index: u64 = 0
+    let unused_off: u64 = 0
+    for pi in 0..cb.params.len() {
         objc_enc_take_visit(mut st)?
-        match param {
-            CParam.Handle { nullable: _ } => objc_enc_push(mut out, mut st, if i == 1 { ":" } else { "@" })?
-            CParam.Int { scalar } | CParam.Float { scalar } => objc_enc_push(mut out, mut st, llvm_scalar_row(scalar).objc)?
-            CParam.StructPtr { writable: _, nullable: _ } => objc_enc_push(mut out, mut st, "^v")?
-            CParam.StructVal { def } => { let _ = objc_encode_record(mut out, m, mut memo, target, def, mut st)? }
-            CParam.Slice => {
-                let len_enc = if c_abi_ptr(c_abi(target)) is .B32 { "I" } else { "Q" }
-                objc_enc_push(mut out, mut st, "^v")?
-                objc_enc_push(mut out, mut st, len_enc)?
-            }
-            CParam.IoVecs => {
-                objc_enc_push(mut out, mut st, "^v")?
-                objc_enc_push(mut out, mut st, "i")?
-            }
-            CParam.ScalarPtr | CParam.CStr | CParam.Argv | CParam.Callback | CParam.HandlePtr
-            | CParam.Block | CParam.TargetInt | CParam.TargetIntPtr | CParam.SlicePtr => {
-                objc_enc_push(mut out, mut st, "?")?
-            }
-        }
-        i += c_param_arg_count(param, .Plain)
+        let param = cb.params[pi]
+        let hint = objc_cb_param_bool(m, target_row, cb.captures, pi)
+        let slot = ObjcParamSlot { param, form: .Method { arg_index }, hint }
+        objc_encode_param(mut out, mut unused_off, m, mut memo, target, slot, mut st)?
+        arg_index += c_param_arg_count(param, .Plain)
     }
     out
 }
