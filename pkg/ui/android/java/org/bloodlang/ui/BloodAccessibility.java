@@ -1,6 +1,7 @@
 package org.bloodlang.ui;
 
 import android.graphics.Rect;
+import android.os.Build;
 import android.os.Bundle;
 import android.view.MotionEvent;
 import android.view.View;
@@ -128,6 +129,9 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         nodes = current;
         for (Node n : nodes.values()) {
             Node old = before.get(n.id);
+            if (Build.VERSION.SDK_INT >= 30 && n.id == focused && n.role != 8
+                    && old != null && !old.value.equals(n.value))
+                emit(n.id, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
             if (old != null && old.scrollY != n.scrollY)
                 emit(n.id, AccessibilityEvent.TYPE_VIEW_SCROLLED);
         }
@@ -180,11 +184,15 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
             }
             info.setHintText(n.label);
             info.setShowingHintText(value.isEmpty());
-            if (value.isEmpty()) info.setText(n.label);
-        } else {
+            info.setText(value.isEmpty() ? n.label : value);
+        } else if (value.isEmpty()) {
             info.setContentDescription(n.label);
+        } else if (Build.VERSION.SDK_INT >= 30) {
+            info.setText(n.label);
+            info.setStateDescription(value);
+        } else {
+            info.setContentDescription(n.label + ", " + value);
         }
-        if (!value.isEmpty()) info.setText(value);
         info.setEnabled((n.flags & 8) == 0);
         info.setHeading(n.role == 5);
         info.setSelected((n.flags & 4) != 0);
@@ -228,7 +236,11 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         e.setSource(host, id);
         e.setPackageName(host.getContext().getPackageName());
         Node n = nodes.get(id);
-        e.setContentDescription(n.label);
+        if (event == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && Build.VERSION.SDK_INT >= 30) {
+            e.setContentChangeTypes(AccessibilityEvent.CONTENT_CHANGE_TYPE_STATE_DESCRIPTION);
+        } else {
+            e.setContentDescription(n.label);
+        }
         if (event == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
             e.setClassName("android.widget." + CLASSES[n.role]);
             e.setScrollable(true);

@@ -63,9 +63,9 @@ file that declares a private helper can use its qualified name. A private compan
 Inside a type, `priv` has a different job. If `p.Code` has `priv raw: u64`, keep construction,
 struct updates, struct patterns, writes and `mut` borrows at home: in the same package, bound
 directly in `p` or on `p.Code`. A companion on `p.Other` is outside that home. A test title
-starting with `Name.` can also put it outside. Plain reads of a user type's field can work
-elsewhere, but application code cannot read the private fields of standard library or compiler
-types.
+starting with `Name.` can also put it outside. Plain reads can cross namespaces in the
+declaring package, but cannot cross into another user package or between user and platform
+packages. The vouched standard library and compiler can read each other's private fields.
 
 ## Write Idiomatic Blood (Prefer → Avoid)
 
@@ -258,7 +258,7 @@ Inside one `provide { ... }`, the compiler topologically sorts distinct-service 
 
 `provide { std.sys.Host }` charges capabilities lazily per stateless member actually demanded in the body (covering Fs, Clock, Process, Net, Unix, Dns, Poll, Signals, Env, Stdio, Tty, Random and TlsRoots, but not `std.os.Libc` or `std.tasks.*`). Prefer the narrowest `std.sys.*` service a function actually uses.
 
-Name ordinary service implementations `Service.Impl` with the service name first; both parts are `UpperCamelCase`, and wrappers follow the same rule (`S.Wrap`). Generated adapter layers instead take their derive target as owner even when implementing another service (for example, `layer ApiTodos.App` implements `http.App`). `.Live` is the production implementation backed by real resources (e.g. OS/network), `.Memory` is in-memory, and other suffixes name behavior.
+Name ordinary service implementations `Service.Impl` with the service name first; both parts are `UpperCamelCase`, and wrappers follow the same rule (`S.Wrap`). Generated adapter layers instead take their derive target as owner even when implementing another service (for example, `layer ApiTodos.Http.App` implements `http.App`). `.Live` is the production implementation backed by real resources (e.g. OS/network), `.Memory` is in-memory, and other suffixes name behavior.
 
 A service may name its default layer, and a bundle groups layers under one name:
 
@@ -384,7 +384,7 @@ remain non-overloadable built-ins, and there is no `as` cast: write `x.to_u64()`
 `is` tests a pattern (variant, literal/const, nested, alternative `|`, or `..` rest patterns; use
 `==` for plain value equality) and binds its payload for the true branch:
 `if d is Door.Open { d.since } else { 0 }`, `if x is .Some(v) { v } else { 0 }`, and
-`k is .Left | .Down`. `is` binds tighter than `??`, so write `(a ?? .None) is .Some(_)`. Four
+`if k is .A(v) | .B(v) { v } else { 0 }`. `is` binds tighter than `??`, so write `(a ?? .None) is .Some(_)`. Four
 caveats:
 - `if x is .Some(v) && cond` binds `v` in `cond` and the true branch, so keep `is` on the left of `&&`.
 - Negated `||` patterns that try to bind a payload are rejected.
@@ -495,7 +495,7 @@ list which failed with concrete value diffs (e.g. `"one" != "two"`, truncated wh
 
 ## Live today
 
-`skills/blood/check-examples` keeps the example programs checking and passing their tests.
+`blood-dev check-examples` keeps the example programs checking and passing their tests.
 
 - **Slices & bytes:** `[T; N]` literals/`const`s, `str`, `Vec<T>`, and `Bytes` auto-borrow to `[T]`/`[u8]`; `mut [T; N]` coerces to `mut [T]`; open/bounded slicing and `[u8]` dot-calls (`std.bytes.*`) work -> `blood guide bytes`.
 - **Resources & files:** `linear` `std.os.{Fd, DirFd}` and `std.ReadMap` (`Fs.{mmap_ro_os, mmap_ro_fd}`, `std.os.mmap_ro`), `BorrowedFd`, `Fs.write_atomic`, symlink-safe `std.os.remove_all` -> `blood show --docs std.sys.Fs std.sys.Fs.write_atomic std.os.remove_all`.
