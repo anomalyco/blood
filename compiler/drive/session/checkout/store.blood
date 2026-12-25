@@ -284,9 +284,12 @@ fn staged_path_absent(path: str) -> bool needs { std.sys.Fs } {
 /// leaves the winner's marker intact.
 fn clear_staged_checkout(db: str, expected: blood.query.CacheStamp) needs { std.sys.Fs } {
     if expected.snapshot.id() != expected.fence.head { return }
-    // A cold writer can hold the lock after verifying generation zero but before writing
-    // its marker. Wait for it to publish or clean up on Superseded. Once HEAD has advanced,
-    // a writer that has yet to create the lock cannot pass that generation-zero check.
+    // A cold writer can hold the lock after verifying generation zero (or a staged-only
+    // writer after verifying a matching marker) before writing its new marker. Wait for it
+    // to publish or roll back. Once HEAD has advanced, a writer that has yet to create the
+    // lock cannot pass the generation-zero check, and without a marker it cannot pass the
+    // staged-only check either because rollback restores a prior marker via atomic rename
+    // while HEAD remains at the prior fence.
     let marker = staged_checkout_path(db)
     if expected.fence.generation.value != 0 && staged_path_absent(staged_checkout_lock_path(db)) && staged_path_absent(marker) { return }
     let _: Option<()> = try {
@@ -300,12 +303,29 @@ fn clear_staged_checkout(db: str, expected: blood.query.CacheStamp) needs { std.
     }
 }
 
-/// Serialize the generation-0 currency check, durable `k2-staged-checkout` write, and
-/// `owner.publish_nested` under `$db/k2-staged-checkout.lock` (strictly outside `k2/owner`,
-/// never touching `cache.lock`). Rejects an aliased `k2/owner` inode (such as a hard link)
-/// both before writing the marker and on the opened `k2/owner` descriptor before locking it.
-/// A superseded cold writer exits before touching a winner's marker; if publication fails
-/// without publishing `pin.fence`, the just-written marker is removed before releasing the lock.
+priv fn restore_staged_checkout_unlocked(
+    db: str,
+    prior: Option<Vec<u8>>,
+    mode: std.os.SyncMode,
+) needs { std.sys.Fs } {
+    match prior {
+        .Some(bytes) => {
+            let path = staged_checkout_path(db)
+            let _ = try std.sys.Fs.write_durable(path, bytes.view_of(), mode)
+        }
+        .None => remove_staged_checkout_unlocked(db)
+    }
+}
+
+/// Serialize the staged-head currency check (generation 0, or a current staged-only head with
+/// a matching `k2-staged-checkout` marker and no matching `BranchGreen` seal), durable
+/// `k2-staged-checkout` write, and `owner.publish_nested` under `$db/k2-staged-checkout.lock`
+/// (strictly outside `k2/owner`, never touching `cache.lock`). Rejects an aliased `k2/owner`
+/// inode (such as a hard link) both before writing the marker and on the opened `k2/owner`
+/// descriptor before locking it. A superseded or non-staged-only writer exits before touching
+/// the marker; if writing the marker or publishing fails while `k2/HEAD` stays at the prior
+/// fence, the prior marker is restored (or removed at generation 0), and if another writer
+/// moved `k2/HEAD` away, the just-written marker is removed before releasing the lock.
 fn publish_staged_checkout(db: str, mut owner: blood.store_v2.Session, pin: blood.query.CacheStamp, digest: blood_core.ContentDigest, seal_backing: Option<blood_core.ContentDigest>, mut cuts: blood.store_v2.Cuts) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     let lock = try {
         std.sys.Fs.make_dir_all(db)?
@@ -338,8 +358,9 @@ fn publish_staged_checkout(db: str, mut owner: blood.store_v2.Session, pin: bloo
     } catch {
         err => return .Some(blood.drive_core.io_error_text(err, lock_path))
     }
+    let prev_fence = owner.owner()
     let current = try {
-        owner.owner().generation.value == 0 && owner.current_on_disk()?
+        owner.current_on_disk()?
     } catch {
         std.sys.IoError { kind, path } => return .Some(blood.drive_core.io_error_text(std.sys.io(kind, path), db))
         blood.store_v2.DiskFault.Superseded => false
@@ -347,11 +368,28 @@ fn publish_staged_checkout(db: str, mut owner: blood.store_v2.Session, pin: bloo
         blood.store_v2.DiskFault.Interrupted | blood.store_v2.DiskFault.Limit | blood.store_v2.DiskFault.Unavailable => return .Some(qv2_query_fault_text(.Unavailable))
     }
     if !current { return .Some(qv2_query_fault_text(.Source(.Superseded))) }
+    let prior_marker: Option<Vec<u8>> = if prev_fence.generation.value == 0 {
+        .None
+    } else {
+        let .Some(prev_snap) = owner.view().version(prev_fence.head) else {
+            return .Some(qv2_query_fault_text(.Source(.Superseded)))
+        }
+        let prev_pin = blood.query.CacheStamp { snapshot: prev_snap, fence: prev_fence }
+        // Read the prior marker before `k2_head_is_staged_only` (both under the exclusive
+        // staged-checkout lock) so its `BranchGreen` seal check runs last before writing.
+        let .Some(raw) = staged_checkout_file(db).read() else {
+            return .Some(qv2_query_fault_text(.Source(.Superseded)))
+        }
+        if !k2_head_is_staged_only(db, prev_pin) {
+            return .Some(qv2_query_fault_text(.Source(.Superseded)))
+        }
+        .Some(move raw)
+    }
     let saved = save_staged_checkout(db, pin, digest, cuts.mode)
     if saved.miss is .Some(why) {
-        // `write_durable` may fail on the trailing `sync_dir_os` after rename; remove any
-        // marker we just wrote before unlocking since `owner.publish` has not run.
-        remove_staged_checkout_unlocked(db)
+        // `write_durable` may fail on the trailing `sync_dir_os` after rename; restore the
+        // prior marker (or remove ours at generation 0) since `owner.publish` has not run.
+        restore_staged_checkout_unlocked(db, prior_marker, cuts.mode)
         return .Some(why)
     }
     if seal_backing is .Some(key) && owner.has_backing_prefix() {
@@ -368,11 +406,16 @@ fn publish_staged_checkout(db: str, mut owner: blood.store_v2.Session, pin: bloo
         blood.store_v2.DiskFault.Interrupted | blood.store_v2.DiskFault.Limit | blood.store_v2.DiskFault.Unavailable => .Some((qv2_query_fault_text(.Unavailable), false))
     }
     if pub_err is .Some((why, superseded)) {
-        let not_published = superseded || match (try blood.store_v2.disk_anchor(k2_store_dir(db))).ok() {
-            .Some(a) => a.fence != pin.fence
-            .None => false
+        match (try blood.store_v2.disk_anchor(k2_store_dir(db))).ok() {
+            .Some(a) => {
+                if a.fence == prev_fence {
+                    restore_staged_checkout_unlocked(db, prior_marker, cuts.mode)
+                } else if superseded || a.fence != pin.fence {
+                    remove_staged_checkout_unlocked(db)
+                }
+            }
+            .None => if superseded { remove_staged_checkout_unlocked(db) }
         }
-        if not_published { remove_staged_checkout_unlocked(db) }
         return .Some(why)
     }
     .None
