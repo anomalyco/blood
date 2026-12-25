@@ -20,7 +20,7 @@ It lives outside root `workspace.blood` (registered as `status: "planned"` in `b
 - Server and client run as **separate processes** so they can be pinned to disjoint cores and so `run.sh` can inspect the live server's `/proc/<pid>/fd` after each trial finishes (before `SIGTERM`).
   - `anon_inode:[io_uring]` counts populate `uring_fds`; `anon_inode:[eventpoll]` counts populate `epoll_fds`; `VmHWM` from `/proc/<pid>/status` populates `peak_rss_mib`.
   - The server must still be alive (not exited or zombie), `/proc/<pid>/fd` must be readable, and `uring_fds + epoll_fds` must be at least `--shards`; otherwise the trial is marked `unknown` or `partial` and fails (never `fallback`): `status: "parity_failed"` if a parity mismatch was also observed, and `status: "error"` otherwise.
-  - A `poll` trial that opens any `io_uring` descriptor or fewer than `--shards` `eventpoll` descriptors fails with `status: "error"`.
+  - A `poll` trial that opens any `io_uring` descriptor or fewer than `--shards` `eventpoll` descriptors fails: `status: "parity_failed"` if a parity mismatch was also observed, and `status: "error"` otherwise.
   - A verified `uring` trial that does not run purely on `io_uring` (`uring_fds < shards` or `epoll_fds > 0`) is reported honestly as `status: "fallback"` (and fails with `fallback_error` when listed in `--require-uring`, whose entries must be a subset of `--workloads`). Before `#2942` lands, `http_exchange` and `http_worker` both stay on `epoll` and serve as a direct control measuring any overhead from `Net.PollOnly`.
 
 ## Build, check, and run

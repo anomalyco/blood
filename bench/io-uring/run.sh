@@ -238,7 +238,11 @@ if [ -n "$server_cpus" ] || [ -n "$client_cpus" ]; then
     command -v taskset >/dev/null 2>&1 || { printf 'error: taskset is required for --server-cpus/--client-cpus\n' >&2; exit 3; }
 fi
 
-if [ ! -x "$bin" ]; then
+case "$bin" in
+    */*) ;;
+    *) bin="./$bin" ;;
+esac
+if [ ! -f "$bin" ] || [ ! -x "$bin" ]; then
     printf 'error: binary not executable: %s (run sh %s/build.sh first)\n' "$bin" "$here" >&2
     exit 1
 fi
