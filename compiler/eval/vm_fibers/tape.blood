@@ -120,8 +120,7 @@ pub fn tape_detach_clone(harness_tape: Option<CellId>, harness_rng: Option<CellI
                         }
                     }
                     if changed {
-                        let next_children = tape_detach_materialize(h, id, memo)?
-                        if tape_detach_rebuild(mut h, id, move next_children, mut clk, f)? is .Some(.Cell(fresh)) {
+                        if tape_detach_rebuild(mut h, id, memo, mut clk, f)? is .Some(.Cell(fresh)) {
                             memo.insert(k, fresh)
                         }
                     }
@@ -241,6 +240,23 @@ priv fn tape_detach_slot_val(h: Heap, holder: CellId, i: u64) -> Val {
     }
 }
 
+/// Host string bytes of visible slot `i` in `holder` without cloning any `Val`, with
+/// non-container holders yielding `0`.
+priv fn tape_detach_slot_str_bytes(h: Heap, holder: CellId, i: u64) -> u64 {
+    match h.cells[holder.raw.to_u64()] {
+        .Diff { old, .. } => val_host_str_bytes(old),
+        .Plain(cell) => match cell {
+            .Record(fields) => val_host_str_bytes(fields[i]),
+            .Enum { fields, .. } => val_host_str_bytes(fields[i]),
+            .Buf(items) => val_host_str_bytes(items[i]),
+            .Closure { captures, .. } => val_host_str_bytes(captures[i]),
+            .Bytes | .StackClosure => 0,
+        },
+        .Prefix { bank, .. } => val_host_str_bytes(h.banks[bank.raw.to_u64()][i]),
+        .View | .Bytes => 0,
+    }
+}
+
 /// Direct visible child `CellId`s of `id`, advancing `seen_edges` only after the remaining
 /// `SEQ_MAX_ITEMS` edge budget is checked (zero `Val` cloning). Fails closed on invalid source
 /// IDs, dangling `Diff` links, cyclic or over-limit `Diff` chains, and missing `Prefix` banks;
@@ -279,67 +295,81 @@ priv fn tape_detach_materialize_slot(h: Heap, holder: CellId, i: u64, memo: Map<
     }
 }
 
-/// Visible child `Val`s of changed cell `id` for rebuild: each cell slot reuses its fresh memoized
-/// `CellId` when present (zero `Val` cloning), otherwise keeps `.Cell(cid)`, and non-cell slots
-/// clone only the single visible slot. Both the `Diff` and base branches enforce `SEQ_MAX_ITEMS`
-/// before allocating.
-priv fn tape_detach_materialize(h: Heap, id: CellId, memo: Map<u64, CellId>) -> Vec<Val> fails { Gap } {
-    let k = heap_check_id(h, id)?.raw.to_u64()
-    if h.cells[k] is .Diff { len, .. } {
-        let holders = tape_detach_diff_holders(h, id, len, SEQ_MAX_ITEMS)?
-        let out: Vec<Val> = Vec.with_capacity(holders.len())
-        for i in 0..holders.len() {
-            out.push(tape_detach_materialize_slot(h, holders[i], i, memo))
-        }
-        return out
-    }
-    let len = tape_detach_base_len(h, id)?
-    if len > SEQ_MAX_ITEMS { fail Gap { what: "tape detach child limit exceeded" } }
-    let out: Vec<Val> = Vec.with_capacity(len)
-    for i in 0..len {
-        out.push(tape_detach_materialize_slot(h, id, i, memo))
-    }
-    out
-}
-
 @derive(Copy, Eq)
-priv enum TapeRebuildShape { Record, Enum { variant: u32 }, Buf, Closure { func: u32 }, Bytes }
+priv enum TapeRebuildShape { Record, Enum { variant: u32 }, Buf, Closure { func: u32 } }
 
-/// Rebuild a changed cell `id` from its detached children, billing `Budget.max_bytes` through
-/// `heap_reserve` (zero native allocs) before allocating. A borrowed `View` stays untouched; a
-/// fresh Buf/Prefix/Diff becomes an independent fixed buffer of the same visible items, keeping
-/// its owned `heap_cap` when the source bank carried one (never looking static).
-priv fn tape_detach_rebuild(mut h: Heap, id: CellId, move children: Vec<Val>, mut clk: EvalClock, f: EvalFrame) -> Option<Val> fails { Trap, Gap } {
+/// Rebuild a changed cell `id` from its visible slots, estimating host string bytes without
+/// cloning any `Val` and billing `Budget.max_bytes` through `heap_reserve` (zero native allocs)
+/// before allocating `children` or cloning any `Val` slot or byte payload. Borrowed `View` and
+/// `StackClosure` cells return `.None` immediately, and `.Plain(.Bytes)` and `.Bytes` cells are
+/// handled before slot resolution: `.Bytes` validates `heap_byte_tables_ok` and
+/// `heap_bytes_checked_len` before reserving `64 + bytes_len` and copying the bytes in bulk. A
+/// `Diff` checks the 10_000-hop cap, `min(base_len, len) <= SEQ_MAX_ITEMS`, and the
+/// `64 + min_len * 32` byte lower bound, then resolves `tape_detach_diff_holders` once (allocating
+/// `diffs` bounded by 10_000 hops and `holders` bounded by `SEQ_MAX_ITEMS` without cloning any
+/// `Val`). The rebuilt slots check `64 + n * 32` before summing borrowed `Val.Str` bytes, then
+/// call `heap_reserve` once before allocating `children` or cloning any non-cell `Val` slot, and a
+/// fresh Buf/Prefix/Diff becomes an independent fixed buffer of the same visible items, keeping its
+/// owned `heap_cap` when the source bank carried one (never looking static).
+priv fn tape_detach_rebuild(mut h: Heap, id: CellId, memo: Map<u64, CellId>, mut clk: EvalClock, f: EvalFrame) -> Option<Val> fails { Trap, Gap } {
     let k = id.raw.to_u64()
     if k >= h.cells.len() { return .None }
-    let (tip, _hops) = heap_newest_checked(h, id)?
-    if h.cells[tip.raw.to_u64()] is .View { return .None }
-    let owned_cap = heap_cap(h, .Cell(id))?
+    let (tip, hops) = heap_newest_checked(h, id)?
     let tk = tip.raw.to_u64()
     let kind: TapeRebuildShape = match h.cells[tk] {
         .Plain(.Record) => .Record,
         .Plain(.Enum { variant, .. }) => .Enum(variant),
         .Plain(.Buf) | .Prefix | .Diff => .Buf,
         .Plain(.Closure { func, .. }) => .Closure(func),
-        .Plain(.Bytes) | .Bytes => .Bytes,
         .Plain(.StackClosure) | .View => return .None,
+        .Plain(.Bytes(bs)) => {
+            let bytes_est = std.u64.saturating_add(64, bs.len())
+            heap_reserve(mut clk, f, Spend { host_bytes: bytes_est, native_allocs: 0 })?
+            let copy = bs.clone()
+            return .Some(heap_own_billed(mut h, move .Bytes(copy), bytes_est))
+        }
+        .Bytes { bank, len } => {
+            let b = bank.to_u64()
+            if !heap_byte_tables_ok(h, b) { fail Gap { what: "missing byte bank" } }
+            let (_, bytes_len) = heap_bytes_checked_len(h, bank, len)?
+            let bytes_est = std.u64.saturating_add(64, bytes_len)
+            heap_reserve(mut clk, f, Spend { host_bytes: bytes_est, native_allocs: 0 })?
+            let copy: Vec<u8> = Vec.with_capacity(bytes_len)
+            copy.push_bytes(h.bytes[b].view_of()[0..bytes_len])
+            return .Some(heap_own_billed(mut h, move .Bytes(copy), bytes_est))
+        }
     }
-    let n = children.len()
+    let owned_cap: Option<u64> = if kind is .Buf { heap_cap(h, .Cell(id))? } else { .None }
+    let (holders, n): (Vec<CellId>, u64) = if h.cells[k] is .Diff { len, .. } {
+        if hops > 10_000 { fail Gap { what: "tape detach diff/view chain limit exceeded" } }
+        let base_len = tape_detach_base_len(h, tip)?
+        let min_len = if base_len > len { len } else { base_len }
+        if min_len > SEQ_MAX_ITEMS { fail Gap { what: "tape detach child limit exceeded" } }
+        heap_check_bytes(clk, f.lent_bytes, std.u64.saturating_add(64, std.u64.saturating_mul(min_len, 32)))?
+        let hs = tape_detach_diff_holders(h, id, len, SEQ_MAX_ITEMS)?
+        let hn = hs.len()
+        (hs, hn)
+    } else {
+        let len = tape_detach_base_len(h, id)?
+        if len > SEQ_MAX_ITEMS { fail Gap { what: "tape detach child limit exceeded" } }
+        ([], len)
+    }
     let est = std.u64.saturating_add(64, std.u64.saturating_mul(n, 32))
+    heap_check_bytes(clk, f.lent_bytes, est)?
     for i in 0..n {
-        est = std.u64.saturating_add(est, val_host_str_bytes(children[i]))
+        let holder = if holders.len() > 0 { holders[i] } else { id }
+        est = std.u64.saturating_add(est, tape_detach_slot_str_bytes(h, holder, i))
+    }
+    heap_reserve(mut clk, f, Spend { host_bytes: est, native_allocs: 0 })?
+    let children: Vec<Val> = Vec.with_capacity(n)
+    for i in 0..n {
+        let holder = if holders.len() > 0 { holders[i] } else { id }
+        children.push(tape_detach_materialize_slot(h, holder, i, memo))
     }
     match kind {
-        .Record => {
-            heap_reserve(mut clk, f, Spend { host_bytes: est, native_allocs: 0 })?
-            .Some(heap_own_billed(mut h, move .Record(children), est))
-        }
-        .Enum(variant) => {
-            heap_reserve(mut clk, f, Spend { host_bytes: est, native_allocs: 0 })?
-            .Some(heap_own_billed(mut h, move .Enum { variant, fields: children }, est))
-        }
+        .Record => .Some(heap_own_billed(mut h, move .Record(children), est)),
+        .Enum(variant) => .Some(heap_own_billed(mut h, move .Enum { variant, fields: children }, est)),
         .Buf => {
-            heap_reserve(mut clk, f, Spend { host_bytes: est, native_allocs: 0 })?
             let out = heap_own_billed(mut h, move .Buf(children), est)
             if out is .Cell(new_id) {
                 let nb = h.banks.len() - 1
@@ -358,31 +388,7 @@ priv fn tape_detach_rebuild(mut h: Heap, id: CellId, move children: Vec<Val>, mu
             }
             .Some(out)
         }
-        .Closure(func) => {
-            heap_reserve(mut clk, f, Spend { host_bytes: est, native_allocs: 0 })?
-            .Some(heap_own_billed(mut h, move .Closure { func, captures: children }, est))
-        }
-        .Bytes => {
-            let bytes_len: u64 = match h.cells[tk] {
-                .Plain(.Bytes(bytes)) => bytes.len()
-                .Bytes { bank, len } => {
-                    let b = bank.to_u64()
-                    if b < h.bytes.len() && len <= h.bytes[b].len() { len } else { 0 }
-                }
-                _ => 0
-            }
-            let bytes_est = std.u64.saturating_add(est, bytes_len)
-            heap_reserve(mut clk, f, Spend { host_bytes: bytes_est, native_allocs: 0 })?
-            let bytes: Vec<u8> = match h.cells[tk] {
-                .Plain(.Bytes(bytes)) => bytes.clone()
-                .Bytes { bank, len } => {
-                    let b = bank.to_u64()
-                    if b < h.bytes.len() && len <= h.bytes[b].len() { [h.bytes[b][i] for i in 0..len] } else { [] }
-                }
-                _ => []
-            }
-            .Some(heap_own_billed(mut h, move .Bytes(bytes), bytes_est))
-        }
+        .Closure(func) => .Some(heap_own_billed(mut h, move .Closure { func, captures: children }, est)),
     }
 }
 
