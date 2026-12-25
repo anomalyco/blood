@@ -677,6 +677,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         vote(peak);
     }
 
+    @android.annotation.SuppressLint("WrongConstant")
     private void vote(float hz) {
         if (Build.VERSION.SDK_INT < 30 || hz == voted || target == null || !target.isValid()) return;
         // Two arguments request seamless changes only. AT_LEAST (API 36) is

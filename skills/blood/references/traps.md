@@ -214,7 +214,7 @@ Other ownership and clone traps:
 ## Visibility, sweeps & scanner traps
 
 - **Bare `fn` is public (`unwired_export`):** in binary packages, `blood lint` (and
-  `tools/lint-ratchet.sh` in the Blood compiler repo) flags bare `fn` and `pub fn` helpers reached
+  `blood-dev ci ratchet-diff --ratchet lint` in the Blood compiler repo) flags bare `fn` and `pub fn` helpers reached
   only by tests with `unwired_export`. Mark package-local test-only helpers `priv fn` — sibling
   test files in the same package and namespace call `priv fn` directly by short name.
 - **Private associated methods from sibling files:** `priv fn Type.method(...)` is visible only in
