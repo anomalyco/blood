@@ -49,6 +49,7 @@ final class BloodEditor extends EditText {
     private long field, revision;
     private int kind, action;
     private boolean updating, holdIme, heldDirty, noCapSentences, showImeWhileHeld;
+    private boolean imeSuspendWanted, imeSuspended;
     private long drawnField;
     private ActionMode activeActionMode;
     private float density;
@@ -101,9 +102,9 @@ final class BloodEditor extends EditText {
     }
 
     @Override protected void onDraw(Canvas canvas) {
-        if (holdIme) return;
+        if (holdIme || imeSuspended) return;
         super.onDraw(canvas);
-        if (field != 0 && drawnField != field && getVisibility() == VISIBLE
+        if (!imeSuspendWanted && field != 0 && drawnField != field && getVisibility() == VISIBLE
                 && getWidth() > 0 && getHeight() > 0 && !isLayoutRequested()
                 && getLayout() != null) {
             Rect clip = getClipBounds();
@@ -205,6 +206,12 @@ final class BloodEditor extends EditText {
         publish();
     }
 
+    private void updatePaintVisibility() {
+        boolean hidden = holdIme || imeSuspended;
+        setCursorVisible(!hidden);
+        setAlpha(hidden ? 0f : 1f);
+    }
+
     private void setHoldIme(boolean hold) {
         if (holdIme == hold) return;
         holdIme = hold;
@@ -214,12 +221,45 @@ final class BloodEditor extends EditText {
                 activeActionMode = null;
             }
             clearDrawn();
-            setCursorVisible(false);
-            setAlpha(0f);
-        } else {
-            setAlpha(1f);
-            setCursorVisible(true);
         }
+        updatePaintVisibility();
+        invalidate();
+    }
+
+    // Visually hand text painting back to the SurfaceView while the IME moves,
+    // keeping focus and the live InputConnection active so typing is never lost.
+    // Returns true when the caller must render a SurfaceView frame before hiding.
+    boolean beginImeMove() {
+        if (imeSuspendWanted) return false;
+        imeSuspendWanted = true;
+        if (drawnField == 0) {
+            if (!imeSuspended) {
+                imeSuspended = true;
+                updatePaintVisibility();
+                invalidate();
+            }
+            return false;
+        }
+        clearDrawn();
+        return true;
+    }
+
+    void commitImeMove(boolean moving) {
+        if (moving) {
+            if (imeSuspended) return;
+            if (activeActionMode != null) {
+                activeActionMode.finish();
+                activeActionMode = null;
+            }
+            imeSuspended = true;
+            updatePaintVisibility();
+            invalidate();
+            return;
+        }
+        if (!imeSuspendWanted && !imeSuspended) return;
+        imeSuspendWanted = false;
+        imeSuspended = false;
+        updatePaintVisibility();
         invalidate();
     }
 
@@ -237,7 +277,7 @@ final class BloodEditor extends EditText {
 
     @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
         super.onLayout(changed, l, t, r, b);
-        if (field != 0 && !holdIme && drawnField != field) invalidate();
+        if (field != 0 && !holdIme && !imeSuspendWanted && drawnField != field) invalidate();
         if (field == 0 || holdIme || kind != 1 || getLayout() == null) return;
         int height = Math.round(16 * getLayout().getHeight() / density) + 128;
         if (height == lastHeight) return;
@@ -310,6 +350,10 @@ final class BloodEditor extends EditText {
         if (drawnField != 0 && (drawnField != id || (!hold && (clipW <= 0 || clipH <= 0)))) {
             clearDrawn();
         }
+        if (imeSuspendWanted && !imeSuspended && field != id) {
+            imeSuspended = true;
+            updatePaintVisibility();
+        }
         if (hold) {
             setClipBounds(EMPTY_CLIP);
         } else {
@@ -359,7 +403,7 @@ final class BloodEditor extends EditText {
             boolean fontChanged = face != lastFace || size != lastSize || line != lastLine;
             if (fontChanged) {
                 configure(face, size, line, font);
-                if (hold) setCursorVisible(false);
+                if (hold || imeSuspended) setCursorVisible(false);
             }
             if (requestHeldIme) {
                 if (getVisibility() != VISIBLE) setVisibility(VISIBLE);
@@ -389,7 +433,7 @@ final class BloodEditor extends EditText {
         heldDirty = false;
         BaseInputConnection.removeComposingSpans(getText());
         configure(face, size, line, font);
-        if (hold) setCursorVisible(false);
+        if (hold || imeSuspended) setCursorVisible(false);
         ownedSpans.clear();
         lastSpans = EMPTY_SPANS;
         lastSpanText = null;
