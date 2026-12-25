@@ -246,6 +246,45 @@ priv fn validate_single_leaf_bytes(leaf: [u8]) fails { std.os.Errno } {
     std.os.validate_single_leaf_bytes_in(std.os.windows(), leaf)?
 }
 
+/// Whether [[std.os.BorrowedDirFd.remove_tree_at_bytes_with]] stats each entry with
+/// `AT_SYMLINK_NOFOLLOW` before removing it so `Removed` events carry its `CStat`.
+@derive(std.Eq, std.Show, Copy)
+pub enum std.os.RemoveTreeStat {
+    /// Stat only when `d_type` is unknown or a non-directory unlink must probe for a directory.
+    Skip,
+    /// Stat each entry before removal, reusing the `DT_UNKNOWN` stat when already fetched. A
+    /// non-`ENOENT` `fstatat` failure emits `RemoveTreeEvent.Error` (aborting on `.Stop`, or
+    /// skipping removal of that entry on `.Continue`); `ENOENT` emits `Removed { stat: .None }`.
+    Each,
+}
+
+/// Control decision returned by a [[std.os.BorrowedDirFd.remove_tree_at_bytes_with]] observer.
+@derive(std.Eq, std.Show, Copy)
+pub enum std.os.RemoveTreeFlow {
+    /// Continue removing remaining entries.
+    Continue,
+    /// Stop traversal promptly without removing further entries.
+    Stop,
+}
+
+/// Lifecycle event delivered to a [[std.os.BorrowedDirFd.remove_tree_at_bytes_with]] observer,
+/// paired with the entry's parent segments relative to `parent` (empty for the root `leaf`) and
+/// its single-component `leaf` name.
+@derive(Copy)
+pub enum std.os.RemoveTreeEvent {
+    /// About to remove or descend into the entry. Returning `.Stop` halts traversal cleanly. May
+    /// fire again for revisited ancestor directories during deferred re-descent (past the
+    /// 64-descriptor limit or on `EMFILE`).
+    BeforeEntry,
+    /// Entry was removed, or was already absent (`ENOENT`, in which case `stat` is `.None`).
+    Removed { stat: std.Option<std.sys.CStat> },
+    /// A syscall failed with `code` while reading, statting, opening, or removing an entry.
+    /// Cascading `ENOTEMPTY`/`EEXIST` on a directory whose own subtree already reported an error
+    /// is suppressed. Returning `.Stop` aborts and fails with `Errno { code }`; returning
+    /// `.Continue` proceeds best-effort over remaining entries.
+    Error { code: i32 },
+}
+
 @derive(Copy)
 priv struct RmChildSpan { priv off: u64, priv len: u16, priv dtype: u8 }
 
@@ -259,12 +298,57 @@ priv enum RmByteEntry {
     Done,
     NotDir,
     Deferred,
+    HadError,
+    Stopped,
 }
 
 @derive(Copy)
 priv enum RmDirHint {
     KnownDir,
     ProbeDir,
+}
+
+@derive(Copy)
+priv struct RmClearResult {
+    priv deferred: bool,
+    priv had_error: bool,
+    priv stopped: bool,
+}
+
+priv struct RmTreeState {
+    priv stat_mode: std.os.RemoveTreeStat,
+    priv dent_buf: std.bytes.Bytes,
+    priv hit_emfile: bool,
+    /// True only while revisiting deferred anchors inside `rm_drain_deferred_bytes_borrowed`.
+    priv revisiting: bool,
+    /// NUL-separated segment keys of entries (files and directories) that already reported a
+    /// continued error inside a deferred subtree, so re-descent never loops, double-reports, or
+    /// suppresses `ENOTEMPTY`/`EEXIST` on unrelated siblings.
+    priv failed_entries: std.Map<std.Vec<u8>, ()>,
+    /// Reused scratch buffer for zero-allocation `index_of_slice_opt` probes into `failed_entries`.
+    priv key_buf: std.Vec<u8>,
+}
+
+priv fn rm_tree_state_new(
+    stat_mode: std.os.RemoveTreeStat,
+    move dent_buf: std.bytes.Bytes,
+) -> RmTreeState {
+    RmTreeState {
+        stat_mode,
+        dent_buf: move dent_buf,
+        hit_emfile: false,
+        revisiting: false,
+        failed_entries: std.Map.new(),
+        key_buf: [],
+    }
+}
+
+priv fn rm_fail_fast(
+    ev: std.os.RemoveTreeEvent,
+    _rel: [std.Vec<u8>],
+    _name: [u8],
+) -> std.os.RemoveTreeFlow {
+    if ev is .Error { .Stop } else { .Continue }
 }
 
 priv fn clone_byte_segs(segs: std.Vec<std.Vec<u8>>) -> std.Vec<std.Vec<u8>> {
@@ -276,18 +360,79 @@ priv fn clone_byte_segs(segs: std.Vec<std.Vec<u8>>) -> std.Vec<std.Vec<u8>> {
 priv fn clone_byte_segs_with(base: std.Vec<std.Vec<u8>>, leaf: [u8]) -> std.Vec<std.Vec<u8>> {
     let out: std.Vec<std.Vec<u8>> = std.Vec.with_capacity(base.len() + 1u64)
     for i: u64 in 0..base.len() { out.push(base[i].clone()) }
-    let leaf_v: std.Vec<u8> = std.Vec.with_capacity(leaf.len)
-    leaf_v.push_bytes(leaf)
-    out.push(move leaf_v)
+    out.push(std.slice.to_vec(leaf))
     out
+}
+
+priv fn build_failed_key(mut out: std.Vec<u8>, rel: [std.Vec<u8>], leaf: [u8]) {
+    out.clear()
+    for i in 0..rel.len() {
+        out.push_bytes(rel[i].view_of())
+        out.push(0u8)
+    }
+    out.push_bytes(leaf)
+}
+
+priv fn has_failed_entry(mut state: RmTreeState, rel: [std.Vec<u8>], leaf: [u8]) -> bool {
+    if !state.revisiting || state.failed_entries.len() == 0u64 { return false }
+    build_failed_key(mut state.key_buf, rel, leaf)
+    state.failed_entries.index_of_slice_opt(state.key_buf.view_of()) is .Some
+}
+
+priv fn record_failed_entry(mut state: RmTreeState, rel: [std.Vec<u8>], leaf: [u8]) {
+    build_failed_key(mut state.key_buf, rel, leaf)
+    if state.failed_entries.index_of_slice_opt(state.key_buf.view_of()) is .None {
+        state.failed_entries.insert(state.key_buf.clone(), ())
+    }
+}
+
+priv fn rm_emit_error(
+    code: i32,
+    rel: [std.Vec<u8>],
+    leaf: [u8],
+    on_event: (std.os.RemoveTreeEvent, [std.Vec<u8>], [u8]) -> std.os.RemoveTreeFlow,
+) fails { std.os.Errno } {
+    if on_event(.Error { code }, rel, leaf) is .Stop {
+        fail std.os.Errno { code }
+    }
+}
+
+priv fn rm_emit_removed(
+    code: i32,
+    stat: std.Option<std.sys.CStat>,
+    rel: [std.Vec<u8>],
+    leaf: [u8],
+    on_event: (std.os.RemoveTreeEvent, [std.Vec<u8>], [u8]) -> std.os.RemoveTreeFlow,
+) -> bool {
+    let sent: std.Option<std.sys.CStat> = if code == 0 { stat } else { .None }
+    on_event(.Removed { stat: sent }, rel, leaf) is .Stop
+}
+
+priv fn rm_stat_if_wanted(
+    dir: std.os.BorrowedDirFd,
+    leaf: [u8],
+    mode: std.os.RemoveTreeStat,
+) -> std.Result<std.Option<std.sys.CStat>, i32> needs { std.os.Libc } {
+    if mode is .Skip { return .Ok(.None) }
+    try { .Ok(.Some(dir.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)?)) }
+        catch { std.os.Errno { code } => .Err(code) }
+}
+
+priv fn rm_unlink_code(
+    dir: std.os.BorrowedDirFd,
+    leaf: [u8],
+    flags: i32,
+) -> i32 needs { std.os.Libc } {
+    try { dir.unlink_at_bytes(leaf, flags)?; 0 } catch { std.os.Errno { code } => code }
 }
 
 /// Re-opens `root/segs[0]/.../segs[count-1]` with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` at every
 /// component, holding at most 2 open descriptors regardless of depth and never following symlinks.
-priv fn open_dir_chain_borrowed(root: std.os.BorrowedDirFd, segs: std.Vec<std.Vec<u8>>, count: u64) -> std.os.DirFd
-    needs { std.os.Libc }
-    fails { std.os.Errno }
-{
+priv fn open_dir_chain_borrowed(
+    root: std.os.BorrowedDirFd,
+    segs: std.Vec<std.Vec<u8>>,
+    count: u64,
+) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
     let first: std.os.DirFd = root.open_dir_at_nofollow_bytes(segs[0u64].view_of())?
     loop (cur: std.os.DirFd = move first, i: u64 = 1u64) {
         if i >= count { break cur }
@@ -302,84 +447,95 @@ priv fn open_dir_chain_borrowed(root: std.os.BorrowedDirFd, segs: std.Vec<std.Ve
     }
 }
 
-priv fn open_dir_chain_bytes(root: std.os.DirFd, segs: std.Vec<std.Vec<u8>>, count: u64) -> std.os.DirFd
-    needs { std.os.Libc }
-    fails { std.os.Errno }
-{
+priv fn rmdir_chain_borrowed(
+    root: std.os.BorrowedDirFd,
+    segs: std.Vec<std.Vec<u8>>,
+    stat_mode: std.os.RemoveTreeStat,
+) -> (i32, std.Option<std.sys.CStat>) needs { std.os.Libc } {
+    let n: u64 = segs.len()
+    if n == 0u64 { return (0, .None) }
+    if n == 1u64 {
+        let leaf: [u8] = segs[0u64].view_of()
+        return match rm_stat_if_wanted(root, leaf, stat_mode) {
+            .Ok(st) => (rm_unlink_code(root, leaf, std.os.AT_REMOVEDIR), st),
+            .Err(code) => (code, .None),
+        }
+    }
+    let parent_len: u64 = n - 1u64
+    let st: std.Option<std.sys.CStat> = .None
+    let code: i32 = try {
+        let pdir: std.os.DirFd = open_dir_chain_borrowed(root, segs, parent_len)?
+        defer std.os.DirFd.close_quiet(move pdir)
+        let leaf: [u8] = segs[parent_len].view_of()
+        match rm_stat_if_wanted(pdir.borrow_dir(), leaf, stat_mode) {
+            .Ok(got) => {
+                st = got
+                rm_unlink_code(pdir.borrow_dir(), leaf, std.os.AT_REMOVEDIR)
+            },
+            .Err(scode) => scode,
+        }
+    } catch { std.os.Errno { code } => code }
+    (code, st)
+}
+
+priv fn open_dir_chain_bytes(
+    root: std.os.DirFd,
+    segs: std.Vec<std.Vec<u8>>,
+    count: u64,
+) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
     open_dir_chain_borrowed(root.borrow_dir(), segs, count)?
 }
 
-priv fn unlink_at_bytes_ok_borrowed(dir: std.os.BorrowedDirFd, leaf: [u8], flags: i32)
-    needs { std.os.Libc }
-    fails { std.os.Errno }
-{
-    let code: i32 = try { dir.unlink_at_bytes(leaf, flags)?; 0 } catch {
-        std.os.Errno { code } => code,
-    }
+priv fn unlink_at_bytes_ok(
+    dir: std.os.DirFd,
+    leaf: [u8],
+    flags: i32,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    let code: i32 = rm_unlink_code(dir.borrow_dir(), leaf, flags)
     if code != 0 && code != std.os.ENOENT { fail std.os.Errno { code } }
 }
 
-priv fn unlink_at_bytes_ok(dir: std.os.DirFd, leaf: [u8], flags: i32)
-    needs { std.os.Libc }
-    fails { std.os.Errno }
-{
-    unlink_at_bytes_ok_borrowed(dir.borrow_dir(), leaf, flags)?
-}
-
-priv fn rmdir_chain_borrowed(root: std.os.BorrowedDirFd, segs: std.Vec<std.Vec<u8>>)
-    needs { std.os.Libc }
-    fails { std.os.Errno }
-{
-    let n: u64 = segs.len()
-    if n == 0u64 { return }
-    if n == 1u64 {
-        unlink_at_bytes_ok_borrowed(root, segs[0u64].view_of(), std.os.AT_REMOVEDIR)?
-        return
-    }
-    let parent_len: u64 = n - 1u64
-    let err: i32 = try {
-        let pdir: std.os.DirFd = open_dir_chain_borrowed(root, segs, parent_len)?
-        defer std.os.DirFd.close_quiet(move pdir)
-        unlink_at_bytes_ok_borrowed(pdir.borrow_dir(), segs[parent_len].view_of(), std.os.AT_REMOVEDIR)?
-        0
-    } catch { std.os.Errno { code } => code }
-    if err != 0 && err != std.os.ENOENT { fail std.os.Errno { code: err } }
-}
-
-priv fn rmdir_chain_bytes(root: std.os.DirFd, segs: std.Vec<std.Vec<u8>>)
-    needs { std.os.Libc }
-    fails { std.os.Errno }
-{
-    rmdir_chain_borrowed(root.borrow_dir(), segs)?
+priv fn rmdir_chain_bytes(
+    root: std.os.DirFd,
+    segs: std.Vec<std.Vec<u8>>,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    let (code, _) = rmdir_chain_borrowed(root.borrow_dir(), segs, .Skip)
+    if code != 0 && code != std.os.ENOENT { fail std.os.Errno { code } }
 }
 
 priv fn is_dir_at_bytes(dir: std.os.DirFd, child: [u8]) -> bool needs { std.os.Libc } {
     try {
-        mode_kind(std.sys.stat_mode(dir.fstatat_bytes(child, std.os.AT_SYMLINK_NOFOLLOW)?)) is std.sys.FileKind.Dir
+        let st = dir.fstatat_bytes(child, std.os.AT_SYMLINK_NOFOLLOW)?
+        mode_kind(std.sys.stat_mode(st)) is .Dir
     } catch { std.os.Errno { .. } => false }
 }
 
-priv fn rm_try_rmdir_or_defer_bytes(
+priv fn rm_rmdir_or_defer_bytes(
     dir: std.os.DirFd,
     child: [u8],
     hint: RmDirHint,
+    pre_stat: std.Option<std.sys.CStat>,
     rel: std.Vec<std.Vec<u8>>,
     mut deep: std.Vec<std.Vec<std.Vec<u8>>>,
+    on_event: (std.os.RemoveTreeEvent, [std.Vec<u8>], [u8]) -> std.os.RemoveTreeFlow,
 ) -> RmByteEntry needs { std.os.Libc } fails { std.os.Errno } {
-    let rcode: i32 = try { dir.unlink_at_bytes(child, std.os.AT_REMOVEDIR)?; 0 } catch {
-        std.os.Errno { code } => code,
-    }
+    let rcode: i32 = rm_unlink_code(dir.borrow_dir(), child, std.os.AT_REMOVEDIR)
     if rcode == 0 || rcode == std.os.ENOENT {
-        RmByteEntry.Done
+        if rm_emit_removed(rcode, pre_stat, rel.view_of(), child, on_event) {
+            .Stopped
+        } else {
+            .Done
+        }
     } else if rcode == std.os.ENOTDIR {
-        RmByteEntry.NotDir
+        .NotDir
     } else if rcode == std.os.ENOTEMPTY || rcode == std.os.EEXIST {
         deep.push(clone_byte_segs_with(rel, child))
-        RmByteEntry.Deferred
-    } else if hint is RmDirHint.ProbeDir && !is_dir_at_bytes(dir, child) {
-        RmByteEntry.NotDir
+        .Deferred
+    } else if hint is .ProbeDir && !is_dir_at_bytes(dir, child) {
+        .NotDir
     } else {
-        fail std.os.Errno { code: rcode }
+        rm_emit_error(rcode, rel.view_of(), child, on_event)?
+        .HadError
     }
 }
 
@@ -388,163 +544,369 @@ priv fn rm_dir_entry_at_bytes(
     child: [u8],
     open_depth: u64,
     hint: RmDirHint,
-    mut dent_buf: std.bytes.Bytes,
+    pre_stat: std.Option<std.sys.CStat>,
     mut rel: std.Vec<std.Vec<u8>>,
     mut deep: std.Vec<std.Vec<std.Vec<u8>>>,
-    mut hit_emfile: bool,
+    mut state: RmTreeState,
+    on_event: (std.os.RemoveTreeEvent, [std.Vec<u8>], [u8]) -> std.os.RemoveTreeFlow,
 ) -> RmByteEntry needs { std.os.Libc } fails { std.os.Errno } {
-    let fast: i32 = try { dir.unlink_at_bytes(child, std.os.AT_REMOVEDIR)?; 0 } catch {
-        std.os.Errno { code } => code,
-    }
-    if fast == 0 || fast == std.os.ENOENT { return RmByteEntry.Done }
-    if fast == std.os.ENOTDIR { return RmByteEntry.NotDir }
-    if fast != std.os.ENOTEMPTY && fast != std.os.EEXIST {
-        if hint is RmDirHint.ProbeDir && !is_dir_at_bytes(dir, child) { return RmByteEntry.NotDir }
-        fail std.os.Errno { code: fast }
-    }
-    if open_depth >= RM_TREE_MAX_OPEN_DIRS || hit_emfile {
-        deep.push(clone_byte_segs_with(rel, child))
-        return RmByteEntry.Deferred
-    }
-    let opened: bool = false
-    let sub_def: bool = false
-    let err: i32 = try {
-        let sub: std.os.DirFd = dir.open_dir_at_nofollow_bytes(child)?
-        opened = true
-        let saved_len: u64 = rel.len()
-        let child_v: std.Vec<u8> = std.Vec.with_capacity(child.len)
-        child_v.push_bytes(child)
-        rel.push(move child_v)
-        sub_def = rm_clear_dir_fd_bytes(move sub, open_depth + 1u64, mut dent_buf, mut rel, mut deep, mut hit_emfile)?
-        rel.truncate(saved_len)
-        0
-    } catch { std.os.Errno { code } => code }
-    if err == 0 {
-        if sub_def {
-            RmByteEntry.Deferred
+    let fast: i32 = rm_unlink_code(dir.borrow_dir(), child, std.os.AT_REMOVEDIR)
+    if fast == 0 || fast == std.os.ENOENT {
+        return if rm_emit_removed(fast, pre_stat, rel.view_of(), child, on_event) {
+            .Stopped
         } else {
-            unlink_at_bytes_ok(dir, child, std.os.AT_REMOVEDIR)?
-            RmByteEntry.Done
+            .Done
         }
-    } else if !opened && err == std.os.ENOENT {
-        RmByteEntry.Done
-    } else if !opened && (err == std.os.ENOTDIR || err == std.os.ELOOP) {
-        RmByteEntry.NotDir
-    } else if !opened && err == std.os.EMFILE && open_depth > 1u64 {
-        let res: RmByteEntry = rm_try_rmdir_or_defer_bytes(dir, child, hint, rel, mut deep)?
-        if res is RmByteEntry.Deferred { hit_emfile = true }
-        res
-    } else {
-        fail std.os.Errno { code: err }
+    }
+    if fast == std.os.ENOTDIR { return .NotDir }
+    if fast != std.os.ENOTEMPTY && fast != std.os.EEXIST {
+        if hint is .ProbeDir && !is_dir_at_bytes(dir, child) { return .NotDir }
+        rm_emit_error(fast, rel.view_of(), child, on_event)?
+        return .HadError
+    }
+    if open_depth >= RM_TREE_MAX_OPEN_DIRS || state.hit_emfile {
+        deep.push(clone_byte_segs_with(rel, child))
+        return .Deferred
+    }
+    let open_res: std.Result<std.os.DirFd, i32> = try {
+        .Ok(dir.open_dir_at_nofollow_bytes(child)?)
+    } catch { std.os.Errno { code } => .Err(code) }
+    match move open_res {
+        .Err(err) => {
+            if err == std.os.ENOENT {
+                if rm_emit_removed(err, .None, rel.view_of(), child, on_event) {
+                    .Stopped
+                } else {
+                    .Done
+                }
+            } else if err == std.os.ENOTDIR || err == std.os.ELOOP {
+                .NotDir
+            } else if err == std.os.EMFILE && open_depth > 1u64 {
+                let res = rm_rmdir_or_defer_bytes(
+                    dir, child, hint, pre_stat, rel, mut deep, on_event,
+                )?
+                if res is .Deferred { state.hit_emfile = true }
+                res
+            } else {
+                rm_emit_error(err, rel.view_of(), child, on_event)?
+                .HadError
+            }
+        },
+        .Ok(sub) => {
+            let saved_len: u64 = rel.len()
+            rel.push(std.slice.to_vec(child))
+            let sub_res = rm_clear_dir_fd_bytes(
+                move sub, open_depth + 1u64, mut rel, mut deep, mut state, on_event,
+            )?
+            rel.truncate(saved_len)
+            if sub_res.stopped { return .Stopped }
+            if sub_res.deferred { return .Deferred }
+            let rcode: i32 = rm_unlink_code(dir.borrow_dir(), child, std.os.AT_REMOVEDIR)
+            if rcode == 0 || rcode == std.os.ENOENT {
+                if rm_emit_removed(rcode, pre_stat, rel.view_of(), child, on_event) {
+                    .Stopped
+                } else {
+                    .Done
+                }
+            } else if sub_res.had_error && (rcode == std.os.ENOTEMPTY || rcode == std.os.EEXIST) {
+                .HadError
+            } else {
+                rm_emit_error(rcode, rel.view_of(), child, on_event)?
+                .HadError
+            }
+        },
     }
 }
 
 priv fn rm_clear_dir_fd_bytes(
     move sub: std.os.DirFd,
     open_depth: u64,
-    mut dent_buf: std.bytes.Bytes,
     mut rel: std.Vec<std.Vec<u8>>,
     mut deep: std.Vec<std.Vec<std.Vec<u8>>>,
-    mut hit_emfile: bool,
-) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    mut state: RmTreeState,
+    on_event: (std.os.RemoveTreeEvent, [std.Vec<u8>], [u8]) -> std.os.RemoveTreeFlow,
+) -> RmClearResult needs { std.os.Libc } fails { std.os.Errno } {
     defer std.os.DirFd.close_quiet(move sub)
     let names: std.bytes.Bytes = std.bytes.Bytes.new()
     let kids: std.Vec<RmChildSpan> = []
     let cur: std.os.DirCursor = std.os.DirCursor.new()
-    while cur.next(sub, mut dent_buf, 8192u64)? is .Some(d) {
-        if d.name_len > 65535u64 { fail std.os.Errno { code: std.os.ENAMETOOLONG } }
-        let off: u64 = names.len()
-        names.push_bytes(dent_buf.view_range(d.name_off, d.name_off + d.name_len))
-        kids.push(RmChildSpan { off, len: d.name_len.to_u16(), dtype: d.dtype })
+    let had_error: bool = false
+    loop {
+        let step: std.Result<std.Option<std.os.RawDirent>, i32> = try {
+            .Ok(cur.next(sub, mut state.dent_buf, 8192u64)?)
+        } catch { std.os.Errno { code } => .Err(code) }
+        match step {
+            .Err(code) => {
+                let n: u64 = rel.len()
+                let rv: [std.Vec<u8>] = rel.view_of()
+                rm_emit_error(code, rv[0..n - 1u64], rel[n - 1u64].view_of(), on_event)?
+                had_error = true
+                break
+            },
+            .Ok(.None) => break,
+            .Ok(.Some(d)) => {
+                if d.name_len > 65535u64 {
+                    let n: u64 = rel.len()
+                    let rv: [std.Vec<u8>] = rel.view_of()
+                    rm_emit_error(
+                        std.os.ENAMETOOLONG, rv[0..n - 1u64], rel[n - 1u64].view_of(), on_event,
+                    )?
+                    had_error = true
+                    break
+                }
+                let off: u64 = names.len()
+                names.push_bytes(state.dent_buf.view_range(d.name_off, d.name_off + d.name_len))
+                kids.push(RmChildSpan { off, len: d.name_len.to_u16(), dtype: d.dtype })
+            },
+        }
     }
     let deferred: bool = false
+    let failed_kids: std.Vec<u64> = []
     for i in 0..kids.len() {
         let k: RmChildSpan = kids[i]
         let fo: u64 = k.off
         let fl: u64 = k.len.to_u64()
         let child: [u8] = names.view_range(fo, fo + fl)
-        let is_dir: bool = if k.dtype == 4u8 {
-            true
-        } else if k.dtype == 8u8 || k.dtype == 10u8 {
-            false
-        } else {
-            let st_res: std.Option<std.sys.CStat> = try {
-                std.Option.Some { value: sub.fstatat_bytes(child, std.os.AT_SYMLINK_NOFOLLOW)? }
-            } catch {
-                std.os.Errno { code } => if code == std.os.ENOENT { std.Option.None } else { fail std.os.Errno { code } },
+        if has_failed_entry(mut state, rel.view_of(), child) {
+            had_error = true
+            continue
+        }
+        if on_event(.BeforeEntry, rel.view_of(), child) is .Stop {
+            return RmClearResult { deferred, had_error, stopped: true }
+        }
+        let pre_stat: std.Option<std.sys.CStat> = .None
+        let is_dir: bool = if k.dtype == 4u8 || k.dtype == 8u8 || k.dtype == 10u8 {
+            match rm_stat_if_wanted(sub.borrow_dir(), child, state.stat_mode) {
+                .Ok(st) => pre_stat = st,
+                .Err(code) => {
+                    if code == std.os.ENOENT {
+                        if rm_emit_removed(code, .None, rel.view_of(), child, on_event) {
+                            return RmClearResult { deferred, had_error, stopped: true }
+                        }
+                    } else {
+                        rm_emit_error(code, rel.view_of(), child, on_event)?
+                        had_error = true
+                        failed_kids.push(i)
+                    }
+                    continue
+                },
             }
+            k.dtype == 4u8
+        } else {
+            let st_res: std.Result<std.sys.CStat, i32> = try {
+                .Ok(sub.fstatat_bytes(child, std.os.AT_SYMLINK_NOFOLLOW)?)
+            } catch { std.os.Errno { code } => .Err(code) }
             match st_res {
-                std.Option.Some { value: cst } => mode_kind(std.sys.stat_mode(cst)) is std.sys.FileKind.Dir,
-                std.Option.None => continue,
+                .Ok(cst) => {
+                    if state.stat_mode is .Each { pre_stat = .Some(cst) }
+                    mode_kind(std.sys.stat_mode(cst)) is .Dir
+                },
+                .Err(code) => {
+                    if code == std.os.ENOENT {
+                        if rm_emit_removed(code, .None, rel.view_of(), child, on_event) {
+                            return RmClearResult { deferred, had_error, stopped: true }
+                        }
+                    } else {
+                        rm_emit_error(code, rel.view_of(), child, on_event)?
+                        had_error = true
+                        failed_kids.push(i)
+                    }
+                    continue
+                },
             }
         }
         if is_dir {
-            match rm_dir_entry_at_bytes(sub, child, open_depth, RmDirHint.KnownDir, mut dent_buf, mut rel, mut deep, mut hit_emfile)? {
-                RmByteEntry.Done => (),
-                RmByteEntry.NotDir => unlink_at_bytes_ok(sub, child, 0)?,
-                RmByteEntry.Deferred => deferred = true,
+            match rm_dir_entry_at_bytes(
+                sub, child, open_depth, .KnownDir, pre_stat, mut rel, mut deep, mut state, on_event,
+            )? {
+                .Done => (),
+                .NotDir => {
+                    let ucode: i32 = rm_unlink_code(sub.borrow_dir(), child, 0)
+                    if ucode == 0 || ucode == std.os.ENOENT {
+                        if rm_emit_removed(ucode, pre_stat, rel.view_of(), child, on_event) {
+                            return RmClearResult { deferred, had_error, stopped: true }
+                        }
+                    } else {
+                        rm_emit_error(ucode, rel.view_of(), child, on_event)?
+                        had_error = true
+                        failed_kids.push(i)
+                    }
+                },
+                .Deferred => deferred = true,
+                .HadError => { had_error = true; failed_kids.push(i) },
+                .Stopped => return RmClearResult { deferred, had_error, stopped: true },
             }
         } else {
-            let code: i32 = try { sub.unlink_at_bytes(child, 0)?; 0 } catch {
-                std.os.Errno { code } => code,
-            }
-            if code == std.os.EISDIR || code == std.os.EPERM {
-                let hint: RmDirHint = if code == std.os.EISDIR { RmDirHint.KnownDir } else { RmDirHint.ProbeDir }
-                match rm_dir_entry_at_bytes(sub, child, open_depth, hint, mut dent_buf, mut rel, mut deep, mut hit_emfile)? {
-                    RmByteEntry.Done => (),
-                    RmByteEntry.NotDir => fail std.os.Errno { code },
-                    RmByteEntry.Deferred => deferred = true,
+            let code: i32 = rm_unlink_code(sub.borrow_dir(), child, 0)
+            if code == 0 || code == std.os.ENOENT {
+                if rm_emit_removed(code, pre_stat, rel.view_of(), child, on_event) {
+                    return RmClearResult { deferred, had_error, stopped: true }
                 }
-            } else if code != 0 && code != std.os.ENOENT {
-                fail std.os.Errno { code }
+            } else if code == std.os.EISDIR || code == std.os.EPERM {
+                let hint: RmDirHint = if code == std.os.EISDIR { .KnownDir } else { .ProbeDir }
+                match rm_dir_entry_at_bytes(
+                    sub, child, open_depth, hint, pre_stat, mut rel, mut deep, mut state, on_event,
+                )? {
+                    .Done => (),
+                    .NotDir => {
+                        rm_emit_error(code, rel.view_of(), child, on_event)?
+                        had_error = true
+                        failed_kids.push(i)
+                    },
+                    .Deferred => deferred = true,
+                    .HadError => { had_error = true; failed_kids.push(i) },
+                    .Stopped => return RmClearResult { deferred, had_error, stopped: true },
+                }
+            } else {
+                rm_emit_error(code, rel.view_of(), child, on_event)?
+                had_error = true
+                failed_kids.push(i)
             }
         }
     }
-    deferred
+    if deferred && failed_kids.len() > 0u64 {
+        let rv: [std.Vec<u8>] = rel.view_of()
+        for j in 0..failed_kids.len() {
+            let fk: RmChildSpan = kids[failed_kids[j]]
+            record_failed_entry(mut state, rv, names.view_range(fk.off, fk.off + fk.len.to_u64()))
+        }
+    }
+    RmClearResult { deferred, had_error, stopped: false }
 }
 
 priv fn rm_drain_deferred_bytes_borrowed(
     parent: std.os.BorrowedDirFd,
     root_leaf: [u8],
-    mut dent_buf: std.bytes.Bytes,
     move initial_deep: std.Vec<std.Vec<std.Vec<u8>>>,
+    mut state: RmTreeState,
+    on_event: (std.os.RemoveTreeEvent, [std.Vec<u8>], [u8]) -> std.os.RemoveTreeFlow,
 ) needs { std.os.Libc } fails { std.os.Errno } {
+    state.revisiting = true
     let init: std.Vec<std.Vec<std.Vec<u8>>> = move initial_deep
     let work: std.Vec<std.Vec<std.Vec<u8>>> = std.Vec.with_capacity(init.len() + 1u64)
-    let root_seg: std.Vec<u8> = std.Vec.with_capacity(root_leaf.len)
-    root_seg.push_bytes(root_leaf)
-    work.push([move root_seg])
+    work.push([std.slice.to_vec(root_leaf)])
     while init.len() > 0u64 {
         let d: std.Vec<std.Vec<u8>> = try { init.pop()? } catch { std.NotFound {} => break }
         work.push(move d)
     }
     while work.len() > 0u64 {
         let anchor: std.Vec<std.Vec<u8>> = try { work.pop()? } catch { std.NotFound {} => break }
-        let opened: bool = false
-        let sub_deep: std.Vec<std.Vec<std.Vec<u8>>> = []
-        let more: bool = false
-        let err: i32 = try {
-            let adir: std.os.DirFd = open_dir_chain_borrowed(parent, anchor, anchor.len())?
-            opened = true
-            let rel: std.Vec<std.Vec<u8>> = clone_byte_segs(anchor)
-            let hit_emfile: bool = false
-            more = rm_clear_dir_fd_bytes(move adir, 1u64, mut dent_buf, mut rel, mut sub_deep, mut hit_emfile)?
-            0
-        } catch { std.os.Errno { code } => code }
-        if err == 0 {
-            if more {
-                work.push(move anchor)
-                while sub_deep.len() > 0u64 {
-                    let sd: std.Vec<std.Vec<u8>> = try { sub_deep.pop()? } catch { std.NotFound {} => break }
-                    work.push(move sd)
+        let an: u64 = anchor.len()
+        if an == 0u64 { continue }
+        let open_res: std.Result<std.os.DirFd, i32> = try {
+            .Ok(open_dir_chain_borrowed(parent, anchor, an)?)
+        } catch { std.os.Errno { code } => .Err(code) }
+        match move open_res {
+            .Err(err) => {
+                let av: [std.Vec<u8>] = anchor.view_of()
+                let leaf: [u8] = anchor[an - 1u64].view_of()
+                if err == std.os.ENOENT {
+                    if rm_emit_removed(err, .None, av[0..an - 1u64], leaf, on_event) { return }
+                } else {
+                    rm_emit_error(err, av[0..an - 1u64], leaf, on_event)?
+                    record_failed_entry(mut state, av[0..an - 1u64], leaf)
                 }
+            },
+            .Ok(adir) => {
+                let sub_deep: std.Vec<std.Vec<std.Vec<u8>>> = []
+                let rel: std.Vec<std.Vec<u8>> = clone_byte_segs(anchor)
+                state.hit_emfile = false
+                let res = rm_clear_dir_fd_bytes(
+                    move adir, 1u64, mut rel, mut sub_deep, mut state, on_event,
+                )?
+                if res.stopped { return }
+                if res.deferred {
+                    work.push(move anchor)
+                    while sub_deep.len() > 0u64 {
+                        let sd = try { sub_deep.pop()? } catch { std.NotFound {} => break }
+                        work.push(move sd)
+                    }
+                } else {
+                    let (rcode, st) = rmdir_chain_borrowed(parent, anchor, state.stat_mode)
+                    let av: [std.Vec<u8>] = anchor.view_of()
+                    let leaf: [u8] = anchor[an - 1u64].view_of()
+                    if rcode == 0 || rcode == std.os.ENOENT {
+                        if rm_emit_removed(rcode, st, av[0..an - 1u64], leaf, on_event) { return }
+                    } else if res.had_error
+                        && (rcode == std.os.ENOTEMPTY || rcode == std.os.EEXIST)
+                    {
+                        record_failed_entry(mut state, av[0..an - 1u64], leaf)
+                    } else {
+                        rm_emit_error(rcode, av[0..an - 1u64], leaf, on_event)?
+                        record_failed_entry(mut state, av[0..an - 1u64], leaf)
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Recursively removes directory subtree `leaf` (raw single-component leaf bytes, arbitrary
+/// non-UTF-8, safe past `PATH_MAX`) relative to `parent` without ever following symlinks,
+/// reporting each entry to `on_event` for progress, cancellation, or best-effort error handling.
+///
+/// A leaf that is more than one component under this host's rules fails `EINVAL` before any
+/// syscall or event. Holds at most `RM_TREE_MAX_OPEN_DIRS` (64) open directory descriptors and one
+/// shared 8 KiB dirent scratch buffer, unwinding and re-descending iteratively on deep trees or
+/// `EMFILE`.
+pub fn std.os.BorrowedDirFd.remove_tree_at_bytes_with(
+    parent: std.os.BorrowedDirFd,
+    leaf: [u8],
+    stat_mode: std.os.RemoveTreeStat,
+    on_event: (std.os.RemoveTreeEvent, [std.Vec<u8>], [u8]) -> std.os.RemoveTreeFlow,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    validate_single_leaf_bytes(leaf)?
+    let empty_rel: [std.Vec<u8>] = []
+    if on_event(.BeforeEntry, empty_rel, leaf) is .Stop { return }
+    let root_stat: std.Option<std.sys.CStat> = match rm_stat_if_wanted(parent, leaf, stat_mode) {
+        .Ok(st) => st,
+        .Err(code) => {
+            if code == std.os.ENOENT {
+                let _ = rm_emit_removed(code, .None, empty_rel, leaf, on_event)
             } else {
-                rmdir_chain_borrowed(parent, anchor)?
+                rm_emit_error(code, empty_rel, leaf, on_event)?
             }
-        } else if !opened && err == std.os.ENOENT {
+            return
+        },
+    }
+    let fast_rm: i32 = rm_unlink_code(parent, leaf, std.os.AT_REMOVEDIR)
+    if fast_rm == 0 || fast_rm == std.os.ENOENT {
+        let _ = rm_emit_removed(fast_rm, root_stat, empty_rel, leaf, on_event)
+        return
+    }
+    if fast_rm != std.os.ENOTEMPTY && fast_rm != std.os.EEXIST {
+        rm_emit_error(fast_rm, empty_rel, leaf, on_event)?
+        return
+    }
+    let open_res: std.Result<std.os.DirFd, i32> = try {
+        .Ok(parent.open_dir_at_nofollow_bytes(leaf)?)
+    } catch { std.os.Errno { code } => .Err(code) }
+    let sub: std.os.DirFd = match move open_res {
+        .Ok(d) => d,
+        .Err(code) => {
+            if code == std.os.ENOENT {
+                let _ = rm_emit_removed(code, .None, empty_rel, leaf, on_event)
+            } else {
+                rm_emit_error(code, empty_rel, leaf, on_event)?
+            }
+            return
+        },
+    }
+    let state = rm_tree_state_new(stat_mode, std.bytes.Bytes.zeroed(8192u64))
+    let deep: std.Vec<std.Vec<std.Vec<u8>>> = []
+    let rel: std.Vec<std.Vec<u8>> = [std.slice.to_vec(leaf)]
+    let res = rm_clear_dir_fd_bytes(move sub, 1u64, mut rel, mut deep, mut state, on_event)?
+    if res.stopped { return }
+    if res.deferred {
+        rm_drain_deferred_bytes_borrowed(parent, leaf, move deep, mut state, on_event)?
+    } else {
+        let rcode: i32 = rm_unlink_code(parent, leaf, std.os.AT_REMOVEDIR)
+        if rcode == 0 || rcode == std.os.ENOENT {
+            let _ = rm_emit_removed(rcode, root_stat, empty_rel, leaf, on_event)
+        } else if res.had_error && (rcode == std.os.ENOTEMPTY || rcode == std.os.EEXIST) {
             ()
         } else {
-            fail std.os.Errno { code: err }
+            rm_emit_error(rcode, empty_rel, leaf, on_event)?
         }
     }
 }
@@ -559,27 +921,9 @@ pub fn std.os.BorrowedDirFd.remove_tree_at_bytes(parent: std.os.BorrowedDirFd, l
     needs { std.os.Libc }
     fails { std.os.Errno }
 {
-    validate_single_leaf_bytes(leaf)?
-    let fast_rm: i32 = try { parent.unlink_at_bytes(leaf, std.os.AT_REMOVEDIR)?; 0 } catch {
-        std.os.Errno { code } => code,
-    }
-    if fast_rm == 0 || fast_rm == std.os.ENOENT { return }
-    if fast_rm != std.os.ENOTEMPTY && fast_rm != std.os.EEXIST {
-        fail std.os.Errno { code: fast_rm }
-    }
-    let dent_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(8192u64)
-    let deep: std.Vec<std.Vec<std.Vec<u8>>> = []
-    let leaf_v: std.Vec<u8> = std.Vec.with_capacity(leaf.len)
-    leaf_v.push_bytes(leaf)
-    let rel: std.Vec<std.Vec<u8>> = [move leaf_v]
-    let hit_emfile: bool = false
-    let sub: std.os.DirFd = parent.open_dir_at_nofollow_bytes(leaf)?
-    let deferred: bool = rm_clear_dir_fd_bytes(move sub, 1u64, mut dent_buf, mut rel, mut deep, mut hit_emfile)?
-    if deferred {
-        rm_drain_deferred_bytes_borrowed(parent, leaf, mut dent_buf, move deep)?
-    } else {
-        unlink_at_bytes_ok_borrowed(parent, leaf, std.os.AT_REMOVEDIR)?
-    }
+    parent.remove_tree_at_bytes_with(leaf, .Skip, { ev, rel, name =>
+        rm_fail_fast(ev, rel, name)
+    })?
 }
 
 /// Recursively removes directory subtree `leaf` relative to `parent` without following symlinks.
