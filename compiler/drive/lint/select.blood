@@ -4,16 +4,34 @@ namespace blood.drive;
 /// Package and file identity for restricting transitive local-helper checks to one file.
 priv struct LintFileKey { path: str, pkg: str }
 
-/// Per-expression spans for `BareInterpAccess`, cloned only when that rule can read them.
+@derive(Copy, Eq)
+priv enum LintSpanMode {
+    Checked
+    Unchecked
+}
+
+@derive(Copy, Eq)
+priv enum LintDomainScan {
+    FullBranch
+    Scoped
+}
+
+/// Per-expression spans for `BareInterpAccess` and `CacheKeySortInHash` waiver comments, cloned
+/// only when an enabled rule can read them.
 priv fn lint_subject_spans(
     ctx: view Option<blood.diag.StoreSpanContext>,
     source: str,
     cfg: blood.lint.LintConfig,
+    mode: LintSpanMode,
 ) -> (Vec<blood.ingest.ExprSpan>, u32) {
-    if blood.lint.LintConfig.is_allowed(cfg, .BareInterpAccess)
-        || source.len() == 0 || !source.contains("$") {
-        return ([], 0)
-    }
+    if source.len() == 0 { return ([], 0) }
+    let want_interp = mode is .Checked
+        && !blood.lint.LintConfig.is_allowed(cfg, .BareInterpAccess)
+        && source.contains("$")
+    let want_sort_waiver = cfg.cache_keys
+        && !blood.lint.LintConfig.is_allowed(cfg, .CacheKeySortInHash)
+        && source.contains("cache-key: order-independent:")
+    if !want_interp && !want_sort_waiver { return ([], 0) }
     match ctx {
         .Some(c) => (c.smap.expr_spans.clone(), c.smap.prefix_bytes)
         .None => ([], 0)
@@ -213,6 +231,403 @@ priv fn lint_k2_test_check_callees(
     out
 }
 
+priv fn lint_k2_slot_names(
+    targets: [blood.ingest.Target],
+    direct: u64,
+    entries: [blood_core.DefEntry],
+    entry_at: Map<blood_core.DefId, u64>,
+    mut names: Map<blood_core.DefId, str>,
+) -> Vec<str> {
+    let count = std.num.min(direct, targets.len())
+    let out: Vec<str> = Vec.with_capacity(count)
+    for index in 0..count {
+        out.push(match targets[index] {
+            .Follow { lineage } => lint_k2_name(entries, entry_at, blood.query.as_id(lineage), mut names)
+            .Pinned { .. } => ""
+        })
+    }
+    out
+}
+
+priv fn lint_k2_def_slot_names(
+    def: blood.Def,
+    entries: [blood_core.DefEntry],
+    entry_at: Map<blood_core.DefId, u64>,
+    mut names: Map<blood_core.DefId, str>,
+) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(def.slots.len())
+    for slot in def.slots {
+        out.push(match blood.ingest.slot_handle_lineage(slot.target) {
+            .Some(lineage) => lint_k2_name(entries, entry_at, blood.query.as_id(lineage), mut names)
+            .None => ""
+        })
+    }
+    out
+}
+
+priv fn is_cache_key_callees_needed(cfg: blood.lint.LintConfig, path: str, def: blood.Def) -> bool {
+    if !cfg.cache_keys || def.exprs.len() == 0 || !blood.lint.is_cache_key_path(path) { return false }
+    let any_rule = !blood.lint.LintConfig.is_allowed(cfg, .CacheKeySortInHash)
+        || !blood.lint.LintConfig.is_allowed(cfg, .CacheKeyPushStrInHash)
+        || !blood.lint.LintConfig.is_allowed(cfg, .CacheKeyZeroHashInHash)
+    if !any_rule { return false }
+    match def.kind {
+        .Test | .Struct | .Enum | .Bundle | .Unsupported | .Impl { derive_site: .Some, .. } => false
+        _ => true
+    }
+}
+
+priv fn is_dup_domain_rule_enabled(cfg: blood.lint.LintConfig) -> bool {
+    cfg.cache_keys && !blood.lint.LintConfig.is_allowed(cfg, .CacheKeyDuplicateDomain)
+}
+
+priv fn lint_k2_cache_key_helper_step(
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    entries: [blood_core.DefEntry],
+    decls: [V2Decl],
+    mounted_std: bool,
+    file: LintFileKey,
+    id: blood_core.DefId,
+    entry_at: Map<blood_core.DefId, u64>,
+    decl_at: Map<blood_core.DefName, u64>,
+    mut names: Map<blood_core.DefId, str>,
+) -> (blood.lint.CacheKeyFacts, Vec<blood_core.DefId>) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let empty = blood.lint.CacheKeyFacts {}
+    let .Some(input) = cs.member_at(id)? else { return (empty, []) }
+    if mounted_std && input.trust is .Std { return (empty, []) }
+    let draft = try { blood.ingest.hydrate_slot_draft(move input.form, input.targets)? } catch {
+        blood.Unsupported { .. } => return (empty, [])
+        blood.drive_core.Corrupt { .. } => fail blood.query.QueryFault.Invalid
+    }
+    let .Fn { func } = draft.def.kind else { return (empty, []) }
+    if func.intrinsic is .Some { return (empty, []) }
+    let slot_names = lint_k2_slot_names(input.targets.view_of(), draft.def.slots.len(), entries, entry_at, mut names)
+    let out: Vec<blood_core.DefId> = []
+    let seen = Set.new<blood_core.DefId>()
+    if lint_k2_core(mut cs, id)? is .Some(core) {
+        if core.types is .Checked { cfg, slot_lineages, .. } {
+            let empty_open: Vec<blood.Open> = []
+            let (facts, _) = blood.lint.fn_body_cache_key_scan(draft.def, empty_open.view_of(), slot_names.view_of(), func.body)
+            if facts.hashes && facts.sorts { return (facts, []) }
+            for slot in blood.lint.cfg_callee_slots(cfg) {
+                let slot_index = slot.to_u64()
+                if slot_index >= slot_lineages.len() { continue }
+                let .Some(lineage) = slot_lineages[slot_index] else { continue }
+                let callee_id = blood.query.as_id(lineage)
+                let callee_name = lint_k2_name(entries, entry_at, callee_id, mut names)
+                let callee_facts = blood.lint.CacheKeyFacts.from_name(callee_name)
+                if callee_facts.hashes { facts.hashes = true }
+                if callee_facts.sorts { facts.sorts = true }
+                if facts.hashes && facts.sorts { return (facts, []) }
+                if callee_id == id || !seen.insert(callee_id) { continue }
+                if lint_k2_same_file_name(sites, entries, decls, mounted_std, file, callee_id, entry_at, decl_at) is .Some {
+                    out.push(callee_id)
+                }
+            }
+            return (facts, out)
+        }
+    }
+    let (facts, draft_slots) = blood.lint.fn_body_cache_key_scan(draft.def, draft.open.view_of(), slot_names.view_of(), func.body)
+    if facts.hashes && facts.sorts { return (facts, []) }
+    for slot in draft_slots {
+        let slot_index = slot.to_u64()
+        if slot_index >= input.targets.len() { continue }
+        let .Follow { lineage } = input.targets[slot_index] else { continue }
+        let callee_id = blood.query.as_id(lineage)
+        if callee_id == id || !seen.insert(callee_id) { continue }
+        if lint_k2_same_file_name(sites, entries, decls, mounted_std, file, callee_id, entry_at, decl_at) is .Some {
+            out.push(callee_id)
+        }
+    }
+    (facts, out)
+}
+
+/// Exact transitive same-file hashing and sorting facts for `start`, expanding the uncached
+/// same-file subgraph once and solving reverse-BFS reachability for both bits so cycles and shared
+/// SCCs are exact and each helper decodes once.
+priv fn lint_k2_callee_cache_key_facts(
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    entries: [blood_core.DefEntry],
+    decls: [V2Decl],
+    mounted_std: bool,
+    file: LintFileKey,
+    start: blood_core.DefId,
+    entry_at: Map<blood_core.DefId, u64>,
+    decl_at: Map<blood_core.DefName, u64>,
+    mut names: Map<blood_core.DefId, str>,
+    mut cache: Map<blood_core.DefId, blood.lint.CacheKeyFacts>,
+) -> blood.lint.CacheKeyFacts needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    if cache.get_cloned(start) is .Some(cached) { return cached }
+    let nodes: Vec<blood_core.DefId> = [start]
+    let node_index = Map.new<blood_core.DefId, u64>()
+    node_index.insert(start, 0)
+    let init_hashes: Vec<bool> = []
+    let init_sorts: Vec<bool> = []
+    let edges: Vec<Vec<u64>> = []
+    let head: u64 = 0
+    while head < nodes.len() {
+        let current = nodes[head]
+        head += 1
+        let (direct, callees) = lint_k2_cache_key_helper_step(
+            mut cs, sites, entries, decls, mounted_std, file, current, entry_at, decl_at, mut names,
+        )?
+        let seed_hashes = direct.hashes
+        let seed_sorts = direct.sorts
+        let outs: Vec<u64> = []
+        if !(seed_hashes && seed_sorts) {
+            for next in callees {
+                if cache.get_cloned(next) is .Some(cached) {
+                    if cached.hashes { seed_hashes = true }
+                    if cached.sorts { seed_sorts = true }
+                    if seed_hashes && seed_sorts { break }
+                    continue
+                }
+                let next_index = match node_index.get_cloned(next) {
+                    .Some(existing) => existing
+                    .None => {
+                        let added = nodes.len()
+                        node_index.insert(next, added)
+                        nodes.push(next)
+                        added
+                    }
+                }
+                outs.push(next_index)
+            }
+        }
+        init_hashes.push(seed_hashes)
+        init_sorts.push(seed_sorts)
+        edges.push(if seed_hashes && seed_sorts { [] } else { outs })
+    }
+    let resolved_hashes = blood.lint.ft_propagate_helper_checks(init_hashes, edges)
+    let resolved_sorts = blood.lint.ft_propagate_helper_checks(init_sorts, edges)
+    for index in 0..nodes.len() {
+        cache.insert(nodes[index], blood.lint.CacheKeyFacts {
+            hashes: resolved_hashes[index],
+            sorts: resolved_sorts[index],
+        })
+    }
+    blood.lint.CacheKeyFacts { hashes: resolved_hashes[0], sorts: resolved_sorts[0] }
+}
+
+priv fn push_draft_call_slots(mut out: Vec<u16>, mut seen: Set<u16>, def: blood.Def, root: std.meta.Expr) {
+    for slot in blood.lint.def_direct_call_slots(def, root) {
+        if seen.insert(slot) { out.push(slot) }
+    }
+}
+
+priv fn push_draft_fn_call_slots(mut out: Vec<u16>, mut seen: Set<u16>, def: blood.Def, func: blood.DefFn) {
+    if func.intrinsic is .Some { return }
+    for clause in func.pre { push_draft_call_slots(mut out, mut seen, def, clause) }
+    for clause in func.post { push_draft_call_slots(mut out, mut seen, def, clause) }
+    push_draft_call_slots(mut out, mut seen, def, func.body)
+}
+
+priv fn lint_k2_unchecked_call_pairs(def: blood.Def) -> Vec<(u16, blood_core.DefId)> {
+    let slots: Vec<u16> = []
+    let seen = Set.new<u16>()
+    match def.kind {
+        .Fn { func } => push_draft_fn_call_slots(mut slots, mut seen, def, func)
+        .Const { value, .. } => push_draft_call_slots(mut slots, mut seen, def, value)
+        .Impl { ops, derive_site: .None, .. } => {
+            for op in ops { push_draft_fn_call_slots(mut slots, mut seen, def, op.func) }
+        }
+        .Layer { steps, ops, .. } => {
+            for step in steps {
+                match step {
+                    .Let { state } => push_draft_call_slots(mut slots, mut seen, def, state.value)
+                    .Cleanup { action, .. } => push_draft_call_slots(mut slots, mut seen, def, action)
+                }
+            }
+            for op in ops { push_draft_fn_call_slots(mut slots, mut seen, def, op.func) }
+        }
+        .Service { ops, defaults: .Some(methods), .. }
+        | .Trait { ops, defaults: .Some(methods), .. } => {
+            for index in 0..ops.len() {
+                if methods.body(index) is .Some(body) { push_draft_call_slots(mut slots, mut seen, def, body) }
+            }
+        }
+        .Refined { rule, .. } => push_draft_call_slots(mut slots, mut seen, def, rule)
+        .Struct | .Enum | .Test | .Bundle | .Impl | .Service | .Trait | .Unsupported => ()
+    }
+    let pairs: Vec<(u16, blood_core.DefId)> = []
+    for slot in slots {
+        let slot_index = slot.to_u64()
+        if slot_index >= def.slots.len() { continue }
+        let .Some(lineage) = blood.ingest.slot_handle_lineage(def.slots[slot_index].target) else { continue }
+        pairs.push((slot, blood.query.as_id(lineage)))
+    }
+    pairs
+}
+
+priv fn lint_k2_checked_callee_slots(checked: blood.Checked) -> Vec<u16> {
+    let slots = blood.lint.resolved_callee_slots(checked)
+    if checked.step_cfg is .Some(step_cfg) {
+        let seen = Set.new<u16>()
+        for slot in slots { let _ = seen.insert(slot) }
+        for slot in blood.lint.cfg_callee_slots(step_cfg) {
+            if seen.insert(slot) { slots.push(slot) }
+        }
+    }
+    slots
+}
+
+priv fn lint_k2_merge_cache_key_callee(
+    mut callees: Vec<blood.lint.LintCalleeSummary>,
+    slot: u16,
+    name: str,
+    path: str,
+    facts: blood.lint.CacheKeyFacts,
+) {
+    if !facts.hashes && !facts.sorts { return }
+    for index in 0..callees.len() {
+        if callees[index].slot == slot {
+            if facts.hashes { callees[index].hashes = true }
+            if facts.sorts { callees[index].sorts = true }
+            return
+        }
+    }
+    callees.push(blood.lint.LintCalleeSummary {
+        slot,
+        name: name.clone(),
+        path: path.clone(),
+        overflow_wrap: false,
+        inline_marked: false,
+        checked_arith: false,
+        hashes: facts.hashes,
+        sorts: facts.sorts,
+    })
+}
+
+priv fn lint_k2_attach_cache_key_pairs(
+    mut callees: Vec<blood.lint.LintCalleeSummary>,
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    entries: [blood_core.DefEntry],
+    decls: [V2Decl],
+    mounted_std: bool,
+    file: LintFileKey,
+    self_id: blood_core.DefId,
+    pairs: [(u16, blood_core.DefId)],
+    entry_at: Map<blood_core.DefId, u64>,
+    decl_at: Map<blood_core.DefName, u64>,
+    mut names: Map<blood_core.DefId, str>,
+    mut cache: Map<blood_core.DefId, blood.lint.CacheKeyFacts>,
+) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    for (slot, callee_id) in pairs {
+        if callee_id == self_id { continue }
+        let .Some(callee_name) = lint_k2_same_file_name(sites, entries, decls, mounted_std, file, callee_id, entry_at, decl_at) else { continue }
+        if callee_name == "" { continue }
+        let facts = lint_k2_callee_cache_key_facts(
+            mut cs, sites, entries, decls, mounted_std, file, callee_id, entry_at, decl_at, mut names, mut cache,
+        )?
+        lint_k2_merge_cache_key_callee(mut callees, slot, callee_name, file.path, facts)
+    }
+}
+
+priv fn lint_k2_subject_domains(
+    subject: blood.lint.LintSubject,
+    cfg: blood.lint.LintConfig,
+    fallback_slots: [str],
+) -> Vec<blood.lint.CacheDomainSite> {
+    if !is_dup_domain_rule_enabled(cfg) || !blood.lint.is_cache_key_path(subject.path) { return [] }
+    let slot_names: [str] = match subject.presentation {
+        .Some(pres) => pres.slots.view_of()
+        .None => fallback_slots
+    }
+    blood.lint.collect_cache_domains(subject.def_name, subject.path, subject.def, subject.open.view_of(), slot_names)
+}
+
+/// Selected-definition domain sites and deferred span contexts for `CacheKeyDuplicateDomain`
+/// (kept for defs with zero intrinsic findings, such as `blood.*` domains in canonical owners).
+priv struct LintDomainState {
+    priv enabled: bool = false
+    priv selected_ids: Set<blood_core.DefId> = Set.new()
+    priv selected: Vec<blood.lint.CacheDomainSite> = []
+    priv pending_ctx: Map<str, blood.diag.StoreSpanContext> = Map.new()
+    priv pending_paths: Map<str, str> = Map.new()
+}
+
+/// `DefContent` and `SlotForm` are uncompressed `bind.Pack` records, and `Literal.Str` stores raw
+/// decoded UTF-8 bytes (`compiler/codec/expr.blood`), so any form containing a candidate domain
+/// literal must contain its exact UTF-8 byte sequence.
+priv fn has_any_domain_bytes(raw: [u8], needles: [str]) -> bool {
+    let total = raw.len()
+    for needle in needles {
+        let needle_bytes: [u8] = needle
+        if needle_bytes.len() == 0 || needle_bytes.len() > total { continue }
+        if std.bytes.find(raw, 0, total, needle_bytes) < total { return true }
+    }
+    false
+}
+
+priv fn lint_k2_finish_duplicate_domains(
+    mut state: LintDomainState,
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    entries: [blood_core.DefEntry],
+    decls: [V2Decl],
+    mounted_std: bool,
+    scan: LintDomainScan,
+    entry_at: Map<blood_core.DefId, u64>,
+    decl_at: Map<blood_core.DefName, u64>,
+    mut names: Map<blood_core.DefId, str>,
+    mut report: blood.lint.LintReport,
+    mut contexts: Map<str, blood.diag.DiagSpanContext>,
+    mut finding_paths: Map<str, str>,
+) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    if !state.enabled || state.selected.len() == 0 { return }
+    let others: Vec<blood.lint.CacheDomainSite> = []
+    if scan is .Scoped {
+        let needle_set = Set.new<str>()
+        let needles: Vec<str> = []
+        for item in state.selected {
+            if needle_set.insert(item.domain.clone()) { needles.push(item.domain.clone()) }
+        }
+        for entry in entries {
+            if mounted_std && entry.id.hi == blood.query.LIBRARY_WRITER { continue }
+            if state.selected_ids.contains(entry.id) { continue }
+            if decl_at.get_cloned(entry.name) is .Some(decl_index) {
+                if decls[decl_index].is_test { continue }
+            }
+            let path = lint_k2_entry_path(sites, decls, entry.name, decl_at)
+            if !blood.lint.is_cache_key_path(path) { continue }
+            let .Some(raw_form) = cs.form_raw_at(entry.id)? else { continue }
+            if !has_any_domain_bytes(raw_form.view_of(), needles.view_of()) { continue }
+            // Matches `QuerySession.member_at`: skip an unreadable form while keeping store/IO faults fatal.
+            let .Some(content) = (try blood.query.decode_answer<blood_core.DefContent>(raw_form.view_of())).ok() else { continue }
+            let .Some(input) = (try blood.query.decode_form(entry.name.clone(), content)).ok() else { continue }
+            if mounted_std && input.trust is .Std { continue }
+            let draft = try { blood.ingest.hydrate_slot_draft(move input.form, input.targets)? } catch {
+                blood.Unsupported { .. } => continue
+                blood.drive_core.Corrupt { .. } => fail blood.query.QueryFault.Invalid
+            }
+            let full = blood.declared_join(entry.name.ns, entry.name.label)
+            let key = lint_k2_key(input.visibility, path, full)
+            let slot_names = lint_k2_slot_names(input.targets.view_of(), draft.def.slots.len(), entries, entry_at, mut names)
+            let found = blood.lint.collect_cache_domains(key, path, draft.def, draft.open.view_of(), slot_names.view_of())
+            for item in move found {
+                if needle_set.contains(item.domain) { others.push(move item) }
+            }
+        }
+    }
+    let findings = blood.lint.duplicate_cache_domain_findings(state.selected.view_of(), others.view_of())
+    for finding in move findings {
+        if !finding_paths.contains(finding.def_name) {
+            if state.pending_paths.remove(finding.def_name) is .Some(path) {
+                finding_paths.insert(finding.def_name.clone(), move path)
+            }
+        }
+        if !contexts.contains(finding.def_name) {
+            if state.pending_ctx.remove(finding.def_name) is .Some(ctx) {
+                contexts.insert(finding.def_name.clone(), .Store { ctx })
+            }
+        }
+        blood.lint.LintReport.push(mut report, move finding)
+    }
+}
+
 /// Everything Wave 2 needs to lint one decoded member without touching the session.
 priv struct LintWave2Input {
     priv id: blood_core.DefId
@@ -240,6 +655,7 @@ priv struct LintBatchDone {
     priv rcpt: blood.lint.LintReceipt
     priv wants_copy: bool
     priv ctx_opt: Option<blood.diag.StoreSpanContext>
+    priv domains: Vec<blood.lint.CacheDomainSite> = []
 }
 
 /// One batched stream-lint slot spanning fetch, wave 1 decode, wave 2 lint, and ordered merge.
@@ -274,6 +690,7 @@ priv struct LintWave2Job {
     priv w2: Option<LintWave2Input>
     priv slins: Vec<Option<blood.ingest.Lineage>>
     priv shashes: Vec<blood.Hash>
+    priv callees: Vec<blood.lint.LintCalleeSummary> = []
     priv done: Option<LintBatchDone>
 }
 
@@ -416,6 +833,8 @@ priv fn lint_k2_batch_wave2(
     job.slins = []
     let shashes = move job.shashes
     job.shashes = []
+    let callees = move job.callees
+    job.callees = []
     let LintWave2Input { id, name, key, full, path, vis, def, open, checked, targets, def_hash } = move w2
     let sig: Option<blood.Sig> = Option.None
     if contracts.get_view(id) is Option.Some(opt) {
@@ -439,30 +858,35 @@ priv fn lint_k2_batch_wave2(
     }
     let ctx = sites.context(name)
     let source = match ctx { Option.Some(c) => c.item_text.clone(), Option.None => "" }
-    let (expr_spans, source_prefix): (Vec<blood.ingest.ExprSpan>, u32) = if checked is .Some(_) { lint_subject_spans(ctx, source, cfg) } else { ([], 0) }
+    let span_mode: LintSpanMode = if checked is .Some { .Checked } else { .Unchecked }
+    let (expr_spans, source_prefix) = lint_subject_spans(ctx, source, cfg, span_mode)
     let presentation: Option<blood.Presentation> = match ctx {
         Option.Some(c) => Option.Some(lint_k2_presentation(c, full, targets, def.slots.len(), entries, entry_at, mut names)),
         Option.None => Option<blood.Presentation>.None
     }
+    let fallback_slots: Vec<str> = if presentation is .None && is_dup_domain_rule_enabled(cfg) && blood.lint.is_cache_key_path(path) {
+        lint_k2_slot_names(targets.view_of(), def.slots.len(), entries, entry_at, mut names)
+    } else { [] }
     let wired = wiring.get_cloned(id) ?? blood.lint.Wiring.Live
     let subject = blood.lint.LintSubject {
         def_name: key.clone(), path: path.clone(), visibility: vis,
         def, sig, checked,
         presentation,
         wiring: wired, env, open, source, expr_spans, source_prefix,
-        callees: [],
+        callees,
     }
+    let domains = lint_k2_subject_domains(subject, cfg, fallback_slots.view_of())
     let rcpt = blood.lint.lint_intrinsic(subject, cfg)
     let wants_copy = (for f in rcpt.findings { if f.rule.eq(.UnmarkedCopy) && blood.lint.LintFinding.fixable(f) { break true } } else { false })
     let may_emit_unwired = wired is blood.lint.Wiring.TestOnly && !blood.lint.LintConfig.is_allowed(cfg, blood.lint.RuleId.UnwiredExport)
-    let ctx_opt: Option<blood.diag.StoreSpanContext> = if rcpt.findings.len() != 0 || may_emit_unwired {
+    let ctx_opt: Option<blood.diag.StoreSpanContext> = if rcpt.findings.len() != 0 || may_emit_unwired || domains.len() != 0 {
         match (move ctx, move subject.presentation) {
             (Option.Some(c), Option.Some(p)) => Option.Some(blood.diag.StoreSpanContext { pres: p, ..c }),
             _ => Option.None,
         }
     } else { Option.None }
     job.done = Option.Some(LintBatchDone {
-        id, name, path, key, full, vis, wired, rcpt, wants_copy, ctx_opt,
+        id, name, path, key, full, vis, wired, rcpt, wants_copy, ctx_opt, domains,
     })
 }
 
@@ -475,8 +899,12 @@ priv fn lint_k2_apply_one(
     mut expr_fixes: Vec<LintExprFix>,
     mut contexts: Map<str, blood.diag.DiagSpanContext>,
     mut finding_paths: Map<str, str>,
+    mut domain_state: LintDomainState,
 ) {
-    let LintBatchDone { id: m_id, name: dname, path, key, full, vis, wired, rcpt, wants_copy, ctx_opt } = move done
+    let LintBatchDone { id: m_id, name: dname, path, key, full, vis, wired, rcpt, wants_copy, ctx_opt, domains } = move done
+    if domain_state.enabled {
+        let _ = domain_state.selected_ids.insert(m_id)
+    }
     let before_findings = report.findings.len()
     if wants_copy && !blood.lint.LintConfig.keeps_affine(cfg, key) {
         marks.push(LintMark { name: dname.clone(), key: key.clone(), label: full.clone() })
@@ -499,6 +927,7 @@ priv fn lint_k2_apply_one(
             to,
         })
     }
+    let has_domains = domain_state.enabled && domains.len() != 0
     if report.findings.len() > before_findings {
         if !finding_paths.contains(key) {
             finding_paths.insert(key.clone(), move path)
@@ -506,6 +935,16 @@ priv fn lint_k2_apply_one(
         if ctx_opt is Option.Some(c) {
             contexts.insert(key, blood.diag.DiagSpanContext.Store { ctx: c })
         }
+    } else if has_domains {
+        if !finding_paths.contains(key) && !domain_state.pending_paths.contains(key) {
+            domain_state.pending_paths.insert(key.clone(), move path)
+        }
+        if ctx_opt is .Some(c) {
+            domain_state.pending_ctx.insert(key, c)
+        }
+    }
+    if has_domains {
+        for item in move domains { domain_state.selected.push(move item) }
     }
 }
 
@@ -527,6 +966,7 @@ priv fn lint_k2_stream_one(
     cfg: blood.lint.LintConfig,
     mut callee_facts: Map<blood_core.DefId, blood.lint.LintCalleeFacts>,
     mut callee_checks: Map<blood_core.DefId, bool>,
+    mut callee_cache_keys: Map<blood_core.DefId, blood.lint.CacheKeyFacts>,
 ) -> Option<LintBatchDone> needs { std.sys.Fs } fails { blood.query.QueryFault } {
     let Option.Some(m) = lint_k2_decode_member(mut cs, sites, entries, entry, mounted_std, is_test, entry_at, mut names)? else {
         return Option<LintBatchDone>.None
@@ -577,7 +1017,8 @@ priv fn lint_k2_stream_one(
     let dname = m.name
     let vis = m.vis
     let ctx_opt = m.ctx
-    let (expr_spans, source_prefix): (Vec<blood.ingest.ExprSpan>, u32) = if m.checked is .Some(_) { lint_subject_spans(ctx_opt, m.source, cfg) } else { ([], 0) }
+    let span_mode: LintSpanMode = if m.checked is .Some { .Checked } else { .Unchecked }
+    let (expr_spans, source_prefix) = lint_subject_spans(ctx_opt, m.source, cfg, span_mode)
     let test_body: Option<std.meta.Expr> = match m.def.kind {
         blood.DefKind.Test { body, .. } => Option.Some(body)
         _ => Option.None
@@ -593,12 +1034,37 @@ priv fn lint_k2_stream_one(
         if test_body is Option.Some(body) && blood.lint.test_needs_callee_checks(subject, body, cfg) {
             let file = LintFileKey { path: subject.path.clone(), pkg: entry.name.pkg.clone() }
             subject.callees = lint_k2_test_check_callees(mut cs, sites, entries, decls, mounted_std, file, entry_at, decl_at, mut names, mut callee_checks, subject, body)?
+        } else if is_cache_key_callees_needed(cfg, subject.path, subject.def) {
+            let file = LintFileKey { path: subject.path.clone(), pkg: entry.name.pkg.clone() }
+            let pairs: Vec<(u16, blood_core.DefId)> = match subject.checked {
+                .Some(checked) => {
+                    let out: Vec<(u16, blood_core.DefId)> = []
+                    for slot in lint_k2_checked_callee_slots(checked) {
+                        let slot_index = slot.to_u64()
+                        if slot_index >= subject.env.slot.len() { continue }
+                        let row = subject.env.slot[slot_index].to_u64()
+                        if row >= subject.env.lineages.len() { continue }
+                        let .Some(lineage) = blood.query.inst_lineage(subject.env.lineages[row]) else { continue }
+                        out.push((slot, blood.query.as_id(lineage)))
+                    }
+                    out
+                }
+                .None => lint_k2_unchecked_call_pairs(subject.def)
+            }
+            lint_k2_attach_cache_key_pairs(
+                mut subject.callees, mut cs, sites, entries, decls, mounted_std, file, m_id,
+                pairs.view_of(), entry_at, decl_at, mut names, mut callee_cache_keys,
+            )?
         }
     }
+    let fallback_slots: Vec<str> = if subject.presentation is .None && is_dup_domain_rule_enabled(cfg) && blood.lint.is_cache_key_path(subject.path) {
+        lint_k2_def_slot_names(subject.def, entries, entry_at, mut names)
+    } else { [] }
+    let domains = lint_k2_subject_domains(subject, cfg, fallback_slots.view_of())
     let done_path = subject.path.clone()
     let rcpt = blood.lint.lint_intrinsic(subject, cfg)
     let wants_copy = (for f in rcpt.findings { if f.rule.eq(.UnmarkedCopy) && blood.lint.LintFinding.fixable(f) { break true } } else { false })
-    Option.Some(LintBatchDone { id: m_id, name: dname, path: done_path, key, full, vis, wired, rcpt, wants_copy, ctx_opt })
+    Option.Some(LintBatchDone { id: m_id, name: dname, path: done_path, key, full, vis, wired, rcpt, wants_copy, ctx_opt, domains })
 }
 
 /// Stream-decode and lint every selected definition through `lint_k2_stream_report_with`'s
@@ -650,6 +1116,9 @@ priv fn lint_k2_stream_report_with(
     let finding_paths = Map.new<str, str>()
     let callee_facts = Map.new<blood_core.DefId, blood.lint.LintCalleeFacts>()
     let callee_checks = Map.new<blood_core.DefId, bool>()
+    let callee_cache_keys = Map.new<blood_core.DefId, blood.lint.CacheKeyFacts>()
+    let domain_state = LintDomainState { enabled: is_dup_domain_rule_enabled(cfg) }
+    let domain_scan: LintDomainScan = if target_paths is .Some || sel_names is .Some { .Scoped } else { .FullBranch }
     let cands: Vec<u64> = []
     for i in 0..entries.len() {
         let entry = entries[i]
@@ -674,11 +1143,15 @@ priv fn lint_k2_stream_report_with(
             let is_test = match decl_at.get_cloned(entry.name) { Option.Some(idx) => decls[idx].is_test, Option.None => false }
             let done_opt = lint_k2_stream_one(
                 mut cs, sites, entries, decls, entry, mounted_std, is_test, entry_at, decl_at,
-                mut names, wiring, sel_names, cfg, mut callee_facts, mut callee_checks,
+                mut names, wiring, sel_names, cfg, mut callee_facts, mut callee_checks, mut callee_cache_keys,
             )?
             let Option.Some(done) = done_opt else { continue }
-            lint_k2_apply_one(move done, cfg, mut report, mut marks, mut expr_fixes, mut contexts, mut finding_paths)
+            lint_k2_apply_one(move done, cfg, mut report, mut marks, mut expr_fixes, mut contexts, mut finding_paths, mut domain_state)
         }
+        lint_k2_finish_duplicate_domains(
+            mut domain_state, mut cs, sites, entries, decls, mounted_std, domain_scan,
+            entry_at, decl_at, mut names, mut report, mut contexts, mut finding_paths,
+        )?
         return (report, marks, expr_fixes, contexts, finding_paths)
     }
     let contracts = Map.with_capacity<blood_core.DefId, Option<blood.query.FrontSigRow>>(std.num.min(cands.len(), 131_072u64))
@@ -804,7 +1277,7 @@ priv fn lint_k2_stream_report_with(
                 let is_test = match decl_at.get_cloned(entry.name) { Option.Some(idx) => decls[idx].is_test, Option.None => false }
                 let done_opt = lint_k2_stream_one(
                     mut cs, sites, entries, decls, entry, mounted_std, is_test, entry_at, decl_at,
-                    mut names, wiring, sel_names, cfg, mut callee_facts, mut callee_checks,
+                    mut names, wiring, sel_names, cfg, mut callee_facts, mut callee_checks, mut callee_cache_keys,
                 )?
                 slots[si].done = done_opt
                 continue
@@ -822,7 +1295,30 @@ priv fn lint_k2_stream_report_with(
             let w2 = std.mem.replace<Option<LintWave2Input>>(mut slots[si].w2, Option.None)
             let slins = std.mem.replace<Vec<Option<blood.ingest.Lineage>>>(mut slots[si].slins, Vec.new<Option<blood.ingest.Lineage>>())
             let shashes = std.mem.replace<Vec<blood.Hash>>(mut slots[si].shashes, Vec.new<blood.Hash>())
-            w2_jobs.push(LintWave2Job { slot_idx: si, w2, slins, shashes, done: Option.None })
+            let job_callees: Vec<blood.lint.LintCalleeSummary> = []
+            if w2 is .Some(item) {
+                if is_cache_key_callees_needed(cfg, item.path, item.def) {
+                    let file = LintFileKey { path: item.path.clone(), pkg: item.name.pkg.clone() }
+                    let pairs: Vec<(u16, blood_core.DefId)> = match item.checked {
+                        .Some(checked) => {
+                            let out: Vec<(u16, blood_core.DefId)> = []
+                            for slot in lint_k2_checked_callee_slots(checked) {
+                                let slot_index = slot.to_u64()
+                                if slot_index >= slins.len() { continue }
+                                let .Some(lineage) = slins[slot_index] else { continue }
+                                out.push((slot, blood.query.as_id(lineage)))
+                            }
+                            out
+                        }
+                        .None => lint_k2_unchecked_call_pairs(item.def)
+                    }
+                    lint_k2_attach_cache_key_pairs(
+                        mut job_callees, mut cs, sites, entries, decls, mounted_std, file, item.id,
+                        pairs.view_of(), entry_at, decl_at, mut names, mut callee_cache_keys,
+                    )?
+                }
+            }
+            w2_jobs.push(LintWave2Job { slot_idx: si, w2, slins, shashes, callees: job_callees, done: Option.None })
         }
         if fetch_err is Option.Some(fault) { fail fault }
         if width > 1 && w2_jobs.len() >= LINT_PAR_MIN {
@@ -850,10 +1346,14 @@ priv fn lint_k2_stream_report_with(
         for si in 0..slots.len() {
             let done_opt = std.mem.replace<Option<LintBatchDone>>(mut slots[si].done, Option.None)
             let Option.Some(done) = done_opt else { continue }
-            lint_k2_apply_one(move done, cfg, mut report, mut marks, mut expr_fixes, mut contexts, mut finding_paths)
+            lint_k2_apply_one(move done, cfg, mut report, mut marks, mut expr_fixes, mut contexts, mut finding_paths, mut domain_state)
         }
         lo = hi
     }
+    lint_k2_finish_duplicate_domains(
+        mut domain_state, mut cs, sites, entries, decls, mounted_std, domain_scan,
+        entry_at, decl_at, mut names, mut report, mut contexts, mut finding_paths,
+    )?
     (report, marks, expr_fixes, contexts, finding_paths)
 }
 
