@@ -75,7 +75,7 @@ namespace app
 struct Note { id: u64, text: str }
 
 @derive(std.Json)
-struct NewNote { text: str }
+struct Note.Draft { text: str }
 
 @derive(http.Api)
 service Notes {
@@ -87,10 +87,10 @@ service Notes {
 
     @http.post(path: "/notes", status: 201)
     @http.body(note)
-    fn add(note: NewNote) -> Note
+    fn add(note: Note.Draft) -> Note
 }
 
-layer NotesInMemory: Notes {
+layer Notes.Memory: Notes {
     let notes: std.sync.Shared<std.sync.Mutex<Vec<Note>>> = std.sync.Shared.new_mutex<Vec<Note>>([])
 
     fn list() -> Vec<Note> { std.sync.Shared.with_mutex(notes, { ns => ns.clone() }) }
@@ -100,7 +100,7 @@ layer NotesInMemory: Notes {
         found ?? fail std.NotFound {}
     }
 
-    fn add(note: NewNote) -> Note {
+    fn add(note: Note.Draft) -> Note {
         std.sync.Shared.with_mutex(notes, { mut ns =>
             let made = Note { id: ns.len() + 1, text: note.text.clone() }
             ns.push(made.clone())
@@ -110,16 +110,16 @@ layer NotesInMemory: Notes {
 }
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
-    provide { std.sys.Host, NotesInMemory, Notes.Http.App } {
+    provide { std.sys.Host, Notes.Memory, Notes.Http.App } {
         std.sys.Stdio.eprintln("http://localhost:8080/notes")
         http.serve(8080)?
     }
 }
 
 test "a new note can be read back" {
-    provide { NotesInMemory, Notes.Http.App, http.Call.Loopback } {
+    provide { Notes.Memory, Notes.Http.App, http.Call.Loopback } {
         let api = Notes.Http.Client { base: "http://local" }
-        let made = api.add(NewNote { text: "milk" })?
+        let made = api.add(Note.Draft { text: "milk" })?
         assert api.get(made.id)? == made
         assert api.list()?.len() == 1
     }
@@ -134,7 +134,7 @@ To stop cleanly on Ctrl-C or when a container is stopped, let `main` watch for t
 
 ```blood
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
-    provide { std.sys.Host, NotesInMemory, Notes.Http.App } {
+    provide { std.sys.Host, Notes.Memory, Notes.Http.App } {
         let listener = http.listen(8080)?
         defer { std.sys.Net.close(move listener) ?? () }
         let signals = std.sys.Signals.open([.Int, .Term])?
@@ -147,7 +147,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
 To read requests and build responses yourself, write an `http.App` layer. `routes` gives each path a number, and `handle` answers it:
 
 ```blood
-layer Hello: http.App {
+layer App.Hello: http.App {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 0)?
         b.add(.Get, "/hello/{name}", 1)?
@@ -163,7 +163,7 @@ layer Hello: http.App {
 }
 ```
 
-`main` provides it the same way: `provide { std.sys.Host, Hello } { http.serve(8080)? }`.
+`main` provides it the same way: `provide { std.sys.Host, App.Hello } { http.serve(8080)? }`.
 
 ### Traps and recoverable failures
 
