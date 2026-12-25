@@ -207,10 +207,10 @@ attribute names, `on*`, comments/declarations, CDATA, and end tags (rejected eve
   ASCII-whitespace token for `ping`), catching split or entity-encoded schemes; other
   semicolon-terminated `&name;` references with an ASCII-letter-led alphanumeric name of at most
   31 bytes and no semicolon-less prefix (such as `&euro;` or `&zzz;`) remain verbatim in
-  serialized URLs and `Error.UnsafeUrl` payloads, while names with a semicolon-less prefix (such as
-  `&notanentity;`), digit-led names, and names over 31 bytes are treated as literal and escaped in
-  serialized URLs. A sole sealed `Url` hole passes through (`data:`, `cid:`, `about:invalid`;
-  `ping` still rejects ASCII whitespace). `srcset`/`imagesrcset` reject mixing
+  serialized URLs and `Error.UnsafeUrl` payloads, while unmatched names with a semicolon-less
+  prefix (such as `&notanentity;`), digit-led names, and names over 31 bytes are treated as literal
+  and escaped in serialized URLs. A sole sealed `Url` hole passes through (`data:`, `cid:`,
+  `about:invalid`; `ping` still rejects ASCII whitespace). `srcset`/`imagesrcset` reject mixing
   static bytes with holes or concatenating multiple `Srcset` holes (clearing the value), and
   `srcdoc` rejects mixing static bytes with holes (clearing the value). `Attr`/`Attrs` spreads
   insert separating spaces only when needed, propagate latched `Attr`/`Attrs` errors, and strip
