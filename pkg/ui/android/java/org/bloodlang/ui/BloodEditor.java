@@ -141,10 +141,12 @@ final class BloodEditor extends EditText {
         if (kind == 2) type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD;
         if (kind == 3) type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI;
         if (kind == 4) type = InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL;
+        if (kind == 5) type = InputType.TYPE_CLASS_TEXT;
         setSingleLine(kind != 1);
         setInputType(type);
         int[] actions = { EditorInfo.IME_ACTION_DONE, EditorInfo.IME_ACTION_NEXT,
-                EditorInfo.IME_ACTION_SEND, EditorInfo.IME_ACTION_NONE };
+                EditorInfo.IME_ACTION_SEND, EditorInfo.IME_ACTION_NONE,
+                EditorInfo.IME_ACTION_SEARCH, EditorInfo.IME_ACTION_GO };
         setImeOptions(actions[action] | EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
         setGravity(Gravity.START | (kind == 1 ? Gravity.TOP : Gravity.CENTER_VERTICAL));
         int[] weights = {400, 500, 600, 700, 400, 300, 400};
@@ -187,7 +189,7 @@ final class BloodEditor extends EditText {
         setY(y);
         float size = data.getFloat() * scale, line = data.getFloat() * scale;
         int color = data.getInt() | 0xff000000, face = data.getInt();
-        int keyboard = data.getInt(), enter = data.getInt();
+        int keyboard = data.getInt(), enter = data.getInt() & 0x7fffffff;
         if (getCurrentTextColor() != color) setTextColor(color);
         boolean changed = field != id || keyboard != kind || action != enter;
         // An echo, even one several frames old, must never reset the live Editable.

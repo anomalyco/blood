@@ -10,6 +10,9 @@ static void view_check_trap(void) {
     __android_log_assert(NULL, BLOOD_ANDROID_LOG_TAG, "%s", message ? message : "Blood trap");
 }
 
+static _Thread_local jobject g_view_open_context = NULL;
+jobject blood_android_open_context(void) { return g_view_open_context; }
+
 static jlong view_open(JNIEnv *env, jclass cls, jobject context, jbyteArray state,
                        jboolean encoded, jboolean translucent) {
     (void)cls;
@@ -27,7 +30,9 @@ static jlong view_open(JNIEnv *env, jclass cls, jobject context, jbyteArray stat
     jsize len = state ? (*env)->GetArrayLength(env, state) : 0;
     jbyte *bytes = len ? (*env)->GetByteArrayElements(env, state, NULL) : NULL;
     if (bytes || !len) {
+        g_view_open_context = context;
         s->handle = blood_android_open((const uint8_t *)bytes, len);
+        g_view_open_context = NULL;
         view_check_trap();
     }
     if (bytes) (*env)->ReleaseByteArrayElements(env, state, bytes, JNI_ABORT);

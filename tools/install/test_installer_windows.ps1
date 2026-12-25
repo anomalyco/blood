@@ -926,6 +926,81 @@ public static class BloodInstallerTestSparse {
     Assert-True (-not (Test-BloodUninstallLockException -ErrorRecord (& $mkErr (New-Object System.IO.DirectoryNotFoundException "missing dir")))) "Lock classifier excludes DirectoryNotFoundException"
     Assert-True (-not (Test-BloodUninstallLockException -ErrorRecord (& $mkErr (New-Object System.IO.IOException("outer", (New-Object System.IO.PathTooLongException "inner")))))) "Lock classifier excludes IOException wrapping PathTooLongException"
 
+    # Test-BloodLockException (install.ps1) unwraps MethodInvocationException/ErrorRecord and matches uninstall exclusions
+    Assert-True (Test-BloodLockException -ErrorRecord (& $mkErr (New-Object System.IO.IOException "sharing violation"))) "Install lock classifier accepts IOException"
+    Assert-True (Test-BloodLockException -ErrorRecord (& $mkErr (New-Object System.UnauthorizedAccessException "access denied"))) "Install lock classifier accepts UnauthorizedAccessException"
+    Assert-True (Test-BloodLockException -ErrorRecord (& $mkErr (New-Object System.Management.Automation.MethodInvocationException("wrap", (New-Object System.IO.IOException "sharing violation"))))) "Install lock classifier accepts MethodInvocationException wrapping IOException"
+    Assert-True (Test-BloodLockException -ErrorRecord (& $mkErr (New-Object System.Management.Automation.MethodInvocationException("wrap", (New-Object System.UnauthorizedAccessException "access denied"))))) "Install lock classifier accepts MethodInvocationException wrapping UnauthorizedAccessException"
+    $instLockAst = (Get-Command Test-BloodLockException).ScriptBlock.Ast.Body
+    $uninstLockAst = (Get-Command Test-BloodUninstallLockException).ScriptBlock.Ast.Body
+    Assert-True ($instLockAst.ParamBlock.Extent.Text -ceq $uninstLockAst.ParamBlock.Extent.Text) "Test-BloodLockException matches Test-BloodUninstallLockException parameters"
+    Assert-True ($instLockAst.EndBlock.Extent.Text -ceq $uninstLockAst.EndBlock.Extent.Text) "Test-BloodLockException matches Test-BloodUninstallLockException body"
+    $wrappedIoEr = & $mkErr (New-Object System.IO.IOException "via error record")
+    Assert-True (Test-BloodLockException -ErrorRecord (& $mkErr (New-Object System.Management.Automation.RuntimeException("wrap", $null, $wrappedIoEr)))) "Install lock classifier accepts RuntimeException carrying IOException ErrorRecord"
+    $wrappedMissingEr = & $mkErr (New-Object System.IO.FileNotFoundException "missing via error record")
+    Assert-True (-not (Test-BloodLockException -ErrorRecord (& $mkErr (New-Object System.Management.Automation.RuntimeException("wrap", $null, $wrappedMissingEr))))) "Install lock classifier excludes RuntimeException carrying FileNotFoundException ErrorRecord"
+    Assert-True (-not (Test-BloodLockException -ErrorRecord (& $mkErr (New-Object System.IO.PathTooLongException "too long")))) "Install lock classifier excludes PathTooLongException"
+    Assert-True (-not (Test-BloodLockException -ErrorRecord (& $mkErr (New-Object System.IO.FileNotFoundException "missing file")))) "Install lock classifier excludes FileNotFoundException"
+    Assert-True (-not (Test-BloodLockException -ErrorRecord (& $mkErr (New-Object System.IO.DirectoryNotFoundException "missing dir")))) "Install lock classifier excludes DirectoryNotFoundException"
+    Assert-True (-not (Test-BloodLockException -ErrorRecord (& $mkErr (New-Object System.Management.Automation.MethodInvocationException("wrap", (New-Object System.IO.PathTooLongException "too long")))))) "Install lock classifier excludes MethodInvocationException wrapping PathTooLongException"
+    Assert-True (-not (Test-BloodLockException -ErrorRecord (& $mkErr (New-Object System.Management.Automation.MethodInvocationException("wrap", (New-Object System.IO.FileNotFoundException "missing file")))))) "Install lock classifier excludes MethodInvocationException wrapping FileNotFoundException"
+    Assert-True (-not (Test-BloodLockException -ErrorRecord (& $mkErr (New-Object System.Management.Automation.MethodInvocationException("wrap", (New-Object System.IO.DirectoryNotFoundException "missing dir")))))) "Install lock classifier excludes MethodInvocationException wrapping DirectoryNotFoundException"
+    Assert-True (-not (Test-BloodLockException -ErrorRecord (& $mkErr (New-Object System.IO.IOException("outer", (New-Object System.IO.PathTooLongException "inner")))))) "Install lock classifier excludes IOException wrapping PathTooLongException"
+    Assert-True (-not (Test-BloodLockException -ErrorRecord (& $mkErr (New-Object System.Management.Automation.MethodInvocationException("wrap", (New-Object System.IO.IOException("outer", (New-Object System.IO.FileNotFoundException "missing")))))))) "Install lock classifier excludes wrapped IOException containing FileNotFoundException"
+    Assert-True (-not (Test-BloodLockException -ErrorRecord (& $mkErr (New-Object System.InvalidOperationException "bad state")))) "Install lock classifier excludes InvalidOperationException"
+    Assert-True (-not (Test-BloodLockException -ErrorRecord (& $mkErr (New-Object System.Management.Automation.MethodInvocationException("wrap", (New-Object System.InvalidOperationException "bad state")))))) "Install lock classifier excludes MethodInvocationException wrapping InvalidOperationException"
+    Assert-True (-not (Test-BloodLockException -ErrorRecord (& $mkErr (New-Object System.Management.Automation.MethodInvocationException "no inner")))) "Install lock classifier excludes bare MethodInvocationException without inner exception"
+
+    $lockProbeDir = Join-Path $WorkDir "install-lock-probe"
+    New-Item -ItemType Directory -Force -Path $lockProbeDir | Out-Null
+    try {
+        $lockProbeFile = Join-Path $lockProbeDir "LICENSE"
+        [System.IO.File]::WriteAllText($lockProbeFile, "probe")
+        $lockProbeMoveErr = $null
+        $lockProbeStream = [System.IO.File]::Open($lockProbeFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+        try {
+            try { [System.IO.File]::Move($lockProbeFile, (Join-Path $lockProbeDir "LICENSE.moved")) } catch { $lockProbeMoveErr = $_ }
+        } finally {
+            $lockProbeStream.Dispose()
+        }
+        Assert-True ($null -ne $lockProbeMoveErr) "Real File.Move on FileShare.Read handle throws"
+        Assert-True ($lockProbeMoveErr.Exception -is [System.Management.Automation.MethodInvocationException]) "Real File.Move lock wraps in MethodInvocationException"
+        Assert-True ($lockProbeMoveErr.Exception.InnerException -is [System.IO.IOException]) "Real File.Move lock inner exception is IOException"
+        Assert-True (Test-BloodLockException -ErrorRecord $lockProbeMoveErr) "Install lock classifier accepts real File.Move lock error"
+
+        $lockProbeDirErr = $null
+        $lockProbeSub = Join-Path $lockProbeDir "sub"
+        New-Item -ItemType Directory -Force -Path $lockProbeSub | Out-Null
+        $lockProbeSubFile = Join-Path $lockProbeSub "held.txt"
+        [System.IO.File]::WriteAllText($lockProbeSubFile, "held")
+        $lockProbeSubStream = [System.IO.File]::Open($lockProbeSubFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+        try {
+            try { [System.IO.Directory]::Move($lockProbeSub, (Join-Path $lockProbeDir "sub.moved")) } catch { $lockProbeDirErr = $_ }
+        } finally {
+            $lockProbeSubStream.Dispose()
+        }
+        Assert-True ($null -ne $lockProbeDirErr) "Real Directory.Move with open child throws"
+        Assert-True ($lockProbeDirErr.Exception -is [System.Management.Automation.MethodInvocationException]) "Real Directory.Move lock wraps in MethodInvocationException"
+        Assert-True ($lockProbeDirErr.Exception.InnerException -is [System.IO.IOException]) "Real Directory.Move lock inner exception is IOException"
+        Assert-True (Test-BloodLockException -ErrorRecord $lockProbeDirErr) "Install lock classifier accepts real Directory.Move lock error"
+
+        $lockProbeRoErr = $null
+        [System.IO.File]::SetAttributes($lockProbeFile, [System.IO.FileAttributes]::ReadOnly)
+        try {
+            try { [System.IO.File]::Delete($lockProbeFile) } catch { $lockProbeRoErr = $_ }
+        } finally {
+            if ([System.IO.File]::Exists($lockProbeFile)) {
+                [System.IO.File]::SetAttributes($lockProbeFile, [System.IO.FileAttributes]::Normal)
+            }
+        }
+        Assert-True ($null -ne $lockProbeRoErr) "Real File.Delete on read-only file throws"
+        Assert-True ($lockProbeRoErr.Exception -is [System.Management.Automation.MethodInvocationException]) "Real File.Delete read-only wraps in MethodInvocationException"
+        Assert-True ($lockProbeRoErr.Exception.InnerException -is [System.UnauthorizedAccessException]) "Real File.Delete read-only inner exception is UnauthorizedAccessException"
+        Assert-True (Test-BloodLockException -ErrorRecord $lockProbeRoErr) "Install lock classifier accepts real File.Delete read-only UnauthorizedAccessException"
+    } finally {
+        Remove-Item -LiteralPath $lockProbeDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
     # Malformed std_store_slot (whitespace, traversal, trailing dots, non-string) fails closed before mutating PATH
     $badSlotRoot = Join-Path $WorkDir "uninstall-bad-slot"
     $badSlotBin = Join-Path $badSlotRoot "bin"
@@ -2149,7 +2224,15 @@ function Remove-BloodFileNonRecursive {
         "-NoPathUpdate",
         "-SkipDoctor"
     )
-    Assert-True ($rbRun.ExitCode -ne 0) "Swap with exclusive lock on root file fails non-zero ($($rbRun.ExitCode))"
+    $expectedLockHint = "Close running processes locking install files and retry the upgrade."
+    $expectedLockPattern = 'Installation failed and was rolled back cleanly: .*' + [regex]::Escape($expectedLockHint)
+    $rbNormErr = ConvertTo-NormalizedProcessOutput ($rbRun.Stdout + " " + $rbRun.Stderr)
+    if (($rbRun.ExitCode -ne 1) -or ($rbNormErr -cnotmatch $expectedLockPattern)) {
+        Write-Host "RB STDOUT: $($rbRun.Stdout)"
+        Write-Host "RB STDERR: $($rbRun.Stderr)"
+    }
+    Assert-True ($rbRun.ExitCode -eq 1) "Swap with exclusive lock on root file exits 1 ($($rbRun.ExitCode))"
+    Assert-True ($rbNormErr -cmatch $expectedLockPattern) "Swap rollback on exclusive-locked root file prints locked-file hint"
     Assert-True ((& $liveBlood --version).Trim() -eq "blood 0.0.1 (mock-v1)") "Rollback restored bin\blood.exe cleanly back to v1"
     Assert-True ([System.IO.File]::ReadAllText($currentPtr).Trim() -eq $v1Slot) "Rollback restored std-store.current back to v1 slot"
     Assert-True (-not (Test-Path -LiteralPath $v2SlotDir)) "Rollback removed newly placed v2 slot directory"
@@ -2159,6 +2242,32 @@ function Remove-BloodFileNonRecursive {
     [void]$exclProc.WaitForExit(5000)
     $exclProc.Dispose()
     $exclProc = $null
+
+    # Trigger a FileShare.Read lock (no FILE_SHARE_DELETE) on LICENSE during v2 root swap
+    $readLockStream = [System.IO.File]::Open($licenseFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+        $rbReadRun = Invoke-PwshSubprocess -Arguments @(
+            "-File", $installScript,
+            "-ArchivePath", $pkg2.ArchivePath,
+            "-ChecksumsPath", $pkg2.ChecksumsPath,
+            "-InstallRoot", $installRoot,
+            "-NoPathUpdate",
+            "-SkipDoctor"
+        )
+    } finally {
+        $readLockStream.Dispose()
+    }
+    $rbReadNormErr = ConvertTo-NormalizedProcessOutput ($rbReadRun.Stdout + " " + $rbReadRun.Stderr)
+    if (($rbReadRun.ExitCode -ne 1) -or ($rbReadNormErr -cnotmatch $expectedLockPattern)) {
+        Write-Host "RB-READ STDOUT: $($rbReadRun.Stdout)"
+        Write-Host "RB-READ STDERR: $($rbReadRun.Stderr)"
+    }
+    Assert-True ($rbReadRun.ExitCode -eq 1) "Swap with FileShare.Read lock on root file exits 1 ($($rbReadRun.ExitCode))"
+    Assert-True ($rbReadNormErr -cmatch $expectedLockPattern) "Swap rollback on FileShare.Read-locked root file prints locked-file hint"
+    Assert-True ((& $liveBlood --version).Trim() -eq "blood 0.0.1 (mock-v1)") "FileShare.Read rollback restored bin\blood.exe cleanly back to v1"
+    Assert-True ([System.IO.File]::ReadAllText($currentPtr).Trim() -eq $v1Slot) "FileShare.Read rollback restored std-store.current back to v1 slot"
+    Assert-True (-not (Test-Path -LiteralPath $v2SlotDir)) "FileShare.Read rollback removed newly placed v2 slot directory"
+    Assert-True (@(Get-ChildItem -LiteralPath $installRoot -Filter ".stage-*" -Force -ErrorAction SilentlyContinue).Count -eq 0) "FileShare.Read rollback cleaned up .stage-* directory"
 
     # End-to-end intermediate junction refusal: an existing v1 install whose share\blood
     # (then bin) is an intermediate junction to an outside target must be rejected before

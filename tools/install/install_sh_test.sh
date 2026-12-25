@@ -31,6 +31,36 @@ sha_of() {
   else shasum -a 256 "$1" | awk '{print $1}'; fi
 }
 
+# Write an executable fake curl at $1 that parses -o and the URL, then runs the body from stdin.
+# Pass --log-args as $2 to append raw argv (one per line, ending with ---) to $TEST_LOG first.
+write_fake_curl() {
+  {
+    printf '#!/bin/sh\n'
+    if [ "${2:-}" = "--log-args" ]; then
+      cat <<'CURL_LOG'
+for a in "$@"; do
+  printf '%s\n' "$a"
+done >> "$TEST_LOG"
+printf '%s\n' '---' >> "$TEST_LOG"
+CURL_LOG
+    fi
+    cat <<'CURL_ARGS'
+out=""
+url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out=$2; shift 2 ;;
+    -w|--proto|--connect-timeout|--max-time|--retry|--retry-delay|--max-redirs) shift 2 ;;
+    http://*|https://*) url=$1; shift ;;
+    *) shift ;;
+  esac
+done
+CURL_ARGS
+    cat
+  } > "$1"
+  chmod +x "$1"
+}
+
 # Build valid payload tarball (0.0.99 with blood-dev)
 mkdir -p "$tmp/p99/std-store"
 printf '#!/bin/sh\necho "blood 0.0.99"\n' > "$tmp/p99/blood"
@@ -146,18 +176,7 @@ chmod +x "$tmp/p17/blood"
 arch17="$tmp/blood-0.0.17-$host.tar.gz"
 tar -czf "$arch17" -C "$tmp/p17" blood std-store
 printf '%s  blood-0.0.17-%s.tar.gz\n' "$(sha_of "$arch17")" "$host" > "$tmp/SUMS17.txt"
-cat > "$tmp/bin12/curl" <<'CURL12'
-#!/bin/sh
-out=""
-url=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -o) out=$2; shift 2 ;;
-    -w|--proto|--connect-timeout|--max-time|--retry|--retry-delay|--max-redirs) shift 2 ;;
-    http://*|https://*) url=$1; shift ;;
-    *) shift ;;
-  esac
-done
+write_fake_curl "$tmp/bin12/curl" <<'CURL12'
 case "$url" in
   https://github.com/example-org/blood/releases/latest)
     printf 'https://github.com/example-org/blood/releases/tag/v0.0.17?ref=test'
@@ -178,7 +197,6 @@ case "$url" in
     ;;
 esac
 CURL12
-chmod +x "$tmp/bin12/curl"
 rm -f "$tmp/api12.log"
 PATH="$tmp/bin12:$PATH" TEST_LOG="$tmp/api12.log" TEST_SUMS="$tmp/SUMS17.txt" TEST_ARCH="$arch17" \
   HOME="$fake_home" sh "$INSTALLER" --repo example-org/blood --root "$tmp/r12" >/dev/null
@@ -187,18 +205,7 @@ PATH="$tmp/bin12:$PATH" TEST_LOG="$tmp/api12.log" TEST_SUMS="$tmp/SUMS17.txt" TE
 
 # 13. Non-tag redirect falls back to API JSON and picks the first tag_name (non-greedy)
 mkdir -p "$tmp/bin13"
-cat > "$tmp/bin13/curl" <<'CURL13'
-#!/bin/sh
-out=""
-url=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -o) out=$2; shift 2 ;;
-    -w|--proto|--connect-timeout|--max-time|--retry|--retry-delay|--max-redirs) shift 2 ;;
-    http://*|https://*) url=$1; shift ;;
-    *) shift ;;
-  esac
-done
+write_fake_curl "$tmp/bin13/curl" <<'CURL13'
 case "$url" in
   https://github.com/example-org/blood/releases/latest)
     printf 'https://github.com/example-org/blood/releases'
@@ -218,7 +225,6 @@ case "$url" in
     ;;
 esac
 CURL13
-chmod +x "$tmp/bin13/curl"
 PATH="$tmp/bin13:$PATH" TEST_SUMS="$tmp/SUMS17.txt" TEST_ARCH="$arch17" \
   HOME="$fake_home" sh "$INSTALLER" --repo example-org/blood --root "$tmp/r13" >/dev/null
 [ -x "$tmp/r13/toolchains/v0.0.17/blood" ] || { echo "FAIL: API fallback did not parse first tag_name" >&2; exit 1; }
@@ -288,18 +294,7 @@ leftover16=$(find "$tmp/tmp16" -name 'blood-install*')
 
 # 17. HTTP 302-to-404 where curl -f prints url_effective and exits 22 falls back to API
 mkdir -p "$tmp/bin17"
-cat > "$tmp/bin17/curl" <<'CURL17'
-#!/bin/sh
-out=""
-url=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -o) out=$2; shift 2 ;;
-    -w|--proto|--connect-timeout|--max-time|--retry|--retry-delay|--max-redirs) shift 2 ;;
-    http://*|https://*) url=$1; shift ;;
-    *) shift ;;
-  esac
-done
+write_fake_curl "$tmp/bin17/curl" <<'CURL17'
 case "$url" in
   https://github.com/example-org/blood/releases/latest)
     printf 'https://github.com/example-org/blood/releases/tag/v0.0.17'
@@ -320,7 +315,6 @@ case "$url" in
     ;;
 esac
 CURL17
-chmod +x "$tmp/bin17/curl"
 PATH="$tmp/bin17:$PATH" TEST_SUMS="$tmp/SHA256SUMS.txt" TEST_ARCH="$arch99" \
   HOME="$fake_home" sh "$INSTALLER" --repo example-org/blood --root "$tmp/r17" >/dev/null
 [ -x "$tmp/r17/toolchains/v0.0.99/blood" ] || { echo "FAIL: did not fall back to API after curl 22" >&2; exit 1; }
@@ -473,22 +467,7 @@ PATH="$tmp/fake-uname-bin:$PATH" HOME="$fake_home" sh "$INSTALLER" --version 0.0
 
 # 25. curl_fetch hardens every curl call (-q first, https-only proto, TLS 1.2, max-redirs 5, -- before URL)
 mkdir -p "$tmp/bin25"
-cat > "$tmp/bin25/curl" <<'CURL25'
-#!/bin/sh
-for a in "$@"; do
-  printf '%s\n' "$a"
-done >> "$TEST_LOG"
-printf '%s\n' '---' >> "$TEST_LOG"
-out=""
-url=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -o) out=$2; shift 2 ;;
-    -w|--proto|--connect-timeout|--max-time|--retry|--retry-delay|--max-redirs) shift 2 ;;
-    http://*|https://*) url=$1; shift ;;
-    *) shift ;;
-  esac
-done
+write_fake_curl "$tmp/bin25/curl" --log-args <<'CURL25'
 if [ -n "${TEST_DOWNLOAD_ACLS:-}" ]; then
   case "$url" in
     */releases/download/*) ls -lde "$(dirname "$out")" >> "$TEST_DOWNLOAD_ACLS" ;;
@@ -513,7 +492,6 @@ case "$url" in
     ;;
 esac
 CURL25
-chmod +x "$tmp/bin25/curl"
 rm -f "$tmp/curl25.log"
 PATH="$tmp/bin25:$PATH" TEST_LOG="$tmp/curl25.log" TEST_SUMS="$tmp/SHA256SUMS.txt" TEST_ARCH="$arch99" \
   HOME="$fake_home" sh "$INSTALLER" --repo example-org/blood --root "$tmp/r25" >/dev/null
@@ -1318,21 +1296,12 @@ esac
 
 if [ "$host" = macos-arm64 ] && [ -x /bin/ksh ]; then
   mkdir -p "$tmp/bin41-ksh"
-  cat > "$tmp/bin41-ksh/curl" <<'CURL41'
-#!/bin/sh
-out=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -o) out=$2; shift 2 ;;
-    *) shift ;;
-  esac
-done
+  write_fake_curl "$tmp/bin41-ksh/curl" <<'CURL41'
 case "$out" in
   */SHA256SUMS.txt) cp "$TEST_KSH_SUMS" "$out" ;;
   *) cp "$TEST_KSH_ARCH" "$out" ;;
 esac
 CURL41
-  chmod +x "$tmp/bin41-ksh/curl"
   PATH="$tmp/bin41-ksh:$tmp/bin41:$PATH" TMPDIR="$tmp/tmp41" HOME="$fake_home" \
     TEST_KSH_SUMS="$tmp/SHA256SUMS.txt" TEST_KSH_ARCH="$arch99" \
     /bin/ksh -c '
