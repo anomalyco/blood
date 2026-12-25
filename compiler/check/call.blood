@@ -4,8 +4,11 @@ namespace blood.check;
 @derive(Copy)
 priv enum LeadingDot { None, Concrete { hint: blood.TyId }, Open }
 
+@derive(Copy)
+priv enum CallHint { Coalesce(blood.TyId), Unwrap(blood.TyId) }
+
 pub fn call(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejected, blood.Unsupported } {
-    call_with_default(env, mut s, r, Option.None)?
+    call_with_hint(env, mut s, r, .None)?
 }
 
 /// Calling a private operation or writing its implementation requires the declaring home.
@@ -143,7 +146,180 @@ priv fn call_enum_error(env: Env, path: blood.SlotPath, at: blood.Site) -> blood
     reject(at, .UnsupportedType, [.Word { text: msg }])
 }
 
-pub fn call_with_default(env: Env, mut s: State, r: Request, default_hint: Option<blood.TyId>) -> u32 fails { blood.Rejected, blood.Unsupported } {
+/// Bound on nested call operands inspected by `propagate_only_unwraps` before falling back to
+/// forwarding the outer expected type.
+priv const UNWRAP_SCAN_LIMIT: u64 = 64
+
+/// Whether an open leading-dot call `.name(..)` has no companion candidate in `env.open.dots`, so
+/// it can only resolve to an infallible enum variant constructor or fail with `dot_call`.
+priv fn call_is_leading_variant_only(env: Env, e: std.meta.Expr) -> bool {
+    let .Some(name) = open_dot(env.open, e.id.to_u32()) else { return false }
+    for cand in env.open.dots {
+        if cand.member == name && !blood.resolve.dot_is_trait_fallback(cand) { return false }
+    }
+    true
+}
+
+/// Whether `root` (a `?` call operand) is a direct `.Fn` call with an empty `fails` row that can
+/// neither forward a callback failure nor have any operand covered by this `?`. When true, `?` is
+/// guaranteed to reach `propagate_shaped`, so withholding the unwrapped expected type cannot drop
+/// a hint needed by a failing, forwarding, or argument-covering call.
+priv fn propagate_only_unwraps(
+    env: Env, root: std.meta.Expr, at: blood.Site,
+) -> bool fails { blood.Unsupported } {
+    let work: Vec<std.meta.Expr> = [root]
+    let seen: Vec<u64> = []
+    let is_root = true
+    loop {
+        let cur = work.pop() ?? break
+        let top = is_root
+        is_root = false
+        if cur.id >= env.d.exprs.len() { return false }
+        if seen.contains(cur.id) { continue }
+        if seen.len() >= UNWRAP_SCAN_LIMIT { return false }
+        seen.push(cur.id)
+        match env.d.exprs[cur.id] {
+            .CallClosure => return false
+            .Call { callee, has_member, member, args, .. } => {
+                if has_member {
+                    // Variant constructors are infallible and do not propagate `FailureMode.Cover`.
+                    if top || blood.builtin_self_member(member) { return false }
+                    if has_open_dot(env.open, cur.id.to_u32()) {
+                        if !call_is_leading_variant_only(env, cur) { return false }
+                        continue
+                    }
+                    if callee.id >= env.d.refs.len() || env.d.refs[callee.id] is .Open {
+                        return false
+                    }
+                    let path = target_path_only(env, callee, at)?
+                    if !sig_has_variant(nominal_sig_view(env, path, at)?, member) { return false }
+                    continue
+                }
+                if has_open_dot(env.open, cur.id.to_u32())
+                    || callee.id >= env.d.refs.len()
+                    || env.d.refs[callee.id] is .Open
+                {
+                    return false
+                }
+                let path = target_path_only(env, callee, at)?
+                let sig = nominal_sig_view(env, path, at)?
+                let .Fn { params, fails: row, forwards_fails, defaults, .. } = sig.node else {
+                    return false
+                }
+                if row.len() != 0 { return false }
+                let forwards = forwards_fails || blood.fn_params_forward(sig.types, params)
+                if forwards && (defaults.len() != 0 || args.len() != params.len()) { return false }
+                for i in 0..args.len() {
+                    let arg = args[i].value
+                    if forwards && call_formal_forwards(sig, params[i].ty) {
+                        if arg.id >= env.d.exprs.len() { return false }
+                        let .Closure { closure } = env.d.exprs[arg.id] else { return false }
+                        if closure.fails.len() != 0 || frame_may_fail(env.d, closure.body) {
+                            return false
+                        }
+                        continue
+                    }
+                    if fail_operand(env.d, arg)? is .Some { work.push(arg) }
+                }
+            }
+            _ => if top { return false }
+        }
+    }
+    true
+}
+
+/// When `ret` in `sig` is a shaped enum whose value field is a direct type argument, return that
+/// argument in `sig.types` so `?` can infer it from the unwrapped expected type (`mk_some(42)?`).
+priv fn call_shaped_full_ret(
+    env: Env, sig: blood.Sig, path: blood.SlotPath, ret: blood.TyId, at: blood.Site,
+) -> Option<blood.TyId> fails { blood.Unsupported } {
+    let ri = blood.Ordinal.index(ret)
+    if ri >= sig.types.nodes.len() { return .None }
+    let .Named { slot, args } = sig.types.nodes[ri] else { return .None }
+    let rebased = rebase(env, path, slot, at)?
+    let esig = nominal_sig_view(env, rebased, at)?
+    let .Enum { variants, .. } = esig.node else { return .None }
+    let .Some(shape) = variants_shape(variants) else { return .None }
+    let fidx = blood.Ordinal.index(variants[shape.full.to_u64()].fields[0].ty)
+    if fidx < esig.types.nodes.len() && esig.types.nodes[fidx] is .Param { index } {
+        let k = index.to_u64()
+        if k < args.len() { return .Some(args[k]) }
+    }
+    .None
+}
+
+/// For a bare-`Param` unwrap-only call under `?` whose `ret_param` arguments are all open
+/// leading-dot variants of the enclosing function's shaped return enum (such as
+/// `first(.Some(1u64), .None)?`), wrap `want` into that enum shape so the variants resolve.
+priv fn call_wrap_ret_shape(
+    env: Env, mut s: State, sig: blood.Sig, params: Vec<blood.SigParam>, ret: blood.TyId,
+    want: blood.TyId, args: Vec<std.meta.CallArg>, at: blood.Site,
+) -> Option<blood.TyId> fails { blood.Unsupported } {
+    if args.len() != params.len() { return .None }
+    let ri = blood.Ordinal.index(ret)
+    if ri >= sig.types.nodes.len() { return .None }
+    let .Param { index: ret_param } = sig.types.nodes[ri] else { return .None }
+    let sri = blood.Ordinal.index(s.ret)
+    if sri >= s.b.g.types.nodes.len() { return .None }
+    let .Named { slot, args: ret_args } = s.b.g.types.nodes[sri].clone() else { return .None }
+    let rsig = nominal_sig_view(env, slot, at)?
+    let .Enum { variants, .. } = rsig.node else { return .None }
+    let .Some(shape) = variants_shape(variants) else { return .None }
+    let has_dot = false
+    for i in 0..args.len() {
+        let pi = blood.Ordinal.index(params[i].ty)
+        if pi >= sig.types.nodes.len() { return .None }
+        if !(sig.types.nodes[pi] is .Param { index } && index == ret_param) {
+            if sig_ty_mentions_param(sig.types, params[i].ty, ret_param) { return .None }
+            continue
+        }
+        let eid = args[i].value.id
+        if eid >= env.d.exprs.len() { return .None }
+        let matches_variant = match env.d.exprs[eid] {
+            .EnumInit { variant, .. } =>
+                open_implicit(env.open, eid.to_u32()) && sig_has_variant(rsig, variant)
+            .Call { has_member: true, .. } => match open_dot(env.open, eid.to_u32()) {
+                .Some(name) => sig_has_variant(rsig, name)
+                .None => false
+            }
+            _ => false
+        }
+        if !matches_variant { return .None }
+        has_dot = true
+    }
+    if !has_dot { return .None }
+    let fidx = blood.Ordinal.index(variants[shape.full.to_u64()].fields[0].ty)
+    if fidx < rsig.types.nodes.len() && rsig.types.nodes[fidx] is .Param { index } {
+        let k = index.to_u64()
+        if k >= ret_args.len() { return .None }
+        if shape.carries
+            && sig_ty_mentions_param(rsig.types, variants[shape.empty.to_u64()].fields[0].ty, index)
+        {
+            return .None
+        }
+        for j in 0..ret_args.len() {
+            if j != k && ty_open(mut s, ret_args[j]) { return .None }
+        }
+        let next = ret_args.clone()
+        next[k] = want
+        return .Some(ty(mut s, .Named { slot, args: next }, at)?)
+    }
+    if ret_args.len() == 0 { .Some(s.ret) } else { .None }
+}
+
+pub fn call_with_default(
+    env: Env, mut s: State, r: Request, default_hint: Option<blood.TyId>,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let hint: Option<CallHint> = match default_hint {
+        .Some(want) => .Some(.Coalesce(want))
+        .None => .None
+    }
+    call_with_hint(env, mut s, r, hint)?
+}
+
+priv fn call_with_hint(
+    env: Env, mut s: State, r: Request, call_hint: Option<CallHint>,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let at = site(r.expr)
     match env.d.exprs[r.expr.id] {
         std.meta.ExprNode.Def { target: ref_, type_args } => {
@@ -261,24 +437,50 @@ pub fn call_with_default(env: Env, mut s: State, r: Request, default_hint: Optio
                     } else if args.len() == 0 && type_args.len() == 0 && receiver is Option.None && is_scope_token_target(env, t.path) {
                         conc_scope_token(env, mut s, r, at)?
                     } else {
-                        let hint = match leading {
+                        let hint: Option<blood.TyId> = match leading {
                             LeadingDot.Concrete { hint: h } => Option<blood.TyId>.Some(h)
                             LeadingDot.Open => Option<blood.TyId>.None
                             // A `fails E` callee with no own row only takes the `??` result type
                             // once an argument forwards a failure; else `??` unwraps an `Option`.
-                            .None => if row.len() != 0 && default_hint is .Some { default_hint } else { Mode.closed(mut s, r.ctx.elab)? }
+                            .None => match call_hint {
+                                .Some(.Coalesce(want)) if row.len() != 0 => .Some(want)
+                                .Some(.Unwrap(want)) if type_args.len() == 0
+                                    && defaults.len() == 0 =>
+                                    call_wrap_ret_shape(
+                                        env, mut s, t.sig, params, ret, want, args, at,
+                                    )?
+                                .Some(.Coalesce) | .Some(.Unwrap) | .None =>
+                                    Mode.closed(mut s, r.ctx.elab)?
+                            }
                         }
                         cstr_static_call_guard(env, t.path, receiver, args, at)?
                         let inf = fn_call_start(env, mut s, r, t, type_args, hint)?
                         let checked = check_call_args_defaults(env, mut s, r, t, params, mut inf, args, receiver, t.path, t.sig, defaults)?
-                        if row.len() == 0 && forwards_fails && leading is .None && default_hint is .Some(want) && inf.open() && call_forwards(t.sig, s, checked) {
+                        let soft: Option<(blood.TyId, blood.TyId)> = if row.len() == 0
+                            && leading is .None && inf.open()
+                        {
+                            match call_hint {
+                                .Some(.Coalesce(want)) if forwards_fails
+                                    && call_forwards(t.sig, s, checked) => .Some((ret, want))
+                                .Some(.Unwrap(want)) =>
+                                    match call_shaped_full_ret(env, t.sig, t.path, ret, at)? {
+                                        .Some(pat_ty) => .Some((pat_ty, want))
+                                        .None => .None
+                                    }
+                                .Some(.Coalesce) | .None => .None
+                            }
+                        } else { .None }
+                        if soft is .Some((pat_ty, want)) {
                             // Solve bounds first, then unify softly so outer coercions, `view`
-                            // bounds, and `open_row_catch` are not preempted by `default_hint`.
+                            // bounds, and `open_row_catch` are not preempted by the outer hint.
                             infer_try_solve(env, mut s, t.sig, t.path, mut inf, ret, .None, at)?
                             if inf.open() {
                                 let cut = ty_cut(s)
+                                errdefer ty_cut_back(mut s, cut)
                                 let origin = ExpectOrigin.Branch { site: at }
-                                let result = infer_param_cty(env, mut s, mut inf, t.sig, t.path, ret, origin)?
+                                let result = infer_param_cty(
+                                    env, mut s, mut inf, t.sig, t.path, pat_ty, origin,
+                                )?
                                 let matched = try { elab_unify(env, mut s, want, result, .Read)?; true } catch {
                                     UnifyErr.Mismatch | UnifyErr.ViewMismatch | UnifyErr.Cycle => false
                                 }
