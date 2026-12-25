@@ -160,8 +160,8 @@ function Get-BloodNormalizedExtendedPath {
 function Resolve-BloodUninstallFileSystemPath {
     <#
     .SYNOPSIS
-        Resolves a filesystem path against PowerShell's current FileSystem
-        location rather than the process working directory, allowing paths that
+        Resolves a filesystem path against PowerShell's current location rather
+        than the process working directory, allowing paths that
         do not exist yet and rejecting non-FileSystem PowerShell providers.
         Matches Resolve-BloodFileSystemPath in install.ps1 because
         uninstall.ps1 is distributed standalone.
@@ -1436,23 +1436,20 @@ function Invoke-BloodUninstall {
     $resolvedRoot = ""
     if (-not [string]::IsNullOrWhiteSpace($InstallRoot)) {
         $resolvedRoot = Resolve-BloodUninstallFileSystemPath -Path $InstallRoot -ParameterName "InstallRoot"
-        try {
-            $defaultRootFull = Remove-BloodTrailingSeparators -Path (Resolve-BloodUninstallFileSystemPath -Path $defaultRoot -ParameterName "InstallRoot")
-        } catch {
-            $defaultRootFull = $null
-        }
     } elseif ($PSScriptRoot -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot ".blood-install-manifest.json"))) {
         $resolvedRoot = [System.IO.Path]::GetFullPath($PSScriptRoot)
-        try {
-            $defaultRootFull = Remove-BloodTrailingSeparators -Path (Resolve-BloodUninstallFileSystemPath -Path $defaultRoot -ParameterName "InstallRoot")
-        } catch {
-            $defaultRootFull = $null
-        }
     } elseif ($PSScriptRoot -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot "bin\blood.exe"))) {
         throw "Refusing to uninstall: '$PSScriptRoot' looks like an unpacked portable archive (contains bin\blood.exe without .blood-install-manifest.json). Delete the portable folder manually, or pass -InstallRoot explicitly to target an installed Blood root."
     } else {
         $resolvedRoot = Resolve-BloodUninstallFileSystemPath -Path $defaultRoot -ParameterName "InstallRoot"
         $defaultRootFull = Remove-BloodTrailingSeparators -Path $resolvedRoot
+    }
+    if ($null -eq $defaultRootFull) {
+        try {
+            $defaultRootFull = Remove-BloodTrailingSeparators -Path (Resolve-BloodUninstallFileSystemPath -Path $defaultRoot -ParameterName "InstallRoot")
+        } catch {
+            $defaultRootFull = $null
+        }
     }
     $resolvedRoot = Remove-BloodTrailingSeparators -Path $resolvedRoot
     Assert-BloodSupportedInstallRoot -Root $resolvedRoot

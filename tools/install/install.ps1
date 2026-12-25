@@ -288,8 +288,8 @@ function Get-BloodNormalizedExtendedPath {
 function Resolve-BloodFileSystemPath {
     <#
     .SYNOPSIS
-        Resolves a filesystem path against PowerShell's current FileSystem
-        location rather than the process working directory, allowing paths that
+        Resolves a filesystem path against PowerShell's current location rather
+        than the process working directory, allowing paths that
         do not exist yet and rejecting non-FileSystem PowerShell providers.
         Matches Resolve-BloodUninstallFileSystemPath in uninstall.ps1 because
         install.ps1 is distributed standalone.
@@ -665,7 +665,8 @@ function Test-BloodOwnedStdStoreDirName {
 function Test-BloodStdStoreOwnedDirRelPath {
     <#
     .SYNOPSIS
-        Returns $true when an install-root-relative path refers to an installer-owned
+        Returns $true when a canonical install-root-relative path (no '..' segments)
+        refers to an installer-owned
         share\blood std-store directory (legacy 'std-store', versioned
         'std-store-<ver>-<sha12>', or a recorded prior/active slot name) or a
         descendant directory inside it.
@@ -1173,7 +1174,7 @@ function Get-BloodVersionFromArchiveName {
     if ($ArchiveFileName -match '\Ablood-(.+)-windows-[^-]+\.zip\z') {
         $candidate = $Matches[1].Trim()
         if (-not (Test-BloodVersionUnresolved -Version $candidate)) {
-            if ($candidate -match '^[vV]\d') {
+            if ($candidate -match '^[vV][0-9]') {
                 return $candidate.Substring(1)
             }
             return $candidate
@@ -1197,7 +1198,7 @@ function Resolve-BloodInitialArchiveVersion {
 
     if (-not (Test-BloodVersionUnresolved -Version $Version)) {
         $trimmed = $Version.Trim()
-        if ($trimmed -match '^[vV]\d') {
+        if ($trimmed -match '^[vV][0-9]') {
             return $trimmed.Substring(1)
         }
         return $trimmed
@@ -1914,23 +1915,60 @@ function Invoke-BloodInstall {
     $priorOwnedFiles = @()
     $priorOwnedDirs = @()
     $priorOwnedTombstones = @()
-    if (Test-Path -LiteralPath $manifestPath) {
-        try {
-            $priorManifest = [System.IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json
-            if ($null -ne $priorManifest -and $null -ne $priorManifest.PSObject.Properties['path_updated']) {
-                $priorPathUpdated = [bool]$priorManifest.path_updated
+    $manifestExt = $null
+    $manifestAttrs = $null
+    try {
+        $manifestExt = Get-BloodNormalizedExtendedPath -Path $manifestPath
+        $manifestAttrs = Get-BloodAttributesOrNull -Path $manifestExt
+    } catch {
+        $manifestAttrs = $null
+        Write-Warning "Ignoring unreadable prior manifest at '$manifestPath': $_"
+    }
+    if ($null -ne $manifestAttrs) {
+        if (($manifestAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 -or
+            ($manifestAttrs -band [System.IO.FileAttributes]::Directory) -ne 0) {
+            Write-Warning "Ignoring prior manifest at '$manifestPath': not a regular file."
+        } else {
+            try {
+                $manifestRaw = [System.IO.File]::ReadAllText($manifestExt)
+                $parsedManifest = $null
+                if ($PSVersionTable.PSVersion.Major -ge 7) {
+                    $parsedManifest = ConvertFrom-Json -InputObject $manifestRaw -NoEnumerate
+                } else {
+                    $parsedManifest = ConvertFrom-Json -InputObject $manifestRaw
+                }
+                if ($null -ne $parsedManifest -and $parsedManifest -is [System.Management.Automation.PSCustomObject]) {
+                    $productProp = $parsedManifest.PSObject.Properties['product']
+                    $productVal = $null
+                    if ($null -ne $productProp) { $productVal = $productProp.Value }
+                    if ($productVal -is [string] -and $productVal -eq "blood") {
+                        $priorManifest = $parsedManifest
+                        if ($null -ne $priorManifest.PSObject.Properties['path_updated']) {
+                            $priorPathUpdated = [bool]$priorManifest.path_updated
+                        }
+                        if ($null -ne $priorManifest.PSObject.Properties['owned_files']) {
+                            $priorOwnedFiles = @($priorManifest.owned_files)
+                        }
+                        if ($null -ne $priorManifest.PSObject.Properties['owned_dirs']) {
+                            $priorOwnedDirs = @($priorManifest.owned_dirs)
+                        }
+                        if ($null -ne $priorManifest.PSObject.Properties['owned_tombstones']) {
+                            $priorOwnedTombstones = @($priorManifest.owned_tombstones)
+                        }
+                    } else {
+                        Write-Warning "Ignoring prior manifest at '$manifestPath': unexpected manifest product '$productVal'."
+                    }
+                } else {
+                    Write-Warning "Ignoring prior manifest at '$manifestPath': empty or not a JSON object."
+                }
+            } catch {
+                $priorManifest = $null
+                $priorPathUpdated = $false
+                $priorOwnedFiles = @()
+                $priorOwnedDirs = @()
+                $priorOwnedTombstones = @()
+                Write-Warning "Ignoring unreadable prior manifest at '$manifestPath': $_"
             }
-            if ($null -ne $priorManifest -and $null -ne $priorManifest.PSObject.Properties['owned_files']) {
-                $priorOwnedFiles = @($priorManifest.owned_files)
-            }
-            if ($null -ne $priorManifest -and $null -ne $priorManifest.PSObject.Properties['owned_dirs']) {
-                $priorOwnedDirs = @($priorManifest.owned_dirs)
-            }
-            if ($null -ne $priorManifest -and $null -ne $priorManifest.PSObject.Properties['owned_tombstones']) {
-                $priorOwnedTombstones = @($priorManifest.owned_tombstones)
-            }
-        } catch {
-            $priorManifest = $null
         }
     }
     Assert-BloodManifestDestinationsSafe -Root $resolvedRoot -Manifest $priorManifest
@@ -2395,8 +2433,9 @@ function Invoke-BloodInstall {
                     $orphanCandidates.Add([pscustomobject]@{ Rel = $canonRel; Full = $orphanDirFull })
                 }
             }
-            # Process shallowest directories first so a locked child leaves the parent tree intact
-            # and a moved parent is not revisited through a nested entry.
+            # Sort by canonical relative path length so ancestors always precede descendants
+            # (without strictly ordering unrelated branches by segment depth); a locked child
+            # then leaves the parent tree intact and a moved parent is not revisited via a child.
             $sortedOrphanDirs = @($orphanCandidates | Sort-Object { $_.Rel.Length }, { $_.Rel })
             $skippedOrphanPrefixes = New-Object 'System.Collections.Generic.List[string]'
             foreach ($cand in $sortedOrphanDirs) {
@@ -2408,16 +2447,32 @@ function Invoke-BloodInstall {
                     }
                 }
                 if ($underSkippedParent) { continue }
-                if ($newOwnedDirSet.Contains($cand.Rel) -or $newOwnedFileSet.Contains($cand.Rel)) { continue }
-                if (Test-BloodStdStoreOwnedDirRelPath -RelativePath $cand.Rel -SlotNames @($slotNames)) { continue }
                 $dirPrefix = $cand.Rel + '\'
+                if ($newOwnedDirSet.Contains($cand.Rel)) {
+                    $skippedOrphanPrefixes.Add($dirPrefix)
+                    continue
+                }
+                if ($newOwnedFileSet.Contains($cand.Rel)) { continue }
+                if (Test-BloodStdStoreOwnedDirRelPath -RelativePath $cand.Rel -SlotNames @($slotNames)) { continue }
                 $isAncestor = $false
-                foreach ($nfRel in $newOwnedFileSet) {
-                    if ($nfRel.StartsWith($dirPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { $isAncestor = $true; break }
+                $isDescendant = $false
+                foreach ($ndRel in $newOwnedDirSet) {
+                    if ($cand.Rel.StartsWith($ndRel + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $isDescendant = $true
+                        break
+                    }
+                    if ($ndRel.StartsWith($dirPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $isAncestor = $true
+                        break
+                    }
+                }
+                if ($isDescendant) {
+                    $skippedOrphanPrefixes.Add($dirPrefix)
+                    continue
                 }
                 if (-not $isAncestor) {
-                    foreach ($ndRel in $newOwnedDirSet) {
-                        if ($ndRel.StartsWith($dirPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { $isAncestor = $true; break }
+                    foreach ($nfRel in $newOwnedFileSet) {
+                        if ($nfRel.StartsWith($dirPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { $isAncestor = $true; break }
                     }
                 }
                 if ($isAncestor) { continue }
@@ -2445,15 +2500,17 @@ function Invoke-BloodInstall {
                 $oParent = [System.IO.Path]::GetDirectoryName($cand.Full)
                 $oLeaf = [System.IO.Path]::GetFileName($cand.Full)
                 if ([string]::IsNullOrWhiteSpace($oParent) -or [string]::IsNullOrWhiteSpace($oLeaf)) { continue }
-                $oTomb = Join-Path $oParent (".$oLeaf.old-$ts")
-                $oTombExt = Get-BloodNormalizedExtendedPath -Path $oTomb
+                $oTomb = ""
+                $oTombExt = ""
                 try {
                     Assert-BloodOwnedPathChainSafe -Root $resolvedRoot -Path $cand.Full
+                    $oTomb = Join-Path $oParent (".$oLeaf.old-$ts")
+                    $oTombExt = ConvertTo-BloodExtendedPath -Path $oTomb
                     for ($attempt = 0; $attempt -lt 16; $attempt++) {
                         if ($null -eq (Get-BloodAttributesOrNull -Path $oTombExt)) { break }
                         $altTs = [DateTime]::UtcNow.ToString("yyyyMMddTHHmmssfffZ") + "-" + ([guid]::NewGuid().ToString('N').Substring(0, 6))
                         $oTomb = Join-Path $oParent (".$oLeaf.old-$altTs")
-                        $oTombExt = Get-BloodNormalizedExtendedPath -Path $oTomb
+                        $oTombExt = ConvertTo-BloodExtendedPath -Path $oTomb
                     }
                     [System.IO.Directory]::Move($orphanDirExt, $oTombExt)
                 } catch {
@@ -2463,11 +2520,16 @@ function Invoke-BloodInstall {
                     Write-Warning "Could not retire orphaned directory '$($cand.Rel)': $_"
                     continue
                 }
-                $oTombRel = $oTomb.Substring($rootPrefixWithSep.Length)
+                $skippedOrphanPrefixes.Add($dirPrefix)
+                $oTombRel = $oTomb.Substring($rootPrefixWithSep.Length).Replace('/', '\').TrimEnd('\')
                 try {
                     Remove-BloodPathForce -Root $resolvedRoot -Path $oTombExt
                 } catch {
-                    $createdTombstones.Add($oTombRel)
+                    if ($oTombRel.StartsWith("share\blood\", [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $createdTombstones.Add($oTombRel)
+                    } else {
+                        $ownedDirs.Add($oTombRel)
+                    }
                     Write-Warning "Deferred removal of retired directory tombstone '$oTombRel': $_"
                 }
             }

@@ -543,7 +543,6 @@ public static class BloodInstallerTestSparse {
     $trimChain = Get-BloodOwnedPathChain -Root "C:\tmp\blood\" -Path "C:\tmp\blood\share\blood\std-store\"
     Assert-True ($trimChain.RootPath -eq "\\?\C:\tmp\blood" -and $trimChain.FullPath -eq "\\?\C:\tmp\blood\share\blood\std-store" -and $trimChain.RelativePath -eq "share\blood\std-store") "Get-BloodOwnedPathChain trims non-root trailing separators"
 
-
     # Regression (#2757): Resolve-BloodFileSystemPath / Resolve-BloodUninstallFileSystemPath
     $instFsAst = (Get-Command Resolve-BloodFileSystemPath).ScriptBlock.Ast.Body
     $uninstFsAst = (Get-Command Resolve-BloodUninstallFileSystemPath).ScriptBlock.Ast.Body
@@ -1688,6 +1687,10 @@ function Remove-BloodFileNonRecursive {
     Assert-True ((Get-BloodVersionFromArchiveName -ArchiveFileName "blood-0.0.20-windows-x86_64.zip") -eq "0.0.20") "Get-BloodVersionFromArchiveName extracts release version"
     Assert-True ((Get-BloodVersionFromArchiveName -ArchiveFileName "blood-0.0.20-rc.1-windows-aarch64.zip") -eq "0.0.20-rc.1") "Get-BloodVersionFromArchiveName extracts prerelease version"
     Assert-True ((Get-BloodVersionFromArchiveName -ArchiveFileName "blood-v0.0.20-windows-x86_64.zip") -eq "0.0.20") "Get-BloodVersionFromArchiveName strips leading v before digit"
+    Assert-True ((Get-BloodVersionFromArchiveName -ArchiveFileName "blood-V0.0.20-windows-x86_64.zip") -eq "0.0.20") "Get-BloodVersionFromArchiveName strips leading V before ASCII digit"
+    $nonAsciiDigitVer = "v" + [char]0x0661 + ".0.0"
+    Assert-True ((Get-BloodVersionFromArchiveName -ArchiveFileName "blood-$nonAsciiDigitVer-windows-x86_64.zip") -ceq $nonAsciiDigitVer) "Get-BloodVersionFromArchiveName keeps leading v before non-ASCII digit"
+    Assert-True ((Resolve-BloodInitialArchiveVersion -Version $nonAsciiDigitVer -ArchiveFileName "blood.zip") -ceq $nonAsciiDigitVer) "Resolve-BloodInitialArchiveVersion keeps leading v before non-ASCII digit"
     Assert-True ($null -eq (Get-BloodVersionFromArchiveName -ArchiveFileName "blood.zip")) "Get-BloodVersionFromArchiveName returns null when name has no version"
     Assert-True ($null -eq (Get-BloodVersionFromArchiveName -ArchiveFileName "blood-latest-windows-x86_64.zip")) "Get-BloodVersionFromArchiveName rejects literal latest"
     Assert-True ((Resolve-BloodInitialArchiveVersion -Version "v0.0.9" -ArchiveFileName "blood-0.0.1-windows-x86_64.zip") -eq "0.0.9") "Resolve-BloodInitialArchiveVersion honors explicit -Version and strips leading v"
@@ -2169,7 +2172,6 @@ function Remove-BloodFileNonRecursive {
             $env:TMP = $savedTmp
         }
     }
-
 
     # Regression (#2757): install.ps1 and uninstall.ps1 resolve relative paths against PowerShell's
     # current location (not [Environment]::CurrentDirectory) after Set-Location, including brackets.
@@ -3094,14 +3096,39 @@ function Remove-BloodFileNonRecursive {
     [System.IO.File]::WriteAllText((Join-Path $dropJuncTarget "outside.txt"), "safe-outside`n")
     $dropJuncPath = Join-Path $dropRoot "share\blood\custom-link"
     & $env:ComSpec /c "mklink /J `"$dropJuncPath`" `"$dropJuncTarget`"" | Out-Null
-    Assert-True (Test-Path -LiteralPath $dropJuncPath) "Created custom-link junction for orphan-dir reparse-point test"
-    $dropM1.owned_dirs = @($dropM1.owned_dirs | ForEach-Object { if ($_ -eq "share\blood\migrations") { "share/blood/migrations/" } else { $_ } }) + @("share\blood\skill\references", "share\blood\custom-link", "share", "share\blood", "bin")
-    [System.IO.File]::WriteAllText($dropManifestPath, ($dropM1 | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
-
-    # Lock skill\SKILL.md during upgrade to $pkg2 (which has neither skill nor migrations)
-    $dropLock = [System.IO.File]::Open($dropSkillFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
     try {
-        $dropUpLocked = Invoke-PwshSubprocess -Arguments @(
+        Assert-True (Test-Path -LiteralPath $dropJuncPath) "Created custom-link junction for orphan-dir reparse-point test"
+        $dropM1.owned_dirs = @($dropM1.owned_dirs | ForEach-Object { if ($_ -eq "share\blood\migrations") { "share/blood/migrations/" } else { $_ } }) + @("share\blood\skill\references", "share\blood\custom-link", "share", "share\blood", "bin")
+        [System.IO.File]::WriteAllText($dropManifestPath, ($dropM1 | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+
+        # Lock skill\SKILL.md during upgrade to $pkg2 (which has neither skill nor migrations)
+        $dropLock = [System.IO.File]::Open($dropSkillFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+        try {
+            $dropUpLocked = Invoke-PwshSubprocess -Arguments @(
+                "-File", $installScript,
+                "-ArchivePath", $pkg2.ArchivePath,
+                "-ChecksumsPath", $pkg2.ChecksumsPath,
+                "-InstallRoot", $dropRoot,
+                "-NoPathUpdate",
+                "-SkipDoctor"
+            )
+        } finally {
+            $dropLock.Dispose()
+        }
+        if ($dropUpLocked.ExitCode -ne 0) { Write-Host "DROP LOCKED STDOUT: $($dropUpLocked.Stdout)"; Write-Host "DROP LOCKED STDERR: $($dropUpLocked.Stderr)" }
+        Assert-True ($dropUpLocked.ExitCode -eq 0) "Upgrade without skill/migrations succeeds while skill is locked"
+        Assert-True (-not (Test-Path -LiteralPath $dropMigDir)) "Upgrade without skill/migrations removed unlocked share\blood\migrations"
+        Assert-True ((Test-Path -LiteralPath $dropSkillFile) -and (Test-Path -LiteralPath $dropSkillRef)) "Locked orphaned share\blood\skill and sibling files stayed intact without partial deletion"
+        Assert-True (Test-Path -LiteralPath (Join-Path $dropUserDotDir "keep.txt")) "Upgrade preserved unrelated user .skill.old-draft directory"
+        Assert-True (Test-Path -LiteralPath (Join-Path $dropRoot "bin\blood.exe")) "Orphan-dir cleanup never retired live bin ancestor"
+        Assert-True ((Test-Path -LiteralPath $dropJuncPath) -and ([System.IO.File]::ReadAllText((Join-Path $dropJuncTarget "outside.txt")) -eq "safe-outside`n")) "Orphan-dir cleanup skipped reparse point and preserved junction and outside target"
+        $dropM2 = [System.IO.File]::ReadAllText($dropManifestPath) | ConvertFrom-Json
+        $dropDirs2 = @($dropM2.owned_dirs)
+        Assert-True ($dropDirs2 -contains "share\blood\skill") "Manifest retains locked share\blood\skill in owned_dirs for later cleanup"
+        Assert-True (-not ($dropDirs2 -contains "share\blood\migrations") -and -not ($dropDirs2 -contains "share/blood/migrations/")) "Manifest drops removed share\blood\migrations from owned_dirs"
+
+        # Re-run upgrade after unlock: share\blood\skill (including read-only child) is now retired cleanly
+        $dropUpRetry = Invoke-PwshSubprocess -Arguments @(
             "-File", $installScript,
             "-ArchivePath", $pkg2.ArchivePath,
             "-ChecksumsPath", $pkg2.ChecksumsPath,
@@ -3109,37 +3136,164 @@ function Remove-BloodFileNonRecursive {
             "-NoPathUpdate",
             "-SkipDoctor"
         )
+        if ($dropUpRetry.ExitCode -ne 0) { Write-Host "DROP RETRY STDOUT: $($dropUpRetry.Stdout)"; Write-Host "DROP RETRY STDERR: $($dropUpRetry.Stderr)" }
+        Assert-True ($dropUpRetry.ExitCode -eq 0) "Retry upgrade after unlocking skill exits 0"
+        Assert-True (-not (Test-Path -LiteralPath $dropSkillDir)) "Retry upgrade removed unlocked share\blood\skill"
+        $dropTombs = @(Get-ChildItem -LiteralPath (Join-Path $dropRoot "share\blood") -Force | Where-Object { $_.Name -match '^\.(skill|migrations)\.old-\d{8}T' })
+        Assert-True ($dropTombs.Count -eq 0) "Retry upgrade left no .skill.old-* or .migrations.old-* tombstones"
+        $dropM3 = [System.IO.File]::ReadAllText($dropManifestPath) | ConvertFrom-Json
+        Assert-True (-not (@($dropM3.owned_dirs) -contains "share\blood\skill")) "Manifest drops share\blood\skill from owned_dirs after retirement"
     } finally {
-        $dropLock.Dispose()
+        $dropJuncExt = ConvertTo-BloodExtendedPath -Path $dropJuncPath
+        $dropJuncAttrs = $null
+        try { $dropJuncAttrs = Get-BloodAttributesOrNull -Path $dropJuncExt } catch {}
+        if ($null -ne $dropJuncAttrs -and (($dropJuncAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            [System.IO.Directory]::Delete($dropJuncExt, $false)
+        }
     }
-    if ($dropUpLocked.ExitCode -ne 0) { Write-Host "DROP LOCKED STDOUT: $($dropUpLocked.Stdout)"; Write-Host "DROP LOCKED STDERR: $($dropUpLocked.Stderr)" }
-    Assert-True ($dropUpLocked.ExitCode -eq 0) "Upgrade without skill/migrations succeeds while skill is locked"
-    Assert-True (-not (Test-Path -LiteralPath $dropMigDir)) "Upgrade without skill/migrations removed unlocked share\blood\migrations"
-    Assert-True ((Test-Path -LiteralPath $dropSkillFile) -and (Test-Path -LiteralPath $dropSkillRef)) "Locked orphaned share\blood\skill and sibling files stayed intact without partial deletion"
-    Assert-True (Test-Path -LiteralPath (Join-Path $dropUserDotDir "keep.txt")) "Upgrade preserved unrelated user .skill.old-draft directory"
-    Assert-True (Test-Path -LiteralPath (Join-Path $dropRoot "bin\blood.exe")) "Orphan-dir cleanup never retired live bin ancestor"
-    Assert-True ((Test-Path -LiteralPath $dropJuncPath) -and ([System.IO.File]::ReadAllText((Join-Path $dropJuncTarget "outside.txt")) -eq "safe-outside`n")) "Orphan-dir cleanup skipped reparse point and preserved junction and outside target"
-    $dropM2 = [System.IO.File]::ReadAllText($dropManifestPath) | ConvertFrom-Json
-    $dropDirs2 = @($dropM2.owned_dirs)
-    Assert-True ($dropDirs2 -contains "share\blood\skill") "Manifest retains locked share\blood\skill in owned_dirs for later cleanup"
-    Assert-True (-not ($dropDirs2 -contains "share\blood\migrations") -and -not ($dropDirs2 -contains "share/blood/migrations/")) "Manifest drops removed share\blood\migrations from owned_dirs"
 
-    # Re-run upgrade after unlock: share\blood\skill (including read-only child) is now retired cleanly
-    $dropUpRetry = Invoke-PwshSubprocess -Arguments @(
-        "-File", $installScript,
-        "-ArchivePath", $pkg2.ArchivePath,
-        "-ChecksumsPath", $pkg2.ChecksumsPath,
-        "-InstallRoot", $dropRoot,
-        "-NoPathUpdate",
-        "-SkipDoctor"
-    )
-    if ($dropUpRetry.ExitCode -ne 0) { Write-Host "DROP RETRY STDOUT: $($dropUpRetry.Stdout)"; Write-Host "DROP RETRY STDERR: $($dropUpRetry.Stderr)" }
-    Assert-True ($dropUpRetry.ExitCode -eq 0) "Retry upgrade after unlocking skill exits 0"
-    Assert-True (-not (Test-Path -LiteralPath $dropSkillDir)) "Retry upgrade removed unlocked share\blood\skill"
-    $dropTombs = @(Get-ChildItem -LiteralPath (Join-Path $dropRoot "share\blood") -Force | Where-Object { $_.Name -match '^\.(skill|migrations)\.old-\d{8}T' })
-    Assert-True ($dropTombs.Count -eq 0) "Retry upgrade left no .skill.old-* or .migrations.old-* tombstones"
-    $dropM3 = [System.IO.File]::ReadAllText($dropManifestPath) | ConvertFrom-Json
-    Assert-True (-not (@($dropM3.owned_dirs) -contains "share\blood\skill")) "Manifest drops share\blood\skill from owned_dirs after retirement"
+    # Regression (#3048 R2): nested prior owned_dirs inside a newly installed owned directory
+    # must survive upgrade (both with and without the parent recorded in prior owned_dirs),
+    # while a sibling sharing a non-separator prefix is still retired.
+    $utf8NoBom3048 = New-Object System.Text.UTF8Encoding($false)
+    $extrasRefDist2 = Join-Path $WorkDir "dist-extras-ref-2"
+    New-Item -ItemType Directory -Force -Path $extrasRefDist2 | Out-Null
+    $extrasRefZip2 = Join-Path $extrasRefDist2 $pkg2.ArchiveName
+    $extrasRefSums2 = Join-Path $extrasRefDist2 "SHA256SUMS.txt"
+    $skillRefV2 = Join-Path $extrasSrc "std-v2.md"
+    [System.IO.File]::WriteAllText($skillRefV2, "std-ref-v2`n")
+    Copy-Item -LiteralPath $pkg2.ArchivePath -Destination $extrasRefZip2
+    [void](Add-ExtraEntryToZipAndResign -ZipPath $extrasRefZip2 -ChecksumsPath $extrasRefSums2 -SourceFile $skillV2 -EntryName "share/blood/skill/SKILL.md")
+    [void](Add-ExtraEntryToZipAndResign -ZipPath $extrasRefZip2 -ChecksumsPath $extrasRefSums2 -SourceFile $skillRefV2 -EntryName "share/blood/skill/references/std.md")
+
+    $nestedWithParentRoot = Join-Path $WorkDir "install-nested-owned-with-parent"
+    Assert-True ((Invoke-PwshSubprocess -Arguments @("-File", $installScript, "-ArchivePath", $extrasZip1, "-ChecksumsPath", $extrasSums1, "-InstallRoot", $nestedWithParentRoot, "-NoPathUpdate", "-SkipDoctor")).ExitCode -eq 0) "Nested-owned (with parent) base install exits 0"
+    $nestedSiblingDir = Join-Path $nestedWithParentRoot "share\blood\skill-old"
+    New-Item -ItemType Directory -Force -Path $nestedSiblingDir | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $nestedSiblingDir "stale.txt"), "stale`n")
+    $nestedWithParentMp = Join-Path $nestedWithParentRoot ".blood-install-manifest.json"
+    $nestedWithParentM = [System.IO.File]::ReadAllText($nestedWithParentMp) | ConvertFrom-Json
+    $nestedWithParentM.owned_dirs = @($nestedWithParentM.owned_dirs) + @("share\blood\skill\references", "share\blood\skill-old")
+    [System.IO.File]::WriteAllText($nestedWithParentMp, ($nestedWithParentM | ConvertTo-Json -Depth 4), $utf8NoBom3048)
+    $nestedWithParentUp = Invoke-PwshSubprocess -Arguments @("-File", $installScript, "-ArchivePath", $extrasRefZip2, "-ChecksumsPath", $extrasRefSums2, "-InstallRoot", $nestedWithParentRoot, "-NoPathUpdate", "-SkipDoctor")
+    if ($nestedWithParentUp.ExitCode -ne 0) { Write-Host "NESTED WITH PARENT STDOUT: $($nestedWithParentUp.Stdout)"; Write-Host "NESTED WITH PARENT STDERR: $($nestedWithParentUp.Stderr)" }
+    Assert-True ($nestedWithParentUp.ExitCode -eq 0) "Nested-owned (with parent) upgrade exits 0"
+    Assert-True ((Test-Path -LiteralPath (Join-Path $nestedWithParentRoot "share\blood\skill\references\std.md")) -and ([System.IO.File]::ReadAllText((Join-Path $nestedWithParentRoot "share\blood\skill\references\std.md")) -eq "std-ref-v2`n")) "Nested-owned (with parent) upgrade preserves newly installed share\blood\skill\references\std.md"
+    Assert-True (-not (Test-Path -LiteralPath $nestedSiblingDir)) "Nested-owned (with parent) upgrade still retires share\blood\skill-old sibling"
+
+    $nestedNoParentRoot = Join-Path $WorkDir "install-nested-owned-no-parent"
+    Assert-True ((Invoke-PwshSubprocess -Arguments @("-File", $installScript, "-ArchivePath", $pkg1.ArchivePath, "-ChecksumsPath", $pkg1.ChecksumsPath, "-InstallRoot", $nestedNoParentRoot, "-NoPathUpdate", "-SkipDoctor")).ExitCode -eq 0) "Nested-owned (without parent) base install exits 0"
+    $nestedNoParentMp = Join-Path $nestedNoParentRoot ".blood-install-manifest.json"
+    $nestedNoParentM = [System.IO.File]::ReadAllText($nestedNoParentMp) | ConvertFrom-Json
+    $nestedNoParentM.owned_dirs = @($nestedNoParentM.owned_dirs) + @("SHARE\BLOOD\SKILL\REFERENCES")
+    [System.IO.File]::WriteAllText($nestedNoParentMp, ($nestedNoParentM | ConvertTo-Json -Depth 4), $utf8NoBom3048)
+    $nestedNoParentUp = Invoke-PwshSubprocess -Arguments @("-File", $installScript, "-ArchivePath", $extrasRefZip2, "-ChecksumsPath", $extrasRefSums2, "-InstallRoot", $nestedNoParentRoot, "-NoPathUpdate", "-SkipDoctor")
+    if ($nestedNoParentUp.ExitCode -ne 0) { Write-Host "NESTED NO PARENT STDOUT: $($nestedNoParentUp.Stdout)"; Write-Host "NESTED NO PARENT STDERR: $($nestedNoParentUp.Stderr)" }
+    Assert-True ($nestedNoParentUp.ExitCode -eq 0) "Nested-owned (without parent) upgrade exits 0"
+    Assert-True ((Test-Path -LiteralPath (Join-Path $nestedNoParentRoot "share\blood\skill\references\std.md")) -and ([System.IO.File]::ReadAllText((Join-Path $nestedNoParentRoot "share\blood\skill\references\std.md")) -eq "std-ref-v2`n")) "Nested-owned (without parent) upgrade preserves newly installed share\blood\skill\references\std.md"
+
+    # Regression (#3048 R2): invalid or non-Blood prior manifests are ignored before accepting
+    # ownership (leaving referenced directories intact), while a valid Blood manifest without
+    # schema_version is still accepted.
+    $badOwnRoot = Join-Path $WorkDir "install-invalid-prior-manifest"
+    $badOwnNotes = Join-Path $badOwnRoot "notes\keep.txt"
+    New-Item -ItemType Directory -Force -Path ([System.IO.Path]::GetDirectoryName($badOwnNotes)) | Out-Null
+    [System.IO.File]::WriteAllText($badOwnNotes, "keep-notes`n")
+    $badOwnMp = Join-Path $badOwnRoot ".blood-install-manifest.json"
+    foreach ($badOwnCase in @(
+        @{ Label = "wrong-product"; Json = '{"schema_version":1,"product":"other","path_updated":true,"owned_files":["notes\\keep.txt"],"owned_dirs":["notes"]}' },
+        @{ Label = "missing-product"; Json = '{"schema_version":1,"owned_dirs":["notes"]}' },
+        @{ Label = "array-product"; Json = '{"schema_version":1,"product":["blood"],"owned_dirs":["notes"]}' },
+        @{ Label = "array-root"; Json = '[{"schema_version":1,"product":"blood","owned_dirs":["notes"]}]' },
+        @{ Label = "null-root"; Json = 'null' },
+        @{ Label = "scalar-root"; Json = '123' },
+        @{ Label = "malformed-json"; Json = '{"product":"blood","owned_dirs":["notes"' }
+    )) {
+        [System.IO.File]::WriteAllText($badOwnMp, $badOwnCase.Json, $utf8NoBom3048)
+        $badOwnRun = Invoke-PwshSubprocess -Arguments @("-File", $installScript, "-ArchivePath", $pkg2.ArchivePath, "-ChecksumsPath", $pkg2.ChecksumsPath, "-InstallRoot", $badOwnRoot, "-NoPathUpdate", "-SkipDoctor")
+        $badOwnOut = ConvertTo-NormalizedProcessOutput ($badOwnRun.Stdout + " " + $badOwnRun.Stderr)
+        if ($badOwnRun.ExitCode -ne 0) { Write-Host "BAD MANIFEST $($badOwnCase.Label) OUT: $badOwnOut" }
+        Assert-True ($badOwnRun.ExitCode -eq 0 -and ($badOwnOut -match 'Ignoring (unreadable )?prior manifest')) "Install ignores invalid prior manifest ($($badOwnCase.Label)) with warning"
+        Assert-True ((Test-Path -LiteralPath $badOwnNotes) -and ([System.IO.File]::ReadAllText($badOwnNotes) -eq "keep-notes`n")) "Invalid prior manifest ($($badOwnCase.Label)) leaves notes directory intact"
+        $badOwnAfter = [System.IO.File]::ReadAllText($badOwnMp) | ConvertFrom-Json
+        Assert-True (($badOwnAfter.product -eq "blood") -and (-not (@($badOwnAfter.owned_dirs) -contains "notes")) -and ($badOwnAfter.path_updated -eq $false)) "Invalid prior manifest ($($badOwnCase.Label)) does not transfer ownership or path_updated"
+    }
+    $legacyDropDir = Join-Path $badOwnRoot "legacy-drop"
+    New-Item -ItemType Directory -Force -Path $legacyDropDir | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $legacyDropDir "old.txt"), "old`n")
+    [System.IO.File]::WriteAllText($badOwnMp, '{"product":"blood","owned_dirs":["legacy-drop"]}', $utf8NoBom3048)
+    $legacyOwnRun = Invoke-PwshSubprocess -Arguments @("-File", $installScript, "-ArchivePath", $pkg2.ArchivePath, "-ChecksumsPath", $pkg2.ChecksumsPath, "-InstallRoot", $badOwnRoot, "-NoPathUpdate", "-SkipDoctor")
+    Assert-True ($legacyOwnRun.ExitCode -eq 0 -and -not (Test-Path -LiteralPath $legacyDropDir)) "Valid prior Blood manifest without schema_version is still accepted for orphan cleanup"
+
+    # Regression (#3048 R2): near-MAX_PATH prior owned_dirs whose tombstone exceeds 260 chars
+    # retires cleanly without PathTooLongException in Windows PowerShell 5.1 (LongPathsEnabled=0).
+    $longOwnRoot = Join-Path $WorkDir "long-own"
+    Assert-True ((Invoke-PwshSubprocess -Arguments @("-File", $installScript, "-ArchivePath", $pkg1.ArchivePath, "-ChecksumsPath", $pkg1.ChecksumsPath, "-InstallRoot", $longOwnRoot, "-NoPathUpdate", "-SkipDoctor")).ExitCode -eq 0) "Near-MAX_PATH orphan base install exits 0"
+    $longNeed = 238 - $longOwnRoot.Length - 2
+    if ($longNeed -gt 20 -and $longNeed -le 220) {
+        $seg1Len = [int]($longNeed / 2)
+        $seg2Len = $longNeed - $seg1Len
+        $longRel = ("a" * $seg1Len) + "\" + ("b" * $seg2Len)
+        $longFull = Join-Path $longOwnRoot $longRel
+        $longFullExt = ConvertTo-BloodExtendedPath -Path $longFull
+        [void][System.IO.Directory]::CreateDirectory($longFullExt)
+        [System.IO.File]::WriteAllText(($longFullExt + "\f.txt"), "deep`n")
+        $longMp = Join-Path $longOwnRoot ".blood-install-manifest.json"
+        $longM = [System.IO.File]::ReadAllText($longMp) | ConvertFrom-Json
+        $longM.owned_dirs = @($longM.owned_dirs) + @($longRel)
+        [System.IO.File]::WriteAllText($longMp, ($longM | ConvertTo-Json -Depth 4), $utf8NoBom3048)
+        $longUp = Invoke-PwshSubprocess -Arguments @("-File", $installScript, "-ArchivePath", $pkg2.ArchivePath, "-ChecksumsPath", $pkg2.ChecksumsPath, "-InstallRoot", $longOwnRoot, "-NoPathUpdate", "-SkipDoctor")
+        if ($longUp.ExitCode -ne 0) { Write-Host "LONG OWN STDOUT: $($longUp.Stdout)"; Write-Host "LONG OWN STDERR: $($longUp.Stderr)" }
+        Assert-True ($longUp.ExitCode -eq 0 -and ($null -eq (Get-BloodAttributesOrNull -Path $longFullExt))) "Near-MAX_PATH orphan dir ($($longFull.Length) chars) whose tombstone exceeds 260 chars retires cleanly"
+    }
+
+    # Regression (#3048 R2): deferred directory tombstones outside share\blood\ go into
+    # owned_dirs (not owned_tombstones) so uninstall.ps1 removes them as directories instead
+    # of failing Assert-BloodPathNotUnexpectedDirectory, while share\blood\ stays in owned_tombstones.
+    $deferTombRoot = Join-Path $WorkDir "install-defer-dir-tombstone"
+    Assert-True ((Invoke-PwshSubprocess -Arguments @("-File", $installScript, "-ArchivePath", $pkg1.ArchivePath, "-ChecksumsPath", $pkg1.ChecksumsPath, "-InstallRoot", $deferTombRoot, "-NoPathUpdate", "-SkipDoctor")).ExitCode -eq 0) "Deferred dir-tombstone base install exits 0"
+    foreach ($dtRel in @("extra\old-out", "share\blood-other\old-sib", "share\blood\old-in")) {
+        $dtDir = Join-Path $deferTombRoot $dtRel
+        New-Item -ItemType Directory -Force -Path $dtDir | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $dtDir "f.txt"), "locked`n")
+    }
+    $deferTombMp = Join-Path $deferTombRoot ".blood-install-manifest.json"
+    $deferTombM = [System.IO.File]::ReadAllText($deferTombMp) | ConvertFrom-Json
+    $deferTombM.owned_dirs = @($deferTombM.owned_dirs) + @("extra\old-out", "share\blood-other\old-sib", "share\blood\old-in")
+    [System.IO.File]::WriteAllText($deferTombMp, ($deferTombM | ConvertTo-Json -Depth 4), $utf8NoBom3048)
+    $deferDriver = Join-Path $WorkDir "defer-dir-tombstone-driver.ps1"
+    $deferDriverSrc = @'
+param([string]$ScriptPath, [string]$ZipPath, [string]$SumsPath, [string]$TargetRoot)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+. $ScriptPath
+if ([string]::IsNullOrWhiteSpace($ZipPath) -or [string]::IsNullOrWhiteSpace($SumsPath) -or [string]::IsNullOrWhiteSpace($TargetRoot)) {
+    throw "defer-dir-tombstone driver requires non-empty ZipPath, SumsPath, and TargetRoot."
+}
+$script:OrigRemoveBloodPathForce = (Get-Item function:Remove-BloodPathForce).ScriptBlock
+function Remove-BloodPathForce {
+    param([Parameter(Mandatory = $true)][string]$Root, [AllowNull()][AllowEmptyString()][string]$Path)
+    if ($null -ne $Path -and $Path -match '\\\.(old-out|old-sib|old-in)\.old-') {
+        throw (New-Object System.IO.IOException "simulated locked tombstone: $Path")
+    }
+    & $script:OrigRemoveBloodPathForce -Root $Root -Path $Path
+}
+[void](Invoke-BloodInstall -ArchivePath $ZipPath -ChecksumsPath $SumsPath -InstallRoot $TargetRoot -NoPathUpdate -SkipDoctor)
+'@
+    [System.IO.File]::WriteAllText($deferDriver, $deferDriverSrc, $utf8NoBom3048)
+    $deferUp = Invoke-PwshSubprocess -Arguments @("-File", $deferDriver, "-ScriptPath", $installScript, "-ZipPath", $pkg2.ArchivePath, "-SumsPath", $pkg2.ChecksumsPath, "-TargetRoot", $deferTombRoot)
+    if ($deferUp.ExitCode -ne 0) { Write-Host "DEFER TOMB STDOUT: $($deferUp.Stdout)"; Write-Host "DEFER TOMB STDERR: $($deferUp.Stderr)" }
+    Assert-True ($deferUp.ExitCode -eq 0) "Upgrade with deferred directory tombstones exits 0"
+    $deferAfterM = [System.IO.File]::ReadAllText($deferTombMp) | ConvertFrom-Json
+    $deferAfterDirs = @($deferAfterM.owned_dirs)
+    $deferAfterTombs = @($deferAfterM.owned_tombstones)
+    Assert-True ((@($deferAfterDirs | Where-Object { $_ -like 'extra\.old-out.old-*' }).Count -eq 1) -and (@($deferAfterTombs | Where-Object { $_ -like 'extra\.old-out.old-*' }).Count -eq 0)) "Deferred dir tombstone under extra\ is recorded in owned_dirs, not owned_tombstones"
+    Assert-True ((@($deferAfterDirs | Where-Object { $_ -like 'share\blood-other\.old-sib.old-*' }).Count -eq 1) -and (@($deferAfterTombs | Where-Object { $_ -like 'share\blood-other\.old-sib.old-*' }).Count -eq 0)) "Deferred dir tombstone under share\blood-other\ is recorded in owned_dirs, not owned_tombstones"
+    Assert-True ((@($deferAfterTombs | Where-Object { $_ -like 'share\blood\.old-in.old-*' }).Count -eq 1) -and (@($deferAfterDirs | Where-Object { $_ -like 'share\blood\.old-in.old-*' }).Count -eq 0)) "Deferred dir tombstone under share\blood\ stays in owned_tombstones"
+    $deferUn = Invoke-PwshSubprocess -Arguments @("-File", (Join-Path $deferTombRoot "uninstall.ps1"), "-InstallRoot", $deferTombRoot, "-NoPathUpdate")
+    if ($deferUn.ExitCode -ne 0) { Write-Host "DEFER UNINSTALL STDOUT: $($deferUn.Stdout)"; Write-Host "DEFER UNINSTALL STDERR: $($deferUn.Stderr)" }
+    Assert-True ($deferUn.ExitCode -eq 0) "Uninstall succeeds after deferred directory tombstones outside share\blood\"
+    Assert-True ((@(Get-ChildItem -LiteralPath (Join-Path $deferTombRoot "extra") -Force -ErrorAction SilentlyContinue).Count -eq 0) -and (@(Get-ChildItem -LiteralPath (Join-Path $deferTombRoot "share\blood-other") -Force -ErrorAction SilentlyContinue).Count -eq 0) -and (-not (Test-Path -LiteralPath (Join-Path $deferTombRoot "share\blood")))) "Uninstall removed all three deferred directory tombstones"
 
     # Partial drop: archive with skill only drops migrations and keeps updated skill
     $skillOnlyDist = Join-Path $WorkDir "dist-skill-only"
