@@ -570,6 +570,74 @@ static bool verify_shader_fixes(void) {
         }
     }
 
+    // 4. Exterior-only drop shadow: translucent and clear-fill quads keep flat, unshadowed
+    //    interiors (including the first pixel inside the edge, with no dither or dark inner ring)
+    //    while still casting shadow outside the box.
+    {
+        QuadInst qs[2];
+        qs[0] = quad(0, 0, 128, 64, 0.6f, 0.6f, 0.6f);
+        qs[0].radii = (blood_f16x4){ 0, 0, 0, 0 };
+        qs[1] = quad(24, 12, 80, 40, 0, 0, 0);
+        qs[1].radii = (blood_f16x4){ 10, 10, 10, 10 };
+        qs[1].fill = (blood_f16x4){
+            (_Float16)0.2f, (_Float16)0.2f, (_Float16)0.2f, (_Float16)0.2f
+        };
+        bool r0 = ui_metal_render_frame(m, qs, 2, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+            NULL, 0, NULL, 0, NULL, 0, 0, UI_METAL_FRAME_OFFSCREEN) > 0
+            && ui_metal_read_pixels(m, &px[0][0][0], sizeof(px)) == sizeof(px);
+        uint8_t ref_bg = px[32][2][0];
+        uint8_t ref_in = px[32][64][0];
+
+        qs[1].shadow = (blood_f16x4){ 12, 0, 0, (_Float16)0.6f };
+        bool r1 = ui_metal_render_frame(m, qs, 2, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+            NULL, 0, NULL, 0, NULL, 0, 0, UI_METAL_FRAME_OFFSCREEN) > 0
+            && ui_metal_read_pixels(m, &px[0][0][0], sizeof(px)) == sizeof(px);
+        uint8_t sh_out = px[32][22][0];
+        uint8_t sh_edge = px[32][24][0];
+        uint8_t sh_mid = px[32][64][0];
+        // (26.5, 15.5) sits at d = hypot(7.5, 6.5) - 10 = -0.0753 (fill_cov = 0.5753).
+        uint8_t sh_corner = px[15][26][0];
+        bool in_flat = true;
+        for (int y = 22; y < 42; y++) {
+            for (int x = 24; x < 104; x++) {
+                if (px[y][x][0] != ref_in) in_flat = false;
+            }
+        }
+
+        // Clear-fill shadow caster (used behind shadowed gradient quads).
+        qs[1].fill = (blood_f16x4){ 0, 0, 0, 0 };
+        bool r2 = ui_metal_render_frame(m, qs, 2, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+            NULL, 0, NULL, 0, NULL, 0, 0, UI_METAL_FRAME_OFFSCREEN) > 0
+            && ui_metal_read_pixels(m, &px[0][0][0], sizeof(px)) == sizeof(px);
+        uint8_t clr_out = px[32][22][0];
+        uint8_t clr_edge = px[32][24][0];
+        uint8_t clr_mid = px[32][64][0];
+
+        // Sharp translucent rect (half-open fill_cov == 0/1 boundary at x = 24).
+        qs[1].radii = (blood_f16x4){ 0, 0, 0, 0 };
+        qs[1].fill = (blood_f16x4){
+            (_Float16)0.2f, (_Float16)0.2f, (_Float16)0.2f, (_Float16)0.2f
+        };
+        bool r3 = ui_metal_render_frame(m, qs, 2, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+            NULL, 0, NULL, 0, NULL, 0, 0, UI_METAL_FRAME_OFFSCREEN) > 0
+            && ui_metal_read_pixels(m, &px[0][0][0], sizeof(px)) == sizeof(px);
+        uint8_t sharp_out = px[32][23][0];
+        uint8_t sharp_edge = px[32][24][0];
+
+        bool sh_ok = r0 && r1 && r2 && r3 && in_flat
+            && sh_edge == ref_in && sh_mid == ref_in && (int)sh_out + 20 < (int)ref_bg
+            && sh_corner > sh_out && sh_corner < ref_in
+            && clr_edge == ref_bg && clr_mid == ref_bg && (int)clr_out + 20 < (int)ref_bg
+            && sharp_edge == ref_in && (int)sharp_out + 20 < (int)ref_bg;
+        if (!sh_ok) {
+            printf("shader_fixes shadow fail: ref=%u/%u tr=%u/%u/%u/c%u flat=%d "
+                   "clr=%u/%u/%u sharp=%u/%u\n",
+                ref_bg, ref_in, sh_out, sh_edge, sh_mid, sh_corner, in_flat,
+                clr_out, clr_edge, clr_mid, sharp_out, sharp_edge);
+            ok = false;
+        }
+    }
+
     ui_metal_destroy(m);
     return ok;
 }
