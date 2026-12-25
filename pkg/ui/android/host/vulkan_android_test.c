@@ -2867,6 +2867,41 @@ static int run_renderer_tests(void) {
     CHECK(vk_pick_vb_memory_type(&mp, 0x7u) == 1u);
     CHECK(vk_pick_vb_memory_type(&mp, 0x5u) == UINT32_MAX);
 
+    // Exhaustive binary16 -> binary32 unpack check (signed zero, subnormals, normals, inf, NaN).
+    uint32_t f16_mismatches = 0u;
+    for (uint32_t base_h = 0u; base_h < 65536u; base_h += 4u) {
+        uint16_t in[4] = {
+            (uint16_t)base_h, (uint16_t)(base_h + 1u),
+            (uint16_t)(base_h + 2u), (uint16_t)(base_h + 3u),
+        };
+        blood_f16x4 packed;
+        memcpy(&packed, in, sizeof(packed));
+        float got[4];
+        vk_unpack_f16x4(got, &packed);
+        for (uint32_t k = 0u; k < 4u; k++) {
+            uint16_t h = in[k];
+            uint32_t sign = (uint32_t)(h & 0x8000u) << 16u;
+            uint32_t exp = (uint32_t)(h >> 10u) & 0x1Fu;
+            uint32_t mant = (uint32_t)(h & 0x03FFu);
+            uint32_t want_bits = 0u;
+            if (exp == 0u) {
+                if (mant == 0u) {
+                    want_bits = sign;
+                } else {
+                    uint32_t fexp = 127u - 14u;
+                    while ((mant & 0x0400u) == 0u) { mant <<= 1u; fexp--; }
+                    want_bits = sign | (fexp << 23u) | ((mant & 0x03FFu) << 13u);
+                }
+            } else if (exp != 0x1Fu) {
+                want_bits = sign | ((exp + (127u - 15u)) << 23u) | (mant << 13u);
+            }
+            uint32_t got_bits = 0u;
+            memcpy(&got_bits, &got[k], sizeof(got_bits));
+            if (got_bits != want_bits) f16_mismatches++;
+        }
+    }
+    CHECK(f16_mismatches == 0u);
+
     // Grow-only scratch rejects overflow without discarding the existing buffer.
     size_t sc_cap = 0u;
     void *sc = vk_grow_scratch(NULL, &sc_cap, 4u, 8u, 128u);

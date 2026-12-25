@@ -41,6 +41,10 @@
 #include <string.h>
 #include <time.h>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #if defined(__ANDROID__)
 #include <android/log.h>
 #endif
@@ -354,6 +358,19 @@ static uint64_t vk_elapsed_us(struct timespec t0, struct timespec t1) {
     return us == 0uLL ? 1uLL : us;
 }
 
+#if defined(__aarch64__)
+// Baseline ARMv8.0-A NEON fcvtl unpacks four IEEE-754 binary16 lanes (including
+// subnormals and signed zero) without `__gnu_h2f_ieee`; mask non-finite lanes
+// (all exponent bits set) to +0.0f to match the scalar path.
+static void vk_unpack_f16x4(float out[4], const blood_f16x4 *src) {
+    uint16x4_t raw;
+    memcpy(&raw, src, sizeof(raw));
+    float32x4_t f = vcvt_f32_f16(vreinterpret_f16_u16(raw));
+    uint32x4_t exp_mask = vdupq_n_u32(0x7F800000u);
+    uint32x4_t finite = vcltq_u32(vandq_u32(vreinterpretq_u32_f32(f), exp_mask), exp_mask);
+    vst1q_f32(out, vbslq_f32(finite, f, vdupq_n_f32(0.0f)));
+}
+#else
 // Portable IEEE-754 binary16 -> binary32 bit unpack (no soft-float `__gnu_h2f_ieee`).
 static float blood_vk_f16_to_f32(uint16_t h) {
     uint32_t sign = (uint32_t)(h & 0x8000u) << 16u;
@@ -386,6 +403,7 @@ static void vk_unpack_f16x4(float out[4], const blood_f16x4 *src) {
         out[i] = isfinite(v) ? v : 0.0f;
     }
 }
+#endif
 
 static uint32_t vk_unpack_quads(
     VkQuadGpu *dst, const QuadInst *q, uint32_t nq, const ClipRect *clips, uint32_t fb_cn,
