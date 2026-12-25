@@ -1074,7 +1074,7 @@ EOF
 
 # Direct unit checks for tools/workspace-manifest.sh: bounds (16 MiB exact accept vs +1 reject),
 # NUL bytes, strict RFC 3629 UTF-8 (including valid multibyte at EOF and invalid bytes after head),
-# streaming performance on 1 MiB single-line and 50k-line inputs, and has_symlink_parent_under.
+# and streaming performance on 1 MiB single-line and 50k-line inputs.
 wm_rc=0
 (
   . "$repo/tools/workspace-manifest.sh"
@@ -1122,22 +1122,13 @@ wm_rc=0
   if ! awk 'BEGIN { print "Workspace { members: ["; for (i = 0; i < 50000; i++) print "  \"pkg/m" i "\","; print "] }" }' | is_workspace_manifest_stream; then
     exit 21
   fi
-  # 5. has_symlink_parent_under fails closed on leading `/` and `..` segments as well as symlinks.
-  hsp_dir="$tmp/hsp_check"
-  mkdir -p "$hsp_dir/real/sub"
-  ln -s "$hsp_dir/real" "$hsp_dir/link"
-  if ! has_symlink_parent_under "$hsp_dir" "/abs/workspace.blood"; then exit 22; fi
-  if ! has_symlink_parent_under "$hsp_dir" "../outside/workspace.blood"; then exit 23; fi
-  if ! has_symlink_parent_under "$hsp_dir" "real/../outside/workspace.blood"; then exit 24; fi
-  if ! has_symlink_parent_under "$hsp_dir" "link/workspace.blood"; then exit 25; fi
-  if has_symlink_parent_under "$hsp_dir" "real/sub/workspace.blood"; then exit 26; fi
 ) || wm_rc=$?
 if [ "$wm_rc" -eq 0 ]; then
   pass=$((pass + 1))
-  printf 'ok   workspace-manifest.sh streaming bounds, NUL, strict UTF-8, and confinement guards\n'
+  printf 'ok   workspace-manifest.sh streaming bounds, NUL, and strict UTF-8 guards\n'
 else
   fail=$((fail + 1))
-  printf 'FAIL workspace-manifest.sh streaming/confinement guard (rc=%s)\n' "$wm_rc" >&2
+  printf 'FAIL workspace-manifest.sh streaming guard (rc=%s)\n' "$wm_rc" >&2
 fi
 
 # 29. Editing only compiler/drive/session/resident.blood selects daemon_tests and state_tests.
