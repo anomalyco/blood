@@ -2271,6 +2271,24 @@ check_select r42_tape "std/tape/shrink_tests.blood stays direct" HEAD~1 HEAD 0 <
 std/tape/shrink_tests.blood
 EOF
 
+# 42a2. Editing std/sys/pal/win/net/datagram.blood also selects std/os/net_tests.blood.
+init_repo r42_win_dgram
+put_file r42_win_dgram std/sys/pal/win/net/datagram.blood 'fn d() -> u32 { 1 }'
+put_file r42_win_dgram std/sys/pal/win/net_tests.blood 'test "wn" {}'
+put_file r42_win_dgram std/os/net_tests.blood 'test "on" {}'
+commit_all r42_win_dgram base
+put_file r42_win_dgram std/sys/pal/win/net/datagram.blood 'fn d() -> u32 { 2 }'
+commit_all r42_win_dgram edit-win-dgram
+check_select r42_win_dgram "win datagram selects OS and Windows net tests" HEAD~1 HEAD 0 <<'EOF'
+std/os/net_tests.blood
+std/sys/pal/win/net_tests.blood
+EOF
+put_file r42_win_dgram std/sys/pal/win/net_tests.blood 'test "wn2" {}'
+commit_all r42_win_dgram edit-win-net-test
+check_select r42_win_dgram "win/net_tests.blood edit stays direct-only" HEAD~1 HEAD 0 <<'EOF'
+std/sys/pal/win/net_tests.blood
+EOF
+
 # 42b. Editing each scalpel subject selects scalpel_tests.blood without suppressing sibling tests;
 # the guide arm keeps its targets; unrelated compiler/drive files do not select scalpel_tests.blood.
 init_repo r44
