@@ -1,0 +1,490 @@
+/// Clang-free shard-receipt re-render check gated by `BLOOD_VERIFY_INCREMENTAL=1`.
+///
+/// On every surviving receipt hit in `emit_receipt_prepare_partial_with`, re-renders the shard's IR
+/// (without invoking clang), verifies `bytes_hex` against the rendered IR, and compares the cached
+/// receipt's `obj_name` (including portable `b*.o` backing names and sanitizer-stripped `plain_cc`
+/// for `RtShard` and `EntryShard`) and `glue_blob` against the freshly rendered output. On any
+/// mismatch, writes a private `0700` `quarantine-<pid>-<nonce>` bundle under `objs_dir` (with `0600`
+/// `O_CREAT | O_EXCL | O_NOFOLLOW` files) and fails with `EmitFault.ReuseConflict` without deleting
+/// the cached receipt or changing any cache key or `ObjReceipt` wire format.
+///
+/// Distinct from `BLOOD_VERIFY=1` (which activates `emit_receipt_oracle` and bypasses receipt reads
+/// and writes as a cold oracle; when both are set, `emit_receipt_oracle` wins so zero hits are
+/// checked and `emit_receipt_prepare_partial_with` is skipped). This is a temporary bridge hook on
+/// the current receipt path, to be deleted alongside it and reconciled into one verify knob and one
+/// total cold switch with no compatibility alias.
+namespace blood.emit
+
+priv const VERIFY_INCREMENTAL_ENV: str = "BLOOD_VERIFY_INCREMENTAL"
+priv const MAX_QUARANTINE_SHARDS: u64 = 16
+priv const MAX_QUARANTINE_ATTEMPTS: u64 = 64
+
+@derive(Copy, Eq)
+priv enum QuarantinePayload {
+    Saved
+    Omitted
+}
+
+priv struct ReceiptVerifyMismatch {
+    priv index: u64
+    priv kind: ShardKind
+    priv shard_name: str
+    priv spec_digest: blood.Hash
+    priv held_obj_name: str
+    priv expected_obj_name: str
+    priv held_obj_len: u64
+    priv held_obj_cas: blood.Hash
+    priv fresh_bytes_hex: str
+    priv fresh_ir_len: u64
+    priv held_glue: Option<blood.Hash>
+    priv fresh_glue: Option<blood.Hash>
+    priv glue_in_step: bool
+    priv obj_matches: bool
+    priv glue_matches: bool
+    priv payload: QuarantinePayload
+    priv fresh_ir: str
+    priv fresh_glue_frame: Option<Vec<u8>>
+}
+
+/// Whether `BLOOD_VERIFY_INCREMENTAL=1` is enabled for this process.
+priv fn emit_receipt_verify_enabled() -> bool needs { std.os.Libc } {
+    blood.drive_core.env_is_one(VERIFY_INCREMENTAL_ENV)
+}
+
+/// Emit the zero-hit summary line when a partial build short-circuits or falls back cold before
+/// reusing any shard receipt.
+priv fn emit_receipt_verify_report_empty() needs { std.os.Libc } {
+    std.os.write_stderr("blood: verify-incremental verified=0 mismatched=0\n")
+}
+
+/// Snapshot each answered shard's `glue_blob` before `emit_receipt_merge_hit_glues` replaces
+/// function-shard hit receipts with `emit_receipt_fence_stub` (which strips `glue_blob`).
+priv fn emit_receipt_capture_hit_glues(answered: [Option<(ObjReceipt, str)>]) -> Vec<Option<blood.Hash>> {
+    let out: Vec<Option<blood.Hash>> = Vec.with_capacity(answered.len())
+    for slot in answered {
+        out.push(match slot {
+            .Some(hit) => hit.0.glue_blob
+            .None => .None
+        })
+    }
+    out
+}
+
+priv fn verify_shard_kind_label(kind: ShardKind) -> str {
+    match kind {
+        .FnShard => "fn:${obj_receipt_kind_bucket(kind)}"
+        .ConstShard { bucket } => "const:$bucket"
+        .GlueShard { bucket } => "glue:$bucket"
+        .RtShard => "rt"
+        .EntryShard => "entry"
+    }
+}
+
+priv fn verify_glue_label(glue: Option<blood.Hash>) -> str {
+    match glue {
+        .Some(hash) => blood.Hash.hex(hash)
+        .None => "none"
+    }
+}
+
+priv fn verify_glue_in_step(refs: [ParGlueRef], defs: [compiler.IrGlueDef]) -> bool {
+    if refs.len() != defs.len() { return false }
+    for index in 0..refs.len() {
+        if refs[index].sym != defs[index].sym { return false }
+    }
+    true
+}
+
+priv fn verify_expected_obj_name(
+    kind: ShardKind,
+    receipt: ObjReceipt,
+    fresh_hex: str,
+    inp: DirectEmitInput,
+    plain_cc: CcIdentity,
+    backing_spec: Option<BackingObjSpec>,
+) -> str {
+    if receipt.obj_name.starts_with("b") {
+        if backing_spec is .Some(spec) {
+            return backing_obj_name_with_spec(spec, inp.table.emitter, fresh_hex)
+        }
+    }
+    let use_plain = inp.sanitizer.is_enabled() && emit_shard_uses_plain_cc(kind)
+    emit_receipt_obj_name(use_plain, inp.cc, plain_cc, fresh_hex)
+}
+
+priv fn verify_mismatch_summary(entry: ReceiptVerifyMismatch) -> str {
+    let kind_label = verify_shard_kind_label(entry.kind)
+    let spec_hex = blood.Hash.hex(entry.spec_digest)
+    let held_glue = verify_glue_label(entry.held_glue)
+    let fresh_glue = if entry.glue_in_step {
+        verify_glue_label(entry.fresh_glue)
+    } else {
+        "out-of-step"
+    }
+    "shard=${entry.shard_name} index=${entry.index} kind=$kind_label spec=$spec_hex held_obj=${entry.held_obj_name} expected_obj=${entry.expected_obj_name} held_glue=$held_glue expected_glue=$fresh_glue"
+}
+
+priv fn verify_format_report(
+    scope: blood.Hash,
+    target: str,
+    verified: u64,
+    mismatches: [ReceiptVerifyMismatch],
+) -> str {
+    let saved_count: u64 = 0
+    for entry in mismatches {
+        if entry.payload is .Saved { saved_count += 1 }
+    }
+    let out = ""
+    out.push("BLOOD_VERIFY_INCREMENTAL=1 shard-receipt mismatch report\n")
+    out.push("note=ObjReceipt stores obj_name, obj_len, obj_cas, and glue_blob rather than prior IR text; only fresh IR is saved alongside held metadata/frames.\n")
+    out.push("scope=${blood.Hash.hex(scope)}\n")
+    out.push("target=$target\n")
+    out.push("verified=$verified\n")
+    out.push("mismatched=${mismatches.len()}\n")
+    out.push("saved_shards=$saved_count\n")
+    for entry in mismatches {
+        let payload_label = match entry.payload {
+            .Saved => "saved"
+            .Omitted => "omitted"
+        }
+        let reason = if !entry.obj_matches && !entry.glue_matches {
+            "obj_name,glue_blob"
+        } else if !entry.obj_matches {
+            "obj_name"
+        } else {
+            "glue_blob"
+        }
+        out.push("\n[mismatch ${entry.index}]\n")
+        out.push("reason=$reason\n")
+        out.push("payload=$payload_label\n")
+        out.push("shard=${entry.shard_name}\n")
+        out.push("kind=${verify_shard_kind_label(entry.kind)}\n")
+        out.push("spec_digest=${blood.Hash.hex(entry.spec_digest)}\n")
+        out.push("held_obj_name=${entry.held_obj_name}\n")
+        out.push("expected_obj_name=${entry.expected_obj_name}\n")
+        out.push("held_obj_len=${entry.held_obj_len}\n")
+        out.push("held_obj_cas=${blood.Hash.hex(entry.held_obj_cas)}\n")
+        out.push("fresh_bytes_hex=${entry.fresh_bytes_hex}\n")
+        out.push("fresh_ir_len=${entry.fresh_ir_len}\n")
+        out.push("held_glue_blob=${verify_glue_label(entry.held_glue)}\n")
+        out.push("fresh_glue_blob=${verify_glue_label(entry.fresh_glue)}\n")
+        out.push("fresh_glue_in_step=${entry.glue_in_step}\n")
+    }
+    out
+}
+
+priv fn verify_write_quarantine_file(dir_fd: std.os.DirFd, leaf: str, bytes: [u8]) -> Result<(), str> needs { std.os.Libc } {
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
+    let file_fd = try {
+        dir_fd.open_at_bytes(leaf, flags, 0o600)?
+    } catch {
+        std.os.Errno { code } => return .Err("open $leaf: ${io_errno_text(code)}")
+    }
+    if bytes.len() > 0 {
+        let write_error: Option<i32> = try {
+            std.os.write_all(file_fd, bytes)?
+            .None
+        } catch {
+            std.os.Errno { code } => .Some(code)
+        }
+        if write_error is .Some(code) {
+            std.os.close_quiet(move file_fd)
+            dir_fd.unlink_at(leaf, 0) ?? ()
+            return .Err("write $leaf: ${io_errno_text(code)}")
+        }
+    }
+    try {
+        std.os.close(move file_fd)?
+        .Ok(())
+    } catch {
+        std.os.Errno { code } => {
+            dir_fd.unlink_at(leaf, 0) ?? ()
+            .Err("close $leaf: ${io_errno_text(code)}")
+        }
+    }
+}
+
+priv fn verify_mkdir_quarantine(objs_fd: std.os.DirFd) -> Result<str, str> needs { std.os.Libc } {
+    let pid = std.os.current_pid()
+    let nonce = std.rt.temp_nonce((pid & 0x7fff_ffff).to_i32(), "verify-inc")
+    for attempt in 0..MAX_QUARANTINE_ATTEMPTS {
+        let leaf = "quarantine-$pid-${std.u64.wrapping_add(nonce, attempt)}"
+        let created: Result<bool, i32> = try {
+            objs_fd.mkdir_at_bytes(leaf, 0o700)?
+            .Ok(true)
+        } catch {
+            std.os.Errno { code } => if code == std.os.EEXIST { .Ok(false) } else { .Err(code) }
+        }
+        match created {
+            .Ok(false) => continue
+            .Ok(true) => return .Ok(leaf)
+            .Err(code) => return .Err("mkdir $leaf: ${io_errno_text(code)}")
+        }
+    }
+    .Err("exhausted quarantine directory names")
+}
+
+priv fn verify_write_held_frames(
+    bundle_fd: std.os.DirFd,
+    receipts: ObjectReceipts,
+    scope: blood.Hash,
+    mismatches: [ReceiptVerifyMismatch],
+) -> Result<(), str> needs { std.os.Libc } {
+    let .Some(receipt_fd) = obj_receipt_open_dir(receipts) else { return .Ok(()) }
+    defer std.os.DirFd.close_quiet(move receipt_fd)
+    for entry in mismatches {
+        if !(entry.payload is .Saved) { continue }
+        let receipt_key = obj_receipt_key(scope, entry.kind, entry.spec_digest)
+        if obj_receipt_read_frame_at(receipt_fd, receipt_key) is .Some(frame) {
+            if verify_write_quarantine_file(bundle_fd, "shard-${entry.index}.held.k2r", frame.view_of()) is .Err(reason) {
+                return .Err(reason)
+            }
+        }
+        if !entry.glue_matches {
+            if entry.held_glue is .Some(held_key) {
+                if obj_receipt_read_bounded_at(receipt_fd, obj_receipt_glue_leaf(held_key), OBJ_RECEIPT_MAX_BYTES) is .Some(frame) {
+                    if verify_write_quarantine_file(bundle_fd, "shard-${entry.index}.held.k2g", frame.view_of()) is .Err(reason) {
+                        return .Err(reason)
+                    }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Write a private quarantine bundle under `objs_dir` without following symlinks. Returns the
+/// created bundle path, or an error description when quarantine persistence fails (callers still
+/// fail the build with `EmitFault.ReuseConflict`).
+priv fn verify_write_quarantine(
+    objs_dir: str,
+    receipts: ObjectReceipts,
+    scope: blood.Hash,
+    target: str,
+    verified: u64,
+    mismatches: [ReceiptVerifyMismatch],
+) -> Result<str, str> needs { std.os.Libc } {
+    if std.os.target() is .Wasm { return .Err("unsupported on wasm") }
+    let objs_fd = try {
+        emit_open_real_dir(objs_dir)?
+    } catch {
+        EmitFault.BodyGap { reason, .. } => return .Err(reason)
+        EmitFault.StoreIo { code, .. } => return .Err("open objs_dir: ${io_errno_text(code)}")
+        _ => return .Err("open objs_dir failed")
+    }
+    defer std.os.DirFd.close_quiet(move objs_fd)
+    let leaf = match verify_mkdir_quarantine(objs_fd) {
+        .Ok(name) => name
+        .Err(reason) => return .Err(reason)
+    }
+    let bundle_fd = try {
+        objs_fd.open_dir_at_nofollow(leaf)?
+    } catch {
+        std.os.Errno { code } => return .Err("open $leaf: ${io_errno_text(code)}")
+    }
+    defer std.os.DirFd.close_quiet(move bundle_fd)
+    let stat = try {
+        bundle_fd.borrow().fstat()?
+    } catch {
+        std.os.Errno { code } => return .Err("stat $leaf: ${io_errno_text(code)}")
+    }
+    if !(std.sys.stat_meta(stat).kind is .Dir) {
+        return .Err("$leaf is not a directory")
+    }
+    let bundle_path = std.path.join_in(std.path.host_flavor(), emit_trim_slash(objs_dir), leaf)
+    let report = verify_format_report(scope, target, verified, mismatches)
+    if verify_write_quarantine_file(bundle_fd, "report.txt", report) is .Err(reason) {
+        return .Err("$bundle_path ($reason)")
+    }
+    for entry in mismatches {
+        if !(entry.payload is .Saved) { continue }
+        if verify_write_quarantine_file(bundle_fd, "shard-${entry.index}.fresh.ll", entry.fresh_ir) is .Err(reason) {
+            return .Err("$bundle_path ($reason)")
+        }
+        if !entry.glue_matches {
+            if entry.fresh_glue_frame is .Some(frame) {
+                if verify_write_quarantine_file(bundle_fd, "shard-${entry.index}.fresh.k2g", frame.view_of()) is .Err(reason) {
+                    return .Err("$bundle_path ($reason)")
+                }
+            }
+        }
+    }
+    if verify_write_held_frames(bundle_fd, receipts, scope, mismatches) is .Err(reason) {
+        return .Err("$bundle_path ($reason)")
+    }
+    .Ok(bundle_path)
+}
+
+/// Re-render every surviving receipt hit in `answered` (after `emit_receipt_render_missed` has
+/// consumed missed glue buckets from `pool`) and compare its derived object name and sealed glue
+/// bundle against the cached receipt. Returns the total number of checked hits (`verified`); on any
+/// mismatch, prints the report, writes a quarantine bundle, and fails with `EmitFault.ReuseConflict`
+/// (`held_len` is the cached `.o` byte length and `offered_len` is the freshly rendered IR byte
+/// length, since clang is not run).
+priv fn emit_receipt_verify_hits(
+    folded: ShardPlan,
+    mut inp: DirectEmitInput,
+    receipts: ObjectReceipts,
+    scope: blood.Hash,
+    eff_backing: Option<str>,
+    mut release_leaves: Option<ReleaseLeafPlan>,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    answered: [Option<(ObjReceipt, str)>],
+    hit_glues: [Option<blood.Hash>],
+    glue_specs: Map<u8, (blood.Hash, Vec<ParGlueRef>)>,
+    mut pool: GluePool,
+) -> u64 needs { std.os.Libc } fails { EmitFault } {
+    let hit_fn_idxs: Vec<u64> = []
+    let hit_total: u64 = 0
+    let count = std.num.min(folded.shards.len(), answered.len())
+    for index in 0..count {
+        if answered[index] is .Some {
+            hit_total += 1
+            if folded.shards[index].kind is .FnShard {
+                hit_fn_idxs.push(index)
+            }
+        }
+    }
+    if hit_total == 0 {
+        emit_receipt_verify_report_empty()
+        return 0
+    }
+
+    let rebuilt: Vec<DirectBuiltShard> = if hit_fn_idxs.len() == 0 {
+        []
+    } else {
+        emit_attach_missed_sources(folded.shards, hit_fn_idxs, mut inp.fn_units, mut release_leaves, sources)
+        emit_direct_run_fn_specs_borrowed(
+            inp.table, folded.shards, hit_fn_idxs, inp.fn_units, release_leaves,
+            inp.locate, inp.sanitizer, direct_emit_opt_mode(inp.cc), inp.workers,
+        )?
+    }
+    let rebuilt_at = Map.with_capacity<ShardBucket, u64>(rebuilt.len())
+    let glue_in_step: Vec<bool> = Vec.with_capacity(rebuilt.len())
+    let glue_bundles: Vec<ObjShardGlue> = Vec.with_capacity(rebuilt.len())
+    for index in 0..rebuilt.len() {
+        rebuilt_at.insert(rebuilt[index].bucket, index)
+        glue_in_step.push(verify_glue_in_step(rebuilt[index].glue_refs.view_of(), rebuilt[index].glue_defs.view_of()))
+        let refs = std.mem.replace<Vec<ParGlueRef>>(mut rebuilt[index].glue_refs, [])
+        let defs = std.mem.replace<Vec<compiler.IrGlueDef>>(mut rebuilt[index].glue_defs, [])
+        let support = std.mem.replace<ParGlueSupport>(mut rebuilt[index].glue_support, emit_glue_empty_support())
+        glue_bundles.push(ObjShardGlue { refs: move refs, defs: move defs, support: move support })
+    }
+    let sealed_glue = emit_receipt_seal_glue(glue_bundles.view_of())
+    emit_receipt_release_glue(mut glue_bundles, inp.workers)
+
+    let sanitized = inp.sanitizer.is_enabled()
+    let plain_cc = if sanitized { emit_cc_strip_sanitizer(inp.cc) } else { inp.cc.clone() }
+    let pgo_use = cc_is_pgo_use(inp.cc)
+    let backing_spec: Option<BackingObjSpec> = if !sanitized && !inp.remarks && !cc_is_profile(inp.cc) && !pgo_use && eff_backing is .Some {
+        let candidate = emit_backing_spec_from_cc(inp.cc, inp.purpose, inp.remarks)
+        if emit_backing_spec_eligible(candidate) { .Some(candidate) } else { .None }
+    } else {
+        .None
+    }
+
+    let render_state = ReceiptMissState { seen_fn_buckets: Set.new<ShardBucket>() }
+    let mismatches: Vec<ReceiptVerifyMismatch> = []
+    let verified: u64 = 0
+    for index in 0..count {
+        let .Some(hit) = answered[index] else { continue }
+        let receipt = hit.0
+        let kind = folded.shards[index].kind
+        let .Some((unit, _effective_digest)) = emit_receipt_render_one_miss(
+            kind, folded.shards[index].spec_digest, folded.target, inp,
+            rebuilt_at, mut rebuilt, glue_specs, mut pool, mut render_state,
+        )? else {
+            fail EmitFault.BodyGap {
+                item: receipt.name.clone(),
+                reason: "BLOOD_VERIFY_INCREMENTAL could not re-render cached shard hit",
+            }
+        }
+        let fresh_hex = emit_bytes_hex(unit.ir)
+        if unit.bytes_hex != fresh_hex {
+            fail EmitFault.StoreCorrupt { what: "unit bytes_hex mismatch: ${unit.name}", at: index }
+        }
+        let expected_obj_name = verify_expected_obj_name(kind, receipt, fresh_hex, inp, plain_cc, backing_spec)
+        let held_glue: Option<blood.Hash> = if kind is .GlueShard || index >= hit_glues.len() {
+            receipt.glue_blob
+        } else {
+            hit_glues[index]
+        }
+        let (fresh_glue, in_step, fresh_glue_frame): (Option<blood.Hash>, bool, Option<Vec<u8>>) = match kind {
+            .FnShard { bucket } => {
+                let .Some(at) = rebuilt_at.lookup(bucket) else {
+                    fail EmitFault.BodyGap {
+                        item: receipt.name.clone(),
+                        reason: "BLOOD_VERIFY_INCREMENTAL missing rebuilt function shard",
+                    }
+                }
+                let step_ok = glue_in_step[at]
+                let sealed = std.mem.replace<Option<(blood.Hash, Vec<u8>)>>(mut sealed_glue[at], .None)
+                match move sealed {
+                    .Some((key, frame)) => (.Some(key), step_ok, .Some(move frame))
+                    .None => (.None, step_ok, .None)
+                }
+            }
+            .ConstShard | .GlueShard | .RtShard | .EntryShard => (.None, true, .None)
+        }
+        let obj_matches = receipt.obj_name == expected_obj_name
+        let glue_matches = in_step && held_glue == fresh_glue
+        verified += 1
+        if obj_matches && glue_matches { continue }
+        let save_payload = mismatches.len() < MAX_QUARANTINE_SHARDS
+        let fresh_ir_len = unit.ir.len()
+        let EmittedUnit { ir, .. } = move unit
+        mismatches.push(ReceiptVerifyMismatch {
+            index,
+            kind,
+            shard_name: receipt.name.clone(),
+            spec_digest: receipt.spec_digest,
+            held_obj_name: receipt.obj_name.clone(),
+            expected_obj_name,
+            held_obj_len: receipt.obj_len,
+            held_obj_cas: receipt.obj_cas,
+            fresh_bytes_hex: fresh_hex,
+            fresh_ir_len,
+            held_glue,
+            fresh_glue,
+            glue_in_step: in_step,
+            obj_matches,
+            glue_matches,
+            payload: if save_payload { .Saved } else { .Omitted },
+            fresh_ir: if save_payload { move ir } else { "" },
+            fresh_glue_frame: if save_payload && !glue_matches { move fresh_glue_frame } else { .None },
+        })
+    }
+
+    if mismatches.len() == 0 {
+        std.os.write_stderr("blood: verify-incremental verified=$verified mismatched=0\n")
+        return verified
+    }
+
+    let shown = std.num.min(mismatches.len(), MAX_QUARANTINE_SHARDS)
+    for index in 0..shown {
+        std.os.write_stderr("blood: verify-incremental mismatch ${verify_mismatch_summary(mismatches[index])}\n")
+    }
+    if mismatches.len() > shown {
+        std.os.write_stderr("blood: verify-incremental ... and ${mismatches.len() - shown} more mismatch(es)\n")
+    }
+    let raw_bundle_label = match verify_write_quarantine(inp.objs_dir, receipts, scope, folded.target, verified, mismatches.view_of()) {
+        .Ok(bundle_path) => bundle_path
+        .Err(reason) => "unavailable ($reason)"
+    }
+    let bundle_label = std.text.replace(std.text.replace(raw_bundle_label, "\r", " "), "\n", " ")
+    std.os.write_stderr("blood: verify-incremental verified=$verified mismatched=${mismatches.len()} quarantine=$bundle_label\n")
+    let first = mismatches[0]
+    let expected_glue = if first.glue_in_step { verify_glue_label(first.fresh_glue) } else { "out-of-step" }
+    let detail = if !first.obj_matches && !first.glue_matches {
+        "${first.shard_name} (held obj ${first.held_obj_name}, expected ${first.expected_obj_name}; held glue ${verify_glue_label(first.held_glue)}, expected $expected_glue; quarantine $bundle_label)"
+    } else if !first.obj_matches {
+        "${first.shard_name} (held obj ${first.held_obj_name}, expected ${first.expected_obj_name}; quarantine $bundle_label)"
+    } else {
+        "${first.shard_name} (held glue ${verify_glue_label(first.held_glue)}, expected $expected_glue; quarantine $bundle_label)"
+    }
+    fail EmitFault.ReuseConflict {
+        unit: detail,
+        held_len: first.held_obj_len,
+        offered_len: first.fresh_ir_len,
+    }
+}
