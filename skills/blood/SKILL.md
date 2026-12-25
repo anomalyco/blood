@@ -98,7 +98,7 @@ tests: std.r#test.TempDir.with_prefix(str)->TempDir needs { std.sys.Env, std.sys
 
 ## Already Exists
 
-Add a `Dep` instead of reimplementing (`blood guide packages` says what each one does):
+Add a `Dep` instead of reimplementing (`blood guide packages`):
 
 - **Data:** `pkg/bsqlite` `pkg/sql` `pkg/pg` `pkg/kv` `pkg/parquet` `pkg/gguf` `pkg/git` `pkg/arrow` `pkg/bitmap` `pkg/cache` `pkg/graph` `pkg/redis` `pkg/sketch` `pkg/trie`
 - **Formats:** `pkg/csv` `pkg/toml` `pkg/yaml` `pkg/xml` `pkg/md` `pkg/pdf` `pkg/svg` `pkg/mermaid` `pkg/binfmt` `pkg/proto` `pkg/config` `pkg/cbor` `pkg/msgpack` `pkg/semver` `pkg/html`
@@ -111,7 +111,7 @@ Add a `Dep` instead of reimplementing (`blood guide packages` says what each one
 
 ## A project
 
-Needs **Clang 16+** (`$BLOOD_CC`); **macOS 15+** arm64, **Linux x86-64-v3**, or **Linux arm64** (optional archive). On Linux arm64, programs you build need Armv8.2 with dot product; `BLOOD_CPU=generic` drops that. Start: `blood new app && cd app && blood test`. Minimal manifest: `Package { name: "app" }`. Manifests, workspaces, `caps`, `std-store`: `blood guide packages`; C and `Ptr`: `blood guide ffi`; services and layers: `blood guide effects`.
+Needs **Clang 16+** (`$BLOOD_CC`); **macOS 15+** arm64, **Linux x86-64-v3**, or **Linux arm64** (optional archive; built binaries need Armv8.2 dotprod, `BLOOD_CPU=generic` drops it). Start: `blood new app && cd app && blood test`. Minimal: `Package { name: "app" }`. Manifests, workspaces, `caps`, `std-store`: `blood guide packages`; C/`Ptr`: `blood guide ffi`; services/layers: `blood guide effects`.
 
 ## Ownership
 
@@ -203,17 +203,17 @@ Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-
 ); [ $? -eq 0 ] && export PATH="$HOME/.local/blood:$PATH" && "$HOME/.local/blood/blood" --version
 ```
 
-Intel macOS is a cross-compilation target only. `blood guide` prints a
-canonical package, the workflow and the core laws on one screen.
+Intel macOS is cross-compile only. `blood guide` prints a minimal package, workflow and core laws.
 
 ## Where to read next
 
 | Need | Read |
 |---|---|
 | One topic, offline | `blood guide packages\|ffi\|effects\|bytes\|concurrency\|testing\|ui\|perf` |
-| A `std` function | The signatures above first. Then, inside a project, `blood map --sig 'std.text.*'` for a module, or `blood map --sig 'std.*gzip*'` to search by name |
-| How one definition behaves | `blood show --docs std.sys.run_bytes std.time.parse_rfc3339`; for a type, plain `blood show` adds its fields or variants |
-| What a package offers | Its `README.md` under `pkg/`, or `blood map --sig 'csv.*'` once it's added |
+| A `std` function | Signatures above; in a project, `blood map --sig 'std.text.*'` or `'std.*gzip*'` |
+| One definition | `blood show --docs std.sys.run_bytes std.time.parse_rfc3339`; plain `blood show` adds fields/variants |
+| A package | `README.md` under `pkg/`, or `blood map --sig 'csv.*'` once added |
 | A whole program | `examples/` |
 | Language rules, errors, surprises | `references/{language,errors,traps}.md` |
 | Style and naming | `blood guide style\|naming` |
+| Upgrading Blood | `blood guide upgrading` (`UPGRADE.md`, `api-diff.txt`, `blood rewrite`, `blood pkg update`) |
