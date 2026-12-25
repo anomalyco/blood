@@ -480,6 +480,7 @@ priv fn linux_wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, t
     let rc: i32 = linux_wait_raw(p.fd, mut mode, mut batch, timeout_ns)?;
     p.wait_mode = mode;
     p.interrupted = rc < 0;
+    p.timed_out_ns = if rc == 0 { poll_served_cap_ns(timeout_ns) } else { .None }
     let n: u64 = if rc <= 0 { 0 } else { std.num.min<u64>(rc.to_u64(), LINUX_POLL_BATCH) };
     let layout: std.os.EpollLayout = std.os.EpollLayout { stride: p.shape.stride.to_u64(), data_at: p.shape.data_word.to_u64() };
     let cell: u64 = p.wake_cell;
@@ -504,7 +505,14 @@ priv fn linux_wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, t
 /// (`nchanges = 0`) so no change array is cleared on wait. One kernel call however few events come
 /// back: `kqueue` reports level-triggered readiness, so asking again with a zero timeout without
 /// reading the descriptor in between would spin on the very knotes just delivered.
-priv fn darwin_wait(kq: i32, wake_cell: u64, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>, mut interrupted: bool) -> u64 needs { std.os.KqueueSys } fails { std.sys.IoError } {
+priv fn darwin_wait(
+    kq: i32,
+    wake_cell: u64,
+    mut out: std.Vec<std.sys.PollEvent>,
+    timeout_ns: std.Option<u64>,
+    mut interrupted: bool,
+    mut timed_out_ns: Option<u64>,
+) -> u64 needs { std.os.KqueueSys } fails { std.sys.IoError } {
     out.truncate(0);
     if !(std.os.target() is .MacOs) { fail std.sys.io_of(std.os.ENOSYS, "") }
     let events: std.os.KeventBatch64 = std.os.KeventBatch64 { items: [std.os.Kevent64.zero(); 64] };
@@ -514,6 +522,7 @@ priv fn darwin_wait(kq: i32, wake_cell: u64, mut out: std.Vec<std.sys.PollEvent>
         std.os.Errno { code } => if code == std.os.EINTR { -1 } else { fail std.sys.io_of(code, "") },
     };
     interrupted = rc < 0;
+    timed_out_ns = if rc == 0 { poll_served_cap_ns(timeout_ns) } else { .None }
     let n: u64 = if rc <= 0 { 0 } else { std.num.min<u64>(rc.to_u64(), std.sys.POLL_BATCH) };
     for j: u64 in 0..n {
         let ev: std.os.Kevent64 = events.items[j];
@@ -747,17 +756,42 @@ priv fn system_close(fd: i32) fails { std.sys.IoError } {
     }
 }
 
+/// Credit for one finite kernel wait that returned `0` directly from the OS (or completed a Windows
+/// empty-set sleep), capped at [[std.sys.poll_timeout_ms]]'s single-call ceiling so a clamped wait
+/// (`epoll_wait` or `WSAPoll`) is never over-credited. Returns `.None` for an unbounded wait.
+@overflow(trap)
+priv fn poll_served_cap_ns(timeout_ns: Option<u64>) -> Option<u64> {
+    let .Some(ns) = timeout_ns else { return .None }
+    let cap_ns = std.sys.poll_timeout_ms(.Some(ns)).to_u64() * 1_000_000
+    .Some(std.num.min(ns, cap_ns))
+}
+
+/// Combines kernel-timeout credits across slices of one `Poll.Live.wait`, keeping `.None` when
+/// neither slice returned a genuine OS timeout.
+@inline
+@overflow(trap)
+priv fn poll_timeout_add(acc: Option<u64>, slice: Option<u64>) -> Option<u64> {
+    match (acc, slice) {
+        (.None, .None) => .None,
+        (.Some(a), .None) => .Some(a),
+        (.None, .Some(b)) => .Some(b),
+        (.Some(a), .Some(b)) => .Some(std.rt.add_sat_u64(a, b)),
+    }
+}
+
 /// One kernel wait on a live system queue. Its kernel services come from [[std.sys.Poll.Live]]'s
 /// `wait`, whose own body must provide them: a layer is charged for the services it answers only
 /// when its body holds a `provide`, so moving that `provide` into a helper would make the layer free.
 priv fn system_wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 needs { std.os.EpollSys, std.os.KqueueSys } fails { std.sys.IoError } {
-    p.interrupted = false;
+    poll_clear_wait_status(mut p)
     if std.os.linux() {
         linux_wait(mut p, mut out, timeout_ns)?
     } else if std.os.target() is .MacOs {
         let intr: bool = false;
-        let n: u64 = darwin_wait(p.fd, p.wake_cell, mut out, timeout_ns, mut intr)?;
+        let timed: Option<u64> = .None
+        let n = darwin_wait(p.fd, p.wake_cell, mut out, timeout_ns, mut intr, mut timed)?
         p.interrupted = intr;
+        p.timed_out_ns = timed
         n
     } else if std.os.target() is .Windows {
         win_poll_wait(mut p, mut out, timeout_ns)?
@@ -788,12 +822,20 @@ priv fn system_wait_cancellable(mut p: std.sys.Poller, mut out: std.Vec<std.sys.
         if p.wake_cell == 0u64 { return system_wait(mut p, mut out, timeout_ns)? };
         return system_wait_full(mut p, mut out, timeout_ns)?
     };
-    if state == std.rt.CANCEL_SCOPE_CANCELLED { return system_wait(mut p, mut out, cancel_poll_capped(timeout_ns))? };
+    if state == std.rt.CANCEL_SCOPE_CANCELLED {
+        let n = system_wait(mut p, mut out, cancel_poll_capped(timeout_ns))?
+        p.timed_out_ns = .None
+        return n
+    }
     if !std.rt.cancel_poll_trackable() { return system_wait_sliced(mut p, mut out, timeout_ns, CANCEL_POLL_SLICE_NS)? };
     let cell: u64 = poll_cancel_cell(mut p);
     if cell == 0u64 { return system_wait_sliced(mut p, mut out, timeout_ns, CANCEL_POLL_SLICE_NS)? };
     let node = std.rt.cancel_poll_node(cell);
-    if !std.rt.cancel_poll_arm(node) { return system_wait(mut p, mut out, cancel_poll_capped(timeout_ns))? };
+    if !std.rt.cancel_poll_arm(node) {
+        let n = system_wait(mut p, mut out, cancel_poll_capped(timeout_ns))?
+        p.timed_out_ns = .None
+        return n
+    }
     defer std.rt.cancel_wait_unregister(node);
     system_wait_sliced(mut p, mut out, timeout_ns, CANCEL_POLL_BACKSTOP_NS)?
 }
@@ -809,25 +851,40 @@ priv fn system_wait_cancellable(mut p: std.sys.Poller, mut out: std.Vec<std.sys.
 priv fn system_wait_rescued(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 needs { std.os.EpollSys, std.os.KqueueSys } fails { std.sys.IoError } {
     if std.rt.pool_host_wait_slice_ns() == 0 { return system_wait_cancellable(mut p, mut out, timeout_ns)? };
     let start: u64 = std.perf.now_ns();
+    let served: Option<u64> = .None
     loop (credited: u64 = 0) {
         let left: std.Option<u64> = match timeout_ns {
             std.Option.None {} => std.Option.None,
             std.Option.Some { value: ns } => std.Option.Some { value: ns - std.num.min<u64>(ns, sliced_spent(start, credited)) },
         };
         let s: u64 = std.rt.pool_host_wait_slice_ns();
-        if s == 0 { break system_wait_cancellable(mut p, mut out, left)? };
+        if s == 0 {
+            let n = system_wait_cancellable(mut p, mut out, left)?
+            let clean = n == 0
+                && !p.interrupted
+                && std.rt.cancel_scope_state() != std.rt.CANCEL_SCOPE_CANCELLED
+            p.timed_out_ns = if clean { poll_timeout_add(served, p.timed_out_ns) } else { .None }
+            break n
+        }
         let slice: u64 = match left {
             std.Option.None {} => s,
             std.Option.Some { value: l } => std.num.min<u64>(l, s),
         };
         let n: u64 = system_wait_cancellable(mut p, mut out, std.Option.Some { value: slice })?;
-        if n > 0 || p.interrupted || std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED { break n };
+        if n > 0 || p.interrupted || std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED {
+            p.timed_out_ns = .None
+            break n
+        }
+        served = poll_timeout_add(served, p.timed_out_ns)
         let now_credited: u64 = credited + slice;
         let expired: bool = match timeout_ns {
             std.Option.None {} => false,
             std.Option.Some { value: ns } => slice == 0 || sliced_spent(start, now_credited) >= ns,
         };
-        if expired { break 0u64 };
+        if expired {
+            p.timed_out_ns = served
+            break 0
+        }
         std.rt.pool_block_hint();
         continue(now_credited)
     }
@@ -855,6 +912,7 @@ priv fn cancel_poll_capped(timeout_ns: std.Option<u64>) -> std.Option<u64> {
 /// reading that failed (`0`) or went backwards counts each empty slice as fully spent instead.
 priv fn system_wait_sliced(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>, slice_ns: u64) -> u64 needs { std.os.EpollSys, std.os.KqueueSys } fails { std.sys.IoError } {
     let start: u64 = std.perf.now_ns();
+    let served: Option<u64> = .None
     loop (credited: u64 = 0u64) {
         let left: std.Option<u64> = match timeout_ns {
             std.Option.None {} => std.Option.None,
@@ -865,13 +923,20 @@ priv fn system_wait_sliced(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollE
             std.Option.Some { value: l } => std.num.min<u64>(l, slice_ns),
         };
         let n: u64 = system_wait(mut p, mut out, std.Option.Some { value: slice })?;
-        if n > 0u64 || p.interrupted || std.rt.cancel_scope_state() != std.rt.CANCEL_SCOPE_LIVE { break n };
+        if n > 0 || p.interrupted || std.rt.cancel_scope_state() != std.rt.CANCEL_SCOPE_LIVE {
+            p.timed_out_ns = .None
+            break n
+        }
+        served = poll_timeout_add(served, p.timed_out_ns)
         let now_credited: u64 = credited + slice;
         let expired: bool = match timeout_ns {
             std.Option.None {} => false,
             std.Option.Some { value: ns } => slice == 0 || sliced_spent(start, now_credited) >= ns,
         };
-        if expired { break 0u64 };
+        if expired {
+            p.timed_out_ns = served
+            break 0
+        }
         continue(now_credited)
     }
 }
@@ -884,14 +949,22 @@ priv fn system_wait_full(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEve
     let start: u64 = std.perf.now_ns();
     // The first kernel wait always runs with the whole timeout, so what is already ready is
     // reported however short the timeout; only a re-wait is cut by the deadline.
+    let served: Option<u64> = .None
     loop (left: std.Option<u64> = timeout_ns) {
         let n: u64 = system_wait(mut p, mut out, left)?;
-        if n > 0u64 || p.interrupted { break n };
+        if n > 0 || p.interrupted {
+            p.timed_out_ns = .None
+            break n
+        }
+        served = poll_timeout_add(served, p.timed_out_ns)
         let next: std.Option<u64> = match timeout_ns {
             std.Option.None {} => std.Option.None,
             std.Option.Some { value: ns } => std.Option.Some { value: ns - std.num.min<u64>(ns, sliced_spent(start, ns)) },
         };
-        if next is std.Option.Some { value: 0u64 } { break 0u64 };
+        if next is .Some(0) {
+            p.timed_out_ns = served
+            break 0
+        }
         continue(next)
     }
 }

@@ -10,7 +10,7 @@ Syntax grammars and editor extensions for Blood.
 | `editors/textmate/` | TextMate grammar (`source.blood` in `blood.tmLanguage.json`), `language-configuration.json`, VS Code extension manifest (`package.json`), `README.md`, and `LICENSE`. |
 | `editors/sublime/` | Sublime Text XML plist grammar (`blood.tmLanguage`, generated from `editors/textmate/blood.tmLanguage.json` with `fileTypes: ["blood"]`) and `README.md`. |
 | `editors/zed/` | Zed extension (`extension.toml`) and language configuration (`languages/blood/`). The `*.scm` query files are plain byte-identical copies of `editors/tree-sitter/queries/`. |
-| `editors/nvim/` | Neovim filetype detection (`ftdetect/blood.lua`), `nvim-treesitter`, and `blood lsp` setup instructions (`README.md`). |
+| `editors/nvim/` | Neovim filetype detection (`ftdetect/blood.lua`), settings (`ftplugin/blood.lua`), indentation (`indent/blood.lua`, `lua/blood/indent.lua`), queries (`queries/blood/`), and `nvim-treesitter` and `blood lsp` setup instructions (`README.md`). |
 
 ## Tree-sitter
 
@@ -25,11 +25,14 @@ npx tree-sitter parse -q -s ../../compiler/syntax/*.blood
 
 ### Query sync rule
 
-`editors/tree-sitter/queries/*.scm` is the single authoring copy. Whenever you edit a query there, copy it verbatim into `editors/zed/languages/blood/` (plain copies rather than symlinks, for cross-platform compatibility) and verify zero diff:
+`editors/tree-sitter/queries/*.scm` is the single authoring copy. Whenever you edit a query there, copy it verbatim into `editors/zed/languages/blood/`, and `highlights.scm` also into `editors/nvim/queries/blood/` (plain copies rather than symlinks, for cross-platform compatibility), and verify zero diff:
 
 ```sh
 diff -ru editors/tree-sitter/queries/ editors/zed/languages/blood/ --exclude=config.toml
+diff editors/tree-sitter/queries/highlights.scm editors/nvim/queries/blood/highlights.scm
 ```
+
+`folds.scm` exists only for Neovim, which takes its indentation from `editors/nvim/lua/blood/indent.lua` instead of `indents.scm`.
 
 ### Known deviations
 
@@ -68,4 +71,10 @@ To test locally in Zed:
 
 ## Neovim
 
-See [editors/nvim/README.md](./nvim/README.md) for filetype detection (`ftdetect/blood.lua`), `nvim-treesitter` registration, and `blood lsp` setup.
+See [editors/nvim/README.md](./nvim/README.md) for filetype detection, indentation, `nvim-treesitter` registration, and `blood lsp` setup.
+
+After a change to the indentation, run its test. CI doesn't have Neovim, so nothing else runs it:
+
+```sh
+nvim --clean --headless --cmd 'set rtp^=editors/nvim' -l editors/nvim/test/indent.lua
+```

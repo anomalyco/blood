@@ -8,7 +8,7 @@ Self-hosting systems language written in Blood (native host bindings where neede
 - **Compiler/stdlib/pkg workflow:** [docs/compiler-workflow.md](docs/compiler-workflow.md)
 - **Style, naming, UI & build DSLs:** [Blood style and naming](docs/style.md) (naming, folders, visibility, APIs, [build DSLs](docs/style.md#build-dsls-from-ordinary-functions), lint), [native and terminal UI](docs/guide/ui.md).
 - **Visibility today:** write `pub` on exported items and exported `pub struct` fields, and `priv` on hidden items and fields; never leave new helpers bare. Before changing an existing `priv`, check the [planned visibility rules](docs/style.md#visibility).
-- **Architecture, canonical owners & PR review:** [docs/invariants.md](docs/invariants.md)
+- **Architecture, canonical owners & PR review:** check [docs/invariants.md](docs/invariants.md) and [docs/style.md](docs/style.md) before writing a new helper, parser, walker, or cache.
 - **Defaults & trust boundaries:** [docs/blood-defaults.md](docs/blood-defaults.md)
 - **Profiling & speed:** [docs/guide/perf.md](docs/guide/perf.md)
 - **Releasing:** [docs/releasing.md](docs/releasing.md)
@@ -41,6 +41,9 @@ Set `BLOOD_STD_STORE=0` (or empty) to disable mounting the sealed `std-store`; a
   - *Allowed exceptions (`tools/kaizen-check`):* external OS/protocol/RFC/UCD parity (`kaizen:allow-compat`), or a real seed/cutover blocker (`compat: expires: YYYY-MM-DD`, <=30d, plus a GitHub `debt` issue `#N` and concrete deletion trigger on the same line — never rewrite a met trigger into vague prose).
   - *Live in-tree exceptions:* `retired_verb_hint` messages for retired verbs (`edit`, `status`, `forge`, `key`, excluded from `VERB_SPECS` and rejected as `UnknownCommand`; legacy `B2_*` fallback was retired after the `v0.0.16` seed pin).
 - **One canonical thing:** one type, API, knob, and flag per concept; never put an unimplemented CLI flag in `--help` (remove when retiring, re-add when implemented).
+- **Extend the owner, never mirror locally:** if `compiler/resolve/`, `compiler/check/`, `compiler/own/`, or another owner lacks an answer or helper, extend it or stop and flag the upstream gap instead of keeping a local copy (even to avoid a cache or wire bump).
+- **Canonical caches only:** for compiler caching, reuse `Stage<R>`, `compiler/store_v2/`, or an existing pruned cache; add no bespoke caches, `*_DOMAIN` constants, or raw `std.hash.Blake3.derive_key` / other raw BLAKE3 calls outside the digest and store owners in [docs/invariants.md](docs/invariants.md) (full rules there).
+- **Three-round review stop:** if a PR keeps growing or hitting the same class of edge cases past review round 3, stop patching; simplify or replace the approach, or delegate to the real tool or owner.
 - **Eval-gated DX:** test formatting, diagnostic, or syntax/DX changes on agent evals; keep one canonical AST and pick hard-reject vs. warn-and-normalize by measured eval friction vs. compiler cost.
 - **Measure first:** profile with `blood profile` before optimizing, climb explicit checks (`@budget`) only at measured hotspots, and add no speculative heuristics. Keep `--against` for a rival command (`profile`-only today) and `--compare` for a saved baseline (`bench` offers `--compare`, `--save`, `--twin`; see `VERB_SPECS` in `compiler/drive/cli_parse.blood`).
 - **Effects & honest boundaries:** never add undeclared `needs` on a `trait` `impl`; do not widen `Host` or `std.os.Libc` (use granular `std.sys.*`). Never oversell boundaries (`allow_ffi: true` is trusted native code, `requires`/`ensures` are runtime contracts, Windows `x86_64` is experimental in `0.x`, `pkg/tls` is unaudited).

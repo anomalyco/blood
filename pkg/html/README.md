@@ -101,13 +101,14 @@ establish origin or resource trust.
 One shared policy governs `attr`, `attr_strict`, `flag`, `Attrs`, `Tag`, and `Buffer`: names must
 pass `is_valid_attr_name` (WHATWG HTML §13.1.2.3: non-empty valid UTF-8, no C0/DEL/C1 controls,
 space, `"`, `'`, `>`, `/`, `=`, or Unicode noncharacters), and cannot be `on*` handlers,
-JS-expression attributes (`data-on-*`, `hx-on:*`, `x-on:*`, `@*`), or typed-only attributes
-(`srcdoc`, `srcset`, `imagesrcset`, `style`), all matched ASCII case-insensitively. For raw string
-values, URL-bearing local names (after any `:`, so `xlink:href` is covered): `href`, `src`,
-`action`, `formaction`, `poster`, `cite`, `data`, `background`, and `ping` must pass `is_safe_url`
-(every ASCII-whitespace-separated token for `ping`). Typed `Url` setters (`Attrs.url`, `Tag.url`)
-accept sealed `Url` values, including `data:`, `cid:`, and `about:invalid` (still rejecting `ping`
-values containing ASCII whitespace).
+JS-expression attributes (`data-on-*`, `data-on:*`, `hx-on:*`, `hx-on-*`, `data-hx-on:*`,
+`data-hx-on-*`, `x-on:*`, `@*`), or typed-only attributes (`srcdoc`, `srcset`, `imagesrcset`,
+`style`), all matched ASCII case-insensitively. For raw string values, URL-bearing local names
+(after any `:`, so `xlink:href` is covered): `href`, `src`, `action`, `formaction`, `poster`,
+`cite`, `data`, `background`, and `ping` must pass `is_safe_url` (every ASCII-whitespace-separated
+token for `ping`). Typed `Url` setters (`Attrs.url`, `Tag.url`) accept sealed `Url` values,
+including `data:`, `cid:`, and `about:invalid` (still rejecting `ping` values containing ASCII
+whitespace).
 
 - `attr`, `attr_strict`, `attr_if_some`, `attr_if`, `flag`, `Attr.raw_trusted`, `Attr.is_empty`,
   `Attr.error`, and `classes(items)` (splits truthy entries on ASCII whitespace, deduplicates).
@@ -117,9 +118,10 @@ values containing ASCII whitespace).
   (ASCII case-insensitive; ordinary stored attributes preserve caller casing such as `viewBox`,
   while `class` and typed `style` are emitted under canonical lowercase names). `set("class", ...)`
   replaces the class list; `class` and `merge` append and deduplicate; `merge` merges `Style` and
-  lets `other` win on duplicate names; `data` blocks `data-on-*`; `srcset` allows only
-  `srcset`/`imagesrcset`; `srcdoc` entity-escapes `Html`; `raw_trusted` bypasses policy while still
-  requiring `is_valid_attr_name` and HTML-attribute-escaping the value.
+  lets `other` win on duplicate names; `data` blocks `data-on-*`, `data-on:*`, `data-hx-on:*`, and
+  `data-hx-on-*`; `srcset` allows only `srcset`/`imagesrcset`; `srcdoc` entity-escapes `Html`;
+  `raw_trusted` bypasses policy while still requiring `is_valid_attr_name` and
+  HTML-attribute-escaping the value.
 
 ## Templates (`html"..."`, `html.strict"..."`, `Render`, `Json`)
 
