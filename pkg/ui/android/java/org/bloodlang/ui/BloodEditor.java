@@ -144,7 +144,8 @@ final class BloodEditor extends EditText {
         setSingleLine(kind != 1);
         setInputType(type);
         int[] actions = { EditorInfo.IME_ACTION_DONE, EditorInfo.IME_ACTION_NEXT,
-                EditorInfo.IME_ACTION_SEND, EditorInfo.IME_ACTION_NONE };
+                EditorInfo.IME_ACTION_SEND, EditorInfo.IME_ACTION_NONE,
+                EditorInfo.IME_ACTION_SEARCH, EditorInfo.IME_ACTION_GO };
         setImeOptions(actions[action] | EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
         setGravity(Gravity.START | (kind == 1 ? Gravity.TOP : Gravity.CENTER_VERTICAL));
         int[] weights = {400, 500, 600, 700, 400, 300, 400};

@@ -14,7 +14,7 @@ Pure-Blood Android surface driver (`namespace ui.android`; `caps: []`) pairing `
 - `host/vulkan_android.{h,c}`, `host/vulkan_text_android.{h,c}`, `host/shaders_spv.h`, `host/shaders_text_spv.h`, `host/shaders_card_spv.h`, and `host/shaders/{quad,text,card}.{vert,frag}` — C23 Vulkan 1.1 `VK_KHR_android_surface` renderer. It loads `libvulkan.so` dynamically and draws quads, triangles, images, strokes, icons, then text within each layer and draw band. Call `blood_android_vulkan_set_jvm(vm)` before renderer creation for text and icons. Icons use the Linux Unicode fallbacks in `ui_icons.h` and the density-scaled Android text atlas.
 - `host/image_store.h` — the activity retains up to 1,024 straight-alpha RGBA8 uploads totaling 16 MiB. Upload and release through the active event handle. Each Vulkan frame slot copies the pixels after a change or surface replacement; release unused images to reclaim space.
 - `host/text_android.{h,c}` — C23 JNI text measurement, font metrics, and ARGB rasterization backend for Android API 28+ (`android.graphics.{Paint,Typeface,Rect,Bitmap,Canvas}`); strictly decodes RFC 3629 UTF-8 to UTF-16 and requires no `-ljnigraphics` link dependency
-- `host/text_atlas_android.{h,c}` — Shelf-packed R8 masks for ordinary text. The first line with intrinsic color creates a separate RGBA8 atlas. Android shapes whole lines so mixed text, flags and joined emoji retain their original placement. The color cache keys on foreground RGB; opacity, clipping and selection backgrounds remain independent. Both samplers share one draw in the original run order. At the default width the mask is 2048×2048 (4 MiB) and color is 2048×1024 (8 MiB), each with one CPU copy, one GPU image and up to two staging copies. The color atlas keeps full line width and evicts independently.
+- `host/text_atlas_android.{h,c}` — Shelf-packed R8 masks for ordinary text. The first line with intrinsic color creates a separate RGBA8 atlas. Android shapes whole lines so mixed text, flags and joined emoji retain their original placement. The color cache keys on foreground RGB; opacity, clipping and selection backgrounds remain independent. Both samplers share one draw in the original run order. At the default width the mask is 4096×4096 (16 MiB) and color is 4096×1024 (16 MiB), each with one CPU copy, one GPU image and up to two staging copies. The color atlas keeps full line width and evicts independently.
 
 ## Embedding in an Activity
 
@@ -141,10 +141,11 @@ f32 speeds in physical pixels per second. As with `ui.Input.Wheel`, positive
 means viewport right/down. Other samples return zero. Use the display scale
 to convert to dp. OR `ui.android.REQ_STOP_FLING` into the scroll reply to
 prevent a fling on release or end active momentum after absorbing its speed.
-You can still request frames for the spring. The bit means capture only on DOWN.
+You can still request frames for the spring. The bit means capture on DOWN or TICK, not SCROLL.
 
 For a control such as a selection handle, return `ui.android.REQ_CAPTURE`
-with the reply to `EV_DOWN` on the handle. Every move, including vertical
+with the reply to `EV_DOWN` on the handle, or to `EV_TICK` while a touch is
+held before scrolling begins (such as after a long press). Every move, including vertical
 motion below touch slop, goes to Blood until release or cancellation. Leave
 the bit clear elsewhere so the enclosing list can scroll.
 

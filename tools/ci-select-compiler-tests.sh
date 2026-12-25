@@ -22,6 +22,10 @@
 #     internal_tests, walk_tests, and pbt_tests).
 #   - compiler/codegen/hot_sizes_tests.blood for any non-test .blood edit under compiler/, std/,
 #     or pkg/core/.
+#   - compiler/emit/cache_key_prop_tests.blood for non-test .blood edits to emitter cache-key and
+#     digest modules, and compiler/drive/build/{ref_swap,incremental_diff}_tests.blood for non-test
+#     .blood edits to incremental shard, object-cache, build-product, checkout, close, or test
+#     verdict-cache modules (scanned separately so existing per-file `case` arms stay unshadowed).
 #   - Host-input manifest entries from `tools/ci-host-test-inputs.tsv` (read from HEAD, format
 #     `test<TAB>required_os<TAB>input_roots`): selected when any changed, added, deleted, or
 #     renamed path (including non-.blood files) matches one of `input_roots`, or when
@@ -667,6 +671,46 @@ while IFS= read -r hf; do
       ;;
   esac
 done < "$tmp/all_changed"
+
+# Incremental cache-key property tests and warm-vs-cold differential suites span multiple emitter,
+# driver, and close modules whose stems do not match those test files. Scan `changed` separately so
+# existing per-file `case $f in` arms (such as `compiler/drive/test_run/replay.blood`) are never
+# shadowed, and skip test-only edits.
+while IFS= read -r cf; do
+  case $cf in
+    *.blood|*.blood\") ;;
+    *) continue ;;
+  esac
+  if is_test_file "$cf"; then continue; fi
+  case $cf in
+    # Shared triggers: keep std_archive/filter.blood before std_archive/* below.
+    compiler/emit/shard/*|compiler/emit/object_receipt.blood|compiler/emit/cc_digest.blood|\
+    compiler/emit/cc/objcache.blood|compiler/emit/frozen_ctx.blood|\
+    compiler/emit/unit_ir_cache.blood|compiler/emit/unit_ir_cache/*|\
+    compiler/emit/direct/bucket/cache.blood|compiler/emit/direct/bucket/buf_facts.blood|\
+    compiler/emit/direct/leaves.blood|compiler/emit/std_archive/filter.blood|\
+    compiler/query/closed_bundle.blood)
+      pick "compiler/emit/cache_key_prop_tests.blood"
+      pick "compiler/drive/build/ref_swap_tests.blood"
+      pick "compiler/drive/build/incremental_diff_tests.blood"
+      ;;
+    # Property-only triggers: key helpers, size-recipe tag, worker threshold, and shared types.
+    compiler/emit/cc/ir.blood|compiler/emit/direct/bucket/global_buf.blood|\
+    compiler/emit/dev/projection.blood|compiler/emit/types.blood|compiler/emit/glue.blood|\
+    compiler/bir/symbol_id.blood)
+      pick "compiler/emit/cache_key_prop_tests.blood"
+      ;;
+    # Driver differential triggers: object publish/receipts, build products, checkout, close, verdicts.
+    compiler/emit/direct/receipt.blood|compiler/emit/direct/publish.blood|compiler/emit/build.blood|\
+    compiler/emit/std_archive/*|compiler/drive/build/product/*|\
+    compiler/drive/test_run/verdicts.blood|compiler/drive/test_run/replay.blood|\
+    compiler/drive/test_run/graph.blood|compiler/drive/session/checkout/*|\
+    compiler/query/close.blood|compiler/query/close/*)
+      pick "compiler/drive/build/ref_swap_tests.blood"
+      pick "compiler/drive/build/incremental_diff_tests.blood"
+      ;;
+  esac
+done < "$tmp/changed"
 
 if [ -s "$tmp/prefixes" ]; then
   sort -u "$tmp/prefixes" > "$tmp/prefixes.u"
