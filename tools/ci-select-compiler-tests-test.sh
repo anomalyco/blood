@@ -3392,5 +3392,58 @@ compiler/llvm/llvm_sanitizer_tests.blood
 EOF
 done
 
+# 47. Editing nominal_instances.blood, nominal.blood, plan_unit/refs_types.blood, or types.blood
+# selects nominal and generic-recursive e2e suites.
+init_repo r47
+put_file r47 compiler/link/nominal_instances.blood 'fn ni() -> u32 { 1 }'
+put_file r47 compiler/link/nominal.blood 'fn nom() -> u32 { 1 }'
+put_file r47 compiler/link/nominal_tests.blood 'test "nt" {}'
+put_file r47 compiler/link/nominal_handoff_tests.blood 'test "nh" {}'
+put_file r47 compiler/link/nominal_pipeline_tests.blood 'test "np" {}'
+put_file r47 compiler/link/plan_unit/refs_types.blood 'fn rt() -> u32 { 1 }'
+put_file r47 compiler/link/plan_unit_tests.blood 'test "pu" {}'
+put_file r47 compiler/link/plan_nominal_tests.blood 'test "pn" {}'
+put_file r47 compiler/link/types.blood 'fn ty() -> u32 { 1 }'
+put_file r47 compiler/link/types_tests.blood 'test "tt" {}'
+put_file r47 compiler/link/const_handoff_tests.blood 'test "ch" {}'
+put_file r47 compiler/link/link_tests.blood 'test "lt" {}'
+put_file r47 compiler/drive/generic_recursive_e2e_tests.blood 'test "gr" {}'
+commit_all r47 base
+put_file r47 compiler/link/nominal_instances.blood 'fn ni() -> u32 { 2 }'
+commit_all r47 edit-ni
+check_select r47 "nominal_instances.blood selects nominal and recursive e2e suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/generic_recursive_e2e_tests.blood
+compiler/link/link_tests.blood
+compiler/link/nominal_handoff_tests.blood
+compiler/link/nominal_pipeline_tests.blood
+compiler/link/nominal_tests.blood
+EOF
+put_file r47 compiler/link/nominal.blood 'fn nom() -> u32 { 2 }'
+commit_all r47 edit-nom
+check_select r47 "nominal.blood selects nominal and recursive e2e suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/generic_recursive_e2e_tests.blood
+compiler/link/link_tests.blood
+compiler/link/nominal_handoff_tests.blood
+compiler/link/nominal_pipeline_tests.blood
+compiler/link/nominal_tests.blood
+EOF
+put_file r47 compiler/link/plan_unit/refs_types.blood 'fn rt() -> u32 { 2 }'
+commit_all r47 edit-rt
+check_select r47 "plan_unit/refs_types.blood selects plan, nominal, and recursive e2e suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/generic_recursive_e2e_tests.blood
+compiler/link/nominal_tests.blood
+compiler/link/plan_nominal_tests.blood
+compiler/link/plan_unit_tests.blood
+EOF
+put_file r47 compiler/link/types.blood 'fn ty() -> u32 { 2 }'
+commit_all r47 edit-types
+check_select r47 "types.blood selects types, nominal, const_handoff, and recursive e2e suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/generic_recursive_e2e_tests.blood
+compiler/link/const_handoff_tests.blood
+compiler/link/link_tests.blood
+compiler/link/nominal_tests.blood
+compiler/link/types_tests.blood
+EOF
+
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
