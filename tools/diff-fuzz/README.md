@@ -47,25 +47,25 @@ blood build --dev diff_fuzz.main -o /tmp/diff-fuzz
 | `--seeds START..END` | `""` | Half-open seed range overriding `--seed` and `--count`. |
 | `--modes LIST` | `vm,llvm-dev,llvm-rel,x64` | Comma-separated backends (`vm`, `llvm-dev`, `llvm-rel`, `x64`, `guarded`). |
 | `--batch K` | `10` | Cases packed into each batch invocation. |
-| `--timeout SEC` | `0` | Timeout in seconds, clamped to `1..=3600` (`0` selects `15` for cross-backend, `60` for `--incremental`). Under `--incremental`, each subprocess gets its own budget rather than a shared step deadline: the compiler gets `SEC`, each built executable run, C-driver compile, and C-driver run gets `min(SEC, 30)`, and `daemon status`/`daemon stop` each get `10` seconds. In cross-backend mode, `SEC` is passed to `blood test --timeout` and each batch invocation gets `min(SEC * slots + 30, 3600)` (with `SEC` and `slots` capped at `3600`). |
+| `--timeout SEC` | unset | Timeout in seconds, `>= 1`, capped at `3600` (defaults to `15` for cross-backend, `60` for `--incremental`; `0` exits `2`). Under `--incremental`, each subprocess gets its own budget rather than a shared step deadline: the compiler gets `SEC`, each built executable run, C-driver compile, and C-driver run gets `min(SEC, 30)`, and `daemon status`/`daemon stop` each get `10` seconds. In cross-backend mode, `SEC` is passed to `blood test --timeout` and each batch invocation gets `min(SEC * slots + 30, 3600)` (with `SEC` and `slots` capped at `3600`). |
 | `--out DIR` | temp dir | Output directory for `repro-seed-<S>.{blood,json}` (or a newly created `<case-id>[-N]/{repro.json,replay.sh,step-NN/}` under `--incremental`, never deleting existing directories). |
 | `--trap-pct PCT` | `0` | Percentage (`0..=100`) of cases emitting an intentional trap. |
 | `--fork-pct PCT` | `0` | Percentage (`0..=100`) of cases emitting `scope`/`fork` blocks (under `std.tasks.PoolTasks`; cannot include `vm`). |
 | `--max-shrink-steps N` | `60` | Maximum oracle evaluations while shrinking one reproducer. |
 | `--edit-mode` | `false` | Mutate one helper constant and compare warm vs cold stores. |
 | `--incremental` | `false` | Run the incremental-vs-fresh edit-history corpus and seeded chains (Linux and macOS only; exits `2` on other hosts). |
-| `--oracle MODE` | `""` | Incremental oracle: `fresh` (default, or saved mode from `repro.json` under `--replay`; empty dirs, no bypass vars), `cold` (`BLOOD_QUERY_V2_COLD=1`), or `both`. |
-| `--family LIST` | `""` | Comma-separated incremental families (`refs`, `layers`, `comptime`, `contracts`, `ffi`, `tests`, `recovery`, `cache`, `run`, `daemon`, `x64`, `chains`). |
-| `--filter SUBSTR` | `""` | Run only incremental cases whose id contains `SUBSTR`. |
-| `--jobs N` | `1` | Concurrent incremental cases per wave. |
-| `--blood-jobs N` | `2` | `BLOOD_JOBS` passed to each incremental child compiler. |
-| `--std-store DIR` | `""` | Optional `BLOOD_STD_STORE` path for `--incremental`. |
-| `--chains N` | `2` | Number of seeded multi-step edit chains in `--incremental` (`0..=1000`). |
-| `--chain-steps N` | `8` | Number of edits per seeded chain in `--incremental` (`0..=256`). |
-| `--bisect` | `false` | Ablate cache layers on the first mismatch of each failing `--incremental` case. |
-| `--no-shrink` | `false` | Skip `ddmin` step-history shrinking on `--incremental` mismatches. |
-| `--strict-bytes` | `false` | Treat warm-vs-oracle artifact BLAKE3 differences as `--incremental` mismatches. |
-| `--replay DIR` | `""` | Replay a saved `--incremental` reproducer directory through the live runner, restoring saved `oracle` (when `--oracle` is unset) and `strict-bytes` mode (requires `--incremental`; executes trusted source code). |
+| `--oracle MODE` | unset | Incremental oracle (requires `--incremental`): `fresh` (default, or saved mode from `repro.json` under `--replay`; empty dirs, no bypass vars), `cold` (`BLOOD_QUERY_V2_COLD=1`), or `both`. |
+| `--family LIST` | `""` | Comma-separated incremental families (`refs`, `layers`, `comptime`, `contracts`, `ffi`, `tests`, `recovery`, `cache`, `run`, `daemon`, `x64`, `chains`; requires `--incremental`). |
+| `--filter SUBSTR` | `""` | Run only incremental cases whose id contains `SUBSTR` (requires `--incremental`). |
+| `--jobs N` | `1` | Concurrent incremental cases per wave (`>= 1`; requires `--incremental`). |
+| `--blood-jobs N` | `2` | `BLOOD_JOBS` passed to each incremental child compiler (`>= 1`; requires `--incremental`). |
+| `--std-store DIR` | unset | Optional non-empty `BLOOD_STD_STORE` path (requires `--incremental`). |
+| `--chains N` | `2` | Number of seeded multi-step edit chains (`0..=1000`; requires `--incremental`). |
+| `--chain-steps N` | `8` | Number of edits per seeded chain (`0..=256`; requires `--incremental`). |
+| `--bisect` | `false` | Ablate cache layers on the first mismatch of each failing case (requires `--incremental`). |
+| `--no-shrink` | `false` | Skip `ddmin` step-history shrinking on mismatches (requires `--incremental`). |
+| `--strict-bytes` | `false` | Treat warm-vs-oracle artifact BLAKE3 differences as mismatches (requires `--incremental`). |
+| `--replay DIR` | unset | Replay a saved non-empty reproducer directory through the live runner, restoring saved `oracle` (when `--oracle` is unset) and `strict-bytes` mode (requires `--incremental`; conflicts with `--family` and `--filter`; executes trusted source code). |
 | `--list` | `false` | List matching `--incremental` cases and exit (requires `--incremental`). |
 | `--self-test` | `false` | Run offline self-tests without invoking the compiler. |
 | `--json` | `false` | Emit the final summary as JSON. |

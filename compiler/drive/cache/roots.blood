@@ -31,12 +31,18 @@
 /// on default rebuildable host roots (`objs`, `objs/object_receipt`, `objs/thinlto`, `k2-std`) and
 /// never touches `pkgs`, `pkgs/git`, external overrides, or a project store.
 ///
-/// Every root is validated against dangerous paths (relative, `.`/`..`/`.blood` segments,
-/// filesystem roots, UNC/device/drive-relative prefixes, `HOME`, `/tmp`, `/var/tmp`,
-/// `/private`, `/private/tmp`, `/private/var`, `/private/var/tmp`, `/private/var/home`, `/var/home`,
-/// `TMPDIR`/`TEMP`/`TMP`) and opened component-by-component with `O_NOFOLLOW | O_DIRECTORY`
-/// (rewriting only verified top-level POSIX OS aliases `/tmp -> /private/tmp`,
-/// `/var -> /private/var`, and `/home -> /var/home`, then re-validating before opening).
+/// Every root is validated against dangerous paths (relative, `.`/`..`/`.blood` segments other
+/// than a subdirectory strictly below `HOME/.blood` or Windows `USERPROFILE\.blood`, filesystem
+/// roots, UNC/device/drive-relative prefixes, `HOME`, `/tmp`, `/var/tmp`, `/private`,
+/// `/private/tmp`, `/private/var`, `/private/var/tmp`, `/private/var/home`, `/var/home`,
+/// `TMPDIR`/`TEMP`/`TMP`). Matching `blood.drive_core.is_cache_dir_usable`, the owning cache-root
+/// anchor (an explicit caller anchor, else an active non-default `BLOOD_OBJ_CACHE` or
+/// `BLOOD_PKG_CACHE` for itself and its direct managed children, else `CacheEnv.root()`, else the
+/// root itself, failing closed inside a forbidden `CacheEnv.root()` or on a mismatched explicit
+/// anchor) is opened with `O_NOFOLLOW | O_DIRECTORY` so symlinks and junctions strictly above the
+/// anchor are allowed, its resolved `std.os.physical_path` is re-validated against forbidden roots
+/// and verified against the opened descriptor's `FileId`, and every component below the anchor is
+/// opened with `O_NOFOLLOW | O_DIRECTORY`.
 /// Missing (`ENOENT`) roots are skipped cleanly; symlinked, forbidden, or unreadable roots
 /// fail with `HostCacheError` (surfaced as exit 2 by `blood cache prune` and reported as a
 /// sanitized stderr warning by best-effort auto-prune outside `--json` and `blood lsp`).
@@ -186,10 +192,22 @@ priv struct HcSystemAliases {
     home_var: bool = false
 }
 
+/// Which configured override roots may anchor an `hc_open_safe_root` call.
+@derive(Copy, std.Eq)
+priv enum CacheAnchorPolicy {
+    /// Only `CacheEnv.root()` (`.Auto` pruning excludes external overrides and `BLOOD_PKG_CACHE`).
+    DefaultOnly
+    /// `CacheEnv.root()` plus explicit `BLOOD_OBJ_CACHE` (default for object-cache callers).
+    DefaultAndObj
+    /// `CacheEnv.root()`, explicit `BLOOD_OBJ_CACHE`, and explicit `BLOOD_PKG_CACHE` (`.Explicit`).
+    AllConfigured
+}
+
 /// Per-prune validation context caching resolved forbidden env paths and probed OS aliases
-/// so opening roots and evicting `N` entries never repeats `Fs.resolve` walks.
+/// so opening roots and evicting `N` entries never repeats path-resolution walks.
 priv struct HcSafeRootCtx {
     env: HostCacheEnv
+    priv anchor_policy: CacheAnchorPolicy = .DefaultAndObj
     forbidden_loaded: bool
     forbidden: Vec<str>
     // 0 = unknown, 1 = not alias, 2 = verified canonical OS alias
@@ -445,17 +463,94 @@ priv fn hc_segment_forbidden(flavor: std.path.PathFlavor, seg: str) -> bool {
     seg == "." || seg == ".."
 }
 
-priv fn hc_has_forbidden_segment(flavor: std.path.PathFlavor, p: str, from: u64) -> bool {
+@derive(Copy, std.Eq)
+priv enum DotBloodRule {
+    RejectAll
+    DeferExact
+}
+
+priv fn hc_has_forbidden_segment(
+    flavor: std.path.PathFlavor,
+    p: str,
+    from: u64,
+    rule: DotBloodRule = .RejectAll,
+) -> bool {
     let at: u64 = from
     while at < p.len() {
         while at < p.len() && std.path.is_sep_in(flavor, p.byte(at)) { at = at + 1u64 }
         if at >= p.len() { break }
         let end: u64 = at
         while end < p.len() && !std.path.is_sep_in(flavor, p.byte(end)) { end = end + 1u64 }
-        if hc_segment_forbidden(flavor, p[at..end]) { return true }
+        let seg = p[at..end]
+        if hc_segment_forbidden(flavor, seg) {
+            if rule is .RejectAll || !seg.eq_ignore_ascii_case(".blood") { return true }
+        }
         at = end
     }
     false
+}
+
+/// Byte offset after the root prefix of a local absolute path (excluding UNC, verbatim, device,
+/// and drive-relative Windows paths).
+priv fn root_segment_start(flavor: std.path.PathFlavor, path: str) -> Option<u64> {
+    if path.starts_with("\\\\") || path.starts_with("//") { return .None }
+    match flavor {
+        .Posix => if std.path.is_abs_in(.Posix, path) { .Some(1) } else { .None }
+        .Windows => {
+            if !std.path.is_fully_qualified_win(path) { return .None }
+            let prefix = std.path.parse_win_prefix(path)
+            if !(prefix.kind is .DriveAbs) { return .None }
+            .Some(prefix.root_end)
+        }
+    }
+}
+
+/// Normalizes a clean, unpadded, absolute path accepted by `blood.host.cache_override_dir`
+/// (including Windows UNC paths, rejecting control bytes, leading POSIX `//`, verbatim, device, and
+/// `.`/`..` segments) without applying `.blood` or forbidden-root checks.
+priv fn normalize_cache_abs(flavor: std.path.PathFlavor, raw: str) -> Option<str> {
+    let .Some(clean) = blood.host.cache_override_dir(flavor, raw) else { return .None }
+    let norm = std.path.normalize_in(flavor, clean)
+    if norm == "" { .None } else { .Some(norm) }
+}
+
+/// Like [[normalize_cache_abs]], also rejecting Windows UNC paths so filesystem resolution only
+/// touches local absolute paths.
+priv fn normalize_local_abs(flavor: std.path.PathFlavor, raw: str) -> Option<str> {
+    let .Some(norm) = normalize_cache_abs(flavor, raw) else { return .None }
+    if root_segment_start(flavor, norm) is .None { return .None }
+    .Some(norm)
+}
+
+priv fn refused_root_error(path: str) -> HostCacheError {
+    HostCacheError { path: path.clone(), code: std.os.EACCES, why: "refused unsafe or forbidden cache root" }
+}
+
+priv fn refused_resolved_root_error(path: str) -> HostCacheError {
+    HostCacheError { path: path.clone(), code: std.os.EACCES, why: "refused cache root resolving to a forbidden directory" }
+}
+
+/// If `home_raw` is a clean local absolute non-root path without forbidden segments and `norm`
+/// sits strictly below `<home>/.blood/` (the installer's `~/.blood` directory, never
+/// `<home>/.blood` itself), returns the byte offset of the first segment after `<home>/.blood/`.
+priv fn home_dot_blood_rest_offset(norm: str, home_raw: str, env: HostCacheEnv) -> Option<u64> {
+    let flavor = env.flavor
+    let .Some(home) = blood.host.cache_override_dir(flavor, home_raw) else { return .None }
+    let .Some(home_start) = root_segment_start(flavor, home) else { return .None }
+    if hc_has_forbidden_segment(flavor, home, home_start) { return .None }
+    let home_norm = std.path.normalize_in(flavor, home)
+    if home_norm == "" || std.path.is_root_in(flavor, home_norm) { return .None }
+    let dot_blood = std.path.join_in(flavor, home_norm, ".blood")
+    if norm.len() <= dot_blood.len() + 1 || !hc_path_under_for(env, norm, dot_blood) { return .None }
+    .Some(dot_blood.len() + 1)
+}
+
+priv fn home_dot_blood_suffix_start(norm: str, env: HostCacheEnv, home: str, user_profile: str) -> Option<u64> {
+    if home_dot_blood_rest_offset(norm, home, env) is .Some(offset) { return .Some(offset) }
+    if env.flavor is .Windows {
+        return home_dot_blood_rest_offset(norm, user_profile, env)
+    }
+    .None
 }
 
 priv fn hc_path_eq(flavor: std.path.PathFlavor, a: str, b: str) -> bool {
@@ -472,9 +567,11 @@ priv fn hc_path_eq_for(env: HostCacheEnv, a: str, b: str) -> bool {
 
 priv fn hc_path_under_for(env: HostCacheEnv, path: str, parent: str) -> bool {
     if hc_path_eq_for(env, path, parent) { return true }
-    if parent.len() == 0u64 { return false }
-    if path.len() <= parent.len() || !std.path.is_sep_in(env.flavor, path.byte(parent.len())) { return false }
-    hc_path_eq_for(env, path[0u64..parent.len()].clone(), parent)
+    if parent.len() == 0u64 || path.len() <= parent.len() { return false }
+    let ends_sep = std.path.is_sep_in(env.flavor, parent.byte(parent.len() - 1u64))
+    let sep_at = if ends_sep { parent.len() - 1u64 } else { parent.len() }
+    if !std.path.is_sep_in(env.flavor, path.byte(sep_at)) { return false }
+    hc_path_eq_for(env, path[0u64..parent.len()], parent)
 }
 
 priv fn hc_env_forbidden_vars(env: HostCacheEnv) -> Vec<str> {
@@ -514,40 +611,32 @@ priv fn hc_is_forbidden_root(flavor: std.path.PathFlavor, norm: str, env: HostCa
 /// Lexically validates and normalizes a candidate cache root path. Rejects relative paths,
 /// embedded NULs, UNC/verbatim/device/drive-relative prefixes (`\\server\share`, `//...`,
 /// `C:`, `\foo`), any `.`, `..`, or `.blood` segment (ASCII case-insensitive, stripping
-/// trailing ASCII `.` and `' '` on Windows) before or after normalization,
-/// filesystem roots (`/`, `C:\`), and sensitive top-level roots (`HOME`, `/tmp`, `/var/tmp`,
-/// `TMPDIR`, `TEMP`, `TMP`, `XDG_CACHE_HOME`, `LOCALAPPDATA`, `USERPROFILE`).
+/// trailing ASCII `.` and `' '` on Windows) before or after normalization, filesystem roots
+/// (`/`, `C:\`), and sensitive top-level roots (`HOME`, `/tmp`, `/var/tmp`, `TMPDIR`, `TEMP`,
+/// `TMP`, `XDG_CACHE_HOME`, `LOCALAPPDATA`, `USERPROFILE`). The single `.blood` directory
+/// directly under a clean non-root `HOME` (or `USERPROFILE` on Windows) is permitted for
+/// subdirectories strictly below it (such as `~/.blood/cache`), while `<home>/.blood` itself and
+/// any further `.blood` segment stay rejected.
 pub fn host_cache_validate_root_for(raw: str, env: HostCacheEnv) -> Option<str> {
+    validate_root_with_homes(raw, env, env.home, env.user_profile)
+}
+
+/// Shared validator for [[host_cache_validate_root_for]] and physical-path checks, matching the
+/// `<home>/.blood/<subdir>` allowance against `home` / `user_profile` while still checking every
+/// forbidden root on the full `env`.
+priv fn validate_root_with_homes(raw: str, env: HostCacheEnv, home: str, user_profile: str) -> Option<str> {
     let flavor = env.flavor
     let .Some(trimmed) = blood.host.strip_cache_base(flavor, raw.trim()) else { return .None }
-    if trimmed.len() == 0u64 || hc_has_nul(trimmed) { return Option<str>.None }
-    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") { return Option<str>.None }
-    let seg_start: u64 = match flavor {
-        std.path.PathFlavor.Posix => {
-            if !std.path.is_abs_in(std.path.PathFlavor.Posix, trimmed) { return Option<str>.None }
-            1u64
-        }
-        std.path.PathFlavor.Windows => {
-            if !std.path.is_fully_qualified_win(trimmed) { return Option<str>.None }
-            let raw_b = std.bytes.of_str(trimmed)
-            let wp = std.path.parse_win_prefix(raw_b.view_of())
-            if !(wp.kind is std.path.WinPrefixKind.DriveAbs) { return Option<str>.None }
-            wp.root_end
-        }
-    }
-    if hc_has_forbidden_segment(flavor, trimmed, seg_start) { return Option<str>.None }
+    if trimmed.len() == 0 || hc_has_nul(trimmed) { return .None }
+    let .Some(segment_start) = root_segment_start(flavor, trimmed) else { return .None }
+    if hc_has_forbidden_segment(flavor, trimmed, segment_start, .DeferExact) { return .None }
     let norm = std.path.normalize_in(flavor, trimmed)
-    if norm.len() == 0u64 || std.path.is_root_in(flavor, norm) { return Option<str>.None }
-    let norm_start: u64 = match flavor {
-        std.path.PathFlavor.Posix => 1u64
-        std.path.PathFlavor.Windows => {
-            let nb = std.bytes.of_str(norm)
-            std.path.parse_win_prefix(nb.view_of()).root_end
-        }
-    }
-    if hc_has_forbidden_segment(flavor, norm, norm_start) { return Option<str>.None }
-    if hc_is_forbidden_root(flavor, norm, env) { return Option<str>.None }
-    Option<str>.Some(norm)
+    if norm.len() == 0 || std.path.is_root_in(flavor, norm) { return .None }
+    let .Some(norm_start) = root_segment_start(flavor, norm) else { return .None }
+    let check_from = home_dot_blood_suffix_start(norm, env, home, user_profile) ?? norm_start
+    if hc_has_forbidden_segment(flavor, norm, check_from) { return .None }
+    if hc_is_forbidden_root(flavor, norm, env) { return .None }
+    .Some(norm)
 }
 
 priv fn hc_current_env() -> HostCacheEnv needs { std.os.Libc } {
@@ -591,6 +680,11 @@ priv fn hc_default_objs_dir_for(env: HostCacheEnv) -> Option<str> {
 /// fallback directory).
 priv fn hc_xdg_base_dir_for(env: HostCacheEnv) -> Option<str> {
     env.cache_env().root()
+}
+
+priv fn validated_cache_base(env: HostCacheEnv) -> Option<str> {
+    let .Some(base) = hc_xdg_base_dir_for(env) else { return .None }
+    host_cache_validate_root_for(base, env)
 }
 
 priv fn hc_path_eq_aliased(env: HostCacheEnv, a: str, b: str, aliases: HcSystemAliases) -> bool {
@@ -637,6 +731,14 @@ priv fn hc_strip_base_for(flavor: std.path.PathFlavor, raw: str) -> Option<str> 
 priv fn hc_normalize_pkg_override(raw: str, env: HostCacheEnv) -> Option<str> {
     let .Some(stripped) = blood.host.strip_cache_base(env.flavor, raw) else { return .None }
     host_cache_validate_root_for(stripped, env)
+}
+
+/// Validates and normalizes an explicit `BLOOD_CACHE_DIR` override using
+/// `blood.host.cache_override_dir` (rejecting padding, dot segments, and control bytes) followed
+/// by `host_cache_validate_root_for`.
+priv fn normalize_cache_dir_override(raw: str, env: HostCacheEnv) -> Option<str> {
+    let .Some(dir) = blood.host.cache_override_dir(env.flavor, raw) else { return .None }
+    host_cache_validate_root_for(dir, env)
 }
 
 /// Matches `blood.drive_core.resolve_package_cache_for_checkout` without creating directories or
