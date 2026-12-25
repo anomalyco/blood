@@ -953,20 +953,27 @@ static void handle_ime_composition(WinShell *s, LPARAM lp) {
     if (!himc) return;
     uint64_t ts = mono_ns();
 
+    bool result_ok = true;
     if ((lp & GCS_RESULTSTR) != 0) {
+        result_ok = false;
         LONG bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, NULL, 0u);
-        if (bytes > 0) {
+        if (bytes == 0) {
+            result_ok = true;
+        } else if (bytes > 0) {
             size_t wcount = (size_t)bytes / sizeof(wchar_t);
             wchar_t *wbuf = calloc(wcount + 1u, sizeof(wchar_t));
             if (wbuf) {
                 LONG got_b = ImmGetCompositionStringW(himc, GCS_RESULTSTR, wbuf, (DWORD)bytes);
-                if (got_b > 0) {
+                if (got_b == 0) {
+                    result_ok = true;
+                } else if (got_b > 0) {
                     int wc = (int)((size_t)got_b / sizeof(wchar_t));
                     int need = WideCharToMultiByte(CP_UTF8, 0u, wbuf, wc, NULL, 0, NULL, NULL);
                     if (need > 0) {
                         uint8_t *u8 = malloc((size_t)need);
                         if (u8) {
-                            int n8 = WideCharToMultiByte(CP_UTF8, 0u, wbuf, wc, (char *)u8, need, NULL, NULL);
+                            int n8 = WideCharToMultiByte(
+                                CP_UTF8, 0u, wbuf, wc, (char *)u8, need, NULL, NULL);
                             if (n8 > 0) {
                                 AcquireSRWLockExclusive(&s->mu);
                                 bool composed = s->ime_preedit.len > 0u;
@@ -982,6 +989,7 @@ static void handle_ime_composition(WinShell *s, LPARAM lp) {
                                         .t_ns = ts,
                                     })) {
                                         ui_ime_buf_clear(&s->ime_preedit);
+                                        result_ok = true;
                                     } else {
                                         ui_ime_commit_queue_unpush(&s->ime_commits);
                                     }
@@ -997,7 +1005,7 @@ static void handle_ime_composition(WinShell *s, LPARAM lp) {
         }
     }
 
-    if ((lp & GCS_COMPSTR) != 0) {
+    if (result_ok && (lp & GCS_COMPSTR) != 0) {
         LONG bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, NULL, 0u);
         uint32_t pre_len = 0u;
         uint32_t byte_cur = 0u;
@@ -1038,10 +1046,15 @@ static void handle_ime_composition(WinShell *s, LPARAM lp) {
                             free(u8);
                         }
                     }
+                } else if (got_b == 0) {
+                    AcquireSRWLockExclusive(&s->mu);
+                    ui_ime_buf_clear(&s->ime_preedit);
+                    ReleaseSRWLockExclusive(&s->mu);
+                    emit_preedit = true;
                 }
                 free(wbuf);
             }
-        } else {
+        } else if (bytes == 0) {
             AcquireSRWLockExclusive(&s->mu);
             ui_ime_buf_clear(&s->ime_preedit);
             ReleaseSRWLockExclusive(&s->mu);

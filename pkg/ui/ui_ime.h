@@ -8,9 +8,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifndef UI_IME_BUF_CAP
-#define UI_IME_BUF_CAP 1024u
-#endif
 #ifndef UI_IME_INLINE_CAP
 #define UI_IME_INLINE_CAP 64u
 #endif
@@ -18,7 +15,6 @@
 #define UI_IME_COMMIT_INLINE 16u
 #endif
 
-_Static_assert(UI_IME_BUF_CAP >= 5u, "UI_IME_BUF_CAP must hold at least one 4-byte scalar + NUL");
 _Static_assert(UI_IME_INLINE_CAP >= 5u, "UI_IME_INLINE_CAP must hold a 4-byte scalar + NUL");
 _Static_assert(UI_IME_COMMIT_INLINE >= 1u, "UI_IME_COMMIT_INLINE must be positive");
 
@@ -208,14 +204,25 @@ static inline uint32_t ui_ime_commit_queue_push(UiImeCommitQueue *q, const uint8
     if (!q || !buf || len == 0u) return 0u;
     size_t n = ui_utf8_clamp(buf, len, len);
     if (n == 0u || n > (size_t)INT32_MAX) return 0u;
+    UiImeBuf staged = { 0 };
+    if (!ui_ime_buf_set(&staged, buf, n)) return 0u;
     uint32_t active_cap = ui_ime_commit_queue_cap(q);
     UiImeBuf *slots = q->heap ? q->heap : q->inl;
     if (q->count == active_cap) {
-        if (active_cap > UINT32_MAX / 2u) return 0u;
+        if (active_cap > UINT32_MAX / 2u) {
+            ui_ime_buf_free(&staged);
+            return 0u;
+        }
         uint32_t new_cap = active_cap * 2u;
-        if ((size_t)new_cap > SIZE_MAX / sizeof(UiImeBuf)) return 0u;
+        if ((size_t)new_cap > SIZE_MAX / sizeof(UiImeBuf)) {
+            ui_ime_buf_free(&staged);
+            return 0u;
+        }
         UiImeBuf *next = (UiImeBuf *)calloc((size_t)new_cap, sizeof(UiImeBuf));
-        if (!next) return 0u;
+        if (!next) {
+            ui_ime_buf_free(&staged);
+            return 0u;
+        }
         for (uint32_t i = 0u; i < q->count; i++) {
             next[i] = slots[(q->head + i) % active_cap];
         }
@@ -229,7 +236,7 @@ static inline uint32_t ui_ime_commit_queue_push(UiImeCommitQueue *q, const uint8
         slots = next;
     }
     uint32_t slot = q->tail % active_cap;
-    if (!ui_ime_buf_set(&slots[slot], buf, n)) return 0u;
+    slots[slot] = staged;
     q->tail = (slot + 1u) % active_cap;
     q->count++;
     return (uint32_t)n;
@@ -245,16 +252,6 @@ static inline void ui_ime_commit_queue_unpush(UiImeCommitQueue *q) {
     q->tail = slot;
     q->count--;
     ui_ime_commit_queue_shrink_if_empty(q);
-}
-
-// Returns the valid UTF-8 byte length of the oldest queued commit without popping, or 0 if empty.
-static inline size_t ui_ime_commit_queue_peek_len(const UiImeCommitQueue *q) {
-    if (!q || q->count == 0u) return 0u;
-    uint32_t active_cap = ui_ime_commit_queue_cap(q);
-    const UiImeBuf *slots = q->heap ? q->heap : q->inl;
-    const UiImeBuf *entry = &slots[q->head % active_cap];
-    const uint8_t *data = (const uint8_t *)ui_ime_buf_data(entry);
-    return ui_utf8_clamp(data, (size_t)entry->len, (size_t)entry->len);
 }
 
 // Non-destructive pop: copies the oldest queued commit into `out[0..out_cap]` only when `out_cap`

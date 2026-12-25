@@ -762,23 +762,40 @@ static bool ti_copy_str(UiImeBuf *dst, const char *src) {
 static void ti_enter(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *surf) {
     (void)d; (void)ti; (void)surf;
 }
+static void ti_clear_pending(LinuxShell *s) {
+    s->ti_pending_preedit = false;
+    s->ti_preedit_pend_begin = 0;
+    s->ti_preedit_pend_end = 0;
+    ui_ime_buf_clear(&s->ti_preedit_pend);
+    s->ti_pending_commit = false;
+    s->ti_commit_failed = false;
+    ui_ime_buf_clear(&s->ti_commit_pend);
+}
 static void ti_leave(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *surf) {
     (void)ti; (void)surf;
     LinuxShell *s = d;
-    s->ti_pending_preedit = false;
-    ui_ime_buf_clear(&s->ti_preedit_pend);
-    s->ti_pending_commit = false;
-    ui_ime_buf_clear(&s->ti_commit_pend);
     pthread_mutex_lock(&s->mu);
+    ti_clear_pending(s);
     bool had = s->ime_preedit.len > 0u;
     ui_ime_buf_clear(&s->ime_preedit);
-    if (had) (void)ui_linux_push_locked(s, (HostEvent){ .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = mono_ns() });
+    if (had) {
+        (void)ui_linux_push_locked(s, (HostEvent){
+            .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = mono_ns(),
+        });
+    }
     pthread_mutex_unlock(&s->mu);
 }
-static void ti_preedit(void *d, struct zwp_text_input_v3 *ti, const char *text, int32_t cb, int32_t ce) {
+static void ti_preedit(void *d, struct zwp_text_input_v3 *ti, const char *text,
+                       int32_t cb, int32_t ce) {
     (void)ti;
     LinuxShell *s = d;
-    if (!ti_copy_str(&s->ti_preedit_pend, text)) return;
+    if (!ti_copy_str(&s->ti_preedit_pend, text)) {
+        ui_ime_buf_clear(&s->ti_preedit_pend);
+        s->ti_preedit_pend_begin = 0;
+        s->ti_preedit_pend_end = 0;
+        s->ti_pending_preedit = false;
+        return;
+    }
     s->ti_preedit_pend_begin = cb < 0 ? 0 : cb;
     s->ti_preedit_pend_end = ce < 0 ? s->ti_preedit_pend_begin : ce;
     s->ti_pending_preedit = true;
@@ -786,8 +803,20 @@ static void ti_preedit(void *d, struct zwp_text_input_v3 *ti, const char *text, 
 static void ti_commit(void *d, struct zwp_text_input_v3 *ti, const char *text) {
     (void)ti;
     LinuxShell *s = d;
-    if (!ti_copy_str(&s->ti_commit_pend, text)) return;
+    if (!text || text[0] == '\0') {
+        ui_ime_buf_clear(&s->ti_commit_pend);
+        s->ti_pending_commit = false;
+        s->ti_commit_failed = false;
+        return;
+    }
+    if (!ti_copy_str(&s->ti_commit_pend, text)) {
+        ui_ime_buf_clear(&s->ti_commit_pend);
+        s->ti_pending_commit = false;
+        s->ti_commit_failed = true;
+        return;
+    }
     s->ti_pending_commit = true;
+    s->ti_commit_failed = false;
 }
 static void ti_delete_surrounding(void *d, struct zwp_text_input_v3 *ti, uint32_t before, uint32_t after) {
     (void)d; (void)ti; (void)before; (void)after;
@@ -797,28 +826,25 @@ static void ti_done(void *d, struct zwp_text_input_v3 *ti, uint32_t serial) {
     LinuxShell *s = d;
     uint64_t ts = mono_ns();
     pthread_mutex_lock(&s->mu);
-    if (s->ti_pending_commit) {
-        bool committed = true;
-        if (s->ti_commit_pend.len > 0u) {
-            committed = ui_linux_ime_queue_commit_locked(
+    bool commit_ok = !s->ti_commit_failed;
+    if (commit_ok && s->ti_pending_commit && s->ti_commit_pend.len > 0u) {
+        if (ui_linux_ime_queue_commit_locked(
                 s,
                 (const uint8_t *)ui_ime_buf_data(&s->ti_commit_pend),
                 s->ti_commit_pend.len,
                 s->ime_preedit.len > 0u,
-                ts);
-        }
-        if (committed) {
+                ts)) {
             if (!s->ti_pending_preedit && s->ime_preedit.len > 0u) {
                 ui_ime_buf_clear(&s->ime_preedit);
                 (void)ui_linux_push_locked(s, (HostEvent){
                     .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts,
                 });
             }
-            s->ti_pending_commit = false;
-            ui_ime_buf_clear(&s->ti_commit_pend);
+        } else {
+            commit_ok = false;
         }
     }
-    if (s->ti_pending_preedit && !s->ti_pending_commit) {
+    if (commit_ok && s->ti_pending_preedit) {
         const uint8_t *pdata = (const uint8_t *)ui_ime_buf_data(&s->ti_preedit_pend);
         if (ui_ime_buf_set(&s->ime_preedit, pdata, (size_t)s->ti_preedit_pend.len)) {
             uint32_t plen = s->ime_preedit.len;
@@ -834,9 +860,8 @@ static void ti_done(void *d, struct zwp_text_input_v3 *ti, uint32_t serial) {
                 .kind = UI_EV_PREEDIT, .mods = plen, .a = cb, .b = ce, .t_ns = ts,
             });
         }
-        s->ti_pending_preedit = false;
-        ui_ime_buf_clear(&s->ti_preedit_pend);
     }
+    ti_clear_pending(s);
     pthread_mutex_unlock(&s->mu);
 }
 static const struct zwp_text_input_v3_listener ti_l = {

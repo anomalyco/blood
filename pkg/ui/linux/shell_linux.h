@@ -169,6 +169,7 @@ typedef struct LinuxShell {
     struct zwp_text_input_v3         *ti;
     bool                              ti_pending_preedit;
     bool                              ti_pending_commit;
+    bool                              ti_commit_failed;
     UiImeBuf                          ti_preedit_pend;
     int32_t                           ti_preedit_pend_begin;
     int32_t                           ti_preedit_pend_end;

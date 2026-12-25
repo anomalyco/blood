@@ -1117,6 +1117,8 @@ static void snapshot_ime_preedit(MacShell *s, ImePreeditSnap *out) {
     pthread_mutex_unlock(&s->mu);
 }
 
+enum { IME_ENCODE_STACK_CAP = 1024u };
+
 static bool ime_encode_nsstring(NSString *str, uint8_t *stack, size_t stack_cap,
                                 const uint8_t **out_bytes, size_t *out_len,
                                 uint8_t **out_heap) {
@@ -1139,18 +1141,21 @@ static bool ime_encode_nsstring(NSString *str, uint8_t *stack, size_t stack_cap,
         uint8_t *buf = (uint8_t *)malloc((size_t)exact);
         if (!buf) return false;
         NSUInteger used = 0u;
+        NSRange rem = NSMakeRange(0u, 0u);
         BOOL ok = [str getBytes:buf
                       maxLength:exact
                      usedLength:&used
                        encoding:NSUTF8StringEncoding
                         options:0
                           range:NSMakeRange(0u, u16_len)
-                 remainingRange:NULL];
-        *out_len = ok ? ui_utf8_clamp(buf, (size_t)used, (size_t)exact)
-                      : nsstring_to_utf8(str, buf, (size_t)exact);
-        *out_bytes = buf;
-        *out_heap = buf;
-        return true;
+                 remainingRange:&rem];
+        if (ok && rem.length == 0u && used == exact) {
+            *out_len = ui_utf8_clamp(buf, (size_t)used, (size_t)exact);
+            *out_bytes = buf;
+            *out_heap = buf;
+            return true;
+        }
+        free(buf);
     }
     if (u16_len > (NSUInteger)INT32_MAX / 3u) return false;
     size_t cap = (size_t)u16_len * 3u;
@@ -1690,11 +1695,14 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return;
     NSString *str = plain_string_from_ime(string);
-    uint8_t stack_utf8[UI_IME_BUF_CAP];
+    uint8_t stack_utf8[IME_ENCODE_STACK_CAP];
     const uint8_t *utf8 = stack_utf8;
     size_t raw_len = 0u;
     uint8_t *heap_utf8 = NULL;
     if (!ime_encode_nsstring(str, stack_utf8, sizeof(stack_utf8), &utf8, &raw_len, &heap_utf8)) {
+        pthread_mutex_lock(&s->mu);
+        s->ime_handled_key = false;
+        pthread_mutex_unlock(&s->mu);
         return;
     }
     uint64_t ts = shell_now_ns(s);
@@ -1708,27 +1716,16 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     if (raw_len > 0u) {
         uint32_t queued = ui_ime_commit_queue_push(&s->ime_commits, utf8, raw_len);
         if (queued > 0u) {
-            uint32_t want = had_preedit ? 2u : 1u;
+            inbox_drop_stale_preedit_locked(s);
+            bool need_clear = had_preedit && !inbox_tail_is_preedit_clear_locked(s);
+            uint32_t want = need_clear ? 2u : 1u;
             while (inbox_free_locked(s) < want) {
                 if (!ui_inbox_evict_one(s->inbox, INBOX_CAP, s->inbox_head, &s->inbox_tail)) break;
             }
-            bool has_stale_preedit = false;
             if (inbox_free_locked(s) == 0u) {
-                for (uint32_t src = s->inbox_head; src != s->inbox_tail;
-                     src = (src + 1u) % INBOX_CAP) {
-                    if (s->inbox[src].kind == UI_EV_PREEDIT && s->inbox[src].mods > 0u) {
-                        has_stale_preedit = true;
-                        break;
-                    }
-                }
-            }
-            if (inbox_free_locked(s) == 0u && !has_stale_preedit) {
                 ui_ime_commit_queue_unpush(&s->ime_commits);
             } else {
-                inbox_drop_stale_preedit_locked(s);
-                bool need_clear = had_preedit && !inbox_tail_is_preedit_clear_locked(s);
-                uint32_t free_slots = inbox_free_locked(s);
-                if (need_clear && free_slots >= 2u &&
+                if (need_clear && inbox_free_locked(s) >= 2u &&
                     inbox_push_locked(s, (HostEvent){
                         .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts,
                     })) {
@@ -1777,7 +1774,7 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
         accepted = true;
     }
     bool wake = pushed && !s->headless && !s->ime_in_key && !tl_live_poll.in_appkit_send;
-    if (accepted) s->ime_handled_key = true;
+    s->ime_handled_key = accepted;
     pthread_mutex_unlock(&s->mu);
     free(heap_utf8);
     if (wake) post_wakeup_event();
@@ -1798,11 +1795,14 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return;
     NSString *str = plain_string_from_ime(string);
-    uint8_t stack_utf8[UI_IME_BUF_CAP];
+    uint8_t stack_utf8[IME_ENCODE_STACK_CAP];
     const uint8_t *utf8 = stack_utf8;
     size_t raw_len = 0u;
     uint8_t *heap_utf8 = NULL;
     if (!ime_encode_nsstring(str, stack_utf8, sizeof(stack_utf8), &utf8, &raw_len, &heap_utf8)) {
+        pthread_mutex_lock(&s->mu);
+        s->ime_handled_key = false;
+        pthread_mutex_unlock(&s->mu);
         return;
     }
     uint32_t copy_len = (uint32_t)raw_len;
@@ -1819,6 +1819,7 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     uint64_t ts = shell_now_ns(s);
     pthread_mutex_lock(&s->mu);
     if (!ui_ime_buf_set(&s->ime_preedit, utf8, raw_len)) {
+        s->ime_handled_key = false;
         pthread_mutex_unlock(&s->mu);
         free(heap_utf8);
         return;
@@ -5253,6 +5254,8 @@ void ui_shell_test_reopen(bool has_visible);
 bool ui_shell_test_async_wakes(void);
 bool ui_shell_test_icon_ready_wake(void);
 bool ui_shell_test_ime_repeat(void);
+void ui_shell_test_set_ime_handled_key(uint64_t host, bool handled);
+bool ui_shell_test_ime_handled_key(uint64_t host);
 bool ui_shell_test_modal_present_no_glyph_budget(void);
 uint32_t ui_shell_test_hotkey_sig(uint64_t host);
 bool ui_shell_test_frame_intersects_screens(NSRect want, const NSRect *visible_frames, size_t count);
@@ -5269,6 +5272,23 @@ void ui_shell_test_seed_flags(uint64_t host, uint8_t drag_owner, bool in_live_re
     s->in_live_resize = in_live_resize;
     s->sync_next_present = sync_next;
     s->shadow_dirty = shadow_dirty;
+}
+
+void ui_shell_test_set_ime_handled_key(uint64_t host, bool handled) {
+    BORROW_SHELL(s, host);
+    if (!s) return;
+    pthread_mutex_lock(&s->mu);
+    s->ime_handled_key = handled;
+    pthread_mutex_unlock(&s->mu);
+}
+
+bool ui_shell_test_ime_handled_key(uint64_t host) {
+    BORROW_SHELL(s, host);
+    if (!s) return false;
+    pthread_mutex_lock(&s->mu);
+    bool handled = s->ime_handled_key;
+    pthread_mutex_unlock(&s->mu);
+    return handled;
 }
 
 uint32_t ui_shell_test_flags(uint64_t host) {
