@@ -138,7 +138,7 @@ make_cc() { # path, leading flags, trailing link flags
             'for a in "$@"; do' \
             '    if [ "$skip_next" = 1 ]; then skip_next=0; continue; fi' \
             '    case $a in' \
-            '        -E|--version|-dumpmachine|-print-*|-###) exec '"$clang"' "$@" ;;' \
+            '        -E|--version|-dumpmachine) exec '"$clang"' "$@" ;;' \
             '        -c|-S) exec '"$clang"' '"$2"' "$@" ;;' \
             '        -v) probe_v=1 ;;' \
             '        --target=*) ;;' \
@@ -159,6 +159,20 @@ make_cc "$cc_v3" "" "-Wl,-z,x86-64-v3 -Wl,-z,nopack-relative-relocs"
 make_cc "$cc_base" "-mno-avx -mno-avx2 -mno-bmi -mno-bmi2" "-Wl,-z,nopack-relative-relocs"
 make_cc "$cc_arm" "-B$gcc_dir -L$gcc_dir -L$sysroot/lib -fuse-ld=lld" \
     "-fuse-ld=lld -Wl,-z,nopack-relative-relocs"
+
+: > "$work/logs/preflight.log"
+for shim in "$cc_v3" "$cc_base" "$cc_arm"; do
+    if ! "$shim" -v >> "$work/logs/preflight.log" 2>&1; then
+        tail -n 20 "$work/logs/preflight.log" >&2
+        die "wrapper -v default-config probe failed for $shim (log: $work/logs/preflight.log)"
+    fi
+done
+if ! "$cc_v3" -v --target=x86_64-unknown-linux-gnu >> "$work/logs/preflight.log" 2>&1 || \
+   ! "$cc_base" -v --target=x86_64-unknown-linux-gnu >> "$work/logs/preflight.log" 2>&1 || \
+   ! "$cc_arm" -v --target=aarch64-unknown-linux-gnu >> "$work/logs/preflight.log" 2>&1; then
+    tail -n 20 "$work/logs/preflight.log" >&2
+    die "wrapper -v --target default-config probe failed (log: $work/logs/preflight.log)"
+fi
 
 # load once per target database, then build; the log names the target on any failure.
 do_build() { # target, cpu, cc shim, triple ("" = host)
