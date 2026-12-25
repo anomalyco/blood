@@ -26,10 +26,12 @@ priv struct PushedEq {
 }
 
 /// Borrowed outer equality predicates and optional view output column names
-/// passed down by value into a `UNION ALL` compound source.
+/// passed down by value into a `UNION ALL` compound source. Separate `Derived`
+/// and `View` variants avoid passing an empty `[str]` borrow from `source_data`
+/// alongside `mut env` while keeping `Run` within 64 bytes.
 @derive(Copy)
 priv enum PushedRef {
-    None,
+    Absent,
     Derived([PushedEq]),
     View([PushedEq], [str]),
 }
@@ -74,7 +76,7 @@ priv enum PushSourceKind { Derived, MainView }
 priv fn enter_push_probe(mut env: Scope) -> PushProbeGuard {
     let saved_spec = env.spec_work
     let saved_total = env.total_spec_work
-    let rem = if env.push_work >= MAX_PUSH_WORK { 0u64 } else { MAX_PUSH_WORK - env.push_work }
+    let rem = MAX_PUSH_WORK.saturating_sub(env.push_work)
     if rem < MAX_SPEC_WORK {
         env.spec_work = std.num.max(env.spec_work, MAX_SPEC_WORK - rem)
     }
@@ -86,19 +88,15 @@ priv fn leave_push_probe(mut env: Scope, move guard: PushProbeGuard) {
     let saved_spec = guard.saved_spec
     let saved_total = guard.saved_total
     leave_spec_describe(mut env, move guard.desc)
-    let delta = if env.total_spec_work > saved_total { env.total_spec_work - saved_total } else { 0u64 }
+    let delta = env.total_spec_work.saturating_sub(saved_total)
     env.spec_work = saved_spec
     env.total_spec_work = saved_total
     env.push_work = env.push_work.saturating_add(delta)
 }
 
 priv fn push_probe_exhausted(env: Scope, guard: PushProbeGuard) -> bool {
-    let used_stmts = if env.statements > guard.desc.snap.statements {
-        env.statements - guard.desc.snap.statements
-    } else { 0u64 }
-    let spec_delta = if env.total_spec_work > guard.saved_total {
-        env.total_spec_work - guard.saved_total
-    } else { 0u64 }
+    let used_stmts = env.statements.saturating_sub(guard.desc.snap.statements)
+    let spec_delta = env.total_spec_work.saturating_sub(guard.saved_total)
     let spent = spec_delta.saturating_add(used_stmts)
     env.push_work.saturating_add(spent) >= MAX_PUSH_WORK ||
         env.spec_work.saturating_add(used_stmts) >= MAX_SPEC_WORK ||
@@ -145,20 +143,80 @@ priv fn unique_source_qualifier(q: Query, src_idx: u64, qual: str) -> bool {
     true
 }
 
+/// True when an unbound conjunct `e` may raise a runtime error, so later
+/// equality conjuncts must not be hoisted ahead of it into an inner source.
+/// Combines `expr_may_fail` and `expr_eval_class` with checks for fallible
+/// source columns, JSON-subtype literals, and fallible `SELECT`-list aliases.
+priv fn unbound_conj_may_fail(s: Schema, q: Query, e: ExprId, depth: u32) -> bool {
+    unbound_leaf_may_fail(s, q, e, depth) ||
+        expr_may_fail(q, e, [], depth) ||
+        is_sub_bearing(expr_eval_class(q, e, false, false, depth))
+}
+
+priv fn unbound_leaf_may_fail(s: Schema, q: Query, e: ExprId, depth: u32) -> bool {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return true }
+    let node = q.exprs[e.raw]
+    let next = depth + 1
+    match node.kind {
+        .Lit(v) => (node.json_lit is .Tvf | .Fn) && (v is .LitText),
+        .Name(span) => {
+            let name = span_str(q.lits.view_of(), span)
+            if is_unsafe_push_col(s, q, name, node.qualifier) { return true }
+            if e.raw.to_u64() >= q.projected && !node.no_alias &&
+                node.qualifier is .None && !node.in_main &&
+                find_select_alias(q.cols.view_of(), name) is .Some(ae) {
+                return unbound_conj_may_fail(s, q, ae, next)
+            }
+            false
+        }
+        .Alias(x) | .Positive(x) | .Neg(x) | .Not(x) => unbound_leaf_may_fail(s, q, x, next),
+        .IsNull(x) => unbound_leaf_may_fail(s, q, x.operand, next),
+        .And(a, b) | .Or(a, b) => unbound_leaf_may_fail(s, q, a, next) || unbound_leaf_may_fail(s, q, b, next),
+        .Bin(x) => unbound_leaf_may_fail(s, q, x.lhs, next) || unbound_leaf_may_fail(s, q, x.rhs, next),
+        .Between(x) => unbound_leaf_may_fail(s, q, x.operand, next) ||
+            unbound_leaf_may_fail(s, q, x.lo, next) || unbound_leaf_may_fail(s, q, x.hi, next),
+        .InList(x) => {
+            let base = x.first.to_u64()
+            let n = x.count.to_u64()
+            if !expr_args_in_bounds(q.args.len(), base, n) { return true }
+            if unbound_leaf_may_fail(s, q, x.operand, next) { return true }
+            for k in 0..n {
+                if unbound_leaf_may_fail(s, q, q.args[base + k], next) { return true }
+            }
+            false
+        }
+        .Truth(_) | .Rowid => false,
+        _ => true,
+    }
+}
+
+/// Collect `col = lit` conjuncts from `e` left to right. Returns `false` once a
+/// conjunct may fail at runtime (or the depth/count cap is reached) so later
+/// equalities are never hoisted ahead of a fallible predicate.
 priv fn collect_eq_conjuncts(
-    q: Query, e: ExprId, src_idx: u64, kind: PushSourceKind, mut spare: u64, depth: u32,
+    s: Schema, q: Query, e: ExprId, src_idx: u64, kind: PushSourceKind, mut spare: u64, depth: u32,
     mut out: Vec<PushedEq>,
-) {
-    if depth >= MAX_EXPR_DEPTH || out.len() >= MAX_PUSHED_EQS { return }
-    if e.raw.to_u64() >= q.exprs.len() { return }
+) -> bool {
+    if depth >= MAX_EXPR_DEPTH || out.len() >= MAX_PUSHED_EQS { return false }
+    if e.raw.to_u64() >= q.exprs.len() { return false }
     let node = q.exprs[e.raw]
     let sub_hints = EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN
-    if (node.hint & sub_hints) != 0 { return }
+    if (node.hint & sub_hints) != 0 { return false }
     if node.kind is .And(lhs, rhs) {
-        collect_eq_conjuncts(q, lhs, src_idx, kind, mut spare, depth + 1, mut out)
-        collect_eq_conjuncts(q, rhs, src_idx, kind, mut spare, depth + 1, mut out)
-        return
+        if !collect_eq_conjuncts(s, q, lhs, src_idx, kind, mut spare, depth + 1, mut out) {
+            return false
+        }
+        return collect_eq_conjuncts(s, q, rhs, src_idx, kind, mut spare, depth + 1, mut out)
     }
+    push_eq_conjunct(q, node, src_idx, kind, mut spare, mut out)
+    !unbound_conj_may_fail(s, q, e, depth)
+}
+
+priv fn push_eq_conjunct(
+    q: Query, node: ExprNode, src_idx: u64, kind: PushSourceKind, mut spare: u64,
+    mut out: Vec<PushedEq>,
+) {
+    let sub_hints = EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN
     let .Bin(bn) = node.kind else { return }
     if bn.op != CMP_EQ || node.collate is .Some { return }
     let (col_id, lit_id, col_on_left) = if q.exprs[bn.lhs.raw].kind is .Name {
@@ -214,14 +272,14 @@ priv fn collect_source_pushdown(q: Query, s: Schema, env: Scope, src_idx: u64) -
     if q.arms.len() > 0 || q.sources[src_idx].join is .Left { return [] }
     if q.filter is .None && !has_inner_on(q) { return [] }
     let .Some(kind) = push_source_kind(s, env, q.sources[src_idx]) else { return [] }
-    let spare = if env.retained >= MAX_RETAINED { 0u64 } else { MAX_RETAINED - env.retained }
+    let spare = MAX_RETAINED.saturating_sub(env.retained)
     let out: Vec<PushedEq> = []
     if q.filter is .Some(fe) {
-        collect_eq_conjuncts(q, fe, src_idx, kind, mut spare, 0, mut out)
+        if !collect_eq_conjuncts(s, q, fe, src_idx, kind, mut spare, 0, mut out) { return out }
     }
     for src in q.sources {
         if src.join is .Inner && src.on is .Some(oe) {
-            collect_eq_conjuncts(q, oe, src_idx, kind, mut spare, 0, mut out)
+            if !collect_eq_conjuncts(s, q, oe, src_idx, kind, mut spare, 0, mut out) { return out }
         }
     }
     out
@@ -320,18 +378,20 @@ priv fn snapshot_arm_meta(probe: Query, rel: Relation) -> PushArmMeta {
 
 /// True when `name` (with optional `qual`) may refer to a column whose read can
 /// fail when moved ahead of projection (virtual generated columns, negative
-/// slots, unsupported short-row defaults, or declared columns of an
-/// external-content FTS5 table).
+/// slots, unsupported short-row defaults, `json_each`/`json_tree` `value`, or
+/// declared columns of an external-content FTS5 table).
 priv fn is_unsafe_push_col(s: Schema, q: Query, name: str, qual: Option<StrSpan>) -> bool {
     for src in q.sources {
-        if src.sql.len() > 0 || !(src.tvf_kind is .None) { continue }
         if qual is .Some(qs) && !qualifier_matches(src, span_str(q.lits.view_of(), qs)) { continue }
+        if !(src.tvf_kind is .None) {
+            if name_eq(name, "value") { return true }
+            continue
+        }
+        if src.sql.len() > 0 { continue }
         if s.table_index(src.name) is .Some(ti) {
-            for col in s.tables[ti].cols {
-                if name_eq(col.name, name) &&
-                    (col.generated_virtual || col.slot < 0 || dflt_short_unsupported(col.dflt)) {
-                    return true
-                }
+            let table = s.tables[ti]
+            if table.col_index(name) is .Some(ci) && !fast_col_safe(table_ref_of(table), ci.to_u32()) {
+                return true
             }
         } else if s.fts_index(src.name) is .Some(fi) {
             let ft = s.fts[fi]
