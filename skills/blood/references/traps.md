@@ -38,7 +38,7 @@ Common diagnostics and CLI refusals:
 | `untyped_literal` | a bare literal with no type from its slot, suffix or use | write it (`let x: u64 = 5`, or `5u64`), or make an earlier use state it |
 | `loop_arity_mismatch` | `continue(..)` passes a different number of state values than the loop holds | pass every state variable, in order |
 | `unbound_name`, `dot_call` | `<name> is not bound; did you mean <near>?` | a near name is bound (typo, wrong case, an old name): use it; the hint lists up to three |
-| `dot_call` | `` `.copy()` is retired: write `.clone()` ... `` | strict ownership forbids `.copy()`; use `.clone()`, `.to_owned()` (views), or drop it on `std.Copy` |
+| `dot_call` | `` `.copy()` is retired: write `.clone()` ... `` | use `.clone()`, `.to_owned()` (non-slice views), `.to_vec()` (slices), or omit on `std.Copy` |
 | (a CLI refusal, no code) | ``--read-only-store needs an accepted head; run `blood check` first`` | the selected store has no accepted snapshot; run `blood check` without `--read-only-store` first, or verify `--db` / `$BLOOD_DB` |
 | `duplicate_definition` | one name declared twice in a scope | rename or delete one |
 | `second_class_closure` | ``a parameter written `T -> R` can only be called, or passed on to another one ..`` | to store or return it, declare the parameter as `fn(T) -> R`: callers can then pass only functions and closures with no captures, `needs` or `fails` |
