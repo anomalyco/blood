@@ -182,7 +182,11 @@ typedef struct LinuxShell {
     bool                  configured;
     int32_t               pending_w, pending_h;
     bool                  pending_full;
+    bool                  pending_fixed; // pending configure carries tiled, maximized, or fullscreen
     bool                  acked_full; // the last acked configure was fullscreen
+    bool                  acked_fixed; // the last acked configure pinned the surface size
+    bool                  wl_pinned_int_scale; // pinned size fell back to integer buffer_scale
+    int32_t               acked_w, acked_h; // last acked surface size in Wayland coordinates when pinned
     double                ptr_x, ptr_y;
     bool                  axis_fine;
 
@@ -327,6 +331,7 @@ UI_LINUX_INTERNAL void     wayland_dispatch_pending(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_request_frame(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_drop_frame(LinuxShell *s);
 UI_LINUX_INTERNAL bool     wayland_frame_ready(LinuxShell *s);
+UI_LINUX_INTERNAL bool     wayland_apply_ui_scale(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_set_title(LinuxShell *s);

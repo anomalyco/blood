@@ -450,7 +450,28 @@ static void compute_wayland_gpu_dims(
 
 static void wayland_gpu_dims(LinuxShell *s, float es, uint32_t *gw_out, uint32_t *gh_out, float *es_out) {
     int32_t want_bs = 1;
-    compute_wayland_gpu_dims(s->w_pt, s->h_pt, es, s->wl_comp_ver, s->scale, ui_gpu_max_dim(s->gpu), gw_out, gh_out, es_out, &want_bs);
+    uint32_t max_dim = ui_gpu_max_dim(s->gpu);
+    compute_wayland_gpu_dims(s->w_pt, s->h_pt, es, s->wl_comp_ver, s->scale, max_dim, gw_out, gh_out, es_out, &want_bs);
+    if (s->acked_fixed && want_bs >= 1 && (s->acked_w > 0 || s->acked_h > 0)) {
+        uint32_t ubs = (uint32_t)want_bs;
+        float px_sc = (isfinite(*es_out) && *es_out >= 0.25f) ? *es_out : 1.0f;
+        uint64_t lim_w = s->acked_w > 0 ? (uint64_t)(uint32_t)s->acked_w * (uint64_t)ubs : (uint64_t)max_dim;
+        uint64_t lim_h = s->acked_h > 0 ? (uint64_t)(uint32_t)s->acked_h * (uint64_t)ubs : (uint64_t)max_dim;
+        if (lim_w > (uint64_t)max_dim) lim_w = (uint64_t)max_dim;
+        if (lim_h > (uint64_t)max_dim) lim_h = (uint64_t)max_dim;
+        bool over_w = s->acked_w > 0 && (uint64_t)gpu_px_for_pt(*gw_out, px_sc, max_dim) > lim_w;
+        bool over_h = s->acked_h > 0 && (uint64_t)gpu_px_for_pt(*gh_out, px_sc, max_dim) > lim_h;
+        if (s->wl_pinned_int_scale || over_w || over_h) {
+            // Snap-up pushed a pinned surface past its configured extent; fall back to exact
+            // integer buffer_scale so the buffer stays divisible by want_bs and within the tile.
+            uint32_t max_pt = max_dim >= ubs ? max_dim / ubs : 1u;
+            uint32_t cap_w = (s->acked_w > 0 && (uint32_t)s->acked_w < max_pt) ? (uint32_t)s->acked_w : max_pt;
+            uint32_t cap_h = (s->acked_h > 0 && (uint32_t)s->acked_h < max_pt) ? (uint32_t)s->acked_h : max_pt;
+            *gw_out = s->w_pt < 1u ? 1u : (s->w_pt > cap_w ? cap_w : s->w_pt);
+            *gh_out = s->h_pt < 1u ? 1u : (s->h_pt > cap_h ? cap_h : s->h_pt);
+            *es_out = (float)want_bs;
+        }
+    }
     if (s->wl_surf && s->wl_comp_ver >= 3u && s->wl_buffer_scale != want_bs) {
         wl_surface_set_buffer_scale(s->wl_surf, want_bs);
         s->wl_buffer_scale = want_bs;
@@ -2248,7 +2269,7 @@ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
     sync_wayland_min_size(s);
     sync_x11_min_size(s);
     configure_x11_window_size(s);
-    resize_gpu_for_shell(s);
+    if (!wayland_apply_ui_scale(s)) resize_gpu_for_shell(s);
     return 1u;
 }
 
