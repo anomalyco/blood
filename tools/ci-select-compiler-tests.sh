@@ -571,6 +571,13 @@ while IFS= read -r f; do
     compiler/llvm/ir/unit_consts.blood) pick "compiler/llvm/llvm_consts_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood" ;;
     compiler/llvm/llvm_rt_prelude.blood|compiler/llvm/runtime/trap_sites.blood) pick "compiler/llvm/llvm_traps_tests.blood"; pick "compiler/llvm/llvm_fn_emit_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood"; pick "compiler/llvm/llvm_rt_region_tests.blood"; pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
     compiler/llvm/runtime/sigs.blood|compiler/llvm/runtime/needs.blood) pick "compiler/llvm/llvm_rt_sigs_tests.blood"; pick "compiler/llvm/llvm_r2_ssot_tests.blood"; pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
+    compiler/bir/layout_hash.blood|compiler/bir/layout_hash/*)
+      if ! is_test_file "$f"; then
+        pick "compiler/emit/cache_key_prop_tests.blood"
+        pick "compiler/link/repr_layout_tests.blood"
+        pick "compiler/llvm/repr_layout_tests.blood"
+      fi
+      ;;
     compiler/llvm/llvm_rt_glue.blood) pick "compiler/llvm/llvm_type_glue_tests.blood"; pick "compiler/llvm/llvm_rt_views_tests.blood"; pick "compiler/llvm/llvm_str_byte_tests.blood"; pick "compiler/llvm/llvm_str_push_tests.blood" ;;
     compiler/llvm/llvm_rt_views.blood) pick "compiler/llvm/llvm_rt_views_tests.blood"; pick "compiler/llvm/llvm_str_byte_tests.blood"; pick "compiler/llvm/llvm_str_push_tests.blood"; pick "compiler/llvm/llvm_rt_region_tests.blood" ;;
     compiler/llvm/llvm_crash_unwind.blood|compiler/llvm/runtime/symbolize.blood|compiler/llvm/runtime/export_frame.blood) pick "compiler/llvm/llvm_unit_unwind_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood"; pick "compiler/llvm/crash_trace_tests.blood"; pick "compiler/llvm/stack_cap_unwind_tests.blood"; pick "compiler/llvm/llvm_hot_unwind_tests.blood"; pick "compiler/llvm/llvm_mutex_unwind_tests.blood"; pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
@@ -705,11 +712,6 @@ while IFS= read -r cf; do
     compiler/emit/dev/projection.blood|compiler/emit/types.blood|compiler/emit/glue.blood|\
     compiler/bir/symbol_id.blood)
       pick "compiler/emit/cache_key_prop_tests.blood"
-      ;;
-    compiler/bir/layout_hash.blood|compiler/bir/layout_hash/*)
-      pick "compiler/emit/cache_key_prop_tests.blood"
-      pick "compiler/link/repr_layout_tests.blood"
-      pick "compiler/llvm/repr_layout_tests.blood"
       ;;
     # Driver differential triggers: object publish/receipts, build products, checkout, close, verdicts.
     compiler/emit/direct/receipt.blood|compiler/emit/direct/receipt/*|compiler/emit/direct/publish.blood|compiler/emit/build.blood|\
