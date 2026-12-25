@@ -43,6 +43,24 @@ const SCALARS = [
   'f16', 'f32', 'f64',
 ];
 
+// Contextual words excluded from starting a `view T` operand (`view_type_start`
+// in `compiler/syntax/parse/expr/type_args.blood`).
+const VIEW_EXCLUDED_WORDS = [
+  'is', 'as', 'in', 'where', 'from', 'needs', 'fails', 'catch',
+];
+
+const CONTEXT_WORDS = [
+  'pub', 'prop', 'default', 'bundle', 'shareable',
+  'extern', 'service', 'layer', 'trait', 'impl', 'type', 'linear',
+  'defer', 'errdefer', 'view', 'dyn',
+  'fail', 'try', 'provide',
+];
+
+const FORK_CONTEXT_WORDS = [
+  'assert',
+  'scope', 'fork', 'all', 'race', 'race_ok', 'with_timeout', 'quote',
+];
+
 module.exports = grammar({
   name: 'blood',
 
@@ -55,8 +73,8 @@ module.exports = grammar({
   ],
 
   // Scanned in src/scanner.c: plain and raw string tokens, line-break guards
-  // for `[`, `(`, closure-header `{`, and `.`, plus contextual-keyword and
-  // error-recovery sentinels.
+  // for `[`, `(`, closure-header `{`, `.`, and `view`, plus contextual-keyword
+  // and error-recovery sentinels.
   externals: $ => [
     $.string_content,
     $.raw_string,
@@ -64,7 +82,9 @@ module.exports = grammar({
     $._no_nl_lparen,
     $._no_nl_closure_lbrace,
     $._member_dot,
+    $._view_eol,
     $._no_postfix_open,
+    $._no_postfix_brace,
     $._no_detached_dot,
     $._no_member_dot,
     $._error_sentinel,
@@ -96,14 +116,9 @@ module.exports = grammar({
     // Additional contextual words allowed in `_ident` (compiler/syntax/parse_words.blood).
     [$.assert_expr, $._ident],
     [$.view_type, $._binder, $._ident],
-    [$._view_atom_type, $.view_type, $._ident],
-    [$._view_atom_type, $._view_type_nfa, $._ident],
-    [$.view_type, $._ident],
-    [$._binder, $._ident],
     [$.path_segment, $.block_params],
     [$.quote_open, $._ident],
-    [$._type_non_tuple_atom, $.view_type],
-    [$._type_atom_base, $._view_atom_type],
+    [$._view_atom_type, $.view_type],
     [$._closure_return],
     [$._closure_return_nfa],
     [$.pipe_closure_type],
@@ -442,29 +457,41 @@ module.exports = grammar({
       $.tuple_type,
     ),
 
+    // Same as `_type_non_tuple_atom`, except the leading unescaped segment of a
+    // `type_path` excludes the 8 clause words rejected by `view_type_start`
+    // (`compiler/syntax/parse/expr/type_args.blood`).
+    _view_non_tuple_atom: $ => choice(
+      alias($._view_type_path, $.type_path),
+      $.scalar_type,
+      $.self_type,
+      $.dyn_type,
+      $.slice_type,
+      $.array_type,
+      $.dollar_hole,
+    ),
+
     _view_atom_type: $ => prec.right(seq('view', choice(
-      $._type_non_tuple_atom,
+      $._view_non_tuple_atom,
       alias($._view_atom_type, $.view_type),
     ))),
 
     view_type: $ => prec.right(seq('view', choice(
-      $._type_atom_base,
+      $._view_non_tuple_atom,
+      $.tuple_type,
       $.view_type,
       $.closure_type,
       $.pipe_closure_type,
       $.fn_type,
     ))),
 
-    // Dynamic +1 keeps `(x: view A)` as one `view_type` binder without
-    // penalizing `view` as an expression identifier in `a < view[i] || view[j] > .d`
-    // (`type_arguments` uses `_type`, never `_type_nfa`).
-    _view_type_nfa: $ => prec.dynamic(1, prec.right(seq('view', choice(
-      $._type_atom_base,
+    _view_type_nfa: $ => prec.right(seq('view', choice(
+      $._view_non_tuple_atom,
+      $.tuple_type,
       alias($._view_type_nfa, $.view_type),
       alias($._closure_type_nfa, $.closure_type),
       alias($._pipe_closure_type_nfa, $.pipe_closure_type),
       alias($._fn_type_nfa, $.fn_type),
-    )))),
+    ))),
 
     dyn_type: $ => seq('dyn', $.type_path),
 
@@ -818,9 +845,29 @@ module.exports = grammar({
 
     path_segment: $ => field('name', choice($._name, alias($.scalar_type, $.identifier))),
 
-    type_path: $ => prec.right(seq($.type_segment, repeat(seq('.', $.type_segment)))),
+    // Only the trailing segment takes type arguments (`parse_type_atom` in
+    // `compiler/syntax/parse/type.blood`), so `|v| -> view Option<u64> .None`
+    // keeps `.None` as the closure body instead of a dotted type segment.
+    type_path: $ => prec.right(seq(
+      repeat(seq(alias($._bare_type_segment, $.type_segment), '.')),
+      $.type_segment,
+    )),
+
+    _view_type_path: $ => prec.right(choice(
+      seq(
+        alias($._view_bare_type_segment, $.type_segment),
+        '.',
+        repeat(seq(alias($._bare_type_segment, $.type_segment), '.')),
+        $.type_segment,
+      ),
+      alias($._view_type_segment, $.type_segment),
+    )),
+
+    _bare_type_segment: $ => prec(1, $._name),
+    _view_bare_type_segment: $ => prec(1, $._view_name),
 
     type_segment: $ => prec.right(seq($._name, optional($.type_arguments))),
+    _view_type_segment: $ => prec.right(seq($._view_name, optional($.type_arguments))),
 
     _bare_path: $ => seq($._name, repeat(seq('.', $._name))),
 
@@ -960,7 +1007,7 @@ module.exports = grammar({
       optional(';'),
     ),
 
-    defer_statement: $ => seq(choice('defer', 'errdefer'), choice($._no_postfix_open, $._expr), optional(';')),
+    defer_statement: $ => seq(choice('defer', 'errdefer'), choice($._no_postfix_open, $._no_postfix_brace, $._expr), optional(';')),
 
     if_expr: $ => prec.right(seq(
       'if',
@@ -1025,7 +1072,7 @@ module.exports = grammar({
       $._catch_block,
     )),
 
-    try_result_expr: $ => prec.right(PREC.PREFIX, seq('try', choice($._no_postfix_open, $._no_member_dot, field('operand', $._expr)))),
+    try_result_expr: $ => prec.right(PREC.PREFIX, seq('try', choice($._no_postfix_open, $._no_postfix_brace, $._no_member_dot, field('operand', $._expr)))),
 
     catch_arm: $ => seq(
       field('pattern', $._expr),
@@ -1085,7 +1132,7 @@ module.exports = grammar({
     )),
 
     assert_expr: $ => prec.dynamic(1, prec.right(PREC.PREFIX, seq('assert', choice($._no_postfix_open, $._no_detached_dot, $._expr)))),
-    fail_expr: $ => prec.dynamic(1, prec.right(PREC.PREFIX, seq('fail', choice($._no_postfix_open, $._no_detached_dot, $._expr)))),
+    fail_expr: $ => prec.dynamic(1, prec.right(PREC.PREFIX, seq('fail', choice($._no_postfix_open, $._no_postfix_brace, $._no_detached_dot, $._expr)))),
 
     return_expr: $ => prec(PREC.PREFIX, seq('return', optional($._expr))),
     break_expr: $ => prec(PREC.PREFIX, seq('break', optional($._expr))),
@@ -1141,21 +1188,21 @@ module.exports = grammar({
     // Most stay at prec(-1) so the keyword form wins without a GLR fork when followed
     // by its construct; words still used as variables before `{`, `(`, or uncomma'd
     // match arms stay at default precedence with explicit `conflicts:` entries above.
-    _ident: $ => choice(
+    _view_ident: $ => choice(
       $.identifier,
-      prec(-1, alias(choice(
-        'pub', 'prop', 'default', 'bundle', 'shareable',
-        'extern', 'service', 'layer', 'trait', 'impl', 'type', 'linear',
-        'is', 'as', 'in', 'where', 'from', 'needs', 'fails', 'catch',
-        'defer', 'errdefer', 'dyn',
-        'fail', 'try', 'provide',
-      ), $.identifier)),
-      alias(choice(
-        'assert', 'view',
-        'scope', 'fork', 'all', 'race', 'race_ok', 'with_timeout', 'quote',
-      ), $.identifier),
+      prec(-1, alias(choice(...CONTEXT_WORDS), $.identifier)),
+      alias($._view_eol, $.identifier),
+      alias(choice(...FORK_CONTEXT_WORDS), $.identifier),
     ),
 
+    _ident: $ => choice(
+      $.identifier,
+      prec(-1, alias(choice(...CONTEXT_WORDS, ...VIEW_EXCLUDED_WORDS), $.identifier)),
+      alias($._view_eol, $.identifier),
+      alias(choice(...FORK_CONTEXT_WORDS), $.identifier),
+    ),
+
+    _view_name: $ => choice($._view_ident, $.raw_identifier),
     _name: $ => choice($._ident, $.raw_identifier),
 
     identifier: _ => /[A-Za-z_][A-Za-z0-9_]*/,

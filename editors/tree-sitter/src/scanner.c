@@ -26,9 +26,16 @@
 ///   `expr_dot_literal_ahead` (`parse/expr.blood`): rejected after a line break
 ///   when the next token begins with `[A-Z]` or `{` (implicit variant `.Some` or
 ///   inferred struct `.{ ... }`), and never splitting `..`, `..=`, or `...`.
+/// - `VIEW_EOL`: contextual `view` followed only by horizontal whitespace and a
+///   line break or `//` line comment, so `view` stays a bare identifier instead
+///   of opening `view T` across a newline (`eat_view_type` in `parse/type.blood`).
 /// - `NO_POSTFIX_OPEN`: never emitted; valid immediately after contextual
-///   prefix keywords (`assert`, `fail`, `try`, `defer`, `errdefer`) so `(`, `[`,
-///   and `{` stay plain literals/blocks rather than postfixing the keyword.
+///   prefix keywords (`assert`, `fail`, `try`, `defer`, `errdefer`) so `(` and
+///   `[` stay plain literals/groups rather than postfixing the keyword.
+/// - `NO_POSTFIX_BRACE`: never emitted; valid immediately after `fail`, `try`,
+///   `defer`, and `errdefer` (not `assert`, per `assert_operand_start` in
+///   `parse/expr.blood` and `expr_head_forbids_brace` in `parse/words.blood`) so
+///   `{` stays a plain block rather than a paren-less trailing-closure call.
 /// - `NO_DETACHED_DOT`: never emitted; valid immediately after `assert` and
 ///   `fail` so same-line whitespace-separated `.Variant` / `.{` stays a plain
 ///   `.` while attached `assert.member` / `fail.member` and indented
@@ -48,7 +55,9 @@ enum TokenType {
   NO_NL_LPAREN,
   NO_NL_CLOSURE_LBRACE,
   MEMBER_DOT,
+  VIEW_EOL,
   NO_POSTFIX_OPEN,
+  NO_POSTFIX_BRACE,
   NO_DETACHED_DOT,
   NO_MEMBER_DOT,
   ERROR_SENTINEL,
@@ -66,9 +75,6 @@ enum PrevToken {
   PREV_BRACE_KW,
   PREV_PIPE_OPEN,
   PREV_PIPE_OPEN_LINE,
-  PREV_PIPE_MAYBE_OPEN,
-  PREV_PIPE_AMBIG,
-  PREV_AMBIG_BRACE_KW,
 };
 
 void *tree_sitter_blood_external_scanner_create(void) { return NULL; }
@@ -249,8 +255,9 @@ static bool skip_char_literal(TSLexer *lexer, size_t *budget) {
 static bool skip_balanced(TSLexer *lexer, size_t *budget, int32_t open,
                           size_t depth);
 
-/// Skips `"..."` or `"""..."""` starting at the opening `"`. Handles `\`
-/// escapes and, with `INTERP_ALLOW` (not `b"` / `c"`), skips `$$` and nested
+/// Skips `"..."` or (with `INTERP_ALLOW` only; `b"""` and `c"""` are rejected
+/// per `bytes_scan_end` / `cstr_scan_end`) `"""..."""` starting at the opening
+/// `"`. Handles `\` escapes and, with `INTERP_ALLOW`, skips `$$` and nested
 /// `${...}` interpolation holes.
 static bool skip_string_or_block_string(TSLexer *lexer, size_t *budget,
                                         size_t depth,
@@ -260,6 +267,7 @@ static bool skip_string_or_block_string(TSLexer *lexer, size_t *budget,
   if (!lexer->eof(lexer) && lexer->lookahead == '"') {
     if (!advance_bounded(lexer, budget)) return false;
     if (!lexer->eof(lexer) && lexer->lookahead == '"') {
+      if (interp != INTERP_ALLOW) return false;
       if (!advance_bounded(lexer, budget)) return false;
       is_block = true;
     } else {
@@ -441,7 +449,6 @@ static bool scan_closure_header(TSLexer *lexer) {
   char stack[MAX_NEST_DEPTH];
   size_t sp = 0;
   uint32_t pipes = 0;
-  uint32_t pipe_parity = 0;
 
   for (;;) {
     bool saw_nl = false;
@@ -449,31 +456,19 @@ static bool scan_closure_header(TSLexer *lexer) {
     if (saw_nl && prev == PREV_PIPE_OPEN_LINE) prev = PREV_OTHER;
 
     int32_t c = lexer->lookahead;
-    // Resolve a tentatively closed `|` (after an opening `|` or `,` inside
-    // `|...|`): only `=>`, `->`, `,`, a single `|`, or plain `from`/`fails`
-    // can follow a closing pipe at depth 0; anything else means it opened a
-    // nested pipe-closure type, so undo the decrement and push (+2).
-    if ((prev == PREV_PIPE_AMBIG && c != '=' && c != '-' && c != ',' &&
-         c != '|' && !is_ident_start(c)) ||
-        (prev == PREV_AMBIG_BRACE_KW && c != '{' && !is_ident_start(c))) {
-      if (pipes > MAX_NEST_DEPTH - 2) return false;
-      pipes += 2;
-      prev = PREV_OTHER;
-    }
     if (c == '=') {
       if (!advance_bounded(lexer, &budget)) return false;
       if (lexer->eof(lexer) || lexer->lookahead != '>') return false;
-      return sp == 0 && pipes == 0 && (pipe_parity & 1u) == 0;
+      return sp == 0 && pipes == 0;
     }
     if (c == '{') {
-      if ((prev != PREV_BRACE_KW && prev != PREV_AMBIG_BRACE_KW) ||
-          !skip_brace_list(lexer, &budget)) {
+      if (prev != PREV_BRACE_KW || !skip_brace_list(lexer, &budget)) {
         return false;
       }
       prev = PREV_OTHER;
     } else if (c == '$') {
       if (!advance_bounded(lexer, &budget)) return false;
-      if (lexer->eof(lexer)) return false;
+      if (!skip_lookahead_trivia(lexer, &budget, NULL)) return false;
       if (lexer->lookahead == '(') {
         if (!skip_balanced(lexer, &budget, '(', sp)) return false;
       } else if (scan_ident(lexer, &budget, buf, sizeof(buf), &len) ==
@@ -512,30 +507,20 @@ static bool scan_closure_header(TSLexer *lexer) {
       prev = PREV_OTHER;
     } else if (c == '|') {
       if (!advance_bounded(lexer, &budget)) return false;
-      enum PrevToken next = PREV_OTHER;
       if (!lexer->eof(lexer) && lexer->lookahead == '|') {
         // `||` is a single zero-argument pipe-closure type atom.
         if (!advance_bounded(lexer, &budget)) return false;
-        if (prev == PREV_PIPE_AMBIG) {
-          if (pipes > MAX_NEST_DEPTH - 2) return false;
-          pipes += 2;
-        }
       } else if (sp == 0) {
-        pipe_parity ^= 1u;
         if (prev == PREV_PIPE_OPEN || prev == PREV_PIPE_OPEN_LINE) {
           if (pipes >= MAX_NEST_DEPTH) return false;
           pipes++;
-          next = PREV_PIPE_MAYBE_OPEN;
-        } else if (prev == PREV_PIPE_MAYBE_OPEN && pipes > 0) {
-          pipes--;
-          next = PREV_PIPE_AMBIG;
         } else if (pipes > 0) {
           pipes--;
         } else {
           return false;
         }
       }
-      prev = next;
+      prev = PREV_OTHER;
     } else if (c == '-') {
       if (!advance_bounded(lexer, &budget)) return false;
       if (lexer->eof(lexer) || lexer->lookahead != '>') return false;
@@ -551,7 +536,7 @@ static bool scan_closure_header(TSLexer *lexer) {
       prev = PREV_DOT;
     } else if (c == ',') {
       if (!advance_bounded(lexer, &budget)) return false;
-      prev = (sp == 0 && pipes > 0) ? PREV_PIPE_MAYBE_OPEN : PREV_OTHER;
+      prev = PREV_OTHER;
     } else if (is_digit(c)) {
       if (sp == 0 || (stack[sp - 1] != '<' && stack[sp - 1] != ';')) {
         return false;
@@ -563,16 +548,11 @@ static bool scan_closure_header(TSLexer *lexer) {
     } else if (is_ident_start(c)) {
       enum IdentKind kind = scan_ident(lexer, &budget, buf, sizeof(buf), &len);
       if (kind == IDENT_NONE) return false;
-      bool is_brace_kw = kind == IDENT_PLAIN && prev != PREV_DOT &&
-                         (ident_eq(buf, sizeof(buf), len, "from") ||
-                          ident_eq(buf, sizeof(buf), len, "fails"));
-      if (prev == PREV_PIPE_AMBIG && !is_brace_kw) {
-        if (pipes > MAX_NEST_DEPTH - 2) return false;
-        pipes += 2;
-      }
       enum PrevToken next = PREV_OTHER;
-      if (is_brace_kw) {
-        next = (prev == PREV_PIPE_AMBIG) ? PREV_AMBIG_BRACE_KW : PREV_BRACE_KW;
+      if (kind == IDENT_PLAIN && prev != PREV_DOT &&
+          (ident_eq(buf, sizeof(buf), len, "from") ||
+           ident_eq(buf, sizeof(buf), len, "fails"))) {
+        next = PREV_BRACE_KW;
       } else if (kind == IDENT_PLAIN && prev != PREV_DOT && sp == 0) {
         if (ident_eq(buf, sizeof(buf), len, "mut") ||
             ident_eq(buf, sizeof(buf), len, "move")) {
@@ -606,7 +586,7 @@ bool tree_sitter_blood_external_scanner_scan(void *payload, TSLexer *lexer,
 
   if (!valid_symbols[RAW_STRING] && !valid_symbols[NO_NL_LBRACKET] &&
       !valid_symbols[NO_NL_LPAREN] && !valid_symbols[NO_NL_CLOSURE_LBRACE] &&
-      !valid_symbols[MEMBER_DOT]) {
+      !valid_symbols[MEMBER_DOT] && !valid_symbols[VIEW_EOL]) {
     return false;
   }
 
@@ -624,6 +604,24 @@ bool tree_sitter_blood_external_scanner_scan(void *payload, TSLexer *lexer,
     }
   }
   if (lexer->eof(lexer)) return false;
+
+  if (valid_symbols[VIEW_EOL] && lexer->lookahead == 'v') {
+    for (const char *p = "view"; *p != '\0'; p++) {
+      if (lexer->eof(lexer) || lexer->lookahead != *p) return false;
+      lexer->advance(lexer, false);
+    }
+    if (!lexer->eof(lexer) && is_ident_cont(lexer->lookahead)) return false;
+    lexer->mark_end(lexer);
+    while (!lexer->eof(lexer) && is_hspace(lexer->lookahead)) lexer->advance(lexer, false);
+    if (lexer->eof(lexer)) return false;
+    bool eol = is_newline(lexer->lookahead);
+    if (!eol && lexer->lookahead == '/') {
+      lexer->advance(lexer, false);
+      eol = !lexer->eof(lexer) && lexer->lookahead == '/';
+    }
+    if (eol) lexer->result_symbol = VIEW_EOL;
+    return eol;
+  }
 
   if (valid_symbols[RAW_STRING] && lexer->lookahead == 'r') {
     lexer->advance(lexer, false);
@@ -649,7 +647,7 @@ bool tree_sitter_blood_external_scanner_scan(void *payload, TSLexer *lexer,
     return true;
   }
 
-  if (valid_symbols[NO_NL_CLOSURE_LBRACE] && !valid_symbols[NO_POSTFIX_OPEN] &&
+  if (valid_symbols[NO_NL_CLOSURE_LBRACE] && !valid_symbols[NO_POSTFIX_BRACE] &&
       !saw_newline && lexer->lookahead == '{') {
     lexer->advance(lexer, false);
     lexer->mark_end(lexer);
