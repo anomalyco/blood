@@ -810,6 +810,47 @@ function Test-BloodFileBytesEqual {
     }
 }
 
+function Test-BloodLockException {
+    <#
+    .SYNOPSIS
+        Returns $true when ErrorRecord wraps a lock/access I/O exception
+        (IOException or UnauthorizedAccessException), excluding path-too-long
+        and file/directory-not-found errors. Matches Test-BloodUninstallLockException in
+        uninstall.ps1 because install.ps1 is distributed standalone.
+    #>
+    param([Parameter(Mandatory = $true)]$ErrorRecord)
+
+    $seen = New-Object System.Collections.Generic.List[object]
+    $queue = New-Object System.Collections.Generic.Queue[object]
+    if ($null -ne $ErrorRecord.Exception) { $queue.Enqueue($ErrorRecord.Exception) }
+    $sawLock = $false
+    while ($queue.Count -gt 0) {
+        $ex = $queue.Dequeue()
+        if ($null -eq $ex) { continue }
+        $alreadySeen = $false
+        foreach ($s in $seen) {
+            if ([object]::ReferenceEquals($s, $ex)) {
+                $alreadySeen = $true
+                break
+            }
+        }
+        if ($alreadySeen) { continue }
+        $seen.Add($ex)
+        if ($ex -is [System.IO.PathTooLongException] -or $ex -is [System.IO.FileNotFoundException] -or $ex -is [System.IO.DirectoryNotFoundException]) {
+            return $false
+        }
+        if ($ex -is [System.IO.IOException] -or $ex -is [System.UnauthorizedAccessException]) {
+            $sawLock = $true
+        }
+        if ($null -ne $ex.InnerException) { $queue.Enqueue($ex.InnerException) }
+        $erProp = $ex.PSObject.Properties['ErrorRecord']
+        if ($null -ne $erProp -and $null -ne $erProp.Value -and $null -ne $erProp.Value.Exception) {
+            $queue.Enqueue($erProp.Value.Exception)
+        }
+    }
+    return $sawLock
+}
+
 function Invoke-BloodWithRetry {
     param(
         [Parameter(Mandatory = $true)]
@@ -2075,7 +2116,7 @@ function Invoke-BloodInstall {
                 }
             }
             $lockHint = ""
-            if (($swapError.Exception -is [System.UnauthorizedAccessException]) -or ($swapError.Exception -is [System.IO.IOException])) {
+            if (Test-BloodLockException -ErrorRecord $swapError) {
                 $lockHint = " Close running processes locking install files and retry the upgrade."
             }
             if ($rollbackClean) {

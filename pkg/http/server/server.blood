@@ -334,8 +334,8 @@ pub linear struct BoundServer {
 }
 
 /// Wraps an already-bound listening descriptor `listener` and resolved `addr` into a
-/// `(BoundServer, ServerHandle)` pair. `BoundServer` takes ownership of `listener` and closes it on
-/// [[BoundServer.run]] exit or [[BoundServer.close]].
+/// `(BoundServer, ServerHandle)` pair. `BoundServer` takes ownership of `listener` and closes it
+/// when graceful drain begins, on [[BoundServer.run]] exit, or on [[BoundServer.close]].
 pub fn BoundServer.from_listener(move listener: std.os.Fd, addr: BoundAddr, move config: ServerConfig) -> (BoundServer, ServerHandle) {
     let handle: ServerHandle = server_handle_new(addr.clone())
     let caller: ServerHandle = handle.share()
@@ -407,7 +407,7 @@ pub fn BoundServer.handle(s: BoundServer) -> ServerHandle { s.handle.share() }
 /// marking all associated [[ServerHandle]]s done (so waiters can rebind immediately).
 pub fn BoundServer.close(move s: BoundServer) needs { std.sys.Net } {
     let BoundServer { listener, config: _, handle } = move s
-    bound_server_finish(move handle, move listener)
+    bound_server_finish(move handle, .Some(move listener))
 }
 
 priv service ServerSignalOps {
@@ -505,14 +505,26 @@ priv layer ManagedSocketTransport(listener: i32): SocketTransportOps needs { Ser
     fn is_live() -> bool { true }
 }
 
-priv fn bound_server_finish(move handle: ServerHandle, move listener: std.os.Fd) needs { std.sys.Net } {
-    std.sys.Net.close_quiet(move listener)
+priv fn bound_server_finish(
+    move handle: ServerHandle,
+    move listener: Option<std.os.Fd>,
+) needs { std.sys.Net } {
+    drop_owned_listener(move listener)
     server_handle_mark_done(handle)
     handle.release()
 }
 
-priv fn server_begin_drain(handle: ServerHandle, mut r: Reactor, now_ms: u64, drain_ms: u64, flush_first: bool) needs { SseHub, ServerSignalOps, ServiceDispatchOps, SocketTransportOps, std.sys.Poll } {
-    let none: NoTransport = NoTransport {}
+priv fn server_begin_drain(
+    handle: ServerHandle,
+    mut r: Reactor,
+    mut listener: Option<std.os.Fd>,
+    now_ms: u64,
+    drain_ms: u64,
+    flush_first: bool,
+) needs {
+    SseHub, ServerSignalOps, ServiceDispatchOps, SocketTransportOps, std.sys.Net, std.sys.Poll
+} {
+    let none = NoTransport {}
     server_handle_mark_draining(handle)
     if flush_first {
         flush_sse_hub_core(mut r, mut none, now_ms)
@@ -520,6 +532,7 @@ priv fn server_begin_drain(handle: ServerHandle, mut r: Reactor, now_ms: u64, dr
     }
     ServerSignalOps.unwatch(mut r)
     begin_drain_core(mut r, mut none, now_ms, drain_ms)
+    close_reactor_listener(mut r, mut listener)
     deliver_exchange_sockets(mut r)
 }
 
@@ -537,6 +550,7 @@ priv fn server_maybe_reload(handle: ServerHandle, mut seen_gen: u64, mut router:
 
 priv fn bound_server_turn(
     mut r: Reactor,
+    mut listener: Option<std.os.Fd>,
     handle: ServerHandle,
     session: ExchangeSession,
     mut seen_gen: u64,
@@ -547,12 +561,15 @@ priv fn bound_server_turn(
     has_sig_fd: bool,
     drain_ms: u64,
     pulls_more: bool,
-) -> (bool, u64) needs { Exchange, Ticker, SseHub, WorkerLane, PipeLane, ServerSignalOps, ServiceDispatchOps, SocketTransportOps, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+) -> (bool, u64) needs {
+    Exchange, Ticker, SseHub, WorkerLane, PipeLane, ServerSignalOps, ServiceDispatchOps,
+    SocketTransportOps, std.sys.Net, std.sys.Poll, std.sys.Clock
+} fails { std.sys.IoError } {
     if !r.is_draining() {
         if handle.is_stopping() {
-            let stop_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+            let stop_ms = std.sys.Clock.now() / 1_000_000
             SocketTransportOps.set_now(stop_ms)
-            server_begin_drain(handle, mut r, stop_ms, drain_ms, true)
+            server_begin_drain(handle, mut r, mut listener, stop_ms, drain_ms, true)
             return (pulls_more, stop_ms)
         }
         // Apply any SIGHUP or reload() that landed before the waker was installed or while
@@ -578,7 +595,7 @@ priv fn bound_server_turn(
     SocketTransportOps.set_now(cur.ms)
     if !r.is_draining() {
         if handle.is_stopping() {
-            server_begin_drain(handle, mut r, cur.ms, drain_ms, true)
+            server_begin_drain(handle, mut r, mut listener, cur.ms, drain_ms, true)
         } else {
             server_maybe_reload(handle, mut seen_gen, mut router)
         }
@@ -592,16 +609,18 @@ priv fn bound_server_turn(
     deliver_exchange_sockets(mut r)
     if !r.is_draining() {
         if handle.is_stopping() {
-            server_begin_drain(handle, mut r, cur.ms, drain_ms, true)
+            server_begin_drain(handle, mut r, mut listener, cur.ms, drain_ms, true)
         } else if tick_due(eff_tick, cur.ms, next_tick_ms) is .Some(ms) {
             let action: TickAction = Ticker.on_tick(ms)
             flush_sse_hub_core(mut r, mut none, cur.ms)
             deliver_exchange_sockets(mut r)
             match action {
-                TickAction.Stop => server_begin_drain(handle, mut r, cur.ms, drain_ms, false),
-                TickAction.Continue => next_tick_ms = next_tick_after(eff_tick, cur.ms, next_tick_ms),
+                .Stop => server_begin_drain(handle, mut r, mut listener, cur.ms, drain_ms, false),
+                .Continue => next_tick_ms = next_tick_after(eff_tick, cur.ms, next_tick_ms),
             }
         }
+    } else {
+        close_reactor_listener(mut r, mut listener)
     }
     (next_more, cur.ms)
 }
@@ -661,20 +680,27 @@ priv fn bound_server_claim_lanes(
 }
 
 priv fn bound_server_arm(
-    mut r: Reactor, handle: ServerHandle, eff_tick: Option<u64>, drain_ms: u64,
-) -> (bool, u64) needs { SseHub, ServerSignalOps, SocketTransportOps, std.sys.Poll, std.sys.Clock, ServiceDispatchOps } fails { std.sys.IoError } {
-    let has_sig_fd: bool = ServerSignalOps.has_fd()
+    mut r: Reactor,
+    mut listener: Option<std.os.Fd>,
+    handle: ServerHandle,
+    eff_tick: Option<u64>,
+    drain_ms: u64,
+) -> (bool, u64) needs {
+    SseHub, ServerSignalOps, SocketTransportOps, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    ServiceDispatchOps
+} fails { std.sys.IoError } {
+    let has_sig_fd = ServerSignalOps.has_fd()
     if !handle.is_stopping() {
         ServerSignalOps.watch(mut r)?
         ServerSignalOps.drain(handle)?
     }
-    let start_ms: u64 = std.sys.Clock.now() / 1_000_000u64
-    let next_tick_ms: u64 = match eff_tick {
+    let start_ms = std.sys.Clock.now() / 1_000_000
+    let next_tick_ms = match eff_tick {
         .Some(iv) => sat_add_ms(start_ms, iv),
-        .None => 0u64,
+        .None => 0,
     }
     if handle.is_stopping() {
-        server_begin_drain(handle, mut r, start_ms, drain_ms, false)
+        server_begin_drain(handle, mut r, mut listener, start_ms, drain_ms, false)
     } else {
         // Atomic CAS refuses to set READY if a concurrent shutdown/drain already flipped state.
         handle.set_ready(true)
@@ -682,9 +708,20 @@ priv fn bound_server_arm(
     (has_sig_fd, next_tick_ms)
 }
 
-priv fn bound_server_session_loop(listener: std.os.Fd, move config: ServerConfig, handle: ServerHandle, session: ExchangeSession) needs { Exchange, Ticker, SseHub, WorkerLane, PipeLane, ServerSignalOps, SocketTransportOps, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, RouteConflict } {
-    let lraw: i32 = listener.borrow().raw_fd()
-    let (seen_gen, router): (u64, Router) = bound_server_prepare(listener, handle)?
+priv fn bound_server_session_loop(
+    lraw: i32,
+    mut listener: Option<std.os.Fd>,
+    move config: ServerConfig,
+    handle: ServerHandle,
+    session: ExchangeSession,
+) needs {
+    Exchange, Ticker, SseHub, WorkerLane, PipeLane, ServerSignalOps, SocketTransportOps,
+    std.sys.Net, std.sys.Poll, std.sys.Clock
+} fails { std.sys.IoError, RouteConflict } {
+    let (seen_gen, router) = match listener {
+        .Some(fd) => bound_server_prepare(fd, handle)?,
+        .None => fail std.sys.io(.Invalid, "missing listener"),
+    }
     let r: Reactor = bound_server_open_reactor(config.config, lraw, effective_max_conns(config.max_conns))?
     let rid: u64 = r.id()
     let none: NoTransport = NoTransport {}
@@ -707,11 +744,13 @@ priv fn bound_server_session_loop(listener: std.os.Fd, move config: ServerConfig
         let (attached_workers, attached_pipes): (bool, bool) = bound_server_claim_lanes(rid, handle, move waker)?
         defer { if attached_workers { WorkerLane.release_reactor(rid) } }
         defer { if attached_pipes { PipeLane.release_reactor(rid, mut r.poll) } }
-        let (has_sig_fd, next_tick_ms): (bool, u64) = bound_server_arm(mut r, handle, eff_tick, config.drain_ms)?
-        let pulls_more: bool = false
+        let (has_sig_fd, next_tick_ms) = bound_server_arm(
+            mut r, mut listener, handle, eff_tick, config.drain_ms,
+        )?
+        let pulls_more = false
         while keeps_serving(r) {
-            let (nm, _): (bool, u64) = bound_server_turn(
-                mut r, handle, session, mut seen_gen, mut router, mut date_cache,
+            let (nm, _) = bound_server_turn(
+                mut r, mut listener, handle, session, mut seen_gen, mut router, mut date_cache,
                 eff_tick, mut next_tick_ms, has_sig_fd, config.drain_ms, pulls_more,
             )?
             pulls_more = nm
@@ -721,33 +760,40 @@ priv fn bound_server_session_loop(listener: std.os.Fd, move config: ServerConfig
 
 priv fn bound_server_loop(move s: BoundServer, expect_unix: bool) needs { Exchange, Ticker, SseHub, WorkerLane, PipeLane, ServerSignalOps, ServerAcceptOps, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, RouteConflict } {
     let BoundServer { listener, config, handle } = move s
-    defer bound_server_finish(move handle, move listener)
-    let is_unix: bool = handle.addr().is_unix()
+    let lraw = listener.borrow().raw_fd()
+    let owned: Option<std.os.Fd> = .Some(move listener)
+    defer bound_server_finish(move handle, move owned)
+    let is_unix = handle.addr().is_unix()
     if expect_unix && !is_unix {
-        fail std.sys.io(std.sys.IoKind.Invalid, "TCP BoundServer requires BoundServer.run")
+        fail std.sys.io(.Invalid, "TCP BoundServer requires BoundServer.run")
     }
     if !expect_unix && is_unix {
-        fail std.sys.io(std.sys.IoKind.Invalid, "Unix-domain BoundServer requires BoundServer.run_unix")
+        fail std.sys.io(.Invalid, "Unix-domain BoundServer requires BoundServer.run_unix")
     }
-    let lraw: i32 = listener.borrow().raw_fd()
-    let session: ExchangeSession = ExchangeSession.new()
+    let session = ExchangeSession.new()
     defer session.close()
     provide { ManagedSocketTransport(lraw) } {
-        bound_server_session_loop(listener, move config, handle, session)?
+        bound_server_session_loop(lraw, mut owned, move config, handle, session)?
     }
 }
 
 priv fn bound_server_tls_session(
-    listener: std.os.Fd,
     lraw: i32,
+    mut listener: Option<std.os.Fd>,
     move config: ServerConfig,
     handle: ServerHandle,
     session: ExchangeSession,
     tls_t: TlsServerTransport,
-) needs { Exchange, Ticker, SseHub, WorkerLane, PipeLane, ServerSignalOps, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, RouteConflict } {
-    let max_c: u64 = effective_max_conns(config.max_conns)
+) needs {
+    Exchange, Ticker, SseHub, WorkerLane, PipeLane, ServerSignalOps, std.sys.Net, std.sys.Poll,
+    std.sys.Clock, std.sys.Random
+} fails { std.sys.IoError, RouteConflict } {
+    let max_c = effective_max_conns(config.max_conns)
     tls_server_transport_refill_seeds(tls_t, max_c)?
-    let (seen_gen, router): (u64, Router) = bound_server_prepare(listener, handle)?
+    let (seen_gen, router) = match listener {
+        .Some(fd) => bound_server_prepare(fd, handle)?,
+        .None => fail std.sys.io(.Invalid, "missing listener"),
+    }
     provide { TlsSocketTransport(tls_t) } {
         let r: Reactor = bound_server_open_reactor(config.config, lraw, max_c)?
         let rid: u64 = r.id()
@@ -767,14 +813,16 @@ priv fn bound_server_tls_session(
             let (attached_workers, attached_pipes): (bool, bool) = bound_server_claim_lanes(rid, handle, move waker)?
             defer { if attached_workers { WorkerLane.release_reactor(rid) } }
             defer { if attached_pipes { PipeLane.release_reactor(rid, mut r.poll) } }
-            let (has_sig_fd, next_tick_ms): (bool, u64) = bound_server_arm(mut r, handle, eff_tick, config.drain_ms)?
-            let pulls_more: bool = false
+            let (has_sig_fd, next_tick_ms) = bound_server_arm(
+                mut r, mut listener, handle, eff_tick, config.drain_ms,
+            )?
+            let pulls_more = false
             while keeps_serving(r) {
                 if !r.is_draining() {
                     tls_server_transport_refill_seeds(tls_t, max_c)?
                 }
-                let (nm, _): (bool, u64) = bound_server_turn(
-                    mut r, handle, session, mut seen_gen, mut router, mut date_cache,
+                let (nm, _) = bound_server_turn(
+                    mut r, mut listener, handle, session, mut seen_gen, mut router, mut date_cache,
                     eff_tick, mut next_tick_ms, has_sig_fd, config.drain_ms, pulls_more,
                 )?
                 pulls_more = nm
@@ -785,24 +833,28 @@ priv fn bound_server_tls_session(
 
 priv fn bound_server_tls_loop(move s: BoundServer, move server: tls.TlsServer) needs { Exchange, Ticker, SseHub, WorkerLane, PipeLane, ServerSignalOps, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, RouteConflict } {
     let BoundServer { listener, config, handle } = move s
-    defer bound_server_finish(move handle, move listener)
-    let lraw: i32 = listener.borrow().raw_fd()
-    let init_ms: u64 = std.sys.Clock.now() / 1_000_000u64
-    let tls_t: TlsServerTransport = tls_server_transport_new(move server, lraw, config.handshake_timeout_ms, config.config.write_ms, init_ms)
+    let lraw = listener.borrow().raw_fd()
+    let owned: Option<std.os.Fd> = .Some(move listener)
+    defer bound_server_finish(move handle, move owned)
+    let init_ms = std.sys.Clock.now() / 1_000_000
+    let tls_t = tls_server_transport_new(
+        move server, lraw, config.handshake_timeout_ms, config.config.write_ms, init_ms,
+    )
     defer tls_server_transport_close(move tls_t)
     if handle.addr().is_unix() {
-        fail std.sys.io(std.sys.IoKind.Invalid, "Unix-domain BoundServer does not support BoundServer.run_tls")
+        fail std.sys.io(.Invalid, "Unix-domain BoundServer does not support BoundServer.run_tls")
     }
-    let session: ExchangeSession = exchange_session_new_tls()
+    let session = exchange_session_new_tls()
     defer session.close()
-    bound_server_tls_session(listener, lraw, move config, handle, session, tls_t)?
+    bound_server_tls_session(lraw, mut owned, move config, handle, session, tls_t)?
 }
 
 /// Runs a TCP [[BoundServer]] on the calling thread against the provided [[Exchange]], [[Ticker]],
 /// and [[SseHub]] until [[ServerHandle.shutdown]] or [[TickAction.Stop]] triggers a graceful drain, or
 /// until the task scope around it is cancelled, which ends it without one.
-/// Always clears the reactor waker, closes the listener descriptor, and then marks all
-/// [[ServerHandle]]s done on return. Fails with `IoKind.Invalid` if `s` was bound with
+/// Closes the listener descriptor when graceful drain begins, and always clears the reactor
+/// waker, ensures the listener is closed, and marks all [[ServerHandle]]s done on return.
+/// Fails with `IoKind.Invalid` if `s` was bound with
 /// [[BoundServer.bind_unix]] (use [[BoundServer.run_unix]] instead).
 pub fn BoundServer.run(move s: BoundServer) needs { Exchange, Ticker, SseHub, WorkerLane, PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, RouteConflict } {
     provide { NoServerSignals, TcpServerAccept } {

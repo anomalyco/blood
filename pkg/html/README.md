@@ -101,13 +101,14 @@ establish origin or resource trust.
 One shared policy governs `attr`, `attr_strict`, `flag`, `Attrs`, `Tag`, and `Buffer`: names must
 pass `is_valid_attr_name` (WHATWG HTML §13.1.2.3: non-empty valid UTF-8, no C0/DEL/C1 controls,
 space, `"`, `'`, `>`, `/`, `=`, or Unicode noncharacters), and cannot be `on*` handlers,
-JS-expression attributes (`data-on-*`, `hx-on:*`, `x-on:*`, `@*`), or typed-only attributes
-(`srcdoc`, `srcset`, `imagesrcset`, `style`), all matched ASCII case-insensitively. For raw string
-values, URL-bearing local names (after any `:`, so `xlink:href` is covered): `href`, `src`,
-`action`, `formaction`, `poster`, `cite`, `data`, `background`, and `ping` must pass `is_safe_url`
-(every ASCII-whitespace-separated token for `ping`). Typed `Url` setters (`Attrs.url`, `Tag.url`)
-accept sealed `Url` values, including `data:`, `cid:`, and `about:invalid` (still rejecting `ping`
-values containing ASCII whitespace).
+JS-expression attributes (`data-on-*`, `data-on:*`, `hx-on:*`, `hx-on-*`, `data-hx-on:*`,
+`data-hx-on-*`, `x-on:*`, `@*`), or typed-only attributes (`srcdoc`, `srcset`, `imagesrcset`,
+`style`), all matched ASCII case-insensitively. For raw string values, URL-bearing local names
+(after any `:`, so `xlink:href` is covered): `href`, `src`, `action`, `formaction`, `poster`,
+`cite`, `data`, `background`, and `ping` must pass `is_safe_url` (every ASCII-whitespace-separated
+token for `ping`). Typed `Url` setters (`Attrs.url`, `Tag.url`) accept sealed `Url` values,
+including `data:`, `cid:`, and `about:invalid` (still rejecting `ping` values containing ASCII
+whitespace).
 
 - `attr`, `attr_strict`, `attr_if_some`, `attr_if`, `flag`, `Attr.raw_trusted`, `Attr.is_empty`,
   `Attr.error`, and `classes(items)` (splits truthy entries on ASCII whitespace, deduplicates).
@@ -117,9 +118,10 @@ values containing ASCII whitespace).
   (ASCII case-insensitive; ordinary stored attributes preserve caller casing such as `viewBox`,
   while `class` and typed `style` are emitted under canonical lowercase names). `set("class", ...)`
   replaces the class list; `class` and `merge` append and deduplicate; `merge` merges `Style` and
-  lets `other` win on duplicate names; `data` blocks `data-on-*`; `srcset` allows only
-  `srcset`/`imagesrcset`; `srcdoc` entity-escapes `Html`; `raw_trusted` bypasses policy while still
-  requiring `is_valid_attr_name` and HTML-attribute-escaping the value.
+  lets `other` win on duplicate names; `data` blocks `data-on-*`, `data-on:*`, `data-hx-on:*`, and
+  `data-hx-on-*`; `srcset` allows only `srcset`/`imagesrcset`; `srcdoc` entity-escapes `Html`;
+  `raw_trusted` bypasses policy while still requiring `is_valid_attr_name` and
+  HTML-attribute-escaping the value.
 
 ## Templates (`html"..."`, `html.strict"..."`, `Render`, `Json`)
 
@@ -201,9 +203,15 @@ attribute names, `on*`, comments/declarations, CDATA, and end tags (rejected eve
 `Option.None`).
 
 - **Attributes and trust boundaries:** `Interpolator` shares `attr.blood`'s attribute classification
-  and `AttrFilter`. Dynamic URL attributes decode character references (`DecodeContext.Attribute`)
-  across the full value and run `Url.parse` (per ASCII-whitespace token for `ping`), catching split
-  or entity-encoded schemes; a sole sealed `Url` hole passes through (`data:`, `cid:`,
+  and `AttrFilter`. Dynamic URL attributes (and `ping`) decode numeric and syntax-relevant named
+  character references (ASCII, Unicode `White_Space` and BOM, semicolon-less names, and names
+  shadowing them) via `DecodeContext.Attribute` across the full value and run `Url.parse` (per
+  ASCII-whitespace token for `ping`), catching split or entity-encoded schemes; other
+  semicolon-terminated `&name;` references with an ASCII-letter-led alphanumeric name of at most
+  31 bytes and no semicolon-less prefix (such as `&euro;` or `&zzz;`) remain verbatim in
+  serialized URLs and `Error.UnsafeUrl` payloads, while unmatched names with a semicolon-less
+  prefix (such as `&notanentity;`), digit-led names, and names over 31 bytes are treated as literal
+  and escaped in serialized URLs. A sole sealed `Url` hole passes through (`data:`, `cid:`,
   `about:invalid`; `ping` still rejects ASCII whitespace). `srcset`/`imagesrcset` reject mixing
   static bytes with holes or concatenating multiple `Srcset` holes (clearing the value), and
   `srcdoc` rejects mixing static bytes with holes (clearing the value). `Attr`/`Attrs` spreads
@@ -237,10 +245,13 @@ attribute names, `on*`, comments/declarations, CDATA, and end tags (rejected eve
   also refuses holes in incomplete string/template escapes (`\`, `\r`, `\xHH`, `\uHHHH`, `\u{...}`,
   and `\0`..`\7` digit runs). Inside `<svg>`/`<math>`, `<style>` and `<script>` are parsed in HTML5
   Data state: `Css`/`Js` escape `<`, `>`, `&`, and NUL, literal HTML newlines (`CRLF` and bare `CR`
-  to `LF`, WHATWG §13.2.3.5) are normalized across chunk boundaries before decoding entities for
-  sub-lexing (shared with `style` attributes; outer holes and nested `Interpolator.val` or write
-  calls inside `render_into` right after a trailing literal `CR` are refused and taint the
-  sub-lexer), trailing `<` before a
+  to `LF`, WHATWG §13.2.3.5) are normalized across chunk boundaries before decoding numeric and
+  syntax-relevant entities for sub-lexing (shared with `style` attributes; unmatched
+  semicolon-terminated `&name;` references with an ASCII-letter-led alphanumeric name of at most
+  31 bytes and no semicolon-less prefix map to `U+FFFD`, which is exact for every omitted WHATWG
+  entity and can conservatively reject otherwise valid holes after such unknown literal `&name;`
+  spans; outer holes and nested `Interpolator.val` or write calls inside `render_into` right after
+  a trailing literal `CR` are refused and taint the sub-lexer), trailing `<` before a
   hole becomes `&lt;`, open `&[A-Za-z0-9#]*`
   suffixes are tracked incrementally across static segments and refuse following holes, and
   non-closing tag starts fail

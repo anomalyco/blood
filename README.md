@@ -218,7 +218,7 @@ test "get a user" {
 
 ### Tools
 
-The `blood` command builds, checks, lints, tests, benchmarks and profiles code. It also manages packages and includes a language server.
+The `blood` command builds, checks, lints, tests, benchmarks and profiles code. It also manages packages and includes a language server. [Editor support](editors/README.md) covers VS Code, Zed, Neovim and Sublime Text.
 
 ## Repository
 
@@ -228,6 +228,7 @@ The `blood` command builds, checks, lints, tests, benchmarks and profiles code. 
 | [`apps/`](apps/) | Applications including [`bgrep`](apps/bgrep/), [`bfd`](apps/bfd/) and [`bjq`](apps/bjq/) |
 | [`std/`](std/) | Standard library |
 | [`pkg/`](pkg/) | First-party packages |
+| [`editors/`](editors/README.md) | Editor setup for VS Code, Zed, Neovim and Sublime Text |
 | [`compiler/`](compiler/) | Self-hosting compiler |
 | [`bench/wasm/`](bench/wasm/README.md) | WebAssembly benchmarks |
 | [`skills/blood/`](skills/blood/SKILL.md) | Instructions for coding agents |

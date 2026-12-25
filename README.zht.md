@@ -218,7 +218,7 @@ test "get a user" {
 
 ### 工具
 
-`blood` 指令提供建置、檢查、lint、測試、基準測試與效能分析功能，同時管理套件並內建語言伺服器。
+`blood` 指令提供建置、檢查、lint、測試、基準測試與效能分析功能，同時管理套件並內建語言伺服器。[編輯器支援](editors/README.md)涵蓋 VS Code、Zed、Neovim 與 Sublime Text。
 
 ## 儲存庫結構
 
@@ -228,6 +228,7 @@ test "get a user" {
 | [`apps/`](apps/) | 各類應用程式，包括 [`bgrep`](apps/bgrep/)、[`bfd`](apps/bfd/) 與 [`bjq`](apps/bjq/) |
 | [`std/`](std/) | 標準函式庫 |
 | [`pkg/`](pkg/) | 第一方套件 |
+| [`editors/`](editors/README.md) | VS Code、Zed、Neovim 與 Sublime Text 的編輯器設定 |
 | [`compiler/`](compiler/) | 自舉編譯器 |
 | [`bench/wasm/`](bench/wasm/README.md) | WebAssembly 基準測試 |
 | [`skills/blood/`](skills/blood/SKILL.md) | 供編碼 Agent 閱讀的使用說明 |
