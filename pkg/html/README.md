@@ -201,10 +201,14 @@ attribute names, `on*`, comments/declarations, CDATA, and end tags (rejected eve
 `Option.None`).
 
 - **Attributes and trust boundaries:** `Interpolator` shares `attr.blood`'s attribute classification
-  and `AttrFilter`. Dynamic URL attributes decode character references (`DecodeContext.Attribute`)
-  across the full value and run `Url.parse` (per ASCII-whitespace token for `ping`), catching split
-  or entity-encoded schemes; a sole sealed `Url` hole passes through (`data:`, `cid:`,
-  `about:invalid`; `ping` still rejects ASCII whitespace). `srcset`/`imagesrcset` reject mixing
+  and `AttrFilter`. Dynamic URL attributes (and `ping`) decode numeric and syntax-relevant named
+  character references (ASCII, non-ASCII whitespace/line separators, semicolon-less names, and
+  names shadowing them) via `DecodeContext.Attribute` across the full value and run `Url.parse`
+  (per ASCII-whitespace token for `ping`), catching split or entity-encoded schemes; other
+  semicolon-terminated `&name;` references (such as `&euro;` or unknown names) remain verbatim in
+  serialized URLs and `Error.UnsafeUrl` payloads. A sole sealed `Url` hole passes through
+  (`data:`, `cid:`, `about:invalid`; `ping` still rejects ASCII whitespace).
+  `srcset`/`imagesrcset` reject mixing
   static bytes with holes or concatenating multiple `Srcset` holes (clearing the value), and
   `srcdoc` rejects mixing static bytes with holes (clearing the value). `Attr`/`Attrs` spreads
   insert separating spaces only when needed, propagate latched `Attr`/`Attrs` errors, and strip
@@ -237,10 +241,12 @@ attribute names, `on*`, comments/declarations, CDATA, and end tags (rejected eve
   also refuses holes in incomplete string/template escapes (`\`, `\r`, `\xHH`, `\uHHHH`, `\u{...}`,
   and `\0`..`\7` digit runs). Inside `<svg>`/`<math>`, `<style>` and `<script>` are parsed in HTML5
   Data state: `Css`/`Js` escape `<`, `>`, `&`, and NUL, literal HTML newlines (`CRLF` and bare `CR`
-  to `LF`, WHATWG §13.2.3.5) are normalized across chunk boundaries before decoding entities for
-  sub-lexing (shared with `style` attributes; outer holes and nested `Interpolator.val` or write
-  calls inside `render_into` right after a trailing literal `CR` are refused and taint the
-  sub-lexer), trailing `<` before a
+  to `LF`, WHATWG §13.2.3.5) are normalized across chunk boundaries before decoding numeric and
+  syntax-relevant entities for sub-lexing (shared with `style` attributes; unmatched
+  semicolon-terminated `&name;` references map to `U+FFFD`, which is exact for every omitted
+  WHATWG entity and can conservatively reject otherwise valid holes after unknown literal `&name;`
+  spans; outer holes and nested `Interpolator.val` or write calls inside `render_into` right after
+  a trailing literal `CR` are refused and taint the sub-lexer), trailing `<` before a
   hole becomes `&lt;`, open `&[A-Za-z0-9#]*`
   suffixes are tracked incrementally across static segments and refuse following holes, and
   non-closing tag starts fail
