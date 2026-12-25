@@ -1914,18 +1914,14 @@ priv fn is_syntax_int(q: Query, raw: u32) -> bool {
     false
 }
 
-priv fn plain_const_class(q: Query, e: ExprId) -> Option<ExprEvalClass> {
-    if e.raw.to_u64() >= q.exprs.len() { return .None }
-    let node: ExprNode = q.exprs[e.raw]
-    if node.from_outer || node.collate is .Some ||
-        (node.hint & (EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN)) != 0 ||
-        find_sub_by_target(q, e) is .Some {
-        return .None
-    }
+/// Classify a non-subquery-target node as a plain boolean/integer constant.
+/// Callers must already have excluded subquery targets and `EXPR_HINT_*_SUB`.
+priv fn plain_const_node(q: Query, raw: u32, node: ExprNode) -> Option<ExprEvalClass> {
+    if node.from_outer || node.collate is .Some { return .None }
     match node.kind {
         .Truth(false) => .Some(.ConstFalse),
         .Truth(true) => .Some(.ConstTrue),
-        .Lit(.Int(v)) => if v >= 0 && v <= 2_147_483_647 && is_syntax_int(q, e.raw) {
+        .Lit(.Int(v)) => if v >= 0 && v <= 2_147_483_647 && is_syntax_int(q, raw) {
             .Some(if v == 0 { .LitZero } else { .ConstTrue })
         } else { .None },
         _ => .None,
@@ -1965,90 +1961,151 @@ priv fn apply_coll_class(c: ExprEvalClass, has_coll: bool, allow_root_coll: bool
     }
 }
 
-priv fn expr_empty_in_has_sub(q: Query, e: ExprId, coll_drops_sub: bool, depth: u32) -> bool {
-    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return true }
-    match q.exprs[e.raw].kind {
-        .InList(x) => is_sub_bearing(expr_eval_class(q, x.operand, false, coll_drops_sub, depth)),
-        .SetTest(x) => {
-            let .Some((base, n, visit_probe)) = set_test_children(q, x) else { return true }
-            if visit_probe && is_sub_bearing(expr_eval_class(q, x.probe, false, coll_drops_sub, depth)) { return true }
-            for k in 0..n {
-                if is_sub_bearing(expr_eval_class(q, q.args[base + k], false, coll_drops_sub, depth)) { return true }
-            }
-            false
-        }
-        _ => false,
+priv fn fold_eval_child(q: Query, child: ExprId, coll_drops_sub: bool, depth: u32,
+                        want_ep: bool, mut has_s: bool, mut has_ep: bool) {
+    if has_s && (!want_ep || has_ep) { return }
+    let (c, ep) = expr_eval_class_ep(q, child, false, coll_drops_sub, depth)
+    if is_sub_bearing(c) { has_s = true }
+    if want_ep && ep { has_ep = true }
+}
+
+priv fn set_test_eval_flags(q: Query, x: SetTest, coll_drops_sub: bool, depth: u32, want_ep: bool) -> (bool, bool) {
+    let .Some((base, n, visit_probe)) = set_test_children(q, x) else {
+        let ep = want_ep && (if x.id == std.u32.MAX { expr_has_ep_func(q, x.probe, depth) } else { true })
+        return (true, ep)
     }
+    let ep_lim: u64 = if x.kind is .RowListIn { q.sets[x.id].width.to_u64() } else { n }
+    let has_s = false
+    let has_ep = false
+    if visit_probe { fold_eval_child(q, x.probe, coll_drops_sub, depth, want_ep, mut has_s, mut has_ep) }
+    for k in 0..n {
+        let k_ep = want_ep && k < ep_lim
+        if has_s && (!k_ep || has_ep) { break }
+        fold_eval_child(q, q.args[base + k], coll_drops_sub, depth, k_ep, mut has_s, mut has_ep)
+    }
+    (has_s, has_ep)
+}
+
+priv fn empty_in_class_ep(q: Query, e: ExprId, neg: bool, has_coll: bool, allow_root_coll: bool, coll_drops_sub: bool, depth: u32) -> (ExprEvalClass, bool) {
+    let (has_s, has_ep): (bool, bool) = if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() {
+        (true, true)
+    } else {
+        match q.exprs[e.raw].kind {
+            .InList(x) => {
+                let (c, ep) = expr_eval_class_ep(q, x.operand, false, coll_drops_sub, depth)
+                (is_sub_bearing(c), ep)
+            }
+            .SetTest(x) => set_test_eval_flags(q, x, coll_drops_sub, depth, true),
+            _ => (false, expr_has_ep_func(q, e, depth)),
+        }
+    }
+    let raw: ExprEvalClass = if !has_ep {
+        if neg { .ConstTrue } else { .LitZero }
+    } else if neg {
+        if has_s { .ConstTrueSub } else { .ConstTrue }
+    } else if has_s { .ConstFalseSub } else { .ConstFalse }
+    (apply_coll_class(raw, has_coll, allow_root_coll, coll_drops_sub), !has_coll && has_ep)
 }
 
 priv fn empty_in_class(q: Query, e: ExprId, neg: bool, has_coll: bool, allow_root_coll: bool, coll_drops_sub: bool, depth: u32) -> ExprEvalClass {
-    let raw: ExprEvalClass = if !empty_in_has_ep_func(q, e) {
-        if neg { .ConstTrue } else { .LitZero }
-    } else {
-        let has_s: bool = expr_empty_in_has_sub(q, e, coll_drops_sub, depth)
-        if neg {
-            if has_s { .ConstTrueSub } else { .ConstTrue }
-        } else {
-            if has_s { .ConstFalseSub } else { .ConstFalse }
+    empty_in_class_ep(q, e, neg, has_coll, allow_root_coll, coll_drops_sub, depth).0
+}
+
+/// Single-pass bottom-up `(ExprEvalClass, has_ep_func)` so nested `AND 0` and
+/// empty `IN ()` nodes never re-walk subtrees via `expr_has_ep_func`.
+priv fn expr_eval_class_ep(q: Query, e: ExprId, allow_root_coll: bool, coll_drops_sub: bool, depth: u32) -> (ExprEvalClass, bool) {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return (.HasSub, true) }
+    let node: ExprNode = q.exprs[e.raw]
+    let has_coll: bool = node.collate is .Some
+    let drop_s: bool = has_coll && coll_drops_sub
+    if (node.hint & (EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN)) != 0 || find_sub_by_target(q, e) is .Some {
+        return (if drop_s { .Pure } else { .HasSub }, !has_coll && expr_has_ep_func(q, e, depth))
+    }
+    if plain_const_node(q, e.raw, node) is .Some(c) { return (c, false) }
+    let next: u32 = depth + 1
+    match node.kind {
+        .Alias(x) => {
+            let (cx, _) = expr_eval_class_ep(q, x, false, coll_drops_sub, next)
+            (apply_coll_class(cx, has_coll, allow_root_coll, coll_drops_sub), false)
+        }
+        .And(a, b) => {
+            let (ca, ea) = expr_eval_class_ep(q, a, false, coll_drops_sub, next)
+            let (cb, eb) = expr_eval_class_ep(q, b, false, coll_drops_sub, next)
+            let drop_ok: bool = if ca is .LitZero { (cb is .LitZero) || !eb }
+                else if cb is .LitZero { !ea }
+                else { false }
+            (apply_coll_class(combine_and_class(ca, cb, drop_ok), has_coll, allow_root_coll, coll_drops_sub), !has_coll && (ea || eb))
+        }
+        .Or(a, b) => {
+            let (ca, ea) = expr_eval_class_ep(q, a, false, coll_drops_sub, next)
+            let (cb, eb) = expr_eval_class_ep(q, b, false, coll_drops_sub, next)
+            (apply_coll_class(combine_or_class(ca, cb), has_coll, allow_root_coll, coll_drops_sub), !has_coll && (ea || eb))
+        }
+        .InList(x) if x.count == 0 => empty_in_class_ep(q, e, x.negated, has_coll, allow_root_coll, coll_drops_sub, next),
+        .SetTest(x) => {
+            if x.kind is .RowListIn(neg, 0) {
+                return empty_in_class_ep(q, e, neg, has_coll, allow_root_coll, coll_drops_sub, next)
+            }
+            if !is_pure_row_list_kind(x.kind) {
+                return (if drop_s { .Pure } else { .HasSub }, !has_coll && expr_has_ep_func(q, e, depth))
+            }
+            if set_test_children(q, x) is .None {
+                let ep = !has_coll && (if x.id == std.u32.MAX { expr_has_ep_func(q, x.probe, next) } else { true })
+                return (.HasSub, ep)
+            }
+            let (has_s, has_ep) = set_test_eval_flags(q, x, coll_drops_sub, next, !has_coll)
+            (if has_s && !drop_s { .HasSub } else { .Pure }, !has_coll && has_ep)
+        }
+        _ => {
+            if drop_s { return (.Pure, false) }
+            let want_ep = !has_coll
+            let has_s = false
+            let has_ep = want_ep && expr_kind_is_fn(node.kind)
+            match node.kind {
+                .Positive(x) | .Neg(x) | .Not(x) => fold_eval_child(q, x, coll_drops_sub, next, want_ep, mut has_s, mut has_ep),
+                .IsNull(x) => fold_eval_child(q, x.operand, coll_drops_sub, next, want_ep, mut has_s, mut has_ep),
+                .Bin(x) => {
+                    fold_eval_child(q, x.lhs, coll_drops_sub, next, want_ep, mut has_s, mut has_ep)
+                    fold_eval_child(q, x.rhs, coll_drops_sub, next, want_ep, mut has_s, mut has_ep)
+                }
+                .Between(x) => {
+                    fold_eval_child(q, x.operand, coll_drops_sub, next, want_ep, mut has_s, mut has_ep)
+                    fold_eval_child(q, x.lo, coll_drops_sub, next, want_ep, mut has_s, mut has_ep)
+                    fold_eval_child(q, x.hi, coll_drops_sub, next, want_ep, mut has_s, mut has_ep)
+                }
+                .Like(x) => {
+                    fold_eval_child(q, x.operand, coll_drops_sub, next, want_ep, mut has_s, mut has_ep)
+                    fold_eval_child(q, x.pattern, coll_drops_sub, next, want_ep, mut has_s, mut has_ep)
+                    if x.escape is .Some(es) { fold_eval_child(q, es, coll_drops_sub, next, want_ep, mut has_s, mut has_ep) }
+                }
+                .InList(x) => {
+                    let base = x.first.to_u64()
+                    let n = x.count.to_u64()
+                    if !expr_args_in_bounds(q.args.len(), base, n) { return (.HasSub, want_ep) }
+                    fold_eval_child(q, x.operand, coll_drops_sub, next, want_ep, mut has_s, mut has_ep)
+                    for k in 0..n {
+                        if has_s && (!want_ep || has_ep) { break }
+                        fold_eval_child(q, q.args[base + k], coll_drops_sub, next, want_ep, mut has_s, mut has_ep)
+                    }
+                }
+                .Call(c) => {
+                    let base = c.first.to_u64()
+                    let n = c.count.to_u64()
+                    if !expr_args_in_bounds(q.args.len(), base, n) { return (.HasSub, want_ep) }
+                    for k in 0..n {
+                        if has_s && (!want_ep || has_ep) { break }
+                        fold_eval_child(q, q.args[base + k], coll_drops_sub, next, want_ep, mut has_s, mut has_ep)
+                    }
+                }
+                _ => (),
+            }
+            (if has_s { .HasSub } else { .Pure }, has_ep)
         }
     }
-    apply_coll_class(raw, has_coll, allow_root_coll, coll_drops_sub)
 }
 
 priv fn expr_eval_class(q: Query, e: ExprId, allow_root_coll: bool, coll_drops_sub: bool, depth: u32) -> ExprEvalClass {
-    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return .HasSub }
-    let node: ExprNode = q.exprs[e.raw]
-    let has_coll: bool = node.collate is .Some
-    let sub_idx = find_sub_by_target(q, e)
-    if (node.hint & (EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN)) != 0 || sub_idx is .Some {
-        return if has_coll && coll_drops_sub { .Pure } else { .HasSub }
-    }
-    if plain_const_class(q, e) is .Some(c) { return c }
-    let next: u32 = depth + 1
-    match node.kind {
-        .Alias(x) => apply_coll_class(expr_eval_class(q, x, false, coll_drops_sub, next), has_coll, allow_root_coll, coll_drops_sub),
-        .And(a, b) => {
-            let ca = expr_eval_class(q, a, false, coll_drops_sub, next)
-            let cb = expr_eval_class(q, b, false, coll_drops_sub, next)
-            let drop_ok: bool = if ca is .LitZero { (cb is .LitZero) || !expr_has_ep_func(q, b, 0) }
-                else if cb is .LitZero { !expr_has_ep_func(q, a, 0) }
-                else { false }
-            apply_coll_class(combine_and_class(ca, cb, drop_ok), has_coll, allow_root_coll, coll_drops_sub)
-        }
-        .Or(a, b) => apply_coll_class(
-            combine_or_class(expr_eval_class(q, a, false, coll_drops_sub, next), expr_eval_class(q, b, false, coll_drops_sub, next)),
-            has_coll, allow_root_coll, coll_drops_sub,
-        ),
-        .InList(x) if x.count == 0 => empty_in_class(q, e, x.negated, has_coll, allow_root_coll, coll_drops_sub, next),
-        .SetTest(x) => {
-            if x.kind is .RowListIn(neg, 0) {
-                return empty_in_class(q, e, neg, has_coll, allow_root_coll, coll_drops_sub, next)
-            }
-            if !is_pure_row_list_kind(x.kind) {
-                return if has_coll && coll_drops_sub { .Pure } else { .HasSub }
-            }
-            let .Some((base, n, visit_probe)) = set_test_children(q, x) else { return .HasSub }
-            let has_s: bool = visit_probe && is_sub_bearing(expr_eval_class(q, x.probe, false, coll_drops_sub, next))
-            if !has_s {
-                for k in 0..n {
-                    if is_sub_bearing(expr_eval_class(q, q.args[base + k], false, coll_drops_sub, next)) { has_s = true; break }
-                }
-            }
-            if has_s && !(has_coll && coll_drops_sub) { .HasSub } else { .Pure }
-        }
-        _ => {
-            let wm: ExprWalk = if coll_drops_sub { .HasSub } else { .HasSubRaw }
-            if expr_any_std_child(q, node.kind, wm, next, [], []) && !(has_coll && coll_drops_sub) {
-                .HasSub
-            } else {
-                .Pure
-            }
-        }
-    }
-}
-
-priv fn expr_has_sub(q: Query, e: ExprId, depth: u32) -> bool {
-    is_sub_bearing(expr_eval_class(q, e, false, true, depth))
+    expr_eval_class_ep(q, e, allow_root_coll, coll_drops_sub, depth).0
 }
 
 /// Pin syntactically absorbed `.And`/`.Or` subtrees to `Val.Int(0|1)` in one bottom-up pass
@@ -2065,7 +2122,7 @@ priv fn pin_absorbed_consts(mut q: Query, e: ExprId, mut pinned: Vec<(u32, ExprK
         if node.kind is .Lit(_) { return if has_coll { .Pure } else { .HasSub } }
         if is_pr && !(node.kind is .SetTest(_)) { return if has_coll { .Pure } else { .HasSub } }
     }
-    if plain_const_class(q, e) is .Some(c) { return c }
+    if !is_sub_target && plain_const_node(q, e.raw, node) is .Some(c) { return c }
     let next: u32 = depth + 1
     let res: ExprEvalClass = match node.kind {
         .Alias(x) => apply_coll_class(pin_absorbed_consts(mut q, x, mut pinned, next), has_coll, false, true),
