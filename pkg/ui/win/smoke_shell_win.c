@@ -1892,6 +1892,123 @@ static bool test_live_hidden_win32_dcomp_and_leaks(void) {
     return ok;
 }
 
+static void drain_smoke_events(uint64_t h) {
+    HostEvent tmp[32];
+    while (blood_ui_poll(h, 0uLL, tmp, 32uLL) > 0uLL) {}
+}
+
+static bool test_pointer_leave_and_wheel(void) {
+    static const uint8_t title[] = "Blood Pointer Leave Wheel";
+    static const wchar_t expected_cls[] = L"BloodUiWindowClass";
+    uint64_t h = blood_ui_open(
+        320uLL, 200uLL, title, sizeof(title) - 1u,
+        UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN
+    );
+    HWND hw = h != 0uLL ? (HWND)ui_win_hwnd_for_host(h) : NULL;
+    if (h == 0uLL || !hw) {
+        if (h != 0uLL) (void)blood_ui_close(h);
+        printf("smoke_shell_win[pointer]: open=0 -> FAILED\n");
+        return false;
+    }
+
+    // Resolve the module owning the registered WndProc so this holds for both EXE and DLL builds.
+    ULONG_PTR wndproc_addr = GetClassLongPtrW(hw, GCLP_WNDPROC);
+    HMODULE self_mod = NULL;
+    bool mod_ok = (wndproc_addr != 0u) && GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        (LPCWSTR)(uintptr_t)wndproc_addr,
+        &self_mod
+    ) != 0 && self_mod != NULL;
+    wchar_t cls[64] = { 0 };
+    bool cls_ok = mod_ok
+               && (GetClassNameW(hw, cls, 64) > 0)
+               && (wcscmp(cls, expected_cls) == 0)
+               && (GetClassLongPtrW(hw, GCLP_HMODULE) == (ULONG_PTR)self_mod);
+
+    UINT dpi = GetDpiForWindow(hw);
+    double dpi_scale = dpi >= 48u ? (double)dpi / 96.0 : 1.0;
+    HostEvent ev[16];
+
+    // 1. WM_MOUSEWHEEL on a fresh untracked window emits EV_MOVE (client coords) before EV_SCROLL.
+    drain_smoke_events(h);
+    POINT pt = { 64, 96 };
+    (void)ClientToScreen(hw, &pt);
+    (void)SendMessageW(hw, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), MAKELPARAM(pt.x, pt.y));
+    uint64_t n_wh = blood_ui_poll(h, 0uLL, ev, 16uLL);
+    int32_t exp_x = (int32_t)llround((64.0 / dpi_scale) * 16.0);
+    int32_t exp_y = (int32_t)llround((96.0 / dpi_scale) * 16.0);
+    bool wheel_ok = (n_wh >= 2uLL)
+                 && (ev[0].kind == UI_INBOX_EV_MOVE && ev[0].a == exp_x && ev[0].b == exp_y)
+                 && (ev[1].kind == UI_INBOX_EV_SCROLL && ev[1].a == 0 && ev[1].b == 24 * 16);
+
+    // 2. WM_MOUSELEAVE emits off-window EV_MOVE(-16, -16) when not captured, skips it during capture.
+    drain_smoke_events(h);
+    (void)SendMessageW(hw, WM_MOUSELEAVE, 0u, 0);
+    uint64_t n_lv = blood_ui_poll(h, 0uLL, ev, 16uLL);
+    bool leave_ok = false;
+    for (uint64_t i = 0uLL; i < n_lv; i++) {
+        if (ev[i].kind == UI_INBOX_EV_MOVE && ev[i].a == -16 && ev[i].b == -16) leave_ok = true;
+    }
+
+    (void)SendMessageW(hw, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(40, 50));
+    bool cap_ok = (GetCapture() == hw);
+    drain_smoke_events(h);
+    (void)SendMessageW(hw, WM_MOUSELEAVE, 0u, 0);
+    uint64_t n_cap = blood_ui_poll(h, 0uLL, ev, 16uLL);
+    bool saw_cap_leave = false;
+    for (uint64_t i = 0uLL; i < n_cap; i++) {
+        if (ev[i].kind == UI_INBOX_EV_MOVE && ev[i].a == -16 && ev[i].b == -16) saw_cap_leave = true;
+    }
+    (void)SendMessageW(hw, WM_LBUTTONUP, 0u, MAKELPARAM(40, 50));
+    drain_smoke_events(h);
+    // Once capture is released, a subsequent WM_MOUSELEAVE resumes emitting off-window EV_MOVE.
+    (void)SendMessageW(hw, WM_MOUSELEAVE, 0u, 0);
+    uint64_t n_after = blood_ui_poll(h, 0uLL, ev, 16uLL);
+    bool leave_after_ok = false;
+    for (uint64_t i = 0uLL; i < n_after; i++) {
+        if (ev[i].kind == UI_INBOX_EV_MOVE && ev[i].a == -16 && ev[i].b == -16) leave_after_ok = true;
+    }
+    bool drag_ok = cap_ok && !saw_cap_leave && (GetCapture() != hw) && leave_after_ok;
+
+    // 3. WM_MOUSEHWHEEL after leave emits EV_MOVE divided by effective_scale (including ui_scale).
+    (void)blood_ui_set_ui_scale(h, 1250uLL);
+    drain_smoke_events(h);
+    POINT pt2 = { 100, 50 };
+    (void)ClientToScreen(hw, &pt2);
+    (void)SendMessageW(hw, WM_MOUSEHWHEEL, MAKEWPARAM(0, WHEEL_DELTA), MAKELPARAM(pt2.x, pt2.y));
+    uint64_t n_hw = blood_ui_poll(h, 0uLL, ev, 16uLL);
+    double es2 = (double)((float)dpi_scale * 1.25f);
+    int32_t exp_x2 = (int32_t)llround((100.0 / es2) * 16.0);
+    int32_t exp_y2 = (int32_t)llround((50.0 / es2) * 16.0);
+    bool hwheel_ok = (n_hw >= 2uLL)
+                  && (ev[0].kind == UI_INBOX_EV_MOVE && ev[0].a == exp_x2 && ev[0].b == exp_y2)
+                  && (ev[1].kind == UI_INBOX_EV_SCROLL && ev[1].a == -24 * 16 && ev[1].b == 0);
+
+    // 4. Synchronous wheel after WM_MOUSEMOVE updates pointer to the wheel's client coordinates.
+    (void)blood_ui_set_ui_scale(h, 1000uLL);
+    drain_smoke_events(h);
+    (void)SendMessageW(hw, WM_MOUSEMOVE, 0u, MAKELPARAM(20, 30));
+    POINT pt3 = { 120, 140 };
+    (void)ClientToScreen(hw, &pt3);
+    (void)SendMessageW(hw, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), MAKELPARAM(pt3.x, pt3.y));
+    uint64_t n_tr = blood_ui_poll(h, 0uLL, ev, 16uLL);
+    int32_t wh_x3 = (int32_t)llround((120.0 / dpi_scale) * 16.0);
+    int32_t wh_y3 = (int32_t)llround((140.0 / dpi_scale) * 16.0);
+    bool tracked_ok = (n_tr >= 2uLL)
+                   && (ev[0].kind == UI_INBOX_EV_MOVE && ev[0].a == wh_x3 && ev[0].b == wh_y3)
+                   && (ev[1].kind == UI_INBOX_EV_SCROLL && ev[1].b == -24 * 16);
+
+    (void)blood_ui_close(h);
+    WNDCLASSEXW ci;
+    memset(&ci, 0, sizeof(ci));
+    ci.cbSize = sizeof(ci);
+    bool unreg_ok = mod_ok && (GetClassInfoExW(self_mod, expected_cls, &ci) == 0);
+    bool ok = cls_ok && unreg_ok && wheel_ok && leave_ok && drag_ok && hwheel_ok && tracked_ok;
+    printf("smoke_shell_win[pointer]: cls=%d unreg=%d leave=%d drag=%d wheel=%d hwheel=%d tracked=%d -> %s\n",
+           cls_ok, unreg_ok, leave_ok, drag_ok, wheel_ok, hwheel_ok, tracked_ok, ok ? "ok" : "FAILED");
+    return ok;
+}
+
 int main(void) {
     bool ok = true;
     ok &= test_offscreen_shell_and_43_symbols();
@@ -1901,6 +2018,7 @@ int main(void) {
     ok &= test_clipboard_utf8();
     ok &= test_live_hidden_win32_dcomp_and_leaks();
     ok &= test_set_logical_size_clamp();
+    ok &= test_pointer_leave_and_wheel();
     printf("smoke_shell_win: overall -> %s\n", ok ? "ok" : "FAILED");
     return ok ? 0 : 1;
 }

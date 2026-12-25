@@ -154,8 +154,8 @@ static bool shelf_alloc(BloodAndroidTextAtlas *a, uint32_t w, uint32_t h,
     a->shelf_y = row_y;
     a->shelf_h = (h > row_h) ? h : row_h;
     if (row_y < a->dirty_top) a->dirty_top = row_y;
-    // Upload one transparent row under color runs for bilinear filtering.
-    uint32_t bottom = row_y + h + (a->stride == 4u);
+    // Upload one transparent row under every run for bilinear filtering.
+    uint32_t bottom = row_y + h + 1u;
     if (bottom > a->dirty_bot) a->dirty_bot = bottom;
     *out_x = cur_x;
     *out_y = row_y;
@@ -479,8 +479,9 @@ static BloodAndroidTextAtlas *create_atlas(uint32_t dim, float scale,
     a->shelf_y = 1u;
     a->key_cap = BLOOD_ATLAS_KEY_ARENA_CAP;
     a->dirty_top = 0u;
-    // The lazy color plane only needs rows touched by a run, even on first upload.
-    a->dirty_bot = color ? 0u : a->height;
+    // Only upload rows touched by a run; keep row 0 dirty on the mask plane so
+    // its first upload still transitions the Vulkan image on a color-only frame.
+    a->dirty_bot = color ? 0u : 1u;
     a->generation = 1uLL;
     return a;
 }
@@ -496,12 +497,14 @@ void blood_android_text_atlas_destroy(BloodAndroidTextAtlas *a) {
 
 static void clear_plane(BloodAndroidTextAtlas *a) {
     if (a == NULL) return;
-    memset(a->pixels, 0, (size_t)a->dim * a->height * a->stride);
+    uint32_t used = a->shelf_y + a->shelf_h + 1u;
+    if (used > a->height) used = a->height;
+    memset(a->pixels, 0, (size_t)a->dim * used * a->stride);
     a->cursor_x = 1u;
     a->shelf_y = 1u;
     a->shelf_h = 0u;
     a->dirty_top = 0u;
-    a->dirty_bot = a->stride == 4u ? 0u : a->height;
+    a->dirty_bot = a->stride == 4u ? 0u : 1u;
     memset(a->entries, 0, sizeof(a->entries));
     a->entry_count = 0u;
     a->key_used = 0u;
@@ -653,25 +656,32 @@ restart:
 
         // Snap resting baseline/origin in device pixels before applying shift, blending the
         // rounding residual by TextRun.loose (matching pkg/ui/linux/text_linux.c:416-423).
+        // Uniformly scaled runs carry their unscaled resting origin in rect.xy and the scale
+        // displacement in shift.xy, so snapping the resting origin avoids a baseline jump
+        // when zoom settles to 1.0. Non-uniform stretch (overscroll) stays loose.
+        // The 2e-3 px bias keeps exact integer/half-integer origins from flipping by 1 px
+        // on float32 rounding when inverting scale.
+        const float snap_eps = 2e-3f;
         float loose = isfinite(tr->loose) ? fminf(fmaxf(tr->loose, 0.0f), 1.0f) : 0.0f;
-        if (zoom != 1.0f || zoom_y != 1.0f) loose = 1.0f;
-        float rest_base_px = ((tr->align & UI_RUN_TRIM_CAP) != 0u && cap_dp > 0.0f)
-            ? (rect[1] * sc + (rh * sc + cap_dp * sc) * 0.5f)
-            : (rect[1] * sc + (rh * sc + (asc_dp - desc_dp) * sc) * 0.5f);
-        float snap_base_px = roundf(rest_base_px);
-        float base_px = snap_base_px + shift_y * sc + loose * (rest_base_px - snap_base_px);
+        if (zoom != zoom_y) loose = 1.0f;
+        float base_off_dp = ((tr->align & UI_RUN_TRIM_CAP) != 0u && cap_dp > 0.0f)
+            ? (rh + cap_dp) * 0.5f
+            : (rh + (asc_dp - desc_dp)) * 0.5f;
+        float rest_base_px = (rect[1] + base_off_dp / zoom_y) * sc;
+        float snap_base_px = roundf(rest_base_px + snap_eps);
+        float base_px = (ry + base_off_dp) * sc + (1.0f - loose) * (snap_base_px - rest_base_px);
 
         float advance = entry->advance_dp * zoom;
-        float rest_ox_dp = rect[0];
+        float ox_off_dp = 0.0f;
         uint8_t al = tr->align & 3u;
         if (al == 1u && advance < rw) {
-            rest_ox_dp += (rw - advance) * 0.5f;
+            ox_off_dp = (rw - advance) * 0.5f;
         } else if (al == 2u && advance < rw) {
-            rest_ox_dp += rw - advance;
+            ox_off_dp = rw - advance;
         }
-        float rest_ox_px = rest_ox_dp * sc;
-        float snap_ox_px = floorf(rest_ox_px);
-        float ox_px = snap_ox_px + shift_x * sc + loose * (rest_ox_px - snap_ox_px);
+        float rest_ox_px = (rect[0] + ox_off_dp / zoom) * sc;
+        float snap_ox_px = floorf(rest_ox_px + snap_eps);
+        float ox_px = (rx + ox_off_dp) * sc + (1.0f - loose) * (snap_ox_px - rest_ox_px);
 
         float ratio_x = sc / density_x;
         float ratio_y = sc / density_y;

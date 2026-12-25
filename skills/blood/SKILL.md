@@ -7,13 +7,13 @@ description: Write, test and ship Blood code, or work on the Blood compiler. Use
 
 Store-backed `.blood` language (`.blood/store` else `.blood/store-main`; `--db DIR` / `$BLOOD_DB`). Verdicts auto-sync disk edits on the default branch unless `--frozen`.
 
-- **Inner loop:** edit, then run `blood test` (skip `check`/`lint`; checks selected tests & what they reach — may skip untested code like `main()`).
+- **Inner loop:** edit, run `blood test` (skip `check`/`lint`; checks selected tests & what they reach; may skip untested `main()`).
 - **Finish gate (once at end):** `blood check` + `blood lint` (plus `blood build` for binaries).
-- **Compiler/repo work:** see `AGENTS.md`, `docs/compiler-workflow.md`, `docs/blood-style.md`, `docs/lexicon.md`.
+- **Compiler/repo work:** see `AGENTS.md`, `docs/compiler-workflow.md`, `docs/style.md`, `docs/invariants.md`.
 
 > **Pre-alpha:** No back-compat before 1.0. Crypto (`std.crypto`, `std.hash` BLAKE3, `pkg/bls`, `pkg/jwt`, `pkg/kzg`, `pkg/merkle`, `pkg/secp256k1`) and TLS (`pkg/tls`, `pkg/tls/io`, `pkg/http/tls`) are unaudited — **not for production**.
 
-The `v0.0.22` snapshot matches the syntax below.
+The `v0.0.23` snapshot matches the syntax below.
 
 ## Write this
 
@@ -35,13 +35,13 @@ The `v0.0.22` snapshot matches the syntax below.
 | `f(mut x)`, `f(move x)` (dot `mut` is automatic) | `f(x)` for `mut`/`move` |
 | `fn f(x: T) -> U needs { S } fails { E }` | `needs`/`fails` before `-> U` |
 | `if x is .Some(v)`, `let .Some(v) = x else { return }` | 2-arm `match` -> `bool` |
-| `std.u64.MAX`, `fail .NotFound` | `u64::MAX`, `fail MyErr.NotFound` |
+| `std.u64.MAX`, `fail .BadInput` | `u64::MAX`, `fail MyError.BadInput` |
 | `'\n'`, `x + 1`, `[]`, `Map.new()` (omit inferred types) | `10u8`, `Vec.new<T>()` |
 | `x.to_u64()`, `"hi $name (${u.age + 1})"`, `s.push(t)` | `as`, `"$u.age"`, `+` on `str` |
 | `for i in 0..n`, `1..=n`; `match` guards `x if ...` | typed binder / range patterns |
 | `xs.filter { x => x.ok }`, `A -> B`, `ensures { r => r > 0 }` | `\|x\|`, `\|A\| -> B` |
 
-Closures (`v0.0.17`+): `retry() { ... }` for 0-arg; parens in `if`/`while`/`match`/`for` headers ([language.md](references/language.md#closures)). `@prelude` (`Vec`, `Option`, `Map`, `Ordering`, `NotFound`) resolves bare. Idioms: `std.mem.take`/`replace`, `Vec.replace`/`take`, `errdefer`/`defer`, `@ptr` FFI slices, `std.bytes.validate_utf8`, `to_str()` already owns, `r"..."`/`"""`, `@overflow(wrap)` for wrapping math only, `@budget(max_heap_allocs: 0)` in test wrappers, `.clear()` loop reuse. Omit trailing `;`.
+Closures (`v0.0.17`+): `retry() { ... }` for 0-arg; parens in `if`/`while`/`match`/`for` headers ([language.md](references/language.md#closures)). `@prelude` (`Vec`, `Option`, `Map`, `Ordering`, struct `NotFound`) resolves bare. Idioms: `std.mem.take`/`replace`, `Vec.replace`/`take`, `errdefer`/`defer`, `@ptr` FFI slices, `std.bytes.validate_utf8`, `to_str()` owns, `r"..."`/`"""`, `@overflow(wrap)` for wrapping math only, `@budget(max_heap_allocs: 0)` in test wrappers, `.clear()` loop reuse. No trailing `;`.
 
 ## Everyday `std` signatures
 
@@ -87,7 +87,7 @@ std.sys.Stdio/Env/Process (in Host) | std.os (Libc NOT in Host):
   Env: var(str)->Option<str> arg(u64)->Option<str>
   Process: run(std.sys.command(str))->std.sys.Output fails { std.sys.IoError, std.sys.Nonzero } | std.sys.spawn_io doesn't wait
   std.os: args()->Vec<str> needs { std.sys.Env } | print/eprint(str) needs { std.os.Libc } fails { std.os.Errno } | env(str)->str needs { std.sys.Env } fails { NotFound }
-std.json (@derive(std.Json)): encode<T:std.Json>(T)->str decode<T:std.Json>(str)->T fails { std.json.Bad }
+std.json (@derive(std.Json); field @std.Json(omit_empty)): encode<T:std.Json>(T)->str decode<T:std.Json>(str)->T fails { std.json.Bad }
   Cursor.new([u8])->Cursor | fails { std.json.Bad }: .field(str)->Cursor .as_u64()->u64
   format_pretty(str)/format_pretty_with(str,PrettyOptions)->str fails { std.json.Bad } encode_pretty_into<T:std.Json>(T,PrettyOptions,mut std.bytes.Bytes)
   push_str_with(mut std.bytes.Bytes,str,PutStrOptions) PrettyOptions{indent:u64=2,max_output:u64=0} PutStrOptions{escape_del:bool=false,escape_non_ascii:bool=false}
@@ -98,7 +98,7 @@ tests: std.r#test.TempDir.with_prefix(str)->TempDir needs { std.sys.Env, std.sys
 
 ## Already Exists
 
-Add a `Dep` instead of reimplementing (`blood guide packages` says what each one does):
+Add a `Dep` instead of reimplementing (`blood guide packages`):
 
 - **Data:** `pkg/bsqlite` `pkg/sql` `pkg/pg` `pkg/kv` `pkg/parquet` `pkg/gguf` `pkg/git` `pkg/arrow` `pkg/bitmap` `pkg/cache` `pkg/graph` `pkg/redis` `pkg/sketch` `pkg/trie`
 - **Formats:** `pkg/csv` `pkg/toml` `pkg/yaml` `pkg/xml` `pkg/md` `pkg/pdf` `pkg/svg` `pkg/mermaid` `pkg/binfmt` `pkg/proto` `pkg/config` `pkg/cbor` `pkg/msgpack` `pkg/semver` `pkg/html`
@@ -111,7 +111,7 @@ Add a `Dep` instead of reimplementing (`blood guide packages` says what each one
 
 ## A project
 
-Needs **Clang 16+** (`$BLOOD_CC`); **macOS 15+** arm64, **Linux x86-64-v3**, or **Linux arm64** (optional archive). On Linux arm64, programs you build need Armv8.2 with dot product; `BLOOD_CPU=generic` drops that. Start: `blood new app && cd app && blood test`. Minimal manifest: `Package { name: "app" }`. Manifests, workspaces, `caps`, `std-store`: `blood guide packages`; C and `Ptr`: `blood guide ffi`; services and layers: `blood guide effects`.
+Needs **Clang 16+** (`$BLOOD_CC`); **macOS 15+** arm64, **Linux x86-64-v3**, or **Linux arm64** (optional archive; built binaries need Armv8.2 dotprod, `BLOOD_CPU=generic` drops it). Start: `blood new app && cd app && blood test`. Minimal: `Package { name: "app" }`. Manifests, workspaces, `caps`, `std-store`: `blood guide packages`; C/`Ptr`: `blood guide ffi`; services/layers: `blood guide effects`.
 
 ## Ownership
 
@@ -127,7 +127,7 @@ No stutter (`csv.parse`), `Owner.Companion`, `Error`/`Owner.Error`/`FooError`, `
 
 - `Map`/`Set`/`OrderedMap` are unseeded (not HashDoS-safe); use `std.SecureMap` for untrusted keys.
 - `//`/`///` only (`/* */` refused); one statement/line; empty block is `{}`. `for x in mut xs` forbids aliasing `xs`.
-- Closures can't live in locals/fields; `layer` can't capture `mut` borrow. `defer` runs on structured exits (traps skip it).
+- Stored closures (`fn(..)`) can't capture; `layer` can't capture `mut` borrow. `defer` runs on structured exits, not traps.
 - `callee_facts` is a cascade (fix first fault); annotate one side of untyped literals; `match` copies enum payloads (use flat non-`Copy` struct/`std.crypto.Secret` for `volatile_zero`); `blood test` exits `2` on zero matches. [traps.md](references/traps.md).
 
 ## The CLI
@@ -138,7 +138,7 @@ No stutter (`csv.parse`), `Owner.Companion`, `Error`/`Owner.Error`/`FooError`, `
 |---|---|
 | Start, learn, inspect | `new [PATH] [--name PKG] [--lib \| --workspace]` / `guide [topic\|list]` / `show [--sig \| --docs \| --callers \| --expanded] SYM...` |
 | Bind the checkout | `load DIR` (a plain load checks the whole checkout) |
-| Types, ownership and lints | `check [PATH\|SYM...]` / `lint [--fix [--dry-run]] [--dead [--entry NAME]...] [NAME\|FILE...]` / `rewrite --pass NAME` |
+| Check, lint | `check [PATH\|SYM...]` / `lint [--fix [--dry-run]] [--dead [--entry NAME]...] [NAME\|FILE...]` / `rewrite (--pass NAME\|RULES.blood)` |
 | Signatures and structure | `map [PATH\|GLOB...] [--sig] [--docs] [--all] [--deps] [--outline] [--kind fn\|type\|trait\|impl\|test]` |
 | Tests | `test [TARGET...] [-k TEXT] [--all-reaching] [--list] [--dev \| --release] [--guard[=underflow]] [--seed N \| --seeds N\|START:COUNT \| --fuzz N\|Ns \| --replay TOKEN] [--trials N] [--shrink-probes N] [--engine vm\|native] [--trace] [--timeout SEC\|TEST=SEC]... [--show-output] [--update] [--slowest N]` |
 | Build and measure | `build [ENTRY] [-o OUT] [--dev] [--emit exe\|dylib\|cdylib\|staticlib\|ir] [--target TRIPLE]` / `build --std-store DIR` / `run [--dev \| --release] [--symbols] [--target TRIPLE] [ENTRY \| FILE.blood] [-- ARGS...]` / `bench [-k SUBSTR] [--compare REF]` / `profile ENTRY [--alloc] [--heap-live] [--compare TAG\|PATH]` |
@@ -158,7 +158,7 @@ Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-
 ```sh
 (
   set -eu
-  ver=0.0.22
+  ver=0.0.23
   platform=$(uname -sm) || exit 1
   case "$platform" in
     "Darwin arm64") host=macos-arm64 ;;
@@ -203,17 +203,17 @@ Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-
 ); [ $? -eq 0 ] && export PATH="$HOME/.local/blood:$PATH" && "$HOME/.local/blood/blood" --version
 ```
 
-Intel macOS is a cross-compilation target only. `blood guide` prints a
-canonical package, the workflow and the core laws on one screen.
+Intel macOS is cross-compile only. `blood guide` prints a minimal package, workflow and core laws.
 
 ## Where to read next
 
 | Need | Read |
 |---|---|
 | One topic, offline | `blood guide packages\|ffi\|effects\|bytes\|concurrency\|testing\|ui\|perf` |
-| A `std` function | The signatures above first. Then, inside a project, `blood map --sig 'std.text.*'` for a module, or `blood map --sig 'std.*gzip*'` to search by name |
-| How one definition behaves | `blood show --docs std.sys.run_bytes std.time.parse_rfc3339`; for a type, plain `blood show` adds its fields or variants |
-| What a package offers | Its `README.md` under `pkg/`, or `blood map --sig 'csv.*'` once it's added |
+| A `std` function | Signatures above; in a project, `blood map --sig 'std.text.*'` or `'std.*gzip*'` |
+| One definition | `blood show --docs std.sys.run_bytes std.time.parse_rfc3339`; plain `blood show` adds fields/variants |
+| A package | `README.md` under `pkg/`, or `blood map --sig 'csv.*'` once added |
 | A whole program | `examples/` |
 | Language rules, errors, surprises | `references/{language,errors,traps}.md` |
 | Style and naming | `blood guide style\|naming` |
+| Upgrading Blood | `blood guide upgrading` (`UPGRADE.md`, `api-diff.txt`, `blood rewrite`, `blood pkg update`) |

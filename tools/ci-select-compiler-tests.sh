@@ -22,6 +22,10 @@
 #     internal_tests, walk_tests, and pbt_tests).
 #   - compiler/codegen/hot_sizes_tests.blood for any non-test .blood edit under compiler/, std/,
 #     or pkg/core/.
+#   - compiler/emit/cache_key_prop_tests.blood for non-test .blood edits to emitter cache-key and
+#     digest modules, and compiler/drive/build/{ref_swap,incremental_diff}_tests.blood for non-test
+#     .blood edits to incremental shard, object-cache, build-product, checkout, close, or test
+#     verdict-cache modules (scanned separately so existing per-file `case` arms stay unshadowed).
 #   - Host-input manifest entries from `tools/ci-host-test-inputs.tsv` (read from HEAD, format
 #     `test<TAB>required_os<TAB>input_roots`): selected when any changed, added, deleted, or
 #     renamed path (including non-.blood files) matches one of `input_roots`, or when
@@ -500,23 +504,27 @@ while IFS= read -r f; do
     compiler/drive/guide_data.blood) pick "compiler/drive/cli_parse_tests.blood"; pick "compiler/drive/cli_tests.blood" ;;
     compiler/drive/scalpel_cli.blood|compiler/drive/terminal.blood|compiler/drive/test_run/receipt.blood|compiler/drive/packages/cli/authority.blood|compiler/drive/lint/cache.blood|compiler/drive/qv2/evidence.blood) pick "compiler/drive/scalpel_tests.blood" ;;
     compiler/codec/expr/read_work.blood) pick "compiler/codec/tests/codec_expr_read_stack_tests.blood" ;;
+    compiler/link/nominal_instances.blood|compiler/link/nominal.blood) pick "compiler/link/nominal_tests.blood"; pick "compiler/link/nominal_handoff_tests.blood"; pick "compiler/link/nominal_pipeline_tests.blood"; pick "compiler/drive/generic_recursive_e2e_tests.blood"; pick "compiler/emit/cdylib_header_tests.blood" ;;
+    compiler/link/plan_unit/refs_types.blood) pick "compiler/link/plan_unit_tests.blood"; pick "compiler/link/plan_nominal_tests.blood"; pick "compiler/link/nominal_tests.blood"; pick "compiler/drive/generic_recursive_e2e_tests.blood"; pick "compiler/emit/cdylib_header_tests.blood" ;;
+    compiler/link/types.blood) pick "compiler/link/types_tests.blood"; pick "compiler/link/nominal_tests.blood"; pick "compiler/link/const_handoff_tests.blood"; pick "compiler/drive/generic_recursive_e2e_tests.blood"; pick "compiler/emit/cdylib_header_tests.blood" ;;
     # compiler/eval/ has no eval_tests.blood or value_tests.blood, so value.blood and
     # value/*.blood edits otherwise select zero eval suites and miss regressions such as
     # interp_seq_tests.blood; nested test edits skip this extra eval mapping.
     compiler/eval/value.blood|compiler/eval/value/*.blood)
       if ! is_test_file "$f"; then
-        for _et in audit_soundness_vm budget buf_write interp interp_edges interp_host interp_place interp_rt_cells interp_seq interp_seq_bytes interp_seq_place value_view vm_fibers; do
+        for _et in audit_soundness_vm budget buf_write interp interp_edges interp_host interp_place interp_rt_cells interp_seq interp_seq_bytes interp_seq_place value_gc value_view vm_fibers; do
           pick "compiler/eval/${_et}_tests.blood"
         done
       fi
       ;;
     compiler/eval/interp_seq.blood)
-      for _et in budget consts interp interp_rt_cells interp_scalar interp_seq_bytes interp_seq_place vm_exec; do
+      for _et in budget consts interp interp_rt_cells interp_scalar interp_seq_bytes interp_seq_place value_gc vm_exec; do
         pick "compiler/eval/${_et}_tests.blood"
       done
       ;;
-    compiler/eval/interp.blood) pick "compiler/eval/budget_tests.blood"; pick "compiler/eval/interp_edges_tests.blood" ;;
-    compiler/eval/vm_exec.blood) pick "compiler/eval/audit_soundness_vm_tests.blood" ;;
+    compiler/eval/interp.blood) pick "compiler/eval/budget_tests.blood"; pick "compiler/eval/interp_edges_tests.blood"; pick "compiler/eval/value_gc_tests.blood" ;;
+    compiler/eval/vm_exec.blood) pick "compiler/eval/audit_soundness_vm_tests.blood"; pick "compiler/eval/value_gc_tests.blood" ;;
+    compiler/eval/vm_fibers.blood|compiler/eval/vm_fibers/tape.blood) pick "compiler/eval/value_gc_tests.blood" ;;
     # Keep meta_adapt_tests.blood and meta_adapt_guard_tests.blood selected for
     # meta_adapt.blood and meta_adapt/*.blood (stem matching omits
     # meta_adapt_guard_tests.blood); nested test edits skip this mapping.
@@ -548,7 +556,7 @@ while IFS= read -r f; do
     compiler/llvm/objc/*) pick "compiler/llvm/objc_ir_tests.blood" ;;
     compiler/llvm/glue/ownership.blood) pick "compiler/llvm/llvm_rc_tests.blood"; pick "compiler/llvm/llvm_enum_drop_tests.blood"; pick "compiler/llvm/llvm_type_glue_tests.blood"; pick "compiler/llvm/llvm_glue_index_tests.blood" ;;
     compiler/llvm/glue/tags.blood) pick "compiler/llvm/llvm_type_glue_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood"; pick "compiler/llvm/llvm_unit_keys_tests.blood" ;;
-    compiler/llvm/llvm_type_glue/enums_closures_runtime.blood) pick "compiler/llvm/llvm_type_glue_tests.blood"; pick "compiler/llvm/llvm_drop_drain_tests.blood"; pick "compiler/llvm/llvm_frame_bounds_tests.blood" ;;
+    compiler/llvm/llvm_type_glue/enums_closures_runtime.blood) pick "compiler/llvm/llvm_type_glue_tests.blood"; pick "compiler/llvm/llvm_drop_drain_tests.blood"; pick "compiler/llvm/llvm_frame_bounds_tests.blood"; pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
     compiler/llvm/glue/*) pick "compiler/llvm/llvm_type_glue_tests.blood" ;;
     compiler/llvm/ffi/cresults.blood) pick "compiler/llvm/llvm_cargs_tests.blood" ;;
     compiler/llvm/ffi/trampoline_emit.blood) pick "compiler/llvm/llvm_trampoline_tests.blood"; pick "compiler/llvm/ffi_callback_tests.blood" ;;
@@ -561,11 +569,20 @@ while IFS= read -r f; do
     # enums_closures_runtime.blood also picks it above).
     compiler/codegen/layout.blood|compiler/check/sig/type.blood|compiler/asm/native/abi.blood|compiler/asm/native/frame.blood|compiler/asm/native/ffi.blood|compiler/llvm/body/fn_emit.blood|compiler/llvm/body/values.blood) pick "compiler/llvm/llvm_frame_bounds_tests.blood" ;;
     compiler/llvm/ir/unit_consts.blood) pick "compiler/llvm/llvm_consts_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood" ;;
-    compiler/llvm/llvm_rt_prelude.blood|compiler/llvm/runtime/trap_sites.blood) pick "compiler/llvm/llvm_traps_tests.blood"; pick "compiler/llvm/llvm_fn_emit_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood"; pick "compiler/llvm/llvm_rt_region_tests.blood" ;;
-    compiler/llvm/runtime/sigs.blood|compiler/llvm/runtime/needs.blood) pick "compiler/llvm/llvm_rt_sigs_tests.blood" ;;
+    compiler/llvm/llvm_rt_prelude.blood|compiler/llvm/runtime/trap_sites.blood) pick "compiler/llvm/llvm_traps_tests.blood"; pick "compiler/llvm/llvm_fn_emit_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood"; pick "compiler/llvm/llvm_rt_region_tests.blood"; pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
+    compiler/llvm/runtime/sigs.blood|compiler/llvm/runtime/needs.blood) pick "compiler/llvm/llvm_rt_sigs_tests.blood"; pick "compiler/llvm/llvm_r2_ssot_tests.blood"; pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
+    compiler/bir/layout_hash.blood|compiler/bir/layout_hash/*)
+      if ! is_test_file "$f"; then
+        pick "compiler/emit/cache_key_prop_tests.blood"
+        pick "compiler/link/repr_layout_tests.blood"
+        pick "compiler/llvm/repr_layout_tests.blood"
+      fi
+      ;;
     compiler/llvm/llvm_rt_glue.blood) pick "compiler/llvm/llvm_type_glue_tests.blood"; pick "compiler/llvm/llvm_rt_views_tests.blood"; pick "compiler/llvm/llvm_str_byte_tests.blood"; pick "compiler/llvm/llvm_str_push_tests.blood" ;;
     compiler/llvm/llvm_rt_views.blood) pick "compiler/llvm/llvm_rt_views_tests.blood"; pick "compiler/llvm/llvm_str_byte_tests.blood"; pick "compiler/llvm/llvm_str_push_tests.blood"; pick "compiler/llvm/llvm_rt_region_tests.blood" ;;
-    compiler/llvm/llvm_crash_unwind.blood|compiler/llvm/runtime/symbolize.blood|compiler/llvm/runtime/export_frame.blood) pick "compiler/llvm/llvm_unit_unwind_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood"; pick "compiler/llvm/crash_trace_tests.blood"; pick "compiler/llvm/stack_cap_unwind_tests.blood"; pick "compiler/llvm/llvm_hot_unwind_tests.blood"; pick "compiler/llvm/llvm_mutex_unwind_tests.blood" ;;
+    compiler/llvm/llvm_crash_unwind.blood|compiler/llvm/runtime/symbolize.blood|compiler/llvm/runtime/export_frame.blood) pick "compiler/llvm/llvm_unit_unwind_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood"; pick "compiler/llvm/crash_trace_tests.blood"; pick "compiler/llvm/stack_cap_unwind_tests.blood"; pick "compiler/llvm/llvm_hot_unwind_tests.blood"; pick "compiler/llvm/llvm_mutex_unwind_tests.blood"; pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
+    compiler/llvm/llvm_unit_rt.blood|compiler/llvm/llvm_unit.blood|compiler/llvm/llvm_body.blood|compiler/llvm/llvm_unit/decls.blood|compiler/llvm/llvm_unit_input.blood|compiler/codegen/sanitizer.blood) pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
+    compiler/drive/qv2/import.blood) pick "compiler/drive/qv2/import_source_tests.blood" ;;
     compiler/llvm/body/wasm.blood|compiler/llvm/runtime/freestanding.blood|compiler/llvm/runtime/wasm.blood|compiler/llvm/runtime/wasm_math.blood) pick "compiler/llvm/llvm_wasm_rt_tests.blood"; pick "compiler/llvm/llvm_wasm32_tests.blood"; pick "compiler/llvm/llvm_wasm32_gep_tests.blood" ;;
     compiler/llvm/runtime/libc.blood) pick "compiler/llvm/llvm_runtime_c_tests.blood" ;;
     compiler/llvm/llvm_unit_input/verify.blood) pick "compiler/llvm/llvm_unit_keys_tests.blood" ;;
@@ -667,6 +684,49 @@ while IFS= read -r hf; do
       ;;
   esac
 done < "$tmp/all_changed"
+
+# Incremental cache-key property tests and warm-vs-cold differential suites span multiple emitter,
+# driver, and close modules whose stems do not match those test files. Scan `changed` separately so
+# existing per-file `case $f in` arms (such as `compiler/drive/test_run/replay.blood`) are never
+# shadowed, and skip test-only edits.
+while IFS= read -r cf; do
+  case $cf in
+    *.blood|*.blood\") ;;
+    *) continue ;;
+  esac
+  if is_test_file "$cf"; then continue; fi
+  case $cf in
+    # Shared triggers: keep std_archive/filter.blood before std_archive/* below.
+    compiler/emit/shard/*|compiler/emit/object_receipt.blood|compiler/emit/cc_digest.blood|\
+    compiler/emit/cc/objcache.blood|compiler/emit/frozen_ctx.blood|\
+    compiler/emit/unit_ir_cache.blood|compiler/emit/unit_ir_cache/*|\
+    compiler/emit/direct/bucket/cache.blood|compiler/emit/direct/bucket/buf_facts.blood|\
+    compiler/emit/direct/leaves.blood|compiler/emit/std_archive.blood|compiler/emit/std_archive/filter.blood|\
+    compiler/query/closed_bundle.blood)
+      pick "compiler/emit/cache_key_prop_tests.blood"
+      pick "compiler/drive/build/ref_swap_tests.blood"
+      pick "compiler/drive/build/incremental_diff_tests.blood"
+      ;;
+    # Property-only triggers: key helpers, size-recipe tag, worker threshold, and shared types.
+    compiler/emit/cc/ir.blood|compiler/emit/direct/bucket/global_buf.blood|\
+    compiler/emit/dev/projection.blood|compiler/emit/types.blood|compiler/emit/glue.blood|\
+    compiler/bir/symbol_id.blood)
+      pick "compiler/emit/cache_key_prop_tests.blood"
+      ;;
+    # Driver differential triggers: object publish/receipts, build products, checkout, close, verdicts.
+    compiler/emit/direct/receipt.blood|compiler/emit/direct/receipt/*|compiler/emit/direct/publish.blood|compiler/emit/build.blood|\
+    compiler/emit/std_archive/*|compiler/drive/build/product/*|\
+    compiler/drive/test_run/verdicts.blood|compiler/drive/test_run/replay.blood|\
+    compiler/drive/test_run/graph.blood|compiler/drive/session/checkout/*|\
+    compiler/query/close.blood|compiler/query/close/*)
+      pick "compiler/drive/build/ref_swap_tests.blood"
+      pick "compiler/drive/build/incremental_diff_tests.blood"
+      ;;
+    compiler/emit/cc.blood|compiler/emit/link_proof/prove.blood)
+      pick "compiler/emit/thinlto_partition_tests.blood"
+      ;;
+  esac
+done < "$tmp/changed"
 
 if [ -s "$tmp/prefixes" ]; then
   sort -u "$tmp/prefixes" > "$tmp/prefixes.u"

@@ -2,6 +2,7 @@ package org.bloodlang.ui;
 
 import android.content.Context;
 import android.graphics.Insets;
+import android.hardware.SensorManager;
 import android.hardware.display.DisplayManager;
 import android.view.Display;
 import android.os.Build;
@@ -22,7 +23,6 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsAnimation;
 import android.view.WindowInsetsController;
 import android.widget.FrameLayout;
-import android.widget.OverScroller;
 
 import android.view.KeyEvent;
 import java.nio.ByteBuffer;
@@ -53,12 +53,13 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private static final int PRECISE = 1 << 22;
     private final Choreographer clock = Choreographer.getInstance();
     private final ViewConfiguration config;
-    // OverScroller exposes speed magnitude only. Keep Android's spline per axis.
-    private final OverScroller horizontal, vertical;
+    // OverScroller reads AnimationUtils.currentAnimationTimeMillis(), which falls
+    // back to uptimeMillis() on the render thread and jitters with scheduling.
+    private final FlingAxis horizontal = new FlingAxis(), vertical = new FlingAxis();
     private static final int STOP_FLING = CAPTURE; // SCROLL reply only
     private volatile Handler worker;
     private HandlerThread thread;
-    private final Handler main = new Handler(android.os.Looper.getMainLooper());
+    private final Handler main = Handler.createAsync(android.os.Looper.getMainLooper());
     private volatile byte[] restored;
     // One gate per Surface. Only the render thread starts GPU work.
     private static final int LIVE = 0, BUSY = 1;
@@ -66,7 +67,34 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private volatile float density;
     private volatile boolean visible, ready;
     private volatile boolean reduced;
-    private boolean scheduled, inFlight, pending;
+    private static final long IME_SYNC_WAIT_MS = 12L;
+    private boolean scheduled, inFlight, pending, imeAnimating;
+    private boolean inFlightImeMoving;
+    private long nextFrameId, inFlightId, inFlightStartNs;
+    private CountDownLatch inFlightDone;
+    private int[] inFlightInsetsSeq;
+    private final Object insetsLock = new Object();
+    private int insetsSeq;
+    private int pendingEdgesFont;
+    private long pendingEdgesNs;
+    private byte[] pendingEdges;
+    private boolean hasPendingIme;
+    private int pendingImePhase, pendingImeHeight, pendingImeLow;
+    private long pendingImeNs;
+    private byte[] pendingImeUpper;
+    private int imeAnimations;
+    private long deferredNs, lastFrameNs;
+    private final Runnable flushDeferred = () -> {
+        long ns = deferredNs;
+        if (ns == 0) return;
+        deferredNs = 0;
+        if (inFlight) {
+            pending = true;
+        } else if (visible && ready && worker != null) {
+            if (drewThisVsync(System.nanoTime())) requestFrame();
+            else drawFrame(ns);
+        }
+    };
     private Boolean darkIcons;
     private WindowInsets edges;
     private int animations;
@@ -92,8 +120,6 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         this.blending = blending;
         this.surfaceMode = surfaceMode;
         config = ViewConfiguration.get(context);
-        horizontal = new OverScroller(context);
-        vertical = new OverScroller(context);
         SurfaceView canvas = new SurfaceView(context);
         if (surfaceMode == SurfaceMode.TRANSLUCENT) {
             canvas.setZOrderMediaOverlay(true);
@@ -125,16 +151,24 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 int height = dp(Math.max(0, ime - nav));
                 byte[] upper = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
                         .putInt(dp(Math.max(0, high - nav))).array();
-                send(IME, phase, height, dp(Math.max(0, low - nav)), System.nanoTime(), upper);
+                queueIme(phase, height, dp(Math.max(0, low - nav)), System.nanoTime(), upper);
             }
 
             @Override public void onPrepare(WindowInsetsAnimation animation) {
                 animations++;
+                if ((animation.getTypeMask() & WindowInsets.Type.ime()) != 0) {
+                    imeAnimations++;
+                    // Schedule the handoff tick on the next vsync (or let a
+                    // same-vsync onProgress drive it) so onPrepare never stacks
+                    // a second buffer into the FIFO swapchain after doFrame.
+                    if (editor.beginImeMove()) requestFrame();
+                }
             }
             @Override public WindowInsetsAnimation.Bounds onStart(WindowInsetsAnimation animation,
                     WindowInsetsAnimation.Bounds bounds) {
                 if ((animation.getTypeMask() & WindowInsets.Type.ime()) != 0) {
                     keyboard = animation;
+                    imeAnimating = true;
                     low = bounds.getLowerBound().bottom;
                     high = bounds.getUpperBound().bottom;
                 }
@@ -142,15 +176,23 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             }
             @Override public WindowInsets onProgress(WindowInsets current, List<WindowInsetsAnimation> running) {
                 updateEdges(current);
-                if (keyboard != null && running.contains(keyboard)) reportKeyboard(current, 1);
+                if (keyboard != null && running.contains(keyboard)) {
+                    reportKeyboard(current, 1);
+                    drawInsetsFrame(true);
+                }
                 return current;
             }
             @Override public void onEnd(WindowInsetsAnimation animation) {
-                if (keyboard == animation) {
+                boolean isIme = (animation.getTypeMask() & WindowInsets.Type.ime()) != 0;
+                if (isIme && imeAnimations > 0) imeAnimations--;
+                boolean wasKeyboard = keyboard == animation;
+                if (wasKeyboard) {
                     keyboard = null;
+                    imeAnimating = false;
                     reportKeyboard(getRootWindowInsets(), 0);
                 }
                 if (--animations == 0) updateEdges(getRootWindowInsets());
+                if (wasKeyboard || (isIme && imeAnimations == 0)) drawInsetsFrame(false);
             }
         });
     }
@@ -158,7 +200,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         super.onAttachedToWindow();
         getContext().getSystemService(DisplayManager.class).registerDisplayListener(this, main);
         if (thread == null) {
-            thread = new HandlerThread("BloodView");
+            thread = new HandlerThread("BloodView", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY);
             thread.start();
         }
         Handler owner = new Handler(thread.getLooper());
@@ -298,7 +340,18 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         reader.detach();
         pendingKeys.clear();
         changingFocus = false;
-        ready = visible = inFlight = false;
+        ready = visible = inFlight = imeAnimating = inFlightImeMoving = false;
+        inFlightId = 0;
+        inFlightDone = null;
+        inFlightInsetsSeq = null;
+        synchronized (insetsLock) {
+            pendingEdges = null;
+            hasPendingIme = false;
+            pendingImeUpper = null;
+        }
+        imeAnimations = 0;
+        editor.commitImeMove(false);
+        animations = 0;
         getContext().getSystemService(DisplayManager.class).unregisterDisplayListener(this);
         super.onDetachedFromWindow();
     }
@@ -380,7 +433,64 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (Build.VERSION.SDK_INT >= 30) putEdges(data, current);
         else putLegacyEdges(data, current);
         int fontScale = Math.round(getResources().getConfiguration().fontScale * 1000);
-        send(EDGES, 0, fontScale, 0, System.nanoTime(), data.array());
+        queueEdges(fontScale, System.nanoTime(), data.array());
+    }
+
+    private void queueEdges(int fontScale, long ns, byte[] data) {
+        Handler owner = worker;
+        if (owner == null) return;
+        synchronized (insetsLock) {
+            pendingEdgesFont = fontScale;
+            pendingEdgesNs = ns;
+            pendingEdges = data;
+            insetsSeq++;
+        }
+        owner.post(() -> drainInsets(owner, true));
+    }
+
+    private void queueIme(int phase, int height, int low, long ns, byte[] upper) {
+        Handler owner = worker;
+        if (owner == null) return;
+        synchronized (insetsLock) {
+            hasPendingIme = true;
+            pendingImePhase = phase;
+            pendingImeHeight = height;
+            pendingImeLow = low;
+            pendingImeNs = ns;
+            pendingImeUpper = upper;
+            insetsSeq++;
+        }
+        owner.post(() -> drainInsets(owner, true));
+    }
+
+    private int drainInsets(Handler owner, boolean request) {
+        byte[] edgeBytes;
+        int edgeFont;
+        long edgeNs;
+        boolean ime;
+        int imePhase, imeHeight, imeLow;
+        long imeNs;
+        byte[] imeUpper;
+        int seq;
+        synchronized (insetsLock) {
+            edgeBytes = pendingEdges;
+            edgeFont = pendingEdgesFont;
+            edgeNs = pendingEdgesNs;
+            pendingEdges = null;
+            ime = hasPendingIme;
+            imePhase = pendingImePhase;
+            imeHeight = pendingImeHeight;
+            imeLow = pendingImeLow;
+            imeNs = pendingImeNs;
+            imeUpper = pendingImeUpper;
+            hasPendingIme = false;
+            pendingImeUpper = null;
+            seq = insetsSeq;
+        }
+        if (worker != owner || token == 0) return seq;
+        if (edgeBytes != null) dispatch(owner, EDGES, 0, edgeFont, 0, edgeNs, edgeBytes, request);
+        if (ime) dispatch(owner, IME, imePhase, imeHeight, imeLow, imeNs, imeUpper, request);
+        return seq;
     }
 
     private void putLegacyEdges(ByteBuffer data, WindowInsets current) {
@@ -429,8 +539,20 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         return super.dispatchHoverEvent(event);
     }
 
+    void postMain(Runnable action) {
+        main.post(action);
+    }
+
     void editorEvent(int kind, int a, int b, byte[] data) {
         send(kind, 0, a, b, System.nanoTime(), data);
+    }
+
+    // Schedule the handoff tick on the next vsync instead of calling drawFrame
+    // immediately; presenting twice in one vsync leaves a permanent extra frame
+    // of backlog in the FIFO swapchain during continuous animations.
+    void editorReady(long id) {
+        send(269, 0, (int) id, (int) (id >>> 32), System.nanoTime(), null);
+        if (id != 0) requestFrame();
     }
 
     // Tab changes Blood's focus on the render thread. Hold subsequent keys until
@@ -576,6 +698,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     private int dispatch(Handler owner, int kind, int mods, int a, int b, long ns, byte[] bytes) {
+        return dispatch(owner, kind, mods, a, b, ns, bytes, true);
+    }
+
+    private int dispatch(Handler owner, int kind, int mods, int a, int b, long ns, byte[] bytes, boolean request) {
         int flags = event(token, kind, mods, a, b, ns, bytes, null, reduced);
         if ((flags & SNAPSHOT) != 0) snapshot();
         reportBack(owner, flags);
@@ -583,7 +709,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             dragging = (flags & DRAGGING) != 0;
             scrubbing = (flags & CAPTURE) != 0;
         }
-        if ((flags & FRAME) != 0) post(() -> {
+        if (request && (flags & FRAME) != 0) main.post(() -> {
             if (worker == owner) requestFrame();
         });
         return flags;
@@ -654,6 +780,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         vote(peak);
     }
 
+    @android.annotation.SuppressLint("WrongConstant")
     private void vote(float hz) {
         if (Build.VERSION.SDK_INT < 30 || hz == voted || target == null || !target.isValid()) return;
         // Two arguments request seamless changes only. AT_LEAST (API 36) is
@@ -672,13 +799,113 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     /** Request a single display tick on the UI thread. */
     public void requestFrame() {
         pending = true;
-        if (!visible || !ready || scheduled || inFlight) return;
+        if (!visible || !ready || scheduled || inFlight || deferredNs != 0) return;
         scheduled = true;
         clock.postFrameCallback(frame);
     }
 
+    private long frameIntervalNs() {
+        Display display = getDisplay();
+        float hz = display == null ? 60f : display.getRefreshRate();
+        if (!(hz > 0f)) hz = 60f;
+        return Math.round(1_000_000_000.0 / hz);
+    }
+
+    private boolean drewThisVsync(long nowNs) {
+        return inFlightStartNs != 0 && nowNs - inFlightStartNs < frameIntervalNs() / 2;
+    }
+
+    private static boolean awaitUntil(CountDownLatch latch, long deadlineNs) {
+        if (latch == null) return true;
+        long remaining = deadlineNs - System.nanoTime();
+        if (remaining <= 0) return latch.getCount() == 0;
+        try {
+            return latch.await(remaining, TimeUnit.NANOSECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return latch.getCount() == 0;
+        }
+    }
+
+    private void deferFrame(long ns) {
+        if (!visible || !ready || worker == null) return;
+        if (deferredNs == 0) {
+            deferredNs = ns;
+            main.post(flushDeferred);
+        }
+    }
+
+    // Queue a tick directly behind the EDGES/IME events on the same vsync
+    // instead of waiting for a worker -> main -> next-vsync round trip.
+    // During onProgress, wait briefly for the worker to present before
+    // ViewRootImpl's traversal submits the IME leash transaction, so both
+    // surfaces target the same vsync without queuing extra FIFO buffers.
+    private void drawInsetsFrame(boolean sync) {
+        if (!visible || !ready || worker == null) return;
+        long intervalNs = frameIntervalNs();
+        long budgetMs = Math.min(IME_SYNC_WAIT_MS, Math.max(4L, intervalNs / 1_000_000L - 3L));
+        long entryNs = System.nanoTime();
+        long deadlineNs = entryNs + budgetMs * 1_000_000L;
+        int targetSeq;
+        synchronized (insetsLock) {
+            targetSeq = insetsSeq;
+        }
+        boolean sameVsync = inFlightStartNs != 0 && entryNs - inFlightStartNs < intervalNs / 2;
+        if (inFlight) {
+            if (!sync) {
+                pending = true;
+                return;
+            }
+            boolean done = awaitUntil(inFlightDone, deadlineNs);
+            if (!done) {
+                // Worker is still presenting an earlier frame; let it finish
+                // without stacking a second buffer into the FIFO swapchain.
+                pending = true;
+                return;
+            }
+            if (inFlightInsetsSeq != null && inFlightInsetsSeq[0] >= targetSeq) {
+                if (inFlightImeMoving) editor.commitImeMove(true);
+                else if (imeAnimations > 0) pending = true;
+                deferredNs = 0;
+                main.removeCallbacks(flushDeferred);
+                return;
+            }
+            if (sameVsync) {
+                // A frame was already presented on this vsync; wait for the
+                // next vsync instead of adding a frame of FIFO backlog.
+                pending = true;
+                return;
+            }
+        } else if (sameVsync) {
+            // An earlier frame already started and finished on this vsync;
+            // defer to the next vsync to keep FIFO swapchain depth at zero.
+            deferredNs = 0;
+            main.removeCallbacks(flushDeferred);
+            requestFrame();
+            return;
+        }
+        long ns = deferredNs != 0 ? deferredNs : System.nanoTime();
+        deferredNs = 0;
+        main.removeCallbacks(flushDeferred);
+        if (scheduled) {
+            clock.removeFrameCallback(frame);
+            scheduled = false;
+        }
+        // Do not shift BloodEditor synchronously here: its ViewRootImpl draw
+        // would lead the asynchronous SurfaceView frame by a vsync. While the
+        // IME moves, BloodEditor hands painting back to the SurfaceView so the
+        // field text and its card always move in the same frame.
+        drawFrame(ns);
+        if (sync && awaitUntil(inFlightDone, deadlineNs) && inFlightImeMoving) {
+            editor.commitImeMove(true);
+        }
+    }
+
     private void stopFrames() {
         main.removeCallbacks(releaseRate);
+        main.removeCallbacks(flushDeferred);
+        deferredNs = 0;
+        inFlightStartNs = 0;
         touching = flinging = animating = boosting = false;
         vote(0);
         clock.removeFrameCallback(frame);
@@ -686,7 +913,18 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         stopTouch();
     }
 
-    private final Choreographer.FrameCallback frame = this::drawFrame;
+    private final Choreographer.FrameCallback frame = ns -> {
+        if (imeAnimating || imeAnimations > 0) {
+            // CALLBACK_ANIMATION runs before CALLBACK_INSETS_ANIMATION inside
+            // the same Choreographer.doFrame. Let onProgress trigger the draw
+            // with this vsync's inset; flushDeferred runs right after doFrame
+            // if an interactive drag is stationary and emits no onProgress.
+            scheduled = false;
+            deferFrame(ns);
+            return;
+        }
+        drawFrame(ns);
+    };
 
     private int tick(long ns, boolean[] live) {
         try {
@@ -696,33 +934,62 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         }
     }
 
-    private void drawFrame(long ns) {
+    private void drawFrame(long rawNs) {
+        final long ns = Math.max(lastFrameNs, rawNs);
+        lastFrameNs = ns;
         flushMove();
         scheduled = pending = false;
         inFlight = true;
+        final long frameId = ++nextFrameId;
+        inFlightId = frameId;
+        inFlightStartNs = System.nanoTime();
+        final CountDownLatch presented = new CountDownLatch(1);
+        final int[] seenSeq = new int[] { -1 };
+        inFlightDone = presented;
+        inFlightInsetsSeq = seenSeq;
         boolean afterTab = changingFocus;
+        final boolean frameImeMoving = imeAnimations > 0;
+        inFlightImeMoving = frameImeMoving;
         boolean[] live = surfaceLive;
         Handler owner = worker;
         owner.post(() -> {
-            if (visible && ready) advanceFling(owner, ns);
-            boolean moving = coasting();
-            int flags = visible && ready && configured ? tick(ns, live) : 0;
+            final boolean moving;
+            final int flags;
+            try {
+                seenSeq[0] = drainInsets(owner, false);
+                if (visible && ready) advanceFling(owner, ns);
+                moving = coasting();
+                flags = visible && ready && configured ? tick(ns, live) : 0;
+            } finally {
+                presented.countDown();
+            }
             if ((flags & SNAPSHOT) != 0) snapshot();
             if (visible && ready) reportBack(owner, flags);
+            // A long press asks for the finger after it came down. It gets every move unless a scroll has begun.
+            if (velocity != null && !scrolling && (flags & CAPTURE) != 0) scrubbing = true;
             byte[] tree = reader.enabled && visible && ready ? readerState(token) : null;
             byte[] state = (flags & 2) != 0 ? editorState(token) : null;
             android.graphics.Typeface font = state == null ? null : typeface(token, state[68] & 255);
-            post(() -> {
+            boolean hasSpans = state != null && state.length >= 96
+                    && (state[92] | state[93] | state[94] | state[95]) != 0;
+            android.graphics.Typeface mediumFont = hasSpans ? typeface(token, 1) : null;
+            main.post(() -> {
                 if (worker != owner) return;
                 if (visible && ready && surfaceLive == live) {
                     flinging = moving;
-                    animating = pending || (flags & FRAME) != 0;
+                    animating = pending || (flags & FRAME) != 0 || imeAnimating;
                     updateRate();
-                    editor.sync(state, density, font);
+                    editor.sync(state, density, font, mediumFont);
+                    if (frameImeMoving) editor.commitImeMove(true);
+                    else if (imeAnimations == 0) editor.commitImeMove(false);
                     if (afterTab) resumeKeys();
                     if (tree != null) reader.update(tree, density);
                 }
+                if (inFlightId != frameId) return;
                 inFlight = false;
+                inFlightDone = null;
+                inFlightInsetsSeq = null;
+                inFlightImeMoving = false;
                 if (pending || (flags & FRAME) != 0 || moving) requestFrame();
             });
         });
@@ -747,8 +1014,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     private void cancelTouch(long ns) {
         if (coasting()) {
-            horizontal.forceFinished(true);
-            vertical.forceFinished(true);
+            horizontal.finish();
+            vertical.finish();
             send(SCROLL, PRECISE | CANCELLED << 19, 0, 0, ns, null);
         }
         if (velocity != null) {
@@ -761,13 +1028,112 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         dragging = scrolling = scrubbing = false;
     }
 
-    private boolean coasting() {
-        return !horizontal.isFinished() || !vertical.isFinished();
+    // Matches android.widget.OverScroller.SplineOverScroller (and Compose's
+    // AndroidFlingSpline), stepped with Choreographer's nanosecond frame time
+    // so 60/90/120 Hz flings neither jitter on the render thread nor round to 1 ms.
+    private static final class FlingAxis {
+        private static final float INFLEXION = 0.35f;
+        private static final float START_TENSION = 0.5f;
+        private static final float END_TENSION = 1.0f;
+        private static final float P1 = START_TENSION * INFLEXION;
+        private static final float P2 = 1.0f - END_TENSION * (1.0f - INFLEXION);
+        private static final float DECELERATION_RATE = (float)(Math.log(0.78) / Math.log(0.9));
+        private static final int SAMPLES = 100;
+        private static final float[] SPLINE = new float[SAMPLES + 1];
+
+        static {
+            float xMin = 0.0f;
+            for (int i = 0; i < SAMPLES; i++) {
+                float alpha = (float)i / SAMPLES;
+                float xMax = 1.0f;
+                float x, coef;
+                while (true) {
+                    x = xMin + (xMax - xMin) / 2.0f;
+                    coef = 3.0f * x * (1.0f - x);
+                    float tx = coef * ((1.0f - x) * P1 + x * P2) + x * x * x;
+                    if (Math.abs(tx - alpha) < 1e-5f) break;
+                    if (tx > alpha) xMax = x;
+                    else xMin = x;
+                }
+                SPLINE[i] = coef * ((1.0f - x) * START_TENSION + x) + x * x * x;
+            }
+            SPLINE[SAMPLES] = 1.0f;
+        }
+
+        boolean finished = true;
+        int position;
+        private boolean started;
+        private long startNs;
+        private double durationNs;
+        private double distance;
+        private float velocity;
+
+        void fling(int initialVelocity, float density) {
+            finish();
+            if (initialVelocity == 0 || !(density > 0)) return;
+            float friction = ViewConfiguration.getScrollFriction();
+            float physicalCoeff = SensorManager.GRAVITY_EARTH * 39.37f * (density * 160.0f) * 0.84f;
+            double l = Math.log(INFLEXION * Math.abs((double)initialVelocity) / (friction * physicalCoeff));
+            double decelMinusOne = DECELERATION_RATE - 1.0;
+            durationNs = 1_000_000_000.0 * Math.exp(l / decelMinusOne);
+            double total = friction * physicalCoeff * Math.exp(DECELERATION_RATE / decelMinusOne * l);
+            distance = initialVelocity < 0 ? -total : total;
+            if (!(durationNs > 0) || Math.round(distance) == 0) {
+                finish();
+                return;
+            }
+            velocity = initialVelocity;
+            finished = false;
+        }
+
+        void update(long frameNs) {
+            if (finished) return;
+            if (!started) {
+                startNs = frameNs;
+                started = true;
+                return;
+            }
+            long elapsedNs = frameNs - startNs;
+            if (elapsedNs <= 0) return;
+            if (elapsedNs >= durationNs) {
+                position = (int)Math.round(distance);
+                velocity = 0;
+                finished = true;
+                return;
+            }
+            double t = elapsedNs / durationNs;
+            int index = (int)(SAMPLES * t);
+            double distanceCoef = 1.0;
+            double velocityCoef = 0.0;
+            if (index < SAMPLES) {
+                double tInf = (double)index / SAMPLES;
+                double tSup = (double)(index + 1) / SAMPLES;
+                double dInf = SPLINE[index];
+                double dSup = SPLINE[index + 1];
+                velocityCoef = (dSup - dInf) / (tSup - tInf);
+                distanceCoef = dInf + (t - tInf) * velocityCoef;
+            }
+            position = (int)Math.round(distanceCoef * distance);
+            velocity = (float)(velocityCoef * distance * 1_000_000_000.0 / durationNs);
+        }
+
+        float viewportSpeed() {
+            return finished ? 0 : -velocity;
+        }
+
+        void finish() {
+            finished = true;
+            started = false;
+            startNs = 0;
+            durationNs = 0;
+            distance = 0;
+            position = 0;
+            velocity = 0;
+        }
     }
 
-    private static float viewportSpeed(OverScroller axis) {
-        if (axis.isFinished()) return 0;
-        return Math.copySign(axis.getCurrVelocity(), -axis.getFinalX());
+    private boolean coasting() {
+        return !horizontal.finished || !vertical.finished;
     }
 
     private static byte[] speeds(float vx, float vy) {
@@ -776,21 +1142,21 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     private void finishFling(long ns) {
-        horizontal.forceFinished(true);
-        vertical.forceFinished(true);
+        horizontal.finish();
+        vertical.finish();
         send(SCROLL, PRECISE | ENDED << 19, 0, 0, ns, null);
     }
 
     private void advanceFling(Handler owner, long ns) {
         if (!coasting()) return;
-        horizontal.computeScrollOffset();
-        vertical.computeScrollOffset();
-        int nextX = horizontal.getCurrX(), nextY = vertical.getCurrX();
+        horizontal.update(ns);
+        vertical.update(ns);
+        int nextX = horizontal.position, nextY = vertical.position;
         if (coasting() && nextX == flingX && nextY == flingY) return;
         int phase = coasting() ? CHANGED : ENDED;
-        byte[] speed = phase == ENDED ? null : speeds(viewportSpeed(horizontal), viewportSpeed(vertical));
+        byte[] speed = phase == ENDED ? null : speeds(horizontal.viewportSpeed(), vertical.viewportSpeed());
         int flags = dispatch(owner, SCROLL, PRECISE | phase << 19,
-                dp(nextX - flingX), dp(nextY - flingY), ns, speed);
+                dp(nextX) - dp(flingX), dp(nextY) - dp(flingY), ns, speed);
         if (phase == CHANGED && ((flags & STOP_FLING) != 0 || (flags & FRAME) == 0)) {
             finishFling(ns);
         }
@@ -876,9 +1242,16 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private void moveTouch(MotionEvent e, long ns) {
         float dx = e.getX() - x, dy = e.getY() - y;
         if (!scrolling && !scrubbing) {
-            if (Math.hypot(dx, dy) <= config.getScaledTouchSlop()) return;
+            int slop = config.getScaledTouchSlop();
+            double dist = Math.hypot(dx, dy);
+            if (dist <= slop) return;
             scrubbing = dragging && Math.abs(dx) >= Math.abs(dy);
             if (dragging && !scrubbing) send(BLUR, 0, 0, 0, ns, null);
+            if (!scrubbing) {
+                float shift = (float)(slop / dist);
+                x += dx * shift;
+                y += dy * shift;
+            }
         }
         if (scrubbing) {
             send(MOVE, 0, dp(e.getX()), dp(e.getY()), ns, null);
@@ -924,9 +1297,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                     if ((flags & STOP_FLING) != 0) {
                         finishFling(ns);
                     } else {
-                        horizontal.fling(0, 0, vx, 0, Integer.MIN_VALUE, Integer.MAX_VALUE, 0, 0);
-                        vertical.fling(0, 0, vy, 0, Integer.MIN_VALUE, Integer.MAX_VALUE, 0, 0);
-                        post(this::requestFrame);
+                        horizontal.fling(vx, density);
+                        vertical.fling(vy, density);
+                        if (coasting()) main.post(this::requestFrame);
+                        else finishFling(ns);
                     }
                 }
             } else send(UP, 0, dp(e.getX()), dp(e.getY()), ns, null);

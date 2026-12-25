@@ -26,7 +26,7 @@
 extern "C" {
 #endif
 
-#define BLOOD_ANDROID_ATLAS_DEFAULT_DIM 2048u
+#define BLOOD_ANDROID_ATLAS_DEFAULT_DIM 4096u
 #define BLOOD_ANDROID_ATLAS_MIN_DIM     256u
 #define BLOOD_ANDROID_ATLAS_MAX_DIM     4096u
 #define BLOOD_ANDROID_ATLAS_MAX_RUNS    262144u
@@ -73,7 +73,7 @@ typedef struct BloodAndroidTextQuad {
 // `BLOOD_ANDROID_ATLAS_DEFAULT_DIM`; otherwise `dim` must be a power of two in
 // `[BLOOD_ANDROID_ATLAS_MIN_DIM, BLOOD_ANDROID_ATLAS_MAX_DIM]`. `scale` must be finite
 // and `> 0`. `src`, `src->rasterize`, and `src->free_bitmap` are required; `*src` is
-// copied. The initial pixel buffer is zeroed, marked dirty over `[0, dim)`, and assigned
+// copied. The initial pixel buffer is zeroed, marked dirty over `[0, 1)`, and assigned
 // generation 1. Returns `NULL` on invalid arguments or allocation failure.
 BLOOD_ANDROID_EXPORT BloodAndroidTextAtlas *blood_android_text_atlas_create(
     uint32_t dim,
@@ -84,7 +84,7 @@ BLOOD_ANDROID_EXPORT BloodAndroidTextAtlas *blood_android_text_atlas_create(
 BLOOD_ANDROID_EXPORT void blood_android_text_atlas_destroy(BloodAndroidTextAtlas *a);
 
 // Zero the pixel buffer, reset shelf packing, evict all cached runs and font metrics,
-// mark `[0, dim)` dirty, and increment the atlas generation. Safe to call with `NULL`.
+// mark `[0, 1)` dirty, and increment the atlas generation. Safe to call with `NULL`.
 BLOOD_ANDROID_EXPORT void blood_android_text_atlas_clear(BloodAndroidTextAtlas *a);
 void blood_android_text_atlas_set_encoded(BloodAndroidTextAtlas *a, bool encoded);
 
