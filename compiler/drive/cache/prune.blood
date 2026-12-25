@@ -895,15 +895,64 @@ priv fn hc_collect_db_ancestor_ids(db_raw: i32) -> HcAncestorGuard needs { std.o
     hc_collect_db_ancestor_ids_with_limit(db_raw, 4096u64)
 }
 
+/// Closes and clears any open host-root slot (`0..hn`) that physically matches or lives inside a
+/// busy project store (failing closed when a `FileId` or ancestor walk is unavailable), returning
+/// the count of remaining open host roots.
+priv fn drop_busy_project_host_aliases(
+    hn: u64,
+    pinned_raw: i32,
+    ps: HcProjectStore,
+    proj_dir_id: Option<std.sys.FileId>,
+    mut open_fds: Vec<i32>,
+) -> u64 needs { std.os.Libc } {
+    let remaining: u64 = 0
+    for hi in 0u64..hn {
+        let slot = open_fds[hi]
+        let hraw = hc_slot_raw_fd(slot, pinned_raw)
+        if hraw < 0i32 { continue }
+        let aliases_proj = match (proj_dir_id, hc_collect_db_ancestor_ids(hraw)) {
+            (.Some(did), .Complete { ids }) => {
+                let under_db = for aid in ids {
+                    if hc_win_file_id_eq(aid, did) { break true }
+                } else { false }
+                if under_db {
+                    true
+                } else {
+                    let hid = ids[0]
+                    for pfd in ps.fds {
+                        if pfd < 0i32 { continue }
+                        match hc_dir_id_from_raw(pfd) {
+                            .None => break true
+                            .Some(pid) => if hc_win_file_id_eq(hid, pid) { break true }
+                        }
+                    } else { false }
+                }
+            }
+            _ => true
+        }
+        if aliases_proj {
+            open_fds[hi] = HC_FD_NONE
+            if slot >= 0i32 {
+                std.os.DirFd.close_quiet(std.os.DirFd.from_raw(slot))
+            }
+        } else {
+            remaining += 1
+        }
+    }
+    remaining
+}
+
 /// Explicit prune combining host cache roots with the active project store's disposable cache
 /// roots in one LRU scan. On non-dry-run, both host and project `.prune.lock` files are opened
 /// without locking first: aliased lock identities (same directory or hard-linked leaf) are
 /// deduplicated to one non-blocking lock, and distinct locks acquire the host lock first and
 /// probe the project lock non-blocking so pruning neither AB-BA deadlocks on swapped configs nor
 /// blocks behind a live command, daemon, or LSP holding a shared store lease. Neither lock is
-/// created
-/// on dry-run; the project lock is not created when the store has no disposable roots. If a
-/// lock is busy or unavailable, reports `skipped_busy` and deletes nothing. Entries whose
+/// created on dry-run; the project lock is not created when the store has no disposable roots.
+/// If the host lock (or an aliased or sole project lock) is busy or unavailable, reports
+/// `skipped_busy` and deletes nothing; if only a distinct project lock is busy, skips the project
+/// store (and any host root aliasing or nested under it), prunes remaining host roots, and sets
+/// `skipped_busy_stores = 1`. Entries whose
 /// physical identity encloses `db` are excluded from scanning and orphan-trash cleanup;
 /// if the ancestor walk is incomplete, recursive host entries and trash sweeps fail closed.
 priv fn hc_prune_with_project(
@@ -983,10 +1032,14 @@ priv fn hc_prune_with_project(
         if proj_lock_raw < 0i32 { return HostCachePruneReport { skipped_busy: true } }
     }
     let host_lock_dir_raw = if host_open_count > 0u64 { pinned_raw } else { HC_FD_NONE }
-    let dirs_alias: bool = match (hc_dir_id_from_raw(host_lock_dir_raw), hc_dir_id_from_raw(ps.db_raw)) {
+    let host_dir_id = hc_dir_id_from_raw(host_lock_dir_raw)
+    let proj_dir_id = hc_dir_id_from_raw(ps.db_raw)
+    let dirs_alias: bool = match (host_dir_id, proj_dir_id) {
         (.Some(a), .Some(b)) => hc_win_file_id_eq(a, b),
         _ => false,
     }
+    let dir_alias_unknown = host_lock_dir_raw >= 0i32 && ps.db_raw >= 0i32
+        && (host_dir_id is .None || proj_dir_id is .None)
     let host_lock_id = hc_dir_id_from_raw(host_lock_raw)
     let proj_lock_id = hc_dir_id_from_raw(proj_lock_raw)
     let files_alias: bool = match (host_lock_id, proj_lock_id) {
@@ -1002,28 +1055,51 @@ priv fn hc_prune_with_project(
     // Always acquire the host lock before probing the project lock non-blocking: active commands,
     // daemons, and LSP servers hold a shared lease on `<store>/.prune.lock`, and a non-blocking
     // second lock also avoids AB-BA deadlock on swapped or unidentifiable host/project locks.
-    let lock_ok: bool = if host_lock_raw >= 0i32 && proj_lock_raw >= 0i32 {
-        hc_lock_raw_try(host_lock_raw, non_blocking_lock) && hc_lock_raw_try(proj_lock_raw, true)
+    // Probe the host lock non-blocking too whenever it may alias the project store (including when
+    // `pn == 0` so `proj_lock_raw` was not opened). When only a distinct project lock is busy,
+    // skip the project store (and any host root aliasing or nested under it) and still prune host.
+    let project_busy = false
+    if host_lock_raw >= 0i32 && proj_lock_raw >= 0i32 {
+        let lock_id_unknown = host_lock_id is .None || proj_lock_id is .None
+        let host_nb = non_blocking_lock || dirs_alias || dir_alias_unknown || lock_id_unknown
+        if !hc_lock_raw_try(host_lock_raw, host_nb) {
+            return HostCachePruneReport { skipped_busy: true }
+        }
+        if !hc_lock_raw_try(proj_lock_raw, true) {
+            if lock_id_unknown { return HostCachePruneReport { skipped_busy: true } }
+            project_busy = true
+        }
     } else if host_lock_raw >= 0i32 {
-        hc_lock_raw_try(host_lock_raw, non_blocking_lock || proj_aliased_host)
+        let host_nb = non_blocking_lock || proj_aliased_host || dirs_alias || dir_alias_unknown
+        if !hc_lock_raw_try(host_lock_raw, host_nb) {
+            return HostCachePruneReport { skipped_busy: true }
+        }
     } else if proj_lock_raw >= 0i32 {
-        hc_lock_raw_try(proj_lock_raw, true)
+        if !hc_lock_raw_try(proj_lock_raw, true) {
+            return HostCachePruneReport { skipped_busy: true }
+        }
     } else {
-        false
+        return HostCachePruneReport { skipped_busy: true }
     }
-    if !lock_ok { return HostCachePruneReport { skipped_busy: true } }
+    if project_busy {
+        if drop_busy_project_host_aliases(hn, pinned_raw, ps, proj_dir_id, mut open_fds) == 0u64 {
+            return HostCachePruneReport { skipped_busy: true }
+        }
+    } else {
+        for i in 0u64..pn {
+            let raw = ps.fds[i]
+            open_fds[hn + i] = raw
+            ps.fds[i] = HC_FD_NONE
+        }
+    }
     let live_guard: HcAncestorGuard = if is_store { hc_collect_db_ancestor_ids(ps.db_raw) } else { HcAncestorGuard.None }
-    for i in 0u64..pn {
-        let raw = ps.fds[i]
-        open_fds[hn + i] = raw
-        ps.fds[i] = HC_FD_NONE
-    }
     let overlaps_pkgs: Vec<bool> = Vec.filled<bool>(total, false)
     let overlaps_thinlto: Vec<bool> = Vec.filled<bool>(total, false)
     let aliases = hc_ctx_aliases(ctx)
     let excluded_thinlto: Option<str> = if has_objs_root(host_roots) { .None } else { hc_excluded_thinlto_root(ctx.env, scope, aliases) }
     let excluded = hc_seed_excluded_overlaps(roots, open_fds, pinned_raw, excluded_pkg, excluded_thinlto, mut ctx, mut overlaps_pkgs, mut overlaps_thinlto)
     let report = hc_prune_roots_unlocked(roots, open_fds, pinned_raw, overlaps_pkgs, overlaps_thinlto, excluded.pkg, excluded.thinlto, live_guard, max_bytes, grace_ns, now_ns, false)?
+    if project_busy { report.skipped_busy_stores = 1 }
     hc_stamp_lock_raw(host_lock_raw)
     report
 }
@@ -1224,7 +1300,7 @@ pub fn exec_cache(req: CacheRequest, frozen: bool, fmt: blood.diag.RenderFormat,
             HostCacheCap.Disabled => {
                 if fmt is blood.diag.RenderFormat.Json {
                     return blood.diag.Rendered.json(CachePruneJson {
-                        ok: true, dry_run, disabled: true, skipped_busy: false,
+                        ok: true, dry_run, disabled: true, skipped_busy: false, skipped_busy_stores: 0,
                         cap_bytes: 0u64, total_before: 0u64, freed_bytes: 0u64,
                         remaining_bytes: 0u64, removed_entries: 0u64, scanned_entries: 0u64,
                     }, 0u8)
@@ -1257,7 +1333,7 @@ pub fn exec_cache(req: CacheRequest, frozen: bool, fmt: blood.diag.RenderFormat,
     }
     if fmt is blood.diag.RenderFormat.Json {
         return blood.diag.Rendered.json(CachePruneJson {
-            ok: true, dry_run, disabled: false, skipped_busy: report.skipped_busy,
+            ok: true, dry_run, disabled: false, skipped_busy: report.skipped_busy, skipped_busy_stores: report.skipped_busy_stores,
             cap_bytes, total_before: report.total_before, freed_bytes: report.freed_bytes,
             remaining_bytes: report.remaining_bytes, removed_entries: report.removed_entries,
             scanned_entries: report.scanned_entries,
@@ -1274,5 +1350,9 @@ pub fn exec_cache(req: CacheRequest, frozen: bool, fmt: blood.diag.RenderFormat,
     if dry_run {
         return blood.diag.Rendered { text: "ok: cache prune (dry-run): would remove ${report.removed_entries} $noun, freeing $freed_s ($rem_s remaining)\n", code: 0, doc }
     }
-    blood.diag.Rendered { text: "ok: cache prune: removed ${report.removed_entries} $noun, freed $freed_s ($rem_s remaining)\n", code: 0, doc }
+    let busy_note = if report.skipped_busy_stores > 0 {
+        let store_noun = if report.skipped_busy_stores == 1 { "store" } else { "stores" }
+        "; skipped ${report.skipped_busy_stores} busy $store_noun"
+    } else { "" }
+    blood.diag.Rendered { text: "ok: cache prune: removed ${report.removed_entries} $noun, freed $freed_s ($rem_s remaining$busy_note)\n", code: 0, doc }
 }
