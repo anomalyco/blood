@@ -41,7 +41,8 @@ final class BloodEditor extends EditText {
     private static final int ACTION_HOLD_IME = 0x40000000;
     private static final int ACTION_NO_CAP_SENTENCES = 0x20000000;
     private static final int ACTION_SHOW_IME_WHILE_HELD = 0x10000000;
-    private static final int ACTION_MASK = 0x0fffffff;
+    private static final int ACTION_FORWARD_ARROWS = 0x08000000;
+    private static final int ACTION_MASK = 0x07ffffff;
     private static final Rect EMPTY_CLIP = new Rect(0, 0, 0, 0);
     private static final byte[] EMPTY_SPANS = new byte[0];
 
@@ -49,7 +50,7 @@ final class BloodEditor extends EditText {
     private final InputMethodManager ime;
     private long field, revision;
     private int kind, action;
-    private boolean updating, holdIme, heldDirty, noCapSentences, showImeWhileHeld;
+    private boolean updating, holdIme, heldDirty, noCapSentences, showImeWhileHeld, forwardArrows;
     private boolean imeSuspendWanted, imeSuspended;
     private long drawnField, pendingDrawnField;
     private int pendingDrawnGen;
@@ -323,6 +324,8 @@ final class BloodEditor extends EditText {
         setAlpha(hidden ? 0f : 1f);
     }
 
+    boolean forwardsArrows() { return forwardArrows && !holdIme; }
+
     private void setHoldIme(boolean hold) {
         if (holdIme == hold) return;
         holdIme = hold;
@@ -438,6 +441,7 @@ final class BloodEditor extends EditText {
             heldDirty = false;
             noCapSentences = false;
             showImeWhileHeld = false;
+            forwardArrows = false;
             ownedSpans.clear();
             lastSpans = EMPTY_SPANS;
             lastSpanText = null;
@@ -463,6 +467,7 @@ final class BloodEditor extends EditText {
         boolean hold = (actionWord & ACTION_HOLD_IME) != 0;
         boolean noCaps = (actionWord & ACTION_NO_CAP_SENTENCES) != 0;
         boolean showWhileHeld = (actionWord & ACTION_SHOW_IME_WHILE_HELD) != 0;
+        forwardArrows = (actionWord & ACTION_FORWARD_ARROWS) != 0;
         boolean wasHeld = holdIme;
         long activeDrawn = drawnField != 0 ? drawnField : pendingDrawnField;
         if (activeDrawn != 0 && (activeDrawn != id || (!hold && (clipW <= 0 || clipH <= 0)))) {
