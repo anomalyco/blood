@@ -602,7 +602,7 @@ if [ "$compile" = 1 ]; then
   exec "$real" --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" "$@"
 fi
 if [ "$shared" = 1 ]; then
-  # Transient in-process native comptime shared libraries run on the builder host and have no
+  # Shared libraries linked on the builder host have no
   # .note.ABI-tag for the executable ISA linker script.
   exec "$real" "$@"
 fi
@@ -646,7 +646,7 @@ WRAPPER
 chmod 0755 "$wrapper"
 
 unset BLOOD_QUERY_V2 B2_QUERY_V2 BLOOD_DB BLOOD_LTO BLOOD_NO_LTO BLOOD_RELEASE_CC BLOOD_CPU B2_CPU B2_NO_RELR BLOOD_STD_STORE B2_STD_STORE BLOOD_OBJ_CACHE B2_CC BLOOD_CC BLOOD_JOBS B2_JOBS 2>/dev/null || true
-unset BLOOD_PGO_GENERATE BLOOD_PGO_USE BLOOD_DIRECT_LD BLOOD_NO_RELR LLVM_PROFILE_FILE BLOOD_COMPTIME_NATIVE BLOOD_COMPTIME_DIFF BLOOD_COMPTIME_OPT 2>/dev/null || true
+unset BLOOD_PGO_GENERATE BLOOD_PGO_USE BLOOD_DIRECT_LD BLOOD_NO_RELR LLVM_PROFILE_FILE 2>/dev/null || true
 unset B2_LTO B2_NO_LTO B2_PGO_GENERATE B2_PGO_USE B2_RELEASE_CC B2_DIRECT_LD 2>/dev/null || true
 unset BLOOD_HOST_BLOOD BLOOD_HOST_BDEV BLOOD_AARCH64_RUN_SYSROOT 2>/dev/null || true
 unset BLOOD_VERIFY BLOOD_STD_SNAPSHOT BLOOD_LLVM_BIN BLOOD_LIBLLVM BLOOD_LLVM_DLL XDG_CACHE_HOME XDG_STATE_HOME 2>/dev/null || true
@@ -655,10 +655,6 @@ export BLOOD_CALLS=off BLOOD_STD_STORE=0 BLOOD_OBJ_CACHE=0
 export BLOOD_CC="$wrapper" BLOOD_JOBS="$jobs"
 # Disable direct ld.lld dispatch so a wrapper named 'clang' is never bypassed on non-LTO links (e.g. blood-dev).
 export BLOOD_CPU="$blood_cpu" BLOOD_NO_RELR=1 BLOOD_DIRECT_LD=0
-if [ "$cross" = 1 ]; then
-    # Keep host comptime on the BIR VM so the host compiler never invokes the cross BLOOD_CC wrapper for host code.
-    export BLOOD_COMPTIME_NATIVE=0
-fi
 
 run_target() {
     if [ "$cross" = 1 ]; then

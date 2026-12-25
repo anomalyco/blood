@@ -2118,7 +2118,7 @@ put_file r42 pkg/verify/verify_tests.blood 'test "v" {}'
 put_file r42 pkg/verify/sub/nested_tests.blood 'test "n" {}'
 put_file r42 pkg/verify/run.blood 'priv fn run_it() -> u32 { 1 }'
 put_file r42 pkg/verify/shrink.blood 'fn shrink() -> u32 { 1 }'
-put_file r42 pkg/verify/verify_walks.blood 'fn walk_helper() -> u32 { 1 }'
+put_file r42 pkg/verify/walk_models_tests.blood 'fn walk_helper() -> u32 { 1 }'
 put_file r42 pkg/verify/package.blood 'package verify'
 put_file r42 pkg/verify/sub/helper.blood 'fn h() -> u32 { 1 }'
 put_file r42 pkg/verify/README.md 'doc 1'
@@ -2138,6 +2138,7 @@ pkg/verify/sub/nested_tests.blood
 pkg/verify/sweep_tests.blood
 pkg/verify/sync_linear_tests.blood
 pkg/verify/verify_tests.blood
+pkg/verify/walk_models_tests.blood
 EOF
 
 put_file r42 pkg/verify/shrink.blood 'fn shrink() -> u32 { 2 }'
@@ -2149,17 +2150,19 @@ pkg/verify/sub/nested_tests.blood
 pkg/verify/sweep_tests.blood
 pkg/verify/sync_linear_tests.blood
 pkg/verify/verify_tests.blood
+pkg/verify/walk_models_tests.blood
 EOF
 
-put_file r42 pkg/verify/verify_walks.blood 'fn walk_helper() -> u32 { 2 }'
+put_file r42 pkg/verify/walk_models_tests.blood 'fn walk_helper() -> u32 { 2 }'
 commit_all r42 edit-walks-helper
-check_select r42 "pkg/verify/verify_walks.blood expands to all pkg/verify test files" HEAD~1 HEAD 0 <<'EOF'
+check_select r42 "pkg/verify/walk_models_tests.blood expands to all pkg/verify test files" HEAD~1 HEAD 0 <<'EOF'
 pkg/verify/conc_models_tests.blood
 pkg/verify/shrink_cursor_tests.blood
 pkg/verify/sub/nested_tests.blood
 pkg/verify/sweep_tests.blood
 pkg/verify/sync_linear_tests.blood
 pkg/verify/verify_tests.blood
+pkg/verify/walk_models_tests.blood
 EOF
 
 put_file r42 pkg/verify/package.blood 'package verify # 2'
@@ -2171,6 +2174,7 @@ pkg/verify/sub/nested_tests.blood
 pkg/verify/sweep_tests.blood
 pkg/verify/sync_linear_tests.blood
 pkg/verify/verify_tests.blood
+pkg/verify/walk_models_tests.blood
 EOF
 
 put_file r42 pkg/verify/sub/helper.blood 'fn h() -> u32 { 2 }'
@@ -2182,6 +2186,7 @@ pkg/verify/sub/nested_tests.blood
 pkg/verify/sweep_tests.blood
 pkg/verify/sync_linear_tests.blood
 pkg/verify/verify_tests.blood
+pkg/verify/walk_models_tests.blood
 EOF
 
 put_file r42 pkg/verify/shrink_cursor_tests.blood 'test "sc2" {}'
