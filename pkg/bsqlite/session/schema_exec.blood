@@ -150,63 +150,124 @@ priv fn schema_edit(cat: Catalog, layout: Epoch, sql: str, trust: SchemaTrust) -
     }
 }
 
-priv fn apply_schema_edit(mut s: Session, edit: SchemaEdit) -> bool needs { std.sys.Fs } fails { Error } {
-    let .Some(cat) = s.catalog else { fail Error.Corrupt }
+priv enum AppliedSchema {
+    Unchanged,
+    NeedsReload,
+    Ready(Catalog),
+}
+
+priv fn apply_schema_edit(
+    mut s: Session, edit: SchemaEdit,
+) -> AppliedSchema needs { std.sys.Fs } fails { Error } {
+    if s.catalog is .None { fail Error.Corrupt }
     match edit {
-        .NoChange => return false,
-        .Delta(_) => fail Error.Corrupt,
+        .NoChange => .Unchanged,
+        .Delta => fail Error.Corrupt,
         .CreateTable { def, .. } => {
-            ss_format_schema(mut s.pager)?
-            let base: u64 = cat.trees.len()
-            let make_seq: bool = def.table.autoincrement is .Some && seq_table(cat) is .None
-            let next: TreeId = if make_seq {
-                let seq_id = TreeId { raw: base.to_u32() }
-                let seq_root = ss_new_root(mut s.pager, seq_id, PAGE_LEAF_TABLE)?
-                ss_schema_row(mut s.pager, cat, "table", "sqlite_sequence", "sqlite_sequence", seq_root, "CREATE TABLE sqlite_sequence(name,seq)", mut s.work, mut s.tree)?
-                TreeId { raw: (base + 1).to_u32() }
-            } else { TreeId { raw: base.to_u32() } }
-            let ty = if def.table.without_rowid { PAGE_LEAF_INDEX } else { PAGE_LEAF_TABLE }
-            let root = ss_new_root(mut s.pager, next, ty)?
-            ss_schema_row(mut s.pager, cat, "table", def.table.name, def.table.name, root, def.table.sql, mut s.work, mut s.tree)?
-            for k in 0..def.autos.len() {
-                let id = TreeId { raw: next.raw + 1 + k.to_u32() }
-                let ix_root = ss_new_root(mut s.pager, id, PAGE_LEAF_INDEX)?
-                ss_schema_row(mut s.pager, cat, "index", def.autos[k].name, def.table.name, ix_root, "", mut s.work, mut s.tree)?
+            let (make_seq, root, table_row, auto_rows) = {
+                let .Some(cat) = s.catalog else { fail Error.Corrupt }
+                ss_format_schema(mut s.pager)?
+                let base = cat.trees.len()
+                let make_seq = def.table.autoincrement is .Some && seq_table(cat) is .None
+                let next = if make_seq {
+                    let seq_id = TreeId { raw: base.to_u32() }
+                    let seq_root = ss_new_root(mut s.pager, seq_id, PAGE_LEAF_TABLE)?
+                    let _ = ss_schema_row(
+                        mut s.pager, cat, "table", "sqlite_sequence", "sqlite_sequence",
+                        seq_root, "CREATE TABLE sqlite_sequence(name,seq)", mut s.work, mut s.tree,
+                    )?
+                    TreeId { raw: (base + 1).to_u32() }
+                } else {
+                    TreeId { raw: base.to_u32() }
+                }
+                let ty = if def.table.without_rowid { PAGE_LEAF_INDEX } else { PAGE_LEAF_TABLE }
+                let root = ss_new_root(mut s.pager, next, ty)?
+                let table_row = ss_schema_row(
+                    mut s.pager, cat, "table", def.table.name, def.table.name,
+                    root, def.table.sql, mut s.work, mut s.tree,
+                )?
+                let auto_rows: Vec<(SchemaRowPos, PageId)> = []
+                for k in 0..def.autos.len() {
+                    let id = TreeId { raw: next.raw + 1 + k.to_u32() }
+                    let ix_root = ss_new_root(mut s.pager, id, PAGE_LEAF_INDEX)?
+                    let arow = ss_schema_row(
+                        mut s.pager, cat, "index", def.autos[k].name, def.table.name,
+                        ix_root, "", mut s.work, mut s.tree,
+                    )?
+                    auto_rows.push((arow, ix_root))
+                }
+                (make_seq, root, table_row, auto_rows)
             }
+            let before_epoch = s.pager.schema_epoch
+            ss_bump_cookie(mut s.pager)?
+            // First AUTOINCREMENT table also creates sqlite_sequence; reload once for it.
+            if make_seq || header(s.pager).schema_format != 4 { return .NeedsReload }
+            let held = std.mem.replace(mut s.catalog, .None)
+            let .Some(cur) = move held else { fail Error.Corrupt }
+            if cur.epoch != before_epoch { return .NeedsReload }
+            let now = catalog_append_table(
+                s.pager, move cur, def, table_row, root, auto_rows.view_of(),
+            )?
+            .Ready(move now)
         }
         .CreateIndex(ix) => {
-            let next = TreeId { raw: cat.trees.len().to_u32() }
-            let root = ss_new_root(mut s.pager, next, PAGE_LEAF_INDEX)?
-            ss_schema_row(mut s.pager, cat, "index", ix.name, ix.table, root, ix.sql, mut s.work, mut s.tree)?
-            // Reload so the new tree has its compiled spec, then fill it.
+            let (root, row) = {
+                let .Some(cat) = s.catalog else { fail Error.Corrupt }
+                let next = TreeId { raw: cat.trees.len().to_u32() }
+                let root = ss_new_root(mut s.pager, next, PAGE_LEAF_INDEX)?
+                let row = ss_schema_row(
+                    mut s.pager, cat, "index", ix.name, ix.table,
+                    root, ix.sql, mut s.work, mut s.tree,
+                )?
+                (root, row)
+            }
+            let before_epoch = s.pager.schema_epoch
             ss_bump_cookie(mut s.pager)?
-            s.catalog = .Some(ss_writer_catalog_with_key(mut s.pager, s.hash_key)?)
-            let .Some(now) = s.catalog else { fail Error.Corrupt }
-            let .Some(new_ii) = ss_index_of(now, ix.name) else { fail Error.Corrupt }
-            let .Some(owner_i) = now.schema.table_index(ix.table) else { fail Error.Corrupt }
-            let tree = ss_index_tree(now, new_ii)?
+            let held = std.mem.replace(mut s.catalog, .None)
+            let (now, owner_i, tree) = match move held {
+                .Some(cur) if cur.epoch == before_epoch && header(s.pager).schema_format == 4 => {
+                    catalog_append_index(s.pager, move cur, ix, row, root)?
+                }
+                .Some | .None => {
+                    let reloaded = ss_writer_catalog_with_key(mut s.pager, s.hash_key)?
+                    let .Some(new_ii) = ss_index_of(reloaded, ix.name) else { fail Error.Corrupt }
+                    let .Some(oi) = reloaded.schema.table_index(ix.table) else {
+                        fail Error.Corrupt
+                    }
+                    let tid = ss_index_tree(reloaded, new_ii)?
+                    (reloaded, oi, tid)
+                }
+            }
             ss_build_index(mut s.pager, now, owner_i, tree, mut s.work, mut s.tree)?
-            return true
+            .Ready(move now)
         }
         .CreateFts(ft) => {
-            ss_format_schema(mut s.pager)?
-            ss_schema_row(mut s.pager, cat, "table", ft.name, ft.name, PageId { raw: 0 }, ft.sql, mut s.work, mut s.tree)?
-            let base: u64 = cat.trees.len()
-            let si = 0u32
-            while si < fts_shadow_count(ft) {
-                let (sn, ssql, ty) = fts_shadow_sql(ft, si)
-                let id = TreeId { raw: base.to_u32() + si }
-                let root = ss_new_root(mut s.pager, id, ty)?
-                ss_schema_row(mut s.pager, cat, "table", sn, sn, root, ssql, mut s.work, mut s.tree)?
-                si += 1u32
+            {
+                let .Some(cat) = s.catalog else { fail Error.Corrupt }
+                ss_format_schema(mut s.pager)?
+                let _ = ss_schema_row(
+                    mut s.pager, cat, "table", ft.name, ft.name,
+                    PageId { raw: 0 }, ft.sql, mut s.work, mut s.tree,
+                )?
+                let base = cat.trees.len()
+                let si = 0u32
+                while si < fts_shadow_count(ft) {
+                    let (sn, ssql, ty) = fts_shadow_sql(ft, si)
+                    let id = TreeId { raw: base.to_u32() + si }
+                    let root = ss_new_root(mut s.pager, id, ty)?
+                    let _ = ss_schema_row(
+                        mut s.pager, cat, "table", sn, sn, root, ssql, mut s.work, mut s.tree,
+                    )?
+                    si += 1
+                }
             }
             ss_bump_cookie(mut s.pager)?
-            s.catalog = .Some(ss_writer_catalog_with_key(mut s.pager, s.hash_key)?)
-            let .Some(now) = s.catalog else { fail Error.Corrupt }
+            let now = ss_writer_catalog_with_key(mut s.pager, s.hash_key)?
             fts_init_rows(mut s.pager, now, ft, mut s.tree)?
-            return true
+            .Ready(move now)
         }
         .Drop(names, trees) => {
+            let .Some(cat) = s.catalog else { fail Error.Corrupt }
             if names.len() > 0 {
                 let seq_ti = cat.schema.table_index(names[0])
                 if seq_ti is .Some(ti) {
@@ -216,10 +277,10 @@ priv fn apply_schema_edit(mut s: Session, edit: SchemaEdit) -> bool needs { std.
             }
             ss_drop_rows(mut s.pager, cat, names.view_of(), mut s.tree)?
             for tree in trees { ss_drop_tree(mut s.pager, cat.trees[tree.raw], mut s.tree)? }
+            ss_bump_cookie(mut s.pager)?
+            .NeedsReload
         }
     }
-    ss_bump_cookie(mut s.pager)?
-    true
 }
 
 @derive(Copy)
@@ -410,13 +471,18 @@ priv fn run_schema_edit(mut s: Session, edit: SchemaEdit) needs { std.sys.Fs } f
     let boundary = begin_statement(mut s)?
     let floor = s.pager.work.spool_top
     let changed = try {
-        // IF NOT EXISTS no-ops arrive as SchemaEdit.NoChange (keep == false), and CreateIndex
-        // reloads s.catalog mid-edit to build the new tree, so snapshot before apply_schema_edit.
+        // IF NOT EXISTS no-ops arrive as SchemaEdit.NoChange (keep == false); apply_schema_edit
+        // consumes s.catalog for incremental updates, so snapshot before it runs.
         let before: Option<Catalog> = if keep { s.catalog.clone() } else { .None }
         drop_effects(mut s, edit)?
-        if apply_schema_edit(mut s, edit)? {
+        let applied = apply_schema_edit(mut s, edit)?
+        if !(applied is .Unchanged) {
             advance_layout(mut s)?
-            let next = ss_writer_catalog_with_key(mut s.pager, s.hash_key)?
+            let next = match move applied {
+                .Ready(cat) => cat,
+                .NeedsReload => ss_writer_catalog_with_key(mut s.pager, s.hash_key)?,
+                .Unchanged => fail Error.Corrupt,
+            }
             if keep {
                 match move before {
                     .Some(old) => s.facts.current = preserve_classes_with_key(mut s.pager, old, next, s.facts, s.hash_key)?,
