@@ -241,6 +241,12 @@ typedef struct LinuxShell {
     xcb_font_t        x11_cursor_font;
     bool              x11_cursor_font_failed;
     xcb_cursor_t      x11_cursors[UI_CURSOR_RESIZE_NS + 1u];
+    xcb_atom_t        wm_state;
+    xcb_atom_t        net_sticky;
+    uint64_t          x11_withdraw_deadline_ns;
+    uint32_t          x11_withdraw_seq;
+    uint8_t           x11_above_mode;     // 0 = default (panel/override-redirect), 1 = off, 2 = on
+    uint8_t           x11_withdraw_state; // 0 = idle, 1 = pending, 2 = show pending
 
     pthread_mutex_t mu;
     bool            mu_init;
