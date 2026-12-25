@@ -8,14 +8,24 @@ pub fn heap_arena_alloc(mut h: Heap, n: u64, init: Val, mut clk: EvalClock, f: E
     if n > SEQ_MAX_ITEMS { fail Gap { what: "arena slice materialization limit" } }
     if n == 0 { return heap_empty_slice(mut h, mut clk, f)? }
     let extra = seq_cap_mul(val_host_str_bytes(init), n)
-    heap_reserve(mut clk, f, Spend { host_bytes: seq_cap_add(seq_cap_mul(8, n), extra), native_allocs: 0 })?
+    let host_bytes = std.u64.saturating_add(std.u64.saturating_mul(8, n), extra)
+    heap_reserve(mut clk, f, Spend { host_bytes, native_allocs: 0 })?
     let bank = BufBank { raw: h.banks.len().to_u32() }
     heap_note_val(mut h, init)
     h.banks.push(Vec.filled(n, init.clone()))
+    heap_bill_push_bank(mut h)
+    heap_bill_new_bank(mut h, bank.raw.to_u64(), host_bytes)
     h.olders.push([])
     h.caps.push(.None)
     let base = heap_id(heap_entry(mut h, .Prefix { bank, kind: .Arena }))?
     heap_entry(mut h, .View { base, start: 0, len: n })
+}
+
+/// Pins the current cell watermark so compaction keeps saved `ArenaSave` marks valid and preserves
+/// the before/after partition for `heap_arena_restore`.
+@inline
+priv fn heap_arena_save(mut h: Heap) {
+    if heap_bill_active(h) && h.cells.len() > h.gc.arena_floor { h.gc.arena_floor = h.cells.len() }
 }
 
 pub fn heap_arena_restore(mut h: Heap, mark: u64) -> bool fails { Gap } {
@@ -45,6 +55,9 @@ pub fn heap_arena_restore(mut h: Heap, mark: u64) -> bool fails { Gap } {
 }
 
 priv fn heap_rt_slots(h: Heap, base: u64, use_kind: RtUse) -> u64 fails { Gap } {
+    if base <= std.u32.MAX.to_u64() && h.gc.rt_freed.contains(base.to_u32()) {
+        fail Gap { what: match use_kind { .Read => "use after rt_free", .Free => "double rt_free" } }
+    }
     if base >= h.cells.len() { fail Gap { what: "rt_alloc cell $base outside heap" } }
     match h.cells[base] {
         .Plain(.Record(fields)) if fields.len() == 0 => fail Gap { what: match use_kind { .Read => "use after rt_free", .Free => "double rt_free" } }
@@ -71,23 +84,35 @@ priv fn heap_rt_plan(h: Heap, bytes: u64) -> (u64, u64) fails { Gap } {
     if slots > 65536 { fail Gap { what: "rt_alloc size $bytes exceeds VM limit" } }
     let base = h.cells.len()
     let max_cell = std.u32.MAX.to_u64()
+    while base <= max_cell && h.gc.rt_freed.contains(base.to_u32()) { base += 1 }
     if base > max_cell || slots > max_cell - base { fail Gap { what: "rt_alloc address exceeds cell address space" } }
     (base, slots)
 }
 
 pub fn heap_rt_alloc(mut h: Heap, bytes: u64, mut clk: EvalClock, f: EvalFrame) -> u64 fails { Trap, Gap } {
-    let _ = heap_rt_plan(h, bytes)?
-    heap_reserve(mut clk, f, Spend { host_bytes: buf_host_bytes(bytes, bytes), native_allocs: 1 })?
-    heap_rt_block(mut h, bytes)?
+    let (base, _) = heap_rt_plan(h, bytes)?
+    let host_bytes = buf_host_bytes(bytes, bytes)
+    heap_reserve(mut clk, f, Spend { host_bytes, native_allocs: 1 })?
+    let addr = heap_rt_block(mut h, bytes)?
+    heap_bill_new_cell(mut h, base, host_bytes)
+    addr
 }
 
 /// A zeroed `rt_alloc`-shaped block of `bytes`, uncharged: its address, `(header + 1) << 32`.
 pub fn heap_rt_block(mut h: Heap, bytes: u64) -> u64 fails { Gap } {
     let (base, slots) = heap_rt_plan(h, bytes)?
+    while h.cells.len() < base {
+        h.cells.push(.Plain(.Record([])))
+        heap_bill_push_cell(mut h)
+    }
     compiler.grow_to(mut h.rt_headers, base + 1, false)
     h.rt_headers[base] = true
     h.cells.push(.Plain(.Record([.Bits(slots), .Bits(bytes)])))
-    for _i in 0..slots { h.cells.push(.Plain(.Record([.Bits(0)]))) }
+    heap_bill_push_cell(mut h)
+    for _i in 0..slots {
+        h.cells.push(.Plain(.Record([.Bits(0)])))
+        heap_bill_push_cell(mut h)
+    }
     (base + 1) << 32
 }
 
@@ -116,10 +141,21 @@ priv fn heap_rt_check_free(h: Heap, base: u64) -> u64 fails { Gap } {
     slots
 }
 
+/// Clears a validated `rt_alloc` block and records its `base` in `rt_freed` while GC billing is
+/// active. Both callers (`heap_rt_free` and `heap_rt_take_buf`) run only after all fallible checks
+/// (including destination register validation) and outside any `heap_mark` rollback scope.
 priv fn heap_rt_wipe(mut h: Heap, base: u64, slots: u64, mut clk: EvalClock) {
     clk.wrote = true
     if base < h.rt_headers.len() { h.rt_headers[base] = false }
     for k in 0..(slots + 1) { h.cells[base + k] = .Plain(.Record([])) }
+    if heap_bill_active(h) && base <= std.u32.MAX.to_u64() {
+        let _ = h.gc.rt_freed.insert(base.to_u32())
+        if base < h.gc.cell_billed.len() {
+            let billed = h.gc.cell_billed[base]
+            let keep = if billed < GC_TOMBSTONE_BYTES { billed } else { GC_TOMBSTONE_BYTES }
+            h.gc.cell_billed[base] = billed - keep
+        }
+    }
 }
 
 pub fn heap_rt_free(mut h: Heap, base: u64, mut clk: EvalClock) fails { Gap } {
@@ -172,13 +208,16 @@ pub fn heap_rt_take_buf(mut h: Heap, raw: u64, elem_size: u64, len: u64, cap: u6
     let req_bytes = heap_rt_req_bytes(h, base)?
     if item_bytes > req_bytes { fail Gap { what: "rt_buf_from_parts capacity $cap exceeds allocation" } }
     if len > SEQ_MAX_ITEMS { fail Gap { what: "rt_buf_from_parts element materialization limit" } }
+    let billed: u64 = 0
     let items: Vec<Val> = if len == 0 {
-        heap_reserve(mut clk, f, Spend { host_bytes: EMPTY_BUF_BYTES, native_allocs: 0 })?
+        billed = EMPTY_BUF_BYTES
+        heap_reserve(mut clk, f, Spend { host_bytes: billed, native_allocs: 0 })?
         []
     } else if elem_size == 0 {
         let id = heap_rt_slot_cell(h, base, 0)?
         let extra = seq_cap_mul(heap_field_str_bytes(h, id, 1, 0)?, len)
-        heap_reserve(mut clk, f, Spend { host_bytes: seq_cap_add(seq_cap_mul(8, len), extra), native_allocs: 0 })?
+        billed = std.u64.saturating_add(std.u64.saturating_mul(8, len), extra)
+        heap_reserve(mut clk, f, Spend { host_bytes: billed, native_allocs: 0 })?
         let item = heap_field(h, .Cell(id), 1, 0)?
         Vec.filled(len, move item)
     } else {
@@ -187,7 +226,8 @@ pub fn heap_rt_take_buf(mut h: Heap, raw: u64, elem_size: u64, len: u64, cap: u6
             let id = heap_rt_slot_cell(h, base, i * elem_size)?
             extra = seq_cap_add(extra, heap_field_str_bytes(h, id, 1, 0)?)
         }
-        heap_reserve(mut clk, f, Spend { host_bytes: seq_cap_add(seq_cap_mul(8, len), extra), native_allocs: 0 })?
+        billed = std.u64.saturating_add(std.u64.saturating_mul(8, len), extra)
+        heap_reserve(mut clk, f, Spend { host_bytes: billed, native_allocs: 0 })?
         let out: Vec<Val> = Vec.with_capacity(len)
         for i in 0..len {
             let id = heap_rt_slot_cell(h, base, i * elem_size)?
@@ -197,6 +237,7 @@ pub fn heap_rt_take_buf(mut h: Heap, raw: u64, elem_size: u64, len: u64, cap: u6
     }
     heap_rt_wipe(mut h, base, slots, mut clk)
     let (v, bank) = heap_push_bank(mut h, move items)
+    heap_bill_new_bank(mut h, bank.raw.to_u64(), billed)
     h.caps[bank.raw.to_u64()] = .Some(cap)
     v
 }
@@ -208,7 +249,9 @@ pub fn heap_atom_write(mut h: Heap, id: CellId, move v: Val, mut clk: EvalClock)
     if heap_locked(h, k) { fail Gap { what: "atomic write to cell ${id.raw}, which a const baked" } }
     let word = h.cells[k] is .Plain(.Record(fields)) && fields.len() == 1
     if !word { fail Gap { what: "atomic write to cell ${id.raw}, which is not an atomic word" } }
-    heap_reserve_host_bytes(mut clk, val_host_str_bytes(v))?
+    let extra = val_host_str_bytes(v)
+    heap_reserve_host_bytes(mut clk, extra)?
+    heap_bill_add_cell(mut h, k, extra)
     heap_note_val(mut h, v)
     clk.wrote = true
     h.cells[k] = .Plain(.Record([v]))
