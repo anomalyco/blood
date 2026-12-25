@@ -38,7 +38,7 @@ priv enum VerdictBypass {
     SkipAll
 }
 
-priv fn k2_prepare_probe(mut disk: blood.drive_core.Disk, mut h: K2TestHost, mut native_memo: Map<(str, str), blood.emit.NativeLinkSpec>, id: blood_core.DefId, t: blood.runner.SelectedTest, path: str, listing: bool, mut c: K2Choice, bypass: VerdictBypass = VerdictBypass.None) -> Option<K2VerdictProbe> needs { std.os.Libc, std.sys.Fs } {
+priv fn k2_prepare_probe(mut disk: blood.drive_core.Disk, mut h: K2TestHost, mut native_memo: Map<(str, str), blood.emit.NativeLinkSpec>, id: blood_core.DefId, t: blood.runner.SelectedTest, path: str, listing: bool, mut c: K2Choice, bypass: VerdictBypass = VerdictBypass.None, proof_override: Option<NativeProofMode> = .None) -> Option<K2VerdictProbe> needs { std.os.Libc, std.sys.Fs } {
     k2_fill_choice(mut c, t)
     c.max_attempts = if t.prop is .Some && h.policy.source is .Default && !h.policy.trace {
         .Some(blood.runner.prop_attempt_limit(c.cases))
@@ -50,12 +50,9 @@ priv fn k2_prepare_probe(mut disk: blood.drive_core.Disk, mut h: K2TestHost, mut
         c.recallable = false
         return .Some(K2VerdictProbe {})
     }
-    let remembered = k2_verdict_probe(mut disk, mut h, mut native_memo, id, t, path)
-    c.recallable = remembered.key is .Some(_)
-    if bypass is .SkipRead {
-        remembered.hit = .None
-        remembered.cut = .None
-    }
+    let read_mode: VerdictReadMode = if bypass is .SkipRead { .Skip } else { .Allow }
+    let remembered = k2_verdict_probe(mut disk, mut h, mut native_memo, id, t, path, read_mode, proof_override)
+    c.recallable = remembered.key is .Some && remembered.settle_mode is .Immediate
     if remembered.hit is .Some(_) {
         c.observation = std.mem.replace<Option<blood.runner.TestObservation>>(mut remembered.hit, .None)
         c.cached = true
@@ -522,10 +519,25 @@ fn k2_prepare_choice_cohort(
             let (snap_dir, dest) = k2_cohort_snapshot_dest(tests_dir, digest, h.target) ?? fail HostRefusal { text: "cannot create direct native scratch" }
             cohorts.scratch_dirs.push(snap_dir)
             let _ = blood.drive_core.advance_span(mut prof, mut phase, .Emit)
-            let assembled = qv2_host_batch_image(mut cs, mut disk, h.identity, move sub_batch, .Test, native, sources, dev_cache, dest, Option<blood.emit.DevBackend>.Some(backend), t.name)?
+            let capture: NativeProofCapture = if env.cold { .Off } else { k2_verdicts_proof_capture(disk, h, native, env.hit.id) }
+            let (assembled, link_obs) = try {
+                qv2_host_batch_image(mut cs, mut disk, h.identity, move sub_batch, .Test, native, sources, dev_cache, dest, Option<blood.emit.DevBackend>.Some(backend), t.name, capture)?
+            } catch {
+                f => {
+                    k2_verdicts_invalidate_native_routes(mut h.verdicts, native, .Declined)
+                    fail f
+                }
+            }
             let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
+            if assembled is .None || link_obs is .Missing {
+                k2_verdicts_invalidate_direct_native(mut h.verdicts, backend, native, link_obs)
+            }
             let accepted = k2_accept_assembled(h.policy, move assembled, move native)?
-            if accepted is .None { direct_sources = .Some(sources) }
+            if accepted is .Some(_) {
+                k2_verdicts_record_observed_native(mut h.verdicts, env.hit.id, move link_obs)
+            } else {
+                direct_sources = .Some(sources)
+            }
             accepted
         } else { Option<(blood.emit.DevImage, blood.emit.NativeLinkSpec)>.None }
         match move image {
@@ -654,10 +666,25 @@ fn k2_prepare_choice(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Sess
         scratch_c = owned_scratch
         let dest = "$tests_dir/${blood.drive_core.runner_bin_name(t.cone.cone_obj_digest.hex(), t.target)}"
         let _ = blood.drive_core.advance_span(mut prof, mut phase, .Emit)
-        let assembled = qv2_host_image(mut cs, mut disk, h.identity, product, link, .Test, native, sources, dev_cache, dest, Option<blood.emit.DevBackend>.Some(backend), t.name)?
+        let capture: NativeProofCapture = if ctx.cold { .Off } else { k2_verdicts_proof_capture(disk, h, native, hit.id) }
+        let (assembled, link_obs) = try {
+            qv2_host_image(mut cs, mut disk, h.identity, product, link, .Test, native, sources, dev_cache, dest, Option<blood.emit.DevBackend>.Some(backend), t.name, capture)?
+        } catch {
+            f => {
+                k2_verdicts_invalidate_native_routes(mut h.verdicts, native, .Declined)
+                fail f
+            }
+        }
         let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
+        if assembled is .None || link_obs is .Missing {
+            k2_verdicts_invalidate_direct_native(mut h.verdicts, backend, native, link_obs)
+        }
         let accepted = k2_accept_assembled(h.policy, move assembled, move native)?
-        if accepted is .None { direct_sources = .Some(sources) }
+        if accepted is .Some(_) {
+            k2_verdicts_record_observed_native(mut h.verdicts, hit.id, move link_obs)
+        } else {
+            direct_sources = .Some(sources)
+        }
         accepted
     } else { Option<(blood.emit.DevImage, blood.emit.NativeLinkSpec)>.None }
     let exec = match move image {
@@ -810,14 +837,16 @@ fn k2_run_cohort_session(mut disk: blood.drive_core.Disk, owner: blood.store_v2.
         let queued: Vec<K2QueuedNative> = Vec.with_capacity(g.picks.len())
         let row_by_lin = Map.with_capacity<blood.ingest.Lineage, blood.query.TestManifestRow>(manifest.rows.len())
         for row in move manifest.rows { row_by_lin.insert(row.test_def, move row) }
-        let release_mode = h.policy.effective_release()
+        // Cohort builds read `picked_ids` both for release debug warnings and to capture
+        // a native link proof when a later picked sibling is cacheable.
+        let need_picked_ids = h.policy.effective_release() || (!r.listing && !cold && k2_verdicts_can_capture_native(disk, h))
         let need_pick_ids = is_last_group && !r.listing
-        let picked_ids = Set.with_capacity<blood_core.DefId>(if release_mode { g.picks.len() } else { 0u64 })
+        let picked_ids = Set.with_capacity<blood_core.DefId>(if need_picked_ids { g.picks.len() } else { 0u64 })
         let pick_ids: Vec<Option<blood_core.DefId>> = Vec.with_capacity(if need_pick_ids { g.picks.len() } else { 0u64 })
-        if release_mode || need_pick_ids {
+        if need_picked_ids || need_pick_ids {
             for j in g.picks {
                 let uncached: Option<blood_core.DefId> = if r.choices[j].cached { .None } else { .Some(selection.plan.picks[j].id) }
-                if release_mode {
+                if need_picked_ids {
                     if uncached is .Some(id) { let _ = picked_ids.insert(id) }
                 }
                 if need_pick_ids { pick_ids.push(uncached) }
@@ -2280,6 +2309,7 @@ priv fn k2_probe_wide_manifest(
     mut native_memo: Map<(str, str), blood.emit.NativeLinkSpec>,
     cap: u64,
     uncached: u64,
+    proof_mode: NativeProofMode,
 ) -> Option<(u64, Vec<(u64, K2Choice)>, Vec<blood_core.DefId>)> needs { std.os.Libc, std.sys.Fs } {
     let manifest_target = manifest.target.clone()
     let row_by_lin = Map.with_capacity<blood.ingest.Lineage, blood.query.TestManifestRow>(manifest.rows.len())
@@ -2319,7 +2349,7 @@ priv fn k2_probe_wide_manifest(
         let probe_choice = r.choices[i].clone()
         // `k2_wide_seeded_blocked` and the initial `!h.frozen` guarantee no witness replay or
         // forced-fresh bypass applies, so this probe reads cached verdicts normally.
-        if k2_prepare_probe(mut disk, mut h, mut native_memo, hit.id, t, info.path, false, mut probe_choice, VerdictBypass.None) is .None {
+        if k2_prepare_probe(mut disk, mut h, mut native_memo, hit.id, t, info.path, false, mut probe_choice, .None, .Some(proof_mode)) is .None {
             hits.push((i, move probe_choice))
             if !(t.abi.kind is .SeedRing { .. }) { retire_ids.push(hit.id) }
         } else {
@@ -2362,11 +2392,12 @@ priv fn k2_partial_still_valid(
     db: str,
     partial: K2PartialReplay,
     expect_runs_dir: str,
+    proof_mode: NativeProofMode = .Writable,
 ) -> bool needs { std.os.Libc, std.sys.Fs } {
     if !k2_partial_revocation_ok(partial, expect_runs_dir) { return false }
     if partial.natives.len() == 0 { return true }
     let fresh_memo = K2NativeMemo {}
-    if !k2_native_rows_current(disk, db, partial.natives.view_of(), mut fresh_memo) { return false }
+    if !k2_native_rows_current(disk, db, partial.target, partial.natives.view_of(), mut fresh_memo, proof_mode) { return false }
     k2_partial_revocation_ok(partial, expect_runs_dir)
 }
 
@@ -2404,9 +2435,12 @@ priv fn k2_try_lift_wide_partial(
 }
 
 /// Lift a wide refusal when a sealed cohort cache at the live pin can answer all but `cap`
-/// picks from remembered verdicts. Probing and rollback perform read-only inspections and zero
-/// disk writes; only a successful commit may call `k2_retire_orphan_witnesses` to delete stale
-/// orphan witness files once `h.frozen` is restored.
+/// picks from remembered verdicts. Probing and rollback never write verdicts, `native-memo`,
+/// `ffi-symbols`, or witness files (only a successful commit calls `k2_retire_orphan_witnesses`
+/// once `h.frozen` is restored). When the caller's store is `ReadWrite`, checking a non-empty
+/// native package passes `NativeProofMode.Writable` (matching `k2_partial_still_valid`) so
+/// `prove_native_inputs` may refresh `#b2-hdr4:` or shared toolchain-cache entries on a probe
+/// miss; a `ReadOnly` store stays strictly read-only and declines non-empty native rows.
 priv fn k2_try_lift_wide_with_verdicts(
     mut disk: blood.drive_core.Disk,
     owner: blood.store_v2.Session,
@@ -2471,6 +2505,7 @@ priv fn k2_try_lift_wide_with_verdicts(
     let checks: u64 = 0
     let hits: Vec<(u64, K2Choice)> = []
     let retire_ids: Vec<blood_core.DefId> = []
+    let wide_proof_mode = native_proof_mode_for(orig_access)
     for bucket in move buckets {
         let cache_mode: K2BucketCacheMode = if bucket.native_callbacks.len() != 0 { .Isolated } else { .Shared }
         let part_cache = k2_callback_bucket_cache(cohort_cache, bucket.key, cache_mode)
@@ -2501,7 +2536,7 @@ priv fn k2_try_lift_wide_with_verdicts(
         manifests.reverse()
         for g in bucket.items {
             let .Some(manifest) = (try manifests.pop()).ok() else { return false }
-            let .Some((next_uncached, group_hits, group_retire)) = k2_probe_wide_manifest(mut disk, owner, selection, move manifest, g, root_info, mut h, r, mut native_memo, cap, uncached) else { return false }
+            let .Some((next_uncached, group_hits, group_retire)) = k2_probe_wide_manifest(mut disk, owner, selection, move manifest, g, root_info, mut h, r, mut native_memo, cap, uncached, wide_proof_mode) else { return false }
             uncached = next_uncached
             if uncached > cap { return false }
             hits.append_move(move group_hits)
@@ -2516,14 +2551,22 @@ priv fn k2_try_lift_wide_with_verdicts(
         },
     }
     if hits.len() == 0u64 || uncached > cap || !k2_live(owner, pin) || !rev_ok { return false }
-    let kept_native = match std.mem.replace<K2Verdicts>(mut saved_verdicts, .Off) {
-        .Off => Map.new<str, Option<blood.Hash>>(),
-        .On(orig) => move orig.native,
+    let (kept_native, kept_routes) = match std.mem.replace<K2Verdicts>(mut saved_verdicts, .Off) {
+        .Off => (Map.new<str, Option<blood.Hash>>(), Map.new<(str, NativeCcRoute), NativeRouteEntry>()),
+        .On(orig) => {
+            let K2VerdictStore { native, native_routes, .. } = move orig
+            (move native, move native_routes)
+        }
     }
     let current = std.mem.replace<K2Verdicts>(mut h.verdicts, .Off)
     match move current {
         .Off => ()
-        .On(store) => { h.verdicts = .On(K2VerdictStore { access: orig_access, native: move kept_native, ..move store }) },
+        .On(store) => {
+            h.verdicts = .On(K2VerdictStore {
+                access: orig_access, native: move kept_native, native_routes: move kept_routes,
+                ..move store
+            })
+        }
     }
     committed = true
     h.frozen = false
@@ -2555,7 +2598,7 @@ fn k2_run_selected_with(mut disk: blood.drive_core.Disk, owner: blood.store_v2.S
         .Search { budget } => { r.source = .Search; if budget is .Seconds { secs } { r.search_seconds = secs } }
     }
     for hit in selection.plan.picks {
-        r.choices.push(K2Choice { name: hit.name.clone(), id: "${hit.id.hi}:${hit.id.lo}", depth: hit.depth, reason: hit.why })
+        r.choices.push(K2Choice { name: hit.name.clone(), id: k2_def_id_text(hit.id), depth: hit.depth, reason: hit.why })
     }
     let other_valid = true
     let domains = qv2_domains(h.identity, h.target)
@@ -2605,13 +2648,21 @@ fn k2_run_selected_with(mut disk: blood.drive_core.Disk, owner: blood.store_v2.S
             ""
         }
         let held = std.mem.replace<Option<K2PartialReplay>>(mut h.partial, .None)
+        let partial_mode: NativeProofMode = if h.frozen {
+            .ReadOnly
+        } else {
+            match h.verdicts {
+                .On(st) => native_proof_mode_for(st.access)
+                .Off => .Writable
+            }
+        }
         if valid {
-            if move held is .Some(partial) && k2_partial_still_valid(disk, h.db, partial, expect_runs_dir) && !test_witness_blocks_partial(h.witness_index, h.branch, partial.target, h.witness_mode, partial.recalled) && k2_apply_partial_replay(partial, mut r) {
+            if move held is .Some(partial) && k2_partial_still_valid(disk, h.db, partial, expect_runs_dir, partial_mode) && !test_witness_blocks_partial(h.witness_index, h.branch, partial.target, h.witness_mode, partial.recalled) && k2_apply_partial_replay(partial, mut r) {
                 partial_natives = partial.natives
             }
         } else if selection.plan.wide && wide_refused {
             let lifted = false
-            if move held is .Some(partial) && k2_partial_still_valid(disk, h.db, partial, expect_runs_dir) {
+            if move held is .Some(partial) && k2_partial_still_valid(disk, h.db, partial, expect_runs_dir, partial_mode) {
                 if k2_try_lift_wide_partial_validated(partial, h.witness_index, h.branch, h.witness_mode, WIDE_TEST_RUN_CAP, mut r) is .Some(natives) {
                     partial_natives = move natives
                     lifted = true
@@ -2634,6 +2685,7 @@ fn k2_run_selected_with(mut disk: blood.drive_core.Disk, owner: blood.store_v2.S
         if !r.listing && !req.update && !h.frozen && h.system_fs && h.db != "" && (h.policy.source is .Default | .Seeds | .Search) {
             k2_save_failed_witnesses(h, r.choices)
         }
+        k2_verdict_settle_pending_native(disk, mut h, mut r)
         if h.verdicts is .On(store) {
             match store.access {
                 .RevokeOnly { no_cache } => k2_verdict_revoke_failed_choices(store.dir, store.runs_dir, r.choices, h.extra_revoke_choices, no_cache)
