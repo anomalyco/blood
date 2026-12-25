@@ -511,3 +511,679 @@ test "Windows Fs.rename treats directory junctions as non-directory links withou
         assert std.sys.Fs.read_text(inside)? == "keep"
     }
 }
+
+/// Arguments passed to a worker thread that closes a held Win32 handle after a gated delay.
+priv struct RenameReleaseJob {
+    priv ready: std.sync.Sink<u64>,
+    priv go: std.sync.Channel<u64>,
+    priv handle: u64,
+    priv delay_ns: u64,
+}
+
+/// Arguments passed to a worker thread that swaps a held source file for a staged directory.
+priv struct RenameSwapJob {
+    priv ready: std.sync.Sink<u64>,
+    priv go: std.sync.Channel<u64>,
+    priv handle: u64,
+    priv src_path: str,
+    priv aside_path: str,
+    priv staged_dir: str,
+    priv delay_ns: u64,
+}
+
+/// Opens `path` with `access` and `share` without following reparse points.
+priv fn RenameReleaseJob.open_raw(path: str, access: u32, share: u32) -> u64 {
+    if std.os.target() is .Windows {
+        let w = std.sys.to_win32_wide_path(path)
+        let h = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.create_file_w(
+                std.rt.win_opt_ptr(win_fs_u16_ptr(w.view_of())),
+                access,
+                share,
+                .None,
+                WIN_OPEN_EXISTING,
+                WIN_FLAG_OPEN_REPARSE_POINT | WIN_FLAG_BACKUP_SEMANTICS,
+                0,
+            )
+        }
+        assert w[w.len() - 1] == 0
+        h
+    } else {
+        std.os.WIN_INVALID_HANDLE
+    }
+}
+
+/// Marks an open file handle delete-pending using non-POSIX `FileDispositionInfo`.
+priv fn RenameReleaseJob.mark_delete_pending(h: u64) -> bool {
+    if std.os.target() is .Windows {
+        provide { std.mem.Arena } {
+            let disp: [u8] = std.slice.new<u8>(WIN_FDI_SIZE, 1)
+            let ok = provide { WinFsSys } {
+                WinFsSys.set_file_information_by_handle(
+                    h,
+                    WIN_FILE_INFO_DISPOSITION,
+                    std.rt.win_opt_ptr(win_fs_u8_ptr(disp)),
+                    WIN_FDI_SIZE.to_u32(),
+                )
+            }
+            ok != 0
+        }
+    } else {
+        false
+    }
+}
+
+/// Runs `Fs.rename(src, dst)` over a freshly created delete-pending `dst` released by a worker
+/// thread after `delay_ns`. Retries up to 5 rounds only if the worker was stalled past the 63 ms
+/// backoff budget (so an immediate zero-retry `Denied` still fails on round 0).
+priv fn RenameReleaseJob.rename_over_delete_pending(
+    src: str,
+    dst: str,
+    delay_ns: u64,
+) -> Option<std.sys.IoKind>
+    needs { std.sys.Fs, std.sys.Threads }
+    fails { std.sys.IoError }
+{
+    let open_access = WIN_GENERIC_READ | WIN_DELETE
+    let last: Option<std.sys.IoKind> = .Some(.Denied)
+    for _ in 0..5 {
+        std.sys.write_text(dst, "old")?
+        let h_dst = RenameReleaseJob.open_raw(dst, open_access, std.sys.WIN_SHARE_ALL)
+        assert h_dst != std.os.WIN_INVALID_HANDLE
+        let guard = h_dst
+        defer { if guard != std.os.WIN_INVALID_HANDLE { win_rename_close(guard) } }
+        assert RenameReleaseJob.mark_delete_pending(h_dst)
+        let ready_ch = std.sync.Channel.new<u64>(1)
+        let ready_sink = ready_ch.sink()
+        defer std.sync.Channel.release(move ready_ch)
+        let go_ch = std.sync.Channel.new<u64>(1)
+        let go_sink = go_ch.sink()
+        defer std.sync.Sink.release(move go_sink)
+        guard = std.os.WIN_INVALID_HANDLE
+        let job = RenameReleaseJob {
+            ready: move ready_sink,
+            go: move go_ch,
+            handle: h_dst,
+            delay_ns,
+        }
+        let worker = match std.sys.Thread.spawn(move job, { move owned =>
+            let RenameReleaseJob { ready, go, handle, delay_ns: wait_ns } = move owned
+            let _ = ready.send(1)
+            std.sync.Sink.release(move ready)
+            let _ = try { go.recv()? } catch { std.sync.ChannelClosed => 0 }
+            std.sync.Channel.release(move go)
+            provide { std.os.Libc } { std.sys.win_sleep_ns(wait_ns) }
+            win_rename_close(handle)
+            std.rt.monotonic_ns()
+        }) {
+            .Ok(th) => th,
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg, error } = move err
+                let RenameReleaseJob { ready, go, handle, .. } = move arg
+                std.sync.Sink.release(move ready)
+                std.sync.Channel.release(move go)
+                win_rename_close(handle)
+                fail error
+            },
+        }
+        let _ = try { ready_ch.recv()? } catch { std.sync.ChannelClosed => 0 }
+        let start_ns = std.rt.monotonic_ns()
+        let _ = go_sink.send(1)
+        let outcome = ren_test_err(src, dst)
+        let done_ns = std.rt.monotonic_ns()
+        let closed_ns = std.sys.Thread.join(move worker)
+        last = outcome
+        let stalled = outcome == .Some(.Denied)
+            && done_ns < closed_ns
+            && done_ns >= start_ns + 50_000_000
+        if !stalled { return outcome }
+    }
+    last
+}
+
+/// Renames an already-open handle `h` to `target` via classic `FileRenameInfo` without replacing.
+priv fn RenameSwapJob.move_handle_aside(h: u64, target: str) -> bool {
+    let w = std.sys.to_win32_wide_path(target)
+    let units = if w.len() > 0 { w.len() - 1 } else { 0 }
+    win_rename_handle_once(h, w.view_of()[0..units], .Deny, .Classic) is .Renamed
+}
+
+/// Moves `from` to `to` without `MOVEFILE_REPLACE_EXISTING`.
+priv fn RenameSwapJob.move_no_replace(from: str, to: str) -> bool {
+    if std.os.target() is .Windows {
+        let fw = std.sys.to_win32_wide_path(from)
+        let tw = std.sys.to_win32_wide_path(to)
+        let ok = provide { WinFsSys } {
+            WinFsSys.move_file_ex_w(
+                std.rt.win_opt_ptr(win_fs_u16_ptr(fw.view_of())),
+                std.rt.win_opt_ptr(win_fs_u16_ptr(tw.view_of())),
+                0,
+            )
+        }
+        assert fw[fw.len() - 1] == 0
+        assert tw[tw.len() - 1] == 0
+        ok != 0
+    } else {
+        false
+    }
+}
+
+/// Asserts `win_wide_slice_root_len` matches `want` for UTF-8 `raw`.
+priv fn RenameReleaseJob.check_root_len(raw: str, want: u64) {
+    let w = ren_test_u16(raw)
+    assert win_wide_slice_root_len(w.view_of(), w.len()) == want
+}
+
+test "device-namespace paths treat both slashes as separators and preserve UNC share roots" {
+    // Root lengths for device-namespace vs strict verbatim paths.
+    RenameReleaseJob.check_root_len("\\\\.\\C:\\", 7)
+    RenameReleaseJob.check_root_len("\\\\.\\C:/", 7)
+    RenameReleaseJob.check_root_len("\\\\.\\C:/t/g/", 7)
+    RenameReleaseJob.check_root_len("//./C:/", 7)
+    RenameReleaseJob.check_root_len("//./C:/t/g/", 7)
+    RenameReleaseJob.check_root_len("//?/C:/t/g/", 7)
+    RenameReleaseJob.check_root_len("\\\\.\\UNC\\srv\\share\\", 18)
+    RenameReleaseJob.check_root_len("\\\\.\\UNC\\srv\\share", 17)
+    RenameReleaseJob.check_root_len("\\\\.\\UNC/srv/share/", 18)
+    RenameReleaseJob.check_root_len("\\\\.\\UNC\\srv\\share\\a\\", 18)
+    RenameReleaseJob.check_root_len("\\\\.\\unc\\srv\\share\\", 18)
+    RenameReleaseJob.check_root_len("//./UNC/srv/share/", 18)
+    RenameReleaseJob.check_root_len("//./UNC/srv//share/", 19)
+    RenameReleaseJob.check_root_len("\\\\.\\UNC\\\\srv\\\\share\\\\a\\\\", 20)
+    RenameReleaseJob.check_root_len("\\\\.\\pipe\\foo", 9)
+    RenameReleaseJob.check_root_len("\\\\.\\pipe/foo/", 9)
+    RenameReleaseJob.check_root_len("\\\\?\\UNC\\srv\\share\\", 18)
+    RenameReleaseJob.check_root_len("\\\\?\\UNC/srv/share/", 18)
+    RenameReleaseJob.check_root_len("\\\\?\\C:\\", 7)
+    RenameReleaseJob.check_root_len("\\\\?\\C:/", 7)
+    RenameReleaseJob.check_root_len("\\\\?\\C:/a/", 9)
+
+    // Trailing-separator trimming preserves roots and trims non-root '/' and '\' on device paths.
+    ren_test_check_trim("\\\\.\\C:\\", "\\\\.\\C:\\", .Absent)
+    ren_test_check_trim("\\\\.\\C:/", "\\\\.\\C:/", .Absent)
+    ren_test_check_trim("\\\\.\\C:/t/g/", "\\\\.\\C:/t/g", .Present)
+    ren_test_check_trim("//./C:/t/g/", "//./C:/t/g", .Present)
+    ren_test_check_trim("//?/C:/t/g/", "//?/C:/t/g", .Present)
+    ren_test_check_trim("\\\\.\\UNC\\srv\\share\\", "\\\\.\\UNC\\srv\\share\\", .Absent)
+    ren_test_check_trim("\\\\.\\UNC\\srv\\share", "\\\\.\\UNC\\srv\\share", .Absent)
+    ren_test_check_trim("\\\\.\\UNC/srv/share/", "\\\\.\\UNC/srv/share/", .Absent)
+    ren_test_check_trim("\\\\.\\UNC/srv/share/a/", "\\\\.\\UNC/srv/share/a", .Present)
+    ren_test_check_trim("\\\\.\\UNC\\srv\\share\\a\\", "\\\\.\\UNC\\srv\\share\\a", .Present)
+    ren_test_check_trim("\\\\.\\unc\\srv\\share\\", "\\\\.\\unc\\srv\\share\\", .Absent)
+    ren_test_check_trim("//./UNC/srv/share/", "//./UNC/srv/share/", .Absent)
+    ren_test_check_trim("//./UNC/srv//share/", "//./UNC/srv//share/", .Absent)
+    ren_test_check_trim("//./UNC/srv//share/a/", "//./UNC/srv//share/a", .Present)
+    ren_test_check_trim("\\\\.\\pipe\\foo", "\\\\.\\pipe\\foo", .Absent)
+    ren_test_check_trim("\\\\.\\pipe/foo/", "\\\\.\\pipe/foo", .Present)
+    ren_test_check_trim("\\\\?\\C:/", "\\\\?\\C:/", .Absent)
+    ren_test_check_trim("\\\\?\\C:/a/", "\\\\?\\C:/a/", .Absent)
+    ren_test_check_trim("\\\\?\\UNC/srv/share/a/", "\\\\?\\UNC/srv/share/a/", .Absent)
+
+    // Dot-leaf detection on device paths with forward slashes (and literal '/' on verbatim).
+    for bad in ["\\\\.\\C:/t/.", "\\\\.\\C:/t/..", "//./C:/t/.", "\\\\.\\UNC/srv/share/."] {
+        let w = ren_test_u16(bad)
+        assert win_rename_has_dot_leaf(w.view_of())
+    }
+    let verb_slash_dot = ren_test_u16("\\\\?\\C:\\t/.")
+    assert !win_rename_has_dot_leaf(verb_slash_dot.view_of())
+
+    // Sibling callers of win_wide_slice_root_len see the updated device roots too.
+    let dev_unc = ren_test_u16("\\\\.\\UNC\\srv\\share\\")
+    assert std.sys.win_check_find_fallback_path(dev_unc.view_of(), dev_unc.len()) is .RootOrDot
+    let dev_fwd = ren_test_u16("\\\\.\\C:/t/g/")
+    assert std.sys.win_check_find_fallback_path(dev_fwd.view_of(), dev_fwd.len())
+        is .Ok { trimmed_len: 10 }
+    let base_w = std.sys.utf8_to_utf16_nul("\\\\.\\UNC\\srv\\share\\a\\b")
+    let joined = std.sys.win_join_wide_path(base_w.view_of(), "/foo")
+    assert std.sys.utf16_to_utf8(joined)? == "\\\\.\\UNC\\srv\\share\\foo"
+}
+
+test "Windows Fs.rename enforces trailing-slash and dot-leaf rules on device paths with slashes" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("win_ren_dev")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        if !(std.path.parse_win_prefix(base).kind is .DriveAbs) { return }
+        let dbase = "\\\\.\\${std.text.replace(base, "\\", "/")}"
+
+        let f = std.path.join(base, "f.txt")
+        let g = std.path.join(base, "g")
+        let d = std.path.join(base, "d")
+        let d2 = std.path.join(base, "d2")
+        std.sys.write_text(f, "dev")?
+        std.sys.Fs.create_dir(d)?
+
+        assert ren_test_err("$dbase/f.txt", "$dbase/g/") == .Some(.NotDir)
+        assert ren_test_missing(g)
+        assert ren_test_err("$dbase/f.txt/", "$dbase/g") == .Some(.NotDir)
+        assert ren_test_missing(g)
+        assert ren_test_err("$dbase/d/.", "$dbase/d2") == .Some(.Invalid)
+        assert ren_test_err("$dbase/d/..", "$dbase/d2") == .Some(.Invalid)
+        assert ren_test_err("$dbase/d", "$dbase/d2/.") == .Some(.Invalid)
+        assert ren_test_missing(d2)
+
+        assert ren_test_err("$dbase/d", "$dbase/d2/") is .None
+        assert std.sys.Fs.lstat(d2)?.kind is .Dir
+        assert ren_test_err("$dbase/f.txt", "$dbase/g") is .None
+        assert std.sys.Fs.read_text(g)? == "dev"
+    }
+}
+
+test "Windows Fs.rename retries delete-pending destinations on fast and slow paths" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let td = std.r#test.TempDir.with_prefix("win_ren_delpend")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let open_access = WIN_GENERIC_READ | WIN_DELETE
+
+        // Fast path: plain single-link file over a delete-pending destination released mid-backoff.
+        let src_fast = std.path.join(base, "src_fast.txt")
+        let dst_fast = std.path.join(base, "dst_fast.txt")
+        std.sys.write_text(src_fast, "fast-new")?
+        let r_fast = RenameReleaseJob.rename_over_delete_pending(src_fast, dst_fast, 8_000_000)?
+        assert r_fast is .None
+        assert std.sys.Fs.read_text(dst_fast)? == "fast-new"
+        assert ren_test_missing(src_fast)
+
+        // Slow path (multi-link file): destination probe retries until delete-pending clears.
+        let src_hl = std.path.join(base, "src_hl.txt")
+        let src_sib = std.path.join(base, "src_sib.txt")
+        let dst_hl = std.path.join(base, "dst_hl.txt")
+        std.sys.write_text(src_hl, "hl-new")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(src_hl), std.path.OsPath.from_str(src_sib))?
+        let r_hl = RenameReleaseJob.rename_over_delete_pending(src_hl, dst_hl, 8_000_000)?
+        assert r_hl is .None
+        assert std.sys.Fs.read_text(dst_hl)? == "hl-new"
+        assert std.sys.Fs.lstat(dst_hl)?.nlink == 2
+        assert std.sys.Fs.lstat(src_sib)?.nlink == 2
+
+        // Slow path (directory): destination probe retries until delete-pending file disappears.
+        let src_dir = std.path.join(base, "src_dir")
+        let dst_dir = std.path.join(base, "dst_dir")
+        std.sys.Fs.create_dir(src_dir)?
+        std.sys.write_text(std.path.join(src_dir, "inner.txt"), "inside")?
+        let r_dir = RenameReleaseJob.rename_over_delete_pending(src_dir, dst_dir, 8_000_000)?
+        assert r_dir is .None
+        assert std.sys.Fs.read_text(std.path.join(dst_dir, "inner.txt"))? == "inside"
+
+        // Persistently delete-pending destination: deterministic probe/backoff check plus
+        // end-to-end Denied on both fast and slow paths.
+        let keep_src = std.path.join(base, "keep_src.txt")
+        let keep_dir = std.path.join(base, "keep_dir")
+        let stuck = std.path.join(base, "stuck.txt")
+        std.sys.write_text(keep_src, "stay")?
+        std.sys.Fs.create_dir(keep_dir)?
+        std.sys.write_text(stuck, "stuck")?
+        {
+            let h_stuck = RenameReleaseJob.open_raw(stuck, open_access, std.sys.WIN_SHARE_ALL)
+            assert h_stuck != std.os.WIN_INVALID_HANDLE
+            defer win_rename_close(h_stuck)
+            assert RenameReleaseJob.mark_delete_pending(h_stuck)
+
+            let keep_src_w = std.sys.to_win32_wide_path(keep_src)
+            let stuck_w = std.sys.to_win32_wide_path(stuck)
+            let ks_len = keep_src_w.len() - 1
+            let st_len = stuck_w.len() - 1
+            let file_meta = WinRenameMeta { kind: .File, nlink: 1, id: .None }
+            let dir_meta = WinRenameMeta { kind: .Dir, nlink: 1, id: .None }
+            let p_fast = win_rename_check_dst(
+                std.os.WIN_INVALID_HANDLE, file_meta, .Absent, keep_src_w.view_of()[0..ks_len],
+                win_fs_u16_ptr(stuck_w.view_of()), stuck_w.view_of()[0..st_len], .Absent,
+            )
+            assert p_fast is .Retryable(gle) && gle == WIN_ERR_ACCESS_DENIED
+            let p_backoff: u64 = 0
+            let p_slow = win_rename_check_dst_retry(
+                std.os.WIN_INVALID_HANDLE, dir_meta, .Absent, keep_src_w.view_of()[0..ks_len],
+                win_fs_u16_ptr(stuck_w.view_of()), stuck_w.view_of()[0..st_len], .Absent,
+                mut p_backoff,
+            )
+            assert stuck_w[st_len] == 0
+            assert p_backoff == WIN_BACKOFF_MS.len()
+            assert p_slow == .Reject(std.os.EACCES)
+
+            assert ren_test_err(keep_src, stuck) == .Some(.Denied)
+            assert ren_test_err(keep_dir, stuck) == .Some(.Denied)
+        }
+        assert std.sys.Fs.read_text(keep_src)? == "stay"
+        assert std.sys.Fs.lstat(keep_dir)?.kind is .Dir
+
+        // Deterministic fast-path retry: first attempt hits delete-pending, handle closes, retry
+        // sleeps at least one backoff step and completes on the retained source handle.
+        let det_src = std.path.join(base, "det_src.txt")
+        let det_dst = std.path.join(base, "det_dst.txt")
+        std.sys.write_text(det_src, "det-new")?
+        std.sys.write_text(det_dst, "det-old")?
+        {
+            let h_det_src = RenameReleaseJob.open_raw(
+                det_src, WIN_DELETE | WIN_FILE_READ_ATTRIBUTES, std.sys.WIN_SHARE_ALL,
+            )
+            assert h_det_src != std.os.WIN_INVALID_HANDLE
+            defer win_rename_close(h_det_src)
+            let h_det_dst = RenameReleaseJob.open_raw(det_dst, open_access, std.sys.WIN_SHARE_ALL)
+            assert h_det_dst != std.os.WIN_INVALID_HANDLE
+            let det_guard = h_det_dst
+            defer { if det_guard != std.os.WIN_INVALID_HANDLE { win_rename_close(det_guard) } }
+            assert RenameReleaseJob.mark_delete_pending(h_det_dst)
+            let det_dst_w = std.sys.to_win32_wide_path(det_dst)
+            let dd_len = det_dst_w.len() - 1
+            let det_mode: WinRenameInfoMode = .PosixEx
+            let first = win_rename_handle_once(
+                h_det_src, det_dst_w.view_of()[0..dd_len], .Allow, .PosixEx,
+            )
+            if first is .Unsupported {
+                det_mode = .Classic
+                first = win_rename_handle_once(
+                    h_det_src, det_dst_w.view_of()[0..dd_len], .Allow, .Classic,
+                )
+            }
+            let first_gle = match first {
+                .Retryable(g) => g,
+                .Renamed | .Unsupported | .Failed => 0,
+            }
+            assert first_gle != 0
+            det_guard = std.os.WIN_INVALID_HANDLE
+            win_rename_close(h_det_dst)
+            let det_backoff: u64 = 0
+            let retried = win_retry_rename_handle(
+                h_det_src, .File, win_fs_u16_ptr(det_dst_w.view_of()),
+                det_dst_w.view_of()[0..dd_len], .Allow, det_mode, first_gle, mut det_backoff,
+            )
+            assert det_dst_w[dd_len] == 0
+            assert det_backoff >= 1
+            assert retried is .Renamed
+        }
+        assert std.sys.Fs.read_text(det_dst)? == "det-new"
+
+        // Definitive results still short-circuit cleanly.
+        assert ren_test_err(keep_src, keep_dir) == .Some(.IsDir)
+        assert ren_test_err(keep_src, "${std.path.join(base, "missing_parent")}/x")
+            == .Some(.NotFound)
+        assert ren_test_err(dst_hl, src_sib) is .None
+        assert std.sys.Fs.lstat(dst_hl)?.nlink == 2
+    }
+}
+
+test "Windows Fs.rename preserves destination when a locked source file swaps to a directory" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let td = std.r#test.TempDir.with_prefix("win_ren_swap")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let saw_not_dir = false
+        for round in 0..5 {
+            let src = std.path.join(base, "src_$round")
+            let aside = std.path.join(base, "aside_$round")
+            let staged = std.path.join(base, "staged_$round")
+            let dst = std.path.join(base, "dst_$round")
+            std.sys.write_text(src, "orig-file")?
+            std.sys.write_text(dst, "keep-dst")?
+            std.sys.Fs.create_dir(staged)?
+            std.sys.write_text(std.path.join(staged, "inner.txt"), "dir-payload")?
+
+            // Hold src without FILE_SHARE_DELETE (share = READ | WRITE = 3) so DELETE open waits.
+            let h_hold = RenameReleaseJob.open_raw(src, WIN_GENERIC_READ | WIN_DELETE, 3)
+            assert h_hold != std.os.WIN_INVALID_HANDLE
+
+            let ready_ch = std.sync.Channel.new<u64>(1)
+            let ready_sink = ready_ch.sink()
+            defer std.sync.Channel.release(move ready_ch)
+            let go_ch = std.sync.Channel.new<u64>(1)
+            let go_sink = go_ch.sink()
+            defer std.sync.Sink.release(move go_sink)
+            let job = RenameSwapJob {
+                ready: move ready_sink,
+                go: move go_ch,
+                handle: h_hold,
+                src_path: src.clone(),
+                aside_path: aside.clone(),
+                staged_dir: staged.clone(),
+                delay_ns: 10_000_000,
+            }
+            let worker = match std.sys.Thread.spawn(move job, { move owned =>
+                let RenameSwapJob {
+                    ready, go, handle, src_path, aside_path, staged_dir, delay_ns,
+                } = move owned
+                let _ = ready.send(1)
+                std.sync.Sink.release(move ready)
+                let _ = try { go.recv()? } catch { std.sync.ChannelClosed => 0 }
+                std.sync.Channel.release(move go)
+                provide { std.os.Libc } { std.sys.win_sleep_ns(delay_ns) }
+                let moved_aside = RenameSwapJob.move_handle_aside(handle, aside_path)
+                let placed_dir = moved_aside && RenameSwapJob.move_no_replace(staged_dir, src_path)
+                win_rename_close(handle)
+                if placed_dir { 1u64 } else { 0u64 }
+            }) {
+                .Ok(th) => th,
+                .Err(err) => {
+                    let std.sys.Thread.SpawnError { arg, error } = move err
+                    let RenameSwapJob { ready, go, handle, .. } = move arg
+                    std.sync.Sink.release(move ready)
+                    std.sync.Channel.release(move go)
+                    win_rename_close(handle)
+                    fail error
+                },
+            }
+            let _ = try { ready_ch.recv()? } catch { std.sync.ChannelClosed => 0 }
+            let _ = go_sink.send(1)
+            let outcome = ren_test_err(src, dst)
+            let swapped = std.sys.Thread.join(move worker)
+            assert swapped == 1
+            // Destination file must never be replaced by the swapped-in directory.
+            assert std.sys.Fs.lstat(dst)?.kind is .File
+            assert std.sys.Fs.read_text(dst)? == "keep-dst"
+            assert outcome is .Some
+            if outcome == .Some(.NotDir) {
+                assert std.sys.Fs.lstat(src)?.kind is .Dir
+                assert std.sys.Fs.read_text(std.path.join(src, "inner.txt"))? == "dir-payload"
+                saw_not_dir = true
+                break
+            }
+            assert outcome == .Some(.NotFound) || outcome == .Some(.Denied)
+        }
+        assert saw_not_dir
+    }
+}
+
+/// Sets `FILE_ATTRIBUTE_READONLY` on `path` via `FileBasicInfo` for fallback tests.
+priv fn RenameReleaseJob.set_readonly(path: str) -> bool {
+    if std.os.target() is .Windows {
+        let h = RenameReleaseJob.open_raw(
+            path, WIN_FILE_WRITE_ATTRIBUTES, std.sys.WIN_SHARE_ALL,
+        )
+        if h == std.os.WIN_INVALID_HANDLE { return false }
+        let basic = std.sys.WinFileBasicInfo {
+            creation_time: 0,
+            last_access_time: 0,
+            last_write_time: 0,
+            change_time: 0,
+            file_attributes: WIN_ATTR_READONLY,
+            _pad: 0,
+        }
+        let ok = provide { WinFsSys } {
+            WinFsSys.set_file_information_by_handle(
+                h,
+                WIN_FILE_INFO_BASIC,
+                std.rt.win_opt_ptr(win_basic_info_addr(basic)),
+                WIN_FBI_SIZE.to_u32(),
+            )
+        }
+        win_rename_close(h)
+        ok != 0
+    } else {
+        false
+    }
+}
+
+test "classic FileRenameInfo fallback stays bound to the checked source handle" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("win_ren_classic")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+
+        // Deterministic swap during classic fallback retry: first classic attempt returns
+        // .Retryable because dst is held without FILE_SHARE_DELETE, then src is swapped to a
+        // directory while h_src stays open, dst is released, and the retry moves only the file.
+        let src = std.path.join(base, "src")
+        let aside = std.path.join(base, "aside")
+        let staged = std.path.join(base, "staged")
+        let dst = std.path.join(base, "dst")
+        std.sys.write_text(src, "orig-file")?
+        std.sys.write_text(dst, "old-dst")?
+        std.sys.Fs.create_dir(staged)?
+        std.sys.write_text(std.path.join(staged, "inner.txt"), "stay-dir")?
+        let dst_w = std.sys.to_win32_wide_path(dst)
+        let dst_len = dst_w.len() - 1
+        {
+            let h_src = RenameReleaseJob.open_raw(
+                src, WIN_DELETE | WIN_FILE_READ_ATTRIBUTES, std.sys.WIN_SHARE_ALL,
+            )
+            assert h_src != std.os.WIN_INVALID_HANDLE
+            defer win_rename_close(h_src)
+            let src_meta = win_rename_query_meta(h_src)?
+            assert src_meta.kind is .File
+
+            let h_dst_hold = RenameReleaseJob.open_raw(dst, WIN_GENERIC_READ, 3)
+            assert h_dst_hold != std.os.WIN_INVALID_HANDLE
+            let hold_guard = h_dst_hold
+            defer { if hold_guard != std.os.WIN_INVALID_HANDLE { win_rename_close(hold_guard) } }
+            let first = win_rename_handle_once(
+                h_src, dst_w.view_of()[0..dst_len], .Allow, .Classic,
+            )
+            let first_gle = match first {
+                .Retryable(g) => g,
+                .Renamed | .Unsupported | .Failed => 0,
+            }
+            assert first_gle != 0
+            assert RenameSwapJob.move_no_replace(src, aside)
+            assert RenameSwapJob.move_no_replace(staged, src)
+            hold_guard = std.os.WIN_INVALID_HANDLE
+            win_rename_close(h_dst_hold)
+
+            let backoff1: u64 = 0
+            let out1 = win_retry_rename_handle(
+                h_src,
+                src_meta.kind,
+                win_fs_u16_ptr(dst_w.view_of()),
+                dst_w.view_of()[0..dst_len],
+                .Allow,
+                .Classic,
+                first_gle,
+                mut backoff1,
+            )
+            assert backoff1 >= 1
+            assert out1 is .Renamed
+        }
+        assert std.sys.Fs.lstat(dst)?.kind is .File
+        assert std.sys.Fs.read_text(dst)? == "orig-file"
+        assert std.sys.Fs.lstat(src)?.kind is .Dir
+        assert std.sys.Fs.read_text(std.path.join(src, "inner.txt"))? == "stay-dir"
+        assert ren_test_missing(aside)
+
+        // Directory handle never replaces an existing file even when caller passes .Allow.
+        {
+            let h_dir = RenameReleaseJob.open_raw(
+                src, WIN_DELETE | WIN_FILE_READ_ATTRIBUTES, std.sys.WIN_SHARE_ALL,
+            )
+            assert h_dir != std.os.WIN_INVALID_HANDLE
+            defer win_rename_close(h_dir)
+            let backoff2: u64 = 0
+            let out2 = win_rename_classic_handle(
+                h_dir,
+                .Dir,
+                win_fs_u16_ptr(dst_w.view_of()),
+                dst_w.view_of()[0..dst_len],
+                .Allow,
+                mut backoff2,
+            )
+            let code2 = match out2 {
+                .Renamed => 0,
+                .Failed(gle) | .Retryable(gle) | .Unsupported(gle) => {
+                    win_rename_finish_failed(.Dir, win_fs_u16_ptr(dst_w.view_of()), gle)
+                },
+            }
+            assert dst_w[dst_len] == 0
+            assert code2 == std.os.ENOTDIR
+        }
+        assert std.sys.Fs.lstat(dst)?.kind is .File
+        assert std.sys.Fs.read_text(dst)? == "orig-file"
+        assert std.sys.Fs.lstat(src)?.kind is .Dir
+
+        // Classic fallback strips READONLY on a single-link file destination and replaces it.
+        let ro_src = std.path.join(base, "ro_src.txt")
+        let ro_dst = std.path.join(base, "ro_dst.txt")
+        std.sys.write_text(ro_src, "fresh")?
+        std.sys.write_text(ro_dst, "readonly")?
+        assert RenameReleaseJob.set_readonly(ro_dst)
+        {
+            let h_ro = RenameReleaseJob.open_raw(
+                ro_src, WIN_DELETE | WIN_FILE_READ_ATTRIBUTES, std.sys.WIN_SHARE_ALL,
+            )
+            assert h_ro != std.os.WIN_INVALID_HANDLE
+            defer win_rename_close(h_ro)
+            let ro_dst_w = std.sys.to_win32_wide_path(ro_dst)
+            let ro_dst_len = ro_dst_w.len() - 1
+            let backoff3: u64 = 0
+            let out3 = win_rename_classic_handle(
+                h_ro,
+                .File,
+                win_fs_u16_ptr(ro_dst_w.view_of()),
+                ro_dst_w.view_of()[0..ro_dst_len],
+                .Allow,
+                mut backoff3,
+            )
+            assert ro_dst_w[ro_dst_len] == 0
+            assert out3 is .Renamed
+        }
+        assert std.sys.Fs.read_text(ro_dst)? == "fresh"
+
+        // Classic fallback still supports same-entry case-only directory rename with .Deny.
+        let cdir = std.path.join(base, "cdir")
+        let cdir_up = std.path.join(base, "CDIR")
+        std.sys.Fs.create_dir(cdir)?
+        {
+            let h_cdir = RenameReleaseJob.open_raw(
+                cdir, WIN_DELETE | WIN_FILE_READ_ATTRIBUTES, std.sys.WIN_SHARE_ALL,
+            )
+            assert h_cdir != std.os.WIN_INVALID_HANDLE
+            defer win_rename_close(h_cdir)
+            let cdir_up_w = std.sys.to_win32_wide_path(cdir_up)
+            let cdir_up_len = cdir_up_w.len() - 1
+            let backoff4: u64 = 0
+            let out4 = win_rename_classic_handle(
+                h_cdir,
+                .Dir,
+                win_fs_u16_ptr(cdir_up_w.view_of()),
+                cdir_up_w.view_of()[0..cdir_up_len],
+                .Allow,
+                mut backoff4,
+            )
+            assert cdir_up_w[cdir_up_len] == 0
+            assert out4 is .Renamed
+        }
+        assert ren_test_has_exact_name(base, "CDIR")?
+        assert !ren_test_has_exact_name(base, "cdir")?
+
+        // Permanently locked source (no FILE_SHARE_DELETE) still honors non-mutating no-op and
+        // type errors, while failing closed with Denied when a rename would proceed.
+        let lk_a = std.path.join(base, "lk_a.txt")
+        let lk_b = std.path.join(base, "lk_b.txt")
+        let lk_other = std.path.join(base, "lk_other.txt")
+        std.sys.write_text(lk_a, "locked")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(lk_a), std.path.OsPath.from_str(lk_b))?
+        std.sys.write_text(lk_other, "keep-other")?
+        {
+            let h_lk = RenameReleaseJob.open_raw(lk_a, WIN_GENERIC_READ, 3)
+            assert h_lk != std.os.WIN_INVALID_HANDLE
+            defer win_rename_close(h_lk)
+            assert ren_test_err(lk_a, lk_b) is .None
+            assert ren_test_err("$lk_a/", lk_other) == .Some(.NotDir)
+            assert ren_test_err(lk_a, src) == .Some(.IsDir)
+            assert ren_test_err(lk_a, lk_other) == .Some(.Denied)
+        }
+        assert std.sys.Fs.lstat(lk_a)?.nlink == 2
+        assert std.sys.Fs.read_text(lk_other)? == "keep-other"
+    }
+}

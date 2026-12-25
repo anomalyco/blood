@@ -37,11 +37,18 @@ priv enum WinRenameReplace {
     Deny,
 }
 
-/// Access mode granted on the opened source handle.
-@derive(Copy, Eq)
-priv enum WinRenameAccess {
-    DeleteAndRead,
-    ReadOnly,
+/// `SetFileInformationByHandle` rename information class.
+@derive(Copy)
+priv enum WinRenameInfoMode {
+    PosixEx,
+    Classic,
+}
+
+/// Whether a fast-path destination probe completed or was deferred on a transient denial.
+@derive(Copy)
+priv enum WinFastDstProbe {
+    Checked,
+    Deferred,
 }
 
 /// Metadata collected from a no-follow handle probe for a rename operand.
@@ -73,15 +80,25 @@ priv enum WinRenameDecision {
     Reject { code: i32 },
 }
 
-/// Outcome of `SetFileInformationByHandle(FileRenameInfoEx)` on an already-open source handle.
+/// Outcome of probing the destination operand before or after a rename attempt.
+@derive(Copy)
+priv enum WinDstProbe {
+    Decided { decision: WinRenameDecision },
+    /// Destination could not be opened or classified due to a transient access/sharing/lock error
+    /// (such as `STATUS_DELETE_PENDING` or a locked directory reparse point).
+    Retryable { gle: u32 },
+}
+
+/// Outcome of `SetFileInformationByHandle` (`FileRenameInfoEx` or `FileRenameInfo`) on an
+/// already-open source handle.
 @derive(Copy, Eq)
 priv enum WinPosixRenameOutcome {
     Renamed,
     /// Transient sharing/access/lock error eligible for backoff retry on the retained handle.
     Retryable { gle: u32 },
-    /// Filesystem/OS does not support `FileRenameInfoEx`; caller may fall back to `MoveFileExW`.
+    /// Filesystem/OS does not support the requested rename info class on this handle.
     Unsupported { gle: u32 },
-    /// Definitive Win32 error that must not fall back to `MoveFileExW`.
+    /// Definitive Win32 error that must not fall back to another rename class.
     Failed { gle: u32 },
 }
 
@@ -226,14 +243,30 @@ priv fn win_rename_decide(
     .Proceed(.Allow)
 }
 
-/// Allowlists `FileRenameInfoEx` errors that are transiently retryable on the retained handle or
-/// indicate an unsupported filesystem/OS (eligible for `MoveFileExW`). All other errors, including
-/// `ERROR_DIRECTORY` (267) and `ERROR_DIR_NOT_EMPTY` (145), are definitive.
-priv fn win_rename_classify_posix_gle(gle: u32) -> WinPosixRenameOutcome {
-    if gle == WIN_ERR_ACCESS_DENIED
+/// Whether Win32 error `gle` is a transient access, sharing, or lock error eligible for backoff.
+priv fn win_rename_is_retryable_gle(gle: u32) -> bool {
+    gle == WIN_ERR_ACCESS_DENIED
         || gle == WIN_ERR_SHARING_VIOLATION
         || gle == WIN_ERR_LOCK_VIOLATION
-    {
+}
+
+/// Sleeps for the next delay in `WIN_BACKOFF_MS` and advances `step`, returning `false` once the
+/// shared backoff schedule is exhausted.
+priv fn win_rename_backoff_step(mut step: u64) -> bool {
+    if step >= WIN_BACKOFF_MS.len() { return false }
+    let ns = WIN_BACKOFF_MS[step] * 1_000_000
+    step += 1
+    if std.os.target() is .Windows {
+        provide { std.os.Libc } { std.sys.win_sleep_ns(ns) }
+    }
+    true
+}
+
+/// Allowlists `SetFileInformationByHandle` rename errors that are transiently retryable on the
+/// retained handle or indicate an unsupported info class. All other errors, including
+/// `ERROR_DIRECTORY` (267) and `ERROR_DIR_NOT_EMPTY` (145), are definitive.
+priv fn win_rename_classify_posix_gle(gle: u32) -> WinPosixRenameOutcome {
+    if win_rename_is_retryable_gle(gle) {
         .Retryable(gle)
     } else if gle == WIN_ERR_INVALID_FUNCTION
         || gle == WIN_ERR_NOT_SUPPORTED
@@ -363,8 +396,26 @@ priv fn win_rename_probe_same_link(
     win_rename_classify_same_entry(fp_from.view_of(), fp_to.view_of(), from_units, to_units)
 }
 
-/// Probes `to_ptr` without following reparse points and returns the POSIX preflight decision.
-/// Always closes the destination handle before returning so callers never race their own handle.
+/// Opens `from_ptr` with `DELETE | FILE_READ_ATTRIBUTES` without following reparse points,
+/// retrying transient access, sharing, or lock errors against the shared `WIN_BACKOFF_MS` budget.
+/// Callers always query metadata on the returned handle so a source swapped during backoff is
+/// re-classified before any rename syscall runs.
+priv fn win_rename_open_source(from_ptr: u64, mut backoff: u64) -> (u64, u32) {
+    loop {
+        let (h, gle) = win_rename_open_nofollow(from_ptr, WIN_DELETE | WIN_FILE_READ_ATTRIBUTES)
+        if h != std.os.WIN_INVALID_HANDLE || !win_rename_is_retryable_gle(gle) {
+            return (h, gle)
+        }
+        if !win_rename_backoff_step(mut backoff) {
+            return (h, gle)
+        }
+    }
+}
+
+/// Probes `to_ptr` without following reparse points and returns either a definitive POSIX
+/// preflight decision or `.Retryable(gle)` when `to_ptr` is transiently denied (for example
+/// `STATUS_DELETE_PENDING` or a locked directory reparse point). Always closes the destination
+/// handle before returning so callers never race their own handle.
 priv fn win_rename_check_dst(
     h_from: u64,
     src_in: WinRenameMeta,
@@ -373,28 +424,36 @@ priv fn win_rename_check_dst(
     to_ptr: u64,
     to_units: [u16],
     dst_sep: WinTrailingSep,
-) -> WinRenameDecision {
+) -> WinDstProbe {
     let (h_to, gle) = win_rename_open_nofollow(to_ptr, WIN_FILE_READ_ATTRIBUTES)
     if h_to == std.os.WIN_INVALID_HANDLE {
         if gle == WIN_ERR_FILE_NOT_FOUND {
-            return win_rename_decide(src_in, src_sep, .None, dst_sep, .Distinct)
+            return .Decided(win_rename_decide(src_in, src_sep, .None, dst_sep, .Distinct))
         }
-        let is_locked = gle == WIN_ERR_ACCESS_DENIED
-            || gle == WIN_ERR_SHARING_VIOLATION
-            || gle == WIN_ERR_CANT_ACCESS_FILE
-        if is_locked && (src_in.kind is .Dir || dst_sep is .Present || src_in.nlink == 1) {
+        let retryable = win_rename_is_retryable_gle(gle)
+        if retryable || gle == WIN_ERR_CANT_ACCESS_FILE {
             if win_rename_attr_kind(to_ptr) is .Some(dk) {
-                let dm = WinRenameMeta { kind: dk, nlink: 0, id: .None }
-                return win_rename_decide(src_in, src_sep, .Some(dm), dst_sep, .Distinct)
+                if src_in.kind is .Dir || dst_sep is .Present || src_in.nlink == 1 || dk is .Dir {
+                    let dm = WinRenameMeta { kind: dk, nlink: 0, id: .None }
+                    return .Decided(
+                        win_rename_decide(src_in, src_sep, .Some(dm), dst_sep, .Distinct),
+                    )
+                }
             }
         }
-        return .Reject(std.sys.win32_error_to_errno(gle))
+        if retryable {
+            return .Retryable(gle)
+        }
+        return .Decided(.Reject(std.sys.win32_error_to_errno(gle)))
     }
     let dst = match (try win_rename_query_meta(h_to)) {
         .Ok(m) => m,
         .Err(std.os.Errno { code }) => {
             win_rename_close(h_to)
-            return .Reject(code)
+            if code == std.os.EACCES {
+                return .Retryable(WIN_ERR_ACCESS_DENIED)
+            }
+            return .Decided(.Reject(code))
         },
     }
     let src = src_in
@@ -409,16 +468,45 @@ priv fn win_rename_check_dst(
         }
     }
     win_rename_close(h_to)
-    win_rename_decide(src, src_sep, .Some(dst), dst_sep, same_link)
+    if same_link is .Unknown(code) && code == std.os.EACCES {
+        return .Retryable(WIN_ERR_ACCESS_DENIED)
+    }
+    .Decided(win_rename_decide(src, src_sep, .Some(dst), dst_sep, same_link))
 }
 
-/// Runs `SetFileInformationByHandle(FileRenameInfoEx)` with `POSIX_SEMANTICS` (and
-/// `REPLACE_IF_EXISTS` only when `replace` is `.Allow`) on open handle `h`, retrying without
-/// `IGNORE_READONLY_ATTRIBUTE` on `ERROR_INVALID_PARAMETER`.
-priv fn win_try_posix_rename_handle(
+/// Retries [[win_rename_check_dst]] across the shared `WIN_BACKOFF_MS` budget on transient denial.
+priv fn win_rename_check_dst_retry(
+    h_from: u64,
+    src_in: WinRenameMeta,
+    src_sep: WinTrailingSep,
+    from_units: [u16],
+    to_ptr: u64,
+    to_units: [u16],
+    dst_sep: WinTrailingSep,
+    mut backoff: u64,
+) -> WinRenameDecision {
+    loop {
+        match win_rename_check_dst(h_from, src_in, src_sep, from_units, to_ptr, to_units, dst_sep) {
+            .Decided(dec) => return dec,
+            .Retryable(gle) => {
+                if !win_rename_backoff_step(mut backoff) {
+                    return .Reject(std.sys.win32_error_to_errno(gle))
+                }
+            },
+        }
+    }
+}
+
+/// Runs `SetFileInformationByHandle` on already-open source handle `h` using an 8-byte-aligned
+/// `FILE_RENAME_INFO` buffer (`RootDirectory = 0`). `.PosixEx` requests `FileRenameInfoEx` with
+/// `POSIX_SEMANTICS` (retrying once without `IGNORE_READONLY_ATTRIBUTE` on
+/// `ERROR_INVALID_PARAMETER`); `.Classic` requests `FileRenameInfo` with `ReplaceIfExists` set
+/// strictly from `replace`.
+priv fn win_rename_handle_once(
     h: u64,
     to_units: [u16],
     replace: WinRenameReplace,
+    mode: WinRenameInfoMode,
 ) -> WinPosixRenameOutcome {
     if std.os.target() is .Windows {
         let units = to_units.len()
@@ -428,81 +516,124 @@ priv fn win_try_posix_rename_handle(
         if units > WIN_RENAME_MAX_UNITS {
             return .Failed(WIN_ERR_FILENAME_EXCED_RANGE)
         }
-        let name_bytes = units * 2
-        let total_bytes = WIN_FRI_OFF_NAME + name_bytes + 2
-        let base_flags = match replace {
-            .Allow => WIN_RENAME_REPLACE | WIN_RENAME_POSIX,
-            .Deny => WIN_RENAME_POSIX,
-        }
-        let first_flags = if replace is .Allow {
-            base_flags | WIN_RENAME_IGNORE_RO
-        } else {
-            base_flags
-        }
+        let words = win_rename_info_words(units)
+        let sz = (words * 8).to_u32()
         provide { std.mem.Arena } {
-            let s: [u8] = std.slice.new<u8>(total_bytes, 0)
-            std.bytes.store_u32_le_slice(mut s, WIN_FRI_OFF_FLAGS, first_flags)
-            std.bytes.store_u32_le_slice(mut s, WIN_FRI_OFF_NAME_LEN, name_bytes.to_u32())
-            for i in 0..units {
-                let u = to_units[i]
-                s[WIN_FRI_OFF_NAME + (i * 2)] = (u & 255).to_u8()
-                s[WIN_FRI_OFF_NAME + 1 + (i * 2)] = (u >> 8).to_u8()
+            let buf: [u64] = std.slice.new<u64>(words, 0)
+            win_pack_rename_info_into(mut buf, 0, to_units, units)
+            let ptr = std.rt.win_opt_ptr(win_fs_u64_ptr(buf))
+            match mode {
+                .Classic => {
+                    buf[WIN_FRI_OFF_FLAGS >> 3] = if replace is .Allow { 1 } else { 0 }
+                    let ok = provide { WinFsSys } {
+                        WinFsSys.set_file_information_by_handle(h, WIN_FILE_INFO_RENAME, ptr, sz)
+                    }
+                    if ok != 0 { return .Renamed }
+                    let gle = provide { std.rt.WinKernelSys } {
+                        std.rt.WinKernelSys.get_last_error()
+                    }
+                    win_rename_classify_posix_gle(gle)
+                },
+                .PosixEx => {
+                    let base_flags = match replace {
+                        .Allow => WIN_RENAME_REPLACE | WIN_RENAME_POSIX,
+                        .Deny => WIN_RENAME_POSIX,
+                    }
+                    let first_flags = if replace is .Allow {
+                        base_flags | WIN_RENAME_IGNORE_RO
+                    } else {
+                        base_flags
+                    }
+                    buf[WIN_FRI_OFF_FLAGS >> 3] = first_flags.to_u64()
+                    let ok1 = provide { WinFsSys } {
+                        WinFsSys.set_file_information_by_handle(
+                            h, WIN_FILE_INFO_RENAME_EX, ptr, sz,
+                        )
+                    }
+                    if ok1 != 0 { return .Renamed }
+                    let gle1 = provide { std.rt.WinKernelSys } {
+                        std.rt.WinKernelSys.get_last_error()
+                    }
+                    if gle1 != WIN_ERR_INVALID_PARAMETER || first_flags == base_flags {
+                        return win_rename_classify_posix_gle(gle1)
+                    }
+                    buf[WIN_FRI_OFF_FLAGS >> 3] = base_flags.to_u64()
+                    let ok2 = provide { WinFsSys } {
+                        WinFsSys.set_file_information_by_handle(
+                            h, WIN_FILE_INFO_RENAME_EX, ptr, sz,
+                        )
+                    }
+                    if ok2 != 0 { return .Renamed }
+                    let gle2 = provide { std.rt.WinKernelSys } {
+                        std.rt.WinKernelSys.get_last_error()
+                    }
+                    win_rename_classify_posix_gle(gle2)
+                },
             }
-            let ptr = std.rt.win_opt_ptr(win_fs_u8_ptr(s))
-            let sz = total_bytes.to_u32()
-            let ok1 = provide { WinFsSys } {
-                WinFsSys.set_file_information_by_handle(h, WIN_FILE_INFO_RENAME_EX, ptr, sz)
-            }
-            if ok1 != 0 { return .Renamed }
-            let gle1 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
-            if gle1 != WIN_ERR_INVALID_PARAMETER || first_flags == base_flags {
-                return win_rename_classify_posix_gle(gle1)
-            }
-            std.bytes.store_u32_le_slice(mut s, WIN_FRI_OFF_FLAGS, base_flags)
-            let ok2 = provide { WinFsSys } {
-                WinFsSys.set_file_information_by_handle(h, WIN_FILE_INFO_RENAME_EX, ptr, sz)
-            }
-            if ok2 != 0 { return .Renamed }
-            let gle2 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
-            win_rename_classify_posix_gle(gle2)
         }
     } else {
         .Unsupported(0)
     }
 }
 
-/// Retries `FileRenameInfoEx` on the retained source handle `h` across `WIN_BACKOFF_MS` so the
-/// source object cannot be swapped for a directory mid-retry. Strips `READONLY` on `to_ptr` only
-/// for replacing non-directory renames on `ERROR_ACCESS_DENIED`.
-priv fn win_retry_posix_rename_handle(
+/// Retries `mode` on the retained source handle `h` across the remaining `WIN_BACKOFF_MS` budget
+/// so the source object cannot be swapped for a directory mid-retry. Strips `READONLY` on `to_ptr`
+/// at most once per call (without consuming a sleep slot) for replacing non-directory renames on
+/// `ERROR_ACCESS_DENIED`.
+priv fn win_retry_rename_handle(
     h: u64,
     kind: WinRenameKind,
     to_ptr: u64,
     to_units: [u16],
     replace: WinRenameReplace,
+    mode: WinRenameInfoMode,
     first_gle: u32,
+    mut backoff: u64,
 ) -> WinPosixRenameOutcome {
     if std.os.target() is .Windows {
         let last_gle = first_gle
         let can_strip = !(kind is .Dir) && replace is .Allow
-        for attempt in 0..6 {
-            let stripped = last_gle == WIN_ERR_ACCESS_DENIED
+        let stripped_once = false
+        loop {
+            let stripped = !stripped_once
+                && last_gle == WIN_ERR_ACCESS_DENIED
                 && can_strip
                 && win_strip_readonly_wide(to_ptr, .NonDirectoryOnly)
-            if !stripped {
-                let ns = WIN_BACKOFF_MS[attempt] * 1_000_000
-                provide { std.os.Libc } { std.sys.win_sleep_ns(ns) }
+            if stripped {
+                stripped_once = true
+            } else if !win_rename_backoff_step(mut backoff) {
+                return .Failed(last_gle)
             }
-            match win_try_posix_rename_handle(h, to_units, replace) {
+            match win_rename_handle_once(h, to_units, replace, mode) {
                 .Renamed => return .Renamed,
                 .Retryable(gle) => { last_gle = gle },
                 .Unsupported(gle) => return .Unsupported(gle),
                 .Failed(gle) => return .Failed(gle),
             }
         }
-        .Failed(last_gle)
     } else {
         .Unsupported(0)
+    }
+}
+
+/// Falls back to classic `FileRenameInfo` on the already-open, verified source handle `h` when
+/// `FileRenameInfoEx` is unsupported (such as FAT32, exFAT, or older SMB). Never re-resolves the
+/// source pathname, and always disables replacement for directories so a concurrent destination
+/// file can never be overwritten.
+priv fn win_rename_classic_handle(
+    h: u64,
+    kind: WinRenameKind,
+    to_ptr: u64,
+    to_units: [u16],
+    replace: WinRenameReplace,
+    mut backoff: u64,
+) -> WinPosixRenameOutcome {
+    let classic_replace: WinRenameReplace = if kind is .Dir { .Deny } else { replace }
+    match win_rename_handle_once(h, to_units, classic_replace, .Classic) {
+        .Retryable(gle) => win_retry_rename_handle(
+            h, kind, to_ptr, to_units, classic_replace, .Classic, gle, mut backoff,
+        ),
+        other => other,
     }
 }
 
@@ -517,22 +648,7 @@ priv fn win_rename_map_dir_exists(to_ptr: u64, code: i32) -> i32 {
     code
 }
 
-/// Runs the `MoveFileExW` fallback for filesystems without `FileRenameInfoEx` or when `from` could
-/// not be opened with `DELETE`. Omits `MOVEFILE_REPLACE_EXISTING` for directories so a concurrent
-/// destination file can never be overwritten (Win32 `MoveFileExW` cannot atomically replace an
-/// existing directory, so directory collisions return `ENOTDIR` for non-dirs or `EEXIST`).
-priv fn win_rename_move_fallback(kind: WinRenameKind, from_ptr: u64, to_ptr: u64) -> i32 {
-    let op: WinMutateOp = if kind is .Dir { .MoveDir } else { .MoveReplace }
-    let code = try {
-        win_retry_mutate(op, from_ptr, to_ptr, to_ptr)?
-        0
-    } catch {
-        std.os.Errno { code } => code,
-    }
-    if kind is .Dir { win_rename_map_dir_exists(to_ptr, code) } else { code }
-}
-
-/// Maps a definitive `FileRenameInfoEx` failure for `kind`, refining directory `EEXIST` on a
+/// Maps a definitive handle-rename failure for `kind`, refining directory `EEXIST` on a
 /// non-replacing rename to `ENOTDIR` when a non-directory raced into `to_ptr`.
 priv fn win_rename_finish_failed(kind: WinRenameKind, to_ptr: u64, gle: u32) -> i32 {
     let code = std.sys.win32_error_to_errno(gle)
@@ -549,7 +665,7 @@ priv fn win_rename_finish_failed(kind: WinRenameKind, to_ptr: u64, gle: u32) -> 
 /// Fast path: when `from` is a plain single-link file (not a directory or reparse point) opened
 /// with `DELETE` and neither operand had a trailing separator, `FileRenameInfoEx` runs immediately
 /// with no destination probe; `to` is probed only on retryable, unsupported, or directory-type
-/// failures (e.g. to report `EISDIR` instead of `EACCES`).
+/// failures, and transient probe denials proceed directly into handle-bound retry backoff.
 priv fn win_rename_wide(
     from_ptr: u64,
     from_units: [u16],
@@ -561,109 +677,118 @@ priv fn win_rename_wide(
     if win_rename_has_dot_leaf(from_units) || win_rename_has_dot_leaf(to_units) {
         return std.os.EINVAL
     }
-    let (h0, gle0) = win_rename_open_nofollow(from_ptr, WIN_DELETE | WIN_FILE_READ_ATTRIBUTES)
-    let (h_from, access): (u64, WinRenameAccess) = if h0 != std.os.WIN_INVALID_HANDLE {
-        (h0, .DeleteAndRead)
-    } else if gle0 == WIN_ERR_ACCESS_DENIED || gle0 == WIN_ERR_SHARING_VIOLATION {
-        let (h1, gle1) = win_rename_open_nofollow(from_ptr, WIN_FILE_READ_ATTRIBUTES)
-        if h1 == std.os.WIN_INVALID_HANDLE {
-            return std.sys.win32_error_to_errno(gle1)
+    let backoff: u64 = 0
+    let (h_from, open_gle) = win_rename_open_source(from_ptr, mut backoff)
+    if h_from == std.os.WIN_INVALID_HANDLE {
+        // Non-mutating preflight only: preserve valid no-op and type errors when DELETE stays
+        // unavailable, while still failing closed with open_gle whenever a rename would proceed.
+        if win_rename_is_retryable_gle(open_gle) {
+            let (h_ro, _) = win_rename_open_nofollow(from_ptr, WIN_FILE_READ_ATTRIBUTES)
+            if h_ro != std.os.WIN_INVALID_HANDLE {
+                defer win_rename_close(h_ro)
+                if (try win_rename_query_meta(h_ro)) is .Ok(ro_src) {
+                    if !(ro_src.kind is .Dir) && src_sep is .Present {
+                        return std.os.ENOTDIR
+                    }
+                    match win_rename_check_dst(
+                        h_ro, ro_src, src_sep, from_units, to_ptr, to_units, dst_sep,
+                    ) {
+                        .Decided(.NoOp) => return 0,
+                        .Decided(.Reject(code)) => return code,
+                        .Decided(.Proceed) | .Retryable => (),
+                    }
+                }
+            }
         }
-        (h1, .ReadOnly)
-    } else {
-        return std.sys.win32_error_to_errno(gle0)
+        return std.sys.win32_error_to_errno(open_gle)
     }
+    defer win_rename_close(h_from)
     let src = match (try win_rename_query_meta(h_from)) {
         .Ok(m) => m,
-        .Err(std.os.Errno { code }) => {
-            win_rename_close(h_from)
-            return code
-        },
+        .Err(std.os.Errno { code }) => return code,
     }
     if !(src.kind is .Dir) && src_sep is .Present {
-        win_rename_close(h_from)
         return std.os.ENOTDIR
     }
-    let fast = access is .DeleteAndRead
-        && src.kind is .File
-        && src.nlink == 1
-        && dst_sep is .Absent
+    let fast = src.kind is .File && src.nlink == 1 && dst_sep is .Absent
     if fast {
-        let first = win_try_posix_rename_handle(h_from, to_units, .Allow)
+        let first = win_rename_handle_once(h_from, to_units, .Allow, .PosixEx)
         if first is .Renamed {
-            win_rename_close(h_from)
             return 0
         }
         if first is .Failed(gle) {
             if gle == WIN_ERR_DIRECTORY || gle == WIN_ERR_DIR_NOT_EMPTY {
-                let dec = win_rename_check_dst(
+                let probe = win_rename_check_dst(
                     h_from, src, src_sep, from_units, to_ptr, to_units, dst_sep,
                 )
-                if dec is .Reject(code) {
-                    win_rename_close(h_from)
+                if probe is .Decided(.Reject(code)) {
                     return code
                 }
             }
-            win_rename_close(h_from)
             return std.sys.win32_error_to_errno(gle)
         }
-        let dec = win_rename_check_dst(
+        let probe = win_rename_check_dst(
             h_from, src, src_sep, from_units, to_ptr, to_units, dst_sep,
         )
-        let replace = match dec {
-            .NoOp => {
-                win_rename_close(h_from)
-                return 0
-            },
-            .Reject(code) => {
-                win_rename_close(h_from)
-                return code
-            },
-            .Proceed(r) => r,
+        let (replace, probe_state): (WinRenameReplace, WinFastDstProbe) = match probe {
+            .Decided(.NoOp) => return 0,
+            .Decided(.Reject(code)) => return code,
+            .Decided(.Proceed(r)) => (r, .Checked),
+            .Retryable => (.Allow, .Deferred),
         }
-        if first is .Retryable(gle) {
-            let retried = win_retry_posix_rename_handle(
-                h_from, src.kind, to_ptr, to_units, replace, gle,
-            )
-            win_rename_close(h_from)
-            return match retried {
-                .Renamed => 0,
-                .Failed(g) | .Retryable(g) => std.sys.win32_error_to_errno(g),
-                .Unsupported => win_rename_move_fallback(src.kind, from_ptr, to_ptr),
-            }
-        }
-        win_rename_close(h_from)
-        return win_rename_move_fallback(src.kind, from_ptr, to_ptr)
-    }
-    let dec = win_rename_check_dst(h_from, src, src_sep, from_units, to_ptr, to_units, dst_sep)
-    let replace = match dec {
-        .NoOp => {
-            win_rename_close(h_from)
-            return 0
-        },
-        .Reject(code) => {
-            win_rename_close(h_from)
-            return code
-        },
-        .Proceed(r) => r,
-    }
-    if access is .DeleteAndRead {
-        let outcome = match win_try_posix_rename_handle(h_from, to_units, replace) {
-            .Retryable(gle) => win_retry_posix_rename_handle(
-                h_from, src.kind, to_ptr, to_units, replace, gle,
+        let posix_out = match first {
+            .Retryable(gle) => win_retry_rename_handle(
+                h_from, src.kind, to_ptr, to_units, replace, .PosixEx, gle, mut backoff,
             ),
             other => other,
         }
-        win_rename_close(h_from)
-        match outcome {
-            .Renamed => return 0,
-            .Failed(gle) | .Retryable(gle) => {
-                return win_rename_finish_failed(src.kind, to_ptr, gle)
-            },
-            .Unsupported => (),
+        let final_out = match posix_out {
+            .Unsupported => win_rename_classic_handle(
+                h_from, src.kind, to_ptr, to_units, replace, mut backoff,
+            ),
+            other => other,
         }
-    } else {
-        win_rename_close(h_from)
+        return match final_out {
+            .Renamed => 0,
+            .Failed(gle) | .Retryable(gle) | .Unsupported(gle) => {
+                let should_reprobe = (probe_state is .Deferred && win_rename_is_retryable_gle(gle))
+                    || gle == WIN_ERR_DIRECTORY
+                    || gle == WIN_ERR_DIR_NOT_EMPTY
+                if should_reprobe {
+                    if win_rename_check_dst(
+                        h_from, src, src_sep, from_units, to_ptr, to_units, dst_sep,
+                    ) is .Decided(.Reject(code)) {
+                        return code
+                    }
+                }
+                std.sys.win32_error_to_errno(gle)
+            },
+        }
     }
-    win_rename_move_fallback(src.kind, from_ptr, to_ptr)
+    let dec = win_rename_check_dst_retry(
+        h_from, src, src_sep, from_units, to_ptr, to_units, dst_sep, mut backoff,
+    )
+    let replace = match dec {
+        .NoOp => return 0,
+        .Reject(code) => return code,
+        .Proceed(r) => r,
+    }
+    let posix_out = match win_rename_handle_once(h_from, to_units, replace, .PosixEx) {
+        .Retryable(gle) => win_retry_rename_handle(
+            h_from, src.kind, to_ptr, to_units, replace, .PosixEx, gle, mut backoff,
+        ),
+        other => other,
+    }
+    let final_out = match posix_out {
+        .Unsupported => win_rename_classic_handle(
+            h_from, src.kind, to_ptr, to_units, replace, mut backoff,
+        ),
+        other => other,
+    }
+    match final_out {
+        .Renamed => 0,
+        .Failed(gle) | .Retryable(gle) | .Unsupported(gle) => {
+            win_rename_finish_failed(src.kind, to_ptr, gle)
+        },
+    }
 }
