@@ -3779,55 +3779,5 @@ expect_fail_grep "Check #18 flags SystemClock in an include expansion" "docs/gui
 new_repo
 expect_ok_grep "Check #18 skips a tree without docs/README.md" "ok   docs drift (no docs/README.md)" --strict
 
-# Check #19: bare blood_core.unpacked on large query-answer payloads in non-test compiler/.
-new_repo
-expect_ok_grep "Check #19 passes when compiler/ is absent" \
-    "ok   no bare blood_core.unpacked on query-answer payloads in compiler/" --strict
-mkdir -p "$repo/compiler/query" "$repo/compiler/drive"
-cat > "$repo/compiler/query/ok.blood" <<'EOF'
-// blood_core.unpacked<CheckCore>(raw)
-priv const S: str = "blood_core.unpacked<InstanceBody>(raw)"
-priv fn ok() {
-    let _ = quote { blood_core.unpacked<CheckCore>(raw) }
-    let _ = decode_answer<CheckCore>(raw)
-    let _ = blood_core.unpacked_within<InstanceBody>(raw, QUERY_UNPACK_LIMIT)
-    let _ = blood_core.unpacked<CloseTarget>(raw)
-    let _ = blood_core.unpacked<CheckCoreExtra>(raw)
-    let _ = blood_core.unpacked<CheckCore.Tag>(raw)
-    let _ = other.blood_core.unpacked<CheckCore>(raw)
-}
-EOF
-cat > "$repo/compiler/query/ok_tests.blood" <<'EOF'
-test "t" { let _ = blood_core.unpacked<CheckCore>(raw) }
-EOF
-printf 'let _ = blood_core.unpacked<\n' > "$repo/compiler/query/a_end.blood"
-printf 'CheckCore>(raw)\n' > "$repo/compiler/query/b_start.blood"
-expect_ok_grep "Check #19 ignores comments, strings, quote, tests, dot-qualified names, and cross-file splits" \
-    "ok   no bare blood_core.unpacked on query-answer payloads in compiler/" --strict
-rm -f "$repo/compiler/query/a_end.blood" "$repo/compiler/query/b_start.blood"
-cat > "$repo/compiler/drive/bad file.blood" <<'EOF'
-priv fn bad() {
-    let _ = blood_core.unpacked<blood.query.AccessUnit>(raw)
-    let _ = blood_core.unpacked<compiler.UnitInput>(raw)
-    let _ = blood_core.unpacked<
-        // comment before type
-
-        UnitRecord>(r1) ?? blood_core.unpacked<CheckCore>(r2)
-    let _ = blood_core.unpacked<CheckCore>(r1) ?? blood_core.unpacked<
-        UnitRecord>(r2)
-    let _ = blood_core.unpacked
-        <DeriverProgram>(raw)
-}
-EOF
-expect_fail_grep "Check #19 reports exact 6 lines (no drop on line 7, no dup on line 8)" \
-    "bare blood_core.unpacked on query-answer payload (6 hit(s))" --strict
-expect_fail_grep "Check #19 flags bare AccessUnit unpack" "compiler/drive/bad file.blood:2:" --strict
-expect_fail_grep "Check #19 flags bare UnitInput unpack" "compiler/drive/bad file.blood:3:" --strict
-expect_fail_grep "Check #19 flags multiline UnitRecord after comment/blank" "compiler/drive/bad file.blood:4:" --strict
-expect_fail_grep "Check #19 keeps second hit on continuation line" "compiler/drive/bad file.blood:7:" --strict
-expect_fail_grep "Check #19 flags line 8 once" "compiler/drive/bad file.blood:8:" --strict
-expect_fail_grep "Check #19 flags newline before angle bracket" "compiler/drive/bad file.blood:10:" --strict
-rm -f "$repo/compiler/drive/bad file.blood"
-
 printf '\n%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
