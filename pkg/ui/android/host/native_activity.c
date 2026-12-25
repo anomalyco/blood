@@ -158,6 +158,7 @@ typedef struct BloodAndroidHost {
     bool                        back_captured;
 #ifdef BLOOD_ANDROID_VIEW
     bool                        encoded, translucent;
+    uint8_t                     view_err_logged;
     // Local references borrowed only during the JNI tick call.
     JNIEnv                     *view_env;
     jbooleanArray               surface_live;

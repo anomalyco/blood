@@ -3,6 +3,11 @@
 #include <android/native_window_jni.h>
 #include "vulkan_android.h"
 
+enum {
+    VIEW_ERR_WINDOW = 1u << 0,
+    VIEW_ERR_RENDERER = 1u << 1,
+};
+
 // A trap invalidates the app. Preserve its diagnostic in Android's crash record.
 static void view_check_trap(void) {
     if (!blood_last_trap_code()) return;
@@ -79,7 +84,19 @@ static jboolean view_window(JNIEnv *env, jclass cls, jlong token, jobject surfac
         return JNI_FALSE;
     }
     ANativeWindow *window = ANativeWindow_fromSurface(env, surface);
-    if (!window) return JNI_FALSE;
+    if (!window) {
+        if ((s->view_err_logged & VIEW_ERR_WINDOW) == 0u) {
+            s->view_err_logged |= VIEW_ERR_WINDOW;
+            __android_log_print(
+                ANDROID_LOG_ERROR,
+                BLOOD_ANDROID_LOG_TAG,
+                "Cannot acquire native window from Surface (%dx%d, scale=%.2f)",
+                (int)width,
+                (int)height,
+                (double)density);
+        }
+        return JNI_FALSE;
+    }
     if (window == s->window) {
         ANativeWindow_release(window);
         s->renderer_ops.resize(s->renderer, width, height, density);
@@ -88,6 +105,16 @@ static jboolean view_window(JNIEnv *env, jclass cls, jlong token, jobject surfac
         s->window = window;
         s->renderer = blood_android_vulkan_create_view(window, width, height, density, s->encoded, s->translucent);
         if (!s->renderer) {
+            if ((s->view_err_logged & VIEW_ERR_RENDERER) == 0u) {
+                s->view_err_logged |= VIEW_ERR_RENDERER;
+                __android_log_print(
+                    ANDROID_LOG_ERROR,
+                    BLOOD_ANDROID_LOG_TAG,
+                    "Cannot initialize Android renderer (%dx%d, scale=%.2f)",
+                    (int)width,
+                    (int)height,
+                    (double)density);
+            }
             view_release_window(s);
             return JNI_FALSE;
         }
@@ -99,6 +126,7 @@ static jboolean view_window(JNIEnv *env, jclass cls, jlong token, jobject surfac
     s->scale = density;
     s->configured = true;
     s->has_renderer = true;
+    s->view_err_logged = 0u;
     return JNI_TRUE;
 }
 

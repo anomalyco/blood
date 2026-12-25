@@ -19,9 +19,10 @@
 // - Every `vkCreate*` / `vkAllocate*` writes into a local temporary handle and publishes
 //   into renderer state only on `VK_SUCCESS`, because Vulkan leaves out-handles undefined
 //   on error.
-// - `VK_ERROR_DEVICE_LOST` (or a failed `vkDeviceWaitIdle` during mid-flight recovery) is
-//   latched terminally so subsequent `present` calls return 0 without incrementing
-//   `dropped_frames` or rescheduling vsync retries.
+// - `VK_ERROR_DEVICE_LOST`, a failed `vkDeviceWaitIdle` during mid-flight recovery, or a
+//   missing host-visible coherent vertex buffer memory type is latched terminally so
+//   subsequent `present` calls return 0 without incrementing `dropped_frames` or rescheduling
+//   vsync retries.
 // - `BLOOD_VK_MAX_TEXT_PREPARE_FAILS` (3) consecutive non-`DEVICE_LOST` `blood_vk_text_prepare` failures latch `text_disabled` and fall through to geometry-only rendering without incrementing `dropped_frames` on or after the degrading frame; any successful `blood_vk_text_prepare` emitting `total_quads > 0` resets the counter.
 // - `window` is retained by the host across `create..destroy` per `android_renderer.h`.
 #ifndef _POSIX_C_SOURCE
@@ -182,7 +183,7 @@ struct BloodAndroidRenderer {
     BloodVkDispatch vk;
     ANativeWindow *window;
     uint32_t width_px, height_px, queue_family, image_count, frame_index, max_image_dim_2d;
-    uint32_t recreate_fails, text_prepare_fails, quad_scratch_cap;
+    uint32_t recreate_fails, text_prepare_fails, quad_scratch_cap, err_logged;
     float scale;
     VkInstance instance;
     VkSurfaceKHR surface;
@@ -256,6 +257,59 @@ static void *vk_alloc_n(uint32_t n, size_t sz) {
 
 static uint32_t vk_clamp_u32(uint32_t v, uint32_t lo, uint32_t hi) { return v < lo ? lo : (v > hi ? hi : v); }
 static bool vk_finite4(const float v[4]) { return isfinite(v[0]) && isfinite(v[1]) && isfinite(v[2]) && isfinite(v[3]); }
+
+enum {
+    VK_ERR_INIT = 1u << 0,
+    VK_ERR_SCRATCH = 1u << 1,
+    VK_ERR_VB_CREATE = 1u << 2,
+    VK_ERR_VB_MEM_TYPE = 1u << 3,
+    VK_ERR_VB_ALLOC = 1u << 4,
+    VK_ERR_VB_BIND = 1u << 5,
+    VK_ERR_VB_MAP = 1u << 6,
+    VK_ERR_SYNC = 1u << 7,
+    VK_ERR_WAIT_FENCE = 1u << 8,
+    VK_ERR_SWAPCHAIN = 1u << 9,
+    VK_ERR_ACQUIRE = 1u << 10,
+    VK_ERR_RECORD = 1u << 11,
+    VK_ERR_RESET_FENCE = 1u << 12,
+    VK_ERR_SUBMIT = 1u << 13,
+    VK_ERR_PRESENT = 1u << 14,
+    VK_ERR_DEVICE_LOST = 1u << 15,
+    VK_ERR_ACQUIRE_TIMEOUT = 1u << 16,
+};
+
+static void vk_log_step_once(BloodAndroidRenderer *r, uint32_t bit, const char *step) {
+    if (r == NULL || (r->err_logged & bit) != 0u) return;
+    r->err_logged |= bit;
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_ERROR, BLOOD_VK_LOG_TAG,
+        "Vulkan renderer %s failed", step);
+#else
+    (void)step;
+#endif
+}
+
+static void vk_log_rc_once(BloodAndroidRenderer *r, uint32_t bit, const char *step, VkResult rc) {
+    if (r == NULL || (r->err_logged & bit) != 0u) return;
+    r->err_logged |= bit;
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_ERROR, BLOOD_VK_LOG_TAG,
+        "Vulkan renderer %s failed (%d)", step, (int)rc);
+#else
+    (void)step; (void)rc;
+#endif
+}
+
+static void vk_log_warn_rc_once(BloodAndroidRenderer *r, uint32_t bit, const char *step, VkResult rc) {
+    if (r == NULL || (r->err_logged & bit) != 0u) return;
+    r->err_logged |= bit;
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_WARN, BLOOD_VK_LOG_TAG,
+        "Vulkan renderer %s returned (%d)", step, (int)rc);
+#else
+    (void)step; (void)rc;
+#endif
+}
 
 static void vk_note_err(BloodAndroidRenderer *r, VkResult rc) {
     if (rc == VK_ERROR_DEVICE_LOST) {
@@ -891,22 +945,31 @@ static bool vk_recreate_surface(BloodAndroidRenderer *r) {
 
 static bool vk_recreate_swapchain(BloodAndroidRenderer *r) {
     VkImage *imgs = NULL;
+    const char *step = "swapchain recreate";
+    VkResult fail_rc = VK_SUCCESS;
     if (r->device == VK_NULL_HANDLE || r->device_lost) return false;
     bool need_surface = r->surface_lost || r->surface == VK_NULL_HANDLE;
     bool counted = r->surface_recreate_pending && !need_surface;
     if (r->recreate_fails >= BLOOD_VK_MAX_RECREATE_FAILS && !counted) {
         r->device_lost = true;
+        vk_log_step_once(r, VK_ERR_DEVICE_LOST, "swapchain recreate (retry limit reached)");
         return false;
     }
-    if (!vk_wait_all_acquire_fences(r)) return false;
+    if (!vk_wait_all_acquire_fences(r)) {
+        vk_log_step_once(r, VK_ERR_WAIT_FENCE, "vkWaitForFences (swapchain acquire)");
+        return false;
+    }
     VkResult wait_rc = r->vk.DeviceWaitIdle(r->device);
     if (wait_rc == VK_ERROR_DEVICE_LOST || (wait_rc == VK_SUCCESS && r->device_lost)) {
         vk_destroy_swapchain(r);
         r->device_lost = true;
+        vk_log_rc_once(r, VK_ERR_DEVICE_LOST, "vkDeviceWaitIdle (swapchain)",
+            wait_rc == VK_SUCCESS ? VK_ERROR_DEVICE_LOST : wait_rc);
         return false;
     }
     if (wait_rc != VK_SUCCESS) {
         r->device_lost = true;
+        vk_log_rc_once(r, VK_ERR_DEVICE_LOST, "vkDeviceWaitIdle (swapchain)", wait_rc);
         return false;
     }
     vk_destroy_swapchain(r);
@@ -914,19 +977,23 @@ static bool vk_recreate_swapchain(BloodAndroidRenderer *r) {
         r->surface_recreate_pending = false;
         counted = true;
         r->recreate_fails++;
+        step = "recreate Android Vulkan surface";
         if (!vk_recreate_surface(r)) goto fail;
     }
 
     VkSurfaceCapabilitiesKHR caps;
+    step = "vkGetPhysicalDeviceSurfaceCapabilitiesKHR";
     VkResult rc = r->vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(r->phys_device, r->surface, &caps);
-    if (rc != VK_SUCCESS) { vk_note_err(r, rc); goto fail; }
+    if (rc != VK_SUCCESS) { vk_note_err(r, rc); fail_rc = rc; goto fail; }
     if ((caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0u) {
         r->surface_lost = true;
+        step = "surface color attachment usage check";
         goto fail;
     }
     VkSurfaceTransformFlagBitsKHR pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     if (!vk_pick_pre_transform(&caps, &pre_transform)) {
         r->surface_lost = true;
+        step = "surface preTransform selection";
         goto fail;
     }
     VkExtent2D extent = vk_pick_extent(&caps, pre_transform, r->width_px, r->height_px);
@@ -938,6 +1005,7 @@ static bool vk_recreate_swapchain(BloodAndroidRenderer *r) {
     VkCompositeAlphaFlagBitsKHR alpha;
     if (!vk_choose_format(r, &fmt) || !vk_choose_alpha(caps.supportedCompositeAlpha, &alpha)) {
         if (!r->device_lost) r->surface_lost = true;
+        step = "surface format or alpha selection";
         goto fail;
     }
 
@@ -945,6 +1013,7 @@ static bool vk_recreate_swapchain(BloodAndroidRenderer *r) {
     if (caps.maxImageCount > 0u && req_imgs > caps.maxImageCount) req_imgs = caps.maxImageCount;
     if (req_imgs == 0u) {
         r->surface_lost = true;
+        step = "swapchain image count check";
         goto fail;
     }
 
@@ -966,14 +1035,17 @@ static bool vk_recreate_swapchain(BloodAndroidRenderer *r) {
         .compositeAlpha = alpha, .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE,
     };
     VkSwapchainKHR sc_tmp = VK_NULL_HANDLE;
+    step = "vkCreateSwapchainKHR";
     rc = r->vk.CreateSwapchainKHR(r->device, &sci, NULL, &sc_tmp);
-    if (rc != VK_SUCCESS) { vk_note_err(r, rc); goto fail; }
+    if (rc != VK_SUCCESS) { vk_note_err(r, rc); fail_rc = rc; goto fail; }
     r->swapchain = sc_tmp;
 
     uint32_t n = 0u;
+    step = "render pass or pipeline creation";
     if (!vk_ensure_pipeline(r, fmt.view_format)) goto fail;
+    step = "vkGetSwapchainImagesKHR";
     rc = r->vk.GetSwapchainImagesKHR(r->device, r->swapchain, &n, NULL);
-    if (rc != VK_SUCCESS || n == 0u) { if (rc != VK_SUCCESS) vk_note_err(r, rc); goto fail; }
+    if (rc != VK_SUCCESS || n == 0u) { if (rc != VK_SUCCESS) { vk_note_err(r, rc); fail_rc = rc; } goto fail; }
 
     imgs = vk_alloc_n(n, sizeof(*imgs));
     r->image_views = vk_alloc_n(n, sizeof(*r->image_views));
@@ -981,9 +1053,12 @@ static bool vk_recreate_swapchain(BloodAndroidRenderer *r) {
     r->render_finished = vk_alloc_n(n, sizeof(*r->render_finished));
     r->images_in_flight = vk_alloc_n(n, sizeof(*r->images_in_flight));
     r->image_count = n;
-    if (!imgs || !r->image_views || !r->framebuffers || !r->render_finished || !r->images_in_flight) goto fail;
+    if (!imgs || !r->image_views || !r->framebuffers || !r->render_finished || !r->images_in_flight) {
+        step = "swapchain array allocation";
+        goto fail;
+    }
     rc = r->vk.GetSwapchainImagesKHR(r->device, r->swapchain, &n, imgs);
-    if (rc != VK_SUCCESS || n != r->image_count) { if (rc != VK_SUCCESS) vk_note_err(r, rc); goto fail; }
+    if (rc != VK_SUCCESS || n != r->image_count) { if (rc != VK_SUCCESS) { vk_note_err(r, rc); fail_rc = rc; } goto fail; }
 
     const VkSemaphoreCreateInfo sem_ci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
     for (uint32_t i = 0u; i < n; i++) {
@@ -993,8 +1068,9 @@ static bool vk_recreate_swapchain(BloodAndroidRenderer *r) {
             .subresourceRange = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1u, .layerCount = 1u },
         };
         VkImageView iv_tmp = VK_NULL_HANDLE;
+        step = "vkCreateImageView";
         rc = r->vk.CreateImageView(r->device, &iv, NULL, &iv_tmp);
-        if (rc != VK_SUCCESS) { vk_note_err(r, rc); goto fail; }
+        if (rc != VK_SUCCESS) { vk_note_err(r, rc); fail_rc = rc; goto fail; }
         r->image_views[i] = iv_tmp;
 
         const VkFramebufferCreateInfo fb = {
@@ -1003,13 +1079,15 @@ static bool vk_recreate_swapchain(BloodAndroidRenderer *r) {
             .width = extent.width, .height = extent.height, .layers = 1u,
         };
         VkFramebuffer fb_tmp = VK_NULL_HANDLE;
+        step = "vkCreateFramebuffer";
         rc = r->vk.CreateFramebuffer(r->device, &fb, NULL, &fb_tmp);
-        if (rc != VK_SUCCESS) { vk_note_err(r, rc); goto fail; }
+        if (rc != VK_SUCCESS) { vk_note_err(r, rc); fail_rc = rc; goto fail; }
         r->framebuffers[i] = fb_tmp;
 
         VkSemaphore sem_tmp = VK_NULL_HANDLE;
+        step = "vkCreateSemaphore";
         rc = r->vk.CreateSemaphore(r->device, &sem_ci, NULL, &sem_tmp);
-        if (rc != VK_SUCCESS) { vk_note_err(r, rc); goto fail; }
+        if (rc != VK_SUCCESS) { vk_note_err(r, rc); fail_rc = rc; goto fail; }
         r->render_finished[i] = sem_tmp;
     }
     free(imgs);
@@ -1024,7 +1102,13 @@ fail:
     vk_destroy_swapchain(r);
     r->surface_recreate_pending = false;
     if (!counted && !r->device_lost) r->recreate_fails++;
-    if (r->recreate_fails >= BLOOD_VK_MAX_RECREATE_FAILS) r->device_lost = true;
+    bool hit_limit = !r->device_lost && r->recreate_fails >= BLOOD_VK_MAX_RECREATE_FAILS;
+    if (hit_limit) r->device_lost = true;
+    if (fail_rc != VK_SUCCESS) vk_log_rc_once(r, VK_ERR_SWAPCHAIN, step, fail_rc);
+    else vk_log_step_once(r, VK_ERR_SWAPCHAIN, step);
+    if (hit_limit) {
+        vk_log_step_once(r, VK_ERR_DEVICE_LOST, "swapchain recreate (retry limit reached)");
+    }
     return false;
 }
 
@@ -1148,7 +1232,11 @@ static bool vk_ensure_vb(BloodAndroidRenderer *r, BloodVkFrame *f, uint32_t need
     const VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = prefix + (VkDeviceSize)cap * sizeof(VkQuadGpu), .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
     VkBuffer buf_tmp = VK_NULL_HANDLE;
     VkResult rc = r->vk.CreateBuffer(r->device, &bci, NULL, &buf_tmp);
-    if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
+    if (rc != VK_SUCCESS) {
+        vk_note_err(r, rc);
+        vk_log_rc_once(r, VK_ERR_VB_CREATE, "vkCreateBuffer (vertex buffer)", rc);
+        return false;
+    }
     VkBuffer buf = buf_tmp;
 
     VkMemoryRequirements req;
@@ -1158,22 +1246,44 @@ static bool vk_ensure_vb(BloodAndroidRenderer *r, BloodVkFrame *f, uint32_t need
     for (uint32_t i = 0u; i < mcount; i++) {
         if ((req.memoryTypeBits & (1u << i)) != 0u && (r->mem_props.memoryTypes[i].propertyFlags & want) == want) { mt = i; break; }
     }
-    if (mt == UINT32_MAX) { r->vk.DestroyBuffer(r->device, buf, NULL); return false; }
+    if (mt == UINT32_MAX) {
+        r->vk.DestroyBuffer(r->device, buf, NULL);
+        r->device_lost = true;
+        vk_log_step_once(r, VK_ERR_VB_MEM_TYPE,
+            "vertex buffer memory selection (no host-visible coherent type)");
+        return false;
+    }
 
     const VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = mt };
     VkDeviceMemory mem_tmp = VK_NULL_HANDLE;
     rc = r->vk.AllocateMemory(r->device, &mai, NULL, &mem_tmp);
-    if (rc != VK_SUCCESS) { vk_note_err(r, rc); r->vk.DestroyBuffer(r->device, buf, NULL); return false; }
+    if (rc != VK_SUCCESS) {
+        vk_note_err(r, rc);
+        vk_log_rc_once(r, VK_ERR_VB_ALLOC, "vkAllocateMemory (vertex buffer)", rc);
+        r->vk.DestroyBuffer(r->device, buf, NULL);
+        return false;
+    }
     VkDeviceMemory mem = mem_tmp;
 
     rc = r->vk.BindBufferMemory(r->device, buf, mem, 0u);
-    if (rc != VK_SUCCESS) { vk_note_err(r, rc); r->vk.FreeMemory(r->device, mem, NULL); r->vk.DestroyBuffer(r->device, buf, NULL); return false; }
+    if (rc != VK_SUCCESS) {
+        vk_note_err(r, rc);
+        vk_log_rc_once(r, VK_ERR_VB_BIND, "vkBindBufferMemory (vertex buffer)", rc);
+        r->vk.FreeMemory(r->device, mem, NULL);
+        r->vk.DestroyBuffer(r->device, buf, NULL);
+        return false;
+    }
 
     void *mapped_tmp = NULL;
     rc = r->vk.MapMemory(r->device, mem, 0u, bci.size, 0u, &mapped_tmp);
     if (rc != VK_SUCCESS || mapped_tmp == NULL) {
-        if (rc == VK_SUCCESS) r->vk.UnmapMemory(r->device, mem);
-        else vk_note_err(r, rc);
+        if (rc == VK_SUCCESS) {
+            r->vk.UnmapMemory(r->device, mem);
+            vk_log_step_once(r, VK_ERR_VB_MAP, "vkMapMemory (vertex buffer returned NULL)");
+        } else {
+            vk_note_err(r, rc);
+            vk_log_rc_once(r, VK_ERR_VB_MAP, "vkMapMemory (vertex buffer)", rc);
+        }
         r->vk.FreeMemory(r->device, mem, NULL);
         r->vk.DestroyBuffer(r->device, buf, NULL);
         return false;
@@ -1629,8 +1739,19 @@ BloodAndroidRenderer *blood_android_vulkan_create_view(ANativeWindow *window, ui
     r->pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     r->queue_family = UINT32_MAX;
 
-    if (!vk_load_global(r) || !vk_create_instance(r) || !vk_load_instance(r) ||
-        vk_create_surface(r) != VK_SUCCESS || !vk_pick_physical_device(r)) goto fail;
+    const char *step = "load Vulkan 1.1 library";
+    VkResult fail_rc = VK_SUCCESS;
+    VkResult rc;
+    if (!vk_load_global(r)) goto fail;
+    step = "create Vulkan instance";
+    if (!vk_create_instance(r)) goto fail;
+    step = "load Vulkan instance functions";
+    if (!vk_load_instance(r)) goto fail;
+    step = "create Android Vulkan surface";
+    rc = vk_create_surface(r);
+    if (rc != VK_SUCCESS) { fail_rc = rc; goto fail; }
+    step = "pick Vulkan 1.1 graphics device";
+    if (!vk_pick_physical_device(r)) goto fail;
 
     const float prio = 1.0f;
     static const char *const k_dev_exts[3] = {
@@ -1646,14 +1767,23 @@ BloodAndroidRenderer *blood_android_vulkan_create_view(ANativeWindow *window, ui
     const VkPushConstantRange pcr = { VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(VkQuadPushConstants) };
     const VkPipelineLayoutCreateInfo lci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &r->pixel_layout, .pushConstantRangeCount = 1u, .pPushConstantRanges = &pcr };
     VkDevice dev_tmp = VK_NULL_HANDLE;
-    if (r->vk.CreateDevice(r->phys_device, &dci, NULL, &dev_tmp) != VK_SUCCESS) goto fail;
+    step = "vkCreateDevice";
+    rc = r->vk.CreateDevice(r->phys_device, &dci, NULL, &dev_tmp);
+    if (rc != VK_SUCCESS) { fail_rc = rc; goto fail; }
     r->device = dev_tmp;
+    step = "load Vulkan device functions";
     if (!vk_load_device(r)) goto fail;
     r->vk.GetDeviceQueue(r->device, r->queue_family, 0u, &r->queue);
-    if (!vk_create_frames(r) || !vk_create_pixel_sets(r)) goto fail;
+    step = "create frame sync objects";
+    if (!vk_create_frames(r)) goto fail;
+    step = "create image descriptor sets";
+    if (!vk_create_pixel_sets(r)) goto fail;
     VkPipelineLayout layout_tmp = VK_NULL_HANDLE;
-    if (r->vk.CreatePipelineLayout(r->device, &lci, NULL, &layout_tmp) != VK_SUCCESS) goto fail;
+    step = "vkCreatePipelineLayout";
+    rc = r->vk.CreatePipelineLayout(r->device, &lci, NULL, &layout_tmp);
+    if (rc != VK_SUCCESS) { fail_rc = rc; goto fail; }
     r->pipeline_layout = layout_tmp;
+    step = "create swapchain";
     if (!vk_recreate_swapchain(r)) goto fail;
     JavaVM *vm = vk_copy_jvm();
     if (vm != NULL) {
@@ -1665,6 +1795,7 @@ BloodAndroidRenderer *blood_android_vulkan_create_view(ANativeWindow *window, ui
         r->text_pass = blood_vk_text_create(
             vm, scale, r->max_image_dim_2d, &tvk, r->render_pass, &text_dev_lost);
         if (text_dev_lost) {
+            step = "create Vulkan text pass (device lost)";
             r->device_lost = true;
             goto fail;
         }
@@ -1677,6 +1808,10 @@ BloodAndroidRenderer *blood_android_vulkan_create_view(ANativeWindow *window, ui
     }
     return r;
 fail:
+    if (r->err_logged == 0u) {
+        if (fail_rc != VK_SUCCESS) vk_log_rc_once(r, VK_ERR_INIT, step, fail_rc);
+        else vk_log_step_once(r, VK_ERR_INIT, step);
+    }
     blood_vk_destroy(r);
     return NULL;
 }
@@ -1813,10 +1948,15 @@ static uint64_t blood_vk_present(
     if (f->in_flight == VK_NULL_HANDLE || f->image_available == VK_NULL_HANDLE ||
         f->acquire_fence == VK_NULL_HANDLE) {
         r->device_lost = true;
+        vk_log_step_once(r, VK_ERR_SYNC, "frame sync handle check");
         return 0uLL;
     }
     VkResult rc = r->vk.WaitForFences(r->device, 1u, &f->in_flight, VK_TRUE, UINT64_MAX);
-    if (rc != VK_SUCCESS) { vk_note_err(r, rc); goto drop; }
+    if (rc != VK_SUCCESS) {
+        vk_note_err(r, rc);
+        vk_log_rc_once(r, VK_ERR_WAIT_FENCE, "vkWaitForFences", rc);
+        goto drop;
+    }
     if ((r->surface_lost || r->surface == VK_NULL_HANDLE || r->swapchain == VK_NULL_HANDLE || r->swapchain_dirty) &&
         !vk_recreate_swapchain(r)) goto drop;
 
@@ -1829,7 +1969,11 @@ static uint64_t blood_vk_present(
     if (nl > BLOOD_VK_MAX_QUADS - nq - nt - nm) nl = BLOOD_VK_MAX_QUADS - nq - nt - nm;
     uint32_t total = nq + nt + nm + nl;
     if (total) {
-        if (!vk_ensure_scratch(r, total) || !vk_ensure_vb(r, f, total)) goto drop;
+        if (!vk_ensure_scratch(r, total)) {
+            vk_log_step_once(r, VK_ERR_SCRATCH, "quad scratch allocation");
+            goto drop;
+        }
+        if (!vk_ensure_vb(r, f, total)) goto drop;
         if (nm) vk_upload_images(f, r->images);
         (void)vk_pack_scene(r, f, &draws, q, nq, tri, nt, images, nm, lines, nl, clips, fb_cn);
     }
@@ -1838,6 +1982,7 @@ static uint64_t blood_vk_present(
         bool text_ok = vk_prepare_text(r, icons, ni, runs, nr, bytes, nb, clips, fb_cn, &draws.marker, &tprep);
         if (tprep.device_lost) {
             r->device_lost = true;
+            vk_log_step_once(r, VK_ERR_DEVICE_LOST, "text pass prepare (device lost)");
             goto drop;
         }
         if (!text_ok) {
@@ -1860,21 +2005,35 @@ static uint64_t blood_vk_present(
 
     if (f->acquire_fence_pending) {
         rc = r->vk.WaitForFences(r->device, 1u, &f->acquire_fence, VK_TRUE, UINT64_MAX);
-        if (rc != VK_SUCCESS) { vk_note_err(r, rc); goto drop; }
+        if (rc != VK_SUCCESS) {
+            vk_note_err(r, rc);
+            vk_log_rc_once(r, VK_ERR_WAIT_FENCE, "vkWaitForFences (acquire)", rc);
+            goto drop;
+        }
         f->acquire_fence_pending = false;
-        if (!vk_reset_acquire_fence(r, f)) goto drop;
+        if (!vk_reset_acquire_fence(r, f)) {
+            vk_log_step_once(r, VK_ERR_RESET_FENCE, "vkResetFences (acquire)");
+            goto drop;
+        }
     }
     uint32_t img_idx = 0u;
     VkResult acq = r->vk.AcquireNextImageKHR(
         r->device, r->swapchain, BLOOD_VK_ACQUIRE_TIMEOUT_NS, f->image_available, f->acquire_fence, &img_idx);
-    if (acq == VK_TIMEOUT || acq == VK_NOT_READY) goto drop;
+    if (acq == VK_TIMEOUT || acq == VK_NOT_READY) {
+        vk_log_warn_rc_once(r, VK_ERR_ACQUIRE_TIMEOUT, "vkAcquireNextImageKHR", acq);
+        goto drop;
+    }
     if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
         vk_note_err(r, acq);
+        if (acq != VK_ERROR_OUT_OF_DATE_KHR && acq != VK_ERROR_SURFACE_LOST_KHR) {
+            vk_log_rc_once(r, VK_ERR_ACQUIRE, "vkAcquireNextImageKHR", acq);
+        }
         if (!r->device_lost) r->swapchain_dirty = true;
         goto drop;
     }
     f->acquire_fence_pending = true;
     if (img_idx >= r->image_count) {
+        vk_log_step_once(r, VK_ERR_ACQUIRE, "vkAcquireNextImageKHR (image index out of range)");
         (void)vk_recover_sync(r, f, false);
         if (!r->device_lost) r->swapchain_dirty = true;
         goto drop;
@@ -1884,6 +2043,7 @@ static uint64_t blood_vk_present(
         rc = r->vk.WaitForFences(r->device, 1u, &r->images_in_flight[img_idx], VK_TRUE, UINT64_MAX);
         if (rc != VK_SUCCESS) {
             vk_note_err(r, rc);
+            vk_log_rc_once(r, VK_ERR_WAIT_FENCE, "vkWaitForFences (image)", rc);
             (void)vk_recover_sync(r, f, false);
             if (!r->device_lost) r->swapchain_dirty = true;
             goto drop;
@@ -1892,6 +2052,7 @@ static uint64_t blood_vk_present(
     r->images_in_flight[img_idx] = f->in_flight;
 
     if (!vk_record_frame(r, f, r->frame_index, img_idx, &draws, &tprep)) {
+        vk_log_step_once(r, VK_ERR_RECORD, "command buffer recording");
         (void)vk_recover_sync(r, f, false);
         if (!r->device_lost) r->swapchain_dirty = true;
         goto drop;
@@ -1899,6 +2060,7 @@ static uint64_t blood_vk_present(
     rc = r->vk.ResetFences(r->device, 1u, &f->in_flight);
     if (rc != VK_SUCCESS) {
         vk_note_err(r, rc);
+        vk_log_rc_once(r, VK_ERR_RESET_FENCE, "vkResetFences", rc);
         (void)vk_recover_sync(r, f, true);
         if (!r->device_lost) r->swapchain_dirty = true;
         goto drop;
@@ -1913,6 +2075,7 @@ static uint64_t blood_vk_present(
     rc = r->vk.QueueSubmit(r->queue, 1u, &submit, f->in_flight);
     if (rc != VK_SUCCESS) {
         vk_note_err(r, rc);
+        vk_log_rc_once(r, VK_ERR_SUBMIT, "vkQueueSubmit", rc);
         (void)vk_recover_sync(r, f, true);
         if (!r->device_lost) r->swapchain_dirty = true;
         goto drop;
@@ -1928,6 +2091,9 @@ static uint64_t blood_vk_present(
     r->frame_index = (r->frame_index + 1u) % BLOOD_VK_FRAMES;
     if (pres != VK_SUCCESS && pres != VK_SUBOPTIMAL_KHR) {
         vk_note_err(r, pres);
+        if (pres != VK_ERROR_OUT_OF_DATE_KHR && pres != VK_ERROR_SURFACE_LOST_KHR) {
+            vk_log_rc_once(r, VK_ERR_PRESENT, "vkQueuePresentKHR", pres);
+        }
         if (!r->device_lost) r->swapchain_dirty = true;
         goto drop;
     }
@@ -1938,6 +2104,7 @@ static uint64_t blood_vk_present(
     if (need_redraw) {
         if (r->recreate_fails >= BLOOD_VK_MAX_RECREATE_FAILS) {
             r->device_lost = true;
+            vk_log_step_once(r, VK_ERR_DEVICE_LOST, "swapchain recreate (retry limit reached)");
             return 0uLL;
         }
         r->dropped_frames++;
