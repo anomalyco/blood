@@ -3127,9 +3127,33 @@ static void *poster_thread(void *raw) {
 @interface SmokeFakeWindow : NSObject
 @property (nonatomic, assign) BOOL inLiveResize;
 @property (nonatomic, assign) NSWindowStyleMask styleMask;
+#ifdef UI_METAL_TEST
+@property (nonatomic, strong) NSToolbar *toolbar;
+@property (nonatomic, assign) NSRect frame;
+@property (nonatomic, assign) CGFloat toolbarFrameDelta;
+@property (nonatomic, assign) BOOL rejectNilToolbar;
+@property (nonatomic, assign) uint32_t setFrameCount;
+@property (nonatomic, assign) BOOL lastSetFrameDisplay;
+#endif
 @end
 
 @implementation SmokeFakeWindow
+#ifdef UI_METAL_TEST
+- (void)setToolbar:(NSToolbar *)toolbar {
+    if (!toolbar && self.rejectNilToolbar) return;
+    if ((_toolbar != nil) != (toolbar != nil) && self.toolbarFrameDelta != 0.0) {
+        CGFloat d = toolbar ? self.toolbarFrameDelta : -self.toolbarFrameDelta;
+        _frame.origin.y -= d;
+        _frame.size.height += d;
+    }
+    _toolbar = toolbar;
+}
+- (void)setFrame:(NSRect)frame display:(BOOL)flag {
+    _frame = frame;
+    self.setFrameCount++;
+    self.lastSetFrameDisplay = flag;
+}
+#endif
 @end
 
 #ifdef UI_METAL_TEST
@@ -3144,6 +3168,253 @@ extern bool ui_shell_test_icon_ready_wake(void);
 extern bool ui_shell_test_ime_repeat(void);
 extern bool ui_shell_test_modal_present_no_glyph_budget(void);
 #endif
+
+#ifdef UI_METAL_TEST
+@interface SmokeFakeToolbar : NSObject
+@property (nonatomic, copy) NSString *identifier;
+@property (nonatomic, weak) id delegate;
+@property (nonatomic, copy) NSArray *items;
+@end
+
+@implementation SmokeFakeToolbar
+@end
+
+// Exercises UiWinDelegate's empty unified-toolbar detach/restore across full screen without WindowServer.
+static bool verify_fullscreen_toolbar_delegate(void) {
+    @autoreleasepool {
+        Class cls = NSClassFromString(@"UiWinDelegate");
+        if (!cls) return false;
+        id<SmokeUiWinDelegate> del = [[cls alloc] init];
+        if (![del respondsToSelector:@selector(windowWillEnterFullScreen:)]) return false;
+        if (![del respondsToSelector:@selector(windowDidExitFullScreen:)]) return false;
+
+        static const char title[] = "FsTb";
+        uint64_t h = blood_ui_open(64u, 64u, (const uint8_t *)title, sizeof(title) - 1,
+            UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_UNIFIED_TOOLBAR);
+        if (h == 0uLL) return false;
+        bool ok = true;
+
+        SmokeFakeWindow *win = [[SmokeFakeWindow alloc] init];
+        NSRect base = NSMakeRect(100.0, 200.0, 800.0, 600.0);
+        win.frame = base;
+        win.toolbarFrameDelta = 24.0;
+        SmokeFakeToolbar *tb = [[SmokeFakeToolbar alloc] init];
+        tb.identifier = @"blood.unified";
+        tb.items = @[];
+        win.toolbar = (NSToolbar *)(id)tb;
+        win.frame = base;
+        win.setFrameCount = 0u;
+
+        NSNotification *enterNote = [NSNotification notificationWithName:NSWindowWillEnterFullScreenNotification object:win];
+        NSNotification *exitNote = [NSNotification notificationWithName:NSWindowDidExitFullScreenNotification object:win];
+        del.shellHandle = h;
+
+        // 1. Mismatched or unattached window is ignored.
+        [del windowWillEnterFullScreen:enterNote];
+        ok = ok && (id)win.toolbar == tb;
+
+        ui_shell_test_set_cursor_view(h, (__bridge void *)win, NULL, NULL);
+        SmokeFakeWindow *other = [[SmokeFakeWindow alloc] init];
+        other.toolbar = (NSToolbar *)(id)tb;
+        NSNotification *otherNote = [NSNotification notificationWithName:NSWindowWillEnterFullScreenNotification object:other];
+        [del windowWillEnterFullScreen:otherNote];
+        ok = ok && (id)other.toolbar == tb && (id)win.toolbar == tb;
+
+        // 2. Non-unified window, custom identifier, delegate-backed, or non-empty toolbars stay attached.
+        tb.identifier = @"custom.toolbar";
+        [del windowWillEnterFullScreen:enterNote];
+        ok = ok && (id)win.toolbar == tb;
+        tb.identifier = @"blood.unified";
+        NSObject *tbDel = [[NSObject alloc] init];
+        tb.delegate = tbDel;
+        [del windowWillEnterFullScreen:enterNote];
+        ok = ok && (id)win.toolbar == tb;
+        tb.delegate = nil;
+        tb.items = @[@"item"];
+        [del windowWillEnterFullScreen:enterNote];
+        ok = ok && (id)win.toolbar == tb;
+        tb.items = @[];
+
+        // 3. Enter full screen detaches empty blood.unified toolbar and preserves frame; repeat is idempotent.
+        win.setFrameCount = 0u;
+        [del windowWillEnterFullScreen:enterNote];
+        ok = ok && win.toolbar == nil && NSEqualRects(win.frame, base) && win.setFrameCount == 1u && !win.lastSetFrameDisplay;
+        [del windowWillEnterFullScreen:enterNote];
+        ok = ok && win.toolbar == nil;
+
+        // 4. Failed exit while still fullscreen keeps toolbar detached; exit while flag still set also keeps it detached.
+        win.styleMask = NSWindowStyleMaskFullScreen;
+        [del windowDidFailToExitFullScreen:(NSWindow *)(id)win];
+        ok = ok && win.toolbar == nil;
+        [del windowDidExitFullScreen:exitNote];
+        ok = ok && win.toolbar == nil;
+
+        // 5. Exit full screen restores the exact toolbar and preserves frame; repeat is idempotent.
+        win.styleMask = 0;
+        win.setFrameCount = 0u;
+        [del windowDidExitFullScreen:exitNote];
+        ok = ok && (id)win.toolbar == tb && NSEqualRects(win.frame, base) && win.setFrameCount == 1u && !win.lastSetFrameDisplay;
+        [del windowDidExitFullScreen:exitNote];
+        ok = ok && (id)win.toolbar == tb && win.setFrameCount == 1u;
+
+        // 6. Failed enter restores toolbar BEFORE notifying observers, and an observer may close synchronously.
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        __block BOOL restoredBeforeNotify = NO;
+        __block uint32_t failCount = 0u;
+        id obs = [nc addObserverForName:@UI_MAC_WINDOW_DID_FAIL_TO_ENTER_FULLSCREEN_NOTIFICATION
+                                 object:win
+                                  queue:nil
+                             usingBlock:^(NSNotification *note) {
+            (void)note;
+            failCount++;
+            restoredBeforeNotify = ((id)win.toolbar == tb && NSEqualRects(win.frame, base));
+        }];
+        [del windowWillEnterFullScreen:enterNote];
+        ok = ok && win.toolbar == nil;
+        [del windowDidFailToEnterFullScreen:(NSWindow *)(id)win];
+        ok = ok && failCount == 1u && restoredBeforeNotify && (id)win.toolbar == tb;
+        [nc removeObserver:obs];
+
+        uint64_t hClose = blood_ui_open(64u, 64u, (const uint8_t *)title, sizeof(title) - 1,
+            UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_UNIFIED_TOOLBAR);
+        ok = ok && hClose != 0uLL;
+        if (hClose != 0uLL) {
+            SmokeFakeWindow *cw = [[SmokeFakeWindow alloc] init];
+            cw.frame = base;
+            cw.toolbar = (NSToolbar *)(id)tb;
+            ui_shell_test_set_cursor_view(hClose, (__bridge void *)cw, NULL, NULL);
+            del.shellHandle = hClose;
+            __block BOOL closeSawRestored = NO;
+            __block uint64_t pendingClose = hClose;
+            id cobs = [nc addObserverForName:@UI_MAC_WINDOW_DID_FAIL_TO_ENTER_FULLSCREEN_NOTIFICATION
+                                      object:cw
+                                       queue:nil
+                                  usingBlock:^(NSNotification *note) {
+                (void)note;
+                closeSawRestored = ((id)cw.toolbar == tb);
+                uint64_t target = pendingClose;
+                pendingClose = 0uLL;
+                ui_shell_test_set_cursor_view(target, NULL, NULL, NULL);
+                blood_ui_close(target);
+            }];
+            [del windowWillEnterFullScreen:[NSNotification notificationWithName:NSWindowWillEnterFullScreenNotification object:cw]];
+            ok = ok && cw.toolbar == nil;
+            [del windowDidFailToEnterFullScreen:(NSWindow *)(id)cw];
+            [nc removeObserver:cobs];
+            ok = ok && closeSawRestored && pendingClose == 0uLL && (id)cw.toolbar == tb
+                && blood_ui_post_event(hClose, 1u, 0, 0, 0) == 0uLL;
+            del.shellHandle = h;
+        }
+
+        // 7. External toolbar installed while in full screen is not clobbered and stashed toolbar is dropped.
+        SmokeFakeToolbar *replacement = [[SmokeFakeToolbar alloc] init];
+        replacement.identifier = @"external";
+        [del windowWillEnterFullScreen:enterNote];
+        ok = ok && win.toolbar == nil;
+        win.toolbar = (NSToolbar *)(id)replacement;
+        [del windowDidExitFullScreen:exitNote];
+        ok = ok && (id)win.toolbar == replacement;
+        win.toolbar = nil;
+        [del windowDidExitFullScreen:exitNote];
+        ok = ok && win.toolbar == nil;
+        win.toolbar = (NSToolbar *)(id)tb;
+        win.frame = base;
+
+        // 8. Non-unified shell ignores even an empty blood.unified toolbar.
+        uint64_t hPlain = blood_ui_open(64u, 64u, (const uint8_t *)title, sizeof(title) - 1,
+            UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON);
+        ok = ok && hPlain != 0uLL;
+        if (hPlain != 0uLL) {
+            ui_shell_test_set_cursor_view(hPlain, (__bridge void *)other, NULL, NULL);
+            del.shellHandle = hPlain;
+            [del windowWillEnterFullScreen:otherNote];
+            ok = ok && (id)other.toolbar == tb;
+            ui_shell_test_set_cursor_view(hPlain, NULL, NULL, NULL);
+            blood_ui_close(hPlain);
+        }
+
+        // 8b. Rejected detach (toolbar stayed non-nil) does not retain a stale stashed toolbar.
+        del.shellHandle = h;
+        win.rejectNilToolbar = YES;
+        [del windowWillEnterFullScreen:enterNote];
+        ok = ok && (id)win.toolbar == tb;
+        win.rejectNilToolbar = NO;
+        win.toolbar = nil;
+        [del windowDidExitFullScreen:exitNote];
+        ok = ok && win.toolbar == nil;
+        win.toolbar = (NSToolbar *)(id)tb;
+
+        // 8c. Floating panel with UI_WINDOW_UNIFIED_TOOLBAR ignores empty blood.unified toolbar.
+        uint64_t hPanel = blood_ui_open(64u, 64u, (const uint8_t *)title, sizeof(title) - 1,
+            UI_WINDOW_FLOATING_PANEL | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_UNIFIED_TOOLBAR);
+        ok = ok && hPanel != 0uLL;
+        if (hPanel != 0uLL) {
+            ui_shell_test_set_cursor_view(hPanel, (__bridge void *)other, NULL, NULL);
+            del.shellHandle = hPanel;
+            [del windowWillEnterFullScreen:otherNote];
+            ok = ok && (id)other.toolbar == tb;
+            ui_shell_test_set_cursor_view(hPanel, NULL, NULL, NULL);
+            blood_ui_close(hPanel);
+        }
+
+        // 8d. Becoming key mid-enter does not restore early; background tab / direct fullscreen syncs on becomeKey and didEnter;
+        //     zero toolbarFrameDelta skips setFrame:display:.
+        NSNotification *didEnterNote = [NSNotification notificationWithName:NSWindowDidEnterFullScreenNotification object:win];
+        NSNotification *keyNote = [NSNotification notificationWithName:NSWindowDidBecomeKeyNotification object:win];
+        win.toolbarFrameDelta = 0.0;
+        win.setFrameCount = 0u;
+        win.styleMask = 0;
+        del.shellHandle = h;
+        [del windowWillEnterFullScreen:enterNote];
+        ok = ok && win.toolbar == nil && win.setFrameCount == 0u;
+        // Mid-enter (before NSWindowStyleMaskFullScreen is set): didBecomeKey must keep toolbar stashed.
+        [del windowDidBecomeKey:keyNote];
+        ok = ok && win.toolbar == nil;
+        // Complete enter, then simulate exiting full screen from another tab (didExit skipped on this tab).
+        win.styleMask = NSWindowStyleMaskFullScreen;
+        [del windowDidEnterFullScreen:didEnterNote];
+        ok = ok && win.toolbar == nil;
+        win.styleMask = 0;
+        [del windowDidBecomeKey:keyNote];
+        ok = ok && (id)win.toolbar == tb && win.setFrameCount == 0u;
+        // Background tab enters full screen via another tab (willEnter skipped): becomeKey stashes.
+        win.styleMask = NSWindowStyleMaskFullScreen;
+        [del windowDidBecomeKey:keyNote];
+        ok = ok && win.toolbar == nil;
+        win.styleMask = 0;
+        [del windowDidExitFullScreen:exitNote];
+        ok = ok && (id)win.toolbar == tb;
+        // Direct restore into full screen (didEnter without prior willEnter): didEnter stashes.
+        win.styleMask = NSWindowStyleMaskFullScreen;
+        [del windowDidEnterFullScreen:didEnterNote];
+        ok = ok && win.toolbar == nil;
+        win.styleMask = 0;
+        [del windowDidExitFullScreen:exitNote];
+        ok = ok && (id)win.toolbar == tb;
+        win.toolbarFrameDelta = 24.0;
+
+        // 9. Closing while in full screen releases the stashed toolbar without restoring or leaking.
+        __weak SmokeFakeToolbar *weakTb = nil;
+        @autoreleasepool {
+            SmokeFakeToolbar *ephemeral = [[SmokeFakeToolbar alloc] init];
+            ephemeral.identifier = @"blood.unified";
+            ephemeral.items = @[];
+            weakTb = ephemeral;
+            other.toolbar = nil;
+            win.toolbar = (NSToolbar *)(id)ephemeral;
+            del.shellHandle = h;
+            [del windowWillEnterFullScreen:enterNote];
+            ok = ok && win.toolbar == nil;
+            del.shellHandle = 0uLL;
+            ui_shell_test_set_cursor_view(h, NULL, NULL, NULL);
+            blood_ui_close(h);
+        }
+        ok = ok && win.toolbar == nil && weakTb == nil;
+        return ok;
+    }
+}
+#endif
+
 
 // Exercises UiWinDelegate's failed full-screen transition callbacks without touching WindowServer.
 static bool verify_fullscreen_fail_delegate(void) {
@@ -3252,6 +3523,9 @@ static bool verify_fullscreen_fail_delegate(void) {
         if (h != 0uLL) blood_ui_close(h);
         [nc removeObserver:enter_obs];
         [nc removeObserver:exit_obs];
+#ifdef UI_METAL_TEST
+        ok = ok && verify_fullscreen_toolbar_delegate();
+#endif
         return ok;
     }
 }
