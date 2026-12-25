@@ -3464,5 +3464,40 @@ compiler/link/nominal_tests.blood
 compiler/link/types_tests.blood
 EOF
 
+# 48. Editing compiler/bir/layout_hash* selects downstream repr_layout and cache_key suites,
+# and editing compiler/llvm/runtime/{sigs,needs}.blood selects llvm_r2_ssot_tests.blood.
+init_repo r48
+put_file r48 compiler/bir/layout_hash.blood 'fn lh() -> u32 { 1 }'
+put_file r48 compiler/bir/layout_hash/encode.blood 'fn enc() -> u32 { 1 }'
+put_file r48 compiler/bir/layout_hash_tests.blood 'test "lh" {}'
+put_file r48 compiler/emit/cache_key_prop_tests.blood 'test "ck" {}'
+put_file r48 compiler/link/repr_layout_tests.blood 'test "lr" {}'
+put_file r48 compiler/llvm/repr_layout_tests.blood 'test "vr" {}'
+put_file r48 compiler/llvm/runtime/needs.blood 'fn nd() -> u32 { 1 }'
+put_file r48 compiler/llvm/runtime/sigs.blood 'fn sg() -> u32 { 1 }'
+put_file r48 compiler/llvm/llvm_r2_ssot_tests.blood 'test "r2" {}'
+put_file r48 compiler/llvm/llvm_rt_sigs_tests.blood 'test "rs" {}'
+put_file r48 compiler/llvm/llvm_sanitizer_tests.blood 'test "sn" {}'
+commit_all r48 base
+for lh_src in compiler/bir/layout_hash.blood compiler/bir/layout_hash/encode.blood; do
+  put_file r48 "$lh_src" 'fn changed() -> u32 { 2 }'
+  commit_all r48 "edit-$lh_src"
+  check_select r48 "$lh_src selects layout_hash, repr_layout, and cache_key suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/bir/layout_hash_tests.blood
+compiler/emit/cache_key_prop_tests.blood
+compiler/link/repr_layout_tests.blood
+compiler/llvm/repr_layout_tests.blood
+EOF
+done
+for rt_src in compiler/llvm/runtime/needs.blood compiler/llvm/runtime/sigs.blood; do
+  put_file r48 "$rt_src" 'fn changed() -> u32 { 2 }'
+  commit_all r48 "edit-$rt_src"
+  check_select r48 "$rt_src selects rt_sigs, r2_ssot, and sanitizer suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/llvm/llvm_r2_ssot_tests.blood
+compiler/llvm/llvm_rt_sigs_tests.blood
+compiler/llvm/llvm_sanitizer_tests.blood
+EOF
+done
+
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
