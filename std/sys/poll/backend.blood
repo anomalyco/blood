@@ -461,10 +461,73 @@ priv fn linux_ctl(ep: i32, shape: std.sys.EpollShape, op: i32, fd: i32, token: s
     }
 }
 
+/// Darwin `<sys/event.h>` flag including `udata` in a knote's identity tuple so a disabled
+/// liveness sentinel can share `(fd, filter)` without colliding with the caller's registration.
+priv const DARWIN_EV_UDATA_SPECIFIC: u16 = 0x0100
+
+/// Fixed `udata` tag for disabled `EV_UDATA_SPECIFIC` liveness sentinels. Identity is separated
+/// from plain caller knotes by `EV_UDATA_SPECIFIC` itself, so this never collides with user tokens.
+priv const DARWIN_SENTINEL_UDATA: u64 = 0
+
+/// Primary `kqueue` filter for a validated non-empty interest (`EVFILT_READ` if readable, else
+/// `EVFILT_WRITE`).
+priv fn darwin_primary_filter(interest: std.sys.Interest) -> i16 {
+    if interest.contains(.Readable) { std.os.EVFILT_READ } else { std.os.EVFILT_WRITE }
+}
+
+/// Filter holding the disabled liveness sentinel for an edge-triggered Darwin registration, or
+/// `.None` for level-triggered interest.
+priv fn darwin_sentinel_filter(interest: std.sys.Interest) -> Option<i16> {
+    if interest.contains(.Edge) { .Some(darwin_primary_filter(interest)) } else { .None }
+}
+
+/// Builds a change targeting `fd`'s disabled `EV_UDATA_SPECIFIC` liveness sentinel on `filter`.
+priv fn darwin_sentinel_change(fd: i32, filter: i16, flags: u16) -> std.os.Kevent64 {
+    std.os.Kevent64.change(
+        fd.to_u64(),
+        filter,
+        flags | DARWIN_EV_UDATA_SPECIFIC,
+        DARWIN_SENTINEL_UDATA,
+    )
+}
+
+/// Submits `asked` changes (`1..=8`) to `kq` with error receipts, returning `0` or the first
+/// non-`ENOENT` error (else `ENOENT` if any change reported `ENOENT`).
+priv fn darwin_submit(
+    kq: i32,
+    changes: std.os.KeventBatch8,
+    asked: i32,
+) -> i32 needs { std.os.KqueueSys } {
+    let events = std.os.KeventBatch8 { items: [std.os.Kevent64.zero(); 8] }
+    try {
+        let n = std.os.KqueueSys.kevent64_8(
+            kq,
+            changes,
+            asked,
+            mut events,
+            asked,
+            std.os.KEVENT_FLAG_ERROR_EVENTS,
+            .None,
+        )?
+        let count = if n > 0 { std.num.min<u64>(n.to_u64(), 8) } else { 0 }
+        let refused: i32 = 0
+        for j in 0..count {
+            if (events.items[j].flags & std.os.EV_ERROR) != 0 {
+                let code = events.items[j].data.to_i32()
+                if code != 0 && (refused == 0 || refused == std.os.ENOENT) {
+                    refused = code
+                }
+            }
+        }
+        refused
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
 /// Applies `flags` (`EV_ADD` or `EV_DELETE`) to `fd`'s read and write interest in `kq`, as `0`
-/// or the errno the last refused change left. Receipts are asked for, so a change the host refuses
-/// is answered here rather than reading as applied. One call submits two changes at most, so both
-/// batches are 8 slots (`384` B) instead of a 64-slot pair.
+/// or the errno a refused change left. On `EV_ADD` with `InterestFlag.Edge`, also installs a
+/// disabled `EV_UDATA_SPECIFIC` sentinel in the same batch (at most three changes).
 priv fn darwin_apply(kq: i32, fd: i32, token: std.sys.Token, interest: std.sys.Interest, flags: u16) -> i32 needs { std.os.KqueueSys } {
     if !(std.os.target() is .MacOs) { return std.os.ENOSYS }
     let changes: std.os.KeventBatch8 = std.os.KeventBatch8 { items: [std.os.Kevent64.zero(); 8] };
@@ -479,30 +542,25 @@ priv fn darwin_apply(kq: i32, fd: i32, token: std.sys.Token, interest: std.sys.I
         asked = asked + 1;
     }
     if asked == 0 { return std.os.EINVAL };
-    let events: std.os.KeventBatch8 = std.os.KeventBatch8 { items: [std.os.Kevent64.zero(); 8] };
-    try {
-        let n: i32 = std.os.KqueueSys.kevent64_8(kq, changes, asked, mut events, asked, std.os.KEVENT_FLAG_ERROR_EVENTS, std.Option.None)?;
-        let count: u64 = if n > 0 { std.num.min<u64>(n.to_u64(), 8) } else { 0 };
-        let refused: i32 = 0;
-        for j: u64 in 0..count {
-            if (events.items[j].flags & std.os.EV_ERROR) != 0 {
-                let code: i32 = events.items[j].data.to_i32();
-                if code != 0 && (refused == 0 || refused == std.os.ENOENT) {
-                    refused = code
-                }
-            }
-        };
-        refused
-    } catch {
-        std.os.Errno { code } => code,
+    if flags == std.os.EV_ADD && darwin_sentinel_filter(interest) is .Some(sf) {
+        changes.items[asked.to_u64()] =
+            darwin_sentinel_change(fd, sf, std.os.EV_ADD | std.os.EV_DISABLE)
+        asked = asked + 1
     }
+    darwin_submit(kq, changes, asked)
 }
 
-/// Removes either of `fd`'s filters from `kq`, ignoring the `ENOENT` a filter that was never
-/// added leaves: the answer is the same whether it was registered or not.
+/// Removes `fd`'s read and write filters and any edge-triggered liveness sentinel from `kq`,
+/// ignoring `ENOENT` for filters that were never added.
 priv fn darwin_forget(kq: i32, fd: i32) -> i32 needs { std.os.KqueueSys } {
-    let both: std.sys.Interest = std.sys.Interest.of(.Readable).with(.Writable);
-    let code: i32 = darwin_apply(kq, fd, std.sys.Token { raw: 0 }, both, std.os.EV_DELETE);
+    if !(std.os.target() is .MacOs) { return std.os.ENOSYS }
+    let changes = std.os.KeventBatch8 { items: [std.os.Kevent64.zero(); 8] }
+    let ident = fd.to_u64()
+    changes.items[0] = darwin_sentinel_change(fd, std.os.EVFILT_READ, std.os.EV_DELETE)
+    changes.items[1] = darwin_sentinel_change(fd, std.os.EVFILT_WRITE, std.os.EV_DELETE)
+    changes.items[2] = std.os.Kevent64.change(ident, std.os.EVFILT_READ, std.os.EV_DELETE, 0)
+    changes.items[3] = std.os.Kevent64.change(ident, std.os.EVFILT_WRITE, std.os.EV_DELETE, 0)
+    let code = darwin_submit(kq, changes, 4)
     if code == std.os.ENOENT { 0 } else { code }
 }
 
@@ -631,7 +689,7 @@ priv fn interest_has_rw(interest: std.sys.Interest) -> bool {
     interest.contains(.Readable) || interest.contains(.Writable)
 }
 
-/// A successful add records the original tag and filters. Roll back partial two-filter adds.
+/// A successful add records the original tag and filters. Roll back partial multi-knote adds.
 fn darwin_add(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) -> i32 needs { std.os.KqueueSys } {
     let code = darwin_apply(p.fd, fd, token, interest, std.os.EV_ADD)
     if code == 0 {
@@ -643,12 +701,21 @@ fn darwin_add(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: st
 }
 
 /// Closing an fd removes its filters automatically (e.g. batch child pipes). On a cache hit,
-/// check a previously installed filter without EV_ADD, retaining its original token. ENOENT
-/// means the descriptor number was reused and the old registration is gone.
+/// probe the disabled edge sentinel (or a live level-triggered filter with its original token)
+/// without `EV_ADD`. `ENOENT` means the old registration is gone (e.g. closed or reused).
 fn darwin_register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) -> i32 needs { std.os.KqueueSys } {
     if p.darwin_regs.get_cloned(fd) is .Some(old) {
-        let filter = if old.interest.contains(.Readable) { std.os.EVFILT_READ } else { std.os.EVFILT_WRITE }
-        let probe = std.os.Kevent64.change(fd.to_u64(), filter, std.os.EV_ENABLE, old.token.raw)
+        // On XNU, any kevent64 change matching a live EV_CLEAR knote (even flags = 0) touches and
+        // rearms it, so edge-triggered entries probe their separate disabled sentinel instead.
+        let probe = match darwin_sentinel_filter(old.interest) {
+            .Some(filter) => darwin_sentinel_change(fd, filter, std.os.EV_DISABLE),
+            .None => std.os.Kevent64.change(
+                fd.to_u64(),
+                darwin_primary_filter(old.interest),
+                std.os.EV_ENABLE,
+                old.token.raw,
+            ),
+        }
         let code = std.darwin_kevent_one(p.fd, probe)
         if code == 0 { return std.os.EEXIST }
         if code != std.os.ENOENT { return code }
@@ -700,13 +767,14 @@ pub fn std.sys.darwin_modify_delete_code(del_r: i32, del_w: i32) -> i32 {
 }
 
 /// Single-syscall macOS `modify` when `fd` is tracked in `darwin_regs`: emits `EV_DELETE` for
-/// dropped filters, `EV_ENABLE` for every kept filter when `InterestFlag.Edge` stays enabled with the same token
-/// (rearming already-delivered edges to match Linux `epoll_ctl(EPOLL_CTL_MOD)` while preserving
-/// `EV_CLEAR`, or for one kept filter when level-triggered and no filter is dropped to verify the
-/// registration still exists), followed by `EV_ADD` for added filters or changed token/edge, all
-/// in one `kevent64_8` batch. On any error (including `ENOENT` from a closed-and-reused fd), rolls
-/// back with `darwin_forget` and drops the `darwin_regs` entry. Falls back to the untracked
-/// delete-then-add path when `darwin_regs` misses.
+/// dropped filters (and any replaced edge sentinel), `EV_ENABLE` for every kept filter when
+/// `InterestFlag.Edge` stays enabled with the same token (rearming already-delivered edges to
+/// match Linux `epoll_ctl(EPOLL_CTL_MOD)` while preserving `EV_CLEAR`, or for one kept filter
+/// when level-triggered and no filter is dropped to verify the registration still exists),
+/// followed by `EV_ADD` for added filters, changed token/edge, and any new disabled edge sentinel,
+/// all in one `kevent64_8` batch (at most five changes). On any error (including `ENOENT` from a
+/// closed-and-reused fd), rolls back with `darwin_forget` and drops the `darwin_regs` entry. Falls
+/// back to the untracked delete-then-add path when `darwin_regs` misses.
 fn darwin_modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) -> i32 needs { std.os.KqueueSys } {
     if !(std.os.target() is .MacOs) { return std.os.ENOSYS }
     if p.darwin_regs.get_cloned(fd) is .Some(old) {
@@ -728,6 +796,12 @@ fn darwin_modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest:
             changes.items[asked.to_u64()] = std.os.Kevent64.change(fd.to_u64(), std.os.EVFILT_WRITE, std.os.EV_DELETE, 0);
             asked = asked + 1;
         };
+        let old_sentinel = darwin_sentinel_filter(old.interest)
+        let new_sentinel = darwin_sentinel_filter(interest)
+        if old_sentinel != new_sentinel && old_sentinel is .Some(sf) {
+            changes.items[asked.to_u64()] = darwin_sentinel_change(fd, sf, std.os.EV_DELETE)
+            asked = asked + 1
+        }
         // Re-enable every kept filter when InterestFlag.Edge stays set with unchanged token so delivered edges
         // rearm (including when dropping the sibling filter or keeping both).
         if same_meta && is_edge {
@@ -742,7 +816,7 @@ fn darwin_modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest:
         };
         // If no filter was deleted or re-enabled, probe one kept filter via EV_ENABLE to detect closed/reused fds.
         if asked == 0 {
-            let probe_f: i16 = if old_r { std.os.EVFILT_READ } else { std.os.EVFILT_WRITE };
+            let probe_f = darwin_primary_filter(old.interest)
             changes.items[0u64] = std.os.Kevent64.change(fd.to_u64(), probe_f, std.os.EV_ENABLE, old.token.raw);
             asked = 1;
         };
@@ -755,21 +829,12 @@ fn darwin_modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest:
             changes.items[asked.to_u64()] = std.os.Kevent64.change(fd.to_u64(), std.os.EVFILT_WRITE, std.os.EV_ADD | edge, token.raw);
             asked = asked + 1;
         };
-        let events: std.os.KeventBatch8 = std.os.KeventBatch8 { items: [std.os.Kevent64.zero(); 8] };
-        let rc: i32 = try {
-            let n: i32 = std.os.KqueueSys.kevent64_8(p.fd, changes, asked, mut events, asked, std.os.KEVENT_FLAG_ERROR_EVENTS, std.Option.None)?;
-            let count: u64 = if n > 0 { std.num.min<u64>(n.to_u64(), 8) } else { 0 };
-            let refused: i32 = 0;
-            for j: u64 in 0..count {
-                if (events.items[j].flags & std.os.EV_ERROR) != 0 {
-                    let code: i32 = events.items[j].data.to_i32();
-                    if code != 0 && (refused == 0 || refused == std.os.ENOENT) { refused = code }
-                }
-            };
-            refused
-        } catch {
-            std.os.Errno { code } => code,
-        };
+        if old_sentinel != new_sentinel && new_sentinel is .Some(sf) {
+            changes.items[asked.to_u64()] =
+                darwin_sentinel_change(fd, sf, std.os.EV_ADD | std.os.EV_DISABLE)
+            asked = asked + 1
+        }
+        let rc = darwin_submit(p.fd, changes, asked)
         if rc == 0 {
             p.darwin_regs.insert(fd, std.sys.PollReg { fd, token, interest, ready: std.sys.ReadySet.empty() });
             return 0
