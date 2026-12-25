@@ -103,12 +103,12 @@ pass `is_valid_attr_name` (WHATWG HTML §13.1.2.3: non-empty valid UTF-8, no C0/
 space, `"`, `'`, `>`, `/`, `=`, or Unicode noncharacters), and cannot be `on*` handlers,
 JS-expression attributes (`data-on-*`, `data-on:*`, `hx-on:*`, `hx-on-*`, `data-hx-on:*`,
 `data-hx-on-*`, `x-on:*`, `@*`), or typed-only attributes (`srcdoc`, `srcset`, `imagesrcset`,
-`style`), all matched ASCII case-insensitively. For raw string
-values, URL-bearing local names (after any `:`, so `xlink:href` is covered): `href`, `src`,
-`action`, `formaction`, `poster`, `cite`, `data`, `background`, and `ping` must pass `is_safe_url`
-(every ASCII-whitespace-separated token for `ping`). Typed `Url` setters (`Attrs.url`, `Tag.url`)
-accept sealed `Url` values, including `data:`, `cid:`, and `about:invalid` (still rejecting `ping`
-values containing ASCII whitespace).
+`style`), all matched ASCII case-insensitively. For raw string values, URL-bearing local names
+(after any `:`, so `xlink:href` is covered): `href`, `src`, `action`, `formaction`, `poster`,
+`cite`, `data`, `background`, and `ping` must pass `is_safe_url` (every ASCII-whitespace-separated
+token for `ping`). Typed `Url` setters (`Attrs.url`, `Tag.url`) accept sealed `Url` values,
+including `data:`, `cid:`, and `about:invalid` (still rejecting `ping` values containing ASCII
+whitespace).
 
 - `attr`, `attr_strict`, `attr_if_some`, `attr_if`, `flag`, `Attr.raw_trusted`, `Attr.is_empty`,
   `Attr.error`, and `classes(items)` (splits truthy entries on ASCII whitespace, deduplicates).
