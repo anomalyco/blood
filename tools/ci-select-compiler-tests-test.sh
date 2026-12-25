@@ -3105,6 +3105,7 @@ inc_shared_paths='
   compiler/emit/direct/bucket/cache.blood
   compiler/emit/direct/bucket/buf_facts.blood
   compiler/emit/direct/leaves.blood
+  compiler/emit/std_archive.blood
   compiler/emit/std_archive/filter.blood
   compiler/query/closed_bundle.blood
 '
@@ -3370,6 +3371,35 @@ put_file r45 "$r45_quoted_test" 'test "qt" {}'
 commit_all r45 add-quoted-pkg-core-test
 check_select r45 "quoted non-ASCII pkg/core/ test file selects nothing" HEAD~1 HEAD 0 <<'EOF'
 EOF
+
+# 46. Runtime IR shard (`unit_rt_ir`) emitters select compiler/llvm/llvm_sanitizer_tests.blood.
+r46=$tmp/r46
+init_repo r46
+put_file r46 compiler/llvm/llvm_sanitizer_tests.blood 'test "san" {}'
+put_file r46 compiler/llvm/llvm_crash_unwind.blood 'fn u() -> u32 { 1 }'
+put_file r46 compiler/llvm/llvm_rt_prelude.blood 'fn p() -> u32 { 1 }'
+put_file r46 compiler/llvm/runtime/sigs.blood 'fn s() -> u32 { 1 }'
+put_file r46 compiler/llvm/llvm_type_glue/enums_closures_runtime.blood 'fn e() -> u32 { 1 }'
+put_file r46 compiler/llvm/llvm_unit_rt.blood 'fn r() -> u32 { 1 }'
+put_file r46 compiler/llvm/llvm_unit.blood 'fn un() -> u32 { 1 }'
+put_file r46 compiler/llvm/llvm_body.blood 'fn b() -> u32 { 1 }'
+commit_all r46 base
+
+for rt_src in \
+  compiler/llvm/llvm_crash_unwind.blood \
+  compiler/llvm/llvm_rt_prelude.blood \
+  compiler/llvm/runtime/sigs.blood \
+  compiler/llvm/llvm_type_glue/enums_closures_runtime.blood \
+  compiler/llvm/llvm_unit_rt.blood \
+  compiler/llvm/llvm_unit.blood \
+  compiler/llvm/llvm_body.blood
+do
+  put_file r46 "$rt_src" 'fn changed() -> u32 { 2 }'
+  commit_all r46 "edit-$rt_src"
+  check_select r46 "$rt_src selects compiler/llvm/llvm_sanitizer_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+compiler/llvm/llvm_sanitizer_tests.blood
+EOF
+done
 
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
