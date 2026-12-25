@@ -536,13 +536,15 @@ UI_LINUX_INTERNAL uint64_t wayland_set_cursor(LinuxShell *s, uint32_t kind) {
 static void ptr_enter(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
     (void)p;
     LinuxShell *s = d;
-    if (sf != s->wl_surf || !ui_shell_core_is_visible(&s->core)) return;
+    if (!sf || sf != s->wl_surf || !ui_shell_core_is_visible(&s->core)) return;
     s->ptr_serial = ser;
     s->ptr_inside = true;
     (void)apply_cursor(s, s->cur_kind);
     double us = (double)ui_scale_of(s);
     s->ptr_x = wl_fixed_to_double(x) / us;
     s->ptr_y = wl_fixed_to_double(y) / us;
+    // Report the entry point so hover and a wheel before motion hit what is under the pointer.
+    push_point(s, EV_MOVE, xkb_mods(s->xkb_st), s->ptr_x, s->ptr_y);
 }
 // Nothing is under a pointer that has left: the scene sees it move outside the window. As on macOS,
 // not while the button is down, when the move would drag what it holds there.

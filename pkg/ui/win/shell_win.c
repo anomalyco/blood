@@ -181,7 +181,11 @@ static INIT_ONCE            g_win_init_once = INIT_ONCE_STATIC_INIT;
 static INIT_ONCE            g_qpc_once = INIT_ONCE_STATIC_INIT;
 static PFN_GetDpiForMonitor g_get_dpi_for_monitor = NULL;
 static LARGE_INTEGER        g_qpc_freq = { 0 };
-static bool                 g_wndclass_ready = false;
+static const wchar_t        g_wndclass_name[] = L"BloodUiWindowClass";
+static SRWLOCK              g_wndclass_lock = SRWLOCK_INIT;
+static HINSTANCE            g_wndclass_hinst = NULL;
+static uint32_t             g_wndclass_refs = 0u;
+static bool                 g_wndclass_owned = false;
 
 static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
@@ -192,23 +196,81 @@ static BOOL CALLBACK win_global_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx
     if (shcore) {
         g_get_dpi_for_monitor = (PFN_GetDpiForMonitor)(void *)GetProcAddress(shcore, "GetDpiForMonitor");
     }
+    // Resolve this image's HMODULE (not the host EXE's) so multiple Blood UI DLLs in one process
+    // register separate application-local (hInstance, className) entries instead of sharing a WndProc.
+    HMODULE self_mod = NULL;
+    if (GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            g_wndclass_name,
+            &self_mod
+        ) && self_mod) {
+        g_wndclass_hinst = self_mod;
+    }
+    return TRUE;
+}
+
+static void ensure_win_init(void) {
+    InitOnceExecuteOnce(&g_win_init_once, win_global_init_cb, NULL, NULL);
+}
+
+static bool win_wndclass_acquire(void) {
+    HINSTANCE hinst = g_wndclass_hinst;
+    if (!hinst) return false;
+    AcquireSRWLockExclusive(&g_wndclass_lock);
+    if (g_wndclass_refs == UINT32_MAX) {
+        ReleaseSRWLockExclusive(&g_wndclass_lock);
+        return false;
+    }
+    if (g_wndclass_refs > 0u) {
+        g_wndclass_refs++;
+        ReleaseSRWLockExclusive(&g_wndclass_lock);
+        return true;
+    }
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
     wc.cbSize = sizeof(wc);
     // Deliver repeated client clicks as WM_*BUTTONDOWN (EV_DOWN) rather than WM_*BUTTONDBLCLK.
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = blood_win_wndproc;
-    wc.hInstance = GetModuleHandleW(NULL);
+    wc.hInstance = hinst;
     wc.hCursor = NULL; // Managed per-window in WM_SETCURSOR
     wc.hbrBackground = NULL; // Avoid white GDI flash before first D3D12 frame
-    wc.lpszClassName = L"BloodUiWindowClass";
-    ATOM a = RegisterClassExW(&wc);
-    g_wndclass_ready = (a != 0) || (GetLastError() == ERROR_CLASS_ALREADY_EXISTS);
-    return TRUE;
+    wc.lpszClassName = g_wndclass_name;
+    bool ok = false;
+    if (RegisterClassExW(&wc) != 0) {
+        g_wndclass_owned = true;
+        ok = true;
+    } else if (GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+        // Reuse an existing class only when it already targets this module's WndProc;
+        // fail closed instead of unregistering or dispatching into a foreign class.
+        WNDCLASSEXW existing;
+        memset(&existing, 0, sizeof(existing));
+        existing.cbSize = sizeof(existing);
+        if (GetClassInfoExW(hinst, g_wndclass_name, &existing)
+            && existing.lpfnWndProc == blood_win_wndproc) {
+            // Preserve g_wndclass_owned so a prior failed UnregisterClassW retries on next close.
+            ok = true;
+        }
+    }
+    if (ok) g_wndclass_refs = 1u;
+    ReleaseSRWLockExclusive(&g_wndclass_lock);
+    return ok;
 }
 
-static void ensure_win_init(void) {
-    InitOnceExecuteOnce(&g_win_init_once, win_global_init_cb, NULL, NULL);
+static void win_wndclass_release(void) {
+    HINSTANCE hinst = g_wndclass_hinst;
+    AcquireSRWLockExclusive(&g_wndclass_lock);
+    if (g_wndclass_refs > 0u) {
+        g_wndclass_refs--;
+        if (g_wndclass_refs == 0u && g_wndclass_owned && hinst) {
+            // Unregister when the last window closes so DLL unload leaves no stale class behind
+            // without running UnregisterClassW under DllMain's loader lock.
+            if (UnregisterClassW(g_wndclass_name, hinst)) {
+                g_wndclass_owned = false;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_wndclass_lock);
 }
 
 static BOOL CALLBACK win_qpc_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
@@ -1073,6 +1135,39 @@ static void resize_hwnd_for_shell(WinShell *s) {
     if (s->resizing_programmatic_depth > 0u) s->resizing_programmatic_depth--;
 }
 
+static void track_mouse_leave(WinShell *s, HWND hwnd) {
+    if (!s || s->mouse_tracked || !hwnd) return;
+    TRACKMOUSEEVENT tme = {
+        .cbSize = sizeof(TRACKMOUSEEVENT),
+        .dwFlags = TME_LEAVE,
+        .hwndTrack = hwnd,
+        .dwHoverTime = HOVER_DEFAULT,
+    };
+    if (TrackMouseEvent(&tme)) s->mouse_tracked = true;
+}
+
+// Match macOS: a wheel event may arrive before any WM_MOUSEMOVE, after a zoom, or after the window
+// moved under the cursor, so emit EV_MOVE at its screen-to-client logical position first.
+static void push_wheel_pointer(WinShell *s, HWND hwnd, LPARAM lp, uint32_t mods, uint64_t ts) {
+    if (!s || !hwnd) return;
+    POINT pt = { win_lparam_x(lp), win_lparam_y(lp) };
+    if (!ScreenToClient(hwnd, &pt)) return;
+    if (!s->mouse_tracked) {
+        RECT cr = { 0 };
+        if (IsWindowVisible(hwnd) && GetClientRect(hwnd, &cr) && PtInRect(&cr, pt)) {
+            track_mouse_leave(s, hwnd);
+        }
+    }
+    float es = effective_scale(s);
+    (void)push_event_shell(s, (HostEvent){
+        .kind = EV_MOVE,
+        .mods = mods,
+        .a = clamp_fp16((double)pt.x / (double)es),
+        .b = clamp_fp16((double)pt.y / (double)es),
+        .t_ns = ts,
+    });
+}
+
 // -----------------------------------------------------------------------------
 // Win32 Window Procedure
 // -----------------------------------------------------------------------------
@@ -1299,15 +1394,7 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return 0;
 
         case WM_MOUSEMOVE: {
-            if (!s->mouse_tracked) {
-                TRACKMOUSEEVENT tme = {
-                    .cbSize = sizeof(TRACKMOUSEEVENT),
-                    .dwFlags = TME_LEAVE,
-                    .hwndTrack = hwnd,
-                    .dwHoverTime = HOVER_DEFAULT,
-                };
-                if (TrackMouseEvent(&tme)) s->mouse_tracked = true;
-            }
+            track_mouse_leave(s, hwnd);
             float es = effective_scale(s);
             double x_pt = (double)win_lparam_x(lp) / (double)es;
             double y_pt = (double)win_lparam_y(lp) / (double)es;
@@ -1323,6 +1410,16 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
         case WM_MOUSELEAVE:
             s->mouse_tracked = false;
+            // Match macOS/Wayland: move pointer off-window to clear hover unless captured by a drag.
+            if (GetCapture() != hwnd) {
+                (void)push_event_shell(s, (HostEvent){
+                    .kind = EV_MOVE,
+                    .mods = win_current_mods(),
+                    .a = clamp_fp16(-1.0),
+                    .b = clamp_fp16(-1.0),
+                    .t_ns = mono_ns(),
+                });
+            }
             return 0;
 
         // Primary button only until the host event wire carries button identity (matches macOS/X11/Wayland).
@@ -1357,27 +1454,33 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         }
 
         case WM_MOUSEWHEEL: {
+            uint32_t mods = win_current_mods();
+            uint64_t ts = mono_ns();
+            push_wheel_pointer(s, hwnd, lp, mods, ts);
             short delta = (short)HIWORD(wp);
             double dy = ((double)delta / (double)WHEEL_DELTA) * 24.0;
             (void)push_event_shell(s, (HostEvent){
                 .kind = EV_SCROLL,
-                .mods = win_current_mods(),
+                .mods = mods,
                 .a = 0,
                 .b = clamp_fp16(dy),
-                .t_ns = mono_ns(),
+                .t_ns = ts,
             });
             return 0;
         }
 
         case WM_MOUSEHWHEEL: {
+            uint32_t mods = win_current_mods();
+            uint64_t ts = mono_ns();
+            push_wheel_pointer(s, hwnd, lp, mods, ts);
             short delta = (short)HIWORD(wp);
             double dx = -((double)delta / (double)WHEEL_DELTA) * 24.0;
             (void)push_event_shell(s, (HostEvent){
                 .kind = EV_SCROLL,
-                .mods = win_current_mods(),
+                .mods = mods,
                 .a = clamp_fp16(dx),
                 .b = 0,
-                .t_ns = mono_ns(),
+                .t_ns = ts,
             });
             return 0;
         }
@@ -1803,7 +1906,7 @@ static void clamp_window_to_work(
 }
 
 static bool init_windowed_surface(WinShell *s) {
-    if (!g_wndclass_ready) return false;
+    if (!win_wndclass_acquire()) return false;
 
     wchar_t wtitle[256];
     int tn = MultiByteToWideChar(CP_UTF8, 0u, s->title, -1, wtitle, 255);
@@ -1828,13 +1931,13 @@ static bool init_windowed_surface(WinShell *s) {
         tl_win_creating_hwnd = NULL;
         HWND hwnd = CreateWindowExW(
             ex_style,
-            L"BloodUiWindowClass",
+            g_wndclass_name,
             wtitle,
             style,
             CW_USEDEFAULT, CW_USEDEFAULT,
             wr.right - wr.left,
             wr.bottom - wr.top,
-            NULL, NULL, GetModuleHandleW(NULL), s
+            NULL, NULL, g_wndclass_hinst, s
         );
         if (!hwnd) {
             tl_win_creating_hwnd = NULL;
@@ -1928,6 +2031,7 @@ static bool init_windowed_surface(WinShell *s) {
     }
 
     if (dcomp_dev) (void)dcomp_dev->lpVtbl->Release(dcomp_dev);
+    if (!s->hwnd) win_wndclass_release();
     return false;
 }
 
@@ -1982,6 +2086,7 @@ static void destroy_shell(WinShell *s, bool save_png) {
     if (s->hwnd) {
         DestroyWindow(s->hwnd);
         s->hwnd = NULL;
+        win_wndclass_release();
     }
 
     if (s->wake_event) {

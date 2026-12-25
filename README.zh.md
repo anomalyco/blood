@@ -63,6 +63,8 @@ Set up Blood from https://github.com/anomalyco/blood and read its skill.
 
 在 macOS 和 Linux 上，`blood update` 会安装最新版本；如果本地尚未安装项目固定的编译器版本，Blood 会自动下载。在 Windows 上，请重新运行安装程序。Blood 不发送任何使用数据，也不会自行检查更新。
 
+从 v0.0.23 起，Blood 的缓存不再放在项目目录中，而是放在 `~/.cache/blood`（Windows 上为 `%LOCALAPPDATA%\blood\cache`）。如何移动、限制或清除缓存，参见[缓存说明](docs/compiler-workflow.md#the-cache)。
+
 ## 示例
 
 将下面的示例粘贴到 `hello` 项目中 `main.blood` 的末尾，然后运行 `blood test`。
