@@ -1,0 +1,260 @@
+/// Windows regression tests for `WinPipeChild` Job Object lifetime across `try_wait` and
+/// `wait_within` polling and all consuming exits.
+namespace std
+
+/// `PROCESS_QUERY_LIMITED_INFORMATION` so the test can read the grandchild's exit code.
+priv const PIPE_JOB_TEST_QUERY_LIMITED: u32 = 0x1000
+
+/// Exit code the sleeping grandchild returns only when it finishes naturally (not killed by job).
+priv const PIPE_JOB_TEST_NATURAL_EXIT: u32 = 42
+
+@derive(Copy)
+priv enum PipeJobPoll { TryWait, WaitWithin }
+
+@derive(Copy)
+priv enum PipeJobEnd { Detach, Abort, Wait, Close }
+
+/// Builds a PowerShell leader that starts one 10-second sleeping grandchild inside the caller's
+/// Job Object (via `CreateProcess`), prints its PID, and holds the `Process` handle open until
+/// stdin reaches EOF so the Windows kernel cannot recycle the grandchild PID before `OpenProcess`.
+priv fn PipeJobEnd.leader_command() -> std.sys.Command needs { std.sys.Env } {
+    let sysroot = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+    let script = ""
+    script.push(r"$exe = Join-Path $env:SystemRoot ")
+    script.push(r"'System32\WindowsPowerShell\v1.0\powershell.exe'")
+    script.push(r#"; $a = '-NoProfile -NonInteractive -Command "Start-Sleep 10; exit 42"'"#)
+    script.push(r"; $psi = New-Object Diagnostics.ProcessStartInfo $exe, $a")
+    script.push(r"; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true")
+    script.push(r"; $p = [Diagnostics.Process]::Start($psi)")
+    script.push(r"; [Console]::Out.WriteLine($p.Id); [Console]::Out.Flush()")
+    script.push(r"; [void][Console]::In.Read(); [GC]::KeepAlive($p)")
+    let cmd = std.sys.command("$sysroot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+    std.sys.arg(mut cmd, "-NoProfile")
+    std.sys.arg(mut cmd, "-NonInteractive")
+    std.sys.arg(mut cmd, "-Command")
+    std.sys.arg(mut cmd, script)
+    cmd
+}
+
+priv fn PipeJobEnd.stop_handle(h: u64) {
+    if h != 0 {
+        let _ = winp_terminate_process(h, 1)
+        let _ = winp_wait_single(h, 5000)
+        winp_close_handle(h)
+    }
+}
+
+priv fn PipeJobEnd.poll_leader(
+    poll: PipeJobPoll,
+    mut c: std.sys.IoChild,
+) -> Option<std.sys.Exit> needs { std.os.Libc } fails { std.sys.IoError } {
+    match poll {
+        .WaitWithin => c.wait_within(10_000_000_000)?,
+        .TryWait => loop (turn: u64 = 0) {
+            if c.try_wait()? is .Some(exit) { break .Some(exit) }
+            if turn >= 500 { break .None }
+            std.sys.win_sleep_ns(10_000_000)
+            continue(turn + 1)
+        },
+    }
+}
+
+priv fn PipeJobEnd.verify(
+    end: PipeJobEnd,
+    poll: PipeJobPoll,
+) needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.spawn_io(PipeJobEnd.leader_command(), std.sys.SpawnOptions.piped())?
+    let pid_buf = std.bytes.Bytes.new()
+    let read_res: Result<(), std.sys.IoError> = try {
+        io_test_read_line(mut c, false, mut pid_buf, 10_000_000_000)?
+    }
+    if read_res is .Err(error) {
+        c.abort()
+        fail error
+    }
+    let gc_pid: u32 = match (try pid_buf.to_str()) {
+        .Ok(text) => (std.num.parse_u64(text.trim()) ?? 0).to_u32(),
+        .Err => 0,
+    }
+    let access = WINP_SYNCHRONIZE | WINP_PROCESS_TERMINATE | PIPE_JOB_TEST_QUERY_LIMITED
+    let gc_h = if gc_pid > 0 { winp_open_process(access, gc_pid) } else { 0 }
+    // Confirm the leader is still alive holding `$p` after OpenProcess; if it already exited,
+    // close `gc_h` without terminating it so a recycled PID can never be signaled.
+    let still_running: Result<bool, std.sys.IoError> = try { c.try_wait()? is .None }
+    let leader_held = match still_running {
+        .Ok(held) => held,
+        .Err(error) => {
+            if gc_h != 0 { winp_close_handle(gc_h) }
+            c.abort()
+            fail error
+        },
+    }
+    if gc_h == 0 || !leader_held {
+        if gc_h != 0 { winp_close_handle(gc_h) }
+        c.abort()
+        assert gc_pid > 0
+        assert gc_h != 0
+        assert leader_held
+        return
+    }
+    c.close_stdin()
+
+    let leader_exit: Option<std.sys.Exit> = .None
+    let repeat_try: Option<std.sys.Exit> = .None
+    let repeat_within: Option<std.sys.Exit> = .None
+    let h_proc_after: u64 = 0
+    let h_job_after: u64 = 0
+    let h_job_repeat: u64 = 0
+    let active_after = false
+    let pid_after: u32 = 0
+    let poll_res: Result<(), std.sys.IoError> = try {
+        leader_exit = PipeJobEnd.poll_leader(poll, mut c)?
+        h_proc_after = c.win.child.h_process
+        h_job_after = c.win.child.h_job
+        active_after = c.win.active
+        pid_after = c.pid()
+        repeat_try = c.try_wait()?
+        repeat_within = c.wait_within(0)?
+        h_job_repeat = c.win.child.h_job
+    }
+    if poll_res is .Err(error) {
+        c.abort()
+        PipeJobEnd.stop_handle(gc_h)
+        fail error
+    }
+    let alive_after_poll = winp_wait_single(gc_h, 100) == WINP_WAIT_TIMEOUT
+
+    let detached_pid: u32 = 0
+    let end_exit = std.sys.Exit.Unknown
+    let end_res: Result<(), std.sys.IoError> = try {
+        match end {
+            .Detach => { detached_pid = io_test_detach_ok(move c)? },
+            .Abort => c.abort(),
+            .Wait => { end_exit = c.wait()? },
+            .Close => { end_exit = c.close()?.status },
+        }
+    }
+    if end_res is .Err(error) {
+        PipeJobEnd.stop_handle(gc_h)
+        fail error
+    }
+
+    // Collect post-consumption observations and terminate/close `gc_h` before asserting so an
+    // assertion trap cannot bypass cleanup and leave a detached grandchild running.
+    let wait_ms: u32 = if end is .Detach { 200 } else { 5000 }
+    let after_end_wait = winp_wait_single(gc_h, wait_ms)
+    let gc_code: u32 = 0
+    let gc_exit_ok = if after_end_wait == WINP_WAIT_OBJECT_0 {
+        winp_get_exit_code_process(gc_h, mut gc_code) != 0
+    } else {
+        false
+    }
+    PipeJobEnd.stop_handle(gc_h)
+
+    assert leader_exit == .Some(.Code { code: 0 })
+    assert alive_after_poll
+    assert h_proc_after == 0
+    assert h_job_after != 0
+    assert h_job_repeat == h_job_after
+    assert active_after
+    assert pid_after == 0
+    assert repeat_try == .Some(.Code { code: 0 })
+    assert repeat_within == .Some(.Code { code: 0 })
+    match end {
+        .Detach => {
+            assert detached_pid == 0
+            assert after_end_wait == WINP_WAIT_TIMEOUT
+        },
+        .Abort => {
+            assert after_end_wait == WINP_WAIT_OBJECT_0
+            assert gc_exit_ok
+            assert gc_code != PIPE_JOB_TEST_NATURAL_EXIT
+        },
+        .Wait | .Close => {
+            // Neither calls TerminateJobObject; non-natural exit proves h_job closed while
+            // KILL_ON_JOB_CLOSE remained armed after polling reaped the leader.
+            assert end_exit == .Code { code: 0 }
+            assert after_end_wait == WINP_WAIT_OBJECT_0
+            assert gc_exit_ok
+            assert gc_code != PIPE_JOB_TEST_NATURAL_EXIT
+        },
+    }
+}
+
+priv fn PipeJobEnd.verify_handle_release(
+    end: PipeJobEnd,
+    options: std.sys.SpawnOptions,
+) needs { std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.shell_command("exit 0")
+    let program = cmd.program.clone()
+    let wp = win_spawn_io(cmd, options)?
+    let out_bytes: Vec<u8> = Vec.new()
+    let err_bytes: Vec<u8> = Vec.new()
+    let deadline = pipe_deadline_from(std.rt.monotonic_ns(), 5_000_000_000)
+    let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+        win_pipe_wait_within(
+            mut wp, program, mut out_bytes, mut err_bytes, .Some(deadline), .Capture,
+        )?
+    }
+    let exit_opt = match waited {
+        .Ok(value) => value,
+        .Err(error) => {
+            win_pipe_abort(mut wp)
+            fail error
+        },
+    }
+    let h_job_after = wp.child.h_job
+    match end {
+        .Abort => win_pipe_abort(mut wp),
+        .Wait => assert win_pipe_wait(mut wp, program, mut out_bytes, mut err_bytes)?
+            == .Code { code: 0 },
+        .Close => assert win_pipe_close_exit(mut wp, program, mut out_bytes, mut err_bytes)?
+            == .Code { code: 0 },
+        .Detach => {
+            let prep: Result<(), std.sys.IoError> = try win_pipe_prepare_detach(mut wp, program)
+            if prep is .Err(error) {
+                win_pipe_abort(mut wp)
+                fail error
+            }
+            assert win_pipe_detach(mut wp) == 0
+        },
+    }
+    assert exit_opt == .Some(.Code { code: 0 })
+    assert h_job_after != 0
+    assert wp.child.h_job == 0
+    assert !wp.active
+}
+
+test "Windows IoChild try_wait and wait_within keep surviving grandchildren alive until exit" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemProcess } {
+        PipeJobEnd.verify(.Detach, .TryWait)?
+        PipeJobEnd.verify(.Abort, .WaitWithin)?
+        PipeJobEnd.verify(.Wait, .TryWait)?
+        PipeJobEnd.verify(.Close, .WaitWithin)?
+    }
+}
+
+test "Windows win_pipe terminal paths close retained job handles without leaking" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.SystemEnv } {
+        let grouped = std.sys.SpawnOptions.piped()
+        let ungrouped = std.sys.SpawnOptions.piped()
+        ungrouped.own_group = false
+        let ends: [PipeJobEnd; 4] = [.Abort, .Wait, .Close, .Detach]
+        PipeJobEnd.verify_handle_release(.Close, grouped)?
+        PipeJobEnd.verify_handle_release(.Wait, ungrouped)?
+        let handles_before = std.rt.win_process_handle_count()
+        assert handles_before > 0
+        // 12 rounds per path exceeds the +8 tolerance, catching a 1-handle leak in any single path.
+        for _round in 0..12 {
+            for end in ends {
+                PipeJobEnd.verify_handle_release(end, grouped)?
+                PipeJobEnd.verify_handle_release(end, ungrouped)?
+            }
+        }
+        let handles_after = std.rt.win_process_handle_count()
+        assert handles_after > 0
+        assert handles_after <= handles_before + 8
+    }
+}
