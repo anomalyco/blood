@@ -511,6 +511,7 @@ priv enum ScNetStep {
     Data { text: str },
     Eagain,
     Eintr,
+    TimedOut,
     Eof,
 }
 
@@ -774,6 +775,7 @@ priv layer ScMockNet: std.sys.Net needs { ScNetCtrl, std.sys.Clock } {
             ScNetStep.Eof => 0u64,
             ScNetStep.Eagain => fail std.sys.io_of(std.os.EAGAIN, "mock recv eagain"),
             ScNetStep.Eintr => fail std.sys.io_of(std.os.EINTR, "mock recv eintr"),
+            ScNetStep.TimedOut => fail std.sys.io_of(std.os.ETIMEDOUT, "mock recv etimedout"),
             ScNetStep.Data { text } => {
                 into.push_str(text)
                 text.len
@@ -1150,7 +1152,7 @@ test "stream client enforces connect header idle and total deadlines and closes 
             }
             assert hdr_to && ScTlsCtrl.stats().1 == 1u64
 
-            // 3. Idle body read timeout maps to TimeoutPhase.Idle and closes TLS stream.
+            // 3. Idle body read timeout maps to TimeoutPhase.Idle and leaves TLS stream open until close.
             ScTlsCtrl.reset()
             ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
             std.sys.Clock.Test.reset()
@@ -1167,8 +1169,9 @@ test "stream client enforces connect header idle and total deadlines and closes 
                 } catch {
                     err => sc_is_timeout(err, TimeoutPhase.Idle),
                 }
-                assert idle_to && si.is_closed() && ScTlsCtrl.stats().1 == 1u64
+                assert idle_to && !si.is_closed() && !si.is_done() && ScTlsCtrl.stats().1 == 0u64
             }
+            assert ScTlsCtrl.stats().1 == 1u64
 
             // 4. Total deadline tighter than idle maps to TimeoutPhase.Total.
             ScTlsCtrl.reset()
@@ -1804,6 +1807,7 @@ priv layer ScHookNet: std.sys.Net needs { ScNetCtrl, ScHookCtrl } {
             ScNetStep.Eof => 0u64,
             ScNetStep.Eagain => fail std.sys.io_of(std.os.EAGAIN, "mock recv eagain"),
             ScNetStep.Eintr => fail std.sys.io_of(std.os.EINTR, "mock recv eintr"),
+            ScNetStep.TimedOut => fail std.sys.io_of(std.os.ETIMEDOUT, "mock recv etimedout"),
             ScNetStep.Data { text } => { into.push_str(text); text.len },
         }
     }
@@ -4038,6 +4042,77 @@ test "stream client splits remaining connect deadline across IPv4 addresses" {
                 Option.None => false,
             }
             assert total_to && ScNetCtrl.connect_timeouts_ns() == [50u64 * ms, 50u64 * ms]
+        }
+    }
+}
+
+test "stream client resumes next_chunk and next_sse after idle timeout and closes on for_each_sse or ETIMEDOUT" {
+    let idle_to = ClientTimeout { connect_ms: 0, headers_ms: 500, total_ms: 0, idle_ms: 20 }
+    let https_req = ClientRequest.get("https://api.example.test/events").with_timeout(idle_to)
+    let http_req = ClientRequest.get("http://api.example.test/events").with_timeout(idle_to)
+    let (step_15ms, step_0) = (std.time.nanos(15_000_000), std.time.nanos(0))
+    provide { ScTlsCtrlMem, ScNetCtrlMem, std.sys.Clock.Test } {
+        provide { ScMockTls, ScMockNet, ScMockPoll, ScMockLookup } {
+            // 1. TLS next_chunk resumes across a split chunk-size line after TimeoutPhase.Idle.
+            ScTlsCtrl.reset(); std.sys.Clock.Test.reset(); std.sys.Clock.Test.set_step(step_0)
+            ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r")
+            {
+                let s = HttpStream.open_tls(ScTlsCtrl.mint_open(), https_req, StreamConfig.default())?; defer HttpStream.close(move s)
+                std.sys.Clock.Test.set_step(step_15ms)
+                assert (try { let _ = s.next_chunk()?; false } catch { err => sc_is_timeout(err, .Idle) })
+                assert !s.is_closed() && !s.is_done() && ScTlsCtrl.stats().1 == 0
+                std.sys.Clock.Test.set_step(step_0); ScTlsCtrl.push_str("\nhello\r\n0\r\n\r\n")
+                assert sc_chunk_str(s.next_chunk()?) == "hello" && s.is_closed() && s.is_done() && ScTlsCtrl.stats().1 == 1
+            }
+            // 2. Plain-TCP next_chunk stays open across EAGAIN + idle timeout, then resumes and closes once.
+            ScNetCtrl.reset(); std.sys.Clock.Test.reset(); std.sys.Clock.Test.set_step(step_0)
+            ScNetCtrl.push_recv(.Data { text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" }); ScNetCtrl.push_recv(.Eagain)
+            {
+                let s = HttpStream.open_fd(std.os.from_raw(205i32), http_req, StreamConfig.default())?; defer HttpStream.close(move s)
+                std.sys.Clock.Test.set_step(step_15ms)
+                assert (try { let _ = s.next_chunk()?; false } catch { err => sc_is_timeout(err, .Idle) })
+                assert !s.is_closed() && !s.is_done() && ScNetCtrl.counts().1 == 0
+                std.sys.Clock.Test.set_step(step_0); ScNetCtrl.push_recv(.Data { text: "2\r\nok\r\n0\r\n\r\n" })
+                assert sc_chunk_str(s.next_chunk()?) == "ok" && s.is_closed() && s.is_done() && ScNetCtrl.counts().1 == 1
+            }
+            // 3. Fatal non-blocking recv ETIMEDOUT maps to Transport and closes (even with idle_ms == 0).
+            ScNetCtrl.reset(); std.sys.Clock.Test.reset(); std.sys.Clock.Test.set_step(step_0)
+            ScNetCtrl.push_recv(.Data { text: "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" }); ScNetCtrl.push_recv(.TimedOut)
+            let no_idle = ClientRequest.get("http://api.example.test/events").with_timeout(ClientTimeout { connect_ms: 0, headers_ms: 0, total_ms: 0, idle_ms: 0 })
+            {
+                let s = HttpStream.open_fd(std.os.from_raw(206i32), no_idle, StreamConfig.default())?; defer HttpStream.close(move s)
+                assert (try { let _ = s.next_chunk()?; false } catch { err => sc_is_transport(err) })
+                assert s.is_closed() && s.is_done() && ScNetCtrl.counts().1 == 1
+            }
+            // 4. next_sse preserves caller-owned SseParser state across a mid-event idle timeout.
+            ScTlsCtrl.reset(); std.sys.Clock.Test.reset(); std.sys.Clock.Test.set_step(step_0)
+            ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nid: 9\ndata: hel")
+            {
+                let s = HttpStream.open_tls(ScTlsCtrl.mint_open(), https_req, StreamConfig.default())?; defer HttpStream.close(move s)
+                let parser = SseParser.new(); std.sys.Clock.Test.set_step(step_15ms)
+                assert (try { let _ = s.next_sse(mut parser)?; false } catch { err => sc_is_timeout(err, .Idle) })
+                assert !s.is_closed() && !s.is_done() && ScTlsCtrl.stats().1 == 0
+                std.sys.Clock.Test.set_step(step_0); ScTlsCtrl.push_str("lo\n\n")
+                let .Some(ev) = s.next_sse(mut parser)? else { assert false; return }
+                assert ev.id == "9" && ev.data == "hello"
+            }
+            assert ScTlsCtrl.stats().1 == 1
+            // 5. for_each_sse and for_each_sse_with_cancel close on idle timeout (local SseParser is dropped).
+            for with_cancel in [false, true] {
+                ScTlsCtrl.reset(); std.sys.Clock.Test.reset(); std.sys.Clock.Test.set_step(step_0)
+                ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: hel")
+                let s = HttpStream.open_tls(ScTlsCtrl.mint_open(), https_req, StreamConfig.default())?; defer HttpStream.close(move s)
+                std.sys.Clock.Test.set_step(step_15ms)
+                let timed_out = if with_cancel {
+                    provide { std.tasks.Tasks.Deterministic } { scope {
+                        let tok = std.tasks.scope_token()
+                        try { s.for_each_sse_with_cancel(tok, { _ev => true })?; false } catch { err => sc_is_timeout(err, .Idle) }
+                    } }
+                } else {
+                    try { s.for_each_sse({ _ev => true })?; false } catch { err => sc_is_timeout(err, .Idle) }
+                }
+                assert timed_out && s.is_closed() && s.is_done() && ScTlsCtrl.stats().1 == 1
+            }
         }
     }
 }
