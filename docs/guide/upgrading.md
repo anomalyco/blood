@@ -1,6 +1,6 @@
 # Upgrading Blood
 
-Pre-alpha; no backward compatibility before 1.0. Order: compiler, notes, lockfile, rewrites, checks (run `.Rename`/`.Note` before bumping; see 4).
+Pre-alpha; no backward compatibility before 1.0. Order: compiler, notes, lockfile, rewrites, checks (see 4 for `--to` vs `RULES.blood`).
 
 ## 1. Compiler and pin
 
@@ -19,8 +19,8 @@ Archives ship migrations and a stamped skill (also GitHub Release assets: `UPGRA
 
 | Platform | Default root | Migrations | Skill |
 |---|---|---|---|
-| Linux/macOS | `~/.blood/toolchains/v<X.Y.Z>/` | `share/migrations/{UPGRADE.md,api-diff.txt}` | `share/skill/` |
-| Windows | `%LOCALAPPDATA%\Programs\Blood\` | `share/blood/migrations/{UPGRADE.md,api-diff.txt}` | `share/blood/skill/` |
+| Linux/macOS | `~/.blood/toolchains/v<X.Y.Z>/` | `share/migrations/{UPGRADE.md,api-diff.txt,to-*.blood}` | `share/skill/` |
+| Windows | `%LOCALAPPDATA%\Programs\Blood\` | `share/blood/migrations/{UPGRADE.md,api-diff.txt,to-*.blood}` | `share/blood/skill/` |
 
 Read `UPGRADE.md` and `api-diff.txt` first. Skill dir: `SKILL.md`, `references/`, `examples/`, `std.sig`, `pkg.sig`, `.version`; refresh local copies.
 
@@ -38,12 +38,13 @@ blood pkg fetch # fetch and verify existing package.lock
 
 ```sh
 blood rewrite --list # built-in passes (standalone; --json ok)
-blood rewrite --pass NAME [--apply] [--in DIR]... # preview diff by default
-blood rewrite RULES.blood [--apply] [--in DIR]... # declarative Migration file
+blood rewrite --to X.Y.Z [--from A.B.C] [--apply] # bundled (from, to]; stops at bridge
+blood rewrite --pass NAME [--apply] [--in DIR]... # preview by default
+blood rewrite RULES.blood [--from A.B.C] [--apply] # Migration file
 ```
 
-- `--pass`/`RULES.blood`: Linux/macOS live filesystem only (Windows exits 2, even preview); repeatable relative `--in DIR`; `--json` ok. `--list` rejects other rewrite flags.
-- `--pass` and pass-only `RULES.blood` fail closed per file on syntax errors (under `--apply`, earlier edits stay written).
+- `--to`/`--pass`/`RULES.blood`: Linux/macOS live fs only (Windows exits 2); repeatable relative `--in DIR`; `--json` ok. `--list` rejects other flags.
+- `--pass` and pass-only `RULES.blood` commit per file (earlier edits stay on error); `--to` commits in one batch and bumps an existing `toolchain:` pin (skipped with `--in`; unpinned needs `--from`).
 - `--apply` needs a clean Git tree (untracked counts; commit prior edits or pass `--allow-dirty`; one untracked `RULES.blood` is allowed).
 
 Idempotent passes:
@@ -58,7 +59,7 @@ Idempotent passes:
 
 **Do not run `flip-visibility` yet:** reserved one-shot, non-idempotent cutover for private-by-default (adds `pub` as above, deletes `priv` on those items/fields). Never run early or twice.
 
-`RULES.blood` (`Migration` data; `schema_version` defaults to `1`; optional `origin` on `.Rename`/`.Note`: `.Std`, `.Blood`, `.Workspace`, `.Git`):
+`Migration` (`schema_version` default `1`; optional `to`, `bridge`, `.Pass.from_before`, `origin`: `.Std`/`.Blood`/`.Workspace`/`.Git`):
 
 ```text
 Migration { rules: [
@@ -68,8 +69,8 @@ Migration { rules: [
 ] }
 ```
 
-- `.Rename`/`.Note` match currently staged public symbols and silently skip absent ones: run while old symbols exist (before steps 1 and 3 for `.Std`/`.Blood`; before step 3 for `.Git`). `.Rename` re-stages in memory (blocked moves exit 1, nothing written); `.Pass` runs after `.Rename` without re-staging.
-- Not shipped: top-level `to:`, `.Replace`, `--to`. Dot-calls (`x.method()`) are not rewritten: they block unpaired local moves and emit notes on external/merge rules (same-name paired owner+companion moves stay allowed).
+- `RULES.blood` matches staged public symbols (skips absent; run before bumping). `--to` also overlays removed external symbols. `.Rename` re-stages in memory (blocked: exit 1, nothing written); `.Pass` runs after `.Rename`.
+- Not shipped: `.Replace`. Dot-calls (`x.method()`) are not rewritten (block unpaired local moves; note external/merge; paired owner+companion allowed).
 
 ## 5. `blood lint --fix` and verify
 
