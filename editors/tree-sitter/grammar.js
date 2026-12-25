@@ -80,7 +80,7 @@ module.exports = grammar({
     [$._postfix, $.construct_expr],
     // The `<` fork: after a postfix expression, `<` can start a binary
     // comparison or type arguments (generic call / applied member / construct
-    // head). prec.dynamic(1) on the type-args rules breaks ties only when both
+    // head). Positive prec.dynamic on the type-args rules breaks ties only when both
     // parses complete (e.g. `a<b>(c)` vs `(a<b)>(c)`).
     [$._expr, $.generic_call_expr, $.applied_member_expr, $.applied_head],
     // `[x for y in z]`: the element comma is optional, so `for` can continue
@@ -96,6 +96,10 @@ module.exports = grammar({
     // Additional contextual words allowed in `_ident` (compiler/syntax/parse_words.blood).
     [$.assert_expr, $._ident],
     [$.view_type, $._binder, $._ident],
+    [$._view_atom_type, $.view_type, $._ident],
+    [$._view_atom_type, $._view_type_nfa, $._ident],
+    [$.view_type, $._ident],
+    [$._binder, $._ident],
     [$.path_segment, $.block_params],
     [$.quote_open, $._ident],
     [$._type_non_tuple_atom, $.view_type],
@@ -300,7 +304,7 @@ module.exports = grammar({
         seq('prop', field('name', $.string), optional($.parameters), optional(seq('where', field('guard', $._expr)))),
       ),
       optional(seq('provide', $._provide_list)),
-      field('body', $.block),
+      field('body', alias($._header_block, $.block)),
     ),
 
     service_item: $ => seq(
@@ -423,7 +427,6 @@ module.exports = grammar({
     // `view |A| -> B`, `view ||`, `view (mut A) -> B`) stay inside `view`.
     // The `*_nfa` variants suppress unenclosed trailing `=>` in brace-closure
     // parameter and return types while enclosed `(...)`/`[...]`/`<...>` stay on `_type`.
-    // Keep `scan_type_until` in src/scanner.c in sync when extending type syntax.
     _type_non_tuple_atom: $ => choice(
       $.type_path,
       $.scalar_type,
@@ -452,13 +455,16 @@ module.exports = grammar({
       $.fn_type,
     ))),
 
-    _view_type_nfa: $ => prec.right(seq('view', choice(
+    // Dynamic +1 keeps `(x: view A)` as one `view_type` binder without
+    // penalizing `view` as an expression identifier in `a < view[i] || view[j] > .d`
+    // (`type_arguments` uses `_type`, never `_type_nfa`).
+    _view_type_nfa: $ => prec.dynamic(1, prec.right(seq('view', choice(
       $._type_atom_base,
       alias($._view_type_nfa, $.view_type),
       alias($._closure_type_nfa, $.closure_type),
       alias($._pipe_closure_type_nfa, $.pipe_closure_type),
       alias($._fn_type_nfa, $.fn_type),
-    ))),
+    )))),
 
     dyn_type: $ => seq('dyn', $.type_path),
 
@@ -527,9 +533,10 @@ module.exports = grammar({
         '->',
         $._closure_return,
       )),
-      // Negative dynamic precedence so `a < b || c > (d)` keeps `binary_expr` (0)
-      // over `generic_call_expr` / `applied_member_expr` (1 + -2 = -1) when both parse.
-      prec.dynamic(-2, seq(
+      // Negative dynamic precedence so `a < b || c > (d)` and `a < b || c > .d`
+      // keep `binary_expr` (0) over `generic_call_expr` / `applied_head`
+      // (1 + -3 = -2) and `applied_member_expr` (2 + -3 = -1) when both parse.
+      prec.dynamic(-3, seq(
         $._pipe_type_params,
         optional(alias($._closure_from_clause, $.from_clause)),
         optional($.fails_clause),
@@ -542,7 +549,7 @@ module.exports = grammar({
         '->',
         $._closure_return_nfa,
       )),
-      prec.dynamic(-2, seq(
+      prec.dynamic(-3, seq(
         $._pipe_type_params,
         optional(alias($._closure_from_clause, $.from_clause)),
         optional($.fails_clause),
@@ -716,7 +723,10 @@ module.exports = grammar({
 
     _arg_list: $ => seq('(', repeat(seq($.argument, optional(','))), ')'),
 
-    applied_member_expr: $ => prec.dynamic(1, seq(
+    // Dynamic precedence 2 so `Mod<T>.run { x => x }` (2 + -1 = +1) still beats
+    // `((Mod < T) > .run)` plus a separate block (0), while an enclosing header
+    // block keeps priority (+2 > +1).
+    applied_member_expr: $ => prec.dynamic(2, seq(
       field('object', $._postfix),
       $.type_arguments,
       alias($._member_dot, '.'),
@@ -728,7 +738,7 @@ module.exports = grammar({
       $._block_tail,
     ),
 
-    // Header-followed blocks (`if`, `while`, `for`, `fn`, `scope`, `fork`, `quote`)
+    // Header-followed blocks (`if`, `while`, `for`, `fn`, `prop`, `scope`, `fork`, `quote`)
     // also accept `NO_NL_CLOSURE_LBRACE` so a closure-shaped body following a
     // condition or clause (e.g. `if x.ok { a => 1 }`) stays attached to its
     // enclosing construct instead of turning into a trailing-closure call.
@@ -744,13 +754,19 @@ module.exports = grammar({
     // Negative dynamic precedence keeps enclosing header/contextual-head blocks
     // ahead of paren-less calls, and prefers `member_expr` (-1) over `path` (-2)
     // so dotted calls keep the same callee shape as `x.with() { ... }`.
+    // `applied_head` is not in `_expr` or `_postfix`, so it cannot steal a
+    // header block and stays at 0 to keep its +1 edge over `(f < T) > { ... }`.
     call_block_expr: $ => choice(
       seq(
         field('function', choice($.call_expr, $.generic_call_expr)),
         field('body', alias($._header_block, $.block)),
       ),
+      seq(
+        field('function', $.applied_head),
+        field('body', alias($._closure_block, $.block)),
+      ),
       prec.dynamic(-1, seq(
-        field('function', choice($.member_expr, $.applied_member_expr, $.applied_head)),
+        field('function', choice($.member_expr, $.applied_member_expr)),
         field('body', alias($._closure_block, $.block)),
       )),
       prec.dynamic(-2, seq(
@@ -1122,7 +1138,6 @@ module.exports = grammar({
     // =====================================================================
 
     // Contextual words accepted as plain identifiers (compiler/syntax/parse_words.blood).
-    // Keep `is_hard_keyword` in src/scanner.c in sync with hard keywords excluded here.
     // Most stay at prec(-1) so the keyword form wins without a GLR fork when followed
     // by its construct; words still used as variables before `{`, `(`, or uncomma'd
     // match arms stay at default precedence with explicit `conflicts:` entries above.
@@ -1132,11 +1147,11 @@ module.exports = grammar({
         'pub', 'prop', 'default', 'bundle', 'shareable',
         'extern', 'service', 'layer', 'trait', 'impl', 'type', 'linear',
         'is', 'as', 'in', 'where', 'from', 'needs', 'fails', 'catch',
-        'defer', 'errdefer', 'view', 'dyn',
+        'defer', 'errdefer', 'dyn',
         'fail', 'try', 'provide',
       ), $.identifier)),
       alias(choice(
-        'assert',
+        'assert', 'view',
         'scope', 'fork', 'all', 'race', 'race_ok', 'with_timeout', 'quote',
       ), $.identifier),
     ),
