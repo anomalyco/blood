@@ -120,11 +120,49 @@ priv fn win_overlapped_aux_handle(pin: WinFdPin) -> u64 {
     }
 }
 
+/// Resolves a failed (`ok == 0`) overlapped Win32 call backed by a caller-owned stack `OVERLAPPED`
+/// at `ov_addr`, returning transferred bytes or the raw Win32 error code.
+priv fn win_overlapped_finish_pending(handle: u64, ov_addr: u64) -> Result<u32, u32> {
+    if std.os.target() is .Windows {
+        let err = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        if err != WIN_ERR_IO_PENDING {
+            return .Err(err)
+        }
+        let ov_ptr = std.rt.win_opt_ptr(ov_addr)
+        let got: u32 = 0
+        let wait_ok = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.get_overlapped_result(handle, ov_ptr, mut got, 1)
+        }
+        if wait_ok != 0 {
+            return .Ok(got)
+        }
+        let wait_err = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        // EOF means the IRP already completed; skip `CancelIoEx`.
+        if wait_err == WIN_ERR_HANDLE_EOF {
+            return .Err(wait_err)
+        }
+        // Cancel and drain before returning so stack `ov` and any caller buffer never dangle if
+        // `GetOverlappedResult` failed abnormally while the IRP was still pending. Return success
+        // when the drain succeeds so callers stay synchronized if the IRP finished before
+        // `CancelIoEx` took effect.
+        let drain_got: u32 = 0
+        let drain_ok = provide { std.rt.WinKernelSys } {
+            let _ = std.rt.WinKernelSys.cancel_io_ex(handle, ov_ptr)
+            std.rt.WinKernelSys.get_overlapped_result(handle, ov_ptr, mut drain_got, 1)
+        }
+        if drain_ok != 0 {
+            return .Ok(drain_got)
+        }
+        .Err(wait_err)
+    } else {
+        .Err(WIN_ERR_CALL_NOT_IMPLEMENTED)
+    }
+}
+
 /// Completes an overlapped `ReadFile` or `WriteFile` on `aux_h` backed by a caller-owned stack
 /// `OVERLAPPED` at `ov_addr`. When `allow_eof` is `true`, maps `ERROR_HANDLE_EOF` to `0`.
-/// If waiting on `ERROR_IO_PENDING` fails abnormally, issues `CancelIoEx` and a blocking
-/// `GetOverlappedResult` drain before failing so the caller's stack `ov` and I/O buffer never
-/// dangle under in-flight DMA.
+/// If waiting on `ERROR_IO_PENDING` fails abnormally, cancels and drains via
+/// [[win_overlapped_finish_pending]] before returning so `ov` and the I/O buffer never dangle.
 priv fn win_overlapped_complete(aux_h: u64, ov_addr: u64, ok: i32, allow_eof: bool) -> u64 fails { std.os.Errno } {
     if std.os.target() is .Windows {
         if ok != 0 {
@@ -141,33 +179,15 @@ priv fn win_overlapped_complete(aux_h: u64, ov_addr: u64, ok: i32, allow_eof: bo
             }
             fail std.os.Errno { code: std.sys.win32_error_to_errno(gor_err) }
         }
-        let err: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
-        if err == WIN_ERR_IO_PENDING {
-            let async_got: u32 = 0u32
-            let wait_ok: i32 = provide { std.rt.WinKernelSys } {
-                std.rt.WinKernelSys.get_overlapped_result(aux_h, std.rt.win_opt_ptr(ov_addr), mut async_got, 1i32)
-            }
-            if wait_ok != 0 {
-                return async_got.to_u64()
-            }
-            let wait_err: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
-            if allow_eof && wait_err == WIN_ERR_HANDLE_EOF {
-                return 0u64
-            }
-            // Cancel and drain before returning so stack `ov` and `buf` never dangle under DMA
-            // if `GetOverlappedResult` failed abnormally while the IRP was still pending.
-            let drain_got: u32 = 0u32
-            provide { std.rt.WinKernelSys } {
-                let _ = std.rt.WinKernelSys.cancel_io_ex(aux_h, std.rt.win_opt_ptr(ov_addr))
-                let _ = std.rt.WinKernelSys.get_overlapped_result(aux_h, std.rt.win_opt_ptr(ov_addr), mut drain_got, 1i32);
-                ()
-            }
-            fail std.os.Errno { code: std.sys.win32_error_to_errno(wait_err) }
+        match win_overlapped_finish_pending(aux_h, ov_addr) {
+            .Ok(got) => got.to_u64(),
+            .Err(err) => {
+                if allow_eof && err == WIN_ERR_HANDLE_EOF {
+                    return 0
+                }
+                fail std.os.Errno { code: std.sys.win32_error_to_errno(err) }
+            },
         }
-        if allow_eof && err == WIN_ERR_HANDLE_EOF {
-            return 0u64
-        }
-        fail std.os.Errno { code: std.sys.win32_error_to_errno(err) }
     } else {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
@@ -547,17 +567,10 @@ priv enum WinFlockHold {
     Exclusive,
 }
 
-/// Wait policy for a whole-file `win_flock` acquire.
-@derive(Copy, Eq, Show)
-priv enum WinFlockPolicy {
-    Blocking,
-    NonBlocking,
-}
-
 /// Parsed whole-file `win_flock` request.
 @derive(Copy, Eq, Show)
 priv enum WinFlockRequest {
-    Lock { hold: WinFlockHold, policy: WinFlockPolicy },
+    Lock { hold: WinFlockHold, wait: std.rt.WinFlockWait },
     Unlock,
 }
 
@@ -567,9 +580,9 @@ priv enum WinFlockPlan {
     /// Descriptor already holds the requested mode; return without calling Win32.
     Keep,
     /// Descriptor holds no lock; call `LockFileEx` directly.
-    Acquire { hold: WinFlockHold, policy: WinFlockPolicy },
+    Acquire { hold: WinFlockHold, wait: std.rt.WinFlockWait },
     /// Descriptor holds the opposite mode; call `UnlockFileEx`, then `LockFileEx`.
-    Replace { hold: WinFlockHold, policy: WinFlockPolicy },
+    Replace { hold: WinFlockHold, wait: std.rt.WinFlockWait },
     /// Call `UnlockFileEx` (treating `ERROR_NOT_LOCKED` as already unlocked).
     Release,
 }
@@ -594,11 +607,11 @@ priv struct WinFlockOutcome {
 priv fn win_flock_plan(held: std.rt.WinFlockState, req: WinFlockRequest) -> WinFlockPlan {
     match (held, req) {
         (_, .Unlock) => .Release,
-        (.Unlocked, .Lock { hold, policy }) => .Acquire { hold, policy },
+        (.Unlocked, .Lock { hold, wait }) => .Acquire { hold, wait },
         (.Shared, .Lock { hold: .Shared, .. }) => .Keep,
         (.Exclusive, .Lock { hold: .Exclusive, .. }) => .Keep,
-        (.Shared, .Lock { hold: .Exclusive, policy }) => .Replace { hold: .Exclusive, policy },
-        (.Exclusive, .Lock { hold: .Shared, policy }) => .Replace { hold: .Shared, policy },
+        (.Shared, .Lock { hold: .Exclusive, wait }) => .Replace { hold: .Exclusive, wait },
+        (.Exclusive, .Lock { hold: .Shared, wait }) => .Replace { hold: .Shared, wait },
     }
 }
 
@@ -610,15 +623,15 @@ priv fn win_flock_hold_state(hold: WinFlockHold) -> std.rt.WinFlockState {
     }
 }
 
-/// Builds the Win32 `LockFileEx` flags for `(hold, policy)`.
-priv fn win_flock_flags(hold: WinFlockHold, policy: WinFlockPolicy) -> u32 {
+/// Builds the Win32 `LockFileEx` flags for `(hold, wait)`.
+priv fn win_flock_flags(hold: WinFlockHold, wait: std.rt.WinFlockWait) -> u32 {
     let excl = match hold {
         .Shared => 0,
         .Exclusive => WIN_LOCKFILE_EXCLUSIVE_LOCK,
     }
-    let nb = match policy {
-        .Blocking => 0,
-        .NonBlocking => WIN_LOCKFILE_FAIL_IMMEDIATELY,
+    let nb = match wait {
+        .Block => 0,
+        .TryOnly => WIN_LOCKFILE_FAIL_IMMEDIATELY,
     }
     excl | nb
 }
@@ -628,15 +641,30 @@ priv fn win_flock_sentinel_offset() -> u64 {
     (std.sys.WIN_LOCK_OFFSET_HI.to_u64() << 32) | std.sys.WIN_LOCK_OFFSET_LO.to_u64()
 }
 
-/// Builds a fresh zero-initialized `OVERLAPPED` positioned at `off`.
-priv fn win_flock_overlapped(off: u64) -> std.sys.WinOverlapped {
+/// Builds a fresh `OVERLAPPED` positioned at `off` with completion event `h_event`.
+priv fn win_flock_overlapped(off: u64, h_event: u64) -> std.sys.WinOverlapped {
     std.sys.WinOverlapped {
         internal: 0,
         internal_high: 0,
         offset_low: (off & 0xffff_ffff).to_u32(),
         offset_high: (off >> 32).to_u32(),
-        h_event: 0,
+        h_event,
     }
+}
+
+/// Returns the manual-reset event handle to pass to `LockFileEx` for `fd_flags`, or `ENOMEM` when
+/// an imported stdio descriptor cannot obtain one.
+priv fn win_flock_lock_event(fd_flags: u32) -> Result<u64, i32> {
+    // `std/sys/pal/win/fs/open.blood` opens all non-stdio `File` handles synchronously; only an
+    // imported stdio handle may carry `FILE_FLAG_OVERLAPPED` and return `ERROR_IO_PENDING`.
+    if (fd_flags & std.os.WIN_FD_FLAG_STDIO) == 0 {
+        return .Ok(0)
+    }
+    let ev = std.rt.win_fls_io_event()
+    if ev == 0 {
+        return .Err(std.os.ENOMEM)
+    }
+    .Ok(ev)
 }
 
 /// Maps a Win32 `LockFileEx` / `UnlockFileEx` error code to a POSIX `errno`.
@@ -648,40 +676,19 @@ priv fn win_flock_errno(gle: u32) -> i32 {
     }
 }
 
-/// Resolves a failed (`ok == 0`) `LockFileEx` / `UnlockFileEx` call, draining `ERROR_IO_PENDING`
-/// via `GetOverlappedResult` (and `CancelIoEx` on abnormal wait failure) so stack `ov` never
-/// outlives the frame even on an imported overlapped stdio handle. Returns `.None` on completion.
-priv fn win_flock_finish_err(handle: u64, ov_addr: u64) -> Option<u32> {
+/// Calls `LockFileEx` on `handle` for `[off, off + span)` with `flags` and `h_event`.
+priv fn win_flock_lock_raw(
+    handle: u64,
+    off: u64,
+    span: u64,
+    flags: u32,
+    h_event: u64,
+) -> Option<i32> {
     if std.os.target() is .Windows {
-        let gle = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
-        if gle != WIN_ERR_IO_PENDING {
-            return .Some(gle)
-        }
-        let ov_ptr = std.rt.win_opt_ptr(ov_addr)
-        let got: u32 = 0
-        let wait_ok = provide { std.rt.WinKernelSys } {
-            std.rt.WinKernelSys.get_overlapped_result(handle, ov_ptr, mut got, 1)
-        }
-        if wait_ok != 0 {
-            return .None
-        }
-        let wait_err = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
-        let drain_got: u32 = 0
-        provide { std.rt.WinKernelSys } {
-            let _ = std.rt.WinKernelSys.cancel_io_ex(handle, ov_ptr)
-            let _ = std.rt.WinKernelSys.get_overlapped_result(handle, ov_ptr, mut drain_got, 1)
-            ()
-        }
-        .Some(wait_err)
-    } else {
-        .Some(WIN_ERR_CALL_NOT_IMPLEMENTED)
-    }
-}
-
-/// Calls `LockFileEx` on `handle` for `[off, off + span)` with `flags`.
-priv fn win_flock_lock_raw(handle: u64, off: u64, span: u64, flags: u32) -> Option<i32> {
-    if std.os.target() is .Windows {
-        let ov = win_flock_overlapped(off)
+        // `LockFileEx` forwards `h_event` to `NtLockFile`, which resets a non-zero manual-reset
+        // event before dispatching the IRP and signals it on completion instead of relying on the
+        // shared `FILE_OBJECT` event (or requiring `SYNCHRONIZE` on `handle`).
+        let ov = win_flock_overlapped(off, h_event)
         let len_lo = (span & 0xffff_ffff).to_u32()
         let len_hi = (span >> 32).to_u32()
         let ok = provide { WinFsSys } {
@@ -691,11 +698,11 @@ priv fn win_flock_lock_raw(handle: u64, off: u64, span: u64, flags: u32) -> Opti
             return .None
         }
         let ov_addr = win_ov_addr(ov)
-        let err = win_flock_finish_err(handle, ov_addr)
+        let res = win_overlapped_finish_pending(handle, ov_addr)
         let _ = std.u64.black_box(ov_addr)
-        match err {
-            .None => .None,
-            .Some(gle) => .Some(win_flock_errno(gle)),
+        match res {
+            .Ok => .None,
+            .Err(gle) => .Some(win_flock_errno(gle)),
         }
     } else {
         .Some(std.os.ENOSYS)
@@ -710,7 +717,9 @@ priv fn win_flock_unlock_raw(
     missing: WinUnlockMissing,
 ) -> Option<i32> {
     if std.os.target() is .Windows {
-        let ov = win_flock_overlapped(off)
+        // Keep `h_event` zero: `UnlockFileEx` calls `NtUnlockFile`, which takes no event handle,
+        // so a non-zero `h_event` would never be signaled if `GetOverlappedResult` waited on it.
+        let ov = win_flock_overlapped(off, 0)
         let len_lo = (span & 0xffff_ffff).to_u32()
         let len_hi = (span >> 32).to_u32()
         let ok = provide { WinFsSys } {
@@ -720,11 +729,11 @@ priv fn win_flock_unlock_raw(
             return .None
         }
         let ov_addr = win_ov_addr(ov)
-        let err = win_flock_finish_err(handle, ov_addr)
+        let res = win_overlapped_finish_pending(handle, ov_addr)
         let _ = std.u64.black_box(ov_addr)
-        match err {
-            .None => .None,
-            .Some(gle) => {
+        match res {
+            .Ok => .None,
+            .Err(gle) => {
                 if missing is .Ignore && gle == WIN_ERR_NOT_LOCKED {
                     .None
                 } else {
@@ -742,9 +751,10 @@ priv fn win_flock_acquire_sentinel(
     handle: u64,
     off: u64,
     hold: WinFlockHold,
-    policy: WinFlockPolicy,
+    wait: std.rt.WinFlockWait,
+    h_event: u64,
 ) -> WinFlockOutcome {
-    match win_flock_lock_raw(handle, off, 1, win_flock_flags(hold, policy)) {
+    match win_flock_lock_raw(handle, off, 1, win_flock_flags(hold, wait), h_event) {
         .None => WinFlockOutcome { next: win_flock_hold_state(hold), errno: .None },
         .Some(code) => WinFlockOutcome { next: .Unlocked, errno: .Some(code) },
     }
@@ -753,6 +763,7 @@ priv fn win_flock_acquire_sentinel(
 /// Runs one whole-file lock transition without failing so the caller always releases the gate.
 priv fn win_flock_whole_run(
     handle: u64,
+    fd_flags: u32,
     held: std.rt.WinFlockState,
     req: WinFlockRequest,
 ) -> WinFlockOutcome {
@@ -763,10 +774,19 @@ priv fn win_flock_whole_run(
             .None => WinFlockOutcome { next: .Unlocked, errno: .None },
             .Some(code) => WinFlockOutcome { next: held, errno: .Some(code) },
         },
-        .Acquire { hold, policy } => win_flock_acquire_sentinel(handle, off, hold, policy),
-        .Replace { hold, policy } => match win_flock_unlock_raw(handle, off, 1, .Ignore) {
-            .Some(code) => WinFlockOutcome { next: held, errno: .Some(code) },
-            .None => win_flock_acquire_sentinel(handle, off, hold, policy),
+        .Acquire { hold, wait } => match win_flock_lock_event(fd_flags) {
+            .Err(code) => WinFlockOutcome { next: held, errno: .Some(code) },
+            .Ok(h_event) => win_flock_acquire_sentinel(handle, off, hold, wait, h_event),
+        },
+        .Replace { hold, wait } => {
+            // Obtain the event before unlocking so `ENOMEM` leaves the held lock intact.
+            match win_flock_lock_event(fd_flags) {
+                .Err(code) => WinFlockOutcome { next: held, errno: .Some(code) },
+                .Ok(h_event) => match win_flock_unlock_raw(handle, off, 1, .Ignore) {
+                    .Some(code) => WinFlockOutcome { next: held, errno: .Some(code) },
+                    .None => win_flock_acquire_sentinel(handle, off, hold, wait, h_event),
+                },
+            }
         },
     }
 }
@@ -774,8 +794,7 @@ priv fn win_flock_whole_run(
 /// Executes a whole-file `win_flock` request under `pin`'s per-slot transition gate.
 priv fn win_flock_whole(pin: WinFdPin, req: WinFlockRequest) fails { std.os.Errno } {
     let (wait, want): (std.rt.WinFlockWait, Option<std.rt.WinFlockState>) = match req {
-        .Lock { hold, policy: .Blocking } => (.Block, .Some(win_flock_hold_state(hold))),
-        .Lock { hold, policy: .NonBlocking } => (.TryOnly, .Some(win_flock_hold_state(hold))),
+        .Lock { hold, wait } => (wait, .Some(win_flock_hold_state(hold))),
         .Unlock => (.Block, .None),
     }
     let held = match win_fd_flock_begin(pin, wait, want) {
@@ -783,7 +802,7 @@ priv fn win_flock_whole(pin: WinFdPin, req: WinFlockRequest) fails { std.os.Errn
         .AlreadyHeld => return,
         .Busy => fail std.os.Errno { code: std.os.EAGAIN },
     }
-    let out = win_flock_whole_run(pin.handle, held, req)
+    let out = win_flock_whole_run(pin.handle, pin.flags, held, req)
     win_fd_flock_end(pin, out.next)
     if out.errno is .Some(code) {
         fail std.os.Errno { code }
@@ -825,24 +844,36 @@ pub fn std.rt.win_flock(raw: i32, mode: std.os.FlockMode) fails { std.os.Errno }
             fail std.os.Errno { code: std.os.EBADF }
         }
         match mode {
-            .Shared => win_flock_whole(pin, .Lock { hold: .Shared, policy: .Blocking })?,
-            .SharedNonBlocking => {
-                win_flock_whole(pin, .Lock { hold: .Shared, policy: .NonBlocking })?
-            },
-            .Exclusive => win_flock_whole(pin, .Lock { hold: .Exclusive, policy: .Blocking })?,
+            .Shared => win_flock_whole(pin, .Lock { hold: .Shared, wait: .Block })?,
+            .SharedNonBlocking => win_flock_whole(pin, .Lock { hold: .Shared, wait: .TryOnly })?,
+            .Exclusive => win_flock_whole(pin, .Lock { hold: .Exclusive, wait: .Block })?,
             .ExclusiveNonBlocking => {
-                win_flock_whole(pin, .Lock { hold: .Exclusive, policy: .NonBlocking })?
+                win_flock_whole(pin, .Lock { hold: .Exclusive, wait: .TryOnly })?
             },
             .Unlock => win_flock_whole(pin, .Unlock)?,
             .RangeShared { start, len } => {
                 win_flock_check_range(start, len)?
-                let err = win_flock_lock_raw(pin.handle, start, len, WIN_LOCKFILE_FAIL_IMMEDIATELY)
+                let h_event = match win_flock_lock_event(pin.flags) {
+                    .Ok(ev) => ev,
+                    .Err(code) => fail std.os.Errno { code },
+                }
+                let err = win_flock_lock_raw(
+                    pin.handle,
+                    start,
+                    len,
+                    WIN_LOCKFILE_FAIL_IMMEDIATELY,
+                    h_event,
+                )
                 if err is .Some(code) { fail std.os.Errno { code } }
             },
             .RangeExclusive { start, len } => {
                 win_flock_check_range(start, len)?
+                let h_event = match win_flock_lock_event(pin.flags) {
+                    .Ok(ev) => ev,
+                    .Err(code) => fail std.os.Errno { code },
+                }
                 let flags = WIN_LOCKFILE_EXCLUSIVE_LOCK | WIN_LOCKFILE_FAIL_IMMEDIATELY
-                let err = win_flock_lock_raw(pin.handle, start, len, flags)
+                let err = win_flock_lock_raw(pin.handle, start, len, flags, h_event)
                 if err is .Some(code) { fail std.os.Errno { code } }
             },
             .RangeTestExclusive { start, len } => {
