@@ -161,6 +161,14 @@ priv fn link_elf_lld_for_android_checked(raw_cc: str, resolved_cc: str) -> Andro
 
 /// Resolve the Android `ld.lld` choice once, reporting whether both the driver spelling and its
 /// resolved canonical executable are Clang drivers ([[link_cc_is_clang]]).
+///
+/// The Android `ld.lld` for `(raw_cc, resolved_cc)`: when `blood_cc` is empty and the raw
+/// `raw_cc` is a bare default spelling, use only the discovered `ndk_clang` (and return
+/// [[LinkLld.Absent]] without one, never falling back to a host `clang` on `path_env`);
+/// otherwise (non-empty `blood_cc`, explicit compiler path, or non-default bare name like
+/// `clang-23`) use `resolved_cc` directly. Explicit paths are checked directly and bare names
+/// are searched on `path_env`; `extra` and `pathext_env` apply on [[PathStyle.Windows]] through
+/// [[android_ndk_resolve_cc_in_path_with]] and [[android_ndk_sibling_lld_for]].
 priv fn link_elf_lld_for_android_choice_with(
     raw_cc: str,
     resolved_cc: str,
@@ -183,27 +191,6 @@ priv fn link_elf_lld_for_android_choice_with(
     let lld = android_ndk_sibling_lld_for(canon, style)
     let driver_is_clang = link_cc_is_clang(cc) && link_cc_is_clang(canon)
     AndroidLldChoice { lld, driver_is_clang }
-}
-
-/// The Android `ld.lld` for `(raw_cc, resolved_cc)`: when `blood_cc` is empty and the raw
-/// `raw_cc` is a bare default spelling, use only the discovered `ndk_clang` (and return
-/// [[LinkLld.Absent]] without one, never falling back to a host `clang` on `path_env`);
-/// otherwise (non-empty `blood_cc`, explicit compiler path, or non-default bare name like
-/// `clang-23`) use `resolved_cc` directly. Explicit paths are checked directly and bare names
-/// are searched on `path_env`; `extra` and `pathext_env` apply on [[PathStyle.Windows]] through
-/// [[android_ndk_resolve_cc_in_path_with]] and [[android_ndk_sibling_lld_for]].
-priv fn link_elf_lld_for_android_with(
-    raw_cc: str,
-    resolved_cc: str,
-    blood_cc: str,
-    ndk_clang: Option<str>,
-    path_env: str,
-    pathext_env: str,
-    extra: Vec<str>,
-    style: PathStyle,
-) -> LinkLld needs { std.os.Libc } {
-    let choice = link_elf_lld_for_android_choice_with(raw_cc, resolved_cc, blood_cc, ndk_clang, path_env, pathext_env, extra, style)
-    choice.lld
 }
 
 /// Lowercased program basename after the last `/` or `\`, with at most one optional ASCII
@@ -1271,19 +1258,72 @@ priv fn link_path_has_sep_for(path: str, style: PathStyle) -> bool {
     }
 }
 
-/// Inherited environment with `CLANG_NO_DEFAULT_CONFIG=1` forced (replacing any prior
-/// ASCII-case-insensitive entry) so implicit driver-adjacent, user, or system `*.cfg` files
-/// cannot inject an unmodeled `--ld-path=` or `-fuse-ld=` into Clang links or linker probes.
-priv fn link_no_default_config_env() -> Vec<str> needs { std.os.Libc } {
-    let inherited = provide { std.sys.ProcSys } { std.sys.inherited_env() }
-    let out: Vec<str> = Vec.with_capacity(inherited.len() + 1u64)
-    for e in move inherited {
-        if !ascii_starts_with_ignore_case(e, "CLANG_NO_DEFAULT_CONFIG=") {
-            out.push(move e)
-        }
+/// Whether a `-print-prog-name=` probe also passes `-v` and rejects an active Clang default
+/// configuration file (`Configuration file: ...`).
+@derive(Copy)
+priv enum LinkDefaultConfigPolicy { Allow, RejectActive }
+
+/// Run a bounded probe command (using the caller's `timeout_ns`) and return its raw output only on exit 0 without
+/// truncation. (`timed_out` is only set alongside `truncated`; otherwise `run_bytes` raises
+/// `IoKind.TimedOut`.)
+priv fn run_probe_bytes(cmd: std.sys.Command) -> Option<std.sys.BytesOutput> needs { std.os.Libc } {
+    let out: std.sys.BytesOutput = provide { std.sys.SystemProcess } {
+        try { std.sys.run_bytes(cmd, LINK_PROG_NAME_MAX_BYTES)? } catch { std.sys.IoError { .. } => return .None }
     }
-    out.push("CLANG_NO_DEFAULT_CONFIG=1")
-    out
+    if out.truncated || exit_code(out.status) != 0 { return .None }
+    .Some(out)
+}
+
+/// Whether Clang `-v` or `--version` output reports an active default configuration file.
+priv fn link_output_has_config_file(text: str) -> bool {
+    text.starts_with("Configuration file:") || text.contains("\nConfiguration file:")
+}
+
+/// Whether `cc_prog` (with optional `target_flag`) reports no active default configuration
+/// file under `--version`. Fails closed on spawn failure, timeout, truncation, non-zero exit,
+/// or invalid UTF-8 on either stream.
+priv fn link_clang_has_no_default_config(cc_prog: str, target_flag: str) -> bool needs { std.os.Libc } {
+    let cmd = std.sys.command(cc_prog)
+    cmd.timeout_ns = CLANG_PROBE_TIMEOUT_NS
+    if target_flag != "" { std.sys.arg(mut cmd, target_flag) }
+    std.sys.arg(mut cmd, "--version")
+    let .Some(out) = run_probe_bytes(cmd) else { return false }
+    let .Some(stdout_text) = (try std.bytes.to_str(out.stdout.view_of())).ok() else { return false }
+    let .Some(stderr_text) = (try std.bytes.to_str(out.stderr.view_of())).ok() else { return false }
+    !link_output_has_config_file(stdout_text) && !link_output_has_config_file(stderr_text)
+}
+
+/// Query `cc_prog [target_flag] -print-prog-name=<name>` with bounded raw capture (64 KiB):
+/// rejects truncation, non-zero exit, invalid UTF-8, embedded CR/LF/NUL, and output without
+/// a directory separator for `style`, stripping at most one trailing `\r\n` or `\n` while
+/// preserving all other whitespace. Under `.RejectActive`, also passes `-v` and fails closed
+/// when stderr is invalid UTF-8 or reports a `Configuration file:` line.
+priv fn link_print_prog_name(
+    cc_prog: str, target_flag: str, name: str, style: PathStyle, cfg_policy: LinkDefaultConfigPolicy,
+) -> Option<str> needs { std.os.Libc } {
+    let cmd = std.sys.command(cc_prog)
+    cmd.timeout_ns = CLANG_PROBE_TIMEOUT_NS
+    if target_flag != "" { std.sys.arg(mut cmd, target_flag) }
+    std.sys.arg(mut cmd, "-print-prog-name=$name")
+    if cfg_policy is .RejectActive { std.sys.arg(mut cmd, "-v") }
+    let .Some(out) = run_probe_bytes(cmd) else { return .None }
+    if cfg_policy is .RejectActive {
+        let .Some(err) = (try std.bytes.to_str(out.stderr.view_of())).ok() else { return .None }
+        if link_output_has_config_file(err) { return .None }
+    }
+    let .Some(raw) = (try std.bytes.to_str(out.stdout.view_of())).ok() else { return .None }
+    let end = if raw.ends_with("\r\n") {
+        raw.len() - 2u64
+    } else if raw.ends_with("\n") {
+        raw.len() - 1u64
+    } else {
+        raw.len()
+    }
+    let found = raw[0u64..end].clone()
+    if found.contains("\n") || found.contains("\r") || host_tool_has_nul(found) { return .None }
+    // Clang echoes a name it found nowhere; the link would refuse it, so nothing is known.
+    if !link_path_has_sep_for(found, style) { return .None }
+    .Some(found)
 }
 
 priv fn link_linker_program_with_flag(
@@ -1300,31 +1340,7 @@ priv fn link_linker_program_with_flag(
     }
     if name == "" { return .None }
     if path_has_sep_or_drive(name) { return .Some(name) }
-    let cmd = std.sys.command(cc_prog)
-    cmd.env = .Some(link_no_default_config_env())
-    cmd.timeout_ns = CLANG_PROBE_TIMEOUT_NS
-    if target_flag != "" { std.sys.arg(mut cmd, target_flag) }
-    std.sys.arg(mut cmd, "-print-prog-name=$name")
-    let out: std.sys.BytesOutput = provide { std.sys.SystemProcess } {
-        try { std.sys.run_bytes(cmd, LINK_PROG_NAME_MAX_BYTES)? } catch { std.sys.IoError { .. } => return .None }
-    }
-    if out.truncated || exit_code(out.status) != 0 { return .None }
-    let .Some(raw) = (try std.bytes.to_str(out.stdout.view_of())).ok() else { return .None }
-    let end = if raw.ends_with("\r\n") {
-        raw.len() - 2u64
-    } else if raw.ends_with("\n") {
-        raw.len() - 1u64
-    } else {
-        raw.len()
-    }
-    let found = raw[0u64..end].clone()
-    if found.contains("\n") || found.contains("\r") { return .None }
-    for i in 0u64..found.len() {
-        if found.byte(i) == 0u8 { return .None }
-    }
-    // Clang echoes a name it found nowhere; the link would refuse it, so nothing is known.
-    if !link_path_has_sep_for(found, style) { return .None }
-    .Some(found)
+    link_print_prog_name(cc_prog, target_flag, name, style, .Allow)
 }
 
 /// [[link_linker_program]] using explicit path syntax `style` for `-fuse-ld=` absoluteness.
