@@ -68,9 +68,9 @@ Retained UI toolkit layered over `abi`, `ui.authority`, `ui.doc`, `ui.handoff`, 
   `v.node_count()` checks or un-invalidated `scope -> col` transitions. `Spacer`/`Icon` `on_input`
   nodes expose `Role.Group`, `Effect.Focus` / `pending_focus` work on non-`Button` `on_input` nodes,
   focused offscreen `on_input` nodes retain keyboard/IME routing, and the native desktop shells
-  deliver only left-button `EV_DOWN`/`EV_UP` (macOS forwards right clicks to AppKit and ignores
-  other buttons; X11, Wayland and Win32 drop every button but left), so right and middle presses
-  never reach `on_input`.
+  (macOS, X11, Wayland, and Win32) pack left, right, and middle buttons into `EV_DOWN`/`EV_UP`
+  `HostEvent.mods` bits 16-17 (`UI_BUTTON_SHIFT`/`UI_BUTTON_MASK`), so right and middle presses
+  reach `on_input` (extra mouse buttons above middle are not delivered as `EV_DOWN`/`EV_UP`).
 - **Padding & bounds** — `Insets.specified` defaults `true`, so `Insets.zero()` clears default padding while `Insets.unset()` leaves it to `Style.pad` or the control default; `Box.min_w`/`min_h` win over `max_w`/`max_h`, `Style.clip_children` clips both drawing and hits inset by `border_w`, and window minimums come from `SurfaceMode` or `Window.set_min_size`.
 - **Styles & state colors** — `ui.Style` is reusable across frames, whereas a 4-byte `ui.StyleId` is frame-scoped and must not be cached across rebuilds; `Style.with_*` helpers are not `@inline` and return whole-`Style` copies, and fields without `with_*` helpers (such as `overlay`, `blocks_input`, `clip_children`, `frost`, `glass`, `glass_rim`, `gradient`, `radii`, `squircle`, and `shadow_*`) use literals or `ui.Style { ..., ..base }`, so hoist reused values and `StyleId`s out of loops. Explicit `bg` paints exact with no auto-tint, `bg: .None` leaves containers transparent and steps buttons through `ui.Theme` `bg`/`surface`/`border`, and pressed or visibly focused (pointer-suppressed focus is stripped first) `bg`/`border`/`color` overrides fall back to `hover_*` when `pressed_*` is `.None`.
 - **Shortcuts** - `v.key(key, mods, msg)` matches `mods` exactly. Key precedence is matching

@@ -195,12 +195,12 @@ service Users {
     fn get(id: i64) -> User
 }
 
-layer UsersLive: Users {
+layer Users.Live: Users {
     fn get(id: i64) -> User { User { id, name: "Ada" } }
 }
 
 test "get a user" {
-    provide { UsersLive, Users.Http.App, http.Call.Loopback } {
+    provide { Users.Live, Users.Http.App, http.Call.Loopback } {
         assert Users.Http.Client { base: "http://local" }.get(42)?.name == "Ada"
     }
 }
