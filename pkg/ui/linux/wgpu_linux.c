@@ -151,6 +151,7 @@ struct UiGpu {
     bool                theme_light;
     uint32_t            width_pt, height_pt;
     uint32_t            px_w, px_h;
+    uint32_t            exact_px_w, exact_px_h; // 0 = derive from roundf(pt * scale)
     float               scale;
     uint32_t            frame_ix;
     UiText             *text;
@@ -502,8 +503,10 @@ static bool ensure_comp_target(UiGpu *g, uint32_t pw, uint32_t ph, bool needed) 
 static bool configure_targets(UiGpu *g) {
     if (is_device_lost(g)) return false;
     float fw = roundf((float)g->width_pt * g->scale), fh = roundf((float)g->height_pt * g->scale);
-    uint32_t pw = !(fw >= 1.0f) ? 1u : (fw > (float)g->max_dim ? g->max_dim : (uint32_t)fw);
-    uint32_t ph = !(fh >= 1.0f) ? 1u : (fh > (float)g->max_dim ? g->max_dim : (uint32_t)fh);
+    uint32_t pw = g->exact_px_w ? g->exact_px_w
+        : (!(fw >= 1.0f) ? 1u : (fw > (float)g->max_dim ? g->max_dim : (uint32_t)fw));
+    uint32_t ph = g->exact_px_h ? g->exact_px_h
+        : (!(fh >= 1.0f) ? 1u : (fh > (float)g->max_dim ? g->max_dim : (uint32_t)fh));
     if (g->headless) {
         if (g->target_tex && g->px_w == pw && g->px_h == ph) return true;
         if (g->target_view) wgpuTextureViewRelease(g->target_view);
@@ -944,21 +947,31 @@ uint32_t ui_gpu_max_dim(const UiGpu *g) {
     return g ? g->max_dim : UI_MAX_IMAGE_DIM;
 }
 
-void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
+void ui_gpu_resize_px(UiGpu *g, uint32_t width_pt, uint32_t height_pt, uint32_t px_w, uint32_t px_h, float scale) {
     if (!g) return;
     uint32_t next_w = width_pt > 0 ? width_pt : g->width_pt;
     uint32_t next_h = height_pt > 0 ? height_pt : g->height_pt;
+    uint32_t next_px_w = px_w > g->max_dim ? g->max_dim : px_w;
+    uint32_t next_px_h = px_h > g->max_dim ? g->max_dim : px_h;
     float next_sc = (isfinite(scale) && scale >= 0.25f) ? scale : g->scale;
     bool target_ready = g->headless ? (g->target_view != NULL) : g->surface_ok;
-    if (next_w == g->width_pt && next_h == g->height_pt && next_sc == g->scale && target_ready) return;
+    if (next_w == g->width_pt && next_h == g->height_pt &&
+        next_px_w == g->exact_px_w && next_px_h == g->exact_px_h &&
+        next_sc == g->scale && target_ready) return;
     g->width_pt = next_w;
     g->height_pt = next_h;
+    g->exact_px_w = next_px_w;
+    g->exact_px_h = next_px_h;
     if (next_sc != g->scale) {
         g->scale = next_sc;
         ui_text_set_scale(g->text, next_sc);
     }
     g->surface_ok = false;
     configure_targets(g);
+}
+
+void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
+    ui_gpu_resize_px(g, width_pt, height_pt, 0u, 0u, scale);
 }
 
 void ui_gpu_retire_swapchain(UiGpu *g) {
@@ -1336,7 +1349,8 @@ uint64_t ui_gpu_render_scene(
     if (sidebar) {
         QuadInst bg;
         memset(&bg, 0, sizeof(bg));
-        bg.rect = (blood_f32x4){ 0.0f, 0.0f, sidebar_w_pt, (float)g->height_pt };
+        float side_h = g->exact_px_h ? ((float)g->px_h / g->scale) : (float)g->height_pt;
+        bg.rect = (blood_f32x4){ 0.0f, 0.0f, sidebar_w_pt, side_h };
         bg.fill = (blood_f16x4){ (_Float16)srgb_to_lin(24), (_Float16)srgb_to_lin(24), (_Float16)srgb_to_lin(26), (_Float16)1.0f };
         g->quads[qn++] = bg;
         ui_band_mask_set(base_mask, 0u);
@@ -1502,7 +1516,9 @@ uint64_t ui_gpu_render_scene(
         WGPUExtent3D ext = { UI_ATLAS_DIM, dy1 - dy0, 1 };
         wgpuQueueWriteTexture(g->queue, &dst, ui_text_atlas(g->text) + (size_t)dy0 * UI_ATLAS_DIM, (size_t)(dy1 - dy0) * UI_ATLAS_DIM, &lay, &ext);
     }
-    FrameUniforms u = { .viewport_pt = { (float)g->width_pt, (float)g->height_pt }, .scale = g->scale, .frame_ix = g->frame_ix++ };
+    float vp_w = g->exact_px_w ? ((float)g->px_w / g->scale) : (float)g->width_pt;
+    float vp_h = g->exact_px_h ? ((float)g->px_h / g->scale) : (float)g->height_pt;
+    FrameUniforms u = { .viewport_pt = { vp_w, vp_h }, .scale = g->scale, .frame_ix = g->frame_ix++ };
     wgpuQueueWriteBuffer(g->queue, g->uni_buf, 0, &u, sizeof(u));
     if (in_n) wgpuQueueWriteBuffer(g->queue, g->image_buf, 0, g->imgs, (size_t)in_n * sizeof(ImageInst));
     if (gn) wgpuQueueWriteBuffer(g->queue, g->glyph_buf, 0, g->glyphs, (size_t)gn * sizeof(GlyphInst));
@@ -2097,6 +2113,10 @@ uint32_t ui_gpu_max_dim(const UiGpu *g) {
 void ui_gpu_enable_transparency(UiGpu *g) { (void)g; }
 
 void ui_gpu_set_theme(UiGpu *g, bool light) { (void)g; (void)light; }
+
+void ui_gpu_resize_px(UiGpu *g, uint32_t width_pt, uint32_t height_pt, uint32_t px_w, uint32_t px_h, float scale) {
+    (void)g; (void)width_pt; (void)height_pt; (void)px_w; (void)px_h; (void)scale;
+}
 
 void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
     (void)g; (void)width_pt; (void)height_pt; (void)scale;

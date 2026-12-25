@@ -185,7 +185,7 @@ typedef struct LinuxShell {
     bool                  pending_fixed; // pending configure carries tiled, maximized, or fullscreen
     bool                  acked_full; // the last acked configure was fullscreen
     bool                  acked_fixed; // the last acked configure pinned the surface size
-    bool                  wl_pinned_int_scale; // pinned size fell back to integer buffer_scale
+    bool                  wl_int_scale; // active Wayland integer buffer_scale fallback (applied ui_scale = 1)
     int32_t               acked_w, acked_h; // last acked surface size in Wayland coordinates when pinned
     double                ptr_x, ptr_y;
     bool                  axis_fine;
@@ -309,7 +309,8 @@ UI_LINUX_INTERNAL int32_t  clamp_fp16(double v);
 UI_LINUX_INTERNAL void     push_point(LinuxShell *s, uint32_t kind, uint32_t mods, double x_pt, double y_pt);
 UI_LINUX_INTERNAL float    ui_scale_of(const LinuxShell *s);
 UI_LINUX_INTERNAL float    effective_scale(const LinuxShell *s);
-UI_LINUX_INTERNAL void     ui_linux_wayland_gpu_dims(LinuxShell *s, float es, uint32_t *gw_out, uint32_t *gh_out, float *es_out);
+typedef enum { WL_DIMS_GPU = 0, WL_DIMS_FIT = 1, WL_DIMS_GPU_INT = 2 } WaylandDimsMode;
+UI_LINUX_INTERNAL void     ui_linux_wayland_gpu_dims(LinuxShell *s, WaylandDimsMode mode, uint32_t *w_out, uint32_t *h_out, uint32_t *px_w_out, uint32_t *px_h_out, float *es_out);
 UI_LINUX_INTERNAL void     resize_gpu_for_shell(LinuxShell *s);
 UI_LINUX_INTERNAL void     set_size(LinuxShell *s, uint32_t w, uint32_t h);
 UI_LINUX_INTERNAL void     shell_die(LinuxShell *s);

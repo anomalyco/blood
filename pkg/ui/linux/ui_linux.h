@@ -211,6 +211,9 @@ void     ui_gpu_enable_transparency(UiGpu *g);
 // Sets the opaque background clear theme (false = dark, true = light), matching macOS content_bg.
 void     ui_gpu_set_theme(UiGpu *g, bool light);
 void     ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale);
+// Like ui_gpu_resize, but pins each non-zero pixel axis directly (for exact Wayland configure
+// geometry) while keeping logical layout at (width_pt, height_pt) and viewport_pt at px / scale.
+void     ui_gpu_resize_px(UiGpu *g, uint32_t width_pt, uint32_t height_pt, uint32_t px_w, uint32_t px_h, float scale);
 // The next frame builds a new swapchain, even at the same size.
 void     ui_gpu_retire_swapchain(UiGpu *g);
 // Every slice is copied inside the call; answers the encode and submit time in microseconds.
