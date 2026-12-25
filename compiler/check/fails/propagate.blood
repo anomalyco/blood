@@ -135,10 +135,182 @@ priv fn in_catching_try(s: State) -> bool {
     false
 }
 
+/// A `std.Result?` error branch whose enclosing failure-forwarding closure still had an unbound
+/// `General` return variable when `?` was checked. `empty` stays `Term.Open` (with `read` bound to
+/// the error payload) until `settle_pending_qmarks` fills it once the closure body finishes.
+priv struct PendingQmark {
+    priv slot: blood.SlotPath
+    priv empty_variant: u32
+    priv err_ty: blood.TyId
+    priv val_at: blood.Site
+    priv expr: std.meta.Expr
+    priv empty: Option<blood.cfg.BlockId>
+    priv read: u32
+    priv unwinds: Vec<UnwindItem>
+    /// Innermost breakless `loop` whose only candidate return exit is this (or a later) deferred
+    /// `std.Result?`; rejected with `InfiniteLoopWithoutType` if the closure settles to raising.
+    priv loop_site: Option<blood.Site> = .None
+}
+
+priv enum QmarkAction { Return, Raise { path: blood.SlotPath }, Defer }
+
+/// Rejects a breakless loop that saw no `return`, unless a deferred `std.Result?` was queued inside
+/// it, deferring the check until `settle_pending_qmarks` knows whether it returns `.Err`.
+priv fn loop_require_return_or_qmark(mut s: State, qmarks_before: u64, at: blood.Site) fails { blood.Rejected } {
+    if s.elab.pending_qmarks.len() > qmarks_before {
+        if s.elab.pending_qmarks[qmarks_before].loop_site is .None {
+            s.elab.pending_qmarks[qmarks_before].loop_site = .Some(at)
+        }
+        return
+    }
+    fail reject(at, .InfiniteLoopWithoutType, [])
+}
+
+/// True when `t` resolves to an unbound `InferKind.General` variable not tied to a pending literal
+/// or empty collection (so it may still unify with an enum; `IntLit`, `FloatLit`, and `[]` cannot).
+priv fn ret_is_general_infer(mut s: State, t: blood.TyId) -> bool {
+    let idx = blood.Ordinal.index(t)
+    if idx >= s.b.g.types.nodes.len() { return false }
+    let .Infer { var } = s.b.g.types.nodes[idx] else { return false }
+    if !infer_is_unbound_general(mut s, var) { return false }
+    let root = InferTable.find(mut s.elab.inf, var)
+    !elab_root_has_lit_or_empty(mut s, root)
+}
+
+/// Instantiates `slot` with fresh `General` inference variables for each declared type parameter.
+priv fn propagate_fresh_enum(env: Env, mut s: State, slot: blood.SlotPath, at: blood.Site) -> blood.TyId fails { blood.Unsupported } {
+    let count = nominal_generics_len(env, slot, at)?
+    let args: Vec<blood.TyId> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let (_, arg) = elab_fresh(mut s, .Branch(at), .General)?
+        args.push(arg)
+    }
+    ty(mut s, .Named { slot: slot.clone(), args }, at)?
+}
+
+priv fn propagate_emit_raise(env: Env, mut s: State, read: u32, err_path: blood.SlotPath, origin: std.meta.Expr) fails { blood.Unsupported } {
+    if v_value(env, mut s, read)? is .Some(err_temp) {
+        v_at(mut s, origin.id.to_u32())
+        s.b.route(env.sigs, err_path, err_temp, .New)?
+    }
+}
+
+priv fn propagate_emit_return(env: Env, mut s: State, variant: u32, read: u32, ret: blood.TyId, origin: std.meta.Expr) fails { blood.Unsupported } {
+    let made = v_make_vals(env, mut s, .Enum { variant }, [read], [], ret, origin)?
+    flow_return(env, mut s, made, origin)?
+}
+
+/// Raises and settles fallible `defer`s (innermost first, matching `flow_cleanup_leave`) that a
+/// deferred `std.Result?` exit (return, or raise via `outer_leaves`) gave a `.Normal` run. Because
+/// `in_catching_try` was false when `?` was deferred, no catching `try` closed between those defers
+/// and the closure's still-open frame.
+priv fn settle_reopened_defers(env: Env, mut s: State, reopened: Vec<(DeferId, bool)>, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    let ri = reopened.len()
+    while ri > 0 {
+        ri -= 1
+        let (id, had_normal) = reopened[ri]
+        let di = id.raw.to_u64()
+        if !(s.b.defers[di].kind is .Always && s.b.defers[di].may_fail && s.b.defer_runs_normal(id)) { continue }
+        if !had_normal {
+            let dfails = s.b.defers[di].fails.clone()
+            for p in dfails { raise_path(env, mut s, p, at)? }
+        }
+        let locals_before = s.b.g.locals.rows.len()
+        s.b.settle_defer(env.sigs, id)?
+        for li in locals_before..s.b.g.locals.rows.len() {
+            let lty = s.b.g.locals.rows[li].ty
+            if ty_open(mut s, lty) { s.elab.open_locals.push(li.to_u32()) }
+        }
+    }
+}
+
+/// Drains and fills `s.elab.pending_qmarks[from..]` in source order while the closure's handler and
+/// `TryFrame` are still open, matching what an explicitly annotated return type would have emitted.
+priv fn settle_pending_qmarks(env: Env, mut s: State, from: u64, ret: blood.TyId, recovered_before: u64) fails { blood.Rejected, blood.Unsupported } {
+    let rev: Vec<PendingQmark> = []
+    while s.elab.pending_qmarks.len() > from {
+        rev.push(s.elab.pending_qmarks.pop() ?? break)
+    }
+    let had_recovered = s.recovered_diags.len() > recovered_before
+    let ret_still_open = ret_is_general_infer(mut s, elab_head(mut s, ret))
+    loop {
+        let pq = rev.pop() ?? break
+        let at = site(pq.expr)
+        if ret_still_open {
+            if had_recovered {
+                if pq.empty is .Some(bb) {
+                    let saved_at = s.b.at
+                    s.b.at = .None
+                    s.b.enter(bb)?
+                    s.b.end(.Unreachable)?
+                    s.b.at = saved_at
+                }
+                continue
+            }
+            fail reject(at, .TypeMismatch, [.Word { text: "`?` on `std.Result` in a closure that can forward failures needs a known return type to choose between returning `.Err` and raising: annotate the closure's return type or the enclosing binding" }])
+        }
+        let settled = elab_head(mut s, ret)
+        let same = match pat_node(s.b.g.types, settled, at)? {
+            .Named { slot: home, .. } => same_path(env, pq.slot, home, at)?
+            _ => false
+        }
+        let raise_err: Option<blood.SlotPath> = if same {
+            let home = failure_enum_parts(env, mut s, settled, .None, at)?
+            elab_unify_cty(env, mut s, home[pq.empty_variant.to_u64()][0], pq.err_ty, .Exact, .Branch(at), .TypeMismatch)?
+            settled = (elab_try_zonk(mut s, settled)?) ?? settled
+            s.returns = s.returns + 1
+            .None
+        } else {
+            let path = propagate_result_error(env, mut s, pq.err_ty, pq.val_at, at)?
+            if pq.loop_site is .Some(loop_at) { fail reject(loop_at, .InfiniteLoopWithoutType, []) }
+            .Some(path)
+        }
+        let .Some(bb) = pq.empty else { continue }
+        // Reopen closed enclosing defers across both return and raise and through
+        // `settle_reopened_defers`: unwinding past an inner `defer`/`errdefer` that calls an
+        // enclosing callable parameter runs outer defers as `.Normal` via `outer_leaves`.
+        let reopened: Vec<(DeferId, bool)> = []
+        for ui in 0..pq.unwinds.len() {
+            if pq.unwinds[ui] is .Defer { id } {
+                let di = id.raw.to_u64()
+                if di < s.b.defers.len() && s.b.defers[di].closed {
+                    reopened.push((id, s.b.defer_runs_normal(id)))
+                    s.b.defers[di].closed = false
+                }
+            }
+        }
+        defer {
+            for ri in 0..reopened.len() { let (id, _) = reopened[ri]; s.b.defers[id.raw.to_u64()].closed = true }
+        }
+        {
+            let saved_at = s.b.at
+            let saved_span = s.b.span
+            let saved_ret = s.ret
+            let saved_unwinds = std.mem.replace(mut s.b.unwinds, move pq.unwinds)
+            defer {
+                s.b.unwinds = move saved_unwinds
+                s.b.at = saved_at
+                s.b.span = saved_span
+                s.ret = saved_ret
+            }
+            s.ret = settled
+            s.b.at = .None
+            s.b.enter(bb)?
+            match raise_err {
+                .Some(path) => propagate_emit_raise(env, mut s, pq.read, path, pq.expr)?
+                .None => propagate_emit_return(env, mut s, pq.empty_variant, pq.read, settled, pq.expr)?
+            }
+        }
+        if reopened.len() != 0 { settle_reopened_defers(env, mut s, reopened, at)? }
+    }
+}
+
 /// `x?` where `x` is no failing call: inside a same-body catching `try` block, `std.Result<T, E>`
 /// raises `E` into that `try` frame with no conversion. Otherwise an `Option`-shaped value returns
 /// its empty variant, and a `Result`-shaped one its error, from the enclosing function when it
-/// returns the same enum; else `std.Result<T, E>` raises `E` into the enclosing failure frame
+/// returns the same enum (resolving `s.ret` through `s.elab.inf`, binding an unbound closure return
+/// when only returning the enum is valid, and deferring `std.Result?` in a forwarding closure until
+/// its body finishes); else `std.Result<T, E>` raises `E` into the enclosing failure frame
 /// (`fails { E }` or `test` body), while other shapes still require returning the same enum.
 pub fn propagate_shaped(env: Env, mut s: State, r: Request, value: std.meta.Expr, n: u32) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let at = site(r.expr)
@@ -156,47 +328,65 @@ pub fn propagate_shaped(env: Env, mut s: State, r: Request, value: std.meta.Expr
     }
     if s.in_defer { fail reject(at, blood.Code.JumpOutOfDefer, [blood.DiagArg.Word { text: "`?` returns early, and it cannot leave a `defer` action" }]) }
     if s.in_conc_arm { fail reject(at, blood.Code.JumpOutOfDefer, [blood.DiagArg.Word { text: "`?` returns early, and it cannot leave a concurrent arm: it runs as its own task" }]) }
-    let ret = s.ret
-    let same = match pat_node(s.b.g.types, ret, at)? { blood.TyNode.Named { slot: home, .. } => same_path(env, slot, home, at)?, _ => false }
     let is_std_result = shape.carries && match row {
         .None => sig_is_std_result(env.own)
         .Some(ri) => sig_is_std_result(env.sigs.sig_view(ri))
     }
+    let caught_result = is_std_result && in_catching_try(s)
+    let ret = elab_head(mut s, s.ret)
+    let ret_open = !caught_result && ret_is_general_infer(mut s, ret)
+    let defer_result = ret_open && is_std_result && s.elab.open_ret_can_raise
+    if ret_open && !defer_result {
+        let fresh = propagate_fresh_enum(env, mut s, slot, at)?
+        elab_unify_cty(env, mut s, ret, fresh, .Exact, .Branch(at), .TypeMismatch)?
+        ret = fresh
+    }
+    let same = !caught_result && !defer_result && match pat_node(s.b.g.types, ret, at)? {
+        blood.TyNode.Named { slot: home, .. } => same_path(env, slot, home, at)?
+        _ => false
+    }
     let full_ty = parts[shape.full.to_u64()][0]
-    let raise_err: Option<blood.SlotPath> = if same && !(is_std_result && in_catching_try(s)) {
+    let action: QmarkAction = if defer_result {
+        .Defer
+    } else if same {
         if shape.carries {
             let err_ty = parts[shape.empty.to_u64()][0]
             let home = failure_enum_parts(env, mut s, ret, Option.None, at)?
-            unify_rel(env, s.b.g.types, TyPair { left: home[shape.empty.to_u64()][0], right: err_ty }, UnifyGoal { code: .TypeMismatch, rel: .Exact, origin: .Branch(at) })?
+            elab_unify_cty(env, mut s, home[shape.empty.to_u64()][0], err_ty, .Exact, .Branch(at), .TypeMismatch)?
+            ret = (elab_try_zonk(mut s, ret)?) ?? ret
         }
         s.returns = s.returns + 1
-        Option.None
+        .Return
     } else if is_std_result {
-        Option.Some(propagate_result_error(env, mut s, parts[shape.empty.to_u64()][0], val_at, at)?)
+        .Raise { path: propagate_result_error(env, mut s, parts[shape.empty.to_u64()][0], val_at, at)? }
     } else {
         fail reject(at, blood.Code.TypeMismatch, [blood.DiagArg.Word { text: "`x?` returns the empty or error variant early, so the function must return the same enum" }])
     }
-    let .Some(temp) = v_value(env, mut s, n)? else { return v_dead(mut s, full_ty, r.expr) }
+    let .Some(temp) = v_value(env, mut s, n)? else {
+        if action is .Defer {
+            s.elab.pending_qmarks.push(PendingQmark {
+                slot: slot.clone(), empty_variant: shape.empty, err_ty: parts[shape.empty.to_u64()][0],
+                val_at, expr: r.expr, empty: .None, read: 0, unwinds: [],
+            })
+        }
+        return v_dead(mut s, full_ty, r.expr)
+    }
     let (empty, full) = failure_switch(mut s, temp, shape, r.expr)?
-    // The empty or error variant either raises into the enclosing failure frame (`fail e`) or
-    // returns early, rebuilt as the function's own enum.
+    // The empty or error variant raises into the enclosing failure frame (`fail e`), returns early
+    // rebuilt as the function's own enum, or waits until the forwarding closure's return settles.
     s.b.enter(empty)?
     if shape.carries {
         let err_ty = parts[shape.empty.to_u64()][0]
         let err = new_view_local(mut s, err_ty)
         failure_bind_variant(env, mut s, temp, t, shape.empty, err, err_ty, r.expr)?
         let read = v_local_use(mut s, err, move [], err_ty, r.expr)
-        match raise_err {
-            .Some(err_path) => {
-                if v_value(env, mut s, read)? is .Some(err_temp) {
-                    v_at(mut s, r.expr.id.to_u32())
-                    s.b.route(env.sigs, err_path, err_temp, blood.cfg.Trace.New)?
-                }
-            }
-            .None => {
-                let made = v_make_vals(env, mut s, blood.cfg.Shape.Enum { variant: shape.empty }, [read], [], ret, r.expr)?
-                flow_return(env, mut s, made, r.expr)?
-            }
+        match action {
+            .Raise { path } => propagate_emit_raise(env, mut s, read, path, r.expr)?
+            .Return => propagate_emit_return(env, mut s, shape.empty, read, ret, r.expr)?
+            .Defer => s.elab.pending_qmarks.push(PendingQmark {
+                slot: slot.clone(), empty_variant: shape.empty, err_ty, val_at, expr: r.expr,
+                empty: s.b.at, read, unwinds: s.b.unwinds.clone(),
+            })
         }
     } else {
         let made = v_make(mut s, blood.cfg.Shape.Enum { variant: shape.empty }, [], [], ret, r.expr)?
