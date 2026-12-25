@@ -103,6 +103,25 @@ priv struct DaemonTarget {
     priv env: Vec<str>
 }
 
+priv struct DaemonStopTarget {
+    priv target: DaemonTarget
+    /// Resolved workspace store paths visible under the target's active cache root (including
+    /// sibling workspaces' stores, which is safe because `stop_all_daemons` stops every tracked
+    /// daemon). Used temporarily with `--db` after a store wipe until #5824 lands (see #3969).
+    priv stores: Vec<str> = []
+}
+
+priv enum DaemonStopOutcome {
+    Stopped
+    NotRunning
+    Failed(str)
+}
+
+priv struct DaemonStopReport {
+    priv stopped: u64 = 0
+    priv errors: Vec<str> = []
+}
+
 priv struct DaemonSessionEntry {
     priv target: DaemonTarget
     priv session: DaemonSession
@@ -140,6 +159,7 @@ priv enum FailureFacet {
     LintFinding
     CacheForbid
     Routing
+    MissingArtifact
     ArtifactBytes
 }
 
@@ -151,7 +171,7 @@ priv struct StepComparison {
 
 priv struct WarmSession {
     priv dirs: SlotDirs
-    priv daemon_targets: Vec<DaemonTarget> = []
+    priv daemon_targets: Vec<DaemonStopTarget> = []
     priv daemon_sessions: Vec<DaemonSessionEntry> = []
     priv seen_roots: Vec<EffectiveCacheRoots> = []
     priv previous_output_id: Option<std.sys.FileId> = .None
@@ -164,6 +184,7 @@ priv struct AcceptedWarmStep {
 
 priv enum WarmStepOutcome {
     AblationNoTarget
+    AblationError(str)
     Ran {
         observation: Observation
         routing_issues: Vec<str>
@@ -946,14 +967,16 @@ priv fn execute_step_with_env(
                 observation.command_stdout = normalize_paths(ran.stdout, context)
                 observation.command_stderr = normalize_stderr(ran.stderr, context)
                 observation.artifact_hash = file_blake3_hex(context.output)?
-                let empty: Vec<str> = []
-                let child = run_isolated_process(context.output, empty.view_of(), dirs.root, minimal_runtime_env(config, dirs), run_timeout)?
-                observation.run_exit = process_exit_label(child.status)
-                if child.status is .TimedOut {
-                    observation.timeout = .Some(.Executable)
+                if observation.artifact_hash.len() > 0 {
+                    let empty: Vec<str> = []
+                    let child = run_isolated_process(context.output, empty.view_of(), dirs.root, minimal_runtime_env(config, dirs), run_timeout)?
+                    observation.run_exit = process_exit_label(child.status)
+                    if child.status is .TimedOut {
+                        observation.timeout = .Some(.Executable)
+                    }
+                    observation.run_stdout = normalize_paths(child.stdout, context)
+                    observation.run_stderr = normalize_stderr(child.stderr, context)
                 }
-                observation.run_stdout = normalize_paths(child.stdout, context)
-                observation.run_stderr = normalize_stderr(child.stderr, context)
             } else {
                 record_failed_build_output(mut observation, ran, context)
             }
@@ -975,7 +998,7 @@ priv fn execute_step_with_env(
                         .None => "<non-utf8-header:${file_blake3_hex(context.header)?}>"
                     }
                 }
-                if driver_c.len() > 0 && config.tools.c_compiler.len() > 0 {
+                if observation.artifact_hash.len() > 0 && driver_c.len() > 0 && config.tools.c_compiler.len() > 0 {
                     let driver_source = std.path.join(dirs.temp, "driver.c")
                     let driver_binary = std.path.join(dirs.temp, "driver${std.os.EXE_SUFFIX}")
                     let _ = remove_tree_if_present(dirs.root, driver_binary)?
@@ -1023,10 +1046,33 @@ priv fn execute_step_with_env(
     observation
 }
 
-priv fn record_daemon_target(mut targets: Vec<DaemonTarget>, workspace: str, env: Vec<str>) {
-    let candidate = DaemonTarget { workspace: workspace.clone(), env: env.clone() }
-    if !targets.contains(candidate) {
-        targets.push(candidate)
+priv fn make_daemon_target(workspace: str, env: Vec<str>) -> DaemonTarget {
+    let sorted = env.clone()
+    sorted.sort()
+    DaemonTarget { workspace: workspace.clone(), env: sorted }
+}
+
+priv fn record_daemon_target(mut targets: Vec<DaemonStopTarget>, workspace: str, env: Vec<str>) -> u64 {
+    let candidate = make_daemon_target(workspace, env)
+    for index in 0..targets.len() {
+        if targets[index].target == candidate { return index }
+    }
+    let slot = targets.len()
+    targets.push(DaemonStopTarget { target: candidate })
+    slot
+}
+
+priv fn record_daemon_stores(
+    mut targets: Vec<DaemonStopTarget>,
+    slot: u64,
+    slot_root: str,
+    current_roots: EffectiveCacheRoots,
+    workspace: str,
+) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let roots: Vec<EffectiveCacheRoots> = [current_roots.clone()]
+    for store in workspace_store_roots(slot_root, roots.view_of(), workspace)? {
+        let resolved = std.sys.Fs.resolve(store)?
+        push_unique_path(mut targets[slot].stores, resolved)
     }
 }
 
@@ -1037,9 +1083,25 @@ priv fn find_daemon_session(sessions: [DaemonSessionEntry], target: DaemonTarget
     .None
 }
 
-/// Checks `blood --json daemon status` as evidence that a `.Run` request reached the daemon for
-/// `(workspace, env)`. Note that `compiler/drive/daemon/server.blood` increments `requests` before
-/// executing a request, and `client.blood` can still fall back in-process on a non-`.Ran` reply.
+/// Whether ablating `layer` also stops running warm daemons to clear in-memory daemon state
+/// (exhaustive so new `CacheLayer` variants explicitly decide).
+priv fn cache_layer_resets_daemons(layer: CacheLayer) -> bool {
+    match layer {
+        .AllCaches => true
+        .WorkspaceStore | .HostObjects | .ObjectReceipts | .LocalObjects
+        | .LocalAndHostObjects | .FinishedProducts | .PlanSidecars | .QueryCache
+        | .SourcesStat | .TestVerdicts | .TestRuns | .TestVerdictsAndRuns
+        | .TestCache | .RunCache | .ToolchainCache | .ThinLto
+        | .QueryColdEnv | .DevFreshEnv => false
+    }
+}
+
+/// Checks `blood --json daemon status` as evidence that a `.Run` request reached the daemon.
+/// PID continuity is keyed by `(workspace, sorted env)`, while `requests` monotonicity is checked
+/// across every session sharing `status.pid` so distinct `env` vectors hitting the same daemon
+/// (without mirroring the compiler's env-digest filter) cannot skip the advance check. Note that
+/// `compiler/drive/daemon/server.blood` increments `requests` before executing a request, and
+/// `client.blood` can still fall back in-process on a non-`.Ran` reply.
 priv fn verify_daemon_step(
     mut sessions: Vec<DaemonSessionEntry>,
     config: IncrementalConfig,
@@ -1064,49 +1126,127 @@ priv fn verify_daemon_step(
     let allow_restart = step.actions.contains(.WipeWorkspaceStore)
         || ablation is .Some(.WorkspaceStore)
         || ablation is .Some(.AllCaches)
-    let target = DaemonTarget { workspace: workspace.clone(), env: env.clone() }
-    let next_session = DaemonSession { pid: status.pid, requests: status.requests }
-    match find_daemon_session(sessions.view_of(), target) {
-        .Some(slot) => {
-            let previous = sessions[slot].session
-            if !allow_restart && status.pid != previous.pid {
-                return .Some("daemon session changed pid (${previous.pid} -> ${status.pid})")
-            }
-            if status.pid == previous.pid && status.requests <= previous.requests {
-                return .Some("daemon request count did not advance (${previous.requests} -> ${status.requests}); request did not reach daemon")
-            }
-            sessions[slot].session = next_session
+    let target = make_daemon_target(workspace, env)
+    let slot = find_daemon_session(sessions.view_of(), target)
+    if slot is .Some(index) {
+        let previous = sessions[index].session
+        if !allow_restart && status.pid != previous.pid {
+            return .Some("daemon session changed pid (${previous.pid} -> ${status.pid})")
         }
+    }
+    let max_pid_requests: Option<u64> = .None
+    for entry in sessions {
+        if entry.session.pid == status.pid {
+            let prev = max_pid_requests ?? 0
+            if max_pid_requests is .None || entry.session.requests > prev {
+                max_pid_requests = .Some(entry.session.requests)
+            }
+        }
+    }
+    if max_pid_requests is .Some(prev) && status.requests <= prev {
+        return .Some("daemon request count did not advance ($prev -> ${status.requests}); request did not reach daemon")
+    }
+    for index in 0..sessions.len() {
+        if sessions[index].session.pid == status.pid {
+            sessions[index].session.requests = status.requests
+        }
+    }
+    let next_session = DaemonSession { pid: status.pid, requests: status.requests }
+    match slot {
+        .Some(index) => sessions[index].session = next_session
         .None => sessions.push(DaemonSessionEntry { target, session: next_session })
     }
     .None
 }
 
-priv fn stop_daemon_target(config: IncrementalConfig, fallback_dir: str, target: DaemonTarget) -> Option<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    let workdir = if std.sys.Fs.exists(target.workspace)? { target.workspace.clone() } else { fallback_dir.clone() }
-    let ran = run_isolated_process(config.tools.compiler, ["--json", "daemon", "stop"], workdir, target.env, 10)?
+priv fn run_daemon_stop(
+    config: IncrementalConfig,
+    workdir: str,
+    target: DaemonTarget,
+    store: Option<str>,
+) -> DaemonStopOutcome needs { std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = match store {
+        .Some(db) => {
+            // compat: expires: 2027-01-23 (#3969, #5824) remove with DaemonStopTarget.stores and record_daemon_stores once exec_daemon .Stop handles ENOENT stores and the pinned seed includes it
+            ["--json", "--db", db.clone(), "daemon", "stop"]
+        }
+        .None => ["--json", "daemon", "stop"]
+    }
+    let ran = run_isolated_process(config.tools.compiler, args, workdir, target.env, 10)?
     let exit_text = process_exit_label(ran.status)
-    if exit_text == "code(0)" { return .None }
+    if exit_text == "code(0)" { return .Stopped }
     let combined = "${ran.stdout}\n${ran.stderr}"
-    if combined.contains(DAEMON_NOT_RUNNING) { return .None }
+    if combined.contains(DAEMON_NOT_RUNNING) { return .NotRunning }
     let detail = truncate_text(first_line_trim(combined.trim()), 160)
-    .Some("daemon stop failed for ${target.workspace} ($exit_text): $detail")
+    let suffix = match store {
+        .Some(db) => " (db=$db)"
+        .None => ""
+    }
+    .Failed("daemon stop failed for ${target.workspace}$suffix ($exit_text): $detail")
 }
 
-priv fn stop_all_daemons(mut targets: Vec<DaemonTarget>, config: IncrementalConfig, fallback_dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
-    let pending = std.mem.take(mut targets)
-    let errors: Vec<str> = []
-    for target in pending {
-        let outcome: Option<str> = try {
-            stop_daemon_target(config, fallback_dir, target)?
-        } catch {
-            std.sys.IoError { kind, path } => .Some("daemon stop I/O error ($path: $kind)")
-        }
-        if outcome is .Some(message) {
-            errors.push(message)
+priv fn mark_tried_daemon_store(mut tried: Vec<DaemonTarget>, store: str, env: Vec<str>) -> bool {
+    for seen in tried {
+        if seen.workspace == store && seen.env == env { return false }
+    }
+    tried.push(DaemonTarget { workspace: store.clone(), env: env.clone() })
+    true
+}
+
+/// Stops one recorded daemon target. When a workspace store was wiped, `blood daemon stop` without
+/// `--db` resolves the absent store to `daemon is not running` while the server stays alive (#5824),
+/// so retry once per `(store, env)` with each resolved pre-wipe store path in `entry.stores`.
+priv fn stop_daemon_target(
+    config: IncrementalConfig,
+    fallback_dir: str,
+    entry: DaemonStopTarget,
+    mut tried_stores: Vec<DaemonTarget>,
+) -> DaemonStopOutcome needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let workspace_exists = std.sys.Fs.exists(entry.target.workspace)?
+    let workdir = if workspace_exists { entry.target.workspace.clone() } else { fallback_dir.clone() }
+    if workspace_exists || entry.stores.len() == 0 {
+        match run_daemon_stop(config, workdir, entry.target, .None)? {
+            .Stopped => return .Stopped
+            .Failed(message) => return .Failed(message)
+            .NotRunning => ()
         }
     }
-    errors
+    let stopped = false
+    let errors: Vec<str> = []
+    for store in entry.stores {
+        if !mark_tried_daemon_store(mut tried_stores, store, entry.target.env) { continue }
+        match run_daemon_stop(config, workdir, entry.target, .Some(store.clone()))? {
+            .Stopped => stopped = true
+            .NotRunning => ()
+            .Failed(message) => errors.push(message)
+        }
+    }
+    if errors.len() > 0 {
+        .Failed(std.text.join(errors, "; "))
+    } else if stopped {
+        .Stopped
+    } else {
+        .NotRunning
+    }
+}
+
+priv fn stop_all_daemons(mut targets: Vec<DaemonStopTarget>, config: IncrementalConfig, fallback_dir: str) -> DaemonStopReport needs { std.sys.Fs, std.sys.Process } {
+    let pending = std.mem.take(mut targets)
+    let tried_stores: Vec<DaemonTarget> = []
+    let report = DaemonStopReport {}
+    for entry in pending {
+        let outcome: DaemonStopOutcome = try {
+            stop_daemon_target(config, fallback_dir, entry, mut tried_stores)?
+        } catch {
+            std.sys.IoError { kind, path } => .Failed("daemon stop I/O error ($path: $kind)")
+        }
+        match outcome {
+            .Stopped => report.stopped += 1
+            .NotRunning => ()
+            .Failed(message) => report.errors.push(message)
+        }
+    }
+    report
 }
 
 priv fn join_with_cleanup(primary: str, cleanup: [str]) -> str {
@@ -1163,6 +1303,36 @@ priv fn timeout_label(value: Option<TimeoutPhase>) -> str {
     }
 }
 
+priv fn is_artifact_verb(verb: StepVerb) -> bool {
+    verb is .Build || verb is .BuildLib
+}
+
+priv fn push_artifact_presence_diff(mut comparison: StepComparison, warm: Observation, oracle: Observation) -> bool {
+    let warm_present = warm.artifact_hash.len() > 0
+    let oracle_present = oracle.artifact_hash.len() > 0
+    if warm_present == oracle_present { return false }
+    push_diff_str(
+        mut comparison,
+        .MissingArtifact,
+        "artifact_present",
+        if warm_present { "true" } else { "false" },
+        if oracle_present { "true" } else { "false" },
+    )
+    true
+}
+
+/// True when both `code(0)` build arms produced an output artifact with distinct BLAKE3 digests.
+/// One-sided missing artifacts are already reported via [[push_artifact_presence_diff]] under both
+/// `.Report` and `.Strict` so callers do not emit a duplicate `artifact_hash` diff line.
+priv fn has_artifact_byte_diff(verb: StepVerb, warm: Observation, oracle: Observation) -> bool {
+    is_artifact_verb(verb)
+        && warm.command_exit == "code(0)"
+        && oracle.command_exit == "code(0)"
+        && warm.artifact_hash.len() > 0
+        && oracle.artifact_hash.len() > 0
+        && warm.artifact_hash != oracle.artifact_hash
+}
+
 priv fn run_exit_facet(warm_exit: str, oracle_exit: str) -> FailureFacet {
     if is_crash_exit(warm_exit) && !is_crash_exit(oracle_exit) {
         .RuntimeCrash
@@ -1198,11 +1368,14 @@ priv fn compare_observations_detailed(verb: StepVerb, warm: Observation, oracle:
     match verb {
         .Build => {
             if warm.command_exit == "code(0)" && oracle.command_exit == "code(0)" {
+                let presence_diff = push_artifact_presence_diff(mut comparison, warm, oracle)
                 push_diff_str(mut comparison, .BuildOutput, "command_stdout", warm.command_stdout, oracle.command_stdout)
                 push_diff_str(mut comparison, .BuildOutput, "command_stderr", warm.command_stderr, oracle.command_stderr)
-                push_diff_str(mut comparison, run_exit_facet(warm.run_exit, oracle.run_exit), "run_exit", warm.run_exit, oracle.run_exit)
-                push_diff_str(mut comparison, .RuntimeOutput, "run_stdout", warm.run_stdout, oracle.run_stdout)
-                push_diff_str(mut comparison, .RuntimeOutput, "run_stderr", warm.run_stderr, oracle.run_stderr)
+                if !presence_diff {
+                    push_diff_str(mut comparison, run_exit_facet(warm.run_exit, oracle.run_exit), "run_exit", warm.run_exit, oracle.run_exit)
+                    push_diff_str(mut comparison, .RuntimeOutput, "run_stdout", warm.run_stdout, oracle.run_stdout)
+                    push_diff_str(mut comparison, .RuntimeOutput, "run_stderr", warm.run_stderr, oracle.run_stderr)
+                }
             } else if warm.command_exit != "code(0)" && oracle.command_exit != "code(0)" {
                 push_diff_list(mut comparison, .Diagnostics, "diagnostics", warm.diagnostics, oracle.diagnostics)
                 push_diff_str(mut comparison, .Diagnostics, "command_stdout", warm.command_stdout, oracle.command_stdout)
@@ -1211,13 +1384,16 @@ priv fn compare_observations_detailed(verb: StepVerb, warm: Observation, oracle:
         }
         .BuildLib => {
             if warm.command_exit == "code(0)" && oracle.command_exit == "code(0)" {
+                let presence_diff = push_artifact_presence_diff(mut comparison, warm, oracle)
                 push_diff_str(mut comparison, .BuildOutput, "command_stdout", warm.command_stdout, oracle.command_stdout)
                 push_diff_str(mut comparison, .BuildOutput, "command_stderr", warm.command_stderr, oracle.command_stderr)
                 push_diff_str(mut comparison, .Header, "header_text", warm.header_text, oracle.header_text)
-                push_diff_str(mut comparison, .DriverCompile, "driver_compile_exit", warm.driver_compile_exit, oracle.driver_compile_exit)
-                push_diff_str(mut comparison, run_exit_facet(warm.run_exit, oracle.run_exit), "run_exit", warm.run_exit, oracle.run_exit)
-                push_diff_str(mut comparison, .RuntimeOutput, "run_stdout", warm.run_stdout, oracle.run_stdout)
-                push_diff_str(mut comparison, .RuntimeOutput, "run_stderr", warm.run_stderr, oracle.run_stderr)
+                if !presence_diff {
+                    push_diff_str(mut comparison, .DriverCompile, "driver_compile_exit", warm.driver_compile_exit, oracle.driver_compile_exit)
+                    push_diff_str(mut comparison, run_exit_facet(warm.run_exit, oracle.run_exit), "run_exit", warm.run_exit, oracle.run_exit)
+                    push_diff_str(mut comparison, .RuntimeOutput, "run_stdout", warm.run_stdout, oracle.run_stdout)
+                    push_diff_str(mut comparison, .RuntimeOutput, "run_stderr", warm.run_stderr, oracle.run_stderr)
+                }
             } else if warm.command_exit != "code(0)" && oracle.command_exit != "code(0)" {
                 push_diff_list(mut comparison, .Diagnostics, "diagnostics", warm.diagnostics, oracle.diagnostics)
                 push_diff_str(mut comparison, .Diagnostics, "command_stdout", warm.command_stdout, oracle.command_stdout)
@@ -1284,7 +1460,7 @@ priv fn evaluate_step_mismatch(
         comparison.diffs.push("cached: expected 0 (forbid_cached), got ${warm.cached}")
         push_facet(mut comparison, .CacheForbid)
     }
-    if byte_check is .Strict && warm.artifact_hash.len() > 0 && oracle.artifact_hash.len() > 0 && warm.artifact_hash != oracle.artifact_hash {
+    if byte_check is .Strict && has_artifact_byte_diff(step.verb, warm, oracle) {
         comparison.diffs.push("artifact_hash: warm=${warm.artifact_hash} oracle=${oracle.artifact_hash}")
         push_facet(mut comparison, .ArtifactBytes)
     }
@@ -1392,12 +1568,16 @@ priv fn check_fixture_expectations(
             } else {
                 match step.verb {
                     .Build => {
-                        if !is_normal_exit(observed.run_exit) {
+                        if observed.artifact_hash.len() == 0 && observed.run_exit.len() == 0 {
+                            issues.push("$tag built binary output is missing")
+                        } else if !is_normal_exit(observed.run_exit) {
                             issues.push("$tag built binary did not exit normally: ${observed.run_exit}")
                         }
                     }
                     .BuildLib { driver_c, .. } => {
-                        if driver_c.len() > 0 {
+                        if observed.artifact_hash.len() == 0 {
+                            issues.push("$tag built library output is missing")
+                        } else if driver_c.len() > 0 {
                             if observed.driver_compile_exit != "code(0)" {
                                 let detail = truncate_text(first_line_trim(observed.run_stderr), 180)
                                 let suffix = if detail.len() > 0 { " ($detail)" } else { "" }
@@ -1496,8 +1676,7 @@ priv fn check_warm_controls(
     observed: Observation,
 ) -> Vec<str> needs { std.sys.Fs } {
     let issues: Vec<str> = []
-    let is_build = step.verb is .Build || step.verb is .BuildLib
-    if is_build && observed.command_exit == "code(0)" {
+    if is_artifact_verb(step.verb) && observed.command_exit == "code(0)" {
         let current_id = output_file_id(context.output)
         match step.hit_check {
             .Any => ()
@@ -1618,8 +1797,17 @@ priv fn run_warm_step(
     apply_step_actions(step.actions.view_of(), session.dirs.root, session.seen_roots.view_of(), context)?
     apply_tree_edit(context.workspace, step.tree, step.write_mode, context)?
     if ablation is .Some(layer) {
-        let applied = apply_cache_layer(layer, session.dirs.root, session.seen_roots.view_of(), context.workspace, env_pairs.view_of())?
-        if !applied {
+        let stopped_daemon = false
+        if cache_layer_resets_daemons(layer) {
+            let stop_report = stop_all_daemons(mut session.daemon_targets, config, session.dirs.root)
+            session.daemon_sessions.clear()
+            if stop_report.errors.len() > 0 {
+                return .AblationError(join_with_cleanup("daemon stop failed during ${cache_layer_name(layer)} ablation", stop_report.errors.view_of()))
+            }
+            stopped_daemon = stop_report.stopped > 0
+        }
+        let disk_applied = apply_cache_layer(layer, session.dirs.root, session.seen_roots.view_of(), context.workspace, env_pairs.view_of())?
+        if !disk_applied && !stopped_daemon {
             return .AblationNoTarget
         }
         if env_ablation_override(layer) is .Some((key, value)) {
@@ -1628,10 +1816,15 @@ priv fn run_warm_step(
     }
     let inactive_before = snapshot_inactive_roots(step.routing_check, session.seen_roots.view_of(), current_roots)?
     let env = format_env_pairs(env_pairs.view_of())
-    if step.daemon is .On {
-        record_daemon_target(mut session.daemon_targets, context.workspace, env)
+    let daemon_slot: Option<u64> = if step.daemon is .On {
+        .Some(record_daemon_target(mut session.daemon_targets, context.workspace, env))
+    } else {
+        .None
     }
     let observation = execute_step_with_env(config, session.dirs, context, step, env)?
+    if daemon_slot is .Some(slot) {
+        record_daemon_stores(mut session.daemon_targets, slot, session.dirs.root, current_roots, context.workspace)?
+    }
     let daemon_issue: Option<str> = if step.daemon is .On && observation.timeout is .None && !is_crash_exit(observation.command_exit) {
         verify_daemon_step(mut session.daemon_sessions, config, context.workspace, env, step, ablation)?
     } else {
@@ -1684,9 +1877,16 @@ priv fn replay_warm_sequence_body(
         let step = steps[index]
         let ablation: Option<CacheLayer> = if index == last_index { final_ablation } else { .None }
         let stepped = run_warm_step(mut session, config, step, ablation)?
-        let .Ran { observation, routing_issues, control_issues, daemon_issue } = stepped else {
-            outcome.ablation_applied = false
-            return outcome
+        let (observation, routing_issues, control_issues, daemon_issue) = match stepped {
+            .Ran { observation, routing_issues, control_issues, daemon_issue } => (observation, routing_issues, control_issues, daemon_issue)
+            .AblationNoTarget => {
+                outcome.ablation_applied = false
+                return outcome
+            }
+            .AblationError(message) => {
+                outcome.io_error = .Some(message)
+                return outcome
+            }
         }
         if index < last_index {
             let expected: Option<AcceptedWarmStep> = match expected_prefix {
@@ -1744,7 +1944,7 @@ priv fn replay_warm_sequence(
             } catch {
                 std.sys.IoError { kind, path } => ReplayOutcome { io_error: .Some("$path: $kind") }
             }
-            ran.cleanup_errors = stop_all_daemons(mut session.daemon_targets, config, session.dirs.root)
+            ran.cleanup_errors = stop_all_daemons(mut session.daemon_targets, config, session.dirs.root).errors
             ran
         }
         .Err(message) => ReplayOutcome { io_error: .Some(message) }
@@ -1968,13 +2168,13 @@ priv fn resolve_case_status(result: CaseResult) -> CaseStatus {
 }
 
 priv fn finalize_daemon_cleanup(
-    mut daemon_targets: Vec<DaemonTarget>,
+    mut daemon_targets: Vec<DaemonStopTarget>,
     mut result: CaseResult,
     config: IncrementalConfig,
     fallback_dir: str,
 ) needs { std.sys.Fs, std.sys.Process } {
-    let stop_errors = stop_all_daemons(mut daemon_targets, config, fallback_dir)
-    for message in stop_errors {
+    let stop_report = stop_all_daemons(mut daemon_targets, config, fallback_dir)
+    for message in stop_report.errors {
         append_case_error(mut result, message)
     }
 }
@@ -1995,9 +2195,16 @@ priv fn run_history_case_body(
         let step = history.steps[index]
         let tag = "step[$index:${step.label}]"
         let stepped = run_warm_step(mut session, config, step, .None)?
-        let .Ran { observation: warm, routing_issues, control_issues, daemon_issue } = stepped else {
-            append_case_error(mut result, "$tag unexpected missing ablation target")
-            break
+        let (warm, routing_issues, control_issues, daemon_issue) = match stepped {
+            .Ran { observation, routing_issues, control_issues, daemon_issue } => (observation, routing_issues, control_issues, daemon_issue)
+            .AblationNoTarget => {
+                append_case_error(mut result, "$tag unexpected missing ablation target")
+                break
+            }
+            .AblationError(message) => {
+                append_case_error(mut result, "$tag $message")
+                break
+            }
         }
         if daemon_issue is .Some(why) {
             result.fixture_issues.push("$tag $why")
@@ -2026,15 +2233,16 @@ priv fn run_history_case_body(
                 }
                 .Accepted => ()
             }
-            if routing_issues.len() > 0 {
+            let comparison = evaluate_step_mismatch(step, warm, warm, config.byte_check, routing_issues)
+            if comparison.diffs.len() > 0 {
+                if first_fail is .None { first_fail = .Some((index, warm.clone(), comparison.facets)) }
                 result.mismatches.push(StepMismatch {
                     step_index: index,
                     step_label: step.label.clone(),
-                    diffs: routing_issues,
+                    diffs: comparison.diffs,
                     warm: warm.clone(),
                     oracle: warm.clone(),
                 })
-                if first_fail is .None { first_fail = .Some((index, warm.clone(), [.Routing])) }
             }
             warm_steps.push(AcceptedWarmStep { observation: warm.clone(), control_issues })
             reference_observations.push(warm)
@@ -2119,7 +2327,7 @@ priv fn run_history_case_body(
             reference_observations.push(oracle)
             continue
         }
-        if warm.artifact_hash.len() > 0 && oracle.artifact_hash.len() > 0 && warm.artifact_hash != oracle.artifact_hash {
+        if has_artifact_byte_diff(step.verb, warm, oracle) {
             result.byte_diffs.push("$tag warm=${warm.artifact_hash} oracle=${oracle.artifact_hash}")
         }
         let comparison = evaluate_step_mismatch(step, warm, oracle, config.byte_check, routing_issues)
@@ -2368,6 +2576,74 @@ priv fn require_non_empty_dir(flag: str, raw: Option<str>) -> Option<str> fails 
     .Some(trimmed.clone())
 }
 
+/// Aggregates case results and, when `repro_target` is `.Some(dir)` (empty `dir` lazily allocates a
+/// kept temp directory on the first mismatch), saves each mismatching case's reproducer in isolation.
+priv fn finalize_incremental_summary(
+    config: IncrementalConfig,
+    selected: [HistoryCase],
+    move results: Vec<CaseResult>,
+    move repro_target: Option<str>,
+) -> (IncrementalSummary, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let summary = IncrementalSummary {
+        compiler: config.tools.compiler.clone(),
+        oracle: oracle_mode_name(config.oracle),
+        seed: config.seed,
+        total: results.len(),
+        passed: 0,
+        mismatched: 0,
+        oracle_diffs: 0,
+        fixture_warnings: 0,
+        skipped: 0,
+        errors: 0,
+        compared_steps: 0,
+        byte_diffs: 0,
+        elapsed_ms: 0,
+        repro_dir: "",
+        results: [],
+    }
+    let save_repros = repro_target is .Some
+    let repro_dir = match move repro_target {
+        .Some(dir) => dir
+        .None => ""
+    }
+    let save_failed = false
+    let attempted_repro_dir = false
+    let index: u64 = 0
+    for item in move results {
+        if save_repros && item.mismatches.len() > 0 {
+            try {
+                let destination = ensure_repro_dir(mut repro_dir)?
+                attempted_repro_dir = true
+                item.repro_dir = save_incremental_repro(destination, config, selected[index], item)?
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    let message = "failed to save reproducer ($path: $kind)"
+                    std.sys.Stdio.eprintln("diff-fuzz: ${item.id}: $message")
+                    append_case_error(mut item, message)
+                    item.status = resolve_case_status(item)
+                    save_failed = true
+                }
+            }
+        }
+        summary.compared_steps += item.compared_steps
+        summary.byte_diffs += item.byte_diffs.len()
+        match item.status {
+            .Pass => summary.passed += 1
+            .Mismatch => summary.mismatched += 1
+            .OracleDiff => summary.oracle_diffs += 1
+            .FixtureWarn => summary.fixture_warnings += 1
+            .Skipped => summary.skipped += 1
+            .Error => summary.errors += 1
+        }
+        summary.results.push(item)
+        index += 1
+    }
+    if attempted_repro_dir {
+        summary.repro_dir = repro_dir
+    }
+    (summary, save_failed)
+}
+
 priv fn run_incremental_mode(options: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
     try {
         if !incremental_host_supported(std.os.target()) {
@@ -2429,6 +2705,15 @@ priv fn run_incremental_mode(options: Options) -> u8 needs { std.sys.Env, std.sy
             platform: detect_host_platform(path_env),
         }
         let out_dir = options.out.trim().clone()
+        if out_dir.len() > 0 {
+            std.sys.Fs.make_dir_all(out_dir)?
+            // `make_dir_all` accepts existing symlinks via `lstat`; verify the resolved target is a
+            // directory so dangling or file-targeting symlinks fail before running cases.
+            let resolved_out = std.sys.Fs.resolve(out_dir)?
+            if !(std.sys.Fs.stat(resolved_out)?.kind is .Dir) {
+                fail Problem { message: "--out is not a directory: $out_dir" }
+            }
+        }
         let config = IncrementalConfig {
             tools,
             oracle,
@@ -2445,8 +2730,7 @@ priv fn run_incremental_mode(options: Options) -> u8 needs { std.sys.Env, std.sy
         let temp = std.r#test.TempDir.with_prefix("bdf-inc")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let scratch = std.sys.Fs.resolve(temp.path())?
-        let repro_dir = out_dir.clone()
-        let save_repros = !is_replay || out_dir.len() > 0
+        let repro_target: Option<str> = if !is_replay || out_dir.len() > 0 { .Some(out_dir) } else { .None }
         let started = std.sys.Clock.now()
 
         let results: Vec<CaseResult> = Vec.with_capacity(selected.len())
@@ -2469,42 +2753,7 @@ priv fn run_incremental_mode(options: Options) -> u8 needs { std.sys.Env, std.sy
             }
         }
 
-        let summary = IncrementalSummary {
-            compiler: config.tools.compiler.clone(),
-            oracle: oracle_mode_name(config.oracle),
-            seed: config.seed,
-            total: results.len(),
-            passed: 0,
-            mismatched: 0,
-            oracle_diffs: 0,
-            fixture_warnings: 0,
-            skipped: 0,
-            errors: 0,
-            compared_steps: 0,
-            byte_diffs: 0,
-            elapsed_ms: 0,
-            repro_dir: "",
-            results: [],
-        }
-        for index in 0..results.len() {
-            let item = results[index].clone()
-            summary.compared_steps += item.compared_steps
-            summary.byte_diffs += item.byte_diffs.len()
-            match item.status {
-                .Pass => summary.passed += 1
-                .Mismatch => summary.mismatched += 1
-                .OracleDiff => summary.oracle_diffs += 1
-                .FixtureWarn => summary.fixture_warnings += 1
-                .Skipped => summary.skipped += 1
-                .Error => summary.errors += 1
-            }
-            if save_repros && item.mismatches.len() > 0 {
-                let destination = ensure_repro_dir(mut repro_dir)?
-                item.repro_dir = save_incremental_repro(destination, config, selected[index], item)?
-                summary.repro_dir = destination
-            }
-            summary.results.push(item)
-        }
+        let (summary, save_failed) = finalize_incremental_summary(config, selected.view_of(), move results, move repro_target)
         let finished = std.sys.Clock.now()
         summary.elapsed_ms = if finished >= started { (finished - started) / 1_000_000 } else { 0 }
         let rendered = match config.output_format {
@@ -2517,7 +2766,7 @@ priv fn run_incremental_mode(options: Options) -> u8 needs { std.sys.Env, std.sy
         }
         let bytes = std.bytes.of_str(rendered)
         std.sys.Stdio.write_out(bytes.view_of())?
-        incremental_exit_code(summary)
+        if save_failed { 2 } else { incremental_exit_code(summary) }
     } catch {
         Problem { message } => {
             std.sys.Stdio.eprintln("diff-fuzz: $message")
