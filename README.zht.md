@@ -63,6 +63,8 @@ Set up Blood from https://github.com/anomalyco/blood and read its skill.
 
 在 macOS 與 Linux 上，`blood update` 會安裝最新版本；若本機尚未安裝專案鎖定的編譯器版本，Blood 會自動下載。在 Windows 上，請重新執行安裝程式。Blood 不會傳送任何使用資料，也不會自行檢查更新。
 
+從 v0.0.23 起，Blood 的快取不再放在專案目錄中，而是放在 `~/.cache/blood`（Windows 上為 `%LOCALAPPDATA%\blood\cache`）。如何移動、限制或清除快取，請參閱[快取說明](docs/compiler-workflow.md#the-cache)。
+
 ## 範例
 
 將下方的範例貼到 `hello` 專案中 `main.blood` 的末尾，然後執行 `blood test`。
