@@ -253,7 +253,10 @@ test "clicking Add counts up" {
 - Reading `v.width()` or `v.height()`, or using `v.list`, rebuilds the whole frame on every resize. `v.vp()` reads the size without that.
 - The heights passed to `ui.VList.from` and the offset passed to `scroll_to` use 1/64-point units. Convert with `ui.engine.units(pt)`. `push`, `prepend` and `resize` take points.
 - `v.canvas` draws at most 256 strokes and 128 triangles; extras are counted in `Rec.dropped` and reported by `ui.lint_layout`. Use `v.tris` for larger triangle meshes.
-- A `v.key` shortcut takes its key before a focused text field's own editing and before Tab and Enter handling.
+- A `v.key` shortcut runs before Tab, Enter, and Escape handling, and before copy or cut when a
+  focused text field has no selection. An editable single-line field with focus keeps its own
+  typing, caret (including Up and Down on macOS), delete, select-all, paste, undo, redo, and
+  selected-text copy and cut keys ahead of `v.key`; attach `v.on_key` to the field to override them.
 - `v.key` matches modifiers exactly. On Linux and Windows, Ctrl maps to `cmd` and Super or the Windows key maps to `ctrl`.
 - On the desktop, only the left mouse button reaches your app. Right and middle clicks are not delivered.
 - Single-line text fields turn tabs and line breaks into spaces and drop other control characters.
