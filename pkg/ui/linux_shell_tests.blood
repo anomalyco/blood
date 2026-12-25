@@ -489,6 +489,14 @@ int main(void) {
 
 test "Wayland text-input-v3 discards failed commit batches without clearing or replaying" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let sh_c: str = std.sys.Fs.read_text("pkg/ui/linux/shell_linux.c")?
+        let q_marker =
+            "#if UI_LINUX_HAS_TEXT_INPUT\nUI_LINUX_INTERNAL bool ui_linux_ime_queue_commit_locked("
+        let q_start = sh_c.find(q_marker) ?? 0
+        let q_stop = sh_c.find("UI_LINUX_INTERNAL void set_size(") ?? 0
+        assert q_start > 0
+        assert q_stop > q_start
+        let sh_ime_src: str = sh_c[q_start..q_stop].clone()
         let wl: str = std.sys.Fs.read_text("pkg/ui/linux/wayland_linux.c")?
         let start = wl.find("#if UI_LINUX_HAS_TEXT_INPUT\nstatic bool ti_copy_str(") ?? 0
         let stop = wl.find("static const struct zwp_text_input_v3_listener ti_l = {") ?? 0
@@ -502,7 +510,11 @@ test "Wayland text-input-v3 discards failed commit batches without clearing or r
 #include <string.h>
 
 static bool g_fail_malloc = false;
+static int *g_check_mu = NULL;
+static int g_unlocked_allocs = 0;
+static int g_lock_calls = 0;
 static void *test_malloc(size_t n) {
+    if (g_check_mu && *g_check_mu != 1) g_unlocked_allocs++;
     return g_fail_malloc ? NULL : malloc(n);
 }
 #define malloc test_malloc
@@ -511,6 +523,7 @@ static void *test_malloc(size_t n) {
 #include "pkg/ui/ui_host_abi.h"
 
 #define UI_LINUX_HAS_TEXT_INPUT 1
+#define UI_LINUX_INTERNAL static
 struct zwp_text_input_v3;
 struct wl_surface;
 
@@ -530,31 +543,18 @@ typedef struct LinuxShell {
     bool inbox_full;
 } LinuxShell;
 
-#define pthread_mutex_lock(m) ((void)(*(m) += 1))
+#define pthread_mutex_lock(m) ((void)(*(m) += 1, g_lock_calls += 1))
 #define pthread_mutex_unlock(m) ((void)(*(m) -= 1))
 static uint64_t mono_ns(void) { return 99u; }
 
-static bool ui_linux_push_locked(LinuxShell *s, HostEvent ev) {
+static bool push_locked(LinuxShell *s, HostEvent ev) {
     if (s->inbox_full || s->ev_n >= 8u) return false;
     s->evs[s->ev_n++] = ev;
     return true;
 }
 
-static bool ui_linux_ime_queue_commit_locked(LinuxShell *s, const uint8_t *buf, size_t len,
-                                             bool composed, uint64_t ts) {
-    uint32_t qn = ui_ime_commit_queue_push(&s->ime_commits, buf, len);
-    if (qn == 0u) return false;
-    if (!ui_linux_push_locked(s, (HostEvent){
-        .kind = UI_EV_COMMIT,
-        .mods = composed ? UI_COMMIT_COMPOSED : 0u,
-        .a = (int32_t)qn,
-        .b = 0,
-        .t_ns = ts,
-    })) {
-        ui_ime_commit_queue_unpush(&s->ime_commits);
-        return false;
-    }
-    return true;
+static bool ui_linux_push_locked(LinuxShell *s, HostEvent ev) {
+    return push_locked(s, ev);
 }
 
 "##
@@ -627,6 +627,52 @@ int main(void) {
     ti_done(&s, NULL, 5u);
     if (s.ev_n != 0u || s.ime_commits.count != 0u || !pending_cleared(&s) || s.mu != 0) return 9;
 
+    // (e) ti_preedit and ti_commit hold s->mu on normal, empty/NULL, and OOM paths.
+    g_check_mu = &s.mu;
+    g_unlocked_allocs = 0;
+    g_lock_calls = 0;
+    ti_commit(&s, NULL, NULL);
+    ti_commit(&s, NULL, "");
+    ti_preedit(&s, NULL, NULL, 0, 0);
+    g_fail_malloc = true;
+    ti_commit(&s, NULL, big);
+    ti_preedit(&s, NULL, big, 0, 4);
+    g_fail_malloc = false;
+    if (g_lock_calls != 5 || s.mu != 0 || g_unlocked_allocs != 0) return 10;
+    ui_linux_ti_clear_pending_locked(&s);
+
+    // (f) Successful commit + long pending preedit swaps ownership without allocating in ti_done.
+    g_check_mu = NULL;
+    if (!ui_ime_buf_set(&s.ime_preedit, (const uint8_t *)"old", 3u)) return 11;
+    g_check_mu = &s.mu;
+    s.ev_n = 0u;
+    ti_commit(&s, NULL, "\xE3\x81\x82");
+    ti_preedit(&s, NULL, big, 2, 10);
+    if (s.mu != 0 || g_unlocked_allocs != 0) return 12;
+    g_fail_malloc = true;
+    ti_done(&s, NULL, 6u);
+    g_fail_malloc = false;
+    if (!preedit_is(&s, big) || !pending_cleared(&s) || s.mu != 0 || s.ev_n != 2u) return 13;
+    if (s.evs[0].kind != UI_EV_COMMIT || s.evs[0].mods != UI_COMMIT_COMPOSED ||
+        s.evs[0].a != 3 || s.evs[0].b != 0x3042) return 14;
+    if (s.evs[1].kind != UI_EV_PREEDIT || s.evs[1].mods != 128u ||
+        s.evs[1].a != 2 || s.evs[1].b != 10) return 15;
+    uint8_t popped[8] = { 0 };
+    if (ui_ime_commit_queue_pop(&s.ime_commits, popped, sizeof(popped)) != 3u ||
+        memcmp(popped, "\xE3\x81\x82", 3u) != 0) return 16;
+
+    // (g) Displacing a > 4096 B active preedit via swap releases its heap when pending clears.
+    char huge[5001];
+    memset(huge, 'h', 5000u);
+    huge[5000] = '\0';
+    g_check_mu = NULL;
+    if (!ui_ime_buf_set(&s.ime_preedit, (const uint8_t *)huge, 5000u)) return 17;
+    s.ev_n = 0u;
+    ti_preedit(&s, NULL, "", 0, 0);
+    ti_done(&s, NULL, 7u);
+    if (!preedit_is(&s, "") || !pending_cleared(&s) || s.ti_preedit_pend.heap != NULL ||
+        s.mu != 0) return 18;
+
     ui_ime_buf_free(&s.ime_preedit);
     ui_ime_buf_free(&s.ti_preedit_pend);
     ui_ime_buf_free(&s.ti_commit_pend);
@@ -635,6 +681,7 @@ int main(void) {
 }
 "##
         let c_src: str = head
+        c_src.push(sh_ime_src)
         c_src.push(ti_src)
         c_src.push(tail)
         let td = std.r#test.TempDir.with_prefix("ui_wl_ti_tx")?
@@ -3190,9 +3237,14 @@ test "Linux blood_ui_adopt rejects closing, dead, or live-poll shells without pr
         let wake_end = c.find("// Drain the pipe before clearing") ?? 0
         let die_ix = c.find("UI_LINUX_INTERNAL void shell_die(LinuxShell *s) {") ?? 0
         let die_end = c.find("// The HostEvent key code") ?? 0
+        let ti_clr_ix =
+            c.find("UI_LINUX_INTERNAL void ui_linux_ti_clear_pending_locked(LinuxShell *s) {") ?? 0
+        let ti_clr_end = c.find("#endif\n\nUI_LINUX_INTERNAL void set_size(") ?? 0
         let adopt_ix = c.find("uint64_t blood_ui_adopt(uint64_t host) {") ?? 0
         let adopt_end = c.find("uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {") ?? 0
         assert wake_ix > 0 && wake_end > wake_ix && die_ix > 0 && die_end > die_ix && adopt_ix > 0 && adopt_end > adopt_ix
+        assert ti_clr_ix > 0
+        assert ti_clr_end > ti_clr_ix
 
         let td = std.r#test.TempDir.with_prefix("ui_linux_adopt")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -3413,6 +3465,8 @@ static bool flush_quit_locked(LinuxShell *s) {
         src.push(c[wake_ix..wake_end])
         src.push("\n")
         src.push(c[die_ix..die_end])
+        src.push("\n")
+        src.push(c[ti_clr_ix..ti_clr_end])
         src.push("\n")
         src.push(c[adopt_ix..adopt_end])
         src.push(r##"

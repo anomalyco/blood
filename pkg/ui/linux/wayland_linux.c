@@ -763,20 +763,11 @@ static bool ti_copy_str(UiImeBuf *dst, const char *src) {
 static void ti_enter(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *surf) {
     (void)d; (void)ti; (void)surf;
 }
-static void ti_clear_pending(LinuxShell *s) {
-    s->ti_pending_preedit = false;
-    s->ti_preedit_pend_begin = 0;
-    s->ti_preedit_pend_end = 0;
-    ui_ime_buf_clear(&s->ti_preedit_pend);
-    s->ti_pending_commit = false;
-    s->ti_commit_failed = false;
-    ui_ime_buf_clear(&s->ti_commit_pend);
-}
 static void ti_leave(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *surf) {
     (void)ti; (void)surf;
     LinuxShell *s = d;
     pthread_mutex_lock(&s->mu);
-    ti_clear_pending(s);
+    ui_linux_ti_clear_pending_locked(s);
     bool had = s->ime_preedit.len > 0u;
     ui_ime_buf_clear(&s->ime_preedit);
     if (had) {
@@ -790,34 +781,36 @@ static void ti_preedit(void *d, struct zwp_text_input_v3 *ti, const char *text,
                        int32_t cb, int32_t ce) {
     (void)ti;
     LinuxShell *s = d;
+    pthread_mutex_lock(&s->mu);
     if (!ti_copy_str(&s->ti_preedit_pend, text)) {
         ui_ime_buf_clear(&s->ti_preedit_pend);
         s->ti_preedit_pend_begin = 0;
         s->ti_preedit_pend_end = 0;
         s->ti_pending_preedit = false;
-        return;
+    } else {
+        s->ti_preedit_pend_begin = cb < 0 ? 0 : cb;
+        s->ti_preedit_pend_end = ce < 0 ? s->ti_preedit_pend_begin : ce;
+        s->ti_pending_preedit = true;
     }
-    s->ti_preedit_pend_begin = cb < 0 ? 0 : cb;
-    s->ti_preedit_pend_end = ce < 0 ? s->ti_preedit_pend_begin : ce;
-    s->ti_pending_preedit = true;
+    pthread_mutex_unlock(&s->mu);
 }
 static void ti_commit(void *d, struct zwp_text_input_v3 *ti, const char *text) {
     (void)ti;
     LinuxShell *s = d;
+    pthread_mutex_lock(&s->mu);
     if (!text || text[0] == '\0') {
         ui_ime_buf_clear(&s->ti_commit_pend);
         s->ti_pending_commit = false;
         s->ti_commit_failed = false;
-        return;
-    }
-    if (!ti_copy_str(&s->ti_commit_pend, text)) {
+    } else if (!ti_copy_str(&s->ti_commit_pend, text)) {
         ui_ime_buf_clear(&s->ti_commit_pend);
         s->ti_pending_commit = false;
         s->ti_commit_failed = true;
-        return;
+    } else {
+        s->ti_pending_commit = true;
+        s->ti_commit_failed = false;
     }
-    s->ti_pending_commit = true;
-    s->ti_commit_failed = false;
+    pthread_mutex_unlock(&s->mu);
 }
 static void ti_delete_surrounding(void *d, struct zwp_text_input_v3 *ti, uint32_t before, uint32_t after) {
     (void)d; (void)ti; (void)before; (void)after;
@@ -846,23 +839,23 @@ static void ti_done(void *d, struct zwp_text_input_v3 *ti, uint32_t serial) {
         }
     }
     if (commit_ok && s->ti_pending_preedit) {
-        const uint8_t *pdata = (const uint8_t *)ui_ime_buf_data(&s->ti_preedit_pend);
-        if (ui_ime_buf_set(&s->ime_preedit, pdata, (size_t)s->ti_preedit_pend.len)) {
-            uint32_t plen = s->ime_preedit.len;
-            const uint8_t *cur = (const uint8_t *)ui_ime_buf_data(&s->ime_preedit);
-            size_t raw_cb = s->ti_preedit_pend_begin > 0
-                ? (size_t)s->ti_preedit_pend_begin : 0u;
-            size_t raw_ce = s->ti_preedit_pend_end > 0
-                ? (size_t)s->ti_preedit_pend_end : 0u;
-            int32_t cb = (int32_t)ui_utf8_clamp(cur, plen, raw_cb);
-            int32_t ce = (int32_t)ui_utf8_clamp(cur, plen, raw_ce);
-            if (cb > ce) { int32_t tmp = cb; cb = ce; ce = tmp; }
-            (void)ui_linux_push_locked(s, (HostEvent){
-                .kind = UI_EV_PREEDIT, .mods = plen, .a = cb, .b = ce, .t_ns = ts,
-            });
-        }
+        // UiImeBuf has no self-pointers; swap so a committed batch cannot leave stale preedit
+        // behind on OOM. ui_linux_ti_clear_pending_locked clears the displaced buffer below.
+        UiImeBuf prev = s->ime_preedit;
+        s->ime_preedit = s->ti_preedit_pend;
+        s->ti_preedit_pend = prev;
+        uint32_t plen = s->ime_preedit.len;
+        const uint8_t *cur = (const uint8_t *)ui_ime_buf_data(&s->ime_preedit);
+        size_t raw_cb = s->ti_preedit_pend_begin > 0 ? (size_t)s->ti_preedit_pend_begin : 0u;
+        size_t raw_ce = s->ti_preedit_pend_end > 0 ? (size_t)s->ti_preedit_pend_end : 0u;
+        int32_t cb = (int32_t)ui_utf8_clamp(cur, plen, raw_cb);
+        int32_t ce = (int32_t)ui_utf8_clamp(cur, plen, raw_ce);
+        if (cb > ce) { int32_t tmp = cb; cb = ce; ce = tmp; }
+        (void)ui_linux_push_locked(s, (HostEvent){
+            .kind = UI_EV_PREEDIT, .mods = plen, .a = cb, .b = ce, .t_ns = ts,
+        });
     }
-    ti_clear_pending(s);
+    ui_linux_ti_clear_pending_locked(s);
     pthread_mutex_unlock(&s->mu);
 }
 static const struct zwp_text_input_v3_listener ti_l = {

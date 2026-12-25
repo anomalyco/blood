@@ -959,14 +959,15 @@ static void handle_ime_composition(WinShell *s, LPARAM lp) {
         LONG bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, NULL, 0u);
         if (bytes == 0) {
             result_ok = true;
-        } else if (bytes > 0) {
+        } else if (bytes > 0 && ((size_t)bytes % sizeof(wchar_t)) == 0u) {
             size_t wcount = (size_t)bytes / sizeof(wchar_t);
             wchar_t *wbuf = calloc(wcount + 1u, sizeof(wchar_t));
             if (wbuf) {
                 LONG got_b = ImmGetCompositionStringW(himc, GCS_RESULTSTR, wbuf, (DWORD)bytes);
                 if (got_b == 0) {
                     result_ok = true;
-                } else if (got_b > 0) {
+                } else if (got_b > 0 && got_b <= bytes &&
+                           ((size_t)got_b % sizeof(wchar_t)) == 0u) {
                     int wc = (int)((size_t)got_b / sizeof(wchar_t));
                     int need = WideCharToMultiByte(CP_UTF8, 0u, wbuf, wc, NULL, 0, NULL, NULL);
                     if (need > 0) {
@@ -1010,12 +1011,13 @@ static void handle_ime_composition(WinShell *s, LPARAM lp) {
         uint32_t pre_len = 0u;
         uint32_t byte_cur = 0u;
         bool emit_preedit = false;
-        if (bytes > 0) {
+        if (bytes > 0 && ((size_t)bytes % sizeof(wchar_t)) == 0u) {
             size_t wcount = (size_t)bytes / sizeof(wchar_t);
             wchar_t *wbuf = calloc(wcount + 1u, sizeof(wchar_t));
             if (wbuf) {
                 LONG got_b = ImmGetCompositionStringW(himc, GCS_COMPSTR, wbuf, (DWORD)bytes);
-                if (got_b > 0) {
+                if (got_b > 0 && got_b <= bytes &&
+                    ((size_t)got_b % sizeof(wchar_t)) == 0u) {
                     int wc = (int)((size_t)got_b / sizeof(wchar_t));
                     int need = WideCharToMultiByte(CP_UTF8, 0u, wbuf, wc, NULL, 0, NULL, NULL);
                     if (need > 0) {

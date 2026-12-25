@@ -133,11 +133,6 @@
 #define UI_A11Y_FLAG_SELECTABLE 16u
 #define UI_A11Y_FLAG_READ_ONLY 32u
 
-// ABI-pinned initial IME buffer size in bytes; pkg/ui/ui_ime.h now grows buffers dynamically.
-#ifndef UI_IME_BUF_CAP
-#define UI_IME_BUF_CAP        1024u
-#endif
-
 // Modifier bits blood_ui_register_hotkey and HostEvent.mods share (bits 0..3).
 // EV_SCROLL (kind == 6) carries 1/16 pt content-motion deltas in a/b (+a content right / viewport
 // left, +b content down / viewport up, matching AppKit scrollingDelta{X,Y}) and also packs

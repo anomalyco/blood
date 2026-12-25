@@ -513,6 +513,16 @@ UI_LINUX_INTERNAL bool ui_linux_ime_queue_commit_locked(LinuxShell *s, const uin
     }
     return true;
 }
+
+UI_LINUX_INTERNAL void ui_linux_ti_clear_pending_locked(LinuxShell *s) {
+    s->ti_pending_preedit = false;
+    s->ti_preedit_pend_begin = 0;
+    s->ti_preedit_pend_end = 0;
+    ui_ime_buf_clear(&s->ti_preedit_pend);
+    s->ti_pending_commit = false;
+    s->ti_commit_failed = false;
+    ui_ime_buf_clear(&s->ti_commit_pend);
+}
 #endif
 
 UI_LINUX_INTERNAL void set_size(LinuxShell *s, uint32_t w, uint32_t h) {
@@ -1965,11 +1975,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
 #if UI_LINUX_HAS_TEXT_INPUT
     ui_ime_buf_free(&s->ime_preedit);
     ui_ime_commit_queue_free(&s->ime_commits);
-    s->ti_pending_preedit = false;
-    s->ti_preedit_pend_begin = 0;
-    s->ti_preedit_pend_end = 0;
-    s->ti_pending_commit = false;
-    s->ti_commit_failed = false;
+    ui_linux_ti_clear_pending_locked(s);
     ui_ime_buf_free(&s->ti_preedit_pend);
     ui_ime_buf_free(&s->ti_commit_pend);
 #endif
@@ -2367,13 +2373,7 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
     if (next.active == 0u) {
         pthread_mutex_lock(&s->mu);
         ui_ime_buf_clear(&s->ime_preedit);
-        s->ti_pending_preedit = false;
-        s->ti_preedit_pend_begin = 0;
-        s->ti_preedit_pend_end = 0;
-        ui_ime_buf_clear(&s->ti_preedit_pend);
-        s->ti_pending_commit = false;
-        s->ti_commit_failed = false;
-        ui_ime_buf_clear(&s->ti_commit_pend);
+        ui_linux_ti_clear_pending_locked(s);
         pthread_mutex_unlock(&s->mu);
     }
     if (s->kind == UI_SURFACE_WAYLAND) return wayland_sync_ime_cursor(s, next);
