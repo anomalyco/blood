@@ -86,6 +86,15 @@ static bool vt_src_rasterize(
         ((BloodVkText *)ctx)->text, text, text_len, size_pt, face, NULL, 0u, scale, ink, out);
 }
 
+static bool vt_src_rasterize_locale(
+    void *ctx, const uint8_t *text, uint64_t text_len, float size_pt, uint32_t face,
+    const uint8_t *locale, uint64_t locale_len, float scale, uint32_t ink,
+    BloodAndroidTextBitmap *out) {
+    return blood_android_text_rasterize_locale(
+        ((BloodVkText *)ctx)->text, text, text_len, size_pt, face, NULL, 0u,
+        locale, locale_len, scale, ink, out);
+}
+
 static bool vt_src_font_metrics(void *ctx, float size_pt, uint32_t face, float out[4]) {
     return blood_vk_text_font_metrics(ctx, size_pt, face, out);
 }
@@ -460,6 +469,7 @@ BLOOD_VK_INTERNAL BloodVkText *blood_vk_text_create(
     const BloodAndroidTextSource src = {
         .encoded = vk->encoded, .ctx = vt, .rasterize = vt_src_rasterize,
         .font_metrics = vt_src_font_metrics, .free_bitmap = blood_android_text_free_bitmap,
+        .rasterize_locale = vt_src_rasterize_locale,
     };
     vt->atlas = blood_android_text_atlas_create(dim, scale, &src);
     if (vt->atlas == NULL) goto fail;
