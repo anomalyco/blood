@@ -89,8 +89,7 @@ Retained UI toolkit layered over `abi`, `ui.authority`, `ui.doc`, `ui.handoff`, 
   checked `from_bits()`), skips probe draws for unselected `InputKind`s, treats an empty mask as a
   no-op, keeps the first non-empty handler and mask, and still latches capture until `Up`/`Cancel`
   when `Down` returns `.Send`/`.Take` even without `.Up`/`.Cancel`. `.Leave`-only handlers (without
-  `.Move`) still track uncaptured hover exits without
-  running `Move` probes.
+  `.Move`) still track uncaptured hover exits without running `Move` probes.
 - **Padding & bounds** — `Insets.specified` defaults `true`, so `Insets.zero()` clears default padding while `Insets.unset()` leaves it to `Style.pad` or the control default; `Box.min_w`/`min_h` win over `max_w`/`max_h`, `Style.clip_children` clips both drawing and hits inset by `border_w`, and window minimums come from `SurfaceMode` or `Window.set_min_size`.
 - **Styles & state colors** — `ui.Style` is reusable across frames, whereas a 4-byte `ui.StyleId` is frame-scoped and must not be cached across rebuilds; `Style.with_*` helpers are not `@inline` and return whole-`Style` copies, and fields without `with_*` helpers (such as `overlay`, `blocks_input`, `clip_children`, `frost`, `glass`, `glass_rim`, `gradient`, `radii`, `squircle`, and `shadow_*`) use literals or `ui.Style { ..., ..base }`, so hoist reused values and `StyleId`s out of loops. Explicit `bg` paints exact with no auto-tint, `bg: .None` leaves containers transparent and steps buttons through `ui.Theme` `bg`/`surface`/`border`, and pressed or visibly focused (pointer-suppressed focus is stripped first) `bg`/`border`/`color` overrides fall back to `hover_*` when `pressed_*` is `.None`.
 - **Shortcuts** - `v.key(key, mods, msg)` matches `mods` exactly. Key precedence is matching
