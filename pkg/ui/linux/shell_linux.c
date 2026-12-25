@@ -539,8 +539,8 @@ UI_LINUX_INTERNAL void shell_die(LinuxShell *s) {
 
 // The HostEvent key code of a named key (pkg/ui/shell_core.blood's mac_key reads the same table):
 // Tab 9, Enter 13, Escape 27, Backspace 127, Space 32, arrows 0xF700..0xF703, function keys
-// 0xF704..0xF70F (F1..F12), and navigation/edit keys 0xF728..0xF72D (Delete, Home, End, PageUp,
-// PageDown); 0 for any other key.
+// 0xF704..0xF70F (F1..F12), and navigation/edit keys 0xF727..0xF72D (Insert, Delete, Home, End,
+// PageUp, PageDown; 0xF72A unused); 0 for any other key.
 static int32_t named_key_code(xkb_keysym_t sym) {
     switch (sym) {
         case XKB_KEY_Tab: case XKB_KEY_ISO_Left_Tab: return 9;
@@ -548,10 +548,10 @@ static int32_t named_key_code(xkb_keysym_t sym) {
         case XKB_KEY_Escape: return 27;
         case XKB_KEY_BackSpace: return 127;
         case XKB_KEY_space: return 32;
-        case XKB_KEY_Up: return 0xF700;
-        case XKB_KEY_Down: return 0xF701;
-        case XKB_KEY_Left: return 0xF702;
-        case XKB_KEY_Right: return 0xF703;
+        case XKB_KEY_Up: case XKB_KEY_KP_Up: return 0xF700;
+        case XKB_KEY_Down: case XKB_KEY_KP_Down: return 0xF701;
+        case XKB_KEY_Left: case XKB_KEY_KP_Left: return 0xF702;
+        case XKB_KEY_Right: case XKB_KEY_KP_Right: return 0xF703;
         case XKB_KEY_F1:  return UI_KEY_F1;
         case XKB_KEY_F2:  return UI_KEY_F2;
         case XKB_KEY_F3:  return UI_KEY_F3;
@@ -564,6 +564,7 @@ static int32_t named_key_code(xkb_keysym_t sym) {
         case XKB_KEY_F10: return UI_KEY_F10;
         case XKB_KEY_F11: return UI_KEY_F11;
         case XKB_KEY_F12: return UI_KEY_F12;
+        case XKB_KEY_Insert: case XKB_KEY_KP_Insert: return UI_KEY_INSERT;
         case XKB_KEY_Delete: case XKB_KEY_KP_Delete: return 0xF728;
         case XKB_KEY_Home: case XKB_KEY_KP_Home: return 0xF729;
         case XKB_KEY_End: case XKB_KEY_KP_End: return 0xF72B;
