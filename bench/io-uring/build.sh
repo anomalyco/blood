@@ -17,8 +17,8 @@ set -eu
 unset CDPATH
 
 call_dir=$(pwd -P)
-here=$(cd -- "$(dirname -- "$0")" && pwd -P)
-repo=$(cd -- "$here/../.." && pwd -P)
+here=$(cd -P -- "$(dirname -- "$0")" && pwd -P)
+repo=$(cd -P -- "$here/../.." && pwd -P)
 
 cmd="build"
 if [ "$#" -gt 0 ]; then
@@ -93,7 +93,7 @@ check_existing_stage_dir() {
     reject_symlink "$dir"
     if [ -e "$dir" ]; then
         [ -d "$dir" ] || die_stage "STAGE_DIR component is not a directory: $dir"
-        real=$(cd -- "$dir" && pwd -P)
+        real=$(cd -P -- "$dir" && pwd -P)
         check_no_repo_overlap "$real"
         case "$real" in
             "$base"/*) ;;
@@ -106,13 +106,44 @@ check_stage_entry() {
     entry=$1
     reject_symlink "$entry"
     if [ -d "$entry" ]; then
-        real=$(cd -- "$entry" && pwd -P)
+        real=$(cd -P -- "$entry" && pwd -P)
         check_no_repo_overlap "$real"
         case "$real" in
             "$base"/*) ;;
             *) die_stage "STAGE_DIR entry escapes STAGE_DIR: $entry -> $real" ;;
         esac
     fi
+}
+
+validate_stage_base() {
+    check_no_repo_overlap "$base"
+    reject_symlink "$base/$stage_marker"
+    if [ -e "$base/$stage_marker" ] && [ ! -f "$base/$stage_marker" ]; then
+        die_stage "STAGE_DIR marker is not a regular file: $base/$stage_marker"
+    fi
+    if ! entries=$(ls -A -- "$base"); then
+        die_stage "STAGE_DIR is not readable: $base"
+    fi
+    if [ -n "$entries" ]; then
+        if [ ! -f "$base/$stage_marker" ]; then
+            die_stage "STAGE_DIR is non-empty and not owned by build.sh (missing $stage_marker): $base"
+        fi
+        if ! marker_val=$(cat -- "$base/$stage_marker") || [ "$marker_val" != "io-uring-bench-stage-v1" ]; then
+            die_stage "STAGE_DIR marker is invalid or unreadable: $base/$stage_marker"
+        fi
+    fi
+    for d in "$base/ws" "$base/db" "$base/ws/pkg" "$base/ws/bench"; do
+        check_existing_stage_dir "$d"
+    done
+    for e in "$base/ws/std" "$base/ws/bench/io-uring" "$base/ws/workspace.blood"; do
+        check_stage_entry "$e"
+    done
+    if [ -e "$base/ws/workspace.blood" ] && [ ! -f "$base/ws/workspace.blood" ]; then
+        die_stage "STAGE_DIR workspace.blood is not a regular file: $base/ws/workspace.blood"
+    fi
+    for p in $stage_pkgs; do
+        check_stage_entry "$base/ws/pkg/$p"
+    done
 }
 
 # Validate user-supplied STAGE_DIR before resolving BLOOD or creating/deleting anything.
@@ -129,35 +160,8 @@ if [ -n "${STAGE_DIR:-}" ]; then
     if [ -e "$raw_base" ] || [ -L "$raw_base" ]; then
         reject_symlink "$raw_base"
         [ -d "$raw_base" ] || die_stage "STAGE_DIR is not a directory: $raw_base"
-        base=$(cd -- "$raw_base" && pwd -P)
-        check_no_repo_overlap "$base"
-        reject_symlink "$base/$stage_marker"
-        if [ -e "$base/$stage_marker" ] && [ ! -f "$base/$stage_marker" ]; then
-            die_stage "STAGE_DIR marker is not a regular file: $base/$stage_marker"
-        fi
-        if ! entries=$(ls -A -- "$base"); then
-            die_stage "STAGE_DIR is not readable: $base"
-        fi
-        if [ -n "$entries" ]; then
-            if [ ! -f "$base/$stage_marker" ]; then
-                die_stage "STAGE_DIR is non-empty and not owned by build.sh (missing $stage_marker): $base"
-            fi
-            if ! marker_val=$(cat -- "$base/$stage_marker") || [ "$marker_val" != "io-uring-bench-stage-v1" ]; then
-                die_stage "STAGE_DIR marker is invalid or unreadable: $base/$stage_marker"
-            fi
-        fi
-        for d in "$base/ws" "$base/db" "$base/ws/pkg" "$base/ws/bench"; do
-            check_existing_stage_dir "$d"
-        done
-        for e in "$base/ws/std" "$base/ws/bench/io-uring" "$base/ws/workspace.blood"; do
-            check_stage_entry "$e"
-        done
-        if [ -e "$base/ws/workspace.blood" ] && [ ! -f "$base/ws/workspace.blood" ]; then
-            die_stage "STAGE_DIR workspace.blood is not a regular file: $base/ws/workspace.blood"
-        fi
-        for p in $stage_pkgs; do
-            check_stage_entry "$base/ws/pkg/$p"
-        done
+        base=$(cd -P -- "$raw_base" && pwd -P)
+        validate_stage_base
         stage_exists=1
     else
         probe=$raw_base
@@ -172,8 +176,9 @@ if [ -n "${STAGE_DIR:-}" ]; then
             probe=$(dirname -- "$probe")
         done
         [ -d "$probe" ] || die_stage "STAGE_DIR parent is not a directory: $probe"
-        probe_real=$(cd -- "$probe" && pwd -P)
-        check_no_repo_overlap "${probe_real%/}/$suffix"
+        probe_real=$(cd -P -- "$probe" && pwd -P)
+        raw_base="${probe_real%/}/$suffix"
+        check_no_repo_overlap "$raw_base"
     fi
 fi
 
@@ -192,17 +197,17 @@ esac
 
 if [ "$keep_stage" -eq 1 ]; then
     if [ "$stage_exists" -eq 0 ]; then
-        mkdir -p "$raw_base"
+        mkdir -p -- "$raw_base"
         reject_symlink "$raw_base"
-        base=$(cd -- "$raw_base" && pwd -P)
-        check_no_repo_overlap "$base"
+        base=$(cd -P -- "$raw_base" && pwd -P)
     fi
+    validate_stage_base
     if [ ! -e "$base/$stage_marker" ]; then
         (set -C; printf 'io-uring-bench-stage-v1\n' >"$base/$stage_marker")
     fi
 else
     base=$(mktemp -d "${TMPDIR:-/tmp}/io-uring-bench.XXXXXX")
-    base=$(cd -- "$base" && pwd -P)
+    base=$(cd -P -- "$base" && pwd -P)
 fi
 
 cleanup() {
@@ -252,7 +257,7 @@ Workspace {
 EOF
 mv -f "$ws_tmp" "$ws/workspace.blood"
 
-cd -- "$ws"
+cd -P -- "$ws"
 if ! db_entries=$(ls -A -- "$db"); then
     die_stage "STAGE_DIR/db is not readable: $db"
 fi

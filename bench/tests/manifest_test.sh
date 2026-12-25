@@ -565,6 +565,19 @@ else
 fi
 iu_expect_usage "io-uring/build.sh rejects STAGE_DIR inside repo" "inside the repository" env STAGE_DIR="$REPO/bench/io-uring/out-stage-test" sh "$BENCH_DIR/io-uring/build.sh" check
 
+mkdir -p "$WORK/iu-lp/a/stage" "$WORK/iu-lp/b/sub" "$WORK/iu-lp/b/stage/ws/std"
+printf 'io-uring-bench-stage-v1\n' >"$WORK/iu-lp/a/stage/.io-uring-bench-stage"
+printf 'sentinel\n' >"$WORK/iu-lp/b/stage/ws/std/keep"
+ln -s "$WORK/iu-lp/b/sub" "$WORK/iu-lp/a/link"
+iu_expect_usage "io-uring/build.sh resolves symlink-parent/.. physically (existing)" "not owned by build.sh" env STAGE_DIR="$WORK/iu-lp/a/link/../stage" sh "$BENCH_DIR/io-uring/build.sh" check
+ln -s "$REPO/bench/io-uring" "$WORK/iu-lp/repo-link"
+iu_expect_usage "io-uring/build.sh resolves symlink-parent/.. physically (missing)" "inside the repository" env STAGE_DIR="$WORK/iu-lp/repo-link/../out-stage-test" sh "$BENCH_DIR/io-uring/build.sh" check
+if [ -f "$WORK/iu-lp/b/stage/ws/std/keep" ]; then
+    ok "io-uring/build.sh leaves symlink-parent/.. target intact"
+else
+    fail "io-uring/build.sh leaves symlink-parent/.. target intact" "sentinel deleted"
+fi
+
 if [ "$(id -u)" -ne 0 ]; then
     mkdir -p "$WORK/iu-noread/ws/std"
     printf 'sentinel\n' >"$WORK/iu-noread/ws/std/keep"
@@ -635,14 +648,24 @@ case "$sub" in
         ;;
     load)
         wl="http_exchange"
+        conns=16
+        threads=2
+        streams=16
+        warmup=200
         reqs=10
         while [ "$#" -gt 0 ]; do
             case "$1" in
                 --workload) wl=$2; shift 2 ;;
+                --conns) conns=$2; shift 2 ;;
+                --threads) threads=$2; shift 2 ;;
+                --streams) streams=$2; shift 2 ;;
+                --warmup) warmup=$2; shift 2 ;;
                 --requests) reqs=$2; shift 2 ;;
                 *) shift ;;
             esac
         done
+        if [ "$threads" -gt "$conns" ]; then threads=$conns; fi
+        if [ "$wl" != "grpc_unary" ]; then streams=1; fi
         if [ "${IU_FAKE_SRV:-sleep}" = "exit" ]; then sleep 0.05; fi
         mode=${IU_FAKE_CLI:-ok}
         if [ "$mode" = "fail_second" ]; then
@@ -653,21 +676,27 @@ case "$sub" in
         fi
         case "$mode" in
             ok)
-                printf '{"workload":"%s","conns":1,"threads":1,"streams":1,"warmup":0,"requests":%s,"completed":%s,"errors":0,"elapsed_ns":1000000,"rps":100,"p50_us":10,"p95_us":20,"p99_us":30,"min_us":5,"max_us":40,"digest":"0000000000000001","expected_digest":"0000000000000001","outcome":"ok","parity_ok":true,"error":null}\n' "$wl" "$reqs" "$reqs"
+                printf '{"workload":"%s","conns":%s,"threads":%s,"streams":%s,"warmup":%s,"requests":%s,"completed":%s,"errors":0,"elapsed_ns":1000000,"rps":100,"p50_us":10,"p95_us":20,"p99_us":30,"min_us":5,"max_us":40,"digest":"0000000000000001","expected_digest":"0000000000000001","outcome":"ok","parity_ok":true,"error":null}\n' "$wl" "$conns" "$threads" "$streams" "$warmup" "$reqs" "$reqs"
                 ;;
             exec_err)
-                printf '{"workload":"%s","conns":1,"threads":1,"streams":1,"warmup":0,"requests":%s,"completed":1,"errors":1,"elapsed_ns":1000000,"rps":999999,"p50_us":999,"p95_us":999,"p99_us":999,"min_us":999,"max_us":999,"digest":"0000000000000000","expected_digest":"0000000000000001","outcome":"error","parity_ok":false,"error":"timed out"}\n' "$wl" "$reqs"
+                printf '{"workload":"%s","conns":%s,"threads":%s,"streams":%s,"warmup":%s,"requests":%s,"completed":1,"errors":1,"elapsed_ns":1000000,"rps":999999,"p50_us":999,"p95_us":999,"p99_us":999,"min_us":999,"max_us":999,"digest":"0000000000000000","expected_digest":"0000000000000001","outcome":"error","parity_ok":false,"error":"timed out"}\n' "$wl" "$conns" "$threads" "$streams" "$warmup" "$reqs"
                 exit 1
                 ;;
             parity_err)
-                printf '{"workload":"%s","conns":1,"threads":1,"streams":1,"warmup":0,"requests":%s,"completed":1,"errors":1,"elapsed_ns":1000000,"rps":999999,"p50_us":999,"p95_us":999,"p99_us":999,"min_us":999,"max_us":999,"digest":"0000000000000002","expected_digest":"0000000000000001","outcome":"parity_failed","parity_ok":false,"error":"mismatch"}\n' "$wl" "$reqs"
+                printf '{"workload":"%s","conns":%s,"threads":%s,"streams":%s,"warmup":%s,"requests":%s,"completed":1,"errors":1,"elapsed_ns":1000000,"rps":999999,"p50_us":999,"p95_us":999,"p99_us":999,"min_us":999,"max_us":999,"digest":"0000000000000002","expected_digest":"0000000000000001","outcome":"parity_failed","parity_ok":false,"error":"mismatch"}\n' "$wl" "$conns" "$threads" "$streams" "$warmup" "$reqs"
                 exit 1
                 ;;
             missing_digest)
-                printf '{"workload":"%s","requests":%s,"completed":%s,"errors":0,"elapsed_ns":1,"rps":1,"p50_us":1,"p95_us":1,"p99_us":1,"min_us":1,"max_us":1,"outcome":"ok","parity_ok":true}\n' "$wl" "$reqs" "$reqs"
+                printf '{"workload":"%s","conns":%s,"threads":%s,"streams":%s,"warmup":%s,"requests":%s,"completed":%s,"errors":0,"elapsed_ns":1,"rps":1,"p50_us":1,"p95_us":1,"p99_us":1,"min_us":1,"max_us":1,"outcome":"ok","parity_ok":true}\n' "$wl" "$conns" "$threads" "$streams" "$warmup" "$reqs" "$reqs"
+                ;;
+            newline_digest)
+                printf '{"workload":"%s","conns":%s,"threads":%s,"streams":%s,"warmup":%s,"requests":%s,"completed":%s,"errors":0,"elapsed_ns":1,"rps":1,"p50_us":1,"p95_us":1,"p99_us":1,"min_us":1,"max_us":1,"digest":"0000000000000001\\njunk","expected_digest":"0000000000000001\\njunk","outcome":"ok","parity_ok":true}\n' "$wl" "$conns" "$threads" "$streams" "$warmup" "$reqs" "$reqs"
                 ;;
             wrong_reqs)
-                printf '{"workload":"%s","requests":0,"completed":0,"errors":0,"elapsed_ns":1,"rps":1,"p50_us":1,"p95_us":1,"p99_us":1,"min_us":1,"max_us":1,"digest":"0000000000000001","expected_digest":"0000000000000001","outcome":"ok","parity_ok":true}\n' "$wl"
+                printf '{"workload":"%s","conns":%s,"threads":%s,"streams":%s,"warmup":%s,"requests":0,"completed":0,"errors":0,"elapsed_ns":1,"rps":1,"p50_us":1,"p95_us":1,"p99_us":1,"min_us":1,"max_us":1,"digest":"0000000000000001","expected_digest":"0000000000000001","outcome":"ok","parity_ok":true}\n' "$wl" "$conns" "$threads" "$streams" "$warmup"
+                ;;
+            wrong_cfg)
+                printf '{"workload":"%s","conns":1,"threads":1,"streams":1,"warmup":0,"requests":%s,"completed":%s,"errors":0,"elapsed_ns":1,"rps":1,"p50_us":1,"p95_us":1,"p99_us":1,"min_us":1,"max_us":1,"digest":"0000000000000001","expected_digest":"0000000000000001","outcome":"ok","parity_ok":true}\n' "$wl" "$reqs" "$reqs"
                 ;;
         esac
         ;;
@@ -707,7 +736,7 @@ EOF
         fail "io-uring/run.sh classifies parity mismatch as parity_failed and excludes it from medians" "rc=$iu_rc"
     fi
 
-    for iu_bad_cli in missing_digest wrong_reqs; do
+    for iu_bad_cli in missing_digest newline_digest wrong_reqs wrong_cfg; do
         iu_rc=0
         IU_FAKE_SRV=sleep IU_FAKE_CLI="$iu_bad_cli" sh "$BENCH_DIR/io-uring/run.sh" --tier smoke --rounds 1 --workloads http_exchange --requests 10 --bin "$iu_fake" --no-table --out "$WORK/iu-$iu_bad_cli.json" >"$WORK/out" 2>"$WORK/err" || iu_rc=$?
         if [ "$iu_rc" -eq 1 ] && jq -e '.status == "error" and (.trials | length) == 0 and .parity.mismatches == 0 and .parity.incomplete == 1 and .parity.ok == false' "$WORK/iu-$iu_bad_cli.json" >/dev/null 2>&1; then

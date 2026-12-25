@@ -32,7 +32,7 @@ set -eu
 unset CDPATH
 export LC_ALL=C
 
-here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+here=$(cd -P -- "$(dirname -- "$0")" && pwd -P)
 all_workloads="http_app,http_exchange,http_worker,grpc_unary"
 
 tier="standard"
@@ -449,17 +449,30 @@ run_trial() {
     if [ "$fd_inspected" -eq 1 ]; then fd_inspected_json=true; else fd_inspected_json=false; fi
     if [ "$server_alive" -eq 1 ]; then server_alive_json=true; else server_alive_json=false; fi
 
-    if [ -z "$cli_out" ] || ! printf '%s' "$cli_out" | jq -se --arg wl "$wl" --argjson reqs "$requests" '
+    if [ "$client_threads" -lt "$conns" ]; then eff_threads=$client_threads; else eff_threads=$conns; fi
+    if [ "$wl" = "grpc_unary" ]; then eff_streams=$streams; else eff_streams=1; fi
+
+    if [ -z "$cli_out" ] || ! printf '%s' "$cli_out" | jq -se \
+        --arg wl "$wl" \
+        --argjson conns "$conns" \
+        --argjson threads "$eff_threads" \
+        --argjson streams "$eff_streams" \
+        --argjson warmup "$warmup" \
+        --argjson reqs "$requests" '
         length == 1 and (.[0] | (
             type == "object"
             and .workload == $wl
+            and .conns == $conns
+            and .threads == $threads
+            and .streams == $streams
+            and .warmup == $warmup
             and .requests == $reqs
             and (.outcome == "ok" or .outcome == "error" or .outcome == "parity_failed")
             and (.errors | type == "number" and isfinite and . >= 0 and floor == .)
             and (.completed | type == "number" and isfinite and . >= 0 and floor == . and . <= $reqs)
             and (.parity_ok | type == "boolean")
-            and (.digest | type == "string" and test("^[0-9a-f]{16}$"))
-            and (.expected_digest | type == "string" and test("^[0-9a-f]{16}$"))
+            and (.digest | type == "string" and length == 16 and test("^[0-9a-f]{16}$"))
+            and (.expected_digest | type == "string" and length == 16 and test("^[0-9a-f]{16}$"))
             and (.elapsed_ns | type == "number" and isfinite and . >= 0)
             and (.rps | type == "number" and isfinite and . >= 0)
             and (.p50_us | type == "number" and isfinite and . >= 0)
