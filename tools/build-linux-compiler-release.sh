@@ -565,11 +565,27 @@ set -eu
 real=$BLOOD_RELEASE_CLANG
 sysroot=$BLOOD_RELEASE_SYSROOT
 compat=$BLOOD_RELEASE_COMPAT
+probe_v=0
+probe_only=1
+skip_next=0
 for a in "$@"; do
+  if [ "$skip_next" = 1 ]; then
+    skip_next=0
+    continue
+  fi
   case $a in
     --version|-dumpmachine|-print-*|-###) exec "$real" "$@" ;;
+    -v) probe_v=1 ;;
+    --target=*) ;;
+    --target|-target) skip_next=1 ;;
+    *) probe_only=0 ;;
   esac
 done
+# Forward standalone `-v` (with optional target) for Clang default-config probes without appending
+# link objects; verbose compiles and links still take the sysroot branches below.
+if [ "$probe_v" = 1 ] && [ "$probe_only" = 1 ]; then
+  exec "$real" "$@"
+fi
 if [ -n "${BLOOD_RELEASE_FLAG_DIR:-}" ]; then
   for a in "$@"; do
     case $a in
@@ -695,6 +711,11 @@ printf '  jobs       %s\n' "$jobs"
 printf '%s\n' "  probe      wrapper (lto=$release_lto, pgo=$release_pgo) + sysroot link"
 printf '%s\n' '#include <stdio.h>' 'int main(void) { return 0; }' > "$work/tmp/probe.c"
 : > "$work/logs/preflight.log"
+if ! "$wrapper" -v >> "$work/logs/preflight.log" 2>&1 || \
+   ! "$wrapper" -v --target="$target_triple" >> "$work/logs/preflight.log" 2>&1; then
+    tail -n 20 "$work/logs/preflight.log" >&2
+    die "wrapper -v default-config probe failed (log: $work/logs/preflight.log)"
+fi
 probe_lto_flag=
 if [ "$release_lto" = thin ]; then
     probe_lto_flag=-flto=thin
