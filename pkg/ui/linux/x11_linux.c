@@ -664,17 +664,30 @@ typedef struct {
     uint8_t  min_key_code, max_key_code, first_type, n_types, first_key_sym, n_key_syms;
 } XkbMapNotifyWire;
 
+typedef struct {
+    uint8_t  response_type, xkb_type;
+    uint16_t sequence;
+    uint32_t time;
+    uint8_t  device_id, mods, base_mods, latched_mods, locked_mods, group;
+    int16_t  base_group, latched_group;
+    uint8_t  locked_group, compat_state, grab_mods, compat_grab_mods, lookup_mods, compat_lookup_mods;
+    uint16_t ptr_btn_state, changed;
+    uint8_t  keycode, event_type, req_major, req_minor;
+} XkbStateNotifyWire;
+
 _Static_assert(sizeof(XkbNewKbdNotifyWire) <= 32u && sizeof(XkbMapNotifyWire) <= 32u, "xkb event fits 32B");
+_Static_assert(sizeof(XkbStateNotifyWire) == 32u, "XkbStateNotify size");
 enum {
     X11_XKB_KEY_SYMS_MASK = 0x0002u,
     X11_XKB_MOD_MAP_MASK = 0x0004u,
     X11_XKB_NKN_KEYCODES_MASK = 0x0001u,
     X11_XKB_NKN_DEVICE_ID_MASK = 0x0004u,
+    X11_XKB_STATE_MOD_MASK = 0x0001u,
 };
 
 // Negotiate XKB 1.0 on this connection so KeyPress.state carries real group bits [14:13] instead
-// of core compatibility modifiers, then select NewKeyboardNotify + MapNotify (KeySyms | ModMap)
-// because Xorg suppresses core MappingNotify for layout changes on XKB-aware clients.
+// of core compatibility modifiers, then select NewKeyboardNotify, MapNotify (KeySyms | ModMap),
+// and StateNotify (ModifierState) before reading initial state with XkbGetState.
 static void x11_init_xkb_ext(LinuxShell *s) {
     static xcb_extension_t xkb_ext = { "XKEYBOARD", 0 };
     if (!s || !s->xcb) return;
@@ -693,27 +706,37 @@ static void x11_init_xkb_ext(LinuxShell *s) {
     if (!ok) return;
     s->x11_has_xkb = true;
     if (s->no_key) return;
-    struct { uint8_t major, minor; uint16_t len, dev, pad; } st_req = { qr->major_opcode, 4u, 2u, 0x0100u, 0u };
-    _Static_assert(sizeof(st_req) == 8u, "XkbGetState size");
-    const xcb_protocol_request_t stmeta = { .count = 1u, .ext = &xkb_ext, .opcode = 4u, .isvoid = 0u };
-    struct iovec stp[3] = { { 0 }, { 0 }, { &st_req, sizeof(st_req) } };
-    xcb_generic_error_t *sterr = NULL;
-    uint8_t *strep = (uint8_t *)xcb_wait_for_reply(s->xcb, xcb_send_request(s->xcb, XCB_REQUEST_CHECKED, &stp[2], &stmeta), &sterr);
-    if (!sterr && strep && strep[0] == 1u) s->x11_xkb_core_dev = strep[1];
-    free(strep);
-    free(sterr);
-    // affectWhich: NewKeyboard(1<<0) | MapNotify(1<<1); affectMap/map: KeySyms(1<<1) | ModifierMap(1<<2).
+    // affectWhich: NewKeyboard(1<<0) | MapNotify(1<<1) | StateNotify(1<<2);
+    // selectAll: NewKeyboard; affectMap/map: KeySyms | ModifierMap; affectState/stateDetails: ModifierState.
+    // Subscribe before XkbGetState so transitions around startup buffer in order instead of being missed.
     uint16_t map_mask = (uint16_t)(X11_XKB_KEY_SYMS_MASK | X11_XKB_MOD_MAP_MASK);
-    struct { uint8_t major, minor; uint16_t len, dev, affect_which, clear, select_all, affect_map, map; } sel_req = {
-        qr->major_opcode, 1u, 4u, 0x0100u, 3u, 0u, 1u, map_mask, map_mask
+    struct {
+        uint8_t major, minor;
+        uint16_t len, dev, affect_which, clear, select_all, affect_map, map, affect_state, state_details;
+    } sel_req = {
+        qr->major_opcode, 1u, 5u, 0x0100u, 7u, 0u, 1u, map_mask, map_mask,
+        X11_XKB_STATE_MOD_MASK, X11_XKB_STATE_MOD_MASK
     };
-    _Static_assert(sizeof(sel_req) == 16u, "XkbSelectEvents size");
+    _Static_assert(sizeof(sel_req) == 20u, "XkbSelectEvents size");
     const xcb_protocol_request_t smeta = { .count = 1u, .ext = &xkb_ext, .opcode = 1u, .isvoid = 1u };
     struct iovec sp[3] = { { 0 }, { 0 }, { &sel_req, sizeof(sel_req) } };
     xcb_void_cookie_t sc = { xcb_send_request(s->xcb, XCB_REQUEST_CHECKED, &sp[2], &smeta) };
     xcb_generic_error_t *serr = xcb_request_check(s->xcb, sc);
     if (!serr && !xcb_connection_has_error(s->xcb) && qr->first_event >= 64u && qr->first_event < 128u) s->x11_xkb_ev = qr->first_event;
     free(serr);
+    if (s->x11_xkb_ev == 0u) return;
+    struct { uint8_t major, minor; uint16_t len, dev, pad; } st_req = { qr->major_opcode, 4u, 2u, 0x0100u, 0u };
+    _Static_assert(sizeof(st_req) == 8u, "XkbGetState size");
+    const xcb_protocol_request_t stmeta = { .count = 1u, .ext = &xkb_ext, .opcode = 4u, .isvoid = 0u };
+    struct iovec stp[3] = { { 0 }, { 0 }, { &st_req, sizeof(st_req) } };
+    xcb_generic_error_t *sterr = NULL;
+    uint8_t *strep = (uint8_t *)xcb_wait_for_reply(s->xcb, xcb_send_request(s->xcb, XCB_REQUEST_CHECKED, &stp[2], &stmeta), &sterr);
+    if (!sterr && strep && strep[0] == 1u) {
+        s->x11_xkb_core_dev = strep[1];
+        s->x11_xkb_raw_mods = strep[8];
+    }
+    free(strep);
+    free(sterr);
 }
 
 static uint8_t x11_xkb_mod_bit(struct xkb_keymap *map, const char *name) {
@@ -1271,6 +1294,20 @@ static uint32_t x11_pointer_mods(const LinuxShell *s, uint16_t state) {
          | ((mods & XCB_MOD_MASK_4) ? MOD_SUPER : 0u);
 }
 
+static void x11_emit_mods(LinuxShell *s, uint32_t mods) {
+    if (mods == s->x11_last_mods) return;
+    s->x11_last_mods = mods;
+    ui_linux_push(s, (HostEvent){ .kind = EV_MODS, .mods = mods, .t_ns = mono_ns() });
+}
+
+static uint32_t x11_translate_host_mods(LinuxShell *s, uint8_t raw_mods) {
+    if (s->xkb_st) {
+        xkb_state_update_mask(s->xkb_st, x11_state_mods(s, raw_mods), 0u, 0u, 0u, 0u, 0u);
+        return xkb_mods(s->xkb_st);
+    }
+    return x11_pointer_mods(s, raw_mods);
+}
+
 static inline bool x11_button_code(uint8_t detail, uint32_t *out) {
     switch (detail) {
         case 1u: *out = UI_BUTTON_LEFT; return true;
@@ -1334,7 +1371,13 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
             if (!s->no_key
                 && (fe->mode == XCB_NOTIFY_MODE_NORMAL || fe->mode == XCB_NOTIFY_MODE_WHILE_GRABBED)
                 && fe->detail != XCB_NOTIFY_DETAIL_POINTER) {
+                bool was_focused = s->focused;
                 set_focus(s, type == XCB_FOCUS_IN);
+                if (was_focused && !s->focused) {
+                    s->x11_last_mods = 0u;
+                } else if (!was_focused && s->focused && s->x11_xkb_ev != 0u) {
+                    x11_emit_mods(s, x11_translate_host_mods(s, s->x11_xkb_raw_mods));
+                }
             }
         } else if (type == XCB_MOTION_NOTIFY) {
             if (!s->ignores_mouse) {
@@ -1449,6 +1492,14 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                     if (!refreshed_mods && (xm.changed & X11_XKB_MOD_MAP_MASK) != 0u) {
                         x11_keymap_refresh_mods(s);
                     }
+                }
+            } else if (sub == 2u) {
+                XkbStateNotifyWire sn;
+                memcpy(&sn, ev, sizeof(sn));
+                if ((s->x11_xkb_core_dev == 0u || sn.device_id == s->x11_xkb_core_dev)
+                    && (sn.changed & X11_XKB_STATE_MOD_MASK) != 0u) {
+                    s->x11_xkb_raw_mods = sn.mods;
+                    if (s->focused) x11_emit_mods(s, x11_translate_host_mods(s, sn.mods));
                 }
             }
         } else if (type == XCB_MAPPING_NOTIFY && !s->no_key) {
@@ -1618,6 +1669,8 @@ UI_LINUX_INTERNAL void teardown_x11(LinuxShell *s) {
     s->x11_mods_dirty = false;
     s->x11_xkb_ev = 0u;
     s->x11_xkb_core_dev = 0u;
+    s->x11_xkb_raw_mods = 0u;
+    s->x11_last_mods = 0u;
     s->xkb_rules_names = XCB_ATOM_NONE;
     s->x11_min_kc = 0u;
     s->x11_max_kc = 0u;
