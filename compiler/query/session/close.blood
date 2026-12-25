@@ -2,16 +2,28 @@ namespace blood.query;
 
 /// Close a validated `LinkInputs` value using the pinned reader's wave without starting producers.
 priv fn close_link_inputs(mut r: PinnedQuery, link: blood_core.Product, inputs: LinkInputs) -> ClosedBundle needs { std.sys.Fs } fails { QueryFault } {
-    let (program, _) = close_link_inputs_cached(mut r, link, inputs, "", false, .BranchGreen, .None)?
+    let (program, _) = close_link_inputs_cached(mut r, link, inputs, .Bypass, .BranchGreen, .None)?
     program
 }
 
-priv fn close_link_inputs_cached(mut r: PinnedQuery, link: blood_core.Product, inputs: LinkInputs, disk_dir: str, writable: bool, index_kind: IndexKind, replayed_from: Option<CacheStamp>) -> (ClosedBundle, Option<PendingCloseWrite>) needs { std.sys.Fs } fails { QueryFault } {
+priv fn close_link_inputs_cached(
+    mut r: PinnedQuery, link: blood_core.Product, inputs: LinkInputs,
+    plan: CloseCachePlan, index_kind: IndexKind, replayed_from: Option<CacheStamp>,
+) -> (ClosedBundle, Option<PendingCloseWrite>) needs { std.sys.Fs } fails { QueryFault } {
     let pin = r.cache.pin.fence
     // The wave travels as its own value for this pass, so an admission can extend the input memo it
     // carries without borrowing the pinned reader twice; every exit puts it back.
     let wave = r.wave
-    let closed = try close_link_cached(mut r.owner, mut r.cache, pin, mut wave, link, inputs, disk_dir, writable, index_kind, replayed_from)
+    let closed = match plan {
+        .Bypass => try close_link_cached(
+            mut r.owner, mut r.cache, pin, mut wave, link, inputs,
+            "", false, index_kind, replayed_from,
+        )
+        .Store { disk_dir, writable } => try close_link_cached(
+            mut r.owner, mut r.cache, pin, mut wave, link, inputs,
+            disk_dir, writable, index_kind, replayed_from,
+        )
+    }
     r.wave = wave
     match closed {
         .Ok(value) => value
@@ -19,13 +31,16 @@ priv fn close_link_inputs_cached(mut r: PinnedQuery, link: blood_core.Product, i
     }
 }
 
-priv fn closed_at_cached(mut r: PinnedQuery, link: blood_core.Product, disk_dir: str, writable: bool, index_kind: IndexKind, replayed_from: Option<CacheStamp>) -> (ClosedBundle, Option<PendingCloseWrite>) needs { std.sys.Fs } fails { QueryFault } {
+priv fn closed_at_cached(
+    mut r: PinnedQuery, link: blood_core.Product,
+    plan: CloseCachePlan, index_kind: IndexKind, replayed_from: Option<CacheStamp>,
+) -> (ClosedBundle, Option<PendingCloseWrite>) needs { std.sys.Fs } fails { QueryFault } {
     ensure_dev_link(mut r, link)?
     // Lend the cached directory instead of copying all of it: the bundle copies only the graph and
     // test tables it keeps. Every exit puts it back.
     let links = move r.links
     r.links = Map.new()
-    let closed = try close_cached_link(mut r, link, links, disk_dir, writable, index_kind, replayed_from)
+    let closed = try close_cached_link(mut r, link, links, plan, index_kind, replayed_from)
     r.links = move links
     match closed {
         .Ok(value) => value
@@ -33,9 +48,13 @@ priv fn closed_at_cached(mut r: PinnedQuery, link: blood_core.Product, disk_dir:
     }
 }
 
-priv fn close_cached_link(mut r: PinnedQuery, link: blood_core.Product, links: Map<blood_core.Product, LinkInputs>, disk_dir: str, writable: bool, index_kind: IndexKind, replayed_from: Option<CacheStamp>) -> (ClosedBundle, Option<PendingCloseWrite>) needs { std.sys.Fs } fails { QueryFault } {
+priv fn close_cached_link(
+    mut r: PinnedQuery, link: blood_core.Product,
+    links: Map<blood_core.Product, LinkInputs>,
+    plan: CloseCachePlan, index_kind: IndexKind, replayed_from: Option<CacheStamp>,
+) -> (ClosedBundle, Option<PendingCloseWrite>) needs { std.sys.Fs } fails { QueryFault } {
     let .Some(inputs) = links.get_view(link) else { fail QueryFault.MissingFacet }
-    close_link_inputs_cached(mut r, link, inputs, disk_dir, writable, index_kind, replayed_from)?
+    close_link_inputs_cached(mut r, link, inputs, plan, index_kind, replayed_from)?
 }
 
 /// A full close can open a verified facet on this pin. It cannot start a producer.
@@ -744,27 +763,128 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
     }
 }
 
-pub fn QuerySession.closed(mut cs: QuerySession, root: blood_core.Product) -> ClosedBundle needs { std.sys.Fs } fails { QueryFault } {
-    let link = selected_root(cs, root)?
-    let bypass = close_cache_env_bypass() || cs.reader.cache.mode is .Cold
-    if !bypass {
-        if cs.closed_full.get_cloned(link) is .Some(cached) {
-            live_fence(cs)?
-            return cached
+priv enum CloseCachePlan {
+    Bypass
+    Store { disk_dir: str, writable: bool }
+}
+
+priv enum ClosedLookup {
+    Hit(ClosedBundle)
+    Miss(CloseCachePlan)
+}
+
+/// Return `true` when `request.state` and `request.exports` match `target` with exact length and
+/// order, without allocating a temporary `Vec<Lineage>`.
+priv fn close_request_matches_state_and_exports(
+    request: LinkRequest, target: CloseTarget,
+) -> bool {
+    if request.state != target.state || request.exports.len() != target.exports.len() {
+        return false
+    }
+    for i in 0..target.exports.len() {
+        if request.exports[i] != as_lineage(target.exports[i]) { return false }
+    }
+    true
+}
+
+priv fn verify_link_member_rows(
+    members: Map<(blood_core.Product, blood_core.Product), (blood.link.UnitId, blood.Hash)>,
+    link: blood_core.Product,
+    rows: [DevRow],
+) fails { QueryFault } {
+    for row in rows {
+        if !link_member_matches(members, link, row) { fail .Invalid }
+    }
+}
+
+/// Cheaply check that `inputs` matches member root `link` and this session's pinned target and
+/// decoded `r.members` table without re-decoding or re-packing the `.LinkInputs` facet.
+priv fn verify_closed_link_inputs(
+    cs: QuerySession, link: blood_core.Product, inputs: LinkInputs,
+) fails { QueryFault } {
+    let .Member(id) = link.subject else { fail .Invalid }
+    if !(cs.reader.scope is .Roots) || inputs.units.len() == 0 { fail .Invalid }
+    let .Some(raw_target) = cs.reader.wave.parameters.get_view(close_target_key()) else {
+        fail .Invalid
+    }
+    let target = decode_answer<CloseTarget>(raw_target.view_of()) ?? fail .Invalid
+    if inputs.request.target != target.triple ||
+        !close_request_matches_state_and_exports(inputs.request, target) {
+        fail .Invalid
+    }
+    match inputs.request.roots {
+        .Main(entry) => if as_id(entry) != id { fail .Invalid }
+        .Tests(tests) => {
+            if target.library() || tests.len() != 1 || as_id(tests[0]) != id ||
+                inputs.cones.len() != 1 || inputs.cases.len() != 1 {
+                fail .Invalid
+            }
         }
     }
-    let disk_dir = if !bypass { cs.cache_dir.clone() } else { "" }
-    let writable = !bypass && cs.close_cache_writable
-    let (program, pending) = closed_at_cached(mut cs.reader, link, disk_dir, writable, cs.index_kind, cs.result.replayed_from)?
+    verify_link_member_rows(cs.reader.members, link, inputs.units.view_of())?
+}
+
+priv fn closed_lookup(
+    cs: QuerySession, link: blood_core.Product,
+) -> ClosedLookup needs { std.sys.Fs } fails { QueryFault } {
+    if close_cache_env_bypass() || cs.reader.cache.mode is .Cold { return .Miss(.Bypass) }
+    if cs.closed_full.get_cloned(link) is .Some(cached) {
+        live_fence(cs)?
+        return .Hit(cached)
+    }
+    .Miss(.Store { disk_dir: cs.cache_dir.clone(), writable: cs.close_cache_writable })
+}
+
+priv fn closed_finish(
+    mut cs: QuerySession, link: blood_core.Product, plan: CloseCachePlan,
+    move program: ClosedBundle, move pending: Option<PendingCloseWrite>,
+) -> ClosedBundle needs { std.sys.Fs } fails { QueryFault } {
     live_fence(cs)?
     if move pending is .Some(write) {
         let guard = CloseLiveGuard { expected_owner: cs.result.owner, pin: cs.result.evaluated }
         close_commit_pending_write(move write, cs.reader.owner, cs.reader.cache.pin, guard)
     }
-    if !bypass && program.units.len() <= CLOSE_MEMO_MAX_UNITS && cs.closed_full.len() < CLOSE_MEMO_MAX_ENTRIES {
+    if plan is .Store && program.units.len() <= CLOSE_MEMO_MAX_UNITS &&
+        cs.closed_full.len() < CLOSE_MEMO_MAX_ENTRIES {
         cs.closed_full.insert(link, program.clone())
     }
     program
+}
+
+pub fn QuerySession.closed(
+    mut cs: QuerySession, root: blood_core.Product,
+) -> ClosedBundle needs { std.sys.Fs } fails { QueryFault } {
+    let link = selected_root(cs, root)?
+    let plan = match closed_lookup(cs, link)? {
+        .Hit(cached) => return cached
+        .Miss(plan) => plan
+    }
+    let (program, pending) = closed_at_cached(
+        mut cs.reader, link, plan, cs.index_kind, cs.result.replayed_from,
+    )?
+    closed_finish(mut cs, link, plan, move program, move pending)?
+}
+
+/// Close a `.Member` `root` using the `LinkInputs` already returned by `cs.selected_link(root)` on
+/// this same session, avoiding a second `.LinkInputs` unpack on a memo miss after `selected_link`
+/// moved it out of the session cache. Rejects non-`.Member` roots (such as `.Group` test cohorts),
+/// and checks `inputs.request`, non-empty `inputs.units`, and every unit row's `(id, stamp)`
+/// against this session's decoded member table (failing `QueryFault.Invalid` on mismatch), without
+/// re-decoding or re-hashing the remaining fields; callers must pass the unmodified `LinkInputs`
+/// returned by `cs.selected_link(root)` on this session.
+pub fn QuerySession.closed_with_link(
+    mut cs: QuerySession, root: blood_core.Product, inputs: LinkInputs,
+) -> ClosedBundle needs { std.sys.Fs } fails { QueryFault } {
+    let link = selected_root(cs, root)?
+    verify_closed_link_inputs(cs, link, inputs)?
+    let plan = match closed_lookup(cs, link)? {
+        .Hit(cached) => return cached
+        .Miss(plan) => plan
+    }
+    let (program, pending) = close_link_inputs_cached(
+        mut cs.reader, link, inputs, plan, cs.index_kind, cs.result.replayed_from,
+    )?
+    closed_finish(mut cs, link, plan, move program, move pending)?
 }
 
 priv fn verify_closed_test_batch(links: Map<blood_core.Product, LinkInputs>, indexes: Map<blood_core.Product, CohortLinkIndex>, link: blood_core.Product, batch: SelectedTestBatch) fails { QueryFault } {
@@ -815,10 +935,7 @@ pub fn QuerySession.closed_test_batch(mut cs: QuerySession, batch: SelectedTestB
     }
     ensure_dev_link(mut cs.reader, link)?
     verify_closed_test_batch(cs.reader.links, cs.cohort_index, link, batch)?
-    for row in batch.link.units {
-        let proj = row.key.projection(row.counted)
-        if cs.reader.members.get_cloned((link, proj)) != .Some((row.id, row.stamp)) { fail QueryFault.Invalid }
-    }
+    verify_link_member_rows(cs.reader.members, link, batch.link.units.view_of())?
     let bypass = close_cache_env_bypass() || cs.reader.cache.mode is .Cold
     let batch_key: Option<blood_core.ContentDigest> = if !bypass && batch.link.units.len() <= CLOSE_MEMO_MAX_UNITS {
         .Some(blood_core.digest(CLOSE_BATCH_KEY_TAG, blood_core.packed(batch.link)))

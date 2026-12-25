@@ -5,7 +5,7 @@
 
 WebSocket handshakes use `std.crypto` even without TLS.
 
-`pkg/http` provides HTTP/1.1 and HTTP/2 clients and servers, HPACK, TLS 1.3 over `pkg/tls`, routing, forms, cookies, HTML and SSE, all in Blood over `std`, `pkg/tls`, `pkg/tls/io` and `pkg/schedule`; `Conn`, `Reader`, `H2Conn` and `Hpack` operate on bytes without sockets, clocks or randomness.
+`pkg/http` provides HTTP/1.1 and HTTP/2 clients and servers, HPACK, TLS 1.3 over `pkg/tls`, routing, forms, cookies, HTML and SSE, all in Blood over `std`, `pkg/html`, `pkg/tls`, `pkg/tls/io` and `pkg/schedule`; `Conn`, `Reader`, `H2Conn` and `Hpack` operate on bytes without sockets, clocks or randomness.
 
 ## HTTP/1.1 client
 
@@ -75,7 +75,7 @@ namespace app
 struct Note { id: u64, text: str }
 
 @derive(std.Json)
-struct NewNote { text: str }
+struct Note.Draft { text: str }
 
 @derive(http.Api)
 service Notes {
@@ -87,10 +87,10 @@ service Notes {
 
     @http.post(path: "/notes", status: 201)
     @http.body(note)
-    fn add(note: NewNote) -> Note
+    fn add(note: Note.Draft) -> Note
 }
 
-layer NotesInMemory: Notes {
+layer Notes.Memory: Notes {
     let notes: std.sync.Shared<std.sync.Mutex<Vec<Note>>> = std.sync.Shared.new_mutex<Vec<Note>>([])
 
     fn list() -> Vec<Note> { std.sync.Shared.with_mutex(notes, { ns => ns.clone() }) }
@@ -100,7 +100,7 @@ layer NotesInMemory: Notes {
         found ?? fail std.NotFound {}
     }
 
-    fn add(note: NewNote) -> Note {
+    fn add(note: Note.Draft) -> Note {
         std.sync.Shared.with_mutex(notes, { mut ns =>
             let made = Note { id: ns.len() + 1, text: note.text.clone() }
             ns.push(made.clone())
@@ -110,16 +110,16 @@ layer NotesInMemory: Notes {
 }
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
-    provide { std.sys.Host, NotesInMemory, Notes.Http.App } {
+    provide { std.sys.Host, Notes.Memory, Notes.Http.App } {
         std.sys.Stdio.eprintln("http://localhost:8080/notes")
         http.serve(8080)?
     }
 }
 
 test "a new note can be read back" {
-    provide { NotesInMemory, Notes.Http.App, http.Call.Loopback } {
+    provide { Notes.Memory, Notes.Http.App, http.Call.Loopback } {
         let api = Notes.Http.Client { base: "http://local" }
-        let made = api.add(NewNote { text: "milk" })?
+        let made = api.add(Note.Draft { text: "milk" })?
         assert api.get(made.id)? == made
         assert api.list()?.len() == 1
     }
@@ -134,7 +134,7 @@ To stop cleanly on Ctrl-C or when a container is stopped, let `main` watch for t
 
 ```blood
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
-    provide { std.sys.Host, NotesInMemory, Notes.Http.App } {
+    provide { std.sys.Host, Notes.Memory, Notes.Http.App } {
         let listener = http.listen(8080)?
         defer { std.sys.Net.close(move listener) ?? () }
         let signals = std.sys.Signals.open([.Int, .Term])?
@@ -147,7 +147,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
 To read requests and build responses yourself, write an `http.App` layer. `routes` gives each path a number, and `handle` answers it:
 
 ```blood
-layer Hello: http.App {
+layer App.Hello: http.App {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 0)?
         b.add(.Get, "/hello/{name}", 1)?
@@ -163,7 +163,7 @@ layer Hello: http.App {
 }
 ```
 
-`main` provides it the same way: `provide { std.sys.Host, Hello } { http.serve(8080)? }`.
+`main` provides it the same way: `provide { std.sys.Host, App.Hello } { http.serve(8080)? }`.
 
 ### Traps and recoverable failures
 
@@ -177,7 +177,7 @@ Handlers derived with `@derive(http.Api)` or `@derive(http.Route)` map declared 
 
 `serve_handler` drives a `Handler` through the poll reactor. `check_head` runs once per request; a refusal closes the connection before the body is buffered. An accepted incomplete request with `Expect: 100-continue` gets one interim response after framing and size checks; its original read deadline holds across partial writes. `handle` receives a contiguous body, including for chunked input; use `header_in(rx, req.trailers, name)` for trailers and `req.wire_len()` for the pipeline boundary.
 
-Head limit is 8 KiB and 32 fields; `Config` controls decoded bytes (1 MiB default), chunked wire bytes, timeouts and request count. The parser validates origin-form, HTTP(S) absolute-form and `OPTIONS *`; only one chunked transfer coding is decoded. `write_bytes_response` writes binary replies; `PreparedReply.new(status, content_type, move bytes)` implements `Handler`, reuses its serialized head only while Date and persistence agree, and omits HEAD bodies. `begin_chunks`/`write_chunk`/`finish_chunks` stream chunks; only the final call emits the zero chunk.
+Head limits default to 8 KiB (`Config.max_head`) and 32 fields (`Config.max_headers`); `Config` also controls decoded bytes (1 MiB default), chunked wire bytes, timeouts and request count. The parser validates origin-form, HTTP(S) absolute-form and `OPTIONS *`; only one chunked transfer coding is decoded. `write_bytes_response` writes binary replies; `PreparedReply.new(status, content_type, move bytes)` implements `Handler`, reuses its serialized head only while Date and persistence agree, and omits HEAD bodies. `begin_chunks`/`write_chunk`/`finish_chunks` stream chunks; only the final call emits the zero chunk.
 
 - **Routing, forms, cookies, SSE:** `Endpoint` tables match via `resolve` and generate OpenAPI via `openapi`; `serve`/`serve_with`/`serve_on`/`serve_on_signals` serve an `App` layer; `@derive(http.Route)`/`@derive(http.Api)` generate typed handlers and clients. Forms decode `application/x-www-form-urlencoded` and read `Cookie`; RFC 6265 `Set-Cookie` defaults to `HttpOnly; Secure; SameSite=Lax; Path=/` and rejects CR/LF/`;`; signed cookies use keyed BLAKE3 with constant-time `std.crypto.ct_eq`. `CookieJar` keeps cookies in memory with caller-supplied epoch seconds and RFC 6265 scope, path and `Secure`/`__Secure-`/`__Host-` checks. `sse_writer` writes `text/event-stream` and Datastar frames, sanitizing line breaks.
 - **Exchange and lifecycle:** `http.Exchange` is non-`shareable` (middleware hooks delegate via trailing `..`); for optional offload, `Outcome.Pipe` returns `501 Not Implemented` under `PipeLane.None`; `BodyPlan.Worker` runs inline on `Exchange.handle` under `WorkerLane.None` and returns `501` under `WorkerHandler.None` (or when a worker returns `Outcome.Upgrade`); `SseHub.None` returns `false` from `subscribe`; overload sheds `503 Service Unavailable` with optional `Retry-After`; `WorkerPool.new` requires `std.tasks.Tasks` (`WorkerLimitExceeded` above `max_workers()`). Each in-memory `SseHub` and `WorkerPool` attaches to one reactor at a time, and `ServerHandle` / `WorkerPool` handles are non-`Discard` and require explicit `share`/`release`. `BoundServer.bind`/`bind_unix`/`from_listener` return `(BoundServer, ServerHandle)`, where linear `BoundServer` runs via `run`/`run_tls` variants or `close`; `run_tls*` serve HTTP/1.1 over TLS 1.3 (absent or `http/1.1` ALPN only, `IoKind.Invalid` for Unix sockets); `ServerHandle` is `shareable`/`Portable` with immediate `addr`/`port` including the resolved ephemeral port when bound to `0`.
@@ -203,7 +203,7 @@ Call `socket.next(deadline)` until streams complete; match replies by stream ID.
 
 ## TLS 1.3, package shape and tests
 
-TLS 1.3 comes from `pkg/tls` and `pkg/tls/io`, used by `ClientFetch`, `HttpStream` (via `http.Tls`/`http.tls.Live`), `H2Socket`, `http.accept_tls` and `BoundServer.run_tls`/`run_tls_on_signals`; `http.TlsNone` omits native TLS. `pkg/http` declares `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` and depends on `schedule`, `tls` and `tls.io`. Explore with `blood map pkg/http` / `blood show <sym>`.
+TLS 1.3 comes from `pkg/tls` and `pkg/tls/io`, used by `ClientFetch`, `HttpStream` (via `http.Tls`/`http.tls.Live`), `H2Socket`, `http.accept_tls` and `BoundServer.run_tls`/`run_tls_on_signals`; `http.TlsNone` omits native TLS. `pkg/http` declares `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` and depends on `html`, `schedule`, `tls` and `tls.io`. Explore with `blood map pkg/http` / `blood show <sym>`.
 
 ```sh
 blood test pkg/http/
