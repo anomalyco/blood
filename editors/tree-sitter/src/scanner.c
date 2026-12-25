@@ -30,21 +30,24 @@
 ///   line break or `//` line comment, so `view` stays a bare identifier instead
 ///   of opening `view T` across a newline (`eat_view_type` in `parse/type.blood`).
 /// - `NO_POSTFIX_OPEN`: never emitted; valid immediately after contextual
-///   prefix keywords (`assert`, `fail`, `try`, `defer`, `errdefer`) so `(` and
-///   `[` stay plain literals/groups rather than postfixing the keyword.
+///   prefix keywords (`assert`, `fail`, `try`, `defer`, `errdefer`) so `(`,
+///   `[`, and adjacent `"` stay plain operands rather than postfixing or
+///   tagging the keyword.
 /// - `NO_POSTFIX_BRACE`: never emitted; valid immediately after `fail`, `try`,
 ///   `defer`, and `errdefer` (not `assert`, per `assert_operand_start` in
 ///   `parse/expr.blood` and `expr_head_forbids_brace` in `parse/words.blood`) so
 ///   `{` stays a plain block rather than a paren-less trailing-closure call.
-/// - `NO_DETACHED_DOT`: never emitted; valid immediately after `assert` and
-///   `fail` so same-line whitespace-separated `.Variant` / `.{` stays a plain
-///   `.` while attached `assert.member` / `fail.member` and indented
-///   multiline chains like `assert\n  .foo()` / `fail\n  .foo()` stay member
-///   accesses (`fail_is_name` and `assert_takes_operand` in
+/// - `NO_DETACHED_DOT`: never emitted; valid immediately after `assert`,
+///   `fail`, and `try` so same-line whitespace-separated `.Variant` / `.{`
+///   stays a plain `.` while attached `assert.member` / `fail.member` /
+///   `try.member` and indented multiline chains stay member accesses
+///   (`prefix_expr_head_is_name` and `assert_takes_operand` in
 ///   `parse/expr.blood`).
-/// - `NO_MEMBER_DOT`: never emitted; valid immediately after `try` so `.Variant`
-///   and `.{` always start the `try` operand (`parse_try_kind` in
-///   `parse/control.blood`).
+/// - `TAG_OPEN`: zero-width marker emitted immediately before `"` (no
+///   intervening whitespace or comment) when `NO_POSTFIX_OPEN` is not valid, so
+///   statement-leading `defer"x"` / `errdefer"x"` parse as `defer_statement`
+///   (`defer_follows` in `parse/control.blood`) while expression-position
+///   `defer"x"` and dotted tags remain `tagged_string`.
 /// - `PLAIN_STRING_HOLE`: full `${...}` span inside a `test`/`prop` name (where
 ///   interpolation is disabled, per `item_test_name_decode` in
 ///   `parse/item.blood`), scanned as one token so `//` extras cannot slip in
@@ -66,7 +69,7 @@ enum TokenType {
   NO_POSTFIX_OPEN,
   NO_POSTFIX_BRACE,
   NO_DETACHED_DOT,
-  NO_MEMBER_DOT,
+  TAG_OPEN,
   PLAIN_STRING_HOLE,
   INVALID_PLAIN_STRING_HOLE,
   ERROR_SENTINEL,
@@ -75,7 +78,7 @@ enum TokenType {
 enum { MAX_NEST_DEPTH = 64, MAX_LOOKAHEAD = 4096 };
 enum RawStringResult { RAW_NONE, RAW_OK, RAW_ERR };
 enum IdentKind { IDENT_NONE, IDENT_PLAIN, IDENT_RAW };
-enum StringInterp { INTERP_NONE, INTERP_ALLOW };
+enum StringKind { STR_PLAIN, STR_BYTES, STR_C };
 enum HeaderLead { LEAD_BODY, LEAD_PAREN };
 enum BalanceMode { BALANCE_ALL, BALANCE_STRING_HOLE };
 
@@ -129,6 +132,19 @@ static bool is_ident_cont(int32_t c) {
   return is_ident_start(c) || is_digit(c);
 }
 
+static bool is_hole_word(int32_t c, enum BalanceMode mode) {
+  // Mirrors `lex_word_byte` in `parse/lex.blood`, where non-ASCII UTF-8 bytes
+  // count as word bytes and prevent a following `b`/`c`/`r` literal prefix.
+  return is_ident_cont(c) || (mode == BALANCE_STRING_HOLE && c >= 128);
+}
+
+static int hex_value(int32_t c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+  return -1;
+}
+
 /// Advances one code point without skipping. When `budget` is non-NULL,
 /// decrements it first and returns false once exhausted so lookahead stays
 /// bounded on unclosed input while typing.
@@ -145,13 +161,15 @@ static bool advance_bounded(TSLexer *lexer, size_t *budget) {
 /// terminated raw string, `RAW_NONE` when no `"` follows the `#` run (e.g.
 /// `r#fn` or `row`), and `RAW_ERR` on `#` overflow, exhausted budget, or EOF.
 static enum RawStringResult scan_raw_string_after_r(TSLexer *lexer,
-                                                    size_t *budget) {
+                                                    size_t *budget,
+                                                    uint32_t *out_hashes) {
   uint32_t hashes = 0;
   while (!lexer->eof(lexer) && lexer->lookahead == '#') {
     if (hashes == UINT32_MAX) return RAW_ERR;
     hashes++;
     if (!advance_bounded(lexer, budget)) return RAW_ERR;
   }
+  if (out_hashes != NULL) *out_hashes = hashes;
   if (lexer->eof(lexer) || lexer->lookahead != '"') return RAW_NONE;
   if (!advance_bounded(lexer, budget)) return RAW_ERR;
   while (!lexer->eof(lexer)) {
@@ -244,8 +262,72 @@ static enum IdentKind scan_ident(TSLexer *lexer, size_t *budget, char *buf,
   return *out_len > 0 ? kind : IDENT_NONE;
 }
 
-static bool skip_char_literal(TSLexer *lexer, size_t *budget) {
+/// Validates one `\` escape inside a `BALANCE_STRING_HOLE` nested literal,
+/// matching `string_escape_bytes`, `bytes_scan_end`, and `cstr_scan_end` in
+/// `parse/string/scan.blood`.
+static bool skip_hole_escape(TSLexer *lexer, size_t *budget,
+                             enum StringKind kind) {
+  if (!advance_bounded(lexer, budget) || lexer->eof(lexer)) return false;
+  int32_t b = lexer->lookahead;
   if (!advance_bounded(lexer, budget)) return false;
+  if (b == 'x') {
+    if (lexer->eof(lexer)) return false;
+    int hi = hex_value(lexer->lookahead);
+    if (hi < 0 || !advance_bounded(lexer, budget) || lexer->eof(lexer)) {
+      return false;
+    }
+    int lo = hex_value(lexer->lookahead);
+    if (lo < 0 || !advance_bounded(lexer, budget)) return false;
+    int val = hi * 16 + lo;
+    if (kind != STR_BYTES && val > 127) return false;
+    if (kind == STR_C && val == 0) return false;
+    return true;
+  }
+  if (b == 'u') {
+    if (kind == STR_BYTES || lexer->eof(lexer) || lexer->lookahead != '{') {
+      return false;
+    }
+    if (!advance_bounded(lexer, budget)) return false;
+    if (!lexer->eof(lexer) && lexer->lookahead == '+') {
+      if (!advance_bounded(lexer, budget)) return false;
+    }
+    uint32_t val = 0;
+    bool any = false;
+    while (!lexer->eof(lexer) && lexer->lookahead != '}') {
+      int d = hex_value(lexer->lookahead);
+      if (d < 0 || val > 0x10FFFu) return false;
+      val = val * 16u + (uint32_t)d;
+      if (val > 0x10FFFFu) return false;
+      any = true;
+      if (!advance_bounded(lexer, budget)) return false;
+    }
+    if (!any || lexer->eof(lexer) || (val >= 0xD800u && val <= 0xDFFFu)) {
+      return false;
+    }
+    if (kind == STR_C && val == 0) return false;
+    return advance_bounded(lexer, budget);
+  }
+  if (b == '0') return kind != STR_C;
+  return b == '"' || b == '\'' || b == '\\' || b == 'n' || b == 'r' ||
+         b == 't';
+}
+
+static bool skip_char_literal(TSLexer *lexer, size_t *budget,
+                              enum BalanceMode mode) {
+  if (!advance_bounded(lexer, budget)) return false;
+  if (mode == BALANCE_STRING_HOLE) {
+    if (lexer->eof(lexer) || lexer->lookahead == '\'' ||
+        is_newline(lexer->lookahead)) {
+      return false;
+    }
+    if (lexer->lookahead == '\\') {
+      if (!skip_hole_escape(lexer, budget, STR_PLAIN)) return false;
+    } else if (!advance_bounded(lexer, budget)) {
+      return false;
+    }
+    if (lexer->eof(lexer) || lexer->lookahead != '\'') return false;
+    return advance_bounded(lexer, budget);
+  }
   while (!lexer->eof(lexer)) {
     if (lexer->lookahead == '\\') {
       if (!advance_bounded(lexer, budget)) return false;
@@ -265,20 +347,19 @@ static bool skip_char_literal(TSLexer *lexer, size_t *budget) {
 static bool skip_balanced(TSLexer *lexer, size_t *budget, int32_t open,
                           size_t depth, enum BalanceMode mode);
 
-/// Skips `"..."` or (with `INTERP_ALLOW` only; `b"""` and `c"""` are rejected
+/// Skips `"..."` or (with `STR_PLAIN` only; `b"""` and `c"""` are rejected
 /// per `bytes_scan_end` / `cstr_scan_end`) `"""..."""` starting at the opening
-/// `"`. Handles `\` escapes and, with `INTERP_ALLOW`, skips `$$` and nested
-/// `${...}` interpolation holes.
+/// `"`. Handles `\` escapes (validated in `BALANCE_STRING_HOLE` mode) and, with
+/// `STR_PLAIN`, skips `$$` and nested `${...}` interpolation holes.
 static bool skip_string_or_block_string(TSLexer *lexer, size_t *budget,
-                                        size_t depth,
-                                        enum StringInterp interp,
+                                        size_t depth, enum StringKind kind,
                                         enum BalanceMode mode) {
   if (!advance_bounded(lexer, budget)) return false;
   bool is_block = false;
   if (!lexer->eof(lexer) && lexer->lookahead == '"') {
     if (!advance_bounded(lexer, budget)) return false;
     if (!lexer->eof(lexer) && lexer->lookahead == '"') {
-      if (interp != INTERP_ALLOW) return false;
+      if (kind != STR_PLAIN) return false;
       if (!advance_bounded(lexer, budget)) return false;
       is_block = true;
     } else {
@@ -290,10 +371,14 @@ static bool skip_string_or_block_string(TSLexer *lexer, size_t *budget,
     int32_t c = lexer->lookahead;
     if (c == '\\') {
       quotes = 0;
-      if (!advance_bounded(lexer, budget)) return false;
-      if (lexer->eof(lexer)) return false;
-      if (!advance_bounded(lexer, budget)) return false;
-    } else if (interp == INTERP_ALLOW && c == '$') {
+      if (mode == BALANCE_STRING_HOLE) {
+        if (!skip_hole_escape(lexer, budget, kind)) return false;
+      } else {
+        if (!advance_bounded(lexer, budget)) return false;
+        if (lexer->eof(lexer)) return false;
+        if (!advance_bounded(lexer, budget)) return false;
+      }
+    } else if (kind == STR_PLAIN && c == '$') {
       quotes = 0;
       if (!advance_bounded(lexer, budget)) return false;
       if (!lexer->eof(lexer) && lexer->lookahead == '$') {
@@ -301,12 +386,26 @@ static bool skip_string_or_block_string(TSLexer *lexer, size_t *budget,
       } else if (!lexer->eof(lexer) && lexer->lookahead == '{') {
         if (!skip_balanced(lexer, budget, '{', depth + 1, mode)) return false;
       }
+    } else if (mode == BALANCE_STRING_HOLE && kind == STR_C && c == '$') {
+      quotes = 0;
+      if (!advance_bounded(lexer, budget)) return false;
+      if (!lexer->eof(lexer) && lexer->lookahead == '$') {
+        if (!advance_bounded(lexer, budget)) return false;
+      } else if (!lexer->eof(lexer) &&
+                 (lexer->lookahead == '{' ||
+                  is_ident_start(lexer->lookahead))) {
+        return false;
+      }
     } else if (c == '"') {
       if (!advance_bounded(lexer, budget)) return false;
       if (!is_block) return true;
       quotes++;
       if (quotes == 3) return true;
     } else {
+      if (mode == BALANCE_STRING_HOLE &&
+          ((kind == STR_BYTES && c >= 128) || (kind == STR_C && c == 0))) {
+        return false;
+      }
       quotes = 0;
       if (!advance_bounded(lexer, budget)) return false;
     }
@@ -317,9 +416,10 @@ static bool skip_string_or_block_string(TSLexer *lexer, size_t *budget,
 /// Skips a balanced delimiter starting at `open`, ignoring delimiters inside
 /// strings, raw strings, and chars. In `BALANCE_ALL` mode (for `$(...)` quote
 /// splices), tracks `()`, `[]`, and `{}` on a bounded stack and skips `//`
-/// comments. In `BALANCE_STRING_HOLE` mode (matching `string_hole_end_depth`
-/// in `parse/string/scan.blood`), counts only `{}` (while `depth` bounds nested
-/// `${...}` recursion) and rejects `\` and `//`/`/*`.
+/// comments. In `BALANCE_STRING_HOLE` mode (mirroring `string_hole_end_depth`
+/// in `parse/string/scan.blood`, capped at `MAX_NEST_DEPTH` = 64 vs. the
+/// compiler's `MAX_PARSE_DEPTH` = 128), counts only `{}` and rejects `\` and
+/// `//`/`/*`.
 static bool skip_balanced(TSLexer *lexer, size_t *budget, int32_t open,
                           size_t depth, enum BalanceMode mode) {
   if (depth >= MAX_NEST_DEPTH) return false;
@@ -344,35 +444,53 @@ static bool skip_balanced(TSLexer *lexer, size_t *budget, int32_t open,
     } else if (c == '\\' && mode == BALANCE_STRING_HOLE) {
       return false;
     } else if (c == '"') {
-      if (!skip_string_or_block_string(lexer, budget, child_depth, INTERP_ALLOW,
+      if (!skip_string_or_block_string(lexer, budget, child_depth, STR_PLAIN,
                                        mode)) {
         return false;
       }
     } else if (c == '\'') {
-      if (!skip_char_literal(lexer, budget)) return false;
+      if (!skip_char_literal(lexer, budget, mode)) return false;
     } else if (c == 'r') {
       if (!advance_bounded(lexer, budget)) return false;
-      enum RawStringResult r = scan_raw_string_after_r(lexer, budget);
+      uint32_t hashes = 0;
+      enum RawStringResult r =
+          scan_raw_string_after_r(lexer, budget, &hashes);
       if (r == RAW_ERR) return false;
       if (r == RAW_NONE) {
-        while (!lexer->eof(lexer) && is_ident_cont(lexer->lookahead)) {
-          if (!advance_bounded(lexer, budget)) return false;
+        if (mode == BALANCE_STRING_HOLE) {
+          if (hashes == 0) {
+            while (!lexer->eof(lexer) && is_hole_word(lexer->lookahead, mode)) {
+              if (!advance_bounded(lexer, budget)) return false;
+            }
+          } else if (hashes == 1 && !lexer->eof(lexer) &&
+                     (is_ident_start(lexer->lookahead) ||
+                      lexer->lookahead >= 128)) {
+            while (!lexer->eof(lexer) && is_ident_cont(lexer->lookahead)) {
+              if (!advance_bounded(lexer, budget)) return false;
+            }
+            if (!lexer->eof(lexer) && lexer->lookahead >= 128) return false;
+          }
+        } else {
+          while (!lexer->eof(lexer) && is_ident_cont(lexer->lookahead)) {
+            if (!advance_bounded(lexer, budget)) return false;
+          }
         }
       }
     } else if (c == 'b' || c == 'c') {
       if (!advance_bounded(lexer, budget)) return false;
       if (!lexer->eof(lexer) && lexer->lookahead == '"') {
-        if (!skip_string_or_block_string(lexer, budget, child_depth, INTERP_NONE,
+        enum StringKind kind = (c == 'b') ? STR_BYTES : STR_C;
+        if (!skip_string_or_block_string(lexer, budget, child_depth, kind,
                                          mode)) {
           return false;
         }
       } else {
-        while (!lexer->eof(lexer) && is_ident_cont(lexer->lookahead)) {
+        while (!lexer->eof(lexer) && is_hole_word(lexer->lookahead, mode)) {
           if (!advance_bounded(lexer, budget)) return false;
         }
       }
-    } else if (is_ident_cont(c)) {
-      while (!lexer->eof(lexer) && is_ident_cont(lexer->lookahead)) {
+    } else if (is_hole_word(c, mode)) {
+      while (!lexer->eof(lexer) && is_hole_word(lexer->lookahead, mode)) {
         if (!advance_bounded(lexer, budget)) return false;
       }
     } else if (mode == BALANCE_STRING_HOLE && c == '{') {
@@ -625,6 +743,13 @@ bool tree_sitter_blood_external_scanner_scan(void *payload, TSLexer *lexer,
   }
   if (valid_symbols[STRING_CONTENT]) return false;
 
+  if (valid_symbols[TAG_OPEN] && !valid_symbols[NO_POSTFIX_OPEN] &&
+      !lexer->eof(lexer) && lexer->lookahead == '"') {
+    lexer->mark_end(lexer);
+    lexer->result_symbol = TAG_OPEN;
+    return true;
+  }
+
   if (!valid_symbols[RAW_STRING] && !valid_symbols[NO_NL_LBRACKET] &&
       !valid_symbols[NO_NL_LPAREN] && !valid_symbols[NO_NL_CLOSURE_LBRACE] &&
       !valid_symbols[MEMBER_DOT] && !valid_symbols[VIEW_EOL]) {
@@ -666,7 +791,7 @@ bool tree_sitter_blood_external_scanner_scan(void *payload, TSLexer *lexer,
 
   if (valid_symbols[RAW_STRING] && lexer->lookahead == 'r') {
     lexer->advance(lexer, false);
-    if (scan_raw_string_after_r(lexer, NULL) != RAW_OK) return false;
+    if (scan_raw_string_after_r(lexer, NULL, NULL) != RAW_OK) return false;
     lexer->mark_end(lexer);
     lexer->result_symbol = RAW_STRING;
     return true;
@@ -699,7 +824,7 @@ bool tree_sitter_blood_external_scanner_scan(void *payload, TSLexer *lexer,
     return false;
   }
 
-  if (valid_symbols[MEMBER_DOT] && !valid_symbols[NO_MEMBER_DOT] &&
+  if (valid_symbols[MEMBER_DOT] &&
       !(valid_symbols[NO_DETACHED_DOT] && !saw_newline && saw_hspace) &&
       lexer->lookahead == '.') {
     lexer->advance(lexer, false);
