@@ -397,8 +397,10 @@ static void toplevel_min_size(LinuxShell *s) {
 UI_LINUX_INTERNAL void sync_wayland_min_size(LinuxShell *s) {
     if (!s || s->kind != UI_SURFACE_WAYLAND || !s->xdg_top) return;
     toplevel_min_size(s);
-    // The shown buffer may not divide by a pending scale, a fatal error to commit: the next frame commits both.
-    if (s->wl_surf && !s->wl_scale_pending) wl_surface_commit(s->wl_surf);
+    // Defer the commit while a new buffer scale or acked configure awaits a matching buffer.
+    if (s->wl_surf && !s->wl_scale_pending && !s->wl_ack_pending) {
+        wl_surface_commit(s->wl_surf);
+    }
     if (s->wl_dpy) (void)wl_display_flush(s->wl_dpy);
 }
 
@@ -773,6 +775,7 @@ static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
     xdg_surface_ack_configure(xs, ser);
     // Only a change is news: a configure sent before a fullscreen request repeats the old state.
     if (s->acked_full != s->pending_full) s->fullscreen = s->acked_full = s->pending_full;
+    bool was_configured = s->configured;
     s->configured = true;
     bool was_fixed = s->acked_fixed;
     bool was_int = s->wl_int_scale;
@@ -781,6 +784,7 @@ static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
     s->acked_h = (s->pending_fixed && s->pending_h > 0) ? s->pending_h : 0;
     s->acked_fixed = s->acked_w > 0 || s->acked_h > 0;
     uint32_t old_w = s->w_pt, old_h = s->h_pt;
+    bool same_pt_resized = false;
     if (s->acked_fixed) {
         uint32_t nw = s->w_pt, nh = s->h_pt, px_w = 0u, px_h = 0u;
         float es = 1.0f;
@@ -789,6 +793,7 @@ static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
         if ((!was_fixed || old_aw != s->acked_w || old_ah != s->acked_h ||
              was_int != s->wl_int_scale) && s->w_pt == old_w && s->h_pt == old_h) {
             resize_gpu_for_shell(s);
+            same_pt_resized = s->gpu != NULL;
         }
     } else if (s->pending_w > 0 && s->pending_h > 0) {
         float req_ui = s->ui_scale > 0.0f ? s->ui_scale : 1.0f;
@@ -810,6 +815,7 @@ static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
             if (s->gpu && (changed || was_fixed || !was_int)) {
                 ui_linux_wayland_gpu_dims(s, WL_DIMS_GPU_INT, &tw, &th, &px_w, &px_h, &es);
                 ui_gpu_resize(s->gpu, tw, th, es);
+                if (!changed) same_pt_resized = true;
             }
             if (changed) {
                 ui_linux_push(s, (HostEvent){
@@ -821,10 +827,17 @@ static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
             set_size(s, nw, nh);
             if ((was_fixed || was_int) && s->w_pt == old_w && s->h_pt == old_h) {
                 resize_gpu_for_shell(s);
+                same_pt_resized = s->gpu != NULL;
             }
         }
     } else if (was_fixed) {
         resize_gpu_for_shell(s);
+        same_pt_resized = s->gpu != NULL;
+    }
+    if (same_pt_resized) ui_linux_request_repaint(s);
+    if (!was_configured || same_pt_resized ||
+        (s->gpu && (s->w_pt != old_w || s->h_pt != old_h))) {
+        s->wl_ack_pending = true;
     }
     if (s->gpu && was_int != s->wl_int_scale && (s->min_w_pt > 0.0f || s->min_h_pt > 0.0f)) {
         sync_wayland_min_size(s);
@@ -1074,6 +1087,7 @@ static void destroy_toplevel(LinuxShell *s) {
     s->acked_full = false;
     s->acked_fixed = false;
     s->wl_int_scale = false;
+    s->wl_ack_pending = false;
     s->acked_w = 0;
     s->acked_h = 0;
 }
@@ -1363,7 +1377,12 @@ UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s) {
         // Hiding cleared pinned and fallback state in destroy_toplevel without touching s->gpu.
         // If the remap configure already entered integer fallback, surf_configure just resized
         // s->gpu (including WL_DIMS_GPU_INT for floating configures), so do not overwrite it.
-        if (!s->wl_int_scale) resize_gpu_for_shell(s);
+        if (!s->wl_int_scale) {
+            resize_gpu_for_shell(s);
+            if (s->wl_int_scale && (s->min_w_pt > 0.0f || s->min_h_pt > 0.0f)) {
+                sync_wayland_min_size(s);
+            }
+        }
     }
     return 1;
 fail:

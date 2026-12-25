@@ -587,16 +587,11 @@ UI_LINUX_INTERNAL void resize_gpu_for_shell(LinuxShell *s) {
     uint32_t gh = s->h_pt;
     uint32_t px_w = 0u;
     uint32_t px_h = 0u;
-    bool was_int = s->wl_int_scale;
     if (s->kind == UI_SURFACE_WAYLAND) {
         wayland_gpu_dims(s, WL_DIMS_GPU, &gw, &gh, &px_w, &px_h, &es);
     }
     if (px_w != 0u || px_h != 0u) ui_gpu_resize_px(s->gpu, gw, gh, px_w, px_h, es);
     else ui_gpu_resize(s->gpu, gw, gh, es);
-    if (s->kind == UI_SURFACE_WAYLAND && was_int != s->wl_int_scale &&
-        (s->min_w_pt > 0.0f || s->min_h_pt > 0.0f)) {
-        sync_wayland_min_size(s);
-    }
 }
 
 #if UI_LINUX_HAS_TEXT_INPUT
@@ -1835,7 +1830,10 @@ static uint64_t present_scene(
     linux_oob_filter_free(&oob_owned);
     // No frame, no commit: the compositor will never answer this request.
     if (us == 0 && s->kind == UI_SURFACE_WAYLAND) wayland_drop_frame(s);
-    if (us > 0) s->wl_scale_pending = false;
+    if (us > 0) {
+        s->wl_scale_pending = false;
+        s->wl_ack_pending = false;
+    }
     if (s->kind == UI_SURFACE_WAYLAND && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) {
         shell_die(s);
     }
@@ -2200,7 +2198,11 @@ void blood_ui_set_logical_size(uint64_t host, uint32_t w_pt, uint32_t h_pt) {
     s->w_pt = w_pt;
     s->h_pt = h_pt;
     configure_x11_window_size(s);
+    bool was_int = s->wl_int_scale;
     resize_gpu_for_shell(s);
+    if (was_int != s->wl_int_scale && (s->min_w_pt > 0.0f || s->min_h_pt > 0.0f)) {
+        sync_wayland_min_size(s);
+    }
     pthread_mutex_lock(&s->mu);
     linux_patch_synthetic_resize_locked(host, s);
     pthread_mutex_unlock(&s->mu);

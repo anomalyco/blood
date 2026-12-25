@@ -137,6 +137,7 @@ typedef struct LinuxShell {
     uint32_t              wl_comp_ver;
     int32_t               wl_buffer_scale;
     bool                  wl_scale_pending; // a new buffer scale waits for a buffer that fits it
+    bool                  wl_ack_pending; // an acked configure waits for a matching buffer
     struct xdg_wm_base   *xdg_base;
     struct zxdg_decoration_manager_v1 *deco_mgr;
     struct zxdg_toplevel_decoration_v1 *deco;
