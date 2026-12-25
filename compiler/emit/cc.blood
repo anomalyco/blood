@@ -399,14 +399,24 @@ priv fn link_package_with_host(
     let is_clang = need_driver && blood.drive_core.link_driver_is_clang(
         eff_plan.target, eff_plan.kind, resolved_cc, eff_plan.knobs.lto,
     )
-    // Resolve ELF driver triple, `ld.lld`, and TLSDESC once so shared ThinLTO `flock` locking,
-    // fallback to per-DB/disabled cache, and `link_objects_with` cannot diverge or re-probe.
-    let elf_choice: Option<blood.drive_core.ElfLinkChoice> = if is_clang && is_elf {
-        let cc_prog = blood.drive_core.link_cc_program(
+    // Resolve ELF driver triple, `ld.lld` choice, and TLSDESC once so shared ThinLTO `flock`
+    // locking, fallback to per-DB/disabled cache, and `link_objects_with` share one pinned choice
+    // without re-probing `-dumpmachine` or TLSDESC. When shared ThinLTO is eligible,
+    // `emit_thinlto_prove_linker` separately runs `lp_prove_elf_lld` (`resolve_elf_lld`), which
+    // spawns at most one uncached `clang -print-prog-name=<lld> -v` probe (including on warm
+    // repeats; opaque paths, slashless hits, and environment overrides fail closed before
+    // spawning) for unpinned `.Lld`/`.Versioned` choices to prove the concrete executable and
+    // check it against this pinned choice.
+    let cc_prog: Option<str> = if is_clang {
+        .Some(blood.drive_core.link_cc_program(
             eff_plan.kind, eff_plan.target, resolved_cc, eff_plan.knobs.lto,
-        )
+        ))
+    } else {
+        .None
+    }
+    let elf_choice: Option<blood.drive_core.ElfLinkChoice> = if is_elf && cc_prog is .Some(prog) {
         let c = blood.drive_core.link_resolve_elf_choice(
-            eff_plan, eff_inputs.ld_flags, cc_path, cc_prog, host,
+            eff_plan, eff_inputs.ld_flags, cc_path, prog, host,
         )
         eff_plan.knobs.probed_target = .Some(c.target_triple.clone())
         eff_plan.knobs.probed_lld = .Some(c.lld.clone())
@@ -436,7 +446,7 @@ priv fn link_package_with_host(
             } else {
                 .None
             }
-            let lock_opt: Option<std.os.Fd> = if shared_eligible && is_clang {
+            let lock_opt: Option<std.os.Fd> = if shared_eligible && cc_prog is .Some(prog) {
                 let (lld, lld_tlsdesc): (blood.drive_core.LinkLld, bool) = match elf_choice {
                     .Some(c) => (c.lld.clone(), c.lld_tlsdesc)
                     .None => (.Absent, false)
@@ -451,15 +461,36 @@ priv fn link_package_with_host(
                         let tlsdesc = blood.drive_core.link_tls_args_for(
                             eff_plan, lld, eff_plan.knobs,
                         ).len() > 0
-                        let dig = emit_thinlto_partition_digest(eff_plan, tcc, lld, tlsdesc)
-                        match emit_thinlto_prepare_shared(eff_dir, objs_dir, dig) {
+                        // Non-ELF targets (including Windows COFF Release ThinLTO, which passes
+                        // `-flto=thin` so `link_win_lld_argv` rejects it and `clang` drives the
+                        // link) have `elf_choice == None` and fail closed to per-DB (or disable on
+                        // alias) until they have a dispatch-matched linker proof.
+                        let proved_linker: Option<ThinLtoLinkerIdentity> = match elf_choice {
+                            .Some(choice) => emit_thinlto_prove_linker(
+                                emit_toolchain_cache_dir(),
+                                eff_plan.target,
+                                cc_path,
+                                prog,
+                                choice,
+                                eff_inputs.ld_flags,
+                            ),
+                            .None => .None,
+                        }
+                        let prepared = match proved_linker {
+                            .Some(linker) => {
+                                let digest = emit_thinlto_partition_digest(
+                                    eff_plan, tcc, tlsdesc, linker, eff_inputs.ld_flags,
+                                )
+                                emit_thinlto_prepare_shared(eff_dir, objs_dir, digest)
+                            }
+                            .None => emit_thinlto_prepare_fallback(
+                                emit_thinlto_hc_dir_of(eff_dir), objs_dir,
+                            ),
+                        }
+                        match prepared {
                             .Locked { fd } => {
                                 shared_thinlto_dir = .Some(eff_dir.clone())
                                 eff_plan.knobs.thinlto_cache_shared = true
-                                if elf_choice is .None {
-                                    eff_plan.knobs.probed_lld = .Some(lld)
-                                    eff_plan.knobs.probed_tlsdesc = .Some(lld_tlsdesc)
-                                }
                                 .Some(move fd)
                             }
                             .FallbackPerDb => .None,
@@ -826,24 +857,83 @@ pub fn emit_thinlto_cache_dir(host_cache: str, objs_dir: str, cc: CcIdentity, ta
     Option.Some { value: std.path.join_in(flavor, std.path.join_in(flavor, hc, "thinlto"), emit_thinlto_partition_hex(tcc)) }
 }
 
-/// Domain-separated digest of the ThinLTO partition identity: compiler identity, target triple,
-/// backend CPU and features, the probed TLS dialect (`tlsdesc`, following the driver and linker
-/// policy) and linker identity (`lld`).
-priv fn emit_thinlto_partition_digest(plan: blood.drive_core.LinkPlan, tcc: CcIdentity, lld: blood.drive_core.LinkLld, tlsdesc: bool) -> str {
-    let lld_tag = match lld {
-        blood.drive_core.LinkLld.Absent => "absent",
-        blood.drive_core.LinkLld.Lld => "lld",
-        blood.drive_core.LinkLld.Versioned { ver } => "ver:$ver",
-        blood.drive_core.LinkLld.At { path } => "path:$path",
+/// Proved ELF `ld.lld` identity encoded into [[ThinLtoPartitionKey]]: the [[lp_lld_tag]] of the
+/// resolved choice, selected path (`argv[0]` / directory), canonical target, and 256-bit tool
+/// identity digest from [[tool_content]] under the trusted-toolchain contract (embedded ELF64
+/// `NT_GNU_BUILD_ID` or Mach-O `LC_UUID` unless absent or `BLOOD_VERIFY=1` / `full`; no `stat`
+/// metadata or zero-digest sentinel in the key).
+@derive(bind.Pack)
+priv struct ThinLtoLinkerIdentity {
+    priv lld_tag: str
+    priv program: str
+    priv real_path: str
+    priv digest: blood.Hash
+}
+
+/// Canonical input struct hashed under `blood.thinlto.partition.v2`.
+@derive(bind.Pack)
+priv struct ThinLtoPartitionKey {
+    priv cc_digest: blood.Hash
+    priv target_triple: str
+    priv lto_cpu: str
+    priv lto_features: str
+    priv wasm_lto_features: str
+    priv tlsdesc: bool
+    priv linker: ThinLtoLinkerIdentity
+    priv ld_flags: Vec<str>
+}
+
+/// Prove and identify the concrete ELF `ld.lld` executable for a shared ThinLTO link, delegating
+/// to [[lp_prove_elf_lld]] (shared with `prove_native_inputs`) and requiring exact agreement with
+/// the `choice` pinned for `link_objects_with`. Non-ELF targets have no `ElfLinkChoice` and are
+/// rejected by the caller before reaching this helper.
+priv fn emit_thinlto_prove_linker(
+    cache_dir: str,
+    target: blood.drive_core.Target,
+    raw_cc: str,
+    cc_prog: str,
+    choice: blood.drive_core.ElfLinkChoice,
+    ld_flags: Vec<str>,
+) -> Option<ThinLtoLinkerIdentity> needs { std.os.Libc } {
+    let proved = lp_prove_elf_lld(cache_dir, blood.drive_core.ElfLldRequest {
+        target,
+        cc_path: cc_prog.clone(),
+        raw_cc: .Some(raw_cc.clone()),
+        ld_flags: ld_flags.clone(),
+        target_triple: .Some(choice.target_triple.clone()),
+    }) ?? return .None
+    if proved.lld != choice.lld { return .None }
+    .Some(ThinLtoLinkerIdentity {
+        lld_tag: lp_lld_tag(proved.lld),
+        program: proved.program,
+        real_path: proved.real_path,
+        digest: proved.digest,
+    })
+}
+
+/// Domain-separated 256-bit digest of the shared ThinLTO partition identity: compiler identity,
+/// canonical target triple, backend CPU and features (plus `wasm_lto_features` as defensive keying;
+/// Wasm does not enter the shared ThinLTO path), the probed TLS dialect (`tlsdesc`), the proved
+/// linker identity ([[tool_content]] trusted-toolchain contract), and ordered `ld_flags`.
+priv fn emit_thinlto_partition_digest(
+    plan: blood.drive_core.LinkPlan,
+    tcc: CcIdentity,
+    tlsdesc: bool,
+    linker: ThinLtoLinkerIdentity,
+    ld_flags: Vec<str>,
+) -> str {
+    let key = ThinLtoPartitionKey {
+        cc_digest: cc_identity_digest(tcc),
+        target_triple: plan.target.triple(),
+        lto_cpu: plan.lto_cpu.clone(),
+        lto_features: plan.lto_features.clone(),
+        wasm_lto_features: plan.wasm_lto_features.clone(),
+        tlsdesc,
+        linker: linker.clone(),
+        ld_flags: ld_flags.clone(),
     }
-    let out: Vec<u8> = []
-    bind.Pack.pack(cc_identity_digest(tcc), mut out.items)
-    bind.Pack.pack(plan.target.triple(), mut out.items)
-    bind.Pack.pack(plan.lto_cpu, mut out.items)
-    bind.Pack.pack(plan.lto_features, mut out.items)
-    bind.Pack.pack(tlsdesc, mut out.items)
-    bind.Pack.pack(lld_tag, mut out.items)
-    blood.Hash.hex(blood.digest("b2.thinlto.partition.v1", out.view_of()))
+    let packed = blood.codec.pack(key)
+    blood.Hash.hex(blood.digest("blood.thinlto.partition.v2", packed.view_of()))
 }
 
 /// Closes `opt`'s descriptor when present, releasing any ThinLTO shared lock first.
