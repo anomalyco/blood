@@ -57,6 +57,13 @@ pub fn treat_as_binary(opts: Options, origin: PathOrigin) -> bool {
     (origin is PathOrigin.Explicit) || opts.binary
 }
 
+/// Whether `opts.encoding` allows searching a raw memory-mapped slice without a transcoder
+/// (subject to BOM inspection via [[named_read]] when `Encoding.Auto`).
+@inline
+priv fn can_map_encoding(opts: Options) -> bool {
+    (opts.encoding is .Auto) || (opts.encoding is .None)
+}
+
 /// Whether ripgrep's verdict on a NUL past a named file's first 64 KiB can differ from bgrep's own
 /// 64 KiB streaming, so the stream hands that NUL to [[finish_late_nul]]: a search that neither
 /// `-a`, `--null-data`, an `-E` decoder nor `-U` already settles. Explicit files follow ripgrep's
@@ -72,7 +79,7 @@ pub fn late_nul_named(opts: Options, origin: PathOrigin) -> bool {
     ((origin is .Explicit) || mapped)
         && mode_ok && !opts.text
         && !opts.null_data && !opts.multiline
-        && ((opts.encoding is .Auto) || (opts.encoding is .None))
+        && can_map_encoding(opts)
 }
 
 /// Whether ripgrep's read buffer decides what a named file prints ([[read_window_start]]), which
@@ -317,10 +324,11 @@ priv fn stop_mapped(
     let explicit: bool = treat_as_binary(opts, origin)
     // On a walked binary quit under `--files-without-match`, ripgrep clears the match count and
     // inverts it (exit 0, empty stdout) while retaining `--stats` counts from earlier lines.
+    // A NUL on a matching line advances `bytes_searched` to the NUL; a context NUL stops at `st.base`.
     if !explicit && (opts.mode is .FilesWithoutMatch) {
-        let elapsed_ns: u64 = if opts.json || opts.stats { elapsed_since(st.start_ns) } else { 0 }
+        let searched: u64 = if p.is_match { p.at } else { st.base }
         if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
-        return FileHit { matched: skipped_binary_hit(opts).matched, matched_lines: st.matched_lines, matches: st.matches, searched: st.base, bytes_printed: st.bytes_printed, elapsed_ns }
+        return walked_binary_quit_hit(opts, st, searched)
     }
     if finish_before_binary(path, opts, e, mut st, mut sink, mut ctx, paint, shape, sink_mode)? is .Some(hit) { return hit }
     if shape is Shape.Context {
@@ -404,6 +412,21 @@ priv fn search_buffered_rest(
 @inline
 pub fn skipped_binary_hit(opts: Options) -> FileHit {
     FileHit { matched: opts.mode is Mode.FilesWithoutMatch, matched_lines: 0, matches: 0, searched: 0 }
+}
+
+/// Result when a walked (non-`--binary`) summary search quits on a NUL byte: clears the official
+/// match (inverting to `true` under `--files-without-match`, matching [[skipped_binary_hit]])
+/// while retaining `--stats` counts accumulated before the quit.
+priv fn walked_binary_quit_hit(opts: Options, st: StreamState, searched: u64) -> FileHit {
+    let elapsed_ns: u64 = if opts.json || opts.stats { elapsed_since(st.start_ns) } else { 0 }
+    FileHit {
+        matched: skipped_binary_hit(opts).matched,
+        matched_lines: st.matched_lines,
+        matches: st.matches,
+        searched,
+        bytes_printed: st.bytes_printed,
+        elapsed_ns,
+    }
 }
 
 /// What this file should print: quiet, matching lines, or context lines. Only a line search has
@@ -559,8 +582,14 @@ pub fn emit_summary_mode(mut sink: std.bytes.Bytes, path: [u8], opts: Options, s
 pub fn file_limit(opts: Options) -> Option<u64> {
     if budget_spent(opts.limit) {
         Option.Some(0)
-    } else if !opts.stats && !opts.json && (opts.quiet || (opts.mode is Mode.List) || (opts.mode is Mode.FilesWithoutMatch)) {
-        Option.Some(1)
+    } else if !opts.stats && !opts.json
+        && (opts.quiet || (opts.mode is .List) || (opts.mode is .FilesWithoutMatch))
+        // Ripgrep does not quit early for `--files-without-match` (including `-q`): under `--mmap`
+        // a later NUL-bearing delivered line still triggers a walked binary quit and flips the exit
+        // code to 0, so preserve the caller's actual `-m` limit.
+        && !((opts.mode is .FilesWithoutMatch) && (opts.mmap is .Always) && !opts.text && !opts.binary && !opts.null_data)
+    {
+        .Some(1)
     } else {
         opts.limit
     }
@@ -689,14 +718,14 @@ priv fn fd_has_match_from_start(opts: Options, e: Engine, fd: std.os.Fd, mut car
 @derive(Copy)
 priv enum BinaryFirstLine {
     Mapped,
-    Buffered,
+    Buffered { nul_lim: u64 },
 }
 
 /// Whether an explicit binary buffer starting at file offset `base` matches on its first line
 /// before `-B`/`-C`/`--passthru` emits a preceding context line and stops without a notice.
-/// `nul_lim` is the first NUL offset within `buf`, clamped to `buf.len()`.
+/// For `.Buffered`, `nul_lim` is the first NUL offset within `buf`, clamped to `buf.len()`.
 priv fn binary_first_line_matches(
-    buf: [u8], nul_lim: u64, base: u64, mode: BinaryFirstLine, opts: Options, e: Engine,
+    buf: [u8], base: u64, mode: BinaryFirstLine, opts: Options, e: Engine,
 ) -> bool fails { std.os.Errno } {
     if opts.before > 0 && base > 0 { return false }
     match mode {
@@ -706,7 +735,7 @@ priv fn binary_first_line_matches(
             let end: u64 = if nl < buf.len() { nl + 1 } else { buf.len() }
             count_block(buf[0..end], opts, e, .Some(1))? > 0
         },
-        .Buffered => {
+        .Buffered { nul_lim } => {
             if nul_lim == 0 {
                 return buf.len() > 0 && buf[0] == 0u8 && count_block(b"\n", opts, e, .Some(1))? > 0
             }
@@ -753,8 +782,23 @@ pub fn search_binary_fd(path: [u8], opts: Options, e: Engine, color: bool, shape
         // convert NUL to `\n` (so `\x00HIT\n` matches `^$` and misses `HIT`). Summary modes emit
         // no context.
         let lim: u64 = if at < scratch.len() { at } else { scratch.len() }
-        let reg_size: u64 = if opts.mmap is .Always { std.os.regular_file_size(fd) } else { 0 }
-        let hit: bool = if reg_size > 0 && reg_size > scratch.len()
+        // Reuse [[can_map_encoding]] and [[named_read]] on the raw file head (not `scratch`, which
+        // may already have a UTF-8 BOM stripped or UTF-16 decoded) so BOM-bearing and `-E` files
+        // stay on the buffered path, matching ripgrep's `slice_needs_transcoding`.
+        let reg_size: u64 = if (opts.mmap is .Always) && can_map_encoding(opts) { std.os.regular_file_size(fd) } else { 0 }
+        let use_mapped: bool = if reg_size > 0 {
+            let head: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4)
+            let seek_ok: bool = (try fd.lseek(0, std.os.SEEK_SET)).is_ok()
+            if seek_ok {
+                let _ = read_append(fd, mut head, 4, 4)?
+                named_read(opts, .Explicit, shape, head.view_of()) is .Mapped
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        let hit: bool = if use_mapped && reg_size > scratch.len()
             && std.bytes.find_byte(scratch.view_of(), 0, scratch.len(), NL) == scratch.len()
         {
             let mapped: Option<std.ReadMap> = try {
@@ -766,13 +810,13 @@ pub fn search_binary_fd(path: [u8], opts: Options, e: Engine, color: bool, shape
                 .Some(map) => {
                     defer { let _ = try std.ReadMap.close(move map); () }
                     let raw: [u8] = std.ReadMap.view_of(map)
-                    binary_first_line_matches(raw, if at < raw.len() { at } else { raw.len() }, 0, .Mapped, opts, e)?
+                    binary_first_line_matches(raw, 0, .Mapped, opts, e)?
                 },
-                .None => binary_first_line_matches(scratch.view_of(), lim, 0, .Buffered, opts, e)?,
+                .None => binary_first_line_matches(scratch.view_of(), 0, .Buffered { nul_lim: lim }, opts, e)?,
             }
         } else {
-            let line_mode: BinaryFirstLine = if reg_size > 0 { .Mapped } else { .Buffered }
-            binary_first_line_matches(scratch.view_of(), lim, 0, line_mode, opts, e)?
+            let line_mode: BinaryFirstLine = if use_mapped { .Mapped } else { .Buffered { nul_lim: lim } }
+            binary_first_line_matches(scratch.view_of(), 0, line_mode, opts, e)?
         }
         scratch.clear()
         if hit { return emit_explicit_binary_hit(path, opts, color, shape, at, lim, mut sink) }
