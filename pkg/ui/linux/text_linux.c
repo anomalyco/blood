@@ -505,7 +505,7 @@ typedef struct {
     uint32_t    n;
     uint32_t    cap;
     // The run's TextRun.shift in pixels and its TextRun.loose: zero for a run at rest.
-    float       shift_x, shift_y, loose;
+    float       shift_x, shift_y, loose, zoom, zoom_y;
 } Emit;
 
 static void emit_glyph(UiText *t, Emit *em, SizedFont *f, uint32_t gid, float gx, float base_px, float dy) {
@@ -527,8 +527,11 @@ static void emit_glyph(UiText *t, Emit *em, SizedFont *f, uint32_t gid, float gx
             g->pos[1] + em->shift_y + em->loose * (base_px - dy - snap_y),
         };
     }
+    if (em->zoom != 1.0f || em->zoom_y != 1.0f) {
+        g->pos = (blood_f32x2){ g->pos[0] * em->zoom, g->pos[1] * em->zoom_y };
+    }
     g->color = em->color;
-    g->size = (blood_f16x2){ (_Float16)e->w, (_Float16)e->h };
+    g->size = (blood_f16x2){ (_Float16)(e->w * em->zoom), (_Float16)(e->h * em->zoom_y) };
     g->uv_pos = (blood_f16x2){ (_Float16)((float)e->x * inv), (_Float16)((float)e->y * inv) };
     g->uv_size = (blood_f16x2){ (_Float16)((float)e->w * inv), (_Float16)((float)e->h * inv) };
     g->clip_ix = em->clip_ix;
@@ -726,6 +729,16 @@ uint32_t ui_text_shape_band(
         if (fb && !fb->used) fb = get_font(t, FALLBACK_SLOT, tr->size_milli);
         if (fb == f) fb = NULL;
         const uint8_t *s = text_bytes + tr->byte_off;
+        em.zoom = ui_run_scale(tr);
+        em.zoom_y = ui_run_scale_y(tr, em.zoom);
+        TextRun natural;
+        if (em.zoom != 1.0f || em.zoom_y != 1.0f) {
+            natural = ui_natural_run_xy(tr, em.zoom, em.zoom_y);
+            tr = &natural;
+            em.loose = 1.0f;
+            em.shift_x /= em.zoom;
+            em.shift_y /= em.zoom_y;
+        }
         float size_pt = (float)tr->size_milli / 16.0f;
         if ((tr->align & UI_RUN_TRIM_CAP) == 0u && tr->rect[3] > size_pt * 2.2f) emit_wrapped(t, &em, f, fb, s, tr->byte_len, tr);
         else emit_line(t, &em, f, fb, s, tr->byte_len, tr);
