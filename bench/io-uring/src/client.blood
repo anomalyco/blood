@@ -1,12 +1,13 @@
 /// Multi-threaded non-blocking `std.sys.Poll` loopback load generator for the
 /// HTTP/1.1 keep-alive workloads and the HTTP/2 multiplexed gRPC unary workload.
-/// Reuses `http.parse_reply_head_span`, `http.H2Conn`, `grpc.frame_message`, and
+/// Reuses `http.parse_reply_head_span`, `http.H2Conn`, `grpc.parse_response_headers`,
+/// `grpc.parse_trailers`, `grpc.ResponseHead.finish`, `grpc.frame_message`, and
 /// `grpc.Deframer`.
 namespace bench.io_uring
 
 priv const HTTP_READ_CHUNK: u64 = 16_384u64
 priv const GRPC_READ_CHUNK: u64 = 65_536u64
-priv const CONNECT_RETRY_MS: i64 = 5i64
+priv const CONNECT_RETRY_NS: u64 = 5_000_000u64
 
 @derive(Copy)
 priv struct InFlight {
@@ -29,13 +30,18 @@ priv struct HttpConn {
     priv in_flight: Option<InFlight> = .None
 }
 
+@derive(Copy, std.Eq)
+priv enum StreamEnd {
+    Open
+    Closed
+}
+
 priv struct GrpcFlight {
     priv stream: u32
     priv seq: u64
     priv sent_ns: u64
     priv phase: Phase
-    priv http_ok: bool = false
-    priv grpc_ok: bool = false
+    priv head: Option<grpc.ResponseHead> = .None
     priv body: Vec<u8>
 }
 
@@ -54,7 +60,7 @@ priv struct WorkerResult {
     priv digest: u64 = 0u64
     priv end_ns: u64 = 0u64
     priv latencies: Vec<u64>
-    priv error: str = ""
+    priv failure: Option<RunError> = .None
 }
 
 @derive(Copy)
@@ -139,20 +145,34 @@ priv fn connect_with_retry(port: u16, deadline_ns: u64) -> std.os.Fd
 {
     let addr = std.sys.SocketAddr.localhost(port)
     loop {
-        match (try std.sys.Net.connect(addr, .None)) {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline_ns {
+            fail RunError { message: "connect 127.0.0.1:${port} timed out" }
+        }
+        let timeout: Option<std.os.Timespec> = std.sys.poll_timespec(.Some(deadline_ns - now))
+        match (try std.sys.Net.connect(addr, timeout)) {
             .Ok(fd) => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    std.sys.Net.close_quiet(move fd)
+                    fail RunError { message: "connect 127.0.0.1:${port} timed out" }
+                }
                 if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(err) {
                     std.sys.Net.close_quiet(move fd)
-                    fail io_run_error("set_nonblocking", err)
+                    fail run_error_from_io("set_nonblocking", err.kind)
                 }
                 return fd
             }
             .Err(err) => {
-                if (is_refused(err) || err.is_interrupted()) && std.sys.Clock.now() < deadline_ns {
-                    std.sys.Clock.sleep(std.time.millis(CONNECT_RETRY_MS))
+                if is_refused(err) || err.is_interrupted() {
+                    let after: u64 = std.sys.Clock.now()
+                    if after >= deadline_ns {
+                        fail RunError { message: "connect 127.0.0.1:${port} timed out" }
+                    }
+                    let wait_ns: u64 = std.num.min<u64>(CONNECT_RETRY_NS, deadline_ns - after)
+                    std.sys.Clock.sleep(std.time.nanos(wait_ns))
                     continue
                 }
-                fail io_run_error("connect 127.0.0.1:${port}", err)
+                fail run_error_from_io("connect 127.0.0.1:${port}", err.kind)
             }
         }
     }
@@ -181,7 +201,7 @@ priv fn open_connected_fds(port: u16, count: u64, deadline_ns: u64, mut poller: 
         if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))) is .Err(err) {
             std.sys.Net.close_quiet(move fd)
             close_all_fds(move fds, mut poller)
-            fail io_run_error("poll register", err)
+            fail run_error_from_io("poll register", err.kind)
         }
         fds.push_linear(move fd)
     }
@@ -220,7 +240,7 @@ priv fn sync_interest(
         .ReadOnly => std.sys.Interest.of(.Readable)
     }
     if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, interest)) is .Err(err) {
-        fail io_run_error("poll modify", err)
+        fail run_error_from_io("poll modify", err.kind)
     }
     current = desired
 }
@@ -246,7 +266,7 @@ priv fn poll_until(mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent
             .Ok(n) => return n
             .Err(err) => {
                 if err.is_interrupted() { continue }
-                fail io_run_error("poll wait", err)
+                fail run_error_from_io("poll wait", err.kind)
             }
         }
     }
@@ -324,10 +344,10 @@ priv fn run_http_phase(
                 if rstep is .Done {
                     match step_http_reply(conns[slot].rx.view_of()) {
                         .NeedMore => ()
-                        .Invalid => fail RunError { message: "http malformed or unexpected response framing" }
+                        .Invalid => fail parity_error("http malformed or unexpected response framing")
                         .Complete { status, body_start, body_len, total } => {
                             let .Some(flight) = conns[slot].in_flight else {
-                                fail RunError { message: "http unsolicited response" }
+                                fail parity_error("http unsolicited response")
                             }
                             let now_ns: u64 = std.sys.Clock.now()
                             let body: [u8] = conns[slot].rx.view_of()[body_start..body_start + body_len]
@@ -337,7 +357,7 @@ priv fn run_http_phase(
                                 std.bytes.eq(body, HTTP_OK_BODY)
                             }
                             if status != 200u16 || !body_ok {
-                                fail RunError { message: "http parity mismatch for seq ${flight.seq}: status=${status} len=${body_len}" }
+                                fail parity_error("http parity mismatch for seq ${flight.seq}: status=${status} len=${body_len}")
                             }
                             if flight.phase is .Timed {
                                 out.digest = out.digest.wrapping_add(digest_entry(flight.seq, status, body))
@@ -365,7 +385,7 @@ priv fn run_http_worker_task(cfg: LoadConfig, slice: WorkerSlice, gate: StartGat
         .Err(err) => {
             gate_abort(gate)
             out.errors = 1u64
-            out.error = io_run_error("poll open", err).message
+            out.failure = .Some(run_error_from_io("poll open", err.kind))
             return out
         }
     }
@@ -375,7 +395,7 @@ priv fn run_http_worker_task(cfg: LoadConfig, slice: WorkerSlice, gate: StartGat
         .Err(err) => {
             gate_abort(gate)
             out.errors = 1u64
-            out.error = err.message
+            out.failure = .Some(move err)
             return out
         }
     }
@@ -391,17 +411,17 @@ priv fn run_http_worker_task(cfg: LoadConfig, slice: WorkerSlice, gate: StartGat
     if (try run_http_phase(cfg.workload, .Warmup, 0u64, slice.warmup_count, slice.deadline_ns, items.view_of(), fds.view_linear(), mut conns, mut poller, mut out)) is .Err(err) {
         gate_abort(gate)
         out.errors = 1u64
-        out.error = err.message
+        out.failure = .Some(move err)
         return out
     }
     if !gate_wait(gate, slice.deadline_ns) {
         out.errors = 1u64
-        out.error = "start barrier aborted or timed out"
+        out.failure = .Some(RunError { message: "start barrier aborted or timed out" })
         return out
     }
     if (try run_http_phase(cfg.workload, .Timed, slice.req_start, slice.req_count, slice.deadline_ns, items.view_of(), fds.view_linear(), mut conns, mut poller, mut out)) is .Err(err) {
         out.errors = 1u64
-        out.error = err.message
+        out.failure = .Some(move err)
         return out
     }
     out.end_ns = std.sys.Clock.now()
@@ -421,40 +441,86 @@ priv fn take_grpc_flight(mut active: Vec<GrpcFlight>, idx: u64, stream: u32) -> 
     }
 }
 
-priv fn check_grpc_headers(fields: [http.H2Field], mut flight: GrpcFlight) {
-    for f in fields {
-        if f.named(":status") && std.bytes.eq(f.value.view_of(), "200") {
-            flight.http_ok = true
-        } else if f.named("grpc-status") {
-            flight.grpc_ok = std.bytes.eq(f.value.view_of(), "0")
+priv fn apply_grpc_headers(
+    mut flight: GrpcFlight,
+    headers: Vec<http.H2Field>,
+    stream_end: StreamEnd,
+) fails { RunError } {
+    if flight.head is .Some {
+        fail parity_error("grpc duplicate initial headers for seq ${flight.seq}")
+    }
+    if stream_end is .Closed {
+        match (try grpc.parse_trailers_only(headers)) {
+            .Ok(_) => fail parity_error("grpc trailers-only reply missing unary payload for seq ${flight.seq}")
+            .Err(_) => fail parity_error("grpc invalid trailers-only headers for seq ${flight.seq}")
         }
+    }
+    let head: grpc.ResponseHead = match (try grpc.parse_response_headers(headers)) {
+        .Ok(h) => h
+        .Err(_) => fail parity_error("grpc invalid response headers for seq ${flight.seq}")
+    }
+    if head.http_status != 200u16 {
+        fail parity_error("grpc http status ${head.http_status} for seq ${flight.seq}")
+    }
+    if !head.content_type.is_grpc() {
+        fail parity_error("grpc unsupported content-type for seq ${flight.seq}")
+    }
+    if !(head.encoding is .Identity) {
+        fail parity_error("grpc unexpected encoding for seq ${flight.seq}")
+    }
+    flight.head = .Some(move head)
+}
+
+priv fn apply_grpc_data(
+    mut flight: GrpcFlight,
+    bytes: [u8],
+    stream_end: StreamEnd,
+) fails { RunError } {
+    if flight.head is .None {
+        fail parity_error("grpc data before initial headers for seq ${flight.seq}")
+    }
+    if flight.body.len() + bytes.len() > MAX_REPLY_BUF {
+        fail parity_error("grpc response exceeded buffer limit for seq ${flight.seq}")
+    }
+    flight.body.push_bytes(bytes)
+    if stream_end is .Closed {
+        fail parity_error("grpc stream ended on DATA without trailers for seq ${flight.seq}")
     }
 }
 
 priv fn finish_grpc_flight(
     move flight: GrpcFlight,
+    trailers_raw: Vec<http.H2Field>,
     limits: grpc.EnvelopeLimits,
     now_ns: u64,
     mut out: WorkerResult,
 ) fails { RunError } {
-    if !flight.http_ok || !flight.grpc_ok {
-        fail RunError { message: "grpc status mismatch for seq ${flight.seq}" }
+    let GrpcFlight { stream: _, seq, sent_ns, phase, head, body } = move flight
+    let .Some(resp_head) = move head else {
+        fail parity_error("grpc trailers before initial headers for seq ${seq}")
+    }
+    let trailers: grpc.Trailers = match (try grpc.parse_trailers(trailers_raw)) {
+        .Ok(t) => t
+        .Err(_) => fail parity_error("grpc invalid trailers for seq ${seq}")
+    }
+    if (try resp_head.finish(trailers)) is .Err(_) {
+        fail parity_error("grpc status mismatch for seq ${seq}")
     }
     let deframer: grpc.Deframer = grpc.Deframer.new(.Identity, limits)
     let msgs: Vec<Vec<u8>> = []
-    if (try deframer.feed(flight.body.view_of(), mut msgs)) is .Err(_) {
-        fail RunError { message: "grpc envelope decode failed for seq ${flight.seq}" }
+    if (try deframer.feed(body.view_of(), mut msgs)) is .Err(_) {
+        fail parity_error("grpc envelope decode failed for seq ${seq}")
     }
     if (try deframer.finish()) is .Err(_) {
-        fail RunError { message: "grpc truncated envelope for seq ${flight.seq}" }
+        fail parity_error("grpc truncated envelope for seq ${seq}")
     }
-    let want: [u8; 32] = make_grpc_payload(flight.seq)
+    let want: [u8; 32] = make_grpc_payload(seq)
     if msgs.len() != 1u64 || !std.bytes.eq(msgs[0u64].view_of(), want) {
-        fail RunError { message: "grpc payload parity mismatch for seq ${flight.seq}" }
+        fail parity_error("grpc payload parity mismatch for seq ${seq}")
     }
-    if flight.phase is .Timed {
-        out.digest = out.digest.wrapping_add(digest_entry(flight.seq, 200u16, msgs[0u64].view_of()))
-        out.latencies.push(if now_ns >= flight.sent_ns { now_ns - flight.sent_ns } else { 0u64 })
+    if phase is .Timed {
+        out.digest = out.digest.wrapping_add(digest_entry(seq, 200u16, msgs[0u64].view_of()))
+        out.latencies.push(if now_ns >= sent_ns { now_ns - sent_ns } else { 0u64 })
         out.completed += 1u64
     }
 }
@@ -542,12 +608,8 @@ priv fn grpc_drain_rx(
                 let .Some(idx) = find_grpc_flight(conn.active.view_of(), stream) else {
                     fail RunError { message: "grpc headers for unknown stream ${stream}" }
                 }
-                check_grpc_headers(headers.view_of(), mut conn.active[idx])
-                if end_stream {
-                    let flight: GrpcFlight = take_grpc_flight(mut conn.active, idx, stream)?
-                    finish_grpc_flight(move flight, limits, std.sys.Clock.now(), mut out)?
-                    done += 1u64
-                }
+                let stream_end: StreamEnd = if end_stream { .Closed } else { .Open }
+                apply_grpc_headers(mut conn.active[idx], headers, stream_end)?
             }
             .Data { stream, bytes, end_stream } => {
                 if !end_stream && bytes.len() > 0u64 {
@@ -558,23 +620,15 @@ priv fn grpc_drain_rx(
                 let .Some(idx) = find_grpc_flight(conn.active.view_of(), stream) else {
                     fail RunError { message: "grpc data for unknown stream ${stream}" }
                 }
-                if conn.active[idx].body.len() + bytes.len() > MAX_REPLY_BUF {
-                    fail RunError { message: "grpc response exceeded buffer limit" }
-                }
-                conn.active[idx].body.push_bytes(bytes.view_of())
-                if end_stream {
-                    let flight: GrpcFlight = take_grpc_flight(mut conn.active, idx, stream)?
-                    finish_grpc_flight(move flight, limits, std.sys.Clock.now(), mut out)?
-                    done += 1u64
-                }
+                let stream_end: StreamEnd = if end_stream { .Closed } else { .Open }
+                apply_grpc_data(mut conn.active[idx], bytes.view_of(), stream_end)?
             }
             .Trailers { stream, trailers } => {
                 let .Some(idx) = find_grpc_flight(conn.active.view_of(), stream) else {
                     fail RunError { message: "grpc trailers for unknown stream ${stream}" }
                 }
-                check_grpc_headers(trailers.view_of(), mut conn.active[idx])
                 let flight: GrpcFlight = take_grpc_flight(mut conn.active, idx, stream)?
-                finish_grpc_flight(move flight, limits, std.sys.Clock.now(), mut out)?
+                finish_grpc_flight(move flight, trailers, limits, std.sys.Clock.now(), mut out)?
                 done += 1u64
             }
             .Informational => ()
@@ -638,7 +692,7 @@ priv fn run_grpc_worker_task(cfg: LoadConfig, slice: WorkerSlice, gate: StartGat
         .Err(err) => {
             gate_abort(gate)
             out.errors = 1u64
-            out.error = io_run_error("poll open", err).message
+            out.failure = .Some(run_error_from_io("poll open", err.kind))
             return out
         }
     }
@@ -648,7 +702,7 @@ priv fn run_grpc_worker_task(cfg: LoadConfig, slice: WorkerSlice, gate: StartGat
         .Err(err) => {
             gate_abort(gate)
             out.errors = 1u64
-            out.error = err.message
+            out.failure = .Some(move err)
             return out
         }
     }
@@ -667,17 +721,17 @@ priv fn run_grpc_worker_task(cfg: LoadConfig, slice: WorkerSlice, gate: StartGat
     if (try run_grpc_phase(.Warmup, cfg.streams, 0u64, slice.warmup_count, slice.deadline_ns, fds.view_linear(), mut conns, mut poller, mut out)) is .Err(err) {
         gate_abort(gate)
         out.errors = 1u64
-        out.error = err.message
+        out.failure = .Some(move err)
         return out
     }
     if !gate_wait(gate, slice.deadline_ns) {
         out.errors = 1u64
-        out.error = "start barrier aborted or timed out"
+        out.failure = .Some(RunError { message: "start barrier aborted or timed out" })
         return out
     }
     if (try run_grpc_phase(.Timed, cfg.streams, slice.req_start, slice.req_count, slice.deadline_ns, fds.view_linear(), mut conns, mut poller, mut out)) is .Err(err) {
         out.errors = 1u64
-        out.error = err.message
+        out.failure = .Some(move err)
         return out
     }
     out.end_ns = std.sys.Clock.now()
@@ -710,7 +764,7 @@ priv fn run_load(cfg: LoadConfig) -> LoadReport
     if eff_threads > carriers {
         fail RunError { message: "effective client threads (${eff_threads}) exceeds carrier_limit (${carriers})" }
     }
-    let timeout_ns: u64 = if cfg.timeout.ns > 0i64 { cfg.timeout.ns.to_u64() } else { 1_000_000u64 }
+    let timeout_ns: u64 = cfg.timeout.ns.to_u64()
     let deadline_ns: u64 = std.sys.Clock.now() + timeout_ns
     let gate: StartGate = gate_new(eff_threads)
     let results: Vec<WorkerResult> = scope {
@@ -735,15 +789,22 @@ priv fn run_load(cfg: LoadConfig) -> LoadReport
     let errors: u64 = 0u64
     let digest: u64 = 0u64
     let end_ns: u64 = start_ns
-    let first_err: str = ""
+    let first_failure: Option<RunError> = .None
     let all_lats: Vec<u64> = Vec.with_capacity(cfg.requests)
     for r in move results {
-        completed += r.completed
-        errors += r.errors
-        digest = digest.wrapping_add(r.digest)
-        if r.end_ns > end_ns { end_ns = r.end_ns }
-        if first_err.len() == 0u64 && r.error.len() > 0u64 { first_err = r.error.clone() }
-        all_lats.append_move(move r.latencies)
+        let WorkerResult { completed: rc, errors: re, digest: rd, end_ns: rend, latencies, failure } = move r
+        completed += rc
+        errors += re
+        digest = digest.wrapping_add(rd)
+        if rend > end_ns { end_ns = rend }
+        if move failure is .Some(err) {
+            let replace: bool = match first_failure {
+                .None => true
+                .Some(prev) => prev.kind is .Execution && err.kind is .Parity
+            }
+            if replace { first_failure = .Some(move err) }
+        }
+        all_lats.append_move(move latencies)
     }
     std.slice.sort_u64(mut all_lats)
     let elapsed_ns: u64 = if start_ns > 0u64 && end_ns > start_ns { end_ns - start_ns } else { 0u64 }
@@ -753,7 +814,26 @@ priv fn run_load(cfg: LoadConfig) -> LoadReport
         0.0
     }
     let want_digest: u64 = expected_digest(cfg.workload, cfg.requests)
-    let parity_ok: bool = errors == 0u64 && completed == cfg.requests && digest == want_digest
+    let (outcome, parity_ok, error): (str, bool, Option<str>) = match move first_failure {
+        .Some(err) => {
+            let tag: str = match err.kind {
+                .Parity => "parity_failed"
+                .Execution => "error"
+            }
+            (tag, false, .Some(err.message))
+        }
+        .None => {
+            if errors == 0u64 && completed == cfg.requests {
+                if digest == want_digest {
+                    ("ok", true, .None)
+                } else {
+                    ("parity_failed", false, .Some("aggregate digest mismatch"))
+                }
+            } else {
+                ("error", false, .Some("incomplete request count: ${completed}/${cfg.requests}"))
+            }
+        }
+    }
     let min_us: u64 = if all_lats.len() > 0u64 { ns_to_us(all_lats[0u64]) } else { 0u64 }
     let max_us: u64 = if all_lats.len() > 0u64 { ns_to_us(all_lats[all_lats.len() - 1u64]) } else { 0u64 }
     let eff_streams: u64 = if cfg.workload is .GrpcUnary { cfg.streams } else { 1u64 }
@@ -775,7 +855,8 @@ priv fn run_load(cfg: LoadConfig) -> LoadReport
         max_us,
         digest: format_digest(digest),
         expected_digest: format_digest(want_digest),
+        outcome,
         parity_ok,
-        error: first_err,
+        error,
     }
 }

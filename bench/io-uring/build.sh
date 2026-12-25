@@ -61,6 +61,108 @@ elif [ "$cmd" = "check" ] || [ "$cmd" = "lint" ]; then
     fi
 fi
 
+stage_marker=".io-uring-bench-stage"
+stage_pkgs="html schedule tls http proto grpc bsqlite verify"
+
+die_stage() {
+    printf 'error: %s\n' "$1" >&2
+    exit 2
+}
+
+reject_symlink() {
+    if [ -L "$1" ]; then
+        die_stage "STAGE_DIR component must not be a symlink: $1"
+    fi
+}
+
+check_no_repo_overlap() {
+    target=$1
+    if [ "$target" = "/" ]; then
+        die_stage "STAGE_DIR must not be /: $target"
+    fi
+    case "$target" in
+        "$repo"|"$repo"/*) die_stage "STAGE_DIR must not lie inside the repository: $target" ;;
+    esac
+    case "$repo" in
+        "$target"|"$target"/*) die_stage "STAGE_DIR must not contain the repository: $target" ;;
+    esac
+}
+
+check_existing_stage_dir() {
+    dir=$1
+    reject_symlink "$dir"
+    if [ -e "$dir" ]; then
+        [ -d "$dir" ] || die_stage "STAGE_DIR component is not a directory: $dir"
+        real=$(cd -- "$dir" && pwd -P)
+        check_no_repo_overlap "$real"
+        case "$real" in
+            "$base"/*) ;;
+            *) die_stage "STAGE_DIR component escapes STAGE_DIR: $dir -> $real" ;;
+        esac
+    fi
+}
+
+check_stage_entry() {
+    entry=$1
+    reject_symlink "$entry"
+    if [ -d "$entry" ]; then
+        real=$(cd -- "$entry" && pwd -P)
+        check_no_repo_overlap "$real"
+        case "$real" in
+            "$base"/*) ;;
+            *) die_stage "STAGE_DIR entry escapes STAGE_DIR: $entry -> $real" ;;
+        esac
+    fi
+}
+
+# Validate user-supplied STAGE_DIR before resolving BLOOD or creating/deleting anything.
+keep_stage=0
+stage_exists=0
+raw_base=""
+base=""
+if [ -n "${STAGE_DIR:-}" ]; then
+    keep_stage=1
+    raw_base=$(resolve_path "$STAGE_DIR")
+    while [ "$raw_base" != "/" ] && [ "${raw_base%/}" != "$raw_base" ]; do
+        raw_base=${raw_base%/}
+    done
+    if [ -e "$raw_base" ] || [ -L "$raw_base" ]; then
+        reject_symlink "$raw_base"
+        [ -d "$raw_base" ] || die_stage "STAGE_DIR is not a directory: $raw_base"
+        base=$(cd -- "$raw_base" && pwd -P)
+        check_no_repo_overlap "$base"
+        reject_symlink "$base/$stage_marker"
+        if [ -n "$(ls -A "$base")" ] && [ ! -f "$base/$stage_marker" ]; then
+            die_stage "STAGE_DIR is non-empty and not owned by build.sh (missing $stage_marker): $base"
+        fi
+        for d in "$base/ws" "$base/db" "$base/ws/pkg" "$base/ws/bench"; do
+            check_existing_stage_dir "$d"
+        done
+        for e in "$base/ws/std" "$base/ws/bench/io-uring" "$base/ws/workspace.blood"; do
+            check_stage_entry "$e"
+        done
+        for p in $stage_pkgs; do
+            check_stage_entry "$base/ws/pkg/$p"
+        done
+        stage_exists=1
+    else
+        probe=$raw_base
+        suffix=""
+        while [ ! -e "$probe" ] && [ ! -L "$probe" ]; do
+            seg=$(basename -- "$probe")
+            if [ "$seg" = ".." ] || [ "$seg" = "." ]; then
+                die_stage "STAGE_DIR contains '.' or '..' below a missing directory: $raw_base"
+            fi
+            suffix=${suffix:+$seg/$suffix}
+            [ -n "$suffix" ] || suffix=$seg
+            probe=$(dirname -- "$probe")
+        done
+        [ -d "$probe" ] || die_stage "STAGE_DIR parent is not a directory: $probe"
+        probe_real=$(cd -- "$probe" && pwd -P)
+        check_no_repo_overlap "${probe_real%/}/$suffix"
+    fi
+fi
+
 blood=${BLOOD:-blood}
 case "$blood" in
     */*) blood=$(resolve_path "$blood") ;;
@@ -74,26 +176,23 @@ case "$blood" in
         ;;
 esac
 
-keep_stage=0
-if [ -n "${STAGE_DIR:-}" ]; then
-    base=$(resolve_path "$STAGE_DIR")
-    mkdir -p "$base"
-    keep_stage=1
+if [ "$keep_stage" -eq 1 ]; then
+    if [ "$stage_exists" -eq 0 ]; then
+        mkdir -p "$raw_base"
+        reject_symlink "$raw_base"
+        base=$(cd -- "$raw_base" && pwd -P)
+        check_no_repo_overlap "$base"
+    fi
+    if [ ! -f "$base/$stage_marker" ]; then
+        printf 'io-uring-bench-stage-v1\n' >"$base/$stage_marker"
+    fi
 else
     base=$(mktemp -d "${TMPDIR:-/tmp}/io-uring-bench.XXXXXX")
+    base=$(cd -- "$base" && pwd -P)
 fi
-base=$(cd -- "$base" && pwd -P)
-
-case "$base" in
-    "$repo"|"$repo"/std|"$repo"/std/*|"$repo"/pkg|"$repo"/pkg/*|"$here"|"$here"/*)
-        printf 'error: STAGE_DIR must not overlap repository sources: %s\n' "$base" >&2
-        if [ "$keep_stage" -eq 0 ]; then rm -rf "$base"; fi
-        exit 2
-        ;;
-esac
 
 cleanup() {
-    if [ "$keep_stage" -eq 0 ]; then
+    if [ "$keep_stage" -eq 0 ] && [ -n "$base" ]; then
         rm -rf "$base"
     fi
 }
@@ -102,12 +201,25 @@ trap 'trap - EXIT; cleanup; exit 129' HUP
 trap 'trap - EXIT; cleanup; exit 130' INT
 trap 'trap - EXIT; cleanup; exit 143' TERM
 
+if [ "$keep_stage" -eq 0 ]; then
+    check_no_repo_overlap "$base"
+    printf 'io-uring-bench-stage-v1\n' >"$base/$stage_marker"
+fi
+
 ws="$base/ws"
 db="$base/db"
-mkdir -p "$ws/pkg" "$ws/bench" "$db"
+for d in "$ws" "$db" "$ws/pkg" "$ws/bench"; do
+    check_existing_stage_dir "$d"
+    mkdir -p "$d"
+    check_existing_stage_dir "$d"
+done
+for e in "$ws/std" "$ws/bench/io-uring" "$ws/workspace.blood"; do
+    check_stage_entry "$e"
+done
 rm -rf "$ws/std" "$ws/bench/io-uring"
 cp -R "$repo/std" "$ws/std"
-for p in html schedule tls http proto grpc bsqlite verify; do
+for p in $stage_pkgs; do
+    check_stage_entry "$ws/pkg/$p"
     rm -rf "$ws/pkg/$p"
     cp -R "$repo/pkg/$p" "$ws/pkg/$p"
 done

@@ -198,6 +198,12 @@ if [ "$require_uring" = "all" ]; then
     require_uring="$workloads"
 elif [ -n "$require_uring" ]; then
     check_workload_csv "--require-uring" "$require_uring"
+    for item in $(printf '%s' "$require_uring" | tr ',' ' '); do
+        case " $wl_list " in
+            *" $item "*) ;;
+            *) die_usage "--require-uring workload '$item' is not in --workloads ($workloads)" ;;
+        esac
+    done
 fi
 
 os_name=$(uname -s)
@@ -289,22 +295,50 @@ workload_requests() {
     esac
 }
 
-count_server_fds() {
+# Prints "<fd_inspected:0|1> <server_alive:0|1> <uring_fds> <epoll_fds> <vmhwm_kib>".
+# Rejects exited/zombie servers, unreadable /proc/<pid>/fd, and mid-scan exits.
+inspect_server() {
     pid=$1
+    if ! kill -0 "$pid" 2>/dev/null || [ ! -r "/proc/$pid/status" ]; then
+        printf '0 0 0 0 0\n'
+        return
+    fi
+    state=$(awk '/^State:/ { print $2; exit }' "/proc/$pid/status" 2>/dev/null || printf '')
+    case "$state" in
+        ''|Z*|X*|x*)
+            printf '0 0 0 0 0\n'
+            return
+            ;;
+    esac
+    rss=$(awk '/^VmHWM:/ { print $2; found=1; exit } END { if (!found) print 0 }' "/proc/$pid/status" 2>/dev/null || printf '0')
+    if [ ! -d "/proc/$pid/fd" ] || [ ! -r "/proc/$pid/fd" ] || [ ! -x "/proc/$pid/fd" ]; then
+        printf '0 1 0 0 %s\n' "$rss"
+        return
+    fi
     u_cnt=0
     e_cnt=0
+    seen_any=0
     for link in "/proc/$pid/fd"/*; do
-        target=$(readlink "$link" 2>/dev/null || true)
+        [ -L "$link" ] || continue
+        target=$(readlink "$link" 2>/dev/null) || continue
+        seen_any=1
         case "$target" in
             'anon_inode:[io_uring]') u_cnt=$((u_cnt + 1)) ;;
             'anon_inode:[eventpoll]') e_cnt=$((e_cnt + 1)) ;;
         esac
     done
-    printf '%s %s\n' "$u_cnt" "$e_cnt"
-}
-
-read_vmhwm_kib() {
-    awk '/^VmHWM:/ { print $2; found=1; exit } END { if (!found) print 0 }' "/proc/$1/status" 2>/dev/null || printf '0'
+    state_after=$(awk '/^State:/ { print $2; exit }' "/proc/$pid/status" 2>/dev/null || printf '')
+    case "$state_after" in
+        ''|Z*|X*|x*)
+            printf '0 0 0 0 %s\n' "$rss"
+            return
+            ;;
+    esac
+    if [ "$seen_any" -eq 0 ]; then
+        printf '0 1 0 0 %s\n' "$rss"
+        return
+    fi
+    printf '1 1 %s %s %s\n' "$u_cnt" "$e_cnt" "$rss"
 }
 
 requires_uring_for() {
@@ -379,33 +413,58 @@ run_trial() {
             --timeout-ms "$timeout_ms") || cli_rc=$?
     fi
 
-    fd_counts=$(count_server_fds "$srv_pid")
-    uring_fds=${fd_counts% *}
-    epoll_fds=${fd_counts#* }
-    rss_kib=$(read_vmhwm_kib "$srv_pid")
+    proc_info=$(inspect_server "$srv_pid")
+    # shellcheck disable=SC2086
+    set -- $proc_info
+    fd_inspected=$1
+    server_alive=$2
+    uring_fds=$3
+    epoll_fds=$4
+    rss_kib=$5
     stop_server
 
-    if [ "$uring_fds" -gt 0 ] && [ "$epoll_fds" -eq 0 ]; then
-        actual="io_uring"
-    elif [ "$uring_fds" -gt 0 ]; then
-        actual="mixed"
-    elif [ "$epoll_fds" -gt 0 ]; then
-        actual="poll"
+    total_reactor_fds=$((uring_fds + epoll_fds))
+    if [ "$fd_inspected" -eq 1 ] && [ "$total_reactor_fds" -ge "$shards" ]; then
+        backend_verified=true
+        if [ "$uring_fds" -ge "$shards" ] && [ "$epoll_fds" -eq 0 ]; then
+            actual="io_uring"
+        elif [ "$uring_fds" -eq 0 ]; then
+            actual="poll"
+        else
+            actual="mixed"
+        fi
+    elif [ "$fd_inspected" -eq 1 ] && [ "$total_reactor_fds" -gt 0 ]; then
+        backend_verified=false
+        actual="partial"
     else
+        backend_verified=false
         actual="unknown"
     fi
 
-    if [ -z "$cli_out" ] || ! printf '%s' "$cli_out" | jq -e . >/dev/null 2>&1; then
-        printf 'error: %s (%s, round %s) client failed (rc=%s)\n' "$wl" "$backend" "$round" "$cli_rc" >&2
+    if [ "$fd_inspected" -eq 1 ]; then fd_inspected_json=true; else fd_inspected_json=false; fi
+    if [ "$server_alive" -eq 1 ]; then server_alive_json=true; else server_alive_json=false; fi
+
+    if [ -z "$cli_out" ] || ! printf '%s' "$cli_out" | jq -e '
+        type == "object"
+        and (.outcome | type == "string")
+        and (.errors | type == "number")
+        and (.completed | type == "number")
+        and (.requests | type == "number")
+        and (.parity_ok | type == "boolean")
+    ' >/dev/null 2>&1; then
+        printf 'error: %s (%s, round %s) client failed without valid report JSON (rc=%s)\n' "$wl" "$backend" "$round" "$cli_rc" >&2
         [ ! -s "$slog" ] || cat "$slog" >&2
         return 1
     fi
 
-    if [ "$backend" = "poll" ] && { [ "$uring_fds" -gt 0 ] || [ "$epoll_fds" -eq 0 ]; }; then
-        printf 'error: %s requested poll but observed actual_backend=%s (uring_fds=%s, epoll_fds=%s)\n' "$wl" "$actual" "$uring_fds" "$epoll_fds" >&2
+    if [ "$backend_verified" != "true" ]; then
+        printf 'error: %s (%s, round %s) missing backend evidence for %s shard(s): actual_backend=%s alive=%s inspected=%s uring_fds=%s epoll_fds=%s\n' \
+            "$wl" "$backend" "$round" "$shards" "$actual" "$server_alive_json" "$fd_inspected_json" "$uring_fds" "$epoll_fds" >&2
         hard_fail=1
-    fi
-    if [ "$backend" = "uring" ] && [ "$uring_fds" -lt "$shards" ] && requires_uring_for "$wl"; then
+    elif [ "$backend" = "poll" ] && { [ "$uring_fds" -gt 0 ] || [ "$epoll_fds" -lt "$shards" ]; }; then
+        printf 'error: %s requested poll for %s shard(s) but observed actual_backend=%s (uring_fds=%s, epoll_fds=%s)\n' "$wl" "$shards" "$actual" "$uring_fds" "$epoll_fds" >&2
+        hard_fail=1
+    elif [ "$backend" = "uring" ] && [ "$actual" != "io_uring" ] && requires_uring_for "$wl"; then
         printf 'error: %s requested uring (--require-uring) for %s shard(s) but actual_backend=%s (uring_fds=%s, epoll_fds=%s)\n' "$wl" "$shards" "$actual" "$uring_fds" "$epoll_fds" >&2
         hard_fail=1
     fi
@@ -418,13 +477,21 @@ run_trial() {
         --arg backend "$backend" \
         --arg actual "$actual" \
         --argjson round "$round" \
+        --argjson client_rc "$cli_rc" \
+        --argjson server_alive "$server_alive_json" \
+        --argjson fd_inspected "$fd_inspected_json" \
+        --argjson backend_verified "$backend_verified" \
         --argjson uring_fds "$uring_fds" \
         --argjson epoll_fds "$epoll_fds" \
         --argjson rss_kib "$rss_kib" \
         '. + {
             round: $round,
+            client_rc: $client_rc,
             requested_backend: $backend,
             actual_backend: $actual,
+            server_alive: $server_alive,
+            fd_inspected: $fd_inspected,
+            backend_verified: $backend_verified,
             uring_fds: $uring_fds,
             epoll_fds: $epoll_fds,
             peak_rss_mib: (($rss_kib / 1024) * 100 | round / 100)
@@ -483,21 +550,38 @@ jq -s \
         end;
     def r2: if . == null then null else ((. * 100 | round) / 100) end;
     def r3: if . == null then null else ((. * 1000 | round) / 1000) end;
+    def is_completed_ok:
+        .outcome == "ok"
+        and .client_rc == 0
+        and .errors == 0
+        and .completed == .requests
+        and .parity_ok == true
+        and .digest == .expected_digest;
+    def is_parity_mismatch:
+        .outcome == "parity_failed"
+        or (.errors == 0 and .completed == .requests and (.parity_ok == false or .digest != .expected_digest));
+    def is_valid_perf:
+        is_completed_ok
+        and .backend_verified == true
+        and (if .requested_backend == "poll" then (.actual_backend == "poll" and .uring_fds == 0 and .epoll_fds >= $shards) else true end);
     def side($rows):
+        ($rows | map(select(is_valid_perf))) as $ok |
+        ($rows | map(select(.fd_inspected == true))) as $insp |
         {
             runs: ($rows | length),
+            ok_runs: ($ok | length),
             actual_backends: ($rows | map(.actual_backend) | unique),
-            uring_fds: ($rows | map(.uring_fds) | med),
-            epoll_fds: ($rows | map(.epoll_fds) | med),
-            median_rps: ($rows | map(.rps) | med | r2),
-            min_rps: (if ($rows | length) == 0 then null else ($rows | map(.rps) | min | r2) end),
-            max_rps: (if ($rows | length) == 0 then null else ($rows | map(.rps) | max | r2) end),
-            p50_us: ($rows | map(.p50_us) | med | r2),
-            p95_us: ($rows | map(.p95_us) | med | r2),
-            p99_us: ($rows | map(.p99_us) | med | r2),
-            peak_rss_mib: ($rows | map(.peak_rss_mib) | med | r2),
-            digests: ($rows | map(.digest) | unique),
-            all_parity_ok: (($rows | length) > 0 and ($rows | all(.parity_ok == true and .errors == 0)))
+            uring_fds: ($insp | map(.uring_fds) | med),
+            epoll_fds: ($insp | map(.epoll_fds) | med),
+            median_rps: ($ok | map(.rps) | med | r2),
+            min_rps: (if ($ok | length) == 0 then null else ($ok | map(.rps) | min | r2) end),
+            max_rps: (if ($ok | length) == 0 then null else ($ok | map(.rps) | max | r2) end),
+            p50_us: ($ok | map(.p50_us) | med | r2),
+            p95_us: ($ok | map(.p95_us) | med | r2),
+            p99_us: ($ok | map(.p99_us) | med | r2),
+            peak_rss_mib: ($ok | map(.peak_rss_mib) | med | r2),
+            digests: ($ok | map(.digest) | unique),
+            all_parity_ok: (($rows | length) > 0 and ($rows | all(is_completed_ok)))
         };
     . as $trials |
     ($wl_csv | split(",")) as $wls |
@@ -506,35 +590,42 @@ jq -s \
         . as $wl |
         ($trials | map(select(.workload == $wl and .requested_backend == "poll"))) as $p |
         ($trials | map(select(.workload == $wl and .requested_backend == "uring"))) as $u |
+        ($p + $u) as $both |
         side($p) as $ps |
         side($u) as $us |
-        (($p + $u) | map(.digest) | unique) as $all_d |
-        (($p | length) == $rounds and ($u | length) == $rounds and $ps.all_parity_ok and $us.all_parity_ok and ($all_d | length) == 1) as $pok |
-        (($u | length) > 0 and ($u | any(.uring_fds < $shards))) as $fallback |
-        (($p | length) > 0 and ($p | all(.uring_fds == 0 and .epoll_fds > 0))) as $poll_clean |
+        ($both | map(select(is_completed_ok)) | map(.digest) | unique) as $ok_d |
+        (($both | any(is_parity_mismatch)) or (($ok_d | length) > 1)) as $any_mismatch |
+        (($p | length) == $rounds and ($u | length) == $rounds) as $all_present |
+        ($all_present and ($both | all(is_completed_ok))) as $all_completed |
+        ($all_present and ($both | all(.backend_verified == true))) as $all_verified |
+        ($all_present and ($p | all(.backend_verified == true and .actual_backend == "poll" and .uring_fds == 0 and .epoll_fds >= $shards))) as $poll_clean |
+        (if $all_verified then ($u | any(.actual_backend != "io_uring")) else null end) as $fallback |
+        (if $any_mismatch then false elif $all_completed then true else null end) as $pok |
         (($reqs | index($wl)) != null) as $must_uring |
         {
             workload: $wl,
             poll: $ps,
             uring: $us,
+            backend_verified: $all_verified,
             fallback_to_poll: $fallback,
             poll_isolated: $poll_clean,
             require_uring: $must_uring,
             ratio_uring_over_poll: (if $ps.median_rps != null and $ps.median_rps > 0 and $us.median_rps != null then ($us.median_rps / $ps.median_rps | r3) else null end),
             parity_ok: $pok,
-            digest: (if ($all_d | length) == 1 then $all_d[0] else null end),
+            digest: (if $pok == true and ($ok_d | length) == 1 then $ok_d[0] else null end),
             status: (
-                if ($p | length) != $rounds or ($u | length) != $rounds then "error"
-                elif ($pok | not) then "parity_failed"
-                elif ($poll_clean | not) then "error"
-                elif ($must_uring and $fallback) then "fallback_error"
-                elif $fallback then "fallback"
+                if $any_mismatch then "parity_failed"
+                elif ($all_completed | not) or ($all_verified | not) or ($poll_clean | not) then "error"
+                elif ($must_uring and $fallback == true) then "fallback_error"
+                elif $fallback == true then "fallback"
                 else "ok"
                 end
             )
         }
     )) as $summary |
-    ($summary | map(select(.parity_ok | not)) | length) as $mismatches |
+    ($summary | map(select(.parity_ok != null)) | length) as $comparisons |
+    ($summary | map(select(.parity_ok == false)) | length) as $mismatches |
+    ($summary | map(select(.parity_ok == null)) | length) as $incomplete |
     ($summary | all(.status == "ok" or .status == "fallback") and $hard_fail == 0) as $all_ok |
     {
         schema: 1,
@@ -564,9 +655,10 @@ jq -s \
             require_uring: $reqs
         },
         parity: {
-            comparisons: ($summary | length),
+            comparisons: $comparisons,
             mismatches: $mismatches,
-            ok: ($mismatches == 0 and ($summary | length) > 0)
+            incomplete: $incomplete,
+            ok: ($mismatches == 0 and $incomplete == 0 and ($summary | length) > 0)
         },
         workloads: $summary,
         trials: $trials
@@ -584,7 +676,7 @@ if [ "$show_table" -eq 1 ]; then
         (.uring.uring_fds // "n/a" | tostring),
         (.poll.p99_us // "n/a" | tostring),
         (.uring.p99_us // "n/a" | tostring),
-        (if .parity_ok then "ok" else "FAIL" end)
+        (if .parity_ok == true then "ok" elif .parity_ok == false then "FAIL" else "n/a" end)
     ] | @tsv' "$out_file" | awk -F'\t' '{ printf "%-14s %-14s %-11s %-11s %-6s %-10s %-12s %-13s %s\n", $1, $2, $3, $4, $5, $6, $7, $8, $9 }'
     printf 'report: %s\n' "$out_file"
 fi
