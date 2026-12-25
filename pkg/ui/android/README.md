@@ -141,10 +141,11 @@ f32 speeds in physical pixels per second. As with `ui.Input.Wheel`, positive
 means viewport right/down. Other samples return zero. Use the display scale
 to convert to dp. OR `ui.android.REQ_STOP_FLING` into the scroll reply to
 prevent a fling on release or end active momentum after absorbing its speed.
-You can still request frames for the spring. The bit means capture only on DOWN.
+You can still request frames for the spring. The bit means capture on DOWN or TICK, not SCROLL.
 
 For a control such as a selection handle, return `ui.android.REQ_CAPTURE`
-with the reply to `EV_DOWN` on the handle. Every move, including vertical
+with the reply to `EV_DOWN` on the handle, or to `EV_TICK` while a touch is
+held before scrolling begins (such as after a long press). Every move, including vertical
 motion below touch slop, goes to Blood until release or cancellation. Leave
 the bit clear elsewhere so the enclosing list can scroll.
 
