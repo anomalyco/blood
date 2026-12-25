@@ -1,472 +1,2157 @@
-/// Unit tests for `KeyedPool<K, T>`: config validation, per-key vs global caps, `max_keys`, LIFO
-/// reuse per key, empty-bucket pruning under distinct-key churn, lazy cross-bucket expiration,
-/// linear resources, release/discard after `close` without underflow, and concurrent
-/// `Shared<Mutex<KeyedPool<K, T>>>` usage.
+/// Unit, boundary, zero-allocation, concurrency, and seeded model-differential tests for
+/// `pool.KeyedPool`, `pool.KeyedTicket`, `pool.KeyedAcquireOutcome`, and shared `Config`,
+/// `Stats`, and `Error` contracts. Most tests exercise the public API;
+/// `assert_keyed_invariants` and the slot-recycling, generation-wrap, `min_returned_ns`,
+/// and `earliest_expiry_ns` checks also probe private `KeyedPool` and `KeySlot` fields
+/// directly within `namespace pool`.
 namespace pool
 
-priv linear struct KeyedConn {
+// Test types and constants
+priv const KEYED_WORKER_COUNT: u64 = 4
+priv const KEYED_WORKER_ITERS: u64 = 200
+priv const KEYED_WORKER_KEYSPACE: u64 = 3
+priv const CHURN_KEY_COUNT: u64 = 500
+priv const HEAP_STR_MIN_CAP: u64 = 32
+priv const SEEDED_TRACE_TRIALS: u64 = 24
+priv const SEEDED_TRACE_STEPS: u64 = 60
+priv const SEEDED_TRACE_KEYS: u64 = 5
+priv const SEEDED_CHURN_TRIALS: u64 = 16
+priv const SEEDED_CHURN_STEPS: u64 = 50
+priv const SEEDED_COLLIDE_TRIALS: u64 = 12
+priv const SEEDED_COLLIDE_STEPS: u64 = 40
+priv const INVARIANT_STRIDE: u64 = 10
+
+priv const TTL_CHOICES: [u64; 3] = [0, 10, 40]
+priv const LIFETIME_CHOICES: [u64; 3] = [0, 25, 80]
+priv const MAX_KEYS_CHOICES: [u64; 5] = [0, 1, 2, 3, 5]
+
+priv struct ConfigCase {
+    priv label: str,
+    priv config: Config,
+    priv max_per_key: u64,
+}
+
+priv const INVALID_KEYED_CONFIGS: [ConfigCase; 8] = [
+    ConfigCase { label: "zero max_size", config: Config { max_size: 0 }, max_per_key: 1 },
+    ConfigCase { label: "zero max_size and max_per_key", config: Config { max_size: 0 }, max_per_key: 0 },
+    ConfigCase { label: "zero max_per_key", config: Config { max_size: 4 }, max_per_key: 0 },
+    ConfigCase { label: "max_per_key exceeds max_size", config: Config { max_size: 4 }, max_per_key: 5 },
+    ConfigCase { label: "min_idle exceeds max_per_key", config: Config { max_size: 4, min_idle: 3 }, max_per_key: 2 },
+    ConfigCase { label: "min_idle exceeds max_size", config: Config { max_size: 4, min_idle: 5 }, max_per_key: 4 },
+    ConfigCase { label: "single slot max_per_key two", config: Config { max_size: 1 }, max_per_key: 2 },
+    ConfigCase { label: "max u64 size zero max_per_key", config: Config { max_size: std.u64.MAX }, max_per_key: 0 },
+]
+
+priv const VALID_KEYED_CONFIGS: [ConfigCase; 7] = [
+    ConfigCase { label: "minimal 1/1/0", config: Config { max_size: 1 }, max_per_key: 1 },
+    ConfigCase { label: "minimal 1/1/1", config: Config { max_size: 1, min_idle: 1, max_keys: 1 }, max_per_key: 1 },
+    ConfigCase { label: "equal 4/4/4", config: Config { max_size: 4, min_idle: 4, idle_ttl_ns: 10, max_lifetime_ns: 20, max_keys: 4 }, max_per_key: 4 },
+    ConfigCase { label: "min_idle equals max_per_key", config: Config { max_size: 4, min_idle: 2 }, max_per_key: 2 },
+    ConfigCase { label: "all u64.MAX", config: Config { max_size: std.u64.MAX, min_idle: std.u64.MAX, idle_ttl_ns: std.u64.MAX, max_lifetime_ns: std.u64.MAX, max_keys: std.u64.MAX }, max_per_key: std.u64.MAX },
+    ConfigCase { label: "u64.MAX global single per key", config: Config { max_size: std.u64.MAX, max_keys: 1 }, max_per_key: 1 },
+    ConfigCase { label: "max_keys exceeds max_size", config: Config { max_size: 2, max_keys: std.u64.MAX }, max_per_key: 1 },
+]
+
+/// Key with a constant hash so distinct `id` values collide in the same `Map` bucket.
+@derive(Eq, Copy)
+priv struct CollideKey {
     priv id: u64,
 }
 
-priv fn close_kconn(move c: KeyedConn, mut closed: Vec<u64>) {
-    let KeyedConn { id } = move c
-    closed.push(id)
-}
-
-priv fn close_kconn_vec(move cs: Vec<KeyedConn>, mut closed: Vec<u64>) {
-    for c in move cs {
-        close_kconn(move c, mut closed)
+impl Hash for CollideKey {
+    fn hash(_key: Self) -> u64 {
+        0x1234_5678
     }
 }
 
-priv fn close_kconn_opt(move opt: Option<KeyedConn>, mut closed: Vec<u64>) {
-    match move opt {
-        .Some(c) => close_kconn(move c, mut closed),
-        .None => (),
-    }
+@derive(Copy)
+priv struct WorkerSummary {
+    priv done: u64 = 0,
+    priv hits: u64 = 0,
+    priv misses: u64 = 0,
+    priv discarded: u64 = 0,
+    priv rejected: u64 = 0,
+    priv bad_errors: u64 = 0,
+    priv unexpected_returns: u64 = 0,
 }
 
-priv fn must_kpool<K: Eq + Hash, T: ?Discard>(config: Config, max_per_key: u64) -> KeyedPool<K, T> {
-    must_ok<KeyedPool<K, T>, Error>(try KeyedPool.new<K, T>(config, max_per_key))
+@derive(Copy)
+priv struct ModelEntry {
+    priv value: u64,
+    priv created_at_ns: u64,
+    priv returned_at_ns: u64,
 }
 
-priv fn must_kacquire<K: Eq + Hash + Clone, T: ?Discard>(
-    mut p: KeyedPool<K, T>,
+priv struct ModelBucket {
+    priv key: u64,
+    priv in_use: u64,
+    priv idle: Vec<ModelEntry>,
+}
+
+priv struct ModelPool {
+    priv config: Config,
+    priv max_per_key: u64,
+    priv buckets: Vec<ModelBucket>,
+    priv retired: Vec<u64>,
+    priv total_in_use: u64,
+    priv closed: bool,
+    priv hits: u64,
+    priv misses: u64,
+    priv evicted_idle: u64,
+    priv evicted_lifetime: u64,
+    priv invalidated: u64,
+    priv rejected_full: u64,
+}
+
+priv struct LiveLease {
+    priv key: u64,
+    priv value: u64,
+    priv created_at_ns: u64,
+    priv ticket: KeyedTicket,
+}
+
+priv struct LiveConnLease {
+    priv ticket: KeyedTicket,
+    priv conn: Conn,
+}
+
+priv struct LiveVecLease {
+    priv payload: Vec<u64>,
+    priv ticket: KeyedTicket,
+}
+
+// Zero-allocation wrappers
+// Shared precondition: `K`'s `Hash` and `Eq` do not allocate, and any `K.clone` invoked when
+// creating a new bucket does not allocate (such as `Copy` `u64` or a `str` of at most 23 bytes;
+// heap-backed strings longer than 23 bytes expose allocating clones, while static literals bypass
+// `str_clone_val`). For mutating calls, any backing storage that receives an element (`index`,
+// `slots`, `free_list`, `retired`, or a bucket's `idle` stack) already has spare capacity.
+/// Needs no prior warmup on either success or `Error.InvalidConfig`.
+@budget(max_heap_allocs: 0)
+priv fn budget_config_validate(config: Config) fails { Error } {
+    config.validate()?
+}
+
+/// Needs no prior warmup because `KeyedPool.new` allocates backing buffers lazily.
+@budget(max_heap_allocs: 0)
+priv fn budget_keyed_new<K: Eq + Hash, T: ?Discard>(
+    config: Config,
+    max_per_key: u64,
+) -> KeyedPool<K, T> fails { Error } {
+    KeyedPool.new<K, T>(config, max_per_key)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_keyed_id<K, T: ?Discard>(pool: KeyedPool<K, T>) -> u64 { pool.id() }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_keyed_config<K, T: ?Discard>(pool: KeyedPool<K, T>) -> Config { pool.config() }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_keyed_max_per_key<K, T: ?Discard>(pool: KeyedPool<K, T>) -> u64 { pool.max_per_key() }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_keyed_is_closed<K, T: ?Discard>(pool: KeyedPool<K, T>) -> bool { pool.is_closed() }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_keyed_key_count<K, T: ?Discard>(pool: KeyedPool<K, T>) -> u64 { pool.key_count() }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_keyed_key_idle<K: Eq + Hash, T: ?Discard>(pool: KeyedPool<K, T>, key: K) -> u64 {
+    pool.key_idle(key)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_keyed_key_in_use<K: Eq + Hash, T: ?Discard>(pool: KeyedPool<K, T>, key: K) -> u64 {
+    pool.key_in_use(key)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_keyed_retired_len<K, T: ?Discard>(pool: KeyedPool<K, T>) -> u64 { pool.retired_len() }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_keyed_stats<K, T: ?Discard>(pool: KeyedPool<K, T>) -> Stats { pool.stats() }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_ticket_pool_id(ticket: KeyedTicket) -> u64 { ticket.pool_id() }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_ticket_created_at_ns(ticket: KeyedTicket) -> u64 { ticket.created_at_ns() }
+
+/// For an existing bucket, a closed pool, or a cap rejection (`Error.Full` or
+/// `Error.KeyLimitReached`), `key` is not cloned; any lazily evicted entries must fit in `retired`
+/// and any pruned buckets in `free_list`. Creating a new bucket also requires a non-allocating
+/// `K.clone`, spare `index` capacity, and either a `free_list` entry or spare `slots` capacity.
+@budget(max_heap_allocs: 0)
+priv fn budget_keyed_acquire<K: Eq + Hash + Clone, T: ?Discard>(
+    mut pool: KeyedPool<K, T>,
     key: K,
     now_ns: u64,
-) -> KeyedAcquireOutcome<T> {
-    must_ok<KeyedAcquireOutcome<T>, Error>(try p.acquire(key, now_ns))
+) -> KeyedAcquireOutcome<T> fails { Error } {
+    pool.acquire(key, now_ns)?
 }
 
-priv fn must_kcreate<K: Eq + Hash + Clone>(
-    mut p: KeyedPool<K, u64>,
-    key: K,
+/// Keeping `value` requires spare `idle` capacity in the bucket; rejecting `value` (closed and
+/// pruned, or lifetime-expired) requires spare `free_list` capacity only when a live bucket
+/// becomes empty.
+@budget(max_heap_allocs: 0)
+priv fn budget_keyed_release<K: Eq + Hash, T: ?Discard>(
+    mut pool: KeyedPool<K, T>,
+    move ticket: KeyedTicket,
+    move value: T,
     now_ns: u64,
-) -> KeyedTicket {
-    match move must_kacquire<K, u64>(mut p, key, now_ns) {
-        .Create { ticket } => move ticket,
-        .Reused { ticket, .. } => { p.discard(move ticket); trap_value<KeyedTicket>() },
-    }
+) -> Option<T> {
+    pool.release(move ticket, move value, now_ns)
 }
 
-priv fn must_kreused<K: Eq + Hash + Clone>(
-    mut p: KeyedPool<K, u64>,
-    key: K,
+/// Same capacity precondition as `KeyedPool.release` when `healthy` is `true`, or
+/// `KeyedPool.discard` when `false`.
+@budget(max_heap_allocs: 0)
+priv fn budget_keyed_release_if_healthy<K: Eq + Hash, T: ?Discard>(
+    mut pool: KeyedPool<K, T>,
+    move ticket: KeyedTicket,
+    move value: T,
+    healthy: bool,
     now_ns: u64,
-) -> (u64, KeyedTicket) {
-    match move must_kacquire<K, u64>(mut p, key, now_ns) {
-        .Reused { value, ticket } => (value, move ticket),
-        .Create { ticket } => { p.discard(move ticket); trap_value<(u64, KeyedTicket)>() },
-    }
+) -> Option<T> {
+    pool.release_if_healthy(move ticket, move value, healthy, now_ns)
 }
 
-priv fn must_kcreate_conn(
-    mut p: KeyedPool<str, KeyedConn>,
-    key: str,
+/// Requires spare `free_list` capacity only when a live bucket becomes empty.
+@budget(max_heap_allocs: 0)
+priv fn budget_keyed_discard<K: Eq + Hash, T: ?Discard>(
+    mut pool: KeyedPool<K, T>,
+    move ticket: KeyedTicket,
+) {
+    pool.discard(move ticket)
+}
+
+/// Requires `retired_len` to be zero because `KeyedPool.drain_retired` pushes into a fresh `Vec`.
+@budget(max_heap_allocs: 0)
+priv fn budget_keyed_drain_retired<K, T: ?Discard>(mut pool: KeyedPool<K, T>) -> Vec<T> {
+    pool.drain_retired()
+}
+
+/// Requires `retired_len` to be zero and no idle entry to be evicted at `now_ns` (empty pool,
+/// both TTL and lifetime disabled, `now_ns < earliest_expiry_ns`, or a scan where all entries
+/// survive).
+@budget(max_heap_allocs: 0)
+priv fn budget_keyed_evict_expired<K: Eq + Hash, T: ?Discard>(
+    mut pool: KeyedPool<K, T>,
     now_ns: u64,
-    mut closed: Vec<u64>,
-) -> KeyedTicket {
-    match move must_kacquire<str, KeyedConn>(mut p, key, now_ns) {
-        .Create { ticket } => move ticket,
-        .Reused { value, ticket } => { close_kconn(move value, mut closed); p.discard(move ticket); trap_value<KeyedTicket>() },
-    }
+) -> Vec<T> {
+    pool.evict_expired(now_ns)
 }
 
-priv fn expect_kerr(move res: Result<KeyedAcquireOutcome<u64>, Error>, mut kp: KeyedPool<str, u64>) -> Error {
-    match move res {
-        .Err(e) => e,
-        .Ok(out) => {
-            match move out {
-                .Create { ticket } => kp.discard(move ticket),
-                .Reused { ticket, .. } => kp.discard(move ticket),
-            }
-            Error.InvalidConfig
+/// Requires `retired_len` and `total_idle` to be zero, plus spare `free_list` capacity for every
+/// active bucket (none needed when empty or already closed).
+@budget(max_heap_allocs: 0)
+priv fn budget_keyed_close<K, T: ?Discard>(mut pool: KeyedPool<K, T>) -> Vec<T> {
+    pool.close()
+}
+
+/// Requires `total_in_use` to be zero and `retired` spare capacity to cover `total_idle` (always
+/// satisfied when `total_idle` is zero, even if `retired` is non-empty).
+@budget(max_heap_allocs: 0)
+priv fn budget_keyed_into_idle<K, T: ?Discard>(move pool: KeyedPool<K, T>) -> Vec<T> {
+    pool.into_idle()
+}
+
+// Helpers and invariant checks
+priv fn owned_heap_str(text: str) -> str {
+    let out = std.text.with_capacity(std.num.max(text.len(), HEAP_STR_MIN_CAP))
+    std.text.push(mut out, text)
+    out
+}
+
+priv fn sorted_u64(move values: Vec<u64>) -> Vec<u64> {
+    let out = move values
+    out.sort()
+    out
+}
+
+priv fn unwrap_create<K: Eq + Hash>(
+    mut pool: KeyedPool<K, u64>,
+    move result: Result<KeyedAcquireOutcome<u64>, Error>,
+    label: str,
+) -> KeyedTicket needs { std.test.Asserts } {
+    match move result {
+        .Ok(.Create { ticket }) => move ticket,
+        .Ok(.Reused { ticket, value }) => {
+            pool.discard(move ticket)
+            std.test.fail_msg("${label}: expected Create, got Reused(${value})")
+            trap_value<KeyedTicket>()
+        },
+        .Err(error) => {
+            std.test.fail_msg("${label}: expected Create, got Err(${error})")
+            trap_value<KeyedTicket>()
         },
     }
+}
+
+priv fn unwrap_reused<K: Eq + Hash>(
+    mut pool: KeyedPool<K, u64>,
+    move result: Result<KeyedAcquireOutcome<u64>, Error>,
+    label: str,
+) -> (u64, KeyedTicket) needs { std.test.Asserts } {
+    match move result {
+        .Ok(.Reused { value, ticket }) => (value, move ticket),
+        .Ok(.Create { ticket }) => {
+            pool.discard(move ticket)
+            std.test.fail_msg("${label}: expected Reused, got Create")
+            trap_value<(u64, KeyedTicket)>()
+        },
+        .Err(error) => {
+            std.test.fail_msg("${label}: expected Reused, got Err(${error})")
+            trap_value<(u64, KeyedTicket)>()
+        },
+    }
+}
+
+priv fn unwrap_error<K: Eq + Hash>(
+    mut pool: KeyedPool<K, u64>,
+    move result: Result<KeyedAcquireOutcome<u64>, Error>,
+    label: str,
+) -> Option<Error> needs { std.test.Asserts } {
+    match move result {
+        .Err(error) => .Some(error),
+        .Ok(.Create { ticket }) => {
+            pool.discard(move ticket)
+            std.test.fail_msg("${label}: expected Err, got Create")
+            .None
+        },
+        .Ok(.Reused { ticket, value }) => {
+            pool.discard(move ticket)
+            std.test.fail_msg("${label}: expected Err, got Reused(${value})")
+            .None
+        },
+    }
+}
+
+priv fn acquire_create<K: Eq + Hash + Clone>(
+    mut pool: KeyedPool<K, u64>,
+    key: K,
+    now_ns: u64,
+    label: str,
+) -> KeyedTicket needs { std.test.Asserts } {
+    let result = try pool.acquire(key, now_ns)
+    unwrap_create(mut pool, move result, label)
+}
+
+priv fn acquire_reused<K: Eq + Hash + Clone>(
+    mut pool: KeyedPool<K, u64>,
+    key: K,
+    now_ns: u64,
+    label: str,
+) -> (u64, KeyedTicket) needs { std.test.Asserts } {
+    let result = try pool.acquire(key, now_ns)
+    unwrap_reused(mut pool, move result, label)
+}
+
+priv fn acquire_create_conn(
+    mut pool: KeyedPool<str, Conn>,
+    mut closed: Vec<u64>,
+    key: str,
+    now_ns: u64,
+    label: str,
+) -> KeyedTicket needs { std.test.Asserts } {
+    match move (try pool.acquire(key, now_ns)) {
+        .Ok(.Create { ticket }) => move ticket,
+        .Ok(.Reused { value, ticket }) => {
+            close_conn(move value, mut closed)
+            pool.discard(move ticket)
+            std.test.fail_msg("${label}: expected Create, got Reused")
+            trap_value<KeyedTicket>()
+        },
+        .Err(error) => {
+            std.test.fail_msg("${label}: expected Create, got Err(${error})")
+            trap_value<KeyedTicket>()
+        },
+    }
+}
+
+priv fn acquire_error<K: Eq + Hash + Clone>(
+    mut pool: KeyedPool<K, u64>,
+    key: K,
+    now_ns: u64,
+    label: str,
+) -> Option<Error> needs { std.test.Asserts } {
+    let result = try pool.acquire(key, now_ns)
+    unwrap_error(mut pool, move result, label)
+}
+
+priv fn assert_keyed_invariants<K: Eq + Hash, T: ?Discard>(
+    pool: KeyedPool<K, T>,
+    label: str,
+) needs { std.test.Asserts } {
+    let slot_count = pool.slots.len()
+    let config = pool.config()
+    std.test.assert_msg(pool.id() != 0, "${label}: id must be non-zero")
+    std.test.assert_eq("${label}: id matches field", pool.id(), pool.id)
+    std.test.assert_eq("${label}: config matches field", config, pool.config)
+    std.test.assert_eq("${label}: max_per_key matches field", pool.max_per_key(), pool.max_per_key)
+    std.test.assert_eq("${label}: is_closed matches field", pool.is_closed(), pool.closed)
+    std.test.assert_eq("${label}: key_count matches index", pool.key_count(), pool.index.len())
+    std.test.assert_eq("${label}: retired_len matches retired", pool.retired_len(), pool.retired.len())
+    std.test.assert_msg(slot_count <= config.max_size, "${label}: slots ${slot_count} exceed max_size")
+    if config.max_keys > 0 {
+        std.test.assert_msg(pool.index.len() <= config.max_keys, "${label}: keys exceed max_keys")
+    }
+
+    let seen_free = Vec.filled(slot_count, false)
+    for free_pos in 0..pool.free_list.len() {
+        let free_slot = pool.free_list[free_pos]
+        std.test.assert_msg(free_slot < slot_count, "${label}: free_list[${free_pos}] out of range")
+        std.test.assert_msg(!seen_free[free_slot], "${label}: duplicate free_list slot at ${free_pos}")
+        seen_free[free_slot] = true
+        std.test.assert_msg(pool.slots[free_slot].key is .None, "${label}: free slot ${free_pos} is occupied")
+    }
+
+    let occupied: u64 = 0
+    let sum_idle: u64 = 0
+    let sum_in_use: u64 = 0
+    let true_earliest = std.u64.MAX
+    for slot_idx in 0..slot_count {
+        let slot_gen = pool.slots[slot_idx].gen
+        let slot_in_use = pool.slots[slot_idx].in_use
+        let slot_idle_len = pool.slots[slot_idx].idle.len()
+        let slot_min_ret = pool.slots[slot_idx].min_returned_ns
+        std.test.assert_msg(slot_gen != 0, "${label}: slot ${slot_idx} has zero gen")
+        if pool.slots[slot_idx].key is .Some(key) {
+            occupied += 1
+            std.test.assert_msg(!seen_free[slot_idx], "${label}: occupied slot ${slot_idx} in free_list")
+            std.test.assert_msg(slot_in_use + slot_idle_len >= 1, "${label}: empty occupied slot ${slot_idx}")
+            std.test.assert_msg(slot_in_use + slot_idle_len <= pool.max_per_key, "${label}: slot ${slot_idx} exceeds max_per_key")
+            std.test.assert_eq("${label}: slot ${slot_idx} index lookup", pool.index.get_cloned(key), .Some(slot_idx))
+            std.test.assert_eq("${label}: slot ${slot_idx} key_idle", pool.key_idle(key), slot_idle_len)
+            std.test.assert_eq("${label}: slot ${slot_idx} key_in_use", pool.key_in_use(key), slot_in_use)
+            sum_idle += slot_idle_len
+            sum_in_use += slot_in_use
+            if slot_idle_len == 0 {
+                std.test.assert_eq("${label}: slot ${slot_idx} empty min_returned_ns", slot_min_ret, std.u64.MAX)
+            } else {
+                let include_idle = slot_idle_len > config.min_idle
+                let actual_min_ret = std.u64.MAX
+                for entry_idx in 0..slot_idle_len {
+                    let created = pool.slots[slot_idx].idle[entry_idx].created_at_ns
+                    let returned = pool.slots[slot_idx].idle[entry_idx].returned_at_ns
+                    if returned < actual_min_ret { actual_min_ret = returned }
+                    if config.max_lifetime_ns > 0 {
+                        let life_exp = std.u64.saturating_add(created, config.max_lifetime_ns)
+                        if life_exp < true_earliest { true_earliest = life_exp }
+                    }
+                    if include_idle && config.idle_ttl_ns > 0 {
+                        let idle_exp = std.u64.saturating_add(returned, config.idle_ttl_ns)
+                        if idle_exp < true_earliest { true_earliest = idle_exp }
+                    }
+                }
+                std.test.assert_msg(slot_min_ret <= actual_min_ret, "${label}: slot ${slot_idx} min_returned_ns exceeds actual")
+            }
+        } else {
+            std.test.assert_msg(seen_free[slot_idx], "${label}: vacant slot ${slot_idx} missing from free_list")
+            std.test.assert_eq("${label}: vacant slot ${slot_idx} in_use", slot_in_use, 0)
+            std.test.assert_eq("${label}: vacant slot ${slot_idx} idle", slot_idle_len, 0)
+            std.test.assert_eq("${label}: vacant slot ${slot_idx} min_returned_ns", slot_min_ret, std.u64.MAX)
+        }
+    }
+
+    std.test.assert_eq("${label}: occupied matches index", occupied, pool.index.len())
+    std.test.assert_eq("${label}: slot partition", occupied + pool.free_list.len(), slot_count)
+    std.test.assert_eq("${label}: total_idle sum", sum_idle, pool.total_idle)
+    std.test.assert_msg(pool.total_idle <= config.max_size, "${label}: total_idle exceeds max_size")
+    std.test.assert_msg(pool.total_in_use <= config.max_size - pool.total_idle, "${label}: live count exceeds max_size")
+
+    if pool.closed {
+        std.test.assert_eq("${label}: closed occupied", occupied, 0)
+        std.test.assert_eq("${label}: closed total_idle", pool.total_idle, 0)
+        std.test.assert_eq("${label}: closed retired", pool.retired.len(), 0)
+        std.test.assert_eq("${label}: closed earliest_expiry_ns", pool.earliest_expiry_ns, std.u64.MAX)
+    } else {
+        std.test.assert_eq("${label}: open total_in_use sum", sum_in_use, pool.total_in_use)
+    }
+
+    if pool.total_idle == 0 {
+        std.test.assert_eq("${label}: zero idle earliest_expiry_ns", pool.earliest_expiry_ns, std.u64.MAX)
+    } else {
+        std.test.assert_msg(pool.earliest_expiry_ns <= true_earliest, "${label}: earliest_expiry_ns exceeds true earliest")
+    }
+
+    let snapshot = pool.stats()
+    std.test.assert_eq("${label}: stats.idle", snapshot.idle, pool.total_idle)
+    std.test.assert_eq("${label}: stats.in_use", snapshot.in_use, pool.total_in_use)
+    std.test.assert_eq("${label}: stats.max_size", snapshot.max_size, config.max_size)
+    std.test.assert_eq("${label}: stats.hits", snapshot.hits, pool.hits)
+    std.test.assert_eq("${label}: stats.misses", snapshot.misses, pool.misses)
+    std.test.assert_eq("${label}: stats.evicted_idle", snapshot.evicted_idle, pool.evicted_idle)
+    std.test.assert_eq("${label}: stats.evicted_lifetime", snapshot.evicted_lifetime, pool.evicted_lifetime)
+    std.test.assert_eq("${label}: stats.invalidated", snapshot.invalidated, pool.invalidated)
+    std.test.assert_eq("${label}: stats.rejected_full", snapshot.rejected_full, pool.rejected_full)
 }
 
 priv fn keyed_worker(
-    sh: std.sync.Shared<std.sync.Mutex<KeyedPool<u64, u64>>>,
+    shared: std.sync.Shared<std.sync.Mutex<KeyedPool<u64, u64>>>,
     worker_id: u64,
-    iters: u64,
-) -> u64 {
-    let done: u64 = 0
-    for i in 0..iters {
-        let key: u64 = (worker_id + i) % 3
-        let got: Result<KeyedAcquireOutcome<u64>, Error> =
-            std.sync.Shared.with_mutex<KeyedPool<u64, u64>, Result<KeyedAcquireOutcome<u64>, Error>>(
-                sh,
-                |mut p: KeyedPool<u64, u64>| -> Result<KeyedAcquireOutcome<u64>, Error> {
-                    try p.acquire(key, i)
-                },
-            )
+) -> WorkerSummary {
+    let summary = WorkerSummary {}
+    for iter in 0..KEYED_WORKER_ITERS {
+        let key = (worker_id + iter) % KEYED_WORKER_KEYSPACE
+        let got = std.sync.Shared.with_mutex(shared) { mut pool =>
+            try pool.acquire(key, iter)
+        }
         match move got {
-            .Ok(outcome) => {
-                done += 1
-                match move outcome {
-                    .Reused { value, ticket } => {
-                        let _ = std.sync.Shared.with_mutex<KeyedPool<u64, u64>, Option<u64>>(
-                            sh,
-                            |mut p: KeyedPool<u64, u64>| -> Option<u64> {
-                                p.release(move ticket, value + 1, i + 1)
-                            },
-                        )
-                    },
-                    .Create { ticket } => {
-                        if i % 5 == 0 {
-                            std.sync.Shared.with_mutex<KeyedPool<u64, u64>, ()>(
-                                sh,
-                                |mut p: KeyedPool<u64, u64>| { p.discard(move ticket) },
-                            )
-                        } else {
-                            let _ = std.sync.Shared.with_mutex<KeyedPool<u64, u64>, Option<u64>>(
-                                sh,
-                                |mut p: KeyedPool<u64, u64>| -> Option<u64> {
-                                    p.release(move ticket, key * 1000 + i, i + 1)
-                                },
-                            )
-                        }
-                    },
+            .Ok(.Reused { value, ticket }) => {
+                summary.done += 1
+                summary.hits += 1
+                let returned = std.sync.Shared.with_mutex(shared) { mut pool =>
+                    pool.release(move ticket, value + 1, iter + 1)
+                }
+                if returned is .Some {
+                    summary.unexpected_returns += 1
                 }
             },
-            .Err(err) => {
-                assert err == Error.Full
+            .Ok(.Create { ticket }) => {
+                summary.done += 1
+                summary.misses += 1
+                if iter % 5 == 0 {
+                    summary.discarded += 1
+                    std.sync.Shared.with_mutex(shared) { mut pool =>
+                        pool.discard(move ticket)
+                    }
+                } else {
+                    let returned = std.sync.Shared.with_mutex(shared) { mut pool =>
+                        pool.release(move ticket, key * 1000 + iter, iter + 1)
+                    }
+                    if returned is .Some {
+                        summary.unexpected_returns += 1
+                    }
+                }
+            },
+            .Err(error) => {
+                if error == .Full {
+                    summary.rejected += 1
+                } else {
+                    summary.bad_errors += 1
+                }
             },
         }
     }
-    done
+    summary
 }
 
-test "KeyedPool validates config and enforces per-key, global, and max_keys caps" {
+priv fn join_keyed_worker(
+    mut total: WorkerSummary,
+    move task: std.tasks.Task<WorkerSummary, std.tasks.NoError>,
+    worker_id: u64,
+) needs { std.test.Asserts, std.tasks.Tasks } {
+    let .Ok(part) = std.tasks.Task.join(move task) else {
+        std.test.fail_msg("worker ${worker_id} did not finish cleanly")
+        return
+    }
+    std.test.assert_eq("worker ${worker_id} total ops", part.done + part.rejected + part.bad_errors, KEYED_WORKER_ITERS)
+    total.done += part.done
+    total.hits += part.hits
+    total.misses += part.misses
+    total.discarded += part.discarded
+    total.rejected += part.rejected
+    total.bad_errors += part.bad_errors
+    total.unexpected_returns += part.unexpected_returns
+}
+
+// Reference model for seeded differential tests
+priv fn model_new(config: Config, max_per_key: u64) -> ModelPool {
+    ModelPool {
+        config,
+        max_per_key,
+        buckets: [],
+        retired: [],
+        total_in_use: 0,
+        closed: false,
+        hits: 0,
+        misses: 0,
+        evicted_idle: 0,
+        evicted_lifetime: 0,
+        invalidated: 0,
+        rejected_full: 0,
+    }
+}
+
+priv fn model_find_bucket(model: ModelPool, key: u64) -> Option<u64> {
+    for idx in 0..model.buckets.len() {
+        if model.buckets[idx].key == key {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+priv fn model_total_idle(model: ModelPool) -> u64 {
+    let total: u64 = 0
+    for idx in 0..model.buckets.len() {
+        total += model.buckets[idx].idle.len()
+    }
+    total
+}
+
+priv fn model_stats(model: ModelPool) -> Stats {
+    Stats {
+        idle: model_total_idle(model),
+        in_use: model.total_in_use,
+        max_size: model.config.max_size,
+        hits: model.hits,
+        misses: model.misses,
+        evicted_idle: model.evicted_idle,
+        evicted_lifetime: model.evicted_lifetime,
+        invalidated: model.invalidated,
+        rejected_full: model.rejected_full,
+    }
+}
+
+priv fn model_expired(since_ns: u64, now_ns: u64, limit_ns: u64) -> bool {
+    limit_ns > 0 && now_ns >= since_ns && now_ns - since_ns >= limit_ns
+}
+
+priv fn model_evict_entries(
+    mut idle: Vec<ModelEntry>,
+    mut retired: Vec<u64>,
+    config: Config,
+    now_ns: u64,
+) -> (u64, u64) {
+    let life_count: u64 = 0
+    let idle_count: u64 = 0
+    for idx in 0..idle.len() {
+        if model_expired(idle[idx].created_at_ns, now_ns, config.max_lifetime_ns) {
+            life_count += 1
+        } else if model_expired(idle[idx].returned_at_ns, now_ns, config.idle_ttl_ns) {
+            idle_count += 1
+        }
+    }
+    let surviving = idle.len() - life_count
+    let allow_idle = std.num.min(idle_count, std.u64.saturating_sub(surviving, config.min_idle))
+    let remaining_idle = allow_idle
+    let kept: Vec<ModelEntry> = []
+    for idx in 0..idle.len() {
+        let entry = idle[idx]
+        if model_expired(entry.created_at_ns, now_ns, config.max_lifetime_ns) {
+            retired.push(entry.value)
+        } else if remaining_idle > 0 && model_expired(entry.returned_at_ns, now_ns, config.idle_ttl_ns) {
+            remaining_idle -= 1
+            retired.push(entry.value)
+        } else {
+            kept.push(entry)
+        }
+    }
+    idle = move kept
+    (allow_idle, life_count)
+}
+
+priv fn model_prune_empty(mut model: ModelPool) {
+    let kept: Vec<ModelBucket> = []
+    let old = std.mem.take(mut model.buckets)
+    for bucket in move old {
+        if bucket.in_use > 0 || !bucket.idle.is_empty() {
+            kept.push(move bucket)
+        }
+    }
+    model.buckets = move kept
+}
+
+priv fn model_evict_all(mut model: ModelPool, now_ns: u64) {
+    let config = model.config
+    if config.idle_ttl_ns == 0 && config.max_lifetime_ns == 0 {
+        return
+    }
+    for idx in 0..model.buckets.len() {
+        let (evicted_idle, evicted_lifetime) = model_evict_entries(mut model.buckets[idx].idle, mut model.retired, config, now_ns)
+        model.evicted_idle += evicted_idle
+        model.evicted_lifetime += evicted_lifetime
+    }
+    model_prune_empty(mut model)
+}
+
+priv fn model_pop_fresh(
+    mut idle: Vec<ModelEntry>,
+    mut retired: Vec<u64>,
+    config: Config,
+    now_ns: u64,
+) -> (Option<ModelEntry>, u64, u64) {
+    let evicted_idle: u64 = 0
+    let evicted_lifetime: u64 = 0
+    loop {
+        let count = idle.len()
+        if count == 0 {
+            break (.None, evicted_idle, evicted_lifetime)
+        }
+        let top = idle[count - 1]
+        if model_expired(top.created_at_ns, now_ns, config.max_lifetime_ns) {
+            if idle.try_pop() is .Some(dropped) {
+                retired.push(dropped.value)
+                evicted_lifetime += 1
+            }
+            continue
+        }
+        if model_expired(top.returned_at_ns, now_ns, config.idle_ttl_ns) {
+            if config.min_idle == 0 {
+                if idle.try_pop() is .Some(dropped) {
+                    retired.push(dropped.value)
+                    evicted_idle += 1
+                }
+                continue
+            }
+            if count > config.min_idle {
+                let (delta_idle, delta_lifetime) = model_evict_entries(mut idle, mut retired, config, now_ns)
+                evicted_idle += delta_idle
+                evicted_lifetime += delta_lifetime
+                continue
+            }
+        }
+        break (idle.try_pop(), evicted_idle, evicted_lifetime)
+    }
+}
+
+priv fn model_acquire(mut model: ModelPool, key: u64, now_ns: u64) -> Result<Option<(u64, u64)>, Error> {
+    if model.closed {
+        return .Err(.Closed)
+    }
+    let config = model.config
+    if model_find_bucket(model, key) is .Some(idx) {
+        let (popped, delta_idle, delta_lifetime) = model_pop_fresh(mut model.buckets[idx].idle, mut model.retired, config, now_ns)
+        model.evicted_idle += delta_idle
+        model.evicted_lifetime += delta_lifetime
+        if popped is .Some(entry) {
+            model.buckets[idx].in_use += 1
+            model.total_in_use += 1
+            model.hits += 1
+            return .Ok(.Some((entry.value, entry.created_at_ns)))
+        }
+        if model.buckets[idx].in_use >= model.max_per_key {
+            model.rejected_full += 1
+            return .Err(.Full)
+        }
+        if model_total_idle(model) + model.total_in_use >= config.max_size {
+            model_evict_all(mut model, now_ns)
+            if model_total_idle(model) + model.total_in_use >= config.max_size {
+                model.rejected_full += 1
+                return .Err(.Full)
+            }
+        }
+        if model_find_bucket(model, key) is .Some(live_idx) {
+            model.buckets[live_idx].in_use += 1
+        } else {
+            model.buckets.push(ModelBucket { key, in_use: 1, idle: [] })
+        }
+        model.total_in_use += 1
+        model.misses += 1
+        return .Ok(.None)
+    }
+    let at_keys = config.max_keys > 0 && model.buckets.len() >= config.max_keys
+    let at_total = model_total_idle(model) + model.total_in_use >= config.max_size
+    if at_keys || at_total {
+        model_evict_all(mut model, now_ns)
+    }
+    if config.max_keys > 0 && model.buckets.len() >= config.max_keys {
+        return .Err(.KeyLimitReached)
+    }
+    if model_total_idle(model) + model.total_in_use >= config.max_size {
+        model.rejected_full += 1
+        return .Err(.Full)
+    }
+    model.buckets.push(ModelBucket { key, in_use: 1, idle: [] })
+    model.total_in_use += 1
+    model.misses += 1
+    .Ok(.None)
+}
+
+priv fn model_release(
+    mut model: ModelPool,
+    key: u64,
+    value: u64,
+    created_at_ns: u64,
+    now_ns: u64,
+) -> Option<u64> {
+    model.total_in_use -= 1
+    if model.closed {
+        return .Some(value)
+    }
+    let .Some(idx) = model_find_bucket(model, key) else {
+        return .Some(value)
+    }
+    model.buckets[idx].in_use -= 1
+    if model_expired(created_at_ns, now_ns, model.config.max_lifetime_ns) {
+        model.evicted_lifetime += 1
+        model_prune_empty(mut model)
+        return .Some(value)
+    }
+    model.buckets[idx].idle.push(ModelEntry { value, created_at_ns, returned_at_ns: now_ns })
+    .None
+}
+
+priv fn model_discard(mut model: ModelPool, key: u64) {
+    model.total_in_use -= 1
+    model.invalidated += 1
+    if !model.closed {
+        if model_find_bucket(model, key) is .Some(idx) {
+            model.buckets[idx].in_use -= 1
+            model_prune_empty(mut model)
+        }
+    }
+}
+
+priv fn model_close(mut model: ModelPool) -> Vec<u64> {
+    model.closed = true
+    let out = std.mem.take(mut model.retired)
+    let buckets = std.mem.take(mut model.buckets)
+    for bucket in move buckets {
+        for entry in bucket.idle {
+            out.push(entry.value)
+        }
+    }
+    out
+}
+
+priv fn assert_matches_model(
+    pool: KeyedPool<u64, u64>,
+    model: ModelPool,
+    label: str,
+) needs { std.test.Asserts } {
+    std.test.assert_eq("${label}: is_closed", pool.is_closed(), model.closed)
+    std.test.assert_eq("${label}: key_count", pool.key_count(), model.buckets.len())
+    std.test.assert_eq("${label}: retired_len", pool.retired_len(), model.retired.len())
+    std.test.assert_eq("${label}: stats", pool.stats(), model_stats(model))
+    for key in 0..SEEDED_TRACE_KEYS {
+        let (want_idle, want_in_use): (u64, u64) = if model_find_bucket(model, key) is .Some(idx) {
+            (model.buckets[idx].idle.len(), model.buckets[idx].in_use)
+        } else {
+            (0, 0)
+        }
+        std.test.assert_eq("${label}: key ${key} idle", pool.key_idle(key), want_idle)
+        std.test.assert_eq("${label}: key ${key} in_use", pool.key_in_use(key), want_in_use)
+    }
+}
+
+// Deterministic tests
+test "Config, Stats, and Error expose defaults, validation, equality, and Show formatting" {
+    let defaulted = Config { max_size: 7 }
+    let explicit = Config { max_size: 7, min_idle: 0, idle_ttl_ns: 0, max_lifetime_ns: 0, max_keys: 0 }
+    std.test.assert_eq("Config defaults", defaulted, explicit)
+    std.test.assert_msg(defaulted != Config { max_size: 8 }, "Config differs on max_size")
+    std.test.assert_msg(defaulted != Config { max_size: 7, min_idle: 1 }, "Config differs on min_idle")
+    std.test.assert_msg(defaulted != Config { max_size: 7, idle_ttl_ns: 1 }, "Config differs on idle_ttl_ns")
+    std.test.assert_msg(defaulted != Config { max_size: 7, max_lifetime_ns: 1 }, "Config differs on max_lifetime_ns")
+    std.test.assert_msg(defaulted != Config { max_size: 7, max_keys: 1 }, "Config differs on max_keys")
+
+    let valid_direct: [Config; 3] = [
+        Config { max_size: 1 },
+        Config { max_size: 1, min_idle: 1 },
+        Config { max_size: std.u64.MAX, min_idle: std.u64.MAX },
+    ]
+    for idx in 0..valid_direct.len() {
+        std.test.assert_msg((try valid_direct[idx].validate()).is_ok(), "valid Config.validate[${idx}]")
+    }
+    let invalid_direct: [Config; 3] = [
+        Config { max_size: 0 },
+        Config { max_size: 0, min_idle: 1 },
+        Config { max_size: 3, min_idle: 4 },
+    ]
+    for idx in 0..invalid_direct.len() {
+        std.test.assert_eq("invalid Config.validate[${idx}]", try invalid_direct[idx].validate(), .Err(.InvalidConfig))
+    }
+
+    let shown_config = std.text.show(Config { max_size: 11, min_idle: 2, idle_ttl_ns: 33, max_lifetime_ns: 44, max_keys: 5 })
+    std.test.assert_msg(shown_config.contains("Config"), "Config Show names type: ${shown_config}")
+    std.test.assert_msg(shown_config.contains("11"), "Config Show includes max_size: ${shown_config}")
+    std.test.assert_msg(shown_config.contains("33"), "Config Show includes idle_ttl_ns: ${shown_config}")
+    std.test.assert_msg(shown_config.contains("44"), "Config Show includes max_lifetime_ns: ${shown_config}")
+
+    let base_stats = Stats {
+        idle: 1,
+        in_use: 2,
+        max_size: 3,
+        hits: 4,
+        misses: 5,
+        evicted_idle: 6,
+        evicted_lifetime: 7,
+        invalidated: 8,
+        rejected_full: 9,
+    }
+    let same_stats = Stats {
+        idle: 1,
+        in_use: 2,
+        max_size: 3,
+        hits: 4,
+        misses: 5,
+        evicted_idle: 6,
+        evicted_lifetime: 7,
+        invalidated: 8,
+        rejected_full: 9,
+    }
+    let other_stats = Stats {
+        idle: 1,
+        in_use: 2,
+        max_size: 3,
+        hits: 4,
+        misses: 5,
+        evicted_idle: 6,
+        evicted_lifetime: 7,
+        invalidated: 8,
+        rejected_full: 10,
+    }
+    std.test.assert_eq("Stats equal", base_stats, same_stats)
+    std.test.assert_msg(base_stats != other_stats, "Stats differs on rejected_full")
+    let shown_stats = std.text.show(base_stats)
+    std.test.assert_msg(shown_stats.contains("Stats"), "Stats Show names type: ${shown_stats}")
+    std.test.assert_msg(shown_stats.contains("rejected_full"), "Stats Show names field: ${shown_stats}")
+    std.test.assert_msg(shown_stats.contains("9"), "Stats Show includes value: ${shown_stats}")
+
+    let errors: [(Error, str); 4] = [
+        (.Full, "Full"),
+        (.Closed, "Closed"),
+        (.InvalidConfig, "InvalidConfig"),
+        (.KeyLimitReached, "KeyLimitReached"),
+    ]
+    for left in 0..errors.len() {
+        let (left_err, want_name) = errors[left]
+        let rendered = std.text.show(left_err)
+        std.test.assert_msg(rendered.contains(want_name), "Error Show[${left}] contains ${want_name}: ${rendered}")
+        for right in 0..errors.len() {
+            let (right_err, _) = errors[right]
+            std.test.assert_eq("Error eq[${left},${right}]", left_err == right_err, left == right)
+        }
+    }
+}
+
+test "KeyedPool validates config bounds and enforces per-key, global, and max_keys caps" {
     assert_portable<KeyedPool<str, u64>>()
-    assert_portable<KeyedPool<str, KeyedConn>>()
+    assert_portable<KeyedPool<str, Conn>>()
+    assert_portable<KeyedTicket>()
 
-    assert (try KeyedPool.new<str, u64>(Config { max_size: 0 }, 1)).is_err()
-    assert (try KeyedPool.new<str, u64>(Config { max_size: 4 }, 0)).is_err()
-    assert (try KeyedPool.new<str, u64>(Config { max_size: 4 }, 5)).is_err()
-    assert (try KeyedPool.new<str, u64>(Config { max_size: 4, min_idle: 3 }, 2)).is_err()
+    for idx in 0..INVALID_KEYED_CONFIGS.len() {
+        let case = INVALID_KEYED_CONFIGS[idx]
+        let result = try KeyedPool.new<str, u64>(case.config, case.max_per_key)
+        std.test.assert_eq("invalid[${idx}] ${case.label}", result.err(), .Some(.InvalidConfig))
+    }
 
-    let kp: KeyedPool<str, u64> = must_kpool<str, u64>(
-        Config { max_size: 3, max_keys: 2 },
-        2,
+    for idx in 0..VALID_KEYED_CONFIGS.len() {
+        let case = VALID_KEYED_CONFIGS[idx]
+        let created = KeyedPool.new<str, u64>(case.config, case.max_per_key)?
+        std.test.assert_eq("valid[${idx}] config", created.config(), case.config)
+        std.test.assert_eq("valid[${idx}] max_per_key", created.max_per_key(), case.max_per_key)
+        std.test.assert_eq("valid[${idx}] is_closed", created.is_closed(), false)
+        std.test.assert_eq("valid[${idx}] key_count", created.key_count(), 0)
+        std.test.assert_eq("valid[${idx}] retired_len", created.retired_len(), 0)
+        assert_keyed_invariants(created, "valid[${idx}] ${case.label}")
+    }
+
+    let pool = KeyedPool.new<str, u64>(Config { max_size: 3, max_keys: 2 }, 2)?
+    std.test.assert_eq("initial max_per_key", pool.max_per_key(), 2)
+    std.test.assert_eq("initial max_size", pool.config().max_size, 3)
+    std.test.assert_eq("initial key_count", pool.key_count(), 0)
+    std.test.assert_eq("absent key_idle", pool.key_idle("missing"), 0)
+    std.test.assert_eq("absent key_in_use", pool.key_in_use("missing"), 0)
+
+    let a1 = acquire_create(mut pool, "a", 0, "a1")
+    let a2 = acquire_create(mut pool, "a", 1, "a2")
+    std.test.assert_eq("a in_use after two", pool.key_in_use("a"), 2)
+    std.test.assert_eq("a idle after two", pool.key_idle("a"), 0)
+
+    std.test.assert_eq("per-key cap on a", acquire_error(mut pool, "a", 2, "a full"), .Some(.Full))
+    std.test.assert_eq("rejected_full after per-key cap", pool.stats().rejected_full, 1)
+
+    let b1 = acquire_create(mut pool, "b", 3, "b1")
+    std.test.assert_eq("key_count with a and b", pool.key_count(), 2)
+    std.test.assert_eq("in_use with a and b", pool.stats().in_use, 3)
+
+    std.test.assert_eq("global cap on existing b", acquire_error(mut pool, "b", 4, "b full"), .Some(.Full))
+    std.test.assert_eq("rejected_full after global cap", pool.stats().rejected_full, 2)
+
+    // Pins current behavior (not spec): KeyedPool.acquire checks max_keys before max_size when both caps are full.
+    std.test.assert_eq("max_keys cap on new c", acquire_error(mut pool, "c", 5, "c key limit"), .Some(.KeyLimitReached))
+    std.test.assert_eq("rejected_full unchanged on KeyLimitReached", pool.stats().rejected_full, 2)
+
+    std.test.assert_eq("release a1 kept", pool.release(move a1, 10, 6), .None)
+    std.test.assert_eq("release a2 kept", pool.release(move a2, 20, 7), .None)
+    std.test.assert_eq("a idle after release", pool.key_idle("a"), 2)
+    std.test.assert_eq("a in_use after release", pool.key_in_use("a"), 0)
+
+    let (v1, a3) = acquire_reused(mut pool, "a", 8, "a3 LIFO")
+    std.test.assert_eq("LIFO value", v1, 20)
+    std.test.assert_eq("LIFO created_at_ns", a3.created_at_ns(), 1)
+    std.test.assert_eq("LIFO pool_id", a3.pool_id(), pool.id())
+
+    pool.discard(move a3)
+    pool.discard(move b1)
+    std.test.assert_eq("key_count after b pruned", pool.key_count(), 1)
+    std.test.assert_eq("b in_use after prune", pool.key_in_use("b"), 0)
+    std.test.assert_eq("b idle after prune", pool.key_idle("b"), 0)
+
+    let c1 = acquire_create(mut pool, "c", 9, "c1")
+    std.test.assert_eq("release c1 kept", pool.release(move c1, 30, 10), .None)
+    std.test.assert_eq("final key_count", pool.key_count(), 2)
+    std.test.assert_eq(
+        "final stats",
+        pool.stats(),
+        Stats {
+            idle: 2,
+            in_use: 0,
+            max_size: 3,
+            hits: 1,
+            misses: 4,
+            evicted_idle: 0,
+            evicted_lifetime: 0,
+            invalidated: 2,
+            rejected_full: 2,
+        },
     )
-    assert kp.max_per_key() == 2 && kp.config().max_size == 3 && kp.key_count() == 0
+    assert_keyed_invariants(pool, "caps final")
 
-    let a1: KeyedTicket = must_kcreate<str>(mut kp, "a", 0)
-    let a2: KeyedTicket = must_kcreate<str>(mut kp, "a", 1)
-    assert kp.key_in_use("a") == 2 && kp.key_idle("a") == 0
+    // New key hits KeyLimitReached while global capacity still has room.
+    let key_capped = KeyedPool.new<str, u64>(Config { max_size: 4, max_keys: 1 }, 2)?
+    let k1 = acquire_create(mut key_capped, "only", 0, "only")
+    std.test.assert_eq("key limit below global cap", acquire_error(mut key_capped, "other", 1, "other"), .Some(.KeyLimitReached))
+    std.test.assert_eq("key limit keeps rejected_full zero", key_capped.stats().rejected_full, 0)
+    key_capped.discard(move k1)
+    assert_keyed_invariants(key_capped, "key_capped")
 
-    // Per-key cap hit on "a" even though global has 1 slot left.
-    assert expect_kerr(move (try kp.acquire("a", 2)), mut kp) == Error.Full
-    assert kp.stats().rejected_full == 1
-
-    // Second key "b" consumes the 3rd and final global slot.
-    let b1: KeyedTicket = must_kcreate<str>(mut kp, "b", 3)
-    assert kp.key_count() == 2 && kp.stats().in_use == 3
-
-    // Global cap hit on existing key "b" (even though "b" only has 1/2).
-    assert expect_kerr(move (try kp.acquire("b", 4)), mut kp) == Error.Full
-    assert kp.stats().rejected_full == 2
-
-    // max_keys cap hit on new key "c" (does not inflate rejected_full).
-    assert expect_kerr(move (try kp.acquire("c", 5)), mut kp) == Error.KeyLimitReached
-    assert kp.stats().rejected_full == 2
-
-    // LIFO reuse per key.
-    assert kp.release(move a1, 10, 6).is_none()
-    assert kp.release(move a2, 20, 7).is_none()
-    assert kp.key_idle("a") == 2 && kp.key_in_use("a") == 0
-    let (v1, a3): (u64, KeyedTicket) = must_kreused<str>(mut kp, "a", 8)
-    assert v1 == 20 && a3.created_at_ns() == 1 && a3.pool_id() == kp.id()
-
-    kp.discard(move a3)
-    kp.discard(move b1)
-    // "b" is now empty and pruned, so "c" is allowed.
-    assert kp.key_count() == 1 && kp.key_in_use("b") == 0 && kp.key_idle("b") == 0
-    let c1: KeyedTicket = must_kcreate<str>(mut kp, "c", 9)
-    assert kp.release(move c1, 30, 10).is_none()
-    assert kp.key_count() == 2 && kp.stats().idle == 2 && kp.stats().in_use == 0
+    // New key hits Full when max_keys still has headroom.
+    let global_capped = KeyedPool.new<str, u64>(Config { max_size: 1, max_keys: 4 }, 1)?
+    let g1 = acquire_create(mut global_capped, "first", 0, "first")
+    std.test.assert_eq("new key hits global Full", acquire_error(mut global_capped, "second", 1, "second"), .Some(.Full))
+    std.test.assert_eq("new key Full increments rejected_full", global_capped.stats().rejected_full, 1)
+    global_capped.discard(move g1)
+    assert_keyed_invariants(global_capped, "global_capped")
 }
 
 test "KeyedPool prunes empty buckets on discard, unhealthy release, and evict under distinct-key churn" {
-    let kp: KeyedPool<u64, u64> = must_kpool<u64, u64>(
+    let pool = KeyedPool.new<u64, u64>(
         Config { max_size: 4, idle_ttl_ns: 100, max_lifetime_ns: 500, max_keys: 4 },
         2,
-    )
-    // Churn 500 distinct keys sequentially: slots and map entries stay bounded.
-    for k in 0..500 {
-        let t: KeyedTicket = must_kcreate<u64>(mut kp, k, k * 10)
-        assert kp.key_count() == 1
-        if k % 3 == 0 {
-            kp.discard(move t)
-        } else if k % 3 == 1 {
-            assert kp.release_if_healthy(move t, k, false, k * 10 + 1) is .Some(_)
-        } else {
-            // Release past max_lifetime_ns so it is rejected and bucket is pruned.
-            assert kp.release(move t, k, k * 10 + 500) is .Some(_)
+    )?
+    for key in 0..CHURN_KEY_COUNT {
+        let ticket = acquire_create(mut pool, key, key * 10, "churn ${key}")
+        std.test.assert_eq("churn ${key} active", pool.key_count(), 1)
+        match key % 3 {
+            0 => pool.discard(move ticket),
+            1 => std.test.assert_eq(
+                "churn ${key} unhealthy return",
+                pool.release_if_healthy(move ticket, key, false, key * 10 + 1),
+                .Some(key),
+            ),
+            _ => std.test.assert_eq(
+                "churn ${key} expired return",
+                pool.release(move ticket, key, key * 10 + 500),
+                .Some(key),
+            ),
         }
-        assert kp.key_count() == 0
+        std.test.assert_eq("churn ${key} pruned", pool.key_count(), 0)
     }
-    assert kp.stats().in_use == 0 && kp.stats().idle == 0
-
-    // Fill 2 idle keys and let them expire; evict_expired prunes both buckets.
-    let t1: KeyedTicket = must_kcreate<u64>(mut kp, 1000, 0)
-    let t2: KeyedTicket = must_kcreate<u64>(mut kp, 1001, 0)
-    assert kp.release(move t1, 1, 10).is_none()
-    assert kp.release(move t2, 2, 20).is_none()
-    assert kp.key_count() == 2
-    let ev: Vec<u64> = kp.evict_expired(200)
-    assert ev.len() == 2 && kp.key_count() == 0 && kp.stats().idle == 0 && kp.stats().evicted_idle == 2
-}
-
-test "KeyedPool lazily evicts expired buckets when hitting global or max_keys cap" {
-    let kp: KeyedPool<str, u64> = must_kpool<str, u64>(
-        Config { max_size: 1, idle_ttl_ns: 50, max_keys: 1 },
-        1,
+    std.test.assert_eq("churn recycles one slot", pool.slots.len(), 1)
+    std.test.assert_eq("churn free_list holds slot", pool.free_list.len(), 1)
+    std.test.assert_eq(
+        "churn stats",
+        pool.stats(),
+        Stats {
+            idle: 0,
+            in_use: 0,
+            max_size: 4,
+            hits: 0,
+            misses: 500,
+            evicted_idle: 0,
+            evicted_lifetime: 166,
+            invalidated: 334,
+            rejected_full: 0,
+        },
     )
-    let ta: KeyedTicket = must_kcreate<str>(mut kp, "a", 0)
-    assert kp.release(move ta, 1, 10).is_none()
-    // At t=100, "a" is expired; acquiring "b" evicts and prunes "a" automatically.
-    let tb: KeyedTicket = must_kcreate<str>(mut kp, "b", 100)
-    assert kp.key_count() == 1 && kp.key_in_use("b") == 1 && kp.retired_len() == 1
-    let retired: Vec<u64> = kp.drain_retired()
-    assert retired.len() == 1 && retired[0] == 1 && kp.retired_len() == 0
-    assert kp.release(move tb, 2, 105).is_none()
-    assert kp.stats().evicted_idle == 1
+    assert_keyed_invariants(pool, "after churn")
+
+    let t1 = acquire_create(mut pool, 1000, 0, "t1")
+    let t2 = acquire_create(mut pool, 1001, 0, "t2")
+    std.test.assert_eq("release 1000", pool.release(move t1, 1, 10), .None)
+    std.test.assert_eq("release 1001", pool.release(move t2, 2, 20), .None)
+    std.test.assert_eq("two idle keys", pool.key_count(), 2)
+    let evicted = sorted_u64(move pool.evict_expired(200))
+    std.test.assert_eq("evicted both values", evicted, [1, 2])
+    std.test.assert_eq("both buckets pruned", pool.key_count(), 0)
+    std.test.assert_eq("idle zero after evict", pool.stats().idle, 0)
+    std.test.assert_eq("evicted_idle count", pool.stats().evicted_idle, 2)
+    std.test.assert_eq("slots bounded at two", pool.slots.len(), 2)
+    assert_keyed_invariants(pool, "after pair evict")
+
+    // Partial eviction across three active buckets exercises backwards swap-remove and drains staged retired items.
+    let s1 = acquire_create(mut pool, 2001, 100, "s1")
+    let s2 = acquire_create(mut pool, 2002, 100, "s2")
+    let s3 = acquire_create(mut pool, 2003, 100, "s3")
+    std.test.assert_eq("release s1", pool.release(move s1, 11, 100), .None)
+    std.test.assert_eq("release s2", pool.release(move s2, 22, 100), .None)
+    std.test.assert_eq("release s3", pool.release(move s3, 33, 250), .None)
+    let s1_fresh = acquire_create(mut pool, 2001, 220, "s1 lazy retire")
+    std.test.assert_eq("staged retired from s1", pool.retired_len(), 1)
+    std.test.assert_eq("release s1_fresh", pool.release(move s1_fresh, 12, 220), .None)
+    let combined = sorted_u64(move pool.evict_expired(220))
+    std.test.assert_eq("evict drains retired plus s2", combined, [11, 22])
+    std.test.assert_eq("retired cleared", pool.retired_len(), 0)
+    std.test.assert_eq("s1 and s3 remain", pool.key_count(), 2)
+    std.test.assert_eq("s1 idle kept", pool.key_idle(2001), 1)
+    std.test.assert_eq("s2 pruned", pool.key_idle(2002), 0)
+    std.test.assert_eq("s3 idle kept", pool.key_idle(2003), 1)
+    let (v3, s3_reused) = acquire_reused(mut pool, 2003, 250, "s3 after swap-remove")
+    std.test.assert_eq("s3 value preserved", v3, 33)
+    std.test.assert_eq("release s3_reused", pool.release(move s3_reused, 33, 250), .None)
+    assert_keyed_invariants(pool, "after partial evict")
 }
 
-test "KeyedPool handles linear KeyedConn and returning tickets after close without underflow" {
+test "KeyedPool lazily evicts expired buckets at global cap, max_keys cap, or both" {
+    let both = KeyedPool.new<str, u64>(Config { max_size: 1, idle_ttl_ns: 50, max_keys: 1 }, 1)?
+    let ta = acquire_create(mut both, "a", 0, "both a")
+    std.test.assert_eq("both release a", both.release(move ta, 1, 10), .None)
+    let tb = acquire_create(mut both, "b", 100, "both b")
+    std.test.assert_eq("both key_count", both.key_count(), 1)
+    std.test.assert_eq("both b in_use", both.key_in_use("b"), 1)
+    std.test.assert_eq("both retired_len", both.retired_len(), 1)
+    let retired = both.drain_retired()
+    std.test.assert_eq("both retired values", retired, [1])
+    std.test.assert_eq("both retired cleared", both.retired_len(), 0)
+    std.test.assert_eq("both release b", both.release(move tb, 2, 105), .None)
+    std.test.assert_eq("both evicted_idle", both.stats().evicted_idle, 1)
+    assert_keyed_invariants(both, "both caps")
+
+    // Only max_keys is reached (global capacity still has room).
+    let key_only = KeyedPool.new<str, u64>(Config { max_size: 4, idle_ttl_ns: 50, max_keys: 1 }, 2)?
+    let ka = acquire_create(mut key_only, "a", 0, "key_only a")
+    std.test.assert_eq("key_only release a", key_only.release(move ka, 10, 10), .None)
+    std.test.assert_eq("key_only fresh at 59", acquire_error(mut key_only, "b", 59, "key_only 59"), .Some(.KeyLimitReached))
+    std.test.assert_eq("key_only rejected_full", key_only.stats().rejected_full, 0)
+    let kb = acquire_create(mut key_only, "b", 60, "key_only 60")
+    std.test.assert_eq("key_only drained", key_only.drain_retired(), [10])
+    key_only.discard(move kb)
+    assert_keyed_invariants(key_only, "key_only")
+
+    // Only max_size is reached (max_keys disabled).
+    let size_only = KeyedPool.new<str, u64>(Config { max_size: 1, idle_ttl_ns: 50 }, 1)?
+    let sa = acquire_create(mut size_only, "a", 0, "size_only a")
+    std.test.assert_eq("size_only release a", size_only.release(move sa, 20, 10), .None)
+    std.test.assert_eq("size_only fresh at 59", acquire_error(mut size_only, "b", 59, "size_only 59"), .Some(.Full))
+    std.test.assert_eq("size_only rejected_full", size_only.stats().rejected_full, 1)
+    let sb = acquire_create(mut size_only, "b", 60, "size_only 60")
+    std.test.assert_eq("size_only drained", size_only.drain_retired(), [20])
+    size_only.discard(move sb)
+    assert_keyed_invariants(size_only, "size_only")
+
+    // Lifetime-only lazy eviction at exact boundary - 1, ==, and + 1.
+    let life_only = KeyedPool.new<str, u64>(Config { max_size: 1, max_lifetime_ns: 100 }, 1)?
+    let la = acquire_create(mut life_only, "a", 10, "life_only a")
+    std.test.assert_eq("life_only release a", life_only.release(move la, 30, 50), .None)
+    std.test.assert_eq("life_only earliest ignores disabled idle ttl", life_only.earliest_expiry_ns, 110)
+    std.test.assert_eq("life_only fresh at 109", acquire_error(mut life_only, "b", 109, "life_only 109"), .Some(.Full))
+    let lb = acquire_create(mut life_only, "b", 110, "life_only 110")
+    std.test.assert_eq("life_only evicted_lifetime", life_only.stats().evicted_lifetime, 1)
+    std.test.assert_eq("life_only drained", life_only.drain_retired(), [30])
+    std.test.assert_eq("life_only release b", life_only.release(move lb, 31, 150), .None)
+    let lc = acquire_create(mut life_only, "c", 211, "life_only 211")
+    std.test.assert_eq("life_only drained +1", life_only.drain_retired(), [31])
+    life_only.discard(move lc)
+    assert_keyed_invariants(life_only, "life_only")
+
+    // Existing-key acquire skips a lifetime-expired top entry to reuse a younger entry beneath it.
+    let stack = KeyedPool.new<str, u64>(Config { max_size: 3, max_lifetime_ns: 100 }, 3)?
+    let old_t = acquire_create(mut stack, "k", 0, "old")
+    let new_t = acquire_create(mut stack, "k", 80, "new")
+    std.test.assert_eq("release younger first", stack.release(move new_t, 2, 85), .None)
+    std.test.assert_eq("release older on top", stack.release(move old_t, 1, 90), .None)
+    let (reused_val, reused_t) = acquire_reused(mut stack, "k", 100, "skip expired top")
+    std.test.assert_eq("reused younger value", reused_val, 2)
+    std.test.assert_eq("reused younger created_at_ns", reused_t.created_at_ns(), 80)
+    std.test.assert_eq("skipped older retired", stack.drain_retired(), [1])
+    std.test.assert_eq("stack evicted_lifetime", stack.stats().evicted_lifetime, 1)
+    stack.discard(move reused_t)
+    assert_keyed_invariants(stack, "stack skip")
+
+    // Lazy min_idle trim during acquire keeps the top entry when both are idle-expired.
+    let trim = KeyedPool.new<str, u64>(Config { max_size: 3, min_idle: 1, idle_ttl_ns: 50 }, 3)?
+    let m1 = acquire_create(mut trim, "k", 0, "m1")
+    let m2 = acquire_create(mut trim, "k", 0, "m2")
+    std.test.assert_eq("trim release m1", trim.release(move m1, 10, 20), .None)
+    std.test.assert_eq("trim release m2", trim.release(move m2, 20, 10), .None)
+    // Pins current behavior (not spec): evict_stack drops the earliest-pushed idle-expired entry, not the smallest returned_at_ns.
+    let (kept_val, kept_t) = acquire_reused(mut trim, "k", 100, "trim reuse")
+    std.test.assert_eq("trim kept top entry", kept_val, 20)
+    std.test.assert_eq("trim retired bottom entry", trim.drain_retired(), [10])
+    trim.discard(move kept_t)
+    assert_keyed_invariants(trim, "trim")
+}
+
+test "KeyedPool handles linear Conn resources and returning tickets after close without underflow" {
     let closed: Vec<u64> = []
-    let kp: KeyedPool<str, KeyedConn> = must_kpool<str, KeyedConn>(
-        Config { max_size: 4 },
-        2,
-    )
-    let t1: KeyedTicket = must_kcreate_conn(mut kp, "a", 0, mut closed)
-    let t2: KeyedTicket = must_kcreate_conn(mut kp, "a", 1, mut closed)
-    let t3: KeyedTicket = must_kcreate_conn(mut kp, "b", 2, mut closed)
-    close_kconn_opt(move kp.release(move t1, KeyedConn { id: 1 }, 5), mut closed)
-    assert closed.is_empty() && kp.stats().idle == 1 && kp.stats().in_use == 2
+    let pool = KeyedPool.new<str, Conn>(Config { max_size: 4 }, 2)?
+    let t1 = acquire_create_conn(mut pool, mut closed, "a", 0, "t1")
+    let t2 = acquire_create_conn(mut pool, mut closed, "a", 1, "t2")
+    let t3 = acquire_create_conn(mut pool, mut closed, "b", 2, "t3")
+    close_conn_opt(move pool.release(move t1, Conn { id: 1 }, 5), mut closed)
+    std.test.assert_eq("none closed on release", closed.len(), 0)
+    std.test.assert_eq("idle before close", pool.stats().idle, 1)
+    std.test.assert_eq("in_use before close", pool.stats().in_use, 2)
 
-    // Close prunes all buckets and returns idle KeyedConn(1); t2 and t3 remain checked out.
-    close_kconn_vec(move kp.close(), mut closed)
-    assert kp.is_closed() && kp.key_count() == 0 && kp.stats().idle == 0 && kp.stats().in_use == 2
-    assert closed.len() == 1
+    close_conn_vec(move pool.close(), mut closed)
+    std.test.assert_eq("is_closed after close", pool.is_closed(), true)
+    std.test.assert_eq("key_count after close", pool.key_count(), 0)
+    std.test.assert_eq("idle after close", pool.stats().idle, 0)
+    std.test.assert_eq("in_use after close", pool.stats().in_use, 2)
+    std.test.assert_eq("closed after first close", closed, [1])
+    assert_keyed_invariants(pool, "after close with live tickets")
 
-    // Idempotent second close returns empty vec.
-    close_kconn_vec(move kp.close(), mut closed)
-    assert closed.len() == 1
+    close_conn_vec(move pool.close(), mut closed)
+    std.test.assert_eq("idempotent second close", closed, [1])
 
-    // Acquire after close fails Closed.
-    let closed_err: Error = match move (try kp.acquire("c", 10)) {
-        .Err(e) => e,
-        .Ok(out) => {
-            match move out {
-                .Create { ticket } => kp.discard(move ticket),
-                .Reused { value, ticket } => { close_kconn(move value, mut closed); kp.discard(move ticket) },
-            }
-            Error.Full
+    match move (try pool.acquire("c", 10)) {
+        .Err(error) => std.test.assert_eq("acquire after close", error, .Closed),
+        .Ok(.Create { ticket }) => {
+            pool.discard(move ticket)
+            std.test.fail_msg("expected Closed after close, got Create")
+        },
+        .Ok(.Reused { value, ticket }) => {
+            close_conn(move value, mut closed)
+            pool.discard(move ticket)
+            std.test.fail_msg("expected Closed after close, got Reused")
         },
     }
-    assert closed_err == Error.Closed
 
-    // Release t2 and discard t3 after close/prune: no underflow, in_use drains cleanly to 0.
-    close_kconn_opt(move kp.release(move t2, KeyedConn { id: 2 }, 11), mut closed)
-    assert kp.stats().in_use == 1 && closed.len() == 2
-    kp.discard(move t3)
-    assert kp.stats().in_use == 0 && kp.stats().invalidated == 1
+    close_conn_opt(move pool.release(move t2, Conn { id: 2 }, 11), mut closed)
+    std.test.assert_eq("in_use after post-close release", pool.stats().in_use, 1)
+    std.test.assert_eq("closed after post-close release", closed, [1, 2])
+    pool.discard(move t3)
+    std.test.assert_eq("in_use drained to zero", pool.stats().in_use, 0)
+    std.test.assert_eq("invalidated after post-close discard", pool.stats().invalidated, 1)
+    assert_keyed_invariants(pool, "after post-close drain")
 
-    close_kconn_vec(move kp.into_idle(), mut closed)
-    assert closed.len() == 2
+    close_conn_vec(move pool.into_idle(), mut closed)
+    std.test.assert_eq("into_idle after close empty", closed, [1, 2])
+
+    // Close drains both retired and idle linear Conns.
+    let closed_extra: Vec<u64> = []
+    let extra = KeyedPool.new<str, Conn>(Config { max_size: 4, idle_ttl_ns: 50, max_lifetime_ns: 100 }, 2)?
+    let e1 = acquire_create_conn(mut extra, mut closed_extra, "x", 0, "e1")
+    close_conn_opt(move extra.release(move e1, Conn { id: 10 }, 0), mut closed_extra)
+    let e2 = acquire_create_conn(mut extra, mut closed_extra, "x", 60, "e2")
+    let e3 = acquire_create_conn(mut extra, mut closed_extra, "y", 60, "e3")
+    let e4 = acquire_create_conn(mut extra, mut closed_extra, "z", 60, "e4")
+    let e5 = acquire_create_conn(mut extra, mut closed_extra, "w", 60, "e5")
+    close_conn_opt(move extra.release(move e2, Conn { id: 20 }, 65), mut closed_extra)
+    std.test.assert_eq("extra retired_len", extra.retired_len(), 1)
+    close_conn_vec(move extra.close(), mut closed_extra)
+    std.test.assert_eq("close returns retired and idle", sorted_u64(move closed_extra), [10, 20])
+
+    let post_closed: Vec<u64> = []
+    // Pins current behavior (not spec): KeyedPool.release checks closed state before max_lifetime_ns.
+    close_conn_opt(move extra.release(move e3, Conn { id: 30 }, 500), mut post_closed)
+    std.test.assert_eq("post-close expired release skips evicted_lifetime", extra.stats().evicted_lifetime, 0)
+    close_conn_opt(move extra.release_if_healthy(move e4, Conn { id: 40 }, true, 500), mut post_closed)
+    std.test.assert_eq("post-close healthy release skips invalidated", extra.stats().invalidated, 0)
+    close_conn_opt(move extra.release_if_healthy(move e5, Conn { id: 50 }, false, 500), mut post_closed)
+    std.test.assert_eq("post-close unhealthy release counts invalidated", extra.stats().invalidated, 1)
+    std.test.assert_eq("post-close returned ids", post_closed, [30, 40, 50])
+    close_conn_vec(move extra.into_idle(), mut post_closed)
+    std.test.assert_eq("extra into_idle empty", post_closed.len(), 3)
+
+    // into_idle on an open pool returns both staged retired and multi-key idle linear Conns.
+    let open_closed: Vec<u64> = []
+    let open_pool = KeyedPool.new<str, Conn>(Config { max_size: 4, idle_ttl_ns: 20 }, 2)?
+    let o1 = acquire_create_conn(mut open_pool, mut open_closed, "a", 0, "o1")
+    close_conn_opt(move open_pool.release(move o1, Conn { id: 101 }, 0), mut open_closed)
+    let o2 = acquire_create_conn(mut open_pool, mut open_closed, "a", 30, "o2")
+    let o3 = acquire_create_conn(mut open_pool, mut open_closed, "b", 30, "o3")
+    close_conn_opt(move open_pool.release(move o2, Conn { id: 102 }, 35), mut open_closed)
+    close_conn_opt(move open_pool.release(move o3, Conn { id: 103 }, 35), mut open_closed)
+    close_conn_vec(move open_pool.into_idle(), mut open_closed)
+    std.test.assert_eq("open into_idle drains retired and idle", sorted_u64(move open_closed), [101, 102, 103])
 }
 
-test "KeyedPool stamps distinct monotonic pool_ids on KeyedTickets and handles pinned eviction" {
-    let p1: KeyedPool<str, u64> = must_kpool<str, u64>(Config { max_size: 2 }, 2)
-    let p2: KeyedPool<str, u64> = must_kpool<str, u64>(Config { max_size: 2 }, 2)
-    assert p1.id() != 0 && p2.id() != 0 && p1.id() != p2.id()
-    let t1: KeyedTicket = must_kcreate<str>(mut p1, "k", 10)
-    let t2: KeyedTicket = must_kcreate<str>(mut p2, "k", 20)
-    assert t1.pool_id() == p1.id() && t2.pool_id() == p2.id() && t1.pool_id() != t2.pool_id()
-    p1.discard(move t1)
-    p2.discard(move t2)
+test "KeyedPool stamps distinct monotonic pool_ids, wraps generations past zero, and handles pinned eviction" {
+    let first = KeyedPool.new<str, u64>(Config { max_size: 2 }, 2)?
+    let second = KeyedPool.new<str, u64>(Config { max_size: 2 }, 2)?
+    std.test.assert_msg(first.id() != 0, "first id non-zero")
+    std.test.assert_msg(second.id() != 0, "second id non-zero")
+    std.test.assert_msg(first.id() < second.id(), "pool ids are strictly monotonic")
+    let t1 = acquire_create(mut first, "k", 10, "first k")
+    let t2 = acquire_create(mut second, "k", 20, "second k")
+    std.test.assert_eq("t1 pool_id", t1.pool_id(), first.id())
+    std.test.assert_eq("t2 pool_id", t2.pool_id(), second.id())
+    std.test.assert_eq("t1 created_at_ns", t1.created_at_ns(), 10)
+    std.test.assert_eq("t2 created_at_ns", t2.created_at_ns(), 20)
+    std.test.assert_msg(t1.pool_id() != t2.pool_id(), "ticket pool_ids differ")
+    first.discard(move t1)
+    second.discard(move t2)
 
-    // Pinned-slot global sweep: "a" has 1 in-use, "b" has 1 expired idle, max_total = 2.
-    let kp: KeyedPool<str, u64> = must_kpool<str, u64>(
-        Config { max_size: 2, idle_ttl_ns: 50 },
-        2,
-    )
-    let a1: KeyedTicket = must_kcreate<str>(mut kp, "a", 0)
-    let b1: KeyedTicket = must_kcreate<str>(mut kp, "b", 0)
-    assert kp.release(move b1, 77, 10).is_none()
-    // Acquiring second slot for "a" at t=100 evicts "b" (and prunes it) while keeping "a".
-    let a2: KeyedTicket = must_kcreate<str>(mut kp, "a", 100)
-    assert kp.key_count() == 1 && kp.key_in_use("a") == 2 && kp.retired_len() == 1
-    assert kp.release_if_healthy(move a1, 1, true, 101).is_none()
-    assert kp.release_if_healthy(move a2, 2, true, 102).is_none()
+    // Pinned-slot global sweep: "a" has 1 in-use, "b" has 1 expired idle, max_size = 2.
+    let pinned = KeyedPool.new<str, u64>(Config { max_size: 2, idle_ttl_ns: 50 }, 2)?
+    let a1 = acquire_create(mut pinned, "a", 0, "pinned a1")
+    let b1 = acquire_create(mut pinned, "b", 0, "pinned b1")
+    std.test.assert_eq("pinned release b1", pinned.release(move b1, 77, 10), .None)
+    let a2 = acquire_create(mut pinned, "a", 100, "pinned a2")
+    std.test.assert_eq("pinned key_count", pinned.key_count(), 1)
+    std.test.assert_eq("pinned a in_use", pinned.key_in_use("a"), 2)
+    std.test.assert_eq("pinned retired_len", pinned.retired_len(), 1)
+    std.test.assert_eq("pinned release a1", pinned.release_if_healthy(move a1, 1, true, 101), .None)
+    std.test.assert_eq("pinned release a2", pinned.release_if_healthy(move a2, 2, true, 102), .None)
+    std.test.assert_eq("pinned drained", pinned.drain_retired(), [77])
+    assert_keyed_invariants(pinned, "pinned")
 
-    // When "a" has only an expired idle item and global cap is full with live in-use "c",
-    // acquiring "a" fails Full and prunes the now-empty "a" bucket.
-    let kp2: KeyedPool<str, u64> = must_kpool<str, u64>(
-        Config { max_size: 2, idle_ttl_ns: 50 },
-        2,
-    )
-    let x1: KeyedTicket = must_kcreate<str>(mut kp2, "a", 0)
-    assert kp2.release(move x1, 10, 10).is_none()
-    let c1: KeyedTicket = must_kcreate<str>(mut kp2, "c", 80)
-    let c2: KeyedTicket = must_kcreate<str>(mut kp2, "c", 80)
-    assert expect_kerr(move (try kp2.acquire("a", 90)), mut kp2) == Error.Full
-    assert kp2.key_count() == 1
-    kp2.discard(move c1)
-    kp2.discard(move c2)
+    // The second "c" acquire at 80 hits max_size and lazily evicts/prunes expired "a", so "a" at 90 fails Full.
+    let evicted_first = KeyedPool.new<str, u64>(Config { max_size: 2, idle_ttl_ns: 50 }, 2)?
+    let x1 = acquire_create(mut evicted_first, "a", 0, "x1")
+    std.test.assert_eq("release x1", evicted_first.release(move x1, 10, 10), .None)
+    let c1 = acquire_create(mut evicted_first, "c", 80, "c1")
+    let c2 = acquire_create(mut evicted_first, "c", 80, "c2")
+    std.test.assert_eq("a fails Full after c filled pool", acquire_error(mut evicted_first, "a", 90, "a 90"), .Some(.Full))
+    std.test.assert_eq("only c remains", evicted_first.key_count(), 1)
+    std.test.assert_eq("x1 retired", evicted_first.drain_retired(), [10])
+    evicted_first.discard(move c1)
+    evicted_first.discard(move c2)
+    assert_keyed_invariants(evicted_first, "evicted_first")
+
+    // Internal probe: bump_gen wraps std.u64.MAX to 1 (never 0) on acquire, prune, and close.
+    let wrapped = KeyedPool.new<str, u64>(Config { max_size: 2 }, 2)?
+    wrapped.next_gen = std.u64.MAX
+    let w1 = acquire_create(mut wrapped, "w", 0, "wrap acquire")
+    std.test.assert_eq("acquire wraps gen to 1", wrapped.slots[0].gen, 1)
+    wrapped.next_gen = std.u64.MAX
+    wrapped.discard(move w1)
+    std.test.assert_eq("prune wraps gen to 1", wrapped.slots[0].gen, 1)
+    let w2 = acquire_create(mut wrapped, "w", 1, "wrap close")
+    std.test.assert_eq("reused slot gen is 2", wrapped.slots[0].gen, 2)
+    wrapped.next_gen = std.u64.MAX
+    std.test.assert_eq("close empty idle", wrapped.close().len(), 0)
+    std.test.assert_eq("close wraps gen to 1", wrapped.slots[0].gen, 1)
+    std.test.assert_eq("post-wrap-close release rejected", wrapped.release(move w2, 9, 2), .Some(9))
+    assert_keyed_invariants(wrapped, "wrapped")
 }
 
-test "KeyedPool works inside Shared<Mutex<KeyedPool<u64, u64>>> across concurrent worker threads" {
-    let kp: KeyedPool<u64, u64> = must_kpool<u64, u64>(Config { max_size: 3 }, 2)
-    let sh: std.sync.Shared<std.sync.Mutex<KeyedPool<u64, u64>>> =
-        std.sync.Shared.new_mutex<KeyedPool<u64, u64>>(move kp)
-
-    let total_done: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-        scope {
-            let f1 = fork { keyed_worker(sh, 0, 200) }
-            let f2 = fork { keyed_worker(sh, 1, 200) }
-            let f3 = fork { keyed_worker(sh, 2, 200) }
-            let f4 = fork { keyed_worker(sh, 3, 200) }
-            let r1: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f1).ok() ?? 0
-            let r2: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f2).ok() ?? 0
-            let r3: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f3).ok() ?? 0
-            let r4: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f4).ok() ?? 0
-            r1 + r2 + r3 + r4
-        }
-    }
-
-    let st: Stats = std.sync.Shared.with_mutex<KeyedPool<u64, u64>, Stats>(
-        sh,
-        |mut inner: KeyedPool<u64, u64>| -> Stats { inner.stats() },
-    )
-    assert st.in_use == 0
-    assert st.idle <= 3
-    assert st.hits + st.misses == total_done
-    assert total_done + st.rejected_full == 800
-    assert total_done > 0
-
-    std.sync.Shared.release_mutex<KeyedPool<u64, u64>>(move sh)
-}
-test "KeyedPool enforces per-key min_idle, lifetime expiry, and works with linear Shared<Mutex>" {
-    let kp: KeyedPool<str, u64> = must_kpool<str, u64>(
+test "KeyedPool enforces per-key min_idle, exact expiry boundaries, and linear Shared<Mutex> unwrap" {
+    let pool = KeyedPool.new<str, u64>(
         Config { max_size: 4, min_idle: 1, idle_ttl_ns: 50, max_lifetime_ns: 200 },
         3,
-    )
-    let a1: KeyedTicket = must_kcreate<str>(mut kp, "a", 0)
-    let a2: KeyedTicket = must_kcreate<str>(mut kp, "a", 100)
-    assert kp.release(move a1, 1, 100).is_none()
-    assert kp.release(move a2, 2, 110).is_none()
-    // At t=180, both past idle_ttl_ns (50), neither past max_lifetime_ns (200); min_idle=1 keeps warmest (2).
-    let ev1: Vec<u64> = kp.evict_expired(180)
-    assert ev1.len() == 1 && ev1[0] == 1 && kp.key_idle("a") == 1 && kp.key_count() == 1
-    // At t=300, item 2 (created at 100) is past max_lifetime_ns (200); evicted and bucket pruned.
-    let ev2: Vec<u64> = kp.evict_expired(300)
-    assert ev2.len() == 1 && ev2[0] == 2 && kp.key_count() == 0 && kp.stats().evicted_lifetime == 1
+    )?
+    let a1 = acquire_create(mut pool, "a", 0, "a1")
+    let a2 = acquire_create(mut pool, "a", 100, "a2")
+    std.test.assert_eq("release a1", pool.release(move a1, 1, 100), .None)
+    std.test.assert_eq("release a2", pool.release(move a2, 2, 110), .None)
+    std.test.assert_eq("backwards clock keeps all", pool.evict_expired(0).len(), 0)
+    std.test.assert_eq("just before idle ttl", pool.evict_expired(149).len(), 0)
+    std.test.assert_eq("evict at 180 keeps warmest", pool.evict_expired(180), [1])
+    std.test.assert_eq("a idle after 180", pool.key_idle("a"), 1)
+    std.test.assert_eq("key_count after 180", pool.key_count(), 1)
+    std.test.assert_eq("just before lifetime", pool.evict_expired(299).len(), 0)
+    std.test.assert_eq("evict at exact lifetime 300", pool.evict_expired(300), [2])
+    std.test.assert_eq("key_count after 300", pool.key_count(), 0)
+    std.test.assert_eq("evicted_lifetime after 300", pool.stats().evicted_lifetime, 1)
+    assert_keyed_invariants(pool, "min_idle and lifetime")
 
-    // Linear KeyedPool<str, KeyedConn> inside Shared<Mutex<...>> unwrapped cleanly.
+    // min_idle applies independently per key.
+    let per_key = KeyedPool.new<str, u64>(Config { max_size: 4, min_idle: 1, idle_ttl_ns: 50 }, 2)?
+    let pa1 = acquire_create(mut per_key, "a", 0, "pa1")
+    let pa2 = acquire_create(mut per_key, "a", 0, "pa2")
+    let pb1 = acquire_create(mut per_key, "b", 0, "pb1")
+    let pb2 = acquire_create(mut per_key, "b", 0, "pb2")
+    std.test.assert_eq("release pa1", per_key.release(move pa1, 1, 10), .None)
+    std.test.assert_eq("release pa2", per_key.release(move pa2, 2, 20), .None)
+    std.test.assert_eq("release pb1", per_key.release(move pb1, 3, 10), .None)
+    std.test.assert_eq("release pb2", per_key.release(move pb2, 4, 20), .None)
+    std.test.assert_eq("per-key evict trims one each", sorted_u64(move per_key.evict_expired(100)), [1, 3])
+    std.test.assert_eq("a keeps 1", per_key.key_idle("a"), 1)
+    std.test.assert_eq("b keeps 1", per_key.key_idle("b"), 1)
+    assert_keyed_invariants(per_key, "per_key min_idle")
+
+    // Exact release lifetime boundary: -1 kept, == rejected, +1 rejected, backwards clock kept.
+    let rel = KeyedPool.new<str, u64>(Config { max_size: 4, max_lifetime_ns: 100 }, 4)?
+    let r_back = acquire_create(mut rel, "k", 50, "r_back")
+    let r_before = acquire_create(mut rel, "k", 50, "r_before")
+    let r_exact = acquire_create(mut rel, "k", 50, "r_exact")
+    let r_after = acquire_create(mut rel, "k", 50, "r_after")
+    std.test.assert_eq("release backwards kept", rel.release(move r_back, 1, 10), .None)
+    std.test.assert_eq("release at life-1 kept", rel.release(move r_before, 2, 149), .None)
+    std.test.assert_eq("release at exact life rejected", rel.release(move r_exact, 3, 150), .Some(3))
+    std.test.assert_eq("release at life+1 rejected", rel.release(move r_after, 4, 151), .Some(4))
+    std.test.assert_eq("rel evicted_lifetime", rel.stats().evicted_lifetime, 2)
+    std.test.assert_eq("rel idle", rel.stats().idle, 2)
+    assert_keyed_invariants(rel, "release boundaries")
+
+    // Linear KeyedPool<str, Conn> inside Shared<Mutex<...>> unwrapped cleanly.
     let closed: Vec<u64> = []
-    let lkp: KeyedPool<str, KeyedConn> = must_kpool<str, KeyedConn>(Config { max_size: 2 }, 2)
-    let lsh: std.sync.Shared<std.sync.Mutex<KeyedPool<str, KeyedConn>>> =
-        std.sync.Shared.new_mutex<KeyedPool<str, KeyedConn>>(move lkp)
-    let out: KeyedAcquireOutcome<KeyedConn> = must_ok<KeyedAcquireOutcome<KeyedConn>, Error>(
-        std.sync.Shared.with_mutex<KeyedPool<str, KeyedConn>, Result<KeyedAcquireOutcome<KeyedConn>, Error>>(
-            lsh,
-            |mut inner: KeyedPool<str, KeyedConn>| -> Result<KeyedAcquireOutcome<KeyedConn>, Error> {
-                try inner.acquire("db", 0)
-            },
-        ),
-    )
-    let lt: KeyedTicket = match move out {
-        .Create { ticket } => move ticket,
-        .Reused { value, ticket } => { close_kconn(move value, mut closed); assert false; move ticket },
+    let linear_pool = KeyedPool.new<str, Conn>(Config { max_size: 2 }, 2)?
+    let shared = std.sync.Shared.new_mutex(move linear_pool)
+    let acquired = std.sync.Shared.with_mutex(shared) { mut inner =>
+        try inner.acquire("db", 0)
     }
-    let ret: Option<KeyedConn> = std.sync.Shared.with_mutex<KeyedPool<str, KeyedConn>, Option<KeyedConn>>(
-        lsh,
-        |mut inner: KeyedPool<str, KeyedConn>| -> Option<KeyedConn> {
-            inner.release(move lt, KeyedConn { id: 88 }, 1)
+    match move acquired {
+        .Ok(.Create { ticket }) => {
+            let returned = std.sync.Shared.with_mutex(shared) { mut inner =>
+                inner.release(move ticket, Conn { id: 88 }, 1)
+            }
+            close_conn_opt(move returned, mut closed)
+            std.test.assert_eq("linear release kept", closed.len(), 0)
         },
-    )
-    close_kconn_opt(move ret, mut closed)
-    let unwrapped: KeyedPool<str, KeyedConn> =
-        match move std.sync.Shared.try_unwrap_mutex<KeyedPool<str, KeyedConn>>(move lsh) {
-            .Ok(inner) => move inner,
-            .Err(rem) => {
-                std.sync.Shared.release_mutex_with<KeyedPool<str, KeyedConn>>(
-                    move rem,
-                    |move rem_p: KeyedPool<str, KeyedConn>| {
-                        close_kconn_vec(move rem_p.into_idle(), mut closed)
-                    },
-                )
-                assert false
-                must_kpool<str, KeyedConn>(Config { max_size: 1 }, 1)
-            },
-        }
-    close_kconn_vec(move unwrapped.into_idle(), mut closed)
-    assert closed.len() == 1 && closed[0] == 88
+        .Ok(.Reused { value, ticket }) => {
+            close_conn(move value, mut closed)
+            std.sync.Shared.with_mutex(shared) { mut inner =>
+                inner.discard(move ticket)
+            }
+            std.test.fail_msg("expected Create from fresh linear Shared<Mutex> pool, got Reused")
+        },
+        .Err(error) => {
+            std.test.fail_msg("expected Create from fresh linear Shared<Mutex> pool, got Err(${error})")
+        },
+    }
+    match move std.sync.Shared.try_unwrap_mutex(move shared) {
+        .Ok(inner) => {
+            assert_keyed_invariants(inner, "unwrapped linear")
+            close_conn_vec(move inner.into_idle(), mut closed)
+        },
+        .Err(remaining) => {
+            std.sync.Shared.release_mutex_with(move remaining) { move rem_pool =>
+                close_conn_vec(move rem_pool.into_idle(), mut closed)
+            }
+            std.test.fail_msg("expected sole owner on try_unwrap_mutex")
+        },
+    }
+    std.test.assert_eq("unwrapped closed id", closed, [88])
 }
 
-test "KeyedPool release does not overflow when max_size, max_per_key, and min_idle are u64.MAX" {
-    let p0: KeyedPool<str, u64> = must_kpool<str, u64>(
+test "KeyedPool avoids overflow at u64.MAX capacities, TTLs, lifetimes, and timestamps" {
+    let no_ttl = KeyedPool.new<str, u64>(
         Config { max_size: std.u64.MAX, min_idle: std.u64.MAX, idle_ttl_ns: 0 },
         std.u64.MAX,
-    )
-    match (try p0.acquire("k", 10)) {
-        .Ok(.Create { ticket }) => assert p0.release(move ticket, 1, 20) is .None,
-        .Ok(.Reused { ticket, value }) => { let _ = p0.release(move ticket, value, 20); assert false },
-        .Err(_) => assert false,
-    }
-    assert p0.stats().idle == 1
+    )?
+    let t0 = acquire_create(mut no_ttl, "k", 10, "no_ttl k")
+    std.test.assert_eq("no_ttl release", no_ttl.release(move t0, 1, 20), .None)
+    std.test.assert_eq("no_ttl idle", no_ttl.stats().idle, 1)
+    assert_keyed_invariants(no_ttl, "no_ttl")
 
-    let p1: KeyedPool<str, u64> = must_kpool<str, u64>(
+    let with_ttl = KeyedPool.new<str, u64>(
         Config { max_size: std.u64.MAX, min_idle: std.u64.MAX, idle_ttl_ns: 100, max_lifetime_ns: 500 },
         std.u64.MAX,
-    )
-    match (try p1.acquire("k", 10)) {
-        .Ok(.Create { ticket }) => assert p1.release(move ticket, 2, 20) is .None,
-        .Ok(.Reused { ticket, value }) => { let _ = p1.release(move ticket, value, 20); assert false },
-        .Err(_) => assert false,
-    }
-    assert p1.evict_expired(200).len() == 0
-    let expired: Vec<u64> = p1.evict_expired(600)
-    assert expired.len() == 1 && expired[0] == 2
+    )?
+    let t1 = acquire_create(mut with_ttl, "k", 10, "with_ttl k")
+    std.test.assert_eq("with_ttl release", with_ttl.release(move t1, 2, 20), .None)
+    std.test.assert_eq("with_ttl min_idle shields at 200", with_ttl.evict_expired(200).len(), 0)
+    std.test.assert_eq("with_ttl lifetime evicts at 600", with_ttl.evict_expired(600), [2])
+    assert_keyed_invariants(with_ttl, "with_ttl")
+
+    // Saturating expiry past u64.MAX never expires prematurely at u64.MAX.
+    let near_max = KeyedPool.new<str, u64>(Config { max_size: 2, idle_ttl_ns: 100, max_lifetime_ns: 200 }, 2)?
+    let nt = acquire_create(mut near_max, "k", std.u64.MAX - 10, "near_max")
+    std.test.assert_eq("near_max release", near_max.release(move nt, 7, std.u64.MAX - 5), .None)
+    std.test.assert_eq("near_max earliest saturates", near_max.earliest_expiry_ns, std.u64.MAX)
+    std.test.assert_eq("near_max alive at MAX", near_max.evict_expired(std.u64.MAX).len(), 0)
+    let (nv, nt2) = acquire_reused(mut near_max, "k", std.u64.MAX, "near_max reuse")
+    std.test.assert_eq("near_max reused value", nv, 7)
+    near_max.discard(move nt2)
+    assert_keyed_invariants(near_max, "near_max")
+
+    // Exact expiry landing right on u64.MAX for both lifetime and idle TTL.
+    let exact_max = KeyedPool.new<str, u64>(Config { max_size: 2, idle_ttl_ns: 50, max_lifetime_ns: 100 }, 2)?
+    let el = acquire_create(mut exact_max, "life", std.u64.MAX - 100, "exact life")
+    let ei = acquire_create(mut exact_max, "idle", std.u64.MAX - 50, "exact idle")
+    std.test.assert_eq("exact life release", exact_max.release(move el, 1, std.u64.MAX - 10), .None)
+    std.test.assert_eq("exact idle release", exact_max.release(move ei, 2, std.u64.MAX - 50), .None)
+    std.test.assert_eq("exact_max alive at MAX-1", exact_max.evict_expired(std.u64.MAX - 1).len(), 0)
+    std.test.assert_eq("exact_max evicts both at MAX", sorted_u64(move exact_max.evict_expired(std.u64.MAX)), [1, 2])
+    std.test.assert_eq("exact_max evicted_lifetime", exact_max.stats().evicted_lifetime, 1)
+    std.test.assert_eq("exact_max evicted_idle", exact_max.stats().evicted_idle, 1)
+    assert_keyed_invariants(exact_max, "exact_max")
+
+    // u64.MAX TTL and lifetime, plus crossing min_idle with saturating min_returned_ns + idle_ttl_ns.
+    let max_dur = KeyedPool.new<str, u64>(Config { max_size: 3, min_idle: 1, idle_ttl_ns: std.u64.MAX, max_lifetime_ns: std.u64.MAX }, 3)?
+    let d0 = acquire_create(mut max_dur, "k", 0, "d0")
+    let d1 = acquire_create(mut max_dur, "k", 1, "d1")
+    std.test.assert_eq("d0 release", max_dur.release(move d0, 10, std.u64.MAX - 5), .None)
+    std.test.assert_eq("d1 release", max_dur.release(move d1, 20, std.u64.MAX - 1), .None)
+    std.test.assert_eq("max_dur alive at MAX-1", max_dur.evict_expired(std.u64.MAX - 1).len(), 0)
+    std.test.assert_eq("max_dur evicts only created=0 at MAX", max_dur.evict_expired(std.u64.MAX), [10])
+    std.test.assert_eq("max_dur keeps created=1", max_dur.stats().idle, 1)
+    assert_keyed_invariants(max_dur, "max_dur")
 }
 
-test "w24pool: min_returned_ns preserves earliest expiry across non-monotonic releases and drains" {
-    let cfg = Config { max_size: 4, min_idle: 2, idle_ttl_ns: 100, max_lifetime_ns: 0, max_keys: 0 }
-    let p: KeyedPool<str, u64> = must_kpool<str, u64>(cfg, 4)
-    let t1 = must_kcreate<str>(mut p, "k", 0)
-    let t2 = must_kcreate<str>(mut p, "k", 0)
-    let t3 = must_kcreate<str>(mut p, "k", 0)
-    assert p.release(move t1, 1, 100) is .None
-    assert p.release(move t2, 2, 10) is .None
-    let (v2, t2b) = must_kreused<str>(mut p, "k", 50)
-    assert v2 == 2
-    assert p.release(move t2b, 2, 100) is .None
-    assert p.release(move t3, 3, 200) is .None
-    assert p.evict_expired(110).len() == 0
-    assert p.slots[0].min_returned_ns == 100
-    assert p.evict_expired(200).len() == 1
-    let _ = p.close()
+test "KeyedPool tracks min_returned_ns and earliest_expiry_ns across non-monotonic releases and drains" {
+    let config = Config { max_size: 4, min_idle: 2, idle_ttl_ns: 100, max_lifetime_ns: 0, max_keys: 0 }
+    let pool = KeyedPool.new<str, u64>(config, 4)?
+    let t1 = acquire_create(mut pool, "k", 0, "t1")
+    let t2 = acquire_create(mut pool, "k", 0, "t2")
+    let t3 = acquire_create(mut pool, "k", 0, "t3")
+    std.test.assert_eq("release t1", pool.release(move t1, 1, 100), .None)
+    std.test.assert_eq("release t2", pool.release(move t2, 2, 10), .None)
+    std.test.assert_eq("earliest stays MAX at min_idle", pool.earliest_expiry_ns, std.u64.MAX)
+    let (v2, t2b) = acquire_reused(mut pool, "k", 50, "reuse t2")
+    std.test.assert_eq("reused v2", v2, 2)
+    std.test.assert_eq("release t2b", pool.release(move t2b, 2, 100), .None)
+    std.test.assert_eq("release t3", pool.release(move t3, 3, 200), .None)
+    std.test.assert_msg(pool.earliest_expiry_ns <= 200, "earliest_expiry_ns stays bounded by 200")
+    std.test.assert_eq("evict at 110 drops nothing", pool.evict_expired(110).len(), 0)
+    std.test.assert_eq("min_returned_ns recomputed to 100", pool.slots[0].min_returned_ns, 100)
+    std.test.assert_eq("evict at 199 drops nothing", pool.evict_expired(199).len(), 0)
+    std.test.assert_eq("earliest tightened to 200", pool.earliest_expiry_ns, 200)
+    std.test.assert_eq("evict at 200 drops oldest", pool.evict_expired(200), [1])
+    std.test.assert_eq("min_returned_ns stays 100", pool.slots[0].min_returned_ns, 100)
+    std.test.assert_eq("earliest back to MAX at min_idle", pool.earliest_expiry_ns, std.u64.MAX)
+    assert_keyed_invariants(pool, "non-monotonic")
+    std.test.assert_eq("close returns remaining", sorted_u64(move pool.close()), [2, 3])
+    std.test.assert_eq("close resets min_returned_ns", pool.slots[0].min_returned_ns, std.u64.MAX)
+
+    // Crossing min_idle pulls in the older shielded entry's returned_at_ns, not just the newly pushed one.
+    let cross = KeyedPool.new<str, u64>(Config { max_size: 4, min_idle: 1, idle_ttl_ns: 100, max_lifetime_ns: 500 }, 4)?
+    let c1 = acquire_create(mut cross, "k", 0, "c1")
+    let c2 = acquire_create(mut cross, "k", 0, "c2")
+    std.test.assert_eq("cross release c1", cross.release(move c1, 1, 10), .None)
+    std.test.assert_eq("lifetime sets earliest below min_idle", cross.earliest_expiry_ns, 500)
+    std.test.assert_eq("cross release c2", cross.release(move c2, 2, 200), .None)
+    std.test.assert_eq("crossing min_idle lowers earliest to 110", cross.earliest_expiry_ns, 110)
+    std.test.assert_eq("cross evict at 110", cross.evict_expired(110), [1])
+    std.test.assert_eq("cross min_returned_ns updated to 200", cross.slots[0].min_returned_ns, 200)
+    std.test.assert_eq("cross earliest back to lifetime 500", cross.earliest_expiry_ns, 500)
+    assert_keyed_invariants(cross, "cross min_idle")
+
+    // Draining a bucket's idle stack while in_use > 0 resets min_returned_ns to MAX.
+    let drain = KeyedPool.new<str, u64>(Config { max_size: 2, idle_ttl_ns: 50 }, 2)?
+    let d_hold = acquire_create(mut drain, "k", 0, "d_hold")
+    let d_idle = acquire_create(mut drain, "k", 0, "d_idle")
+    std.test.assert_eq("drain release d_idle", drain.release(move d_idle, 9, 10), .None)
+    std.test.assert_eq("drain evict d_idle", drain.evict_expired(60), [9])
+    std.test.assert_eq("bucket stays alive for d_hold", drain.key_count(), 1)
+    std.test.assert_eq("evict resets min_returned_ns", drain.slots[0].min_returned_ns, std.u64.MAX)
+    drain.discard(move d_hold)
+    assert_keyed_invariants(drain, "drain")
 }
 
 test "KeyedPool.acquire resets earliest_expiry_ns when total_idle drops to zero" {
-    let p: KeyedPool<str, u64> = must_kpool<str, u64>(Config { max_size: 4, idle_ttl_ns: 100 }, 2)
-    let t1 = must_kcreate<str>(mut p, "a", 10)
-    assert p.release(move t1, 1, 10) is .None
-    assert p.earliest_expiry_ns == 110
-    // Reusing the sole idle entry drops total_idle to 0 -> reset earliest_expiry_ns to MAX.
-    let (_, t1b) = must_kreused<str>(mut p, "a", 50)
-    assert p.total_idle == 0 && p.earliest_expiry_ns == std.u64.MAX
-    // Releasing fresh at 500 sets earliest_expiry_ns to 600 (not stale 110).
-    assert p.release(move t1b, 1, 500) is .None
-    assert p.earliest_expiry_ns == 600
-    // Evicting the sole expired entry during acquire also resets earliest_expiry_ns to MAX.
-    let t2 = must_kcreate<str>(mut p, "a", 700)
-    assert p.total_idle == 0 && p.earliest_expiry_ns == std.u64.MAX
-    assert p.release(move t2, 2, 700) is .None
-    assert p.earliest_expiry_ns == 800
-    let _ = p.close()
+    let pool = KeyedPool.new<str, u64>(Config { max_size: 4, idle_ttl_ns: 100 }, 2)?
+    let t1 = acquire_create(mut pool, "a", 10, "t1")
+    std.test.assert_eq("release t1", pool.release(move t1, 1, 10), .None)
+    std.test.assert_eq("earliest 110", pool.earliest_expiry_ns, 110)
+
+    let (v1, t1b) = acquire_reused(mut pool, "a", 50, "reuse t1")
+    std.test.assert_eq("reused value", v1, 1)
+    std.test.assert_eq("total_idle zero after reuse", pool.total_idle, 0)
+    std.test.assert_eq("earliest reset after reuse", pool.earliest_expiry_ns, std.u64.MAX)
+    std.test.assert_eq("min_returned_ns reset after reuse", pool.slots[0].min_returned_ns, std.u64.MAX)
+
+    std.test.assert_eq("release t1b", pool.release(move t1b, 1, 500), .None)
+    std.test.assert_eq("earliest 600", pool.earliest_expiry_ns, 600)
+
+    let t2 = acquire_create(mut pool, "a", 700, "t2")
+    std.test.assert_eq("total_idle zero after lazy evict", pool.total_idle, 0)
+    std.test.assert_eq("earliest reset after lazy evict", pool.earliest_expiry_ns, std.u64.MAX)
+    std.test.assert_eq("release t2", pool.release(move t2, 2, 700), .None)
+    std.test.assert_eq("earliest 800", pool.earliest_expiry_ns, 800)
+
+    // When another bucket stays idle (total_idle 2 -> 1), earliest_expiry_ns stays a valid lower bound.
+    let tb = acquire_create(mut pool, "b", 750, "tb")
+    std.test.assert_eq("release tb", pool.release(move tb, 3, 750), .None)
+    let (v2, t2b) = acquire_reused(mut pool, "a", 760, "reuse t2")
+    std.test.assert_eq("reused v2", v2, 2)
+    std.test.assert_eq("total_idle is 1", pool.total_idle, 1)
+    std.test.assert_msg(pool.earliest_expiry_ns <= 850, "earliest stays bounded by b")
+    std.test.assert_eq("release t2b", pool.release(move t2b, 2, 760), .None)
+    assert_keyed_invariants(pool, "before close")
+
+    std.test.assert_eq("close returns retired and idle", sorted_u64(move pool.close()), [1, 2, 3])
+    std.test.assert_eq("earliest reset after close", pool.earliest_expiry_ns, std.u64.MAX)
+}
+
+test "KeyedPool works inside Shared<Mutex<KeyedPool<u64, u64>>> across concurrent worker threads" {
+    let pool = KeyedPool.new<u64, u64>(Config { max_size: 3 }, 2)?
+    let shared = std.sync.Shared.new_mutex(move pool)
+    let total = WorkerSummary {}
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let tasks = Vec.with_capacity<std.tasks.Task<WorkerSummary, std.tasks.NoError>>(KEYED_WORKER_COUNT)
+            for worker_id in 0..KEYED_WORKER_COUNT {
+                tasks.push(fork { keyed_worker(shared, worker_id) })
+            }
+            let joined: u64 = 0
+            for task in move tasks {
+                join_keyed_worker(mut total, move task, joined)
+                joined += 1
+            }
+        }
+    }
+
+    let snapshot = std.sync.Shared.with_mutex(shared) { mut inner =>
+        assert_keyed_invariants(inner, "concurrent final")
+        inner.stats()
+    }
+    let want_ops = KEYED_WORKER_COUNT * KEYED_WORKER_ITERS
+    std.test.assert_eq("no unexpected errors", total.bad_errors, 0)
+    std.test.assert_eq("no rejected releases", total.unexpected_returns, 0)
+    std.test.assert_eq("final in_use", snapshot.in_use, 0)
+    std.test.assert_msg(snapshot.idle <= 3, "final idle within max_size")
+    std.test.assert_eq("hits match workers", snapshot.hits, total.hits)
+    std.test.assert_eq("misses match workers", snapshot.misses, total.misses)
+    std.test.assert_eq("invalidated matches workers", snapshot.invalidated, total.discarded)
+    std.test.assert_eq("rejected_full matches workers", snapshot.rejected_full, total.rejected)
+    std.test.assert_eq("hits plus misses", snapshot.hits + snapshot.misses, total.done)
+    std.test.assert_eq("total ops conserved", total.done + snapshot.rejected_full, want_ops)
+    std.test.assert_eq("created resources conserved", snapshot.misses, snapshot.idle + snapshot.invalidated)
+    std.test.assert_msg(total.done > 0, "workers made progress")
+
+    std.sync.Shared.release_mutex(move shared)
+}
+
+test "KeyedPool steady-state, query, and boundary operations perform zero heap allocations" {
+    let heap_a = owned_heap_str("pool-heap-key-alpha-exceeding-23-bytes!!")
+    let heap_b = owned_heap_str("pool-heap-key-bravo-exceeding-23-bytes!!")
+    let heap_missing = owned_heap_str("pool-heap-key-missing-above-23-bytes!!!!")
+    let sso_key = owned_heap_str("pool-sso-boundary-key-1")
+    std.test.assert_msg(heap_a.len() > 23, "heap_a exceeds 23 bytes")
+    std.test.assert_eq("sso_key exact length", sso_key.len(), 23)
+
+    // Config.validate and KeyedPool.new (both Ok and Err paths).
+    std.test.assert_msg((try budget_config_validate(Config { max_size: 3, min_idle: 1 })).is_ok(), "validate ok")
+    std.test.assert_eq("validate zero", try budget_config_validate(Config { max_size: 0 }), .Err(.InvalidConfig))
+    std.test.assert_eq("validate min_idle", try budget_config_validate(Config { max_size: 2, min_idle: 3 }), .Err(.InvalidConfig))
+    std.test.assert_eq("new err zero size", (try budget_keyed_new<str, u64>(Config { max_size: 0 }, 1)).err(), .Some(.InvalidConfig))
+    std.test.assert_eq("new err zero per key", (try budget_keyed_new<str, u64>(Config { max_size: 3 }, 0)).err(), .Some(.InvalidConfig))
+    std.test.assert_eq("new err per key > size", (try budget_keyed_new<str, u64>(Config { max_size: 3 }, 4)).err(), .Some(.InvalidConfig))
+    std.test.assert_eq("new err min_idle > per key", (try budget_keyed_new<str, u64>(Config { max_size: 3, min_idle: 3 }, 2)).err(), .Some(.InvalidConfig))
+
+    let config = Config { max_size: 3, idle_ttl_ns: 100, max_lifetime_ns: 500, max_keys: 2 }
+    let pool = budget_keyed_new<str, u64>(config, 2)?
+    let pool_id = budget_keyed_id(pool)
+    std.test.assert_msg(pool_id != 0, "budget id non-zero")
+    std.test.assert_eq("budget config", budget_keyed_config(pool), config)
+    std.test.assert_eq("budget max_per_key", budget_keyed_max_per_key(pool), 2)
+    std.test.assert_eq("budget is_closed false", budget_keyed_is_closed(pool), false)
+    std.test.assert_eq("budget key_count empty", budget_keyed_key_count(pool), 0)
+    std.test.assert_eq("budget key_idle empty miss", budget_keyed_key_idle(pool, heap_a), 0)
+    std.test.assert_eq("budget key_in_use empty miss", budget_keyed_key_in_use(pool, heap_a), 0)
+    std.test.assert_eq("budget retired_len empty", budget_keyed_retired_len(pool), 0)
+    std.test.assert_eq("budget drain_retired empty", budget_keyed_drain_retired(mut pool).len(), 0)
+    std.test.assert_eq("budget evict_expired empty", budget_keyed_evict_expired(mut pool, 1000).len(), 0)
+    std.test.assert_eq(
+        "budget stats empty",
+        budget_keyed_stats(pool),
+        Stats { idle: 0, in_use: 0, max_size: 3, hits: 0, misses: 0, evicted_idle: 0, evicted_lifetime: 0, invalidated: 0, rejected_full: 0 },
+    )
+
+    // Warm up index, slots, free_list (cap >= 2), retired (cap >= 3), and bucket idle stacks outside budget wrappers.
+    let w_a1 = acquire_create(mut pool, heap_a, 0, "warm a1")
+    let w_a2 = acquire_create(mut pool, heap_a, 0, "warm a2")
+    let w_b1 = acquire_create(mut pool, heap_b, 0, "warm b1")
+    std.test.assert_eq("warm release a1", pool.release(move w_a1, 1, 0), .None)
+    std.test.assert_eq("warm release a2", pool.release(move w_a2, 2, 0), .None)
+    std.test.assert_eq("warm release b1", pool.release(move w_b1, 3, 0), .None)
+    let w_ev = pool.evict_expired(200)
+    std.test.assert_eq("warm evicted 3", w_ev.len(), 3)
+    // Re-populate heap_a and heap_b outside wrappers.
+    let a1 = acquire_create(mut pool, heap_a, 300, "seed a1")
+    let b1 = acquire_create(mut pool, heap_b, 300, "seed b1")
+    std.test.assert_eq("seed release a1", pool.release(move a1, 10, 300), .None)
+    std.test.assert_eq("seed release b1", pool.release(move b1, 20, 300), .None)
+
+    // Queries on populated pool (hit and miss) and key-cap-only rejection below max_size.
+    std.test.assert_eq("budget key_count 2", budget_keyed_key_count(pool), 2)
+    std.test.assert_eq("budget key_idle hit", budget_keyed_key_idle(pool, heap_a), 1)
+    std.test.assert_eq("budget key_in_use hit 0", budget_keyed_key_in_use(pool, heap_a), 0)
+    std.test.assert_eq("budget key_idle miss", budget_keyed_key_idle(pool, heap_missing), 0)
+    std.test.assert_eq("budget key_in_use miss", budget_keyed_key_in_use(pool, sso_key), 0)
+    std.test.assert_eq("budget evict before earliest", budget_keyed_evict_expired(mut pool, 399).len(), 0)
+    let err_key_only = try budget_keyed_acquire(mut pool, heap_missing, 305)
+    std.test.assert_eq("budget KeyLimitReached below max_size", unwrap_error(mut pool, move err_key_only, "key limit only"), .Some(.KeyLimitReached))
+
+    // Existing-bucket acquire: Reused and Create second slot, plus ticket getters.
+    let reused_res = try budget_keyed_acquire(mut pool, heap_a, 310)
+    let (rv, ra1) = unwrap_reused(mut pool, move reused_res, "budget reuse a1")
+    std.test.assert_eq("budget reused value", rv, 10)
+    std.test.assert_eq("budget ticket pool_id", budget_ticket_pool_id(ra1), pool_id)
+    std.test.assert_eq("budget ticket created_at_ns", budget_ticket_created_at_ns(ra1), 300)
+    std.test.assert_eq("budget key_in_use hit 1", budget_keyed_key_in_use(pool, heap_a), 1)
+
+    let ra2_res = try budget_keyed_acquire(mut pool, heap_a, 320)
+    let ra2 = unwrap_create(mut pool, move ra2_res, "budget create a2")
+    std.test.assert_eq("budget a2 created_at_ns", budget_ticket_created_at_ns(ra2), 320)
+    std.test.assert_eq("budget a2 pool_id", budget_ticket_pool_id(ra2), pool_id)
+
+    // Cap rejections on existing and absent heap-backed keys.
+    let err_per_key_full = try budget_keyed_acquire(mut pool, heap_a, 330)
+    std.test.assert_eq("budget per-key Full", unwrap_error(mut pool, move err_per_key_full, "per-key Full"), .Some(.Full))
+    let err_key_limit = try budget_keyed_acquire(mut pool, heap_missing, 330)
+    std.test.assert_eq("budget KeyLimitReached", unwrap_error(mut pool, move err_key_limit, "key limit"), .Some(.KeyLimitReached))
+    // Reuse b1 so b has 1 in_use and 0 idle, then hit global Full on existing b.
+    let (bv, rb1) = acquire_reused(mut pool, heap_b, 330, "reuse b1")
+    std.test.assert_eq("bv", bv, 20)
+    let err_global_full_b = try budget_keyed_acquire(mut pool, heap_b, 335)
+    std.test.assert_eq("budget global Full on existing b", unwrap_error(mut pool, move err_global_full_b, "global Full b"), .Some(.Full))
+
+    // Release (kept), release_if_healthy (false non-pruning and true kept), and lazy eviction on acquire.
+    std.test.assert_eq("budget release kept", budget_keyed_release(mut pool, move ra1, 11, 340), .None)
+    std.test.assert_eq("budget release_if_healthy false non-prune", budget_keyed_release_if_healthy(mut pool, move ra2, 12, false, 340), .Some(12))
+    std.test.assert_eq("a still has 1 idle", budget_keyed_key_idle(pool, heap_a), 1)
+    let ra3_res = try budget_keyed_acquire(mut pool, heap_a, 450)
+    let ra3 = unwrap_create(mut pool, move ra3_res, "budget lazy evict a")
+    std.test.assert_eq("budget retired_len 1", budget_keyed_retired_len(pool), 1)
+    std.test.assert_eq("budget release_if_healthy true kept", budget_keyed_release_if_healthy(mut pool, move ra3, 13, true, 460), .None)
+    // Drain retired outside budget (non-empty allocates fresh output Vec), then verify empty drain is zero-alloc.
+    std.test.assert_eq("drain staged 11", pool.drain_retired(), [11])
+    std.test.assert_eq("budget drain after clear", budget_keyed_drain_retired(mut pool).len(), 0)
+
+    // Discard pruning heap_b into pre-warmed free_list, then create and prune buckets with sso_key.
+    budget_keyed_discard(mut pool, move rb1)
+    std.test.assert_eq("b pruned", budget_keyed_key_count(pool), 1)
+    let rs1_res = try budget_keyed_acquire(mut pool, sso_key, 470)
+    let rs1 = unwrap_create(mut pool, move rs1_res, "budget create sso_key")
+    std.test.assert_eq("sso_key in_use", budget_keyed_key_in_use(pool, sso_key), 1)
+    std.test.assert_eq("budget release expired prune", budget_keyed_release(mut pool, move rs1, 99, 970), .Some(99))
+    std.test.assert_eq("sso_key pruned", budget_keyed_key_count(pool), 1)
+    let rs2_res = try budget_keyed_acquire(mut pool, sso_key, 980)
+    let rs2 = unwrap_create(mut pool, move rs2_res, "budget create sso_key 2")
+    std.test.assert_eq("budget release_if_healthy false prune", budget_keyed_release_if_healthy(mut pool, move rs2, 100, false, 981), .Some(100))
+    std.test.assert_eq("sso_key pruned again", budget_keyed_key_count(pool), 1)
+
+    // Non-pruning discard and lifetime-expired releases on heap_a.
+    let ra4_res = try budget_keyed_acquire(mut pool, heap_a, 1000)
+    let ra4 = unwrap_create(mut pool, move ra4_res, "budget a4")
+    std.test.assert_eq("drain staged 13", pool.drain_retired(), [13])
+    let ra5_res = try budget_keyed_acquire(mut pool, heap_a, 1000)
+    let ra5 = unwrap_create(mut pool, move ra5_res, "budget a5")
+    budget_keyed_discard(mut pool, move ra5)
+    std.test.assert_eq("a still in_use 1", budget_keyed_key_in_use(pool, heap_a), 1)
+    let ra6_res = try budget_keyed_acquire(mut pool, heap_a, 1000)
+    let ra6 = unwrap_create(mut pool, move ra6_res, "budget a6")
+    std.test.assert_eq("budget release_if_healthy true expired", budget_keyed_release_if_healthy(mut pool, move ra6, 16, true, 1500), .Some(16))
+    std.test.assert_eq("a still in_use 1 after expired", budget_keyed_key_in_use(pool, heap_a), 1)
+    let ra6b_res = try budget_keyed_acquire(mut pool, heap_a, 1000)
+    let ra6b = unwrap_create(mut pool, move ra6b_res, "budget a6b")
+    std.test.assert_eq("budget release expired non-prune", budget_keyed_release(mut pool, move ra6b, 18, 1500), .Some(18))
+    std.test.assert_eq("a still in_use 1 after release expired", budget_keyed_key_in_use(pool, heap_a), 1)
+
+    // Close with 2 in-use-only active buckets (free_list pre-warmed, idle == 0, retired == 0), then idempotent close.
+    let ra7_res = try budget_keyed_acquire(mut pool, heap_a, 1000)
+    let ra7 = unwrap_create(mut pool, move ra7_res, "budget a7")
+    let rs3_res = try budget_keyed_acquire(mut pool, sso_key, 1000)
+    let rs3 = unwrap_create(mut pool, move rs3_res, "budget s3")
+    std.test.assert_eq("budget close active in-use only", budget_keyed_close(mut pool).len(), 0)
+    std.test.assert_eq("budget is_closed true", budget_keyed_is_closed(pool), true)
+    std.test.assert_eq("budget key_count after close", budget_keyed_key_count(pool), 0)
+    std.test.assert_eq("budget close idempotent", budget_keyed_close(mut pool).len(), 0)
+    let err_closed = try budget_keyed_acquire(mut pool, heap_a, 1600)
+    std.test.assert_eq("budget acquire closed", unwrap_error(mut pool, move err_closed, "closed"), .Some(.Closed))
+    // Post-close release, release_if_healthy (true), discard, and into_idle.
+    std.test.assert_eq("budget post-close release", budget_keyed_release(mut pool, move ra4, 14, 1600), .Some(14))
+    std.test.assert_eq("budget post-close release_if_healthy true", budget_keyed_release_if_healthy(mut pool, move ra7, 17, true, 1600), .Some(17))
+    budget_keyed_discard(mut pool, move rs3)
+    std.test.assert_eq(
+        "budget stats final",
+        budget_keyed_stats(pool),
+        Stats { idle: 0, in_use: 0, max_size: 3, hits: 2, misses: 15, evicted_idle: 4, evicted_lifetime: 4, invalidated: 5, rejected_full: 2 },
+    )
+    std.test.assert_eq("budget into_idle empty", budget_keyed_into_idle(move pool).len(), 0)
+
+    // Absent-key global Full, no-expiry evict_expired, and empty open close.
+    let no_exp = budget_keyed_new<str, u64>(Config { max_size: 1 }, 1)?
+    let ne_t = acquire_create(mut no_exp, heap_a, 0, "no_exp a")
+    std.test.assert_eq("no_exp release", no_exp.release(move ne_t, 5, 1), .None)
+    std.test.assert_eq("no_exp earliest stays MAX", no_exp.earliest_expiry_ns, std.u64.MAX)
+    std.test.assert_eq("budget evict disabled ttl/life", budget_keyed_evict_expired(mut no_exp, 9999).len(), 0)
+    let err_absent_full = try budget_keyed_acquire(mut no_exp, heap_missing, 10)
+    std.test.assert_eq("budget absent key Full", unwrap_error(mut no_exp, move err_absent_full, "absent Full"), .Some(.Full))
+    std.test.assert_eq("no_exp idle preserved", no_exp.stats().idle, 1)
+    std.test.assert_eq("no_exp rejected_full", no_exp.stats().rejected_full, 1)
+    let empty_open = budget_keyed_new<u64, u64>(Config { max_size: 1 }, 1)?
+    std.test.assert_eq("budget close empty open", budget_keyed_close(mut empty_open).len(), 0)
+    std.test.assert_eq("empty_open is_closed", empty_open.is_closed(), true)
+
+    // evict_expired scan at now_ns >= earliest_expiry_ns where all entries survive (stale earliest_expiry_ns).
+    let scan = KeyedPool.new<u64, u64>(Config { max_size: 3, min_idle: 1, idle_ttl_ns: 100 }, 3)?
+    let sc1 = acquire_create(mut scan, 1, 0, "sc1")
+    let sc2 = acquire_create(mut scan, 1, 0, "sc2")
+    std.test.assert_eq("scan rel 1", scan.release(move sc1, 1, 100), .None)
+    std.test.assert_eq("scan rel 2", scan.release(move sc2, 2, 10), .None)
+    let (scv, sc2b) = acquire_reused(mut scan, 1, 20, "scan reuse")
+    std.test.assert_eq("scan reused", scv, 2)
+    std.test.assert_eq("scan rel 2b", scan.release(move sc2b, 2, 100), .None)
+    std.test.assert_msg(scan.earliest_expiry_ns <= 200, "scan earliest stays bounded by 200")
+    // Force a conservative stale lower bound so the scan runs even if acquire keeps the exact minimum.
+    scan.earliest_expiry_ns = 110
+    std.test.assert_eq("budget evict scan all survive", budget_keyed_evict_expired(mut scan, 110).len(), 0)
+    std.test.assert_eq("scan earliest tightened", scan.earliest_expiry_ns, 200)
+
+    // into_idle with non-empty retired (total_idle == 0), and with idle fitting in retired's spare capacity.
+    let ret_only = KeyedPool.new<u64, u64>(Config { max_size: 2, idle_ttl_ns: 10 }, 2)?
+    let ro1 = acquire_create(mut ret_only, 1, 0, "ro1")
+    std.test.assert_eq("ro1 release", ret_only.release(move ro1, 41, 0), .None)
+    let ro2 = acquire_create(mut ret_only, 1, 20, "ro2")
+    ret_only.discard(move ro2)
+    std.test.assert_eq("budget into_idle non-empty retired", budget_keyed_into_idle(move ret_only), [41])
+
+    let ret_spare = KeyedPool.new<u64, u64>(Config { max_size: 2, idle_ttl_ns: 10 }, 2)?
+    let sp1 = acquire_create(mut ret_spare, 1, 0, "sp1")
+    let sp2 = acquire_create(mut ret_spare, 1, 0, "sp2")
+    std.test.assert_eq("sp1 release", ret_spare.release(move sp1, 51, 0), .None)
+    std.test.assert_eq("sp2 release", ret_spare.release(move sp2, 52, 0), .None)
+    std.test.assert_eq("warm retired cap 2", ret_spare.evict_expired(20).len(), 2)
+    let sp3 = acquire_create(mut ret_spare, 1, 30, "sp3")
+    std.test.assert_eq("sp3 release", ret_spare.release(move sp3, 53, 30), .None)
+    std.test.assert_eq("budget into_idle reuses retired cap", budget_keyed_into_idle(move ret_spare), [53])
+
+    // Lazy eviction pruning a bucket into pre-warmed free_list/retired, plus u64 new-bucket reuse and post-close release_if_healthy(false).
+    let u_pool = KeyedPool.new<u64, u64>(Config { max_size: 1, idle_ttl_ns: 10 }, 1)?
+    let u0 = acquire_create(mut u_pool, 1, 0, "u0")
+    std.test.assert_eq("u0 release", u_pool.release(move u0, 10, 0), .None)
+    std.test.assert_eq("u_pool warm evict", u_pool.evict_expired(20), [10])
+    let u1_res = try budget_keyed_acquire(mut u_pool, 2, 30)
+    let u1 = unwrap_create(mut u_pool, move u1_res, "budget u64 new bucket")
+    std.test.assert_eq("u1 release", budget_keyed_release(mut u_pool, move u1, 20, 30), .None)
+    let u2_res = try budget_keyed_acquire(mut u_pool, 3, 50)
+    let u2 = unwrap_create(mut u_pool, move u2_res, "budget u64 lazy evict and prune")
+    std.test.assert_eq("u_pool retired 1", budget_keyed_retired_len(u_pool), 1)
+    std.test.assert_eq("u_pool key_count 1", budget_keyed_key_count(u_pool), 1)
+    std.test.assert_eq("u_pool drain 20", u_pool.drain_retired(), [20])
+    std.test.assert_eq("u_pool close", budget_keyed_close(mut u_pool).len(), 0)
+    std.test.assert_eq("u_pool is_closed", u_pool.is_closed(), true)
+    std.test.assert_eq("budget post-close release_if_healthy false", budget_keyed_release_if_healthy(mut u_pool, move u2, 77, false, 60), .Some(77))
+    std.test.assert_eq(
+        "u_pool final stats",
+        budget_keyed_stats(u_pool),
+        Stats { idle: 0, in_use: 0, max_size: 1, hits: 0, misses: 3, evicted_idle: 2, evicted_lifetime: 0, invalidated: 1, rejected_full: 0 },
+    )
+}
+
+// Seeded tests
+test "seeded KeyedPool matches independent model across caps, expiry, and non-monotonic clocks" (seed: u64) {
+    let tape = std.tape.fresh(seed)
+    for trial in 0..SEEDED_TRACE_TRIALS {
+        let max_size = tape.uint_span(1, 6)
+        let max_per_key = tape.uint_span(1, max_size)
+        let min_idle = tape.uint_span(0, max_per_key)
+        let idle_ttl_ns = TTL_CHOICES[tape.pick(TTL_CHOICES.len())]
+        let max_lifetime_ns = LIFETIME_CHOICES[tape.pick(LIFETIME_CHOICES.len())]
+        let max_keys = MAX_KEYS_CHOICES[tape.pick(MAX_KEYS_CHOICES.len())]
+        let config = Config { max_size, min_idle, idle_ttl_ns, max_lifetime_ns, max_keys }
+        let pool = KeyedPool.new<u64, u64>(config, max_per_key)?
+        let model = model_new(config, max_per_key)
+        let live: Vec<LiveLease> = []
+        let now_ns: u64 = 100
+        let next_value: u64 = 1
+
+        for step in 0..SEEDED_TRACE_STEPS {
+            let label = "seed=${seed} trial=${trial} step=${step}"
+            match tape.pick(6) {
+                0 => (),
+                1 => now_ns += tape.uint_span(1, 15),
+                2 => now_ns += tape.uint_span(20, 90),
+                3 => {
+                    let delta = tape.uint_span(1, 30)
+                    now_ns = std.u64.saturating_sub(now_ns, delta)
+                },
+                4 => {
+                    let earliest = pool.earliest_expiry_ns
+                    if earliest < std.u64.MAX {
+                        let offset = tape.pick(3)
+                        now_ns = std.u64.saturating_add(std.u64.saturating_sub(earliest, 1), offset)
+                    } else {
+                        now_ns += tape.uint_span(1, 25)
+                    }
+                },
+                _ => now_ns += tape.uint_span(0, 5),
+            }
+
+            let op = tape.pick(12)
+            if op < 5 {
+                let key = tape.pick(SEEDED_TRACE_KEYS)
+                let want = model_acquire(mut model, key, now_ns)
+                let got = try pool.acquire(key, now_ns)
+                match (move got, want) {
+                    (.Ok(.Reused { value, ticket }), .Ok(.Some((want_val, want_created)))) => {
+                        std.test.assert_eq("${label}: reused value", value, want_val)
+                        std.test.assert_eq("${label}: reused created", ticket.created_at_ns(), want_created)
+                        std.test.assert_eq("${label}: reused pool_id", ticket.pool_id(), pool.id())
+                        live.push(LiveLease { key, value, created_at_ns: want_created, ticket: move ticket })
+                    },
+                    (.Ok(.Create { ticket }), .Ok(.None)) => {
+                        std.test.assert_eq("${label}: create created", ticket.created_at_ns(), now_ns)
+                        std.test.assert_eq("${label}: create pool_id", ticket.pool_id(), pool.id())
+                        let value = next_value
+                        next_value += 1
+                        live.push(LiveLease { key, value, created_at_ns: now_ns, ticket: move ticket })
+                    },
+                    (.Err(got_err), .Err(want_err)) => {
+                        std.test.assert_eq("${label}: acquire err", got_err, want_err)
+                        std.test.assert_msg(got_err != .InvalidConfig, "${label}: unexpected InvalidConfig")
+                    },
+                    (.Ok(.Create { ticket }), _) => {
+                        pool.discard(move ticket)
+                        std.test.fail_msg("${label}: acquire mismatch got Create")
+                    },
+                    (.Ok(.Reused { ticket, .. }), _) => {
+                        pool.discard(move ticket)
+                        std.test.fail_msg("${label}: acquire mismatch got Reused")
+                    },
+                    (.Err(got_err), _) => {
+                        std.test.fail_msg("${label}: acquire mismatch got Err(${got_err})")
+                    },
+                }
+            } else if op < 9 && !live.is_empty() {
+                let pick_idx = tape.pick(live.len())
+                let last_idx = live.len() - 1
+                if pick_idx != last_idx {
+                    live.swap(pick_idx, last_idx)
+                }
+                if live.try_pop() is .Some(lease) {
+                    let LiveLease { key, value, created_at_ns, ticket } = move lease
+                    if op == 5 || op == 6 {
+                        let want_ret = model_release(mut model, key, value, created_at_ns, now_ns)
+                        let got_ret = pool.release(move ticket, value, now_ns)
+                        std.test.assert_eq("${label}: release", got_ret, want_ret)
+                    } else if op == 7 {
+                        let healthy = tape.bool()
+                        let want_ret: Option<u64> = if healthy {
+                            model_release(mut model, key, value, created_at_ns, now_ns)
+                        } else {
+                            model_discard(mut model, key)
+                            .Some(value)
+                        }
+                        let got_ret = pool.release_if_healthy(move ticket, value, healthy, now_ns)
+                        std.test.assert_eq("${label}: release_if_healthy", got_ret, want_ret)
+                    } else {
+                        model_discard(mut model, key)
+                        pool.discard(move ticket)
+                    }
+                }
+            } else if op == 9 {
+                model_evict_all(mut model, now_ns)
+                let want_ev = sorted_u64(move std.mem.take(mut model.retired))
+                let got_ev = sorted_u64(move pool.evict_expired(now_ns))
+                std.test.assert_eq("${label}: evict_expired", got_ev, want_ev)
+            } else if op == 10 {
+                let want_dr = sorted_u64(move std.mem.take(mut model.retired))
+                let got_dr = sorted_u64(move pool.drain_retired())
+                std.test.assert_eq("${label}: drain_retired", got_dr, want_dr)
+            } else if op == 11 && step >= SEEDED_TRACE_STEPS - 15 {
+                let want_cl = sorted_u64(move model_close(mut model))
+                let got_cl = sorted_u64(move pool.close())
+                std.test.assert_eq("${label}: close", got_cl, want_cl)
+            }
+
+            assert_matches_model(pool, model, label)
+            if (step + 1) % INVARIANT_STRIDE == 0 {
+                assert_keyed_invariants(pool, label)
+            }
+        }
+
+        let drain_idx: u64 = 0
+        for lease in move live {
+            let LiveLease { key, value, created_at_ns, ticket } = move lease
+            let want_ret = model_release(mut model, key, value, created_at_ns, now_ns)
+            let got_ret = pool.release(move ticket, value, now_ns)
+            std.test.assert_eq("seed=${seed} trial=${trial} drain=${drain_idx}", got_ret, want_ret)
+            drain_idx += 1
+        }
+        assert_matches_model(pool, model, "seed=${seed} trial=${trial} end")
+        assert_keyed_invariants(pool, "seed=${seed} trial=${trial} end")
+        let want_rest = sorted_u64(move model_close(mut model))
+        let got_rest = sorted_u64(move pool.into_idle())
+        std.test.assert_eq("seed=${seed} trial=${trial} into_idle", got_rest, want_rest)
+    }
+}
+
+test "seeded KeyedPool preserves heap-backed str keys and linear Conn values under churn" (seed: u64) {
+    let tape = std.tape.fresh(seed)
+    for trial in 0..SEEDED_CHURN_TRIALS {
+        let max_size = tape.uint_span(2, 6)
+        let max_per_key = tape.uint_span(1, max_size)
+        let max_keys = tape.uint_span(0, 4)
+        let config = Config { max_size, idle_ttl_ns: 40, max_lifetime_ns: 120, max_keys }
+        let pool = KeyedPool.new<str, Conn>(config, max_per_key)?
+        let live: Vec<LiveConnLease> = []
+        let closed: Vec<u64> = []
+        let conn_keys: Vec<u64> = []
+        let next_conn_id: u64 = 0
+        let next_fresh_key: u64 = 10
+        let now_ns: u64 = 0
+
+        for step in 0..SEEDED_CHURN_STEPS {
+            now_ns += tape.uint_span(0, 10)
+            let op = tape.pick(8)
+            if op < 3 {
+                let key_id = if tape.pick(3) != 0 {
+                    tape.pick(2)
+                } else {
+                    let fresh = next_fresh_key
+                    next_fresh_key += 1
+                    fresh
+                }
+                let key = if key_id % 2 == 0 {
+                    let sso = owned_heap_str("pool-churn-sso-key-")
+                    std.text.push_u64_pad_start(mut sso, key_id, 4, std.text.Char(48))
+                    std.test.assert_eq("seed=${seed} trial=${trial} step=${step}: sso len", sso.len(), 23)
+                    sso
+                } else {
+                    owned_heap_str("pool-churn-heap-backed-key-id-${key_id}")
+                }
+                let was_closed = pool.is_closed()
+                let pre_stats = pool.stats()
+                let pre_key_in_use = pool.key_in_use(key)
+                let pre_key_live = pool.key_idle(key) + pre_key_in_use
+                let pre_key_count = pool.key_count()
+                match move (try pool.acquire(key, now_ns)) {
+                    .Ok(.Create { ticket }) => {
+                        std.test.assert_eq("seed=${seed} trial=${trial} step=${step}: create while open", was_closed, false)
+                        next_conn_id += 1
+                        conn_keys.push(key_id)
+                        live.push(LiveConnLease { ticket: move ticket, conn: Conn { id: next_conn_id } })
+                    },
+                    .Ok(.Reused { value, ticket }) => {
+                        std.test.assert_eq("seed=${seed} trial=${trial} step=${step}: reuse while open", was_closed, false)
+                        std.test.assert_eq("seed=${seed} trial=${trial} step=${step}: reused owner key", conn_keys[value.id - 1], key_id)
+                        live.push(LiveConnLease { ticket: move ticket, conn: move value })
+                    },
+                    .Err(.Closed) => {
+                        std.test.assert_eq("seed=${seed} trial=${trial} step=${step}: closed requires closed pool", was_closed, true)
+                    },
+                    .Err(.Full) => {
+                        std.test.assert_eq("seed=${seed} trial=${trial} step=${step}: full while open", was_closed, false)
+                        let at_cap = pre_key_in_use >= max_per_key || pre_stats.idle + pre_stats.in_use >= max_size
+                        std.test.assert_msg(at_cap, "seed=${seed} trial=${trial} step=${step}: full without cap")
+                    },
+                    .Err(.KeyLimitReached) => {
+                        std.test.assert_eq("seed=${seed} trial=${trial} step=${step}: key limit while open", was_closed, false)
+                        std.test.assert_eq("seed=${seed} trial=${trial} step=${step}: key limit absent key", pre_key_live, 0)
+                        std.test.assert_msg(max_keys > 0, "seed=${seed} trial=${trial} step=${step}: key limit enabled")
+                        std.test.assert_msg(pre_key_count >= max_keys, "seed=${seed} trial=${trial} step=${step}: key limit at cap")
+                    },
+                    .Err(.InvalidConfig) => {
+                        std.test.fail_msg("seed=${seed} trial=${trial} step=${step}: unexpected InvalidConfig")
+                    },
+                }
+            } else if op < 6 && !live.is_empty() {
+                if live.try_pop() is .Some(lease) {
+                    let LiveConnLease { ticket, conn } = move lease
+                    if op == 3 {
+                        close_conn_opt(move pool.release(move ticket, move conn, now_ns), mut closed)
+                    } else if op == 4 {
+                        close_conn_opt(move pool.release_if_healthy(move ticket, move conn, tape.bool(), now_ns), mut closed)
+                    } else {
+                        close_conn(move conn, mut closed)
+                        pool.discard(move ticket)
+                    }
+                }
+            } else if op == 6 {
+                close_conn_vec(move pool.evict_expired(now_ns), mut closed)
+            } else if op == 7 && step >= SEEDED_CHURN_STEPS - 10 {
+                close_conn_vec(move pool.close(), mut closed)
+            }
+            if (step + 1) % INVARIANT_STRIDE == 0 {
+                assert_keyed_invariants(pool, "seed=${seed} trial=${trial} step=${step}")
+            }
+        }
+
+        for lease in move live {
+            let LiveConnLease { ticket, conn } = move lease
+            close_conn_opt(move pool.release(move ticket, move conn, now_ns), mut closed)
+        }
+        assert_keyed_invariants(pool, "seed=${seed} trial=${trial} end")
+        close_conn_vec(move pool.into_idle(), mut closed)
+
+        let sorted_closed = sorted_u64(move closed)
+        std.test.assert_eq("seed=${seed} trial=${trial}: closed count", sorted_closed.len(), next_conn_id)
+        for idx in 0..next_conn_id {
+            std.test.assert_eq("seed=${seed} trial=${trial}: conn ${idx}", sorted_closed[idx], idx + 1)
+        }
+    }
+}
+
+test "seeded KeyedPool isolates colliding keys and owned Vec values without aliasing" (seed: u64) {
+    let tape = std.tape.fresh(seed)
+    for trial in 0..SEEDED_COLLIDE_TRIALS {
+        let max_size = tape.uint_span(2, 6)
+        let max_per_key = tape.uint_span(1, max_size)
+        let config = Config { max_size, idle_ttl_ns: 30, max_keys: 4 }
+        let pool = KeyedPool.new<CollideKey, Vec<u64>>(config, max_per_key)?
+        let live: Vec<LiveVecLease> = []
+        let expected: Vec<Vec<u64>> = []
+        let terminal: Vec<u64> = []
+        let now_ns: u64 = 0
+
+        for step in 0..SEEDED_COLLIDE_STEPS {
+            now_ns += tape.uint_span(0, 10)
+            let op = tape.pick(6)
+            if op < 3 {
+                let key = CollideKey { id: tape.pick(8) }
+                match move (try pool.acquire(key, now_ns)) {
+                    .Ok(.Create { ticket }) => {
+                        let id = expected.len()
+                        let payload: Vec<u64> = [step, id, key.id]
+                        expected.push(payload.clone())
+                        live.push(LiveVecLease { payload: move payload, ticket: move ticket })
+                    },
+                    .Ok(.Reused { value, ticket }) => {
+                        let id = value[1]
+                        std.test.assert_eq("seed=${seed} trial=${trial} step=${step}: payload", value, expected[id])
+                        std.test.assert_eq("seed=${seed} trial=${trial} step=${step}: owner key", value[2], key.id)
+                        let updated = move value
+                        updated[0] = step + 1000
+                        updated.push(now_ns)
+                        expected[id] = updated.clone()
+                        live.push(LiveVecLease { payload: move updated, ticket: move ticket })
+                    },
+                    .Err(error) => {
+                        std.test.assert_msg(error == .Full || error == .KeyLimitReached, "seed=${seed} trial=${trial} step=${step}: cap error")
+                    },
+                }
+            } else if op < 5 && !live.is_empty() {
+                if live.try_pop() is .Some(lease) {
+                    let LiveVecLease { payload, ticket } = move lease
+                    let id = payload[1]
+                    let key = CollideKey { id: payload[2] }
+                    let copy = payload.clone()
+                    let returned = pool.release(move ticket, move payload, now_ns)
+                    std.test.assert_eq("seed=${seed} trial=${trial} step=${step}: release kept", returned, .None)
+                    // Mutate an existing element of the clone and re-acquire to confirm no aliasing with the pooled Vec.
+                    copy[0] = std.u64.MAX
+                    match move (try pool.acquire(key, now_ns)) {
+                        .Ok(.Reused { value, ticket: re_ticket }) => {
+                            std.test.assert_eq("seed=${seed} trial=${trial} step=${step}: pooled id", value[1], id)
+                            std.test.assert_msg(value[0] != copy[0], "seed=${seed} trial=${trial} step=${step}: clone isolated")
+                            std.test.assert_eq("seed=${seed} trial=${trial} step=${step}: pooled payload", value, expected[id])
+                            std.test.assert_eq("seed=${seed} trial=${trial} step=${step}: re-release kept", pool.release(move re_ticket, move value, now_ns), .None)
+                        },
+                        .Ok(.Create { ticket: re_ticket }) => {
+                            pool.discard(move re_ticket)
+                            std.test.fail_msg("seed=${seed} trial=${trial} step=${step}: expected immediate reuse")
+                        },
+                        .Err(error) => {
+                            std.test.fail_msg("seed=${seed} trial=${trial} step=${step}: immediate reuse failed (${error})")
+                        },
+                    }
+                }
+            } else {
+                let evicted = pool.evict_expired(now_ns)
+                for ev_idx in 0..evicted.len() {
+                    let id = evicted[ev_idx][1]
+                    std.test.assert_eq("seed=${seed} trial=${trial} step=${step} ev=${ev_idx}", evicted[ev_idx], expected[id])
+                    terminal.push(id)
+                }
+            }
+            if (step + 1) % INVARIANT_STRIDE == 0 {
+                assert_keyed_invariants(pool, "seed=${seed} trial=${trial} step=${step}")
+            }
+        }
+
+        for lease in move live {
+            let LiveVecLease { payload, ticket } = move lease
+            let id = payload[1]
+            std.test.assert_eq("seed=${seed} trial=${trial} live=${id}", payload, expected[id])
+            terminal.push(id)
+            pool.discard(move ticket)
+        }
+        assert_keyed_invariants(pool, "seed=${seed} trial=${trial} end")
+        let remaining = pool.close()
+        for rem_idx in 0..remaining.len() {
+            let id = remaining[rem_idx][1]
+            std.test.assert_eq("seed=${seed} trial=${trial} rem=${rem_idx}", remaining[rem_idx], expected[id])
+            terminal.push(id)
+        }
+        let sorted_terminal = sorted_u64(move terminal)
+        std.test.assert_eq("seed=${seed} trial=${trial}: terminal count", sorted_terminal.len(), expected.len())
+        for idx in 0..expected.len() {
+            std.test.assert_eq("seed=${seed} trial=${trial}: terminal ${idx}", sorted_terminal[idx], idx)
+        }
+        std.test.assert_eq("seed=${seed} trial=${trial}: closed empty", pool.key_count(), 0)
+    }
 }

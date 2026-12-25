@@ -7,7 +7,7 @@ description: Write, test and ship Blood code, or work on the Blood compiler. Use
 
 Store-backed `.blood` language (`.blood/store` else `.blood/store-main`; `--db DIR` / `$BLOOD_DB`). Verdicts auto-sync disk edits on the default branch unless `--frozen`.
 
-- **Inner loop:** edit, then run `blood test` (skip `check`/`lint`; checks selected tests & what they reach — may skip untested code like `main()`).
+- **Inner loop:** edit, run `blood test` (skip `check`/`lint`; checks selected tests & what they reach; may skip untested `main()`).
 - **Finish gate (once at end):** `blood check` + `blood lint` (plus `blood build` for binaries).
 - **Compiler/repo work:** see `AGENTS.md`, `docs/compiler-workflow.md`, `docs/style.md`, `docs/invariants.md`.
 
@@ -87,7 +87,7 @@ std.sys.Stdio/Env/Process (in Host) | std.os (Libc NOT in Host):
   Env: var(str)->Option<str> arg(u64)->Option<str>
   Process: run(std.sys.command(str))->std.sys.Output fails { std.sys.IoError, std.sys.Nonzero } | std.sys.spawn_io doesn't wait
   std.os: args()->Vec<str> needs { std.sys.Env } | print/eprint(str) needs { std.os.Libc } fails { std.os.Errno } | env(str)->str needs { std.sys.Env } fails { NotFound }
-std.json (@derive(std.Json)): encode<T:std.Json>(T)->str decode<T:std.Json>(str)->T fails { std.json.Bad }
+std.json (@derive(std.Json); field @std.Json(omit_empty)): encode<T:std.Json>(T)->str decode<T:std.Json>(str)->T fails { std.json.Bad }
   Cursor.new([u8])->Cursor | fails { std.json.Bad }: .field(str)->Cursor .as_u64()->u64
   format_pretty(str)/format_pretty_with(str,PrettyOptions)->str fails { std.json.Bad } encode_pretty_into<T:std.Json>(T,PrettyOptions,mut std.bytes.Bytes)
   push_str_with(mut std.bytes.Bytes,str,PutStrOptions) PrettyOptions{indent:u64=2,max_output:u64=0} PutStrOptions{escape_del:bool=false,escape_non_ascii:bool=false}

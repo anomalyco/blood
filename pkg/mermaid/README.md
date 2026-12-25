@@ -44,11 +44,19 @@ Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, eng
 - `classDef`, `class`, `:::`, and `style`, plus safe ignoring of `accTitle:`, `accDescr:`, `accDescr { ... }`, `hide`, and `scale`.
 - Reuses the Sugiyama layered layout, edge router, and `Limits` bounds.
 
+## Supported scope (pie charts)
+
+- `pie` header (case-insensitive) with optional `showData` (case-insensitive) and `title <text>`, YAML front matter `title:`, body `title` / `title:`, `%%` comments, and `%%{...}%%` directives.
+- Quoted slice statements (`"label" : value`) with `\"`, `\\`, and `\n` escapes, HTML entity decoding, and strictly positive finite decimal values (including scientific notation). Duplicate labels keep the first entry after validating the duplicate's value.
+- Safe ignoring of `accTitle:`, `accDescr:`, and `accDescr { ... }`.
+- Clockwise radial layout starting at 12 o'clock using `Fill.Tris` triangle fans with `TRI_SHARP_*` interior-edge bits, split outer `StrokeKind.Arc` strokes, radial dividers for multi-slice charts, rounded integer percentage labels (omitted below 3% on multi-slice charts), and a right-hand legend (appending `[value]` when `showData` is set).
+- Enforces `Limits` (`max_input_bytes`, `max_nodes` for slices), label byte/line caps, and `MAX_CANVAS_DIM`.
+
 ## Public API
 
-- `parse`, `parse_with_limits`, `parse_flowchart`, `parse_sequence`, `parse_state`: parse source text into a `Diagram`, `Flowchart`, `Sequence`, or `StateDiagram` with structured `Error` values and bounded `Limits`.
+- `parse`, `parse_with_limits`, `parse_flowchart`, `parse_sequence`, `parse_state`, `parse_pie`: parse source text into a `Diagram`, `Flowchart`, `Sequence`, `StateDiagram`, or `Pie` (with `Pie.Slice` entries) with structured `Error` values and bounded `Limits`. `parse_pie` defaults `limits` to `Limits {}`.
 - `may_draw`: cheap source check for whether a streaming preview is ready to draw.
-- `layout`, `layout_with`, `layout_flowchart`, `layout_sequence`, `layout_state`: lay out a diagram into a `Scene` using a `Style` (and a caller-supplied `TextMeasure` via `layout_with` / `layout_flowchart` / `layout_sequence` / `layout_state`).
+- `layout`, `layout_with`, `layout_flowchart`, `layout_sequence`, `layout_state`, `layout_pie`: lay out a diagram into a `Scene` using a `Style` (and a caller-supplied `TextMeasure` via `layout_with` / `layout_flowchart` / `layout_sequence` / `layout_state` / `layout_pie`).
 - `to_svg`, `to_svg_bare`, `render_svg`, `render_svg_bare`, `render_svg_with`: export a `Scene` as a standalone SVG document or a bare SVG fragment.
 - `TextMeasure`, `HeadlessMeasure`: zero-FFI text measurement trait and deterministic headless implementation.
 - `Style.dark`, `Style.light`: built-in dark and light palettes.
@@ -97,6 +105,6 @@ The planned adapter maps the `Scene` IR onto `pkg/ui` as follows:
 
 ## Limitations
 
-- Only flowcharts (`flowchart`, `flowchart-v2`, `graph`), sequence diagrams (`sequenceDiagram`), and state diagrams (`stateDiagram`, `stateDiagram-v2`) parse. Other diagram kinds, such as `classDiagram`, `erDiagram`, and `pie`, fail with `Error.UnsupportedDiagram`, and `may_draw` returns `false` for them.
+- Only flowcharts (`flowchart`, `flowchart-v2`, `graph`), sequence diagrams (`sequenceDiagram`), state diagrams (`stateDiagram`, `stateDiagram-v2`), and pie charts (`pie`) parse. Other diagram kinds, such as `classDiagram` and `erDiagram`, fail with `Error.UnsupportedDiagram`, and `may_draw` returns `false` for them.
 - No streaming scene caches; each `layout` call lays out the whole diagram.
 - No Unicode or ANSI terminal cell output; `Scene` and SVG are the only outputs.

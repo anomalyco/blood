@@ -656,25 +656,32 @@ restart:
 
         // Snap resting baseline/origin in device pixels before applying shift, blending the
         // rounding residual by TextRun.loose (matching pkg/ui/linux/text_linux.c:416-423).
+        // Uniformly scaled runs carry their unscaled resting origin in rect.xy and the scale
+        // displacement in shift.xy, so snapping the resting origin avoids a baseline jump
+        // when zoom settles to 1.0. Non-uniform stretch (overscroll) stays loose.
+        // The 2e-3 px bias keeps exact integer/half-integer origins from flipping by 1 px
+        // on float32 rounding when inverting scale.
+        const float snap_eps = 2e-3f;
         float loose = isfinite(tr->loose) ? fminf(fmaxf(tr->loose, 0.0f), 1.0f) : 0.0f;
-        if (zoom != 1.0f || zoom_y != 1.0f) loose = 1.0f;
-        float rest_base_px = ((tr->align & UI_RUN_TRIM_CAP) != 0u && cap_dp > 0.0f)
-            ? (rect[1] * sc + (rh * sc + cap_dp * sc) * 0.5f)
-            : (rect[1] * sc + (rh * sc + (asc_dp - desc_dp) * sc) * 0.5f);
-        float snap_base_px = roundf(rest_base_px);
-        float base_px = snap_base_px + shift_y * sc + loose * (rest_base_px - snap_base_px);
+        if (zoom != zoom_y) loose = 1.0f;
+        float base_off_dp = ((tr->align & UI_RUN_TRIM_CAP) != 0u && cap_dp > 0.0f)
+            ? (rh + cap_dp) * 0.5f
+            : (rh + (asc_dp - desc_dp)) * 0.5f;
+        float rest_base_px = (rect[1] + base_off_dp / zoom_y) * sc;
+        float snap_base_px = roundf(rest_base_px + snap_eps);
+        float base_px = (ry + base_off_dp) * sc + (1.0f - loose) * (snap_base_px - rest_base_px);
 
         float advance = entry->advance_dp * zoom;
-        float rest_ox_dp = rect[0];
+        float ox_off_dp = 0.0f;
         uint8_t al = tr->align & 3u;
         if (al == 1u && advance < rw) {
-            rest_ox_dp += (rw - advance) * 0.5f;
+            ox_off_dp = (rw - advance) * 0.5f;
         } else if (al == 2u && advance < rw) {
-            rest_ox_dp += rw - advance;
+            ox_off_dp = rw - advance;
         }
-        float rest_ox_px = rest_ox_dp * sc;
-        float snap_ox_px = floorf(rest_ox_px);
-        float ox_px = snap_ox_px + shift_x * sc + loose * (rest_ox_px - snap_ox_px);
+        float rest_ox_px = (rect[0] + ox_off_dp / zoom) * sc;
+        float snap_ox_px = floorf(rest_ox_px + snap_eps);
+        float ox_px = (rx + ox_off_dp) * sc + (1.0f - loose) * (snap_ox_px - rest_ox_px);
 
         float ratio_x = sc / density_x;
         float ratio_y = sc / density_y;

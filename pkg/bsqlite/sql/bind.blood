@@ -1173,28 +1173,154 @@ priv fn bind_query(mut q: Query, t: TableRef) fails { Error } {
     if q.has_agg || has_win(q) || uses_generated { q.need_cmp = q.need }
 }
 
-/// Mark the slots that need actual bytes. A bare streamed projection needs only
-/// its serial type and offset; its bytes can go from an overflow page to the sink.
-/// Referencing that projection by alias reintroduces its evaluation demand.
-priv fn resident_slots(q: Query, t: TableRef) -> Vec<bool> {
-    let slots: Vec<bool> = []
-    for _ in 0..q.need_cmp { slots.push(false) }
-    if q.need_cmp == 0 { return slots }
-    let bare: Vec<bool> = []
-    for _ in q.exprs { bare.push(false) }
-    if q.stream {
-        for c in q.cols { bare[c.expr.raw] = true }
-        for node in q.exprs { if node.kind is .Alias(e) { bare[e.raw] = false } }
-    }
-    if query_uses_generated(t, q) {
-        for s in mut slots { s = true }
-        return slots
-    }
-    for i in 0..q.exprs.len() {
-        if q.exprs[i].kind is .Col(ci) && !bare[i] {
-            let end: u64 = tree_slot(t, ci)
-            if end > 0 && end <= q.need_cmp { slots[end - 1] = true }
+/// Per-slot residency computed in one pass for `load_row`.
+priv struct SlotDemand {
+    priv resident: Vec<bool>,
+    priv blob_len_only: Vec<bool>,
+}
+
+/// Mark expression nodes referenced solely as the direct argument of `length(col)`.
+/// Returns `.None` when no `length(col)` exists or when an unhandled/invalid node
+/// forces full residency; records folded `CmpCol` slots in `need_full`.
+priv fn direct_length_args(q: Query, t: TableRef, mut need_full: Vec<bool>) -> Option<Vec<bool>> {
+    let n = q.exprs.len()
+    let len_arg = Vec.filled(n, false)
+    let any_len = false
+    for node in q.exprs {
+        if node.kind is .Call(c) && c.func is .Length && c.count == 1 {
+            let a = q.args[c.first.to_u64()]
+            if q.exprs[a.raw].kind is .Col(_) {
+                len_arg[a.raw] = true
+                any_len = true
+            }
         }
     }
-    slots
+    if !any_len { return .None }
+    if !q.stream {
+        for c in q.cols { len_arg[c.expr.raw] = false }
+    }
+    if q.filter is .Some(e) { len_arg[e.raw] = false }
+    if q.defer_filter is .Some(e) { len_arg[e.raw] = false }
+    if q.having is .Some(e) { len_arg[e.raw] = false }
+    for e in q.group_by { len_arg[e.raw] = false }
+    for o in q.order { len_arg[o.expr.raw] = false }
+    for spec in q.agg_args {
+        if spec.arg is .Some(e) { len_arg[e.raw] = false }
+        if spec.separator is .Some(e) { len_arg[e.raw] = false }
+        if spec.filter is .Some(e) { len_arg[e.raw] = false }
+    }
+    for node in q.exprs {
+        match node.kind {
+            .Extension(_) => return .None,
+            .Alias(a) | .Neg(a) | .Not(a) | .Positive(a) => len_arg[a.raw] = false,
+            .Bin(b) => {
+                len_arg[b.lhs.raw] = false
+                len_arg[b.rhs.raw] = false
+            }
+            .And(a, b) | .Or(a, b) => {
+                len_arg[a.raw] = false
+                len_arg[b.raw] = false
+            }
+            .IsNull(b) => len_arg[b.operand.raw] = false,
+            .InList(x) => {
+                len_arg[x.operand.raw] = false
+                let base = x.first.to_u64()
+                for k in 0..x.count.to_u64() { len_arg[q.args[base + k].raw] = false }
+            }
+            .SetTest(x) => {
+                let .Some((base, count, visit_probe)) = set_test_children(q, x) else { return .None }
+                if visit_probe { len_arg[x.probe.raw] = false }
+                for k in 0..count { len_arg[q.args[base + k].raw] = false }
+            }
+            .Between(x) => {
+                len_arg[x.operand.raw] = false
+                len_arg[x.lo.raw] = false
+                len_arg[x.hi.raw] = false
+            }
+            .Like(x) => {
+                len_arg[x.operand.raw] = false
+                len_arg[x.pattern.raw] = false
+                if x.escape is .Some(e) { len_arg[e.raw] = false }
+            }
+            .Call(c) => {
+                if !(c.func is .Length && c.count == 1) {
+                    let base = c.first.to_u64()
+                    for k in 0..c.count.to_u64() { len_arg[q.args[base + k].raw] = false }
+                }
+            }
+            .CmpCol(cc) => {
+                let end = tree_slot(t, cc.col)
+                if end > 0 && end <= q.need_cmp { need_full[end - 1] = true }
+            }
+            .Lit(_) | .Col(_) | .Rowid | .Star | .Truth(_) | .Agg(_) | .Win(_) | .Name(_) => (),
+        }
+    }
+    .Some(len_arg)
+}
+
+/// Compute slot residency and BLOB-length-only eligibility together in one pass.
+/// A bare streamed projection needs only its serial type and offset; its bytes can
+/// go from an overflow page to the sink. Referencing that projection by alias
+/// reintroduces its evaluation demand. On eligible single-table scans, slots whose
+/// only evaluated references are direct `length(col)` calls skip overflowing BLOB
+/// payloads while still loading TEXT and numeric values.
+priv fn slot_demand(q: Query, t: TableRef) -> SlotDemand {
+    if q.need_cmp == 0 { return SlotDemand { resident: [], blob_len_only: [] } }
+    if query_uses_generated(t, q) {
+        return SlotDemand { resident: Vec.filled(q.need_cmp, true), blob_len_only: [] }
+    }
+    let n = q.exprs.len()
+    let bare = Vec.filled(n, false)
+    if q.stream {
+        for c in q.cols { bare[c.expr.raw] = true }
+        for node in q.exprs {
+            if node.kind is .Alias(e) { bare[e.raw] = false }
+        }
+    }
+    let can_skip_blob = q.sources.len() == 1 && !has_win(q) && !q.needs_sample && !q.has_per_row_sub
+    let need_full = if can_skip_blob { Vec.filled(q.need_cmp, false) } else { [] }
+    let len_args: Option<Vec<bool>> = if can_skip_blob { direct_length_args(q, t, mut need_full) } else { .None }
+    let resident = Vec.filled(q.need_cmp, false)
+    let only = if len_args is .Some { Vec.filled(q.need_cmp, false) } else { [] }
+    for i in 0..n {
+        if q.exprs[i].kind is .Col(ci) {
+            let end = tree_slot(t, ci)
+            if end == 0 || end > q.need_cmp { continue }
+            let slot = end - 1
+            if !bare[i] { resident[slot] = true }
+            if len_args is .Some(la) {
+                if la[i] { only[slot] = true }
+                else if !bare[i] { need_full[slot] = true }
+            }
+        }
+    }
+    if len_args is .Some {
+        let any_only = false
+        for s in 0..q.need_cmp {
+            if need_full[s] { only[s] = false }
+            else if only[s] { any_only = true }
+        }
+        if !any_only { only = [] }
+    }
+    SlotDemand { resident, blob_len_only: only }
+}
+
+/// Mark the slots that need actual bytes.
+priv fn resident_slots(q: Query, t: TableRef) -> Vec<bool> {
+    let SlotDemand { resident, blob_len_only: _ } = slot_demand(q, t)
+    resident
+}
+
+/// Populate `q.resident` and `q.blob_len_only` from one `slot_demand` pass.
+priv fn apply_slot_demand(mut q: Query, t: TableRef) {
+    let SlotDemand { resident, blob_len_only } = slot_demand(q, t)
+    q.resident = move resident
+    q.blob_len_only = move blob_len_only
+}
+
+/// Whether `load_row` packs an overflowing value of `serial` at `slot` into `rowbuf`.
+@inline
+priv fn slot_loaded(q: Query, slot: u64, serial: u64) -> bool {
+    if slot >= q.resident.len() || !q.resident[slot] { return false }
+    !(serial_is_blob(serial) && slot < q.blob_len_only.len() && q.blob_len_only[slot])
 }
