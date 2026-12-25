@@ -643,6 +643,94 @@ static bool compose_key(LinuxShell *s, xkb_keysym_t sym, uint32_t mods, bool is_
     return s->compose_held;
 }
 
+static bool linux_xkb_sym_is_chord_replaceable(xkb_keysym_t sym) {
+    if (sym == XKB_KEY_NoSymbol || named_key_code(sym) != 0) return false;
+    if (sym >= 0x10000000u || (sym >= 0xFF00u && sym <= 0xFFFFu)) return false;
+    if (sym >= 0xFE50u && sym <= 0xFE6Fu) return true;
+    uint32_t u = xkb_keysym_to_utf32(sym);
+    return u >= 32u && u != 127u && (u < 0xD800u || u > 0xDFFFu)
+        && (u < 0xF700u || u > 0xF8FFu) && u <= 0x10FFFFu;
+}
+
+typedef struct LinuxLatinScan {
+    xkb_layout_index_t lay;
+    uint32_t           mask;
+    uint32_t           count;
+} LinuxLatinScan;
+
+static void linux_xkb_latin_iter(struct xkb_keymap *map, xkb_keycode_t kc, void *data) {
+    LinuxLatinScan *scan = (LinuxLatinScan *)data;
+    if (scan->count >= 20u || scan->lay >= xkb_keymap_num_layouts_for_key(map, kc)) return;
+    const xkb_keysym_t *syms = NULL;
+    if (xkb_keymap_key_get_syms_by_level(map, kc, scan->lay, 0u, &syms) != 1 || !syms) return;
+    xkb_keysym_t ls = syms[0];
+    uint32_t idx = 26u;
+    if (ls >= 'a' && ls <= 'z') idx = (uint32_t)(ls - 'a');
+    else if (ls >= 'A' && ls <= 'Z') idx = (uint32_t)(ls - 'A');
+    if (idx < 26u) {
+        uint32_t bit = 1u << idx;
+        if ((scan->mask & bit) == 0u) {
+            scan->mask |= bit;
+            scan->count++;
+        }
+    }
+}
+
+static bool linux_xkb_layout_is_latin(struct xkb_keymap *map, xkb_layout_index_t lay) {
+    if (!map || lay >= xkb_keymap_num_layouts(map)) return false;
+    LinuxLatinScan scan = { .lay = lay, .mask = 0u, .count = 0u };
+    xkb_keymap_key_for_each(map, linux_xkb_latin_iter, &scan);
+    return scan.count >= 20u;
+}
+
+// Unshifted US QWERTY keysym for an XKB keycode (evdev + 8), used only when the active
+// keymap defines no Latin layout at all (e.g. a single ru, gr, or il layout).
+static xkb_keysym_t linux_evdev_us_sym(uint32_t key) {
+    static const char map[54] = {
+        [2]  = '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=',
+        [16] = 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']',
+        [30] = 'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`',
+        [43] = '\\', 'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/',
+    };
+    if (key < 8u) return XKB_KEY_NoSymbol;
+    uint32_t ev = key - 8u;
+    if (ev >= sizeof(map) || map[ev] == '\0') return XKB_KEY_NoSymbol;
+    return (xkb_keysym_t)(unsigned char)map[ev];
+}
+
+// Resolves Ctrl/Super chords on non-Latin layouts against the keymap's first Latin layout
+// (keeping AZERTY/QWERTZ/Dvorak positions), or US QWERTY when no Latin layout is loaded.
+// Plain typing, Shift/Alt/AltGr, level >= 2, and Latin layouts stay untouched.
+static xkb_keysym_t linux_chord_fallback_sym(struct xkb_state *st, uint32_t key, xkb_keysym_t sym) {
+    if (!st || (xkb_mods(st) & (MOD_PRIMARY | MOD_SUPER)) == 0u) return sym;
+    if (!linux_xkb_sym_is_chord_replaceable(sym)) return sym;
+    struct xkb_keymap *map = xkb_state_get_keymap(st);
+    if (!map) return sym;
+    xkb_layout_index_t key_lay = xkb_state_key_get_layout(st, key);
+    if (key_lay != XKB_LAYOUT_INVALID) {
+        xkb_level_index_t lvl = xkb_state_key_get_level(st, key, key_lay);
+        if (lvl != XKB_LEVEL_INVALID && lvl >= 2u) return sym;
+    }
+    xkb_layout_index_t n_lay = xkb_keymap_num_layouts(map);
+    xkb_layout_index_t active = xkb_state_serialize_layout(st, XKB_STATE_LAYOUT_EFFECTIVE);
+    if (active == XKB_LAYOUT_INVALID || active >= n_lay) active = key_lay;
+    if (active == XKB_LAYOUT_INVALID || active >= n_lay) return sym;
+    if (linux_xkb_layout_is_latin(map, active)) return sym;
+    for (xkb_layout_index_t lay = 0u; lay < n_lay; lay++) {
+        if (lay == active || !linux_xkb_layout_is_latin(map, lay)) continue;
+        if (lay < xkb_keymap_num_layouts_for_key(map, key)) {
+            const xkb_keysym_t *syms = NULL;
+            if (xkb_keymap_key_get_syms_by_level(map, key, lay, 0u, &syms) == 1 && syms
+                && linux_xkb_sym_is_chord_replaceable(syms[0])) {
+                return syms[0];
+            }
+        }
+        return sym;
+    }
+    xkb_keysym_t us = linux_evdev_us_sym(key);
+    return us != XKB_KEY_NoSymbol ? us : sym;
+}
+
 static inline uint32_t linux_key_event_mods(uint32_t mods, bool is_repeat) {
     return is_repeat ? (mods | MOD_REPEAT) : mods;
 }
@@ -709,6 +797,7 @@ UI_LINUX_INTERNAL void key_down_repeat(LinuxShell *s, uint32_t key, bool is_repe
             }
         }
     }
+    sym = linux_chord_fallback_sym(s->xkb_st, key, sym);
     key_down_sym_repeat(s, sym, xkb_state_key_get_utf32(s->xkb_st, key), is_repeat);
 }
 
