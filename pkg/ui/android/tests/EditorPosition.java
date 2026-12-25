@@ -37,12 +37,12 @@ public final class EditorPosition extends FrameLayout {
 
     private static byte[] state(int y) {
         byte[] text = "Moving editor".getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        ByteBuffer b = ByteBuffer.allocate(80 + text.length).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer b = ByteBuffer.allocate(88 + text.length).order(ByteOrder.LITTLE_ENDIAN);
         b.putLong(1).putLong(1).putInt(0).putInt(0);
         for (int i = 0; i < 2; i++) { // field and clip
             b.putFloat(100).putFloat(y).putFloat(600).putFloat(80);
         }
-        b.putFloat(42).putFloat(56).putInt(Color.BLACK).putInt(0).putInt(0).putInt(0);
+        b.putFloat(42).putFloat(56).putInt(Color.BLACK).putInt(0).putInt(0).putInt(0).putInt(0).putInt(0);
         return b.put(text).array();
     }
 }
