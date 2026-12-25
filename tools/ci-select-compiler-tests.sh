@@ -16,7 +16,7 @@
 #     pkg/http/tls/, compiler/own/, or compiler/prove/, and for any non-test .blood edit
 #     under pkg/verify/.
 #   - Named test exceptions for std/os/ktls* (std/os/ktls_tests.blood), std/sys/*tls_roots*
-#     (std/sys/tls_roots_tests.blood, std/sys/pal/win/tls_roots_tests.blood), non-test
+#     (std/sys/tls_roots_tests.blood, std/sys/darwin_tls_roots_tests.blood, std/sys/pal/win/tls_roots_tests.blood), non-test
 #     .blood edits under std/sync/ (pkg/verify/sync_linear_tests.blood), and
 #     std/tape/shrink.blood (pkg/verify/ shrinker suites: shrink_cursor_tests, verify_tests,
 #     internal_tests, walk_tests, and pbt_tests).
@@ -485,7 +485,7 @@ while IFS= read -r f; do
       pick "pkg/verify/walk_tests.blood"
       pick "pkg/verify/pbt_tests.blood"
       ;;
-    std/sys/*tls_roots*) pick "std/sys/tls_roots_tests.blood"; pick "std/sys/pal/win/tls_roots_tests.blood" ;;
+    std/sys/*tls_roots*) pick "std/sys/tls_roots_tests.blood"; pick "std/sys/darwin_tls_roots_tests.blood"; pick "std/sys/pal/win/tls_roots_tests.blood" ;;
     pkg/tls/*) printf 'pkg/tls/\n' >> "$tmp/prefixes"; expanded=1 ;;
     pkg/http/tls/*) printf 'pkg/http/tls/\n' >> "$tmp/prefixes"; expanded=1 ;;
     compiler/own/*) printf 'compiler/own/\n' >> "$tmp/prefixes"; expanded=1 ;;

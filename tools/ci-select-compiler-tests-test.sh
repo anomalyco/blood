@@ -3577,5 +3577,25 @@ check_select r50 "direct_ld_tests.blood edit stays direct-only" HEAD~1 HEAD 0 <<
 compiler/drive_core/toolchain/direct_ld_tests.blood
 EOF
 
+# 51. Editing any std/sys/*tls_roots* file selects all three tls_roots test suites
+# (POSIX, Darwin, and Windows).
+init_repo r51
+put_file r51 std/sys/tls_roots.blood 'fn tr() -> u32 { 1 }'
+put_file r51 std/sys/darwin_tls_roots.blood 'fn dtr() -> u32 { 1 }'
+put_file r51 std/sys/pal/win/tls_roots.blood 'fn wtr() -> u32 { 1 }'
+put_file r51 std/sys/tls_roots_tests.blood 'test "t" {}'
+put_file r51 std/sys/darwin_tls_roots_tests.blood 'test "dt" {}'
+put_file r51 std/sys/pal/win/tls_roots_tests.blood 'test "wt" {}'
+commit_all r51 base
+for tls_src in std/sys/tls_roots.blood std/sys/darwin_tls_roots.blood std/sys/pal/win/tls_roots.blood; do
+  put_file r51 "$tls_src" 'fn changed() -> u32 { 2 }'
+  commit_all r51 "edit-$tls_src"
+  check_select r51 "$tls_src selects POSIX, Darwin, and Windows tls_roots tests" HEAD~1 HEAD 0 <<'EOF'
+std/sys/darwin_tls_roots_tests.blood
+std/sys/pal/win/tls_roots_tests.blood
+std/sys/tls_roots_tests.blood
+EOF
+done
+
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
