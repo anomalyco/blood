@@ -928,6 +928,91 @@ priv fn install_log(mut p: Pager, bytes: u64, pin: Option<LivePin>) needs { std.
     check_extent(mut p)?
 }
 
+@derive(Copy, Eq)
+priv enum UnlinkPolicy { Required, BestEffort }
+
+priv fn unlink_denied(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Denied => true,
+        .Other { code } => code == std.os.EROFS,
+        _ => false,
+    }
+}
+
+/// Verify `main` and a pinned sidecar still resolve to their open descriptors,
+/// then unlink the sidecar name. Returns true when removed; the caller closes
+/// the slot immediately and drains the parent directory.
+priv fn remove_stale_sidecar(
+    main_path: str, main: FileRef, name: str, slot: Option<FileRef>, policy: UnlinkPolicy,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let .Some(file) = slot else { return false }
+    check_name(main_path, main, .AllowAliases)?
+    check_name(name, file, .Single)?
+    match (try std.sys.Fs.remove(name)) {
+        .Ok(_) => true,
+        .Err(err) => {
+            if err.kind is .NotFound { fail .Busy }
+            if policy is .BestEffort && unlink_denied(err) { return false }
+            fail io_to_err(err)
+        }
+    }
+}
+
+/// Discard stale non-empty sidecars beside a zero-length main file, matching
+/// SQLite 3.55.0: a non-empty `-wal` is removed for readers and writers, while
+/// a non-empty `-journal` is removed only for writers and stays pinned when a
+/// shared peer holds main or the directory refuses unlink.
+priv fn discard_empty_sidecars(mut p: Pager, wal_bytes: u64) needs { std.sys.Fs } fails { Error } {
+    let drop_wal = wal_bytes != 0
+    let drop_journal = writer_access(p.lease.access) && slot_len(p.files.journal)? != 0
+    if !drop_wal && !drop_journal { return }
+    let .Some(main) = p.files.main else { fail .Busy }
+    let upgraded = false
+    if p.main_lock is .Shared && !(std.os.target() is .Windows) {
+        match guard_try_upgrade_main_exclusive(main.raw)? {
+            .Upgraded => {
+                p.main_lock = .Exclusive
+                upgraded = true
+            }
+            .Busy => {
+                if drop_wal { fail .Busy }
+                return
+            }
+            .Lost => {
+                p.phase = .Poisoned
+                p.main_lock = .None
+                p.read_lock_held = false
+                let _ = guard_unlock_main(main.raw)
+                fail .Io
+            }
+        }
+    }
+    let outcome: Result<(), Error> = try {
+        if slot_len(p.files.main)? != 0 { fail Error.Busy }
+        let removed = false
+        if drop_wal && remove_stale_sidecar(p.files.path, main, p.files.wal_name, p.files.wal, .Required)? {
+            close_slot(mut p.files.wal)
+            removed = true
+        }
+        if drop_journal && remove_stale_sidecar(p.files.path, main, p.files.journal_name, p.files.journal, .BestEffort)? {
+            close_slot(mut p.files.journal)
+            removed = true
+        }
+        if removed { sync_parent(p.files.path)? }
+    }
+    if upgraded {
+        let downgraded = try guard_try_downgrade_main_shared(main.raw)
+        if !(downgraded is .Ok(true)) {
+            p.phase = .Poisoned
+            p.read_lock_held = false
+            if outcome is .Err(err) { fail err }
+            fail .Io
+        }
+        p.main_lock = .Shared
+    }
+    if outcome is .Err(err) { fail err }
+}
+
 /// The main lock and any WAL mark precede both length samples. A virtual
 /// root is selected only by absence or a genuine zero-length main.
 priv fn open_base(mut p: Pager) needs { std.sys.Fs } fails { Error } {
@@ -949,6 +1034,10 @@ priv fn open_base(mut p: Pager) needs { std.sys.Fs } fails { Error } {
             pin = .Some(live)
         }
     }
+    if bytes == 0 {
+        discard_empty_sidecars(mut p, wal_bytes)?
+        return
+    }
     if scan_hot(mut p)? is .Some(r) {
         if wal_bytes != 0 || pin is .Some { fail Error.Busy }
         if r.original == 0 { return }
@@ -961,10 +1050,6 @@ priv fn open_base(mut p: Pager) needs { std.sys.Fs } fails { Error } {
         p.snap.head = old
         p.snap.head.extent = .Stored(r.original)
         p.pool = pool_for(geometry(r.size, old.header.reserved)?, p.cache_size, p.lease.access)?
-        return
-    }
-    if bytes == 0 {
-        if wal_bytes != 0 { fail Error.Corrupt }
         return
     }
     let .Some(main) = p.files.main else { fail Error.Io }
