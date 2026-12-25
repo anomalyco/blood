@@ -1662,6 +1662,9 @@ static uint64_t present_scene(
         uint32_t w = s->w_pt, h = s->h_pt;
         if (!wayland_frame_ready(s) || s->w_pt != w || s->h_pt != h) return 0;
         wayland_request_frame(s);
+    } else if (s->kind == UI_SURFACE_XCB && (s->x11_unmapped || s->x11_iconic)) {
+        s->x11_frame_skipped = true;
+        return 0;
     }
     uint32_t tn = (uint32_t)(tri_count < UINT32_MAX ? tri_count : UINT32_MAX);
     uint32_t qn = (uint32_t)(quad_count < UINT32_MAX ? quad_count : UINT32_MAX);

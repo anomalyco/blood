@@ -365,6 +365,26 @@ static xcb_atom_t intern(xcb_connection_t *c, const char *name) {
     return a;
 }
 
+static bool x11_prop_has_atom(xcb_connection_t *c, xcb_window_t win, xcb_atom_t prop, xcb_atom_t target) {
+    if (!c || !win || prop == XCB_ATOM_NONE || target == XCB_ATOM_NONE) return false;
+    xcb_get_property_reply_t *r = xcb_get_property_reply(
+        c, xcb_get_property(c, 0, win, prop, XCB_ATOM_ATOM, 0u, 256u), NULL);
+    if (!r) return false;
+    bool found = false;
+    if (r->type == XCB_ATOM_ATOM && r->format == 32u) {
+        int vlen = xcb_get_property_value_length(r);
+        if (vlen > 0) {
+            size_t n = (size_t)vlen / sizeof(xcb_atom_t);
+            const xcb_atom_t *atoms = (const xcb_atom_t *)xcb_get_property_value(r);
+            for (size_t i = 0u; i < n; i++) {
+                if (atoms[i] == target) { found = true; break; }
+            }
+        }
+    }
+    free(r);
+    return found;
+}
+
 static void x11_set_identity(LinuxShell *s) {
     // EWMH §5.13 requires WM_CLIENT_MACHINE (no trailing NUL) whenever _NET_WM_PID is published.
     char host[256];
@@ -1211,6 +1231,7 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     s->net_state = intern(s->xcb, "_NET_WM_STATE");
     s->net_full = intern(s->xcb, "_NET_WM_STATE_FULLSCREEN");
     s->net_above = intern(s->xcb, "_NET_WM_STATE_ABOVE");
+    s->net_state_iconic = intern(s->xcb, "_NET_WM_STATE_HIDDEN");
     s->net_workarea = intern(s->xcb, "_NET_WORKAREA");
     X11ClipState *cs = x11_clip_acquire(s);
     if (cs) {
@@ -1395,13 +1416,28 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                        && pn->window == s->xroot && pn->atom == s->xkb_rules_names
                        && pn->state == XCB_PROPERTY_NEW_VALUE) {
                 x11_load_xkb_keymap(s, false);
+            } else if (s->net_state != XCB_ATOM_NONE && s->net_state_iconic != XCB_ATOM_NONE
+                       && pn->window == s->xwin && pn->atom == s->net_state) {
+                bool was_iconic = s->x11_iconic;
+                s->x11_iconic = (pn->state == XCB_PROPERTY_NEW_VALUE)
+                    && x11_prop_has_atom(s->xcb, s->xwin, s->net_state, s->net_state_iconic);
+                if (was_iconic && !s->x11_iconic && s->x11_frame_skipped) exposed = true;
             }
         } else if (type == XCB_EXPOSE) {
             const xcb_expose_event_t *ex = (const xcb_expose_event_t *)ev;
             if (ex->window == s->xwin && ex->count == 0u) exposed = true;
         } else if (type == XCB_MAP_NOTIFY) {
             const xcb_map_notify_event_t *mn = (const xcb_map_notify_event_t *)ev;
-            if (mn->window == s->xwin) exposed = true;
+            if (mn->window == s->xwin) {
+                s->x11_unmapped = false;
+                exposed = true;
+            }
+        } else if (type == XCB_UNMAP_NOTIFY) {
+            const xcb_unmap_notify_event_t *un = (const xcb_unmap_notify_event_t *)ev;
+            if (un->window == s->xwin) {
+                s->x11_unmapped = true;
+                exposed = false;
+            }
         } else if (s->x11_xkb_ev != 0u && type == s->x11_xkb_ev && !s->no_key) {
             // XKB MapNotify/NewKeyboardNotify carry only the changed range, not the keysym payload
             // at send time: refresh immediately so persistent remaps, layout switches, and delayed
@@ -1450,6 +1486,12 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
             }
         }
         free(ev);
+    }
+    if (s->x11_unmapped || s->x11_iconic) {
+        if (exposed) s->x11_frame_skipped = true;
+        exposed = false;
+    } else if (exposed) {
+        s->x11_frame_skipped = false;
     }
     if (exposed) ui_linux_request_repaint(s);
 }
@@ -1606,6 +1648,10 @@ UI_LINUX_INTERNAL void teardown_x11(LinuxShell *s) {
     s->x11_has_xkb = false;
     s->x11_mods_valid = false;
     s->x11_mods_dirty = false;
+    s->net_state_iconic = XCB_ATOM_NONE;
+    s->x11_unmapped = false;
+    s->x11_iconic = false;
+    s->x11_frame_skipped = false;
     s->x11_xkb_ev = 0u;
     s->x11_xkb_core_dev = 0u;
     s->xkb_rules_names = XCB_ATOM_NONE;
