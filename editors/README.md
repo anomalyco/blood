@@ -4,7 +4,7 @@ Syntax grammars and editor extensions for Blood.
 
 | Editor | What you get | How to set it up |
 | --- | --- | --- |
-| VS Code, Cursor, Windsurf, VSCodium | Highlighting, auto-closing brackets and quotes, toggling `//` comments, brace indentation | [Package the extension and install it](textmate/README.md#install) |
+| VS Code, Cursor, Windsurf, VSCodium | Highlighting, auto-closing brackets and quotes, toggling `//` comments, brace indentation; in VS Code also breakpoints | [Package the extension and install it](textmate/README.md#install). For VS Code, there's also a [debugger setup](textmate/README.md#debug-a-program) |
 | Zed | Highlighting, auto-closing brackets and quotes, toggling `//` comments, indentation, outline | In Zed, run **zed: install dev extension** and choose `editors/zed/` in a checkout of this repository |
 | Neovim | Highlighting, folds, indentation, toggling `//` comments, language server | [Install the plugin and the parser](nvim/README.md) |
 | Sublime Text | Highlighting | [Copy one file](sublime/README.md#install) |
