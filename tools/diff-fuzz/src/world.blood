@@ -244,6 +244,9 @@ priv enum EnvEdit {
     Unset(str)
 }
 
+/// Workspace tree mutation applied before a step runs. File contents are written verbatim without
+/// placeholder expansion. All paths must be normalized, non-escaping relative paths outside
+/// top-level `.blood`; `Patch.deletes` trims trailing `/` and removes files or directory subtrees.
 @derive(Eq)
 priv enum TreeEdit {
     Keep
@@ -577,11 +580,16 @@ priv fn step_header_name(verb: StepVerb) -> str {
     }
 }
 
+/// `--incremental` builds a POSIX-only replacement environment and publishes workspace files via
+/// descriptor-relative `renameat` (`ENOSYS` on Windows and Wasm).
+priv fn incremental_host_supported(os: std.os.Os) -> bool {
+    os is .Linux | .MacOs
+}
+
+/// Expands `{SLOT}` (the only supported placeholder) in step env edits, args, and C drivers.
+/// Workspace `FileEntry.content` is never expanded so materialized snapshots stay step-invariant.
 priv fn expand_placeholders(text: str, context: PathContext) -> str {
     text.replace("{SLOT}", context.slot)
-        .replace("{WS}", context.workspace)
-        .replace("{OUT}", context.output)
-        .replace("{HDR}", context.header)
 }
 
 priv fn env_lookup(entries: [(str, str)], key: str) -> Option<str> {
@@ -657,9 +665,10 @@ priv fn format_env_pairs(pairs: [(str, str)]) -> Vec<str> {
     formatted
 }
 
-/// Builds the ordered `(key, value)` replacement child environment used for `execute_step_with_env`,
-/// daemon status/stop queries, and effective cache-root resolution, so no ambient host `BLOOD_*`,
-/// `HOME`, `XDG_*`, `CC`, or cache variable leaks into any arm.
+/// Builds the ordered POSIX `(key, value)` replacement child environment used for
+/// `execute_step_with_env`, daemon status/stop queries, and effective cache-root resolution, so no
+/// ambient host `BLOOD_*`, `HOME`, `XDG_*`, `CC`, or cache variable leaks into any arm. Callers are
+/// gated on [[incremental_host_supported]] because Windows host/cache/temp variables are omitted.
 priv fn build_isolated_env_pairs(
     config: IncrementalConfig,
     dirs: SlotDirs,
@@ -750,35 +759,144 @@ priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoErro
     }
 }
 
-priv fn write_workspace_file(full_path: str, content: str, mode: WriteMode) needs { std.sys.Fs } fails { std.sys.IoError } {
-    ensure_parent_dir(full_path)?
-    let bytes = std.bytes.of_str(content)
-    let exists = std.sys.Fs.exists(full_path)?
-    match mode {
-        .Normal => {
-            if exists && std.sys.Fs.read(full_path)? == bytes { return }
-            std.sys.Fs.write_atomic(full_path, bytes.view_of())?
-        }
-        .Backdate => {
-            std.sys.Fs.write_atomic(full_path, bytes.view_of())?
-            std.sys.Fs.set_times_nofollow(full_path, .Omit, .At(std.time.Timestamp { ns: BACKDATE_NS }))?
-        }
-        .InplaceSameMtime => {
-            if exists {
-                let previous = std.sys.Fs.stat(full_path)?
-                if previous.kind is .File {
-                    if std.sys.Fs.read(full_path)? == bytes { return }
-                    let fd = std.sys.Fs.open(full_path, .ReadWriteNoFollow)?
-                    defer { let _ = try std.sys.Fs.close(move fd) }
-                    std.sys.Fs.write_all(fd, bytes.view_of())?
-                    std.sys.Fs.truncate(fd, bytes.len())?
-                    std.sys.Fs.set_times_fd(fd, .Omit, .At(previous.modified))?
-                    return
-                }
+priv const MAX_ATOMIC_TEMP_ATTEMPTS: u64 = 64
+
+/// Local `DirFd`-relative exclusive-temp staging (pain #5639): `std.sys.AtomicFile` is
+/// path-based only, and standalone `tools/diff-fuzz` builds against the released `std-store`.
+/// Replace with the shared `std` helper once pain #5639 lands in a released `std-store`.
+priv fn open_exclusive_temp_at(
+    parent: std.os.DirFd,
+    leaf: str,
+    full_path: str,
+) -> (str, std.os.Fd) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let (pid, seed) = std.sys.Fs.temp_seed(leaf)
+    let flags = std.sys.open_flags(.CreateNew) | std.os.o_nofollow()
+    for attempt in 0..MAX_ATOMIC_TEMP_ATTEMPTS {
+        let tmp_name = std.os.temp_name("", leaf, pid, std.u64.wrapping_add(seed, attempt))
+        match try parent.open_at_bytes(tmp_name, flags, 0o644) {
+            .Ok(fd) => return (tmp_name, move fd)
+            .Err(std.os.Errno { code }) => {
+                if code != std.os.EEXIST { fail std.sys.io_of(code, full_path) }
             }
-            std.sys.Fs.write_atomic(full_path, bytes.view_of())?
         }
     }
+    fail std.sys.io(.Exists, full_path)
+}
+
+priv fn replace_leaf_atomic_at(
+    parent: std.os.DirFd,
+    leaf: str,
+    full_path: str,
+    bytes: [u8],
+    mtime: Option<std.time.Timestamp>,
+) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let (tmp_name, tmp_fd) = open_exclusive_temp_at(parent, leaf, full_path)?
+    errdefer {
+        // Best-effort cleanup of the unpublished sibling temp; keep the primary failure.
+        let _ = try parent.unlink_at(tmp_name, 0)
+    }
+    let wrote = try {
+        std.sys.Fs.write_all(tmp_fd, bytes)?
+        if mtime is .Some(ts) {
+            std.sys.Fs.set_times_fd(tmp_fd, .Omit, .At(ts))?
+        }
+    }
+    let closed = try std.sys.Fs.close(move tmp_fd)
+    if wrote is .Err(err) { fail err.with_path(full_path) }
+    if closed is .Err(err) { fail err.with_path(full_path) }
+    if (try parent.rename_at_bytes(tmp_name, parent, leaf)) is .Err(std.os.Errno { code }) {
+        if code != std.os.EISDIR { fail std.sys.io_of(code, full_path) }
+        if (try parent.remove_tree_at_bytes(leaf)) is .Err(std.os.Errno { code: rm_code }) {
+            if rm_code != std.os.ENOENT && rm_code != std.os.ENOTDIR {
+                fail std.sys.io_of(rm_code, full_path)
+            }
+        }
+        if (try parent.rename_at_bytes(tmp_name, parent, leaf)) is .Err(std.os.Errno { code: retry_code }) {
+            fail std.sys.io_of(retry_code, full_path)
+        }
+    }
+}
+
+priv fn regular_fd_matches(
+    fd: std.os.Fd,
+    st: std.sys.Stat,
+    bytes: [u8],
+    full_path: str,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if st.len != bytes.len { return false }
+    try {
+        let existing = std.sys.Fs.read_regular_bounded_fd(fd, bytes.len)?
+        std.bytes.eq(existing.view_of(), bytes)
+    } catch {
+        err => {
+            // Concurrent growth past `bytes.len` reports `Invalid`; treat as differing.
+            if err.kind is .Invalid { return false }
+            fail err.with_path(full_path)
+        }
+    }
+}
+
+/// Writes `content` to `full_path` strictly beneath `slot_root` using descriptor-relative
+/// `O_NOFOLLOW` traversal (POSIX-only; expects host `std.sys.SystemFs` descriptors). Refuses
+/// symlinked ancestor directories, never follows or blocks on a symlink or special file at the
+/// leaf, and replaces any non-regular leaf via a staged sibling temp file and `renameat` (removing
+/// an existing directory subtree first on `EISDIR`).
+priv fn write_workspace_file(
+    slot_root: str,
+    full_path: str,
+    content: str,
+    mode: WriteMode,
+) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let .Some(segments) = slot_relative_segments(slot_root, full_path) else {
+        fail std.sys.io(.Invalid, full_path)
+    }
+    let parent = ensure_slot_dir_nofollow(slot_root, segments.view_of(), segments.len() - 1)?
+    defer std.os.DirFd.close_quiet(move parent)
+    let leaf = segments[segments.len() - 1]
+    let bytes: [u8] = content
+    if mode is .Backdate {
+        replace_leaf_atomic_at(parent, leaf, full_path, bytes, .Some(std.time.Timestamp { ns: BACKDATE_NS }))?
+        return
+    }
+    let is_regular = match try parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW) {
+        .Ok(raw) => std.sys.stat_meta(raw).kind is .File
+        .Err(std.os.Errno { code }) => {
+            if code != std.os.ENOENT { fail std.sys.io_of(code, full_path) }
+            false
+        }
+    }
+    if is_regular {
+        let flags = if mode is .InplaceSameMtime {
+            std.sys.open_flags(.ReadWriteNoFollow) | std.os.O_NONBLOCK
+        } else {
+            std.sys.open_flags(.ReadNonBlockNoFollow)
+        }
+        match try parent.open_at_bytes(leaf, flags, 0) {
+            .Ok(fd) => {
+                defer std.sys.Fs.close_quiet(move fd)
+                let st = try { std.sys.Fs.stat_fd(fd)? } catch { err => fail err.with_path(full_path) }
+                if st.kind is .File {
+                    if regular_fd_matches(fd, st, bytes, full_path)? { return }
+                    if mode is .InplaceSameMtime {
+                        try {
+                            let _ = std.sys.Fs.write_at(fd, 0, bytes)?
+                            std.sys.Fs.truncate(fd, bytes.len)?
+                            std.sys.Fs.set_times_fd(fd, .Omit, .At(st.modified))?
+                        } catch {
+                            err => fail err.with_path(full_path)
+                        }
+                        return
+                    }
+                }
+            }
+            .Err(std.os.Errno { code }) => {
+                if code != std.os.ENOENT && code != std.os.ELOOP && code != std.os.EISDIR {
+                    fail std.sys.io_of(code, full_path)
+                }
+            }
+        }
+    }
+    replace_leaf_atomic_at(parent, leaf, full_path, bytes, .None)?
 }
 
 priv fn collect_relative_files(mut found: Vec<str>, slot_root: str, root: str, prefix: str) needs { std.os.Libc } fails { std.sys.IoError } {
@@ -810,20 +928,140 @@ priv fn prune_empty_dirs(slot_root: str, root: str, prefix: str) needs { std.os.
     }
 }
 
+priv fn validate_workspace_file_rel(relative: str) fails { std.sys.IoError } {
+    if relative.len() == 0 {
+        fail std.sys.io(.Invalid, relative)
+    }
+    let segments = relative.split("/")
+    for index in 0..segments.len() {
+        let segment = segments[index]
+        if !is_safe_single_name(segment) || (index == 0 && segment == ".blood") {
+            fail std.sys.io(.Invalid, relative)
+        }
+    }
+}
+
+priv fn normalize_workspace_delete_rel(relative: str) -> str fails { std.sys.IoError } {
+    let end = relative.len()
+    while end > 0 && relative.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 {
+        fail std.sys.io(.Invalid, relative)
+    }
+    let trimmed = relative[0..end].clone()
+    try {
+        validate_workspace_file_rel(trimmed)?
+    } catch {
+        _ => fail std.sys.io(.Invalid, relative)
+    }
+    trimmed
+}
+
+/// Rejects `WriteMode` values that cannot survive lowering `.Keep`/`.Patch` to `.Replace` without
+/// rewriting untouched files. `.Backdate` unconditionally rewrites and resets mtime on every file,
+/// so it is restricted to `.Replace`; `.Keep` writes nothing, so it requires `.Normal`.
+priv fn validate_tree_write_mode(edit: TreeEdit, mode: WriteMode, label: str) fails { std.sys.IoError } {
+    match mode {
+        .Normal => ()
+        .Backdate => {
+            if !(edit is .Replace) {
+                fail std.sys.io(.Invalid, "$label: WriteMode.Backdate requires TreeEdit.Replace")
+            }
+        }
+        .InplaceSameMtime => {
+            if edit is .Keep {
+                fail std.sys.io(.Invalid, "$label: WriteMode.InplaceSameMtime cannot be used with TreeEdit.Keep")
+            }
+        }
+    }
+}
+
+priv fn has_ancestor_in(path: str, roots: Set<str>) -> bool {
+    if roots.len() == 0 { return false }
+    for index in 0..path.len() {
+        if path.byte(index) == '/' && roots.contains_str(path[0..index]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_self_or_ancestor_in(path: str, roots: Set<str>) -> bool {
+    roots.contains_str(path) || has_ancestor_in(path, roots)
+}
+
+priv fn has_live_file_ancestor(path: str, snapshot: Map<str, str>, deleted: Set<str>) -> bool {
+    if snapshot.len() == 0 { return false }
+    for index in 0..path.len() {
+        if path.byte(index) == '/' {
+            let prefix = path[0..index]
+            if deleted.contains_str(prefix) { return false }
+            if snapshot.contains_str(prefix) { return true }
+        }
+    }
+    false
+}
+
+/// Validates every write path and rejects a path placed beneath an earlier file write in the same
+/// edit (matching `ensure_slot_dir_nofollow` failing `ENOTDIR` on disk). A later write to an
+/// ancestor path is allowed and replaces the earlier subtree.
+priv fn validate_write_paths(writes: [FileEntry]) -> Set<str> fails { std.sys.IoError } {
+    let written = Set.new<str>()
+    for item in writes {
+        validate_workspace_file_rel(item.path)?
+        if has_ancestor_in(item.path, written) {
+            fail std.sys.io(.NotDir, item.path)
+        }
+        let _ = written.insert(item.path.clone())
+    }
+    written
+}
+
+/// Inserts `writes` in reverse so later duplicates and file-over-directory writes shadow earlier
+/// entries in `O(|writes| * depth)` without cloning or scanning the existing snapshot.
+priv fn insert_writes_last_wins(mut snapshot: Map<str, str>, writes: [FileEntry]) {
+    let seen = Set.new<str>()
+    let index = writes.len()
+    while index > 0 {
+        index -= 1
+        let item = writes[index]
+        if has_self_or_ancestor_in(item.path, seen) { continue }
+        let _ = seen.insert(item.path.clone())
+        snapshot.insert(item.path.clone(), item.content.clone())
+    }
+}
+
 priv fn apply_tree_edit(
     workspace_dir: str,
     edit: TreeEdit,
     mode: WriteMode,
     context: PathContext,
 ) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(workspace_dir)?
+    validate_tree_write_mode(edit, mode, workspace_dir)?
+    let .Some(ws_segments) = slot_relative_segments(context.slot, workspace_dir) else {
+        fail std.sys.io(.Invalid, workspace_dir)
+    }
+    let wanted = Set.new<str>()
+    let normalized_deletes: Vec<str> = []
     match edit {
         .Keep => ()
         .Replace(files) => {
-            let wanted = Set.new<str>()
-            for item in files {
-                let _ = wanted.insert(item.path.clone())
+            wanted = validate_write_paths(files.view_of())?
+        }
+        .Patch { writes, deletes } => {
+            normalized_deletes = Vec.with_capacity(deletes.len())
+            for relative in deletes {
+                normalized_deletes.push(normalize_workspace_delete_rel(relative)?)
             }
+            let _ = validate_write_paths(writes.view_of())?
+        }
+    }
+    let ws_fd = ensure_slot_dir_nofollow(context.slot, ws_segments.view_of(), ws_segments.len())?
+    std.os.DirFd.close_quiet(move ws_fd)
+    match edit {
+        .Keep => ()
+        .Replace(files) => {
             let existing: Vec<str> = []
             collect_relative_files(mut existing, context.slot, workspace_dir, "")?
             for relative in existing {
@@ -833,40 +1071,51 @@ priv fn apply_tree_edit(
             }
             prune_empty_dirs(context.slot, workspace_dir, "")?
             for item in files {
-                let expanded = expand_placeholders(item.content, context)
-                write_workspace_file(std.path.join(workspace_dir, item.path), expanded, mode)?
+                write_workspace_file(context.slot, std.path.join(workspace_dir, item.path), item.content, mode)?
             }
         }
-        .Patch { writes, deletes } => {
-            for relative in deletes {
-                let target = std.path.join(workspace_dir, relative)
+        .Patch { writes, .. } => {
+            for trimmed in normalized_deletes {
+                let target = std.path.join(workspace_dir, trimmed)
                 let _ = remove_tree_if_present(context.slot, target)?
             }
             prune_empty_dirs(context.slot, workspace_dir, "")?
             for item in writes {
-                let expanded = expand_placeholders(item.content, context)
-                write_workspace_file(std.path.join(workspace_dir, item.path), expanded, mode)?
+                write_workspace_file(context.slot, std.path.join(workspace_dir, item.path), item.content, mode)?
             }
         }
     }
 }
 
-priv fn apply_edit_to_snapshot(mut snapshot: Map<str, str>, edit: TreeEdit) {
+priv fn apply_edit_to_snapshot(mut snapshot: Map<str, str>, edit: TreeEdit) fails { std.sys.IoError } {
     match edit {
         .Keep => ()
         .Replace(files) => {
+            let _ = validate_write_paths(files.view_of())?
             snapshot.clear()
-            for item in files {
-                snapshot.insert(item.path.clone(), item.content.clone())
-            }
+            insert_writes_last_wins(mut snapshot, files.view_of())
         }
         .Patch { writes, deletes } => {
+            let deleted = Set.new<str>()
             for relative in deletes {
-                let _ = snapshot.remove(relative)
+                let _ = deleted.insert(normalize_workspace_delete_rel(relative)?)
             }
+            let written = validate_write_paths(writes.view_of())?
             for item in writes {
-                snapshot.insert(item.path.clone(), item.content.clone())
+                if has_live_file_ancestor(item.path, snapshot, deleted) {
+                    fail std.sys.io(.NotDir, item.path)
+                }
             }
+            let to_remove: Vec<str> = []
+            for key in snapshot.keys_view() {
+                if has_self_or_ancestor_in(key, deleted) || has_ancestor_in(key, written) {
+                    to_remove.push(key.clone())
+                }
+            }
+            for key in to_remove {
+                let _ = snapshot.remove(key)
+            }
+            insert_writes_last_wins(mut snapshot, writes.view_of())
         }
     }
 }
@@ -885,13 +1134,18 @@ priv fn snapshot_entries(snapshot: Map<str, str>) -> Vec<FileEntry> {
 
 /// Converts every step's `TreeEdit` into a self-contained `TreeEdit.Replace` snapshot of that
 /// step's workspace so `ddmin` can drop arbitrary prefix steps while keeping every remaining step
-/// (and the final failing step's oracle tree) exact.
-priv fn materialize_steps(steps: [EditStep]) -> Vec<EditStep> {
+/// (and the final failing step's oracle tree) exact. Rejects invalid relative paths and
+/// `WriteMode` combinations forbidden by [[validate_tree_write_mode]]. `.InplaceSameMtime` on
+/// `.Patch` skips unchanged regular files in unshrunk replay; if `ddmin` drops an earlier edit to
+/// another file, the next kept `.InplaceSameMtime` step also updates that differing file in place
+/// (and saved repros record the same materialized step).
+priv fn materialize_steps(steps: [EditStep]) -> Vec<EditStep> fails { std.sys.IoError } {
     let workspaces = Map.new<str, Map<str, str>>()
     let out: Vec<EditStep> = Vec.with_capacity(steps.len())
     for step in steps {
+        validate_tree_write_mode(step.tree, step.write_mode, "step '${step.label}'")?
         let current = workspaces.get_cloned(step.workspace) ?? Map.new<str, str>()
-        apply_edit_to_snapshot(mut current, step.tree)
+        apply_edit_to_snapshot(mut current, step.tree)?
         let files = snapshot_entries(current)
         workspaces.insert(step.workspace.clone(), current)
         out.push(EditStep { tree: .Replace(files), ..step.clone() })

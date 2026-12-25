@@ -571,7 +571,8 @@ while IFS= read -r f; do
     compiler/llvm/llvm_rt_glue.blood) pick "compiler/llvm/llvm_type_glue_tests.blood"; pick "compiler/llvm/llvm_rt_views_tests.blood"; pick "compiler/llvm/llvm_str_byte_tests.blood"; pick "compiler/llvm/llvm_str_push_tests.blood" ;;
     compiler/llvm/llvm_rt_views.blood) pick "compiler/llvm/llvm_rt_views_tests.blood"; pick "compiler/llvm/llvm_str_byte_tests.blood"; pick "compiler/llvm/llvm_str_push_tests.blood"; pick "compiler/llvm/llvm_rt_region_tests.blood" ;;
     compiler/llvm/llvm_crash_unwind.blood|compiler/llvm/runtime/symbolize.blood|compiler/llvm/runtime/export_frame.blood) pick "compiler/llvm/llvm_unit_unwind_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood"; pick "compiler/llvm/crash_trace_tests.blood"; pick "compiler/llvm/stack_cap_unwind_tests.blood"; pick "compiler/llvm/llvm_hot_unwind_tests.blood"; pick "compiler/llvm/llvm_mutex_unwind_tests.blood"; pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
-    compiler/llvm/llvm_unit_rt.blood|compiler/llvm/llvm_unit.blood|compiler/llvm/llvm_body.blood) pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
+    compiler/llvm/llvm_unit_rt.blood|compiler/llvm/llvm_unit.blood|compiler/llvm/llvm_body.blood|compiler/llvm/llvm_unit/decls.blood|compiler/llvm/llvm_unit_input.blood|compiler/codegen/sanitizer.blood) pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
+    compiler/drive/qv2/import.blood) pick "compiler/drive/qv2/import_source_tests.blood" ;;
     compiler/llvm/body/wasm.blood|compiler/llvm/runtime/freestanding.blood|compiler/llvm/runtime/wasm.blood|compiler/llvm/runtime/wasm_math.blood) pick "compiler/llvm/llvm_wasm_rt_tests.blood"; pick "compiler/llvm/llvm_wasm32_tests.blood"; pick "compiler/llvm/llvm_wasm32_gep_tests.blood" ;;
     compiler/llvm/runtime/libc.blood) pick "compiler/llvm/llvm_runtime_c_tests.blood" ;;
     compiler/llvm/llvm_unit_input/verify.blood) pick "compiler/llvm/llvm_unit_keys_tests.blood" ;;
@@ -703,7 +704,7 @@ while IFS= read -r cf; do
       pick "compiler/emit/cache_key_prop_tests.blood"
       ;;
     # Driver differential triggers: object publish/receipts, build products, checkout, close, verdicts.
-    compiler/emit/direct/receipt.blood|compiler/emit/direct/publish.blood|compiler/emit/build.blood|\
+    compiler/emit/direct/receipt.blood|compiler/emit/direct/receipt/*|compiler/emit/direct/publish.blood|compiler/emit/build.blood|\
     compiler/emit/std_archive/*|compiler/drive/build/product/*|\
     compiler/drive/test_run/verdicts.blood|compiler/drive/test_run/replay.blood|\
     compiler/drive/test_run/graph.blood|compiler/drive/session/checkout/*|\

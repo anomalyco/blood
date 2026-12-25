@@ -3110,6 +3110,7 @@ inc_prop_paths='
 '
 inc_driver_paths='
   compiler/emit/direct/receipt.blood
+  compiler/emit/direct/receipt/compile.blood
   compiler/emit/direct/publish.blood
   compiler/emit/build.blood
   compiler/emit/std_archive/build.blood
@@ -3363,8 +3364,20 @@ commit_all r45 add-quoted-pkg-core-test
 check_select r45 "quoted non-ASCII pkg/core/ test file selects nothing" HEAD~1 HEAD 0 <<'EOF'
 EOF
 
-# 46. Runtime IR shard (`unit_rt_ir`) emitters select compiler/llvm/llvm_sanitizer_tests.blood.
-r46=$tmp/r46
+# 45b. compiler/drive/qv2/import.blood selects both import_source_tests.blood and import_tests.blood.
+init_repo r45b
+put_file r45b compiler/drive/qv2/import.blood 'fn imp() -> u32 { 1 }'
+put_file r45b compiler/drive/qv2/import_tests.blood 'test "it" {}'
+put_file r45b compiler/drive/qv2/import_source_tests.blood 'test "ist" {}'
+commit_all r45b base
+put_file r45b compiler/drive/qv2/import.blood 'fn imp() -> u32 { 2 }'
+commit_all r45b edit-import
+check_select r45b "compiler/drive/qv2/import.blood selects import_source_tests and import_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/qv2/import_source_tests.blood
+compiler/drive/qv2/import_tests.blood
+EOF
+
+# 46. Sanitizer and runtime IR shard (`unit_rt_ir`) emitters select compiler/llvm/llvm_sanitizer_tests.blood.
 init_repo r46
 put_file r46 compiler/llvm/llvm_sanitizer_tests.blood 'test "san" {}'
 put_file r46 compiler/llvm/llvm_crash_unwind.blood 'fn u() -> u32 { 1 }'
@@ -3374,6 +3387,9 @@ put_file r46 compiler/llvm/llvm_type_glue/enums_closures_runtime.blood 'fn e() -
 put_file r46 compiler/llvm/llvm_unit_rt.blood 'fn r() -> u32 { 1 }'
 put_file r46 compiler/llvm/llvm_unit.blood 'fn un() -> u32 { 1 }'
 put_file r46 compiler/llvm/llvm_body.blood 'fn b() -> u32 { 1 }'
+put_file r46 compiler/llvm/llvm_unit/decls.blood 'fn d() -> u32 { 1 }'
+put_file r46 compiler/llvm/llvm_unit_input.blood 'fn ui() -> u32 { 1 }'
+put_file r46 compiler/codegen/sanitizer.blood 'fn cs() -> u32 { 1 }'
 commit_all r46 base
 
 for rt_src in \
@@ -3383,7 +3399,10 @@ for rt_src in \
   compiler/llvm/llvm_type_glue/enums_closures_runtime.blood \
   compiler/llvm/llvm_unit_rt.blood \
   compiler/llvm/llvm_unit.blood \
-  compiler/llvm/llvm_body.blood
+  compiler/llvm/llvm_body.blood \
+  compiler/llvm/llvm_unit/decls.blood \
+  compiler/llvm/llvm_unit_input.blood \
+  compiler/codegen/sanitizer.blood
 do
   put_file r46 "$rt_src" 'fn changed() -> u32 { 2 }'
   commit_all r46 "edit-$rt_src"
