@@ -2713,6 +2713,22 @@ function Invoke-BloodInstall {
         Write-Host "Blood $resolvedVersion installed to: $resolvedRoot"
         Write-Host "  blood.exe: $(Join-Path $liveBinDir 'blood.exe')"
         Write-Host "  std-store: $liveSlotDir"
+        foreach ($docSpec in @(
+            @{ Label = "Upgrade guide"; Rel = "migrations\UPGRADE.md" },
+            @{ Label = "API diff";      Rel = "migrations\api-diff.txt" },
+            @{ Label = "Agent skill";   Rel = "skill\SKILL.md" }
+        )) {
+            $docPath = Join-Path $liveShareBloodDir $docSpec.Rel
+            try {
+                Assert-BloodDestinationPathChainSafe -Root $resolvedRoot -Path $docPath -IncludePath
+                $docAttrs = Get-BloodAttributesOrNull -Path (Get-BloodNormalizedExtendedPath -Path $docPath)
+                if ($null -ne $docAttrs -and
+                    (($docAttrs -band [System.IO.FileAttributes]::Directory) -eq 0) -and
+                    (($docAttrs -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)) {
+                    Write-Host ("  {0}: {1}" -f $docSpec.Label, $docPath)
+                }
+            } catch {}
+        }
 
         if (-not $SkipDoctor) {
             Invoke-BloodToolchainDoctor -InstallBinDir $liveBinDir

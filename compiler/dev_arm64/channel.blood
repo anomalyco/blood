@@ -6,7 +6,7 @@ namespace blood.dev_arm64;
 pub const WORKER_FLAG: str = "--internal-arm64-test-worker"
 /// Sibling lock-file suffix serializing worker job submission for one arm64 provider.
 pub const PROVIDER_JOBS_LOCK_SUFFIX: str = ".jobs.lock"
-priv const WORKER_FD: i32 = 3
+priv const WORKER_FD: i32 = blood.dev.WORKER_LISTENER_FD
 
 priv fn worker_dir() -> str needs { std.os.Libc } fails { blood.dev.BackendFault } {
     if !(std.os.target() is .MacOs) { fail blood.dev.BackendFault.Unsupported("Darwin test worker") }
@@ -147,26 +147,6 @@ priv fn retire_listener_fd(endpoint: str, own_ino: u64, listener_fd: i32, mut re
     std.sys.close_raw(listener_fd)
 }
 
-priv fn accept_worker_fd_from(raw_fd: i32, mut einval_streak: u64) -> i32 needs { std.os.Libc } fails { blood.dev.BackendFault } {
-    let listener: std.os.Fd = std.os.from_raw(raw_fd)
-    defer { let _ = std.os.into_raw(move listener) }
-    match (try std.os.unix_accept(listener)) {
-        .Ok(accepted) => {
-            einval_streak = 0u64
-            std.os.into_raw(move accepted)
-        }
-        .Err(err) => {
-            let code = err.code
-            if blood.dev.accept_error_is_transient(code, mut einval_streak) { -1i32 }
-            else { fail io_fault("accept test worker connection: errno $code") }
-        }
-    }
-}
-
-priv fn accept_worker_fd(mut einval_streak: u64) -> i32 needs { std.os.Libc } fails { blood.dev.BackendFault } {
-    accept_worker_fd_from(WORKER_FD, mut einval_streak)?
-}
-
 @derive(Eq, bind.Pack)
 priv enum PrecommitReply {
     Ready,
@@ -269,8 +249,10 @@ priv fn serve(exe: str, root: str, endpoint: str) needs { std.os.Libc, std.sys.F
         idle_deadline = next_deadline
         if wait_ms > 0 && poll_ms <= 0 { break }
         if !blood.dev.readable(WORKER_FD, poll_ms) { break }
-        let fd = accept_worker_fd(mut einval_streak)?
-        if fd < 0i32 { continue }
+        let accepted = try { blood.dev.accept_worker_fd(WORKER_FD, mut einval_streak)? } catch {
+            blood.dev.Fallback { reason } => fail io_fault(reason)
+        }
+        let .Some(fd) = accepted else { continue }
         idle_deadline = .None
         // Cancellation while connecting, handing off the image or waiting
         // for the commit is local to this peer. Preparation can only leave
@@ -304,13 +286,6 @@ pub fn worker_main(args: Vec<str>) -> u8 {
     }
 }
 
-/// Wait up to 5 s for one child process to exit, retrying `EINTR`, and return its raw wait status.
-priv fn reap_child(pid: i32) -> i32 needs { std.sys.ProcSys } fails { blood.dev.BackendFault } {
-    if std.os.target_os() > 1u8 { fail io_fault("POSIX worker") }
-    if pid <= 0i32 { fail io_fault("invalid worker pid") }
-    blood.dev.reap_pid_bounded(pid, 5_000u64) ?? fail io_fault("wait worker")
-}
-
 priv fn spawn_worker_with_ino(listener: i32, exe: str, root: str, path: str, quiet: bool, idle_ms: i32, expected_ino: Option<u64>) needs { std.sys.ProcSys } fails { blood.dev.BackendFault } {
     if !(std.os.target() is .MacOs) { fail blood.dev.BackendFault.Unsupported("Darwin test worker") }
     let argv: Vec<str> = [exe.clone(), WORKER_FLAG.clone(), root.clone(), path.clone()]
@@ -318,67 +293,15 @@ priv fn spawn_worker_with_ino(listener: i32, exe: str, root: str, path: str, qui
     // per-case environment exists. Do not mix the two modes in one worker.
     let env: Vec<str> = if quiet { ["BLOOD_BACKTRACE=0", "BLOOD_WORKER_IDLE_MS=$idle_ms"] } else { ["BLOOD_WORKER_IDLE_MS=$idle_ms"] }
     if expected_ino is .Some(ino) { env.push("BLOOD_WORKER_INO=$ino") }
-    let pid = try { blood.dev.spawn_isolated_worker(exe, argv, env, [(listener, WORKER_FD)], WORKER_FD + 1i32)? } catch {
+    try { blood.dev.spawn_detached_worker(exe, argv, env, listener)? } catch {
         blood.dev.Fallback { reason } => fail io_fault(reason)
-    }
-    // `worker_main` forks the resident supervisor into its own process group and exits
-    // immediately. Reap that intermediate child here so long-lived callers never accumulate
-    // zombies when resident workers later retire on idle expiry.
-    let status = reap_child(pid)?
-    if std.sys.wait_exit(status) != .Code(0u8) { fail io_fault("worker detach failed") }
-}
-
-@derive(Eq)
-priv enum DialAttempt {
-    Connected(i32),
-    Absent,
-    Busy,
-    Failed(str),
-}
-
-priv const DIAL_BACKOFF_MS: [i32; 8] = [2, 4, 8, 16, 25, 25, 25, 25]
-
-priv fn classify_dial_errno(code: i32) -> DialAttempt {
-    if code == std.os.ENOENT || code == std.os.ECONNREFUSED { .Absent }
-    else if code == std.os.EAGAIN { .Busy }
-    else { .Failed("connect test worker: errno $code") }
-}
-
-priv fn dial_attempt(path: str) -> DialAttempt needs { std.os.Libc } {
-    if !(std.os.target() is .MacOs) { return .Failed("Darwin test worker") }
-    match (try std.os.unix_connect(path)) {
-        .Ok(socket) => {
-            let fd: i32 = std.os.into_raw(move socket)
-            if !worker_peer(fd) { std.sys.close_raw(fd); return .Failed("worker identity") }
-            .Connected(fd)
-        }
-        .Err(err) => classify_dial_errno(err.code)
-    }
-}
-
-priv fn dial_backoff_delay_ms(attempt: u64) -> Option<i32> {
-    if attempt < DIAL_BACKOFF_MS.len() { .Some(DIAL_BACKOFF_MS[attempt]) } else { .None }
-}
-
-priv fn dial_with_backoff(path: str) -> DialAttempt needs { std.os.Libc } {
-    if !(std.os.target() is .MacOs) { return .Failed("Darwin test worker") }
-    let attempt: u64 = 0u64
-    loop {
-        let res = dial_attempt(path)
-        if !(res is .Busy) { return res }
-        let .Some(ms) = dial_backoff_delay_ms(attempt) else { return .Busy }
-        let _ = blood.dev.readable(-1i32, ms)
-        attempt += 1u64
     }
 }
 
 priv fn dial(path: str) -> i32 needs { std.os.Libc } fails { blood.dev.BackendFault } {
     if !(std.os.target() is .MacOs) { fail blood.dev.BackendFault.Unsupported("Darwin test worker") }
-    match dial_attempt(path) {
-        .Connected(fd) => fd
-        .Absent => fail io_fault("connect test worker")
-        .Busy => fail io_fault("worker socket busy")
-        .Failed(why) => fail io_fault(why)
+    try { blood.dev.dial_worker(path)? } catch {
+        blood.dev.Fallback { reason } => fail io_fault(reason)
     }
 }
 
@@ -421,7 +344,7 @@ priv fn dial_or_start_with_idle(exe: str, root: str, path: str, quiet: bool, all
     // Only unlink and respawn on ENOENT/ECONNREFUSED; a backlog-full EAGAIN belongs to a live worker.
     if allow_reuse {
         if (try std.os.lstat(path)) is .Ok(st) {
-            match dial_with_backoff(path) {
+            match blood.dev.dial_worker_with_backoff(path) {
                 .Connected(fd) => return (fd, true, std.sys.stat_ino(st))
                 .Absent => ()
                 .Busy => fail io_fault("worker socket busy")

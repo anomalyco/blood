@@ -39,13 +39,15 @@
 /// `max(atime, mtime)` LRU policy (trimming to 85% of the cap once over cap).
 /// Both explicit `blood cache prune` and `host_cache_auto_prune_if_under` also scan and prune
 /// external workspace stores under `<cache-root>/v1/ws/<32hex>/f<N>` (see `ws_prune.blood`) under
-/// the lock order `<cache>/.prune.lock` -> `v1/locks/<key>.lock` -> `f<N>/.prune.lock`
-/// (non-blocking, skipping leased stores and keeping `v1/locks/<key>.lock`): Tier 1 reclaims
+/// the lock order `<cache>/.prune.lock` -> `v1/locks/<key>.lock` -> `f<N>/.prune.lock` ->
+/// `objs/.gate.lock` -> `objs/.lease.lock` (see `objs_lease.blood`; `v1/ws` probes are
+/// non-blocking, skipping leased stores and keeping `v1/locks/<key>.lock`): Tier 1 reclaims
 /// proven-deleted worktrees (idle > 1 h, same non-zero `file_id.dev`) and superseded `f<N>`
 /// (`N < CACHE_FORMAT`, idle > 7 d, or > 24 h when over cap); Tier 2 merges disposable child roots
 /// and whole-bucket dirs (`k2-reach`, `k2-tests`, `k2-lint-cache`, `k2-verdicts`, `k2-runs`,
 /// `ffi-symbols`, `run`) into the 85% LRU pass without deleting arbitrary files inside `k2-cache`;
-/// Tier 3 retires whole unlocked `f<N>` stores when still over cap (`N <= CACHE_FORMAT` first).
+/// Tier 3 retires whole unlocked `f<N>` stores when still over the 85% low-water target
+/// (`N <= CACHE_FORMAT` first, plus any eligible `objs/` bytes deferred while busy).
 /// Explicit passes also report `unmanaged_bytes` outside managed roots and `v1/ws/<32hex>/f<N>`.
 /// `host_cache_auto_prune_if_under` stays strictly on `.Auto`-safe default host roots plus `v1/ws`
 /// and never touches host `dev-provider`, `dev-provider/objects`, `dev-x64/provider`, `v1/run`,
@@ -143,8 +145,8 @@ pub struct HostCacheEnv {
     pkg_cache: str = ""
 }
 
-/// Which host cache roots a prune pass manages. `.Auto` covers only default rebuildable roots
-/// safe to unlink without a reader lease (`objs`, `objs/{object_receipt,thinlto}`, `k2-std`,
+/// Which host cache roots a prune pass manages. `.Auto` covers default rebuildable roots
+/// (`objs` and `objs/{object_receipt,thinlto}` guarded by `objs/.lease.lock`, plus `k2-std`,
 /// `v1/{bin-id,tmp}`, `toolchain/{k2-cc,derived}`), excluding external `BLOOD_OBJ_CACHE` overrides,
 /// path-reused roots (`dev-provider`, `dev-provider/objects`, `dev-x64/provider`, `v1/run`,
 /// `toolchain/pgo`), and `pkgs` / `pkgs/git`. `.Explicit` (`blood cache prune`) includes them all.
@@ -198,6 +200,7 @@ priv struct HostCacheRoot {
     priv allow_toolchain_pgo: bool = false
     priv allow_toolchain_k2_cc: bool = false
     priv allow_toolchain_derived: bool = false
+    priv objs_lease: ObjsLeaseRole = .Unleased
 }
 
 /// Copies one root specification and all its allowlist flags.
@@ -222,12 +225,18 @@ priv fn hc_copy_spec(root: HostCacheRoot) -> HostCacheRoot {
         allow_toolchain_pgo: root.allow_toolchain_pgo,
         allow_toolchain_k2_cc: root.allow_toolchain_k2_cc,
         allow_toolchain_derived: root.allow_toolchain_derived,
+        objs_lease: root.objs_lease,
     }
 }
 
 /// Whether `root` owns a non-`pkgs` directory grammar that can match a 64-hex `v1/pkgs` tree.
 priv fn root_allows_hex64_dir(root: HostCacheRoot) -> bool {
     root.allow_k2_std || root.allow_run || root.allow_dev_provider
+}
+
+/// Whether `kind` owns a directory grammar that can match a 64-hex directory name.
+priv fn root_kind_allows_hex64_dir(kind: HostCacheEntryKind) -> bool {
+    kind is .K2Std | .RunCache | .DevProvider | .Pkgs
 }
 
 /// Overflow-safe 85% low-water target for an over-cap prune pass.
@@ -244,11 +253,12 @@ pub struct HostCachePruneReport {
     removed_entries: u64 = 0u64
     scanned_entries: u64 = 0u64
     skipped_busy: bool = false
-    /// Workspace stores skipped because their slot lock or `.prune.lock` was busy while the host
-    /// cache lock was held (`skipped_busy` stays `false`), covering both `v1/ws/<32hex>/f<N>`
-    /// stores and a distinct external `--db` store. When the host lock (or an aliased or sole
-    /// external project lock with no `v1/ws` directory) cannot be taken, `skipped_busy` is `true`
-    /// and this stays `0`.
+    /// Stores skipped because their file lock was busy while the host cache lock was held
+    /// (`skipped_busy` stays `false`), covering `v1/ws/<32hex>/f<N>` stores, a distinct external
+    /// `--db` store, and (at most once per pass) the shared `objs/` object store when
+    /// `objs/.lease.lock` is busy without the turnstile engaged. When the host lock (or an aliased
+    /// or sole external project lock with no `v1/ws` directory) cannot be taken, `skipped_busy` is
+    /// `true` and this stays `0`.
     pub skipped_busy_stores: u64 = 0
     /// Regular-file bytes under the configured cache root outside managed host roots and
     /// `v1/ws/<32hex>/f<N>` stores, excluding `.prune.lock`, `v1/locks`, and slot `origin` files.
@@ -1032,15 +1042,16 @@ priv fn is_default_host_root(candidate: str, env: HostCacheEnv, aliases: HcSyste
     } else { false }
 }
 
-priv fn hc_add_root(mut out: Vec<HostCacheRoot>, candidate: str, kind: HostCacheEntryKind, env: HostCacheEnv, aliases: HcSystemAliases) {
+priv fn hc_add_root(mut out: Vec<HostCacheRoot>, candidate: str, kind: HostCacheEntryKind, env: HostCacheEnv, aliases: HcSystemAliases, lease: ObjsLeaseRole = .Unleased) {
     let .Some(norm) = host_cache_validate_root_for(candidate, env) else { return }
     for item in mut out {
         if hc_path_eq_aliased(env, item.path, norm, aliases) {
             enable_root_kind(mut item, kind)
+            item.objs_lease = merge_objs_lease_role(item.objs_lease, lease)
             return
         }
     }
-    let root = HostCacheRoot { path: norm }
+    let root = HostCacheRoot { path: norm, objs_lease: lease }
     enable_root_kind(mut root, kind)
     out.push(root)
 }
@@ -1065,9 +1076,9 @@ priv fn hc_collect_roots(env: HostCacheEnv, obj_raw: Option<str>, k2_raw: Option
             // Validate the parent `objs` root before deriving sub-roots so a forbidden parent
             // (such as `/` or `/tmp`) never yields a validated child root.
             if host_cache_validate_root_for(p, env) is .Some(pn) {
-                hc_add_root(mut out, pn, .Objs, env, aliases)
+                hc_add_root(mut out, pn, .Objs, env, aliases, .Owner)
                 for (child, kind) in objs_child_roots(env.flavor, pn) {
-                    if explicit || root_kind_in_auto(kind) { hc_add_root(mut out, child, kind, env, aliases) }
+                    if explicit || root_kind_in_auto(kind) { hc_add_root(mut out, child, kind, env, aliases, .Child) }
                 }
             }
         }
@@ -1103,6 +1114,35 @@ priv fn hc_excluded_pkg_root(env: HostCacheEnv, scope: HostCacheRootScope) -> Op
         return .Some(env.pkg_cache.clone())
     }
     hc_default_pkgs_dir_for(env)
+}
+
+/// Returns every configured 64-hex directory root omitted from the managed root list under `.Auto`:
+/// the active package cache root, any non-`.Auto` 64-hex child of the active `objs` root
+/// (`dev-provider`, for default `objs` or an enabled `BLOOD_OBJ_CACHE`), and any non-`.Auto`
+/// 64-hex root from `extra_cache_roots_under` (`v1/run`). Returns an empty list under `.Explicit`.
+priv fn excluded_hex64_roots(env: HostCacheEnv, scope: HostCacheRootScope) -> Vec<str> {
+    let out: Vec<str> = []
+    if scope is .Explicit { return out }
+    if hc_excluded_pkg_root(env, scope) is .Some(pkg) {
+        out.push(pkg)
+    }
+    if !hc_has_nul(env.obj_cache) && hc_obj_host_cache_dir_for(env) is .Some(objs) {
+        let children = objs_child_roots(env.flavor, objs)
+        for (child, kind) in move children {
+            if !root_kind_in_auto(kind) && root_kind_allows_hex64_dir(kind) {
+                out.push(move child)
+            }
+        }
+    }
+    if validated_cache_base(env) is .Some(base) {
+        let extras = extra_cache_roots_under(env.flavor, base)
+        for (dir, kind) in move extras {
+            if !root_kind_in_auto(kind) && root_kind_allows_hex64_dir(kind) {
+                out.push(move dir)
+            }
+        }
+    }
+    out
 }
 
 /// Returns the excluded non-default `BLOOD_OBJ_CACHE` override under `.Auto` scope, or `.None`

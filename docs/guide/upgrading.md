@@ -1,71 +1,84 @@
 # Upgrading Blood
 
-Blood is pre-alpha with no backward compatibility before 1.0. Upgrade in order: compiler, notes, lockfile, rewrites, then checks.
+Pre-alpha; no backward compatibility before 1.0. Order: compiler, notes, lockfile, rewrites, checks (see 4 for `--to` vs `RULES.blood`).
 
-## 1. Update the compiler and pin
+## 1. Compiler and pin
 
 ```sh
-blood update --check          # exit 0 current, 1 update available, 2 error
-blood update                  # stable channel; installs and sets default (POSIX)
-blood toolchain use X.Y.Z     # pin root workspace.blood (or standalone package.blood)
+blood update --check # 0 current/no rollout, 1 available, 2 error
+blood update # stable; installs + sets default (POSIX)
+blood toolchain use X.Y.Z # pin manifest (pass --from in step 4 if run first)
 ```
 
-- `blood update` accepts only `--check` and `--offline` (`--offline` or `BLOOD_OFFLINE=1` exits 2). On Linux and macOS it updates only managed installs under `~/.blood/toolchains/`, prints the `UPGRADE.md` path when present, and never edits a project's `toolchain:` pin. On Windows it prints `install.ps1` instructions instead of replacing itself.
-- `blood toolchain` also provides `install <X.Y.Z>`, `list`, and `default <X.Y.Z>` (no leading `v`). Windows does not support `install`, automatic downloads, or `default`. See `blood guide packages` for `BLOOD_TOOLCHAIN` and `BLOOD_TOOLCHAIN_AUTO`.
+- `blood update` flags: `--check`, `--offline` (plus non-store globals like `--json`; `--offline`/`BLOOD_OFFLINE=1` exits 2). `--check` also exits 0 when newer, paused, or outside a rollout cohort. POSIX updates only `~/.blood/toolchains/`, prints `UPGRADE.md` path if present, never edits `toolchain:`. Windows prints `install.ps1` steps.
+- `blood toolchain`: `install|default|use <X.Y.Z>` (no `v`), `list`. Windows lacks `install`, auto-download, `default`. Env vars: `blood guide packages`.
 
-## 2. Read the release notes, API diff, and bundled skill
+## 2. Notes, API diff, and skill
 
-Each release archive ships migration files and a version-matched skill (`UPGRADE.md` and `api-diff.txt` are also uploaded as GitHub Release assets):
+Archives ship migrations and a stamped skill (also GitHub Release assets: `UPGRADE.md`, `api-diff.txt`):
 
-| Platform | Default install root | Migrations | Bundled skill |
+| Platform | Default root | Migrations | Skill |
 |---|---|---|---|
-| Linux / macOS | `~/.blood/toolchains/v<X.Y.Z>/` | `share/migrations/{UPGRADE.md,api-diff.txt}` | `share/skill/` |
-| Windows | `%LOCALAPPDATA%\Programs\Blood\` | `share/blood/migrations/{UPGRADE.md,api-diff.txt}` | `share/blood/skill/` |
+| Linux/macOS | `~/.blood/toolchains/v<X.Y.Z>/` | `share/migrations/{UPGRADE.md,api-diff.txt,to-*.blood}` | `share/skill/` |
+| Windows | `%LOCALAPPDATA%\Programs\Blood\` | `share/blood/migrations/{UPGRADE.md,api-diff.txt,to-*.blood}` | `share/blood/skill/` |
 
-- Read `UPGRADE.md` for breaking changes and `api-diff.txt` for changed `std`/`pkg` signatures before editing code.
-- `share/skill/` (Windows: `share/blood/skill/`) holds the stamped `SKILL.md`, `references/`, `examples/`, `std.sig`, `pkg.sig`, and `.version`. Refresh any copied local skill from it.
+Read `UPGRADE.md` and `api-diff.txt` first. Skill dir: `SKILL.md`, `references/`, `examples/`, `std.sig`, `pkg.sig`, `.version`; refresh local copies.
 
-## 3. Relock and fetch packages
-
-```sh
-blood pkg update              # re-resolve all deps; rewrites package.lock only
-blood pkg update NAME         # re-resolve one dep; add --dry-run or --offline
-blood pkg fetch               # materialize and verify existing package.lock
-```
-
-- `source: .Blood` dependencies lock to the active compiler's exact tag (`refs/tags/v<X.Y.Z>`) and reject `@ref`, `--tag`, `--branch`, and `--rev`. Run `blood pkg update` after switching compiler versions; it refuses `--frozen`.
-- `blood pkg fetch` accepts `--offline` and never rewrites `package.lock`. With `--frozen`, it verifies cached packages read-only without network access.
-
-## 4. Migrate syntax with `blood rewrite`
+## 3. Packages
 
 ```sh
-blood rewrite --pass NAME                     # preview unified diff (default)
-blood rewrite --pass NAME --apply             # write changes (clean Git tree required)
-blood rewrite --pass NAME --in src --in tests # limit to relative dirs (repeatable)
+blood pkg update [NAME] # re-resolve all/one; rewrites package.lock only
+blood pkg fetch # fetch and verify existing package.lock
 ```
 
-- Linux and macOS on a live filesystem only; Windows exits 2 even when previewing. Supports `--json` and fails closed on syntax errors (so fix parse errors first).
-- `--apply` requires a clean Git worktree (untracked files count as dirty) unless you pass `--allow-dirty`.
+- `source: .Blood` locks to active `refs/tags/v<X.Y.Z>` (no `@ref`/`--tag`/`--branch`/`--rev`). Run `blood pkg update` (`--dry-run`, `--offline`; refuses `--frozen`) after switching compilers.
+- `blood pkg fetch` (`--offline`) never rewrites `package.lock`; `--frozen` verifies cache read-only, no network.
 
-Idempotent passes (safe to re-run):
+## 4. `blood rewrite`
+
+```sh
+blood rewrite --list # built-in passes (standalone; --json ok)
+blood rewrite --to X.Y.Z [--from A.B.C] [--apply] # bundled (from, to]; stops at bridge
+blood rewrite --pass NAME [--apply] [--in DIR]... # preview by default
+blood rewrite RULES.blood [--from A.B.C] [--apply] # Migration file
+```
+
+- `--to`/`--pass`/`RULES.blood`: Linux/macOS live fs only (Windows exits 2); repeatable relative `--in DIR`; `--json` ok. `--list` rejects other flags.
+- `--pass` and pass-only `RULES.blood` commit per file (earlier edits stay on error); `--to` commits in one batch and bumps an existing `toolchain:` pin (skipped with `--in`; unpinned or pre-bumped needs `--from`).
+- `--apply` needs a clean Git tree (untracked counts; commit prior edits or pass `--allow-dirty`; one untracked `RULES.blood` is allowed).
+
+Idempotent passes:
 
 | Pass | Rewrites |
 |---|---|
 | `namespace-semicolon` | Strips trailing `;` on top-level `namespace` lines |
-| `explicit-visibility` | Adds `pub` to bare top-level items (skipping `test`/`impl`) and bare fields of non-`priv` structs |
-| `bare-match-variant` | Drops empty `{}` / `{ .. }` on leading-dot variant patterns in `match`, `is`, and `let ... else` |
-| `callable-type` | Converts pipe closure types (`\|A\| -> R`) to arrow types (`A -> R`); drops redundant single-param parens |
-| `attribute-syntax` | Converts `=`-keyed attribute args (`@target(os = "linux")`) to `:` and drops empty `@attr()` parens |
+| `explicit-visibility` | Adds `pub` to bare top-level items (not `test`/`impl`) and bare fields of non-`priv` structs |
+| `bare-match-variant` | Drops empty `{}`/`{ .. }` on leading-dot variants in `match`, `is`, `let ... else` |
+| `callable-type` | Pipe closure types to arrow (`A -> R`); drops redundant single-param parens |
+| `attribute-syntax` | `=`-keyed attr args (`@target(os = "linux")`) to `:`; drops empty `@attr()` parens |
 
-**Do not run `flip-visibility` yet.** It is a reserved, one-shot, non-idempotent cutover pass for the future private-by-default flip (it deletes explicit `priv` markers). Never run it before that flip or more than once.
+**`flip-visibility` is disabled:** reserved one-shot, non-idempotent cutover for private-by-default; omitted from `--list` and refused by `blood rewrite` (exit 2) until the flip.
 
-## 5. Apply safe lint fixes and verify
+`Migration` (`schema_version` default `1`; optional `to`, `bridge`, `.Pass.from_before`, `origin`: `.Std`/`.Blood`/`.Workspace`/`.Git`):
 
-```sh
-blood lint --fix --dry-run    # preview only (--dry-run requires --fix)
-blood lint --fix              # writes immediately after re-checking in memory
+```text
+Migration { rules: [
+  .Rename { from: "cache.Old", to: "cache.New", origin: .Blood }
+  .Note { symbol: "cache.gone", message: "use cache.New", origin: .Blood }
+  .Pass { name: "namespace-semicolon" }
+] }
 ```
 
-- Unlike `blood rewrite`, `blood lint --fix` writes immediately with no clean-tree check. It re-checks the edited overlay first and aborts without writing if the overlay is not clean. `--frozen` rejects `--fix` without `--dry-run`.
-- Exactly 4 rules are autofixable: `redundant_self_copy`, `needless_clone` (read-borrow advice stays gated out), `dead_provide_arena`, and `needless_get_cloned`. `unmarked_copy` is not autofixed because adding `@derive(Copy)` changes a type's ownership contract.
-- Finish with `blood test`, then `blood check` and `blood lint` (plus `blood build` for binaries).
+- `RULES.blood` matches staged public symbols (skips absent; run before bumping). `--to` also overlays removed external symbols. `.Rename` re-stages in memory (blocked: exit 1, nothing written); `.Pass` runs after `.Rename`.
+- Not shipped: `.Replace`. Dot-calls (`x.method()`) are not rewritten (block unpaired local moves; note external/merge; paired owner+companion allowed).
+
+## 5. `blood lint --fix` and verify
+
+```sh
+blood lint --fix --dry-run # preview (--dry-run requires --fix)
+blood lint --fix # writes after in-memory re-check
+```
+
+- Writes immediately (no clean-tree check); aborts if overlay check fails. `--frozen` rejects `--fix` without `--dry-run`.
+- Autofixable (4): `redundant_self_copy`, `needless_clone` (read-borrow advice gated out), `dead_provide_arena`, `needless_get_cloned`. `unmarked_copy` excluded (`@derive(Copy)` changes ownership).
+- Finish: `blood test`, `blood check`, `blood lint` (`blood build` for binaries).
