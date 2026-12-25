@@ -103,18 +103,6 @@
   function: (primary (path (path_segment (identifier) @function.call))))
 (generic_call_expr
   function: (member_expr property: (identifier) @function.call))
-(call_block_expr
-  function: (path (path_segment [(identifier) (raw_identifier)] @function.call)))
-(call_block_expr
-  function: (member_expr property: [(identifier) (raw_identifier)] @function.call))
-(call_block_expr
-  function: (applied_member_expr property: [(identifier) (raw_identifier)] @function.call))
-(call_block_expr
-  function: (applied_head (primary (path (path_segment [(identifier) (raw_identifier)] @function.call)))))
-(call_block_expr
-  function: (applied_head (member_expr property: [(identifier) (raw_identifier)] @function.call)))
-(call_block_expr
-  function: (applied_head (applied_member_expr property: [(identifier) (raw_identifier)] @function.call)))
 
 ;;; Members, fields, parameters
 (member_expr property: [(identifier) (raw_identifier)] @property)
