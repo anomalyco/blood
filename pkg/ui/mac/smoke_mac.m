@@ -109,14 +109,14 @@ static StrokeInst arc(float a0) {
     return s;
 }
 
-// A lit glass surface (QUAD_GLASS): a faint fill, a white rim, glow and sheen.
+// A lit glass surface (QUAD_GLASS) mirroring default GlassRim: flat interior, crisp rim.
 static QuadInst glass(float x, float y, float w, float h) {
     QuadInst q = quad(x, y, w, h, 0.03f, 0.03f, 0.04f);
     q.kind = 2u;
     q.fill = (blood_f16x4){ 0.02f, 0.02f, 0.03f, 0.6f };
-    q.border = (blood_f16x4){ 1, 14, 0.08f, 0 };
+    q.border = (blood_f16x4){ 1, 4, 0, 0 };
     q.second_ink = (blood_f16x4){ 0.3f, 0.3f, 0.3f, 0.3f };
-    q.shadow = (blood_f16x4){ 0.6f, 0.5f, 0.03f, 0 };
+    q.shadow = (blood_f16x4){ 0.6f, 0.5f, 0, 0 };
     return q;
 }
 
@@ -4902,6 +4902,18 @@ int main(int argc, char **argv) {
     int soft = loaded ? spread(&p, 40, 396, 452) : 255;
     bool frost_ok = sharp > 180 && soft < 100;
     size_t rim = loaded ? lit(&p, 60, 99.5f, 220, 2) : 0;
+    // Default glass (24,100,320,60) must keep a bright top rim and a flat interior (x=240 pt
+    // sits clear of the 9-char label at x=36 pt; sample at 2x: y=100, 103, and 130 pt).
+    int glass_rim_r = 0, glass_near_r = 0, glass_mid_r = 0;
+    bool glass_flat_ok = false;
+    if (loaded && p.w > 480u && p.h > 260u) {
+        glass_rim_r = p.px[(200u * p.w + 480u) * 4u];
+        glass_near_r = p.px[(206u * p.w + 480u) * 4u];
+        glass_mid_r = p.px[(260u * p.w + 480u) * 4u];
+        int drift = glass_near_r - glass_mid_r;
+        if (drift < 0) drift = -drift;
+        glass_flat_ok = (glass_rim_r > glass_near_r + 20) && (drift <= 2);
+    }
 
     // Verify BGRA8 icon atlas runs: cyan SF Symbol (180,64), colored folder icon (220,64), and warm
     // full-color AppleColorEmoji (260,64).
@@ -4931,7 +4943,8 @@ int main(int argc, char **argv) {
     bool ok = hooks_ok && shift_ok && fam_ok == 1 && file_ok == 1 && miss_ok == 0 && image == 1 && again == 1 && spare == 2 && freed == 1
         && short_ok == 0 && full == 0 && keys == 6 && hk_ok && hotkeys == 1 && ticks > 100 && frames > 100 && loaded
         && pic > 30000 && coloured > 30000 && words > 500 && chalk > 200 && lines > 500
-        && glass_ok && slots_ok && frost_ok && rim > 200 && chrome_ok && icons_ok &&
+        && glass_ok && slots_ok && frost_ok && rim > 200 && glass_flat_ok && chrome_ok &&
+        icons_ok &&
         metrics_ok && exact_size_ok && colon_ok && text_cache_ok && label_cache_ok;
     printf("text_phase1: font_metrics=%s exact_size=%s tabular_colon=%s frame_cache=%s raster_scratch=%s label_cache=%s\n",
            metrics_ok ? "ok" : "FAILED", exact_size_ok ? "ok" : "FAILED", colon_ok ? "ok" : "FAILED",
