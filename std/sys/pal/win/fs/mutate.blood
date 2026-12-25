@@ -41,41 +41,6 @@ priv fn win_retry_readonly_loop(
     Option.Some(last_gle)
 }
 
-/// Runs `DeleteFileW` on Windows with bounded backoff on `path_ptr` without stripping
-/// `FILE_ATTRIBUTE_READONLY` by pathname (avoiding mutating a concurrently swapped replacement).
-/// `DeleteFileW` opens with `FILE_NON_DIRECTORY_FILE`, so it never removes a directory or directory
-/// reparse point even across a concurrent swap.
-priv fn win_retry_delete_file(path_ptr: u64) fails { std.os.Errno } {
-    if std.os.target() is .Windows {
-        let failed = win_retry_readonly_loop(
-            { =>
-                if std.os.target() is .Windows {
-                    let ok = provide { WinFsSys } {
-                        WinFsSys.delete_file_w(std.rt.win_opt_ptr(path_ptr))
-                    }
-                    if ok != 0 {
-                        .None
-                    } else {
-                        let gle = provide { std.rt.WinKernelSys } {
-                            std.rt.WinKernelSys.get_last_error()
-                        }
-                        .Some(gle)
-                    }
-                } else {
-                    .Some(0)
-                }
-            },
-            { => false },
-            { ms => provide { std.os.Libc } { std.sys.win_sleep_ns(ms * 1_000_000) } },
-        )
-        if failed is .Some(gle) {
-            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
-        }
-    } else {
-        fail std.os.Errno { code: std.os.ENOSYS }
-    }
-}
-
 /// Verifies the trailing NUL unit of an encoded wide path *after* a Win32 call so the caller's
 /// `stk` / `heap` backing storage remains live for the duration of the raw-pointer call.
 priv fn win_wide_keep_alive_nul(enc: std.sys.WinWideEncoded, stk: std.sys.WinWideScratch, heap: [u16]) -> bool {
@@ -370,26 +335,18 @@ priv enum WinDeleteProbe {
 }
 
 /// Inspects `path_ptr` without `DELETE` access after a denied or sharing-locked open so kind
-/// mismatches fail promptly and non-directories denied `FILE_READ_ATTRIBUTES` can fall back to
-/// `DeleteFileW`. Directory reparse points whose tag cannot be verified stay `.RetryOpen` and never
-/// fall back to `RemoveDirectoryW`.
+/// mismatches fail promptly and `DeleteFile` calls denied `FILE_READ_ATTRIBUTES` (including when
+/// `GetFileAttributesExW` is also denied) can attempt a single `DeleteFileW`. `RemoveDir` never
+/// falls back to `DeleteFileW` or `RemoveDirectoryW`.
 priv fn win_probe_denied_remove(path_ptr: u64, op: WinMutateOp, gle: u32) -> WinDeleteProbe {
     let (h_ro, _) = win_rename_open_nofollow(path_ptr, WIN_FILE_READ_ATTRIBUTES)
     if h_ro != std.os.WIN_INVALID_HANDLE {
         defer win_rename_close(h_ro)
-        let info = win_zero_bhfi()
-        let iok = if std.os.target() is .Windows {
-            provide { std.rt.WinKernelSys } {
-                std.rt.WinKernelSys.get_file_information_by_handle(h_ro, mut info)
-            }
-        } else {
-            0
-        }
-        if iok == 0 { return .RetryOpen }
-        let is_real_dir = match (try win_is_real_dir_handle(h_ro, info.attrs)) {
+        let meta = match (try win_rename_query_meta(h_ro)) {
             .Ok(v) => v,
             .Err => return .RetryOpen,
         }
+        let is_real_dir = meta.kind is .Dir
         return match op {
             .RemoveDir => if is_real_dir { .RetryOpen } else { .Reject(std.os.ENOTDIR) },
             .DeleteFile => if is_real_dir { .Reject(std.os.EISDIR) } else { .RetryOpen },
@@ -405,7 +362,11 @@ priv fn win_probe_denied_remove(path_ptr: u64, op: WinMutateOp, gle: u32) -> Win
                 .RetryOpen
             },
         },
-        .None => .RetryOpen,
+        .None => if op is .DeleteFile && gle == WIN_ERR_ACCESS_DENIED {
+            .DeleteFileFallback
+        } else {
+            .RetryOpen
+        },
     }
 }
 
@@ -423,16 +384,29 @@ priv fn win_remove_ptr(path_ptr: u64, op: WinMutateOp) fails { std.os.Errno } {
             if gle != WIN_ERR_ACCESS_DENIED && gle != WIN_ERR_SHARING_VIOLATION {
                 fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
             }
+            let last_gle = gle
             match win_probe_denied_remove(path_ptr, op, gle) {
                 .Reject(code) => fail std.os.Errno { code },
                 .DeleteFileFallback => {
-                    win_retry_delete_file(path_ptr)?
-                    return
+                    // DeleteFileW opens with FILE_NON_DIRECTORY_FILE and does not strip
+                    // FILE_ATTRIBUTE_READONLY, so directories and directory reparse points remain
+                    // protected even across a concurrent swap.
+                    let ok = provide { WinFsSys } {
+                        WinFsSys.delete_file_w(std.rt.win_opt_ptr(path_ptr))
+                    }
+                    if ok != 0 { return }
+                    let dgle = provide { std.rt.WinKernelSys } {
+                        std.rt.WinKernelSys.get_last_error()
+                    }
+                    if dgle != WIN_ERR_ACCESS_DENIED && dgle != WIN_ERR_SHARING_VIOLATION {
+                        fail std.os.Errno { code: std.sys.win32_error_to_errno(dgle) }
+                    }
+                    last_gle = dgle
                 },
                 .RetryOpen => (),
             }
             if !win_rename_backoff_step(mut backoff) {
-                fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+                fail std.os.Errno { code: std.sys.win32_error_to_errno(last_gle) }
             }
         }
     } else {
@@ -442,9 +416,10 @@ priv fn win_remove_ptr(path_ptr: u64, op: WinMutateOp) fails { std.os.Errno } {
 
 /// Unlinks a file, symlink, or directory junction on Windows via a single `OPEN_REPARSE_POINT`
 /// handle using `FileDispositionInfoEx(DELETE | POSIX_SEMANTICS)` (with `FileDispositionInfo`
-/// fallback on the same handle and `DeleteFileW` fallback only for non-directories denied
-/// `FILE_READ_ATTRIBUTES`). Rejects real directories, including non-surrogate directory reparse
-/// points, with `EISDIR`.
+/// fallback on the same handle and one `DeleteFileW` attempt per retry when
+/// `FILE_READ_ATTRIBUTES` is denied, which only removes non-directories). Rejects real
+/// directories, including non-surrogate directory reparse points, with `EISDIR` when readable,
+/// and never deletes them when unreadable.
 priv fn win_unlink_ptr(path_ptr: u64) fails { std.os.Errno } {
     win_remove_ptr(path_ptr, .DeleteFile)?
 }
