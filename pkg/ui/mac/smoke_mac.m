@@ -292,6 +292,8 @@ static size_t lit(const Png *p, float x, float y, float w, float h) {
 extern uint64_t ui_metal_test_device_id(UiMetal *);
 extern uint64_t ui_metal_test_glyph_uploads(UiMetal *);
 extern uint32_t ui_metal_test_large_glyph_count(UiMetal *);
+extern uint32_t ui_metal_test_cached_fallback_count(UiMetal *);
+extern bool ui_metal_test_atlas_overflowed(UiMetal *);
 extern uint64_t ui_metal_test_instance_grows(UiMetal *);
 extern bool ui_metal_test_used_metallib(UiMetal *);
 extern uint32_t ui_metal_test_pipeline_count(UiMetal *);
@@ -2718,7 +2720,9 @@ static bool verify_large_glyphs(const char *png) {
     bool stable = glyph_frame(m, pressure, 140, q, 1, png, &first);
 #ifdef UI_METAL_TEST
     uint64_t uploads = ui_metal_test_glyph_uploads(m);
-    stable = stable && ui_metal_test_large_glyph_count(m) == 128;
+    stable = stable && ui_metal_test_large_glyph_count(m) == 128 &&
+             ui_metal_test_cached_fallback_count(m) == 0u &&
+             !ui_metal_test_atlas_overflowed(m);
 #endif
     for (uint32_t frame = 0; frame < 5; frame++) {
         free(again.px); again = (Png){0};
@@ -2726,18 +2730,79 @@ static bool verify_large_glyphs(const char *png) {
         stable = stable && rendered && first.w == again.w && first.h == again.h &&
                  memcmp(first.px, again.px, first.w * first.h * 4) == 0;
 #ifdef UI_METAL_TEST
-        stable = stable && uploads == ui_metal_test_glyph_uploads(m);
+        stable = stable && uploads == ui_metal_test_glyph_uploads(m) &&
+                 ui_metal_test_cached_fallback_count(m) == 0u &&
+                 !ui_metal_test_atlas_overflowed(m);
 #endif
     }
     bool fallback = glyph_frame(m, &pressure[139], 1, q, 1, png, &box);
     size_t pixels = fallback ? lit(&box, 0, 0, 400, 500) : 0;
     fallback = fallback && pixels > 40 && pixels < 384;
-    printf("large_glyphs: pressure=%s fallback=%s ink=%zu\n", stable ? "ok" : "FAILED", fallback ? "ok" : "FAILED", pixels);
-    ok = ok && stable && fallback;
-    free(first.px); free(again.px); free(box.px);
+#ifdef UI_METAL_TEST
+    // Drawing only the evicted-out glyph finds all 128 earlier slots stale and schedules a reset
+    // without caching GLYPH_FALLBACK under its key.
+    fallback = fallback && ui_metal_test_cached_fallback_count(m) == 0u &&
+               ui_metal_test_atlas_overflowed(m);
+#endif
+    Png recovered = {0};
+    bool did_recover = glyph_frame(m, &pressure[139], 1, q, 1, png, &recovered);
+    size_t rec_pixels = did_recover ? lit(&recovered, 0, 0, 400, 500) : 0;
+    did_recover = did_recover && rec_pixels >= 339u * 4u;
+#ifdef UI_METAL_TEST
+    did_recover = did_recover && ui_metal_test_large_glyph_count(m) == 1u &&
+                  ui_metal_test_cached_fallback_count(m) == 0u &&
+                  !ui_metal_test_atlas_overflowed(m);
+#endif
+    printf("large_glyphs: pressure=%s fallback=%s ink=%zu recover=%s rec_ink=%zu\n",
+           stable ? "ok" : "FAILED", fallback ? "ok" : "FAILED", pixels,
+           did_recover ? "ok" : "FAILED", rec_pixels);
+    ok = ok && stable && fallback && did_recover;
+    free(first.px); free(again.px); free(box.px); free(recovered.px);
     ui_metal_destroy(m);
 
-    // A raster taller than the supported path still produces a box, never an empty cache entry.
+    // Sweeping 6 large glyphs across 22 sizes (120..141 pt, 132 > 128) fills the dedicated pool on
+    // the final frame, leaves zero cached GLYPH_FALLBACK entries, and recovers on the next redraw.
+    m = ui_metal_create(NULL, 6 * 200, 260, 2, true);
+    if (!m) return false;
+    const uint8_t abc[] = "ABCDEF";
+    TextRun sweep_runs[6];
+    Png sweep_img = {0};
+    bool sweep_ok = true;
+    for (uint16_t pt = 120; pt <= 141; pt++) {
+        for (uint32_t i = 0; i < 6; i++) {
+            sweep_runs[i] = run((float)(i * 200 + 8), 0, 184, 260, i, 1, pt, 0);
+        }
+        free(sweep_img.px); sweep_img = (Png){0};
+        sweep_ok = glyph_frame(m, sweep_runs, 6, abc, 6, png, &sweep_img) && sweep_ok;
+    }
+#ifdef UI_METAL_TEST
+    sweep_ok = sweep_ok && ui_metal_test_large_glyph_count(m) == 128u &&
+               ui_metal_test_cached_fallback_count(m) == 0u &&
+               ui_metal_test_atlas_overflowed(m);
+#endif
+    free(sweep_img.px); sweep_img = (Png){0};
+    sweep_ok = glyph_frame(m, sweep_runs, 6, abc, 6, png, &sweep_img) && sweep_ok;
+    if (sweep_ok) {
+        for (uint32_t i = 0; i < 6; i++) {
+            size_t cell_ink = lit(&sweep_img, i * 200, 0, 200, 260);
+            if (cell_ink < 141u * 4u) {
+                fprintf(stderr, "large_glyphs sweep: %c at 141 pt only %zu ink px\n",
+                        abc[i], cell_ink);
+                sweep_ok = false;
+            }
+        }
+    }
+#ifdef UI_METAL_TEST
+    sweep_ok = sweep_ok && ui_metal_test_large_glyph_count(m) == 6u &&
+               ui_metal_test_cached_fallback_count(m) == 0u &&
+               !ui_metal_test_atlas_overflowed(m);
+#endif
+    printf("large_glyphs: sweep_recover=%s\n", sweep_ok ? "ok" : "FAILED");
+    ok = ok && sweep_ok;
+    free(sweep_img.px);
+    ui_metal_destroy(m);
+
+    // A raster taller than the supported path still produces a box, never an empty or cached entry.
     // A narrow clip avoids allocating a giant target; width <= 20 disables line truncation.
     m = ui_metal_create(NULL, 80, 2400, 2, true);
     if (!m) return false;
@@ -2746,6 +2811,10 @@ static bool verify_large_glyphs(const char *png) {
     bool visible = glyph_frame(m, &huge, 1, (const uint8_t *)"|", 1, png, &oversized);
     pixels = visible ? lit(&oversized, 0, 0, 80, 2400) : 0;
     visible = visible && pixels > 40 && pixels < 384;
+#ifdef UI_METAL_TEST
+    visible = visible && ui_metal_test_cached_fallback_count(m) == 0u &&
+              !ui_metal_test_atlas_overflowed(m);
+#endif
     printf("large_glyphs: oversized=%s ink=%zu\n", visible ? "ok" : "FAILED", pixels);
     free(oversized.px);
     ui_metal_destroy(m);
