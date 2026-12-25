@@ -527,5 +527,41 @@ else
     fail "bench/blood-test/README.md missing run.sh --list case IDs" "missing=${bt_missing:-<empty list>}"
 fi
 
+# 23. bench/io-uring/{build,run}.sh syntax, argument validation, and README workload list
+if sh -n "$BENCH_DIR/io-uring/build.sh" && sh -n "$BENCH_DIR/io-uring/run.sh"; then
+    ok "io-uring/{build,run}.sh pass sh -n"
+else
+    fail "io-uring/{build,run}.sh pass sh -n" "syntax error"
+fi
+
+if sh "$BENCH_DIR/io-uring/build.sh" --bogus >"$WORK/out" 2>"$WORK/err"; then
+    fail "io-uring/build.sh rejects --bogus" "exited 0"
+else
+    ok "io-uring/build.sh rejects --bogus"
+fi
+
+for iu_bad in "--rounds 0" "--tier bogus" "--workloads nope" "--workloads http_app," "--workloads http_app,http_app" "--require-uring nope" "--conns 70000" "--server-cpus 0;id" "--max-load abc" "--max-load ." "--unknown"; do
+    # shellcheck disable=SC2086
+    if sh "$BENCH_DIR/io-uring/run.sh" $iu_bad >"$WORK/out" 2>"$WORK/err"; then
+        fail "io-uring/run.sh rejects $iu_bad" "exited 0"
+    else
+        ok "io-uring/run.sh rejects $iu_bad"
+    fi
+done
+
+sh "$BENCH_DIR/io-uring/run.sh" --list >"$WORK/iu-cases.txt"
+iu_missing=
+while IFS= read -r iu_cid; do
+    [ -n "$iu_cid" ] || continue
+    if ! grep -Fq -- "${bt_bt}${iu_cid}${bt_bt}" "$REPO/bench/io-uring/README.md"; then
+        iu_missing="${iu_missing:+$iu_missing }$iu_cid"
+    fi
+done <"$WORK/iu-cases.txt"
+if [ -s "$WORK/iu-cases.txt" ] && [ -z "$iu_missing" ]; then
+    ok "bench/io-uring/README.md documents every workload ID from run.sh --list"
+else
+    fail "bench/io-uring/README.md missing run.sh --list workload IDs" "missing=${iu_missing:-<empty list>}"
+fi
+
 printf 'summary: %s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
