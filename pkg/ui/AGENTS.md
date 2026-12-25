@@ -87,7 +87,7 @@ Retained UI toolkit layered over `abi`, `ui.authority`, `ui.doc`, `ui.handoff`, 
 - **Local paint & memoization** — `v.paint_rect` works only on an open `row`, `col`, or `stack` before its first child (returning `false` otherwise or on an invalid mark) and adds no layout, hit target, or accessibility node. In `v.begin_memo(key, stamp)`/`v.end_memo(move g)`, `stamp` must cover all inputs and action payloads, only leaf regions of nested memos are cached, and capture is skipped when fields, `v.canvas`, drifting canvases, or extras targeting an earlier or ancestor node are present (non-drifting `View.canvas_static` is captured; `v.editor_in` cancels enclosing memo recording even when absent).
 - **Canvas limits & edge flags** - `ui.canvas.Ctx` caps strokes at `CTX_STROKES` (256) and
   triangles at `CTX_TRIS` (128; use `View.tris` for larger meshes). Both increment the private
-  `Ctx.dropped` counter (read via `Ctx.dropped()`, copied to the public `Rec.dropped`, and reset
+  `dropped` counter (read via `Ctx.dropped()`, copied to the public `Rec.dropped`, and reset
   by `Ctx.begin`) and are reported by `ui.lint_layout` as `LayoutRule.CanvasOverflow`.
   `ui.engine.TRI_SHARP_AB`/`TRI_SHARP_BC`/`TRI_SHARP_CA` request exact top-left shared-edge coverage
   on Metal and D3D12; Linux `wgpu` ignores them and does not antialias exposed triangle edges.
