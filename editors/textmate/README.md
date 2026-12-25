@@ -12,17 +12,23 @@ Works in VS Code, Cursor, Windsurf, and VSCodium.
 
 ## Install
 
+Both ways start in the root folder of a checkout of this repository.
+
 ### Package and install a `.vsix`
 
 ```sh
 cd editors/textmate
-bunx @vscode/vsce package
+bunx @vscode/vsce package --no-dependencies
 code --install-extension blood-0.1.0.vsix
 ```
+
+The extension has no dependencies. Without the flag, `vsce` looks for them with npm and fails if you don't have it.
 
 Substitute `cursor`, `windsurf`, or `codium` for `code` as needed.
 
 ### Local symlink (development)
+
+Start VS Code first. It only notices a new link in this folder while it's running.
 
 ```sh
 ln -s "$(pwd)/editors/textmate" ~/.vscode/extensions/blood
