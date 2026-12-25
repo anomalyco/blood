@@ -88,6 +88,7 @@ priv struct WsPruneInput {
     priv base_owned: bool = false
     priv scope: HostCacheRootScope = .Auto
     priv unmanaged: WsUnmanagedMode = .Skip
+    priv excluded_roots: Vec<str> = []
 }
 
 priv struct WsChildRoot {
@@ -224,6 +225,15 @@ priv fn ws_input_open(
     if ws.v1_raw >= 0 {
         let ws_path = std.path.join_in(flavor, v1_path, ws_leaf)
         ws.ws_raw = hc_open_project_child(ws.v1_raw, ws_leaf, ws_path)?
+    }
+    if ws.ws_raw >= 0 && (cfg.scope is .Auto) {
+        if hc_excluded_pkg_root(ctx.env, cfg.scope) is .Some(pkg_p) {
+            ws.excluded_roots.push(pkg_p)
+        }
+        let aliases = hc_ctx_aliases(ctx)
+        if excluded_obj_override_root(ctx.env, cfg.scope, aliases) is .Some(obj_p) {
+            ws.excluded_roots.push(obj_p)
+        }
     }
     ws
 }
@@ -395,10 +405,23 @@ priv fn ws_id_in_open_ancestors(
     false
 }
 
+priv fn ws_merge_ancestor_guard(
+    guard: view HcAncestorGuard,
+    mut ids: Vec<std.sys.FileId>,
+    mut protect_all: bool,
+) {
+    match guard {
+        .Complete { ids: gids } => for i in 0u64..gids.len() { ws_push_unique_id(mut ids, gids[i]) }
+        .Incomplete => protect_all = true
+        .None => ()
+    }
+}
+
 priv fn ws_collect_scan_opts(
     open_fds: view Vec<i32>,
     ldir_raw: i32,
     excluded_pkg_id: Option<std.sys.FileId>,
+    excluded_roots: view Vec<str>,
     ancestor_guard: view HcAncestorGuard,
     grace_ns: i64,
     cutoff: i64,
@@ -406,27 +429,36 @@ priv fn ws_collect_scan_opts(
 ) -> WsScanOpts needs { std.os.Libc } {
     let ids: Vec<std.sys.FileId> = []
     let protect_all = false
-    match ancestor_guard {
-        .Complete { ids: gids } => for id in gids { ws_push_unique_id(mut ids, id) }
-        .Incomplete => protect_all = true
-        .None => ()
-    }
+    ws_merge_ancestor_guard(ancestor_guard, mut ids, mut protect_all)
     if excluded_pkg_id is .Some(pid) { ws_push_unique_id(mut ids, pid) }
-    if ldir_raw >= 0 {
-        match hc_collect_db_ancestor_ids(ldir_raw) {
-            .Complete { ids: lids } => for id in lids { ws_push_unique_id(mut ids, id) }
-            .Incomplete => protect_all = true
-            .None => ()
+    // Under `.Auto`, follow symlinks on excluded package/object overrides (even when `k2-std` is
+    // absent) and protect their ancestor chains so `v1/ws` GC cannot evict an enclosing `f<N>`.
+    for i in 0u64..excluded_roots.len() {
+        let ep = excluded_roots[i]
+        if ep == "" || hc_has_nul(ep) { continue }
+        let opened = try std.os.DirFd.open_dir(ep)
+        match move opened {
+            .Ok(dir) => {
+                let g = hc_collect_db_ancestor_ids(dir.raw_fd())
+                std.os.DirFd.close_quiet(move dir)
+                ws_merge_ancestor_guard(g, mut ids, mut protect_all)
+            }
+            .Err(std.os.Errno { code }) => {
+                if code != std.os.ENOENT && code != std.os.ENOTDIR {
+                    protect_all = true
+                }
+            }
         }
+    }
+    if ldir_raw >= 0 {
+        let g = hc_collect_db_ancestor_ids(ldir_raw)
+        ws_merge_ancestor_guard(g, mut ids, mut protect_all)
     }
     for i in 0u64..open_fds.len() {
         let raw = hc_slot_raw_fd(open_fds[i], ldir_raw)
         if raw < 0 || raw == ldir_raw { continue }
-        match hc_collect_db_ancestor_ids(raw) {
-            .Complete { ids: hids } => for id in hids { ws_push_unique_id(mut ids, id) }
-            .Incomplete => protect_all = true
-            .None => ()
-        }
+        let g = hc_collect_db_ancestor_ids(raw)
+        ws_merge_ancestor_guard(g, mut ids, mut protect_all)
     }
     WsScanOpts { grace_ns, cutoff, scope, protected_ids: ids, protect_all }
 }
@@ -455,6 +487,16 @@ priv fn ws_is_whole_bucket(name: str) -> bool {
     } else { false }
 }
 
+/// Excludes orphan `.prune-trash-*` bytes already counted by `hc_measure_dir` on `f<N>` (matching
+/// `hc_scan_root` across dry-run and apply), clamped to `info.remaining_bytes` so a concurrent
+/// change never subtracts from sibling stores.
+priv fn ws_subtract_trash_bytes(mut info: WsFmtInfo, mut report: HostCachePruneReport, bytes: u64) {
+    if bytes == 0 { return }
+    let delta = if bytes < info.remaining_bytes { bytes } else { info.remaining_bytes }
+    info.remaining_bytes = info.remaining_bytes - delta
+    report.total_before = hc_sat_sub_u64(report.total_before, delta)
+}
+
 priv fn ws_scan_fmt_tier2(
     fmt_raw: i32,
     fmt_path: str,
@@ -473,7 +515,17 @@ priv fn ws_scan_fmt_tier2(
     for ci in 0u64..ps.specs.len() {
         let spec = hc_copy_spec(ps.specs[ci])
         let rel = ws_rel_parts(fmt_path, spec.path)
+        let trash_before = info.child_trash.len()
         hc_scan_root_raw(spec, ci, ps.fds[ci], false, spec.allow_thinlto, false, opts.grace_ns, opts.cutoff, no_guard, mut sub_rep, mut sub_items, mut info.child_trash)?
+        if info.child_trash.len() > trash_before {
+            let cfd = std.os.DirFd.from_raw(ps.fds[ci])
+            defer { let _: i32 = std.os.DirFd.into_raw(move cfd) }
+            let depth = 1u64 + rel.len()
+            for ti in trash_before..info.child_trash.len() {
+                let (tb, _) = hc_measure_dir(cfd, info.child_trash[ti].name, 0, depth)
+                ws_subtract_trash_bytes(mut info, mut report, tb)
+            }
+        }
         info.children.push(WsChildRoot { rel, spec })
     }
     // `fmt_bytes` is already counted once in `report.total_before`; add only entry counts here.
@@ -493,6 +545,8 @@ priv fn ws_scan_fmt_tier2(
     for e in entries {
         if e.name == "." || e.name == ".." { continue }
         if hc_is_prune_trash_name(e.name) {
+            let (tb, _) = hc_measure_dir(fmt_fd, e.name, 0, 1)
+            ws_subtract_trash_bytes(mut info, mut report, tb)
             info.trash.push(e.name.clone())
             continue
         }
@@ -549,21 +603,27 @@ priv fn ws_scan_all(
         for fe in fmt_entries {
             if fe.name == "." || fe.name == ".." { continue }
             if hc_is_prune_trash_name(fe.name) {
-                slot_trash.push(fe.name.clone())
+                if !opts.protect_all
+                    && (try slot_fd.fstatat(fe.name, std.os.AT_SYMLINK_NOFOLLOW)) is .Ok(tst)
+                    && hc_dir_id_from_stat(tst) is .Some(tid)
+                    && !ws_id_list_contains(opts.protected_ids, tid)
+                {
+                    slot_trash.push(fe.name.clone())
+                }
                 continue
             }
             let .Some(version) = parse_ws_format_seg(fe.name) else { continue }
             let .Some((fmt_raw, fmt_st, fmt_id)) = ws_open_owned_dir_opt(slot_raw, fe.name) else { continue }
             defer std.os.DirFd.close_quiet(std.os.DirFd.from_raw(fmt_raw))
             scan.tracked_fmt_ids.push(fmt_id)
-            let aliases_host = ws_id_list_contains(opts.protected_ids, fmt_id)
+            let aliases_host = opts.protect_all || ws_id_list_contains(opts.protected_ids, fmt_id)
             let (fmt_bytes, fmt_last) = if aliases_host {
                 (0u64, hc_mtime_ns(fmt_st))
             } else {
                 hc_measure_dir(slot_fd, fe.name, hc_mtime_ns(fmt_st), 0)
             }
             if fmt_last > slot_last { slot_last = fmt_last }
-            let state: WsFmtState = if aliases_host || opts.protect_all { .Protected } else { .Active }
+            let state: WsFmtState = if aliases_host { .Protected } else { .Active }
             let info = WsFmtInfo {
                 slot_idx,
                 name: fe.name.clone(),
@@ -799,7 +859,9 @@ priv fn ws_retire_fmt_to_tmp_posix(
                 .Ok(st) => hc_dir_id_from_stat(st) is .Some(id) && hc_win_file_id_eq(id, expected_id)
                 .Err(_) => false
             }
-            return if matched { .Some(dst_name) } else { .None }
+            if matched { return .Some(dst_name) }
+            restore_retired_posix_to(tmp_fd, dst_name, slot_fd, fmt_name)
+            return .None
         }
         if err != std.os.EEXIST && err != std.os.ENOTEMPTY && err != std.os.ENOTDIR {
             return .None
