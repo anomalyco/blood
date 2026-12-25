@@ -124,6 +124,13 @@ priv const LIBLLVM_TRACE_SYM_MAX: u64 = 72u64
 /// context at a time, far below a clang child's peak, so a 64 GiB, 32-thread host runs every thread.
 priv const LIBLLVM_JOBSERVER_GIB_PER_WORKER: u64 = 1u64
 
+/// Initial and maximum park intervals (ns) while a helper worker waits for a contended jobserver
+/// slot to free up mid-batch. Helpers park on a `std.sync.WaitFlag` (zero FDs; releases the
+/// `PoolTasks` runnable token) and wake immediately once the last tile is claimed or worker 0
+/// exits.
+priv const LIBLLVM_JOBSERVER_RETRY_MIN_NS: u64 = 5_000_000u64
+priv const LIBLLVM_JOBSERVER_RETRY_MAX_NS: u64 = 100_000_000u64
+
 /// Which `LLVMParseIRInContext*` symbol a libLLVM exports, carrying its address with the
 /// `MemBuf` ownership rule that symbol's ABI imposes, so the two can never disagree.
 @derive(Copy)
@@ -366,14 +373,58 @@ priv fn libllvm_wanted_workers(n: u64, job_limit: u64, cpus: u64, threads_limit:
     if EMIT_CC_MAX_WIDTH < w { EMIT_CC_MAX_WIDTH } else { w }
 }
 
-/// Effective worker count after opening the jobserver pool and trying worker 0's slot: stays `1`
-/// when `wanted <= 1` or the pool is already contended (`pool_busy`), and caps queued helpers at
-/// `pool_cap` when `pool_active` so helpers beyond the pool's slot count are not forked only to
-/// exit immediately on `JobAcquire.Busy`.
-priv fn libllvm_dispatch_workers(wanted: u64, pool_active: bool, pool_cap: u64, pool_busy: bool) -> u64 {
-    if wanted <= 1u64 || pool_busy { return 1u64 }
+/// Effective worker count after opening the jobserver pool: stays `1` when `wanted <= 1`, and caps
+/// queued helpers at `pool_cap` when `pool_active` so at most one worker per pool slot is forked.
+/// Contention at entry does not clamp the batch to `1`: worker 0 runs immediately on its implicit
+/// self-token while helpers wait in [[libllvm_wait_for_slot]] for slots freed mid-batch.
+priv fn libllvm_dispatch_workers(wanted: u64, pool_active: bool, pool_cap: u64) -> u64 {
+    if wanted <= 1u64 { return 1u64 }
     if !pool_active { return wanted }
     if pool_cap <= 1u64 { 1u64 } else if pool_cap < wanted { pool_cap } else { wanted }
+}
+
+/// Outcome of [[libllvm_wait_for_slot]] for a helper worker before it steals tiles.
+@derive(Copy)
+priv enum LibllvmSlotWait {
+    /// Acquired an owned jobserver slot descriptor (`>= 0`; caller releases on exit).
+    Acquired { fd: i32 }
+    /// Jobserver locking is inactive or unsupported; proceed without a slot descriptor.
+    Unbounded
+    /// All tiles were claimed (or worker 0 exited) before a slot became free.
+    Done
+}
+
+/// Acquires one jobserver slot for a helper worker, retrying with bounded exponential backoff
+/// (`LIBLLVM_JOBSERVER_RETRY_MIN_NS`..=`LIBLLVM_JOBSERVER_RETRY_MAX_NS`) while unclaimed tiles
+/// remain. Parks on `drained` so claiming the last tile (or worker 0 exiting) wakes every parked
+/// helper immediately without waiting out the current backoff interval.
+priv fn libllvm_wait_for_slot(
+    pool: blood.drive_core.JobPool,
+    next: std.sync.Atomic<u64>,
+    total: u64,
+    drained: std.sync.WaitFlag,
+) -> LibllvmSlotWait {
+    let delay_ns: u64 = LIBLLVM_JOBSERVER_RETRY_MIN_NS
+    loop {
+        if drained.is_set() || std.sync.Atomic.load(next, std.sync.Ordering.Acquire) >= total {
+            return .Done
+        }
+        match provide { std.os.Libc } { blood.drive_core.jobserver_try_acquire_fd(pool) } {
+            .Acquired { fd } => return .Acquired { fd }
+            .Unsupported => return .Unbounded
+            .Busy => {
+                if std.os.target() is .Wasm || drained.wait_timeout(delay_ns) {
+                    return .Done
+                }
+                let doubled = delay_ns * 2u64
+                delay_ns = if doubled > LIBLLVM_JOBSERVER_RETRY_MAX_NS {
+                    LIBLLVM_JOBSERVER_RETRY_MAX_NS
+                } else {
+                    doubled
+                }
+            }
+        }
+    }
 }
 
 /// Zero-copy parallel in-memory compilation for `units[unit_indices[k]]` at `levels[k]` (the level
@@ -438,24 +489,26 @@ priv fn libllvm_compile_units_tiered(l: Llvm, units: [EmittedUnit], unit_indices
     let js_pool = provide { std.os.Libc } { blood.drive_core.jobserver_open(LIBLLVM_JOBSERVER_GIB_PER_WORKER) }
     defer { provide { std.os.Libc } { blood.drive_core.jobserver_close(js_pool) } }
     // Worker 0 claims one slot up front (or runs on the implicit self-token when contended or
-    // unsupported); helpers `1..workers` acquire lazily inside `compile_tiles` only once a carrier
-    // starts running and tiles remain, so queued tasks never hold idle `flock` descriptors.
+    // unsupported, retrying non-blockingly between tiles once a slot frees); helpers `1..workers`
+    // acquire lazily inside `compile_tiles` (retrying with bounded backoff while tiles remain) so
+    // queued tasks never hold idle `flock` descriptors and transient entry contention does not pin
+    // the entire batch to one worker.
     let self_fd: i32 = -1i32
-    let pool_busy: bool = false
     let pool_active: bool = js_pool.active
     if pool_active {
         match provide { std.os.Libc } { blood.drive_core.jobserver_try_acquire_fd(js_pool) } {
             .Acquired { fd } => { self_fd = fd }
-            .Busy => { pool_busy = true }
+            .Busy => ()
             .Unsupported => { pool_active = false }
         }
     }
-    let workers: u64 = libllvm_dispatch_workers(wanted, pool_active, js_pool.cap, pool_busy)
+    let workers: u64 = libllvm_dispatch_workers(wanted, pool_active, js_pool.cap)
     let js_dir_fd: i32 = js_pool.dir_fd
-    let js_cap: u64 = js_pool.cap
+    let js_cap: u64 = if pool_active { js_pool.cap } else { 0u64 }
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let drained: std.sync.WaitFlag = std.sync.WaitFlag.new()
     let parts: Vec<(Vec<(u64, LlvmEmitResult)>, Vec<LibllvmTileTrace>)> = if workers <= 1u64 {
-        [l.compile_tiles(units, unit_indices, levels, order.view_of(), next, self_fd, false, -1i32, 0u64, worker_o, trace)]
+        [l.compile_tiles(units, unit_indices, levels, order.view_of(), next, drained, self_fd, false, -1i32, 0u64, worker_o, trace)]
     } else {
         provide { std.tasks.Tasks = std.tasks.PoolTasks } {
             // `run_workers` avoids `par_map`'s chunk clamp so all `workers - 1` helpers are
@@ -464,13 +517,14 @@ priv fn libllvm_compile_units_tiered(l: Llvm, units: [EmittedUnit], unit_indices
             // acquisition keeps unstarted helpers from holding jobserver locks.
             std.tasks.run_workers(workers, |k: u64| -> (Vec<(u64, LlvmEmitResult)>, Vec<LibllvmTileTrace>) {
                 if k == 0u64 {
-                    l.compile_tiles(units, unit_indices, levels, order.view_of(), next, self_fd, false, -1i32, 0u64, worker_o, trace)
+                    l.compile_tiles(units, unit_indices, levels, order.view_of(), next, drained, self_fd, false, js_dir_fd, js_cap, worker_o, trace)
                 } else {
-                    l.compile_tiles(units, unit_indices, levels, order.view_of(), next, -1i32, true, js_dir_fd, if pool_active { js_cap } else { 0u64 }, worker_o, trace)
+                    l.compile_tiles(units, unit_indices, levels, order.view_of(), next, drained, -1i32, true, js_dir_fd, js_cap, worker_o, trace)
                 }
             })
         }
     }
+    std.sync.WaitFlag.close(move drained)
     let _ = std.sync.Atomic.into_inner(move next)
     let placed = Map.new<u64, LlvmEmitResult>()
     let traced: Vec<LibllvmTileTrace> = []
@@ -586,24 +640,29 @@ priv fn libllvm_trace_first_hot(ir: str) -> str {
 ///
 /// Under `trace` each compiled tile also leaves a [[LibllvmTileTrace]] row; otherwise the second
 /// vector stays empty and no clock is read.
-priv fn Llvm.compile_tiles(l: Llvm, units: [EmittedUnit], unit_indices: [u64], levels: [i32], order: [u64], next: std.sync.Atomic<u64>, slot_fd: i32, is_helper: bool, js_dir_fd: i32, js_cap: u64, o: ObjOptions, trace: bool) -> (Vec<(u64, LlvmEmitResult)>, Vec<LibllvmTileTrace>) {
+priv fn Llvm.compile_tiles(l: Llvm, units: [EmittedUnit], unit_indices: [u64], levels: [i32], order: [u64], next: std.sync.Atomic<u64>, drained: std.sync.WaitFlag, slot_fd: i32, is_helper: bool, js_dir_fd: i32, js_cap: u64, o: ObjOptions, trace: bool) -> (Vec<(u64, LlvmEmitResult)>, Vec<LibllvmTileTrace>) {
     // Release this worker's cross-process slot the moment it runs out of tiles so sibling builds
-    // can reclaim capacity mid-batch before trailing stragglers finish.
+    // can reclaim capacity mid-batch before trailing stragglers finish. Worker 0 also signals
+    // `drained` on exit so parked helpers cannot block `run_workers` if worker 0 unwinds early.
     let owned_fd: i32 = slot_fd
     defer {
+        if !is_helper { drained.notify_all() }
         if owned_fd >= 0i32 { provide { std.os.Libc } { blood.drive_core.jobserver_release_fd(owned_fd) } }
     }
     if is_helper {
-        if std.sync.Atomic.load(next, std.sync.Ordering.Acquire) >= order.len { return ([], []) }
+        if drained.is_set() || std.sync.Atomic.load(next, std.sync.Ordering.Acquire) >= order.len {
+            return ([], [])
+        }
         if js_cap > 0u64 && js_dir_fd >= 0i32 {
             let pool = blood.drive_core.JobPool { dir_fd: js_dir_fd, cap: js_cap, active: true }
-            match provide { std.os.Libc } { blood.drive_core.jobserver_try_acquire_fd(pool) } {
+            match libllvm_wait_for_slot(pool, next, order.len, drained) {
                 .Acquired { fd } => { owned_fd = fd }
-                .Busy => return ([], [])
-                .Unsupported => ()
+                .Unbounded => ()
+                .Done => return ([], [])
             }
         }
     }
+    let claim_self: bool = !is_helper && owned_fd < 0i32 && js_cap > 0u64 && js_dir_fd >= 0i32
     let out: Vec<(u64, LlvmEmitResult)> = []
     let traced: Vec<LibllvmTileTrace> = []
     let tms: Vec<u64> = Vec.filled(LIBLLVM_LEVEL_SLOTS, 0u64)
@@ -611,7 +670,22 @@ priv fn Llvm.compile_tiles(l: Llvm, units: [EmittedUnit], unit_indices: [u64], l
     provide { LlvmC } {
         loop {
             let seq = std.sync.Atomic.fetch_add(next, 1u64, std.sync.Ordering.AcqRel)
-            if seq >= order.len { break }
+            if seq >= order.len {
+                drained.notify_all()
+                break
+            }
+            if seq + 1u64 == order.len { drained.notify_all() }
+            if claim_self && seq > 0u64 {
+                let pool = blood.drive_core.JobPool { dir_fd: js_dir_fd, cap: js_cap, active: true }
+                match provide { std.os.Libc } { blood.drive_core.jobserver_try_acquire_fd(pool) } {
+                    .Acquired { fd } => {
+                        owned_fd = fd
+                        claim_self = false
+                    }
+                    .Unsupported => { claim_self = false }
+                    .Busy => ()
+                }
+            }
             let pos = order[seq]
             let level = levels[pos]
             let li = libllvm_level_slot(level)
