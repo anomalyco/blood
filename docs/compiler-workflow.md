@@ -28,7 +28,7 @@ blood load --stage-only .
    ```
 
 2. Run `blood check PATH` and `blood lint PATH` on what you changed. `blood lint --fix --dry-run`
-   shows the fixes it can make for you, and `blood-dev ci ratchet-diff --ratchet lint` compares findings with a base
+   previews fixes; `blood-dev ci ratchet-diff --ratchet lint` compares findings to a base
    commit.
 3. If you touched the driver, code generation, linking or the runtime, build the compiler and try it:
 
@@ -78,7 +78,7 @@ blood load --stage-only .
 | `--lto`, `--pgo` | Tune a release build |
 | `--asan`, `--tsan`, `--ubsan` | One sanitizer at a time. `--ubsan` covers only C and Objective-C sources; Blood checks its own arithmetic and bounds |
 | `--symbols` | Keep symbols. ELF and Mach-O builds include source lines, arguments, locals and struct fields where available. ELF builds get a build ID. On a Mac, programs and dynamic libraries for Apple systems also get `OUT.dSYM` if `dsymutil` works |
-| `--emit cdylib`, `--emit staticlib` | A library for C. `--emit-header PATH` writes its header, `--rt-prefix NAME` renames the runtime's own exports |
+| `--emit cdylib`, `--emit staticlib` | C library. `--emit-header PATH` writes its header; non-`blood` `--rt-prefix NAME` renames runtime hooks and hides `staticlib` internals |
 | `--emit dylib` | An image to hot-reload. `--state-type TYPE` records the layout of the state it keeps |
 | `--emit ir` | LLVM IR and a script that builds it with Clang alone |
 | `--target TRIPLE` | Build for another platform ([supported targets](targets.md)) |
