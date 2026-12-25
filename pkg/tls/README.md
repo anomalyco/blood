@@ -32,14 +32,19 @@ The client checks chain, trust store, time and SAN DNS/IP; common names never es
 optional or required client certificate with `ClientAuth`; `TlsServer.handshake_at` supplies the
 validation time. Client authentication without a timestamp fails before emitting output. Client
 Certificate flights are size-checked and fragmented at the TLS record limit, and failed signing
-rolls back the flight. Client keys are shared by `ClientIdentity.share` and wiped on the last drop.
+rolls back the flight. `ClientIdentity.new` and `ClientIdentity.from_pem` validate the chain and key
+upfront. Client keys are shared by `ClientIdentity.share`; each explicit `ClientIdentity.wipe`
+releases one handle and the last release zeroizes the key.
 
-`ClientConfig` is linear when it carries an identity. Consume it with `TlsHandshake.client` or
-`Client.from_config`, or release it with `ClientConfig.wipe`. The `tls.io` timestamped constructors
-are `server_at` and `server_manual_at`; `server` and `server_manual` are the non-mTLS constructors
-and fail closed when client authentication is configured without a timestamp.
+`ClientConfig` is unconditionally linear, even without an identity. Consume it with
+`TlsHandshake.client` or `Client.from_config`, or release it with `ClientConfig.wipe`. The `tls.io`
+timestamped constructors are `server_at` and `server_manual_at`; `server` and `server_manual` are
+the non-mTLS constructors and fail closed when client authentication is configured without a
+timestamp. `http.accept_tls` and `BoundServer.run_tls` still use the non-timestamped constructors;
+client-auth wiring for those HTTP entry points is separate.
 
-TLS 1.3 only; NewSessionTicket is parsed and discarded. No resumption, 0-RTT or OCSP/CRL checking.
+TLS 1.3 only; NewSessionTicket is parsed and discarded. No resumption, 0-RTT, OCSP/CRL checking,
+`certificate_authorities`, or post-handshake client authentication.
 
 ## Using it
 
