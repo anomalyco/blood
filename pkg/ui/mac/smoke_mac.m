@@ -296,6 +296,8 @@ extern uint32_t ui_metal_test_cached_fallback_count(UiMetal *);
 extern bool ui_metal_test_atlas_overflowed(UiMetal *);
 extern void ui_metal_test_set_fail_large_glyph_alloc(UiMetal *, bool);
 extern uint32_t ui_metal_test_large_glyph_alloc_attempts(UiMetal *);
+extern void ui_metal_test_set_fail_glyph_stage(UiMetal *, bool);
+extern uint32_t ui_metal_test_glyph_stage_attempts(UiMetal *);
 extern uint64_t ui_metal_test_instance_grows(UiMetal *);
 extern bool ui_metal_test_used_metallib(UiMetal *);
 extern uint32_t ui_metal_test_pipeline_count(UiMetal *);
@@ -2838,6 +2840,34 @@ static bool verify_large_glyphs(const char *png) {
            oom_ok ? "ok" : "FAILED", oom_small_ink, oom_box_ink, oom_rec_ink);
     ok = ok && oom_ok;
     free(oom_img.px); free(oom_rec.px);
+    ui_metal_destroy(m);
+    // Failed atlas staging still charges the per-frame raster budget so repeated staging OOM stops
+    // rasterizing after the budget instead of rasterizing every uncached shelf glyph in the frame.
+    m = ui_metal_create(NULL, 400, 80, 2, true);
+    if (!m) return false;
+    const uint8_t stage_text[] = "abcdefghij";
+    TextRun stage_runs[10];
+    for (uint32_t i = 0; i < 10; i++) {
+        stage_runs[i] = run((float)(8u + i * 32u), 8, 28, 40, i, 1, 16, 0);
+    }
+    ui_metal_test_set_glyph_budget(m, 2u, 1uLL, true);
+    ui_metal_test_set_fail_glyph_stage(m, true);
+    Png stage_img = {0}, stage_rec = {0};
+    bool stage_ok = glyph_frame(m, stage_runs, 10, stage_text, 10, png, &stage_img);
+    uint32_t stage_attempts = ui_metal_test_glyph_stage_attempts(m);
+    stage_ok = stage_ok && stage_attempts == 2u &&
+               ui_metal_test_glyph_budget_short(m) &&
+               ui_metal_test_cached_fallback_count(m) == 0u;
+    ui_metal_test_set_fail_glyph_stage(m, false);
+    ui_metal_test_set_glyph_budget(m, 0u, 0uLL, false);
+    bool stage_recovered = glyph_frame(m, stage_runs, 10, stage_text, 10, png, &stage_rec);
+    size_t stage_rec_ink = stage_recovered ? lit(&stage_rec, 0, 0, 400, 80) : 0;
+    stage_ok = stage_ok && stage_recovered && stage_rec_ink > 200u &&
+               ui_metal_test_cached_fallback_count(m) == 0u;
+    printf("large_glyphs: stage_fail=%s attempts=%u rec_ink=%zu\n",
+           stage_ok ? "ok" : "FAILED", stage_attempts, stage_rec_ink);
+    ok = ok && stage_ok;
+    free(stage_img.px); free(stage_rec.px);
     ui_metal_destroy(m);
 #endif
 

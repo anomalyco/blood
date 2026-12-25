@@ -451,6 +451,8 @@ struct UiMetal {
     bool                       test_glyph_budget_force;
     bool                       test_fail_large_glyph_alloc;
     uint32_t                   test_large_glyph_alloc_attempts;
+    bool                       test_fail_glyph_stage;
+    uint32_t                   test_glyph_stage_attempts;
     uint64_t                   test_drop_retry_base_ns;
     uint64_t                   test_frame_wait_ns;
 #endif
@@ -2243,6 +2245,12 @@ void ui_metal_test_set_fail_large_glyph_alloc(UiMetal *m, bool fail) {
 uint32_t ui_metal_test_large_glyph_alloc_attempts(UiMetal *m) {
     return m ? m->test_large_glyph_alloc_attempts : 0u;
 }
+void ui_metal_test_set_fail_glyph_stage(UiMetal *m, bool fail) {
+    if (m) m->test_fail_glyph_stage = fail;
+}
+uint32_t ui_metal_test_glyph_stage_attempts(UiMetal *m) {
+    return m ? m->test_glyph_stage_attempts : 0u;
+}
 uint64_t ui_metal_test_frame_builds(UiMetal *m) { return m->txb_frame_builds; }
 uint64_t ui_metal_test_label_builds(UiMetal *m) { return m->label_builds; }
 uint64_t ui_metal_test_label_trunc_builds(UiMetal *m) { return m->label_trunc_builds; }
@@ -2579,6 +2587,10 @@ static void release_idle_buffer(id<MTLBuffer> __strong *buf, bool gpu_idle) {
 
 // Reserves 4-byte-aligned staging bytes in the current (GPU-idle) ring slot's glyph_stage buffer.
 static bool glyph_stage_reserve(UiMetal *m, uint16_t w, uint16_t h, uint32_t bpp, uint32_t *out_off) {
+#ifdef UI_METAL_TEST
+    m->test_glyph_stage_attempts++;
+    if (m->test_fail_glyph_stage) return false;
+#endif
     uint32_t ri = m->ring_ix;
     uint32_t off = (m->glyph_stage_used + 3u) & ~3u;
     size_t bytes = (size_t)w * (size_t)h * (size_t)bpp;
@@ -2807,7 +2819,10 @@ miss:;
         }
         // Bound dedicated texture allocation failures to one attempt per frame so persistent OOM
         // neither re-rasterizes every occurrence nor spins an immediate budget-short redraw loop.
-        if (m->dedicated_alloc_fail_frame == m->glyph_frame_seq) return glyph_fallback(m);
+        if (m->dedicated_alloc_fail_frame == m->glyph_frame_seq) {
+            if (!was_large) m->atlas_overflowed = true;
+            return glyph_fallback(m);
+        }
     }
     CGContextRef ctx = NULL;
     uint32_t scratch_h = 0u;
@@ -2852,6 +2867,8 @@ miss:;
         uint64_t raster_t1 = now_ns(m);
         uint64_t dt = raster_t1 >= raster_t0 ? raster_t1 - raster_t0 : 0uLL;
         raster_dt = dt ? dt : 1uLL;
+        m->glyph_raster_ns += raster_dt;
+        m->glyph_raster_n++;
     }
 
     // Trim exact-zero outer rasterization padding so GlyphInst bounds match actual ink (glyph_fs
@@ -2860,10 +2877,6 @@ miss:;
     int trim_t = 0, trim_b = gh, trim_l = 0, trim_r = gw;
     while (trim_t < trim_b && !glyph_row_has_ink(scratch + (size_t)trim_t * scratch_stride, gw, bpp)) trim_t++;
     if (trim_t == trim_b) {
-        if (m->glyph_budget_active) {
-            m->glyph_raster_ns += raster_dt;
-            m->glyph_raster_n++;
-        }
         m->glyph_map[idx] = (AtlasEntry){ .key = key, .used = true };
         return &m->glyph_map[idx];
     }
@@ -2899,6 +2912,13 @@ miss:;
 #endif
         if (!tex) {
             m->dedicated_alloc_fail_frame = m->glyph_frame_seq;
+            if (!was_large) m->atlas_overflowed = true;
+            // Refund only this single bounded attempt so persistent dedicated-texture OOM cannot
+            // trip glyph_budget_short and spin an immediate redraw without forward progress.
+            if (m->glyph_budget_active) {
+                m->glyph_raster_ns -= raster_dt;
+                m->glyph_raster_n--;
+            }
             goto fallback;
         }
         [tex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)gw, (NSUInteger)gh) mipmapLevel:0 withBytes:src bytesPerRow:scratch_stride];
@@ -2932,12 +2952,6 @@ miss:;
             m->shelf_h = next_sh;
             texture = 0u;
         }
-    }
-    // Charge the per-frame raster budget only once the glyph is committed to glyph_map so a
-    // failed post-raster allocation cannot trigger glyph_budget_short without forward progress.
-    if (m->glyph_budget_active) {
-        m->glyph_raster_ns += raster_dt;
-        m->glyph_raster_n++;
     }
 #ifdef UI_METAL_TEST
     m->glyph_uploads++;
