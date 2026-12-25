@@ -1,13 +1,15 @@
-/// Dynamic backstop for recursive delegating `provide` cycles invisible to `Phase.Access` SCCs
-/// (higher-order `Callee.Op` re-entry on `Evidence.Bound` receivers and multi-service layers).
+/// Dynamic backstop for recursive delegating `provide` cycles during instantiation (including
+/// higher-order `Callee.Op` re-entry on `Evidence.Bound` receivers and multi-service layers).
 ///
-/// Inspects `InstRequest` parameters only when the same `DefId` repeats at least
-/// `PROVIDER_GROWTH_LIMIT` times with distinct specializations along a discovery-tree ancestor
-/// chain, so normal builds incur zero extra `Reads` observations and no `UnitCall` wire change.
+/// Reads each specialized node's `InstRequest` from its discovery parent's tracked `.Parameters`
+/// output facet only when at least `PROVIDER_GROWTH_LIMIT` distinct same-`DefId` specializations
+/// appear along a discovery-tree ancestor chain, so shorter chains incur zero extra `Reads`
+/// observations and `UnitCall` needs no wire change.
 namespace blood.query
 
 /// Strict proper-subtree embeddings of one service-need slot along an ancestor chain before
-/// stopping instantiation (5 distinct specializations of the same `(def, op)`).
+/// stopping instantiation (5 distinct specializations sharing `(def, op)`, type arguments,
+/// non-need bounds, and outer provider `DefSubject`s).
 priv const PROVIDER_GROWTH_LIMIT: u64 = 4
 
 /// Nearest matching same-`DefId` ancestors inspected for one candidate edge.
@@ -16,9 +18,19 @@ priv const MAX_PROVIDER_ANCESTORS: u64 = 32
 /// Maximum parent hops walked when scanning a discovery-tree ancestor chain.
 priv const MAX_PROVIDER_WALK: u64 = 4096
 
-/// Depth and step bounds for structural `ClosedImpl` / `TyNode` equality across two keys.
+/// Depth and step bounds for memoized `ClosedImpl` / `TyNode` equality across two keys.
+/// `MAX_PROVIDER_TY_DEPTH` matches `CLOSE_TYPE_MAX_DEPTH` in `compiler/link/instances.blood`.
 priv const MAX_PROVIDER_CMP_DEPTH: u64 = 64
+priv const MAX_PROVIDER_TY_DEPTH: u64 = 256
 priv const MAX_PROVIDER_CMP_STEPS: u64 = 4096
+
+/// Memo table for one `(a, b)` `CanonInstKey` pair. Stores only definitive answers (never
+/// depth- or step-budget cutoffs) so deduplicated diamond DAGs compare in linear steps.
+priv struct CmpMemo {
+    priv impls: Map<u64, bool> = Map.new()
+    priv tys: Map<u64, bool> = Map.new()
+    priv steps: u64 = MAX_PROVIDER_CMP_STEPS
+}
 
 priv fn provider_cycle_reason() -> str {
     let head = "recursive call wraps an outer service provider in a delegating `provide`,"
@@ -27,26 +39,34 @@ priv fn provider_cycle_reason() -> str {
     "$head $tail $hint"
 }
 
-priv fn decode_inst_request_key(bytes: [u8]) -> Option<blood.link.CanonInstKey> from {} {
-    let .Ok(req) = try decode_answer<InstRequest>(bytes) else { return .None }
+/// Verifies `inst_memo_of(bytes) == memo`, decodes `InstRequest`, and returns its `CanonInstKey`
+/// unless the request is a lifted callback.
+priv fn decode_inst_request_key(
+    bytes: [u8],
+    memo: blood_core.ContentDigest,
+) -> Option<blood.link.CanonInstKey> fails { blood_core.ReadFault } {
+    if inst_memo_of(bytes) != memo { fail blood_core.ReadFault.Inconsistent }
+    let req = decode_answer<InstRequest>(bytes)?
     if req.lifted is .Some { return .None }
     .Some(move req.key)
 }
 
-/// Reads a specialization's `CanonInstKey` if recorded in the current wave's parameters.
-/// Returns `.None` when absent (for example, an ancestor whose `.Calls` was restored on a warm
-/// wave without re-running `Phase.Instance`) or when the request is a lifted callback.
+/// Reads a specialization's `CanonInstKey` from its discovery parent's tracked `.Parameters`
+/// facet (always emitted by `stage_inst` for every specialized `UnitCall`), keeping verdicts
+/// independent of warm-wave `wave.parameters` residency.
 priv fn read_inst_request_key<R: blood_core.Reads>(
     mut ctx: R,
+    parent: blood_core.Product,
     id: blood_core.DefId,
     memo: blood_core.ContentDigest,
 ) -> Option<blood.link.CanonInstKey> fails { blood_core.ReadFault } {
-    let key = inst_key(.Member(id), memo)
-    let .Some(answer) = blood_core.Reads.observe(mut ctx, .Input(key))? else { return .None }
-    let .Ready(bytes) = answer else { fail blood_core.ReadFault.Inconsistent }
-    let req = decode_answer<InstRequest>(bytes.view_of())?
-    if req.lifted is .Some { return .None }
-    .Some(move req.key)
+    let raw = required(mut ctx, .Output(output_key(parent, .Parameters)))?
+    let entries = decode_answer<Vec<(blood_core.InputKey, Vec<u8>)>>(raw.view_of())?
+    let want = inst_key(.Member(id), memo)
+    for (key, bytes) in entries {
+        if key == want { return decode_inst_request_key(bytes.view_of(), memo)? }
+    }
+    fail blood_core.ReadFault.Inconsistent
 }
 
 priv fn closed_path_same(
@@ -81,71 +101,101 @@ priv fn closed_ty_kids_same(
     bt: blood.TyId,
     count: u64,
     depth: u64,
-    mut steps: u64,
-) -> bool {
+    mut memo: CmpMemo,
+) -> Option<bool> {
     for i in 0..count {
         let ak = blood.ty_kid(a.types, at, i)
         let bk = blood.ty_kid(b.types, bt, i)
-        if !closed_ty_same(a, ak, b, bk, depth, mut steps) { return false }
+        let .Some(same) = closed_ty_same(a, ak, b, bk, depth, mut memo) else { return .None }
+        if !same { return .Some(false) }
     }
-    true
+    .Some(true)
 }
 
+/// Returns `.Some(eq)` when decided within `MAX_PROVIDER_TY_DEPTH` and `memo.steps`, else `.None`.
 priv fn closed_ty_same(
     a: blood.link.CanonInstKey,
     at: blood.TyId,
     b: blood.link.CanonInstKey,
     bt: blood.TyId,
     depth: u64,
-    mut steps: u64,
-) -> bool {
-    if depth > MAX_PROVIDER_CMP_DEPTH || steps == 0 { return false }
-    steps -= 1
+    mut memo: CmpMemo,
+) -> Option<bool> {
+    let key = (blood.Ordinal.index(at) << 32) | blood.Ordinal.index(bt)
+    if memo.tys.get_cloned(key) is .Some(ans) { return .Some(ans) }
+    if depth > MAX_PROVIDER_TY_DEPTH || memo.steps == 0 { return .None }
+    memo.steps -= 1
     let next = depth + 1
-    match blood.ty_step(a.types, at, b.types, bt, .Exact) {
-        .Differ => false
-        .Same => true
-        .Kid { left, right, .. } => closed_ty_same(a, left, b, right, next, mut steps)
-        .Kids { count } => closed_ty_kids_same(a, at, b, bt, count, next, mut steps)
+    let res: Option<bool> = match blood.ty_step(a.types, at, b.types, bt, .Exact) {
+        .Differ => .Some(false)
+        .Same => .Some(true)
+        .Kid { left, right, .. } => closed_ty_same(a, left, b, right, next, mut memo)
+        .Kids { count } => closed_ty_kids_same(a, at, b, bt, count, next, mut memo)
         .Nominal { count } => {
-            closed_nominal_same(a, at, b, bt)
-                && closed_ty_kids_same(a, at, b, bt, count, next, mut steps)
+            if !closed_nominal_same(a, at, b, bt) { .Some(false) }
+            else { closed_ty_kids_same(a, at, b, bt, count, next, mut memo) }
         }
     }
+    if res is .Some(ans) { memo.tys.insert(key, ans) }
+    res
 }
 
+priv fn closed_impl_root_same(
+    a: blood.link.CanonInstKey,
+    ai: u32,
+    b: blood.link.CanonInstKey,
+    bi: u32,
+) -> bool {
+    let ax = ai.to_u64()
+    let bx = bi.to_u64()
+    if ax >= a.impls.len() || bx >= b.impls.len() { return false }
+    let ad = a.impls[ax].def.to_u64()
+    let bd = b.impls[bx].def.to_u64()
+    ad < a.defs.len() && bd < b.defs.len() && a.defs[ad] == b.defs[bd]
+}
+
+/// Returns `.Some(eq)` when decided within `MAX_PROVIDER_CMP_DEPTH` and `memo.steps`, else `.None`.
 priv fn closed_impl_same(
     a: blood.link.CanonInstKey,
     ai: u32,
     b: blood.link.CanonInstKey,
     bi: u32,
     depth: u64,
-    mut steps: u64,
-) -> bool {
-    if depth > MAX_PROVIDER_CMP_DEPTH || steps == 0 { return false }
-    steps -= 1
+    mut memo: CmpMemo,
+) -> Option<bool> {
     let ax = ai.to_u64()
     let bx = bi.to_u64()
-    if ax >= a.impls.len() || bx >= b.impls.len() { return false }
-    let ad = a.impls[ax].def.to_u64()
-    let bd = b.impls[bx].def.to_u64()
-    if ad >= a.defs.len() || bd >= b.defs.len() || a.defs[ad] != b.defs[bd] { return false }
-    if a.impls[ax].args.len() != b.impls[bx].args.len()
+    let key = (ax << 32) | bx
+    if memo.impls.get_cloned(key) is .Some(ans) { return .Some(ans) }
+    if depth > MAX_PROVIDER_CMP_DEPTH || memo.steps == 0 { return .None }
+    memo.steps -= 1
+    if !closed_impl_root_same(a, ai, b, bi)
+        || a.impls[ax].args.len() != b.impls[bx].args.len()
         || a.impls[ax].inner.len() != b.impls[bx].inner.len() {
-        return false
+        memo.impls.insert(key, false)
+        return .Some(false)
+    }
+    for i in 0..a.impls[ax].args.len() {
+        let .Some(same) = closed_ty_same(
+            a, a.impls[ax].args[i], b, b.impls[bx].args[i], 0, mut memo,
+        ) else { return .None }
+        if !same {
+            memo.impls.insert(key, false)
+            return .Some(false)
+        }
     }
     let next = depth + 1
-    for i in 0..a.impls[ax].args.len() {
-        if !closed_ty_same(a, a.impls[ax].args[i], b, b.impls[bx].args[i], next, mut steps) {
-            return false
-        }
-    }
     for i in 0..a.impls[ax].inner.len() {
-        if !closed_impl_same(a, a.impls[ax].inner[i], b, b.impls[bx].inner[i], next, mut steps) {
-            return false
+        let .Some(same) = closed_impl_same(
+            a, a.impls[ax].inner[i], b, b.impls[bx].inner[i], next, mut memo,
+        ) else { return .None }
+        if !same {
+            memo.impls.insert(key, false)
+            return .Some(false)
         }
     }
-    true
+    memo.impls.insert(key, true)
+    .Some(true)
 }
 
 /// Whether `sub`'s proof rooted at `si` equals a strict descendant of `sup`'s proof rooted at `pi`.
@@ -154,28 +204,80 @@ priv fn closed_impl_strict_sub(
     si: u32,
     sup: blood.link.CanonInstKey,
     pi: u32,
+    mut memo: CmpMemo,
 ) -> bool {
     let px = pi.to_u64()
     if px >= sup.impls.len() || si.to_u64() >= sub.impls.len() { return false }
     let seen = Vec.filled(sup.impls.len(), false)
     let work: Vec<u32> = []
     for child in sup.impls[px].inner { work.push(child) }
-    let steps = MAX_PROVIDER_CMP_STEPS
     loop {
         let ci = work.pop() ?? break
         let cx = ci.to_u64()
         if cx >= sup.impls.len() || seen[cx] { continue }
         seen[cx] = true
-        if closed_impl_same(sub, si, sup, ci, 0, mut steps) { return true }
-        if steps == 0 { return false }
+        if closed_impl_same(sub, si, sup, ci, 0, mut memo) == .Some(true) { return true }
+        if memo.steps == 0 { return false }
         for child in sup.impls[cx].inner { work.push(child) }
     }
     false
 }
 
+/// True when `a` matches `b` on `(def, op)`, every type argument and non-need bound proof, and
+/// the outer root `DefSubject` of every service-need proof in `bounds[args.len()..]`.
+priv fn provider_shape_matches(a: blood.link.CanonInstKey, b: blood.link.CanonInstKey) -> bool {
+    let first_need = b.args.len()
+    if a.def != b.def || a.op != b.op
+        || a.args.len() != first_need || a.bounds.len() != b.bounds.len() {
+        return false
+    }
+    for s in first_need..b.bounds.len() {
+        if a.bounds[s].len() != b.bounds[s].len() { return false }
+        for k in 0..b.bounds[s].len() {
+            if !closed_impl_root_same(a, a.bounds[s][k], b, b.bounds[s][k]) { return false }
+        }
+    }
+    let memo = CmpMemo {}
+    for i in 0..first_need {
+        if closed_ty_same(a, a.args[i], b, b.args[i], 0, mut memo) != .Some(true) { return false }
+        if a.bounds[i].len() != b.bounds[i].len() { return false }
+        for k in 0..b.bounds[i].len() {
+            if closed_impl_same(a, a.bounds[i][k], b, b.bounds[i][k], 0, mut memo) != .Some(true) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// True when `sub` strictly embeds into `sup` on `slot` and equals or strictly embeds into `sup`
+/// on every other service-need slot (both already passed `provider_shape_matches` with `child`).
+priv fn provider_step_grows(
+    sub: blood.link.CanonInstKey,
+    sup: blood.link.CanonInstKey,
+    slot: u64,
+) -> bool {
+    let memo = CmpMemo {}
+    if !closed_impl_strict_sub(sub, sub.bounds[slot][0], sup, sup.bounds[slot][0], mut memo) {
+        return false
+    }
+    for s in sup.args.len()..sup.bounds.len() {
+        if s == slot { continue }
+        for k in 0..sup.bounds[s].len() {
+            let si = sub.bounds[s][k]
+            let pi = sup.bounds[s][k]
+            let same = closed_impl_same(sub, si, sup, pi, 0, mut memo) == .Some(true)
+            if !same && !closed_impl_strict_sub(sub, si, sup, pi, mut memo) { return false }
+        }
+    }
+    true
+}
+
 /// Whether `ancestors` (ordered nearest-first) contains a chain of `PROVIDER_GROWTH_LIMIT` strict
-/// proper-subtree embeddings ending at `child` on one service-need slot of the same `(def, op)`.
-/// Across all `CanonInstKey` producers, `bounds[args.len()..]` holds exclusively service needs.
+/// proper-subtree embeddings ending at `child` on one service-need slot while keeping `(def, op)`,
+/// `args`, non-need `bounds`, and every service-need root `DefSubject` fixed (and other
+/// service-need slots equal or growing). Across all `CanonInstKey` producers,
+/// `bounds[args.len()..]` holds exclusively service needs.
 priv fn provider_chain_grows(
     child: blood.link.CanonInstKey,
     ancestors: Vec<blood.link.CanonInstKey>,
@@ -184,31 +286,18 @@ priv fn provider_chain_grows(
     if child.bounds.len() <= first_need { return false }
     let matched: Vec<u64> = []
     for i in 0..ancestors.len() {
-        let a = ancestors[i]
-        if a.def == child.def && a.op == child.op
-            && a.args.len() == first_need && a.bounds.len() == child.bounds.len() {
-            matched.push(i)
-        }
+        if provider_shape_matches(ancestors[i], child) { matched.push(i) }
     }
     if matched.len() < PROVIDER_GROWTH_LIMIT { return false }
     for slot in first_need..child.bounds.len() {
         if child.bounds[slot].len() != 1 { continue }
-        let child_root = child.bounds[slot][0]
         let dp = Vec.filled(matched.len(), 0u64)
         for i in 0..matched.len() {
             let ai = matched[i]
-            if ancestors[ai].bounds[slot].len() != 1 { continue }
-            let a_root = ancestors[ai].bounds[slot][0]
-            let best: u64 = if closed_impl_strict_sub(ancestors[ai], a_root, child, child_root) {
-                1
-            } else {
-                0
-            }
+            let best: u64 = if provider_step_grows(ancestors[ai], child, slot) { 1 } else { 0 }
             for j in 0..i {
                 if dp[j] == 0 || dp[j] + 1 <= best { continue }
-                let aj = matched[j]
-                let j_root = ancestors[aj].bounds[slot][0]
-                if closed_impl_strict_sub(ancestors[ai], a_root, ancestors[aj], j_root) {
+                if provider_step_grows(ancestors[ai], ancestors[matched[j]], slot) {
                     best = dp[j] + 1
                 }
             }
@@ -220,8 +309,9 @@ priv fn provider_chain_grows(
 }
 
 /// Checks whether adding `child` beneath `reach.units[parent]` continues a growing provider chain.
-/// Reads `InstRequest` inputs only after at least `PROVIDER_GROWTH_LIMIT` distinct same-`DefId`
-/// specializations appear on the discovery-tree ancestor chain.
+/// Reads tracked parent `.Parameters` facets only after at least `PROVIDER_GROWTH_LIMIT` distinct
+/// same-`DefId` specializations appear on the discovery-tree ancestor chain, and stops after the
+/// child's own key when it has no service needs.
 priv fn reach_provider_grows<R: blood_core.Reads>(
     mut ctx: R,
     reach: Reach,
@@ -229,21 +319,33 @@ priv fn reach_provider_grows<R: blood_core.Reads>(
     child: DevKey,
 ) -> bool fails { blood_core.ReadFault } {
     let .Some(memo) = child.specialization else { return false }
-    let memos: Vec<blood_core.ContentDigest> = []
+    if parent >= reach.units.len() { return false }
+    let found: Vec<(u64, blood_core.ContentDigest)> = []
     let cur: Option<u64> = .Some(parent)
     let hops: u64 = 0
-    while cur is .Some(idx) && hops < MAX_PROVIDER_WALK && memos.len() < MAX_PROVIDER_ANCESTORS {
+    while cur is .Some(idx) && hops < MAX_PROVIDER_WALK && found.len() < MAX_PROVIDER_ANCESTORS {
         hops += 1
         if idx >= reach.units.len() { break }
+        let up: Option<u64> = if idx < reach.parents.len() { reach.parents[idx] } else { .None }
         let ak = reach.units[idx].key
-        if ak.id == child.id && ak.specialization is .Some(am) && am != memo { memos.push(am) }
-        cur = if idx < reach.parents.len() { reach.parents[idx] } else { .None }
+        if ak.id == child.id && ak.specialization is .Some(am) && am != memo && up is .Some(pi) {
+            found.push((pi, am))
+        }
+        cur = up
     }
-    if memos.len() < PROVIDER_GROWTH_LIMIT { return false }
-    let .Some(child_key) = read_inst_request_key(mut ctx, child.id, memo)? else { return false }
+    if found.len() < PROVIDER_GROWTH_LIMIT { return false }
+    let child_parent = reach.units[parent].key.instance()
+    let .Some(child_key) = read_inst_request_key(mut ctx, child_parent, child.id, memo)? else {
+        return false
+    }
+    if child_key.bounds.len() <= child_key.args.len() { return false }
     let ancestors: Vec<blood.link.CanonInstKey> = []
-    for am in memos {
-        if read_inst_request_key(mut ctx, child.id, am)? is .Some(ak) { ancestors.push(move ak) }
+    for (pi, am) in found {
+        if pi >= reach.units.len() { continue }
+        let ap = reach.units[pi].key.instance()
+        if read_inst_request_key(mut ctx, ap, child.id, am)? is .Some(ak) {
+            ancestors.push(move ak)
+        }
     }
     if ancestors.len() < PROVIDER_GROWTH_LIMIT { return false }
     provider_chain_grows(child_key, ancestors)
@@ -275,11 +377,16 @@ priv fn frontier_provider_grows(
     }
     if memos.len() < PROVIDER_GROWTH_LIMIT { return false }
     let .Some(raw) = wave.parameters.get_view(inst_key(child.subject, memo)) else { return false }
-    let .Some(child_key) = decode_inst_request_key(raw.view_of()) else { return false }
+    let .Ok(.Some(child_key)) = try decode_inst_request_key(raw.view_of(), memo) else {
+        return false
+    }
+    if child_key.bounds.len() <= child_key.args.len() { return false }
     let ancestors: Vec<blood.link.CanonInstKey> = []
     for am in memos {
         let .Some(araw) = wave.parameters.get_view(inst_key(child.subject, am)) else { continue }
-        if decode_inst_request_key(araw.view_of()) is .Some(ak) { ancestors.push(move ak) }
+        if (try decode_inst_request_key(araw.view_of(), am)) is .Ok(.Some(ak)) {
+            ancestors.push(move ak)
+        }
     }
     if ancestors.len() < PROVIDER_GROWTH_LIMIT { return false }
     provider_chain_grows(child_key, ancestors)
