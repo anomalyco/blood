@@ -1,7 +1,10 @@
 /// The `--cdylib` embedding contract: a host process Blood does not own `dlopen`s the library and
 /// calls its `@export` entry points from threads Blood never spawned. Two runtime guarantees make
-/// that safe. Both belong to `RtMode.Library` alone: a program owns its threads and traps to
-/// `_exit(101)`, and a `--dylib` borrows the host's runtime instead of carrying these.
+/// that safe. Keeping the arena across calls, the trap firewall, and the five host C entry points
+/// belong to `RtMode.Library` alone (a program traps to `_exit(101)`), while the thread-exit hook
+/// itself is shared with every native runtime-owning image ([[thread_exit_hook]]) so C-started
+/// threads calling a `@c_fn` also release their arena and buffer cache on exit. A `--dylib`
+/// borrows the host's runtime instead of carrying these.
 ///
 /// **A foreign thread keeps its arena.** The first `@export` a thread runs adopts this thread's
 /// `std.rt` block on its first allocation (`arena_slow` -> `arena_adopt`), and the wrapper then
@@ -10,9 +13,9 @@
 /// destructor (`_tlv_atexit` on Darwin, `FlsAlloc` on Windows), bound at that non-null
 /// `STATE_ARENA_BASE` store and on first buffer-cache initialization (the `RtTls` attach helpers
 /// listed in `is_buf_tls_attach_offset` in `compiler/llvm/llvm_rt_glue.blood`), runs
-/// `@__blood_arena_foreign_exit` when the foreign thread exits —
-/// even if the call later traps through a host jump buffer, never enters an arena, or exits its
-/// thread inside a C callback. A call that never allocates never touches the key.
+/// `@__blood_arena_foreign_exit` (and `std.rt.buf_flush`, when linked) when the foreign thread
+/// exits, even if the call later traps through a host jump buffer, never enters an arena, or exits
+/// its thread inside a C callback. A call that never allocates never touches the key.
 ///
 /// **A trap refuses one call instead of killing the host.** Every guarded `@export` / `@c_fn`
 /// wrapper opens its own `_setjmp` boundary, saves the one it found (an enclosing call's, or
@@ -49,6 +52,24 @@ namespace compiler;
 /// library traps with `unreachable` and has no host process.
 pub fn cdylib_firewall(mode: RtMode, target: LlvmTarget) -> bool {
     mode is RtMode.Library && !target_is_wasm(target)
+}
+
+/// Whether a target has a native thread-exit destructor hook that allocating code registers via
+/// `@__blood_arena_thread_attach`. `RtMode.Shared` calls the hook exported by its
+/// `RtMode.HostExport` host; Wasm has no host thread-exit destructor.
+priv fn thread_exit_attach(target: LlvmTarget) -> bool {
+    !target_is_wasm(target)
+}
+
+/// Native images that own a runtime unit emit the thread-exit hook so threads started outside
+/// Blood (a `--cdylib` host or C calling a `@c_fn` in a program) free their arena and flush their
+/// buffer cache on exit. `RtMode.Shared` borrows its host's runtime, and Wasm has no host
+/// thread-exit destructor.
+pub fn thread_exit_hook(mode: RtMode, target: LlvmTarget) -> bool {
+    thread_exit_attach(target) && match mode {
+        .Program | .Library | .HostExport | .Resident => true
+        .Shared => false
+    }
 }
 
 /// The `jmp_buf` every guarded `--cdylib` `@export` / `@c_fn` wrapper reserves (`signal_safe`
@@ -135,15 +156,29 @@ pub fn write_thread_arena_attach(mut out: str, link: str, target: LlvmTarget) {
     out.push("done:\n  ret void\n}\n\n")
 }
 
+/// Optional `std.rt.buf_flush` call line for thread-exit teardown and `blood_thread_leave`.
+priv fn buf_flush_call_ir(buf_flush: Option<UnitSym>) -> str {
+    match buf_flush {
+        .Some(bf) => "  call fastcc i8 ${bf.raw}()\n"
+        .None => ""
+    }
+}
+
 /// `@__blood_arena_thread_dtor`: the thread-exit hook the key calls. The exiting thread still owns
-/// its TLS, so this is `@__blood_arena_foreign_exit` — the one teardown that frees the overflow
-/// chain, the parked spares and the block. Darwin clears the registration mark once that is done, so
-/// a later exit hook that calls back into Blood registers again.
-pub fn write_thread_arena_dtor(mut out: str, link: str, target: LlvmTarget) {
+/// its TLS, so this runs `@__blood_arena_foreign_exit` and then `buf_flush` (when linked) to drain
+/// `%BufCacheExt`, free lists and owned slabs. Darwin clears the registration mark afterward so
+/// `buf_flush` cannot re-register `_tlv_atexit`, while a later exit hook that calls back into
+/// Blood registers again.
+pub fn write_thread_arena_dtor(
+    mut out: str, link: str, target: LlvmTarget, buf_flush: Option<UnitSym>,
+) {
+    let flush_call = buf_flush_call_ir(buf_flush)
     let unmark: str = if target_is_darwin(target) {
         "  %ap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_attached)\n  store i8 0, ptr %ap, align 1\n"
     } else { "" }
-    out.push("define ${link}void @__blood_arena_thread_dtor(ptr %v) cold noinline #0 {\nentry:\n  call void @__blood_arena_foreign_exit()\n${unmark}  ret void\n}\n\n")
+    out.push("define ${link}void @__blood_arena_thread_dtor(ptr %v) cold noinline #0 {\n")
+    out.push("entry:\n  call void @__blood_arena_foreign_exit()\n")
+    out.push("${flush_call}${unmark}  ret void\n}\n\n")
 }
 
 /// `@__blood_trap_guard_reset`: clear the thread's last trap record before a guarded call, so a
@@ -165,23 +200,37 @@ pub fn write_trap_guard_reset(mut out: str, link: str) {
 /// - `i32 blood_last_trap_code(void)` is the last refused call's 1-based trap kind, 0 for none.
 /// - `const char *blood_last_trap_msg(void)` is its 1 KiB message on this thread (never null).
 /// - `i32 blood_cdylib_last_trap(void)` is 1 when the last `@export` call here was refused.
-pub fn write_embed_api(mut out: str, target: LlvmTarget) {
+pub fn write_embed_api(mut out: str, target: LlvmTarget, buf_flush: Option<UnitSym>) {
     let dll = embed_dll(target)
+    let flush_call = buf_flush_call_ir(buf_flush)
     out.push("define ${dll}i32 @blood_thread_enter() nounwind #0 {\nentry:\n  call void @__blood_arena_thread_attach()\n  ret i32 0\n}\n\n")
-    out.push("define ${dll}void @blood_thread_leave() nounwind #0 {\nentry:\n  call void @__blood_arena_foreign_exit()\n  ret void\n}\n\n")
+    out.push("define ${dll}void @blood_thread_leave() nounwind #0 {\n")
+    out.push("entry:\n  call void @__blood_arena_foreign_exit()\n${flush_call}  ret void\n}\n\n")
     out.push("define ${dll}i32 @blood_last_trap_code() nounwind #0 {\nentry:\n  %cp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %c = load i32, ptr %cp, align 4\n  ret i32 %c\n}\n\n")
     out.push("define ${dll}ptr @blood_last_trap_msg() nounwind #0 {\nentry:\n  %ep = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_err)\n  ret ptr %ep\n}\n\n")
     out.push("define ${dll}i32 @blood_cdylib_last_trap() nounwind #0 {\nentry:\n  %cp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %c = load i32, ptr %cp, align 4\n  %any = icmp ne i32 %c, 0\n  %r = zext i1 %any to i32\n  ret i32 %r\n}\n\n")
 }
 
+/// Thread-exit hook globals, `@__blood_arena_thread_attach`, and `@__blood_arena_thread_dtor`,
+/// shared by every native runtime-owning image ([[thread_exit_hook]]).
+priv fn write_thread_exit_runtime(
+    mut out: str, link: str, target: LlvmTarget, buf_flush: Option<UnitSym>,
+) {
+    // Only `@__blood_arena_thread_attach` is called from other units; the key/FLS state and
+    // destructor stay unit-private like `@__blood_altstack_key` and `@__blood_altstack_dtor`.
+    write_embed_globals(mut out, "private ", target)
+    write_thread_arena_attach(mut out, link, target)
+    write_thread_arena_dtor(mut out, "private ", target, buf_flush)
+}
+
 /// Every `--cdylib` runtime piece above in one place, called from the runtime unit after
 /// `write_arena_foreign_exit` (whose new `@__blood_arena_scratch_reset` it reuses).
-pub fn write_cdylib_embed_runtime(mut out: str, link: str, target: LlvmTarget) {
-    write_embed_globals(mut out, link, target)
-    write_thread_arena_attach(mut out, link, target)
-    write_thread_arena_dtor(mut out, link, target)
+pub fn write_cdylib_embed_runtime(
+    mut out: str, link: str, target: LlvmTarget, buf_flush: Option<UnitSym>,
+) {
+    write_thread_exit_runtime(mut out, link, target, buf_flush)
     write_trap_guard_reset(mut out, link)
-    write_embed_api(mut out, target)
+    write_embed_api(mut out, target, buf_flush)
 }
 
 /// Borrowed names of one [[unwind_store_lo_insts]] emission.

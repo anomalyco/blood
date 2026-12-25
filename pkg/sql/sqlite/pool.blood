@@ -550,16 +550,12 @@ priv fn WriterSlot.assign_waiter(
     }
 }
 
-priv fn WriterSlot.close(move slot: WriterSlot) needs { std.sys.Fs } {
+priv fn close_writer_slot(move slot: WriterSlot) needs { std.sys.Fs } {
     match move slot {
         .Idle(conn) => conn_close(move conn),
         .Reserved { conn, .. } => conn_close(move conn),
         .CheckedOut => (),
     }
-}
-
-priv fn close_writer_slot(move slot: WriterSlot) needs { std.sys.Fs } {
-    slot.close()
 }
 
 priv fn WriterState.new(move conn: Conn) -> WriterState {
@@ -575,13 +571,13 @@ priv fn WriterState.new(move conn: Conn) -> WriterState {
 
 priv fn WriterState.close(move state: WriterState) needs { std.sys.Fs } {
     let WriterState { slot, waiters, .. } = move state
-    slot.close()
+    close_writer_slot(move slot)
     for entry in move waiters {
         release_waiter_slot(move entry)
     }
 }
 
-priv fn WriterState.next_id(mut state: WriterState) -> u64 {
+priv fn next_writer_waiter_id(mut state: WriterState) -> u64 {
     let id = state.next_waiter_id
     state.next_waiter_id = if id == std.u64.MAX { 0 } else { id + 1 }
     id
@@ -640,7 +636,7 @@ priv fn WriterState.reserve_next(mut state: WriterState) -> Option<std.sync.Sink
     state.slot.assign_waiter(move next_waiter)
 }
 
-priv fn WriterState.remove_waiter(mut state: WriterState, id: u64) -> Option<std.sync.Sink<u8>> {
+priv fn remove_writer_waiter(mut state: WriterState, id: u64) -> Option<std.sync.Sink<u8>> {
     if state.waiter_count == 0 {
         return .None
     }
@@ -666,10 +662,6 @@ priv fn WriterState.remove_waiter(mut state: WriterState, id: u64) -> Option<std
     .None
 }
 
-priv fn remove_writer_waiter(mut state: WriterState, id: u64) -> Option<std.sync.Sink<u8>> {
-    state.remove_waiter(id)
-}
-
 priv fn WriterState.try_take_idle(mut state: WriterState) -> Option<Conn> {
     if state.waiter_count > 0 {
         return .None
@@ -677,36 +669,49 @@ priv fn WriterState.try_take_idle(mut state: WriterState) -> Option<Conn> {
     state.slot.take_idle()
 }
 
-priv fn WriterState.finish_acquire(
+/// Outcome observed under `pool.writer` once a parked waiter wakes.
+@derive(Copy, Eq)
+priv enum WaitWake {
+    Ready,
+    Cancelled,
+    Poisoned,
+}
+
+priv fn finish_writer_acquire(
     mut state: WriterState,
     waiter_id: u64,
-    cancelled: bool,
-    closed_error: sql.Error,
-    poisoned: bool,
+    wake: WaitWake,
 ) -> AcquireFinish {
     if state.closed {
         // `close_writer` already drained `state.waiters`; return any owned reservation to `Idle`
         // so `pool_close` closes the connection cleanly.
         state.slot.release_reserved(waiter_id)
-        return .Fail(closed_error)
+        return .Fail(if wake is .Poisoned { .Transaction } else { .Connection })
     }
     if state.slot is .Reserved { id, .. } && id == waiter_id {
-        if cancelled {
-            return match move state.reserve_next() {
-                .Some(sink) => .Forward { error: closed_error, notify: move sink },
-                .None => .Fail(closed_error),
+        match wake {
+            .Poisoned => {
+                // Revert to `Idle` without forwarding; `close_writer` drains waiters and `pool_close` closes it.
+                state.slot.release_reserved(waiter_id)
+                return .Fail(.Transaction)
+            }
+            .Cancelled => {
+                return match move state.reserve_next() {
+                    .Some(sink) => .Forward { error: .Connection, notify: move sink },
+                    .None => .Fail(.Connection),
+                }
+            }
+            .Ready => {
+                if move state.slot.take_reserved(waiter_id) is .Some(conn) {
+                    return .Acquired(move conn)
+                }
             }
         }
-        if move state.slot.take_reserved(waiter_id) is .Some(conn) {
-            return .Acquired(move conn)
-        }
     }
-    let error: sql.Error = if poisoned {
-        .Transaction
-    } else if cancelled {
-        .Connection
-    } else {
-        .Busy
+    let error: sql.Error = match wake {
+        .Poisoned => .Transaction,
+        .Cancelled => .Connection,
+        .Ready => .Busy,
     }
     match move remove_writer_waiter(mut state, waiter_id) {
         .Some(sink) => .Unlinked { error, drop_sink: move sink },
@@ -781,7 +786,10 @@ priv fn acquire_writer(pool: Pool) -> Conn fails { sql.Error } {
             .None => if is_poisoned(pool) { fail .Transaction } else { fail .Busy },
         }
     }
-    let deadline = checkout_deadline_ns(busy_ns)
+    acquire_writer_until(pool, checkout_deadline_ns(busy_ns))?
+}
+
+priv fn acquire_writer_until(pool: Pool, deadline: Option<u64>) -> Conn fails { sql.Error } {
     let start = std.sync.Mutex.with<WriterState, AcquireStart>(pool.writer, { mut state =>
         if state.closed || is_poisoned(pool) {
             .Fail(writer_closed_error(pool))
@@ -789,13 +797,13 @@ priv fn acquire_writer(pool: Pool) -> Conn fails { sql.Error } {
             match move state.try_take_idle() {
                 .Some(conn) => .Acquired(move conn),
                 .None => {
-                    let remaining_ns = checkout_remaining_ns(busy_ns, deadline)
+                    let remaining_ns = checkout_remaining_ns(pool.busy_ns, deadline)
                     if remaining_ns == 0 {
                         .Fail(.Busy)
                     } else if std.tasks.scope_cancelled() {
                         .Fail(writer_closed_error(pool))
                     } else {
-                        let id = state.next_id()
+                        let id = next_writer_waiter_id(mut state)
                         let channel = std.sync.Channel.new<u8>(1)
                         let sink = std.sync.Channel.sink<u8>(channel)
                         state.push_waiter(WriterWaiter { id, sink: move sink })
@@ -813,10 +821,14 @@ priv fn acquire_writer(pool: Pool) -> Conn fails { sql.Error } {
     defer std.sync.Channel.release<u8>(move waiter_channel)
     let wait_closed = wait_for_writer_signal(waiter_channel, timeout_ns)
     let finish = std.sync.Mutex.with<WriterState, AcquireFinish>(pool.writer, { mut state =>
-        let cancelled = wait_closed || std.tasks.scope_cancelled()
-        let poisoned = is_poisoned(pool)
-        let closed_error: sql.Error = if poisoned { .Transaction } else { .Connection }
-        state.finish_acquire(waiter_id, cancelled, closed_error, poisoned)
+        let wake: WaitWake = if is_poisoned(pool) {
+            .Poisoned
+        } else if wait_closed || std.tasks.scope_cancelled() {
+            .Cancelled
+        } else {
+            .Ready
+        }
+        finish_writer_acquire(mut state, waiter_id, wake)
     })
     match move finish {
         .Acquired(conn) => move conn,
