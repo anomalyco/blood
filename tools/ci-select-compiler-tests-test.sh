@@ -3072,6 +3072,133 @@ compiler/prove/bir/verify_tests.blood
 compiler/prove/domain_tests.blood
 EOF
 
+# 44b. Incremental cache-key property tests and warm-vs-cold differential suites on non-test
+# .blood edits to cache-key, shard, object-cache, build-product, checkout, close, and test-verdict
+# modules (without shadowing existing per-file case arms such as replay.blood).
+inc_shared_paths='
+  compiler/emit/object_receipt.blood
+  compiler/emit/cc_digest.blood
+  compiler/emit/cc/objcache.blood
+  compiler/emit/frozen_ctx.blood
+  compiler/emit/unit_ir_cache.blood
+  compiler/emit/unit_ir_cache/scan.blood
+  compiler/emit/direct/bucket/cache.blood
+  compiler/emit/direct/bucket/buf_facts.blood
+  compiler/emit/direct/leaves.blood
+  compiler/emit/std_archive/filter.blood
+  compiler/query/closed_bundle.blood
+'
+inc_prop_paths='
+  compiler/emit/cc/ir.blood
+  compiler/emit/direct/bucket/global_buf.blood
+  compiler/emit/dev/projection.blood
+  compiler/emit/types.blood
+  compiler/emit/glue.blood
+  compiler/bir/symbol_id.blood
+'
+inc_driver_paths='
+  compiler/emit/direct/receipt.blood
+  compiler/emit/direct/publish.blood
+  compiler/emit/build.blood
+  compiler/emit/std_archive/build.blood
+  compiler/drive/build/product/model.blood
+  compiler/drive/test_run/verdicts.blood
+  compiler/drive/test_run/graph.blood
+  compiler/drive/session/checkout/read.blood
+  compiler/query/close.blood
+  compiler/query/close/graph.blood
+'
+inc_live_failed=0
+for inc_target in \
+  compiler/emit/cache_key_prop_tests.blood \
+  compiler/drive/build/ref_swap_tests.blood \
+  compiler/drive/build/incremental_diff_tests.blood \
+  compiler/emit/shard/plan/deps.blood \
+  compiler/drive/test_run/replay.blood \
+  $inc_shared_paths $inc_prop_paths $inc_driver_paths; do
+  if git -C "$repo" ls-files --error-unmatch "$inc_target" >/dev/null 2>&1; then
+    pass=$((pass + 1))
+  else
+    printf 'FAIL: live incremental selector path missing from tracked files: %s\n' "$inc_target" >&2
+    fail=$((fail + 1))
+    inc_live_failed=1
+  fi
+done
+if [ "$inc_live_failed" -eq 0 ]; then
+  printf 'ok   live incremental selector paths checked\n'
+fi
+
+init_repo r_inc
+put_file r_inc compiler/emit/cache_key_prop_tests.blood 'test "ck" {}'
+put_file r_inc compiler/drive/build/ref_swap_tests.blood 'test "rs" {}'
+put_file r_inc compiler/drive/build/incremental_diff_tests.blood 'test "id" {}'
+put_file r_inc compiler/emit/shard/plan/deps.blood 'fn f() -> u32 { 1 }'
+put_file r_inc compiler/emit/shard/plan/deps_tests.blood 'test "dt" {}'
+put_file r_inc compiler/drive/test_run/replay.blood 'fn f() -> u32 { 1 }'
+put_file r_inc compiler/drive/qv2/staged_tests.blood 'test "st" {}'
+put_file r_inc compiler/drive/test_run/concurrent_tests.blood 'test "ct" {}'
+put_file r_inc compiler/print/print.blood 'fn f() -> u32 { 1 }'
+for inc_path in $inc_shared_paths $inc_prop_paths $inc_driver_paths; do
+  put_file r_inc "$inc_path" 'fn f() -> u32 { 1 }'
+done
+commit_all r_inc base
+
+put_file r_inc compiler/emit/shard/plan/deps.blood 'fn f() -> u32 { 2 }'
+commit_all r_inc edit-shard-deps
+check_select r_inc "shard/plan/deps.blood selects cache_key_prop, ref_swap, and incremental_diff" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/build/incremental_diff_tests.blood
+compiler/drive/build/ref_swap_tests.blood
+compiler/emit/cache_key_prop_tests.blood
+compiler/emit/shard/plan/deps_tests.blood
+EOF
+
+for inc_path in $inc_shared_paths; do
+  put_file r_inc "$inc_path" 'fn f() -> u32 { 2 }'
+  commit_all r_inc "edit-$inc_path"
+  check_select r_inc "$inc_path selects all three incremental suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/build/incremental_diff_tests.blood
+compiler/drive/build/ref_swap_tests.blood
+compiler/emit/cache_key_prop_tests.blood
+EOF
+done
+
+for inc_path in $inc_prop_paths; do
+  put_file r_inc "$inc_path" 'fn f() -> u32 { 2 }'
+  commit_all r_inc "edit-$inc_path"
+  check_select r_inc "$inc_path selects cache_key_prop only" HEAD~1 HEAD 0 <<'EOF'
+compiler/emit/cache_key_prop_tests.blood
+EOF
+done
+
+for inc_path in $inc_driver_paths; do
+  put_file r_inc "$inc_path" 'fn f() -> u32 { 2 }'
+  commit_all r_inc "edit-$inc_path"
+  check_select r_inc "$inc_path selects ref_swap and incremental_diff" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/build/incremental_diff_tests.blood
+compiler/drive/build/ref_swap_tests.blood
+EOF
+done
+
+put_file r_inc compiler/drive/test_run/replay.blood 'fn f() -> u32 { 2 }'
+commit_all r_inc edit-replay
+check_select r_inc "test_run/replay.blood keeps existing arm and adds ref_swap and incremental_diff" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/build/incremental_diff_tests.blood
+compiler/drive/build/ref_swap_tests.blood
+compiler/drive/qv2/staged_tests.blood
+compiler/drive/test_run/concurrent_tests.blood
+EOF
+
+put_file r_inc compiler/emit/shard/plan/deps_tests.blood 'test "dt2" {}'
+commit_all r_inc edit-shard-test-only
+check_select r_inc "test-only edit under emit/shard/ stays direct-only" HEAD~1 HEAD 0 <<'EOF'
+compiler/emit/shard/plan/deps_tests.blood
+EOF
+
+put_file r_inc compiler/print/print.blood 'fn f() -> u32 { 2 }'
+commit_all r_inc edit-unrelated
+check_select r_inc "unrelated compiler/print/ edit does not select incremental suites" HEAD~1 HEAD 0 <<'EOF'
+EOF
+
 # 45. compiler/codegen/hot_sizes_tests.blood selection on non-test .blood edits under
 # compiler/, std/, and pkg/core/ (without shadowing existing case arms).
 if git -C "$repo" ls-files --error-unmatch compiler/codegen/hot_sizes_tests.blood >/dev/null 2>&1; then

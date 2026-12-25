@@ -22,10 +22,9 @@ What Blood picks when you don't say, what each choice costs, and how to change i
 order on every run, and lets them work at compile time. It also means someone who can choose the keys
 can choose ones that collide, and make every lookup scan the map.
 
-**Don't put keys from users or the network in them.** Use `std.SecureMap<K, V>`, or
-`std.SecureMap<T, ()>` for a set. Each map hashes with SipHash-1-3 and its own random key, so
-`std.SecureMap.new()` needs `std.sys.Random`. `with_key(key)` takes a fixed key, for tests and
-compile-time code.
+**Don't put untrusted keys in them.** Use `std.SecureMap<K, V>` (or `<T, ()>` for a set), which
+uses SipHash-1-3 with a random key (`needs { std.sys.Random }`). In `caps: []` code, prefer
+`std.BTreeMap`/`std.BTreeSet` over a fixed-key `with_key(key)` (tests and compile-time code only).
 
 `pkg/http` never puts request headers in a map. It scans them in order and limits how many it accepts: 32
 for HTTP/1.1, unless you raise `ConnLimits.max_headers`.

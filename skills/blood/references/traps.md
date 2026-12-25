@@ -7,21 +7,20 @@ Every checker error code (`type_mismatch`, `unhandled_failure`, `service_wiring`
 
 Diagnostics can include a hint or the expression to write instead. A broken or unproved refined rule and an unhandled failure also name the places that
 explain it (the rule, the parameter, the call), each with `file`, `line`, `col` and a label, and
-a run that traps names the expression that stopped it and the values it had. For checker and
-source-load reports, `blood --json check` and `blood --json load .` (as well as checker or
-source-load diagnostics from `blood --json build`, and source-load or check refusals returned by
-`blood --json lint` before linting) emit a compiler diagnostic report with `ok: bool` and
-`diagnostics: Vec<str>` containing sorted compact rendered diagnostic strings, with no separate
-`code`, `span`, or `fix` fields. Query-engine host refusals (such as workspace discovery or
-manifest failures) return a host refusal object with `route: "query-v2"`, `ok: false`,
-`error: "workspace_refused"`, and `message` (exit 1, no `diagnostics`) instead. Earlier refusals
-exit 2 with smaller shapes: outside a project under default store selection (`--db` absent,
-`$BLOOD_DB` unset or empty, and no existing `.blood/` store), `blood --json check` (and other
-store-opening verbs except `load` and standalone `--profdata` profiles) emits
-`{"ok":false,"error":"no_project","message":"..."}` with no `route`; past that check,
-`blood --json build` without `ENTRY` reads the nearest enclosing `package.blood` first and
-returns only `{"ok":false,"error":"..."}` on failures such as a missing, unreadable, or malformed
-manifest or missing `entry:`; and `blood --json load` requires a directory. CLI parse errors and
+a run that traps names the expression that stopped it and the values it had. `blood --json check`
+and `blood --json load .` (plus pre-lint `lint` and `build` load/check diagnostics) emit
+`ok: bool` and `diagnostics: Vec<str>` of sorted compact strings, with no separate `code`, `span`,
+or `fix` fields. Query-engine host refusals (workspace discovery or manifest failures) return
+`route: "query-v2"`, `ok: false`, `error: "workspace_refused"`, and `message` (exit 1, no
+`diagnostics`). Earlier refusals exit 2 without `route`: outside a project under default store
+selection (`--db` absent and `$BLOOD_DB` unset or empty; an existing `.blood/` is ignored),
+store-opening verbs except `load` and standalone `--profdata` profiles emit
+`{"ok":false,"error":"no_project","message":"..."}`. The same shape reports `no_store` (a
+read-only command such as `--frozen` with no workspace store slot) and workspace-store errors
+`cache_inside_checkout`, `invalid_slot`, `invalid_lock_name`, `unusable_cache`, and `cache_io`.
+Past that, `blood --json build` without `ENTRY` reads the nearest `package.blood` and returns
+`{"ok":false,"error":"..."}` if it is missing, unreadable, malformed, or lacks `entry:`;
+`blood --json load` requires a directory. CLI parse errors and
 retired-verb refusals (such as omitting `DIR` on `load`, `{"ok":false,"error":"missing_operand","message":"load requires DIR","verb":"load"}`)
 also exit 2 with no `diagnostics`, using `{"ok":false,"error":"<code>","message":"..."}` plus
 optional `"verb"` and `"flag"` fields (`error` is a snake_case code such as `missing_command`,
