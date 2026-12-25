@@ -495,21 +495,23 @@ UI_LINUX_INTERNAL void ui_linux_wayland_gpu_dims(LinuxShell *s, float es, uint32
 }
 
 #if UI_LINUX_HAS_TEXT_INPUT
-UI_LINUX_INTERNAL void ui_linux_ime_queue_commit_locked(LinuxShell *s, const uint8_t *bytes, uint32_t len, bool composed, uint64_t ts) {
+UI_LINUX_INTERNAL bool ui_linux_ime_queue_commit_locked(LinuxShell *s, const uint8_t *bytes,
+                                                       uint32_t len, bool composed, uint64_t ts) {
     UiImeCommitQueue *q = &s->ime_commits;
     uint32_t queued = ui_ime_commit_queue_push(q, bytes, len);
-    if (queued > 0u) {
-        int32_t first = (int32_t)ui_utf8_first_scalar(bytes, queued);
-        if (!push_locked(s, (HostEvent){
-            .kind = UI_EV_COMMIT,
-            .mods = composed ? UI_COMMIT_COMPOSED : 0u,
-            .a = (int32_t)queued,
-            .b = first,
-            .t_ns = ts,
-        })) {
-            ui_ime_commit_queue_unpush(q);
-        }
+    if (queued == 0u) return false;
+    int32_t first = (int32_t)ui_utf8_first_scalar(bytes, queued);
+    if (!push_locked(s, (HostEvent){
+        .kind = UI_EV_COMMIT,
+        .mods = composed ? UI_COMMIT_COMPOSED : 0u,
+        .a = (int32_t)queued,
+        .b = first,
+        .t_ns = ts,
+    })) {
+        ui_ime_commit_queue_unpush(q);
+        return false;
     }
+    return true;
 }
 #endif
 
@@ -1862,6 +1864,12 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
     free(s->icon_runs);
     free(s->icon_text);
     free(s->icon_clips);
+#if UI_LINUX_HAS_TEXT_INPUT
+    ui_ime_buf_free(&s->ime_preedit);
+    ui_ime_buf_free(&s->ti_preedit_pend);
+    ui_ime_buf_free(&s->ti_commit_pend);
+    ui_ime_commit_queue_free(&s->ime_commits);
+#endif
     if (s->mu_init) pthread_mutex_destroy(&s->mu);
     free(s);
 }
@@ -1949,13 +1957,12 @@ uint64_t blood_ui_adopt(uint64_t host) {
     s->rep_active = false;
     compose_reset(s);
 #if UI_LINUX_HAS_TEXT_INPUT
-    s->ime_preedit_len = 0u;
-    s->ime_preedit[0] = '\0';
-    s->ime_commits = (UiImeCommitQueue){ 0 };
+    ui_ime_buf_free(&s->ime_preedit);
+    ui_ime_commit_queue_free(&s->ime_commits);
     s->ti_pending_preedit = false;
     s->ti_pending_commit = false;
-    s->ti_preedit_pend_len = 0u;
-    s->ti_commit_pend_len = 0u;
+    ui_ime_buf_free(&s->ti_preedit_pend);
+    ui_ime_buf_free(&s->ti_commit_pend);
 #endif
     bool had_pending = s->quit_pending;
     uint32_t saved_mods = s->quit_pending_mods;
@@ -2345,8 +2352,7 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
     UiImeCursor next = cursor[0];
     if (next.active == 0u) {
         pthread_mutex_lock(&s->mu);
-        s->ime_preedit_len = 0u;
-        s->ime_preedit[0] = '\0';
+        ui_ime_buf_clear(&s->ime_preedit);
         pthread_mutex_unlock(&s->mu);
     }
     if (s->kind == UI_SURFACE_WAYLAND) return wayland_sync_ime_cursor(s, next);
@@ -2359,15 +2365,10 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
 uint64_t blood_ui_ime_preedit(uint64_t host, uint8_t *out, uint64_t out_cap) {
 #if UI_LINUX_HAS_TEXT_INPUT
     BORROW_SHELL(s, host);
-    if (!s || s->dead || !out || out_cap == 0u) return 0u;
-    size_t cap = out_cap > (uint64_t)UI_IME_BUF_CAP ? (size_t)UI_IME_BUF_CAP : (size_t)out_cap;
-    uint64_t n = 0u;
+    if (!s || s->dead || (!out && out_cap > 0u)) return 0u;
+    size_t cap = out_cap > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)out_cap;
     pthread_mutex_lock(&s->mu);
-    if (s->ime_preedit_len > 0u) {
-        n = (uint64_t)ui_utf8_clamp((const uint8_t *)s->ime_preedit, s->ime_preedit_len, cap);
-        if (n > 0u) memcpy(out, s->ime_preedit, (size_t)n);
-        if (n < cap) out[n] = 0u;
-    }
+    uint64_t n = (uint64_t)ui_ime_buf_read(&s->ime_preedit, out, cap);
     pthread_mutex_unlock(&s->mu);
     return n;
 #endif
@@ -2379,11 +2380,10 @@ uint64_t blood_ui_ime_preedit(uint64_t host, uint8_t *out, uint64_t out_cap) {
 uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *out, uint64_t out_cap) {
 #if UI_LINUX_HAS_TEXT_INPUT
     BORROW_SHELL(s, host);
-    if (!s || s->dead || !out || out_cap == 0u) return 0u;
-    size_t cap = out_cap > (uint64_t)UI_IME_BUF_CAP ? (size_t)UI_IME_BUF_CAP : (size_t)out_cap;
-    uint64_t n = 0u;
+    if (!s || s->dead || (!out && out_cap > 0u)) return 0u;
+    size_t cap = out_cap > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)out_cap;
     pthread_mutex_lock(&s->mu);
-    n = (uint64_t)ui_ime_commit_queue_pop(&s->ime_commits, out, cap);
+    uint64_t n = (uint64_t)ui_ime_commit_queue_pop(&s->ime_commits, out, cap);
     pthread_mutex_unlock(&s->mu);
     return n;
 #endif

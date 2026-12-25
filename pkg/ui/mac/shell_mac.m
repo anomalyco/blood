@@ -186,8 +186,7 @@ typedef struct MacShell {
     _Atomic uint32_t   cursor_kind;
     UiMacA11y         *a11y;
     UiImeCursor        ime_cursor;
-    char               ime_preedit[UI_IME_BUF_CAP];
-    uint32_t           ime_preedit_len;
+    UiImeBuf           ime_preedit;
     uint32_t           ime_preedit_sel_start;
     uint32_t           ime_preedit_sel_end;
     UiImeCommitQueue   ime_commits;
@@ -1092,8 +1091,7 @@ static uint32_t utf16_offset_to_utf8(const uint8_t *bytes, uint32_t len, NSUInte
 
 typedef struct ImePreeditSnap {
     UiImeCursor cursor;
-    uint8_t     bytes[UI_IME_BUF_CAP];
-    uint32_t    len;
+    UiImeBuf    buf;
     uint32_t    sel_start;
     uint32_t    sel_end;
 } ImePreeditSnap;
@@ -1101,14 +1099,63 @@ typedef struct ImePreeditSnap {
 static void snapshot_ime_preedit(MacShell *s, ImePreeditSnap *out) {
     pthread_mutex_lock(&s->mu);
     out->cursor = s->ime_cursor;
-    uint32_t len = s->ime_preedit_len;
-    if (len >= UI_IME_BUF_CAP) len = UI_IME_BUF_CAP - 1u;
-    out->len = len;
-    if (len > 0u) memcpy(out->bytes, s->ime_preedit, len);
-    out->sel_start = s->ime_preedit_sel_start <= len ? s->ime_preedit_sel_start : len;
-    out->sel_end = s->ime_preedit_sel_end <= len ? s->ime_preedit_sel_end : len;
-    if (out->sel_end < out->sel_start) out->sel_end = out->sel_start;
+    const uint8_t *src = (const uint8_t *)ui_ime_buf_data(&s->ime_preedit);
+    if (!ui_ime_buf_set(&out->buf, src, (size_t)s->ime_preedit.len)) {
+        ui_ime_buf_clear(&out->buf);
+        out->sel_start = 0u;
+        out->sel_end = 0u;
+    } else {
+        uint32_t len = out->buf.len;
+        out->sel_start = s->ime_preedit_sel_start <= len ? s->ime_preedit_sel_start : len;
+        out->sel_end = s->ime_preedit_sel_end <= len ? s->ime_preedit_sel_end : len;
+        if (out->sel_end < out->sel_start) out->sel_end = out->sel_start;
+    }
     pthread_mutex_unlock(&s->mu);
+}
+
+static bool ime_encode_nsstring(NSString *str, uint8_t *stack, size_t stack_cap,
+                                const uint8_t **out_bytes, size_t *out_len,
+                                uint8_t **out_heap) {
+    *out_bytes = stack;
+    *out_len = 0u;
+    *out_heap = NULL;
+    if (!str || str.length == 0u) return true;
+    NSUInteger u16_len = str.length;
+    if (u16_len <= stack_cap / 3u) {
+        *out_len = nsstring_to_utf8(str, stack, stack_cap);
+        return true;
+    }
+    NSUInteger exact = [str lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    if (exact > 0u) {
+        if (exact > (NSUInteger)INT32_MAX) return false;
+        if (exact <= stack_cap) {
+            *out_len = nsstring_to_utf8(str, stack, stack_cap);
+            return true;
+        }
+        uint8_t *buf = (uint8_t *)malloc((size_t)exact);
+        if (!buf) return false;
+        NSUInteger used = 0u;
+        BOOL ok = [str getBytes:buf
+                      maxLength:exact
+                     usedLength:&used
+                       encoding:NSUTF8StringEncoding
+                        options:0
+                          range:NSMakeRange(0u, u16_len)
+                 remainingRange:NULL];
+        *out_len = ok ? ui_utf8_clamp(buf, (size_t)used, (size_t)exact)
+                      : nsstring_to_utf8(str, buf, (size_t)exact);
+        *out_bytes = buf;
+        *out_heap = buf;
+        return true;
+    }
+    if (u16_len > (NSUInteger)INT32_MAX / 3u) return false;
+    size_t cap = (size_t)u16_len * 3u;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) return false;
+    *out_len = nsstring_to_utf8(str, buf, cap);
+    *out_bytes = buf;
+    *out_heap = buf;
+    return true;
 }
 
 static NSString *plain_string_from_ime(id string) {
@@ -1586,65 +1633,96 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return;
     NSString *str = plain_string_from_ime(string);
-    uint8_t utf8[UI_IME_BUF_CAP];
-    size_t raw_len = nsstring_to_utf8(str, utf8, UI_IME_BUF_CAP - 1u);
+    uint8_t stack_utf8[UI_IME_BUF_CAP];
+    const uint8_t *utf8 = stack_utf8;
+    size_t raw_len = 0u;
+    uint8_t *heap_utf8 = NULL;
+    if (!ime_encode_nsstring(str, stack_utf8, sizeof(stack_utf8), &utf8, &raw_len, &heap_utf8)) {
+        return;
+    }
     uint64_t ts = shell_now_ns(s);
     uint32_t scalar = first_scalar(str);
     pthread_mutex_lock(&s->mu);
     bool pushed = false;
-    bool composed = s->ime_preedit_len > 0u || s->ime_had_preedit;
+    bool accepted = false;
+    bool had_preedit = s->ime_preedit.len > 0u;
+    bool composed = had_preedit || s->ime_had_preedit;
     bool repeat = s->ime_in_key && s->ime_key_repeat && !composed;
-    s->ime_had_preedit = false;
-    s->ime_key_repeat = false;
-    bool had_preedit = s->ime_preedit_len > 0u;
-    if (had_preedit) {
-        s->ime_preedit_len = 0u;
-        s->ime_preedit_sel_start = 0u;
-        s->ime_preedit_sel_end = 0u;
-        s->ime_preedit[0] = '\0';
-    }
-    inbox_drop_stale_preedit_locked(s);
-    bool need_clear = had_preedit && !inbox_tail_is_preedit_clear_locked(s);
     if (raw_len > 0u) {
         uint32_t queued = ui_ime_commit_queue_push(&s->ime_commits, utf8, raw_len);
         if (queued > 0u) {
-            uint32_t want = need_clear ? 2u : 1u;
+            uint32_t want = had_preedit ? 2u : 1u;
             while (inbox_free_locked(s) < want) {
                 if (!ui_inbox_evict_one(s->inbox, INBOX_CAP, s->inbox_head, &s->inbox_tail)) break;
             }
-            uint32_t free_slots = inbox_free_locked(s);
-            if (free_slots == 0u) {
+            bool has_stale_preedit = false;
+            if (inbox_free_locked(s) == 0u) {
+                for (uint32_t src = s->inbox_head; src != s->inbox_tail;
+                     src = (src + 1u) % INBOX_CAP) {
+                    if (s->inbox[src].kind == UI_EV_PREEDIT && s->inbox[src].mods > 0u) {
+                        has_stale_preedit = true;
+                        break;
+                    }
+                }
+            }
+            if (inbox_free_locked(s) == 0u && !has_stale_preedit) {
                 ui_ime_commit_queue_unpush(&s->ime_commits);
             } else {
+                inbox_drop_stale_preedit_locked(s);
+                bool need_clear = had_preedit && !inbox_tail_is_preedit_clear_locked(s);
+                uint32_t free_slots = inbox_free_locked(s);
                 if (need_clear && free_slots >= 2u &&
-                    inbox_push_locked(s, (HostEvent){ .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts })) {
-                    need_clear = false;
+                    inbox_push_locked(s, (HostEvent){
+                        .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts,
+                    })) {
                     pushed = true;
                 }
+                uint32_t mods = (composed ? UI_COMMIT_COMPOSED : 0u)
+                              | (repeat ? UI_MOD_REPEAT : 0u);
                 if (inbox_push_locked(s, (HostEvent){
                     .kind = UI_EV_COMMIT,
-                    .mods = (composed ? UI_COMMIT_COMPOSED : 0u) | (repeat ? UI_MOD_REPEAT : 0u),
+                    .mods = mods,
                     .a = (int32_t)queued,
                     .b = (int32_t)scalar,
                     .t_ns = ts,
                 })) {
-                    // With only one inbox slot left, `UI_COMMIT_COMPOSED` clears preedit atomically.
-                    need_clear = false;
+                    // With one inbox slot left, UI_COMMIT_COMPOSED clears preedit atomically.
                     pushed = true;
+                    accepted = true;
+                    if (had_preedit) {
+                        ui_ime_buf_clear(&s->ime_preedit);
+                        s->ime_preedit_sel_start = 0u;
+                        s->ime_preedit_sel_end = 0u;
+                    }
+                    s->ime_had_preedit = false;
+                    s->ime_key_repeat = false;
                 } else {
                     ui_ime_commit_queue_unpush(&s->ime_commits);
                 }
             }
         }
-    }
-    if (need_clear) {
-        if (inbox_push_locked(s, (HostEvent){ .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts })) {
-            pushed = true;
+    } else {
+        s->ime_had_preedit = false;
+        s->ime_key_repeat = false;
+        if (had_preedit) {
+            ui_ime_buf_clear(&s->ime_preedit);
+            s->ime_preedit_sel_start = 0u;
+            s->ime_preedit_sel_end = 0u;
         }
+        inbox_drop_stale_preedit_locked(s);
+        if (had_preedit && !inbox_tail_is_preedit_clear_locked(s)) {
+            if (inbox_push_locked(s, (HostEvent){
+                .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts,
+            })) {
+                pushed = true;
+            }
+        }
+        accepted = true;
     }
     bool wake = pushed && !s->headless && !s->ime_in_key && !tl_live_poll.in_appkit_send;
-    s->ime_handled_key = true;
+    if (accepted) s->ime_handled_key = true;
     pthread_mutex_unlock(&s->mu);
+    free(heap_utf8);
     if (wake) post_wakeup_event();
 }
 
@@ -1663,8 +1741,14 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return;
     NSString *str = plain_string_from_ime(string);
-    uint8_t utf8[UI_IME_BUF_CAP];
-    uint32_t copy_len = (uint32_t)nsstring_to_utf8(str, utf8, UI_IME_BUF_CAP - 1u);
+    uint8_t stack_utf8[UI_IME_BUF_CAP];
+    const uint8_t *utf8 = stack_utf8;
+    size_t raw_len = 0u;
+    uint8_t *heap_utf8 = NULL;
+    if (!ime_encode_nsstring(str, stack_utf8, sizeof(stack_utf8), &utf8, &raw_len, &heap_utf8)) {
+        return;
+    }
+    uint32_t copy_len = (uint32_t)raw_len;
     uint32_t sel_s = 0u;
     uint32_t sel_e = 0u;
     if (selectedRange.location != NSNotFound && copy_len > 0u) {
@@ -1677,9 +1761,14 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
     }
     uint64_t ts = shell_now_ns(s);
     pthread_mutex_lock(&s->mu);
-    if (copy_len > 0u) memcpy(s->ime_preedit, utf8, copy_len);
-    s->ime_preedit[copy_len] = '\0';
-    s->ime_preedit_len = copy_len;
+    if (!ui_ime_buf_set(&s->ime_preedit, utf8, raw_len)) {
+        pthread_mutex_unlock(&s->mu);
+        free(heap_utf8);
+        return;
+    }
+    copy_len = s->ime_preedit.len;
+    if (sel_s > copy_len) sel_s = copy_len;
+    if (sel_e > copy_len) sel_e = copy_len;
     if (s->ime_in_key && copy_len > 0u) s->ime_had_preedit = true;
     s->ime_key_repeat = false;
     s->ime_preedit_sel_start = sel_s;
@@ -1698,6 +1787,7 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
     bool wake = pushed && !s->headless && !s->ime_in_key && !tl_live_poll.in_appkit_send;
     s->ime_handled_key = true;
     pthread_mutex_unlock(&s->mu);
+    free(heap_utf8);
     if (wake) post_wakeup_event();
 }
 
@@ -1707,12 +1797,11 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
     uint64_t ts = shell_now_ns(s);
     pthread_mutex_lock(&s->mu);
     bool pushed = false;
-    bool had = s->ime_preedit_len > 0u;
-    s->ime_preedit_len = 0u;
+    bool had = s->ime_preedit.len > 0u;
+    ui_ime_buf_clear(&s->ime_preedit);
     s->ime_key_repeat = false;
     s->ime_preedit_sel_start = 0u;
     s->ime_preedit_sel_end = 0u;
-    s->ime_preedit[0] = '\0';
     inbox_drop_stale_preedit_locked(s);
     if (had && !inbox_tail_is_preedit_clear_locked(s)) {
         pushed = inbox_push_locked(s, (HostEvent){ .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts });
@@ -1728,15 +1817,21 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
 - (NSRange)selectedRange {
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return NSMakeRange(NSNotFound, 0);
-    ImePreeditSnap snap;
+    ImePreeditSnap snap = { 0 };
     snapshot_ime_preedit(s, &snap);
-    if (!snap.cursor.active && snap.len == 0u) return NSMakeRange(NSNotFound, 0);
+    if (!snap.cursor.active && snap.buf.len == 0u) {
+        ui_ime_buf_free(&snap.buf);
+        return NSMakeRange(NSNotFound, 0);
+    }
     NSUInteger anchor = snap.cursor.active ? (NSUInteger)snap.cursor.sel_start : 0u;
-    if (snap.len > 0u) {
-        NSUInteger s16 = utf8_byte_offset_to_utf16(snap.bytes, snap.len, snap.sel_start);
-        NSUInteger e16 = utf8_byte_offset_to_utf16(snap.bytes, snap.len, snap.sel_end);
+    if (snap.buf.len > 0u) {
+        const uint8_t *bytes = (const uint8_t *)ui_ime_buf_data(&snap.buf);
+        NSUInteger s16 = utf8_byte_offset_to_utf16(bytes, snap.buf.len, snap.sel_start);
+        NSUInteger e16 = utf8_byte_offset_to_utf16(bytes, snap.buf.len, snap.sel_end);
+        ui_ime_buf_free(&snap.buf);
         return NSMakeRange(anchor + s16, e16 >= s16 ? (e16 - s16) : 0u);
     }
+    ui_ime_buf_free(&snap.buf);
     uint32_t end = snap.cursor.sel_end >= snap.cursor.sel_start ? snap.cursor.sel_end : snap.cursor.sel_start;
     return NSMakeRange(anchor, (NSUInteger)(end - snap.cursor.sel_start));
 }
@@ -1744,18 +1839,24 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
 - (NSRange)markedRange {
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return NSMakeRange(NSNotFound, 0);
-    ImePreeditSnap snap;
+    ImePreeditSnap snap = { 0 };
     snapshot_ime_preedit(s, &snap);
-    if (snap.len == 0u) return NSMakeRange(NSNotFound, 0);
+    if (snap.buf.len == 0u) {
+        ui_ime_buf_free(&snap.buf);
+        return NSMakeRange(NSNotFound, 0);
+    }
     NSUInteger anchor = snap.cursor.active ? (NSUInteger)snap.cursor.sel_start : 0u;
-    return NSMakeRange(anchor, utf8_byte_offset_to_utf16(snap.bytes, snap.len, snap.len));
+    const uint8_t *bytes = (const uint8_t *)ui_ime_buf_data(&snap.buf);
+    NSUInteger len16 = utf8_byte_offset_to_utf16(bytes, snap.buf.len, snap.buf.len);
+    ui_ime_buf_free(&snap.buf);
+    return NSMakeRange(anchor, len16);
 }
 
 - (BOOL)hasMarkedText {
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return NO;
     pthread_mutex_lock(&s->mu);
-    bool has = s->ime_preedit_len > 0u;
+    bool has = s->ime_preedit.len > 0u;
     pthread_mutex_unlock(&s->mu);
     return has ? YES : NO;
 }
@@ -1764,22 +1865,40 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
     if (actualRange) *actualRange = NSMakeRange(NSNotFound, 0);
     BORROW_SHELL(s, self.shellHandle);
     if (!s || range.location == NSNotFound) return nil;
-    ImePreeditSnap snap;
+    ImePreeditSnap snap = { 0 };
     snapshot_ime_preedit(s, &snap);
-    if (snap.len == 0u) return nil;
+    if (snap.buf.len == 0u) {
+        ui_ime_buf_free(&snap.buf);
+        return nil;
+    }
+    const uint8_t *bytes = (const uint8_t *)ui_ime_buf_data(&snap.buf);
     NSUInteger anchor = snap.cursor.active ? (NSUInteger)snap.cursor.sel_start : 0u;
-    NSRange inter = NSIntersectionRange(range, NSMakeRange(anchor, utf8_byte_offset_to_utf16(snap.bytes, snap.len, snap.len)));
-    if (inter.length == 0u) return nil;
-    uint32_t b0 = utf16_offset_to_utf8(snap.bytes, snap.len, inter.location - anchor);
-    uint32_t b1 = utf16_offset_to_utf8(snap.bytes, snap.len, (inter.location - anchor) + inter.length);
-    if (b1 <= b0) return nil;
-    NSString *sub = [[NSString alloc] initWithBytes:snap.bytes + b0 length:(NSUInteger)(b1 - b0) encoding:NSUTF8StringEncoding];
-    if (!sub) return nil;
+    NSUInteger total16 = utf8_byte_offset_to_utf16(bytes, snap.buf.len, snap.buf.len);
+    NSRange inter = NSIntersectionRange(range, NSMakeRange(anchor, total16));
+    if (inter.length == 0u) {
+        ui_ime_buf_free(&snap.buf);
+        return nil;
+    }
+    uint32_t b0 = utf16_offset_to_utf8(bytes, snap.buf.len, inter.location - anchor);
+    uint32_t b1 = utf16_offset_to_utf8(bytes, snap.buf.len,
+                                       (inter.location - anchor) + inter.length);
+    if (b1 <= b0) {
+        ui_ime_buf_free(&snap.buf);
+        return nil;
+    }
+    NSString *sub = [[NSString alloc] initWithBytes:bytes + b0
+                                             length:(NSUInteger)(b1 - b0)
+                                           encoding:NSUTF8StringEncoding];
+    if (!sub) {
+        ui_ime_buf_free(&snap.buf);
+        return nil;
+    }
     if (actualRange) {
-        NSUInteger a0 = utf8_byte_offset_to_utf16(snap.bytes, snap.len, b0);
-        NSUInteger a1 = utf8_byte_offset_to_utf16(snap.bytes, snap.len, b1);
+        NSUInteger a0 = utf8_byte_offset_to_utf16(bytes, snap.buf.len, b0);
+        NSUInteger a1 = utf8_byte_offset_to_utf16(bytes, snap.buf.len, b1);
         *actualRange = NSMakeRange(anchor + a0, a1 >= a0 ? (a1 - a0) : 0u);
     }
+    ui_ime_buf_free(&snap.buf);
     return [[NSAttributedString alloc] initWithString:sub];
 }
 
@@ -3121,14 +3240,15 @@ static uint64_t blood_ui_poll_impl(
                         bool by_ime = false;
                         if (dst && !by_menu && (mods & (1u | 8u)) == 0 && dst->metal_view) {
                             pthread_mutex_lock(&dst->mu);
-                            bool ime_on = dst->ime_cursor.active != 0u && (named == 0 || dst->ime_preedit_len > 0u);
+                            bool ime_on = dst->ime_cursor.active != 0u &&
+                                (named == 0 || dst->ime_preedit.len > 0u);
                             // Default to true so candidate-panel navigation keys consumed silently by
                             // the IME without calling insertText:/setMarkedText:/doCommandBySelector:
                             // never leak through to the app; doCommandBySelector: clears it to false.
                             if (ime_on) {
                                 dst->ime_handled_key = true;
                                 dst->ime_in_key = true;
-                                dst->ime_had_preedit = dst->ime_preedit_len > 0u;
+                                dst->ime_had_preedit = dst->ime_preedit.len > 0u;
                                 dst->ime_key_repeat = (e.isARepeat == YES);
                             }
                             pthread_mutex_unlock(&dst->mu);
@@ -4330,10 +4450,9 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
     deactivated = (s->ime_cursor.active != 0u && next.active == 0u);
     s->ime_cursor = next;
     if (next.active == 0u) {
-        s->ime_preedit_len = 0u;
+        ui_ime_buf_clear(&s->ime_preedit);
         s->ime_preedit_sel_start = 0u;
         s->ime_preedit_sel_end = 0u;
-        s->ime_preedit[0] = '\0';
         s->ime_had_preedit = false;
         s->ime_key_repeat = false;
     }
@@ -4348,26 +4467,20 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
 
 uint64_t blood_ui_ime_preedit(uint64_t host, uint8_t *out, uint64_t out_cap) {
     BORROW_SHELL(s, host);
-    if (!s || !out || out_cap == 0u) return 0u;
-    size_t cap = out_cap > (uint64_t)UI_IME_BUF_CAP ? (size_t)UI_IME_BUF_CAP : (size_t)out_cap;
-    uint64_t n = 0u;
+    if (!s || (!out && out_cap > 0u)) return 0u;
+    size_t cap = out_cap > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)out_cap;
     pthread_mutex_lock(&s->mu);
-    if (s->ime_preedit_len > 0u) {
-        n = (uint64_t)ui_utf8_clamp((const uint8_t *)s->ime_preedit, s->ime_preedit_len, cap);
-        if (n > 0u) memcpy(out, s->ime_preedit, (size_t)n);
-        if (n < cap) out[n] = 0u;
-    }
+    uint64_t n = (uint64_t)ui_ime_buf_read(&s->ime_preedit, out, cap);
     pthread_mutex_unlock(&s->mu);
     return n;
 }
 
 uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *out, uint64_t out_cap) {
     BORROW_SHELL(s, host);
-    if (!s || !out || out_cap == 0u) return 0u;
-    size_t cap = out_cap > (uint64_t)UI_IME_BUF_CAP ? (size_t)UI_IME_BUF_CAP : (size_t)out_cap;
-    uint64_t n = 0u;
+    if (!s || (!out && out_cap > 0u)) return 0u;
+    size_t cap = out_cap > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)out_cap;
     pthread_mutex_lock(&s->mu);
-    n = (uint64_t)ui_ime_commit_queue_pop(&s->ime_commits, out, cap);
+    uint64_t n = (uint64_t)ui_ime_commit_queue_pop(&s->ime_commits, out, cap);
     pthread_mutex_unlock(&s->mu);
     return n;
 }
@@ -4823,6 +4936,8 @@ static void finish_close_shell(MacShell *s) {
     free(s->overlay_hits_heap);
     s->overlay_hits_heap = NULL;
     s->overlay_hits_len = 0u;
+    ui_ime_buf_free(&s->ime_preedit);
+    ui_ime_commit_queue_free(&s->ime_commits);
     pthread_cond_destroy(&s->cv);
     pthread_mutex_destroy(&s->mu);
     pthread_mutex_destroy(&s->a11y_mu);
@@ -4901,11 +5016,10 @@ uint64_t blood_ui_adopt(uint64_t host) {
     s->left_drag_owner = 0u;
     s->pointer_on_sibling = false;
     s->ime_cursor = (UiImeCursor){ 0 };
-    s->ime_preedit_len = 0u;
+    ui_ime_buf_free(&s->ime_preedit);
     s->ime_preedit_sel_start = 0u;
     s->ime_preedit_sel_end = 0u;
-    s->ime_preedit[0] = '\0';
-    s->ime_commits = (UiImeCommitQueue){ 0 };
+    ui_ime_commit_queue_free(&s->ime_commits);
     s->ime_handled_key = false;
     s->ime_in_key = false;
     s->ime_had_preedit = false;

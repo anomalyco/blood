@@ -348,8 +348,7 @@ typedef struct WinShell {
 
     // IMM32 IME staging
     UiImeCursor       ime_cursor;
-    char              ime_preedit[UI_IME_BUF_CAP];
-    uint32_t          ime_preedit_len;
+    UiImeBuf          ime_preedit;
     UiImeCommitQueue  ime_commits;
 
     // Reusable scratch buffers for lowering IconRun entries into TextRuns.
@@ -908,22 +907,23 @@ static void handle_ime_composition(WinShell *s, LPARAM lp) {
                             int n8 = WideCharToMultiByte(CP_UTF8, 0u, wbuf, wc, (char *)u8, need, NULL, NULL);
                             if (n8 > 0) {
                                 AcquireSRWLockExclusive(&s->mu);
-                                bool composed = s->ime_preedit_len > 0u;
-                                uint32_t queued = ui_ime_commit_queue_push(&s->ime_commits, u8, (size_t)n8);
+                                bool composed = s->ime_preedit.len > 0u;
+                                uint32_t queued = ui_ime_commit_queue_push(
+                                    &s->ime_commits, u8, (size_t)n8);
                                 if (queued > 0u) {
                                     int32_t first = (int32_t)ui_utf8_first_scalar(u8, queued);
-                                    if (!push_locked(s, (HostEvent){
+                                    if (push_locked(s, (HostEvent){
                                         .kind = UI_EV_COMMIT,
                                         .mods = composed ? UI_COMMIT_COMPOSED : 0u,
                                         .a = (int32_t)queued,
                                         .b = first,
                                         .t_ns = ts,
                                     })) {
+                                        ui_ime_buf_clear(&s->ime_preedit);
+                                    } else {
                                         ui_ime_commit_queue_unpush(&s->ime_commits);
                                     }
                                 }
-                                s->ime_preedit_len = 0u;
-                                s->ime_preedit[0] = '\0';
                                 ReleaseSRWLockExclusive(&s->mu);
                             }
                             free(u8);
@@ -939,6 +939,7 @@ static void handle_ime_composition(WinShell *s, LPARAM lp) {
         LONG bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, NULL, 0u);
         uint32_t pre_len = 0u;
         uint32_t byte_cur = 0u;
+        bool emit_preedit = false;
         if (bytes > 0) {
             size_t wcount = (size_t)bytes / sizeof(wchar_t);
             wchar_t *wbuf = calloc(wcount + 1u, sizeof(wchar_t));
@@ -952,12 +953,11 @@ static void handle_ime_composition(WinShell *s, LPARAM lp) {
                         if (u8) {
                             int n8 = WideCharToMultiByte(CP_UTF8, 0u, wbuf, wc, (char *)u8, need, NULL, NULL);
                             if (n8 > 0) {
-                                size_t clamped = ui_utf8_clamp(u8, (size_t)n8, UI_IME_BUF_CAP - 1u);
                                 AcquireSRWLockExclusive(&s->mu);
-                                if (clamped > 0u) memcpy(s->ime_preedit, u8, clamped);
-                                s->ime_preedit[clamped] = '\0';
-                                s->ime_preedit_len = (uint32_t)clamped;
-                                pre_len = s->ime_preedit_len;
+                                if (ui_ime_buf_set(&s->ime_preedit, u8, (size_t)n8)) {
+                                    pre_len = s->ime_preedit.len;
+                                    emit_preedit = true;
+                                }
                                 ReleaseSRWLockExclusive(&s->mu);
 
                                 if ((lp & GCS_CURSORPOS) != 0) {
@@ -981,17 +981,19 @@ static void handle_ime_composition(WinShell *s, LPARAM lp) {
             }
         } else {
             AcquireSRWLockExclusive(&s->mu);
-            s->ime_preedit_len = 0u;
-            s->ime_preedit[0] = '\0';
+            ui_ime_buf_clear(&s->ime_preedit);
             ReleaseSRWLockExclusive(&s->mu);
+            emit_preedit = true;
         }
-        (void)push_event_shell(s, (HostEvent){
-            .kind = UI_EV_PREEDIT,
-            .mods = pre_len,
-            .a = (int32_t)byte_cur,
-            .b = (int32_t)byte_cur,
-            .t_ns = ts,
-        });
+        if (emit_preedit) {
+            (void)push_event_shell(s, (HostEvent){
+                .kind = UI_EV_PREEDIT,
+                .mods = pre_len,
+                .a = (int32_t)byte_cur,
+                .b = (int32_t)byte_cur,
+                .t_ns = ts,
+            });
+        }
     }
 
     ImmReleaseContext(s->hwnd, himc);
@@ -1555,9 +1557,8 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         case WM_IME_ENDCOMPOSITION: {
             bool had_preedit = false;
             AcquireSRWLockExclusive(&s->mu);
-            if (s->ime_preedit_len > 0u) {
-                s->ime_preedit_len = 0u;
-                s->ime_preedit[0] = '\0';
+            if (s->ime_preedit.len > 0u) {
+                ui_ime_buf_clear(&s->ime_preedit);
                 had_preedit = true;
             }
             ReleaseSRWLockExclusive(&s->mu);
@@ -1997,6 +1998,8 @@ static void destroy_shell(WinShell *s, bool save_png) {
     free(s->icon_runs);
     free(s->icon_text);
     free(s->icon_clips);
+    ui_ime_buf_free(&s->ime_preedit);
+    ui_ime_commit_queue_free(&s->ime_commits);
     free(s);
 }
 
@@ -2406,9 +2409,8 @@ uint64_t blood_ui_adopt(uint64_t host) {
     win_clear_pending_char(s);
     s->last_mods = 0u;
     s->ime_cursor = (UiImeCursor){ 0 };
-    s->ime_preedit_len = 0u;
-    s->ime_preedit[0] = '\0';
-    s->ime_commits = (UiImeCommitQueue){ 0 };
+    ui_ime_buf_free(&s->ime_preedit);
+    ui_ime_commit_queue_free(&s->ime_commits);
     bool had_pending = s->quit_pending;
     uint32_t saved_mods = s->quit_pending_mods;
     uint64_t saved_ns = s->quit_pending_ns;
@@ -3706,8 +3708,7 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
     deactivated = (s->ime_cursor.active != 0u && next.active == 0u);
     s->ime_cursor = next;
     if (next.active == 0u) {
-        s->ime_preedit_len = 0u;
-        s->ime_preedit[0] = '\0';
+        ui_ime_buf_clear(&s->ime_preedit);
     }
     ReleaseSRWLockExclusive(&s->mu);
 
@@ -3728,15 +3729,10 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
 // 42. blood_ui_ime_preedit
 uint64_t blood_ui_ime_preedit(uint64_t host, uint8_t *out, uint64_t out_cap) {
     BORROW_SHELL(s, host);
-    if (!s || !out || out_cap == 0uLL) return 0uLL;
-    size_t cap = out_cap > (uint64_t)UI_IME_BUF_CAP ? (size_t)UI_IME_BUF_CAP : (size_t)out_cap;
-    uint64_t n = 0uLL;
+    if (!s || (!out && out_cap > 0uLL)) return 0uLL;
+    size_t cap = out_cap > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)out_cap;
     AcquireSRWLockShared(&s->mu);
-    if (s->ime_preedit_len > 0u) {
-        n = (uint64_t)ui_utf8_clamp((const uint8_t *)s->ime_preedit, s->ime_preedit_len, cap);
-        if (n > 0uLL) memcpy(out, s->ime_preedit, (size_t)n);
-        if (n < (uint64_t)cap) out[n] = 0u;
-    }
+    uint64_t n = (uint64_t)ui_ime_buf_read(&s->ime_preedit, out, cap);
     ReleaseSRWLockShared(&s->mu);
     return n;
 }
@@ -3744,11 +3740,10 @@ uint64_t blood_ui_ime_preedit(uint64_t host, uint8_t *out, uint64_t out_cap) {
 // 43. blood_ui_ime_commit
 uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *out, uint64_t out_cap) {
     BORROW_SHELL(s, host);
-    if (!s || !out || out_cap == 0uLL) return 0uLL;
-    size_t cap = out_cap > (uint64_t)UI_IME_BUF_CAP ? (size_t)UI_IME_BUF_CAP : (size_t)out_cap;
-    uint64_t n = 0uLL;
+    if (!s || (!out && out_cap > 0uLL)) return 0uLL;
+    size_t cap = out_cap > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)out_cap;
     AcquireSRWLockExclusive(&s->mu);
-    n = (uint64_t)ui_ime_commit_queue_pop(&s->ime_commits, out, cap);
+    uint64_t n = (uint64_t)ui_ime_commit_queue_pop(&s->ime_commits, out, cap);
     ReleaseSRWLockExclusive(&s->mu);
     return n;
 }
