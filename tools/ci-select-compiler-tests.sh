@@ -515,14 +515,14 @@ while IFS= read -r f; do
     compiler/prove/*) printf 'compiler/prove/\n' >> "$tmp/prefixes"; expanded=1 ;;
     compiler/drive/session/resident.blood) pick "compiler/drive/daemon/state_tests.blood"; pick "compiler/drive/daemon/daemon_tests.blood" ;;
     compiler/drive/session/execute.blood) pick "compiler/drive/run_tests.blood"; pick "compiler/drive/qv2/frozen_ordinary_tests.blood"; pick "compiler/drive/qv2/scoped_borrow_tests.blood"; pick "compiler/drive/qv2/staged_tests.blood" ;;
-    compiler/query/stage/entry_needs.blood|compiler/drive/profile/query_prove.blood)
+    compiler/query/stage/entry_needs.blood|compiler/drive/profile/query_prove.blood|compiler/drive/lint/config.blood)
       pick "compiler/drive/session/prepare_readonly_tests.blood"
       ;;
     compiler/drive/test_plan_k2.blood) pick "compiler/drive/test_run/plan_tests.blood" ;; # drop once test_plan_k2.blood moves to test_run/plan.blood
     compiler/drive/test_run/exec/entry.blood|compiler/drive/test_run/exec/lock.blood) pick "compiler/drive/test_run/concurrent_tests.blood"; pick "compiler/drive/test_run/plan_tests.blood" ;;
     compiler/drive/test_run/exec/run.blood|compiler/drive/test_run/exec/batch.blood) pick "compiler/drive/test_run/concurrent_tests.blood" ;;
     compiler/drive/test_run/exec/core.blood) pick "compiler/drive/scalpel_tests.blood"; pick "compiler/drive/test_run/concurrent_tests.blood" ;;
-    compiler/drive/test_run/replay.blood) pick "compiler/drive/qv2/staged_tests.blood"; pick "compiler/drive/test_run/concurrent_tests.blood" ;;
+    compiler/drive/test_run/replay.blood) pick "compiler/drive/qv2/staged_tests.blood"; pick "compiler/drive/test_run/concurrent_tests.blood"; pick "compiler/drive/test_run/verdicts_tests.blood" ;;
     compiler/drive/cli_guide.blood) pick "compiler/drive/cli/eval_dx_tests.blood"; pick "compiler/drive/cli/new_tests.blood"; pick "compiler/drive/cli_tests.blood"; pick "compiler/drive/read/query_tests.blood"; pick "compiler/drive/scalpel_tests.blood" ;;
     compiler/drive/guide_data.blood) pick "compiler/drive/cli_parse_tests.blood"; pick "compiler/drive/cli_tests.blood" ;;
     compiler/drive/scalpel_cli.blood|compiler/drive/terminal.blood|compiler/drive/cli/views.blood|compiler/drive/test_run/receipt.blood|compiler/drive/packages/cli/authority.blood|compiler/drive/lint/cache.blood|compiler/drive/qv2/evidence.blood) pick "compiler/drive/scalpel_tests.blood" ;;
@@ -538,6 +538,38 @@ while IFS= read -r f; do
     compiler/drive_core/toolchain/musl.blood)
       pick "compiler/drive_core/toolchain/direct_ld_tests.blood"
       pick "compiler/drive_core/toolchain/link_exec_tests.blood"
+      ;;
+    compiler/drive/cli/rewrite.blood|compiler/drive/cli/rewrite/*.blood)
+      if ! is_test_file "$f"; then
+        pick "compiler/drive/cli/rewrite/hints_tests.blood"
+        pick "compiler/drive/cli/rewrite/release_tests.blood"
+        pick "compiler/drive/rewrite_tests.blood"
+      fi
+      ;;
+    compiler/drive_core/toolchain/clang_config.blood)
+      for _tt in direct_ld link_toolchain lld win_lld link_exec; do
+        pick "compiler/drive_core/toolchain/${_tt}_tests.blood"
+      done
+      pick "compiler/emit/cc/toolcache_tests.blood"
+      pick "compiler/emit/link_proof_tests.blood"
+      pick "compiler/emit/darwin_shim_tests.blood"
+      ;;
+    compiler/drive_core/workspace/locked_cache.blood)
+      pick "compiler/drive_core/workspace/lock_tests.blood"
+      pick "compiler/drive_core/workspace/pkg_manifest_tests.blood"
+      pick "compiler/drive_core/workspace/ws_sibling_tests.blood"
+      pick "compiler/drive/packages/fetch_tests.blood"
+      pick "compiler/drive/packages/cli_tests.blood"
+      ;;
+    compiler/emit/dev/selection.blood|compiler/emit/dev/projection.blood)
+      pick "compiler/emit/dev/index_tests.blood"
+      pick "compiler/emit/dev_incremental_tests.blood"
+      ;;
+    compiler/emit/cc_digest.blood)
+      pick "compiler/emit/cc_tests.blood"
+      ;;
+    compiler/emit/native/probe/paths.blood)
+      pick "compiler/emit/darwin_shim_tests.blood"
       ;;
     compiler/codec/expr/read_work.blood) pick "compiler/codec/tests/codec_expr_read_stack_tests.blood" ;;
     compiler/link/nominal_instances.blood|compiler/link/nominal.blood) pick "compiler/link/nominal_tests.blood"; pick "compiler/link/nominal_handoff_tests.blood"; pick "compiler/link/nominal_pipeline_tests.blood"; pick "compiler/drive/generic_recursive_e2e_tests.blood"; pick "compiler/emit/cdylib_header_tests.blood" ;;
@@ -555,7 +587,8 @@ while IFS= read -r f; do
     compiler/check/sig/type_wf.blood) pick "compiler/check/default_generic_args_tests.blood" ;;
     compiler/check/check/flow.blood|compiler/check/contracts/requires.blood|compiler/check/pattern/refutable.blood|compiler/check/provide/assert.blood|compiler/check/types/obligations/finish.blood) pick "compiler/check/pattern_guard_tests.blood" ;;
     compiler/check/call/materialize.blood|compiler/check/types/generic.blood|compiler/check/types/infer.blood|compiler/check/types/traits/evidence.blood) pick "compiler/check/aggregate_tests.blood" ;;
-    compiler/resolve/pat.blood|compiler/check/pattern.blood) pick "compiler/check/pattern_bare_tests.blood" ;;
+    compiler/resolve/pat.blood) pick "compiler/check/pattern_bare_tests.blood"; pick "compiler/resolve/pat_bare_tests.blood" ;;
+    compiler/check/pattern.blood) pick "compiler/check/pattern_bare_tests.blood" ;;
     compiler/syntax/parse/control.blood)
       for _pt in parse_pat parse_let_mut parse_if_chain parse_while parse_empty_body parse_words; do
         pick "compiler/syntax/${_pt}_tests.blood"
@@ -570,14 +603,14 @@ while IFS= read -r f; do
       ;;
     compiler/bir/symbol_id.blood) pick "compiler/llvm/llvm_preamble_tests.blood" ;;
     compiler/cfg/emit_bir.blood) pick "compiler/check/scalar_tests.blood" ;;
-    compiler/cfg/layer_call.blood|compiler/cfg/expand_cfg/splice.blood|compiler/cfg/lower_bir.blood|compiler/cfg/lower_bir/*)
+    compiler/cfg/emit_bir/blocks.blood|compiler/cfg/layer_call.blood|compiler/cfg/expand_cfg/splice.blood|compiler/cfg/lower_bir.blood|compiler/cfg/lower_bir/*)
       if ! is_test_file "$f"; then
         pick "compiler/cfg/lower_bir_bounds_tests.blood"
       fi
       ;;
     compiler/dev/worker.blood) pick "compiler/dev/channel_tests.blood"; pick "compiler/dev/cases_tests.blood" ;;
     compiler/dev/cases.blood) pick "compiler/dev/channel_tests.blood" ;;
-    compiler/diag/render/human.blood|compiler/diag/render/human_views.blood) pick "compiler/diag/scalpel_tests.blood" ;;
+    compiler/diag/render/highlight.blood|compiler/diag/render/human.blood|compiler/diag/render/human_views.blood) pick "compiler/diag/scalpel_tests.blood" ;;
     compiler/eval/schema/attrs.blood) pick "compiler/eval/schema_attr_key_tests.blood" ;;
     # compiler/eval/ has no eval_tests.blood or value_tests.blood, so value.blood and
     # value/*.blood edits otherwise select zero eval suites and miss regressions such as
@@ -776,10 +809,9 @@ while IFS= read -r hf; do
   esac
 done < "$tmp/all_changed"
 
-# Incremental cache-key property tests and warm-vs-cold differential suites span multiple emitter,
-# driver, and close modules whose stems do not match those test files. Scan `changed` separately so
-# existing per-file `case $f in` arms (such as `compiler/drive/test_run/replay.blood`) are never
-# shadowed, and skip test-only edits.
+# Non-shadowing second pass over non-test `changed` files: adds cross-cutting and multi-suite
+# triggers (cache-key/differential, toolchain, lint, and std/rt mappings) without shadowing or
+# duplicating existing per-file `case $f in` arms (such as `replay.blood` or `cli/views.blood`).
 while IFS= read -r cf; do
   case $cf in
     *.blood|*.blood\") ;;
@@ -860,6 +892,17 @@ while IFS= read -r cf; do
       ;;
     compiler/lint/types.blood|compiler/drive/lint/fix_plan.blood|compiler/drive/lint/run.blood)
       pick "compiler/lint/fixable_tests.blood"
+      ;;
+    compiler/drive/lint/graph.blood|compiler/drive/cli/views.blood|compiler/drive/cli.blood)
+      pick "compiler/drive/lint/dead_tests.blood"
+      ;;
+    compiler/drive_core/toolchain/direct_ld.blood)
+      pick "compiler/drive_core/toolchain/clang_config_tests.blood"
+      pick "compiler/drive_core/toolchain/lld_tests.blood"
+      ;;
+    compiler/drive_core/toolchain/link_toolchain.blood)
+      pick "compiler/drive_core/toolchain/clang_config_tests.blood"
+      pick "compiler/drive_core/toolchain/win_lld_tests.blood"
       ;;
   esac
 done < "$tmp/changed"
