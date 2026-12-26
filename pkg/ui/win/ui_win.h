@@ -94,6 +94,7 @@ void           ui_text_set_scale(UiText *t, float scale);
 void           ui_text_begin_frame(UiText *t);
 bool           ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 bool           ui_text_has_icon_face(const UiText *t);
+bool           ui_text_has_icon_glyph(const UiText *t, uint32_t codepoint);
 // Returns DWRITE_FONT_STYLE (0 normal, 1 oblique, 2 italic) for a registered slot, or UINT32_MAX if unset.
 uint32_t       ui_text_face_style(const UiText *t, uint32_t face);
 uint32_t       ui_text_shape(
@@ -279,6 +280,7 @@ typedef void (*UiWinA11yActionFn)(void *ctx, uint32_t action, uint64_t node_id);
 UiWinA11y *ui_win_a11y_create(const char *title_utf8, UiWinA11yActionFn on_action, void *action_ctx);
 void       ui_win_a11y_set_hwnd(UiWinA11y *a, void *hwnd);
 void       ui_win_a11y_set_scale(UiWinA11y *a, float dpi_scale, float ui_scale);
+void       ui_win_a11y_set_title(UiWinA11y *a, const char *title_utf8);
 // When focus_changed is true, updates focus to focus_id (or clears on 0 / unknown ID).
 // When focus_changed is false, preserves existing focus unless the focused node was removed.
 bool       ui_win_a11y_update(

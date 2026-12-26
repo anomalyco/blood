@@ -804,6 +804,18 @@ static void maybe_push_mods(WinShell *s, uint32_t cur_mods, uint64_t ts) {
 // -----------------------------------------------------------------------------
 // Win32 Clipboard UTF-8 <-> UTF-16 (CF_UNICODETEXT)
 // -----------------------------------------------------------------------------
+// Another process (such as a clipboard manager or viewer) can briefly hold the
+// Win32 clipboard lock and cause OpenClipboard to fail with ERROR_ACCESS_DENIED.
+static bool win_open_clipboard(HWND hwnd) {
+    static const DWORD k_delays_ms[] = { 1u, 2u, 4u, 8u, 16u };
+    const size_t retries = sizeof(k_delays_ms) / sizeof(k_delays_ms[0]);
+    for (size_t attempt = 0u; ; attempt++) {
+        if (OpenClipboard(hwnd)) return true;
+        if (attempt >= retries || GetLastError() != ERROR_ACCESS_DENIED) return false;
+        Sleep(k_delays_ms[attempt]);
+    }
+}
+
 bool ui_win_clipboard_set_utf8(uint64_t host, const uint8_t *utf8, uint64_t len) {
     BORROW_SHELL(s, host);
     if (!s || s->headless || !s->hwnd) return false;
@@ -833,7 +845,7 @@ bool ui_win_clipboard_set_utf8(uint64_t host, const uint8_t *utf8, uint64_t len)
     }
     GlobalUnlock(hmem);
 
-    if (!OpenClipboard(s->hwnd)) {
+    if (!win_open_clipboard(s->hwnd)) {
         GlobalFree(hmem);
         return false;
     }
@@ -850,7 +862,7 @@ bool ui_win_clipboard_set_utf8(uint64_t host, const uint8_t *utf8, uint64_t len)
 uint64_t ui_win_clipboard_get_utf8(uint64_t host, uint8_t *out, uint64_t out_cap) {
     BORROW_SHELL(s, host);
     if (!s || s->headless || !s->hwnd) return 0uLL;
-    if (!OpenClipboard(s->hwnd)) return 0uLL;
+    if (!win_open_clipboard(s->hwnd)) return 0uLL;
     uint64_t result = 0uLL;
     HANDLE hdata = GetClipboardData(CF_UNICODETEXT);
     if (hdata) {
@@ -2628,6 +2640,9 @@ uint64_t blood_ui_set_title(uint64_t host, const uint8_t *title, uint64_t title_
         if (tl > 0u) memcpy(s->title, title, tl);
     }
     s->title[tl] = '\0';
+    AcquireSRWLockShared(&s->a11y_mu);
+    if (s->a11y) ui_win_a11y_set_title(s->a11y, s->title);
+    ReleaseSRWLockShared(&s->a11y_mu);
     if (s->headless) return 1uLL;
     if (!s->hwnd) return 0uLL;
     wchar_t wtitle[256];
@@ -2999,8 +3014,8 @@ static const WinIconMap k_win_icon_map[] = {
     { "terminal.fill",              "\xEE\x9D\x96", ">", true },               // E756 CommandPrompt / >
     { "lock",                       "\xEE\x9C\xAE", "\xE2\x80\xA2", true }, // E72E Lock / •
     { "lock.fill",                  "\xEE\x9C\xAE", "\xE2\x80\xA2", true }, // E72E Lock / •
-    { "eye",                        "\xEE\x9E\xB3", "o", true },               // E7B3 View / o
-    { "eye.slash",                  "\xEE\xA3\xB4", "-", true },               // E8F4 RedEye (MDL2+Fluent) / -
+    { "eye",                        "\xEE\xA2\x90", "o", true },               // E890 View / o
+    { "eye.slash",                  "\xEE\xB4\x9A", "-", true },               // ED1A Hide / -
     { "link",                       "\xEE\x9C\x9B", "#", true },               // E71B Link / #
     { "globe",                      "\xEE\x9D\xB4", "o", true },               // E774 Globe / o
     { "clock",                      "\xEE\xA0\xA3", "o", true },               // E823 Recent / o
@@ -3011,6 +3026,82 @@ static const WinIconMap k_win_icon_map[] = {
     { "house.fill",                 "\xEE\xA0\x8F", "^", true },               // E80F Home / ^
     { "square.and.arrow.up",        "\xEE\x9C\xAD", "^", true },               // E72D Share / ^
     { "tray",                       "\xEE\xA3\xB1", "=", true },               // E8F1 Library / =
+    { "arrow.triangle.2.circlepath",              "\xEE\xA2\x95", "\xE2\x86\xBB", true }, // E895 Sync / ↻
+    { "arrow.up.and.down",                        "\xEE\xA3\x8B", "\xE2\x86\x95", true }, // E8CB Sort / ↕
+    { "arrow.up.right.square",                    "\xEE\xA2\xA7", "\xE2\x86\x97", true }, // E8A7 OpenInNewWindow / ↗
+    { "arrow.uturn.backward",                     "\xEE\x9E\xA7", "\xE2\x86\xA9", true }, // E7A7 Undo / ↩
+    { "arrow.uturn.backward.square",              "\xEE\xA5\x84", "\xE2\x86\xA9", true }, // E944 ReturnToWindow / ↩
+    { "return",                                   "\xEE\x9D\x91", "\xE2\x86\xB5", true }, // E751 ReturnKey / ↵
+    { "return.left",                              "\xEE\x9D\x91", "\xE2\x86\xB5", true }, // E751 ReturnKey / ↵
+    { "square.and.arrow.down",                    "\xEE\xA2\x96", "\xE2\x86\x93", true }, // E896 Download / ↓
+    { "tray.and.arrow.down",                      "\xEE\xA2\x96", "\xE2\x86\x93", true }, // E896 Download / ↓
+    { "antenna.radiowaves.left.and.right",        "\xEE\xA2\x8A", "*",            true }, // E88A WifiHotspot / *
+    { "mic",                                      "\xEE\x9C\xA0", "o",            true }, // E720 Microphone / o
+    { "mic.fill",                                 "\xEE\xB1\xB1", "o",            true }, // EC71 MicOn / o
+    { "mic.slash",                                "\xEF\x9E\x81", "/",            true }, // F781 MicOff2 / /
+    { "speaker.slash",                            "\xEE\x9D\x8F", "x",            true }, // E74F Mute / x
+    { "speaker.wave.2",                           "\xEE\xA6\x94", ")",            true }, // E994 Volume2 / )
+    { "waveform",                                 "\xEE\xA4\xBE", "~",            true }, // E93E Streaming / ~
+    { "waveform.badge.mic",                       "\xEF\x84\xAE", "~",            true }, // F12E MicrophoneListening / ~
+    { "waveform.badge.plus",                      "\xEE\xA3\x96", "+",            true }, // E8D6 Audio / +
+    { "waveform.circle",                          "\xEE\xA4\xBE", "~",            true }, // E93E Streaming / ~
+    { "waveform.path.ecg",                        "\xEE\xA7\x99", "~",            true }, // E9D9 Diagnostic / ~
+    { "play.circle",                              "\xEE\x9D\xA8", "\xE2\x96\xB8", true }, // E768 Play / ▸
+    { "pause.circle",                             "\xEF\x8B\x99", "=",            true }, // F2D9 CirclePause (Fluent) / =
+    { "stop.circle",                              "\xEE\xB8\x9B", "\xE2\x96\xA0", true }, // EE1B RecordStop (Fluent) / ■
+    { "stop.circle.fill",                         "\xEE\xB8\x9B", "\xE2\x96\xA0", true }, // EE1B RecordStop (Fluent) / ■
+    { "record.circle",                            "\xEE\x9F\x88", "\xE2\x97\x8F", true }, // E7C8 Record / ●
+    { "recordingtape",                            "\xEE\xA5\xAA", "o",            true }, // E96A StorageTape / o
+    { "video",                                    "\xEE\x9C\x94", "\xE2\x96\xB8", true }, // E714 Video / ▸
+    { "video.fill",                               "\xEE\xA8\x8C", "\xE2\x96\xB8", true }, // EA0C VideoSolid / ▸
+    { "camera",                                   "\xEE\x9C\xA2", "\xE2\x96\xA1", true }, // E722 Camera / □
+    { "camera.viewfinder",                        "\xEE\x9C\xA2", "\xE2\x96\xA1", true }, // E722 Camera / □
+    { "crop",                                     "\xEE\x9E\xA8", "#",            true }, // E7A8 Crop / #
+    { "photo",                                    "\xEE\xAE\x9F", "\xE2\x96\xA1", true }, // EB9F Photo2 / □
+    { "viewfinder",                               "\xEF\x86\xA2", "\xE2\x96\xA1", true }, // F1A2 FullView (Fluent) / □
+    { "text.viewfinder",                          "\xEF\x9A\x83", "A",            true }, // F683 TextSelect (Fluent) / A
+    { "rectangle.dashed",                         "\xEE\xBC\xA0", "\xE2\x96\xA1", true }, // EF20 Marquee / □
+    { "app.dashed",                               "\xEE\xBC\xA0", "\xE2\x96\xA1", true }, // EF20 Marquee / □
+    { "display",                                  "\xEE\x9F\xB4", "\xE2\x96\xA1", true }, // E7F4 TVMonitor / □
+    { "macwindow",                                "\xEE\x9C\xB7", "\xE2\x96\xA1", true }, // E737 Favicon / □
+    { "menubar.rectangle",                        "\xEE\xB5\xAE", "=",            true }, // ED6E Snaptop (Fluent) / =
+    { "rectangle.bottomthird.inset.filled",       "\xEE\xA4\x8E", "_",            true }, // E90E DockBottom / _
+    { "rectangle.stack.badge.minus",              "\xEE\xA3\xA6", "-",            true }, // E8E6 ClearSelection / -
+    { "capslock",                                 "\xEE\x9D\x92", "\xE2\x87\xAA", true }, // E752 UpArrowShiftKey / ⇪
+    { "command",                                  "\xEE\xB6\xA7", "^",            true }, // EDA7 KeyboardShortcut / ^
+    { "computermouse",                            "\xEE\xA5\xA2", "o",            true }, // E962 Mouse / o
+    { "hand.raised",                              "\xEF\x89\xB1", "*",            true }, // F271 PointerHand / *
+    { "hand.tap",                                 "\xEE\xA0\x95", "*",            true }, // E815 Touch / *
+    { "keyboard",                                 "\xEE\x9D\xA5", "#",            true }, // E765 KeyboardClassic / #
+    { "memorychip",                               "\xEE\xBA\xA1", "#",            true }, // EEA1 CPU (Fluent) / #
+    { "circle.lefthalf.filled",                   "\xEE\x9E\xA1", "\xE2\x97\x90", true }, // E7A1 Contrast (Fluent) / ◐
+    { "paintpalette",                             "\xEE\x9E\x90", "*",            true }, // E790 Color / *
+    { "sun.max",                                  "\xEE\x9C\x86", "\xE2\x98\x80", true }, // E706 Brightness / ☀
+    { "pencil.and.outline",                       "\xEE\xA4\xA9", "/",            true }, // E929 Handwriting / /
+    { "pencil.tip",                               "\xEE\xB5\xA3", "/",            true }, // ED63 Pencil / /
+    { "pencil.tip.crop.circle",                   "\xEE\xB7\x86", "/",            true }, // EDC6 PenWorkspace / /
+    { "signature",                                "\xEE\xBC\xBF", "~",            true }, // EF3F SignatureCapture / ~
+    { "book.closed",                              "\xEE\xA0\xAD", "\xE2\x96\xA1", true }, // E82D Dictionary / □
+    { "text.book.closed",                         "\xEE\xA0\xAD", "\xE2\x96\xA1", true }, // E82D Dictionary / □
+    { "captions.bubble",                          "\xEE\xB4\x9E", "=",            true }, // ED1E Subtitles / =
+    { "chevron.left.forwardslash.chevron.right",  "\xEE\xA5\x83", "<>",           true }, // E943 Code / <>
+    { "clipboard",                                "\xEF\x83\xA3", "\xE2\x96\xA1", true }, // F0E3 ClipboardList / □
+    { "doc.on.clipboard",                         "\xEE\x9D\xBF", "\xE2\x96\xA1", true }, // E77F Paste / □
+    { "list.bullet",                              "\xEE\xA3\xBD", "=",            true }, // E8FD BulletedList / =
+    { "number",                                   "#",            "#",            false }, // ASCII # (no standalone PUA glyph)
+    { "quote.bubble",                             "\xEE\xA4\x8A", "\"",           true }, // E90A Comment / "
+    { "text.append",                              "\xEE\xB3\x88", "+",            true }, // ECC8 AddTo / +
+    { "text.badge.checkmark",                     "\xEE\xA7\x95", "\xE2\x9C\x93", true }, // E9D5 CheckList / ✓
+    { "text.badge.minus",                         "\xEE\xB3\x89", "-",            true }, // ECC9 RemoveFrom / -
+    { "text.cursor",                              "\xEE\xA4\xB3", "I",            true }, // E933 IBeam / I
+    { "text.quote",                               "\xEE\xA6\xB2", "\"",           true }, // E9B2 LeftDoubleQuote / "
+    { "chart.bar",                                "\xEE\xA7\x92", "#",            true }, // E9D2 AreaChart / #
+    { "clock.arrow.circlepath",                   "\xEE\xA0\x9C", "\xE2\x86\xBA", true }, // E81C History / ↺
+    { "exclamationmark.triangle.fill",            "\xEE\xA0\x94", "!",            true }, // E814 IncidentTriangle / !
+    { "flask",                                    "\xEF\x86\x96", "*",            true }, // F196 Beaker (Fluent) / *
+    { "person.2.slash",                           "\xEE\xA3\xB8", "x",            true }, // E8F8 BlockContact / x
+    { "person.2.wave.2",                          "\xEE\x9C\x96", "o",            true }, // E716 People / o
+    { "timer",                                    "\xEE\xA4\x96", "o",            true }, // E916 Stopwatch / o
 };
 
 static void *win_ensure_buf(void *ptr, size_t *cap, size_t need, size_t elem_size) {
@@ -3061,14 +3152,25 @@ static bool win_caller_run_valid(const TextRun *tr, const uint8_t *text_bytes, u
     return true;
 }
 
-static const char *win_lookup_symbol(const uint8_t *name, uint32_t len, bool has_icon_face, uint8_t *out_face) {
+static uint32_t win_decode_pua_utf8(const char *s) {
+    const uint8_t *b = (const uint8_t *)s;
+    if (!b || (b[0] & 0xF0u) != 0xE0u || (b[1] & 0xC0u) != 0x80u || (b[2] & 0xC0u) != 0x80u) return 0u;
+    return ((uint32_t)(b[0] & 0x0Fu) << 12) | ((uint32_t)(b[1] & 0x3Fu) << 6) | (uint32_t)(b[2] & 0x3Fu);
+}
+
+static const char *win_lookup_symbol(const uint8_t *name, uint32_t len, const UiText *txt, bool has_icon_face, uint8_t *out_face) {
     size_t n = sizeof(k_win_icon_map) / sizeof(k_win_icon_map[0]);
     for (size_t i = 0u; i < n; i++) {
         size_t kl = strlen(k_win_icon_map[i].name);
         if (kl == (size_t)len && memcmp(k_win_icon_map[i].name, name, kl) == 0) {
             if (has_icon_face && k_win_icon_map[i].is_pua) {
-                *out_face = (uint8_t)UI_FACE_ICON;
-                return k_win_icon_map[i].fluent;
+                // Guard Fluent-only PUA codepoints when falling back to Segoe MDL2 Assets
+                // (Windows 10) or an older SegoeIcons.ttf so missing glyphs never draw tofu.
+                uint32_t cp = win_decode_pua_utf8(k_win_icon_map[i].fluent);
+                if (cp != 0u && ui_text_has_icon_glyph(txt, cp)) {
+                    *out_face = (uint8_t)UI_FACE_ICON;
+                    return k_win_icon_map[i].fluent;
+                }
             }
             *out_face = 0u;
             return (!k_win_icon_map[i].is_pua) ? k_win_icon_map[i].fluent : k_win_icon_map[i].ascii;
@@ -3191,7 +3293,8 @@ static void win_lower_icons(
     if (!text_bytes && text_len > 0uLL) text_len = 0uLL;
     if (text_len > (uint64_t)SIZE_MAX) return;
     uint32_t in_n = (uint32_t)(icon_count < (uint64_t)UINT32_MAX ? icon_count : (uint64_t)UINT32_MAX);
-    bool has_icon_face = ui_text_has_icon_face(ui_gpu_text(s->gpu));
+    const UiText *txt = ui_gpu_text(s->gpu);
+    bool has_icon_face = ui_text_has_icon_face(txt);
     bool copied_text = false;
     bool copied_clips = false;
     uint32_t ic_out = 0u;
@@ -3303,7 +3406,7 @@ static void win_lower_icons(
                 glyph = is_dir ? "\xE2\x96\xA0" : "\xE2\x96\xA1";
             }
         } else {
-            glyph = win_lookup_symbol(name, ic->byte_len, has_icon_face, &face);
+            glyph = win_lookup_symbol(name, ic->byte_len, txt, has_icon_face, &face);
         }
         tr.face = face;
 
