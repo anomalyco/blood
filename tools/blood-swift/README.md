@@ -19,8 +19,11 @@ cp -R "$ROOT/tools/blood-swift" "$WORK/tools/blood-swift"
 printf 'Workspace { members: ["std", "pkg/abi", "tools/blood-swift"] }\n' > "$WORK/workspace.blood"
 
 BLOOD=/path/to/blood
-$BLOOD --db $ROOT/target/db-apple load "$WORK"
-$BLOOD --db $ROOT/target/db-apple build blood_swift.main --dev -o $ROOT/target/tool/blood_swift
+(
+  cd "$WORK"
+  $BLOOD --db $ROOT/target/db-apple load .
+  $BLOOD --db $ROOT/target/db-apple build blood_swift.main --dev -o $ROOT/target/tool/blood_swift
+)
 ```
 
 A sealed std store (`blood build --std-store DIR`) can be passed later with
