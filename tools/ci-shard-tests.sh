@@ -12,7 +12,7 @@
 #
 # Prints the LC_ALL=C-sorted paths assigned to SHARD (1 <= SHARD <= TOTAL <= 9999), one per line.
 # Prints nothing and exits 0 when the input or the shard's slice is empty. Exits 2 on invalid
-# arguments or unreadable input.
+# arguments, unreadable input, or a failed file-size probe.
 #
 # `--list-focused` discovers the focused compiler and std test list from the repository root,
 # refusing any path with a byte outside [A-Za-z0-9._/-] (including newlines).
@@ -22,23 +22,27 @@ LC_ALL=C; export LC_ALL
 usage() { awk 'NR == 1 { next } !/^#/ { exit } { sub(/^# ?/, ""); print }' "$0"; }
 die() { printf 'tools/ci-shard-tests.sh: %s\n' "$*" >&2; exit 2; }
 
+tmp=
+cleanup() {
+  trap '' HUP INT TERM
+  trap - EXIT
+  [ -z "$tmp" ] || rm -rf "$tmp"
+}
+init_tmp() {
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/ci-shard.XXXXXX")
+  trap cleanup EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
+
 if [ $# -eq 1 ] && { [ "$1" = "-h" ] || [ "$1" = "--help" ]; }; then
   usage
   exit 0
 fi
 
 if [ $# -eq 1 ] && [ "$1" = "--list-focused" ]; then
-  tmp=$(mktemp -d "${TMPDIR:-/tmp}/ci-shard.XXXXXX")
-  cleanup() {
-    trap '' HUP INT TERM
-    trap - EXIT
-    rm -rf "$tmp"
-  }
-  trap cleanup EXIT
-  trap 'exit 129' HUP
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
-
+  init_tmp
   find compiler/query compiler/store_v2 compiler/dev_arm64 -type f \
     \( -name '*_tests.blood' -o -name '*_test.blood' -o -name '*_spec.blood' -o -name 'tests.blood' -o -path '*/tests/*.blood' \) \
     -exec sh -c '
@@ -64,7 +68,7 @@ fi
 
 shard=$1
 total=$2
-input=${3:--}
+input=${3--}
 
 case $total in
   [1-9]|[1-9][0-9]|[1-9][0-9][0-9]|[1-9][0-9][0-9][0-9]) ;;
@@ -79,21 +83,13 @@ if ! [ "$shard" -le "$total" ] 2>/dev/null; then
 fi
 
 if [ "$input" != "-" ]; then
+  [ -n "$input" ] || die "input file path is empty"
   [ -e "$input" ] || die "input file not found: $input"
   [ ! -d "$input" ] || die "input path is a directory: $input"
   [ -r "$input" ] || die "input file is not readable: $input"
 fi
 
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/ci-shard.XXXXXX")
-cleanup() {
-  trap '' HUP INT TERM
-  trap - EXIT
-  rm -rf "$tmp"
-}
-trap cleanup EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+init_tmp
 
 if [ "$input" = "-" ]; then
   awk 'NF > 0' > "$tmp/nonblank"
@@ -106,17 +102,26 @@ if [ ! -s "$tmp/paths" ]; then
   exit 0
 fi
 
+tab=$(printf '\t')
 while IFS= read -r p || [ -n "$p" ]; do
-  if [ -f "$p" ] && [ -r "$p" ]; then
-    sz=$(wc -c < "$p" 2>/dev/null) || sz=0
-    sz=$((sz + 0))
+  if [ -f "$p" ]; then
+    sz=$(wc -c < "$p") || die "failed to size: $p"
+    while :; do
+      case $sz in
+        ' '*|"$tab"*) sz=${sz#?} ;;
+        *' '|*"$tab") sz=${sz%?} ;;
+        *) break ;;
+      esac
+    done
+    case $sz in
+      ''|*[!0-9]*) die "invalid byte size for $p: $sz" ;;
+    esac
   else
     sz=0
   fi
   printf '%s\t%s\n' "$sz" "$p"
 done < "$tmp/paths" > "$tmp/sized"
 
-tab=$(printf '\t')
 LC_ALL=C sort -t "$tab" -k1,1nr -k2 "$tmp/sized" > "$tmp/sorted"
 awk -F '\t' -v shard="$shard" -v total="$total" '
   BEGIN {

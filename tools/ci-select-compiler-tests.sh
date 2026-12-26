@@ -1,7 +1,7 @@
 #!/bin/sh
 # tools/ci-select-compiler-tests.sh - the compiler, std, verify, crypto/TLS, and pkg/ui* test files a change touches.
 #
-#   tools/ci-select-compiler-tests.sh [--os linux|macos|windows|any] BASE [HEAD]
+#   tools/ci-select-compiler-tests.sh [--os linux|macos|windows|any] [--direct-out FILE] BASE [HEAD]
 #
 # Prints, sorted and one per line, the .blood test files under compiler/, std/, pkg/verify/,
 # pkg/tls/, pkg/http/tls/, and pkg/ui/ selected for edits between BASE and HEAD (default HEAD):
@@ -35,9 +35,10 @@
 # Non-.blood changes (e.g. READMEs) are ignored unless matched by `tools/ci-host-test-inputs.tsv`,
 # and only paths present in HEAD's scoped roots are printed. Missing manifest tests warn to stderr
 # and are skipped so deletions do not fail selection. Prints nothing and exits 0 when nothing is selected.
+# Pass `--direct-out FILE` to also write the sorted subset of directly edited test files in HEAD to FILE.
 #
-# Also checks that every `.blood` test file in HEAD's scoped roots that invokes `drive_copy_std(`
-# or `copy_std_sources(` (ignoring `fn` definitions, comments, ordinary/raw/byte/C/triple-quoted
+# Also checks that every `.blood` test file in HEAD's scoped roots that invokes `drive_copy_std(`,
+# `drive_stage_std(`, or `copy_std_sources(` (ignoring `fn` definitions, comments, ordinary/raw/byte/C/triple-quoted
 # string literals, and char literals) has a row in `tools/ci-host-test-inputs.tsv`, and that the
 # manifest is well-formed; exits 2 on error.
 #
@@ -61,7 +62,7 @@ usage() { awk 'NR == 1 { next } !/^#/ { exit } { sub(/^# ?/, ""); print }' "$0";
 die() { printf 'tools/ci-select-compiler-tests.sh: %s\n' "$*" >&2; exit 2; }
 is_test_file() {
   case $1 in
-    compiler/eval/interp_test.blood) return 1 ;;
+    compiler/eval/interp_test.blood|pkg/ui/app/guide_tests.blood) return 1 ;;
     *_tests.blood|*_test.blood|*_spec.blood|*/tests.blood|*_tests.blood\"|*_test.blood\"|*_spec.blood\"|*/tests.blood\") return 0 ;;
     *) return 1 ;;
   esac
@@ -70,6 +71,8 @@ warn() { printf 'tools/ci-select-compiler-tests.sh: warning: %s\n' "$*" >&2; }
 
 target_os=any
 emit_host_eres=0
+direct_out=
+direct_out_set=0
 while [ $# -gt 0 ]; do
   case $1 in
     -h|--help) usage; exit 0 ;;
@@ -80,6 +83,15 @@ while [ $# -gt 0 ]; do
       ;;
     --os=*)
       target_os=${1#--os=}
+      shift
+      ;;
+    --direct-out)
+      [ $# -ge 2 ] || die "--direct-out requires an argument"
+      direct_out=$2; direct_out_set=1
+      shift 2
+      ;;
+    --direct-out=*)
+      direct_out=${1#--direct-out=}; direct_out_set=1
       shift
       ;;
     --host-input-eres)
@@ -221,6 +233,15 @@ host_manifest_awk() {
   esac
 }
 
+if [ "$direct_out_set" -eq 1 ]; then
+  [ -n "$direct_out" ] || die "--direct-out path must not be empty"
+  [ "$emit_host_eres" -eq 0 ] || die "--direct-out cannot combine with --host-input-eres"
+  case $direct_out in
+    /*) ;;
+    *) direct_out="$(pwd)/$direct_out" ;;
+  esac
+fi
+
 if [ "$emit_host_eres" -eq 1 ]; then
   [ $# -le 1 ] || die "--host-input-eres takes at most one manifest path"
   if [ $# -eq 1 ]; then
@@ -308,13 +329,13 @@ fi
 
 # Verify no scoped .blood test invokes drive_copy_std( or copy_std_sources( without a manifest row.
 grep_rc=0
-git -c core.quotePath=true grep -lI -w --full-name -e "drive_copy_std" -e "copy_std_sources" "$head" -- "$@" > "$tmp/host_cands" 2>/dev/null || grep_rc=$?
-[ "$grep_rc" -le 1 ] || die "git grep failed while scanning for drive_copy_std/copy_std_sources (exit $grep_rc)"
+git -c core.quotePath=true grep -lI -w --full-name -e "drive_copy_std" -e "drive_stage_std" -e "copy_std_sources" "$head" -- "$@" > "$tmp/host_cands" 2>/dev/null || grep_rc=$?
+[ "$grep_rc" -le 1 ] || die "git grep failed while scanning for drive_copy_std/drive_stage_std/copy_std_sources (exit $grep_rc)"
 if [ -s "$tmp/host_cands" ]; then
   cat > "$tmp/scan_host.awk" <<'AWK'
 function is_word(c) { return c ~ /[A-Za-z0-9_]/ }
 function is_ws(c) { return c == " " || c == "\t" || c == "\r" }
-function is_host_helper(w) { return w == "drive_copy_std" || w == "copy_std_sources" }
+function is_host_helper(w) { return w == "drive_copy_std" || w == "drive_stage_std" || w == "copy_std_sources" }
 # Stack modes: 0=code (sp==0), 1="...", 2="""...""", 3=${...} hole, 4=r#*"..."#* or r"""+..."""+, 5=/*...*/.
 BEGIN {
   sp = 0
@@ -509,9 +530,9 @@ AWK
   done < "$tmp/host_cands"
   if [ -s "$tmp/undeclared" ]; then
     if [ "$has_manifest" -eq 0 ]; then
-      printf 'tools/ci-select-compiler-tests.sh: undeclared drive_copy_std/copy_std_sources caller(s) missing from %s (manifest absent in HEAD):\n' "$manifest_path" >&2
+      printf 'tools/ci-select-compiler-tests.sh: undeclared drive_copy_std/drive_stage_std/copy_std_sources caller(s) missing from %s (manifest absent in HEAD):\n' "$manifest_path" >&2
     else
-      printf 'tools/ci-select-compiler-tests.sh: undeclared drive_copy_std/copy_std_sources caller(s) missing from %s:\n' "$manifest_path" >&2
+      printf 'tools/ci-select-compiler-tests.sh: undeclared drive_copy_std/drive_stage_std/copy_std_sources caller(s) missing from %s:\n' "$manifest_path" >&2
     fi
     sort -u "$tmp/undeclared" | sed 's/^/  /' >&2
     printf 'Add a row (<test><TAB><required_os><TAB><input_roots>) to %s for each test.\n' "$manifest_path" >&2
@@ -526,6 +547,14 @@ covered() {
     compiler/dev_x64/*|compiler/asm/*) return 0 ;;
     compiler/emit/dev_x64_tests.blood|compiler/emit/dev_routes_tests.blood|compiler/drive/test_plan_k2_cohort_x64_tests.blood) return 0 ;;
     compiler/drive/skill_drift_tests.blood) return 0 ;;
+    # Declaration-free helper-only test files (0 test/prop decls): omit from inferred
+    # non-`--all-reaching` shards (including scrubbed crypto subsets) so they cannot land
+    # alone and exit 2; direct edits still emit them via pick_direct for `--all-reaching`.
+    compiler/check/fixture_core_tests.blood|compiler/check/fixture_tests.blood) return 0 ;;
+    compiler/eval/fixtures_tests.blood|compiler/link/fixture_tests.blood) return 0 ;;
+    compiler/llvm/llvm_fixtures_tests.blood|compiler/syntax/parse_repo_support_tests.blood) return 0 ;;
+    pkg/tls/ecdsa_rcb_tests.blood|pkg/verify/walk_models_tests.blood) return 0 ;;
+    std/json_derive_orphan_fixture_tests.blood) return 0 ;;
   esac
   return 1
 }
@@ -1081,8 +1110,13 @@ if [ -s "$tmp/cand_pick" ]; then
     if ! covered "$_cp"; then printf '%s\n' "$_cp" >> "$tmp/picked"; fi
   done < "$tmp/cand_pick.hit"
 fi
+: > "$tmp/direct"
 if [ -s "$tmp/cand_direct" ]; then
-  awk -v tree_file="$tmp/tree" 'FILENAME == tree_file { tree[$0] = 1; next } tree[$0] && !seen[$0]++ { print }' "$tmp/tree" "$tmp/cand_direct" >> "$tmp/picked"
+  awk -v tree_file="$tmp/tree" 'FILENAME == tree_file { tree[$0] = 1; next } tree[$0] && !seen[$0]++ { print }' "$tmp/tree" "$tmp/cand_direct" > "$tmp/direct"
+  cat "$tmp/direct" >> "$tmp/picked"
+fi
+if [ "$direct_out_set" -eq 1 ]; then
+  sort -u "$tmp/direct" > "$direct_out"
 fi
 
 sort -u "$tmp/picked"
