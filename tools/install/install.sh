@@ -749,6 +749,22 @@ main() {
     say "Set default toolchain to $ver ($root/bin/blood)"
   fi
 
+  if [ ! -L "$target_dir" ] && [ -d "$target_dir/share" ] && [ ! -L "$target_dir/share" ]; then
+    if [ -d "$target_dir/share/migrations" ] && [ ! -L "$target_dir/share/migrations" ]; then
+      if [ -f "$target_dir/share/migrations/UPGRADE.md" ] && [ ! -L "$target_dir/share/migrations/UPGRADE.md" ]; then
+        say "Upgrade guide: $target_dir/share/migrations/UPGRADE.md"
+      fi
+      if [ -f "$target_dir/share/migrations/api-diff.txt" ] && [ ! -L "$target_dir/share/migrations/api-diff.txt" ]; then
+        say "API diff: $target_dir/share/migrations/api-diff.txt"
+      fi
+    fi
+    if [ -d "$target_dir/share/skill" ] && [ ! -L "$target_dir/share/skill" ]; then
+      if [ -f "$target_dir/share/skill/SKILL.md" ] && [ ! -L "$target_dir/share/skill/SKILL.md" ]; then
+        say "Agent skill: $target_dir/share/skill/SKILL.md"
+      fi
+    fi
+  fi
+
   if [ -n "${HOME:-}" ] && [ -f "$HOME/.local/bin/blood" ] && [ ! -L "$HOME/.local/bin/blood" ]; then
     say "Note: $HOME/.local/bin/blood already exists and may shadow this install; remove it or put $root/bin first in PATH."
   fi

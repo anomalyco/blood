@@ -5,7 +5,7 @@ import {Derives} from "./Derives"
 import {Refinements} from "./Refinements"
 import {Concurrency} from "./Concurrency"
 import {Shrinking} from "./Shrinking"
-import { BloodMetricVal, BloodStamp, BloodText, BloodTabSpot, CopyHint, ROW_SPRING, suggestTravel, useBloodPool, useCopy } from "./bloodUi"
+import { BloodMetricVal, BloodStamp, BloodTabSpot, CopyHint, ROW_SPRING, suggestTravel, useBloodPool, useCopy } from "./bloodUi"
 import { InkFieldBg } from "./InkFieldBg"
 import { ChartDeck, useSectionKeys } from "./BenchCharts"
 import {Verification} from "./Airlock"
@@ -16,6 +16,7 @@ import {Effects} from "./Effects"
 import {Bounds} from "./Safety"
 import {Borrowing} from "./Borrowing"
 import {Pages} from "./Travel"
+import {StarLink} from "./StarLink"
 import { Incremental } from "./Incremental"
 import results from "./results.json"
 import "./sims.css"
@@ -79,14 +80,16 @@ function Install() {
         <BloodTabSpot/>
       </div>
     </div>
-    <Pages index={ways.indexOf(way)} className="ink-pages start-pages">
-      {ways.map(key=><div key={key}>
-        <Command way={key}/>
-        <a className="start-github" href={repo}>GitHub <OutArrow/></a>
-        <a className="start-github" href={discord}>Discord <OutArrow/></a>
-        <a className="start-github" href={editors}>Editors <OutArrow/></a>
-      </div>)}
-    </Pages>
+    <div className="start-stack">
+      <Pages index={ways.indexOf(way)} className="ink-pages start-pages">
+        {ways.map(key => <Command key={key} way={key}/>)}
+      </Pages>
+      <div className="start-actions">
+        <StarLink repo={repo}/>
+        <a className="start-discord" href={discord}>Discord <OutArrow/></a>
+        <a className="start-discord" href={editors}>Editors <OutArrow/></a>
+      </div>
+    </div>
   </div>
 }
 

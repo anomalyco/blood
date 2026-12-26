@@ -72,8 +72,9 @@ slice whose family is not selected rather than packaging it silently. For every 
 that the file is exactly arm64 and carries the destination's exact Mach-O platform and minimum OS.
 It also requires a module map with exactly one `header "<Module>.h"` line, refuses a stale
 `BloodCDylib.h`, stages the new XCFramework, and only replaces the old product after `xcodebuild`
-writes exactly the requested members, each carrying the validated header and module map and one
-`Info.plist` entry. A rejected slice leaves the previous XCFramework byte-for-byte intact.
+writes exactly the requested members, each carrying the validated header and module map under
+`Headers/C<Module>/` and one `Info.plist` entry. A rejected slice leaves the previous XCFramework
+byte-for-byte intact.
 
 ## Apple destination matrix
 
@@ -141,7 +142,9 @@ blood_swift derive --checkout /path/to/blood \
 Name the package and module, never the symbols. `derive` asks the compiler for the package's
 `Swift_for_*` methods, so every derived struct, fieldless enum and function in the package is
 discovered from the typed facts; no `--type`, `--fn`, or namespace list is needed. A package must
-use the Blood `src/` layout and one namespace per binding module. `--package-name` (default: the
+use one namespace per binding module and at least one `@derive(abi.Swift)` function (types-only
+packages are refused because `derive` builds a `--staticlib` XCFramework); root-level and custom
+`src:` layouts and the root namespace are supported. `--package-name` (default: the
 package directory's leaf) may be given when the manifest name differs; `--std` and `--abi` default
 under `--checkout`; `--blood` defaults to `blood` on `PATH`. Repeated runs produce byte-identical
 schema, shim, header, and Swift source.

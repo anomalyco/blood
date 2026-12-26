@@ -2084,6 +2084,8 @@ static bool visit_pick_reopen_shell(void *ptr, void *ctx_ptr) {
 // Process-wide application delegate initialized once across all open shells.
 @interface UiAppDelegate : NSObject <NSApplicationDelegate>
 - (void)cmdQuit:(id)sender;
+- (void)handleQuitAppleEvent:(NSAppleEventDescriptor *)event
+              withReplyEvent:(NSAppleEventDescriptor *)replyEvent;
 @end
 
 @implementation UiAppDelegate
@@ -2098,6 +2100,24 @@ static bool visit_pick_reopen_shell(void *ptr, void *ctx_ptr) {
 - (void)cmdQuit:(id)sender {
     (void)sender;
     (void)fan_out_quit_app();
+}
+- (void)handleQuitAppleEvent:(NSAppleEventDescriptor *)event
+              withReplyEvent:(NSAppleEventDescriptor *)replyEvent {
+    (void)event;
+    (void)replyEvent;
+    // AppKit's default kAEQuitApplication handler calls terminate:, which turns
+    // applicationShouldTerminate:'s NSTerminateCancel into userCanceledErr (-128) even when
+    // Blood proceeds to exit. Deliver EV_QUIT(UI_QUIT_APP) directly and leave the reply at noErr;
+    // because the host has no async quit-reply callback, a quit later declined by the app also
+    // answers noErr.
+    // Skip fan_out_quit_app() when no live windowed shell is open so an open headless shell does
+    // not latch a pending event that makes blood_ui_wait return before the deferred terminate:.
+    if (!any_live_windowed_shell() || fan_out_quit_app() == 0u) {
+        // Defer terminate: until after this handler returns so the noErr reply is sent first.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [NSApp terminate:nil];
+        });
+    }
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
     (void)sender;
@@ -2522,6 +2542,12 @@ static void ensure_app_initialized(NSString *title) {
     [NSApp setDelegate:g_app_delegate];
     build_native_menus(g_app_delegate, title);
     [NSApp finishLaunching];
+    // Install after finishLaunching so AppKit does not replace it with its default quit handler.
+    [[NSAppleEventManager sharedAppleEventManager]
+        setEventHandler:g_app_delegate
+            andSelector:@selector(handleQuitAppleEvent:withReplyEvent:)
+          forEventClass:kCoreEventClass
+             andEventID:kAEQuitApplication];
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
     pid_t self_pid = getpid();
     if (front && front.processIdentifier > 0 && front.processIdentifier != self_pid &&
