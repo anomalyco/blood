@@ -68,7 +68,7 @@ void main() {
   mat3 basis = mat3(local(vec3(1,0,0)),local(vec3(0,1,0)),local(vec3(0,0,1)));
   vec3 origin = basis*vec3(xy,1.06), ray = -basis[2];
   color = vec4(0.);
-  if (dot(xy,xy)<1.08) {
+  if (dot(xy,xy)<1.25) {
     float t = 0., closest = 1., hit = 0.;
     for (int i=0;i<36;i++) {
       float d = jewel(origin + ray*t);

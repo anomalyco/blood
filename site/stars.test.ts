@@ -30,6 +30,7 @@ test("GitHub receives the validator and optional credentials on a conditional re
   const reading = await githubStars({...env, GITHUB_TOKEN:token}, previous)
   const [target, init] = upstream.mock.calls[0]!
   expect(target).toBe("https://api.github.com/repos/anomalyco/blood")
+  expect(init?.redirect).toBe("manual")
   const headers = new Headers(init?.headers)
   expect(headers.get("Accept")).toBe("application/vnd.github+json")
   expect(headers.get("User-Agent")).toBe(env.CANONICAL_HOST)
@@ -62,12 +63,12 @@ test("a cold failure uses the seed, then GET and HEAD share one validated readin
   expect(upstream).toHaveBeenCalledTimes(2)
   expect(new Headers(upstream.mock.calls[1]![1]?.headers).has("Authorization")).toBe(false)
 
-  for (const failure of [403, 429, 503, 200]) {
+  for (const failure of [302, 403, 429, 503, 200]) {
     setSystemTime(Date.now() + 61_000)
     upstream.mockResolvedValueOnce(Response.json({stargazers_count:-1}, {status:failure}))
     expect(await (await get()).json()).toEqual({...live, stale:true})
   }
-  expect(upstream).toHaveBeenCalledTimes(6)
+  expect(upstream).toHaveBeenCalledTimes(7)
   expect([0, -1, 1.5, 2**53, "5", null].filter(validCount)).toEqual([0])
 })
 
@@ -102,16 +103,16 @@ test("an older edge reading serves immediately and revalidates in the background
   }
 })
 
+// The only GET through the Worker's own module, so it starts cold and checks ctx is passed on.
 test("a cold refresh is handed to the runtime, so a closed request cannot strand it", async () => {
-  const get = await isolate()
   setSystemTime(Date.parse(seed.updatedAt) + 1000)
   let reply!: (res: Response) => void
   const upstream = spyOn(globalThis, "fetch").mockReturnValue(new Promise<Response>(r => { reply = r }))
   const work: Promise<unknown>[] = []
   const ctx = {waitUntil: (p: Promise<unknown>) => { work.push(p) }}
-  const first = get(new Request(url), ctx)
+  const first = worker.fetch(new Request(url), env, ctx)
   expect(work).toHaveLength(1)
-  const second = get(new Request(url), ctx)
+  const second = worker.fetch(new Request(url), env, ctx)
   reply(Response.json({stargazers_count:12345}, {headers:{ETag:'"c"'}}))
   await Promise.all(work)
   const live = {stars:12345, updatedAt:new Date().toISOString()}

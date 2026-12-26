@@ -18,7 +18,7 @@ export async function githubStars(env: StarSource, previous?: Reading): Promise<
   if (env.GITHUB_TOKEN) headers.set("Authorization", `Bearer ${env.GITHUB_TOKEN}`)
   if (previous?.etag) headers.set("If-None-Match", previous.etag)
   const res = await fetch("https://api.github.com/repos/anomalyco/blood", {
-    headers, redirect: "error", signal: AbortSignal.timeout(3000),
+    headers, redirect: "manual", signal: AbortSignal.timeout(3000),
   })
   const updatedAt = new Date().toISOString()
   if (res.status === 304 && previous?.etag) return { ...previous, updatedAt }
@@ -66,10 +66,9 @@ export async function starResponse(request: Request, env: StarSource, ctx?: Exec
   }
 
   if (!fresh() && Date.now() >= retryAt) {
-    pending ??= refresh()
     // The runtime may cancel a request's own work when its client leaves. Register the
     // shared refresh, so it always settles and clears `pending` for the next request.
-    ctx?.waitUntil(pending)
+    if (!pending) { pending = refresh(); ctx?.waitUntil(pending) }
     if (!last || !ctx) await pending
   }
 
