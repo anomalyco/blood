@@ -20,6 +20,11 @@ pub enum BankCharge { Charge, Free }
 
 @derive(Copy)
 priv enum FieldCell { Record, Enum }
+/// Run-scoped gate for `SlotSole` in-place aggregate updates inside `eval_run_loop`.
+/// `CheckMemo` defers scanning `EvalClock.const_memo` for forward `CellId`s until the first
+/// candidate string-bearing aggregate is marked `Sole`, keeping scalar `ConstBatch` entries O(1).
+@derive(Copy, Eq)
+priv enum SoleGate { Off, CheckMemo, On }
 priv const DIFF_CELL_BYTES: u64 = 32
 /// Host metadata for an empty buffer bank: one `HeapEntry` cell (`DIFF_CELL_BYTES`), two
 /// 24-byte `Vec` headers (`banks`, `olders`), and one 16-byte `Option<u64>` (`caps`).
@@ -147,6 +152,17 @@ pub struct Heap {
     priv has_reserved_str: bool = false,
     /// Set once any `Cell.Enum` enters `h`, so clone paths walk boxed recursive-enum cells even with no reserved strings.
     priv has_enum_cell: bool = false,
+    /// Conservative maximum `Cell.StackClosure.frame` ever inserted into `h` (rewound by
+    /// [[heap_rollback]]), so `eval_run_loop` disables `Sole` when a pre-existing descriptor could
+    /// collide with a frame id assigned in the new run.
+    priv max_stack_closure_frame: u64 = 0,
+    /// Conservative `max(id.raw + 1)` over forward `CellId` references (`id.raw >= cells.len()` at
+    /// insertion) stored in `h` (rewound by [[heap_rollback]]). Stays `0` on heaps with no forward
+    /// references so `HeapMark` equality on valid in-place writes is unaffected.
+    priv max_cell_ref_end: u64 = 0,
+    /// Run-scoped gate enabling `SlotSole` in-place aggregate updates inside `eval_run_loop`
+    /// (saved and restored on exit; stored on `Heap` so `EvalClock` stays all-public).
+    priv sole_gate: SoleGate = .Off,
     /// Per-bank conservative flag set once any `.Arena` or `.Writable` `Prefix` references `banks[b]`.
     /// Empty until the first aliased prefix is created, stays conservatively `true` across rollback
     /// for surviving banks, and slides with `banks` during GC compaction.
@@ -688,18 +704,30 @@ priv fn heap_view_mut_bank(h: Heap, id: CellId, base: CellId) -> Option<BufBank>
     .Some(bank)
 }
 @inline
+priv fn heap_note_cell_ref(mut h: Heap, id: CellId) {
+    let raw = id.raw.to_u64()
+    if raw >= h.cells.len() && raw + 1 > h.max_cell_ref_end {
+        h.max_cell_ref_end = raw + 1
+    }
+}
+
+priv fn heap_note_cell_refs(mut h: Heap, vs: Vec<Val>) {
+    for v in vs {
+        if v is .Cell(id) { heap_note_cell_ref(mut h, id) }
+    }
+}
+
+@inline
 priv fn heap_note_val(mut h: Heap, v: Val) {
-    if !h.has_reserved_str && v is .Str { cap, .. } && cap > 0 { h.has_reserved_str = true }
+    match v {
+        .Str { cap, .. } => if !h.has_reserved_str && cap > 0 { h.has_reserved_str = true },
+        .Cell(id) => heap_note_cell_ref(mut h, id),
+        .Unit | .Bool | .Bits | .Fn => (),
+    }
 }
 
 priv fn heap_note_vals(mut h: Heap, vs: Vec<Val>) {
-    if h.has_reserved_str { return }
-    for v in vs {
-        if v is .Str { cap, .. } && cap > 0 {
-            h.has_reserved_str = true
-            return
-        }
-    }
+    for v in vs { heap_note_val(mut h, v) }
 }
 
 @inline
@@ -729,11 +757,13 @@ priv struct HeapMark {
     priv total_copies: u64,
     priv has_reserved_str: bool,
     priv has_enum_cell: bool,
+    priv max_stack_closure_frame: u64,
+    priv max_cell_ref_end: u64,
     priv frozen_banks_at: u64,
 }
 
 priv fn heap_mark(h: Heap) -> HeapMark {
-    HeapMark { cells: h.cells.len(), banks: h.banks.len(), olders: h.olders.len(), caps: h.caps.len(), bytes: h.bytes.len(), byte_caps: h.byte_caps.len(), byte_newest: h.byte_newest.len(), byte_olders: h.byte_olders.len(), rt_next_handle: h.rt_next_handle, undo: h.undo.len(), bill_log: h.gc.bill_log.len(), copies: h.copies, total_copies: h.total_copies, has_reserved_str: h.has_reserved_str, has_enum_cell: h.has_enum_cell, frozen_banks_at: h.frozen_banks_at }
+    HeapMark { cells: h.cells.len(), banks: h.banks.len(), olders: h.olders.len(), caps: h.caps.len(), bytes: h.bytes.len(), byte_caps: h.byte_caps.len(), byte_newest: h.byte_newest.len(), byte_olders: h.byte_olders.len(), rt_next_handle: h.rt_next_handle, undo: h.undo.len(), bill_log: h.gc.bill_log.len(), copies: h.copies, total_copies: h.total_copies, has_reserved_str: h.has_reserved_str, has_enum_cell: h.has_enum_cell, max_stack_closure_frame: h.max_stack_closure_frame, max_cell_ref_end: h.max_cell_ref_end, frozen_banks_at: h.frozen_banks_at }
 }
 
 /// Reports whether any rollback log unwound by `heap_rollback` holds pending entries.
@@ -819,12 +849,39 @@ priv fn heap_rollback(mut h: Heap, mk: HeapMark) {
     h.total_copies = mk.total_copies
     h.has_reserved_str = mk.has_reserved_str
     h.has_enum_cell = mk.has_enum_cell
+    h.max_stack_closure_frame = mk.max_stack_closure_frame
+    h.max_cell_ref_end = mk.max_cell_ref_end
     h.layout_epoch = seq_cap_add(h.layout_epoch, 1)
+}
+
+/// Records monotonic entry-kind and forward-`CellId` summaries shared by [[heap_entry]] and
+/// [[heap_put_at]]. Leaves `has_reserved_str` to [[heap_note_val]] so raw `heap_entry` fixtures
+/// keep their existing contract.
+@inline
+priv fn heap_note_entry(mut h: Heap, e: HeapEntry) {
+    match e {
+        .Plain(.Record(fields)) => heap_note_cell_refs(mut h, fields),
+        .Plain(.Enum { fields, .. }) => {
+            if !h.has_enum_cell { h.has_enum_cell = true }
+            heap_note_cell_refs(mut h, fields)
+        }
+        .Plain(.Buf(items)) => heap_note_cell_refs(mut h, items),
+        .Plain(.Closure { captures, .. }) => heap_note_cell_refs(mut h, captures),
+        .Plain(.StackClosure { frame, .. }) => {
+            if frame > h.max_stack_closure_frame { h.max_stack_closure_frame = frame }
+        }
+        .View { base, .. } => heap_note_cell_ref(mut h, base),
+        .Diff { next, old, .. } => {
+            heap_note_cell_ref(mut h, next)
+            if old is .Cell(id) { heap_note_cell_ref(mut h, id) }
+        }
+        .Plain(.Bytes) | .Bytes | .Prefix => (),
+    }
 }
 
 /// Sole `h.cells.push` site in `compiler/eval/`; keeps `h.gc.cell_billed` aligned while active.
 priv fn heap_entry(mut h: Heap, move e: HeapEntry, billed: u64 = 0) -> Val {
-    if !h.has_enum_cell && e is .Plain(.Enum) { h.has_enum_cell = true }
+    heap_note_entry(mut h, e)
     if e is .Prefix { bank, kind } && bank_aliased(kind) {
         let bk = bank.raw.to_u64()
         if bk < h.banks.len() {
@@ -841,6 +898,7 @@ priv fn heap_entry(mut h: Heap, move e: HeapEntry, billed: u64 = 0) -> Val {
 }
 /// Sole `h.banks.push` site in `compiler/eval/`; keeps `bank_billed` and `pruned_banks` aligned.
 priv fn heap_push_bank_raw(mut h: Heap, move items: Vec<Val>, cap: Option<u64>, billed: u64) -> BufBank {
+    heap_note_cell_refs(mut h, items)
     let bank = BufBank { raw: h.banks.len().to_u32() }
     h.banks.push(items)
     h.olders.push([])
@@ -1079,8 +1137,9 @@ pub fn heap_alloc_str_bytes(mut h: Heap, s: str, start: u64, end: u64, mut clk: 
     let n = end - start
     let host_bytes = buf_host_bytes(n, n)
     heap_reserve(mut clk, f, Spend { host_bytes, native_allocs: 0 })?
+    let sb: [u8] = s
     let out: Vec<u8> = Vec.with_capacity(n)
-    for i in start..end { out.push(s.byte(i)) }
+    out.push_bytes(sb[start..end])
     heap_put_bytes(mut h, move out, n, host_bytes)
 }
 
