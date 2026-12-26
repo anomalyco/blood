@@ -22,8 +22,8 @@ and arbitrary-precision `std.bigint.BigInt` spill. `caps: []`, zero dependencies
   over stack `[u64; 65]` buffers (`> 128` bits, zero loop allocations up to 4,096 bits, `Vec<u64>`
   fallback above 4,096 bits) with in-place Knuth D Euclidean fallback on large quotients, plus
   Knuth's two-GCD formula for general addition/subtraction (power-of-two denominators skip GCD
-  via shifts when within `std.bigint.MAX_LIMBS`, and equal `Big` denominators skip the
-  denominator GCD) and cross-cancellation for multiplication/division.
+  via shifts, falling back when a required left shift exceeds `std.bigint.MAX_LIMBS`, and equal
+  `Big` denominators skip the denominator GCD) and cross-cancellation for multiplication/division.
 
 ## API Summary
 
