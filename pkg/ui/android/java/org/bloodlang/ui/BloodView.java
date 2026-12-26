@@ -53,6 +53,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private static final int PREVIEW = 128, BACK_GESTURE = 267;
     private static final int BEGAN = 2, CHANGED = 3, ENDED = 5, CANCELLED = 6;
     private static final int PRECISE = 1 << 22;
+    private static final int NON_FINGER = 1 << 23;
     private final Choreographer clock = Choreographer.getInstance();
     private final ViewConfiguration config;
     // OverScroller reads AnimationUtils.currentAnimationTimeMillis(), which falls
@@ -1663,7 +1664,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             x = e.getX();
             y = e.getY();
             velocity = VelocityTracker.obtain();
-            send(DOWN, 0, dp(x), dp(y), ns, null);
+            int mods = e.getPointerCount() == 0 || e.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER
+                    ? NON_FINGER : 0;
+            send(DOWN, mods, dp(x), dp(y), ns, null);
             if (fromEditor && !dragging) {
                 cancelTouch(ns);
                 return;
