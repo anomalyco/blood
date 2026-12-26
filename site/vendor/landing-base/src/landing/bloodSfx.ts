@@ -9,27 +9,11 @@
 
 import { nextHeat, playPaper, type Paper } from "./SfxVoice"
 
-export type SfxKind = "tab" | "copy" | "drop" | "tick" | "star" | "pop" | "grow"
+export type SfxKind = "tab" | "copy" | "drop" | "tick" | "star" | "pop"
 export type GlideVoice = "ink" | "powerdown" | "recover" | "shimmer" | "dissolve"
 export type ResolveKind = "land" | "strike" | "check" | "reject"
 
-/** `blood_sfx.wasm`'s "reese sub" bank, kept only for the rare cues the paper press doesn't cover. */
-const BANK = 4
-
-interface BloodSfxWasm {
-  memory: WebAssembly.Memory
-  blood_alloc: (size: number, align: number) => number
-  blood_free: (ptr: number, size: number) => void
-  blood_sfx_render: (ptr: number, len: number, sr: number, kindBank: number, pitch: number, seed: number) => number
-}
-
 const MUTE_KEY = "blood:sfx-muted"
-const KIND_ID: Record<SfxKind, number> = { tab: 0, copy: 1, drop: 2, tick: 3, star: 3, pop: 4, grow: 5 }
-const KIND_SEC: Record<SfxKind, number> = { tab: 0.078, copy: 0.142, drop: 0.142, tick: 0.056, star: 0.056, pop: 0.058, grow: 0.026 }
-const BASS_PEAK: Record<SfxKind, number> = { tab: 0.29, copy: 0.42, drop: 0.34, tick: 0.22, star: 0.22, pop: 0.25, grow: 0.14 }
-
-const SYNTH_PITCHES = [0.8909, 1.0, 1.1225, 1.1892, 1.3348, 1.4983, 1.0, 1.1892] as const
-const SEEDS = [0.4173, 0.2917, 0.6341, 0.7823, 0.3519, 0.5629, 0.8191, 0.2387] as const
 
 // 16-note climbing D-minor pentatonic scale (D2 -> D5) for sorted vs unsorted stdout landings
 const SCALE_16 = [
@@ -37,14 +21,10 @@ const SCALE_16 = [
   329.63, 349.23, 392.00, 440.00, 523.25, 587.33, 659.25, 698.46,
 ] as const
 
-let wasmPromise: Promise<BloodSfxWasm | null> | null = null
-let wasmReady: BloodSfxWasm | null = null
 let ctx: AudioContext | null = null
-const cache = new Map<string, AudioBuffer>()
-const lastByKind: Record<SfxKind, number> = { tab: 0, copy: 0, drop: 0, tick: 0, star: 0, pop: 0, grow: 0 }
+const lastByKind: Record<SfxKind, number> = { tab: 0, copy: 0, drop: 0, tick: 0, star: 0, pop: 0 }
 /** When the last cue sounded, so the page-wide click listener (Click.ts) never adds a second one. */
 let cueAt = -1e9
-let rr = 0
 
 let muted = false
 const subs = new Set<() => void>()
@@ -391,29 +371,15 @@ function reducedMotion(): boolean {
   return typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true
 }
 
-function ensureWasm(): Promise<BloodSfxWasm | null> {
-  if (wasmReady) return Promise.resolve(wasmReady)
-  if (!wasmPromise) {
-    wasmPromise = (async () => {
-      try {
-        const res = await fetch("/wasm/blood_sfx.wasm")
-        if (!res.ok) return null
-        const bytes = await res.arrayBuffer()
-        const { instance } = await WebAssembly.instantiate(bytes, {})
-        const exp = instance.exports as unknown as BloodSfxWasm
-        if (typeof exp.blood_sfx_render !== "function") return null
-        wasmReady = exp
-        return exp
-      } catch {
-        return null
-      }
-    })()
-  }
-  return wasmPromise
-}
-
+// Opening the audio device can block for 150 ms. Do it once the page is idle,
+// not inside the first click. It stays suspended until someone plays a sound.
 if (typeof window !== "undefined" && !reducedMotion()) {
-  void ensureWasm()
+  const warm = () => { if (sfxAudible()) ensureCtx() }
+  const idle = () => typeof window.requestIdleCallback === "function"
+    ? window.requestIdleCallback(warm, { timeout: 2000 })
+    : window.setTimeout(warm, 600)
+  if (typeof document !== "undefined" && document.readyState === "complete") idle()
+  else window.addEventListener("load", idle, { once: true })
 }
 
 function ensureCtx(): AudioContext | null {
@@ -426,62 +392,12 @@ function ensureCtx(): AudioContext | null {
   return ctx
 }
 
-function bufferFor(w: BloodSfxWasm, ac: AudioContext, kind: SfxKind, variant: number): AudioBuffer {
-  const key = `${kind}:${variant}`
-  const hit = cache.get(key)
-  if (hit) return hit
-  const sr = ac.sampleRate || 48000
-  const frames = Math.max(256, Math.round(sr * KIND_SEC[kind]))
-  const bytes = frames * 4
-  const ptr = w.blood_alloc(bytes, 4)
-  const pitch = SYNTH_PITCHES[variant % SYNTH_PITCHES.length]!
-  w.blood_sfx_render(ptr, frames, sr, (BANK << 3) | KIND_ID[kind], pitch, SEEDS[variant % SEEDS.length]!)
-  const raw = new Float32Array(w.memory.buffer, ptr, frames)
-  let maxAbs = 0
-  for (let i = 0; i < frames; i++) {
-    const a = Math.abs(raw[i]!)
-    if (a > maxAbs) maxAbs = a
-  }
-  const targetPeak = BASS_PEAK[kind]
-  const scale = maxAbs > 1e-5 ? targetPeak / maxAbs : 1
-  const pcm = new Float32Array(frames)
-  for (let i = 0; i < frames; i++) pcm[i] = raw[i]! * scale
-  w.blood_free(ptr, bytes)
-  const buf = ac.createBuffer(1, frames, sr)
-  buf.copyToChannel(pcm, 0)
-  cache.set(key, buf)
-  return buf
-}
-
-function fire(w: BloodSfxWasm, ac: AudioContext, kind: SfxKind, variant: number) {
-  const scale = kind === "tab" ? tabGainScale : 1
-  if (scale <= 0.005) return
-  const start = () => {
-    const buf = bufferFor(w, ac, kind, variant)
-    const src = ac.createBufferSource()
-    src.buffer = buf
-    if (scale < 0.999) {
-      const g = ac.createGain()
-      g.gain.value = scale
-      src.connect(g).connect(ac.destination)
-    } else {
-      src.connect(ac.destination)
-    }
-    src.start()
-  }
-  if (ac.state === "suspended") {
-    void ac.resume().then(start).catch(() => {})
-  } else {
-    start()
-  }
-}
-
 /* ------------------------------------------------------------------ Kawaii Mode voices */
 
 /**
- * Kawaii Mode (hemoKawaiiMode.ts sets `data-hemo-mode="1"`) swaps the reese-sub cues for bright,
- * soft toy-box ones, synthesized right here on the same AudioContext. The dark sheet never
- * reaches this code: its wasm path below is unchanged.
+ * Kawaii Mode (hemoKawaiiMode.ts sets `data-hemo-mode="1"`) swaps the paper-press cues for bright,
+ * soft toy-box ones, synthesized right here on the same AudioContext, and owns the "pop" cue.
+ * The dark sheet never reaches this code.
  */
 const kawaiiOn = (): boolean => typeof document !== "undefined" && document.documentElement.dataset.hemoMode === "1"
 
@@ -579,10 +495,6 @@ function kawaiiVoice(ac: AudioContext, kind: SfxKind, index: number | undefined,
       partial(ac, out, t, 630, 0.035 * s, 0.11, { toHz: 1170, glide: 0.075, type: "triangle" })
       return
     }
-    case "grow": {
-      partial(ac, out, t, 1200, 0.035 * s, 0.03, { toHz: 1500, glide: 0.025 })
-      return
-    }
   }
 }
 
@@ -597,7 +509,7 @@ function fireKawaii(ac: AudioContext, kind: SfxKind, index: number | undefined):
 
 /* ------------------------------------------------------------------ Paper press */
 
-/** The plain cues all play the soft paper press from SfxVoice.ts; the rest keep their own voices. */
+/** The plain cues all play the soft paper press from SfxVoice.ts; "pop" is Kawaii Mode only. */
 const PAPER_CUE: Partial<Record<SfxKind, Paper>> = { tab: "button", tick: "button", star: "star", copy: "copy", drop: "drop" }
 
 // Quick plain presses in a row, or a held arrow key, get quieter. The groove can also fade them
@@ -630,6 +542,9 @@ export function cuedRecently(ms = 60): boolean {
 
 export function playSfx(kind: SfxKind, index?: number): void {
   if (typeof window === "undefined" || muted || reducedMotion()) return
+  const kawaii = kawaiiOn()
+  const paper = PAPER_CUE[kind]
+  if (!kawaii && !paper) return
   const now = performance.now()
   // A hushed tab step still counts as this gesture's cue, so the page-wide click stays quiet too.
   if (kind === "tab" && now < tabHushUntil) { cueAt = now; return }
@@ -639,37 +554,6 @@ export function playSfx(kind: SfxKind, index?: number): void {
   if (!ac) return
   // Stamped once the context exists: creating it can take longer than the click window.
   cueAt = performance.now()
-  if (kawaiiOn()) { fireKawaii(ac, kind, index); return }
-  const paper = PAPER_CUE[kind]
-  if (paper) { firePaper(ac, paper); return }
-  // Safari and iOS only start audio inside the gesture that asked for it: resume now, before
-  // the wasm module resolves, so the first click of a visit is never swallowed.
-  if (ac.state !== "running") void ac.resume().catch(() => {})
-  const variant = index !== undefined ? Math.abs(index) & 7 : (++rr & 7)
-  if (wasmReady) {
-    fire(wasmReady, ac, kind, variant)
-    return
-  }
-  void ensureWasm().then(w => { if (w && !muted) fire(w, ac, kind, variant) })
-}
-
-export function playSfxIfUnlocked(kind: SfxKind, index?: number): void {
-  if (typeof window === "undefined" || muted || reducedMotion()) return
-  if (ctx && ctx.state === "running" && kawaiiOn()) {
-    const now = performance.now()
-    if (now - lastByKind[kind] < 14) return
-    lastByKind[kind] = now
-    cueAt = now
-    fireKawaii(ctx, kind, index)
-    return
-  }
-  const paper = PAPER_CUE[kind]
-  if (!ctx || ctx.state !== "running" || (!paper && !wasmReady)) return
-  const now = performance.now()
-  if (now - lastByKind[kind] < 14) return
-  lastByKind[kind] = now
-  cueAt = now
-  if (paper) { firePaper(ctx, paper); return }
-  const variant = index !== undefined ? Math.abs(index) & 7 : (++rr & 7)
-  fire(wasmReady!, ctx, kind, variant)
+  if (kawaii) fireKawaii(ac, kind, index)
+  else if (paper) firePaper(ac, paper)
 }
