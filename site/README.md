@@ -125,6 +125,28 @@ EOF
 cp "$stage/beat.wasm" ./wasm-bin/beat-ui.wasm
 ```
 
+## Changelog
+
+`changelog.ts` renders `../releases/v*.md` to `/changelog`. For each release, add a date, a lead
+and a few highlights to `highlights.ts`. A release without them shows its notes instead.
+
+The Blood examples come from `Changelog.blood`. After you change one, run its tests from here
+with the latest release:
+
+```sh
+stage=$(mktemp -d)
+git -C .. archive HEAD pkg/html pkg/lz4 | tar -xf - -C "$stage"
+mkdir "$stage/changelog"
+cp Changelog.blood "$stage/changelog/"
+cat >"$stage/changelog/package.blood" <<'EOF'
+Package { name: "changelog", caps: [], deps: [Dep { name: "html" }, Dep { name: "lz4" }] }
+EOF
+cat >"$stage/workspace.blood" <<'EOF'
+Workspace { members: ["pkg/html", "pkg/lz4", "changelog"] }
+EOF
+(cd "$stage" && blood test changelog)
+```
+
 ## Check the preview
 
 Switch from JSON to HTTP and back before the first transition ends. The camera

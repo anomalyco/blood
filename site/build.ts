@@ -2,6 +2,7 @@ import {benchmarks} from "./timings"
 import {loadReleases, renderChangelogPage} from "./changelog"
 import {cp,mkdir,rm} from "node:fs/promises"
 import {resolve} from "node:path"
+import type {BunPlugin} from "bun"
 import { githubStars, seed } from "./stars"
 const work="./dist/home-src",out="./dist/assets",workerOut="./dist/worker"
 // Watch builds keep the fixed seed, so a CSS-only edit leaves Home.js unchanged.
@@ -264,7 +265,7 @@ const starSeed = { BUILD_STARS: JSON.stringify({ stars: count, updatedAt }) }
 const define={...starSeed,"import.meta.env.UNIVERSE":JSON.stringify(universe),"import.meta.env.DERIVE_REV":JSON.stringify(deriveRev),"import.meta.env.INK_REV":JSON.stringify(inkRev),"import.meta.env.DEV":"false","process.env.NODE_ENV":'"production"'}
 const external=["/footer-signature.svg","/fonts/*","/wasm/*","/audio/*"]
 const relative=(text:string)=>text.replace(/(["'`( ])\/(footer-signature\.svg|(?:audio|wasm|fonts|stickers)\/)/g,"$1./$2")
-const result=await Bun.build({entrypoints:[landing+"entry.tsx"],naming:"Home.[ext]",target:"browser",minify:true,define,external,plugins:[{
+const staging:BunPlugin={
  // MUTE=1 builds a staging copy that starts muted. Otherwise the page keeps the reader's saved choice.
  name:"silent staging",setup(build){
   if(Bun.env.MUTE!=="1")return
@@ -275,7 +276,8 @@ const result=await Bun.build({entrypoints:[landing+"entry.tsx"],naming:"Home.[ex
    return {contents,loader:"ts"}
   })
  }
-}]})
+}
+const result=await Bun.build({entrypoints:[landing+"entry.tsx"],naming:"Home.[ext]",target:"browser",minify:true,define,external,plugins:[staging]})
 if(!result.success)throw new Error(result.logs.join("\n"))
 for(const item of result.outputs){
  const name=item.path.split("/").pop()??""
@@ -311,11 +313,16 @@ if(watch){
 }
 await Bun.write(out+"/index.html",page)
 const changelogCss = await Bun.file("./changelog.css").text()
-const changelogJs = await Bun.file("./changelog.js").text()
 await Bun.write(out+"/changelog.css", changelogCss)
+// The script plays the homepage's own copy sound, so it builds beside the homepage's modules.
+await cp("./changelog.js",landing+"changelog.js")
+const copyScript=await Bun.build({entrypoints:[landing+"changelog.js"],target:"browser",minify:true,define,external,plugins:[staging]})
+if(!copyScript.success)throw new Error(copyScript.logs.join("\n"))
+const changelogJs = relative(await copyScript.outputs[0]!.text())
 await Bun.write(out+"/changelog.js", changelogJs)
 const releases = await loadReleases(resolve("../releases"))
 await Bun.write(out+"/changelog.html", renderChangelogPage(releases, {
+  homeCssHref: "./Home.css?v=" + css,
   cssHref: "./changelog.css?v=" + hash(changelogCss),
   jsHref: "./changelog.js?v=" + hash(changelogJs),
 }))
