@@ -25,7 +25,8 @@ priv layer WTestGateMem: WTestGate {
     fn mark_started() { let _ = st.fetch_add(1u64, std.sync.Ordering.AcqRel) }
     fn wait_release() {
         while go.load(std.sync.Ordering.Acquire) == 0u8 {
-            let _ = flag.wait_timeout(50_000_000u64)
+            // WaitFlag is sticky after notify_all, so sleep briefly after reset_gate instead of spinning.
+            if flag.wait_timeout(50_000_000) && go.load(.Acquire) == 0 { wt_sleep_ms(1) }
         }
     }
     fn release() {
@@ -232,19 +233,20 @@ test "WorkerPool + WorkerLane.FromPool offload BodyPlan.Worker without blocking 
                         // IoError (code 4). Wait on last_code directly (not closes) because
                         // note_close stores code before incrementing the count.
                         let disc_ok = if big_code == 3 && std.os.target() is .Linux | .MacOs {
-                            {
+                            let ready = {
                                 let cd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port2), .None)?
                                 defer std.sys.Net.close_quiet(move cd)
                                 std.sys.Net.send(cd, "GET /fast HTTP/1.1\r\nHost: localhost\r\n\r\nPOST /slow HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\ngone")?
                                 let dl_d = std.sys.Clock.now() + 1_000_000_000
                                 while (WTestGate.started() < 1 || std.sys.Net.readable(cd)? == 0) && std.sys.Clock.now() < dl_d { wt_sleep_ms(1) }
+                                WTestGate.started() >= 1 && std.sys.Net.readable(cd)? > 0
                             }
                             let dl_dc = std.sys.Clock.now() + 1_000_000_000
                             while WTestGate.last_code() != 4 && std.sys.Clock.now() < dl_dc { wt_sleep_ms(1) }
                             let code = WTestGate.last_code()
                             WTestGate.release()
                             wt_sleep_ms(15)
-                            code == 4
+                            ready && code == 4
                         } else {
                             true
                         }
@@ -1329,81 +1331,58 @@ test "worker Outcome.Pipe splices a loopback upstream through PipeLane.Live" {
             defer r.close_sockets(t)
             defer wt_release_lanes(mut r)
 
-            let cli: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv_port), Option.None)?
-            defer std.sys.Net.close_quiet(move cli)
-            std.sys.Net.send(cli, "GET /pipe HTTP/1.1\r\nHost: localhost\r\n\r\n")?
-
-            // This thread plays client, worker and upstream in turn between reactor turns.
-            let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
-            let jobs: u64 = 0u64
-            while jobs == 0u64 && std.sys.Clock.now() < deadline {
-                wt_live_turn(mut r, t, router, session)?
-                jobs = wt_run_jobs(pool)
-            }
-            assert jobs == 1u64
-
-            // The next turn harvests the outcome and connects to the upstream listener.
-            wt_live_turn(mut r, t, router, session)?
-            let .Some(peer) = er_accept_opt(up) else {
-                fail std.sys.io(std.sys.IoKind.Invalid, "PipeLane never connected upstream")
-            }
-            defer std.sys.Net.close_quiet(move peer)
-            let up_head: str = ""
-            while !up_head.contains("\r\n\r\n") && std.sys.Clock.now() < deadline {
-                wt_live_turn(mut r, t, router, session)?
-                let part: str = er_read_req_head(peer, 5_000_000u64)
-                up_head = "${up_head}${part}"
-            }
-            assert up_head.starts_with("GET /up HTTP/1.1\r\n") && up_head.contains("Bearer secret")
-            er_send_str(peer, "HTTP/1.1 200 OK\r\nX-Up: yes\r\nConnection: close\r\nContent-Length: 10\r\n\r\nhello-pipe")
-
-            while WtLog.counts().closes == 0u64 && std.sys.Clock.now() < deadline {
-                wt_live_turn(mut r, t, router, session)?
-            }
-            assert WtLog.counts() == WtCounts { closes: 1u64 }
-            assert wt_session_idle(session)
-            let wire: str = wt_read_all(cli)?
-            assert wire.contains("200 OK") && wire.contains("X-Up: yes") && wire.contains("X-Worker-Send: 1")
-            assert wire.contains("Connection: close") && wire.contains("Transfer-Encoding: chunked")
-            assert wire.contains("hello-pipe") && wire.ends_with("0\r\n\r\n")
-
-            // A half-closed client also receives the spliced response (with no pull idle timer).
-            let cli2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv_port), .None)?
-            defer std.sys.Net.close_quiet(move cli2)
-            std.sys.Net.send(cli2, "GET /pipe HTTP/1.1\r\nHost: localhost\r\n\r\n")?
-            std.sys.Net.shutdown_write(cli2)?
-            let jobs2: u64 = 0
-            while jobs2 == 0 && std.sys.Clock.now() < deadline {
-                wt_live_turn(mut r, t, router, session)?
-                if get_sse_slot(r, 0) is .Some(s) && s.peer_read is .Ended {
-                    jobs2 = wt_run_jobs(pool)
+            // This thread plays client, worker and upstream in turn between reactor turns,
+            // covering both an open client and a half-closed client (with no pull idle timer).
+            let deadline = std.sys.Clock.now() + 5_000_000_000
+            let want_closes: u64 = 0
+            for half_close in [false, true] {
+                want_closes += 1
+                let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv_port), .None)?
+                defer std.sys.Net.close_quiet(move cli)
+                std.sys.Net.send(cli, "GET /pipe HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+                if half_close { std.sys.Net.shutdown_write(cli)? }
+                let jobs: u64 = 0
+                while jobs == 0 && std.sys.Clock.now() < deadline {
+                    wt_live_turn(mut r, t, router, session)?
+                    if !half_close || (get_sse_slot(r, 0) is .Some(s) && s.peer_read is .Ended) {
+                        jobs = wt_run_jobs(pool)
+                    }
                 }
-            }
-            assert jobs2 == 1
-            wt_live_turn(mut r, t, router, session)?
-            assert get_sse_slot(r, 0) is .Some(ps) && ps.next_heartbeat is .None
-            let .Some(peer2) = er_accept_opt(up) else {
-                fail std.sys.io(.Invalid, "PipeLane never connected upstream after half-close")
-            }
-            defer std.sys.Net.close_quiet(move peer2)
-            let up_head2 = ""
-            while !up_head2.contains("\r\n\r\n") && std.sys.Clock.now() < deadline {
+                assert jobs == 1
+
+                // The next turn harvests the outcome and connects to the upstream listener.
                 wt_live_turn(mut r, t, router, session)?
-                let part = er_read_req_head(peer2, 5_000_000)
-                up_head2 = "${up_head2}${part}"
+                if half_close {
+                    assert get_sse_slot(r, 0) is .Some(ps) && ps.next_heartbeat is .None
+                }
+                let .Some(peer) = er_accept_opt(up) else {
+                    fail std.sys.io(.Invalid, "PipeLane never connected upstream")
+                }
+                defer std.sys.Net.close_quiet(move peer)
+                let up_head = ""
+                while !up_head.contains("\r\n\r\n") && std.sys.Clock.now() < deadline {
+                    wt_live_turn(mut r, t, router, session)?
+                    let part = er_read_req_head(peer, 5_000_000)
+                    up_head = "${up_head}${part}"
+                }
+                assert up_head.starts_with("GET /up HTTP/1.1\r\n")
+                assert up_head.contains("Bearer secret")
+                er_send_str(peer, "HTTP/1.1 200 OK\r\nX-Up: yes\r\nConnection: close\r\nContent-Length: 10\r\n\r\nhello-pipe")
+
+                while WtLog.counts().closes < want_closes && std.sys.Clock.now() < deadline {
+                    wt_live_turn(mut r, t, router, session)?
+                }
+                assert WtLog.counts() == WtCounts { closes: want_closes, last_close: .Closed }
+                assert wt_session_idle(session)
+                let wire = wt_read_all(cli)?
+                assert wire.contains("200 OK")
+                assert wire.contains("X-Up: yes")
+                assert wire.contains("X-Worker-Send: 1")
+                assert wire.contains("Connection: close")
+                assert wire.contains("Transfer-Encoding: chunked")
+                assert wire.contains("hello-pipe")
+                assert wire.ends_with("0\r\n\r\n")
             }
-            assert up_head2.starts_with("GET /up HTTP/1.1\r\n")
-            assert up_head2.contains("Bearer secret")
-            er_send_str(peer2, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 9\r\n\r\nhalf-pipe")
-            while WtLog.counts().closes < 2 && std.sys.Clock.now() < deadline {
-                wt_live_turn(mut r, t, router, session)?
-            }
-            assert WtLog.counts() == WtCounts { closes: 2, last_close: .Closed }
-            assert wt_session_idle(session)
-            let wire2 = wt_read_all(cli2)?
-            assert wire2.contains("200 OK")
-            assert wire2.contains("half-pipe")
-            assert wire2.ends_with("0\r\n\r\n")
         }
     }
 }
@@ -1987,78 +1966,67 @@ test "live Poll BoundServer answers half-closed inline and worker requests and d
     } {
         let pool = wt_pool()?
         defer pool.release()
-        let served: bool = scope {
+        scope {
             let t_pool = fork { pool.run() }
+            defer std.tasks.Task.join_ok<()>(move t_pool)
             defer pool.close()
-            let inner: bool = try {
-                // Active PipeLane keeps BoundServer.run on the Poll Reactor on Linux (io_uring is
-                // covered in uring_exchange_tests.blood).
-                provide { http.WorkerLane.FromPool(pool), http.PipeLane.Live(PipeConfig { max_in_flight: 0 }) } {
-                    let (srv, handle) = BoundServer.bind(ServerConfig { drain_ms: 500 })?
-                    defer handle.release()
-                    let port = srv.port()
-                    let h_cli = handle.share()
-                    defer h_cli.release()
-                    let (srv_ok, cli_ok) = scope {
-                        let t_cli = fork {
-                            let ok: bool = try {
-                                let cases: [(str, bool, str)] = [
-                                    ("GET /fast HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", false, "fast-ok"),
-                                    ("GET /quick HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", false, "worker-ok"),
-                                    ("POST /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi", true, "slow:hi"),
-                                    ("POST /slow HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nyo", true, "slow:yo"),
-                                    ("POST /slow HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nhi", false, ""),
-                                ]
-                                let all_ok = true
-                                for (raw, gated, want) in cases {
-                                    WTestGate.reset_gate()
-                                    let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
-                                    defer std.sys.Net.close_quiet(move c)
-                                    std.sys.Net.send(c, raw)?
-                                    std.sys.Net.shutdown_write(c)?
-                                    if gated {
-                                        let dl = std.sys.Clock.now() + 2_000_000_000
-                                        while WTestGate.started() == 0 && std.sys.Clock.now() < dl { wt_sleep_ms(1) }
-                                        // Force a full reactor turn after shutdown_write so FIN is observed before release.
-                                        let probe = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
-                                        defer std.sys.Net.close_quiet(move probe)
-                                        std.sys.Net.send(probe, "GET /fast HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
-                                        let _ = wt_read_all(probe)?
-                                        WTestGate.release()
-                                    }
-                                    let got = wt_read_all(c)?
-                                    let matched = if want == "" {
-                                        got == "" && WTestGate.started() == 0
-                                    } else {
-                                        got.starts_with("HTTP/1.1 200 OK") && got.contains("Connection: close\r\n") && got.ends_with("\r\n\r\n${want}")
-                                    }
-                                    if !matched { all_ok = false }
-                                }
-                                all_ok
-                            } catch {
-                                std.sys.IoError { .. } => false,
-                                std.Malformed { .. } => false,
-                            }
+            // Active PipeLane keeps BoundServer.run on the Poll Reactor on Linux (io_uring is
+            // covered in uring_exchange_tests.blood).
+            provide { http.WorkerLane.FromPool(pool), http.PipeLane.Live(PipeConfig { max_in_flight: 0 }) } {
+                let (srv, handle) = BoundServer.bind(ServerConfig { drain_ms: 500 })?
+                defer handle.release()
+                let port = srv.port()
+                let h_cli = handle.share()
+                defer h_cli.release()
+                let cli_res = scope {
+                    let t_cli: std.tasks.Task<(), std.sys.IoError> = fork {
+                        defer {
                             WTestGate.release()
                             h_cli.shutdown()
-                            ok
                         }
-                        let s_res: bool = provide { WTestEx, Ticker.None } {
-                            let res: Option<()> = try srv.run()
-                            res is .Some(())
+                        let cases: [(str, bool, str)] = [
+                            ("GET /fast HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", false, "fast-ok"),
+                            ("GET /quick HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", false, "worker-ok"),
+                            ("POST /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi", true, "slow:hi"),
+                            ("POST /slow HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nyo", true, "slow:yo"),
+                            ("POST /slow HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nhi", false, ""),
+                        ]
+                        for (raw, gated, want) in cases {
+                            WTestGate.reset_gate()
+                            let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                            defer std.sys.Net.close_quiet(move c)
+                            std.sys.Net.send(c, raw)?
+                            std.sys.Net.shutdown_write(c)?
+                            if gated {
+                                let dl = std.sys.Clock.now() + 2_000_000_000
+                                while WTestGate.started() == 0 && std.sys.Clock.now() < dl { wt_sleep_ms(1) }
+                                assert WTestGate.started() >= 1
+                                // Force a full reactor turn after shutdown_write so FIN is observed before release.
+                                let probe = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                                defer std.sys.Net.close_quiet(move probe)
+                                std.sys.Net.send(probe, "GET /fast HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                                let _ = try { wt_read_all(probe)? } catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "invalid utf-8"), _ => ? }
+                                WTestGate.release()
+                            }
+                            let got = try { wt_read_all(c)? } catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "invalid utf-8"), _ => ? }
+                            if want == "" {
+                                assert got == ""
+                                assert WTestGate.started() == 0
+                            } else {
+                                assert got.starts_with("HTTP/1.1 200 OK")
+                                assert got.contains("Connection: close\r\n")
+                                assert got.ends_with("\r\n\r\n${want}")
+                            }
                         }
-                        (s_res, std.tasks.Task.join_ok<bool>(move t_cli))
                     }
-                    srv_ok && cli_ok && WorkerLane.in_flight() == 0
+                    errdefer { let _ = std.tasks.Task.join<(), std.sys.IoError>(move t_cli) }
+                    provide { WTestEx, Ticker.None } { srv.run()? }
+                    std.tasks.Task.join<(), std.sys.IoError>(move t_cli)
                 }
-            } catch {
-                std.sys.IoError { .. } => false,
+                if cli_res is .Err(err) { fail err }
+                assert WorkerLane.in_flight() == 0
             }
-            pool.close()
-            std.tasks.Task.join_ok<()>(move t_pool)
-            inner
         }
-        assert served
         assert WTestGate.closes() == 6
         assert WTestGate.last_code() == 1
     }
