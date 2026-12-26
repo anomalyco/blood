@@ -88,7 +88,16 @@ priv struct HashDone { priv idx: u64, priv res: HashOutcome }
 @derive(Copy)
 priv struct RegMeta { priv size: u64, priv alg: Alg }
 
-priv struct ProbeWin { priv buf: Vec<Probe>, priv start: u64, priv end: u64 }
+priv struct ProbeWin { priv buf: Vec<Probe>, priv start: u64, priv end: u64, priv cap: u64 }
+
+priv fn probe_win_new(n: u64) -> ProbeWin {
+    ProbeWin { buf: Vec.filled(std.num.min(n, PAR_BATCH_WIN), .Skip), start: 0, end: 0, cap: PAR_BATCH_WIN }
+}
+
+priv fn probe_win_invalidate(mut pw: ProbeWin) {
+    pw.end = 0
+    pw.cap = PAR_STAT_MIN
+}
 
 /// Borrowed view over a batch of candidate files shared by `hash_all` and `flush_check_batch`.
 @derive(Copy)
@@ -109,18 +118,30 @@ priv fn batch_digest_one(base: std.os.DirFd, v: BatchView, i: u64, mut buf: std.
 }
 
 /// Fills `meta` with the contiguous regular-file run at `i` and returns `true`, or returns `false`
-/// when `i` is non-regular (dropping cached probes on `.Barrier`). Only fans out `fstatat(2)` once
-/// `i` is regular and the remaining slice reaches `PAR_STAT_MIN`, so leading barriers never
-/// pre-stat later operands and small batches skip pool startup.
+/// when `i` is non-regular. Drops cached probes on `.Barrier`, shrinking `pw.cap` to `PAR_STAT_MIN`
+/// when a live window is invalidated and doubling it back toward `PAR_BATCH_WIN` after each full
+/// barrier-free window; serial fills stop at the first `.Barrier`, keeping total probes `O(n)`.
 priv fn next_reg_run(base: std.os.DirFd, v: BatchView, i: u64, n: u64, cpus: u64, mut pw: ProbeWin, mut meta: Vec<RegMeta>) -> bool needs { std.os.Libc, std.tasks.Tasks } {
     let first = if i < pw.end { pw.buf[i - pw.start] } else { batch_probe_one(base, v, i) }
-    if !(first is .Reg(_)) { if first is .Barrier { pw.end = 0 }; return false }
+    if !(first is .Reg(_)) {
+        if first is .Barrier {
+            if i < pw.end { probe_win_invalidate(mut pw) } else { pw.end = 0 }
+        }
+        return false
+    }
     if i >= pw.end {
-        let win = std.num.min(n - i, PAR_BATCH_WIN)
+        if pw.end > 0 && pw.end - pw.start == pw.cap {
+            pw.cap = std.num.min(pw.cap * 2, PAR_BATCH_WIN)
+        }
+        let win = std.num.min(n - i, pw.cap)
         pw.start = i; pw.end = i + win; pw.buf[0] = first
         let tail = win - 1
         if tail < PAR_STAT_MIN {
-            for k in 0..tail { pw.buf[1 + k] = batch_probe_one(base, v, i + 1 + k) }
+            for k in 0..tail {
+                let p = batch_probe_one(base, v, i + 1 + k)
+                pw.buf[1 + k] = p
+                if p is .Barrier { pw.end = i + 2 + k; break }
+            }
         } else {
             let raw_dir = base.borrow_dir().raw_fd()
             let c_len = std.num.max(16, (tail + cpus - 1) / cpus)
@@ -147,42 +168,65 @@ priv fn cmp_size_desc(meta: [RegMeta], a: u64, b: u64) -> Ordering {
     if meta[a].size > meta[b].size { .Less } else if meta[a].size < meta[b].size { .Greater } else { .Equal }
 }
 
+priv fn totals_worth_par(n: u64, total: u64, max_sz: u64) -> bool {
+    n >= PAR_FILES_MIN || (n >= 2 && total >= PAR_BATCH_BYTES_MIN && total.saturating_sub(max_sz) >= READ_CHUNK)
+}
+
 priv fn batch_worth_par(meta: [RegMeta], cpus: u64) -> bool {
     let n = meta.len()
     if n < 2 || cpus < 2 { return false }
     if n >= PAR_FILES_MIN { return true }
     let total: u64 = 0; let max_sz: u64 = 0
     for m in meta { total = total.saturating_add(m.size); if m.size > max_sz { max_sz = m.size } }
-    total >= PAR_BATCH_BYTES_MIN && total.saturating_sub(max_sz) >= READ_CHUNK
+    totals_worth_par(n, total, max_sz)
 }
 
-/// Lower bound in 256 KiB tile-rounds for outer-parallel execution of `b3_big[k..]` plus all
-/// other files on `eff` workers, including pigeonhole bounds at `k + q * eff` (`q = 1..=4`).
-priv fn outer_tile_lb(meta: [RegMeta], b3_big: [u64], k: u64, rem_tiles: u64, max_other_t: u64, eff: u64) -> u64 {
-    if rem_tiles == 0 { return 0 }
-    let max_b3 = if k < b3_big.len() { meta[b3_big[k]].size / B3_TILE_BYTES } else { 0 }
-    let lb = std.num.max(ceil_div(rem_tiles, eff), std.num.max(max_b3, max_other_t))
+/// Cost resolution for `plan_reg_run`: 16 KiB (1/16 tile) so tiny sub-tile tails are not charged
+/// as a full tile while `PAR_BATCH_WIN * ceil(MAX_FILE_LEN / 16 KiB)` stays well within `u64`.
+priv const B3_COST_SUB: u64 = 16
+priv const B3_COST_UNIT: u64 = B3_TILE_BYTES / B3_COST_SUB
+
+/// Estimated inner-MT cost of a peeled `>= B3_PAR_MIN` BLAKE3 file in `B3_COST_UNIT`s: serial
+/// tile-0 probe (`probe_first = true`), per-wave parallel rounds, one tile-round per wave barrier
+/// (dispatch and per-file `B3Worker` buffers), and the serial sub-tile tail.
+priv fn b3_inner_cost(sz: u64, eff: u64) -> u64 {
+    let rem = sz / B3_TILE_BYTES - 1
+    let fw = rem / MT_WAVE_TILES
+    let lw = rem % MT_WAVE_TILES
+    let rounds = fw.saturating_mul(ceil_div(MT_WAVE_TILES, eff) + 1)
+        .saturating_add(if lw > 0 { ceil_div(lw, eff) + 1 } else { 0 })
+    rounds.saturating_add(1).saturating_mul(B3_COST_SUB)
+        .saturating_add(ceil_div(sz % B3_TILE_BYTES, B3_COST_UNIT))
+}
+
+/// Lower bound in `B3_COST_UNIT`s for outer-parallel execution of `b3_big[k..]` plus all other
+/// files on `eff` workers, including pigeonhole bounds at `k + q * eff` (`q = 1..=4`).
+priv fn outer_cost_lb(meta: [RegMeta], b3_big: [u64], k: u64, rem_u: u64, max_other_u: u64, eff: u64) -> u64 {
+    if rem_u == 0 { return 0 }
+    let rem = b3_big.len() - k
+    let max_b3 = if rem > 0 { ceil_div(meta[b3_big[k]].size, B3_COST_UNIT) } else { 0 }
+    let lb = std.num.max(ceil_div(rem_u, eff), std.num.max(max_b3, max_other_u))
     for q in 1..5u64 {
-        if q * eff >= b3_big.len() - k { break }
-        lb = std.num.max(lb, (q + 1).saturating_mul(meta[b3_big[k + q * eff]].size / B3_TILE_BYTES))
+        if q * eff >= rem { break }
+        lb = std.num.max(lb, (q + 1).saturating_mul(ceil_div(meta[b3_big[k + q * eff]].size, B3_COST_UNIT)))
     }
     lb
 }
 
 /// Returns the `outer` file-parallel index list (largest-first when any file reaches `READ_CHUNK`),
 /// or `.None` to run sequentially. Peels the prefix of `>= B3_PAR_MIN` BLAKE3 files that strictly
-/// minimizes estimated tile-round makespan so heavy files use inner MT without nested pools and
-/// balanced batches with fewer tiles than `eff` stay outer-parallel.
+/// minimizes estimated makespan so heavy files use inner MT without nested pools while balanced
+/// batches (including `eff`-multiple tile sizes) stay outer-parallel.
 priv fn plan_reg_run(meta: [RegMeta], cpus: u64) -> Option<Vec<u64>> {
     let eff = std.num.min(cpus, PAR_WORKERS_MAX)
     if !batch_worth_par(meta, eff) { return .None }
     let n = meta.len()
     let b3_big: Vec<u64> = []
-    let b3_tiles: u64 = 0; let other_bytes: u64 = 0; let max_other: u64 = 0
+    let b3_u: u64 = 0; let other_bytes: u64 = 0; let max_other: u64 = 0
     for i in 0..n {
         let sz = meta[i].size
         if meta[i].alg is .Blake3 && sz >= B3_PAR_MIN {
-            b3_big.push(i); b3_tiles = b3_tiles.saturating_add(sz / B3_TILE_BYTES)
+            b3_big.push(i); b3_u = b3_u.saturating_add(ceil_div(sz, B3_COST_UNIT))
         } else {
             other_bytes = other_bytes.saturating_add(sz); if sz > max_other { max_other = sz }
         }
@@ -193,17 +237,25 @@ priv fn plan_reg_run(meta: [RegMeta], cpus: u64) -> Option<Vec<u64>> {
         if b3_big.len() > 1 {
             std.slice.sort_unstable_by(mut b3_big.view_of_mut(), { a: u64, b: u64 => cmp_size_desc(meta, a, b) })
         }
-        let other_t = ceil_div(other_bytes, B3_TILE_BYTES)
-        let max_other_t = ceil_div(max_other, B3_TILE_BYTES)
+        let other_u = ceil_div(other_bytes, B3_COST_UNIT)
+        let max_other_u = ceil_div(max_other, B3_COST_UNIT)
         let bv = b3_big.view_of()
-        let rem_b3 = b3_tiles; let inner: u64 = 0
-        let best_cost = outer_tile_lb(meta, bv, 0, rem_b3.saturating_add(other_t), max_other_t, eff)
+        let rem_b3 = b3_u; let inner: u64 = 0
+        let best_cost = outer_cost_lb(meta, bv, 0, rem_b3.saturating_add(other_u), max_other_u, eff)
         for k in 0..bv.len() {
-            let t = meta[bv[k]].size / B3_TILE_BYTES
-            inner = inner.saturating_add(ceil_div(t, eff))
-            rem_b3 = rem_b3.saturating_sub(t)
-            let cost = inner.saturating_add(outer_tile_lb(meta, bv, k + 1, rem_b3.saturating_add(other_t), max_other_t, eff))
-            if cost < best_cost { best_cost = cost; best_k = k + 1 }
+            let sz = meta[bv[k]].size
+            inner = inner.saturating_add(b3_inner_cost(sz, eff))
+            rem_b3 = rem_b3.saturating_sub(ceil_div(sz, B3_COST_UNIT))
+            let nk = k + 1; let rb = bv.len() - nk; let rn = n - nk
+            // Each b3_big file is >= B3_PAR_MIN (2 MiB), so 2+ always meet PAR_BATCH_BYTES_MIN.
+            let rem_par = if rb >= 2 { true } else {
+                let b = if rb == 1 { meta[bv[nk]].size } else { 0 }
+                totals_worth_par(rn, other_bytes.saturating_add(b), std.num.max(max_other, b))
+            }
+            let rem_u = rem_b3.saturating_add(other_u)
+            let rem_cost = if rem_par { outer_cost_lb(meta, bv, nk, rem_u, max_other_u, eff) } else { rem_u }
+            let cost = inner.saturating_add(rem_cost)
+            if cost < best_cost { best_cost = cost; best_k = nk }
         }
         if best_k > 0 {
             if n - best_k < 2 { return .None }
@@ -219,7 +271,7 @@ priv fn plan_reg_run(meta: [RegMeta], cpus: u64) -> Option<Vec<u64>> {
         outer_bytes = outer_bytes.saturating_add(meta[i].size)
         if meta[i].size > max_outer { max_outer = meta[i].size }
     }
-    if outer.len() < PAR_FILES_MIN && (outer_bytes < PAR_BATCH_BYTES_MIN || outer_bytes.saturating_sub(max_outer) < READ_CHUNK) { return .None }
+    if !totals_worth_par(outer.len(), outer_bytes, max_outer) { return .None }
     if max_outer >= READ_CHUNK {
         std.slice.sort_unstable_by(mut outer.view_of_mut(), { a: u64, b: u64 => cmp_size_desc(meta, a, b) })
     }
