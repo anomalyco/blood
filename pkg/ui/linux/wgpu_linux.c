@@ -8,9 +8,10 @@
 #include "../ui_ime.h"
 
 // Direct single-pass HarfBuzz/FreeType/Fontconfig measurement whenever those headers are in the
-// include path (every real desktop Linux build). When -DUI_LINUX_HAS_TEXT=1 is forced without
-// those headers (e.g. headerless ui_text_shape mock unit tests), the fallback path below is used.
-#if UI_LINUX_HAS_TEXT && defined(__has_include)
+// include path (every real desktop Linux build), unless -DUI_LINUX_MEASURE_DIRECT_HB=0 is set.
+// When -DUI_LINUX_HAS_TEXT=1 is forced without those headers (e.g. headerless ui_text_shape mock
+// unit tests), or when -DUI_LINUX_MEASURE_DIRECT_HB=0 is defined, the fallback path below is used.
+#if !defined(UI_LINUX_MEASURE_DIRECT_HB) && UI_LINUX_HAS_TEXT && defined(__has_include)
 #  if __has_include(<fontconfig/fontconfig.h>) && __has_include(<ft2build.h>) && \
       __has_include(<hb.h>) && __has_include(<hb-ft.h>)
 #    define UI_LINUX_MEASURE_DIRECT_HB 1
@@ -48,7 +49,7 @@ UI_LINUX_DEP_LIB("wgpu_native");
 #define MAX_GLYPHS      32768u
 #define MAX_CLIPS       16384u
 _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLIP_CAP");
-#define MAX_IMAGE_INSTS 1024u
+#define INITIAL_IMAGE_INSTS 1024u
 // Image ids are 1..MAX_IMAGES; 0 names none.
 #define MAX_IMAGES      256u
 
@@ -125,7 +126,7 @@ struct UiGpu {
     WGPUBuffer          readback_buf;
     uint64_t            readback_cap;
     // Instances that fit each buffer and its CPU copy, and the largest storage buffer a shader may read.
-    uint32_t            quad_cap, tri_cap, stroke_cap;
+    uint32_t            quad_cap, tri_cap, stroke_cap, image_cap;
     uint64_t            max_storage;
     // The largest buffer the device makes.
     uint64_t            max_buffer;
@@ -141,6 +142,7 @@ struct UiGpu {
     bool                surface_ok;
     bool                surface_configured;
     bool                headless;
+    bool                theme_light;
     uint32_t            width_pt, height_pt;
     uint32_t            px_w, px_h;
     float               scale;
@@ -596,9 +598,11 @@ static void *reserve_instances(UiGpu *g, WGPUBuffer *buf, uint32_t *cap, uint64_
     return items;
 }
 
-// Makes room for the frame's quads, triangles and strokes. What still does not fit is not drawn, and
-// the first such frame says so.
-static void reserve_frame(UiGpu *g, uint64_t quads, uint64_t tris, uint64_t strokes) {
+// Makes room for the frame's quads, triangles, strokes and images. What still does not fit is not
+// drawn, and the first such frame says so.
+static void reserve_frame(
+    UiGpu *g, uint64_t quads, uint64_t tris, uint64_t strokes, uint64_t images
+) {
     void *items = reserve_instances(g, &g->quad_buf, &g->quad_cap, quads, sizeof(QuadInst));
     if (items) { free(g->quads); g->quads = items; }
     if (is_device_lost(g)) return;
@@ -608,10 +612,20 @@ static void reserve_frame(UiGpu *g, uint64_t quads, uint64_t tris, uint64_t stro
     items = reserve_instances(g, &g->stroke_buf, &g->stroke_cap, strokes, sizeof(StrokeInst));
     if (items) { free(g->strokes); g->strokes = items; }
     if (is_device_lost(g)) return;
-    if (!g->short_reported && (quads > g->quad_cap || tris > g->tri_cap || strokes > g->stroke_cap)) {
+    items = reserve_instances(g, &g->image_buf, &g->image_cap, images, sizeof(ImageInst));
+    if (items) { free(g->imgs); g->imgs = items; }
+    if (is_device_lost(g)) return;
+    if (!g->short_reported && (quads > g->quad_cap || tris > g->tri_cap ||
+                               strokes > g->stroke_cap || images > g->image_cap)) {
         g->short_reported = true;
-        fprintf(stderr, "ui wgpu: a frame is too large to draw whole: room for %u of %llu quads, %u of %llu triangles, %u of %llu strokes\n",
-            g->quad_cap, (unsigned long long)quads, g->tri_cap, (unsigned long long)tris, g->stroke_cap, (unsigned long long)strokes);
+        fprintf(
+            stderr,
+            "ui wgpu: a frame is too large to draw whole: room for %u of %llu quads, "
+            "%u of %llu triangles, %u of %llu strokes, %u of %llu images\n",
+            g->quad_cap, (unsigned long long)quads, g->tri_cap, (unsigned long long)tris,
+            g->stroke_cap, (unsigned long long)strokes,
+            g->image_cap, (unsigned long long)images
+        );
     }
 }
 
@@ -674,13 +688,16 @@ static bool make_resources(UiGpu *g) {
     g->quad_cap = INITIAL_QUADS;
     g->tri_cap = INITIAL_TRIS;
     g->stroke_cap = INITIAL_STROKES;
+    g->image_cap = INITIAL_IMAGE_INSTS;
     g->uni_buf = make_buffer(g, WGPUBufferUsage_Uniform, sizeof(FrameUniforms));
     g->quad_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)INITIAL_QUADS * sizeof(QuadInst));
     g->glyph_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)MAX_GLYPHS * sizeof(GlyphInst));
     g->clip_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)MAX_CLIPS * sizeof(ClipRect));
     g->tri_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)INITIAL_TRIS * sizeof(TriInst));
     g->stroke_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)INITIAL_STROKES * sizeof(StrokeInst));
-    g->image_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)MAX_IMAGE_INSTS * sizeof(ImageInst));
+    g->image_buf = make_buffer(
+        g, WGPUBufferUsage_Storage, (uint64_t)INITIAL_IMAGE_INSTS * sizeof(ImageInst)
+    );
     if (!g->tri_buf || !g->uni_buf || !g->quad_buf || !g->glyph_buf || !g->clip_buf || !g->stroke_buf || !g->image_buf) return false;
 
     WGPUTextureDescriptor ad = WGPU_TEXTURE_DESCRIPTOR_INIT;
@@ -704,7 +721,7 @@ static bool make_resources(UiGpu *g) {
     g->quads = calloc(INITIAL_QUADS, sizeof(QuadInst));
     g->glyphs = calloc(MAX_GLYPHS, sizeof(GlyphInst));
     g->clips = calloc(MAX_CLIPS, sizeof(ClipRect));
-    g->imgs = calloc(MAX_IMAGE_INSTS, sizeof(ImageInst));
+    g->imgs = calloc(INITIAL_IMAGE_INSTS, sizeof(ImageInst));
     return g->frame_bg && g->quads && g->glyphs && g->clips && g->imgs;
 }
 
@@ -761,6 +778,19 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
             sd.nextInChain = &xcb.chain;
         } else {
             fprintf(stderr, "ui wgpu: invalid surface descriptor (kind=%d)\n", (int)surf->kind);
+            ui_gpu_destroy(g);
+            return NULL;
+        }
+        // wgpu-native v29 panics and aborts in wgpuInstanceCreateSurface instead of returning
+        // NULL when no backend can create a surface; check for a Vulkan adapter first (the only
+        // backend requested below). Passing NULL for adapters drops them after counting.
+        WGPUInstanceEnumerateAdapterOptions enumerate_options = {
+            .nextInChain = NULL,
+            .backends = WGPUInstanceBackend_Vulkan,
+        };
+        if (wgpuInstanceEnumerateAdapters(g->instance, &enumerate_options, NULL) == 0u) {
+            fprintf(stderr, "ui wgpu: no Vulkan graphics adapter; install a Vulkan driver and "
+                            "loader (libvulkan.so.1)\n");
             ui_gpu_destroy(g);
             return NULL;
         }
@@ -861,6 +891,11 @@ void ui_gpu_enable_transparency(UiGpu *g) {
         // A resize may have configured the swapchain already: the next frame does it again.
         g->surface_ok = false;
     }
+}
+
+void ui_gpu_set_theme(UiGpu *g, bool light) {
+    if (!g) return;
+    g->theme_light = light;
 }
 
 uint32_t ui_gpu_max_dim(const UiGpu *g) {
@@ -1244,7 +1279,11 @@ uint64_t ui_gpu_render_scene(
     if (ic_prefix > run_count) ic_prefix = run_count;
     if (!g->device || is_device_lost(g) || !configure_targets(g)) return 0;
     bool sidebar = isfinite(sidebar_w_pt) && sidebar_w_pt > 0.0f;
-    reserve_frame(g, (quads ? (uint64_t)quad_count : 0u) + sidebar, tris ? tri_count : 0u, strokes ? stroke_count : 0u);
+    uint32_t img_need = images ? image_count : 0u;
+    reserve_frame(
+        g, (quads ? (uint64_t)quad_count : 0u) + sidebar,
+        tris ? tri_count : 0u, strokes ? stroke_count : 0u, img_need
+    );
     if (is_device_lost(g)) return 0;
     bool fresh = ui_text_begin_frame(g->text);
 
@@ -1281,7 +1320,7 @@ uint64_t ui_gpu_render_scene(
     if (ov_q_max > ov_max_band) ov_max_band = ov_q_max;
 
     uint32_t base_i = 0u, ov_i = 0u, base_i_max = 0u, ov_i_max = 0u;
-    ui_partition_images_banded(images, image_count, fb_cn, g->imgs, MAX_IMAGE_INSTS,
+    ui_partition_images_banded(images, img_need, fb_cn, g->imgs, g->image_cap,
         &base_i, &base_i_max, prim_base_mask, &ov_i, &ov_i_max, prim_ov_mask);
     uint32_t in_n = base_i + ov_i;
     ui_band_mask_or(base_mask, prim_base_mask);
@@ -1427,7 +1466,6 @@ uint64_t ui_gpu_render_scene(
     }
     FrameUniforms u = { .viewport_pt = { (float)g->width_pt, (float)g->height_pt }, .scale = g->scale, .frame_ix = g->frame_ix++ };
     wgpuQueueWriteBuffer(g->queue, g->uni_buf, 0, &u, sizeof(u));
-    if (in_n) wgpuQueueWriteBuffer(g->queue, g->image_buf, 0, g->imgs, (size_t)in_n * sizeof(ImageInst));
     if (gn) wgpuQueueWriteBuffer(g->queue, g->glyph_buf, 0, g->glyphs, (size_t)gn * sizeof(GlyphInst));
     if (upload_cn) wgpuQueueWriteBuffer(g->queue, g->clip_buf, 0, g->clips, (size_t)upload_cn * sizeof(ClipRect));
     pop_scopes(g, &failed);
@@ -1450,6 +1488,9 @@ uint64_t ui_gpu_render_scene(
     if (qn && !upload_instances(g, enc, g->quad_buf, g->quads, (size_t)qn * sizeof(QuadInst), "quads")) base_q = ov_q = 0u;
     if (tn && !upload_instances(g, enc, g->tri_buf, g->tris, (size_t)tn * sizeof(TriInst), "triangles")) base_t = ov_t = 0u;
     if (sn && !upload_instances(g, enc, g->stroke_buf, s_src, (size_t)sn * sizeof(StrokeInst), "strokes")) base_s = ov_s = 0u;
+    if (in_n && !upload_instances(
+        g, enc, g->image_buf, g->imgs, (size_t)in_n * sizeof(ImageInst), "images"
+    )) base_i = ov_i = 0u;
     if (is_device_lost(g)) {
         wgpuCommandEncoderRelease(enc);
         pop_scopes(g, &failed);
@@ -1464,7 +1505,9 @@ uint64_t ui_gpu_render_scene(
     ca.loadOp = WGPULoadOp_Clear;
     ca.storeOp = WGPUStoreOp_Store;
     ca.clearValue = (transparent || g->post_next) ? (WGPUColor){0}
-        : (WGPUColor){ srgb_to_lin(22), srgb_to_lin(22), srgb_to_lin(24), 1.0 };
+        : g->theme_light
+            ? (WGPUColor){ srgb_to_lin(236), srgb_to_lin(236), srgb_to_lin(236), 1.0 }
+            : (WGPUColor){ srgb_to_lin(22), srgb_to_lin(22), srgb_to_lin(24), 1.0 };
     WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
     rpd.colorAttachmentCount = 1;
     rpd.colorAttachments = &ca;
@@ -1988,6 +2031,8 @@ uint32_t ui_gpu_max_dim(const UiGpu *g) {
 
 void ui_gpu_enable_transparency(UiGpu *g) { (void)g; }
 
+void ui_gpu_set_theme(UiGpu *g, bool light) { (void)g; (void)light; }
+
 void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
     (void)g; (void)width_pt; (void)height_pt; (void)scale;
 }
@@ -2090,18 +2135,85 @@ static uint64_t ui_measure_fnv1a(const uint8_t *bytes, size_t len) {
 
 #define MEASURE_WIDTH_CAP       1024u
 #define MEASURE_WIDTH_MAX_BYTES 96u
+_Static_assert((MEASURE_WIDTH_CAP & (MEASURE_WIDTH_CAP - 1u)) == 0u, "MEASURE_WIDTH_CAP must be power of two");
 
 typedef struct {
-    const UiText *owner;
-    uint64_t      hash;
-    float         width_pt;
-    uint32_t      px_q4;
-    uint16_t      size_milli;
-    uint8_t       face;
-    uint8_t       len;
-    bool          used;
-    uint8_t       bytes[MEASURE_WIDTH_MAX_BYTES];
+    uint64_t owner_id;
+    uint64_t hash;
+    float    width_pt;
+    uint32_t px_q4;
+    uint32_t scale_bits;
+    uint16_t size_milli;
+    uint8_t  face;
+    uint8_t  len;
+    bool     used;
+    uint8_t  bytes[MEASURE_WIDTH_MAX_BYTES];
 } MeasureWidthEntry;
+
+static uint32_t ui_measure_scale_bits(float sc) {
+    uint32_t bits = 0u;
+    memcpy(&bits, &sc, sizeof(bits));
+    return bits;
+}
+
+static uint64_t ui_measure_width_hash(
+    uint64_t owner_id, const uint8_t *text, size_t text_len,
+    uint32_t px_q4, uint32_t scale_bits, uint16_t size_milli, uint8_t face
+) {
+    uint64_t wh = ui_measure_fnv1a(text, text_len);
+    wh = (wh ^ (uint64_t)text_len) * 1099511628211uLL;
+    for (uint32_t b = 0u; b < 8u; b++) {
+        wh = (wh ^ ((owner_id >> (b * 8u)) & 0xFFuLL)) * 1099511628211uLL;
+    }
+    for (uint32_t b = 0u; b < 4u; b++) {
+        wh = (wh ^ (((uint64_t)px_q4 >> (b * 8u)) & 0xFFuLL)) * 1099511628211uLL;
+    }
+    for (uint32_t b = 0u; b < 4u; b++) {
+        wh = (wh ^ (((uint64_t)scale_bits >> (b * 8u)) & 0xFFuLL)) * 1099511628211uLL;
+    }
+    wh = (wh ^ (uint64_t)(size_milli & 0xFFu)) * 1099511628211uLL;
+    wh = (wh ^ (uint64_t)(size_milli >> 8u)) * 1099511628211uLL;
+    wh = (wh ^ (uint64_t)face) * 1099511628211uLL;
+    wh = (wh ^ (wh >> 30)) * 0xbf58476d1ce4e5b9uLL;
+    wh = (wh ^ (wh >> 27)) * 0x94d049bb133111ebuLL;
+    wh ^= wh >> 31;
+    return wh == 0uLL ? 1uLL : wh;
+}
+
+static uint32_t ui_measure_width_slot(uint64_t wh) {
+    return (uint32_t)(wh ^ (wh >> 32)) & (MEASURE_WIDTH_CAP - 1u);
+}
+
+static bool ui_measure_width_matches(
+    const MeasureWidthEntry *we, uint64_t owner_id, uint64_t wh,
+    uint32_t px_q4, uint32_t scale_bits, uint16_t size_milli, uint8_t face,
+    const uint8_t *text, size_t text_len
+) {
+    if (text_len > MEASURE_WIDTH_MAX_BYTES || (!text && text_len > 0u)) return false;
+    return we->used && we->owner_id == owner_id && we->hash == wh &&
+           we->px_q4 == px_q4 && we->scale_bits == scale_bits &&
+           we->size_milli == size_milli && we->face == face &&
+           we->len == (uint8_t)text_len &&
+           (text_len == 0u || memcmp(we->bytes, text, text_len) == 0);
+}
+
+static void ui_measure_width_store(
+    MeasureWidthEntry *we, uint64_t owner_id, uint64_t wh, float width_pt,
+    uint32_t px_q4, uint32_t scale_bits, uint16_t size_milli, uint8_t face,
+    const uint8_t *text, size_t text_len
+) {
+    if (text_len > MEASURE_WIDTH_MAX_BYTES || (!text && text_len > 0u)) return;
+    we->owner_id = owner_id;
+    we->hash = wh;
+    we->width_pt = width_pt;
+    we->px_q4 = px_q4;
+    we->scale_bits = scale_bits;
+    we->size_milli = size_milli;
+    we->face = face;
+    we->len = (uint8_t)text_len;
+    if (text_len > 0u) memcpy(we->bytes, text, text_len);
+    we->used = true;
+}
 
 #if UI_LINUX_MEASURE_DIRECT_HB
 UI_LINUX_DEP_LIB("harfbuzz");
@@ -2130,6 +2242,7 @@ typedef struct {
 
 typedef struct {
     const UiText   *owner;
+    uint64_t        id;
     uint8_t         face;
     bool            used;
     MeasureFaceFile file;
@@ -2156,6 +2269,7 @@ typedef struct {
     MeasureRegFace    reg_faces[MEASURE_REG_CAP];
     MeasureSizedFont  fonts[MEASURE_FONT_CAP];
     uint64_t          clock;
+    uint64_t          next_reg_id;
     MeasureWidthEntry widths[MEASURE_WIDTH_CAP];
 } UiMeasureCtx;
 
@@ -2314,11 +2428,23 @@ static MeasureSizedFont *ui_measure_get_sized_locked(const MeasureFaceFile *ff, 
     return slot;
 }
 
+static const MeasureRegFace *ui_measure_find_reg_locked(const UiText *t, uint8_t face) {
+    for (uint32_t i = 0u; i < MEASURE_REG_CAP; i++) {
+        if (g_measure.reg_faces[i].used &&
+            g_measure.reg_faces[i].owner == t &&
+            g_measure.reg_faces[i].face == face) {
+            return &g_measure.reg_faces[i];
+        }
+    }
+    return NULL;
+}
+
 #if UI_LINUX_HAS_WGPU
-static void ui_measure_clear_widths_for_locked(const UiText *t) {
-    for (uint32_t i = 0; i < MEASURE_WIDTH_CAP; i++) {
-        if (g_measure.widths[i].used && g_measure.widths[i].owner == t) {
-            g_measure.widths[i].used = false;
+static void ui_measure_clear_widths_for_locked(MeasureWidthEntry *widths, uint64_t owner_id) {
+    if (!widths || owner_id == 0uLL) return;
+    for (uint32_t i = 0u; i < MEASURE_WIDTH_CAP; i++) {
+        if (widths[i].used && widths[i].owner_id == owner_id) {
+            widths[i].used = false;
         }
     }
 }
@@ -2326,7 +2452,6 @@ static void ui_measure_clear_widths_for_locked(const UiText *t) {
 static void ui_measure_note_face(const UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight, bool registered) {
     if (!t || face < UI_FACE_USER || face >= UI_FACE_SLOTS) return;
     pthread_mutex_lock(&g_measure_mu);
-    ui_measure_clear_widths_for_locked(t);
     uint32_t slot = MEASURE_REG_CAP;
     uint32_t free_ix = MEASURE_REG_CAP;
     for (uint32_t i = 0; i < MEASURE_REG_CAP; i++) {
@@ -2335,6 +2460,9 @@ static void ui_measure_note_face(const UiText *t, uint32_t face, const uint8_t *
             break;
         }
         if (!g_measure.reg_faces[i].used && free_ix == MEASURE_REG_CAP) free_ix = i;
+    }
+    if (slot < MEASURE_REG_CAP) {
+        ui_measure_clear_widths_for_locked(g_measure.widths, g_measure.reg_faces[slot].id);
     }
     if (!registered || !spec || spec_len == 0 || spec_len >= MEASURE_PATH_CAP || memchr(spec, 0, (size_t)spec_len) != NULL) {
         if (slot < MEASURE_REG_CAP) memset(&g_measure.reg_faces[slot], 0, sizeof(g_measure.reg_faces[slot]));
@@ -2349,7 +2477,10 @@ static void ui_measure_note_face(const UiText *t, uint32_t face, const uint8_t *
         if (ui_measure_resolve_spec(g_measure.ft, name, (size_t)spec_len, weight, false, &ff)) {
             uint32_t dst_ix = slot < MEASURE_REG_CAP ? slot : free_ix;
             if (dst_ix < MEASURE_REG_CAP) {
+                uint64_t id = ++g_measure.next_reg_id;
+                if (id == 0uLL) id = ++g_measure.next_reg_id;
                 g_measure.reg_faces[dst_ix].owner = t;
+                g_measure.reg_faces[dst_ix].id = id;
                 g_measure.reg_faces[dst_ix].face = (uint8_t)face;
                 g_measure.reg_faces[dst_ix].used = true;
                 g_measure.reg_faces[dst_ix].file = ff;
@@ -2364,9 +2495,9 @@ static void ui_measure_note_face(const UiText *t, uint32_t face, const uint8_t *
 static void ui_measure_forget_text(const UiText *t) {
     if (!t) return;
     pthread_mutex_lock(&g_measure_mu);
-    ui_measure_clear_widths_for_locked(t);
     for (uint32_t i = 0; i < MEASURE_REG_CAP; i++) {
         if (g_measure.reg_faces[i].used && g_measure.reg_faces[i].owner == t) {
+            ui_measure_clear_widths_for_locked(g_measure.widths, g_measure.reg_faces[i].id);
             memset(&g_measure.reg_faces[i], 0, sizeof(g_measure.reg_faces[i]));
         }
     }
@@ -2391,25 +2522,23 @@ float ui_text_measure(
     bool custom_family = family != NULL && family_len > 0 && family_len < MEASURE_PATH_CAP &&
                          memchr(family, 0, (size_t)family_len) == NULL;
 
+    uint32_t scale_bits = ui_measure_scale_bits(sc);
+    uint64_t owner_id = 0uLL;
     uint64_t wh = 0uLL;
     uint32_t wslot = 0u;
     bool cacheable = !custom_family && text_len <= MEASURE_WIDTH_MAX_BYTES;
-    if (cacheable) {
-        wh = ui_measure_fnv1a(text, (size_t)text_len);
-        wh = (wh ^ (uint64_t)(uintptr_t)t) * 1099511628211uLL;
-        wh = (wh ^ px_q4) * 1099511628211uLL;
-        wh = (wh ^ size_milli) * 1099511628211uLL;
-        wh = (wh ^ face) * 1099511628211uLL;
-        if (wh == 0uLL) wh = 1uLL;
-        wslot = (uint32_t)(wh ^ (wh >> 32)) & (MEASURE_WIDTH_CAP - 1u);
-    }
 
     pthread_mutex_lock(&g_measure_mu);
+    const MeasureRegFace *reg = (!custom_family && face >= UI_FACE_USER)
+        ? ui_measure_find_reg_locked(t, face) : NULL;
     if (cacheable) {
+        // System faces and unregistered user faces resolve to shared sys_faces entries (id 0);
+        // registered user faces carry a monotonic id on MeasureRegFace that changes on rebind.
+        owner_id = reg ? reg->id : 0uLL;
+        wh = ui_measure_width_hash(owner_id, text, (size_t)text_len, px_q4, scale_bits, size_milli, face);
+        wslot = ui_measure_width_slot(wh);
         const MeasureWidthEntry *we = &g_measure.widths[wslot];
-        if (we->used && we->owner == t && we->hash == wh && we->px_q4 == px_q4 &&
-            we->size_milli == size_milli && we->face == face && we->len == (uint8_t)text_len &&
-            memcmp(we->bytes, text, (size_t)text_len) == 0) {
+        if (ui_measure_width_matches(we, owner_id, wh, px_q4, scale_bits, size_milli, face, text, (size_t)text_len)) {
             float cached = we->width_pt;
             pthread_mutex_unlock(&g_measure_mu);
             return cached;
@@ -2435,12 +2564,8 @@ float ui_text_measure(
     }
     if (!ff) {
         if (face >= UI_FACE_USER) {
-            for (uint32_t i = 0; i < MEASURE_REG_CAP; i++) {
-                if (g_measure.reg_faces[i].used && g_measure.reg_faces[i].owner == t && g_measure.reg_faces[i].face == face) {
-                    ff = &g_measure.reg_faces[i].file;
-                    break;
-                }
-            }
+            if (custom_family) reg = ui_measure_find_reg_locked(t, face);
+            if (reg) ff = &reg->file;
         } else if (g_measure.sys_faces[face].set) {
             ff = &g_measure.sys_faces[face];
         }
@@ -2479,26 +2604,47 @@ float ui_text_measure(
     }
     float out_pt = w_px > 0.0 ? (float)(w_px / (double)sc) : 0.0f;
     if (cacheable) {
-        MeasureWidthEntry *we = &g_measure.widths[wslot];
-        we->owner = t;
-        we->hash = wh;
-        we->width_pt = out_pt;
-        we->px_q4 = px_q4;
-        we->size_milli = size_milli;
-        we->face = face;
-        we->len = (uint8_t)text_len;
-        memcpy(we->bytes, text, (size_t)text_len);
-        we->used = true;
+        ui_measure_width_store(
+            &g_measure.widths[wslot], owner_id, wh, out_pt,
+            px_q4, scale_bits, size_milli, face, text, (size_t)text_len
+        );
     }
     pthread_mutex_unlock(&g_measure_mu);
     return out_pt;
 }
 
 #else
-// Headerless fallback compiled only when -DUI_LINUX_HAS_TEXT=1 is forced without HarfBuzz/FreeType/
-// Fontconfig headers (e.g. mock ui_text_shape outside-judge tests). Real desktop builds always use
-// the direct single-pass HarfBuzz measurer above.
+// Test-only headerless fallback compiled when -DUI_LINUX_HAS_TEXT=1 is forced without HarfBuzz/
+// FreeType/Fontconfig headers (e.g. mock ui_text_shape outside-judge tests), or when
+// -DUI_LINUX_MEASURE_DIRECT_HB=0 is explicitly defined. Real desktop builds always use the direct
+// single-pass HarfBuzz measurer above.
+//
+// g_mock_widths and g_mock_owners are test-only, unsynchronized, and have no forget/rebind hook;
+// callers reset them between test cases. This UI_MAX_WINDOWS-sized side table stays in
+// wgpu_linux.c rather than on UiText so mock tests can pass fake or custom-defined UiText * handles
+// without linking text_linux.c or touching ui_linux.h.
+typedef struct {
+    const UiText *owners[UI_MAX_WINDOWS];
+    uint64_t      ids[UI_MAX_WINDOWS];
+    uint32_t      next_slot;
+    uint64_t      next_id;
+} MeasureMockOwners;
+
 static MeasureWidthEntry g_mock_widths[MEASURE_WIDTH_CAP] = { 0 };
+static MeasureMockOwners g_mock_owners = { 0 };
+
+static uint64_t ui_measure_mock_owner_id(MeasureMockOwners *tab, const UiText *t) {
+    for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
+        if (tab->ids[i] != 0uLL && tab->owners[i] == t) return tab->ids[i];
+    }
+    uint32_t dst = tab->next_slot % UI_MAX_WINDOWS;
+    tab->next_slot = (dst + 1u) % UI_MAX_WINDOWS;
+    uint64_t id = ++tab->next_id;
+    if (id == 0uLL) id = ++tab->next_id;
+    tab->owners[dst] = t;
+    tab->ids[dst] = id;
+    return id;
+}
 
 static uint32_t ui_linux_utf8_scalars(const uint8_t *s, uint64_t len) {
     uint32_t n = 0;
@@ -2575,20 +2721,19 @@ float ui_text_measure(
         face = UI_FACE_MONO;
     }
     uint32_t px_q4 = ui_linux_px_q4(size_milli, sc);
+    uint32_t scale_bits = ui_measure_scale_bits(sc);
+    uint64_t owner_id = 0uLL;
     uint64_t wh = 0uLL;
     uint32_t wslot = 0u;
     if (text_len <= MEASURE_WIDTH_MAX_BYTES) {
-        wh = ui_measure_fnv1a(text, (size_t)text_len);
-        wh = (wh ^ (uint64_t)(uintptr_t)t) * 1099511628211uLL;
-        wh = (wh ^ px_q4) * 1099511628211uLL;
-        wh = (wh ^ size_milli) * 1099511628211uLL;
-        wh = (wh ^ face) * 1099511628211uLL;
-        if (wh == 0uLL) wh = 1uLL;
-        wslot = (uint32_t)(wh ^ (wh >> 32)) & (MEASURE_WIDTH_CAP - 1u);
+        // Assign per-UiText ids even for system faces (unlike the direct-HB path, which shares
+        // 0uLL across windows) because mock ui_text_shape callbacks may customize system-face
+        // widths per UiText instance.
+        owner_id = ui_measure_mock_owner_id(&g_mock_owners, t);
+        wh = ui_measure_width_hash(owner_id, text, (size_t)text_len, px_q4, scale_bits, size_milli, face);
+        wslot = ui_measure_width_slot(wh);
         const MeasureWidthEntry *we = &g_mock_widths[wslot];
-        if (we->used && we->owner == t && we->hash == wh && we->px_q4 == px_q4 &&
-            we->size_milli == size_milli && we->face == face && we->len == (uint8_t)text_len &&
-            memcmp(we->bytes, text, (size_t)text_len) == 0) {
+        if (ui_measure_width_matches(we, owner_id, wh, px_q4, scale_bits, size_milli, face, text, (size_t)text_len)) {
             return we->width_pt;
         }
     }
@@ -2613,16 +2758,10 @@ float ui_text_measure(
         }
     }
     if (text_len <= MEASURE_WIDTH_MAX_BYTES) {
-        MeasureWidthEntry *we = &g_mock_widths[wslot];
-        we->owner = t;
-        we->hash = wh;
-        we->width_pt = out_pt;
-        we->px_q4 = px_q4;
-        we->size_milli = size_milli;
-        we->face = face;
-        we->len = (uint8_t)text_len;
-        memcpy(we->bytes, text, (size_t)text_len);
-        we->used = true;
+        ui_measure_width_store(
+            &g_mock_widths[wslot], owner_id, wh, out_pt,
+            px_q4, scale_bits, size_milli, face, text, (size_t)text_len
+        );
     }
     return out_pt;
 }

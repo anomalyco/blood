@@ -94,6 +94,9 @@ void           ui_text_set_scale(UiText *t, float scale);
 void           ui_text_begin_frame(UiText *t);
 bool           ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 bool           ui_text_has_icon_face(const UiText *t);
+bool           ui_text_has_icon_glyph(const UiText *t, uint32_t codepoint);
+// Returns DWRITE_FONT_STYLE (0 normal, 1 oblique, 2 italic) for a registered slot, or UINT32_MAX if unset.
+uint32_t       ui_text_face_style(const UiText *t, uint32_t face);
 uint32_t       ui_text_shape(
     UiText *t,
     const TextRun *runs, uint32_t run_count,
@@ -175,11 +178,20 @@ bool     ui_gpu_upload_external_pixels(
 );
 bool     ui_gpu_clear_external_texture(UiGpu *g, uint32_t slot);
 UiText  *ui_gpu_text(UiGpu *g);
-// Pixel size query & offscreen readback: dst == NULL || dst_cap == 0 returns ((px_w << 32) | px_h)
-// (even on a live windowed surface before offscreen render); otherwise copies tight BGRA8 rows
-// (px_w * 4 bytes/row) and returns bytes written.
+// Pixel size query & readback: dst == NULL || dst_cap == 0 returns ((px_w << 32) | px_h)
+// (even on a live windowed surface before the first render); otherwise copies tight BGRA8 rows
+// (px_w * 4 bytes/row, sRGB-encoded linear-premultiplied) from the latest rendered frame (replaying
+// the last frame into a transient offscreen target for live HWND surfaces) and returns bytes written.
 uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap);
+// Saves the latest rendered frame as a straight-alpha RGBA8 sRGB PNG (unpremultiplied in linear space).
 bool     ui_gpu_save_png(UiGpu *g, const char *path);
+// Async per-window HLSL shader reload (lazily loads inbox d3dcompiler_47.dll on first call,
+// compiling paired vs_5_1/ps_5_1 DXBC PSO overrides with latest-request coalescing).
+// Status packs: gen_u32 | (state << 32) | (elapsed_ms_u16 << 36) | (msg_len_u12 << 52),
+// where state is 0=IDLE, 1=BUSY, 2=OK, 3=ERROR.
+void     ui_gpu_set_shader_ready_cb(UiGpu *g, void (*cb)(void *), void *ctx);
+bool     ui_gpu_reload_shaders_async(UiGpu *g, const uint8_t *hlsl_src, uint64_t len);
+uint64_t ui_gpu_shader_reload_status(UiGpu *g, uint8_t *msg_out, uint64_t msg_cap);
 // DirectComposition hook: returns IDXGISwapChain3* (opaque void*) and monotonic generation.
 void    *ui_gpu_swapchain(UiGpu *g);
 uint64_t ui_gpu_swapchain_gen(const UiGpu *g);
@@ -206,6 +218,7 @@ uint64_t ui_gpu_debug_error_count(const UiGpu *g);
     UI_CAP_TRIS               | \
     UI_CAP_HOTKEYS            | \
     UI_CAP_EXTERNAL_TEX       | \
+    UI_CAP_SHADER_RELOAD      | \
     UI_CAP_UI_SCALE           | \
     UI_CAP_PANEL_ORIGIN       | \
     UI_CAP_LAYER_OVERLAY      | \
@@ -225,6 +238,14 @@ typedef enum UiWinCursor {
     UI_WIN_CURSOR_NOT_ALLOWED = 7
 } UiWinCursor;
 
+// Wakes a UI thread blocked in blood_ui_poll, blood_ui_poll_live, or blood_ui_wait
+// (windowed or headless) without a host handle. Race-free and safe from any thread.
+void     blood_win_wake_ui(void);
+// Sets whole-window opacity in [0.0f, 1.0f] for the live Blood UI window owning hwnd (opaque HWND)
+// via DirectComposition (IDCompositionEffectGroup) or layered-window alpha on the HWND fallback.
+// Must be called on the window's owner thread. Clamps finite/infinite alpha; rejects NULL or NaN.
+// Returns 1 on success, 0 on failure.
+uint32_t blood_win_set_window_opacity(void *hwnd, float alpha);
 // Posts a zero-polling wake signal (PostMessageW(hwnd, WM_APP + 1, 0, 0) + wake event)
 // to wake a UI thread blocked in blood_ui_poll / MsgWaitForMultipleObjectsEx.
 uint64_t ui_win_post_wake(uint64_t host);
@@ -236,6 +257,23 @@ bool     ui_win_clamp_rect_to_work(
     int32_t *x, int32_t *y, int32_t *w, int32_t *h,
     int32_t work_l, int32_t work_t, int32_t work_r, int32_t work_b
 );
+// Physical monitor bounds (rcMonitor) and DPI scale (dpi / 96.0f) for mixed-DPI origin mapping.
+typedef struct UiWinMonitor {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+    float   scale;
+} UiWinMonitor;
+// Resolves a logical panel origin (x, y) and logical outer size (w_pt, h_pt) in the disjoint
+// per-monitor space reported by blood_ui_display_at_pointer / blood_ui_window_display (each
+// monitor anchored at its physical rcMonitor.left/top with extents scaled by 1/scale) to a
+// physical virtual-screen origin and target monitor scale. Returns false if off-screen or invalid.
+bool     ui_win_resolve_panel_origin(
+    const UiWinMonitor *mons, size_t mon_count,
+    float x, float y, float w_pt, float h_pt,
+    int32_t *px_out, int32_t *py_out, float *scale_out
+);
 // Maps a Win32 VK_* virtual-key code to a UI_KEY_* wire code (else 0).
 int32_t  ui_win_vk_to_key(uint32_t vk);
 // Returns UI_MOD_REPEAT when WM_KEYDOWN/WM_CHAR lParam has bit 30 (previous state down) set
@@ -243,6 +281,9 @@ int32_t  ui_win_vk_to_key(uint32_t vk);
 uint32_t ui_win_repeat_mod(uint64_t lparam_bits);
 // Returns whether WM_CHAR / WM_UNICHAR should emit text for the current modifier/AltGr state.
 bool     ui_win_should_accept_char(uint32_t mods, bool is_altgr);
+// Converts a raw MapVirtualKeyW(..., MAPVK_VK_TO_CHAR) result to a lowercase unshifted base
+// scalar, returning 0 for dead keys (bit 31 set), controls, surrogates, and 0xF700..0xF8FF.
+int32_t  ui_win_mapvk_char_to_scalar(uint32_t raw);
 // Decodes one WM_CHAR UTF-16 code unit with surrogate-pair assembly across calls.
 // Returns the decoded Unicode scalar (>= 0x20, != 0x7F, outside private function-key range) or 0.
 uint32_t ui_win_decode_wm_char(uint16_t *pending_high, uint32_t wparam);
@@ -274,6 +315,7 @@ typedef void (*UiWinA11yActionFn)(void *ctx, uint32_t action, uint64_t node_id);
 UiWinA11y *ui_win_a11y_create(const char *title_utf8, UiWinA11yActionFn on_action, void *action_ctx);
 void       ui_win_a11y_set_hwnd(UiWinA11y *a, void *hwnd);
 void       ui_win_a11y_set_scale(UiWinA11y *a, float dpi_scale, float ui_scale);
+void       ui_win_a11y_set_title(UiWinA11y *a, const char *title_utf8);
 // When focus_changed is true, updates focus to focus_id (or clears on 0 / unknown ID).
 // When focus_changed is false, preserves existing focus unless the focused node was removed.
 bool       ui_win_a11y_update(
