@@ -22,6 +22,7 @@
 #endif
 #include <windows.h>
 #include <dwmapi.h>
+#include <imm.h>
 #include <objbase.h>
 #include <oleauto.h>
 #define __UIA_OtherConstants_MODULE_DEFINED__
@@ -2009,6 +2010,417 @@ static bool test_pointer_leave_and_wheel(void) {
     return ok;
 }
 
+typedef struct GlobalWakeArgs {
+    DWORD delay_ms;
+} GlobalWakeArgs;
+
+static DWORD WINAPI global_wake_thread_proc(LPVOID param) {
+    const GlobalWakeArgs *a = (const GlobalWakeArgs *)param;
+    Sleep(a->delay_ms);
+    blood_win_wake_ui();
+    return 0u;
+}
+
+typedef struct OpacityThreadArgs {
+    void    *hwnd;
+    uint32_t ret;
+} OpacityThreadArgs;
+
+static DWORD WINAPI opacity_thread_proc(LPVOID param) {
+    OpacityThreadArgs *a = (OpacityThreadArgs *)param;
+    a->ret = blood_win_set_window_opacity(a->hwnd, 0.5f);
+    return 0u;
+}
+
+static bool test_lifecycle_poll_and_dpi(void) {
+    // 1. Mixed-DPI multi-monitor logical -> physical origin resolution (pure math).
+    bool dpi_math_ok = true;
+    {
+        int32_t px = 0, py = 0;
+        float sc = 0.0f;
+        // 100% primary [0..1920) + 150% secondary [1920..4800) (logical [1920..3840) x [0..1080)).
+        const UiWinMonitor m_100_150[2] = {
+            { 0, 0, 1920, 1080, 1.0f },
+            { 1920, 0, 4800, 1620, 1.5f },
+        };
+        // Center a 588x120 panel on secondary, 24 pt above bottom: x = 1920 + 666 = 2586, y = 936.
+        dpi_math_ok &= ui_win_resolve_panel_origin(m_100_150, 2u, 2586.0f, 936.0f, 588.0f, 120.0f, &px, &py, &sc)
+                    && px == 2919 && py == 1404 && fabsf(sc - 1.5f) < 0.001f;
+        // Same offset on primary stays at 1.0x.
+        dpi_math_ok &= ui_win_resolve_panel_origin(m_100_150, 2u, 666.0f, 936.0f, 588.0f, 120.0f, &px, &py, &sc)
+                    && px == 666 && py == 936 && fabsf(sc - 1.0f) < 0.001f;
+
+        // 100% primary [0..1920) + 200% secondary [1920..5760): no logical overlap at x = 1626 vs 2586.
+        const UiWinMonitor m_100_200[2] = {
+            { 0, 0, 1920, 1080, 1.0f },
+            { 1920, 0, 5760, 2160, 2.0f },
+        };
+        dpi_math_ok &= ui_win_resolve_panel_origin(m_100_200, 2u, 2586.0f, 936.0f, 588.0f, 120.0f, &px, &py, &sc)
+                    && px == 3252 && py == 1872 && fabsf(sc - 2.0f) < 0.001f;
+        dpi_math_ok &= ui_win_resolve_panel_origin(m_100_200, 2u, 1200.0f, 936.0f, 588.0f, 120.0f, &px, &py, &sc)
+                    && px == 1200 && py == 936 && fabsf(sc - 1.0f) < 0.001f;
+
+        // 200% primary [0..3840) + 100% secondary [3840..5760).
+        const UiWinMonitor m_200_100[2] = {
+            { 0, 0, 3840, 2160, 2.0f },
+            { 3840, 0, 5760, 1080, 1.0f },
+        };
+        dpi_math_ok &= ui_win_resolve_panel_origin(m_200_100, 2u, 4506.0f, 936.0f, 588.0f, 120.0f, &px, &py, &sc)
+                    && px == 4506 && py == 936 && fabsf(sc - 1.0f) < 0.001f;
+        // Gap between [0..1920) and [3840..5760) is rejected as off-screen.
+        dpi_math_ok &= !ui_win_resolve_panel_origin(m_200_100, 2u, 2400.0f, 100.0f, 200.0f, 100.0f, &px, &py, &sc);
+
+        // Negative-x 150% secondary [-2880..0) left of 100% primary [0..1920).
+        const UiWinMonitor m_neg[2] = {
+            { 0, 0, 1920, 1080, 1.0f },
+            { -2880, 0, 0, 1620, 1.5f },
+        };
+        dpi_math_ok &= ui_win_resolve_panel_origin(m_neg, 2u, -2214.0f, 936.0f, 588.0f, 120.0f, &px, &py, &sc)
+                    && px == -1881 && py == 1404 && fabsf(sc - 1.5f) < 0.001f;
+        // Slight left overhang on primary still intersects primary.
+        dpi_math_ok &= ui_win_resolve_panel_origin(m_neg, 2u, -10.0f, 42.0f, 200.0f, 100.0f, &px, &py, &sc)
+                    && px == -10 && py == 42 && fabsf(sc - 1.0f) < 0.001f;
+
+        // Invalid and off-screen inputs fail closed.
+        dpi_math_ok &= !ui_win_resolve_panel_origin(m_100_150, 2u, 9000.0f, 100.0f, 200.0f, 100.0f, &px, &py, &sc);
+        dpi_math_ok &= !ui_win_resolve_panel_origin(m_100_150, 2u, NAN, 0.0f, 200.0f, 100.0f, &px, &py, &sc);
+        dpi_math_ok &= !ui_win_resolve_panel_origin(m_100_150, 2u, 0.0f, INFINITY, 200.0f, 100.0f, &px, &py, &sc);
+        dpi_math_ok &= !ui_win_resolve_panel_origin(m_100_150, 2u, 1e30f, 0.0f, 200.0f, 100.0f, &px, &py, &sc);
+        dpi_math_ok &= !ui_win_resolve_panel_origin(NULL, 0u, 0.0f, 0.0f, 200.0f, 100.0f, &px, &py, &sc);
+    }
+
+    // 2. Host-less blood_win_wake_ui(): headless (pre-signaled + worker), windowed (pre-signaled + worker), and blood_ui_wait.
+    bool wake_headless_ok = false;
+    {
+        static const uint8_t ht[] = "Blood Global Wake Headless";
+        uint64_t hh = blood_ui_open(128uLL, 96uLL, ht, sizeof(ht) - 1u,
+                                    UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+        if (hh != 0uLL) {
+            HostEvent ev[4];
+            drain_smoke_events(hh);
+            // Pre-signaled wake must not be lost.
+            blood_win_wake_ui();
+            ULONGLONG t0 = GetTickCount64();
+            (void)blood_ui_poll(hh, 1500uLL, ev, 4uLL);
+            ULONGLONG pre_ms = GetTickCount64() - t0;
+
+            // Cross-thread wake while blocked in headless WaitForMultipleObjects.
+            GlobalWakeArgs ga = { .delay_ms = 20u };
+            t0 = GetTickCount64();
+            HANDLE th = CreateThread(NULL, 0u, global_wake_thread_proc, &ga, 0u, NULL);
+            (void)blood_ui_poll(hh, 1500uLL, ev, 4uLL);
+            ULONGLONG live_ms = GetTickCount64() - t0;
+            if (th) { WaitForSingleObject(th, 2000u); CloseHandle(th); }
+            wake_headless_ok = (pre_ms < 500uLL) && (live_ms < 500uLL);
+            (void)blood_ui_close(hh);
+        }
+    }
+
+    bool wake_wait_ok = false;
+    {
+        GlobalWakeArgs ga = { .delay_ms = 20u };
+        ULONGLONG t0 = GetTickCount64();
+        HANDLE th = CreateThread(NULL, 0u, global_wake_thread_proc, &ga, 0u, NULL);
+        blood_ui_wait(1500uLL);
+        ULONGLONG wait_ms = GetTickCount64() - t0;
+        if (th) { WaitForSingleObject(th, 2000u); CloseHandle(th); }
+        wake_wait_ok = (wait_ms < 500uLL);
+    }
+
+    bool wake_win_ok = false;
+    bool sib_inbox_ok = false;
+    bool quit_app_ok = false;
+    bool killfocus_mods_ok = false;
+    bool center_ok = false;
+    bool origin_live_ok = false;
+    bool ime_assoc_ok = false;
+    double hires_min_ms = 999.0;
+    {
+        static const uint8_t ta[] = "Blood Lifecycle A";
+        static const uint8_t tb[] = "Blood Lifecycle B";
+        uint64_t ha = blood_ui_open(320uLL, 200uLL, ta, sizeof(ta) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
+        uint64_t hb = blood_ui_open(320uLL, 200uLL, tb, sizeof(tb) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
+        HWND hwa = ha ? (HWND)ui_win_hwnd_for_host(ha) : NULL;
+        HWND hwb = hb ? (HWND)ui_win_hwnd_for_host(hb) : NULL;
+        if (ha && hb && hwa && hwb) {
+            // Standard window starts centered in its monitor's work area.
+            RECT wr = { 0 };
+            MONITORINFO mi;
+            memset(&mi, 0, sizeof(mi));
+            mi.cbSize = sizeof(mi);
+            HMONITOR mon = MonitorFromWindow(hwa, MONITOR_DEFAULTTONEAREST);
+            if (GetWindowRect(hwa, &wr) && mon && GetMonitorInfoW(mon, &mi)) {
+                LONG exp_x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - (wr.right - wr.left)) / 2;
+                LONG exp_y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - (wr.bottom - wr.top)) / 2;
+                center_ok = (labs(wr.left - exp_x) <= 2L) && (labs(wr.top - exp_y) <= 2L);
+            }
+
+            // Live set_panel_origin round-trip and off-screen rejection.
+            UiDisplayMetrics dm = { 0 };
+            float xy0[2] = { 0.0f, 0.0f };
+            float xy1[2] = { 0.0f, 0.0f };
+            if (blood_ui_window_display(ha, &dm, 1uLL) == 1uLL) {
+                float dmv[4] = { 0 };
+                memcpy(dmv, &dm.visible, sizeof(dmv));
+                float want_x = dmv[0] + 40.0f;
+                float want_y = dmv[1] + 50.0f;
+                bool moved = (blood_ui_set_panel_origin(ha, want_x, want_y) == 1uLL)
+                          && (blood_ui_panel_origin(ha, xy0, 2uLL) == 1uLL)
+                          && (fabsf(xy0[0] - want_x) <= 1.5f)
+                          && (fabsf(xy0[1] - want_y) <= 1.5f);
+                bool rejected = (blood_ui_set_panel_origin(ha, 1000000.0f, 1000000.0f) == 0uLL)
+                             && (blood_ui_set_panel_origin(ha, NAN, want_y) == 0uLL)
+                             && (blood_ui_panel_origin(ha, xy1, 2uLL) == 1uLL)
+                             && (xy1[0] == xy0[0] && xy1[1] == xy0[1]);
+                origin_live_ok = moved && rejected;
+            }
+
+            // IME context disabled initially, restored on active=1 (if default HIMC exists), disabled on active=0.
+            HIMC h_init = ImmGetContext(hwa);
+            if (h_init) ImmReleaseContext(hwa, h_init);
+            UiImeCursor ic_on = { .x = 10.0f, .y = 10.0f, .w = 2.0f, .h = 16.0f, .active = 1u };
+            UiImeCursor ic_off = { .active = 0u };
+            bool r_on = (blood_ui_set_ime_cursor(ha, &ic_on, 1uLL) == 1uLL);
+            HIMC h_on = ImmGetContext(hwa);
+            if (h_on) ImmReleaseContext(hwa, h_on);
+            bool r_off = (blood_ui_set_ime_cursor(ha, &ic_off, 1uLL) == 1uLL);
+            HIMC h_off = ImmGetContext(hwa);
+            if (h_off) ImmReleaseContext(hwa, h_off);
+            ime_assoc_ok = (h_init == NULL) && r_on && r_off && (h_off == NULL);
+
+            drain_smoke_events(ha);
+            drain_smoke_events(hb);
+            HostEvent ev[16];
+
+            // Windowed blood_win_wake_ui(): pre-signaled (must survive pump_win_messages) + cross-thread.
+            blood_win_wake_ui();
+            ULONGLONG t0 = GetTickCount64();
+            (void)blood_ui_poll(ha, 1500uLL, ev, 16uLL);
+            ULONGLONG pre_ms = GetTickCount64() - t0;
+
+            GlobalWakeArgs ga = { .delay_ms = 20u };
+            t0 = GetTickCount64();
+            HANDLE th = CreateThread(NULL, 0u, global_wake_thread_proc, &ga, 0u, NULL);
+            (void)blood_ui_poll(ha, 1500uLL, ev, 16uLL);
+            ULONGLONG live_ms = GetTickCount64() - t0;
+            if (th) { WaitForSingleObject(th, 2000u); CloseHandle(th); }
+            wake_win_ok = (pre_ms < 500uLL) && (live_ms < 500uLL);
+
+            // Sub-16 ms high-resolution waitable timer probe (report min of 5 samples).
+            LARGE_INTEGER qf = { 0 }, q0 = { 0 }, q1 = { 0 };
+            if (QueryPerformanceFrequency(&qf) && qf.QuadPart > 0) {
+                for (int i = 0; i < 5; i++) {
+                    QueryPerformanceCounter(&q0);
+                    (void)blood_ui_poll(ha, 4uLL, ev, 16uLL);
+                    QueryPerformanceCounter(&q1);
+                    double ms = (double)(q1.QuadPart - q0.QuadPart) * 1000.0 / (double)qf.QuadPart;
+                    if (ms < hires_min_ms) hires_min_ms = ms;
+                }
+            }
+
+            // any_live_inbox_pending(): message posted to sibling B must keep poll(A, 1500) from sleeping.
+            drain_smoke_events(ha);
+            drain_smoke_events(hb);
+            (void)PostMessageW(hwb, WM_CHAR, (WPARAM)L'z', 0);
+            t0 = GetTickCount64();
+            uint64_t na = blood_ui_poll(ha, 1500uLL, ev, 16uLL);
+            ULONGLONG sib_ms = GetTickCount64() - t0;
+            uint64_t nb = blood_ui_poll(hb, 0uLL, ev, 16uLL);
+            bool saw_z = false;
+            for (uint64_t i = 0uLL; i < nb; i++) {
+                if (ev[i].kind == UI_INBOX_EV_TEXT && ev[i].b == 'z') saw_z = true;
+            }
+            sib_inbox_ok = (na == 0uLL) && (sib_ms < 500uLL) && saw_z;
+
+            // WM_ENDSESSION (wParam == 0 ignored, wParam == 1 -> EV_QUIT | UI_QUIT_APP) and WM_QUIT fan-out.
+            drain_smoke_events(ha);
+            drain_smoke_events(hb);
+            (void)SendMessageW(hwa, WM_ENDSESSION, 0u, 0);
+            uint64_t n_no = blood_ui_poll(ha, 0uLL, ev, 16uLL);
+            (void)SendMessageW(hwa, WM_ENDSESSION, 1u, 0);
+            uint64_t n_end = blood_ui_poll(ha, 0uLL, ev, 16uLL);
+            bool end_ok = (n_no == 0uLL) && (n_end == 1uLL)
+                       && (ev[0].kind == UI_INBOX_EV_QUIT) && (ev[0].mods == UI_QUIT_APP) && (ev[0].a == 0);
+
+            PostQuitMessage(0);
+            uint64_t n_qa = blood_ui_poll(ha, 0uLL, ev, 16uLL);
+            bool qa_ok = (n_qa == 1uLL && ev[0].kind == UI_INBOX_EV_QUIT && ev[0].mods == UI_QUIT_APP);
+            uint64_t n_qb = blood_ui_poll(hb, 0uLL, ev, 16uLL);
+            bool qb_ok = (n_qb == 1uLL && ev[0].kind == UI_INBOX_EV_QUIT && ev[0].mods == UI_QUIT_APP);
+            quit_app_ok = end_ok && qa_ok && qb_ok;
+
+            // WM_KILLFOCUS clears last_mods and emits UI_EV_MODS(0) once when modifiers were held.
+            BYTE saved_kbd[256] = { 0 };
+            BOOL had_kbd = GetKeyboardState(saved_kbd);
+            BYTE kbd[256] = { 0 };
+            kbd[VK_SHIFT] = 0x80u;
+            kbd[VK_LSHIFT] = 0x80u;
+            (void)SetKeyboardState(kbd);
+            (void)SendMessageW(hwa, WM_SETFOCUS, 0u, 0);
+            (void)SendMessageW(hwa, WM_KEYDOWN, (WPARAM)VK_SHIFT, (LPARAM)(uintptr_t)((0x2Au << 16) | 1u));
+            drain_smoke_events(ha);
+            (void)SendMessageW(hwa, WM_KILLFOCUS, 0u, 0);
+            uint64_t n_kf = blood_ui_poll(ha, 0uLL, ev, 16uLL);
+            int mods_zero = 0, blurs = 0;
+            for (uint64_t i = 0uLL; i < n_kf; i++) {
+                if (ev[i].kind == UI_EV_MODS && ev[i].mods == 0u) mods_zero++;
+                if (ev[i].kind == UI_EV_BLUR) blurs++;
+            }
+            (void)SendMessageW(hwa, WM_KILLFOCUS, 0u, 0);
+            uint64_t n_kf2 = blood_ui_poll(ha, 0uLL, ev, 16uLL);
+            if (had_kbd) (void)SetKeyboardState(saved_kbd);
+            killfocus_mods_ok = (mods_zero == 1) && (blurs == 1) && (n_kf2 == 0uLL);
+        }
+        if (hb) (void)blood_ui_close(hb);
+        if (ha) (void)blood_ui_close(ha);
+    }
+
+    // 3. Dynamic WS_EX_TRANSPARENT, MA_NOACTIVATE / WS_EX_NOACTIVATE, DComp opacity, hidden pre-render & cloak.
+    bool dyn_hit_ok = false;
+    bool noact_ok = false;
+    bool opacity_ok = false;
+    bool prerender_ok = false;
+    bool cloak_ok = false;
+    bool restore_ok = false;
+    {
+        static const uint8_t hud_t[] = "Blood Lifecycle HUD";
+        uint64_t hud = blood_ui_open(
+            180uLL, 80uLL, hud_t, sizeof(hud_t) - 1u,
+            UI_WINDOW_OVERLAY_HUD | UI_WINDOW_START_HIDDEN | UI_WINDOW_IGNORES_MOUSE
+        );
+        HWND hhw = hud ? (HWND)ui_win_hwnd_for_host(hud) : NULL;
+        if (hud && hhw) {
+            POINT cpt = { 20, 20 };
+            (void)ClientToScreen(hhw, &cpt);
+            LPARAM htlp = MAKELPARAM(cpt.x, cpt.y);
+            LRESULT ht0 = SendMessageW(hhw, WM_NCHITTEST, 0u, htlp);
+            LONG_PTR ex = GetWindowLongPtrW(hhw, GWL_EXSTYLE);
+            (void)SetWindowLongPtrW(hhw, GWL_EXSTYLE, ex & ~(LONG_PTR)WS_EX_TRANSPARENT);
+            LRESULT ht1 = SendMessageW(hhw, WM_NCHITTEST, 0u, htlp);
+            (void)SetWindowLongPtrW(hhw, GWL_EXSTYLE, ex | (LONG_PTR)WS_EX_TRANSPARENT);
+            LRESULT ht2 = SendMessageW(hhw, WM_NCHITTEST, 0u, htlp);
+            dyn_hit_ok = (ht0 == HTTRANSPARENT) && (ht1 == HTCLIENT) && (ht2 == HTTRANSPARENT);
+
+            // Whole-window DComp opacity (IDCompositionEffectGroup) + clamping + invalid/off-thread rejection.
+            OpacityThreadArgs oa = { .hwnd = (void *)hhw, .ret = 99u };
+            HANDLE oth = CreateThread(NULL, 0u, opacity_thread_proc, &oa, 0u, NULL);
+            if (oth) { WaitForSingleObject(oth, 2000u); CloseHandle(oth); }
+            opacity_ok = (blood_win_set_window_opacity(NULL, 0.5f) == 0u)
+                      && (blood_win_set_window_opacity((void *)hhw, NAN) == 0u)
+                      && (oa.ret == 0u)
+                      && (blood_win_set_window_opacity((void *)hhw, 0.5f) == 1u)
+                      && (blood_win_set_window_opacity((void *)hhw, 0.0f) == 1u)
+                      && (blood_win_set_window_opacity((void *)hhw, -0.5f) == 1u)
+                      && (blood_win_set_window_opacity((void *)hhw, 2.0f) == 1u)
+                      && (blood_win_set_window_opacity((void *)hhw, 0.25f) == 1u)
+                      && (blood_win_set_window_opacity((void *)hhw, 1.0f) == 1u);
+
+            // Hidden pre-render: present while hidden so set_visible(1) reveals without cloaking,
+            // and verify animating arms on flags=1, stays armed across offscreen flags=0, and disarms on onscreen flags=0.
+            QuadInst q = make_quad(0.0f, 0.0f, 180.0f, 80.0f, 20u, 120u, 220u);
+            (void)blood_ui_present_frame(
+                hud, &q, 1uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL,
+                NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, 1uLL | 2uLL, 0uLL
+            );
+            (void)blood_ui_present_frame(
+                hud, &q, 1uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL,
+                NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, UI_PRESENT_OFFSCREEN, 0uLL
+            );
+            HostEvent ev[16];
+            bool saw_tick = false;
+            for (int tries = 0; tries < 4 && !saw_tick; tries++) {
+                uint64_t n = blood_ui_poll(hud, 30uLL, ev, 16uLL);
+                for (uint64_t i = 0uLL; i < n; i++) {
+                    if (ev[i].kind == UI_INBOX_EV_TICK) saw_tick = true;
+                }
+            }
+            (void)blood_ui_present_frame(
+                hud, &q, 1uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL,
+                NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, 2uLL, 0uLL
+            );
+            drain_smoke_events(hud);
+            uint64_t n_idle = blood_ui_poll(hud, 20uLL, ev, 16uLL);
+            bool idle_tick = false;
+            for (uint64_t i = 0uLL; i < n_idle; i++) {
+                if (ev[i].kind == UI_INBOX_EV_TICK) idle_tick = true;
+            }
+            uint64_t vis_r = blood_ui_set_visible(hud, 1uLL);
+            DWORD cloaked = 0u;
+            HRESULT chr = DwmGetWindowAttribute(hhw, 14u /* DWMWA_CLOAKED */, &cloaked, sizeof(cloaked));
+            uint64_t errs = ui_win_debug_error_count(hud);
+            prerender_ok = saw_tick && !idle_tick && (vis_r == 1uLL)
+                        && (FAILED(chr) || cloaked == 0u) && (errs == 0uLL);
+
+            // Check MA_NOACTIVATE across OverlayHud, FloatingPanel (default NonActivating, NoKey, Activating), Standard.
+            LRESULT ma_hud = SendMessageW(hhw, WM_MOUSEACTIVATE, (WPARAM)hhw, MAKELPARAM(HTCLIENT, WM_LBUTTONDOWN));
+            static const uint8_t pt_t[] = "Blood Panel Focus";
+            uint64_t p_non = blood_ui_open(120uLL, 60uLL, pt_t, sizeof(pt_t) - 1u,
+                                           UI_WINDOW_FLOATING_PANEL | UI_WINDOW_START_HIDDEN);
+            uint64_t p_act = blood_ui_open(120uLL, 60uLL, pt_t, sizeof(pt_t) - 1u,
+                                           UI_WINDOW_FLOATING_PANEL | UI_WINDOW_ACTIVATING | UI_WINDOW_START_HIDDEN);
+            uint64_t p_nk  = blood_ui_open(120uLL, 60uLL, pt_t, sizeof(pt_t) - 1u,
+                                           UI_WINDOW_FLOATING_PANEL | UI_WINDOW_NO_KEY | UI_WINDOW_START_HIDDEN);
+            HWND hw_non = p_non ? (HWND)ui_win_hwnd_for_host(p_non) : NULL;
+            HWND hw_act = p_act ? (HWND)ui_win_hwnd_for_host(p_act) : NULL;
+            HWND hw_nk  = p_nk  ? (HWND)ui_win_hwnd_for_host(p_nk)  : NULL;
+            if (hw_non && hw_act && hw_nk) {
+                bool ex_non = (GetWindowLongPtrW(hw_non, GWL_EXSTYLE) & WS_EX_NOACTIVATE) != 0;
+                bool ex_act = (GetWindowLongPtrW(hw_act, GWL_EXSTYLE) & WS_EX_NOACTIVATE) == 0;
+                bool ex_nk  = (GetWindowLongPtrW(hw_nk,  GWL_EXSTYLE) & WS_EX_NOACTIVATE) != 0;
+                LRESULT ma_non = SendMessageW(hw_non, WM_MOUSEACTIVATE, (WPARAM)hw_non, MAKELPARAM(HTCLIENT, WM_LBUTTONDOWN));
+                LRESULT ma_act = SendMessageW(hw_act, WM_MOUSEACTIVATE, (WPARAM)hw_act, MAKELPARAM(HTCLIENT, WM_LBUTTONDOWN));
+                LRESULT ma_nk  = SendMessageW(hw_nk,  WM_MOUSEACTIVATE, (WPARAM)hw_nk,  MAKELPARAM(HTCLIENT, WM_LBUTTONDOWN));
+                noact_ok = (ma_hud == MA_NOACTIVATE) && ex_non && ex_act && ex_nk
+                        && (ma_non == MA_NOACTIVATE) && (ma_nk == MA_NOACTIVATE) && (ma_act != MA_NOACTIVATE);
+            }
+            if (p_nk)  (void)blood_ui_close(p_nk);
+            if (p_act) (void)blood_ui_close(p_act);
+            if (p_non) (void)blood_ui_close(p_non);
+        }
+        if (hud) (void)blood_ui_close(hud);
+        if (hhw) opacity_ok &= (blood_win_set_window_opacity((void *)hhw, 0.5f) == 0u);
+
+        // Unpresented window shown via set_visible(1) stays cloaked until first onscreen present.
+        static const uint8_t ck_t[] = "Blood Cloak Reveal";
+        uint64_t ck = blood_ui_open(160uLL, 100uLL, ck_t, sizeof(ck_t) - 1u,
+                                    UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
+        HWND ckw = ck ? (HWND)ui_win_hwnd_for_host(ck) : NULL;
+        if (ck && ckw) {
+            uint64_t r1 = blood_ui_set_visible(ck, 1uLL);
+            DWORD c_before = 0u, c_after = 0u;
+            HRESULT hr_b = DwmGetWindowAttribute(ckw, 14u /* DWMWA_CLOAKED */, &c_before, sizeof(c_before));
+            QuadInst q = make_quad(0.0f, 0.0f, 160.0f, 100.0f, 40u, 160u, 90u);
+            (void)blood_ui_present_frame(
+                ck, &q, 1uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL,
+                NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, 2uLL, 0uLL
+            );
+            HRESULT hr_a = DwmGetWindowAttribute(ckw, 14u /* DWMWA_CLOAKED */, &c_after, sizeof(c_after));
+            cloak_ok = (r1 == 1uLL) && (FAILED(hr_b) || FAILED(hr_a) || (c_before != 0u && c_after == 0u));
+
+            // set_visible(1) on an already-visible minimized standard window restores it.
+            (void)ShowWindow(ckw, SW_MINIMIZE);
+            bool was_iconic = (IsIconic(ckw) != FALSE);
+            uint64_t r2 = blood_ui_set_visible(ck, 1uLL);
+            bool now_restored = (IsIconic(ckw) == FALSE);
+            uint64_t r_hide = blood_ui_set_visible(ck, 0uLL);
+            uint64_t r_hide2 = blood_ui_set_visible(ck, 0uLL);
+            restore_ok = was_iconic && (r2 == 1uLL) && now_restored && (r_hide == 1uLL) && (r_hide2 == 0uLL);
+        }
+        if (ck) (void)blood_ui_close(ck);
+    }
+
+    bool ok = dpi_math_ok && wake_headless_ok && wake_wait_ok && wake_win_ok
+           && sib_inbox_ok && quit_app_ok && killfocus_mods_ok && center_ok
+           && origin_live_ok && ime_assoc_ok && dyn_hit_ok && noact_ok
+           && opacity_ok && prerender_ok && cloak_ok && restore_ok;
+    printf("smoke_shell_win[lifecycle]: dpi_math=%d wake_hl=%d wake_wait=%d wake_win=%d sib_inbox=%d quit_app=%d kf_mods=%d center=%d origin=%d ime=%d dyn_hit=%d noact=%d opacity=%d prerender=%d cloak=%d restore=%d hires4ms_min=%.2f -> %s\n",
+           dpi_math_ok, wake_headless_ok, wake_wait_ok, wake_win_ok,
+           sib_inbox_ok, quit_app_ok, killfocus_mods_ok, center_ok,
+           origin_live_ok, ime_assoc_ok, dyn_hit_ok, noact_ok,
+           opacity_ok, prerender_ok, cloak_ok, restore_ok,
+           hires_min_ms, ok ? "ok" : "FAILED");
+    return ok;
+}
 int main(void) {
     bool ok = true;
     ok &= test_offscreen_shell_and_43_symbols();
@@ -2019,6 +2431,7 @@ int main(void) {
     ok &= test_live_hidden_win32_dcomp_and_leaks();
     ok &= test_set_logical_size_clamp();
     ok &= test_pointer_leave_and_wheel();
+    ok &= test_lifecycle_poll_and_dpi();
     printf("smoke_shell_win: overall -> %s\n", ok ? "ok" : "FAILED");
     return ok ? 0 : 1;
 }

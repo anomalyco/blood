@@ -227,6 +227,14 @@ typedef enum UiWinCursor {
     UI_WIN_CURSOR_NOT_ALLOWED = 7
 } UiWinCursor;
 
+// Wakes a UI thread blocked in blood_ui_poll, blood_ui_poll_live, or blood_ui_wait
+// (windowed or headless) without a host handle. Race-free and safe from any thread.
+void     blood_win_wake_ui(void);
+// Sets whole-window opacity in [0.0f, 1.0f] for the live Blood UI window owning hwnd (opaque HWND)
+// via DirectComposition (IDCompositionEffectGroup) or layered-window alpha on the HWND fallback.
+// Must be called on the window's owner thread. Clamps finite/infinite alpha; rejects NULL or NaN.
+// Returns 1 on success, 0 on failure.
+uint32_t blood_win_set_window_opacity(void *hwnd, float alpha);
 // Posts a zero-polling wake signal (PostMessageW(hwnd, WM_APP + 1, 0, 0) + wake event)
 // to wake a UI thread blocked in blood_ui_poll / MsgWaitForMultipleObjectsEx.
 uint64_t ui_win_post_wake(uint64_t host);
@@ -237,6 +245,23 @@ uint64_t ui_win_set_cursor(uint64_t host, uint32_t cursor);
 bool     ui_win_clamp_rect_to_work(
     int32_t *x, int32_t *y, int32_t *w, int32_t *h,
     int32_t work_l, int32_t work_t, int32_t work_r, int32_t work_b
+);
+// Physical monitor bounds (rcMonitor) and DPI scale (dpi / 96.0f) for mixed-DPI origin mapping.
+typedef struct UiWinMonitor {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+    float   scale;
+} UiWinMonitor;
+// Resolves a logical panel origin (x, y) and logical outer size (w_pt, h_pt) in the disjoint
+// per-monitor space reported by blood_ui_display_at_pointer / blood_ui_window_display (each
+// monitor anchored at its physical rcMonitor.left/top with extents scaled by 1/scale) to a
+// physical virtual-screen origin and target monitor scale. Returns false if off-screen or invalid.
+bool     ui_win_resolve_panel_origin(
+    const UiWinMonitor *mons, size_t mon_count,
+    float x, float y, float w_pt, float h_pt,
+    int32_t *px_out, int32_t *py_out, float *scale_out
 );
 // Maps a Win32 VK_* virtual-key code to a UI_KEY_* wire code (else 0).
 int32_t  ui_win_vk_to_key(uint32_t vk);
