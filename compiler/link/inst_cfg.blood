@@ -725,6 +725,217 @@ priv fn inst_cfg_filter_needs(mut needs: Vec<blood.SlotPath>, env: blood.Sigs) {
     needs = move kept
 }
 
+/// Number of leading `TyNode.View` wrappers on `id`, or `.None` on an out-of-bounds or cyclic row.
+priv fn inst_view_depth(types: blood.Types, id: blood.TyId) -> Option<u64> {
+    let cur = id
+    let depth: u64 = 0
+    let limit = types.nodes.len()
+    while depth <= limit {
+        let i = blood.Ordinal.index(cur)
+        if i >= limit { return .None }
+        if types.nodes[i] is .View { elem } {
+            cur = elem
+            depth += 1
+        } else {
+            return .Some(depth)
+        }
+    }
+    .None
+}
+
+priv fn inst_arg_ty(g: blood.cfg.Cfg, arg: blood.cfg.Arg) -> Option<blood.TyId> {
+    match arg {
+        .Site { site } => {
+            let ui = blood.Ordinal.index(site)
+            if ui >= g.uses.rows.len() { return .None }
+            let pi = blood.Ordinal.index(g.uses.rows[ui].place)
+            if pi >= g.places.rows.len() { return .None }
+            .Some(g.places.rows[pi].ty)
+        }
+        .Temp { temp } => {
+            let ti = blood.Ordinal.index(temp)
+            if ti >= g.temps.rows.len() { return .None }
+            .Some(g.temps.rows[ti])
+        }
+    }
+}
+
+priv fn inst_is_nested_view(types: blood.Types, id: blood.TyId) -> bool {
+    let i = blood.Ordinal.index(id)
+    if i >= types.nodes.len() { return false }
+    let .View { elem } = types.nodes[i] else { return false }
+    let ei = blood.Ordinal.index(elem)
+    ei < types.nodes.len() && types.nodes[ei] is .View
+}
+
+priv fn inst_deref_views(
+    mut g: blood.cfg.Cfg,
+    mut ix: blood.cfg.PlaceIndex,
+    place: blood.cfg.PlaceId,
+    count: u64,
+) -> blood.cfg.PlaceId {
+    let cur = place
+    for _ in 0..count {
+        let ty = g.places.rows[blood.Ordinal.index(cur)].ty
+        let .View { elem } = g.types.nodes[blood.Ordinal.index(ty)] else { break }
+        cur = ix.step(mut g, cur, .Deref, elem)
+    }
+    cur
+}
+
+priv fn inst_is_sig_self(types: blood.Types, id: blood.TyId) -> bool {
+    let i = blood.Ordinal.index(id)
+    i < types.nodes.len()
+        && types.nodes[i] is .Named { slot, args }
+        && slot.slots.len() == 0
+        && !slot.forwarded
+        && args.len() == 0
+}
+
+/// Whether `op_sig` (in a trait's `sig`) reads bare `Self` in at least one `View` parameter and
+/// never mentions `Self` in a `Mut`/`Move` parameter, nested inside another type, in `ret`, or in
+/// `fails`. Fails closed on out-of-bounds and `Infer` rows.
+priv fn inst_sig_op_reads_self_only(sig: blood.Sig, op_sig: blood.SigOp) -> bool {
+    for err in op_sig.fails {
+        if err.slots.len() == 0 && !err.forwarded { return false }
+    }
+    let n_tys = sig.types.nodes.len()
+    let roots: Vec<u64> = []
+    let saw_self = false
+    for p in op_sig.params {
+        let pi = blood.Ordinal.index(p.ty)
+        if pi >= n_tys { return false }
+        if p.binder is .View && inst_is_sig_self(sig.types, p.ty) {
+            saw_self = true
+        } else {
+            roots.push(pi)
+        }
+    }
+    let ri = blood.Ordinal.index(op_sig.ret)
+    if !saw_self || ri >= n_tys { return false }
+    roots.push(ri)
+    let visited = Vec.filled<bool>(n_tys, false)
+    let stack: Vec<u64> = []
+    for r in roots {
+        if !visited[r] {
+            visited[r] = true
+            stack.push(r)
+        }
+    }
+    let i: u64 = 0
+    while i < stack.len() {
+        let id = stack[i]
+        i += 1
+        match sig.types.nodes[id] {
+            .Named { slot, .. } | .Variant { slot, .. } => {
+                if slot.slots.len() == 0 && !slot.forwarded { return false }
+            }
+            .Infer => return false
+            .Unit | .Never | .Bool | .Int | .Float | .Str | .Param | .Slice | .Array
+            | .Tuple | .Simd | .Buf | .Fn | .Closure | .View | .Mut => ()
+        }
+        let ci: u64 = 0
+        while blood.ty_child_at(sig.types.nodes[id], ci) is .Some(child) {
+            let kid = blood.Ordinal.index(child)
+            if kid >= n_tys { return false }
+            if !visited[kid] {
+                visited[kid] = true
+                stack.push(kid)
+            }
+            ci += 1
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct InstOpViewCall {
+    priv call_oi: blood.cfg.OpId
+    priv callee: blood.Callee
+    priv written: u64
+    priv evidence: view Vec<blood.EvidenceId>
+    priv conventions: view Vec<blood.Binder>
+}
+
+/// After substituting type arguments into a resolved read-only bare-`Self` trait-op call whose
+/// impl `Self` has no outer `view`, normalize `type_args[0]` to the stripped non-view `Self` and
+/// project nested `view` wrappers on bare-`Self` read arguments down to one `view` layer.
+/// `compiler/check` only peels views visible before substitution, so `Trait.op<T>(x)` with
+/// `x: view T` instantiated at `T = view str`, `view [U]`, `view [U; N]`, `view view NonEmpty`,
+/// or `view^9 u64` would otherwise retain unsupported view layers against the impl's bare `Self`.
+priv fn inst_peel_op_self_views(
+    mut g: blood.cfg.Cfg,
+    mut place_ix: Option<blood.cfg.PlaceIndex>,
+    env: blood.Sigs,
+    evs: Vec<blood.Evidence>,
+    call: InstOpViewCall,
+    mut type_args: Vec<blood.TyId>,
+    mut args: Vec<blood.cfg.Arg>,
+) {
+    let .Op { slot, op } = call.callee else { return }
+    if type_args.len() == 0 || call.evidence.len() == 0 { return }
+    let any_nested = inst_is_nested_view(g.types, type_args[0]) || for k in 0..call.written {
+        if !(call.conventions[k] is .View) { continue }
+        if inst_arg_ty(g, args[k]) is .Some(ty) && inst_is_nested_view(g.types, ty) { break true }
+    } else { false }
+    if !any_nested { return }
+    let .Some(row) = blood.row_at(env, blood.SlotPath { slots: [slot] }) else { return }
+    if row.to_u64() >= env.sig_count() { return }
+    let sig = env.sig_view(row.to_u64())
+    let .Trait { ops, .. } = sig.node else { return }
+    if op.to_u64() >= ops.len() { return }
+    let ei = blood.Ordinal.index(call.evidence[0])
+    if ei >= evs.len() { return }
+    let .Impl { slot: impl_slot, .. } = evs[ei] else { return }
+    let .Some(irow) = blood.row_at(env, impl_slot) else { return }
+    if irow.to_u64() >= env.sig_count() { return }
+    let isig = env.sig_view(irow.to_u64())
+    let .Impl { self_ty: impl_self, .. } = isig.node else { return }
+    let isi = blood.Ordinal.index(impl_self)
+    if isi >= isig.types.nodes.len() || isig.types.nodes[isi] is .View { return }
+    let op_sig = ops[op.to_u64()]
+    if !inst_sig_op_reads_self_only(sig, op_sig) { return }
+    let stripped_self = blood.ty_strip_view(g.types, type_args[0])
+    let ssi = blood.Ordinal.index(stripped_self)
+    if ssi >= g.types.nodes.len() || g.types.nodes[ssi] is .View { return }
+    type_args[0] = stripped_self
+    let n = if op_sig.params.len() < call.written { op_sig.params.len() } else { call.written }
+    for k in 0..n {
+        if !(op_sig.params[k].binder is .View) || !(call.conventions[k] is .View) { continue }
+        if !inst_is_sig_self(sig.types, op_sig.params[k].ty) { continue }
+        let .Some(arg_ty) = inst_arg_ty(g, args[k]) else { continue }
+        let .Some(arg_depth) = inst_view_depth(g.types, arg_ty) else { continue }
+        if arg_depth <= 1 { continue }
+        let ix = match std.mem.replace(mut place_ix, .None) {
+            .Some(existing) => existing
+            .None => blood.cfg.PlaceIndex.of(g)
+        }
+        let peel = arg_depth - 1
+        match args[k] {
+            .Site { site } => {
+                let u = g.uses.rows[blood.Ordinal.index(site)]
+                let peeled = inst_deref_views(mut g, mut ix, u.place, peel)
+                let shared = for j in 0..args.len() {
+                    if j != k && args[j] is .Site { site: other } && other == site { break true }
+                } else { false }
+                let entry = blood.cfg.UseSite { place: peeled, how: .View, op: call.call_oi }
+                if u.op == call.call_oi && !shared {
+                    blood.cfg.cfg_set_row(mut g.uses, site, entry)
+                } else {
+                    args[k] = .Site { site: blood.push_id(mut g.uses, entry) }
+                }
+            }
+            .Temp { temp } => {
+                let root = ix.root(mut g, .Temp { temp }, arg_ty)
+                let peeled = inst_deref_views(mut g, mut ix, root, peel)
+                let entry = blood.cfg.UseSite { place: peeled, how: .View, op: call.call_oi }
+                args[k] = .Site { site: blood.push_id(mut g.uses, entry) }
+            }
+        }
+        place_ix = .Some(move ix)
+    }
+}
+
 /// Substitute one graph in place. Closure bodies share their enclosing local and type
 /// coordinates until lifting, so every body receives the same insertion and maps.
 priv fn inst_cfg_graph(mut g: blood.cfg.Cfg, move types: blood.Types, ctx: InstCfgCtx, mut evs: Vec<blood.Evidence>) fails { blood.Unsupported } {
@@ -776,6 +987,7 @@ priv fn inst_cfg_graph(mut g: blood.cfg.Cfg, move types: blood.Types, ctx: InstC
         g.paths = blood.Column.from_rows(move path_rows)
     }
     let state_ix = InstStateIndex { from: from_u, delta: delta.to_u64() }
+    let place_ix: Option<blood.cfg.PlaceIndex> = .None
     let call_memo = InstCallPlanMemo {}
     let plan = InstStatePlan {}
     let orows = blood.Column.take_rows(mut g.ops)
@@ -826,6 +1038,14 @@ priv fn inst_cfg_graph(mut g: blood.cfg.Cfg, move types: blood.Types, ctx: InstC
                     }
                 }
                 inst_project_op(ctx.env, mapped_callee, mut evs, mut evidence, mut plan)?
+                let view_call = InstOpViewCall {
+                    call_oi: blood.Ordinal.of(i),
+                    callee: mapped_callee,
+                    written,
+                    evidence,
+                    conventions,
+                }
+                inst_peel_op_self_views(mut g, mut place_ix, ctx.env, evs, view_call, mut type_args, mut args)
                 if plan.reads == 0 {
                     if plan.args.len() != 0 {
                         args.reserve(plan.args.len())
