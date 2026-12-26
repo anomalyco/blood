@@ -1335,45 +1335,286 @@ pub fn std.os.clone_file_fd_to_path(src_fd: std.os.Fd, dst_path: str) -> bool ne
 /// pair ([[std.os.copy_range_unsupported]]) or moves `0` bytes, so the caller streams the bytes
 /// instead. Neither descriptor's own offset moves; non-Linux targets answer `None` at once.
 pub fn std.os.copy_file_range_all(src_fd: std.os.Fd, dst_fd: std.os.Fd) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno } {
+    if !std.os.linux() { return .None }
+    let raw_in = src_fd.borrow().raw_fd()
+    let raw_out = dst_fd.borrow().raw_fd()
+    let off_in: i64 = 0
+    let off_out: i64 = 0
+    let total: u64 = 0
+    loop {
+        let moved: Option<u64> = try {
+            .Some(copy_file_range_once(raw_in, mut off_in, raw_out, mut off_out, std.os.IO_MAX)?)
+        } catch {
+            std.os.Errno { code } => if total == 0 && std.os.copy_range_unsupported(code) {
+                .None
+            } else {
+                fail std.os.Errno { code }
+            },
+        }
+        let .Some(n) = moved else { break .None }
+        if n == 0 {
+            // A 0-byte first call cannot distinguish EOF from a virtual file reporting
+            // st_size == 0 (such as /proc or /sys); fall back to streaming via read/write.
+            break if total == 0 { .None } else { .Some(total) }
+        }
+        total += n
+    }
+}
+
+/// Linux `lseek(2)` `whence` values for sparse-file extent probing (`<unistd.h>` / `<linux/fs.h>`).
+priv const LINUX_SEEK_DATA: i32 = 3
+priv const LINUX_SEEK_HOLE: i32 = 4
+/// Linux `ENXIO` (`<asm-generic/errno-base.h>`): `SEEK_DATA` or `SEEK_HOLE` past the last data
+/// byte or past end of file.
+priv const LINUX_ENXIO: i32 = 6
+
+/// Outcome of one `lseek(SEEK_DATA)` or `lseek(SEEK_HOLE)` probe.
+@derive(Copy)
+priv enum SeekExtent {
+    At(u64),
+    End,
+    Unsupported,
+}
+
+/// Transfer mechanism for one data extent during a sparse copy.
+@derive(Copy)
+priv enum SparseSpanMode {
+    CopyFileRange,
+    PreadPwrite,
+}
+
+/// One `EINTR`-retrying Linux `copy_file_range(2)` call advancing `off_in` and `off_out`.
+priv fn copy_file_range_once(
+    raw_in: i32,
+    mut off_in: i64,
+    raw_out: i32,
+    mut off_out: i64,
+    len: u64,
+) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
     if std.os.linux() {
-        let raw_in: i32 = src_fd.borrow().raw_fd();
-        let raw_out: i32 = dst_fd.borrow().raw_fd();
-        let off_in: i64 = 0;
-        let off_out: i64 = 0;
-        let total: u64 = 0;
         loop {
-            let tried: std.os.Attempt<Option<i64>> = try {
-                provide { std.sys.FsSys } {
-                    std.os.Attempt.Done {
-                        value: Option.Some {
-                            value: std.sys.FsSys.copy_file_range(raw_in, mut off_in, raw_out, mut off_out, std.os.IO_MAX, 0u32)?,
-                        },
-                    }
-                }
+            let tried: std.os.Attempt<i64> = try {
+                .Done(provide { std.sys.FsSys } {
+                    std.sys.FsSys.copy_file_range(
+                        raw_in, mut off_in, raw_out, mut off_out, len, 0,
+                    )?
+                })
             } catch {
-                std.os.Errno { code } => if total == 0 && std.os.copy_range_unsupported(code) {
-                    std.os.Attempt.Done { value: Option<i64>.None }
-                } else {
-                    std.os.interrupted(code)
-                },
-            };
-            let step: Option<Option<i64>> = std.os.settle(tried)?;
-            if step is Option.Some(moved) {
-                match moved {
-                    Option.None => break Option<u64>.None,
-                    Option.Some(n) => {
-                        if n == 0 {
-                            // A 0-byte first call cannot distinguish EOF from a virtual file
-                            // reporting st_size == 0 (such as /proc or /sys); fall back to
-                            // streaming via read/write.
-                            break if total == 0 { .None } else { .Some(total) }
-                        }
-                        total = total + n.to_u64();
-                    },
-                }
+                std.os.Errno { code } => std.os.interrupted(code),
             }
+            if std.os.settle(tried)? is .Some(n) { break n.to_u64() }
         }
     } else {
-        Option<u64>.None
+        fail std.os.Errno { code: std.os.ENOSYS }
     }
+}
+
+/// Returns `st`'s logical size on Linux when fewer 512-byte blocks are allocated than `st_size`
+/// requires, keeping dense and preallocated files on the zero-probe fast path.
+priv fn sparse_copy_size(st: std.sys.CStat) -> Option<u64> {
+    if !std.os.linux() { return .None }
+    let size_i = std.sys.stat_size(st)
+    let blocks_i = std.sys.stat_blocks(st)
+    if size_i <= 0 || blocks_i < 0 { return .None }
+    let size = size_i.to_u64()
+    let full_blocks = (size / 512) + (if size % 512 == 0 { 0 } else { 1 })
+    if blocks_i.to_u64() < full_blocks { .Some(size) } else { .None }
+}
+
+/// Probes `src_fd` with `LINUX_SEEK_DATA` or `LINUX_SEEK_HOLE` from `offset`, mapping `ENXIO` to
+/// `.End` and unsupported-seek errnos to `.Unsupported`.
+priv fn seek_sparse_extent(
+    src_fd: std.os.Fd,
+    offset: u64,
+    whence: i32,
+) -> SeekExtent needs { std.os.Libc } fails { std.sys.IoError } {
+    if offset > std.sys.MAX_FILE_LEN { return .End }
+    try {
+        .At(src_fd.lseek(offset.to_i64(), whence)?)
+    } catch {
+        std.os.Errno { code } => {
+            if code == LINUX_ENXIO {
+                .End
+            } else if code == std.os.EINVAL || code == std.os.ENOTSUP
+                || code == std.os.ENOSYS || code == std.os.ESPIPE {
+                .Unsupported
+            } else {
+                fail std.sys.io_of(code, "")
+            }
+        },
+    }
+}
+
+/// Copies `[start, end)` from `src_fd` to the same offset in non-`O_APPEND` `dst_fd`, returning
+/// the offset reached (less than `end` only on EOF). Uses `copy_file_range` until unsupported or
+/// a zero-byte return, then finishes with `pread` and `pwrite` through the shared `chunk` buffer.
+priv fn copy_sparse_span(
+    src_fd: std.os.Fd,
+    dst_fd: std.os.Fd,
+    start: u64,
+    end: u64,
+    mut mode: SparseSpanMode,
+    mut chunk: std.bytes.Bytes,
+) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    let raw_in = src_fd.borrow().raw_fd()
+    let raw_out = dst_fd.borrow().raw_fd()
+    let at = start
+    if mode is .CopyFileRange {
+        while at < end {
+            let rem = end - at
+            let want = if rem > std.os.IO_MAX { std.os.IO_MAX } else { rem }
+            let off_in = at.to_i64()
+            let off_out = at.to_i64()
+            let moved: Option<u64> = try {
+                .Some(copy_file_range_once(raw_in, mut off_in, raw_out, mut off_out, want)?)
+            } catch {
+                std.os.Errno { code } => if std.os.copy_range_unsupported(code) {
+                    .None
+                } else {
+                    fail std.sys.io_of(code, "")
+                },
+            }
+            if moved is .Some(n) && n > 0 {
+                at += n
+            } else {
+                mode = .PreadPwrite
+                break
+            }
+        }
+    }
+    while at < end {
+        let rem = end - at
+        let want = if rem > std.sys.COPY_CHUNK { std.sys.COPY_CHUNK } else { rem }
+        chunk.clear()
+        let got = try {
+            chunk.read_at(raw_in, at, want)?
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        }
+        if got == 0 { break }
+        let _ = write_at_host(dst_fd.borrow(), at, chunk.view_of(), false)?
+        at += got
+        if got < want { break }
+    }
+    at
+}
+
+/// Reads `src_fd`'s current logical size, clamping non-positive `st_size` to 0.
+priv fn sparse_stat_len(src_fd: std.os.Fd) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    let cur_i = try {
+        std.sys.stat_size(src_fd.fstat()?)
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+    }
+    if cur_i > 0 { cur_i.to_u64() } else { 0 }
+}
+
+/// Copies a possibly sparse Linux regular file of initial length `size` from `src_fd` into an
+/// empty, non-`O_APPEND` `dst_fd`, preserving holes via `SEEK_DATA`/`SEEK_HOLE`. Returns `None`
+/// with `dst_fd` untouched and `src_fd` rewound to 0 when the source has no holes or lacks extent
+/// seeking before any byte is written.
+priv fn copy_sparse_fd(
+    src_fd: std.os.Fd,
+    mut dst_fd: std.os.Fd,
+    size: u64,
+) -> Option<u64> needs { std.os.Libc } fails { std.sys.IoError } {
+    if !std.os.linux() { return .None }
+    let cursor: u64 = 0
+    let written_end: u64 = 0
+    let tail_limit = size
+    let mode = SparseSpanMode.CopyFileRange
+    let chunk = std.bytes.Bytes.new()
+    let dense_from = Option<u64>.None
+    let seeked = false
+    loop {
+        let extent = seek_sparse_extent(src_fd, cursor, LINUX_SEEK_DATA)?
+        if extent is .End {
+            // Re-probe once after fstat to close one O_TRUNC + rewrite; two or more cycles
+            // alternating across all four syscalls remain an lseek(2) ENXIO limit without FICLONE.
+            let cur = sparse_stat_len(src_fd)?
+            if cur <= written_end {
+                tail_limit = written_end
+                break
+            }
+            extent = seek_sparse_extent(src_fd, cursor, LINUX_SEEK_DATA)?
+            if extent is .End && cur < tail_limit { tail_limit = cur }
+        }
+        let data_start = match extent {
+            .At(pos) => {
+                seeked = true
+                pos
+            },
+            .End => break,
+            .Unsupported => {
+                dense_from = .Some(cursor)
+                break
+            },
+        }
+        if data_start < cursor {
+            dense_from = .Some(cursor)
+            break
+        }
+        if data_start >= size { break }
+        let hole_start = match seek_sparse_extent(src_fd, data_start, LINUX_SEEK_HOLE)? {
+            .At(pos) => pos,
+            .End => size,
+            .Unsupported => {
+                dense_from = .Some(data_start)
+                break
+            },
+        }
+        if cursor == 0 && data_start == 0 && hole_start >= size {
+            // One extent covers the whole file (e.g. compressed data, a growing file, or a
+            // virtual file with st_blocks == 0); defer to the dense path to avoid clipping.
+            dense_from = .Some(0)
+            break
+        }
+        let span_end = if hole_start < size { hole_start } else { size }
+        if span_end <= data_start {
+            dense_from = .Some(data_start)
+            break
+        }
+        let copied_end = copy_sparse_span(
+            src_fd, dst_fd, data_start, span_end, mut mode, mut chunk,
+        )?
+        if copied_end == data_start {
+            tail_limit = data_start
+            break
+        }
+        if copied_end > written_end { written_end = copied_end }
+        if copied_end < span_end { return .Some(written_end) }
+        if span_end >= size { break }
+        cursor = span_end
+    }
+    if dense_from is .Some(from) {
+        if written_end == 0 {
+            if seeked {
+                try {
+                    let _ = src_fd.lseek(0, std.os.SEEK_SET)?
+                } catch {
+                    std.os.Errno { code } => fail std.sys.io_of(code, ""),
+                }
+            }
+            return .None
+        }
+        let tail_end = copy_sparse_span(src_fd, dst_fd, from, size, mut mode, mut chunk)?
+        if tail_end > from {
+            return .Some(if tail_end > written_end { tail_end } else { written_end })
+        }
+        tail_limit = from
+    }
+    if written_end < tail_limit {
+        // Re-check size before extending a trailing hole so concurrent truncation is not padded.
+        let cur = sparse_stat_len(src_fd)?
+        let final_end = if cur < tail_limit { cur } else { tail_limit }
+        if final_end > written_end {
+            try {
+                std.os.ftruncate(mut dst_fd, final_end)?
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+            written_end = final_end
+        }
+    }
+    .Some(written_end)
 }

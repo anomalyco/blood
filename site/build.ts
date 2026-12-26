@@ -7,6 +7,9 @@ const work="./dist/home-src",out="./dist/assets",workerOut="./dist/worker"
 // Watch builds keep the fixed seed, so a CSS-only edit leaves Home.js unchanged.
 const stars = Bun.env.WATCH === "1" ? Promise.resolve(seed) : githubStars({ CANONICAL_HOST: "blood-lang.org" }).catch(() => seed)
 await mkdir(work,{recursive:true})
+// Clear copied and generated subtrees so deleted files cannot linger, while
+// keeping the pinned benchmark receipts cached at the top of work (timings.ts).
+for(const sub of ["src","public","server"])await rm(work+"/"+sub,{recursive:true,force:true})
 await cp("./vendor/landing-base",work,{recursive:true})
 await mkdir(out,{recursive:true})
 for(const file of new Bun.Glob("*.{tsx,css}").scanSync("."))await cp(file,work+"/src/landing/"+file.split("/").pop())
@@ -69,6 +72,7 @@ await adapt("bloodGroove.ts",text=>{
  return t
 })
 await cp(work+"/public/audio",out+"/audio",{recursive:true})
+await rm(out+"/wasm",{recursive:true,force:true})
 await cp(work+"/public/wasm",out+"/wasm",{recursive:true})
 await rm(out+"/wasm/blood_motion.wasm.publish.lock",{force:true})
 await Bun.write(landing+"results.json", JSON.stringify(await benchmarks(work)))
@@ -264,12 +268,17 @@ const result=await Bun.build({entrypoints:[landing+"entry.tsx"],naming:"Home.[ex
  // MUTE=1 builds a staging copy that starts muted. Otherwise the page keeps the reader's saved choice.
  name:"silent staging",setup(build){
   if(Bun.env.MUTE!=="1")return
-  build.onLoad({filter:/bloodSfx\.ts$/},async args=>({contents:(await Bun.file(args.path).text()).replace("let muted = false","let muted = true").replace(/muted = window.localStorage.*$/m,"muted = true"),loader:"ts"}))
+  build.onLoad({filter:/bloodSfx\.ts$/},async args=>{
+   let contents=await Bun.file(args.path).text()
+   contents=mustReplace(contents,"let muted = false","let muted = true","bloodSfx.muteDefault")
+   contents=mustReplace(contents,'muted = window.localStorage.getItem(MUTE_KEY) === "1"',"muted = true","bloodSfx.muteStorage")
+   return {contents,loader:"ts"}
+  })
  }
 }]})
 if(!result.success)throw new Error(result.logs.join("\n"))
 for(const item of result.outputs){
- const name=item.path.split("/").pop()
+ const name=item.path.split("/").pop()??""
  if(!["Home.js","Home.css"].includes(name))throw Error(name)
  await Bun.write(out+"/"+name,relative(await item.text()))
 }

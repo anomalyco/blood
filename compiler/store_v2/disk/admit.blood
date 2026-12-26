@@ -507,20 +507,145 @@ pub fn Session.admit_input(mut s: Session, key: blood_core.InputKey) needs { std
     admit_input_with(mut s, fd, mut bfd, key)?
 }
 
+priv enum AdmitBatchFault {
+    Disk(DiskFault)
+    Io(std.sys.IoError)
+}
+
+/// Run [[Session.admit_objects_batch]] without touching `bfd` or backing state;
+/// on any fault, replay `keys[start..]` in caller order so the first failing key
+/// and its exact fault win, re-raising the original fault if replay does not
+/// reproduce it (for example, a transient read error or a batch-only tied-prefix
+/// boundary check).
+priv fn admit_objects_or_replay(
+    mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>,
+    keys: [blood_core.InputKey], start: u64, digests: [blood_core.ContentDigest],
+) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError, blood_core.SourceFault } {
+    let outcome: Result<bool, AdmitBatchFault> = try {
+        Result<bool, AdmitBatchFault>.Ok(s.admit_objects_batch(fd, digests)?)
+    } catch {
+        DiskFault.Corrupt => .Err(.Disk(.Corrupt))
+        DiskFault.Superseded => .Err(.Disk(.Superseded))
+        DiskFault.Interrupted => .Err(.Disk(.Interrupted))
+        DiskFault.Limit => .Err(.Disk(.Limit))
+        DiskFault.Unavailable => .Err(.Disk(.Unavailable))
+        std.sys.IoError { kind, path } => .Err(.Io(std.sys.IoError { kind, path }))
+    }
+    match move outcome {
+        .Ok(all_found) => all_found
+        .Err(orig) => {
+            for j in start..keys.len() { admit_input_with(mut s, fd, mut bfd, keys[j])? }
+            match move orig {
+                .Disk(d) => fail d
+                .Io(e) => fail e
+            }
+        }
+    }
+}
+
 /// Admit every missing page across `keys` while holding at most one scoped
 /// `objects` descriptor (zero opens when every key is already resident).
-/// Preserves `DiskFault.Superseded` via `read_part` when the incarnation retired.
+/// Preserves `DiskFault.Superseded` via `read_part` when the incarnation retired,
+/// resolves backing-pack misses in `keys` order outside the speculative batch,
+/// and replays in `keys` order on any batch fault (re-raising the original fault
+/// if replay does not reproduce it).
 pub fn Session.admit_inputs(mut s: Session, keys: [blood_core.InputKey]) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError, blood_core.SourceFault } {
-    for i in 0..keys.len {
+    if keys.len() >= ADMIT_BATCH_MIN { s.store.prepare_routing() }
+    for i in 0..keys.len() {
         let .Some(address) = input_demand(s, keys[i])? else { continue }
         let fd = read_part(s.dir, s.anchor.format, "objects")?
         defer std.sys.close_quiet(move fd)
         let bfd: Option<std.os.Fd> = .None
         defer close_backing_fd(move bfd)
-        s.load_page(fd, mut bfd, address)?
-        admit_input_with(mut s, fd, mut bfd, keys[i])?
-        for j in i + 1..keys.len {
-            admit_input_with(mut s, fd, mut bfd, keys[j])?
+        let rem = keys.len() - i
+        if rem < ADMIT_BATCH_MIN {
+            s.load_page(fd, mut bfd, address)?
+            admit_input_with(mut s, fd, mut bfd, keys[i])?
+            for j in i + 1..keys.len() {
+                admit_input_with(mut s, fd, mut bfd, keys[j])?
+            }
+            return
+        }
+        let pending: Vec<u64> = Vec.with_capacity(rem)
+        for j in i..keys.len() { pending.push(j) }
+        let next: Vec<(u64, blood_core.ContentDigest)> = []
+        let level: Vec<blood_core.ContentDigest> = []
+        let deferred: Vec<u64> = []
+        let min_deferred = keys.len()
+        while pending.len() != 0u64 {
+            next.clear()
+            level.clear()
+            let probe_failed = for idx in pending.view_of() {
+                let probed: Option<Option<blood_core.ContentDigest>> = try input_demand(s, keys[idx])
+                let .Some(miss) = probed else { break true }
+                if miss is .Some(addr) {
+                    next.push((idx, addr))
+                    // Deduplicate exactly until `ADMIT_BATCH_MIN` distinct digests are seen so
+                    // scalar-vs-batch selection uses the true distinct count in caller order.
+                    if level.len() < ADMIT_BATCH_MIN {
+                        let dup = for h in level.view_of() { if h == addr { break true } } else { false }
+                        if !dup { level.push(addr) }
+                    } else if level[level.len() - 1u64] != addr {
+                        level.push(addr)
+                    }
+                }
+            } else { false }
+            if probe_failed {
+                for j in i..keys.len() { admit_input_with(mut s, fd, mut bfd, keys[j])? }
+                return
+            }
+            if level.len() == 0u64 { break }
+            if level.len() < ADMIT_BATCH_MIN {
+                // Fewer than `ADMIT_BATCH_MIN` distinct pages: resolve required scalar reads in
+                // exact caller order without speculative replay, stopping before any later key
+                // once a key still needs a deeper page (so deeper levels can batch next round).
+                if min_deferred < next[0].0 {
+                    deferred.sort_unstable()
+                    let keep: Vec<u64> = []
+                    for d in deferred.view_of() {
+                        if d < next[0].0 { admit_input_with(mut s, fd, mut bfd, keys[d])? }
+                        else { keep.push(d) }
+                    }
+                    deferred = move keep
+                    min_deferred = if deferred.len() == 0u64 { keys.len() } else { deferred[0] }
+                }
+                pending.clear()
+                let stopped = for t in 0..next.len() {
+                    let (idx, addr) = next[t]
+                    if idx > min_deferred { break t }
+                    if !s.store.pages.has(addr) && !load_objects_page_into(
+                        s.frames.view_of(), s.base, fd, addr,
+                        mut s.blocks, mut s.directory, mut s.store.pages, mut s.reads,
+                    )? {
+                        admit_input_with(mut s, fd, mut bfd, keys[idx])?
+                        continue
+                    }
+                    if input_demand(s, keys[idx])? is .Some(_) { break t }
+                } else { next.len() }
+                for t in stopped..next.len() { pending.push(next[t].0) }
+                s.store.prepare_routing()
+                continue
+            }
+            let all_found = admit_objects_or_replay(mut s, fd, mut bfd, keys, i, level.view_of())?
+            pending.clear()
+            if all_found {
+                for (idx, _) in next.view_of() { pending.push(idx) }
+            } else {
+                for (idx, addr) in next.view_of() {
+                    if s.store.pages.has(addr) {
+                        pending.push(idx)
+                    } else {
+                        if idx < min_deferred { min_deferred = idx }
+                        deferred.push(idx)
+                    }
+                }
+            }
+            if pending.len() != 0u64 { s.store.prepare_routing() }
+        }
+        if deferred.len() != 0u64 {
+            deferred.sort_unstable()
+            for idx in deferred.view_of() { admit_input_with(mut s, fd, mut bfd, keys[idx])? }
+            s.store.prepare_routing()
         }
         return
     }
@@ -819,23 +944,36 @@ priv fn admit_batch_base(mut s: Session, fd: std.os.Fd, tree: IndexTree, missing
     flush_admit_jobs(mut s, mut st)?
 }
 
-/// Admit every non-zero digest in `digests` not yet resident in `s.store.pages`. For small lists
-/// delegates to [[Session.load_page]]; for large batches sorts by `digest_order`, reads
-/// overlapping 128-object blocks in contiguous spans following [[object_lookup_tier]], and verifies
-/// digests in bounded parallel chunks before inserting via [[forest_admit_verified]].
-priv fn Session.admit_batch(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, digests: [blood_core.ContentDigest]) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+/// Admit every non-zero digest in `digests` present in `objects` and not yet resident in
+/// `s.store.pages`, returning `true` when every non-zero digest is resident afterward. Never
+/// touches `backing` or a backing descriptor, so callers can resolve remaining misses in their
+/// own order. For small lists (including after deduplication) delegates to
+/// [[load_objects_page_into]]; for large batches sorts by `digest_order`, reads overlapping
+/// 128-object blocks in contiguous spans following [[object_lookup_tier]], and verifies digests
+/// in bounded parallel chunks before inserting via [[forest_admit_verified]].
+priv fn Session.admit_objects_batch(mut s: Session, fd: std.os.Fd, digests: [blood_core.ContentDigest]) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let missing: Vec<blood_core.ContentDigest> = []
     for h in digests {
         if !h.is_zero() && !s.store.pages.has(h) { missing.push(h) }
     }
-    if missing.len() == 0u64 { return }
-    if missing.len() < ADMIT_BATCH_MIN {
-        for h in missing.view_of() { s.load_page(fd, mut bfd, h)? }
-        return
+    if missing.len() == 0u64 { return true }
+    if missing.len() >= ADMIT_BATCH_MIN {
+        missing.sort_unstable_by { a, b => digest_order(a, b) }
+        missing.dedup()
     }
-    missing.sort_unstable_by { a, b => digest_order(a, b) }
-    missing.dedup()
     let unique = missing.len()
+    if unique < ADMIT_BATCH_MIN {
+        let all_found = true
+        for h in missing.view_of() {
+            if !s.store.pages.has(h) && !load_objects_page_into(
+                s.frames.view_of(), s.base, fd, h,
+                mut s.blocks, mut s.directory, mut s.store.pages, mut s.reads,
+            )? {
+                all_found = false
+            }
+        }
+        return all_found
+    }
     s.store.pages.objects.reserve(unique)
     let width: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() }
     let st = AdmitBatchState { done: Vec.filled(unique, false), rem: unique, width }
@@ -855,11 +993,17 @@ priv fn Session.admit_batch(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.o
             }
         }
     }
-    if st.rem != 0u64 {
-        for i in 0u64..unique {
-            if !st.done[i] && !s.store.pages.has(missing[i]) {
-                s.load_page(fd, mut bfd, missing[i])?
-            }
+    st.rem == 0u64
+}
+
+/// Admit every non-zero digest in `digests` not yet resident in `s.store.pages`, batching
+/// `objects` reads via [[Session.admit_objects_batch]] and resolving any remaining misses
+/// (backing-pack pages or missing/corrupt digests) through [[Session.load_page]].
+priv fn Session.admit_batch(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, digests: [blood_core.ContentDigest]) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if s.admit_objects_batch(fd, digests)? { return }
+    for h in digests {
+        if !h.is_zero() && !s.store.pages.has(h) {
+            s.load_page(fd, mut bfd, h)?
         }
     }
 }
