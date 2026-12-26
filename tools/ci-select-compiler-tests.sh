@@ -709,6 +709,7 @@ while IFS= read -r f; do
     compiler/dev/worker.blood) pick "compiler/dev/channel_tests.blood"; pick "compiler/dev/cases_tests.blood" ;;
     compiler/dev/cases.blood) pick "compiler/dev/channel_tests.blood" ;;
     compiler/diag/render/highlight.blood|compiler/diag/render/human.blood|compiler/diag/render/human_views.blood) pick "compiler/diag/scalpel_tests.blood" ;;
+    compiler/ir/codes.blood|compiler/ir/diag.blood) pick "compiler/derive/ir_tests.blood" ;;
     compiler/eval/schema/attrs.blood) pick "compiler/eval/schema_attr_key_tests.blood" ;;
     # compiler/eval/ has no eval_tests.blood or value_tests.blood, so value.blood and
     # value/*.blood edits otherwise select zero eval suites and miss regressions such as
