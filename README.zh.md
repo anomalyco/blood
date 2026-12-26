@@ -128,7 +128,7 @@ Blood 自带原生 UI、数据库、网络、数据格式、压缩等领域的�
 
 <img src="docs/assets/ui.png" alt="带有四个开关、一个进度条和一个 Publish 按钮的发布检查清单应用" width="400">
 
-这段代码绘制开关和按钮，并处理它们的点击事件。[完整应用](pkg/ui/examples/checklist.blood)共 64 行。
+这段代码绘制开关和按钮，并处理它们的点击事件。[完整应用](pkg/ui/examples/checklist.blood)共 59 行。
 
 ```rust
 v.col("card", ui.Box { style: card }) { mut v =>
