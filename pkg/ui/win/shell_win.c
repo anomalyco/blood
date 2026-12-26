@@ -88,6 +88,9 @@ _Static_assert((UI_BUTTON_MASK & (UI_MOD_CMD | UI_MOD_SHIFT | UI_MOD_OPT | UI_MO
 #ifndef DWMWA_BORDER_COLOR
 #define DWMWA_BORDER_COLOR              34
 #endif
+#ifndef DWMWA_CAPTION_COLOR
+#define DWMWA_CAPTION_COLOR             35
+#endif
 #ifndef DWMWA_SYSTEMBACKDROP_TYPE
 #define DWMWA_SYSTEMBACKDROP_TYPE       38
 #endif
@@ -100,6 +103,19 @@ _Static_assert((UI_BUTTON_MASK & (UI_MOD_CMD | UI_MOD_SHIFT | UI_MOD_OPT | UI_MO
 #ifndef DWMWA_COLOR_NONE
 #define DWMWA_COLOR_NONE                0xFFFFFFFEu
 #endif
+#ifndef DWMWA_COLOR_DEFAULT
+#define DWMWA_COLOR_DEFAULT             0xFFFFFFFFu
+#endif
+#ifndef RRF_RT_REG_DWORD
+#define RRF_RT_REG_DWORD                0x00000010u
+#endif
+#define WIN_CAPTION_BTN_W               46.0f
+#define WIN_CAPTION_BTN_H               32.0f
+#define WIN_CAPTION_GLYPH_PT            10.0f
+#define WIN_RESIZE_BORDER_PT            6.0f
+#define WIN_SYSMENU_SIZE_PT             36.0f
+#define WIN_REVEAL_MAX_RENDER_FAILS     8u
+#define WIN_CAPTION_CACHE_MAX_BYTES     (16u * 1024u * 1024u)
 #ifndef DWMSBT_NONE
 #define DWMSBT_NONE                     1
 #define DWMSBT_MAINWINDOW               2
@@ -236,12 +252,14 @@ STDAPI DCompositionCreateDevice(IUnknown *dxgiDevice, REFIID iid, void **dcompos
 // Optional dynamic DPI & Shcore helpers (graceful on older Windows builds)
 // -----------------------------------------------------------------------------
 typedef HRESULT (WINAPI *PFN_GetDpiForMonitor)(HMONITOR, int, UINT *, UINT *);
+typedef LSTATUS (WINAPI *PFN_RegGetValueW)(HKEY, LPCWSTR, LPCWSTR, DWORD, LPDWORD, PVOID, LPDWORD);
 
 static INIT_ONCE            g_win_init_once = INIT_ONCE_STATIC_INIT;
 static INIT_ONCE            g_qpc_once = INIT_ONCE_STATIC_INIT;
 static INIT_ONCE            g_wake_once = INIT_ONCE_STATIC_INIT;
 static HANDLE               g_global_wake_event = NULL;
 static PFN_GetDpiForMonitor g_get_dpi_for_monitor = NULL;
+static PFN_RegGetValueW     g_reg_get_value_w = NULL;
 
 static BOOL CALLBACK win_wake_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once; (void)param; (void)ctx;
@@ -265,9 +283,13 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 static BOOL CALLBACK win_global_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once; (void)param; (void)ctx;
     (void)SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    HMODULE shcore = LoadLibraryW(L"shcore.dll");
+    HMODULE shcore = LoadLibraryExW(L"shcore.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (shcore) {
         g_get_dpi_for_monitor = (PFN_GetDpiForMonitor)(void *)GetProcAddress(shcore, "GetDpiForMonitor");
+    }
+    HMODULE advapi = LoadLibraryExW(L"advapi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (advapi) {
+        g_reg_get_value_w = (PFN_RegGetValueW)(void *)GetProcAddress(advapi, "RegGetValueW");
     }
     // Resolve this image's HMODULE (not the host EXE's) so multiple Blood UI DLLs in one process
     // register separate application-local (hInstance, className) entries instead of sharing a WndProc.
@@ -402,6 +424,47 @@ typedef struct WinHotkeySlot {
     uint32_t id;
 } WinHotkeySlot;
 
+typedef struct WinRectF {
+    float x;
+    float y;
+    float w;
+    float h;
+} WinRectF;
+
+// Retained last onscreen caller frame for unified_toolbar windows with host-drawn caption buttons.
+// Allows instant redraw on caption hover/press/activation changes even when the app loop is idle,
+// while also serving as the reusable append buffer so caller arrays are never mutated.
+typedef struct WinCaptionFrame {
+    bool        valid;
+    uint32_t    w_pt;
+    uint32_t    h_pt;
+    float       scale;
+    float       sidebar_w_pt;
+    uint64_t    flags;
+    uint32_t    ic_prefix;
+    QuadInst   *quads;
+    size_t      quads_cap;
+    uint32_t    qn;
+    TriInst    *tris;
+    size_t      tris_cap;
+    uint32_t    tn;
+    TextRun    *runs;
+    size_t      runs_cap;
+    uint32_t    rn;
+    uint8_t    *text;
+    size_t      text_cap;
+    size_t      tlen;
+    StrokeInst *strokes;
+    size_t      strokes_cap;
+    uint32_t    sn;
+    ImageInst  *images;
+    size_t      images_cap;
+    uint32_t    in_n;
+    ClipRect   *clips;
+    size_t      clips_cap;
+    uint32_t    cn;
+} WinCaptionFrame;
+
 typedef struct WinShell {
     SRWLOCK           mu;
     // Serializes a11y readers/update/announce against adopt; lock order is always a11y_mu -> mu.
@@ -423,10 +486,13 @@ typedef struct WinShell {
     bool              hidden;
     bool              has_presented;
     bool              cloaked;
+    bool              cloak_disabled_transitions;
+    uint32_t          reveal_fail_count;
     bool              pending_activate;
     bool              suppress_dpi_suggested;
     bool              is_panel;
     bool              is_overlay;
+    bool              unified_toolbar;
     bool              no_key;
     bool              activating;
     bool              ignores_mouse;
@@ -436,17 +502,32 @@ typedef struct WinShell {
     bool              in_fullscreen_toggle;
     bool              screen_share_private;
     bool              mouse_tracked;
+    bool              nc_mouse_tracked;
+    bool              win_active;
+    bool              in_present;
+    int               nc_hover;   // 0 or HTMINBUTTON / HTMAXBUTTON / HTCLOSE
+    int               nc_pressed; // 0 or HTMINBUTTON / HTMAXBUTTON / HTCLOSE
     uint8_t           buttons_down; // bit 0 left, bit 1 right, bit 2 middle
     bool              focused;
     bool              has_origin;
     bool              theme_light;
 
+    // Unified titlebar configuration & per-window icons (owner thread only)
+    float             titlebar_h_pt;
+    uint32_t          titlebar_flags;
+    WinRectF         *titlebar_rects;
+    uint32_t          titlebar_rect_count;
+    HICON             icon_small;
+    HICON             icon_big;
+    bool              has_custom_icon;
+
     uint32_t          w_pt;
     uint32_t          h_pt;
     float             min_w_pt;
     float             min_h_pt;
-    float             scale;    // Monitor DPI scale (dpi / 96.0f)
-    float             ui_scale; // User logical UI scale (0.75..1.60)
+    float             scale;             // Monitor DPI scale (dpi / 96.0f)
+    float             pending_dpi_scale; // Target DPI scale during cross-DPI SetWindowPos (else 0)
+    float             ui_scale;          // User logical UI scale (0.75..1.60)
     float             win_x;
     float             win_y;
     WINDOWPLACEMENT   saved_placement;
@@ -518,6 +599,9 @@ typedef struct WinShell {
     size_t            icon_text_cap;
     ClipRect         *icon_clips;
     size_t            icon_clips_cap;
+
+    // Reusable scratch / replay buffers for host-injected unified titlebar caption buttons.
+    WinCaptionFrame   cap_frame;
 } WinShell;
 
 static UiHostTable g_shells = UI_HOST_TABLE_INIT;
@@ -1048,6 +1132,31 @@ uint64_t ui_win_clipboard_get_utf8(uint64_t host, uint8_t *out, uint64_t out_cap
 // -----------------------------------------------------------------------------
 // DWM, DirectComposition & IMM32 helpers
 // -----------------------------------------------------------------------------
+static COLORREF win_dwm_border_color(bool active) {
+    if (!active || !g_reg_get_value_w) return (COLORREF)DWMWA_COLOR_DEFAULT;
+    static const wchar_t k_subkey[] = L"Software\\Microsoft\\Windows\\DWM";
+    DWORD prev = 0u;
+    DWORD sz = (DWORD)sizeof(prev);
+    if (g_reg_get_value_w(HKEY_CURRENT_USER, k_subkey, L"ColorPrevalence",
+                          RRF_RT_REG_DWORD, NULL, &prev, &sz) != ERROR_SUCCESS || prev == 0u) {
+        return (COLORREF)DWMWA_COLOR_DEFAULT;
+    }
+    DWORD acc = 0u;
+    sz = (DWORD)sizeof(acc);
+    if (g_reg_get_value_w(HKEY_CURRENT_USER, k_subkey, L"AccentColor",
+                          RRF_RT_REG_DWORD, NULL, &acc, &sz) != ERROR_SUCCESS) {
+        return (COLORREF)DWMWA_COLOR_DEFAULT;
+    }
+    // DWM stores AccentColor as 0xAABBGGRR; low 24 bits are already COLORREF (0x00BBGGRR).
+    return (COLORREF)(acc & 0x00FFFFFFu);
+}
+
+static void apply_dwm_border(WinShell *s) {
+    if (!s || s->headless || !s->hwnd || s->is_overlay || s->is_panel || !s->unified_toolbar) return;
+    COLORREF cr = win_dwm_border_color(s->win_active);
+    (void)DwmSetWindowAttribute(s->hwnd, DWMWA_BORDER_COLOR, &cr, sizeof(cr));
+}
+
 static void apply_dwm_attributes(WinShell *s) {
     if (!s || s->headless || !s->hwnd) return;
     BOOL dark = s->theme_light ? FALSE : TRUE;
@@ -1064,15 +1173,300 @@ static void apply_dwm_attributes(WinShell *s) {
         (void)DwmSetWindowAttribute(s->hwnd, DWMWA_BORDER_COLOR, &no_border, sizeof(no_border));
         BOOL no_transitions = TRUE;
         (void)DwmSetWindowAttribute(s->hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &no_transitions, sizeof(no_transitions));
+    } else if (!s->is_panel && (s->unified_toolbar || s->uses_dcomp)) {
+        COLORREF no_caption = (COLORREF)DWMWA_COLOR_NONE;
+        (void)DwmSetWindowAttribute(s->hwnd, DWMWA_CAPTION_COLOR, &no_caption, sizeof(no_caption));
+        // On unified_toolbar windows (WS_CAPTION kept for exact rcWork maximize and Snap Layouts),
+        // extending cyTopHeight (including {-1,-1,-1,-1}) causes DWM to paint its own shifted
+        // caption buttons over transparent Mica. Keeping cyTopHeight = 0 with {0,0,0,1} suppresses
+        // those duplicate buttons while preserving the drop shadow, rounded corners, border color,
+        // and full-client Mica (provided by WS_EX_NOREDIRECTIONBITMAP + DWMWA_SYSTEMBACKDROP_TYPE).
+        MARGINS margins = s->unified_toolbar
+            ? (MARGINS){ 0, 0, 0, 1 }
+            : (MARGINS){ -1, -1, -1, -1 };
+        (void)DwmExtendFrameIntoClientArea(s->hwnd, &margins);
+        apply_dwm_border(s);
     }
 }
 
 static void set_shell_cloaked(WinShell *s, bool cloak) {
     if (!s || s->headless || !s->hwnd || s->cloaked == cloak) return;
+    if (cloak && !s->is_overlay && !s->is_panel) {
+        BOOL no_trans = TRUE;
+        if (SUCCEEDED(DwmSetWindowAttribute(s->hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &no_trans, sizeof(no_trans)))) {
+            s->cloak_disabled_transitions = true;
+        }
+    }
     BOOL val = cloak ? TRUE : FALSE;
     HRESULT hr = DwmSetWindowAttribute(s->hwnd, DWMWA_CLOAK, &val, sizeof(val));
     if (SUCCEEDED(hr) || !cloak) {
         s->cloaked = cloak && SUCCEEDED(hr);
+    }
+    if (s->cloaked) {
+        s->reveal_fail_count = 0u;
+    } else if (s->cloak_disabled_transitions && !s->is_overlay) {
+        BOOL no_trans = FALSE;
+        (void)DwmSetWindowAttribute(s->hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &no_trans, sizeof(no_trans));
+        s->cloak_disabled_transitions = false;
+    }
+}
+
+static void win_adjust_window_rect(const WinShell *s, RECT *rc, DWORD style, DWORD ex_style, UINT dpi) {
+    if (s && s->unified_toolbar) return;
+    (void)AdjustWindowRectExForDpi(rc, style, FALSE, ex_style, dpi);
+}
+
+static inline bool win_is_caption_button(WPARAM ht) {
+    return ht == HTMINBUTTON || ht == HTMAXBUTTON || ht == HTCLOSE;
+}
+
+static LRESULT win_unified_nchittest(const WinShell *s, HWND hwnd, LPARAM lp) {
+    POINT pt = { win_lparam_x(lp), win_lparam_y(lp) };
+    RECT cr = { 0 };
+    if (!GetClientRect(hwnd, &cr) || !ScreenToClient(hwnd, &pt)) return HTNOWHERE;
+    LONG cw = cr.right - cr.left;
+    LONG ch = cr.bottom - cr.top;
+    if (cw <= 0 || ch <= 0) return HTCLIENT;
+    if (pt.x < 0 || pt.y < 0 || pt.x >= cw || pt.y >= ch) return HTNOWHERE;
+
+    if (!IsZoomed(hwnd)) {
+        float dpi_sc = s->scale > 0.0f ? s->scale : 1.0f;
+        LONG bw = (LONG)lroundf(WIN_RESIZE_BORDER_PT * dpi_sc);
+        if (bw < 1) bw = 1;
+        bool left = pt.x < bw;
+        bool right = pt.x >= cw - bw;
+        bool top = pt.y < bw;
+        bool bottom = pt.y >= ch - bw;
+        if (top && left) return HTTOPLEFT;
+        if (top && right) return HTTOPRIGHT;
+        if (bottom && left) return HTBOTTOMLEFT;
+        if (bottom && right) return HTBOTTOMRIGHT;
+        if (left) return HTLEFT;
+        if (right) return HTRIGHT;
+        if (top) return HTTOP;
+        if (bottom) return HTBOTTOM;
+    }
+
+    float es = effective_scale(s);
+    float lx = (float)pt.x / es;
+    float ly = (float)pt.y / es;
+    float ww = (float)cw / es;
+
+    if (ly < WIN_CAPTION_BTN_H) {
+        if (lx >= ww - WIN_CAPTION_BTN_W) return HTCLOSE;
+        if (lx >= ww - 2.0f * WIN_CAPTION_BTN_W) return HTMAXBUTTON;
+        if (lx >= ww - 3.0f * WIN_CAPTION_BTN_W) return HTMINBUTTON;
+    }
+
+    if (ly < s->titlebar_h_pt) {
+        for (uint32_t i = 0u; i < s->titlebar_rect_count; i++) {
+            const WinRectF *r = &s->titlebar_rects[i];
+            if (lx >= r->x && lx < r->x + r->w && ly >= r->y && ly < r->y + r->h) {
+                return HTCLIENT;
+            }
+        }
+        if ((s->titlebar_flags & BLOOD_WIN_TITLEBAR_SYSMENU) != 0u &&
+            lx < WIN_SYSMENU_SIZE_PT && ly < WIN_SYSMENU_SIZE_PT) {
+            return HTSYSMENU;
+        }
+        return HTCAPTION;
+    }
+    return HTCLIENT;
+}
+
+static uint64_t win_caption_frame_cap_bytes(const WinCaptionFrame *cf) {
+    if (!cf) return 0uLL;
+    return (uint64_t)cf->quads_cap * sizeof(QuadInst)
+         + (uint64_t)cf->tris_cap * sizeof(TriInst)
+         + (uint64_t)cf->runs_cap * sizeof(TextRun)
+         + (uint64_t)cf->text_cap
+         + (uint64_t)cf->strokes_cap * sizeof(StrokeInst)
+         + (uint64_t)cf->images_cap * sizeof(ImageInst)
+         + (uint64_t)cf->clips_cap * sizeof(ClipRect);
+}
+
+static void win_caption_frame_free(WinCaptionFrame *cf) {
+    if (!cf) return;
+    free(cf->quads);
+    free(cf->tris);
+    free(cf->runs);
+    free(cf->text);
+    free(cf->strokes);
+    free(cf->images);
+    free(cf->clips);
+    memset(cf, 0, sizeof(*cf));
+}
+
+static void win_replace_window_icons(WinShell *s, HICON new_small, HICON new_big) {
+    if (!s || !s->hwnd) {
+        if (new_small) (void)DestroyIcon(new_small);
+        if (new_big) (void)DestroyIcon(new_big);
+        return;
+    }
+    HICON old_small = s->icon_small;
+    HICON old_big = s->icon_big;
+    s->icon_small = new_small;
+    s->icon_big = new_big;
+    HWND hwnd = s->hwnd;
+    (void)SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)new_small);
+    if (IsWindow(hwnd)) {
+        (void)SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)new_big);
+    }
+    if (old_small) (void)DestroyIcon(old_small);
+    if (old_big) (void)DestroyIcon(old_big);
+}
+
+static int win_clamp_icon_px(int v, int fallback) {
+    if (v <= 0) v = fallback;
+    if (v < 16) v = 16;
+    if (v > 256) v = 256;
+    return v;
+}
+
+static void win_apply_default_window_icon(WinShell *s, UINT dpi) {
+    if (!s || s->headless || !s->hwnd) return;
+    if (dpi < 48u) dpi = 96u;
+    int sm_w = win_clamp_icon_px(GetSystemMetricsForDpi(SM_CXSMICON, dpi), 16);
+    int sm_h = win_clamp_icon_px(GetSystemMetricsForDpi(SM_CYSMICON, dpi), 16);
+    int bg_w = win_clamp_icon_px(GetSystemMetricsForDpi(SM_CXICON, dpi), 32);
+    int bg_h = win_clamp_icon_px(GetSystemMetricsForDpi(SM_CYICON, dpi), 32);
+    HICON new_small = NULL;
+    HICON new_big = NULL;
+    HINSTANCE exe_inst = GetModuleHandleW(NULL);
+    if (exe_inst) {
+        // Omit LR_SHARED so each DPI gets its own sized HICON that we can destroy cleanly.
+        new_small = (HICON)LoadImageW(exe_inst, MAKEINTRESOURCEW(1), IMAGE_ICON, sm_w, sm_h, 0u);
+        new_big = (HICON)LoadImageW(exe_inst, MAKEINTRESOURCEW(1), IMAGE_ICON, bg_w, bg_h, 0u);
+    }
+    if (!new_small && !new_big && !s->icon_small && !s->icon_big) return;
+    win_replace_window_icons(s, new_small, new_big);
+}
+
+static HICON win_create_hicon_from_rgba(const uint8_t *rgba, uint32_t sw, uint32_t sh, int dw, int dh) {
+    if (!rgba || sw == 0u || sh == 0u || dw <= 0 || dh <= 0 || dw > 256 || dh > 256) return NULL;
+    BITMAPINFO bmi;
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = dw;
+    bmi.bmiHeader.biHeight = -dh; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void *bits = NULL;
+    HBITMAP color_bmp = CreateDIBSection(NULL, &bmi, DIB_RGB_COLORS, &bits, NULL, 0u);
+    if (!color_bmp || !bits) {
+        if (color_bmp) (void)DeleteObject(color_bmp);
+        return NULL;
+    }
+
+    // CreateIconIndirect + DrawIconEx expects straight (unpremultiplied) BGRA8 in 32-bpp BI_RGB DIBs.
+    uint8_t *dst = (uint8_t *)bits;
+    if ((uint32_t)dw == sw && (uint32_t)dh == sh) {
+        size_t n = (size_t)sw * (size_t)sh;
+        for (size_t i = 0u; i < n; i++) {
+            uint8_t a = rgba[i * 4u + 3u];
+            dst[i * 4u + 0u] = a ? rgba[i * 4u + 2u] : 0u;
+            dst[i * 4u + 1u] = a ? rgba[i * 4u + 1u] : 0u;
+            dst[i * 4u + 2u] = a ? rgba[i * 4u + 0u] : 0u;
+            dst[i * 4u + 3u] = a;
+        }
+    } else {
+        // Bilinear resample in premultiplied space, then unpremultiply so transparent edges never fringe.
+        for (int y = 0; y < dh; y++) {
+            float fy = (((float)y + 0.5f) * (float)sh / (float)dh) - 0.5f;
+            if (fy < 0.0f) fy = 0.0f;
+            uint32_t y0 = (uint32_t)fy;
+            if (y0 >= sh) y0 = sh - 1u;
+            uint32_t y1 = (y0 + 1u < sh) ? (y0 + 1u) : y0;
+            float wy = fy - (float)y0;
+            if (wy < 0.0f) wy = 0.0f;
+            if (wy > 1.0f) wy = 1.0f;
+            for (int x = 0; x < dw; x++) {
+                float fx = (((float)x + 0.5f) * (float)sw / (float)dw) - 0.5f;
+                if (fx < 0.0f) fx = 0.0f;
+                uint32_t x0 = (uint32_t)fx;
+                if (x0 >= sw) x0 = sw - 1u;
+                uint32_t x1 = (x0 + 1u < sw) ? (x0 + 1u) : x0;
+                float wx = fx - (float)x0;
+                if (wx < 0.0f) wx = 0.0f;
+                if (wx > 1.0f) wx = 1.0f;
+                const uint8_t *p00 = rgba + ((size_t)y0 * sw + x0) * 4u;
+                const uint8_t *p10 = rgba + ((size_t)y0 * sw + x1) * 4u;
+                const uint8_t *p01 = rgba + ((size_t)y1 * sw + x0) * 4u;
+                const uint8_t *p11 = rgba + ((size_t)y1 * sw + x1) * 4u;
+                float w00 = (1.0f - wx) * (1.0f - wy);
+                float w10 = wx * (1.0f - wy);
+                float w01 = (1.0f - wx) * wy;
+                float w11 = wx * wy;
+                float a00 = (float)p00[3] / 255.0f, a10 = (float)p10[3] / 255.0f;
+                float a01 = (float)p01[3] / 255.0f, a11 = (float)p11[3] / 255.0f;
+                float a = w00 * a00 + w10 * a10 + w01 * a01 + w11 * a11;
+                uint8_t *d = dst + ((size_t)y * (size_t)dw + (size_t)x) * 4u;
+                if (a <= 0.5f / 255.0f) {
+                    d[0] = d[1] = d[2] = d[3] = 0u;
+                } else {
+                    float pr = (w00 * p00[0] * a00 + w10 * p10[0] * a10 + w01 * p01[0] * a01 + w11 * p11[0] * a11) / a;
+                    float pg = (w00 * p00[1] * a00 + w10 * p10[1] * a10 + w01 * p01[1] * a01 + w11 * p11[1] * a11) / a;
+                    float pb = (w00 * p00[2] * a00 + w10 * p10[2] * a10 + w01 * p01[2] * a01 + w11 * p11[2] * a11) / a;
+                    d[0] = (uint8_t)lroundf(fminf(fmaxf(pb, 0.0f), 255.0f));
+                    d[1] = (uint8_t)lroundf(fminf(fmaxf(pg, 0.0f), 255.0f));
+                    d[2] = (uint8_t)lroundf(fminf(fmaxf(pr, 0.0f), 255.0f));
+                    d[3] = (uint8_t)lroundf(fminf(fmaxf(a * 255.0f, 0.0f), 255.0f));
+                }
+            }
+        }
+    }
+    (void)GdiFlush();
+
+    // CreateBitmap 1-bpp scanlines are 16-bit WORD-aligned.
+    size_t mask_stride = (size_t)(((dw + 15) / 16) * 2);
+    uint8_t *mask = (uint8_t *)calloc(mask_stride * (size_t)dh, 1u);
+    HICON icon = NULL;
+    if (mask) {
+        // Mark alpha-0 pixels in the AND mask so an all-transparent 32-bpp icon (where
+        // Windows ignores the alpha channel) stays transparent instead of opaque black.
+        for (int y = 0; y < dh; y++) {
+            for (int x = 0; x < dw; x++) {
+                if (dst[((size_t)y * (size_t)dw + (size_t)x) * 4u + 3u] == 0u) {
+                    mask[(size_t)y * mask_stride + (size_t)(x >> 3)] |= (uint8_t)(0x80u >> (x & 7));
+                }
+            }
+        }
+        HBITMAP mask_bmp = CreateBitmap(dw, dh, 1u, 1u, mask);
+        free(mask);
+        if (mask_bmp) {
+            ICONINFO ii;
+            memset(&ii, 0, sizeof(ii));
+            ii.fIcon = TRUE;
+            ii.hbmMask = mask_bmp;
+            ii.hbmColor = color_bmp;
+            icon = CreateIconIndirect(&ii);
+            (void)DeleteObject(mask_bmp);
+        }
+    }
+    (void)DeleteObject(color_bmp);
+    return icon;
+}
+
+static void win_redraw_caption(WinShell *s);
+static void win_notify_caption_change(WinShell *s);
+
+static void win_set_active_state(WinShell *s, bool active, bool resync_dwm) {
+    if (!s) return;
+    bool changed = (s->win_active != active);
+    s->win_active = active;
+    if (!active && (s->nc_hover != 0 || s->nc_pressed != 0)) {
+        s->nc_hover = 0;
+        s->nc_pressed = 0;
+        changed = true;
+    }
+    if (s->unified_toolbar && !s->is_overlay && !s->is_panel) {
+        if (changed || resync_dwm) {
+            if (active) apply_dwm_attributes(s);
+            else apply_dwm_border(s);
+        }
+        if (changed) win_notify_caption_change(s);
     }
 }
 
@@ -1277,6 +1671,9 @@ static uint64_t toggle_fullscreen_shell(WinShell *s) {
         );
         if (ui_shell_core_is_closing(&s->core) || !s->hwnd) return 0uLL;
         s->fullscreen = true;
+        s->nc_hover = 0;
+        s->nc_pressed = 0;
+        s->cap_frame.valid = false;
     } else {
         SetWindowLongPtrW(s->hwnd, GWL_STYLE, (LONG_PTR)s->saved_style);
         if (ui_shell_core_is_closing(&s->core) || !s->hwnd) return 0uLL;
@@ -1288,12 +1685,16 @@ static uint64_t toggle_fullscreen_shell(WinShell *s) {
         );
         if (ui_shell_core_is_closing(&s->core) || !s->hwnd) return 0uLL;
         s->fullscreen = false;
+        s->nc_hover = 0;
+        s->nc_pressed = 0;
+        s->cap_frame.valid = false;
     }
     return 1uLL;
 }
 
 static void resize_gpu_for_shell(WinShell *s) {
     if (!s || !s->gpu) return;
+    s->cap_frame.valid = false;
     (void)ui_gpu_resize(s->gpu, s->w_pt, s->h_pt, effective_scale(s));
     (void)sync_dcomp_swapchain(s);
 }
@@ -1310,7 +1711,7 @@ static void resize_hwnd_for_shell(WinShell *s) {
     DWORD ex_style = (DWORD)GetWindowLongPtrW(s->hwnd, GWL_EXSTYLE);
     UINT dpi = GetDpiForWindow(s->hwnd);
     if (dpi < 48u) dpi = 96u;
-    (void)AdjustWindowRectExForDpi(&rc, style, FALSE, ex_style, dpi);
+    win_adjust_window_rect(s, &rc, style, ex_style, dpi);
     s->resizing_programmatic_depth++;
     SetWindowPos(s->hwnd, NULL, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     if (s->resizing_programmatic_depth > 0u) s->resizing_programmatic_depth--;
@@ -1397,9 +1798,169 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             }
             return 0;
 
+        case WM_NCCALCSIZE:
+            if (s->unified_toolbar) {
+                RECT *client = (wp == TRUE)
+                    ? (lp ? &((NCCALCSIZE_PARAMS *)lp)->rgrc[0] : NULL)
+                    : (RECT *)lp;
+                // Check WS_THICKFRAME (stripped on fullscreen enter, restored before SetWindowPlacement
+                // and SWP_FRAMECHANGED on exit) rather than s->fullscreen so exiting fullscreen back
+                // to a maximized window still applies the maximized frame inset.
+                if (client && IsZoomed(hwnd) &&
+                    (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_THICKFRAME) != 0) {
+                    UINT dpi = GetDpiForWindow(hwnd);
+                    if (dpi < 48u) dpi = 96u;
+                    int pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    int bx = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + pad;
+                    int by = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + pad;
+                    client->left += bx;
+                    client->right -= bx;
+                    client->top += by;
+                    client->bottom -= by;
+                }
+                return 0;
+            }
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+
+        case WM_NCPAINT:
+            if (s->unified_toolbar) return 0;
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+
+        case WM_NCACTIVATE:
+            if (s->unified_toolbar) {
+                // WM_NCACTIVATE carries the true desktop-wide caption activation state (even when
+                // ShowWindow activates a background thread's window while another app is foreground).
+                win_set_active_state(s, wp != FALSE, false);
+                // Passing (LPARAM)-1 prevents DefWindowProcW from repainting the non-client frame.
+                return def_window_proc_unborrowed(&wb, hwnd, msg, wp, (LPARAM)-1);
+            }
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+
+        case WM_SETTEXT:
+        case WM_SETICON:
+            if (s->unified_toolbar) {
+                LONG_PTR st = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                if ((st & WS_VISIBLE) != 0) {
+                    // Temporarily clear WS_VISIBLE so DefWindowProcW skips classic caption redraw.
+                    (void)SetWindowLongPtrW(hwnd, GWL_STYLE, st & ~(LONG_PTR)WS_VISIBLE);
+                    LRESULT r = def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+                    if (IsWindow(hwnd)) {
+                        LONG_PTR cur = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                        (void)SetWindowLongPtrW(hwnd, GWL_STYLE, cur | (LONG_PTR)WS_VISIBLE);
+                    }
+                    return r;
+                }
+            }
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+
+        case WM_ERASEBKGND:
+            if (!s->uses_dcomp) return 1;
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+
         case WM_NCHITTEST:
             if ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT) != 0) {
                 return HTTRANSPARENT;
+            }
+            if (s->unified_toolbar && !s->fullscreen) {
+                return win_unified_nchittest(s, hwnd, lp);
+            }
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+
+        case WM_NCLBUTTONDOWN:
+            if (s->unified_toolbar && !s->fullscreen) {
+                if (win_is_caption_button(wp)) {
+                    if (s->nc_pressed != (int)wp || s->nc_hover != (int)wp) {
+                        s->nc_pressed = (int)wp;
+                        s->nc_hover = (int)wp;
+                        win_notify_caption_change(s);
+                    }
+                    return 0;
+                }
+                if (s->nc_pressed != 0) {
+                    s->nc_pressed = 0;
+                    win_notify_caption_change(s);
+                }
+            }
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+
+        case WM_NCLBUTTONUP:
+            if (s->unified_toolbar && !s->fullscreen) {
+                if (win_is_caption_button(wp)) {
+                    int pressed = s->nc_pressed;
+                    s->nc_pressed = 0;
+                    bool matched = (pressed == (int)wp);
+                    if (matched && (wp == HTMINBUTTON || wp == HTMAXBUTTON)) {
+                        // The window moves away from the pointer without always sending WM_NCMOUSELEAVE.
+                        s->nc_hover = 0;
+                    }
+                    if (pressed != 0) win_notify_caption_change(s);
+                    if (matched) {
+                        if (wp == HTMINBUTTON) {
+                            (void)PostMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+                        } else if (wp == HTMAXBUTTON) {
+                            WPARAM sc = IsZoomed(hwnd) ? SC_RESTORE : SC_MAXIMIZE;
+                            (void)PostMessageW(hwnd, WM_SYSCOMMAND, sc, 0);
+                        } else {
+                            (void)PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                        }
+                    }
+                    return 0;
+                }
+                if (s->nc_pressed != 0) {
+                    s->nc_pressed = 0;
+                    win_notify_caption_change(s);
+                }
+            }
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+
+        case WM_NCLBUTTONDBLCLK:
+            if (s->unified_toolbar && !s->fullscreen) {
+                if (wp == HTSYSMENU) {
+                    (void)PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    return 0;
+                }
+                if (win_is_caption_button(wp)) {
+                    if (s->nc_pressed != (int)wp || s->nc_hover != (int)wp) {
+                        s->nc_pressed = (int)wp;
+                        s->nc_hover = (int)wp;
+                        win_notify_caption_change(s);
+                    }
+                    return 0;
+                }
+            }
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+
+        case WM_NCMOUSEMOVE:
+            if (s->unified_toolbar && !s->fullscreen) {
+                if (!s->nc_mouse_tracked) {
+                    TRACKMOUSEEVENT tme = {
+                        .cbSize = sizeof(TRACKMOUSEEVENT),
+                        .dwFlags = TME_LEAVE | TME_NONCLIENT,
+                        .hwndTrack = hwnd,
+                        .dwHoverTime = HOVER_DEFAULT,
+                    };
+                    if (TrackMouseEvent(&tme)) s->nc_mouse_tracked = true;
+                }
+                int nh = win_is_caption_button(wp) ? (int)wp : 0;
+                bool changed = (nh != s->nc_hover);
+                s->nc_hover = nh;
+                if (s->nc_pressed != 0 && s->nc_pressed != nh) {
+                    s->nc_pressed = 0;
+                    changed = true;
+                }
+                if (changed) win_notify_caption_change(s);
+            }
+            // Forward to DefWindowProcW so Windows 11 opens Snap Layouts on HTMAXBUTTON hover.
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+
+        case WM_NCMOUSELEAVE:
+            if (s->unified_toolbar) {
+                s->nc_mouse_tracked = false;
+                if (s->nc_hover != 0 || s->nc_pressed != 0) {
+                    s->nc_hover = 0;
+                    s->nc_pressed = 0;
+                    win_notify_caption_change(s);
+                }
             }
             return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
 
@@ -1454,9 +2015,15 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
 
         case WM_GETMINMAXINFO: {
-            if (s->min_w_pt > 0.0f || s->min_h_pt > 0.0f) {
-                MINMAXINFO *mmi = (MINMAXINFO *)lp;
-                float es = effective_scale(s);
+            MINMAXINFO *mmi = (MINMAXINFO *)lp;
+            if (mmi && (s->min_w_pt > 0.0f || s->min_h_pt > 0.0f)) {
+                // During a cross-DPI blood_ui_set_panel_origin SetWindowPos, WM_GETMINMAXINFO
+                // arrives before WM_DPICHANGED; use the target monitor's DPI scale so moving
+                // from e.g. 200% to 100% does not clamp the new rect to the old 200% minimum.
+                bool use_pending = s->pending_dpi_scale > 0.0f;
+                float dpi_sc = use_pending ? s->pending_dpi_scale : (s->scale > 0.0f ? s->scale : 1.0f);
+                float es = dpi_sc * ui_scale_of(s);
+                if (es < 0.5f) es = 0.5f;
                 RECT rc = {
                     0, 0,
                     (LONG)llround((double)s->min_w_pt * (double)es),
@@ -1464,9 +2031,15 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 };
                 DWORD style = (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE);
                 DWORD ex_style = (DWORD)GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                UINT dpi = GetDpiForWindow(hwnd);
-                if (dpi < 48u) dpi = 96u;
-                (void)AdjustWindowRectExForDpi(&rc, style, FALSE, ex_style, dpi);
+                UINT dpi = 96u;
+                if (use_pending) {
+                    long pdpi = lroundf(s->pending_dpi_scale * 96.0f);
+                    dpi = pdpi >= 48L ? (UINT)pdpi : 96u;
+                } else {
+                    dpi = GetDpiForWindow(hwnd);
+                    if (dpi < 48u) dpi = 96u;
+                }
+                win_adjust_window_rect(s, &rc, style, ex_style, dpi);
                 if (s->min_w_pt > 0.0f) mmi->ptMinTrackSize.x = rc.right - rc.left;
                 if (s->min_h_pt > 0.0f) mmi->ptMinTrackSize.y = rc.bottom - rc.top;
                 return 0;
@@ -1480,6 +2053,10 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             AcquireSRWLockShared(&s->a11y_mu);
             if (s->a11y) ui_win_a11y_set_scale(s->a11y, s->scale, ui_scale_of(s));
             ReleaseSRWLockShared(&s->a11y_mu);
+            if (!s->has_custom_icon && new_dpi >= 48u) {
+                win_apply_default_window_icon(s, new_dpi);
+                if (!win_shell_alive(s)) return 0;
+            }
             if (s->suppress_dpi_suggested) return 0;
             const RECT *suggested = (const RECT *)lp;
             if (suggested) {
@@ -1515,6 +2092,10 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         }
 
         case WM_SIZE: {
+            if (s->unified_toolbar && (wp == SIZE_MINIMIZED || wp == SIZE_MAXIMIZED || wp == SIZE_RESTORED)) {
+                s->nc_pressed = 0;
+                s->nc_hover = 0;
+            }
             if (wp == SIZE_MINIMIZED) return 0;
             uint32_t px_w = (uint32_t)LOWORD(lp);
             uint32_t px_h = (uint32_t)HIWORD(lp);
@@ -1570,6 +2151,22 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             }
             return 0;
 
+        case WM_DWMCOLORIZATIONCOLORCHANGED:
+            apply_dwm_border(s);
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+
+        case WM_ACTIVATE: {
+            if (LOWORD(wp) == WA_INACTIVE) {
+                win_set_active_state(s, false, true);
+            } else {
+                // Avoid marking a background window active when ShowWindow sends WM_NCACTIVATE(FALSE)
+                // followed by thread-local WM_ACTIVATE(WA_ACTIVE) while another window is foreground.
+                bool active = (GetForegroundWindow() == hwnd) || s->win_active;
+                win_set_active_state(s, active, true);
+            }
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+        }
+
         case WM_SETFOCUS:
             if (!s->focused) {
                 s->focused = true;
@@ -1591,6 +2188,11 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         }
 
         case WM_MOUSEMOVE: {
+            if (s->unified_toolbar && (s->nc_hover != 0 || s->nc_pressed != 0)) {
+                s->nc_hover = 0;
+                s->nc_pressed = 0;
+                win_notify_caption_change(s);
+            }
             track_mouse_leave(s, hwnd);
             float es = effective_scale(s);
             double x_pt = (double)win_lparam_x(lp) / (double)es;
@@ -1625,6 +2227,11 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
         case WM_CANCELMODE:
             s->buttons_down = 0u;
+            if (s->unified_toolbar && (s->nc_hover != 0 || s->nc_pressed != 0)) {
+                s->nc_hover = 0;
+                s->nc_pressed = 0;
+                win_notify_caption_change(s);
+            }
             if (GetCapture() == hwnd) ReleaseCapture();
             return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
 
@@ -2246,7 +2853,15 @@ static bool init_windowed_surface(WinShell *s) {
     int tn = MultiByteToWideChar(CP_UTF8, 0u, s->title, -1, wtitle, 255);
     if (tn <= 0) wcscpy_s(wtitle, 256u, L"Blood UI");
 
-    DWORD style = s->is_panel ? (DWORD)WS_POPUP : (DWORD)WS_OVERLAPPEDWINDOW;
+    // Keep WS_OVERLAPPEDWINDOW (including WS_CAPTION, which CreateWindowExW adds to WS_OVERLAPPED
+    // anyway): stripping WS_CAPTION after creation makes SW_MAXIMIZE cover the taskbar and drop
+    // 1 px of frame inset on Windows 11. WM_NCCALCSIZE, WM_NCPAINT, WM_NCACTIVATE, cyTopHeight = 0
+    // frame margins, and the WM_SETTEXT/WM_SETICON WS_VISIBLE guard suppress native caption paint.
+    DWORD style = s->is_panel
+        ? (DWORD)WS_POPUP
+        : (s->unified_toolbar
+            ? (DWORD)(WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN)
+            : (DWORD)WS_OVERLAPPEDWINDOW);
     DWORD ex_base = 0u;
     if (win_shell_non_activating(s)) ex_base |= WS_EX_NOACTIVATE;
     if (s->ignores_mouse) ex_base |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
@@ -2283,7 +2898,7 @@ static bool init_windowed_surface(WinShell *s) {
         DWORD ex_style = ex_base | (use_dcomp ? (DWORD)WS_EX_NOREDIRECTIONBITMAP : 0u);
 
         RECT wr = { 0, 0, (LONG)s->w_pt, (LONG)s->h_pt };
-        (void)AdjustWindowRectExForDpi(&wr, style, FALSE, ex_style, 96u);
+        win_adjust_window_rect(s, &wr, style, ex_style, 96u);
         int init_x = have_init_work ? (int)init_work.left : CW_USEDEFAULT;
         int init_y = have_init_work ? (int)init_work.top : CW_USEDEFAULT;
         tl_win_creating_hwnd = NULL;
@@ -2312,17 +2927,18 @@ static bool init_windowed_surface(WinShell *s) {
 
         UINT dpi = GetDpiForWindow(hwnd);
         s->scale = dpi >= 48u ? (float)dpi / 96.0f : 1.0f;
-        if (dpi != 96u || have_init_work) {
+        if (dpi != 96u || have_init_work || s->unified_toolbar) {
             RECT dr = {
                 0, 0,
                 (LONG)llround((double)s->w_pt * (double)s->scale),
                 (LONG)llround((double)s->h_pt * (double)s->scale),
             };
-            (void)AdjustWindowRectExForDpi(&dr, style, FALSE, ex_style, dpi >= 48u ? dpi : 96u);
+            win_adjust_window_rect(s, &dr, style, ex_style, dpi >= 48u ? dpi : 96u);
             int dw = (int)(dr.right - dr.left);
             int dh = (int)(dr.bottom - dr.top);
             int dx = 0, dy = 0;
             UINT swp_flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            if (s->unified_toolbar) swp_flags |= SWP_FRAMECHANGED;
             if (dpi == 96u) swp_flags |= SWP_NOSIZE;
             if (have_init_work) {
                 int64_t ww = (int64_t)init_work.right - (int64_t)init_work.left;
@@ -2342,7 +2958,7 @@ static bool init_windowed_surface(WinShell *s) {
             } else {
                 swp_flags |= SWP_NOMOVE;
             }
-            if ((swp_flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE)) {
+            if (s->unified_toolbar || (swp_flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE)) {
                 s->resizing_programmatic_depth++;
                 SetWindowPos(hwnd, NULL, dx, dy, dw, dh, swp_flags);
                 if (s->resizing_programmatic_depth > 0u) s->resizing_programmatic_depth--;
@@ -2353,8 +2969,13 @@ static bool init_windowed_surface(WinShell *s) {
             tl_win_creating_hwnd = NULL;
             break;
         }
-
-        apply_dwm_attributes(s);
+        if (dpi >= 48u && dpi != GetDpiForSystem()) {
+            win_apply_default_window_icon(s, dpi);
+            if (!win_shell_alive(s)) {
+                tl_win_creating_hwnd = NULL;
+                break;
+            }
+        }
 
         if (use_dcomp) {
             BloodDCompTarget *target = NULL;
@@ -2379,6 +3000,7 @@ static bool init_windowed_surface(WinShell *s) {
                     s->uses_dcomp = true;
                     dcomp_dev = NULL;
                     if (sync_dcomp_swapchain(s)) {
+                        apply_dwm_attributes(s);
                         return true;
                     }
                     ui_gpu_destroy(s->gpu);
@@ -2407,6 +3029,7 @@ static bool init_windowed_surface(WinShell *s) {
             if (gpu) {
                 s->gpu = gpu;
                 if (dcomp_dev) (void)dcomp_dev->lpVtbl->Release(dcomp_dev);
+                apply_dwm_attributes(s);
                 return true;
             }
             tl_win_creating_hwnd = NULL;
@@ -2477,6 +3100,15 @@ static void destroy_shell(WinShell *s, bool save_png) {
         win_wndclass_release();
     }
 
+    if (s->icon_small) {
+        (void)DestroyIcon(s->icon_small);
+        s->icon_small = NULL;
+    }
+    if (s->icon_big) {
+        (void)DestroyIcon(s->icon_big);
+        s->icon_big = NULL;
+    }
+
     if (s->hires_timer) {
         CloseHandle(s->hires_timer);
         s->hires_timer = NULL;
@@ -2492,6 +3124,8 @@ static void destroy_shell(WinShell *s, bool save_png) {
         s->com_init = false;
     }
 
+    free(s->titlebar_rects);
+    win_caption_frame_free(&s->cap_frame);
     free(s->icon_runs);
     free(s->icon_text);
     free(s->icon_clips);
@@ -2631,8 +3265,8 @@ uint32_t blood_win_set_window_opacity(void *hwnd, float alpha) {
         if (alpha >= 1.0f) {
             if (s->dcomp_effect_attached) {
                 if (FAILED(s->dcomp_visual->lpVtbl->SetEffect(s->dcomp_visual, NULL))) return 0u;
-                s->dcomp_effect_attached = false;
                 if (FAILED(s->dcomp_dev->lpVtbl->Commit(s->dcomp_dev))) return 0u;
+                s->dcomp_effect_attached = false;
             }
             s->opacity = 1.0f;
             return 1u;
@@ -2667,6 +3301,96 @@ uint32_t blood_win_set_window_opacity(void *hwnd, float alpha) {
     BYTE b_alpha = (BYTE)llround((double)alpha * 255.0);
     if (!SetLayeredWindowAttributes(s->hwnd, 0u, b_alpha, LWA_ALPHA)) return 0u;
     s->opacity = alpha;
+    return 1u;
+}
+
+uint32_t blood_win_set_titlebar(
+    void *hwnd, float height_pt, uint32_t flags,
+    const float *client_rects_xywh, uint32_t rect_count
+) {
+    const uint32_t known_flags = BLOOD_WIN_TITLEBAR_CUSTOM_BUTTONS | BLOOD_WIN_TITLEBAR_SYSMENU;
+    if (!hwnd || !isfinite(height_pt) || height_pt < 0.0f || height_pt > 16384.0f) return 0u;
+    if ((flags & ~known_flags) != 0u) return 0u;
+    if (rect_count > BLOOD_WIN_TITLEBAR_MAX_RECTS) return 0u;
+    if (rect_count > 0u && !client_rects_xywh) return 0u;
+
+    uint32_t keep = 0u;
+    for (uint32_t i = 0u; i < rect_count; i++) {
+        const float *r = client_rects_xywh + (size_t)i * 4u;
+        if (!isfinite(r[0]) || !isfinite(r[1]) || !isfinite(r[2]) || !isfinite(r[3])) return 0u;
+        if (r[2] < 0.0f || r[3] < 0.0f) return 0u;
+        if (r[2] > 0.0f && r[3] > 0.0f) keep++;
+    }
+
+    UiHostBorrow wb __attribute__((cleanup(ui_host_borrow_end))) = { &g_shells, 0uLL, NULL };
+    WinShell *s = borrow_shell_for_hwnd((HWND)hwnd, &wb.handle);
+    wb.ptr = s;
+    if (!s || s->headless || !s->hwnd || ui_shell_core_is_closing(&s->core)) return 0u;
+    if (s->owner_tid != GetCurrentThreadId() || !s->unified_toolbar) return 0u;
+
+    WinRectF *copy = NULL;
+    if (keep > 0u) {
+        copy = (WinRectF *)malloc((size_t)keep * sizeof(WinRectF));
+        if (!copy) return 0u;
+        uint32_t dst = 0u;
+        for (uint32_t i = 0u; i < rect_count; i++) {
+            const float *r = client_rects_xywh + (size_t)i * 4u;
+            if (r[2] > 0.0f && r[3] > 0.0f) {
+                copy[dst++] = (WinRectF){ r[0], r[1], r[2], r[3] };
+            }
+        }
+    }
+
+    bool custom_changed = ((s->titlebar_flags ^ flags) & BLOOD_WIN_TITLEBAR_CUSTOM_BUTTONS) != 0u;
+    free(s->titlebar_rects);
+    s->titlebar_rects = copy;
+    s->titlebar_rect_count = keep;
+    s->titlebar_h_pt = height_pt;
+    s->titlebar_flags = flags;
+    if (custom_changed) {
+        win_notify_caption_change(s);
+        if ((flags & BLOOD_WIN_TITLEBAR_CUSTOM_BUTTONS) != 0u) {
+            s->cap_frame.valid = false;
+        }
+    }
+    return 1u;
+}
+
+uint32_t blood_win_set_window_icon(void *hwnd, const uint8_t *rgba, uint32_t w, uint32_t h) {
+    if (!hwnd) return 0u;
+    if (!rgba) {
+        if (w != 0u || h != 0u) return 0u;
+    } else if (w == 0u || h == 0u || w > 1024u || h > 1024u) {
+        return 0u;
+    }
+
+    UiHostBorrow wb __attribute__((cleanup(ui_host_borrow_end))) = { &g_shells, 0uLL, NULL };
+    WinShell *s = borrow_shell_for_hwnd((HWND)hwnd, &wb.handle);
+    wb.ptr = s;
+    if (!s || s->headless || !s->hwnd || ui_shell_core_is_closing(&s->core)) return 0u;
+    if (s->owner_tid != GetCurrentThreadId()) return 0u;
+
+    UINT dpi = GetDpiForWindow(s->hwnd);
+    if (dpi < 48u) dpi = 96u;
+    if (!rgba) {
+        s->has_custom_icon = false;
+        win_apply_default_window_icon(s, dpi);
+        return 1u;
+    }
+
+    int sm_w = win_clamp_icon_px(GetSystemMetricsForDpi(SM_CXSMICON, dpi), 16);
+    int sm_h = win_clamp_icon_px(GetSystemMetricsForDpi(SM_CYSMICON, dpi), 16);
+    int bg_w = win_clamp_icon_px(GetSystemMetricsForDpi(SM_CXICON, dpi), 32);
+    int bg_h = win_clamp_icon_px(GetSystemMetricsForDpi(SM_CYICON, dpi), 32);
+    HICON new_small = win_create_hicon_from_rgba(rgba, w, h, sm_w, sm_h);
+    HICON new_big = win_create_hicon_from_rgba(rgba, w, h, bg_w, bg_h);
+    if (!new_small || !new_big) {
+        if (new_small) (void)DestroyIcon(new_small);
+        if (new_big) (void)DestroyIcon(new_big);
+        return 0u;
+    }
+    s->has_custom_icon = true;
+    win_replace_window_icons(s, new_small, new_big);
     return 1u;
 }
 
@@ -2774,6 +3498,8 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
     s->hidden = (kind & UI_WINDOW_START_HIDDEN) != 0uLL;
     s->is_overlay = (base_kind == UI_WINDOW_OVERLAY_HUD);
     s->is_panel = (base_kind == UI_WINDOW_FLOATING_PANEL) || s->is_overlay;
+    s->unified_toolbar = ((kind & UI_WINDOW_UNIFIED_TOOLBAR) != 0uLL) && !s->is_panel && !s->is_overlay;
+    s->titlebar_h_pt = BLOOD_WIN_TITLEBAR_DEFAULT_HEIGHT_PT;
     s->no_key = ((kind & UI_WINDOW_NO_KEY) != 0uLL) || s->is_overlay;
     s->activating = ((kind & UI_WINDOW_ACTIVATING) != 0uLL) && !s->no_key;
     s->ignores_mouse = (kind & UI_WINDOW_IGNORES_MOUSE) != 0uLL;
@@ -2986,6 +3712,9 @@ uint64_t blood_ui_adopt(uint64_t host) {
     }
     if (s->headless) s->custom_headless = true;
     s->buttons_down = 0u;
+    s->nc_hover = 0;
+    s->nc_pressed = 0;
+    s->cap_frame.valid = false;
     HWND adopt_hwnd = s->headless ? NULL : s->hwnd;
     s->pending_high_surrogate = 0u;
     s->consumed_keys = 0u;
@@ -3048,6 +3777,9 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
         s->hidden = true;
         s->animating = false;
         s->pending_activate = false;
+        s->nc_hover = 0;
+        s->nc_pressed = 0;
+        s->nc_mouse_tracked = false;
         HWND hide_hwnd = s->hwnd;
         if (GetCapture() == hide_hwnd) ReleaseCapture();
         if (!win_shell_alive(s)) return 0uLL;
@@ -3119,6 +3851,10 @@ uint64_t blood_ui_set_theme(uint64_t host, uint64_t light) {
     if (!s->hwnd) return 0uLL;
     BOOL dark = s->theme_light ? FALSE : TRUE;
     HRESULT hr = DwmSetWindowAttribute(s->hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+    if (s->unified_toolbar) {
+        apply_dwm_border(s);
+        win_notify_caption_change(s);
+    }
     return SUCCEEDED(hr) ? 1uLL : 0uLL;
 }
 
@@ -4058,6 +4794,267 @@ static void win_lower_icons(
     }
 }
 
+static void win_stamp_caption_buttons(
+    const WinShell *s, WinCaptionFrame *cf,
+    uint32_t *out_extra_q, uint32_t *out_extra_r, size_t *out_extra_t
+) {
+    *out_extra_q = 0u;
+    *out_extra_r = 0u;
+    *out_extra_t = 0u;
+    if (!s || !cf || !s->gpu || s->w_pt == 0u || s->h_pt == 0u) return;
+
+    const UiText *txt = ui_gpu_text(s->gpu);
+    bool has_icon_face = ui_text_has_icon_face(txt);
+    bool zoomed = (s->hwnd != NULL && IsZoomed(s->hwnd) != FALSE);
+    bool active = s->win_active || s->pending_activate;
+    bool light = s->theme_light;
+    float ww = (float)s->w_pt;
+
+    static const int k_hts[3] = { HTMINBUTTON, HTMAXBUTTON, HTCLOSE };
+    const uint32_t cps[3] = { 0xE921u, zoomed ? 0xE923u : 0xE922u, 0xE8BBu };
+    // Segoe Fluent Icons: E921 ChromeMinimize, E922 ChromeMaximize, E923 ChromeRestore, E8BB ChromeClose.
+    const char *fluent[3] = {
+        "\xEE\xA4\xA1",
+        zoomed ? "\xEE\xA4\xA3" : "\xEE\xA4\xA2",
+        "\xEE\xA2\xBB",
+    };
+    // Fallback glyphs when no icon font is installed: U+2212 minus, U+25A1/U+25A3 square, U+00D7 multiply.
+    const char *fallback[3] = {
+        "\xE2\x88\x92",
+        zoomed ? "\xE2\x96\xA3" : "\xE2\x96\xA1",
+        "\xC3\x97",
+    };
+
+    uint32_t eq = 0u;
+    uint32_t er = 0u;
+    size_t et = 0u;
+    const uint32_t band = UI_MAX_DRAW_BAND;
+    const uint32_t no_clip = UI_NO_CLIP;
+
+    for (uint32_t i = 0u; i < 3u; i++) {
+        float bx = ww - (float)(3u - i) * WIN_CAPTION_BTN_W;
+        if (bx + WIN_CAPTION_BTN_W <= 0.0f) continue;
+        int ht = k_hts[i];
+        bool is_close = (ht == HTCLOSE);
+        bool pressed = (s->nc_pressed == ht);
+        bool hovered = (s->nc_hover == ht) || pressed;
+
+        if (hovered) {
+            QuadInst q;
+            memset(&q, 0, sizeof(q));
+            q.rect = (blood_f32x4){ bx, 0.0f, WIN_CAPTION_BTN_W, WIN_CAPTION_BTN_H };
+            q.flags = UI_FLAG_OVERLAY | (band << UI_FLAG_DRAW_BAND_SHIFT);
+            if (is_close) {
+                // Windows 11 close hover #C42B1C (90% alpha when pressed), linear premultiplied.
+                float a = pressed ? 0.90f : 1.0f;
+                q.fill = ui_f16x4(
+                    ui_win_srgb_to_lin(0xC4u) * a,
+                    ui_win_srgb_to_lin(0x2Bu) * a,
+                    ui_win_srgb_to_lin(0x1Cu) * a,
+                    a
+                );
+            } else if (light) {
+                float a = pressed ? 0.04f : 0.06f;
+                q.fill = ui_f16x4(0.0f, 0.0f, 0.0f, a);
+            } else {
+                // Neutral mid-dark tint keeps hover contrast consistent across both linear-blended
+                // opaque sheets and gamma-premultiplied DirectComposition over transparent Mica.
+                float a = pressed ? 0.13f : 0.22f;
+                float g = ui_win_srgb_to_lin(80u) * a;
+                q.fill = ui_f16x4(g, g, g, a);
+            }
+            cf->quads[cf->qn + eq++] = q;
+        }
+
+        bool use_fluent = has_icon_face && ui_text_has_icon_glyph(txt, cps[i]);
+        const char *glyph = use_fluent ? fluent[i] : fallback[i];
+        size_t gl = strlen(glyph);
+        if (et + gl > 16u) continue;
+        memcpy(cf->text + cf->tlen + et, glyph, gl);
+
+        TextRun tr;
+        memset(&tr, 0, sizeof(tr));
+        // 16 pt tall box centered in the 32 pt button stays <= 2.2 * 10 pt so text_win.c uses
+        // single-line emit_line centered on font ascent/descent rather than wrapping.
+        tr.rect = (blood_f32x4){ bx, (WIN_CAPTION_BTN_H - 16.0f) * 0.5f, WIN_CAPTION_BTN_W, 16.0f };
+        tr.byte_off = (uint32_t)(cf->tlen + et);
+        tr.byte_len = (uint32_t)gl;
+        tr.size_milli = win_pack_size_milli(WIN_CAPTION_GLYPH_PT);
+        tr.face = use_fluent ? (uint8_t)UI_FACE_ICON : 0u;
+        bool on_light = light && !(is_close && hovered);
+        tr.align = (uint8_t)(1u | UI_RUN_OVERLAY | UI_RUN_CLIP_INDEX | UI_RUN_BANDED |
+                             (on_light ? UI_RUN_ON_LIGHT : UI_RUN_ON_DARK));
+        memcpy(&tr.clip, &no_clip, sizeof(no_clip));
+        memcpy((uint8_t *)&tr.clip + sizeof(uint32_t), &band, sizeof(band));
+
+        if (is_close && hovered) {
+            tr.rgba[0] = 255u; tr.rgba[1] = 255u; tr.rgba[2] = 255u;
+            tr.rgba[3] = pressed ? 190u : 255u;
+        } else if (light) {
+            tr.rgba[0] = 26u; tr.rgba[1] = 26u; tr.rgba[2] = 26u;
+            tr.rgba[3] = pressed ? 170u : ((active || hovered) ? 255u : 110u);
+        } else {
+            tr.rgba[0] = 255u; tr.rgba[1] = 255u; tr.rgba[2] = 255u;
+            tr.rgba[3] = pressed ? 196u : ((active || hovered) ? 255u : 110u);
+        }
+        cf->runs[cf->rn + er++] = tr;
+        et += gl;
+    }
+
+    *out_extra_q = eq;
+    *out_extra_r = er;
+    *out_extra_t = et;
+}
+
+static void *win_copy_caption_slice(void *dst, size_t *cap, const void *src, uint32_t n, size_t elem, bool *ok) {
+    if (!src || n == 0u) return dst;
+    void *buf = win_ensure_buf(dst, cap, (size_t)n, elem);
+    if (!buf) { *ok = false; return dst; }
+    memcpy(buf, src, (size_t)n * elem);
+    return buf;
+}
+
+static void win_prepare_caption_frame(
+    WinShell *s,
+    const QuadInst **eff_quads, uint32_t *eff_qn,
+    const TriInst *eff_tris, uint32_t eff_tn,
+    const TextRun **eff_runs, uint32_t *eff_rn,
+    const uint8_t **eff_text, uint64_t *eff_tlen,
+    const StrokeInst *eff_strokes, uint32_t eff_sn,
+    const ImageInst *eff_images, uint32_t eff_in,
+    const ClipRect *eff_clips, uint32_t eff_cn,
+    uint32_t ic_prefix, float sidebar_w_pt, uint64_t flags,
+    bool retain_for_replay
+) {
+    WinCaptionFrame *cf = &s->cap_frame;
+    cf->valid = false;
+
+    uint32_t qn = (*eff_quads && *eff_qn > 0u) ? *eff_qn : 0u;
+    uint32_t rn = (*eff_runs && *eff_rn > 0u) ? *eff_rn : 0u;
+    uint64_t tlen64 = (*eff_text && *eff_tlen > 0uLL) ? *eff_tlen : 0uLL;
+    if (qn > UINT32_MAX - 3u || rn > UINT32_MAX - 3u || tlen64 > (uint64_t)(UINT32_MAX - 16u)) return;
+    if (tlen64 > (uint64_t)(SIZE_MAX - 16u)) return;
+    size_t tlen = (size_t)tlen64;
+
+    QuadInst *nq = (QuadInst *)win_ensure_buf(cf->quads, &cf->quads_cap, (size_t)qn + 3u, sizeof(QuadInst));
+    if (!nq) return;
+    cf->quads = nq;
+    TextRun *nr = (TextRun *)win_ensure_buf(cf->runs, &cf->runs_cap, (size_t)rn + 3u, sizeof(TextRun));
+    if (!nr) return;
+    cf->runs = nr;
+    uint8_t *nt = (uint8_t *)win_ensure_buf(cf->text, &cf->text_cap, tlen + 16u, 1u);
+    if (!nt) return;
+    cf->text = nt;
+
+    if (qn > 0u) memcpy(cf->quads, *eff_quads, (size_t)qn * sizeof(QuadInst));
+    if (tlen > 0u) memcpy(cf->text, *eff_text, tlen);
+
+    uint32_t out_rn = 0u;
+    if (rn > 0u) {
+        if (ic_prefix > 0u) {
+            // win_lower_icons already validated caller runs against the original text/clip bounds.
+            memcpy(cf->runs, *eff_runs, (size_t)rn * sizeof(TextRun));
+            out_rn = rn;
+        } else {
+            // Filter OOB caller runs so they cannot alias the appended caption glyph bytes.
+            uint32_t orig_cn = (eff_clips && eff_cn > 0u) ? (eff_cn < UI_CLIP_CAP ? eff_cn : UI_CLIP_CAP) : 0u;
+            for (uint32_t i = 0u; i < rn; i++) {
+                if (!win_caller_run_valid(&(*eff_runs)[i], *eff_text, tlen64, orig_cn)) continue;
+                cf->runs[out_rn++] = (*eff_runs)[i];
+            }
+        }
+    }
+
+    cf->qn = qn;
+    cf->rn = out_rn;
+    cf->tlen = tlen;
+
+    uint32_t extra_q = 0u, extra_r = 0u;
+    size_t extra_t = 0u;
+    win_stamp_caption_buttons(s, cf, &extra_q, &extra_r, &extra_t);
+    *eff_quads = cf->quads;
+    *eff_qn = cf->qn + extra_q;
+    *eff_runs = cf->runs;
+    *eff_rn = cf->rn + extra_r;
+    *eff_text = cf->text;
+    *eff_tlen = (uint64_t)(cf->tlen + extra_t);
+
+    if (!retain_for_replay) return;
+    uint32_t tn = (eff_tris && eff_tn > 0u) ? eff_tn : 0u;
+    uint32_t sn = (eff_strokes && eff_sn > 0u) ? eff_sn : 0u;
+    uint32_t in_n = (eff_images && eff_in > 0u) ? eff_in : 0u;
+    uint32_t cn = (eff_clips && eff_cn > 0u) ? (eff_cn < UI_CLIP_CAP ? eff_cn : UI_CLIP_CAP) : 0u;
+    uint64_t primary_bytes = ((uint64_t)qn + 3uLL) * sizeof(QuadInst)
+                           + ((uint64_t)rn + 3uLL) * sizeof(TextRun)
+                           + (tlen64 + 16uLL);
+    uint64_t aux_bytes = (uint64_t)tn * sizeof(TriInst)
+                       + (uint64_t)sn * sizeof(StrokeInst)
+                       + (uint64_t)in_n * sizeof(ImageInst)
+                       + (uint64_t)cn * sizeof(ClipRect);
+    if (primary_bytes > (uint64_t)WIN_CAPTION_CACHE_MAX_BYTES ||
+        aux_bytes > (uint64_t)WIN_CAPTION_CACHE_MAX_BYTES - primary_bytes) {
+        return;
+    }
+    bool copy_ok = true;
+    cf->tris = (TriInst *)win_copy_caption_slice(cf->tris, &cf->tris_cap, eff_tris, tn, sizeof(TriInst), &copy_ok);
+    cf->strokes = (StrokeInst *)win_copy_caption_slice(cf->strokes, &cf->strokes_cap, eff_strokes, sn, sizeof(StrokeInst), &copy_ok);
+    cf->images = (ImageInst *)win_copy_caption_slice(cf->images, &cf->images_cap, eff_images, in_n, sizeof(ImageInst), &copy_ok);
+    cf->clips = (ClipRect *)win_copy_caption_slice(cf->clips, &cf->clips_cap, eff_clips, cn, sizeof(ClipRect), &copy_ok);
+    if (!copy_ok) return;
+    cf->tn = tn;
+    cf->sn = sn;
+    cf->in_n = in_n;
+    cf->cn = cn;
+    cf->ic_prefix = ic_prefix;
+    cf->sidebar_w_pt = sidebar_w_pt;
+    cf->flags = flags & ~(uint64_t)UI_PRESENT_OFFSCREEN;
+    cf->w_pt = s->w_pt;
+    cf->h_pt = s->h_pt;
+    cf->scale = effective_scale(s);
+    cf->valid = true;
+}
+
+static void win_redraw_caption(WinShell *s) {
+    if (!s || !s->unified_toolbar || s->headless || !s->hwnd || !s->gpu) return;
+    if (!s->has_presented || s->hidden || s->cloaked || s->fullscreen) return;
+    if (s->in_present || tl_win_in_live_cb || ui_shell_core_is_closing(&s->core)) return;
+    if (IsIconic(s->hwnd)) return;
+    WinCaptionFrame *cf = &s->cap_frame;
+    if (!cf->valid || cf->w_pt != s->w_pt || cf->h_pt != s->h_pt || cf->scale != effective_scale(s)) {
+        return;
+    }
+    uint32_t extra_q = 0u, extra_r = 0u;
+    size_t extra_t = 0u;
+    if ((s->titlebar_flags & BLOOD_WIN_TITLEBAR_CUSTOM_BUTTONS) == 0u) {
+        win_stamp_caption_buttons(s, cf, &extra_q, &extra_r, &extra_t);
+    }
+    s->in_present = true;
+    ui_gpu_set_icon_run_prefix(s->gpu, cf->ic_prefix);
+    (void)ui_gpu_render(
+        s->gpu,
+        cf->quads, cf->qn + extra_q,
+        cf->tris, cf->tn,
+        cf->runs, cf->rn + extra_r, cf->text, (uint64_t)(cf->tlen + extra_t),
+        cf->strokes, cf->sn,
+        cf->images, cf->in_n,
+        cf->clips, cf->cn,
+        cf->sidebar_w_pt,
+        cf->flags
+    );
+    s->in_present = false;
+    if (win_shell_alive(s) && s->uses_dcomp) {
+        (void)sync_dcomp_swapchain(s);
+    }
+}
+
+static void win_notify_caption_change(WinShell *s) {
+    if (!s || !s->unified_toolbar || ui_shell_core_is_closing(&s->core)) return;
+    win_redraw_caption(s);
+    if (ui_shell_core_is_closing(&s->core)) return;
+    (void)push_event_shell(s, (HostEvent){ .kind = EV_TICK, .t_ns = mono_ns() });
+    signal_wake(s);
+}
+
 // 12. blood_ui_present_frame
 uint64_t blood_ui_present_frame(
     uint64_t host, const QuadInst *quads, uint64_t quad_count, const TriInst *tris, uint64_t tri_count,
@@ -4067,7 +5064,7 @@ uint64_t blood_ui_present_frame(
     uint64_t flags, uint64_t sidebar_w_milli
 ) {
     BORROW_SHELL(s, host);
-    if (!s || !s->gpu) return 0uLL;
+    if (!s || !s->gpu || s->in_present) return 0uLL;
     bool offscreen_only = (flags & UI_PRESENT_OFFSCREEN) != 0uLL;
     if (!offscreen_only) {
         bool active = (flags & 1uLL) != 0uLL;
@@ -4128,6 +5125,35 @@ uint64_t blood_ui_present_frame(
             }
         }
     }
+    // Evaluate caller emptiness before injecting host caption buttons so an empty frame never
+    // prematurely uncloaks a window showing only the caption controls.
+    bool caller_non_empty = (
+        (eff_quads ? eff_qn : 0u) |
+        (eff_tris ? eff_tn : 0u) |
+        (eff_runs ? eff_rn : 0u) |
+        (eff_strokes ? eff_sn : 0u) |
+        (eff_images ? eff_in : 0u)
+    ) != 0u;
+    float sidebar_w_pt = (float)sidebar_w_milli / 256.0f;
+    bool want_caption = s->unified_toolbar && !s->headless && !offscreen_only && !s->fullscreen &&
+                        (s->titlebar_flags & BLOOD_WIN_TITLEBAR_CUSTOM_BUTTONS) == 0u;
+    if (want_caption && (caller_non_empty || s->has_presented)) {
+        win_prepare_caption_frame(
+            s,
+            &eff_quads, &eff_qn,
+            eff_tris, eff_tn,
+            &eff_runs, &eff_rn,
+            &eff_text, &eff_tlen,
+            eff_strokes, eff_sn,
+            eff_images, eff_in,
+            eff_clips, eff_cn,
+            ic_prefix, sidebar_w_pt, flags,
+            true
+        );
+    } else if (!offscreen_only && !want_caption) {
+        s->cap_frame.valid = false;
+    }
+    s->in_present = true;
     uint64_t us = ui_gpu_render(
         s->gpu,
         eff_quads, eff_qn,
@@ -4136,22 +5162,53 @@ uint64_t blood_ui_present_frame(
         eff_strokes, eff_sn,
         eff_images, eff_in,
         eff_clips, eff_cn,
-        (float)sidebar_w_milli / 256.0f,
+        sidebar_w_pt,
         flags
     );
+    s->in_present = false;
+    if (!offscreen_only) {
+        if (us == 0uLL) {
+            s->cap_frame.valid = false;
+        }
+        if (win_caption_frame_cap_bytes(&s->cap_frame) > (uint64_t)WIN_CAPTION_CACHE_MAX_BYTES) {
+            win_caption_frame_free(&s->cap_frame);
+        }
+    }
     win_oob_filter_free(&oob_owned);
-    if (!offscreen_only && s->uses_dcomp) {
+    if (!offscreen_only && win_shell_alive(s) && s->uses_dcomp) {
         (void)sync_dcomp_swapchain(s);
     }
     if (!offscreen_only && !s->headless) {
-        s->has_presented = true;
-        if (s->cloaked && !s->hidden && s->hwnd) {
+        bool reveal_ready = false;
+        if (us > 0uLL) {
+            s->reveal_fail_count = 0u;
+            if (caller_non_empty) {
+                s->has_presented = true;
+                reveal_ready = true;
+            }
+        } else if (s->cloaked && !s->has_presented) {
+            if (s->reveal_fail_count < WIN_REVEAL_MAX_RENDER_FAILS) {
+                s->reveal_fail_count++;
+            }
+            if (s->reveal_fail_count >= WIN_REVEAL_MAX_RENDER_FAILS) {
+                // Never leave a window permanently stuck invisible if ui_gpu_render keeps failing.
+                reveal_ready = true;
+            }
+        }
+        if (reveal_ready && s->cloaked && !s->hidden && s->hwnd) {
+            if (!s->uses_dcomp) {
+                (void)GdiFlush();
+                (void)DwmFlush();
+            }
             (void)DwmFlush();
             set_shell_cloaked(s, false);
             if (s->pending_activate) {
                 s->pending_activate = false;
                 if (!win_shell_non_activating(s) && win_shell_alive(s)) {
                     (void)SetForegroundWindow(s->hwnd);
+                    if (s->unified_toolbar && !s->win_active && win_shell_alive(s)) {
+                        win_redraw_caption(s);
+                    }
                 }
             }
         }
@@ -4223,6 +5280,7 @@ uint64_t blood_ui_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint
 uint64_t blood_ui_image_release(uint64_t host, uint64_t image) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || image == 0uLL || image > UINT32_MAX) return 0uLL;
+    s->cap_frame.valid = false;
     ui_gpu_release_image(s->gpu, (uint32_t)image);
     return 1uLL;
 }
@@ -4371,6 +5429,7 @@ uint64_t blood_ui_upload_external_pixels(
 uint64_t blood_ui_clear_external_texture(uint64_t host, uint64_t slot) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || slot == 0uLL || slot > UI_MAX_EXTERNAL) return 0uLL;
+    s->cap_frame.valid = false;
     return ui_gpu_clear_external_texture(s->gpu, (uint32_t)slot) ? 1uLL : 0uLL;
 }
 
@@ -4478,7 +5537,7 @@ uint64_t blood_ui_set_panel_origin(uint64_t host, float x, float y) {
         DWORD ex_style = (DWORD)GetWindowLongPtrW(s->hwnd, GWL_EXSTYLE);
         long tdpi_l = lroundf(target_sc * 96.0f);
         UINT target_dpi = tdpi_l >= 48L ? (UINT)tdpi_l : 96u;
-        (void)AdjustWindowRectExForDpi(&tr, style, FALSE, ex_style, target_dpi);
+        win_adjust_window_rect(s, &tr, style, ex_style, target_dpi);
         tw = (int)(tr.right - tr.left);
         th = (int)(tr.bottom - tr.top);
     }
@@ -4493,10 +5552,13 @@ uint64_t blood_ui_set_panel_origin(uint64_t host, float x, float y) {
         // Move and resize to the target monitor's DPI in one SetWindowPos without letting
         // WM_DPICHANGED double-scale the already-scaled rect via its suggested bounds.
         bool prev_suppress = s->suppress_dpi_suggested;
+        float prev_pending_scale = s->pending_dpi_scale;
         s->suppress_dpi_suggested = true;
+        s->pending_dpi_scale = target_sc;
         s->resizing_programmatic_depth++;
         (void)SetWindowPos(s->hwnd, NULL, (int)px, (int)py, tw, th, SWP_NOZORDER | SWP_NOACTIVATE);
         if (s->resizing_programmatic_depth > 0u) s->resizing_programmatic_depth--;
+        s->pending_dpi_scale = prev_pending_scale;
         s->suppress_dpi_suggested = prev_suppress;
         if (!win_shell_alive(s)) return 0uLL;
         UINT dpi_after = GetDpiForWindow(s->hwnd);
@@ -4707,13 +5769,19 @@ void blood_ui_wait(uint64_t wait_ms) {
     pump_win_messages();
 }
 
-// Windows has no native caret map: pkg/ui/field_offsets.blood lays the line out in Blood
-// over blood_ui_measure_text when this returns 0.
+// Native DirectWrite caret map for LTR lines; returns 0 on RTL/bidi or over-cap
+// lines so pkg/ui/field/offsets.blood falls back to UAX #9 bidi_offsets.
 uint64_t blood_ui_field_offsets(uint64_t host, const uint8_t *text, uint64_t len, float size,
                                 uint64_t face, const uint64_t *bytes, uint64_t count,
                                 float *out, uint64_t cap) {
-    (void)host; (void)text; (void)len; (void)size; (void)face; (void)bytes; (void)count; (void)out; (void)cap;
-    return 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu || face > (uint64_t)UINT32_MAX) return 0uLL;
+    // Font.measure_key() packs feature bits (0x7ff00) above the 8-bit face slot.
+    _Static_assert(UI_FACE_SLOTS == 256u, "8-bit face slot mask requires 256 slots");
+    return ui_text_field_offsets(
+        ui_gpu_text(s->gpu), effective_scale(s), text, len, size,
+        (uint32_t)(face & 255u), bytes, count, out, cap
+    );
 }
 
 uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {

@@ -132,7 +132,8 @@ priv fn reg_alloca_bytes(m: BirModule, mut memo: AbiMemo, ty: u32) -> u64 {
 }
 
 /// Whether direct `Call` passes `reg` solely by value to parameter(s) proven
-/// `PtrEscape.Cannot` (`nocapture`).
+/// `PtrEscape.Cannot` (`nocapture`). Used by `escape.blood` for borrowed `LendPlace`
+/// pointers, which must not treat `Scalar` or `Move` as non-capturing.
 priv fn call_reg_nocapture(m: BirModule, mut memo: AbiMemo, callee: u32, args: Vec<BirCallArg>, reg: u32) -> bool {
     let row = fn_row(memo.functions, callee) ?? return false
     let abi: FnAbi = callee_abi(m, mut memo, callee, m.functions[row].function)
@@ -144,6 +145,26 @@ priv fn call_reg_nocapture(m: BirModule, mut memo: AbiMemo, callee: u32, args: V
         matched = true
     }
     matched
+}
+
+/// Whether passing a caller-owned `ScratchAlloca` register by value at argument `i`
+/// of direct Blood `callee` cannot leave the caller's cell dereferenceable after
+/// the call returns. `Scalar` and `Coerced` load the value out of `%areg_r` before
+/// the call (`render_by_value_arg`), never passing its address. When `allow_move`
+/// holds (`ownership_full`), a `Move` `AggregateByMovePtr` with `PtrAlias.NoAlias`
+/// transfers ownership to the callee's `ParamSink` slot (`LoanSource.MoveParamStorage`),
+/// so the callee may move handles loaded from the cell without keeping the cell's own
+/// storage alive past return; LLVM `nocapture` stays off the signature so
+/// non-dereferenced address-to-int conversions remain valid.
+priv fn call_arg_cell_local(abi: FnAbi, callee_fn: BirFunction, i: u64, conv: ParamConvention, allow_move: bool) -> bool {
+    if escape_at(abi, i) is PtrEscape.Cannot { return true }
+    if i >= abi.params.len() { return false }
+    match abi.params[i] {
+        .Scalar { .. } | .Coerced => true
+        .AggregateByMovePtr { alias: .NoAlias, .. } =>
+            allow_move && conv is .Move && i < callee_fn.params.len() && callee_fn.params[i].convention is .Move
+        _ => false
+    }
 }
 
 /// Record the earliest and latest touch of `slot` within one straight-line block
@@ -176,6 +197,8 @@ priv fn scratch_call_windows(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec
     let f = c.f
     let nr = homes.regs.len()
     let rwin = Vec.filled(nr, RegWindow.Skip)
+    let cands: Vec<u64> = []
+    let call_sites: Vec<u64> = []
     for r in 0..nr {
         if !(homes.regs[r] is .ScratchAlloca) { continue }
         let ty = f.reg_types[r]
@@ -194,11 +217,52 @@ priv fn scratch_call_windows(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec
         let o2 = chain_ord(lf.chains, lf.start, b2, k2)
         if o1 >= o2 { continue }
         if !(f.blocks[b2].insts[k2 - lf.start.get(b2)].ownership is .None) { continue }
-        let .Call { callee, args, .. } = ops[k2] else { continue }
-        if !call_reg_nocapture(m, mut memo, callee, args, r.to_u32()) { continue }
+        if !(ops[k2] is .Call { .. }) { continue }
         let bytes = reg_alloca_bytes(m, mut memo, ty)
         if bytes == 0 { continue }
         rwin[r] = .Local { chain: ch, first_ord: o1, first_k: k1, last_k: k2, bytes }
+        cands.push(r)
+        call_sites.push(k2)
+    }
+    if cands.len() == 0 { return rwin }
+    // Validate each distinct consuming Call in one O(args.len()) pass and one callee_abi lookup.
+    call_sites.sort()
+    let matched = std.buf.filled<bool>(nr, false)
+    let sc_reads: Vec<u32> = []
+    let prev_k = std.u64.MAX
+    for k2 in call_sites {
+        if k2 == prev_k { continue }
+        prev_k = k2
+        let .Call { callee, args, .. } = ops[k2] else { continue }
+        let .Some(row) = fn_row(memo.functions, callee) else { continue }
+        let abi: FnAbi = callee_abi(m, mut memo, callee, m.functions[row].function)
+        for i in 0..args.len() {
+            match args[i] {
+                .ByValue { reg, convention } => {
+                    let ru = reg.to_u64()
+                    if ru >= nr || !(rwin[ru] is .Local { last_k, .. } && last_k == k2) { continue }
+                    if call_arg_cell_local(abi, m.functions[row].function, i, convention, own_full) {
+                        matched.set(ru, true)
+                    } else {
+                        rwin[ru] = .Skip
+                    }
+                }
+                .ByPlace { place, .. } => {
+                    if place.projections.len() == 0 { continue }
+                    sc_reads.clear()
+                    BirIds.push_reads(place, mut sc_reads)
+                    for r in sc_reads {
+                        let ru = r.to_u64()
+                        if ru < nr && rwin[ru] is .Local { last_k, .. } && last_k == k2 {
+                            rwin[ru] = .Skip
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for r in cands {
+        if !matched.get(r) { rwin[r] = .Skip }
     }
     rwin
 }
@@ -348,10 +412,13 @@ priv fn sret_note_call_args(
     }
     let abi: FnAbi = callee_abi(m, mut memo, callee, m.functions[row].function)
     for i in first_val..args.len() {
-        let .ByValue { reg, .. } = args[i] else { continue }
+        let .ByValue { reg, convention } = args[i] else { continue }
         let .Some(cu) = sret_active_cand(cands, cand_of, reg) else { continue }
-        if escape_at(abi, i) is PtrEscape.Cannot { sret_note_touch(mut cands[cu], b, k) }
-        else { cands[cu].state = .Rejected }
+        if call_arg_cell_local(abi, m.functions[row].function, i, convention, false) {
+            sret_note_touch(mut cands[cu], b, k)
+        } else {
+            cands[cu].state = .Rejected
+        }
     }
 }
 
