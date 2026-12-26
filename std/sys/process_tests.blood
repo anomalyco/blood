@@ -127,15 +127,29 @@ priv fn set_guard_mask(how: i32, bits: u64) -> std.sys.SigSet {
     old
 }
 
-/// Synchronizes one side of a named-pipe barrier without writing bytes (avoiding `SIGPIPE`).
-priv fn fifo_touch(path: str, flags: i32) -> bool {
-    provide { std.os.Libc } {
-        try {
-            std.os.close_quiet(move std.os.open(path, flags, 0)?)
-            true
-        } catch {
-            std.os.Errno => false,
+/// `ENXIO` on both Linux and macOS (returned by `open(O_WRONLY | O_NONBLOCK)` with no FIFO reader).
+priv const FIFO_ENXIO: i32 = 6
+
+/// Waits up to 5 s for a reader to open the FIFO at `path` using non-blocking `O_WRONLY`, then
+/// closes immediately without writing bytes (avoiding `SIGPIPE` and unbounded hangs on child exit).
+priv fn fifo_touch(path: str) -> bool {
+    let start = std.perf.now_ns()
+    let limit_ns: u64 = 5_000_000_000
+    let flags = std.os.O_WRONLY | std.os.O_NONBLOCK
+    loop {
+        let rc: i32 = provide { std.os.Libc } {
+            try {
+                std.os.close_quiet(move std.os.open(path, flags, 0)?)
+                0
+            } catch {
+                std.os.Errno { code } => code,
+            }
         }
+        if rc == 0 { return true }
+        if rc != FIFO_ENXIO && rc != std.os.EINTR { return false }
+        let now = std.perf.now_ns()
+        if now >= start && now - start >= limit_ns { return false }
+        let _ = provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(2000) }
     }
 }
 
@@ -151,14 +165,23 @@ priv fn run_gated_batch(script: str) -> std.sys.Exit {
     if outs.len() == 1 { outs[0].status } else { .Unknown }
 }
 
+@derive(Copy)
+priv struct BatchOverlapOutcome {
+    priv mid: u64,
+    priv after: u64,
+    priv batch_b_exit: std.sys.Exit,
+    priv non_batch_exit: std.sys.Exit,
+    priv ok: bool,
+}
+
 /// Runs two overlapping `run_capture_batch` calls on dedicated OS threads with `pre` blocked,
-/// restoring the caller's original mask before returning `(mid_bits, after_bits, b_exit, ok)`.
+/// spawns a concurrent non-batch child inside the overlap window, and restores the caller's mask.
 priv fn overlap_batches(
     root: str,
     tag: str,
     pre: u64,
     order: BatchExitOrder,
-) -> (u64, u64, std.sys.Exit, bool) fails { std.sys.IoError } {
+) -> BatchOverlapOutcome fails { std.sys.IoError } {
     let ar = std.path.join(root, "${tag}_ar")
     let ag = std.path.join(root, "${tag}_ag")
     let br = std.path.join(root, "${tag}_br")
@@ -176,44 +199,58 @@ priv fn overlap_batches(
         }
     }
     if pre != 0 { let _ = set_guard_mask(std.sys.SIG_BLOCK, pre) }
-    let sa = ": > '${ar}'; : < '${ag}'"
-    let sb = ": > '${br}'; : < '${bg}'; kill -TERM $$$$; exit 0"
-    let (mid, b_exit, ok) = provide { std.sys.Threads.Live } {
+    let sa = ": < '${ar}'; : < '${ag}'"
+    let sb = ": < '${br}'; : < '${bg}'; kill -TERM $$$$; exit 0"
+    let probe = if pre != 0 {
+        "kill -HUP $$$$; kill -TERM $$$$; exit 0"
+    } else {
+        "kill -TERM $$$$; exit 0"
+    }
+    let (mid, batch_b_exit, non_batch_exit, ok) = provide { std.sys.Threads.Live } {
         let ta = match std.sys.Thread.spawn(move sa, { move s => run_gated_batch(s) }) {
             .Ok(t) => t,
             .Err(e) => fail e.error,
         }
-        let ok1 = fifo_touch(ar, std.os.O_RDONLY)
+        let ok1 = fifo_touch(ar)
         let tb = match std.sys.Thread.spawn(move sb, { move s => run_gated_batch(s) }) {
             .Ok(t) => t,
             .Err(e) => {
-                let _ = fifo_touch(ag, std.os.O_WRONLY)
+                let _ = fifo_touch(ag)
                 let _ = std.sys.Thread.join(move ta)
                 fail e.error
             },
         }
-        let ok2 = fifo_touch(br, std.os.O_RDONLY)
+        let ok2 = fifo_touch(br)
+        let nb: std.sys.Exit = if ok1 && ok2 {
+            provide { std.sys.SystemProcess } {
+                try { std.sys.Process.run_status(sh(probe))?.status } catch {
+                    std.sys.IoError => .Unknown,
+                }
+            }
+        } else {
+            .Unknown
+        }
         let (m, bx, ok3) = match order {
             .FirstThenSecond => {
-                let g1 = fifo_touch(ag, std.os.O_WRONLY)
+                let g1 = fifo_touch(ag)
                 let _ = std.sys.Thread.join(move ta)
                 let cur = set_guard_mask(std.sys.SIG_BLOCK, 0).words[0] & std.sys.BATCH_GUARD_BITS
-                let g2 = fifo_touch(bg, std.os.O_WRONLY)
+                let g2 = fifo_touch(bg)
                 (cur, std.sys.Thread.join(move tb), g1 && g2)
             },
             .SecondThenFirst => {
-                let g1 = fifo_touch(bg, std.os.O_WRONLY)
+                let g1 = fifo_touch(bg)
                 let exit_b = std.sys.Thread.join(move tb)
                 let cur = set_guard_mask(std.sys.SIG_BLOCK, 0).words[0] & std.sys.BATCH_GUARD_BITS
-                let g2 = fifo_touch(ag, std.os.O_WRONLY)
+                let g2 = fifo_touch(ag)
                 let _ = std.sys.Thread.join(move ta)
                 (cur, exit_b, g1 && g2)
             },
         }
-        (m, bx, ok1 && ok2 && ok3)
+        (m, bx, nb, ok1 && ok2 && ok3)
     }
     let after = set_guard_mask(std.sys.SIG_BLOCK, 0).words[0] & std.sys.BATCH_GUARD_BITS
-    (mid, after, b_exit, ok)
+    BatchOverlapOutcome { mid, after, batch_b_exit, non_batch_exit, ok }
 }
 
 test "overlapping run_capture_batch calls restore guard signals and preserve pre-blocked bits" {
@@ -227,12 +264,13 @@ test "overlapping run_capture_batch calls restore guard signals and preserve pre
         ("pre", hup_bit, BatchExitOrder.FirstThenSecond),
     ]
     for (tag, pre, order) in cases {
-        let (mid, after, b_exit, ok) = overlap_batches(root, tag, pre, order)?
+        let got = overlap_batches(root, tag, pre, order)?
         let want_mid = if std.os.target() is .MacOs { std.sys.BATCH_GUARD_BITS } else { pre }
-        assert ok
-        assert after == pre
-        assert mid == want_mid
-        assert b_exit is .Signal { number: 15 }
+        assert got.ok
+        assert got.after == pre
+        assert got.mid == want_mid
+        assert got.batch_b_exit is .Signal { number: 15 }
+        assert got.non_batch_exit is .Signal { number: 15 }
     }
     if std.os.target() is .MacOs {
         let nested_exit = std.sys.Exit.Unknown
@@ -248,6 +286,506 @@ test "overlapping run_capture_batch calls restore guard signals and preserve pre
         assert nested_exit is .Signal { number: 15 }
         assert (set_guard_mask(std.sys.SIG_BLOCK, 0).words[0] & std.sys.BATCH_GUARD_BITS) == 0
     }
+}
+
+/// Darwin `thread_basic_info` storage (10 32-bit words; `run_state` sits at word 6, offset 24).
+@derive(Copy)
+@repr(C)
+priv struct BatchThreadBasicInfo {
+    priv words: [i32; 10],
+}
+
+@target(os: "macos")
+priv shareable extern service BatchSigTestSys {
+    fn pthread_self() -> u64 = "pthread_self";
+    fn pthread_kill(thread: u64, sig: i32) -> i32 = "pthread_kill";
+    fn pthread_mach_thread_np(thread: u64) -> u32 = "pthread_mach_thread_np"
+    fn thread_info(
+        thread: u32,
+        flavor: i32,
+        mut info: BatchThreadBasicInfo,
+        mut words: u32,
+    ) -> i32 = "thread_info"
+}
+
+/// Darwin `SA_RESETHAND` (`<sys/signal.h>`): reset handler to `SIG_DFL` on first delivery.
+priv const DARWIN_TEST_SA_RESETHAND: i32 = 0x0004
+/// Darwin `THREAD_BASIC_INFO`, word count, `run_state` word index, and `TH_STATE_WAITING`.
+priv const DARWIN_TEST_THREAD_BASIC_INFO: i32 = 3
+priv const DARWIN_TEST_THREAD_BASIC_INFO_WORDS: u32 = 10
+priv const DARWIN_TEST_RUN_STATE_WORD: u64 = 6
+priv const DARWIN_TEST_TH_STATE_WAITING: i32 = 3
+
+priv linear struct BatchReplayWorkerArg {
+    priv step: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv main_port: u32,
+}
+
+@derive(Copy)
+priv enum DarwinBatchSigCase {
+    MainThenWorker,
+    TwoWorkers,
+    WorkerPthreadKill,
+    WatcherCloseMidBatch,
+    WorkerPthreadKillHandler,
+}
+
+/// Exits a forked signal-probe child immediately with `code`.
+priv fn batch_sig_exit(code: i32) {
+    provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
+}
+
+/// Writes a single `"R"` marker to stderr (captured by `child_report`) right before the final
+/// `1 -> 0` guard release so the parent proves `SIGTERM` did not terminate the child earlier.
+priv fn batch_sig_mark_release() {
+    let _ = provide { std.os.Libc } { std.os.Libc.write(2, b"R") ?? 0 }
+}
+
+/// Reads the calling thread's pending signal word (0 on failure).
+priv fn batch_sig_pending_word() -> u64 {
+    let set = std.sys.SigSet { words: [0; 16] }
+    let rc = provide { std.sys.ProcSys } { std.sys.ProcSys.sigpending(mut set) }
+    if rc == 0 { set.words[0] } else { 0 }
+}
+
+/// Stores `val` into `step` with release ordering.
+priv fn batch_sig_step_set(step: std.sync.Shared<std.sync.Atomic<u64>>, val: u64) {
+    std.sync.Shared.with(step, { at => at.store(val, .Release) })
+}
+
+/// Waits up to 2 s for `step` to reach `want`, exiting the forked child with 60 on timeout.
+priv fn batch_sig_step_wait(step: std.sync.Shared<std.sync.Atomic<u64>>, want: u64) {
+    for _ in 0..2000 {
+        let cur = std.sync.Shared.with(step, { at => at.load(.Acquire) })
+        if cur >= want { return }
+        let _ = provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(1000) }
+    }
+    batch_sig_exit(60)
+}
+
+/// Spawns a worker receiving a shared `step` handle, releasing it and failing on spawn error.
+priv fn batch_sig_spawn(
+    step: std.sync.Shared<std.sync.Atomic<u64>>,
+    entry: (move std.sync.Shared<std.sync.Atomic<u64>>) -> u64,
+) -> std.sys.Thread<u64> needs { std.sys.Threads } fails { std.sys.IoError } {
+    let handle = step.share()
+    match std.sys.Thread.spawn(move handle, entry) {
+        .Ok(t) => t,
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error } = move err
+            std.sync.Shared.release_atomic(move arg)
+            fail error
+        },
+    }
+}
+
+/// Acquires `hold_signals()` in a forked signal-probe child, exiting with 62 on failure.
+priv fn batch_sig_hold() -> BatchSigGuard {
+    try {
+        provide { std.sys.ProcSys } { hold_signals()? }
+    } catch {
+        std.sys.IoError => {
+            batch_sig_exit(62)
+            BatchSigGuard { prior: std.sys.SigSet { words: [0; 16] }, hold: .Unheld }
+        },
+    }
+}
+
+/// Sends `SIGTERM` to the calling thread via `pthread_kill` on macOS.
+priv fn batch_sig_kill_self_thread() {
+    if std.os.target() is .MacOs {
+        provide { BatchSigTestSys } {
+            let _ = BatchSigTestSys.pthread_kill(BatchSigTestSys.pthread_self(), std.os.SIGTERM)
+        }
+    }
+}
+
+/// Runs one Darwin overlapping batch-guard signal-delivery scenario inside a forked child.
+priv fn run_darwin_batch_sig_case(which: DarwinBatchSigCase) fails { std.sys.IoError } {
+    if !(std.os.target() is .MacOs) { return }
+    let _ = set_guard_mask(std.os.SIG_UNBLOCK, std.sys.BATCH_GUARD_BITS)
+    let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.signal(std.os.SIGTERM, std.os.SIG_DFL) }
+    let pid = std.os.current_pid().to_i32()
+    let term_bit: u64 = 1u64 << (std.os.SIGTERM - 1).to_u64()
+    let step = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move step)
+    provide { std.sys.Threads.Live } {
+        match which {
+            .MainThenWorker => {
+                let g1 = batch_sig_hold()
+                let w = batch_sig_spawn(step, { move s =>
+                    defer std.sync.Shared.release_atomic(move s)
+                    let g2 = batch_sig_hold()
+                    batch_sig_step_set(s, 1)
+                    batch_sig_step_wait(s, 2)
+                    if !provide { std.sys.ProcSys } { signal_pending(g2) } { batch_sig_exit(41) }
+                    batch_sig_mark_release()
+                    provide { std.sys.ProcSys } { release_signals(g2) }
+                    0
+                })?
+                batch_sig_step_wait(step, 1)
+                let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.kill(pid, std.os.SIGTERM) }
+                if !provide { std.sys.ProcSys } { signal_pending(g1) } { batch_sig_exit(40) }
+                provide { std.sys.ProcSys } { release_signals(g1) }
+                batch_sig_step_set(step, 2)
+                let _ = std.sys.Thread.join(move w)
+                let _ = provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(10_000) }
+                batch_sig_exit(42)
+            },
+            .TwoWorkers => {
+                let w2 = batch_sig_spawn(step, { move s =>
+                    defer std.sync.Shared.release_atomic(move s)
+                    let g2 = batch_sig_hold()
+                    batch_sig_step_set(s, 1)
+                    batch_sig_step_wait(s, 2)
+                    let _ = provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(5_000) }
+                    if !provide { std.sys.ProcSys } { signal_pending(g2) } { batch_sig_exit(41) }
+                    batch_sig_mark_release()
+                    provide { std.sys.ProcSys } { release_signals(g2) }
+                    0
+                })?
+                batch_sig_step_wait(step, 1)
+                let w1 = try {
+                    batch_sig_spawn(step, { move s =>
+                        defer std.sync.Shared.release_atomic(move s)
+                        let g1 = batch_sig_hold()
+                        let _ = provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(5_000) }
+                        let me = std.os.current_pid().to_i32()
+                        let _ = provide { std.sys.ProcSys } {
+                            std.sys.ProcSys.kill(me, std.os.SIGTERM)
+                        }
+                        provide { std.sys.ProcSys } { release_signals(g1) }
+                        0
+                    })?
+                } catch {
+                    std.sys.IoError { kind, path } => {
+                        batch_sig_step_set(step, 2)
+                        let _ = std.sys.Thread.join(move w2)
+                        fail std.sys.io(kind, path)
+                    },
+                }
+                let _ = std.sys.Thread.join(move w1)
+                // Return from a syscall while masked so XNU clears main's pending-signal AST.
+                let _ = batch_sig_pending_word()
+                batch_sig_step_set(step, 2)
+                let _ = std.sys.Thread.join(move w2)
+                let _ = provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(10_000) }
+                batch_sig_exit(42)
+            },
+            .WorkerPthreadKill => {
+                let g1 = batch_sig_hold()
+                let w1 = batch_sig_spawn(step, { move s =>
+                    defer std.sync.Shared.release_atomic(move s)
+                    let g2 = batch_sig_hold()
+                    batch_sig_kill_self_thread()
+                    // Skip signal_pending so N -> N-1 exit must sample sigpending itself.
+                    provide { std.sys.ProcSys } { release_signals(g2) }
+                    0
+                })?
+                let _ = std.sys.Thread.join(move w1)
+                if !provide { std.sys.ProcSys } { signal_pending(g1) } { batch_sig_exit(41) }
+                batch_sig_mark_release()
+                provide { std.sys.ProcSys } { release_signals(g1) }
+                let _ = provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(10_000) }
+                batch_sig_exit(42)
+            },
+            .WatcherCloseMidBatch => {
+                // Watch all three guard signals before 0 -> 1 so the batch starts with no kqueue;
+                // closing the watcher mid-epoch must drop its absorbed SIGTERM and register SIGTERM
+                // lazily on the batch kqueue before restoring SIG_DFL.
+                provide { std.sys.SystemProcess, std.sys.Signals.Live } {
+                    let watcher = std.sys.Signals.open([.Hup, .Int, .Term])?
+                    let w2 = try {
+                        batch_sig_spawn(step, { move s =>
+                            defer std.sync.Shared.release_atomic(move s)
+                            let g2 = batch_sig_hold()
+                            batch_sig_step_set(s, 1)
+                            batch_sig_step_wait(s, 2)
+                            if provide { std.sys.ProcSys } { signal_pending(g2) } {
+                                batch_sig_exit(50)
+                            }
+                            batch_sig_step_set(s, 3)
+                            batch_sig_step_wait(s, 4)
+                            if !provide { std.sys.ProcSys } { signal_pending(g2) } {
+                                batch_sig_exit(41)
+                            }
+                            batch_sig_mark_release()
+                            provide { std.sys.ProcSys } { release_signals(g2) }
+                            0
+                        })?
+                    } catch {
+                        std.sys.IoError { kind, path } => {
+                            std.sys.Signals.close(move watcher) ?? ()
+                            fail std.sys.io(kind, path)
+                        },
+                    }
+                    batch_sig_step_wait(step, 1)
+                    let _ = provide { std.sys.ProcSys } {
+                        std.sys.ProcSys.kill(pid, std.os.SIGTERM)
+                    }
+                    let _ = std.sys.Signals.close(move watcher) ?? ()
+                    batch_sig_step_set(step, 2)
+                    batch_sig_step_wait(step, 3)
+                    let _ = provide { std.sys.ProcSys } {
+                        std.sys.ProcSys.kill(pid, std.os.SIGTERM)
+                    }
+                    let _ = batch_sig_pending_word()
+                    batch_sig_step_set(step, 4)
+                    let _ = std.sys.Thread.join(move w2)
+                    let _ = provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(10_000) }
+                    batch_sig_exit(42)
+                }
+            },
+            .WorkerPthreadKillHandler => {
+                let saved = provide { std.sys.ProcSys } { std.rt.run_sigterm_install() }
+                if saved is .None { batch_sig_exit(46) }
+                let g1 = batch_sig_hold()
+                // Queue SIGTERM on both main and w1 simultaneously so N -> N-1 exit exercises
+                // XNU's head-first sigwait loop and leaves neither thread with a stranded bit.
+                let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.kill(pid, std.os.SIGTERM) }
+                let w1 = batch_sig_spawn(step, { move s =>
+                    defer std.sync.Shared.release_atomic(move s)
+                    let g2 = batch_sig_hold()
+                    batch_sig_kill_self_thread()
+                    provide { std.sys.ProcSys } { release_signals(g2) }
+                    batch_sig_step_set(s, 1)
+                    batch_sig_step_wait(s, 2)
+                    batch_sig_pending_word()
+                })?
+                batch_sig_step_wait(step, 1)
+                if std.rt.run_sigterm_take() { batch_sig_exit(47) }
+                provide { std.sys.ProcSys } { release_signals(g1) }
+                let _ = provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(5_000) }
+                batch_sig_step_set(step, 2)
+                let w1_pend = std.sys.Thread.join(move w1)
+                if !std.rt.run_sigterm_take() { batch_sig_exit(43) }
+                if (w1_pend & term_bit) != 0 { batch_sig_exit(44) }
+                if (batch_sig_pending_word() & term_bit) != 0 { batch_sig_exit(45) }
+            },
+        }
+    }
+}
+
+test "overlapping macOS batch guards deliver pending SIGTERM once the last batch exits" {
+    if !(std.os.target() is .MacOs) { return }
+    let signaled = [
+        DarwinBatchSigCase.MainThenWorker,
+        DarwinBatchSigCase.TwoWorkers,
+        DarwinBatchSigCase.WorkerPthreadKill,
+        DarwinBatchSigCase.WatcherCloseMidBatch,
+    ]
+    for which in signaled {
+        let (status, msg) = provide { std.os.Libc, std.r#test.TrapChild } {
+            std.r#test.child_report({ =>
+                try { run_darwin_batch_sig_case(which)? } catch {
+                    std.sys.IoError => batch_sig_exit(61),
+                }
+            })?
+        }
+        assert msg == "R"
+        assert std.sys.wait_exit(status) is .Signal { number: 15 }
+    }
+    let (status, _msg) = provide { std.os.Libc, std.r#test.TrapChild } {
+        std.r#test.child_report({ =>
+            try { run_darwin_batch_sig_case(.WorkerPthreadKillHandler)? } catch {
+                std.sys.IoError => batch_sig_exit(61),
+            }
+        })?
+    }
+    assert std.sys.wait_exit(status) is .Code { code: 0 }
+}
+
+test "macOS batch guard fails closed on EMFILE without blocking signals or spawning" {
+    if !(std.os.target() is .MacOs) { return }
+    let (status, _msg) = provide { std.os.Libc, std.r#test.TrapChild } {
+        std.r#test.child_report({ =>
+            let _ = set_guard_mask(std.os.SIG_UNBLOCK, std.sys.BATCH_GUARD_BITS)
+            let _ = provide { std.sys.ProcSys } {
+                std.sys.ProcSys.signal(std.os.SIGTERM, std.os.SIG_DFL)
+            }
+            let saved_nofile = provide { std.os.Libc } { std.os.nofile_soft_limit() }
+            if !set_nofile_soft_limit(0) { batch_sig_exit(70) }
+            let hold_ok = try {
+                let g = provide { std.sys.ProcSys } { hold_signals()? }
+                provide { std.sys.ProcSys } { release_signals(g) }
+                false
+            } catch {
+                std.sys.IoError { kind, path } =>
+                    kind is .Other { code } && code == std.os.EMFILE && path == "kqueue",
+            }
+            if !hold_ok { batch_sig_exit(71) }
+            if (set_guard_mask(std.sys.SIG_BLOCK, 0).words[0] & std.sys.BATCH_GUARD_BITS) != 0 {
+                batch_sig_exit(72)
+            }
+            let cmds: Vec<std.sys.Command> = [std.sys.command("/usr/bin/true")]
+            let batch_ok = provide { std.sys.SystemProcess } {
+                try {
+                    let _ = std.sys.run_prepared_batch(
+                        cmds,
+                        1,
+                        { _cmd, _mask =>
+                            batch_sig_exit(73)
+                            Result.Err(std.sys.io_of(std.os.EINVAL, ""))
+                        },
+                    )?
+                    false
+                } catch {
+                    std.sys.IoError { kind, path } =>
+                        kind is .Other { code } && code == std.os.EMFILE && path == "kqueue",
+                }
+            }
+            if !batch_ok { batch_sig_exit(74) }
+            if !set_nofile_soft_limit(saved_nofile) { batch_sig_exit(75) }
+            let g = batch_sig_hold()
+            provide { std.sys.ProcSys } { release_signals(g) }
+        })?
+    }
+    assert std.sys.wait_exit(status) is .Code { code: 0 }
+}
+
+/// Returns the calling thread's borrowed Mach thread port on macOS (0 elsewhere).
+priv fn batch_sig_self_mach_port() -> u32 {
+    if std.os.target() is .MacOs {
+        return provide { BatchSigTestSys } {
+            BatchSigTestSys.pthread_mach_thread_np(BatchSigTestSys.pthread_self())
+        }
+    }
+    0
+}
+
+/// Waits up to 5 s for `step` to reach `entering` and then for `port` to enter `TH_STATE_WAITING`
+/// (parked in `darwin_batch_guard_enter`) or for `step` to advance past `entering`. Returns the
+/// observed `step` value, or 0 on timeout or `thread_info` failure.
+priv fn batch_sig_wait_parked(
+    step: std.sync.Shared<std.sync.Atomic<u64>>,
+    port: u32,
+    entering: u64,
+) -> u64 {
+    if !(std.os.target() is .MacOs) || port == 0 { return 0 }
+    let start = std.perf.now_ns()
+    let limit_ns: u64 = 5_000_000_000
+    loop {
+        let cur = std.sync.Shared.with(step, { at => at.load(.Acquire) })
+        if cur > entering { return cur }
+        if cur == entering {
+            let info = BatchThreadBasicInfo { words: [0; 10] }
+            let count = DARWIN_TEST_THREAD_BASIC_INFO_WORDS
+            let rc = provide { BatchSigTestSys } {
+                BatchSigTestSys.thread_info(
+                    port,
+                    DARWIN_TEST_THREAD_BASIC_INFO,
+                    mut info,
+                    mut count,
+                )
+            }
+            if rc != 0 { return 0 }
+            if info.words[DARWIN_TEST_RUN_STATE_WORD] == DARWIN_TEST_TH_STATE_WAITING {
+                // Re-read `step` so a thread that already passed `entering` and parked later
+                // (for example in `Thread.join`) is reported as admitted, not held off.
+                return std.sync.Shared.with(step, { at => at.load(.Acquire) })
+            }
+        }
+        let now = std.perf.now_ns()
+        if now >= start && now - start >= limit_ns { return 0 }
+        let _ = provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(1000) }
+    }
+}
+
+test "macOS batch guard holds off the next epoch until post-unlock replay completes" {
+    if !(std.os.target() is .MacOs) { return }
+    let (status, _msg) = provide { std.os.Libc, std.r#test.TrapChild } {
+        std.r#test.child_report({ =>
+            let _ = set_guard_mask(std.os.SIG_UNBLOCK, std.sys.BATCH_GUARD_BITS)
+            // Reset any inherited SIG_IGN before installing the one-shot handler.
+            let _ = provide { std.sys.ProcSys } {
+                std.sys.ProcSys.signal(std.os.SIGTERM, std.os.SIG_DFL)
+            }
+            // Arm the async-signal-safe latch with SA_RESETHAND so 0 deliveries leaves the latch
+            // clear, 1 sets it and resets SIGTERM to SIG_DFL, and a 2nd terminates the child.
+            let armed = provide { std.sys.ProcSys } {
+                if std.rt.run_sigterm_install() is .None {
+                    false
+                } else if std.rt.sigaction_handler(std.os.SIGTERM) is .Some(addr) && addr != 0 {
+                    let flags = DARWIN_TEST_SA_RESETHAND | std.rt.TH_SA_RESTART
+                    std.rt.sigaction_swap(std.os.SIGTERM, addr, flags) is .Some(_)
+                } else {
+                    false
+                }
+            }
+            if !armed { batch_sig_exit(80) }
+            let main_port = batch_sig_self_mach_port()
+            if main_port == 0 { batch_sig_exit(87) }
+            let term_bit: u32 = 1u32 << (std.os.SIGTERM - 1).to_u32()
+            let step = std.sync.Shared.new_atomic<u64>(0)
+            defer std.sync.Shared.release_atomic(move step)
+            provide { std.sys.Threads.Live } {
+                let arg = BatchReplayWorkerArg { step: step.share(), main_port }
+                let w = match std.sys.Thread.spawn(move arg, { move owned =>
+                    let BatchReplayWorkerArg { step: s, main_port: port } = move owned
+                    defer std.sync.Shared.release_atomic(move s)
+                    let g1 = batch_sig_hold()
+                    let tbl: u64 = match g1.hold {
+                        .Darwin(t) => t,
+                        .Unheld | .Thread => {
+                            batch_sig_exit(81)
+                            0
+                        },
+                    }
+                    batch_sig_step_set(s, 1)
+                    batch_sig_step_wait(s, 2)
+                    let (reraise, late_dfl) = provide { std.sys.ProcSys } {
+                        darwin_batch_guard_exit_begin(tbl)
+                    }
+                    let tb: u32 = 1u32 << (std.os.SIGTERM - 1).to_u32()
+                    if (reraise & tb) == 0 { batch_sig_exit(82) }
+                    // Pause after unlocking SIG_TBL_LOCK until main parks in epoch 2's
+                    // `darwin_batch_guard_enter` (or slips past it to step 5).
+                    batch_sig_step_set(s, 3)
+                    let seen = batch_sig_wait_parked(s, port, 4)
+                    provide { std.sys.ProcSys } {
+                        darwin_batch_finish_replay(tbl, reraise, late_dfl)
+                    }
+                    seen
+                }) {
+                    .Ok(t) => t,
+                    .Err(err) => {
+                        let std.sys.Thread.SpawnError { arg: back, .. } = move err
+                        let BatchReplayWorkerArg { step: s, .. } = move back
+                        std.sync.Shared.release_atomic(move s)
+                        batch_sig_exit(83)
+                        return
+                    },
+                }
+                batch_sig_step_wait(step, 1)
+                // Join epoch 1 (1 -> 2), queue SIGTERM on main, and release (2 -> 1) so the
+                // non-final exit drains main's pending bit into the epoch mask; the later delivery
+                // must then come from replay's `kill`, not a leftover pending bit.
+                let g_main = batch_sig_hold()
+                batch_sig_kill_self_thread()
+                if (batch_sig_pending_word() & term_bit.to_u64()) == 0 { batch_sig_exit(88) }
+                provide { std.sys.ProcSys } { release_signals(g_main) }
+                if (batch_sig_pending_word() & term_bit.to_u64()) != 0 { batch_sig_exit(89) }
+                if std.rt.run_sigterm_take() { batch_sig_exit(90) }
+                batch_sig_step_set(step, 2)
+                batch_sig_step_wait(step, 3)
+                batch_sig_step_set(step, 4)
+                let g2 = batch_sig_hold()
+                batch_sig_step_set(step, 5)
+                let delivered_while_held = std.rt.run_sigterm_take()
+                let reset_to_dfl = provide { std.sys.ProcSys } {
+                    std.rt.sigaction_handler(std.os.SIGTERM) is .Some(h) && h == std.os.SIG_DFL
+                }
+                provide { std.sys.ProcSys } { release_signals(g2) }
+                let seen_before_finish = std.sys.Thread.join(move w)
+                if seen_before_finish != 4 { batch_sig_exit(84) }
+                if !delivered_while_held { batch_sig_exit(85) }
+                if !reset_to_dfl { batch_sig_exit(91) }
+                if std.rt.run_sigterm_take() { batch_sig_exit(92) }
+                if (batch_sig_pending_word() & term_bit.to_u64()) != 0 { batch_sig_exit(86) }
+            }
+        })?
+    }
+    assert std.sys.wait_exit(status) is .Code { code: 0 }
 }
 
 /// This process's own CPU time so far (`utime + stime` ticks), from Linux's `/proc/self/stat`: one
