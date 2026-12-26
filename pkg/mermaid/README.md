@@ -72,7 +72,7 @@ Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, eng
 - `to_text`, `render_text`, `TextOptions`, `TextOptions.Charset`: render a `Scene` or Mermaid source onto a bounded plain-text monospace grid (Unicode box-drawing or pure ASCII).
 - `TextMeasure`, `HeadlessMeasure`: zero-FFI text measurement trait and deterministic headless implementation.
 - `Style.dark`, `Style.light`: built-in dark and light palettes.
-- `Scene` (with `Scene.Marker` and `Scene.Marker.Kind`), `Error`, `Limits`: engine-neutral geometry IR, structured parse and layout errors, and resource bounds.
+- `Scene` (with `Scene.Marker` and `Scene.MarkerKind`), `Error`, `Limits`: engine-neutral geometry IR, structured parse and layout errors, and resource bounds.
 
 ## Monospace text output
 
