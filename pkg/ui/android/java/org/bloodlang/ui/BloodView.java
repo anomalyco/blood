@@ -172,15 +172,30 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 queueIme(phase, height, dp(Math.max(0, low - nav)), System.nanoTime(), upper);
             }
 
+            private boolean isInstantImeAnimation(WindowInsetsAnimation animation) {
+                long duration = animation.getDurationMillis();
+                // Negative duration is a caller-controlled interactive animation.
+                if (duration < 0L) return false;
+                if (duration == 0L) return true;
+                float scale = animatorDurationScale();
+                return !android.animation.ValueAnimator.areAnimatorsEnabled()
+                        || !Float.isFinite(scale) || scale <= 0f;
+            }
+
             @Override public void onPrepare(WindowInsetsAnimation animation) {
                 animations++;
                 if ((animation.getTypeMask() & WindowInsets.Type.ime()) != 0) {
                     imeAnimations++;
                     cancelImeStep();
-                    // Schedule the handoff tick on the next vsync (or let a
-                    // same-vsync onProgress drive it) so onPrepare never stacks
-                    // a second buffer into the FIFO swapchain after doFrame.
-                    if (editor.beginImeMove()) requestFrame();
+                    // Zero-duration and reduced-motion IME transitions snap instead
+                    // of gliding; suspending BloodEditor drops the caret and resets
+                    // its blink timer.
+                    if (!isInstantImeAnimation(animation) && editor.beginImeMove()) {
+                        // Schedule the handoff tick on the next vsync (or let a
+                        // same-vsync onProgress drive it) so onPrepare never stacks
+                        // a second buffer into the FIFO swapchain after doFrame.
+                        requestFrame();
+                    }
                 }
             }
             @Override public WindowInsetsAnimation.Bounds onStart(WindowInsetsAnimation animation,
