@@ -784,25 +784,13 @@ if ! "$wrapper" -shared -fPIC -Wl,-soname,libprobe.so -Wl,-Bsymbolic -Wl,-z,defs
     tail -n 20 "$work/logs/preflight.log" >&2
     die "sysroot shared-library probe link failed (log: $work/logs/preflight.log)"
 fi
-if [ "$cross" = 1 ]; then
-    file -b "$work/tmp/probe.so" | grep -q 'ARM aarch64' ||
-        die "sysroot shared-library probe is not ARM aarch64"
-fi
-readelf -d "$work/tmp/probe.so" > "$work/tmp/probe.dyn" 2>/dev/null ||
-    die "readelf -d failed on sysroot shared-library probe"
-if grep -q '(RELR)' "$work/tmp/probe.dyn"; then
-    die "sysroot shared-library probe carries DT_RELR"
-fi
-readelf -V "$work/tmp/probe.so" > "$work/tmp/probe.ver" 2>/dev/null ||
-    die "readelf -V failed on sysroot shared-library probe"
-if grep -q 'GLIBC_ABI_DT_RELR' "$work/tmp/probe.ver"; then
-    die "sysroot shared-library probe carries GLIBC_ABI_DT_RELR"
-fi
-readelf -Ws "$work/tmp/probe.so" > "$work/tmp/probe.syms" 2>/dev/null ||
-    die "readelf -Ws failed on sysroot shared-library probe"
-if grep -q 'UND.*posix_spawn_file_actions_addchdir_np' "$work/tmp/probe.syms"; then
-    die "sysroot shared-library probe left posix_spawn_file_actions_addchdir_np unwrapped"
-fi
+[ "$cross" = 0 ] || file -b "$work/tmp/probe.so" | grep -q 'ARM aarch64' || die "sysroot shared-library probe is not ARM aarch64"
+readelf -d "$work/tmp/probe.so" > "$work/tmp/probe.dyn" 2>/dev/null || die "readelf -d failed on sysroot shared-library probe"
+! grep -q '(RELR)' "$work/tmp/probe.dyn" || die "sysroot shared-library probe carries DT_RELR"
+readelf -V "$work/tmp/probe.so" > "$work/tmp/probe.ver" 2>/dev/null || die "readelf -V failed on sysroot shared-library probe"
+! grep -q 'GLIBC_ABI_DT_RELR' "$work/tmp/probe.ver" || die "sysroot shared-library probe carries GLIBC_ABI_DT_RELR"
+readelf -Ws "$work/tmp/probe.so" > "$work/tmp/probe.syms" 2>/dev/null || die "readelf -Ws failed on sysroot shared-library probe"
+! grep -q 'UND.*posix_spawn_file_actions_addchdir_np' "$work/tmp/probe.syms" || die "sysroot shared-library probe left posix_spawn_file_actions_addchdir_np unwrapped"
 rm -rf "$work/tmp/probe" "$work/tmp/probe-in" "$work/tmp/probe-gen" "$work/tmp/probe.c" "$work/tmp/probe_so.c" "$work/tmp/probe.so" "$work/tmp/probe.profdata" "$work/tmp/probe-profraw" "$work/tmp/probe.notes" "$work/tmp/probe.dyn" "$work/tmp/probe.ver" "$work/tmp/probe.syms"
 
 run_seed_build() {
@@ -971,13 +959,9 @@ store_files=$(find "$stage/std-store" -type f | wc -l | tr -d ' ')
 find "$stage/std-store" -type f -name '*.so' | LC_ALL=C sort > "$work/tmp/so.list"
 while IFS= read -r _so; do
     readelf -d "$_so" > "$work/tmp/so.dyn" 2>/dev/null || die "readelf -d failed on $_so"
-    if grep -q '(RELR)' "$work/tmp/so.dyn"; then
-        die "std-store shared library carries DT_RELR: $_so"
-    fi
+    ! grep -q '(RELR)' "$work/tmp/so.dyn" || die "std-store shared library carries DT_RELR: $_so"
     readelf -V "$_so" > "$work/tmp/so.ver" 2>/dev/null || die "readelf -V failed on $_so"
-    if grep -q 'GLIBC_ABI_DT_RELR' "$work/tmp/so.ver"; then
-        die "std-store shared library carries GLIBC_ABI_DT_RELR: $_so"
-    fi
+    ! grep -q 'GLIBC_ABI_DT_RELR' "$work/tmp/so.ver" || die "std-store shared library carries GLIBC_ABI_DT_RELR: $_so"
     _so_max=$(grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' "$work/tmp/so.ver" | sed 's/^GLIBC_//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1 || true)
     printf '  std-so     %s (max GLIBC %s)\n' "${_so#"$stage/"}" "${_so_max:-none}"
 done < "$work/tmp/so.list"
