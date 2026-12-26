@@ -3,12 +3,13 @@
 namespace regex
 
 /// Result of a bounded flat-DFA scan or forward extension: a matched byte offset, a definite
-/// miss, or a table/budget overflow instructing the caller to fall back to the general engine.
+/// miss, a table/budget overflow, or a bail offset at an ill-formed/mid-scalar left edge.
 @derive(Copy, Eq)
 priv enum FwdStep {
     NoMatch,
     Overflow,
     Match(u64),
+    Bail(u64),
 }
 
 @inline(always)
@@ -60,6 +61,19 @@ priv fn match_prev_word_bytes(m: Matcher, d: [u8], pos: u64) -> bool {
         return ((m.word_mask >> (m.alphabet.ascii[b.to_u64()].to_u64() & 63u64)) & 1u64) != 0u64
     }
     match_prev_word_wide(m, d, pos)
+}
+
+@cold
+priv fn match_prev_ill_wide(m: Matcher, d: [u8], pos: u64) -> bool {
+    m.has_uni_nwb && pike_prev_cls(m.alphabet, d, pos) == PIKE_CLS_NONE
+}
+
+/// Whether `pos` sits right after an ill-formed UTF-8 byte or mid-scalar where `m`'s 2-lane DFA
+/// cannot distinguish a missing prior scalar (`PIKE_CLS_NONE`) from a valid word/non-word scalar.
+@inline
+@overflow(wrap)
+priv fn match_prev_ill(m: Matcher, d: [u8], pos: u64) -> bool {
+    pos > 0u64 && pos <= d.len && d[pos - 1u64] >= 128u8 && match_prev_ill_wide(m, d, pos)
 }
 
 @cold
@@ -451,12 +465,11 @@ priv fn str_fwd_longest(m: Matcher, d: [u8], lo: u64, budget: u64) -> FwdStep {
 /// next scalar boundary first (a `str` is addressed in scalars).
 @inline
 priv fn search(m: Matcher, d: [u8], from: u64) -> Option<Span> {
-    if needs_unicode_pike(m, d) { return pike_search(m, d, from) }
     search_at(m, d, from, false)
 }
 
 /// First lazy match at or after `start`, gated by `m`'s flat membership DFA.
-/// Caller ensures `m.use_pike && has_match_dfa(m) && !needs_unicode_pike(m, d)` and
+/// Caller ensures `m.use_pike && has_match_dfa(m)` (which implies `!m.has_uni_nwb`) and
 /// `start <= d.len()` (scalar-aligned when `!raw && !m.prog.byte_mode`).
 priv fn lazy_pike_find(m: Matcher, d: [u8], start: u64, raw: bool, mut w: PikeWork) -> Option<Span> {
     if d.len() - start < m.prog.min_bytes { return .None }
@@ -473,7 +486,7 @@ priv fn lazy_pike_find(m: Matcher, d: [u8], start: u64, raw: bool, mut w: PikeWo
     } else if !raw || m.prog.byte_mode || align_utf8_ceil(d, start) == start {
         match str_un_window(m, d, start) {
             .NoMatch => return .None,
-            .Match(pos) => floor = pos,
+            .Match(pos) | .Bail(pos) => floor = pos,
             .Overflow => (),
         }
     }
@@ -482,7 +495,7 @@ priv fn lazy_pike_find(m: Matcher, d: [u8], start: u64, raw: bool, mut w: PikeWo
 
 priv fn pike_search_with(m: Matcher, d: [u8], from: u64, mut w: PikeWork) -> Option<Span> {
     if from > d.len() || (m.anchored && from > 0) || d.len() - from < m.prog.min_bytes { return .None }
-    if m.use_pike && has_match_dfa(m) && !needs_unicode_pike(m, d) {
+    if m.use_pike && has_match_dfa(m) {
         let s0: u64 = if m.prog.byte_mode { from } else { align_utf8_ceil(d, from) }
         return lazy_pike_find(m, d, s0, false, mut w)
     }
@@ -495,8 +508,122 @@ priv fn pike_search(m: Matcher, d: [u8], from: u64) -> Option<Span> {
     pike_find_first(m.prog, m.alphabet, mut w, d, from, false, matcher_kind(m))
 }
 
-/// The caller has ruled out a Unicode `\B` on non-ASCII input. A raw search keeps `from`
-/// even on a continuation byte, so an empty match can land there (rg's bytes mode).
+@cold
+priv fn pike_search_raw(m: Matcher, d: [u8], from: u64) -> Option<Span> {
+    if from > d.len() || (m.anchored && from > 0) || d.len() - from < m.prog.min_bytes { return .None }
+    let w: PikeWork = pike_work_empty()
+    pike_find_first(m.prog, m.alphabet, mut w, d, from, true, matcher_kind(m))
+}
+
+/// Probe consecutive ill-formed or mid-scalar left edges from `pos` with the PikeVM. Returns
+/// `(.Some(sp), _)` on the first hit, or `(.None, next)` with `next > d.len` (done) or
+/// `!match_prev_ill(m, d, next)` so the flat DFA can resume.
+@cold
+priv fn uni_nwb_probe_ill(
+    m: Matcher, d: [u8], pos: u64, nslots: u64, mut w: PikeWork,
+) -> (Option<Span>, u64) {
+    let min_b: u64 = m.prog.min_bytes
+    let kind: MatchKind = if nslots == 2u64 { matcher_kind(m) } else { .LeftmostFirst }
+    let cur: u64 = pos
+    while cur <= d.len {
+        if d.len - cur < min_b { return (.None, d.len + 1u64) }
+        if !match_prev_ill(m, d, cur) { return (.None, cur) }
+        let cw: u64 = if cur < d.len { match_utf8(d, cur) } else { 0u64 }
+        if cur < d.len && cw == 0u64 && !m.alphabet.raw_ill {
+            if min_b == 0u64
+                && pike_exec_kind(m.prog, m.alphabet, mut w, d, cur, 0u64, .None, true, true, .LeftmostFirst)
+            {
+                return (.Some(Span { lo: cur, hi: cur }), d.len + 1u64)
+            }
+            cur = cur + 1u64
+            continue
+        }
+        // Hand off unanchored once for inner anchors (avoids O(N^2) `inner_next_window` rescans)
+        // and for mid-scalar `raw_ill` (matches PikeVM's width-1 stepping past the tail byte).
+        let anchored: bool = (m.prog.inner is .None) && !m.alphabet.raw_ill
+        if pike_exec_kind(m.prog, m.alphabet, mut w, d, cur, nslots, .None, anchored, true, kind) {
+            let sp: Span = if nslots == 2u64 {
+                Span { lo: w.best_slots.get(0), hi: w.best_slots.get(1) }
+            } else {
+                Span { lo: cur, hi: cur }
+            }
+            return (.Some(sp), d.len + 1u64)
+        }
+        if !anchored || cur >= d.len { return (.None, d.len + 1u64) }
+        cur = cur + (if cw == 0u64 { 1u64 } else { cw })
+    }
+    (.None, d.len + 1u64)
+}
+
+/// Unanchored search for `m.has_uni_nwb && !m.anchored && !m.teddy_full`, reusing `w` on cold
+/// ill-formed/mid-scalar left-edge bails and keeping `dead_ck` active on valid spans.
+priv fn search_uni_nwb_with(
+    m: Matcher, d: [u8], start: u64, dead_ck: [u64], ck_shift: u32,
+    mut saw_dead: bool, mut w: PikeWork,
+) -> Option<Span> {
+    if m.fwd.trans.len() > 0 && m.un.trans.len() > 0 {
+        let cur: u64 = start
+        while cur <= d.len {
+            if d.len - cur < m.prog.min_bytes { return .None }
+            match str_un_window(m, d, cur) {
+                .NoMatch => return .None,
+                .Match(win_lo) => return search_fast_extend(m, d, win_lo, dead_ck, ck_shift, mut saw_dead),
+                .Overflow => return pike_find_first(m.prog, m.alphabet, mut w, d, cur, true, matcher_kind(m)),
+                .Bail(pos) => {
+                    let (hit, next) = uni_nwb_probe_ill(m, d, pos, 2u64, mut w)
+                    if hit is .Some { return hit }
+                    cur = next
+                },
+            }
+        }
+        return .None
+    }
+    let bail: Option<u64> = .None
+    let res: Option<Span> = search_fwd_no_un(m, d, start, mut bail)
+    if bail is .Some(pos) {
+        return pike_find_first(m.prog, m.alphabet, mut w, d, pos, true, matcher_kind(m))
+    }
+    res
+}
+
+/// Forward-only search when `m.un` is absent; sets `bail` when `m.has_uni_nwb` must hand off to PikeVM.
+priv fn search_fwd_no_un(m: Matcher, d: [u8], start: u64, mut bail: Option<u64>) -> Option<Span> {
+    if m.fwd.trans.len() == 0 {
+        return fwd_slow_or_bail(m, d, start, .None, mut bail)
+    }
+    if m.teddy is .Some(td) { return search_teddy_fwd(m, td, d, start, mut bail) }
+    search_forward_only(m, d, start, mut bail)
+}
+
+@cold
+priv fn search_uni_nwb_cold(
+    m: Matcher, d: [u8], pos: u64, dead_ck: [u64], ck_shift: u32, mut saw_dead: bool,
+) -> Option<Span> {
+    let w: PikeWork = pike_work_empty()
+    search_uni_nwb_with(m, d, pos, dead_ck, ck_shift, mut saw_dead, mut w)
+}
+
+@inline
+priv fn fwd_slow_or_bail(
+    m: Matcher, d: [u8], pos: u64, inner_hit: Option<u64>, mut bail: Option<u64>,
+) -> Option<Span>
+    requires inner_hit is .None || (!m.anchored && m.prog.min_bytes > 0u64 && !(m.prog.inner is .None))
+{
+    if m.has_uni_nwb && !m.anchored {
+        bail = .Some(pos)
+        return .None
+    }
+    bytes_search_slow_inner(m, d, pos, inner_hit)
+}
+
+@inline
+priv fn fwd_fallback_or_bail(m: Matcher, d: [u8], pos: u64, mut bail: Option<u64>) -> Option<Span> {
+    if m.accepts.len() <= 64 { bytes_search_fwd64_bail(m, d, pos, mut bail) }
+    else { fwd_slow_or_bail(m, d, pos, .None, mut bail) }
+}
+
+/// A raw search keeps `from` even on a continuation byte, so an empty match can land there
+/// (rg's bytes mode). Matchers with `has_uni_nwb` bail to PikeVM only at broken left edges.
 priv fn search_at(m: Matcher, d: [u8], from: u64, raw: bool) -> Option<Span> {
     if m.prog.run is .Some(run) { return run_find(run, m.alphabet, d, from, if m.longest { .Longest } else { .First }) }
     if from > d.len { return .None }
@@ -505,7 +632,7 @@ priv fn search_at(m: Matcher, d: [u8], from: u64, raw: bool) -> Option<Span> {
         if !m.use_pike && m.fwd.trans.len() > 0 {
             return match str_fwd_longest(m, d, 0, std.u64.MAX) {
                 .NoMatch => .None,
-                .Overflow => bytes_search_slow(m, d, 0),
+                .Overflow | .Bail(_) => bytes_search_slow(m, d, 0),
                 .Match(hi) => .Some(Span { lo: 0, hi }),
             }
         }
@@ -527,9 +654,6 @@ priv fn search_at(m: Matcher, d: [u8], from: u64, raw: bool) -> Option<Span> {
             if m.fwd.trans.len() > 0 && m.un.trans.len() > 0 {
                 return search_fast(m, d, start)
             }
-            if m.fwd.trans.len() > 0 {
-                return search_teddy_fwd(m, td, d, start)
-            }
         }
     }
     if !m.anchored && !m.use_pike && m.fwd.trans.len() > 0 && m.un.trans.len() > 0 {
@@ -540,15 +664,16 @@ priv fn search_at(m: Matcher, d: [u8], from: u64, raw: bool) -> Option<Span> {
         if has_match_dfa(m) { return lazy_pike_find(m, d, start, raw, mut w) }
         return pike_find_first(m.prog, m.alphabet, mut w, d, start, raw, matcher_kind(m))
     }
-    if m.fwd.trans.len() > 0 { return search_forward_only(m, d, start) }
-    bytes_search_slow(m, d, start)
+    let bail: Option<u64> = .None
+    let res: Option<Span> = search_fwd_no_un(m, d, start, mut bail)
+    if bail is .Some(pos) { pike_search_raw(m, d, pos) } else { res }
 }
 
 /// A forward DFA can outlive its unanchored table. Probe up to 32 prefiltered starts with a
-/// bounded retry budget before falling back to a single concurrent scan.
-priv fn search_forward_only(m: Matcher, d: [u8], from: u64) -> Option<Span> {
-    if m.accepts.len() <= 64 { return bytes_search_fwd64(m, d, from) }
-    if m.prog.min_bytes == 0 { return bytes_search_slow(m, d, from) }
+/// bounded retry budget before falling back to a single concurrent scan (or setting `bail`).
+priv fn search_forward_only(m: Matcher, d: [u8], from: u64, mut bail: Option<u64>) -> Option<Span> {
+    if m.accepts.len() <= 64 { return bytes_search_fwd64_bail(m, d, from, mut bail) }
+    if m.prog.min_bytes == 0 { return fwd_slow_or_bail(m, d, from, .None, mut bail) }
     let use_inner: bool = inner_ready(m.prog.inner, d, from)
     let use_lead: bool = !use_inner && !(m.prog.lead is .None)
     let min_b: u64 = if use_inner { inner_min_before(m.prog.inner) } else { 0u64 }
@@ -575,14 +700,18 @@ priv fn search_forward_only(m: Matcher, d: [u8], from: u64) -> Option<Span> {
             lo = skip_next(m.prog.skip, d, cur)
         }
         if lo >= d.len() || d.len() - lo < m.prog.min_bytes { return .None }
+        if match_prev_ill(m, d, lo) {
+            bail = .Some(lo)
+            return .None
+        }
         match str_fwd_longest(m, d, lo, if tries == 0u64 { std.u64.MAX } else { 256u64 }) {
-            .Overflow => return bytes_search_slow_inner(m, d, lo, inner_hit),
+            .Overflow | .Bail(_) => return fwd_slow_or_bail(m, d, lo, inner_hit, mut bail),
             .Match(hi) => return .Some(Span { lo, hi }),
             .NoMatch => (),
         }
         cur = lo + std.num.max(1, match_utf8(d, lo))
     }
-    bytes_search_slow_inner(m, d, cur, inner_hit)
+    fwd_slow_or_bail(m, d, cur, inner_hit, mut bail)
 }
 
 @derive(Copy)
