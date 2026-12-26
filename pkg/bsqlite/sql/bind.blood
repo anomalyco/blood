@@ -193,10 +193,11 @@ priv fn bind_defaults_at(mut q: Query, t: TableRef, now_ns: i64) fails { Error }
 }
 
 /// SQLite resolves a declared column before its pseudo-rowid names. An alias
-/// replaces (does not supplement) the original table name for qualification.
+/// replaces (does not supplement) the original table name; an unaliased derived
+/// table (`Parser.nested` always sets `sql.len > 0`) has no qualifier name.
 priv fn qualifier_matches(src: Source, qualifier: str) -> bool {
     if src.alias is .Some(alias) { return name_eq(alias, qualifier) }
-    name_eq(src.name, qualifier)
+    src.sql.len == 0 && name_eq(src.name, qualifier)
 }
 
 priv fn in_scope_str(q: Query, source: u32, qualifier: Option<str>, require_main: bool) -> bool {
@@ -231,7 +232,7 @@ priv fn resolve_column_mode(q: Query, t: TableRef, name: str, qualifier: Option<
             row_count += 1
             continue
         }
-        if c.visibility is .Merged | .MergedHidden && qualifier is .None { continue }
+        if c.visibility is .Merged | .MergedHidden && (qualifier is .None || found is .Some) { continue }
         if !name_eq(c.name, name) { continue }
         if found is .Some { fail Error.Ambiguous }
         found = .Some(ExprKind.Col(i.to_u32()))
@@ -274,21 +275,98 @@ priv fn resolve_name(q: Query, t: TableRef, name: str, qualifier: Option<StrSpan
     resolve_name_str(q, t, name, qual, require_main)?
 }
 
-priv fn expand_stars(mut q: Query, t: TableRef) fails { Error } {
+/// ASCII case-insensitive order matching `name_eq` (unlike `NOCASE`, does not stop at NUL).
+priv fn name_cmp(a: str, b: str) -> Ordering {
+    for i in 0..std.num.min(a.len, b.len) {
+        let ord = std.text.ascii_lower(a.byte(i)).cmp(std.text.ascii_lower(b.byte(i)))
+        if !(ord is .Equal) { return ord }
+    }
+    a.len.cmp(b.len)
+}
+
+/// SQLite expands `*`/`x.*` as `zDb.zTab.zCol` (`main` for schema objects and TVFs, `*` for
+/// CTEs and derived tables; unaliased derived tables bind by slot). Returns empty (0 allocs)
+/// unless two sources share `(zDb, zTab)`; else maps each column to its target or `u32.MAX`.
+priv fn star_dup_remap(q: Query, t: TableRef) -> Vec<u32> {
+    let ns: u64 = q.sources.len()
+    let rep: Vec<u32> = []
+    for i in 1..ns {
+        let si: Source = q.sources[i]
+        if si.alias is .None && si.sql.len > 0 { continue }
+        let inm: str = si.alias ?? si.name
+        let im: bool = si.is_main_table || !(si.tvf_kind is .None)
+        for j in 0..i {
+            let sj: Source = q.sources[j]
+            if im == (sj.is_main_table || !(sj.tvf_kind is .None)) && qualifier_matches(sj, inm) {
+                if rep.len() == 0 { rep = Vec.filled(ns, std.u32.MAX) }
+                rep[j] = j.to_u32(); rep[i] = j.to_u32(); break
+            }
+        }
+    }
+    if rep.len() == 0 || t.cols.len == 0 { return [] }
+    let order: Vec<u32> = []
+    for i in 0..t.cols.len {
+        let c: ColSpec = t.cols[i]
+        if c.source.to_u64() < ns && rep[c.source] != std.u32.MAX && !(c.visibility is .Internal | .Rowid) {
+            order.push(i.to_u32())
+        }
+    }
+    order.sort_by(|a: u32, b: u32| -> Ordering {
+        let ca: ColSpec = t.cols[a]
+        let cb: ColSpec = t.cols[b]
+        let ro = rep[ca.source].cmp(rep[cb.source])
+        if !(ro is .Equal) { return ro }
+        let no = name_cmp(ca.name, cb.name)
+        if !(no is .Equal) { return no }
+        let so = ca.source.cmp(cb.source)
+        if !(so is .Equal) { return so }
+        a.cmp(b)
+    })
+    let remap: Vec<u32> = Vec.with_capacity(t.cols.len)
+    for i in 0..t.cols.len { remap.push(i.to_u32()) }
+    let k: u64 = 0
+    while k < order.len() {
+        let first: u32 = order[k]
+        let cf: ColSpec = t.cols[first]
+        let end: u64 = k + 1
+        let ambig: bool = false
+        while end < order.len() {
+            let ce: ColSpec = t.cols[order[end]]
+            if rep[ce.source] != rep[cf.source] || !name_eq(ce.name, cf.name) { break }
+            if ce.source != cf.source && !(ce.visibility is .Merged | .MergedHidden) { ambig = true }
+            end += 1
+        }
+        for m in k..end {
+            let idx: u32 = order[m]
+            if ambig { remap[idx] = std.u32.MAX } else if t.cols[idx].source != cf.source { remap[idx] = first }
+        }
+        k = end
+    }
+    remap
+}
+
+priv fn expand_stars(mut q: Query, t: TableRef) -> Vec<(u32, u32)> fails { Error } {
     let expanded: Vec<ProjCol> = []
+    let labels: Vec<(u32, u32)> = []
+    let remap: Vec<u32> = []
+    let remap_ready: bool = false
     q.cols.reverse()
     while (try q.cols.pop()).ok() is .Some(col) {
         if !col.is_star {
             expanded.push(move col)
             continue
         }
+        if !remap_ready { remap = star_dup_remap(q, t); remap_ready = true }
         let qualifier: Option<StrSpan> = q.exprs[col.expr.raw].qualifier
         let before: u64 = expanded.len()
         for i in 0..t.cols.len {
             let c: ColSpec = t.cols[i]
             if !in_scope(q, c.source, qualifier, false) || (c.visibility is .Rowid | .Hidden | .MergedHidden | .Internal) { continue }
-            if c.visibility is .Merged | .MergedHidden && qualifier is .None { continue }
-            let e: ExprId = push_node(mut q, ExprKind.Col(i.to_u32()))
+            if c.visibility is .Merged && qualifier is .None { continue }
+            let target: u32 = if remap.len() > 0 { remap[i] } else { i.to_u32() }
+            if target == std.u32.MAX { fail Error.Ambiguous }
+            if target != i.to_u32() && c.name != t.cols[target].name { labels.push((expanded.len().to_u32(), i.to_u32())) }
+            let e: ExprId = push_node(mut q, ExprKind.Col(target))
             // bind_query fills every bare column's label from the table column below.
             expanded.push(ProjCol { expr: e, alias: .None, label: "", is_star: false })
         }
@@ -296,6 +374,7 @@ priv fn expand_stars(mut q: Query, t: TableRef) fails { Error } {
         if expanded.len() > 32_767 { fail Error.Unsupported }
     }
     q.cols = expanded
+    labels
 }
 
 priv fn ordinal_target(q: Query, n: i64, at: u32) -> ExprId fails { Error } {
@@ -1133,7 +1212,7 @@ priv fn record_need(mut q: Query, e: ExprId, sample: bool) {
 /// No name lookup, recursive slot walk, or aggregate discovery in the scan loop.
 priv fn bind_query(mut q: Query, t: TableRef) fails { Error } {
     if q.facts.len() > 0 { fail Error.Usage }
-    expand_stars(mut q, t)?
+    let star_labels = expand_stars(mut q, t)?
     let derived_names: Vec<Option<StrSpan>> = []
     if q.derived {
         derived_names.reserve(q.cols.len())
@@ -1271,6 +1350,7 @@ priv fn bind_query(mut q: Query, t: TableRef) fails { Error } {
             if q.cols[i].label != rowid_name { q.cols[i].label = rowid_name.clone() }
         }
     }
+    for (pi, ci) in star_labels { q.cols[pi].label = t.cols[ci].name.clone() }
     if q.having is .Some(e) { record_need(mut q, e, true) }
     for i in 0..q.order.len() {
         let e: ExprId = q.order[i].expr
