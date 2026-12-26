@@ -72,6 +72,7 @@ To try `blood pkg add` before the tag is public, export `BLOOD_PKG_OFFICIAL_REPO
 
 | Input | Use |
 |---|---|
+| `dev_cut` | Off by default: publish a prerelease `dev`-channel cut from public `dev` (also runs nightly at 06:00 UTC when `dev` has new commits; never updates `stable`, `Latest`, or `seed.json`) |
 | `publish` | Off by default: build and check the archives, publish nothing |
 | `release_sha` | Release an earlier commit on the same branch |
 | `include_linux_arm64` | On by default |

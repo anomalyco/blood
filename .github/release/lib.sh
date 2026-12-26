@@ -138,6 +138,66 @@ semver_cmp() {
   printf '%s\n' 0
 }
 
+# is_dev_semver <value>: true for canonical nightly dev prerelease X.Y.Z-dev.YYYYMMDD[.N]
+# with no leading zeros on numeric identifiers.
+is_dev_semver() {
+  [[ "$1" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-dev\.([1-9][0-9]{7})(\.([1-9][0-9]*))?$ ]]
+}
+
+# is_release_semver <value>: true for canonical X.Y.Z or nightly dev prerelease X.Y.Z-dev.YYYYMMDD[.N].
+is_release_semver() {
+  is_semver "$1" || is_dev_semver "$1"
+}
+
+# _uint_cmp <a> <b>: compare two non-negative decimal integer strings without leading zeros.
+_uint_cmp() {
+  local x=$1 y=$2 LC_ALL=C
+  if [ "$x" = "$y" ]; then
+    printf '%s\n' 0
+  elif [ "${#x}" -lt "${#y}" ]; then
+    printf '%s\n' -1
+  elif [ "${#x}" -gt "${#y}" ]; then
+    printf '%s\n' 1
+  elif [[ "$x" < "$y" ]]; then
+    printf '%s\n' -1
+  else
+    printf '%s\n' 1
+  fi
+}
+
+# semver_pre_cmp <a> <b>: compare two is_release_semver strings per SemVer 2.0 precedence,
+# printing -1, 0 or 1. Final X.Y.Z sorts strictly after any X.Y.Z-dev.* prerelease.
+semver_pre_cmp() {
+  local a=$1 b=$2 a_core b_core c a_pre="" b_pre="" a_rest b_rest a_date b_date a_num=0 b_num=0
+  [ $# -eq 2 ] || die "usage: semver_pre_cmp <a> <b>"
+  is_release_semver "$a" || die "Invalid release semver '$a'."
+  is_release_semver "$b" || die "Invalid release semver '$b'."
+  a_core=${a%%-*}
+  b_core=${b%%-*}
+  c=$(semver_cmp "$a_core" "$b_core") || return 1
+  if [ "$c" -ne 0 ]; then
+    printf '%s\n' "$c"
+    return 0
+  fi
+  if [ "$a" != "$a_core" ]; then a_pre=${a#*-}; fi
+  if [ "$b" != "$b_core" ]; then b_pre=${b#*-}; fi
+  if [ -z "$a_pre" ] && [ -z "$b_pre" ]; then printf '%s\n' 0; return 0; fi
+  if [ -z "$a_pre" ]; then printf '%s\n' 1; return 0; fi
+  if [ -z "$b_pre" ]; then printf '%s\n' -1; return 0; fi
+  a_rest=${a_pre#dev.}
+  b_rest=${b_pre#dev.}
+  a_date=${a_rest%%.*}
+  b_date=${b_rest%%.*}
+  c=$(_uint_cmp "$a_date" "$b_date")
+  if [ "$c" -ne 0 ]; then
+    printf '%s\n' "$c"
+    return 0
+  fi
+  if [ "$a_rest" != "$a_date" ]; then a_num=${a_rest#*.}; fi
+  if [ "$b_rest" != "$b_date" ]; then b_num=${b_rest#*.}; fi
+  _uint_cmp "$a_num" "$b_num"
+}
+
 # is_git_sha <value>: true for 40 lowercase hex characters.
 is_git_sha() {
   [[ "$1" =~ ^[0-9a-f]{40}$ ]]

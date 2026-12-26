@@ -18,7 +18,11 @@ case "$channel" in
 esac
 [[ "$tag" == v* ]] || die "Tag '$tag' must start with 'v'."
 version=${tag#v}
-is_semver "$version" || die "Invalid version '$version' from tag '$tag'."
+if [ "$channel" = "stable" ]; then
+  is_semver "$version" || die "Invalid stable version '$version' from tag '$tag'."
+else
+  is_release_semver "$version" || die "Invalid dev version '$version' from tag '$tag'."
+fi
 [ -n "${GH_TOKEN:-}" ] || die "GH_TOKEN is required."
 
 command -v curl > /dev/null 2>&1 || die "curl is required."
@@ -217,12 +221,21 @@ case "$http_code" in
   200)
     # Validate the raw JSON string inside jq with \A...\z (not ^...$, since Oniguruma's $
     # matches before a trailing newline) before command substitution strips trailing newlines.
-    live_version=$(jq -er '.release.version | if type == "string" and test("\\A(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\z") then . else error("invalid version") end' "$live_json") ||
-      die "Could not parse valid canonical semver .release.version from live manifest $live_url."
-    is_semver "$live_version" ||
-      die "Invalid live version '$live_version' in live manifest $live_url."
-    cmp_v=$(semver_cmp "$version" "$live_version") ||
-      die "Could not compare candidate version '$version' against live version '$live_version'."
+    if [ "$channel" = "stable" ]; then
+      live_version=$(jq -er '.release.version | if type == "string" and test("\\A(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\z") then . else error("invalid version") end' "$live_json") ||
+        die "Could not parse valid canonical semver .release.version from live manifest $live_url."
+      is_semver "$live_version" ||
+        die "Invalid live version '$live_version' in live manifest $live_url."
+      cmp_v=$(semver_cmp "$version" "$live_version") ||
+        die "Could not compare candidate version '$version' against live version '$live_version'."
+    else
+      live_version=$(jq -er '.release.version | if type == "string" and test("\\A(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-dev\\.[1-9][0-9]{7}(\\.[1-9][0-9]*)?)?\\z") then . else error("invalid version") end' "$live_json") ||
+        die "Could not parse valid release semver .release.version from live manifest $live_url."
+      is_release_semver "$live_version" ||
+        die "Invalid live version '$live_version' in live manifest $live_url."
+      cmp_v=$(semver_pre_cmp "$version" "$live_version") ||
+        die "Could not compare candidate version '$version' against live version '$live_version'."
+    fi
     if [ "$cmp_v" -lt 0 ]; then
       die "Refusing non-monotonic promotion on channel '$channel': candidate $version < live $live_version."
     elif [ "$cmp_v" -eq 0 ]; then

@@ -51,13 +51,34 @@ include_windows=${INCLUDE_WINDOWS:-false}
 input_include_windows=${INPUT_INCLUDE_WINDOWS:-}
 windows_sha=${WINDOWS_SHA256:-}
 run_url=${RUN_URL:-}
+dev_cut=${DEV_CUT:-false}
+event_repo_private=${EVENT_REPO_PRIVATE:-false}
 [ -n "${GH_TOKEN:-}" ] || die "GH_TOKEN is required."
+
+case "$dev_cut" in
+  true | false) ;;
+  *) die "Invalid DEV_CUT: '$dev_cut' (expected true or false)." ;;
+esac
+case "$event_repo_private" in
+  true | false) ;;
+  *) die "Invalid EVENT_REPO_PRIVATE: '$event_repo_private' (expected true or false)." ;;
+esac
 
 [ "$ref" = refs/heads/dev ] || [ "$ref" = refs/heads/production ] || die "Publishing is only allowed on refs/heads/dev or refs/heads/production (got '$ref')."
 [[ "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "Invalid GH_REPO: '$repo'."
-is_semver "$version" || die "Invalid VERSION: '$version'."
-[ "$tag" = "v$version" ] || die "TAG '$tag' does not match v$version."
-[ "$input_tag" = "$tag" ] || die "INPUT_TAG '$input_tag' does not match $tag."
+if [ "$dev_cut" = true ]; then
+  [ "$ref" = refs/heads/dev ] || die "dev_cut publishing is only allowed on refs/heads/dev (got '$ref')."
+  [ "$repo" = "anomalyco/blood" ] && [ "$event_repo_private" = false ] ||
+    die "dev_cut publishing is only allowed on public anomalyco/blood."
+  is_dev_semver "$version" || die "Invalid dev VERSION: '$version'."
+  [ "$tag" = "v$version" ] || die "TAG '$tag' does not match v$version."
+  [ -z "$input_tag" ] || die "INPUT_TAG must be empty when DEV_CUT=true."
+  [ -z "$input_release_sha" ] || die "INPUT_RELEASE_SHA must be empty when DEV_CUT=true."
+else
+  is_semver "$version" || die "Invalid VERSION: '$version'."
+  [ "$tag" = "v$version" ] || die "TAG '$tag' does not match v$version."
+  [ "$input_tag" = "$tag" ] || die "INPUT_TAG '$input_tag' does not match $tag."
+fi
 [[ "$target_sha" =~ ^[0-9a-f]{40}$ ]] || die "Invalid TARGET_SHA: '$target_sha'."
 is_sha256 "$combined_digest" || die "Invalid COMBINED_DIGEST."
 is_sha256 "$linux_sha" || die "Invalid LINUX_SHA256."
@@ -215,19 +236,21 @@ check_tag_and_release_absent "$repo" "$tag"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-pending_path="releases/pending/$tag.md"
-if ! fetch_repo_regular_file "$repo" "$target_sha" "$pending_path" \
-  "$tmp/pending.md" "$tmp/pending.err" > /dev/null; then
-  die "Could not read $pending_path at $target_sha in $repo: $(cat "$tmp/pending.err")"
+if [ "$dev_cut" != true ]; then
+  pending_path="releases/pending/$tag.md"
+  if ! fetch_repo_regular_file "$repo" "$target_sha" "$pending_path" \
+    "$tmp/pending.md" "$tmp/pending.err" > /dev/null; then
+    die "Could not read $pending_path at $target_sha in $repo: $(cat "$tmp/pending.err")"
+  fi
+  pending_size=$(file_size "$tmp/pending.md")
+  [ "$pending_size" -gt 0 ] || die "$pending_path at $target_sha is empty."
+  [ "$pending_size" -le 4096 ] ||
+    die "$pending_path at $target_sha is $pending_size bytes; limit is 4096 bytes."
+  LC_ALL=C tr -d '\000' < "$tmp/pending.md" | cmp -s - "$tmp/pending.md" ||
+    die "$pending_path at $target_sha contains NUL bytes."
+  cmp -s "$staged/$upgrade_name" "$tmp/pending.md" ||
+    die "Staged $upgrade_name does not match $pending_path at $target_sha; rebuild the release artifact from that commit."
 fi
-pending_size=$(file_size "$tmp/pending.md")
-[ "$pending_size" -gt 0 ] || die "$pending_path at $target_sha is empty."
-[ "$pending_size" -le 4096 ] ||
-  die "$pending_path at $target_sha is $pending_size bytes; limit is 4096 bytes."
-LC_ALL=C tr -d '\000' < "$tmp/pending.md" | cmp -s - "$tmp/pending.md" ||
-  die "$pending_path at $target_sha contains NUL bytes."
-cmp -s "$staged/$upgrade_name" "$tmp/pending.md" ||
-  die "Staged $upgrade_name does not match $pending_path at $target_sha; rebuild the release artifact from that commit."
 
 notes="$tmp/notes.md"
 {
@@ -294,11 +317,17 @@ expected_assets=$(jq -cn \
     {name: $sn, size: $ss, digest: $sd}
   ]')
 
+want_prerelease=false
+if [ "$dev_cut" = true ]; then
+  want_prerelease=true
+fi
+
 verify_assets_match() {
   local rel_json=$1 want_draft=$2
-  jq -e --arg t "$tag" --argjson wd "$want_draft" --argjson exp "$expected_assets" '
+  jq -e --arg t "$tag" --argjson wd "$want_draft" --argjson wp "$want_prerelease" --argjson exp "$expected_assets" '
     .tag_name == $t and
     .draft == $wd and
+    .prerelease == $wp and
     (.assets | length) == ($exp | length) and
     ((.assets | map({key: .name, value: {state: .state, size: .size, digest: (.digest // "")}}) | from_entries) as $rem |
       all($exp[]; $rem[.name].state == "uploaded" and $rem[.name].size == .size and $rem[.name].digest == .digest))
@@ -318,13 +347,11 @@ check_release_body() {
     { echo "::error::$label body does not match the staged release notes." >&2; return 1; }
 }
 
-gh release create "$tag" "${staged_files[@]}" \
-  -R "$repo" \
-  --draft \
-  --latest=false \
-  --target "$target_sha" \
-  --title "$release_title" \
-  --notes-file "$notes"
+create_args=(--draft --latest=false --target "$target_sha" --title "$release_title" --notes-file "$notes")
+if [ "$dev_cut" = true ]; then
+  create_args+=(--prerelease)
+fi
+gh release create "$tag" "${staged_files[@]}" -R "$repo" "${create_args[@]}"
 
 draft_matches=$(gh api --paginate "repos/$repo/releases?per_page=100" |
   jq -s --arg t "$tag" 'add // [] | map(select(.tag_name == $t))') ||
@@ -351,10 +378,19 @@ gh api -X POST "repos/$repo/git/refs" \
   -f "sha=$target_sha" > /dev/null ||
   die "Failed to create tag $tag at $target_sha (draft release $draft_id remains unpublished)."
 
-gh api -X PATCH "repos/$repo/releases/$draft_id" \
-  -F draft=false \
-  -f make_latest=true > /dev/null ||
-  die "Tag $tag was created at $target_sha, but publishing draft release $draft_id failed. Inspect draft $draft_id; do not delete or move $tag."
+if [ "$dev_cut" = true ]; then
+  gh api -X PATCH "repos/$repo/releases/$draft_id" \
+    -F draft=false \
+    -F prerelease=true \
+    -f make_latest=false > /dev/null ||
+    die "Tag $tag was created at $target_sha, but publishing draft prerelease $draft_id failed. Inspect draft $draft_id; do not delete or move $tag."
+else
+  gh api -X PATCH "repos/$repo/releases/$draft_id" \
+    -F draft=false \
+    -F prerelease=false \
+    -f make_latest=true > /dev/null ||
+    die "Tag $tag was created at $target_sha, but publishing draft release $draft_id failed. Inspect draft $draft_id; do not delete or move $tag."
+fi
 
 rel_json=$(gh api "repos/$repo/releases/tags/$tag") ||
   die "Published release $tag could not be read back."

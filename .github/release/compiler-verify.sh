@@ -50,6 +50,17 @@ windows_manifest=${10:-}
 windows_sha=${11:-}
 
 is_semver "$version" || die "Invalid version: '$version'."
+dev_cut=${DEV_CUT:-false}
+case "$dev_cut" in
+  true | false) ;;
+  *) die "Invalid DEV_CUT: '$dev_cut' (expected true or false)." ;;
+esac
+publish_version=${PUBLISH_VERSION:-$version}
+if [ "$dev_cut" = true ]; then
+  is_dev_semver "$publish_version" || die "Invalid dev PUBLISH_VERSION: '$publish_version'."
+else
+  [ "$publish_version" = "$version" ] || die "PUBLISH_VERSION '$publish_version' must match '$version' when DEV_CUT=false."
+fi
 for d in "$linux_manifest" "$linux_sha" "$macos_manifest" "$macos_sha"; do
   is_sha256 "$d" || die "Invalid SHA-256 digest: '$d'."
 done
@@ -172,17 +183,21 @@ LC_ALL=C tr -d '\000' < "$meta_dir/$upgrade_name" | cmp -s - "$meta_dir/$upgrade
 
 rm -rf "$out_dir"
 mkdir -p "$out_dir"
-linux_archive="blood-${version}-linux-x86_64.tar.gz"
-linux_arm64_archive="blood-${version}-linux-arm64.tar.gz"
-macos_archive="blood-${version}-macos-arm64.tar.gz"
-cp "$linux_dir/$linux_archive" "$out_dir/$linux_archive"
+linux_src="blood-${version}-linux-x86_64.tar.gz"
+linux_arm64_src="blood-${version}-linux-arm64.tar.gz"
+macos_src="blood-${version}-macos-arm64.tar.gz"
+windows_src="blood-${version}-windows-x86_64.zip"
+linux_archive="blood-${publish_version}-linux-x86_64.tar.gz"
+linux_arm64_archive="blood-${publish_version}-linux-arm64.tar.gz"
+macos_archive="blood-${publish_version}-macos-arm64.tar.gz"
+cp "$linux_dir/$linux_src" "$out_dir/$linux_archive"
 if [ "$include_linux_arm64" = true ]; then
-  cp "$linux_arm64_dir/$linux_arm64_archive" "$out_dir/$linux_arm64_archive"
+  cp "$linux_arm64_dir/$linux_arm64_src" "$out_dir/$linux_arm64_archive"
 fi
-cp "$macos_dir/$macos_archive" "$out_dir/$macos_archive"
+cp "$macos_dir/$macos_src" "$out_dir/$macos_archive"
 if [ "$include_windows" = true ]; then
-  windows_archive="blood-${version}-windows-x86_64.zip"
-  cp "$windows_dir/$windows_archive" "$out_dir/$windows_archive"
+  windows_archive="blood-${publish_version}-windows-x86_64.zip"
+  cp "$windows_dir/$windows_src" "$out_dir/$windows_archive"
 fi
 cp "$meta_dir/$upgrade_name" "$out_dir/$upgrade_name"
 cp "$meta_dir/$api_diff_name" "$out_dir/$api_diff_name"
