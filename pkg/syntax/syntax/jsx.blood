@@ -1,0 +1,499 @@
+/// Compact 31-bit JSX/TSX lexical context tracker and plain-text scanner (zero heap allocation).
+///
+/// Stored in `Lexer.jsx` (reclaimed from `State`'s 4-byte alignment padding via `PackedState`):
+/// bit 31 (`JSX_FLAG_TSX`) distinguishes `tsx` from `jsx`, and bits `0..30` hold the 3-bit
+/// tag-header `mode` plus a 28-bit (7-nibble) stack packed from the LSB upward with non-zero
+/// nibbles (`1..=15`). `Lexer.flags`, `Lexer.next_fp`, and `State.Template` stay completely
+/// unaliased, preserving full WebScript `for_mask` (15-bit) and `WsCtx.ext` (4-slot) capacity.
+namespace syntax
+
+priv const JSX_FLAG_TSX: u32 = 1 << 31
+priv const JSX_RAW_MASK: u32 = JSX_FLAG_TSX - 1
+
+priv const JSX_MODE_MASK: u32 = 0x7
+priv const JSX_MODE_IDLE: u32 = 0
+priv const JSX_MODE_TAG_NAME: u32 = 1
+priv const JSX_MODE_TAG_AFTER_NAME: u32 = 2
+priv const JSX_MODE_TAG_EXTENDS: u32 = 3
+priv const JSX_MODE_TAG_ATTRS: u32 = 4
+priv const JSX_MODE_TAG_SLASH: u32 = 5
+priv const JSX_MODE_TAG_TYPE_ARGS: u32 = 6
+priv const JSX_MODE_CLOSE_TAG: u32 = 7
+
+priv const JSX_STACK_SHIFT: u32 = 3
+priv const JSX_STACK_MASK: u32 = 0x0FFF_FFFF
+priv const JSX_STACK_TOP_SLOT: u32 = 0x0F00_0000
+priv const JSX_STACK_TWO_SLOTS: u32 = 0x0FF0_0000
+priv const JSX_PURE_TEXT_FULL: u32 = 0x0777_7777
+priv const JSX_TEXT_MAX: u32 = 7
+priv const JSX_EXPR_BASE: u32 = 8
+priv const JSX_EXPR_MAX: u32 = 14
+priv const JSX_OPEN_TAG: u32 = 15
+
+/// JSX dialect enabled on a `.WebScript` lexer.
+@derive(Copy, Eq)
+priv enum JsxKind {
+    Off,
+    Jsx,
+    Tsx,
+}
+
+/// Operator-run boundary policy for `syntax_scan_operator` so JSX delimiters stay O(n) and never
+/// coalesce across a mode transition (for example `=<p>`, `<>&amp;`, `>&amp;`, or `<Foo<Bar>>`).
+@derive(Copy, Eq)
+priv enum JsxOp {
+    Off,
+    Script,
+    Tag,
+    TypeArgs,
+}
+
+/// Enclosing `WsCtx` position relevant to JSX: expression start (may open JSX), immediately after
+/// a `const` modifier inside `TAG_NAME` (`VAR_DECL`), or blocked.
+@derive(Copy, Eq)
+priv enum JsxOpen {
+    Allowed,
+    AfterConst,
+    Blocked,
+}
+
+/// How `syntax_advance_ws` should update `WsCtx` after a JSX state transition.
+@derive(Copy, Eq)
+priv enum JsxWsAction {
+    Skip,
+    Advance,
+    AllowThenAdvance,
+    AdvanceThenAllow,
+    SetAllow,
+    SetDisallow,
+}
+
+priv fn jsx_mode(raw: u32) -> u32 { raw & JSX_MODE_MASK }
+
+priv fn jsx_stack(raw: u32) -> u32 { (raw >> JSX_STACK_SHIFT) & JSX_STACK_MASK }
+
+priv fn jsx_pack(mode: u32, stack: u32) -> u32 {
+    (mode & JSX_MODE_MASK) | ((stack & JSX_STACK_MASK) << JSX_STACK_SHIFT)
+}
+
+priv fn jsx_stack_is_text(stack: u32) -> bool {
+    let top: u32 = stack & 0xF
+    top >= 1 && top <= JSX_TEXT_MAX
+}
+
+priv fn jsx_stack_is_code(stack: u32) -> bool {
+    let top: u32 = stack & 0xF
+    top == 0 || (top >= JSX_EXPR_BASE && top <= JSX_EXPR_MAX)
+}
+
+priv fn jsx_is_text(raw: u32) -> bool {
+    jsx_mode(raw) == JSX_MODE_IDLE && jsx_stack_is_text(jsx_stack(raw))
+}
+
+priv fn jsx_is_code(raw: u32) -> bool {
+    jsx_mode(raw) == JSX_MODE_IDLE && jsx_stack_is_code(jsx_stack(raw))
+}
+
+priv fn jsx_is_sig_cand(raw: u32) -> bool {
+    jsx_mode(raw) == JSX_MODE_TAG_AFTER_NAME && jsx_stack_is_code(jsx_stack(raw))
+}
+
+priv fn tsx_is_one_upper_tag(bytes: [u8], gt_at: u64) -> bool {
+    gt_at >= 2 && bytes[gt_at - 2] == '<' && syntax_is_upper(bytes[gt_at - 1])
+}
+
+/// Returns whether `(` at `open_at` begins a typed or defaulted TSX parameter prefix on the
+/// same line (`(x:`, `(x?:`, `(...x:`, `(x =`), excluding URL schemes (`://`), trailing `:/`,
+/// and `==`/`=>`, and failing closed when the cap truncates those exclusion bytes.
+/// Bounded to `SYNTAX_REGEX_NEXT_CAP` bytes; because skipped bytes cannot contain `<`, `>`, or
+/// `(`, scans across distinct `>(` sites are disjoint (O(n) total). Returns `(matched, read_end)`
+/// with `read_end <= min(n, open_at + SYNTAX_REGEX_NEXT_CAP)` covering every inspected byte.
+priv fn tsx_generic_sig_scan(bytes: [u8], open_at: u64, n: u64) -> (bool, u64) {
+    let limit: u64 = if n - open_at > SYNTAX_REGEX_NEXT_CAP {
+        open_at + SYNTAX_REGEX_NEXT_CAP
+    } else {
+        n
+    }
+    let i: u64 = syntax_ws_next_nonspace(bytes, open_at + 1, limit)
+    let is_rest: bool = i + 2 < limit && bytes[i] == '.' && bytes[i + 1] == '.' && bytes[i + 2] == '.'
+    if is_rest { i = syntax_ws_next_nonspace(bytes, i + 3, limit) }
+    if !syntax_ws_ident_start_at(bytes, i, limit) {
+        return (false, if limit - i > 3 { i + 3 } else { limit })
+    }
+    i += 1
+    while i < limit {
+        let c: u8 = bytes[i]
+        if c >= 0xC2 && syntax_ws_unicode_space_len(bytes, i, limit) > 0 { break }
+        if !syntax_ident_cont(.WebScript, c) { break }
+        i += 1
+    }
+    i = syntax_ws_next_nonspace(bytes, i, limit)
+    let is_opt: bool = !is_rest && i < limit && bytes[i] == '?'
+    if is_opt { i = syntax_ws_next_nonspace(bytes, i + 1, limit) }
+    let read_end: u64 = if limit - i > 3 { i + 3 } else { limit }
+    if i >= limit { return (false, limit) }
+    if bytes[i] == ':' {
+        if i + 1 >= limit { return (limit == n, limit) }
+        if bytes[i + 1] == '/' && (i + 2 >= limit || bytes[i + 2] == '/') {
+            return (false, read_end)
+        }
+        return (true, read_end)
+    }
+    if !is_rest && !is_opt && bytes[i] == '=' {
+        if i + 1 >= limit { return (limit == n, limit) }
+        let is_cmp_or_arrow: bool = bytes[i + 1] == '=' || bytes[i + 1] == '>'
+        return (!is_cmp_or_arrow, read_end)
+    }
+    (false, read_end)
+}
+
+priv fn is_jsx_attr_quote(lexer: Lexer) -> bool {
+    (lexer.language is .WebScript)
+        && (lexer.flags & SYNTAX_FLAG_JSX) != 0
+        && (lexer.jsx & JSX_MODE_MASK) == JSX_MODE_TAG_ATTRS
+}
+
+priv fn jsx_op_mode(raw: u32) -> JsxOp {
+    let mode: u32 = jsx_mode(raw)
+    if mode == JSX_MODE_IDLE { return .Script }
+    if mode == JSX_MODE_TAG_TYPE_ARGS { return .TypeArgs }
+    .Tag
+}
+
+priv fn jsx_breaks_punct(raw: u32, first: u8, next: u8) -> bool {
+    let mode: u32 = jsx_mode(raw)
+    if mode != JSX_MODE_IDLE { return mode != JSX_MODE_TAG_TYPE_ARGS }
+    first == '}' || next == '}'
+}
+
+/// Pushes one open JSX element onto `stack`. On overflow, saturates only a pure-text stack
+/// (`0x0777_7777`, 49 nested tags with no enclosing expression or attribute frame); otherwise
+/// returns `0` so an untracked inner element cannot swallow a closing `}` and strand later code.
+priv fn jsx_push_text(stack: u32) -> u32 {
+    let top: u32 = stack & 0xF
+    if top >= 1 && top < JSX_TEXT_MAX { return (stack & 0x0FFF_FFF0) | (top + 1) }
+    if (stack & JSX_STACK_TOP_SLOT) == 0 { return (stack << 4) | 1 }
+    if stack == JSX_PURE_TEXT_FULL { return stack }
+    0
+}
+
+priv fn jsx_open_text_action(stack: u32) -> (u32, JsxWsAction) {
+    let ns: u32 = jsx_push_text(stack)
+    (jsx_pack(JSX_MODE_IDLE, ns), if ns == 0 { .Advance } else { .SetAllow })
+}
+
+priv fn jsx_pop_text(stack: u32) -> u32 {
+    let top: u32 = stack & 0xF
+    if top > 1 && top <= JSX_TEXT_MAX { return (stack & 0x0FFF_FFF0) | (top - 1) }
+    if top == 1 { return stack >> 4 }
+    stack
+}
+
+priv fn jsx_pop_text_run(stack: u32) -> u32 {
+    let s: u32 = stack
+    while jsx_stack_is_text(s) { s = s >> 4 }
+    s
+}
+
+priv fn jsx_push_count(stack: u32) -> Option<u32> {
+    let top: u32 = stack & 0xF
+    if top >= JSX_EXPR_BASE && top < JSX_EXPR_MAX {
+        return .Some((stack & 0x0FFF_FFF0) | (top + 1))
+    }
+    if (stack & JSX_STACK_TOP_SLOT) == 0 { return .Some((stack << 4) | JSX_EXPR_BASE) }
+    .None
+}
+
+priv fn jsx_push_marked_count(stack: u32) -> Option<u32> {
+    if (stack & JSX_STACK_TWO_SLOTS) != 0 { return .None }
+    .Some((stack << 8) | (JSX_OPEN_TAG << 4) | JSX_EXPR_BASE)
+}
+
+priv fn jsx_pop_count(stack: u32) -> (u32, bool) {
+    let top: u32 = stack & 0xF
+    if top > JSX_EXPR_BASE && top <= JSX_EXPR_MAX {
+        return ((stack & 0x0FFF_FFF0) | (top - 1), false)
+    }
+    if top == JSX_EXPR_BASE {
+        let rest: u32 = stack >> 4
+        if (rest & 0xF) == JSX_OPEN_TAG { return (rest >> 4, true) }
+        return (rest, false)
+    }
+    (stack, false)
+}
+
+/// True when `<` at `at` starts a JSX child tag, fragment, or closing tag inside JSX text.
+/// Reads at most `bytes[at + 1..at + 4]`, fitting inside the 4-byte long-line `next` window.
+priv fn jsx_starts_tag_in_text(bytes: [u8], at: u64, n: u64) -> bool {
+    if at + 1 >= n { return false }
+    let c1: u8 = bytes[at + 1]
+    c1 == '>' || c1 == '/' || syntax_ws_ident_start_at(bytes, at + 1, n)
+}
+
+/// Scans one run inside JSX text: whitespace as `.Space`, `{` as `.Punctuation`, tag-starting
+/// `<` or `<>` as `.Operator`, and all other non-whitespace text as `.Plain`. In `tsx`, unescaped
+/// `}` and `=>` (both disallowed in `JSXTextCharacter`) are also emitted as `.Punctuation` and
+/// `.Operator` so `advance_jsx` recovers from bare generic signatures such as `<TData>(x) => TData`.
+priv fn scan_jsx_text(bytes: [u8], at: u64, n: u64, kind: JsxKind) -> Run {
+    if syntax_ws_space_len(bytes, at, n) > 0 {
+        return Run { end: syntax_ws_next_nonspace(bytes, at, n), tone: .Space }
+    }
+    let byte: u8 = bytes[at]
+    let recover: bool = kind is .Tsx
+    if byte == '{' || (recover && byte == '}') {
+        return Run { end: at + 1, tone: .Punctuation }
+    }
+    if recover && byte == '=' && at + 1 < n && bytes[at + 1] == '>' {
+        return Run { end: at + 2, tone: .Operator }
+    }
+    if byte == '<' && jsx_starts_tag_in_text(bytes, at, n) {
+        let end: u64 = if bytes[at + 1] == '>' { at + 2 } else { at + 1 }
+        return Run { end, tone: .Operator }
+    }
+    let j: u64 = at
+    while j < n {
+        let c: u8 = bytes[j]
+        if c == '{' || (recover && c == '}') { break }
+        if recover && c == '=' && j + 1 < n && bytes[j + 1] == '>' { break }
+        if c == '<' && jsx_starts_tag_in_text(bytes, j, n) { break }
+        if syntax_ws_space_len(bytes, j, n) > 0 { break }
+        j = if c < 0x80 { j + 1 } else { syntax_align(bytes, j + 1, n) }
+    }
+    Run { end: j, tone: .Plain }
+}
+
+priv fn jsx_is_word_tone(tone: Tone) -> bool {
+    match tone {
+        .Keyword | .Type | .Function | .Property | .Parameter | .Variable | .Constant => true,
+        .Plain | .Space | .StringLit | .Comment | .Number | .Operator | .Punctuation
+        | .Addition | .Deletion | .Info => false,
+    }
+}
+
+priv fn jsx_close_action(stack: u32) -> (u32, JsxWsAction) {
+    if (stack & 0xF) == JSX_OPEN_TAG {
+        return (jsx_pack(JSX_MODE_TAG_ATTRS, stack >> 4), .Skip)
+    }
+    let action: JsxWsAction = if jsx_stack_is_text(stack) { .SetAllow } else { .SetDisallow }
+    (jsx_pack(JSX_MODE_IDLE, stack), action)
+}
+
+priv fn jsx_tag_end(stack: u32, bytes: [u8], start: u64, rlen: u64, tone: Tone) -> Option<(u32, JsxWsAction)> {
+    if !(tone is .Operator) { return .None }
+    let b0: u8 = bytes[start]
+    if rlen == 1 && b0 == '>' { return .Some(jsx_open_text_action(stack)) }
+    if rlen == 2 && b0 == '/' && bytes[start + 1] == '>' { return .Some(jsx_close_action(stack)) }
+    if rlen == 1 && b0 == '/' { return .Some((jsx_pack(JSX_MODE_TAG_SLASH, stack), .Skip)) }
+    .None
+}
+
+priv fn jsx_open_attr_expr(stack: u32) -> (u32, JsxWsAction) {
+    match jsx_push_marked_count(stack) {
+        .Some(ns) => (jsx_pack(JSX_MODE_IDLE, ns), .AllowThenAdvance),
+        .None => (0, .AllowThenAdvance),
+    }
+}
+
+priv fn jsx_advance_expr_punct(stack_in: u32, bytes: [u8], start: u64, end: u64) -> (u32, JsxWsAction) {
+    let stack: u32 = stack_in
+    let i: u64 = start
+    while i < end {
+        let c: u8 = bytes[i]
+        if c == '{' {
+            match jsx_push_count(stack) {
+                .Some(ns) => stack = ns,
+                .None => return (0, .Advance),
+            }
+        } else if c == '}' {
+            let (ns, hit_open_tag) = jsx_pop_count(stack)
+            if hit_open_tag { return (jsx_pack(JSX_MODE_TAG_ATTRS, ns), .Advance) }
+            if jsx_stack_is_text(ns) { return (jsx_pack(JSX_MODE_IDLE, ns), .AdvanceThenAllow) }
+            stack = ns
+        }
+        i += 1
+    }
+    (jsx_pack(JSX_MODE_IDLE, stack), .Advance)
+}
+
+priv fn jsx_abort_tag(stack: u32, bytes: [u8], start: u64, end: u64, tone: Tone) -> (u32, JsxWsAction) {
+    let s: u32 = stack
+    while (s & 0xF) == JSX_OPEN_TAG { s = s >> 4 }
+    if jsx_stack_is_text(s) { return (jsx_pack(JSX_MODE_IDLE, s), .SetAllow) }
+    if s != 0 && (tone is .Punctuation) {
+        return jsx_advance_expr_punct(s, bytes, start, end)
+    }
+    (jsx_pack(JSX_MODE_IDLE, s), .Advance)
+}
+
+/// Advances the packed 31-bit JSX state for one emitted run and returns the paired `WsCtx` action.
+priv fn advance_jsx(
+    raw: u32, kind: JsxKind, open_ok: JsxOpen, bytes: [u8], line: str, start: u64, end: u64, tone: Tone,
+) -> (u32, JsxWsAction) {
+    if start >= end { return (raw, .Skip) }
+    let is_tsx: bool = kind is .Tsx
+    let mode: u32 = jsx_mode(raw)
+    let stack: u32 = jsx_stack(raw)
+    if (tone is .Space) || (tone is .Comment) {
+        let keep_ws: bool = jsx_is_code(raw)
+            || mode == JSX_MODE_TAG_NAME
+            || mode == JSX_MODE_TAG_AFTER_NAME
+            || mode == JSX_MODE_TAG_EXTENDS
+        return (raw, if keep_ws { .Advance } else { .Skip })
+    }
+    let b0: u8 = bytes[start]
+    let rlen: u64 = end - start
+    let n: u64 = bytes.len()
+    if mode == JSX_MODE_IDLE {
+        if jsx_stack_is_text(stack) {
+            if (tone is .Punctuation) && rlen == 1 && b0 == '{' {
+                return match jsx_push_count(stack) {
+                    .Some(ns) => (jsx_pack(JSX_MODE_IDLE, ns), .AllowThenAdvance),
+                    .None => (0, .AllowThenAdvance),
+                }
+            }
+            if is_tsx && (((tone is .Punctuation) && rlen == 1 && b0 == '}')
+                || ((tone is .Operator) && rlen == 2 && b0 == '=' && bytes[start + 1] == '>')) {
+                return jsx_abort_tag(jsx_pop_text_run(stack), bytes, start, end, tone)
+            }
+            if (tone is .Operator) && b0 == '<' {
+                if rlen == 2 && bytes[start + 1] == '>' { return jsx_open_text_action(stack) }
+                if rlen == 1 && start + 1 < n && bytes[start + 1] == '/' {
+                    return (jsx_pack(JSX_MODE_CLOSE_TAG, stack), .Skip)
+                }
+                if rlen == 1 && syntax_ws_ident_start_at(bytes, start + 1, n) {
+                    return (jsx_pack(JSX_MODE_TAG_NAME, stack), .SetAllow)
+                }
+            }
+            return (raw, .Skip)
+        }
+        if (open_ok is .Allowed) && (tone is .Operator) && b0 == '<' {
+            if rlen == 2 && bytes[start + 1] == '>' { return jsx_open_text_action(stack) }
+            if rlen == 1 && syntax_ws_ident_start_at(bytes, start + 1, n) {
+                if (stack & JSX_STACK_TOP_SLOT) == 0 {
+                    return (jsx_pack(JSX_MODE_TAG_NAME, stack), .Advance)
+                }
+                return (0, .Advance)
+            }
+        }
+        if stack != 0 && (tone is .Punctuation) {
+            return jsx_advance_expr_punct(stack, bytes, start, end)
+        }
+        return (raw, .Advance)
+    }
+    if mode == JSX_MODE_TAG_NAME {
+        // In TSX, keep `<const ...>` in `TAG_NAME` (recording `VAR_DECL` via `.Advance`) so a
+        // following word `T` enters `TAG_AFTER_NAME` (aborting `<const T extends X>`, `<const T = X>`,
+        // and `<const T,>`), while non-word continuations fall through to `TAG_AFTER_NAME` below.
+        if is_tsx && (tone is .Keyword) && jsx_stack_is_code(stack)
+            && start > 0 && bytes[start - 1] == '<' && line[start..end] == "const" {
+            return (raw, .Advance)
+        }
+        let is_hyphen_num: bool = (tone is .Number) && start > 0 && bytes[start - 1] == '-'
+        if jsx_is_word_tone(tone) || is_hyphen_num {
+            return (jsx_pack(JSX_MODE_TAG_AFTER_NAME, stack), .SetDisallow)
+        }
+        if !(open_ok is .AfterConst) {
+            return jsx_abort_tag(stack, bytes, start, end, tone)
+        }
+    }
+    if mode == JSX_MODE_TAG_NAME || mode == JSX_MODE_TAG_AFTER_NAME {
+        // TSX-only generic-signature guard at expression start (including inside JSX `{...}`):
+        // abort single-uppercase-letter `<T>(` and same-line typed/defaulted parameter prefixes
+        // (`<TData>(x:`, `(x?:`, `(...x:`, `(x =`) before committing the parameter list to JSX
+        // text; remaining bare signatures (e.g. multiline `<TData>(` or `<TData>()`) recover on
+        // unescaped `=>` or `}` in `scan_jsx_text`.
+        if is_tsx && jsx_is_sig_cand(raw) && (tone is .Operator) && rlen == 1 && b0 == '>'
+            && end < n && bytes[end] == '(' {
+            let is_sig: bool = if tsx_is_one_upper_tag(bytes, start) {
+                true
+            } else {
+                let (matched, _) = tsx_generic_sig_scan(bytes, end, n)
+                matched
+            }
+            if is_sig { return jsx_abort_tag(stack, bytes, start, end, tone) }
+        }
+        if jsx_tag_end(stack, bytes, start, rlen, tone) is .Some(done) { return done }
+        if is_tsx && (tone is .Operator) && rlen == 1 && b0 == '<' {
+            return match jsx_push_marked_count(stack) {
+                .Some(ns) => (jsx_pack(JSX_MODE_TAG_TYPE_ARGS, ns), .Skip),
+                .None => (0, .Advance),
+            }
+        }
+        if (tone is .Operator) && syntax_all_byte(bytes, start, end, '-') {
+            let cont: bool = end < n
+                && (syntax_ws_ident_start_at(bytes, end, n) || syntax_is_digit(bytes[end]))
+            let next_mode: u32 = if cont { JSX_MODE_TAG_NAME } else { JSX_MODE_TAG_AFTER_NAME }
+            return (jsx_pack(next_mode, stack), .Skip)
+        }
+        if (tone is .Punctuation) && rlen == 1 && (b0 == '.' || b0 == ':') {
+            return (jsx_pack(JSX_MODE_TAG_NAME, stack), if b0 == '.' { .Advance } else { .SetDisallow })
+        }
+        if (tone is .Punctuation) && rlen == 1 && b0 == '{' { return jsx_open_attr_expr(stack) }
+        if is_tsx && (tone is .Keyword) && jsx_stack_is_code(stack) && line[start..end] == "extends" {
+            return (jsx_pack(JSX_MODE_TAG_EXTENDS, stack), .Advance)
+        }
+        if jsx_is_word_tone(tone) { return (jsx_pack(JSX_MODE_TAG_ATTRS, stack), .Skip) }
+        return jsx_abort_tag(stack, bytes, start, end, tone)
+    }
+    if mode == JSX_MODE_TAG_EXTENDS {
+        if jsx_tag_end(stack, bytes, start, rlen, tone) is .Some(done) { return done }
+        // Require an immediately following identifier start or `-` so `<T extends-1>`,
+        // `<T extends-.5>`, and `<T extends- 1>` abort as negative literal type constraints.
+        let is_hyphen_attr: bool = start > 0 && bytes[start - 1] == 's'
+            && syntax_all_byte(bytes, start, end, '-')
+            && end < n && (syntax_ws_ident_start_at(bytes, end, n) || bytes[end] == '-')
+        let is_attr_cont: bool = ((tone is .Operator) && ((rlen == 1 && b0 == '=') || is_hyphen_attr))
+            || ((tone is .Punctuation) && rlen == 1 && b0 == ':')
+        if is_attr_cont { return (jsx_pack(JSX_MODE_TAG_ATTRS, stack), .Skip) }
+        return jsx_abort_tag(stack, bytes, start, end, tone)
+    }
+    if mode == JSX_MODE_TAG_ATTRS {
+        if jsx_tag_end(stack, bytes, start, rlen, tone) is .Some(done) { return done }
+        // Direct JSX-valued attribute (e.g. `<Box icon=<Icon/>>` or `<Box icon=<>...</>>`):
+        // reserve two nibbles so `JSX_OPEN_TAG` can always be followed by a text frame on `>`.
+        if (tone is .Operator) && rlen == 1 && b0 == '<' && start + 1 < n {
+            let is_frag: bool = bytes[start + 1] == '>'
+            if is_frag || syntax_ws_ident_start_at(bytes, start + 1, n) {
+                if (stack & JSX_STACK_TWO_SLOTS) != 0 { return (0, .Skip) }
+                let ns: u32 = (stack << 4) | JSX_OPEN_TAG
+                let next_mode: u32 = if is_frag { JSX_MODE_TAG_ATTRS } else { JSX_MODE_TAG_NAME }
+                return (jsx_pack(next_mode, ns), .Skip)
+            }
+        }
+        if (tone is .Punctuation) && rlen == 1 {
+            if b0 == '{' { return jsx_open_attr_expr(stack) }
+            if b0 == ',' || b0 == ';' || b0 == '(' || b0 == ')' || b0 == '[' || b0 == ']' || b0 == '}' {
+                return jsx_abort_tag(stack, bytes, start, end, tone)
+            }
+        }
+        return (raw, .Skip)
+    }
+    if mode == JSX_MODE_TAG_SLASH {
+        if (tone is .Operator) && rlen == 1 && b0 == '>' { return jsx_close_action(stack) }
+        return jsx_abort_tag(stack, bytes, start, end, tone)
+    }
+    if mode == JSX_MODE_TAG_TYPE_ARGS {
+        if (tone is .Operator) && rlen == 1 && b0 == '<' {
+            return match jsx_push_count(stack) {
+                .Some(ns) => (jsx_pack(JSX_MODE_TAG_TYPE_ARGS, ns), .Skip),
+                .None => (0, .Advance),
+            }
+        }
+        if (tone is .Operator) && rlen == 1 && b0 == '>' {
+            let (ns, hit_open_tag) = jsx_pop_count(stack)
+            let next_mode: u32 = if hit_open_tag { JSX_MODE_TAG_ATTRS } else { JSX_MODE_TAG_TYPE_ARGS }
+            return (jsx_pack(next_mode, ns), .Skip)
+        }
+        return (raw, .Skip)
+    }
+    // JSX_MODE_CLOSE_TAG
+    if (tone is .Operator) && ((rlen == 1 && b0 == '>') || (rlen == 2 && b0 == '/' && bytes[start + 1] == '>')) {
+        return jsx_close_action(jsx_pop_text(stack))
+    }
+    let keep_close: bool = ((tone is .Operator) && ((rlen == 1 && b0 == '/') || syntax_all_byte(bytes, start, end, '-')))
+        || ((tone is .Punctuation) && rlen == 1 && (b0 == '.' || b0 == ':'))
+        || jsx_is_word_tone(tone)
+        || (tone is .Number)
+    if keep_close { return (raw, .Skip) }
+    (jsx_pack(JSX_MODE_IDLE, stack), .SetAllow)
+}
