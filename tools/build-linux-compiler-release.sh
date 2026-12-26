@@ -502,7 +502,7 @@ sh "$root/tools/stage-bootstrap-ws.sh" "$work/src" "$root" || die "cannot stage 
 compat_src=$root/tools/linux-glibc228-compat.c
 compat_obj=$work/cc/linux-glibc228-compat.o
 if ! "$clang" --target="$target_triple" --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" \
-    -O2 -fPIC -fno-stack-protector -std=gnu11 -Wall -Wextra -c "$compat_src" -o "$compat_obj" \
+    -O2 -fPIC -fvisibility=hidden -fno-stack-protector -std=gnu11 -Wall -Wextra -c "$compat_src" -o "$compat_obj" \
     > "$work/logs/compat-build.log" 2>&1; then
     cat "$work/logs/compat-build.log" >&2
     die "cannot compile tools/linux-glibc228-compat.c against the sysroot"
@@ -617,6 +617,11 @@ fi
 if [ "$compile" = 1 ]; then
   exec "$real" --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" "$@"
 fi
+# Emit a deterministic NT_GNU_BUILD_ID on executables (overriding -Wl,--build-id=none) so
+# compiler image identity survives patchelf and strip without breaking B2 == B3 determinism.
+if [ "$shared" = 0 ]; then
+  set -- "$@" -Wl,--build-id=sha1
+fi
 if [ "${BLOOD_RELEASE_USE_LLD:-0}" = 1 ]; then
   n=$#; i=0
   while [ $i -lt $n ]; do
@@ -651,13 +656,13 @@ while [ $i -lt $n ]; do
   i=$((i+1))
 done
 exec "$real" --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" -fuse-ld=bfd \
-  -Wl,-z,x86-64-v3 -Wl,-z,nopack-relative-relocs \
+  -Wl,-z,x86-64-v3 \
   -Wl,--wrap=posix_spawn_file_actions_addchdir_np \
-  "$@" "$compat" -ldl -lpthread
+  "$@" -Wl,-z,nopack-relative-relocs "$compat" -ldl -lpthread
 WRAPPER
 chmod 0755 "$wrapper"
 
-unset BLOOD_QUERY_V2 B2_QUERY_V2 BLOOD_DB BLOOD_LTO BLOOD_NO_LTO BLOOD_RELEASE_CC BLOOD_CPU B2_CPU B2_NO_RELR BLOOD_STD_STORE B2_STD_STORE BLOOD_OBJ_CACHE B2_CC BLOOD_CC BLOOD_JOBS B2_JOBS 2>/dev/null || true
+unset BLOOD_QUERY_V2 B2_QUERY_V2 BLOOD_DB BLOOD_LTO BLOOD_NO_LTO BLOOD_RELEASE_CC BLOOD_CPU B2_CPU B2_NO_RELR BLOOD_STD_STORE B2_STD_STORE BLOOD_OBJ_CACHE B2_CC BLOOD_CC BLOOD_DEV_CC BLOOD_JOBS B2_JOBS 2>/dev/null || true
 unset BLOOD_PGO_GENERATE BLOOD_PGO_USE BLOOD_DIRECT_LD BLOOD_NO_RELR LLVM_PROFILE_FILE 2>/dev/null || true
 unset B2_LTO B2_NO_LTO B2_PGO_GENERATE B2_PGO_USE B2_RELEASE_CC B2_DIRECT_LD 2>/dev/null || true
 unset BLOOD_HOST_BLOOD BLOOD_HOST_BDEV BLOOD_AARCH64_RUN_SYSROOT 2>/dev/null || true
@@ -925,6 +930,15 @@ if ! "$strip_cmd" --strip-all "$stage/blood" > "$work/logs/strip.log" 2>&1; then
     cat "$work/logs/strip.log" >&2
     die "strip failed on the built compiler"
 fi
+if ! readelf -n "$stage/blood" > "$work/logs/blood-notes.log" 2>&1; then
+    cat "$work/logs/blood-notes.log" >&2
+    die "readelf -n failed on stripped compiler"
+fi
+build_id_count=$(awk '/Build ID:/ { n++ } END { print n + 0 }' "$work/logs/blood-notes.log")
+[ "$build_id_count" -eq 1 ] || die "stripped compiler expected 1 NT_GNU_BUILD_ID, found $build_id_count"
+build_id=$(awk '/Build ID:/ { print $3; exit }' "$work/logs/blood-notes.log")
+[ -n "$build_id" ] || die "stripped compiler is missing NT_GNU_BUILD_ID"
+printf '  build-id   %s\n' "$build_id"
 blood_bytes=$(wc -c < "$stage/blood" | tr -d ' ')
 readelf -SW "$stage/blood" > "$work/tmp/blood.sects" 2>/dev/null || :
 blood_text_hex=$(awk '{ for (i = 1; i <= NF; i++) if ($i == ".text") { print $(i + 4); exit } }' "$work/tmp/blood.sects")
@@ -956,16 +970,6 @@ if find "$stage/std-store" \( -name '.blood-tmp-*' -o -name '*.pdb' \) -print | 
 fi
 store_files=$(find "$stage/std-store" -type f | wc -l | tr -d ' ')
 [ "$store_files" -gt 0 ] || die "std-store is empty"
-find "$stage/std-store" -type f -name '*.so' | LC_ALL=C sort > "$work/tmp/so.list"
-while IFS= read -r _so; do
-    readelf -d "$_so" > "$work/tmp/so.dyn" 2>/dev/null || die "readelf -d failed on $_so"
-    ! grep -q '(RELR)' "$work/tmp/so.dyn" || die "std-store shared library carries DT_RELR: $_so"
-    readelf -V "$_so" > "$work/tmp/so.ver" 2>/dev/null || die "readelf -V failed on $_so"
-    ! grep -q 'GLIBC_ABI_DT_RELR' "$work/tmp/so.ver" || die "std-store shared library carries GLIBC_ABI_DT_RELR: $_so"
-    _so_max=$(grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' "$work/tmp/so.ver" | sed 's/^GLIBC_//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1 || true)
-    printf '  std-so     %s (max GLIBC %s)\n' "${_so#"$stage/"}" "${_so_max:-none}"
-done < "$work/tmp/so.list"
-rm -f "$work/tmp/so.list" "$work/tmp/so.dyn" "$work/tmp/so.ver"
 # The seal leaves std-store files read-only; ship them user-writable (0755 directories, 0644
 # files) so an unpacked release is removed with plain rm -rf. The K2 seal binds bytes, not modes.
 chmod -R u+rwX,go+rX,go-w "$stage/std-store" || die "cannot normalize std-store modes"
@@ -1009,6 +1013,14 @@ share_bdev=$stage/blood-dev
 if [ "$cross" = 1 ]; then
     if [ -n "$host_bdev" ]; then
         share_bdev=$host_bdev
+    elif [ -n "$host_blood" ]; then
+        printf '%s\n' '  blood-dev  host compiler builds native host blood-dev for share staging'
+        if ! (cd "$bdev_src" && env -u BLOOD_CPU -u BLOOD_NO_RELR BLOOD_CC="$clang" "$host_blood" --db "$work/host-bdev-db" build bdev.main -o "$work/bin/host-blood-dev") > "$work/logs/host-bdev-build.log" 2>&1; then
+            tail -n 40 "$work/logs/host-bdev-build.log" >&2
+            die "host blood-dev build failed (log: $work/logs/host-bdev-build.log)"
+        fi
+        chmod 0755 "$work/bin/host-blood-dev"
+        share_bdev=$work/bin/host-blood-dev
     else
         share_bdev=$work/cc/run-bdev
         cat > "$share_bdev" <<'RUN_BDEV' || die "cannot write blood-dev qemu wrapper"

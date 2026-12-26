@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ui_win.h"
+#include "dwrite_c.h"
 
 static QuadInst make_quad(float x, float y, float w, float h, uint8_t r, uint8_t g, uint8_t b, float rad) {
     QuadInst q;
@@ -869,6 +870,8 @@ static bool near_u8(uint8_t got, uint8_t want, int tol) {
 #ifdef UI_WIN_TEST
 void ui_gpu_test_set_capture_backbuffer(UiGpu *g, bool enable);
 uint64_t ui_gpu_test_read_backbuffer(UiGpu *g, uint8_t *dst, uint64_t dst_cap);
+void ui_gpu_test_set_cleartype_params(bool override_on, bool enabled, bool bgr, uint32_t contrast);
+bool ui_gpu_test_has_ct_atlas(const UiGpu *g);
 #endif
 
 // -----------------------------------------------------------------------------
@@ -2008,6 +2011,822 @@ static bool test_text_opsz_offsets_and_growth(void) {
     return ok;
 }
 
+// -----------------------------------------------------------------------------
+// DirectWrite ClearType 3x1 + D3D12 dual-source blending verification
+// -----------------------------------------------------------------------------
+static void count_chroma_bgra(
+    const uint8_t *bgra, uint32_t w, uint32_t h,
+    uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+    uint8_t bg_r, uint8_t bg_g, uint8_t bg_b,
+    uint32_t *out_lit, uint32_t *out_chroma, uint32_t *out_rb_diff, bool *out_all_a255
+) {
+    uint32_t lit = 0u, chroma = 0u, rb_diff = 0u;
+    bool all_a255 = true;
+    if (x1 > w) x1 = w;
+    if (y1 > h) y1 = h;
+    for (uint32_t y = y0; y < y1; y++) {
+        for (uint32_t x = x0; x < x1; x++) {
+            const uint8_t *p = px_at(bgra, w, x, y);
+            uint8_t b = p[0], g = p[1], r = p[2], a = p[3];
+            if (a != 255u) all_a255 = false;
+            if (abs((int)r - (int)bg_r) > 2 || abs((int)g - (int)bg_g) > 2 || abs((int)b - (int)bg_b) > 2) {
+                lit++;
+            }
+            if (r != g || g != b) chroma++;
+            if (r != b) rb_diff++;
+        }
+    }
+    if (out_lit) *out_lit = lit;
+    if (out_chroma) *out_chroma = chroma;
+    if (out_rb_diff) *out_rb_diff = rb_diff;
+    if (out_all_a255) *out_all_a255 = all_a255;
+}
+
+static bool test_cleartype_atlas_and_union_bounds(void) {
+    // 1. ui_f16_bits_to_f32 exactness (including subnormals, zero, normal, inf, nan).
+    bool f16_ok = (ui_f16_bits_to_f32(0x0000u) == 0.0f)
+               && (ui_f16_bits_to_f32(0x8000u) == -0.0f)
+               && (ui_f16_bits_to_f32(0x3C00u) == 1.0f)
+               && (ui_f16_bits_to_f32(0x0400u) == ldexpf(1.0f, -14))
+               && (ui_f16_bits_to_f32(0x0200u) == ldexpf(1.0f, -15))
+               && (ui_f16_bits_to_f32(0x0001u) == ldexpf(1.0f, -24))
+               && (ui_f16_bits_to_f32(0x03FFu) == ldexpf(1023.0f, -24))
+               && isinf(ui_f16_bits_to_f32(0x7C00u))
+               && isnan(ui_f16_bits_to_f32(0x7E00u));
+
+    // 2. Lazy allocation (0 B when disabled, when enabled with no glyphs, or after icon-only glyph)
+    //    and clean invalidation across false -> true -> false.
+    UiText *t = ui_text_create(1.0f);
+    if (!t) return false;
+    bool lazy_ok = (ui_text_atlas_rgba(t) == NULL);
+    GlyphInst gi[32];
+    ClipRect cl[4];
+    uint32_t cn = 0u;
+    const char *word = "Hello";
+    TextRun tr = make_run(10.0f, 4.0f, 120.0f, 24.0f, 0u, (uint32_t)strlen(word), 14u, 0u);
+    uint32_t n0 = ui_text_shape(t, &tr, 1u, (const uint8_t *)word, strlen(word), false, gi, 0u, 32u, cl, &cn, 4u, 0u);
+    lazy_ok = lazy_ok && (n0 == 5u) && (ui_text_atlas_rgba(t) == NULL);
+
+    ui_text_set_cleartype(t, true);
+    lazy_ok = lazy_ok && (ui_text_atlas_rgba(t) == NULL);
+
+    // Icon-only / PUA glyph must NOT allocate the companion atlas.
+    if (ui_text_has_icon_face(t)) {
+        static const uint8_t gear_utf8[3] = { 0xEEu, 0x9Cu, 0x93u }; // U+E713
+        TextRun ir = make_run(10.0f, 4.0f, 40.0f, 24.0f, 0u, 3u, 16u, (uint8_t)UI_FACE_ICON);
+        cn = 0u;
+        (void)ui_text_shape(t, &ir, 1u, gear_utf8, 3u, false, gi, 0u, 32u, cl, &cn, 4u, 0u);
+        lazy_ok = lazy_ok && (ui_text_atlas_rgba(t) == NULL);
+    }
+
+    // Re-shaping "Hello" after false -> true must allocate and populate every glyph (no empty slots).
+    uint32_t mask = 0u;
+    ui_text_set_ct_mask(t, &mask, 32u);
+    cn = 0u;
+    uint32_t n1 = ui_text_shape(t, &tr, 1u, (const uint8_t *)word, strlen(word), false, gi, 0u, 32u, cl, &cn, 4u, 0u);
+    ui_text_set_ct_mask(t, NULL, 0u);
+    const uint8_t *rgba = ui_text_atlas_rgba(t);
+    bool toggle_ok = (n1 == 5u) && (rgba != NULL) && ((mask & 0x1Fu) == 0x1Fu);
+    if (toggle_ok) {
+        for (uint32_t i = 0u; i < n1; i++) {
+            uint16_t uvb[2], szb[2];
+            memcpy(uvb, &gi[i].uv_pos, sizeof(uvb));
+            memcpy(szb, &gi[i].size, sizeof(szb));
+            uint32_t ax = (uint32_t)lroundf(ui_f16_bits_to_f32(uvb[0]) * (float)UI_ATLAS_DIM);
+            uint32_t ay = (uint32_t)lroundf(ui_f16_bits_to_f32(uvb[1]) * (float)UI_ATLAS_DIM);
+            uint32_t aw = (uint32_t)lroundf(ui_f16_bits_to_f32(szb[0]));
+            uint32_t ah = (uint32_t)lroundf(ui_f16_bits_to_f32(szb[1]));
+            uint32_t nz = 0u;
+            for (uint32_t r = 0u; r < ah; r++) {
+                for (uint32_t c = 0u; c < aw; c++) {
+                    const uint8_t *p = rgba + ((size_t)(ay + r) * UI_ATLAS_DIM + (ax + c)) * 4u;
+                    if (p[0] || p[1] || p[2]) nz++;
+                }
+            }
+            if (nz == 0u) toggle_ok = false;
+        }
+    }
+    ui_text_set_cleartype(t, false);
+    toggle_ok = toggle_ok && (ui_text_atlas_rgba(t) == NULL);
+
+    // 3. UI_CLUSTER_ICON must not corrupt ui_text_field_offsets on mixed symbol + text runs.
+    static const char mixed[] = "\xE2\x98\x85 Hi"; // U+2605 + " Hi"
+    uint64_t stops[4] = { 0u, 3u, 4u, 6u };
+    float offs[4] = { 0.0f };
+    uint64_t got_offs = ui_text_field_offsets(t, 1.0f, (const uint8_t *)mixed, 6u, 14.0f, 0u, stops, 4u, offs, 4u);
+    bool fo_ok = (got_offs == 4u) && (offs[0] == 0.0f) && (offs[1] > offs[0])
+              && (offs[2] >= offs[1]) && (offs[3] > offs[2]);
+
+    // 4. Exact union-bounds & unclipped fringe verification against a standalone DirectWrite oracle.
+    bool union_ok = false;
+    uint32_t widened = 0u;
+    const char *fam_u8 = "Segoe UI";
+    if (ui_text_register_face(t, UI_FACE_USER, (const uint8_t *)fam_u8, strlen(fam_u8), 0u)) {
+        ui_text_set_cleartype(t, true);
+        ui_text_begin_frame(t);
+        IDWriteFactory3 *fac = NULL;
+        IDWriteFontCollection *col = NULL;
+        IDWriteFontFamily *ff = NULL;
+        IDWriteFont *font = NULL;
+        IDWriteFontFace *face = NULL;
+        UINT32 fix = 0u;
+        BOOL fex = FALSE;
+        if (SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &UI_IID_IDWriteFactory3, (IUnknown **)&fac)) && fac &&
+            SUCCEEDED(fac->lpVtbl->GetSystemFontCollection(fac, &col, FALSE)) && col &&
+            SUCCEEDED(col->lpVtbl->FindFamilyName(col, L"Segoe UI", &fix, &fex)) && fex &&
+            SUCCEEDED(col->lpVtbl->GetFontFamily(col, fix, &ff)) && ff &&
+            SUCCEEDED(ff->lpVtbl->GetFirstMatchingFont(ff, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, &font)) && font &&
+            SUCCEEDED(font->lpVtbl->CreateFontFace(font, &face)) && face) {
+            static const char k_chars[] = "ilIHWae/mn";
+            uint8_t *ref_g = malloc(256u * 256u);
+            uint8_t *ref_c = malloc(256u * 256u * 3u);
+            bool all_match = (ref_g != NULL && ref_c != NULL);
+            for (size_t ci = 0u; all_match && k_chars[ci] != '\0'; ci++) {
+                UINT32 cp = (UINT32)(uint8_t)k_chars[ci];
+                UINT16 gid = 0u;
+                if (FAILED(face->lpVtbl->GetGlyphIndices(face, &cp, 1u, &gid)) || gid == 0u) {
+                    all_match = false;
+                    break;
+                }
+                for (uint32_t sb = 0u; sb < 4u && all_match; sb++) {
+                    float x_pt = 10.0f + (float)sb * 0.25f;
+                    TextRun cr = make_run(x_pt, 0.0f, 64.0f, 24.0f, 0u, 1u, 13u, (uint8_t)UI_FACE_USER);
+                    cn = 0u;
+                    uint32_t gn = ui_text_shape(t, &cr, 1u, (const uint8_t *)&k_chars[ci], 1u, false, gi, 0u, 32u, cl, &cn, 4u, 0u);
+                    if (gn != 1u) { all_match = false; break; }
+
+                    FLOAT adv = 0.0f;
+                    DWRITE_GLYPH_OFFSET goff = { 0.0f, 0.0f };
+                    DWRITE_GLYPH_RUN gr = {
+                        .fontFace = face, .fontEmSize = 13.0f, .glyphCount = 1u,
+                        .glyphIndices = &gid, .glyphAdvances = &adv, .glyphOffsets = &goff,
+                    };
+                    IDWriteGlyphRunAnalysis *ag = NULL, *ac = NULL;
+                    RECT bg = { 0 }, bc = { 0 };
+                    HRESULT h1 = fac->lpVtbl->CreateGlyphRunAnalysis(
+                        fac, &gr, NULL, DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
+                        DWRITE_MEASURING_MODE_NATURAL, DWRITE_GRID_FIT_MODE_ENABLED,
+                        DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE, (FLOAT)sb * 0.25f, 0.0f, &ag);
+                    HRESULT h2 = fac->lpVtbl->CreateGlyphRunAnalysis(
+                        fac, &gr, NULL, DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
+                        DWRITE_MEASURING_MODE_NATURAL, DWRITE_GRID_FIT_MODE_ENABLED,
+                        DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE, (FLOAT)sb * 0.25f, 0.0f, &ac);
+                    if (FAILED(h1) || FAILED(h2) || !ag || !ac ||
+                        FAILED(ag->lpVtbl->GetAlphaTextureBounds(ag, DWRITE_TEXTURE_ALIASED_1x1, &bg)) ||
+                        FAILED(ac->lpVtbl->GetAlphaTextureBounds(ac, DWRITE_TEXTURE_CLEARTYPE_3x1, &bc))) {
+                        all_match = false;
+                    } else {
+                        uint32_t gw = (uint32_t)(bg.right - bg.left), gh = (uint32_t)(bg.bottom - bg.top);
+                        uint32_t cw = (uint32_t)(bc.right - bc.left), ch = (uint32_t)(bc.bottom - bc.top);
+                        if (FAILED(ag->lpVtbl->CreateAlphaTexture(ag, DWRITE_TEXTURE_ALIASED_1x1, &bg, ref_g, gw * gh)) ||
+                            FAILED(ac->lpVtbl->CreateAlphaTexture(ac, DWRITE_TEXTURE_CLEARTYPE_3x1, &bc, ref_c, cw * ch * 3u))) {
+                            all_match = false;
+                        } else {
+                            int32_t ul = bc.left < bg.left ? bc.left : bg.left;
+                            int32_t ut = bc.top < bg.top ? bc.top : bg.top;
+                            int32_t ur = bc.right > bg.right ? bc.right : bg.right;
+                            int32_t ub = bc.bottom > bg.bottom ? bc.bottom : bg.bottom;
+                            uint32_t uw = (uint32_t)(ur - ul), uh = (uint32_t)(ub - ut);
+                            if (uw > gw) widened++;
+
+                            uint16_t uvb[2], szb[2];
+                            memcpy(uvb, &gi[0].uv_pos, sizeof(uvb));
+                            memcpy(szb, &gi[0].size, sizeof(szb));
+                            uint32_t ax = (uint32_t)lroundf(ui_f16_bits_to_f32(uvb[0]) * (float)UI_ATLAS_DIM);
+                            uint32_t ay = (uint32_t)lroundf(ui_f16_bits_to_f32(uvb[1]) * (float)UI_ATLAS_DIM);
+                            uint32_t aw = (uint32_t)lroundf(ui_f16_bits_to_f32(szb[0]));
+                            uint32_t ah = (uint32_t)lroundf(ui_f16_bits_to_f32(szb[1]));
+                            const uint8_t *at_g = ui_text_atlas(t);
+                            const uint8_t *at_c = ui_text_atlas_rgba(t);
+                            if (aw != uw || ah != uh || (int32_t)lroundf(gi[0].pos[0]) != 10 + ul || !at_c) {
+                                all_match = false;
+                            } else {
+                                // Verify every grayscale and ClearType byte matches at its union offset.
+                                for (uint32_t r = 0u; r < uh && all_match; r++) {
+                                    for (uint32_t c = 0u; c < uw; c++) {
+                                        int32_t gx = ul + (int32_t)c, gy = ut + (int32_t)r;
+                                        uint8_t wg = (gx >= bg.left && gx < bg.right && gy >= bg.top && gy < bg.bottom)
+                                            ? ref_g[(size_t)(gy - bg.top) * gw + (size_t)(gx - bg.left)] : 0u;
+                                        uint8_t gg = at_g[(size_t)(ay + r) * UI_ATLAS_DIM + (ax + c)];
+                                        if (gg != wg) { all_match = false; break; }
+                                        uint8_t wr = 0u, wgr = 0u, wb = 0u;
+                                        if (gx >= bc.left && gx < bc.right && gy >= bc.top && gy < bc.bottom) {
+                                            const uint8_t *rp = ref_c + ((size_t)(gy - bc.top) * cw + (size_t)(gx - bc.left)) * 3u;
+                                            wr = rp[0]; wgr = rp[1]; wb = rp[2];
+                                        }
+                                        const uint8_t *cp4 = at_c + ((size_t)(ay + r) * UI_ATLAS_DIM + (ax + c)) * 4u;
+                                        if (cp4[0] != wr || cp4[1] != wgr || cp4[2] != wb) { all_match = false; break; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (ag) ag->lpVtbl->Release(ag);
+                    if (ac) ac->lpVtbl->Release(ac);
+                }
+            }
+            free(ref_c);
+            free(ref_g);
+            union_ok = all_match && (widened > 0u);
+        }
+        if (face) face->lpVtbl->Release(face);
+        if (font) font->lpVtbl->Release(font);
+        if (ff) ff->lpVtbl->Release(ff);
+        if (col) col->lpVtbl->Release(col);
+        if (fac) fac->lpVtbl->Release(fac);
+    }
+    ui_text_destroy(t);
+    bool ok = f16_ok && lazy_ok && toggle_ok && fo_ok && union_ok;
+    printf("smoke_win[cleartype_atlas]: f16=%d lazy=%d toggle=%d field_off=%d union=%d(widened=%u) -> %s\n",
+           f16_ok, lazy_ok, toggle_ok, fo_ok, union_ok, widened, ok ? "ok" : "FAILED");
+    return ok;
+}
+
+static bool test_cleartype_render(bool prefer_warp) {
+    char prev_env[32] = { 0 };
+    DWORD prev_n = GetEnvironmentVariableA("BLOOD_UI_CLEARTYPE", prev_env, (DWORD)sizeof(prev_env));
+    bool had_env = (prev_n > 0u && prev_n < sizeof(prev_env));
+
+    const uint32_t W = 240u, H = 160u;
+    const size_t nbytes = (size_t)W * (size_t)H * 4u;
+    uint8_t *px = calloc(1u, nbytes);
+    uint8_t *px2 = calloc(1u, nbytes);
+    uint8_t *bb = calloc(1u, nbytes);
+    if (!px || !px2 || !bb) { free(px); free(px2); free(bb); return false; }
+
+    static const char sample[] = "illuminate ClearType 123";
+    const uint32_t slen = (uint32_t)(sizeof(sample) - 1u);
+    uint64_t errs = 0uLL;
+    bool is_warp = prefer_warp;
+
+    // 1. Headless default (env unset) -> grayscale, 0 B companion atlas.
+    (void)SetEnvironmentVariableA("BLOOD_UI_CLEARTYPE", NULL);
+#ifdef UI_WIN_TEST
+    ui_gpu_test_set_cleartype_params(true, true, false, 1400u);
+#endif
+    UiWinSurface hsurf = { .kind = UI_WIN_SURFACE_HEADLESS, .prefer_warp = prefer_warp };
+    UiGpu *gh = ui_gpu_create(&hsurf, W, H, 1.0f);
+    bool headless_off_ok = false;
+    if (gh) {
+        is_warp = ui_gpu_is_warp(gh);
+        QuadInst q_white = make_quad(0.0f, 0.0f, (float)W, (float)H, 255u, 255u, 255u, 0.0f);
+        TextRun r = make_run(8.0f, 8.0f, 220.0f, 24.0f, 0u, slen, 13u, 0u);
+        r.rgba[0] = 0u; r.rgba[1] = 0u; r.rgba[2] = 0u; r.align = UI_RUN_ON_LIGHT;
+        (void)ui_gpu_render(gh, &q_white, 1u, NULL, 0u, &r, 1u, (const uint8_t *)sample, slen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        uint32_t lit = 0u, chroma = 0u;
+        bool rd = (ui_gpu_read_pixels(gh, px, nbytes) == nbytes);
+        count_chroma_bgra(px, W, H, 8u, 8u, 228u, 32u, 255u, 255u, 255u, &lit, &chroma, NULL, NULL);
+        bool no_gpu_ct = true;
+#ifdef UI_WIN_TEST
+        no_gpu_ct = !ui_gpu_test_has_ct_atlas(gh);
+#endif
+        headless_off_ok = rd && lit > 50u && chroma == 0u && ui_text_atlas_rgba(ui_gpu_text(gh)) == NULL && no_gpu_ct;
+        errs += ui_gpu_debug_error_count(gh);
+        ui_gpu_destroy(gh);
+    }
+
+    // 2. BLOOD_UI_CLEARTYPE=1 on opaque light & dark, BGR swap, contrast gamma, icon/PUA/symbol,
+    //    frac_px != 0, overlay exclusion, multi-window isolation, and TDR recovery.
+    (void)SetEnvironmentVariableA("BLOOD_UI_CLEARTYPE", "1");
+    UiGpu *ga = ui_gpu_create(&hsurf, W, H, 1.0f);
+    UiWinSurface osurf = { .kind = UI_WIN_SURFACE_HEADLESS, .prefer_warp = prefer_warp, .is_overlay = true };
+    UiGpu *gov = ui_gpu_create(&osurf, W, H, 1.0f);
+    UiGpu *gc = ui_gpu_create(&hsurf, 160u, 80u, 1.5f);
+    bool rgb_ok = false, bgr_ok = true, gamma_ok = true, icon_ok = false, frac_ok = false;
+    bool ov_ok = false, iso_ok = false, tdr_ok = false, env0_ok = false;
+
+    if (ga && gov && gc) {
+        QuadInst qs[2] = {
+            make_quad(0.0f, 0.0f, (float)W, 80.0f, 255u, 255u, 255u, 0.0f),
+            make_quad(0.0f, 80.0f, (float)W, 80.0f, 22u, 22u, 22u, 0.0f),
+        };
+        TextRun rs[2] = {
+            make_run(8.0f, 12.0f, 220.0f, 24.0f, 0u, slen, 13u, 0u),
+            make_run(8.0f, 92.0f, 220.0f, 24.0f, 0u, slen, 13u, 0u),
+        };
+        rs[0].rgba[0] = 0u; rs[0].rgba[1] = 0u; rs[0].rgba[2] = 0u; rs[0].align = UI_RUN_ON_LIGHT;
+        rs[1].align = UI_RUN_ON_DARK;
+
+        (void)ui_gpu_render(ga, qs, 2u, NULL, 0u, rs, 2u, (const uint8_t *)sample, slen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        bool rd_a = (ui_gpu_read_pixels(ga, px, nbytes) == nbytes);
+        uint32_t l_lit = 0u, l_rb = 0u, d_lit = 0u, d_rb = 0u;
+        bool l_a255 = false, d_a255 = false;
+        count_chroma_bgra(px, W, H, 8u, 12u, 228u, 36u, 255u, 255u, 255u, &l_lit, NULL, &l_rb, &l_a255);
+        count_chroma_bgra(px, W, H, 8u, 92u, 228u, 116u, 22u, 22u, 22u, &d_lit, NULL, &d_rb, &d_a255);
+        rgb_ok = rd_a && l_lit > 50u && l_rb > 20u && l_a255 && d_lit > 50u && d_rb > 20u && d_a255
+              && ui_text_atlas_rgba(ui_gpu_text(ga)) != NULL;
+
+#ifdef UI_WIN_TEST
+        // BGR channel swap must mirror R and B on every pixel over achromatic ink/background.
+        ui_gpu_test_set_cleartype_params(true, true, true, 1400u);
+        (void)ui_gpu_render(ga, qs, 2u, NULL, 0u, rs, 2u, (const uint8_t *)sample, slen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        bgr_ok = (ui_gpu_read_pixels(ga, px2, nbytes) == nbytes);
+        uint32_t swapped = 0u;
+        for (size_t i = 0u; bgr_ok && i < nbytes; i += 4u) {
+            if (px[i + 0u] != px2[i + 2u] || px[i + 2u] != px2[i + 0u] ||
+                px[i + 1u] != px2[i + 1u] || px2[i + 3u] != 255u) {
+                bgr_ok = false;
+            } else if (px[i + 0u] != px[i + 2u]) {
+                swapped++;
+            }
+        }
+        bgr_ok = bgr_ok && (swapped > 40u);
+
+        // Contrast gamma 1000 vs 2200: dark-on-light is darker at 1000; light-on-dark is brighter at 2200;
+        // contrast 0 defaults to 1400 (matches px bit-for-bit).
+        ui_gpu_test_set_cleartype_params(true, true, false, 0u);
+        (void)ui_gpu_render(ga, qs, 2u, NULL, 0u, rs, 2u, (const uint8_t *)sample, slen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        bool def_ok = (ui_gpu_read_pixels(ga, px2, nbytes) == nbytes) && (memcmp(px, px2, nbytes) == 0);
+
+        ui_gpu_test_set_cleartype_params(true, true, false, 1000u);
+        (void)ui_gpu_render(ga, qs, 2u, NULL, 0u, rs, 2u, (const uint8_t *)sample, slen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        bool g1_ok = (ui_gpu_read_pixels(ga, px2, nbytes) == nbytes);
+        uint64_t sum_l_10 = 0u, sum_d_10 = 0u, sum_l_22 = 0u, sum_d_22 = 0u;
+        for (uint32_t y = 12u; y < 36u; y++) {
+            for (uint32_t x = 8u; x < 228u; x++) {
+                const uint8_t *p = px_at(px2, W, x, y);
+                sum_l_10 += (uint64_t)p[0] + p[1] + p[2];
+            }
+        }
+        for (uint32_t y = 92u; y < 116u; y++) {
+            for (uint32_t x = 8u; x < 228u; x++) {
+                const uint8_t *p = px_at(px2, W, x, y);
+                sum_d_10 += (uint64_t)p[0] + p[1] + p[2];
+            }
+        }
+        ui_gpu_test_set_cleartype_params(true, true, false, 2200u);
+        (void)ui_gpu_render(ga, qs, 2u, NULL, 0u, rs, 2u, (const uint8_t *)sample, slen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        bool g2_ok = (ui_gpu_read_pixels(ga, px2, nbytes) == nbytes);
+        for (uint32_t y = 12u; y < 36u; y++) {
+            for (uint32_t x = 8u; x < 228u; x++) {
+                const uint8_t *p = px_at(px2, W, x, y);
+                sum_l_22 += (uint64_t)p[0] + p[1] + p[2];
+            }
+        }
+        for (uint32_t y = 92u; y < 116u; y++) {
+            for (uint32_t x = 8u; x < 228u; x++) {
+                const uint8_t *p = px_at(px2, W, x, y);
+                sum_d_22 += (uint64_t)p[0] + p[1] + p[2];
+            }
+        }
+        gamma_ok = def_ok && g1_ok && g2_ok && (sum_l_10 < sum_l_22) && (sum_d_22 > sum_d_10);
+        ui_gpu_test_set_cleartype_params(true, true, false, 1400u);
+#endif
+
+        // Overlay window stays strictly grayscale with 0 B companion atlas (even with env=1).
+        (void)ui_gpu_render(gov, qs, 2u, NULL, 0u, rs, 2u, (const uint8_t *)sample, slen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        uint32_t ov_lit = 0u, ov_ch = 0u;
+        bool ov_rd = (ui_gpu_read_pixels(gov, px2, nbytes) == nbytes);
+        count_chroma_bgra(px2, W, H, 0u, 0u, W, 80u, 255u, 255u, 255u, &ov_lit, &ov_ch, NULL, NULL);
+        bool ov_no_gpu = true;
+#ifdef UI_WIN_TEST
+        ov_no_gpu = !ui_gpu_test_has_ct_atlas(gov);
+#endif
+        ov_ok = ov_rd && ov_lit > 50u && ov_ch == 0u && ui_text_atlas_rgba(ui_gpu_text(gov)) == NULL && ov_no_gpu;
+
+        // Multi-window isolation: 1.5x window C owns a distinct companion atlas; A stays unchanged.
+        QuadInst qc = make_quad(0.0f, 0.0f, 160.0f, 80.0f, 255u, 255u, 255u, 0.0f);
+        TextRun rc = make_run(6.0f, 10.0f, 148.0f, 24.0f, 0u, slen, 13u, 0u);
+        rc.rgba[0] = 0u; rc.rgba[1] = 0u; rc.rgba[2] = 0u; rc.align = UI_RUN_ON_LIGHT;
+        (void)ui_gpu_render(gc, &qc, 1u, NULL, 0u, &rc, 1u, (const uint8_t *)sample, slen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        const uint32_t cw = 240u, ch = 120u;
+        bool c_rd = (ui_gpu_read_pixels(gc, px2, (size_t)cw * ch * 4u) == (size_t)cw * ch * 4u);
+        uint32_t c_rb = 0u;
+        count_chroma_bgra(px2, cw, ch, 0u, 0u, cw, ch, 255u, 255u, 255u, NULL, NULL, &c_rb, NULL);
+        (void)ui_gpu_render(ga, qs, 2u, NULL, 0u, rs, 2u, (const uint8_t *)sample, slen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        bool a_same = (ui_gpu_read_pixels(ga, px2, nbytes) == nbytes) && (memcmp(px, px2, nbytes) == 0);
+        iso_ok = c_rd && c_rb > 20u && a_same
+              && ui_text_atlas_rgba(ui_gpu_text(gc)) != NULL
+              && ui_text_atlas_rgba(ui_gpu_text(gc)) != ui_text_atlas_rgba(ui_gpu_text(ga));
+
+        // TDR recovery rebuilds glyph_ct_pso + t8 atlas and reproduces identical ClearType pixels.
+        if (ui_gpu_recover_device_removed(ga)) {
+            (void)ui_gpu_render(ga, qs, 2u, NULL, 0u, rs, 2u, (const uint8_t *)sample, slen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+            tdr_ok = (ui_gpu_read_pixels(ga, px2, nbytes) == nbytes) && (memcmp(px, px2, nbytes) == 0);
+        }
+
+        // PUA / icon-font / symbol / emoji glyphs stay strictly neutral (R == G == B).
+        // Bytes: U+E713 (gear, 3B), U+E8BB (close, 3B), U+2713 (check, 3B), U+2605 (star, 3B).
+        static const uint8_t ic_bytes[] = {
+            0xEEu, 0x9Cu, 0x93u, 0xEEu, 0xA2u, 0xBBu,
+            0xE2u, 0x9Cu, 0x93u, 0xE2u, 0x98u, 0x85u
+        };
+        TextRun irs[3];
+        uint32_t irn = 0u;
+        if (ui_text_has_icon_face(ui_gpu_text(ga))) {
+            irs[irn] = make_run(10.0f, 10.0f, 80.0f, 32.0f, 0u, 6u, 18u, (uint8_t)UI_FACE_ICON);
+            irs[irn].rgba[0] = 0u; irs[irn].rgba[1] = 0u; irs[irn].rgba[2] = 0u;
+            irn++;
+            irs[irn] = make_run(10.0f, 90.0f, 80.0f, 32.0f, 0u, 6u, 18u, (uint8_t)UI_FACE_ICON);
+            irn++;
+        }
+        irs[irn] = make_run(100.0f, 10.0f, 80.0f, 32.0f, 6u, 6u, 18u, 0u);
+        irs[irn].rgba[0] = 0u; irs[irn].rgba[1] = 0u; irs[irn].rgba[2] = 0u;
+        irn++;
+        (void)ui_gpu_render(ga, qs, 2u, NULL, 0u, irs, irn, ic_bytes, sizeof(ic_bytes), NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        uint32_t ic_lit_l = 0u, ic_ch_l = 0u, ic_lit_d = 0u, ic_ch_d = 0u;
+        bool ic_rd = (ui_gpu_read_pixels(ga, px2, nbytes) == nbytes);
+        count_chroma_bgra(px2, W, H, 0u, 0u, W, 80u, 255u, 255u, 255u, &ic_lit_l, &ic_ch_l, NULL, NULL);
+        count_chroma_bgra(px2, W, H, 0u, 80u, W, 160u, 22u, 22u, 22u, &ic_lit_d, &ic_ch_d, NULL, NULL);
+        icon_ok = ic_rd && ic_lit_l > 10u && ic_ch_l == 0u && ic_ch_d == 0u
+               && (irn < 3u || ic_lit_d > 10u);
+
+        // Fractional shift (frac_px != 0) stays grayscale; integer shift stays ClearType.
+        TextRun frs[3] = {
+            make_run(8.0f, 8.0f, 220.0f, 24.0f, 0u, slen, 13u, 0u),
+            make_run(8.0f, 40.0f, 220.0f, 24.0f, 0u, slen, 13u, 0u),
+            make_run(8.0f, 92.0f, 220.0f, 24.0f, 0u, slen, 13u, 0u),
+        };
+        frs[0].rgba[0] = 0u; frs[0].rgba[1] = 0u; frs[0].rgba[2] = 0u;
+        frs[0].shift = (blood_f32x2){ 0.35f, 0.0f };
+        frs[1].rgba[0] = 0u; frs[1].rgba[1] = 0u; frs[1].rgba[2] = 0u;
+        frs[1].shift = (blood_f32x2){ 0.0f, 0.5f };
+        frs[2].shift = (blood_f32x2){ 2.0f, 1.0f };
+        (void)ui_gpu_render(ga, qs, 2u, NULL, 0u, frs, 3u, (const uint8_t *)sample, slen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        uint32_t fx_lit = 0u, fx_ch = 0u, fy_lit = 0u, fy_ch = 0u, fi_rb = 0u;
+        bool f_rd = (ui_gpu_read_pixels(ga, px2, nbytes) == nbytes);
+        count_chroma_bgra(px2, W, H, 0u, 0u, W, 36u, 255u, 255u, 255u, &fx_lit, &fx_ch, NULL, NULL);
+        count_chroma_bgra(px2, W, H, 0u, 36u, W, 72u, 255u, 255u, 255u, &fy_lit, &fy_ch, NULL, NULL);
+        count_chroma_bgra(px2, W, H, 0u, 80u, W, 140u, 22u, 22u, 22u, NULL, NULL, &fi_rb, NULL);
+        frac_ok = f_rd && fx_lit > 50u && fx_ch == 0u && fy_lit > 50u && fy_ch == 0u && fi_rb > 20u;
+
+        // BLOOD_UI_CLEARTYPE=0 disables ClearType on refresh and frees the CPU companion atlas.
+        (void)SetEnvironmentVariableA("BLOOD_UI_CLEARTYPE", "0");
+        ui_gpu_refresh_cleartype();
+        (void)ui_gpu_render(ga, qs, 2u, NULL, 0u, rs, 2u, (const uint8_t *)sample, slen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        uint32_t e0_lit = 0u, e0_ch = 0u;
+        bool e0_rd = (ui_gpu_read_pixels(ga, px2, nbytes) == nbytes);
+        count_chroma_bgra(px2, W, H, 0u, 0u, W, 80u, 255u, 255u, 255u, &e0_lit, &e0_ch, NULL, NULL);
+        env0_ok = e0_rd && e0_lit > 50u && e0_ch == 0u && ui_text_atlas_rgba(ui_gpu_text(ga)) == NULL;
+
+        errs += ui_gpu_debug_error_count(ga);
+        errs += ui_gpu_debug_error_count(gov);
+        errs += ui_gpu_debug_error_count(gc);
+    }
+    ui_gpu_destroy(gc);
+    ui_gpu_destroy(gov);
+    ui_gpu_destroy(ga);
+
+    // 3. DirectComposition surface: transparent fallback (neutral + RGB <= A), opaque rounded card
+    //    (ClearType + dst.a == 255 + bit-exact dcomp_fs), translucent hover tint over opaque card
+    //    (still ClearType), rounded-corner straddle (neutral), vibrancy hole & custom kind=7 (neutral),
+    //    254/255 near-opaque quad (neutral), and OS-disabled gate (env unset).
+    bool dcomp_ok = true, dcomp_skip = false, os_off_ok = true;
+    (void)SetEnvironmentVariableA("BLOOD_UI_CLEARTYPE", NULL);
+#ifdef UI_WIN_TEST
+    ui_gpu_test_set_cleartype_params(true, false, false, 1400u);
+#endif
+    UiWinSurface dsurf = { .kind = UI_WIN_SURFACE_DCOMP, .prefer_warp = prefer_warp };
+    UiGpu *dg = ui_gpu_create(&dsurf, W, H, 1.0f);
+    if (!dg) {
+        dcomp_skip = true;
+    } else {
+#ifdef UI_WIN_TEST
+        // OS ClearType disabled (with env unset) -> 0 B atlas and neutral text on opaque quad.
+        QuadInst q_op0 = make_quad(0.0f, 0.0f, (float)W, (float)H, 255u, 255u, 255u, 0.0f);
+        TextRun r_op0 = make_run(8.0f, 8.0f, 220.0f, 24.0f, 0u, slen, 13u, 0u);
+        r_op0.rgba[0] = 0u; r_op0.rgba[1] = 0u; r_op0.rgba[2] = 0u;
+        (void)ui_gpu_render(dg, &q_op0, 1u, NULL, 0u, &r_op0, 1u, (const uint8_t *)sample, slen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        uint32_t oo_lit = 0u, oo_ch = 0u;
+        bool oo_rd = (ui_gpu_read_pixels(dg, px, nbytes) == nbytes);
+        count_chroma_bgra(px, W, H, 8u, 8u, 228u, 32u, 255u, 255u, 255u, &oo_lit, &oo_ch, NULL, NULL);
+        os_off_ok = oo_rd && oo_lit > 50u && oo_ch == 0u
+                 && ui_text_atlas_rgba(ui_gpu_text(dg)) == NULL && !ui_gpu_test_has_ct_atlas(dg);
+
+        ui_gpu_test_set_cleartype_params(true, true, false, 1400u);
+        ui_gpu_test_set_capture_backbuffer(dg, true);
+#else
+        (void)SetEnvironmentVariableA("BLOOD_UI_CLEARTYPE", "1");
+        ui_gpu_refresh_cleartype();
+#endif
+        // Frame A: ONLY transparent text (0 opaque quads) -> stays 0 B companion atlas.
+        TextRun r_tr = make_run(8.0f, 4.0f, 220.0f, 22.0f, 0u, slen, 13u, 0u);
+        (void)ui_gpu_render(dg, NULL, 0u, NULL, 0u, &r_tr, 1u, (const uint8_t *)sample, slen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        bool tr_zero = (ui_text_atlas_rgba(ui_gpu_text(dg)) == NULL);
+
+        // Frame B: mixed transparent + opaque rounded card + hover tint + kind=1 hole + kind=7 + a=254.
+        QuadInst dqs[5];
+        memset(dqs, 0, sizeof(dqs));
+        // [0] Opaque dark rounded card (y=28..130, r=16)
+        dqs[0] = make_quad(8.0f, 28.0f, 224.0f, 102.0f, 24u, 24u, 24u, 16.0f);
+        // [1] Translucent neutral hover tint over y=56..78 inside card (keeps dst.a == 1.0)
+        dqs[1].rect = (blood_f32x4){ 16.0f, 56.0f, 208.0f, 22.0f };
+        dqs[1].fill = ui_f16x4(0.15f, 0.15f, 0.15f, 0.15f);
+        // [2] Vibrancy hole (kind=1) over y=80..102 inside card
+        dqs[2] = make_quad(16.0f, 80.0f, 208.0f, 22.0f, 0u, 0u, 0u, 0.0f);
+        dqs[2].kind = 1u;
+        // [3] Custom quad (kind=7, discarded by stock shader) over y=104..126 inside card
+        dqs[3] = make_quad(16.0f, 104.0f, 208.0f, 22.0f, 24u, 24u, 24u, 0.0f);
+        dqs[3].kind = 7u;
+        // [4] Near-opaque 254/255 quad (y=134..158): dst.a == 254 < 255 -> must stay grayscale
+        dqs[4].rect = (blood_f32x4){ 8.0f, 134.0f, 224.0f, 24.0f };
+        float a254 = 254.0f / 255.0f;
+        float c24 = ui_win_srgb_to_lin(24u) * a254;
+        dqs[4].fill = ui_f16x4(c24, c24, c24, a254);
+
+        TextRun drs[7] = {
+            make_run(8.0f,   2.0f, 220.0f, 22.0f, 0u, slen, 13u, 0u), // transparent
+            make_run(28.0f, 32.0f, 184.0f, 22.0f, 0u, slen, 13u, 0u), // opaque card interior
+            make_run(28.0f, 56.0f, 184.0f, 22.0f, 0u, slen, 13u, 0u), // hover tint on opaque card
+            make_run(28.0f, 80.0f, 184.0f, 22.0f, 0u, slen, 13u, 0u), // over vibrancy hole
+            make_run(28.0f, 104.0f, 184.0f, 22.0f, 0u, slen, 13u, 0u), // over custom kind=7
+            make_run(16.0f, 135.0f, 200.0f, 22.0f, 0u, slen, 13u, 0u), // over a=254/255 quad
+            make_run(8.0f,  28.0f,  16.0f, 18.0f, 0u, 1u,   13u, 0u), // straddles TL rounded corner
+        };
+        (void)ui_gpu_render(dg, dqs, 5u, NULL, 0u, drs, 7u, (const uint8_t *)sample, slen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        bool drd = (ui_gpu_read_pixels(dg, px, nbytes) == nbytes);
+        uint32_t tr_lit = 0u, tr_ch = 0u, op_rb = 0u, hv_rb = 0u, vb_ch = 0u, k7_ch = 0u, n254_ch = 0u, cn_ch = 0u;
+        bool op_a255 = false, hv_a255 = false;
+        count_chroma_bgra(px, W, H, 8u, 2u, 228u, 24u, 0u, 0u, 0u, &tr_lit, &tr_ch, NULL, NULL);
+        count_chroma_bgra(px, W, H, 28u, 32u, 212u, 54u, 24u, 24u, 24u, NULL, NULL, &op_rb, &op_a255);
+        count_chroma_bgra(px, W, H, 28u, 56u, 212u, 78u, 24u, 24u, 24u, NULL, NULL, &hv_rb, &hv_a255);
+        count_chroma_bgra(px, W, H, 28u, 80u, 212u, 102u, 0u, 0u, 0u, NULL, &vb_ch, NULL, NULL);
+        count_chroma_bgra(px, W, H, 28u, 104u, 212u, 126u, 24u, 24u, 24u, NULL, &k7_ch, NULL, NULL);
+        count_chroma_bgra(px, W, H, 16u, 135u, 216u, 157u, 24u, 24u, 24u, NULL, &n254_ch, NULL, NULL);
+        count_chroma_bgra(px, W, H, 8u, 28u, 24u, 46u, 0u, 0u, 0u, NULL, &cn_ch, NULL, NULL);
+
+        bool bb_ok = true;
+#ifdef UI_WIN_TEST
+        bb_ok = (ui_gpu_test_read_backbuffer(dg, bb, nbytes) == nbytes);
+        for (size_t i = 0u; bb_ok && i < nbytes; i += 4u) {
+            uint8_t a = bb[i + 3u];
+            if (bb[i + 0u] > a || bb[i + 1u] > a || bb[i + 2u] > a) bb_ok = false;
+        }
+        // Opaque ClearType region must pass through dcomp_fs bit-exact with a == 255.
+        for (uint32_t y = 32u; bb_ok && y < 54u; y++) {
+            for (uint32_t x = 28u; x < 212u; x++) {
+                const uint8_t *sp = px_at(px, W, x, y);
+                const uint8_t *bp = px_at(bb, W, x, y);
+                if (bp[3] != 255u || memcmp(sp, bp, 4u) != 0) { bb_ok = false; break; }
+            }
+        }
+        uint32_t bb_tr_ch = 0u;
+        count_chroma_bgra(bb, W, H, 8u, 2u, 228u, 24u, 0u, 0u, 0u, NULL, &bb_tr_ch, NULL, NULL);
+        bb_ok = bb_ok && (bb_tr_ch == 0u);
+#endif
+        // Frame C: 4096 opaque quads (no occluders) + 70 runs on DComp: last_hit_k keeps run 69 ClearType
+        // in O(1) instead of exhausting the 262144-probe budget (70 * 4096 = 286720).
+        bool dc_4k_ok = false;
+        QuadInst *dq4k = calloc(4096u, sizeof(QuadInst));
+        if (dq4k) {
+            dq4k[0] = make_quad(0.0f, 0.0f, (float)W, (float)H, 24u, 24u, 24u, 0.0f);
+            for (uint32_t i = 1u; i < 4096u; i++) {
+                dq4k[i] = make_quad(220.0f, 140.0f, 8.0f, 8.0f, 24u, 24u, 24u, 0.0f);
+            }
+            TextRun dr70[70];
+            for (uint32_t i = 0u; i < 69u; i++) {
+                dr70[i] = make_run(8.0f, 120.0f, 20.0f, 20.0f, 0u, 1u, 13u, 0u);
+            }
+            dr70[69] = make_run(8.0f, 60.0f, 200.0f, 22.0f, 0u, slen, 13u, 0u);
+            (void)ui_gpu_render(dg, dq4k, 4096u, NULL, 0u, dr70, 70u, (const uint8_t *)sample, slen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+            uint32_t rb69 = 0u;
+            bool rd4k = (ui_gpu_read_pixels(dg, px, nbytes) == nbytes);
+            count_chroma_bgra(px, W, H, 8u, 60u, 208u, 82u, 24u, 24u, 24u, NULL, NULL, &rb69, NULL);
+            dc_4k_ok = rd4k && rb69 > 20u;
+            free(dq4k);
+        }
+
+        dcomp_ok = tr_zero && drd && tr_lit > 50u && tr_ch == 0u
+                && op_rb > 20u && op_a255 && hv_rb > 20u && hv_a255
+                && vb_ch == 0u && k7_ch == 0u && n254_ch == 0u && cn_ch == 0u && bb_ok && dc_4k_ok;
+        errs += ui_gpu_debug_error_count(dg);
+        ui_gpu_destroy(dg);
+    }
+
+    // 4. Live UI_WIN_SURFACE_HWND last_frame replay preserves ClearType and dst.a == 255.
+    bool hwnd_ok = false;
+    (void)SetEnvironmentVariableA("BLOOD_UI_CLEARTYPE", "1");
+    static const wchar_t k_ct_cls[] = L"BloodSmokeCtHiddenHwnd";
+    WNDCLASSW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = k_ct_cls;
+    (void)RegisterClassW(&wc);
+    HWND hw = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, k_ct_cls, L"", WS_POPUP,
+                              0, 0, (int)W, (int)H, NULL, NULL, wc.hInstance, NULL);
+    if (hw) {
+        UiWinSurface wsurf = { .kind = UI_WIN_SURFACE_HWND, .hwnd = hw, .prefer_warp = prefer_warp };
+        UiGpu *hg = ui_gpu_create(&wsurf, W, H, 1.0f);
+        if (hg) {
+            QuadInst qw = make_quad(0.0f, 0.0f, (float)W, (float)H, 255u, 255u, 255u, 0.0f);
+            TextRun rw = make_run(8.0f, 12.0f, 220.0f, 24.0f, 0u, slen, 13u, 0u);
+            rw.rgba[0] = 0u; rw.rgba[1] = 0u; rw.rgba[2] = 0u; rw.align = UI_RUN_ON_LIGHT;
+            (void)ui_gpu_render(hg, &qw, 1u, NULL, 0u, &rw, 1u, (const uint8_t *)sample, slen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+            bool r1 = (ui_gpu_read_pixels(hg, px, nbytes) == nbytes);
+            memset(px2, 0, nbytes);
+            bool r2 = (ui_gpu_read_pixels(hg, px2, nbytes) == nbytes);
+            uint32_t h_rb = 0u;
+            bool h_a255 = false;
+            count_chroma_bgra(px, W, H, 8u, 12u, 228u, 36u, 255u, 255u, 255u, NULL, NULL, &h_rb, &h_a255);
+            hwnd_ok = r1 && r2 && h_rb > 20u && h_a255 && (memcmp(px, px2, nbytes) == 0);
+            errs += ui_gpu_debug_error_count(hg);
+            ui_gpu_destroy(hg);
+        }
+        DestroyWindow(hw);
+    }
+    (void)UnregisterClassW(k_ct_cls, wc.hInstance);
+
+    // 5. Dense 4096-quad gate: bg_opaque zero-occluder stays ClearType (cq_n == 0), 4095 disjoint
+    //    occluders exhaust the 262144-probe budget and fail closed to grayscale, inline q.clip
+    //    >= 1e9 / NaN origin keep occluders active, zero-width clip discards, shared clip edge
+    //    is conservative, and partial occluder overlap does not suppress non-overlapping glyphs.
+    bool budget_ok = false, clip_occ_ok = false;
+    (void)SetEnvironmentVariableA("BLOOD_UI_CLEARTYPE", "1");
+    UiGpu *gb = ui_gpu_create(&hsurf, W, H, 1.0f);
+    QuadInst *q4k = calloc(4096u, sizeof(QuadInst));
+    if (gb && q4k) {
+        q4k[0] = make_quad(0.0f, 0.0f, (float)W, (float)H, 255u, 255u, 255u, 0.0f);
+        for (uint32_t i = 1u; i < 4096u; i++) {
+            q4k[i] = make_quad(220.0f, 140.0f, 8.0f, 8.0f, 255u, 255u, 255u, 0.0f);
+        }
+        TextRun r70[70];
+        r70[0] = make_run(8.0f, 8.0f, 200.0f, 22.0f, 0u, slen, 13u, 0u);
+        r70[0].rgba[0] = 0u; r70[0].rgba[1] = 0u; r70[0].rgba[2] = 0u; r70[0].align = UI_RUN_ON_LIGHT;
+        for (uint32_t i = 1u; i < 69u; i++) {
+            r70[i] = make_run(8.0f, 120.0f, 20.0f, 20.0f, 0u, 1u, 13u, 0u);
+            r70[i].rgba[0] = 0u; r70[i].rgba[1] = 0u; r70[i].rgba[2] = 0u;
+        }
+        r70[69] = make_run(8.0f, 60.0f, 200.0f, 22.0f, 0u, slen, 13u, 0u);
+        r70[69].rgba[0] = 0u; r70[69].rgba[1] = 0u; r70[69].rgba[2] = 0u; r70[69].align = UI_RUN_ON_LIGHT;
+
+        // 5a. Zero occluders on bg_opaque: 4096 opaque quads skipped -> run 0 and run 69 both ClearType.
+        (void)ui_gpu_render(gb, q4k, 4096u, NULL, 0u, r70, 70u, (const uint8_t *)sample, slen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        uint32_t z_rb0 = 0u, z_rb69 = 0u;
+        bool z_rd = (ui_gpu_read_pixels(gb, px, nbytes) == nbytes);
+        count_chroma_bgra(px, W, H, 8u, 8u, 208u, 30u, 255u, 255u, 255u, NULL, NULL, &z_rb0, NULL);
+        count_chroma_bgra(px, W, H, 8u, 60u, 208u, 82u, 255u, 255u, 255u, NULL, NULL, &z_rb69, NULL);
+
+        // 5b. 4095 disjoint kind=7 occluders (discarded by stock shader): 64 * 4095 = 262080 probes,
+        //     so run 0 stays ClearType while run 69 (after 262144 exhaustion) fails closed to grayscale.
+        for (uint32_t i = 1u; i < 4096u; i++) q4k[i].kind = 7u;
+        (void)ui_gpu_render(gb, q4k, 4096u, NULL, 0u, r70, 70u, (const uint8_t *)sample, slen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        uint32_t b_rb0 = 0u, b_lit69 = 0u, b_ch69 = 0u;
+        bool b_rd = (ui_gpu_read_pixels(gb, px, nbytes) == nbytes);
+        count_chroma_bgra(px, W, H, 8u, 8u, 208u, 30u, 255u, 255u, 255u, NULL, NULL, &b_rb0, NULL);
+        count_chroma_bgra(px, W, H, 8u, 60u, 208u, 82u, 255u, 255u, 255u, &b_lit69, &b_ch69, NULL, NULL);
+        budget_ok = z_rd && z_rb0 > 20u && z_rb69 > 20u && b_rd && b_rb0 > 20u && b_lit69 > 50u && b_ch69 == 0u;
+
+        // 5c. Inline q.clip edge cases on kind=7 occluders + shared boundary + partial overlap.
+        QuadInst cqs[6];
+        memset(cqs, 0, sizeof(cqs));
+        cqs[0] = make_quad(0.0f, 0.0f, (float)W, (float)H, 255u, 255u, 255u, 0.0f);
+        // >= 1e9 extent: still drawn by clipped() -> must force grayscale.
+        cqs[1] = make_quad(8.0f, 4.0f, 200.0f, 24.0f, 255u, 255u, 255u, 0.0f);
+        cqs[1].kind = 7u;
+        cqs[1].clip = (blood_f32x4){ 0.0f, 0.0f, 2e9f, 2e9f };
+        // NaN origin with positive extent: still drawn by clipped() -> must force grayscale.
+        cqs[2] = make_quad(8.0f, 34.0f, 200.0f, 24.0f, 255u, 255u, 255u, 0.0f);
+        cqs[2].kind = 7u;
+        cqs[2].clip = (blood_f32x4){ NAN, 0.0f, 500.0f, 500.0f };
+        // Zero-width clip: discarded by clipped() -> stays ClearType.
+        cqs[3] = make_quad(8.0f, 64.0f, 200.0f, 24.0f, 255u, 255u, 255u, 0.0f);
+        cqs[3].kind = 7u;
+        cqs[3].clip = (blood_f32x4){ 0.0f, 0.0f, 0.0f, 100.0f };
+        // Inclusive shared edge at y = 108 (occluder clipped to y=94..108, every glyph straddles 108).
+        cqs[4] = make_quad(8.0f, 94.0f, 200.0f, 24.0f, 255u, 255u, 255u, 0.0f);
+        cqs[4].kind = 7u;
+        cqs[4].clip = (blood_f32x4){ 8.0f, 94.0f, 200.0f, 14.0f };
+        // Partial overlap on right half of run rect (x=140..220): left "illuminate" stays ClearType.
+        cqs[5] = make_quad(140.0f, 128.0f, 80.0f, 24.0f, 255u, 255u, 255u, 0.0f);
+        cqs[5].kind = 7u;
+
+        TextRun crs[5] = {
+            make_run(12.0f,   5.0f, 190.0f, 22.0f, 0u, slen, 13u, 0u),
+            make_run(12.0f,  35.0f, 190.0f, 22.0f, 0u, slen, 13u, 0u),
+            make_run(12.0f,  65.0f, 190.0f, 22.0f, 0u, slen, 13u, 0u),
+            make_run(12.0f,  96.0f, 190.0f, 24.0f, 0u, 10u,  16u, 0u),
+            make_run(12.0f, 129.0f, 200.0f, 22.0f, 0u, 10u,  13u, 0u),
+        };
+        for (uint32_t i = 0u; i < 5u; i++) {
+            crs[i].rgba[0] = 0u; crs[i].rgba[1] = 0u; crs[i].rgba[2] = 0u; crs[i].align = UI_RUN_ON_LIGHT;
+        }
+        crs[3].clip = (blood_f32x4){ 12.0f, 108.0f, 190.0f, 12.0f };
+        (void)ui_gpu_render(gb, cqs, 6u, NULL, 0u, crs, 5u, (const uint8_t *)sample, slen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        uint32_t l_big = 0u, c_big = 0u, l_nan = 0u, c_nan = 0u, rb_zw = 0u, l_tie = 0u, c_tie = 0u, rb_part = 0u;
+        bool c_rd = (ui_gpu_read_pixels(gb, px, nbytes) == nbytes);
+        count_chroma_bgra(px, W, H, 12u, 5u, 202u, 27u, 255u, 255u, 255u, &l_big, &c_big, NULL, NULL);
+        count_chroma_bgra(px, W, H, 12u, 35u, 202u, 57u, 255u, 255u, 255u, &l_nan, &c_nan, NULL, NULL);
+        count_chroma_bgra(px, W, H, 12u, 65u, 202u, 87u, 255u, 255u, 255u, NULL, NULL, &rb_zw, NULL);
+        count_chroma_bgra(px, W, H, 12u, 108u, 202u, 120u, 255u, 255u, 255u, &l_tie, &c_tie, NULL, NULL);
+        count_chroma_bgra(px, W, H, 12u, 129u, 120u, 151u, 255u, 255u, 255u, NULL, NULL, &rb_part, NULL);
+        clip_occ_ok = c_rd && l_big > 50u && c_big == 0u && l_nan > 50u && c_nan == 0u
+                   && rb_zw > 20u && l_tie > 20u && c_tie == 0u && rb_part > 15u;
+
+        errs += ui_gpu_debug_error_count(gb);
+    }
+    free(q4k);
+    ui_gpu_destroy(gb);
+
+    // Restore environment and test override.
+#ifdef UI_WIN_TEST
+    ui_gpu_test_set_cleartype_params(false, false, false, 1400u);
+#endif
+    (void)SetEnvironmentVariableA("BLOOD_UI_CLEARTYPE", had_env ? prev_env : NULL);
+    ui_gpu_refresh_cleartype();
+
+    free(bb);
+    free(px2);
+    free(px);
+    bool ok = headless_off_ok && rgb_ok && bgr_ok && gamma_ok && icon_ok && frac_ok
+           && ov_ok && iso_ok && tdr_ok && env0_ok && os_off_ok && dcomp_ok && hwnd_ok
+           && budget_ok && clip_occ_ok && (errs == 0uLL);
+    printf("smoke_win[cleartype,%s]: hl_off=%d rgb=%d bgr=%d gamma=%d icon=%d frac=%d ov=%d iso=%d tdr=%d env0=%d os_off=%d dcomp=%d(skip=%d) hwnd=%d budget=%d clip_occ=%d d3d12_errs=%llu -> %s\n",
+           is_warp ? "WARP" : "HW", headless_off_ok, rgb_ok, bgr_ok, gamma_ok, icon_ok, frac_ok,
+           ov_ok, iso_ok, tdr_ok, env0_ok, os_off_ok, dcomp_ok, dcomp_skip, hwnd_ok,
+           budget_ok, clip_occ_ok, (unsigned long long)errs, ok ? "ok" : "FAILED");
+    return ok;
+}
+
+static bool test_cleartype_shader_reload(bool prefer_warp) {
+    char prev_env[32] = { 0 };
+    DWORD prev_n = GetEnvironmentVariableA("BLOOD_UI_CLEARTYPE", prev_env, (DWORD)sizeof(prev_env));
+    bool had_env = (prev_n > 0u && prev_n < sizeof(prev_env));
+    (void)SetEnvironmentVariableA("BLOOD_UI_CLEARTYPE", "1");
+
+    size_t base_len = 0u;
+    char *base = read_base_hlsl(&base_len);
+    const uint32_t W = 160u, H = 48u;
+    const size_t nbytes = (size_t)W * (size_t)H * 4u;
+    uint8_t *px = calloc(1u, nbytes);
+    UiWinSurface surf = { .kind = UI_WIN_SURFACE_HEADLESS, .prefer_warp = prefer_warp };
+    UiGpu *g = (base && px) ? ui_gpu_create(&surf, W, H, 1.0f) : NULL;
+    bool pair_ok = false, quad_keeps_ct = false, glyph_only_off = false, full_keeps_ct = false;
+    uint64_t errs = 0uLL;
+    bool is_warp = prefer_warp;
+
+    if (g) {
+        is_warp = ui_gpu_is_warp(g);
+        char msg[256] = { 0 };
+        static const char word[] = "illuminate";
+        const uint32_t wlen = (uint32_t)(sizeof(word) - 1u);
+        QuadInst qw = make_quad(0.0f, 0.0f, (float)W, (float)H, 255u, 255u, 255u, 0.0f);
+        TextRun rw = make_run(8.0f, 10.0f, 144.0f, 24.0f, 0u, wlen, 13u, 0u);
+        rw.rgba[0] = 0u; rw.rgba[1] = 0u; rw.rgba[2] = 0u; rw.align = UI_RUN_ON_LIGHT;
+
+        // 1. Unpaired glyph_ct_fs without glyph_ct_vs is rejected.
+        static const char ct_ps_only[] =
+            "struct O { float4 c : SV_Target0; float4 m : SV_Target1; };\n"
+            "O glyph_ct_fs(float4 p : SV_Position) { O o; o.c = 0; o.m = 1; return o; }\n";
+        uint32_t st = ui_gpu_reload_shaders_async(g, (const uint8_t *)ct_ps_only, sizeof(ct_ps_only) - 1u)
+            ? wait_shader_reload(g, NULL, NULL, msg, sizeof(msg)) : 0u;
+        pair_ok = (st == 3u && strstr(msg, "glyph_ct_vs") != NULL);
+
+        // 2. Partial quad-only override keeps ClearType ON (embedded SM 6.0 glyph_ct_pso).
+        static const char quad_white[] =
+            "float4 quad_vs(uint vid : SV_VertexID) : SV_Position {\n"
+            "    float2 o = float2((float)((0x1Au >> vid) & 1u), (float)((0x34u >> vid) & 1u));\n"
+            "    return float4(o.x * 2.0 - 1.0, 1.0 - o.y * 2.0, 0.0, 1.0);\n"
+            "}\n"
+            "float4 quad_fs(float4 p : SV_Position) : SV_Target0 { return float4(1.0, 1.0, 1.0, 1.0); }\n";
+        st = ui_gpu_reload_shaders_async(g, (const uint8_t *)quad_white, sizeof(quad_white) - 1u)
+            ? wait_shader_reload(g, NULL, NULL, msg, sizeof(msg)) : 0u;
+        (void)ui_gpu_render(g, &qw, 1u, NULL, 0u, &rw, 1u, (const uint8_t *)word, wlen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        uint32_t rb = 0u;
+        bool rd = (ui_gpu_read_pixels(g, px, nbytes) == nbytes);
+        count_chroma_bgra(px, W, H, 8u, 10u, 152u, 34u, 255u, 255u, 255u, NULL, NULL, &rb, NULL);
+        quad_keeps_ct = (st == 2u && rd && rb > 15u);
+
+        // 3. glyph_vs + glyph_fs override WITHOUT glyph_ct_* disables ClearType (including replay).
+        static const char glyph_green[] =
+            "float4 glyph_vs(uint vid : SV_VertexID) : SV_Position {\n"
+            "    float2 o = float2((float)((0x1Au >> vid) & 1u), (float)((0x34u >> vid) & 1u));\n"
+            "    return float4(o.x * 2.0 - 1.0, 1.0 - o.y * 2.0, 0.0, 1.0);\n"
+            "}\n"
+            "float4 glyph_fs(float4 p : SV_Position) : SV_Target0 { return float4(0.0, 1.0, 0.0, 1.0); }\n";
+        st = ui_gpu_reload_shaders_async(g, (const uint8_t *)glyph_green, sizeof(glyph_green) - 1u)
+            ? wait_shader_reload(g, NULL, NULL, msg, sizeof(msg)) : 0u;
+        bool rep = (ui_gpu_read_pixels(g, px, nbytes) == nbytes)
+                && px_at(px, W, 80u, 24u)[1] > 250u && px_at(px, W, 80u, 24u)[2] < 5u;
+        (void)ui_gpu_render(g, &qw, 1u, NULL, 0u, &rw, 1u, (const uint8_t *)word, wlen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        bool fr = (ui_gpu_read_pixels(g, px, nbytes) == nbytes)
+               && px_at(px, W, 80u, 24u)[1] > 250u && px_at(px, W, 80u, 24u)[2] < 5u;
+        glyph_only_off = (st == 2u && rep && fr);
+
+        // 4. Full shaders.hlsl (with glyph_ct_vs + glyph_ct_fs) compiles SM 5.1 dual-source PSO and keeps CT ON.
+        st = ui_gpu_reload_shaders_async(g, (const uint8_t *)base, (uint64_t)base_len)
+            ? wait_shader_reload(g, NULL, NULL, msg, sizeof(msg)) : 0u;
+        (void)ui_gpu_render(g, &qw, 1u, NULL, 0u, &rw, 1u, (const uint8_t *)word, wlen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        uint32_t rb_full = 0u;
+        bool rd_full = (ui_gpu_read_pixels(g, px, nbytes) == nbytes);
+        count_chroma_bgra(px, W, H, 8u, 10u, 152u, 34u, 255u, 255u, 255u, NULL, NULL, &rb_full, NULL);
+        full_keeps_ct = (st == 2u && rd_full && rb_full > 15u);
+
+        errs = ui_gpu_debug_error_count(g);
+        ui_gpu_destroy(g);
+    }
+    free(px);
+    free(base);
+    (void)SetEnvironmentVariableA("BLOOD_UI_CLEARTYPE", had_env ? prev_env : NULL);
+    ui_gpu_refresh_cleartype();
+
+    bool ok = pair_ok && quad_keeps_ct && glyph_only_off && full_keeps_ct && (errs == 0uLL);
+    printf("smoke_win[cleartype_reload,%s]: pair=%d quad_ct=%d glyph_off=%d full_ct=%d d3d12_errs=%llu -> %s\n",
+           is_warp ? "WARP" : "HW", pair_ok, quad_keeps_ct, glyph_only_off, full_keeps_ct,
+           (unsigned long long)errs, ok ? "ok" : "FAILED");
+    return ok;
+}
+
 int main(int argc, char **argv) {
     bool headless_render = false;
     bool run_warp = true;
@@ -2061,6 +2880,7 @@ int main(int argc, char **argv) {
         all_ok = test_dcomp_resize_zero_handle_leaks(true) && all_ok;
         all_ok = test_live_readback_dcomp_alpha_and_png(true) && all_ok;
         all_ok = test_fractional_dpi_snap_and_mica_sidebar(true) && all_ok;
+        all_ok = test_cleartype_render(true) && all_ok;
     }
     if (run_hw) {
         all_ok = test_odd_width_257x193(false) && all_ok;
@@ -2072,17 +2892,21 @@ int main(int argc, char **argv) {
         all_ok = test_dcomp_resize_zero_handle_leaks(false) && all_ok;
         all_ok = test_live_readback_dcomp_alpha_and_png(false) && all_ok;
         all_ok = test_fractional_dpi_snap_and_mica_sidebar(false) && all_ok;
+        all_ok = test_cleartype_render(false) && all_ok;
     }
     all_ok = test_text_opsz_offsets_and_growth() && all_ok;
+    all_ok = test_cleartype_atlas_and_union_bounds() && all_ok;
     // Run shader reload last so the first call proves normal startup/render/DComp never loaded
     // d3dcompiler_47.dll.
     bool checked_lazy = false;
     if (run_warp) {
         all_ok = test_shader_reload(true, !checked_lazy) && all_ok;
         checked_lazy = true;
+        all_ok = test_cleartype_shader_reload(true) && all_ok;
     }
     if (run_hw) {
         all_ok = test_shader_reload(false, !checked_lazy) && all_ok;
+        all_ok = test_cleartype_shader_reload(false) && all_ok;
     }
     CoUninitialize();
     printf("smoke_win: overall -> %s\n", all_ok ? "ok" : "FAILED");

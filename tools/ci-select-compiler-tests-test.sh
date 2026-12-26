@@ -1239,12 +1239,14 @@ init_repo r32c
 put_file r32c compiler/drive/test_run/replay.blood 'fn replay() -> u32 { 1 }'
 put_file r32c compiler/drive/qv2/staged_tests.blood 'test "s" {}'
 put_file r32c compiler/drive/test_run/concurrent_tests.blood 'test "c" {}'
+put_file r32c compiler/drive/test_run/verdicts_tests.blood 'test "v" {}'
 commit_all r32c base
 put_file r32c compiler/drive/test_run/replay.blood 'fn replay() -> u32 { 2 }'
 commit_all r32c edit
-check_select r32c "test_run/replay.blood selects qv2/staged_tests.blood and concurrent_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+check_select r32c "test_run/replay.blood selects qv2/staged_tests.blood, concurrent_tests.blood, and verdicts_tests.blood" HEAD~1 HEAD 0 <<'EOF'
 compiler/drive/qv2/staged_tests.blood
 compiler/drive/test_run/concurrent_tests.blood
+compiler/drive/test_run/verdicts_tests.blood
 EOF
 
 # 32d. Editing only compiler/drive/test_run/exec/lock.blood selects concurrent_tests.blood and plan_tests.blood.
@@ -2338,7 +2340,7 @@ compiler/drive/scalpel_tests.blood
 EOF
 
 # 43. Live selector path guard: every non-exclusion `case` source pattern and `pick` target
-# in the per-file `case $f in` block of tools/ci-select-compiler-tests.sh must exist in the
+# in the per-file `case $f in and case $cf in` block of tools/ci-select-compiler-tests.sh must exist in the
 # live tracked tree (the separate hot_sizes_tests.blood pick is checked in #45 below).
 r43_rc=0
 git -C "$repo" ls-files > "$tmp/r43.tracked" || r43_rc=$?
@@ -3652,24 +3654,38 @@ put_file r50 compiler/drive_core/toolchain/lld.blood 'fn lld() -> u32 { 1 }'
 put_file r50 compiler/drive_core/toolchain/lld_tests.blood 'test "lld" {}'
 put_file r50 compiler/drive_core/toolchain/musl.blood 'fn m() -> u32 { 1 }'
 put_file r50 compiler/drive_core/toolchain/musl_tests.blood 'test "m" {}'
+put_file r50 compiler/drive_core/toolchain/clang_config_tests.blood 'test "cc" {}'
+put_file r50 compiler/drive_core/toolchain/win_lld_tests.blood 'test "wl" {}'
 put_file r50 compiler/drive_core/toolchain/link_exec_tests.blood 'test "le" {}'
 commit_all r50 base
-for stem in compiler/drive_core/link_policy compiler/drive_core/toolchain/direct_ld; do
-  put_file r50 "${stem}.blood" 'fn changed() -> u32 { 2 }'
-  commit_all r50 "edit-$stem"
-  check_select r50 "${stem}.blood selects own suite and link_exec_tests" HEAD~1 HEAD 0 <<EOF
-${stem}_tests.blood
+put_file r50 compiler/drive_core/link_policy.blood 'fn changed() -> u32 { 2 }'
+commit_all r50 edit-link_policy
+check_select r50 "link_policy.blood selects own suite and link_exec_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive_core/link_policy_tests.blood
 compiler/drive_core/toolchain/link_exec_tests.blood
 EOF
-done
-for stem in compiler/drive_core/toolchain/link_toolchain compiler/drive_core/toolchain/lld; do
-  put_file r50 "${stem}.blood" 'fn changed() -> u32 { 2 }'
-  commit_all r50 "edit-$stem"
-  check_select r50 "${stem}.blood selects own suite and link_exec_tests" HEAD~1 HEAD 0 <<EOF
+put_file r50 compiler/drive_core/toolchain/direct_ld.blood 'fn changed() -> u32 { 2 }'
+commit_all r50 edit-direct_ld
+check_select r50 "direct_ld.blood selects direct_ld, clang_config, link_exec, and lld tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive_core/toolchain/clang_config_tests.blood
+compiler/drive_core/toolchain/direct_ld_tests.blood
 compiler/drive_core/toolchain/link_exec_tests.blood
-${stem}_tests.blood
+compiler/drive_core/toolchain/lld_tests.blood
 EOF
-done
+put_file r50 compiler/drive_core/toolchain/link_toolchain.blood 'fn changed() -> u32 { 2 }'
+commit_all r50 edit-link_toolchain
+check_select r50 "link_toolchain.blood selects clang_config, link_exec, link_toolchain, and win_lld tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive_core/toolchain/clang_config_tests.blood
+compiler/drive_core/toolchain/link_exec_tests.blood
+compiler/drive_core/toolchain/link_toolchain_tests.blood
+compiler/drive_core/toolchain/win_lld_tests.blood
+EOF
+put_file r50 compiler/drive_core/toolchain/lld.blood 'fn changed() -> u32 { 2 }'
+commit_all r50 edit-lld
+check_select r50 "lld.blood selects own suite and link_exec_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive_core/toolchain/link_exec_tests.blood
+compiler/drive_core/toolchain/lld_tests.blood
+EOF
 put_file r50 compiler/drive_core/toolchain/musl.blood 'fn changed() -> u32 { 2 }'
 commit_all r50 "edit-musl"
 check_select r50 "musl.blood selects direct_ld, link_exec, musl tests" HEAD~1 HEAD 0 <<'EOF'
@@ -4084,7 +4100,7 @@ compiler/check/call/materialize.blood|compiler/check/aggregate_tests.blood
 compiler/check/types/generic.blood|compiler/check/aggregate_tests.blood
 compiler/check/types/infer.blood|compiler/check/aggregate_tests.blood
 compiler/check/types/traits/evidence.blood|compiler/check/aggregate_tests.blood compiler/check/traits_tests.blood
-compiler/resolve/pat.blood|compiler/check/pattern_bare_tests.blood
+compiler/resolve/pat.blood|compiler/check/pattern_bare_tests.blood compiler/resolve/pat_bare_tests.blood
 compiler/check/pattern.blood|compiler/check/pattern_bare_tests.blood
 compiler/syntax/parse/control.blood|compiler/resolve/pat_bare_tests.blood compiler/syntax/parse_empty_body_tests.blood compiler/syntax/parse_if_chain_tests.blood compiler/syntax/parse_let_mut_tests.blood compiler/syntax/parse_pat_tests.blood compiler/syntax/parse_while_tests.blood compiler/syntax/parse_words_tests.blood
 compiler/find/replace/template.blood|compiler/find/find_tests.blood compiler/find/gt_index_tests.blood
@@ -4108,7 +4124,45 @@ compiler/drive/cli/views.blood|compiler/drive/scalpel_tests.blood
 compiler/drive/lint/select.blood|compiler/lint/text_push_tests.blood
 CASES
 
-# 56. Fail-closed live unmapped-test ratchet over the trees owned by compiler-tests
+# 56. drive/drive_core/emit mappings and remaining direct-owner edges.
+init_repo r57
+for _f in   compiler/drive/cli/rewrite.blood   compiler/drive/cli/rewrite/migration.blood   compiler/drive/lint/graph.blood   compiler/drive/cli/views.blood   compiler/drive/cli.blood   compiler/drive/lint/config.blood   compiler/drive_core/toolchain/clang_config.blood   compiler/drive_core/workspace/locked_cache.blood   compiler/emit/dev/selection.blood   compiler/emit/dev/projection.blood   compiler/emit/cc_digest.blood   compiler/emit/native/probe/paths.blood   compiler/cfg/emit_bir/blocks.blood   compiler/diag/render/highlight.blood
+do
+  put_file r57 "$_f" 'fn f() -> u32 { 1 }'
+done
+for _tf in   compiler/drive/cli/rewrite/hints_tests.blood   compiler/drive/cli/rewrite/release_tests.blood   compiler/drive/rewrite_tests.blood   compiler/drive/lint/dead_tests.blood   compiler/drive/scalpel_tests.blood   compiler/drive/session/prepare_readonly_tests.blood   compiler/drive_core/toolchain/clang_config_tests.blood   compiler/drive_core/toolchain/direct_ld_tests.blood   compiler/drive_core/toolchain/link_toolchain_tests.blood   compiler/drive_core/toolchain/lld_tests.blood   compiler/drive_core/toolchain/win_lld_tests.blood   compiler/drive_core/toolchain/link_exec_tests.blood   compiler/drive_core/workspace/lock_tests.blood   compiler/drive_core/workspace/pkg_manifest_tests.blood   compiler/drive_core/workspace/ws_sibling_tests.blood   compiler/drive/packages/fetch_tests.blood   compiler/drive/packages/cli_tests.blood   compiler/emit/cc/toolcache_tests.blood   compiler/emit/link_proof_tests.blood   compiler/emit/darwin_shim_tests.blood   compiler/emit/dev/index_tests.blood   compiler/emit/dev_incremental_tests.blood   compiler/emit/cache_key_prop_tests.blood   compiler/emit/cc_tests.blood   compiler/drive/build/ref_swap_tests.blood   compiler/drive/build/incremental_diff_tests.blood   compiler/drive/build/product_tests.blood   compiler/cfg/lower_bir_bounds_tests.blood   compiler/diag/scalpel_tests.blood
+do
+  put_file r57 "$_tf" 'test "t" {}'
+done
+commit_all r57 base
+
+_r57_seq=0
+while IFS='|' read -r _src _want; do
+  [ -n "$_src" ] || continue
+  _r57_seq=$((_r57_seq + 1))
+  put_file r57 "$_src" "fn f() -> u32 { $((_r57_seq + 1)) }"
+  commit_all r57 "edit-$_r57_seq"
+  printf '%s\n' "$_want" | tr ' ' '\n' > "$tmp/r57.want"
+  check_select r57 "$_src selects expected suites" HEAD~1 HEAD 0 < "$tmp/r57.want"
+done <<'CASES'
+compiler/drive/cli/rewrite.blood|compiler/drive/cli/rewrite/hints_tests.blood compiler/drive/cli/rewrite/release_tests.blood compiler/drive/rewrite_tests.blood
+compiler/drive/cli/rewrite/migration.blood|compiler/drive/cli/rewrite/hints_tests.blood compiler/drive/cli/rewrite/release_tests.blood compiler/drive/rewrite_tests.blood
+compiler/drive/cli/rewrite/hints_tests.blood|compiler/drive/cli/rewrite/hints_tests.blood
+compiler/drive/lint/graph.blood|compiler/drive/lint/dead_tests.blood
+compiler/drive/cli/views.blood|compiler/drive/lint/dead_tests.blood compiler/drive/scalpel_tests.blood
+compiler/drive/cli.blood|compiler/drive/lint/dead_tests.blood
+compiler/drive/lint/config.blood|compiler/drive/session/prepare_readonly_tests.blood
+compiler/drive_core/toolchain/clang_config.blood|compiler/drive_core/toolchain/clang_config_tests.blood compiler/drive_core/toolchain/direct_ld_tests.blood compiler/drive_core/toolchain/link_exec_tests.blood compiler/drive_core/toolchain/link_toolchain_tests.blood compiler/drive_core/toolchain/lld_tests.blood compiler/drive_core/toolchain/win_lld_tests.blood compiler/emit/cc/toolcache_tests.blood compiler/emit/darwin_shim_tests.blood compiler/emit/link_proof_tests.blood
+compiler/drive_core/workspace/locked_cache.blood|compiler/drive/packages/cli_tests.blood compiler/drive/packages/fetch_tests.blood compiler/drive_core/workspace/lock_tests.blood compiler/drive_core/workspace/pkg_manifest_tests.blood compiler/drive_core/workspace/ws_sibling_tests.blood
+compiler/emit/dev/selection.blood|compiler/emit/dev/index_tests.blood compiler/emit/dev_incremental_tests.blood
+compiler/emit/dev/projection.blood|compiler/emit/cache_key_prop_tests.blood compiler/emit/dev/index_tests.blood compiler/emit/dev_incremental_tests.blood
+compiler/emit/cc_digest.blood|compiler/drive/build/incremental_diff_tests.blood compiler/drive/build/ref_swap_tests.blood compiler/emit/cache_key_prop_tests.blood compiler/emit/cc_tests.blood
+compiler/emit/native/probe/paths.blood|compiler/drive/build/product_tests.blood compiler/emit/darwin_shim_tests.blood
+compiler/cfg/emit_bir/blocks.blood|compiler/cfg/lower_bir_bounds_tests.blood
+compiler/diag/render/highlight.blood|compiler/diag/scalpel_tests.blood
+CASES
+
+# 57. Fail-closed live unmapped-test ratchet over the trees owned by compiler-tests
 #     (compiler/, std/, pkg/ui/terminal/) using the real selector and sourced is_test_file()/covered().
 sed -n '/^covered() {/,/^}/p; /^is_test_file() {/,/^}/p' "$script" > "$tmp/r54.fns.sh"
 git -C "$repo" -c core.quotePath=true ls-files > "$tmp/r54.files"
@@ -4176,7 +4230,7 @@ else
     _r54_s=$(awk '/^std\// { n++ } END { print n + 0 }' "$tmp/r54.unmapped")
     _r54_t=$(awk '/^pkg\/ui\/terminal\// { n++ } END { print n + 0 }' "$tmp/r54.unmapped")
     # Ratchet ceilings (lower as more suites gain source mappings; never raise).
-    _r54_max_c=381
+    _r54_max_c=377
     _r54_max_s=45
     _r54_max_t=3
     if [ "$_r54_c" -le "$_r54_max_c" ] && [ "$_r54_s" -le "$_r54_max_s" ] && [ "$_r54_t" -le "$_r54_max_t" ]; then
@@ -4193,6 +4247,52 @@ else
       fail=$((fail + 1))
     fi
   fi
+fi
+
+# Blobless --host-input-eres mode (runs without git or workspace-manifest.sh, matching CI scope).
+_ere_dir="$tmp/host-eres-isolated"
+mkdir -p "$_ere_dir/tools"
+cp "$script" "$_ere_dir/tools/ci-select-compiler-tests.sh"
+cat > "$_ere_dir/tools/ci-host-test-inputs.tsv" <<'EOF'
+# comment
+compiler/a_tests.blood	any	site/vendor/landing-base/src/highlight.ts,editors/**
+compiler/b_tests.blood	linux	std/**,compiler/**/*.blood
+compiler/c_tests.blood	macos	macos/only.txt
+EOF
+_ere_ok=1
+if ! (cd "$_ere_dir" && "$test_sh" tools/ci-select-compiler-tests.sh --os linux --host-input-eres) > "$_ere_dir/linux.ere" 2>"$_ere_dir/linux.err"; then
+  printf 'FAIL: --os linux --host-input-eres failed: %s\n' "$(cat "$_ere_dir/linux.err")" >&2
+  _ere_ok=0
+fi
+if [ "$_ere_ok" -eq 1 ]; then
+  printf 'site/vendor/landing-base/src/highlight.ts\0' > "$_ere_dir/m1.z"
+  printf 'compiler/sub/foo.blood\0' > "$_ere_dir/m2.z"
+  printf 'macos/only.txt\0' > "$_ere_dir/m3.z"
+  printf 'README.md\0' > "$_ere_dir/m4.z"
+  if ! LC_ALL=C grep -aqzE -f "$_ere_dir/linux.ere" -- "$_ere_dir/m1.z" || \
+     ! LC_ALL=C grep -aqzE -f "$_ere_dir/linux.ere" -- "$_ere_dir/m2.z" || \
+     LC_ALL=C grep -aqzE -f "$_ere_dir/linux.ere" -- "$_ere_dir/m3.z" || \
+     LC_ALL=C grep -aqzE -f "$_ere_dir/linux.ere" -- "$_ere_dir/m4.z"; then
+    printf 'FAIL: --os linux --host-input-eres produced unexpected EREs:\n%s\n' "$(cat "$_ere_dir/linux.ere")" >&2
+    _ere_ok=0
+  fi
+fi
+if [ "$_ere_ok" -eq 1 ]; then
+  cat > "$_ere_dir/bad.tsv" <<'EOF'
+compiler/a_tests.blood	any	./relative/path.ts
+EOF
+  _bad_rc=0
+  (cd "$_ere_dir" && "$test_sh" tools/ci-select-compiler-tests.sh --os linux --host-input-eres "$_ere_dir/bad.tsv") >/dev/null 2>&1 || _bad_rc=$?
+  if [ "$_bad_rc" -ne 2 ]; then
+    printf 'FAIL: --host-input-eres expected exit 2 on bad_relpath, got %s\n' "$_bad_rc" >&2
+    _ere_ok=0
+  fi
+fi
+if [ "$_ere_ok" -eq 1 ]; then
+  printf 'ok   --host-input-eres blobless OS-filtered ERE emission and validation\n'
+  pass=$((pass + 1))
+else
+  fail=$((fail + 1))
 fi
 
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
