@@ -41,6 +41,12 @@
 ///   `applied_expr`'s negative-precedence fallback is limited to same-line `{`
 ///   headers (`if f<T> { a }`, `match f<T> { ... }`) while `applied_head` still
 ///   accepts it for `T<U> { ... }` and `f<T> { x => ... }`.
+/// - `TYPE_ARG_NL`: zero-width newline separator between items inside
+///   `type_arguments`, mirroring `parse_expr_type_args`
+///   (`parse/closure.blood`). Emitted only after a line break when the next
+///   token can start a type argument (not `,`, `>`, `//`, or a type
+///   continuation such as `.`, `->`, `=>`, `<`, `:`, `from {`, or same-line
+///   `fails E` / `fails {`).
 /// - `NO_POSTFIX_OPEN`: never emitted; valid immediately after contextual
 ///   prefix keywords (`assert`, `let assert`, `fail`, `try`, `defer`,
 ///   `errdefer`) so `(` and `[` stay plain literals/groups rather than
@@ -73,6 +79,7 @@ enum TokenType {
   VIEW_EOL,
   APPLIED_END,
   APPLIED_LBRACE,
+  TYPE_ARG_NL,
   NO_POSTFIX_OPEN,
   NO_POSTFIX_BRACE,
   NO_DETACHED_DOT,
@@ -604,11 +611,13 @@ bool tree_sitter_blood_external_scanner_scan(void *payload, TSLexer *lexer,
   if (!valid_symbols[RAW_STRING] && !valid_symbols[NO_NL_LBRACKET] &&
       !valid_symbols[NO_NL_LPAREN] && !valid_symbols[NO_NL_CLOSURE_LBRACE] &&
       !valid_symbols[MEMBER_DOT] && !valid_symbols[VIEW_EOL] &&
-      !valid_symbols[APPLIED_END] && !valid_symbols[APPLIED_LBRACE]) {
+      !valid_symbols[APPLIED_END] && !valid_symbols[APPLIED_LBRACE] &&
+      !valid_symbols[TYPE_ARG_NL]) {
     return false;
   }
 
-  if (valid_symbols[APPLIED_END] || valid_symbols[APPLIED_LBRACE]) {
+  if (valid_symbols[APPLIED_END] || valid_symbols[APPLIED_LBRACE] ||
+      valid_symbols[TYPE_ARG_NL]) {
     lexer->mark_end(lexer);
   }
 
@@ -685,6 +694,31 @@ bool tree_sitter_blood_external_scanner_scan(void *payload, TSLexer *lexer,
       lexer->lookahead == '{') {
     lexer->result_symbol = APPLIED_LBRACE;
     return true;
+  }
+
+  if (valid_symbols[TYPE_ARG_NL] && saw_newline) {
+    int32_t c = lexer->lookahead;
+    if (c == 'f') {
+      size_t budget = MAX_LOOKAHEAD;
+      char buf[8];
+      size_t len = 0;
+      enum IdentKind kind = scan_ident(lexer, &budget, buf, sizeof(buf), &len);
+      if (kind == IDENT_PLAIN && ident_eq(buf, sizeof(buf), len, "from")) {
+        if (peek_next_token_char(lexer, &budget, NULL) == '{') return false;
+      } else if (kind == IDENT_PLAIN &&
+                 ident_eq(buf, sizeof(buf), len, "fails")) {
+        bool after_nl = false;
+        int32_t next = peek_next_token_char(lexer, &budget, &after_nl);
+        if (next == '{' || (!after_nl && is_ident_start(next))) return false;
+      }
+      lexer->result_symbol = TYPE_ARG_NL;
+      return true;
+    }
+    if (is_ident_start(c) || is_digit(c) || c == '(' || c == '[' ||
+        c == '|' || c == '$') {
+      lexer->result_symbol = TYPE_ARG_NL;
+      return true;
+    }
   }
 
   if (valid_symbols[VIEW_EOL] && lexer->lookahead == 'v') {

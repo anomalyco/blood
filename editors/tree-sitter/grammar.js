@@ -85,6 +85,7 @@ module.exports = grammar({
     $._view_eol,
     $._applied_end,
     $._applied_lbrace,
+    $._type_arg_nl,
     $._no_postfix_open,
     $._no_postfix_brace,
     $._no_detached_dot,
@@ -883,12 +884,21 @@ module.exports = grammar({
 
     _bare_path: $ => seq($._name, repeat(seq('.', $._name))),
 
+    _type_argument: $ => choice($._type, $.number),
+
     // Dynamic precedence 1 lives on `type_arguments` itself so an outer generic
     // containing `k` nested `type_arguments` sums to `k + 1` and strictly beats
     // a `binary_expr` fork containing `k` `applied_expr` children (`k`).
+    // Items require a comma or newline separator (`parse_expr_type_args` in
+    // `compiler/syntax/parse/closure.blood`) so same-line expressions such as
+    // `foo(x < f<T>(), g<U>(), y > (z))` cannot merge into one type-arg list.
     type_arguments: $ => prec.dynamic(1, seq(
       '<',
-      repeat(seq(choice($._type, $.number), optional(','))),
+      optional(seq(
+        $._type_argument,
+        repeat(seq(choice(',', $._type_arg_nl), $._type_argument)),
+        optional(','),
+      )),
       // Dedicated closer token so nested `Vec<Vec<u64>>` lexes as two `>`s.
       alias(token(prec(1, '>')), '>'),
     )),
