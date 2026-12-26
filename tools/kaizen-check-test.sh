@@ -3594,5 +3594,66 @@ expect_fail_grep "Check #18 flags SystemClock in an include expansion" "docs/gui
 new_repo
 expect_ok_grep "Check #18 skips a tree without docs/README.md" "ok   docs drift (no docs/README.md)" --strict
 
+# S10: Check #7 discovers compiler/**/package.blood and pkg/**/package.blood (skipping hidden
+# dirs and catching dangling symlinks), and stage-bootstrap-ws.sh handles nested members cleanly.
+new_repo
+mkdir -p "$repo/tools" "$repo/std" "$repo/compiler/syntax" "$repo/compiler/.hidden" "$repo/pkg/ui/sub"
+printf 'Package { name: "std" }\n' > "$repo/std/package.blood"
+printf 'Package { name: "blood", deps: [Dep { name: "blood.syntax" }] }\n' > "$repo/compiler/package.blood"
+printf 'Package { name: "blood.syntax", deps: [Dep { name: "ui.sub" }] }\n' > "$repo/compiler/syntax/package.blood"
+printf 'Package { name: "ui.sub" }\n' > "$repo/pkg/ui/sub/package.blood"
+: > "$repo/compiler/.hidden/package.blood"
+printf 'std\ncompiler\ncompiler/syntax\npkg/ui/sub\n' > "$repo/tools/bootstrap-members.txt"
+expect_ok_grep "Check #7 discovers compiler/** and nested pkg/** bootstrap closure" "tools/bootstrap-members.txt matches compiler bootstrap closure (4 packages)" --strict
+
+printf 'std\ncompiler\npkg/ui/sub\n' > "$repo/tools/bootstrap-members.txt"
+expect_fail_grep "Check #7 detects missing compiler subpackage in bootstrap-members.txt" "+compiler/syntax" --strict
+
+printf 'std\ncompiler\ncompiler/syntax\npkg/ui/sub\n' > "$repo/tools/bootstrap-members.txt"
+mkdir -p "$repo/compiler/bad"
+ln -s nope "$repo/compiler/bad/package.blood"
+expect_fail_grep "Check #7 fails on dangling compiler subpackage manifest symlink" "missing or empty manifest: compiler/bad/package.blood" --strict
+rm -rf "$repo/compiler/bad"
+
+# stage-bootstrap-ws.sh: nested members in forward/reverse order and sibling prefixes do not nest
+# and produce a dynamic workspace.blood listing exact members.
+_s10_src="$work/s10-stage-src"
+_s10_dst="$work/s10-stage-dst"
+_s10_rev="$work/s10-stage-rev"
+rm -rf "$_s10_src" "$_s10_dst" "$_s10_rev"
+mkdir -p "$_s10_src/tools" "$_s10_src/std" "$_s10_src/compiler/syntax" "$_s10_src/pkg/core/sub" "$_s10_src/pkg/foo" "$_s10_src/pkg/foobar"
+cp "$here/stage-bootstrap-ws.sh" "$_s10_src/tools/stage-bootstrap-ws.sh"
+printf 'Package { name: "root" }\n' > "$_s10_src/package.blood"
+printf 'Package { name: "std" }\n' > "$_s10_src/std/package.blood"
+printf 'Package { name: "blood" }\n' > "$_s10_src/compiler/package.blood"
+printf 'Package { name: "blood.syntax" }\n' > "$_s10_src/compiler/syntax/package.blood"
+printf 'Package { name: "core" }\n' > "$_s10_src/pkg/core/package.blood"
+printf 'Package { name: "core.sub" }\n' > "$_s10_src/pkg/core/sub/package.blood"
+printf 'Package { name: "foo" }\n' > "$_s10_src/pkg/foo/package.blood"
+printf 'Package { name: "foobar" }\n' > "$_s10_src/pkg/foobar/package.blood"
+printf 'std\ncompiler\ncompiler/syntax\npkg/core\npkg/core/sub\npkg/foo\npkg/foobar\n' > "$_s10_src/tools/bootstrap-members.txt"
+if sh "$_s10_src/tools/stage-bootstrap-ws.sh" "$_s10_dst" "$_s10_src" \
+    && [ -f "$_s10_dst/compiler/syntax/package.blood" ] \
+    && [ ! -e "$_s10_dst/compiler/syntax/syntax" ] \
+    && [ -f "$_s10_dst/pkg/core/sub/package.blood" ] \
+    && [ ! -e "$_s10_dst/pkg/core/sub/sub" ] \
+    && [ -f "$_s10_dst/pkg/foo/package.blood" ] \
+    && [ -f "$_s10_dst/pkg/foobar/package.blood" ] \
+    && [ "$(cat "$_s10_dst/workspace.blood")" = 'Workspace { members: ["std", "compiler", "compiler/syntax", "pkg/core", "pkg/core/sub", "pkg/foo", "pkg/foobar"] }' ]; then
+    pass=$((pass + 1)); printf 'ok    %s\n' "stage-bootstrap-ws.sh avoids cp nesting and emits dynamic workspace.blood"
+else
+    fail=$((fail + 1)); printf 'FAIL  %s\n' "stage-bootstrap-ws.sh avoids cp nesting and emits dynamic workspace.blood"
+fi
+printf 'compiler/syntax\ncompiler\nstd\n' > "$_s10_src/tools/bootstrap-members.txt"
+if sh "$_s10_src/tools/stage-bootstrap-ws.sh" "$_s10_rev" "$_s10_src" \
+    && [ -f "$_s10_rev/compiler/syntax/package.blood" ] \
+    && [ ! -e "$_s10_rev/compiler/compiler" ] \
+    && [ ! -e "$_s10_rev/compiler/syntax/syntax" ] \
+    && [ "$(cat "$_s10_rev/workspace.blood")" = 'Workspace { members: ["compiler/syntax", "compiler", "std"] }' ]; then
+    pass=$((pass + 1)); printf 'ok    %s\n' "stage-bootstrap-ws.sh handles child-before-ancestor order without nesting"
+else
+    fail=$((fail + 1)); printf 'FAIL  %s\n' "stage-bootstrap-ws.sh handles child-before-ancestor order without nesting"
+fi
+
 printf '\n%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
