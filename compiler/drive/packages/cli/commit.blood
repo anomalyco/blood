@@ -55,42 +55,147 @@ priv struct PkgPathOrigin {
     priv pkg_dir: str
 }
 
-/// Rebase a local `DepSource.Path` spec from `origin.start_dir` to `origin.pkg_dir` as a
-/// forward-slash manifest path. Keeps `spec` unchanged when a relative base cannot be anchored.
-priv fn pkg_cli_rebase_local_path_in(
+/// Manifest directory (`base`) and dependency target (`target`) endpoints for path rebasing.
+priv struct PkgRebasePair {
+    priv base: str
+    priv target: str
+}
+
+/// Anchor `path` onto `cwd` without folding `..` so POSIX symlinks stay intact for resolution.
+priv fn pkg_cli_anchor_path_in(flavor: std.path.PathFlavor, path: str, cwd: Option<str>) -> str {
+    let is_abs = match flavor {
+        .Posix => std.path.is_abs_in(.Posix, path)
+        .Windows => std.path.is_fully_qualified_win(path)
+    }
+    if is_abs { return path.clone() }
+    match cwd {
+        .Some(c) => std.path.join_in(flavor, c, path)
+        .None => path.clone()
+    }
+}
+
+/// Pre-fold non-verbatim Windows paths lexically to match Win32 `..` handling before junctions.
+priv fn pkg_cli_prefold_in(flavor: std.path.PathFlavor, path: str) -> str {
+    if flavor is .Windows && !std.path.win_is_verbatim_path(path) {
+        std.path.normalize_in(.Windows, path)
+    } else {
+        path.clone()
+    }
+}
+
+/// Anchor `origin.pkg_dir` and `spec` (joined onto `origin.start_dir`) for physical resolution.
+priv fn pkg_cli_prepare_rebase_in(
     flavor: std.path.PathFlavor,
     origin: PkgPathOrigin,
     spec: str,
     cwd: Option<str>,
-) -> str {
-    let base = pkg_cli_path_key_in(flavor, origin.pkg_dir, cwd)
-    let from = pkg_cli_path_key_in(flavor, origin.start_dir, cwd)
-    let target = pkg_cli_path_key_in(flavor, spec, .Some(from))
-    let rel = std.path.relative_in(flavor, base, target)
-    if rel == "" { return spec.clone() }
-    if flavor is .Windows { blood.drive_core.path_to_slashes(rel) } else { rel }
+) -> PkgRebasePair {
+    let base = pkg_cli_prefold_in(flavor, pkg_cli_anchor_path_in(flavor, origin.pkg_dir, cwd))
+    let from = pkg_cli_anchor_path_in(flavor, origin.start_dir, cwd)
+    let target = pkg_cli_prefold_in(flavor, std.path.join_in(flavor, from, spec))
+    PkgRebasePair { base, target }
 }
 
-/// Rebase a local path spec for the host platform, resolving symlinks on absolute specs when both
-/// endpoints resolve so aliased roots (such as `/var` and `/private/var`) compare consistently.
-priv fn pkg_cli_rebase_local_path(origin: PkgPathOrigin, spec: str) -> str {
-    let flavor = std.path.host_flavor()
-    let cwd = blood.drive_core.call_cwd()
-    if std.path.is_abs_in(flavor, spec) {
-        let base = pkg_cli_path_key_in(flavor, origin.pkg_dir, cwd)
-        let resolved: Option<(str, str)> = provide { std.sys.SystemFs } {
-            let rb = (try std.sys.Fs.resolve(base)).ok()
-            let rt = (try std.sys.Fs.resolve(spec)).ok()
-            if rb is .Some(b) && rt is .Some(t) { .Some((b, t)) } else { .None }
-        }
-        if resolved is .Some((real_base, real_target)) {
-            let rel = std.path.relative_in(flavor, real_base, real_target)
-            if rel != "" {
-                return if flavor is .Windows { blood.drive_core.path_to_slashes(rel) } else { rel }
-            }
+/// Format `pair` as a forward-slash manifest path relative to `pair.base`, failing closed when
+/// unanchored or when a POSIX result contains a literal `\`.
+priv fn pkg_cli_format_rebased_in(
+    flavor: std.path.PathFlavor,
+    pair: PkgRebasePair,
+    spec: str,
+) -> str fails { PkgFault } {
+    let rel = if flavor is .Windows {
+        let base = blood.drive_core.strip_win_verbatim(pair.base) ?? pair.base.clone()
+        let target = blood.drive_core.strip_win_verbatim(pair.target) ?? pair.target.clone()
+        std.path.relative_in(.Windows, base, target)
+    } else {
+        std.path.relative_in(.Posix, pair.base, pair.target)
+    }
+    if rel == "" {
+        fail PkgFault {
+            why: "cannot rebase local path '$spec' without a current working directory",
         }
     }
-    pkg_cli_rebase_local_path_in(flavor, origin, spec, cwd)
+    if flavor is .Windows { return blood.drive_core.path_to_slashes(rel) }
+    if rel.contains("\\") {
+        let msg = "contains a literal backslash ('\\'); manifest paths must use '/' separators"
+        fail PkgFault { why: "local path dependency '$spec' $msg" }
+    }
+    if blood.drive_core.path_is_drive_prefix(rel) { return "./$rel" }
+    rel
+}
+
+/// Resolve an existing `path` canonically, checking kernel traversal via `stat` on Linux first.
+priv fn pkg_cli_physical_path(path: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.linux() { let _ = std.os.stat_bytes(path)? }
+    std.os.physical_path(path)?
+}
+
+/// Resolve `path` physically via `pkg_cli_physical_path`, allowing only missing trailing
+/// components with no following `..` (and no dangling symlink or non-directory ancestor) so
+/// callers still reach the missing-member diagnostic.
+priv fn pkg_cli_resolve_target(
+    flavor: std.path.PathFlavor,
+    path: str,
+) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    match (try pkg_cli_physical_path(path)) {
+        .Ok(phys) => return phys
+        .Err(err) => if err.code != std.os.ENOENT { fail err }
+    }
+    let enoent = std.os.Errno { code: std.os.ENOENT }
+    let verbatim = flavor is .Windows && std.path.win_is_verbatim_path(path)
+    let cur = std.path.trim_dir_in(flavor, path)
+    let tail: Vec<str> = []
+    let need_dir = cur.len() < path.len()
+    let st = std.sys.zero_stat()
+    loop {
+        let code = std.os.lstat_code(cur, mut st)
+        if code == 0 { break }
+        if code != std.os.ENOENT { fail std.os.Errno { code } }
+        if cur == "" || std.path.is_root_in(flavor, cur) { fail enoent }
+        let .Ok(parent_raw) = (try std.path.parent_in(flavor, cur)) else { fail enoent }
+        match (try std.path.file_name_in(flavor, cur)) {
+            .Ok(leaf) => tail.push(leaf)
+            // `file_name_in` rejects only `.` and `..`; never peel past `..` or verbatim `.`.
+            .Err(NotFound) => if verbatim || cur.ends_with("..") { fail enoent }
+        }
+        let next = if parent_raw == "" { "." } else { parent_raw }
+        if next == cur { fail enoent }
+        need_dir = true
+        cur = next
+    }
+    let phys = pkg_cli_physical_path(cur)?
+    if need_dir && !(std.sys.stat_meta(std.os.lstat(phys)?).kind is .Dir) {
+        fail std.os.Errno { code: std.os.ENOTDIR }
+    }
+    let out = phys
+    let i = tail.len()
+    while i > 0 {
+        i -= 1
+        out = std.path.join_in(flavor, out, tail[i])
+    }
+    out
+}
+
+/// Build a `PkgFault` for a failed local path resolution.
+priv fn pkg_cli_resolve_fault(path: str, err: std.os.Errno) -> PkgFault {
+    PkgFault { why: "cannot resolve local path '$path': ${std.os.Errno.message(err)}" }
+}
+
+/// Rebase a local `DepSource.Path` spec from `origin.start_dir` to `origin.pkg_dir` using
+/// canonical physical resolution for both endpoints, failing closed on resolution errors.
+priv fn pkg_cli_rebase_local_path(
+    origin: PkgPathOrigin,
+    spec: str,
+) -> str needs { std.os.Libc } fails { PkgFault } {
+    let flavor = std.path.host_flavor()
+    let raw = pkg_cli_prepare_rebase_in(flavor, origin, spec, blood.drive_core.call_cwd())
+    let base = try { pkg_cli_physical_path(raw.base)? } catch {
+        err => fail pkg_cli_resolve_fault(origin.pkg_dir, err)
+    }
+    let target = try { pkg_cli_resolve_target(flavor, raw.target)? } catch {
+        err => fail pkg_cli_resolve_fault(spec, err)
+    }
+    pkg_cli_format_rebased_in(flavor, PkgRebasePair { base, target }, spec)?
 }
 
 priv fn pkg_cli_spec_usage(spec: str) -> PkgFault {
