@@ -35,7 +35,6 @@ UI_LINUX_DEP_LIB("freetype");
 #define SHAPE_CACHE_MAX_GLYPHS 256u
 _Static_assert((SHAPE_CACHE_SETS & (SHAPE_CACHE_SETS - 1u)) == 0u, "SHAPE_CACHE_SETS must be power of two");
 _Static_assert(SHAPE_CACHE_MAX_GLYPHS <= SHAPE_INIT_CAP, "SHAPE_CACHE_MAX_GLYPHS must fit SHAPE_INIT_CAP");
-#define MAX_LINES    64u
 #define PATH_CAP     1024u
 // Largest glyph that fits an empty atlas with its 1 px border under `shelf + dim + 1 < UI_ATLAS_DIM`,
 // so an oversized glyph is cached empty instead of triggering an atlas_full reset every frame.
@@ -617,7 +616,6 @@ static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const
     float bottom = (tr->rect[1] + tr->rect[3]) * sc;
     float pitch = f->line_px;
     float base = tr->rect[1] * sc + pitch - f->descent_px;
-    uint32_t lines = 0;
     uint32_t p0 = 0;
     while (p0 <= len) {
         uint32_t p1 = p0;
@@ -627,7 +625,7 @@ static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const
         uint32_t n = p1 > p0 ? shape(t, f, fb, s + p0, p1 - p0, &pw, &shaped) : 0u;
         uint32_t start = 0;
         do {
-            if (base + f->descent_px > bottom + 0.5f || lines >= MAX_LINES) return;
+            if (base + f->descent_px > bottom + 0.5f) return;
             float w = 0.0f;
             uint32_t i = start, brk = UINT32_MAX;
             while (i < n) {
@@ -645,7 +643,6 @@ static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const
             uint32_t end = i, next = i;
             if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1; }
             emit_range(t, em, f, fb, shaped, start, end, box_x, base);
-            lines++;
             base += pitch;
             start = next;
         } while (start < n);
