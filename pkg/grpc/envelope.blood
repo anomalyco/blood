@@ -23,21 +23,22 @@ priv fn envelope_wire(body: [u8], flag: u8) -> Vec<u8> fails { Status } {
 }
 
 /// Frames one payload into the 5-byte gRPC envelope: flag, big-endian u32 length, bytes.
-/// Gzip compresses the payload and sets the compressed flag; identity leaves it raw.
+/// Non-identity encodings compress the payload via `Compression.compress` and set the compressed
+/// flag; identity leaves it raw.
 pub fn frame_message(payload: [u8], encoding: Compression, limits: EnvelopeLimits) -> Vec<u8> fails { Status } {
     if payload.len > limits.max_send_message_bytes { fail Status.resource_exhausted("message exceeds send limit") }
-    if encoding is .Gzip {
-        let zipped: Vec<u8> = std.compress.gzip.compress(payload)
-        return envelope_wire(zipped.view_of(), 1)?
+    if !(encoding is .Identity) {
+        let compressed: Vec<u8> = encoding.compress(payload)
+        return envelope_wire(compressed.view_of(), 1)?
     }
     envelope_wire(payload, 0)?
 }
 
 /// Incremental, bounded decoder of concatenated gRPC message envelopes. Uncompressed frames are
 /// bounded strictly by `max_recv_message_bytes`. Compressed frames enforce two separate limits:
-/// a compressed wire-length ceiling (`gzip_envelope_ceiling`) checked before buffering the body,
+/// a per-codec compressed wire-length ceiling (`envelope_ceiling`) checked before buffering the body,
 /// and `max_recv_message_bytes` as the cumulative decoded output bound passed to
-/// `std.compress.gzip.decompress` (which accepts concatenated gzip members). Valid gzip streams
+/// the selected decoder. Valid compressed streams
 /// with large optional metadata, tiny blocks, or extra member framing whose decoded output fits
 /// `max_recv_message_bytes` are still rejected with `Status.resource_exhausted` if they exceed
 /// the wire ceiling. Any bad frame poisons the decoder.
@@ -110,6 +111,33 @@ priv fn gzip_envelope_ceiling(limit: u64) -> u64 {
     limit.saturating_add(18u64).saturating_add(5u64.saturating_mul(padded))
 }
 
+/// RFC 1950 zlib framing plus five bytes per 16,383-byte stored block and two
+/// block-framing allowances, with saturating arithmetic.
+priv fn deflate_envelope_ceiling(limit: u64) -> u64 {
+    let blocks = if limit > std.u64.MAX - 16_382u64 {
+        std.u64.MAX
+    } else {
+        (limit + 16_382u64) / 16_383u64
+    }
+    let padded = blocks.saturating_add(2u64)
+    limit.saturating_add(6u64).saturating_add(5u64.saturating_mul(padded))
+}
+
+/// Standard `ZSTD_compressBound`, including the small-input adjustment, with saturating arithmetic.
+priv fn zstd_envelope_ceiling(limit: u64) -> u64 {
+    let small: u64 = if limit < 131_072u64 { (131_072u64 - limit) >> 11u64 } else { 0u64 }
+    limit.saturating_add(limit >> 8u64).saturating_add(small)
+}
+
+priv fn envelope_ceiling(encoding: Compression, limit: u64) -> u64 {
+    match encoding {
+        .Identity => limit,
+        .Gzip => gzip_envelope_ceiling(limit),
+        .Deflate => deflate_envelope_ceiling(limit),
+        .Zstd => zstd_envelope_ceiling(limit),
+    }
+}
+
 @cold
 priv fn deframer_fail(mut d: Deframer, move status: Status) fails { Status } {
     d.poisoned = true
@@ -137,22 +165,19 @@ priv fn deframer_fail_queue(mut d: Deframer, mut queue_exceeded: bool, set_heade
 priv fn deframer_decompress(mut d: Deframer, raw: [u8], max_recv: u64, bounded: bool, rem_bytes: u64, mut queue_exceeded: bool) -> Vec<u8> fails { Status } {
     let clamped: bool = bounded && rem_bytes < max_recv
     let limit: u64 = if clamped { rem_bytes } else { max_recv }
-    try {
-        std.compress.gzip.decompress(raw, limit)?
-    } catch {
-        err => {
-            let status: Status = match err {
-                .OutputTooLarge => if clamped {
-                    queue_exceeded = true
-                    Status.resource_exhausted("per-call receive queue limit exceeded")
-                } else {
-                    Status.resource_exhausted("decompressed message exceeds limit")
-                },
-                .BadMagic | .Corrupt | .Truncated | .ChecksumMismatch => Status.internal("corrupt gzip message"),
+    let res: Result<Vec<u8>, Status> = try d.encoding.decompress(raw, limit)
+    match move res {
+        .Ok(plain) => move plain,
+        .Err(err) => {
+            let status: Status = if clamped && err.code is .ResourceExhausted {
+                queue_exceeded = true
+                Status.resource_exhausted("per-call receive queue limit exceeded")
+            } else {
+                move err
             }
             deframer_fail(mut d, move status)?
             []
-        }
+        },
     }
 }
 
@@ -247,14 +272,14 @@ priv fn deframer_feed_bounded(
 /// (`init_rem_msgs`/`init_rem_bytes` currently free, `total_max_msgs`/`total_max_bytes` overall cap).
 /// Header framing rules (`flag`, `encoding`, `max_recv_message_bytes`) run first to preserve
 /// exact error precedence. Incomplete frames that can never fit (`total_max_msgs == 0`, or
-/// uncompressed `len > total_max_bytes`, or compressed `len > gzip_envelope_ceiling(total_max_bytes)`) fail immediately at the 5-byte header before buffering.
+/// uncompressed `len > total_max_bytes`, or compressed `len > envelope_ceiling(d.encoding, total_max_bytes)`) fail immediately at the 5-byte header before buffering.
 /// When `allow_partial_when_full` is `true` (draining callers), a single partial frame that still
 /// fits the overall cap may wait in `d.body` across DATA boundaries so a caller can drain earlier
 /// messages before it completes; when `false` (non-draining callers), incomplete frames also fail
 /// immediately at the 5-byte header (and continuation fragments of an already-started frame fail
 /// before buffering) once `rem_msgs == 0`. Complete frames fail
 /// before copying or decompressing when message slots are exhausted or an uncompressed payload
-/// exceeds `rem_bytes`; compressed frames clamp `gzip.decompress` to
+/// exceeds `rem_bytes`; compressed frames clamp the selected decoder to
 /// `min(max_recv_message_bytes, rem_bytes)` (so oversized decoded output fails during
 /// decompression). Returns the decoded payload bytes charged against the budget (`init_rem_bytes - rem_bytes`, or `0` when `!bounded`).
 priv fn deframer_feed_core(
@@ -359,9 +384,9 @@ priv fn deframer_feed_core(
             return init_rem_bytes - rem_bytes
         }
         if flag == 1u8 {
-            if d.encoding is .Identity { deframer_fail_header(mut d, Status.internal("compressed message without gzip encoding"))? }
-            if len > gzip_envelope_ceiling(max_recv) { deframer_fail_header(mut d, Status.resource_exhausted("received message exceeds limit"))? }
-            if bounded && (msg_cap_hit || len > gzip_envelope_ceiling(total_max_bytes)) {
+            if d.encoding is .Identity { deframer_fail_header(mut d, Status.internal("compressed message with identity encoding"))? }
+            if len > envelope_ceiling(d.encoding, max_recv) { deframer_fail_header(mut d, Status.resource_exhausted("received message exceeds limit"))? }
+            if bounded && (msg_cap_hit || len > envelope_ceiling(d.encoding, total_max_bytes)) {
                 deframer_fail_queue(mut d, mut queue_exceeded, true)?
             }
             if avail >= len {
