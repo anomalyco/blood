@@ -84,13 +84,14 @@ Portions of the following standard-library math files derive from Sun Microsyste
 
 - `std/math/special.blood`: `erf` and `erfc` piecewise rational approximation coefficients
   (`s_erf.c`).
-- `std/math/exp.blood`: `expm1` / `log2` / `log10` constants carried through `musl` (`s_expm1.c`).
+- `std/math/exp.blood`: `expm1` range-reduction and kernel constants (`s_expm1.c`), plus `log2` and
+  `log10` split constants carried through `musl`.
 - `std/math/trig.blood`: `kernel_tan64` degree-27 minimax polynomial coefficients, `pi/4`
   reflection, and reciprocal split (`k_tan.c`), plus the `2/pi` reduction-table bits matching
   `e_rem_pio2.c` in `two_over_pi_times32` and `TWO_OVER_PI64`.
-- `std/math/atan.blood`: `atan` 4-interval reduction, `(hi, lo)` anchor splits, and polynomial
-  coefficients (`s_atan.c`), plus the `asin_rational64` rational approximation coefficients shared
-  by `asin` and `acos` (`e_asin.c`, `e_acos.c`).
+- `std/math/atan.blood`: 4-interval reduction, `(hi, lo)` anchor splits, and polynomial
+  coefficients shared by `atan` and `atan2` (`s_atan.c`), plus the `asin_rational64` rational
+  approximation coefficients shared by `asin` and `acos` (`e_asin.c`, `e_acos.c`).
 
 License and source:
 
