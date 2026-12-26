@@ -565,11 +565,27 @@ set -eu
 real=$BLOOD_RELEASE_CLANG
 sysroot=$BLOOD_RELEASE_SYSROOT
 compat=$BLOOD_RELEASE_COMPAT
+probe_v=0
+probe_only=1
+skip_next=0
 for a in "$@"; do
+  if [ "$skip_next" = 1 ]; then
+    skip_next=0
+    continue
+  fi
   case $a in
     --version|-dumpmachine|-print-*|-###) exec "$real" "$@" ;;
+    -v) probe_v=1 ;;
+    --target=*) ;;
+    --target|-target) skip_next=1 ;;
+    *) probe_only=0 ;;
   esac
 done
+# Forward standalone `-v` (with optional target) for Clang default-config probes without appending
+# link objects; verbose compiles and links still take the sysroot branches below.
+if [ "$probe_v" = 1 ] && [ "$probe_only" = 1 ]; then
+  exec "$real" "$@"
+fi
 if [ -n "${BLOOD_RELEASE_FLAG_DIR:-}" ]; then
   for a in "$@"; do
     case $a in
@@ -602,7 +618,7 @@ if [ "$compile" = 1 ]; then
   exec "$real" --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" "$@"
 fi
 if [ "$shared" = 1 ]; then
-  # Transient in-process native comptime shared libraries run on the builder host and have no
+  # Shared libraries linked on the builder host have no
   # .note.ABI-tag for the executable ISA linker script.
   exec "$real" "$@"
 fi
@@ -646,7 +662,7 @@ WRAPPER
 chmod 0755 "$wrapper"
 
 unset BLOOD_QUERY_V2 B2_QUERY_V2 BLOOD_DB BLOOD_LTO BLOOD_NO_LTO BLOOD_RELEASE_CC BLOOD_CPU B2_CPU B2_NO_RELR BLOOD_STD_STORE B2_STD_STORE BLOOD_OBJ_CACHE B2_CC BLOOD_CC BLOOD_JOBS B2_JOBS 2>/dev/null || true
-unset BLOOD_PGO_GENERATE BLOOD_PGO_USE BLOOD_DIRECT_LD BLOOD_NO_RELR LLVM_PROFILE_FILE BLOOD_COMPTIME_NATIVE BLOOD_COMPTIME_DIFF BLOOD_COMPTIME_OPT 2>/dev/null || true
+unset BLOOD_PGO_GENERATE BLOOD_PGO_USE BLOOD_DIRECT_LD BLOOD_NO_RELR LLVM_PROFILE_FILE 2>/dev/null || true
 unset B2_LTO B2_NO_LTO B2_PGO_GENERATE B2_PGO_USE B2_RELEASE_CC B2_DIRECT_LD 2>/dev/null || true
 unset BLOOD_HOST_BLOOD BLOOD_HOST_BDEV BLOOD_AARCH64_RUN_SYSROOT 2>/dev/null || true
 unset BLOOD_VERIFY BLOOD_STD_SNAPSHOT BLOOD_LLVM_BIN BLOOD_LIBLLVM BLOOD_LLVM_DLL XDG_CACHE_HOME XDG_STATE_HOME 2>/dev/null || true
@@ -655,10 +671,6 @@ export BLOOD_CALLS=off BLOOD_STD_STORE=0 BLOOD_OBJ_CACHE=0
 export BLOOD_CC="$wrapper" BLOOD_JOBS="$jobs"
 # Disable direct ld.lld dispatch so a wrapper named 'clang' is never bypassed on non-LTO links (e.g. blood-dev).
 export BLOOD_CPU="$blood_cpu" BLOOD_NO_RELR=1 BLOOD_DIRECT_LD=0
-if [ "$cross" = 1 ]; then
-    # Keep host comptime on the BIR VM so the host compiler never invokes the cross BLOOD_CC wrapper for host code.
-    export BLOOD_COMPTIME_NATIVE=0
-fi
 
 run_target() {
     if [ "$cross" = 1 ]; then
@@ -699,6 +711,11 @@ printf '  jobs       %s\n' "$jobs"
 printf '%s\n' "  probe      wrapper (lto=$release_lto, pgo=$release_pgo) + sysroot link"
 printf '%s\n' '#include <stdio.h>' 'int main(void) { return 0; }' > "$work/tmp/probe.c"
 : > "$work/logs/preflight.log"
+if ! "$wrapper" -v >> "$work/logs/preflight.log" 2>&1 || \
+   ! "$wrapper" -v --target="$target_triple" >> "$work/logs/preflight.log" 2>&1; then
+    tail -n 20 "$work/logs/preflight.log" >&2
+    die "wrapper -v default-config probe failed (log: $work/logs/preflight.log)"
+fi
 probe_lto_flag=
 if [ "$release_lto" = thin ]; then
     probe_lto_flag=-flto=thin

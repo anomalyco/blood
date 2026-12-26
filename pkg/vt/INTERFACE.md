@@ -233,9 +233,11 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
   - `Block`: rectangular `[min(c0, c1)..=max(c0, c1)]` across `start.abs_row..=end.abs_row`, always `\n`-separated.
   - Join consecutive rows linked by `ROW_WRAP` with no `\n` (except `Block`), skip `WideTail`/`WideHead`, trim trailing
     unwrapped empty/space cells.
-- `selection_extract_html(s, sel, palette)`: HTML-escape `&`, `<`, `>`, `"`, `'` and wrap non-default styled runs
-  in `<span style="...">` using resolved hex `#rrggbb` colors from `palette` (resolving fg/bg against palette
-  `Foreground`/`Background` before swapping under `ATTR_REVERSE`; wrapped in `<pre>...</pre>`).
+- `selection_extract_html(s, sel, palette)`: HTML-escape `&`, `<`, `>`, `"`, `'` and emit every scalar `>= 0x80` as a
+  decimal numeric entity (`&#<n>;`, mapping surrogates and scalars `> 0x10FFFF` to `&#65533;`), wrapping non-default
+  styled runs in `<span style="...">` with inline CSS matching `pkg/vt/format/html.blood` and resolved hex `#rrggbb`
+  colors from `palette` (resolving fg/bg against palette `Foreground`/`Background` before swapping under
+  `ATTR_REVERSE`; wrapped in `<pre>...</pre>`).
 - `selection_evict_before(sel, evicted_rows)`: if `evicted_rows == 0`, return `.Some(sel)`.
   If `anchor.abs_row < evicted_rows || focus.abs_row < evicted_rows`, return `.None`;
   otherwise subtract `evicted_rows` from both.
