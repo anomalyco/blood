@@ -250,6 +250,45 @@ static uint64_t x11_clip_copy_out(const uint8_t *src, size_t slen, uint8_t *out,
     return (uint64_t)slen;
 }
 
+// Copies CLIPBOARD directly from another window in this process that owns owner_win, avoiding a
+// self-deadlock while polling for SelectionNotify on the thread that would serve SelectionRequest.
+static bool x11_clip_copy_peer(
+    const LinuxShell *s, xcb_window_t owner_win, xcb_atom_t atom_clipboard,
+    uint8_t *out, uint64_t cap, uint64_t *copied_out
+) {
+    if (owner_win == XCB_WINDOW_NONE) return false;
+    bool hit = false;
+    uint64_t copied = 0uLL;
+    pthread_mutex_lock(&g_x11_clip_mu);
+    for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
+        const X11ClipState *pcs = &g_x11_clip[i];
+        const LinuxShell *peer = pcs->owner;
+        if (peer && peer != s && !atomic_load_explicit(&peer->dead, memory_order_acquire) &&
+            peer->xwin == owner_win && pcs->atom_clipboard == atom_clipboard && pcs->owns_sel) {
+            copied = x11_clip_copy_out(pcs->buf, pcs->len, out, cap);
+            hit = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_x11_clip_mu);
+    if (hit && copied_out) *copied_out = copied;
+    return hit;
+}
+
+// Drops cached ownership flags on sibling windows after this window takes or clears CLIPBOARD so
+// an immediate read on a sibling does not return stale text before SelectionClear is pumped.
+// Leaves pcs->buf for the owning window to free on SelectionClear, next write, or release.
+static void x11_clip_drop_peer_owners_locked(const LinuxShell *s, xcb_atom_t atom_clipboard) {
+    for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
+        X11ClipState *pcs = &g_x11_clip[i];
+        if (pcs->owner && pcs->owner != s && pcs->atom_clipboard == atom_clipboard &&
+            pcs->owns_sel) {
+            pcs->owns_sel = false;
+            pcs->has_local = false;
+        }
+    }
+}
+
 static bool x11_clip_append(X11ClipState *cs, const uint8_t *src, size_t n) {
     if (n == 0u) return true;
     if (n > X11_CLIP_MAX - cs->read_len) return false;
@@ -333,7 +372,13 @@ static void x11_clip_handle_request(LinuxShell *s, X11ClipState *cs, const xcb_s
     notify.selection = sr->selection;
     notify.target = sr->target;
     notify.property = XCB_ATOM_NONE;
-    if (cs && cs->owns_sel && cs->atom_clipboard != XCB_ATOM_NONE && sr->selection == cs->atom_clipboard) {
+    bool serve = false;
+    if (cs && cs->atom_clipboard != XCB_ATOM_NONE && sr->selection == cs->atom_clipboard) {
+        pthread_mutex_lock(&g_x11_clip_mu);
+        serve = cs->owns_sel;
+        pthread_mutex_unlock(&g_x11_clip_mu);
+    }
+    if (serve) {
         xcb_atom_t prop = sr->property != XCB_ATOM_NONE ? sr->property : sr->target;
         if (sr->target == cs->atom_targets && cs->atom_targets != XCB_ATOM_NONE) {
             xcb_atom_t cand[5] = {
@@ -1214,7 +1259,10 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     s->net_workarea = intern(s->xcb, "_NET_WORKAREA");
     X11ClipState *cs = x11_clip_acquire(s);
     if (cs) {
-        cs->atom_clipboard = intern(s->xcb, "CLIPBOARD");
+        xcb_atom_t clip_atom = intern(s->xcb, "CLIPBOARD");
+        pthread_mutex_lock(&g_x11_clip_mu);
+        cs->atom_clipboard = clip_atom;
+        pthread_mutex_unlock(&g_x11_clip_mu);
         cs->atom_targets = intern(s->xcb, "TARGETS");
         cs->atom_utf8 = utf8_str;
         cs->atom_text_plain_utf8 = intern(s->xcb, "text/plain;charset=utf-8");
@@ -1378,11 +1426,13 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
         } else if (type == XCB_SELECTION_CLEAR) {
             const xcb_selection_clear_event_t *sc = (const xcb_selection_clear_event_t *)ev;
             if (cs && cs->atom_clipboard != XCB_ATOM_NONE && sc->selection == cs->atom_clipboard) {
+                pthread_mutex_lock(&g_x11_clip_mu);
                 cs->owns_sel = false;
                 cs->has_local = false;
                 free(cs->buf);
                 cs->buf = NULL;
                 cs->len = 0u;
+                pthread_mutex_unlock(&g_x11_clip_mu);
                 x11_clip_clear_pend(cs);
             }
         } else if (type == XCB_SELECTION_REQUEST) {
@@ -1470,12 +1520,14 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *tex
     X11ClipState *cs = x11_clip_find(s);
     if (!cs) return 0uLL;
     if (len == 0u) {
+        pthread_mutex_lock(&g_x11_clip_mu);
         ui_linux_scrub(cs->buf, cs->len);
         free(cs->buf);
         cs->buf = NULL;
         cs->len = 0u;
         cs->has_local = false;
         cs->owns_sel = false;
+        pthread_mutex_unlock(&g_x11_clip_mu);
         x11_clip_clear_pend(cs);
         if (cs->atom_clipboard == XCB_ATOM_NONE) return 0uLL;
         xcb_set_selection_owner(s->xcb, XCB_WINDOW_NONE, cs->atom_clipboard, XCB_CURRENT_TIME);
@@ -1483,16 +1535,28 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *tex
             shell_die(s);
             return 0uLL;
         }
+        xcb_get_selection_owner_reply_t *clr = xcb_get_selection_owner_reply(
+            s->xcb, xcb_get_selection_owner(s->xcb, cs->atom_clipboard), NULL
+        );
+        bool cleared = (clr != NULL && clr->owner == XCB_WINDOW_NONE);
+        free(clr);
+        if (cleared) {
+            pthread_mutex_lock(&g_x11_clip_mu);
+            x11_clip_drop_peer_owners_locked(s, cs->atom_clipboard);
+            pthread_mutex_unlock(&g_x11_clip_mu);
+        }
         return 1uLL;
     }
     uint8_t *dup = malloc(len);
     if (!dup) return 0uLL;
     memcpy(dup, text, len);
+    pthread_mutex_lock(&g_x11_clip_mu);
     free(cs->buf);
     cs->buf = dup;
     cs->len = len;
     cs->has_local = true;
     cs->owns_sel = false;
+    pthread_mutex_unlock(&g_x11_clip_mu);
     x11_clip_clear_pend(cs);
     if (cs->atom_clipboard != XCB_ATOM_NONE) {
         xcb_set_selection_owner(s->xcb, s->xwin, cs->atom_clipboard, XCB_CURRENT_TIME);
@@ -1500,8 +1564,12 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *tex
         xcb_get_selection_owner_reply_t *own = xcb_get_selection_owner_reply(
             s->xcb, xcb_get_selection_owner(s->xcb, cs->atom_clipboard), NULL
         );
-        cs->owns_sel = (own != NULL && own->owner == s->xwin);
+        bool owns = (own != NULL && own->owner == s->xwin);
         free(own);
+        pthread_mutex_lock(&g_x11_clip_mu);
+        cs->owns_sel = owns;
+        if (owns) x11_clip_drop_peer_owners_locked(s, cs->atom_clipboard);
+        pthread_mutex_unlock(&g_x11_clip_mu);
     }
     return 1uLL;
 }
@@ -1513,7 +1581,10 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint6
     if (!cs || cs->reading) return 0uLL;
     pump_x11(s);
     if (s->dead || xcb_connection_has_error(s->xcb)) { shell_die(s); return 0uLL; }
-    if (cs->owns_sel) return x11_clip_copy_out(cs->buf, cs->len, out, cap);
+    pthread_mutex_lock(&g_x11_clip_mu);
+    bool self_owns = cs->owns_sel;
+    pthread_mutex_unlock(&g_x11_clip_mu);
+    if (self_owns) return x11_clip_copy_out(cs->buf, cs->len, out, cap);
     if (out && cap > 0uLL && cs->pend && cs->pend_len > 0u) {
         bool fresh = (mono_ns() - cs->pend_ns) <= X11_CLIP_PEND_TTL_NS;
         uint64_t ret = fresh ? x11_clip_copy_out(cs->pend, cs->pend_len, out, cap) : 0uLL;
@@ -1523,7 +1594,10 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint6
         x11_clip_clear_pend(cs);
     }
     if (cs->atom_clipboard == XCB_ATOM_NONE || cs->atom_prop == XCB_ATOM_NONE) {
-        return cs->has_local ? x11_clip_copy_out(cs->buf, cs->len, out, cap) : 0uLL;
+        pthread_mutex_lock(&g_x11_clip_mu);
+        bool local = cs->has_local;
+        pthread_mutex_unlock(&g_x11_clip_mu);
+        return local ? x11_clip_copy_out(cs->buf, cs->len, out, cap) : 0uLL;
     }
     xcb_get_selection_owner_reply_t *own = xcb_get_selection_owner_reply(
         s->xcb, xcb_get_selection_owner(s->xcb, cs->atom_clipboard), NULL
@@ -1532,14 +1606,23 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint6
     free(own);
     if (owner_win == s->xwin) return x11_clip_copy_out(cs->buf, cs->len, out, cap);
     if (owner_win == XCB_WINDOW_NONE) {
-        return cs->has_local ? x11_clip_copy_out(cs->buf, cs->len, out, cap) : 0uLL;
+        pthread_mutex_lock(&g_x11_clip_mu);
+        bool local = cs->has_local;
+        pthread_mutex_unlock(&g_x11_clip_mu);
+        return local ? x11_clip_copy_out(cs->buf, cs->len, out, cap) : 0uLL;
     }
     // Another client owns CLIPBOARD; discard any local fallback so stale text is never pasted.
-    if (cs->has_local) {
+    pthread_mutex_lock(&g_x11_clip_mu);
+    if (cs->has_local || cs->buf) {
         cs->has_local = false;
         free(cs->buf);
         cs->buf = NULL;
         cs->len = 0u;
+    }
+    pthread_mutex_unlock(&g_x11_clip_mu);
+    uint64_t peer_copied = 0uLL;
+    if (x11_clip_copy_peer(s, owner_win, cs->atom_clipboard, out, cap, &peer_copied)) {
+        return peer_copied;
     }
     xcb_atom_t targets[3] = { cs->atom_utf8, cs->atom_text_plain_utf8, XCB_ATOM_STRING };
     int xfd = xcb_get_file_descriptor(s->xcb);
