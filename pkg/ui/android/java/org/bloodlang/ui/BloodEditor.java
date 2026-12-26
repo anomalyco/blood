@@ -53,7 +53,8 @@ final class BloodEditor extends EditText {
     private static final int ACTION_SWIPE_DISMISS = 0x02000000;
     private static final int ACTION_FOLLOW_CARET = 0x01000000;
     private static final int ACTION_SMOOTH_IME_STEP = 0x00800000;
-    private static final int ACTION_MASK = 0x007fffff;
+    private static final int ACTION_HIDE_PAINT = 0x00400000;
+    private static final int ACTION_MASK = 0x003fffff;
     private static final float SWIPE_MIN_DP = 18f;
     private static final float SWIPE_PREDICTED_DP = 60f;
     private static final float SWIPE_FLING_MIN_DP = 10f;
@@ -75,7 +76,7 @@ final class BloodEditor extends EditText {
     private final int touchSlop;
     private long field, revision;
     private int kind, action;
-    private boolean updating, holdIme, heldDirty, noCapSentences, showImeWhileHeld, forwardArrows;
+    private boolean updating, holdIme, hidePaint, heldDirty, noCapSentences, showImeWhileHeld, forwardArrows;
     private boolean swipeDismiss, followCaretEnabled, smoothImeStep;
     private boolean followsCaret, pinsToEnd, scrollTouchActive, scrollMoved, scrollHadSelection;
     private int scrollDownScrollY, scrollPointerId, lastMaxScrollY = -1;
@@ -102,7 +103,7 @@ final class BloodEditor extends EditText {
     private boolean pendingSawDraw, preDrawArmed;
     private Runnable pendingCommit;
     private final ViewTreeObserver.OnPreDrawListener preDraw = () -> {
-        if (holdIme || imeSuspendWanted || imeSuspended || field == 0
+        if (holdIme || hidePaint || imeSuspendWanted || imeSuspended || field == 0
                 || drawnField == field || pendingDrawnField == field) {
             disarmPreDraw();
             return true;
@@ -150,7 +151,7 @@ final class BloodEditor extends EditText {
         });
         ActionMode.Callback guardActionMode = new ActionMode.Callback() {
             @Override public boolean onCreateActionMode(ActionMode mode, Menu menu) {
-                if (holdIme) return false;
+                if (holdIme || hidePaint) return false;
                 activeActionMode = mode;
                 return true;
             }
@@ -165,7 +166,7 @@ final class BloodEditor extends EditText {
     }
 
     private boolean canReportDrawn(boolean requireCleanLayout) {
-        if (holdIme || imeSuspendWanted || imeSuspended || field == 0
+        if (holdIme || hidePaint || imeSuspendWanted || imeSuspended || field == 0
                 || drawnField == field || getVisibility() != VISIBLE
                 || getWidth() <= 0 || getHeight() <= 0 || getLayout() == null) {
             return false;
@@ -177,7 +178,7 @@ final class BloodEditor extends EditText {
 
     private void armPreDraw() {
         if (preDrawArmed || Build.VERSION.SDK_INT < 29 || !isAttachedToWindow()
-                || holdIme || imeSuspendWanted || imeSuspended || field == 0
+                || holdIme || hidePaint || imeSuspendWanted || imeSuspended || field == 0
                 || drawnField == field || pendingDrawnField == field) {
             return;
         }
@@ -292,7 +293,7 @@ final class BloodEditor extends EditText {
     }
 
     @Override protected void onDraw(Canvas canvas) {
-        if (holdIme || imeSuspended) return;
+        if (holdIme || imeSuspended || hidePaint) return;
         int sy = getScrollY();
         Layout layout = getLayout();
         if (topInsetPx > 0 && sy > 0 && layout != null && kind == 1) {
@@ -484,7 +485,7 @@ final class BloodEditor extends EditText {
         stopFling();
         float scale = animatorDurationScale();
         if (!ValueAnimator.areAnimatorsEnabled() || !Float.isFinite(scale) || scale <= 0f
-                || !isAttachedToWindow() || getVisibility() != VISIBLE || holdIme || imeSuspended) {
+                || !isAttachedToWindow() || getVisibility() != VISIBLE || holdIme || imeSuspended || hidePaint) {
             scrollTo(getScrollX(), target);
             return;
         }
@@ -508,7 +509,7 @@ final class BloodEditor extends EditText {
         int target = Math.max(0, Math.min(maxScroll, caretSpringTarget));
         caretSpringTarget = target;
         float scale = animatorDurationScale();
-        if (!ValueAnimator.areAnimatorsEnabled() || !Float.isFinite(scale) || scale <= 0f || imeSuspended) {
+        if (!ValueAnimator.areAnimatorsEnabled() || !Float.isFinite(scale) || scale <= 0f || imeSuspended || hidePaint) {
             stopCaretSpring();
             if (getScrollY() != target) applyScrollY(target);
             return;
@@ -861,7 +862,7 @@ final class BloodEditor extends EditText {
     }
 
     private void updatePaintVisibility() {
-        boolean hidden = holdIme || imeSuspended;
+        boolean hidden = holdIme || imeSuspended || hidePaint;
         setCursorVisible(!hidden);
         setAlpha(hidden ? 0f : 1f);
     }
@@ -886,6 +887,23 @@ final class BloodEditor extends EditText {
         }
         updatePaintVisibility();
         if (!hold) armPreDraw();
+        invalidate();
+    }
+
+    // Visually hide text, hint, and caret while keeping focus, InputConnection,
+    // showSoftInput, edits, submits, and touches active.
+    private void setHidePaint(boolean hide) {
+        if (hidePaint == hide) return;
+        hidePaint = hide;
+        if (hide) {
+            if (activeActionMode != null) {
+                activeActionMode.finish();
+                activeActionMode = null;
+            }
+            clearDrawn();
+        }
+        updatePaintVisibility();
+        if (!hide) armPreDraw();
         invalidate();
     }
 
@@ -942,7 +960,7 @@ final class BloodEditor extends EditText {
 
     @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
         super.onLayout(changed, l, t, r, b);
-        if (field != 0 && !holdIme && !imeSuspendWanted && drawnField != field) {
+        if (field != 0 && !holdIme && !hidePaint && !imeSuspendWanted && drawnField != field) {
             armPreDraw();
             invalidate();
         }
@@ -987,6 +1005,7 @@ final class BloodEditor extends EditText {
             field = 0;
             clearDrawn();
             setHoldIme(false);
+            setHidePaint(false);
             heldDirty = false;
             noCapSentences = false;
             showImeWhileHeld = false;
@@ -1042,6 +1061,7 @@ final class BloodEditor extends EditText {
         int left = clipX - x, top = clipY - viewY;
         int enter = actionWord & ACTION_MASK;
         boolean hold = (actionWord & ACTION_HOLD_IME) != 0;
+        boolean hide = (actionWord & ACTION_HIDE_PAINT) != 0;
         boolean noCaps = (actionWord & ACTION_NO_CAP_SENTENCES) != 0;
         boolean showWhileHeld = (actionWord & ACTION_SHOW_IME_WHILE_HELD) != 0;
         forwardArrows = (actionWord & ACTION_FORWARD_ARROWS) != 0;
@@ -1088,6 +1108,7 @@ final class BloodEditor extends EditText {
             setY(viewY);
         }
         setHoldIme(hold);
+        setHidePaint(hide);
         if (getCurrentTextColor() != color) setTextColor(color);
         int hintColor = data.getInt() | 0xff000000, length = data.getInt();
         int caretColor = data.getInt();
@@ -1120,7 +1141,7 @@ final class BloodEditor extends EditText {
             boolean fontChanged = face != lastFace || size != lastSize || line != lastLine;
             if (fontChanged) {
                 configure(face, size, line, font);
-                if (hold || imeSuspended) setCursorVisible(false);
+                if (hold || imeSuspended || hide) setCursorVisible(false);
             }
             if (requestHeldIme) {
                 if (getVisibility() != VISIBLE) setVisibility(VISIBLE);
@@ -1150,7 +1171,7 @@ final class BloodEditor extends EditText {
         heldDirty = false;
         BaseInputConnection.removeComposingSpans(getText());
         configure(face, size, line, font);
-        if (hold || imeSuspended) setCursorVisible(false);
+        if (hold || imeSuspended || hide) setCursorVisible(false);
         ownedSpans.clear();
         lastSpans = EMPTY_SPANS;
         lastSpanText = null;
