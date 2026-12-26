@@ -31,6 +31,7 @@
 #include "vulkan_android.h"
 
 #include <dlfcn.h>
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <pthread.h>
@@ -1446,11 +1447,84 @@ typedef struct CardRange {
 typedef struct CardCand {
     uint32_t marker_ix, slot, first, last;
     bool is_stretch;
-    float alpha, pad;
+    float alpha, origin[2];
     float box[4], data[4];
     VkExtent2D size;
     uint64_t key;
 } CardCand;
+
+typedef struct CardTextSnap {
+    uint32_t first, last;
+    float dx, dy;
+} CardTextSnap;
+
+// Snap an axis-aligned card origin (in dp) down to an integer physical pixel.
+// Rejects non-finite values and coordinates past 2^24 px where float32 stops
+// representing every integer pixel.
+static bool card_snap_origin(float bx, float by, float s, float *sx_out, float *sy_out) {
+    if (!isfinite(bx) || !isfinite(by) || !(isfinite(s) && s > 0.0f)) return false;
+    double ds = (double)s;
+    double x0 = floor((double)bx * ds);
+    double y0 = floor((double)by * ds);
+    if (!isfinite(x0) || !isfinite(y0) ||
+        fabs(x0) > 16777216.0 || fabs(y0) > 16777216.0) {
+        return false;
+    }
+    double sx_d = x0 / ds;
+    double sy_d = y0 / ds;
+    if (!(fabs(sx_d) <= (double)FLT_MAX) || !(fabs(sy_d) <= (double)FLT_MAX)) {
+        return false;
+    }
+    *sx_out = (float)sx_d;
+    *sy_out = (float)sy_d;
+    return true;
+}
+
+// Axis-aligned VK_CARD_ROTATE (angle == 0) snaps its offscreen origin and
+// padded extent to integer physical pixels so every texel maps 1:1 to a
+// screen pixel under the linear card sampler, avoiding bilinear blur on
+// group_opacity handoff to direct draw.
+static bool card_snap_bounds(const float box[4], float s, float pad,
+    float *ox_out, float *oy_out, float *w_out, float *h_out) {
+    if (!vk_finite4(box) || !(box[2] > 0.0f) || !(box[3] > 0.0f) ||
+        !(isfinite(s) && s > 0.0f) || !(isfinite(pad) && pad >= 0.0f)) {
+        return false;
+    }
+    double ds = (double)s;
+    double dp = (double)pad;
+    double x0 = floor((double)box[0] * ds);
+    double y0 = floor((double)box[1] * ds);
+    double x1 = ceil(((double)box[0] + (double)box[2]) * ds);
+    double y1 = ceil(((double)box[1] + (double)box[3]) * ds);
+    double ox_px = x0 - dp;
+    double oy_px = y0 - dp;
+    double w = (x1 - x0) + 2.0 * dp;
+    double h = (y1 - y0) + 2.0 * dp;
+    if (!isfinite(x0) || !isfinite(y0) ||
+        !isfinite(ox_px) || !isfinite(oy_px) || !isfinite(w) || !isfinite(h)) {
+        return false;
+    }
+    if (fabs(x0) > 16777216.0 || fabs(y0) > 16777216.0 ||
+        fabs(ox_px) > 16777216.0 || fabs(oy_px) > 16777216.0) {
+        return false;
+    }
+    if (!(w >= 1.0 && w <= (double)VK_CARD_MAX_PIXELS) ||
+        !(h >= 1.0 && h <= (double)VK_CARD_MAX_PIXELS)) {
+        return false;
+    }
+    double ox_d = ox_px / ds;
+    double oy_d = oy_px / ds;
+    if (!(fabs(x0 / ds) <= (double)FLT_MAX) || !(fabs(y0 / ds) <= (double)FLT_MAX) ||
+        !(fabs(ox_d) <= (double)FLT_MAX) || !(fabs(oy_d) <= (double)FLT_MAX) ||
+        !(fabs(w / ds) <= (double)FLT_MAX) || !(fabs(h / ds) <= (double)FLT_MAX)) {
+        return false;
+    }
+    *ox_out = (float)ox_d;
+    *oy_out = (float)oy_d;
+    *w_out = (float)w;
+    *h_out = (float)h;
+    return true;
+}
 
 static uint64_t card_hash(uint64_t h, const void *bytes, size_t n) {
     const unsigned char *p = bytes;
@@ -1666,7 +1740,18 @@ static uint32_t card_prepare_all(BloodAndroidRenderer *r, const BloodVkFrame *f,
             }
             pad = ceilf(pad * s) + 2;
         }
-        float w = ceilf(box[2] * s) + 2 * pad, h = ceilf(box[3] * s) + 2 * pad;
+        float ox = 0.0f, oy = 0.0f, w = 0.0f, h = 0.0f;
+        if (!is_stretch && data[0] == 0.0f) {
+            if (!card_snap_bounds(box, s, pad, &ox, &oy, &w, &h)) {
+                if (alpha < 1.0f) card_scale_fallback_alpha(f, draws, text, first, last, alpha);
+                continue;
+            }
+        } else {
+            w = ceilf(box[2] * s) + 2 * pad;
+            h = ceilf(box[3] * s) + 2 * pad;
+            ox = box[0] - pad / s;
+            oy = box[1] - pad / s;
+        }
         if (!(w >= 1.0f && w <= (float)max_w) || !(h >= 1.0f && h <= (float)max_h)) {
             if (!is_stretch && alpha < 1.0f) card_scale_fallback_alpha(f, draws, text, first, last, alpha);
             continue;
@@ -1679,7 +1764,7 @@ static uint32_t card_prepare_all(BloodAndroidRenderer *r, const BloodVkFrame *f,
         CardCand *cc = &cand[cand_n++];
         *cc = (CardCand){
             .marker_ix = mi, .slot = UINT32_MAX, .first = first, .last = last,
-            .is_stretch = is_stretch, .alpha = alpha, .pad = pad,
+            .is_stretch = is_stretch, .alpha = alpha, .origin = { ox, oy },
             .size = { uw, uh }, .key = card_marker_key(marker),
         };
         memcpy(cc->box, box, sizeof(box));
@@ -1797,7 +1882,7 @@ static uint32_t card_prepare_all(BloodAndroidRenderer *r, const BloodVkFrame *f,
         range->first = cc->first;
         range->last = cc->last;
         range->size = size;
-        float x = cc->box[0] - cc->pad / s, y = cc->box[1] - cc->pad / s;
+        float x = cc->origin[0], y = cc->origin[1];
         if (cc->is_stretch) {
             range->pose = (CardPose){
                 .rect = { cc->box[0], cc->box[1], cc->box[2], cc->box[3] },
@@ -2229,19 +2314,89 @@ static void *vk_grow_scratch(void *cur, size_t *cap, size_t count, size_t elem, 
     return mem;
 }
 
+// encode.blood shifts card TextRuns by the raw card origin (rect -= at, shift += at)
+// so text_atlas_android.c snaps glyphs relative to the card texture. For snapped
+// axis-aligned VK_CARD_ROTATE cards, move the fractional remainder (at - snapped)
+// back into rect so glyphs snap to the exact same screen pixels as direct draw.
+static void vk_snap_card_text_runs(TextRun *runs, uint32_t nr,
+    const CardTextSnap *snaps, uint32_t snap_n) {
+    for (uint32_t i = 0u; i < nr; i++) {
+        TextRun *tr = &runs[i];
+        if (tr->size_milli == 0u) continue;
+        uint32_t bucket = ((tr->align & 0x80u) ? 256u : 0u) + ui_run_band(tr);
+        for (uint32_t si = 0u; si < snap_n; si++) {
+            if (bucket < snaps[si].first || bucket > snaps[si].last) continue;
+            float rx = tr->rect[0] + snaps[si].dx;
+            float ry = tr->rect[1] + snaps[si].dy;
+            float sx = tr->shift[0] - snaps[si].dx;
+            float sy = tr->shift[1] - snaps[si].dy;
+            if (isfinite(rx) && isfinite(ry) && isfinite(sx) && isfinite(sy)) {
+                tr->rect[0] = rx;
+                tr->rect[1] = ry;
+                tr->shift[0] = sx;
+                tr->shift[1] = sy;
+            }
+            break;
+        }
+    }
+}
+
 static bool vk_prepare_text(BloodAndroidRenderer *r, const IconRun *icons, uint32_t ni,
     const TextRun *runs, uint32_t nr, const uint8_t *bytes, uint64_t nb, const ClipRect *clips,
     uint32_t nc, const CardMarkers *cards, BloodVkTextFramePrep *prep) {
     const size_t max_input_bytes = 16u * 1024u * 1024u;
+    const size_t max_run_bytes = (size_t)BLOOD_ANDROID_ATLAS_MAX_RUNS * sizeof(TextRun);
+    float s = (isfinite(r->scale) && r->scale > 0.0f) ? r->scale : 1.0f;
+    uint32_t mcount = 0u;
+    if (cards != NULL) {
+        mcount = cards->count < VK_MAX_CARDS ? cards->count : VK_MAX_CARDS;
+    }
+    CardTextSnap snaps[VK_MAX_CARDS];
+    uint32_t snap_n = 0u;
+    uint32_t seen_first[VK_MAX_CARDS], seen_last[VK_MAX_CARDS], seen_ix[VK_MAX_CARDS], seen_n = 0u;
+    for (uint32_t mi = 0u; mi < mcount; mi++) {
+        const QuadInst *mk = &cards->items[mi];
+        if (mk->kind != VK_CARD_ROTATE && mk->kind != VK_CARD_STRETCH) continue;
+        uint32_t first = 0u, last = 0u;
+        if (!card_marker_bands(mk, &first, &last)) continue;
+        float box[4], data[4];
+        memcpy(box, &mk->rect, sizeof(box));
+        memcpy(data, &mk->clip, sizeof(data));
+        if (!vk_finite4(box) || !vk_finite4(data) || !(box[2] > 0.0f) || !(box[3] > 0.0f)) continue;
+        bool overlaps = false;
+        for (uint32_t j = 0u; j < seen_n; j++) {
+            if (first <= seen_last[j] && last >= seen_first[j]) { overlaps = true; break; }
+        }
+        if (overlaps) continue;
+        seen_first[seen_n] = first;
+        seen_last[seen_n] = last;
+        seen_ix[seen_n] = mi;
+        seen_n++;
+        if (mk->kind != VK_CARD_ROTATE || data[0] != 0.0f) continue;
+        float sx = 0.0f, sy = 0.0f;
+        if (!card_snap_origin(box[0], box[1], s, &sx, &sy)) continue;
+        float dx = box[0] - sx, dy = box[1] - sy;
+        if (dx != 0.0f || dy != 0.0f) {
+            snaps[snap_n++] = (CardTextSnap){ first, last, dx, dy };
+        }
+    }
     // Leave caller text intact when there is no room for the icon prefix.
     if (!icons || !ni || !bytes || nb > max_input_bytes || (nr && !runs) ||
         nr >= BLOOD_ANDROID_ATLAS_MAX_RUNS) {
+        if (snap_n > 0u && nr > 0u && runs != NULL && nr <= BLOOD_ANDROID_ATLAS_MAX_RUNS) {
+            TextRun *copy = vk_grow_scratch(r->text_run_scratch, &r->text_run_scratch_bytes,
+                nr, sizeof(TextRun), max_run_bytes);
+            if (!copy) return false;
+            r->text_run_scratch = copy;
+            memcpy(copy, runs, (size_t)nr * sizeof(TextRun));
+            vk_snap_card_text_runs(copy, nr, snaps, snap_n);
+            runs = copy;
+        }
         return blood_vk_text_prepare(r->text_pass, r->frame_index, runs, nr, bytes, nb, clips, nc, prep);
     }
     if (ni > BLOOD_ANDROID_ATLAS_MAX_RUNS - nr) ni = BLOOD_ANDROID_ATLAS_MAX_RUNS - nr;
     if (nc > UI_CLIP_CAP) nc = UI_CLIP_CAP;
     uint32_t cap = ni < UI_CLIP_CAP - nc ? nc + ni : UI_CLIP_CAP;
-    const size_t max_run_bytes = (size_t)BLOOD_ANDROID_ATLAS_MAX_RUNS * sizeof(TextRun);
     const size_t max_text_bytes = max_input_bytes + (size_t)BLOOD_ANDROID_ATLAS_MAX_RUNS * 4u;
     const size_t max_clip_bytes = (size_t)UI_CLIP_CAP * sizeof(ClipRect);
     TextRun *merged = vk_grow_scratch(r->text_run_scratch, &r->text_run_scratch_bytes,
@@ -2265,17 +2420,19 @@ static bool vk_prepare_text(BloodAndroidRenderer *r, const IconRun *icons, uint3
         const char *glyph;
         if (!vk_icon_run(r, &icons[i], bytes, nb, nc, &tr, &glyph)) continue;
         uint32_t band = ui_icon_band(&icons[i]);
-        for (uint32_t mi = 0u; mi < cards->count; mi++) {
-            const QuadInst *mk = &cards->items[mi];
-            if (mk->kind && band >= ui_draw_band(mk->flags) && band <= mk->clip[3] &&
-                !!(icons[i].kind & UI_ICON_OVERLAY) == !!(mk->flags & UI_FLAG_OVERLAY) &&
-                isfinite(mk->rect[0]) && isfinite(mk->rect[1])) {
-                tr.shift[0] = mk->rect[0];
-                tr.shift[1] = mk->rect[1];
-                tr.rect[0] -= tr.shift[0];
-                tr.rect[1] -= tr.shift[1];
-                break;
+        uint32_t bucket = ((icons[i].kind & UI_ICON_OVERLAY) ? 256u : 0u) + band;
+        for (uint32_t j = 0u; j < seen_n; j++) {
+            if (bucket < seen_first[j] || bucket > seen_last[j]) continue;
+            const QuadInst *mk = &cards->items[seen_ix[j]];
+            float sx = mk->rect[0], sy = mk->rect[1];
+            if (mk->kind == VK_CARD_ROTATE && mk->clip[0] == 0.0f) {
+                if (!card_snap_origin(sx, sy, s, &sx, &sy)) break;
             }
+            tr.shift[0] = sx;
+            tr.shift[1] = sy;
+            tr.rect[0] -= sx;
+            tr.rect[1] -= sy;
+            break;
         }
         if (band) {
             uint32_t slot = UI_NO_CLIP;
@@ -2298,7 +2455,10 @@ static bool vk_prepare_text(BloodAndroidRenderer *r, const IconRun *icons, uint3
         }
         merged[count++] = tr;
     }
-    if (nr) memcpy(merged + count, runs, nr * sizeof(TextRun));
+    if (nr) {
+        memcpy(merged + count, runs, nr * sizeof(TextRun));
+        if (snap_n > 0u) vk_snap_card_text_runs(merged + count, nr, snaps, snap_n);
+    }
     return blood_vk_text_prepare(r->text_pass, r->frame_index, merged, count + nr, text, len, slots, used, prep);
 }
 
