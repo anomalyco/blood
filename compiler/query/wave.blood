@@ -1660,13 +1660,25 @@ priv fn selection_clean(wave: Wave, product: blood_core.Product) -> bool {
     wave.selection && wave.selection_from_parent && !wave.affected.contains(product) && !wave.target_affected.contains(product)
 }
 
+/// Whether `product` is already known clean in O(1) without walking its memo's reads.
+priv fn product_known_clean(wave: Wave, product: blood_core.Product) -> bool {
+    selection_clean(wave, product) || wave.verified_clean.contains(product)
+}
+
+/// Whether a single memo slot is already proven clean in O(1) without walking its reads,
+/// matching `do_reads_hold_slots_outcome` (`product_known_clean` or strictly below `cut`).
+priv fn memo_known_clean(wave: Wave, memo: Memo, cut: u32) -> bool {
+    memo_rememberable(wave, memo, 1u64) &&
+        (product_known_clean(wave, memo.probe.product) || (memo.rank != 0 && memo.rank < cut))
+}
+
 priv fn do_reads_hold(mut cache: Cache, mut wave: Wave, memos: [Memo]) -> bool needs { std.sys.Fs } fails { CacheFault } {
     let remember = true
     let known = true
     for memo in memos {
         let product = memo.probe.product
         if !memo_rememberable(wave, memo, memos.len()) { remember = false }
-        if !selection_clean(wave, product) && !wave.verified_clean.contains(product) { known = false }
+        if !product_known_clean(wave, product) { known = false }
     }
     if remember && known { return true }
     let cut = clean_prefix(mut cache, mut wave)?
@@ -1722,7 +1734,7 @@ priv fn do_reads_hold_slots_outcome(mut cache: Cache, mut wave: Wave, slots: [(u
         let memo = cache.rows[at].memos[i]
         let product = memo.probe.product
         if !memo_rememberable(wave, memo, slots.len()) { remember = false }
-        if !selection_clean(wave, product) && !wave.verified_clean.contains(product) { known = false }
+        if !product_known_clean(wave, product) { known = false }
     }
     if remember && known { return .Held }
     let cut = clean_prefix(mut cache, mut wave)?
@@ -4330,11 +4342,15 @@ fn ReadyFrontier.restore(mut f: ReadyFrontier, mut cache: Cache, mut wave: Wave,
     restore_operands(mut cache, mut wave, mut f.saved, prior)?
 }
 
-priv fn can_pre_admit_link(cache: Cache, wave: Wave) -> bool {
+priv fn can_pre_admit_prior(cache: Cache, wave: Wave) -> bool {
     cache.parent is .Some(_) && !(cache.mode is .Cold) && !wave.reconcile &&
+        !wave_is_dirty(wave) && wave.gap is .None && wave.dag_store == 0
+}
+
+priv fn can_pre_admit_link(cache: Cache, wave: Wave) -> bool {
+    can_pre_admit_prior(cache, wave) &&
         !cache.options_changed && !cache.instance_changed &&
         !(cache.seed is .Some(_) && seed_phase_stale(cache, .Link)) &&
-        wave.issues.len() == 0 && wave.gap is .None &&
         wave.planner.pin is .None
 }
 
@@ -4795,13 +4811,11 @@ priv fn frontier_solve<S: blood_core.Stage<WaveRecorder>>(mut cache: Cache, mut 
     cache.stats.phases[slot].serial += elapsed
 }
 
-priv fn can_pre_admit_prior(cache: Cache, wave: Wave) -> bool {
-    cache.parent is .Some(_) && !(cache.mode is .Cold) && !wave.reconcile && wave.dag_store == 0
-}
-
 priv struct PriorReadBatch {
+    cut: u32 = 0u32
     inputs: Vec<blood_core.InputKey> = []
     outputs: Vec<blood_core.OutputKey> = []
+    candidates: Vec<(u32, blood_core.OutputKey)> = []
     seen_out: Set<blood_core.OutputKey> = Set.new()
     pending_refs: Set<u32> = Set.new()
 }
@@ -4825,52 +4839,81 @@ priv fn ReadyFrontier.scan_prior_read(
         .Output { task, facet, .. } => {
             let dep = task_product(mut cache, task.to_u64())?
             let removed = dep.subject is .Member(id) && wave.removed.contains(id)
-            if !(dep.phase is .Contract | .Access) || removed {
-                let _ = f.preadmit_seen.insert(ref)
-                return
-            }
-            if wave.target_affected.contains(dep) ||
-                (cache.seed is .Some(_) && seed_phase_stale(cache, dep.phase))
+            if !(dep.phase is .Contract | .Access) || removed ||
+                wave.target_affected.contains(dep)
             {
-                let _ = batch.pending_refs.insert(ref)
+                let _ = f.preadmit_seen.insert(ref)
                 return
             }
             let key = output_key(dep, facet)
             if wave.computed.contains(dep) {
-                if !wave.lazy_facets.contains(key) {
-                    let _ = f.preadmit_seen.insert(ref)
-                    return
+                let _ = f.preadmit_seen.insert(ref)
+                if wave.lazy_facets.contains(key) && batch.seen_out.insert(key) {
+                    batch.outputs.push(key)
                 }
-                let _ = batch.pending_refs.insert(ref)
-                if batch.seen_out.insert(key) { batch.outputs.push(key) }
                 return
             }
             if f.saved.contains(key) {
                 let _ = f.preadmit_seen.insert(ref)
                 return
             }
+            // Keep ineligible or not-yet-proven outputs out of `preadmit_seen` so a later round
+            // can still open a settled lazy facet or serve a newly proven provider, with no walk.
             let _ = batch.pending_refs.insert(ref)
             if !wave.facets_only || f.index.contains(dep) ||
                 wave.scheduled.contains(dep) || wave.invalidated.contains(dep)
             {
                 return
             }
-            if batch.seen_out.insert(key) { batch.outputs.push(key) }
+            if !product_known_clean(wave, dep) && batch.cut <= 1u32 { return }
+            if batch.seen_out.insert(key) { batch.candidates.push((ref, key)) }
         }
     }
 }
 
-/// Batch-fault non-resident K2 inputs and serve already-clean `.Contract`/`.Access` facets
+/// Retain only uncomputed candidates already proven clean in O(1) (`memo_known_clean`), rejecting
+/// absent, peer-bearing, and unresolved memos before `prefetch_link_outputs` or `serve_facet` so
+/// speculative pre-admission performs zero transitive proof walks.
+priv fn ReadyFrontier.keep_known_clean_outputs(
+    mut f: ReadyFrontier, mut cache: Cache, wave: Wave, mut batch: PriorReadBatch,
+) needs { std.sys.Fs } fails { CacheFault } {
+    if batch.candidates.len() == 0 { return }
+    let unverified = [
+        key.provider for (_, key) in batch.candidates
+        if !wave.verified_clean.contains(key.provider)
+    ]
+    if unverified.len() != 0 { prefetch_product_pages(mut cache, unverified.view_of()) }
+    for (ref, key) in batch.candidates {
+        let dep = key.provider
+        let probe = blood_core.Probe { domain: wave.domains.at(dep.phase), product: dep }
+        let .Some((at, si)) = read_memo_slot(mut cache, probe)? else {
+            let _ = f.preadmit_seen.insert(ref)
+            continue
+        }
+        if !memo_rememberable(wave, cache.rows[at].memos[si], 1u64) {
+            let _ = f.preadmit_seen.insert(ref)
+            continue
+        }
+        if memo_known_clean(wave, cache.rows[at].memos[si], batch.cut) {
+            let _ = f.preadmit_seen.insert(ref)
+            batch.outputs.push(key)
+        }
+    }
+}
+
+/// Batch-fault non-resident K2 inputs and serve already-proven-clean `.Contract`/`.Access` facets
 /// (plus open lazy facets on settled providers) from the prior memos of freshly dispatched warm
-/// `.Check`/`.Access` claims before their first worker pass. Strictly advisory: enqueues no
-/// claims and records no observations, so `.Roots` scope and fault attribution stay exact.
-/// Propagates `CacheFault` (matching `pre_admit_link_outputs`) so `engine` retries cold.
+/// `.Check`/`.Access` claims before their first worker pass. Uses only the cached `wave.cut` and
+/// `memo_known_clean`, so it performs zero `proof_reads` and never rescans `wave.invalidated`.
+/// Strictly advisory: skipped on dirty/gapped waves, enqueues no claims, records no observations,
+/// and propagates `CacheFault` (matching `pre_admit_link_outputs`) so `engine` retries cold.
 priv fn ReadyFrontier.pre_admit_prior_reads(
     mut f: ReadyFrontier, mut cache: Cache, mut owner: blood.store_v2.Session,
     mut wave: Wave, fresh: [blood_core.Product],
 ) needs { std.sys.Fs } fails { QueryFault } {
     if fresh.len() == 0 || !can_pre_admit_prior(cache, wave) { return }
-    let batch = PriorReadBatch {}
+    let cut = if wave.ranked && !wave.selection { wave.cut ?? 0u32 } else { 0u32 }
+    let batch = PriorReadBatch { cut }
     try {
         for p in fresh {
             let probe = blood_core.Probe { domain: wave.domains.at(p.phase), product: p }
@@ -4885,6 +4928,7 @@ priv fn ReadyFrontier.pre_admit_prior_reads(
                 }
             }
         }
+        f.keep_known_clean_outputs(mut cache, wave, mut batch)?
     } catch { fault => fail QueryFault.Cache(fault) }
     if batch.inputs.len() != 0 {
         pre_admit_link_inputs(mut owner, mut wave, batch.inputs.view_of())
@@ -5524,7 +5568,8 @@ priv fn frontier_sinks(f: ReadyFrontier, wave: Wave) -> Vec<QueryGroup> fails { 
 
 /// A cold round this small leaves most of a wide pool idle, while a loan ring that is already
 /// a sink would otherwise wait for the whole frontier to stall. Solve such rings in the same
-/// round. The bound is fixed, so admission order is identical within each `frontier_tile` regime (1,024 below 16 workers, 4,096 from 16).
+/// round. The bound is fixed, so admission order is identical within each `frontier_tile` regime
+/// (1,024 below 16 workers, 4,096 from 16; clean warm `.Check` uses `tile / WARM_CHECK_TILE_DIV`).
 priv const FRONTIER_PAIR_MAX: u64 = 128
 
 /// The largest ring a round pairs. A bigger one is a long joint solve that would hold a narrow
