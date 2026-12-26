@@ -26,6 +26,7 @@
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -376,6 +377,21 @@ static int bq_alpn_select_cb(
     return SSL_TLSEXT_ERR_OK;
 }
 
+static int bq_client_hello_cb(SSL *ssl, int *al, void *arg) {
+    (void)arg;
+    const unsigned char *alpn = NULL;
+    size_t alpn_len = 0;
+    if (!SSL_client_hello_get0_ext(
+            ssl,
+            TLSEXT_TYPE_application_layer_protocol_negotiation,
+            &alpn,
+            &alpn_len)) {
+        *al = SSL_AD_NO_APPLICATION_PROTOCOL;
+        return SSL_CLIENT_HELLO_ERROR;
+    }
+    return SSL_CLIENT_HELLO_SUCCESS;
+}
+
 void *blood_quic_tls_client_new(
     const uint8_t *alpn_wire,
     size_t alpn_len,
@@ -614,6 +630,8 @@ void *blood_quic_tls_server_new(
     SSL_CTX_set_session_cache_mode(ctx->ssl_ctx, SSL_SESS_CACHE_OFF);
     SSL_CTX_set_num_tickets(ctx->ssl_ctx, 0);
     SSL_CTX_set_alpn_select_cb(ctx->ssl_ctx, bq_alpn_select_cb, ctx);
+    /* RFC 9001 s. 8.1: OpenSSL skips bq_alpn_select_cb when ALPN is absent. */
+    SSL_CTX_set_client_hello_cb(ctx->ssl_ctx, bq_client_hello_cb, NULL);
     return ctx;
 
 fail:
@@ -1845,7 +1863,16 @@ void *blood_quic_conn_server_new(
         return NULL;
     }
     if (read_rv != 0) {
-        bq_set_err(err_buf, err_cap, err_len, ngtcp2_strerror(read_rv));
+        const char *detail = ngtcp2_strerror(read_rv);
+        char msg[64];
+        uint8_t alert = (read_rv == NGTCP2_ERR_CRYPTO)
+            ? ngtcp2_conn_get_tls_alert2(c->conn)
+            : 0;
+        if (alert != 0) {
+            snprintf(msg, sizeof(msg), "%s (tls alert %u)", detail, (unsigned)alert);
+            detail = msg;
+        }
+        bq_set_err(err_buf, err_cap, err_len, detail);
         blood_quic_conn_free(c);
         return NULL;
     }
