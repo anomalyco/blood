@@ -142,7 +142,9 @@ blood_swift derive --checkout /path/to/blood \
 Name the package and module, never the symbols. `derive` asks the compiler for the package's
 `Swift_for_*` methods, so every derived struct, fieldless enum and function in the package is
 discovered from the typed facts; no `--type`, `--fn`, or namespace list is needed. A package must
-use the Blood `src/` layout and one namespace per binding module. `--package-name` (default: the
+use one namespace per binding module and at least one `@derive(abi.Swift)` function (types-only
+packages are refused because `derive` builds a `--staticlib` XCFramework); root-level and custom
+`src:` layouts and the root namespace are supported. `--package-name` (default: the
 package directory's leaf) may be given when the manifest name differs; `--std` and `--abi` default
 under `--checkout`; `--blood` defaults to `blood` on `PATH`. Repeated runs produce byte-identical
 schema, shim, header, and Swift source.

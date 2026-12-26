@@ -1,5 +1,17 @@
 namespace blood.query;
 
+/// Reads one base-pack span without a `Cache` for test inspection.
+priv fn read_span(
+    dir: str, image: Image, span: Span,
+) -> Vec<u8> needs { std.sys.Fs } fails { CacheFault } {
+    assert span.valid(image.base)
+    let map = PackMap {}
+    defer pack_map_close(mut map)
+    let raw = std.bytes.Bytes.new()
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    read_base(dir, image, span, mut map, mut raw, mut scratch)?
+}
+
 priv fn log_pin() -> CacheStamp fails { blood_core.SourceFault } {
     let store = blood.store_v2.Store.new(7, "log")
     let snapshot = store.head()
@@ -626,15 +638,16 @@ test "damaged payload, forward trace, filter or footer fails before interpretati
             let path = "/cache/memo.pack"
             let bytes = std.sys.Fs.read(path)?
             let run = cache.graph.runs[0]
-            let leaf = run.leaves[0]
-            let spans = [run.blocks[0].span, leaf.block.span, run.bands[0], seal.image.root]
+            let leaf_span = run.leaves[0].block.span
+            let leaf_number = run.leaves[0].number
+            let spans = [run.blocks[0].span, leaf_span, run.bands[0], seal.image.root]
             for span in spans {
                 let saved = bytes[span.at]
                 bytes[span.at] = saved ^ 1u8
                 std.sys.Fs.write(path, bytes)?
                 assert (try read_span(request.cache_dir, seal.image, span)) is .Err(.Damaged)
-                if span == leaf.block.span {
-                    let number = leaf.number
+                if span == leaf_span {
+                    let number = leaf_number
                     assert (try pg_load_leaf(mut cache, number)) is .Err(.Damaged)
                     assert !cache.loaded.contains(number)
                 }
@@ -4100,5 +4113,123 @@ test "install_log detaches a hard-linked memo tail and rejects post-open linking
             defer { std.os.remove_all(dir) ?? () }
             assert_hardlinked_memo_tail_isolated(dir)?
         }
+    }
+}
+
+priv fn flip_cached_facet_block(
+    dir: str, req: QueryRequest, seal: QueryIndex,
+    product: blood_core.Product, facet: blood_core.Facet,
+) needs { std.sys.Fs } fails { CacheFault, std.sys.IoError, NotFound } {
+    assert seal.image.slot is .Main
+    assert seal.image.tail is .None
+    let insp = open_cache(seal.pin, req)?
+    defer insp.close()
+    load_directory(mut insp)?
+    let probe = blood_core.Probe { product, domain: seal.domains.at(product.phase) }
+    let memo = read_memo(mut insp, probe)? ?? fail NotFound {}
+    let picked: Option<BlobRef> = .None
+    for out in memo.outputs {
+        if out.facet == facet {
+            picked = .Some(out.blob)
+            break
+        }
+    }
+    let blob = picked ?? fail NotFound {}
+    let span = insp.graph.blocks[blob.block.to_u64() - 1u64].span
+    let path = "$dir/memo.pack"
+    let disk = std.sys.Fs.read(path)?
+    disk[span.at] = disk[span.at] ^ 0x01u8
+    std.sys.Fs.write(path, disk)?
+}
+
+test "post-wave damaged lazy facet discards writable local seal and recovers" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/cache")?
+        let cuts = blood.store_v2.Cuts {}
+        blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+        let n = 2u64
+        let main_id = blood_core.DefId { hi: IMAGE_WRITER, lo: n + 3u64 }
+        let root = member_product(main_id, .Link)
+        let req = cdl_lazy_image_req(main_id, .Link)
+        let cs1 = real_check(cdl_program(n, 0u64, 1u64), req)?
+        assert cs1.is_clean()
+        assert cs1.close_cache_writable
+        cs1.close()
+
+        let before = read_index("/cache", .Selection)?
+        let access = member_product(main_id, .Access)
+        flip_cached_facet_block("/cache", req, before, access, .CheckedUnit)?
+
+        // Mismatched expected seal and symlinked cache_dir never remove the live seal.
+        discard_damaged_seal("/cache", .Selection, .Some(QueryIndex { bad: 1u64, ..before }))
+        assert read_index("/cache", .Selection)? == before
+        std.sys.Fs.symlink("/cache", "/cache-link")?
+        discard_damaged_seal("/cache-link", .Selection, .Some(before))
+        assert read_index("/cache", .Selection)? == before
+
+        // Read-only inspect reports Damaged without mutating the seal on disk.
+        let ro = QuerySession.inspect(blood.store_v2.recover_tip("/store")?, req)?
+        assert ro.result.stats.seal_hit
+        assert !owns_writable_local_seal(ro.reader, ro.reader.wave.publication, ro.result, "/cache")
+        assert (try ro.closed(root)) is .Err(QueryFault.Cache(.Damaged))
+        assert read_index("/cache", .Selection)? == before
+        ro.close()
+
+        // Writable check discards the damaged seal and refuses resident retention.
+        let bad = QuerySession.check(blood.store_v2.recover_tip("/store")?, req)?
+        assert bad.result.stats.seal_hit
+        assert (try bad.closed(root)) is .Err(QueryFault.Cache(.Damaged))
+        assert (try read_index("/cache", .Selection)) is .Err(CacheFault.Missing)
+        let res = ResidentState.new()
+        defer res.close()
+        bad.into_resident(mut res)
+        assert res.stats().cache_discarded == 1u64
+
+        // Next unchanged check rebuilds cleanly and republishes a healthy seal.
+        let ok = QuerySession.check(blood.store_v2.recover_tip("/store")?, req)?
+        assert ok.is_clean()
+        assert !ok.result.stats.seal_hit
+        assert ok.closed(root)?.units.len() == n + 1u64
+        ok.close()
+        let rebuilt = read_index("/cache", .Selection)?
+
+        // Selection-path lazy .LinkInputs damage still discards after an engine_install rollback
+        // leaves install_fault set, dirty non-empty, and close_cache_writable false.
+        flip_cached_facet_block("/cache", req, rebuilt, root, .LinkInputs)?
+        let sel = QuerySession.check(blood.store_v2.recover_tip("/store")?, req)?
+        defer sel.close()
+        assert sel.result.stats.seal_hit
+        sel.reader.cache.stats.install_fault = .Some(.Damaged)
+        let _ = sel.reader.cache.dirty.insert(1u32)
+        sel.close_cache_writable = false
+        assert (try sel.selected_link(root)) is .Err(QueryFault.Cache(.Damaged))
+        assert sel.reader.cache.opened is .None
+        assert (try read_index("/cache", .Selection)) is .Err(CacheFault.Missing)
+
+        // Prefixed seal discard removes HEAD and pinned std/{memo,intern}.pack, keeping siblings.
+        assert before.intern_len > 1u32
+        let prefix = StdPrefix {
+            members: 1u32, intern_len: before.intern_len, intern_digest: before.intern_digest,
+            intern_size: INTERN_HEADER + 16u64, memo_size: before.image.base,
+            memo_root: before.image.root,
+        }
+        let pimg = Image {
+            slot: .Spare, tail: .Some(.Main), prefix: .Some(prefix),
+            length: before.image.base + before.image.root.len.to_u64(),
+            root: Span { at: before.image.base, ..before.image.root },
+            ..before.image
+        }
+        let prefixed = QueryIndex { image: pimg, ..before }
+        std.sys.Fs.make_dir_all("/pref/spare/std")?
+        std.sys.Fs.write("/pref/HEAD", seal_bytes(prefixed, .BranchGreen, .None))?
+        std.sys.Fs.write("/pref/spare/std/memo.pack", [1u8])?
+        std.sys.Fs.write("/pref/spare/std/intern.pack", [2u8])?
+        std.sys.Fs.write("/pref/spare/std/keep", [3u8])?
+        assert read_seal("/pref")? == prefixed
+        discard_damaged_seal("/pref", .BranchGreen, .Some(prefixed))
+        assert (try read_seal("/pref")) is .Err(CacheFault.Missing)
+        assert !(std.sys.Fs.exists("/pref/spare/std/memo.pack")?)
+        assert !(std.sys.Fs.exists("/pref/spare/std/intern.pack")?)
+        assert std.sys.Fs.exists("/pref/spare/std/keep")?
     }
 }

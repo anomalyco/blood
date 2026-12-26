@@ -3354,6 +3354,12 @@ struct ReadyFrontier {
     following: Map<CallEdge, Option<u64>> = Map.new()
     lanes: Vec<Lane> = []
     arrivals: ReadyQueue = ReadyQueue {}
+    // Ready claims held above `rank_cap` on a small ranked warm wave until `clean_prefix` advances.
+    priv rank_wait: ReadyQueue = ReadyQueue {}
+    priv rank_cap: u32 = std.u32.MAX
+    // Finite (< u32.MAX) high-water mark of `rank_cap` while `bands` is non-empty.
+    priv rank_floor: u32 = 0
+    priv rank_fallback: RankFallback = .Idle
     index: Map<blood_core.Product, u64> = Map.new()
     todo: Vec<PendingClaim> = []
     bands: Vec<Vec<u64>> = []
@@ -3386,6 +3392,7 @@ priv struct RefusalProvenance {
     priv deps: Map<blood_core.Product, Vec<blood_core.Product>> = Map.new()
     priv verified: Set<blood_core.Product> = Set.new()
     priv tainted: Set<blood_core.Product> = Set.new()
+    priv pending_access: Map<blood_core.Product, blood_core.Product> = Map.new()
 }
 
 priv fn RefusalProvenance.add_dep(mut rp: RefusalProvenance, p: blood_core.Product, dep: blood_core.Product) {
@@ -3403,12 +3410,13 @@ priv fn RefusalProvenance.taint(mut rp: RefusalProvenance, p: blood_core.Product
     let _ = rp.tainted.insert(p)
 }
 
-/// Overwrites `dst.deps` and `dst.verified` and unions only `tainted` (safe because
-/// `continue_readonly_wave` rejects dirty waves).
+/// Overwrites `dst.deps`, `dst.verified`, and `dst.pending_access`, and unions only `tainted`
+/// (safe because `continue_readonly_wave` rejects dirty waves).
 priv fn RefusalProvenance.merge_into(move src: RefusalProvenance, mut dst: RefusalProvenance) {
-    let RefusalProvenance { deps, verified, tainted } = move src
+    let RefusalProvenance { deps, verified, tainted, pending_access } = move src
     dst.deps = move deps
     dst.verified = move verified
+    dst.pending_access = move pending_access
     for p in tainted.items_view() { let _ = dst.tainted.insert(p) }
 }
 
@@ -3453,23 +3461,32 @@ priv fn wave_taint_refusals(mut wave: Wave, members: [blood_core.Product], befor
     }
 }
 
+priv fn prior_access_eligible(
+    cache: Cache,
+    wave: Wave,
+    rp: RefusalProvenance,
+    p: blood_core.Product,
+    bp: blood_core.Product,
+) -> bool {
+    cache.parent is .Some(_) && !wave.selection &&
+        p.phase is .Access && p.specialization is .None &&
+        bp.phase is .Access && bp.specialization is .None &&
+        !wave.target_affected.contains(p) && !rp.tainted.contains(p) && !rp.deps.contains(p)
+}
+
 /// On a warm wave where an `Access` product was blocked by an already-settled callee loan without
 /// re-running `Check` lookahead hints, verify `bp` is its sole refused `ControlFlowLoan` read and
 /// every other read of its prior parent memo still holds (including its own `Check.TypedCore` and
 /// skipping `cache.library`, matching `enqueue_proof_reads`). Any second refused loan (such as an
 /// unhinted `provide` layer or trait default past a short-circuit), foreign library read, changed
 /// input, target-affected product, or unverified read returns `false` so attribution fails closed.
-priv fn ReadyFrontier.record_prior_access_refusals(
-    mut f: ReadyFrontier,
+priv fn verify_prior_access_refusal(
     mut cache: Cache,
     mut wave: Wave,
     p: blood_core.Product,
     bp: blood_core.Product,
 ) -> bool needs { std.sys.Fs } fails { CacheFault } {
-    if cache.parent is .None || !(p.phase is .Access) || p.specialization is .Some(_) || wave.target_affected.contains(p) {
-        return false
-    }
-    if !(bp.phase is .Access) || bp.specialization is .Some(_) || f.refusal.deps.contains(p) { return false }
+    if !prior_access_eligible(cache, wave, wave.refusal, p, bp) { return false }
     let .Member(id) = p.subject else { return false }
     let probe = blood_core.Probe { domain: wave.domains.access, product: p }
     let .Some((row, slot)) = read_memo_slot(mut cache, probe)? else { return false }
@@ -3517,27 +3534,43 @@ priv fn ReadyFrontier.record_prior_access_refusals(
             }
         }
     }
-    if !saw_own_check || !saw_bp { return false }
-    f.refusal.add_dep(p, bp)
-    true
+    saw_own_check && saw_bp
 }
 
-/// Mark `p` in `f.refusal.verified` only when its recorded refused-dependency set covers the
-/// entire barrier containing `bp_opt` (or `bp_opt` is `p`'s sole first-read own-member
-/// prerequisite, or its warm parent `Access` memo proves `bp_opt` is its unique refused loan
-/// read). Specialized products, `.Selection` waves, SCC rings, tainted releases, and
-/// short-circuited first passes stay unverified so callers fail closed to binary split.
-priv fn ReadyFrontier.record_blocked(
-    mut f: ReadyFrontier,
+/// Lazily verify and promote a deferred `pending_access` entry for `p` on first attribution
+/// query, popping it once so repeated queries never re-walk its prior memo. Any `CacheFault`
+/// fails closed to `false` (`.Incomplete`).
+priv fn resolve_prior_access_refusal(
     mut cache: Cache,
     mut wave: Wave,
     p: blood_core.Product,
-    bp_opt: Option<blood_core.Product>,
-) needs { std.sys.Fs } fails { QueryFault } {
+) -> bool needs { std.sys.Fs } {
+    let .Some(bp) = wave.refusal.pending_access.remove(p) else { return false }
+    let ok = verify_prior_access_refusal(mut cache, mut wave, p, bp) ?? false
+    if ok {
+        wave.refusal.add_dep(p, bp)
+        let _ = wave.refusal.verified.insert(p)
+    }
+    ok
+}
+
+/// Mark `p` in `f.refusal.verified` when its recorded refused-dependency set covers the entire
+/// barrier containing `blocked` or `blocked` is `p`'s sole first-read own-member prerequisite.
+/// Eligible warm `Access` blocks are queued in `f.refusal.pending_access` and checked lazily by
+/// `resolve_prior_access_refusal` so callers that never ask for attribution skip the proof walk.
+/// Specialized products, `.Selection` waves, SCC rings, tainted releases, and short-circuited
+/// first passes stay unverified so callers fail closed to binary split.
+priv fn ReadyFrontier.record_blocked(
+    mut f: ReadyFrontier,
+    cache: Cache,
+    wave: Wave,
+    p: blood_core.Product,
+    blocked: Option<blood_core.Product>,
+) {
     if p.subject is .Group(_) || p.phase is .Link || p.specialization is .Some(_) || wave.selection || f.refusal.tainted.contains(p) {
         return
     }
-    let .Some(bp) = bp_opt else { return }
+    let .Some(bp) = blocked else { return }
     if bp.subject is .Group(_) || bp.specialization is .Some(_) || bp == p { return }
     if f.refusal.has_dep(p, bp) {
         let _ = f.refusal.verified.insert(p)
@@ -3553,9 +3586,8 @@ priv fn ReadyFrontier.record_blocked(
         let _ = f.refusal.verified.insert(p)
         return
     }
-    let recovered = try { f.record_prior_access_refusals(mut cache, mut wave, p, bp)? } catch { fault => fail QueryFault.Cache(fault) }
-    if recovered {
-        let _ = f.refusal.verified.insert(p)
+    if prior_access_eligible(cache, wave, f.refusal, p, bp) {
+        f.refusal.pending_access.insert(p, bp)
     }
 }
 
@@ -4074,6 +4106,109 @@ fn ReadyFrontier.arrive(mut f: ReadyFrontier, mut cache: Cache, wave: Wave) need
     }
 }
 
+/// Fallback state when nothing at or below `clean_prefix` is ready on a gated ranked wave.
+@derive(Copy)
+priv enum RankFallback {
+    Idle
+    /// Released one lowest held stratum while `clean_prefix` was this value.
+    Tried(u32)
+    /// `clean_prefix` stayed at or below this value after a fallback stratum drained,
+    /// leave the gate open until `clean_prefix` strictly advances past it.
+    Open(u32)
+}
+
+/// Lowest non-empty ready band, or `.None` when every band cursor has reached its end.
+priv fn ReadyFrontier.first_ready_band(f: ReadyFrontier) -> Option<u64> {
+    for band in 1..14 {
+        if f.at[band] < f.bands[band].len() { return .Some(band) }
+    }
+    .None
+}
+
+/// Re-queue held claims whose prior rank is at most `cap`, skipping any already settled
+/// (such as by a joint ring solve) or dropped.
+priv fn ReadyFrontier.release_rank_wait(mut f: ReadyFrontier, wave: Wave, cap: u32) {
+    while f.rank_wait.heap.len() != 0 && f.rank_wait.heap[0].rank <= cap {
+        let .Some(i) = f.rank_wait.pop() else { break }
+        let p = f.index.keys_view()[i]
+        if !wave.computed.contains(p) && !(f.todo[i].kind is .Dropped) {
+            f.bands[member_rank(p.phase)].push(i)
+        }
+    }
+}
+
+/// Refresh `f.rank_cap`, release newly eligible `f.rank_wait` claims, and return the lowest
+/// ready band. Skips `clean_prefix` when no ready or held work exists (such as during
+/// `retire_deferred`) or once `wave.invalidated` exceeds `RANKED_LINK_DIRTY_MAX`. Keeps finite
+/// `f.rank_floor` (`< std.u32.MAX`) monotonic while any band is non-empty until a fallback anchor
+/// is passed, so released leftovers do not bounce and open states never latch the gate open.
+priv fn frontier_advance_rank_cap(
+    mut f: ReadyFrontier, mut cache: Cache, mut wave: Wave,
+) -> Option<u64> needs { std.sys.Fs } fails { QueryFault } {
+    let next = f.first_ready_band()
+    if next is .None {
+        f.rank_floor = 0
+        if f.rank_wait.heap.len() == 0 {
+            f.rank_cap = std.u32.MAX
+            return .None
+        }
+    }
+    let gate = wave.ranked && !wave.selection &&
+        wave.invalidated.len() != 0 && wave.invalidated.len() <= RANKED_LINK_DIRTY_MAX
+    let cut: u32 = 0
+    let rank_cap = if !gate {
+        std.u32.MAX
+    } else {
+        cut = try { clean_prefix(mut cache, mut wave)? } catch {
+            fault => fail QueryFault.Cache(fault)
+        }
+        match f.rank_fallback {
+            .Tried(prev) | .Open(prev) => if cut > prev {
+                f.rank_fallback = .Idle
+                f.rank_floor = 0
+            }
+            .Idle => ()
+        }
+        if cut == 0 || f.rank_fallback is .Open(_) {
+            std.u32.MAX
+        } else if f.rank_floor > cut {
+            f.rank_floor
+        } else {
+            cut
+        }
+    }
+    if f.rank_wait.heap.len() != 0 {
+        f.release_rank_wait(wave, rank_cap)
+        next = f.first_ready_band()
+    }
+    if next is .None && f.rank_wait.heap.len() != 0 {
+        // Nothing at or below `cut` is ready (a rewind lowered `cut`, a deferred demand-only or
+        // omitted `.ReadOnly` product anchors it, or a rewritten low-rank claim waits on a
+        // higher-rank one). Try the lowest held stratum once; if `cut` still does not advance
+        // after it drains, open the gate until `cut` moves past the anchor.
+        if f.rank_fallback is .Tried(prev) {
+            f.rank_fallback = .Open(prev)
+            rank_cap = std.u32.MAX
+            f.release_rank_wait(wave, rank_cap)
+            next = f.first_ready_band()
+        } else {
+            while next is .None && f.rank_wait.heap.len() != 0 {
+                rank_cap = f.rank_wait.heap[0].rank
+                f.release_rank_wait(wave, rank_cap)
+                next = f.first_ready_band()
+            }
+            if next is .Some(_) {
+                f.rank_fallback = if rank_cap == std.u32.MAX { .Open(cut) } else { .Tried(cut) }
+            }
+        }
+    }
+    if next is .Some(_) && rank_cap < std.u32.MAX && rank_cap > f.rank_floor {
+        f.rank_floor = rank_cap
+    }
+    f.rank_cap = rank_cap
+    next
+}
+
 /// On a warm selection Link can retain the exact observed calls of
 /// unaffected instances. Restore only authenticated operands and always
 /// re-observe them on the new walk, just as in a serial ring attempt.
@@ -4416,6 +4551,19 @@ priv fn frontier_tasks<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, 
         // A mounted std prefix answers before any worker claim. Replay is
         // cold-only and the task still runs through the same admission path.
         if !f.todo[i].started && replay_std(mut cache, mut wave, p)? { f.at[band] += 1; continue }
+        // On a ranked warm wave, hold claims above `f.rank_cap` so lower-rank invalidated
+        // products settle first and advance `clean_prefix` before `replay_claim` or
+        // `filter_warm_hints` walks an unchanged transitive cone.
+        if f.rank_cap < std.u32.MAX {
+            let rank = try { known_rank(mut cache, wave, p)? } catch {
+                fault => fail QueryFault.Cache(fault)
+            }
+            if rank > f.rank_cap {
+                f.rank_wait.push(ReadyTask { rank, arrival: i })
+                f.at[band] += 1
+                continue
+            }
+        }
         if !f.todo[i].started && p.phase is .Link && f.todo[i].kind is .Demanded && f.todo[i].ahead is .Open &&
             wave.ranked && wave.invalidated.len() != 0 && wave.invalidated.len() <= RANKED_LINK_DIRTY_MAX &&
             can_pre_admit_link(cache, wave) {
@@ -4424,6 +4572,16 @@ priv fn frontier_tasks<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, 
                 f.at[band] += 1
                 continue
             }
+        }
+        // Wait on an invalidated own `Check` before a doomed `replay_claim` walk (covers
+        // warm-inserted equal-rank members and dirty sets above `RANKED_LINK_DIRTY_MAX`).
+        if !f.todo[i].started && f.todo[i].ahead is .Open && wave.ranked &&
+            p.phase is .Access && p.specialization is .None && p.subject is .Member(id) &&
+            wave.invalidated.contains(member_product(id, .Check)) &&
+            f.await_check(wave, stage, frontier_fence(owner, wave).head, i, p)
+        {
+            f.at[band] += 1
+            continue
         }
         // Re-check replay on warm waves both before first dispatch and on wakeup after waiting,
         // so edits that cut off beneath an unaffected product skip the final worker pass.
@@ -4749,7 +4907,7 @@ priv fn frontier_ticket<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier,
         }
         .Blocked(bytes) => {
             if spec { f.drop_speculative(wave, i)?; return }
-            f.record_blocked(mut cache, mut wave, p, blocked_provider)?
+            f.record_blocked(cache, wave, p, blocked_provider)
             let out = blood_core.Output { facet: .Diagnostics, answer: .Blocked(move bytes) }
             let proposal = blood_core.Proposal { fence: frontier_fence(owner, wave), outputs: [out], evidence: .RunOnly(.UnknownReach) }
             accept_task(mut cache, mut wave, p, move proposal)?
@@ -4783,6 +4941,39 @@ priv fn frontier_work(mut stats: QueryStats, phase: blood_core.Phase, t: Ticket)
     }
 }
 
+/// Snapshot of the pairwise-disjoint counters that can be charged inside an admission span, so
+/// `accept_ns` stays exclusive of nested `replay_ns`, `reader_ns`, and `producer_ns` (`proof_ns`
+/// is already inside `replay_ns` on every path reachable from admission).
+@derive(Copy)
+priv struct AcceptSpan {
+    start_ns: u64
+    replay_ns: u64
+    reader_ns: u64
+    producer_ns: u64
+}
+
+priv fn accept_span_start(stats: QueryStats, start_ns: u64) -> AcceptSpan {
+    AcceptSpan {
+        start_ns,
+        replay_ns: stats.replay_ns,
+        reader_ns: stats.reader_ns,
+        producer_ns: stats.producer_ns,
+    }
+}
+
+priv fn accept_span_finish(mut stats: QueryStats, span: AcceptSpan, end_ns: u64) {
+    let nested = std.u64.saturating_add(
+        std.u64.saturating_add(
+            std.u64.saturating_sub(stats.replay_ns, span.replay_ns),
+            std.u64.saturating_sub(stats.reader_ns, span.reader_ns),
+        ),
+        std.u64.saturating_sub(stats.producer_ns, span.producer_ns),
+    )
+    let elapsed = std.u64.saturating_sub(end_ns, span.start_ns)
+    let own = std.u64.saturating_sub(elapsed, nested)
+    stats.accept_ns = std.u64.saturating_add(stats.accept_ns, own)
+}
+
 /// A round runs its ready claims first and any paired sinks (`frontier_pair`) after them, in one
 /// batch, and admits every ticket in that slice order.
 priv fn frontier_round<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut f: ReadyFrontier, mut cache: Cache, mut owner: blood.store_v2.Session, mut wave: Wave, stage: S, tasks: [Claim], groups: [QueryGroup]) needs { std.sys.Fs } fails { QueryFault } {
@@ -4790,6 +4981,7 @@ priv fn frontier_round<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut f: Read
     let width = f.solve_width
     let round = frontier_batch(mut owner, mut wave, mut f, stage, tasks, groups, width)?
     let ordered = std.rt.monotonic_ns()
+    let accept = accept_span_start(cache.stats, ordered)
     let elapsed = ordered - start
     cache.stats.frontier_ns += elapsed
     let phase = tasks[0].product.phase
@@ -4819,7 +5011,7 @@ priv fn frontier_round<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut f: Read
     } catch { fault => .Some(fault) }
     wave.obs.finish_round()
     if accepted is .Some(fault) { fail fault }
-    cache.stats.accept_ns += std.rt.monotonic_ns() - ordered
+    accept_span_finish(mut cache.stats, accept, std.rt.monotonic_ns())
 }
 
 /// Bucket one batch by size and keep it if it is among the eight slowest (`ProfileTrace`).
@@ -4967,7 +5159,7 @@ priv fn frontier_group_ticket<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut 
     }
     match move ticket.answer {
         .Solved(batch) => {
-            let began = std.rt.monotonic_ns()
+            let accept = accept_span_start(cache.stats, std.rt.monotonic_ns())
             cache.stats.ring_calls += 1
             cache.stats.ring_attempts += members.len()
             if members.len() > cache.stats.ring_max { cache.stats.ring_max = members.len() }
@@ -4979,7 +5171,11 @@ priv fn frontier_group_ticket<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut 
             }
             cache.stats.work.pool_ready += members.len()
             cache.stats.phases[2].ready += 1
-            if paired { cache.stats.work.paired_sinks += 1 } else { cache.stats.accept_ns += std.rt.monotonic_ns() - began }
+            if paired {
+                cache.stats.work.paired_sinks += 1
+            } else {
+                accept_span_finish(mut cache.stats, accept, std.rt.monotonic_ns())
+            }
             true
         }
         .Ring => {
@@ -5085,7 +5281,7 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
         f.wake(wave)?
         f.arrive(mut cache, wave)?
         cache.stats.prof.lap(PROF_WAKE, t0)
-        let next: Option<u64> = for band in 1..14 { if f.at[band] < f.bands[band].len() { break .Some(band) } } else { Option.None }
+        let next = frontier_advance_rank_cap(mut f, mut cache, mut wave)?
         if next is .Some(band) {
             let tasks: Vec<Claim> = []
             let warm_group: u64 = 0
@@ -5157,6 +5353,16 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
                     // ring once and inserts every member into `wave.computed` (keeping lazy
                     // `.Access` facets unloaded), avoiding `O(R * (R + E_ring))` re-walks.
                     prefetch_product_pages(mut cache, wave, cand.view_of())
+                    // Keep `memo_slot_holds`'s `proof_ns` inside `replay_ns` (`execute.blood`).
+                    let has_cand = cand.len() != 0
+                    let t_trust = if has_cand { std.rt.monotonic_ns() } else { 0u64 }
+                    defer {
+                        if has_cand {
+                            let dt = std.u64.saturating_sub(std.rt.monotonic_ns(), t_trust)
+                            cache.stats.replay_ns =
+                                std.u64.saturating_add(cache.stats.replay_ns, dt)
+                        }
+                    }
                     for p in cand {
                         let probe = blood_core.Probe { domain: wave.domains.access, product: p }
                         let holds = try {
