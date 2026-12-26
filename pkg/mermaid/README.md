@@ -72,7 +72,7 @@ Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, eng
 - `to_text`, `render_text`, `TextOptions`, `TextOptions.Charset`: render a `Scene` or Mermaid source onto a bounded plain-text monospace grid (Unicode box-drawing or pure ASCII).
 - `TextMeasure`, `HeadlessMeasure`: zero-FFI text measurement trait and deterministic headless implementation.
 - `Style.dark`, `Style.light`: built-in dark and light palettes.
-- `Scene`, `Error`, `Limits`: engine-neutral geometry IR, structured parse and layout errors, and resource bounds.
+- `Scene` (with `Scene.Marker` and `Scene.Marker.Kind`), `Error`, `Limits`: engine-neutral geometry IR, structured parse and layout errors, and resource bounds.
 
 ## Monospace text output
 
@@ -80,7 +80,7 @@ Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, eng
 
 - `TextOptions` configures `charset` (`TextOptions.Charset.Unicode` default, or `TextOptions.Charset.Ascii`), `max_cols` (default `120`), `max_rows` (default `120`), and `limits` (default `Limits {}`, enforced by `render_text` and ignored by `to_text`).
 - `to_text` accepts any laid-out `Scene`, draws fills and strokes in layer order using directional box-drawing masks (merging corners, junctions, rounded rects, dotted and thick strokes), places arrowheads and `[*]` state markers, and draws labels last using `std.text` display widths.
-- Zero-width scalars (C0 controls and combining marks) are omitted. Trailing spaces and trailing blank lines are trimmed; zero bounds, empty scenes, and non-finite coordinates are handled safely without unbounded allocation.
+- Labels and pie entries are measured, clipped, and placed by grapheme cluster (preserving combining marks, flags, skin-tone modifiers, and ZWJ sequences in Unicode mode); zero-width clusters (such as C0 controls) are omitted, and `TextOptions.Charset.Ascii` replaces each non-ASCII cluster with `?` repeated to its display width. Trailing spaces and trailing blank lines are trimmed; zero bounds, empty scenes, and non-finite coordinates are handled safely without unbounded allocation.
 
 ## pkg/ui adapter mapping
 
