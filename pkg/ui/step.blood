@@ -133,6 +133,27 @@ namespace ui
 @derive(Eq, Copy)
 enum HostClip { Local, Deferred, Wrote, Read, Rejected }
 
+/// Scroll container ownership for an active or just-cancelled momentum gesture.
+@derive(Copy, Eq)
+priv enum FlingState {
+    Idle
+    /// Direct-touch scroll in progress (or just ended) that may hand off to momentum.
+    Direct(ui.authority.Owner)
+    /// Active momentum scroll anchored on the scroll container currently driving the fling.
+    Active(ui.authority.Owner)
+    /// Momentum began over `owner` without a `Direct` handoff and has not moved a scroll yet;
+    /// scopes scroll/absorb and stop-tap cancel without gating `on_input` probes while live.
+    Tentative(ui.authority.Owner)
+    /// Momentum began without a scroll container; keep delivering to `on_input` targets without
+    /// latching onto a scroll container that appears later.
+    Unanchored
+    /// The anchored scroll container was retired during momentum; ignore the rest of the fling.
+    Dropped
+    /// Active momentum was cancelled at `time_ns`; absorb an immediate left `Down` at the same
+    /// timestamp when it lands on `owner` or one of its descendants.
+    Cancelled { owner: ui.authority.Owner, time_ns: u64 }
+}
+
 /// One window: its slab, its `Ephemera`, its moving values, and the frame its inputs have
 /// asked for so far. `now_ns` is the next frame's present time; `shown_ns` the last painted one's.
 pub struct Scene<Msg> {
@@ -239,6 +260,10 @@ pub struct Scene<Msg> {
     priv has_staged_backup: bool = false
     priv staged_measure_dropped: bool = false
     priv drag_cleared_leave_target: Option<ui.engine.InputTarget> = .None
+    /// Ownership state of the current or just-cancelled momentum scroll gesture.
+    priv fling: FlingState = .Idle
+    /// Host timestamp of the active `Input.Wheel` dispatch; valid only within that dispatch.
+    priv wheel_time_ns: u64 = 0
 }
 
 /// A window of `vw` by `vh` with room for `cap` live nodes (and `cap` simultaneous ghosts);
@@ -2077,6 +2102,7 @@ fn InputDriver.abort<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) {
             ui.paint_if(released || left || flushed || unstretched)
         }
     } else if had_wheel_end_stashed {
+        ui.reset_fling(mut w)
         ui.paint_if(w.eph.stretch_release_all(w.now_ns))
     } else {
         ui.engine.FrameKind.Idle
@@ -2778,6 +2804,10 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
     w.input_pending_msg.clear()
     w.input_pending_grip = .None
     if ev is ui.Input.Key { .. } { w.key_handled = false }
+    if ui.consume_fling_cancel_down(mut w, ev, meta) {
+        ui.input_finish(mut w, .Idle)
+        return (InputDriver {}, .Done)
+    }
     let pointer_lifted = w.eph.follow_pointer(ev, serial)
     if pointer_lifted && w.eph.hover_to(ui.Id.none()) {
         ui.clear_hover_only_paint(mut w)
@@ -2998,8 +3028,10 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
             let p = apply_input_plan(mut d, mut w, move plan)
             return (move d, move p)
         }
-        ui.Input.Wheel { x, y, dy, dx, precise, .. } => {
-            if w.pick_input_below(x, y, w.pointer_routes_len()) is .Some((p, rect, _)) {
+        ui.Input.Wheel { x, y, dy, dx, precise, momentum_phase, .. } => {
+            if w.pick_input_below(x, y, w.pointer_routes_len()) is .Some((p, rect, _))
+                && ui.momentum_allows_input(w, momentum_phase, p.target.owner.key)
+            {
                 w.input_stashed = .Some(clone_input(ev))
                 let pr = start_probe(mut d, mut w, p.target.owner.key, .Wheel { x, y }, make_pos_ev(.Wheel { dx, dy, precise }, x, y, rect, meta.mods, meta.time_ns))
                 return (move d, move pr)
@@ -3354,8 +3386,9 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
                 .Wheel { x, y } => {
                     if handled {
                         let st = std.mem.replace(mut w.input_stashed, .None)
-                        if st is .Some(ui.Input.Wheel { phase: wp, momentum_phase: mp, .. }) && wheel_ends_stretch(wp, mp) {
-                            if w.eph.stretch_release_all(w.now_ns) {
+                        if st is .Some(ui.Input.Wheel { phase: wp, momentum_phase: mp, .. }) {
+                            ui.finish_handled_wheel(mut w, wp, mp, d.input_meta.time_ns)
+                            if wheel_ends_stretch(wp, mp) && w.eph.stretch_release_all(w.now_ns) {
                                 d.need = d.need.join(ui.engine.FrameKind.Paint)
                             }
                         }
@@ -4167,6 +4200,272 @@ priv fn sync_hover_state(mut shown: ui.engine.Shown, mut out: ui.engine.Projecte
     }
 }
 
+/// Live `Owner` of an admitted scroll container key, if still registered.
+@budget(max_heap_allocs: 0)
+priv fn live_scroll_owner(
+    auth: ui.authority.ControlRegistry,
+    key: u64,
+) -> Option<ui.authority.Owner> {
+    let right = auth.right(key)?
+    .Some(right.target.owner)
+}
+
+/// Innermost scrollable container under `(x, y)`, falling back to the innermost scroll container.
+@budget(max_heap_allocs: 0)
+priv fn pick_fling_owner<Msg>(w: Scene<Msg>, x: f32, y: f32) -> Option<ui.authority.Owner> {
+    let cursor = w.pointer_routes_len()
+    let first: Option<ui.authority.Owner> = .None
+    loop {
+        let .Some((s, idx)) = w.scroll_range_below(x, y, cursor) else { return first }
+        if live_scroll_owner(w.authority, s.key) is .Some(owner) {
+            if s.most > 0.0 { return .Some(owner) }
+            if first is .None { first = .Some(owner) }
+        }
+        cursor = idx
+    }
+}
+
+/// True when `node_key` is `anc_key` or sits inside `anc_key`'s declared subtree.
+@budget(max_heap_allocs: 0)
+priv fn is_decl_descendant(decl: ui.engine.Decl, anc_key: u64, node_key: u64) -> bool {
+    if anc_key == node_key { return true }
+    let .Some(anc) = decl.find(ui.Id { bits: anc_key }) else { return false }
+    let .Some(node) = decl.find(ui.Id { bits: node_key }) else { return false }
+    let ai = anc.to_u64()
+    if ai >= decl.end.len() { return false }
+    node >= anc && node < decl.end[ai]
+}
+
+/// Starting `scroll_range_below` cursor (`idx + 1`) for `owner` at `(x, y)` when still live.
+@budget(max_heap_allocs: 0)
+priv fn find_fling_cursor<Msg>(
+    w: Scene<Msg>,
+    x: f32,
+    y: f32,
+    owner: ui.authority.Owner,
+) -> Option<u64> {
+    let cursor = w.pointer_routes_len()
+    loop {
+        let .Some((s, idx)) = w.scroll_range_below(x, y, cursor) else { return .None }
+        if s.key == owner.key && live_scroll_owner(w.authority, s.key) == .Some(owner) {
+            return .Some(idx + 1)
+        }
+        cursor = idx
+    }
+}
+
+/// Starting `scroll_range_below` cursor for `owner` or, if `owner` is still live and moved off
+/// `(x, y)`, its innermost enclosing scroll container at `(x, y)`.
+@budget(max_heap_allocs: 0)
+priv fn find_fling_or_ancestor_cursor<Msg>(
+    w: Scene<Msg>,
+    x: f32,
+    y: f32,
+    owner: ui.authority.Owner,
+) -> Option<u64> {
+    if find_fling_cursor(w, x, y, owner) is .Some(c) { return .Some(c) }
+    let cursor = w.pointer_routes_len()
+    loop {
+        let .Some((s, idx)) = w.scroll_range_below(x, y, cursor) else { return .None }
+        if is_decl_descendant(w.slab.v.decl, s.key, owner.key) {
+            return .Some(idx + 1)
+        }
+        cursor = idx
+    }
+}
+
+/// Starting `scroll_range_below` cursor for a momentum-time `Scene.absorb_fling` call.
+@budget(max_heap_allocs: 0)
+priv fn absorb_fling_cursor<Msg>(w: Scene<Msg>, x: f32, y: f32) -> Option<u64> {
+    match w.fling {
+        .Dropped | .Unanchored => .None
+        .Active(owner) | .Tentative(owner) | .Direct(owner) => {
+            if live_scroll_owner(w.authority, owner.key) != .Some(owner) { return .None }
+            find_fling_or_ancestor_cursor(w, x, y, owner)
+        }
+        .Idle | .Cancelled => .Some(w.pointer_routes_len())
+    }
+}
+
+/// True when a left `Down` at `(x, y, time_ns)` should be absorbed because it cancelled the
+/// active fling on a scroll container that contains or sits inside the hit target (not a
+/// floating sibling).
+@budget(max_heap_allocs: 0)
+priv fn is_fling_cancel_down<Msg>(w: Scene<Msg>, x: f32, y: f32, time_ns: u64) -> bool {
+    let .Cancelled { owner, time_ns: cancel_ns } = w.fling else { return false }
+    if time_ns != cancel_ns { return false }
+    if !(w.eph.drag is .None && w.eph.input_grip is .None && w.eph.press.is_none()) {
+        return false
+    }
+    if find_fling_cursor(w, x, y, owner) is .None { return false }
+    if w.pick(.Control, x, y) is .Some(p) {
+        let k = p.target.owner.key
+        return is_decl_descendant(w.slab.v.decl, owner.key, k)
+            || is_decl_descendant(w.slab.v.decl, k, owner.key)
+    }
+    true
+}
+
+/// Consumes a pending cancelled-fling latch and records `Wheel` timestamps before routing.
+/// Returns `true` when `ev` is the left `Down` that cancelled an active fling inside that list.
+@budget(max_heap_allocs: 0)
+priv fn consume_fling_cancel_down<Msg>(
+    mut w: Scene<Msg>,
+    ev: Input,
+    meta: ui.engine.InputMeta,
+) -> bool {
+    if ev is .Wheel { w.wheel_time_ns = meta.time_ns }
+    match w.fling {
+        .Cancelled => {
+            let absorb = ev is .Down { x, y }
+                && meta.button is .Left
+                && is_fling_cancel_down(w, x, y, meta.time_ns)
+            w.fling = .Idle
+            if absorb && ev is .Down { x, y } {
+                if std.f32.is_finite(x) && std.f32.is_finite(y) {
+                    w.eph.pointer_x = x
+                    w.eph.pointer_y = y
+                }
+                w.eph.input_clicks.reset()
+                return true
+            }
+            false
+        }
+        .Direct => {
+            if ev is .Down | .Cancel { w.fling = .Idle }
+            false
+        }
+        .Idle | .Active | .Tentative | .Unanchored | .Dropped => false
+    }
+}
+
+/// Updates `w.fling` when a wheel gesture ends or is cancelled.
+@budget(max_heap_allocs: 0)
+priv fn finish_fling_wheel<Msg>(
+    mut w: Scene<Msg>,
+    phase: ui.ScrollPhase,
+    momentum_phase: ui.ScrollPhase,
+    time_ns: u64,
+) {
+    if momentum_phase is .Cancelled {
+        w.fling = match w.fling {
+            .Active(owner) | .Tentative(owner) => .Cancelled { owner, time_ns }
+            .Idle | .Direct | .Unanchored | .Dropped | .Cancelled => .Idle
+        }
+    } else if momentum_phase is .Ended || phase is .Cancelled {
+        w.fling = .Idle
+    } else if momentum_phase is .Began | .Changed | .Stationary {
+        if w.fling is .Direct(owner) {
+            w.fling = if live_scroll_owner(w.authority, owner.key) == .Some(owner) {
+                .Active(owner)
+            } else {
+                .Dropped
+            }
+        }
+    }
+}
+
+/// Updates `w.fling` when an `on_input` handler consumes a `Wheel` event before `on_wheel`.
+@budget(max_heap_allocs: 0)
+priv fn finish_handled_wheel<Msg>(
+    mut w: Scene<Msg>,
+    phase: ui.ScrollPhase,
+    momentum_phase: ui.ScrollPhase,
+    time_ns: u64,
+) {
+    if momentum_phase is .None {
+        match phase {
+            .None | .MayBegin | .Began | .Changed | .Stationary | .Cancelled => w.fling = .Idle
+            .Ended => if !(w.fling is .Direct) { w.fling = .Idle }
+        }
+        return
+    }
+    if (momentum_phase is .Began && !(w.fling is .Direct))
+        || (momentum_phase is .Changed && w.fling is .Tentative)
+    {
+        w.fling = .Unanchored
+    }
+    finish_fling_wheel(mut w, phase, momentum_phase, time_ns)
+}
+
+/// True when `key` is the anchored fling scroll or one of its declared ancestors (rejecting
+/// overlapping sibling scrolls). False for dropped or unanchored momentum gestures.
+@budget(max_heap_allocs: 0)
+priv fn fling_allows_scroll<Msg>(w: Scene<Msg>, key: u64) -> bool {
+    match w.fling {
+        .Active(owner) | .Tentative(owner) | .Direct(owner) => {
+            is_decl_descendant(w.slab.v.decl, key, owner.key)
+        }
+        .Idle | .Cancelled => true
+        .Dropped | .Unanchored => false
+    }
+}
+
+/// True when a wheel event with `momentum_phase` may probe `on_input` target `target_key`.
+/// Retired/dropped flings and targets outside the anchored scroll's subtree or ancestor chain
+/// fall through to `on_wheel` so terminal cleanup still runs.
+@budget(max_heap_allocs: 0)
+priv fn momentum_allows_input<Msg>(
+    w: Scene<Msg>,
+    momentum_phase: ui.ScrollPhase,
+    target_key: u64,
+) -> bool {
+    if momentum_phase is .None { return true }
+    let owner = match (momentum_phase, w.fling) {
+        (.Began, .Direct(o)) => o
+        (.Began, .Idle | .Active | .Tentative | .Unanchored | .Dropped | .Cancelled) => return true
+        (_, .Active(o) | .Direct(o)) => o
+        (_, .Tentative(o)) => return live_scroll_owner(w.authority, o.key) == .Some(o)
+        (_, .Dropped) => return false
+        (_, .Idle | .Unanchored | .Cancelled) => return true
+    }
+    if live_scroll_owner(w.authority, owner.key) != .Some(owner) { return false }
+    is_decl_descendant(w.slab.v.decl, owner.key, target_key)
+        || is_decl_descendant(w.slab.v.decl, target_key, owner.key)
+}
+
+/// Clears any tracked fling when an input dispatch aborts.
+@budget(max_heap_allocs: 0)
+priv fn reset_fling<Msg>(mut w: Scene<Msg>) { w.fling = .Idle }
+
+/// Advances `w.fling` for a momentum wheel event and returns its starting `scroll_range_below`
+/// cursor, or `.None` when the anchored scroll container is no longer under `(x, y)`.
+@budget(max_heap_allocs: 0)
+priv fn step_momentum_cursor<Msg>(
+    mut w: Scene<Msg>,
+    x: f32,
+    y: f32,
+    momentum_phase: ui.ScrollPhase,
+) -> Option<u64> {
+    if momentum_phase is .Cancelled | .None { return .None }
+    let keep_tentative = false
+    let anchored: Option<ui.authority.Owner> = match (momentum_phase, w.fling) {
+        (.Began, .Direct(owner)) => .Some(owner)
+        (.Began, .Idle | .Active | .Tentative | .Unanchored | .Dropped | .Cancelled) => .None
+        (_, .Active(owner) | .Direct(owner)) => .Some(owner)
+        (_, .Tentative(owner)) => {
+            keep_tentative = true
+            .Some(owner)
+        }
+        (_, .Dropped | .Unanchored) => return .None
+        (_, .Idle | .Cancelled) => .None
+    }
+    if anchored is .Some(owner) {
+        if live_scroll_owner(w.authority, owner.key) != .Some(owner) {
+            w.fling = .Dropped
+            return .None
+        }
+        w.fling = if keep_tentative { .Tentative(owner) } else { .Active(owner) }
+        return find_fling_or_ancestor_cursor(w, x, y, owner)
+    }
+    if pick_fling_owner(w, x, y) is .Some(owner) {
+        w.fling = .Tentative(owner)
+        return .Some(w.pointer_routes_len())
+    }
+    if momentum_phase is .Began { w.fling = .Unanchored }
+    .None
+}
+
 @budget(max_heap_allocs: 0)
 priv fn on_wheel<Msg>(
     mut w: Scene<Msg>,
@@ -4185,13 +4484,33 @@ priv fn on_wheel<Msg>(
     let is_fling = !(momentum_phase is .None)
     let allow_stretch = w.motion.pref is .Full
     let has_dy = std.f32.is_finite(dy) && dy != 0.0
+    let start_cursor: Option<u64> = if is_fling {
+        step_momentum_cursor(mut w, x, y, momentum_phase)
+    } else {
+        if is_direct {
+            if phase is .Began || !(w.fling is .Direct) {
+                w.fling = match pick_fling_owner(w, x, y) {
+                    .Some(owner) => .Direct(owner)
+                    .None => .Idle
+                }
+            }
+        } else if phase is .None | .Cancelled | .MayBegin {
+            w.fling = .Idle
+        }
+        .Some(w.pointer_routes_len())
+    }
     let moved = false
-    if has_dy || (is_direct && phase is .Began) {
+    if (has_dy || (is_direct && phase is .Began)) && start_cursor is .Some(init_cursor) {
         let rem = if has_dy { dy } else { 0.0 }
-        let cursor = w.pointer_routes_len()
+        let cursor = init_cursor
         let stretch_target: Option<ui.engine.ScrollRange> = .None
+        let anchored = false
         loop {
             let .Some((s, idx)) = w.scroll_range_below(x, y, cursor) else { break () }
+            if is_fling && !fling_allows_scroll(w, s.key) {
+                cursor = idx
+                continue
+            }
             let id = ui.Id { bits: s.key }
             let can_stretch = s.overscroll is ui.Overscroll.Stretch && s.height > 0.0
             if can_stretch && allow_stretch && is_direct && phase is .Began {
@@ -4206,6 +4525,11 @@ priv fn on_wheel<Msg>(
                 let before = w.eph.scroll_at(id, w.now_ns).x
                 if w.eph.scroll_by(id, rem, s.most, w.now_ns) {
                     moved = true
+                    if !anchored && (is_direct || is_fling)
+                        && live_scroll_owner(w.authority, s.key) is .Some(o) {
+                        w.fling = if is_fling { .Active(o) } else { .Direct(o) }
+                        anchored = true
+                    }
                     let after = w.eph.scroll_at(id, w.now_ns).x
                     let used = after - before
                     if can_stretch && w.eph.stretch_active(id) {
@@ -4236,6 +4560,7 @@ priv fn on_wheel<Msg>(
     if is_end && w.eph.stretch_release_all(w.now_ns) {
         moved = true
     }
+    finish_fling_wheel(mut w, phase, momentum_phase, w.wheel_time_ns)
     if moved { w.scroll_moved = true }
     paint_if(moved)
 }
