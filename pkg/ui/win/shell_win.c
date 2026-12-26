@@ -4653,8 +4653,8 @@ static const char *win_lookup_symbol(const uint8_t *name, uint32_t len, const Ui
 
 static uint16_t win_pack_size_milli(float pt) {
     if (!(pt >= 1.0f)) pt = 1.0f;
-    if (pt > 4095.9375f) pt = 4095.9375f;
-    long sm = lroundf(pt * 16.0f);
+    if (pt > 1023.984375f) pt = 1023.984375f;
+    long sm = lroundf(pt * 64.0f);
     if (sm < 1L) sm = 1L;
     if (sm > (long)UINT16_MAX) sm = (long)UINT16_MAX;
     return (uint16_t)sm;
@@ -4889,7 +4889,7 @@ static void win_lower_icons(
         float pt;
         if (base_kind == UI_ICON_SYMBOL && ic->size_milli != 0u) {
             float cap_pt = fmaxf(side * 0.95f, 1.0f);
-            float req_pt = (float)ic->size_milli / 16.0f;
+            float req_pt = (float)ic->size_milli / 64.0f;
             pt = req_pt < cap_pt ? req_pt : cap_pt;
         } else {
             pt = side * ((base_kind == UI_ICON_EMOJI) ? 0.65f : 0.8f);
@@ -4897,7 +4897,7 @@ static void win_lower_icons(
         if (face == 0u && side > 1.0f) {
             const uint8_t *gb = glyph ? (const uint8_t *)glyph : name;
             uint64_t gl_m = glyph ? (uint64_t)strlen(glyph) : (uint64_t)ic->byte_len;
-            float fit_pt = pt < 1.0f ? 1.0f : (pt > 4095.9375f ? 4095.9375f : pt);
+            float fit_pt = pt < 1.0f ? 1.0f : (pt > 1023.984375f ? 1023.984375f : pt);
             float adv = ui_text_measure(ui_gpu_text(s->gpu), 0.0f, gb, gl_m, fit_pt, 0u, NULL, 0u);
             if (isfinite(adv) && adv > side) pt = fit_pt * (side * 0.96f) / adv;
         }

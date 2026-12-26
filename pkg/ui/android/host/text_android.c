@@ -290,12 +290,23 @@ static jstring jni_new_string_utf8(
     return s;
 }
 
-// Matches `ft_size_milli` in `pkg/ui/linux/text_linux.c`; invalid sizes return `0.0f`.
+// Matches `size_pt_to_milli` in `pkg/ui/gpu/abi.blood` (1/64 pt); invalid sizes return `0.0f`.
 static float size_milli_quantize(float size_pt) {
     if (!(size_pt > 0.0f) || !isfinite(size_pt)) return 0.0f;
-    if (size_pt >= 4095.9375f) return 65535.0f / 16.0f;
-    long long sm = llround((double)size_pt * 16.0);
-    return (float)(sm < 1 ? 1 : sm) / 16.0f;
+    if (size_pt >= 1023.984375f) return 65535.0f / 64.0f;
+    long long sm = llround((double)size_pt * 64.0);
+    return (float)(sm < 1 ? 1 : sm) / 64.0f;
+}
+
+// Encoded callers (blood_vk_text_measure / blood_vk_text_font_metrics) pass an
+// already-quantized dp size multiplied by display scale (physical px). Keep it
+// without re-quantizing so measurement matches rasterize's px_size across
+// integer-pixel boundaries and is not clamped at 1023.984375 px.
+static float measure_size_normalize(const BloodAndroidText *t, float size) {
+    if (!t->encoded) return size_milli_quantize(size);
+    if (!(size > 0.0f) || !isfinite(size)) return 0.0f;
+    if ((double)size > BLOOD_TEXT_MAX_PX_SIZE) return (float)BLOOD_TEXT_MAX_PX_SIZE;
+    return size;
 }
 
 static void text_release_refs(BloodAndroidText *t, JNIEnv *env) {
@@ -829,7 +840,7 @@ float blood_android_text_measure(
     BloodAndroidText *t, const uint8_t *text, uint64_t text_len, float size_pt,
     uint32_t face, const uint8_t *family, uint64_t family_len) {
     if (!valid_text_args(t, text, text_len, family, family_len)) return 0.0f;
-    float pt = size_milli_quantize(size_pt);
+    float pt = measure_size_normalize(t, size_pt);
     if (pt == 0.0f) return 0.0f;
 
     JNIEnv *env = NULL;
@@ -868,15 +879,15 @@ float blood_android_text_measure(
 bool blood_android_text_font_metrics(
     BloodAndroidText *t, float size_pt, uint32_t face, float out[4]) {
     if (t == NULL || out == NULL) return false;
-    float pt = size_milli_quantize(size_pt);
+    float pt = measure_size_normalize(t, size_pt);
     if (pt == 0.0f) return false;
 
     JNIEnv *env = NULL;
     bool attached = false;
     if (!text_enter(t, &env, &attached)) return false;
 
-    uint32_t size = (uint32_t)(pt * 16.0f);
-    TextMetrics *slot = &t->metrics[(size ^ (size >> 4) ^ face) % BLOOD_TEXT_METRICS];
+    uint32_t size = (uint32_t)(pt * 64.0f);
+    TextMetrics *slot = &t->metrics[(size ^ (size >> 6) ^ face) % BLOOD_TEXT_METRICS];
     if (slot->pt == pt && slot->face == face) {
         memcpy(out, slot->values, sizeof(slot->values));
         text_leave(t, attached);
