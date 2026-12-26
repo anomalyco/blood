@@ -7,7 +7,6 @@ import {
   loadReleases,
   parseRelease,
   renderChangelogPage,
-  renderInline,
   renderMarkdown,
   safeHref,
 } from "./changelog"
@@ -157,7 +156,7 @@ describe("markdown safety and rendering", () => {
   })
 
   test("auto-links #NNN refs in prose and standalone code spans without nesting or corrupting code", () => {
-    const html = renderInline(
+    const html = renderMarkdown(
       "Fixed (`#2678`), #42, `r#test`, `foo #99`, [see #7](https://example.com), [#123](https://example.com), and [`#456`](https://example.com).",
     )
     expect(html).toContain('href="https://github.com/anomalyco/blood/issues/2678"')
@@ -357,6 +356,64 @@ describe("markdown safety and rendering", () => {
     expect(page).toContain("https://github.com/anomalyco/blood/actions/runs/42")
     expect(page).toContain("Source-only tag.")
     expect(page).not.toContain('class="cl-asset-list"')
+  })
+
+  test("splits the lead from rendered GFM without breaking reference links or opening blocks", () => {
+    const refLead = parseRelease(
+      "v0.0.94",
+      "# Blood 0.0.94\n\nSee [docs][d].\n\nMore [docs][d].\n\n[d]: https://example.com",
+    )
+    expect(refLead.leadHtml).toBe('See <a href="https://example.com/" target="_blank" rel="noopener">docs</a>.')
+    expect(refLead.bodyHtml).toBe('<p>More <a href="https://example.com/" target="_blank" rel="noopener">docs</a>.</p>')
+
+    const refOnly = parseRelease("v0.0.94", "# Blood 0.0.94\n\nSee [docs][d].\n\n[d]: https://example.com")
+    expect(refOnly.leadHtml).toBe('See <a href="https://example.com/" target="_blank" rel="noopener">docs</a>.')
+    expect(refOnly.bodyHtml).toBe("")
+
+    const setext = parseRelease("v0.0.94", "# Blood 0.0.94\n\nBreaking changes\n---\n\n- a")
+    expect(setext.leadHtml).toBe("")
+    expect(setext.hasBreaking).toBe(true)
+    expect(setext.bodyHtml).toBe('<h3 data-kind="breaking">Breaking changes</h3>\n<ul><li>a</li></ul>')
+
+    const plusList = parseRelease("v0.0.94", "# Blood 0.0.94\n\n+ one\n+ two")
+    expect(plusList.leadHtml).toBe("")
+    expect(plusList.bodyHtml).toBe("<ul><li>one</li><li>two</li></ul>")
+
+    const parenList = parseRelease("v0.0.94", "# Blood 0.0.94\n\n1) one\n2) two")
+    expect(parenList.leadHtml).toBe("")
+    expect(parenList.bodyHtml).toBe("<ol><li>one</li><li>two</li></ol>")
+
+    const table = parseRelease("v0.0.94", "# Blood 0.0.94\n\n| a | b |\n| - | - |\n| 1 | 2 |")
+    expect(table.leadHtml).toBe("")
+    expect(table.bodyHtml).toBe("<table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>")
+
+    const sha = "c".repeat(40)
+    const indented = parseRelease(
+      "v0.0.94",
+      `\n  # Blood 0.0.94  \n  \n    code line\n    line 2\n\n---\n\nBlood \`0.0.94\` compiler release archives built from \`${sha}\`.\n`,
+    )
+    expect(indented.title).toBe("Blood 0.0.94")
+    expect(indented.leadHtml).toBe("")
+    expect(indented.bodyHtml).toBe('<pre class="cl-code"><code>code line\nline 2</code></pre>')
+    expect(indented.commitSha).toBe(sha)
+
+    const indentedNoH1 = parseRelease("v0.0.94", "\n    # not a title\n    line 2\n")
+    expect(indentedNoH1.title).toBe("Blood 0.0.94")
+    expect(indentedNoH1.leadHtml).toBe("")
+    expect(indentedNoH1.bodyHtml).toBe('<pre class="cl-code"><code># not a title\nline 2</code></pre>')
+
+    const escapedClose = parseRelease(
+      "v0.0.94",
+      '# Blood 0.0.94\n\nBefore </p>, `</p>`, and [x](https://example.com "</p>") after.\n\nBody.',
+    )
+    expect(escapedClose.leadHtml).toBe(
+      'Before &lt;/p&gt;, <code>&lt;/p&gt;</code>, and <a href="https://example.com/" title="&lt;/p&gt;" target="_blank" rel="noopener">x</a> after.',
+    )
+    expect(escapedClose.bodyHtml).toBe("<p>Body.</p>")
+
+    const page = renderChangelogPage([setext, plusList], { cssHref: "./changelog.css", jsHref: "./changelog.js" })
+    expect(page).toContain('<span class="cl-flag">breaking</span>')
+    expect(page).not.toContain('class="cl-lead"')
   })
 })
 
