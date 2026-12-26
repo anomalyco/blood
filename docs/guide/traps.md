@@ -1,8 +1,8 @@
 # Traps, Gotchas and Current Gaps
 
 ## CLI and refusals
-- `blood --json check` prints `{ ok, diagnostics }`. Outside a `package.blood` or `workspace.blood` tree, `check`/`test`/`build` exit 2 (JSON: `no_project`).
-- `--frozen needs an accepted head`: run `blood check` first.
+- `blood --json check` prints `{ ok, diagnostics }`. Outside a `package.blood`/`workspace.blood` tree, `check`/`test`/`build` exit 2 (JSON: `no_project`).
+- `--read-only-store needs an accepted head`: run `blood check` first.
 
 | Refusal | Fix |
 |---|---|
