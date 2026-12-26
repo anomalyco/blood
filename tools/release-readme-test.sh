@@ -518,6 +518,123 @@ else
     bad "usage: --channel dev exits 0"
 fi
 
+# --- shared ld.lld / x86-64-v3 ISA note helpers and Linux BLOOD_CC shims ----------------------
+blt=$here/build-linux-tarballs.sh
+bcr=$here/build-linux-compiler-release.sh
+if grep -qF 'cc_v3=$work/cc/clang-b2-x86_64-v3' "$blt" &&
+   grep -qF 'cc_base=$work/cc/clang-b2-x86_64-baseline' "$blt" &&
+   grep -qF 'cc_arm=$work/cc/clang-b2-aarch64' "$blt" &&
+   ! grep -qF 'b2cc-' "$blt" &&
+   grep -qF 'ln -s "$lld" "$work/cc/ld.lld"' "$blt" &&
+   [ "$(grep -cF 'BLOOD_DIRECT_LD=0 BLOOD_NO_RELR=1' "$blt")" -eq 2 ]; then
+    pass "build-linux-tarballs.sh uses clang-b2-* shims, sibling ld.lld, and BLOOD_DIRECT_LD=0/BLOOD_NO_RELR=1"
+else
+    bad "build-linux-tarballs.sh shim naming, sibling ld.lld, or BLOOD_DIRECT_LD=0/BLOOD_NO_RELR=1 missing"
+fi
+if grep -qF 'rt_resolve_lld ' "$blt" && grep -qF 'rt_build_x86_64_v3_isa_note ' "$blt" &&
+   grep -qF 'rt_resolve_lld ' "$bcr" && grep -qF 'rt_build_x86_64_v3_isa_note ' "$bcr"; then
+    pass "both Linux release builders share rt_resolve_lld and rt_build_x86_64_v3_isa_note"
+else
+    bad "Linux release builders do not both call rt_resolve_lld and rt_build_x86_64_v3_isa_note"
+fi
+
+# Stub off-PATH LLVM 23 alongside an older LLD 18 on PATH.
+off_llvm=$work/off-llvm-23/bin
+old_bin=$work/old-path
+mkdir -p "$off_llvm" "$old_bin"
+printf '#!/bin/sh\nprintf "LLD 23.1.0 (compatible with GNU linkers)\\n"\n' > "$off_llvm/ld.lld"
+printf '#!/bin/sh\nprintf "Ubuntu LLD 18.1.3 (compatible with GNU linkers)\\n"\n' > "$old_bin/ld.lld"
+cat > "$off_llvm/clang" <<'STUB_CLANG'
+#!/bin/sh
+here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
+case ${1:-} in
+    -print-prog-name=ld.lld-23) printf 'ld.lld-23\n' ;;
+    -print-prog-name=ld.lld)
+        if [ "${STUB_NO_SIBLING:-0}" = 1 ]; then
+            printf '%s\n' "${STUB_FALLBACK_LLD:-ld.lld}"
+        else
+            printf '%s/ld.lld\n' "$here"
+        fi
+        ;;
+    --target=x86_64-unknown-linux-gnu)
+        # Expect: --target=... -c <src> -o <obj>
+        : > "$5"
+        ;;
+    *) printf '%s\n' "$@" ;;
+esac
+STUB_CLANG
+chmod 0755 "$off_llvm/ld.lld" "$old_bin/ld.lld" "$off_llvm/clang"
+
+got_lld=$(PATH="$old_bin:$PATH" sh -c 'set -eu; rt_prog=t; . "$1"; rt_resolve_lld "$2" 23; printf "%s" "$lld"' sh "$here/release-tarball-lib.sh" "$off_llvm/clang")
+if [ "$got_lld" = "$off_llvm/ld.lld" ]; then
+    pass "rt_resolve_lld picks off-PATH sibling ld.lld over older PATH ld.lld"
+else
+    bad "rt_resolve_lld returned '$got_lld', expected '$off_llvm/ld.lld'"
+fi
+if STUB_NO_SIBLING=1 STUB_FALLBACK_LLD="$old_bin/ld.lld" sh -c 'set -eu; rt_prog=t; . "$1"; rt_resolve_lld "$2" 23' sh "$here/release-tarball-lib.sh" "$off_llvm/clang" 2>"$work/lld-old.err"; then
+    bad "rt_resolve_lld accepted ld.lld 18 for clang 23"
+elif grep -qF 'older than clang 23' "$work/lld-old.err"; then
+    pass "rt_resolve_lld rejects ld.lld older than clang_major"
+else
+    bad "rt_resolve_lld failed without older-than-clang error: $(cat "$work/lld-old.err")"
+fi
+if STUB_NO_SIBLING=1 sh -c 'set -eu; rt_prog=t; . "$1"; rt_resolve_lld "$2" 23' sh "$here/release-tarball-lib.sh" "$off_llvm/clang" 2>"$work/lld-miss.err"; then
+    bad "rt_resolve_lld accepted bare ld.lld without slash"
+else
+    pass "rt_resolve_lld rejects missing ld.lld (bare -print-prog-name output)"
+fi
+
+# rt_build_x86_64_v3_isa_note and make_cc shim argv inside a directory with a space and a comma.
+sdir="$work/shim dir,1"
+mkdir -p "$sdir"
+sh -c 'set -eu; rt_prog=t; . "$1"; rt_build_x86_64_v3_isa_note "$2" "$3" "$3/isa.log"' sh "$here/release-tarball-lib.sh" "$off_llvm/clang" "$sdir"
+if [ -f "$sdir/isa-x86-64-v3.o" ] &&
+   grep -qF '0xc0008002' "$sdir/isa-x86-64-v3.S" &&
+   grep -qF 'INSERT AFTER .note.ABI-tag;' "$sdir/isa-x86-64-v3.lds"; then
+    pass "rt_build_x86_64_v3_isa_note writes .note.blood.isa and INSERT AFTER linker script"
+else
+    bad "rt_build_x86_64_v3_isa_note output incomplete"
+fi
+
+awk '/^make_cc\(\) \{/{p=1} p{print} p && /^\}$/{exit}' "$blt" > "$work/make_cc.sh"
+rec_clang=$work/rec-clang
+printf '#!/bin/sh\nprintf "%%s\\n" "$@"\n' > "$rec_clang"
+chmod 0755 "$rec_clang"
+sh -c '
+    set -eu
+    die() { printf "%s\n" "$*" >&2; exit 2; }
+    clang=$1; lld=$2; sdir=$3
+    . "$4"
+    make_cc "$sdir/clang-b2-x86_64-v3" "" "-Wl,-z,nopack-relative-relocs" isa
+    make_cc "$sdir/clang-b2-x86_64-baseline" "-mno-avx" "-Wl,-z,nopack-relative-relocs" no-isa
+' sh "$rec_clang" "$off_llvm/ld.lld" "$sdir" "$work/make_cc.sh"
+
+check_shim_argv() { # label, expected_file, shim, args...
+    _lbl=$1; _exp=$2; shift 2
+    "$@" > "$work/shim.got"
+    if cmp -s "$_exp" "$work/shim.got"; then
+        pass "shim argv: $_lbl"
+    else
+        bad "shim argv: $_lbl (got: $(tr '\n' ' ' < "$work/shim.got"))"
+    fi
+}
+printf '%s\n' -print-prog-name=ld.lld > "$work/shim.exp"
+check_shim_argv "-print-prog-name passthrough" "$work/shim.exp" "$sdir/clang-b2-x86_64-v3" -print-prog-name=ld.lld
+printf '%s\n' -### foo.o > "$work/shim.exp"
+check_shim_argv "-### passthrough" "$work/shim.exp" "$sdir/clang-b2-x86_64-v3" -### foo.o
+printf '%s\n' -v --target=x86_64-unknown-linux-gnu > "$work/shim.exp"
+check_shim_argv "-v --target passthrough" "$work/shim.exp" "$sdir/clang-b2-x86_64-v3" -v --target=x86_64-unknown-linux-gnu
+printf '%s\n' -mno-avx -c foo.c > "$work/shim.exp"
+check_shim_argv "compile-only omits linker flags and ISA note" "$work/shim.exp" "$sdir/clang-b2-x86_64-baseline" -c foo.c
+printf '%s\n' "--ld-path=$off_llvm/ld.lld" -Xlinker -print-map -Wl,-z,pack-relative-relocs foo.o \
+    "$sdir/isa-x86-64-v3.o" -Xlinker -T -Xlinker "$sdir/isa-x86-64-v3.lds" -Wl,-z,nopack-relative-relocs > "$work/shim.exp"
+check_shim_argv "v3 exe strips linker flags, keeps -Xlinker -print-map, injects ISA note" "$work/shim.exp" \
+    "$sdir/clang-b2-x86_64-v3" -fuse-ld=bfd --ld-path=/old/ld.lld -Xlinker -print-map -Wl,-z,pack-relative-relocs foo.o
+printf '%s\n' "--ld-path=$off_llvm/ld.lld" -shared foo.o -Wl,-z,nopack-relative-relocs > "$work/shim.exp"
+check_shim_argv "v3 -shared omits ISA note" "$work/shim.exp" "$sdir/clang-b2-x86_64-v3" -shared -fuse-ld=lld foo.o
+printf '%s\n' "--ld-path=$off_llvm/ld.lld" -mno-avx foo.o -Wl,-z,nopack-relative-relocs > "$work/shim.exp"
+check_shim_argv "baseline exe omits ISA note" "$work/shim.exp" "$sdir/clang-b2-x86_64-baseline" -fuse-ld=bfd foo.o
+
 printf '\n'
 if [ "$fail" -gt 0 ]; then
     if [ "$skips" -gt 0 ]; then
