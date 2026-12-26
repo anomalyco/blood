@@ -1089,7 +1089,7 @@ test "bounded MT BLAKE3 wave folding, parallel barrier classification, and redir
     }
 }
 
-test "byte-aware batch planning, skewed BLAKE3 peeling, fill_reg_fd, and resize fallback" {
+test "byte-aware batch planning, skewed BLAKE3 peeling, barrier re-probe, and resize fallback" {
     let mib: u64 = 1_048_576
     // Small-count tiny batches and single-heavy SHA-256 batches stay serial; >= 4 MiB balanced batches parallelize.
     let tiny16: Vec<RegMeta> = Vec.filled(16, RegMeta { size: 100, alg: .Sha256 })
@@ -1103,17 +1103,28 @@ test "byte-aware batch planning, skewed BLAKE3 peeling, fill_reg_fd, and resize 
     skew_sha.push(RegMeta { size: 32 * mib, alg: .Sha256 })
     let .Some(lpt) = plan_reg_run(skew_sha.view_of(), 8) else { assert false; return }
     assert lpt.len() == 16 && lpt[0] == 15
-    // Skewed BLAKE3 peels both heavy files for inner MT while keeping the 38 tiny files in outer.
+    // Skewed BLAKE3 peels heavy files while keeping balanced batches outer-parallel across 8..128 CPUs.
     let skew_b3: Vec<RegMeta> = [RegMeta { size: 200 * mib, alg: .Blake3 }, RegMeta { size: 10 * mib, alg: .Blake3 }]
     for _i in 0..38 { skew_b3.push(RegMeta { size: 100, alg: .Blake3 }) }
     let .Some(peeled) = plan_reg_run(skew_b3.view_of(), 8) else { assert false; return }
     assert peeled.len() == 38 && !peeled.contains(0) && !peeled.contains(1)
-    // Balanced 40 x 2 MiB BLAKE3 stays outer-parallel; huge sparse sizes never overflow u64.
-    let bal_b3: Vec<RegMeta> = Vec.filled(40, RegMeta { size: 2 * mib, alg: .Blake3 })
-    let .Some(bal) = plan_reg_run(bal_b3.view_of(), 8) else { assert false; return }
-    assert bal.len() == 40
-    let huge = [RegMeta { size: std.sys.MAX_FILE_LEN, alg: .Blake3 }, RegMeta { size: std.sys.MAX_FILE_LEN, alg: .Blake3 }, RegMeta { size: std.sys.MAX_FILE_LEN, alg: .Blake3 }]
-    assert plan_reg_run(huge, 8) is .None
+    for (cnt, sz, cpus, want) in [(40u64, 2 * mib, 8u64, 40u64), (32, 2 * mib, 32, 32), (63, 2 * mib, 32, 63), (64, 2 * mib, 64, 64), (127, 2 * mib, 64, 127), (255, 2 * mib, 128, 255), (63, 65 * B3_TILE_BYTES, 64, 63), (9, 8 * mib, 8, 8), (16, 8 * mib, 8, 16)] {
+        let bal: Vec<RegMeta> = Vec.filled(cnt, RegMeta { size: sz, alg: .Blake3 })
+        let .Some(got) = plan_reg_run(bal.view_of(), cpus) else { assert false; return }
+        assert got.len() == want
+    }
+    let edge16: Vec<RegMeta> = Vec.filled(31, RegMeta { size: 2 * mib, alg: .Blake3 })
+    edge16.push(RegMeta { size: 2 * mib + 1, alg: .Blake3 })
+    assert (plan_reg_run(edge16.view_of(), 16) ?? []).len() == 32
+    let skew64: Vec<RegMeta> = [RegMeta { size: 200 * mib, alg: .Blake3 }]
+    for _i in 0..63 { skew64.push(RegMeta { size: 2 * mib, alg: .Blake3 }) }
+    let .Some(p64) = plan_reg_run(skew64.view_of(), 64) else { assert false; return }
+    assert p64.len() == 63 && !p64.contains(0)
+    // Huge sparse sizes never overflow u64 or starve remaining SHA-256 files.
+    let mx = std.sys.MAX_FILE_LEN
+    assert plan_reg_run([RegMeta { size: mx, alg: .Blake3 }, RegMeta { size: mx, alg: .Blake3 }, RegMeta { size: mx, alg: .Blake3 }], 8) is .None
+    let huge_mix = [RegMeta { size: mx, alg: .Blake3 }, RegMeta { size: mx, alg: .Blake3 }, RegMeta { size: mx, alg: .Blake3 }, RegMeta { size: 4 * mib, alg: .Sha256 }, RegMeta { size: 4 * mib, alg: .Sha256 }]
+    assert (plan_reg_run(huge_mix, 8) ?? []).len() == 2
 
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir = fresh_dir("batch_sched")?
@@ -1121,26 +1132,41 @@ test "byte-aware batch planning, skewed BLAKE3 peeling, fill_reg_fd, and resize 
         let dfd = std.os.DirFd.open_dir(dir)?
         defer std.os.DirFd.close_quiet(move dfd)
         if is_posix_fast() {
-            // fill_reg_fd handles empty, exact-4096 boundary, and stale (0 / grown / shrunk) fstat sizes.
             std.sys.Fs.write("$dir/empty", [])?
-            std.sys.Fs.write("$dir/p50", pattern(50))?
-            std.sys.Fs.write("$dir/p4k", pattern(4096))?
+            std.sys.Fs.write("$dir/swap.bin", b"old")?
             let buf = std.bytes.Bytes.with_capacity(4096)
-            for (name, hint, want_len) in [("empty", 0i64, 0u64), ("p50", 0i64, 50u64), ("p50", 10i64, 50u64), ("p50", 50i64, 50u64), ("p50", 500i64, 50u64), ("p4k", 4096i64, 4096u64)] {
-                let fd = dfd.open_at_bytes(name, std.os.O_RDONLY, 0u32)?
-                defer { let _ = try std.os.close(move fd) }
-                assert fill_reg_fd(fd.borrow().raw_fd(), mut buf, hint, READ_CHUNK, "")?
-                assert buf.len() == want_len
-            }
-            // try_blake3_par_fd returns None when actual file size differs from the passed size (grow or shrink).
-            let big_sz = B3_PAR_MIN + 13
+            // Probe distinguishes regular files, non-invalidating Skip (missing/dir), and Barrier (stdin/dev).
+            let big_sz = 2 * B3_PAR_MIN + 13
             std.sys.Fs.write("$dir/big.bin", pattern(big_sz))?
+            assert par_probe_file(dfd, b"big.bin") == .Reg(big_sz)
+            assert par_probe_file(dfd, b"empty") == .Reg(0)
+            assert par_probe_file(dfd, b"nope.bin") == .Skip
+            assert par_probe_file(dfd, b".") == .Skip
+            assert par_probe_file(dfd, b"-") == .Barrier
+            assert par_probe_file(dfd, b"/dev/stdin") == .Barrier
+            assert par_probe_file(dfd, b"/dev/null") == .Barrier
+            // Leading and mid-window barriers skip/invalidate cached probes; missing files keep the window.
+            let srcs: Vec<Source> = [.Stdin, .File { path: bytes_from_slice(b"empty") }, .File { path: bytes_from_slice(b"nope.bin") }, .File { path: bytes_from_slice(b"/dev/null") }, .File { path: bytes_from_slice(b"swap.bin") }]
+            let bv = BatchView.Sources { files: srcs.view_of(), alg: .Blake3 }
+            let pw = ProbeWin { buf: Vec.filled(srcs.len(), .Skip), start: 0, end: 0 }
+            let meta: Vec<RegMeta> = []
+            assert !next_reg_run(dfd, bv, 0, 5, 8, mut pw, mut meta) && pw.end == 0
+            assert next_reg_run(dfd, bv, 1, 5, 8, mut pw, mut meta) && meta.len() == 1 && pw.end == 5
+            assert !next_reg_run(dfd, bv, 2, 5, 8, mut pw, mut meta) && pw.end == 5
+            assert !next_reg_run(dfd, bv, 3, 5, 8, mut pw, mut meta) && pw.end == 0
+            std.sys.Fs.write("$dir/swap.bin", b"newer-data")?
+            assert next_reg_run(dfd, bv, 4, 5, 8, mut pw, mut meta) && meta[0].size == 10
+            // digest_reg_run returns None when live Tasks.width() == 1 even if raw cpu_count is 8.
+            provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+                let m2 = [RegMeta { size: 2 * mib, alg: .Sha256 }, RegMeta { size: 2 * mib, alg: .Sha256 }]
+                assert digest_reg_run(dfd, bv, 0, m2, 8) is .None
+            }
+            // try_blake3_par_fd returns None on grow, tail shrink, and in-wave tile short read.
             let bfd = dfd.open_at_bytes(b"big.bin", std.os.O_RDONLY, 0u32)?
             defer { let _ = try std.os.close(move bfd) }
             assert try_blake3_par_fd(bfd.borrow().raw_fd(), big_sz - 1, 4, 2, false, [0u32; 8], mut buf) is .None
             assert try_blake3_par_fd(bfd.borrow().raw_fd(), big_sz + 1, 4, 2, false, [0u32; 8], mut buf) is .None
-            assert par_reg_file_size(dfd, b"big.bin") == .Some(big_sz)
-            assert par_reg_file_size(dfd, b"empty") == .Some(0)
+            assert try_blake3_par_fd(bfd.borrow().raw_fd(), big_sz + B3_TILE_BYTES, 4, 2, false, [0u32; 8], mut buf) is .None
 
             // Byte-triggered 2 x 2 MiB SHA-256 and skewed BLAKE3 (1 heavy + empty + missing + 32 tiny) match serial, incl. mixed-tag -c.
             std.sys.Fs.write("$dir/s0.bin", pattern(2 * mib))?
