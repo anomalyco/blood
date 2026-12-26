@@ -699,6 +699,7 @@ typedef struct UiCtQuad {
 
 typedef struct UiLastFrame {
     bool        valid;
+    bool        theme_light;
     bool        ct_ready;
     uint32_t    ct_params;
     uint32_t    ri;
@@ -729,6 +730,7 @@ struct UiGpu {
     uint64_t                    dev_gen;
     UiWinSurface                surf;
     bool                        headless;
+    bool                        theme_light;
     uint32_t                    width_pt, height_pt;
     uint32_t                    px_w, px_h;
     float                       scale;
@@ -790,6 +792,7 @@ struct UiGpu {
     ID3D12Resource             *target_tex;
     D3D12_RESOURCE_STATES       target_state;
     bool                        target_fresh;
+    bool                        target_theme_light;
     uint64_t                    target_pso_gen;
     ID3D12Resource             *readback_buf;
     uint64_t                    readback_cap;
@@ -1110,14 +1113,15 @@ static void write_tex_srv(ID3D12Device *dev, ID3D12Resource *tex, DXGI_FORMAT fm
     ID3D12Device_CreateShaderResourceView(dev, tex, &d, dst);
 }
 
-static void fill_target_clear_rgba(const UiGpu *g, float out[4]) {
+static void fill_target_clear_rgba(const UiGpu *g, bool theme_light, float out[4]) {
     if (g->surf.kind == UI_WIN_SURFACE_DCOMP) {
         out[0] = 0.0f; out[1] = 0.0f; out[2] = 0.0f; out[3] = 0.0f;
+    } else if (theme_light) {
+        float v = ui_win_srgb_to_lin(236u);
+        out[0] = v; out[1] = v; out[2] = v; out[3] = 1.0f;
     } else {
-        out[0] = ui_win_srgb_to_lin(22u);
-        out[1] = ui_win_srgb_to_lin(22u);
-        out[2] = ui_win_srgb_to_lin(24u);
-        out[3] = 1.0f;
+        float d = ui_win_srgb_to_lin(22u);
+        out[0] = d; out[1] = d; out[2] = ui_win_srgb_to_lin(24u); out[3] = 1.0f;
     }
 }
 
@@ -1130,17 +1134,23 @@ static void drop_offscreen_target(UiGpu *g) {
     COM_RELEASE(g->target_tex);
     g->target_state = D3D12_RESOURCE_STATE_COMMON;
     g->target_fresh = false;
+    g->target_theme_light = false;
     g->target_pso_gen = 0uLL;
 }
 
-static bool ensure_offscreen_target(UiGpu *g, uint32_t pw, uint32_t ph) {
-    if (g->target_tex) return true;
+static bool ensure_offscreen_target(UiGpu *g, uint32_t pw, uint32_t ph, bool theme_light) {
+    bool want_light = (g->surf.kind != UI_WIN_SURFACE_DCOMP) && theme_light;
+    if (g->target_tex) {
+        if (g->target_theme_light == want_light) return true;
+        if (g->fence && g->fence_next > 0uLL && !wait_gpu_idle(g)) return false;
+        drop_offscreen_target(g);
+    }
     if (!g->shared || !g->shared->device || pw == 0u || ph == 0u) return false;
     ID3D12Device *dev = g->shared->device;
     D3D12_CLEAR_VALUE cv;
     memset(&cv, 0, sizeof(cv));
     cv.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-    fill_target_clear_rgba(g, cv.Color);
+    fill_target_clear_rgba(g, want_light, cv.Color);
     g->target_tex = create_tex2d(
         dev, pw, ph, DXGI_FORMAT_B8G8R8A8_TYPELESS,
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, &cv
@@ -1152,6 +1162,7 @@ static bool ensure_offscreen_target(UiGpu *g, uint32_t pw, uint32_t ph) {
     rtvd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
     g->target_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
     g->target_fresh = false;
+    g->target_theme_light = want_light;
     g->target_pso_gen = 0uLL;
     ID3D12Device_CreateRenderTargetView(dev, g->target_tex, &rtvd, rtv_cpu(g, RTV_SLOT_HEADLESS));
     if (g->surf.kind == UI_WIN_SURFACE_DCOMP) {
@@ -1247,7 +1258,7 @@ static bool configure_targets(UiGpu *g) {
     g->px_h = 0u;
 
     if (g->headless) {
-        if (!ensure_offscreen_target(g, pw, ph)) return false;
+        if (!ensure_offscreen_target(g, pw, ph, g->theme_light)) return false;
         g->px_w = pw;
         g->px_h = ph;
         return true;
@@ -1324,7 +1335,7 @@ static bool configure_targets(UiGpu *g) {
         }
         ID3D12Device_CreateRenderTargetView(dev, g->sc_bufs[i], &rtvd, rtv_cpu(g, i));
     }
-    if (is_dcomp && !ensure_offscreen_target(g, pw, ph)) {
+    if (is_dcomp && !ensure_offscreen_target(g, pw, ph, g->theme_light)) {
         drop_swapchain_bufs(g);
         return false;
     }
@@ -1673,6 +1684,7 @@ UiGpu *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t heigh
     if (env_is_one("BLOOD_UI_FORCE_WARP")) g->surf.prefer_warp = true;
     ui_gpu_refresh_cleartype();
     g->headless = (!surf || surf->kind == UI_WIN_SURFACE_HEADLESS);
+    g->theme_light = g->surf.theme_light;
     g->width_pt = width_pt > 0u ? width_pt : 1u;
     g->height_pt = height_pt > 0u ? height_pt : 1u;
     g->scale = (isfinite(scale) && scale >= 0.5f) ? scale : 1.0f;
@@ -1740,6 +1752,12 @@ void ui_gpu_destroy(UiGpu *g) {
     free(g->tris);
     free(g->quads);
     free(g);
+}
+
+void ui_gpu_set_theme(UiGpu *g, bool light) {
+    if (!g) return;
+    g->theme_light = light;
+    g->surf.theme_light = light;
 }
 
 bool ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
@@ -2655,7 +2673,7 @@ static void encode_scene_pass(
     const UiLastFrame *f, const UiPsoSet *psos
 ) {
     float clear_rgba[4];
-    fill_target_clear_rgba(g, clear_rgba);
+    fill_target_clear_rgba(g, f->theme_light, clear_rgba);
     ID3D12GraphicsCommandList_OMSetRenderTargets(cmd, 1u, &rtv, FALSE, NULL);
     ID3D12GraphicsCommandList_ClearRenderTargetView(cmd, rtv, clear_rgba, 0u, NULL);
 
@@ -3201,12 +3219,14 @@ uint64_t ui_gpu_render(
     g->icon_run_prefix = 0u;
     if (ic_prefix > run_count) ic_prefix = run_count;
     if (!check_device_ok(g) || !configure_targets(g)) return 0uLL;
+    bool theme_light = g->theme_light;
     bool use_offscreen = g->headless || ((flags & UI_PRESENT_OFFSCREEN) != 0u);
     if (!use_offscreen) {
         wait_frame_latency(g, FRAME_LATENCY_WAIT_MS);
     }
     UiLastFrame *lf = &g->last_frame;
     lf->valid = false;
+    lf->theme_light = theme_light;
     lf->ct_ready = false;
     lf->ct_params = 0u;
 
@@ -3466,7 +3486,7 @@ uint64_t ui_gpu_render(
     // Choose & validate render targets BEFORE consuming dirty atlas rows.
     bool is_dcomp = (g->surf.kind == UI_WIN_SURFACE_DCOMP);
     bool render_to_target = use_offscreen || is_dcomp;
-    if (render_to_target && !ensure_offscreen_target(g, g->px_w, g->px_h)) {
+    if (render_to_target && !ensure_offscreen_target(g, g->px_w, g->px_h, theme_light)) {
         (void)ID3D12GraphicsCommandList_Close(g->cmd);
         return 0uLL;
     }
@@ -3843,7 +3863,7 @@ static bool ensure_offscreen_rendered(UiGpu *g, bool *out_gpu_idle) {
     if (!wait_gpu_idle(g)) return false;
     *out_gpu_idle = true;
     release_ring_psos(g, 0u);
-    if (!ensure_offscreen_target(g, g->px_w, g->px_h)) return false;
+    if (!ensure_offscreen_target(g, g->px_w, g->px_h, g->last_frame.theme_light)) return false;
 
     ID3D12CommandAllocator *alloc = g->allocs[0];
     if (FAILED(ID3D12CommandAllocator_Reset(alloc)) || FAILED(ID3D12GraphicsCommandList_Reset(g->cmd, alloc, NULL))) {
