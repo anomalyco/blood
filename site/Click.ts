@@ -1,9 +1,9 @@
-import {cuedRecently, playPaper, playSfx, sfxAudible, sfxContext} from "./bloodSfx"
+import {cuedRecently, playSfx, sfxAudible, sfxContext} from "./bloodSfx"
 import {air as playAir, noiseBuffer, swell as makeSwell, tone as playTone} from "./SfxVoice"
 
-// Every plain press is the soft paper press from bloodSfx.ts. The Star on GitHub
-// link gets a slightly brighter one.
-const STAR = ".star-link,a[href=\"https://github.com/anomalyco/blood\"]"
+// Every plain press is the soft paper press (bloodSfx.ts). The Star on GitHub link
+// next to the install box gets a slightly brighter one.
+const STAR = ".star-link,.start-github[href=\"https://github.com/anomalyco/blood\"]"
 
 const swell = (ac: AudioContext, peak: number, attack: number, length: number) =>
   makeSwell(ac, ac.destination, ac.currentTime, peak, attack, length)
@@ -12,11 +12,6 @@ const tone = (ac: AudioContext, from: number, to: number, out: AudioNode, length
 const air = (ac: AudioContext, from: number, to: number, q: number, out: AudioNode, length: number) => {
   const buf = noiseBuffer(ac, 1)
   playAir(ac, out, ac.currentTime, from, to, q, length, Math.random()*.4, buf, .02)
-}
-
-/** One plain press. build.ts points the "tab" and "tick" cues here as well. */
-export function click(ac: AudioContext, gain: number) {
-  playPaper(ac, "button", gain)
 }
 
 /** The camera moving through the sky: up when it closes in, down when it backs away. */

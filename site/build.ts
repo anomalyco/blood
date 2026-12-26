@@ -75,9 +75,7 @@ await adapt("bloodSfx.ts",text=>{
   else window.addEventListener("load", idle, { once: true })
 }`)
  if(warmed===text)throw new Error("bloodSfx: warm-up")
- const voiced=warmed.replace("const scale = kind === \"tab\" ? tabGainScale : 1\n  if (scale <= 0.005) return\n  const start","if (kind === \"tab\" || kind === \"tick\") { click(ac, tabGainScale); return }\n  const scale = 1\n  const start")
- if(voiced===warmed)throw new Error("bloodSfx: click")
- return 'import {click} from "./Click"\n'+voiced
+ return warmed
 })
 await cp(work+"/public/audio",out+"/audio",{recursive:true})
 await cp(work+"/public/wasm",out+"/wasm",{recursive:true})
