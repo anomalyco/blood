@@ -1159,6 +1159,151 @@ static bool x11_create_window(LinuxShell *s, xcb_screen_t *scr, uint32_t events,
     return true;
 }
 
+enum { X11_ABOVE_DEFAULT = 0u, X11_ABOVE_OFF = 1u, X11_ABOVE_ON = 2u };
+enum { X11_WITHDRAW_IDLE = 0u, X11_WITHDRAW_PENDING = 1u, X11_WITHDRAW_SHOW_PENDING = 2u };
+#define X11_WITHDRAW_TIMEOUT_NS 250000000uLL
+#define X11_NET_WM_STATE_MAX_ATOMS 256u
+
+static bool x11_seq_at_least(uint32_t seq, uint32_t since) {
+    return ((uint32_t)(seq - since) & 0x80000000u) == 0u;
+}
+
+static void x11_send_net_wm_state(LinuxShell *s, uint32_t action, xcb_atom_t atom) {
+    if (s->xroot == XCB_WINDOW_NONE) return;
+    xcb_client_message_event_t cm;
+    memset(&cm, 0, sizeof(cm));
+    cm.response_type = XCB_CLIENT_MESSAGE;
+    cm.format = 32u;
+    cm.window = s->xwin;
+    cm.type = s->net_state;
+    cm.data.data32[0] = action;
+    cm.data.data32[1] = atom;
+    cm.data.data32[3] = 1u;
+    xcb_send_event(s->xcb, 0, s->xroot,
+                   XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
+                   (const char *)&cm);
+}
+
+static bool x11_want_above(const LinuxShell *s) {
+    if (s->x11_above_mode == X11_ABOVE_ON) return true;
+    if (s->x11_above_mode == X11_ABOVE_OFF) return false;
+    return s->no_key || s->is_overlay || s->is_panel;
+}
+
+static uint32_t x11_write_wm_state_prop(LinuxShell *s, xcb_atom_t states[3]) {
+    if (s->net_state == XCB_ATOM_NONE) return 0u;
+    uint32_t sn = 0u;
+    if (x11_want_above(s) && s->net_above != XCB_ATOM_NONE) states[sn++] = s->net_above;
+    if ((s->no_key || s->is_overlay || s->is_panel) && s->net_sticky != XCB_ATOM_NONE) {
+        states[sn++] = s->net_sticky;
+    }
+    if (s->fullscreen && s->net_full != XCB_ATOM_NONE) states[sn++] = s->net_full;
+    if (sn > 0u) {
+        xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin,
+                            s->net_state, XCB_ATOM_ATOM, 32u, sn, states);
+    } else {
+        xcb_delete_property(s->xcb, s->xwin, s->net_state);
+    }
+    return sn;
+}
+
+static void x11_map_with_state(LinuxShell *s) {
+    xcb_atom_t states[3];
+    uint32_t sn = x11_write_wm_state_prop(s, states);
+    xcb_void_cookie_t mc = xcb_map_window(s->xcb, s->xwin);
+    s->x11_map_seq = (uint32_t)mc.sequence;
+    // Follow the map with one idempotent _NET_WM_STATE_ADD (1) message per atom for managed
+    // windows (covers timeout fallback or WMs applying EWMH state via client messages).
+    if (!(s->no_key || s->is_overlay)) {
+        for (uint32_t i = 0u; i < sn; i++) x11_send_net_wm_state(s, 1u, states[i]);
+    }
+    xcb_flush(s->xcb);
+}
+
+static bool x11_can_sync_wm_state(const LinuxShell *s) {
+    return !s->dead && ui_shell_core_is_visible(&s->core)
+        && s->x11_withdraw_state == X11_WITHDRAW_IDLE;
+}
+
+static void x11_observe_fullscreen(LinuxShell *s, bool full) {
+    // Only a change is news: a notification sent before a fullscreen request repeats the old
+    // state, matching Wayland's acked_full.
+    if (s->x11_acked_full != full) {
+        s->x11_acked_full = full;
+        s->fullscreen = full;
+    }
+}
+
+static void x11_sync_net_wm_state(LinuxShell *s) {
+    if (!s->xcb || !s->xwin || s->net_state == XCB_ATOM_NONE || s->net_full == XCB_ATOM_NONE) {
+        return;
+    }
+    xcb_get_property_reply_t *r = xcb_get_property_reply(
+        s->xcb, xcb_get_property(s->xcb, 0, s->xwin, s->net_state,
+                                 XCB_ATOM_ATOM, 0u, X11_NET_WM_STATE_MAX_ATOMS), NULL);
+    if (!r) {
+        if (xcb_connection_has_error(s->xcb)) shell_die(s);
+        return;
+    }
+    if (r->type == XCB_ATOM_NONE) {
+        free(r);
+        x11_observe_fullscreen(s, false);
+        return;
+    }
+    if (r->type == XCB_ATOM_ATOM && r->format == 32u
+        && r->value_len <= r->length && r->value_len <= X11_NET_WM_STATE_MAX_ATOMS) {
+        const uint8_t *raw = (const uint8_t *)xcb_get_property_value(r);
+        if (r->value_len == 0u || raw) {
+            bool found = false;
+            for (uint32_t i = 0u; i < r->value_len; i++) {
+                xcb_atom_t atom = XCB_ATOM_NONE;
+                memcpy(&atom, raw + (size_t)i * sizeof(atom), sizeof(atom));
+                if (atom == s->net_full) {
+                    found = true;
+                    break;
+                }
+            }
+            if (found || r->bytes_after == 0u) x11_observe_fullscreen(s, found);
+        }
+    }
+    free(r);
+}
+
+static bool x11_wm_state_withdrawn(LinuxShell *s) {
+    xcb_get_property_reply_t *r = xcb_get_property_reply(
+        s->xcb, xcb_get_property(s->xcb, 0, s->xwin, s->wm_state,
+                                 XCB_GET_PROPERTY_TYPE_ANY, 0u, 2u), NULL);
+    if (!r) {
+        if (xcb_connection_has_error(s->xcb)) {
+            s->x11_withdraw_state = X11_WITHDRAW_IDLE;
+            s->x11_withdraw_deadline_ns = 0uLL;
+            shell_die(s);
+        }
+        return false;
+    }
+    bool done = (r->type == XCB_ATOM_NONE);
+    if (!done && r->type == s->wm_state && r->format == 32u
+        && r->length >= 1u && r->value_len >= 1u) {
+        const void *val = xcb_get_property_value(r);
+        if (val) {
+            uint32_t st = 0u;
+            memcpy(&st, val, sizeof(st));
+            done = (st == 0u); // ICCCM 4.1.3.1 WithdrawnState
+        }
+    }
+    free(r);
+    return done;
+}
+
+static void x11_finish_withdraw(LinuxShell *s) {
+    bool want_show = (s->x11_withdraw_state == X11_WITHDRAW_SHOW_PENDING);
+    s->x11_withdraw_state = X11_WITHDRAW_IDLE;
+    s->x11_withdraw_deadline_ns = 0uLL;
+    if (want_show && !s->dead && s->xcb && s->xwin && ui_shell_core_is_visible(&s->core)) {
+        x11_map_with_state(s);
+    }
+}
+
 UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     int screen_num = 0;
     s->xcb = xcb_connect(NULL, &screen_num);
@@ -1212,6 +1357,7 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     s->net_full = intern(s->xcb, "_NET_WM_STATE_FULLSCREEN");
     s->net_above = intern(s->xcb, "_NET_WM_STATE_ABOVE");
     s->net_workarea = intern(s->xcb, "_NET_WORKAREA");
+    s->wm_state = intern(s->xcb, "WM_STATE");
     X11ClipState *cs = x11_clip_acquire(s);
     if (cs) {
         cs->atom_clipboard = intern(s->xcb, "CLIPBOARD");
@@ -1235,15 +1381,15 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
                 xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin, wm_type, XCB_ATOM_ATOM, 32, 1, &kind_atom);
             }
         }
-        xcb_atom_t states[2] = { s->net_above, intern(s->xcb, "_NET_WM_STATE_STICKY") };
-        uint32_t sn = 0;
-        for (uint32_t i = 0; i < 2; i++) if (states[i] != XCB_ATOM_NONE) states[sn++] = states[i];
-        if (s->net_state != XCB_ATOM_NONE && sn > 0) {
-            xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin, s->net_state, XCB_ATOM_ATOM, 32, sn, states);
-        }
+        s->net_sticky = intern(s->xcb, "_NET_WM_STATE_STICKY");
+        xcb_atom_t states[3];
+        (void)x11_write_wm_state_prop(s, states);
     }
     x11_set_identity(s);
-    if (ui_shell_core_is_visible(&s->core)) xcb_map_window(s->xcb, s->xwin);
+    if (ui_shell_core_is_visible(&s->core)) {
+        xcb_void_cookie_t mc = xcb_map_window(s->xcb, s->xwin);
+        s->x11_map_seq = (uint32_t)mc.sequence;
+    }
     xcb_flush(s->xcb);
     UiSurface sd = { .kind = UI_SURFACE_XCB, .display = s->xcb, .xcb_window = s->xwin };
     s->gpu = ui_gpu_create(&sd, s->w_pt, s->h_pt, s->scale);
@@ -1405,13 +1551,36 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                        && pn->window == s->xroot && pn->atom == s->xkb_rules_names
                        && pn->state == XCB_PROPERTY_NEW_VALUE) {
                 x11_load_xkb_keymap(s, false);
+            } else if (s->x11_withdraw_state != X11_WITHDRAW_IDLE && !synthetic
+                       && s->wm_state != XCB_ATOM_NONE
+                       && pn->window == s->xwin && pn->atom == s->wm_state
+                       && x11_seq_at_least(ev->full_sequence, s->x11_withdraw_seq)) {
+                if (pn->state == XCB_PROPERTY_DELETE
+                    || (pn->state == XCB_PROPERTY_NEW_VALUE && x11_wm_state_withdrawn(s))) {
+                    x11_finish_withdraw(s);
+                }
+            } else if (!synthetic && s->x11_mapped && x11_can_sync_wm_state(s)
+                       && s->net_state != XCB_ATOM_NONE && s->net_full != XCB_ATOM_NONE
+                       && pn->window == s->xwin && pn->atom == s->net_state) {
+                if (pn->state == XCB_PROPERTY_DELETE) {
+                    x11_observe_fullscreen(s, false);
+                } else if (pn->state == XCB_PROPERTY_NEW_VALUE) {
+                    x11_sync_net_wm_state(s);
+                }
             }
         } else if (type == XCB_EXPOSE) {
             const xcb_expose_event_t *ex = (const xcb_expose_event_t *)ev;
             if (ex->window == s->xwin && ex->count == 0u) exposed = true;
         } else if (type == XCB_MAP_NOTIFY) {
             const xcb_map_notify_event_t *mn = (const xcb_map_notify_event_t *)ev;
-            if (mn->window == s->xwin) exposed = true;
+            if (mn->window == s->xwin) {
+                exposed = true;
+                if (!synthetic && x11_can_sync_wm_state(s)
+                    && (s->x11_mapped || x11_seq_at_least(ev->full_sequence, s->x11_map_seq))) {
+                    s->x11_mapped = true;
+                    x11_sync_net_wm_state(s);
+                }
+            }
         } else if (s->x11_xkb_ev != 0u && type == s->x11_xkb_ev && !s->no_key) {
             // XKB MapNotify/NewKeyboardNotify carry only the changed range, not the keysym payload
             // at send time: refresh immediately so persistent remaps, layout switches, and delayed
@@ -1460,6 +1629,11 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
             }
         }
         free(ev);
+        if (s->dead) break;
+    }
+    if (s->x11_withdraw_state == X11_WITHDRAW_SHOW_PENDING && !s->dead
+        && mono_ns() >= s->x11_withdraw_deadline_ns) {
+        x11_finish_withdraw(s);
     }
     if (exposed) ui_linux_request_repaint(s);
 }
@@ -1652,10 +1826,23 @@ UI_LINUX_INTERNAL void teardown_x11(LinuxShell *s) {
     memset(s->x11_cursors, 0, sizeof(s->x11_cursors));
     s->x11_cursor_font = (xcb_font_t)XCB_NONE;
     s->x11_cursor_font_failed = false;
+    s->wm_state = XCB_ATOM_NONE;
+    s->net_sticky = XCB_ATOM_NONE;
+    s->x11_withdraw_deadline_ns = 0uLL;
+    s->x11_withdraw_seq = 0u;
+    s->x11_map_seq = 0u;
+    s->x11_above_mode = X11_ABOVE_DEFAULT;
+    s->x11_withdraw_state = X11_WITHDRAW_IDLE;
+    s->x11_mapped = false;
+    s->x11_acked_full = false;
     if (s->kind == UI_SURFACE_XCB) s->cur_kind = UI_CURSOR_DEFAULT;
 }
 
 UI_LINUX_INTERNAL void x11_wait(LinuxShell *s, uint64_t host, int timeout) {
+    if (s->x11_withdraw_state == X11_WITHDRAW_SHOW_PENDING) {
+        int rem = ms_until(s->x11_withdraw_deadline_ns, mono_ns());
+        if (timeout < 0 || rem < timeout) timeout = rem;
+    }
     struct pollfd display = { .fd = xcb_get_file_descriptor(s->xcb), .events = POLLIN };
     // A closed X server hangs its connection up and never sends another event.
     if (ui_linux_poll_fds(s, host, &display, timeout) > 0 &&
@@ -1663,25 +1850,63 @@ UI_LINUX_INTERNAL void x11_wait(LinuxShell *s, uint64_t host, int timeout) {
 }
 
 UI_LINUX_INTERNAL void x11_set_visible(LinuxShell *s) {
-    if (!ui_shell_core_is_visible(&s->core)) xcb_unmap_window(s->xcb, s->xwin);
-    else xcb_map_window(s->xcb, s->xwin);
-    xcb_flush(s->xcb);
+    if (!s || s->dead || !s->xcb || !s->xwin) return;
+    bool managed = !(s->no_key || s->is_overlay);
+    if (!ui_shell_core_is_visible(&s->core)) {
+        s->x11_mapped = false;
+        s->x11_acked_full = false;
+        if (managed && s->x11_withdraw_state != X11_WITHDRAW_IDLE) {
+            // Already withdrawing: cancel any deferred remap without resending unmap.
+            s->x11_withdraw_state = X11_WITHDRAW_PENDING;
+            s->x11_withdraw_deadline_ns = 0uLL;
+            return;
+        }
+        xcb_void_cookie_t uc = xcb_unmap_window(s->xcb, s->xwin);
+        // ICCCM 4.1.4: withdraw via synthetic UnmapNotify so an already-iconified window leaves
+        // IconicState instead of treating UnmapWindow as a no-op.
+        if (managed && s->xroot != XCB_WINDOW_NONE) {
+            union { xcb_unmap_notify_event_t un; char raw[32]; } ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.un.response_type = XCB_UNMAP_NOTIFY;
+            ev.un.event = s->xroot;
+            ev.un.window = s->xwin;
+            xcb_send_event(s->xcb, 0, s->xroot,
+                           XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT
+                           | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
+                           ev.raw);
+            if (s->wm_state != XCB_ATOM_NONE) {
+                s->x11_withdraw_state = X11_WITHDRAW_PENDING;
+                s->x11_withdraw_seq = (uint32_t)uc.sequence;
+                s->x11_withdraw_deadline_ns = 0uLL;
+            }
+        }
+        xcb_flush(s->xcb);
+        return;
+    }
+    if (managed && s->x11_withdraw_state != X11_WITHDRAW_IDLE) {
+        // ICCCM 4.1.4: wait until the WM deletes WM_STATE or sets WithdrawnState before
+        // rewriting _NET_WM_STATE and remapping; probe once in case it already finished.
+        if (s->wm_state == XCB_ATOM_NONE || x11_wm_state_withdrawn(s)) {
+            s->x11_withdraw_state = X11_WITHDRAW_SHOW_PENDING;
+            x11_finish_withdraw(s);
+        } else if (!s->dead) {
+            if (s->x11_withdraw_state == X11_WITHDRAW_PENDING) {
+                s->x11_withdraw_state = X11_WITHDRAW_SHOW_PENDING;
+                s->x11_withdraw_deadline_ns = mono_ns() + X11_WITHDRAW_TIMEOUT_NS;
+            } else if (mono_ns() >= s->x11_withdraw_deadline_ns) {
+                x11_finish_withdraw(s);
+            }
+        }
+        return;
+    }
+    x11_map_with_state(s);
 }
 
 UI_LINUX_INTERNAL uint64_t x11_set_window_level(LinuxShell *s, uint64_t level) {
     if (!s->xcb || s->net_state == XCB_ATOM_NONE || s->net_above == XCB_ATOM_NONE) return 0u;
-    xcb_client_message_event_t cm;
-    memset(&cm, 0, sizeof(cm));
-    cm.response_type = XCB_CLIENT_MESSAGE;
-    cm.format = 32;
-    cm.window = s->xwin;
-    cm.type = s->net_state;
-    cm.data.data32[0] = level >= UI_WINDOW_LEVEL_FLOATING ? 1u : 0u;
-    cm.data.data32[1] = s->net_above;
-    cm.data.data32[3] = 1u;
-    xcb_send_event(s->xcb, 0, s->xroot,
-                   XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
-                   (const char *)&cm);
+    bool above = level >= UI_WINDOW_LEVEL_FLOATING;
+    s->x11_above_mode = above ? X11_ABOVE_ON : X11_ABOVE_OFF;
+    x11_send_net_wm_state(s, above ? 1u : 0u, s->net_above);
     xcb_flush(s->xcb);
     return 1u;
 }
@@ -1699,22 +1924,17 @@ UI_LINUX_INTERNAL void x11_set_title(LinuxShell *s) {
 }
 
 UI_LINUX_INTERNAL uint64_t x11_toggle_fullscreen(LinuxShell *s) {
-    if (!s->xcb) return 0;
-    // _NET_WM_STATE_TOGGLE (2) of the fullscreen state, sent to the root as the EWMH asks.
-    xcb_client_message_event_t cm;
-    memset(&cm, 0, sizeof(cm));
-    cm.response_type = XCB_CLIENT_MESSAGE;
-    cm.format = 32;
-    cm.window = s->xwin;
-    cm.type = s->net_state;
-    cm.data.data32[0] = 2;
-    cm.data.data32[1] = s->net_full;
-    cm.data.data32[3] = 1;
-    xcb_send_event(s->xcb, 0, s->xroot,
-                   XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
-                   (const char *)&cm);
-    xcb_flush(s->xcb);
-    s->fullscreen = !s->fullscreen;
+    if (!s->xcb || s->dead) return 0;
+    // A mapped window leaves its last WM-observed state so a refused request can be retried,
+    // matching Wayland; a hidden, withdrawing, or pre-map window flips the desired state.
+    // Explicit _NET_WM_STATE_ADD (1) / _NET_WM_STATE_REMOVE (0) avoids inverting on races.
+    bool can_send = x11_can_sync_wm_state(s)
+        && s->net_state != XCB_ATOM_NONE && s->net_full != XCB_ATOM_NONE;
+    s->fullscreen = (s->x11_mapped && can_send) ? !s->x11_acked_full : !s->fullscreen;
+    if (can_send) {
+        x11_send_net_wm_state(s, s->fullscreen ? 1u : 0u, s->net_full);
+        xcb_flush(s->xcb);
+    }
     return 1;
 }
 
