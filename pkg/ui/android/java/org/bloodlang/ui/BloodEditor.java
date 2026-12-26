@@ -55,7 +55,8 @@ final class BloodEditor extends EditText {
     private static final int ACTION_SMOOTH_IME_STEP = 0x00800000;
     private static final int ACTION_HIDE_PAINT = 0x00400000;
     private static final int ACTION_IME_FOLLOW = 0x00200000;
-    private static final int ACTION_MASK = 0x001fffff;
+    private static final int ACTION_BG_RGB = 0x00100000;
+    private static final int ACTION_MASK = 0x000fffff;
     private static final int IME_FOLLOW_NONE = 0;
     private static final int IME_FOLLOW_DRIVE = 1;
     private static final int IME_FOLLOW_FINISH_HIDDEN = 2;
@@ -135,7 +136,7 @@ final class BloodEditor extends EditText {
     private float density;
     private int lastHeight;
     private int lastFace;
-    private int lastCaret;
+    private int lastCaret, bgColor;
     private float lastSize, lastLine;
     private final ArrayList<Object> ownedSpans = new ArrayList<>();
     private byte[] lastSpans = EMPTY_SPANS;
@@ -316,6 +317,17 @@ final class BloodEditor extends EditText {
     @Override protected void onDraw(Canvas canvas) {
         if (holdIme || imeSuspended || hidePaint) return;
         int sy = getScrollY();
+        if (bgColor != 0) {
+            // Fill only the resting text rect so the scrollable topInsetPx band
+            // never covers the panel border or chips above the field.
+            int sx = getScrollX(), w = getWidth(), h = getHeight();
+            if (w > 0 && h > topInsetPx) {
+                int save = canvas.save();
+                canvas.clipRect(sx, sy + topInsetPx, sx + w, sy + h);
+                canvas.drawColor(bgColor);
+                canvas.restoreToCount(save);
+            }
+        }
         Layout layout = getLayout();
         if (topInsetPx > 0 && sy > 0 && layout != null && kind == 1) {
             // TextView clips scrolled text at extendedPaddingTop; split cleanly at that seam
@@ -1064,7 +1076,7 @@ final class BloodEditor extends EditText {
 
     void commitImeMove(boolean moving) {
         if (moving) {
-            if (imeSuspended) return;
+            if (!imeSuspendWanted || imeSuspended) return;
             if (activeActionMode != null) {
                 activeActionMode.finish();
                 activeActionMode = null;
@@ -1208,6 +1220,7 @@ final class BloodEditor extends EditText {
                 topInsetPx = 0;
                 setPadding(0, 0, 0, 0);
             }
+            bgColor = 0;
             ownedSpans.clear();
             lastSpans = EMPTY_SPANS;
             lastSpanText = null;
@@ -1235,7 +1248,8 @@ final class BloodEditor extends EditText {
         int keyboard = data.getInt(), actionWord = data.getInt();
         boolean hasTopInset = (actionWord & ACTION_TOP_INSET) != 0;
         boolean hasImeFollow = (actionWord & ACTION_IME_FOLLOW) != 0;
-        int tailBytes = (hasTopInset ? 4 : 0) + (hasImeFollow ? 4 : 0);
+        boolean hasBgRgb = (actionWord & ACTION_BG_RGB) != 0;
+        int tailBytes = (hasTopInset ? 4 : 0) + (hasImeFollow ? 4 : 0) + (hasBgRgb ? 4 : 0);
         if (bytes.length < HEADER_BYTES + tailBytes) {
             hideImeWhileHeld = false;
             owner.cancelImeFollow();
@@ -1269,7 +1283,9 @@ final class BloodEditor extends EditText {
                     imeFollowMode = rawMode;
                 }
             }
+            tailAt += 4;
         }
+        int nextBgColor = hasBgRgb ? (data.getInt(tailAt) | 0xff000000) : 0;
         int viewY = y - nextTopInset;
         int viewH = h + nextTopInset;
         int left = clipX - x, top = clipY - viewY;
@@ -1333,6 +1349,10 @@ final class BloodEditor extends EditText {
             hideImeWhileHeld = false;
             owner.cancelImeFollow();
             return;
+        }
+        if (bgColor != nextBgColor) {
+            bgColor = nextBgColor;
+            invalidate();
         }
         int spanBytes = spanCount * SPAN_BYTES;
         int valueStart = HEADER_BYTES + length;
