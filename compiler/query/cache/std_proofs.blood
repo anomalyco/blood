@@ -520,6 +520,155 @@ pub fn StdSource.certify(s: StdSource, move owner: blood.store_v2.Session, reque
     std.sys.Fs.write_durable("${s.dir}/std.proof", body, std.os.SyncMode.Stable) ?? fail QueryFault.Cache(.Storage)
 }
 
+/// True when `request`'s sole durable package is a `.Std`-trusted `"std"` with
+/// pinned metadata, so every certified library task evaluates under `QtScope.StdOnly`
+/// (`qt_scope_of`) and cannot observe non-`"std"` members of `OpenDot`, `TraitHelper`,
+/// or `Method` candidate buckets (`qt_method_bucket_for`, `qt_trait_helpers`).
+priv fn std_request_is_std_only(request: QueryRequest) -> bool {
+    if request.durable.len() != 1 || request.durable[0] != "std" { return false }
+    let .Some(raw) = request.parameters.get_view(pkg_meta_key("std")) else { return false }
+    let meta = decode_answer<blood.PkgMeta>(raw.view_of()) ?? return false
+    meta.trust is .Std
+}
+
+priv fn std_fetch_member_pair(
+    mut owner: blood.store_v2.Session,
+    fence: blood_core.PublishFence,
+    id: blood_core.DefId,
+) -> Option<(blood_core.DefName, blood_core.DefContent)> needs { std.sys.Fs } {
+    let bval = fetch_input(mut owner, fence, blood.store_v2.member(id, .Binding)) ?? return .None
+    let name = decode_answer<blood_core.DefName>(bval.bytes ?? return .None) ?? return .None
+    let fval = fetch_input(mut owner, fence, blood.store_v2.member(id, .Form)) ?? return .None
+    let content = decode_answer<blood_core.DefContent>(fval.bytes ?? return .None) ?? return .None
+    .Some((move name, move content))
+}
+
+priv fn std_impl_head_at(
+    mut owner: blood.store_v2.Session,
+    fence: blood_core.PublishFence,
+    d: blood.Def,
+    self_type: std.meta.Ty,
+) -> Option<ImplHead> needs { std.sys.Fs } {
+    if self_type.id >= d.types.len() { return .None }
+    let ty = d.types[self_type.id]
+    if ty is .Named { def, .. } {
+        let lin = method_ref(d, def) ?? return .None
+        let (oname, ocontent) = std_fetch_member_pair(mut owner, fence, as_id(lin))?
+        let om = decode_form(move oname, ocontent) ?? return .None
+        let ofirst = om.form.canon.get_cloned(0) ?? return .None
+        let .Some(otag) = blood.codec.def_tag_of(ofirst) else { return .None }
+        let od = blood.ingest.hydrate_slot_def(om.form, om.targets) ?? return .None
+        if def_origin_for_tag(om.name, otag, od) is .Some(origin) {
+            return .Some(ImplHead.from_origin(origin))
+        }
+        return .None
+    }
+    .Some(ImplHead.written(ty) ?? .Wildcard)
+}
+
+priv fn std_fn_matches_scoped_bucket(
+    name: blood_core.DefName, bucket_id: blood_core.ContentDigest,
+) -> bool {
+    let .Some((owner_ns, member)) = split_member(display_name(name)) else { return false }
+    if CandidateBucket.id(.TraitHelper { op: member.clone() }) == bucket_id { return true }
+    if blood.resolve.dot_owner_class(owner_ns) is .Builtin { head } {
+        return builtin_companion_buckets(head, member).contains(bucket_id)
+    }
+    false
+}
+
+/// True when `bucket_id` hashes to a `.StdOnly`-invisible bucket (`OpenDot`,
+/// `TraitHelper`, or `Method`) contributed by `(name, content)`. Unfiltered buckets
+/// (`Impl`, `ImplFamily`, `CExport`, `PubMember`) are never matched.
+priv fn std_member_matches_scoped_bucket(
+    mut owner: blood.store_v2.Session,
+    fence: blood_core.PublishFence,
+    move name: blood_core.DefName,
+    content: blood_core.DefContent,
+    bucket_id: blood_core.ContentDigest,
+) -> bool needs { std.sys.Fs } {
+    let m = decode_form(move name, content) ?? return false
+    let first = m.form.canon.get_cloned(0) ?? return false
+    let .Some(tag) = blood.codec.def_tag_of(first) else { return false }
+    match tag {
+        .Trait => {
+            let d = blood.ingest.hydrate_slot_def(m.form, m.targets) ?? return false
+            let .Trait { ops, .. } = d.kind else { return false }
+            ops.any({ op => CandidateBucket.id(.OpenDot { op: op.name.clone() }) == bucket_id })
+        }
+        .Fn => std_fn_matches_scoped_bucket(m.name, bucket_id)
+        .Impl => {
+            let d = blood.ingest.hydrate_slot_def(m.form, m.targets) ?? return false
+            let .Impl { target, self_type, ops, derive_site, .. } = d.kind else { return false }
+            if derive_site is .Some(site) {
+                if blood.ingest.parse_companion_derive_site(site) is .Some(comp) {
+                    if comp.kind is .Fn {
+                        return std_fn_matches_scoped_bucket(m.name, bucket_id)
+                    }
+                    return false
+                }
+            }
+            let head = std_impl_head_at(mut owner, fence, d, self_type) ?? return false
+            let hd = qt_head_digest(head)
+            if ops.any({ op => method_bucket(op.name, hd).id() == bucket_id }) {
+                return true
+            }
+            let tlin = method_ref(d, target) ?? return false
+            let (tname, tcontent) = std_fetch_member_pair(mut owner, fence, as_id(tlin))
+                ?? return false
+            let tm = decode_form(move tname, tcontent) ?? return false
+            let td = blood.ingest.hydrate_slot_def(tm.form, tm.targets) ?? return false
+            let .Trait { ops: tops, .. } = td.kind else { return false }
+            tops.any({ op => method_bucket(op.name, hd).id() == bucket_id })
+        }
+        _ => false
+    }
+}
+
+/// Fail-closed check that a guarded semantic `.Candidates` bucket `key` changed only
+/// for `OpenDot`, `TraitHelper`, or `Method` entries outside `"std"` / `.Std` trust
+/// (callers must have already verified no `LIBRARY_WRITER` or durable member changed).
+priv fn std_guarded_bucket_invisible(
+    mut owner: blood.store_v2.Session,
+    fence: blood_core.PublishFence,
+    request: QueryRequest,
+    key: blood_core.InputKey,
+) -> bool needs { std.sys.Fs } {
+    if !std_request_is_std_only(request) { return false }
+    let .Bucket(bucket_id) = key.subject else { return false }
+    if !(key.kind is .Candidates) || obs_bucket_arg_kind(key.argument) != 2 { return false }
+    let cell = fetch_input(mut owner, fence, key) ?? return false
+    let bytes = cell.bytes ?? return false
+    let ids = decode_answer<Vec<blood_core.DefId>>(bytes.view_of()) ?? return false
+    if ids.len() == 0 { return false }
+    let identified = false
+    for id in ids {
+        if id.hi == LIBRARY_WRITER { continue }
+        let (name, content) = std_fetch_member_pair(mut owner, fence, id) ?? return false
+        if name.pkg == "std" { return false }
+        let .Ok(trust) = (try form_trust(content.form.view_of())) else { return false }
+        if trust is .Std { return false }
+        if !identified {
+            identified = std_member_matches_scoped_bucket(
+                mut owner, fence, move name, content, bucket_id,
+            )
+        }
+    }
+    if !identified {
+        for id in ids {
+            if id.hi != LIBRARY_WRITER { continue }
+            let (name, content) = std_fetch_member_pair(mut owner, fence, id) ?? return false
+            if std_member_matches_scoped_bucket(
+                mut owner, fence, move name, content, bucket_id,
+            ) {
+                identified = true
+                break
+            }
+        }
+    }
+    identified
+}
+
 priv fn seed_std_prepare(
     mut ordinals: OrdinalInterner, mut owner: blood.store_v2.Session, fence: blood_core.PublishFence,
     request: QueryRequest, source: StdSource, summary_digest: blood_core.ContentDigest,
@@ -527,6 +676,7 @@ priv fn seed_std_prepare(
 ) -> Option<Vec<blood_core.Product>> needs { std.sys.Fs } {
     let roots: Vec<blood_core.Product> = []
     let seen = Set.new<blood_core.Product>()
+    let guarded_buckets: Vec<blood_core.InputKey> = []
     for key in delta.touched {
         if key.subject is .Member(id) {
             if id.hi == LIBRARY_WRITER { return .None }
@@ -537,7 +687,13 @@ priv fn seed_std_prepare(
             }
             if request.scope is .Default(_) { seed_key(mut roots, mut seen, key) }
         }
-        if key.kind is .Candidates && (ordinals.find(.Guard(key)) ?? 1) != 0 { return .None }
+        if key.kind is .Candidates {
+            let ord = ordinals.find(.Guard(key)) ?? return .None
+            if ord != 0 { guarded_buckets.push(key) }
+        }
+    }
+    for key in guarded_buckets {
+        if !std_guarded_bucket_invisible(mut owner, fence, request, key) { return .None }
     }
     if request.scope is .Roots(wanted) { roots = wanted.clone() }
     for root in roots { let _ = ordinals.task(root) ?? return .None }
