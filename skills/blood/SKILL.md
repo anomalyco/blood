@@ -5,7 +5,7 @@ description: Write, test and ship Blood code, or work on the Blood compiler. Use
 
 # Blood
 
-Store-backed `.blood` language (store in the user cache; `--db DIR` / `$BLOOD_DB`). Verdicts auto-sync disk edits on the default branch unless `--frozen`.
+Store-backed `.blood` language (store in the user cache; `--db DIR` / `$BLOOD_DB`). Verdicts auto-sync disk edits on the default branch unless `--read-only-store`.
 
 - **Inner loop:** edit, run `blood test` (skip `check`/`lint`; checks selected tests & what they reach; may skip untested `main()`).
 - **Finish gate (once at end):** `blood check` + `blood lint` (plus `blood build` for binaries).
@@ -144,7 +144,7 @@ No stutter (`csv.parse`), `Owner.Companion`, `Error`/`Owner.Error`/`FooError`, `
 | Build and measure | `build [ENTRY] [-o OUT] [--dev] [--emit exe\|dylib\|cdylib\|staticlib\|ir] [--target TRIPLE]` / `build --std-store DIR` / `run [--dev \| --release] [--symbols] [--target TRIPLE] [ENTRY \| FILE.blood] [-- ARGS...]` / `bench [-k SUBSTR] [--compare REF]` / `profile ENTRY [--alloc] [--heap-live] [--compare TAG\|PATH]` |
 | Packages, cache and toolchains | `pkg add\|remove\|update\|lock\|fetch\|why\|info` / `cache prune [--max-gb N] [--dry-run]` / `toolchain install <ver>\|list\|default <ver>\|use <ver>` / `update [--check] [--offline]` / `daemon start\|stop\|status\|serve [--stdio]` / `lsp` |
 
-Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-color`, `--format=tty|compact|json`, `--frozen`, `--self-profile[-json]`, `--self-profile-trace`, `--all-errors`. `BLOOD_DAEMON=1` opts into resident daemon (`check`/`build`).
+Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-color`, `--format=tty|compact|json`, `--frozen` (locked/offline), `--read-only-store`, `--self-profile[-json]`, `--self-profile-trace`, `--all-errors`. `BLOOD_DAEMON=1` opts into resident daemon (`check`/`build`).
 
 ## Install
 

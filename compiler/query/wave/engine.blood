@@ -15,6 +15,7 @@ pub struct PinnedQuery {
     priv index_kind: IndexKind = .BranchGreen
     priv cache_reusable: bool = false
     priv released: bool = false
+    priv opened_ban: Option<BanFence> = .None
 }
 
 /// Releases all active read-only pack mappings held by `r`'s cache.
@@ -445,6 +446,7 @@ priv fn run_query_resident<S: blood_core.Stage<WaveRecorder> + std.Copy>(
     let cache_reusable = false
     let (wave, result) = try {
         let opened = cache.opened
+        let was_ancestor = cache.ancestor
         cache.pin = pin
         let base: Option<blood_core.SnapshotId> = if cache.parent is .Some(seal) { .Some(seal.pin.fence.head) } else { .None }
         let view = try { pin_delta(mut owner, base)? } catch {
@@ -476,6 +478,23 @@ priv fn run_query_resident<S: blood_core.Stage<WaveRecorder> + std.Copy>(
             borrowed = false
             reused_cache = false
             view = pin_delta(mut owner, .None)?
+        }
+        // If an attached ancestor bailed out (unavailable delta, library change, or wide delta)
+        // while already at `parent`, retry borrowing the exact-head workspace seal (empty delta)
+        // so front-end proofs still reuse instead of dropping straight to a cold rebuild.
+        if was_ancestor && at_owner && cache.parent is .None && parent_stamp is .Some(parent) {
+            let attach_req = if publication is .ReadOnly { request.clone() }
+                else { QueryRequest { catalog: .None, ..request.clone() } }
+            let retry = borrow_workspace(parent, request, attach_req, publication, opened, true)
+            if move retry is .Some(ws) {
+                let lib_changed = cache.stats.library_changed
+                cache.close()
+                cache = move ws
+                cache.pin = pin
+                cache.stats.library_changed = lib_changed
+                borrowed = true
+                view = pin_delta(mut owner, .Some(parent.fence.head))?
+            }
         }
         cache.opened = opened
         let reduced = seed_std(mut cache, mut owner, request)
@@ -616,6 +635,7 @@ priv fn run_query_resident<S: blood_core.Stage<WaveRecorder> + std.Copy>(
     let reader = PinnedQuery {
         owner, cache, wave, scope: request.scope.clone(), coverage: seal_coverage(request),
         store_dir, cache_dir: request.cache_dir.clone(), index_kind: request.index, cache_reusable,
+        opened_ban: .Some(request.ban),
     }
     Evaluation { result, reader }
 }
@@ -723,13 +743,35 @@ priv fn borrow_workspace(parent: CacheStamp, request: QueryRequest, attach_req: 
     .Some(move attached)
 }
 
+/// Whether `ws_dir` holds an unmixed, verified workspace seal at `parent` matching `attach_req`
+/// (exact or bare `CloseTarget` with the same `triple` and `runtime`). Callers must already be at
+/// `parent` (`at_owner`); the seal records that the workspace's front-end phases checked clean
+/// there; front-end phases read only the triple and runtime keys kept equal by the bare match.
+priv fn workspace_certifies_parent(
+    parent: CacheStamp,
+    ws_dir: str,
+    attach_req: QueryRequest,
+    prior_library: u32,
+) -> bool needs { std.sys.Fs } {
+    if ws_dir == attach_req.cache_dir { return false }
+    let .Some(ws_seal) = (try read_seal(ws_dir)).ok() else { return false }
+    if ws_seal.mixed || ws_seal.unverified_roots { return false }
+    if !admits_parent(ws_seal, parent, attach_req) { return false }
+    match workspace_borrow_match(ws_seal.coverage, attach_req, .AllowBare) {
+        .All => true
+        // A `.Default(durable)` seal omits `durable` roots; `library_changed` drops the ancestor
+        // if any durable member moved, provided the ancestor recorded the library tier.
+        .SkipLibrary => attach_req.durable.len() == 0 || prior_library != 0
+        .None => false
+    }
+}
+
 /// Prefer the exact-head workspace seal over a stale generation-N selected ancestor for
 /// `.Access`-only scoped checks so generation advances reuse the workspace seal directly;
 /// non-access roots (such as builds) keep the ancestor-first order to preserve target memos.
 priv fn attach_selected_parent(mut owner: blood.store_v2.Session, before: blood_core.PublishFence, parent: CacheStamp, request: QueryRequest, attach_req: QueryRequest, at_owner: bool, publication: Publication, opened: Option<QueryIndex>, mut borrowed: bool) -> Option<Cache> needs { std.sys.Fs } {
-    // Cross-root facts reuse over a non-empty delta stays `.ReadOnly` until demand-only
-    // `.WhenClean` skipping lands; otherwise `wave_roots` would schedule unvisited cached readers
-    // of touched inputs and could surface out-of-scope diagnostics that a cold run omits.
+    // At-parent cross-root reuse stays `.ReadOnly` on a staged delta; otherwise `wave_roots` would
+    // schedule unvisited cached readers of touched inputs and surface out-of-scope diagnostics.
     let allow_cross_root = !(publication is .WhenClean) || at_owner
     let prefer_borrow = access_only_roots(request.scope)
     if prefer_borrow {
@@ -744,8 +786,14 @@ priv fn attach_selected_parent(mut owner: blood.store_v2.Session, before: blood_
             .None => ()
         }
     }
-    if opened is .Some(prior) && request.borrow_dir is .Some(_) {
-        match open_ancestor_cache(mut owner, before, request, prior, publication is .ReadOnly) {
+    if opened is .Some(prior) && request.borrow_dir is .Some(ws_dir) {
+        // An older ancestor has a non-empty delta, so `.WhenClean` cross-root reuse is allowed
+        // only at `parent` when `ws_dir` holds a clean workspace seal certifying `parent`.
+        let needs_cross_root = prior.mixed || prior.coverage != seal_coverage(request)
+        let ancestor_cross_root = publication is .ReadOnly ||
+            (at_owner && needs_cross_root &&
+                workspace_certifies_parent(parent, ws_dir, attach_req, prior.library))
+        match open_ancestor_cache(mut owner, before, request, prior, ancestor_cross_root) {
             .Some(attached) => { attached.opened = opened; return .Some(move attached) }
             .None => ()
         }
@@ -810,10 +858,11 @@ priv fn std_proof_parent_ok(request: QueryRequest, seal: QueryIndex) -> bool {
 /// `request.index is .BranchGreen` (via `open_or_reuse_cache` or `borrow_candidate` -> `read_seal`).
 /// Cross-root facts reuse on a `.WhenClean` wave passes only `at_owner` requests (empty delta against
 /// `parent`), so `wave_roots` does not wake unrelated cached readers; non-empty-delta cross-root
-/// reuse stays `.ReadOnly`. Seals published from a cross-root attachment carry
-/// `QueryIndex.mixed = true` (propagated until a cold rebuild), and `.WhenClean` waves with a
-/// non-empty delta decline `mixed` seals in `run_query_resident` right after `open_or_reuse_cache` (when `!at_owner`) and
-/// `open_ancestor_cache` / `borrow_workspace_seal_at`.
+/// reuse stays `.ReadOnly`, except `open_ancestor_cache` when `at_owner` and
+/// `workspace_certifies_parent` proves a clean workspace seal covers `parent`. Seals published
+/// from a cross-root attachment carry `QueryIndex.mixed = true` (propagated until a cold rebuild),
+/// and `.WhenClean` waves with an uncertified non-empty delta decline `mixed` seals in
+/// `run_query_resident` (when `!at_owner`) and `open_ancestor_cache` / `borrow_workspace_seal_at`.
 priv fn attach_facts(parent: CacheStamp, request: QueryRequest, dir: str, seal: QueryIndex) -> Option<Cache> needs { std.sys.Fs } {
     if !(request.index is .BranchGreen) || !std_proof_parent_ok(request, seal) { return .None }
     if !group_roots_pinned(request) || !admits_parent(seal, parent, request) || seal.facts != facts_coverage(request) { return .None }

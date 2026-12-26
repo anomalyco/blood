@@ -170,12 +170,11 @@ typedef struct LinuxShell {
     struct zwp_text_input_v3         *ti;
     bool                              ti_pending_preedit;
     bool                              ti_pending_commit;
-    char                              ti_preedit_pend[UI_IME_BUF_CAP];
-    uint32_t                          ti_preedit_pend_len;
+    bool                              ti_commit_failed;
+    UiImeBuf                          ti_preedit_pend;
     int32_t                           ti_preedit_pend_begin;
     int32_t                           ti_preedit_pend_end;
-    char                              ti_commit_pend[UI_IME_BUF_CAP];
-    uint32_t                          ti_commit_pend_len;
+    UiImeBuf                          ti_commit_pend;
 #endif
     struct wl_callback   *frame_cb;
     bool                  frame_skipped;
@@ -259,8 +258,7 @@ typedef struct LinuxShell {
     UiLinuxA11y *a11y;
 #endif
 #if UI_LINUX_HAS_TEXT_INPUT
-    char         ime_preedit[UI_IME_BUF_CAP];
-    uint32_t     ime_preedit_len;
+    UiImeBuf         ime_preedit;
     UiImeCommitQueue ime_commits;
 #endif
 
@@ -311,7 +309,10 @@ UI_LINUX_INTERNAL void     key_down(LinuxShell *s, uint32_t key);
 UI_LINUX_INTERNAL void     key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat);
 UI_LINUX_INTERNAL void     key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat);
 #if UI_LINUX_HAS_TEXT_INPUT
-UI_LINUX_INTERNAL void     ui_linux_ime_queue_commit_locked(LinuxShell *s, const uint8_t *bytes, uint32_t len, bool composed, uint64_t ts);
+UI_LINUX_INTERNAL bool     ui_linux_ime_queue_commit_locked(LinuxShell *s, const uint8_t *bytes,
+                                                            uint32_t len, bool composed,
+                                                            uint64_t ts);
+UI_LINUX_INTERNAL void     ui_linux_ti_clear_pending_locked(LinuxShell *s);
 #endif
 
 // Wayland backend (wayland_linux.c).

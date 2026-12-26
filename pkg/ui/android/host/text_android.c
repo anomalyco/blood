@@ -55,7 +55,9 @@ typedef struct {
 } TextWidth;
 
 // Font metrics that Android gave before. An empty text box asks for them in every frame.
-#define BLOOD_TEXT_METRICS 32u
+#define BLOOD_TEXT_METRICS_SETS 16u
+#define BLOOD_TEXT_METRICS_WAYS 4u
+#define BLOOD_TEXT_METRICS (BLOOD_TEXT_METRICS_SETS * BLOOD_TEXT_METRICS_WAYS)
 
 typedef struct {
     float pt; // 0 when the slot is empty
@@ -81,6 +83,7 @@ struct BloodAndroidText {
     bool encoded;
     TextWidth widths[BLOOD_TEXT_WIDTHS]; // guarded by mu
     TextMetrics metrics[BLOOD_TEXT_METRICS]; // guarded by mu
+    uint8_t metrics_hand[BLOOD_TEXT_METRICS_SETS]; // guarded by mu
 
     // Cached global references (released in `text_release_refs`).
     jclass cls_paint, cls_fm, cls_typeface, cls_rect, cls_bitmap, cls_config, cls_canvas;
@@ -290,12 +293,23 @@ static jstring jni_new_string_utf8(
     return s;
 }
 
-// Matches `ft_size_milli` in `pkg/ui/linux/text_linux.c`; invalid sizes return `0.0f`.
+// Matches `size_pt_to_milli` in `pkg/ui/gpu/abi.blood` (1/64 pt); invalid sizes return `0.0f`.
 static float size_milli_quantize(float size_pt) {
     if (!(size_pt > 0.0f) || !isfinite(size_pt)) return 0.0f;
-    if (size_pt >= 4095.9375f) return 65535.0f / 16.0f;
-    long long sm = llround((double)size_pt * 16.0);
-    return (float)(sm < 1 ? 1 : sm) / 16.0f;
+    if (size_pt >= 1023.984375f) return 65535.0f / 64.0f;
+    long long sm = llround((double)size_pt * 64.0);
+    return (float)(sm < 1 ? 1 : sm) / 64.0f;
+}
+
+// Encoded callers (blood_vk_text_measure / blood_vk_text_font_metrics) pass an
+// already-quantized dp size multiplied by display scale (physical px). Keep it
+// without re-quantizing so measurement matches rasterize's px_size across
+// integer-pixel boundaries and is not clamped at 1023.984375 px.
+static float measure_size_normalize(const BloodAndroidText *t, float size) {
+    if (!t->encoded) return size_milli_quantize(size);
+    if (!(size > 0.0f) || !isfinite(size)) return 0.0f;
+    if ((double)size > BLOOD_TEXT_MAX_PX_SIZE) return (float)BLOOD_TEXT_MAX_PX_SIZE;
+    return size;
 }
 
 static void text_release_refs(BloodAndroidText *t, JNIEnv *env) {
@@ -829,8 +843,19 @@ float blood_android_text_measure(
     BloodAndroidText *t, const uint8_t *text, uint64_t text_len, float size_pt,
     uint32_t face, const uint8_t *family, uint64_t family_len) {
     if (!valid_text_args(t, text, text_len, family, family_len)) return 0.0f;
-    float pt = size_milli_quantize(size_pt);
+    float pt = measure_size_normalize(t, size_pt);
     if (pt == 0.0f) return 0.0f;
+
+    if (text_len > 0u && text_len <= BLOOD_TEXT_WIDTH_BYTES && family_len == 0u
+        && t->mu_init && pthread_mutex_lock(&t->mu) == 0) {
+        TextWidth *hit = width_slot(t, text, text_len, pt, face, family_len);
+        if (hit != NULL && width_known(hit, text, text_len, pt, face)) {
+            float known = hit->width;
+            (void)pthread_mutex_unlock(&t->mu);
+            return known;
+        }
+        (void)pthread_mutex_unlock(&t->mu);
+    }
 
     JNIEnv *env = NULL;
     bool attached = false;
@@ -868,19 +893,40 @@ float blood_android_text_measure(
 bool blood_android_text_font_metrics(
     BloodAndroidText *t, float size_pt, uint32_t face, float out[4]) {
     if (t == NULL || out == NULL) return false;
-    float pt = size_milli_quantize(size_pt);
+    float pt = measure_size_normalize(t, size_pt);
     if (pt == 0.0f) return false;
+
+    uint32_t q = (uint32_t)(pt * 64.0f);
+    uint32_t set = ((q ^ (q >> 6u)) ^ (face * 31u)) & (BLOOD_TEXT_METRICS_SETS - 1u);
+    TextMetrics *base = &t->metrics[set * BLOOD_TEXT_METRICS_WAYS];
+    if (t->mu_init && pthread_mutex_lock(&t->mu) == 0) {
+        for (uint32_t w = 0u; w < BLOOD_TEXT_METRICS_WAYS; ++w) {
+            if (base[w].pt == pt && base[w].face == face) {
+                memcpy(out, base[w].values, sizeof(base[w].values));
+                (void)pthread_mutex_unlock(&t->mu);
+                return true;
+            }
+        }
+        (void)pthread_mutex_unlock(&t->mu);
+    }
 
     JNIEnv *env = NULL;
     bool attached = false;
     if (!text_enter(t, &env, &attached)) return false;
 
-    uint32_t size = (uint32_t)(pt * 16.0f);
-    TextMetrics *slot = &t->metrics[(size ^ (size >> 4) ^ face) % BLOOD_TEXT_METRICS];
-    if (slot->pt == pt && slot->face == face) {
-        memcpy(out, slot->values, sizeof(slot->values));
-        text_leave(t, attached);
-        return true;
+    TextMetrics *slot = NULL;
+    for (uint32_t w = 0u; w < BLOOD_TEXT_METRICS_WAYS; ++w) {
+        if (base[w].pt == pt && base[w].face == face) {
+            memcpy(out, base[w].values, sizeof(base[w].values));
+            text_leave(t, attached);
+            return true;
+        }
+        if (slot == NULL && base[w].pt == 0.0f) slot = &base[w];
+    }
+    if (slot == NULL) {
+        uint8_t hand = t->metrics_hand[set] & (BLOOD_TEXT_METRICS_WAYS - 1u);
+        slot = &base[hand];
+        t->metrics_hand[set] = (uint8_t)((hand + 1u) & (BLOOD_TEXT_METRICS_WAYS - 1u));
     }
 
     bool ok = false;

@@ -1266,11 +1266,43 @@ check_store() {
             return 0
             ;;
     esac
+    # Collect every raw archive member whose normalized path lies under std-store so mixed
+    # ./ prefixes (e.g. std-store/ alongside ./std-store/x.so) are all extracted on GNU tar.
+    if ! LC_ALL=C awk "$norm_path_awk"'
+        {
+            c = norm_path($0)
+            if (c == "std-store" || c ~ /^std-store\//) print $0
+        }
+    ' "$tb_work/names" > "$tb_work/store.list" 2>"$tb_work/store.err"; then
+        bad store "cannot list std-store members: $(head -n 1 "$tb_work/store.err")"
+        return 0
+    fi
     mkdir -p "$tb_work/store-x"
-    if ! tar -xf "$tb_asset" -C "$tb_work/store-x" "$_store" 2>"$tb_work/store.err"; then
+    if ! tar_extract_list "$tb_work/store-x" "$tb_work/store.list" "$tb_work/store.err" --no-recursion; then
         bad store "cannot unpack $_store: $(head -n 1 "$tb_work/store.err")"
         return 0
     fi
+    # Stage any bundled std-store shared libraries before removing the unpacked store so
+    # check_store_shared_libs can gate them once tb_target is resolved without re-extracting.
+    : > "$tb_work/store-so.list"
+    if ! find "$tb_work/store-x/std-store" -type f -name '*.so' > "$tb_work/store-so.unsorted" 2>"$tb_work/store.err"; then
+        bad store "cannot scan unpacked std-store for shared libraries: $(head -n 1 "$tb_work/store.err")"
+        return 0
+    fi
+    if ! LC_ALL=C sort "$tb_work/store-so.unsorted" > "$tb_work/store-so.raw" 2>"$tb_work/store.err"; then
+        bad store "cannot sort std-store shared libraries: $(head -n 1 "$tb_work/store.err")"
+        return 0
+    fi
+    while IFS= read -r _so_src; do
+        [ -n "$_so_src" ] || continue
+        _so_rel=${_so_src#"$tb_work/store-x/"}
+        _so_dst=$tb_work/store-so/$_so_rel
+        if ! mkdir -p "${_so_dst%/*}" || ! cp "$_so_src" "$_so_dst"; then
+            bad store "cannot stage $_so_rel for ELF inspection"
+            return 0
+        fi
+        printf '%s\n' "$_so_rel" >> "$tb_work/store-so.list"
+    done < "$tb_work/store-so.raw"
     rm -rf "$tb_work/store-x/std-store" 2>/dev/null
     if [ -e "$tb_work/store-x/std-store" ]; then
         bad store "an unpacked std-store/ survives a plain rm -rf"
@@ -1335,6 +1367,7 @@ check_baseline_isa() { # subject, hint
 }
 
 check_elf() {
+    _role=${1:-exe}
     if ! _re=$(readelf_cmd); then
         bad elf "readelf, greadelf and llvm-readelf are all missing, so this asset's ABI cannot be checked"
         return
@@ -1380,7 +1413,7 @@ check_elf() {
             linux-arm64) _loader=ld-linux-aarch64.so.1 ;;
         esac
         case $_interp in
-            "") ok interp "statically linked" ;;
+            "") if [ "$_role" = so ]; then ok interp "shared library (no PT_INTERP)"; else ok interp "statically linked"; fi ;;
             */"$_loader") ok interp "$_interp" ;;
             *) bad interp "a $tb_target asset asks for $_interp, not $_loader" ;;
         esac
@@ -1435,16 +1468,24 @@ check_elf() {
 
     case $tb_target in
         linux-x86_64)
-            "$_re" -n "$tb_bin_path" > "$tb_work/en" 2>/dev/null || :
-            if grep -q 'x86-64-v3' "$tb_work/en"; then
-                ok isa "declares x86-64-v3"
+            # ld.lld -shared omits the executable-only x86-64-v3 .note.gnu.property note.
+            if [ "$_role" = so ]; then
+                if ! "$_re" -n "$tb_bin_path" > "$tb_work/en" 2>"$tb_work/en.err"; then
+                    _n_err=$(head -n 1 "$tb_work/en.err")
+                    bad isa "$_re -n failed on it: ${_n_err:-no diagnostic}"
+                fi
             else
-                bad isa "$_re -n does not declare x86-64-v3"
-                more "link with -Wl,-z,x86-64-v3 (gcc) or -z x86-64-v3 (ld/lld) so the note matches the code"
-                if grep -q 'x86-64-baseline' "$tb_work/en" && isa_scan "$tb_work/isa.bad"; then
-                    _vex=$(wc -l < "$tb_work/isa.bad" | tr -d ' ')
-                    if [ "$_vex" -gt 0 ]; then
-                        more "worse: it declares x86-64-baseline and carries $_vex VEX/BMI instruction(s), so it lies about the CPUs it needs"
+                "$_re" -n "$tb_bin_path" > "$tb_work/en" 2>/dev/null || :
+                if grep -q 'x86-64-v3' "$tb_work/en"; then
+                    ok isa "declares x86-64-v3"
+                else
+                    bad isa "$_re -n does not declare x86-64-v3"
+                    more "link with -Wl,-z,x86-64-v3 (gcc) or -z x86-64-v3 (ld/lld) so the note matches the code"
+                    if grep -q 'x86-64-baseline' "$tb_work/en" && isa_scan "$tb_work/isa.bad"; then
+                        _vex=$(wc -l < "$tb_work/isa.bad" | tr -d ' ')
+                        if [ "$_vex" -gt 0 ]; then
+                            more "worse: it declares x86-64-baseline and carries $_vex VEX/BMI instruction(s), so it lies about the CPUs it needs"
+                        fi
                     fi
                 fi
             fi
@@ -1458,29 +1499,33 @@ check_elf() {
             elif grep -q 'x86-64-v3' "$tb_work/en"; then
                 bad isa "declares x86-64-v3: that note promises CPUs a -baseline asset must not need"
             fi
-            if _qemu=$(qemu_cmd qemu-x86_64); then
-                for _cpu in Nehalem qemu64; do
-                    if "$_qemu" -cpu "$_cpu" "$tb_bin_path" --version > "$tb_work/qemu" 2>&1; then
-                        ok cpu "boots under $_qemu -cpu $_cpu"
-                    else
-                        bad cpu "$_qemu -cpu $_cpu exited $?"
-                        head -n 2 "$tb_work/qemu" | while IFS= read -r _line; do more "$_line"; done
-                    fi
-                done
-            else
-                skip cpu "qemu-x86_64 is not installed; the Nehalem/qemu64 boots were not re-run"
+            if [ "$_role" = exe ]; then
+                if _qemu=$(qemu_cmd qemu-x86_64); then
+                    for _cpu in Nehalem qemu64; do
+                        if "$_qemu" -cpu "$_cpu" "$tb_bin_path" --version > "$tb_work/qemu" 2>&1; then
+                            ok cpu "boots under $_qemu -cpu $_cpu"
+                        else
+                            bad cpu "$_qemu -cpu $_cpu exited $?"
+                            head -n 2 "$tb_work/qemu" | while IFS= read -r _line; do more "$_line"; done
+                        fi
+                    done
+                else
+                    skip cpu "qemu-x86_64 is not installed; the Nehalem/qemu64 boots were not re-run"
+                fi
             fi
             ;;
         linux-arm64)
-            if _qemu=$(qemu_cmd qemu-aarch64); then
-                if "$_qemu" -L "$aarch64_sysroot" "$tb_bin_path" --version > "$tb_work/qemu" 2>&1; then
-                    ok cpu "runs under $_qemu -L $aarch64_sysroot"
+            if [ "$_role" = exe ]; then
+                if _qemu=$(qemu_cmd qemu-aarch64); then
+                    if "$_qemu" -L "$aarch64_sysroot" "$tb_bin_path" --version > "$tb_work/qemu" 2>&1; then
+                        ok cpu "runs under $_qemu -L $aarch64_sysroot"
+                    else
+                        bad cpu "$_qemu -L $aarch64_sysroot exited $?"
+                        head -n 2 "$tb_work/qemu" | while IFS= read -r _line; do more "$_line"; done
+                    fi
                 else
-                    bad cpu "$_qemu -L $aarch64_sysroot exited $?"
-                    head -n 2 "$tb_work/qemu" | while IFS= read -r _line; do more "$_line"; done
+                    skip cpu "qemu-aarch64 is not installed; the cross run was not re-done"
                 fi
-            else
-                skip cpu "qemu-aarch64 is not installed; the cross run was not re-done"
             fi
             ;;
     esac
@@ -2084,6 +2129,11 @@ check_leak() {
             list_add "$tb_work/leak.seen" "$_f"
         done < "$tb_work/docs"
     fi
+    scan_bin_strings_leak || return 1
+    finish_leak_report "$_scanned" "$_missing"
+}
+
+scan_bin_strings_leak() {
     if command -v strings >/dev/null 2>&1; then
         if [ -L "$tb_bin_path" ] || [ ! -f "$tb_bin_path" ]; then
             bad manifest "$tb_bin is not a regular file"
@@ -2099,16 +2149,39 @@ check_leak() {
     else
         skip leak-strings "strings is not installed; the binary's own strings were not scanned"
     fi
+}
+
+finish_leak_report() {
     if [ -s "$tb_work/leaks" ]; then
         bad leak "$(wc -l < "$tb_work/leaks" | tr -d ' ') private reference(s) inside a public asset"
         head -n 5 "$tb_work/leaks" | while IFS= read -r _line; do more "$_line"; done
         more "a release asset names only blood-lang.org and the public anomalyco repos (blood, homebrew-tap, opencode, opentui); strip build paths and private repo URLs"
         return 1
-    elif [ "$_missing" -eq 0 ]; then
-        ok leak "no private reference in $_scanned scanned source(s)"
+    elif [ "$2" -eq 0 ]; then
+        ok leak "no private reference in $1 scanned source(s)"
     else
         return 1
     fi
+}
+
+check_store_shared_libs() {
+    [ -s "$tb_work/store-so.list" ] || return 0
+    case $tb_target in
+        linux-*) ;;
+        *) return 0 ;;
+    esac
+    while IFS= read -r _so_rel; do
+        [ -n "$_so_rel" ] || continue
+        tb_member=$_so_rel
+        tb_bin=$_so_rel
+        tb_bin_path=$tb_work/store-so/$_so_rel
+        : > "$tb_work/leaks"
+        _scanned=0
+        if scan_bin_strings_leak </dev/null && [ "$_scanned" -gt 0 ]; then
+            finish_leak_report "$_scanned" 0 </dev/null || :
+        fi
+        check_elf so </dev/null
+    done < "$tb_work/store-so.list"
 }
 
 check_tar() {
@@ -2133,6 +2206,32 @@ check_tar() {
         tb_member=blood-dev
         check_manifest "$tb_work/names" || return
         check_tar_member || return
+        check_store_shared_libs
+    fi
+}
+
+# Extracts the exact raw member names in $2 from $tb_asset into $1, writing stderr to $3.
+# Optional $4 (e.g. --no-recursion) is forwarded to GNU and BSD tar.
+tar_extract_list() {
+    _te_dir=$1
+    _te_list=$2
+    _te_err=$3
+    _te_flag=${4:-}
+    if [ "$tar_is_gnu" -eq 1 ]; then
+        if [ -n "$_te_flag" ]; then
+            tar -xf "$tb_asset" -C "$_te_dir" "$_te_flag" --verbatim-files-from --no-wildcards -T "$_te_list" </dev/null 2>"$_te_err"
+        else
+            tar -xf "$tb_asset" -C "$_te_dir" --verbatim-files-from --no-wildcards -T "$_te_list" </dev/null 2>"$_te_err"
+        fi
+    elif [ "$tar_is_bsd" -eq 1 ]; then
+        escape_member_glob < "$_te_list" > "$_te_list.tar" 2>"$_te_err" || return 1
+        if [ -n "$_te_flag" ]; then
+            tar -xf "$tb_asset" -C "$_te_dir" "$_te_flag" -T "$_te_list.tar" </dev/null 2>"$_te_err"
+        else
+            tar -xf "$tb_asset" -C "$_te_dir" -T "$_te_list.tar" </dev/null 2>"$_te_err"
+        fi
+    else
+        tar -xf "$tb_asset" -C "$_te_dir" -T "$_te_list" </dev/null 2>"$_te_err"
     fi
 }
 
@@ -2147,18 +2246,7 @@ check_tar_member() {
     _xdir=$tb_work/x-$tb_member
     mkdir -p "$_xdir"
     build_extract_list || return 1
-    _tar_ok=0
-    if [ "$tar_is_gnu" -eq 1 ]; then
-        tar -xf "$tb_asset" -C "$_xdir" --verbatim-files-from --no-wildcards -T "$tb_work/extract.list" </dev/null 2>"$tb_work/x.err" && _tar_ok=1
-    elif [ "$tar_is_bsd" -eq 1 ]; then
-        if escape_member_glob < "$tb_work/extract.list" > "$tb_work/extract.tar.list" 2>"$tb_work/x.err" &&
-            tar -xf "$tb_asset" -C "$_xdir" -T "$tb_work/extract.tar.list" </dev/null 2>"$tb_work/x.err"; then
-            _tar_ok=1
-        fi
-    else
-        tar -xf "$tb_asset" -C "$_xdir" -T "$tb_work/extract.list" </dev/null 2>"$tb_work/x.err" && _tar_ok=1
-    fi
-    if [ "$_tar_ok" -ne 1 ]; then
+    if ! tar_extract_list "$_xdir" "$tb_work/extract.list" "$tb_work/x.err"; then
         _mlist=$(tr '\n' ' ' < "$tb_work/extract.list")
         bad manifest "cannot unpack ${_mlist% }: $(head -n 1 "$tb_work/x.err")"
         return 1

@@ -80,7 +80,7 @@ static TextRun run(float x, float y, float w, float h, uint32_t off, uint32_t le
     t.rect = (blood_f32x4){ x, y, w, h };
     t.byte_off = off;
     t.byte_len = len;
-    t.size_milli = (uint16_t)(size_pt * 16u);
+    t.size_milli = (uint16_t)(size_pt * 64u);
     t.face = face;
     t.rgba[0] = 255; t.rgba[1] = 255; t.rgba[2] = 255; t.rgba[3] = 255;
     return t;
@@ -570,6 +570,84 @@ static bool verify_shader_fixes(void) {
         }
     }
 
+    // 4. Exterior-only drop shadow: translucent and clear-fill quads keep flat, unshadowed
+    //    interiors (including the first pixel inside the edge, with no dark inner ring)
+    //    while still casting shadow outside the box.
+    {
+        QuadInst qs[2];
+        qs[0] = quad(0, 0, 128, 64, 0.6f, 0.6f, 0.6f);
+        qs[0].radii = (blood_f16x4){ 0, 0, 0, 0 };
+        qs[1] = quad(24, 12, 80, 40, 0, 0, 0);
+        qs[1].radii = (blood_f16x4){ 10, 10, 10, 10 };
+        qs[1].fill = (blood_f16x4){
+            (_Float16)0.2f, (_Float16)0.2f, (_Float16)0.2f, (_Float16)0.2f
+        };
+        bool r0 = ui_metal_render_frame(m, qs, 2, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+            NULL, 0, NULL, 0, NULL, 0, 0, UI_METAL_FRAME_OFFSCREEN) > 0
+            && ui_metal_read_pixels(m, &px[0][0][0], sizeof(px)) == sizeof(px);
+        uint8_t ref_bg = px[32][2][0];
+        uint8_t ref_in = px[32][64][0];
+
+        qs[1].shadow = (blood_f16x4){ 12, 0, 0, (_Float16)0.6f };
+        bool r1 = ui_metal_render_frame(m, qs, 2, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+            NULL, 0, NULL, 0, NULL, 0, 0, UI_METAL_FRAME_OFFSCREEN) > 0
+            && ui_metal_read_pixels(m, &px[0][0][0], sizeof(px)) == sizeof(px);
+        uint8_t sh_out = px[32][22][0];
+        uint8_t sh_edge = px[32][24][0];
+        uint8_t sh_mid = px[32][64][0];
+        // (26.5, 15.5) sits at d = hypot(7.5, 6.5) - 10 = -0.0753 (fill_cov = 0.5753).
+        uint8_t sh_corner = px[15][26][0];
+        bool in_flat = true;
+        for (int y = 22; y < 42; y++) {
+            for (int x = 24; x < 104; x++) {
+                if (px[y][x][0] != ref_in) in_flat = false;
+            }
+        }
+
+        // Clear-fill shadow caster (used behind shadowed gradient quads).
+        qs[1].fill = (blood_f16x4){ 0, 0, 0, 0 };
+        bool r2 = ui_metal_render_frame(m, qs, 2, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+            NULL, 0, NULL, 0, NULL, 0, 0, UI_METAL_FRAME_OFFSCREEN) > 0
+            && ui_metal_read_pixels(m, &px[0][0][0], sizeof(px)) == sizeof(px);
+        uint8_t clr_out = px[32][22][0];
+        uint8_t clr_edge = px[32][24][0];
+        uint8_t clr_mid = px[32][64][0];
+
+        // Sharp translucent rect (half-open fill_cov == 0/1 boundary at x = 24).
+        qs[1].radii = (blood_f16x4){ 0, 0, 0, 0 };
+        qs[1].fill = (blood_f16x4){
+            (_Float16)0.2f, (_Float16)0.2f, (_Float16)0.2f, (_Float16)0.2f
+        };
+        bool r3 = ui_metal_render_frame(m, qs, 2, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+            NULL, 0, NULL, 0, NULL, 0, 0, UI_METAL_FRAME_OFFSCREEN) > 0
+            && ui_metal_read_pixels(m, &px[0][0][0], sizeof(px)) == sizeof(px);
+        uint8_t sharp_out = px[32][23][0];
+        uint8_t sharp_edge = px[32][24][0];
+
+        // Opaque white rounded rect: AA corner stays at 227 (rejects 231 double-attenuated and
+        // 235 unshadowed); translucent corner 201 rejects 190 (1 - quad_col.a) and 210 (none).
+        qs[1].radii = (blood_f16x4){ 10, 10, 10, 10 };
+        qs[1].fill = (blood_f16x4){ 1, 1, 1, 1 };
+        bool r4 = ui_metal_render_frame(m, qs, 2, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+            NULL, 0, NULL, 0, NULL, 0, 0, UI_METAL_FRAME_OFFSCREEN) > 0
+            && ui_metal_read_pixels(m, &px[0][0][0], sizeof(px)) == sizeof(px);
+        uint8_t op_corner = px[15][26][0];
+
+        bool sh_ok = r0 && r1 && r2 && r3 && r4 && in_flat
+            && sh_edge == ref_in && sh_mid == ref_in && (int)sh_out + 20 < (int)ref_bg
+            && sh_corner >= 198 && sh_corner <= 204
+            && op_corner >= 225 && op_corner <= 229
+            && clr_edge == ref_bg && clr_mid == ref_bg && (int)clr_out + 20 < (int)ref_bg
+            && sharp_edge == ref_in && (int)sharp_out + 20 < (int)ref_bg;
+        if (!sh_ok) {
+            printf("shader_fixes shadow fail: r=%d%d%d%d%d ref=%u/%u tr=%u/%u/%u/c%u flat=%d "
+                   "clr=%u/%u/%u sharp=%u/%u op_c=%u\n",
+                r0, r1, r2, r3, r4, ref_bg, ref_in, sh_out, sh_edge, sh_mid, sh_corner, in_flat,
+                clr_out, clr_edge, clr_mid, sharp_out, sharp_edge, op_corner);
+            ok = false;
+        }
+    }
+
     ui_metal_destroy(m);
     return ok;
 }
@@ -762,7 +840,7 @@ static bool icon_ink_span(UiMetal *m, uint32_t fb_w, uint32_t fb_h, float slot_w
         .clip = { 0.0f, 0.0f, slot_w, slot_h },
         .byte_off = 0u,
         .byte_len = (uint32_t)(sizeof(name) - 1u),
-        .size_milli = 256u, // 16 pt
+        .size_milli = 1024u, // 16 pt
         .kind = UI_ICON_SYMBOL,
         .weight = 0u,
         .rgba = { 255u, 255u, 255u, 255u },
@@ -826,7 +904,7 @@ static bool verify_icon_clip_zero(void) {
         memcpy(&icons[i].clip, &i, sizeof(i));
         icons[i].byte_off = 0u;
         icons[i].byte_len = (uint32_t)(sizeof(name) - 1u);
-        icons[i].size_milli = 256u;
+        icons[i].size_milli = 1024u;
         icons[i].kind = UI_ICON_SYMBOL | UI_ICON_CLIP_INDEX;
         icons[i].rgba[0] = 255u; icons[i].rgba[1] = 255u; icons[i].rgba[2] = 255u; icons[i].rgba[3] = 255u;
     }
@@ -907,10 +985,10 @@ static bool verify_label_changes(void) {
 }
 
 static bool verify_exact_size(void) {
-    return ui_metal_test_size_milli(20.3f) == 325u &&
-           ui_metal_test_size_milli(13.0f) == 208u &&
-           ui_metal_test_size_milli(0.01f) == 1u &&
-           ui_metal_test_size_milli(4095.9375f) == 65535u &&
+    return ui_metal_test_size_milli(20.3f) == 1299u &&
+           ui_metal_test_size_milli(13.0f) == 832u &&
+           ui_metal_test_size_milli(0.005f) == 1u &&
+           ui_metal_test_size_milli(1023.984375f) == 65535u &&
            ui_metal_test_size_milli(NAN) == 0u &&
            ui_metal_test_size_milli(-1.0f) == 0u;
 }
@@ -1898,7 +1976,7 @@ static bool verify_glyph_atlas_clear(void) {
     TextRun tr;
     memset(&tr, 0, sizeof(tr));
     tr.rect = (blood_f32x4){ 2.0f, 2.0f, 60.0f, 28.0f };
-    tr.size_milli = 13u * 16u;
+    tr.size_milli = 13u * 64u;
     tr.rgba[0] = tr.rgba[1] = tr.rgba[2] = tr.rgba[3] = 255u;
 
     // First text frame with no rasterized glyphs still clears the newly created private atlas.
@@ -1966,7 +2044,7 @@ static bool verify_glyph_budget_and_atlas_wake(void) {
     TextRun tr;
     memset(&tr, 0, sizeof(tr));
     tr.rect = (blood_f32x4){ 2.0f, 2.0f, 60.0f, 28.0f };
-    tr.size_milli = 13u * 16u;
+    tr.size_milli = 13u * 64u;
     tr.rgba[0] = tr.rgba[1] = tr.rgba[2] = tr.rgba[3] = 255u;
     tr.byte_len = 2u;
     const uint8_t hi[] = "Hi";
@@ -2257,7 +2335,7 @@ static bool verify_glyph_budget_and_atlas_wake(void) {
                 TextRun btr;
                 memset(&btr, 0, sizeof(btr));
                 btr.rect = (blood_f32x4){ 2.0f, 2.0f, 120.0f, 48.0f };
-                btr.size_milli = 16u * 16u;
+                btr.size_milli = 16u * 64u;
                 btr.rgba[0] = btr.rgba[1] = btr.rgba[2] = btr.rgba[3] = 255u;
                 btr.byte_len = 2u;
                 const uint8_t bh[] = "Hi";
@@ -2318,7 +2396,7 @@ static bool verify_glyph_budget_and_atlas_wake(void) {
                 TextRun wtr;
                 memset(&wtr, 0, sizeof(wtr));
                 wtr.rect = (blood_f32x4){ 2.0f, 2.0f, 240.0f, 48.0f };
-                wtr.size_milli = 20u * 16u;
+                wtr.size_milli = 20u * 64u;
                 wtr.rgba[0] = wtr.rgba[1] = wtr.rgba[2] = wtr.rgba[3] = 255u;
                 wtr.byte_len = 6u;
                 const uint8_t wl[] = "ABCDEF";
@@ -2560,7 +2638,7 @@ static bool verify_glyph_budget_and_atlas_wake(void) {
     TextRun bt;
     memset(&bt, 0, sizeof(bt));
     bt.rect = (blood_f32x4){ 2.0f, 2.0f, 240.0f, 48.0f };
-    bt.size_milli = 20u * 16u;
+    bt.size_milli = 20u * 64u;
     bt.rgba[0] = bt.rgba[1] = bt.rgba[2] = bt.rgba[3] = 255u;
     bt.byte_len = 6u;
     const uint8_t letters[] = "ABCDEF";
@@ -2610,7 +2688,7 @@ static bool verify_glyph_budget_and_atlas_wake(void) {
         TextRun ltr;
         memset(&ltr, 0, sizeof(ltr));
         ltr.rect = (blood_f32x4){ 2.0f, 2.0f, 240.0f, 48.0f };
-        ltr.size_milli = 20u * 16u;
+        ltr.size_milli = 20u * 64u;
         ltr.rgba[0] = ltr.rgba[1] = ltr.rgba[2] = ltr.rgba[3] = 255u;
         ltr.byte_len = 6u;
         const uint8_t abc[] = "ABCDEF";
@@ -3021,9 +3099,9 @@ static bool verify_large_glyphs(const char *png) {
 
     // A raster taller than the supported path still produces a box, never an empty or cached entry.
     // A narrow clip avoids allocating a giant target; width <= 20 disables line truncation.
-    m = ui_metal_create(NULL, 80, 2400, 2, true);
+    m = ui_metal_create(NULL, 40, 1200, 4, true);
     if (!m) return false;
-    TextRun huge = run(8, 0, 20, 2400, 0, 1, 2000, 0);
+    TextRun huge = run(4, 0, 10, 1200, 0, 1, 1000, 0);
     Png oversized = {0};
     bool visible = glyph_frame(m, &huge, 1, (const uint8_t *)"|", 1, png, &oversized);
     pixels = visible ? lit(&oversized, 0, 0, 80, 2400) : 0;
@@ -5198,7 +5276,7 @@ int main(int argc, char **argv) {
         memset(icons, 0, sizeof(icons));
         icons[0].rect = (blood_f32x4){ 180, 64, 28, 28 };
         icons[0].byte_off = 31; icons[0].byte_len = 9;
-        icons[0].size_milli = (uint16_t)(20u * 16u);
+        icons[0].size_milli = (uint16_t)(20u * 64u);
         icons[0].kind = UI_ICON_SYMBOL; icons[0].weight = 2;
         icons[0].rgba[0] = 40; icons[0].rgba[1] = 220; icons[0].rgba[2] = 255; icons[0].rgba[3] = 255;
 

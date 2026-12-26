@@ -3,9 +3,8 @@
 /// digest produced. The receipt names its object's basename, byte length and CAS digest, so a
 /// missing, truncated, same-size-corrupt or symlinked object is a miss, never a link input.
 ///
-/// This is the K2 replacement for `blood.kept.ReceiptBank`'s `Key.ShardObj` rows: one framed
-/// file per shard under `<objs>/object_receipt`, replaced atomically with one
-/// [[std.os.replace_file]], never a V1 bank, a `conduct.Key`, a blob store or a query phase.
+/// Each receipt is one framed file per shard under `<objs>/object_receipt`, replaced atomically
+/// with one [[std.os.replace_file]] (never a blob store or a query phase).
 /// A function shard's hoisted glue is not in its receipt: the shard's refs, bodies and support rows
 /// travel together as one content-addressed bundle `<objs>/object_receipt/<key hex>.k2g` (a
 /// zstd-compressed packed [[ObjShardGlue]], keyed by its own `blood.obj-receipt.shard-glue.v2`
@@ -89,11 +88,37 @@ pub fn ObjShardGlue.is_empty(g: ObjShardGlue) -> bool {
         && g.support.types.len() == 0u64 && g.support.attrs.len() == 0u64 && g.support.decls.len() == 0u64
 }
 
+/// How receipt lookup may consult the shared host object cache alongside a local or seed store.
+@derive(Copy, std.Eq)
+pub enum ObjectReceipts.HostLookup {
+    /// Consult host `.k2r` receipts, raw `.o` staging, and CAS-verified blobs.
+    ReceiptsAndBlobs
+    /// Resolve `.o` and `.k2g` blobs CAS-verified against local or seed receipts, plus `.pgo`
+    /// companion notes (under `--pgo=use`) derived from `obj_name` and self-sealed by their note
+    /// domain and object key.
+    BlobsOnly
+}
+
 /// The receipts of one object directory: `<objs_root>/object_receipt`.
-pub struct ObjectReceipts { dir: str = "" }
+pub struct ObjectReceipts {
+    dir: str = ""
+    priv seed_objs: Option<str> = .None
+    priv host_lookup: ObjectReceipts.HostLookup = .ReceiptsAndBlobs
+}
 
 pub fn ObjectReceipts.at(objs_root: str) -> ObjectReceipts {
     ObjectReceipts { dir: "$objs_root/$OBJ_RECEIPT_LEAF" }
+}
+
+/// Attach a read-only seed object directory (used by read-only scratch builds) and choose how
+/// the shared host cache is consulted. An empty `seed_objs` clears the seed.
+pub fn ObjectReceipts.with_readonly_seed(
+    move r: ObjectReceipts,
+    seed_objs: str,
+    host_lookup: ObjectReceipts.HostLookup,
+) -> ObjectReceipts {
+    let seed: Option<str> = if seed_objs == "" { .None } else { .Some(seed_objs.clone()) }
+    ObjectReceipts { dir: r.dir, seed_objs: seed, host_lookup }
 }
 
 /// `kind` as the two bytes a receipt keys on: one stable kind tag and its bucket.
@@ -421,6 +446,7 @@ priv fn obj_receipt_entry_ok(r: ObjReceipt) -> bool {
         && !r.obj_name.ends_with(" ")
         && blood.drive_core.win_reserved_device(r.obj_name) is .None
         && r.obj_len != 0
+        && r.obj_len <= EMIT_MAX_OBJ_BYTES
 }
 
 /// Whether `r`'s header binds it to `(scope, kind, spec)` and passes [[obj_receipt_entry_ok]],
@@ -433,31 +459,163 @@ priv fn obj_receipt_header_ok(r: ObjReceipt, scope: blood.Hash, kind: ShardKind,
         && obj_receipt_entry_ok(r)
 }
 
-/// Read at most `max` bytes from a regular file `leaf` directly under pinned `dir`, never
-/// following a symlink.
-priv fn obj_receipt_read_bounded_at(dir: std.os.DirFd, leaf: str, max: u64) -> Option<Vec<u8>> needs { std.os.Libc } {
-    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
-    let fd = (try dir.open_at_bytes(leaf, flags, 0)).ok() ?? return .None
-    let raw_fd = fd.raw
-    defer std.os.close_quiet(move fd)
-    let stat = (try fd.borrow().fstat()).ok() ?? return .None
+/// Whether `st` describes an unshared (`nlink == 1`) regular shared-cache blob, and on POSIX is
+/// owned by the effective UID without group or other write bits.
+priv fn emit_host_blob_stat_ok(st: std.sys.CStat) -> bool needs { std.os.Libc } {
+    if !(std.sys.stat_meta(st).kind is .File) { return false }
+    if std.sys.stat_nlink(st) != 1u64 { return false }
+    if !(std.os.target() is .Windows | .Wasm) {
+        let .Some(euid) = std.os.current_euid() else { return false }
+        return blood.host.is_private_regular_mode_uid(
+            std.sys.stat_mode(st),
+            std.sys.stat_uid(st),
+            euid,
+        )
+    }
+    true
+}
+
+/// Storage tier of a cached object, receipt, or glue blob; owns both its file mode and whether
+/// reads and fences enforce [[emit_host_blob_stat_ok]].
+@derive(Copy, std.Eq)
+priv enum BlobTier { Local, Host }
+
+priv fn BlobTier.file_mode(tier: BlobTier) -> u32 {
+    match tier {
+        .Local => EMIT_LOCAL_BLOB_MODE
+        .Host => EMIT_HOST_BLOB_MODE
+    }
+}
+
+priv fn BlobTier.stat_ok(tier: BlobTier, st: std.sys.CStat) -> bool needs { std.os.Libc } {
+    match tier {
+        .Local => true
+        .Host => emit_host_blob_stat_ok(st)
+    }
+}
+
+/// Root layout for [[obj_receipt_ask_many_roots]], making a host primary paired with a second host
+/// fallback unrepresentable.
+priv enum ObjAskRoots {
+    Local
+    LocalThenHost { host: str }
+    Host
+}
+
+/// Outcome of reading one bounded regular file under a pinned directory descriptor.
+priv enum BlobRead {
+    Ok(Vec<u8>)
+    Missing
+    Unlinked
+    Invalid
+}
+
+/// Stat and read an already-opened descriptor `fd` up to `max` bytes under `tier`.
+priv fn obj_receipt_read_bounded_fd(
+    fd: std.os.Fd,
+    max: u64,
+    tier: BlobTier,
+) -> BlobRead needs { std.os.Libc } {
+    let stat = (try fd.borrow().fstat()).ok() ?? return .Invalid
     let held = std.sys.stat_meta(stat)
-    if !(held.kind is .File) || held.len > max { return .None }
-    emit_read_fd_exact(raw_fd, held.len)
+    if !(held.kind is .File) { return .Invalid }
+    if tier is .Host && std.sys.stat_nlink(stat) == 0u64 { return .Unlinked }
+    if held.len > max || !tier.stat_ok(stat) { return .Invalid }
+    match emit_read_fd_exact(fd.raw, held.len) {
+        .Some(raw) => .Ok(raw)
+        .None => .Invalid
+    }
+}
+
+/// Read at most `max` bytes from a regular file `leaf` directly under pinned `dir` in a single
+/// `O_NOFOLLOW` open, enforcing [[BlobTier.stat_ok]] on the opened descriptor and classifying
+/// absence, a concurrently unlinked host inode (`nlink == 0`), and invalid entries separately.
+/// Retries once when a `.Host` read observes `.Unlinked`.
+priv fn obj_receipt_read_bounded_status_at(
+    dir: std.os.DirFd,
+    leaf: str,
+    max: u64,
+    tier: BlobTier,
+) -> BlobRead needs { std.os.Libc } {
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
+    for attempt: u64 in 0..2u64 {
+        let fd: std.os.Fd = match move (try dir.open_at_bytes(leaf, flags, 0)) {
+            .Ok(f) => f
+            .Err(std.os.Errno { code }) => {
+                return if code == std.os.ENOENT { .Missing } else { .Invalid }
+            }
+        }
+        let res = obj_receipt_read_bounded_fd(fd, max, tier)
+        std.os.close_quiet(move fd)
+        if !(res is .Unlinked) || attempt == 1u64 { return res }
+    }
+    .Unlinked
+}
+
+/// Read at most `max` bytes from a regular file `leaf` directly under pinned `dir`, never
+/// following a symlink, enforcing [[BlobTier.stat_ok]] on the opened descriptor.
+priv fn obj_receipt_read_bounded_at(
+    dir: std.os.DirFd,
+    leaf: str,
+    max: u64,
+    tier: BlobTier,
+) -> Option<Vec<u8>> needs { std.os.Libc } {
+    match obj_receipt_read_bounded_status_at(dir, leaf, max, tier) {
+        .Ok(raw) => .Some(raw)
+        .Missing | .Unlinked | .Invalid => .None
+    }
+}
+
+/// Read the regular object `r` names under pinned `objs_fd`, classifying absence, a concurrently
+/// unlinked host inode, and length, type, mode, or read mismatches.
+priv fn obj_receipt_read_object_status_at(
+    objs_fd: std.os.DirFd,
+    r: ObjReceipt,
+    tier: BlobTier,
+) -> BlobRead needs { std.os.Libc } {
+    if r.obj_len == 0 || r.obj_len > EMIT_MAX_OBJ_BYTES { return .Invalid }
+    match obj_receipt_read_bounded_status_at(objs_fd, r.obj_name, r.obj_len, tier) {
+        .Ok(raw) => if raw.len() == r.obj_len { .Ok(raw) } else { .Invalid }
+        .Missing => .Missing
+        .Unlinked => .Unlinked
+        .Invalid => .Invalid
+    }
 }
 
 /// Read the regular object `r` names under pinned `objs_fd` when its byte length equals `r.obj_len`.
-priv fn obj_receipt_read_object_at(objs_fd: std.os.DirFd, r: ObjReceipt) -> Option<Vec<u8>> needs { std.os.Libc } {
-    if r.obj_len == 0 || r.obj_len > EMIT_MAX_OBJ_BYTES { return .None }
-    let raw = obj_receipt_read_bounded_at(objs_fd, r.obj_name, r.obj_len) ?? return .None
-    if raw.len() != r.obj_len { return .None }
-    .Some(raw)
+priv fn obj_receipt_read_object_at(
+    objs_fd: std.os.DirFd,
+    r: ObjReceipt,
+    tier: BlobTier,
+) -> Option<Vec<u8>> needs { std.os.Libc } {
+    match obj_receipt_read_object_status_at(objs_fd, r, tier) {
+        .Ok(raw) => .Some(raw)
+        .Missing | .Unlinked | .Invalid => .None
+    }
+}
+
+/// Read a host-private `o*` object under borrowed `host_raw`, raising `host_corrupt` when an entry
+/// exists (or cannot be inspected) at `r.obj_name` yet fails size, type, `nlink`, or mode checks.
+/// Missing and concurrently unlinked (`nlink == 0`) entries leave `host_corrupt` unchanged.
+priv fn obj_receipt_read_host_object_raw(
+    host_raw: i32,
+    r: ObjReceipt,
+    mut host_corrupt: bool,
+) -> Option<Vec<u8>> needs { std.os.Libc } {
+    if host_raw < 0i32 || !r.obj_name.starts_with("o") { return .None }
+    let hfd = std.os.DirFd.from_raw(host_raw)
+    defer { let _: i32 = std.os.DirFd.into_raw(move hfd) }
+    match obj_receipt_read_object_status_at(hfd, r, .Host) {
+        .Ok(raw) => .Some(raw)
+        .Invalid => { host_corrupt = true; .None }
+        .Missing | .Unlinked => .None
+    }
 }
 
 /// Verify `receipt`'s object under pinned `objs_fd` by exact length and CAS digest, returning its
 /// path under `objs_root`.
 priv fn obj_receipt_verify_object_at(objs_fd: std.os.DirFd, objs_root: str, receipt: ObjReceipt) -> Option<str> needs { std.os.Libc } {
-    let raw = obj_receipt_read_object_at(objs_fd, receipt) ?? return .None
+    let raw = obj_receipt_read_object_at(objs_fd, receipt, .Local) ?? return .None
     if !emit_obj_cas_digest(raw.view_of()).eq(receipt.obj_cas) { return .None }
     .Some("$objs_root/${receipt.obj_name}")
 }
@@ -466,7 +624,7 @@ priv fn obj_receipt_verify_object_at(objs_fd: std.os.DirFd, objs_root: str, rece
 /// non-empty file of exactly the recorded length whose CAS digest is the recorded one. A symlinked
 /// root or object, a missing name, a truncation and a same-size corruption all answer `None`, so
 /// the caller compiles instead of linking.
-pub fn obj_receipt_object(objs_root: str, receipt: ObjReceipt) -> Option<str> needs { std.os.Libc } {
+priv fn obj_receipt_object(objs_root: str, receipt: ObjReceipt) -> Option<str> needs { std.os.Libc } {
     if !obj_receipt_entry_ok(receipt) { return .None }
     let objs_fd = (try emit_open_real_dir(objs_root)).ok() ?? return .None
     defer std.os.DirFd.close_quiet(move objs_fd)
@@ -479,6 +637,15 @@ pub fn obj_receipt_object(objs_root: str, receipt: ObjReceipt) -> Option<str> ne
 /// of linking a half-published set. Repeated `obj_name` receipts share one stat and must agree on
 /// length.
 pub fn obj_receipt_fence_ok(objs_root: str, receipts: Vec<ObjReceipt>) -> bool needs { std.os.Libc } {
+    obj_receipt_fence_ok_with(objs_root, receipts, .Local)
+}
+
+/// Shared fence over one pinned `objs_root`, enforcing [[BlobTier.stat_ok]] on each distinct entry.
+priv fn obj_receipt_fence_ok_with(
+    objs_root: str,
+    receipts: Vec<ObjReceipt>,
+    tier: BlobTier,
+) -> bool needs { std.os.Libc } {
     if receipts.len() == 0u64 { return true }
     let dir: std.os.DirFd = (try emit_open_real_dir(objs_root)).ok() ?? return false
     defer std.os.DirFd.close_quiet(move dir)
@@ -489,29 +656,46 @@ pub fn obj_receipt_fence_ok(objs_root: str, receipts: Vec<ObjReceipt>) -> bool n
             if cached_len != r.obj_len { return false }
             continue
         }
-        let st: std.sys.CStat = (try dir.fstatat(r.obj_name, std.os.AT_SYMLINK_NOFOLLOW)).ok() ?? return false
+        let st: std.sys.CStat = (try dir.fstatat(r.obj_name, std.os.AT_SYMLINK_NOFOLLOW)).ok()
+            ?? return false
         let meta = std.sys.stat_meta(st)
+        if tier is .Host && meta.kind is std.sys.FileKind.File && std.sys.stat_nlink(st) == 0u64 {
+            st = (try dir.fstatat(r.obj_name, std.os.AT_SYMLINK_NOFOLLOW)).ok() ?? return false
+            meta = std.sys.stat_meta(st)
+        }
         if !(meta.kind is std.sys.FileKind.File) || meta.len != r.obj_len { return false }
+        if !tier.stat_ok(st) { return false }
         seen.insert(r.obj_name.clone(), meta.len)
     }
     true
 }
 
+/// Read one raw `.k2r` receipt frame for `key` directly under pinned `receipt_fd`, returning its
+/// [[BlobRead]] classification.
+priv fn obj_receipt_read_frame_status_at(
+    receipt_fd: std.os.DirFd,
+    key: blood.Hash,
+    tier: BlobTier,
+) -> BlobRead needs { std.os.Libc } {
+    obj_receipt_read_bounded_status_at(receipt_fd, obj_receipt_leaf(key), OBJ_RECEIPT_MAX_BYTES, tier)
+}
+
 /// Read one raw `.k2r` receipt frame for `key` directly under pinned `receipt_fd`.
-priv fn obj_receipt_read_frame_at(receipt_fd: std.os.DirFd, key: blood.Hash) -> Option<Vec<u8>> needs { std.os.Libc } {
-    obj_receipt_read_bounded_at(receipt_fd, obj_receipt_leaf(key), OBJ_RECEIPT_MAX_BYTES)
+priv fn obj_receipt_read_frame_at(
+    receipt_fd: std.os.DirFd,
+    key: blood.Hash,
+    tier: BlobTier,
+) -> Option<Vec<u8>> needs { std.os.Libc } {
+    match obj_receipt_read_frame_status_at(receipt_fd, key, tier) {
+        .Ok(raw) => .Some(raw)
+        .Missing | .Unlinked | .Invalid => .None
+    }
 }
 
 /// Read and parse one `.k2r` receipt for `key` directly under pinned `receipt_fd`.
 priv fn obj_receipt_load_at(receipt_fd: std.os.DirFd, key: blood.Hash) -> Option<ObjReceipt> needs { std.os.Libc } {
-    let raw = obj_receipt_read_frame_at(receipt_fd, key) ?? return .None
+    let raw = obj_receipt_read_frame_at(receipt_fd, key, .Local) ?? return .None
     obj_receipt_parse(raw)
-}
-
-pub fn ObjectReceipts.load(receipts: ObjectReceipts, key: blood.Hash) -> Option<ObjReceipt> needs { std.os.Libc } {
-    let receipt_fd = obj_receipt_open_dir(receipts) ?? return .None
-    defer std.os.DirFd.close_quiet(move receipt_fd)
-    obj_receipt_load_at(receipt_fd, key)
 }
 
 /// Ask for one shard's published evidence. Both `objs_root` and `receipts.dir` must be real
@@ -547,15 +731,97 @@ priv fn obj_receipt_parse_par(raws: [Vec<u8>]) -> Vec<Option<ObjReceipt>> {
 /// parsing frames and hashing objects, most of a warm build's ask time, run across `PoolTasks`,
 /// `OBJ_RECEIPT_ASK_CHUNK` asks at a time.
 pub fn ObjectReceipts.ask_many(receipts: ObjectReceipts, objs_root: str, scope: blood.Hash, asks: Vec<(ShardKind, blood.Hash)>) -> Vec<Option<(ObjReceipt, str)>> needs { std.os.Libc } {
+    let unused_corrupt = false
+    obj_receipt_ask_many_roots(receipts, objs_root, .Local, scope, asks, mut unused_corrupt)
+}
+
+/// Resolve `r` against the fallback `host_raw` directory when `objs_root` held a mismatched copy,
+/// caching the hashed `(len, cas)` in `seen_host` so duplicate asks in the same or later chunks
+/// neither stay poisoned by a bad local digest nor re-read and re-hash the host file.
+priv fn obj_receipt_try_host_fallback(
+    host_raw: i32,
+    r: ObjReceipt,
+    mut seen_host: Map<str, (u64, blood.Hash)>,
+    mut host_corrupt: bool,
+) -> bool needs { std.os.Libc } {
+    if host_raw < 0i32 { return false }
+    if seen_host.get_cloned(r.obj_name) is .Some((hlen, hcas)) {
+        if hlen == r.obj_len && hcas.eq(r.obj_cas) { return true }
+        host_corrupt = true
+        return false
+    }
+    let .Some(hr) = obj_receipt_read_host_object_raw(host_raw, r, mut host_corrupt) else {
+        return false
+    }
+    let hcas = emit_obj_cas_digest(hr.view_of())
+    seen_host.insert(r.obj_name.clone(), (r.obj_len, hcas))
+    if hcas.eq(r.obj_cas) { return true }
+    host_corrupt = true
+    false
+}
+
+/// Shared implementation of [[ObjectReceipts.ask_many]] that verifies each receipt and object under
+/// `objs_root` first (enforcing [[emit_host_blob_stat_ok]] when `roots` is `.Host`) and, for `o*`
+/// objects missing or mismatched in `objs_root` under `.LocalThenHost`, falls back to `host` with
+/// [[emit_host_blob_stat_ok]]. Raises `host_corrupt` when a host-root entry is present yet invalid.
+priv fn obj_receipt_ask_many_roots(
+    receipts: ObjectReceipts,
+    objs_root: str,
+    roots: ObjAskRoots,
+    scope: blood.Hash,
+    asks: Vec<(ShardKind, blood.Hash)>,
+    mut host_corrupt: bool,
+) -> Vec<Option<(ObjReceipt, str)>> needs { std.os.Libc } {
     let n = asks.len()
     if n == 0 { return [] }
-    let objs_fd = (try emit_open_real_dir(objs_root)).ok() ?? return Vec.filled(n, .None)
+    let primary_tier: BlobTier = if roots is .Host { .Host } else { .Local }
+    let objs_fd: std.os.DirFd = match move (try emit_open_real_dir(objs_root)) {
+        .Ok(fd) => fd
+        .Err(err) => {
+            let missing = err is EmitFault.StoreIo { code, .. } && code == std.os.ENOENT
+            if !missing && primary_tier is .Host { host_corrupt = true }
+            return Vec.filled(n, .None)
+        }
+    }
     defer std.os.DirFd.close_quiet(move objs_fd)
-    let receipt_fd = obj_receipt_open_dir(receipts) ?? return Vec.filled(n, .None)
+    let receipt_fd = if primary_tier is .Host
+        && obj_receipt_parent_root(receipts.dir) is .Some(parent)
+        && emit_trim_slash(parent) == emit_trim_slash(objs_root) {
+        match move (try objs_fd.open_dir_at_nofollow(OBJ_RECEIPT_LEAF)) {
+            .Ok(child) => match move emit_verify_dir_fd(move child) {
+                .Some(fd) => fd
+                .None => { host_corrupt = true; return Vec.filled(n, .None) }
+            }
+            .Err(std.os.Errno { code }) => {
+                if code != std.os.ENOENT { host_corrupt = true }
+                return Vec.filled(n, .None)
+            }
+        }
+    } else {
+        obj_receipt_open_dir(receipts) ?? return Vec.filled(n, .None)
+    }
     defer std.os.DirFd.close_quiet(move receipt_fd)
+    let host_dir: str = match roots { .LocalThenHost { host } => host.clone(), _ => "" }
+    let host_raw: i32 = if host_dir != "" {
+        let hopen: std.Result<i32, EmitFault> = try {
+            .Ok(std.os.DirFd.into_raw(emit_open_real_dir(host_dir)?))
+        } catch {
+            err => .Err(err)
+        }
+        match hopen {
+            .Ok(raw) => raw
+            .Err(EmitFault.StoreIo { code, .. }) if code == std.os.ENOENT => -1i32
+            .Err(_) => { host_corrupt = true; -1i32 }
+        }
+    } else { -1i32 }
+    defer { if host_raw >= 0i32 { std.os.DirFd.close_quiet(std.os.DirFd.from_raw(host_raw)) } }
     let out: Vec<Option<(ObjReceipt, str)>> = Vec.with_capacity(n)
-    // Cache `(len, cas)` by `obj_name` within this call so asks sharing an object file hash it once.
+    // Cache `(len, cas)` per root so asks sharing an object file hash each root at most once, and
+    // a damaged local copy never poisons a valid host fallback in the same or a later chunk.
     let seen_objs: Map<str, (u64, blood.Hash)> = Map.new()
+    let seen_host: Map<str, (u64, blood.Hash)> = Map.new()
+    let local_absent: Map<str, bool> = Map.new()
+    let local_miss_len: Map<str, u64> = Map.new()
     let lo: u64 = 0u64
     while lo < n {
         let hi = if lo + OBJ_RECEIPT_ASK_CHUNK < n { lo + OBJ_RECEIPT_ASK_CHUNK } else { n }
@@ -564,8 +830,11 @@ pub fn ObjectReceipts.ask_many(receipts: ObjectReceipts, objs_root: str, scope: 
         let framed_at: Vec<u64> = Vec.with_capacity(hi - lo)
         for i: u64 in lo..hi {
             let (kind, spec) = asks[i]
-            if obj_receipt_read_frame_at(receipt_fd, obj_receipt_key(scope, kind, spec)) is .Some(raw) {
-                frames.push(raw); framed_at.push(i)
+            let rkey = obj_receipt_key(scope, kind, spec)
+            match obj_receipt_read_frame_status_at(receipt_fd, rkey, primary_tier) {
+                .Ok(raw) => { frames.push(raw); framed_at.push(i) }
+                .Invalid => if primary_tier is .Host { host_corrupt = true }
+                .Missing | .Unlinked => ()
             }
         }
         let parsed = obj_receipt_parse_par(frames.view_of())
@@ -576,32 +845,105 @@ pub fn ObjectReceipts.ask_many(receipts: ObjectReceipts, objs_root: str, scope: 
             if fi >= framed_at.len() { break }
             let i = framed_at[fi]
             fi += 1u64
-            let .Some(receipt) = slot else { continue }
+            let .Some(receipt) = slot else {
+                if primary_tier is .Host { host_corrupt = true }
+                continue
+            }
             let (kind, spec) = asks[i]
-            if !obj_receipt_header_ok(receipt, scope, kind, spec) { continue }
+            if !obj_receipt_header_ok(receipt, scope, kind, spec) {
+                if primary_tier is .Host { host_corrupt = true }
+                continue
+            }
             found[i - lo] = Option.Some { value: receipt }
         }
-        // Read each distinct object the surviving receipts name once and hash them in parallel.
+        // Read each distinct object per root once and hash them in parallel.
         let ok: Vec<bool> = Vec.filled(hi - lo, false)
+        let ok_host: Vec<bool> = Vec.filled(hi - lo, false)
         let objs: Vec<Vec<u8>> = []
         let obj_names: Vec<str> = []
         let obj_lens: Vec<u64> = []
-        let chunk_objs: compiler.TableIndex = compiler.TableIndex.new()
+        let obj_from_host: Vec<bool> = []
+        let chunk_primary: Map<str, u64> = Map.new()
+        let chunk_host: Map<str, u64> = Map.new()
         let obj_at: Vec<(u64, u64)> = []
         for k: u64 in 0..found.len() {
             let .Some(r) = found[k] else { continue }
+            // Always consult the primary root first so a prior host hit for the same `obj_name`
+            // (with a different length) cannot hide a matching local file or raise `host_corrupt`.
             if seen_objs.get_cloned(r.obj_name) is .Some((slen, scas)) {
-                ok[k] = slen == r.obj_len && scas.eq(r.obj_cas)
+                if slen == r.obj_len && scas.eq(r.obj_cas) {
+                    ok[k] = true
+                    continue
+                }
+                if primary_tier is .Host {
+                    host_corrupt = true
+                    continue
+                }
+            } else if chunk_primary.get_cloned(r.obj_name) is .Some(oi) {
+                if obj_lens[oi] == r.obj_len {
+                    obj_at.push((k, oi))
+                    continue
+                }
+                if primary_tier is .Host {
+                    host_corrupt = true
+                    continue
+                }
+            } else if primary_tier is .Host {
+                if obj_receipt_read_host_object_raw(objs_fd.raw_fd(), r, mut host_corrupt) is .Some(raw) {
+                    let oi = objs.len()
+                    obj_names.push(r.obj_name.clone())
+                    objs.push(raw)
+                    obj_lens.push(r.obj_len)
+                    obj_from_host.push(false)
+                    chunk_primary.insert(r.obj_name.clone(), oi)
+                    obj_at.push((k, oi))
+                }
+                continue
+            } else {
+                let skip_local = local_absent.get_cloned(r.obj_name) is .Some(true)
+                    || (local_miss_len.get_cloned(r.obj_name) is .Some(ml) && ml == r.obj_len)
+                if !skip_local {
+                    match obj_receipt_read_object_status_at(objs_fd, r, .Local) {
+                        .Ok(raw) => {
+                            let oi = objs.len()
+                            obj_names.push(r.obj_name.clone())
+                            objs.push(raw)
+                            obj_lens.push(r.obj_len)
+                            obj_from_host.push(false)
+                            chunk_primary.insert(r.obj_name.clone(), oi)
+                            obj_at.push((k, oi))
+                            continue
+                        }
+                        .Missing => local_absent.insert(r.obj_name.clone(), true)
+                        .Invalid | .Unlinked => local_miss_len.insert(r.obj_name.clone(), r.obj_len)
+                    }
+                }
+            }
+            if host_raw < 0i32 || !r.obj_name.starts_with("o") { continue }
+            if seen_host.get_cloned(r.obj_name) is .Some((hlen, hcas)) {
+                if hlen == r.obj_len && hcas.eq(r.obj_cas) {
+                    ok[k] = true
+                    ok_host[k] = true
+                } else {
+                    host_corrupt = true
+                }
                 continue
             }
-            if chunk_objs.lookup<str>(obj_names, r.obj_name) is .Some(oi) {
-                if obj_lens[oi] == r.obj_len { obj_at.push((k, oi)) }
+            if chunk_host.get_cloned(r.obj_name) is .Some(oi) {
+                if obj_lens[oi] == r.obj_len {
+                    obj_at.push((k, oi))
+                } else {
+                    host_corrupt = true
+                }
                 continue
             }
-            if obj_receipt_read_object_at(objs_fd, r) is .Some(raw) {
-                let oi = chunk_objs.intern<str>(mut obj_names, r.obj_name.clone())
+            if obj_receipt_read_host_object_raw(host_raw, r, mut host_corrupt) is .Some(raw) {
+                let oi = objs.len()
+                obj_names.push(r.obj_name.clone())
                 objs.push(raw)
                 obj_lens.push(r.obj_len)
+                obj_from_host.push(true)
+                chunk_host.insert(r.obj_name.clone(), oi)
                 obj_at.push((k, oi))
             }
         }
@@ -609,17 +951,34 @@ pub fn ObjectReceipts.ask_many(receipts: ObjectReceipts, objs_root: str, scope: 
             let cas = emit_obj_cas_digests_par(objs.view_of())
             objs = []
             for oi: u64 in 0..obj_names.len() {
-                seen_objs.insert(obj_names[oi].clone(), (obj_lens[oi], cas[oi]))
+                if obj_from_host[oi] {
+                    seen_host.insert(obj_names[oi].clone(), (obj_lens[oi], cas[oi]))
+                } else {
+                    seen_objs.insert(obj_names[oi].clone(), (obj_lens[oi], cas[oi]))
+                }
             }
             for (k, oi) in obj_at {
-                if found[k] is .Some(r) && cas[oi].eq(r.obj_cas) { ok[k] = true }
+                let .Some(r) = found[k] else { continue }
+                if cas[oi].eq(r.obj_cas) {
+                    ok[k] = true
+                    ok_host[k] = obj_from_host[oi]
+                } else if obj_from_host[oi] || primary_tier is .Host {
+                    host_corrupt = true
+                } else if obj_receipt_try_host_fallback(
+                    host_raw, r, mut seen_host, mut host_corrupt,
+                ) {
+                    // A same-length damaged local copy must not hide a valid shared host blob.
+                    ok[k] = true
+                    ok_host[k] = true
+                }
             }
         }
         let k: u64 = 0u64
         for slot in move found {
             match slot {
                 .Some(r) if ok[k] => {
-                    let path = "$objs_root/${r.obj_name}"
+                    let root = if ok_host[k] { host_dir } else { objs_root }
+                    let path = "$root/${r.obj_name}"
                     out.push(Option.Some { value: (r, path) })
                 }
                 _ => out.push(Option.None)
@@ -665,8 +1024,14 @@ pub fn ObjectReceipts.ensure_dir(receipts: ObjectReceipts) -> bool needs { std.o
 /// Read the sealed `.k2g` frame for `key` directly under pinned `receipt_fd` (a regular file, never
 /// a symlink, of at most `OBJ_RECEIPT_MAX_BYTES`) and confirm its head and compressed body unseal
 /// to `key` under `OBJ_RECEIPT_SHARD_GLUE_DOMAIN`.
-priv fn obj_receipt_glue_read_frame_at(receipt_fd: std.os.DirFd, key: blood.Hash) -> Option<Vec<u8>> needs { std.os.Libc } {
-    let raw = obj_receipt_read_bounded_at(receipt_fd, obj_receipt_glue_leaf(key), OBJ_RECEIPT_MAX_BYTES) ?? return .None
+priv fn obj_receipt_glue_read_frame_at(
+    receipt_fd: std.os.DirFd,
+    key: blood.Hash,
+    tier: BlobTier,
+) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let raw = obj_receipt_read_bounded_at(
+        receipt_fd, obj_receipt_glue_leaf(key), OBJ_RECEIPT_MAX_BYTES, tier,
+    ) ?? return .None
     let got = obj_receipt_unseal(OBJ_RECEIPT_SHARD_GLUE_DOMAIN, raw.view_of()) ?? return .None
     if got != key { return .None }
     .Some(raw)
@@ -676,8 +1041,12 @@ priv fn obj_receipt_glue_read_frame_at(receipt_fd: std.os.DirFd, key: blood.Hash
 /// (never a symlink) of at most `OBJ_RECEIPT_MAX_BYTES` whose head and compressed body both name
 /// `key` and whose body passes [[obj_receipt_glue_decode]] (at most `OBJ_RECEIPT_MAX_BYTES`
 /// uncompressed, one ref per body, in step by symbol).
-priv fn obj_receipt_glue_load_at(receipt_fd: std.os.DirFd, key: blood.Hash) -> Option<ObjShardGlue> needs { std.os.Libc } {
-    let raw = obj_receipt_glue_read_frame_at(receipt_fd, key) ?? return .None
+priv fn obj_receipt_glue_load_at(
+    receipt_fd: std.os.DirFd,
+    key: blood.Hash,
+    tier: BlobTier,
+) -> Option<ObjShardGlue> needs { std.os.Libc } {
+    let raw = obj_receipt_glue_read_frame_at(receipt_fd, key, tier) ?? return .None
     obj_receipt_glue_decode(raw.items.slice_u8(OBJ_RECEIPT_HEAD_BYTES, raw.len()))
 }
 
@@ -698,7 +1067,7 @@ priv fn obj_receipt_glue_open_dir(path: str, key: blood.Hash) -> Option<std.os.D
 priv fn obj_receipt_glue_valid(path: str, key: blood.Hash) -> bool needs { std.os.Libc } {
     let receipt_fd = obj_receipt_glue_open_dir(path, key) ?? return false
     defer std.os.DirFd.close_quiet(move receipt_fd)
-    obj_receipt_glue_load_at(receipt_fd, key) is .Some
+    obj_receipt_glue_load_at(receipt_fd, key, .Local) is .Some
 }
 
 /// Whether `key` at the exact `path` was already verified during this build.
@@ -714,8 +1083,14 @@ priv fn obj_receipt_glue_mark_verified(receipts: ObjectReceipts, key: blood.Hash
 
 /// Verify `key`'s `.k2g` bundle under pinned `receipt_fd` and record `(key, path)` in `verified`
 /// on success. Callers check [[obj_receipt_glue_verified_hit]] before opening `receipt_fd`.
-priv fn obj_receipt_glue_valid_cached_at(receipt_fd: std.os.DirFd, path: str, key: blood.Hash, mut verified: Map<blood.Hash, str>) -> bool needs { std.os.Libc } {
-    if obj_receipt_glue_load_at(receipt_fd, key) is .None { return false }
+priv fn obj_receipt_glue_valid_cached_at(
+    receipt_fd: std.os.DirFd,
+    path: str,
+    key: blood.Hash,
+    mut verified: Map<blood.Hash, str>,
+    tier: BlobTier,
+) -> bool needs { std.os.Libc } {
+    if obj_receipt_glue_load_at(receipt_fd, key, tier) is .None { return false }
     verified.insert(key, path.clone())
     true
 }
@@ -727,20 +1102,22 @@ priv fn obj_receipt_glue_valid_cached(path: str, key: blood.Hash, mut verified: 
     if obj_receipt_glue_verified_hit(path, key, verified) { return true }
     let receipt_fd = obj_receipt_glue_open_dir(path, key) ?? return false
     defer std.os.DirFd.close_quiet(move receipt_fd)
-    obj_receipt_glue_valid_cached_at(receipt_fd, path, key, mut verified)
+    obj_receipt_glue_valid_cached_at(receipt_fd, path, key, mut verified, .Local)
 }
 
 /// Write `frame` to `path` after verifying it seals to `key`; on a concurrent write error,
 /// succeed only if the surviving bundle under pinned `receipt_fd` verifies as `key`.
-priv fn obj_receipt_glue_write(receipt_fd: std.os.DirFd, path: str, key: blood.Hash, frame: [u8]) -> bool needs { std.os.Libc } {
+priv fn obj_receipt_glue_write(
+    receipt_fd: std.os.DirFd,
+    path: str,
+    key: blood.Hash,
+    frame: [u8],
+    tier: BlobTier,
+) -> bool needs { std.os.Libc } {
     let sealed = obj_receipt_unseal(OBJ_RECEIPT_SHARD_GLUE_DOMAIN, frame) ?? return false
     if !sealed.eq(key) { return false }
-    try {
-        std.os.replace_file(path, frame, std.os.Durability.RenameOnly)?
-        true
-    } catch {
-        std.os.Errno { .. } => obj_receipt_glue_load_at(receipt_fd, key) is .Some
-    }
+    if emit_replace_file_mode(path, frame, tier.file_mode()) == 0 { return true }
+    obj_receipt_glue_load_at(receipt_fd, key, tier) is .Some
 }
 
 /// Publish one shard's sealed glue bundle (`frame`, from [[obj_shard_glue_seal]]) as the file its
@@ -751,22 +1128,39 @@ priv fn obj_receipt_glue_write(receipt_fd: std.os.DirFd, path: str, key: blood.H
 /// naming glue that did not land. It holds no state beyond the bundle's own path, so calls for
 /// distinct keys run concurrently across `PoolTasks` (`emit_receipt_publish_glue`).
 pub fn ObjectReceipts.publish_shard_glue(receipts: ObjectReceipts, key: blood.Hash, frame: [u8]) -> bool needs { std.os.Libc } {
+    obj_receipt_publish_shard_glue_mode(receipts, key, frame, .Local)
+}
+
+priv fn obj_receipt_publish_shard_glue_mode(
+    receipts: ObjectReceipts,
+    key: blood.Hash,
+    frame: [u8],
+    tier: BlobTier,
+) -> bool needs { std.os.Libc } {
     let receipt_fd = obj_receipt_open_dir(receipts) ?? return false
     defer std.os.DirFd.close_quiet(move receipt_fd)
-    if obj_receipt_glue_load_at(receipt_fd, key) is .Some { return true }
-    obj_receipt_glue_write(receipt_fd, obj_receipt_glue_path(receipts, key), key, frame)
+    if obj_receipt_glue_load_at(receipt_fd, key, tier) is .Some { return true }
+    obj_receipt_glue_write(receipt_fd, obj_receipt_glue_path(receipts, key), key, frame, tier)
 }
 
 /// [[ObjectReceipts.publish_shard_glue]] backed by a per-build `verified` map so a `.k2g` blob
 /// already verified at the same path is neither re-read nor re-hashed. Failed publishes (mismatched
 /// frame, symlinked receipt directory, or I/O error) are never inserted.
-priv fn obj_receipt_publish_shard_glue_cached(receipts: ObjectReceipts, key: blood.Hash, frame: [u8], mut verified: Map<blood.Hash, str>) -> bool needs { std.os.Libc } {
+priv fn obj_receipt_publish_shard_glue_cached(
+    receipts: ObjectReceipts,
+    key: blood.Hash,
+    frame: [u8],
+    mut verified: Map<blood.Hash, str>,
+    tier: BlobTier,
+) -> bool needs { std.os.Libc } {
     let path = obj_receipt_glue_path(receipts, key)
     if obj_receipt_glue_verified_hit(path, key, verified) { return true }
     let receipt_fd = obj_receipt_open_dir(receipts) ?? return false
     defer std.os.DirFd.close_quiet(move receipt_fd)
-    if obj_receipt_glue_valid_cached_at(receipt_fd, path, key, mut verified) { return true }
-    if !obj_receipt_glue_write(receipt_fd, path, key, frame) { return false }
+    if obj_receipt_glue_valid_cached_at(receipt_fd, path, key, mut verified, tier) {
+        return true
+    }
+    if !obj_receipt_glue_write(receipt_fd, path, key, frame, tier) { return false }
     verified.insert(key, move path)
     true
 }
@@ -780,25 +1174,59 @@ priv fn obj_receipt_publish_shard_glue_cached(receipts: ObjectReceipts, key: blo
 pub fn ObjectReceipts.read_shard_glue(receipts: ObjectReceipts, key: blood.Hash) -> Option<ObjShardGlue> needs { std.os.Libc } {
     let receipt_fd = obj_receipt_open_dir(receipts) ?? return .None
     defer std.os.DirFd.close_quiet(move receipt_fd)
-    obj_receipt_glue_load_at(receipt_fd, key)
+    obj_receipt_glue_load_at(receipt_fd, key, .Local)
 }
 
 /// Fewest distinct `.k2g` glue bundles read together before fanning out across `PoolTasks`.
 priv const OBJ_RECEIPT_GLUE_READ_PAR_MIN: u64 = 4u64
 
+/// Which receipt store supplied a `.k2g` bundle in [[obj_receipt_read_shard_glue_many]].
+@derive(Copy, std.Eq)
+priv enum GlueStore { Local, Seed, Host }
+
+priv fn obj_receipt_read_shard_glue_tiered(
+    receipts: ObjectReceipts,
+    seed_rcpts: Option<ObjectReceipts>,
+    host_rcpts: Option<ObjectReceipts>,
+    key: blood.Hash,
+) -> Option<(ObjShardGlue, GlueStore)> needs { std.os.Libc } {
+    if receipts.read_shard_glue(key) is .Some(g) { return .Some((g, .Local)) }
+    if seed_rcpts is .Some(sr) && sr.read_shard_glue(key) is .Some(g) {
+        return .Some((g, .Seed))
+    }
+    if host_rcpts is .Some(hr) {
+        let rfd = obj_receipt_open_dir(hr) ?? return .None
+        defer std.os.DirFd.close_quiet(move rfd)
+        if obj_receipt_glue_load_at(rfd, key, .Host) is .Some(g) {
+            return .Some((g, .Host))
+        }
+    }
+    .None
+}
+
 /// [[ObjectReceipts.read_shard_glue]] for every key of `keys`, answered in `keys` order.
 /// From `OBJ_RECEIPT_GLUE_READ_PAR_MIN` keys and two workers the reads, unseals and unpacks run
 /// across `PoolTasks`; each bundle lives at its own content-addressed path and is never unlinked
 /// on failure.
-priv fn obj_receipt_read_shard_glue_many(receipts: ObjectReceipts, keys: [blood.Hash], workers: u64) -> Vec<Option<ObjShardGlue>> needs { std.os.Libc } {
+priv fn obj_receipt_read_shard_glue_many(
+    receipts: ObjectReceipts,
+    keys: [blood.Hash],
+    workers: u64,
+    seed_rcpts: Option<ObjectReceipts> = .None,
+    host_rcpts: Option<ObjectReceipts> = .None,
+) -> Vec<Option<(ObjShardGlue, GlueStore)>> needs { std.os.Libc } {
     let n = keys.len()
     if workers <= 1u64 || n < OBJ_RECEIPT_GLUE_READ_PAR_MIN {
-        let out: Vec<Option<ObjShardGlue>> = Vec.with_capacity(n)
-        for i: u64 in 0..n { out.push(receipts.read_shard_glue(keys[i])) }
+        let out: Vec<Option<(ObjShardGlue, GlueStore)>> = Vec.with_capacity(n)
+        for i: u64 in 0..n {
+            out.push(obj_receipt_read_shard_glue_tiered(receipts, seed_rcpts, host_rcpts, keys[i]))
+        }
         return out
     }
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-        std.tasks.par_map(keys, |k: blood.Hash| -> Option<ObjShardGlue> { receipts.read_shard_glue(k) })
+        std.tasks.par_map(keys, |k: blood.Hash| -> Option<(ObjShardGlue, GlueStore)> {
+            obj_receipt_read_shard_glue_tiered(receipts, seed_rcpts, host_rcpts, k)
+        })
     }
 }
 
@@ -808,18 +1236,21 @@ priv fn obj_receipt_read_shard_glue_many(receipts: ObjectReceipts, keys: [blood.
 /// against unverified bytes ([[ObjectReceipts.ask]] re-hashes the object a receipt names). Refuses
 /// a symlinked or missing receipt directory.
 pub fn ObjectReceipts.publish(receipts: ObjectReceipts, receipt: ObjReceipt) -> bool needs { std.os.Libc } {
+    obj_receipt_publish_mode(receipts, receipt, EMIT_LOCAL_BLOB_MODE)
+}
+
+priv fn obj_receipt_publish_mode(
+    receipts: ObjectReceipts,
+    receipt: ObjReceipt,
+    mode: u32,
+) -> bool needs { std.os.Libc } {
     let receipt_fd = obj_receipt_open_dir(receipts) ?? return false
     defer std.os.DirFd.close_quiet(move receipt_fd)
     let frame = obj_receipt_frame(receipt)
     if frame.len() == 0u64 || frame.len() > OBJ_RECEIPT_MAX_BYTES { return false }
     let Option.Some(kind) = obj_receipt_shard_kind(receipt.kind, receipt.bucket) else { return false }
     let path = obj_receipt_path(receipts, obj_receipt_key(receipt.scope, kind, receipt.spec_digest))
-    try {
-        std.os.replace_file(path, frame.view_of(), std.os.Durability.RenameOnly)?
-        true
-    } catch {
-        std.os.Errno { .. } => false
-    }
+    emit_replace_file_mode(path, frame.view_of(), mode) == 0
 }
 
 /// Fewest receipts or unique glue bundles one publish batch writes before it fans out across
@@ -834,15 +1265,25 @@ pub const OBJ_RECEIPT_PUBLISH_PAR_MIN: u64 = 16u64
 /// publish does. A batch naming one key twice publishes serially, so the last receipt wins as it
 /// always has.
 pub fn ObjectReceipts.publish_many(receipts: ObjectReceipts, rs: [ObjReceipt]) -> Vec<bool> needs { std.os.Libc } {
+    obj_receipt_publish_many_mode(receipts, rs, EMIT_LOCAL_BLOB_MODE)
+}
+
+priv fn obj_receipt_publish_many_mode(
+    receipts: ObjectReceipts,
+    rs: [ObjReceipt],
+    mode: u32,
+) -> Vec<bool> needs { std.os.Libc } {
     let n = rs.len()
     let distinct = n >= OBJ_RECEIPT_PUBLISH_PAR_MIN && obj_receipt_keys_distinct(rs)
     if !distinct {
         let out: Vec<bool> = Vec.with_capacity(n)
-        for i: u64 in 0..n { out.push(receipts.publish(rs[i])) }
+        for i: u64 in 0..n { out.push(obj_receipt_publish_mode(receipts, rs[i], mode)) }
         return out
     }
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-        std.tasks.par_map(rs, |r: ObjReceipt| -> bool { receipts.publish(r) })
+        std.tasks.par_map(rs, |r: ObjReceipt| -> bool {
+            obj_receipt_publish_mode(receipts, r, mode)
+        })
     }
 }
 
