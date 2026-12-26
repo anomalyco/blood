@@ -26,8 +26,8 @@ blood test pkg/ui/slab_tests.blood pkg/ui/slab_layout_tests.blood pkg/ui/slab_mo
 
 ## Reference notes
 
-Retained UI toolkit layered over `abi`, `color`, `gpu`, `motion`, `ui.authority`, `ui.doc`,
-`ui.handoff`, `ui.render_plan`, and `ui.tokens` (`caps: []`). Namespaces: `ui`, `ui.engine`,
+Retained UI toolkit layered over `abi`, `color`, `gpu`, `motion`, `ui.doc`, and `ui.tokens`
+(`caps: []`). Namespaces: `ui`, `ui.engine`, `ui.authority`, `ui.handoff`, `ui.render_plan`,
 `ui.kit`, `ui.motion`, `ui.canvas`, and `ui.ios` (runnable examples live in the nested
 `ui.examples` package). Native builds link the target OS host from `mac/`, `linux/`, or `win/`.
 

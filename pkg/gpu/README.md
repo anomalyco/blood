@@ -1,7 +1,7 @@
 # gpu
 
 Pure-Blood, zero-FFI core primitives designed for GPU hosts (such as `pkg/ui` and native or
-WebGPU backends; used in-repo by `pkg/ui/render_plan` and `pkg/ui`). `caps: []`, zero
+WebGPU backends; used in-repo by `pkg/ui`). `caps: []`, zero
 dependencies beyond `std`, zero `unsafe`, and every
 post-construction hot path in the core modules (`layout`, `lease`, `ring`, `cache`, including
 `CacheKey.hash_bytes` and `CacheKey.hash_pair`) carries `@budget(max_heap_allocs: 0)`. The

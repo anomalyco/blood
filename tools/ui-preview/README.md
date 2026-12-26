@@ -31,8 +31,7 @@ PREVIEW_HEIGHT=220 tools/ui-preview/build.sh path/to/view.blood target/my-view
 ```
 
 The script stages that file with `std`, `verify`, `abi`, `color`, `gpu`, `motion`, `ui`,
-`ui.tokens`,
-`ui.authority`, `ui.doc`, `ui.handoff`, `ui.render_plan`, `ui.web`, and the
+`ui.tokens`, `ui.doc`, `ui.web`, and the
 thin Wasm exports in `frame.blood` (`open_surface`, `close_surface`,
 `step_surface`, `edit_surface`, and `read_surface_*`). Its store lives in
 `.blood/ui-preview`. Run one build at a time per checkout. The output includes

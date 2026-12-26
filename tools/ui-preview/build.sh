@@ -28,7 +28,7 @@ for d in "$stage/pkg"/*; do
 done
 printf 'Workspace { members: [%s, %s, %s] }\n' \
     '"std", "pkg/verify", "pkg/abi", "pkg/color", "pkg/gpu", "pkg/motion", "pkg/ui"' \
-    '"pkg/ui/tokens", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan"' \
+    '"pkg/ui/tokens", "pkg/ui/doc"' \
     '"pkg/ui/web", "pkg/preview"' > "$stage/workspace.blood"
 cp "$here/"{frame,package}.blood "$stage/pkg/preview/"
 cp "$view" "$stage/pkg/preview/view.blood"

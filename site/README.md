@@ -116,7 +116,7 @@ EOF
   sed 's/\bMsg\b/ui.beat.Msg/g' tools/ui-preview/frame.blood >pkg/preview/frame.blood
   printf 'Workspace { members: [%s, %s, %s] }\n' \
     '"std", "pkg/verify", "pkg/abi", "pkg/color", "pkg/gpu", "pkg/motion", "pkg/ui"' \
-    '"pkg/ui/tokens", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan"' \
+    '"pkg/ui/tokens", "pkg/ui/doc"' \
     '"pkg/ui/web", "pkg/audio", "pkg/audio/sfx", "pkg/preview"' >workspace.blood
   blood load --stage-only .
   blood --read-only-store check pkg/preview/Ui.blood pkg/preview/BeatSound.blood pkg/preview/frame.blood
