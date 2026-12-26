@@ -228,10 +228,19 @@ describe("markdown safety and rendering", () => {
     renderMarkdown("*a ".repeat(5000))
     expect(performance.now() - t0).toBeLessThan(500)
 
+    const n = 15000
+    const leaves = "\n\n" + "a *b* ".repeat(n)
+    const plain = "X".repeat(n + 1) + leaves
+    const heavy = "\uE000" + "T".repeat(n) + leaves
+    renderMarkdown(plain)
+    const tb = performance.now()
+    renderMarkdown(plain)
+    const baselineMs = performance.now() - tb
     const t1 = performance.now()
-    const sentinelOut = renderMarkdown("\uE000" + "T".repeat(5000) + "\n\n" + "a *b* ".repeat(5000))
-    expect(performance.now() - t1).toBeLessThan(500)
-    expect(sentinelOut).toContain("\uE000" + "T".repeat(5000))
+    const sentinelOut = renderMarkdown(heavy)
+    const heavyMs = performance.now() - t1
+    expect(heavyMs).toBeLessThan(Math.min(500, Math.max(baselineMs, 1) * 10))
+    expect(sentinelOut).toContain("\uE000" + "T".repeat(n))
     expect(sentinelOut).not.toContain("\uE001")
   })
 
