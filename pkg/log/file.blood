@@ -19,8 +19,8 @@ pub struct File.Config {
     /// succeeds.
     pub max_bytes: u64 = 0u64,
     /// Number of rotated backup files (`<path>.1` .. `<path>.<keep>`) to retain.
-    /// When `0`, `<path>` is truncated before a write that would reach `max_bytes` so the
-    /// triggering record survives.
+    /// When `0`, the open regular descriptor is truncated in place via `std.sys.Fs.truncate`
+    /// before a write that would reach `max_bytes` so the triggering record survives.
     pub keep: u8 = 0u8,
     /// When `true`, create missing parent directories via `std.sys.Fs.create_dir_mode` with mode
     /// `0o700` (`448`) before opening `path` (masked by umask on POSIX; ignored on Windows, where
@@ -55,6 +55,17 @@ priv enum TargetKind {
     NonRegular,
 }
 
+/// Open raw descriptor paired with its cached regular-file classification.
+@derive(Copy, Eq)
+priv struct OpenTarget {
+    priv fd: i32,
+    priv kind: TargetKind,
+}
+
+priv fn open_target(move h: std.os.Fd, kind: TargetKind) -> OpenTarget {
+    OpenTarget { fd: std.os.into_raw(move h), kind }
+}
+
 priv fn target_kind_of(kind: std.sys.FileKind) -> TargetKind {
     if kind is .File { .Regular } else { .NonRegular }
 }
@@ -79,9 +90,8 @@ priv enum FlushStatus {
 /// Result returned by `flush_one` after attempting to write one leased line.
 @derive(Copy)
 priv struct FlushOutcome {
-    priv fd: Option<i32>,
+    priv open: Option<OpenTarget>,
     priv written: u64,
-    priv target: TargetKind,
     priv status: FlushStatus,
 }
 
@@ -92,12 +102,11 @@ priv struct PendingLine {
 
 priv enum ClearSlot {
     Closed,
-    Acquired { fd: Option<i32>, path: str, keep: u8 },
+    Acquired { open: Option<OpenTarget>, path: str, keep: u8 },
 }
 
 priv struct FileState {
-    fd: Option<i32>,
-    priv target: TargetKind,
+    priv open: Option<OpenTarget>,
     priv line_boundary: LineBoundary,
     closed: bool,
     in_flight: bool,
@@ -218,12 +227,11 @@ priv fn file_open(move config: File.Config) -> std.sync.Mutex<FileState> needs {
                 (0u64, LineBoundary.NeedsTailCheck, TargetKind.Unknown)
             },
         }
-    let raw = std.os.into_raw(move fd)
+    let open = open_target(move fd, target)
     let wall_ns: u64 = std.sys.Clock.wall().ns.to_u64()
     let mono_ns: u64 = std.sys.Clock.now()
     std.sync.Mutex.new<FileState>(FileState {
-        fd: .Some(raw),
-        target,
+        open: .Some(open),
         line_boundary: boundary,
         closed: false,
         in_flight: false,
@@ -257,10 +265,10 @@ priv fn file_close(move m: std.sync.Mutex<FileState>) needs { std.sys.Fs } {
             }
         }
     }
-    if st.fd is .Some(raw) {
-        let h = std.os.from_raw(raw)
+    if st.open is .Some(ot) {
+        let h = std.os.from_raw(ot.fd)
         if !was_closed && !st.in_flight && st.line_boundary is .AfterWriteError {
-            let needs_nl: bool = if st.target is .NonRegular {
+            let needs_nl: bool = if ot.kind is .NonRegular {
                 true
             } else {
                 match (try std.sys.Fs.stat_fd(h)) {
@@ -282,8 +290,7 @@ priv fn file_close(move m: std.sync.Mutex<FileState>) needs { std.sys.Fs } {
 }
 
 priv struct WriteLease {
-    fd: Option<i32>,
-    priv target: TargetKind,
+    priv open: Option<OpenTarget>,
     priv boundary: LineBoundary,
     path: str,
     mode: u32,
@@ -307,19 +314,19 @@ priv fn file_enter_shadow(m: std.sync.Mutex<FileState>, meta: log.internal.SpanM
 }
 
 priv fn make_lease(mut st: FileState, move line: std.bytes.Bytes, tag: SpanLineTag) -> WriteLease {
-    let fd = st.fd
-    let target = st.target
-    st.fd = .None
-    st.target = .Unknown
-    let needs_path = (fd is .None)
-        || !(st.line_boundary is .Aligned)
-        || (st.max_bytes > 0
-            && !(target is .NonRegular)
-            && (st.keep > 0 || st.written > 0)
-            && reaches_limit(st.written, line.len(), st.max_bytes))
+    let open = st.open
+    st.open = .None
+    let needs_path = match open {
+        .None => true,
+        .Some(ot) => !(ot.kind is .NonRegular)
+            && (!(st.line_boundary is .Aligned)
+                || (st.max_bytes > 0
+                    && st.keep > 0
+                    && reaches_limit(st.written, line.len(), st.max_bytes))),
+    }
     let rot_path: str = if needs_path { st.path.clone() } else { "" }
     WriteLease {
-        fd, target, boundary: st.line_boundary, path: rot_path, mode: st.mode,
+        open, boundary: st.line_boundary, path: rot_path, mode: st.mode,
         max_bytes: st.max_bytes, keep: st.keep, written: st.written, line: move line, tag,
     }
 }
@@ -404,54 +411,55 @@ priv fn try_rename(src: str, dst: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.rename(src, dst)?; true } catch { std.sys.IoError { .. } => false }
 }
 
-priv fn rotate_file(move fd: std.os.Fd, path: str, mode: u32, keep: u8, prev_written: u64) -> (Option<i32>, u64) needs { std.sys.Fs } {
+/// Closes `fd`, shifts `.1`..`.<keep>` backups (`keep > 0`), and reopens `path` in append mode.
+priv fn rotate_file(
+    move fd: std.os.Fd,
+    path: str,
+    mode: u32,
+    keep: u8,
+    prev_written: u64,
+) -> (Option<OpenTarget>, u64) needs { std.sys.Fs } {
     std.sys.close_quiet(move fd)
-    if keep > 0u8 {
-        // Stop shifting and retain the active file on any probe or rename error so backups are never overwritten.
-        let shift_ok: bool = true
-        let i: u8 = keep
-        while i > 1u8 {
-            let src = backup_path(path, i - 1u8)
-            let dst = backup_path(path, i)
-            let ok: bool = match (try std.sys.Fs.exists(src)) {
-                .Ok { value } => !value || try_rename(src, dst),
-                .Err { .. } => false,
-            }
-            if !ok {
-                shift_ok = false
-                break
-            }
-            i -= 1u8
+    // Stop shifting and retain the active file on any probe or rename error so backups survive.
+    let shift_ok: bool = true
+    let i: u8 = keep
+    while i > 1u8 {
+        let src = backup_path(path, i - 1u8)
+        let dst = backup_path(path, i)
+        let ok: bool = match (try std.sys.Fs.exists(src)) {
+            .Ok { value } => !value || try_rename(src, dst),
+            .Err => false,
         }
-        let retained: bool = if !shift_ok {
-            true
-        } else {
-            match (try std.sys.Fs.exists(path)) {
-                .Ok { value } => value && !try_rename(path, backup_path(path, 1u8)),
-                .Err { .. } => true,
-            }
+        if !ok {
+            shift_ok = false
+            break
         }
-        let (next, next_written) = try {
-            let fresh = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, mode)?
-            let sz: u64 = if retained {
-                match (try std.sys.Fs.size(fresh)) {
-                    .Ok { value } => value,
-                    .Err { .. } => prev_written,
-                }
-            } else {
-                0u64
-            }
-            (Option<i32>.Some(std.os.into_raw(move fresh)), sz)
-        } catch { std.sys.IoError { .. } => (Option<i32>.None, 0u64) }
-        (next, next_written)
+        i -= 1u8
+    }
+    let retained: bool = if !shift_ok {
+        true
     } else {
-        let next = try {
-            let trunc = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, mode)?
-            std.sys.Fs.close(move trunc)?
-            let fresh = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, mode)?
-            Option<i32>.Some(std.os.into_raw(move fresh))
-        } catch { std.sys.IoError { .. } => .None }
-        (next, 0u64)
+        match (try std.sys.Fs.exists(path)) {
+            .Ok { value } => value && !try_rename(path, backup_path(path, 1u8)),
+            .Err => true,
+        }
+    }
+    try {
+        let fresh = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, mode)?
+        let (kind, sz): (TargetKind, u64) = if retained {
+            match (try std.sys.Fs.stat_fd(fresh)) {
+                .Ok { value } => {
+                    let k = target_kind_of(value.kind)
+                    (k, if k is .Regular { value.len } else { 0 })
+                },
+                .Err => (TargetKind.Unknown, prev_written),
+            }
+        } else {
+            (TargetKind.Unknown, 0)
+        }
+        (Option<OpenTarget>.Some(open_target(move fresh, kind)), sz)
+    } catch {
+        std.sys.IoError => (Option<OpenTarget>.None, 0),
     }
 }
 
@@ -492,9 +500,8 @@ priv fn tail_needs_newline(
 /// Keeps `h` open after a write failure so the next flush checks the tail without reopening.
 priv fn drop_after_write_error(move h: std.os.Fd, target: TargetKind) -> FlushOutcome {
     FlushOutcome {
-        fd: .Some(std.os.into_raw(move h)),
+        open: .Some(open_target(move h, target)),
         written: 0,
-        target,
         status: .Dropped(.AfterWriteError),
     }
 }
@@ -510,17 +517,15 @@ priv fn write_or_drop(
         return drop_after_write_error(move h, target)
     }
     FlushOutcome {
-        fd: .Some(std.os.into_raw(move h)),
+        open: .Some(open_target(move h, target)),
         written: next_written,
-        target,
         status: .Written,
     }
 }
 
 /// Applies `out` to `st` and returns whether the flushed line was dropped.
 priv fn record_flush_outcome(mut st: FileState, out: FlushOutcome) -> bool {
-    st.fd = out.fd
-    st.target = out.target
+    st.open = out.open
     st.written = out.written
     match out.status {
         .Written => {
@@ -551,23 +556,17 @@ priv fn drop_pending_end(mut pending: std.VecDeque<PendingLine>, ctx: std.log.Sp
 
 priv fn flush_one(move lease: WriteLease) -> FlushOutcome needs { std.sys.Fs } {
     let drop_status: FlushStatus = FlushStatus.Dropped(lease.boundary)
-    let reopened = lease.fd is .None
     let check_tail = !(lease.boundary is .Aligned)
-    let h: std.os.Fd = match lease.fd {
-        .Some(raw) => std.os.from_raw(raw),
+    let (h, target, reopened): (std.os.Fd, TargetKind, bool) = match lease.open {
+        .Some(ot) => (std.os.from_raw(ot.fd), ot.kind, false),
         .None => {
             let os_path = std.path.OsPath.from_str(lease.path)
             match move (try std.sys.Fs.open_mode_os(os_path, .Append, lease.mode)) {
-                .Ok { value } => move value,
-                .Err => {
-                    return FlushOutcome {
-                        fd: .None, written: 0, target: .Unknown, status: drop_status,
-                    }
-                },
+                .Ok { value } => (move value, TargetKind.Unknown, true),
+                .Err => return FlushOutcome { open: .None, written: 0, status: drop_status },
             }
         },
     }
-    let target: TargetKind = if reopened { .Unknown } else { lease.target }
     let written: u64 = if reopened || (target is .NonRegular) { 0 } else { lease.written }
     let h_stat: Option<std.sys.Stat> = .None
     if (reopened && lease.max_bytes > 0) || (check_tail && !(target is .NonRegular)) {
@@ -581,14 +580,11 @@ priv fn flush_one(move lease: WriteLease) -> FlushOutcome needs { std.sys.Fs } {
                 if lease.max_bytes > 0 {
                     if reopened {
                         std.sys.close_quiet(move h)
-                        return FlushOutcome {
-                            fd: .None, written: 0, target: .Unknown, status: drop_status,
-                        }
+                        return FlushOutcome { open: .None, written: 0, status: drop_status }
                     }
                     return FlushOutcome {
-                        fd: .Some(std.os.into_raw(move h)),
+                        open: .Some(open_target(move h, target)),
                         written: 0,
-                        target,
                         status: drop_status,
                     }
                 }
@@ -619,9 +615,8 @@ priv fn flush_one(move lease: WriteLease) -> FlushOutcome needs { std.sys.Fs } {
                 }
                 if !ok {
                     return FlushOutcome {
-                        fd: .Some(std.os.into_raw(move h)),
+                        open: .Some(open_target(move h, target)),
                         written: 0,
-                        target,
                         status: drop_status,
                     }
                 }
@@ -634,12 +629,17 @@ priv fn flush_one(move lease: WriteLease) -> FlushOutcome needs { std.sys.Fs } {
     let rotate_enabled = lease.max_bytes > 0 && !(target is .NonRegular)
     if rotate_enabled && lease.keep == 0 {
         if truncate_now {
-            let (rfd, _) = rotate_file(move h, lease.path, lease.mode, 0, 0)
-            match rfd {
-                .Some(raw) => write_or_drop(std.os.from_raw(raw), .Unknown, lease.line, n),
-                .None => FlushOutcome {
-                    fd: .None, written: 0, target: .Unknown, status: drop_status,
-                },
+            let truncated = try { std.sys.Fs.truncate(h, 0)?; true } catch {
+                std.sys.IoError => false,
+            }
+            if truncated {
+                write_or_drop(move h, .Regular, lease.line, n)
+            } else {
+                FlushOutcome {
+                    open: .Some(open_target(move h, .Regular)),
+                    written,
+                    status: drop_status,
+                }
             }
         } else {
             write_or_drop(move h, target, lease.line, written.saturating_add(n))
@@ -650,25 +650,23 @@ priv fn flush_one(move lease: WriteLease) -> FlushOutcome needs { std.sys.Fs } {
         } else if rotate_enabled && reaches_limit(written, n, lease.max_bytes) {
             target = resolve_target(h, target)
             if target is .Regular {
-                let (rfd, rwritten) = rotate_file(
+                let (ropen, rwritten) = rotate_file(
                     move h, lease.path, lease.mode, lease.keep, written.saturating_add(n),
                 )
-                FlushOutcome { fd: rfd, written: rwritten, target: .Unknown, status: .Written }
+                FlushOutcome { open: ropen, written: rwritten, status: .Written }
             } else {
                 let next_w: u64 = if target is .NonRegular { 0 } else { written.saturating_add(n) }
                 FlushOutcome {
-                    fd: .Some(std.os.into_raw(move h)),
+                    open: .Some(open_target(move h, target)),
                     written: next_w,
-                    target,
                     status: .Written,
                 }
             }
         } else {
             let next_w: u64 = if rotate_enabled { written.saturating_add(n) } else { 0 }
             FlushOutcome {
-                fd: .Some(std.os.into_raw(move h)),
+                open: .Some(open_target(move h, target)),
                 written: next_w,
-                target,
                 status: .Written,
             }
         }
@@ -677,12 +675,11 @@ priv fn flush_one(move lease: WriteLease) -> FlushOutcome needs { std.sys.Fs } {
 
 priv fn clear_take_locked(mut st: FileState) -> ClearSlot {
     while st.pending.pop_front() is .Some(_) { }
-    let fd = st.fd
-    st.fd = .None
-    st.target = .Unknown
+    let open = st.open
+    st.open = .None
     st.written = 0u64
     st.in_flight = true
-    .Acquired { fd, path: st.path.clone(), keep: st.keep }
+    .Acquired { open, path: st.path.clone(), keep: st.keep }
 }
 
 priv fn file_pop_lease(m: std.sync.Mutex<FileState>) -> (Option<WriteLease>, bool) {
@@ -812,11 +809,15 @@ priv fn clear_remove_attempt(path: str) -> Option<std.sys.IoError> needs { std.s
     }
 }
 
-priv fn clear_files(fd_opt: Option<i32>, path: str, keep: u8) -> Option<std.sys.IoError> needs { std.sys.Fs } {
+priv fn clear_files(
+    open: Option<OpenTarget>,
+    path: str,
+    keep: u8,
+) -> Option<std.sys.IoError> needs { std.sys.Fs } {
     let first_err: Option<std.sys.IoError> = .None
-    if fd_opt is .Some(raw) {
+    if open is .Some(ot) {
         let _closed: bool = try {
-            std.sys.Fs.close(std.os.from_raw(raw))?
+            std.sys.Fs.close(std.os.from_raw(ot.fd))?
             true
         } catch {
             std.sys.IoError { kind, path: failed } => {
@@ -871,8 +872,8 @@ priv fn file_clear_run(state: std.sync.Mutex<FileState>, io_lock: std.sync.Semap
         })
         match move slot {
             .Closed => (Option<std.sys.IoError>.None, 0u64, false),
-            .Acquired { fd, path, keep } => {
-                let err = clear_files(fd, path, keep)
+            .Acquired { open, path, keep } => {
+                let err = clear_files(open, path, keep)
                 let clear_ok = err is .None
                 let (first_lease, recheck_if_none) = std.sync.Mutex.with<FileState, (Option<WriteLease>, bool)>(state, |mut st: FileState| -> (Option<WriteLease>, bool) {
                     if clear_ok { st.line_boundary = .Aligned }
@@ -936,30 +937,38 @@ pub shareable service File.Control {
 /// `O_CLOEXEC` is forced by `std.os.open_bytes` on POSIX (`openat_cpath_raw`); on Windows,
 /// `win_open_ptr` passes `Option.None` (`NULL` `lpSecurityAttributes`, Win32's non-inheritable
 /// default). These `SystemFs` flags do not include `O_NOFOLLOW` or `O_NONBLOCK` for
-/// `std.sys.OpenHow.Append` or `std.sys.OpenHow.Truncate` (used during rotation when `keep == 0`),
-/// so both follow symlinks. Opening calls `Fs.stat_fd` once and caches whether the descriptor is a
-/// regular file (`std.sys.FileKind.File`) per open descriptor; when `max_bytes > 0`, an open-time
-/// `Fs.stat_fd` error closes the descriptor and fails with that error, and non-regular descriptors
-/// are never rotated or truncated (an unverified descriptor after a failed `Fs.stat_fd` skips
-/// rotation until a later check succeeds). Descriptors opened later by rotation, and aligned
-/// reopens when `max_bytes == 0`, are checked lazily via `Fs.stat_fd` at the next rotation
-/// threshold or tail check rather than at open. When `max_bytes == 0`, an open-time `Fs.stat_fd`
-/// error still succeeds and defers the tail probe to the first write. Probing the trailing byte (on
-/// the first write to an existing non-empty regular file or after a deferred open-time `Fs.stat_fd`
-/// error, after a write error, and at close after a record-write error while the descriptor is
-/// still open) opens the path with `std.sys.OpenHow.ReadNonBlock` (`O_NONBLOCK`, no `O_NOFOLLOW`)
-/// and checks `Fs.stat_fd` identity against the open descriptor before reading. When probed,
-/// write-only or unreadable files, files without `Stat.file_id()`, non-regular targets, and probe
-/// failures (including `max_bytes == 0` and close) conservatively receive a terminating `'\n'`;
-/// empty regular files do not, and during a write-time tail check when `max_bytes > 0`, a failing
-/// `Fs.stat_fd` on the open descriptor drops the record without writing `'\n'`. Custom
-/// `std.sys.Fs` providers determine their own behavior unless they forward to `SystemFs`, and
-/// `File` stays strictly on `std.sys.Fs` without FFI. Writes, rotation, and `File.clear` are
+/// `std.sys.OpenHow.Append`, so opens follow symlinks. Opening calls `Fs.stat_fd` once and caches
+/// whether the descriptor is a regular file (`std.sys.FileKind.File`) per open descriptor; when
+/// `max_bytes > 0`, an open-time `Fs.stat_fd` error closes the descriptor and fails with that
+/// error, and non-regular descriptors are never rotated or truncated (an unverified descriptor
+/// after a failed `Fs.stat_fd` skips rotation until a later check succeeds). When `keep == 0`,
+/// truncation calls `Fs.truncate` in place on the verified open regular descriptor, keeping it open
+/// and preserving its cached regular-file kind; on `Fs.truncate` error the record is dropped and
+/// the descriptor stays open so later writes can retry. If `path` is externally unlinked or
+/// replaced while `keep == 0`, truncations and writes stay on the already-open descriptor until
+/// `File.clear` or reopen. When `keep > 0` retains the active file after a failed backup shift or
+/// rename, reopening calls `Fs.stat_fd` immediately (falling back to the prior byte count and an
+/// unverified kind on error); freshly rotated `keep > 0` descriptors, and aligned reopens when
+/// `max_bytes == 0`, are checked lazily via `Fs.stat_fd` at the next rotation threshold or tail
+/// check rather than at open. When `max_bytes == 0`, an open-time `Fs.stat_fd` error still succeeds
+/// and defers the tail probe to the first write. Probing the trailing byte (on the first write to
+/// an existing non-empty regular file or after a deferred open-time `Fs.stat_fd` error, after a
+/// write error, and at close after a record-write error while the descriptor is still open) opens
+/// the path with `std.sys.OpenHow.ReadNonBlock` (`O_NONBLOCK`, no `O_NOFOLLOW`) and checks
+/// `Fs.stat_fd` identity against the open descriptor before reading. When probed, write-only or
+/// unreadable files, files without `Stat.file_id()`, non-regular targets, and probe failures
+/// (including `max_bytes == 0` and close) conservatively receive a terminating `'\n'`; empty
+/// regular files do not, and during a write-time tail check when `max_bytes > 0`, a failing
+/// `Fs.stat_fd` on the open descriptor drops the record without writing `'\n'`. During a write-time
+/// tail check when `keep == 0` on a non-empty regular file, if `written + 1 + n >= max_bytes`
+/// (counting the needed terminating `'\n'`), `File` truncates the file instead of appending `'\n'`.
+/// Custom `std.sys.Fs` providers determine their own behavior unless they forward to `SystemFs`,
+/// and `File` stays strictly on `std.sys.Fs` without FFI. Writes, rotation, and `File.clear` are
 /// synchronized per `File` layer instance within a process only: use one shared `File` layer per
 /// path even within a single process, and coordinate with a single writer or an external lockfile
-/// across processes. Rotation checks apply to the open descriptor while rotation still truncates or
-/// renames by path after closing it, so callers must also avoid external path replacement during
-/// rotation.
+/// across processes. When `keep > 0`, rotation still closes, renames, and reopens by path, so
+/// callers must avoid external path replacement during `keep > 0` rotation; `File.clear` likewise
+/// removes `path` and its backups unconditionally.
 pub layer File(move config: File.Config): std.Log, File.Control needs { std.Log, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let min_level: std.log.Level = config_min_level(config)
     let state: std.sync.Mutex<FileState> = file_open(move config)?
