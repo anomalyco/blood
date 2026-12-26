@@ -3298,6 +3298,11 @@ priv fn frontier_tile(width: u64) -> u64 {
     if width >= 16 { FRONTIER_TILE * 4 } else { FRONTIER_TILE }
 }
 
+/// Warm `.Check` rounds settle most claims on their first pass after `pre_admit_prior_reads`, so
+/// cap them at a quarter of `tile` (256 below 16 workers, 1,024 from 16) to bound live `TypedCore`
+/// proposals and let newly demanded `.Contract`s settle before the next slice.
+priv const WARM_CHECK_TILE_DIV: u64 = 4
+
 /// Demand state for a frontier claim. `Speculative` claims are enqueued strictly as
 /// pre-admission hints from a prior `.Link` or `.Access` ring memo and are quarantined from
 /// surfacing errors, gaps, or serial ring solves until a `Demanded` claim promotes them.
@@ -3399,6 +3404,8 @@ struct ReadyFrontier {
     // Ready `prior_ring` leaders deferred while a round already held tasks, indexed by band (lazy).
     priv ring_ready: Vec<Vec<u64>> = []
     priv ring_ready_at: Vec<u64> = []
+    // Observation ordinals already scanned and permanently settled by `pre_admit_prior_reads`.
+    priv preadmit_seen: Set<u32> = Set.new()
     // Total sink-member and reader-slot visits in `frontier_release` (work-budget counter).
     priv release_scans: u64 = 0
     // Requested worker width for frontier batches (`frontier_round`/`frontier_stall`) and serial group solves.
@@ -3792,8 +3799,8 @@ priv fn ReadyFrontier.queued_suspect_dep(
     if dep.subject is .Member(cid) && wave.removed.contains(cid) { return false }
     let .Some(n) = f.index.get_cloned(dep) else { return false }
     if f.todo[n].kind is .Aborting | .Dropped { return false }
-    // Pre-filter held cycle/unknown edges so `await_hints_as` never taints `p` on a skip.
-    !f.held(n) || f.reach(wave, n, i) is .Clear
+    // Pre-filter skipped held edges so `await_hints_as` never taints `p` on a skip.
+    f.may_wait_held(wave, i, p, n, dep)
 }
 
 /// Shared prior-memo direct-read scan for `await_affected_loans` and `await_replay_suspect`.
@@ -3906,11 +3913,28 @@ fn ReadyFrontier.reach(f: ReadyFrontier, wave: Wave, from: u64, to: u64) -> Earl
     .Clear
 }
 
+/// Whether unstarted `i` (`reader`) may add a lookahead wait on `n` (`dep`). Known cycles
+/// (`.Found`) are always skipped. On a warm wave (`!wave.reconcile`), `.Access`-on-`.Access`
+/// edges past `FRONTIER_AHEAD_SCAN` (`.Unknown`) are kept: `f.loops` tracks them and
+/// `frontier_release` detaches any cycle that closes in linear time, so wide cones neither drop
+/// a `prior_ring` peer's consumed hints nor start suspect callers before their callees.
+priv fn ReadyFrontier.may_wait_held(
+    f: ReadyFrontier, wave: Wave, i: u64, reader: blood_core.Product,
+    n: u64, dep: blood_core.Product,
+) -> bool {
+    if !f.held(n) { return true }
+    match f.reach(wave, n, i) {
+        .Clear => true
+        .Found => false
+        .Unknown => !wave.reconcile && reader.phase is .Access && dep.phase is .Access
+    }
+}
+
 /// Wait a claim that has never run on the products its producer reads on every full pass, as named
 /// by the worker that settled its prerequisite (`lookahead`). Each edge is one that pass would add
 /// through `frontier_wait`, so the claim runs once with its whole frontier settled. A dep is always
-/// enqueued, as the claim will demand it, but a held dep that may already wait back on this claim
-/// gets no edge: lookahead waits alone never close a ring.
+/// enqueued, as the claim will demand it; a held dep skipped by `may_wait_held` gets no edge
+/// (cold waves and non-`.Access` pairs never close a ring through lookahead waits alone).
 fn ReadyFrontier.await_hints(mut f: ReadyFrontier, wave: Wave, i: u64, hints: [blood_core.Product]) -> bool {
     f.await_hints_as(wave, i, hints, false)
 }
@@ -3933,7 +3957,7 @@ priv fn ReadyFrontier.await_hints_as(mut f: ReadyFrontier, wave: Wave, i: u64, h
         }
         let n = f.enqueue_as(dep, depth, spec)
         if n == i { continue }
-        if f.held(n) && !(f.reach(wave, n, i) is .Clear) {
+        if !f.may_wait_held(wave, i, reader, n, dep) {
             f.refusal.taint(reader)
             continue
         }
@@ -4562,7 +4586,7 @@ priv fn ReadyFrontier.await_prior_ring_deps<S: blood_core.Stage<WaveRecorder>>(
                 if !wave.computed.contains(dep) && seen_exact.insert(dep) { exact.push(dep) }
             }
         } else if f.index.get_cloned(m) is .Some(mi) && mi != i && f.held(mi) &&
-            f.todo[mi].early.len() != 0
+            f.todo[mi].ahead is .Waiting && f.todo[mi].early.len() != 0
         {
             for d in f.todo[mi].early {
                 if f.todo[d].kind is .Aborting | .Dropped { continue }
@@ -4771,10 +4795,114 @@ priv fn frontier_solve<S: blood_core.Stage<WaveRecorder>>(mut cache: Cache, mut 
     cache.stats.phases[slot].serial += elapsed
 }
 
+priv fn can_pre_admit_prior(cache: Cache, wave: Wave) -> bool {
+    cache.parent is .Some(_) && !(cache.mode is .Cold) && !wave.reconcile && wave.dag_store == 0
+}
+
+priv struct PriorReadBatch {
+    inputs: Vec<blood_core.InputKey> = []
+    outputs: Vec<blood_core.OutputKey> = []
+    seen_out: Set<blood_core.OutputKey> = Set.new()
+    pending_refs: Set<u32> = Set.new()
+}
+
+priv fn ReadyFrontier.scan_prior_read(
+    mut f: ReadyFrontier, mut cache: Cache, wave: Wave, ref: u32, mut batch: PriorReadBatch,
+) needs { std.sys.Fs } fails { CacheFault } {
+    if (ref != 0 && ref == cache.library) || f.preadmit_seen.contains(ref) ||
+        batch.pending_refs.contains(ref)
+    {
+        return
+    }
+    match cache.ordinals.observation(ref)? {
+        .Library(_) => { let _ = f.preadmit_seen.insert(ref) }
+        .Input(k) => {
+            let _ = f.preadmit_seen.insert(ref)
+            if !(k.kind is .Form | .Binding | .Candidates | .Membership) { return }
+            if k.subject is .Member(id) && wave.removed.contains(id) { return }
+            batch.inputs.push(k)
+        }
+        .Output { task, facet, .. } => {
+            let dep = task_product(mut cache, task.to_u64())?
+            let removed = dep.subject is .Member(id) && wave.removed.contains(id)
+            if !(dep.phase is .Contract | .Access) || removed {
+                let _ = f.preadmit_seen.insert(ref)
+                return
+            }
+            if wave.target_affected.contains(dep) ||
+                (cache.seed is .Some(_) && seed_phase_stale(cache, dep.phase))
+            {
+                let _ = batch.pending_refs.insert(ref)
+                return
+            }
+            let key = output_key(dep, facet)
+            if wave.computed.contains(dep) {
+                if !wave.lazy_facets.contains(key) {
+                    let _ = f.preadmit_seen.insert(ref)
+                    return
+                }
+                let _ = batch.pending_refs.insert(ref)
+                if batch.seen_out.insert(key) { batch.outputs.push(key) }
+                return
+            }
+            if f.saved.contains(key) {
+                let _ = f.preadmit_seen.insert(ref)
+                return
+            }
+            let _ = batch.pending_refs.insert(ref)
+            if !wave.facets_only || f.index.contains(dep) ||
+                wave.scheduled.contains(dep) || wave.invalidated.contains(dep)
+            {
+                return
+            }
+            if batch.seen_out.insert(key) { batch.outputs.push(key) }
+        }
+    }
+}
+
+/// Batch-fault non-resident K2 inputs and serve already-clean `.Contract`/`.Access` facets
+/// (plus open lazy facets on settled providers) from the prior memos of freshly dispatched warm
+/// `.Check`/`.Access` claims before their first worker pass. Strictly advisory: enqueues no
+/// claims and records no observations, so `.Roots` scope and fault attribution stay exact.
+/// Propagates `CacheFault` (matching `pre_admit_link_outputs`) so `engine` retries cold.
+priv fn ReadyFrontier.pre_admit_prior_reads(
+    mut f: ReadyFrontier, mut cache: Cache, mut owner: blood.store_v2.Session,
+    mut wave: Wave, fresh: [blood_core.Product],
+) needs { std.sys.Fs } fails { QueryFault } {
+    if fresh.len() == 0 || !can_pre_admit_prior(cache, wave) { return }
+    let batch = PriorReadBatch {}
+    try {
+        for p in fresh {
+            let probe = blood_core.Probe { domain: wave.domains.at(p.phase), product: p }
+            let .Some((row, slot)) = read_memo_slot(mut cache, probe)? else { continue }
+            let rlen = cache.rows[row].memos[slot].reads.len()
+            for j in 0..rlen {
+                let ref = cache.rows[row].memos[slot].reads[j]
+                f.scan_prior_read(mut cache, wave, ref, mut batch)?
+                if batch.inputs.len() == LINK_PREADMIT_INPUT_LIMIT {
+                    pre_admit_link_inputs(mut owner, mut wave, batch.inputs.view_of())
+                    batch.inputs.clear()
+                }
+            }
+        }
+    } catch { fault => fail QueryFault.Cache(fault) }
+    if batch.inputs.len() != 0 {
+        pre_admit_link_inputs(mut owner, mut wave, batch.inputs.view_of())
+    }
+    if batch.outputs.len() != 0 {
+        prefetch_link_outputs(mut cache, wave, batch.outputs.view_of())
+        for key in batch.outputs.view_of() {
+            let _ = f.try_warm_facet(mut cache, mut wave, key, true)?
+        }
+    }
+}
+
 /// Settle clean proofs before any workers run. Once a claim is dispatched
 /// it owns exactly one slot, even if a later ticket needs its result.
 priv fn frontier_tasks<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, mut cache: Cache, mut owner: blood.store_v2.Session, mut wave: Wave, stage: S, band: u64, tile: u64, mut tasks: Vec<Claim>) -> bool needs { std.sys.Fs } fails { QueryFault } {
     let stopped_on_ring = false
+    let preadmit = can_pre_admit_prior(cache, wave)
+    let fresh: Vec<blood_core.Product> = []
     let had_ready_ring = f.has_ready_ring(band)
     let comp_before = wave.computed.len()
     while f.at[band] < f.bands[band].len() && tasks.len() < tile {
@@ -4976,6 +5104,11 @@ priv fn frontier_tasks<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, 
         }
         f.at[band] += 1
         if !f.todo[i].started {
+            if preadmit && p.phase is .Check | .Access &&
+                f.todo[i].kind is .Demanded | .Speculative
+            {
+                fresh.push(p)
+            }
             f.todo[i].started = true
             cache.stats.producers += 1
             if cache.stats.work.solve_depth < f.todo[i].depth { cache.stats.work.solve_depth = f.todo[i].depth }
@@ -4983,6 +5116,9 @@ priv fn frontier_tasks<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, 
         tasks.push(Claim { product: p, gap: f.todo[i].gap })
     }
     if f.at[band] == f.bands[band].len() { f.at[band] = 0; f.bands[band].clear() }
+    if fresh.len() != 0 {
+        f.pre_admit_prior_reads(mut cache, mut owner, mut wave, fresh.view_of())?
+    }
     if tasks.len() != 0 { return stopped_on_ring || f.has_ready_ring(band) }
     let drained = false
     while f.pop_ready_ring(band) is .Some(i) {
@@ -5447,12 +5583,8 @@ priv fn frontier_release(mut f: ReadyFrontier, wave: Wave, group: QueryGroup) ->
         if kind is .Speculative | .Aborting { let _ = spec_set.insert(i) }
         else if kind is .Demanded && !f.todo[i].started { let _ = dem_set.insert(i) }
     }
-    if spec_set.len() != 0 {
-        let _ = f.detach_group_waits(spec_set, ids.view_of())?
-        for i in ids {
-            if spec_set.remove(i) { f.drop_speculative(wave, i)? }
-        }
-    }
+    // Detach demanded members before dropping speculative peers so a demanded member losing
+    // its wait on a speculative peer in the same sink is still recorded in `dropped` and tainted.
     if dem_set.len() != 0 {
         let dropped = f.detach_group_waits(dem_set, ids.view_of())?
         for i in ids {
@@ -5460,6 +5592,12 @@ priv fn frontier_release(mut f: ReadyFrontier, wave: Wave, group: QueryGroup) ->
             let p = f.index.keys_view()[i]
             f.refusal.taint(p)
             if f.todo[i].needs == 0 { f.bands[member_rank(p.phase)].push(i) }
+        }
+    }
+    if spec_set.len() != 0 {
+        let _ = f.detach_group_waits(spec_set, ids.view_of())?
+        for i in ids {
+            if spec_set.remove(i) { f.drop_speculative(wave, i)? }
         }
     }
     true
@@ -5621,6 +5759,7 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
         }
     }
     let tile = frontier_tile(width)
+    let check_band = member_rank(.Check)
     let target_bakes_pending = wave.bake_workspace && wave.target_affected.len() != 0
     let woken_bakes_dirty = target_bakes_pending ||
         (wave.bake_workspace && wave.deferred.len() != 0)
@@ -5638,13 +5777,18 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
             // ring or before downstream barrier bands so upstream settlements finish first.
             for k in band..14 {
                 if !wave.reconcile && tasks.len() != 0 && warm_band_group(k) != warm_group { break }
+                let k_tile = if k == check_band && can_pre_admit_prior(cache, wave) {
+                    tile / WARM_CHECK_TILE_DIV
+                } else { tile }
                 if f.at[k] < f.bands[k].len() || f.has_ready_ring(k) {
                     let before = tasks.len()
-                    let stopped_ring = frontier_tasks(mut f, mut cache, mut owner, mut wave, stage, k, tile, mut tasks)?
+                    let stopped_ring = frontier_tasks(
+                        mut f, mut cache, mut owner, mut wave, stage, k, k_tile, mut tasks,
+                    )?
                     if before == 0 && tasks.len() != 0 { warm_group = warm_band_group(k) }
                     if stopped_ring { break }
                 }
-                if tasks.len() == tile { break }
+                if tasks.len() >= k_tile { break }
                 if !wave.reconcile && k + 1 < 14 && warm_band_group(k + 1) != warm_band_group(k) {
                     let earlier = for j in 1..k {
                         if f.at[j] < f.bands[j].len() || f.has_ready_ring(j) { break true }
