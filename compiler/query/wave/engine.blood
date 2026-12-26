@@ -821,41 +821,59 @@ priv enum AncestorScope {
     /// Require the exact same unmixed `seal_coverage`.
     Exact,
     /// Allow an exact match, or an unmixed verified `.BranchGreen` `.Roots` seal whose roots equal
-    /// `request.scope` minus unspecialized `.Member` roots created since `seal`.
+    /// `request.scope` minus unspecialized `.Member` roots created since `seal`, on a purely
+    /// additive delta with no cached readers of touched inputs.
     AddedRoots,
     /// Allow any `.BranchGreen` root set with matching `facts_coverage` and pinned group roots.
     CrossRoot,
 }
 
-/// True when stripping unspecialized `.Member` roots created between `base` and `before` from
-/// `request.scope` leaves a non-empty strict subset with matching `access_only_roots` parity and
-/// exact `seal_coverage` equal to `seal.coverage`.
+/// When the delta from `base` to `before` is purely additive (only `DefEvent.Create` events, no
+/// changed existing member or asset inputs, and below `COLD_BAILOUT_TOUCHED`) and stripping newly
+/// created unspecialized `.Member` roots from `request.scope` leaves a non-empty strict subset with
+/// matching `access_only_roots` parity and `seal_coverage` equal to `seal.coverage`, return
+/// `touched` so `open_ancestor_cache` can also confirm no cached memo reads any changed input.
 priv fn ancestor_roots_subset(
     mut owner: blood.store_v2.Session,
     before: blood_core.PublishFence,
     base: blood_core.SnapshotId,
     request: QueryRequest,
     seal: QueryIndex,
-) -> bool needs { std.sys.Fs } {
-    let .Roots(products) = request.scope else { return false }
-    let view = (try pin_delta(mut owner, .Some(base))).ok() ?? return false
-    if view.fence != before { return false }
-    let .Changes { base: delta_base, events, .. } = view.delta else { return false }
-    if delta_base != base { return false }
-    let created = Set.new<blood_core.DefId>()
+) -> Option<Vec<blood_core.InputKey>> needs { std.sys.Fs } {
+    let .Roots(products) = request.scope else { return .None }
+    if products.len() < 2 { return .None }
+    let view = (try pin_delta(mut owner, .Some(base))).ok() ?? return .None
+    if view.fence != before { return .None }
+    let .Changes { base: delta_base, touched, events } = move view.delta else { return .None }
+    if delta_base != base || touched.len() >= COLD_BAILOUT_TOUCHED { return .None }
+    let created = Set.with_capacity<blood_core.DefId>(events.len())
     for event in events {
-        if event is .Create(id) { let _ = created.insert(id) }
+        let .Create(id) = event else { return .None }
+        let _ = created.insert(id)
     }
-    if created.len() == 0 { return false }
+    if created.len() == 0 { return .None }
+    // Decline edits to existing members or assets: `wave_roots` eagerly schedules cached readers of
+    // changed inputs on `.WhenClean`, which would surface errors from dropped dependencies or
+    // out-of-scope memos retained from an earlier workspace borrow.
+    for key in touched {
+        match key.subject {
+            .Member(id) => if !created.contains(id) { return .None }
+            .Asset(_) => return .None
+            _ => ()
+        }
+    }
     let kept = Vec.with_capacity<blood_core.Product>(products.len())
     for p in products {
         if p.subject is .Member(id) && p.specialization is .None && created.contains(id) { continue }
         kept.push(p)
     }
-    if kept.len() == 0 || kept.len() == products.len() { return false }
+    if kept.len() == 0 || kept.len() == products.len() { return .None }
     let kept_scope = QueryScope.Roots(move kept)
-    if access_only_roots(request.scope) != access_only_roots(kept_scope) { return false }
-    seal_coverage(QueryRequest { scope: move kept_scope, ..request.clone() }) == seal.coverage
+    if access_only_roots(request.scope) != access_only_roots(kept_scope) { return .None }
+    if seal_coverage(QueryRequest { scope: move kept_scope, ..request.clone() }) != seal.coverage {
+        return .None
+    }
+    .Some(move touched)
 }
 
 /// Reuse an older seal from this same selected cache directory when the workspace head
@@ -875,7 +893,8 @@ priv fn open_ancestor_cache(mut owner: blood.store_v2.Session, before: blood_cor
             (true, false)
         } else {
             let ok = !seal.mixed && !seal.unverified_roots &&
-                request.index is .BranchGreen && request.scope is .Roots(_) &&
+                request.index is .BranchGreen &&
+                (request.scope is .Roots(products) && products.len() >= 2) &&
                 group_roots_pinned(request) && seal.facts == facts_coverage(request)
             (ok, ok)
         }
@@ -886,15 +905,28 @@ priv fn open_ancestor_cache(mut owner: blood.store_v2.Session, before: blood_cor
         let admitted: Option<()> = try owner.admit_delta(base)
         if admitted is .None || owner.view().version(base) != .Some(seal.pin.snapshot) { return .None }
     }
-    if need_subset && !ancestor_roots_subset(mut owner, before, base, request, seal) {
-        return .None
-    }
+    let subset_touched: Vec<blood_core.InputKey> = if need_subset {
+        ancestor_roots_subset(mut owner, before, base, request, seal) ?? return .None
+    } else { [] }
     let (pack_dir, ordinals) = (try seal.open_packs(request.cache_dir)).ok() ?? return .None
-    .Some(Cache {
+    let cache = Cache {
         pack_dir, ordinals, library: seal.library, pin: seal.pin, mode: request.mode,
         ancestor: true, ancestor_subset: need_subset, parent: .Some(seal), image: .Some(seal.image),
         cache_cap_bytes: query_cache_cap_from_env()
-    })
+    }
+    // Also reject pure-create deltas whose changed name, candidate-bucket, or membership keys have
+    // any cached reader in `seal`, so `wave_roots` wakes zero prior memos on `.AddedRoots`.
+    for key in subset_touched {
+        let .Some(found) = (try readers(mut cache, .Input(key))).ok() else {
+            cache.close()
+            return .None
+        }
+        if found.len() != 0 {
+            cache.close()
+            return .None
+        }
+    }
+    .Some(move cache)
 }
 
 /// Explicit std proofs must reach seed_std when the candidate has no sealed prefix. A
@@ -924,11 +956,12 @@ priv fn std_proof_parent_ok(request: QueryRequest, seal: QueryIndex) -> bool {
 /// `parent`), so `wave_roots` does not wake unrelated cached readers; non-empty-delta cross-root
 /// reuse stays `.ReadOnly`, except `open_ancestor_cache` when `at_owner` and either
 /// `workspace_certifies_parent` proves a clean workspace seal covers `parent` (`.CrossRoot`) or
-/// `ancestor_roots_subset` proves `seal` is an unmixed verified strict subset differing only by
-/// newly created unspecialized member roots (`.AddedRoots`, which stays unmixed). Seals published
-/// from a `.CrossRoot` attachment carry `QueryIndex.mixed = true` (kept until a cold rebuild),
-/// and `.WhenClean` waves with an uncertified non-empty delta decline `mixed` seals in
-/// `run_query_resident` (when `!at_owner`) and `open_ancestor_cache` / `borrow_workspace_seal_at`.
+/// `ancestor_roots_subset` proves `seal` is an unmixed verified strict subset across a purely
+/// additive delta with no cached readers of touched inputs (`.AddedRoots`, which stays unmixed).
+/// Seals published from any other cross-root attachment carry `QueryIndex.mixed = true` (cleared on
+/// a cold rebuild or an ordinary workspace borrow), and `.WhenClean` waves with an uncertified
+/// non-empty delta decline `mixed` seals in `run_query_resident` (when `!at_owner`) and
+/// `open_ancestor_cache` / `borrow_workspace_seal_at`.
 priv fn attach_facts(parent: CacheStamp, request: QueryRequest, dir: str, seal: QueryIndex) -> Option<Cache> needs { std.sys.Fs } {
     if !(request.index is .BranchGreen) || !std_proof_parent_ok(request, seal) { return .None }
     if !group_roots_pinned(request) || !admits_parent(seal, parent, request) || seal.facts != facts_coverage(request) { return .None }
