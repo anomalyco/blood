@@ -1,10 +1,15 @@
 import {afterEach, expect, mock, setSystemTime, spyOn, test} from "bun:test"
 import worker from "./worker"
-import {githubStars, seed, validCount} from "./stars"
+import {githubStars, seed, validCount, type ExecutionContext} from "./stars"
 
 const env = { CANONICAL_HOST: "blood-lang.org", ASSETS: { fetch: async () => new Response(null, {status: 404}) } }
 const url = "https://blood-lang.org/api/stars"
-const get = () => worker.fetch(new Request(url), env)
+// The isolate keeps its last reading in module state. Each scenario loads its own copy,
+// so the tests pass in any order.
+async function isolate() {
+  const {starResponse} = await import(`./stars.ts?${crypto.randomUUID()}`) as typeof import("./stars")
+  return (request = new Request(url), ctx?: ExecutionContext) => starResponse(request, env, ctx)
+}
 afterEach(() => {
   mock.restore()
   setSystemTime()
@@ -35,6 +40,7 @@ test("GitHub receives the validator and optional credentials on a conditional re
 })
 
 test("a cold failure uses the seed, then GET and HEAD share one validated reading", async () => {
+  const get = await isolate()
   const now = Date.parse(seed.updatedAt) + 1000
   setSystemTime(now)
   const upstream = spyOn(globalThis, "fetch").mockRejectedValueOnce(new DOMException("timeout", "TimeoutError"))
@@ -42,14 +48,14 @@ test("a cold failure uses the seed, then GET and HEAD share one validated readin
   setSystemTime(now + 61_000)
   upstream.mockResolvedValueOnce(Response.json({stargazers_count:12000}, {headers:{ETag:'"one"'}}))
   const inbound = new Request(url, {headers:{Authorization:crypto.randomUUID()}})
-  const [a, b] = await Promise.all([worker.fetch(inbound, env), get()])
+  const [a, b] = await Promise.all([get(inbound), get()])
   const live = await a.json()
   expect(live).toEqual({stars:12000, updatedAt:new Date().toISOString()})
   expect(await b.json()).toEqual(live)
   expect(a.headers.get("Cache-Control")).toBe("public, max-age=30, stale-while-revalidate=300")
   expect(a.headers.get("Referrer-Policy")).toBe("strict-origin-when-cross-origin")
   expect(a.headers.get("X-Content-Type-Options")).toBe("nosniff")
-  const head = await worker.fetch(new Request(url, {method:"HEAD"}), env)
+  const head = await get(new Request(url, {method:"HEAD"}))
   expect(head.status).toBe(200)
   expect(head.headers.get("Content-Type")).toContain("application/json")
   expect(head.body).toBeNull()
@@ -66,6 +72,7 @@ test("a cold failure uses the seed, then GET and HEAD share one validated readin
 })
 
 test("an older edge reading serves immediately and revalidates in the background", async () => {
+  const get = await isolate()
   const now = Date.parse(seed.updatedAt) + 86_400_000
   setSystemTime(now)
   const saved = {stars:12121, updatedAt:new Date(now-75_000).toISOString()}
@@ -78,7 +85,7 @@ test("an older edge reading serves immediately and revalidates in the background
   try {
     const upstream = spyOn(globalThis, "fetch").mockResolvedValue(Response.json({stargazers_count:12122}, {headers:{ETag:'"b"'}}))
     const work: Promise<unknown>[] = []
-    const res = await worker.fetch(new Request(url+"?v=2"), env, {waitUntil:p => work.push(p)})
+    const res = await get(new Request(url+"?v=2"), {waitUntil:p => work.push(p)})
     expect(await res.json()).toEqual({...saved, stale:true})
     expect(work).toHaveLength(1)
     await Promise.all(work)
@@ -93,4 +100,22 @@ test("an older edge reading serves immediately and revalidates in the background
     if (before) Object.defineProperty(globalThis, "caches", before)
     else Reflect.deleteProperty(globalThis, "caches")
   }
+})
+
+test("a cold refresh is handed to the runtime, so a closed request cannot strand it", async () => {
+  const get = await isolate()
+  setSystemTime(Date.parse(seed.updatedAt) + 1000)
+  let reply!: (res: Response) => void
+  const upstream = spyOn(globalThis, "fetch").mockReturnValue(new Promise<Response>(r => { reply = r }))
+  const work: Promise<unknown>[] = []
+  const ctx = {waitUntil: (p: Promise<unknown>) => { work.push(p) }}
+  const first = get(new Request(url), ctx)
+  expect(work).toHaveLength(1)
+  const second = get(new Request(url), ctx)
+  reply(Response.json({stargazers_count:12345}, {headers:{ETag:'"c"'}}))
+  await Promise.all(work)
+  const live = {stars:12345, updatedAt:new Date().toISOString()}
+  expect(await (await first).json()).toEqual(live)
+  expect(await (await second).json()).toEqual(live)
+  expect(upstream).toHaveBeenCalledTimes(1)
 })

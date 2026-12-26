@@ -4,7 +4,8 @@ import {cp,mkdir,rm} from "node:fs/promises"
 import {resolve} from "node:path"
 import { githubStars, seed } from "./stars"
 const work="./dist/home-src",out="./dist/assets",workerOut="./dist/worker"
-const stars = githubStars({ CANONICAL_HOST: "blood-lang.org" }).catch(() => seed)
+// Watch builds keep the fixed seed, so a CSS-only edit leaves Home.js unchanged.
+const stars = Bun.env.WATCH === "1" ? Promise.resolve(seed) : githubStars({ CANONICAL_HOST: "blood-lang.org" }).catch(() => seed)
 await mkdir(work,{recursive:true})
 await cp("./vendor/landing-base",work,{recursive:true})
 await mkdir(out,{recursive:true})

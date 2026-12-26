@@ -67,8 +67,10 @@ export async function starResponse(request: Request, env: StarSource, ctx?: Exec
 
   if (!fresh() && Date.now() >= retryAt) {
     pending ??= refresh()
-    if (last && ctx) ctx.waitUntil(pending)
-    else await pending
+    // The runtime may cancel a request's own work when its client leaves. Register the
+    // shared refresh, so it always settles and clears `pending` for the next request.
+    ctx?.waitUntil(pending)
+    if (!last || !ctx) await pending
   }
 
   const { stars, updatedAt } = last ?? seed
