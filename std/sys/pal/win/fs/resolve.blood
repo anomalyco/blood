@@ -1,0 +1,723 @@
+/// Windows `Fs.resolve` implementation: Win32 lexical normalization (`GetFullPathNameW`),
+/// handle-based canonicalization (`GetFinalPathNameByHandleW`), dangling-link expansion, and
+/// literal verbatim (`\\?\`) path preservation.
+namespace std
+
+/// `GetFinalPathNameByHandleW` volume-name selector flags (`<fileapi.h>`).
+priv const WIN_VOLUME_NAME_DOS: u32 = 0
+priv const WIN_VOLUME_NAME_GUID: u32 = 1
+
+/// Whether `win_resolve_path` applies Win32 lexical folding or keeps `\\?\` syntax literal.
+@derive(Copy, std.Eq)
+priv enum WinResolveMode {
+    Normal,
+    Verbatim,
+}
+
+/// Whether `win_open_final_path` also queries `FILE_ATTRIBUTE_DIRECTORY` on the opened handle.
+@derive(Copy, std.Eq)
+priv enum WinDirCheck {
+    Skip,
+    Require,
+}
+
+/// Outcome of opening a candidate path for `Fs.resolve` without `FILE_FLAG_OPEN_REPARSE_POINT`.
+priv enum WinResolveProbe {
+    /// Opened a filesystem entry whose canonical `\\?\...` path is `final_path`.
+    Resolved { final_path: str, is_dir: bool },
+    /// Opened a device or raw volume (`\\.\NUL`, `\\?\C:`) with no Win32 final path.
+    UnmappedDevice,
+    /// The entry or an intermediate component does not exist.
+    Missing,
+}
+
+/// Result of peeling one trailing segment from a candidate path above its Windows root prefix.
+priv struct WinSplitParent {
+    priv parent: str,
+    priv seg: str,
+}
+
+/// Closes a raw Win32 handle obtained in `win_open_final_path`.
+priv fn win_close_fs_handle(h: u64) {
+    if std.os.target() is .Windows {
+        let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+    }
+}
+
+/// Whether `gle` from `GetFinalPathNameByHandleW` or `GetFileInformationByHandle` means an already
+/// opened handle belongs to a device or raw volume without a Win32 filesystem path.
+priv fn win_is_unmapped_handle_err(gle: u32) -> bool {
+    gle == WIN_ERR_INVALID_FUNCTION
+        || gle == WIN_ERR_NOT_SUPPORTED
+        || gle == WIN_ERR_INVALID_PARAMETER
+        || gle == WIN_ERR_CALL_NOT_IMPLEMENTED
+}
+
+/// Whether ASCII `b` matches uppercase `u` case-insensitively.
+priv fn win_byte_eq_upper(b: u8, u: u8) -> bool {
+    win_u16_eq_ascii_upper(b.to_u16(), u.to_u16())
+}
+
+/// Whether `raw[start..]` begins with `COM` or `LPT` (ASCII case-insensitive).
+priv fn win_is_com_or_lpt(raw: str, start: u64) -> bool {
+    let a = raw.byte(start)
+    let b = raw.byte(start + 1)
+    let c = raw.byte(start + 2)
+    (win_byte_eq_upper(a, 'C') && win_byte_eq_upper(b, 'O') && win_byte_eq_upper(c, 'M'))
+        || (win_byte_eq_upper(a, 'L') && win_byte_eq_upper(b, 'P') && win_byte_eq_upper(c, 'T'))
+}
+
+/// Whether segment `raw[start..end]` names a legacy Win32 DOS reserved device (`CON`, `PRN`,
+/// `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`, or superscript `1`..`3`, before any `.` or `:`
+/// and after trimming trailing spaces before it).
+priv fn win_is_dos_device_segment(raw: str, start: u64, end: u64) -> bool {
+    let raw_end = for i in start..end {
+        let b = raw.byte(i)
+        if b == '.' || b == ':' {
+            break i
+        }
+    } else {
+        end
+    }
+    let stem_end = loop (k: u64 = raw_end) {
+        if k > start && raw.byte(k - 1) == ' ' {
+            continue(k - 1)
+        }
+        break k
+    }
+    let len = stem_end - start
+    if len == 3 {
+        let a = raw.byte(start)
+        let b = raw.byte(start + 1)
+        let c = raw.byte(start + 2)
+        (win_byte_eq_upper(a, 'C') && win_byte_eq_upper(b, 'O') && win_byte_eq_upper(c, 'N'))
+            || (win_byte_eq_upper(a, 'P') && win_byte_eq_upper(b, 'R') && win_byte_eq_upper(c, 'N'))
+            || (win_byte_eq_upper(a, 'A') && win_byte_eq_upper(b, 'U') && win_byte_eq_upper(c, 'X'))
+            || (win_byte_eq_upper(a, 'N') && win_byte_eq_upper(b, 'U') && win_byte_eq_upper(c, 'L'))
+    } else if len == 4 {
+        let d = raw.byte(start + 3)
+        d >= '1' && d <= '9' && win_is_com_or_lpt(raw, start)
+    } else if len == 5 {
+        // UTF-8 superscripts U+00B2 (C2 B2), U+00B3 (C2 B3), U+00B9 (C2 B9).
+        let b3 = raw.byte(start + 3)
+        let b4 = raw.byte(start + 4)
+        b3 == 0xC2u8
+            && (b4 == 0xB2u8 || b4 == 0xB3u8 || b4 == 0xB9u8)
+            && win_is_com_or_lpt(raw, start)
+    } else {
+        false
+    }
+}
+
+/// Whether `raw` (a strict verbatim `\\?\...` path) contains a post-root segment that stripping
+/// `\\?\` would alter under Win32 non-verbatim parsing (literal `/`, empty repeated `\`, a segment
+/// ending in space or `.`, or a legacy DOS reserved device name).
+priv fn win_verbatim_required_for_segments(raw: str) -> bool {
+    let wp = std.path.parse_win_prefix(raw)
+    if !std.path.win_kind_seps_literal(wp.kind) {
+        return false
+    }
+    let n = raw.len()
+    if wp.root_end >= n {
+        return false
+    }
+    let seg_start = wp.root_end
+    for i in wp.root_end..n {
+        let b = raw.byte(i)
+        if b == '/' {
+            return true
+        }
+        if b == '\\' {
+            if i == seg_start {
+                return true
+            }
+            let prev = raw.byte(i - 1)
+            if prev == ' ' || prev == '.' || win_is_dos_device_segment(raw, seg_start, i) {
+                return true
+            }
+            seg_start = i + 1
+        }
+    }
+    if seg_start == n {
+        return true
+    }
+    let last = raw.byte(n - 1)
+    last == ' ' || last == '.' || win_is_dos_device_segment(raw, seg_start, n)
+}
+
+/// Formats a canonical `\\?\...` path returned by `GetFinalPathNameByHandleW`: keeps `\\?\` when
+/// the input was strict verbatim or when stripping `\\?\` would change Win32 segment parsing, and
+/// otherwise strips `\\?\X:\` / `\\?\UNC\` via `win_normalize_verbatim_prefix`.
+priv fn win_format_final_path(move raw: str, mode: WinResolveMode) -> str {
+    if mode is .Verbatim || win_verbatim_required_for_segments(raw) {
+        return raw
+    }
+    win_normalize_verbatim_prefix(move raw, "\\\\?\\")
+}
+
+/// Re-applies `\\?\` or `\\?\UNC\` to a drive-absolute or UNC reparse target decoded without its
+/// NT `\??\` prefix so a strict verbatim walk never loses verbatim semantics.
+priv fn win_to_verbatim_prefix(target: str) -> str {
+    match std.path.parse_win_prefix(target).kind {
+        .DriveAbs => std.text.concat("\\\\?\\", target),
+        .Unc => if target.len() >= 2 {
+            std.text.concat("\\\\?\\UNC\\", target[2..target.len()])
+        } else {
+            target.clone()
+        },
+        .VerbatimDrive | .VerbatimUnc | .Verbatim | .Device
+        | .Relative | .Rooted | .DriveRel => target.clone(),
+    }
+}
+
+/// Prepends `seg` before an already-peeled missing `tail` separated by a single backslash.
+priv fn win_prepend_tail(seg: str, tail: Option<str>) -> str {
+    match tail {
+        .None => seg.clone(),
+        .Some(rest) => std.text.concat(std.text.concat(seg, "\\"), rest),
+    }
+}
+
+/// Joins an optional missing `tail` onto resolved prefix `base`, inserting `\` only when `base`
+/// does not already end in `\`.
+priv fn win_join_resolve_tail(base: str, tail: Option<str>) -> str {
+    match tail {
+        .None => base.clone(),
+        .Some(rest) => {
+            let n = base.len()
+            if n > 0 && base.byte(n - 1) == '\\' {
+                std.text.concat(base, rest)
+            } else {
+                std.text.concat(std.text.concat(base, "\\"), rest)
+            }
+        },
+    }
+}
+
+/// Peels one trailing component from `cand` above `parse_win_prefix(cand).root_end`, returning
+/// `.None` once `cand` is at its root or prefix. Collapses contiguous backslashes in `Normal`
+/// mode and keeps extra backslashes intact inside `seg` in `Verbatim` mode so `parent` never ends
+/// with an extra backslash above `root_end`.
+priv fn win_split_resolve_parent(cand: str, mode: WinResolveMode) -> Option<WinSplitParent> {
+    let n = cand.len()
+    let root_end = std.path.parse_win_prefix(cand).root_end
+    if n <= root_end {
+        return .None
+    }
+    let last_sep = loop (i: u64 = n) {
+        if i <= root_end {
+            break n
+        }
+        let idx = i - 1
+        if cand.byte(idx) == '\\' {
+            break idx
+        }
+        continue(idx)
+    }
+    if last_sep == n {
+        return .Some(WinSplitParent {
+            parent: cand[0..root_end].clone(),
+            seg: cand[root_end..n].clone(),
+        })
+    }
+    let first = loop (i: u64 = last_sep) {
+        if i <= root_end || cand.byte(i - 1) != '\\' {
+            break i
+        }
+        continue(i - 1)
+    }
+    let seg_start = match mode {
+        .Verbatim => if first == root_end { first } else { first + 1 },
+        .Normal => last_sep + 1,
+    }
+    .Some(WinSplitParent {
+        parent: cand[0..first].clone(),
+        seg: cand[seg_start..n].clone(),
+    })
+}
+
+/// Joins a relative or rooted non-verbatim symlink `target` onto `anchor`, folding `.` and `..`
+/// inside `target` (matching NT relative-symlink traversal) without altering existing segments of
+/// `anchor` or any `\\?\` prefix.
+priv fn win_join_fold_target(anchor: str, target: str) -> str {
+    let tp = std.path.parse_win_prefix(target)
+    let (init, start): (str, u64) = if tp.kind is .Rooted {
+        let ap = std.path.parse_win_prefix(anchor)
+        let root = if ap.root_end > ap.prefix_end {
+            anchor[0..ap.root_end].clone()
+        } else if ap.prefix_end > 0 {
+            std.text.concat(anchor[0..ap.prefix_end], "\\")
+        } else {
+            "\\"
+        }
+        (root, tp.root_end)
+    } else {
+        (anchor.clone(), 0)
+    }
+    let n = target.len()
+    loop (cur: str = init, i: u64 = start) {
+        if i >= n {
+            break cur
+        }
+        if std.path.is_sep_in(.Windows, target.byte(i)) {
+            continue(cur, i + 1)
+        }
+        let end = for j in i..n {
+            if std.path.is_sep_in(.Windows, target.byte(j)) {
+                break j
+            }
+        } else {
+            n
+        }
+        let seg = target[i..end]
+        let next = if seg == "." {
+            cur
+        } else if seg == ".." {
+            match win_split_resolve_parent(cur, .Verbatim) {
+                .Some(WinSplitParent { parent, seg: _ }) => parent,
+                .None => cur,
+            }
+        } else {
+            win_join_resolve_tail(cur, .Some(seg.clone()))
+        }
+        continue(next, end)
+    }
+}
+
+/// Strips a safe synthetic `\\?\` prefix produced by `GetFullPathNameW` (for example on
+/// `//?/C:/...`) and trims trailing separators down to the parsed root floor.
+priv fn win_normalize_full_input(move full: str) -> str {
+    let wp = std.path.parse_win_prefix(full)
+    let trimmed_end = std.path.win_trim_end(full, wp)
+    let trimmed = if trimmed_end < full.len() {
+        full[0..trimmed_end].clone()
+    } else {
+        full
+    }
+    win_format_final_path(move trimmed, .Normal)
+}
+
+/// Expands non-verbatim Windows path `path` via `GetFullPathNameW`, anchoring relative,
+/// bare-rooted, and drive-relative paths and folding `.`, `..`, `/`, and trailing dots or spaces
+/// identically to Win32 file opens. Never call on strict verbatim (`\\?\`) paths because
+/// `GetFullPathNameW` folds `.` and `..` even there.
+priv fn win_full_path_name(path: str) -> str fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let wide = std.sys.utf8_to_utf16_nul(path)
+        let wide_len = if wide.len() > 0 { wide.len() - 1 } else { 0 }
+        let out = loop (cap: u32 = 512) {
+            let buf = win_u16_zeroed(cap.to_u64())
+            let got = provide { WinFsSys } {
+                WinFsSys.get_full_path_name_w(
+                    std.rt.win_opt_ptr(win_fs_u16_ptr(wide.view_of())),
+                    cap,
+                    std.rt.win_opt_ptr(win_fs_u16_ptr(buf.view_of())),
+                    .None,
+                )
+            }
+            if got == 0 {
+                let gle = provide { std.rt.WinKernelSys } {
+                    std.rt.WinKernelSys.get_last_error()
+                }
+                fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+            }
+            if got < cap {
+                buf.truncate(got.to_u64())
+                break try {
+                    std.sys.utf16_to_utf8(buf)?
+                } catch {
+                    std.sys.Utf16Invalid { at: _ } => fail std.os.Errno { code: std.os.EINVAL },
+                }
+            }
+            if got >= WIN_PATH_QUERY_MAX {
+                fail std.os.Errno { code: std.os.ENAMETOOLONG }
+            }
+            continue(got + 1)
+        }
+        if wide.len() == 0 || wide[wide_len] != 0u16 {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        out
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Outcome of retrying `CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT` after
+/// `ERROR_CANT_ACCESS_FILE`.
+priv enum WinReparseOpen {
+    /// Opened a non-surrogate reparse point (such as `APPEXECLINK`).
+    Handle(u64),
+    /// Hit a symlink or junction whose target itself returned `ERROR_CANT_ACCESS_FILE`.
+    SurrogateLink,
+}
+
+/// Retries opening `path_ptr` with `FILE_FLAG_OPEN_REPARSE_POINT` after `ERROR_CANT_ACCESS_FILE`,
+/// returning `.Handle` for non-surrogate reparse points (such as `APPEXECLINK`) and
+/// `.SurrogateLink` when a symlink/junction should be expanded by the caller.
+priv fn win_open_non_surrogate_reparse(
+    path_ptr: u64,
+    open_gle: u32,
+) -> WinReparseOpen fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let rh = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.create_file_w(
+                std.rt.win_opt_ptr(path_ptr),
+                0,
+                std.sys.WIN_SHARE_ALL,
+                .None,
+                WIN_OPEN_EXISTING,
+                WIN_FLAG_BACKUP_SEMANTICS | WIN_FLAG_OPEN_REPARSE_POINT,
+                0,
+            )
+        }
+        if rh == std.os.WIN_INVALID_HANDLE {
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(open_gle) }
+        }
+        let tag = try { win_query_reparse_tag_strict(rh)? } catch {
+            std.os.Errno { code } => {
+                win_close_fs_handle(rh)
+                if win_is_open_resource_error(code) {
+                    fail std.os.Errno { code }
+                }
+                fail std.os.Errno { code: std.sys.win32_error_to_errno(open_gle) }
+            },
+        }
+        if std.sys.win_is_symlink_or_junction(WIN_ATTR_REPARSE_POINT, tag) {
+            win_close_fs_handle(rh)
+            return .SurrogateLink
+        }
+        .Handle(rh)
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Opens `cand` following reparse points (zero access mask + `FILE_FLAG_BACKUP_SEMANTICS`) and
+/// queries its normalized final path via `GetFinalPathNameByHandleW`, falling back from
+/// `VOLUME_NAME_DOS` to `VOLUME_NAME_GUID` for volumes mounted without a drive letter.
+priv fn win_open_final_path(
+    cand: str,
+    dir_check: WinDirCheck,
+) -> WinResolveProbe fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let stk = std.sys.WinWideScratch { units: [0u16; 272] }
+        let heap: Vec<u16> = Vec.new()
+        let enc = win_encode_path_errno(cand, mut stk, mut heap)?
+        let path_ptr = match enc.storage {
+            .Stack => win_wide_scratch_addr(stk),
+            .Heap => win_fs_u16_ptr(heap.view_of()),
+        }
+        let h = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.create_file_w(
+                std.rt.win_opt_ptr(path_ptr),
+                0,
+                std.sys.WIN_SHARE_ALL,
+                .None,
+                WIN_OPEN_EXISTING,
+                WIN_FLAG_BACKUP_SEMANTICS,
+                0,
+            )
+        }
+        let open_gle = if h == std.os.WIN_INVALID_HANDLE {
+            provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        } else {
+            0
+        }
+        if !win_wide_keep_alive_nul(enc, stk, heap.view_of()) {
+            if h != std.os.WIN_INVALID_HANDLE {
+                win_close_fs_handle(h)
+            }
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        if h == std.os.WIN_INVALID_HANDLE && open_gle == WIN_ERR_CANT_ACCESS_FILE {
+            match win_open_non_surrogate_reparse(path_ptr, open_gle)? {
+                .Handle(rh) => {
+                    if !win_wide_keep_alive_nul(enc, stk, heap.view_of()) {
+                        win_close_fs_handle(rh)
+                        fail std.os.Errno { code: std.os.EINVAL }
+                    }
+                    h = rh
+                },
+                .SurrogateLink => {
+                    if !win_wide_keep_alive_nul(enc, stk, heap.view_of()) {
+                        fail std.os.Errno { code: std.os.EINVAL }
+                    }
+                    return .Missing
+                },
+            }
+        }
+        if h == std.os.WIN_INVALID_HANDLE {
+            let code = std.sys.win32_error_to_errno(open_gle)
+            if code == std.os.ENOENT {
+                return .Missing
+            }
+            fail std.os.Errno { code }
+        }
+        defer win_close_fs_handle(h)
+        let ftype = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_file_type(h) }
+        if ftype != WIN_FILE_TYPE_DISK {
+            return .UnmappedDevice
+        }
+        let dos_res = win_final_path_wide_raw(h, WIN_VOLUME_NAME_DOS)
+        let wide_res: Result<Vec<u16>, u32> = match dos_res {
+            .Ok(buf) => .Ok(buf),
+            .Err(gle) => if gle == WIN_ERR_PATH_NOT_FOUND {
+                win_final_path_wide_raw(h, WIN_VOLUME_NAME_GUID)
+            } else {
+                .Err(gle)
+            },
+        }
+        let wide_final = match wide_res {
+            .Ok(buf) => buf,
+            .Err(gle) => {
+                if win_is_unmapped_handle_err(gle) {
+                    return .UnmappedDevice
+                }
+                fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+            },
+        }
+        let final_path = try {
+            std.sys.utf16_to_utf8(wide_final)?
+        } catch {
+            std.sys.Utf16Invalid { at: _ } => fail std.os.Errno { code: std.os.EINVAL },
+        }
+        let is_dir = match dir_check {
+            .Skip => false,
+            .Require => {
+                let info = win_zero_bhfi()
+                let ok = provide { std.rt.WinKernelSys } {
+                    std.rt.WinKernelSys.get_file_information_by_handle(h, mut info)
+                }
+                if ok != 0 {
+                    (info.attrs & WIN_ATTR_DIRECTORY) != 0
+                } else {
+                    let gle = provide { std.rt.WinKernelSys } {
+                        std.rt.WinKernelSys.get_last_error()
+                    }
+                    if win_is_unmapped_handle_err(gle) {
+                        false
+                    } else {
+                        fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+                    }
+                }
+            },
+        }
+        .Resolved { final_path, is_dir }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Canonicalizes `cand`'s existing parent directory so a relative or rooted dangling link target
+/// resolves against the parent's real volume and directory instead of an unfollowed junction.
+priv fn win_canonical_parent(
+    cand: str,
+    mode: WinResolveMode,
+    raw_path: str,
+) -> str fails { std.sys.IoError } {
+    match win_split_resolve_parent(cand, mode) {
+        .Some(WinSplitParent { parent, seg: _ }) => {
+            let probed = try {
+                win_open_final_path(parent, .Skip)?
+            } catch {
+                std.os.Errno { code } => {
+                    if win_is_open_resource_error(code) {
+                        fail std.sys.io_of(code, raw_path)
+                    }
+                    WinResolveProbe.Missing
+                },
+            }
+            match probed {
+                .Resolved { final_path, is_dir: _ } => {
+                    win_format_final_path(move final_path, mode)
+                },
+                .UnmappedDevice | .Missing => parent,
+            }
+        },
+        .None => cand.clone(),
+    }
+}
+
+/// Expands a dangling symlink or junction `target` found at `cand`, returning `(next_cand,
+/// next_mode, extra_need_dir)`:
+/// - Absolute NT targets (`DriveAbs`, `Unc`, `Verbatim*`) are never passed to `GetFullPathNameW`
+///   because NT preserves their `.`, `..`, trailing dots/spaces, and DOS device names; when any
+///   such segment is present (or the walk was already verbatim), `next_mode` stays `.Verbatim`.
+/// - Relative and rooted targets anchor against `cand`'s canonical parent (so cross-volume
+///   junctions pick the target volume) and fold `.`/`..` via `win_join_fold_target` before
+///   re-attaching `tail`, preserving `tail` verbatim when `mode` is `.Verbatim`.
+priv fn win_expand_dangling_target(
+    cand: str,
+    target: str,
+    tail: Option<str>,
+    mode: WinResolveMode,
+    raw_path: str,
+) -> (str, WinResolveMode, bool) fails { std.sys.IoError } {
+    let tp = std.path.parse_win_prefix(target)
+    let target_verbatim = std.path.win_kind_seps_literal(tp.kind)
+    if target_verbatim {
+        return (win_join_resolve_tail(target, tail), .Verbatim, false)
+    }
+    if tp.kind is .DriveRel | .Device {
+        if mode is .Verbatim {
+            return (win_join_resolve_tail(target, tail), .Verbatim, false)
+        }
+        let combined = win_join_resolve_tail(target, tail)
+        let full = try { win_full_path_name(combined)? } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, raw_path),
+        }
+        let extra_dir = tail is .None && resolve_needs_dir_in(.Windows, full)
+        let next = win_normalize_full_input(move full)
+        let next_mode = if std.path.win_kind_seps_literal(std.path.parse_win_prefix(next).kind) {
+            WinResolveMode.Verbatim
+        } else {
+            WinResolveMode.Normal
+        }
+        return (next, next_mode, extra_dir)
+    }
+    let expanded = if tp.kind is .DriveAbs | .Unc {
+        target.clone()
+    } else {
+        let anchor = win_canonical_parent(cand, mode, raw_path)?
+        win_join_fold_target(anchor, target)
+    }
+    let ep = std.path.parse_win_prefix(expanded)
+    let trimmed_end = if std.path.win_kind_seps_literal(ep.kind) {
+        expanded.len()
+    } else {
+        std.path.win_trim_end(expanded, ep)
+    }
+    let trimmed = if trimmed_end < expanded.len() {
+        expanded[0..trimmed_end].clone()
+    } else {
+        expanded
+    }
+    if mode is .Verbatim {
+        let verb = if std.path.win_kind_seps_literal(ep.kind) {
+            trimmed
+        } else {
+            win_to_verbatim_prefix(trimmed)
+        }
+        return (win_join_resolve_tail(verb, tail), .Verbatim, false)
+    }
+    let formatted = if std.path.win_kind_seps_literal(ep.kind) {
+        win_format_final_path(move trimmed, .Normal)
+    } else {
+        let verb = win_to_verbatim_prefix(trimmed)
+        if win_verbatim_required_for_segments(verb) {
+            verb
+        } else {
+            trimmed
+        }
+    }
+    let next_mode = if std.path.win_kind_seps_literal(std.path.parse_win_prefix(formatted).kind) {
+        WinResolveMode.Verbatim
+    } else {
+        WinResolveMode.Normal
+    }
+    (win_join_resolve_tail(formatted, tail), next_mode, false)
+}
+
+/// Resolves `path` (already validated non-empty and NUL-free) using Win32 semantics:
+/// - Non-verbatim paths expand and fold `.`/`..` lexically via `GetFullPathNameW` before checking
+///   existence, directory-ness, or links, matching Win32 file opens.
+/// - Strict verbatim (`\\?\`) paths skip lexical folding so `.`, `..`, `/`, and repeated `\` stay
+///   literal and keep their `\\?\` prefix.
+/// - Existing prefixes resolve via `CreateFileW` + `GetFinalPathNameByHandleW`, expanding 8.3
+///   short names, letter case, and links; missing trailing components stay attached, and dangling
+///   links expand up to `std.path.MAX_SYMLINKS`.
+priv fn win_resolve_path(path: str) -> str fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let init_verbatim = std.path.win_kind_seps_literal(std.path.parse_win_prefix(path).kind)
+        let init_mode = if init_verbatim { WinResolveMode.Verbatim } else { WinResolveMode.Normal }
+        let raw_need_dir = resolve_needs_dir_in(.Windows, path)
+        let (init_cand, init_need_dir, start_mode): (str, bool, WinResolveMode) = match init_mode {
+            .Verbatim => (path.clone(), raw_need_dir, .Verbatim),
+            .Normal => {
+                let full = try { win_full_path_name(path)? } catch {
+                    std.os.Errno { code } => fail std.sys.io_of(code, path),
+                }
+                let need_dir = raw_need_dir || resolve_needs_dir_in(.Windows, full)
+                let norm = win_normalize_full_input(move full)
+                let sm = if std.path.win_kind_seps_literal(std.path.parse_win_prefix(norm).kind) {
+                    WinResolveMode.Verbatim
+                } else {
+                    WinResolveMode.Normal
+                }
+                (norm, need_dir, sm)
+            },
+        }
+        loop (
+            cand: str = init_cand,
+            tail: Option<str> = .None,
+            mode: WinResolveMode = start_mode,
+            need_dir: bool = init_need_dir,
+            hops: u64 = 0,
+        ) {
+            let must_be_dir = need_dir || tail is .Some
+            let dir_check = if must_be_dir { WinDirCheck.Require } else { WinDirCheck.Skip }
+            let probe = try { win_open_final_path(cand, dir_check)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+            match probe {
+                .Resolved { final_path, is_dir } => {
+                    if must_be_dir && !is_dir {
+                        fail std.sys.io(.NotDir, path)
+                    }
+                    let base = win_format_final_path(move final_path, mode)
+                    break win_join_resolve_tail(base, tail)
+                },
+                .UnmappedDevice => {
+                    if must_be_dir {
+                        fail std.sys.io(.NotDir, path)
+                    }
+                    break cand
+                },
+                .Missing => {
+                    let link_step = try {
+                        win_read_link_checked(cand, .SubstituteFirst)?
+                    } catch {
+                        std.os.Errno { code } => if code == std.os.EINVAL
+                            || code == std.os.ENOENT
+                            || code == std.os.ENOTDIR
+                        {
+                            WinReparseDecode.NotLink
+                        } else {
+                            fail std.sys.io_of(code, path)
+                        },
+                    }
+                    match link_step {
+                        .InvalidUtf16 => fail std.sys.io(.Invalid, path),
+                        .Target(target) => {
+                            if hops >= std.path.MAX_SYMLINKS {
+                                fail std.sys.io_of(std.os.ELOOP, path)
+                            }
+                            let (next_cand, next_mode, extra_dir) = win_expand_dangling_target(
+                                cand, target, tail, mode, path,
+                            )?
+                            let next_need_dir = need_dir
+                                || extra_dir
+                                || (tail is .None && resolve_needs_dir_in(.Windows, target))
+                            continue(next_cand, .None, next_mode, next_need_dir, hops + 1)
+                        },
+                        .NotLink => match win_split_resolve_parent(cand, mode) {
+                            .Some(WinSplitParent { parent, seg }) => {
+                                continue(
+                                    parent,
+                                    .Some(win_prepend_tail(seg, tail)),
+                                    mode,
+                                    need_dir,
+                                    hops,
+                                )
+                            },
+                            .None => break win_join_resolve_tail(cand, tail),
+                        },
+                    }
+                },
+            }
+        }
+    } else {
+        fail std.sys.io_of(std.os.ENOSYS, path)
+    }
+}
