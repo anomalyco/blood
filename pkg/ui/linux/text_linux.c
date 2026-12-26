@@ -445,6 +445,13 @@ static uint32_t ensure_shaped(UiText *t, uint32_t need) {
     return need;
 }
 
+// Fixed-width fonts such as Nimbus Mono PS fold "fi" into a single-cell glyph under liga/clig.
+// Disable both for fixed-width faces while keeping rlig, calt, and proportional faces intact.
+static const hb_feature_t k_fixed_width_features[2] = {
+    { HB_TAG('l', 'i', 'g', 'a'), 0u, HB_FEATURE_GLOBAL_START, HB_FEATURE_GLOBAL_END },
+    { HB_TAG('c', 'l', 'i', 'g'), 0u, HB_FEATURE_GLOBAL_START, HB_FEATURE_GLOBAL_END },
+};
+
 // Shapes 'len' bytes; a glyph 'f' lacks comes from the fallback face. Answers the glyph count
 // and, through width_px, their whole advance, and returns the glyphs in *out_glyphs.
 static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, float *width_px, const Shaped **out_glyphs) {
@@ -481,7 +488,8 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
     int hb_len = len > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)len;
     hb_buffer_add_utf8(t->buf, (const char *)s, hb_len, 0, hb_len);
     hb_buffer_guess_segment_properties(t->buf);
-    hb_shape(f->hb, t->buf, NULL, 0);
+    bool fixed = f->ft && FT_IS_FIXED_WIDTH(f->ft);
+    hb_shape(f->hb, t->buf, fixed ? k_fixed_width_features : NULL, fixed ? 2u : 0u);
     unsigned int count = 0;
     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(t->buf, &count);
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(t->buf, &count);
