@@ -123,7 +123,7 @@ priv struct SendFaultState {
     priv then_reset: bool = false,
 }
 
-priv layer SendBackpressureNetCtrl(state: std.sync.Shared<std.sync.Mutex<SendFaultState>>): std.sim.NetCtrl needs { std.sim.NetCtrl } {
+priv layer SendBackpressureNet(state: std.sync.Shared<std.sync.Mutex<SendFaultState>>): std.sim.NetCtrl needs { std.sim.NetCtrl } {
     fn send_chunk(fd: i32, bytes: Vec<u8>, now_ns: u64, dec: std.sim.NetDecision) -> u64 fails { std.sys.IoError } {
         let fault: Option<i32> = std.sync.Shared.with_mutex<SendFaultState, Option<i32>>(state, { mut st =>
             if st.client_raw != fd {
@@ -146,6 +146,7 @@ priv layer SendBackpressureNetCtrl(state: std.sync.Shared<std.sync.Mutex<SendFau
 @derive(Copy)
 priv struct FixedPollState {
     priv calls: u64 = 0,
+    priv modify_calls: u64 = 0,
     priv saw_write_only: bool = false,
     priv flags: ReadyFlags = ReadyFlags { readable: false, writable: false, hangup: false, error: false },
     priv advance_ns: u64 = 0,
@@ -163,6 +164,7 @@ priv layer FixedReadyPoll(state: std.sync.Shared<std.sync.Mutex<FixedPollState>>
         std.sys.Poll.register(mut p, fd, token, interest)?
     }
     fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<FixedPollState, ()>(state, { mut st => st.modify_calls += 1 })
         note_write_only(state, interest)
         std.sys.Poll.modify(mut p, fd, token, interest)?
     }
@@ -319,7 +321,7 @@ test "write-only poll waits fail on non-writable hangup or error without spinnin
         defer std.sync.Shared.release_mutex<SendFaultState>(move net_state)
         let poll_state = std.sync.Shared.new_mutex<FixedPollState>(FixedPollState {})
         defer std.sync.Shared.release_mutex<FixedPollState>(move poll_state)
-        provide { SendBackpressureNetCtrl(net_state) } {
+        provide { SendBackpressureNet(net_state) } {
             provide { std.sim.NetEnv, std.sys.Random.Fixed } {
                 provide { FixedReadyPoll(poll_state) } {
                     std.sim.ClockCtrl.advance(1_000_000)
@@ -397,9 +399,88 @@ test "write-only poll waits fail on non-writable hangup or error without spinnin
                         assert_poll_calls(poll_state, 1, false)
                     }
 
+                    // Already-expired deadline fails before modifying poller interest or waiting.
+                    {
+                        let (cfd, sfd) = sim_pair()?
+                        defer std.sys.Net.close_quiet(move cfd)
+                        defer std.sys.Net.close_quiet(move sfd)
+                        let want = std.sys.Interest.of(.Readable)
+                        set_poll_state(poll_state, hup)
+                        let poll = open_poller_for(cfd.borrow(), want)?
+                        defer close_poller_quiet(mut poll)
+                        let events: Vec<std.sys.PollEvent> = []
+                        let past = std.sys.Clock.now()
+                        let res = try poll_wait_flags(cfd.borrow(), mut poll, mut events, want, past, "read timed out")
+                        assert res is .Err(.Timeout("read timed out"))
+                        let snap = std.sync.Shared.with_mutex<FixedPollState, FixedPollState>(poll_state, { mut st => st })
+                        assert snap.modify_calls == 0 && snap.calls == 0
+                    }
+
+                    // Interleaved TCP and TLS flushes prefer deadline expiry over at-cap hangup/buffer-limit errors.
+                    let ronly = ReadyFlags { readable: true, writable: false, hangup: false, error: false }
+                    let flush_flags: [ReadyFlags; 2] = [hup, ronly]
+                    for i in 0..flush_flags.len() {
+                        let (cfd, sfd) = sim_pair()?
+                        defer std.sys.Net.close_quiet(move sfd)
+                        set_send_fault(net_state, SendFaultState { client_raw: cfd.borrow().raw_fd(), block_sends: 10 })
+                        set_poll_state(poll_state, flush_flags[i], 2_000_000_000)
+                        let tcp = TcpTransport.new(move cfd)
+                        defer tcp.close()
+                        let rx = std.bytes.Bytes.new()
+                        let res = try tcp_flush_interleaved(tcp, b"PING\r\n", mut rx, 0, compute_deadline_ns(1_000))
+                        assert res is .Err(.Timeout("pipeline write timed out"))
+                        assert_poll_calls(poll_state, 1, false)
+                    }
+                    {
+                        set_send_fault(net_state, SendFaultState {})
+                        set_poll_state(poll_state, hup, 2_000_000_000)
+                        let (client, server) = open_tls_pair(ca_der.view_of(), leaf_der.view_of(), leaf_key, now)?
+                        set_send_fault(net_state, SendFaultState { client_raw: client.stream.borrow_fd().raw_fd(), block_sends: 10 })
+                        let rx = std.bytes.Bytes.new()
+                        let res = try tls_flush_interleaved(mut client, b"PING\r\n", mut rx, 0, compute_deadline_ns(1_000))
+                        tls_close(move client, true)
+                        server.close()
+                        assert res is .Err(.Timeout("pipeline write timed out"))
+                        assert_poll_calls(poll_state, 1, false)
+                    }
+
                     assert std.sim.NetCtrl.open_socket_count() == 0
                 }
             }
+        }
+    }
+}
+
+test "poll_wait_flags fails with ECANCELED on cancelled task scope" {
+    if std.perf.steps() != 0 { return }
+    provide { std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let poll_state = std.sync.Shared.new_mutex<FixedPollState>(FixedPollState {})
+        defer std.sync.Shared.release_mutex<FixedPollState>(move poll_state)
+        provide { FixedReadyPoll(poll_state) } {
+            let want = std.sys.Interest.of(.Readable)
+            let idle = ReadyFlags { readable: false, writable: false, hangup: false, error: false }
+            let deadlines: [u64; 2] = [std.u64.MAX, compute_deadline_ns(1_000)]
+            for i in 0..deadlines.len() {
+                let (cfd, sfd) = sim_pair()?
+                defer std.sys.Net.close_quiet(move cfd)
+                defer std.sys.Net.close_quiet(move sfd)
+                let poll = open_poller_for(cfd.borrow(), want)?
+                defer close_poller_quiet(mut poll)
+                let events: Vec<std.sys.PollEvent> = []
+                set_poll_state(poll_state, idle)
+                let res: Result<(), Error> = scope {
+                    let tok = std.tasks.scope_token()
+                    tok.cancel()
+                    assert std.tasks.scope_cancelled()
+                    match try poll_wait_flags(cfd.borrow(), mut poll, mut events, want, deadlines[i], "read timed out") {
+                        .Ok(_) => .Ok(()),
+                        .Err(e) => .Err(e),
+                    }
+                }
+                assert_io_errno(res, std.os.ECANCELED, "poll")
+                assert_poll_calls(poll_state, 0, false)
+            }
+            assert std.sim.NetCtrl.open_socket_count() == 0
         }
     }
 }
