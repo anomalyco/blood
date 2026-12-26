@@ -2899,3 +2899,163 @@ test "migrate keeps SQLite CREATE TRIGGER blocks intact including nested CASE EN
         assert execs[2u64] == pg_after
     }
 }
+
+test "migrate validates pending SQLite PRAGMA foreign_keys and uses begin_with_foreign_keys" {
+    let rejected: [str] = [
+        "PRAGMA foreign_keys = OFF", "PRAGMA foreign_keys = OFF; PRAGMA foreign_keys = ON",
+        "CREATE TABLE t(x INT); PRAGMA foreign_keys = OFF; DROP TABLE t",
+        "PRAGMA foreign_keys = OFF; CREATE TABLE t(x INT); PRAGMA foreign_keys = ON; DROP TABLE t",
+        "PRAGMA foreign_keys = OFF; PRAGMA foreign_keys = OFF; SELECT 1",
+        "PRAGMA foreign_keys = OFF; PRAGMA foreign_keys = ON; SELECT 1",
+        "SELECT 1; PRAGMA foreign_keys = OFF", "SELECT 1; PRAGMA foreign_keys = ON",
+        "PRAGMA foreign_keys = ON; SELECT 1; PRAGMA foreign_keys = OFF",
+        "PRAGMA foreign_keys = OFF; SELECT 1; PRAGMA foreign_keys = OFF",
+        "PRAGMA foreign_keys = OFF; SELECT 1; PRAGMA foreign_keys = ON; PRAGMA foreign_keys = ON",
+        "PRAGMA temp.foreign_keys = OFF; SELECT 1", "PRAGMA 'foreign_keys' = OFF; SELECT 1",
+        "PRAGMA 'main'.foreign_keys = OFF; SELECT 1", "PRAGMA .foreign_keys = OFF; SELECT 1",
+        "PRAGMA foreign_keys = 2; SELECT 1", "PRAGMA foreign_keys = -1; SELECT 1",
+        "PRAGMA foreign_keys = 0x0; SELECT 1", "PRAGMA foreign_keys = bogus; SELECT 1",
+        "PRAGMA foreign_keys = SELECT; SELECT 1", "PRAGMA foreign_keys(OFF; SELECT 1",
+        "PRAGMA foreign_keys = OFF); SELECT 1", "PRAGMA foreign_keys = OFF extra; SELECT 1",
+        "PRAGMA foreign_keys =; SELECT 1", "PRAGMA\x0bforeign_keys = OFF; SELECT 1",
+        "PRAGMA \x0bforeign_keys = OFF; SELECT 1", "PRAGMA foreign_keys /*\x00*/ = ON; SELECT 1",
+        "PRAGMA foreign_keys = OFF; SELECT 1; PRAGMA foreign_keys /*\x00*/ = ON",
+        "PRAGMA foreign_keys\x00 = OFF; DROP TABLE parent",
+    ]
+    for up in rejected {
+        provide { RecDb(.Sqlite) } {
+            let pair = [sql.Migration { version: 1, name: "ok", up: "SELECT 1" }, sql.Migration { version: 2, name: "bad", up: up.clone() }]
+            assert (try sql.migrate(pair)).err() == .Some(.Usage)
+            // Only Dialect, CREATE TABLE schema_migrations, and SELECT ran; v1 was never started.
+            assert RecCtl.calls().len() == 3
+        }
+    }
+    // Already-applied standalone or mid-migration setters are skipped without Error.Usage.
+    let old1 = sql.Migration { version: 1, name: "old1", up: "PRAGMA foreign_keys = ON" }
+    let old2 = sql.Migration { version: 2, name: "old2", up: "CREATE TABLE t(x INT); PRAGMA foreign_keys = OFF; DROP TABLE t" }
+    let next = sql.Migration { version: 3, name: "next", up: "SELECT 1" }
+    provide { RecDb(.Sqlite) } {
+        RecCtl.push_rows(make_rows(["version", "checksum"], [
+            make_rec([sql.int(1), sql.text(sql.Migration.checksum(old1.up))]),
+            make_rec([sql.int(2), sql.text(sql.Migration.checksum(old2.up))]),
+        ]))
+        assert sql.migrate([old1.clone(), old2.clone(), next])? == 1
+        assert rec_tx_execs(RecCtl.calls().view_of())[0] == "SELECT 1"
+    }
+    provide { RecDb(.Sqlite) } {
+        RecCtl.push_rows(make_rows(["version", "checksum"], [make_rec([sql.int(1), sql.text("mismatch")])]))
+        assert (try sql.migrate([old1, old2])).err() == .Some(.MigrationMismatch { version: 1 })
+    }
+    // Non-setter pragmas, comments, string literals, and non-SQLite dialects stay untouched.
+    provide { RecDb(.Sqlite) } {
+        let up = "PRAGMA foreign_keys; SELECT 'PRAGMA foreign_keys = OFF'; -- PRAGMA foreign_keys = OFF\nPRAGMA defer_foreign_keys = ON; PRAGMA foreign_key_check"
+        assert sql.migrate([sql.Migration { version: 1, name: "benign", up }])? == 1
+        assert RecCtl.calls().len() == 10
+        assert rec_tx_execs(RecCtl.calls().view_of()).len() == 5
+        // Default Db.begin_with_foreign_keys fails with Usage when a layer does not override it.
+        assert (try sql.Db.begin_with_foreign_keys(.Off)).err() == .Some(.Usage)
+    }
+    provide { RecDb(.Postgres) } {
+        assert sql.migrate([sql.Migration { version: 1, name: "pg", up: "PRAGMA foreign_keys = OFF; SELECT 1" }])? == 1
+        assert rec_tx_execs(RecCtl.calls().view_of())[0] == "PRAGMA foreign_keys = OFF"
+    }
+    // Leading/trailing setters are stripped and executed via one begin_with_foreign_keys call.
+    let m = sql.Migration { version: 1, name: "fk", up: "PRAGMA foreign_keys = OFF; CREATE TABLE t(x INT); PRAGMA foreign_keys = ON" }
+    provide { sql.Recorder(.Sqlite) } {
+        assert sql.migrate([m.clone()])? == 1
+        let calls = sql.RecorderCtrl.calls()
+        assert calls.len() == 8
+        assert calls[3] == .BeginWithForeignKeys { mode: .Off }
+        assert calls[4] == .TxExec { tx_id: 1, sql: "CREATE TABLE t(x INT)", params: [] }
+        assert calls[6] == .TxQuery { tx_id: 1, sql: "PRAGMA foreign_key_check", params: [] }
+        assert calls[7] == .Commit { tx_id: 1 }
+        // Prior OFF skips PRAGMA foreign_key_check.
+        sql.RecorderCtrl.reset()
+        sql.RecorderCtrl.push_foreign_keys_prior(.Off)
+        assert sql.migrate([m.clone()])? == 1
+        let off_calls = sql.RecorderCtrl.calls()
+        assert off_calls.len() == 7
+        assert off_calls[6] == .Commit { tx_id: 1 }
+        // Body, commit, and begin errors preserve the primary error and roll back only when begun.
+        sql.RecorderCtrl.reset()
+        sql.RecorderCtrl.push_exec(0)
+        sql.RecorderCtrl.push_exec_err(.Constraint)
+        sql.RecorderCtrl.push_rollback_err(.Busy)
+        assert (try sql.migrate([m.clone()])).err() == .Some(.Constraint)
+        let body_calls = sql.RecorderCtrl.calls()
+        assert body_calls[body_calls.len() - 1] == .Rollback { tx_id: 1 }
+        sql.RecorderCtrl.reset()
+        sql.RecorderCtrl.push_commit_err(.Timeout)
+        assert (try sql.migrate([m.clone()])).err() == .Some(.Timeout)
+        let commit_calls = sql.RecorderCtrl.calls()
+        assert commit_calls[commit_calls.len() - 1] == .Rollback { tx_id: 1 }
+        sql.RecorderCtrl.reset()
+        sql.RecorderCtrl.push_begin_err(.Busy)
+        sql.RecorderCtrl.push_foreign_keys_prior(.Off)
+        assert (try sql.migrate([m])).err() == .Some(.Busy)
+        assert sql.RecorderCtrl.calls().len() == 4
+        // Failed begin does not consume the queued prior mode.
+        let (id2, prior2) = sql.Db.begin_with_foreign_keys(.On)?
+        assert id2 == 1 && prior2 == .Off
+        sql.Db.rollback(id2)?
+    }
+    provide { sql.Recorder(.Postgres) } {
+        assert (try sql.Db.begin_with_foreign_keys(.Off)).err() == .Some(.Usage)
+        assert sql.RecorderCtrl.calls() == [.BeginWithForeignKeys { mode: .Off }]
+    }
+}
+
+priv fn assert_migrate_splits(
+    dialect: sql.Dialect,
+    up: str,
+    want: [str],
+) needs { std.r#test.Asserts } {
+    provide { RecDb(dialect) } {
+        RecCtl.push_rows(make_rows(["version", "checksum"], []))
+        let res = try sql.migrate([sql.Migration { version: 1, name: "r", up: up.clone() }])
+        assert res == .Ok(1)
+        let execs = rec_tx_execs(RecCtl.calls().view_of())
+        assert execs.len() == want.len() + 1
+        for i in 0..want.len() { assert execs[i] == want[i] }
+    }
+}
+
+test "migrate preserves PostgreSQL CREATE RULE parenthesized action lists" {
+    let r1a = "CREATE RULE r1 AS ON INSERT TO t WHERE (x IN (1, 2)) AND t.do = @1. DO ("
+    let r1b = r#"INSERT INTO a VALUES ('x; )', E'\');', $$y; )$$, $q$z; )$q$); "#
+    let r1c = r#"INSERT INTO b VALUES ((1 + 2), "c; )"))"#
+    let r1 = "${r1a}${r1b}${r1c}"
+    let r2a = r#"create or replace /* c */ rule r2 as on update to "do" do instead ("#
+    let r2 = "${r2a}/* /* ) */ */ update t set x = 1; -- ; )\nnotify ch;)"
+    let r3 = "CREATE RULE r3 AS ON DELETE TO t DO ALSO (;)"
+    let r4 = "CREATE RULE r4 AS ON INSERT TO t DO NOTHING"
+    let r5 = "CREATE RULE r5 AS ON INSERT TO t DO INSTEAD INSERT INTO a VALUES (1)"
+    let r6 = "CREATE RULE r6 AS ON INSERT TO t DO (SELECT 1;"
+    let r7 = "CREATE RULE r7 AS ON INSERT TO t DO (SELECT 1; SELECT 2)"
+    assert_migrate_splits(.Postgres, "${r1}; ${r2}; SELECT 1;", [r1.clone(), r2, "SELECT 1"])
+    assert_migrate_splits(.Postgres, "${r3}; ${r4}; ${r5};", [r3, r4, r5])
+    assert_migrate_splits(.Postgres, "CREATE RULE x; SELECT 1;", ["CREATE RULE x", "SELECT 1"])
+    assert_migrate_splits(.Postgres, r6.clone(), [r6])
+    assert_migrate_splits(.Postgres, r1.clone(), [r1])
+    assert_migrate_splits(.Sqlite, "${r7};", [
+        "CREATE RULE r7 AS ON INSERT TO t DO (SELECT 1", "SELECT 2)",
+    ])
+    let bad_usage: [str; 5] = [
+        "CREATE RULE r AS ON INSERT TO t DO (SELECT 1; SELECT 2); COMMIT;",
+        "CREATE RULE r AS ON INSERT TO t DO ALSO INSTEAD (SELECT 1; COMMIT;",
+        "CREATE TABLE t (id int; COMMIT;",
+        "CREATE RULE r AS ON INSERT TO t DO (SELECT 1;\u{FEFF} SELECT 2);",
+        "CREATE RULE r AS ON INSERT TO t DO (-- bad\rSELECT 1);",
+    ]
+    provide { RecDb(.Postgres) } {
+        for up in bad_usage {
+            let m = sql.Migration { version: 1, name: "b", up: up.clone() }
+            assert (try sql.migrate([m])).err() == .Some(sql.Error.Usage)
+        }
+        let m_syn = sql.Migration {
+            version: 1, name: "s", up: "CREATE RULE r AS ON INSERT TO t DO (SELECT 'oops);",
+        }
+        assert (try sql.migrate([m_syn])).err() is .Some(sql.Error.Syntax)
+        assert_only_dialect_calls(RecCtl.calls().view_of(), 6)
+    }
+}
