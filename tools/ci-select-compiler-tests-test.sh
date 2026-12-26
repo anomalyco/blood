@@ -3719,6 +3719,25 @@ std/sys/tls_roots_tests.blood
 EOF
 done
 
+# 51b. Editing std/sys/process/spawn.blood also selects std/rt/args_tests.blood,
+# which spawns a child with cmd.env = .None and non-UTF-8 environment entries.
+init_repo r51_spawn_env
+put_file r51_spawn_env std/sys/process/spawn.blood 'fn sp() -> u32 { 1 }'
+put_file r51_spawn_env std/sys/process/spawn_tests.blood 'test "sp" {}'
+put_file r51_spawn_env std/rt/args_tests.blood 'test "a" {}'
+commit_all r51_spawn_env base
+put_file r51_spawn_env std/sys/process/spawn.blood 'fn sp() -> u32 { 2 }'
+commit_all r51_spawn_env edit-spawn
+check_select r51_spawn_env "spawn.blood selects spawn_tests and std/rt/args_tests" HEAD~1 HEAD 0 <<'EOF'
+std/rt/args_tests.blood
+std/sys/process/spawn_tests.blood
+EOF
+put_file r51_spawn_env std/sys/process/spawn_tests.blood 'test "sp2" {}'
+commit_all r51_spawn_env edit-spawn-test
+check_select r51_spawn_env "spawn_tests.blood edit stays direct-only" HEAD~1 HEAD 0 <<'EOF'
+std/sys/process/spawn_tests.blood
+EOF
+
 # 52. Editing link_proof/prove.blood, link_proof.blood, or lld.blood selects
 # compiler/emit/link_proof_compiler_path_tests.blood (while test-only edits stay direct-only).
 if git -C "$repo" ls-files --error-unmatch \
