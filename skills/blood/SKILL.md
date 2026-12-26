@@ -101,7 +101,7 @@ tests: std.r#test.TempDir.with_prefix(str)->TempDir needs { std.sys.Env, std.sys
 Add a `Dep` instead of reimplementing (`blood guide packages`):
 
 - **Data:** `pkg/bsqlite` `pkg/sql` `pkg/pg` `pkg/kv` `pkg/parquet` `pkg/gguf` `pkg/git` `pkg/arrow` `pkg/bitmap` `pkg/cache` `pkg/graph` `pkg/redis` `pkg/sketch` `pkg/trie`
-- **Formats:** `pkg/csv` `pkg/toml` `pkg/yaml` `pkg/xml` `pkg/md` `pkg/pdf` `pkg/svg` `pkg/mermaid` `pkg/binfmt` `pkg/proto` `pkg/config` `pkg/cbor` `pkg/msgpack` `pkg/semver` `pkg/html`
+- **Formats:** `pkg/csv` `pkg/toml` `pkg/yaml` `pkg/xml` `pkg/md` `pkg/pdf` `pkg/svg` `pkg/mermaid` `pkg/binfmt` `pkg/proto` `pkg/capnp` `pkg/config` `pkg/cbor` `pkg/msgpack` `pkg/semver` `pkg/html`
 - **Archives:** `pkg/brotli` `pkg/lz4` `pkg/xz` `pkg/zip` `pkg/tar` `pkg/snappy`
 - **Net:** `pkg/http` `pkg/tls` `pkg/grpc` `pkg/quic` `pkg/jsonrpc` `pkg/jwt` `pkg/mcp` `pkg/ratelimit`
 - **Text:** `pkg/regex` `pkg/diff` `pkg/fuzzy` `pkg/syntax` `pkg/grammar` `pkg/tree_sitter` `pkg/ansi`
