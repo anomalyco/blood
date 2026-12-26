@@ -423,6 +423,13 @@ priv fn wake_ring(mut cache: Cache, mut wave: Wave, task: u64) needs { std.sys.F
         let p = task_product(mut cache, cursor)?
         wake_task(mut wave, p)
         let .Some(link) = link_of(mut cache, cursor)? else { break }
+        // Splice the retired task out so `prior_ring` stays closed for survivors instead of
+        // returning a severed suffix; `converged_ring` still rejects replay via `memo.peers`.
+        if link.next == task && !(wave.publication is .ReadOnly) {
+            if cursor == head.next { clear_link(mut cache, cursor)? }
+            else { set_link(mut cache, GroupLink { task: cursor, next: head.next })? }
+            break
+        }
         cursor = link.next
     }
 }
@@ -2865,6 +2872,9 @@ fn ReadyQueue.pop(mut q: ReadyQueue) -> Option<u64> {
 /// Unranked waves consume the log directly. Ranked waves look up each
 /// incoming task once, never the part of the queue already in the heap.
 fn ReadyQueue.next(mut q: ReadyQueue, mut cache: Cache, wave: Wave) -> Option<blood_core.Product> needs { std.sys.Fs } fails { CacheFault } {
+    if wave.ranked && q.cursor < wave.pending.len() {
+        prefetch_product_pages(mut cache, wave.pending.view_of()[q.cursor..wave.pending.len()])
+    }
     while q.cursor < wave.pending.len() {
         let arrival = q.cursor
         q.cursor += 1
@@ -3289,8 +3299,8 @@ priv fn frontier_tile(width: u64) -> u64 {
 }
 
 /// Demand state for a frontier claim. `Speculative` claims are enqueued strictly as
-/// pre-admission hints from a prior `.Link` memo and are quarantined from surfacing errors,
-/// gaps, or serial ring solves until a `Demanded` claim promotes them.
+/// pre-admission hints from a prior `.Link` or `.Access` ring memo and are quarantined from
+/// surfacing errors, gaps, or serial ring solves until a `Demanded` claim promotes them.
 @derive(Copy)
 enum ClaimKind {
     Demanded
@@ -3379,6 +3389,16 @@ struct ReadyFrontier {
     hints: Map<blood_core.Product, Vec<blood_core.Product>> = Map.new()
     // Speculative specialized claims waiting for an earlier caller to record their `inst_key`.
     param_waits: Map<blood_core.InputKey, Vec<u64>> = Map.new()
+    // Active `prior_ring` leader claim index per member so sibling peers park once instead of
+    // repeating `replay_group`, `prior_ring`, and `await_prior_ring_deps`.
+    priv ring_owner: Map<blood_core.Product, u64> = Map.new()
+    // Leaders that have already scanned their `prior_ring`'s external `.Access` deps once.
+    priv ring_scanned: Set<u64> = Set.new()
+    // Ready `prior_ring` leaders deferred while a round already held tasks, indexed by band (lazy).
+    priv ring_ready: Vec<Vec<u64>> = []
+    priv ring_ready_at: Vec<u64> = []
+    // Total sink-member and reader-slot visits in `frontier_release` (work-budget counter).
+    priv release_scans: u64 = 0
     // Requested worker width for frontier batches (`frontier_round`/`frontier_stall`) and serial group solves.
     priv solve_width: u64 = 1
     // Dirty-only refusal attribution state transferred onto `Wave` when `wave.issues.len() != 0`.
@@ -4120,7 +4140,7 @@ priv enum RankFallback {
 /// Lowest non-empty ready band, or `.None` when every band cursor has reached its end.
 priv fn ReadyFrontier.first_ready_band(f: ReadyFrontier) -> Option<u64> {
     for band in 1..14 {
-        if f.at[band] < f.bands[band].len() { return .Some(band) }
+        if f.at[band] < f.bands[band].len() || f.has_ready_ring(band) { return .Some(band) }
     }
     .None
 }
@@ -4367,16 +4387,161 @@ priv fn prefetch_flush_pages(mut cache: Cache, pages: [u32]) -> bool needs { std
     true
 }
 
-/// Advisory parallel prefetch of unloaded memo leaf pages for `products`, skipping any already
-/// recorded in `wave.scheduled`.
-priv fn prefetch_product_pages(mut cache: Cache, wave: Wave, products: [blood_core.Product]) needs { std.sys.Fs } {
+/// Advisory parallel prefetch of unloaded memo leaf pages for `products`. Already-indexed ordinals
+/// and loaded pages are skipped by `prefetch_record_page`.
+priv fn prefetch_product_pages(
+    mut cache: Cache, products: [blood_core.Product],
+) needs { std.sys.Fs } {
     if products.len() < PAGE_PARALLEL_MIN || !prefetch_can_run(cache) { return }
     let seen_pages = Set.new<u32>()
     let pages: Vec<u32> = Vec.with_capacity(products.len())
     for p in products {
-        let _ = prefetch_record_page(mut cache, p, wave.scheduled.contains(p), mut seen_pages, mut pages)
+        let _ = prefetch_record_page(mut cache, p, false, mut seen_pages, mut pages)
     }
     let _ = prefetch_flush_pages(mut cache, pages.view_of())
+}
+
+priv fn ReadyFrontier.has_ready_ring(f: ReadyFrontier, band: u64) -> bool {
+    band < f.ring_ready.len() && f.ring_ready_at[band] < f.ring_ready[band].len()
+}
+
+priv fn ReadyFrontier.push_ready_ring(mut f: ReadyFrontier, band: u64, i: u64) {
+    if f.ring_ready.len() == 0 {
+        f.ring_ready = [[] for _ in 0..14]; f.ring_ready_at = Vec.filled(14, 0u64)
+    }
+    f.ring_ready[band].push(i)
+}
+
+priv fn ReadyFrontier.pop_ready_ring(mut f: ReadyFrontier, band: u64) -> Option<u64> {
+    if !f.has_ready_ring(band) { return .None }
+    let at = f.ring_ready_at[band]
+    let i = f.ring_ready[band][at]
+    f.ring_ready_at[band] = at + 1
+    if at + 1 == f.ring_ready[band].len() { f.ring_ready_at[band] = 0; f.ring_ready[band].clear() }
+    .Some(i)
+}
+
+priv fn ReadyFrontier.claim_ring(mut f: ReadyFrontier, ring: [blood_core.Product], rep: u64) {
+    for m in ring { f.ring_owner.insert(m, rep) }
+}
+
+/// Park `i` (`p`) on the active `ring_owner` of `key` with one `await_dep` edge (bypassing
+/// `FRONTIER_AHEAD_SCAN` so wide rings stay linear; `frontier_release` detaches cycles linearly).
+/// When `key != p` (an already-open `GroupLink` chain), record `p -> i` so earlier chain members
+/// link linearly onto `i` instead of re-parking quadratically after `rep` settles.
+priv fn ReadyFrontier.await_ring_owner(
+    mut f: ReadyFrontier, wave: Wave, i: u64, p: blood_core.Product, key: blood_core.Product,
+) -> bool {
+    if f.todo[i].started { return false }
+    let .Some(rep) = f.ring_owner.get_cloned(key) else { return false }
+    if rep == i { return false }
+    let rep_p = f.index.keys_view()[rep]
+    if wave.computed.contains(rep_p) || f.todo[rep].started || !(f.todo[rep].kind is .Demanded) {
+        let _ = f.ring_owner.remove(key)
+        return false
+    }
+    // A released peer may only re-park on a released claim with `needs == 0`; parking sets
+    // `i.needs = 1`, so edges among released claims stay strictly acyclic.
+    if f.todo[i].ahead is .Released && !(f.todo[rep].ahead is .Released && f.todo[rep].needs == 0) {
+        return false
+    }
+    if f.todo[i].ahead is .Waiting { f.todo[i].early.clear() }
+    if f.await_dep(i, rep_p) {
+        if key != p { f.ring_owner.insert(p, i) }
+        f.refusal.taint(p)
+        if p.phase is .Access && rep_p.phase is .Access { f.loops += 1 }
+        return true
+    }
+    false
+}
+
+/// Before sending a warm `.Access` `prior_ring` into serial `frontier_solve`, settle every peer's
+/// own `.Check` (via `await_dep`, matching `await_check`) and external `.Access` callees on the
+/// parallel frontier (from fresh `Check` lookahead hints, a held peer's own `early` waits, or, for
+/// a replayed `.Check`, the peer's prior `ControlFlowLoan` reads enqueued speculatively). Called
+/// only for the ring's single leader (`ring_owner`), so work and wait edges stay `O(R + E_ring)`.
+/// Exact hints take precedence over prior-memo reads, and `ahead` moves to `.Released` once all
+/// peer `.Check`s are settled and no external wait remains so the ring is never re-scanned.
+priv fn ReadyFrontier.await_prior_ring_deps<S: blood_core.Stage<WaveRecorder>>(
+    mut f: ReadyFrontier, mut cache: Cache, mut wave: Wave, stage: S,
+    at: blood_core.SnapshotId, i: u64, ring: [blood_core.Product],
+) -> bool needs { std.sys.Fs } fails { QueryFault } {
+    if f.todo[i].ahead is .Released || !access_ring_members(ring) { return false }
+    if f.ring_scanned.contains(i) { f.todo[i].ahead = .Released; return false }
+    let waited_check = false
+    for m in ring {
+        let .Member(id) = m.subject else { continue }
+        if m.specialization is .Some || wave.removed.contains(id) { continue }
+        let own = member_product(id, .Check)
+        if !wave.computed.contains(own) && joint_offers(stage, at, m) && f.await_dep(i, own) {
+            waited_check = true
+        }
+    }
+    if waited_check { return true }
+    let _ = f.ring_scanned.insert(i)
+    // Seed `seen_exact` with `ring` so internal edges are skipped and exact hints beat prior reads.
+    let seen_exact = Set.new<blood_core.Product>()
+    for m in ring { let _ = seen_exact.insert(m) }
+    let seen_prior = Set.new<blood_core.Product>()
+    let exact: Vec<blood_core.Product> = []
+    let prior_raw: Vec<blood_core.Product> = []
+    for m in ring {
+        let .Member(id) = m.subject else { continue }
+        if m.specialization is .Some || wave.removed.contains(id) { continue }
+        if !joint_offers(stage, at, m) { continue }
+        let own = member_product(id, .Check)
+        if wave_product_is_refused(wave, own) { continue }
+        if f.hints.get_view(m) is .Some(hs) {
+            for dep in hs.view_of() {
+                if !wave.computed.contains(dep) && seen_exact.insert(dep) { exact.push(dep) }
+            }
+        } else if f.index.get_cloned(m) is .Some(mi) && mi != i && f.held(mi) &&
+            f.todo[mi].early.len() != 0
+        {
+            for d in f.todo[mi].early {
+                if f.todo[d].kind is .Aborting | .Dropped { continue }
+                let dep = f.index.keys_view()[d]
+                if wave.computed.contains(dep) { continue }
+                if f.todo[d].kind is .Demanded {
+                    if seen_exact.insert(dep) { exact.push(dep) }
+                } else if !seen_exact.contains(dep) && seen_prior.insert(dep) {
+                    prior_raw.push(dep)
+                }
+            }
+        } else if wave.computed.contains(own) && !wave.produced.contains(own) {
+            let probe = blood_core.Probe { domain: wave.domains.access, product: m }
+            let slot = try { read_memo_slot(mut cache, probe)? }
+                catch { fault => fail QueryFault.Cache(fault) }
+            let .Some((row, si)) = slot else { continue }
+            if !memo_rememberable(wave, cache.rows[row].memos[si], ring.len()) { continue }
+            for j in 0..cache.rows[row].memos[si].reads.len() {
+                let ref = cache.rows[row].memos[si].reads[j]
+                let obs = try { cache.ordinals.observation(ref)? }
+                    catch { fault => fail QueryFault.Cache(fault) }
+                if obs is .Output { task, facet, .. } && facet is .ControlFlowLoan {
+                    let dep = try { task_product(mut cache, task.to_u64())? }
+                        catch { fault => fail QueryFault.Cache(fault) }
+                    if dep.phase is .Access && !wave.computed.contains(dep) &&
+                        !seen_exact.contains(dep) && seen_prior.insert(dep)
+                    {
+                        prior_raw.push(dep)
+                    }
+                }
+            }
+        }
+    }
+    let waited = false
+    if exact.len() != 0 {
+        let kept = f.filter_warm_hints(mut cache, mut wave, exact.view_of(), false)?
+        if f.await_hints_as(wave, i, kept.view_of(), false) { waited = true }
+    }
+    let prior: Vec<blood_core.Product> = [d for d in prior_raw if !seen_exact.contains(d)]
+    if prior.len() != 0 {
+        let kept = f.filter_warm_hints(mut cache, mut wave, prior.view_of(), true)?
+        if f.await_hints_as(wave, i, kept.view_of(), true) { waited = true }
+    }
+    if !waited { f.todo[i].ahead = .Released }
+    waited
 }
 
 /// Decodes the queued answer blocks in parallel; faults stay advisory.
@@ -4583,6 +4748,12 @@ priv fn frontier_tasks<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, 
             f.at[band] += 1
             continue
         }
+        // Coalesce sibling members of an already-claimed `prior_ring` onto its leader before
+        // `replay_claim` so each waiting or deferred ring runs `replay_group` once, not per peer.
+        if cache.parent is .Some(_) && f.await_ring_owner(wave, i, p, p) {
+            f.at[band] += 1
+            continue
+        }
         // Re-check replay on warm waves both before first dispatch and on wakeup after waiting,
         // so edits that cut off beneath an unaffected product skip the final worker pass.
         if cache.parent is .Some(_) && !(f.todo[i].replay is .Refuted) {
@@ -4647,9 +4818,40 @@ priv fn frontier_tasks<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, 
                         f.drop_speculative(wave, i)?
                         continue
                     }
-                    // Flush any earlier claims before admitting a serial component.
-                    if tasks.len() != 0 { stopped_on_ring = true; break }
-                    for m in ring { f.refusal.taint(m) }
+                    // Already-open `GroupLink` chains (e.g. after `retire_unclean_seeds`) can miss
+                    // `ring_owner[p]`; park on the first claimed peer in `ring` so overlapping
+                    // suffixes never elect a second leader or copy a leader's `early` list.
+                    // Skip `.Released` claims (closed rings already coalesce above before replay).
+                    if f.ring_owner.len() != 0 && !(f.todo[i].ahead is .Released) {
+                        let parked = for m in ring {
+                            if m != p && f.await_ring_owner(wave, i, p, m) { break true }
+                        } else { false }
+                        if parked { f.at[band] += 1; continue }
+                    }
+                    let t_ring = cache.stats.prof.now()
+                    let at = frontier_fence(owner, wave).head
+                    let ring_waited = f.await_prior_ring_deps(
+                        mut cache, mut wave, stage, at, i, ring.view_of(),
+                    )?
+                    cache.stats.prof.lap(PROF_HINT, t_ring)
+                    if ring_waited {
+                        f.refusal.taint(p)
+                        f.claim_ring(ring.view_of(), i)
+                        f.at[band] += 1
+                        continue
+                    }
+                    // Keep filling this parallel round with ready non-ring claims in the same
+                    // band; park only this leader in `ring_ready` so later non-empty rounds never
+                    // re-scan it, and stop before downstream bands.
+                    if tasks.len() != 0 {
+                        f.todo[i].ahead = .Released
+                        f.claim_ring(ring.view_of(), i)
+                        f.push_ready_ring(band, i)
+                        f.at[band] += 1
+                        stopped_on_ring = true
+                        continue
+                    }
+                    for m in ring { let _ = f.ring_owner.remove(m); f.refusal.taint(m) }
                     frontier_solve(mut cache, mut owner, mut wave, stage, f.solve_width, move ring)?
                     f.at[band] += 1
                     stopped_on_ring = true
@@ -4690,6 +4892,23 @@ priv fn frontier_tasks<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, 
         tasks.push(Claim { product: p, gap: f.todo[i].gap })
     }
     if f.at[band] == f.bands[band].len() { f.at[band] = 0; f.bands[band].clear() }
+    if stopped_on_ring || tasks.len() != 0 { return stopped_on_ring || f.has_ready_ring(band) }
+    while f.pop_ready_ring(band) is .Some(i) {
+        let p = f.index.keys_view()[i]
+        if wave.computed.contains(p) || f.todo[i].kind is .Dropped { continue }
+        if !(f.todo[i].replay is .Refuted) {
+            let (replayed, next_replay) = replay_claim(mut cache, mut wave, p, f.todo[i].replay)?
+            f.todo[i].replay = next_replay
+            if replayed { continue }
+        }
+        let ring = try { prior_ring(mut cache, wave, p)? }
+            catch { fault => fail QueryFault.Cache(fault) }
+        for m in ring { let _ = f.ring_owner.remove(m) }
+        if ring.len() <= 1 { f.bands[band].push(i); return true }
+        for m in ring { f.refusal.taint(m) }
+        frontier_solve(mut cache, mut owner, mut wave, stage, f.solve_width, move ring)?
+        return true
+    }
     stopped_on_ring
 }
 
@@ -5126,26 +5345,62 @@ priv fn frontier_release(mut f: ReadyFrontier, wave: Wave, group: QueryGroup) ->
     }
     if !needs_release { return false }
     let ids = Vec.with_capacity<u64>(group.members.len())
+    let spec_set = Set.new<u64>()
+    let dem_set = Set.new<u64>()
     for p in group.members.view_of() {
         let .Some(i) = f.index.get_cloned(p) else { fail QueryFault.Invalid }
         ids.push(i)
+        let kind = f.todo[i].kind
+        if kind is .Speculative | .Aborting { let _ = spec_set.insert(i) }
+        else if kind is .Demanded && !f.todo[i].started { let _ = dem_set.insert(i) }
     }
-    let released = false
-    let spec_ids: Vec<u64> = []
-    for i in ids {
-        if f.todo[i].kind is .Speculative | .Aborting {
-            let _ = f.detach_waits(i, ids.view_of())?
-            spec_ids.push(i)
-            released = true
+    if spec_set.len() != 0 {
+        let _ = f.detach_group_waits(spec_set, ids.view_of())?
+        for i in ids {
+            if spec_set.remove(i) { f.drop_speculative(wave, i)? }
         }
     }
-    for i in spec_ids { f.drop_speculative(wave, i)? }
-    for i in ids {
-        if f.todo[i].started || !(f.todo[i].kind is .Demanded) { continue }
-        f.release(i, ids.view_of())?
-        released = true
+    if dem_set.len() != 0 {
+        let dropped = f.detach_group_waits(dem_set, ids.view_of())?
+        for i in ids {
+            if !dropped.remove(i) { continue }
+            let p = f.index.keys_view()[i]
+            f.refusal.taint(p)
+            if f.todo[i].needs == 0 { f.bands[member_rank(p.phase)].push(i) }
+        }
     }
-    released
+    true
+}
+
+/// Detach every wait from `targets` onto `deps` in one `O(|deps| + sum |readers|)` pass, preserving
+/// remaining reader order and external waits, and return the subset of `targets` that lost an edge.
+priv fn ReadyFrontier.detach_group_waits(
+    mut f: ReadyFrontier, targets: Set<u64>, deps: [u64],
+) -> Set<u64> fails { QueryFault } {
+    let dropped = Set.new<u64>()
+    for d in deps {
+        let n = f.todo[d].readers.len()
+        f.release_scans += 1 + n
+        if n == 0 { continue }
+        let kept: u64 = 0
+        for k in 0..n {
+            let r = f.todo[d].readers[k]
+            if targets.contains(r) {
+                if f.todo[r].needs == 0 { fail QueryFault.Invalid }
+                f.todo[r].needs -= 1
+                let _ = dropped.insert(r)
+            } else {
+                if kept != k { f.todo[d].readers[kept] = r }
+                kept += 1
+            }
+        }
+        if kept != n { f.todo[d].readers.truncate(kept) }
+    }
+    for i in targets.items_view() {
+        f.todo[i].ahead = .Released
+        if f.todo[i].early.len() != 0 { f.todo[i].early = [] }
+    }
+    dropped
 }
 
 /// Admit one sink's ticket. `false` when a serial fallback may have reached outside the group:
@@ -5290,7 +5545,7 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
             // ring or before downstream barrier bands so upstream settlements finish first.
             for k in band..14 {
                 if !wave.reconcile && tasks.len() != 0 && warm_band_group(k) != warm_group { break }
-                if f.at[k] < f.bands[k].len() {
+                if f.at[k] < f.bands[k].len() || f.has_ready_ring(k) {
                     let before = tasks.len()
                     let stopped_ring = frontier_tasks(mut f, mut cache, mut owner, mut wave, stage, k, tile, mut tasks)?
                     if before == 0 && tasks.len() != 0 { warm_group = warm_band_group(k) }
@@ -5298,7 +5553,9 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
                 }
                 if tasks.len() == tile { break }
                 if !wave.reconcile && k + 1 < 14 && warm_band_group(k + 1) != warm_band_group(k) {
-                    let earlier = for j in 1..k { if f.at[j] < f.bands[j].len() { break true } } else { false }
+                    let earlier = for j in 1..k {
+                        if f.at[j] < f.bands[j].len() || f.has_ready_ring(j) { break true }
+                    } else { false }
                     if earlier { break }
                 }
             }
@@ -5352,7 +5609,7 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
                     // (recursive) candidates to `keep` so `replay_group_in` walks each converged
                     // ring once and inserts every member into `wave.computed` (keeping lazy
                     // `.Access` facets unloaded), avoiding `O(R * (R + E_ring))` re-walks.
-                    prefetch_product_pages(mut cache, wave, cand.view_of())
+                    prefetch_product_pages(mut cache, cand.view_of())
                     // Keep `memo_slot_holds`'s `proof_ns` inside `replay_ns` (`execute.blood`).
                     let has_cand = cand.len() != 0
                     let t_trust = if has_cand { std.rt.monotonic_ns() } else { 0u64 }
@@ -5381,7 +5638,6 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
                     questions = move keep
                 }
             }
-            if wave.ranked { prefetch_product_pages(mut cache, wave, questions.view_of()) }
             for p in questions { if wave.scheduled.insert(p) { wave.pending.push(p) } }
             questions.clear()
         } else if woken_bakes_dirty {

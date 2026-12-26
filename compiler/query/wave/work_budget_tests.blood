@@ -719,3 +719,328 @@ test "rank_floor does not latch open at u32.MAX across continuous frontier arriv
         assert f.rank_fallback is .Idle
     }
 }
+
+/// A warm `.Access` `prior_ring` settles a peer's dirty external `.Access` callee on the frontier
+/// before entering `frontier_solve` (both when the peer's `.Check` replays from its prior memo and
+/// when the peer's `.Check` recomputes with fresh lookahead hints), and still converges when the
+/// edited callee closes a larger cycle back into the ring.
+test "warm prior_ring settles peer external Access callees on the frontier before solving" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let leaf_v1 = "fn leaf(x: u64) -> u64 { x + 1 }"
+            let f_v1 = "fn f(x: u64, n: u64) -> u64 { if n == 0 { x } else { g(x, n - 1) } }"
+            let g_v1 = "fn g(x: u64, n: u64) -> u64 { if n == 0 { leaf(x) } else { f(x, n - 1) } }"
+            let req = cutoff_request()
+            let first = real_check("$leaf_v1\n$f_v1\n$g_v1", req)?
+            assert first.is_clean()
+
+            let f_id = blood_core.DefId { hi: 7, lo: 2 }
+            let root_f = cutoff_request()
+            root_f.scope = .Roots([member_product(f_id, .Access)])
+            let access_band = frontier_band(.Access)
+
+            // 1. Peer `g` unchanged (replayed `.Check`, prior-memo loan read of `leaf`).
+            let leaf_v2 = "fn leaf(x: u64) -> u64 { x + 2 }"
+            let f_v2 = "fn f(x: u64, n: u64) -> u64 { if n == 0 { x + 1 } else { g(x, n - 1) } }"
+            let warm_prior = QuerySession.inspect(real_owner("$leaf_v2\n$f_v2\n$g_v1")?, root_f)?
+            assert warm_prior.is_clean()
+            assert warm_prior.result.stats.ring_calls == 1
+            assert warm_prior.result.stats.ring_done == 2
+            assert warm_prior.result.stats.phases[access_band].ready >= 1
+
+            // 2. `f` unchanged, peer `g` edited: exercises peer `.Check` wait + `f.hints` peek.
+            let g_v2 = "fn g(x: u64, n: u64) -> u64 { if n == 0 { leaf(x)+1 } else { f(x, n-1) } }"
+            let warm_hint = QuerySession.inspect(real_owner("$leaf_v2\n$f_v1\n$g_v2")?, root_f)?
+            assert warm_hint.is_clean()
+            assert warm_hint.result.stats.ring_calls == 1
+            assert warm_hint.result.stats.ring_done == 2
+            assert warm_hint.result.stats.phases[access_band].ready >= 1
+
+            // 3. Edited `leaf` calls back into `f` or parked sibling `g` without deadlock.
+            let g_id = blood_core.DefId { hi: 7, lo: 3 }
+            let f_acc = member_product(f_id, .Access)
+            let g_acc = member_product(g_id, .Access)
+            let root_both = cutoff_request()
+            root_both.scope = .Roots([f_acc, g_acc])
+            let leaf_f = "fn leaf(x: u64) -> u64 { if x == 0 { 0 } else { f(x - 1, 0) } }"
+            let leaf_g = "fn leaf(x: u64) -> u64 { if x == 0 { 0 } else { g(x - 1, 0) } }"
+            for (cyc_src, cyc_req) in [
+                ("$leaf_f\n$f_v2\n$g_v1", root_f),
+                ("$leaf_g\n$f_v1\n$g_v1", root_both),
+            ] {
+                let warm_cyc = QuerySession.inspect(real_owner(cyc_src)?, cyc_req)?
+                let cold_req = cyc_req.clone()
+                cold_req.mode = .Cold
+                let cold_cyc = QuerySession.inspect(real_owner(cyc_src)?, cold_req)?
+                assert warm_cyc.is_clean()
+                assert cold_cyc.is_clean()
+                assert warm_cyc.result.stats.ring_done == 3
+                assert warm_cyc.reader.wave.computed.get_cloned(f_acc) ==
+                    cold_cyc.reader.wave.computed.get_cloned(f_acc)
+            }
+        }
+    }
+}
+
+priv fn total_frontier_readers(f: ReadyFrontier) -> u64 {
+    let sum: u64 = 0
+    for t in f.todo { sum += t.readers.len() }
+    sum
+}
+
+/// Simultaneously ready members of a wide `prior_ring` (`N = 80 > FRONTIER_AHEAD_SCAN = 64`)
+/// coalesce onto one leader with `O(N)` wait edges (both for missing peer `.Check`s and for `N`
+/// external `.Access` callees) and defer across non-empty rounds without re-walking `replay_group`.
+test "warm prior_ring coalesces ready peers to one leader and defers without rescanning" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let req = cutoff_request()
+            std.sys.Fs.make_dir_all(req.cache_dir)?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let seeded = real_check("fn seed() -> u64 { 0 }", req)?
+            assert seeded.is_clean()
+            let seal = read_seal(req.cache_dir)?
+            let owner = blood.store_v2.recover_tip("/store")?
+            let c = engine_fresh(CacheStamp.of(owner), req)
+            c.parent = .Some(seal)
+
+            let n: u64 = 80
+            let total = 2 * n
+            let ok_key = blood.store_v2.member(blood_core.DefId { hi: 7, lo: 9001 }, .Form)
+            let bad_key = blood.store_v2.member(blood_core.DefId { hi: 7, lo: 9002 }, .Form)
+            let ring_p: Vec<blood_core.Product> = [
+                member_product(blood_core.DefId { hi: 7, lo: 100 + k }, .Access) for k in 0..total
+            ]
+            let ring_t: Vec<u64> = []
+            for p in ring_p { ring_t.push(c.ordinals.task(p)?) }
+            let dom = req.domains.access
+            for k in 0..total {
+                let next = ring_t[(k + 1) % total]
+                let key = if k + 1 == total { bad_key } else { ok_key }
+                let rd = observe_node(
+                    mut c.ordinals, ring_p[k],
+                    blood_core.Read { selector: .Input(key), seen: .Absent },
+                )?
+                let peer = Peer { task: next.to_u32(), facet: .DevInput }
+                let _ = pr_store(mut c, dom, ring_p[k], [rd], [peer], k + 1)?
+                set_link(mut c, GroupLink { task: ring_t[k], next })?
+            }
+
+            let w = Wave { domains: req.domains, parameters: Map.new() }
+            let _ = w.changed.insert(bad_key)
+            let f = ReadyFrontier {
+                bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64), solve_width: 1,
+            }
+            let stage = QueryStage<WaveRecorder> {}
+            let band = member_rank(.Access)
+
+            // 1. Even members `A_i` ready with settled `.Check`; odd `B_i.Check` uncomputed.
+            let a0: u64 = 0
+            for k in 0..n {
+                let aid = blood_core.DefId { hi: 7, lo: 100 + 2 * k }
+                w.computed.insert(member_product(aid, .Check), [])
+                let idx = f.enqueue(ring_p[2 * k], 1)
+                if k == 0 { a0 = idx }
+            }
+            let out: Vec<Claim> = []
+            assert !frontier_tasks(mut f, mut c, mut owner, mut w, stage, band, 1024, mut out)?
+            assert out.len() == 0
+            assert total_frontier_readers(f) == 2 * n - 1
+            assert f.todo[a0].readers.len() == n - 1
+            assert w.ring_walk_count == 1
+            assert c.stats.work.proof_reads > 0
+            assert c.stats.work.proof_reads <= total
+
+            // 2. Settle `B_i.Check` with `N` distinct external `.Access` hints (> 64 scan cap)
+            // and enqueue all `B_i.Access` behind `A_0`.
+            let exts: Vec<blood_core.Product> = []
+            for k in 0..n {
+                let bid = blood_core.DefId { hi: 7, lo: 100 + 2 * k + 1 }
+                let eid = blood_core.DefId { hi: 7, lo: 1000 + k }
+                let ep = member_product(eid, .Access)
+                w.computed.insert(member_product(bid, .Check), [])
+                w.computed.insert(member_product(eid, .Check), [])
+                f.hints.insert(ring_p[2 * k + 1], [ep])
+                exts.push(ep)
+            }
+            f.wake(w)?
+            let ck_band = member_rank(.Check)
+            assert !frontier_tasks(mut f, mut c, mut owner, mut w, stage, ck_band, 1024, mut out)?
+            for k in 0..n { let _ = f.enqueue(ring_p[2 * k + 1], 1) }
+            assert !frontier_tasks(mut f, mut c, mut owner, mut w, stage, band, 1024, mut out)?
+            assert out.len() == n
+            assert f.todo[a0].early.len() == n
+            assert f.todo[a0].readers.len() == total - 1
+            assert total_frontier_readers(f) == n + total - 1
+            assert w.ring_walk_count == 2
+
+            // 3. Settle externals, then defer across 4 non-empty rounds with zero re-walks.
+            for ep in exts { w.computed.insert(ep, []) }
+            f.wake(w)?
+            let dummy = member_product(blood_core.DefId { hi: 7, lo: 5000 }, .Check)
+            let busy: Vec<Claim> = [Claim { product: dummy, gap: .None }]
+            assert frontier_tasks(mut f, mut c, mut owner, mut w, stage, band, 1024, mut busy)?
+            assert busy.len() == 1
+            assert f.bands[band].len() == 0
+            assert f.todo[a0].ahead is .Released
+            assert w.ring_walk_count == 3
+            let reads_before = c.stats.work.proof_reads
+            for _ in 0..4 {
+                let r: Vec<Claim> = [Claim { product: dummy, gap: .None }]
+                assert frontier_tasks(mut f, mut c, mut owner, mut w, stage, band, 1024, mut r)?
+                assert r.len() == 1
+                assert f.bands[band].len() == 0
+            }
+            assert w.ring_walk_count == 3
+            assert c.stats.work.proof_reads == reads_before
+            assert frontier_advance_rank_cap(mut f, mut c, mut w)? == .Some(band)
+
+            // 4. Empty-`tasks` drain pops the deferred leader and replays the ring once clean.
+            w.changed.clear()
+            let drain: Vec<Claim> = []
+            assert !frontier_tasks(mut f, mut c, mut owner, mut w, stage, band, 1024, mut drain)?
+            assert w.computed.contains(ring_p[0])
+            assert frontier_advance_rank_cap(mut f, mut c, mut w)? is .None
+
+            // 5. Wide sparse callback (`A -> X -> C_1..C_N -> A`) installs `2N + 1` edges and
+            // releases as one `N + 2` sink (scan count verified in the dedicated test below).
+            let w4 = wave_empty(req.domains)
+            let _ = w4.changed.insert(bad_key)
+            for k in 0..total { w4.computed.insert(pr_product(100 + k, .Check), []) }
+            let x_p = pr_product(3000, .Access)
+            w4.computed.insert(pr_product(3000, .Check), [])
+            let f4 = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64) }
+            f4.hints.insert(ring_p[1], [x_p])
+            f4.hints.insert(x_p, [ring_p[2 + k] for k in 0..n])
+            let a4 = f4.enqueue(ring_p[0], 1)
+            let out4: Vec<Claim> = []
+            assert !frontier_tasks(mut f4, mut c, mut owner, mut w4, stage, band, 1024, mut out4)?
+            assert out4.len() == 0
+            assert total_frontier_readers(f4) == 2 * n + 1
+            let sinks4 = frontier_ready_sinks(f4, w4)?
+            assert sinks4.len() == 1
+            assert sinks4[0].members.len() == n + 2
+            assert frontier_release(mut f4, w4, sinks4[0])?
+            assert total_frontier_readers(f4) == 0
+            assert f4.todo[a4].ahead is .Released
+
+            // 6. Reverse-ordered `A_k` stay linear both after `retire_member` splices `A_0` out
+            // (`n + n - 2` edges, 1 ring walk) and on an already-open chain (`n` edges).
+            let w_ret = wave_empty(req.domains)
+            retire_member(mut c, mut w_ret, blood_core.DefId { hi: 7, lo: 100 })?
+            assert link_of(mut c, ring_t[0])? is .None
+            for (open_chain, want_edges) in [(false, n + (n - 2)), (true, n)] {
+                if open_chain { clear_link(mut c, ring_t[1])? }
+                let wr = wave_empty(req.domains)
+                let _ = wr.changed.insert(bad_key)
+                let fr = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64) }
+                for j in 0..(n - 1) {
+                    let k = n - 1 - j
+                    wr.computed.insert(pr_product(100 + 2 * k, .Check), [])
+                    let _ = fr.enqueue(ring_p[2 * k], 1)
+                }
+                let outr: Vec<Claim> = []
+                let stop = frontier_tasks(
+                    mut fr, mut c, mut owner, mut wr, stage, band, 1024, mut outr,
+                )?
+                assert !stop
+                assert total_frontier_readers(fr) == want_edges
+                if !open_chain { assert wr.ring_walk_count == 1 }
+                assert fr.refusal.tainted.contains(ring_p[2 * (n - 1)])
+                assert fr.refusal.tainted.contains(ring_p[2])
+            }
+
+            // Released reverse-ordered peers on an open chain defer without re-parking cascades.
+            let w_rel = wave_empty(req.domains)
+            let _ = w_rel.changed.insert(bad_key)
+            for k in 0..n { w_rel.computed.insert(ring_p[2 * k + 1], []) }
+            let f_rel = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64) }
+            for j in 0..(n - 1) {
+                let k = n - 1 - j
+                w_rel.computed.insert(pr_product(100 + 2 * k, .Check), [])
+                let idx = f_rel.enqueue(ring_p[2 * k], 1)
+                f_rel.todo[idx].ahead = .Released
+            }
+            let out_rel: Vec<Claim> = []
+            let rel_stop = frontier_tasks(
+                mut f_rel, mut c, mut owner, mut w_rel, stage, band, 1024, mut out_rel,
+            )?
+            assert rel_stop
+            assert out_rel.len() == 1
+            assert total_frontier_readers(f_rel) == 0
+
+            // 7. Retiring one side of a 2-member ring clears the survivor's link (no self-loop).
+            let (t_a, _) = pr_store(mut c, dom, pr_product(4000, .Access), [], [], 1)?
+            let (t_b, _) = pr_store(mut c, dom, pr_product(4001, .Access), [], [], 2)?
+            set_link(mut c, GroupLink { task: t_a, next: t_b })?
+            set_link(mut c, GroupLink { task: t_b, next: t_a })?
+            retire_member(mut c, mut w_ret, blood_core.DefId { hi: 7, lo: 4000 })?
+            assert link_of(mut c, t_b)? is .None
+        }
+    }
+}
+
+/// `frontier_release` detaches a wide sparse sink (`A -> X -> C_1..C_N -> A`) in one linear pass
+/// while preserving external readers/waits and dropping speculative members before demanded ones.
+test "frontier_release detaches a wide callback sink in linear scans" {
+    let n: u64 = 128
+    let w = wave_empty(cutoff_request().domains)
+    let f = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64) }
+    let a_p = pr_product(0, .Access)
+    let x_p = pr_product(1, .Access)
+    let a = f.enqueue(a_p, 0)
+    let x = f.enqueue(x_p, 0)
+    let ext = f.enqueue(pr_product(2, .Access), 0)
+    let ext2 = f.enqueue(pr_product(3, .Access), 0)
+    let members: Vec<blood_core.Product> = [a_p, x_p]
+    f.todo[a].needs = 1
+    f.todo[x].readers.push(a)
+    f.todo[ext].needs = 1
+    f.todo[a].readers.push(ext)
+    for k in 0..n {
+        let cp = pr_product(10 + k, .Access)
+        let ci = f.enqueue(cp, 0)
+        f.todo[x].needs += 1
+        f.todo[ci].readers.push(x)
+        f.todo[ci].needs = 1
+        f.todo[a].readers.push(ci)
+        members.push(cp)
+    }
+    f.todo[ext2].needs = 1
+    f.todo[a].readers.push(ext2)
+    let band = member_rank(.Access)
+    f.bands[band].clear()
+    assert frontier_release(mut f, w, QueryGroup { members })?
+    assert f.release_scans == (n + 2) + (2 * n + 3)
+    assert f.todo[a].readers == [ext, ext2]
+    assert f.todo[ext].needs == 1
+    assert f.todo[ext2].needs == 1
+    assert f.bands[band].len() == n + 2
+
+    // Mixed speculative + demanded: free pair drops `sf` and queues `df` once; externally blocked
+    // pair leaves `sb` `.Aborting` and `db` waiting (`needs == 1`).
+    let ps = [pr_product(500 + k, .Access) for k in 0..4u64]
+    let sf = f.enqueue(ps[0], 0)
+    let df = f.enqueue(ps[1], 0)
+    let sb = f.enqueue(ps[2], 0)
+    let db = f.enqueue(ps[3], 0)
+    f.todo[sf].kind = .Speculative
+    f.todo[sb].kind = .Speculative
+    for (u, v, needs) in [(sf, df, 1u64), (df, sf, 1u64), (sb, db, 2u64), (db, sb, 2u64)] {
+        f.todo[u].needs = needs
+        f.todo[v].readers.push(u)
+    }
+    f.bands[band].clear()
+    assert frontier_release(mut f, w, QueryGroup { members: ps })?
+    assert f.todo[sf].kind is .Dropped
+    assert f.todo[df].ahead is .Released
+    assert f.todo[sb].kind is .Aborting
+    assert f.todo[sb].needs == 1
+    assert f.todo[db].ahead is .Released
+    assert f.todo[db].needs == 1
+    assert f.bands[band] == [df]
+}

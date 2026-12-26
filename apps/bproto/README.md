@@ -70,7 +70,7 @@ against concurrent filesystem mutation.
 
 ## Layout
 
-`testdata/` holds schemas. `generated/` holds the gRPC fixtures and their message codecs.
-`tests/generated/` keeps the standalone map fixtures out of production builds.
-`bproto_tests.blood` checks both trees and their manifests. Build the executable with
+`testdata/` holds schemas. `tests/generated/` keeps the generated gRPC, message codec,
+and map fixtures out of production builds.
+`bproto_tests.blood` checks the tree and its manifest. Build the executable with
 `blood build bproto.main -o <output>`.
