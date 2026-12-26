@@ -269,6 +269,7 @@ static bool test_offscreen_shell_and_43_symbols(void) {
         && ((caps & UI_CAP_GLASS) == 0uLL)
         && ((caps & UI_CAP_HOTKEYS) != 0uLL)
         && ((caps & UI_CAP_EXTERNAL_TEX) != 0uLL)
+        && ((caps & UI_CAP_SHADER_RELOAD) != 0uLL)
         && ((caps & UI_CAP_UI_SCALE) != 0uLL)
         && ((caps & UI_CAP_PANEL_ORIGIN) != 0uLL)
         && ((caps & UI_CAP_LAYER_OVERLAY) != 0uLL)
@@ -452,12 +453,37 @@ static bool test_offscreen_shell_and_43_symbols(void) {
                  && (blood_ui_set_dock_icon_visible(host, 1uLL) == 0uLL)
                  && (blood_ui_hide_to_app(host, 1) == 0uLL)
                  && (blood_ui_launch_prev_pid(host) == 0)
-                 && (blood_ui_reload_shaders(host, ann, 5uLL) == 0uLL)
+                 && (blood_ui_reload_shaders(host, NULL, 0uLL) == 0uLL)
+                 && (blood_ui_reload_shaders(host, ann, 0uLL) == 0uLL)
                  && (blood_ui_shader_reload_status(host, msg_out, sizeof(msg_out)) == 0uLL)
                  && (blood_ui_set_visible(host, 1uLL) == 0uLL)
                  && (blood_ui_toggle_fullscreen(host) == 0uLL)
                  && (blood_ui_display_at_pointer(host, &dm, 1uLL) == 0uLL)
                  && (blood_ui_window_display(host, &dm, 1uLL) == 0uLL);
+
+    // Verify blood_ui_reload_shaders queues async HLSL compile, wakes poll, and reports errors.
+    bool reload_ok = (blood_ui_reload_shaders(host, ann, 5uLL) == 1uLL);
+    if (reload_ok) {
+        ULONGLONG r_deadline = GetTickCount64() + 5000uLL;
+        uint64_t rst = 0uLL;
+        bool saw_wake_tick = false;
+        while (GetTickCount64() < r_deadline) {
+            rst = blood_ui_shader_reload_status(host, msg_out, sizeof(msg_out));
+            uint32_t st = (uint32_t)((rst >> 32) & 0xFuLL);
+            if (st != 1u && saw_wake_tick) break;
+            uint64_t pn = blood_ui_poll(host, 20uLL, evs, 4uLL);
+            for (uint64_t i = 0uLL; i < pn; i++) {
+                if (evs[i].kind == 1u) saw_wake_tick = true;
+            }
+            if (st != 1u && saw_wake_tick) break;
+        }
+        uint32_t rgen = (uint32_t)(rst & 0xFFFFFFFFuLL);
+        uint32_t rstate = (uint32_t)((rst >> 32) & 0xFuLL);
+        uint32_t rlen = (uint32_t)((rst >> 52) & 0xFFFuLL);
+        reload_ok = (rstate == 3u && rgen == 1u && rlen > 0u && saw_wake_tick);
+        while (blood_ui_poll(host, 0uLL, evs, 4uLL) > 0uLL) {}
+    }
+    stubs_ok = stubs_ok && reload_ok;
 
     // Cross-thread wake test: poll waits up to 1500 ms; worker wakes at ~20 ms -> must return fast!
     WakeArgs wa = { .host = host, .delay_ms = 20u };

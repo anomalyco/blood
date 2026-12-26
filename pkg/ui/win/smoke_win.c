@@ -665,8 +665,677 @@ static bool test_unicode_png_path(bool prefer_warp) {
     return ok;
 }
 
+// -----------------------------------------------------------------------------
+// Minimal RFC 1950/1951 (stored + fixed-Huffman) PNG RGBA8 decoder for smoke
+// verification of ui_gpu_save_png linear-space unpremultiply (0 extra DLLs).
+// -----------------------------------------------------------------------------
+typedef struct {
+    const uint8_t *p;
+    size_t         n;
+    size_t         pos;
+    uint32_t       bits;
+    uint32_t       nbits;
+} SmokeBitR;
+
+static bool sbr_get(SmokeBitR *br, uint32_t k, uint32_t *out) {
+    while (br->nbits < k) {
+        if (br->pos >= br->n) return false;
+        br->bits |= (uint32_t)br->p[br->pos++] << br->nbits;
+        br->nbits += 8u;
+    }
+    *out = br->bits & ((1u << k) - 1u);
+    br->bits >>= k;
+    br->nbits -= k;
+    return true;
+}
+
+static bool sbr_get_rev(SmokeBitR *br, uint32_t k, uint32_t *out) {
+    uint32_t v = 0u;
+    for (uint32_t i = 0u; i < k; i++) {
+        uint32_t b = 0u;
+        if (!sbr_get(br, 1u, &b)) return false;
+        v = (v << 1u) | b;
+    }
+    *out = v;
+    return true;
+}
+
+static bool sbr_fixed_sym(SmokeBitR *br, uint32_t *sym) {
+    uint32_t c = 0u;
+    if (!sbr_get_rev(br, 7u, &c)) return false;
+    if (c <= 0x17u) { *sym = 256u + c; return true; }
+    uint32_t b = 0u;
+    if (!sbr_get(br, 1u, &b)) return false;
+    c = (c << 1u) | b;
+    if (c >= 0x30u && c <= 0xBFu) { *sym = c - 0x30u; return true; }
+    if (c >= 0xC0u && c <= 0xC7u) { *sym = 280u + (c - 0xC0u); return true; }
+    if (!sbr_get(br, 1u, &b)) return false;
+    c = (c << 1u) | b;
+    if (c >= 0x190u && c <= 0x1FFu) { *sym = 144u + (c - 0x190u); return true; }
+    return false;
+}
+
+static uint32_t get_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static bool decode_smoke_png_rgba(const wchar_t *wpath, uint32_t want_w, uint32_t want_h, uint8_t *out_rgba) {
+    static const uint16_t lbase[29] = {
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+    };
+    static const uint8_t lext[29] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+    };
+    static const uint16_t dbase[30] = {
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+    };
+    static const uint8_t dext[30] = {
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+    };
+    FILE *fp = NULL;
+    if (_wfopen_s(&fp, wpath, L"rb") != 0 || !fp) return false;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return false; }
+    long fsz = ftell(fp);
+    if (fsz < 33 || fsz > (16L << 20)) { fclose(fp); return false; }
+    rewind(fp);
+    uint8_t *file = malloc((size_t)fsz);
+    if (!file) { fclose(fp); return false; }
+    bool rd = fread(file, 1u, (size_t)fsz, fp) == (size_t)fsz;
+    fclose(fp);
+    static const uint8_t sig[8] = { 0x89u, 'P', 'N', 'G', '\r', '\n', 0x1Au, '\n' };
+    if (!rd || memcmp(file, sig, 8u) != 0) { free(file); return false; }
+
+    const uint8_t *idat = NULL;
+    size_t idat_len = 0u;
+    bool ihdr_ok = false;
+    size_t off = 8u;
+    while (off + 12u <= (size_t)fsz) {
+        uint32_t clen = get_be32(file + off);
+        if ((size_t)clen > (size_t)fsz - off - 12u) break;
+        const uint8_t *ctype = file + off + 4u;
+        const uint8_t *cdata = file + off + 8u;
+        if (memcmp(ctype, "IHDR", 4u) == 0 && clen == 13u) {
+            ihdr_ok = (get_be32(cdata) == want_w && get_be32(cdata + 4u) == want_h &&
+                       cdata[8] == 8u && cdata[9] == 6u);
+        } else if (memcmp(ctype, "IDAT", 4u) == 0) {
+            idat = cdata;
+            idat_len = (size_t)clen;
+        } else if (memcmp(ctype, "IEND", 4u) == 0) {
+            break;
+        }
+        off += 12u + (size_t)clen;
+    }
+    if (!ihdr_ok || !idat || idat_len < 6u) { free(file); return false; }
+
+    size_t bpr = (size_t)want_w * 4u;
+    size_t row = bpr + 1u;
+    size_t raw_cap = row * (size_t)want_h;
+    uint8_t *raw = malloc(raw_cap);
+    if (!raw) { free(file); return false; }
+    size_t out_n = 0u;
+    SmokeBitR br = { .p = idat + 2u, .n = idat_len - 6u };
+    bool ok = true;
+    uint32_t bfinal = 0u;
+    while (ok && !bfinal) {
+        uint32_t btype = 0u;
+        if (!sbr_get(&br, 1u, &bfinal) || !sbr_get(&br, 2u, &btype)) { ok = false; break; }
+        if (btype == 0u) {
+            br.bits = 0u;
+            br.nbits = 0u;
+            if (br.pos + 4u > br.n) { ok = false; break; }
+            uint16_t len = (uint16_t)(br.p[br.pos] | ((uint16_t)br.p[br.pos + 1u] << 8));
+            br.pos += 4u;
+            if (br.pos + len > br.n || out_n + len > raw_cap) { ok = false; break; }
+            memcpy(raw + out_n, br.p + br.pos, len);
+            br.pos += len;
+            out_n += len;
+        } else if (btype == 1u) {
+            for (;;) {
+                uint32_t sym = 0u;
+                if (!sbr_fixed_sym(&br, &sym)) { ok = false; break; }
+                if (sym < 256u) {
+                    if (out_n >= raw_cap) { ok = false; break; }
+                    raw[out_n++] = (uint8_t)sym;
+                } else if (sym == 256u) {
+                    break;
+                } else if (sym <= 285u) {
+                    uint32_t li = sym - 257u, le = 0u, dc = 0u, de = 0u;
+                    if (lext[li] && !sbr_get(&br, lext[li], &le)) { ok = false; break; }
+                    if (!sbr_get_rev(&br, 5u, &dc) || dc >= 30u) { ok = false; break; }
+                    if (dext[dc] && !sbr_get(&br, dext[dc], &de)) { ok = false; break; }
+                    size_t ml = (size_t)lbase[li] + le;
+                    size_t dist = (size_t)dbase[dc] + de;
+                    if (dist == 0u || dist > out_n || out_n + ml > raw_cap) { ok = false; break; }
+                    for (size_t k = 0u; k < ml; k++) {
+                        raw[out_n] = raw[out_n - dist];
+                        out_n++;
+                    }
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+        } else {
+            ok = false;
+        }
+    }
+    if (ok && out_n == raw_cap) {
+        for (uint32_t y = 0u; y < want_h && ok; y++) {
+            const uint8_t *sr = raw + (size_t)y * row;
+            uint8_t *dr = out_rgba + (size_t)y * bpr;
+            if (sr[0] == 0u) {
+                memcpy(dr, sr + 1u, bpr);
+            } else if (sr[0] == 1u) {
+                for (size_t x = 0u; x < bpr; x++) {
+                    dr[x] = (uint8_t)(sr[1u + x] + (x >= 4u ? dr[x - 4u] : 0u));
+                }
+            } else {
+                ok = false;
+            }
+        }
+    } else {
+        ok = false;
+    }
+    free(raw);
+    free(file);
+    return ok;
+}
+
+static bool near_u8(uint8_t got, uint8_t want, int tol) {
+    int d = (int)got - (int)want;
+    return d >= -tol && d <= tol;
+}
+
+#ifdef UI_WIN_TEST
+void ui_gpu_test_set_capture_backbuffer(UiGpu *g, bool enable);
+uint64_t ui_gpu_test_read_backbuffer(UiGpu *g, uint8_t *dst, uint64_t dst_cap);
+#endif
+
+// -----------------------------------------------------------------------------
+// Live windowed readback (DComp + HWND), DComp premultiplied-alpha resolve,
+// unknown q.kind discard, and linear-space PNG unpremultiply.
+// -----------------------------------------------------------------------------
+static bool test_live_readback_dcomp_alpha_and_png(bool prefer_warp) {
+    const uint32_t W = 128u, H = 64u;
+    const size_t nbytes = (size_t)W * (size_t)H * 4u;
+    uint8_t *bgra = calloc(1u, nbytes);
+    uint8_t *png_rgba = calloc(1u, nbytes);
+    if (!bgra || !png_rgba) { free(bgra); free(png_rgba); return false; }
+
+    bool dcomp_skipped = false;
+    bool pre_ok = true, live_ok = true, discard_ok = true, bb_ok = true, png_ok = true;
+    uint64_t dbg_errs = 0uLL;
+    bool is_warp = prefer_warp;
+
+    UiWinSurface dsurf = { .kind = UI_WIN_SURFACE_DCOMP, .hwnd = NULL, .prefer_warp = prefer_warp };
+    UiGpu *dg = ui_gpu_create(&dsurf, W, H, 1.0f);
+    if (!dg) {
+        dcomp_skipped = true;
+    } else {
+        is_warp = ui_gpu_is_warp(dg);
+        pre_ok = (ui_gpu_read_pixels(dg, NULL, 0uLL) == (((uint64_t)W << 32) | (uint64_t)H))
+              && (ui_gpu_read_pixels(dg, bgra, nbytes) == 0uLL);
+
+        QuadInst qs[6];
+        memset(qs, 0, sizeof(qs));
+        // 0: 50% translucent white (linear-premultiplied)
+        qs[0].rect = (blood_f32x4){ 16.0f, 8.0f, 24.0f, 24.0f };
+        qs[0].fill = ui_f16x4(0.5f, 0.5f, 0.5f, 0.5f);
+        // 1: 50% translucent mid-gray sRGB(128)
+        float g128 = ui_win_srgb_to_lin(128u) * 0.5f;
+        qs[1].rect = (blood_f32x4){ 48.0f, 8.0f, 24.0f, 24.0f };
+        qs[1].fill = ui_f16x4(g128, g128, g128, 0.5f);
+        // 2: 50% translucent sRGB(200, 100, 50)
+        qs[2].rect = (blood_f32x4){ 80.0f, 8.0f, 24.0f, 24.0f };
+        qs[2].fill = ui_f16x4(
+            ui_win_srgb_to_lin(200u) * 0.5f,
+            ui_win_srgb_to_lin(100u) * 0.5f,
+            ui_win_srgb_to_lin(50u) * 0.5f,
+            0.5f
+        );
+        // 3: opaque rounded white pill (exercises antialiased 0 < a < 1 edge pixels)
+        qs[3] = make_quad(16.0f, 38.0f, 60.0f, 20.0f, 255u, 255u, 255u, 10.0f);
+        // 4: opaque sRGB(40, 150, 220)
+        qs[4] = make_quad(84.0f, 38.0f, 32.0f, 20.0f, 40u, 150u, 220u, 0.0f);
+        // 5: unknown custom quad kind 7 with packed neon params (must discard in stock shader)
+        qs[5] = make_quad(108.0f, 8.0f, 16.0f, 16.0f, 255u, 0u, 255u, 0.0f);
+        qs[5].kind = 7u;
+        qs[5].shadow = ui_f16x4(8.0f, 0.0f, 5.0f, 1.0f);
+
+#ifdef UI_WIN_TEST
+        ui_gpu_test_set_capture_backbuffer(dg, true);
+#endif
+        // Onscreen present (flags == 0, NOT UI_PRESENT_OFFSCREEN).
+        uint64_t rus = ui_gpu_render(dg, qs, 6u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        uint64_t got = ui_gpu_read_pixels(dg, bgra, nbytes);
+        if (rus == 0uLL || got != nbytes) {
+            live_ok = false;
+            discard_ok = false;
+        } else {
+            const uint8_t *p_bg = px_at(bgra, W, 4u, 4u);
+            const uint8_t *p_w50 = px_at(bgra, W, 28u, 20u);
+            const uint8_t *p_op = px_at(bgra, W, 100u, 48u);
+            const uint8_t *p_k7 = px_at(bgra, W, 116u, 16u);
+            live_ok = (p_bg[0] == 0u && p_bg[1] == 0u && p_bg[2] == 0u && p_bg[3] == 0u)
+                   && near_u8(p_w50[2], 188u, 2) && near_u8(p_w50[3], 128u, 2)
+                   && near_u8(p_op[0], 220u, 1) && near_u8(p_op[1], 150u, 1) && near_u8(p_op[2], 40u, 1) && p_op[3] == 255u;
+            discard_ok = (p_k7[0] == 0u && p_k7[1] == 0u && p_k7[2] == 0u && p_k7[3] == 0u);
+        }
+
+#ifdef UI_WIN_TEST
+        uint8_t *bb = calloc(1u, nbytes);
+        if (!bb || ui_gpu_test_read_backbuffer(dg, bb, nbytes) != nbytes) {
+            bb_ok = false;
+        } else {
+            bool no_over_alpha = true;
+            for (size_t i = 0u; i < nbytes; i += 4u) {
+                uint8_t a = bb[i + 3u];
+                if (bb[i + 0u] > a || bb[i + 1u] > a || bb[i + 2u] > a) {
+                    no_over_alpha = false;
+                    break;
+                }
+            }
+            const uint8_t *bw = px_at(bb, W, 28u, 20u);
+            const uint8_t *bm = px_at(bb, W, 60u, 20u);
+            const uint8_t *bo = px_at(bb, W, 100u, 48u);
+            const uint8_t *so = px_at(bgra, W, 100u, 48u);
+            const uint8_t *b0 = px_at(bb, W, 4u, 4u);
+            bb_ok = no_over_alpha
+                 && (b0[0] == 0u && b0[1] == 0u && b0[2] == 0u && b0[3] == 0u)
+                 && near_u8(bw[0], 128u, 2) && near_u8(bw[1], 128u, 2) && near_u8(bw[2], 128u, 2) && near_u8(bw[3], 128u, 2)
+                 && near_u8(bm[0], 64u, 2) && near_u8(bm[1], 64u, 2) && near_u8(bm[2], 64u, 2) && near_u8(bm[3], 128u, 2)
+                 && (memcmp(bo, so, 4u) == 0);
+        }
+        free(bb);
+#endif
+
+        wchar_t wtmp[MAX_PATH] = { 0 }, wpath[MAX_PATH] = { 0 };
+        char u8path[MAX_PATH * 4] = { 0 };
+        png_ok = false;
+        DWORD wtn = GetTempPathW(MAX_PATH, wtmp);
+        if (wtn > 0u && wtn < MAX_PATH &&
+            swprintf(wpath, MAX_PATH, L"%lsblood_smoke_dcomp_%lu_%d.png",
+                     wtmp, (unsigned long)GetCurrentProcessId(), prefer_warp ? 1 : 0) > 0 &&
+            WideCharToMultiByte(CP_UTF8, 0u, wpath, -1, u8path, (int)sizeof(u8path), NULL, NULL) > 1) {
+            if (ui_gpu_save_png(dg, u8path) && decode_smoke_png_rgba(wpath, W, H, png_rgba)) {
+                const uint8_t *pb = px_at(png_rgba, W, 4u, 4u);
+                const uint8_t *pw = px_at(png_rgba, W, 28u, 20u);
+                const uint8_t *pc = px_at(png_rgba, W, 92u, 20u);
+                const uint8_t *po = px_at(png_rgba, W, 100u, 48u);
+                png_ok = (pb[0] == 0u && pb[1] == 0u && pb[2] == 0u && pb[3] == 0u)
+                      && near_u8(pw[0], 255u, 2) && near_u8(pw[1], 255u, 2) && near_u8(pw[2], 255u, 2) && near_u8(pw[3], 128u, 2)
+                      && near_u8(pc[0], 200u, 3) && near_u8(pc[1], 100u, 3) && near_u8(pc[2], 50u, 3) && near_u8(pc[3], 128u, 2)
+                      && near_u8(po[0], 40u, 1) && near_u8(po[1], 150u, 1) && near_u8(po[2], 220u, 1) && po[3] == 255u;
+            }
+            (void)DeleteFileW(wpath);
+        }
+
+        dbg_errs += ui_gpu_debug_error_count(dg);
+        ui_gpu_destroy(dg);
+    }
+
+    // Live UI_WIN_SURFACE_HWND readback via transient offscreen replay (hidden window, never shown).
+    bool hwnd_ok = true;
+    static const wchar_t k_cls[] = L"BloodSmokeHiddenHwnd";
+    WNDCLASSW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = k_cls;
+    (void)RegisterClassW(&wc);
+    HWND hw = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, k_cls, L"", WS_POPUP,
+                              0, 0, (int)W, (int)H, NULL, NULL, wc.hInstance, NULL);
+    if (hw) {
+        UiWinSurface hsurf = { .kind = UI_WIN_SURFACE_HWND, .hwnd = hw, .prefer_warp = prefer_warp };
+        UiGpu *hg = ui_gpu_create(&hsurf, W, H, 1.0f);
+        if (hg) {
+            bool hpre = (ui_gpu_read_pixels(hg, bgra, nbytes) == 0uLL);
+            QuadInst qr = make_quad(0.0f, 0.0f, (float)W, (float)H, 230u, 30u, 30u, 0.0f);
+            QuadInst qb = make_quad(0.0f, 0.0f, (float)W, (float)H, 30u, 60u, 230u, 0.0f);
+            (void)ui_gpu_render(hg, &qr, 1u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+            bool r1 = (ui_gpu_read_pixels(hg, bgra, nbytes) == nbytes)
+                   && px_at(bgra, W, 32u, 32u)[2] > 210u && px_at(bgra, W, 32u, 32u)[0] < 50u;
+            // Second onscreen frame must not return stale pixels from frame 1.
+            (void)ui_gpu_render(hg, &qb, 1u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+            bool r2 = (ui_gpu_read_pixels(hg, bgra, nbytes) == nbytes)
+                   && px_at(bgra, W, 32u, 32u)[0] > 210u && px_at(bgra, W, 32u, 32u)[2] < 50u;
+            // Repeated readback without a new render replays cleanly after transient target release.
+            memset(bgra, 0, nbytes);
+            bool r3 = (ui_gpu_read_pixels(hg, bgra, nbytes) == nbytes)
+                   && px_at(bgra, W, 32u, 32u)[0] > 210u && px_at(bgra, W, 32u, 32u)[2] < 50u;
+            hwnd_ok = hpre && r1 && r2 && r3;
+            dbg_errs += ui_gpu_debug_error_count(hg);
+            ui_gpu_destroy(hg);
+        }
+        DestroyWindow(hw);
+    }
+    (void)UnregisterClassW(k_cls, wc.hInstance);
+
+    free(bgra);
+    free(png_rgba);
+    bool ok = pre_ok && live_ok && discard_ok && bb_ok && png_ok && hwnd_ok && (dbg_errs == 0uLL);
+    printf("smoke_win[live_rb,%s]: dcomp_skip=%d pre=%d live=%d discard=%d bb_alpha=%d png=%d hwnd=%d d3d12_errs=%llu -> %s\n",
+           is_warp ? "WARP" : "HW", dcomp_skipped, pre_ok, live_ok, discard_ok, bb_ok, png_ok, hwnd_ok,
+           (unsigned long long)dbg_errs, ok ? "ok" : "FAILED");
+    return ok;
+}
+
+// -----------------------------------------------------------------------------
+// TDR retention of uploaded images[]
+// -----------------------------------------------------------------------------
+static bool test_tdr_image_retention(bool prefer_warp) {
+    const uint32_t W = 64u, H = 64u;
+    UiWinSurface surf = { .kind = UI_WIN_SURFACE_HEADLESS, .hwnd = NULL, .prefer_warp = prefer_warp };
+    UiGpu *g = ui_gpu_create(&surf, W, H, 1.0f);
+    if (!g) return false;
+    uint8_t swatch[4u * 4u * 4u];
+    for (uint32_t i = 0u; i < 16u; i++) {
+        swatch[i * 4u + 0u] = 240u;
+        swatch[i * 4u + 1u] = 50u;
+        swatch[i * 4u + 2u] = 200u;
+        swatch[i * 4u + 3u] = 255u;
+    }
+    uint32_t id = ui_gpu_upload_image(g, 0u, swatch, sizeof(swatch), 4u, 4u);
+    ImageInst im;
+    memset(&im, 0, sizeof(im));
+    im.rect = (blood_f32x4){ 0.0f, 0.0f, (float)W, (float)H };
+    im.uv = (blood_f32x4){ 0.0f, 0.0f, 1.0f, 1.0f };
+    im.tint = ui_f16x4(1.0f, 1.0f, 1.0f, 1.0f);
+    im.image = id;
+
+    bool rec = (id != 0u) && ui_gpu_recover_device_removed(g);
+    uint8_t px[64u * 64u * 4u];
+    bool kept = false;
+    if (rec) {
+        (void)ui_gpu_render(g, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, &im, 1u, NULL, 0u, 0.0f, 0u);
+        if (ui_gpu_read_pixels(g, px, sizeof(px)) == sizeof(px)) {
+            const uint8_t *c = px_at(px, W, 32u, 32u);
+            kept = near_u8(c[2], 240u, 3) && near_u8(c[1], 50u, 3) && near_u8(c[0], 200u, 3);
+        }
+    }
+    uint64_t errs = ui_gpu_debug_error_count(g);
+    bool is_warp = ui_gpu_is_warp(g);
+    ui_gpu_destroy(g);
+    bool ok = rec && kept && errs == 0uLL;
+    printf("smoke_win[tdr_img,%s]: rec=%d kept=%d d3d12_errs=%llu -> %s\n",
+           is_warp ? "WARP" : "HW", rec, kept, (unsigned long long)errs, ok ? "ok" : "FAILED");
+    return ok;
+}
+
+// -----------------------------------------------------------------------------
+// Async per-window HLSL shader reload (d3dcompiler_47.dll vs_5_1/ps_5_1)
+// -----------------------------------------------------------------------------
+static char *read_base_hlsl(size_t *out_len) {
+    *out_len = 0u;
+    const char *cands[2] = { "pkg/ui/win/shaders.hlsl", "shaders.hlsl" };
+    char rel[MAX_PATH * 2] = { 0 };
+    const char *f = __FILE__;
+    const char *sl1 = strrchr(f, '\\');
+    const char *sl2 = strrchr(f, '/');
+    const char *sl = (sl1 && (!sl2 || sl1 > sl2)) ? sl1 : sl2;
+    if (sl) {
+        size_t dlen = (size_t)(sl - f) + 1u;
+        if (dlen + 16u < sizeof(rel)) {
+            memcpy(rel, f, dlen);
+            memcpy(rel + dlen, "shaders.hlsl", 13u);
+        }
+    }
+    FILE *fp = NULL;
+    for (int i = 0; i < 3 && !fp; i++) {
+        const char *path = (i < 2) ? cands[i] : (rel[0] ? rel : NULL);
+        if (!path) continue;
+        if (fopen_s(&fp, path, "rb") != 0) fp = NULL;
+    }
+    if (!fp) return NULL;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
+    long sz = ftell(fp);
+    if (sz <= 0 || sz > (4L << 20)) { fclose(fp); return NULL; }
+    rewind(fp);
+    char *buf = malloc((size_t)sz + 1u);
+    if (!buf) { fclose(fp); return NULL; }
+    if (fread(buf, 1u, (size_t)sz, fp) != (size_t)sz) { free(buf); fclose(fp); return NULL; }
+    fclose(fp);
+    buf[sz] = '\0';
+    *out_len = (size_t)sz;
+    return buf;
+}
+
+static char *splice_before(const char *base, size_t base_len, const char *anchor, const char *ins, size_t *out_len) {
+    const char *hit = strstr(base, anchor);
+    if (!hit) return NULL;
+    size_t pre = (size_t)(hit - base);
+    size_t ilen = strlen(ins);
+    char *out = malloc(base_len + ilen + 1u);
+    if (!out) return NULL;
+    memcpy(out, base, pre);
+    memcpy(out + pre, ins, ilen);
+    memcpy(out + pre + ilen, hit, base_len - pre);
+    out[base_len + ilen] = '\0';
+    *out_len = base_len + ilen;
+    return out;
+}
+
+static void smoke_shader_ready_cb(void *ctx) {
+    volatile LONG *cnt = (volatile LONG *)ctx;
+    InterlockedIncrement(cnt);
+}
+
+static uint32_t wait_shader_reload(UiGpu *g, uint32_t *out_gen, uint32_t *out_ms, char *msg, size_t msg_cap) {
+    ULONGLONG deadline = GetTickCount64() + 15000uLL;
+    for (;;) {
+        uint64_t packed = ui_gpu_shader_reload_status(g, (uint8_t *)msg, msg_cap > 0u ? (uint64_t)(msg_cap - 1u) : 0uLL);
+        uint32_t gen = (uint32_t)(packed & 0xFFFFFFFFuLL);
+        uint32_t st = (uint32_t)((packed >> 32) & 0xFuLL);
+        uint32_t ms = (uint32_t)((packed >> 36) & 0xFFFFuLL);
+        uint32_t mlen = (uint32_t)((packed >> 52) & 0xFFFuLL);
+        if (msg && msg_cap > 0u) {
+            if (mlen >= msg_cap) mlen = (uint32_t)(msg_cap - 1u);
+            msg[mlen] = '\0';
+        }
+        if (st != 1u || GetTickCount64() >= deadline) {
+            if (out_gen) *out_gen = gen;
+            if (out_ms) *out_ms = ms;
+            return st;
+        }
+        Sleep(2u);
+    }
+}
+
+static bool test_shader_reload(bool prefer_warp, bool check_lazy_dll) {
+    bool lazy_ok = !check_lazy_dll || (GetModuleHandleW(L"d3dcompiler_47.dll") == NULL);
+    size_t base_len = 0u;
+    char *base = read_base_hlsl(&base_len);
+    if (!base) {
+        fprintf(stderr, "smoke_win[shader_reload]: could not read shaders.hlsl\n");
+        return false;
+    }
+    size_t custom_len = 0u;
+    char *custom = splice_before(
+        base, base_len, "if (q.kind == 1u) {",
+        "if (q.kind == 7u) { return float4(0.0, 1.0, 0.25, 1.0); }\n    ",
+        &custom_len
+    );
+    free(base);
+    if (!custom) return false;
+
+    const uint32_t W = 64u, H = 64u;
+    const size_t nbytes = (size_t)W * (size_t)H * 4u;
+    uint8_t px[64u * 64u * 4u];
+    UiWinSurface surf = { .kind = UI_WIN_SURFACE_HEADLESS, .hwnd = NULL, .prefer_warp = prefer_warp };
+    UiGpu *a = ui_gpu_create(&surf, W, H, 1.0f);
+    UiGpu *b = ui_gpu_create(&surf, W, H, 1.0f);
+    if (!a || !b) {
+        free(custom);
+        ui_gpu_destroy(b);
+        ui_gpu_destroy(a);
+        return false;
+    }
+    bool is_warp = ui_gpu_is_warp(a);
+    volatile LONG cb_count = 0;
+    ui_gpu_set_shader_ready_cb(a, smoke_shader_ready_cb, (void *)&cb_count);
+
+    char msg[256] = { 0 };
+    bool init_ok = (ui_gpu_shader_reload_status(a, (uint8_t *)msg, sizeof(msg)) == 0uLL)
+                && !ui_gpu_reload_shaders_async(a, NULL, 0uLL)
+                && !ui_gpu_reload_shaders_async(a, (const uint8_t *)custom, 0uLL)
+                && !ui_gpu_reload_shaders_async(a, (const uint8_t *)custom, (8uLL << 20) + 1uLL);
+
+    // Custom kind=7 quad over default dark clear (22, 22, 24).
+    QuadInst q7 = make_quad(0.0f, 0.0f, (float)W, (float)H, 255u, 0u, 0u, 0.0f);
+    q7.kind = 7u;
+    (void)ui_gpu_render(a, &q7, 1u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+    (void)ui_gpu_render(b, &q7, 1u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+    bool stock_discard = (ui_gpu_read_pixels(a, px, nbytes) == nbytes)
+                      && near_u8(px_at(px, W, 32u, 32u)[2], 22u, 2)
+                      && near_u8(px_at(px, W, 32u, 32u)[1], 22u, 2);
+
+    // 1. Reload full spliced shaders.hlsl on window A.
+    static const char bad_hlsl[] = "not valid hlsl @@@";
+    bool q_ok = ui_gpu_reload_shaders_async(a, (const uint8_t *)custom, (uint64_t)custom_len);
+    uint32_t gen1 = 0u, ms1 = 0u;
+    uint32_t st1 = q_ok ? wait_shader_reload(a, &gen1, &ms1, msg, sizeof(msg)) : 0u;
+    bool reload_ok = (st1 == 2u && gen1 == 1u && strncmp(msg, "Shaders reloaded", 16u) == 0);
+    if (!reload_ok) {
+        fprintf(stderr, "smoke_win[shader_reload]: reload failed st=%u gen=%u msg=%s\n", st1, gen1, msg);
+    }
+    // Wait briefly in case worker unlocked pso_mu just before invoking cb.
+    for (int i = 0; i < 50 && InterlockedCompareExchange(&cb_count, 0, 0) < 1; i++) Sleep(1u);
+    bool cb_ok = (InterlockedCompareExchange(&cb_count, 0, 0) >= 1);
+
+    // Readback on A (auto-replays last frame with new PSO, then fresh render) -> linear (0, 1, 0.25) = sRGB (0, 255, ~137).
+    bool replay_ok = (ui_gpu_read_pixels(a, px, nbytes) == nbytes)
+                  && px_at(px, W, 32u, 32u)[2] < 5u
+                  && px_at(px, W, 32u, 32u)[1] > 250u
+                  && near_u8(px_at(px, W, 32u, 32u)[0], 137u, 4);
+    (void)ui_gpu_render(a, &q7, 1u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+    bool color_ok = (ui_gpu_read_pixels(a, px, nbytes) == nbytes)
+                 && px_at(px, W, 32u, 32u)[2] < 5u
+                 && px_at(px, W, 32u, 32u)[1] > 250u
+                 && near_u8(px_at(px, W, 32u, 32u)[0], 137u, 4);
+
+    // Sibling window B must remain isolated on the shared base DXIL PSO (still discards kind=7).
+    (void)ui_gpu_render(b, &q7, 1u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+    bool iso_ok = (ui_gpu_read_pixels(b, px, nbytes) == nbytes)
+               && near_u8(px_at(px, W, 32u, 32u)[2], 22u, 2)
+               && near_u8(px_at(px, W, 32u, 32u)[1], 22u, 2);
+
+    // 2. Invalid HLSL reports ERROR (3) and keeps previous valid PSO alive on A.
+    uint32_t gen2 = 0u, ms2 = 0u;
+    bool bq = ui_gpu_reload_shaders_async(a, (const uint8_t *)bad_hlsl, sizeof(bad_hlsl) - 1u);
+    uint32_t st2 = bq ? wait_shader_reload(a, &gen2, &ms2, msg, sizeof(msg)) : 0u;
+    (void)ui_gpu_render(a, &q7, 1u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+    bool err_keep_ok = (st2 == 3u && gen2 == 2u && msg[0] != '\0')
+                    && (ui_gpu_read_pixels(a, px, nbytes) == nbytes)
+                    && px_at(px, W, 32u, 32u)[1] > 250u && px_at(px, W, 32u, 32u)[2] < 5u;
+
+    // 3. Unpaired PS without VS is rejected (never mixes DXIL VS with DXBC PS).
+    static const char ps_only[] = "float4 quad_fs(float4 p : SV_Position) : SV_Target0 { return float4(1,0,0,1); }\n";
+    uint32_t gen3 = 0u, ms3 = 0u;
+    bool pq = ui_gpu_reload_shaders_async(a, (const uint8_t *)ps_only, sizeof(ps_only) - 1u);
+    uint32_t st3 = pq ? wait_shader_reload(a, &gen3, &ms3, msg, sizeof(msg)) : 0u;
+    bool pair_ok = (st3 == 3u && gen3 == 3u && strstr(msg, "quad_vs") != NULL);
+
+    // 4. Partial override (quad_vs + quad_fs only) keeps embedded DXIL tri_pso intact.
+    static const char quad_only[] =
+        "struct QV { float4 pos : SV_Position; };\n"
+        "QV quad_vs(uint vid : SV_VertexID) {\n"
+        "    float2 o = float2((float)((0x1Au >> vid) & 1u), (float)((0x34u >> vid) & 1u));\n"
+        "    QV r; r.pos = float4(o.x * 2.0 - 1.0, 1.0 - o.y * 2.0, 0.0, 1.0); return r;\n"
+        "}\n"
+        "float4 quad_fs(QV inp) : SV_Target0 { return float4(1.0, 0.0, 1.0, 1.0); }\n";
+    // Queue a slow full-library reload and immediately supersede it with quad_only to verify
+    // req_seq coalescing commits the latest request (magenta, not green-cyan).
+    uint32_t gen4 = 0u, ms4 = 0u;
+    bool oq0 = ui_gpu_reload_shaders_async(a, (const uint8_t *)custom, (uint64_t)custom_len);
+    bool oq = oq0 && ui_gpu_reload_shaders_async(a, (const uint8_t *)quad_only, sizeof(quad_only) - 1u);
+    uint32_t st4 = oq ? wait_shader_reload(a, &gen4, &ms4, msg, sizeof(msg)) : 0u;
+    TriInst tri;
+    memset(&tri, 0, sizeof(tri));
+    tri.a = (blood_f32x2){ 4.0f, 4.0f };
+    tri.b = (blood_f32x2){ 28.0f, 4.0f };
+    tri.c = (blood_f32x2){ 4.0f, 28.0f };
+    tri.ink_a = ui_f16x4(0.0f, 1.0f, 1.0f, 1.0f);
+    tri.ink_b = tri.ink_a;
+    tri.ink_c = tri.ink_a;
+    tri.meta = (blood_u32x4){ UI_NO_CLIP, 0u, 0u, 0u };
+    (void)ui_gpu_render(a, &q7, 1u, &tri, 1u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+    bool partial_ok = (st4 == 2u && gen4 >= 4u)
+                   && (ui_gpu_read_pixels(a, px, nbytes) == nbytes)
+                   && px_at(px, W, 48u, 48u)[2] > 250u && px_at(px, W, 48u, 48u)[1] < 5u && px_at(px, W, 48u, 48u)[0] > 250u
+                   && px_at(px, W, 8u, 8u)[2] < 5u && px_at(px, W, 8u, 8u)[1] > 250u && px_at(px, W, 8u, 8u)[0] > 250u;
+
+    // 5. TDR recovery rebuilds A's active override PSO from retained DXBC blobs; B stays isolated.
+    bool tdr_ok = ui_gpu_recover_device_removed(a);
+    if (tdr_ok) {
+        (void)ui_gpu_render(a, &q7, 1u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        bool a_mag = (ui_gpu_read_pixels(a, px, nbytes) == nbytes)
+                  && px_at(px, W, 32u, 32u)[2] > 250u && px_at(px, W, 32u, 32u)[1] < 5u && px_at(px, W, 32u, 32u)[0] > 250u;
+        (void)ui_gpu_render(b, &q7, 1u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        bool b_def = (ui_gpu_read_pixels(b, px, nbytes) == nbytes)
+                  && near_u8(px_at(px, W, 32u, 32u)[2], 22u, 2);
+        tdr_ok = a_mag && b_def;
+    }
+
+    uint64_t errs = ui_gpu_debug_error_count(a) + ui_gpu_debug_error_count(b);
+    ui_gpu_destroy(b);
+    ui_gpu_destroy(a);
+
+    // 6. Warm create -> reload -> destroy (plus immediate-cancel destroy) leaks 0 handles.
+    DWORD h0 = 0u, h1 = 0u;
+    GetProcessHandleCount(GetCurrentProcess(), &h0);
+    for (int i = 0; i < 3; i++) {
+        UiGpu *t = ui_gpu_create(&surf, 32u, 32u, 1.0f);
+        if (t) {
+            (void)ui_gpu_reload_shaders_async(t, (const uint8_t *)quad_only, sizeof(quad_only) - 1u);
+            if (i != 1) (void)wait_shader_reload(t, NULL, NULL, NULL, 0u);
+            errs += ui_gpu_debug_error_count(t);
+            ui_gpu_destroy(t);
+        }
+    }
+    GetProcessHandleCount(GetCurrentProcess(), &h1);
+    int32_t hdelta = (int32_t)h1 - (int32_t)h0;
+
+    free(custom);
+    bool ok = lazy_ok && init_ok && stock_discard && reload_ok && cb_ok && replay_ok && color_ok
+           && iso_ok && err_keep_ok && pair_ok && partial_ok && tdr_ok && (errs == 0uLL) && (hdelta == 0);
+    printf("smoke_win[shader_reload,%s]: lazy=%d init=%d discard=%d reload=%d(%ums) cb=%d replay=%d color=%d iso=%d err_keep=%d pair=%d partial=%d tdr=%d handles_delta=%d d3d12_errs=%llu -> %s\n",
+           is_warp ? "WARP" : "HW", lazy_ok, init_ok, stock_discard, reload_ok, ms1, cb_ok, replay_ok,
+           color_ok, iso_ok, err_keep_ok, pair_ok, partial_ok, tdr_ok, hdelta,
+           (unsigned long long)errs, ok ? "ok" : "FAILED");
+    return ok;
+}
+
 #ifdef UI_WIN_TEST
 void ui_gpu_test_force_recover_fail(bool enable);
+void ui_gpu_test_force_signal_fail(bool enable);
+
+static bool test_signal_fail_no_hang(void) {
+    UiWinSurface surf = { .kind = UI_WIN_SURFACE_HEADLESS, .hwnd = NULL, .prefer_warp = true };
+    UiGpu *g = ui_gpu_create(&surf, 64u, 64u, 1.0f);
+    if (!g) return false;
+    QuadInst q = make_quad(0.0f, 0.0f, 64.0f, 64.0f, 30u, 210u, 60u, 0.0f);
+    ui_gpu_test_force_signal_fail(true);
+    ULONGLONG t0 = GetTickCount64();
+    uint64_t r_fail = ui_gpu_render(g, &q, 1u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+    ULONGLONG dt = GetTickCount64() - t0;
+    ui_gpu_test_force_signal_fail(false);
+    Sleep(60u);
+    uint64_t r_ok = ui_gpu_render(g, &q, 1u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+    uint8_t px[64u * 64u * 4u];
+    bool green = (ui_gpu_read_pixels(g, px, sizeof(px)) == sizeof(px))
+              && px_at(px, 64u, 32u, 32u)[1] > 190u && px_at(px, 64u, 32u, 32u)[2] < 50u;
+    uint64_t errs = ui_gpu_debug_error_count(g);
+    ui_gpu_destroy(g);
+    bool ok = (r_fail == 0uLL) && (dt < 1000uLL) && (r_ok > 0uLL) && green && (errs == 0uLL);
+    printf("smoke_win[signal_fail]: fail_ret=%llu dt_ms=%llu rec_ok=%d green=%d d3d12_errs=%llu -> %s\n",
+           (unsigned long long)r_fail, (unsigned long long)dt, r_ok > 0uLL, green,
+           (unsigned long long)errs, ok ? "ok" : "FAILED");
+    return ok;
+}
 
 static bool test_tdr_backoff(void) {
     UiWinSurface surf = { .kind = UI_WIN_SURFACE_HEADLESS, .hwnd = NULL, .prefer_warp = true };
@@ -767,19 +1436,34 @@ int main(int argc, char **argv) {
         all_ok = test_text_shift_and_multiframe(true, png_path, frames) && all_ok;
         all_ok = test_unicode_png_path(true) && all_ok;
         all_ok = test_two_window_shared_recovery(true) && all_ok;
+        all_ok = test_tdr_image_retention(true) && all_ok;
 #ifdef UI_WIN_TEST
         all_ok = test_tdr_backoff() && all_ok;
+        all_ok = test_signal_fail_no_hang() && all_ok;
 #endif
         all_ok = test_zero_handle_leaks(true) && all_ok;
         all_ok = test_dcomp_resize_zero_handle_leaks(true) && all_ok;
+        all_ok = test_live_readback_dcomp_alpha_and_png(true) && all_ok;
     }
     if (run_hw) {
         all_ok = test_odd_width_257x193(false) && all_ok;
         all_ok = test_text_shift_and_multiframe(false, run_warp ? NULL : png_path, frames) && all_ok;
         all_ok = test_unicode_png_path(false) && all_ok;
         all_ok = test_two_window_shared_recovery(false) && all_ok;
+        all_ok = test_tdr_image_retention(false) && all_ok;
         all_ok = test_zero_handle_leaks(false) && all_ok;
         all_ok = test_dcomp_resize_zero_handle_leaks(false) && all_ok;
+        all_ok = test_live_readback_dcomp_alpha_and_png(false) && all_ok;
+    }
+    // Run shader reload last so the first call proves normal startup/render/DComp never loaded
+    // d3dcompiler_47.dll.
+    bool checked_lazy = false;
+    if (run_warp) {
+        all_ok = test_shader_reload(true, !checked_lazy) && all_ok;
+        checked_lazy = true;
+    }
+    if (run_hw) {
+        all_ok = test_shader_reload(false, !checked_lazy) && all_ok;
     }
     CoUninitialize();
     printf("smoke_win: overall -> %s\n", all_ok ? "ok" : "FAILED");

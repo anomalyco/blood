@@ -3811,16 +3811,32 @@ int32_t blood_ui_launch_prev_pid(uint64_t host) {
     return 0;
 }
 
-// 37. blood_ui_reload_shaders (UI_CAP_SHADER_RELOAD unset)
-uint64_t blood_ui_reload_shaders(uint64_t host, const uint8_t *msl_src, uint64_t msl_len) {
-    (void)host; (void)msl_src; (void)msl_len;
-    return 0uLL;
+static void on_shader_ready(void *ctx) {
+    WinShell *s = (WinShell *)ctx;
+    if (!s) return;
+    HostEvent ev = { .kind = EV_TICK, .t_ns = mono_ns() };
+    AcquireSRWLockExclusive(&s->mu);
+    s->custom_headless = true;
+    bool ok = push_locked(s, ev);
+    if (!ok) s->wake_signaled = true;
+    if (s->wake_event) (void)SetEvent(s->wake_event);
+    ReleaseSRWLockExclusive(&s->mu);
+    signal_wake_post_hwnd(s);
 }
 
-// 38. blood_ui_shader_reload_status (UI_CAP_SHADER_RELOAD unset)
+// 37. blood_ui_reload_shaders
+uint64_t blood_ui_reload_shaders(uint64_t host, const uint8_t *msl_src, uint64_t msl_len) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu || !msl_src || msl_len == 0uLL) return 0uLL;
+    ui_gpu_set_shader_ready_cb(s->gpu, on_shader_ready, s);
+    return ui_gpu_reload_shaders_async(s->gpu, msl_src, msl_len) ? 1uLL : 0uLL;
+}
+
+// 38. blood_ui_shader_reload_status
 uint64_t blood_ui_shader_reload_status(uint64_t host, uint8_t *msg_out, uint64_t msg_cap) {
-    (void)host; (void)msg_out; (void)msg_cap;
-    return 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu) return 0uLL;
+    return ui_gpu_shader_reload_status(s->gpu, msg_out, msg_cap);
 }
 
 // 39. blood_ui_a11y_update

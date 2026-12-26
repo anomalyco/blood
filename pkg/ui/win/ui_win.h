@@ -177,11 +177,20 @@ bool     ui_gpu_upload_external_pixels(
 );
 bool     ui_gpu_clear_external_texture(UiGpu *g, uint32_t slot);
 UiText  *ui_gpu_text(UiGpu *g);
-// Pixel size query & offscreen readback: dst == NULL || dst_cap == 0 returns ((px_w << 32) | px_h)
-// (even on a live windowed surface before offscreen render); otherwise copies tight BGRA8 rows
-// (px_w * 4 bytes/row) and returns bytes written.
+// Pixel size query & readback: dst == NULL || dst_cap == 0 returns ((px_w << 32) | px_h)
+// (even on a live windowed surface before the first render); otherwise copies tight BGRA8 rows
+// (px_w * 4 bytes/row, sRGB-encoded linear-premultiplied) from the latest rendered frame (replaying
+// the last frame into a transient offscreen target for live HWND surfaces) and returns bytes written.
 uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap);
+// Saves the latest rendered frame as a straight-alpha RGBA8 sRGB PNG (unpremultiplied in linear space).
 bool     ui_gpu_save_png(UiGpu *g, const char *path);
+// Async per-window HLSL shader reload (lazily loads inbox d3dcompiler_47.dll on first call,
+// compiling paired vs_5_1/ps_5_1 DXBC PSO overrides with latest-request coalescing).
+// Status packs: gen_u32 | (state << 32) | (elapsed_ms_u16 << 36) | (msg_len_u12 << 52),
+// where state is 0=IDLE, 1=BUSY, 2=OK, 3=ERROR.
+void     ui_gpu_set_shader_ready_cb(UiGpu *g, void (*cb)(void *), void *ctx);
+bool     ui_gpu_reload_shaders_async(UiGpu *g, const uint8_t *hlsl_src, uint64_t len);
+uint64_t ui_gpu_shader_reload_status(UiGpu *g, uint8_t *msg_out, uint64_t msg_cap);
 // DirectComposition hook: returns IDXGISwapChain3* (opaque void*) and monotonic generation.
 void    *ui_gpu_swapchain(UiGpu *g);
 uint64_t ui_gpu_swapchain_gen(const UiGpu *g);
@@ -208,6 +217,7 @@ uint64_t ui_gpu_debug_error_count(const UiGpu *g);
     UI_CAP_TRIS               | \
     UI_CAP_HOTKEYS            | \
     UI_CAP_EXTERNAL_TEX       | \
+    UI_CAP_SHADER_RELOAD      | \
     UI_CAP_UI_SCALE           | \
     UI_CAP_PANEL_ORIGIN       | \
     UI_CAP_LAYER_OVERLAY      | \
