@@ -770,20 +770,29 @@ static bool wait_fence_value(UiGpu *g, uint64_t val) {
 }
 
 static bool wait_gpu_idle(UiGpu *g) {
-    if (!g || !g->shared || !g->shared->device || !g->shared->queue || !g->fence) return false;
+    if (!g) return false;
+    if (!g->shared || !g->shared->device || !g->shared->queue || !g->fence) {
+        g->device_lost = true;
+        return false;
+    }
     // Never signal/wait on a removed device or a mismatched generation.
-    if (g->dev_gen != g->shared->generation) return false;
-    if (ID3D12Device_GetDeviceRemovedReason(g->shared->device) != S_OK) return false;
+    if (g->dev_gen != g->shared->generation ||
+        ID3D12Device_GetDeviceRemovedReason(g->shared->device) != S_OK) {
+        g->device_lost = true;
+        return false;
+    }
     uint64_t sig = g->fence_next + 1uLL;
     HRESULT hr = ID3D12CommandQueue_Signal(g->shared->queue, g->fence, sig);
     if (FAILED(hr)) {
-        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-            g->device_lost = true;
-        }
+        g->device_lost = true;
         return false;
     }
     g->fence_next = sig;
-    return wait_fence_value(g, sig);
+    if (!wait_fence_value(g, sig)) {
+        g->device_lost = true;
+        return false;
+    }
+    return true;
 }
 
 static void release_ring_psos(UiGpu *g, uint32_t ri) {
@@ -1076,10 +1085,6 @@ static bool configure_targets(UiGpu *g) {
 
     if (!g->shared || !g->shared->device) return false;
     if (g->fence && g->fence_next > 0uLL && !wait_gpu_idle(g)) {
-        if (ID3D12Device_GetDeviceRemovedReason(g->shared->device) == S_OK) {
-            return false;
-        }
-        g->device_lost = true;
         return false;
     }
     drop_targets(g);
@@ -2443,6 +2448,112 @@ static void encode_scene_pass(
     );
 }
 
+// Snap a thin (< 2 DIP) filled quad's thickness in physical pixels so 1 DIP dividers stay
+// uniform (1 px at 100%/125%, 2 px at 150%/175%/200%) across fractional offsets.
+static inline float snap_hairline_thick_px(float wp) {
+    return wp < 1.35f ? 1.0f : floorf(wp + 0.5f);
+}
+
+// Keep an inline AABB clip from trimming a snapped edge that it already fully contained.
+// Callers skip all-zero (unclipped) and zero-area (hidden) clips.
+static void widen_clip_axis(float *c_pos, float *c_len, float old0, float old1, float new0, float new1) {
+    float c0 = *c_pos;
+    float cl = *c_len;
+    if (!isfinite(c0) || !isfinite(cl) || !(cl > 0.0f)) return;
+    float c1 = c0 + cl;
+    if (!isfinite(c1)) return;
+    const float eps = 1e-4f;
+    bool changed = false;
+    if (c0 <= old0 + eps && new0 < c0) { c0 = new0; changed = true; }
+    if (c1 >= old1 - eps && new1 > c1) { c1 = new1; changed = true; }
+    if (changed) {
+        *c_pos = c0;
+        *c_len = c1 - c0;
+    }
+}
+
+static const TexSlot *lookup_image_slot(const UiGpu *g, uint32_t raw) {
+    if ((raw & UI_IMAGE_EXTERNAL) != 0u) {
+        uint32_t es = raw & ~UI_IMAGE_EXTERNAL;
+        if (es >= 1u && es <= UI_MAX_EXTERNAL && g->externals[es - 1u].tex) {
+            return &g->externals[es - 1u];
+        }
+        return NULL;
+    }
+    if (raw >= 1u && raw <= MAX_IMAGES && g->images[raw - 1u].tex) {
+        return &g->images[raw - 1u];
+    }
+    return NULL;
+}
+
+// Snap plain, sharp, unbordered, unshadowed < 2 DIP quads along their thin axis before upload.
+// Reads raw binary16 bits to avoid compiler-rt __extendhfsf2 libcalls on Windows MSVC.
+static void snap_hairline_quads(QuadInst *qs, uint32_t count, float kx, float ky) {
+    if (!(kx > 0.0f && ky > 0.0f) || !isfinite(kx) || !isfinite(ky)) return;
+    for (uint32_t i = 0u; i < count; i++) {
+        QuadInst *q = &qs[i];
+        if (q->kind != 0u) continue;
+        float rx = q->rect[0], ry = q->rect[1], rw = q->rect[2], rh = q->rect[3];
+        if (!isfinite(rx) || !isfinite(ry) || !isfinite(rw) || !isfinite(rh)) continue;
+        if (!(rw > 0.0f && rh > 0.0f) || !(rw < 2.0f || rh < 2.0f)) continue;
+        uint16_t r[4], b[4], sh[4];
+        memcpy(r, &q->radii, sizeof(r));
+        if (((r[0] | r[1] | r[2] | r[3]) & 0x7FFFu) != 0u) continue;
+        memcpy(b, &q->border, sizeof(b));
+        if ((b[0] & 0x7FFFu) != 0u) continue;
+        memcpy(sh, &q->shadow, sizeof(sh));
+        if ((sh[0] & 0x7FFFu) != 0u && (sh[3] & 0x7FFFu) != 0u) continue;
+        bool changed = false;
+        if (rw < 2.0f) {
+            float wp = rw * kx;
+            if (wp >= 0.25f) {
+                float nx = floorf(rx * kx + 0.5f) / kx;
+                float nw = snap_hairline_thick_px(wp) / kx;
+                if (isfinite(nx) && isfinite(nw)) { rx = nx; rw = nw; changed = true; }
+            }
+        }
+        if (rh < 2.0f) {
+            float hp = rh * ky;
+            if (hp >= 0.25f) {
+                float ny = floorf(ry * ky + 0.5f) / ky;
+                float nh = snap_hairline_thick_px(hp) / ky;
+                if (isfinite(ny) && isfinite(nh)) { ry = ny; rh = nh; changed = true; }
+            }
+        }
+        if (changed) q->rect = (blood_f32x4){ rx, ry, rw, rh };
+    }
+}
+
+// Snap full-UV 1:1 images onto integer physical pixels so bilinear sampling lands on exact
+// texel centers at fractional DPI. Skips reserved flag bits 6..7 (custom image shaders).
+static void snap_1to1_images(const UiGpu *g, ImageInst *imgs, uint32_t count, float kx, float ky) {
+    if (!(kx > 0.0f && ky > 0.0f) || !isfinite(kx) || !isfinite(ky)) return;
+    for (uint32_t i = 0u; i < count; i++) {
+        ImageInst *m = &imgs[i];
+        if ((m->flags & 0xC0u) != 0u) continue;
+        if (m->uv[0] != 0.0f || m->uv[1] != 0.0f || m->uv[2] != 1.0f || m->uv[3] != 1.0f) continue;
+        float rx = m->rect[0], ry = m->rect[1], rw = m->rect[2], rh = m->rect[3];
+        if (!isfinite(rx) || !isfinite(ry) || !isfinite(rw) || !isfinite(rh)) continue;
+        if (!(rw > 0.0f && rh > 0.0f)) continue;
+        const TexSlot *ts = lookup_image_slot(g, m->image);
+        if (!ts || ts->w == 0u || ts->h == 0u) continue;
+        float tw = (float)ts->w, th = (float)ts->h;
+        if (!(fabsf(rw * kx - tw) < 0.2f && fabsf(rh * ky - th) < 0.2f)) continue;
+        float nx = floorf(rx * kx + 0.5f) / kx;
+        float ny = floorf(ry * ky + 0.5f) / ky;
+        float nw = tw / kx;
+        float nh = th / ky;
+        if (!isfinite(nx) || !isfinite(ny) || !isfinite(nw) || !isfinite(nh)) continue;
+        if ((m->flags & UI_FLAG_CLIP_INDEX) == 0u && m->clip[2] > 0.0f && m->clip[3] > 0.0f) {
+            float cx = m->clip[0], cy = m->clip[1], cw = m->clip[2], ch = m->clip[3];
+            widen_clip_axis(&cx, &cw, rx, rx + rw, nx, nx + nw);
+            widen_clip_axis(&cy, &ch, ry, ry + rh, ny, ny + nh);
+            m->clip = (blood_f32x4){ cx, cy, cw, ch };
+        }
+        m->rect = (blood_f32x4){ nx, ny, nw, nh };
+    }
+}
+
 void ui_gpu_set_icon_run_prefix(UiGpu *g, uint32_t count) {
     if (g) g->icon_run_prefix = count;
 }
@@ -2472,9 +2583,11 @@ uint64_t ui_gpu_render(
     lf->valid = false;
     ui_text_begin_frame(g->text);
 
-    // 1. Partition quads (base then overlay, band-sorted), prepending opaque sidebar backing if requested.
+    // 1. Partition quads (base then overlay, band-sorted), prepending opaque sidebar backing on
+    // opaque/offscreen targets; onscreen DirectComposition stays transparent so DWM Mica shows through.
     uint32_t qn = 0u;
-    if (isfinite(sidebar_w_pt) && sidebar_w_pt > 0.0f) {
+    bool opaque_sidebar = use_offscreen || (g->surf.kind != UI_WIN_SURFACE_DCOMP);
+    if (opaque_sidebar && isfinite(sidebar_w_pt) && sidebar_w_pt > 0.0f) {
         QuadInst bg;
         memset(&bg, 0, sizeof(bg));
         bg.rect = (blood_f32x4){ 0.0f, 0.0f, sidebar_w_pt, (float)g->height_pt };
@@ -2628,8 +2741,15 @@ uint64_t ui_gpu_render(
         .scale = g->scale,
         .frame_ix = g->frame_ix++,
     };
+    // Snap in cached CPU staging before copying into the write-combined UPLOAD ring so both the
+    // initial draw and any last_frame readback replay consume the snapped instances.
+    float kx = (g->width_pt > 0u) ? ((float)g->px_w / (float)g->width_pt) : 0.0f;
+    float ky = (g->height_pt > 0u) ? ((float)g->px_h / (float)g->height_pt) : 0.0f;
     memcpy(slot_cpu + g->off_uni, &u, sizeof(u));
-    if (qn > 0u) memcpy(slot_cpu + g->off_quads, g->quads, (size_t)qn * sizeof(QuadInst));
+    if (qn > 0u) {
+        snap_hairline_quads(g->quads, qn, kx, ky);
+        memcpy(slot_cpu + g->off_quads, g->quads, (size_t)qn * sizeof(QuadInst));
+    }
     if (tn > 0u) memcpy(slot_cpu + g->off_tris, g->tris, (size_t)tn * sizeof(TriInst));
     if (gn > 0u) memcpy(slot_cpu + g->off_glyphs, g->glyphs, (size_t)gn * sizeof(GlyphInst));
     if (upload_cn > 0u) memcpy(slot_cpu + g->off_clips, g->clips, (size_t)upload_cn * sizeof(ClipRect));
@@ -2649,7 +2769,10 @@ uint64_t ui_gpu_render(
             }
             in_n = base_i + ov_i;
         }
-        if (in_n > 0u) memcpy(g->img_ptr[ri], g->imgs, (size_t)in_n * sizeof(ImageInst));
+        if (in_n > 0u) {
+            snap_1to1_images(g, g->imgs, in_n, kx, ky);
+            memcpy(g->img_ptr[ri], g->imgs, (size_t)in_n * sizeof(ImageInst));
+        }
     }
 
     lf->ri = ri;
@@ -2989,7 +3112,8 @@ static void release_transient_readback(UiGpu *g) {
     g->readback_cap = 0uLL;
 }
 
-static bool ensure_offscreen_rendered(UiGpu *g) {
+static bool ensure_offscreen_rendered(UiGpu *g, bool *out_gpu_idle) {
+    *out_gpu_idle = false;
     if (!g || !g->shared || !g->shared->device || g->px_w == 0u || g->px_h == 0u) return false;
     AcquireSRWLockShared(&g->pso_mu);
     uint64_t cur_pso_gen = g->active_pso_gen;
@@ -2999,6 +3123,7 @@ static bool ensure_offscreen_rendered(UiGpu *g) {
     }
     if (!g->last_frame.valid) return false;
     if (!wait_gpu_idle(g)) return false;
+    *out_gpu_idle = true;
     release_ring_psos(g, 0u);
     if (!ensure_offscreen_target(g, g->px_w, g->px_h)) return false;
 
@@ -3022,6 +3147,7 @@ static bool ensure_offscreen_rendered(UiGpu *g) {
     }
     ID3D12CommandList *lists[1] = { (ID3D12CommandList *)g->cmd };
     ID3D12CommandQueue_ExecuteCommandLists(g->shared->queue, 1u, lists);
+    *out_gpu_idle = false;
     if (!wait_gpu_idle(g)) {
         // Park owned PSO refs in ring slot 0 so they remain alive until recovery tears down.
         for (uint32_t i = 0u; i < UI_PSO_COUNT; i++) {
@@ -3031,6 +3157,7 @@ static bool ensure_offscreen_rendered(UiGpu *g) {
         g->target_fresh = false;
         return false;
     }
+    *out_gpu_idle = true;
     pso_set_release(&psos);
     g->target_fresh = true;
     g->target_pso_gen = pso_gen;
@@ -3053,8 +3180,9 @@ uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
     if (stage_total > (uint64_t)SIZE_MAX) return 0uLL;
 
     if (!check_device_ok(g)) return 0uLL;
-    if (!ensure_offscreen_rendered(g) || !g->target_tex) {
-        if (!g->device_lost) release_transient_readback(g);
+    bool gpu_idle = false;
+    if (!ensure_offscreen_rendered(g, &gpu_idle) || !g->target_tex) {
+        if (gpu_idle && !g->device_lost) release_transient_readback(g);
         return 0uLL;
     }
 
