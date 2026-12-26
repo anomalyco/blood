@@ -18,6 +18,18 @@ priv const B3_TILE_BYTES: u64 = B3_TILE_CHUNKS * std.hash.BLAKE3_CHUNK_LEN
 priv const B3_PAR_MIN: u64 = 8u64 * B3_TILE_BYTES
 /// Max 256 KiB tiles per MT BLAKE3 wave (64 MiB -> fixed 8 KiB CV buffer regardless of file size).
 priv const MT_WAVE_TILES: u64 = 256u64
+/// Minimum regular-file count to parallelize a batch regardless of total byte size.
+priv const PAR_FILES_MIN: u64 = 32
+/// Minimum total regular-file bytes to parallelize a batch of 2..31 files (amortizes pool startup).
+priv const PAR_BATCH_BYTES_MIN: u64 = 4_194_304
+/// Minimum window length before fanning `fstatat(2)` probes across `Tasks` workers.
+priv const PAR_STAT_MIN: u64 = 64
+/// Maximum files probed and dispatched in one `hash_all` window.
+priv const PAR_BATCH_WIN: u64 = 4096
+/// Upper bound on worker slots (matches `std.tasks` parallel dispatch ceiling).
+priv const PAR_WORKERS_MAX: u64 = 64
+/// A BLAKE3 file larger than `rem_bytes / cpus / B3_HEAVY_DIV` runs alone with inner MT.
+priv const B3_HEAVY_DIV: u64 = 2
 /// Half the 64 KiB Linux pipe buffer so SHA-256 double-buffers with the upstream writer.
 priv const SHA_PIPE_CHUNK: u64 = 32768u64
 priv const MODE_FMT_MASK: u16 = 61440u16
@@ -43,11 +55,155 @@ priv fn par_cpus(cfg: RunCfg) -> u64 needs { std.os.Libc } {
     if cfg.parallel && is_posix_fast() { std.os.cpu_count() } else { 1u64 }
 }
 
-/// Whether `path` under `base` is an independent regular file safe to hash concurrently (follows
-/// symlinks via `fstatat(2)`, never `open`, so FIFOs/special files never block).
+/// Byte size of `path` under `base` when it is an independent regular file safe to hash
+/// concurrently (follows symlinks via `fstatat(2)`, never `open`, so FIFOs/special files never
+/// block or wake a waiting writer). Returns `.None` for special paths, non-regular files, or errors.
+priv fn par_reg_file_size(base: std.os.DirFd, path: [u8]) -> Option<u64> needs { std.os.Libc } {
+    if std.bytes.eq(path, b"-") || std.bytes.eq(path, b"/dev/stdin") || std.bytes.starts_with(path, b"/dev/fd/") || std.bytes.starts_with(path, b"/proc/self/fd/") || std.bytes.starts_with(path, b"/proc/thread-self/fd/") { return .None }
+    let st = try { base.fstatat_bytes(path, 0i32)? } catch { std.os.Errno { .. } => return .None }
+    if (std.sys.stat_mode(st) & MODE_FMT_MASK) != MODE_REG { return .None }
+    let sz = std.sys.stat_size(st)
+    if sz < 0 { .None } else { .Some(sz.to_u64()) }
+}
+
 priv fn is_par_reg_file(base: std.os.DirFd, path: [u8]) -> bool needs { std.os.Libc } {
-    if std.bytes.eq(path, b"-") || std.bytes.eq(path, b"/dev/stdin") || std.bytes.starts_with(path, b"/dev/fd/") || std.bytes.starts_with(path, b"/proc/self/fd/") || std.bytes.starts_with(path, b"/proc/thread-self/fd/") { return false }
-    try { (std.sys.stat_mode(base.fstatat_bytes(path, 0i32)?) & MODE_FMT_MASK) == MODE_REG } catch { std.os.Errno { .. } => false }
+    par_reg_file_size(base, path) is .Some(_)
+}
+
+/// Active worker count clamped to `items`, `cpus`, the live `Tasks.width()`, and `PAR_WORKERS_MAX`.
+priv fn par_worker_count(items: u64, cpus: u64) -> u64 needs { std.tasks.Tasks } {
+    std.num.max(1, std.num.min(std.num.min(items, cpus), std.num.min(std.tasks.Tasks.width(), PAR_WORKERS_MAX)))
+}
+
+@derive(Copy)
+priv enum HashOutcome { Ok { digest: [u8; 32] }, Err { kind: std.sys.IoKind }, NonReg, Deferred }
+
+@derive(Copy)
+priv struct HashDone { priv idx: u64, priv res: HashOutcome }
+
+@derive(Copy)
+priv struct RegMeta { priv size: u64, priv alg: Alg }
+
+/// Borrowed view over a batch of candidate files shared by `hash_all` and `flush_check_batch`.
+@derive(Copy)
+priv enum BatchView {
+    Sources { files: [Source], alg: Alg },
+    Checks { chunk: [u8], jobs: [BatchJob] },
+}
+
+priv fn batch_probe_one(base: std.os.DirFd, v: BatchView, i: u64) -> Option<u64> needs { std.os.Libc } {
+    match v {
+        .Sources { files, .. } => if files[i] is .File { path } { par_reg_file_size(base, path.view_of()) } else { .None },
+        .Checks { chunk, jobs } => { let j = jobs[i]; par_reg_file_size(base, chunk[j.path_start..j.path_end]) },
+    }
+}
+
+priv fn batch_digest_one(base: std.os.DirFd, v: BatchView, i: u64, mut buf: std.bytes.Bytes, cfg: RunCfg) -> HashOutcome needs { std.os.Libc, std.tasks.Tasks } {
+    match v {
+        .Sources { files, alg } => if files[i] is .File { path } { digest_reg_outcome(base, path.view_of(), alg, mut buf, cfg) } else { .NonReg },
+        .Checks { chunk, jobs } => { let j = jobs[i]; digest_reg_outcome(base, chunk[j.path_start..j.path_end], j.alg, mut buf, cfg) },
+    }
+}
+
+/// Probes `par_reg_file_size` once for each entry in `v[start..start + sizes.len()]`, fanning out
+/// across `Tasks` only when the window reaches `PAR_STAT_MIN` so small batches skip pool startup.
+priv fn probe_batch_sizes(base: std.os.DirFd, v: BatchView, start: u64, cpus: u64, mut sizes: [Option<u64>]) needs { std.os.Libc, std.tasks.Tasks } {
+    let win = sizes.len()
+    if win < PAR_STAT_MIN {
+        for k in 0..win { sizes[k] = batch_probe_one(base, v, start + k) }
+        return
+    }
+    let raw_dir = base.borrow_dir().raw_fd()
+    let c_len = std.num.max(16, (win + cpus - 1) / cpus)
+    std.tasks.par_for_chunks_mut<Option<u64>>(mut sizes, c_len, { ci: u64, mut slot: [Option<u64>] =>
+        let dfd = std.os.DirFd.from_raw(raw_dir)
+        defer { let _ = std.os.DirFd.into_raw(move dfd) }
+        for k in 0..slot.len() { slot[k] = batch_probe_one(dfd, v, start + ci * c_len + k) }
+    })
+}
+
+priv fn cmp_size_desc(meta: [RegMeta], a: u64, b: u64) -> Ordering {
+    let sa = meta[a].size
+    let sb = meta[b].size
+    if sa > sb { .Less } else if sa < sb { .Greater } else { .Equal }
+}
+
+/// Returns the `outer` file-parallel index list (ordered largest-first when any file reaches
+/// `READ_CHUNK`), or `.None` when the run should execute sequentially on the caller. Heavy BLAKE3
+/// files are omitted from `outer` so the caller hashes them one at a time with full inner
+/// parallelism, avoiding both skewed-batch single-core stalls and nested-pool oversubscription.
+priv fn plan_reg_run(meta: [RegMeta], cpus: u64) -> Option<Vec<u64>> {
+    let n = meta.len()
+    if n < 2 || cpus < 2 { return .None }
+    let total: u64 = 0
+    let b3_big: Vec<u64> = []
+    for i in 0..n {
+        total = total.saturating_add(meta[i].size)
+        if meta[i].alg is .Blake3 && meta[i].size >= B3_PAR_MIN { b3_big.push(i) }
+    }
+    if n < PAR_FILES_MIN && total < PAR_BATCH_BYTES_MIN { return .None }
+    let heavy: Vec<bool> = []
+    let rem_bytes = total
+    let rem_count = n
+    if !b3_big.is_empty() {
+        if b3_big.len() > 1 {
+            std.slice.sort_unstable_by(mut b3_big.view_of_mut(), { a: u64, b: u64 => cmp_size_desc(meta, a, b) })
+        }
+        heavy = Vec.filled(n, false)
+        for idx in b3_big {
+            let sz = meta[idx].size
+            if sz <= rem_bytes / cpus / B3_HEAVY_DIV { break }
+            heavy[idx] = true
+            rem_bytes = rem_bytes.saturating_sub(sz)
+            rem_count -= 1
+        }
+        if rem_count < 2 || (rem_count < PAR_FILES_MIN && rem_bytes < PAR_BATCH_BYTES_MIN) { return .None }
+    }
+    let outer: Vec<u64> = Vec.with_capacity(rem_count)
+    let max_outer: u64 = 0
+    let has_heavy = !heavy.is_empty()
+    for i in 0..n {
+        if has_heavy && heavy[i] { continue }
+        outer.push(i)
+        if meta[i].size > max_outer { max_outer = meta[i].size }
+    }
+    // Skip pool startup on a small-count batch when all files after the largest sum under one chunk.
+    if rem_count < PAR_FILES_MIN && rem_bytes.saturating_sub(max_outer) < READ_CHUNK { return .None }
+    if max_outer >= READ_CHUNK {
+        std.slice.sort_unstable_by(mut outer.view_of_mut(), { a: u64, b: u64 => cmp_size_desc(meta, a, b) })
+    }
+    .Some(outer)
+}
+
+/// Dispatches a contiguous regular-file run `v[base_i..base_i + meta.len()]` across workers with
+/// dynamic index claiming and one reused buffer per worker. Returns `.None` when sequential;
+/// otherwise omitted heavy BLAKE3 slots stay `.Deferred` for caller-side inner-MT hashing.
+priv fn digest_reg_run(base: std.os.DirFd, v: BatchView, base_i: u64, meta: [RegMeta], cpus: u64) -> Option<Vec<HashOutcome>> needs { std.os.Libc, std.tasks.Tasks } {
+    let .Some(order) = plan_reg_run(meta, cpus) else { return .None }
+    let outer = order.view_of()
+    let raw_dir = base.borrow_dir().raw_fd()
+    let seq = RunCfg { native_stdin: false, parallel: false }
+    let w = par_worker_count(outer.len(), cpus)
+    let next = std.sync.Atomic.new<u64>(0)
+    let parts = std.tasks.run_workers<Vec<HashDone>>(w, { _wi: u64 =>
+        let wbuf = std.bytes.Bytes.with_capacity(4096)
+        let done: Vec<HashDone> = Vec.with_capacity((outer.len() + w - 1) / w + 1)
+        let dfd = std.os.DirFd.from_raw(raw_dir)
+        defer { let _ = std.os.DirFd.into_raw(move dfd) }
+        loop {
+            let pos = next.fetch_add(1, .Relaxed)
+            if pos >= outer.len() { break }
+            let k = outer[pos]
+            done.push(HashDone { idx: k, res: batch_digest_one(dfd, v, base_i + k, mut wbuf, seq) })
+        }
+        done
+    })
+    let _ = std.sync.Atomic.into_inner<u64>(move next)
+    let results: Vec<HashOutcome> = Vec.filled(meta.len(), .Deferred)
+    for part in parts {
+        for item in part { results[item.idx] = item.res }
+    }
+    .Some(results)
 }
 
 /// Appends one read's bytes to `buf`: how many landed, `0` at end of stream.
@@ -83,6 +239,26 @@ priv fn fill_raw_fd(raw: i32, mut buf: std.bytes.Bytes, limit: u64, err_path: st
         if read_raw_fd_once(raw, mut buf, limit, err_path)? == 0u64 { return true }
     }
     false
+}
+
+/// Like `fill_raw_fd` for a regular file whose `fstat(2)` reported `raw_sz`. When
+/// `0 < raw_sz < limit`, asks for at least `raw_sz + 1` bytes so a single `read(2)` returning
+/// exactly `raw_sz` avoids a trailing EOF `read(2)`. Zero-length reports (such as `/proc`) and
+/// short or grown reads still loop until `read(2)` returns `0`.
+priv fn fill_reg_fd(raw: i32, mut buf: std.bytes.Bytes, raw_sz: i64, limit: u64, err_path: str) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    if raw_sz > 0 && raw_sz.to_u64() < limit {
+        let sz = raw_sz.to_u64()
+        buf.clear()
+        if buf.cap() < sz + 1 { buf.reserve(sz + 1) }
+        let asked = std.os.io_end(0, std.num.min(buf.cap(), limit))
+        let got = read_raw_fd_once(raw, mut buf, limit, err_path)?
+        if got == 0 || (got == sz && asked > sz) { return true }
+        while buf.len() < limit {
+            if read_raw_fd_once(raw, mut buf, limit, err_path)? == 0 { return true }
+        }
+        return false
+    }
+    fill_raw_fd(raw, mut buf, limit, err_path)?
 }
 
 /// BLAKE3 Merkle CV stack (`>= 2` leaves); defers one pending CV so `ROOT` runs only at finish.
@@ -146,38 +322,65 @@ priv fn pread_exact(raw: i32, mut buf: std.bytes.Bytes, off_in: u64, want: u64) 
     true
 }
 
+@derive(Copy)
+priv struct TileCv { priv idx: u64, priv cv: [u32; 8] }
+
+priv struct B3Worker { priv buf: std.bytes.Bytes, priv cvs: Vec<TileCv> }
+
 /// Parallel BLAKE3 over regular fd `raw` (`size >= B3_PAR_MIN`) in bounded `wave_tiles` waves via
-/// positioned `read_at`, folding each wave into `Blake3Tree`. Returns `None` on short read, `Errno`,
+/// positioned `read_at`, claiming individual tiles dynamically and reusing each worker's 256 KiB
+/// read buffer across waves before folding into `Blake3Tree`. Returns `None` on short read, `Errno`,
 /// or concurrent size change so the caller falls back cleanly to streaming.
 priv fn try_blake3_par_fd(raw: i32, size: u64, cpus: u64, wave_tiles: u64, has_first: bool, first_cv: [u32; 8], mut tail_buf: std.bytes.Bytes) -> Option<[u8; 32]> needs { std.os.Libc, std.tasks.Tasks } {
     let n_tiles: u64 = size / B3_TILE_BYTES
-    if n_tiles < 2u64 || size > std.sys.MAX_FILE_LEN || wave_tiles == 0u64 { return Option.None }
-    let start_tile: u64 = if has_first { 1u64 } else { 0u64 }
+    if n_tiles < 2 || size > std.sys.MAX_FILE_LEN || wave_tiles == 0 { return .None }
+    let start_tile: u64 = if has_first { 1 } else { 0 }
     let rem_tiles: u64 = n_tiles - start_tile
     let wave_cap: u64 = std.num.min(rem_tiles, wave_tiles)
-    let cvs: Vec<[u32; 8]> = Vec.filled<[u32; 8]>(wave_cap, [0u32; 8])
+    let n_workers: u64 = par_worker_count(wave_cap, cpus)
+    let per_worker: u64 = (wave_cap + n_workers - 1) / n_workers + 4
+    let slots: Vec<B3Worker> = Vec.with_capacity(n_workers)
+    for _i in 0..n_workers {
+        slots.push(B3Worker { buf: std.bytes.Bytes.new(), cvs: Vec.with_capacity(per_worker) })
+    }
+    let cvs: Vec<[u32; 8]> = Vec.filled(wave_cap, [0u32; 8])
     let tree: Blake3Tree = b3_tree_new()
     if has_first { b3_tree_push(mut tree, first_cv, B3_TILE_CHUNKS) }
-    let done: u64 = 0u64
+    let next = std.sync.Atomic.new<u64>(0)
+    let failed = std.sync.Atomic.new<u64>(0)
+    let ok = true
+    let done: u64 = 0
     while done < rem_tiles {
         let wave_len: u64 = std.num.min(wave_cap, rem_tiles - done)
         let wave_start: u64 = start_tile + done
-        cvs.truncate(wave_len)
-        let chunk_len: u64 = std.num.max(1u64, (wave_len + cpus - 1u64) / cpus)
-        let failed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
-        std.tasks.par_for_chunks_mut<[u32; 8]>(mut cvs.view_of_mut(), chunk_len, |ci: u64, mut slot: [[u32; 8]]| -> () {
-            let base_t: u64 = wave_start + ci * chunk_len
-            let wbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(B3_TILE_BYTES)
-            for k in 0..slot.len {
-                let t: u64 = base_t + k
-                if !pread_exact(raw, mut wbuf, t * B3_TILE_BYTES, B3_TILE_BYTES) { let _ = failed.store(1u64, std.sync.Ordering.Relaxed); return }
-                slot[k] = std.hash.blake3_subtree_cv(wbuf.view_of(), t * B3_TILE_CHUNKS)
+        let active: u64 = std.num.min(n_workers, wave_len)
+        next.store(0, .Relaxed)
+        let sv = slots.view_of_mut()
+        std.tasks.par_for_chunks_mut<B3Worker>(mut sv[0..active], 1, { _wi: u64, mut slot: [B3Worker] =>
+            slot[0].cvs.clear()
+            loop {
+                if failed.load(.Relaxed) != 0 { break }
+                let k = next.fetch_add(1, .Relaxed)
+                if k >= wave_len { break }
+                if slot[0].buf.cap() < B3_TILE_BYTES { slot[0].buf.reserve(B3_TILE_BYTES) }
+                let t = wave_start + k
+                if !pread_exact(raw, mut slot[0].buf, t * B3_TILE_BYTES, B3_TILE_BYTES) {
+                    failed.store(1, .Relaxed)
+                    break
+                }
+                slot[0].cvs.push(TileCv { idx: k, cv: std.hash.blake3_subtree_cv(slot[0].buf.view_of(), t * B3_TILE_CHUNKS) })
             }
         })
-        if std.sync.Atomic.into_inner<u64>(move failed) != 0u64 { return Option.None }
+        if failed.load(.Relaxed) != 0 { ok = false; break }
+        for wi in 0..active {
+            for item in slots[wi].cvs { cvs[item.idx] = item.cv }
+        }
         for i in 0..wave_len { b3_tree_push(mut tree, cvs[i], B3_TILE_CHUNKS) }
         done += wave_len
     }
+    let _ = std.sync.Atomic.into_inner<u64>(move next)
+    let _ = std.sync.Atomic.into_inner<u64>(move failed)
+    if !ok { return .None }
     let covered: u64 = n_tiles * B3_TILE_BYTES
     let tail_len: u64 = size - covered
     if tail_len > 0u64 && !pread_exact(raw, mut tail_buf, covered, tail_len) { return Option.None }
@@ -317,19 +520,22 @@ priv fn digest_posix_stat_fd(fd: std.os.Fd, st: std.sys.CStat, alg: Alg, mut buf
     }
     if !probed {
         if !is_reg { buf.clear() }
-        else if fill_raw_fd(raw, mut buf, READ_CHUNK, "")? { return digest_slice(alg, buf.view_of()) }
+        else if fill_reg_fd(raw, mut buf, raw_sz, READ_CHUNK, "")? { return digest_slice(alg, buf.view_of()) }
     }
     digest_raw_stream(raw, alg, is_reg, mut buf, "")?
 }
 
-/// POSIX file digest; when `probe_first` is true, reads before `fstat(2)` so small files skip it.
+/// POSIX file digest; when `probe_first` is true for BLAKE3, reads before `fstat(2)` so small files
+/// skip it (and large files reuse the first tile). SHA-256 always stats first so files `>= MMAP_MIN`
+/// do not read and discard a 256 KiB probe before mapping.
 priv fn digest_posix_file(base: std.os.DirFd, path: [u8], alg: Alg, mut buf: std.bytes.Bytes, probe_first: bool, cfg: RunCfg) -> [u8; 32] needs { std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
     let fd: std.os.Fd = try { base.open_at_bytes(path, std.os.O_RDONLY, 0u32)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
     defer { let _ = try std.os.close(move fd); () }
-    if probe_first && fill_raw_fd(fd.borrow().raw_fd(), mut buf, READ_CHUNK, "")? { return digest_slice(alg, buf.view_of()) }
+    let do_probe = probe_first && alg is .Blake3
+    if do_probe && fill_raw_fd(fd.borrow().raw_fd(), mut buf, READ_CHUNK, "")? { return digest_slice(alg, buf.view_of()) }
     let st: std.sys.CStat = try { fd.borrow().fstat()? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
-    if !probe_first && (std.sys.stat_mode(st) & MODE_FMT_MASK) == MODE_DIR { fail std.sys.io_of(std.os.EISDIR, "") }
-    digest_posix_stat_fd(fd, st, alg, mut buf, probe_first, cfg)?
+    if !do_probe && (std.sys.stat_mode(st) & MODE_FMT_MASK) == MODE_DIR { fail std.sys.io_of(std.os.EISDIR, "") }
+    digest_posix_stat_fd(fd, st, alg, mut buf, do_probe, cfg)?
 }
 
 /// Parallel-worker digest: opens with `O_NONBLOCK` and checks `S_ISREG` before reading (`None` otherwise).
@@ -339,6 +545,15 @@ priv fn digest_posix_reg_only(base: std.os.DirFd, path: [u8], alg: Alg, mut buf:
     let st: std.sys.CStat = try { fd.borrow().fstat()? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
     if (std.sys.stat_mode(st) & MODE_FMT_MASK) != MODE_REG { return Option.None }
     Option.Some(digest_posix_stat_fd(fd, st, alg, mut buf, false, cfg)?)
+}
+
+priv fn digest_reg_outcome(base: std.os.DirFd, path: [u8], alg: Alg, mut buf: std.bytes.Bytes, cfg: RunCfg) -> HashOutcome needs { std.os.Libc, std.tasks.Tasks } {
+    try {
+        match digest_posix_reg_only(base, path, alg, mut buf, cfg)? {
+            .Some(digest) => .Ok { digest },
+            .None => .NonReg,
+        }
+    } catch { std.sys.IoError { kind, .. } => .Err { kind } }
 }
 
 priv fn digest_file_fast(base: std.os.DirFd, path: [u8], alg: Alg, mut buf: std.bytes.Bytes, probe_first: bool, cfg: RunCfg) -> [u8; 32] needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -365,7 +580,10 @@ priv fn digest_stdin_fd(raw: i32, alg: Alg, mut buf: std.bytes.Bytes, cfg: RunCf
         if try_blake3_par_stat(fd, std.sys.stat_size(st), false, cfg, mut buf, "<stdin>")? is .Some(d) { return d }
     }
     if !is_reg { buf.clear() }
-    else if fill_raw_fd(raw, mut buf, READ_CHUNK, "<stdin>")? { return digest_slice(alg, buf.view_of()) }
+    else {
+        let raw_sz = match st_opt { .Some(st) => std.sys.stat_size(st), .None => 0i64 }
+        if fill_reg_fd(raw, mut buf, raw_sz, READ_CHUNK, "<stdin>")? { return digest_slice(alg, buf.view_of()) }
+    }
     digest_raw_stream(raw, alg, is_reg, mut buf, "<stdin>")?
 }
 

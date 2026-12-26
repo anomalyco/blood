@@ -1089,6 +1089,92 @@ test "bounded MT BLAKE3 wave folding, parallel barrier classification, and redir
     }
 }
 
+test "byte-aware batch planning, skewed BLAKE3 peeling, fill_reg_fd, and resize fallback" {
+    let mib: u64 = 1_048_576
+    // Small-count tiny batches and single-heavy SHA-256 batches stay serial; >= 4 MiB balanced batches parallelize.
+    let tiny16: Vec<RegMeta> = Vec.filled(16, RegMeta { size: 100, alg: .Sha256 })
+    assert plan_reg_run(tiny16.view_of(), 8) is .None
+    assert plan_reg_run([RegMeta { size: 4 * mib, alg: .Sha256 }, RegMeta { size: 100, alg: .Sha256 }], 8) is .None
+    assert plan_reg_run([RegMeta { size: 2 * mib, alg: .Sha256 }, RegMeta { size: 2 * mib, alg: .Sha256 }], 1) is .None
+    let .Some(two) = plan_reg_run([RegMeta { size: 2 * mib, alg: .Sha256 }, RegMeta { size: 2 * mib, alg: .Sha256 }], 8) else { assert false; return }
+    assert two.len() == 2
+    // Largest-first ordering puts the trailing 32 MiB SHA-256 file first.
+    let skew_sha: Vec<RegMeta> = Vec.filled(15, RegMeta { size: 4 * mib, alg: .Sha256 })
+    skew_sha.push(RegMeta { size: 32 * mib, alg: .Sha256 })
+    let .Some(lpt) = plan_reg_run(skew_sha.view_of(), 8) else { assert false; return }
+    assert lpt.len() == 16 && lpt[0] == 15
+    // Skewed BLAKE3 peels both heavy files for inner MT while keeping the 38 tiny files in outer.
+    let skew_b3: Vec<RegMeta> = [RegMeta { size: 200 * mib, alg: .Blake3 }, RegMeta { size: 10 * mib, alg: .Blake3 }]
+    for _i in 0..38 { skew_b3.push(RegMeta { size: 100, alg: .Blake3 }) }
+    let .Some(peeled) = plan_reg_run(skew_b3.view_of(), 8) else { assert false; return }
+    assert peeled.len() == 38 && !peeled.contains(0) && !peeled.contains(1)
+    // Balanced 40 x 2 MiB BLAKE3 stays outer-parallel; huge sparse sizes never overflow u64.
+    let bal_b3: Vec<RegMeta> = Vec.filled(40, RegMeta { size: 2 * mib, alg: .Blake3 })
+    let .Some(bal) = plan_reg_run(bal_b3.view_of(), 8) else { assert false; return }
+    assert bal.len() == 40
+    let huge = [RegMeta { size: std.sys.MAX_FILE_LEN, alg: .Blake3 }, RegMeta { size: std.sys.MAX_FILE_LEN, alg: .Blake3 }, RegMeta { size: std.sys.MAX_FILE_LEN, alg: .Blake3 }]
+    assert plan_reg_run(huge, 8) is .None
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = fresh_dir("batch_sched")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let dfd = std.os.DirFd.open_dir(dir)?
+        defer std.os.DirFd.close_quiet(move dfd)
+        if is_posix_fast() {
+            // fill_reg_fd handles empty, exact-4096 boundary, and stale (0 / grown / shrunk) fstat sizes.
+            std.sys.Fs.write("$dir/empty", [])?
+            std.sys.Fs.write("$dir/p50", pattern(50))?
+            std.sys.Fs.write("$dir/p4k", pattern(4096))?
+            let buf = std.bytes.Bytes.with_capacity(4096)
+            for (name, hint, want_len) in [("empty", 0i64, 0u64), ("p50", 0i64, 50u64), ("p50", 10i64, 50u64), ("p50", 50i64, 50u64), ("p50", 500i64, 50u64), ("p4k", 4096i64, 4096u64)] {
+                let fd = dfd.open_at_bytes(name, std.os.O_RDONLY, 0u32)?
+                defer { let _ = try std.os.close(move fd) }
+                assert fill_reg_fd(fd.borrow().raw_fd(), mut buf, hint, READ_CHUNK, "")?
+                assert buf.len() == want_len
+            }
+            // try_blake3_par_fd returns None when actual file size differs from the passed size (grow or shrink).
+            let big_sz = B3_PAR_MIN + 13
+            std.sys.Fs.write("$dir/big.bin", pattern(big_sz))?
+            let bfd = dfd.open_at_bytes(b"big.bin", std.os.O_RDONLY, 0u32)?
+            defer { let _ = try std.os.close(move bfd) }
+            assert try_blake3_par_fd(bfd.borrow().raw_fd(), big_sz - 1, 4, 2, false, [0u32; 8], mut buf) is .None
+            assert try_blake3_par_fd(bfd.borrow().raw_fd(), big_sz + 1, 4, 2, false, [0u32; 8], mut buf) is .None
+            assert par_reg_file_size(dfd, b"big.bin") == .Some(big_sz)
+            assert par_reg_file_size(dfd, b"empty") == .Some(0)
+
+            // Byte-triggered 2 x 2 MiB SHA-256 and skewed BLAKE3 (1 heavy + empty + missing + 32 tiny) match serial, incl. mixed-tag -c.
+            std.sys.Fs.write("$dir/s0.bin", pattern(2 * mib))?
+            std.sys.Fs.write("$dir/s1.bin", pattern(2 * mib + 7))?
+            let s_args: Vec<std.bytes.Bytes> = [bytes_from_slice(b"--sha256"), bytes_from_slice(b"s0.bin"), bytes_from_slice(b"s1.bin")]
+            let s_seq = provide { std.sys.Stdio.Capture } { assert exec_raw_words_cfg(dfd, s_args, RunCfg { native_stdin: false, parallel: false }) == 0; std.sys.Stdio.Capture.stdout_text()? }
+            let s_par = provide { std.sys.Stdio.Capture } { assert exec_raw_words_cfg(dfd, s_args, RunCfg { native_stdin: false, parallel: true }) == 0; std.sys.Stdio.Capture.stdout_text()? }
+            assert s_par == s_seq
+
+            let b_args: Vec<std.bytes.Bytes> = [bytes_from_slice(b"empty"), bytes_from_slice(b"nope.bin")]
+            let tag_list = std.bytes.Bytes.new()
+            tag_list.push_str("BLAKE3 (big.bin) = ${std.enc.hex_32(std.hash.blake3(pattern(big_sz).view_of()))}\n")
+            tag_list.push_str("SHA256 (s0.bin) = ${std.enc.hex_32(std.crypto.sha256(pattern(2 * mib).view_of()))}\n")
+            tag_list.push_str("SHA256 (s1.bin) = ${std.enc.hex_32(std.crypto.sha256(pattern(2 * mib + 7).view_of()))}\n")
+            for i in 0..33u64 {
+                let nm = "t${i}.txt"
+                let body = "row-${i}"
+                std.sys.Fs.write("$dir/$nm", std.bytes.of_str(body))?
+                if i == 16 { b_args.push(bytes_from_slice(b"big.bin")) }
+                b_args.push(bytes_from_slice(nm))
+                tag_list.push_str("BLAKE3 ($nm) = ${std.enc.hex_32(std.hash.blake3(body))}\n")
+            }
+            std.sys.Fs.write("$dir/mix.tag", tag_list.into_vec())?
+            let b_seq = provide { std.sys.Stdio.Capture } { assert exec_raw_words_cfg(dfd, b_args, RunCfg { native_stdin: false, parallel: false }) == 2; std.sys.Stdio.Capture.stdout_text()? }
+            let b_par = provide { std.sys.Stdio.Capture } { assert exec_raw_words_cfg(dfd, b_args, RunCfg { native_stdin: false, parallel: true }) == 2; std.sys.Stdio.Capture.stdout_text()? }
+            assert b_par == b_seq
+            let c_args: Vec<std.bytes.Bytes> = [bytes_from_slice(b"-c"), bytes_from_slice(b"mix.tag")]
+            let c_seq = provide { std.sys.Stdio.Capture } { assert exec_raw_words_cfg(dfd, c_args, RunCfg { native_stdin: false, parallel: false }) == 0; std.sys.Stdio.Capture.stdout_text()? }
+            let c_par = provide { std.sys.Stdio.Capture } { assert exec_raw_words_cfg(dfd, c_args, RunCfg { native_stdin: false, parallel: true }) == 0; std.sys.Stdio.Capture.stdout_text()? }
+            assert c_par == c_seq
+        }
+    }
+}
+
 test "parallel BLAKE3 digest_posix_stat_fd honors cursor offset and advances to EOF" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = fresh_dir("b3_cursor")?
