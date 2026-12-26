@@ -3485,9 +3485,17 @@ static void VKAPI_CALL trial_properties(VkPhysicalDevice d, VkFormat fmt, VkForm
         props->optimalTilingFeatures = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
 }
 
+static VkExtent2D g_card_create_extents[4];
+static int g_card_create_calls = 0;
+static int g_card_destroy_calls = 0;
+
 static VkResult VKAPI_CALL no_card_memory(VkDevice d, const VkImageCreateInfo *info,
     const VkAllocationCallbacks *alloc, VkImage *out) {
-    (void)d; (void)info; (void)alloc; (void)out;
+    (void)d; (void)alloc; (void)out;
+    if (info && g_card_create_calls < 4) {
+        g_card_create_extents[g_card_create_calls] = (VkExtent2D){ info->extent.width, info->extent.height };
+    }
+    g_card_create_calls++;
     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 }
 
@@ -3498,6 +3506,12 @@ static void VKAPI_CALL sampled_format(VkPhysicalDevice d, VkFormat fmt, VkFormat
 
 static VKAPI_ATTR void VKAPI_CALL free_card_image(VkDevice d, VkImage image, const VkAllocationCallbacks *alloc) {
     (void)d; (void)image; (void)alloc;
+    g_card_destroy_calls++;
+}
+
+static void set_f16_lane0(void *dst, uint16_t h) {
+    const uint16_t v[4] = { h, 0u, 0u, 0u };
+    memcpy(dst, v, sizeof(v));
 }
 
 static int test_card(void) {
@@ -3616,6 +3630,105 @@ static int test_card(void) {
     CHECK(r.card.image == FAKE_HANDLE(VkImage, 2));
     draws.marker.kind = 0;
     CHECK(!card_prepare(&r, &f, &draws, &text, 2.625f, &range));
+    CHECK(!r.card.image);
+
+    // Group opacity: CardPose size, border[0] alpha unpack/clamp/NaN safety,
+    // cache hit across alpha changes, and stretch keeping alpha == 1.
+    CHECK(sizeof(CardPose) == 112u && sizeof(CardPose) <= 128u);
+    r.max_image_dim_2d = r.max_fb_width = r.max_fb_height = 2048u;
+    r.card.image = FAKE_HANDLE(VkImage, 3);
+    r.card.size = (VkExtent2D){ 120u, 100u };
+    QuadInst gm = make_valid_quad();
+    gm.kind = 0x524f5400u;
+    gm.clip = (blood_f32x4){ 0.0f, 0.5f, 0.5f, 1.0f };
+    set_f16_lane0(&gm.border, 0x3800u); // 0.5
+    draws.marker = gm;
+    rect = (VkQuadGpu){ .rect = { 4.0f, 5.0f, 16.0f, 12.0f }, .fill = { 0.8f, 0.4f, 0.2f, 1.0f } };
+    glyph = (VkTextQuadGpu){ .rect = { 7.0f, 8.0f, 5.0f, 6.0f }, .color = { 1.0f, 1.0f, 1.0f, 1.0f } };
+    int waits_before = g_wait_fences_calls;
+    g_card_destroy_calls = 0;
+    CHECK(card_prepare(&r, &f, &draws, &text, 2.625f, &range));
+    // Reuses larger 120x100 texture for 58x48 card without waiting or freeing.
+    CHECK(g_wait_fences_calls == waits_before && g_card_destroy_calls == 0);
+    CHECK(range.size.width == 58u && range.size.height == 48u);
+    CHECK(fabsf(range.pose.uv_scale[0] - (58.0f / 120.0f)) < 1e-6f);
+    CHECK(fabsf(range.pose.uv_scale[1] - (48.0f / 100.0f)) < 1e-6f);
+    CHECK(range.pose.alpha == 0.5f);
+    uint64_t gkey = r.card.pending;
+    // Changing alpha alone reuses the cached offscreen pixels.
+    set_f16_lane0(&draws.marker.border, 0x3400u); // 0.25
+    rect.rect[0] = 4.0f; rect.rect[1] = 5.0f;
+    glyph.rect[0] = 7.0f; glyph.rect[1] = 8.0f;
+    CHECK(card_prepare(&r, &f, &draws, &text, 2.625f, &range));
+    CHECK(range.pose.alpha == 0.25f && r.card.pending == gkey);
+    // Out-of-range and non-finite f16 alphas clamp cleanly to [0, 1].
+    const uint16_t alpha_bits[4] = { 0x4000u, 0xB800u, 0x7E00u, 0x7C00u }; // 2.0, -0.5, NaN, +Inf
+    const float alpha_want[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
+    for (int i = 0; i < 4; i++) {
+        set_f16_lane0(&draws.marker.border, alpha_bits[i]);
+        rect.rect[0] = 4.0f; rect.rect[1] = 5.0f;
+        glyph.rect[0] = 7.0f; glyph.rect[1] = 8.0f;
+        CHECK(card_prepare(&r, &f, &draws, &text, 2.625f, &range));
+        CHECK(range.pose.alpha == alpha_want[i]);
+    }
+    // Changing active card extent within the same backing image invalidates the cache key.
+    set_f16_lane0(&draws.marker.border, 0x3800u);
+    draws.marker.rect = (blood_f32x4){ 4.0f, 5.0f, 20.0f, 12.0f };
+    rect.rect[0] = 4.0f; rect.rect[1] = 5.0f;
+    glyph.rect[0] = 7.0f; glyph.rect[1] = 8.0f;
+    CHECK(card_prepare(&r, &f, &draws, &text, 2.625f, &range));
+    CHECK(g_wait_fences_calls == waits_before && g_card_destroy_calls == 0);
+    CHECK(range.size.width == 69u && range.size.height == 48u && r.card.pending != gkey);
+    // Stretch card also reuses the larger backing image and ignores border[0] == 0.
+    draws.marker = sm;
+    set_f16_lane0(&draws.marker.border, 0x0000u);
+    rect.rect[0] = 4.0f; rect.rect[1] = 5.0f;
+    glyph.rect[0] = 7.0f; glyph.rect[1] = 8.0f;
+    CHECK(card_prepare(&r, &f, &draws, &text, 2.625f, &range));
+    CHECK(g_wait_fences_calls == waits_before && g_card_destroy_calls == 0);
+    CHECK(range.pose.alpha == 1.0f);
+    CHECK(fabsf(range.pose.uv_scale[0] - (42.0f / 120.0f)) < 1e-6f);
+    CHECK(fabsf(range.pose.uv_scale[1] - (31.5f / 100.0f)) < 1e-6f);
+
+    // Growth beyond backing image requests 1.5x headroom, then retries exact size on OOM,
+    // and scales premultiplied draws in [first, last] by alpha instead of popping opaque.
+    VkQuadGpu fb_quads[3] = {
+        { .rect = { 0, 0, 10, 10 }, .fill = { 0.8f, 0.4f, 0.2f, 1.0f }, .second_ink = { 0.6f, 0.0f, 0.0f, 0.6f }, .shadow = { 0, 0, 0, 0.4f }, .meta = { 0u, 0u } },
+        { .rect = { 0, 0, 10, 10 }, .fill = { 1.0f, 0.0f, 0.0f, 1.0f }, .second_ink = { 0.0f, 1.0f, 0.0f, 1.0f }, .shadow = { 1.0f, 0.8f, 0, 0 }, .meta = { 5u, 0u } },
+        { .rect = { 0, 0, 10, 10 }, .fill = { 0.4f, 0.4f, 0.4f, 0.4f }, .second_ink = { 0.8f, 0.8f, 0.8f, 0.8f }, .shadow = { 1.0f, 0.2f, 0.0f, 1.0f }, .meta = { VK_TRI, 0u } },
+    };
+    VkTextQuadGpu fb_glyphs[2] = {
+        { .rect = { 1, 1, 4, 4 }, .color = { 0.6f, 0.2f, 0.0f, 0.8f } },
+        { .rect = { 2, 2, 4, 4 }, .color = { 0.0f, 0.0f, 0.0f, -0.8f } },
+    };
+    BloodVkFrame fb_frame = { .vb_mapped = fb_quads };
+    BloodVkTextFramePrep fb_text = { .vertices = fb_glyphs };
+    fb_text.band_counts[1] = 2u;
+    VkDraws fb_draws = { .marker = gm };
+    fb_draws.marker.rect = (blood_f32x4){ 0.0f, 0.0f, 120.0f, 40.0f }; // pad=4 at s=1 -> 128x48
+    fb_draws.counts[RECT][1] = 2u;
+    fb_draws.first[TRIANGLE] = 2u;
+    fb_draws.counts[TRIANGLE][1] = 1u;
+    g_card_create_calls = 0;
+    CHECK(!card_prepare(&r, &fb_frame, &fb_draws, &fb_text, 1.0f, &range));
+    CHECK(g_wait_fences_calls == waits_before + 1 && g_card_destroy_calls == 1);
+    CHECK(g_card_create_calls == 2);
+    CHECK(g_card_create_extents[0].width == 180u && g_card_create_extents[0].height == 100u);
+    CHECK(g_card_create_extents[1].width == 128u && g_card_create_extents[1].height == 48u);
+    CHECK(fabsf(fb_quads[0].fill[0] - 0.4f) < 1e-6f && fabsf(fb_quads[0].fill[3] - 0.5f) < 1e-6f);
+    CHECK(fabsf(fb_quads[0].second_ink[3] - 0.3f) < 1e-6f && fabsf(fb_quads[0].shadow[3] - 0.2f) < 1e-6f);
+    CHECK(fabsf(fb_quads[1].shadow[1] - 0.4f) < 1e-6f && fb_quads[1].shadow[0] == 1.0f);
+    CHECK(fabsf(fb_quads[2].shadow[3] - 0.5f) < 1e-6f && fabsf(fb_quads[2].second_ink[0] - 0.4f) < 1e-6f);
+    CHECK(fabsf(fb_glyphs[0].color[3] - 0.4f) < 1e-6f && fabsf(fb_glyphs[1].color[3] - (-0.4f)) < 1e-6f);
+    // Growth headroom stays within VK_CARD_MAX_PIXELS.
+    r.max_image_dim_2d = r.max_fb_width = r.max_fb_height = 16384u;
+    r.card.image = FAKE_HANDLE(VkImage, 4);
+    r.card.size = (VkExtent2D){ 4000u, 4000u };
+    fb_draws.marker.rect = (blood_f32x4){ 0.0f, 0.0f, 4050.0f, 4000.0f }; // pad=4 -> 4058x4008 <= 2^24, 6000x6000 > 2^24
+    g_card_create_calls = 0;
+    CHECK(!card_prepare(&r, &fb_frame, &fb_draws, &fb_text, 1.0f, &range));
+    CHECK(g_card_create_calls == 1);
+    CHECK(g_card_create_extents[0].width == 4058u && g_card_create_extents[0].height == 4008u);
     CHECK(!r.card.image);
 
     // vk_destroy_swapchain frees the card texture while keeping pass/pipeline alive;
