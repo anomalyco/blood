@@ -329,6 +329,36 @@ priv fn qv2_b2b_open_err(err: AdmitOpenError, fmt: blood.diag.RenderFormat) -> b
     }
 }
 
+priv fn prepare_observed_digests(capture: QueryCapture) -> Map<str, blood_core.ContentDigest> {
+    let observed = Map.new<str, blood_core.ContentDigest>()
+    for i in 0..capture.digests.len() {
+        if i < capture.delta.ops.len() && capture.delta.ops[i] is .Upsert { unit } {
+            observed.insert_str_view(unit.path, capture.digests[i])
+        }
+    }
+    observed
+}
+
+priv fn prepare_apply_overrides(mut capture: QueryCapture, overrides: [Qv2Override]) {
+    if overrides.len() == 0 { return }
+    for i in 0..capture.delta.ops.len() {
+        if capture.delta.ops[i] is .Upsert { unit } {
+            let Option.Some(text) = qv2_override_text(overrides, unit.path) else { continue }
+            if i < capture.digests.len() {
+                capture.digests[i] = blood.query.as_digest(blood.ingest.source_digest(text))
+            }
+            // Clear `omitted` so `checkout_edit_with_disk` binds `text` instead of re-reading disk.
+            let _ = capture.omitted.remove(i)
+            capture.delta.ops[i] = .Upsert {
+                unit: blood.ingest.SourceUnit {
+                    path: unit.path.clone(), batch: unit.batch.clone(), text,
+                    default_ns: unit.default_ns.clone(),
+                },
+            }
+        }
+    }
+}
+
 /// Prepare one checkout for a read-only verb, at `root`, with `roots` selected before the
 /// check (a `.Link` product is only produced for a selected root). `inject` adds a generated
 /// file and its package to the private capture before binding; it never reaches the checkout.
@@ -343,31 +373,75 @@ pub fn qv2_b2b_prepare_at(
     overrides: Vec<Qv2Override>,
     mut prof: blood.drive_core.RunProfile,
 ) -> Result<Qv2Read, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
-    if inv.frozen { lib.frozen = true }
+    match qv2_b2b_prepare_with_program(inv, root, mut lib, identity, cmd, roots, inject, overrides, .None, .CreateIfMissing, mut prof)? {
+        .Ok(read) => .Ok(read)
+        .Err(.StageRejected { rendered, .. } | .Fatal(rendered)) => .Err(rendered)
+    }
+}
+
+/// Separates source/overlay staging rejections (carrying pre-override `observed` digests so callers
+/// can still detect concurrent edits) from fatal host, capture, store, and query failures.
+priv enum Qv2PrepareError {
+    StageRejected { rendered: blood.diag.Rendered, observed: Map<str, blood_core.ContentDigest> }
+    Fatal(blood.diag.Rendered)
+}
+
+/// Like [[qv2_b2b_prepare_at]], optionally reusing a pre-discovered `PkgProgram` (such as
+/// `pkg_discover_tool`'s strict walk) and opening an existing store strictly via
+/// `admit_open_frozen` when `head_mode` is `.RequireExisting` (no directory creation or writer
+/// init, while still allowing ephemeral overlays ahead of `HEAD`).
+priv fn qv2_b2b_prepare_with_program(
+    inv: CliInvocation,
+    root: str,
+    mut lib: QueryStd,
+    identity: blood.emit.BinaryIdentity,
+    cmd: Command,
+    roots: Qv2Roots,
+    inject: Option<Qv2Injection>,
+    overrides: Vec<Qv2Override>,
+    move program_override: Option<blood.drive_core.PkgProgram>,
+    head_mode: StoreHeadMode,
+    mut prof: blood.drive_core.RunProfile,
+) -> Result<Qv2Read, Qv2PrepareError> needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    if inv.read_only_store { lib.frozen = true }
     let fmt = inv.format
     let disk = blood.drive_core.system_disk()
     let request = qv2_request(inv.db, cmd, identity)
     request.copy_answers = false
     let std_cache = lib.pack_path(request.mode)
     let is_cdylib_profile = roots is Qv2Roots.Cdylib { .. }
-    let include_tests = if is_cdylib_profile { inv.frozen } else { qv2_wants_tests(cmd, inv.frozen) }
-    let stats = StatCacheV3 {}
+    let include_tests = if is_cdylib_profile { inv.read_only_store } else { qv2_wants_tests(cmd, inv.read_only_store) }
+    let oracle = blood.drive.admit.OracleMode.from_cache(request.mode)
+    let policy = if inv.read_only_store { blood.drive.admit.AdmitPolicy.frozen_with(oracle) }
+        else { blood.drive.admit.AdmitPolicy.ephemeral(oracle) }
+    // Read `sources.stat` without writing it (neither `Frozen` nor `Ephemeral` holds a `WriteCap`).
+    let loaded_stats = admit_load_stats(mut disk, request.cache_dir, root, policy)
+    let reuse = loaded_stats.reuse
+    let stats = move loaded_stats.cache
     // Mirror `qv2_run` (`session/execute.blood`): bracket pre/post discovery manifest hashes so a
     // concurrent manifest edit yields `None` and fails closed as frozen drift on projection.
-    let discovered = match checkout_discover_with_manifest(mut disk, root, mut stats, false, include_tests, inv.frozen && is_cdylib_profile) {
-        Result.Ok(value) => value
-        Result.Err(error) => return Result<Qv2Read, blood.diag.Rendered>.Err(qv2_host_refused(HostRefusal { text: error, reason: .Workspace }, fmt, 1u8))
+    let (manifest_hash, program) = match move program_override {
+        .Some(prog) => (Option<blood.Hash>.None, prog)
+        .None => match checkout_discover_with_manifest(mut disk, root, mut stats, reuse, include_tests, inv.read_only_store && is_cdylib_profile) {
+            .Ok(value) => (value.manifest, value.program)
+            .Err(error) => return .Err(.Fatal(qv2_host_refused(HostRefusal { text: error, reason: .Workspace }, fmt, 1u8)))
+        }
     }
-    let manifest_hash = discovered.manifest
-    let program = move discovered.program
     let takes_tests = !is_cdylib_profile && blood.drive_core.load_purpose_takes_tests(program.purpose)
     if lib.mount(mut program) is .Some(reason) {
-        return Result<Qv2Read, blood.diag.Rendered>.Err(qv2_host_refused(HostRefusal { text: reason, reason: .Workspace }, fmt, 1u8))
+        return .Err(.Fatal(qv2_host_refused(HostRefusal { text: reason, reason: .Workspace }, fmt, 1u8)))
+    }
+    if reuse && roots is Qv2Roots.Cdylib { target } {
+        if admit_reload_root_manifest(mut disk, root, mut program, target, true) is .Err(text) {
+            return .Err(.Fatal(qv2_host_refused(HostRefusal { text, reason: .Workspace }, fmt, 1u8)))
+        }
     }
     if lib.paths.len() != 0 { request.upstream = .Some(lib.key) }
-    let capture = query_v2_capture(mut disk, root, program, mut stats, false)
-    let policy = if inv.frozen { blood.drive.admit.AdmitPolicy.frozen() }
-        else { blood.drive.admit.AdmitPolicy.ephemeral(blood.drive.admit.OracleMode.from_cache(request.mode)) }
+    // Injected captures add a new package (so `checkout_edit` cannot keep the sealed layout), and
+    // frozen `--cdylib` profiles project back onto the ordinary snapshot; read full texts for both
+    // to avoid an omitted capture followed by an immediate full re-capture.
+    let reuse_capture = reuse && inject is .None && !(inv.read_only_store && is_cdylib_profile)
+    let capture = query_v2_capture_profiled(mut disk, root, program, mut stats, reuse_capture, mut prof)
     let store_dir = k2_store_dir(inv.db)
     // `--frozen` answers from the accepted K2 head alone: refuse a missing head before creating
     // anything, and validate the original capture against any `BranchGreen` seal or staged
@@ -375,13 +449,13 @@ pub fn qv2_b2b_prepare_at(
     let frozen_owner: Option<blood.store_v2.Session> = if policy.is_frozen() {
         let opened = match admit_open_frozen(store_dir, blood.query.K2_WRITER, inv.branch) {
             .Ok(value) => value
-            .Err(err) => return Result<Qv2Read, blood.diag.Rendered>.Err(qv2_b2b_open_err(err, fmt))
+            .Err(err) => return .Err(.Fatal(qv2_b2b_open_err(err, fmt)))
         }
         if capture.faults.len() == 0 {
             let fq = request.clone()
             qv2_pkg_parameters(program.names, capture.delta.pkgs, lib.packages, mut fq)
             if admit_reject_frozen_drift(policy, 0u64, inv.db, opened, lib, capture, program, fq, cmd, root) {
-                return Result<Qv2Read, blood.diag.Rendered>.Err(qv2_host_refused(HostRefusal { text: FROZEN_DRIFT_MESSAGE }, fmt, 1u8))
+                return .Err(.Fatal(qv2_host_refused(HostRefusal { text: FROZEN_DRIFT_MESSAGE }, fmt, 1u8)))
             }
         }
         Option<blood.store_v2.Session>.Some(move opened)
@@ -391,7 +465,7 @@ pub fn qv2_b2b_prepare_at(
         // package owns, and only a named package carries its caps and entry allowance.
         let taken = program.names.contains(add.pkg.id) || (for name in program.names.values_view() { if name == add.pkg.root { break true } } else { false })
         if taken {
-            return Result<Qv2Read, blood.diag.Rendered>.Err(qv2_host_refused(HostRefusal { text: "package '${add.pkg.root}' is reserved for a generated driver", reason: .Workspace }, fmt, 1u8))
+            return .Err(.Fatal(qv2_host_refused(HostRefusal { text: "package '${add.pkg.root}' is reserved for a generated driver", reason: .Workspace }, fmt, 1u8)))
         }
         program.names.insert(add.pkg.id, add.pkg.root.clone())
         capture.delta.ops.push(blood.ingest.DeltaOp.Upsert { unit: blood.ingest.SourceUnit { path: add.path.clone(), batch: add.batch.clone(), text: add.text.clone() } })
@@ -399,31 +473,25 @@ pub fn qv2_b2b_prepare_at(
         capture.digests.push(blood.query.as_digest(blood.ingest.source_digest(add.text)))
         capture.delta.pkgs.push(add.pkg.clone())
     }
-    let observed = Map.new<str, blood_core.ContentDigest>()
-    for i in 0..capture.digests.len() {
-        if i < capture.delta.ops.len() && capture.delta.ops[i] is .Upsert { unit } { observed.insert_str_view(unit.path, capture.digests[i]) }
-    }
-    for i in 0..capture.delta.ops.len() {
-        if capture.delta.ops[i] is .Upsert { unit } {
-            let Option.Some(text) = qv2_override_text(overrides.view_of(), unit.path) else { continue }
-            if i < capture.digests.len() { capture.digests[i] = blood.query.as_digest(blood.ingest.source_digest(text)) }
-            capture.delta.ops[i] = .Upsert { unit: blood.ingest.SourceUnit { path: unit.path.clone(), batch: unit.batch.clone(), text, default_ns: unit.default_ns.clone() } }
-        }
-    }
+    let observed = prepare_observed_digests(capture)
+    prepare_apply_overrides(mut capture, overrides.view_of())
     // An injected capture is checked against the tree its plan read: the injection is this verb's
     // own input, but every other byte must be the one the frozen discovery already accepted.
     let drifted = match inject {
-        Option.Some(add) => inv.frozen && !qv2_b2b_same_tree(add.held, observed, add.path)
+        Option.Some(add) => inv.read_only_store && !qv2_b2b_same_tree(add.held, observed, add.path)
         Option.None => false
     }
     if drifted {
-        return Result<Qv2Read, blood.diag.Rendered>.Err(qv2_host_refused(HostRefusal { text: FROZEN_DRIFT_MESSAGE }, fmt, 1u8))
+        return .Err(.Fatal(qv2_host_refused(HostRefusal { text: FROZEN_DRIFT_MESSAGE }, fmt, 1u8)))
     }
     let owner = match move frozen_owner {
         Option.Some(value) => value
-        Option.None => match admit_open_store(mut disk, policy, .Some(inv.db.clone()), store_dir, blood.query.K2_WRITER, inv.branch, .CreateIfMissing, inv.verb) {
+        Option.None => match (match head_mode {
+            .RequireExisting => admit_open_frozen(store_dir, blood.query.K2_WRITER, inv.branch)
+            .CreateIfMissing => admit_open_store(mut disk, policy, .Some(inv.db.clone()), store_dir, blood.query.K2_WRITER, inv.branch, .CreateIfMissing, inv.verb)
+        }) {
             .Ok(value) => value
-            .Err(err) => return Result<Qv2Read, blood.diag.Rendered>.Err(qv2_b2b_open_err(err, fmt))
+            .Err(err) => return .Err(.Fatal(qv2_b2b_open_err(err, fmt)))
         }
     }
     let pre_edit_pin = blood.query.CacheStamp.of(owner)
@@ -431,23 +499,55 @@ pub fn qv2_b2b_prepare_at(
     request.workers = ingest_workers()
     qv2_pkg_parameters(program.names, capture.delta.pkgs, lib.packages, mut request)
     if capture.faults.len() > 0 {
-        return Result<Qv2Read, blood.diag.Rendered>.Err(qv2_refusal(.Rejected(capture.faults.clone()), owner.owner(), capture, request, fmt, inv.errors))
+        return .Err(.Fatal(qv2_refusal(.Rejected(capture.faults.clone()), owner.owner(), capture, request, fmt, inv.errors)))
     }
     let sites = ImportSites {}
     let decls: Vec<V2Decl> = []
     let workers = request.workers
-    let patch = if cmd is .Bench { .. } {
-        lib.overlay(
+    let patch: Option<Vec<blood_core.EditOp>> = .None
+    let staged_ix: Option<CheckoutIndex> = .None
+    let changed = Set.new<str>()
+    let fallback = blood.drive_core.QueryFallback.NoFallback
+    // `demand = .Source` skips `checkout_edit_finish`'s `.Check`-only subset/lazy paths, so every
+    // `.Patch` already returns the full declaration table with `registry_is_subset == false`.
+    match admit_checkout_edit_or_recapture(
+        mut disk, root, mut owner, cmd, request, program, lib, std_cache, .Source, .Disabled,
+        reuse_capture, mut stats, mut capture, mut staged_ix, mut changed, mut prof, mut fallback,
+        mut decls, mut sites,
+    ) {
+        .Patch { ops, .. } => { patch = .Some(move ops) }
+        .Rejected(faults) => {
+            let rendered = qv2_refusal(enrich_migration_hints(disk, .Rejected(move faults)), owner.owner(), capture, request, fmt, inv.errors)
+            return .Err(.StageRejected { rendered, observed })
+        }
+        .CaptureFaults => {
+            return .Err(.Fatal(qv2_refusal(.Rejected(capture.faults.clone()), owner.owner(), capture, request, fmt, inv.errors)))
+        }
+        .Miss { recaptured } => {
+            if recaptured {
+                if policy.is_frozen() && admit_reject_frozen_drift(policy, 0u64, inv.db, owner, lib, capture, program, request, cmd, root) {
+                    return .Err(.Fatal(qv2_host_refused(HostRefusal { text: FROZEN_DRIFT_MESSAGE }, fmt, 1u8)))
+                }
+                observed = prepare_observed_digests(capture)
+                prepare_apply_overrides(mut capture, overrides.view_of())
+            }
+        }
+    }
+    if patch is .None {
+        // `QueryStd.overlay` owns which `Command` variants are eligible (`.Check`, `.Bench`, etc.).
+        patch = lib.overlay(
             mut disk, root, std_cache, cmd, mut owner, capture.delta,
             workers, program.names, mut decls, mut sites, capture.test_paths,
         )
-    } else {
-        Option<Vec<blood_core.EditOp>>.None
     }
     let imported = match move patch {
         .Some(edits) => edits
         .None => {
+            sites = ImportSites {}
+            decls = []
             lib.load(mut disk, std_cache)?
+            let full_t0 = qv2_sub_begin(prof)
+            defer { qv2_sub_end(mut prof, blood.drive_core.ProfileStage.FallbackFullStage, full_t0) }
             try {
                 import_query_edits(
                     mut owner, lib, capture.delta, .WhenClean, [], workers,
@@ -455,10 +555,12 @@ pub fn qv2_b2b_prepare_at(
                 )?
             } catch {
                 fault => {
+                    let is_rejected = fault is .Rejected
                     let err = qv2_refusal(
-                        fault, owner.owner(), capture, request, fmt, inv.errors,
+                        enrich_migration_hints(disk, move fault), owner.owner(), capture, request, fmt, inv.errors,
                     )
-                    return .Err(err)
+                    if is_rejected { return .Err(.StageRejected { rendered: err, observed }) }
+                    return .Err(.Fatal(err))
                 }
             }
         }
@@ -468,18 +570,18 @@ pub fn qv2_b2b_prepare_at(
     // not hold. A generated driver or a fix's private edit is this verb's own input, never the
     // checkout's, and the evaluation that preceded it already held the checkout to the head.
     if policy.is_frozen() && inject is .None && overrides.len() == 0 && records != 0 {
-        return Result<Qv2Read, blood.diag.Rendered>.Err(qv2_host_refused(HostRefusal { text: FROZEN_DRIFT_MESSAGE }, fmt, 1u8))
+        return .Err(.Fatal(qv2_host_refused(HostRefusal { text: FROZEN_DRIFT_MESSAGE }, fmt, 1u8)))
     }
     // Mirror `qv2_run` (`session/execute.blood`): after frozen drift validation succeeds against the full
     // test-bearing head, project `--cdylib` back onto the ordinary snapshot so neither `.Test`
     // `@export` roots nor `.Test`-only helpers are visible to the library graph.
     let allow_staged = true
-    if inv.frozen && is_cdylib_profile && program.purpose is .Test {
+    if inv.read_only_store && is_cdylib_profile && program.purpose is .Test {
         let proj_span = blood.drive_core.start_span(mut prof, .Prepare)
         let projected = qv2_project_frozen_ordinary(mut disk, root, blood.ingest.CommitRule.WhenClean, workers, std_cache, fmt, mut lib, mut owner, program, manifest_hash, capture, request, mut prof, mut proj_span, inv.errors)?
         let _ = blood.drive_core.finish_span(mut prof, proj_span)
         match move projected {
-            .Err(rendered) => return .Err(rendered)
+            .Err(rendered) => return .Err(.Fatal(rendered))
             .Ok(.Some(ord)) => {
                 program = move ord.program
                 capture = move ord.capture
@@ -499,19 +601,22 @@ pub fn qv2_b2b_prepare_at(
     let prefix = move sites.library.prefix
     sites.library.prefix = .None
     let _ = try { blood.query.ingest_mounted(mut owner, move imported, move prefix)? } catch {
-        fault => return Result<Qv2Read, blood.diag.Rendered>.Err(qv2_b2b_qfault(fault, fmt))
+        fault => return .Err(.Fatal(qv2_b2b_qfault(fault, fmt)))
     }
-    let entries = try { qv2_entries(mut owner)? } catch { fault => return Result<Qv2Read, blood.diag.Rendered>.Err(qv2_b2b_qfault(fault, fmt)) }
-    let triple = match qv2_b2b_close_target(mut owner, sites, decls.view_of(), mut request, fmt) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if !(cmd is .Bench { .. }) && sites.library.records() != 0 {
+        decls = k2_prepared_decls(mut owner, request.cache_dir, move decls, sites)
+    }
+    let entries = try { qv2_entries(mut owner)? } catch { fault => return .Err(.Fatal(qv2_b2b_qfault(fault, fmt))) }
+    let triple = match qv2_b2b_close_target(mut owner, sites, decls.view_of(), mut request, fmt) { .Ok(v) => v, .Err(e) => return .Err(.Fatal(e)) }
     let injected = match inject { .Some(add) => add.path.clone(), .None => "" }
     let selected = match roots {
         Qv2Roots.Cdylib { target: tgt } => match qv2_b2b_cdylib_roots(mut disk, root, mut owner, mut request, decls, program, tgt, fmt, takes_tests) {
             Result.Ok(value) => value
-            Result.Err(error) => return Result<Qv2Read, blood.diag.Rendered>.Err(error)
+            Result.Err(error) => return .Err(.Fatal(error))
         }
         other => match qv2_b2b_roots(mut disk, root, mut owner, mut request, other, decls.view_of(), injected, fmt, takes_tests) {
             Result.Ok(value) => value
-            Result.Err(error) => return Result<Qv2Read, blood.diag.Rendered>.Err(error)
+            Result.Err(error) => return .Err(.Fatal(error))
         }
     }
     let staged_edit = allow_staged
@@ -529,17 +634,17 @@ pub fn qv2_b2b_prepare_at(
         Result.Ok(value) => value
         Result.Err(error) => {
             let _ = blood.drive_core.finish_span(mut prof, dispatch)
-            return Result<Qv2Read, blood.diag.Rendered>.Err(qv2_b2b_qfault(error, fmt))
+            return .Err(.Fatal(qv2_b2b_qfault(error, fmt)))
         }
     }
     let engine = cs.result.stats
     let _ = blood.drive_core.finish_span_excluding(mut prof, dispatch, engine.wave_ns + engine.commit_ns + engine.install_ns)
     qv2_profile_result(mut prof, engine)
     if engine.library_changed { qv2_record_fallback(mut prof, .LibraryChanged) }
-    else if inv.frozen && engine.rebuilds != 0 { qv2_record_fallback(mut prof, .ReadonlyWorkspace) }
-    Result<Qv2Read, blood.diag.Rendered>.Ok { value: Qv2Read {
+    else if inv.read_only_store && engine.rebuilds != 0 { qv2_record_fallback(mut prof, .ReadonlyWorkspace) }
+    .Ok(Qv2Read {
         cs, sites, decls, program, request, roots: selected, entries, observed, mounted_std: lib.paths.len() != 0, root: root.clone(), db: inv.db.clone(), target: triple, records
-    } }
+    })
 }
 
 /// `blood lint`'s read, after the workspace check before it has accepted this checkout:
@@ -607,7 +712,7 @@ pub fn qv2_b2b_prepare_lint(
     let _ = blood.drive_core.advance_excluding(mut prof, mut phase, .Prepare, engine.wave_ns + engine.commit_ns + engine.install_ns)
     qv2_profile_result(mut prof, engine)
     if engine.library_changed { qv2_record_fallback(mut prof, .LibraryChanged) }
-    else if inv.frozen && engine.rebuilds != 0 { qv2_record_fallback(mut prof, .ReadonlyWorkspace) }
+    else if inv.read_only_store && engine.rebuilds != 0 { qv2_record_fallback(mut prof, .ReadonlyWorkspace) }
     Result<Option<Qv2Read>, blood.diag.Rendered>.Ok { value: Option.Some { value: Qv2Read {
         cs, sites, decls, program, request, roots: [], entries, observed, mounted_std: lib.paths.len() != 0, root: root.clone(), db: inv.db.clone(), target: triple, records: edits_len
     } } }
@@ -961,7 +1066,7 @@ priv fn qv2_b2b_prepare_lint_scoped_with(
         if p.len() == 0 {
             if !is_scoped { return Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered>.Ok((Qv2LintPrep.Fallback, cfg_out)) }
             let answer = blood.diag.render_lint_with_contexts(blood.lint.LintReport.empty(), Map.new(), fmt)
-            if !inv.frozen && exact_seal && (owner.current_on_disk() ?? false) && cache_key is Option.Some(k) { lint_cache_write(inv.db, k, answer) }
+            if !inv.read_only_store && exact_seal && (owner.current_on_disk() ?? false) && cache_key is Option.Some(k) { lint_cache_write(inv.db, k, answer) }
             return Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered>.Ok((Qv2LintPrep.Done(answer), cfg_out))
         }
         move p
@@ -1109,7 +1214,7 @@ priv fn qv2_b2b_prepare_lint_scoped_with(
     let _ = blood.drive_core.advance_excluding(mut prof, mut phase, .Select, nested)
     qv2_profile_result(mut prof, engine)
     if engine.library_changed { qv2_record_fallback(mut prof, .LibraryChanged) }
-    else if inv.frozen && engine.rebuilds != 0 { qv2_record_fallback(mut prof, .ReadonlyWorkspace) }
+    else if inv.read_only_store && engine.rebuilds != 0 { qv2_record_fallback(mut prof, .ReadonlyWorkspace) }
     Result<(Qv2LintPrep, Option<blood.lint.LintConfig>), blood.diag.Rendered>.Ok((Qv2LintPrep.Ready {
         read: Qv2Read {
             cs, sites, decls, program, request, roots: [], entries, observed, mounted_std, root: root.clone(), db: inv.db.clone(), target: triple, records: edits_len, wiring: precomputed_wiring

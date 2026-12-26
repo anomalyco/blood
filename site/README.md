@@ -89,7 +89,8 @@ set -eu
 rev=${REV:-HEAD}
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-git -C .. archive -- "$rev" std pkg/verify pkg/abi pkg/ui pkg/audio tools/ui-preview > "$stage/source.tar"
+git -C .. archive -- "$rev" std pkg/verify pkg/abi pkg/color pkg/gpu pkg/motion pkg/ui \
+  pkg/audio tools/ui-preview > "$stage/source.tar"
 tar -xf "$stage/source.tar" -C "$stage"
 rm "$stage/source.tar"
 mkdir -p "$stage/pkg/preview" ./wasm-bin
@@ -115,10 +116,13 @@ Package {
 EOF
   # Qualify the message type in the generic preview exports. Leave the app intact.
   sed 's/\bMsg\b/ui.beat.Msg/g' tools/ui-preview/frame.blood >pkg/preview/frame.blood
-  printf '%s\n' 'Workspace { members: ["std", "pkg/verify", "pkg/abi", "pkg/ui", "pkg/ui/tokens", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/web", "pkg/audio", "pkg/audio/sfx", "pkg/preview"] }' >workspace.blood
+  printf 'Workspace { members: [%s, %s, %s] }\n' \
+    '"std", "pkg/verify", "pkg/abi", "pkg/color", "pkg/gpu", "pkg/motion", "pkg/ui"' \
+    '"pkg/ui/tokens", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan"' \
+    '"pkg/ui/web", "pkg/audio", "pkg/audio/sfx", "pkg/preview"' >workspace.blood
   blood load --stage-only .
-  blood --frozen check pkg/preview/Ui.blood pkg/preview/BeatSound.blood pkg/preview/frame.blood
-  blood --frozen build preview --cdylib --target wasm32-unknown-unknown -o beat.wasm
+  blood --read-only-store check pkg/preview/Ui.blood pkg/preview/BeatSound.blood pkg/preview/frame.blood
+  blood --read-only-store build preview --cdylib --target wasm32-unknown-unknown -o beat.wasm
 )
 cp "$stage/beat.wasm" ./wasm-bin/beat-ui.wasm
 ```

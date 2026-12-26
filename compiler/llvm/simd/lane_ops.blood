@@ -171,35 +171,98 @@ priv fn emit_wasm_f16_to_f32_vec(
     prev
 }
 
+/// Returns the scalar source register of a same-block `BirOp.LaneSplat` defining `reg` when its
+/// type matches `ctx.parts.scalar` and it has a bound SSA name.
+priv fn lane_splat_scalar_src(ctx: LaneOpCtx, mut fe: FnEmitter, reg: u32) -> Option<u32> {
+    let f = ctx.c.f
+    let pos = lane_prior_def_cached(f, mut fe.lane_defs, fe.at, reg)?
+    let .LaneSplat { dst, src, .. } = f.blocks[pos.block.to_u64()].insts[pos.index].op else {
+        return .None
+    }
+    if dst != reg { return .None }
+    let si = src.to_u64()
+    if si >= fe.frame.regs.len() || fe.frame.regs[si].len() == 0 { return .None }
+    if si >= f.reg_types.len() { return .None }
+    let sty = f.reg_types[si].to_u64()
+    if sty >= ctx.m.types.len() { return .None }
+    let .Scalar { scalar } = ctx.m.types[sty] else { return .None }
+    if scalar != ctx.parts.scalar { return .None }
+    // Continuation-split suspend sites clear `fe.lane_defs` via `lane_defs_reset_after`, so `pos`
+    // is guaranteed to live in the same resume-free LLVM segment as `fe.at`.
+    .Some(src)
+}
+
+/// Emits `fma(splat(a), splat(b), splat(c))` as one scalar `@llvm.fma.{f32,f64}` call followed by
+/// a splat into `%lfma_<n>`, preserving single-rounding IEEE-754 semantics while letting older
+/// LLVM releases (Clang 16-18) simplify `.lane(0)` and vectorize surrounding scalar loops.
+priv fn emit_lane_fma_splat(
+    mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, n: u64, sa: u32, sb: u32, sc: u32,
+) {
+    let suf = scalar_spelling(ctx.parts.scalar)
+    let name = "llvm.fma.$suf"
+    let decl = "declare ${ctx.t} @$name(${ctx.t}, ${ctx.t}, ${ctx.t}) nounwind readnone"
+    fe.traps.sites.push(c_decl(name, decl))
+    let av = reg_ssa(fe, sa)
+    let bv = reg_ssa(fe, sb)
+    let cv = reg_ssa(fe, sc)
+    let ws = "${ctx.w}"
+    emit_ir3(mut out, fe, "  %lfma_s_~n = call ~0 @~1(~0 ~2", n, ctx.t, name, av)
+    emit_ir3(mut out, fe, ", ~0 ~1, ~0 ~2)\n", n, ctx.t, bv, cv)
+    emit_ir2(
+        mut out, fe, "  %lfma_i_~n = insertelement ~0 poison, ~1 %lfma_s_~n, i32 0\n",
+        n, ctx.vt, ctx.t,
+    )
+    emit_ir2(
+        mut out, fe,
+        "  %lfma_~n = shufflevector ~0 %lfma_i_~n, ~0 poison, <~1 x i32> zeroinitializer\n",
+        n, ctx.vt, ws,
+    )
+}
+
 priv fn emit_lane_fma(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, dst: Option<u32>, args: Vec<u32>) fails { BodyGap } {
     let Option.Some(d) = dst else { fail BodyGap { reason: "lane fma missing dst" } }
+    if args.len() != 3 { fail BodyGap { reason: "lane fma args" } }
     let n = fresh_tmp(mut fe)
-    let av = load_lane_value(mut out, mut fe, ctx.c.f, args[0], ctx.vt, ctx.al)
-    let bv = load_lane_value(mut out, mut fe, ctx.c.f, args[1], ctx.vt, ctx.al)
-    let cv = load_lane_value(mut out, mut fe, ctx.c.f, args[2], ctx.vt, ctx.al)
-    if target_is_wasm(ctx.c.target) && ctx.parts.scalar is .F16 {
-        // Widen f16 -> f32 -> f64 (lossless) and round once via f64 -> f16 (__truncdfhf2):
-        // LLVM 21 promotes @llvm.fma.vNf16 through f32, which double-rounds (e.g.
-        // 0x3c01 * 0x3e00 + 0x8001 -> 0x3e02 instead of 0x3e01); LLVM 23 already lowers
-        // it through f64 the same way. In f64, every binary16 triple's fmul+fadd rounds once to
-        // f16; push_lane_op_decls declares @__extendhfsf2 for wasm targets (including Generic).
-        let vtf = lane_ty_text("<", ">", "float", ctx.parts.width)
-        let vtd = lane_ty_text("<", ">", "double", ctx.parts.width)
-        let af = emit_wasm_f16_to_f32_vec(mut out, fe, ctx, n, "a", av)
-        let bf = emit_wasm_f16_to_f32_vec(mut out, fe, ctx, n, "b", bv)
-        let cf = emit_wasm_f16_to_f32_vec(mut out, fe, ctx, n, "c", cv)
-        emit_ir3(mut out, fe, "  %lfma_ad_~n = fpext ~0 ~1 to ~2\n", n, vtf, af, vtd)
-        emit_ir3(mut out, fe, "  %lfma_bd_~n = fpext ~0 ~1 to ~2\n", n, vtf, bf, vtd)
-        emit_ir3(mut out, fe, "  %lfma_cd_~n = fpext ~0 ~1 to ~2\n", n, vtf, cf, vtd)
-        emit_ir1(mut out, fe, "  %lfma_pd_~n = fmul ~0 %lfma_ad_~n, %lfma_bd_~n\n", n, vtd)
-        emit_ir1(mut out, fe, "  %lfma_sd_~n = fadd ~0 %lfma_pd_~n, %lfma_cd_~n\n", n, vtd)
-        emit_ir2(mut out, fe, "  %lfma_~n = fptrunc ~0 %lfma_sd_~n to ~1\n", n, vtd, ctx.vt)
+    let splat_srcs: Option<(u32, u32, u32)> = if ctx.parts.scalar is .F32 | .F64 {
+        match (
+            lane_splat_scalar_src(ctx, mut fe, args[0]),
+            lane_splat_scalar_src(ctx, mut fe, args[1]),
+            lane_splat_scalar_src(ctx, mut fe, args[2]),
+        ) {
+            (.Some(sa), .Some(sb), .Some(sc)) => .Some((sa, sb, sc))
+            _ => .None
+        }
+    } else { .None }
+    if splat_srcs is .Some((sa, sb, sc)) {
+        emit_lane_fma_splat(mut out, mut fe, ctx, n, sa, sb, sc)
     } else {
-        // Emit @llvm.fma on every other target/type (including wasm32 f32/f64):
-        // llvm_wasm_rt supplies exact fma/fmaf for both freestanding and WASI links.
-        let suf = "v${ctx.w}${scalar_spelling(ctx.parts.scalar)}"
-        emit_ir3(mut out, fe, "  %lfma_~n = call ~0 @llvm.fma.~1(~0 ~2", n, ctx.vt, suf, av)
-        emit_ir3(mut out, fe, ", ~0 ~1, ~0 ~2)\n", n, ctx.vt, bv, cv)
+        let av = load_lane_value(mut out, mut fe, ctx.c.f, args[0], ctx.vt, ctx.al)
+        let bv = load_lane_value(mut out, mut fe, ctx.c.f, args[1], ctx.vt, ctx.al)
+        let cv = load_lane_value(mut out, mut fe, ctx.c.f, args[2], ctx.vt, ctx.al)
+        if target_is_wasm(ctx.c.target) && ctx.parts.scalar is .F16 {
+            // Widen f16 -> f32 -> f64 (lossless) and round once via f64 -> f16 (__truncdfhf2):
+            // LLVM 21 promotes @llvm.fma.vNf16 through f32, which double-rounds (e.g.
+            // 0x3c01 * 0x3e00 + 0x8001 -> 0x3e02 instead of 0x3e01); LLVM 23 already lowers
+            // it through f64 the same way. In f64, every binary16 triple's fmul+fadd rounds once
+            // to f16; push_lane_op_decls declares @__extendhfsf2 for wasm targets.
+            let vtf = lane_ty_text("<", ">", "float", ctx.parts.width)
+            let vtd = lane_ty_text("<", ">", "double", ctx.parts.width)
+            let af = emit_wasm_f16_to_f32_vec(mut out, fe, ctx, n, "a", av)
+            let bf = emit_wasm_f16_to_f32_vec(mut out, fe, ctx, n, "b", bv)
+            let cf = emit_wasm_f16_to_f32_vec(mut out, fe, ctx, n, "c", cv)
+            emit_ir3(mut out, fe, "  %lfma_ad_~n = fpext ~0 ~1 to ~2\n", n, vtf, af, vtd)
+            emit_ir3(mut out, fe, "  %lfma_bd_~n = fpext ~0 ~1 to ~2\n", n, vtf, bf, vtd)
+            emit_ir3(mut out, fe, "  %lfma_cd_~n = fpext ~0 ~1 to ~2\n", n, vtf, cf, vtd)
+            emit_ir1(mut out, fe, "  %lfma_pd_~n = fmul ~0 %lfma_ad_~n, %lfma_bd_~n\n", n, vtd)
+            emit_ir1(mut out, fe, "  %lfma_sd_~n = fadd ~0 %lfma_pd_~n, %lfma_cd_~n\n", n, vtd)
+            emit_ir2(mut out, fe, "  %lfma_~n = fptrunc ~0 %lfma_sd_~n to ~1\n", n, vtd, ctx.vt)
+        } else {
+            // Emit @llvm.fma on every other target/type (including wasm32 f32/f64):
+            // llvm_wasm_rt supplies exact fma/fmaf for both freestanding and WASI links.
+            let suf = "v${ctx.w}${scalar_spelling(ctx.parts.scalar)}"
+            emit_ir3(mut out, fe, "  %lfma_~n = call ~0 @llvm.fma.~1(~0 ~2", n, ctx.vt, suf, av)
+            emit_ir3(mut out, fe, ", ~0 ~1, ~0 ~2)\n", n, ctx.vt, bv, cv)
+        }
     }
     let res = if fe.monotonic_contracts && ctx.parts.float { emit_canon_nan_vec(mut out, mut fe, ctx.parts.scalar, ctx.parts.width, "%lfma_$n") } else { "%lfma_$n" }
     bind_lane_vec(mut out, fe, d, ctx.vt, res, ctx.al)
@@ -764,9 +827,9 @@ priv fn push_lane_op_decls(m: BirModule, target: LlvmTarget, isa: SimdIsa, dotpr
         LaneOpKind.Movemask => if (isa is SimdIsa.Neon || isa is SimdIsa.NeonCrypto) && (w == 16 || w == 32 || w == 64) {
             set.push(c_decl("llvm.aarch64.neon.addp.v16i8", "declare <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8>, <16 x i8>) nounwind readnone"))
             if w == 16 {
-                set.push(c_decl("llvm.cttz.i64", "declare i64 @llvm.cttz.i64(i64, i1 immarg) nounwind readnone"))
-                set.push(c_decl("llvm.ctlz.i64", "declare i64 @llvm.ctlz.i64(i64, i1 immarg) nounwind readnone"))
-                set.push(c_decl("llvm.ctpop.i64", "declare i64 @llvm.ctpop.i64(i64) nounwind readnone"))
+                push_unary_intrinsic(mut set, .U64, .TrailingZeros)
+                push_unary_intrinsic(mut set, .U64, .LeadingZeros)
+                push_unary_intrinsic(mut set, .U64, .PopCount)
             }
         } else if isa is SimdIsa.WasmSimd128 && (w == 16 || w == 32 || w == 64) {
             set.push(c_decl("llvm.wasm.bitmask.v16i8", "declare i32 @llvm.wasm.bitmask.v16i8(<16 x i8>) nounwind readnone"))
