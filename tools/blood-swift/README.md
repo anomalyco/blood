@@ -6,8 +6,8 @@ built by Apple's own `xcodebuild`. Nothing in the generated API is hand-written 
 schema names the surface, the compiler's header proves the ABI, and the generator emits both.
 
 This directory is an **opt-in workspace**, not a root-workspace member. The compiler resolves
-`std` from a workspace member, so build the tool from a disposable checkout layout that keeps
-`std` beside it:
+`std` and `pkg/abi` from workspace members, so build the tool from a disposable checkout layout
+that keeps `std` and `pkg/abi` beside it:
 
 ```sh
 ROOT=/path/to/fresh/blood-checkout
