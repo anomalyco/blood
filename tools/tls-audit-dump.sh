@@ -545,7 +545,7 @@ printf 'tls-audit-dump: staging %s (%s) into %s\n' "$harness" "$entry" "$out_dir
 
 (
     cd "$ws_dir"
-    unset BLOOD_LTO BLOOD_PGO BLOOD_OPT BLOOD_CPU BLOOD_CC
+    unset BLOOD_LTO BLOOD_NO_LTO BLOOD_PGO_GENERATE BLOOD_PGO_USE BLOOD_CPU BLOOD_CC
     export BLOOD_STD_STORE=0
     export BLOOD_OBJ_CACHE=0
     export BLOOD_DB="$db_dir"
