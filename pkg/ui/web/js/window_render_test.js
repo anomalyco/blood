@@ -5804,18 +5804,27 @@ function makeMockWindow() {
     assert.equal(s4.getAttribute('aria-expanded'), null)
     assert.equal(s4.ariaPressed, undefined)
     assert.equal(i2.readOnly, false)
+    assert.equal(i2.placeholder, 'Search')
     assert.equal(b1.readOnly, false)
+    assert.equal('placeholder' in b1, false)
 
-    // READ_ONLY sets native readOnly on inputs without disabling them, and never touches buttons.
+    // READ_ONLY sets native readOnly on inputs without disabling them, clears placeholder,
+    // and never touches buttons. Disabled editable inputs keep their label placeholder.
     sync(frame([
       btn(1n, A11Y_FLAG.readOnly, 'Menu'),
       inp(2n, A11Y_FLAG.readOnly, 'Locked'),
+      inp(5n, A11Y_FLAG.disabled, 'Muted'),
+      inp(6n, 0, undefined),
     ], 0n), false)
-    const [rb1, ri2] = access.children
+    const [rb1, ri2, di5, ui6] = access.children
     assert.equal(rb1.readOnly, false)
     assert.equal(rb1.disabled, false)
     assert.equal(ri2.readOnly, true)
+    assert.equal(ri2.placeholder, '')
+    assert.equal(ri2.ariaLabel, 'Locked')
     assert.equal(ri2.disabled, false)
+    assert.equal(di5.placeholder, 'Muted')
+    assert.equal(ui6.placeholder, '')
     // Focusing, selecting, or issuing edit events on a readOnly input emits no EDIT_OP and keeps native selection.
     roCommits.length = 0
     sync(frame([inp(2n, A11Y_FLAG.readOnly, 'Locked', 'hello')], 0n), false)
@@ -5839,6 +5848,7 @@ function makeMockWindow() {
     // Locking mid-composition immediately reverts provisional text and discards late compositionend even after unlock.
     sync(frame([inp(2n, 0, 'Unlocked', 'hello')], 2n), false)
     assert.equal(roInp.readOnly, false)
+    assert.equal(roInp.placeholder, 'Unlocked')
     roInp.oncompositionstart()
     roInp.value = 'hello-ime'
     sync(frame([inp(2n, A11Y_FLAG.readOnly, 'Locked', 'hello')], 2n), false)
