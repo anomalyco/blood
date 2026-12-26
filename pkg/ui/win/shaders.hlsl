@@ -336,8 +336,9 @@ float4 quad_fs(QuadVOut inp) : SV_Target0 {
         }
         float4 col = fill * fill_cov;
         if (lit.z > 0.0005) {
-            float ny = saturate((inp.pt.y - q.rect.y) / max(q.rect.w, 1.0));
-            float sheen = exp(-ny * 5.2) * lit.z * fill_cov;
+            // Cap the e-fold in points so a tall sheet is lit no deeper than a button.
+            float wash_span = min(max(q.rect.w, 1.0) / 5.2, 6.0);
+            float sheen = exp(-max(inp.pt.y - q.rect.y, 0.0) / wash_span) * lit.z * fill_cov;
             col = float4(col.rgb + hi * sheen, saturate(col.a + sheen * 0.4));
         }
         if (rim.z > 0.0005) {
@@ -382,6 +383,8 @@ float4 quad_fs(QuadVOut inp) : SV_Target0 {
         if (gcol.a <= 0.0005) { discard; }
         return float4(ign_dither_srgb(inp.pos.xy, gcol), gcol.a);
     }
+    // Discard unknown/custom quad kinds instead of interpreting packed params as a plain rect.
+    if (q.kind != 0u) { discard; }
     // 1. Wallace analytical Gaussian box shadow.
     float4 out_col = float4(0.0, 0.0, 0.0, 0.0);
     float4 shadow = unpack_f16x4(q.shadow);
@@ -850,4 +853,26 @@ float4 image_fs(ImageVOut inp) : SV_Target0 {
     float4 out_col = premul * unpack_f16x4(m.tint) * clip_cov;
     if (out_col.a <= 0.0005) { discard; }
     return out_col;
+}
+
+// -----------------------------------------------------------------------------
+// DirectComposition presentation resolve (linear-premul sRGB -> gamma-premul UNORM)
+// -----------------------------------------------------------------------------
+
+float4 dcomp_vs(uint vid : SV_VertexID) : SV_Position {
+    float2 uv = float2((float)((vid << 1u) & 2u), (float)(vid & 2u));
+    return float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+}
+
+// Reads raw B8G8R8A8_UNORM bytes from the B8G8R8A8_UNORM_SRGB scene target (srgb(C_lin * a), a)
+// and writes gamma-premultiplied (srgb(C_lin) * a, a) into the B8G8R8A8_UNORM composition
+// swapchain so DXGI_ALPHA_MODE_PREMULTIPLIED never receives RGB > A halos on translucent edges.
+float4 dcomp_fs(float4 pos : SV_Position) : SV_Target0 {
+    float4 p = image_tex.Load(int3(int2(pos.xy), 0));
+    if (p.a <= 0.0) { return float4(0.0, 0.0, 0.0, 0.0); }
+    if (p.a >= 1.0) { return p; }
+    float3 lin = float3(txb_srgb_decode(p.r), txb_srgb_decode(p.g), txb_srgb_decode(p.b));
+    float3 straight = saturate(lin / p.a);
+    float3 srgb = float3(txb_srgb_encode(straight.r), txb_srgb_encode(straight.g), txb_srgb_encode(straight.b));
+    return float4(min(srgb * p.a, float3(p.a, p.a, p.a)), p.a);
 }

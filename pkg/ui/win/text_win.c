@@ -5,7 +5,7 @@
 //   with 4 quarter-pixel horizontal subbins (subbin * 0.25f).
 // - 1:1 logical pixel sizing: fontEmSize = (size_milli / 16.0f) * scale, pixelsPerDip = 1.0f
 //   (never scaled by 96/72).
-// - UTF-16 IDWriteFontFallback::MapCharacters (Segoe UI / Cascadia Mono / Consolas + custom
+// - UTF-16 IDWriteFontFallback::MapCharacters (Segoe UI Variable Text / Segoe UI / Cascadia Mono / Consolas + custom
 //   .ttf/.otf files via IDWriteFontSetBuilder1::AddFontFile + IDWriteFontFamily::GetFamilyNames
 //   for CJK/symbol fallback), reusable shaping scratch buffers (0 per-frame calloc/free),
 //   and a bounded <= 4 MB shaped-glyph + width cache keyed by (face_slot, slot_rev, em_q4, utf8_hash).
@@ -38,7 +38,6 @@
 #define FACE_ID_CAP           UI_FACE_SLOTS
 _Static_assert(FACE_ID_CAP >= UI_FACE_SLOTS && FACE_ID_CAP <= 0x3FFFu, "face_cache must hold every slot with non-zero 14-bit IDs");
 #define SHAPE_CAP             4096u
-#define MAX_LINES             64u
 #define GLYPH_MAX_PX          256u
 #define FAMILY_CAP            128u
 #define PATH_CAP              1024u
@@ -62,6 +61,7 @@ typedef struct FaceSlot {
     IDWriteFontFace       *face;       // Resolved primary face
     DWRITE_FONT_METRICS    metrics;
     uint16_t               face_id;
+    bool                   axis_weight; // True when face uses a variable wght axis override
     bool                   set;
 } FaceSlot;
 
@@ -455,6 +455,90 @@ static void extract_family_name(IDWriteFontFamily *ff, WCHAR *out_family, uint32
     DW_RELEASE(names);
 }
 
+// DirectWrite's IDWriteFontFamily::GetFirstMatchingFont only returns named instances
+// (for example, Segoe UI Variable Text maps weight 500 to Semibold 600). When the face
+// exposes a variable `wght` axis via IDWriteFontFace5 (Windows 10 1803+), instantiate
+// the requested weight directly while preserving all other axes (such as `opsz`).
+static IDWriteFontFace *apply_variable_weight(
+    IDWriteFontFace *face, DWRITE_FONT_WEIGHT target_weight, bool *out_applied
+) {
+    if (out_applied) *out_applied = false;
+    if (!face) return NULL;
+
+    IDWriteFontFace5 *f5 = NULL;
+    if (FAILED(face->lpVtbl->QueryInterface(face, &UI_IID_IDWriteFontFace5, (void **)&f5)) || !f5) {
+        return face;
+    }
+    if (!f5->lpVtbl->HasVariations(f5)) {
+        DW_RELEASE(f5);
+        return face;
+    }
+
+    enum { MAX_AXES = 32 };
+    UINT32 count = f5->lpVtbl->GetFontAxisValueCount(f5);
+    DWRITE_FONT_AXIS_VALUE vals[MAX_AXES];
+    if (count == 0u || count > (UINT32)MAX_AXES
+        || FAILED(f5->lpVtbl->GetFontAxisValues(f5, vals, count))) {
+        DW_RELEASE(f5);
+        return face;
+    }
+
+    UINT32 w_ix = count;
+    for (UINT32 i = 0u; i < count; i++) {
+        if (vals[i].axisTag == DWRITE_FONT_AXIS_TAG_WEIGHT) { w_ix = i; break; }
+    }
+    if (w_ix >= count) {
+        DW_RELEASE(f5);
+        return face;
+    }
+
+    IDWriteFontResource *res = NULL;
+    if (FAILED(f5->lpVtbl->GetFontResource(f5, &res)) || !res) {
+        DW_RELEASE(f5);
+        return face;
+    }
+
+    UINT32 rcount = res->lpVtbl->GetFontAxisCount(res);
+    DWRITE_FONT_AXIS_RANGE ranges[MAX_AXES];
+    bool w_var = false;
+    FLOAT w_min = 0.0f, w_max = 0.0f;
+    if (rcount > 0u && rcount <= (UINT32)MAX_AXES
+        && SUCCEEDED(res->lpVtbl->GetFontAxisRanges(res, ranges, rcount))) {
+        for (UINT32 i = 0u; i < rcount; i++) {
+            if (ranges[i].axisTag == DWRITE_FONT_AXIS_TAG_WEIGHT) {
+                DWRITE_FONT_AXIS_ATTRIBUTES attr = res->lpVtbl->GetFontAxisAttributes(res, i);
+                if (((UINT32)attr & (UINT32)DWRITE_FONT_AXIS_ATTRIBUTES_VARIABLE) != 0u) {
+                    w_var = true;
+                    w_min = ranges[i].minValue;
+                    w_max = ranges[i].maxValue;
+                }
+                break;
+            }
+        }
+    }
+
+    IDWriteFontFace5 *var_face = NULL;
+    if (w_var && w_max > w_min) {
+        FLOAT want = (FLOAT)target_weight;
+        if (want < w_min) want = w_min;
+        if (want > w_max) want = w_max;
+        if (fabsf(want - vals[w_ix].value) >= 0.5f) {
+            vals[w_ix].value = want;
+            UINT32 sims = face->lpVtbl->GetSimulations(face) & ~(UINT32)DWRITE_FONT_SIMULATIONS_BOLD;
+            if (FAILED(res->lpVtbl->CreateFontFace(res, (DWRITE_FONT_SIMULATIONS)sims, vals, count, &var_face))) {
+                var_face = NULL;
+            }
+        }
+    }
+
+    DW_RELEASE(res);
+    DW_RELEASE(f5);
+    if (!var_face) return face;
+    DW_RELEASE(face);
+    if (out_applied) *out_applied = true;
+    return (IDWriteFontFace *)var_face;
+}
+
 static bool resolve_family_in_collection(
     UiText *t, IDWriteFontCollection *col, const WCHAR *family, DWRITE_FONT_WEIGHT weight,
     bool intern_it, FaceSlot *out
@@ -471,11 +555,17 @@ static bool resolve_family_in_collection(
     hr = ff->lpVtbl->GetFirstMatchingFont(ff, weight, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, &font);
     DW_RELEASE(ff);
     if (FAILED(hr) || !font) return false;
+    DWRITE_FONT_WEIGHT got_weight = font->lpVtbl->GetWeight(font);
     DWRITE_FONT_STYLE fstyle = font->lpVtbl->GetStyle(font);
     IDWriteFontFace *face = NULL;
     hr = font->lpVtbl->CreateFontFace(font, &face);
     DW_RELEASE(font);
     if (FAILED(hr) || !face) return false;
+
+    bool axis_weight = false;
+    if (got_weight != weight) {
+        face = apply_variable_weight(face, weight, &axis_weight);
+    }
 
     memset(out, 0, sizeof(*out));
     size_t flen = wcslen(family);
@@ -487,6 +577,7 @@ static bool resolve_family_in_collection(
     out->face = face;
     face->lpVtbl->GetMetrics(face, &out->metrics);
     out->face_id = intern_it ? intern_face(t, face, NULL) : 0u;
+    out->axis_weight = axis_weight;
     out->set = true;
     return true;
 }
@@ -511,6 +602,20 @@ static bool localized_strings_match_ci(IDWriteLocalizedStrings *strs, const WCHA
         }
     }
     return false;
+}
+
+static bool font_matches_family(IDWriteFont *font, const WCHAR *family) {
+    if (!font || !family || family[0] == 0) return false;
+    IDWriteFontFamily *ff = NULL;
+    if (FAILED(font->lpVtbl->GetFontFamily(font, &ff)) || !ff) return false;
+    IDWriteLocalizedStrings *names = NULL;
+    bool eq = false;
+    if (SUCCEEDED(ff->lpVtbl->GetFamilyNames(ff, &names)) && names) {
+        eq = localized_strings_match_ci(names, family, wcslen(family));
+    }
+    DW_RELEASE(names);
+    DW_RELEASE(ff);
+    return eq;
 }
 
 // Matches a PostScript name (OpenType name ID 6) across `col`, preferring non-simulated faces
@@ -662,6 +767,13 @@ static bool init_default_slot(UiText *t, uint32_t slot, const WCHAR *primary, co
     return false;
 }
 
+// Prefer Windows 11's Segoe UI Variable Text (supports continuous wght=300..700 with
+// identical vertical metrics to Segoe UI), falling back to Segoe UI then Arial on Windows 10.
+static bool init_default_sans_slot(UiText *t, uint32_t slot, DWRITE_FONT_WEIGHT weight) {
+    if (resolve_family_in_collection(t, t->sys_col, L"Segoe UI Variable Text", weight, true, &t->slots[slot])) return true;
+    return init_default_slot(t, slot, L"Segoe UI", L"Arial", weight);
+}
+
 UiText *ui_text_create(float scale) {
     UiText *t = calloc(1, sizeof(UiText));
     if (!t) return NULL;
@@ -703,16 +815,16 @@ UiText *ui_text_create(float scale) {
         return NULL;
     }
 
-    // Default system faces: Segoe UI (regular/medium/semibold/bold/light) + Cascadia Mono / Consolas.
+    // Default system faces: Segoe UI Variable Text (fallback Segoe UI) + Cascadia Mono / Consolas.
     static const DWRITE_FONT_WEIGHT sans_w[4] = {
         DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_MEDIUM,
         DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_WEIGHT_BOLD
     };
     for (uint32_t w = 0u; w < 4u; w++) {
-        init_default_slot(t, w, L"Segoe UI", L"Arial", sans_w[w]);
+        init_default_sans_slot(t, w, sans_w[w]);
     }
     init_default_slot(t, UI_FACE_MONO, L"Cascadia Mono", L"Consolas", DWRITE_FONT_WEIGHT_REGULAR);
-    init_default_slot(t, UI_FACE_LIGHT, L"Segoe UI", L"Arial", DWRITE_FONT_WEIGHT_LIGHT);
+    init_default_sans_slot(t, UI_FACE_LIGHT, DWRITE_FONT_WEIGHT_LIGHT);
     init_default_slot(t, UI_FACE_TABULAR_MONO, L"Cascadia Mono", L"Consolas", DWRITE_FONT_WEIGHT_REGULAR);
     init_default_slot(t, UI_FACE_ICON, L"Segoe Fluent Icons", L"Segoe MDL2 Assets", DWRITE_FONT_WEIGHT_REGULAR);
 
@@ -818,6 +930,14 @@ bool ui_text_has_icon_face(const UiText *t) {
     return t != NULL && t->slots[UI_FACE_ICON].set;
 }
 
+bool ui_text_has_icon_glyph(const UiText *t, uint32_t codepoint) {
+    if (!t || !t->slots[UI_FACE_ICON].set || !t->slots[UI_FACE_ICON].face) return false;
+    UINT32 cp = (UINT32)codepoint;
+    UINT16 gid = 0u;
+    IDWriteFontFace *face = t->slots[UI_FACE_ICON].face;
+    return SUCCEEDED(face->lpVtbl->GetGlyphIndices(face, &cp, 1u, &gid)) && gid != 0u;
+}
+
 uint32_t ui_text_face_style(const UiText *t, uint32_t face) {
     if (!t || face >= UI_FACE_SLOTS || !t->slots[face].set) return UINT32_MAX;
     return (uint32_t)t->slots[face].style;
@@ -830,7 +950,9 @@ bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64
     uint32_t wlen = 0u;
     if (!utf8_to_utf16_buf(spec, spec_len, wspec, PATH_CAP, &wlen) || wlen == 0u) return false;
 
-    DWRITE_FONT_WEIGHT dw_w = map_weight(weight > 3u ? 3u : weight);
+    DWRITE_FONT_WEIGHT dw_w = (weight == UI_FACE_LIGHT)
+        ? DWRITE_FONT_WEIGHT_LIGHT
+        : map_weight(weight > 3u ? 3u : weight);
     FaceSlot found;
     memset(&found, 0, sizeof(found));
     bool ok = false;
@@ -994,7 +1116,14 @@ static uint32_t shape_utf16(
             );
             if (SUCCEEDED(hr) && mapped_len > 0u) {
                 if (mapped_font) {
-                    if (SUCCEEDED(mapped_font->lpVtbl->CreateFontFace(mapped_font, &run_face)) && run_face) {
+                    if (slot->axis_weight
+                        && mapped_font->lpVtbl->GetStyle(mapped_font) == slot->style
+                        && font_matches_family(mapped_font, base_family)) {
+                        // MapCharacters returns discrete named-instance IDWriteFont entries
+                        // (e.g. 500 -> 600); keep the slot's variable-axis face for base-family runs.
+                        run_face = slot->face;
+                        mapped_scale = 1.0f;
+                    } else if (SUCCEEDED(mapped_font->lpVtbl->CreateFontFace(mapped_font, &run_face)) && run_face) {
                         release_run_face = true;
                     }
                     DW_RELEASE(mapped_font);
@@ -1308,7 +1437,6 @@ static void emit_wrapped(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *
     face_metrics_px(&slot->metrics, em_px, &asc, &desc, &line);
     float pitch = line;
     float base = tr->rect[1] * sc + pitch - desc;
-    uint32_t lines = 0u;
     uint32_t p0 = 0u;
     while (p0 <= utf8_len) {
         uint32_t p1 = p0;
@@ -1318,7 +1446,7 @@ static void emit_wrapped(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *
         uint32_t n = p1 > p0 ? shape_cached(t, fslot, utf8 + p0, p1 - p0, em_px, &glyphs, &pw) : 0u;
         uint32_t start = 0u;
         do {
-            if (base + desc > bottom + 0.5f || lines >= MAX_LINES) return;
+            if (base + desc > bottom + 0.5f) return;
             float w = 0.0f;
             uint32_t i = start, brk = UINT32_MAX;
             while (i < n) {
@@ -1336,7 +1464,6 @@ static void emit_wrapped(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *
             uint32_t end = i, next = i;
             if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1u; }
             emit_range(t, em, glyphs, start, end, box_x, base);
-            lines++;
             base += pitch;
             start = next;
         } while (start < n);

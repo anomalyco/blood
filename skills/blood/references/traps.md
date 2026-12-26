@@ -27,8 +27,7 @@ optional `"verb"` and `"flag"` fields (`error` is a snake_case code such as `mis
 `unknown_command`, `retired_command`, `unknown_flag`, `missing_value`, `missing_operand`,
 `extra_operand`, or `bad_operand`, distinct from the uncoded post-parse `{"ok":false,"error":"..."}`
 usage-refusal shape above; `"flag"` appears on `unknown_flag` and `missing_value`). For lint findings,
-`blood --json lint` emits its own JSON schema with structured `findings` and `diagnostics`
-(`ws.Diagnostic`) objects.
+`blood --json lint` emits `schema_version: 1`, `count`, `errors`, `warnings`, `advice`, and `findings`.
 
 Common diagnostics and CLI refusals:
 
@@ -214,7 +213,7 @@ Other ownership and clone traps:
 ## Visibility, sweeps & scanner traps
 
 - **Bare `fn` is public (`unwired_export`):** in binary packages, `blood lint` (and
-  `tools/lint-ratchet.sh` in the Blood compiler repo) flags bare `fn` and `pub fn` helpers reached
+  `blood-dev ci ratchet-diff --ratchet lint` in the Blood compiler repo) flags bare `fn` and `pub fn` helpers reached
   only by tests with `unwired_export`. Mark package-local test-only helpers `priv fn` — sibling
   test files in the same package and namespace call `priv fn` directly by short name.
 - **Private associated methods from sibling files:** `priv fn Type.method(...)` is visible only in

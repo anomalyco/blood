@@ -65,23 +65,47 @@ _Static_assert(EV_SCROLL == UI_INBOX_EV_SCROLL, "EV_SCROLL must match UI_INBOX_E
 _Static_assert(EV_KEY == UI_INBOX_EV_KEY, "EV_KEY must match UI_INBOX_EV_KEY");
 _Static_assert(EV_TEXT == UI_INBOX_EV_TEXT, "EV_TEXT must match UI_INBOX_EV_TEXT");
 _Static_assert(EV_QUIT == UI_INBOX_EV_QUIT, "EV_QUIT must match UI_INBOX_EV_QUIT");
+_Static_assert((UI_BUTTON_MASK & (UI_MOD_CMD | UI_MOD_SHIFT | UI_MOD_OPT | UI_MOD_CTRL | UI_MOD_REPEAT)) == 0u, "UI_BUTTON_MASK/UI_MOD_* overlap");
 
 #define INBOX_CAP         256u
-#define MAX_HOTKEYS       16u
 #define BENCH_MAX         4096u
 #define TICK_NS                   8333333uLL // ~120 Hz fallback pacing while animating
 #define FRAME_LATENCY_POLL_CAP_MS 50u        // Bounds waitable-swapchain poll sleep if occluded
 #define WM_APP_WAKE       (WM_APP + 1u)
 
+#ifndef DWMWA_TRANSITIONS_FORCEDISABLED
+#define DWMWA_TRANSITIONS_FORCEDISABLED 3
+#endif
+#ifndef DWMWA_CLOAK
+#define DWMWA_CLOAK                     13
+#endif
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
-#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#define DWMWA_USE_IMMERSIVE_DARK_MODE   20
+#endif
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE  33
+#endif
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR              34
 #endif
 #ifndef DWMWA_SYSTEMBACKDROP_TYPE
-#define DWMWA_SYSTEMBACKDROP_TYPE     38
+#define DWMWA_SYSTEMBACKDROP_TYPE       38
+#endif
+#ifndef DWMWCP_DONOTROUND
+#define DWMWCP_DONOTROUND               1
+#endif
+#ifndef DWMWCP_ROUND
+#define DWMWCP_ROUND                    2
+#endif
+#ifndef DWMWA_COLOR_NONE
+#define DWMWA_COLOR_NONE                0xFFFFFFFEu
 #endif
 #ifndef DWMSBT_NONE
-#define DWMSBT_NONE                   1
-#define DWMSBT_MAINWINDOW             2
+#define DWMSBT_NONE                     1
+#define DWMSBT_MAINWINDOW               2
+#endif
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002u
 #endif
 #ifndef WDA_NONE
 #define WDA_NONE                      0x00000000u
@@ -111,6 +135,7 @@ static inline int win_lparam_y(LPARAM lp) { return (int)(short)(uint16_t)((lp >>
 typedef struct BloodDCompDevice BloodDCompDevice;
 typedef struct BloodDCompTarget BloodDCompTarget;
 typedef struct BloodDCompVisual BloodDCompVisual;
+typedef struct BloodDCompEffectGroup BloodDCompEffectGroup;
 
 typedef struct BloodDCompDeviceVtbl {
     HRESULT (STDMETHODCALLTYPE *QueryInterface)(BloodDCompDevice *, REFIID, void **);
@@ -121,6 +146,22 @@ typedef struct BloodDCompDeviceVtbl {
     HRESULT (STDMETHODCALLTYPE *GetFrameStatistics)(BloodDCompDevice *, void *);
     HRESULT (STDMETHODCALLTYPE *CreateTargetForHwnd)(BloodDCompDevice *, HWND, BOOL, BloodDCompTarget **);
     HRESULT (STDMETHODCALLTYPE *CreateVisual)(BloodDCompDevice *, BloodDCompVisual **);
+    void   *slot8_create_surface;
+    void   *slot9_create_virtual_surface;
+    void   *slot10_create_surface_from_handle;
+    void   *slot11_create_surface_from_hwnd;
+    void   *slot12_create_translate_transform;
+    void   *slot13_create_scale_transform;
+    void   *slot14_create_rotate_transform;
+    void   *slot15_create_skew_transform;
+    void   *slot16_create_matrix_transform;
+    void   *slot17_create_transform_group;
+    void   *slot18_create_translate_transform_3d;
+    void   *slot19_create_scale_transform_3d;
+    void   *slot20_create_rotate_transform_3d;
+    void   *slot21_create_matrix_transform_3d;
+    void   *slot22_create_transform_3d_group;
+    HRESULT (STDMETHODCALLTYPE *CreateEffectGroup)(BloodDCompDevice *, BloodDCompEffectGroup **);
 } BloodDCompDeviceVtbl;
 
 struct BloodDCompDevice {
@@ -149,7 +190,7 @@ typedef struct BloodDCompVisualVtbl {
     void   *slot7_set_transform_0;
     void   *slot8_set_transform_1;
     void   *slot9_set_transform_parent;
-    void   *slot10_set_effect;
+    HRESULT (STDMETHODCALLTYPE *SetEffect)(BloodDCompVisual *, BloodDCompEffectGroup *);
     void   *slot11_set_interp_mode;
     void   *slot12_set_border_mode;
     void   *slot13_set_clip_0;
@@ -161,11 +202,30 @@ struct BloodDCompVisual {
     const BloodDCompVisualVtbl *lpVtbl;
 };
 
+// MSVC C++ ABI lays out overloaded virtual methods in reverse declaration order:
+// dcomp.h declares SetOpacity(float) before SetOpacity(IDCompositionAnimation *),
+// so slot 3 is the animation overload and slot 4 is SetOpacity(float).
+typedef struct BloodDCompEffectGroupVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(BloodDCompEffectGroup *, REFIID, void **);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(BloodDCompEffectGroup *);
+    ULONG   (STDMETHODCALLTYPE *Release)(BloodDCompEffectGroup *);
+    void   *slot3_set_opacity_animation;
+    HRESULT (STDMETHODCALLTYPE *SetOpacity)(BloodDCompEffectGroup *, float);
+    void   *slot5_set_transform_3d;
+} BloodDCompEffectGroupVtbl;
+
+struct BloodDCompEffectGroup {
+    const BloodDCompEffectGroupVtbl *lpVtbl;
+};
+
 _Static_assert(offsetof(BloodDCompDeviceVtbl, Commit) == 3u * sizeof(void *), "IDCompositionDevice::Commit slot");
 _Static_assert(offsetof(BloodDCompDeviceVtbl, CreateTargetForHwnd) == 6u * sizeof(void *), "IDCompositionDevice::CreateTargetForHwnd slot");
 _Static_assert(offsetof(BloodDCompDeviceVtbl, CreateVisual) == 7u * sizeof(void *), "IDCompositionDevice::CreateVisual slot");
+_Static_assert(offsetof(BloodDCompDeviceVtbl, CreateEffectGroup) == 23u * sizeof(void *), "IDCompositionDevice::CreateEffectGroup slot");
 _Static_assert(offsetof(BloodDCompTargetVtbl, SetRoot) == 3u * sizeof(void *), "IDCompositionTarget::SetRoot slot");
+_Static_assert(offsetof(BloodDCompVisualVtbl, SetEffect) == 10u * sizeof(void *), "IDCompositionVisual::SetEffect slot");
 _Static_assert(offsetof(BloodDCompVisualVtbl, SetContent) == 15u * sizeof(void *), "IDCompositionVisual::SetContent slot");
+_Static_assert(offsetof(BloodDCompEffectGroupVtbl, SetOpacity) == 4u * sizeof(void *), "IDCompositionEffectGroup::SetOpacity(float) slot");
 
 static const GUID DCOMP_IID_Device =
     { 0xC37EA93Au, 0xE7AAu, 0x450Du, { 0xB1u, 0x6Fu, 0x97u, 0x46u, 0xCBu, 0x04u, 0x07u, 0xF3u } };
@@ -179,7 +239,20 @@ typedef HRESULT (WINAPI *PFN_GetDpiForMonitor)(HMONITOR, int, UINT *, UINT *);
 
 static INIT_ONCE            g_win_init_once = INIT_ONCE_STATIC_INIT;
 static INIT_ONCE            g_qpc_once = INIT_ONCE_STATIC_INIT;
+static INIT_ONCE            g_wake_once = INIT_ONCE_STATIC_INIT;
+static HANDLE               g_global_wake_event = NULL;
 static PFN_GetDpiForMonitor g_get_dpi_for_monitor = NULL;
+
+static BOOL CALLBACK win_wake_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    g_global_wake_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    return TRUE;
+}
+
+static HANDLE win_global_wake_event(void) {
+    InitOnceExecuteOnce(&g_wake_once, win_wake_init_cb, NULL, NULL);
+    return g_global_wake_event;
+}
 static LARGE_INTEGER        g_qpc_freq = { 0 };
 static const wchar_t        g_wndclass_name[] = L"BloodUiWindowClass";
 static SRWLOCK              g_wndclass_lock = SRWLOCK_INIT;
@@ -206,6 +279,7 @@ static BOOL CALLBACK win_global_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx
         ) && self_mod) {
         g_wndclass_hinst = self_mod;
     }
+    (void)win_global_wake_event();
     return TRUE;
 }
 
@@ -233,6 +307,17 @@ static bool win_wndclass_acquire(void) {
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = blood_win_wndproc;
     wc.hInstance = hinst;
+    HINSTANCE exe_inst = GetModuleHandleW(NULL);
+    if (exe_inst) {
+        wc.hIcon = (HICON)LoadImageW(
+            exe_inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_SHARED
+        );
+        wc.hIconSm = (HICON)LoadImageW(
+            exe_inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED
+        );
+    }
     wc.hCursor = NULL; // Managed per-window in WM_SETCURSOR
     wc.hbrBackground = NULL; // Avoid white GDI flash before first D3D12 frame
     wc.lpszClassName = g_wndclass_name;
@@ -325,6 +410,8 @@ typedef struct WinShell {
     DWORD             owner_tid;
     HWND              hwnd;
     HANDLE            wake_event;
+    HANDLE            hires_timer;
+    bool              hires_timer_tried;
     bool              wake_signaled;
     UiShellCore       core;
 
@@ -334,9 +421,14 @@ typedef struct WinShell {
     bool              custom_headless;
     bool              prefer_warp;
     bool              hidden;
+    bool              has_presented;
+    bool              cloaked;
+    bool              pending_activate;
+    bool              suppress_dpi_suggested;
     bool              is_panel;
     bool              is_overlay;
     bool              no_key;
+    bool              activating;
     bool              ignores_mouse;
     bool              uses_dcomp;
     uint32_t          resizing_programmatic_depth;
@@ -344,6 +436,7 @@ typedef struct WinShell {
     bool              in_fullscreen_toggle;
     bool              screen_share_private;
     bool              mouse_tracked;
+    uint8_t           buttons_down; // bit 0 left, bit 1 right, bit 2 middle
     bool              focused;
     bool              has_origin;
     bool              theme_light;
@@ -367,10 +460,13 @@ typedef struct WinShell {
     char              title[256];
 
     // DirectComposition & D3D12
-    BloodDCompDevice *dcomp_dev;
-    BloodDCompTarget *dcomp_target;
-    BloodDCompVisual *dcomp_visual;
-    void             *bound_swapchain;
+    BloodDCompDevice      *dcomp_dev;
+    BloodDCompTarget      *dcomp_target;
+    BloodDCompVisual      *dcomp_visual;
+    BloodDCompEffectGroup *dcomp_effect;
+    bool                   dcomp_effect_attached;
+    float                  opacity;
+    void                  *bound_swapchain;
     uint64_t          bound_swapchain_gen;
     UiGpu            *gpu;
     UiWinA11y        *a11y;
@@ -397,7 +493,8 @@ typedef struct WinShell {
     uint32_t          gpu_n;
 
     // Hotkeys
-    WinHotkeySlot     hotkeys[MAX_HOTKEYS];
+    WinHotkeySlot    *hotkeys;
+    size_t            hotkeys_cap;
 
     // Event inbox (coalescing ring)
     HostEvent         inbox[INBOX_CAP];
@@ -591,6 +688,64 @@ static void signal_wake(WinShell *s) {
     signal_wake_post_hwnd(s);
 }
 
+static inline bool win_shell_non_activating(const WinShell *s) {
+    return s->no_key || (s->is_panel && !s->activating);
+}
+
+static bool match_live_inbox_pending(void *ptr, void *ctx) {
+    WinShell *cand = (WinShell *)ptr;
+    DWORD tid = *(const DWORD *)ctx;
+    if (cand->headless || cand->owner_tid != tid) return false;
+    AcquireSRWLockShared(&cand->mu);
+    bool pending = (cand->head != cand->tail) || cand->quit_pending || cand->wake_signaled;
+    ReleaseSRWLockShared(&cand->mu);
+    return pending;
+}
+
+static bool any_live_inbox_pending(void) {
+    DWORD tid = GetCurrentThreadId();
+    return ui_host_table_for_each(&g_shells, match_live_inbox_pending, &tid);
+}
+
+typedef struct WinQuitFanOutCtx {
+    DWORD    tid;
+    uint64_t ts;
+} WinQuitFanOutCtx;
+
+static bool visit_fan_out_quit(void *ptr, void *ctx_ptr) {
+    WinShell *cand = (WinShell *)ptr;
+    const WinQuitFanOutCtx *ctx = (const WinQuitFanOutCtx *)ctx_ptr;
+    if (cand->headless || cand->owner_tid != ctx->tid) return false;
+    AcquireSRWLockExclusive(&cand->mu);
+    (void)push_locked(cand, (HostEvent){ .kind = EV_QUIT, .mods = UI_QUIT_APP, .t_ns = ctx->ts });
+    if (cand->wake_event) (void)SetEvent(cand->wake_event);
+    ReleaseSRWLockExclusive(&cand->mu);
+    return false;
+}
+
+static void fan_out_quit_app(void) {
+    WinQuitFanOutCtx ctx = { .tid = GetCurrentThreadId(), .ts = mono_ns() };
+    (void)ui_host_table_for_each(&g_shells, visit_fan_out_quit, &ctx);
+}
+
+typedef struct WinAnimSibCtx {
+    const WinShell *self;
+    DWORD           tid;
+    uint64_t        ids[UI_MAX_WINDOWS];
+    uint32_t        count;
+} WinAnimSibCtx;
+
+static bool collect_anim_sibling_handles(void *ptr, void *ctx_ptr) {
+    const WinShell *cand = (const WinShell *)ptr;
+    WinAnimSibCtx *ctx = (WinAnimSibCtx *)ctx_ptr;
+    if (cand == ctx->self || cand->headless || cand->owner_tid != ctx->tid) return false;
+    if (cand->self_handle == 0uLL || cand->hidden || !cand->animating || !cand->gpu) return false;
+    if (ctx->count < UI_MAX_WINDOWS) {
+        ctx->ids[ctx->count++] = cand->self_handle;
+    }
+    return false;
+}
+
 static void wake_shell_for_close(void *ptr) {
     WinShell *s = (WinShell *)ptr;
     if (!s) return;
@@ -629,6 +784,14 @@ static uint32_t win_current_mods(void) {
     if ((GetKeyState(VK_SHIFT) & 0x8000) != 0)   m |= UI_MOD_SHIFT;
     if ((GetKeyState(VK_MENU) & 0x8000) != 0)    m |= UI_MOD_OPT;
     if (((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) != 0) m |= UI_MOD_CTRL;
+    return m;
+}
+
+static inline uint8_t win_wparam_buttons(WPARAM wp) {
+    uint8_t m = 0u;
+    if (wp & MK_LBUTTON) m |= (uint8_t)(1u << UI_BUTTON_LEFT);
+    if (wp & MK_RBUTTON) m |= (uint8_t)(1u << UI_BUTTON_RIGHT);
+    if (wp & MK_MBUTTON) m |= (uint8_t)(1u << UI_BUTTON_MIDDLE);
     return m;
 }
 
@@ -794,6 +957,18 @@ static void maybe_push_mods(WinShell *s, uint32_t cur_mods, uint64_t ts) {
 // -----------------------------------------------------------------------------
 // Win32 Clipboard UTF-8 <-> UTF-16 (CF_UNICODETEXT)
 // -----------------------------------------------------------------------------
+// Another process (such as a clipboard manager or viewer) can briefly hold the
+// Win32 clipboard lock and cause OpenClipboard to fail with ERROR_ACCESS_DENIED.
+static bool win_open_clipboard(HWND hwnd) {
+    static const DWORD k_delays_ms[] = { 1u, 2u, 4u, 8u, 16u };
+    const size_t retries = sizeof(k_delays_ms) / sizeof(k_delays_ms[0]);
+    for (size_t attempt = 0u; ; attempt++) {
+        if (OpenClipboard(hwnd)) return true;
+        if (attempt >= retries || GetLastError() != ERROR_ACCESS_DENIED) return false;
+        Sleep(k_delays_ms[attempt]);
+    }
+}
+
 bool ui_win_clipboard_set_utf8(uint64_t host, const uint8_t *utf8, uint64_t len) {
     BORROW_SHELL(s, host);
     if (!s || s->headless || !s->hwnd) return false;
@@ -823,7 +998,7 @@ bool ui_win_clipboard_set_utf8(uint64_t host, const uint8_t *utf8, uint64_t len)
     }
     GlobalUnlock(hmem);
 
-    if (!OpenClipboard(s->hwnd)) {
+    if (!win_open_clipboard(s->hwnd)) {
         GlobalFree(hmem);
         return false;
     }
@@ -840,7 +1015,7 @@ bool ui_win_clipboard_set_utf8(uint64_t host, const uint8_t *utf8, uint64_t len)
 uint64_t ui_win_clipboard_get_utf8(uint64_t host, uint8_t *out, uint64_t out_cap) {
     BORROW_SHELL(s, host);
     if (!s || s->headless || !s->hwnd) return 0uLL;
-    if (!OpenClipboard(s->hwnd)) return 0uLL;
+    if (!win_open_clipboard(s->hwnd)) return 0uLL;
     uint64_t result = 0uLL;
     HANDLE hdata = GetClipboardData(CF_UNICODETEXT);
     if (hdata) {
@@ -878,8 +1053,27 @@ static void apply_dwm_attributes(WinShell *s) {
     BOOL dark = s->theme_light ? FALSE : TRUE;
     (void)DwmSetWindowAttribute(s->hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
 
-    int backdrop = s->is_overlay ? DWMSBT_NONE : DWMSBT_MAINWINDOW;
+    int backdrop = (s->is_overlay || s->is_panel) ? DWMSBT_NONE : DWMSBT_MAINWINDOW;
     (void)DwmSetWindowAttribute(s->hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
+
+    int corner = s->is_overlay ? DWMWCP_DONOTROUND : DWMWCP_ROUND;
+    (void)DwmSetWindowAttribute(s->hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+
+    if (s->is_overlay) {
+        COLORREF no_border = (COLORREF)DWMWA_COLOR_NONE;
+        (void)DwmSetWindowAttribute(s->hwnd, DWMWA_BORDER_COLOR, &no_border, sizeof(no_border));
+        BOOL no_transitions = TRUE;
+        (void)DwmSetWindowAttribute(s->hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &no_transitions, sizeof(no_transitions));
+    }
+}
+
+static void set_shell_cloaked(WinShell *s, bool cloak) {
+    if (!s || s->headless || !s->hwnd || s->cloaked == cloak) return;
+    BOOL val = cloak ? TRUE : FALSE;
+    HRESULT hr = DwmSetWindowAttribute(s->hwnd, DWMWA_CLOAK, &val, sizeof(val));
+    if (SUCCEEDED(hr) || !cloak) {
+        s->cloaked = cloak && SUCCEEDED(hr);
+    }
 }
 
 static bool sync_dcomp_swapchain(WinShell *s) {
@@ -1197,8 +1391,20 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             (void)push_event_shell(s, (HostEvent){ .kind = EV_QUIT, .t_ns = mono_ns() });
             return 0;
 
+        case WM_ENDSESSION:
+            if (wp != 0u) {
+                (void)push_event_shell(s, (HostEvent){ .kind = EV_QUIT, .mods = UI_QUIT_APP, .t_ns = mono_ns() });
+            }
+            return 0;
+
         case WM_NCHITTEST:
-            if (s->ignores_mouse) return HTTRANSPARENT;
+            if ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT) != 0) {
+                return HTTRANSPARENT;
+            }
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+
+        case WM_MOUSEACTIVATE:
+            if (win_shell_non_activating(s)) return MA_NOACTIVATE;
             return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
 
         case WM_SYSCOMMAND:
@@ -1274,6 +1480,7 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             AcquireSRWLockShared(&s->a11y_mu);
             if (s->a11y) ui_win_a11y_set_scale(s->a11y, s->scale, ui_scale_of(s));
             ReleaseSRWLockShared(&s->a11y_mu);
+            if (s->suppress_dpi_suggested) return 0;
             const RECT *suggested = (const RECT *)lp;
             if (suggested) {
                 s->resizing_programmatic_depth++;
@@ -1370,15 +1577,18 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             }
             return 0;
 
-        case WM_KILLFOCUS:
+        case WM_KILLFOCUS: {
+            uint64_t ts = mono_ns();
             s->pending_high_surrogate = 0u;
             s->consumed_keys = 0u;
             win_clear_pending_char(s);
+            maybe_push_mods(s, 0u, ts);
             if (s->focused) {
                 s->focused = false;
-                (void)push_event_shell(s, (HostEvent){ .kind = UI_EV_BLUR, .t_ns = mono_ns() });
+                (void)push_event_shell(s, (HostEvent){ .kind = UI_EV_BLUR, .t_ns = ts });
             }
             return 0;
+        }
 
         case WM_MOUSEMOVE: {
             track_mouse_leave(s, hwnd);
@@ -1409,15 +1619,33 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             }
             return 0;
 
-        // Primary button only until the host event wire carries button identity (matches macOS/X11/Wayland).
-        case WM_LBUTTONDOWN: {
-            SetCapture(hwnd);
+        case WM_CAPTURECHANGED:
+            s->buttons_down = 0u;
+            return 0;
+
+        case WM_CANCELMODE:
+            s->buttons_down = 0u;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+
+        case WM_LBUTTONDOWN:
+        case WM_RBUTTONDOWN:
+        case WM_MBUTTONDOWN: {
+            uint32_t btn = msg == WM_LBUTTONDOWN ? UI_BUTTON_LEFT
+                : (msg == WM_RBUTTONDOWN ? UI_BUTTON_RIGHT : UI_BUTTON_MIDDLE);
+            uint8_t bit = (uint8_t)(1u << btn);
+            uint8_t held = (uint8_t)(win_wparam_buttons(wp) | bit);
+            if (GetCapture() != hwnd) {
+                s->buttons_down = 0u;
+                SetCapture(hwnd);
+            }
+            s->buttons_down = (GetCapture() == hwnd) ? (uint8_t)(held & 0x07u) : 0u;
             float es = effective_scale(s);
             double x_pt = (double)win_lparam_x(lp) / (double)es;
             double y_pt = (double)win_lparam_y(lp) / (double)es;
             (void)push_event_shell(s, (HostEvent){
                 .kind = EV_DOWN,
-                .mods = win_current_mods(),
+                .mods = win_current_mods() | (btn << UI_BUTTON_SHIFT),
                 .a = clamp_fp16(x_pt),
                 .b = clamp_fp16(y_pt),
                 .t_ns = mono_ns(),
@@ -1425,14 +1653,20 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return 0;
         }
 
-        case WM_LBUTTONUP: {
-            if (GetCapture() == hwnd) ReleaseCapture();
+        case WM_LBUTTONUP:
+        case WM_RBUTTONUP:
+        case WM_MBUTTONUP: {
+            uint32_t btn = msg == WM_LBUTTONUP ? UI_BUTTON_LEFT
+                : (msg == WM_RBUTTONUP ? UI_BUTTON_RIGHT : UI_BUTTON_MIDDLE);
+            uint8_t bit = (uint8_t)(1u << btn);
+            s->buttons_down &= (uint8_t)(win_wparam_buttons(wp) & (uint8_t)~bit);
+            if (s->buttons_down == 0u && GetCapture() == hwnd) ReleaseCapture();
             float es = effective_scale(s);
             double x_pt = (double)win_lparam_x(lp) / (double)es;
             double y_pt = (double)win_lparam_y(lp) / (double)es;
             (void)push_event_shell(s, (HostEvent){
                 .kind = EV_UP,
-                .mods = win_current_mods(),
+                .mods = win_current_mods() | (btn << UI_BUTTON_SHIFT),
                 .a = clamp_fp16(x_pt),
                 .b = clamp_fp16(y_pt),
                 .t_ns = mono_ns(),
@@ -1681,16 +1915,22 @@ static bool fill_win_display_metrics(HMONITOR mon, HWND fallback_hwnd, UiDisplay
     float scale = monitor_dpi_scale(mon, fallback_hwnd);
     if (!(scale > 0.0f)) scale = 1.0f;
 
+    // Anchor each monitor at its physical rcMonitor origin and scale only extents (and work-area
+    // insets) by 1/scale. Because physical monitor rects are disjoint and Windows DPI scales are
+    // >= 1.0, each logical rect stays inside its physical rect and never overlaps a neighbor on
+    // mixed-DPI layouts (e.g. 100% primary next to 150%/200% secondary, or negative-x displays).
+    float fx = (float)mi.rcMonitor.left;
+    float fy = (float)mi.rcMonitor.top;
     memset(out, 0, sizeof(*out));
     out->frame = (blood_f32x4){
-        (float)mi.rcMonitor.left / scale,
-        (float)mi.rcMonitor.top / scale,
+        fx,
+        fy,
         (float)(mi.rcMonitor.right - mi.rcMonitor.left) / scale,
         (float)(mi.rcMonitor.bottom - mi.rcMonitor.top) / scale,
     };
     out->visible = (blood_f32x4){
-        (float)mi.rcWork.left / scale,
-        (float)mi.rcWork.top / scale,
+        fx + (float)(mi.rcWork.left - mi.rcMonitor.left) / scale,
+        fy + (float)(mi.rcWork.top - mi.rcMonitor.top) / scale,
         (float)(mi.rcWork.right - mi.rcWork.left) / scale,
         (float)(mi.rcWork.bottom - mi.rcWork.top) / scale,
     };
@@ -1698,6 +1938,104 @@ static bool fill_win_display_metrics(HMONITOR mon, HWND fallback_hwnd, UiDisplay
     out->flags = UI_DISPLAY_TOP_LEFT_ORIGIN
                | ((mi.dwFlags & MONITORINFOF_PRIMARY) != 0u ? UI_DISPLAY_IS_PRIMARY : 0u);
     return true;
+}
+
+bool ui_win_resolve_panel_origin(
+    const UiWinMonitor *mons, size_t mon_count,
+    float x, float y, float w_pt, float h_pt,
+    int32_t *px_out, int32_t *py_out, float *scale_out
+) {
+    if (!mons || mon_count == 0u || !px_out || !py_out) return false;
+    if (!isfinite(x) || !isfinite(y) || !isfinite(w_pt) || !isfinite(h_pt)) return false;
+    if (w_pt <= 0.0f || h_pt <= 0.0f) return false;
+
+    double wx0 = (double)x;
+    double wy0 = (double)y;
+    double wx1 = wx0 + (double)w_pt;
+    double wy1 = wy0 + (double)h_pt;
+    if (!isfinite(wx1) || !isfinite(wy1)) return false;
+
+    size_t best_idx = mon_count;
+    double best_area = 0.0;
+    bool best_contains = false;
+    for (size_t i = 0u; i < mon_count; i++) {
+        const UiWinMonitor *m = &mons[i];
+        if (m->right <= m->left || m->bottom <= m->top) continue;
+        float sc = (isfinite(m->scale) && m->scale > 0.0f) ? m->scale : 1.0f;
+        double mx0 = (double)m->left;
+        double my0 = (double)m->top;
+        double mx1 = mx0 + (double)((int64_t)m->right - (int64_t)m->left) / (double)sc;
+        double my1 = my0 + (double)((int64_t)m->bottom - (int64_t)m->top) / (double)sc;
+        double ix0 = wx0 > mx0 ? wx0 : mx0;
+        double iy0 = wy0 > my0 ? wy0 : my0;
+        double ix1 = wx1 < mx1 ? wx1 : mx1;
+        double iy1 = wy1 < my1 ? wy1 : my1;
+        if (ix1 <= ix0 || iy1 <= iy0) continue;
+        double area = (ix1 - ix0) * (iy1 - iy0);
+        bool contains = (wx0 >= mx0 && wx0 < mx1 && wy0 >= my0 && wy0 < my1);
+        if (area > best_area || (area == best_area && contains && !best_contains)) {
+            best_area = area;
+            best_contains = contains;
+            best_idx = i;
+        }
+    }
+    if (best_idx >= mon_count) return false;
+
+    const UiWinMonitor *best = &mons[best_idx];
+    float sc = (isfinite(best->scale) && best->scale > 0.0f) ? best->scale : 1.0f;
+    double dpx = (double)best->left + (wx0 - (double)best->left) * (double)sc;
+    double dpy = (double)best->top + (wy0 - (double)best->top) * (double)sc;
+    if (!isfinite(dpx) || !isfinite(dpy)) return false;
+    if (dpx < (double)INT32_MIN || dpx > (double)INT32_MAX) return false;
+    if (dpy < (double)INT32_MIN || dpy > (double)INT32_MAX) return false;
+    *px_out = (int32_t)llround(dpx);
+    *py_out = (int32_t)llround(dpy);
+    if (scale_out) *scale_out = sc;
+    return true;
+}
+
+typedef struct WinMonitorList {
+    UiWinMonitor items[32];
+    size_t       count;
+    HWND         fallback_hwnd;
+} WinMonitorList;
+
+static BOOL CALLBACK win_enum_monitors_cb(HMONITOR mon, HDC hdc, LPRECT rc, LPARAM lp) {
+    (void)hdc; (void)rc;
+    WinMonitorList *list = (WinMonitorList *)lp;
+    if (!list || list->count >= 32u) return FALSE;
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(mon, &mi)) {
+        float sc = monitor_dpi_scale(mon, list->fallback_hwnd);
+        if (!(sc > 0.0f)) sc = 1.0f;
+        list->items[list->count++] = (UiWinMonitor){
+            .left = (int32_t)mi.rcMonitor.left,
+            .top = (int32_t)mi.rcMonitor.top,
+            .right = (int32_t)mi.rcMonitor.right,
+            .bottom = (int32_t)mi.rcMonitor.bottom,
+            .scale = sc,
+        };
+    }
+    return TRUE;
+}
+
+static void win_phys_to_logical_origin(HWND hwnd, float fallback_scale, LONG px, LONG py, float *x_out, float *y_out) {
+    HMONITOR mon = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : NULL;
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        float sc = monitor_dpi_scale(mon, hwnd);
+        if (!(sc > 0.0f)) sc = fallback_scale > 0.0f ? fallback_scale : 1.0f;
+        *x_out = (float)mi.rcMonitor.left + (float)(px - mi.rcMonitor.left) / sc;
+        *y_out = (float)mi.rcMonitor.top + (float)(py - mi.rcMonitor.top) / sc;
+        return;
+    }
+    float sc = fallback_scale > 0.0f ? fallback_scale : 1.0f;
+    *x_out = (float)px / sc;
+    *y_out = (float)py / sc;
 }
 
 static bool env_flag_set(const wchar_t *name) {
@@ -1767,12 +2105,21 @@ static void parse_win_cmdline(WinShell *s) {
 
 static void release_dcomp(WinShell *s) {
     if (!s) return;
+    if (s->dcomp_visual && s->dcomp_effect_attached) {
+        (void)s->dcomp_visual->lpVtbl->SetEffect(s->dcomp_visual, NULL);
+    }
     if (s->dcomp_target) {
         (void)s->dcomp_target->lpVtbl->SetRoot(s->dcomp_target, NULL);
     }
     if (s->dcomp_dev) {
         (void)s->dcomp_dev->lpVtbl->Commit(s->dcomp_dev);
     }
+    if (s->dcomp_effect) {
+        (void)s->dcomp_effect->lpVtbl->Release(s->dcomp_effect);
+        s->dcomp_effect = NULL;
+    }
+    s->dcomp_effect_attached = false;
+    s->opacity = 1.0f;
     if (s->dcomp_visual) {
         (void)s->dcomp_visual->lpVtbl->Release(s->dcomp_visual);
         s->dcomp_visual = NULL;
@@ -1901,9 +2248,31 @@ static bool init_windowed_surface(WinShell *s) {
 
     DWORD style = s->is_panel ? (DWORD)WS_POPUP : (DWORD)WS_OVERLAPPEDWINDOW;
     DWORD ex_base = 0u;
-    if (s->no_key) ex_base |= WS_EX_NOACTIVATE;
+    if (win_shell_non_activating(s)) ex_base |= WS_EX_NOACTIVATE;
     if (s->ignores_mouse) ex_base |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
     if (s->is_panel || s->is_overlay) ex_base |= WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+
+    // Resolve the active (or primary) monitor work area so new standard windows open centered.
+    bool have_init_work = false;
+    RECT init_work = { 0 };
+    if (!s->is_panel && !s->is_overlay) {
+        HMONITOR init_mon = NULL;
+        HWND fg = GetForegroundWindow();
+        if (fg) init_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+        if (!init_mon) {
+            POINT origin = { 0, 0 };
+            init_mon = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+        }
+        if (init_mon) {
+            MONITORINFO mi;
+            memset(&mi, 0, sizeof(mi));
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(init_mon, &mi)) {
+                init_work = mi.rcWork;
+                have_init_work = true;
+            }
+        }
+    }
 
     // Try DirectComposition first for tear-free SwapChainForComposition + vibrancy.
     BloodDCompDevice *dcomp_dev = NULL;
@@ -1915,13 +2284,15 @@ static bool init_windowed_surface(WinShell *s) {
 
         RECT wr = { 0, 0, (LONG)s->w_pt, (LONG)s->h_pt };
         (void)AdjustWindowRectExForDpi(&wr, style, FALSE, ex_style, 96u);
+        int init_x = have_init_work ? (int)init_work.left : CW_USEDEFAULT;
+        int init_y = have_init_work ? (int)init_work.top : CW_USEDEFAULT;
         tl_win_creating_hwnd = NULL;
         HWND hwnd = CreateWindowExW(
             ex_style,
             g_wndclass_name,
             wtitle,
             style,
-            CW_USEDEFAULT, CW_USEDEFAULT,
+            init_x, init_y,
             wr.right - wr.left,
             wr.bottom - wr.top,
             NULL, NULL, g_wndclass_hinst, s
@@ -1934,21 +2305,48 @@ static bool init_windowed_surface(WinShell *s) {
         if (!use_dcomp && s->ignores_mouse) {
             (void)SetLayeredWindowAttributes(hwnd, 0u, 255u, LWA_ALPHA);
         }
+        // Keep IME disabled until blood_ui_set_ime_cursor activates a text input field.
+        (void)ImmAssociateContextEx(hwnd, NULL, 0u);
         s->hwnd = hwnd;
         tl_win_creating_hwnd = hwnd;
 
         UINT dpi = GetDpiForWindow(hwnd);
         s->scale = dpi >= 48u ? (float)dpi / 96.0f : 1.0f;
-        if (dpi != 96u) {
+        if (dpi != 96u || have_init_work) {
             RECT dr = {
                 0, 0,
                 (LONG)llround((double)s->w_pt * (double)s->scale),
                 (LONG)llround((double)s->h_pt * (double)s->scale),
             };
-            (void)AdjustWindowRectExForDpi(&dr, style, FALSE, ex_style, dpi);
-            s->resizing_programmatic_depth++;
-            SetWindowPos(hwnd, NULL, 0, 0, dr.right - dr.left, dr.bottom - dr.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-            if (s->resizing_programmatic_depth > 0u) s->resizing_programmatic_depth--;
+            (void)AdjustWindowRectExForDpi(&dr, style, FALSE, ex_style, dpi >= 48u ? dpi : 96u);
+            int dw = (int)(dr.right - dr.left);
+            int dh = (int)(dr.bottom - dr.top);
+            int dx = 0, dy = 0;
+            UINT swp_flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            if (dpi == 96u) swp_flags |= SWP_NOSIZE;
+            if (have_init_work) {
+                int64_t ww = (int64_t)init_work.right - (int64_t)init_work.left;
+                int64_t wh = (int64_t)init_work.bottom - (int64_t)init_work.top;
+                int32_t cx = (int32_t)((int64_t)init_work.left + (ww - (int64_t)dw) / 2);
+                int32_t cy = (int32_t)((int64_t)init_work.top + (wh - (int64_t)dh) / 2);
+                int32_t cw = (int32_t)dw;
+                int32_t ch = (int32_t)dh;
+                if (ui_win_clamp_rect_to_work(&cx, &cy, &cw, &ch,
+                        (int32_t)init_work.left, (int32_t)init_work.top,
+                        (int32_t)init_work.right, (int32_t)init_work.bottom)) {
+                    dx = cx;
+                    dy = cy;
+                } else {
+                    swp_flags |= SWP_NOMOVE;
+                }
+            } else {
+                swp_flags |= SWP_NOMOVE;
+            }
+            if ((swp_flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE)) {
+                s->resizing_programmatic_depth++;
+                SetWindowPos(hwnd, NULL, dx, dy, dw, dh, swp_flags);
+                if (s->resizing_programmatic_depth > 0u) s->resizing_programmatic_depth--;
+            }
         }
         clamp_window_to_work(s, hwnd, s->w_pt, s->h_pt, false);
         if (!win_shell_alive(s)) {
@@ -2049,13 +2447,16 @@ static void destroy_shell(WinShell *s, bool save_png) {
     }
 
     if (s->hwnd) {
-        for (uint32_t i = 0u; i < MAX_HOTKEYS; i++) {
+        for (size_t i = 0u; i < s->hotkeys_cap; i++) {
             if (s->hotkeys[i].used) {
                 (void)UnregisterHotKey(s->hwnd, (int)s->hotkeys[i].id);
                 s->hotkeys[i].used = false;
             }
         }
     }
+    free(s->hotkeys);
+    s->hotkeys = NULL;
+    s->hotkeys_cap = 0u;
 
     AcquireSRWLockExclusive(&s->a11y_mu);
     UiWinA11y *old_a11y = s->a11y;
@@ -2074,6 +2475,11 @@ static void destroy_shell(WinShell *s, bool save_png) {
         DestroyWindow(s->hwnd);
         s->hwnd = NULL;
         win_wndclass_release();
+    }
+
+    if (s->hires_timer) {
+        CloseHandle(s->hires_timer);
+        s->hires_timer = NULL;
     }
 
     if (s->wake_event) {
@@ -2158,7 +2564,10 @@ UiWinSpaceAction ui_win_classify_space_key(uint32_t mods, bool altgr, bool kbd_o
 static void pump_win_messages(void) {
     MSG msg;
     while (PeekMessageW(&msg, NULL, 0u, 0u, PM_REMOVE)) {
-        if (msg.message == WM_QUIT) break;
+        if (msg.message == WM_QUIT) {
+            fan_out_quit_app();
+            break;
+        }
         bool skip_translate = false;
         bool skip_dispatch = false;
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_SPACE && msg.hwnd) {
@@ -2200,6 +2609,79 @@ static void pump_win_messages(void) {
 // -----------------------------------------------------------------------------
 // Windows internal helper exports (declared in ui_win.h)
 // -----------------------------------------------------------------------------
+void blood_win_wake_ui(void) {
+    HANDLE ev = win_global_wake_event();
+    if (ev) (void)SetEvent(ev);
+}
+
+uint32_t blood_win_set_window_opacity(void *hwnd, float alpha) {
+    if (!hwnd || isnan(alpha)) return 0u;
+    if (alpha < 0.0f) alpha = 0.0f;
+    else if (alpha > 1.0f) alpha = 1.0f;
+
+    UiHostBorrow wb __attribute__((cleanup(ui_host_borrow_end))) = { &g_shells, 0uLL, NULL };
+    WinShell *s = borrow_shell_for_hwnd((HWND)hwnd, &wb.handle);
+    wb.ptr = s;
+    if (!s || s->headless || !s->hwnd || ui_shell_core_is_closing(&s->core)) return 0u;
+    if (s->owner_tid != GetCurrentThreadId()) return 0u;
+    if (alpha == s->opacity) return 1u;
+
+    if (s->uses_dcomp) {
+        if (!s->dcomp_dev || !s->dcomp_visual) return 0u;
+        if (alpha >= 1.0f) {
+            if (s->dcomp_effect_attached) {
+                if (FAILED(s->dcomp_visual->lpVtbl->SetEffect(s->dcomp_visual, NULL))) return 0u;
+                s->dcomp_effect_attached = false;
+                if (FAILED(s->dcomp_dev->lpVtbl->Commit(s->dcomp_dev))) return 0u;
+            }
+            s->opacity = 1.0f;
+            return 1u;
+        }
+        if (!s->dcomp_effect) {
+            BloodDCompEffectGroup *eg = NULL;
+            HRESULT hr = s->dcomp_dev->lpVtbl->CreateEffectGroup(s->dcomp_dev, &eg);
+            if (FAILED(hr) || !eg) return 0u;
+            s->dcomp_effect = eg;
+        }
+        if (FAILED(s->dcomp_effect->lpVtbl->SetOpacity(s->dcomp_effect, alpha))) return 0u;
+        if (!s->dcomp_effect_attached) {
+            if (FAILED(s->dcomp_visual->lpVtbl->SetEffect(s->dcomp_visual, s->dcomp_effect))) return 0u;
+            s->dcomp_effect_attached = true;
+        }
+        if (FAILED(s->dcomp_dev->lpVtbl->Commit(s->dcomp_dev))) return 0u;
+        s->opacity = alpha;
+        return 1u;
+    }
+
+    LONG_PTR ex = GetWindowLongPtrW(s->hwnd, GWL_EXSTYLE);
+    if ((ex & WS_EX_LAYERED) == 0) {
+        if (alpha >= 1.0f) {
+            s->opacity = 1.0f;
+            return 1u;
+        }
+        SetLastError(0u);
+        if (SetWindowLongPtrW(s->hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED) == 0 && GetLastError() != 0u) {
+            return 0u;
+        }
+    }
+    BYTE b_alpha = (BYTE)llround((double)alpha * 255.0);
+    if (!SetLayeredWindowAttributes(s->hwnd, 0u, b_alpha, LWA_ALPHA)) return 0u;
+    s->opacity = alpha;
+    return 1u;
+}
+
+static bool win_cursor_in_client(HWND hwnd) {
+    if (!hwnd || !IsWindowVisible(hwnd)) return false;
+    POINT pt = { 0, 0 };
+    if (!GetCursorPos(&pt)) return false;
+    if (WindowFromPoint(pt) != hwnd) return false;
+    RECT cr = { 0 };
+    POINT client_pt = pt;
+    if (!GetClientRect(hwnd, &cr) || !ScreenToClient(hwnd, &client_pt)) return false;
+    if (!PtInRect(&cr, client_pt)) return false;
+    return SendMessageW(hwnd, WM_NCHITTEST, 0u, MAKELPARAM(pt.x, pt.y)) == HTCLIENT;
+}
+
 uint64_t ui_win_post_wake(uint64_t host) {
     BORROW_SHELL(s, host);
     if (!s) return 0uLL;
@@ -2223,7 +2705,8 @@ uint64_t ui_win_set_cursor(uint64_t host, uint32_t cursor) {
     }
     HCURSOR prev = s->hcursor;
     s->hcursor = LoadCursorW(NULL, idc);
-    if (!s->headless && s->hwnd && s->hcursor != prev) {
+    if (!s->headless && s->hwnd && s->hcursor != prev && s->owner_tid == GetCurrentThreadId()
+        && win_cursor_in_client(s->hwnd)) {
         SetCursor(s->hcursor);
     }
     return 1uLL;
@@ -2292,7 +2775,9 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
     s->is_overlay = (base_kind == UI_WINDOW_OVERLAY_HUD);
     s->is_panel = (base_kind == UI_WINDOW_FLOATING_PANEL) || s->is_overlay;
     s->no_key = ((kind & UI_WINDOW_NO_KEY) != 0uLL) || s->is_overlay;
+    s->activating = ((kind & UI_WINDOW_ACTIVATING) != 0uLL) && !s->no_key;
     s->ignores_mouse = (kind & UI_WINDOW_IGNORES_MOUSE) != 0uLL;
+    s->opacity = 1.0f;
     if ((kind & UI_WINDOW_HEADLESS_DAEMON) != 0uLL) {
         s->headless_daemon = true;
         s->custom_headless = true;
@@ -2380,10 +2865,13 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
 
     if (!pub_s->headless && !pub_s->hidden && win_shell_alive(pub_s)) {
         HWND show_hwnd = pub_s->hwnd;
-        ShowWindow(show_hwnd, pub_s->no_key ? SW_SHOWNOACTIVATE : SW_SHOW);
+        if (!pub_s->has_presented) set_shell_cloaked(pub_s, true);
+        bool non_act = win_shell_non_activating(pub_s);
+        ShowWindow(show_hwnd, non_act ? SW_SHOWNOACTIVATE : SW_SHOW);
         if (!win_shell_alive(pub_s)) return 0uLL;
         UpdateWindow(pub_s->hwnd);
         if (!win_shell_alive(pub_s)) return 0uLL;
+        if (pub_s->cloaked && !non_act) pub_s->pending_activate = true;
     }
 
     return handle;
@@ -2431,13 +2919,16 @@ uint64_t blood_ui_adopt(uint64_t host) {
         return 0uLL;
     }
     if (ui_shell_core_live_active(&s->core)) return 0uLL;
-    for (uint32_t i = 0u; i < MAX_HOTKEYS; i++) {
+    for (size_t i = 0u; i < s->hotkeys_cap; i++) {
         if (s->hotkeys[i].used) {
             if (!s->headless && s->hwnd) (void)UnregisterHotKey(s->hwnd, (int)s->hotkeys[i].id);
             s->hotkeys[i].used = false;
             s->hotkeys[i].id = 0u;
         }
     }
+    free(s->hotkeys);
+    s->hotkeys = NULL;
+    s->hotkeys_cap = 0u;
     if (!s->headless && s->hwnd) {
         MSG hm;
         while (PeekMessageW(&hm, s->hwnd, WM_HOTKEY, WM_HOTKEY, PM_REMOVE)) {}
@@ -2448,11 +2939,12 @@ uint64_t blood_ui_adopt(uint64_t host) {
             (void)ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0u);
             ImmReleaseContext(s->hwnd, himc);
         }
+        (void)ImmAssociateContextEx(s->hwnd, NULL, 0u);
     }
     HCURSOR arrow = LoadCursorW(NULL, IDC_ARROW);
     HCURSOR prev_cursor = s->hcursor;
     s->hcursor = arrow;
-    if (!s->headless && s->hwnd && s->hcursor != prev_cursor) SetCursor(arrow);
+    if (!s->headless && s->hwnd && s->hcursor != prev_cursor && win_cursor_in_client(s->hwnd)) SetCursor(arrow);
     UiWinA11y *fresh_a11y = ui_win_a11y_create(s->title, on_a11y_action, s);
     AcquireSRWLockExclusive(&s->a11y_mu);
     AcquireSRWLockExclusive(&s->mu);
@@ -2493,6 +2985,8 @@ uint64_t blood_ui_adopt(uint64_t host) {
         return 0uLL;
     }
     if (s->headless) s->custom_headless = true;
+    s->buttons_down = 0u;
+    HWND adopt_hwnd = s->headless ? NULL : s->hwnd;
     s->pending_high_surrogate = 0u;
     s->consumed_keys = 0u;
     win_clear_pending_char(s);
@@ -2539,6 +3033,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
     ReleaseSRWLockExclusive(&s->mu);
     ReleaseSRWLockExclusive(&s->a11y_mu);
     if (discard_a11y) ui_win_a11y_destroy(discard_a11y);
+    if (adopt_hwnd && GetCapture() == adopt_hwnd) ReleaseCapture();
     signal_wake_post_hwnd(s);
     return host;
 }
@@ -2548,13 +3043,45 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
     BORROW_SHELL(s, host);
     if (!s || s->headless || !s->hwnd) return 0uLL;
     bool want_hidden = (visible == 0uLL);
-    if (s->hidden == want_hidden) return 0uLL;
-    s->hidden = want_hidden;
     if (want_hidden) {
+        if (s->hidden) return 0uLL;
+        s->hidden = true;
+        s->animating = false;
+        s->pending_activate = false;
+        HWND hide_hwnd = s->hwnd;
+        if (GetCapture() == hide_hwnd) ReleaseCapture();
+        if (!win_shell_alive(s)) return 0uLL;
         ShowWindow(s->hwnd, SW_HIDE);
+        if (!win_shell_alive(s)) return 0uLL;
+        if (s->cloaked) set_shell_cloaked(s, false);
+        return 1uLL;
+    }
+
+    bool was_hidden = s->hidden;
+    bool non_act = win_shell_non_activating(s);
+    s->hidden = false;
+    if (was_hidden && !s->has_presented) set_shell_cloaked(s, true);
+    HWND show_hwnd = s->hwnd;
+    if (non_act) {
+        ShowWindow(show_hwnd, SW_SHOWNOACTIVATE);
+        if (!win_shell_alive(s)) return 0uLL;
+        if (s->is_overlay && (GetWindowLongPtrW(s->hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
+            (void)SetWindowPos(s->hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            if (!win_shell_alive(s)) return 0uLL;
+        }
+        if (was_hidden) UpdateWindow(s->hwnd);
     } else {
-        ShowWindow(s->hwnd, s->no_key ? SW_SHOWNOACTIVATE : SW_SHOW);
-        UpdateWindow(s->hwnd);
+        ShowWindow(show_hwnd, IsIconic(show_hwnd) ? SW_RESTORE : SW_SHOW);
+        if (!win_shell_alive(s)) return 0uLL;
+        if (was_hidden) {
+            UpdateWindow(s->hwnd);
+            if (!win_shell_alive(s)) return 0uLL;
+        }
+        if (s->cloaked) {
+            s->pending_activate = true;
+        } else {
+            (void)SetForegroundWindow(s->hwnd);
+        }
     }
     return 1uLL;
 }
@@ -2572,6 +3099,9 @@ uint64_t blood_ui_set_title(uint64_t host, const uint8_t *title, uint64_t title_
         if (tl > 0u) memcpy(s->title, title, tl);
     }
     s->title[tl] = '\0';
+    AcquireSRWLockShared(&s->a11y_mu);
+    if (s->a11y) ui_win_a11y_set_title(s->a11y, s->title);
+    ReleaseSRWLockShared(&s->a11y_mu);
     if (s->headless) return 1uLL;
     if (!s->hwnd) return 0uLL;
     wchar_t wtitle[256];
@@ -2717,9 +3247,16 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
         ReleaseSRWLockExclusive(&s->mu);
         if (!custom) return headless_next_event(s, ev_buf);
         if (ui_shell_core_is_closing(&s->core)) return 0uLL;
-        if (empty && !explicit_wake && wait_ms > 0uLL && s->wake_event) {
+        if (empty && !explicit_wake && wait_ms > 0uLL) {
             DWORD timeout = wait_ms > 2000uLL ? 2000u : (DWORD)wait_ms;
-            (void)WaitForSingleObject(s->wake_event, timeout);
+            HANDLE handles[2] = { NULL, NULL };
+            DWORD n_handles = 0u;
+            if (s->wake_event) handles[n_handles++] = s->wake_event;
+            HANDLE gw = win_global_wake_event();
+            if (gw) handles[n_handles++] = gw;
+            if (n_handles > 0u) {
+                (void)WaitForMultipleObjects(n_handles, handles, FALSE, timeout);
+            }
         }
         return drain_inbox(s, ev_buf, ev_cap);
     }
@@ -2741,7 +3278,8 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
         s->next_tick_ns = now;
     }
     bool frame_ready_woke = false;
-    if (empty && !explicit_wake && !ui_shell_core_is_closing(&s->core)) {
+    bool sibling_pending = empty && !explicit_wake && any_live_inbox_pending();
+    if (empty && !explicit_wake && !sibling_pending && !ui_shell_core_is_closing(&s->core)) {
         DWORD timeout = wait_ms > 2000uLL ? 2000u : (DWORD)wait_ms;
         HANDLE frame_ev = NULL;
         if (drive_ticks) {
@@ -2756,22 +3294,96 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
             }
         }
         if (timeout > 0u) {
-            HANDLE handles[2] = { NULL, NULL };
+            // Slots: self wake + global wake + self frame + up to UI_MAX_WINDOWS-1 sibling frames + hires timer.
+            HANDLE handles[UI_MAX_WINDOWS + 3u] = { 0 };
+            _Static_assert(UI_MAX_WINDOWS + 3u < MAXIMUM_WAIT_OBJECTS, "wait handle count fits MsgWaitForMultipleObjectsEx");
             DWORD n_handles = 0u;
             DWORD frame_idx = 0u;
             if (s->wake_event) handles[n_handles++] = s->wake_event;
+            HANDLE gw = win_global_wake_event();
+            if (gw) handles[n_handles++] = gw;
             if (frame_ev) {
                 frame_idx = n_handles;
                 handles[n_handles++] = frame_ev;
             }
+
+            // Include animating same-thread sibling swapchains so polling an idle/hidden window
+            // still wakes on sibling VSync (120/165/240 Hz) without polling.
+            WinAnimSibCtx sib_ctx = { .self = s, .tid = GetCurrentThreadId(), .count = 0u };
+            (void)ui_host_table_for_each(&g_shells, collect_anim_sibling_handles, &sib_ctx);
+            WinShell *sib_ptrs[UI_MAX_WINDOWS] = { 0 };
+            uint64_t sib_ids[UI_MAX_WINDOWS] = { 0 };
+            DWORD sib_idx[UI_MAX_WINDOWS] = { 0 };
+            uint32_t n_sib = 0u;
+            for (uint32_t i = 0u; i < sib_ctx.count && n_handles + 1u < UI_MAX_WINDOWS + 3u; i++) {
+                uint64_t sid = sib_ctx.ids[i];
+                WinShell *sib = (WinShell *)ui_host_table_borrow(&g_shells, sid);
+                if (!sib) continue;
+                HANDLE sev = (!sib->hidden && sib->animating && (!sib->hwnd || !IsIconic(sib->hwnd)) && sib->gpu)
+                    ? (HANDLE)ui_gpu_frame_latency_handle(sib->gpu)
+                    : NULL;
+                if (sev) {
+                    sib_ptrs[n_sib] = sib;
+                    sib_ids[n_sib] = sid;
+                    sib_idx[n_sib] = n_handles;
+                    handles[n_handles++] = sev;
+                    n_sib++;
+                } else {
+                    ui_host_table_end_borrow(&g_shells, sid);
+                }
+            }
+            if (n_sib > 0u && timeout > FRAME_LATENCY_POLL_CAP_MS) {
+                timeout = FRAME_LATENCY_POLL_CAP_MS;
+            }
+
+            // Avoid Windows' default 15.625 ms timer quantization for sub-16 ms waits without
+            // raising the process-wide timer interrupt rate while idle.
+            DWORD wait_timeout = timeout;
+            bool timer_armed = false;
+            DWORD timer_idx = 0u;
+            if (timeout < 16u) {
+                if (!s->hires_timer && !s->hires_timer_tried) {
+                    s->hires_timer_tried = true;
+                    s->hires_timer = CreateWaitableTimerExW(
+                        NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                        TIMER_MODIFY_STATE | SYNCHRONIZE
+                    );
+                }
+                if (s->hires_timer) {
+                    LARGE_INTEGER due;
+                    due.QuadPart = -(LONGLONG)timeout * 10000LL;
+                    if (SetWaitableTimer(s->hires_timer, &due, 0, NULL, NULL, FALSE)) {
+                        timer_idx = n_handles;
+                        handles[n_handles++] = s->hires_timer;
+                        timer_armed = true;
+                        wait_timeout = timeout + 16u;
+                    }
+                }
+            }
+
             DWORD wr = MsgWaitForMultipleObjectsEx(
-                n_handles, n_handles > 0u ? handles : NULL, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE
+                n_handles, n_handles > 0u ? handles : NULL, wait_timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE
             );
+            if (timer_armed && wr != WAIT_OBJECT_0 + timer_idx) {
+                (void)CancelWaitableTimer(s->hires_timer);
+            }
             // Record the consumed semaphore token before pump_win_messages() so any re-entrant
             // live-resize present does not wait twice on the waitable swapchain handle.
             if (frame_ev && wr == WAIT_OBJECT_0 + frame_idx) {
                 ui_gpu_note_frame_latency_ready(s->gpu);
                 frame_ready_woke = true;
+            } else {
+                for (uint32_t k = 0u; k < n_sib; k++) {
+                    if (wr == WAIT_OBJECT_0 + sib_idx[k]) {
+                        ui_gpu_note_frame_latency_ready(sib_ptrs[k]->gpu);
+                        // Allow the sibling's next non-blocking poll to emit EV_TICK at native VSync.
+                        sib_ptrs[k]->next_tick_ns = 0uLL;
+                        break;
+                    }
+                }
+            }
+            for (uint32_t k = 0u; k < n_sib; k++) {
+                ui_host_table_end_borrow(&g_shells, sib_ids[k]);
             }
         }
         pump_win_messages();
@@ -2943,8 +3555,8 @@ static const WinIconMap k_win_icon_map[] = {
     { "terminal.fill",              "\xEE\x9D\x96", ">", true },               // E756 CommandPrompt / >
     { "lock",                       "\xEE\x9C\xAE", "\xE2\x80\xA2", true }, // E72E Lock / •
     { "lock.fill",                  "\xEE\x9C\xAE", "\xE2\x80\xA2", true }, // E72E Lock / •
-    { "eye",                        "\xEE\x9E\xB3", "o", true },               // E7B3 View / o
-    { "eye.slash",                  "\xEE\xA3\xB4", "-", true },               // E8F4 RedEye (MDL2+Fluent) / -
+    { "eye",                        "\xEE\xA2\x90", "o", true },               // E890 View / o
+    { "eye.slash",                  "\xEE\xB4\x9A", "-", true },               // ED1A Hide / -
     { "link",                       "\xEE\x9C\x9B", "#", true },               // E71B Link / #
     { "globe",                      "\xEE\x9D\xB4", "o", true },               // E774 Globe / o
     { "clock",                      "\xEE\xA0\xA3", "o", true },               // E823 Recent / o
@@ -2955,6 +3567,82 @@ static const WinIconMap k_win_icon_map[] = {
     { "house.fill",                 "\xEE\xA0\x8F", "^", true },               // E80F Home / ^
     { "square.and.arrow.up",        "\xEE\x9C\xAD", "^", true },               // E72D Share / ^
     { "tray",                       "\xEE\xA3\xB1", "=", true },               // E8F1 Library / =
+    { "arrow.triangle.2.circlepath",              "\xEE\xA2\x95", "\xE2\x86\xBB", true }, // E895 Sync / ↻
+    { "arrow.up.and.down",                        "\xEE\xA3\x8B", "\xE2\x86\x95", true }, // E8CB Sort / ↕
+    { "arrow.up.right.square",                    "\xEE\xA2\xA7", "\xE2\x86\x97", true }, // E8A7 OpenInNewWindow / ↗
+    { "arrow.uturn.backward",                     "\xEE\x9E\xA7", "\xE2\x86\xA9", true }, // E7A7 Undo / ↩
+    { "arrow.uturn.backward.square",              "\xEE\xA5\x84", "\xE2\x86\xA9", true }, // E944 ReturnToWindow / ↩
+    { "return",                                   "\xEE\x9D\x91", "\xE2\x86\xB5", true }, // E751 ReturnKey / ↵
+    { "return.left",                              "\xEE\x9D\x91", "\xE2\x86\xB5", true }, // E751 ReturnKey / ↵
+    { "square.and.arrow.down",                    "\xEE\xA2\x96", "\xE2\x86\x93", true }, // E896 Download / ↓
+    { "tray.and.arrow.down",                      "\xEE\xA2\x96", "\xE2\x86\x93", true }, // E896 Download / ↓
+    { "antenna.radiowaves.left.and.right",        "\xEE\xA2\x8A", "*",            true }, // E88A WifiHotspot / *
+    { "mic",                                      "\xEE\x9C\xA0", "o",            true }, // E720 Microphone / o
+    { "mic.fill",                                 "\xEE\xB1\xB1", "o",            true }, // EC71 MicOn / o
+    { "mic.slash",                                "\xEF\x9E\x81", "/",            true }, // F781 MicOff2 / /
+    { "speaker.slash",                            "\xEE\x9D\x8F", "x",            true }, // E74F Mute / x
+    { "speaker.wave.2",                           "\xEE\xA6\x94", ")",            true }, // E994 Volume2 / )
+    { "waveform",                                 "\xEE\xA4\xBE", "~",            true }, // E93E Streaming / ~
+    { "waveform.badge.mic",                       "\xEF\x84\xAE", "~",            true }, // F12E MicrophoneListening / ~
+    { "waveform.badge.plus",                      "\xEE\xA3\x96", "+",            true }, // E8D6 Audio / +
+    { "waveform.circle",                          "\xEE\xA4\xBE", "~",            true }, // E93E Streaming / ~
+    { "waveform.path.ecg",                        "\xEE\xA7\x99", "~",            true }, // E9D9 Diagnostic / ~
+    { "play.circle",                              "\xEE\x9D\xA8", "\xE2\x96\xB8", true }, // E768 Play / ▸
+    { "pause.circle",                             "\xEF\x8B\x99", "=",            true }, // F2D9 CirclePause (Fluent) / =
+    { "stop.circle",                              "\xEE\xB8\x9B", "\xE2\x96\xA0", true }, // EE1B RecordStop (Fluent) / ■
+    { "stop.circle.fill",                         "\xEE\xB8\x9B", "\xE2\x96\xA0", true }, // EE1B RecordStop (Fluent) / ■
+    { "record.circle",                            "\xEE\x9F\x88", "\xE2\x97\x8F", true }, // E7C8 Record / ●
+    { "recordingtape",                            "\xEE\xA5\xAA", "o",            true }, // E96A StorageTape / o
+    { "video",                                    "\xEE\x9C\x94", "\xE2\x96\xB8", true }, // E714 Video / ▸
+    { "video.fill",                               "\xEE\xA8\x8C", "\xE2\x96\xB8", true }, // EA0C VideoSolid / ▸
+    { "camera",                                   "\xEE\x9C\xA2", "\xE2\x96\xA1", true }, // E722 Camera / □
+    { "camera.viewfinder",                        "\xEE\x9C\xA2", "\xE2\x96\xA1", true }, // E722 Camera / □
+    { "crop",                                     "\xEE\x9E\xA8", "#",            true }, // E7A8 Crop / #
+    { "photo",                                    "\xEE\xAE\x9F", "\xE2\x96\xA1", true }, // EB9F Photo2 / □
+    { "viewfinder",                               "\xEF\x86\xA2", "\xE2\x96\xA1", true }, // F1A2 FullView (Fluent) / □
+    { "text.viewfinder",                          "\xEF\x9A\x83", "A",            true }, // F683 TextSelect (Fluent) / A
+    { "rectangle.dashed",                         "\xEE\xBC\xA0", "\xE2\x96\xA1", true }, // EF20 Marquee / □
+    { "app.dashed",                               "\xEE\xBC\xA0", "\xE2\x96\xA1", true }, // EF20 Marquee / □
+    { "display",                                  "\xEE\x9F\xB4", "\xE2\x96\xA1", true }, // E7F4 TVMonitor / □
+    { "macwindow",                                "\xEE\x9C\xB7", "\xE2\x96\xA1", true }, // E737 Favicon / □
+    { "menubar.rectangle",                        "\xEE\xB5\xAE", "=",            true }, // ED6E Snaptop (Fluent) / =
+    { "rectangle.bottomthird.inset.filled",       "\xEE\xA4\x8E", "_",            true }, // E90E DockBottom / _
+    { "rectangle.stack.badge.minus",              "\xEE\xA3\xA6", "-",            true }, // E8E6 ClearSelection / -
+    { "capslock",                                 "\xEE\x9D\x92", "\xE2\x87\xAA", true }, // E752 UpArrowShiftKey / ⇪
+    { "command",                                  "\xEE\xB6\xA7", "^",            true }, // EDA7 KeyboardShortcut / ^
+    { "computermouse",                            "\xEE\xA5\xA2", "o",            true }, // E962 Mouse / o
+    { "hand.raised",                              "\xEF\x89\xB1", "*",            true }, // F271 PointerHand / *
+    { "hand.tap",                                 "\xEE\xA0\x95", "*",            true }, // E815 Touch / *
+    { "keyboard",                                 "\xEE\x9D\xA5", "#",            true }, // E765 KeyboardClassic / #
+    { "memorychip",                               "\xEE\xBA\xA1", "#",            true }, // EEA1 CPU (Fluent) / #
+    { "circle.lefthalf.filled",                   "\xEE\x9E\xA1", "\xE2\x97\x90", true }, // E7A1 Contrast (Fluent) / ◐
+    { "paintpalette",                             "\xEE\x9E\x90", "*",            true }, // E790 Color / *
+    { "sun.max",                                  "\xEE\x9C\x86", "\xE2\x98\x80", true }, // E706 Brightness / ☀
+    { "pencil.and.outline",                       "\xEE\xA4\xA9", "/",            true }, // E929 Handwriting / /
+    { "pencil.tip",                               "\xEE\xB5\xA3", "/",            true }, // ED63 Pencil / /
+    { "pencil.tip.crop.circle",                   "\xEE\xB7\x86", "/",            true }, // EDC6 PenWorkspace / /
+    { "signature",                                "\xEE\xBC\xBF", "~",            true }, // EF3F SignatureCapture / ~
+    { "book.closed",                              "\xEE\xA0\xAD", "\xE2\x96\xA1", true }, // E82D Dictionary / □
+    { "text.book.closed",                         "\xEE\xA0\xAD", "\xE2\x96\xA1", true }, // E82D Dictionary / □
+    { "captions.bubble",                          "\xEE\xB4\x9E", "=",            true }, // ED1E Subtitles / =
+    { "chevron.left.forwardslash.chevron.right",  "\xEE\xA5\x83", "<>",           true }, // E943 Code / <>
+    { "clipboard",                                "\xEF\x83\xA3", "\xE2\x96\xA1", true }, // F0E3 ClipboardList / □
+    { "doc.on.clipboard",                         "\xEE\x9D\xBF", "\xE2\x96\xA1", true }, // E77F Paste / □
+    { "list.bullet",                              "\xEE\xA3\xBD", "=",            true }, // E8FD BulletedList / =
+    { "number",                                   "#",            "#",            false }, // ASCII # (no standalone PUA glyph)
+    { "quote.bubble",                             "\xEE\xA4\x8A", "\"",           true }, // E90A Comment / "
+    { "text.append",                              "\xEE\xB3\x88", "+",            true }, // ECC8 AddTo / +
+    { "text.badge.checkmark",                     "\xEE\xA7\x95", "\xE2\x9C\x93", true }, // E9D5 CheckList / ✓
+    { "text.badge.minus",                         "\xEE\xB3\x89", "-",            true }, // ECC9 RemoveFrom / -
+    { "text.cursor",                              "\xEE\xA4\xB3", "I",            true }, // E933 IBeam / I
+    { "text.quote",                               "\xEE\xA6\xB2", "\"",           true }, // E9B2 LeftDoubleQuote / "
+    { "chart.bar",                                "\xEE\xA7\x92", "#",            true }, // E9D2 AreaChart / #
+    { "clock.arrow.circlepath",                   "\xEE\xA0\x9C", "\xE2\x86\xBA", true }, // E81C History / ↺
+    { "exclamationmark.triangle.fill",            "\xEE\xA0\x94", "!",            true }, // E814 IncidentTriangle / !
+    { "flask",                                    "\xEF\x86\x96", "*",            true }, // F196 Beaker (Fluent) / *
+    { "person.2.slash",                           "\xEE\xA3\xB8", "x",            true }, // E8F8 BlockContact / x
+    { "person.2.wave.2",                          "\xEE\x9C\x96", "o",            true }, // E716 People / o
+    { "timer",                                    "\xEE\xA4\x96", "o",            true }, // E916 Stopwatch / o
 };
 
 static void *win_ensure_buf(void *ptr, size_t *cap, size_t need, size_t elem_size) {
@@ -3005,14 +3693,25 @@ static bool win_caller_run_valid(const TextRun *tr, const uint8_t *text_bytes, u
     return true;
 }
 
-static const char *win_lookup_symbol(const uint8_t *name, uint32_t len, bool has_icon_face, uint8_t *out_face) {
+static uint32_t win_decode_pua_utf8(const char *s) {
+    const uint8_t *b = (const uint8_t *)s;
+    if (!b || (b[0] & 0xF0u) != 0xE0u || (b[1] & 0xC0u) != 0x80u || (b[2] & 0xC0u) != 0x80u) return 0u;
+    return ((uint32_t)(b[0] & 0x0Fu) << 12) | ((uint32_t)(b[1] & 0x3Fu) << 6) | (uint32_t)(b[2] & 0x3Fu);
+}
+
+static const char *win_lookup_symbol(const uint8_t *name, uint32_t len, const UiText *txt, bool has_icon_face, uint8_t *out_face) {
     size_t n = sizeof(k_win_icon_map) / sizeof(k_win_icon_map[0]);
     for (size_t i = 0u; i < n; i++) {
         size_t kl = strlen(k_win_icon_map[i].name);
         if (kl == (size_t)len && memcmp(k_win_icon_map[i].name, name, kl) == 0) {
             if (has_icon_face && k_win_icon_map[i].is_pua) {
-                *out_face = (uint8_t)UI_FACE_ICON;
-                return k_win_icon_map[i].fluent;
+                // Guard Fluent-only PUA codepoints when falling back to Segoe MDL2 Assets
+                // (Windows 10) or an older SegoeIcons.ttf so missing glyphs never draw tofu.
+                uint32_t cp = win_decode_pua_utf8(k_win_icon_map[i].fluent);
+                if (cp != 0u && ui_text_has_icon_glyph(txt, cp)) {
+                    *out_face = (uint8_t)UI_FACE_ICON;
+                    return k_win_icon_map[i].fluent;
+                }
             }
             *out_face = 0u;
             return (!k_win_icon_map[i].is_pua) ? k_win_icon_map[i].fluent : k_win_icon_map[i].ascii;
@@ -3135,7 +3834,8 @@ static void win_lower_icons(
     if (!text_bytes && text_len > 0uLL) text_len = 0uLL;
     if (text_len > (uint64_t)SIZE_MAX) return;
     uint32_t in_n = (uint32_t)(icon_count < (uint64_t)UINT32_MAX ? icon_count : (uint64_t)UINT32_MAX);
-    bool has_icon_face = ui_text_has_icon_face(ui_gpu_text(s->gpu));
+    const UiText *txt = ui_gpu_text(s->gpu);
+    bool has_icon_face = ui_text_has_icon_face(txt);
     bool copied_text = false;
     bool copied_clips = false;
     uint32_t ic_out = 0u;
@@ -3247,7 +3947,7 @@ static void win_lower_icons(
                 glyph = is_dir ? "\xE2\x96\xA0" : "\xE2\x96\xA1";
             }
         } else {
-            glyph = win_lookup_symbol(name, ic->byte_len, has_icon_face, &face);
+            glyph = win_lookup_symbol(name, ic->byte_len, txt, has_icon_face, &face);
         }
         tr.face = face;
 
@@ -3369,10 +4069,6 @@ uint64_t blood_ui_present_frame(
     BORROW_SHELL(s, host);
     if (!s || !s->gpu) return 0uLL;
     bool offscreen_only = (flags & UI_PRESENT_OFFSCREEN) != 0uLL;
-    if (s->hidden && !s->headless && !offscreen_only) {
-        if ((flags & 1uLL) == 0uLL) s->animating = false;
-        return 0uLL;
-    }
     if (!offscreen_only) {
         bool active = (flags & 1uLL) != 0uLL;
         if (active && !s->animating) s->next_tick_ns = mono_ns() + TICK_NS;
@@ -3447,7 +4143,20 @@ uint64_t blood_ui_present_frame(
     if (!offscreen_only && s->uses_dcomp) {
         (void)sync_dcomp_swapchain(s);
     }
-    if (!offscreen_only && !s->headless && s->live_frame_limit > 0) {
+    if (!offscreen_only && !s->headless) {
+        s->has_presented = true;
+        if (s->cloaked && !s->hidden && s->hwnd) {
+            (void)DwmFlush();
+            set_shell_cloaked(s, false);
+            if (s->pending_activate) {
+                s->pending_activate = false;
+                if (!win_shell_non_activating(s) && win_shell_alive(s)) {
+                    (void)SetForegroundWindow(s->hwnd);
+                }
+            }
+        }
+    }
+    if (!offscreen_only && !s->headless && !s->hidden && s->live_frame_limit > 0) {
         s->live_frames_presented++;
         if (s->live_frames_presented >= (uint32_t)s->live_frame_limit && !s->live_quit_sent) {
             s->live_quit_sent = true;
@@ -3482,10 +4191,12 @@ float blood_ui_measure_text(
     const uint8_t *family, uint64_t family_len
 ) {
     BORROW_SHELL(s, host);
-    if (!s || !s->gpu) return 0.0f;
+    if (!s || !s->gpu || weight > (uint64_t)UINT32_MAX) return 0.0f;
+    // Font.measure_key() packs feature bits (0x7ff00) above the 8-bit face slot.
+    _Static_assert(UI_FACE_SLOTS == 256u, "8-bit face slot mask requires 256 slots");
     return ui_text_measure(
         ui_gpu_text(s->gpu), effective_scale(s), text, text_len, size_pt,
-        (uint32_t)(weight < UI_FACE_SLOTS ? weight : 0u), family, family_len
+        (uint32_t)(weight & 255u), family, family_len
     );
 }
 
@@ -3583,7 +4294,7 @@ float blood_ui_ui_scale(uint64_t host) {
 
 // 23. blood_ui_register_hotkey
 static uint64_t unregister_hotkey_locked_slot(WinShell *s, uint32_t id) {
-    for (uint32_t i = 0u; i < MAX_HOTKEYS; i++) {
+    for (size_t i = 0u; i < s->hotkeys_cap; i++) {
         if (s->hotkeys[i].used && s->hotkeys[i].id == id) {
             if (!s->headless && s->hwnd) (void)UnregisterHotKey(s->hwnd, (int)id);
             s->hotkeys[i].used = false;
@@ -3594,14 +4305,25 @@ static uint64_t unregister_hotkey_locked_slot(WinShell *s, uint32_t id) {
     return 0uLL;
 }
 
+static ptrdiff_t reserve_hotkey_slot(WinShell *s) {
+    for (size_t i = 0u; i < s->hotkeys_cap; i++) {
+        if (!s->hotkeys[i].used) return (ptrdiff_t)i;
+    }
+    size_t old_cap = s->hotkeys_cap;
+    if (old_cap >= (size_t)PTRDIFF_MAX) return -1;
+    WinHotkeySlot *grown = (WinHotkeySlot *)win_ensure_buf(
+        s->hotkeys, &s->hotkeys_cap, old_cap + 1u, sizeof(WinHotkeySlot));
+    if (!grown) return -1;
+    s->hotkeys = grown;
+    memset(grown + old_cap, 0, (s->hotkeys_cap - old_cap) * sizeof(WinHotkeySlot));
+    return (ptrdiff_t)old_cap;
+}
+
 uint64_t blood_ui_register_hotkey(uint64_t host, uint64_t id, uint64_t key_code, uint64_t mods) {
     BORROW_SHELL(s, host);
     if (!s || id == 0uLL || id > 0xBFFFuLL || key_code > UINT32_MAX) return 0uLL;
     (void)unregister_hotkey_locked_slot(s, (uint32_t)id);
-    int free_i = -1;
-    for (int i = 0; i < (int)MAX_HOTKEYS && free_i < 0; i++) {
-        if (!s->hotkeys[i].used) free_i = i;
-    }
+    ptrdiff_t free_i = reserve_hotkey_slot(s);
     if (free_i < 0) return 0uLL;
     if (!s->headless && s->hwnd) {
         UINT fs = MOD_NOREPEAT;
@@ -3694,9 +4416,7 @@ uint64_t blood_ui_panel_origin(uint64_t host, float *xy_out, uint64_t xy_cap) {
     if (!s->headless && s->hwnd) {
         RECT r = { 0 };
         if (GetWindowRect(s->hwnd, &r)) {
-            float sc = s->scale > 0.0f ? s->scale : 1.0f;
-            xy_out[0] = (float)r.left / sc;
-            xy_out[1] = (float)r.top / sc;
+            win_phys_to_logical_origin(s->hwnd, s->scale, r.left, r.top, &xy_out[0], &xy_out[1]);
             return 1uLL;
         }
     }
@@ -3712,20 +4432,101 @@ uint64_t blood_ui_panel_origin(uint64_t host, float *xy_out, uint64_t xy_cap) {
 uint64_t blood_ui_set_panel_origin(uint64_t host, float x, float y) {
     BORROW_SHELL(s, host);
     if (!s || !isfinite(x) || !isfinite(y)) return 0uLL;
-    s->has_origin = true;
-    s->win_x = x;
-    s->win_y = y;
-    if (s->headless || !s->hwnd) return 1uLL;
-    float sc = s->scale > 0.0f ? s->scale : 1.0f;
-    int px = (int)llround((double)x * (double)sc);
-    int py = (int)llround((double)y * (double)sc);
+    if (s->headless || !s->hwnd) {
+        s->has_origin = true;
+        s->win_x = x;
+        s->win_y = y;
+        return 1uLL;
+    }
     RECT cur = { 0 };
-    if (GetWindowRect(s->hwnd, &cur)) {
-        RECT want = { px, py, px + (cur.right - cur.left), py + (cur.bottom - cur.top) };
-        HMONITOR mon = MonitorFromRect(&want, MONITOR_DEFAULTTONULL);
-        if (mon != NULL) {
-            SetWindowPos(s->hwnd, NULL, px, py, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    if (!GetWindowRect(s->hwnd, &cur)) return 0uLL;
+    float cur_sc = s->scale > 0.0f ? s->scale : 1.0f;
+    float outer_w_pt = (float)(cur.right - cur.left) / cur_sc;
+    float outer_h_pt = (float)(cur.bottom - cur.top) / cur_sc;
+    if (!(outer_w_pt > 0.0f)) outer_w_pt = (float)s->w_pt * ui_scale_of(s);
+    if (!(outer_h_pt > 0.0f)) outer_h_pt = (float)s->h_pt * ui_scale_of(s);
+
+    WinMonitorList mons;
+    memset(&mons, 0, sizeof(mons));
+    mons.fallback_hwnd = s->hwnd;
+    (void)EnumDisplayMonitors(NULL, NULL, win_enum_monitors_cb, (LPARAM)&mons);
+    if (mons.count == 0u) {
+        HMONITOR fb = MonitorFromWindow(s->hwnd, MONITOR_DEFAULTTONEAREST);
+        if (fb) (void)win_enum_monitors_cb(fb, NULL, NULL, (LPARAM)&mons);
+    }
+
+    int32_t px = 0, py = 0;
+    float target_sc = cur_sc;
+    if (!ui_win_resolve_panel_origin(mons.items, mons.count, x, y, outer_w_pt, outer_h_pt, &px, &py, &target_sc)) {
+        return 0uLL;
+    }
+
+    bool dpi_diff = fabsf(target_sc - cur_sc) > 0.001f;
+    int tw = (int)(cur.right - cur.left);
+    int th = (int)(cur.bottom - cur.top);
+    uint32_t orig_w = s->w_pt;
+    uint32_t orig_h = s->h_pt;
+    if (dpi_diff) {
+        float target_es = target_sc * ui_scale_of(s);
+        if (target_es < 0.5f) target_es = 0.5f;
+        RECT tr = {
+            0, 0,
+            (LONG)llround((double)orig_w * (double)target_es),
+            (LONG)llround((double)orig_h * (double)target_es),
+        };
+        DWORD style = (DWORD)GetWindowLongPtrW(s->hwnd, GWL_STYLE);
+        DWORD ex_style = (DWORD)GetWindowLongPtrW(s->hwnd, GWL_EXSTYLE);
+        long tdpi_l = lroundf(target_sc * 96.0f);
+        UINT target_dpi = tdpi_l >= 48L ? (UINT)tdpi_l : 96u;
+        (void)AdjustWindowRectExForDpi(&tr, style, FALSE, ex_style, target_dpi);
+        tw = (int)(tr.right - tr.left);
+        th = (int)(tr.bottom - tr.top);
+    }
+
+    int64_t wr_r = (int64_t)px + (int64_t)tw;
+    int64_t wr_b = (int64_t)py + (int64_t)th;
+    if (wr_r > INT32_MAX || wr_b > INT32_MAX) return 0uLL;
+    RECT want = { (LONG)px, (LONG)py, (LONG)wr_r, (LONG)wr_b };
+    if (MonitorFromRect(&want, MONITOR_DEFAULTTONULL) == NULL) return 0uLL;
+
+    if (dpi_diff) {
+        // Move and resize to the target monitor's DPI in one SetWindowPos without letting
+        // WM_DPICHANGED double-scale the already-scaled rect via its suggested bounds.
+        bool prev_suppress = s->suppress_dpi_suggested;
+        s->suppress_dpi_suggested = true;
+        s->resizing_programmatic_depth++;
+        (void)SetWindowPos(s->hwnd, NULL, (int)px, (int)py, tw, th, SWP_NOZORDER | SWP_NOACTIVATE);
+        if (s->resizing_programmatic_depth > 0u) s->resizing_programmatic_depth--;
+        s->suppress_dpi_suggested = prev_suppress;
+        if (!win_shell_alive(s)) return 0uLL;
+        UINT dpi_after = GetDpiForWindow(s->hwnd);
+        if (dpi_after >= 48u) s->scale = (float)dpi_after / 96.0f;
+        s->w_pt = orig_w;
+        s->h_pt = orig_h;
+        AcquireSRWLockShared(&s->a11y_mu);
+        if (s->a11y) ui_win_a11y_set_scale(s->a11y, s->scale, ui_scale_of(s));
+        ReleaseSRWLockShared(&s->a11y_mu);
+        resize_gpu_for_shell(s);
+        if (fabsf(s->scale - cur_sc) > 0.001f) {
+            (void)push_event_shell(s, (HostEvent){
+                .kind = EV_RESIZE,
+                .a = (int32_t)(orig_w * 16u),
+                .b = (int32_t)(orig_h * 16u),
+                .t_ns = mono_ns(),
+            });
         }
+    } else {
+        (void)SetWindowPos(s->hwnd, NULL, (int)px, (int)py, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if (!win_shell_alive(s)) return 0uLL;
+    }
+
+    RECT actual = { 0 };
+    s->has_origin = true;
+    if (GetWindowRect(s->hwnd, &actual)) {
+        win_phys_to_logical_origin(s->hwnd, s->scale, actual.left, actual.top, &s->win_x, &s->win_y);
+    } else {
+        s->win_x = x;
+        s->win_y = y;
     }
     return 1uLL;
 }
@@ -3742,16 +4543,32 @@ int32_t blood_ui_launch_prev_pid(uint64_t host) {
     return 0;
 }
 
-// 37. blood_ui_reload_shaders (UI_CAP_SHADER_RELOAD unset)
-uint64_t blood_ui_reload_shaders(uint64_t host, const uint8_t *msl_src, uint64_t msl_len) {
-    (void)host; (void)msl_src; (void)msl_len;
-    return 0uLL;
+static void on_shader_ready(void *ctx) {
+    WinShell *s = (WinShell *)ctx;
+    if (!s) return;
+    HostEvent ev = { .kind = EV_TICK, .t_ns = mono_ns() };
+    AcquireSRWLockExclusive(&s->mu);
+    s->custom_headless = true;
+    bool ok = push_locked(s, ev);
+    if (!ok) s->wake_signaled = true;
+    if (s->wake_event) (void)SetEvent(s->wake_event);
+    ReleaseSRWLockExclusive(&s->mu);
+    signal_wake_post_hwnd(s);
 }
 
-// 38. blood_ui_shader_reload_status (UI_CAP_SHADER_RELOAD unset)
+// 37. blood_ui_reload_shaders
+uint64_t blood_ui_reload_shaders(uint64_t host, const uint8_t *msl_src, uint64_t msl_len) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu || !msl_src || msl_len == 0uLL) return 0uLL;
+    ui_gpu_set_shader_ready_cb(s->gpu, on_shader_ready, s);
+    return ui_gpu_reload_shaders_async(s->gpu, msl_src, msl_len) ? 1uLL : 0uLL;
+}
+
+// 38. blood_ui_shader_reload_status
 uint64_t blood_ui_shader_reload_status(uint64_t host, uint8_t *msg_out, uint64_t msg_cap) {
-    (void)host; (void)msg_out; (void)msg_cap;
-    return 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu) return 0uLL;
+    return ui_gpu_shader_reload_status(s->gpu, msg_out, msg_cap);
 }
 
 // 39. blood_ui_a11y_update
@@ -3793,8 +4610,10 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
     BORROW_SHELL(s, host);
     if (!s || !cursor || count == 0uLL) return 0uLL;
     UiImeCursor next = cursor[0];
+    bool activated = false;
     bool deactivated = false;
     AcquireSRWLockExclusive(&s->mu);
+    activated = (s->ime_cursor.active == 0u && next.active != 0u);
     deactivated = (s->ime_cursor.active != 0u && next.active == 0u);
     s->ime_cursor = next;
     if (next.active == 0u) {
@@ -3804,13 +4623,18 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
     ReleaseSRWLockExclusive(&s->mu);
 
     if (!s->headless && s->hwnd) {
-        if (deactivated) {
-            HIMC himc = ImmGetContext(s->hwnd);
-            if (himc) {
-                (void)ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0u);
-                ImmReleaseContext(s->hwnd, himc);
+        bool on_owner = (s->owner_tid == GetCurrentThreadId());
+        if (next.active == 0u) {
+            if (deactivated) {
+                HIMC himc = ImmGetContext(s->hwnd);
+                if (himc) {
+                    (void)ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0u);
+                    ImmReleaseContext(s->hwnd, himc);
+                }
             }
-        } else if (next.active != 0u) {
+            if (on_owner) (void)ImmAssociateContextEx(s->hwnd, NULL, 0u);
+        } else {
+            if (activated && on_owner) (void)ImmAssociateContextEx(s->hwnd, NULL, IACE_DEFAULT);
             sync_ime_windows(s);
         }
     }
@@ -3871,9 +4695,15 @@ uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *fea
 
 // 48. blood_ui_wait
 void blood_ui_wait(uint64_t wait_ms) {
-    if (wait_ms == 0uLL || tl_win_in_live_cb) return;
+    if (wait_ms == 0uLL || tl_win_in_live_cb || any_live_inbox_pending() ||
+        ui_host_table_for_each(&g_shells, match_scripted_headless, NULL)) {
+        return;
+    }
     DWORD timeout = wait_ms > 2000uLL ? 2000u : (DWORD)wait_ms;
-    (void)MsgWaitForMultipleObjectsEx(0u, NULL, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    HANDLE gw = win_global_wake_event();
+    (void)MsgWaitForMultipleObjectsEx(
+        gw ? 1u : 0u, gw ? &gw : NULL, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE
+    );
     pump_win_messages();
 }
 
