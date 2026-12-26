@@ -24,7 +24,7 @@ blood build bdev.main -o target/bdev
 | `bench-validate`, `bench-run`, `bench-cli-suite` | Benchmark manifest validation and execution |
 | `ab` | Run isolated, interleaved AB/BA benchmarks for two `blood` binaries |
 | `strobe` | Interleaved ABBA statistical regression benchmarking over `std.perf.stats` |
-| `gen-std-sig`, `gen-errors`, `gen-guide`, `check-examples` | Generate stdlib signature/error/guide tables and run `skills/blood/examples/` |
+| `gen-std-sig`, `gen-errors`, `gen-guide`, `gen-packages`, `check-examples` | Generate stdlib signature, error, guide, and package-catalog tables and run `skills/blood/examples/` |
 
 ## Tests
 
