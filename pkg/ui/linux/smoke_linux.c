@@ -357,8 +357,15 @@ static double ink_centre(const Png *p, float x, float y, float w, float h, doubl
     return sum;
 }
 
+typedef struct { uint64_t host; unsigned count; } PassCtx;
 static void count_pass(void *ctx, void *device, void *encoder, void *target, uint32_t w, uint32_t h) {
-    if (device && encoder && target && w && h) ++*(unsigned *)ctx;
+    PassCtx *p = ctx;
+    uint64_t want = ((uint64_t)w << 32) | h, bytes = (uint64_t)w * h * 4uLL;
+    uint8_t *buf = bytes ? malloc((size_t)bytes) : NULL;
+    bool ro = buf && blood_ui_read_pixels(p->host, NULL, 0) == want
+        && blood_ui_read_pixels(p->host, buf, bytes) == 0uLL;
+    free(buf);
+    if (device && encoder && target && w && h && ro) ++p->count;
 }
 
 static bool expect_origin(uint64_t host, int x, int y) {
@@ -811,7 +818,7 @@ int main(int argc, char **argv) {
     uint64_t host = blood_linux_open(W_PT, H_PT, (const uint8_t *)title, sizeof(title) - 1);
     if (!host) { fprintf(stderr, "smoke_linux: no host\n"); return 2; }
 
-    unsigned passes = 0;
+    PassCtx passes = { host, 0 };
     if (!blood_linux_post_next(host, count_pass, &passes)) return 2;
     static const char family[] = "DejaVu Serif";
     const char *file = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf";
@@ -883,7 +890,7 @@ int main(int argc, char **argv) {
     }
     blood_linux_close(host);
 
-    if (passes != 1) return 2;
+    if (passes.count != 1) return 2;
     Png p = { 0 };
     bool loaded = load_png(png, &p);
     size_t pic = loaded ? lit(&p, 30, 176, 116, 88) : 0;

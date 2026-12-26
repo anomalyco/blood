@@ -184,6 +184,14 @@ struct UiGpu {
     void               *shader_ready_ctx;
 };
 
+// Active gpu_mu owners on this thread across ui_gpu_render_scene (UiLinuxPostPass).
+typedef struct UiGpuOwner { const UiGpu *g; const struct UiGpuOwner *prev; } UiGpuOwner;
+static _Thread_local const UiGpuOwner *tl_gpu_owner = NULL;
+static bool gpu_held_by_self(const UiGpu *g) {
+    for (const UiGpuOwner *n = tl_gpu_owner; n; n = n->prev) if (n->g == g) return true;
+    return false;
+}
+
 typedef struct {
     WGPUShaderModule   shader;
     WGPURenderPipeline quad;
@@ -1197,7 +1205,7 @@ uint32_t ui_gpu_max_dim(const UiGpu *g) {
 }
 
 void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
-    if (!g) return;
+    if (!g || gpu_held_by_self(g)) return;
     pthread_mutex_lock(&g->gpu_mu);
     uint32_t next_w = width_pt > 0 ? width_pt : g->width_pt;
     uint32_t next_h = height_pt > 0 ? height_pt : g->height_pt;
@@ -1320,7 +1328,7 @@ static uint32_t upload_image_locked(UiGpu *g, uint32_t image, const uint8_t *rgb
 }
 
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h) {
-    if (!g) return 0;
+    if (!g || gpu_held_by_self(g)) return 0;
     pthread_mutex_lock(&g->gpu_mu);
     uint32_t id = upload_image_locked(g, image, rgba, len, w, h);
     pthread_mutex_unlock(&g->gpu_mu);
@@ -1329,7 +1337,7 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
 
 void ui_gpu_release_image(UiGpu *g, uint32_t image) {
     uint32_t slot = image_index(image);
-    if (!g || slot == UINT32_MAX) return;
+    if (!g || slot == UINT32_MAX || gpu_held_by_self(g)) return;
     pthread_mutex_lock(&g->gpu_mu);
     drop_image(&g->images[slot]);
     pthread_mutex_unlock(&g->gpu_mu);
@@ -1594,11 +1602,15 @@ uint64_t ui_gpu_render_scene(
     float sidebar_w_pt
 ) {
     if (!g) return 0;
+    if (gpu_held_by_self(g)) { g->icon_run_prefix = 0u; return 0; }
     pthread_mutex_lock(&g->gpu_mu);
+    UiGpuOwner owner = { g, tl_gpu_owner };
+    tl_gpu_owner = &owner;
     uint64_t us = render_scene_locked(
         g, tris, tri_count, quads, quad_count, runs, run_count, text_bytes, text_len,
         strokes, stroke_count, images, image_count, clips, clip_count, sidebar_w_pt
     );
+    tl_gpu_owner = owner.prev;
     pthread_mutex_unlock(&g->gpu_mu);
     return us;
 }
@@ -2272,6 +2284,7 @@ static uint64_t read_pixels_locked(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
 
 uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
     if (!g) return 0uLL;
+    if (gpu_held_by_self(g)) return dst_cap == 0uLL ? read_pixels_locked(g, dst, 0uLL) : 0uLL;
     pthread_mutex_lock(&g->gpu_mu);
     uint64_t n = read_pixels_locked(g, dst, dst_cap);
     pthread_mutex_unlock(&g->gpu_mu);
@@ -2279,7 +2292,7 @@ uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
 }
 
 bool ui_gpu_save_png(UiGpu *g, const char *path) {
-    if (!g || !path) return false;
+    if (!g || !path || gpu_held_by_self(g)) return false;
     pthread_mutex_lock(&g->gpu_mu);
     if (is_device_lost(g) || !g->headless || !g->target_tex || g->px_w == 0 || g->px_h == 0) {
         pthread_mutex_unlock(&g->gpu_mu);
