@@ -31,6 +31,9 @@ priv const RUN_POSIX_GROUP_OTHER_MASK: u16 = 0o077
 priv const RUN_POSIX_WORLD_WRITE: u16 = 0o002
 /// Owner-only `0o600` for a new workspace run lock.
 priv const RUN_LOCK_MODE: u32 = 0o600
+/// Entry-relative lock leaf inside `v1/run/<key>/` serializing `.dSYM` publish and warm checks.
+/// Never unlinked independently of its entry directory so concurrent lockers share one inode.
+priv const RUN_SCRIPT_PUBLISH_LOCK: str = ".publish.lock"
 /// Private executable names one process tries before it gives up.
 priv const RUN_PRIVATE_NAME_TRIES: u64 = 1024
 /// Upper bounds on one orphan sweep pass in `<db>/run`.
@@ -618,21 +621,38 @@ priv enum RunDirOrigin { Existing, Created }
 @derive(Copy, std.Eq)
 priv enum RunDirAccess { AnyOwner, OwnerRwx }
 
-priv fn run_open_private_child_verified(
+/// Outcome of verifying a cached script entry or `.dSYM` component. Publishers replace only
+/// `.Invalid` entries so transient I/O, permission, or descriptor-limit errors (`.Indeterminate`)
+/// never displace a potentially valid live pair; warm readers accept only `.Valid`.
+@derive(Copy, std.Eq)
+priv enum RunEntryState { Valid, Invalid, Indeterminate }
+
+/// Classify an `openat(O_NOFOLLOW)` failure on a single `.dSYM` component: missing, non-directory,
+/// and symlink errors are definitively `.Invalid`; all other errors (such as `EMFILE`, `ENFILE`,
+/// `EIO`, or `EACCES`) are `.Indeterminate`.
+priv fn run_open_errno_state(code: i32) -> RunEntryState {
+    if code == std.os.ENOENT || code == std.os.ENOTDIR || code == std.os.ELOOP {
+        .Invalid
+    } else {
+        .Indeterminate
+    }
+}
+
+priv fn run_open_private_child_state(
     parent: std.os.DirFd,
     leaf: str,
     uid: u32,
     origin: RunDirOrigin,
     access: RunDirAccess,
-) -> Option<std.os.DirFd> needs { std.os.Libc } {
+) -> Result<std.os.DirFd, RunEntryState> needs { std.os.Libc } {
     let d: std.os.DirFd = match move (try parent.open_dir_at_nofollow(leaf)) {
         .Ok(v) => v
-        .Err(_) => return .None
+        .Err(std.os.Errno { code }) => return .Err(run_open_errno_state(code))
     }
-    if std.os.target() is .Windows { return .Some(move d) }
-    let ok: bool = try {
+    if std.os.target() is .Windows { return .Ok(move d) }
+    let state: RunEntryState = try {
         let st = d.borrow().fstat()?
-        if std.sys.stat_uid(st) != uid {
+        let ok = if std.sys.stat_uid(st) != uid {
             false
         } else if origin is .Created {
             std.os.fchmod(d.raw_fd(), RUN_POSIX_MODE_0700)?
@@ -640,14 +660,28 @@ priv fn run_open_private_child_verified(
         } else {
             run_dir_stat_private(st, uid, access is .OwnerRwx)
         }
+        if ok { .Valid } else { .Invalid }
     } catch {
-        std.os.Errno { .. } => false
+        std.os.Errno { .. } => .Indeterminate
     }
-    if ok {
-        .Some(move d)
+    if state is .Valid {
+        .Ok(move d)
     } else {
         std.os.DirFd.close_quiet(move d)
-        .None
+        .Err(state)
+    }
+}
+
+priv fn run_open_private_child_verified(
+    parent: std.os.DirFd,
+    leaf: str,
+    uid: u32,
+    origin: RunDirOrigin,
+    access: RunDirAccess,
+) -> Option<std.os.DirFd> needs { std.os.Libc } {
+    match move run_open_private_child_state(parent, leaf, uid, origin, access) {
+        .Ok(d) => .Some(move d)
+        .Err(_) => .None
     }
 }
 
@@ -663,9 +697,121 @@ priv fn run_open_private_dir(cache_base: str, uid: u32, create_missing: bool) ->
     run_open_private_child(pfd, leaf, uid, create_missing)
 }
 
-/// Verify that `cache_base/<key>/<bin_name>` sits under non-symlink, uid-owned `0700` directories
-/// and is itself a non-symlink regular file owned by `uid`, executable, and not group/other-writable.
-priv fn run_verify_cached_bin(cache_base: str, key: str, bin_name: str, uid: u32) -> bool needs { std.os.Libc } {
+/// How standalone script caching handles a sibling `<bin>.dSYM` bundle.
+@derive(Copy, std.Eq)
+priv enum RunDsymMode {
+    /// Non-macOS host or non-Apple target: no `.dSYM` is produced or checked.
+    Ignore
+    /// macOS host targeting Apple without `--symbols`: keep `<bin>.dSYM` absent.
+    Retire
+    /// macOS host targeting Apple with `--symbols`: require and publish `<bin>.dSYM`.
+    Require
+}
+
+/// Select the `.dSYM` policy for a standalone script build of resolved `target` on `host`.
+priv fn run_script_dsym_mode(host: std.os.Os, target: str, mode: RunBuildMode) -> RunDsymMode {
+    if !(host is .MacOs) { return .Ignore }
+    let .Some(parsed) = (try blood.drive_core.Target.parse(target)).ok() else { return .Ignore }
+    if !parsed.is_apple() { return .Ignore }
+    if mode.symbols { .Require } else { .Retire }
+}
+
+priv fn run_dsym_file_stat_ok(st: std.sys.CStat, uid: u32) -> bool {
+    std.sys.stat_meta(st).kind is .File
+        && std.sys.stat_size(st) > 0
+        && (std.sys.stat_mode(st) & 0o400) != 0
+        && run_file_stat_private(st, uid)
+}
+
+/// Verify (and, for a freshly staged `.Created` bundle, tighten to `0o600`) one required
+/// non-empty, owner-readable regular file inside a pinned `.dSYM` directory without following
+/// symlinks.
+priv fn run_check_dsym_file(
+    dir: std.os.DirFd, leaf: str, uid: u32, origin: RunDirOrigin,
+) -> RunEntryState needs { std.os.Libc } {
+    if origin is .Existing {
+        return match (try dir.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)) {
+            .Ok(st) => if run_dsym_file_stat_ok(st, uid) { .Valid } else { .Invalid }
+            .Err(std.os.Errno { code }) => if code == std.os.ENOENT { .Invalid } else { .Indeterminate }
+        }
+    }
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd: std.os.Fd = match move (try dir.open_at_bytes(leaf, flags, 0)) {
+        .Ok(v) => v
+        .Err(std.os.Errno { code }) => return run_open_errno_state(code)
+    }
+    defer std.os.close_quiet(move fd)
+    try {
+        let st = fd.borrow().fstat()?
+        if !(std.sys.stat_meta(st).kind is .File) || std.sys.stat_size(st) <= 0 || std.sys.stat_uid(st) != uid {
+            return .Invalid
+        }
+        std.os.fchmod(fd.borrow().raw_fd(), 0o600)?
+        if run_dsym_file_stat_ok(fd.borrow().fstat()?, uid) { .Valid } else { .Invalid }
+    } catch { std.os.Errno { .. } => .Indeterminate }
+}
+
+/// Verify `<bin_name>.dSYM` under pinned `parent` has real, non-symlink, `uid`-owned private
+/// `Contents/Resources/DWARF` directories and non-empty, owner-readable, private regular
+/// `Info.plist` and `DWARF/<bin_name>` files. Closes each parent directory before descending
+/// further, and under `.Created` tightens `dsymutil`'s umask-derived modes to `0o700`/`0o600`
+/// before publication so permissive umasks still verify on warm hits.
+priv fn run_verify_dsym_in(
+    parent: std.os.DirFd, bin_name: str, uid: u32, origin: RunDirOrigin,
+) -> RunEntryState needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return .Indeterminate }
+    let access: RunDirAccess = if origin is .Created { .OwnerRwx } else { .AnyOwner }
+    let dsym_fd = match move run_open_private_child_state(parent, "$bin_name.dSYM", uid, origin, access) {
+        .Ok(v) => v
+        .Err(state) => return state
+    }
+    let contents_res = run_open_private_child_state(dsym_fd, "Contents", uid, origin, access)
+    std.os.DirFd.close_quiet(move dsym_fd)
+    let contents_fd = match move contents_res { .Ok(v) => v, .Err(state) => return state }
+    let plist = run_check_dsym_file(contents_fd, "Info.plist", uid, origin)
+    if !(plist is .Valid) {
+        std.os.DirFd.close_quiet(move contents_fd)
+        return plist
+    }
+    let res_res = run_open_private_child_state(contents_fd, "Resources", uid, origin, access)
+    std.os.DirFd.close_quiet(move contents_fd)
+    let res_fd = match move res_res { .Ok(v) => v, .Err(state) => return state }
+    let dwarf_res = run_open_private_child_state(res_fd, "DWARF", uid, origin, access)
+    std.os.DirFd.close_quiet(move res_fd)
+    let dwarf_fd = match move dwarf_res { .Ok(v) => v, .Err(state) => return state }
+    defer std.os.DirFd.close_quiet(move dwarf_fd)
+    run_check_dsym_file(dwarf_fd, bin_name, uid, origin)
+}
+
+/// Verify `dsym` and `bin_name` inside an already-verified pinned cache entry directory. Checks
+/// `.dSYM` before `bin_name`, mirroring [[run_publish_script_with_dsym]]'s commit order.
+priv fn run_verify_cached_entry_in(
+    entry_fd: std.os.DirFd, bin_name: str, uid: u32, dsym: RunDsymMode,
+) -> RunEntryState needs { std.os.Libc } {
+    let dsym_state: RunEntryState = match dsym {
+        .Ignore => .Valid
+        .Retire => match (try entry_fd.fstatat_bytes("$bin_name.dSYM", std.os.AT_SYMLINK_NOFOLLOW)) {
+            .Ok(_) => .Invalid
+            .Err(std.os.Errno { code }) => if code == std.os.ENOENT { .Valid } else { .Indeterminate }
+        }
+        .Require => run_verify_dsym_in(entry_fd, bin_name, uid, .Existing)
+    }
+    if !(dsym_state is .Valid) { return dsym_state }
+    match (try entry_fd.fstatat_bytes(bin_name, std.os.AT_SYMLINK_NOFOLLOW)) {
+        .Ok(st) => if run_file_stat_private_exec(st, uid) { .Valid } else { .Invalid }
+        .Err(std.os.Errno { code }) => if code == std.os.ENOENT { .Invalid } else { .Indeterminate }
+    }
+}
+
+/// Verify that `cache_base/<key>/<bin_name>` sits under non-symlink, uid-owned `0700` directories,
+/// is itself a non-symlink regular file owned by `uid`, executable, and not group/other-writable,
+/// and satisfies `dsym` for any sibling `<bin_name>.dSYM` bundle. Under `.Retire` and `.Require`,
+/// holds a non-blocking shared lock on `entry_fd/.publish.lock` during verification only (never
+/// across child execution) so a reader cannot observe a split publication state; busy or
+/// unavailable locks count as misses.
+priv fn run_verify_cached_bin(
+    cache_base: str, key: str, bin_name: str, uid: u32, dsym: RunDsymMode,
+) -> bool needs { std.os.Libc } {
     let root_fd: std.os.DirFd = match move run_open_private_dir(cache_base, uid, false) {
         .Some(v) => v
         .None => return false
@@ -676,11 +822,20 @@ priv fn run_verify_cached_bin(cache_base: str, key: str, bin_name: str, uid: u32
         .None => return false
     }
     defer std.os.DirFd.close_quiet(move entry_fd)
-    let st = match (try entry_fd.fstatat_bytes(bin_name, std.os.AT_SYMLINK_NOFOLLOW)).ok() {
-        .Some(s) => s
-        .None => return false
+    if dsym is .Ignore {
+        return run_verify_cached_entry_in(entry_fd, bin_name, uid, dsym) is .Valid
     }
-    run_file_stat_private_exec(st, uid)
+    if std.os.target() is .Windows | .Wasm { return false }
+    let opened = match acquire_dir_lock(entry_fd, RUN_SCRIPT_PUBLISH_LOCK, .ReadOnly, .OwnerPrivate, .SharedNonBlocking) {
+        .Missing => acquire_dir_lock(entry_fd, RUN_SCRIPT_PUBLISH_LOCK, .ReadWriteCreate, .OwnerPrivate, .SharedNonBlocking)
+        other => move other
+    }
+    let lock: std.os.Fd = match move opened {
+        .Acquired(fd) => fd
+        .Busy | .Missing | .Unavailable => return false
+    }
+    defer unlock_and_close_raw(std.os.into_raw(move lock))
+    run_verify_cached_entry_in(entry_fd, bin_name, uid, dsym) is .Valid
 }
 
 priv fn run_chmod_file_0700(path: str) -> bool needs { std.os.Libc } {
@@ -730,10 +885,77 @@ priv fn run_make_stage_dir(cache_slot: Option<(str, str)>, uid: u32) -> Result<(
     run_make_scratch_stage()
 }
 
-/// Atomically publish `stage_dir/<bin_name>` into `cache_base/<key>/<bin_name>` through pinned
-/// `O_NOFOLLOW` `0700` directory descriptors. Returns `false` on any failure so the caller runs
-/// its freshly built staged binary instead of ever trusting a pre-existing `cache_bin`.
-priv fn run_try_publish_script_bin_in(cache_base: str, entry_dir: str, key: str, stage_dir: str, bin_name: str, uid: u32) -> bool needs { std.os.Libc } {
+/// Move `leaf` from `src` to `dst_leaf` in `dst` without following symlinks. Returns `Some(true)`
+/// when moved, `Some(false)` when `leaf` is absent (`ENOENT`), and `None` on any other error.
+priv fn run_park_entry_if_present(
+    src: std.os.DirFd, leaf: str, dst: std.os.DirFd, dst_leaf: str,
+) -> Option<bool> needs { std.os.Libc } {
+    try { src.rename_at_bytes(leaf, dst, dst_leaf)?; .Some(true) } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT { .Some(false) } else { .None }
+    }
+}
+
+/// Publish `stage_fd/<bin_name>` (plus `<bin_name>.dSYM` under `.Require`, retiring any stale
+/// bundle under `.Retire` or `.Require`) into pinned `entry_fd` under a non-blocking exclusive
+/// entry-relative `.publish.lock` so all path spellings and `TMPDIR` values share one lock inode.
+/// Parks any prior incomplete `bin` and `.dSYM` inside `stage_fd`, installs the new `.dSYM`, and
+/// commits `bin` last. On failure, rolls back `entry_fd` and `stage_fd` best-effort before
+/// releasing the lock, restoring a parked `bin` only if `.dSYM` restoration succeeded.
+priv fn run_publish_script_with_dsym(
+    entry_dir: str, entry_fd: std.os.DirFd, stage_fd: std.os.DirFd, bin_name: str, uid: u32, dsym: RunDsymMode,
+) -> bool needs { std.os.Libc } {
+    let lock: std.os.Fd = match acquire_dir_lock(entry_fd, RUN_SCRIPT_PUBLISH_LOCK, .ReadWriteCreate, .OwnerPrivate, .ExclusiveNonBlocking) {
+        .Acquired(fd) => fd
+        .Busy | .Missing | .Unavailable => return false
+    }
+    defer unlock_and_close_raw(std.os.into_raw(move lock))
+    // Verify `entry_dir` was not removed or replaced before locking, and proceed only when the
+    // existing entry is definitively invalid so neither a valid concurrent winner nor an
+    // indeterminate probe (such as `EMFILE` or `EIO`) displaces a live pair.
+    if !k2_std_same_dir(entry_dir, k2_std_fd_id(entry_fd)) { return false }
+    if !(run_verify_cached_entry_in(entry_fd, bin_name, uid, dsym) is .Invalid) { return false }
+    // Refuse to displace a directory at `entry_fd/<bin_name>` (matching `renameat`'s `EISDIR`).
+    let bin_replaceable: bool = match (try entry_fd.fstatat_bytes(bin_name, std.os.AT_SYMLINK_NOFOLLOW)) {
+        .Ok(st) => !(std.sys.stat_meta(st).kind is .Dir)
+        .Err(std.os.Errno { code }) => code == std.os.ENOENT
+    }
+    if !bin_replaceable { return false }
+    let dsym_name = "$bin_name.dSYM"
+    let old_bin = "$bin_name.old"
+    let old_dsym = "$dsym_name.old"
+    let had_old_bin = false
+    let had_old_dsym = false
+    let moved_dsym = false
+    let committed = false
+    defer {
+        if !committed {
+            let dsym_clear = !moved_dsym || (try entry_fd.rename_at_bytes(dsym_name, stage_fd, dsym_name)).is_ok()
+            let dsym_restored = dsym_clear && (!had_old_dsym || (try stage_fd.rename_at_bytes(old_dsym, entry_fd, dsym_name)).is_ok())
+            if dsym_restored && had_old_bin {
+                let _ = (try stage_fd.rename_at_bytes(old_bin, entry_fd, bin_name)).ok()
+            }
+        }
+    }
+    let .Some(parked_bin) = run_park_entry_if_present(entry_fd, bin_name, stage_fd, old_bin) else { return false }
+    had_old_bin = parked_bin
+    let .Some(parked_dsym) = run_park_entry_if_present(entry_fd, dsym_name, stage_fd, old_dsym) else { return false }
+    had_old_dsym = parked_dsym
+    if dsym is .Require {
+        if (try stage_fd.rename_at_bytes(dsym_name, entry_fd, dsym_name)).is_err() { return false }
+        moved_dsym = true
+    }
+    if (try stage_fd.rename_at_bytes(bin_name, entry_fd, bin_name)).is_err() { return false }
+    committed = true
+    true
+}
+
+/// Publish `stage_dir/<bin_name>` (and its sibling `.dSYM` per `dsym`) into
+/// `cache_base/<key>/<bin_name>` through pinned `O_NOFOLLOW` `0700` directory descriptors.
+/// Returns `false` on any failure so the caller runs its freshly built staged binary, keeping
+/// `stage_dir` and any staged debug-map objects live; `.dSYM` restoration is best-effort.
+priv fn run_try_publish_script_bin_in(
+    cache_base: str, entry_dir: str, key: str, stage_dir: str, stage_fd: std.os.DirFd, bin_name: str, uid: u32, dsym: RunDsymMode,
+) -> bool needs { std.os.Libc } {
     let root_fd: std.os.DirFd = match move run_open_private_dir(cache_base, uid, true) {
         .Some(v) => v
         .None => return false
@@ -744,11 +966,6 @@ priv fn run_try_publish_script_bin_in(cache_base: str, entry_dir: str, key: str,
         .None => return false
     }
     defer std.os.DirFd.close_quiet(move entry_fd)
-    let stage_fd: std.os.DirFd = match move (try std.os.DirFd.open_dir_nofollow(stage_dir)) {
-        .Ok(v) => v
-        .Err(_) => return false
-    }
-    defer std.os.DirFd.close_quiet(move stage_fd)
     if std.os.target() is .Windows | .Wasm {
         // `rename_at_bytes` returns `ENOSYS` on Windows/Wasm; verify both directories match their
         // opened `O_NOFOLLOW` handles and neither endpoint is a symlink/non-regular file before
@@ -772,18 +989,27 @@ priv fn run_try_publish_script_bin_in(cache_base: str, entry_dir: str, key: str,
             (try std.sys.Fs.rename(src_bin, dst_bin)).is_ok()
         }
     }
-    try {
-        stage_fd.rename_at_bytes(bin_name, entry_fd, bin_name)?
-        true
-    } catch {
-        std.os.Errno { .. } => false
+    if dsym is .Ignore {
+        return (try stage_fd.rename_at_bytes(bin_name, entry_fd, bin_name)).is_ok()
     }
+    run_publish_script_with_dsym(entry_dir, entry_fd, stage_fd, bin_name, uid, dsym)
 }
 
-priv fn run_try_publish_script_bin(cache_base: str, key: str, stage_dir: str, bin_name: str, uid: u32) -> bool needs { std.os.Libc } {
+priv fn run_try_publish_script_bin(
+    cache_base: str, key: str, stage_dir: str, bin_name: str, uid: u32, dsym: RunDsymMode,
+) -> bool needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm && !(dsym is .Ignore) { return false }
+    let .Ok(stage_fd) = (try std.os.DirFd.open_dir_nofollow(stage_dir)) else { return false }
+    defer std.os.DirFd.close_quiet(move stage_fd)
+    // Decline caching a `--symbols` Apple build whose `.dSYM` is missing, invalid, or unprobeable
+    // (for example when `dsymutil` is unavailable or fails) before touching `cache_base`, so the
+    // caller runs from `stage_dir` while any staged debug-map `.o` files remain live.
+    if dsym is .Require && !(run_verify_dsym_in(stage_fd, bin_name, uid, .Created) is .Valid) {
+        return false
+    }
     let entry_dir = blood.drive_core.path_join_sep(cache_base, key)
     let entry_existed = provide { std.sys.SystemFs } { (try std.sys.Fs.lstat(entry_dir)).ok() is .Some(_) }
-    let ok = run_try_publish_script_bin_in(cache_base, entry_dir, key, stage_dir, bin_name, uid)
+    let ok = run_try_publish_script_bin_in(cache_base, entry_dir, key, stage_dir, stage_fd, bin_name, uid, dsym)
     if !ok && !entry_existed {
         // Closed `entry_fd` first so `rmdir` also succeeds on Windows; only removes empty dirs.
         let _ = (try std.os.rmdir(entry_dir)).ok()
@@ -1682,6 +1908,7 @@ priv fn run_script_with(
     }
     let std_id = run_std_identity(lib)
     let bin_name = "bin${run_exe_ext(effective_target)}"
+    let dsym = run_script_dsym_mode(std.os.target(), effective_target, mode)
     let uid = blood.drive_core.host_geteuid()
     let (cache_slot, expected_env): (Option<(str, str)>, Option<RunScriptEnv>) = if !inv.read_only_store && !run_script_cache_bypassed() && cache_base is .Some(cb) {
         match run_script_env_identity(identity, effective_target, mode) {
@@ -1699,7 +1926,7 @@ priv fn run_script_with(
         }
     } else { (.None, .None) }
     if cache_slot is .Some((cb, key)) {
-        if run_verify_cached_bin(cb, key, bin_name, uid) {
+        if run_verify_cached_bin(cb, key, bin_name, uid, dsym) {
             let _ = move lib
             let cache_bin = blood.drive_core.path_join_sep(blood.drive_core.path_join_sep(cb, key), bin_name)
             return run_spawn_and_render(cache_bin, args, explicit_env, opts)
@@ -1743,7 +1970,7 @@ priv fn run_script_with(
             && obs == expected.toolchain
             && run_script_env_identity(identity, effective_target, mode) is .Some(after)
             && after.digest == expected.digest
-        if env_held && run_try_publish_script_bin(cb, key, stage_dir, bin_name, uid) {
+        if env_held && run_try_publish_script_bin(cb, key, stage_dir, bin_name, uid, dsym) {
             let cache_bin = blood.drive_core.path_join_sep(blood.drive_core.path_join_sep(cb, key), bin_name)
             run_remove_tree_quiet(stage_dir)
             return run_spawn_and_render(cache_bin, args, explicit_env, opts)
