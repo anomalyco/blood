@@ -640,9 +640,23 @@ while IFS= read -r f; do
     compiler/drive/cli/rewrite.blood|compiler/drive/cli/rewrite/*.blood)
       if ! is_test_file "$f"; then
         pick "compiler/drive/cli/rewrite/hints_tests.blood"
+        pick "compiler/drive/cli/rewrite/leading_dot_tests.blood"
         pick "compiler/drive/cli/rewrite/release_tests.blood"
+        pick "compiler/drive/cli/rewrite/replace_tests.blood"
         pick "compiler/drive/rewrite_tests.blood"
       fi
+      ;;
+    compiler/rewrite/leading_dot.blood)
+      pick "compiler/drive/cli/rewrite/leading_dot_tests.blood"
+      ;;
+    compiler/rewrite/rename.blood)
+      pick "compiler/rewrite/leading_dot_tests.blood"
+      pick "compiler/drive/cli/rewrite/leading_dot_tests.blood"
+      ;;
+    compiler/rewrite/pass.blood|compiler/rewrite/migration.blood)
+      pick "compiler/rewrite/leading_dot_tests.blood"
+      pick "compiler/drive/cli/rewrite/leading_dot_tests.blood"
+      pick "compiler/drive/cli/rewrite/replace_tests.blood"
       ;;
     compiler/drive_core/toolchain/clang_config.blood)
       for _tt in direct_ld link_toolchain lld win_lld link_exec; do
@@ -685,7 +699,7 @@ while IFS= read -r f; do
     compiler/check/sig/type_wf.blood) pick "compiler/check/default_generic_args_tests.blood" ;;
     compiler/check/check/flow.blood|compiler/check/contracts/requires.blood|compiler/check/pattern/refutable.blood|compiler/check/provide/assert.blood|compiler/check/types/obligations/finish.blood) pick "compiler/check/pattern_guard_tests.blood" ;;
     compiler/check/call/materialize.blood|compiler/check/types/generic.blood|compiler/check/types/infer.blood|compiler/check/types/traits/evidence.blood) pick "compiler/check/aggregate_tests.blood" ;;
-    compiler/resolve/pat.blood) pick "compiler/check/pattern_bare_tests.blood"; pick "compiler/resolve/pat_bare_tests.blood" ;;
+    compiler/resolve/pat.blood) pick "compiler/check/pattern_bare_tests.blood"; pick "compiler/resolve/pat_bare_tests.blood"; pick "compiler/rewrite/leading_dot_tests.blood" ;;
     compiler/check/pattern.blood) pick "compiler/check/pattern_bare_tests.blood" ;;
     compiler/syntax/parse/control.blood)
       for _pt in parse_pat parse_let_mut parse_if_chain parse_while parse_empty_body parse_words; do
@@ -990,11 +1004,39 @@ while IFS= read -r cf; do
     compiler/llvm/runtime/sigs.blood)
       pick "compiler/llvm/ffi_callback_tests.blood"
       ;;
-    compiler/lint/types.blood|compiler/drive/lint/fix_plan.blood|compiler/drive/lint/run.blood)
+    compiler/lint/types.blood|compiler/drive/lint/run.blood)
       pick "compiler/lint/fixable_tests.blood"
+      ;;
+    compiler/drive/lint/fix_plan.blood)
+      pick "compiler/lint/fixable_tests.blood"
+      pick "compiler/drive/cli/rewrite/replace_tests.blood"
+      ;;
+    compiler/find/find.blood|compiler/find/pattern.blood)
+      pick "compiler/drive/cli/rewrite/replace_tests.blood"
       ;;
     compiler/drive/lint/graph.blood|compiler/drive/cli/views.blood|compiler/drive/cli.blood)
       pick "compiler/drive/lint/dead_tests.blood"
+      ;;
+    compiler/drive/session/edit.blood|compiler/drive/session/execute.blood|compiler/drive/test_run/exec/entry.blood)
+      pick "compiler/drive/test_run/dirty_cohort_tests.blood"
+      ;;
+    compiler/drive/packages/cli/authority.blood|compiler/drive/packages/cli/commands.blood|\
+    compiler/drive/packages/cli/gate.blood|compiler/drive/packages/cli/replay.blood|\
+    compiler/drive/packages/graph_dispatch.blood|compiler/drive/scalpel_cli.blood|\
+    compiler/diag/render/human.blood)
+      pick "compiler/drive/packages/cli_update_diff_tests.blood"
+      ;;
+    compiler/diag/span.blood)
+      pick "compiler/drive_core/snippet_tests.blood"
+      pick "compiler/drive_core/why_summary_tests.blood"
+      ;;
+    compiler/diag/render/highlight.blood)
+      pick "compiler/diag/span_tests.blood"
+      pick "compiler/drive_core/snippet_tests.blood"
+      pick "compiler/drive_core/why_summary_tests.blood"
+      ;;
+    std/os/fd/dirent.blood|std/sys/fs.blood)
+      pick "std/sys/fs/tree_tests.blood"
       ;;
     compiler/drive_core/toolchain/direct_ld.blood)
       pick "compiler/drive_core/toolchain/clang_config_tests.blood"

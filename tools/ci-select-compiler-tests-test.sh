@@ -4130,7 +4130,7 @@ for _f in   compiler/drive/cli/rewrite.blood   compiler/drive/cli/rewrite/migrat
 do
   put_file r57 "$_f" 'fn f() -> u32 { 1 }'
 done
-for _tf in   compiler/drive/cli/rewrite/hints_tests.blood   compiler/drive/cli/rewrite/release_tests.blood   compiler/drive/rewrite_tests.blood   compiler/drive/lint/dead_tests.blood   compiler/drive/scalpel_tests.blood   compiler/drive/session/prepare_readonly_tests.blood   compiler/drive_core/toolchain/clang_config_tests.blood   compiler/drive_core/toolchain/direct_ld_tests.blood   compiler/drive_core/toolchain/link_toolchain_tests.blood   compiler/drive_core/toolchain/lld_tests.blood   compiler/drive_core/toolchain/win_lld_tests.blood   compiler/drive_core/toolchain/link_exec_tests.blood   compiler/drive_core/workspace/lock_tests.blood   compiler/drive_core/workspace/pkg_manifest_tests.blood   compiler/drive_core/workspace/ws_sibling_tests.blood   compiler/drive/packages/fetch_tests.blood   compiler/drive/packages/cli_tests.blood   compiler/emit/cc/toolcache_tests.blood   compiler/emit/link_proof_tests.blood   compiler/emit/darwin_shim_tests.blood   compiler/emit/dev/index_tests.blood   compiler/emit/dev_incremental_tests.blood   compiler/emit/cache_key_prop_tests.blood   compiler/emit/cc_tests.blood   compiler/drive/build/ref_swap_tests.blood   compiler/drive/build/incremental_diff_tests.blood   compiler/drive/build/product_tests.blood   compiler/cfg/lower_bir_bounds_tests.blood   compiler/diag/scalpel_tests.blood
+for _tf in   compiler/drive/cli/rewrite/hints_tests.blood   compiler/drive/cli/rewrite/leading_dot_tests.blood   compiler/drive/cli/rewrite/release_tests.blood   compiler/drive/cli/rewrite/replace_tests.blood   compiler/drive/rewrite_tests.blood   compiler/drive/lint/dead_tests.blood   compiler/drive/scalpel_tests.blood   compiler/drive/session/prepare_readonly_tests.blood   compiler/drive_core/toolchain/clang_config_tests.blood   compiler/drive_core/toolchain/direct_ld_tests.blood   compiler/drive_core/toolchain/link_toolchain_tests.blood   compiler/drive_core/toolchain/lld_tests.blood   compiler/drive_core/toolchain/win_lld_tests.blood   compiler/drive_core/toolchain/link_exec_tests.blood   compiler/drive_core/workspace/lock_tests.blood   compiler/drive_core/workspace/pkg_manifest_tests.blood   compiler/drive_core/workspace/ws_sibling_tests.blood   compiler/drive/packages/fetch_tests.blood   compiler/drive/packages/cli_tests.blood   compiler/emit/cc/toolcache_tests.blood   compiler/emit/link_proof_tests.blood   compiler/emit/darwin_shim_tests.blood   compiler/emit/dev/index_tests.blood   compiler/emit/dev_incremental_tests.blood   compiler/emit/cache_key_prop_tests.blood   compiler/emit/cc_tests.blood   compiler/drive/build/ref_swap_tests.blood   compiler/drive/build/incremental_diff_tests.blood   compiler/drive/build/product_tests.blood   compiler/cfg/lower_bir_bounds_tests.blood   compiler/diag/scalpel_tests.blood
 do
   put_file r57 "$_tf" 'test "t" {}'
 done
@@ -4145,8 +4145,8 @@ while IFS='|' read -r _src _want; do
   printf '%s\n' "$_want" | tr ' ' '\n' > "$tmp/r57.want"
   check_select r57 "$_src selects expected suites" HEAD~1 HEAD 0 < "$tmp/r57.want"
 done <<'CASES'
-compiler/drive/cli/rewrite.blood|compiler/drive/cli/rewrite/hints_tests.blood compiler/drive/cli/rewrite/release_tests.blood compiler/drive/rewrite_tests.blood
-compiler/drive/cli/rewrite/migration.blood|compiler/drive/cli/rewrite/hints_tests.blood compiler/drive/cli/rewrite/release_tests.blood compiler/drive/rewrite_tests.blood
+compiler/drive/cli/rewrite.blood|compiler/drive/cli/rewrite/hints_tests.blood compiler/drive/cli/rewrite/leading_dot_tests.blood compiler/drive/cli/rewrite/release_tests.blood compiler/drive/cli/rewrite/replace_tests.blood compiler/drive/rewrite_tests.blood
+compiler/drive/cli/rewrite/migration.blood|compiler/drive/cli/rewrite/hints_tests.blood compiler/drive/cli/rewrite/leading_dot_tests.blood compiler/drive/cli/rewrite/release_tests.blood compiler/drive/cli/rewrite/replace_tests.blood compiler/drive/rewrite_tests.blood
 compiler/drive/cli/rewrite/hints_tests.blood|compiler/drive/cli/rewrite/hints_tests.blood
 compiler/drive/lint/graph.blood|compiler/drive/lint/dead_tests.blood
 compiler/drive/cli/views.blood|compiler/drive/lint/dead_tests.blood compiler/drive/scalpel_tests.blood
@@ -4160,6 +4160,52 @@ compiler/emit/cc_digest.blood|compiler/drive/build/incremental_diff_tests.blood 
 compiler/emit/native/probe/paths.blood|compiler/drive/build/product_tests.blood compiler/emit/darwin_shim_tests.blood
 compiler/cfg/emit_bir/blocks.blood|compiler/cfg/lower_bir_bounds_tests.blood
 compiler/diag/render/highlight.blood|compiler/diag/scalpel_tests.blood
+CASES
+
+# 56b. Non-shadowing mappings for dirty_cohort, cli_update_diff, rewrite, snippet, and fs/tree suites.
+init_repo r58
+for _f in   compiler/drive/session/edit.blood   compiler/drive/session/execute.blood   compiler/drive/test_run/exec/entry.blood   compiler/drive/packages/cli/authority.blood   compiler/drive/packages/cli/commands.blood   compiler/drive/packages/cli/gate.blood   compiler/drive/packages/cli/replay.blood   compiler/drive/packages/graph_dispatch.blood   compiler/drive/scalpel_cli.blood   compiler/diag/render/human.blood   compiler/diag/span.blood   compiler/diag/render/highlight.blood   compiler/drive/lint/fix_plan.blood   compiler/find/find.blood   compiler/find/pattern.blood   compiler/rewrite/leading_dot.blood   compiler/rewrite/rename.blood   compiler/rewrite/pass.blood   compiler/rewrite/migration.blood   compiler/resolve/pat.blood   std/os/fd/dirent.blood   std/sys/fs.blood
+do
+  put_file r58 "$_f" 'fn f() -> u32 { 1 }'
+done
+for _tf in   compiler/drive/session/edit_tests.blood   compiler/drive/session/execute_tests.blood   compiler/drive/run_tests.blood   compiler/drive/qv2/frozen_ordinary_tests.blood   compiler/drive/qv2/scoped_borrow_tests.blood   compiler/drive/qv2/staged_tests.blood   compiler/drive/test_run/concurrent_tests.blood   compiler/drive/test_run/plan_tests.blood   compiler/drive/test_run/dirty_cohort_tests.blood   compiler/drive/packages/cli_update_diff_tests.blood   compiler/drive/scalpel_tests.blood   compiler/diag/scalpel_tests.blood   compiler/diag/span_tests.blood   compiler/drive_core/snippet_tests.blood   compiler/drive_core/why_summary_tests.blood   compiler/lint/fixable_tests.blood   compiler/drive/cli/rewrite/leading_dot_tests.blood   compiler/drive/cli/rewrite/replace_tests.blood   compiler/find/find_tests.blood   compiler/find/pattern_tests.blood   compiler/rewrite/leading_dot_tests.blood   compiler/check/pattern_bare_tests.blood   compiler/resolve/pat_bare_tests.blood   std/sys/fs/tree_tests.blood
+do
+  put_file r58 "$_tf" 'test "t" {}'
+done
+commit_all r58 base
+
+_r58_seq=0
+while IFS='|' read -r _src _want; do
+  [ -n "$_src" ] || continue
+  _r58_seq=$((_r58_seq + 1))
+  put_file r58 "$_src" "fn f() -> u32 { $((_r58_seq + 1)) }"
+  commit_all r58 "edit-$_r58_seq"
+  printf '%s\n' "$_want" | tr ' ' '\n' > "$tmp/r58.want"
+  check_select r58 "$_src selects expected suites" HEAD~1 HEAD 0 < "$tmp/r58.want"
+done <<'CASES'
+compiler/drive/session/edit.blood|compiler/drive/session/edit_tests.blood compiler/drive/test_run/dirty_cohort_tests.blood
+compiler/drive/session/execute.blood|compiler/drive/qv2/frozen_ordinary_tests.blood compiler/drive/qv2/scoped_borrow_tests.blood compiler/drive/qv2/staged_tests.blood compiler/drive/run_tests.blood compiler/drive/session/execute_tests.blood compiler/drive/test_run/dirty_cohort_tests.blood
+compiler/drive/test_run/exec/entry.blood|compiler/drive/test_run/concurrent_tests.blood compiler/drive/test_run/dirty_cohort_tests.blood compiler/drive/test_run/plan_tests.blood
+compiler/drive/packages/cli/authority.blood|compiler/drive/packages/cli_update_diff_tests.blood compiler/drive/scalpel_tests.blood
+compiler/drive/packages/cli/commands.blood|compiler/drive/packages/cli_update_diff_tests.blood
+compiler/drive/packages/cli/gate.blood|compiler/drive/packages/cli_update_diff_tests.blood
+compiler/drive/packages/cli/replay.blood|compiler/drive/packages/cli_update_diff_tests.blood
+compiler/drive/packages/graph_dispatch.blood|compiler/drive/packages/cli_update_diff_tests.blood
+compiler/drive/scalpel_cli.blood|compiler/drive/packages/cli_update_diff_tests.blood compiler/drive/scalpel_tests.blood
+compiler/diag/render/human.blood|compiler/diag/scalpel_tests.blood compiler/drive/packages/cli_update_diff_tests.blood
+compiler/diag/span.blood|compiler/diag/span_tests.blood compiler/drive_core/snippet_tests.blood compiler/drive_core/why_summary_tests.blood
+compiler/diag/render/highlight.blood|compiler/diag/scalpel_tests.blood compiler/diag/span_tests.blood compiler/drive_core/snippet_tests.blood compiler/drive_core/why_summary_tests.blood
+compiler/drive/lint/fix_plan.blood|compiler/drive/cli/rewrite/replace_tests.blood compiler/lint/fixable_tests.blood
+compiler/find/find.blood|compiler/drive/cli/rewrite/replace_tests.blood compiler/find/find_tests.blood
+compiler/find/pattern.blood|compiler/drive/cli/rewrite/replace_tests.blood compiler/find/find_tests.blood compiler/find/pattern_tests.blood
+compiler/rewrite/leading_dot.blood|compiler/drive/cli/rewrite/leading_dot_tests.blood compiler/rewrite/leading_dot_tests.blood
+compiler/rewrite/rename.blood|compiler/drive/cli/rewrite/leading_dot_tests.blood compiler/rewrite/leading_dot_tests.blood
+compiler/rewrite/pass.blood|compiler/drive/cli/rewrite/leading_dot_tests.blood compiler/drive/cli/rewrite/replace_tests.blood compiler/rewrite/leading_dot_tests.blood
+compiler/rewrite/migration.blood|compiler/drive/cli/rewrite/leading_dot_tests.blood compiler/drive/cli/rewrite/replace_tests.blood compiler/rewrite/leading_dot_tests.blood
+compiler/rewrite/leading_dot_tests.blood|compiler/rewrite/leading_dot_tests.blood
+compiler/resolve/pat.blood|compiler/check/pattern_bare_tests.blood compiler/resolve/pat_bare_tests.blood compiler/rewrite/leading_dot_tests.blood
+std/os/fd/dirent.blood|std/sys/fs/tree_tests.blood
+std/sys/fs.blood|std/sys/fs/tree_tests.blood
 CASES
 
 # 57. Fail-closed live unmapped-test ratchet over the trees owned by compiler-tests
@@ -4230,7 +4276,7 @@ else
     _r54_s=$(awk '/^std\// { n++ } END { print n + 0 }' "$tmp/r54.unmapped")
     _r54_t=$(awk '/^pkg\/ui\/terminal\// { n++ } END { print n + 0 }' "$tmp/r54.unmapped")
     # Ratchet ceilings (lower as more suites gain source mappings; never raise).
-    _r54_max_c=377
+    _r54_max_c=375
     _r54_max_s=45
     _r54_max_t=3
     if [ "$_r54_c" -le "$_r54_max_c" ] && [ "$_r54_s" -le "$_r54_max_s" ] && [ "$_r54_t" -le "$_r54_max_t" ]; then
