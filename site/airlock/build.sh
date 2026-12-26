@@ -22,7 +22,7 @@ cp "$site_dir"/airlock/*.blood "$dir/airlock/"
 } > "$dir/airlock/scan.blood"
 cp "$site_dir/airlock/workspace.template" "$dir/workspace.blood"
 cp "$site_dir/airlock/build.sh" "$dir/"
-rsync -a --delete --exclude='*_tests.blood' --exclude=verify_walks.blood "$repo_root/pkg/verify/" "$dir/pkg/verify/"
+rsync -a --delete "$repo_root/pkg/verify/" "$dir/pkg/verify/"
 if [ "${1:-}" = stage ]; then exit; fi
 (cd "$dir" && sh build.sh compile)
 mkdir -p "$site_dir/wasm-bin"

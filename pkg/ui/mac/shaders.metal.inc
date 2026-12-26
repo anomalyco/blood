@@ -394,11 +394,11 @@ fragment QuadFOut quad_fs(
         return quad_over(out_col);
     }
 
-    // 1. Wallace analytical Gaussian box shadow (drawn outside/behind box).
+    // 1. Wallace analytical Gaussian box shadow (exterior only; box covers its own shadow).
     float4 out_col = float4(0.0f);
     float blur = float(q.shadow.x);
     float sh_alpha = float(q.shadow.w);
-    bool has_shadow = blur > 0.01f && sh_alpha > 0.001f;
+    bool has_shadow = blur > 0.01f && sh_alpha > 0.001f && fill_cov < 1.0f;
     if (has_shadow) {
         float2 sp = p - float2(0.0f, float(q.shadow.y));
         float sh = shadow_rounded_box(sp, half_sz, shadow_corner_radius(sp, q.radii, blur), blur, max_rad <= 0.01f) * sh_alpha;
@@ -406,8 +406,8 @@ fragment QuadFOut quad_fs(
         out_col = float4(0.0f, 0.0f, 0.0f, sh);
     }
 
-    // 2. Partition the shared outer SDF coverage between inner border ring and interior fill
-    //    so outer AA is never double-counted, then composite once over the shadow.
+    // 2. Partition the shared outer SDF coverage between border ring, interior fill, and exterior
+    //    shadow so outer AA is never double-counted and translucent fills stay unshadowed.
     float4 bc = float4(0.0f);
     float bw = float(q.border.x);
     if (bw > 0.01f && float(q.second_ink.w) > 0.001f) {
@@ -417,12 +417,12 @@ fragment QuadFOut quad_fs(
         bc = float4(q.second_ink) * ring;
     }
     float4 quad_col = bc + float4(q.fill) * max(fill_cov - bc.a, 0.0f);
-    out_col = quad_col + out_col * (1.0f - clamp(quad_col.a, 0.0f, 1.0f));
+    out_col = quad_col + out_col * (1.0f - fill_cov);
 
     out_col *= clip_cov;
     if (out_col.a <= 0.0005f) discard_fragment();
     // A constant fill has no ramp to band; dither only where the shadow ramp is visible.
-    if (has_shadow && quad_col.a < 1.0f) {
+    if (has_shadow) {
         out_col.rgb = ign_dither_srgb(in.pos.xy, out_col);
     }
     return quad_over(out_col);
