@@ -1,7 +1,7 @@
 /// regex.matcher.find: where a match is. `Matcher.matches` asks whether one string is the
 /// whole match; the functions here ask where a match sits: `find`, `find_at`, `is_match`,
-/// `find_all`, their raw-byte twins, and the capture queries built on the PikeVM. They dispatch to
-/// the flat tables `regex_match_scan` steps.
+/// `find_all`, their raw-byte twins, and the capture queries (one-pass, bounded memoized
+/// bit-state, and PikeVM fallback). They dispatch to the flat tables `regex_match_scan` steps.
 namespace regex
 
 /// First leftmost-first match of `m` in `hay` with all capture group spans.
@@ -25,19 +25,21 @@ priv fn prelocate_captures(m: Matcher, d: [u8]) -> bool {
 }
 
 @inline
-priv fn lazy_skip_anc_dfa(m: Matcher, len: u64) -> bool { m.anchored && m.prog.accel_kind != 0u8 && len > 512u64 }
+priv fn lazy_skip_anc_dfa(m: Matcher, len: u64, nslots: u64, kind: MatchKind) -> bool {
+    m.anchored && pike_accel_active(m.prog, len, nslots, kind)
+}
 
 /// Prelocate a lazy matcher's captures with a first-accept DFA scan (never `str_fwd_longest`,
 /// which would scan greedily past a lazy match end).
 priv fn lazy_capture_one(m: Matcher, hay: str, start: u64, mut w: PikeWork) -> Option<Captures> {
     if m.anchored {
         if start > 0 { return .None }
-        if hay.len() <= 512u64 {
+        if hay.len() <= PIKE_ACCEL_MIN_LEN {
             if pike_try_captures_onepass_at(m.prog, m.alphabet, hay, 0) is .Some(cap) {
                 return .Some(move cap)
             }
         }
-        if !lazy_skip_anc_dfa(m, hay.len()) && !match_run_anchored(m, hay) { return .None }
+        if !lazy_skip_anc_dfa(m, hay.len(), (m.prog.captures + 1) * 2, .LeftmostFirst) && !match_run_anchored(m, hay) { return .None }
         return pike_captures_bytes(m.prog, m.alphabet, mut w, hay, 0)
     }
     let s0: u64 = if m.prog.byte_mode { start } else { align_utf8_ceil(hay, start) }
@@ -56,37 +58,100 @@ priv fn lazy_capture_one(m: Matcher, hay: str, start: u64, mut w: PikeWork) -> O
     }
 }
 
+/// Direct `str_un_window` capture-probe state, initialized lazily on the first one-pass miss.
+@derive(Copy)
+priv enum WindowProbe {
+    Disabled,
+    Unchecked,
+    /// One-pass can still succeed; resolve misses via `search_from_window` before bit-state.
+    Onepass,
+    /// One-pass is statically blocked; probe bit-state directly up to `soft_span`.
+    Bitstate { soft_span: u64 },
+}
+
+@inline
+priv fn window_probe_for(m: Matcher) -> WindowProbe {
+    if !m.anchored && !m.use_pike && m.teddy is .None && m.wide is .None
+        && m.prog.run is .None && m.un.trans.len() > 0 && m.fwd.trans.len() > 0
+        && m.prog.captures < CAP_INLINE_SLOTS / 2
+    {
+        .Unchecked
+    } else {
+        .Disabled
+    }
+}
+
+/// Resolve a `str_un_window` hit after one-pass missed (or was statically skipped). Kept out of
+/// `@inline(always) prelocate_capture_one` so one-pass and Teddy callers keep a compact frame.
+priv fn prelocate_window_miss(
+    m: Matcher, hay: str, win_lo: u64, mut win: WindowProbe, mut w: PikeWork,
+) -> Option<Captures> {
+    if win is .Unchecked {
+        win = if pike_onepass_blocked(m.prog) {
+            .Bitstate { soft_span: pike_bitstate_max_span(m.prog) }
+        } else {
+            .Onepass
+        }
+    }
+    let tried_hard_hi: Option<u64> = .None
+    if win is .Bitstate { soft_span } {
+        let rem: u64 = hay.len() - win_lo
+        let (hi, bound): (u64, BitBound) = if rem <= soft_span {
+            (hay.len(), .Hard)
+        } else {
+            (win_lo + soft_span, .Soft)
+        }
+        if pike_captures_bitstate_at(m.prog, m.alphabet, hay, Span { lo: win_lo, hi }, bound) is .Some(cap) {
+            return .Some(move cap)
+        }
+        if bound is .Hard { tried_hard_hi = .Some(hi) }
+    }
+    match search_from_window(m, hay, win_lo) {
+        .Some(sp) => {
+            if sp.lo == win_lo && tried_hard_hi is .Some(th) && sp.hi == th {
+                return pike_captures_vm_at(m.prog, m.alphabet, mut w, hay, sp.lo)
+            }
+            let next_probe: OnepassProbe = if sp.lo == win_lo || win is .Bitstate { .Skip } else { .Try }
+            pike_captures_exact_at(m.prog, m.alphabet, mut w, hay, sp, next_probe)
+        },
+        .None => .None,
+    }
+}
+
 @inline(always)
-priv fn prelocate_capture_one(m: Matcher, hay: str, start: u64, direct_win: bool, mut w: PikeWork) -> Option<Captures> {
+priv fn prelocate_capture_one(
+    m: Matcher, hay: str, start: u64, mut win: WindowProbe, mut w: PikeWork,
+) -> Option<Captures> {
     if m.use_pike && has_match_dfa(m) { return lazy_capture_one(m, hay, start, mut w) }
-    let from: u64 = start
-    if direct_win && m.prog.captures < CAP_INLINE_SLOTS / 2u64 {
+    if !(win is .Disabled) {
         let s0: u64 = if m.prog.byte_mode { start } else { align_utf8_ceil(hay, start) }
         if hay.len() - s0 < m.prog.min_bytes { return .None }
         match str_un_window(m, hay, s0) {
             .NoMatch => return .None,
             .Overflow => (),
             .Match(win_lo) => {
-                if pike_try_captures_onepass_at(m.prog, m.alphabet, hay, win_lo) is .Some(cap) {
-                    return .Some(move cap)
+                if !(win is .Bitstate) {
+                    if pike_try_captures_onepass_at(m.prog, m.alphabet, hay, win_lo) is .Some(cap) {
+                        return .Some(move cap)
+                    }
                 }
-                from = win_lo
+                return prelocate_window_miss(m, hay, win_lo, mut win, mut w)
             },
         }
     }
     if !m.anchored && m.prog.run is .None && m.wide is .Some(ac)
         && !(ac.fold_twins is .AsciiOnly)
     {
-        if from > hay.len() { return .None }
-        let s0 = if m.prog.byte_mode { from } else { align_utf8_ceil(hay, from) }
+        if start > hay.len() { return .None }
+        let s0 = if m.prog.byte_mode { start } else { align_utf8_ceil(hay, start) }
         if hay.len() - s0 < m.prog.min_bytes { return .None }
         return match ac_find_pike_scratch(ac, m, hay, s0, mut w) {
-            .Some(sp) => pike_captures_exact_at(m.prog, m.alphabet, mut w, hay, sp.lo),
+            .Some(sp) => pike_captures_exact_at(m.prog, m.alphabet, mut w, hay, sp, .Try),
             .None => .None,
         }
     }
-    match search_at(m, hay, from, false) {
-        .Some(sp) => pike_captures_exact_at(m.prog, m.alphabet, mut w, hay, sp.lo),
+    match search_at(m, hay, start, false) {
+        .Some(sp) => pike_captures_exact_at(m.prog, m.alphabet, mut w, hay, sp, .Try),
         .None => .None,
     }
 }
@@ -98,10 +163,9 @@ pub fn Matcher.captures_at(m: Matcher, hay: str, from: u64) -> Option<Captures> 
     let start: u64 = if m.prog.byte_mode { from } else { align_utf8_ceil(hay, from) }
     if hay.len - start < m.prog.min_bytes { return .None }
     if prelocate_captures(m, hay) {
-        let direct_win: bool = !m.anchored && !m.use_pike && m.teddy is .None && m.wide is .None
-            && m.prog.run is .None && m.un.trans.len() > 0u64 && m.fwd.trans.len() > 0u64
+        let win: WindowProbe = window_probe_for(m)
         let w: PikeWork = pike_work_empty()
-        return prelocate_capture_one(m, hay, start, direct_win, mut w)
+        return prelocate_capture_one(m, hay, start, mut win, mut w)
     }
     let w: PikeWork = pike_work_empty()
     pike_captures_bytes(m.prog, m.alphabet, mut w, hay, start)
@@ -114,13 +178,12 @@ pub fn Matcher.captures_all(m: Matcher, hay: str) -> Vec<Captures> {
     let out: Vec<Captures> = Vec.new()
     if hay.len < m.prog.min_bytes { return out }
     if prelocate_captures(m, hay) {
-        let direct_win: bool = !m.anchored && !m.use_pike && m.teddy is .None && m.wide is .None
-            && m.prog.run is .None && m.un.trans.len() > 0u64 && m.fwd.trans.len() > 0u64
+        let win: WindowProbe = window_probe_for(m)
         let w: PikeWork = pike_work_empty()
         let at: u64 = 0
         let last_end: Option<u64> = .None
         while at <= hay.len {
-            match prelocate_capture_one(m, hay, at, direct_win, mut w) {
+            match prelocate_capture_one(m, hay, at, mut win, mut w) {
                 .Some(cap) => {
                     let sp: Span = Span { lo: cap_slot(cap, 0), hi: cap_slot(cap, 1) }
                     if sp.lo == sp.hi && last_end == .Some(sp.hi) {
@@ -308,7 +371,7 @@ priv fn regex_scratch_find(m: Matcher, hay: [u8], from: u64, mut sc: Scratch) ->
 
 priv fn find_all_pike_into(m: Matcher, d: [u8], byte_step: bool, mut w: PikeWork, mut out: buf<Span>) {
     if !m.use_pike || !has_match_dfa(m) || needs_unicode_pike(m, d) {
-        pike_find_all_first_into(m.prog, m.alphabet, mut w, d, byte_step, mut out)
+        pike_find_all_first_into(m.prog, m.alphabet, mut w, d, byte_step, matcher_kind(m), mut out)
         return
     }
     let bs: bool = byte_step || m.prog.byte_mode
@@ -369,7 +432,10 @@ pub fn Matcher.is_match_bytes_at(m: Matcher, hay: [u8], from: u64) -> bool {
     if from > hay.len { return false }
     if m.anchored && from > 0 { return false }
     if m.prog.run is .Some(run) { return run_find(run, m.alphabet, hay, from, .Any) is .Some }
-    if needs_unicode_pike(m, hay) { return pike_search(m, hay, from) is .Some }
+    if needs_unicode_pike(m, hay) {
+        let w: PikeWork = pike_work_empty()
+        return pike_is_match_bytes(m.prog, m.alphabet, mut w, hay, from)
+    }
     let start: u64 = if m.prog.byte_mode { from } else { align_utf8_ceil(hay, from) }
     if hay.len - start < m.prog.min_bytes { return false }
     if m.teddy is .Some(td) {
@@ -392,7 +458,7 @@ pub fn Matcher.is_match_bytes_at(m: Matcher, hay: [u8], from: u64) -> bool {
         },
         _ => (),
     }
-    if m.anchored && m.fwd.trans.len() > 0 && !(m.use_pike && lazy_skip_anc_dfa(m, hay.len())) { return match_run_anchored(m, hay) }
+    if m.anchored && m.fwd.trans.len() > 0 && !(m.use_pike && lazy_skip_anc_dfa(m, hay.len(), 0u64, .LeftmostFirst)) { return match_run_anchored(m, hay) }
     if !m.anchored && m.un.trans.len() > 0 { return match_run_unanchored(m, hay, start) }
     if m.use_pike && (m.anchored || m.wide is .None) {
         let w: PikeWork = pike_work_empty()
@@ -405,7 +471,7 @@ pub fn Matcher.is_match_bytes_at(m: Matcher, hay: [u8], from: u64) -> bool {
 /// without recording capture groups (including on leftmost-longest PikeVM matchers). Twin-bearing
 /// wide matchers still record the two whole-match slots inside each bounded fold-twin window.
 pub fn Matcher.is_match_bytes_at_scratch(m: Matcher, hay: [u8], from: u64, mut scratch: Scratch) -> bool {
-    if needs_unicode_pike(m, hay) || (m.use_pike && (!has_match_dfa(m) || lazy_skip_anc_dfa(m, hay.len())) && m.prog.run is .None && (m.anchored || m.wide is .None)) {
+    if needs_unicode_pike(m, hay) || (m.use_pike && (!has_match_dfa(m) || lazy_skip_anc_dfa(m, hay.len(), 0u64, .LeftmostFirst)) && m.prog.run is .None && (m.anchored || m.wide is .None)) {
         return regex_scratch_is_match(m, hay, from, mut scratch)
     }
     if !m.anchored && m.prog.run is .None && m.wide is .Some(ac)
@@ -462,7 +528,9 @@ pub fn find_bytes(m: Matcher, d: [u8]) -> Option<Span> { m.find_bytes_at(d, 0) }
 pub fn matches_empty_at(m: Matcher, d: [u8], at: u64) -> bool {
     if at > d.len || m.prog.min_bytes > 0 { return false }
     if m.anchored && at > 0 { return false }
-    if (!m.use_pike || m.fwd.trans.len() > 0) && !m.has_uni_nwb && m.fwd.accepts.len() > 1 {
+    if (!m.use_pike || m.fwd.trans.len() > 0) && !m.has_uni_nwb && m.fwd.accepts.len() > 1
+        && !(m.alphabet.raw_ill && align_utf8_ceil(d, at) != at)
+    {
         let init: u64 = if m.word_start != 1 && match_prev_word_bytes(m, d, at) { m.word_start } else { 1 }
         let acc: u64 = m.fwd.accepts.get(init)
         return acc != 0 && match_accept(m, acc, init, false, d, at)
