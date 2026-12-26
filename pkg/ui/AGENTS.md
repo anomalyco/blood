@@ -10,11 +10,15 @@ blood test pkg/ui/slab_tests.blood pkg/ui/slab_layout_tests.blood pkg/ui/slab_mo
 - **Ratchet:** Edit files on disk and run `blood check pkg/ui/` (zero new refusals). An edit that leaves a new rejected definition is not finished.
 - **Check callers:** after a signature or trait change, inspect `blood show --callers SYM` and run targeted tests.
 - **Stage headless first:** prove a frame by stepping it into `ui.FakeShell` and replaying a `ui.Tape` (`pkg/ui/slab_tests.blood`), with no terminal or window; `warm_frames` enforces `@budget(max_heap_allocs: 0)` at runtime.
-- **Motion, theme, text:** retarget mid-flight springs from current `(x, v)` (`ui.motion`), read colors from `ui.Theme`. Text on a spring is a run at its rest, `TextRun.shifted` by what is left: a run rect moved every frame steps a whole pixel at a time.
+- **Motion, theme, text:** retarget mid-flight springs from current `(x, v)` (`motion` /
+  `ui.motion`), read colors from `ui.Theme`. Text on a spring is a run at its rest,
+  `TextRun.shifted` by what is left: a run rect moved every frame steps a whole pixel at a time.
 
 ## Pointers
 - `pkg/ui/slab/slab.blood`, `slab/layout.blood`, `slab/motion.blood`, `step.blood`, `a11y.blood`, `slab/fenwick.blood` — the 4-phase engine, its layout kernel, motion tracks, window step, accessibility tree, and the virtual list index.
-- `pkg/ui/motion/motion.blood` + `pkg/ui/motion/spring.blood` — the canonical `Spring`/`Pose`/`Segment` model every other widget samples.
+- `pkg/motion/{motion,spring,motion_tokens}.blood` - the canonical `motion` namespace
+  (`Spring`/`Token`/`Value`/`Pose`/`Form`/`Segment`) every widget samples; `ui.motion` owns
+  `Track`/`Curve`/`Pair`/`Clock`/`bounded_spring` (`pkg/ui/motion/track.blood`).
 - `pkg/ui/gpu/abi.blood` + `pkg/ui/host/abi.blood` + `pkg/ui/window/shell.blood` + `pkg/ui/window/display.blood` — the `@repr(C, nopad)` GPU ABI structs, single `encode_gpu` encoder (`IconRun` via `View.icon`/`View.system_symbol`, custom `GlassRim`/`CornerShape`/`Gradient`/`QUAD_FROST` optics, full `FACE_*` typography including `FACE_LIGHT` & `FACE_TABULAR_MONO`), and in-process `Window.open` (`SurfaceMode.{Standard,FloatingPanel,OverlayHud,Headless}`, `screenshot`, external textures via `ImageId.external`).
 - `pkg/ui/inspect/audit.blood` — pure-Blood post-encode layout auditor (`audit_frame_panes`).
 - `pkg/ui/canvas.blood` — strokes and their `Drift`, which phase 3 (`paint_live`) moves to each frame's time.
@@ -22,15 +26,21 @@ blood test pkg/ui/slab_tests.blood pkg/ui/slab_layout_tests.blood pkg/ui/slab_mo
 
 ## Reference notes
 
-Retained UI toolkit layered over `abi`, `ui.authority`, `ui.doc`, `ui.handoff`, `ui.render_plan`, and `ui.tokens` (`caps: []`). Namespaces: `ui`, `ui.engine`, `ui.kit`, `ui.motion`, `ui.canvas`, and `ui.ios` (runnable examples live in the nested `ui.examples` package). Native builds link the target OS host from `mac/`, `linux/`, or `win/`.
+Retained UI toolkit layered over `abi`, `color`, `gpu`, `motion`, `ui.authority`, `ui.doc`,
+`ui.handoff`, `ui.render_plan`, and `ui.tokens` (`caps: []`). Namespaces: `ui`, `ui.engine`,
+`ui.kit`, `ui.motion`, `ui.canvas`, and `ui.ios` (runnable examples live in the nested
+`ui.examples` package). Native builds link the target OS host from `mac/`, `linux/`, or `win/`.
 
 ### Key files
 
 - `ui.blood`, `app.blood`, `step.blood`, `view.blood`, `slab/slab.blood`, `slab/layout.blood` — core geometry and identity, `Effect`/`Cmds`, frame phases, and retained slab layout
 - `gpu/abi.blood`, `gpu/encode.blood`, `gpu/render_queue.blood`, `canvas.blood` — GPU ABI structs, frame encoder, resource ledger, and 2D vector canvas
-- `motion/motion.blood`, `motion/spring.blood`, `motion/tokens.blood`, `slab/motion.blood`, `motion/style.blood`, `motion/size.blood` — closed-form springs, motion tokens, and commit-phase transitions
+- `motion/track.blood`, `motion/book.blood`, `motion/morph.blood`, `slab/motion.blood`,
+  `motion/style.blood`, `motion/size.blood` - motion tracks, spring books, and commit-phase
+  transitions (closed-form springs and tokens live in `pkg/motion`)
 - `text/edit_core.blood`, `field/field.blood`, `text/metrics.blood`, `host/text.blood` — shared editing core, single-line `TextField`, and font/text metrics
-- `a11y.blood`, `interaction.blood`, `layers.blood`, `inspect/audit.blood`, `inspect/layout_lint.blood` — accessibility diffing, key routing, layering, and layout auditing
+- `a11y.blood`, `interaction.blood`, `inspect/audit.blood`, `inspect/layout_lint.blood` -
+  accessibility diffing, key chords, and layout auditing
 - `host/abi.blood`, `window/core.blood`, `window/shell.blood`, `window/run.blood`, `ios/surface.blood` — `WindowHost` ABI, in-process `Window` shell, event-loop helpers, and UIKit host bridge
 - `inspect/tape.blood`, `inspect/test.blood` — headless host (`FakeShell`, `OutlineText`, `Tape`) and deterministic text metrics
 - `kit/` — reusable `ui.kit` widgets and widget tests

@@ -963,7 +963,7 @@ static CTFontRef get_font_locked(UiMetal *m, uint16_t size_milli, uint8_t face) 
             return m->fonts[i].font;
         }
     }
-    CGFloat pt = (CGFloat)size_milli / 16.0;
+    CGFloat pt = (CGFloat)size_milli / 64.0;
     if (pt < 6.0) pt = 6.0;
     CTFontRef base = NULL;
     bool system_face = false;
@@ -1252,12 +1252,12 @@ bool ui_metal_set_face_features(UiMetal *m, uint32_t face, const uint8_t *spec, 
     return true;
 }
 
-// Exact size quantization (INTERFACE §1.4): floor(size_pt * 16 + 0.5), clamped to 1..65535,
+// Exact size quantization (INTERFACE §1.4): floor(size_pt * 64 + 0.5), clamped to 1..65535,
 // matching ui.engine.size_pt_to_milli in pkg/ui/gpu/abi.blood bit-for-bit for finite sizes. Invalid/non-finite sizes return 0.
 static uint16_t txb_size_milli(float size_pt) {
     if (!(size_pt > 0.0f) || !isfinite(size_pt)) return 0u;
-    if (size_pt >= 4095.9375f) return 65535u;
-    long long sm = llround((double)size_pt * 16.0);
+    if (size_pt >= 1023.984375f) return 65535u;
+    long long sm = llround((double)size_pt * 64.0);
     if (sm < 1) sm = 1;
     return (uint16_t)sm;
 }
@@ -1782,7 +1782,7 @@ float ui_metal_measure_text(
 
     CTFontRef font = NULL;
     if (custom_family) {
-        CGFloat pt = (CGFloat)size_milli / 16.0;
+        CGFloat pt = (CGFloat)size_milli / 64.0;
         if (pt < 6.0) pt = 6.0;
         CTFontDescriptorRef desc = NULL;
         if (memchr(family, '/', (size_t)family_len) != NULL) {
@@ -3858,7 +3858,7 @@ static bool shape_runs_to_glyphs(
         if (__builtin_expect(m->trace.enabled, 0)) {
             if (want_overlay) m->trace.cur.ov_runs++; else m->trace.cur.base_runs++;
         }
-        float size_pt = (float)tr->size_milli / 16.0f;
+        float size_pt = (float)tr->size_milli / 64.0f;
         bool ok = true;
         bool trim_cap = (tr->align & UI_RUN_TRIM_CAP) != 0u;
         if (!trim_cap && tr->rect[3] > size_pt * 2.2f) {
@@ -3879,7 +3879,7 @@ static bool shape_runs_to_glyphs(
                 // height) with no paragraph spacing. CoreText's natural line height rounds up,
                 // which would drop trailing lines from an N-line box.
                 CGFloat line_h = CTFontGetAscent(font) + CTFontGetDescent(font) + CTFontGetLeading(font);
-                if (!(line_h > 0.0) || !isfinite(line_h)) line_h = (CGFloat)tr->size_milli / 16.0;
+                if (!(line_h > 0.0) || !isfinite(line_h)) line_h = (CGFloat)tr->size_milli / 64.0;
                 CGFloat line_mult = 1.0;
                 CGFloat para_space = 0.0;
                 CTParagraphStyleSetting psettings[4] = {
@@ -4589,7 +4589,7 @@ static const AtlasEntry *lookup_or_raster_icon(
 #if TARGET_OS_IOS
         UIImageSymbolWeight weights[] = { UIImageSymbolWeightRegular, UIImageSymbolWeightMedium,
                                          UIImageSymbolWeightSemibold, UIImageSymbolWeightBold };
-        CGFloat pt = size_milli ? (CGFloat)size_milli / 16.0 : ph / m->scale * 0.82;
+        CGFloat pt = size_milli ? (CGFloat)size_milli / 64.0 : ph / m->scale * 0.82;
         UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:pt
             weight:weights[MIN(weight & 7u, 3u)]];
         if (weight & UI_ICON_MULTICOLOR) {
@@ -4603,7 +4603,7 @@ static const AtlasEntry *lookup_or_raster_icon(
             if (!base) return NULL;
             bool multicolor = (weight & UI_ICON_MULTICOLOR) != 0u;
             uint8_t bw = weight & 7u;
-            CGFloat pt = size_milli > 0u ? ((CGFloat)size_milli / 16.0) : ((CGFloat)ph / (CGFloat)m->scale * 0.82);
+            CGFloat pt = size_milli > 0u ? ((CGFloat)size_milli / 64.0) : ((CGFloat)ph / (CGFloat)m->scale * 0.82);
             NSFontWeight nw = bw == 1u ? NSFontWeightMedium : (bw == 2u ? NSFontWeightSemibold : (bw >= 3u ? NSFontWeightBold : NSFontWeightRegular));
             NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:pt weight:nw];
             if (multicolor) {

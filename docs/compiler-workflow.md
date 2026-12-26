@@ -11,12 +11,11 @@ Work in a Git worktree with its own store, and record its files once:
 blood load --stage-only .
 ```
 
-- `--stage-only` skips checking, so it's quick. `blood load .` checks the whole workspace.
-- The store is in [the cache](#the-cache); `--db DIR` puts it somewhere else. Keep it between runs: a warm
-  store is what makes the next check fast.
-- In this repository, Blood uses the `std/` you're editing, not the copy that ships with your compiler.
-- Every command picks up your edits. `--frozen` turns that off, and refuses if a file has changed.
-- `blood --version` names the compiler you are running.
+- `--stage-only` skips checking; `blood load .` checks the whole workspace.
+- The store lives in [the cache](#the-cache) (`--db DIR` overrides it). Keep it warm between runs.
+- Here, Blood uses the `std/` you're editing, not the compiler's bundled copy.
+- Commands pick up edits automatically; `--read-only-store` disables that and refuses changed files.
+- `blood --version` prints the active compiler.
 
 ## The loop
 
@@ -28,12 +27,12 @@ blood load --stage-only .
    ```
 
 2. Run `blood check PATH` and `blood lint PATH` on what you changed. `blood lint --fix --dry-run`
-   previews fixes; `blood-dev ci ratchet-diff --ratchet lint` compares findings to a base
-   commit.
-3. If you touched the driver, code generation, linking or the runtime, build the compiler and try it:
+   previews fixes; `blood-dev ci ratchet-diff --base REF --ratchet lint` compares against the merge
+   base of `REF`.
+3. After driver, codegen, linker or runtime edits, build and try the compiler:
 
    ```sh
-   blood build --dev blood.drive.main -o /tmp/blood-dev
+   blood build --dev blood.drive.main -o /tmp/blood-new
    ```
 
 4. Stage only the files you changed.
@@ -104,34 +103,36 @@ tvOS 17.4, visionOS 1.1 and watchOS 26 (10.4 in the simulator), or newer.
 
 ## Measure
 
-`blood profile ENTRY` shows where a program spends its time, and `blood bench` times every public
-`bench_*` function; [`perf.md`](guide/perf.md) explains both. To time the compiler itself, add
-`--self-profile` to a command that uses the store, such as `check`, `test` or `build`.
+`blood profile ENTRY` profiles a program; `blood bench` times public `bench_*` functions (see
+[`perf.md`](guide/perf.md)). Add `--self-profile` to `check`, `test` or `build` to time the compiler.
 
-To try a `std/` change in another project, build it into an empty folder with
-`blood build --std-store DIR`, then run that same `blood` there with `BLOOD_STD_STORE=DIR`.
+To test a `std/` edit elsewhere, run `blood build --std-store DIR` (empty folder), then run that
+same `blood` there with `BLOOD_STD_STORE=DIR`.
 
 ## The cache
 
-Starting in v0.0.23, Blood's cache is outside your checkout, in `~/.cache/blood` (or `$XDG_CACHE_HOME/blood`; on
-Windows `%LOCALAPPDATA%\blood\cache`). `BLOOD_CACHE_DIR` sets another folder: an absolute path without `..`, outside
-the checkout.
+Since v0.0.23, Blood's cache lives outside the checkout in `~/.cache/blood` (`$XDG_CACHE_HOME/blood`;
+Windows `%LOCALAPPDATA%\blood\cache`). `BLOOD_CACHE_DIR` overrides it (absolute, no `..`, outside
+the checkout).
 
-- `v1/ws/<key>/f<format>/` is the store of one checkout: check and test results, and compiled code. Nothing trims
-  stores automatically, and they stay when you delete or move the checkout.
-- `objs/` is compiled code that all checkouts share. Builds and tests trim it to 10 GiB, old files first.
-  `BLOOD_CACHE_MAX_GB` changes this limit (a whole number); `0`, `off` or `none` turns it off.
+- `v1/ws/<key>/f<format>/` holds one checkout's store (results and compiled code).
+- Auto-pruning trims to 85% once over 10 GiB (`BLOOD_CACHE_MAX_GB`, whole number; `0`, `off` or
+  `none` disables), oldest first. It covers default `objs/` (with `object_receipt`, `thinlto`),
+  `k2-std/`, `v1/{bin-id,tmp}`, `toolchain/{k2-cc,derived}`, and unlocked `v1/ws/` stores (deleted
+  worktrees, superseded `f<N>`, disposable caches, and whole stores when still over 85%). It skips
+  `v1/pkgs/`, `v1/run/`, `toolchain/pgo/`, `objs/dev-*`, external overrides, and `--db` stores.
 
-`blood cache prune --max-gb N` trims `objs/` and parts of this checkout's store to N GiB in total, right away. With 0
-it clears them, and `--dry-run` only reports.
+`blood cache prune [--max-gb N] [--dry-run]` also prunes `objs/dev-*` providers, `v1/run/`,
+`toolchain/pgo/`, `v1/pkgs/` and `v1/pkgs/git/` (keeping `.git-*` receipts), `BLOOD_OBJ_CACHE` and
+`BLOOD_PKG_CACHE` overrides, and rebuildable caches in the active store. `--max-gb 0` clears all
+eligible entries; `--dry-run` only reports.
 
-To clear a store, delete its `<key>/` folder, or `v1/ws/` for all of them; `rm -rf .blood` no longer does it. Blood
-also stopped using the stores that older versions left in `.blood/store*`, so you can delete those too. On Linux and
-macOS, this lists each store with its checkout:
+To clear a store now, delete its `<key>/` folder (or `v1/ws/`); `rm -rf .blood` no longer does it,
+and old `.blood/store*` folders are unused. List stores on Linux/macOS:
 
 ```sh
 grep -oH '"physical_path":"[^"]*"' ~/.cache/blood/v1/ws/*/origin
 ```
 
-In CI, restoring the cache folder brings back `objs/`, but a fresh clone starts with an empty store. For now, keep
-the store by setting `BLOOD_DB` to a folder outside the checkout, and restore that too.
+In CI, cache `BLOOD_CACHE_DIR` to restore `objs/` and `v1/pkgs/`; a fresh clone starts with an empty
+store. For now, set `BLOOD_DB` outside the checkout (and restore it) to keep a store across clones.
