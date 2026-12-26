@@ -2,7 +2,7 @@
 
 Status: normative
 
-Enforce rules with types, `compiler/lint/`, `compiler/rewrite/`, and CI diff ratchets first; keep prose here for owners and review judgment.
+Enforce rules with types, `compiler/lint/`, `compiler/rewrite/`, and CI diff ratchets first; keep prose here to locate owners or guide review judgment.
 
 ## Where each rule lives
 
@@ -38,7 +38,7 @@ Check before adding a helper; query live symbols via `blood map` / `blood show`.
 | Ownership, liveness | `compiler/own/` | `LiveResult`, `FlowResult`, `plan_cfg`, `solve_scc_sigs_with` |
 | Layout, ABI | `compiler/codegen/layout.blood`, `compiler/codegen/abi.blood`, `compiler/codegen/cabi.blood` | `type_layout`, `struct_plan`, `param_abi`, `return_abi` |
 | Tracked queries, cache keys | `pkg/core/{query,cache,key,domain}.blood`, `compiler/query/` | `Stage<R>`, `Reads`, `ReadKey`, `CacheKey`, `key_of`, `Domain` |
-| Digests, cache format | `pkg/core/{identity,key}.blood`, `compiler/ir/hash.blood`, `std/hash.blood` | `Digest`, `blood_core.digest`, `ContentDigest`, `CACHE_FORMAT`, `blood.Hash` |
+| Digests, cache format | `pkg/core/identity.blood`, `compiler/ir/hash.blood`, `std/hash.blood` | `blood_core.digest`, `ContentDigest`, `CACHE_FORMAT`, `blood.Hash` |
 | Store, WAL, envelopes, packs | `compiler/store_v2/wal.blood`, `compiler/store_v2/backing/pin.blood` | `envelope`, `open_envelope`, `detach_shared_pack_at`, `verify_and_sync_private_copy` |
 | Cache roots, access, pruning | `compiler/host/cache_paths.blood`, `compiler/drive_core/paths.blood`, `compiler/drive/cache/` | `CacheEnv`, `CacheAccess`, `cache_override_dir`, `WorkspaceStore`, `is_cache_dir_usable` |
 | Private dirs, POSIX masks | `compiler/dev/worker.blood`, `compiler/drive_core/paths.blood` | `GROUP_OTHER_WRITE_MASK`, `verify_private_dir`, `private_worker_dir_path` |
