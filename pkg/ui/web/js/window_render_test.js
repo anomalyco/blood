@@ -6,7 +6,7 @@ import {
   ABI_VERSION, FLAG_RING, FLAG_ANIMATING, FLAG_HAS_DEADLINE, FLAG_QUIT, FLAG_HAS_FOCUS_VALUE, FLAG_MODAL, SURFACE_VISIBLE, SURFACE_OVERLAY,
   CTRL_OVERLAY, ROLE, EV, A11Y, A11Y_FLAG, A11Y_ACT, SURFACE, HEADER, STRIDE, QUAD, QUAD_KIND, QUAD_OVERLAY,
   QUAD_CLIP_INDEX, QUAD_FIELD_MARK, QUAD_OVERLAY_BAND_SHIFT, STROKE, STROKE_KIND, CAP_ROUND, CAP_DASH,
-  RUN, RUN_BANDED, RUN_CLIP_INDEX, RUN_OVERLAY, NO_CLIP, CLIP, EDIT_OP,
+  RUN, RUN_BANDED, RUN_CLIP_INDEX, RUN_OVERLAY, NO_CLIP, CLIP, EDIT_OP, KEY, MOD_REPEAT,
 } from './abi.js'
 import { openWindow } from './window.js'
 import { decodeHalf, drawQuads2d, hasOverlayQuads, isSuppressedQuad, labels, readRuns, partitionQuads, renderer } from './render.js'
@@ -4724,6 +4724,233 @@ function makeMockWindow() {
         assert.equal(k.prevented, false)
       }
       assert.equal(fake.calls.steps.length, 0)
+    })
+  }
+
+  // 29c2. Navigation keys on #access controls (slider) and full-page shortcut focus claim (#2888, #2889).
+  {
+    const mkDomKey = (target, extra = {}) => mkKey(target, {
+      preventDefault() { this.prevented = true; this.defaultPrevented = true },
+      ...extra,
+    })
+    let sliderVal = 50
+    let consumeNav = true
+    let showLate = true
+    let showModal = false
+    let ptrFocus = false
+    let animateClock = false
+    let lastNowNs = 0n
+    let animPhase = 0
+    await runHost({
+      startOpts: { captureScroll: true },
+      setupFake(fake) {
+        const prevStep = fake.exports.step_surface
+        const prevQuads = fake.exports.read_surface_quads
+        const prevCtrls = fake.exports.read_surface_controls
+        fake.headerState.focus = 0n
+        fake.exports.step_surface = (h, nowNs, kind, mods, a, b, headerPtr) => {
+          if (animateClock && nowNs > lastNowNs) animPhase += 1
+          if (nowNs > lastNowNs) lastNowNs = nowNs
+          if (kind === EV.down) ptrFocus = true
+          else if (kind === EV.key) ptrFocus = false
+          if (kind === EV.key && consumeNav) {
+            if (a === KEY.right || a === KEY.up) sliderVal = Math.min(100, sliderVal + 1)
+            else if (a === KEY.left || a === KEY.down) sliderVal = Math.max(0, sliderVal - 1)
+            else if (a === KEY.pageUp) sliderVal = Math.min(100, sliderVal + 10)
+            else if (a === KEY.pageDown) sliderVal = Math.max(0, sliderVal - 10)
+            else if (a === KEY.home) sliderVal = 0
+            else if (a === KEY.end) sliderVal = 100
+          }
+          if (kind === EV.key && a === '/'.codePointAt(0)) fake.headerState.focus = 11n
+          if (kind === EV.key && a === 'l'.codePointAt(0)) {
+            showLate = false
+            fake.headerState.focus = 11n
+          }
+          if (kind === EV.key && (a === 'm'.codePointAt(0) || a === 'M'.codePointAt(0))) {
+            showModal = true
+            fake.headerState.focus = a === 'M'.codePointAt(0) ? 20n : 0n
+            fake.headerState.flags |= FLAG_MODAL
+          }
+          const r = prevStep(h, nowNs, kind, mods, a, b, headerPtr)
+          const count = (showLate ? 3 : 2) + (showModal ? 1 : 0)
+          new DataView(fake.memory.buffer, headerPtr, 128).setUint32(HEADER.controls, count, true)
+          return r
+        }
+        fake.exports.read_surface_quads = (h, ptr) => {
+          const n = prevQuads(h, ptr)
+          const dv = new DataView(fake.memory.buffer, ptr, STRIDE.quad)
+          dv.setFloat32(QUAD.rect, sliderVal + animPhase, true)
+          // Reflect pointer_focus in the quad so sentinel-before-digest ordering is observable.
+          dv.setFloat32(QUAD.rect + 8, ptrFocus ? 101 : 100, true)
+          return n
+        }
+        fake.exports.read_surface_controls = (h, ptr) => {
+          const n = prevCtrls(h, ptr)
+          const base = showLate ? n : 2
+          if (showModal) {
+            const off = base * STRIDE.control
+            const dv = new DataView(fake.memory.buffer, ptr + off, STRIDE.control)
+            new Uint8Array(fake.memory.buffer, ptr + off, STRIDE.control).fill(0)
+            dv.setBigUint64(A11Y.id, 20n, true)
+            dv.setUint8(A11Y.role, ROLE.button)
+            dv.setUint8(A11Y.flags, CTRL_OVERLAY)
+            return base + 1
+          }
+          return base
+        }
+      },
+    }, async ({ hDoc, body, surface, hAccess, hOv, extBtn, fake, winObj, triggerResize, setScrollMax }) => {
+      const [sliderBtn, , fieldInp] = hAccess.children
+      // Full-page shortcut from body moves DOM focus to the target <input> without echoing focus.
+      assert.equal(hDoc.activeElement, body)
+      fake.calls.steps.length = 0
+      const kSlash = mkDomKey(body, { key: '/' })
+      winObj.emit('keydown', kSlash)
+      assert.equal(kSlash.prevented, true)
+      assert.equal(hDoc.activeElement, fieldInp)
+      assert.deepEqual(fake.calls.steps.map(s => [s.kind, s.a]), [[EV.key, '/'.codePointAt(0)]])
+      // Backspace now reaches the focused <input>'s editor handler.
+      fake.calls.edits.length = 0
+      const kBs = { inputType: 'deleteContentBackward', cancelable: true, prevented: false, preventDefault() { this.prevented = true } }
+      hDoc.activeElement.onbeforeinput(kBs)
+      assert.equal(kBs.prevented, true)
+      assert.equal(fake.calls.edits.length, 1)
+      assert.equal(fake.calls.edits[0].cmd, EDIT_OP.backspace)
+
+      // Moving focus to an external element cancels an armed deferred root-focus claim.
+      fake.headerState.focus = 0n
+      hDoc.activeElement = body
+      winObj.emit('keydown', mkDomKey(body, { key: 'l' }))
+      assert.equal(hDoc.activeElement, body)
+      extBtn.focus()
+      showLate = true
+      surface.clientWidth = 201; triggerResize()
+      assert.equal(hDoc.activeElement, extBtn)
+      hDoc.activeElement = body
+      surface.clientWidth = 205; triggerResize()
+      assert.equal(hDoc.activeElement, body)
+
+      // An unrelated key that leaves focus at 0n does not arm a stale claim for a later frame.
+      fake.headerState.focus = 0n
+      hDoc.activeElement = body
+      winObj.emit('keydown', mkDomKey(body, { key: 'x' }))
+      fake.headerState.focus = 11n
+      surface.clientWidth = 202; triggerResize()
+      assert.equal(hDoc.activeElement, body)
+
+      // Deferred-mount target focused by a shortcut from body claims DOM focus once mounted.
+      fake.headerState.focus = 0n
+      surface.clientWidth = 203; triggerResize()
+      winObj.emit('keydown', mkDomKey(body, { key: 'l' }))
+      assert.equal(hDoc.activeElement, body)
+      showLate = true
+      surface.clientWidth = 204; triggerResize()
+      assert.equal(hDoc.activeElement, hAccess.children[2])
+
+      // Modal opened by a shortcut from body claims focus into #access-overlay and clears
+      // hadExternalBlur (both via fallback focus on 'm' and direct focus 20n on 'M' without a
+      // follow-up focus-echo sync) so closing from a root activeElement restores #surface.
+      for (const [key, closeWidth] of [['m', 206], ['M', 200]]) {
+        hDoc.activeElement = body
+        emitEvent(hAccess, 'focusout', { target: hAccess.children[2], relatedTarget: extBtn })
+        winObj.emit('keydown', mkDomKey(body, { key }))
+        assert.equal(hDoc.activeElement, hOv.children[0])
+        showModal = false
+        fake.headerState.flags &= ~FLAG_MODAL
+        fake.headerState.focus = 0n
+        hDoc.activeElement = body
+        surface.clientWidth = closeWidth; triggerResize()
+        assert.equal(hDoc.activeElement, surface)
+      }
+
+      // Arrow, PageUp/PageDown, Home, and End on a focused #access button forward HOST_KEY_* codes,
+      // prevent default when consumed (so PageDown does not also emit EV.scroll), and pass MOD_REPEAT.
+      sliderBtn.focus()
+      setScrollMax(200)
+      fake.calls.steps.length = 0
+      const navCases = [
+        ['ArrowRight', KEY.right, 0, 51],
+        ['ArrowRight', KEY.right, MOD_REPEAT, 52, { repeat: true }],
+        ['ArrowRight', KEY.right, 2, 53, { shiftKey: true }],
+        ['ArrowLeft', KEY.left, 0, 52],
+        ['ArrowLeft', KEY.left, 0, 51],
+        ['ArrowUp', KEY.up, 0, 52],
+        ['ArrowDown', KEY.down, 0, 51],
+        ['PageUp', KEY.pageUp, 0, 61],
+        ['PageDown', KEY.pageDown, 0, 51],
+        ['End', KEY.end, 0, 100],
+        ['Home', KEY.home, 0, 0],
+      ]
+      for (const [key, code, mods, wantVal, extra] of navCases) {
+        const prevNowNs = lastNowNs
+        fake.calls.steps.length = 0
+        const ev = mkDomKey(sliderBtn, { key, ...extra })
+        hAccess.onkeydown(ev)
+        winObj.emit('keydown', ev)
+        assert.equal(ev.prevented, true, `${key} should preventDefault when consumed`)
+        assert.equal(sliderVal, wantVal, `${key} value`)
+        assert.deepEqual(fake.calls.steps.map(s => [s.kind, s.mods, s.a]), [[0, 0, 0], [EV.key, mods, code]])
+        assert.ok(fake.calls.steps[0].nowNs > prevNowNs, `${key} should flush a fresh clock timestamp`)
+        assert.equal(fake.calls.steps[1].nowNs, fake.calls.steps[0].nowNs, `${key} should reuse flushed timestamp`)
+      }
+
+      // Documented digest limitation: at min (0), a no-op Home leaves the frame unchanged.
+      const kHomeAtMin = mkDomKey(sliderBtn, { key: 'Home' })
+      hAccess.onkeydown(kHomeAtMin)
+      assert.equal(kHomeAtMin.prevented, false)
+
+      // Unconsumed PageDown on a plain #access button falls through to window scroll even after
+      // pointerdown (sentinel clears ptrFocus before digest) and during clock-driven animation
+      // (nav key reuses lastStepNow so no Tick is injected).
+      consumeNav = false
+      animateClock = true
+      emitEvent(surface, 'pointerdown', { button: 0, isPrimary: true, pointerId: 7, clientX: 20, clientY: 30, target: surface, preventDefault() {} })
+      emitEvent(surface, 'pointerup', { button: 0, isPrimary: true, pointerId: 7, clientX: 20, clientY: 30, target: surface })
+      sliderBtn.focus()
+      fake.calls.steps.length = 0
+      const kPgPlain = mkDomKey(sliderBtn, { key: 'PageDown' })
+      hAccess.onkeydown(kPgPlain)
+      assert.equal(kPgPlain.prevented, false)
+      winObj.emit('keydown', kPgPlain)
+      assert.equal(kPgPlain.prevented, true)
+      assert.deepEqual(fake.calls.steps.map(s => [s.kind, s.a]), [
+        [EV.key, 0], [EV.key, KEY.pageDown], [EV.move, 1600], [EV.scroll, 0],
+      ])
+      assert.equal(fake.calls.steps[1].nowNs, fake.calls.steps[0].nowNs)
+      // Unconsumed ArrowDown after idle in keyboard mode flushes a fresh clock without preventing
+      // default; <input> keeps native arrows.
+      const idleNowNs = lastNowNs
+      fake.calls.steps.length = 0
+      const kArrPlain = mkDomKey(sliderBtn, { key: 'ArrowDown' })
+      hAccess.onkeydown(kArrPlain)
+      assert.equal(kArrPlain.prevented, false)
+      assert.deepEqual(fake.calls.steps.map(s => [s.kind, s.a]), [[0, 0], [EV.key, KEY.down]])
+      assert.ok(fake.calls.steps[0].nowNs > idleNowNs)
+      assert.equal(fake.calls.steps[1].nowNs, fake.calls.steps[0].nowNs)
+      fake.calls.steps.length = 0
+      const kInpArr = mkDomKey(hAccess.children[2], { key: 'ArrowLeft' })
+      hAccess.onkeydown(kInpArr)
+      assert.equal(kInpArr.prevented, false)
+      assert.equal(fake.calls.steps.length, 0)
+    })
+
+    // Embedded surface (captureScroll: false) does not claim focus from body even on an EV.key step.
+    await runHost({
+      startOpts: { captureScroll: false },
+      setupFake(fake) {
+        const prevStep = fake.exports.step_surface
+        fake.headerState.focus = 0n
+        fake.exports.step_surface = (h, nowNs, kind, mods, a, b, headerPtr) => {
+          if (kind === EV.key && a === '/'.codePointAt(0)) fake.headerState.focus = 11n
+          return prevStep(h, nowNs, kind, mods, a, b, headerPtr)
+        }
+      },
+    }, async ({ hDoc, body, hAccess, fake }) => {
+      assert.equal(hDoc.activeElement, body)
+      fake.calls.steps.length = 0
+      hAccess.onkeydown(mkDomKey(hAccess.children[0], { key: '/' }))
+      assert.equal(fake.calls.steps.length, 1)
+      assert.equal(hDoc.activeElement, body)
     })
   }
 
