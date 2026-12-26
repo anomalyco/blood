@@ -137,7 +137,7 @@ trap 'on_signal 130' INT
 trap 'on_signal 143' TERM
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/tls-limbo-ws.XXXXXX")
-chmod 700 -- "$WORK"
+chmod -- 700 "$WORK"
 STAGED_LIMBO="${WORK}/limbo.json"
 
 if [ -n "$LIMBO_FILE" ]; then
