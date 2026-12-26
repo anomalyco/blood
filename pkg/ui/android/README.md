@@ -95,7 +95,12 @@ For a moving card, use `cmds.animate(ui.key("card"), ui.Prop.Rotation, degrees, 
 Add `Dep { name: "motion", source: .Blood }` to your `package.blood` to reference `motion.SWIFT`
 directly.
 
-The Android Vulkan host caches one rotating subtree per frame (the first nonzero angle in declaration order). Keep its contents in one layer and place it outside scrolling or clipping parents: inherited clips rotate with the card. The card, border, shadow and children rotate together. Taps use the inverse transform. At zero the ordinary path draws directly. Other hosts ignore rotation. If texture allocation fails Android draws the card unrotated.
+The Android Vulkan host caches up to four disjoint offscreen card subtrees per frame (shared with
+stretch, scroll-fade, and group-opacity cards; up to four disjoint nonzero rotations in declaration
+order take priority). Keep each card's contents in one layer and place it outside scrolling or
+clipping parents: inherited clips rotate with the card. The card, border, shadow and children rotate
+together. Taps use the inverse transform. At zero the ordinary path draws directly. Other hosts
+ignore rotation. If texture allocation fails Android draws the card unrotated.
 
 ### Callbacks from other threads
 
@@ -327,8 +332,11 @@ for app changes, including clears. Positions are UTF-8 byte offsets. Replacing
 the model directly can let late composing updates overwrite an app change.
 
 On a tick call `surface.step(model, handle)`, then `surface.overlay(id)` for
-the focused editor, then `surface.show(handle)`. Pass 1 as the editor budget
-to `surface.requests` when overlay returns true. Export
+the focused editor, then `surface.show(handle)`. Pass a non-zero editor budget
+(for example `1`) to `surface.requests` when `overlay` returns `true`, or while
+`Editor.hold_ime` is set (even if `overlay` returns `false`), so
+`REQ_WANTS_KEYBOARD` stays set. Skip `surface.overlay` while `hold_ime` is set
+if a focused field's painted text should remain visible. Export
 `blood_android_editor(handle: u64, mut out: [u8]) -> u64` like the snapshot
 callback, returning `model.entry.write(surface, id, mut out)`. The host
 queries the size first. Return zero if there is no active field.
