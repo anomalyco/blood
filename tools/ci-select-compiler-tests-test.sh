@@ -1763,7 +1763,8 @@ compiler/llvm/llvm_runtime_c_tests.blood
 EOF
 put_file r37 compiler/llvm/runtime/sigs.blood 'fn sigs() -> u32 { 2 }'
 commit_all r37 edit-runtime-sigs
-check_select r37 "llvm move: runtime/sigs.blood selects rt-sigs suite" HEAD~1 HEAD 0 <<'EOF'
+check_select r37 "llvm move: runtime/sigs.blood selects ffi_callback and rt-sigs suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/llvm/ffi_callback_tests.blood
 compiler/llvm/llvm_rt_sigs_tests.blood
 EOF
 put_file r37 compiler/llvm/llvm_rt_views.blood 'fn views() -> u32 { 2 }'
@@ -3556,6 +3557,7 @@ init_repo r48
 put_file r48 compiler/bir/layout_hash.blood 'fn lh() -> u32 { 1 }'
 put_file r48 compiler/bir/layout_hash/encode.blood 'fn enc() -> u32 { 1 }'
 put_file r48 compiler/bir/layout_hash_tests.blood 'test "lh" {}'
+put_file r48 compiler/bir/symbol_id_tests.blood 'test "si" {}'
 put_file r48 compiler/emit/cache_key_prop_tests.blood 'test "ck" {}'
 put_file r48 compiler/link/repr_layout_tests.blood 'test "lr" {}'
 put_file r48 compiler/llvm/repr_layout_tests.blood 'test "vr" {}'
@@ -3568,8 +3570,9 @@ commit_all r48 base
 for lh_src in compiler/bir/layout_hash.blood compiler/bir/layout_hash/encode.blood; do
   put_file r48 "$lh_src" 'fn changed() -> u32 { 2 }'
   commit_all r48 "edit-$lh_src"
-  check_select r48 "$lh_src selects layout_hash, repr_layout, and cache_key suites" HEAD~1 HEAD 0 <<'EOF'
+  check_select r48 "$lh_src selects layout_hash, symbol_id, repr_layout, and cache_key suites" HEAD~1 HEAD 0 <<'EOF'
 compiler/bir/layout_hash_tests.blood
+compiler/bir/symbol_id_tests.blood
 compiler/emit/cache_key_prop_tests.blood
 compiler/link/repr_layout_tests.blood
 compiler/llvm/repr_layout_tests.blood
@@ -4045,7 +4048,67 @@ compiler/llvm/llvm_traps_tests.blood
 std/rt/io_tests.blood
 EOF
 
-# 55. Fail-closed live unmapped-test ratchet over the trees owned by compiler-tests
+# 55. check/syntax/find and bir/cfg/llvm/dev/diag/lint explicit mappings plus compiler/check 2-level folder stem walk.
+init_repo r56
+for _f in   compiler/eval/scalar.blood   compiler/cfg/emit_bir.blood   compiler/check/expr/scalar.blood   compiler/check/expr/collection.blood   compiler/check/expr/for.blood   compiler/check/sig/type_wf.blood   compiler/check/check/flow.blood   compiler/check/contracts/requires.blood   compiler/check/pattern/refutable.blood   compiler/check/provide/assert.blood   compiler/check/types/obligations/finish.blood   compiler/check/call/materialize.blood   compiler/check/types/generic.blood   compiler/check/types/infer.blood   compiler/check/types/traits/evidence.blood   compiler/resolve/pat.blood   compiler/check/pattern.blood   compiler/syntax/parse/control.blood   compiler/find/replace/template.blood   compiler/bir/symbol_id.blood   compiler/llvm/llvm_unit_rt.blood   compiler/cfg/layer_call.blood   compiler/cfg/expand_cfg/splice.blood   compiler/cfg/lower_bir/core.blood   compiler/llvm/variables.blood   compiler/dev/worker.blood   compiler/dev/cases.blood   compiler/lint/types.blood   compiler/drive/lint/fix_plan.blood   compiler/drive/lint/run.blood   compiler/diag/render/human.blood   compiler/diag/render/human_views.blood   compiler/drive/cli/views.blood   compiler/drive/lint/select.blood
+do
+  put_file r56 "$_f" 'fn f() -> u32 { 1 }'
+done
+for _tf in   compiler/eval/interp_scalar_tests.blood   compiler/check/scalar_tests.blood   compiler/check/untyped_lit_hint_tests.blood   compiler/check/untyped_lit_use_tests.blood   compiler/check/array_tests.blood   compiler/check/list_tests.blood   compiler/check/for_tests.blood   compiler/check/sig_tests.blood   compiler/check/default_generic_args_tests.blood   compiler/check/pattern_guard_tests.blood   compiler/check/obligations_tests.blood   compiler/check/aggregate_tests.blood   compiler/check/traits_tests.blood   compiler/check/pattern_bare_tests.blood   compiler/syntax/parse_pat_tests.blood   compiler/syntax/parse_let_mut_tests.blood   compiler/syntax/parse_if_chain_tests.blood   compiler/syntax/parse_while_tests.blood   compiler/syntax/parse_empty_body_tests.blood   compiler/syntax/parse_words_tests.blood   compiler/syntax/parse_repo_tests.blood   compiler/resolve/pat_bare_tests.blood   compiler/find/find_tests.blood   compiler/find/gt_index_tests.blood   compiler/find/replace/extra_tests.blood   compiler/bir/symbol_id_tests.blood   compiler/emit/cache_key_prop_tests.blood   compiler/llvm/llvm_preamble_tests.blood   compiler/llvm/llvm_sanitizer_tests.blood   compiler/llvm/llvm_unit_rt_tests.blood   compiler/cfg/lower_bir_bounds_tests.blood   compiler/cfg/lower_bir/extra_tests.blood   compiler/llvm/llvm_metadata_tests.blood   compiler/dev/channel_tests.blood   compiler/dev/cases_tests.blood   compiler/lint/fixable_tests.blood   compiler/lint/text_push_tests.blood   compiler/drive/cli/eval_dx_tests.blood   compiler/diag/scalpel_tests.blood   compiler/drive/scalpel_tests.blood
+do
+  put_file r56 "$_tf" 'test "t" {}'
+done
+commit_all r56 base
+
+_r56_seq=0
+while IFS='|' read -r _src _want; do
+  [ -n "$_src" ] || continue
+  _r56_seq=$((_r56_seq + 1))
+  put_file r56 "$_src" "fn f() -> u32 { $((_r56_seq + 1)) }"
+  commit_all r56 "edit-$_r56_seq"
+  printf '%s\n' "$_want" | tr ' ' '\n' > "$tmp/r56.want"
+  check_select r56 "$_src selects expected suites" HEAD~1 HEAD 0 < "$tmp/r56.want"
+done <<'CASES'
+compiler/eval/scalar.blood|compiler/check/scalar_tests.blood compiler/eval/interp_scalar_tests.blood
+compiler/cfg/emit_bir.blood|compiler/check/scalar_tests.blood
+compiler/check/expr/scalar.blood|compiler/check/scalar_tests.blood compiler/check/untyped_lit_hint_tests.blood compiler/check/untyped_lit_use_tests.blood
+compiler/check/expr/collection.blood|compiler/check/array_tests.blood compiler/check/list_tests.blood
+compiler/check/expr/for.blood|compiler/check/for_tests.blood compiler/check/scalar_tests.blood
+compiler/check/sig/type_wf.blood|compiler/check/default_generic_args_tests.blood compiler/check/sig_tests.blood
+compiler/check/check/flow.blood|compiler/check/pattern_guard_tests.blood
+compiler/check/contracts/requires.blood|compiler/check/pattern_guard_tests.blood
+compiler/check/pattern/refutable.blood|compiler/check/pattern_guard_tests.blood
+compiler/check/provide/assert.blood|compiler/check/pattern_guard_tests.blood
+compiler/check/types/obligations/finish.blood|compiler/check/obligations_tests.blood compiler/check/pattern_guard_tests.blood
+compiler/check/call/materialize.blood|compiler/check/aggregate_tests.blood
+compiler/check/types/generic.blood|compiler/check/aggregate_tests.blood
+compiler/check/types/infer.blood|compiler/check/aggregate_tests.blood
+compiler/check/types/traits/evidence.blood|compiler/check/aggregate_tests.blood compiler/check/traits_tests.blood
+compiler/resolve/pat.blood|compiler/check/pattern_bare_tests.blood
+compiler/check/pattern.blood|compiler/check/pattern_bare_tests.blood
+compiler/syntax/parse/control.blood|compiler/resolve/pat_bare_tests.blood compiler/syntax/parse_empty_body_tests.blood compiler/syntax/parse_if_chain_tests.blood compiler/syntax/parse_let_mut_tests.blood compiler/syntax/parse_pat_tests.blood compiler/syntax/parse_while_tests.blood compiler/syntax/parse_words_tests.blood
+compiler/find/replace/template.blood|compiler/find/find_tests.blood compiler/find/gt_index_tests.blood
+compiler/find/replace/extra_tests.blood|compiler/find/replace/extra_tests.blood
+compiler/bir/symbol_id.blood|compiler/bir/symbol_id_tests.blood compiler/emit/cache_key_prop_tests.blood compiler/llvm/llvm_preamble_tests.blood
+compiler/llvm/llvm_unit_rt.blood|compiler/llvm/llvm_preamble_tests.blood compiler/llvm/llvm_sanitizer_tests.blood compiler/llvm/llvm_unit_rt_tests.blood
+compiler/cfg/layer_call.blood|compiler/cfg/lower_bir_bounds_tests.blood
+compiler/cfg/expand_cfg/splice.blood|compiler/cfg/lower_bir_bounds_tests.blood
+compiler/cfg/lower_bir.blood|compiler/cfg/lower_bir_bounds_tests.blood
+compiler/cfg/lower_bir/core.blood|compiler/cfg/lower_bir_bounds_tests.blood
+compiler/cfg/lower_bir/extra_tests.blood|compiler/cfg/lower_bir/extra_tests.blood
+compiler/llvm/variables.blood|compiler/llvm/llvm_metadata_tests.blood
+compiler/dev/worker.blood|compiler/dev/cases_tests.blood compiler/dev/channel_tests.blood
+compiler/dev/cases.blood|compiler/dev/cases_tests.blood compiler/dev/channel_tests.blood
+compiler/lint/types.blood|compiler/drive/cli/eval_dx_tests.blood compiler/lint/fixable_tests.blood
+compiler/drive/lint/fix_plan.blood|compiler/lint/fixable_tests.blood
+compiler/drive/lint/run.blood|compiler/lint/fixable_tests.blood
+compiler/diag/render/human.blood|compiler/diag/scalpel_tests.blood
+compiler/diag/render/human_views.blood|compiler/diag/scalpel_tests.blood
+compiler/drive/cli/views.blood|compiler/drive/scalpel_tests.blood
+compiler/drive/lint/select.blood|compiler/lint/text_push_tests.blood
+CASES
+
+# 56. Fail-closed live unmapped-test ratchet over the trees owned by compiler-tests
 #     (compiler/, std/, pkg/ui/terminal/) using the real selector and sourced is_test_file()/covered().
 sed -n '/^covered() {/,/^}/p; /^is_test_file() {/,/^}/p' "$script" > "$tmp/r54.fns.sh"
 git -C "$repo" -c core.quotePath=true ls-files > "$tmp/r54.files"
@@ -4113,7 +4176,7 @@ else
     _r54_s=$(awk '/^std\// { n++ } END { print n + 0 }' "$tmp/r54.unmapped")
     _r54_t=$(awk '/^pkg\/ui\/terminal\// { n++ } END { print n + 0 }' "$tmp/r54.unmapped")
     # Ratchet ceilings (lower as more suites gain source mappings; never raise).
-    _r54_max_c=395
+    _r54_max_c=381
     _r54_max_s=45
     _r54_max_t=3
     if [ "$_r54_c" -le "$_r54_max_c" ] && [ "$_r54_s" -le "$_r54_max_s" ] && [ "$_r54_t" -le "$_r54_max_t" ]; then
