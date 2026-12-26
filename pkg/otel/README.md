@@ -6,10 +6,10 @@ Zero `unsafe`, zero C FFI; builds on `std`, `pkg/proto`, `pkg/http`, and `pkg/gr
 ## What is included
 
 - **Identifiers & context (`id.blood`)**:
-  - 128-bit `TraceId` (`hi`, `lo`) and 64-bit `SpanId` (`raw`) with big-endian binary and strict lowercase hex codecs.
-  - `TraceFlags` (`SAMPLED`, `RANDOM`), W3C `TraceState` (32-entry cap, vendor/tenant validation, update-to-front, delete), `SpanContext`, and fast SplitMix64 `IdGenerator` (`IdGenerator.from_random` seeded once from `std.sys.Random`, or deterministic `IdGenerator.seeded`).
+  - Reuses non-zero `std.log.TraceId`, `std.log.SpanId`, and `std.log.SpanContext` directly (no duplicate ID types or invalid-ID sentinels).
+  - `TRACE_FLAG_SAMPLED` (`0x01`) and `TRACE_FLAG_RANDOM` (`0x02`), W3C `TraceState` (32-entry cap, vendor/tenant validation, update-to-front, delete), always-valid `TraceContext` (`span` + `trace_state`), and fast SplitMix64 `IdGenerator` (`IdGenerator.from_random` seeded once from `std.sys.Random`, or deterministic `IdGenerator.seeded`).
 - **W3C propagation (`propagate.blood`)**:
-  - W3C Trace Context Level 1/2 `traceparent` (`parse_traceparent`, `parse_traceparent_bytes`, `format_traceparent`, `format_traceparent_into`, stack-only zero-alloc `format_traceparent_array`) and `tracestate` (`parse_tracestate`, `parse_tracestate_bytes`).
+  - W3C Trace Context `traceparent` delegated to `std.log.SpanContext` (`parse_traceparent`, `to_traceparent`, stack-only zero-alloc `to_traceparent_bytes`; version `00` preserves all 8 flag bits including `0x02`, future versions `01..=fe` mask flags to `0x01` per Level 1) and `tracestate` (`parse_tracestate`, `parse_tracestate_bytes`).
   - W3C Baggage (`Baggage`, `parse_baggage`, percent-encoding/decoding, properties, 180-entry / 8 KiB limits).
   - Direct `http.ClientHeaders` adapters (`inject_trace_context`, `extract_trace_context`, `inject_baggage`, `extract_baggage`) that read and write raw header bytes without intermediate string copies.
 - **Head-based sampling (`sampler.blood`)**:
@@ -27,7 +27,7 @@ Zero `unsafe`, zero C FFI; builds on `std`, `pkg/proto`, `pkg/http`, and `pkg/gr
   - Lightweight OTLP v1 request models and exact protobuf encoders for gauges, sums, explicit-bounds histograms, and log records.
   - Metric validation rejects missing names/data, unspecified sum/histogram temporality, malformed histogram bucket shapes or bounds, bucket-count overflow, and bucket totals that differ from `count`. Empty bounds and bucket counts preserve the no-distribution case.
   - Optional number values support `NO_RECORDED_VALUE`; optional histogram `sum`/`min`/`max` and numeric zero values retain explicit protobuf presence. Log bodies reuse `AttrValue` directly.
-  - Log flags use the eight-bit `TraceFlags` representation. Invalid IDs are omitted, and a span ID is never emitted without a valid trace ID.
+  - Log records use eight-bit trace flags and optional `std.log.TraceId` and `std.log.SpanId` values. A span ID is only emitted when a trace ID is present.
 - **OTLP/gRPC export (`otlp/grpc.blood`)**:
   - `OtlpGrpcExporter` exports trace, metrics, and logs over a caller-opened `grpc.Channel` using the exact v1 unary service paths, optional gzip, redacted custom metadata, and full typed collector responses.
   - The caller's channel owns endpoint selection, connection policy, and TLS routing. The exporter makes one attempt per call and requires sequential calls on a channel; it has no retry/backoff policy and never retries partial success.
@@ -43,7 +43,7 @@ let tracer: otel.Tracer = otel.Tracer.new(otel.TracerConfig {
 })?
 let batch: otel.BatchProcessor = otel.BatchProcessor.new(res, otel.BatchConfig.default())
 
-let parent: otel.SpanContext = otel.extract_trace_context(incoming_headers) ?? otel.SpanContext.invalid()
+let parent: Option<otel.TraceContext> = otel.extract_trace_context(incoming_headers)
 let span: otel.Span = tracer.start_now("POST /orders", .Server, parent)
 span.set_str("http.request.method", "POST")
 span.set_int("http.response.status_code", 201i64)
