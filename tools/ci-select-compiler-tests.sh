@@ -612,7 +612,7 @@ while IFS= read -r f; do
     compiler/own/*) printf 'compiler/own/\n' >> "$tmp/prefixes"; expanded=1 ;;
     compiler/prove/*) printf 'compiler/prove/\n' >> "$tmp/prefixes"; expanded=1 ;;
     compiler/drive/session/resident.blood) pick "compiler/drive/daemon/state_tests.blood"; pick "compiler/drive/daemon/daemon_tests.blood" ;;
-    compiler/drive/session/execute.blood) pick "compiler/drive/run_tests.blood"; pick "compiler/drive/qv2/frozen_ordinary_tests.blood"; pick "compiler/drive/qv2/scoped_borrow_tests.blood"; pick "compiler/drive/qv2/staged_tests.blood" ;;
+    compiler/drive/session/execute.blood) pick "compiler/drive/build/targets_tests.blood"; pick "compiler/drive/run_tests.blood"; pick "compiler/drive/qv2/frozen_ordinary_tests.blood"; pick "compiler/drive/qv2/scoped_borrow_tests.blood"; pick "compiler/drive/qv2/staged_tests.blood" ;;
     compiler/query/stage/entry_needs.blood|compiler/drive/profile/query_prove.blood|compiler/drive/lint/config.blood)
       pick "compiler/drive/session/prepare_readonly_tests.blood"
       ;;

@@ -1164,6 +1164,7 @@ EOF
 # 30. Editing only compiler/drive/session/execute.blood selects the drive test suites.
 init_repo r30
 put_file r30 compiler/drive/session/execute.blood 'fn execute() -> u32 { 1 }'
+put_file r30 compiler/drive/build/targets_tests.blood 'test "t" {}'
 put_file r30 compiler/drive/run_tests.blood 'test "r" {}'
 put_file r30 compiler/drive/qv2/frozen_ordinary_tests.blood 'test "f" {}'
 put_file r30 compiler/drive/qv2/scoped_borrow_tests.blood 'test "b" {}'
@@ -1172,6 +1173,7 @@ commit_all r30 base
 put_file r30 compiler/drive/session/execute.blood 'fn execute() -> u32 { 2 }'
 commit_all r30 edit
 check_select r30 "execute.blood selects drive test suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/build/targets_tests.blood
 compiler/drive/qv2/frozen_ordinary_tests.blood
 compiler/drive/qv2/scoped_borrow_tests.blood
 compiler/drive/qv2/staged_tests.blood
