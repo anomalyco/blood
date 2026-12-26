@@ -654,6 +654,40 @@ printf '  ver=0.0.2\n' > vergood/share/skill/SKILL.md
 printf '0.0.2\n' > vergood/share/skill/.version
 printf 'fn std.ok() -> u8\n' > vergood/share/skill/std.sig
 pack_compiler_share "vergood/$version_asset" vergood
+dev_asset=blood-0.0.2-dev.20261227.1-linux-x86_64.tar.gz
+dev_bad_asset=blood-0.0.2-dev.bad-linux-x86_64.tar.gz
+stage_compiler_share verdevgood
+printf 'ver=0.0.2-dev.20261227.1\n' > verdevgood/README.md
+printf '  ver=0.0.2-dev.20261227.1\n' > verdevgood/share/skill/SKILL.md
+printf '0.0.2-dev.20261227.1\n' > verdevgood/share/skill/.version
+printf 'fn std.ok() -> u8\n' > verdevgood/share/skill/std.sig
+pack_compiler_share "verdevgood/$dev_asset" verdevgood
+stage_compiler_share verdevstale
+printf 'ver=0.0.2-dev.20261227.1\n' > verdevstale/README.md
+printf '  ver=0.0.2\n' > verdevstale/share/skill/SKILL.md
+printf '0.0.2-dev.20261227.1\n' > verdevstale/share/skill/.version
+printf 'fn std.ok() -> u8\n' > verdevstale/share/skill/std.sig
+pack_compiler_share "verdevstale/$dev_asset" verdevstale
+stage_compiler_share vercross
+printf 'ver=0.0.2\n' > vercross/README.md
+printf '  ver=0.0.2-dev.20261227.1\n' > vercross/share/skill/SKILL.md
+printf '0.0.2\n' > vercross/share/skill/.version
+printf 'fn std.ok() -> u8\n' > vercross/share/skill/std.sig
+pack_compiler_share "vercross/$version_asset" vercross
+stage_compiler_share verdevmalformed
+printf 'ver=0.0.2-dev.20261227.1\n' > verdevmalformed/README.md
+printf '  ver=0.0.2-dev.bad\n' > verdevmalformed/share/skill/SKILL.md
+printf '0.0.2-dev.20261227.1\n' > verdevmalformed/share/skill/.version
+printf 'fn std.ok() -> u8\n' > verdevmalformed/share/skill/std.sig
+pack_compiler_share "verdevmalformed/$dev_asset" verdevmalformed
+stage_compiler_share verdevbad
+printf 'ver=0.0.2\n' > verdevbad/README.md
+printf 'fn std.ok() -> u8\n' > verdevbad/share/skill/std.sig
+pack_compiler_share "verdevbad/$dev_bad_asset" verdevbad
+dev_dash_asset=blood-0.0.2-dev.20261227-1-linux-x86_64.tar.gz
+dev_zero_asset=blood-0.0.2-dev.20261227.0-linux-x86_64.tar.gz
+cp "verdevbad/$dev_bad_asset" "verdevbad/$dev_dash_asset"
+cp "verdevbad/$dev_bad_asset" "verdevbad/$dev_zero_asset"
 stage_compiler_share verdir
 printf '# Blood\nver=0.0.2\n' > verdir/README.md
 mkdir -p verdir/share/skill/.version
@@ -1826,6 +1860,22 @@ else
 fi
 expect_fail_diag "a symlinked share/skill/std.sig fails manifest even with clean target" "shsigsym/$version_asset" --max-glibc 2.34
 expect_fail_diag "a hardlink member in a tarball fails manifest" "verhardlink/$version_asset" --max-glibc 2.34
+_dev_rc=0
+_dev_out=$(sh "$gate" --max-glibc 2.34 "verdevgood/$dev_asset" 2>&1) || _dev_rc=$?
+if [ "$_dev_rc" -eq 0 ] &&
+    printf '%s\n' "$_dev_out" | grep -qF '(blood, linux-x86_64, tar)' &&
+    printf '%s\n' "$_dev_out" | grep -qF '[manifest] version pins match 0.0.2-dev.20261227.1'; then
+    ok "matching -dev.* ver= pins and target inference in a dev compiler tarball pass"
+else
+    no "matching -dev.* ver= pins and target inference in a dev compiler tarball did not pass cleanly"
+    show_out "$_dev_out"
+fi
+expect_fail_manifest_msg "a stale stable ver= pin in a dev compiler tarball fails" "verdevstale/$dev_asset" "SKILL\.md pins 0\.0\.2, expected 0\.0\.2-dev\.20261227\.1" --max-glibc 2.34
+expect_fail_manifest_msg "a -dev.* ver= pin in a stable compiler tarball fails" "vercross/$version_asset" "SKILL\.md pins 0\.0\.2-dev\.20261227\.1, expected 0\.0\.2" --max-glibc 2.34
+expect_fail_manifest_msg "a malformed -dev.* ver= pin in SKILL.md fails closed" "verdevmalformed/$dev_asset" "SKILL\.md pins 0\.0\.2-dev\.bad, expected 0\.0\.2-dev\.20261227\.1" --max-glibc 2.34
+expect_fail_manifest_msg "a malformed -dev.* archive stem fails closed even with --target" "verdevbad/$dev_bad_asset" "invalid prerelease version" --target linux-x86_64
+expect_fail_manifest_msg "a non-dot separator in a -dev.* stem fails closed" "verdevbad/$dev_dash_asset" "invalid prerelease version" --target linux-x86_64
+expect_fail_manifest_msg "a zero build number in a -dev.* stem fails closed" "verdevbad/$dev_zero_asset" "invalid prerelease version" --target linux-x86_64
 expect_fail "a NUL byte in share/skill/.version fails manifest" "vernul/$version_asset" manifest
 case $(sh "$gate" --max-glibc 2.34 "vernul/$version_asset" 2>&1) in
     *"contains a NUL byte"*) ok "the gate reports the NUL byte in a version pin" ;;

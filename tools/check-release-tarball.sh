@@ -21,10 +21,11 @@
 #             LICENSE-UNICODE*, or UNICODE-LICENSE*);
 #             no `._*` AppleDouble, `.DS_Store` or `__MACOSX/` entry; no absolute path, no `..`, no
 #             dot-slash-slash (`./` followed by `/`) and no leading-dash (`-`) path components.
-#             A compiler archive (`blood-X.Y.Z...`) pins its version in any present README.md,
-#             share/skill/SKILL.md, share/blood/skill/SKILL.md, share/skill/.version or
-#             share/blood/skill/.version: each must be a unique regular non-NUL file whose trimmed
-#             `ver=X.Y.Z` lines or `.version` contents match `X.Y.Z`; absent pin files are skipped
+#             A compiler archive (`blood-X.Y.Z...` or `blood-X.Y.Z-dev.YYYYMMDD.N...`) pins its
+#             version in any present README.md, share/skill/SKILL.md, share/blood/skill/SKILL.md,
+#             share/skill/.version or share/blood/skill/.version: each must be a unique regular
+#             non-NUL file whose trimmed `ver=<version>` lines or `.version` contents match the
+#             archive version; absent pin files are skipped
 #   owner     POSIX only: every entry owned by 0/0, root/root or root/wheel — a 1000 uid or a
 #             developer user name fails. A zip stores no owner, so there is nothing to enforce
 #   store     POSIX compiler tarball only: every std-store/ entry is a 0755 directory, a 0644
@@ -227,13 +228,26 @@ name_of() {
     }' </dev/null
 }
 
+# Canonical compiler dev-channel prerelease identifier (8-digit date + positive build number).
+dev_pre_re='dev[.][1-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][.][1-9][0-9]*'
+
 target_of() { # stem, release name
     case $1 in
         "$2"-*) _r=${1#"$2"-} ;;
         *) _r=$1 ;;
     esac
     case $_r in
-        v[0-9]* | [0-9]*) _r=${_r#*-} ;;
+        v[0-9]* | [0-9]*)
+            _r=${_r#*-}
+            case $_r in
+                dev.*-*)
+                    _pre=${_r%%-*}
+                    if printf '%s\n' "$_pre" | grep -Eq "^$dev_pre_re$"; then
+                        _r=${_r#*-}
+                    fi
+                    ;;
+            esac
+            ;;
     esac
     printf '%s\n' "$_r"
 }
@@ -1841,22 +1855,39 @@ check_docs_leak() {
     fi
 }
 
-# Compiler archives (blood-X.Y.Z-...) pin the release version in README.md / SKILL.md
-# `ver=X.Y.Z` lines and in the shipped share/.../.version files. Archives with no pins emit nothing,
-# so existing fixtures and the pure bdev gate stay byte-identical.
+# Compiler archives (blood-X.Y.Z-... or blood-X.Y.Z-dev.YYYYMMDD.N-...) pin the release version
+# in README.md / SKILL.md `ver=<version>` lines and in the shipped share/.../.version files.
+# Archives with no pins emit nothing, so existing fixtures and the pure bdev gate stay byte-identical.
 check_version_stamp() {
     [ "$tb_name" = blood ] || return 0
-    _expected=$(printf '%s\n' "$tb_stem" | awk '
+    _expected_rc=0
+    _expected=$(printf '%s\n' "$tb_stem" | DEV_RE="^blood-[0-9]+[.][0-9]+[.][0-9]+-$dev_pre_re(-|$)" awk '
+        BEGIN { dev_re = ENVIRON["DEV_RE"] }
         {
             s = $0
-            if (s !~ /^blood-[0-9]+\.[0-9]+\.[0-9]+(-|$)/) exit 1
-            v = s
-            sub(/^blood-/, "", v)
-            sub(/-.*$/, "", v)
-            print v
+            if (match(s, dev_re)) {
+                v = substr(s, 7, RLENGTH - 6)
+                sub(/-$/, "", v)
+                print v
+                exit 0
+            }
+            if (s ~ /^blood-[0-9]+\.[0-9]+\.[0-9]+-dev(\.|-|$)/) {
+                exit 2
+            }
+            if (match(s, /^blood-[0-9]+\.[0-9]+\.[0-9]+(-|$)/)) {
+                v = substr(s, 7, RLENGTH - 6)
+                sub(/-$/, "", v)
+                print v
+                exit 0
+            }
+            exit 1
         }
-    ') || return 0
-    [ -n "$_expected" ] || return 0
+    ') || _expected_rc=$?
+    if [ "$_expected_rc" -eq 2 ]; then
+        bad manifest "invalid prerelease version in archive name '$tb_stem'"
+        return 1
+    fi
+    [ "$_expected_rc" -eq 0 ] && [ -n "$_expected" ] || return 0
 
     _vdir=$tb_work/ver
     mkdir -p "$_vdir"
@@ -1952,7 +1983,7 @@ EOF
                 line = $0
                 sub(/^[ \t\r]+/, "", line)
                 sub(/[ \t\r]+$/, "", line)
-                if (line ~ /^ver=[0-9]+\.[0-9]+\.[0-9]+$/) {
+                if (line ~ /^ver=[0-9]+\.[0-9]+\.[0-9]+(-[^ \t\r]+)?$/) {
                     checked++
                     got = line
                     sub(/^ver=/, "", got)
