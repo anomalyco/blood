@@ -100,7 +100,6 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `terminal`: terminal screens, input decoding and drawing, under `tui`
 - `vt`: a terminal emulator without a window
 - `pty`: starts programs in a pseudo-terminal
-- `ui.inbox`, `ui.inbox.darwin`: bring background results to the UI thread
 - `ui.authority`, `ui.doc`, `ui.handoff`, `ui.render_plan`, `ui.tokens`: the parts `ui` and `tui` are built from
 
 ## Graphics, audio and time
@@ -125,6 +124,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `binfmt`: ELF, Mach-O, PE, archives and DWARF line tables
 - `blood_core`: shared types for assets, snapshots and caches
 - `git` (early): reads a local Git repository: index, objects, refs, history, diffs and status
+- `git.config` (early): lexes Git config bytes
 - `jni` (early): Java Native Interface bindings
 - `log`: where `std.Log` output goes: stderr, files or memory
 - `log.otlp`: sends `std.Log` output to an OpenTelemetry collector
