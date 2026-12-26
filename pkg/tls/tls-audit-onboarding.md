@@ -19,7 +19,7 @@ This pack covers five topics:
 
 ## 1. Blood Language Primer for Cryptography Auditors
 
-Blood is a statically typed, compiled systems language with single ownership, explicit algebraic
+Blood is a statically typed, compiled programming language with single ownership, explicit algebraic
 effects, checked error propagation, and an LLVM release backend.
 
 ### 1.1 Memory Safety Without Garbage Collection
