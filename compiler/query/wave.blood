@@ -178,6 +178,7 @@ pub struct Wave {
     facets_only: bool = false
     copy_answers: bool = false
     cut: Option<u32> = .None
+    priv cut_queue: CutQueue = CutQueue {}
     // A read-only wave answers its roots alone and records nothing: no reader outside the request
     // is scheduled on the old graph's say-so, demand revalidates each read top-down, and no memo or
     // frame is staged.
@@ -1081,7 +1082,7 @@ priv fn accept_task(mut cache: Cache, mut wave: Wave, product: blood_core.Produc
 
 /// `accept_task` with a frontier worker's resolution of the proposal's reads.
 priv fn accept_ticket(mut cache: Cache, mut wave: Wave, product: blood_core.Product, move proposal: blood_core.Proposal, move pre: ObsPre) needs { std.sys.Fs } fails { QueryFault } {
-    wave.cut = .None
+    wave_advance_cut(mut wave)
     let t0 = cache.stats.prof.now()
     let fresh = wave.produced.insert(product)
     cache.stats.prof.lap(PROF_STORE, t0)
@@ -1452,7 +1453,7 @@ priv fn wake_readonly_changed(mut cache: Cache, mut wave: Wave, probe: blood_cor
 priv fn wake_task(mut wave: Wave, product: blood_core.Product) {
     if product.subject is .Member(id) && wave.removed.contains(id) { return }
     if !wave.invalidated.insert(product) { return }
-    wave.cut = .None
+    wave_advance_cut(mut wave)
     if wave.publication is .ReadOnly || wave.selection { return }
     if demand_only(product.phase) { wave.deferred.push(product); return }
     if wave.scheduled.insert(product) { wave.pending.push(product) }
@@ -1462,11 +1463,11 @@ priv fn wake_task(mut wave: Wave, product: blood_core.Product) {
 /// product has no proof at the new pin. Withdraw it and wake the next layer;
 /// a surviving consumer can then demand it with the right arguments.
 priv fn retire_deferred(mut cache: Cache, mut wave: Wave) needs { std.sys.Fs } fails { CacheFault } {
-    wave.cut = .None
     let product = wave.deferred.pop() ?? fail CacheFault.Invariant
     if wave.computed.contains(product) { return }
     let probe = blood_core.Probe { domain: wave.domains.at(product.phase), product }
     let .Some(old) = read_memo(mut cache, probe)? else { return }
+    wave_advance_cut(mut wave)
     let word = cache.ordinals.task(product)?
     wave_set_rank(mut wave, product, old.rank)
     withdraw(mut cache, mut wave, word, old)?
@@ -1488,26 +1489,89 @@ priv fn reads_hold(mut cache: Cache, mut wave: Wave, memos: [Memo]) -> bool need
     valid
 }
 
-/// Every path from a changed K2 observation to a stale answer crosses a
-/// reader not yet settled. Admission advances that frontier only *after*
-/// notifying readers of each changed projection. No prior below its minimum
-/// can reach a change. Deletions, incomplete waves, `.Selection` waves, unverified ranks, and
-/// non-eligible read-only waves always use the full forward proof; verified bare-target
-/// `.BranchGreen` `.Roots` waves (including read-only ones) share this cut.
-priv fn clean_prefix(mut cache: Cache, mut wave: Wave) -> u32 needs { std.sys.Fs } fails { CacheFault } {
-    if !wave.ranked || wave.selection || wave.had_issues || wave.issues.len() != 0 ||
-        wave.gap is .Some
-    {
-        return 0
+@derive(Copy, Eq, Ord)
+priv struct CutEntry { rank: u32, idx: u64 }
+
+@derive(Copy, Eq)
+priv enum CutState { Empty, Clean, Advance }
+
+/// Lazy min-heap of `(rank, idx)` into insertion-ordered `wave.invalidated` so `clean_prefix`
+/// advances in `O(log |invalidated|)` instead of rescanning every invalidated memo per round.
+/// Valid across `wave_advance_cut` because non-selection waves only append to `wave.invalidated`,
+/// only insert into `wave.computed`, and never lower an unsettled memo's rank (ranks are written
+/// only when settling into `wave.computed`, or outside a wave). Any direct `wave.cut = .None`
+/// (such as `QuerySession.release_cohort` or a test) leaves `state` at `.Clean` (or `.Empty` after
+/// `finish_wave_scratch`), forcing a full rebuild on the next `clean_prefix`.
+priv struct CutQueue {
+    state: CutState = .Empty
+    cursor: u64 = 0
+    heap: std.BinaryHeap<std.Reverse<CutEntry>> = std.BinaryHeap.new()
+}
+
+priv fn wave_advance_cut(mut wave: Wave) {
+    if wave.cut is .Some(_) && wave.cut_queue.state is .Clean {
+        wave.cut_queue.state = .Advance
     }
-    if wave.cut is .Some(cut) { return cut }
-    let cut = std.u32.MAX
-    for product in wave.invalidated.items_view() {
-        if wave.computed.contains(product) { continue }
-        let probe = blood_core.Probe { domain: wave.domains.at(product.phase), product }
-        let .Some((at, i)) = read_memo_slot(mut cache, probe)? else { continue }
-        let rank = cache.rows[at].memos[i].rank
-        if rank < cut { cut = rank }
+    wave.cut = .None
+}
+
+priv fn clean_prefix_allowed(wave: Wave) -> bool {
+    wave.ranked && !wave.selection && !wave_is_dirty(wave) && wave.gap is .None
+}
+
+/// Already-cached `clean_prefix` (or `0` when ineligible or unset), without reading memos.
+priv fn cached_clean_prefix(wave: Wave) -> u32 {
+    if clean_prefix_allowed(wave) { wave.cut ?? 0u32 } else { 0u32 }
+}
+
+priv fn unsettled_inv_rank(
+    mut cache: Cache, wave: Wave, k: u64,
+) -> Option<u32> needs { std.sys.Fs } fails { CacheFault } {
+    let product = wave.invalidated.items_view()[k]
+    if wave.computed.contains(product) { return .None }
+    let probe = blood_core.Probe { domain: wave.domains.at(product.phase), product }
+    let .Some((at, i)) = read_memo_slot(mut cache, probe)? else { return .None }
+    .Some(cache.rows[at].memos[i].rank)
+}
+
+priv fn clean_prefix_min(
+    mut cache: Cache, mut wave: Wave,
+) -> u32 needs { std.sys.Fs } fails { CacheFault } {
+    let inv_len = wave.invalidated.len()
+    if !(wave.cut_queue.state is .Advance) || wave.cut_queue.cursor > inv_len {
+        wave.cut_queue.heap.clear()
+        wave.cut_queue.cursor = 0
+    }
+    let start = wave.cut_queue.cursor
+    if wave.cut_queue.heap.is_empty() && inv_len > start {
+        let seeded: Vec<std.Reverse<CutEntry>> = Vec.with_capacity(inv_len - start)
+        for k in start..inv_len {
+            if unsettled_inv_rank(mut cache, wave, k)? is .Some(rank) {
+                seeded.push(std.Reverse.new(CutEntry { rank, idx: k }))
+            }
+        }
+        wave.cut_queue.heap = std.BinaryHeap.from_vec(move seeded)
+    } else {
+        for k in start..inv_len {
+            if unsettled_inv_rank(mut cache, wave, k)? is .Some(rank) {
+                wave.cut_queue.heap.push(std.Reverse.new(CutEntry { rank, idx: k }))
+            }
+        }
+    }
+    wave.cut_queue.cursor = inv_len
+    let cut = loop {
+        let .Some(top) = wave.cut_queue.heap.peek_cloned() else { break std.u32.MAX }
+        let entry = top.value
+        let .Some(rank) = unsettled_inv_rank(mut cache, wave, entry.idx)? else {
+            let _ = wave.cut_queue.heap.pop()
+            continue
+        }
+        if rank != entry.rank {
+            let next = std.Reverse.new(CutEntry { rank, idx: entry.idx })
+            let _ = wave.cut_queue.heap.replace_top(next)
+            continue
+        }
+        break rank
     }
     // Close the cut under the live backwards arcs, including those in
     // older deltas. Replacing a page replaces its intervals, so undoing
@@ -1520,7 +1584,25 @@ priv fn clean_prefix(mut cache: Cache, mut wave: Wave) -> u32 needs { std.sys.Fs
         }
         if cut == before { break }
     }
+    cut
+}
+
+/// Every path from a changed K2 observation to a stale answer crosses a
+/// reader not yet settled. Admission advances that frontier only *after*
+/// notifying readers of each changed projection. No prior below its minimum
+/// can reach a change. Deletions, incomplete waves, `.Selection` waves, unverified ranks, and
+/// non-eligible read-only waves always use the full forward proof; verified bare-target
+/// `.BranchGreen` `.Roots` waves (including read-only ones) share this cut.
+priv fn clean_prefix(
+    mut cache: Cache, mut wave: Wave,
+) -> u32 needs { std.sys.Fs } fails { CacheFault } {
+    if !clean_prefix_allowed(wave) { return 0 }
+    if wave.cut is .Some(cut) { return cut }
+    let cut = try { clean_prefix_min(mut cache, mut wave)? } catch {
+        fault => { wave.cut_queue = CutQueue {}; fail fault }
+    }
     wave.cut = .Some(cut)
+    wave.cut_queue.state = .Clean
     cut
 }
 
@@ -3211,6 +3293,7 @@ priv fn finish_wave_scratch(mut wave: Wave, is_roots: bool) {
     wave.scheduled = Set.new()
     wave.exact_roots = Set.new()
     wave.trusted_roots = Set.new()
+    wave.cut_queue = CutQueue {}
     // The host will read the same sealed names on this pin, including
     // those of layouts and constants. Release the decoded front end now.
     let kept = FrontMemo {}
@@ -3417,7 +3500,8 @@ struct ReadyFrontier {
     priv ring_ready: Vec<Vec<u64>> = []
     priv ring_ready_at: Vec<u64> = []
     // Observation ordinals already scanned and permanently settled by `pre_admit_prior_reads`.
-    priv preadmit_seen: Set<u32> = Set.new()
+    // Bits are set only after `ordinals.observation` validates `ref <= MAX_ORDINAL`.
+    priv preadmit_seen: std.BitSet = std.BitSet.new()
     // Total sink-member and reader-slot visits in `frontier_release` (work-budget counter).
     priv release_scans: u64 = 0
     // Requested worker width for frontier batches (`frontier_round`/`frontier_stall`) and serial group solves.
@@ -4823,15 +4907,12 @@ priv struct PriorReadBatch {
 priv fn ReadyFrontier.scan_prior_read(
     mut f: ReadyFrontier, mut cache: Cache, wave: Wave, ref: u32, mut batch: PriorReadBatch,
 ) needs { std.sys.Fs } fails { CacheFault } {
-    if (ref != 0 && ref == cache.library) || f.preadmit_seen.contains(ref) ||
-        batch.pending_refs.contains(ref)
-    {
-        return
-    }
+    if batch.pending_refs.contains(ref) { return }
+    let bit = ref.to_u64()
     match cache.ordinals.observation(ref)? {
-        .Library(_) => { let _ = f.preadmit_seen.insert(ref) }
+        .Library(_) => { let _ = f.preadmit_seen.set(bit) }
         .Input(k) => {
-            let _ = f.preadmit_seen.insert(ref)
+            let _ = f.preadmit_seen.set(bit)
             if !(k.kind is .Form | .Binding | .Candidates | .Membership) { return }
             if k.subject is .Member(id) && wave.removed.contains(id) { return }
             batch.inputs.push(k)
@@ -4842,19 +4923,19 @@ priv fn ReadyFrontier.scan_prior_read(
             if !(dep.phase is .Contract | .Access) || removed ||
                 wave.target_affected.contains(dep)
             {
-                let _ = f.preadmit_seen.insert(ref)
+                let _ = f.preadmit_seen.set(bit)
                 return
             }
             let key = output_key(dep, facet)
             if wave.computed.contains(dep) {
-                let _ = f.preadmit_seen.insert(ref)
+                let _ = f.preadmit_seen.set(bit)
                 if wave.lazy_facets.contains(key) && batch.seen_out.insert(key) {
                     batch.outputs.push(key)
                 }
                 return
             }
             if f.saved.contains(key) {
-                let _ = f.preadmit_seen.insert(ref)
+                let _ = f.preadmit_seen.set(bit)
                 return
             }
             // Keep ineligible or not-yet-proven outputs out of `preadmit_seen` so a later round
@@ -4886,17 +4967,16 @@ priv fn ReadyFrontier.keep_known_clean_outputs(
     for (ref, key) in batch.candidates {
         let dep = key.provider
         let probe = blood_core.Probe { domain: wave.domains.at(dep.phase), product: dep }
+        let bit = ref.to_u64()
         let .Some((at, si)) = read_memo_slot(mut cache, probe)? else {
-            let _ = f.preadmit_seen.insert(ref)
-            continue
-        }
-        if !memo_rememberable(wave, cache.rows[at].memos[si], 1u64) {
-            let _ = f.preadmit_seen.insert(ref)
+            let _ = f.preadmit_seen.set(bit)
             continue
         }
         if memo_known_clean(wave, cache.rows[at].memos[si], batch.cut) {
-            let _ = f.preadmit_seen.insert(ref)
+            let _ = f.preadmit_seen.set(bit)
             batch.outputs.push(key)
+        } else if !memo_rememberable(wave, cache.rows[at].memos[si], 1u64) {
+            let _ = f.preadmit_seen.set(bit)
         }
     }
 }
@@ -4912,8 +4992,8 @@ priv fn ReadyFrontier.pre_admit_prior_reads(
     mut wave: Wave, fresh: [blood_core.Product],
 ) needs { std.sys.Fs } fails { QueryFault } {
     if fresh.len() == 0 || !can_pre_admit_prior(cache, wave) { return }
-    let cut = if wave.ranked && !wave.selection { wave.cut ?? 0u32 } else { 0u32 }
-    let batch = PriorReadBatch { cut }
+    let batch = PriorReadBatch { cut: cached_clean_prefix(wave) }
+    let library = cache.library
     try {
         for p in fresh {
             let probe = blood_core.Probe { domain: wave.domains.at(p.phase), product: p }
@@ -4921,6 +5001,7 @@ priv fn ReadyFrontier.pre_admit_prior_reads(
             let rlen = cache.rows[row].memos[slot].reads.len()
             for j in 0..rlen {
                 let ref = cache.rows[row].memos[slot].reads[j]
+                if (ref != 0 && ref == library) || f.preadmit_seen.get(ref.to_u64()) { continue }
                 f.scan_prior_read(mut cache, wave, ref, mut batch)?
                 if batch.inputs.len() == LINK_PREADMIT_INPUT_LIMIT {
                     pre_admit_link_inputs(mut owner, mut wave, batch.inputs.view_of())
