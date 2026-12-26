@@ -64,8 +64,11 @@ The version is in [`compiler/ir/version.blood`](../compiler/ir/version.blood) an
 Each version can be released once, from `dev` or from `production` (`--ref production`), and GitHub
 marks it as the latest release either way. In the public `anomalyco/blood` repository, a run also
 updates the release service: the `dev` channel from `dev`, and `stable` from `production` or a `v*`
-tag. Before publishing, the workflow checks that the commit's `.github/workflows/` matches the default
-branch, so keep `production` in step with it.
+tag. A `stable` run (including `mirror_tag=v<version>` on `production`) also stages, tests, and
+pushes `blood.rb` in [anomalyco/homebrew-tap](https://github.com/anomalyco/homebrew-tap) and
+`blood-lang-bin` on the AUR, then records both distributions on Anomaly Releases. Before publishing,
+the workflow checks that the commit's `.github/workflows/` matches the default branch, so keep
+`production` in step with it.
 
 To try `blood pkg add` before the tag is public, export `BLOOD_PKG_OFFICIAL_REPO` as the `https://` or
 `file://` URL of a repository that has it. Once the tag is public, unset it and run `blood pkg fetch`.
