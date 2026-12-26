@@ -1,6 +1,69 @@
 /// Speculative NULL outer-scope builders and lexical describe probes for subqueries.
 namespace bsqlite
 
+/// Saved `Scope` outer-reference tracking flags around a nested scope bracket.
+@derive(Copy)
+priv struct OuterDepthSnap {
+    priv used: bool,
+    priv min_nt: u32,
+    priv min_d: u32,
+}
+
+/// Restore `env`'s outer-reference flags from `saved`, propagating only
+/// references strictly shallower than `cur_depth` into `q` and `env`.
+priv fn propagate_outer_below(
+    mut q: Query,
+    mut env: Scope,
+    cur_depth: u32,
+    saved: OuterDepthSnap,
+    min_seen: u32,
+    min_nt_seen: u32,
+) {
+    if min_seen < cur_depth {
+        q.uses_outer = true
+        q.min_outer_depth = std.num.min(q.min_outer_depth, min_seen)
+        env.used_outer = true
+        env.min_outer_depth = std.num.min(saved.min_d, min_seen)
+        if min_nt_seen < cur_depth {
+            q.min_non_trig_depth = std.num.min(q.min_non_trig_depth, min_nt_seen)
+            env.min_non_trig_depth = std.num.min(saved.min_nt, min_nt_seen)
+        } else {
+            env.min_non_trig_depth = saved.min_nt
+        }
+    } else {
+        env.used_outer = saved.used
+        env.min_non_trig_depth = saved.min_nt
+        env.min_outer_depth = saved.min_d
+    }
+}
+
+/// Parse and run `sub` against a charged clone of `env`'s current outer scopes,
+/// clamping non-membership subqueries to one row and returning its `Relation`.
+priv fn run_subquery_with_outer(
+    mut p: Pager,
+    sub: Subquery,
+    s: Schema,
+    mut env: Scope,
+    depth: u64,
+) -> Relation needs { std.sys.Fs } fails { Error } {
+    let child = parse_subquery(sub, mut env)?
+    let (co, ce, cb) = charge_clone_outer_pair(
+        mut env.retained, env.outer, env.outer_extra.view_of(), depth,
+    )?
+    defer { env.retained -= cb }
+    child.outer = move co
+    child.outer_extra = move ce
+    if !(sub.kind is .Membership) { clamp_single_row(mut child) }
+    let saved_nvm = env.no_values_merge
+    if sub.after_with { env.no_values_merge = true }
+    defer { env.no_values_merge = saved_nvm }
+    let rel = relation()
+    let sink = Output.memory()
+    let mode = Run { destination: .Typed, depth, exists_only: sub.kind is .Exists }
+    let _ = run_query(mut p, mut child, s, mut env, mode, mut rel, mut sink)?
+    rel
+}
+
 /// Next lexical outer-scope depth above `env`, or `.None` near `u32.MAX`.
 priv fn next_outer_depth(env: Scope) -> Option<u32> {
     let next: u32 = match env.outer {
@@ -25,6 +88,37 @@ priv fn split_outer_scopes(move scopes: Vec<OuterScope>) -> (Option<OuterScope>,
     (move first, move extra)
 }
 
+/// Validate `using_cols` against `left` and `right` via `using_column`, marking matched
+/// right-side columns merged to match `lower_using`.
+priv fn apply_probe_using(
+    left: [OuterScope],
+    using_cols: [str],
+    mut right: Vec<ColSpec>,
+) fails { Error } {
+    for k in 0..using_cols.len() {
+        let uc = using_cols[k]
+        let dup = for j in 0..k {
+            if name_eq(using_cols[j], uc) { break true }
+        } else { false }
+        if dup { continue }
+        let found = false
+        for ls in left {
+            match try { using_column(ls.cols.view_of(), uc, 0, ls.cols.len())? } {
+                .Ok => {
+                    if found { fail Error.Ambiguous }
+                    found = true
+                }
+                .Err(.NotFound) => (),
+                .Err(e) => fail e,
+            }
+        }
+        if !found { fail Error.NotFound }
+        let ri = using_column(right.view_of(), uc, 0, right.len())?
+        let hidden = right[ri].visibility is .Hidden | .MergedHidden
+        right[ri].visibility = if hidden { .MergedHidden } else { .Merged }
+    }
+}
+
 /// Build NULL-valued `OuterScope` entries for `saved_outer`, `saved_extra`, and each
 /// `FROM` source of `q` at `src_depth` for speculative describe probes.
 priv fn build_parent_null_scopes(
@@ -40,6 +134,7 @@ priv fn build_parent_null_scopes(
     let scopes: Vec<OuterScope> = []
     if saved_outer is .Some(o) { scopes.push(clone_outer_null(o)) }
     for o in saved_extra { scopes.push(clone_outer_null(o)) }
+    let base_len = scopes.len()
     for si in 0..q.sources.len() {
         let psrc = q.sources[si]
         let sname = source_qualifier(psrc)
@@ -54,11 +149,19 @@ priv fn build_parent_null_scopes(
             }
         } else if is_base_table_source(psrc, env) && s.table_index(psrc.name) is .Some(ti) {
             let tbl = s.tables[ti]
+            if env.lexical_probe is .Active {
+                if psrc.hint is .Force(ix_name) && !table_has_index(s, tbl, ix_name)? {
+                    fail Error.NotFound
+                }
+            }
             scols = tbl.cols.clone()
             without_rid = tbl.without_rowid
             rid_alias = tbl.rowid_alias
             from_main = true
         } else {
+            if env.lexical_probe is .Active {
+                if psrc.hint is .Force { fail Error.NotFound }
+            }
             env.outer = if saved_outer is .Some(o) { .Some(clone_outer_null(o)) } else { .None }
             let tmp_ex: Vec<OuterScope> = []
             for o in saved_extra { tmp_ex.push(clone_outer_null(o)) }
@@ -72,11 +175,15 @@ priv fn build_parent_null_scopes(
                 if dc.visibility is .Rowid { without_rid = false } else { scols.push(move dc) }
             }
         }
-        for uc in psrc.using_cols {
-            for ci in 0..scols.len() {
-                if name_eq(scols[ci].name, uc) {
-                    let hidden = scols[ci].visibility is .Hidden | .MergedHidden
-                    scols[ci].visibility = if hidden { .MergedHidden } else { .Merged }
+        if env.lexical_probe is .Active {
+            apply_probe_using(scopes.view_of()[base_len..], psrc.using_cols.view_of(), mut scols)?
+        } else {
+            for uc in psrc.using_cols {
+                for ci in 0..scols.len() {
+                    if name_eq(scols[ci].name, uc) {
+                        let hidden = scols[ci].visibility is .Hidden | .MergedHidden
+                        scols[ci].visibility = if hidden { .MergedHidden } else { .Merged }
+                    }
                 }
             }
         }
@@ -90,7 +197,7 @@ priv fn build_parent_null_scopes(
     scopes
 }
 
-/// Describe-only lexical pass for `q.subqueries` while `env.lexical_probe` is active.
+/// Describe-only lexical pass for `q.subqueries` while `env.lexical_probe` is `.Active`.
 /// Exposes `q`'s `FROM` sources as NULL outer scopes on the way down and skips
 /// decorrelation, projection lifting, and recursive probing so every nested level
 /// binds against its full enclosing lexical chain in one pass.
@@ -104,27 +211,26 @@ priv fn prepare_nested_lexical(
     if q.subqueries.is_empty() { return }
     if depth > 16 || spec_work_exhausted(env) { fail Error.ResourceLimit }
     let has_sources = !q.sources.is_empty()
+    let src_depth: u32 = std.u32.MAX
+    let base_len: u64 = 0
     let saved_outer: Option<OuterScope> = .None
     let saved_extra: Vec<OuterScope> = []
-    let base_bytes: u64 = 0
     if has_sources {
-        let .Some(src_depth) = next_outer_depth(env) else { fail Error.ResourceLimit }
+        let .Some(nd) = next_outer_depth(env) else { fail Error.ResourceLimit }
+        src_depth = nd
         saved_outer = std.mem.replace(mut env.outer, .None)
         saved_extra = std.mem.replace(mut env.outer_extra, [])
+        base_len = (if saved_outer is .Some { 1 } else { 0 }) + saved_extra.len()
         let built = try {
-            let scopes = build_parent_null_scopes(
+            build_parent_null_scopes(
                 mut p, q, s, mut env, saved_outer, saved_extra.view_of(), src_depth, depth,
             )?
-            let (first, extra) = split_outer_scopes(move scopes)
-            let bytes = outer_pair_bytes(first, extra.view_of())
-            if bytes > 0 { charge(mut env.retained, bytes)? }
-            (move first, move extra, bytes)
         }
         match move built {
-            .Ok((first, extra, bytes)) => {
+            .Ok(scopes) => {
+                let (first, extra) = split_outer_scopes(move scopes)
                 env.outer = move first
                 env.outer_extra = move extra
-                base_bytes = bytes
             }
             .Err(e) => {
                 env.outer = move saved_outer
@@ -133,59 +239,80 @@ priv fn prepare_nested_lexical(
             }
         }
     }
+    let saved_depth = OuterDepthSnap {
+        used: env.used_outer, min_nt: env.min_non_trig_depth, min_d: env.min_outer_depth,
+    }
+    let saved_orefs = env.outer_refs.len()
+    let kept: Vec<(u32, u32)> = []
+    let min_seen: u32 = std.u32.MAX
+    let min_nt_seen: u32 = std.u32.MAX
     let res = try {
         for i in 0..q.subqueries.len() {
             if spec_work_exhausted(env) { fail Error.ResourceLimit }
             charge_spec_work(mut env, 1)
             let target = q.subqueries[i].target
             let kind = q.subqueries[i].kind
-            // A TVF argument must not see its own TVF alias in q.sources.
-            let hide_self = has_sources && sub_in_tvf_arg(q, target)
-            if hide_self {
-                saved_outer = std.mem.replace(mut env.outer, move saved_outer)
-                saved_extra = std.mem.replace(mut env.outer_extra, move saved_extra)
+            // A TVF argument sees earlier lateral sources, never itself or later ones.
+            let hidden_first: Option<OuterScope> = .None
+            let hidden_extra: Vec<OuterScope> = []
+            if has_sources && sub_tvf_arg_source(q, target) is .Some(tvf_si) {
+                let keep = base_len + tvf_si
+                let keep_extra = if keep == 0 { 0 } else { keep - 1 }
+                while env.outer_extra.len() > keep_extra {
+                    if (try env.outer_extra.pop()).ok() is .Some(sc) {
+                        hidden_extra.push(move sc)
+                    }
+                }
+                if keep == 0 { hidden_first = std.mem.replace(mut env.outer, .None) }
             }
-            let step = try {
-                let child = parse_subquery(q.subqueries[i], mut env)?
-                let (co, ce, cb) = charge_clone_outer_pair(
-                    mut env.retained, env.outer, env.outer_extra.view_of(), depth,
-                )?
-                defer { env.retained -= cb }
-                child.outer = move co
-                child.outer_extra = move ce
-                if !(kind is .Membership) { clamp_single_row(mut child) }
-                let saved_nvm = env.no_values_merge
-                if q.subqueries[i].after_with { env.no_values_merge = true }
-                let rel = relation()
-                let sink = Output.memory()
-                let mode = Run { destination: .Typed, depth, exists_only: kind is .Exists }
-                let r = try { run_query(mut p, mut child, s, mut env, mode, mut rel, mut sink)? }
-                env.no_values_merge = saved_nvm
-                if child.uses_outer { env.used_outer = true }
-                if r is .Err(e) { fail e }
+            env.used_outer = false
+            env.min_non_trig_depth = std.u32.MAX
+            env.min_outer_depth = std.u32.MAX
+            let step = try { run_subquery_with_outer(mut p, q.subqueries[i], s, mut env, depth)? }
+            if hidden_first is .Some(sc) { env.outer = .Some(move sc) }
+            while (try hidden_extra.pop()).ok() is .Some(sc) { env.outer_extra.push(move sc) }
+            let rel = match move step { .Ok(r) => r, .Err(e) => fail e }
+            if env.used_outer && env.min_outer_depth < min_seen { min_seen = env.min_outer_depth }
+            if env.min_non_trig_depth < min_nt_seen { min_nt_seen = env.min_non_trig_depth }
+            let hit_local = false
+            if has_sources {
+                // Drain per child so push_outer_ref dedup cannot hide a sibling's local hit.
+                for ri in saved_orefs..env.outer_refs.len() {
+                    let pair = env.outer_refs[ri]
+                    if pair.0 == src_depth {
+                        hit_local = true
+                    } else if pair.0 < src_depth {
+                        kept.push(pair)
+                    }
+                }
+                truncate_outer_refs(mut env, saved_orefs)
             }
-            if hide_self {
-                saved_outer = std.mem.replace(mut env.outer, move saved_outer)
-                saved_extra = std.mem.replace(mut env.outer_extra, move saved_extra)
+            let sr: ScopeRef = if env.min_non_trig_depth < src_depth { .Outer } else { .Empty }
+            q.subqueries[i].scope_ref = if hit_local { merge_scope_ref(sr, .Local) } else { sr }
+            if kind is .Membership(e, negated) {
+                bind_set(mut q, target, e, TestKind.In(negated), false, rel)?
+            } else {
+                bind_result(mut q, target, kind, rel)?
             }
-            if step is .Err(e) { fail e }
-            // Replace with NULL so bind_names still validates every remaining expr in q.
-            q.exprs[target.raw].kind = .Lit(.Null)
-            q.exprs[target.raw].json_lit = .None
         }
     }
     if has_sources {
         env.outer = move saved_outer
         env.outer_extra = move saved_extra
-        env.retained -= base_bytes
+        truncate_outer_refs(mut env, saved_orefs)
+        propagate_outer_below(mut q, mut env, src_depth, saved_depth, min_seen, min_nt_seen)
+        if res is .Err(e) { fail e }
+        for pair in kept { push_outer_ref(mut env, pair)? }
+        return
     }
+    propagate_outer_below(mut q, mut env, src_depth, saved_depth, min_seen, min_nt_seen)
     if res is .Err(e) { fail e }
 }
 
-/// Probe whether a subquery that failed `NotFound` resolves once `q`'s `FROM` sources
-/// (and each intermediate subquery's `FROM` sources) are exposed as NULL outer scopes.
-/// Charges a separate monotonic `env.outer_probe_work` budget so failed first-pass
-/// probes never starve mandatory per-row deferral in `env.spec_work`.
+/// Probe whether a subquery that failed `NotFound` resolves and references `q`'s
+/// `FROM` sources once they (and each intermediate subquery's `FROM` sources) are
+/// exposed as NULL outer scopes. Charges `env.outer_probe_work` separately so
+/// failed first-pass probes never starve mandatory per-row deferral.
 priv fn sub_resolves_with_parent(
     mut p: Pager,
     q: Query,
@@ -194,67 +321,37 @@ priv fn sub_resolves_with_parent(
     mut env: Scope,
     depth: u64,
 ) -> bool needs { std.sys.Fs } {
-    if env.lexical_probe || q.sources.is_empty() || depth >= 16 ||
+    if !(env.lexical_probe is .Off) || q.sources.is_empty() || depth > 16 ||
         env.outer_probe_work >= MAX_SPEC_WORK || spec_work_exhausted(env) {
         return false
     }
     let .Some(src_depth) = next_outer_depth(env) else { return false }
-    let saved_spec = env.spec_work
-    let saved_total = env.total_spec_work
-    let rem = MAX_SPEC_WORK - env.outer_probe_work
-    if rem < MAX_SPEC_WORK {
-        env.spec_work = std.num.max(env.spec_work, MAX_SPEC_WORK - rem)
-    }
+    let guard = enter_isolated_probe(mut env, .OuterProbe)
     charge_spec_work(mut env, 1)
-    let snap = save_spec_scope(env)
+    env.lexical_probe = .Active
     let saved_outer = std.mem.replace(mut env.outer, .None)
     let saved_extra = std.mem.replace(mut env.outer_extra, [])
+    let probe_orefs = env.outer_refs.len()
     let probe_res = try {
         let scopes = build_parent_null_scopes(
             mut p, q, s, mut env, saved_outer, saved_extra.view_of(), src_depth, depth,
         )?
         let (first, extra) = split_outer_scopes(move scopes)
         if first is .None { fail Error.NotFound }
-        let base_bytes = outer_pair_bytes(first, extra.view_of())
-        if base_bytes > 0 { charge(mut env.retained, base_bytes)? }
         env.outer = move first
         env.outer_extra = move extra
-        env.describe_only = true
-        env.lexical_probe = true
-        if sub.after_with { env.no_values_merge = true }
         env.used_outer = false
         env.min_non_trig_depth = std.u32.MAX
         env.min_outer_depth = std.u32.MAX
-        let saved_temp_desc = enter_temp_desc(mut env)
-        defer { restore_temp_desc(mut env, saved_temp_desc) }
-        env.cte_cache_floor = std.num.max(snap.cte_cache_floor, env.bindings.len())
-        env.tracking = false
-        let oq = parse_subquery(sub, mut env)?
-        let (co, ce, _) = charge_clone_outer_pair(
-            mut env.retained, env.outer, env.outer_extra.view_of(), depth,
-        )?
-        oq.outer = move co
-        oq.outer_extra = move ce
-        if !(sub.kind is .Membership) { clamp_single_row(mut oq) }
-        let rel = relation()
-        let sink = Output.memory()
-        let mode = Run { destination: .Typed, depth, exists_only: sub.kind is .Exists }
-        let r = try { run_query(mut p, mut oq, s, mut env, mode, mut rel, mut sink)? }
-        if oq.uses_outer { env.used_outer = true }
-        if r is .Err(e) { fail e }
+        probe_orefs = env.outer_refs.len()
+        let _ = run_subquery_with_outer(mut p, sub, s, mut env, depth)?
     }
-    let hit = match probe_res {
-        .Ok => true,
-        .Err(.Unsupported) => env.used_outer,
-        .Err => false,
-    }
-    env.lexical_probe = false
+    let hit = probe_res is .Ok && for ri in probe_orefs..env.outer_refs.len() {
+        if env.outer_refs[ri].0 == src_depth { break true }
+    } else { false }
+    env.lexical_probe = .Off
     env.outer = move saved_outer
     env.outer_extra = move saved_extra
-    restore_spec_scope(mut env, snap)
-    let delta = env.total_spec_work.saturating_sub(saved_total)
-    env.spec_work = saved_spec
-    env.total_spec_work = saved_total
-    env.outer_probe_work = env.outer_probe_work.saturating_add(delta)
+    leave_isolated_probe(mut env, move guard)
     hit
 }
