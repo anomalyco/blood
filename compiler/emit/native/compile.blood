@@ -326,18 +326,83 @@ priv fn native_verified_key(path: str, tier: BlobTier) -> str {
     }
 }
 
-/// Whether `j` may be read from or published to the shared host object cache.
-priv fn native_job_host_cacheable(j: NativeJob) -> bool {
-    !j.force && !j.uncertain && !j.date_time
+/// Whether a native C/ObjC job may be read from or published to the shared host object cache.
+/// Debug-info compiles without a pinned `-fdebug-compilation-dir=.` embed the caller's `cwd`
+/// (`DW_AT_comp_dir`) on non-COFF targets, which `native_job_key` does not hash.
+priv fn native_inputs_host_cacheable(
+    force: bool, uncertain: bool, date_time: bool, flags: [str],
+) -> bool {
+    if force || uncertain || date_time { return false }
+    let has_debug = false
+    let pinned_dir = false
+    let i: u64 = 0u64
+    while i < flags.len {
+        let f = flags[i]
+        if f == "-fdebug-compilation-dir=." {
+            pinned_dir = true
+        } else if f.starts_with("-fdebug-compilation-dir")
+            || (f.starts_with("-ffile-compilation-dir") && f != "-ffile-compilation-dir=.") {
+            pinned_dir = false
+        } else if emit_backing_flag_is_debug(f) || f.starts_with("-g") {
+            has_debug = true
+        }
+        i += if np_flag_takes_next_arg(f) { 2u64 } else { 1u64 }
+    }
+    !has_debug || pinned_dir
 }
 
-/// Resolve `plan.host_cache` via [[emit_receipt_host_cache_real]] and `is_cache_dir_usable`,
-/// rejecting empty paths, symlinks, non-private roots, and aliases of `plan.objs_dir`.
-priv fn native_host_cache_dir(plan: NativePlan) -> Option<str> needs { std.os.Libc } {
-    let .Some(hc) = emit_receipt_host_cache_real(plan.host_cache, plan.objs_dir) else {
+/// Whether `j` may be read from or published to the shared host object cache.
+priv fn native_job_host_cacheable(j: NativeJob) -> bool {
+    native_inputs_host_cacheable(j.force, j.uncertain, j.date_time, j.flags.view_of())
+}
+
+/// Resolve `host_cache` via [[emit_receipt_host_cache_real]] and `is_cache_dir_usable`, skipping
+/// cold/verify oracle runs and profile identities, and rejecting empty paths, symlinks,
+/// non-private roots, and aliases of `objs_dir`.
+priv fn native_host_cache_dir_for(
+    host_cache: Option<str>, objs_dir: str, cc: CcIdentity,
+) -> Option<str> needs { std.os.Libc } {
+    if emit_receipt_oracle(false) || cc_is_profile(cc) { return .None }
+    let .Some(hc) = emit_receipt_host_cache_real(host_cache, objs_dir) else {
         return .None
     }
     if blood.drive_core.is_cache_dir_usable(hc, [], .ReadOnly) { .Some(hc) } else { .None }
+}
+
+priv fn native_host_cache_dir(plan: NativePlan) -> Option<str> needs { std.os.Libc } {
+    native_host_cache_dir_for(plan.host_cache, plan.objs_dir, plan.cc)
+}
+
+priv fn native_is_direct_child(path: str, dir: str) -> bool {
+    if dir == "" { return false }
+    let prefix = "$dir/"
+    if !path.starts_with(prefix) { return false }
+    let leaf = path[prefix.len..path.len]
+    leaf.len > 0u64 && leaf != "." && leaf != ".."
+        && !leaf.contains("/") && !leaf.contains("\\")
+}
+
+/// Whether every saved native object path in `objs` sits directly inside `objs_dir` or inside the
+/// currently eligible `host_cache` (with stat-valid `.o` and `.o.rcpt` entries). Resolves
+/// `host_cache` lazily so local-only receipts perform no host-cache I/O.
+pub fn native_saved_objs_allowed(
+    objs: [str], objs_dir: str, host_cache: Option<str>, cc: CcIdentity,
+) -> bool needs { std.os.Libc } {
+    let resolved_host = false
+    let eff_host: Option<str> = .None
+    for o in objs {
+        if native_is_direct_child(o, objs_dir) { continue }
+        if !resolved_host {
+            eff_host = native_host_cache_dir_for(host_cache, objs_dir, cc)
+            resolved_host = true
+        }
+        let .Some(hc) = eff_host else { return false }
+        if !native_is_direct_child(o, hc) { return false }
+        if !emit_host_obj_ok(o) || !emit_host_blob_ok("${o}.rcpt", NATIVE_OBJ_RCPT_MAX_BYTES) {
+            return false
+        }
+    }
+    true
 }
 
 /// Pick the shared host path when a stat-valid object and receipt both exist, else `objs_dir`.
@@ -494,7 +559,7 @@ priv fn emit_native_objs_from_jobs(
         let j = planned[idx]
         receipt.objects.push(j.obj.clone())
         let must_rebuild = rebuild.contains(j.obj)
-        let have_obj = if j.force || must_rebuild {
+        let have_obj = if j.force || must_rebuild || (j.tier is .Host && host_dir is .None) {
             false
         } else if disk.is_system() {
             let vkey = native_verified_key(j.obj, j.tier)
@@ -689,21 +754,31 @@ priv fn emit_native_objs_from_jobs(
         } else {
             .None
         }
-        let published_host = false
+        let placed = false
         if host_pub is .Some(hd)
             && native_job_host_cacheable(jobs[k])
             && compiled_bytes is .Some(bytes)
             && bytes.len() <= EMIT_MAX_OBJ_BYTES {
             let host_obj = native_obj_path(hd, jobs[k].key)
-            // Publish the receipt before promoting the object so a failed receipt write leaves
-            // `tmp_obj` intact for the local fallback below; readers reject unmatched pairs.
-            if native_write_obj_receipt(host_obj, jobs[k].key, bytes.view_of(), .Host)
-                && emit_promote_host_tmp_obj(tmp_obj, host_obj, job_replace[k]) {
-                receipt.objects[job_slots[k]] = host_obj
-                published_host = true
+            // Promote the object before its receipt (matching `direct/receipt/compile.blood`) so a
+            // failed promotion never leaves an orphan or mismatched `.o.rcpt`. If the receipt write
+            // fails after `tmp_obj` moved, materialize the local fallback from `bytes` in RAM.
+            if emit_promote_host_tmp_obj(tmp_obj, host_obj, job_replace[k]) {
+                if native_write_obj_receipt(host_obj, jobs[k].key, bytes.view_of(), .Host) {
+                    receipt.objects[job_slots[k]] = host_obj
+                } else {
+                    let bv = bytes.view_of()
+                    let rc = emit_replace_file_mode(jobs[k].obj, bv, EMIT_LOCAL_BLOB_MODE)
+                    if rc != 0 {
+                        native_unlink_all(tmps)
+                        fail NativeFault.Io { op: .Replace, code: rc, path: jobs[k].obj.clone() }
+                    }
+                    let _ = native_write_obj_receipt(jobs[k].obj, jobs[k].key, bv, .Local)
+                }
+                placed = true
             }
         }
-        if !published_host {
+        if !placed {
             let ren: i32 = try { std.os.rename(tmp_obj, jobs[k].obj)?; 0 } catch {
                 std.os.Errno { code } => code
             }
