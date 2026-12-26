@@ -290,6 +290,9 @@ typedef enum UiWinCursor {
 // Wakes a UI thread blocked in blood_ui_poll, blood_ui_poll_live, or blood_ui_wait
 // (windowed or headless) without a host handle. Race-free and safe from any thread.
 void     blood_win_wake_ui(void);
+// Returns the live Win32 HWND (opaque void*) owning host, or NULL when invalid or headless.
+// Safe to pass to blood_win_set_titlebar, blood_win_set_window_opacity, and blood_win_set_window_icon.
+void    *blood_win_hwnd_for_host(uint64_t host);
 // Sets whole-window opacity in [0.0f, 1.0f] for the live Blood UI window owning hwnd (opaque HWND)
 // via DirectComposition (IDCompositionEffectGroup) or layered-window alpha on the HWND fallback.
 // Must be called on the window's owner thread. Clamps finite/infinite alpha; rejects NULL or NaN.
