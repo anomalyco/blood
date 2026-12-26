@@ -8,14 +8,14 @@ Check commands: `blood test pkg/sql/`, `blood test pkg/sql/sqlite/`, `blood test
 
 ### Service Seam
 
-`pub service Db`: 10 monomorphic ops — 6 required, 2 public defaults, 2 package-private defaults.
+`pub service Db`: 11 monomorphic ops: 6 required, 2 public defaults, 3 package-private defaults.
 
 | Group | Operations |
 |---|---|
 | Metadata / statements | `dialect`, `run(tx: TxScope, kind: BatchKind, s: str, params: [Val], stmt_id: u64) -> BatchOut`, `exec_script` |
 | Transactions | `begin`, `commit`, `rollback` |
 | Overridable defaults | `run_batch(tx: TxScope, ops: [BatchOp]) -> Vec<BatchOut>` sequentially delegates to `run`; `run_savepoint(tx_id: u64, op: SavepointOp, seq: u64)` rejects `seq == 0` with `Error.Usage` and emits `SAVEPOINT` / `RELEASE SAVEPOINT` / `ROLLBACK TO SAVEPOINT sp_<seq>` via `Db.run(TxScope.In(tx_id), BatchKind.Exec, ..., [], 0u64)`; `sql.pg` overrides for custom rollback-error handling |
-| Package hooks | `priv fn in_tx_signal(sig: InTxSignal) -> Option<u64>` defaults `Option.None`; `priv fn in_tx_savepoint(tx_id: u64, op: SavepointOp, seq: u64)` rejects `seq == 0`, else delegates to `Db.run_savepoint`. Callable/overridable/forwardable only inside `pkg/sql`; external layers inherit defaults and cannot forward via `..` or harvest gate token. `ReadOnly`, `QueryBudget`, `SlowLog` forward both verbatim. |
+| Package hooks | `priv fn in_tx_signal(sig: InTxSignal) -> Option<u64>` defaults `Option.None`; `priv fn in_tx_savepoint(tx_id: u64, op: SavepointOp, seq: u64)` rejects `seq == 0`, else delegates to `Db.run_savepoint`; `priv fn restore_foreign_keys(mode: ForeignKeysMode)` runs `PRAGMA foreign_keys = OFF\|ON` via `Db.run(.Auto, .Exec, ...)`. Callable/overridable/forwardable only inside `pkg/sql`; external layers inherit defaults and cannot forward via `..` or harvest gate token. `QueryBudget` and `SlowLog` forward all three verbatim; `ReadOnly` forwards `in_tx_signal`/`in_tx_savepoint` and inherits the default `restore_foreign_keys` (rejected by `ReadOnly`'s `run` with `Error.Usage`). |
 
 - `stmt_id == 0` = uncached/unnamed; non-zero opts into per-connection prepared-statement cache unless pool uses `StmtCache.Off`. `StmtCache.Lru { cap: 0 }` fails `Error.Usage`. Both `TxScope.Auto` and `TxScope.In(tx_id)` honor `stmt_id`.
 - Free generic helpers: `query_as`, `query_one`, `query_opt`, `scalar`, `scalar_opt`, `exec`, `exec_script`, `returning_one`, `returning_opt`, `returning_all`. Raw SQL strings are uncached (`stmt_id = 0`), decoded via `sql.Row` or single-cell `FromVal`. Scalar helpers require one-value records; accept empty `columns` metadata, reject `columns.len() > 1`. `scalar_opt` maps 0 rows and one `NULL` row to `None`.
@@ -126,9 +126,9 @@ Accepts `std.FieldPatch<T>` (`.Unchanged`, `.Clear`, `.Set`; shared with `std.Js
 ### Middleware & Retries
 
 - Retries: `is_retryable(err)`, `tx_retry`, `tx_retry_write`, `tx_retry_with`.
-- `ReadOnly`: rejects writes, direct `Db.run_savepoint`, and non-`ReadOnly` `begin`; admits `InTx` package-private `in_tx_savepoint`, not direct `Db.run_savepoint` or raw `Db.run` savepoint SQL; must sit outside `InTx` for `sql.savepoint()`—else use `tx_with(TxMode.ReadOnly, ...)`.
-- `QueryBudget`/`QueryBudgetCtrl`: caps queries in scope; charges direct `Db.run_savepoint` 1 slot, leaves `in_tx_savepoint` uncharged; forwards all `TxMode`s, works either order with `InTx`.
-- `SlowLog`: emits `Warn` to `std.Log`, target `"sql.slow"`, fields `op`, `sql`, `elapsed_ms`, `elapsed_ns` when elapsed >= `threshold_ms`; times direct `Db.run_savepoint`, forwards `in_tx_savepoint` without clock read.
+- `ReadOnly`: rejects writes, direct `Db.run_savepoint`, and non-`ReadOnly` `begin` (and does not forward `restore_foreign_keys`); admits `InTx` package-private `in_tx_savepoint`, not direct `Db.run_savepoint` or raw `Db.run` savepoint SQL; must sit outside `InTx` for `sql.savepoint()` (else use `tx_with(TxMode.ReadOnly, ...)`).
+- `QueryBudget`/`QueryBudgetCtrl`: caps queries in scope; charges direct `Db.run_savepoint` 1 slot, leaves `in_tx_savepoint` and `restore_foreign_keys` uncharged; forwards all `TxMode`s, works either order with `InTx`.
+- `SlowLog`: emits `Warn` to `std.Log`, target `"sql.slow"`, fields `op`, `sql`, `elapsed_ms`, `elapsed_ns` when elapsed >= `threshold_ms`; times direct `Db.run_savepoint`, forwards `in_tx_savepoint` and `restore_foreign_keys` without clock read.
 - `Recorder`/`RecorderCtrl`/`RecordedCall`: in-memory `Db` test double.
 
 ### Forward-Only Migrations (`Migration`, `migrate`)
@@ -139,6 +139,7 @@ Accepts `std.FieldPatch<T>` (`.Unchanged`, `.Clear`, `.Set`; shared with `std.Js
 - Creates `schema_migrations (version, name, checksum)` via `Db.run` (`INTEGER PRIMARY KEY` SQLite; `BIGINT PRIMARY KEY` PostgreSQL/DuckDB). Checksums are 64-char lowercase SHA-256 hex (`Migration.checksum`). Assumes one concurrent migrator (`schema_migrations` creation/read outside `tx_write`).
 - Verifies checksums of all supplied already-applied versions (`Error.MigrationMismatch { version }` before anything applies); pending version below highest applied -> `Error.Usage`. Already-applied versions absent from input ignored.
 - Splits each `up` on top-level `;` outside dialect spans (`'...'`, `"..."`, `` `...` ``, `--`, `/*...*/`, `[...]`, `$tag$...$tag$`; dialect rules as above). SQLite `CREATE [TEMP|TEMPORARY] TRIGGER ... BEGIN ...; END;` bodies keep internal semicolons intact (including nested `CASE ... END`). Runs each pending migration's statements + `schema_migrations` insert in one `tx_write` (`TxMode.Immediate`) transaction, atomically rolling back failures. Up-to-date rerun returns `0`.
+- **SQLite `PRAGMA foreign_keys`:** accepts one leading `PRAGMA [main.]foreign_keys` canonical boolean setter (plus an optional stripped trailing `ON` after a leading `OFF`); other setters (including embedded NUL or interior unquoted `0x0B`) fail preflight with `Error.Usage`. Reads the writer's prior mode inside `tx_write` (avoiding WAL readers); when it differs, toggles outside `tx_write`, verifies inside `tx_write` (`Error.Transaction` on mismatch), runs `PRAGMA foreign_key_check` after the `schema_migrations` insert on `ON` -> `OFF` (`Error.ForeignKeyViolation`), and attempts to restore the prior mode via `Db.restore_foreign_keys` on commit, rollback, or toggle error (post-commit restore error does not undo the commit; toggle/transaction errors stay primary). Requires all four operations on the same physical writer connection, exclusive pool use (including no competing reads that can acquire the writer), external `Db` wrappers placed outside `QueryBudget`, and verifying/resetting `foreign_keys` (or discarding the pool) after a failed toggling migration; full contract in `sql.migrate` docs.
 
 ### README limits moved here
 

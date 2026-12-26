@@ -389,9 +389,141 @@ priv fn split_sql_statements(script: str, syn: SpanSyntax, dialect: Dialect) -> 
     out
 }
 
+@derive(Copy, Eq)
+priv enum ForeignKeyCheck {
+    Skip,
+    Verify,
+}
+
+/// Compare `w` against a quote-free ASCII `target`, matching plain or closed quoted words.
+priv fn pragma_word_eq(bs: [u8], w: SpWord, target: str) -> bool {
+    match w {
+        .Plain => sp_word_is_kw(bs, w, target),
+        .Quoted { lo, hi } => match quoted_word_bounds(bs, lo, hi) {
+            .Some((inner_lo, inner_hi)) => std.bytes.eq_ignore_ascii_case(bs, inner_lo, inner_hi, target),
+            .None => false,
+        },
+        .Empty | .UIdent => false,
+    }
+}
+
+priv fn is_single_quoted_word(bs: [u8], w: SpWord) -> bool {
+    w is .Quoted { lo, .. } && lo < bs.len() && bs[lo] == '\''
+}
+
+/// True when `stmt` contains a vertical tab (0x0B) outside quotes and comments.
+/// `is_ascii_ws` skips 0x0B, whereas `bsqlite` rejects every unquoted 0x0B and C SQLite rejects it
+/// at token start while accepting it after another whitespace byte.
+priv fn has_plain_vtab(stmt: str, bs: [u8], syn: SpanSyntax) -> bool fails { Error } {
+    let n = bs.len()
+    if std.bytes.find_byte(bs, 0, n, 11) >= n { return false }
+    let i: u64 = 0
+    while i < n {
+        match scan_sql_span_with(stmt, i, syn)? {
+            .Quote { end } | .LineComment { end } | .BlockComment { end } => i = end,
+            .Plain => {
+                if bs[i] == 11 { return true }
+                i += 1
+            }
+        }
+    }
+    false
+}
+
+priv fn parse_foreign_keys_value(bs: [u8], w: SpWord) -> ForeignKeysMode fails { Error } {
+    if pragma_word_eq(bs, w, "off")
+        || pragma_word_eq(bs, w, "false")
+        || pragma_word_eq(bs, w, "no")
+        || pragma_word_eq(bs, w, "0")
+    {
+        return .Off
+    }
+    if pragma_word_eq(bs, w, "on")
+        || pragma_word_eq(bs, w, "true")
+        || pragma_word_eq(bs, w, "yes")
+        || pragma_word_eq(bs, w, "1")
+    {
+        return .On
+    }
+    fail .Usage
+}
+
+/// Recognize a SQLite `PRAGMA [schema.]foreign_keys = <val>` or `(<val>)` setter statement.
+/// Returns `.None` for all other statements (including the `PRAGMA foreign_keys` getter).
+/// Fails closed with `Error.Usage` on embedded NUL bytes (including inside comments, since
+/// `bsqlite` rejects NUL and C SQLite truncates at NUL), interior unquoted vertical tabs
+/// (`split_sql_statements` already trims leading and trailing ASCII whitespace), non-`main`
+/// schemas, single-quoted schema or pragma names, trailing tokens, or values outside SQLite's
+/// canonical boolean spellings (`off`/`false`/`no`/`0` and `on`/`true`/`yes`/`1`, optionally
+/// quoted), so an unrecognized or backend-divergent setter is neither silently accepted nor left
+/// inside the migration transaction.
+priv fn parse_sqlite_foreign_keys_pragma(stmt: str, syn: SpanSyntax) -> Option<ForeignKeysMode> fails { Error } {
+    let bs: [u8] = stmt
+    let n = bs.len()
+    let kw = sp_read_word(stmt, bs, 0, syn)
+    if !sp_word_is_kw(bs, kw, "pragma") { return .None }
+    let name = sp_read_word(stmt, bs, sp_word_end(kw), syn)
+    let pos = sp_skip_ws_comments(stmt, bs, sp_word_end(name), syn)
+    let schema: Option<SpWord> = .None
+    if pos < n && bs[pos] == '.' {
+        schema = .Some(name)
+        name = sp_read_word(stmt, bs, pos + 1, syn)
+        pos = sp_skip_ws_comments(stmt, bs, sp_word_end(name), syn)
+    }
+    if !pragma_word_eq(bs, name, "foreign_keys") { return .None }
+    if pos >= n || (bs[pos] != '=' && bs[pos] != '(') { return .None }
+    if std.bytes.find_byte(bs, 0, n, 0) < n { fail .Usage }
+    if has_plain_vtab(stmt, bs, syn)? { fail .Usage }
+    if is_single_quoted_word(bs, name) { fail .Usage }
+    if schema is .Some(s) {
+        if is_single_quoted_word(bs, s) || !pragma_word_eq(bs, s, "main") { fail .Usage }
+    }
+    let paren = bs[pos] == '('
+    let val = sp_read_word(stmt, bs, pos + 1, syn)
+    let mode = parse_foreign_keys_value(bs, val)?
+    let after = sp_skip_ws_comments(stmt, bs, sp_word_end(val), syn)
+    if paren {
+        if after >= n || bs[after] != ')' { fail .Usage }
+        after = sp_skip_ws_comments(stmt, bs, after + 1, syn)
+    }
+    if after != n { fail .Usage }
+    .Some(mode)
+}
+
+/// Strip a leading SQLite `PRAGMA [main.]foreign_keys` setter (and an optional paired trailing
+/// `ON` setter after a leading `OFF`) from a non-empty statement list, returning its mode. Rejects
+/// pragma-only migrations, mid-migration toggles, duplicate leading/trailing setters, and unpaired
+/// trailing setters with `Error.Usage` because SQLite cannot change `foreign_keys` mid-transaction.
+priv fn extract_sqlite_foreign_keys(
+    mut stmts: Vec<str>,
+    syn: SpanSyntax,
+) -> Option<ForeignKeysMode> fails { Error } {
+    let mode = parse_sqlite_foreign_keys_pragma(stmts[0], syn)?
+    let start: u64 = if mode is .Some { 1 } else { 0 }
+    let end = stmts.len()
+    if mode is .Some(.Off) && end > start {
+        if parse_sqlite_foreign_keys_pragma(stmts[end - 1], syn)? is .Some(.On) {
+            end -= 1
+        }
+    }
+    if start >= end { fail .Usage }
+    // `stmts[0]` was already inspected above, so check only `1..end`.
+    for j in 1..end {
+        if parse_sqlite_foreign_keys_pragma(stmts[j], syn)? is .Some {
+            fail .Usage
+        }
+    }
+    stmts.truncate(end)
+    if start == 1 {
+        let _ = stmts.remove(0) ?? ""
+    }
+    mode
+}
+
 priv struct PreparedMigration {
     priv checksum: str,
     priv stmts: Vec<str>,
+    priv foreign_keys: Option<ForeignKeysMode>,
 }
 
 priv fn validate_migration_meta(migrations: [Migration]) fails { Error } {
@@ -416,7 +548,16 @@ priv fn prepare_migrations(migrations: [Migration], dialect: Dialect) -> Vec<Pre
         for j in 0u64..stmts.len() {
             reject_txn_control(stmts[j], syn)?
         }
-        out.push(PreparedMigration { checksum: Migration.checksum(migrations[i].up), stmts })
+        let foreign_keys: Option<ForeignKeysMode> = if dialect is .Sqlite {
+            extract_sqlite_foreign_keys(mut stmts, syn)?
+        } else {
+            .None
+        }
+        out.push(PreparedMigration {
+            checksum: Migration.checksum(migrations[i].up),
+            stmts,
+            foreign_keys,
+        })
     }
     out
 }
@@ -467,12 +608,38 @@ priv fn load_applied_migrations() -> AppliedState needs { Db } fails { Error } {
     AppliedState { checksums, has_any, max_version }
 }
 
+priv fn read_sqlite_foreign_keys(tx_id: u64) -> ForeignKeysMode needs { Db } fails { Error } {
+    let rows = db_run_rows(.In(tx_id), .Query, "PRAGMA foreign_keys", [], 0)?
+    if decode_scalar<bool>(rows)? { .On } else { .Off }
+}
+
+priv fn run_migration_tx(
+    tx_id: u64,
+    stmts: [str],
+    ins_sql: str,
+    ins_params: [Val],
+    fk_check: ForeignKeyCheck,
+) needs { Db } fails { Error } {
+    for i in 0..stmts.len() {
+        let _ = db_run_exec(.In(tx_id), stmts[i], [], 0)?
+    }
+    let _ = db_run_exec(.In(tx_id), ins_sql, ins_params, 0)?
+    // Validate last so triggers fired by the `schema_migrations` insert cannot leave orphans.
+    if fk_check is .Verify {
+        let violations = db_run_rows(.In(tx_id), .Query, "PRAGMA foreign_key_check", [], 0)?
+        if violations.items.len() > 0 {
+            fail .ForeignKeyViolation
+        }
+    }
+}
+
 priv fn apply_one_migration(
     dialect: Dialect,
     version: i64,
     name: str,
     checksum: str,
     stmts: [str],
+    foreign_keys: Option<ForeignKeysMode>,
 ) needs { Db } fails { Error } {
     let q: QueryBuf = qb_with_sql(
         dialect,
@@ -485,12 +652,44 @@ priv fn apply_one_migration(
     qb_push_val(mut q, Val.Text(checksum.clone()))?
     qb_push_sql(mut q, ")")
     let (ins_sql, ins_params) = qb_finish(move q)
-    tx_write(|mut t: Tx| -> () {
-        for i: u64 in 0u64..stmts.len() {
-            let _ = db_run_exec(TxScope.In(t.id()), stmts[i], [], 0u64)?
+    let .Some(target) = foreign_keys else {
+        tx_write({ mut t =>
+            run_migration_tx(t.id(), stmts, ins_sql, ins_params.view_of(), .Skip)?
+        })?
+        return
+    }
+    // Read the prior setting inside `tx_write` so pooled SQLite adapters with WAL readers inspect
+    // the writer connection (readers keep SQLite's default `foreign_keys = OFF`). When it already
+    // matches `target`, apply the migration in the same transaction without toggling.
+    let prior: ForeignKeysMode = tx_write({ mut t =>
+        let current = read_sqlite_foreign_keys(t.id())?
+        if current == target {
+            run_migration_tx(t.id(), stmts, ins_sql, ins_params.view_of(), .Skip)?
         }
-        let _ = db_run_exec(TxScope.In(t.id()), ins_sql, ins_params.view_of(), 0u64)?
+        current
     })?
+    if prior == target { return }
+    // SQLite ignores `PRAGMA foreign_keys` inside a transaction, so toggle it outside `tx_write`,
+    // verify it took effect on the transaction's connection (failing `Error.Transaction` if it did
+    // not, e.g. under an enclosing `InTx`), run `PRAGMA foreign_key_check` before commit when
+    // temporarily disabling an enabled setting, and attempt to restore `prior` afterward.
+    // `prior != target` on the two-variant `ForeignKeysMode`, so `target is .Off` implies `prior is .On`.
+    let fk_check: ForeignKeyCheck = if target is .Off { .Verify } else { .Skip }
+    // Guard the toggle itself too in case a wrapper forwards the pragma and then returns an error.
+    let run_res: Result<(), Error> = try {
+        let _ = db_run_exec(.Auto, foreign_keys_pragma_sql(target), [], 0)?
+        tx_write({ mut t =>
+            if read_sqlite_foreign_keys(t.id())? != target {
+                fail .Transaction
+            }
+            run_migration_tx(t.id(), stmts, ins_sql, ins_params.view_of(), fk_check)?
+        })?
+    }
+    let restore_res: Result<(), Error> = try Db.restore_foreign_keys(prior)
+    if run_res is .Ok {
+        restore_res?
+    }
+    run_res?
 }
 
 /// Apply all pending forward-only migrations in strictly ascending `version` order and return the
@@ -516,7 +715,37 @@ priv fn apply_one_migration(
 /// older binary during a rolling deploy) are ignored. Assumes a single concurrent migrator
 /// (`schema_migrations` creation and reading applied rows run outside `tx_write`). Each pending
 /// migration executes its statements and records its row inside one `tx_write` (`TxMode.Immediate`)
-/// transaction so failures roll back atomically.
+/// transaction so failures inside the transaction roll back atomically.
+///
+/// On `Dialect.Sqlite`, because SQLite ignores `PRAGMA foreign_keys` inside a transaction, a
+/// migration may start with a single `PRAGMA [main.]foreign_keys = <bool>` or `(<bool>)` setter
+/// (`off`/`false`/`no`/`0` or `on`/`true`/`yes`/`1`, optionally quoted), plus an optional paired
+/// trailing `ON` setter after a leading `OFF` (for table rebuilds). Any other `PRAGMA
+/// [schema.]foreign_keys` setter (pragma-only, mid-migration, duplicate, unpaired trailing,
+/// embedded NUL byte, interior unquoted vertical tab, non-`main` schema, single-quoted
+/// schema/pragma name, trailing tokens, or non-canonical value) fails preflight with `Error.Usage`
+/// across all supplied migrations (matching transaction-control preflight); the read-only getter
+/// `PRAGMA foreign_keys` is untouched.
+/// When the writer's prior setting differs from the requested mode, `migrate` toggles
+/// it outside `tx_write`, verifies it took effect inside `tx_write` (failing `Error.Transaction`
+/// if it did not, for example inside an enclosing transaction such as `InTx`), runs
+/// `PRAGMA foreign_key_check` as the final statement before commit (after inserting the
+/// `schema_migrations` row) when disabling a previously enabled setting (failing
+/// `Error.ForeignKeyViolation` and rolling back on any row), and attempts to restore the writer's
+/// prior setting afterward on commit, rollback, verify mismatch, or toggle failure (a paired
+/// trailing `ON` is stripped, so an originally `OFF` writer stays `OFF`). A post-commit restore
+/// failure is returned without undoing the already-committed migration and its `schema_migrations`
+/// row; a restore failure after a toggle or transaction error is dropped to preserve the primary
+/// error. Because the toggle and restore run outside `tx_write`, the `Db` adapter must route all
+/// four operations (prior-setting probe, toggle, migration `tx_write`, and restore) to the same
+/// physical writer connection (as `sql.sqlite`'s single-writer pool does), callers must hold
+/// exclusive use of the SQLite pool during a toggling migration (no competing operations that can
+/// acquire the writer, including reads without dedicated live WAL readers), and after any failed
+/// toggling migration callers must verify or reset `PRAGMA foreign_keys` on the writer (or discard
+/// the pool) before reusing it. Only `QueryBudget` and `SlowLog` forward the package-private
+/// restore hook uncharged; external `Db` wrappers must sit outside `QueryBudget`
+/// (not between `migrate` and `QueryBudget`) so a budget breach does not block restoration.
+/// Checksums always cover the unmodified `up` text.
 ///
 /// Rejects `Dialect.Mysql` with `Error.Usage` right after `Db.dialect()` and before lexical
 /// preflight, creating `schema_migrations`, or running any DDL, query, or transaction (when
@@ -559,6 +788,7 @@ pub fn migrate(migrations: [Migration]) -> u64 needs { Db } fails { Error } {
             migrations[idx].name,
             prepared[idx].checksum,
             prepared[idx].stmts.view_of(),
+            prepared[idx].foreign_keys,
         )?
         count += 1u64
     }

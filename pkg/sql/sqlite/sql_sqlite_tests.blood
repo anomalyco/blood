@@ -2908,3 +2908,130 @@ test "sql.migrate executes SQLite CREATE TRIGGER blocks end-to-end including nes
         }
     }
 }
+
+priv layer RelayDb: sql.Db needs { sql.Db } {
+    ..
+}
+
+priv fn migrate_in_tx(tx_id: u64, migs: [sql.Migration]) -> Result<u64, sql.Error> needs { sql.Db } {
+    provide { sql.InTx(tx_id) } {
+        try sql.migrate(migs)
+    }
+}
+
+test "sql.migrate honors SQLite PRAGMA foreign_keys for table rebuilds and restores prior state" {
+    let init_sql = "CREATE TABLE parent(id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE); CREATE TABLE ref_null(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE SET NULL); INSERT INTO parent VALUES(1,'a'),(2,'b'); INSERT INTO child VALUES(10,1),(11,1),(12,2); INSERT INTO ref_null VALUES(20,1),(21,2)"
+    let rebuild_body = "CREATE TABLE parent_new(id INTEGER PRIMARY KEY, name TEXT NOT NULL); INSERT INTO parent_new SELECT id, name FROM parent; DROP TABLE parent; ALTER TABLE parent_new RENAME TO parent"
+    let init = sql.Migration { version: 1, name: "init", up: init_sql }
+
+    // Case, whitespace, comments, main., parens, quotes, boolean spellings, and paired trailing ON.
+    let forms: [(str, str)] = [
+        ("PRAGMA foreign_keys = OFF", ""),
+        ("${std.text.from_scalar(0xFEFF)}/* lead */ pragma /* a */ main.foreign_keys ( 0 ) -- tail\r\n", "; PRAGMA foreign_keys = ON"),
+        ("PRAGMA \"foreign_keys\" = 'false'", "; pragma main.foreign_keys(true)"),
+        ("PRAGMA [foreign_keys] = no", "; PRAGMA `foreign_keys` = 'yes'"),
+        ("PRAGMA /* \x0b */ `main`.\"foreign_keys\" = [off]", "; PRAGMA foreign_keys = 1"),
+    ]
+    for form in forms {
+        let up = "${form.0}; ${rebuild_body}${form.1}"
+        let migs = [init.clone(), sql.Migration { version: 2, name: "rebuild", up }]
+        provide { std.sys.Clock.Fixed, Memory } {
+            assert sql.migrate(migs)? == 2
+            assert sql.scalar<i64>("SELECT count(*) FROM child", [])? == 3
+            assert sql.scalar<i64>("SELECT count(*) FROM ref_null WHERE parent_id IS NOT NULL", [])? == 2
+            assert Sqlite.pragma_i64("foreign_keys")? == 1
+            assert err_of(try sql.exec("INSERT INTO child VALUES(99, 999)", [])) == .Some(.ForeignKeyViolation)
+            // Stored checksum hashes the raw `up` (including stripped pragmas).
+            assert sql.scalar<str>("SELECT checksum FROM schema_migrations WHERE version = 2", [])? == sql.Migration.checksum(migs[1].up)
+            assert sql.migrate(migs)? == 0
+        }
+    }
+
+    // Rollback on SQL error, FK violation (PRAGMA foreign_key_check), and QueryBudget exhaustion.
+    let orphan_up = "PRAGMA foreign_keys = OFF; CREATE TABLE parent_new(id INTEGER PRIMARY KEY, name TEXT NOT NULL); INSERT INTO parent_new SELECT id, name FROM parent WHERE id = 1; DROP TABLE parent; ALTER TABLE parent_new RENAME TO parent"
+    let trigger_orphan_up = "PRAGMA foreign_keys = OFF; CREATE TRIGGER mig_audit AFTER INSERT ON schema_migrations BEGIN INSERT INTO child VALUES(99, 999); END"
+    let fail_cases: [(str, sql.Error)] = [
+        ("PRAGMA foreign_keys = OFF; DROP TABLE parent; INSERT INTO missing VALUES(1)", .NotFound),
+        (orphan_up.clone(), .ForeignKeyViolation),
+        (trigger_orphan_up, .ForeignKeyViolation),
+    ]
+    for fc in fail_cases {
+        provide { std.sys.Clock.Fixed, Memory } {
+            assert sql.migrate([init.clone()])? == 1
+            let m2 = sql.Migration { version: 2, name: "bad", up: fc.0.clone() }
+            assert err_of(try sql.migrate([init.clone(), m2])) == .Some(fc.1)
+            assert Sqlite.pragma_i64("foreign_keys")? == 1
+            assert sql.scalar<i64>("SELECT count(*) FROM parent", [])? == 2
+            assert sql.scalar<i64>("SELECT count(*) FROM child", [])? == 3
+            assert sql.scalar<i64>("SELECT count(*) FROM schema_migrations", [])? == 1
+            assert sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE name = 'mig_audit'", [])? == 0
+        }
+    }
+    provide { std.sys.Clock.Fixed, Memory } {
+        assert sql.migrate([init.clone()])? == 1
+        let m2 = sql.Migration { version: 2, name: "rebuild", up: "PRAGMA foreign_keys = OFF; ${rebuild_body}" }
+        // Budget 4 fails on verify right after OFF; budget 5 fails on the first body statement.
+        // External RelayDb sits outside QueryBudget; SlowLog sits inside and forwards restore.
+        for budget: u64 in 4..6 {
+            provide { RelayDb } {
+                provide { sql.QueryBudget(budget) } {
+                    provide { std.Log.Null, sql.SlowLog(0) } {
+                        assert err_of(try sql.migrate([init.clone(), m2.clone()])) == .Some(.Usage)
+                    }
+                }
+            }
+            assert Sqlite.pragma_i64("foreign_keys")? == 1
+            assert sql.scalar<i64>("SELECT count(*) FROM child", [])? == 3
+        }
+        // Enclosing InTx cannot toggle foreign_keys and fails Transaction without losing rows.
+        let in_tx_res = sql.tx_write({ mut t => migrate_in_tx(t.id(), [init.clone(), m2.clone()]) })?
+        assert err_of(in_tx_res) == .Some(.Transaction)
+        assert sql.scalar<i64>("SELECT count(*) FROM child", [])? == 3
+        assert Sqlite.pragma_i64("foreign_keys")? == 1
+        // Normal migration without PRAGMA foreign_keys still enforces foreign keys.
+        let normal_bad = sql.Migration { version: 2, name: "fk_on", up: "INSERT INTO child VALUES(99, 999)" }
+        assert err_of(try sql.migrate([init.clone(), normal_bad])) == .Some(.ForeignKeyViolation)
+        // Leading ON while already ON succeeds and keeps ON.
+        let keep_on = sql.Migration { version: 2, name: "keep_on", up: "PRAGMA foreign_keys = ON; INSERT INTO parent VALUES(3,'c')" }
+        assert sql.migrate([init.clone(), keep_on])? == 1
+        assert Sqlite.pragma_i64("foreign_keys")? == 1
+    }
+
+    // Prior OFF is preserved across OFF (even with trailing ON) and ON (success and rollback).
+    provide { std.sys.Clock.Fixed, Memory } {
+        Sqlite.pragma_exec("foreign_keys = OFF")?
+        // Inserting an orphan row confirms PRAGMA foreign_key_check is skipped when prior is OFF.
+        let m_off = sql.Migration { version: 2, name: "off", up: "PRAGMA foreign_keys = OFF; ${rebuild_body}; INSERT INTO child VALUES(88, 888); PRAGMA foreign_keys = ON" }
+        assert sql.migrate([init.clone(), m_off.clone()])? == 2
+        assert Sqlite.pragma_i64("foreign_keys")? == 0
+        let m_on_bad = sql.Migration { version: 3, name: "on_bad", up: "PRAGMA foreign_keys = ON; INSERT INTO child VALUES(99, 999)" }
+        assert err_of(try sql.migrate([init.clone(), m_off.clone(), m_on_bad])) == .Some(.ForeignKeyViolation)
+        assert Sqlite.pragma_i64("foreign_keys")? == 0
+        let m_on_ok = sql.Migration { version: 3, name: "on_ok", up: "PRAGMA foreign_keys = ON; INSERT INTO parent VALUES(3,'c')" }
+        assert sql.migrate([init.clone(), m_off, m_on_ok])? == 1
+        assert Sqlite.pragma_i64("foreign_keys")? == 0
+    }
+
+    // Pooled file-backed Open(readers: 2) reads prior state from the writer, not a WAL reader.
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = make_wal_test_dir("migrate-fk")?
+        defer remove_wal_test_dir(dir)
+        let db_path = std.path.join(dir, "migrate_fk.db")
+        provide { Open(db_path, .{}) } {
+            assert sql.migrate([init.clone()])? == 1
+        }
+        provide { Open(db_path, readers: 2) } {
+            if supports_wal_readers() {
+                assert sql.scalar<i64>("PRAGMA foreign_keys", [])? == 0
+                assert Sqlite.pragma_i64("foreign_keys")? == 1
+            }
+            let m_bad = sql.Migration { version: 2, name: "orphan", up: orphan_up }
+            assert err_of(try sql.migrate([init.clone(), m_bad])) == .Some(.ForeignKeyViolation)
+            assert Sqlite.pragma_i64("foreign_keys")? == 1
+            let m_ok = sql.Migration { version: 2, name: "rebuild", up: "PRAGMA foreign_keys = OFF; ${rebuild_body}" }
+            assert sql.migrate([init, m_ok])? == 1
+            assert sql.scalar<i64>("SELECT count(*) FROM child", [])? == 3
+            assert Sqlite.pragma_i64("foreign_keys")? == 1
+        }
+    }
+}
