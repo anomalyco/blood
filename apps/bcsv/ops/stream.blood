@@ -27,6 +27,7 @@ priv struct StreamState {
     bom_len: u64
     fast_rows: u64
     fast_bytes: u64
+    bytes_read: u64 = 0u64
     jkind: u8 = 0u8
     sink: ActiveSink
 }
@@ -205,18 +206,7 @@ priv fn plain_chunk_end(data: [u8], opts: csv.Options) -> u64 {
     let q = opts.quote
     if d == q || d == 10u8 || d == 13u8 || q == 10u8 || q == 13u8 { return 0u64 }
     let limit = if opts.max_fields_per_row < opts.max_field_bytes { opts.max_fields_per_row } else { opts.max_field_bytes }
-    if n > limit {
-        // One LF per half-limit tile guarantees every LF-terminated record spans
-        // at most two tiles (<= 2 * step - 1 bytes), matching pkg/csv's private bounded_end.
-        let step = limit / 2u64
-        if step < 64u64 { return 0u64 }
-        let at: u64 = 0u64
-        while n - at >= step {
-            let stop = at + step
-            if std.bytes.find_byte(data, at, stop, 10u8) == stop { return 0u64 }
-            at = stop
-        }
-    }
+    if n > limit { return 0u64 }
     if data[n - 1u64] == 10u8 { return n }
     let end = n
     while end >= 64u64 {
@@ -669,15 +659,27 @@ priv fn stream_step(mut st: StreamState, slice: [u8], mode: ReadMode) -> u64
     n
 }
 
+priv const PLAIN_WINDOW: u64 = 65536u64
+
 priv fn stream_feed_body(mut st: StreamState, slice: [u8]) needs { std.sys.Stdio } fails { BadUtf8, csv.Error, std.sys.IoError } {
     let rem: [u8] = slice
-    let try_fast: bool = slice.len >= 128u64 && st.o.comment is .None && st.reader.buffered_bytes() == 0u64 && !(st.sink is .Count { .. } || st.sink is .AwaitHeader(_) || st.sink is .Finished)
-    if try_fast {
-        st.jkind = 0u8
-        let done = stream_try_fast_plain(mut st, slice)?
-        if done == slice.len { return }
-        if done > 0u64 { rem = slice[done..slice.len]; st.jkind = 0u8 }
-    } else if st.jkind != 0u8 { st.jkind = 0u8 }
+    st.jkind = 0u8
+    // Keep each plain fast-path window within 64 KiB (default max_fields_per_row)
+    // while reads stay at IN_CHUNK; this reuses plain_chunk_end as-is and keeps
+    // filter/to-json per-window batch sizing bounded.
+    if st.o.comment is .None && st.reader.buffered_bytes() == 0u64 && !(st.sink is .Count { .. } || st.sink is .AwaitHeader(_) || st.sink is .Finished) {
+        while rem.len >= 128u64 {
+            let win = if rem.len > PLAIN_WINDOW { rem[0u64..PLAIN_WINDOW] } else { rem }
+            let done = stream_try_fast_plain(mut st, win)?
+            if done == 0u64 {
+                if win.len < rem.len { st.jkind = 0u8 }
+                break
+            }
+            rem = rem[done..rem.len]
+            st.jkind = 0u8
+            if rem.len == 0u64 { return }
+        }
+    }
     // Wide keys or repeated columns can expand one chunk to gigabytes.
     // Check output between records in that case.
     let wide = match st.sink {
@@ -959,9 +961,11 @@ priv fn reduce_file(fd: std.os.Fd, mut st: StreamState) -> bool needs { std.sys.
     reduce_file_at(fd, .None, mut st)
 }
 
-/// Reduce the unread tail of regular file `fd` across worker stripes. When
-/// `stdin_base` is `.Some(off)`, `st` started at POSIX offset `off`, sidecar
-/// indexes are skipped, and `fd` is seeked to `meta.len` before commit.
+/// Reduce the unread tail of regular file `fd` across worker stripes. Verifies
+/// `fd`'s cursor equals `base_off + st.bytes_read` before starting the pool and
+/// seeks `fd` to `meta.len` before commit so shared open file descriptions
+/// (redirected fd 0, macOS `/dev/stdin` and `/dev/fd/N`) never double-count or
+/// stop short of EOF. Sidecar indexes are skipped when `stdin_base` is `.Some`.
 priv fn reduce_file_at(fd: std.os.Fd, stdin_base: Option<u64>, mut st: StreamState) -> bool needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc } {
     let meta = std.sys.Fs.stat_fd(fd) ?? return false
     let base_off = stdin_base ?? 0u64
@@ -976,8 +980,14 @@ priv fn reduce_file_at(fd: std.os.Fd, stdin_base: Option<u64>, mut st: StreamSta
         .Stats { stats, cols } => (cols, Cmd.Stats, stats.target, Summary { rows: 0, values: stats_snapshot(stats) }),
         _ => return false,
     }
-    let jobs = if st.o.auto_jobs {
+    if st.o.auto_jobs {
         if total_len < AUTO_JOBS_MIN_BYTES || rem < 2u64 * auto_stripe_bytes(cmd) { return false }
+    } else if st.o.jobs < 2u64 || rem < st.o.jobs * MIN_PARALLEL_STRIPE {
+        return false
+    }
+    let cur = fd.lseek(0i64, std.os.SEEK_CUR) ?? return false
+    if cur < base_off || cur - base_off != st.bytes_read { return false }
+    let jobs = if st.o.auto_jobs {
         let cpus = std.os.cpu_count()
         if cpus < 2u64 { return false }
         choose_auto_jobs(cmd, total_len, rem, cpus, std.tasks.Tasks.width())
@@ -997,11 +1007,9 @@ priv fn reduce_file_at(fd: std.os.Fd, stdin_base: Option<u64>, mut st: StreamSta
     if !reduce_stripes(raw, slots.view_of(), meta.len, st.opts, cmd, target, mut total) { return false }
     let after = std.sys.Fs.stat_fd(fd) ?? return false
     if after != meta { return false }
-    if stdin_base is .Some(_) {
-        let _ = fd.lseek(meta.len.to_i64(), std.os.SEEK_SET) ?? return false
-    }
-    // Commit only after every stripe, the final file stamp, and any stdin EOF
-    // seek agree. On failure the serial reader still owns its pre-split state.
+    let _ = fd.lseek(meta.len.to_i64(), std.os.SEEK_SET) ?? return false
+    // Commit only after every stripe, the final file stamp, and the EOF seek
+    // agree. On failure the serial reader still owns its pre-split state.
     st.sink = if cmd is .Count {
         .Count { rows: total.rows, cols: width }
     } else {
