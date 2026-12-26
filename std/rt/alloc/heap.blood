@@ -1,0 +1,728 @@
+/// `Global` once-init, type-stable `ThreadHeap` directory (no `idle_pool` list),
+/// `drain_delayed`, `LIVE/REAPING -> IDLE` `SeqCst` handshake, eager `try_reap_idle`,
+/// `thread_idle`, `thread_exit`, POSIX TLS destructor, and `trim`.
+namespace std.rt.alloc
+
+priv const HEAP_CHUNK_BYTES: u64 = 16_384
+priv const IDLE_REAP_STRIDE_MASK: u64 = 8191
+priv const IDLE_REAP_EXT_STRIDE_MASK: u64 = 255
+priv const IDLE_REAP_LARGE_EXT_BYTES: u64 = 262_144
+priv const IDLE_REAP_PARTIAL_KEEP: u64 = 1_048_576
+priv const HEAP_ADOPT_NONEMPTY_AT: u64 = 64
+
+/// Returns the initialized `Global*`, or `0` if not yet initialized.
+@inline(always)
+@overflow(wrap)
+priv fn global_peek() -> u64 {
+    let st = std.rt.atomic_load_at<u32>(root_slot(ROOT_ALLOC_STATE), std.sync.Ordering.Acquire)
+    if (st & INIT_TAG_MASK) == INIT_READY {
+        std.rt.atomic_load_at<u64>(root_slot(ROOT_ALLOC_GLOBAL), std.sync.Ordering.Acquire)
+    } else {
+        0
+    }
+}
+
+/// Lazily initializes `Global` once per process using a PID-tagged latch (so a
+/// child forked mid-init before `pthread_atfork` installs sweeps the stale `BUSY`).
+@cold
+@overflow(wrap)
+priv fn global_ensure() -> u64 {
+    let st_at = root_slot(ROOT_ALLOC_STATE)
+    let cur0 = std.rt.atomic_load_at<u32>(st_at, std.sync.Ordering.Acquire)
+    if (cur0 & INIT_TAG_MASK) == INIT_READY {
+        return std.rt.atomic_load_at<u64>(root_slot(ROOT_ALLOC_GLOBAL), std.sync.Ordering.Acquire)
+    }
+    // Register `pthread_atfork` outside `INIT_BUSY`.
+    ensure_atfork_registered()
+    let spins: u64 = 0
+    loop {
+        let cur = std.rt.atomic_load_at<u32>(st_at, std.sync.Ordering.Acquire)
+        let tag = cur & INIT_TAG_MASK
+        if tag == INIT_READY {
+            return std.rt.atomic_load_at<u64>(root_slot(ROOT_ALLOC_GLOBAL), std.sync.Ordering.Acquire)
+        }
+        let pid = os_pid_29()
+        if tag == INIT_UNINIT || (tag == INIT_BUSY && pid != 0 && untag_pid(cur) != pid) {
+            let busy = tag_pid(INIT_BUSY, pid)
+            let (_, won) = std.rt.atomic_cas_at<u32>(
+                st_at, cur, busy, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+            )
+            if !won {
+                continue
+            }
+            let pg = os_page_size_query()
+            let g_len = if pg > GLOBAL_MIN_SIZE { pg } else { GLOBAL_MIN_SIZE }
+            let g = os_alloc_raw(g_len)
+            if g == 0 {
+                std.rt.atomic_store_at<u32>(st_at, INIT_UNINIT, std.sync.Ordering.Release)
+                std.rt.wake_all_u32_raw(st_at)
+                return 0
+            }
+            let pg_shift = std.u64.trailing_zeros(pg).to_u32()
+            let strict = if os_probe_strict_overcommit() { 1u32 } else { 0u32 }
+            let root_seed = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_PROCESS_SEED), std.sync.Ordering.Relaxed)
+            let raw_seed = mix64(g ^ root_seed ^ std.rt.monotonic_ns() ^ 0x9E37_79B9_7F4A_7C15)
+            let seed = if raw_seed == 0 { 0xA5A5_5A5A_1357_2468 } else { raw_seed }
+            let empty_pg = g + G_EMPTY_PAGE_OFF
+
+            std.rt.cell_store_at<u64>(g + G_OS_PAGE_SIZE, pg)
+            std.rt.cell_store_at<u32>(g + G_OS_PAGE_SHIFT, pg_shift)
+            std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, strict, std.sync.Ordering.Relaxed)
+            std.rt.cell_store_at<u64>(g + G_SEED, seed)
+            std.rt.cell_store_at<u64>(g + G_EMPTY_PAGE, empty_pg)
+            std.rt.cell_store_at<u64>(empty_pg + SD_FREE, 0)
+            std.rt.cell_store_at<u8>(empty_pg + SD_FLAGS, PAGE_FLAG_NOT_SMALL)
+            std.rt.atomic_store_at<u8>(empty_pg + SD_KIND, SLICE_KIND_FREE, std.sync.Ordering.Relaxed)
+
+            let (key, key_ok) = os_tls_key_create()
+            if key_ok {
+                std.rt.cell_store_at<u64>(g + G_TLS_KEY, key)
+                std.rt.atomic_store_at<u32>(g + G_TLS_KEY_READY, 1, std.sync.Ordering.Release)
+            }
+
+            stat_add(g, G_STAT_MAPPED, g_len)
+            stat_add(g, G_STAT_COMMITTED, g_len)
+
+            std.rt.atomic_store_at<u64>(root_slot(ROOT_ALLOC_GLOBAL), g, std.sync.Ordering.Release)
+            std.rt.atomic_store_at<u32>(st_at, INIT_READY, std.sync.Ordering.Release)
+            std.rt.wake_all_u32_raw(st_at)
+            return g
+        }
+        spins = raw_spin_or_park(st_at, cur, spins)
+    }
+}
+
+/// Initializes a freshly zeroed 4,096 B `ThreadHeap` in `HEAP_LIVE` state (`has_owner = 0`).
+@overflow(wrap)
+priv fn heap_init_fresh(g: u64, h: u64, idx: u32) {
+    let empty_pg = std.rt.cell_load_at<u64>(g + G_EMPTY_PAGE)
+    let seed = std.rt.cell_load_at<u64>(g + G_SEED)
+    std.rt.atomic_store_at<u64>(h + HEAP_DELAYED_FREE, 0, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u32>(h + HEAP_HAS_OWNER, 0, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u32>(h + HEAP_STATE, HEAP_LIVE, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(h + HEAP_IDLE_FREES, 0, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(h + HEAP_IDLE_LIVE_HINT, std.u64.MAX, std.sync.Ordering.Relaxed)
+    std.rt.cell_store_at<u64>(h + HEAP_OWNER_OS_TID, 0)
+    std.rt.cell_store_at<u32>(h + HEAP_IDX, idx)
+    std.rt.atomic_store_at<u32>(h + HEAP_SLICE_LOCK, 0, std.sync.Ordering.Relaxed)
+    std.rt.cell_store_at<u64>(h + HEAP_RETAIN_CAP, RETAIN_CAP_MIN)
+    std.rt.cell_store_at<u64>(h + HEAP_SEED, seed)
+    std.rt.cell_store_at<u64>(h + HEAP_GLOBAL_PTR, g)
+    std.rt.cell_store_at<u64>(h + HEAP_EMPTY_PAGE, empty_pg)
+    let i: u64 = 0
+    while i < DIRECT_LEN {
+        std.rt.cell_store_at<u64>(h + HEAP_PAGES_DIRECT + (i << 3), empty_pg)
+        i += 1
+    }
+}
+
+/// Stores `h` at `heap_dir[idx]` with `Release` (caller holds `Global.glock`).
+@overflow(wrap)
+priv fn heap_dir_put_locked(g: u64, idx: u64, h: u64) -> bool {
+    if idx < HEAP_DIR_INLINE_CAP {
+        std.rt.atomic_store_at<u64>(g + G_HEAP_DIR_INLINE + (idx << 3), h, std.sync.Ordering.Release)
+        return true
+    }
+    let ext_idx = idx - HEAP_DIR_INLINE_CAP
+    let l1_i = ext_idx >> 9
+    let l2_i = ext_idx & 511
+    if l1_i >= HEAP_DIR_EXT_L1 {
+        return false
+    }
+    let l1 = std.rt.atomic_load_at<u64>(g + G_HEAP_DIR_EXT, std.sync.Ordering.Relaxed)
+    if l1 == 0 {
+        let pg = std.rt.cell_load_at<u64>(g + G_OS_PAGE_SIZE)
+        let sz = if pg > 4096 { pg } else { 4096 }
+        l1 = os_alloc_raw(sz)
+        if l1 == 0 { return false }
+        stat_add(g, G_STAT_MAPPED, sz)
+        stat_add(g, G_STAT_COMMITTED, sz)
+        std.rt.atomic_store_at<u64>(g + G_HEAP_DIR_EXT, l1, std.sync.Ordering.Release)
+    }
+    let l2 = std.rt.atomic_load_at<u64>(l1 + (l1_i << 3), std.sync.Ordering.Relaxed)
+    if l2 == 0 {
+        let pg = std.rt.cell_load_at<u64>(g + G_OS_PAGE_SIZE)
+        let sz = if pg > 4096 { pg } else { 4096 }
+        l2 = os_alloc_raw(sz)
+        if l2 == 0 { return false }
+        stat_add(g, G_STAT_MAPPED, sz)
+        stat_add(g, G_STAT_COMMITTED, sz)
+        std.rt.atomic_store_at<u64>(l1 + (l1_i << 3), l2, std.sync.Ordering.Release)
+    }
+    std.rt.atomic_store_at<u64>(l2 + (l2_i << 3), h, std.sync.Ordering.Release)
+    true
+}
+
+@overflow(wrap)
+priv fn idle_count_dec(g: u64) {
+    loop {
+        let cur = std.rt.atomic_load_at<u32>(g + G_IDLE_COUNT, std.sync.Ordering.Relaxed)
+        if cur == 0 { return }
+        let (_, ok) = std.rt.atomic_cas_at<u32>(
+            g + G_IDLE_COUNT, cur, cur - 1,
+            std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed,
+        )
+        if ok { return }
+    }
+}
+
+/// Reports whether the calling thread should arm its TLS fast path.
+@inline
+@overflow(wrap)
+priv fn should_arm_tls(g: u64) -> bool {
+    let tf = std.rt.tls_get(TLS_ALLOC_FLAGS)
+    if (tf & (TLS_FLAG_HOST_DISARMED | TLS_FLAG_EXITING)) != 0 {
+        return false
+    }
+    std.rt.atomic_load_at<u32>(g + G_SCRUB_MODE, std.sync.Ordering.Acquire) == 0
+}
+
+/// Scans `heap_dir` (starting at `G_IDLE_HINT`) to adopt one `IDLE` heap.
+/// When `empty_only` is true, skips heaps that still hold live blocks
+/// (`HEAP_IDLE_LIVE_HINT != u64.MAX`) so exited producers remain `IDLE` for
+/// eager `try_reap_idle` and cross-thread `trim()`. Caller holds `fork_read_enter`.
+@cold
+@overflow(wrap)
+priv fn heap_try_adopt_idle(g: u64, empty_only: bool) -> u64 {
+    if std.rt.atomic_load_at<u32>(g + G_IDLE_COUNT, std.sync.Ordering.Acquire) == 0 {
+        return 0
+    }
+    let count = std.rt.atomic_load_at<u32>(g + G_HEAP_COUNT, std.sync.Ordering.Acquire).to_u64()
+    let hint = std.rt.atomic_load_at<u32>(g + G_IDLE_HINT, std.sync.Ordering.Relaxed).to_u64()
+    let start = if count > 0 && hint < count { hint } else { 0 }
+    let idx = start
+    let step: u64 = 0
+    while step < count {
+        let h = heap_dir_get_raw(g, idx)
+        if h != 0
+            && std.rt.atomic_load_at<u32>(h + HEAP_STATE, std.sync.Ordering.Relaxed) == HEAP_IDLE
+            && (!empty_only || std.rt.atomic_load_at<u64>(h + HEAP_IDLE_LIVE_HINT, std.sync.Ordering.Relaxed) == std.u64.MAX)
+        {
+            let (_, won) = std.rt.atomic_cas_at<u32>(
+                h + HEAP_STATE, HEAP_IDLE, HEAP_LIVE,
+                std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed,
+            )
+            if won {
+                idle_count_dec(g)
+                return h
+            }
+        }
+        idx += 1
+        if idx == count {
+            idx = 0
+        }
+        step += 1
+    }
+    0
+}
+
+/// Attaches the calling thread to an existing `IDLE` heap or a brand-new `ThreadHeap`.
+@cold
+@overflow(wrap)
+priv fn heap_attach() -> u64 {
+    let existing = std.rt.tls_get(TLS_REAL_HEAP)
+    if existing != 0 {
+        return existing
+    }
+    let g = global_ensure()
+    if g == 0 {
+        return 0
+    }
+    let self_tid = os_self_tid()
+    let chosen: u64 = 0
+
+    // 1. Try adopting an `IDLE` heap (no `idle_pool` linked list: scan `heap_dir`).
+    //    Prefer completely empty `IDLE` heaps so exited producers with live blocks stay
+    //    `IDLE` for eager `try_reap_idle` and cross-thread `trim()`; adopt non-empty
+    //    `IDLE` heaps once `heap_count >= HEAP_ADOPT_NONEMPTY_AT` to bound heap growth.
+    let fh = fork_read_enter(g)
+    chosen = heap_try_adopt_idle(g, true)
+    let tried_nonempty = false
+    if chosen == 0 && std.rt.atomic_load_at<u32>(g + G_HEAP_COUNT, std.sync.Ordering.Relaxed).to_u64() >= HEAP_ADOPT_NONEMPTY_AT {
+        chosen = heap_try_adopt_idle(g, false)
+        tried_nonempty = true
+    }
+
+    // 2. Otherwise allocate a fresh type-stable `ThreadHeap` under `glock`.
+    if chosen == 0 {
+        raw_lock_acquire(g + G_LOCK)
+        let idx = std.rt.atomic_load_at<u32>(g + G_HEAP_COUNT, std.sync.Ordering.Relaxed).to_u64()
+        if idx < HEAP_DIR_MAX {
+            let h: u64 = 0
+            let from_heap0 = false
+            if std.rt.cell_load_at<u32>(g + G_HEAP0_USED) == 0 {
+                std.rt.cell_store_at<u32>(g + G_HEAP0_USED, 1)
+                h = g + G_HEAP0_OFF
+                from_heap0 = true
+            } else {
+                let cur = std.rt.cell_load_at<u64>(g + G_HEAP_CHUNK_CUR)
+                let end = std.rt.cell_load_at<u64>(g + G_HEAP_CHUNK_END)
+                if cur != 0 && end - cur >= HEAP_SIZE {
+                    std.rt.cell_store_at<u64>(g + G_HEAP_CHUNK_CUR, cur + HEAP_SIZE)
+                    h = cur
+                } else {
+                    let pg = std.rt.cell_load_at<u64>(g + G_OS_PAGE_SIZE)
+                    let csz = if pg > HEAP_CHUNK_BYTES { pg } else { HEAP_CHUNK_BYTES }
+                    let mem = os_alloc_raw(csz)
+                    if mem != 0 {
+                        stat_add(g, G_STAT_MAPPED, csz)
+                        stat_add(g, G_STAT_COMMITTED, csz)
+                        std.rt.cell_store_at<u64>(g + G_HEAP_CHUNK_CUR, mem + HEAP_SIZE)
+                        std.rt.cell_store_at<u64>(g + G_HEAP_CHUNK_END, mem + csz)
+                        h = mem
+                    }
+                }
+            }
+            if h != 0 {
+                heap_init_fresh(g, h, idx.to_u32())
+                // Publish `heap_dir[idx]` BEFORE `heap_count++` (fork-safe!).
+                if heap_dir_put_locked(g, idx, h) {
+                    std.rt.atomic_store_at<u32>(g + G_HEAP_COUNT, (idx + 1).to_u32(), std.sync.Ordering.SeqCst)
+                    chosen = h
+                } else {
+                    // Roll back the bump slot so a failed directory extension does not leak 4 KiB.
+                    fill_bytes(h, HEAP_SIZE, 0)
+                    if from_heap0 {
+                        std.rt.cell_store_at<u32>(g + G_HEAP0_USED, 0)
+                    } else {
+                        std.rt.cell_store_at<u64>(g + G_HEAP_CHUNK_CUR, h)
+                    }
+                }
+            }
+        }
+        raw_lock_release(g + G_LOCK)
+    }
+    // 3. On OOM when below `HEAP_ADOPT_NONEMPTY_AT`, fall back to any non-empty `IDLE` heap.
+    if chosen == 0 && !tried_nonempty {
+        chosen = heap_try_adopt_idle(g, false)
+    }
+    fork_read_exit(g, fh)
+
+    if chosen == 0 {
+        return 0
+    }
+
+    // Store `owner_os_tid` BEFORE publishing `has_owner = 1` (fork-safe vs `pthread_t` reuse).
+    std.rt.cell_store_at<u64>(chosen + HEAP_OWNER_OS_TID, self_tid)
+    std.rt.atomic_store_at<u64>(chosen + HEAP_IDLE_FREES, 0, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(chosen + HEAP_IDLE_LIVE_HINT, std.u64.MAX, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u32>(chosen + HEAP_HAS_OWNER, 1, std.sync.Ordering.Release)
+
+    // Clear any stale `EXITING` bit on re-attach after `thread_exit`.
+    let tf = std.rt.tls_get(TLS_ALLOC_FLAGS) & bit_not64(TLS_FLAG_EXITING)
+    std.rt.tls_set(TLS_ALLOC_FLAGS, tf)
+    std.rt.tls_set(TLS_REAL_HEAP, chosen)
+    std.rt.tls_set(TLS_TRIM_EPOCH, std.rt.atomic_load_at<u64>(g + G_TRIM_EPOCH, std.sync.Ordering.Acquire))
+
+    if std.rt.atomic_load_at<u32>(g + G_TLS_KEY_READY, std.sync.Ordering.Acquire) == 1 {
+        os_tls_key_set(std.rt.cell_load_at<u64>(g + G_TLS_KEY), chosen)
+    }
+
+    // Drain any remote frees that arrived while `chosen` was `IDLE`.
+    let _ = heap_drain_delayed(chosen)
+    if should_arm_tls(g) {
+        tls_arm_heap(chosen)
+    } else {
+        tls_disarm()
+    }
+    chosen
+}
+
+/// Pushes `blk` onto `h.thread_delayed_free` with `SeqCst` (pairs with `heap_finish_to_idle`).
+@overflow(wrap)
+priv fn heap_push_delayed(h: u64, blk: u64) {
+    let g = if std.os.target_os() == 1 { std.rt.cell_load_at<u64>(h + HEAP_GLOBAL_PTR) } else { 0 }
+    let fh = fork_read_enter(g)
+    let at = h + HEAP_DELAYED_FREE
+    let old = std.rt.atomic_load_at<u64>(at, std.sync.Ordering.Relaxed)
+    loop {
+        std.rt.cell_store_at<u64>(blk, old)
+        let (cur, ok) = std.rt.atomic_cas_at<u64>(
+            at, old, blk,
+            std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed,
+        )
+        if ok {
+            fork_read_exit(g, fh)
+            return
+        }
+        old = cur
+    }
+}
+
+/// Saturating atomic subtraction on `h.idle_frees` (never blind-zeroes!).
+@overflow(wrap)
+priv fn idle_frees_sub_sat(h: u64, delta: u64) {
+    if delta == 0 {
+        return
+    }
+    let at = h + HEAP_IDLE_FREES
+    loop {
+        let cur = std.rt.atomic_load_at<u64>(at, std.sync.Ordering.Relaxed)
+        if cur == 0 { return }
+        let next = if cur > delta { cur - delta } else { 0 }
+        let (_, ok) = std.rt.atomic_cas_at<u64>(
+            at, cur, next, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed,
+        )
+        if ok { return }
+    }
+}
+
+/// Called by a remote freer strictly AFTER its publishing CAS succeeds (touches
+/// ONLY type-stable `h`, never `blk`/`page`/`seg`).
+priv fn heap_notify_remote_free(h: u64, was_delayed_push: bool, is_extent: bool) {
+    heap_notify_remote_free_sized(h, was_delayed_push, is_extent, false)
+}
+
+@overflow(wrap)
+priv fn heap_notify_remote_free_sized(h: u64, was_delayed_push: bool, is_extent: bool, is_large: bool) {
+    let st = if was_delayed_push {
+        std.rt.atomic_load_at<u32>(h + HEAP_STATE, std.sync.Ordering.SeqCst)
+    } else {
+        std.rt.atomic_load_at<u32>(h + HEAP_STATE, std.sync.Ordering.Relaxed)
+    }
+    if st != HEAP_IDLE && st != HEAP_REAPING {
+        return
+    }
+    let prev = std.rt.atomic_fetch_add_at<u64>(h + HEAP_IDLE_FREES, 1, std.sync.Ordering.AcqRel)
+    let cur = prev + 1
+    let hint = std.rt.atomic_load_at<u64>(h + HEAP_IDLE_LIVE_HINT, std.sync.Ordering.Acquire)
+    if is_large
+        || cur >= hint
+        || (cur & IDLE_REAP_STRIDE_MASK) == 0
+        || (is_extent && (cur & IDLE_REAP_EXT_STRIDE_MASK) == 0)
+        || (was_delayed_push && hint <= 64)
+    {
+        let _ = try_reap_idle(h, true)
+    }
+}
+
+/// Drains `h.thread_delayed_free` (both Tier 1 unique `DF_DELAYED` triggers and
+/// Tier 2 remote extent frees). Caller holds exclusive `LIVE` or `REAPING` on `h`.
+/// Returns total blocks (triggers + spliced `xthread_free` + extents) drained.
+@overflow(wrap)
+priv fn heap_drain_delayed(h: u64) -> u64 {
+    if std.rt.atomic_load_at<u64>(h + HEAP_DELAYED_FREE, std.sync.Ordering.Relaxed) == 0 {
+        return 0
+    }
+    let list = std.rt.atomic_swap_at<u64>(h + HEAP_DELAYED_FREE, 0, std.sync.Ordering.Acquire)
+    let drained: u64 = 0
+    let blk = list
+    while blk != 0 {
+        // Save successor BEFORE any operation that may release `page` or `seg`!
+        let next = std.rt.cell_load_at<u64>(blk)
+        let seg = blk & SEG_MASK
+        let slice_idx = (blk & SEG_OFF_MASK) >> SLICE_SHIFT
+        let desc = slice_desc_at(seg, slice_idx)
+        let kind = std.rt.atomic_load_at<u8>(desc + SD_KIND, std.sync.Ordering.Relaxed)
+        if kind == SLICE_KIND_EXTENT {
+            extent_free_local(h, seg, blk, 0, false)
+            drained += 1
+        } else if kind == SLICE_KIND_SMALL {
+            // `blk` is the UNIQUE trigger that transitioned `xthread_free` `0 -> 1`.
+            // Atomically swap `xthread_free` to `(0, DF_NO_DELAYED)` and drain its list.
+            let old_xt = std.rt.atomic_swap_at<u64>(desc + SD_XTHREAD_FREE, DF_NO_DELAYED, std.sync.Ordering.AcqRel)
+            let xt_head = old_xt & DF_PTR_MASK
+            if xt_head != 0 {
+                drained += page_splice_remote_list(desc, xt_head)
+            }
+            // Free the trigger block itself (may move from `BIN_FULL` or release `desc`).
+            let lf = std.rt.cell_load_at<u64>(desc + SD_LOCAL_FREE)
+            std.rt.cell_store_at<u64>(blk, lf)
+            std.rt.cell_store_at<u64>(desc + SD_LOCAL_FREE, blk)
+            let used = std.rt.cell_load_at<u32>(desc + SD_USED) - 1
+            std.rt.cell_store_at<u32>(desc + SD_USED, used)
+            drained += 1
+            if used == 0 {
+                page_release(h, seg, desc)
+            } else if (std.rt.cell_load_at<u8>(desc + SD_FLAGS) & PAGE_FLAG_IN_FULL) != 0 {
+                page_return_from_full(h, desc)
+            }
+        }
+        blk = next
+    }
+    drained
+}
+
+/// Collects every Tier 1 page of `h` (releasing empty ones). When `rearm_idle` is
+/// `true`, loops `page_rearm_delayed` on every surviving page so each ends in
+/// `DF_USE_DELAYED` (empty `xthread_free`) or `DF_DELAYED`.
+/// Returns `(drained_remote_blocks, surviving_live_small_blocks)`.
+@overflow(wrap)
+priv fn heap_collect_all_pages(h: u64, rearm_idle: bool) -> (u64, u64) {
+    let drained: u64 = 0
+    let live_small: u64 = 0
+    let b: u64 = 0
+    while b < NUM_BINS {
+        let page = std.rt.cell_load_at<u64>(bin_first_addr(h, b))
+        while page != 0 {
+            let next = std.rt.cell_load_at<u64>(page + SD_NEXT)
+            let seg = page & SEG_MASK
+            drained += page_collect(page, !rearm_idle)
+            if rearm_idle {
+                loop {
+                    if std.rt.cell_load_at<u32>(page + SD_USED) == 0 {
+                        break
+                    }
+                    let (armed, d) = page_rearm_delayed(page)
+                    drained += d
+                    if armed {
+                        break
+                    }
+                }
+            }
+            let used = std.rt.cell_load_at<u32>(page + SD_USED).to_u64()
+            if used == 0 {
+                page_release_ex(h, seg, page, false)
+            } else {
+                live_small += used
+                if b == BIN_FULL {
+                    let has_free = std.rt.cell_load_at<u64>(page + SD_FREE) != 0
+                        || std.rt.cell_load_at<u64>(page + SD_LOCAL_FREE) != 0
+                    if has_free {
+                        let pbin = std.rt.cell_load_at<u8>(page + SD_BIN).to_u64()
+                        page_queue_remove(h, BIN_FULL, page)
+                        std.rt.cell_store_at<u8>(page + SD_FLAGS, 0)
+                        page_queue_push_back(h, pbin, page)
+                    }
+                }
+            }
+            page = next
+        }
+        b += 1
+    }
+    (drained, live_small)
+}
+
+/// Completes a `LIVE` or `REAPING` heap transition to `HEAP_IDLE` using the
+/// `SeqCst` Dekker handshake against `heap_push_delayed`. Returns bytes released.
+@overflow(wrap)
+priv fn heap_finish_to_idle(h: u64, allow_cache: bool, from_live: bool) -> u64 {
+    let g = std.rt.cell_load_at<u64>(h + HEAP_GLOBAL_PTR)
+    let released: u64 = 0
+    // Clear `has_owner` BEFORE publishing `IDLE` (prevents `pthread_t` reuse match on fork).
+    std.rt.atomic_store_at<u32>(h + HEAP_HAS_OWNER, 0, std.sync.Ordering.Release)
+    if from_live {
+        std.rt.atomic_store_at<u64>(h + HEAP_IDLE_FREES, 0, std.sync.Ordering.Relaxed)
+        // Enter `REAPING` before draining so racing remote freers count into `idle_frees`.
+        std.rt.atomic_store_at<u32>(h + HEAP_STATE, HEAP_REAPING, std.sync.Ordering.SeqCst)
+    }
+    let counted_idle = !from_live
+    loop {
+        // Snapshot `idle_frees` BEFORE draining: every increment happens strictly after
+        // its block was published (AcqRel), so all `snap` blocks are drained below (or
+        // by an earlier reap). Subtracting `snap` clears late increments without erasing
+        // increments that arrive concurrently after this snapshot.
+        let snap = std.rt.atomic_load_at<u64>(h + HEAP_IDLE_FREES, std.sync.Ordering.Acquire)
+        let _ = heap_drain_delayed(h)
+        let (_, live_small) = heap_collect_all_pages(h, true)
+        idle_frees_sub_sat(h, snap)
+        let live_ext = std.rt.cell_load_at<u64>(h + HEAP_LIVE_EXTENTS)
+        let live_total = live_small + live_ext
+        // During an intermediate eager reap (still live blocks, not trim/exit),
+        // retire all empty segments immediately and batch partial-segment purges
+        // above `IDLE_REAP_PARTIAL_KEEP` so segments about to drain completely avoid
+        // 1-slice madvise storms while exited heaps with survivors still release freed slices.
+        let purge_target = if !from_live && allow_cache && live_total > 0 {
+            IDLE_REAP_PARTIAL_KEEP
+        } else {
+            0
+        }
+        released += heap_release_empty_and_purge_to(h, allow_cache, purge_target, 0)
+        let hint = if live_total == 0 { std.u64.MAX } else { live_total }
+        std.rt.atomic_store_at<u64>(h + HEAP_IDLE_LIVE_HINT, hint, std.sync.Ordering.Release)
+
+        let fh = fork_read_enter(g)
+        if !counted_idle {
+            counted_idle = true
+            let idx = std.rt.cell_load_at<u32>(h + HEAP_IDX)
+            let _ = std.rt.atomic_fetch_add_at<u32>(g + G_IDLE_COUNT, 1, std.sync.Ordering.Release)
+            std.rt.atomic_store_at<u32>(g + G_IDLE_HINT, idx, std.sync.Ordering.Relaxed)
+        }
+        std.rt.atomic_store_at<u32>(h + HEAP_STATE, HEAP_IDLE, std.sync.Ordering.SeqCst)
+        if std.rt.atomic_load_at<u64>(h + HEAP_DELAYED_FREE, std.sync.Ordering.SeqCst) == 0 {
+            fork_read_exit(g, fh)
+            break
+        }
+        let (_, won) = std.rt.atomic_cas_at<u32>(
+            h + HEAP_STATE, HEAP_IDLE, HEAP_REAPING,
+            std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed,
+        )
+        fork_read_exit(g, fh)
+        if !won {
+            // Another thread adopted (`LIVE`) or is reaping (`REAPING`) `h`.
+            break
+        }
+    }
+    released
+}
+
+/// Attempts to claim `h` (`IDLE -> REAPING`), drain and release its empty memory,
+/// and return it to `IDLE`. Never touches the caller's `TLS_SMALL_PAGES`.
+@overflow(wrap)
+priv fn try_reap_idle(h: u64, allow_cache: bool) -> u64 {
+    let g = if std.os.target_os() == 1 { std.rt.cell_load_at<u64>(h + HEAP_GLOBAL_PTR) } else { 0 }
+    let fh = fork_read_enter(g)
+    let (_, won) = std.rt.atomic_cas_at<u32>(
+        h + HEAP_STATE, HEAP_IDLE, HEAP_REAPING,
+        std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed,
+    )
+    fork_read_exit(g, fh)
+    if !won {
+        return 0
+    }
+    heap_finish_to_idle(h, allow_cache, false)
+}
+
+/// Opportunistically reaps one `IDLE` heap that has pending delayed/remote frees.
+@overflow(wrap)
+priv fn reap_one_idle_heap(g: u64) -> u64 {
+    let count = std.rt.atomic_load_at<u32>(g + G_HEAP_COUNT, std.sync.Ordering.Acquire).to_u64()
+    let i: u64 = 0
+    while i < count {
+        let h = heap_dir_get_raw(g, i)
+        if h != 0 && std.rt.atomic_load_at<u32>(h + HEAP_STATE, std.sync.Ordering.Relaxed) == HEAP_IDLE {
+            let has_work = std.rt.atomic_load_at<u64>(h + HEAP_DELAYED_FREE, std.sync.Ordering.Relaxed) != 0
+                || std.rt.atomic_load_at<u64>(h + HEAP_IDLE_FREES, std.sync.Ordering.Relaxed) != 0
+            if has_work {
+                let r = try_reap_idle(h, true)
+                if r > 0 {
+                    return r
+                }
+            }
+        }
+        i += 1
+    }
+    0
+}
+
+/// Checks `Global.trim_epoch` on slow paths for cooperative self-trim.
+@overflow(wrap)
+priv fn heap_check_trim_epoch(h: u64) {
+    let g = std.rt.cell_load_at<u64>(h + HEAP_GLOBAL_PTR)
+    let ep = std.rt.atomic_load_at<u64>(g + G_TRIM_EPOCH, std.sync.Ordering.Acquire)
+    if ep != std.rt.tls_get(TLS_TRIM_EPOCH) {
+        std.rt.tls_set(TLS_TRIM_EPOCH, ep)
+        let _ = heap_drain_delayed(h)
+        let _ = heap_collect_all_pages(h, false)
+        let _ = heap_release_empty_and_purge(h, false)
+    }
+}
+
+/// Lightweight quiesce before a persistent worker briefly parks between tasks.
+/// Honors a pending `trim_epoch`, drains `thread_delayed_free` when non-empty,
+/// and runs quiet-window retention decay without purging warm slices or
+/// resetting `retain_cap`. Call `thread_idle()` for an immediate full purge or
+/// `thread_exit()` when retiring the thread.
+@overflow(wrap)
+pub fn thread_park() {
+    let h = std.rt.tls_get(TLS_REAL_HEAP)
+    if h == 0 {
+        return
+    }
+    heap_check_trim_epoch(h)
+    if std.rt.atomic_load_at<u64>(h + HEAP_DELAYED_FREE, std.sync.Ordering.Relaxed) != 0 {
+        let _ = heap_drain_delayed(h)
+    }
+    heap_maybe_decay_slow(h)
+}
+
+/// Drains and purges the calling thread's heap before going idle (keeps heap attached).
+@overflow(wrap)
+pub fn thread_idle() {
+    let h = std.rt.tls_get(TLS_REAL_HEAP)
+    if h == 0 {
+        return
+    }
+    let _ = heap_drain_delayed(h)
+    let _ = heap_collect_all_pages(h, false)
+    let _ = heap_release_empty_and_purge(h, true)
+}
+
+/// Detaches the calling thread's heap, flushes `SCRUB` quarantine, drains/purges
+/// all empty pages and segments, and transitions the heap to `IDLE`.
+/// Safe to call repeatedly or on an unattached thread; later calls re-attach cleanly.
+@overflow(wrap)
+pub fn thread_exit() {
+    let h = std.rt.tls_get(TLS_REAL_HEAP)
+    if h == 0 {
+        tls_disarm()
+        return
+    }
+    let g = std.rt.cell_load_at<u64>(h + HEAP_GLOBAL_PTR)
+    tls_disarm()
+    // Drain quarantine before clearing the TLS key or setting EXITING so a caught
+    // scrub trap (after scrub_evict_one has already popped the corrupt slot) leaves
+    // h owned and reclaimable on a repeat thread_exit or thread teardown.
+    scrub_flush_quarantine(h)
+    std.rt.tls_set(TLS_ALLOC_FLAGS, std.rt.tls_get(TLS_ALLOC_FLAGS) | TLS_FLAG_EXITING)
+    if std.rt.atomic_load_at<u32>(g + G_TLS_KEY_READY, std.sync.Ordering.Acquire) == 1 {
+        os_tls_key_set(std.rt.cell_load_at<u64>(g + G_TLS_KEY), 0)
+    }
+    std.rt.tls_set(TLS_REAL_HEAP, 0)
+    let _ = heap_finish_to_idle(h, true, true)
+}
+
+/// POSIX `pthread_key_create` destructor for foreign/unannounced threads.
+/// Receives `ThreadHeap*` directly so it avoids crashing if `RtTls` was already
+/// torn down on macOS (only clears `RtTls` on Linux where ELF TLS outlives key dtors).
+@c_fn("blood_rt_alloc_tls_dtor")
+@overflow(wrap)
+priv fn tls_dtor(h: u64) {
+    if h == 0 {
+        return
+    }
+    let st = std.rt.atomic_load_at<u32>(h + HEAP_STATE, std.sync.Ordering.Acquire)
+    let has_own = std.rt.atomic_load_at<u32>(h + HEAP_HAS_OWNER, std.sync.Ordering.Acquire)
+    if st != HEAP_LIVE || has_own != 1 {
+        return
+    }
+    if !os_tid_eq(std.rt.cell_load_at<u64>(h + HEAP_OWNER_OS_TID), os_self_tid()) {
+        return
+    }
+    if std.os.linux() {
+        tls_disarm()
+        std.rt.tls_set(TLS_REAL_HEAP, 0)
+        std.rt.tls_set(TLS_ALLOC_FLAGS, std.rt.tls_get(TLS_ALLOC_FLAGS) | TLS_FLAG_EXITING)
+    }
+    // Clear `has_owner` before flushing quarantine so `heap_sync_bin_head` never
+    // reads a potentially torn-down `RtTls` on macOS.
+    std.rt.atomic_store_at<u32>(h + HEAP_HAS_OWNER, 0, std.sync.Ordering.Release)
+    scrub_flush_quarantine(h)
+    let _ = heap_finish_to_idle(h, true, true)
+}
+
+/// Returns free memory across the entire process back to the OS.
+/// Returns `true` if any bytes were purged, decommitted, or unmapped.
+@overflow(wrap)
+pub fn trim() -> bool {
+    let g = global_peek()
+    if g == 0 {
+        return false
+    }
+    let new_ep = std.rt.atomic_fetch_add_at<u64>(g + G_TRIM_EPOCH, 1, std.sync.Ordering.Release) + 1
+    let released: u64 = 0
+    let self_h = std.rt.tls_get(TLS_REAL_HEAP)
+    if self_h != 0 {
+        std.rt.tls_set(TLS_TRIM_EPOCH, new_ep)
+        scrub_flush_quarantine(self_h)
+        let _ = heap_drain_delayed(self_h)
+        let _ = heap_collect_all_pages(self_h, false)
+        released += heap_release_empty_and_purge(self_h, false)
+    }
+    let count = std.rt.atomic_load_at<u32>(g + G_HEAP_COUNT, std.sync.Ordering.Acquire).to_u64()
+    let i: u64 = 0
+    while i < count {
+        let h = heap_dir_get_raw(g, i)
+        if h != 0 && h != self_h {
+            let st = std.rt.atomic_load_at<u32>(h + HEAP_STATE, std.sync.Ordering.Acquire)
+            if st == HEAP_IDLE {
+                released += try_reap_idle(h, false)
+            } else if st == HEAP_LIVE {
+                released += heap_try_trim_remote(g, h)
+            }
+        }
+        i += 1
+    }
+    released += seg_cache_flush(g)
+    released > 0
+}

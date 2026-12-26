@@ -1,0 +1,935 @@
+/// Tier 2: 64-byte-granular coalescing TLSF extents (`2,065 B .. 4,032 KiB - 64`,
+/// or `2,048 < align <= 65,536`) sharing the same 4 MiB segments and 64 KiB slices.
+///
+/// Key invariants:
+/// - In-band 16 B header at `E = (ptr - 1) & ~63` for both `off = 16` and `off = 64`.
+/// - Out-of-band `FS` (free-start) and `FE` (free-end) bitmaps in segment slice 0.
+/// - `ext_release_span` is the single owner of coalescing + whole-slice `carve()`:
+///   no free extent ever contains a full 64 KiB slice, so every free extent has
+///   `len_g <= 2,046` (`FL 4..10 x SL 8` = 56 heads; `< 16g` are unindexed orphans).
+/// - `extent_alloc` uses bounded best-fit and merges `slice[s - 1]`'s free tail and
+///   (when 1 slice short) `slice[s + avail]`'s free head (fail-closed: claims/commits
+///   `[s, s + k)` BEFORE unlinking either end), packing consecutive `pow2 + 8`
+///   requests tightly even on 64 KiB OS pages.
+/// - `dirty4k` (`u16` per slice in `SliceDesc` CL0) is updated on EVERY in-band
+///   header/footer/link write and on every issued extent; `alloc_zeroed` zeroes
+///   only dirty 4 KiB subpages.
+namespace std.rt.alloc
+
+// ---------------------------------------------------------------------------
+// Header packing & checksum
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn ext_pack_w0(granules: u64, off: u64, state: u8, flags: u8) -> u64 {
+    (granules & 0xFFFF_FFFF)
+        | ((off & 0xFFFF) << 32)
+        | (state.to_u64() << 48)
+        | (flags.to_u64() << 56)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ext_w0_granules(w0: u64) -> u64 {
+    w0 & 0xFFFF_FFFF
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ext_w0_off(w0: u64) -> u64 {
+    (w0 >> 32) & 0xFFFF
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ext_w0_state(w0: u64) -> u8 {
+    ((w0 >> 48) & 0xFF).to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ext_w0_flags(w0: u64) -> u8 {
+    ((w0 >> 56) & 0xFF).to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ext_chk(e_addr: u64, w0: u64, seed: u64) -> u64 {
+    mix64(w0 ^ e_addr ^ seed)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ext_hdr_of_ptr(ptr: u64) -> u64 {
+    (ptr - 1) & bit_not64(GRANULE_MASK)
+}
+
+// ---------------------------------------------------------------------------
+// Out-of-band `FS` / `FE` bitmaps and `dirty4k`
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn ext_bm_get(seg: u64, base_off: u64, g_idx: u64) -> bool {
+    let word_addr = seg + base_off + ((g_idx >> 6) << 3)
+    let bit = 1u64 << (g_idx & 63)
+    (std.rt.cell_load_at<u64>(word_addr) & bit) != 0
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ext_bm_set(seg: u64, base_off: u64, g_idx: u64) {
+    let word_addr = seg + base_off + ((g_idx >> 6) << 3)
+    let bit = 1u64 << (g_idx & 63)
+    let v = std.rt.cell_load_at<u64>(word_addr)
+    std.rt.cell_store_at<u64>(word_addr, v | bit)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ext_bm_clear(seg: u64, base_off: u64, g_idx: u64) {
+    let word_addr = seg + base_off + ((g_idx >> 6) << 3)
+    let bit = 1u64 << (g_idx & 63)
+    let v = std.rt.cell_load_at<u64>(word_addr)
+    std.rt.cell_store_at<u64>(word_addr, v & bit_not64(bit))
+}
+
+@overflow(wrap)
+priv fn ext_init_slices(seg: u64, start_slice: u64, count: u64, was_zero_mask: u64) {
+    let i: u64 = 0
+    while i < count {
+        let s = start_slice + i
+        // `FS`/`FE` are already zero on every `FREE` slice: fresh OS pages are zero,
+        // Tier 1 never writes `FS`/`FE`, and `ext_release_span` unlinks (clears) every
+        // free extent overlapping a carved slice before returning it to `free_mask`.
+        let d = slice_desc_at(seg, s)
+        let is_z = (was_zero_mask & (1u64 << s)) != 0
+        std.rt.cell_store_at<u8>(d + SD_FLAGS, PAGE_FLAG_NOT_SMALL)
+        std.rt.cell_store_at<u16>(d + SD_DIRTY4K, if is_z { 0u16 } else { 0xFFFFu16 })
+        std.rt.cell_store_at<u32>(d + SD_BLOCK_SIZE, 0)
+        std.rt.cell_store_at<u32>(d + SD_USED, 0)
+        std.rt.atomic_store_at<u8>(d + SD_KIND, SLICE_KIND_EXTENT, std.sync.Ordering.Release)
+        i += 1
+    }
+}
+
+/// Marks the single 4 KiB subpage containing `seg + off` dirty.
+@inline(always)
+@overflow(wrap)
+priv fn ext_mark_dirty_one(seg: u64, off: u64) {
+    let d = slice_desc_at(seg, off >> SLICE_SHIFT)
+    let bit = (1u64 << ((off >> 12) & 15)).to_u16()
+    let cur = std.rt.cell_load_at<u16>(d + SD_DIRTY4K)
+    if (cur & bit) == 0 {
+        std.rt.cell_store_at<u16>(d + SD_DIRTY4K, cur | bit)
+    }
+}
+
+/// Marks every 4 KiB subpage overlapping `[seg + off, seg + off + len)` dirty.
+@inline
+@overflow(wrap)
+priv fn ext_mark_dirty_bytes(seg: u64, off: u64, len: u64) {
+    if len == 0 {
+        return
+    }
+    let first_p = off >> 12
+    let last_p = (off + len - 1) >> 12
+    let first_s = first_p >> 4
+    let last_s = last_p >> 4
+    if first_s == last_s {
+        let lo = first_p & 15
+        let cnt = (last_p & 15) - lo + 1
+        let bits = (((1u64 << cnt) - 1) << lo).to_u16()
+        let d = slice_desc_at(seg, first_s)
+        let cur = std.rt.cell_load_at<u16>(d + SD_DIRTY4K)
+        if (cur & bits) != bits {
+            std.rt.cell_store_at<u16>(d + SD_DIRTY4K, cur | bits)
+        }
+        return
+    }
+    let s = first_s
+    while s <= last_s {
+        let lo = if s == first_s { first_p & 15 } else { 0 }
+        let hi = if s == last_s { last_p & 15 } else { 15 }
+        let cnt = hi - lo + 1
+        let bits = if cnt == 16 { 0xFFFFu64 } else { ((1u64 << cnt) - 1) << lo }
+        let d = slice_desc_at(seg, s)
+        let cur = std.rt.cell_load_at<u16>(d + SD_DIRTY4K)
+        std.rt.cell_store_at<u16>(d + SD_DIRTY4K, cur | bits.to_u16())
+        s += 1
+    }
+}
+
+/// Zeroes only the dirty 4 KiB subpages overlapping `[seg + off, seg + off + len)`.
+/// Must be called BEFORE writing the live header / marking the new range dirty.
+@overflow(wrap)
+priv fn ext_zero_dirty_bytes(seg: u64, off: u64, len: u64) {
+    if len == 0 {
+        return
+    }
+    let end = off + len
+    let cur = off
+    while cur < end {
+        let s = cur >> SLICE_SHIFT
+        let slice_end = (s + 1) << SLICE_SHIFT
+        let seg_end = if slice_end < end { slice_end } else { end }
+        let d = slice_desc_at(seg, s)
+        let dm = std.rt.cell_load_at<u16>(d + SD_DIRTY4K).to_u64()
+        if dm == 0 {
+            cur = seg_end
+            continue
+        }
+        if dm == 0xFFFF {
+            let run_end = seg_end
+            let ns = s + 1
+            while run_end < end {
+                if std.rt.cell_load_at<u16>(slice_desc_at(seg, ns) + SD_DIRTY4K) != 0xFFFFu16 {
+                    break
+                }
+                let nse = (ns + 1) << SLICE_SHIFT
+                run_end = if nse < end { nse } else { end }
+                ns += 1
+            }
+            zero_bytes_16(seg + cur, run_end - cur)
+            cur = run_end
+            continue
+        }
+        // Coalesce contiguous dirty 4 KiB subpages inside this slice.
+        let p = cur
+        while p < seg_end {
+            let sub = (p >> 12) & 15
+            let sub_end_raw = ((p >> 12) + 1) << 12
+            let sub_end = if sub_end_raw < seg_end { sub_end_raw } else { seg_end }
+            if (dm & (1u64 << sub)) != 0 {
+                let run_end = sub_end
+                while run_end < seg_end {
+                    let ns = (run_end >> 12) & 15
+                    if (dm & (1u64 << ns)) == 0 {
+                        break
+                    }
+                    let ne = run_end + 4096
+                    run_end = if ne < seg_end { ne } else { seg_end }
+                }
+                zero_bytes_16(seg + p, run_end - p)
+                p = run_end
+            } else {
+                p = sub_end
+            }
+        }
+        cur = seg_end
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TLSF segregated free lists (`FL 4..10 x SL 8` = 56 heads)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn tlsf_push(h: u64, e_addr: u64, g: u64) {
+    let (fl, sl) = tlsf_insert_map(g)
+    let idx = (fl << TLSF_SL_SHIFT) + sl
+    let head_at = h + HEAP_TLSF_HEADS + (idx << 3)
+    let head = std.rt.cell_load_at<u64>(head_at)
+    std.rt.cell_store_at<u64>(e_addr + 16, head)
+    std.rt.cell_store_at<u64>(e_addr + 24, 0)
+    if head != 0 {
+        std.rt.cell_store_at<u64>(head + 24, e_addr)
+    }
+    std.rt.cell_store_at<u64>(head_at, e_addr)
+    let sl_at = h + HEAP_TLSF_SL + fl
+    let sl_bm = std.rt.cell_load_at<u8>(sl_at)
+    std.rt.cell_store_at<u8>(sl_at, sl_bm | (1u64 << sl).to_u8())
+    let fl_bm = std.rt.cell_load_at<u32>(h + HEAP_TLSF_FL)
+    std.rt.cell_store_at<u32>(h + HEAP_TLSF_FL, fl_bm | (1u64 << fl).to_u32())
+}
+
+@overflow(wrap)
+priv fn tlsf_remove(h: u64, e_addr: u64, g: u64) {
+    let (fl, sl) = tlsf_insert_map(g)
+    let idx = (fl << TLSF_SL_SHIFT) + sl
+    let head_at = h + HEAP_TLSF_HEADS + (idx << 3)
+    let next = std.rt.cell_load_at<u64>(e_addr + 16)
+    let prev = std.rt.cell_load_at<u64>(e_addr + 24)
+    if next != 0 {
+        std.rt.cell_store_at<u64>(next + 24, prev)
+    }
+    if prev != 0 {
+        std.rt.cell_store_at<u64>(prev + 16, next)
+    } else {
+        std.rt.cell_store_at<u64>(head_at, next)
+        if next == 0 {
+            let sl_at = h + HEAP_TLSF_SL + fl
+            let sl_bm = std.rt.cell_load_at<u8>(sl_at) & bit_not8((1u64 << sl).to_u8())
+            std.rt.cell_store_at<u8>(sl_at, sl_bm)
+            if sl_bm == 0 {
+                let fl_bm = std.rt.cell_load_at<u32>(h + HEAP_TLSF_FL) & bit_not32((1u64 << fl).to_u32())
+                std.rt.cell_store_at<u32>(h + HEAP_TLSF_FL, fl_bm)
+            }
+        }
+    }
+}
+
+/// Finds and removes a free extent of at least `need_g` granules (`need_g < 2048`),
+/// also clearing its `FS`/`FE` bits. Returns `(e_addr, blk_g)` or `(0, 0)`.
+@overflow(wrap)
+priv fn tlsf_take(h: u64, need_g: u64) -> (u64, u64) {
+    let req = if need_g < EXT_MIN_TLSF_G { EXT_MIN_TLSF_G } else { need_g }
+    if req > EXT_MAX_FREE_G {
+        return (0, 0)
+    }
+    let fl: u64 = 0
+    let sl: u64 = 0
+    let idx: u64 = 0
+    let e_addr: u64 = 0
+    let w0: u64 = 0
+
+    // O(1) exact-bucket head peek: catches exact/tight fits (including 1921..2046g)
+    // that rounded-up `tlsf_search_map` would skip, cutting splits and fragmentation.
+    let (efl, esl) = tlsf_insert_map(req)
+    let eidx = (efl << TLSF_SL_SHIFT) + esl
+    let ehead = std.rt.cell_load_at<u64>(h + HEAP_TLSF_HEADS + (eidx << 3))
+    if ehead != 0 {
+        let ew0 = std.rt.cell_load_at<u64>(ehead)
+        if ext_w0_granules(ew0) >= req {
+            fl = efl
+            sl = esl
+            idx = eidx
+            e_addr = ehead
+            w0 = ew0
+        }
+    }
+
+    if e_addr == 0 {
+        let (fl0, sl0) = tlsf_search_map(req)
+        if fl0 >= TLSF_FL_COUNT {
+            return (0, 0)
+        }
+        let sl_bm0 = std.rt.cell_load_at<u8>(h + HEAP_TLSF_SL + fl0).to_u64()
+        let sl_mask = sl_bm0 & (0xFFu64 << sl0)
+        fl = fl0
+        if sl_mask != 0 {
+            sl = std.u64.trailing_zeros(sl_mask)
+        } else {
+            let fl_bm = std.rt.cell_load_at<u32>(h + HEAP_TLSF_FL).to_u64()
+            let fl_mask = fl_bm & (0x7Fu64 << (fl0 + 1))
+            if fl_mask == 0 {
+                return (0, 0)
+            }
+            fl = std.u64.trailing_zeros(fl_mask)
+            let sl_bm = std.rt.cell_load_at<u8>(h + HEAP_TLSF_SL + fl).to_u64()
+            if sl_bm == 0 {
+                return (0, 0)
+            }
+            sl = std.u64.trailing_zeros(sl_bm)
+        }
+        idx = (fl << TLSF_SL_SHIFT) + sl
+        e_addr = std.rt.cell_load_at<u64>(h + HEAP_TLSF_HEADS + (idx << 3))
+        if e_addr == 0 {
+            return (0, 0)
+        }
+        w0 = std.rt.cell_load_at<u64>(e_addr)
+    }
+
+    let seed = std.rt.cell_load_at<u64>(h + HEAP_SEED)
+    let chk = std.rt.cell_load_at<u64>(e_addr + 8)
+    if ext_w0_state(w0) != EXT_STATE_FREE_TLSF || chk != ext_chk(e_addr, w0, seed) {
+        trap_double_free()
+        return (0, 0)
+    }
+    let blk_g = ext_w0_granules(w0)
+    // Pop head directly (we already know `(fl, sl, idx)` and `prev == 0`).
+    let next = std.rt.cell_load_at<u64>(e_addr + 16)
+    std.rt.cell_store_at<u64>(h + HEAP_TLSF_HEADS + (idx << 3), next)
+    if next != 0 {
+        std.rt.cell_store_at<u64>(next + 24, 0)
+    } else {
+        let sl_at = h + HEAP_TLSF_SL + fl
+        let sl_bm = std.rt.cell_load_at<u8>(sl_at) & bit_not8((1u64 << sl).to_u8())
+        std.rt.cell_store_at<u8>(sl_at, sl_bm)
+        if sl_bm == 0 {
+            let fl_bm = std.rt.cell_load_at<u32>(h + HEAP_TLSF_FL) & bit_not32((1u64 << fl).to_u32())
+            std.rt.cell_store_at<u32>(h + HEAP_TLSF_FL, fl_bm)
+        }
+    }
+    let seg = e_addr & SEG_MASK
+    let start_g = (e_addr - seg) >> GRANULE_SHIFT
+    ext_bm_clear(seg, SEG_FS_BASE, start_g)
+    ext_bm_clear(seg, SEG_FE_BASE, start_g + blk_g - 1)
+    (e_addr, blk_g)
+}
+
+/// Inserts a free extent `[start_g, start_g + len_g)` that contains NO whole slice
+/// (`1 <= len_g <= 2046`). Marks `dirty4k` for header, links, and footer writes.
+@overflow(wrap)
+priv fn ext_insert_free(h: u64, seg: u64, start_g: u64, len_g: u64) {
+    if len_g == 0 {
+        return
+    }
+    let seed = std.rt.cell_load_at<u64>(h + HEAP_SEED)
+    let start_off = start_g << GRANULE_SHIFT
+    let end_off = (start_g + len_g) << GRANULE_SHIFT
+    let e_addr = seg + start_off
+    let is_tlsf = len_g >= EXT_MIN_TLSF_G
+    let state = if is_tlsf { EXT_STATE_FREE_TLSF } else { EXT_STATE_FREE_ORPHAN }
+    let w0 = ext_pack_w0(len_g, 16, state, 0)
+    std.rt.cell_store_at<u64>(e_addr, w0)
+    std.rt.cell_store_at<u64>(e_addr + 8, ext_chk(e_addr, w0, seed))
+    std.rt.cell_store_at<u64>(seg + end_off - 8, len_g)
+    // `start_off` is 64-byte aligned, so the 16/32 B header+links and the 8 B footer
+    // each lie strictly within a single 4 KiB subpage.
+    ext_mark_dirty_one(seg, start_off)
+    if (start_off >> 12) != ((end_off - 8) >> 12) {
+        ext_mark_dirty_one(seg, end_off - 8)
+    }
+    ext_bm_set(seg, SEG_FS_BASE, start_g)
+    ext_bm_set(seg, SEG_FE_BASE, start_g + len_g - 1)
+    if is_tlsf {
+        tlsf_push(h, e_addr, len_g)
+    }
+}
+
+/// Unlinks an existing free extent `[start_g, start_g + len_g)` (TLSF or orphan)
+/// and clears its `FS`/`FE` bits.
+@overflow(wrap)
+priv fn ext_unlink_free(h: u64, seg: u64, start_g: u64) -> u64 {
+    let e_addr = seg + (start_g << GRANULE_SHIFT)
+    let seed = std.rt.cell_load_at<u64>(h + HEAP_SEED)
+    let w0 = std.rt.cell_load_at<u64>(e_addr)
+    let chk = std.rt.cell_load_at<u64>(e_addr + 8)
+    let st = ext_w0_state(w0)
+    if (st != EXT_STATE_FREE_TLSF && st != EXT_STATE_FREE_ORPHAN) || chk != ext_chk(e_addr, w0, seed) {
+        trap_double_free()
+        return 0
+    }
+    let len_g = ext_w0_granules(w0)
+    if st == EXT_STATE_FREE_TLSF {
+        tlsf_remove(h, e_addr, len_g)
+    }
+    ext_bm_clear(seg, SEG_FS_BASE, start_g)
+    ext_bm_clear(seg, SEG_FE_BASE, start_g + len_g - 1)
+    len_g
+}
+
+/// Single canonical owner of coalescing + whole-slice `carve()`.
+/// Releases `[start_g, start_g + len_g)` (currently inside `EXTENT` slices with
+/// no `FS`/`FE` bits set), merges adjacent free extents, writes `< 1024g` edge
+/// remnants, and returns wholly-contained 64 KiB slices to `seg.free_mask`.
+@overflow(wrap)
+priv fn ext_release_span(h: u64, seg: u64, init_start_g: u64, init_len_g: u64) {
+    if init_len_g == 0 {
+        return
+    }
+    let start_g = init_start_g
+    let end_g = init_start_g + init_len_g
+
+    // 1. Coalesce left (`FE` is 0 on non-`EXTENT` slices; check it before `SliceDesc`).
+    if start_g > GRANULES_PER_SLICE && ext_bm_get(seg, SEG_FE_BASE, start_g - 1) {
+        let ls = (start_g - 1) >> 10
+        let lk = std.rt.atomic_load_at<u8>(slice_desc_at(seg, ls) + SD_KIND, std.sync.Ordering.Relaxed)
+        if lk == SLICE_KIND_EXTENT {
+            let lg = std.rt.cell_load_at<u64>(seg + (start_g << GRANULE_SHIFT) - 8)
+            if lg == 0 || lg > start_g - GRANULES_PER_SLICE || lg > EXT_MAX_FREE_G {
+                trap_double_free()
+                return
+            }
+            let got = ext_unlink_free(h, seg, start_g - lg)
+            if got != lg {
+                trap_double_free()
+                return
+            }
+            start_g -= lg
+        }
+    }
+
+    // 2. Coalesce right (`FS` is 0 on non-`EXTENT` slices; check it before `SliceDesc`).
+    if end_g < GRANULES_PER_SEG && ext_bm_get(seg, SEG_FS_BASE, end_g) {
+        let rs = end_g >> 10
+        let rk = std.rt.atomic_load_at<u8>(slice_desc_at(seg, rs) + SD_KIND, std.sync.Ordering.Relaxed)
+        if rk == SLICE_KIND_EXTENT {
+            let rg = ext_unlink_free(h, seg, end_g)
+            if rg == 0 || end_g + rg > GRANULES_PER_SEG {
+                trap_double_free()
+                return
+            }
+            end_g += rg
+        }
+    }
+
+    // 3. Carve wholly-contained 64 KiB slices.
+    let (first_full, last_full_excl) = carve_bounds(start_g, end_g)
+    if first_full < last_full_excl {
+        let left_end = first_full << 10
+        if left_end > start_g {
+            ext_insert_free(h, seg, start_g, left_end - start_g)
+        }
+        let right_start = last_full_excl << 10
+        if end_g > right_start {
+            ext_insert_free(h, seg, right_start, end_g - right_start)
+        }
+        let s = first_full
+        while s < last_full_excl {
+            let d = slice_desc_at(seg, s)
+            std.rt.cell_store_at<u8>(d + SD_FLAGS, PAGE_FLAG_NOT_SMALL)
+            std.rt.cell_store_at<u16>(d + SD_DIRTY4K, 0)
+            std.rt.atomic_store_at<u8>(d + SD_KIND, SLICE_KIND_FREE, std.sync.Ordering.Release)
+            s += 1
+        }
+        seg_release_slices(h, seg, first_full, last_full_excl - first_full)
+    } else {
+        ext_insert_free(h, seg, start_g, end_g - start_g)
+    }
+}
+
+/// Computes `pad_g` so that `p = seg + (cand_start + pad_g) * 64 + off` is aligned to `align`.
+@inline(always)
+@overflow(wrap)
+priv fn ext_align_pad_g(seg: u64, cand_start: u64, align: u64) -> u64 {
+    if align <= GRANULE_SIZE {
+        return 0
+    }
+    // For `align > 64`, `off` is always 64 (1 granule).
+    let base_p = seg + ((cand_start + 1) << GRANULE_SHIFT)
+    let aligned_p = align_up_pow2(base_p, align)
+    let e_g = (aligned_p - GRANULE_SIZE - seg) >> GRANULE_SHIFT
+    e_g - cand_start
+}
+
+/// Checks `slice[s - 1]`'s free tail length in granules (`0` if none).
+/// Caller holds exclusive ownership of `h` (only owner mutates `kind`/`FE`, never `trim`).
+@inline(always)
+@overflow(wrap)
+priv fn ext_left_tail_g(seg: u64, s: u64) -> u64 {
+    if s > 1 {
+        let boundary_g = s << 10
+        if ext_bm_get(seg, SEG_FE_BASE, boundary_g - 1)
+            && std.rt.atomic_load_at<u8>(slice_desc_at(seg, s - 1) + SD_KIND, std.sync.Ordering.Relaxed) == SLICE_KIND_EXTENT
+        {
+            let tg = std.rt.cell_load_at<u64>(seg + (boundary_g << GRANULE_SHIFT) - 8)
+            if tg < GRANULES_PER_SLICE {
+                return tg
+            }
+        }
+    }
+    0
+}
+
+/// Checks `slice[rs]`'s free head length in granules (`0` if none).
+@inline(always)
+@overflow(wrap)
+priv fn ext_right_head_g(seg: u64, rs: u64) -> u64 {
+    if rs < 64 {
+        let r_g = rs << 10
+        if ext_bm_get(seg, SEG_FS_BASE, r_g)
+            && std.rt.atomic_load_at<u8>(slice_desc_at(seg, rs) + SD_KIND, std.sync.Ordering.Relaxed) == SLICE_KIND_EXTENT
+        {
+            let hg = ext_w0_granules(std.rt.cell_load_at<u64>(seg + (r_g << GRANULE_SHIFT)))
+            if hg < GRANULES_PER_SLICE {
+                return hg
+            }
+        }
+    }
+    0
+}
+
+/// Finalizes placing a LIVE extent at `[e_g, e_g + g)` inside `seg`.
+@overflow(wrap)
+priv fn ext_finish_alloc(h: u64, seg: u64, e_g: u64, g: u64, off: u64, req_size: u64, zeroed: bool) -> u64 {
+    let e_off = e_g << GRANULE_SHIFT
+    let p_off = e_off + off
+    if zeroed && req_size > 0 {
+        // `p_off` and `g * 64` are 16-byte aligned, so rounding `req_size` up to 16 stays in-bounds.
+        ext_zero_dirty_bytes(seg, p_off, (req_size + 15) & bit_not64(15))
+    }
+    let e_addr = seg + e_off
+    let seed = std.rt.cell_load_at<u64>(h + HEAP_SEED)
+    let w0 = ext_pack_w0(g, off, EXT_STATE_LIVE, 0)
+    std.rt.cell_store_at<u64>(e_addr, w0)
+    std.rt.cell_store_at<u64>(e_addr + 8, ext_chk(e_addr, w0, seed))
+    ext_mark_dirty_bytes(seg, e_off, g << GRANULE_SHIFT)
+    let live = std.rt.cell_load_at<u64>(h + HEAP_LIVE_EXTENTS)
+    std.rt.cell_store_at<u64>(h + HEAP_LIVE_EXTENTS, live + 1)
+    seg + p_off
+}
+
+/// Searches existing segments of `h` for `g` granules at `align`, merging
+/// `slice[s - 1]`'s free tail and (when 1 slice short) `slice[s + avail]`'s free head,
+/// then claims the winning slice run fail-closed.
+/// Returns `(seg, os_err, s, k, tail_g, head_g, pad_g, was_zero_mask)`.
+@inline(never)
+@overflow(wrap)
+priv fn ext_try_claim_existing(
+    gl: u64,
+    h: u64,
+    g: u64,
+    align: u64,
+) -> (u64, bool, u64, u64, u64, u64, u64, u64) {
+    // Both `slice[s - 1]` tail and `slice[s + avail]` head hold at most 1023 granules.
+    let min_avail = if g > EXT_MAX_FREE_G { (g - (GRANULES_PER_SLICE - 1)) >> 10 } else { 1 }
+    let k_plain = (g + GRANULES_PER_SLICE - 1) >> 10
+    raw_lock_acquire(h + HEAP_SLICE_LOCK)
+    let cur = std.rt.cell_load_at<u64>(h + HEAP_CUR_SEG)
+    let b_seg: u64 = 0
+    let b_score: u64 = std.u64.MAX
+    let b_s: u64 = 0
+    let b_k: u64 = 0
+    let b_tail: u64 = 0
+    let b_head: u64 = 0
+    let b_pad: u64 = 0
+    let seg = if cur != 0 { cur } else { std.rt.cell_load_at<u64>(h + HEAP_SEG_HEAD) }
+    let on_cur = cur != 0
+    let after_fit: u64 = 0
+    let stop = false
+    while seg != 0 && !stop {
+        if on_cur || seg != cur {
+            let fm = std.rt.cell_load_at<u64>(seg + SEG_FREE_MASK)
+            let cand = fm
+            if cand != 0 && min_avail > 1 {
+                let rem_k = min_avail - 1
+                let step: u64 = 1
+                while rem_k > 0 && cand != 0 {
+                    let sh_k = if step <= rem_k { step } else { rem_k }
+                    cand = cand & (cand >> sh_k)
+                    rem_k -= sh_k
+                    step = step << 1
+                }
+            }
+            if cand != 0 {
+                let had = b_seg != 0
+                let seg_free = std.u64.popcount(fm)
+                let cm = std.rt.cell_load_at<u64>(seg + SEG_COMMIT_MASK)
+                let rm = std.rt.cell_load_at<u64>(seg + SEG_REUSABLE_MASK)
+                let dm = std.rt.cell_load_at<u64>(seg + SEG_DIRTY_MASK)
+                while cand != 0 {
+                    let s = std.u64.trailing_zeros(cand)
+                    let inv = bit_not64(fm >> s)
+                    let avail = if inv == 0 { 64 - s } else { std.u64.trailing_zeros(inv) }
+                    cand = cand & bit_not64(slice_run_mask(s, avail))
+                    if (avail << 16) > b_score { continue }
+                    let tail_g = ext_left_tail_g(seg, s)
+                    let cand_start = (s << 10) - tail_g
+                    let pad_g = ext_align_pad_g(seg, cand_start, align)
+                    let total_g = pad_g + g
+                    if total_g <= tail_g {
+                        b_seg = seg; b_s = s; b_k = 0; b_tail = tail_g; b_head = 0; b_pad = pad_g
+                        stop = true
+                        break
+                    }
+                    let need_new = total_g - tail_g
+                    let k = (need_new + GRANULES_PER_SLICE - 1) >> 10
+                    let head_g: u64 = 0
+                    if k > avail {
+                        if k != avail + 1 {
+                            continue
+                        }
+                        let hg = ext_right_head_g(seg, s + avail)
+                        if (avail << 10) + hg < need_new {
+                            continue
+                        }
+                        k = avail
+                        head_g = hg
+                    }
+                    let km = slice_run_mask(s, k)
+                    let unready: u64 = if (km & (bit_not64(cm) | rm)) != 0 { 1 } else { 0 }
+                    let not_dirty: u64 = if (km & dm) != km { 1 } else { 0 }
+                    let score = (unready << 22) | (avail << 16) | (not_dirty << 14) | (k << 8) | seg_free
+                    if score < b_score {
+                        b_seg = seg; b_score = score; b_s = s; b_k = k; b_tail = tail_g; b_head = head_g; b_pad = pad_g
+                        if avail == k && k <= k_plain && unready == 0 {
+                            stop = true
+                            break
+                        }
+                    }
+                }
+                if had && !stop {
+                    after_fit += 1
+                    if after_fit >= 8 {
+                        stop = true
+                    }
+                }
+            } else if b_seg != 0 {
+                after_fit += 1
+                if after_fit >= 32 {
+                    stop = true
+                }
+            }
+        }
+        if on_cur {
+            on_cur = false
+            seg = std.rt.cell_load_at<u64>(h + HEAP_SEG_HEAD)
+        } else {
+            seg = std.rt.cell_load_at<u64>(seg + SEG_NEXT)
+        }
+    }
+    let b_wz: u64 = 0
+    let os_err = false
+    if b_seg != 0 && b_k > 0 {
+        let (wz, ok) = seg_claim_exact_locked(gl, h, b_seg, b_s, b_k)
+        if ok {
+            b_wz = wz
+        } else {
+            b_seg = 0
+            os_err = true
+        }
+    }
+    raw_lock_release(h + HEAP_SLICE_LOCK)
+    (b_seg, os_err, b_s, b_k, b_tail, b_head, b_pad, b_wz)
+}
+
+/// Allocates a Tier 2 extent of `size` bytes aligned to `align` (`fits_extent` must hold).
+@overflow(wrap)
+priv fn extent_alloc(h: u64, size: u64, align: u64, zeroed: bool) -> u64 {
+    let eff_align = if align <= MIN_ALIGN { MIN_ALIGN } else { align }
+    let off = extent_header_off(size, eff_align)
+    let g = extent_granules(size, off)
+    let search_g = if eff_align > GRANULE_SIZE { g + (eff_align >> GRANULE_SHIFT) } else { g }
+
+    // 1. Try TLSF free remnants first.
+    if search_g < 2048 {
+        let (e_addr, blk_g) = tlsf_take(h, search_g)
+        if e_addr != 0 {
+            let seg = e_addr & SEG_MASK
+            let cand_start = (e_addr - seg) >> GRANULE_SHIFT
+            let pad_g = ext_align_pad_g(seg, cand_start, eff_align)
+            let e_g = cand_start + pad_g
+            let back_g = blk_g - pad_g - g
+            let p = ext_finish_alloc(h, seg, e_g, g, off, size, zeroed)
+            if pad_g > 0 {
+                ext_insert_free(h, seg, cand_start, pad_g)
+            }
+            if back_g > 0 {
+                ext_insert_free(h, seg, e_g + g, back_g)
+            }
+            return p
+        }
+    }
+
+    // 2. Search existing segments with `s - 1` tail and `s + avail` head merge.
+    let gl = std.rt.cell_load_at<u64>(h + HEAP_GLOBAL_PTR)
+    let (chosen_seg, os_err, cs, ck, ctail, chead, cpad, cwz) = ext_try_claim_existing(gl, h, g, eff_align)
+    if os_err {
+        if !heap_reclaim_if_strict(gl, h, 0) {
+            return 0
+        }
+        let (s2, e2, cs2, ck2, ct2, ch2, cp2, cw2) = ext_try_claim_existing(gl, h, g, eff_align)
+        if e2 {
+            return 0
+        }
+        chosen_seg = s2; cs = cs2; ck = ck2; ctail = ct2; chead = ch2; cpad = cp2; cwz = cw2
+    }
+
+    // 3. Acquire a fresh 4 MiB segment if no existing segment fit.
+    if chosen_seg == 0 {
+        let min_slices = (search_g + GRANULES_PER_SLICE - 1) >> 10
+        let fresh = seg_acquire(h, min_slices)
+        let rescan = fresh == 0
+        if fresh != 0 {
+            let fpad = ext_align_pad_g(fresh, GRANULES_PER_SLICE, eff_align)
+            let fk = (fpad + g + GRANULES_PER_SLICE - 1) >> 10
+            raw_lock_acquire(h + HEAP_SLICE_LOCK)
+            let (fwz, ok) = seg_claim_exact_locked(gl, h, fresh, 1, fk)
+            raw_lock_release(h + HEAP_SLICE_LOCK)
+            if ok {
+                chosen_seg = fresh; cs = 1; ck = fk; ctail = 0; chead = 0; cpad = fpad; cwz = fwz
+            } else {
+                rescan = heap_reclaim_if_strict(gl, h, fresh)
+            }
+        }
+        if rescan {
+            let (s3, _, cs3, ck3, ct3, ch3, cp3, cw3) = ext_try_claim_existing(gl, h, g, eff_align)
+            chosen_seg = s3; cs = cs3; ck = ck3; ctail = ct3; chead = ch3; cpad = cp3; cwz = cw3
+        }
+        if chosen_seg == 0 {
+            return 0
+        }
+    }
+
+    // 4. Commit/unpurge has ALREADY succeeded; now initialize new slices and unlink merged ends.
+    if ck > 0 {
+        ext_init_slices(chosen_seg, cs, ck, cwz)
+    }
+    let cand_start = (cs << 10) - ctail
+    if ctail > 0 {
+        if ext_unlink_free(h, chosen_seg, cand_start) != ctail {
+            trap_double_free()
+            return 0
+        }
+    }
+    let right_g = (cs + ck) << 10
+    if chead > 0 {
+        if ext_unlink_free(h, chosen_seg, right_g) != chead {
+            trap_double_free()
+            return 0
+        }
+    }
+    let region_end = right_g + chead
+    let e_g = cand_start + cpad
+    let p = ext_finish_alloc(h, chosen_seg, e_g, g, off, size, zeroed)
+    if cpad > 0 {
+        ext_release_span(h, chosen_seg, cand_start, cpad)
+    }
+    let back_start = e_g + g
+    if region_end > back_start {
+        ext_release_span(h, chosen_seg, back_start, region_end - back_start)
+    }
+    p
+}
+
+/// Validates a live extent header for `ptr` inside `seg`.
+/// Returns `(e_addr, e_g, g, off, flags)` or traps `TRAP_DOUBLE_FREE`.
+@overflow(wrap)
+priv fn ext_validate_live(seg: u64, ptr: u64, seed: u64) -> (u64, u64, u64, u64, u8) {
+    let e_addr = ext_hdr_of_ptr(ptr)
+    if e_addr < seg + SLICE_SIZE || e_addr >= seg + SEG_SIZE {
+        trap_double_free()
+        return (0, 0, 0, 0, 0)
+    }
+    let e_slice = (e_addr - seg) >> SLICE_SHIFT
+    let ek = std.rt.atomic_load_at<u8>(slice_desc_at(seg, e_slice) + SD_KIND, std.sync.Ordering.Relaxed)
+    if ek != SLICE_KIND_EXTENT {
+        trap_double_free()
+        return (0, 0, 0, 0, 0)
+    }
+    let w0 = std.rt.atomic_load_at<u64>(e_addr, std.sync.Ordering.Acquire)
+    let chk = std.rt.atomic_load_at<u64>(e_addr + 8, std.sync.Ordering.Acquire)
+    let g = ext_w0_granules(w0)
+    let off = ext_w0_off(w0)
+    let st = ext_w0_state(w0)
+    let fl = ext_w0_flags(w0)
+    let e_g = (e_addr - seg) >> GRANULE_SHIFT
+    if st != EXT_STATE_LIVE
+        || (off != 16 && off != 64)
+        || e_addr + off != ptr
+        || g == 0
+        || e_g + g > GRANULES_PER_SEG
+        || (g << GRANULE_SHIFT) <= off
+        || chk != ext_chk(e_addr, w0, seed)
+    {
+        trap_double_free()
+        return (0, 0, 0, 0, 0)
+    }
+    (e_addr, e_g, g, off, fl)
+}
+
+/// Returns usable payload bytes of a live extent (trapping on invalid header).
+@overflow(wrap)
+priv fn extent_usable(seg: u64, ptr: u64, seed: u64) -> u64 {
+    let (e_addr, _, g, off, _) = ext_validate_live(seg, ptr, seed)
+    if e_addr == 0 { 0 } else { (g << GRANULE_SHIFT) - off }
+}
+
+/// Frees a local (owner-held) Tier 2 extent.
+@overflow(wrap)
+priv fn extent_free_local(h: u64, seg: u64, ptr: u64, check_size: u64, has_size: bool) {
+    let seed = std.rt.cell_load_at<u64>(h + HEAP_SEED)
+    let (e_addr, e_g, g, off, _) = ext_validate_live(seg, ptr, seed)
+    if e_addr == 0 {
+        return
+    }
+    let usable = (g << GRANULE_SHIFT) - off
+    if has_size && check_size > usable {
+        trap_double_free()
+        return
+    }
+    // Invalidate the live header before coalescing so a later double free of a
+    // left-coalesced extent cannot match a stale LIVE header and checksum.
+    std.rt.atomic_store_at<u64>(e_addr, 0, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(e_addr + 8, 0, std.sync.Ordering.Relaxed)
+    let live = std.rt.cell_load_at<u64>(h + HEAP_LIVE_EXTENTS)
+    if live > 0 {
+        std.rt.cell_store_at<u64>(h + HEAP_LIVE_EXTENTS, live - 1)
+    }
+    ext_release_span(h, seg, e_g, g)
+}
+
+/// Attempts owner-only in-place resize of a Tier 2 extent.
+/// Returns `true` if `ptr` now satisfies `(new_size, align)` in place, else `false`
+/// (leaving `ptr` and all Tier 2 extent structures unmodified; in strict-overcommit
+/// mode a failed exact-slice claim may flush retained empty Tier 1 pages on `h`).
+@overflow(wrap)
+priv fn extent_try_realloc_inplace(h: u64, seg: u64, ptr: u64, new_size: u64, align: u64) -> (bool, u64) {
+    let seed = std.rt.cell_load_at<u64>(h + HEAP_SEED)
+    let (e_addr, e_g, old_g, off, _) = ext_validate_live(seg, ptr, seed)
+    if e_addr == 0 {
+        return (false, 0)
+    }
+    let old_usable = (old_g << GRANULE_SHIFT) - off
+    let eff_align = if align <= MIN_ALIGN { MIN_ALIGN } else { align }
+    if (ptr & (eff_align - 1)) != 0 || new_size > EXT_MAX_BYTES {
+        return (false, old_usable)
+    }
+    let new_g = extent_granules(new_size, off)
+    if new_g <= old_g {
+        let diff = old_g - new_g
+        // Shrink in place only when surrendering at least 1 full slice (or >= 50% and >= 16g).
+        if diff >= GRANULES_PER_SLICE || (new_g * 2 <= old_g && diff >= EXT_MIN_TLSF_G) {
+            let w0 = ext_pack_w0(new_g, off, EXT_STATE_LIVE, 0)
+            std.rt.cell_store_at<u64>(e_addr, w0)
+            std.rt.cell_store_at<u64>(e_addr + 8, ext_chk(e_addr, w0, seed))
+            ext_release_span(h, seg, e_g + new_g, diff)
+        }
+        return (true, old_usable)
+    }
+
+    if e_g + new_g > GRANULES_PER_SEG {
+        return (false, old_usable)
+    }
+    let need_extra = new_g - old_g
+    let end_g = e_g + old_g
+    let rg: u64 = 0
+    if end_g < GRANULES_PER_SEG {
+        let rs = end_g >> 10
+        let rk = std.rt.atomic_load_at<u8>(slice_desc_at(seg, rs) + SD_KIND, std.sync.Ordering.Relaxed)
+        if rk == SLICE_KIND_EXTENT && ext_bm_get(seg, SEG_FS_BASE, end_g) {
+            let rw0 = std.rt.cell_load_at<u64>(seg + (end_g << GRANULE_SHIFT))
+            rg = ext_w0_granules(rw0)
+        }
+    }
+
+    if rg >= need_extra {
+        let got = ext_unlink_free(h, seg, end_g)
+        if got != rg {
+            trap_double_free()
+            return (false, old_usable)
+        }
+        let w0 = ext_pack_w0(new_g, off, EXT_STATE_LIVE, 0)
+        std.rt.cell_store_at<u64>(e_addr, w0)
+        std.rt.cell_store_at<u64>(e_addr + 8, ext_chk(e_addr, w0, seed))
+        ext_mark_dirty_bytes(seg, end_g << GRANULE_SHIFT, need_extra << GRANULE_SHIFT)
+        if rg > need_extra {
+            ext_release_span(h, seg, e_g + new_g, rg - need_extra)
+        }
+        return (true, old_usable)
+    }
+
+    // If `end_g + rg` lands on a 64 KiB slice boundary, try claiming following FREE slices.
+    let join_g = end_g + rg
+    if (join_g & (GRANULES_PER_SLICE - 1)) == 0 {
+        let ns = join_g >> 10
+        let k = (need_extra - rg + GRANULES_PER_SLICE - 1) >> 10
+        if ns + k <= SLICES_PER_SEG {
+            let (wz, ok) = seg_try_claim_exact(h, seg, ns, k)
+            if ok {
+                ext_init_slices(seg, ns, k, wz)
+                if rg > 0 {
+                    let got = ext_unlink_free(h, seg, end_g)
+                    if got != rg {
+                        trap_double_free()
+                        return (false, old_usable)
+                    }
+                }
+                let w0 = ext_pack_w0(new_g, off, EXT_STATE_LIVE, 0)
+                std.rt.cell_store_at<u64>(e_addr, w0)
+                std.rt.cell_store_at<u64>(e_addr + 8, ext_chk(e_addr, w0, seed))
+                ext_mark_dirty_bytes(seg, end_g << GRANULE_SHIFT, need_extra << GRANULE_SHIFT)
+                let tail_start = e_g + new_g
+                let claimed_end = (ns + k) << 10
+                if claimed_end > tail_start {
+                    ext_release_span(h, seg, tail_start, claimed_end - tail_start)
+                }
+                return (true, old_usable)
+            }
+        }
+    }
+    (false, old_usable)
+}

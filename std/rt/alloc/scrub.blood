@@ -1,0 +1,301 @@
+/// `BLOOD_RT_SCRUB=1` support: out-of-band atomic `scrub_freed` bitmap (in the
+/// otherwise untouched tail of segment slice 0), full `0xDD` poisoning (including
+/// bytes `0..7` while quarantined), and a bounded per-heap FIFO quarantine
+/// (512 entries / 4 MiB; blocks `> 1 MiB` skip quarantine after fill).
+///
+/// Empty segments are released normally (zero unbounded VMA retention).
+namespace std.rt.alloc
+
+@cold
+@overflow(wrap)
+priv fn scrub_clear_slice_bitmap(seg: u64, slice_idx: u64, reserved: u64) {
+    let base = seg + SEG_SCRUB_BASE + (slice_idx << 9)
+    let need = (reserved + 63) >> 6
+    let words = if need > 64 { 64 } else { need }
+    let w: u64 = 0
+    while w < words {
+        std.rt.atomic_store_at<u64>(base + (w << 3), 0, std.sync.Ordering.Relaxed)
+        w += 1
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn scrub_mark_freed_init(seg: u64, slice_idx: u64, blk_idx: u64) {
+    let word_at = seg + SEG_SCRUB_BASE + (slice_idx << 9) + ((blk_idx >> 6) << 3)
+    let bit = 1u64 << (blk_idx & 63)
+    let _ = std.rt.atomic_fetch_or_at<u64>(word_at, bit, std.sync.Ordering.Relaxed)
+}
+
+/// Atomically sets the `scrub_freed` bit; returns `false` if already set (double free!).
+@overflow(wrap)
+priv fn scrub_try_mark_freed(seg: u64, slice_idx: u64, blk_idx: u64) -> bool {
+    if (std.rt.atomic_load_at<u32>(seg + SEG_FLAGS, std.sync.Ordering.Relaxed) & SEG_FLAG_SCRUB_USED) == 0 {
+        let _ = std.rt.atomic_fetch_or_at<u32>(seg + SEG_FLAGS, SEG_FLAG_SCRUB_USED, std.sync.Ordering.Relaxed)
+    }
+    let word_at = seg + SEG_SCRUB_BASE + (slice_idx << 9) + ((blk_idx >> 6) << 3)
+    let bit = 1u64 << (blk_idx & 63)
+    let old = std.rt.atomic_fetch_or_at<u64>(word_at, bit, std.sync.Ordering.AcqRel)
+    (old & bit) == 0
+}
+
+/// Atomically clears the `scrub_freed` bit on allocation (CAS loop; no `fetch_and`).
+@overflow(wrap)
+priv fn scrub_clear_freed(seg: u64, slice_idx: u64, blk_idx: u64) {
+    let word_at = seg + SEG_SCRUB_BASE + (slice_idx << 9) + ((blk_idx >> 6) << 3)
+    let mask = bit_not64(1u64 << (blk_idx & 63))
+    loop {
+        let cur = std.rt.atomic_load_at<u64>(word_at, std.sync.Ordering.Relaxed)
+        let (_, ok) = std.rt.atomic_cas_at<u64>(
+            word_at, cur, cur & mask,
+            std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed,
+        )
+        if ok { return }
+    }
+}
+
+/// Called after popping a Tier 1 block in `SCRUB` mode: verifies `[8..bsz)` is
+/// still `0xDD` (when the block was poisoned), clears `scrub_freed`, and zeroes
+/// the intrusive link word at `[0..8)`.
+@cold
+@overflow(wrap)
+priv fn scrub_on_small_alloc(ptr: u64, bsz: u64) {
+    let seg = ptr & SEG_MASK
+    let slice_idx = (ptr & SEG_OFF_MASK) >> SLICE_SHIFT
+    let blk_idx = (ptr & 0xFFFF) / bsz
+    let word_at = seg + SEG_SCRUB_BASE + (slice_idx << 9) + ((blk_idx >> 6) << 3)
+    let bit = 1u64 << (blk_idx & 63)
+    let was_marked = (std.rt.atomic_load_at<u64>(word_at, std.sync.Ordering.Acquire) & bit) != 0
+    if was_marked && bsz > 8 && !check_filled(ptr + 8, bsz - 8, SCRUB_BYTE, SCRUB_WORD) {
+        trap_use_after_free()
+    }
+    scrub_clear_freed(seg, slice_idx, blk_idx)
+    std.rt.cell_store_at<u64>(ptr, 0)
+}
+
+/// Releases a verified quarantined block back to its underlying Tier 1/2 owner.
+@cold
+@overflow(wrap)
+priv fn scrub_release_verified(h: u64, ptr: u64, usable: u64) {
+    if !check_filled(ptr, usable, SCRUB_BYTE, SCRUB_WORD) {
+        trap_use_after_free()
+        return
+    }
+    let seg = ptr & SEG_MASK
+    let owner = std.rt.atomic_load_at<u64>(seg + SEG_OWNER, std.sync.Ordering.Relaxed)
+    let slice_idx = (ptr & SEG_OFF_MASK) >> SLICE_SHIFT
+    let desc = slice_desc_at(seg, slice_idx)
+    let kind = std.rt.atomic_load_at<u8>(desc + SD_KIND, std.sync.Ordering.Relaxed)
+    if kind == SLICE_KIND_SMALL {
+        if owner == h {
+            page_free_local_slow(h, seg, desc, ptr, 0, false)
+        } else {
+            page_free_remote(owner, desc, ptr)
+        }
+    } else if kind == SLICE_KIND_EXTENT {
+        if owner == h {
+            extent_free_local(h, seg, ptr, 0, false)
+        } else {
+            heap_push_delayed(owner, ptr)
+            heap_notify_remote_free_sized(owner, true, true, usable >= IDLE_REAP_LARGE_EXT_BYTES)
+        }
+    }
+}
+
+/// Evicts the oldest entry from `h`'s FIFO quarantine, verifying all `0xDD` bytes.
+@cold
+@overflow(wrap)
+priv fn scrub_evict_one(h: u64) {
+    let ring = std.rt.cell_load_at<u64>(h + HEAP_QUAR_PTR)
+    let len = std.rt.cell_load_at<u32>(h + HEAP_QUAR_LEN).to_u64()
+    if ring == 0 || len == 0 {
+        return
+    }
+    let head = std.rt.cell_load_at<u32>(h + HEAP_QUAR_HEAD).to_u64()
+    let slot = ring + (head << 4)
+    let ptr = std.rt.cell_load_at<u64>(slot)
+    let usable = std.rt.cell_load_at<u64>(slot + 8)
+    std.rt.cell_store_at<u64>(slot, 0)
+    std.rt.cell_store_at<u64>(slot + 8, 0)
+    std.rt.cell_store_at<u32>(h + HEAP_QUAR_HEAD, ((head + 1) & (QUAR_CAP_ENTRIES - 1)).to_u32())
+    std.rt.cell_store_at<u32>(h + HEAP_QUAR_LEN, (len - 1).to_u32())
+    let qb = std.rt.cell_load_at<u64>(h + HEAP_QUAR_BYTES)
+    std.rt.cell_store_at<u64>(h + HEAP_QUAR_BYTES, if qb > usable { qb - usable } else { 0 })
+    scrub_release_verified(h, ptr, usable)
+}
+
+/// Verifies and drains every entry in `h`'s quarantine.
+@cold
+@overflow(wrap)
+priv fn scrub_flush_quarantine(h: u64) {
+    while std.rt.cell_load_at<u32>(h + HEAP_QUAR_LEN) > 0 {
+        scrub_evict_one(h)
+    }
+}
+
+/// Enqueues `(ptr, usable)` (already filled with `0xDD`) into `h`'s bounded quarantine,
+/// or releases it immediately if `usable > QUAR_MAX_ITEM` or ring allocation fails.
+@cold
+@overflow(wrap)
+priv fn scrub_enqueue(h: u64, ptr: u64, usable: u64) {
+    if h == 0 || usable > QUAR_MAX_ITEM {
+        scrub_release_verified(h, ptr, usable)
+        return
+    }
+    let ring = std.rt.cell_load_at<u64>(h + HEAP_QUAR_PTR)
+    if ring == 0 {
+        let g = std.rt.cell_load_at<u64>(h + HEAP_GLOBAL_PTR)
+        let pg = std.rt.cell_load_at<u64>(g + G_OS_PAGE_SIZE)
+        let sz = if pg > QUAR_RING_BYTES { pg } else { QUAR_RING_BYTES }
+        ring = os_alloc_raw(sz)
+        if ring == 0 {
+            scrub_release_verified(h, ptr, usable)
+            return
+        }
+        stat_add(g, G_STAT_MAPPED, sz)
+        stat_add(g, G_STAT_COMMITTED, sz)
+        std.rt.cell_store_at<u64>(h + HEAP_QUAR_PTR, ring)
+    }
+    while std.rt.cell_load_at<u32>(h + HEAP_QUAR_LEN).to_u64() >= QUAR_CAP_ENTRIES
+        || std.rt.cell_load_at<u64>(h + HEAP_QUAR_BYTES) + usable > QUAR_CAP_BYTES
+    {
+        if std.rt.cell_load_at<u32>(h + HEAP_QUAR_LEN) == 0 {
+            break
+        }
+        scrub_evict_one(h)
+    }
+    let head = std.rt.cell_load_at<u32>(h + HEAP_QUAR_HEAD).to_u64()
+    let len = std.rt.cell_load_at<u32>(h + HEAP_QUAR_LEN).to_u64()
+    let idx = (head + len) & (QUAR_CAP_ENTRIES - 1)
+    let slot = ring + (idx << 4)
+    std.rt.cell_store_at<u64>(slot, ptr)
+    std.rt.cell_store_at<u64>(slot + 8, usable)
+    std.rt.cell_store_at<u32>(h + HEAP_QUAR_LEN, (len + 1).to_u32())
+    let qb = std.rt.cell_load_at<u64>(h + HEAP_QUAR_BYTES)
+    std.rt.cell_store_at<u64>(h + HEAP_QUAR_BYTES, qb + usable)
+}
+
+/// Checked `SCRUB`-mode free (validates radix ownership before any dereference).
+@cold
+@overflow(wrap)
+priv fn scrub_free(g: u64, ptr: u64, check_size: u64, has_size: bool) {
+    if ptr == 0 {
+        return
+    }
+    if (ptr & 15) != 0 {
+        trap_double_free()
+        return
+    }
+    let base = seg_of_ptr(ptr)
+    if !radix_get(g, base) {
+        trap_double_free()
+        return
+    }
+    let owner = std.rt.atomic_load_at<u64>(base + SEG_OWNER, std.sync.Ordering.Acquire)
+    if owner == HUGE_OWNER {
+        huge_free(g, base, ptr, check_size, has_size, true)
+        return
+    }
+    let off = ptr & SEG_OFF_MASK
+    if off < SLICE_SIZE || owner == 0 {
+        trap_double_free()
+        return
+    }
+    let seed = std.rt.cell_load_at<u64>(g + G_SEED)
+    if std.rt.cell_load_at<u64>(base + SEG_MAGIC) != (base ^ seed) {
+        trap_double_free()
+        return
+    }
+    let slice_idx = off >> SLICE_SHIFT
+    let desc = slice_desc_at(base, slice_idx)
+    let kind = std.rt.atomic_load_at<u8>(desc + SD_KIND, std.sync.Ordering.Acquire)
+    let self_h = std.rt.tls_get(TLS_REAL_HEAP)
+
+    if kind == SLICE_KIND_SMALL {
+        let bsz = std.rt.cell_load_at<u32>(desc + SD_BLOCK_SIZE).to_u64()
+        let cap = std.rt.atomic_load_at<u16>(desc + SD_CAPACITY, std.sync.Ordering.Acquire).to_u64()
+        let in_slice = off & 0xFFFF
+        if bsz == 0 || (in_slice % bsz) != 0 || (in_slice / bsz) >= cap || cap > (SLICE_SIZE / bsz) {
+            trap_double_free()
+            return
+        }
+        if has_size && check_size > bsz {
+            trap_double_free()
+            return
+        }
+        let blk_idx = in_slice / bsz
+        if !scrub_try_mark_freed(base, slice_idx, blk_idx) {
+            trap_double_free()
+            return
+        }
+        fill_bytes(ptr, bsz, SCRUB_BYTE)
+        if self_h != 0 {
+            scrub_enqueue(self_h, ptr, bsz)
+        } else {
+            scrub_release_verified(0, ptr, bsz)
+        }
+    } else if kind == SLICE_KIND_EXTENT {
+        let (e_addr, _, gr, hdr_off, fl) = ext_validate_live(base, ptr, seed)
+        if e_addr == 0 {
+            return
+        }
+        let usable = (gr << GRANULE_SHIFT) - hdr_off
+        if has_size && check_size > usable {
+            trap_double_free()
+            return
+        }
+        if (fl & EXT_FLAG_SCRUB_QUAR) != 0 {
+            trap_double_free()
+            return
+        }
+        // Atomically transition `flags` to `EXT_FLAG_SCRUB_QUAR` to catch concurrent double-free.
+        let old_w0 = ext_pack_w0(gr, hdr_off, EXT_STATE_LIVE, fl)
+        let new_w0 = ext_pack_w0(gr, hdr_off, EXT_STATE_LIVE, fl | EXT_FLAG_SCRUB_QUAR)
+        let (_, won) = std.rt.atomic_cas_at<u64>(
+            e_addr, old_w0, new_w0,
+            std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+        )
+        if !won {
+            trap_double_free()
+            return
+        }
+        std.rt.atomic_store_at<u64>(e_addr + 8, ext_chk(e_addr, new_w0, seed), std.sync.Ordering.Release)
+        fill_bytes(ptr, usable, SCRUB_BYTE)
+        if self_h != 0 {
+            scrub_enqueue(self_h, ptr, usable)
+        } else {
+            scrub_release_verified(0, ptr, usable)
+        }
+    } else {
+        trap_double_free()
+    }
+}
+
+/// Verifies every currently quarantined block on the calling thread is intact `0xDD`.
+/// Returns `true` if all intact, or traps `TRAP_USE_AFTER_FREE` on corruption.
+@cold
+@overflow(wrap)
+pub fn scrub_verify_quarantine() -> bool {
+    let h = std.rt.tls_get(TLS_REAL_HEAP)
+    if h == 0 {
+        return true
+    }
+    let ring = std.rt.cell_load_at<u64>(h + HEAP_QUAR_PTR)
+    let len = std.rt.cell_load_at<u32>(h + HEAP_QUAR_LEN).to_u64()
+    if ring == 0 || len == 0 {
+        return true
+    }
+    let head = std.rt.cell_load_at<u32>(h + HEAP_QUAR_HEAD).to_u64()
+    let i: u64 = 0
+    while i < len {
+        let slot = ring + (((head + i) & (QUAR_CAP_ENTRIES - 1)) << 4)
+        let ptr = std.rt.cell_load_at<u64>(slot)
+        let usable = std.rt.cell_load_at<u64>(slot + 8)
+        if !check_filled(ptr, usable, SCRUB_BYTE, SCRUB_WORD) {
+            trap_use_after_free()
+            return false
+        }
+        i += 1
+    }
+    true
+}

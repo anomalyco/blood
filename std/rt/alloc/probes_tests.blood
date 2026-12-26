@@ -1,0 +1,2853 @@
+/// Adversarial hard probes P1-P12 for `std.rt.alloc`.
+///
+/// Every probe runs in an isolated forked child with `alarm(20)` and distinct
+/// non-zero exit codes per sub-check (plus `std.test.expect_trap_msg` for trap
+/// assertions) so mock-OS, scrub, atfork, and exact `stats()` checks never
+/// pollute sibling tests.
+namespace std.rt.alloc
+
+// ---------------------------------------------------------------------------
+// POSIX / Linux test-only extern services and thread dispatch
+// ---------------------------------------------------------------------------
+
+@target(os: "linux", os: "macos")
+priv shareable extern service PrChildSys {
+    fn fork() -> i32 = "fork"
+    fn waitpid(pid: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    fn alarm(seconds: u32) -> u32 = "alarm"
+    fn usleep(usec: u32) -> i32 = "usleep"
+    fn create(mut tid: u64, attr: u64, start: std.ffi.CFn<u64>, arg: u64) -> i32 = "pthread_create"
+    fn join(tid: u64, retval: u64) -> i32 = "pthread_join"
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service PrThreadSym {
+    @c_symbol("blood_rt_alloc_pr_thread_entry") fn entry() -> std.ffi.CFn<u64>
+}
+
+@target(os: "linux")
+priv shareable extern service PrLinuxSys {
+    fn setrlimit(resource: i32, mut rlim: RLimit) -> i32 = "setrlimit"
+    fn read_raw(fd: i32, buf: u64, count: u64) -> i64 = "read"
+}
+
+priv const PR_MAP_FIXED_NOREPLACE_LINUX: i32 = 0x100000
+
+priv const PR_WK_P1_OWNER: u64 = 1
+priv const PR_WK_P1_TRIMMER: u64 = 2
+priv const PR_WK_P1_ALLOC: u64 = 3
+priv const PR_WK_P1_RACE_OWNER: u64 = 4
+priv const PR_WK_P1_RACE_TRIM: u64 = 5
+priv const PR_WK_P1_RACE_ALLOC: u64 = 6
+priv const PR_WK_P2_OWNER: u64 = 7
+priv const PR_WK_P2_RACE_OWNER: u64 = 8
+priv const PR_WK_P2_RACE_FREER: u64 = 9
+priv const PR_WK_P3_TORTURE: u64 = 10
+priv const PR_WK_P6_PRODUCER: u64 = 11
+priv const PR_WK_P6_REALLOC: u64 = 12
+priv const PR_WK_P9_CHURN: u64 = 13
+priv const PR_WK_P9_TRIM: u64 = 14
+priv const PR_WK_P9_FOREIGN_FORK: u64 = 15
+priv const PR_WK_P9_CHILD_SMOKE: u64 = 16
+priv const PR_WK_P9_MAKE_IDLE: u64 = 17
+priv const PR_WK_P10_REMOTE_FREE: u64 = 18
+priv const PR_WK_P11_TINY: u64 = 19
+priv const PR_WK_P12_FOREIGN: u64 = 20
+priv const PR_WK_P12_BATCH_SRC: u64 = 21
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn pr_word_of_byte(b: u8) -> u64 {
+    b.to_u64() * 0x0101_0101_0101_0101
+}
+
+priv fn pr_fill(addr: u64, len: u64, b: u8) {
+    fill_bytes(addr, len, b)
+}
+
+priv fn pr_check(addr: u64, len: u64, b: u8) -> bool {
+    check_filled(addr, len, b, pr_word_of_byte(b))
+}
+
+priv fn pr_reset_global() {
+    tls_disarm()
+    std.rt.tls_set(TLS_REAL_HEAP, 0)
+    std.rt.tls_set(TLS_TRIM_EPOCH, 0)
+    std.rt.tls_set(TLS_ALLOC_FLAGS, 0)
+    std.rt.atomic_store_at<u64>(root_slot(ROOT_ALLOC_OS_MOCK), 0, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u64>(root_slot(ROOT_ALLOC_GLOBAL), 0, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u32>(root_slot(ROOT_ALLOC_STATE), INIT_UNINIT, std.sync.Ordering.Release)
+}
+
+priv fn pr_sleep_us(usec: u32) {
+    if std.os.target_os() < 2 {
+        let _ = provide { PrChildSys } { PrChildSys.usleep(usec) }
+    }
+}
+
+priv fn pr_wait_u32_eq(addr: u64, want: u32) {
+    loop {
+        let cur = std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire)
+        if cur == want {
+            return
+        }
+        std.rt.park_u32_raw(addr, cur)
+    }
+}
+
+priv fn pr_signal_u32(addr: u64, val: u32) {
+    std.rt.atomic_store_at<u32>(addr, val, std.sync.Ordering.Release)
+    std.rt.wake_all_u32_raw(addr)
+}
+
+priv fn pr_wait_child(pid: i32) -> i32 {
+    if std.os.target_os() >= 2 {
+        return 0
+    }
+    let st = std.sys.SpawnStatus { value: 0 }
+    loop {
+        let rc = provide { PrChildSys } {
+            PrChildSys.waitpid(pid, mut st, 0) catch {
+                std.os.Errno { code } => if code == std.os.EINTR { -2 } else { -1 },
+            }
+        }
+        if rc == -2 {
+            continue
+        }
+        if rc < 0 {
+            return -201
+        }
+        let raw = st.value
+        let sig = raw & 127
+        if sig != 0 {
+            return 0 - sig
+        }
+        return (raw >> 8) & 255
+    }
+}
+
+priv fn pr_run_child(alarm_sec: u32, body: || -> i32) -> i32 {
+    if std.os.target_os() >= 2 {
+        return 0
+    }
+    let pid = provide { PrChildSys } { PrChildSys.fork() }
+    if pid < 0 {
+        return -200
+    }
+    if pid == 0 {
+        let _ = provide { PrChildSys } { PrChildSys.alarm(alarm_sec) }
+        pr_reset_global()
+        let code = body()
+        provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
+        return code
+    }
+    pr_wait_child(pid)
+}
+
+/// Spawns a raw pthread using a caller-owned 24-byte descriptor at `slot`.
+@overflow(wrap)
+priv fn pr_spawn(slot: u64, kind: u64, ctx: u64, id: u64) -> (u64, bool) {
+    if std.os.target_os() >= 2 {
+        return (0, false)
+    }
+    // Keep `blood_rt_alloc_pr_thread_entry` rooted for `close.blood`.
+    if false {
+        let _ = pr_thread_entry(0)
+    }
+    std.rt.cell_store_at<u64>(slot, kind)
+    std.rt.cell_store_at<u64>(slot + 8, ctx)
+    std.rt.cell_store_at<u64>(slot + 16, id)
+    let sym = provide { PrThreadSym } { PrThreadSym.entry() }
+    let tid: u64 = 0
+    let rc = provide { PrChildSys } { PrChildSys.create(mut tid, 0, sym, slot) }
+    (tid, rc == 0)
+}
+
+priv fn pr_join(tid: u64) -> bool {
+    if std.os.target_os() >= 2 {
+        return true
+    }
+    provide { PrChildSys } { PrChildSys.join(tid, 0) } == 0
+}
+
+@overflow(wrap)
+priv fn pr_mock_new(flags: u64) -> u64 {
+    let m = os_alloc_raw(4096)
+    if m == 0 {
+        return 0
+    }
+    fill_bytes(m, MOCK_SIZE, 0)
+    std.rt.atomic_store_at<u64>(m + MOCK_FLAGS, flags, std.sync.Ordering.Release)
+    m
+}
+
+priv fn pr_record_err(err_at: u64, code: u32) {
+    let _ = std.rt.atomic_cas_at<u32>(
+        err_at, 0, code, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed,
+    )
+}
+
+/// Returns a deterministic non-zero, non-0xDD tag byte in `0x11..=0xCC`.
+@overflow(wrap)
+priv fn pr_tag_byte(seed: u64) -> u8 {
+    let v = (mix64(seed) % 188) + 0x11
+    v.to_u8()
+}
+
+/// Writes a self-describing tagged block (`size >= 32`).
+@overflow(wrap)
+priv fn pr_stamp_block(ptr: u64, sz: u64, tag: u8) {
+    std.rt.cell_store_at<u64>(ptr, sz)
+    std.rt.cell_store_at<u64>(ptr + 8, tag.to_u64() ^ 0x5A5A_0000_0000_0000)
+    pr_fill(ptr + 16, sz - 16, tag)
+}
+
+/// Verifies a self-describing tagged block (`size >= 32`).
+@overflow(wrap)
+priv fn pr_verify_block(ptr: u64) -> bool {
+    let sz = std.rt.cell_load_at<u64>(ptr)
+    if sz < 32 || sz > 65_536 {
+        return false
+    }
+    let tw = std.rt.cell_load_at<u64>(ptr + 8)
+    if (tw & 0xFFFF_FFFF_FFFF_FF00) != 0x5A5A_0000_0000_0000 {
+        return false
+    }
+    let tag = (tw & 0xFF).to_u8()
+    if tag == 0 || tag == SCRUB_BYTE {
+        return false
+    }
+    pr_check(ptr + 16, sz - 16, tag)
+}
+
+/// Reads a `KiB` numeric field from `/proc/self/status` on Linux (returns 0 if absent).
+@overflow(wrap)
+priv fn pr_read_proc_status_kib(buf: u64, key: [u8; 8], key_len: u64) -> u64 {
+    if !std.os.linux() {
+        return 0
+    }
+    // "/proc/self/status\0"
+    let path = ProcPathBuf {
+        bytes: [
+            47, 112, 114, 111, 99, 47, 115, 101, 108, 102, 47, 115, 116, 97, 116, 117,
+            115, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
+    }
+    let fd = provide { AllocLinuxVm } { AllocLinuxVm.open_ro(mut path, O_RDONLY_CLOEXEC_LINUX) }
+    if fd < 0 {
+        return 0
+    }
+    let n_raw = provide { PrLinuxSys } { PrLinuxSys.read_raw(fd, buf, 4096) }
+    let _ = provide { AllocLinuxVm } { AllocLinuxVm.close_fd(fd) }
+    if n_raw <= 0 {
+        return 0
+    }
+    let n = n_raw.to_u64()
+    let i: u64 = 0
+    while i + key_len < n {
+        if i == 0 || std.rt.cell_load_at<u8>(buf + i - 1) == 10 {
+            let matched = true
+            let j: u64 = 0
+            while j < key_len {
+                if std.rt.cell_load_at<u8>(buf + i + j) != key[j] {
+                    matched = false
+                    break
+                }
+                j += 1
+            }
+            if matched {
+                let p = i + key_len
+                while p < n {
+                    let c = std.rt.cell_load_at<u8>(buf + p)
+                    if c >= 48 && c <= 57 {
+                        break
+                    }
+                    if c == 10 {
+                        return 0
+                    }
+                    p += 1
+                }
+                let val: u64 = 0
+                while p < n {
+                    let c = std.rt.cell_load_at<u8>(buf + p)
+                    if c < 48 || c > 57 {
+                        break
+                    }
+                    val = val * 10 + (c - 48).to_u64()
+                    p += 1
+                }
+                return val
+            }
+        }
+        i += 1
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Worker implementations
+// ---------------------------------------------------------------------------
+
+// P1 ctx layout (4096 B):
+//   0: b_keep (u64), 8: seg (u64), 16: heap (u64)
+//   24: pause (u32), 28: t1_ready (u32), 32: t1_go_exit (u32), 36: t1_done (u32)
+//   40: err (u32), 44: t2_done (u32), 48: t3_done (u32)
+//   256..: thread slots (32 B each)
+@overflow(wrap)
+priv fn pr_wk_p1_owner(ctx: u64) {
+    let b_keep = alloc(64)
+    let b_dirty = alloc(131_000)
+    if b_keep == 0 || b_dirty == 0 {
+        pr_record_err(ctx + 40, 1)
+        pr_signal_u32(ctx + 28, 1)
+        return
+    }
+    let seg = b_keep & SEG_MASK
+    if (b_dirty & SEG_MASK) != seg {
+        pr_record_err(ctx + 40, 2)
+    }
+    pr_fill(b_keep, 64, 0x2B)
+    pr_fill(b_dirty, 131_000, 0x3A)
+    free(b_dirty)
+    let h = std.rt.tls_get(TLS_REAL_HEAP)
+    if h == 0 || std.rt.atomic_load_at<u64>(h + HEAP_RETAINED_FREE, std.sync.Ordering.Relaxed) < SLICE_SIZE {
+        pr_record_err(ctx + 40, 3)
+    }
+    std.rt.cell_store_at<u64>(ctx, b_keep)
+    std.rt.cell_store_at<u64>(ctx + 8, seg)
+    std.rt.cell_store_at<u64>(ctx + 16, h)
+    pr_signal_u32(ctx + 28, 1)
+    pr_wait_u32_eq(ctx + 32, 1)
+    thread_exit()
+    pr_signal_u32(ctx + 36, 1)
+}
+
+@overflow(wrap)
+priv fn pr_wk_p1_trimmer(ctx: u64) {
+    let _ = trim()
+    pr_signal_u32(ctx + 44, 1)
+}
+
+@overflow(wrap)
+priv fn pr_wk_p1_alloc(ctx: u64) {
+    let i: u64 = 0
+    while i < 16 {
+        let p1 = alloc(64)
+        let p2 = alloc(65_472)
+        let p3 = alloc(131_000)
+        if p1 == 0 || p2 == 0 || p3 == 0 {
+            pr_record_err(ctx + 40, 4)
+            break
+        }
+        pr_fill(p1, 64, 0x5C)
+        pr_fill(p2, 65_472, 0x5C)
+        pr_fill(p3, 131_000, 0x5C)
+        if !pr_check(p1, 64, 0x5C) || !pr_check(p2, 65_472, 0x5C) || !pr_check(p3, 131_000, 0x5C) {
+            pr_record_err(ctx + 40, 5)
+            free(p1)
+            free(p2)
+            free(p3)
+            break
+        }
+        free(p1)
+        free(p2)
+        free(p3)
+        i += 1
+    }
+    thread_exit()
+    pr_signal_u32(ctx + 48, 1)
+}
+
+// P1 race ctx: 0: b_keep (atomic u64), 8: heap (atomic u64), 16: err (u32), 20: stop (u32)
+@overflow(wrap)
+priv fn pr_wk_p1_race_owner(ctx: u64) {
+    let bk = alloc(64)
+    let bd = alloc(131_000)
+    if bk == 0 || bd == 0 {
+        pr_record_err(ctx + 16, 10)
+        return
+    }
+    pr_fill(bk, 64, 0x5C)
+    pr_fill(bd, 131_000, 0x5C)
+    free(bd)
+    let h = std.rt.tls_get(TLS_REAL_HEAP)
+    std.rt.atomic_store_at<u64>(ctx + 8, h, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u64>(ctx, bk, std.sync.Ordering.Release)
+    thread_exit()
+}
+
+@overflow(wrap)
+priv fn pr_wk_p1_race_trim(ctx: u64) {
+    let i: u64 = 0
+    while i < 8 && std.rt.atomic_load_at<u32>(ctx + 20, std.sync.Ordering.Acquire) == 0 {
+        let _ = trim()
+        let h = std.rt.atomic_load_at<u64>(ctx + 8, std.sync.Ordering.Acquire)
+        if h != 0 {
+            let _ = try_reap_idle(h, true)
+        }
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn pr_wk_p1_race_alloc(ctx: u64) {
+    let i: u64 = 0
+    while i < 8 {
+        let p = alloc(65_472)
+        if p == 0 {
+            pr_record_err(ctx + 16, 11)
+            break
+        }
+        pr_fill(p, 65_472, 0x5C)
+        if !pr_check(p, 65_472, 0x5C) {
+            pr_record_err(ctx + 16, 12)
+            free(p)
+            break
+        }
+        free(p)
+        i += 1
+    }
+    thread_exit()
+}
+
+// P2 owner ctx: 0: heap (u64), 8: count (u64), 16: bsz (u64), 24: err (u32), 64..: ptrs[count]
+@overflow(wrap)
+priv fn pr_wk_p2_owner(ctx: u64) {
+    let count = std.rt.cell_load_at<u64>(ctx + 8)
+    let bsz = std.rt.cell_load_at<u64>(ctx + 16)
+    let i: u64 = 0
+    while i < count {
+        let p = alloc(bsz)
+        if p == 0 {
+            pr_record_err(ctx + 24, 1)
+            break
+        }
+        pr_fill(p, bsz, 0x61)
+        std.rt.cell_store_at<u64>(ctx + 64 + (i << 3), p)
+        i += 1
+    }
+    let h = std.rt.tls_get(TLS_REAL_HEAP)
+    std.rt.cell_store_at<u64>(ctx, h)
+    thread_exit()
+}
+
+// P2 race ctx: 0: err (u32), 4: ready (u32), 64..: 128 atomic u64 ptr slots
+@overflow(wrap)
+priv fn pr_wk_p2_race_owner(ctx: u64) {
+    let i: u64 = 0
+    while i < 100 {
+        let p = alloc(512)
+        if p == 0 {
+            pr_record_err(ctx, 1)
+            break
+        }
+        std.rt.cell_store_at<u64>(p, 0xCAFE_0000 + i)
+        std.rt.atomic_store_at<u64>(ctx + 64 + (i << 3), p, std.sync.Ordering.Release)
+        if i == 30 {
+            pr_signal_u32(ctx + 4, 1)
+        }
+        i += 1
+    }
+    pr_signal_u32(ctx + 4, 1)
+    thread_exit()
+}
+
+@overflow(wrap)
+priv fn pr_wk_p2_race_freer(ctx: u64, id: u64) {
+    pr_wait_u32_eq(ctx + 4, 1)
+    let freed: u64 = 0
+    let start = id * 50
+    let end = start + 50
+    while freed < 50 {
+        let i = start
+        while i < end {
+            let slot = ctx + 64 + (i << 3)
+            let p = std.rt.atomic_load_at<u64>(slot, std.sync.Ordering.Acquire)
+            if p != 0 {
+                let got = std.rt.atomic_swap_at<u64>(slot, 0, std.sync.Ordering.AcqRel)
+                if got != 0 {
+                    if std.rt.cell_load_at<u64>(got) != 0xCAFE_0000 + i {
+                        pr_record_err(ctx, 2)
+                    }
+                    free(got)
+                    freed += 1
+                }
+            }
+            i += 1
+        }
+        if freed < 50 {
+            std.rt.spin_loop_hint()
+        }
+    }
+    thread_exit()
+}
+
+// P3 torture ctx (4096 B):
+//   0: err (u32), 64..576: 64 shared atomic u64 slots
+//   1024..: 8 * 64 B per-worker local arrays (8 u64 each)
+//   2048..: thread slots
+@overflow(wrap)
+priv fn pr_wk_p3_torture(ctx: u64, id: u64) {
+    let sizes: [u64; 9] = [32, 64, 128, 256, 512, 1024, 2048, 4096, 8192]
+    let local_base = ctx + 1024 + (id << 6)
+    let rng = mix64(0x1234_5678_9ABC_DEF0 ^ (id + 1))
+    let it: u64 = 0
+    while it < 500 {
+        rng = mix64(rng + it + 1)
+        let sz = sizes[rng % 9]
+        let tag = pr_tag_byte(rng)
+        let p = alloc(sz)
+        if p == 0 {
+            pr_record_err(ctx, 1)
+            break
+        }
+        pr_stamp_block(p, sz, tag)
+        if (rng & 3) == 0 {
+            let li = (rng >> 2) & 7
+            let lat = local_base + (li << 3)
+            let old = std.rt.cell_load_at<u64>(lat)
+            std.rt.cell_store_at<u64>(lat, p)
+            if old != 0 {
+                if !pr_verify_block(old) {
+                    pr_record_err(ctx, 2)
+                }
+                free(old)
+            }
+        } else {
+            let si = (rng >> 2) & 63
+            let sat = ctx + 64 + (si << 3)
+            let old = std.rt.atomic_swap_at<u64>(sat, p, std.sync.Ordering.AcqRel)
+            if old != 0 {
+                if !pr_verify_block(old) {
+                    pr_record_err(ctx, 3)
+                }
+                free(old)
+            }
+        }
+        if (it & 31) == 15 {
+            thread_idle()
+        }
+        if (it & 63) == 63 {
+            let g = global_peek()
+            if g != 0 {
+                let hc = std.rt.atomic_load_at<u32>(g + G_HEAP_COUNT, std.sync.Ordering.Acquire).to_u64()
+                if hc > 0 {
+                    let th = heap_dir_get_raw(g, (rng >> 10) % hc)
+                    if th != 0 {
+                        let _ = try_reap_idle(th, true)
+                    }
+                }
+            }
+            thread_exit()
+        }
+        it += 1
+    }
+    let k: u64 = 0
+    while k < 8 {
+        let old = std.rt.cell_load_at<u64>(local_base + (k << 3))
+        if old != 0 {
+            if !pr_verify_block(old) {
+                pr_record_err(ctx, 4)
+            }
+            free(old)
+            std.rt.cell_store_at<u64>(local_base + (k << 3), 0)
+        }
+        k += 1
+    }
+    thread_exit()
+}
+
+// P6 remote realloc ctx: 0..32: ptrs[4], 32: ready (u32), 36: done (u32), 40: err (u32)
+@overflow(wrap)
+priv fn pr_wk_p6_producer(ctx: u64) {
+    let szs: [u64; 4] = [64, 2048, 2048, 4096]
+    let als: [u64; 4] = [64, 4096, 65_536, 8_388_608]
+    let i: u64 = 0
+    while i < 4 {
+        let p = alloc_aligned(szs[i], als[i])
+        if p == 0 || (p & (als[i] - 1)) != 0 {
+            pr_record_err(ctx + 40, (i + 1).to_u32())
+        } else {
+            pr_fill(p, szs[i], (0x31 + i).to_u8())
+            std.rt.cell_store_at<u64>(ctx + (i << 3), p)
+        }
+        i += 1
+    }
+    pr_signal_u32(ctx + 32, 1)
+    pr_wait_u32_eq(ctx + 36, 1)
+    thread_exit()
+}
+
+@overflow(wrap)
+priv fn pr_wk_p6_realloc(ctx: u64) {
+    pr_wait_u32_eq(ctx + 32, 1)
+    let old_szs: [u64; 4] = [64, 2048, 2048, 4096]
+    let new_szs: [u64; 4] = [256, 16_384, 131_072, 65_536]
+    let als: [u64; 4] = [64, 4096, 65_536, 8_388_608]
+    let i: u64 = 0
+    while i < 4 {
+        let p = std.rt.cell_load_at<u64>(ctx + (i << 3))
+        if p != 0 {
+            let np = realloc(p, new_szs[i], als[i])
+            if np == 0 || (np & (als[i] - 1)) != 0 {
+                pr_record_err(ctx + 40, (10 + i).to_u32())
+                free(p)
+            } else {
+                if !pr_check(np, old_szs[i], (0x31 + i).to_u8()) {
+                    pr_record_err(ctx + 40, (20 + i).to_u32())
+                }
+                pr_fill(np, new_szs[i], (0x51 + i).to_u8())
+                free(np)
+            }
+        }
+        i += 1
+    }
+    pr_signal_u32(ctx + 36, 1)
+    thread_exit()
+}
+
+// P9 MT fork ctx (4096 B):
+//   0: stop (u32), 4: err (u32), 8: go (u32), 64..320: 32 atomic u64 slots
+//   512..: thread slots
+@overflow(wrap)
+priv fn pr_wk_p9_churn(ctx: u64, id: u64) {
+    let rng = mix64(0x9999_0000 + id)
+    let it: u64 = 0
+    while std.rt.atomic_load_at<u32>(ctx, std.sync.Ordering.Acquire) == 0 {
+        rng = mix64(rng + it + 1)
+        let sz: u64 = if (rng & 3) == 0 { 4096 } else if (rng & 1) == 0 { 64 } else { 256 }
+        let p = alloc(sz)
+        if p == 0 {
+            pr_record_err(ctx + 4, 1)
+            break
+        }
+        std.rt.cell_store_at<u64>(p, 0xA1B2_C3D4_0000_0000 | sz)
+        let slot = ctx + 64 + (((rng >> 4) & 31) << 3)
+        let old = std.rt.atomic_swap_at<u64>(slot, p, std.sync.Ordering.AcqRel)
+        if old != 0 {
+            let hdr = std.rt.cell_load_at<u64>(old)
+            if (hdr & 0xFFFF_FFFF_0000_0000) != 0xA1B2_C3D4_0000_0000 {
+                pr_record_err(ctx + 4, 2)
+            }
+            free(old)
+        }
+        if (it & 127) == 127 {
+            thread_exit()
+        }
+        it += 1
+    }
+    thread_exit()
+}
+
+priv fn pr_wk_p9_trim(ctx: u64) {
+    while std.rt.atomic_load_at<u32>(ctx, std.sync.Ordering.Acquire) == 0 {
+        let _ = trim()
+        pr_sleep_us(200)
+    }
+}
+
+@overflow(wrap)
+priv fn pr_wk_p9_foreign_fork(ctx: u64) {
+    // Deliberately never calls `alloc` in the parent before forking.
+    pr_wait_u32_eq(ctx + 8, 1)
+    let r: u64 = 0
+    while r < 2 {
+        let pid = provide { PrChildSys } { PrChildSys.fork() }
+        if pid < 0 {
+            pr_record_err(ctx + 4, 30)
+            return
+        }
+        if pid == 0 {
+            let _ = provide { PrChildSys } { PrChildSys.alarm(10) }
+            let a = alloc(64)
+            let b = alloc(8192)
+            let code: i32 = if a == 0 || b == 0 {
+                1
+            } else {
+                pr_fill(a, 64, 0x33)
+                pr_fill(b, 8192, 0x44)
+                if !pr_check(a, 64, 0x33) || !pr_check(b, 8192, 0x44) {
+                    2
+                } else {
+                    free(a)
+                    free(b)
+                    let _ = trim()
+                    0
+                }
+            }
+            provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
+            return
+        }
+        let rc = pr_wait_child(pid)
+        if rc != 0 {
+            pr_record_err(ctx + 4, (40 + r).to_u32())
+            return
+        }
+        pr_sleep_us(500)
+        r += 1
+    }
+}
+
+priv fn pr_wk_p9_child_smoke(ctx: u64) {
+    let a = alloc(96)
+    let b = alloc(4096)
+    if a == 0 || b == 0 {
+        pr_record_err(ctx, 1)
+        return
+    }
+    pr_fill(a, 96, 0x6C)
+    pr_fill(b, 4096, 0x7D)
+    if !pr_check(a, 96, 0x6C) || !pr_check(b, 4096, 0x7D) {
+        pr_record_err(ctx, 2)
+    }
+    free(a)
+    free(b)
+    thread_exit()
+}
+
+// P9(b) make-idle ctx: 0: heap (u64), 8: keep_ptr (u64), 16: seg (u64), 24: keep_flag (u64)
+@overflow(wrap)
+priv fn pr_wk_p9_make_idle(ctx: u64) {
+    let keep_flag = std.rt.cell_load_at<u64>(ctx + 24)
+    let p = alloc(65_472)
+    let h = std.rt.tls_get(TLS_REAL_HEAP)
+    std.rt.cell_store_at<u64>(ctx, h)
+    if p != 0 {
+        std.rt.cell_store_at<u64>(ctx + 16, p & SEG_MASK)
+        if keep_flag != 0 {
+            let d = alloc(65_472)
+            if d != 0 {
+                pr_fill(d, 65_472, 0x22)
+                free(d)
+            }
+            pr_fill(p, 65_472, 0x11)
+            std.rt.cell_store_at<u64>(ctx + 8, p)
+        } else {
+            free(p)
+        }
+    }
+    thread_exit()
+}
+
+// P10 remote free ctx: 0: ptr (u64)
+priv fn pr_wk_p10_remote_free(ctx: u64) {
+    let p = std.rt.cell_load_at<u64>(ctx)
+    free(p)
+    thread_exit()
+}
+
+// P11 tiny_mt8 ctx: 0: arrived (u32), 4: release (u32), 8: err (u32)
+@overflow(wrap)
+priv fn pr_wk_p11_tiny(ctx: u64) {
+    let p = alloc(16)
+    if p == 0 {
+        pr_record_err(ctx + 8, 1)
+    } else {
+        pr_fill(p, 16, 0xAB)
+    }
+    let prev = std.rt.atomic_fetch_add_at<u32>(ctx, 1, std.sync.Ordering.AcqRel)
+    if prev + 1 == 8 {
+        std.rt.wake_all_u32_raw(ctx)
+    }
+    pr_wait_u32_eq(ctx + 4, 1)
+    if p != 0 {
+        if !pr_check(p, 16, 0xAB) {
+            pr_record_err(ctx + 8, 2)
+        }
+        free(p)
+    }
+    thread_exit()
+}
+
+// P12(a) foreign thread ctx:
+//   0: main_blk (u64), 8: heap (u64), 16: err (u32), 32..72: 5 handed-off ptrs (4 small + 1 ext)
+// Deliberately NEVER calls `thread_exit()`.
+@overflow(wrap)
+priv fn pr_wk_p12_foreign(ctx: u64) {
+    let i: u64 = 0
+    while i < 8 {
+        let p = alloc(64)
+        if p == 0 {
+            pr_record_err(ctx + 16, 1)
+            return
+        }
+        pr_fill(p, 64, 0x55)
+        if i < 4 {
+            std.rt.cell_store_at<u64>(ctx + 32 + (i << 3), p)
+        } else {
+            free(p)
+        }
+        i += 1
+    }
+    let e0 = alloc(4096)
+    let e1 = alloc(4096)
+    if e0 == 0 || e1 == 0 {
+        pr_record_err(ctx + 16, 2)
+        return
+    }
+    pr_fill(e0, 4096, 0x66)
+    pr_fill(e1, 4096, 0x77)
+    std.rt.cell_store_at<u64>(ctx + 64, e0)
+    free(e1)
+    let mb = std.rt.cell_load_at<u64>(ctx)
+    if mb != 0 {
+        free(mb)
+    }
+    std.rt.cell_store_at<u64>(ctx + 8, std.rt.tls_get(TLS_REAL_HEAP))
+}
+
+// P12(b) remote 16 B producer: 0: err (u32), 8..: 64 u64 ptrs
+@overflow(wrap)
+priv fn pr_wk_p12_batch_src(ctx: u64) {
+    let i: u64 = 0
+    while i < 64 {
+        let p = alloc_16()
+        if p == 0 {
+            pr_record_err(ctx, 1)
+            break
+        }
+        std.rt.cell_store_at<u64>(p, 0x1616_0000 + i)
+        std.rt.cell_store_at<u64>(ctx + 8 + (i << 3), p)
+        i += 1
+    }
+    thread_exit()
+}
+
+@c_fn("blood_rt_alloc_pr_thread_entry")
+@overflow(wrap)
+priv fn pr_thread_entry(arg: u64) -> u64 {
+    if arg == 0 {
+        return 0
+    }
+    let kind = std.rt.cell_load_at<u64>(arg)
+    let ctx = std.rt.cell_load_at<u64>(arg + 8)
+    let id = std.rt.cell_load_at<u64>(arg + 16)
+    if kind == PR_WK_P1_OWNER {
+        pr_wk_p1_owner(ctx)
+    } else if kind == PR_WK_P1_TRIMMER {
+        pr_wk_p1_trimmer(ctx)
+    } else if kind == PR_WK_P1_ALLOC {
+        pr_wk_p1_alloc(ctx)
+    } else if kind == PR_WK_P1_RACE_OWNER {
+        pr_wk_p1_race_owner(ctx)
+    } else if kind == PR_WK_P1_RACE_TRIM {
+        pr_wk_p1_race_trim(ctx)
+    } else if kind == PR_WK_P1_RACE_ALLOC {
+        pr_wk_p1_race_alloc(ctx)
+    } else if kind == PR_WK_P2_OWNER {
+        pr_wk_p2_owner(ctx)
+    } else if kind == PR_WK_P2_RACE_OWNER {
+        pr_wk_p2_race_owner(ctx)
+    } else if kind == PR_WK_P2_RACE_FREER {
+        pr_wk_p2_race_freer(ctx, id)
+    } else if kind == PR_WK_P3_TORTURE {
+        pr_wk_p3_torture(ctx, id)
+    } else if kind == PR_WK_P6_PRODUCER {
+        pr_wk_p6_producer(ctx)
+    } else if kind == PR_WK_P6_REALLOC {
+        pr_wk_p6_realloc(ctx)
+    } else if kind == PR_WK_P9_CHURN {
+        pr_wk_p9_churn(ctx, id)
+    } else if kind == PR_WK_P9_TRIM {
+        pr_wk_p9_trim(ctx)
+    } else if kind == PR_WK_P9_FOREIGN_FORK {
+        pr_wk_p9_foreign_fork(ctx)
+    } else if kind == PR_WK_P9_CHILD_SMOKE {
+        pr_wk_p9_child_smoke(ctx)
+    } else if kind == PR_WK_P9_MAKE_IDLE {
+        pr_wk_p9_make_idle(ctx)
+    } else if kind == PR_WK_P10_REMOTE_FREE {
+        pr_wk_p10_remote_free(ctx)
+    } else if kind == PR_WK_P11_TINY {
+        pr_wk_p11_tiny(ctx)
+    } else if kind == PR_WK_P12_FOREIGN {
+        pr_wk_p12_foreign(ctx)
+    } else if kind == PR_WK_P12_BATCH_SRC {
+        pr_wk_p12_batch_src(ctx)
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// P1: trim vs thread_exit vs try_reap_idle
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn pr_p1_body() -> i32 {
+    let ctx = os_alloc_raw(4096)
+    let mock = pr_mock_new(0)
+    if ctx == 0 || mock == 0 {
+        return 1
+    }
+    let g = global_ensure()
+    if g == 0 {
+        return 2
+    }
+    // Ensure `trim()` takes `os_purge` (not `os_decommit`) even on strict-overcommit hosts.
+    std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, 0, std.sync.Ordering.Release)
+
+    let (t1, ok1) = pr_spawn(ctx + 256, PR_WK_P1_OWNER, ctx, 0)
+    if !ok1 {
+        return 3
+    }
+    pr_wait_u32_eq(ctx + 28, 1)
+    if std.rt.atomic_load_at<u32>(ctx + 40, std.sync.Ordering.Acquire) != 0 {
+        pr_signal_u32(ctx + 32, 1)
+        let _ = pr_join(t1)
+        return 4
+    }
+    let b_keep = std.rt.cell_load_at<u64>(ctx)
+    let seg = std.rt.cell_load_at<u64>(ctx + 8)
+    let h = std.rt.cell_load_at<u64>(ctx + 16)
+    let pause_at = ctx + 24
+
+    std.rt.atomic_store_at<u64>(mock + MOCK_PURGE_PAUSE_ADDR, pause_at, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u32>(mock + MOCK_PURGE_PAUSE_ONCE, 1, std.sync.Ordering.Release)
+    set_os_mock(mock)
+
+    let (t2, ok2) = pr_spawn(ctx + 288, PR_WK_P1_TRIMMER, ctx, 0)
+    if !ok2 {
+        pr_signal_u32(ctx + 32, 1)
+        let _ = pr_join(t1)
+        return 5
+    }
+    // Wait until T2 is paused inside `os_purge` holding `h.slice_lock`.
+    pr_wait_u32_eq(pause_at, 1)
+    if std.rt.atomic_load_at<u32>(h + HEAP_SLICE_LOCK, std.sync.Ordering.Acquire) == 0 {
+        pr_signal_u32(pause_at, 2)
+        pr_signal_u32(ctx + 32, 1)
+        let _ = pr_join(t1)
+        let _ = pr_join(t2)
+        return 6
+    }
+
+    // Tell T1 to call `thread_exit()`; it must block on `slice_lock` and cannot release `seg`.
+    pr_signal_u32(ctx + 32, 1)
+    pr_sleep_us(5000)
+    if std.rt.atomic_load_at<u32>(ctx + 36, std.sync.Ordering.Acquire) != 0 || !radix_get(g, seg) {
+        pr_signal_u32(pause_at, 2)
+        let _ = pr_join(t1)
+        let _ = pr_join(t2)
+        return 7
+    }
+
+    // Remote-free `b_keep` from main while T2 holds `slice_lock` and T1 waits.
+    free(b_keep)
+    pr_sleep_us(5000)
+    if std.rt.atomic_load_at<u32>(ctx + 36, std.sync.Ordering.Acquire) != 0 || !radix_get(g, seg) {
+        pr_signal_u32(pause_at, 2)
+        let _ = pr_join(t1)
+        let _ = pr_join(t2)
+        return 8
+    }
+
+    let (t3, ok3) = pr_spawn(ctx + 320, PR_WK_P1_ALLOC, ctx, 0)
+    // Release T2 so T1, T2, and T3 can all complete.
+    pr_signal_u32(pause_at, 2)
+    if !pr_join(t1) || !pr_join(t2) {
+        return 9
+    }
+    if !ok3 || !pr_join(t3) {
+        return 10
+    }
+    set_os_mock(0)
+    if std.rt.atomic_load_at<u32>(ctx + 40, std.sync.Ordering.Acquire) != 0 {
+        return 11
+    }
+    let _ = trim()
+    if stats().seg_count != 0 {
+        return 12
+    }
+
+    // 20-iteration unpaused concurrent race.
+    let rctx = ctx + 512
+    let round: u64 = 0
+    while round < 20 {
+        fill_bytes(rctx, 256, 0)
+        let (rt1, rok1) = pr_spawn(rctx + 64, PR_WK_P1_RACE_OWNER, rctx, 0)
+        let (rt2, rok2) = pr_spawn(rctx + 96, PR_WK_P1_RACE_TRIM, rctx, 0)
+        let (rt3, rok3) = pr_spawn(rctx + 128, PR_WK_P1_RACE_ALLOC, rctx, 0)
+        if !rok1 || !rok2 || !rok3 {
+            return 13
+        }
+        // Wait for `b_keep` to be published and remote-free it concurrently with exit + trim.
+        loop {
+            let bk = std.rt.atomic_swap_at<u64>(rctx, 0, std.sync.Ordering.AcqRel)
+            if bk != 0 {
+                if !pr_check(bk, 64, 0x5C) {
+                    pr_record_err(rctx + 16, 13)
+                }
+                free(bk)
+                break
+            }
+            if std.rt.atomic_load_at<u32>(rctx + 16, std.sync.Ordering.Acquire) != 0 {
+                break
+            }
+            std.rt.spin_loop_hint()
+        }
+        let _ = pr_join(rt1)
+        let _ = pr_join(rt3)
+        std.rt.atomic_store_at<u32>(rctx + 20, 1, std.sync.Ordering.Release)
+        let _ = pr_join(rt2)
+        if std.rt.atomic_load_at<u32>(rctx + 16, std.sync.Ordering.Acquire) != 0 {
+            return 14
+        }
+        round += 1
+    }
+    let _ = trim()
+    if stats().seg_count != 0 {
+        return 15
+    }
+    os_free_raw(mock, 4096)
+    os_free_raw(ctx, 4096)
+    0
+}
+
+test "probe P1: trim vs thread_exit vs try_reap_idle" {
+    if std.os.target_os() >= 2 { return }
+    let rc = pr_run_child(20, || { pr_p1_body() })
+    std.test.assert_msg(rc == 0, "probe P1 failed: rc=${rc}")
+}
+
+// ---------------------------------------------------------------------------
+// P2: Stalled DF_DELAYED trigger + idle_frees
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn pr_p2_stalled_case(ctx: u64, manual_reap: bool) -> i32 {
+    fill_bytes(ctx, 2048, 0)
+    std.rt.cell_store_at<u64>(ctx + 8, 100)
+    std.rt.cell_store_at<u64>(ctx + 16, 512)
+    let (t1, ok) = pr_spawn(ctx + 1536, PR_WK_P2_OWNER, ctx, 0)
+    if !ok || !pr_join(t1) {
+        return 1
+    }
+    if std.rt.atomic_load_at<u32>(ctx + 24, std.sync.Ordering.Acquire) != 0 {
+        return 2
+    }
+    let g = global_peek()
+    let h = std.rt.cell_load_at<u64>(ctx)
+    if g == 0 || h == 0 {
+        return 3
+    }
+    if std.rt.atomic_load_at<u32>(h + HEAP_STATE, std.sync.Ordering.Acquire) != HEAP_IDLE {
+        return 4
+    }
+    let b0 = std.rt.cell_load_at<u64>(ctx + 64)
+    let seg = b0 & SEG_MASK
+    let sidx = (b0 & SEG_OFF_MASK) >> SLICE_SHIFT
+    let page = slice_desc_at(seg, sidx)
+    let i: u64 = 1
+    while i < 100 {
+        let bi = std.rt.cell_load_at<u64>(ctx + 64 + (i << 3))
+        if (bi & SEG_MASK) != seg || ((bi & SEG_OFF_MASK) >> SLICE_SHIFT) != sidx {
+            return 5
+        }
+        i += 1
+    }
+    let old_xt = std.rt.atomic_load_at<u64>(page + SD_XTHREAD_FREE, std.sync.Ordering.Acquire)
+    if (old_xt & DF_TAG_MASK) != DF_USE_DELAYED {
+        return 6
+    }
+    // Simulate stalled R1 claiming the unique `DF_USE_DELAYED -> DF_DELAYED` trigger with `b0`.
+    let (_, won) = std.rt.atomic_cas_at<u64>(
+        page + SD_XTHREAD_FREE, old_xt, (old_xt & DF_PTR_MASK) | DF_DELAYED,
+        std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed,
+    )
+    if !won {
+        return 7
+    }
+    // Remote-free `b[1..100]`.
+    let j: u64 = 1
+    while j < 100 {
+        free(std.rt.cell_load_at<u64>(ctx + 64 + (j << 3)))
+        j += 1
+    }
+    if manual_reap {
+        let _ = try_reap_idle(h, true)
+        let xt_after = std.rt.atomic_load_at<u64>(page + SD_XTHREAD_FREE, std.sync.Ordering.Acquire)
+        if (xt_after & DF_TAG_MASK) != DF_DELAYED {
+            return 8
+        }
+        if std.rt.cell_load_at<u32>(page + SD_USED) != 1 {
+            return 9
+        }
+        if !radix_get(g, seg) || std.rt.cell_load_at<u32>(h + HEAP_SEG_COUNT) != 1 {
+            return 10
+        }
+    } else {
+        if std.rt.cell_load_at<u32>(h + HEAP_SEG_COUNT) != 1 {
+            return 11
+        }
+    }
+    // Resume R1.
+    heap_push_delayed(h, b0)
+    heap_notify_remote_free(h, true, false)
+    if std.rt.cell_load_at<u32>(h + HEAP_SEG_COUNT) != 0 {
+        return 12
+    }
+    let _ = trim()
+    if stats().seg_count != 0 {
+        return 13
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn pr_p2_body() -> i32 {
+    let ctx = os_alloc_raw(4096)
+    if ctx == 0 {
+        return 1
+    }
+    let r1 = pr_p2_stalled_case(ctx, true)
+    if r1 != 0 {
+        return 10 + r1
+    }
+    let r2 = pr_p2_stalled_case(ctx, false)
+    if r2 != 0 {
+        return 30 + r2
+    }
+    // Concurrent `LIVE -> IDLE` race across 12 rounds.
+    let round: u64 = 0
+    while round < 12 {
+        fill_bytes(ctx, 2048, 0)
+        let (to, oko) = pr_spawn(ctx + 1536, PR_WK_P2_RACE_OWNER, ctx, 0)
+        let (tf0, ok0) = pr_spawn(ctx + 1568, PR_WK_P2_RACE_FREER, ctx, 0)
+        let (tf1, ok1) = pr_spawn(ctx + 1600, PR_WK_P2_RACE_FREER, ctx, 1)
+        if !oko || !ok0 || !ok1 {
+            return 50
+        }
+        let _ = pr_join(to)
+        let _ = pr_join(tf0)
+        let _ = pr_join(tf1)
+        if std.rt.atomic_load_at<u32>(ctx, std.sync.Ordering.Acquire) != 0 {
+            return 51
+        }
+        let _ = trim()
+        if stats().seg_count != 0 {
+            return 52
+        }
+        round += 1
+    }
+    os_free_raw(ctx, 4096)
+    0
+}
+
+test "probe P2: stalled DF_DELAYED trigger and idle_frees" {
+    if std.os.target_os() >= 2 { return }
+    let rc = pr_run_child(20, || { pr_p2_body() })
+    std.test.assert_msg(rc == 0, "probe P2 failed: rc=${rc}")
+}
+
+// ---------------------------------------------------------------------------
+// P3: page_collect vs DF_DELAYED (deterministic + MT weak-memory torture)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn pr_p3_body() -> i32 {
+    // (a) Deterministic: `page_collect` and `page_rearm_delayed` never clobber `DF_DELAYED`.
+    let b0 = alloc(64)
+    let b1 = alloc(64)
+    let b2 = alloc(64)
+    let b3 = alloc(64)
+    if b0 == 0 || b1 == 0 || b2 == 0 || b3 == 0 {
+        return 1
+    }
+    let h = std.rt.tls_get(TLS_REAL_HEAP)
+    let seg = b0 & SEG_MASK
+    let sidx = (b0 & SEG_OFF_MASK) >> SLICE_SHIFT
+    let page = slice_desc_at(seg, sidx)
+    if (b1 & SEG_MASK) != seg || ((b1 & SEG_OFF_MASK) >> SLICE_SHIFT) != sidx {
+        return 2
+    }
+    let (armed0, d0) = page_rearm_delayed(page)
+    if !armed0 || d0 != 0 {
+        return 3
+    }
+    let (_, won) = std.rt.atomic_cas_at<u64>(
+        page + SD_XTHREAD_FREE, DF_USE_DELAYED, DF_DELAYED,
+        std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed,
+    )
+    if !won {
+        return 4
+    }
+    page_free_remote(h, page, b1)
+    let d1 = page_collect(page, true)
+    if d1 != 1 {
+        return 5
+    }
+    if (std.rt.atomic_load_at<u64>(page + SD_XTHREAD_FREE, std.sync.Ordering.Acquire) & DF_TAG_MASK) != DF_DELAYED {
+        return 6
+    }
+    if std.rt.cell_load_at<u32>(page + SD_USED) != 3 {
+        return 7
+    }
+    let (armed1, d2) = page_rearm_delayed(page)
+    if !armed1 || d2 != 0 {
+        return 8
+    }
+    page_free_remote(h, page, b2)
+    let (_, d3) = page_rearm_delayed(page)
+    if d3 != 1 {
+        return 9
+    }
+    if (std.rt.atomic_load_at<u64>(page + SD_XTHREAD_FREE, std.sync.Ordering.Acquire) & DF_TAG_MASK) != DF_DELAYED {
+        return 10
+    }
+    if std.rt.cell_load_at<u32>(page + SD_USED) != 2 {
+        return 11
+    }
+    heap_push_delayed(h, b0)
+    let dd = heap_drain_delayed(h)
+    if dd != 1 {
+        return 12
+    }
+    if (std.rt.atomic_load_at<u64>(page + SD_XTHREAD_FREE, std.sync.Ordering.Acquire) & DF_TAG_MASK) != DF_NO_DELAYED {
+        return 13
+    }
+    if std.rt.cell_load_at<u32>(page + SD_USED) != 1 {
+        return 14
+    }
+    free(b3)
+    let _ = trim()
+    if stats().seg_count != 0 {
+        return 15
+    }
+
+    // (b) 6-thread MT torture with local/remote small+extent, thread_idle, thread_exit, try_reap_idle.
+    let ctx = os_alloc_raw(4096)
+    if ctx == 0 {
+        return 20
+    }
+    let tids: [u64; 6] = [0; 6]
+    let i: u64 = 0
+    while i < 6 {
+        let (tid, ok) = pr_spawn(ctx + 2048 + (i << 5), PR_WK_P3_TORTURE, ctx, i)
+        if !ok {
+            return 21
+        }
+        tids[i] = tid
+        i += 1
+    }
+    let j: u64 = 0
+    while j < 6 {
+        if !pr_join(tids[j]) {
+            return 22
+        }
+        j += 1
+    }
+    let s: u64 = 0
+    while s < 64 {
+        let p = std.rt.atomic_swap_at<u64>(ctx + 64 + (s << 3), 0, std.sync.Ordering.AcqRel)
+        if p != 0 {
+            if !pr_verify_block(p) {
+                return 23
+            }
+            free(p)
+        }
+        s += 1
+    }
+    if std.rt.atomic_load_at<u32>(ctx, std.sync.Ordering.Acquire) != 0 {
+        return 24
+    }
+    let _ = trim()
+    if stats().seg_count != 0 {
+        return 25
+    }
+    os_free_raw(ctx, 4096)
+    0
+}
+
+test "probe P3: page_collect vs DF_DELAYED and MT torture" {
+    if std.os.target_os() >= 2 { return }
+    let rc = pr_run_child(20, || { pr_p3_body() })
+    std.test.assert_msg(rc == 0, "probe P3 failed: rc=${rc}")
+}
+
+// ---------------------------------------------------------------------------
+// P4: TLSF s-1/s+k merge, 2046g remnant, 64 KiB OS page, and ENOMEM
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn pr_p4_check_packing(buf: u64, sz: u64, count: u64, max_bps: u64) -> i32 {
+    let min_e: u64 = std.u64.MAX
+    let max_end: u64 = 0
+    let seg0: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let p = alloc(sz)
+        if p == 0 {
+            return 1
+        }
+        std.rt.cell_store_at<u64>(buf + (i << 3), p)
+        let seg = p & SEG_MASK
+        if i == 0 {
+            seg0 = seg
+        } else if seg != seg0 {
+            return 2
+        }
+        let e = ext_hdr_of_ptr(p)
+        let u = usable_size(p)
+        if e < min_e { min_e = e }
+        if p + u > max_end { max_end = p + u }
+        std.rt.cell_store_at<u8>(p, 0x4A)
+        std.rt.cell_store_at<u8>(p + sz - 1, 0x4B)
+        i += 1
+    }
+    let span = max_end - min_e
+    let req_sum = sz * count
+    if span < req_sum {
+        return 3
+    }
+    if (span - req_sum) * 10_000 > span * max_bps {
+        return 4
+    }
+    let h = std.rt.tls_get(TLS_REAL_HEAP)
+    let used_sb = std.rt.cell_load_at<u64>(h + HEAP_USED_SLICE_BYTES)
+    if used_sb != align_up_pow2(span, SLICE_SIZE) {
+        return 5
+    }
+    let j: u64 = 0
+    while j < count {
+        let p = std.rt.cell_load_at<u64>(buf + (j << 3))
+        if std.rt.cell_load_at<u8>(p) != 0x4A || std.rt.cell_load_at<u8>(p + sz - 1) != 0x4B {
+            return 6
+        }
+        free(p)
+        j += 1
+    }
+    let _ = trim()
+    if stats().seg_count != 0 {
+        return 7
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn pr_p4_packing_suite(sim_pg: u64) -> i32 {
+    let buf = os_alloc_raw(4096)
+    if buf == 0 {
+        return 1
+    }
+    let mock: u64 = 0
+    if sim_pg != 0 {
+        mock = pr_mock_new(0)
+        if mock == 0 {
+            return 2
+        }
+        std.rt.atomic_store_at<u64>(mock + MOCK_SIM_PAGE_SIZE, sim_pg, std.sync.Ordering.Release)
+        set_os_mock(mock)
+        let g = global_ensure()
+        if g == 0 || std.rt.cell_load_at<u64>(g + G_OS_PAGE_SIZE) != sim_pg {
+            return 3
+        }
+    }
+    let szs: [u64; 5] = [4104, 32_776, 65_544, 131_080, 262_152]
+    let cnts: [u64; 5] = [64, 32, 16, 12, 8]
+    let bps: [u64; 5] = [200, 50, 50, 50, 50]
+    let k: u64 = 0
+    while k < 5 {
+        let rc = pr_p4_check_packing(buf, szs[k], cnts[k], bps[k])
+        if rc != 0 {
+            return (10 + k * 10).to_i32() + rc
+        }
+        k += 1
+    }
+    set_os_mock(0)
+    if mock != 0 {
+        os_free_raw(mock, 4096)
+    }
+    os_free_raw(buf, 4096)
+    0
+}
+
+@overflow(wrap)
+priv fn pr_p4_merge_and_enomem() -> i32 {
+    // 1. Orphan `< 16g` `s-1` tail merge (1016g live + 8g orphan tail in slice 1).
+    let o1 = alloc(1016 * 64 - 64)
+    if o1 == 0 { return 1 }
+    let oseg = o1 & SEG_MASK
+    if !ext_bm_get(oseg, SEG_FE_BASE, 2047) { return 2 }
+    let ow0 = std.rt.cell_load_at<u64>(oseg + 2040 * 64)
+    if ext_w0_state(ow0) != EXT_STATE_FREE_ORPHAN || ext_w0_granules(ow0) != 8 {
+        return 3
+    }
+    let o2 = alloc(64 * 64 - 16)
+    if o2 == 0 || ext_hdr_of_ptr(o2) != oseg + 2040 * 64 {
+        return 4
+    }
+    free(o1)
+    free(o2)
+    let _ = trim()
+    if stats().seg_count != 0 { return 5 }
+
+    // 2. `s+k` right-coalesce across newly claimed slice 2 into slice 3's free head.
+    let ra = alloc(64 * 64 - 16)
+    let rb = alloc(2048 * 64 - 64)
+    let rc_p = alloc(64 * 64 - 16)
+    if ra == 0 || rb == 0 || rc_p == 0 { return 10 }
+    let rseg = ra & SEG_MASK
+    free(rb)
+    // Slice 2 must be carved back to `free_mask`.
+    if (std.rt.cell_load_at<u64>(rseg + SEG_FREE_MASK) & (1u64 << 2)) == 0 {
+        return 11
+    }
+    let rd = alloc(1000 * 64 - 64)
+    if rd == 0 || ext_hdr_of_ptr(rd) != rseg + 1088 * 64 {
+        return 12
+    }
+    // Back remnant `[2088, 3072)` (984g) must coalesce right with `[3072, 3136)` (64g) = 1048g.
+    if !ext_bm_get(rseg, SEG_FS_BASE, 2088) || !ext_bm_get(rseg, SEG_FE_BASE, 3135) {
+        return 13
+    }
+    let rw0 = std.rt.cell_load_at<u64>(rseg + 2088 * 64)
+    if ext_w0_granules(rw0) != 1048 || ext_w0_state(rw0) != EXT_STATE_FREE_TLSF {
+        return 14
+    }
+    free(ra)
+    free(rc_p)
+    free(rd)
+    let _ = trim()
+    if stats().seg_count != 0 { return 15 }
+
+    // 3. Exact `2046g` (`EXT_MAX_FREE_G`) cross-slice free remnant `[1025, 3071)`.
+    let p1 = alloc(4096)
+    let mid = alloc(65_536)
+    let p2 = alloc_aligned(4096, 65_536)
+    if p1 == 0 || mid == 0 || p2 == 0 { return 20 }
+    let mseg = p1 & SEG_MASK
+    if ext_hdr_of_ptr(p1) != mseg + 1024 * 64 { return 21 }
+    if ext_hdr_of_ptr(p2) != mseg + 3071 * 64 { return 22 }
+    let p1s = realloc(p1, 16, 16)
+    if p1s != p1 { return 23 }
+    free(mid)
+    if !ext_bm_get(mseg, SEG_FS_BASE, 1025) || !ext_bm_get(mseg, SEG_FE_BASE, 3070) {
+        return 24
+    }
+    let mw0 = std.rt.cell_load_at<u64>(mseg + 1025 * 64)
+    if ext_w0_granules(mw0) != EXT_MAX_FREE_G || ext_w0_state(mw0) != EXT_STATE_FREE_TLSF {
+        return 25
+    }
+    let h = std.rt.tls_get(TLS_REAL_HEAP)
+    let head55 = std.rt.cell_load_at<u64>(h + HEAP_TLSF_HEADS + (55 << 3))
+    if head55 != mseg + 1025 * 64 {
+        return 26
+    }
+    // Consume from the 2046g remnant cleanly.
+    let take = alloc(1920 * 64 - 64)
+    if take == 0 || ext_hdr_of_ptr(take) != mseg + 1025 * 64 {
+        return 27
+    }
+    free(take)
+    free(p1s)
+    free(p2)
+    let _ = trim()
+    if stats().seg_count != 0 { return 28 }
+
+    // 4. Injected commit failure and `MOCK_FAIL_UNPURGE = 1` during `s-1` tail merge.
+    let mock = pr_mock_new(MOCK_SIM_STRICT_OVERCOMMIT)
+    if mock == 0 { return 30 }
+    let g = global_ensure()
+    global_latch_strict(g)
+    set_os_mock(mock)
+
+    let e1 = alloc(500 * 64 - 64)
+    if e1 == 0 { return 31 }
+    let eseg = e1 & SEG_MASK
+    // Slice 2 must be uncommitted in strict prefix-commit mode.
+    if (std.rt.cell_load_at<u64>(eseg + SEG_COMMIT_MASK) & (1u64 << 2)) != 0 {
+        return 32
+    }
+    // `seg_prepare_mask_locked` retries exact `rl` once after `os_commit` fails, so pair
+    // `MOCK_FAIL_COMMIT = 1` with `MOCK_COMMIT_LIMIT = cur_committed` to fail both attempts.
+    let cur_c = std.rt.atomic_load_at<u64>(mock + MOCK_COMMITTED_BYTES, std.sync.Ordering.Acquire)
+    std.rt.atomic_store_at<u64>(mock + MOCK_COMMIT_LIMIT, cur_c, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_COMMIT, 1, std.sync.Ordering.Release)
+    let e_fail = alloc(1000 * 64 - 64)
+    if e_fail != 0 { return 33 }
+    // `s-1` tail `[1524, 2048)` (524g) must remain intact in FS/FE/TLSF.
+    if !ext_bm_get(eseg, SEG_FS_BASE, 1524) || !ext_bm_get(eseg, SEG_FE_BASE, 2047) {
+        return 34
+    }
+    let tw0 = std.rt.cell_load_at<u64>(eseg + 1524 * 64)
+    if ext_w0_granules(tw0) != 524 || ext_w0_state(tw0) != EXT_STATE_FREE_TLSF {
+        return 35
+    }
+    if (std.rt.cell_load_at<u64>(eseg + SEG_FREE_MASK) & (1u64 << 2)) == 0 {
+        return 36
+    }
+    std.rt.atomic_store_at<u64>(mock + MOCK_COMMIT_LIMIT, 0, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_COMMIT, 0, std.sync.Ordering.Release)
+    let e2 = alloc(1000 * 64 - 64)
+    if e2 == 0 || ext_hdr_of_ptr(e2) != eseg + 1524 * 64 {
+        return 37
+    }
+
+    // Now test `MOCK_FAIL_UNPURGE = 1` on the same `s-1` tail merge.
+    std.rt.atomic_store_at<u64>(mock + MOCK_FLAGS, MOCK_SIM_REUSABLE_PURGE, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, 0, std.sync.Ordering.Release)
+    free(e2)
+    let _ = trim()
+    if (std.rt.cell_load_at<u64>(eseg + SEG_REUSABLE_MASK) & (1u64 << 2)) == 0 {
+        return 38
+    }
+    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_UNPURGE, 1, std.sync.Ordering.Release)
+    let e_fail2 = alloc(1000 * 64 - 64)
+    if e_fail2 != 0 { return 39 }
+    if !ext_bm_get(eseg, SEG_FS_BASE, 1524) || !ext_bm_get(eseg, SEG_FE_BASE, 2047) {
+        return 40
+    }
+    let tw1 = std.rt.cell_load_at<u64>(eseg + 1524 * 64)
+    if ext_w0_granules(tw1) != 524 || ext_w0_state(tw1) != EXT_STATE_FREE_TLSF {
+        return 41
+    }
+    let e3 = alloc(1000 * 64 - 64)
+    if e3 == 0 || ext_hdr_of_ptr(e3) != eseg + 1524 * 64 {
+        return 42
+    }
+    free(e1)
+    free(e3)
+    let _ = trim()
+    set_os_mock(0)
+    if stats().seg_count != 0 { return 43 }
+    os_free_raw(mock, 4096)
+    0
+}
+
+test "probe P4: TLSF s-1/s+k merge, packing, 2046g remnant, and ENOMEM" {
+    if std.os.target_os() >= 2 { return }
+    let rc1 = pr_run_child(20, || { pr_p4_packing_suite(0) })
+    std.test.assert_msg(rc1 == 0, "probe P4 default-page packing failed: rc=${rc1}")
+    let rc2 = pr_run_child(20, || { pr_p4_packing_suite(65_536) })
+    std.test.assert_msg(rc2 == 0, "probe P4 64K-page packing failed: rc=${rc2}")
+    let rc3 = pr_run_child(20, || { pr_p4_merge_and_enomem() })
+    std.test.assert_msg(rc3 == 0, "probe P4 merge/enomem failed: rc=${rc3}")
+}
+
+// ---------------------------------------------------------------------------
+// P5: dirty4k & free_is_zero alloc_zeroed + 0xA5 reusable purge
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn pr_p5_body() -> i32 {
+    // 1. Small: alloc, dirty 0x7E, free (keep 1 live to retain page), alloc_zeroed.
+    let s_keep = alloc(64)
+    if s_keep == 0 { return 1 }
+    let s_ptrs: [u64; 63] = [0; 63]
+    let i: u64 = 0
+    while i < 63 {
+        let p = alloc(64)
+        if p == 0 { return 2 }
+        pr_fill(p, 64, 0x7E)
+        s_ptrs[i] = p
+        i += 1
+    }
+    let j: u64 = 0
+    while j < 63 {
+        free(s_ptrs[j])
+        j += 1
+    }
+    let k: u64 = 0
+    while k < 63 {
+        let z = alloc_zeroed(64)
+        if z == 0 || !pr_check(z, 64, 0) { return 3 }
+        s_ptrs[k] = z
+        k += 1
+    }
+    let m: u64 = 0
+    while m < 63 {
+        free(s_ptrs[m])
+        m += 1
+    }
+
+    // 2. Extent: alloc/dirty/free/coalesce/carve/realloc, then alloc_zeroed (no leaked links/footers).
+    let ea = alloc(12_000)
+    let eb = alloc(20_000)
+    let ec = alloc(80_000)
+    if ea == 0 || eb == 0 || ec == 0 { return 4 }
+    pr_fill(ea, 12_000, 0x7E)
+    pr_fill(eb, 20_000, 0x7E)
+    pr_fill(ec, 80_000, 0x7E)
+    let ec2 = realloc(ec, 140_000, 16)
+    if ec2 == 0 { return 5 }
+    pr_fill(ec2, 140_000, 0x7E)
+    free(ea)
+    free(eb)
+    free(ec2)
+    let ez1 = alloc_zeroed(28_000)
+    let ez2 = alloc_zeroed(130_000)
+    let ez3 = alloc_zeroed(4096)
+    if ez1 == 0 || !pr_check(ez1, 28_000, 0) { return 6 }
+    if ez2 == 0 || !pr_check(ez2, 130_000, 0) { return 7 }
+    if ez3 == 0 || !pr_check(ez3, 4096, 0) { return 8 }
+    free(ez1)
+    free(ez2)
+    free(ez3)
+
+    // 3. Huge: alloc/dirty/free, then alloc_zeroed.
+    let hp = alloc(5_000_000)
+    if hp == 0 { return 9 }
+    pr_fill(hp, 5_000_000, 0x7E)
+    free(hp)
+    let hz = alloc_zeroed(5_000_000)
+    if hz == 0 || !pr_check(hz, 5_000_000, 0) { return 10 }
+    free(hz)
+
+    // 4. `MOCK_SIM_REUSABLE_PURGE` (fills purged slices with 0xA5).
+    let mock = pr_mock_new(MOCK_SIM_REUSABLE_PURGE)
+    if mock == 0 { return 11 }
+    let g = global_peek()
+    std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, 0, std.sync.Ordering.Release)
+    set_os_mock(mock)
+
+    // Keep `s_keep` (64 B, slice 1) alive; dirty and free 2 slices (slices 2..3).
+    let d1 = alloc(65_472)
+    let d2 = alloc(65_472)
+    if d1 == 0 || d2 == 0 { return 12 }
+    pr_fill(d1, 65_472, 0x7E)
+    pr_fill(d2, 65_472, 0x7E)
+    free(d1)
+    free(d2)
+    let _ = trim()
+    if std.rt.atomic_load_at<u64>(mock + MOCK_PURGE_COUNT, std.sync.Ordering.Acquire) == 0 {
+        return 13
+    }
+    // Reallocate a fresh small class (128 B -> claims purged slice 2) and an extent (claims slice 3).
+    let sz_new = alloc_zeroed(128)
+    let ez_new = alloc_zeroed(65_472)
+    if sz_new == 0 || ez_new == 0 { return 14 }
+    if std.rt.atomic_load_at<u64>(mock + MOCK_UNPURGE_COUNT, std.sync.Ordering.Acquire) == 0 {
+        return 15
+    }
+    if !pr_check(sz_new, 128, 0) { return 16 }
+    if !pr_check(ez_new, 65_472, 0) { return 17 }
+    // Also check a second fast-path `alloc_zeroed(128)` from the same unpurged slice.
+    let sz_new2 = alloc_zeroed(128)
+    if sz_new2 == 0 || !pr_check(sz_new2, 128, 0) { return 18 }
+
+    free(sz_new)
+    free(sz_new2)
+    free(ez_new)
+    free(s_keep)
+    let _ = trim()
+    set_os_mock(0)
+    if stats().seg_count != 0 { return 19 }
+    os_free_raw(mock, 4096)
+    0
+}
+
+test "probe P5: dirty4k, free_is_zero alloc_zeroed, and 0xA5 reusable purge" {
+    if std.os.target_os() >= 2 { return }
+    let rc = pr_run_child(20, || { pr_p5_body() })
+    std.test.assert_msg(rc == 0, "probe P5 failed: rc=${rc}")
+}
+
+// ---------------------------------------------------------------------------
+// P6: Over-aligned 1 B .. 8 MiB freed without align, remote realloc, traps
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn pr_p6_body() -> i32 {
+    let aligns: [u64; 16] = [
+        1, 8, 16, 32, 64, 128, 256, 512,
+        1024, 2048, 4096, 32_768, 65_536, 1_048_576, 4_194_304, 8_388_608,
+    ]
+    let sizes: [u64; 7] = [1, 16, 64, 2064, 4096, 65_536, 5_000_000]
+    let saw_t2_64k = false
+    let ai: u64 = 0
+    while ai < 16 {
+        let a = aligns[ai]
+        let eff_a = if a < MIN_ALIGN { MIN_ALIGN } else { a }
+        let si: u64 = 0
+        while si < 7 {
+            let sz = sizes[si]
+            let pass: u64 = 0
+            while pass < 2 {
+                let p = alloc_aligned(sz, a)
+                if p == 0 { return 1 }
+                if (p & (eff_a - 1)) != 0 { return 2 }
+                if !owns(p) || usable_size(p) < sz { return 3 }
+                if a == 65_536 && sz <= 65_536 {
+                    if (p & 65_535) != 0 { return 4 }
+                    let seg = p & SEG_MASK
+                    let sidx = (p & SEG_OFF_MASK) >> SLICE_SHIFT
+                    let hdr = ext_hdr_of_ptr(p)
+                    let hsidx = (hdr - seg) >> SLICE_SHIFT
+                    let kind = std.rt.atomic_load_at<u8>(slice_desc_at(seg, sidx) + SD_KIND, std.sync.Ordering.Acquire)
+                    if kind != SLICE_KIND_EXTENT || sidx < 2 || hsidx != sidx - 1 {
+                        return 5
+                    }
+                    saw_t2_64k = true
+                }
+                std.rt.cell_store_at<u8>(p, 0xA1)
+                std.rt.cell_store_at<u8>(p + (sz >> 1), 0xB2)
+                std.rt.cell_store_at<u8>(p + sz - 1, 0xC3)
+                if std.rt.cell_load_at<u8>(p + sz - 1) != 0xC3 { return 6 }
+                if pass == 0 {
+                    free(p)
+                } else {
+                    free_sized(p, sz)
+                }
+                pass += 1
+            }
+            si += 1
+        }
+        ai += 1
+    }
+    if !saw_t2_64k { return 7 }
+
+    // Non-power-of-two and out-of-range alignment rejection.
+    let bad_a: [u64; 6] = [0, 3, 24, 48, 1000, MAX_ALIGN * 2]
+    let bi: u64 = 0
+    while bi < 6 {
+        let ba = bad_a[bi]
+        if alloc_aligned(64, ba) != 0 || alloc_aligned(4096, ba) != 0 || realloc(0, 64, ba) != 0 {
+            return 8
+        }
+        bi += 1
+    }
+
+    // Remote `realloc` (T1 allocates, T2 reallocates preserving alignment and bytes).
+    let ctx = os_alloc_raw(4096)
+    if ctx == 0 { return 9 }
+    let (t1, ok1) = pr_spawn(ctx + 128, PR_WK_P6_PRODUCER, ctx, 0)
+    let (t2, ok2) = pr_spawn(ctx + 160, PR_WK_P6_REALLOC, ctx, 0)
+    if !ok1 || !ok2 { return 10 }
+    let _ = pr_join(t1)
+    let _ = pr_join(t2)
+    let err = std.rt.atomic_load_at<u32>(ctx + 40, std.sync.Ordering.Acquire)
+    if err != 0 {
+        return 20 + err.to_i32()
+    }
+    let _ = trim()
+    let st = stats()
+    if st.seg_count != 0 || st.huge_live_bytes != 0 {
+        return 11
+    }
+    os_free_raw(ctx, 4096)
+    0
+}
+
+test "probe P6: over-aligned 1 B..8 MiB, remote realloc, and oversized free_sized" {
+    if std.os.target_os() >= 2 { return }
+    let rc = pr_run_child(20, || { pr_p6_body() })
+    std.test.assert_msg(rc == 0, "probe P6 failed: rc=${rc}")
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg("double_free", || {
+            pr_reset_global()
+            let p = alloc(32)
+            free_sized(p, usable_size(p) + 1)
+        })
+        std.test.expect_trap_msg("double_free", || {
+            pr_reset_global()
+            let p = alloc(4096)
+            free_sized(p, usable_size(p) + 1)
+        })
+        std.test.expect_trap_msg("double_free", || {
+            pr_reset_global()
+            let p = alloc(5_000_000)
+            free_sized(p, usable_size(p) + 1)
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P7: Adjacent-segment free_slow_special & bogus offsets
+// ---------------------------------------------------------------------------
+
+/// Allocates 3 MiB extents until two segments satisfy `hi == lo + SEG_SIZE`.
+/// Returns `(lo_seg, hi_seg, lo_ptr)` or `(0, 0, 0)`.
+@overflow(wrap)
+priv fn pr_find_adjacent_segs() -> (u64, u64, u64) {
+    let ptrs: [u64; 16] = [0; 16]
+    let segs: [u64; 16] = [0; 16]
+    let i: u64 = 0
+    while i < 16 {
+        let p = alloc(3_145_728)
+        if p == 0 {
+            return (0, 0, 0)
+        }
+        let s = p & SEG_MASK
+        ptrs[i] = p
+        segs[i] = s
+        let j: u64 = 0
+        while j < i {
+            if segs[j] + SEG_SIZE == s {
+                return (segs[j], s, ptrs[j])
+            }
+            if s + SEG_SIZE == segs[j] {
+                return (s, segs[j], p)
+            }
+            j += 1
+        }
+        i += 1
+    }
+    (0, 0, 0)
+}
+
+@overflow(wrap)
+priv fn pr_p7_body() -> i32 {
+    free(0)
+    let (lo, hi, lo_ptr) = pr_find_adjacent_segs()
+    if lo == 0 || hi != lo + SEG_SIZE {
+        return 1
+    }
+    pr_fill(lo_ptr, 65_536, 0x93)
+    if owns(hi) || owns(lo) || owns(lo + 128) || owns(hi + 128) {
+        return 2
+    }
+    // Verify `free(hi)` traps (exit 101) in a grandchild while `lo` stays untouched.
+    let pid = provide { PrChildSys } { PrChildSys.fork() }
+    if pid < 0 { return 3 }
+    if pid == 0 {
+        let _ = provide { PrChildSys } { PrChildSys.alarm(5) }
+        free(hi)
+        provide { std.sys.ProcSys } { std.sys.ProcSys._exit(0) }
+        return 0
+    }
+    let grc = pr_wait_child(pid)
+    if grc != 101 {
+        return 4
+    }
+    if !pr_check(lo_ptr, 65_536, 0x93) {
+        return 5
+    }
+    free(0)
+    0
+}
+
+test "probe P7: adjacent-segment free_slow_special and bogus offsets" {
+    if std.os.target_os() >= 2 { return }
+    let rc = pr_run_child(20, || { pr_p7_body() })
+    std.test.assert_msg(rc == 0, "probe P7 failed: rc=${rc}")
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg("double_free", || {
+            pr_reset_global()
+            let (lo, hi, _) = pr_find_adjacent_segs()
+            if lo != 0 && hi == lo + SEG_SIZE {
+                free(hi)
+            }
+        })
+        std.test.expect_trap_msg("double_free", || {
+            pr_reset_global()
+            let p = alloc(64)
+            free((p & SEG_MASK) + 128)
+        })
+        std.test.expect_trap_msg("double_free", || {
+            pr_reset_global()
+            let p = alloc(64)
+            free((p & SEG_MASK) + 4096)
+        })
+        std.test.expect_trap_msg("double_free", || {
+            pr_reset_global()
+            let p = alloc(64)
+            free(p + 1)
+        })
+        std.test.expect_trap_msg("double_free", || {
+            pr_reset_global()
+            let p = alloc(64)
+            free(p + 8)
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P8: Huge mremap + radix ENOMEM + alias-rebase 62 MiB grow
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn pr_p8_realloc_and_faults() -> i32 {
+    // Portable huge `realloc` across align = 16, 4096, 65536, 8 MiB.
+    let als: [u64; 4] = [16, 4096, 65_536, 8_388_608]
+    let i: u64 = 0
+    while i < 4 {
+        let a = als[i]
+        let p = alloc_aligned(5_000_000, a)
+        if p == 0 || (p & (a - 1)) != 0 { return 1 }
+        let tag = (0x21 + i).to_u8()
+        pr_fill(p, 4096, tag)
+        pr_fill(p + 5_000_000 - 4096, 4096, tag)
+        let np = realloc(p, 9_000_000, a)
+        if np == 0 || (np & (a - 1)) != 0 { return 2 }
+        if !pr_check(np, 4096, tag) || !pr_check(np + 5_000_000 - 4096, 4096, tag) {
+            return 3
+        }
+        free(np)
+        i += 1
+    }
+    if stats().huge_live_bytes != 0 { return 4 }
+
+    if std.os.target_os() >= 2 {
+        return 0
+    }
+
+    let mock = pr_mock_new(0)
+    if mock == 0 { return 10 }
+    let g = global_ensure()
+    let pg = std.rt.cell_load_at<u64>(g + G_OS_PAGE_SIZE)
+    set_os_mock(mock)
+
+    // Real 1-page blocker right after `base + old_len` to force moving remap.
+    let p0 = alloc_aligned(5_000_000, 4096)
+    if p0 == 0 { return 11 }
+    pr_fill(p0, 5_000_000, 0x6E)
+    let old_base = seg_of_ptr(p0)
+    let old_len = std.rt.cell_load_at<u64>(old_base + SEG_MAP_LEN)
+    let blocker = if std.os.linux() {
+        posix_mmap(
+            old_base + old_len, pg, std.rt.PROT_NONE,
+            std.rt.MAP_PRIVATE | std.rt.MAP_ANON | PR_MAP_FIXED_NOREPLACE_LINUX,
+        )
+    } else {
+        let ba = old_base + old_len
+        let kr = provide { AllocDarwinVm } {
+            let task = AllocDarwinVm.mach_task_self()
+            let r = AllocDarwinVm.mach_vm_allocate(task, mut ba, pg, VM_FLAGS_FIXED_DARWIN)
+            let _ = AllocDarwinVm.mach_port_deallocate(task, task)
+            r
+        }
+        if kr == 0 && ba == old_base + old_len { ba } else { 0 }
+    }
+    let p1 = realloc(p0, 9_000_000, 4096)
+    if blocker != 0 {
+        let _ = provide { AllocPosixVm } { AllocPosixVm.munmap(blocker, pg) }
+    }
+    if p1 == 0 || p1 == p0 || (p1 & 4095) != 0 { return 12 }
+    if std.rt.atomic_load_at<u64>(mock + MOCK_REMAP_MOVE_COUNT, std.sync.Ordering.Acquire) == 0 {
+        return 13
+    }
+    let new_base = seg_of_ptr(p1)
+    if radix_get(g, old_base) || !radix_get(g, new_base) {
+        return 14
+    }
+    if !pr_check(p1, 5_000_000, 0x6E) {
+        return 15
+    }
+
+    // Force moving remap + `MOCK_FAIL_RADIX = 1` + `MOCK_FAIL_MAP = 2` (1st = dst, 2nd = fallback).
+    std.rt.atomic_store_at<u64>(mock + MOCK_FLAGS, MOCK_SIM_FORCE_REMAP_MOVE, std.sync.Ordering.Release)
+    let rel0 = std.rt.atomic_load_at<u64>(mock + MOCK_RELEASE_COUNT, std.sync.Ordering.Acquire)
+    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_RADIX, 1, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_MAP, 2, std.sync.Ordering.Release)
+    let pf1 = realloc(p1, 13_000_000, 4096)
+    if pf1 != 0 { return 16 }
+    let rel1 = std.rt.atomic_load_at<u64>(mock + MOCK_RELEASE_COUNT, std.sync.Ordering.Acquire)
+    let dst1 = std.rt.atomic_load_at<u64>(mock + MOCK_LAST_RELEASE_BASE, std.sync.Ordering.Acquire)
+    if rel1 <= rel0 || !radix_get(g, new_base) || (dst1 != 0 && radix_get(g, dst1)) {
+        return 17
+    }
+    if !pr_check(p1, 5_000_000, 0x6E) { return 18 }
+
+    // Force moving remap + `MOCK_FAIL_REMAP = 1` + `MOCK_FAIL_MAP = 2`.
+    let rel2 = std.rt.atomic_load_at<u64>(mock + MOCK_RELEASE_COUNT, std.sync.Ordering.Acquire)
+    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_REMAP, 1, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_MAP, 2, std.sync.Ordering.Release)
+    let pf2 = realloc(p1, 13_000_000, 4096)
+    if pf2 != 0 { return 19 }
+    let rel3 = std.rt.atomic_load_at<u64>(mock + MOCK_RELEASE_COUNT, std.sync.Ordering.Acquire)
+    let dst2 = std.rt.atomic_load_at<u64>(mock + MOCK_LAST_RELEASE_BASE, std.sync.Ordering.Acquire)
+    if rel3 <= rel2 || !radix_get(g, new_base) || (dst2 != 0 && radix_get(g, dst2)) {
+        return 20
+    }
+    if !pr_check(p1, 5_000_000, 0x6E) { return 21 }
+
+    // Simulate kernel `mremap(MREMAP_FIXED)` unmapping `dst` before failing: must NOT call `os_release(dst)`.
+    std.rt.atomic_store_at<u64>(mock + MOCK_FLAGS, MOCK_SIM_FORCE_REMAP_MOVE | MOCK_SIM_REMAP_FAIL_UNMAPPED, std.sync.Ordering.Release)
+    let rel4 = std.rt.atomic_load_at<u64>(mock + MOCK_RELEASE_COUNT, std.sync.Ordering.Acquire)
+    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_REMAP, 1, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_MAP, 2, std.sync.Ordering.Release)
+    let pf3 = realloc(p1, 13_000_000, 4096)
+    if pf3 != 0 { return 23 }
+    let rel5 = std.rt.atomic_load_at<u64>(mock + MOCK_RELEASE_COUNT, std.sync.Ordering.Acquire)
+    if rel5 != rel4 || !radix_get(g, new_base) { return 24 }
+    if !pr_check(p1, 5_000_000, 0x6E) { return 25 }
+
+    free(p1)
+    if radix_get(g, new_base) || stats().huge_live_bytes != 0 {
+        return 22
+    }
+    set_os_mock(0)
+    os_free_raw(mock, 4096)
+    0
+}
+
+/// Simulates `s.push(s[a..b])` alias-rebase growth up to 62 MiB across forced moving
+/// `mremap`s (live `str.blood` growth is also tested in `std/rt/str_tests.blood`).
+@overflow(wrap)
+priv fn pr_p8_alias_rebase_62m() -> i32 {
+    if std.os.target_os() >= 2 {
+        return 0
+    }
+    let sbuf = os_alloc_raw(4096)
+    let mock = pr_mock_new(MOCK_SIM_FORCE_REMAP_MOVE)
+    if sbuf == 0 || mock == 0 { return 1 }
+    let hwm_key: [u8; 8] = [86, 109, 72, 87, 77, 58, 0, 0]
+    let rss_key: [u8; 8] = [82, 115, 115, 65, 110, 111, 110, 58]
+    let hwm0 = if std.os.linux() { pr_read_proc_status_kib(sbuf, hwm_key, 6) } else { 0 }
+    let rss0 = if std.os.linux() { pr_read_proc_status_kib(sbuf, rss_key, 8) } else { 0 }
+
+    set_os_mock(mock)
+    let mib: u64 = 1_048_576
+    let len: u64 = 5 * mib
+    let p = alloc(len)
+    if p == 0 { return 2 }
+    pr_fill(p, len, 0x3C)
+
+    let targets: [u64; 6] = [8 * mib, 12 * mib, 18 * mib, 27 * mib, 41 * mib, 62 * mib]
+    let i: u64 = 0
+    while i < 6 {
+        let next_len = targets[i]
+        let add_len = next_len - len
+        let src_off: u64 = 0
+        let np = realloc(p, next_len, 16)
+        if np == 0 || np == p { return 3 }
+        // Rebase self-slice offset onto `np` (never read old `p`).
+        raw_memcpy(np, len, np, src_off, add_len)
+        p = np
+        len = next_len
+        i += 1
+    }
+    if std.rt.atomic_load_at<u64>(mock + MOCK_REMAP_MOVE_COUNT, std.sync.Ordering.Acquire) < 6 {
+        return 4
+    }
+    if !pr_check(p, 4096, 0x3C) || !pr_check(p + 31 * mib, 4096, 0x3C) || !pr_check(p + len - 4096, 4096, 0x3C) {
+        return 5
+    }
+    let hwm1 = if std.os.linux() { pr_read_proc_status_kib(sbuf, hwm_key, 6) } else { 0 }
+    let rss1 = if std.os.linux() { pr_read_proc_status_kib(sbuf, rss_key, 8) } else { 0 }
+    let limit_kib: u64 = 68 * 1024
+    if hwm0 > 0 && hwm1 > hwm0 && hwm1 - hwm0 > limit_kib {
+        return 6
+    }
+    if rss0 > 0 && rss1 > rss0 && rss1 - rss0 > limit_kib {
+        return 7
+    }
+    free(p)
+    set_os_mock(0)
+    if stats().huge_live_bytes != 0 {
+        return 8
+    }
+    os_free_raw(mock, 4096)
+    os_free_raw(sbuf, 4096)
+    0
+}
+
+test "probe P8: huge mremap, radix ENOMEM, and 62 MiB alias-rebase grow" {
+    if std.os.target_os() >= 2 { return }
+    let rc1 = pr_run_child(20, || { pr_p8_realloc_and_faults() })
+    std.test.assert_msg(rc1 == 0, "probe P8 realloc/faults failed: rc=${rc1}")
+    if std.os.linux() {
+        let rc2 = pr_run_child(20, || { pr_p8_alias_rebase_62m() })
+        std.test.assert_msg(rc2 == 0, "probe P8 62 MiB grow failed: rc=${rc2}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P9: fork() torture (MT + foreign + double fork) and atfork_child hooks
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn pr_p9_mt_fork_body() -> i32 {
+    let ctx = os_alloc_raw(4096)
+    if ctx == 0 { return 1 }
+    let p_main = alloc(128)
+    if p_main == 0 { return 2 }
+    pr_fill(p_main, 128, 0x42)
+
+    let tids: [u64; 6] = [0; 6]
+    let i: u64 = 0
+    while i < 4 {
+        let (t, ok) = pr_spawn(ctx + 512 + (i << 5), PR_WK_P9_CHURN, ctx, i)
+        if !ok { return 3 }
+        tids[i] = t
+        i += 1
+    }
+    let (tt, okt) = pr_spawn(ctx + 512 + (4 << 5), PR_WK_P9_TRIM, ctx, 0)
+    let (tf, okf) = pr_spawn(ctx + 512 + (5 << 5), PR_WK_P9_FOREIGN_FORK, ctx, 0)
+    if !okt || !okf { return 4 }
+    tids[4] = tt
+    tids[5] = tf
+
+    pr_sleep_us(2000)
+    pr_signal_u32(ctx + 8, 1)
+
+    // Double fork `P -> C1 -> C2` (3 rounds).
+    let round: u64 = 0
+    while round < 3 {
+        let c1 = provide { PrChildSys } { PrChildSys.fork() }
+        if c1 < 0 { return 5 }
+        if c1 == 0 {
+            let _ = provide { PrChildSys } { PrChildSys.alarm(10) }
+            if !pr_check(p_main, 128, 0x42) {
+                provide { std.sys.ProcSys } { std.sys.ProcSys._exit(11) }
+            }
+            free(p_main)
+            let c1_blk = alloc(256)
+            let c1_ext = alloc(8192)
+            if c1_blk == 0 || c1_ext == 0 {
+                provide { std.sys.ProcSys } { std.sys.ProcSys._exit(12) }
+            }
+            pr_fill(c1_blk, 256, 0x77)
+            pr_fill(c1_ext, 8192, 0x88)
+            free(c1_ext)
+            let sctx = os_alloc_raw(4096)
+            if sctx == 0 {
+                provide { std.sys.ProcSys } { std.sys.ProcSys._exit(13) }
+            }
+            let (st1, sok1) = pr_spawn(sctx + 64, PR_WK_P9_CHILD_SMOKE, sctx, 0)
+            if !sok1 || !pr_join(st1) || std.rt.atomic_load_at<u32>(sctx, std.sync.Ordering.Acquire) != 0 {
+                provide { std.sys.ProcSys } { std.sys.ProcSys._exit(14) }
+            }
+            let _ = trim()
+
+            let c2 = provide { PrChildSys } { PrChildSys.fork() }
+            if c2 < 0 {
+                provide { std.sys.ProcSys } { std.sys.ProcSys._exit(15) }
+            }
+            if c2 == 0 {
+                let _ = provide { PrChildSys } { PrChildSys.alarm(10) }
+                if !pr_check(c1_blk, 256, 0x77) {
+                    provide { std.sys.ProcSys } { std.sys.ProcSys._exit(21) }
+                }
+                free(c1_blk)
+                let c2_a = alloc(64)
+                let c2_b = alloc(16_384)
+                if c2_a == 0 || c2_b == 0 {
+                    provide { std.sys.ProcSys } { std.sys.ProcSys._exit(22) }
+                }
+                pr_fill(c2_a, 64, 0x51)
+                pr_fill(c2_b, 16_384, 0x52)
+                if !pr_check(c2_a, 64, 0x51) || !pr_check(c2_b, 16_384, 0x52) {
+                    provide { std.sys.ProcSys } { std.sys.ProcSys._exit(23) }
+                }
+                free(c2_a)
+                free(c2_b)
+                let (st2, sok2) = pr_spawn(sctx + 128, PR_WK_P9_CHILD_SMOKE, sctx, 0)
+                if !sok2 || !pr_join(st2) || std.rt.atomic_load_at<u32>(sctx, std.sync.Ordering.Acquire) != 0 {
+                    provide { std.sys.ProcSys } { std.sys.ProcSys._exit(24) }
+                }
+                let _ = trim()
+                provide { std.sys.ProcSys } { std.sys.ProcSys._exit(0) }
+            }
+            let c2rc = pr_wait_child(c2)
+            if c2rc != 0 {
+                provide { std.sys.ProcSys } { std.sys.ProcSys._exit(if c2rc > 0 { c2rc } else { 29 }) }
+            }
+            free(c1_blk)
+            let _ = trim()
+            provide { std.sys.ProcSys } { std.sys.ProcSys._exit(0) }
+            return 0
+        }
+        let c1rc = pr_wait_child(c1)
+        if c1rc != 0 {
+            std.rt.atomic_store_at<u32>(ctx, 1, std.sync.Ordering.Release)
+            return 50 + (if c1rc > 0 && c1rc < 100 { c1rc } else { 99 })
+        }
+        pr_sleep_us(1000)
+        round += 1
+    }
+
+    let _ = pr_join(tids[5])
+    std.rt.atomic_store_at<u32>(ctx, 1, std.sync.Ordering.Release)
+    let j: u64 = 0
+    while j < 5 {
+        let _ = pr_join(tids[j])
+        j += 1
+    }
+    let err = std.rt.atomic_load_at<u32>(ctx + 4, std.sync.Ordering.Acquire)
+    if err != 0 {
+        return 10 + err.to_i32()
+    }
+    let s: u64 = 0
+    while s < 32 {
+        let p = std.rt.atomic_swap_at<u64>(ctx + 64 + (s << 3), 0, std.sync.Ordering.AcqRel)
+        if p != 0 { free(p) }
+        s += 1
+    }
+    free(p_main)
+    let _ = trim()
+    if stats().seg_count != 0 { return 9 }
+    os_free_raw(ctx, 4096)
+    0
+}
+
+@overflow(wrap)
+priv fn pr_p9_atfork_hooks_body() -> i32 {
+    let my_pid = os_pid_29()
+    let fake_pid = if my_pid == 1 { 2u32 } else { my_pid - 1 }
+
+    // (i) `INIT_BUSY` with stale PID reset by `atfork_child()`.
+    std.rt.atomic_store_at<u64>(root_slot(ROOT_ALLOC_GLOBAL), 0xBAD0, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u32>(root_slot(ROOT_ALLOC_STATE), tag_pid(INIT_BUSY, fake_pid), std.sync.Ordering.Release)
+    atfork_child()
+    if std.rt.atomic_load_at<u32>(root_slot(ROOT_ALLOC_STATE), std.sync.Ordering.Acquire) != INIT_UNINIT {
+        return 1
+    }
+    if std.rt.atomic_load_at<u64>(root_slot(ROOT_ALLOC_GLOBAL), std.sync.Ordering.Acquire) != 0 {
+        return 2
+    }
+    let p_i = alloc(64)
+    if p_i == 0 { return 3 }
+    free(p_i)
+
+    // (ii) `global_ensure()` directly sweeps stale-PID `INIT_BUSY` and `ATFORK_INIT`.
+    pr_reset_global()
+    std.rt.atomic_store_at<u32>(root_slot(ROOT_ALLOC_ATFORK), tag_pid(ATFORK_INIT, fake_pid), std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u32>(root_slot(ROOT_ALLOC_STATE), tag_pid(INIT_BUSY, fake_pid), std.sync.Ordering.Release)
+    let g = global_ensure()
+    if g == 0 { return 4 }
+    if (std.rt.atomic_load_at<u32>(root_slot(ROOT_ALLOC_STATE), std.sync.Ordering.Acquire) & INIT_TAG_MASK) != INIT_READY {
+        return 5
+    }
+    if (std.rt.atomic_load_at<u32>(root_slot(ROOT_ALLOC_ATFORK), std.sync.Ordering.Acquire) & INIT_TAG_MASK) != ATFORK_REG {
+        return 6
+    }
+
+    // (iii) Held `G_LOCK` with bogus `G_SEG_CACHE_HEAD = 0xDEAD` and bump cursors.
+    std.rt.cell_store_at<u64>(g + G_SEG_CACHE_HEAD, 0xDEAD)
+    std.rt.cell_store_at<u32>(g + G_SEG_CACHE_COUNT, 3)
+    std.rt.cell_store_at<u64>(g + G_HEAP_CHUNK_CUR, 0xBEEF)
+    std.rt.cell_store_at<u64>(g + G_HEAP_CHUNK_END, 0xCAFE)
+    std.rt.cell_store_at<u64>(g + G_RADIX_SLAB_CUR, 0x1111)
+    std.rt.cell_store_at<u64>(g + G_RADIX_SLAB_END, 0x2222)
+    std.rt.cell_store_at<u32>(g + G_HEAP0_USED, 0)
+    std.rt.atomic_store_at<u32>(g + G_LOCK, 1, std.sync.Ordering.Release)
+    atfork_child()
+    if std.rt.atomic_load_at<u32>(g + G_LOCK, std.sync.Ordering.Acquire) != 0 { return 7 }
+    if std.rt.cell_load_at<u64>(g + G_SEG_CACHE_HEAD) != 0 { return 8 }
+    if std.rt.cell_load_at<u32>(g + G_SEG_CACHE_COUNT) != 0 { return 9 }
+    if std.rt.cell_load_at<u64>(g + G_HEAP_CHUNK_CUR) != 0 || std.rt.cell_load_at<u64>(g + G_HEAP_CHUNK_END) != 0 {
+        return 10
+    }
+    if std.rt.cell_load_at<u64>(g + G_RADIX_SLAB_CUR) != 0 || std.rt.cell_load_at<u64>(g + G_RADIX_SLAB_END) != 0 {
+        return 11
+    }
+    if std.rt.cell_load_at<u32>(g + G_HEAP0_USED) != 1 { return 12 }
+
+    // Attach surviving main heap `h1` with 1 live slice (slice 1) and 1 free dirty slice (slice 2).
+    let m_keep = alloc(65_472)
+    let m_drop = alloc(65_472)
+    if m_keep == 0 || m_drop == 0 { return 13 }
+    let h1 = std.rt.tls_get(TLS_REAL_HEAP)
+    let m_seg = m_keep & SEG_MASK
+    let m_drop_s = (m_drop & SEG_OFF_MASK) >> SLICE_SHIFT
+    pr_fill(m_keep, 65_472, 0x31)
+    pr_fill(m_drop, 65_472, 0x32)
+    free(m_drop)
+
+    let ctx = os_alloc_raw(4096)
+    if ctx == 0 { return 14 }
+
+    // Create sibling heap `h2` (for iv and v).
+    fill_bytes(ctx, 64, 0)
+    let (t2, ok2) = pr_spawn(ctx + 256, PR_WK_P9_MAKE_IDLE, ctx, 0)
+    if !ok2 || !pr_join(t2) { return 15 }
+    let h2 = std.rt.cell_load_at<u64>(ctx)
+    if h2 == 0 || h2 == h1 { return 16 }
+
+    // (iv) Sibling `LIVE` with `has_owner == 0` and reused `owner_os_tid == os_self_tid()`.
+    std.rt.cell_store_at<u64>(h2 + HEAP_OWNER_OS_TID, os_self_tid())
+    std.rt.atomic_store_at<u32>(h2 + HEAP_HAS_OWNER, 0, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u32>(h2 + HEAP_STATE, HEAP_LIVE, std.sync.Ordering.Release)
+    atfork_child()
+    if std.rt.atomic_load_at<u32>(h2 + HEAP_STATE, std.sync.Ordering.Acquire) != HEAP_LEAKED {
+        return 17
+    }
+    if std.rt.atomic_load_at<u32>(h1 + HEAP_STATE, std.sync.Ordering.Acquire) != HEAP_LIVE {
+        return 18
+    }
+
+    // (v) Sibling `HEAP_REAPING` -> `HEAP_LEAKED`.
+    std.rt.atomic_store_at<u32>(h2 + HEAP_STATE, HEAP_REAPING, std.sync.Ordering.Release)
+    atfork_child()
+    if std.rt.atomic_load_at<u32>(h2 + HEAP_STATE, std.sync.Ordering.Acquire) != HEAP_LEAKED {
+        return 19
+    }
+
+    // (vi) Surviving `LIVE` heap and `IDLE` heap with `HEAP_SLICE_LOCK = 1` mid-decommit.
+    fill_bytes(ctx, 64, 0)
+    std.rt.cell_store_at<u64>(ctx + 24, 1)
+    let (ti, oki) = pr_spawn(ctx + 288, PR_WK_P9_MAKE_IDLE, ctx, 0)
+    if !oki || !pr_join(ti) { return 20 }
+    let h_idle = std.rt.cell_load_at<u64>(ctx)
+    let i_keep = std.rt.cell_load_at<u64>(ctx + 8)
+    let i_seg = std.rt.cell_load_at<u64>(ctx + 16)
+    if h_idle == 0 || i_keep == 0 || i_seg == 0 { return 21 }
+
+    // Simulate dead trimmer clearing `commit_mask` and decommitting `m_drop_s` on `h1`.
+    let m_bit = 1u64 << m_drop_s
+    let old_cm = std.rt.cell_load_at<u64>(m_seg + SEG_COMMIT_MASK)
+    let old_zm = std.rt.cell_load_at<u64>(m_seg + SEG_ZERO_MASK)
+    std.rt.cell_store_at<u64>(m_seg + SEG_COMMIT_MASK, old_cm & bit_not64(m_bit))
+    std.rt.cell_store_at<u64>(m_seg + SEG_ZERO_MASK, old_zm & bit_not64(m_bit))
+    if !os_decommit(g, m_seg + (m_drop_s << SLICE_SHIFT), SLICE_SIZE) { return 22 }
+    std.rt.atomic_store_at<u64>(h1 + HEAP_RETAINED_FREE, 999_999, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u32>(h1 + HEAP_SLICE_LOCK, 1, std.sync.Ordering.Release)
+
+    // Simulate dead trimmer holding `h_idle.slice_lock` with stale `retained_free`.
+    std.rt.atomic_store_at<u64>(h_idle + HEAP_RETAINED_FREE, 777_777, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u32>(h_idle + HEAP_SLICE_LOCK, 1, std.sync.Ordering.Release)
+
+    atfork_child()
+    if std.rt.atomic_load_at<u32>(h1 + HEAP_SLICE_LOCK, std.sync.Ordering.Acquire) != 0 { return 23 }
+    if std.rt.atomic_load_at<u32>(h_idle + HEAP_SLICE_LOCK, std.sync.Ordering.Acquire) != 0 { return 24 }
+    if std.rt.atomic_load_at<u64>(h1 + HEAP_RETAINED_FREE, std.sync.Ordering.Relaxed) != 0 { return 25 }
+    if std.rt.atomic_load_at<u64>(h_idle + HEAP_RETAINED_FREE, std.sync.Ordering.Relaxed) != 0 { return 26 }
+    if std.rt.atomic_load_at<u32>(h_idle + HEAP_STATE, std.sync.Ordering.Acquire) != HEAP_IDLE { return 27 }
+
+    // Subsequent alloc on `h1` must recommit `m_drop_s` and write cleanly without SIGSEGV.
+    let m_re = alloc(65_472)
+    if m_re == 0 { return 28 }
+    pr_fill(m_re, 65_472, 0x5E)
+    if !pr_check(m_re, 65_472, 0x5E) { return 29 }
+
+    // (vii) `radix_get` cleared after normal segment release and after `huge_free`.
+    if !radix_get(g, m_seg) { return 30 }
+    free(m_re)
+    free(m_keep)
+    free(i_keep)
+    let _ = trim()
+    if radix_get(g, m_seg) || radix_get(g, i_seg) { return 31 }
+
+    let hp = alloc(5_000_000)
+    if hp == 0 { return 32 }
+    let hbase = seg_of_ptr(hp)
+    if !radix_get(g, hbase) { return 33 }
+    free(hp)
+    if radix_get(g, hbase) { return 34 }
+
+    os_free_raw(ctx, 4096)
+    0
+}
+
+test "probe P9: fork torture and deterministic atfork_child hooks" {
+    if std.os.target_os() >= 2 { return }
+    let rc1 = pr_run_child(20, || { pr_p9_mt_fork_body() })
+    std.test.assert_msg(rc1 == 0, "probe P9 MT fork failed: rc=${rc1}")
+    let rc2 = pr_run_child(20, || { pr_p9_atfork_hooks_body() })
+    std.test.assert_msg(rc2 == 0, "probe P9 atfork hooks failed: rc=${rc2}")
+}
+
+// ---------------------------------------------------------------------------
+// P10: Disarmed foreign-pointer safety & SCRUB=1
+// ---------------------------------------------------------------------------
+
+/// Maps an 8 MiB `PROT_NONE` region, unmaps `[base, base + 64 KiB)`, and commits
+/// 16 KiB at `base + 128 KiB`, returning `foreign = base + 128 KiB`.
+@overflow(wrap)
+priv fn pr_make_foreign_ptr() -> u64 {
+    let raw = posix_mmap(
+        0, 8_388_608, std.rt.PROT_NONE,
+        std.rt.MAP_PRIVATE | std.rt.MAP_ANON | std.rt.MAP_NORESERVE,
+    )
+    if raw == 0 { return 0 }
+    let base = align_up_pow2(raw, SEG_SIZE)
+    let _ = provide { AllocPosixVm } { AllocPosixVm.munmap(base, SLICE_SIZE) }
+    let foreign = base + 131_072
+    let rc = provide { AllocPosixVm } {
+        AllocPosixVm.mprotect(foreign, 16_384, std.rt.PROT_READ | std.rt.PROT_WRITE)
+    }
+    if rc != 0 { return 0 }
+    std.rt.cell_store_at<u64>(foreign, 0x1234_5678)
+    foreign
+}
+
+@overflow(wrap)
+priv fn pr_p10_body() -> i32 {
+    // (a) Disarmed foreign pointer safety.
+    let warm = alloc(32)
+    if warm == 0 { return 1 }
+    free(warm)
+    let foreign = pr_make_foreign_ptr()
+    if foreign == 0 { return 2 }
+    set_thread_disarmed(true)
+    if is_thread_armed() { return 3 }
+    if owns(foreign) { return 4 }
+    if usable_size(foreign) != 0 { return 5 }
+    set_thread_disarmed(false)
+    let _ = trim()
+
+    // (b) `SCRUB=1` 256 MiB+ churn stays bounded.
+    pr_reset_global()
+    set_scrub(true)
+    let i: u64 = 0
+    while i < 1024 {
+        let p = alloc(262_144)
+        if p == 0 { return 10 }
+        std.rt.cell_store_at<u8>(p, 0x19)
+        std.rt.cell_store_at<u8>(p + 262_143, 0x29)
+        free(p)
+        if (i & 127) == 127 {
+            let st = stats()
+            if st.committed_bytes > 16 * 1_048_576 {
+                return 11
+            }
+            let h = std.rt.tls_get(TLS_REAL_HEAP)
+            if h != 0 && std.rt.atomic_load_at<u64>(h + HEAP_RETAINED_FREE, std.sync.Ordering.Relaxed) > 8 * 1_048_576 {
+                return 12
+            }
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < 2048 {
+        let p = alloc(64)
+        if p == 0 { return 13 }
+        std.rt.cell_store_at<u64>(p, j)
+        free(p)
+        j += 1
+    }
+    if !scrub_verify_quarantine() { return 14 }
+    let st_end = stats()
+    if st_end.committed_bytes > 16 * 1_048_576 { return 15 }
+    let _ = trim()
+    if stats().seg_count != 0 { return 16 }
+    0
+}
+
+@overflow(wrap)
+priv fn pr_p10_uaf_case(sz: u64, which_off: u64, via_evict: bool) {
+    pr_reset_global()
+    set_scrub(true)
+    let p = alloc(sz)
+    let u = usable_size(p)
+    free(p)
+    let off = if which_off == 0 { 0 } else if which_off == 1 { u >> 1 } else { u - 1 }
+    std.rt.cell_store_at<u8>(p + off, 0xEE)
+    if !via_evict {
+        let _ = scrub_verify_quarantine()
+    } else if sz <= SMALL_MAX {
+        let i: u64 = 0
+        while i < QUAR_CAP_ENTRIES + 4 {
+            let q = alloc(32)
+            free(q)
+            i += 1
+        }
+    } else {
+        let i: u64 = 0
+        while i < 6 {
+            let q = alloc(1_000_000)
+            free(q)
+            i += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn pr_p10_xthread_df(sz: u64) {
+    pr_reset_global()
+    set_scrub(true)
+    let ctx = os_alloc_raw(4096)
+    let keep = alloc(sz)
+    let p = alloc(sz)
+    std.rt.cell_store_at<u64>(ctx, p)
+    let (t, ok) = pr_spawn(ctx + 64, PR_WK_P10_REMOTE_FREE, ctx, 0)
+    if ok {
+        let _ = pr_join(t)
+    }
+    free(p)
+    free(keep)
+}
+
+test "probe P10: disarmed foreign pointer and SCRUB=1" {
+    if std.os.target_os() >= 2 { return }
+    let rc = pr_run_child(20, || { pr_p10_body() })
+    std.test.assert_msg(rc == 0, "probe P10 failed: rc=${rc}")
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg("double_free", || {
+            pr_reset_global()
+            let w = alloc(32)
+            free(w)
+            let foreign = pr_make_foreign_ptr()
+            set_thread_disarmed(true)
+            free(foreign)
+        })
+        // `free(a)` -> `free(b)` -> `free(a)` for small and extent.
+        std.test.expect_trap_msg("double_free", || {
+            pr_reset_global()
+            set_scrub(true)
+            let a = alloc(64)
+            let b = alloc(64)
+            free(a)
+            free(b)
+            free(a)
+        })
+        std.test.expect_trap_msg("double_free", || {
+            pr_reset_global()
+            set_scrub(true)
+            let a = alloc(4096)
+            let b = alloc(4096)
+            free(a)
+            free(b)
+            free(a)
+        })
+        // Cross-thread double-free (small and extent).
+        std.test.expect_trap_msg("double_free", || { pr_p10_xthread_df(64) })
+        std.test.expect_trap_msg("double_free", || { pr_p10_xthread_df(4096) })
+        // 1-byte UAF writes at 0, usable/2, usable-1 via verify and via eviction.
+        for which in [0u64, 1u64, 2u64] {
+            std.test.expect_trap_msg("use_after_free", || { pr_p10_uaf_case(64, which, false) })
+            std.test.expect_trap_msg("use_after_free", || { pr_p10_uaf_case(4096, which, false) })
+            std.test.expect_trap_msg("use_after_free", || { pr_p10_uaf_case(64, which, true) })
+            std.test.expect_trap_msg("use_after_free", || { pr_p10_uaf_case(4096, which, true) })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P11: Strict overcommit, RLIMIT_DATA, hole-punch decommit, (os_base, os_len)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn pr_p11_strict_and_decommit() -> i32 {
+    // (a) 8 threads each allocating 16 B under `MOCK_SIM_STRICT_OVERCOMMIT`.
+    let ctx = os_alloc_raw(4096)
+    let mock = pr_mock_new(MOCK_SIM_STRICT_OVERCOMMIT)
+    if ctx == 0 || mock == 0 { return 1 }
+    set_os_mock(mock)
+    let tids: [u64; 8] = [0; 8]
+    let i: u64 = 0
+    while i < 8 {
+        let (t, ok) = pr_spawn(ctx + 128 + (i << 5), PR_WK_P11_TINY, ctx, i)
+        if !ok { return 2 }
+        tids[i] = t
+        i += 1
+    }
+    pr_wait_u32_eq(ctx, 8)
+    let committed = stats().committed_bytes
+    pr_signal_u32(ctx + 4, 1)
+    let j: u64 = 0
+    while j < 8 {
+        let _ = pr_join(tids[j])
+        j += 1
+    }
+    if std.rt.atomic_load_at<u32>(ctx + 8, std.sync.Ordering.Acquire) != 0 {
+        return 3
+    }
+    if committed > 2 * 1_048_576 {
+        return 4
+    }
+    let _ = trim()
+    if stats().seg_count != 0 { return 5 }
+
+    // (b) Hole-punch decommit of interior slice B between A and C.
+    pr_reset_global()
+    fill_bytes(mock, MOCK_SIZE, 0)
+    std.rt.atomic_store_at<u64>(mock + MOCK_FLAGS, MOCK_SIM_DECOMMIT_PURGE, std.sync.Ordering.Release)
+    set_os_mock(mock)
+
+    let a = alloc(65_472)
+    let b = alloc(65_472)
+    let c = alloc(65_472)
+    if a == 0 || b == 0 || c == 0 { return 10 }
+    let seg = a & SEG_MASK
+    let sa = (a & SEG_OFF_MASK) >> SLICE_SHIFT
+    let sb = (b & SEG_OFF_MASK) >> SLICE_SHIFT
+    let sc = (c & SEG_OFF_MASK) >> SLICE_SHIFT
+    if (b & SEG_MASK) != seg || (c & SEG_MASK) != seg || sa != 1 || sb != 2 || sc != 3 {
+        return 11
+    }
+    pr_fill(a, 65_472, 0x11)
+    pr_fill(b, 65_472, 0x22)
+    pr_fill(c, 65_472, 0x33)
+    free(b)
+    let _ = trim()
+    if std.rt.atomic_load_at<u64>(mock + MOCK_DECOMMIT_COUNT, std.sync.Ordering.Acquire) == 0 {
+        return 12
+    }
+    if (std.rt.cell_load_at<u64>(seg + SEG_COMMIT_MASK) & (1u64 << 2)) != 0 {
+        return 13
+    }
+    if !pr_check(a, 65_472, 0x11) || !pr_check(c, 65_472, 0x33) {
+        return 14
+    }
+    let b2 = alloc(65_472)
+    if b2 != b { return 15 }
+    if (std.rt.cell_load_at<u64>(seg + SEG_COMMIT_MASK) & (1u64 << 2)) == 0 {
+        return 16
+    }
+    pr_fill(b2, 65_472, 0x44)
+    if !pr_check(b2, 65_472, 0x44) { return 17 }
+    free(a)
+    free(b2)
+    free(c)
+    let _ = trim()
+    if stats().seg_count != 0 { return 18 }
+
+    // (c) `MOCK_SIM_NO_PARTIAL_RELEASE`: full `(os_base, os_len)` released for normal, huge, 8 MiB.
+    pr_reset_global()
+    fill_bytes(mock, MOCK_SIZE, 0)
+    std.rt.atomic_store_at<u64>(mock + MOCK_FLAGS, MOCK_SIM_NO_PARTIAL_RELEASE, std.sync.Ordering.Release)
+    set_os_mock(mock)
+
+    let np = alloc(64)
+    if np == 0 { return 20 }
+    let nseg = np & SEG_MASK
+    if std.rt.cell_load_at<u64>(nseg + SEG_OS_LEN) <= std.rt.cell_load_at<u64>(nseg + SEG_MAP_LEN) {
+        return 21
+    }
+    let nb = std.rt.atomic_load_at<u64>(mock + MOCK_LAST_OVERMAP_BASE, std.sync.Ordering.Acquire)
+    let nl = std.rt.atomic_load_at<u64>(mock + MOCK_LAST_OVERMAP_LEN, std.sync.Ordering.Acquire)
+    free(np)
+    let _ = trim()
+    if std.rt.atomic_load_at<u64>(mock + MOCK_LAST_RELEASE_BASE, std.sync.Ordering.Acquire) != nb
+        || std.rt.atomic_load_at<u64>(mock + MOCK_LAST_RELEASE_LEN, std.sync.Ordering.Acquire) != nl
+    {
+        return 22
+    }
+
+    let hp = alloc(5_000_000)
+    if hp == 0 { return 23 }
+    let hseg = seg_of_ptr(hp)
+    if std.rt.cell_load_at<u64>(hseg + SEG_OS_LEN) <= std.rt.cell_load_at<u64>(hseg + SEG_MAP_LEN) {
+        return 24
+    }
+    let hb = std.rt.atomic_load_at<u64>(mock + MOCK_LAST_OVERMAP_BASE, std.sync.Ordering.Acquire)
+    let hl = std.rt.atomic_load_at<u64>(mock + MOCK_LAST_OVERMAP_LEN, std.sync.Ordering.Acquire)
+    free(hp)
+    if std.rt.atomic_load_at<u64>(mock + MOCK_LAST_RELEASE_BASE, std.sync.Ordering.Acquire) != hb
+        || std.rt.atomic_load_at<u64>(mock + MOCK_LAST_RELEASE_LEN, std.sync.Ordering.Acquire) != hl
+    {
+        return 25
+    }
+
+    let sp = alloc_aligned(4096, 8_388_608)
+    if sp == 0 || (sp & 8_388_607) != 0 { return 26 }
+    let sseg = seg_of_ptr(sp)
+    if std.rt.cell_load_at<u64>(sseg + SEG_OS_LEN) <= std.rt.cell_load_at<u64>(sseg + SEG_MAP_LEN) {
+        return 27
+    }
+    let sb_o = std.rt.atomic_load_at<u64>(mock + MOCK_LAST_OVERMAP_BASE, std.sync.Ordering.Acquire)
+    let sl_o = std.rt.atomic_load_at<u64>(mock + MOCK_LAST_OVERMAP_LEN, std.sync.Ordering.Acquire)
+    free(sp)
+    if std.rt.atomic_load_at<u64>(mock + MOCK_LAST_RELEASE_BASE, std.sync.Ordering.Acquire) != sb_o
+        || std.rt.atomic_load_at<u64>(mock + MOCK_LAST_RELEASE_LEN, std.sync.Ordering.Acquire) != sl_o
+    {
+        return 28
+    }
+
+    set_os_mock(0)
+    os_free_raw(mock, 4096)
+    os_free_raw(ctx, 4096)
+    0
+}
+
+@overflow(wrap)
+priv fn pr_p11_rlimit_data_linux() -> i32 {
+    if !std.os.linux() {
+        return 0
+    }
+    let rl = RLimit { cur: std.u64.MAX, max: std.u64.MAX }
+    let grc = provide { AllocLinuxVm } { AllocLinuxVm.getrlimit(RLIMIT_DATA_LINUX, mut rl) }
+    if grc != 0 { return 1 }
+    let one_gib: u64 = 1_073_741_824
+    let want = if rl.max < one_gib { rl.max } else { one_gib }
+    let nrl = RLimit { cur: want, max: rl.max }
+    let src = provide { PrLinuxSys } { PrLinuxSys.setrlimit(RLIMIT_DATA_LINUX, mut nrl) }
+    if src != 0 { return 2 }
+    let g = global_ensure()
+    if g == 0 { return 3 }
+    if std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.Acquire) != 1 {
+        return 4
+    }
+    0
+}
+
+test "probe P11: strict overcommit, RLIMIT_DATA, hole-punch decommit, and (os_base, os_len)" {
+    if std.os.target_os() >= 2 { return }
+    let rc1 = pr_run_child(20, || { pr_p11_strict_and_decommit() })
+    std.test.assert_msg(rc1 == 0, "probe P11 failed: rc=${rc1}")
+    if std.os.linux() {
+        let rc2 = pr_run_child(20, || { pr_p11_rlimit_data_linux() })
+        std.test.assert_msg(rc2 == 0, "probe P11 RLIMIT_DATA failed: rc=${rc2}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P12: Foreign unannounced thread, free_batch_16, and overflow
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn pr_p12_body() -> i32 {
+    let ctx = os_alloc_raw(4096)
+    if ctx == 0 { return 1 }
+
+    // (a) Foreign unannounced thread relying solely on `pthread_key_create` `tls_dtor`.
+    let m_blk = alloc(64)
+    if m_blk == 0 { return 2 }
+    pr_fill(m_blk, 64, 0x44)
+    std.rt.cell_store_at<u64>(ctx, m_blk)
+    let (tf, okf) = pr_spawn(ctx + 256, PR_WK_P12_FOREIGN, ctx, 0)
+    if !okf || !pr_join(tf) { return 3 }
+    if std.rt.atomic_load_at<u32>(ctx + 16, std.sync.Ordering.Acquire) != 0 {
+        return 4
+    }
+    let fh = std.rt.cell_load_at<u64>(ctx + 8)
+    if fh == 0 { return 5 }
+    if std.rt.atomic_load_at<u32>(fh + HEAP_STATE, std.sync.Ordering.Acquire) != HEAP_IDLE {
+        return 6
+    }
+    if std.rt.atomic_load_at<u32>(fh + HEAP_HAS_OWNER, std.sync.Ordering.Acquire) != 0 {
+        return 7
+    }
+    let i: u64 = 0
+    while i < 4 {
+        let p = std.rt.cell_load_at<u64>(ctx + 32 + (i << 3))
+        if !pr_check(p, 64, 0x55) { return 8 }
+        free(p)
+        i += 1
+    }
+    let e0 = std.rt.cell_load_at<u64>(ctx + 64)
+    if !pr_check(e0, 4096, 0x66) { return 9 }
+    free(e0)
+    let _ = trim()
+    if stats().seg_count != 0 { return 10 }
+
+    // (b) `free_batch_16`: count == 0, NULLs, alternating pages, mid-batch & end-of-batch
+    //     full-page retirement (4096 blocks each), remote 16 B blocks, disarmed, and scrub.
+    let buf = os_alloc_raw(262_144)
+    if buf == 0 { return 20 }
+    let pa = buf
+    let pb = buf + 32_768
+    let batch = buf + 65_536
+    let rctx = buf + 196_608
+
+    free_batch_16(0, 0)
+    free_batch_16(batch, 0)
+
+    let a_i: u64 = 0
+    while a_i < 4096 {
+        let p = alloc_16()
+        if p == 0 { return 21 }
+        std.rt.cell_store_at<u64>(pa + (a_i << 3), p)
+        a_i += 1
+    }
+    let b_i: u64 = 0
+    while b_i < 4096 {
+        let p = alloc_16()
+        if p == 0 { return 22 }
+        std.rt.cell_store_at<u64>(pb + (b_i << 3), p)
+        b_i += 1
+    }
+    let sa = std.rt.cell_load_at<u64>(pa) & 0xFFFF_FFFF_FFFF_0000
+    let sb = std.rt.cell_load_at<u64>(pb) & 0xFFFF_FFFF_FFFF_0000
+    if sa == sb { return 23 }
+
+    let (tr, okr) = pr_spawn(ctx + 288, PR_WK_P12_BATCH_SRC, rctx, 0)
+    if !okr || !pr_join(tr) || std.rt.atomic_load_at<u32>(rctx, std.sync.Ordering.Acquire) != 0 {
+        return 24
+    }
+
+    let n: u64 = 0
+    std.rt.cell_store_at<u64>(batch + (n << 3), 0)
+    n += 1
+    // Alternate first 16 blocks of page A and page B.
+    let k: u64 = 0
+    while k < 16 {
+        std.rt.cell_store_at<u64>(batch + (n << 3), std.rt.cell_load_at<u64>(pa + (k << 3)))
+        n += 1
+        std.rt.cell_store_at<u64>(batch + (n << 3), std.rt.cell_load_at<u64>(pb + (k << 3)))
+        n += 1
+        k += 1
+    }
+    std.rt.cell_store_at<u64>(batch + (n << 3), 0)
+    n += 1
+    // Remaining 4080 blocks of page A -> `used` hits 0 mid-batch.
+    let ka: u64 = 16
+    while ka < 4096 {
+        std.rt.cell_store_at<u64>(batch + (n << 3), std.rt.cell_load_at<u64>(pa + (ka << 3)))
+        n += 1
+        ka += 1
+    }
+    // 64 remote 16 B blocks + NULL.
+    let kr: u64 = 0
+    while kr < 64 {
+        std.rt.cell_store_at<u64>(batch + (n << 3), std.rt.cell_load_at<u64>(rctx + 8 + (kr << 3)))
+        n += 1
+        kr += 1
+    }
+    std.rt.cell_store_at<u64>(batch + (n << 3), 0)
+    n += 1
+    // Remaining 4080 blocks of page B -> `used` hits 0 at end-of-batch.
+    let kb: u64 = 16
+    while kb < 4096 {
+        std.rt.cell_store_at<u64>(batch + (n << 3), std.rt.cell_load_at<u64>(pb + (kb << 3)))
+        n += 1
+        kb += 1
+    }
+    free_batch_16(batch, n)
+    let _ = trim()
+    if stats().seg_count != 0 { return 25 }
+
+    // Disarmed `free_batch_16`.
+    let di: u64 = 0
+    while di < 32 {
+        let p = alloc_16()
+        if p == 0 { return 26 }
+        std.rt.cell_store_at<u64>(batch + (di << 3), p)
+        di += 1
+    }
+    std.rt.cell_store_at<u64>(batch + (32 << 3), 0)
+    set_thread_disarmed(true)
+    free_batch_16(batch, 33)
+    set_thread_disarmed(false)
+    let _ = trim()
+    if stats().seg_count != 0 { return 27 }
+
+    // Scrub-mode `free_batch_16`.
+    set_scrub(true)
+    let si: u64 = 0
+    while si < 32 {
+        let p = alloc_16()
+        if p == 0 { return 28 }
+        std.rt.cell_store_at<u64>(batch + (si << 3), p)
+        si += 1
+    }
+    std.rt.cell_store_at<u64>(batch + (32 << 3), 0)
+    free_batch_16(batch, 33)
+    if !scrub_verify_quarantine() { return 29 }
+    let _ = trim()
+    set_scrub(false)
+    if stats().seg_count != 0 { return 30 }
+
+    // (c) Overflow / sentinel inputs.
+    let live = alloc(128)
+    if live == 0 { return 40 }
+    pr_fill(live, 128, 0x6B)
+    let bad: [u64; 5] = [
+        std.u64.MAX,
+        std.u64.MAX - 15,
+        0x7FFF_FFFF_FFFF_FFFF,
+        MAX_ALLOC_SIZE + 1,
+        0x0001_0000_0000_0000,
+    ]
+    let oi: u64 = 0
+    while oi < 5 {
+        let sz = bad[oi]
+        if alloc(sz) != 0 { return 41 }
+        if alloc_zeroed(sz) != 0 { return 42 }
+        if alloc_aligned(sz, 16) != 0 { return 43 }
+        if alloc_aligned(sz, 4096) != 0 { return 44 }
+        if alloc_aligned(sz, MAX_ALIGN) != 0 { return 45 }
+        if realloc(0, sz, 16) != 0 { return 46 }
+        if realloc(live, sz, 16) != 0 { return 47 }
+        if !pr_check(live, 128, 0x6B) { return 48 }
+        oi += 1
+    }
+    free(live)
+    let _ = trim()
+    if stats().seg_count != 0 { return 49 }
+
+    os_free_raw(buf, 262_144)
+    os_free_raw(ctx, 4096)
+    0
+}
+
+test "probe P12: foreign thread tls_dtor, free_batch_16, and overflow" {
+    if std.os.target_os() >= 2 { return }
+    let rc = pr_run_child(20, || { pr_p12_body() })
+    std.test.assert_msg(rc == 0, "probe P12 failed: rc=${rc}")
+}

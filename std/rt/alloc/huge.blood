@@ -1,0 +1,310 @@
+/// Tier 3: standalone 4 MiB-aligned huge allocations (`> EXT_MAX_BYTES` or
+/// `align > EXT_MAX_ALIGN`), up to `MAX_ALIGN` (1 GiB), with zero side table.
+///
+/// Placement invariant:
+/// - `align <= 4 MiB`: `base % 4 MiB == 0`, `payload_off = max(256, align)`.
+/// - `align > 4 MiB`: `ptr % align == 0`, `base = ptr - 4 MiB`, `payload_off = 4 MiB`.
+/// In both cases `(ptr - 1) & SEG_MASK == base`.
+///
+/// Single-VMA mappings (`payload_off <= os_page_size`) support zero-copy resize on
+/// Linux (`mremap`) and macOS (`mach_vm_allocate` / `munmap` in-place, then
+/// `mach_vm_remap` into a freshly reserved 4 MiB-aligned `PROT_NONE` destination
+/// with a pre-allocated radix leaf, guarded by `fork_read_enter`).
+namespace std.rt.alloc
+
+/// Maps a 4 MiB-aligned huge range using `G_VA_HINT` (reseeding on miss).
+@cold
+@overflow(wrap)
+priv fn huge_map_hinted(g: u64, len: u64, commit_rw: bool, noreserve: bool) -> (u64, u64, u64) {
+    let stride = if len <= MAX_ALLOC_SIZE - SEG_SIZE { align_up_pow2(len, SEG_SIZE) } else { 0 }
+    let hint = if stride != 0 { va_hint_take(g, stride) } else { 0 }
+    let (b, ob, ol) = os_map_aligned(g, len, SEG_SIZE, commit_rw, noreserve, hint)
+    if b != 0 && stride != 0 && b != hint {
+        va_hint_reseed(g, b, stride)
+    }
+    (b, ob, ol)
+}
+
+@cold
+@overflow(wrap)
+priv fn huge_alloc(g: u64, size: u64, align: u64) -> u64 {
+    if size > MAX_ALLOC_SIZE || !is_pow2(align) || align > MAX_ALIGN {
+        return 0
+    }
+    let eff_align = if align <= MIN_ALIGN { MIN_ALIGN } else { align }
+    let need = if size == 0 { 1 } else { size }
+    let pg = std.rt.cell_load_at<u64>(g + G_OS_PAGE_SIZE)
+    let seed = std.rt.cell_load_at<u64>(g + G_SEED)
+    let strict = std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.Relaxed) != 0
+
+    let base: u64 = 0
+    let os_base: u64 = 0
+    let os_len: u64 = 0
+    let map_len: u64 = 0
+    let payload_off: u64 = 0
+    let committed: u64 = 0
+    let single_vma: u32 = 0
+
+    let fh = fork_read_enter(g)
+    if eff_align <= pg {
+        payload_off = if eff_align <= HUGE_HDR_SIZE { HUGE_HDR_SIZE } else { eff_align }
+        map_len = align_up_pow2(need + payload_off, pg)
+        let (b, ob, ol) = huge_map_hinted(g, map_len, true, !strict)
+        if b == 0 {
+            fork_read_exit(g, fh)
+            return 0
+        }
+        base = b
+        os_base = ob
+        os_len = ol
+        committed = map_len
+        single_vma = if ob == b && ol == map_len { 1 } else { 0 }
+    } else {
+        let payload_len = align_up_pow2(need, pg)
+        payload_off = if eff_align <= SEG_SIZE { eff_align } else { SEG_SIZE }
+        map_len = payload_off + payload_len
+        let (b, ob, ol) = if eff_align <= SEG_SIZE {
+            os_map_aligned(g, map_len, SEG_SIZE, false, true, 0)
+        } else {
+            os_reserve_super_aligned(g, payload_len, eff_align)
+        }
+        if b == 0 {
+            fork_read_exit(g, fh)
+            return 0
+        }
+        if !os_commit(g, b, pg) {
+            os_release(g, ob, ol, 0)
+            fork_read_exit(g, fh)
+            return 0
+        }
+        if !os_commit(g, b + payload_off, payload_len) {
+            os_release(g, ob, ol, pg)
+            fork_read_exit(g, fh)
+            return 0
+        }
+        base = b
+        os_base = ob
+        os_len = ol
+        committed = pg + payload_len
+        single_vma = 0
+    }
+
+    let usable = map_len - payload_off
+    let sid = std.rt.atomic_fetch_add_at<u64>(g + G_NEXT_SEG_ID, 1, std.sync.Ordering.Relaxed) + 1
+    std.rt.atomic_store_at<u64>(base + SEG_OWNER, HUGE_OWNER, std.sync.Ordering.Relaxed)
+    std.rt.cell_store_at<u64>(base + SEG_MAGIC, base ^ seed)
+    std.rt.cell_store_at<u32>(base + SEG_KIND, SEG_KIND_HUGE)
+    std.rt.atomic_store_at<u32>(base + SEG_FLAGS, 0, std.sync.Ordering.Relaxed)
+    std.rt.cell_store_at<u64>(base + SEG_MAP_LEN, map_len)
+    std.rt.cell_store_at<u64>(base + SEG_OS_BASE, os_base)
+    std.rt.cell_store_at<u64>(base + SEG_OS_LEN, os_len)
+    std.rt.cell_store_at<u64>(base + SEG_ID, sid)
+    std.rt.cell_store_at<u64>(base + HUGE_USABLE, usable)
+    std.rt.cell_store_at<u64>(base + HUGE_PAYLOAD_OFF, payload_off)
+    std.rt.cell_store_at<u64>(base + HUGE_ALIGN, eff_align)
+    std.rt.atomic_store_at<u32>(base + HUGE_STATE, HUGE_STATE_LIVE, std.sync.Ordering.Release)
+    std.rt.cell_store_at<u32>(base + HUGE_SINGLE_VMA, single_vma)
+
+    // Register in radix AFTER header initialization, BEFORE returning `ptr`.
+    if !radix_set(g, base) {
+        os_release(g, os_base, os_len, committed)
+        fork_read_exit(g, fh)
+        return 0
+    }
+    fork_read_exit(g, fh)
+
+    stat_add(g, G_STAT_MAPPED, map_len)
+    stat_add(g, G_STAT_COMMITTED, committed)
+    stat_add(g, G_STAT_HUGE_LIVE, usable)
+    base + payload_off
+}
+
+/// Checks whether `base` (already confirmed mapped/owned by radix or caller) is a
+/// valid `HUGE` header whose payload starts strictly at `ptr`.
+@overflow(wrap)
+priv fn huge_matches_ptr(g: u64, base: u64, ptr: u64) -> bool {
+    let seed = std.rt.cell_load_at<u64>(g + G_SEED)
+    let owner = std.rt.atomic_load_at<u64>(base + SEG_OWNER, std.sync.Ordering.Acquire)
+    if owner != HUGE_OWNER {
+        return false
+    }
+    if std.rt.cell_load_at<u32>(base + SEG_KIND) != SEG_KIND_HUGE {
+        return false
+    }
+    if std.rt.cell_load_at<u64>(base + SEG_MAGIC) != (base ^ seed) {
+        return false
+    }
+    let poff = std.rt.cell_load_at<u64>(base + HUGE_PAYLOAD_OFF)
+    base + poff == ptr
+}
+
+@overflow(wrap)
+priv fn huge_committed_bytes(g: u64, map_len: u64, payload_off: u64) -> u64 {
+    let pg = std.rt.cell_load_at<u64>(g + G_OS_PAGE_SIZE)
+    if payload_off <= pg {
+        map_len
+    } else {
+        pg + (map_len - payload_off)
+    }
+}
+
+/// Frees a `HUGE` block (validating header, `ptr == base + payload_off`, and `size`).
+@cold
+@overflow(wrap)
+priv fn huge_free(g: u64, base: u64, ptr: u64, check_size: u64, has_size: bool, scrub: bool) {
+    if !huge_matches_ptr(g, base, ptr) {
+        trap_double_free()
+        return
+    }
+    let usable = std.rt.cell_load_at<u64>(base + HUGE_USABLE)
+    if has_size && check_size > usable {
+        trap_double_free()
+        return
+    }
+    let prev = std.rt.atomic_swap_at<u32>(base + HUGE_STATE, HUGE_STATE_FREE, std.sync.Ordering.AcqRel)
+    if prev != HUGE_STATE_LIVE {
+        trap_double_free()
+        return
+    }
+    let map_len = std.rt.cell_load_at<u64>(base + SEG_MAP_LEN)
+    let os_base = std.rt.cell_load_at<u64>(base + SEG_OS_BASE)
+    let os_len = std.rt.cell_load_at<u64>(base + SEG_OS_LEN)
+    let poff = std.rt.cell_load_at<u64>(base + HUGE_PAYLOAD_OFF)
+    let committed = huge_committed_bytes(g, map_len, poff)
+    if scrub && usable <= QUAR_MAX_ITEM {
+        fill_bytes(ptr, usable, SCRUB_BYTE)
+    }
+    // Clear radix BEFORE `os_release` so a `fork()` never leaves a stale bit.
+    let fh = fork_read_enter(g)
+    radix_clear(g, base)
+    os_release(g, os_base, os_len, committed)
+    fork_read_exit(g, fh)
+    stat_sub(g, G_STAT_MAPPED, map_len)
+    stat_sub(g, G_STAT_COMMITTED, committed)
+    stat_sub(g, G_STAT_HUGE_LIVE, usable)
+}
+
+/// Attempts zero-copy resize of a `HUGE` block. Returns `(new_ptr, old_usable)`
+/// where `new_ptr == 0` means the caller should fall back to alloc+copy+free
+/// (and `ptr` is guaranteed completely intact).
+@cold
+@overflow(wrap)
+priv fn huge_try_realloc(g: u64, base: u64, ptr: u64, new_size: u64, align: u64) -> (u64, u64) {
+    if !huge_matches_ptr(g, base, ptr) {
+        trap_double_free()
+        return (0, 0)
+    }
+    if std.rt.atomic_load_at<u32>(base + HUGE_STATE, std.sync.Ordering.Acquire) != HUGE_STATE_LIVE {
+        trap_double_free()
+        return (0, 0)
+    }
+    // Copy all scalar header fields out before any `mremap`.
+    let old_usable = std.rt.cell_load_at<u64>(base + HUGE_USABLE)
+    let old_len = std.rt.cell_load_at<u64>(base + SEG_MAP_LEN)
+    let poff = std.rt.cell_load_at<u64>(base + HUGE_PAYLOAD_OFF)
+    let single_vma = std.rt.cell_load_at<u32>(base + HUGE_SINGLE_VMA)
+    let eff_align = if align <= MIN_ALIGN { MIN_ALIGN } else { align }
+    if (ptr & (eff_align - 1)) != 0 {
+        return (0, old_usable)
+    }
+    let need = if new_size == 0 { 1 } else { new_size }
+    // If shrinking into Tier 1/2 (< 2 MiB), let caller move to a compact block.
+    if need <= old_usable {
+        if need <= EXT_MAX_BYTES / 2 && eff_align <= EXT_MAX_ALIGN {
+            return (0, old_usable)
+        }
+        if need >= old_usable / 2 {
+            return (ptr, old_usable)
+        }
+    }
+    if single_vma != 1 || std.os.target_os() >= 2 {
+        if need <= old_usable {
+            return (ptr, old_usable)
+        }
+        return (0, old_usable)
+    }
+    let pg = std.rt.cell_load_at<u64>(g + G_OS_PAGE_SIZE)
+    let new_len = align_up_pow2(need + poff, pg)
+    if new_len == old_len {
+        return (ptr, old_usable)
+    }
+    let new_usable = new_len - poff
+
+    let fh = fork_read_enter(g)
+    // 1. Try non-moving resize (handles both grow and shrink).
+    if os_remap_inplace(g, base, old_len, new_len) {
+        std.rt.cell_store_at<u64>(base + SEG_MAP_LEN, new_len)
+        std.rt.cell_store_at<u64>(base + SEG_OS_LEN, new_len)
+        std.rt.cell_store_at<u64>(base + HUGE_USABLE, new_usable)
+        if new_len > old_len {
+            if !std.os.linux() && new_len <= MAX_ALLOC_SIZE - SEG_SIZE {
+                va_hint_reseed(g, base, align_up_pow2(new_len, SEG_SIZE))
+            }
+            let d = new_len - old_len
+            stat_add(g, G_STAT_MAPPED, d)
+            stat_add(g, G_STAT_COMMITTED, d)
+            stat_add(g, G_STAT_HUGE_LIVE, new_usable - old_usable)
+        } else {
+            let d = old_len - new_len
+            stat_sub(g, G_STAT_MAPPED, d)
+            stat_sub(g, G_STAT_COMMITTED, d)
+            stat_sub(g, G_STAT_HUGE_LIVE, old_usable - new_usable)
+        }
+        fork_read_exit(g, fh)
+        return (ptr, old_usable)
+    }
+    if new_len < old_len {
+        fork_read_exit(g, fh)
+        return (ptr, old_usable)
+    }
+
+    // 2. Moving zero-copy remap into a 4 MiB-aligned `PROT_NONE` reservation.
+    let (dst, dst_ob, dst_ol) = huge_map_hinted(g, new_len, false, true)
+    if dst == 0 {
+        fork_read_exit(g, fh)
+        return (0, old_usable)
+    }
+    if dst_ob != dst || dst_ol != new_len {
+        os_release(g, dst_ob, dst_ol, 0)
+        fork_read_exit(g, fh)
+        return (0, old_usable)
+    }
+    if !radix_prepare(g, dst) {
+        os_release(g, dst, new_len, 0)
+        fork_read_exit(g, fh)
+        return (0, old_usable)
+    }
+    // Clear `base` BEFORE remap so a `fork()` mid-remap never sees a stale bit.
+    radix_clear(g, base)
+    let res = match os_remap_fixed(g, base, old_len, new_len, dst) {
+        .Ok => {
+            // NEVER touch `base` again!
+            let seed = std.rt.cell_load_at<u64>(g + G_SEED)
+            std.rt.cell_store_at<u64>(dst + SEG_MAGIC, dst ^ seed)
+            std.rt.cell_store_at<u64>(dst + SEG_MAP_LEN, new_len)
+            std.rt.cell_store_at<u64>(dst + SEG_OS_BASE, dst)
+            std.rt.cell_store_at<u64>(dst + SEG_OS_LEN, new_len)
+            std.rt.cell_store_at<u64>(dst + HUGE_USABLE, new_usable)
+            radix_set_prepared(g, dst)
+            let d = new_len - old_len
+            stat_add(g, G_STAT_MAPPED, d)
+            stat_add(g, G_STAT_COMMITTED, d)
+            stat_add(g, G_STAT_HUGE_LIVE, new_usable - old_usable)
+            (dst + poff, old_usable)
+        },
+        .FailedDstIntact => {
+            // Restore `base` (leaf already allocated; cannot fail) and release `dst`.
+            radix_set_prepared(g, base)
+            os_release(g, dst, new_len, 0)
+            (0, old_usable)
+        },
+        .FailedDstUnknown => {
+            // Restore `base`, but do NOT `munmap` `dst`: overwrite-remap may unmap
+            // `dst` before failing, so another thread may already have mapped that range.
+            radix_set_prepared(g, base)
+            (0, old_usable)
+        },
+    }
+    fork_read_exit(g, fh)
+    res
+}
