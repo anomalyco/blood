@@ -137,6 +137,7 @@ typedef struct LinuxShell {
     uint32_t              wl_comp_ver;
     int32_t               wl_buffer_scale;
     bool                  wl_scale_pending; // a new buffer scale waits for a buffer that fits it
+    bool                  wl_ack_pending; // an acked configure waits for a matching buffer
     struct xdg_wm_base   *xdg_base;
     struct zxdg_decoration_manager_v1 *deco_mgr;
     struct zxdg_toplevel_decoration_v1 *deco;
@@ -181,7 +182,11 @@ typedef struct LinuxShell {
     bool                  configured;
     int32_t               pending_w, pending_h;
     bool                  pending_full;
+    bool                  pending_fixed; // pending configure carries tiled, maximized, or fullscreen
     bool                  acked_full; // the last acked configure was fullscreen
+    bool                  acked_fixed; // the last acked configure pinned the surface size
+    bool                  wl_int_scale; // active Wayland integer buffer_scale fallback (applied ui_scale = 1)
+    int32_t               acked_w, acked_h; // last acked surface size in Wayland coordinates when pinned
     double                ptr_x, ptr_y;
     bool                  axis_fine;
 
@@ -205,6 +210,10 @@ typedef struct LinuxShell {
     bool              x11_positioned;
     uint16_t          xscr_w, xscr_h;
     xcb_atom_t        wm_protocols, wm_delete, net_state, net_full, net_above, net_workarea;
+    xcb_atom_t        net_state_iconic; // _NET_WM_STATE_HIDDEN
+    bool              x11_unmapped;
+    bool              x11_iconic; // window carries _NET_WM_STATE_HIDDEN
+    bool              x11_frame_skipped;
     uint32_t          x11_last_rel_time;
     uint8_t           x11_last_rel_detail;
     bool              x11_has_rel;
@@ -299,7 +308,8 @@ UI_LINUX_INTERNAL int32_t  clamp_fp16(double v);
 UI_LINUX_INTERNAL void     push_point(LinuxShell *s, uint32_t kind, uint32_t mods, double x_pt, double y_pt);
 UI_LINUX_INTERNAL float    ui_scale_of(const LinuxShell *s);
 UI_LINUX_INTERNAL float    effective_scale(const LinuxShell *s);
-UI_LINUX_INTERNAL void     ui_linux_wayland_gpu_dims(LinuxShell *s, float es, uint32_t *gw_out, uint32_t *gh_out, float *es_out);
+typedef enum { WL_DIMS_GPU = 0, WL_DIMS_FIT = 1, WL_DIMS_GPU_INT = 2 } WaylandDimsMode;
+UI_LINUX_INTERNAL void     ui_linux_wayland_gpu_dims(LinuxShell *s, WaylandDimsMode mode, uint32_t *w_out, uint32_t *h_out, uint32_t *px_w_out, uint32_t *px_h_out, float *es_out);
 UI_LINUX_INTERNAL void     resize_gpu_for_shell(LinuxShell *s);
 UI_LINUX_INTERNAL void     set_size(LinuxShell *s, uint32_t w, uint32_t h);
 UI_LINUX_INTERNAL void     shell_die(LinuxShell *s);
@@ -324,6 +334,7 @@ UI_LINUX_INTERNAL void     wayland_dispatch_pending(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_request_frame(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_drop_frame(LinuxShell *s);
 UI_LINUX_INTERNAL bool     wayland_frame_ready(LinuxShell *s);
+UI_LINUX_INTERNAL bool     wayland_apply_ui_scale(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_set_title(LinuxShell *s);
