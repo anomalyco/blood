@@ -623,6 +623,10 @@ exec "$real" --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" -fuse-ld=bfd \
   "$@" -Wl,-z,nopack-relative-relocs "$compat" -ldl -lpthread
 WRAPPER
 chmod 0755 "$wrapper"
+if [ "$use_lld" = 1 ]; then
+    # Expose the pinned ld.lld beside $work/cc/clang so Blood's sibling probe and link proof see it.
+    ln -s "$lld" "$work/cc/ld.lld" || die "cannot symlink $work/cc/ld.lld"
+fi
 
 unset BLOOD_QUERY_V2 B2_QUERY_V2 BLOOD_DB BLOOD_LTO BLOOD_NO_LTO BLOOD_RELEASE_CC BLOOD_CPU B2_CPU B2_NO_RELR BLOOD_STD_STORE B2_STD_STORE BLOOD_OBJ_CACHE B2_CC BLOOD_CC BLOOD_DEV_CC BLOOD_JOBS B2_JOBS 2>/dev/null || true
 unset BLOOD_PGO_GENERATE BLOOD_PGO_USE BLOOD_DIRECT_LD BLOOD_NO_RELR LLVM_PROFILE_FILE 2>/dev/null || true
