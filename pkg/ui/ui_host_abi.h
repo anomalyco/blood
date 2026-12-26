@@ -224,6 +224,8 @@
 #define UI_CAP_HIDE_TO_APP       (1uLL << 12)
 #define UI_CAP_A11Y              (1uLL << 13)
 #define UI_CAP_IME               (1uLL << 14)
+// Bits 15..=17 are reserved in pkg/ui/window/caps.blood (do not advertise until promoted).
+#define UI_CAP_QUAD_FROST        (1uLL << 18)
 #endif
 
 // Prototype contracts for ui_host_abi_gen.h (59 WindowHost functions + Blood-side callback
@@ -239,6 +241,11 @@
 //   serialized.
 // - blood_ui_set_theme: sets native window chrome appearance (light: 0 = dark, 1 = light; rejects > 1
 //   or invalid host with 0; returns 1 when applied or headless, 0 when unsupported, e.g. Linux X11/Wayland).
+// - blood_ui_set_glass (UI_CAP_GLASS): sets the whole-window native backdrop (active when either
+//   glass_opacity or frost_opacity is > 0.002; turning both off restores the default backing and the
+//   window's own theme). Per-quad QUAD_FROST overlay blur is gated separately by UI_CAP_QUAD_FROST.
+//   On Windows 11 22H2+, uses DWMWA_SYSTEMBACKDROP_TYPE (DWMSBT_TRANSIENTWINDOW, opaque when unfocused)
+//   on non-overlay DirectComposition windows and returns 0 on overlays, HWND fallback, or pre-22H2.
 // - blood_ui_present_frame: clips is FrameBuffers.clips (StrokeInst.meta[0] / TriInst.meta[0]
 //   index it; the host appends its own text and icon clips after it).
 // - blood_ui_font_metrics: out[0..4] = ascent, descent (positive), leading, cap height in points;
