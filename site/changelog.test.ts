@@ -170,6 +170,31 @@ describe("markdown safety and rendering", () => {
     expect(html).not.toContain("/issues/456")
     expect(html).toContain("><code>#456</code></a>")
     expect(html).not.toMatch(/<a\b[^>]*>(?:(?!<\/a>)[\s\S])*<a\b/)
+
+    // Angle-bracket autolinks inside link labels and image alt text must not emit nested/stray <a>.
+    const nested = renderMarkdown(
+      [
+        "[<https://other.com>](https://example.com)",
+        "[see <https://other.com> and more](https://example.com)",
+        "[<https://other.com>][r]",
+        "[![<https://other.com>](https://i.com/a.png)](https://example.com)",
+        "![<https://other.com>](https://i.com/a.png)",
+        "![**bold** and `code`](https://i.com/a.png)",
+        "",
+        "[r]: https://example.com",
+      ].join("\n\n"),
+    )
+    expect(nested).not.toMatch(/<a\b[^>]*>(?:(?!<\/a>)[\s\S])*<a\b/)
+    expect(nested).not.toContain('href="https://other.com')
+    expect(nested).toContain('<a href="https://example.com/" target="_blank" rel="noopener">https://other.com</a>')
+    expect(nested).toContain("<p>https://other.com</p>")
+    expect(nested).toContain("<p>bold and code</p>")
+
+    // Sentinel-like entities and literal U+E000 in href/title stay escaped and never leak/collide.
+    const attrHtml = renderMarkdown('[x](https://example.com/?a=&#xE000;&b=\uE000 "t &#xE000; \uE000 & <q>")')
+    expect(attrHtml).toContain('href="https://example.com/?a=&amp;#xE000;&amp;b=%EE%80%80"')
+    expect(attrHtml).toContain('title="t &amp;#xE000; \uE000 &amp; &lt;q&gt;"')
+    expect(attrHtml).not.toContain("\uE001")
   })
 
   test("renders standard GFM constructs in linear time", () => {
@@ -202,6 +227,12 @@ describe("markdown safety and rendering", () => {
     const t0 = performance.now()
     renderMarkdown("*a ".repeat(5000))
     expect(performance.now() - t0).toBeLessThan(500)
+
+    const t1 = performance.now()
+    const sentinelOut = renderMarkdown("\uE000" + "T".repeat(5000) + "\n\n" + "a *b* ".repeat(5000))
+    expect(performance.now() - t1).toBeLessThan(500)
+    expect(sentinelOut).toContain("\uE000" + "T".repeat(5000))
+    expect(sentinelOut).not.toContain("\uE001")
   })
 
   test("parses GitHub warning alerts and preserves bold with nested code and refs", () => {
@@ -280,6 +311,24 @@ describe("markdown safety and rendering", () => {
     )
     expect(fencedOnly.commitSha).toBeNull()
     expect(fencedOnly.bodyHtml).toContain("compiler release archives built from")
+
+    const inlineTriple = parseRelease(
+      "v0.0.95",
+      [
+        "# Blood 0.0.95",
+        "",
+        "Lead.",
+        "",
+        "```foo``` is now supported.",
+        "",
+        "---",
+        "",
+        `Blood \`0.0.95\` compiler release archives built from \`${sha}\`.`,
+      ].join("\n"),
+    )
+    expect(inlineTriple.commitSha).toBe(sha)
+    expect(inlineTriple.bodyHtml).toContain("<code>foo</code> is now supported.")
+    expect(inlineTriple.bodyHtml).not.toContain("compiler release archives built from")
 
     const noAssets = parseRelease(
       "v0.0.97",

@@ -140,19 +140,22 @@ function renderMarkdownWithMeta(
   const linkRefs = opts.linkRefs ?? true
   const inline = opts.inline ?? false
   const texts: string[] = []
-  let suffix = "T"
-  while (markdown.includes(`\uE000${suffix}`)) suffix += "T"
-  const open = `\uE000${suffix}`
+  const nextOpen = (): string => `\uE000${crypto.randomUUID().replaceAll("-", "")}`
+  let open = nextOpen()
+  while (markdown.includes(open)) open = nextOpen()
   const close = "\uE001"
   const tokenRe = new RegExp(`${open}([PC]?)(\\d+)${close}`, "g")
+  const plainToken = (s: string): string => `${open}P${texts.push(s) - 1}${close}`
 
   const toRaw = (s: string): string =>
     s.replace(tokenRe, (_, kind: string, n: string) => (kind === "C" ? `#${n}` : texts[Number(n)]!))
 
   const disableRefs = (s: string): string =>
-    s.replace(tokenRe, (_, kind: string, n: string) =>
-      kind === "C" ? `<code>#${n}</code>` : `${open}P${n}${close}`,
-    )
+    s
+      .replace(/<\/?a\b[^>]*>/g, "")
+      .replace(tokenRe, (_, kind: string, n: string) =>
+        kind === "C" ? `<code>#${n}</code>` : `${open}P${n}${close}`,
+      )
 
   let hasBreaking = false
   const rendered = Bun.markdown.render(
@@ -171,12 +174,12 @@ function renderMarkdownWithMeta(
         if (!linkRefs) return label
         const href = safeHref(meta.href)
         if (!href) return label
-        const title = meta.title ? ` title="${Bun.escapeHTML(meta.title)}"` : ""
+        const title = meta.title ? ` title="${plainToken(meta.title)}"` : ""
         const ext = href.startsWith("https://") ? ' target="_blank" rel="noopener"' : ""
-        return `<a href="${Bun.escapeHTML(href)}"${title}${ext}>${label}</a>`
+        return `<a href="${plainToken(href)}"${title}${ext}>${label}</a>`
       },
       // Render alt text only so external images cannot leak requests or violate CSP.
-      image: (c) => disableRefs(c),
+      image: (c) => disableRefs(c).replace(/<[^>]*>/g, ""),
       strong: (c) => `<strong>${c}</strong>`,
       emphasis: (c) => `<em>${c}</em>`,
       strikethrough: (c) => `<del>${c}</del>`,
@@ -260,9 +263,9 @@ function findLastFooterSeparator(text: string): number {
   let pos = 0
   for (const line of text.split("\n")) {
     if (fenceChar) {
-      if (new RegExp(`^ {0,3}${fenceChar}{${fenceLen},}\\s*$`).test(line)) fenceChar = ""
+      if (new RegExp(`^ {0,3}${fenceChar}{${fenceLen},}[ \\t]*$`).test(line)) fenceChar = ""
     } else {
-      const open = /^ {0,3}(`{3,}|~{3,})/.exec(line)
+      const open = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/.exec(line)
       if (open) {
         fenceChar = open[1]![0]!
         fenceLen = open[1]!.length
