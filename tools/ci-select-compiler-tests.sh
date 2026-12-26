@@ -473,7 +473,6 @@ while IFS= read -r f; do
   case $f in
     std/crypto/*) printf 'std/crypto/\n' >> "$tmp/prefixes"; expanded=1 ;;
     std/os/ktls*) pick "std/os/ktls_tests.blood" ;;
-    std/sys/pal/win/net/datagram.blood) pick "std/os/net_tests.blood" ;;
     std/sync/*)
       if ! is_test_file "$f"; then
         pick "pkg/verify/sync_linear_tests.blood"
