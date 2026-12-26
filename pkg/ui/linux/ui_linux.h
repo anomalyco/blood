@@ -249,6 +249,13 @@ void     ui_gpu_release_image(UiGpu *g, uint32_t image);
 UiText  *ui_gpu_text(UiGpu *g);
 bool     ui_gpu_save_png(UiGpu *g, const char *path);
 uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap);
+// Recompiles all scene pipelines from WGSL source and swaps them atomically on success.
+// Returns true when the request was accepted (inspect ui_gpu_shader_reload_status for OK/ERROR),
+// or false on invalid input (NULL, empty, > 8 MiB, embedded NUL, invalid UTF-8) or unavailable GPU.
+bool     ui_gpu_reload_shaders(UiGpu *g, const uint8_t *wgsl_src, uint64_t len);
+// Packed status matching WindowHost.shader_reload_status:
+// gen_u32 | (state << 32) | (ms_u16 << 36) | (msg_len_u12 << 52).
+uint64_t ui_gpu_shader_reload_status(UiGpu *g, uint8_t *msg_out, uint64_t msg_cap);
 void     ui_gpu_destroy(UiGpu *g);
 
 #ifdef __cplusplus

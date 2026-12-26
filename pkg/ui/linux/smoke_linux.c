@@ -16,6 +16,7 @@
 #include <string.h>
 #include <time.h>
 #include "ui_linux.h"
+#include "shaders_wgsl.h"
 #include "../ui_clips.h"
 
 #define W_PT 480u
@@ -491,14 +492,140 @@ static bool draws_every_instance(void) {
     return ok;
 }
 
+static bool present_center_bgra(uint64_t host, uint8_t *px, size_t len, uint32_t w, uint32_t h, uint8_t out[4]) {
+    QuadInst q = quad(0, 0, 64, 64, 1.0f, 0.0f, 0.0f);
+    q.radii = (blood_f16x4){ 0, 0, 0, 0 };
+    TriInst tri = corner(2, 2);
+    StrokeInst st = dash(2, 56);
+    if (!blood_ui_present_frame(host, &q, 1, &tri, 1, NULL, 0, NULL, 0, NULL, 0, &st, 1, NULL, 0, NULL, 0, 2u, 0)
+        || blood_ui_read_pixels(host, px, len) != len) {
+        return false;
+    }
+    const uint8_t *c = px + ((size_t)(h / 2u) * w + (w / 2u)) * 4u;
+    memcpy(out, c, 4u);
+    return true;
+}
+
+static bool reloads_shaders(void) {
+    if ((blood_ui_capabilities() & UI_CAP_SHADER_RELOAD) == 0uLL) return false;
+    static const char title[] = "Reload";
+    uint64_t host = blood_linux_open(64, 64, (const uint8_t *)title, sizeof(title) - 1u);
+    if (!host) return false;
+
+    uint8_t msg[512] = { 0 };
+    const size_t base_len = sizeof(ui_shaders_wgsl) - 1u;
+    static const uint8_t with_nul[] = "fn a() {}\0fn b() {}";
+    static const uint8_t bad_utf8[] = { 0xFFu, 0xFEu };
+    bool ok = blood_ui_shader_reload_status(host, msg, sizeof(msg)) == 0uLL
+        && blood_ui_reload_shaders(0uLL, (const uint8_t *)ui_shaders_wgsl, base_len) == 0uLL
+        && blood_ui_reload_shaders(host, NULL, 0uLL) == 0uLL
+        && blood_ui_reload_shaders(host, NULL, 4uLL) == 0uLL
+        && blood_ui_reload_shaders(host, (const uint8_t *)ui_shaders_wgsl, 0uLL) == 0uLL
+        && blood_ui_reload_shaders(host, (const uint8_t *)ui_shaders_wgsl, (8uLL << 20) + 1uLL) == 0uLL
+        && blood_ui_reload_shaders(host, with_nul, sizeof(with_nul) - 1u) == 0uLL
+        && blood_ui_reload_shaders(host, bad_utf8, sizeof(bad_utf8)) == 0uLL
+        && blood_ui_shader_reload_status(host, msg, sizeof(msg)) == 0uLL;
+
+    uint64_t dim = blood_ui_read_pixels(host, NULL, 0);
+    uint32_t w = (uint32_t)(dim >> 32), h = (uint32_t)dim;
+    size_t len = (size_t)w * h * 4u;
+    uint8_t *px = len ? malloc(len) : NULL;
+    ok = ok && px != NULL;
+
+    uint8_t bgra[4] = { 0 };
+    ok = ok && present_center_bgra(host, px, len, w, h, bgra)
+        && bgra[2] > 200u && bgra[1] < 30u && bgra[0] < 30u;
+
+    // Build a valid override that paints kind-0 quads solid green.
+    static const char anchor[] = "if (q.kind == 1u) {";
+    static const char inject[] = "if (q.kind == 0u) { return vec4<f32>(0.0, 1.0, 0.0, 1.0); }\n    ";
+    const char *at = strstr(ui_shaders_wgsl, anchor);
+    size_t green_len = at ? base_len + (sizeof(inject) - 1u) : 0u;
+    char *green = green_len ? malloc(green_len + 1u) : NULL;
+    if (green && at) {
+        size_t head = (size_t)(at - ui_shaders_wgsl);
+        memcpy(green, ui_shaders_wgsl, head);
+        memcpy(green + head, inject, sizeof(inject) - 1u);
+        memcpy(green + head + (sizeof(inject) - 1u), at, base_len - head + 1u);
+    } else {
+        ok = false;
+    }
+
+    // 1. Valid WGSL reload succeeds (OK = 2, gen = 1), wakes poll with EV_TICK, and paints green.
+    if (ok && blood_ui_reload_shaders(host, (const uint8_t *)green, (uint64_t)green_len) == 1uLL) {
+        uint64_t st = blood_ui_shader_reload_status(host, msg, sizeof(msg));
+        uint64_t st_no_buf = blood_ui_shader_reload_status(host, NULL, 0uLL);
+        HostEvent ev[8];
+        uint64_t nev = blood_linux_poll(host, 0, ev, 8);
+        bool saw_tick = false;
+        for (uint64_t i = 0; i < nev; i++) if (ev[i].kind == 1u) saw_tick = true;
+        ok = (uint32_t)st == 1u && ((st >> 32) & 0xFu) == 2u && ((st >> 52) & 0xFFFu) > 0u
+            && (uint32_t)st_no_buf == 1u && ((st_no_buf >> 32) & 0xFu) == 2u && ((st_no_buf >> 52) & 0xFFFu) == 0u
+            && saw_tick
+            && present_center_bgra(host, px, len, w, h, bgra)
+            && bgra[1] > 200u && bgra[2] < 30u && bgra[0] < 30u;
+    } else {
+        ok = false;
+    }
+
+    // 2. Invalid WGSL fails (ERROR = 3, gen = 2, non-empty message) and keeps the green pipeline.
+    static const char bad_wgsl[] = "@fragment fn broken( { nope";
+    if (ok && blood_ui_reload_shaders(host, (const uint8_t *)bad_wgsl, sizeof(bad_wgsl) - 1u) == 1uLL) {
+        memset(msg, 0, sizeof(msg));
+        uint64_t st = blood_ui_shader_reload_status(host, msg, sizeof(msg));
+        uint8_t small[9];
+        memset(small, 0xAA, sizeof(small));
+        uint64_t st_small = blood_ui_shader_reload_status(host, small, 8uLL);
+        uint32_t mlen = (uint32_t)((st >> 52) & 0xFFFu);
+        uint32_t slen = (uint32_t)((st_small >> 52) & 0xFFFu);
+        ok = (uint32_t)st == 2u && ((st >> 32) & 0xFu) == 3u && mlen > 0u && msg[0] != 0u
+            && slen > 0u && slen <= 8u && small[8] == 0xAAu
+            && present_center_bgra(host, px, len, w, h, bgra)
+            && bgra[1] > 200u && bgra[2] < 30u && bgra[0] < 30u;
+    } else {
+        ok = false;
+    }
+
+    // 3. Valid WGSL missing required entry points fails PSO creation and keeps the green pipeline.
+    static const char missing_ep[] = "@vertex fn only_vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }\n";
+    if (ok && blood_ui_reload_shaders(host, (const uint8_t *)missing_ep, sizeof(missing_ep) - 1u) == 1uLL) {
+        memset(msg, 0, sizeof(msg));
+        uint64_t st = blood_ui_shader_reload_status(host, msg, sizeof(msg));
+        ok = (uint32_t)st == 3u && ((st >> 32) & 0xFu) == 3u && ((st >> 52) & 0xFFFu) > 0u && msg[0] != 0u
+            && present_center_bgra(host, px, len, w, h, bgra)
+            && bgra[1] > 200u && bgra[2] < 30u && bgra[0] < 30u;
+    } else {
+        ok = false;
+    }
+
+    // 4. Reloading stock WGSL restores the original red pipeline (OK = 2, gen = 4).
+    if (ok && blood_ui_reload_shaders(host, (const uint8_t *)ui_shaders_wgsl, (uint64_t)base_len) == 1uLL) {
+        uint64_t st = blood_ui_shader_reload_status(host, msg, sizeof(msg));
+        ok = (uint32_t)st == 4u && ((st >> 32) & 0xFu) == 2u
+            && present_center_bgra(host, px, len, w, h, bgra)
+            && bgra[2] > 200u && bgra[1] < 30u && bgra[0] < 30u;
+    } else {
+        ok = false;
+    }
+
+    free(green);
+    free(px);
+    blood_linux_close(host);
+    ok = ok && blood_ui_reload_shaders(host, (const uint8_t *)ui_shaders_wgsl, (uint64_t)base_len) == 0uLL
+        && blood_ui_shader_reload_status(host, msg, sizeof(msg)) == 0uLL;
+    return ok;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--x11-origin")) return smoke_x11_origin();
     const char *png = NULL;
     for (int i = 1; i + 1 < argc; i++) if (strcmp(argv[i], "--headless-render") == 0) png = argv[i + 1];
     if (!png) { fprintf(stderr, "usage: smoke_linux --headless-render out.png [--frames N]\n"); return 2; }
-    // Its window closes first: the PNG checked below is the one the main window writes.
+    // These windows close first: the PNG checked below is the one the main window writes.
     bool many_ok = draws_every_instance();
     printf("smoke_linux: many_instances=%s\n", many_ok ? "ok" : "FAILED");
+    bool reload_ok = reloads_shaders();
+    printf("smoke_linux: shader_reload=%s\n", reload_ok ? "ok" : "FAILED");
     static const char title[] = "UI Smoke";
     uint64_t host = blood_linux_open(W_PT, H_PT, (const uint8_t *)title, sizeof(title) - 1);
     if (!host) { fprintf(stderr, "smoke_linux: no host\n"); return 2; }
@@ -598,7 +725,7 @@ int main(int argc, char **argv) {
     double shift_ink = loaded ? ink_centre(&p, 176, 194, 168, 24, &sx, &sy) : 0;
     bool shift_ok = rest_ink > 100 && fabs(shift_ink - rest_ink) < 0.02 * rest_ink && fabs(sx - rx - 0.5) < 0.06 && fabs(sy - ry - 48.25) < 0.06;
     printf("smoke_linux: unseen_replace=%s grew=%lluMB\n", unseen_ok ? "ok" : "FAILED", (unsigned long long)(unseen_grew >> 20));
-    bool ok = loaded && many_ok && unseen_ok && lit(&p, 394, 24, 12, 12) > 200 && shift_ok && fam_ok == 1 && file_ok == 1 && miss_ok == 0 && image == 1 && again == 1 && spare == 2 && freed == 1
+    bool ok = loaded && many_ok && reload_ok && unseen_ok && lit(&p, 394, 24, 12, 12) > 200 && shift_ok && fam_ok == 1 && file_ok == 1 && miss_ok == 0 && image == 1 && again == 1 && spare == 2 && freed == 1
         && short_ok == 0 && full == 0 && keys == 6 && ticks > 100 && frames > 100 && loaded
         && pic > 30000 && coloured > 30000 && words > 500 && serif > 200 && lines > 500;
     free(p.px);

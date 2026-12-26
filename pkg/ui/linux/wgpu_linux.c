@@ -52,6 +52,10 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 #define INITIAL_IMAGE_INSTS 1024u
 // Image ids are 1..MAX_IMAGES; 0 names none.
 #define MAX_IMAGES      256u
+// Matches macOS and Windows shader reload source-size limit and SHADER_RELOAD_* state codes.
+#define MAX_SHADER_SRC_BYTES   (8uLL << 20)
+#define UI_SHADER_RELOAD_OK    2u
+#define UI_SHADER_RELOAD_ERROR 3u
 
 // One uploaded image: its texture and the bind group image_fs reads it through. Releasing them
 // while a submitted frame still reads them is safe: wgpu keeps a resource alive for its work.
@@ -155,7 +159,23 @@ struct UiGpu {
     StrokeInst         *strokes;
     ImageInst          *imgs;
     uint32_t            icon_run_prefix;
+    pthread_mutex_t     shader_mu;
+    bool                shader_mu_init;
+    uint64_t            shader_reload_gen;
+    uint32_t            shader_reload_state; // 0=IDLE, 1=BUSY, 2=OK, 3=ERROR
+    uint32_t            shader_reload_ms;
+    char                shader_reload_msg[512];
 };
+
+typedef struct {
+    WGPUShaderModule   shader;
+    WGPURenderPipeline quad;
+    WGPURenderPipeline vibrancy;
+    WGPURenderPipeline glyph;
+    WGPURenderPipeline tri;
+    WGPURenderPipeline stroke;
+    WGPURenderPipeline image;
+} UiGpuPipelines;
 
 static WGPUStringView sv(const char *s) {
     return (WGPUStringView){ .data = s, .length = s ? strlen(s) : 0 };
@@ -274,19 +294,19 @@ static void on_map(WGPUMapAsyncStatus st, WGPUStringView msg, void *u1, void *u2
     map_wait_release(w);
 }
 
-static WGPURenderPipeline make_pso_with_blend(UiGpu *g, WGPUPipelineLayout pl, const char *vs, const char *fs, WGPUBlendState blend) {
+static WGPURenderPipeline make_pso_with_blend(UiGpu *g, WGPUShaderModule shader, WGPUPipelineLayout pl, const char *vs, const char *fs, WGPUBlendState blend) {
     WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
     target.format = g->view_fmt;
     target.blend = &blend;
     target.writeMask = WGPUColorWriteMask_All;
     WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
-    frag.module = g->shader;
+    frag.module = shader;
     frag.entryPoint = sv(fs);
     frag.targetCount = 1;
     frag.targets = &target;
     WGPURenderPipelineDescriptor desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
     desc.layout = pl;
-    desc.vertex.module = g->shader;
+    desc.vertex.module = shader;
     desc.vertex.entryPoint = sv(vs);
     desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
     desc.primitive.cullMode = WGPUCullMode_None;
@@ -297,12 +317,12 @@ static WGPURenderPipeline make_pso_with_blend(UiGpu *g, WGPUPipelineLayout pl, c
 }
 
 // Standard pipelines blend premultiplied source-over, as metal_mac.m's do.
-static WGPURenderPipeline make_pso(UiGpu *g, WGPUPipelineLayout pl, const char *vs, const char *fs) {
+static WGPURenderPipeline make_pso(UiGpu *g, WGPUShaderModule shader, WGPUPipelineLayout pl, const char *vs, const char *fs) {
     WGPUBlendState blend = {
         .color = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_One, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
         .alpha = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_One, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
     };
-    return make_pso_with_blend(g, pl, vs, fs, blend);
+    return make_pso_with_blend(g, shader, pl, vs, fs, blend);
 }
 
 static WGPUBuffer make_buffer(UiGpu *g, WGPUBufferUsage usage, uint64_t size) {
@@ -485,14 +505,165 @@ static bool configure_targets(UiGpu *g) {
     return true;
 }
 
-static bool make_pipelines(UiGpu *g) {
+typedef struct {
+    atomic_uint     refs;
+    atomic_uint     done;
+    pthread_mutex_t mu;
+    bool            failed;
+    char            msg[512];
+    DeviceLost     *lost;
+} ScopeDiag;
+
+static void scope_diag_release(ScopeDiag *d) {
+    if (d && atomic_fetch_sub_explicit(&d->refs, 1u, memory_order_acq_rel) == 1u) {
+        pthread_mutex_destroy(&d->mu);
+        device_lost_release(d->lost);
+        free(d);
+    }
+}
+
+static void on_scope_diag(WGPUPopErrorScopeStatus st, WGPUErrorType type, WGPUStringView msg, void *u1, void *u2) {
+    (void)u2;
+    ScopeDiag *d = (ScopeDiag *)u1;
+    if (!d) return;
+    if (st != WGPUPopErrorScopeStatus_Success || type != WGPUErrorType_NoError) {
+        size_t mlen = msg.data ? (msg.length == WGPU_STRLEN ? strlen(msg.data) : msg.length) : 0u;
+        WGPUStringView view = { .data = msg.data, .length = mlen };
+        if (d->lost && msg_is_device_lost(view)) {
+            atomic_store_explicit(&d->lost->lost, true, memory_order_release);
+        }
+        pthread_mutex_lock(&d->mu);
+        d->failed = true;
+        if (d->msg[0] == '\0' && msg.data && mlen > 0u) {
+            size_t keep = ui_utf8_clamp((const uint8_t *)msg.data, mlen, sizeof(d->msg) - 1u);
+            if (keep > 0u) {
+                memcpy(d->msg, msg.data, keep);
+                d->msg[keep] = '\0';
+            }
+        }
+        pthread_mutex_unlock(&d->mu);
+    }
+    atomic_fetch_add_explicit(&d->done, 1u, memory_order_release);
+    scope_diag_release(d);
+}
+
+static void release_pipelines(UiGpuPipelines *p) {
+    if (!p) return;
+    WGPURenderPipeline psos[6] = { p->quad, p->vibrancy, p->glyph, p->tri, p->stroke, p->image };
+    for (int i = 0; i < 6; i++) if (psos[i]) wgpuRenderPipelineRelease(psos[i]);
+    if (p->shader) wgpuShaderModuleRelease(p->shader);
+    memset(p, 0, sizeof(*p));
+}
+
+static void install_pipelines(UiGpu *g, const UiGpuPipelines *next) {
+    UiGpuPipelines prev = {
+        .shader = g->shader,
+        .quad = g->quad_pso,
+        .vibrancy = g->vibrancy_pso,
+        .glyph = g->glyph_pso,
+        .tri = g->tri_pso,
+        .stroke = g->stroke_pso,
+        .image = g->image_pso,
+    };
+    g->shader = next->shader;
+    g->quad_pso = next->quad;
+    g->vibrancy_pso = next->vibrancy;
+    g->glyph_pso = next->glyph;
+    g->tri_pso = next->tri;
+    g->stroke_pso = next->stroke;
+    g->image_pso = next->image;
+    release_pipelines(&prev);
+}
+
+static void copy_diag(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0u) return;
+    const char *s = (src && src[0]) ? src : "shader compile error";
+    size_t keep = ui_utf8_clamp((const uint8_t *)s, strlen(s), cap - 1u);
+    if (keep > 0u) memcpy(dst, s, keep);
+    dst[keep] = '\0';
+}
+
+// Compiles a WGSL shader module and all six scene pipelines inside error scopes. Shared by
+// initial make_pipelines and ui_gpu_reload_shaders so pipeline setup stays in one place.
+// On failure, releases every candidate handle and leaves *out zeroed and g's pipelines untouched.
+static bool build_pipelines(UiGpu *g, const char *wgsl_src, size_t len, UiGpuPipelines *out, char *err_buf, size_t err_cap) {
+    memset(out, 0, sizeof(*out));
+    if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+    ScopeDiag *sd = calloc(1, sizeof(ScopeDiag));
+    if (!sd) {
+        copy_diag(err_buf, err_cap, "out of memory");
+        return false;
+    }
+    if (pthread_mutex_init(&sd->mu, NULL) != 0) {
+        free(sd);
+        copy_diag(err_buf, err_cap, "mutex init failed");
+        return false;
+    }
+    enum { SCOPE_COUNT = 2u };
+    atomic_init(&sd->refs, 1u + SCOPE_COUNT);
+    atomic_init(&sd->done, 0u);
+    sd->lost = device_lost_retain(g->device_lost);
+
+    // Push Validation last so it pops first and its diagnostic wins over secondary errors.
+    // wgpu-native v29 only accepts Validation and OutOfMemory (Internal panics).
+    wgpuDevicePushErrorScope(g->device, WGPUErrorFilter_OutOfMemory);
+    wgpuDevicePushErrorScope(g->device, WGPUErrorFilter_Validation);
+
+    UiGpuPipelines cand = { 0 };
     WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
-    wgsl.code = (WGPUStringView){ .data = ui_shaders_wgsl, .length = sizeof(ui_shaders_wgsl) - 1 };
+    wgsl.code = (WGPUStringView){ .data = wgsl_src, .length = len };
     WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
     smd.nextInChain = &wgsl.chain;
-    g->shader = wgpuDeviceCreateShaderModule(g->device, &smd);
-    if (!g->shader) return false;
+    cand.shader = wgpuDeviceCreateShaderModule(g->device, &smd);
+    if (cand.shader) {
+        WGPUBlendState vib_blend = {
+            .color = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
+            .alpha = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
+        };
+        cand.quad = make_pso(g, cand.shader, g->frame_pl, "quad_vs", "quad_fs");
+        cand.vibrancy = make_pso_with_blend(g, cand.shader, g->frame_pl, "quad_vs", "vibrancy_fs", vib_blend);
+        cand.glyph = make_pso(g, cand.shader, g->frame_pl, "glyph_vs", "glyph_fs");
+        cand.tri = make_pso(g, cand.shader, g->frame_pl, "tri_vs", "tri_fs");
+        cand.stroke = make_pso(g, cand.shader, g->frame_pl, "stroke_vs", "stroke_fs");
+        cand.image = make_pso(g, cand.shader, g->image_pl, "image_vs", "image_fs");
+    }
 
+    WGPUPopErrorScopeCallbackInfo pop = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
+    pop.mode = WGPUCallbackMode_AllowSpontaneous;
+    pop.callback = on_scope_diag;
+    pop.userdata1 = sd;
+    for (uint32_t i = 0u; i < SCOPE_COUNT; i++) {
+        (void)wgpuDevicePopErrorScope(g->device, pop);
+    }
+    for (int i = 0; i < 64 && atomic_load_explicit(&sd->done, memory_order_acquire) < SCOPE_COUNT && !is_device_lost(g); i++) {
+        wgpuInstanceProcessEvents(g->instance);
+        if (atomic_load_explicit(&sd->done, memory_order_acquire) < SCOPE_COUNT && !is_device_lost(g)) {
+            wgpuDevicePoll(g->device, true, NULL);
+        }
+    }
+
+    bool settled = atomic_load_explicit(&sd->done, memory_order_acquire) == SCOPE_COUNT;
+    bool all_psos = cand.shader && cand.quad && cand.vibrancy && cand.glyph && cand.tri && cand.stroke && cand.image;
+    pthread_mutex_lock(&sd->mu);
+    bool scope_failed = sd->failed;
+    bool ok = settled && !scope_failed && all_psos && !is_device_lost(g);
+    if (!ok) {
+        const char *fallback = is_device_lost(g) ? "device is lost"
+                             : (!settled ? "shader validation timed out" : "shader compile error");
+        copy_diag(err_buf, err_cap, sd->msg[0] ? sd->msg : fallback);
+    }
+    pthread_mutex_unlock(&sd->mu);
+    scope_diag_release(sd);
+
+    if (!ok) {
+        release_pipelines(&cand);
+        return false;
+    }
+    *out = cand;
+    return true;
+}
+
+static bool make_pipelines(UiGpu *g) {
     // Group 0, every pipeline: uniforms, the six instance and clip buffers, the glyph atlas.
     WGPUBindGroupLayoutEntry fe[9];
     memset(fe, 0, sizeof(fe));
@@ -528,17 +699,64 @@ static bool make_pipelines(UiGpu *g) {
     g->image_pl = wgpuDeviceCreatePipelineLayout(g->device, &pld);
     if (!g->frame_pl || !g->image_pl) return false;
 
-    WGPUBlendState vib_blend = {
-        .color = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
-        .alpha = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
-    };
-    g->quad_pso = make_pso(g, g->frame_pl, "quad_vs", "quad_fs");
-    g->vibrancy_pso = make_pso_with_blend(g, g->frame_pl, "quad_vs", "vibrancy_fs", vib_blend);
-    g->glyph_pso = make_pso(g, g->frame_pl, "glyph_vs", "glyph_fs");
-    g->tri_pso = make_pso(g, g->frame_pl, "tri_vs", "tri_fs");
-    g->stroke_pso = make_pso(g, g->frame_pl, "stroke_vs", "stroke_fs");
-    g->image_pso = make_pso(g, g->image_pl, "image_vs", "image_fs");
-    return g->tri_pso && g->quad_pso && g->vibrancy_pso && g->glyph_pso && g->stroke_pso && g->image_pso;
+    UiGpuPipelines cand = { 0 };
+    char diag[512] = { 0 };
+    if (!build_pipelines(g, ui_shaders_wgsl, sizeof(ui_shaders_wgsl) - 1, &cand, diag, sizeof(diag))) {
+        fprintf(stderr, "ui wgpu: shader init failed: %s\n", diag);
+        return false;
+    }
+    install_pipelines(g, &cand);
+    return true;
+}
+
+bool ui_gpu_reload_shaders(UiGpu *g, const uint8_t *wgsl_src, uint64_t len) {
+    if (!g || !g->device || !g->frame_pl || !g->image_pl || !g->shader_mu_init || is_device_lost(g)) return false;
+    if (!wgsl_src || len == 0uLL || len > MAX_SHADER_SRC_BYTES) return false;
+    size_t n = (size_t)len;
+    if (memchr(wgsl_src, 0, n) != NULL) return false;
+    if (ui_utf8_clamp(wgsl_src, n, n) != n) return false;
+
+    // Compile synchronously on the caller's (render) thread: wgpu error scopes are a per-device
+    // stack, so compiling on a worker thread would interleave with ui_gpu_render_scene's scopes.
+    uint64_t t0 = now_ns();
+    UiGpuPipelines cand = { 0 };
+    char diag[512] = { 0 };
+    bool ok = build_pipelines(g, (const char *)wgsl_src, n, &cand, diag, sizeof(diag));
+    uint64_t dt_ms = (now_ns() - t0) / 1000000uLL;
+    uint32_t elapsed_ms = dt_ms > UINT32_MAX ? UINT32_MAX : (uint32_t)dt_ms;
+    if (ok) install_pipelines(g, &cand);
+
+    pthread_mutex_lock(&g->shader_mu);
+    g->shader_reload_state = ok ? UI_SHADER_RELOAD_OK : UI_SHADER_RELOAD_ERROR;
+    g->shader_reload_ms = elapsed_ms;
+    if (ok) {
+        snprintf(g->shader_reload_msg, sizeof(g->shader_reload_msg), "Shaders reloaded (%u ms)", elapsed_ms);
+    } else {
+        copy_diag(g->shader_reload_msg, sizeof(g->shader_reload_msg), diag);
+    }
+    g->shader_reload_gen++;
+    pthread_mutex_unlock(&g->shader_mu);
+    return true;
+}
+
+uint64_t ui_gpu_shader_reload_status(UiGpu *g, uint8_t *msg_out, uint64_t msg_cap) {
+    if (!g || !g->shader_mu_init) return 0uLL;
+    pthread_mutex_lock(&g->shader_mu);
+    uint32_t gen = (uint32_t)(g->shader_reload_gen & 0xFFFFFFFFuLL);
+    uint64_t st  = (uint64_t)(g->shader_reload_state & 0xFu);
+    uint64_t ms  = (uint64_t)(g->shader_reload_ms > 0xFFFFu ? 0xFFFFu : g->shader_reload_ms);
+    size_t n = strlen(g->shader_reload_msg);
+    if (n > 0xFFFu) n = 0xFFFu;
+    if (msg_out && msg_cap > 0uLL) {
+        if (n > (size_t)msg_cap) {
+            n = ui_utf8_clamp((const uint8_t *)g->shader_reload_msg, n, (size_t)msg_cap);
+        }
+        if (n > 0u) memcpy(msg_out, g->shader_reload_msg, n);
+    } else {
+        n = 0u;
+    }
+    pthread_mutex_unlock(&g->shader_mu);
+    return (uint64_t)gen | (st << 32) | (ms << 36) | ((uint64_t)n << 52);
 }
 
 static WGPUBindGroup make_frame_group(UiGpu *g) {
@@ -764,6 +982,12 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
 
     g->instance = acquire_instance();
     if (!g->instance) { free(g); return NULL; }
+    if (pthread_mutex_init(&g->shader_mu, NULL) != 0) {
+        release_instance();
+        free(g);
+        return NULL;
+    }
+    g->shader_mu_init = true;
     if (!g->headless) {
         WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
         WGPUSurfaceSourceWaylandSurface wl = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
@@ -1986,7 +2210,6 @@ void ui_gpu_destroy(UiGpu *g) {
     ui_text_destroy(g->text);
     free(g->tris);
     if (g->tri_buf) wgpuBufferRelease(g->tri_buf);
-    if (g->tri_pso) wgpuRenderPipelineRelease(g->tri_pso);
     free(g->quads); free(g->glyphs); free(g->clips); free(g->strokes); free(g->imgs);
     if (g->readback_buf) wgpuBufferRelease(g->readback_buf);
     if (g->target_view) wgpuTextureViewRelease(g->target_view);
@@ -1998,19 +2221,19 @@ void ui_gpu_destroy(UiGpu *g) {
     if (g->atlas_tex) wgpuTextureRelease(g->atlas_tex);
     WGPUBuffer bufs[6] = { g->uni_buf, g->quad_buf, g->glyph_buf, g->clip_buf, g->stroke_buf, g->image_buf };
     for (int i = 0; i < 6; i++) if (bufs[i]) wgpuBufferRelease(bufs[i]);
-    WGPURenderPipeline psos[5] = { g->quad_pso, g->vibrancy_pso, g->glyph_pso, g->stroke_pso, g->image_pso };
-    for (int i = 0; i < 5; i++) if (psos[i]) wgpuRenderPipelineRelease(psos[i]);
+    UiGpuPipelines empty = { 0 };
+    install_pipelines(g, &empty);
     if (g->image_pl) wgpuPipelineLayoutRelease(g->image_pl);
     if (g->frame_pl) wgpuPipelineLayoutRelease(g->frame_pl);
     if (g->image_bgl) wgpuBindGroupLayoutRelease(g->image_bgl);
     if (g->frame_bgl) wgpuBindGroupLayoutRelease(g->frame_bgl);
-    if (g->shader) wgpuShaderModuleRelease(g->shader);
     if (g->queue) wgpuQueueRelease(g->queue);
     if (g->device) wgpuDeviceRelease(g->device);
     if (g->adapter) wgpuAdapterRelease(g->adapter);
     if (g->surface) wgpuSurfaceRelease(g->surface);
     device_lost_release(g->device_lost);
     g->device_lost = NULL;
+    if (g->shader_mu_init) pthread_mutex_destroy(&g->shader_mu);
     if (g->instance) release_instance();
     free(g);
 }
@@ -2095,6 +2318,18 @@ bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx) {
 }
 uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
     (void)g; (void)dst; (void)dst_cap;
+    errno = ENOSYS;
+    return 0uLL;
+}
+
+bool ui_gpu_reload_shaders(UiGpu *g, const uint8_t *wgsl_src, uint64_t len) {
+    (void)g; (void)wgsl_src; (void)len;
+    errno = ENOSYS;
+    return false;
+}
+
+uint64_t ui_gpu_shader_reload_status(UiGpu *g, uint8_t *msg_out, uint64_t msg_cap) {
+    (void)g; (void)msg_out; (void)msg_cap;
     errno = ENOSYS;
     return 0uLL;
 }

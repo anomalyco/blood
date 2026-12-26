@@ -1884,7 +1884,7 @@ uint64_t blood_ui_capabilities(void) {
     return 0uLL;
 #endif
 #if UI_LINUX_HAS_WGPU
-    uint64_t caps = UI_CAP_UI_SCALE;
+    uint64_t caps = UI_CAP_UI_SCALE | UI_CAP_SHADER_RELOAD;
     // Before open, only an X11-only session guarantees positioning. Window.open
     // also probes the selected backend in case Wayland falls back to X11.
     const char *wl = getenv("WAYLAND_DISPLAY");
@@ -2300,10 +2300,32 @@ uint64_t blood_ui_set_panel_origin(uint64_t host, float x, float y) {
 uint64_t blood_ui_hide_to_app(uint64_t host, int32_t target_pid) { (void)host; (void)target_pid; return 0u; }
 int32_t  blood_ui_launch_prev_pid(uint64_t host) { (void)host; return 0; }
 uint64_t blood_ui_reload_shaders(uint64_t host, const uint8_t *msl_src, uint64_t msl_len) {
-    (void)host; (void)msl_src; (void)msl_len; return 0u;
+#if !UI_LINUX_HAS_WGPU
+    (void)host; (void)msl_src; (void)msl_len;
+    return 0uLL;
+#else
+    BORROW_SHELL(s, host);
+    if (!s || s->dead || ui_shell_core_is_closing(&s->core) || !s->gpu || !msl_src || msl_len == 0uLL) return 0uLL;
+    if (!ui_gpu_reload_shaders(s->gpu, msl_src, msl_len)) return 0uLL;
+    // Match macOS and Windows on_shader_ready: enqueue a tick and wake poll so callers observe the
+    // new status and repaint with the swapped pipelines.
+    pthread_mutex_lock(&s->mu);
+    s->custom_headless = true;
+    (void)push_locked(s, (HostEvent){ .kind = EV_TICK, .t_ns = mono_ns() });
+    pthread_mutex_unlock(&s->mu);
+    signal_wake(s);
+    return 1uLL;
+#endif
 }
 uint64_t blood_ui_shader_reload_status(uint64_t host, uint8_t *msg_out, uint64_t msg_cap) {
-    (void)host; (void)msg_out; (void)msg_cap; return 0u;
+#if !UI_LINUX_HAS_WGPU
+    (void)host; (void)msg_out; (void)msg_cap;
+    return 0uLL;
+#else
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu) return 0uLL;
+    return ui_gpu_shader_reload_status(s->gpu, msg_out, msg_cap);
+#endif
 }
 uint64_t blood_ui_a11y_update(
     uint64_t host,
