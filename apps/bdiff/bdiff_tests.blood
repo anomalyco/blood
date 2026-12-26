@@ -860,6 +860,182 @@ test "compare_files refreshes descriptor lengths when a file grows after inspect
     }
 }
 
+priv layer FailWriteFs(kind: std.sys.IoKind): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.len > 0u64 { std.sys.Fs.write_all(fd, bytes[0..1])? }
+        fail std.sys.io(kind, "")
+    }
+    ..
+}
+
+priv layer FailCloseFs(kind: std.sys.IoKind): std.sys.Fs needs { std.sys.Fs } {
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Fs.close_quiet(move fd)
+        fail std.sys.io(kind, "")
+    }
+    ..
+}
+
+test "apply -o stages atomically, preserves mode, and propagates Fs.close errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.Stdio.Capture, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = fresh_dir("apply_atomic")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let target = "$root/base.txt"
+        let patch = "$root/change.patch"
+        std.sys.write_text(target, "a\nb\n")?
+        std.sys.write_text(patch, "--- a\n+++ b\n@@ -1,2 +1,2 @@\n a\n-b\n+B\n")?
+
+        let enospc = std.sys.IoKind.Other { code: std.os.ENOSPC }
+        let eio = std.sys.IoKind.Other { code: std.os.EIO }
+
+        // Partial write failure leaves the in-place target intact and removes the staging file.
+        let w_rc = provide { FailWriteFs(enospc) } {
+            exec_words(["--apply", "-o", target.clone(), patch.clone(), target.clone()])
+        }
+        assert w_rc == 2u8
+        assert std.bytes.eq(std.sys.Fs.read(target)?.view_of(), b"a\nb\n")
+        assert std.sys.Fs.list(root)?.len() == 2u64
+
+        // Close failure on the staging file fails before rename and leaves no leftover temp file.
+        let c_rc = provide { FailCloseFs(eio) } {
+            exec_words(["--apply", "-o", target.clone(), patch.clone(), target.clone()])
+        }
+        assert c_rc == 2u8
+        assert std.bytes.eq(std.sys.Fs.read(target)?.view_of(), b"a\nb\n")
+        assert std.sys.Fs.list(root)?.len() == 2u64
+
+        // Directory destination fails cleanly without leaving a staging file.
+        let sub = "$root/sub"
+        std.sys.Fs.make_dir_all(sub)?
+        assert exec_words(["--apply", "-o", sub, patch.clone(), target.clone()]) == 2u8
+        assert std.sys.Fs.list(root)?.len() == 3u64
+
+        // New output file uses 0666 masked by umask (matching a freshly opened 0666 file).
+        let out_new = "$root/new.txt"
+        assert exec_words(["--apply", "-o", out_new.clone(), patch.clone(), target.clone()]) == 0u8
+        assert std.bytes.eq(std.sys.Fs.read(out_new)?.view_of(), b"a\nB\n")
+
+        if !std.os.windows() {
+            let probe = "$root/umask_probe"
+            let pfd = std.os.open(probe, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 438u32)?
+            std.os.close_quiet(move pfd)
+            let want_new_mode = std.sys.Fs.stat_os(std.path.OsPath.from_str(probe))?.mode & 511u16
+            let got_new_mode = std.sys.Fs.stat_os(std.path.OsPath.from_str(out_new))?.mode & 511u16
+            assert got_new_mode == want_new_mode
+
+            // Existing regular-file 0777 mode bits (executable and private) survive in-place apply.
+            for mode in [489u32, 384u32] {
+                let mf = "$root/mode_$mode.txt"
+                std.sys.write_text(mf, "a\nb\n")?
+                let mfd = std.os.open(mf, std.os.O_RDONLY, 0u32)?
+                let chmod_res = try std.os.fchmod(mfd.borrow().raw_fd(), mode)
+                std.os.close_quiet(move mfd)
+                let _ = chmod_res?
+                assert exec_words(["--apply", "-o", mf.clone(), patch.clone(), mf.clone()]) == 0u8
+                assert std.bytes.eq(std.sys.Fs.read(mf)?.view_of(), b"a\nB\n")
+                let got = std.sys.Fs.stat_os(std.path.OsPath.from_str(mf))?.mode & 511u16
+                assert got.to_u32() == mode
+            }
+
+            // Special files (/dev/null) and descriptor paths (/dev/fd/N) write directly and check close.
+            assert exec_words(["--apply", "-o", "/dev/null", patch.clone(), target.clone()]) == 0u8
+            let dev_rc = provide { FailCloseFs(eio) } {
+                exec_words(["--apply", "-o", "/dev/null", patch.clone(), target.clone()])
+            }
+            assert dev_rc == 2u8
+
+            let fd_out = "$root/fd_out.txt"
+            let wfd = std.os.open(fd_out, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 420u32)?
+            let fd_path = "/dev/fd/${wfd.borrow().raw_fd()}"
+            let fd_rc = exec_words(["--apply", "-o", fd_path, patch.clone(), target.clone()])
+            std.os.close_quiet(move wfd)
+            assert fd_rc == 0u8
+            assert std.bytes.eq(std.sys.Fs.read(fd_out)?.view_of(), b"a\nB\n")
+        }
+    }
+}
+
+test "trusted_len and compare_open_files honor SEEK_CUR and advance descriptor-path cursors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.Stdio.Capture, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = fresh_dir("seek_cur")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let full = "$root/full.txt"
+        let tail = "$root/tail.txt"
+        std.sys.write_text(full, "HEAD\ntail\n")?
+        std.sys.write_text(tail, "tail\n")?
+
+        let pair = Pair {
+            a: inspect(std.path.OsPath.from_str(full), false),
+            b: inspect(std.path.OsPath.from_str(tail), false),
+        }
+        let normal = parse_words([full.clone(), tail.clone()])?
+        let brief = parse_words(["-q", full.clone(), tail.clone()])?
+
+        let fd_a = open_arg_read(pair.a.path)?
+        defer std.os.close_quiet(move fd_a)
+        let fd_b = open_arg_read(pair.b.path)?
+        defer std.os.close_quiet(move fd_b)
+
+        assert trusted_len(fd_a, pair.a.id.device) == .Some(10u64)
+        let _ = fd_a.lseek(5i64, std.os.SEEK_SET)?
+        assert trusted_len(fd_a, pair.a.id.device) is .None
+        assert fd_a.lseek(0i64, std.os.SEEK_CUR)? == 5u64
+
+        // Non-zero cursor compares only the remaining tail and advances to EOF (normal and -q).
+        assert compare_open_files(normal, pair, fd_a, fd_b)? == 0u8
+        assert cap_eq("")
+        assert fd_a.lseek(0i64, std.os.SEEK_CUR)? == 10u64
+
+        let _ = fd_a.lseek(5i64, std.os.SEEK_SET)?
+        let _ = fd_b.lseek(0i64, std.os.SEEK_SET)?
+        assert compare_open_files(brief, pair, fd_a, fd_b)? == 0u8
+        assert cap_eq("")
+        assert fd_a.lseek(0i64, std.os.SEEK_CUR)? == 10u64
+
+        // Cursor already at EOF compares as empty rather than rewinding to byte 0.
+        let _ = fd_b.lseek(0i64, std.os.SEEK_SET)?
+        assert compare_open_files(normal, pair, fd_a, fd_b)? == 1u8
+        assert cap_eq("0a1\n> tail\n")
+
+        if !std.os.windows() {
+            assert is_fd_path(b"/dev/stdin") && is_fd_path(b"/dev/stdout") && is_fd_path(b"/dev/stderr")
+            assert is_fd_path(b"/dev/fd/0") && is_fd_path(b"/proc/self/fd/3") && is_fd_path(b"/proc/thread-self/fd/3")
+            assert !is_fd_path(b"/dev/null") && !is_fd_path(full)
+
+            // Descriptor paths at offset 0 also skip positioned scan so the cursor advances to EOF.
+            let fd_full = open_arg_read(pair.a.path)?
+            defer std.os.close_quiet(move fd_full)
+            let _ = fd_a.lseek(0i64, std.os.SEEK_SET)?
+            let fd_pair = Pair {
+                a: File { path: std.path.OsPath.from_str("/dev/fd/3"), source: .Disk, len: 10u64 },
+                b: inspect(std.path.OsPath.from_str(full), false),
+            }
+            assert compare_open_files(normal, fd_pair, fd_a, fd_full)? == 0u8
+            assert fd_a.lseek(0i64, std.os.SEEK_CUR)? == 10u64
+        }
+
+        if std.os.target() is .MacOs {
+            // macOS /dev/fd/N shares the caller's OFD and reports full st_size and fdescfs st_dev.
+            let pa = "/dev/fd/${fd_a.borrow().raw_fd()}"
+            let _ = fd_a.lseek(5i64, std.os.SEEK_SET)?
+            assert exec_words([pa.clone(), tail.clone()]) == 0u8
+            assert fd_a.lseek(0i64, std.os.SEEK_CUR)? == 10u64
+
+            let _ = fd_a.lseek(5i64, std.os.SEEK_SET)?
+            assert exec_words(["-q", pa.clone(), tail.clone()]) == 0u8
+            assert fd_a.lseek(0i64, std.os.SEEK_CUR)? == 10u64
+
+            let fd_a2 = open_arg_read(pair.a.path)?
+            defer std.os.close_quiet(move fd_a2)
+            let pa2 = "/dev/fd/${fd_a2.borrow().raw_fd()}"
+            let _ = fd_a.lseek(5i64, std.os.SEEK_SET)?
+            assert exec_words([pa.clone(), pa.clone()]) == 0u8
+            assert exec_words([pa, pa2]) == 1u8
+            let _ = take_cap()
+        }
+    }
+}
+
 priv fn assert_ws_pair(a: [u8], b: [u8]) {
     let spaces: [diff.Space; 3] = [.All, .Change, .Trailing]
     for sp in spaces {
