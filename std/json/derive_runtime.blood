@@ -5,6 +5,16 @@
 /// impls in external packages resolve it by short name without widening the public `std` API.
 namespace std
 
+/// Minimum entry count before [[json_derive_table_index]] prepends a hash index; smaller tables are
+/// cheaper to scan linearly than to hash and probe.
+priv const JSON_DERIVE_INDEX_MIN_ENTRIES: u64 = 6
+/// Largest `log2(capacity)` stored in the 1-byte table header (`1 << 10 == 1024`).
+priv const JSON_DERIVE_INDEX_MAX_LOG2: u8 = 10u8
+/// Maximum indexed entry count (`capacity = 1024` at load factor `<= 0.5`).
+priv const JSON_DERIVE_INDEX_MAX_ENTRIES: u64 = 1u64 << (JSON_DERIVE_INDEX_MAX_LOG2.to_u64() - 1)
+/// Largest entry-section length guaranteeing every `offset + 1` fits in a 14-bit index slot.
+priv const JSON_DERIVE_INDEX_MAX_BYTES: u64 = 0x3fff
+
 /// Encodes `value` as a 7-bit-ASCII varint (6 payload bits per byte, bit 6 continuation).
 /// Values below 64 take one byte; every emitted byte is `< 0x80`, keeping the table valid UTF-8.
 priv fn json_derive_table_push_u64(mut out: str, value: u64) {
@@ -16,19 +26,39 @@ priv fn json_derive_table_push_u64(mut out: str, value: u64) {
     out.push_byte((rem & 63).to_u8())
 }
 
-/// Appends one `(len, slot, text)` entry to an encoded derive lookup table.
+/// Appends one `(len, slot, text)` entry to an unindexed derive lookup table, writing the leading
+/// `0` header byte on the first entry. Call before [[json_derive_table_index]].
 ///
-/// Header bytes are 7-bit ASCII and `text` is valid UTF-8, so the table stays valid UTF-8 and
-/// preserves exact byte boundaries for empty keys, embedded NUL bytes, and arbitrary-length
-/// UTF-8 names.
-priv fn json_derive_table_push(mut out: str, slot: u64, text: str) {
+/// Header and varint bytes are 7-bit ASCII and `text` is valid UTF-8, so the table stays valid
+/// UTF-8 and preserves exact byte boundaries for empty keys, embedded NUL bytes, and
+/// arbitrary-length UTF-8 names.
+priv fn json_derive_table_push(mut out: str, slot: u64, text: str)
+    requires out.len() == 0 || out.byte(0) == 0u8
+{
+    if out.len() == 0 {
+        out.push_byte(0u8)
+    }
     json_derive_table_push_u64(mut out, text.len())
     json_derive_table_push_u64(mut out, slot)
     out.push(text)
 }
 
+/// O(1) bucket hash packing the first, middle, and last bytes with the low 40 bits of `key.len()`
+/// and mixing via [[swar_mix]]; callers still verify full byte equality on each probe.
+@inline @overflow(wrap)
+priv fn json_derive_table_hash(key: [u8]) -> u64 {
+    let n = key.len()
+    if n == 0 { return 0 }
+    let packed = key[0].to_u64() | (key[n >> 1].to_u64() << 8)
+        | (key[n - 1].to_u64() << 16) | (n << 24)
+    swar_mix(packed)
+}
+
 @cold @overflow(wrap)
-priv fn json_derive_table_read_u64_slow(table: [u8], mut pos: u64, first: u8) -> u64 {
+priv fn json_derive_table_read_u64(table: [u8], start: u64) -> (u64, u64) {
+    let first = table[start]
+    let pos = start + 1
+    if first < 64u8 { return (first.to_u64(), pos) }
     let value = (first & 63u8).to_u64()
     let shift: u64 = 6
     while pos < table.len() {
@@ -38,56 +68,155 @@ priv fn json_derive_table_read_u64_slow(table: [u8], mut pos: u64, first: u8) ->
         if byte < 64u8 { break }
         shift += 6
     }
-    value
+    (value, pos)
 }
 
+/// Reads the `(slot, from, len)` entry at `pos` written by [[json_derive_table_push]]; `from + len`
+/// is the start of the following entry.
 @inline @overflow(wrap)
-priv fn json_derive_table_read_u64(table: [u8], mut pos: u64) -> u64 {
-    let byte = table[pos]
-    pos += 1
-    if byte < 64u8 { return byte.to_u64() }
-    json_derive_table_read_u64_slow(table, mut pos, byte)
-}
-
-/// Reads the next `(slot, from, to)` entry written by [[json_derive_table_push]], advancing `pos`
-/// to the start of the following entry.
-@inline @overflow(wrap)
-priv fn json_derive_table_next(table: [u8], mut pos: u64) -> Option<(u64, u64, u64)> {
+priv fn json_derive_table_entry(table: [u8], pos: u64) -> Option<(u64, u64, u64)> {
     let total = table.len()
-    if pos >= total { return .None }
-    let len = json_derive_table_read_u64(table, mut pos)
-    if pos >= total { return .None }
-    let slot = json_derive_table_read_u64(table, mut pos)
-    if len > total - pos { return .None }
-    let from = pos
-    let to = pos + len
-    pos = to
-    .Some((slot, from, to))
+    if total < 2 || pos > total - 2 { return .None }
+    let len_byte = table[pos]
+    let slot_byte = table[pos + 1]
+    let len = len_byte.to_u64()
+    let slot = slot_byte.to_u64()
+    let from = pos + 2
+    if (len_byte | slot_byte) >= 64u8 {
+        let (wide_len, after_len) = json_derive_table_read_u64(table, pos)
+        if after_len >= total { return .None }
+        let (wide_slot, after_slot) = json_derive_table_read_u64(table, after_len)
+        len = wide_len
+        slot = wide_slot
+        from = after_slot
+    }
+    if len > total - from { return .None }
+    .Some((slot, from, len))
 }
 
-/// Returns the first slot whose entry bytes equal `key`, or `.None` when absent.
+/// Prepends a power-of-two, open-addressed 7-bit-ASCII hash index (load factor `<= 0.5`) to an
+/// unindexed table built by [[json_derive_table_push]].
+///
+/// Layout: `header` (`0` = unindexed, `1..=10` = `log2(capacity)`), `capacity` 2-byte
+/// little-endian 7-bit-per-byte slots (`0` = empty, `offset + 1` = byte offset from the entry
+/// section start), then the unchanged entry bytes. Inserting in entry order preserves first-match
+/// semantics on duplicate keys and primary-before-alias order for [[json_derive_table_text]].
+/// Returns `table` unchanged when empty, already indexed, below [[JSON_DERIVE_INDEX_MIN_ENTRIES]],
+/// above [[JSON_DERIVE_INDEX_MAX_ENTRIES]], or wider than [[JSON_DERIVE_INDEX_MAX_BYTES]].
+priv fn json_derive_table_index(move table: str) -> str {
+    let raw: [u8] = table
+    let total = raw.len()
+    if total <= 1 || raw[0] != 0u8 { return table }
+    let entries_len = total - 1
+    if entries_len > JSON_DERIVE_INDEX_MAX_BYTES { return table }
+    let entries: Vec<(u64, u64)> = []
+    let pos: u64 = 1
+    while json_derive_table_entry(raw, pos) is .Some((_, from, len)) {
+        if entries.len() >= JSON_DERIVE_INDEX_MAX_ENTRIES { return table }
+        let to = from + len
+        entries.push((pos - 1, json_derive_table_hash(raw[from..to])))
+        pos = to
+    }
+    let count = entries.len()
+    if count < JSON_DERIVE_INDEX_MIN_ENTRIES { return table }
+    let log2_cap: u8 = 1u8
+    let capacity: u64 = 2
+    while capacity < count * 2 {
+        log2_cap += 1u8
+        capacity = capacity << 1
+    }
+    let mask = capacity - 1
+    let buckets: Vec<u64> = Vec.filled(capacity, 0u64)
+    for (offset, hash) in entries {
+        let bucket = hash & mask
+        while buckets[bucket] != 0 {
+            bucket = (bucket + 1) & mask
+        }
+        buckets[bucket] = offset + 1
+    }
+    let out = std.text.with_capacity(1 + (capacity << 1) + entries_len)
+    out.push_byte(log2_cap & 127u8)
+    for encoded in buckets {
+        out.push_byte((encoded & 127).to_u8())
+        out.push_byte(((encoded >> 7) & 127).to_u8())
+    }
+    let tail: view str = table[1..total]
+    out.push(tail)
+    out
+}
+
+/// Returns `(log2_cap, entries_start)` when `table` has a valid header and room for at least one
+/// 2-byte entry, or `.None` when empty, truncated, or malformed. `log2_cap == 0` marks an
+/// unindexed table whose entries start at byte 1.
 @inline @overflow(wrap)
+priv fn json_derive_table_header(table: [u8]) -> Option<(u8, u64)> {
+    let total = table.len()
+    if total < 3 { return .None }
+    let log2_cap = table[0]
+    if log2_cap == 0u8 { return .Some((0u8, 1)) }
+    if log2_cap > JSON_DERIVE_INDEX_MAX_LOG2 { return .None }
+    let entries_start = 1 + (1u64 << (log2_cap.to_u64() + 1))
+    if entries_start > total - 2 { return .None }
+    .Some((log2_cap, entries_start))
+}
+
+/// Returns the first slot whose entry bytes equal `key`, or `.None` when absent. Forced inline
+/// into its two shared runtime callers so plain-key lookup avoids a call frame per field.
+@inline(always) @overflow(wrap)
 priv fn json_derive_table_find(table: [u8], key: [u8]) -> Option<u64> {
+    let .Some((log2_cap, entries_start)) = json_derive_table_header(table) else { return .None }
     let want_len = key.len()
-    let pos: u64 = 0
-    while json_derive_table_next(table, mut pos) is .Some((slot, from, to)) {
-        if to - from == want_len && std.bytes.eq(table[from..to], key) {
+    if log2_cap == 0u8 {
+        let pos = entries_start
+        while json_derive_table_entry(table, pos) is .Some((slot, from, len)) {
+            let to = from + len
+            if len == want_len && std.bytes.eq(table[from..to], key) {
+                return .Some(slot)
+            }
+            pos = to
+        }
+        return .None
+    }
+    let limit = table.len() - 2
+    let capacity = 1u64 << log2_cap.to_u64()
+    let max_offset = limit - entries_start
+    let mask = capacity - 1
+    let bucket = json_derive_table_hash(key) & mask
+    let probe: u64 = 0
+    while probe < capacity {
+        let slot_at = 1 + (bucket << 1)
+        // Discharges both slot-byte bounds checks without emitting two trap blocks.
+        if slot_at > limit { return .None }
+        let encoded = table[slot_at].to_u64() | (table[slot_at + 1].to_u64() << 7)
+        if encoded == 0 { return .None }
+        let offset = encoded - 1
+        if offset > max_offset { return .None }
+        let .Some((slot, from, len)) = json_derive_table_entry(table, entries_start + offset) else {
+            return .None
+        }
+        if len == want_len && std.bytes.eq(table[from..from + len], key) {
             return .Some(slot)
         }
+        bucket = (bucket + 1) & mask
+        probe += 1
     }
     .None
 }
 
 /// Returns the first entry's text for `want_slot` (the primary wire name when aliases follow),
-/// or `.None` when `want_slot` is absent. `table` must come from [[json_derive_table_push]] so
-/// every `from..to` slice is valid UTF-8.
+/// or `.None` when `want_slot` is absent. `table` must come from [[json_derive_table_push]]
+/// (optionally passed through [[json_derive_table_index]]) so every `from..to` slice is valid
+/// UTF-8.
 @cold
 priv fn json_derive_table_text(table: [u8], want_slot: u64) -> Option<str> {
-    let pos: u64 = 0
-    while json_derive_table_next(table, mut pos) is .Some((slot, from, to)) {
+    let .Some((_, start)) = json_derive_table_header(table) else { return .None }
+    let pos = start
+    while json_derive_table_entry(table, pos) is .Some((slot, from, len)) {
+        let to = from + len
         if slot == want_slot {
             return .Some(json_raw_str(table[from..to]))
         }
+        pos = to
     }
     .None
 }
