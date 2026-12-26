@@ -106,8 +106,14 @@ _Static_assert((UI_BUTTON_MASK & (UI_MOD_CMD | UI_MOD_SHIFT | UI_MOD_OPT | UI_MO
 #ifndef DWMWA_COLOR_DEFAULT
 #define DWMWA_COLOR_DEFAULT             0xFFFFFFFFu
 #endif
+#ifndef RRF_RT_REG_BINARY
+#define RRF_RT_REG_BINARY               0x00000008u
+#endif
 #ifndef RRF_RT_REG_DWORD
 #define RRF_RT_REG_DWORD                0x00000010u
+#endif
+#ifndef SPI_GETWHEELSCROLLCHARS
+#define SPI_GETWHEELSCROLLCHARS         0x006Cu
 #endif
 #define WIN_CAPTION_BTN_W               46.0f
 #define WIN_CAPTION_BTN_H               32.0f
@@ -257,6 +263,7 @@ typedef LSTATUS (WINAPI *PFN_RegGetValueW)(HKEY, LPCWSTR, LPCWSTR, DWORD, LPDWOR
 static INIT_ONCE            g_win_init_once = INIT_ONCE_STATIC_INIT;
 static INIT_ONCE            g_qpc_once = INIT_ONCE_STATIC_INIT;
 static INIT_ONCE            g_wake_once = INIT_ONCE_STATIC_INIT;
+static INIT_ONCE            g_reg_once = INIT_ONCE_STATIC_INIT;
 static HANDLE               g_global_wake_event = NULL;
 static PFN_GetDpiForMonitor g_get_dpi_for_monitor = NULL;
 static PFN_RegGetValueW     g_reg_get_value_w = NULL;
@@ -270,6 +277,31 @@ static BOOL CALLBACK win_wake_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) 
 static HANDLE win_global_wake_event(void) {
     InitOnceExecuteOnce(&g_wake_once, win_wake_init_cb, NULL, NULL);
     return g_global_wake_event;
+}
+
+static BOOL CALLBACK win_reg_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    HMODULE advapi = LoadLibraryExW(L"advapi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (advapi) {
+        g_reg_get_value_w = (PFN_RegGetValueW)(void *)GetProcAddress(advapi, "RegGetValueW");
+    }
+    return TRUE;
+}
+
+static PFN_RegGetValueW win_reg_get_value_w(void) {
+    InitOnceExecuteOnce(&g_reg_once, win_reg_init_cb, NULL, NULL);
+    return g_reg_get_value_w;
+}
+
+static bool win_reg_read_dword(PFN_RegGetValueW reg_get, const wchar_t *subkey, const wchar_t *name, DWORD *out) {
+    if (!reg_get || !subkey || !name || !out) return false;
+    DWORD val = 0u;
+    DWORD sz = (DWORD)sizeof(val);
+    if (reg_get(HKEY_CURRENT_USER, subkey, name, RRF_RT_REG_DWORD, NULL, &val, &sz) != ERROR_SUCCESS) {
+        return false;
+    }
+    *out = val;
+    return true;
 }
 static LARGE_INTEGER        g_qpc_freq = { 0 };
 static const wchar_t        g_wndclass_name[] = L"BloodUiWindowClass";
@@ -287,10 +319,7 @@ static BOOL CALLBACK win_global_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx
     if (shcore) {
         g_get_dpi_for_monitor = (PFN_GetDpiForMonitor)(void *)GetProcAddress(shcore, "GetDpiForMonitor");
     }
-    HMODULE advapi = LoadLibraryExW(L"advapi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (advapi) {
-        g_reg_get_value_w = (PFN_RegGetValueW)(void *)GetProcAddress(advapi, "RegGetValueW");
-    }
+    (void)win_reg_get_value_w();
     // Resolve this image's HMODULE (not the host EXE's) so multiple Blood UI DLLs in one process
     // register separate application-local (hInstance, className) entries instead of sharing a WndProc.
     HMODULE self_mod = NULL;
@@ -1146,18 +1175,15 @@ uint64_t ui_win_clipboard_get_utf8(uint64_t host, uint8_t *out, uint64_t out_cap
 // DWM, DirectComposition & IMM32 helpers
 // -----------------------------------------------------------------------------
 static COLORREF win_dwm_border_color(bool active) {
-    if (!active || !g_reg_get_value_w) return (COLORREF)DWMWA_COLOR_DEFAULT;
+    if (!active) return (COLORREF)DWMWA_COLOR_DEFAULT;
+    PFN_RegGetValueW reg_get = win_reg_get_value_w();
     static const wchar_t k_subkey[] = L"Software\\Microsoft\\Windows\\DWM";
     DWORD prev = 0u;
-    DWORD sz = (DWORD)sizeof(prev);
-    if (g_reg_get_value_w(HKEY_CURRENT_USER, k_subkey, L"ColorPrevalence",
-                          RRF_RT_REG_DWORD, NULL, &prev, &sz) != ERROR_SUCCESS || prev == 0u) {
+    if (!win_reg_read_dword(reg_get, k_subkey, L"ColorPrevalence", &prev) || prev == 0u) {
         return (COLORREF)DWMWA_COLOR_DEFAULT;
     }
     DWORD acc = 0u;
-    sz = (DWORD)sizeof(acc);
-    if (g_reg_get_value_w(HKEY_CURRENT_USER, k_subkey, L"AccentColor",
-                          RRF_RT_REG_DWORD, NULL, &acc, &sz) != ERROR_SUCCESS) {
+    if (!win_reg_read_dword(reg_get, k_subkey, L"AccentColor", &acc)) {
         return (COLORREF)DWMWA_COLOR_DEFAULT;
     }
     // DWM stores AccentColor as 0xAABBGGRR; low 24 bits are already COLORREF (0x00BBGGRR).
@@ -1175,6 +1201,9 @@ static void apply_dwm_attributes(WinShell *s) {
     BOOL dark = s->theme_light ? FALSE : TRUE;
     (void)DwmSetWindowAttribute(s->hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
 
+    // Keep DWMSBT_MAINWINDOW on standard windows even when EnableTransparency == 0: Windows 11 DWM
+    // falls back to a solid dark/light surface automatically, whereas DWMSBT_NONE removes the
+    // backdrop behind alpha == 0 pixels on WS_EX_NOREDIRECTIONBITMAP surfaces.
     int backdrop = (s->is_overlay || s->is_panel) ? DWMSBT_NONE : DWMSBT_MAINWINDOW;
     (void)DwmSetWindowAttribute(s->hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
 
@@ -1763,6 +1792,62 @@ static void push_wheel_pointer(WinShell *s, HWND hwnd, LPARAM lp, uint32_t mods,
     });
 }
 
+_Static_assert((uint32_t)WHEEL_PAGESCROLL == UINT32_MAX, "WHEEL_PAGESCROLL must equal UINT32_MAX");
+
+double ui_win_wheel_delta_pt(int32_t delta, uint32_t scroll_units, uint32_t page_pt) {
+    if (delta == 0 || scroll_units == 0u) return 0.0;
+    double step_pt = 0.0;
+    if (scroll_units == (uint32_t)WHEEL_PAGESCROLL) {
+        uint32_t p = page_pt < 24u ? 24u : (page_pt > 16384u ? 16384u : page_pt);
+        step_pt = (double)p;
+    } else {
+        // Windows Settings allows 1..100; 8 pt/unit keeps the default of 3 at 24 pt/notch.
+        uint32_t u = scroll_units > 100u ? 100u : scroll_units;
+        step_pt = (double)u * 8.0;
+    }
+    return ((double)delta / (double)WHEEL_DELTA) * step_pt;
+}
+
+static uint32_t win_query_wheel_units(UINT spi) {
+    UINT units = 3u;
+    if (!SystemParametersInfoW(spi, 0u, &units, 0u)) return 3u;
+    return (uint32_t)units;
+}
+
+static bool win_shell_allows_f11_fullscreen(const WinShell *s, HWND hwnd) {
+    if (!s || !hwnd || s->is_panel || s->is_overlay || s->no_key) return false;
+    if ((s->titlebar_flags & BLOOD_WIN_TITLEBAR_NO_F11) != 0u) return false;
+    // Entering fullscreen strips WS_OVERLAPPEDWINDOW (including WS_THICKFRAME), so still allow exit.
+    if (s->fullscreen) return true;
+    return (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_THICKFRAME) != 0;
+}
+
+static void dispatch_live_resize(WinShell *s, HostEvent ev) {
+    if (!s || ui_shell_core_is_closing(&s->core)) return;
+    uint64_t target = s->self_handle;
+    if (tl_win_live_fn && !tl_win_in_live_cb && target != 0uLL) {
+        // Pin sibling handles across the live callback (poll_internal only borrows the polled host;
+        // blood_win_wndproc already holds its outer wb borrow across WM_SIZE/WM_DPICHANGED, and
+        // this inner BORROW_SHELL pins target as well), so re-entrant blood_ui_close(target) sets
+        // closing and defers teardown until the outermost borrow on this thread exits, avoiding
+        // use-after-free on enqueue.
+        BORROW_SHELL(live_s, target);
+        if (!live_s || ui_shell_core_is_closing(&live_s->core)) return;
+        AcquireSRWLockExclusive(&live_s->mu);
+        inbox_drop_resize_locked(live_s);
+        ReleaseSRWLockExclusive(&live_s->mu);
+        bool entered_live = ui_shell_core_live_enter(&live_s->core);
+        tl_win_in_live_cb = true;
+        uint64_t handled = tl_win_live_fn(target, &ev, tl_win_live_ctx);
+        tl_win_in_live_cb = false;
+        if (entered_live) (void)ui_shell_core_live_leave(&live_s->core);
+        if (handled != 0uLL || ui_shell_core_is_closing(&live_s->core)) return;
+        (void)push_event_shell(live_s, ev);
+        return;
+    }
+    (void)push_event_shell(s, ev);
+}
+
 // -----------------------------------------------------------------------------
 // Win32 Window Procedure
 // -----------------------------------------------------------------------------
@@ -1810,6 +1895,24 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 (void)push_event_shell(s, (HostEvent){ .kind = EV_QUIT, .mods = UI_QUIT_APP, .t_ns = mono_ns() });
             }
             return 0;
+
+        case WM_SHOWWINDOW:
+            if (lp == 0) {
+                bool now_hidden = (wp == FALSE);
+                if (now_hidden != s->hidden) {
+                    s->hidden = now_hidden;
+                    if (now_hidden) {
+                        s->animating = false;
+                        s->pending_activate = false;
+                        s->nc_hover = 0;
+                        s->nc_pressed = 0;
+                        s->nc_mouse_tracked = false;
+                    } else if (s->cloaked && s->has_presented) {
+                        set_shell_cloaked(s, false);
+                    }
+                }
+            }
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
 
         case WM_NCCALCSIZE:
             if (s->unified_toolbar) {
@@ -2091,15 +2194,22 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 uint32_t nh = (uint32_t)lroundf((float)(cr.bottom - cr.top) / es);
                 if (nw < 1u) nw = 1u;
                 if (nh < 1u) nh = 1u;
+                if (nw > 16384u) nw = 16384u;
+                if (nh > 16384u) nh = 16384u;
                 s->w_pt = nw;
                 s->h_pt = nh;
                 resize_gpu_for_shell(s);
-                (void)push_event_shell(s, (HostEvent){
+                HostEvent ev = {
                     .kind = EV_RESIZE,
                     .a = (int32_t)(nw * 16u),
                     .b = (int32_t)(nh * 16u),
                     .t_ns = mono_ns(),
-                });
+                };
+                if (s->resizing_programmatic_depth == 0u) {
+                    dispatch_live_resize(s, ev);
+                } else {
+                    (void)push_event_shell(s, ev);
+                }
             }
             return 0;
         }
@@ -2130,42 +2240,24 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                     .b = (int32_t)(nh * 16u),
                     .t_ns = mono_ns(),
                 };
-                uint64_t target = s->self_handle;
-                if (tl_win_live_fn && !tl_win_in_live_cb && target != 0uLL &&
-                    !ui_shell_core_is_closing(&s->core)) {
-                    // Pin sibling handles across the live callback (poll_internal only borrows the
-                    // polled host; blood_win_wndproc already holds its outer wb borrow across WM_SIZE,
-                    // and this inner BORROW_SHELL pins target as well), so re-entrant
-                    // blood_ui_close(target) sets closing and defers teardown until the outermost
-                    // borrow on this thread exits (this scope, wndproc's wb, and any outer
-                    // blood_ui_open / poll_internal borrow), avoiding use-after-free on enqueue.
-                    BORROW_SHELL(live_s, target);
-                    if (!live_s || ui_shell_core_is_closing(&live_s->core)) return 0;
-                    AcquireSRWLockExclusive(&live_s->mu);
-                    inbox_drop_resize_locked(live_s);
-                    ReleaseSRWLockExclusive(&live_s->mu);
-                    bool entered_live = ui_shell_core_live_enter(&live_s->core);
-                    tl_win_in_live_cb = true;
-                    uint64_t handled = tl_win_live_fn(target, &ev, tl_win_live_ctx);
-                    tl_win_in_live_cb = false;
-                    if (entered_live) (void)ui_shell_core_live_leave(&live_s->core);
-                    if (handled != 0uLL || ui_shell_core_is_closing(&live_s->core)) return 0;
-                    (void)push_event_shell(live_s, ev);
-                    return 0;
-                }
-                (void)push_event_shell(s, ev);
+                dispatch_live_resize(s, ev);
             }
             return 0;
         }
 
         case WM_SETTINGCHANGE:
-            if (lp != 0 && wcscmp((const wchar_t *)lp, L"ImmersiveColorSet") == 0) {
+            if (wp == SPI_SETHIGHCONTRAST ||
+                (lp != 0 && wcscmp((const wchar_t *)lp, L"ImmersiveColorSet") == 0)) {
                 apply_dwm_attributes(s);
+                (void)push_event_shell(s, (HostEvent){ .kind = EV_TICK, .t_ns = mono_ns() });
+                signal_wake(s);
             }
             return 0;
 
         case WM_DWMCOLORIZATIONCOLORCHANGED:
             apply_dwm_border(s);
+            (void)push_event_shell(s, (HostEvent){ .kind = EV_TICK, .t_ns = mono_ns() });
+            signal_wake(s);
             return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
 
         case WM_ACTIVATE: {
@@ -2299,14 +2391,19 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             uint64_t ts = mono_ns();
             push_wheel_pointer(s, hwnd, lp, mods, ts);
             short delta = (short)HIWORD(wp);
-            double dy = ((double)delta / (double)WHEEL_DELTA) * 24.0;
-            (void)push_event_shell(s, (HostEvent){
-                .kind = EV_SCROLL,
-                .mods = mods,
-                .a = 0,
-                .b = clamp_fp16(dy),
-                .t_ns = ts,
-            });
+            uint32_t lines = win_query_wheel_units(SPI_GETWHEELSCROLLLINES);
+            int32_t dy_fp = clamp_fp16(ui_win_wheel_delta_pt((int32_t)delta, lines, s->h_pt));
+            // Keep Shift+Wheel on the vertical axis with UI_MOD_SHIFT intact (matching Linux and
+            // pkg/ui/terminal's Shift+Wheel scrollback bypass).
+            if (dy_fp != 0) {
+                (void)push_event_shell(s, (HostEvent){
+                    .kind = EV_SCROLL,
+                    .mods = mods,
+                    .a = 0,
+                    .b = dy_fp,
+                    .t_ns = ts,
+                });
+            }
             return 0;
         }
 
@@ -2315,14 +2412,17 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             uint64_t ts = mono_ns();
             push_wheel_pointer(s, hwnd, lp, mods, ts);
             short delta = (short)HIWORD(wp);
-            double dx = -((double)delta / (double)WHEEL_DELTA) * 24.0;
-            (void)push_event_shell(s, (HostEvent){
-                .kind = EV_SCROLL,
-                .mods = mods,
-                .a = clamp_fp16(dx),
-                .b = 0,
-                .t_ns = ts,
-            });
+            uint32_t chars = win_query_wheel_units(SPI_GETWHEELSCROLLCHARS);
+            int32_t dx_fp = clamp_fp16(-ui_win_wheel_delta_pt((int32_t)delta, chars, s->w_pt));
+            if (dx_fp != 0) {
+                (void)push_event_shell(s, (HostEvent){
+                    .kind = EV_SCROLL,
+                    .mods = mods,
+                    .a = dx_fp,
+                    .b = 0,
+                    .t_ns = ts,
+                });
+            }
             return 0;
         }
 
@@ -2352,7 +2452,7 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                         win_clear_pending_char(s);
                         return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp); // Alt+F4 / Alt+Space
                     }
-                    if (vk == VK_F11 && mods == 0u) {
+                    if (vk == VK_F11 && mods == 0u && win_shell_allows_f11_fullscreen(s, hwnd)) {
                         s->consumed_keys |= cbit;
                         win_clear_pending_char(s);
                         uint64_t self = s->self_handle;
@@ -3321,7 +3421,9 @@ uint32_t blood_win_set_titlebar(
     void *hwnd, float height_pt, uint32_t flags,
     const float *client_rects_xywh, uint32_t rect_count
 ) {
-    const uint32_t known_flags = BLOOD_WIN_TITLEBAR_CUSTOM_BUTTONS | BLOOD_WIN_TITLEBAR_SYSMENU;
+    const uint32_t known_flags = BLOOD_WIN_TITLEBAR_CUSTOM_BUTTONS
+                               | BLOOD_WIN_TITLEBAR_SYSMENU
+                               | BLOOD_WIN_TITLEBAR_NO_F11;
     if (!hwnd || !isfinite(height_pt) || height_pt < 0.0f || height_pt > 16384.0f) return 0u;
     if ((flags & ~known_flags) != 0u) return 0u;
     if (rect_count > BLOOD_WIN_TITLEBAR_MAX_RECTS) return 0u;
@@ -3405,6 +3507,71 @@ uint32_t blood_win_set_window_icon(void *hwnd, const uint8_t *rgba, uint32_t w, 
     s->has_custom_icon = true;
     win_replace_window_icons(s, new_small, new_big);
     return 1u;
+}
+
+uint32_t blood_win_system_appearance(uint32_t *out_words, uint32_t cap) {
+    if (!out_words || cap == 0u) return 0u;
+    uint32_t words[BLOOD_WIN_APPEARANCE_WORDS];
+    memset(words, 0, sizeof(words));
+
+    PFN_RegGetValueW reg_get = win_reg_get_value_w();
+    static const wchar_t k_pers[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+    static const wchar_t k_dwm[] = L"Software\\Microsoft\\Windows\\DWM";
+    static const wchar_t k_accent[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent";
+
+    DWORD apps_light = 1u;
+    DWORD sys_light = 0u;
+    DWORD transparency = 1u;
+    (void)win_reg_read_dword(reg_get, k_pers, L"AppsUseLightTheme", &apps_light);
+    (void)win_reg_read_dword(reg_get, k_pers, L"SystemUsesLightTheme", &sys_light);
+    (void)win_reg_read_dword(reg_get, k_pers, L"EnableTransparency", &transparency);
+
+    uint32_t flags = 0u;
+    if (apps_light != 0u) flags |= BLOOD_WIN_APPEARANCE_APPS_LIGHT;
+    if (sys_light != 0u) flags |= BLOOD_WIN_APPEARANCE_SYSTEM_LIGHT;
+    if (transparency != 0u) flags |= BLOOD_WIN_APPEARANCE_TRANSPARENCY;
+
+    HIGHCONTRASTW hc;
+    memset(&hc, 0, sizeof(hc));
+    hc.cbSize = (UINT)sizeof(hc);
+    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, (UINT)sizeof(hc), &hc, 0u) &&
+        (hc.dwFlags & HCF_HIGHCONTRASTON) != 0u) {
+        flags |= BLOOD_WIN_APPEARANCE_HIGH_CONTRAST;
+    }
+
+    BOOL animate = TRUE;
+    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0u, &animate, 0u) && !animate) {
+        flags |= BLOOD_WIN_APPEARANCE_REDUCE_MOTION;
+    }
+
+    DWORD accent = 0u;
+    if (win_reg_read_dword(reg_get, k_dwm, L"AccentColor", &accent)) {
+        flags |= BLOOD_WIN_APPEARANCE_HAS_ACCENT;
+        words[1] = (uint32_t)accent;
+    }
+
+    if (reg_get) {
+        uint8_t pal[32];
+        memset(pal, 0, sizeof(pal));
+        DWORD psz = (DWORD)sizeof(pal);
+        if (reg_get(HKEY_CURRENT_USER, k_accent, L"AccentPalette",
+                    RRF_RT_REG_BINARY, NULL, pal, &psz) == ERROR_SUCCESS &&
+            psz == (DWORD)sizeof(pal)) {
+            flags |= BLOOD_WIN_APPEARANCE_HAS_PALETTE;
+            for (uint32_t i = 0u; i < 8u; i++) {
+                const uint8_t *p = pal + (size_t)i * 4u;
+                words[2u + i] = (uint32_t)p[0]
+                              | ((uint32_t)p[1] << 8)
+                              | ((uint32_t)p[2] << 16)
+                              | ((uint32_t)p[3] << 24);
+            }
+        }
+    }
+
+    words[0] = flags;
+    uint32_t n = cap < BLOOD_WIN_APPEARANCE_WORDS ? cap : BLOOD_WIN_APPEARANCE_WORDS;
+    memcpy(out_words, words, (size_t)n * sizeof(uint32_t));
+    return n;
 }
 
 static bool win_cursor_in_client(HWND hwnd) {
@@ -3806,11 +3973,12 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
     bool non_act = win_shell_non_activating(s);
     s->hidden = false;
     if (was_hidden && !s->has_presented) set_shell_cloaked(s, true);
+    else if (s->cloaked && s->has_presented) set_shell_cloaked(s, false);
     HWND show_hwnd = s->hwnd;
     if (non_act) {
         ShowWindow(show_hwnd, SW_SHOWNOACTIVATE);
         if (!win_shell_alive(s)) return 0uLL;
-        if (s->is_overlay && (GetWindowLongPtrW(s->hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
+        if ((s->is_panel || s->is_overlay) && (GetWindowLongPtrW(s->hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
             (void)SetWindowPos(s->hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             if (!win_shell_alive(s)) return 0uLL;
         }
@@ -5685,20 +5853,28 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
     BORROW_SHELL(s, host);
     if (!s || !cursor || count == 0uLL) return 0uLL;
     UiImeCursor next = cursor[0];
+    bool windowed = (!s->headless && s->hwnd != NULL);
+    bool on_owner = !windowed || (s->owner_tid == GetCurrentThreadId());
+    // Skip off-thread deactivation so x/y/w/h are not zeroed while active stays 1 on the owner thread.
+    if (!on_owner && next.active == 0u) return 1uLL;
     bool activated = false;
     bool deactivated = false;
     AcquireSRWLockExclusive(&s->mu);
+    if (!on_owner) {
+        // Keep active aligned with the owner thread's ImmAssociateContextEx state so a
+        // subsequent owner-thread call still observes the activation/deactivation edge.
+        next.active = s->ime_cursor.active;
+    }
     activated = (s->ime_cursor.active == 0u && next.active != 0u);
     deactivated = (s->ime_cursor.active != 0u && next.active == 0u);
     s->ime_cursor = next;
-    if (next.active == 0u) {
+    if (on_owner && next.active == 0u) {
         s->ime_preedit_len = 0u;
         s->ime_preedit[0] = '\0';
     }
     ReleaseSRWLockExclusive(&s->mu);
 
-    if (!s->headless && s->hwnd) {
-        bool on_owner = (s->owner_tid == GetCurrentThreadId());
+    if (windowed && on_owner) {
         if (next.active == 0u) {
             if (deactivated) {
                 HIMC himc = ImmGetContext(s->hwnd);
@@ -5707,9 +5883,9 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
                     ImmReleaseContext(s->hwnd, himc);
                 }
             }
-            if (on_owner) (void)ImmAssociateContextEx(s->hwnd, NULL, 0u);
+            (void)ImmAssociateContextEx(s->hwnd, NULL, 0u);
         } else {
-            if (activated && on_owner) (void)ImmAssociateContextEx(s->hwnd, NULL, IACE_DEFAULT);
+            if (activated) (void)ImmAssociateContextEx(s->hwnd, NULL, IACE_DEFAULT);
             sync_ime_windows(s);
         }
     }

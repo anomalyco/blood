@@ -259,6 +259,7 @@ uint32_t blood_win_set_window_opacity(void *hwnd, float alpha);
 #define BLOOD_WIN_TITLEBAR_DEFAULT_HEIGHT_PT 36.0f
 #define BLOOD_WIN_TITLEBAR_CUSTOM_BUTTONS    0x1u // Skip host-drawn Fluent caption buttons (keep HTMIN/MAX/CLOSE).
 #define BLOOD_WIN_TITLEBAR_SYSMENU           0x2u // Expose a 36x36 pt top-left HTSYSMENU icon hit region.
+#define BLOOD_WIN_TITLEBAR_NO_F11            0x4u // Deliver bare VK_F11 as UI_KEY_F11 instead of toggling fullscreen.
 #define BLOOD_WIN_TITLEBAR_MAX_RECTS         256u
 // Configures the unified titlebar (UI_WINDOW_UNIFIED_TOOLBAR) for the live Blood UI window owning
 // hwnd (opaque HWND): drag-region height in logical points (0 disables HTCAPTION, max 16384),
@@ -274,6 +275,27 @@ uint32_t blood_win_set_titlebar(
 // (opaque HWND). Pass (hwnd, NULL, 0, 0) to restore the EXE's icon resource 1 at the window's DPI.
 // Must be called on the window's owner thread. Returns 1 on success, 0 on failure.
 uint32_t blood_win_set_window_icon(void *hwnd, const uint8_t *rgba, uint32_t w, uint32_t h);
+// Flag bits written to out_words[0] by blood_win_system_appearance, and total word count.
+#define BLOOD_WIN_APPEARANCE_APPS_LIGHT    0x01u // Personalize\AppsUseLightTheme != 0 (default 1 when absent).
+#define BLOOD_WIN_APPEARANCE_SYSTEM_LIGHT  0x02u // Personalize\SystemUsesLightTheme != 0 (default 0 when absent).
+#define BLOOD_WIN_APPEARANCE_TRANSPARENCY  0x04u // Personalize\EnableTransparency != 0 (default 1 when absent).
+#define BLOOD_WIN_APPEARANCE_HIGH_CONTRAST 0x08u // SPI_GETHIGHCONTRAST reports HCF_HIGHCONTRASTON.
+#define BLOOD_WIN_APPEARANCE_REDUCE_MOTION 0x10u // SPI_GETCLIENTAREAANIMATION reports FALSE.
+#define BLOOD_WIN_APPEARANCE_HAS_ACCENT    0x20u // DWM\AccentColor was read into out_words[1].
+#define BLOOD_WIN_APPEARANCE_HAS_PALETTE   0x40u // Explorer\Accent\AccentPalette (8 entries) read into out_words[2..9].
+#define BLOOD_WIN_APPEARANCE_WORDS         10u
+// Reads current Windows OS appearance preferences into out_words[0..min(cap, BLOOD_WIN_APPEARANCE_WORDS)):
+//   [0]    BLOOD_WIN_APPEARANCE_* flags
+//   [1]    HKCU\Software\Microsoft\Windows\DWM\AccentColor (0xAABBGGRR, 0 when absent)
+//   [2..9] HKCU\...\Explorer\Accent\AccentPalette[0..7] (0xAABBGGRR, high byte 0x00, 0 when absent)
+// Safe to call from any thread and before blood_ui_open (lazily resolves RegGetValueW from advapi32.dll).
+// Does not alter any window's explicit theme. Returns words written (0 when out_words is NULL or cap == 0).
+uint32_t blood_win_system_appearance(uint32_t *out_words, uint32_t cap);
+// Converts a raw Win32 wheel delta (120 == WHEEL_DELTA per notch) to logical points using
+// SPI_GETWHEELSCROLLLINES / SPI_GETWHEELSCROLLCHARS (0 disables scrolling, UINT32_MAX /
+// WHEEL_PAGESCROLL scrolls page_pt clamped to [24, 16384] per notch, other values clamp to 1..100
+// at 8 pt/unit so the Windows default of 3 equals 24 pt/notch). Preserves sub-notch deltas and sign.
+double   ui_win_wheel_delta_pt(int32_t delta, uint32_t scroll_units, uint32_t page_pt);
 // Posts a zero-polling wake signal (PostMessageW(hwnd, WM_APP + 1, 0, 0) + wake event)
 // to wake a UI thread blocked in blood_ui_poll / MsgWaitForMultipleObjectsEx.
 uint64_t ui_win_post_wake(uint64_t host);
