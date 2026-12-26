@@ -3357,7 +3357,12 @@ static VKAPI_ATTR void VKAPI_CALL free_card_image(VkDevice d, VkImage image, con
 }
 
 static int test_card(void) {
-    BloodAndroidRenderer r = { .max_image_dim_2d = 2048 };
+    BloodAndroidRenderer r = {
+        .max_image_dim_2d = 2048,
+        .max_fb_width = 2048,
+        .max_fb_height = 2048,
+        .card = { .pass = FAKE_HANDLE(VkRenderPass, 9), .pipeline = FAKE_HANDLE(VkPipeline, 10) },
+    };
     r.vk.GetPhysicalDeviceFormatProperties = sampled_format;
     r.vk.CreateImage = no_card_memory;
     QuadInst marker = make_valid_quad();
@@ -3372,7 +3377,7 @@ static int test_card(void) {
     text.band_counts[1] = 1;
     CardRange range;
     CHECK(!card_prepare(&r, &f, &draws, &text, 2.625f, &range));
-    CHECK(rect.rect[0] == 4 && glyph.rect[0] == 7 && !r.card.image);
+    CHECK(rect.rect[0] == 4 && glyph.rect[0] == 7 && !r.card.image && r.card.pipeline && r.card.pass);
     r.card.image = FAKE_HANDLE(VkImage, 1);
     r.card.size = (VkExtent2D){58,48};
     CHECK(card_prepare(&r, &f, &draws, &text, 2.625f, &range));
@@ -3400,6 +3405,94 @@ static int test_card(void) {
     r.card.content = key;
     CHECK(!card_prepare(&r, &f, &draws, &text, 2.625f, &range));
     CHECK(!r.card.image && !r.card.pending && !r.card.content);
+
+    // Stretch marker: zero gutter (ceil(16 * 2.625) = 42, ceil(12 * 2.625) = 32),
+    // exact uv_scale, sanitized rounded clip, and cache hit across stretch changes.
+    QuadInst sm = make_valid_quad();
+    sm.kind = 0x53545200u;
+    sm.clip = (blood_f32x4){ 0.025f, -0.01f, 0.0f, 1.0f };
+    QuadInst unpacked_marker = {0};
+    VkQuadGpu tmp_dst[1];
+    uint32_t tmp_counts[BLOOD_VK_TEXT_BUCKETS] = {0};
+    CHECK(vk_unpack_quads(tmp_dst, &sm, 1u, NULL, 0u, tmp_counts, &unpacked_marker) == 0u);
+    CHECK(unpacked_marker.kind == 0x53545200u);
+    draws.marker = sm;
+    draws.marker_clip = (ClipRect){
+        .rect = { 4.0f, 5.0f, 14.0f, 12.0f },
+        .radii = { 6.0f, -2.0f, NAN, 4.0f },
+    };
+    r.card.image = FAKE_HANDLE(VkImage, 2);
+    r.card.size = (VkExtent2D){ 42u, 32u };
+    rect.rect[0] = 4.0f; rect.rect[1] = 5.0f;
+    glyph.rect[0] = 7.0f; glyph.rect[1] = 8.0f;
+    CHECK(card_prepare(&r, &f, &draws, &text, 2.625f, &range));
+    CHECK(range.pose.angle == 0.0f);
+    CHECK(range.pose.stretch[0] == 0.025f && range.pose.stretch[1] == -0.01f);
+    CHECK(range.pose.rect[0] == 4.0f && range.pose.rect[2] == 16.0f);
+    CHECK(fabsf(range.pose.uv_scale[0] - 1.0f) < 1e-6f);
+    CHECK(fabsf(range.pose.uv_scale[1] - (31.5f / 32.0f)) < 1e-6f);
+    CHECK(range.pose.clip[2] == 14.0f && range.pose.clip_radii[0] == 6.0f &&
+          range.pose.clip_radii[1] == 0.0f && range.pose.clip_radii[2] == 0.0f &&
+          range.pose.clip_radii[3] == 4.0f);
+    CHECK(rect.rect[0] == 0.0f && rect.rect[1] == 0.0f);
+    uint64_t skey = r.card.pending;
+    draws.marker.clip = (blood_f32x4){ 0.012f, 0.0f, 0.0f, 1.0f };
+    rect.rect[0] = 4.0f; rect.rect[1] = 5.0f;
+    glyph.rect[0] = 7.0f; glyph.rect[1] = 8.0f;
+    CHECK(card_prepare(&r, &f, &draws, &text, 2.625f, &range));
+    CHECK(r.card.pending == skey && range.pose.stretch[0] == 0.012f);
+    // Top fade passes through data[2] (<= 1e-3 pt clamped to 0) without invalidating card cache.
+    draws.marker.clip = (blood_f32x4){ 0.0f, 0.0f, 18.5f, 1.0f };
+    rect.rect[0] = 4.0f; rect.rect[1] = 5.0f;
+    glyph.rect[0] = 7.0f; glyph.rect[1] = 8.0f;
+    CHECK(card_prepare(&r, &f, &draws, &text, 2.625f, &range));
+    CHECK(r.card.pending == skey && range.pose.fade_top == 18.5f);
+    const float clamped_fades[3] = { -4.0f, 1e-40f, 1e-3f };
+    for (size_t i = 0; i < 3; i++) {
+        draws.marker.clip = (blood_f32x4){ 0.0f, 0.0f, clamped_fades[i], 1.0f };
+        rect.rect[0] = 4.0f; rect.rect[1] = 5.0f;
+        glyph.rect[0] = 7.0f; glyph.rect[1] = 8.0f;
+        CHECK(card_prepare(&r, &f, &draws, &text, 2.625f, &range));
+        CHECK(range.pose.fade_top == 0.0f);
+    }
+    // Reject non-finite/non-positive scale, framebuffer limit overflow, and > 16 Mi px cards.
+    CHECK(!card_prepare(&r, &f, &draws, &text, NAN, &range));
+    CHECK(!card_prepare(&r, &f, &draws, &text, INFINITY, &range));
+    CHECK(!card_prepare(&r, &f, &draws, &text, 0.0f, &range));
+    r.max_fb_width = 41u;
+    CHECK(!card_prepare(&r, &f, &draws, &text, 2.625f, &range));
+    r.max_fb_width = 2048u;
+    r.max_fb_height = 31u;
+    CHECK(!card_prepare(&r, &f, &draws, &text, 2.625f, &range));
+    r.max_image_dim_2d = 8192u;
+    r.max_fb_width = 8192u;
+    r.max_fb_height = 8192u;
+    draws.marker.rect = (blood_f32x4){ 0.0f, 0.0f, 4097.0f, 4096.0f };
+    CHECK(!card_prepare(&r, &f, &draws, &text, 1.0f, &range));
+    CHECK(r.card.image == FAKE_HANDLE(VkImage, 2));
+    draws.marker.kind = 0;
+    CHECK(!card_prepare(&r, &f, &draws, &text, 2.625f, &range));
+    CHECK(!r.card.image);
+
+    // vk_destroy_swapchain frees the card texture while keeping pass/pipeline alive;
+    // vk_ensure_pipeline keeps them on the same format and destroys them on format change.
+    r.card.image = FAKE_HANDLE(VkImage, 3);
+    r.card.size = (VkExtent2D){ 42u, 32u };
+    vk_destroy_swapchain(&r);
+    CHECK(!r.card.image && r.card.size.width == 0u && r.card.size.height == 0u && r.card.pass && r.card.pipeline);
+    struct BloodAndroidRenderer rf;
+    init_renderer(&rf);
+    rf.text_disabled = true;
+    rf.vk.GetPhysicalDeviceFormatProperties = trial_properties;
+    rf.card.pass = FAKE_HANDLE(VkRenderPass, 91u);
+    rf.card.pipeline = FAKE_HANDLE(VkPipeline, 92u);
+    g_destroy_pipeline_calls = 0;
+    g_destroy_render_pass_calls = 0;
+    CHECK(vk_ensure_pipeline(&rf, rf.view_format) == true);
+    CHECK(rf.card.pass && rf.card.pipeline && g_destroy_pipeline_calls == 0);
+    CHECK(vk_ensure_pipeline(&rf, VK_FORMAT_B8G8R8A8_SRGB) == true);
+    CHECK(!rf.card.pass && !rf.card.pipeline);
+    CHECK(g_destroy_pipeline_calls == 2 && g_destroy_render_pass_calls == 2);
     return 0;
 }
 
@@ -3856,15 +3949,23 @@ static int run_renderer_tests(void) {
     CHECK(rd->quad_scratch && rd->text_run_scratch && rd->text_byte_scratch && rd->text_clip_scratch);
     rd->vk.DestroyDevice = stub_DestroyDevice;
     rd->vk.DeviceWaitIdle = stub_DeviceWaitIdle;
+    rd->vk.DestroyPipeline = stub_DestroyPipeline;
+    rd->vk.DestroyRenderPass = stub_DestroyRenderPass;
+    rd->card.pass = FAKE_HANDLE(VkRenderPass, 93u);
+    rd->card.pipeline = FAKE_HANDLE(VkPipeline, 94u);
     g_device_wait_idle_rc = VK_SUCCESS;
     g_text_destroy_calls = 0;
     g_text_destroy_last_safe = false;
     g_destroy_device_calls = 0;
     g_device_wait_idle_calls = 0;
+    g_destroy_pipeline_calls = 0;
+    g_destroy_render_pass_calls = 0;
     blood_vk_destroy(rd);
     CHECK(g_device_wait_idle_calls == 1);
     CHECK(g_text_destroy_calls == 1);
     CHECK(g_text_destroy_last_safe == true);
+    CHECK(g_destroy_pipeline_calls == 1);
+    CHECK(g_destroy_render_pass_calls == 1);
     CHECK(g_destroy_device_calls == 1);
 
     // 17. blood_vk_destroy with a failed idle wait skips GPU teardown.

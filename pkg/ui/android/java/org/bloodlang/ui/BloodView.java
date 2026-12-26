@@ -85,6 +85,15 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private long pendingImeNs;
     private byte[] pendingImeUpper;
     private int imeAnimations;
+    // Unanimated docked IME height step smoothing (0.5 < |step| <= 80 dp):
+    // hold one frame, then settle on a 0.34 s critically damped spring.
+    private static final float IME_STEP_MIN_DP = 0.5f;
+    private static final float IME_STEP_MAX_DP = 80f;
+    private static final double IME_STEP_DURATION_S = 0.34;
+    private boolean imeStepActive, imeStepWaitFrame;
+    private float imeStepHoldPx, imeStepVelPx, imeStepScale = 1f;
+    private int lastEmittedImeHoldPx;
+    private long imeStepLastNs;
     private long deferredNs, lastFrameNs;
     private final Runnable flushDeferred = () -> {
         long ns = deferredNs;
@@ -160,6 +169,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 animations++;
                 if ((animation.getTypeMask() & WindowInsets.Type.ime()) != 0) {
                     imeAnimations++;
+                    cancelImeStep();
                     // Schedule the handoff tick on the next vsync (or let a
                     // same-vsync onProgress drive it) so onPrepare never stacks
                     // a second buffer into the FIFO swapchain after doFrame.
@@ -265,6 +275,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             event(token, RESIZE, 0, Math.round(16 * w / d), Math.round(16 * h / d), System.nanoTime(), null, null, reduced);
         });
         accessChanged();
+        cancelImeStep();
         edges = null;
         updateEdges(getRootWindowInsets());
         requestFrame();
@@ -374,6 +385,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             pendingImeUpper = null;
         }
         imeAnimations = 0;
+        cancelImeStep();
         editor.commitImeMove(false);
         animations = 0;
         getContext().getSystemService(DisplayManager.class).unregisterDisplayListener(this);
@@ -424,7 +436,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     @Override public WindowInsets onApplyWindowInsets(WindowInsets current) {
-        if (animations == 0) updateEdges(current);
+        if (animations == 0) updateEdges(current, imeAnimations == 0);
         return current;
     }
 
@@ -450,11 +462,105 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         refreshRate();
     }
 
+    private static float animatorDurationScale() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            return android.animation.ValueAnimator.getDurationScale();
+        }
+        return android.animation.ValueAnimator.areAnimatorsEnabled() ? 1f : 0f;
+    }
+
+    private void cancelImeStep() {
+        boolean wasActive = imeStepActive;
+        imeStepActive = false;
+        imeStepWaitFrame = false;
+        imeStepHoldPx = 0f;
+        imeStepVelPx = 0f;
+        imeStepLastNs = 0L;
+        lastEmittedImeHoldPx = 0;
+        if (wasActive && imeAnimations == 0) editor.commitImeMove(false);
+    }
+
+    private void advanceImeStep(long ns) {
+        if (!imeStepActive) return;
+        if (edges == null || Build.VERSION.SDK_INT < 30 || reduced || !editor.smoothsImeStep()) {
+            cancelImeStep();
+            if (edges != null) emitEdges(edges, 0);
+            return;
+        }
+        if (imeStepWaitFrame) {
+            imeStepWaitFrame = false;
+            imeStepLastNs = ns;
+            return;
+        }
+        double dt = Math.max(0.0, (ns - imeStepLastNs) / 1_000_000_000.0);
+        imeStepLastNs = ns;
+        double omega = (2.0 * Math.PI / IME_STEP_DURATION_S) / imeStepScale;
+        double x0 = imeStepHoldPx;
+        double v0 = imeStepVelPx;
+        double c2 = v0 + omega * x0;
+        double exp = Math.exp(-omega * dt);
+        double x1 = (x0 + c2 * dt) * exp;
+        double v1 = (v0 - omega * c2 * dt) * exp;
+        boolean settled = Math.abs(x1) < 0.25 && Math.abs(v1) < 2.0;
+        if (settled) {
+            imeStepActive = false;
+            imeStepHoldPx = 0f;
+            imeStepVelPx = 0f;
+            imeStepLastNs = 0L;
+        } else {
+            imeStepHoldPx = (float) x1;
+            imeStepVelPx = (float) v1;
+        }
+        int holdPx = Math.round(imeStepHoldPx);
+        if (holdPx != lastEmittedImeHoldPx || settled) {
+            emitEdges(edges, holdPx);
+        }
+    }
+
     private void updateEdges(WindowInsets current) {
+        updateEdges(current, false);
+    }
+
+    private void updateEdges(WindowInsets current, boolean allowStep) {
         if (!ready || current == null || current.equals(edges)) return;
+        WindowInsets previous = edges;
         edges = current;
+        boolean startedStep = false;
+        if (Build.VERSION.SDK_INT >= 30 && allowStep && previous != null && density > 0f) {
+            int prevIme = previous.getInsets(WindowInsets.Type.ime()).bottom;
+            int nextIme = current.getInsets(WindowInsets.Type.ime()).bottom;
+            if (nextIme != prevIme) {
+                float scale = animatorDurationScale();
+                float stepDp = (prevIme - nextIme) / density;
+                float absStep = Math.abs(stepDp);
+                if (!reduced && Float.isFinite(scale) && scale > 0f && editor.smoothsImeStep()
+                        && prevIme > 0 && nextIme > 0
+                        && absStep > IME_STEP_MIN_DP && absStep <= IME_STEP_MAX_DP) {
+                    float vel = imeStepActive ? imeStepVelPx : 0f;
+                    imeStepHoldPx += (prevIme - nextIme);
+                    imeStepVelPx = vel;
+                    imeStepScale = scale;
+                    imeStepActive = true;
+                    imeStepWaitFrame = true;
+                    imeStepLastNs = 0L;
+                    editor.beginImeMove();
+                    startedStep = true;
+                } else {
+                    cancelImeStep();
+                }
+            }
+        } else if (!allowStep && imeStepActive) {
+            cancelImeStep();
+        }
+        int holdPx = imeStepActive ? Math.round(imeStepHoldPx) : 0;
+        emitEdges(current, holdPx);
+        if (startedStep) requestFrame();
+    }
+
+    private void emitEdges(WindowInsets current, int imeHoldPx) {
+        lastEmittedImeHoldPx = imeHoldPx;
         ByteBuffer data = ByteBuffer.allocate(64).order(ByteOrder.LITTLE_ENDIAN);
-        if (Build.VERSION.SDK_INT >= 30) putEdges(data, current);
+        if (Build.VERSION.SDK_INT >= 30) putEdges(data, current, imeHoldPx);
         else putLegacyEdges(data, current);
         int fontScale = Math.round(getResources().getConfiguration().fontScale * 1000);
         queueEdges(fontScale, System.nanoTime(), data.array());
@@ -532,11 +638,13 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             data.putInt(60, dp(current.getSystemWindowInsetBottom()));
     }
 
-    private void putEdges(ByteBuffer data, WindowInsets current) {
+    private void putEdges(ByteBuffer data, WindowInsets current, int imeHoldPx) {
         put(data, current.getInsets(WindowInsets.Type.statusBars()));
         put(data, current.getInsets(WindowInsets.Type.navigationBars()));
         put(data, current.getInsets(WindowInsets.Type.displayCutout()));
-        put(data, current.getInsets(WindowInsets.Type.ime()));
+        Insets ime = current.getInsets(WindowInsets.Type.ime());
+        int bottom = Math.max(0, ime.bottom + imeHoldPx);
+        data.putInt(dp(ime.left)).putInt(dp(ime.top)).putInt(dp(ime.right)).putInt(dp(bottom));
     }
 
     private void put(ByteBuffer data, Insets insets) {
@@ -644,6 +752,12 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     void editorReady(long id) {
         send(269, 0, (int) id, (int) (id >>> 32), System.nanoTime(), null);
         if (id != 0) requestFrame();
+    }
+
+    void editorDismiss(long id) {
+        if (id == 0) return;
+        send(270, 0, (int) id, (int) (id >>> 32), System.nanoTime(), null);
+        requestFrame();
     }
 
     // Tab changes Blood's focus on the render thread. Hold subsequent keys until
@@ -1097,8 +1211,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         final int[] seenSeq = new int[] { -1 };
         inFlightDone = presented;
         inFlightInsetsSeq = seenSeq;
+        advanceImeStep(ns);
         boolean afterTab = changingFocus;
-        final boolean frameImeMoving = imeAnimations > 0;
+        final boolean frameImeMoving = imeAnimations > 0 || imeStepActive;
         inFlightImeMoving = frameImeMoving;
         final long intervalNs = frameIntervalNs();
         boolean[] live = surfaceLive;
@@ -1136,11 +1251,11 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 boolean currentSurface = visible && ready && surfaceLive == live;
                 if (currentSurface) {
                     flinging = moving;
-                    animating = pending || (flags & FRAME) != 0 || imeAnimating;
+                    animating = pending || (flags & FRAME) != 0 || imeAnimating || imeStepActive;
                     updateRate();
                     editor.sync(state, density, font, mediumFont);
                     if (frameImeMoving) editor.commitImeMove(true);
-                    else if (imeAnimations == 0) editor.commitImeMove(false);
+                    else if (imeAnimations == 0 && !imeStepActive) editor.commitImeMove(false);
                     if (afterTab) resumeKeys();
                 }
                 if (inFlightId == frameId) {
@@ -1148,7 +1263,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                     inFlightDone = null;
                     inFlightInsetsSeq = null;
                     inFlightImeMoving = false;
-                    if (pending || (flags & FRAME) != 0 || moving) requestFrame();
+                    if (pending || (flags & FRAME) != 0 || moving || imeStepActive) requestFrame();
                 }
                 if (currentSurface && tree != null) reader.update(tree, density);
             });
