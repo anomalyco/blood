@@ -101,142 +101,255 @@ priv fn table_uses(schema: Schema, table: TableId) -> Vec<BoundUse> fails { Erro
     refs
 }
 
-/// Adds reverse edges from every candidate identifier in `sql` to `dst`.
-/// Returns `false` on `TK_BAD` so callers can fail closed.
+/// Charges the worst-case backing-block growth for appending `add` elements of
+/// `elem_size` bytes to a `Vec` against `MAX_RETAINED`.
+priv fn charge_vec_grow(
+    mut bytes: u64, len: u64, cap: u64, add: u64, elem_size: u64,
+) fails { Error } {
+    let .Some(delta) = vec_grow_delta_bytes(len, cap, add, elem_size) else {
+        fail Error.ResourceLimit
+    }
+    charge(mut bytes, delta)?
+}
+
+/// Charges the worst-case heap backing block of an owned `str` against
+/// `MAX_RETAINED`, covering short `std.text.with_capacity` blocks (used by
+/// `admit_fold_name`) and power-of-two `buf_cap` rounding above 4096 bytes.
+priv fn charge_str_heap(mut bytes: u64, s: str) fails { Error } {
+    charge_vec_grow(mut bytes, 0, 0, s.len(), 1)?
+}
+
+/// Charges the backing buffers of `std.SecureMap.with_key_and_capacity<str, V>`
+/// (keys, `cap + 1` values, hashes, power-of-two 75%-load slots, and `ctrl`
+/// with its 8-byte mirror group) against `MAX_RETAINED`.
+priv fn charge_secure_map_cap(mut bytes: u64, cap: u64, val_size: u64) fails { Error } {
+    if cap == 0 { return }
+    if cap > MAX_RETAINED { fail Error.ResourceLimit }
+    charge_vec_grow(mut bytes, 0, 0, cap, std.mem.size_of<str>())?
+    charge_vec_grow(mut bytes, 0, 0, cap + 1, val_size)?
+    charge_vec_grow(mut bytes, 0, 0, cap, std.mem.size_of<u64>())?
+    let slot_cap = 8u64
+    while slot_cap - (slot_cap >> 2) < cap {
+        if slot_cap > MAX_RETAINED { fail Error.ResourceLimit }
+        slot_cap *= 2
+    }
+    charge_vec_grow(mut bytes, 0, 0, slot_cap, std.mem.size_of<u64>())?
+    charge_vec_grow(mut bytes, 0, 0, slot_cap + 8, 1)?
+}
+
+/// Appends a deduplicated reverse edge `src -> dst` (packed to 8 bytes via
+/// `Option<std.NonMaxU32>`), charging backing growth against `MAX_RETAINED`.
+priv fn push_reverse_edge(
+    src: u32, dst: u32,
+    mut head: [Option<std.NonMaxU32>],
+    mut edges: Vec<(u32, Option<std.NonMaxU32>)>,
+    mut bytes: u64,
+) fails { Error } {
+    if src == dst { return }
+    let si = src.to_u64()
+    // Each `dst` is scanned in one pass, so `head[si]` deduplicates `(src, dst)`.
+    if head[si] is .Some(prev) && edges[prev.to_u64()].0 == dst { return }
+    let len = edges.len()
+    if len >= std.u32.MAX.to_u64() { fail Error.ResourceLimit }
+    let .Some(edge_id) = std.NonMaxU32.new(len.to_u32()) else { fail Error.ResourceLimit }
+    let elem = std.mem.size_of<(u32, Option<std.NonMaxU32>)>()
+    charge_vec_grow(mut bytes, len, edges.cap(), 1, elem)?
+    edges.push((dst, head[si]))
+    head[si] = .Some(edge_id)
+}
+
+/// Adds reverse edges from every parsed relation source in a view body `sql` to
+/// `dst`. Returns `false` if `sql` is empty or fails to parse within the
+/// stored-read limits so callers fail closed; propagates `Error.ResourceLimit`
+/// when scratch or edge allocations exceed `MAX_RETAINED`.
 priv fn collect_reverse_edges(
-    sql: str, dst: u64, ids: std.SecureMap<str, u64>,
-    mut head: [Option<u64>], mut edges: Vec<(u64, Option<u64>)>,
-) -> bool {
-    let at = 0u64
-    loop {
-        let tok = lex_at(sql, at)
-        if tok.kind == TK_END { return true }
-        if tok.kind == TK_BAD { return false }
-        if is_ident_token(tok) {
-            let key = admit_fold_name(span_text(sql, tok))
-            if ids.get_cloned_str(key) is .Some(src) && src != dst {
-                // Each `dst` is scanned in one pass, so `head[src]` deduplicates `(src, dst)`.
-                let dup = head[src] is .Some(prev) && edges[prev].0 == dst
-                if !dup {
-                    let edge_id = edges.len()
-                    edges.push((dst, head[src]))
-                    head[src] = .Some(edge_id)
-                }
-            }
+    sql: str, dst: u32, ids: std.SecureMap<str, u32>,
+    mut head: [Option<std.NonMaxU32>],
+    mut edges: Vec<(u32, Option<std.NonMaxU32>)>,
+    mut bytes: u64,
+) -> bool fails { Error } {
+    if sql.len() == 0 { return false }
+    let statements = 0u64
+    let out = ReadSources { mode: .Collect, bytes }
+    let parsed = try walk_read_tree(sql, .None, .Stored, 0, mut statements, mut out)
+    if out.mode is .OverBudget { fail Error.ResourceLimit }
+    if parsed is .Err { return false }
+    let scratch = out.bytes - bytes
+    let live = out.bytes
+    for name in out.names {
+        if ids.get_cloned_str(admit_fold_name(name)) is .Some(src) {
+            push_reverse_edge(src, dst, mut head, mut edges, mut live)?
         }
-        at = tok_after(tok)
     }
+    bytes = live - scratch
+    true
 }
 
-/// Whether `sql` contains an identifier token in `names` (ASCII-folded keys).
-/// Fails closed on `TK_BAD` so a malformed fragment never bypasses the guard.
-/// String literals (`TK_STR`) are ignored because `bsqlite` accepts them only
-/// as aliases inside DML and `SELECT`, not as table or view references.
-priv fn sql_mentions_any(sql: str, names: std.SecureMap<str, ()>) -> bool {
-    let at = 0u64
-    loop {
-        let tok = lex_at(sql, at)
-        if tok.kind == TK_END { return false }
-        if tok.kind == TK_BAD { return true }
-        if is_ident_token(tok) && names.contains_str(admit_fold_name(span_text(sql, tok))) {
-            return true
-        }
-        at = tok_after(tok)
+/// Registers one ASCII-folded schema object name in `ids` and `folded`,
+/// charging any heap-backed string copies against `MAX_RETAINED`.
+priv fn register_object_node(
+    name: str, id: u32,
+    mut ids: std.SecureMap<str, u32>, mut folded: Vec<str>, mut bytes: u64,
+) fails { Error } {
+    charge_str_heap(mut bytes, name)?
+    let key = admit_fold_name(name)
+    if !ids.contains_str(key) {
+        charge_str_heap(mut bytes, key)?
+        ids.insert(key.clone(), id)
     }
+    folded.push(move key)
 }
 
-/// Conservative lexical closure of `table` through views and external-content
-/// FTS5 tables (stored SQL dependencies only, not runtime FK cascade actions).
-/// Indexes reverse edges in one pass and walks a BFS queue so reverse-ordered
-/// view chains stay linear in total schema SQL size.
-priv fn dependent_object_names(schema: Schema, table: str) -> std.SecureMap<str, ()> {
-    let affected = std.SecureMap.with_key<str, ()>(schema.hash_key)
-    let root = admit_fold_name(table)
-    affected.insert(root.clone(), ())
+/// Conservative syntactic closure of `table` through parsed view relation
+/// sources and external-content FTS5 tables (stored SQL dependencies only, not
+/// runtime FK cascade actions; CTE shadowing is not subtracted). Charges all
+/// node tables and edge growth against `MAX_RETAINED` via `bytes`.
+priv fn dependent_object_names(
+    schema: Schema, table: str, mut bytes: u64,
+) -> std.SecureMap<str, ()> fails { Error } {
     let n_views = schema.views.len()
     let n_fts = schema.fts.len()
-    if n_views == 0 && n_fts == 0 { return affected }
+    if n_views == 0 && n_fts == 0 {
+        charge_str_heap(mut bytes, table)?
+        charge_secure_map_cap(mut bytes, 1, 0)?
+        let affected = std.SecureMap.with_key_and_capacity<str, ()>(schema.hash_key, 1)
+        affected.insert(admit_fold_name(table), ())
+        return affected
+    }
+    let max_extra = std.u32.MAX.to_u64() - 1
+    if n_views > max_extra || n_fts > max_extra - n_views { fail Error.ResourceLimit }
     let total = 1 + n_views + n_fts
-    let ids = std.SecureMap.with_key_and_capacity<str, u64>(schema.hash_key, total)
+    charge_secure_map_cap(mut bytes, total, std.mem.size_of<u32>())?
+    charge_vec_grow(mut bytes, 0, 0, total, std.mem.size_of<str>())?
+    charge_vec_grow(mut bytes, 0, 0, total, std.mem.size_of<Option<std.NonMaxU32>>())?
+    charge_vec_grow(mut bytes, 0, 0, total, std.mem.size_of<bool>())?
+    charge_vec_grow(mut bytes, 0, 0, total, std.mem.size_of<u32>())?
+    let ids = std.SecureMap.with_key_and_capacity<str, u32>(schema.hash_key, total)
     let folded: Vec<str> = Vec.with_capacity(total)
-    ids.insert(root.clone(), 0)
-    folded.push(move root)
+    register_object_node(table, 0, mut ids, mut folded, mut bytes)?
     for i in 0..n_views {
-        let key = admit_fold_name(schema.views[i].name)
-        if !ids.contains_str(key) { ids.insert(key.clone(), 1 + i) }
-        folded.push(move key)
+        let id = (1 + i).to_u32()
+        register_object_node(schema.views[i].name, id, mut ids, mut folded, mut bytes)?
     }
     for i in 0..n_fts {
-        let key = admit_fold_name(schema.fts[i].name)
-        if !ids.contains_str(key) { ids.insert(key.clone(), 1 + n_views + i) }
-        folded.push(move key)
+        let id = (1 + n_views + i).to_u32()
+        register_object_node(schema.fts[i].name, id, mut ids, mut folded, mut bytes)?
     }
-    let head: Vec<Option<u64>> = Vec.filled(total, Option<u64>.None)
-    let edges: Vec<(u64, Option<u64>)> = []
+    let head: Vec<Option<std.NonMaxU32>> = Vec.filled(total, Option<std.NonMaxU32>.None)
+    let edges: Vec<(u32, Option<std.NonMaxU32>)> = []
     let visited: Vec<bool> = Vec.filled(total, false)
-    let queue: Vec<u64> = [0]
+    let queue: Vec<u32> = Vec.with_capacity(total)
     visited[0] = true
+    queue.push(0)
     for i in 0..n_views {
-        let dst = 1 + i
+        let dst = (1 + i).to_u32()
         let v = schema.views[i]
         let ok = if v.sql.len() != 0 {
-            collect_reverse_edges(v.sql, dst, ids, mut head, mut edges)
+            collect_reverse_edges(v.sql, dst, ids, mut head, mut edges, mut bytes)?
+        } else if v.definition.len() != 0 {
+            if (try bind_view(v.definition)) is .Ok(parsed) {
+                collect_reverse_edges(parsed.sql, dst, ids, mut head, mut edges, mut bytes)?
+            } else {
+                false
+            }
         } else {
-            collect_reverse_edges(v.definition, dst, ids, mut head, mut edges)
+            false
         }
-        if !ok && !visited[dst] {
-            visited[dst] = true
+        if !ok && !visited[dst.to_u64()] {
+            visited[dst.to_u64()] = true
             queue.push(dst)
         }
     }
     for i in 0..n_fts {
         if schema.fts[i].content is .External(base) {
             if ids.get_cloned_str(admit_fold_name(base)) is .Some(src) {
-                let dst = 1 + n_views + i
-                if src != dst {
-                    let edge_id = edges.len()
-                    edges.push((dst, head[src]))
-                    head[src] = .Some(edge_id)
-                }
+                let dst = (1 + n_views + i).to_u32()
+                push_reverse_edge(src, dst, mut head, mut edges, mut bytes)?
             }
         }
     }
     let cursor = 0u64
     while cursor < queue.len() {
-        let src = queue[cursor]
+        let src = queue[cursor].to_u64()
         cursor += 1
-        if src != 0 { affected.insert(folded[src].clone(), ()) }
         let cur = head[src]
         while cur is .Some(edge_id) {
-            let (dst, prev) = edges[edge_id]
-            if !visited[dst] {
-                visited[dst] = true
+            let (dst, prev) = edges[edge_id.to_u64()]
+            if !visited[dst.to_u64()] {
+                visited[dst.to_u64()] = true
                 queue.push(dst)
             }
             cur = prev
         }
     }
+    charge_secure_map_cap(mut bytes, queue.len(), 0)?
+    let affected = std.SecureMap.with_key_and_capacity<str, ()>(schema.hash_key, queue.len())
+    for idx in queue {
+        affected.insert(std.mem.take(mut folded[idx.to_u64()]), ())
+    }
     affected
 }
 
-/// Whether `rule` is attached to or lexically mentions any object in `names`.
-priv fn trigger_mentions_any(rule: TriggerRule, names: std.SecureMap<str, ()>) -> bool {
+/// Whether `q` (or any nested CTE, subquery, compound arm, or derived table)
+/// names a relation source in `names`. Fails closed on parse or nesting-cap
+/// errors; propagates `Error.ResourceLimit` when scratch exceeds `MAX_RETAINED`.
+priv fn query_references_any(
+    q: Query, names: std.SecureMap<str, ()>, bytes: u64,
+) -> bool fails { Error } {
+    let statements = 0u64
+    let out = ReadSources { mode: .Collect, bytes }
+    let walked = try walk_query_tree(q, .Stored, 0, mut statements, mut out)
+    if out.mode is .OverBudget { fail Error.ResourceLimit }
+    if walked is .Err { return true }
+    for name in out.names {
+        if names.contains_str(admit_fold_name(name)) { return true }
+    }
+    false
+}
+
+/// Whether `rule` is attached to or syntactically references any relation in
+/// `names` as a DML target or read source (including `WHEN` and subqueries).
+/// Fails closed on empty bodies or any parse error.
+priv fn trigger_mentions_any(
+    rule: TriggerRule, names: std.SecureMap<str, ()>, bytes: u64,
+) -> bool fails { Error } {
     if names.contains_str(admit_fold_name(rule.owner)) { return true }
-    if sql_mentions_any(rule.guard, names) { return true }
+    if rule.body.len() == 0 { return true }
+    if rule.guard.len() != 0 {
+        let .Ok(toks) = try trigger_tokens(rule.guard) else { return true }
+        let p = Parser {
+            b: rule.guard, toks: move toks, params: [], pos: 0,
+            syntax: .StoredRead, slots: .Some(SlotSource { uses: [], base: .None }),
+        }
+        let q = empty_query()
+        if (try parse_expr(mut p, mut q, 0)) is .Err { return true }
+        if (try end_statement(p)) is .Err { return true }
+        if query_references_any(q, names, bytes)? { return true }
+    }
     for stmt in rule.body {
-        if sql_mentions_any(stmt, names) { return true }
+        let .Ok(syntax) = try trigger_syntax(stmt, .StoredRead) else { return true }
+        match syntax.verb {
+            .Insert | .Update | .Delete => {
+                if syntax.table.len() == 0 || names.contains_str(admit_fold_name(syntax.table)) {
+                    return true
+                }
+            }
+            .Select | .Raise => (),
+        }
+        if query_references_any(syntax.arena, names, bytes)? { return true }
     }
     false
 }
 
 /// Whether any stored trigger has a possible stored-SQL dependency on `table`,
 /// directly or through a view or external-content FTS5 table.
-priv fn triggers_may_reference(cat: Catalog, table: str) -> bool {
+priv fn triggers_may_reference(cat: Catalog, table: str) -> bool fails { Error } {
     let .Some(objects) = cat.objects else { return true }
     if objects.triggers.len() == 0 { return false }
-    let names = dependent_object_names(cat.schema, table)
+    let bytes = 0u64
+    let names = dependent_object_names(cat.schema, table, mut bytes)?
     for rule in objects.triggers {
-        if trigger_mentions_any(rule, names) { return true }
+        if trigger_mentions_any(rule, names, bytes)? { return true }
     }
     false
 }
@@ -249,26 +362,25 @@ priv fn resolve_objects(
     let .Some(input) = cat.objects else { fail Error.Corrupt }
     if input.order.len() != rows.len { fail Error.Corrupt }
     if input.state is .Deferred && cat.schema.views.len() > 0 { fail Error.Usage }
+    // Trigger bodies need a pager-backed bind pass to track token spans;
+    // fail closed before cloning catalog objects unless this is a column rename
+    // with no trigger referencing the target table.
+    if input.triggers.len() != 0 {
+        let target_name = cat.schema.tables[target_table.raw].name
+        if part is .Object || triggers_may_reference(cat, target_name)? {
+            fail Error.Unsupported
+        }
+    }
     let ids = table_ids(input)?
     let objects = SqlObjects { triggers: input.triggers.clone(), references: input.references.clone(), order: input.order.clone(), names: input.names.clone(), joins: input.joins.clone(), state: input.state }
-    let affected = if part is .Column && input.triggers.len() != 0 {
-        dependent_object_names(cat.schema, cat.schema.tables[target_table.raw].name)
-    } else {
-        std.SecureMap.with_key<str, ()>(cat.schema.hash_key)
-    }
     for i in 0..rows.len {
         let entry = input.order[i]
         if entry.id != rows[i].id { fail Error.Corrupt }
         let refs = match entry.slot {
             .Table(table) => table_uses(cat.schema, table)?,
             .Index(index) => index_uses(cat.schema, cat.schema.indexes[index.raw])?,
-            // Trigger bodies need a pager-backed bind pass to track token spans;
-            // fail closed unless this is a column rename with no trigger SQL match.
             .Trigger(ti) => {
                 if ti.to_u64() >= input.triggers.len() { fail Error.Corrupt }
-                if part is .Object || trigger_mentions_any(input.triggers[ti], affected) {
-                    fail Error.Unsupported
-                }
                 continue
             }
             .View | .Virtual => continue,
@@ -358,7 +470,12 @@ priv fn plan_rename(cat: Catalog, rows: [SchemaLine], table: TableId, part: RefP
     let objects = resolve_objects(cat, rows, table, part)?
     let ids = table_ids(objects)?
     let target = ids[table.raw]
-    let rule = AlterRule { table, dependencies: true, renamed: true, rejected: objects.state is .InvalidView }
+    // resolve_objects already enforced triggers_may_reference for column renames.
+    let trigger_gate: AlterTriggerGate = if part is .Column { .Allow } else { .Refuse }
+    let rule = AlterRule {
+        table, dependencies: true, renamed: true,
+        rejected: objects.state is .InvalidView, trigger_gate,
+    }
     if part is .Object {
         rule.rename_from = t.name.clone()
         rule.rename_to = name.clone()
