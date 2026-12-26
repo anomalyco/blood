@@ -18,6 +18,16 @@ priv const B3_TILE_BYTES: u64 = B3_TILE_CHUNKS * std.hash.BLAKE3_CHUNK_LEN
 priv const B3_PAR_MIN: u64 = 8u64 * B3_TILE_BYTES
 /// Max 256 KiB tiles per MT BLAKE3 wave (64 MiB -> fixed 8 KiB CV buffer regardless of file size).
 priv const MT_WAVE_TILES: u64 = 256u64
+/// Minimum regular-file count to parallelize a batch regardless of total byte size.
+priv const PAR_FILES_MIN: u64 = 32
+/// Minimum total regular-file bytes to parallelize a batch of 2..31 files (amortizes pool startup).
+priv const PAR_BATCH_BYTES_MIN: u64 = 4_194_304
+/// Minimum window length before fanning `fstatat(2)` probes across `Tasks` workers.
+priv const PAR_STAT_MIN: u64 = 64
+/// Maximum files probed and dispatched in one `hash_all` window.
+priv const PAR_BATCH_WIN: u64 = 4096
+/// Upper bound on worker slots (matches `std.tasks` parallel dispatch ceiling).
+priv const PAR_WORKERS_MAX: u64 = 64
 /// Half the 64 KiB Linux pipe buffer so SHA-256 double-buffers with the upstream writer.
 priv const SHA_PIPE_CHUNK: u64 = 32768u64
 priv const MODE_FMT_MASK: u16 = 61440u16
@@ -43,11 +53,262 @@ priv fn par_cpus(cfg: RunCfg) -> u64 needs { std.os.Libc } {
     if cfg.parallel && is_posix_fast() { std.os.cpu_count() } else { 1u64 }
 }
 
-/// Whether `path` under `base` is an independent regular file safe to hash concurrently (follows
-/// symlinks via `fstatat(2)`, never `open`, so FIFOs/special files never block).
+/// Classification from `fstatat(2)` without opening (so FIFOs never block or wake a writer).
+/// `.Skip` (errors, directories) keeps the cached probe window valid; `.Barrier` (stdin, fd
+/// aliases, FIFOs, devices) may block and forces later entries to be re-probed afterward.
+@derive(Copy, std.Eq)
+priv enum Probe { Reg(u64), Skip, Barrier }
+
+priv fn par_probe_file(base: std.os.DirFd, path: [u8]) -> Probe needs { std.os.Libc } {
+    if std.bytes.eq(path, b"-") || std.bytes.eq(path, b"/dev/stdin") || std.bytes.starts_with(path, b"/dev/fd/") || std.bytes.starts_with(path, b"/proc/self/fd/") || std.bytes.starts_with(path, b"/proc/thread-self/fd/") { return .Barrier }
+    let st = try { base.fstatat_bytes(path, 0i32)? } catch { std.os.Errno { .. } => return .Skip }
+    let fmt = std.sys.stat_mode(st) & MODE_FMT_MASK
+    if fmt == MODE_DIR { return .Skip }
+    if fmt != MODE_REG { return .Barrier }
+    let sz = std.sys.stat_size(st)
+    if sz < 0 { .Barrier } else { .Reg(sz.to_u64()) }
+}
+
 priv fn is_par_reg_file(base: std.os.DirFd, path: [u8]) -> bool needs { std.os.Libc } {
-    if std.bytes.eq(path, b"-") || std.bytes.eq(path, b"/dev/stdin") || std.bytes.starts_with(path, b"/dev/fd/") || std.bytes.starts_with(path, b"/proc/self/fd/") || std.bytes.starts_with(path, b"/proc/thread-self/fd/") { return false }
-    try { (std.sys.stat_mode(base.fstatat_bytes(path, 0i32)?) & MODE_FMT_MASK) == MODE_REG } catch { std.os.Errno { .. } => false }
+    par_probe_file(base, path) is .Reg(_)
+}
+
+/// Active worker count clamped to `items`, `cpus`, `PAR_WORKERS_MAX`, and live `Tasks.width()`.
+priv fn par_worker_count(items: u64, cpus: u64) -> u64 needs { std.tasks.Tasks } {
+    let want = std.num.min(std.num.min(items, cpus), PAR_WORKERS_MAX)
+    if want <= 1 { 1 } else { std.num.max(1, std.num.min(want, std.tasks.Tasks.width())) }
+}
+
+@derive(Copy)
+priv enum HashOutcome { Ok { digest: [u8; 32] }, Err { kind: std.sys.IoKind }, NonReg, Deferred }
+
+@derive(Copy)
+priv struct HashDone { priv idx: u64, priv res: HashOutcome }
+
+@derive(Copy)
+priv struct RegMeta { priv size: u64, priv alg: Alg }
+
+priv struct ProbeWin { priv buf: Vec<Probe>, priv start: u64, priv end: u64, priv cap: u64 }
+
+priv fn probe_win_new(n: u64) -> ProbeWin {
+    ProbeWin { buf: Vec.filled(std.num.min(n, PAR_BATCH_WIN), .Skip), start: 0, end: 0, cap: PAR_BATCH_WIN }
+}
+
+priv fn probe_win_invalidate(mut pw: ProbeWin) {
+    pw.end = 0
+    pw.cap = PAR_STAT_MIN
+}
+
+/// Borrowed view over a batch of candidate files shared by `hash_all` and `flush_check_batch`.
+@derive(Copy)
+priv enum BatchView { Sources { files: [Source], alg: Alg }, Checks { chunk: [u8], jobs: [BatchJob] } }
+
+priv fn batch_probe_one(base: std.os.DirFd, v: BatchView, i: u64) -> Probe needs { std.os.Libc } {
+    match v {
+        .Sources { files, .. } => if files[i] is .File { path } { par_probe_file(base, path.view_of()) } else { .Barrier },
+        .Checks { chunk, jobs } => { let j = jobs[i]; par_probe_file(base, chunk[j.path_start..j.path_end]) },
+    }
+}
+
+priv fn batch_digest_one(base: std.os.DirFd, v: BatchView, i: u64, mut buf: std.bytes.Bytes, cfg: RunCfg) -> HashOutcome needs { std.os.Libc, std.tasks.Tasks } {
+    match v {
+        .Sources { files, alg } => if files[i] is .File { path } { digest_reg_outcome(base, path.view_of(), alg, mut buf, cfg) } else { .NonReg },
+        .Checks { chunk, jobs } => { let j = jobs[i]; digest_reg_outcome(base, chunk[j.path_start..j.path_end], j.alg, mut buf, cfg) },
+    }
+}
+
+/// Fills `meta` with the contiguous regular-file run at `i` and returns `true`, or returns `false`
+/// when `i` is non-regular. Drops cached probes on `.Barrier`, shrinking `pw.cap` to `PAR_STAT_MIN`
+/// when a live window is invalidated and doubling it back toward `PAR_BATCH_WIN` after each full
+/// barrier-free window; serial fills stop at the first `.Barrier`, keeping total probes `O(n)`.
+priv fn next_reg_run(base: std.os.DirFd, v: BatchView, i: u64, n: u64, cpus: u64, mut pw: ProbeWin, mut meta: Vec<RegMeta>) -> bool needs { std.os.Libc, std.tasks.Tasks } {
+    let first = if i < pw.end { pw.buf[i - pw.start] } else { batch_probe_one(base, v, i) }
+    if !(first is .Reg(_)) {
+        if first is .Barrier {
+            if i < pw.end { probe_win_invalidate(mut pw) } else { pw.end = 0 }
+        }
+        return false
+    }
+    if i >= pw.end {
+        if pw.end > 0 && pw.end - pw.start == pw.cap {
+            pw.cap = std.num.min(pw.cap * 2, PAR_BATCH_WIN)
+        }
+        let win = std.num.min(n - i, pw.cap)
+        pw.start = i; pw.end = i + win; pw.buf[0] = first
+        let tail = win - 1
+        if tail < PAR_STAT_MIN {
+            for k in 0..tail {
+                let p = batch_probe_one(base, v, i + 1 + k)
+                pw.buf[1 + k] = p
+                if p is .Barrier { pw.end = i + 2 + k; break }
+            }
+        } else {
+            let raw_dir = base.borrow_dir().raw_fd()
+            let c_len = std.num.max(16, (tail + cpus - 1) / cpus)
+            let sv = pw.buf.view_of_mut()
+            std.tasks.par_for_chunks_mut<Probe>(mut sv[1..win], c_len, { ci: u64, mut slot: [Probe] =>
+                let dfd = std.os.DirFd.from_raw(raw_dir)
+                defer { let _ = std.os.DirFd.into_raw(move dfd) }
+                for k in 0..slot.len() { slot[k] = batch_probe_one(dfd, v, i + 1 + ci * c_len + k) }
+            })
+        }
+    }
+    meta.clear()
+    let q = i
+    while q < pw.end && pw.buf[q - pw.start] is .Reg(sz) {
+        let alg = match v { .Sources { alg, .. } => alg, .Checks { jobs, .. } => jobs[q].alg }
+        meta.push(RegMeta { size: sz, alg }); q += 1
+    }
+    true
+}
+
+priv fn ceil_div(a: u64, b: u64) -> u64 { if a == 0 { 0 } else { (a - 1) / b + 1 } }
+
+priv fn cmp_size_desc(meta: [RegMeta], a: u64, b: u64) -> Ordering {
+    if meta[a].size > meta[b].size { .Less } else if meta[a].size < meta[b].size { .Greater } else { .Equal }
+}
+
+priv fn totals_worth_par(n: u64, total: u64, max_sz: u64) -> bool {
+    n >= PAR_FILES_MIN || (n >= 2 && total >= PAR_BATCH_BYTES_MIN && total.saturating_sub(max_sz) >= READ_CHUNK)
+}
+
+priv fn batch_worth_par(meta: [RegMeta], cpus: u64) -> bool {
+    let n = meta.len()
+    if n < 2 || cpus < 2 { return false }
+    if n >= PAR_FILES_MIN { return true }
+    let total: u64 = 0; let max_sz: u64 = 0
+    for m in meta { total = total.saturating_add(m.size); if m.size > max_sz { max_sz = m.size } }
+    totals_worth_par(n, total, max_sz)
+}
+
+/// Cost resolution for `plan_reg_run`: 16 KiB (1/16 tile) so tiny sub-tile tails are not charged
+/// as a full tile while `PAR_BATCH_WIN * ceil(MAX_FILE_LEN / 16 KiB)` stays well within `u64`.
+priv const B3_COST_SUB: u64 = 16
+priv const B3_COST_UNIT: u64 = B3_TILE_BYTES / B3_COST_SUB
+
+/// Estimated inner-MT cost of a peeled `>= B3_PAR_MIN` BLAKE3 file in `B3_COST_UNIT`s: serial
+/// tile-0 probe (`probe_first = true`), per-wave parallel rounds, one tile-round per wave barrier
+/// (dispatch and per-file `B3Worker` buffers), and the serial sub-tile tail.
+priv fn b3_inner_cost(sz: u64, eff: u64) -> u64 {
+    let rem = sz / B3_TILE_BYTES - 1
+    let fw = rem / MT_WAVE_TILES
+    let lw = rem % MT_WAVE_TILES
+    let rounds = fw.saturating_mul(ceil_div(MT_WAVE_TILES, eff) + 1)
+        .saturating_add(if lw > 0 { ceil_div(lw, eff) + 1 } else { 0 })
+    rounds.saturating_add(1).saturating_mul(B3_COST_SUB)
+        .saturating_add(ceil_div(sz % B3_TILE_BYTES, B3_COST_UNIT))
+}
+
+/// Lower bound in `B3_COST_UNIT`s for outer-parallel execution of `b3_big[k..]` plus all other
+/// files on `eff` workers, including pigeonhole bounds at `k + q * eff` (`q = 1..=4`).
+priv fn outer_cost_lb(meta: [RegMeta], b3_big: [u64], k: u64, rem_u: u64, max_other_u: u64, eff: u64) -> u64 {
+    if rem_u == 0 { return 0 }
+    let rem = b3_big.len() - k
+    let max_b3 = if rem > 0 { ceil_div(meta[b3_big[k]].size, B3_COST_UNIT) } else { 0 }
+    let lb = std.num.max(ceil_div(rem_u, eff), std.num.max(max_b3, max_other_u))
+    for q in 1..5u64 {
+        if q * eff >= rem { break }
+        lb = std.num.max(lb, (q + 1).saturating_mul(ceil_div(meta[b3_big[k + q * eff]].size, B3_COST_UNIT)))
+    }
+    lb
+}
+
+/// Returns the `outer` file-parallel index list (largest-first when any file reaches `READ_CHUNK`),
+/// or `.None` to run sequentially. Peels the prefix of `>= B3_PAR_MIN` BLAKE3 files that strictly
+/// minimizes estimated makespan so heavy files use inner MT without nested pools while balanced
+/// batches (including `eff`-multiple tile sizes) stay outer-parallel.
+priv fn plan_reg_run(meta: [RegMeta], cpus: u64) -> Option<Vec<u64>> {
+    let eff = std.num.min(cpus, PAR_WORKERS_MAX)
+    if !batch_worth_par(meta, eff) { return .None }
+    let n = meta.len()
+    let b3_big: Vec<u64> = []
+    let b3_u: u64 = 0; let other_bytes: u64 = 0; let max_other: u64 = 0
+    for i in 0..n {
+        let sz = meta[i].size
+        if meta[i].alg is .Blake3 && sz >= B3_PAR_MIN {
+            b3_big.push(i); b3_u = b3_u.saturating_add(ceil_div(sz, B3_COST_UNIT))
+        } else {
+            other_bytes = other_bytes.saturating_add(sz); if sz > max_other { max_other = sz }
+        }
+    }
+    let heavy: Vec<bool> = []
+    let best_k: u64 = 0
+    if !b3_big.is_empty() {
+        if b3_big.len() > 1 {
+            std.slice.sort_unstable_by(mut b3_big.view_of_mut(), { a: u64, b: u64 => cmp_size_desc(meta, a, b) })
+        }
+        let other_u = ceil_div(other_bytes, B3_COST_UNIT)
+        let max_other_u = ceil_div(max_other, B3_COST_UNIT)
+        let bv = b3_big.view_of()
+        let rem_b3 = b3_u; let inner: u64 = 0
+        let best_cost = outer_cost_lb(meta, bv, 0, rem_b3.saturating_add(other_u), max_other_u, eff)
+        for k in 0..bv.len() {
+            let sz = meta[bv[k]].size
+            inner = inner.saturating_add(b3_inner_cost(sz, eff))
+            rem_b3 = rem_b3.saturating_sub(ceil_div(sz, B3_COST_UNIT))
+            let nk = k + 1; let rb = bv.len() - nk; let rn = n - nk
+            // Each b3_big file is >= B3_PAR_MIN (2 MiB), so 2+ always meet PAR_BATCH_BYTES_MIN.
+            let rem_par = if rb >= 2 { true } else {
+                let b = if rb == 1 { meta[bv[nk]].size } else { 0 }
+                totals_worth_par(rn, other_bytes.saturating_add(b), std.num.max(max_other, b))
+            }
+            let rem_u = rem_b3.saturating_add(other_u)
+            let rem_cost = if rem_par { outer_cost_lb(meta, bv, nk, rem_u, max_other_u, eff) } else { rem_u }
+            let cost = inner.saturating_add(rem_cost)
+            if cost < best_cost { best_cost = cost; best_k = nk }
+        }
+        if best_k > 0 {
+            if n - best_k < 2 { return .None }
+            heavy = Vec.filled(n, false)
+            for k in 0..best_k { heavy[bv[k]] = true }
+        }
+    }
+    let outer: Vec<u64> = Vec.with_capacity(n - best_k)
+    let outer_bytes: u64 = 0; let max_outer: u64 = 0
+    for i in 0..n {
+        if best_k > 0 && heavy[i] { continue }
+        outer.push(i)
+        outer_bytes = outer_bytes.saturating_add(meta[i].size)
+        if meta[i].size > max_outer { max_outer = meta[i].size }
+    }
+    if !totals_worth_par(outer.len(), outer_bytes, max_outer) { return .None }
+    if max_outer >= READ_CHUNK {
+        std.slice.sort_unstable_by(mut outer.view_of_mut(), { a: u64, b: u64 => cmp_size_desc(meta, a, b) })
+    }
+    .Some(outer)
+}
+
+/// Dispatches a contiguous regular-file run `v[base_i..base_i + meta.len()]` across workers with
+/// dynamic index claiming and one reused buffer per worker. Queries `Tasks.width()` only after
+/// `batch_worth_par` passes so small batches defer pool startup.
+priv fn digest_reg_run(base: std.os.DirFd, v: BatchView, base_i: u64, meta: [RegMeta], cpus: u64) -> Option<Vec<HashOutcome>> needs { std.os.Libc, std.tasks.Tasks } {
+    if !batch_worth_par(meta, cpus) { return .None }
+    let pool_w = par_worker_count(PAR_WORKERS_MAX, cpus)
+    let .Some(order) = plan_reg_run(meta, pool_w) else { return .None }
+    let outer = order.view_of()
+    let raw_dir = base.borrow_dir().raw_fd()
+    let seq = RunCfg { native_stdin: false, parallel: false }
+    let w = std.num.min(outer.len(), pool_w)
+    let next = std.sync.Atomic.new<u64>(0)
+    let parts = std.tasks.run_workers<Vec<HashDone>>(w, { _wi: u64 =>
+        let wbuf = std.bytes.Bytes.with_capacity(4096)
+        let done: Vec<HashDone> = Vec.with_capacity((outer.len() + w - 1) / w + 1)
+        let dfd = std.os.DirFd.from_raw(raw_dir)
+        defer { let _ = std.os.DirFd.into_raw(move dfd) }
+        loop {
+            let pos = next.fetch_add(1, .Relaxed)
+            if pos >= outer.len() { break }
+            let k = outer[pos]
+            done.push(HashDone { idx: k, res: batch_digest_one(dfd, v, base_i + k, mut wbuf, seq) })
+        }
+        done
+    })
+    let _ = std.sync.Atomic.into_inner<u64>(move next)
+    let results: Vec<HashOutcome> = Vec.filled(meta.len(), .Deferred)
+    for part in parts {
+        for item in part { results[item.idx] = item.res }
+    }
+    .Some(results)
 }
 
 /// Appends one read's bytes to `buf`: how many landed, `0` at end of stream.
@@ -84,6 +345,7 @@ priv fn fill_raw_fd(raw: i32, mut buf: std.bytes.Bytes, limit: u64, err_path: st
     }
     false
 }
+
 
 /// BLAKE3 Merkle CV stack (`>= 2` leaves); defers one pending CV so `ROOT` runs only at finish.
 priv struct Blake3Tree { priv stack: [[u32; 8]; 54], priv sizes: [u64; 54], priv depth: u64, priv pending_cv: [u32; 8], priv pending_sz: u64, priv has_pending: bool }
@@ -146,38 +408,65 @@ priv fn pread_exact(raw: i32, mut buf: std.bytes.Bytes, off_in: u64, want: u64) 
     true
 }
 
+@derive(Copy)
+priv struct TileCv { priv idx: u64, priv cv: [u32; 8] }
+
+priv struct B3Worker { priv buf: std.bytes.Bytes, priv cvs: Vec<TileCv> }
+
 /// Parallel BLAKE3 over regular fd `raw` (`size >= B3_PAR_MIN`) in bounded `wave_tiles` waves via
-/// positioned `read_at`, folding each wave into `Blake3Tree`. Returns `None` on short read, `Errno`,
+/// positioned `read_at`, claiming individual tiles dynamically and reusing each worker's 256 KiB
+/// read buffer across waves before folding into `Blake3Tree`. Returns `None` on short read, `Errno`,
 /// or concurrent size change so the caller falls back cleanly to streaming.
 priv fn try_blake3_par_fd(raw: i32, size: u64, cpus: u64, wave_tiles: u64, has_first: bool, first_cv: [u32; 8], mut tail_buf: std.bytes.Bytes) -> Option<[u8; 32]> needs { std.os.Libc, std.tasks.Tasks } {
     let n_tiles: u64 = size / B3_TILE_BYTES
-    if n_tiles < 2u64 || size > std.sys.MAX_FILE_LEN || wave_tiles == 0u64 { return Option.None }
-    let start_tile: u64 = if has_first { 1u64 } else { 0u64 }
+    if n_tiles < 2 || size > std.sys.MAX_FILE_LEN || wave_tiles == 0 { return .None }
+    let start_tile: u64 = if has_first { 1 } else { 0 }
     let rem_tiles: u64 = n_tiles - start_tile
     let wave_cap: u64 = std.num.min(rem_tiles, wave_tiles)
-    let cvs: Vec<[u32; 8]> = Vec.filled<[u32; 8]>(wave_cap, [0u32; 8])
+    let n_workers: u64 = par_worker_count(wave_cap, cpus)
+    let per_worker: u64 = (wave_cap + n_workers - 1) / n_workers + 4
+    let slots: Vec<B3Worker> = Vec.with_capacity(n_workers)
+    for _i in 0..n_workers {
+        slots.push(B3Worker { buf: std.bytes.Bytes.new(), cvs: Vec.with_capacity(per_worker) })
+    }
+    let cvs: Vec<[u32; 8]> = Vec.filled(wave_cap, [0u32; 8])
     let tree: Blake3Tree = b3_tree_new()
     if has_first { b3_tree_push(mut tree, first_cv, B3_TILE_CHUNKS) }
-    let done: u64 = 0u64
+    let next = std.sync.Atomic.new<u64>(0)
+    let failed = std.sync.Atomic.new<u64>(0)
+    let ok = true
+    let done: u64 = 0
     while done < rem_tiles {
         let wave_len: u64 = std.num.min(wave_cap, rem_tiles - done)
         let wave_start: u64 = start_tile + done
-        cvs.truncate(wave_len)
-        let chunk_len: u64 = std.num.max(1u64, (wave_len + cpus - 1u64) / cpus)
-        let failed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
-        std.tasks.par_for_chunks_mut<[u32; 8]>(mut cvs.view_of_mut(), chunk_len, |ci: u64, mut slot: [[u32; 8]]| -> () {
-            let base_t: u64 = wave_start + ci * chunk_len
-            let wbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(B3_TILE_BYTES)
-            for k in 0..slot.len {
-                let t: u64 = base_t + k
-                if !pread_exact(raw, mut wbuf, t * B3_TILE_BYTES, B3_TILE_BYTES) { let _ = failed.store(1u64, std.sync.Ordering.Relaxed); return }
-                slot[k] = std.hash.blake3_subtree_cv(wbuf.view_of(), t * B3_TILE_CHUNKS)
+        let active: u64 = std.num.min(n_workers, wave_len)
+        next.store(0, .Relaxed)
+        let sv = slots.view_of_mut()
+        std.tasks.par_for_chunks_mut<B3Worker>(mut sv[0..active], 1, { _wi: u64, mut slot: [B3Worker] =>
+            slot[0].cvs.clear()
+            loop {
+                if failed.load(.Relaxed) != 0 { break }
+                let k = next.fetch_add(1, .Relaxed)
+                if k >= wave_len { break }
+                if slot[0].buf.cap() < B3_TILE_BYTES { slot[0].buf.reserve(B3_TILE_BYTES) }
+                let t = wave_start + k
+                if !pread_exact(raw, mut slot[0].buf, t * B3_TILE_BYTES, B3_TILE_BYTES) {
+                    failed.store(1, .Relaxed)
+                    break
+                }
+                slot[0].cvs.push(TileCv { idx: k, cv: std.hash.blake3_subtree_cv(slot[0].buf.view_of(), t * B3_TILE_CHUNKS) })
             }
         })
-        if std.sync.Atomic.into_inner<u64>(move failed) != 0u64 { return Option.None }
+        if failed.load(.Relaxed) != 0 { ok = false; break }
+        for wi in 0..active {
+            for item in slots[wi].cvs { cvs[item.idx] = item.cv }
+        }
         for i in 0..wave_len { b3_tree_push(mut tree, cvs[i], B3_TILE_CHUNKS) }
         done += wave_len
     }
+    let _ = std.sync.Atomic.into_inner<u64>(move next)
+    let _ = std.sync.Atomic.into_inner<u64>(move failed)
+    if !ok { return .None }
     let covered: u64 = n_tiles * B3_TILE_BYTES
     let tail_len: u64 = size - covered
     if tail_len > 0u64 && !pread_exact(raw, mut tail_buf, covered, tail_len) { return Option.None }
@@ -349,6 +638,15 @@ priv fn digest_posix_reg_only(base: std.os.DirFd, path: [u8], alg: Alg, mut buf:
     let st: std.sys.CStat = try { fd.borrow().fstat()? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
     if (std.sys.stat_mode(st) & MODE_FMT_MASK) != MODE_REG { return Option.None }
     Option.Some(digest_posix_stat_fd(fd, st, alg, mut buf, false, cfg)?)
+}
+
+priv fn digest_reg_outcome(base: std.os.DirFd, path: [u8], alg: Alg, mut buf: std.bytes.Bytes, cfg: RunCfg) -> HashOutcome needs { std.os.Libc, std.tasks.Tasks } {
+    try {
+        match digest_posix_reg_only(base, path, alg, mut buf, cfg)? {
+            .Some(digest) => .Ok { digest },
+            .None => .NonReg,
+        }
+    } catch { std.sys.IoError { kind, .. } => .Err { kind } }
 }
 
 priv fn digest_file_fast(base: std.os.DirFd, path: [u8], alg: Alg, mut buf: std.bytes.Bytes, probe_first: bool, cfg: RunCfg) -> [u8; 32] needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
