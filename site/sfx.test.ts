@@ -28,11 +28,19 @@ class FakeContext {
     return source
   }
 }
-const media = {matches: true}
+const media = {matches: false}
+let onLoad: (() => void) | null = null
+let idleTimeout = 0
 const had = {window: "window" in globalThis, document: "document" in globalThis}
 const saved = {window: globalThis.window, document: globalThis.document, fetch: globalThis.fetch}
 Object.assign(globalThis, {
-  window: {AudioContext: FakeContext, localStorage: {getItem: () => null, setItem() {}}, matchMedia: () => media, addEventListener() {}},
+  window: {
+    AudioContext: FakeContext,
+    localStorage: {getItem: () => null, setItem() {}},
+    matchMedia: () => media,
+    addEventListener: (ev: string, fn: () => void) => { if (ev === "load") onLoad = fn },
+    requestIdleCallback: (fn: () => void, opts?: {timeout?: number}) => { idleTimeout = opts?.timeout ?? 0; fn(); return 1 },
+  },
   document: {documentElement: {dataset: {}}, addEventListener() {}, hidden: false},
   fetch: (url: string) => { fetched.push(String(url)); return Promise.resolve({ok: false}) },
 })
@@ -40,9 +48,7 @@ Object.assign(globalThis, {
 const dir = mkdtempSync(join(tmpdir(), "blood-sfx-"))
 cpSync("vendor/landing-base/src/landing/bloodSfx.ts", join(dir, "bloodSfx.ts"))
 cpSync("SfxVoice.ts", join(dir, "SfxVoice.ts"))
-// Reduced motion during import keeps the wasm voice from prefetching, so any fetch below is a click's.
 const sfx = await import(join(dir, "bloodSfx.ts"))
-media.matches = false
 afterAll(() => {
   rmSync(dir, {recursive: true, force: true})
   Object.assign(globalThis, {fetch: saved.fetch})
@@ -69,7 +75,21 @@ const lowShare = (x: Float32Array, rate: number, below: number) => {
   return low / total
 }
 
-test("each plain cue plays a quiet, short paper press with no sub, and never fetches the wasm voice", () => {
+test("module load never fetches and warms the audio context on idle only while audible", () => {
+  expect(fetched).toEqual([])
+  expect(FakeContext.live).toBeUndefined()
+  expect(onLoad).not.toBeNull()
+  media.matches = true
+  onLoad!()
+  expect(FakeContext.live).toBeUndefined()
+  media.matches = false
+  onLoad!()
+  expect(idleTimeout).toBe(2000)
+  expect(FakeContext.live).toBeInstanceOf(FakeContext)
+  expect(fetched).toEqual([])
+})
+
+test("each plain cue plays a quiet, short paper press with no sub, and never fetches", () => {
   after(20)
   // Quick plain presses in a row get quieter: the third is about 0.83 of the first.
   const want = {tab: [-22, 20, 1], tick: [-22, 20, 0.96], star: [-23, 20, 0.83], copy: [-21, 70, 1], drop: [-21.5, 44, 1]} as const
@@ -137,11 +157,11 @@ test("a press waiting on a suspended context plays once it resumes, unless the r
   ac.hold = false
 })
 
-test("only the voices outside the paper press reach for the wasm file", () => {
+test("pop is a silent no-op outside kawaii mode and never fetches", () => {
   const ac = live()
   ac.state = "running"; ac.hold = false
-  after(20)
+  after(70)
   expect(press("pop")).toEqual([])
-  expect(press("grow")).toEqual([])
-  expect(fetched).toEqual(["/wasm/blood_sfx.wasm"])
+  expect(sfx.cuedRecently()).toBe(false)
+  expect(fetched).toEqual([])
 })
