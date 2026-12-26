@@ -344,7 +344,7 @@ static bool test_offscreen_shell_and_43_symbols(void) {
                 memset(&tr, 0, sizeof(tr));
                 tr.rect = (blood_f32x4){ 0.0f, 0.0f, 64.0f, 32.0f };
                 tr.byte_len = 1u;
-                tr.size_milli = (uint16_t)(20u * 16u);
+                tr.size_milli = (uint16_t)(20u * 64u);
                 tr.face = (uint8_t)UI_FACE_USER;
                 tr.rgba[0] = 255u; tr.rgba[1] = 255u; tr.rgba[2] = 255u; tr.rgba[3] = 255u;
                 GlyphInst g_reg[4], g_ital[4];
@@ -1136,10 +1136,11 @@ static bool test_clipboard_utf8(void) {
     static const uint8_t title[] = "Blood Clip Owner";
     uint64_t host = blood_ui_open(128uLL, 96uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
     uint64_t orig_len = ui_win_clipboard_get_utf8(host, NULL, 0uLL);
+    uint64_t orig_got = 0uLL;
     uint8_t *orig = NULL;
     if (orig_len > 0uLL && orig_len < 1048576uLL) {
         orig = malloc((size_t)orig_len + 1u);
-        if (orig) (void)ui_win_clipboard_get_utf8(host, orig, orig_len + 1u);
+        if (orig) orig_got = ui_win_clipboard_get_utf8(host, orig, orig_len + 1u);
     }
 
     // UTF-8 with ASCII, Latin accented, CJK, and 4-byte emoji surrogate pair
@@ -1151,7 +1152,7 @@ static bool test_clipboard_utf8(void) {
     bool match = set_ok && (got == (uint64_t)plen) && (memcmp(out, payload, plen) == 0);
 
     if (orig) {
-        (void)ui_win_clipboard_set_utf8(host, orig, orig_len);
+        if (orig_got > 0uLL) (void)ui_win_clipboard_set_utf8(host, orig, orig_got);
         free(orig);
     }
     if (host != 0uLL) (void)blood_ui_close(host);
