@@ -105,3 +105,7 @@ BLOOD_STD_STORE=0 BLOOD_CALLS=off blood --db target/grpc-verify/db test --engine
 ```
 
 Run `blood map pkg/grpc` for the module map and `blood show <symbol>` for details. Tests live beside sources; fixtures live in [`apps/bproto`](../../apps/bproto).
+
+## gRPC-Web codec
+
+[`web.blood`](web.blood) provides pure gRPC-Web binary and padded Base64 text codecs, including content-type selection, bounded frame decoding, and native status and metadata trailer conversion. It is not an HTTP/1.1 transport; applications own the HTTP/1.1 request and response path and pass complete body or trailer-frame bytes to these functions.
