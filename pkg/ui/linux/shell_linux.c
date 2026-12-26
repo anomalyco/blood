@@ -1903,7 +1903,7 @@ uint64_t blood_ui_capabilities(void) {
     return 0uLL;
 #endif
 #if UI_LINUX_HAS_WGPU
-    uint64_t caps = UI_CAP_UI_SCALE;
+    uint64_t caps = UI_CAP_UI_SCALE | UI_CAP_SHADER_RELOAD;
     // Before open, only an X11-only session guarantees positioning. Window.open
     // also probes the selected backend in case Wayland falls back to X11.
     const char *wl = getenv("WAYLAND_DISPLAY");
@@ -2316,11 +2316,52 @@ uint64_t blood_ui_set_panel_origin(uint64_t host, float x, float y) {
 }
 uint64_t blood_ui_hide_to_app(uint64_t host, int32_t target_pid) { (void)host; (void)target_pid; return 0u; }
 int32_t  blood_ui_launch_prev_pid(uint64_t host) { (void)host; return 0; }
+#if UI_LINUX_HAS_WGPU
+static void on_shader_ready(void *ctx) {
+    LinuxShell *s = (LinuxShell *)ctx;
+    if (!s) return;
+    // Called from the shader-reload worker with no UiGpu locks held; destroy_shell joins the
+    // worker via ui_gpu_destroy before closing wake_fds or destroying s->mu.
+    pthread_mutex_lock(&s->mu);
+    if (atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) {
+        pthread_mutex_unlock(&s->mu);
+        return;
+    }
+    s->custom_headless = true;
+    (void)push_locked(s, (HostEvent){ .kind = EV_TICK, .t_ns = mono_ns() });
+    pthread_mutex_unlock(&s->mu);
+    signal_wake(s);
+}
+#endif
 uint64_t blood_ui_reload_shaders(uint64_t host, const uint8_t *msl_src, uint64_t msl_len) {
-    (void)host; (void)msl_src; (void)msl_len; return 0u;
+#if !UI_LINUX_HAS_WGPU
+    (void)host; (void)msl_src; (void)msl_len;
+    return 0uLL;
+#else
+    BORROW_SHELL(s, host);
+    if (!s || atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core) ||
+        !s->gpu || !msl_src || msl_len == 0uLL) return 0uLL;
+    ui_gpu_set_shader_ready_cb(s->gpu, on_shader_ready, s);
+    if (!ui_gpu_reload_shaders(s->gpu, msl_src, msl_len)) return 0uLL;
+    // Leave the canned headless input script immediately so a poll waiting on the async reload
+    // sleeps on the wake pipe for on_shader_ready's EV_TICK instead of returning scripted events.
+    if (s->kind == UI_SURFACE_HEADLESS) {
+        pthread_mutex_lock(&s->mu);
+        s->custom_headless = true;
+        pthread_mutex_unlock(&s->mu);
+    }
+    return 1uLL;
+#endif
 }
 uint64_t blood_ui_shader_reload_status(uint64_t host, uint8_t *msg_out, uint64_t msg_cap) {
-    (void)host; (void)msg_out; (void)msg_cap; return 0u;
+#if !UI_LINUX_HAS_WGPU
+    (void)host; (void)msg_out; (void)msg_cap;
+    return 0uLL;
+#else
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu) return 0uLL;
+    return ui_gpu_shader_reload_status(s->gpu, msg_out, msg_cap);
+#endif
 }
 uint64_t blood_ui_a11y_update(
     uint64_t host,
