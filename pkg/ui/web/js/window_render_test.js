@@ -716,7 +716,7 @@ function assertRestoredPaint(ctx) {
     dv.setFloat32(p + RUN.rect + 12, 16, true)
     dv.setUint32(p + RUN.byteOff, items[i][1], true)
     dv.setUint32(p + RUN.byteLen, items[i][2], true)
-    dv.setUint16(p + RUN.sizeMilli, 14 * 16, true)
+    dv.setUint16(p + RUN.sizeMilli, 14 * 64, true)
     dv.setUint8(p + RUN.align, items[i][3])
   }
   const runs = readRuns(buf, 256, 4, 0, enc.length)
@@ -1815,7 +1815,7 @@ function makeMockWindow() {
     rdv.setUint32(p + RUN.clip, slot, true)
     rdv.setUint32(p + RUN.byteOff, 0, true)
     rdv.setUint32(p + RUN.byteLen, 2, true)
-    rdv.setUint16(p + RUN.sizeMilli, 12 * 16, true)
+    rdv.setUint16(p + RUN.sizeMilli, 12 * 64, true)
     rdv.setUint8(p + RUN.align, RUN_CLIP_INDEX)
   })
   const runs = readRuns(runBuf, 256, runSlots.length, 0, textBytes.length, clipBytes, slotSpecs.length)
@@ -1866,7 +1866,7 @@ function makeMockWindow() {
     bdv.setUint32(p + RUN.clip + 4, spec.band, true)
     bdv.setUint32(p + RUN.byteOff, 0, true)
     bdv.setUint32(p + RUN.byteLen, 2, true)
-    bdv.setUint16(p + RUN.sizeMilli, 12 * 16, true)
+    bdv.setUint16(p + RUN.sizeMilli, 12 * 64, true)
     bdv.setUint8(p + RUN.align, RUN_CLIP_INDEX | RUN_BANDED)
   })
   const bandedRuns = readRuns(bandedBuf, 256, bandedSpecs.length, 0, textBytes.length, clipBytes, slotSpecs.length)
@@ -1920,7 +1920,7 @@ function makeMockWindow() {
     }
     sdv.setUint32(p + RUN.byteOff, 0, true)
     sdv.setUint32(p + RUN.byteLen, 2, true)
-    sdv.setUint16(p + RUN.sizeMilli, 16 * 16, true)
+    sdv.setUint16(p + RUN.sizeMilli, 16 * 64, true)
     sdv.setUint8(p + RUN.align, spec.align)
   })
   const scaledRuns = readRuns(scaleBuf, 256, scaleCases.length, 0, textBytes.length, clipBytes, slotSpecs.length)
@@ -2012,7 +2012,7 @@ function makeMockWindow() {
     }
     sydv.setUint32(p + RUN.byteOff, 0, true)
     sydv.setUint32(p + RUN.byteLen, 2, true)
-    sydv.setUint16(p + RUN.sizeMilli, 16 * 16, true)
+    sydv.setUint16(p + RUN.sizeMilli, 16 * 64, true)
     sydv.setUint8(p + RUN.align, spec.align)
   })
   const syRuns = readRuns(
@@ -2180,7 +2180,7 @@ function makeMockWindow() {
     shdv.setFloat32(p + RUN.shift + 4, spec.shift[1], true)
     shdv.setUint32(p + RUN.byteOff, 0, true)
     shdv.setUint32(p + RUN.byteLen, 2, true)
-    shdv.setUint16(p + RUN.sizeMilli, 12 * 16, true)
+    shdv.setUint16(p + RUN.sizeMilli, 12 * 64, true)
   })
   const shRuns = readRuns(shBuf, 256, shiftSpecs.length, 0, textBytes.length)
   const shCtx = makeFakeCtx()
@@ -2800,7 +2800,7 @@ function makeMockWindow() {
   orv.setUint32(256 + RUN.clip, 0, true)
   orv.setUint32(256 + RUN.byteOff, 0, true)
   orv.setUint32(256 + RUN.byteLen, 1, true)
-  orv.setUint16(256 + RUN.sizeMilli, 12 * 16, true)
+  orv.setUint16(256 + RUN.sizeMilli, 12 * 64, true)
   orv.setUint8(256 + RUN.align, RUN_CLIP_INDEX)
   for (const bad of [{ byteLength: 32 }, new ArrayBuffer(32), 'bad']) {
     const c = makeFakeCtx()
@@ -3414,7 +3414,7 @@ function makeMockWindow() {
     dv.setFloat32(256 + RUN.rect + 12, 16, true)
     dv.setUint32(256 + RUN.byteOff, 0, true)
     dv.setUint32(256 + RUN.byteLen, text.length, true)
-    dv.setUint16(256 + RUN.sizeMilli, 16 * 16, true)
+    dv.setUint16(256 + RUN.sizeMilli, 16 * 64, true)
     dv.setUint8(256 + RUN.face, 0)
     dv.setUint8(256 + RUN.align, RUN_CLIP_INDEX | RUN_BANDED)
     dv.setUint32(256 + RUN.clip, NO_CLIP, true)
@@ -4781,7 +4781,7 @@ function makeMockWindow() {
         dv.setFloat32(RUN.clip + 8, 200, true); dv.setFloat32(RUN.clip + 12, 100, true)
         dv.setUint32(RUN.byteOff, runByteOff, true)
         dv.setUint32(RUN.byteLen, 5, true)
-        dv.setUint16(RUN.sizeMilli, 14 * 16, true)
+        dv.setUint16(RUN.sizeMilli, 14 * 64, true)
         return 1
       }
       fake.exports.read_surface_names = (_h, ptr) => {
@@ -5434,7 +5434,7 @@ function makeMockWindow() {
   rDv.setFloat32(256 + RUN.rect + 12, 20, true)
   rDv.setUint32(256 + RUN.byteOff, 0, true)
   rDv.setUint32(256 + RUN.byteLen, bomBytes.length, true)
-  rDv.setUint16(256 + RUN.sizeMilli, 14 * 16, true)
+  rDv.setUint16(256 + RUN.sizeMilli, 14 * 64, true)
   rDv.setUint32(256 + RUN.rgba, 0xffffffff, true)
   // A pure-BOM run (3 bytes) must decode to "\uFEFF", not "".
   const p1 = 256 + STRIDE.run
@@ -5442,7 +5442,7 @@ function makeMockWindow() {
   rDv.setFloat32(p1 + RUN.rect + 12, 20, true)
   rDv.setUint32(p1 + RUN.byteOff, 0, true)
   rDv.setUint32(p1 + RUN.byteLen, 3, true)
-  rDv.setUint16(p1 + RUN.sizeMilli, 14 * 16, true)
+  rDv.setUint16(p1 + RUN.sizeMilli, 14 * 64, true)
   rDv.setUint32(p1 + RUN.rgba, 0xffffffff, true)
   const bomRuns = readRuns(rBuf, 256, 2, 0, bomBytes.length)
   assert.deepEqual(bomRuns.map(r => r.text), ['\uFEFFabc', '\uFEFF'])
@@ -5983,7 +5983,7 @@ function makeMockWindow() {
       dv.setFloat32(p + RUN.rect + 12, r.h ?? 10, true)
       dv.setUint32(p + RUN.byteOff, byteOff, true)
       dv.setUint32(p + RUN.byteLen, len, true)
-      dv.setUint16(p + RUN.sizeMilli, Math.round((r.size ?? r.h ?? 10) * 16), true)
+      dv.setUint16(p + RUN.sizeMilli, Math.round((r.size ?? r.h ?? 10) * 64), true)
       dv.setUint8(p + RUN.face, 0)
       const align = r.align ?? 0
       const overlayBits = r.overlay ? RUN_OVERLAY : 0

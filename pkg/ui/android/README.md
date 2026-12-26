@@ -91,7 +91,9 @@ v.col("card", ui.Box { w: .Fixed(288.0), h: .Fixed(224.0), style }) { mut v =>
 }
 ```
 
-For a moving card, use `cmds.animate(ui.key("card"), ui.Prop.Rotation, degrees, ui.motion.SWIFT)` with the card's full key. This updates the angle on paint frames. Animate back to `0.0` to return to direct drawing and release the texture.
+For a moving card, use `cmds.animate(ui.key("card"), ui.Prop.Rotation, degrees, motion.SWIFT)` with the card's full key. This updates the angle on paint frames. Animate back to `0.0` to return to direct drawing and release the texture.
+Add `Dep { name: "motion", source: .Blood }` to your `package.blood` to reference `motion.SWIFT`
+directly.
 
 The Android Vulkan host caches one rotating subtree per frame (the first nonzero angle in declaration order). Keep its contents in one layer and place it outside scrolling or clipping parents: inherited clips rotate with the card. The card, border, shadow and children rotate together. Taps use the inverse transform. At zero the ordinary path draws directly. Other hosts ignore rotation. If texture allocation fails Android draws the card unrotated.
 
@@ -353,7 +355,8 @@ After `step`, while enabled, keep the result of
 `blood_android_reader(handle: u64, mut out: [u8]) -> u64` like the editor:
 return the byte count and copy the projection when the buffer fits. An empty
 `Vec<ui.android.ReaderAction>` is fine. Add an entry for each extra named
-action on a node, setting `long_click` for its hold action.
+action on a node, setting `kind` to `.LongClick` for its hold action (or
+`.Expand`, `.Collapse`, or `.Dismiss`; defaults to `.Custom`).
 
 Route `EV_A11Y_ACTION` normally for press and focus. For `EV_ACCESS_ACTION`,
 `ui.engine.a11y_event_id(ev)` identifies the target and `ev.mods` the action:

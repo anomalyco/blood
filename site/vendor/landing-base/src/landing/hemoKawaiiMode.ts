@@ -1131,13 +1131,13 @@ function followLockup(): () => void {
   let logo: MountedLogo | null = null
   let frame = 0
   const sync = () => {
-    frame = 0
+    if (frame) { cancelAnimationFrame(frame); frame = 0 }
     const primary = document.querySelector<HTMLElement>(".bs-lockup")
     if (primary && logo?.host === primary && logo.wrap.isConnected && logo.tag === toolTagFor(primary)) return
     logo?.dispose()
     logo = primary ? mountHemoLogo(primary, progress) : null
   }
-  const schedule = () => { if (!frame) frame = requestAnimationFrame(sync) }
+  const schedule = () => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; sync() }) }
   sync()
   // A page swap remounts in the same microtask as the router's DOM write, before anything paints,
   // so the new page never shows a frame of the plain wordmark or a half-built lockup.

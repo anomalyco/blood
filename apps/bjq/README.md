@@ -95,6 +95,8 @@ effort.
   the tracked path, matching upstream `jqlang/jq#3602` (which fixes `jqlang/jq#3128`;
   in jq 1.8.2, destructuring inside `path(...)` can reject non-`null` inputs with
   `Invalid path expression`, e.g. `path(. as {("a","b"):$x} | .)`).
+- When `HOME` is set to the empty string, `bjq` skips `~/.jq` and `~/` search entries
+  instead of resolving them against the current directory.
 - Version, help, build information and some diagnostics identify `bjq`. Diagnostic
   wording can differ from the installed jq build.
 
