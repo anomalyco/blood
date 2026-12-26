@@ -3,13 +3,16 @@ import { join } from "node:path"
 import { highlightBlood, highlightShell } from "./vendor/landing-base/src/highlight"
 
 const REPO_URL = "https://github.com/anomalyco/blood"
+const WORKFLOW_RUN_PREFIX = `${REPO_URL}/actions/runs/`
 const DISCORD_URL = "https://discord.gg/blood-lang"
 const SITE_URL = "https://blood-lang.org"
 
-const RELEASE_FILE_RE = /^(v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?)\.md$/
-const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/
-const ASSET_NAME_RE = /^[A-Za-z0-9._-]+$/
+const RELEASE_FILE_RE = /^(v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\.md$/
+const ASSET_NAME_RE = /^(?!\.\.?$)[A-Za-z0-9._-]+$/
 const ISSUE_REF_RE = /^#([1-9]\d{0,6})$/
+const BARE_ISSUE_RE = /(^|[\s(\[])#([1-9]\d{0,6})(?![A-Za-z0-9_])/g
+const ALERT_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$/i
+const INLINE_HTML_TAG_RE = /^<[A-Za-z/!?][\s\S]*>$/
 
 // Exact Blood drop and Anton wordmark geometry shared with sheet.tsx.
 const DROP_BOX = "354 297.48 316 450.54"
@@ -46,64 +49,16 @@ export interface Release {
   hasBreaking: boolean
 }
 
-interface ParsedSemver {
-  major: number
-  minor: number
-  patch: number
-  pre: string[]
-}
-
-export function parseSemver(tag: string): ParsedSemver | null {
-  const m = SEMVER_RE.exec(tag)
-  if (!m) return null
-  return {
-    major: Number(m[1]),
-    minor: Number(m[2]),
-    patch: Number(m[3]),
-    pre: m[4] ? m[4].split(".") : [],
-  }
-}
-
-function comparePre(a: string[], b: string[]): number {
-  if (a.length === 0 && b.length === 0) return 0
-  if (a.length === 0) return 1
-  if (b.length === 0) return -1
-  const len = Math.min(a.length, b.length)
-  for (let i = 0; i < len; i++) {
-    const ai = a[i]!
-    const bi = b[i]!
-    if (ai === bi) continue
-    const aNum = /^\d+$/.test(ai)
-    const bNum = /^\d+$/.test(bi)
-    if (aNum && bNum) return Number(ai) - Number(bi)
-    if (aNum) return -1
-    if (bNum) return 1
-    return ai < bi ? -1 : 1
-  }
-  return a.length - b.length
-}
-
 /** Sort semver tags descending (newest release first; stable beats prerelease). */
 export function compareSemverDesc(a: string, b: string): number {
-  const pa = parseSemver(a)
-  const pb = parseSemver(b)
-  if (!pa || !pb) return b.localeCompare(a)
-  if (pa.major !== pb.major) return pb.major - pa.major
-  if (pa.minor !== pb.minor) return pb.minor - pa.minor
-  if (pa.patch !== pb.patch) return pb.patch - pa.patch
-  return comparePre(pb.pre, pa.pre)
+  try {
+    return Bun.semver.order(b, a)
+  } catch {
+    return b.localeCompare(a)
+  }
 }
 
-export function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;")
-}
-
-/** Allow only https:// URLs, single-slash root-relative paths, and #fragments. */
+/** Allow only https:// URLs (no credentials), single-slash root-relative paths, and #fragments. */
 export function safeHref(raw: string): string | null {
   const trimmed = raw.trim()
   if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null
@@ -112,10 +67,12 @@ export function safeHref(raw: string): string | null {
     if (trimmed.startsWith("//") || trimmed.startsWith("/\\")) return null
     return trimmed
   }
-  if (!/^https:\/\//i.test(trimmed)) return null
+  if (!/^https:\/\/[^/\\]/i.test(trimmed)) return null
   try {
     const parsed = new URL(trimmed)
-    return parsed.protocol === "https:" ? parsed.toString() : null
+    if (parsed.protocol !== "https:" || !parsed.hostname) return null
+    if (parsed.username || parsed.password) return null
+    return parsed.toString()
   } catch {
     return null
   }
@@ -125,180 +82,25 @@ function issueLink(num: string): string {
   return `<a class="cl-ref" href="${REPO_URL}/issues/${num}" target="_blank" rel="noopener">#${num}</a>`
 }
 
-function findCodeEnd(src: string, from: number, ticks: number): number {
-  let i = from
-  while (i < src.length) {
-    if (src[i] === "`") {
-      let run = 0
-      while (src[i + run] === "`") run++
-      if (run === ticks) return i
-      i += run
-    } else {
-      i++
-    }
-  }
-  return -1
-}
-
-function findDelimiter(src: string, from: number, delim: string): number {
-  let i = from
-  while (i < src.length) {
-    if (src[i] === "`") {
-      let run = 0
-      while (src[i + run] === "`") run++
-      const end = findCodeEnd(src, i + run, run)
-      if (end !== -1) {
-        i = end + run
-        continue
-      }
-      i += run
-      continue
-    }
-    if (src.startsWith(delim, i)) {
-      if (delim === "*" && src[i + 1] === "*") {
-        i += 2
-        continue
-      }
-      if (i > from && !/\s/.test(src[i - 1]!)) return i
-    }
-    i++
-  }
-  return -1
-}
-
-function findLinkEnd(src: string, openBracket: number): { label: string; url: string; next: number } | null {
-  let i = openBracket + 1
-  let depth = 1
-  while (i < src.length) {
-    if (src[i] === "`") {
-      let run = 0
-      while (src[i + run] === "`") run++
-      const end = findCodeEnd(src, i + run, run)
-      i = end === -1 ? i + run : end + run
-      continue
-    }
-    if (src[i] === "[") depth++
-    else if (src[i] === "]") {
-      depth--
-      if (depth === 0) break
-    }
-    i++
-  }
-  if (depth !== 0 || src[i + 1] !== "(") return null
-  const label = src.slice(openBracket + 1, i)
-  let j = i + 2
-  let parens = 1
-  while (j < src.length) {
-    const ch = src[j]!
-    if (ch === "\n") return null
-    if (ch === "(") parens++
-    else if (ch === ")") {
-      parens--
-      if (parens === 0) {
-        return { label, url: src.slice(i + 2, j), next: j + 1 }
-      }
-    }
-    j++
-  }
-  return null
-}
-
-/** Render inline Markdown to escaped HTML with safe links and #NNN issue/PR auto-linking. */
-export function renderInline(src: string, opts: { inLink?: boolean } = {}): string {
+function linkifyText(raw: string): string {
+  if (INLINE_HTML_TAG_RE.test(raw)) return Bun.escapeHTML(raw)
   let out = ""
-  let plain = ""
-  const flush = () => {
-    if (plain) {
-      out += escapeHtml(plain)
-      plain = ""
-    }
+  let last = 0
+  for (const m of raw.matchAll(BARE_ISSUE_RE)) {
+    const idx = m.index! + m[1]!.length
+    out += Bun.escapeHTML(raw.slice(last, idx)) + issueLink(m[2]!)
+    last = m.index! + m[0].length
   }
+  return out + Bun.escapeHTML(raw.slice(last))
+}
 
-  let i = 0
-  while (i < src.length) {
-    const ch = src[i]!
+function isBreakingHeading(plain: string): boolean {
+  return /\bbreaking\b/i.test(plain) && !/\b(?:no|non|not|without|zero)[-\s]+breaking\b/i.test(plain)
+}
 
-    // Inline code span (supports multi-backtick fences).
-    if (ch === "`") {
-      let run = 0
-      while (src[i + run] === "`") run++
-      const end = findCodeEnd(src, i + run, run)
-      if (end !== -1) {
-        flush()
-        let code = src.slice(i + run, end)
-        if (code.length >= 2 && code.startsWith(" ") && code.endsWith(" ") && /[^ ]/.test(code)) {
-          code = code.slice(1, -1)
-        }
-        const ref = !opts.inLink ? ISSUE_REF_RE.exec(code.trim()) : null
-        out += ref ? issueLink(ref[1]!) : `<code>${escapeHtml(code)}</code>`
-        i = end + run
-        continue
-      }
-      plain += "`".repeat(run)
-      i += run
-      continue
-    }
-
-    // Markdown link [label](url).
-    if (ch === "[" && !opts.inLink) {
-      const link = findLinkEnd(src, i)
-      if (link) {
-        flush()
-        const labelHtml = renderInline(link.label, { inLink: true })
-        const href = safeHref(link.url)
-        if (href) {
-          const ext = href.startsWith("https://") ? ' target="_blank" rel="noopener"' : ""
-          out += `<a href="${escapeHtml(href)}"${ext}>${labelHtml}</a>`
-        } else {
-          out += labelHtml
-        }
-        i = link.next
-        continue
-      }
-    }
-
-    // Strong **...**.
-    if (ch === "*" && src[i + 1] === "*" && i + 2 < src.length && !/\s/.test(src[i + 2]!)) {
-      const end = findDelimiter(src, i + 2, "**")
-      if (end !== -1) {
-        flush()
-        out += `<strong>${renderInline(src.slice(i + 2, end), opts)}</strong>`
-        i = end + 2
-        continue
-      }
-    }
-
-    // Emphasis *...*.
-    if (ch === "*" && src[i + 1] !== "*" && i + 1 < src.length && !/\s/.test(src[i + 1]!)) {
-      const end = findDelimiter(src, i + 1, "*")
-      if (end !== -1) {
-        flush()
-        out += `<em>${renderInline(src.slice(i + 1, end), opts)}</em>`
-        i = end + 1
-        continue
-      }
-    }
-
-    // Bare #NNN issue or PR reference (GitHub redirects /issues/NNN to /pull/NNN for PRs).
-    if (ch === "#" && !opts.inLink) {
-      const prev = i === 0 ? "" : src[i - 1]!
-      if (i === 0 || /[\s(\[]/.test(prev)) {
-        const m = /^#([1-9]\d{0,6})(?![A-Za-z0-9_])/.exec(src.slice(i))
-        if (m) {
-          flush()
-          out += issueLink(m[1]!)
-          i += m[0].length
-          continue
-        }
-      }
-    }
-
-    plain += ch
-    i++
-  }
-
-  flush()
-  return out
+function cellAlign(meta?: { align?: "left" | "center" | "right" }): string {
+  const align = meta?.align
+  return align === "left" || align === "center" || align === "right" ? ` align="${align}"` : ""
 }
 
 function renderCodeBlock(code: string, langRaw: string): string {
@@ -306,8 +108,8 @@ function renderCodeBlock(code: string, langRaw: string): string {
   let inner: string
   if (lang === "blood") inner = highlightBlood(code)
   else if (lang === "sh" || lang === "bash" || lang === "zsh" || lang === "shell") inner = highlightShell(code)
-  else inner = escapeHtml(code)
-  const attr = lang && /^[a-z0-9_+-]+$/.test(lang) ? ` data-lang="${escapeHtml(lang)}"` : ""
+  else inner = Bun.escapeHTML(code)
+  const attr = lang && /^[a-z0-9_+-]+$/.test(lang) ? ` data-lang="${Bun.escapeHTML(lang)}"` : ""
   return `<pre class="cl-code"><code${attr}>${inner}</code></pre>`
 }
 
@@ -316,121 +118,129 @@ function isBlockStart(line: string): boolean {
     /^(?:```|~~~)/.test(line) ||
     /^#{1,6}\s+/.test(line) ||
     /^>\s?/.test(line) ||
-    /^(?:---+|\*\*\*+|___+)\s*$/.test(line) ||
+    /^(?:---+|[*]{3,}|___+)\s*$/.test(line) ||
     /^[-*]\s+/.test(line) ||
     /^\d+\.\s+/.test(line)
   )
 }
 
-/** Render a subset of GitHub-flavored Markdown safely (raw HTML is always escaped). */
-export function renderMarkdown(markdown: string): string {
-  const lines = markdown.replace(/\r\n/g, "\n").split("\n")
-  const blocks: string[] = []
-  let i = 0
+/**
+ * Render GFM via Bun.markdown.render with raw HTML escaped exactly once.
+ *
+ * Bun.markdown.render invokes `text` bottom-up for leaf runs (including inside
+ * code, codespan, html, link, and image in Bun 1.4.x). Buffering leaf runs into
+ * per-call tokens lets each container choose raw, plain-escaped, or #NNN-linked
+ * output in a single final pass without double-escaping or nested <a> tags, and
+ * stays correct if a newer Bun skips `text` inside code/codespan/html.
+ */
+function renderMarkdownWithMeta(
+  markdown: string,
+  opts: { inline?: boolean; linkRefs?: boolean } = {},
+): { html: string; hasBreaking: boolean } {
+  const linkRefs = opts.linkRefs ?? true
+  const inline = opts.inline ?? false
+  const texts: string[] = []
+  let suffix = "T"
+  while (markdown.includes(`\uE000${suffix}`)) suffix += "T"
+  const open = `\uE000${suffix}`
+  const close = "\uE001"
+  const tokenRe = new RegExp(`${open}([PC]?)(\\d+)${close}`, "g")
 
-  while (i < lines.length) {
-    const line = lines[i]!
-    if (!line.trim()) {
-      i++
-      continue
-    }
+  const toRaw = (s: string): string =>
+    s.replace(tokenRe, (_, kind: string, n: string) => (kind === "C" ? `#${n}` : texts[Number(n)]!))
 
-    // Fenced code block.
-    const fence = /^(```+|~~~+)(.*)$/.exec(line)
-    if (fence) {
-      const marker = fence[1]!
-      const lang = fence[2] ?? ""
-      const char = marker[0]!
-      const closeRe = new RegExp(`^${char === "`" ? "`" : "~"}{${marker.length},}\\s*$`)
-      const body: string[] = []
-      i++
-      while (i < lines.length && !closeRe.test(lines[i]!)) {
-        body.push(lines[i]!)
-        i++
-      }
-      if (i < lines.length) i++
-      blocks.push(renderCodeBlock(body.join("\n"), lang))
-      continue
-    }
+  const disableRefs = (s: string): string =>
+    s.replace(tokenRe, (_, kind: string, n: string) =>
+      kind === "C" ? `<code>#${n}</code>` : `${open}P${n}${close}`,
+    )
 
-    // Horizontal rule.
-    if (/^(?:---+|\*\*\*+|___+)\s*$/.test(line)) {
-      blocks.push("<hr>")
-      i++
-      continue
-    }
-
-    // ATX heading (h1 is page title, h2 is release version, so release sections start at h3).
-    const heading = /^(#{1,6})\s+(.+?)\s*#*$/.exec(line)
-    if (heading) {
-      const level = heading[1]!.length
-      const text = heading[2]!
-      const tag = level <= 2 ? "h3" : "h4"
-      let kind = ""
-      if (/\bbreaking\b/i.test(text)) kind = ' data-kind="breaking"'
-      else if (/\bknown issues?\b/i.test(text)) kind = ' data-kind="known"'
-      blocks.push(`<${tag}${kind}>${renderInline(text)}</${tag}>`)
-      i++
-      continue
-    }
-
-    // Blockquote / GitHub alert.
-    if (/^>\s?/.test(line)) {
-      const quoted: string[] = []
-      while (i < lines.length && /^>\s?/.test(lines[i]!)) {
-        quoted.push(lines[i]!.replace(/^>\s?/, ""))
-        i++
-      }
-      const alert = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$/i.exec(quoted[0] ?? "")
-      if (alert) {
-        const kind = alert[1]!.toLowerCase()
-        const inner = renderMarkdown(quoted.slice(1).join("\n"))
-        blocks.push(`<aside class="cl-callout cl-callout-${kind}"><p class="cl-callout-label">${kind}</p>${inner}</aside>`)
-      } else {
-        blocks.push(`<blockquote>${renderMarkdown(quoted.join("\n"))}</blockquote>`)
-      }
-      continue
-    }
-
-    // Unordered or ordered list.
-    const ul = /^[-*]\s+(.*)$/.exec(line)
-    const ol = !ul ? /^\d+\.\s+(.*)$/.exec(line) : null
-    if (ul || ol) {
-      const ordered = Boolean(ol)
-      const itemRe = ordered ? /^\d+\.\s+(.*)$/ : /^[-*]\s+(.*)$/
-      const items: string[] = []
-      while (i < lines.length) {
-        const cur = lines[i]!
-        const m = itemRe.exec(cur)
-        if (m) {
-          items.push(m[1]!)
-          i++
-          while (i < lines.length) {
-            const next = lines[i]!
-            if (!next.trim() || isBlockStart(next)) break
-            items[items.length - 1] += " " + next.trim()
-            i++
-          }
-          continue
+  let hasBreaking = false
+  const rendered = Bun.markdown.render(
+    markdown,
+    {
+      text: (s) => `${open}${texts.push(s) - 1}${close}`,
+      html: (c) => Bun.escapeHTML(toRaw(c)),
+      code: (c, meta) => `${renderCodeBlock(toRaw(c).replace(/\n$/, ""), meta?.language ?? "")}\n`,
+      codespan: (c) => {
+        const raw = toRaw(c)
+        const ref = linkRefs ? ISSUE_REF_RE.exec(raw.trim()) : null
+        return ref ? `${open}C${ref[1]!}${close}` : `<code>${Bun.escapeHTML(raw)}</code>`
+      },
+      link: (c, meta) => {
+        const label = disableRefs(c)
+        if (!linkRefs) return label
+        const href = safeHref(meta.href)
+        if (!href) return label
+        const title = meta.title ? ` title="${Bun.escapeHTML(meta.title)}"` : ""
+        const ext = href.startsWith("https://") ? ' target="_blank" rel="noopener"' : ""
+        return `<a href="${Bun.escapeHTML(href)}"${title}${ext}>${label}</a>`
+      },
+      // Render alt text only so external images cannot leak requests or violate CSP.
+      image: (c) => disableRefs(c),
+      strong: (c) => `<strong>${c}</strong>`,
+      emphasis: (c) => `<em>${c}</em>`,
+      strikethrough: (c) => `<del>${c}</del>`,
+      paragraph: (c) => (inline ? c : `<p>${c}</p>\n`),
+      // h1 is page title and h2 is release version, so release sections start at h3.
+      heading: (c, { level }) => {
+        const plain = toRaw(c.replace(/<[^>]*>/g, ""))
+        const tag = level <= 2 ? "h3" : "h4"
+        let kind = ""
+        if (isBreakingHeading(plain)) {
+          kind = ' data-kind="breaking"'
+          if (level <= 3) hasBreaking = true
+        } else if (/\bknown issues?\b/i.test(plain)) {
+          kind = ' data-kind="known"'
         }
-        break
-      }
-      const tag = ordered ? "ol" : "ul"
-      blocks.push(`<${tag}>${items.map(item => `<li>${renderInline(item)}</li>`).join("")}</${tag}>`)
-      continue
-    }
+        return `<${tag}${kind}>${c}</${tag}>\n`
+      },
+      blockquote: (c) => {
+        const first = /^<p>([^\n<]*)(\n|<\/p>\n?)/.exec(c)
+        const alert = first ? ALERT_RE.exec(toRaw(first[1]!)) : null
+        if (first && alert) {
+          const kind = alert[1]!.toLowerCase()
+          const rest = c.slice(first[0].length)
+          const inner = (first[2] === "\n" ? `<p>${rest}` : rest).trim()
+          return `<aside class="cl-callout cl-callout-${kind}"><p class="cl-callout-label">${kind}</p>${inner}</aside>\n`
+        }
+        return `<blockquote>${c.trim()}</blockquote>\n`
+      },
+      list: (c, meta) => {
+        const tag = meta.ordered ? "ol" : "ul"
+        const start = meta.ordered && meta.start && meta.start !== 1 ? ` start="${meta.start}"` : ""
+        return `<${tag}${start}>${c}</${tag}>\n`
+      },
+      listItem: (c) => `<li>${c.trim()}</li>`,
+      hr: () => "<hr>\n",
+      table: (c) => `<table>${c}</table>\n`,
+      thead: (c) => `<thead>${c}</thead>`,
+      tbody: (c) => `<tbody>${c}</tbody>`,
+      tr: (c) => `<tr>${c}</tr>`,
+      th: (c, meta) => `<th${cellAlign(meta)}>${c}</th>`,
+      td: (c, meta) => `<td${cellAlign(meta)}>${c}</td>`,
+    },
+    { tables: true, strikethrough: true, tasklists: false },
+  )
 
-    // Paragraph.
-    const para: string[] = [line.trim()]
-    i++
-    while (i < lines.length && lines[i]!.trim() && !isBlockStart(lines[i]!)) {
-      para.push(lines[i]!.trim())
-      i++
-    }
-    blocks.push(`<p>${renderInline(para.join(" "))}</p>`)
-  }
+  const html = rendered
+    .replace(tokenRe, (_, kind: string, n: string) => {
+      if (kind === "C") return linkRefs ? issueLink(n) : `<code>#${n}</code>`
+      const raw = texts[Number(n)]!
+      return linkRefs && kind !== "P" ? linkifyText(raw) : Bun.escapeHTML(raw)
+    })
+    .trim()
 
-  return blocks.join("\n")
+  return { html, hasBreaking }
+}
+
+/** Render inline Markdown to escaped HTML with safe links and #NNN issue/PR auto-linking. */
+export function renderInline(src: string, opts: { inLink?: boolean } = {}): string {
+  return renderMarkdownWithMeta(src, { inline: true, linkRefs: !opts.inLink }).html
+}
+
+/** Render GitHub-flavored Markdown safely (raw HTML is always escaped once). */
+export function renderMarkdown(markdown: string): string {
+  return renderMarkdownWithMeta(markdown).html
 }
 
 function detectPlatforms(assets: ReleaseAsset[]): string[] {
@@ -441,6 +251,28 @@ function detectPlatforms(assets: ReleaseAsset[]): string[] {
   if (names.some(n => n.includes("linux-arm64"))) found.push("Linux arm64")
   if (names.some(n => n.includes("windows-x86_64"))) found.push("Windows x86-64")
   return found
+}
+
+function findLastFooterSeparator(text: string): number {
+  let fenceChar = ""
+  let fenceLen = 0
+  let lastSep = -1
+  let pos = 0
+  for (const line of text.split("\n")) {
+    if (fenceChar) {
+      if (new RegExp(`^ {0,3}${fenceChar}{${fenceLen},}\\s*$`).test(line)) fenceChar = ""
+    } else {
+      const open = /^ {0,3}(`{3,}|~{3,})/.exec(line)
+      if (open) {
+        fenceChar = open[1]![0]!
+        fenceLen = open[1]!.length
+      } else if (line === "---" && pos > 0 && pos + 3 < text.length) {
+        lastSep = pos - 1
+      }
+    }
+    pos += line.length + 1
+  }
+  return lastSep
 }
 
 function parseArchiveFooter(tag: string, footer: string): {
@@ -468,7 +300,7 @@ function parseArchiveFooter(tag: string, footer: string): {
       continue
     }
     if (inAssets) {
-      const m = /^-\s+`([^`]+)`\s+\((?:([^)]*?);\s*)?SHA-256\s+`([0-9a-f]{64})`\)\s*$/.exec(line)
+      const m = /^-\s+`([^`]+)`\s+\((?:(.+?);\s*)?SHA-256\s+`([0-9a-f]{64})`\)\s*$/.exec(line)
       if (m) {
         const name = m[1]!
         const note = m[2]?.trim() || undefined
@@ -486,7 +318,7 @@ function parseArchiveFooter(tag: string, footer: string): {
 
   return {
     commitSha,
-    workflowUrl: workflowUrl && workflowUrl.startsWith("https://") ? workflowUrl : null,
+    workflowUrl: workflowUrl && workflowUrl.startsWith(WORKFLOW_RUN_PREFIX) ? workflowUrl : null,
     assets,
     assetsNoteHtml: notes.length ? renderMarkdown(notes.join("\n\n")) : "",
   }
@@ -509,7 +341,7 @@ export function parseRelease(tag: string, rawMarkdown: string): Release {
   let workflowUrl: string | null = null
   let assets: ReleaseAsset[] = []
   let assetsNoteHtml = ""
-  const sep = text.lastIndexOf("\n---\n")
+  const sep = findLastFooterSeparator(text)
   if (sep !== -1) {
     const parsed = parseArchiveFooter(tag, text.slice(sep + 5))
     if (parsed) {
@@ -535,8 +367,7 @@ export function parseRelease(tag: string, rawMarkdown: string): Release {
     text = lines.slice(i).join("\n").trim()
   }
 
-  const hasBreaking = /^#{1,3}\s+.*\bbreaking\b/im.test(text)
-  const bodyHtml = renderMarkdown(text)
+  const { html: bodyHtml, hasBreaking } = renderMarkdownWithMeta(text)
 
   return {
     tag,
@@ -580,35 +411,39 @@ export async function loadReleases(releasesDir: string): Promise<Release[]> {
 }
 
 function renderAssets(release: Release): string {
-  if (release.assets.length === 0) return ""
+  if (release.assets.length === 0 && !release.workflowUrl && !release.assetsNoteHtml) return ""
   const rows = release.assets.map(asset => {
     const nameHtml = asset.downloadUrl
-      ? `<a class="cl-asset-name" href="${escapeHtml(asset.downloadUrl)}" target="_blank" rel="noopener">${escapeHtml(asset.name)}</a>`
-      : `<span class="cl-asset-name">${escapeHtml(asset.name)}</span>`
-    const noteHtml = asset.note ? `<span class="cl-asset-note">${escapeHtml(asset.note)}</span>` : ""
-    return `<li class="cl-asset-row"><div class="cl-asset-file">${nameHtml}${noteHtml}</div><code class="cl-asset-sha" title="SHA-256">${escapeHtml(asset.sha256)}</code></li>`
+      ? `<a class="cl-asset-name" href="${Bun.escapeHTML(asset.downloadUrl)}" target="_blank" rel="noopener">${Bun.escapeHTML(asset.name)}</a>`
+      : `<span class="cl-asset-name">${Bun.escapeHTML(asset.name)}</span>`
+    const noteHtml = asset.note ? `<span class="cl-asset-note">${Bun.escapeHTML(asset.note)}</span>` : ""
+    return `<li class="cl-asset-row"><div class="cl-asset-file">${nameHtml}${noteHtml}</div><code class="cl-asset-sha" title="SHA-256">${Bun.escapeHTML(asset.sha256)}</code></li>`
   }).join("\n")
 
-  const provenance = release.commitSha
-    ? `<p class="cl-assets-prov">built from <a href="${REPO_URL}/commit/${release.commitSha}" target="_blank" rel="noopener"><code>${release.commitSha.slice(0, 12)}</code></a>${
-        release.workflowUrl ? ` · <a href="${escapeHtml(release.workflowUrl)}" target="_blank" rel="noopener">workflow run${OUT_ARROW}</a>` : ""
-      }</p>`
-    : ""
+  const provParts: string[] = []
+  if (release.commitSha) {
+    const shaEsc = Bun.escapeHTML(release.commitSha)
+    const shortEsc = Bun.escapeHTML(release.commitSha.slice(0, 12))
+    provParts.push(`built from <a href="${REPO_URL}/commit/${shaEsc}" target="_blank" rel="noopener"><code>${shortEsc}</code></a>`)
+  }
+  if (release.workflowUrl) {
+    provParts.push(`<a href="${Bun.escapeHTML(release.workflowUrl)}" target="_blank" rel="noopener">workflow run${OUT_ARROW}</a>`)
+  }
+  const provenance = provParts.length ? `<p class="cl-assets-prov">${provParts.join(" · ")}</p>` : ""
+  const listHtml = release.assets.length ? `<ul class="cl-asset-list">\n      ${rows}\n    </ul>` : ""
 
   return `<details class="cl-assets">
   <summary><span>assets &amp; sha-256 checksums</span><span class="cl-count">${release.assets.length}</span></summary>
   <div class="cl-assets-body">
     ${provenance}
-    <ul class="cl-asset-list">
-      ${rows}
-    </ul>
+    ${listHtml}
     ${release.assetsNoteHtml ? `<div class="cl-assets-note">${release.assetsNoteHtml}</div>` : ""}
   </div>
 </details>`
 }
 
 function renderRelease(release: Release, isLatest: boolean, prevTag: string | null): string {
-  const tagEsc = escapeHtml(release.tag)
+  const tagEsc = Bun.escapeHTML(release.tag)
   const releaseUrl = `${REPO_URL}/releases/tag/${encodeURIComponent(release.tag)}`
   const links: string[] = [
     `<a href="${releaseUrl}" target="_blank" rel="noopener">release${OUT_ARROW}</a>`,
@@ -625,10 +460,10 @@ function renderRelease(release: Release, isLatest: boolean, prevTag: string | nu
   }
 
   const commitHtml = release.commitSha
-    ? `<p class="cl-commit">commit <a href="${REPO_URL}/commit/${release.commitSha}" target="_blank" rel="noopener">${release.commitSha.slice(0, 7)}</a></p>`
+    ? `<p class="cl-commit">commit <a href="${REPO_URL}/commit/${Bun.escapeHTML(release.commitSha)}" target="_blank" rel="noopener">${Bun.escapeHTML(release.commitSha.slice(0, 7))}</a></p>`
     : ""
   const platformsHtml = release.platforms.length
-    ? `<p class="cl-platforms">${release.platforms.map(escapeHtml).join(" · ")}</p>`
+    ? `<p class="cl-platforms">${release.platforms.map(p => Bun.escapeHTML(p)).join(" · ")}</p>`
     : ""
   const badges: string[] = []
   if (isLatest) badges.push('<span class="cl-stamp">latest</span>')
@@ -666,7 +501,7 @@ export function renderChangelogPage(
   const countLabel = `${releases.length} ${releases.length === 1 ? "release" : "releases"}`
   const description = `Release notes, breaking changes, and SHA-256 checksums for the Blood compiler. Latest release: ${latest.tag}.`
   const jumpLinks = releases
-    .map((r, i) => `<a href="#${escapeHtml(r.tag)}"${i === 0 ? ' data-latest=""' : ""}>${escapeHtml(r.tag)}</a>`)
+    .map((r, i) => `<a href="#${Bun.escapeHTML(r.tag)}"${i === 0 ? ' data-latest=""' : ""}>${Bun.escapeHTML(r.tag)}</a>`)
     .join("")
   const articles = releases
     .map((r, i) => renderRelease(r, i === 0, releases[i + 1]?.tag ?? null))
@@ -678,7 +513,7 @@ export function renderChangelogPage(
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Changelog - Blood</title>
-<meta name="description" content="${escapeHtml(description)}">
+<meta name="description" content="${Bun.escapeHTML(description)}">
 <meta name="theme-color" content="#090909">
 <link rel="canonical" href="${SITE_URL}/changelog">
 <link rel="alternate" type="text/plain" href="./llms.txt">
@@ -686,7 +521,7 @@ export function renderChangelogPage(
 <meta property="og:site_name" content="Blood">
 <meta property="og:url" content="${SITE_URL}/changelog">
 <meta property="og:title" content="Changelog - Blood">
-<meta property="og:description" content="${escapeHtml(description)}">
+<meta property="og:description" content="${Bun.escapeHTML(description)}">
 <meta property="og:image" content="${SITE_URL}/card.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
@@ -698,7 +533,7 @@ export function renderChangelogPage(
 <link rel="preload" href="./fonts/openmono-brand-700.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="./fonts/openmono-cond-500.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="./fonts/anton.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="${escapeHtml(opts.cssHref)}">
+<link rel="stylesheet" href="${Bun.escapeHTML(opts.cssHref)}">
 </head>
 <body>
 <div class="cl-root">
@@ -738,7 +573,7 @@ export function renderChangelogPage(
         <div class="cl-masthead">
           <div class="cl-title-row">
             <h1>changelog</h1>
-            <p class="cl-meta-line"><span>${escapeHtml(countLabel)}</span><span>latest <a href="#${escapeHtml(latest.tag)}">${escapeHtml(latest.tag)}</a></span></p>
+            <p class="cl-meta-line"><span>${Bun.escapeHTML(countLabel)}</span><span>latest <a href="#${Bun.escapeHTML(latest.tag)}">${Bun.escapeHTML(latest.tag)}</a></span></p>
           </div>
           <p class="cl-intro">
             Compiler releases, breaking changes, and SHA-256 checksums.
@@ -784,7 +619,7 @@ export function renderChangelogPage(
     </footer>
   </div>
 </div>
-<script type="module" src="${escapeHtml(opts.jsHref)}"></script>
+<script type="module" src="${Bun.escapeHTML(opts.jsHref)}"></script>
 </body>
 </html>
 `

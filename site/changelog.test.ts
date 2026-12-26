@@ -17,15 +17,20 @@ const RELEASES_DIR = resolve(import.meta.dir, "../releases")
 const DIST_ASSETS = resolve(import.meta.dir, "./dist/assets")
 
 describe("semver sorting", () => {
-  test("orders releases descending with stable ahead of prerelease", () => {
+  test("orders releases descending with stable ahead of prerelease and build metadata", () => {
     const input = [
+      "v0.0.2+build",
       "v0.0.9",
+      "v0.0.10",
       "v0.0.20",
       "v0.0.19",
       "v0.0.21-rc.2",
       "v0.0.21",
       "v0.0.21-rc.10",
       "v0.0.21-alpha.1",
+      "v0.0.23",
+      "v0.0.24-rc.1",
+      "v0.0.24",
       "v0.1.0",
       "v1.0.0",
       "v0.0.100",
@@ -34,14 +39,20 @@ describe("semver sorting", () => {
       "v1.0.0",
       "v0.1.0",
       "v0.0.100",
+      "v0.0.24",
+      "v0.0.24-rc.1",
+      "v0.0.23",
       "v0.0.21",
       "v0.0.21-rc.10",
       "v0.0.21-rc.2",
       "v0.0.21-alpha.1",
       "v0.0.20",
       "v0.0.19",
+      "v0.0.10",
       "v0.0.9",
+      "v0.0.2+build",
     ])
+    expect(() => compareSemverDesc("not-a-semver", "v0.0.1")).not.toThrow()
   })
 })
 
@@ -68,7 +79,7 @@ describe("loadReleases", () => {
     }
   })
 
-  test("loads every published release in repo releases/ including v0.0.19, v0.0.20, v0.0.21", async () => {
+  test("loads every published release in repo releases/ including v0.0.19..v0.0.23", async () => {
     const files = (await readdir(RELEASES_DIR, { withFileTypes: true }))
       .filter(e => e.isFile() && /^v\d+\.\d+\.\d+.*\.md$/.test(e.name))
       .map(e => e.name.slice(0, -3))
@@ -76,9 +87,9 @@ describe("loadReleases", () => {
 
     const releases = await loadReleases(RELEASES_DIR)
     expect(releases.map(r => r.tag)).toEqual(files)
-    expect(files).toContain("v0.0.19")
-    expect(files).toContain("v0.0.20")
-    expect(files).toContain("v0.0.21")
+    for (const tag of ["v0.0.19", "v0.0.20", "v0.0.21", "v0.0.22", "v0.0.23"]) {
+      expect(files).toContain(tag)
+    }
 
     const v21 = releases.find(r => r.tag === "v0.0.21")!
     expect(v21.hasBreaking).toBe(true)
@@ -90,7 +101,7 @@ describe("loadReleases", () => {
 })
 
 describe("markdown safety and rendering", () => {
-  test("allows only https, single-slash root-relative, and fragment hrefs", () => {
+  test("allows only credential-free https, single-slash root-relative, and fragment hrefs", () => {
     expect(safeHref("https://github.com/anomalyco/blood")).toBe("https://github.com/anomalyco/blood")
     expect(safeHref("/changelog")).toBe("/changelog")
     expect(safeHref("#v0.0.21")).toBe("#v0.0.21")
@@ -100,12 +111,24 @@ describe("markdown safety and rendering", () => {
     expect(safeHref("http://example.com")).toBeNull()
     expect(safeHref("//evil.example/x")).toBeNull()
     expect(safeHref("/\\evil.example/x")).toBeNull()
+    expect(safeHref("https:///evil.example/x")).toBeNull()
+    expect(safeHref("https://user:pass@example.com/")).toBeNull()
+    expect(safeHref("https://user@example.com/")).toBeNull()
+    expect(safeHref("https://:pass@example.com/")).toBeNull()
     expect(safeHref("https://example.com/\nfoo")).toBeNull()
   })
 
-  test("escapes raw HTML and strips unsafe link schemes", () => {
+  test("escapes inline and block raw HTML exactly once, blocks images, and strips unsafe links", () => {
     const md = [
       "<script>alert('xss')</script> and <img src=x onerror=alert(1)>",
+      "",
+      "<div>hi & <b>#55</b></div>",
+      "",
+      "<script>",
+      "alert(1)",
+      "</script>",
+      "",
+      "inline <span>ok</span> and a < b & c and ![alt](https://evil.example/x.png)",
       "",
       "[click](javascript:alert(1)) and [ok](https://example.com/a?b=1&c=2)",
       "",
@@ -116,21 +139,69 @@ describe("markdown safety and rendering", () => {
     const html = renderMarkdown(md)
     expect(html).not.toContain("<script>")
     expect(html).not.toContain("<img ")
+    expect(html).not.toContain("<div>")
+    expect(html).not.toContain("<span>")
     expect(html).not.toContain("javascript:")
-    expect(html).toContain("&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;")
+    expect(html).not.toContain("evil.example")
+    expect(html).not.toContain("&amp;lt;")
+    expect(html).not.toContain("&amp;amp;")
+    expect(html).not.toContain("/issues/55")
+    expect(html).toContain("&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;")
+    expect(html).toContain("&lt;div&gt;hi &amp; &lt;b&gt;#55&lt;/b&gt;&lt;/div&gt;")
+    expect(html).toContain("&lt;script&gt;\nalert(1)\n&lt;/script&gt;")
+    expect(html).toContain("inline &lt;span&gt;ok&lt;/span&gt; and a &lt; b &amp; c and alt")
     expect(html).toContain('href="https://example.com/a?b=1&amp;c=2"')
     expect(html).toContain('class="tk-k"')
+    expect(html).toContain('class="tk-s"')
     expect(html).toContain("&lt;script&gt;")
   })
 
-  test("auto-links #NNN refs in prose and standalone code spans without corrupting code or links", () => {
-    const html = renderInline("Fixed (`#2678`), #42, `r#test`, `foo #99`, and [see #7](https://example.com).")
+  test("auto-links #NNN refs in prose and standalone code spans without nesting or corrupting code", () => {
+    const html = renderInline(
+      "Fixed (`#2678`), #42, `r#test`, `foo #99`, [see #7](https://example.com), [#123](https://example.com), and [`#456`](https://example.com).",
+    )
     expect(html).toContain('href="https://github.com/anomalyco/blood/issues/2678"')
     expect(html).toContain('href="https://github.com/anomalyco/blood/issues/42"')
     expect(html).toContain("<code>r#test</code>")
     expect(html).toContain("<code>foo #99</code>")
     expect(html).not.toContain("/issues/99")
     expect(html).not.toContain("/issues/7")
+    expect(html).not.toContain("/issues/123")
+    expect(html).not.toContain("/issues/456")
+    expect(html).toContain("><code>#456</code></a>")
+    expect(html).not.toMatch(/<a\b[^>]*>(?:(?!<\/a>)[\s\S])*<a\b/)
+  })
+
+  test("renders standard GFM constructs in linear time", () => {
+    const md = [
+      "## C#",
+      "",
+      "***both***, *see [a](https://example.com/x*y)*, 2*3 and 4*5, _italic_, \\*, ~~old~~, [x](https://example.com \"title\")",
+      "",
+      "| col | val |",
+      "| :--- | ---: |",
+      "| a | 1 |",
+      "",
+      "- outer",
+      "  - inner",
+      "  ```sh",
+      "  echo hi",
+      "  ```",
+    ].join("\n")
+    const html = renderMarkdown(md)
+    expect(html).toContain("<h3>C#</h3>")
+    expect(html).toContain("<em><strong>both</strong></em>")
+    expect(html).toContain('<em>see <a href="https://example.com/x*y"')
+    expect(html).toContain("2<em>3 and 4</em>5")
+    expect(html).toContain("<em>italic</em>, *, <del>old</del>")
+    expect(html).toContain('<a href="https://example.com/" title="title"')
+    expect(html).toContain("<table><thead><tr><th align=\"left\">col</th><th align=\"right\">val</th></tr></thead>")
+    expect(html).toContain("<ul><li>outer<ul><li>inner</li></ul>")
+    expect(html).toContain('<pre class="cl-code"><code data-lang="sh">')
+
+    const t0 = performance.now()
+    renderMarkdown("*a ".repeat(5000))
+    expect(performance.now() - t0).toBeLessThan(500)
   })
 
   test("parses GitHub warning alerts and preserves bold with nested code and refs", () => {
@@ -156,15 +227,85 @@ describe("markdown safety and rendering", () => {
     expect(rel.bodyHtml).toContain("<strong><code>std.sync.Mutex.with_try</code> removed (")
     expect(rel.bodyHtml).toContain('href="https://github.com/anomalyco/blood/issues/2038"')
   })
+
+  test("ignores negated/fenced breaking headings, fenced ---, unsafe asset names, and foreign workflow URLs", () => {
+    const sha = "a".repeat(40)
+    const digest = "b".repeat(64)
+    const rel = parseRelease(
+      "v0.0.98",
+      [
+        "# Blood 0.0.98",
+        "",
+        "Lead.",
+        "",
+        "## No breaking changes",
+        "",
+        "```md",
+        "## Breaking changes",
+        "---",
+        `Blood \`0.0.98\` compiler release archives built from \`${sha}\`.`,
+        "```",
+        "",
+        "---",
+        "",
+        `Blood \`0.0.98\` compiler release archives built from \`${sha}\` ([workflow run](https://evil.example/actions/runs/1)).`,
+        "",
+        "### Assets",
+        `- \`blood.zip\` (experimental (0.x); SHA-256 \`${digest}\`)`,
+        `- \`..\` (SHA-256 \`${digest}\`)`,
+        `- \`.\` (SHA-256 \`${digest}\`)`,
+      ].join("\n"),
+    )
+    expect(rel.hasBreaking).toBe(false)
+    expect(rel.bodyHtml).not.toContain('data-kind="breaking"')
+    expect(rel.workflowUrl).toBeNull()
+    expect(rel.assets.map(a => a.name)).toEqual(["blood.zip", "..", "."])
+    expect(rel.assets[0]!.note).toBe("experimental (0.x)")
+    expect(rel.assets[0]!.downloadUrl).toContain("/releases/download/v0.0.98/blood.zip")
+    expect(rel.assets[1]!.downloadUrl).toBeNull()
+    expect(rel.assets[2]!.downloadUrl).toBeNull()
+
+    const fencedOnly = parseRelease(
+      "v0.0.96",
+      [
+        "# Blood 0.0.96",
+        "",
+        "Lead.",
+        "",
+        "```md",
+        "---",
+        `Blood \`0.0.96\` compiler release archives built from \`${sha}\`.`,
+        "```",
+      ].join("\n"),
+    )
+    expect(fencedOnly.commitSha).toBeNull()
+    expect(fencedOnly.bodyHtml).toContain("compiler release archives built from")
+
+    const noAssets = parseRelease(
+      "v0.0.97",
+      [
+        "# Blood 0.0.97",
+        "",
+        "Lead.",
+        "",
+        "---",
+        "",
+        `Blood \`0.0.97\` compiler release archives built from \`${sha}\` ([workflow run](https://github.com/anomalyco/blood/actions/runs/42)).`,
+        "",
+        "Source-only tag.",
+      ].join("\n"),
+    )
+    const page = renderChangelogPage([noAssets], { cssHref: "./changelog.css", jsHref: "./changelog.js" })
+    expect(page).toContain("https://github.com/anomalyco/blood/actions/runs/42")
+    expect(page).toContain("Source-only tag.")
+    expect(page).not.toContain('class="cl-asset-list"')
+  })
 })
 
 describe("built output and CSP compliance", () => {
   test("changelog.html renders every release with no inline scripts or event handlers", async () => {
     const releases = await loadReleases(RELEASES_DIR)
-    const builtFile = Bun.file(join(DIST_ASSETS, "changelog.html"))
-    const html = (await builtFile.exists())
-      ? await builtFile.text()
-      : renderChangelogPage(releases, { cssHref: "./changelog.css", jsHref: "./changelog.js" })
+    const html = await Bun.file(join(DIST_ASSETS, "changelog.html")).text()
 
     for (const r of releases) {
       expect(html).toContain(`id="${r.tag}"`)
@@ -180,14 +321,13 @@ describe("built output and CSP compliance", () => {
       expect(attrs).toMatch(/\bsrc="\.\/changelog\.js(\?v=[a-z0-9]+)?"/)
       expect(body!.trim()).toBe("")
     }
-    // No inline event handler attributes.
+    // No inline event handler attributes or nested anchors.
     expect(html).not.toMatch(/<[a-z][^>]*\son[a-z]+\s*=/i)
+    expect(html).not.toMatch(/<a\b[^>]*>(?:(?!<\/a>)[\s\S])*<a\b/)
   })
 
   test("built index.html and changelog.html contain zero dead per-tool links", async () => {
-    const indexFile = Bun.file(join(DIST_ASSETS, "index.html"))
-    if (!(await indexFile.exists())) return
-    const indexHtml = await indexFile.text()
+    const indexHtml = await Bun.file(join(DIST_ASSETS, "index.html")).text()
     const changelogHtml = await Bun.file(join(DIST_ASSETS, "changelog.html")).text()
     const homeJs = await Bun.file(join(DIST_ASSETS, "Home.js")).text()
 

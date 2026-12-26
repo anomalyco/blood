@@ -214,7 +214,7 @@ function SheetCorner({ homeHref }: { homeHref?: string }) {
           </svg>
         </a>
       )}
-      <a className="bs-corner-btn bs-tools-trigger" href="./changelog">changelog</a>
+      <a className="bs-corner-btn bs-corner-link" href="./changelog">changelog</a>
       <span className="bs-corner-rule" aria-hidden="true" />
       <button
         type="button"
