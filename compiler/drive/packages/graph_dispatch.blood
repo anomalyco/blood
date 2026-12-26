@@ -442,6 +442,178 @@ priv fn pkg_fetch_locked_with(cache: str, root: blood.drive_core.PackageManifest
     }
 }
 
+/// Whether checkout discovery may fetch strictly missing `package.lock` entries on a miss.
+@derive(Copy, Eq)
+priv enum PkgAutoFetch { Off, MissingLocked }
+
+/// On-disk state of one cached provenance receipt when deciding whether to auto-fetch.
+@derive(Copy, Eq)
+priv enum PkgReceiptState { Valid, Missing, Invalid }
+
+/// Effective offline setting combining a CLI `--offline` switch with `BLOOD_OFFLINE`.
+priv fn pkg_offline_effective(offline_flag: bool) -> bool needs { std.os.Libc } {
+    offline_flag || blood.drive_core.env_switch_on(blood.drive_core.env_text(blood.drive_core.TOOLCHAIN_OFFLINE_ENV))
+}
+
+/// Auto-fetch policy for `inv`. Restricted to direct `check`, `build` (including workspace
+/// `blood run`, which forwards `verb: "build"`), and `test` invocations so synthetic
+/// `Command.Check` wrappers (such as `blood lint`) never trigger fetches.
+priv fn pkg_auto_fetch_policy(inv: CliInvocation, store_frozen: bool) -> PkgAutoFetch needs { std.os.Libc } {
+    let verb_ok = match inv.cmd {
+        .Check { .. } => inv.verb == "check",
+        .Build { .. } => inv.verb == "build",
+        .Test { .. } => inv.verb == "test",
+        _ => false,
+    }
+    if !verb_ok || inv.frozen || inv.read_only_store || store_frozen || pkg_offline_effective(inv.offline) {
+        return .Off
+    }
+    .MissingLocked
+}
+
+priv fn pkg_path_absent(path: str) -> bool needs { std.os.Libc } {
+    let st = std.sys.zero_stat()
+    std.os.lstat_code(path, mut st) == std.os.ENOENT
+}
+
+priv fn pkg_receipt_state(path: str, expected: str) -> PkgReceiptState needs { std.os.Libc } {
+    if pkg_path_absent(path) { .Missing }
+    else if pkg_receipt_matches(path, expected) { .Valid }
+    else { .Invalid }
+}
+
+priv fn pkg_ws_receipt_state(
+    cache: str,
+    parent: blood.drive_core.LockedDep,
+    dep_name: str,
+    want_path: Option<str>,
+) -> PkgReceiptState needs { std.os.Libc } {
+    match pkg_recorded_workspace_sibling_status(cache, parent, dep_name) {
+        .Member { path } => if want_path is .Some(w) && path != w { .Invalid } else { .Valid },
+        .MissingReceipt => {
+            let eff = pkg_ws_effective_sha(parent.rev, parent.commit)
+            let (mp, _) = pkg_ws_member_receipt(cache, parent.url, eff, dep_name)
+            let (ap, _) = pkg_ws_absent_receipt(cache, parent.url, eff)
+            if pkg_path_absent(mp) && pkg_path_absent(ap) { .Missing } else { .Invalid }
+        }
+        .Absent | .MissingCommit | .InvalidEdge => .Invalid,
+    }
+}
+
+priv fn pkg_fold_receipt_state(state: PkgReceiptState, mut missing: bool) -> bool {
+    match state {
+        .Valid => true,
+        .Missing => { missing = true; true }
+        .Invalid => false,
+    }
+}
+
+/// True only when every locked entry passes pin and source checks, every already-present receipt
+/// and cached tree verifies, and at least one required tree or receipt is strictly absent
+/// (`ENOENT`). Corrupt receipts, hash mismatches, invalid pins, and authority-only refusals return
+/// `false` so discovery keeps its original error without touching the network.
+priv fn pkg_locked_deps_need_fetch(
+    cache: str,
+    root: blood.drive_core.PackageManifest,
+    lock: blood.drive_core.PackageLock,
+) -> bool needs { std.os.Libc } {
+    let prod_root = blood.drive_core.pkg_root_for(root, false)
+    let test_root = blood.drive_core.pkg_root_for(root, true)
+    let any_missing = false
+    let present: Vec<(u64, str)> = []
+    for i in 0u64..lock.deps.len() {
+        let d = lock.deps[i]
+        let receipt_root = if d.test_only { test_root } else { prod_root }
+        let is_direct = pkg_direct(receipt_root, d)
+        if !blood.drive_core.pkg_pin_hash_ok(d.hash) { return false }
+        if (try pkg_source_check(d)) is .Err(_) { return false }
+        if (try pkg_commit_pin_check(d)) is .Err(_) { return false }
+        if d.ref == "refs/heads/HEAD" { return false }
+        if d.ref != "" && !blood.drive_core.pkg_commit_sha_ok(d.rev) { return false }
+        if (try pkg_checkout_allow_file(d, is_direct, "")) is .Err(_) { return false }
+        let dep_missing = false
+        for e in receipt_root.deps {
+            if e.name == d.name && e.source is blood.drive_core.DepSource.Blood {
+                if !pkg_is_official_url(d.url) { return false }
+                let st = pkg_ws_receipt_state(cache, d, d.name, .Some(d.path.clone()))
+                if !pkg_fold_receipt_state(st, mut dep_missing) { return false }
+                break
+            }
+        }
+        let (rpath, rval) = pkg_fetch_git_receipt(cache, d)
+        if !pkg_fold_receipt_state(pkg_receipt_state(rpath, rval), mut dep_missing) { return false }
+        if pkg_fetch_git_commit_receipt(cache, d, d.commit) is .Some((cpath, cval)) {
+            if !pkg_fold_receipt_state(pkg_receipt_state(cpath, cval), mut dep_missing) { return false }
+        }
+        if pkg_official_tag_needs_check(d) {
+            if d.ref.len() <= 10u64 || !blood.drive_core.pkg_git_ref_name_ok(d.ref[10u64..d.ref.len()]) {
+                return false
+            }
+            let (tpath, tval) = pkg_official_tag_receipt(cache, d.url, d.ref, d.rev)
+            if !pkg_fold_receipt_state(pkg_receipt_state(tpath, tval), mut dep_missing) { return false }
+        }
+        let tree_dir = "$cache/${d.hash[7..d.hash.len()]}"
+        if pkg_path_absent(tree_dir) {
+            dep_missing = true
+        } else {
+            if (try pkg_cached(cache, d.hash)) is .Err(_) { return false }
+            if !dep_missing { present.push((i, tree_dir)) }
+        }
+        if dep_missing { any_missing = true }
+    }
+    if present.len() != 0u64 {
+        let lock_idx = pkg_lock_index(lock)
+        for (i, dir) in present {
+            let d = lock.deps[i]
+            let .Ok(manifest) = (try pkg_read("$dir/package.blood")) else { return false }
+            if manifest.name != d.name || (d.version != "" && d.version != manifest.version) {
+                return false
+            }
+            for child in manifest.deps {
+                if child.source is blood.drive_core.DepSource.Workspace {
+                    if !lock_idx.contains(child.name) { return false }
+                    let st = pkg_ws_receipt_state(cache, d, child.name, .None)
+                    if !pkg_fold_receipt_state(st, mut any_missing) { return false }
+                } else if child.source is blood.drive_core.DepSource.Blood {
+                    let .Some(hi) = lock_idx.get_cloned(child.name) else { return false }
+                    let held = lock.deps[hi]
+                    if !pkg_is_official_url(held.url) { return false }
+                    let st = pkg_ws_receipt_state(cache, held, held.name, .Some(held.path.clone()))
+                    if !pkg_fold_receipt_state(st, mut any_missing) { return false }
+                }
+            }
+        }
+    }
+    any_missing
+}
+
+/// Fetch strictly missing entries of `root_dir/package.lock` via [[pkg_fetch_locked_with]],
+/// returning `.Ok(true)` when a fetch ran so the caller can retry discovery, `.Ok(false)` when
+/// nothing should be fetched (preserving the caller's original discovery refusal), or `.Err(why)`
+/// when fetching or opening a writable package cache fails. Never modifies `package.lock`.
+priv fn pkg_auto_fetch_missing_locked(root_dir: str) -> Result<bool, str> needs { std.os.Libc } {
+    if std.os.target() is .Wasm { return .Ok(false) }
+    let clean_root = pkg_cli_clean_root(root_dir)
+    let lock_path = pkg_cli_join(clean_root, "package.lock")
+    if pkg_path_absent(lock_path) { return .Ok(false) }
+    let .Ok(ws) = (provide { blood.drive_core.SystemManifestWorkspaceReader } {
+        try blood.drive_core.manifest_workspace_snapshot_with(clean_root, "", .None)
+    }) else { return .Ok(false) }
+    let .Ok(lock) = (try pkg_read_lock(lock_path, ws.grant)) else { return .Ok(false) }
+    if lock.deps.is_empty() { return .Ok(false) }
+    if (try blood.drive_core.pkg_locked_names_ok(lock)) is .Err(_) { return .Ok(false) }
+    let .Ok(ro_cache) = (try pkg_cache_root_for_op(clean_root, .ReadOnly)) else { return .Ok(false) }
+    if !pkg_locked_deps_need_fetch(ro_cache, ws.grant, lock) { return .Ok(false) }
+    let rw_cache = match (try pkg_cache_root_for_op(clean_root, .ReadWrite)) {
+        .Ok(c) => c,
+        .Err(PkgFault { why }) => return .Err(why),
+    }
+    match (try pkg_fetch_locked_with(rw_cache, ws.grant, lock, false)) {
+        .Ok(_) => .Ok(true),
+        .Err(PkgFault { why }) => .Err(why),
+    }
+}
+
 priv fn pkg_dep_ffi_summary(lock: blood.drive_core.PackageLock, found: Vec<blood.drive_core.PkgFound>, index: u64) -> str {
     if index >= found.len() { return "" }
     if found[index].manifest.ffi is .Some(ffi) {
@@ -736,7 +908,7 @@ priv fn pkg_lock_authority_why(
 }
 
 priv fn exec_pkg_in_with_opts(root_dir: str, req: PkgRequest, frozen: bool, offline_flag: bool, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
-    let offline = offline_flag || blood.drive_core.env_switch_on(blood.drive_core.env_text(blood.drive_core.TOOLCHAIN_OFFLINE_ENV))
+    let offline = pkg_offline_effective(offline_flag)
     if !(req is (PkgRequest.Lock | PkgRequest.Fetch)) {
         return exec_pkg_cli_from(root_dir, req, frozen, offline, fmt)
     }
@@ -851,7 +1023,7 @@ priv fn exec_pkg_from_with(start_dir: str, req: PkgRequest, frozen: bool, fmt: b
 }
 
 priv fn exec_pkg_from_with_opts(start_dir: str, req: PkgRequest, frozen: bool, offline_flag: bool, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
-    let offline = offline_flag || blood.drive_core.env_switch_on(blood.drive_core.env_text(blood.drive_core.TOOLCHAIN_OFFLINE_ENV))
+    let offline = pkg_offline_effective(offline_flag)
     if !(req is (PkgRequest.Lock | PkgRequest.Fetch)) {
         return exec_pkg_cli_from(start_dir, req, frozen, offline, fmt)
     }
