@@ -3362,6 +3362,27 @@ static bool test_shell_polish(void) {
     return ok;
 }
 
+static bool test_open_title_255(void) {
+    uint8_t title[UI_WIN_TITLE_CAP - 1];
+    wchar_t want[UI_WIN_TITLE_CAP];
+    for (size_t i = 0u; i < sizeof(title); i++) {
+        title[i] = (uint8_t)('A' + (i % 26u));
+        want[i] = (wchar_t)title[i];
+    }
+    want[UI_WIN_TITLE_CAP - 1] = L'\0';
+    uint64_t h = blood_ui_open(
+        160uLL, 100uLL, title, (uint64_t)sizeof(title),
+        UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN
+    );
+    HWND hw = h ? (HWND)ui_win_hwnd_for_host(h) : NULL;
+    wchar_t got[UI_WIN_TITLE_CAP + 4] = { 0 };
+    bool ok = hw && GetWindowTextW(hw, got, (int)(sizeof(got) / sizeof(got[0]))) == UI_WIN_TITLE_CAP - 1
+           && wcscmp(got, want) == 0;
+    if (h) (void)blood_ui_close(h);
+    printf("smoke_shell_win[title255]: ok=%d -> %s\n", ok, ok ? "ok" : "FAILED");
+    return ok;
+}
+
 int main(void) {
     g_pre_open_appear_n = blood_win_system_appearance(g_pre_open_appear, BLOOD_WIN_APPEARANCE_WORDS);
     bool ok = true;
@@ -3376,6 +3397,7 @@ int main(void) {
     ok &= test_lifecycle_poll_and_dpi();
     ok &= test_unified_titlebar_and_chrome();
     ok &= test_shell_polish();
+    ok &= test_open_title_255();
     printf("smoke_shell_win: overall -> %s\n", ok ? "ok" : "FAILED");
     return ok ? 0 : 1;
 }

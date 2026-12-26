@@ -567,7 +567,7 @@ typedef struct WinShell {
     uint16_t          consumed_keys; // Bitmask of win_consumable_key_bit() for suppressed initial presses.
     int32_t           pending_char_key;
     int32_t           pending_char_sc;
-    char              title[256];
+    char              title[UI_WIN_TITLE_CAP];
 
     // DirectComposition & D3D12
     BloodDCompDevice      *dcomp_dev;
@@ -2968,13 +2968,11 @@ static void clamp_window_to_work(
     }
 }
 
-enum { WIN_TITLE_CAP = 256 };
-
-// Copies up to WIN_TITLE_CAP - 1 valid UTF-8 bytes (stopping at the first NUL) into dst.
-static size_t win_copy_title_utf8(char dst[WIN_TITLE_CAP], const uint8_t *title, uint64_t title_len) {
+// Copies up to UI_WIN_TITLE_CAP - 1 valid UTF-8 bytes (stopping at the first NUL) into dst.
+static size_t win_copy_title_utf8(char dst[UI_WIN_TITLE_CAP], const uint8_t *title, uint64_t title_len) {
     size_t tl = 0u;
     if (title && title_len > 0uLL) {
-        const size_t cap = (size_t)WIN_TITLE_CAP - 1u;
+        const size_t cap = (size_t)UI_WIN_TITLE_CAP - 1u;
         size_t max_t = title_len < (uint64_t)cap ? (size_t)title_len : cap;
         const uint8_t *nul = memchr(title, 0, max_t);
         if (nul) max_t = (size_t)(nul - title);
@@ -2985,26 +2983,11 @@ static size_t win_copy_title_utf8(char dst[WIN_TITLE_CAP], const uint8_t *title,
     return tl;
 }
 
-// Converts a NUL-terminated UTF-8 title (at most WIN_TITLE_CAP - 1 bytes, hence at most
-// WIN_TITLE_CAP - 1 UTF-16 code units plus NUL) into dst, or copies fallback when empty or on
-// failure. With cbMultiByte = -1, cchWideChar must include the trailing NUL.
-static void win_title_to_wide(const char *title_utf8, wchar_t dst[WIN_TITLE_CAP], const wchar_t *fallback) {
-    if (title_utf8 && title_utf8[0] != '\0') {
-        int n = MultiByteToWideChar(CP_UTF8, 0u, title_utf8, -1, dst, WIN_TITLE_CAP);
-        if (n > 0) {
-            dst[WIN_TITLE_CAP - 1] = L'\0';
-            return;
-        }
-    }
-    wcscpy_s(dst, (size_t)WIN_TITLE_CAP, fallback);
-}
-
 static bool init_windowed_surface(WinShell *s) {
     if (!win_wndclass_acquire()) return false;
 
-    _Static_assert(sizeof(s->title) == (size_t)WIN_TITLE_CAP, "WinShell.title must match WIN_TITLE_CAP");
-    wchar_t wtitle[WIN_TITLE_CAP];
-    win_title_to_wide(s->title, wtitle, L"Blood UI");
+    wchar_t wtitle[UI_WIN_TITLE_CAP];
+    ui_win_title_to_wide(s->title, wtitle, L"Blood UI");
 
     // Keep WS_OVERLAPPEDWINDOW (including WS_CAPTION, which CreateWindowExW adds to WS_OVERLAPPED
     // anyway): stripping WS_CAPTION after creation makes SW_MAXIMIZE cover the taskbar and drop
@@ -4049,8 +4032,8 @@ uint64_t blood_ui_set_title(uint64_t host, const uint8_t *title, uint64_t title_
     ReleaseSRWLockShared(&s->a11y_mu);
     if (s->headless) return 1uLL;
     if (!s->hwnd) return 0uLL;
-    wchar_t wtitle[WIN_TITLE_CAP];
-    win_title_to_wide(s->title, wtitle, L"");
+    wchar_t wtitle[UI_WIN_TITLE_CAP];
+    ui_win_title_to_wide(s->title, wtitle, L"");
     return SetWindowTextW(s->hwnd, wtitle) ? 1uLL : 0uLL;
 }
 
