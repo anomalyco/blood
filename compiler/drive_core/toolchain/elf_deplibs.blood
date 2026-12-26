@@ -206,6 +206,10 @@ priv const ELF_DEPLIBS_AR_MAX_TOTAL_NAMES: u64 = 4_194_304u64
 priv const ELF_DEPLIBS_SHDR_CHUNK: u64 = 64u64 * 1024u64
 /// Maximum `.blood.deplibs\0` offsets indexed from a large `.shstrtab` before per-section reads.
 priv const ELF_DEPLIBS_MAX_STRTAB_HITS: u64 = 16u64
+/// Per-section probes required per 64 KiB streaming chunk before indexing a large `.shstrtab`
+/// (one 64 KiB `read_at` plus `std.bytes.find` scan costs roughly 8 to 12 15-byte probes in
+/// warm-cache wall time).
+priv const ELF_DEPLIBS_PROBES_PER_CHUNK: u64 = 16u64
 
 priv fn elf_deplibs_read_exact(fd: std.os.Fd, at: u64, len: u64, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
     buf.clear()
@@ -344,7 +348,7 @@ priv fn ar_collect_members_fd(fd: std.os.Fd, file_len: u64, mut scratch: std.byt
 priv enum StrtabMode {
     Absent
     Cached
-    Lazy { probes: u64, chunks: u64 }
+    Lazy { probes: u64, budget: u64 }
     Indexed { hits: Vec<u64> }
     PerSection
 }
@@ -387,8 +391,8 @@ priv fn elf64_index_blood_deplibs_strtab(
     .Some(.Indexed { hits })
 }
 
-/// Check whether `.shstrtab` offset `off` names `.blood.deplibs`, lazily indexing large tables
-/// once per-section probes reach the streaming chunk count and fewer chunks than sections remain.
+/// Check whether `.shstrtab` offset `off` names `.blood.deplibs` on a non-cached table, lazily
+/// indexing once probes reach the `ELF_DEPLIBS_PROBES_PER_CHUNK` budget and more sections remain.
 priv fn elf64_fd_strtab_is_blood_deplibs(
     fd: std.os.Fd,
     mut strtab: StrtabReader,
@@ -397,19 +401,13 @@ priv fn elf64_fd_strtab_is_blood_deplibs(
     mut strtab_buf: std.bytes.Bytes,
     mut sec_buf: std.bytes.Bytes,
 ) -> Result<bool, ElfFdScan> needs { std.sys.Fs } {
-    if strtab.mode is .Cached {
-        return match elf64_strtab_is_blood_deplibs(strtab_buf.view_of(), off) {
-            .Ok(hit) => .Ok(hit)
-            .Err(err) => .Err(.Msg { text: err })
-        }
-    }
     if off >= strtab.len { return .Err(.Msg { text: "out-of-bounds ELF section name" }) }
     let want = BLOOD_DEPLIBS_SECTION_CSTR.len()
     if off == 0u64 || strtab.len - off < want { return .Ok(false) }
-    if strtab.mode is .Lazy { probes, chunks } {
-        if chunks >= remaining {
+    if strtab.mode is .Lazy { probes, budget } {
+        if budget >= remaining {
             strtab.mode = .PerSection
-        } else if probes >= chunks {
+        } else if probes >= budget {
             let .Some(next) = elf64_index_blood_deplibs_strtab(
                 fd, strtab.base, strtab.len, mut strtab_buf,
             ) else {
@@ -417,7 +415,7 @@ priv fn elf64_fd_strtab_is_blood_deplibs(
             }
             strtab.mode = next
         } else {
-            strtab.mode = .Lazy { probes: probes + 1u64, chunks }
+            strtab.mode = .Lazy { probes: probes + 1u64, budget }
         }
     }
     match strtab.mode {
@@ -439,8 +437,9 @@ priv fn elf64_fd_strtab_is_blood_deplibs(
 
 /// Inspect one ELF64 image at `[base, base + len)` inside `fd` by reading only its 64-byte header,
 /// section header table (in bounded chunks), `.shstrtab` (cached up to `ELF_DEPLIBS_SHDR_CHUNK`,
-/// otherwise probed lazily and streamed once in overlapping chunks when cheaper than remaining
-/// sections), and any `SHT_LLVM_DEPENDENT_LIBRARIES` or `.blood.deplibs` sections.
+/// otherwise probed lazily up to the `ELF_DEPLIBS_PROBES_PER_CHUNK` budget and streamed once in
+/// overlapping chunks when more sections remain), and any `SHT_LLVM_DEPENDENT_LIBRARIES` or
+/// `.blood.deplibs` sections.
 priv fn elf64_push_deplibs_fd_obj(
     fd: std.os.Fd,
     base: u64,
@@ -549,11 +548,12 @@ priv fn elf64_push_deplibs_fd_obj(
             let want = BLOOD_DEPLIBS_SECTION_CSTR.len()
             let step = ELF_DEPLIBS_SHDR_CHUNK - (want - 1u64)
             let chunks = 2u64 + (st_len - ELF_DEPLIBS_SHDR_CHUNK - 1u64) / step
-            strtab = StrtabReader {
-                base: st_base,
-                len: st_len,
-                mode: .Lazy { probes: 0u64, chunks },
+            let mode = if chunks > sh_count / ELF_DEPLIBS_PROBES_PER_CHUNK {
+                StrtabMode.PerSection
+            } else {
+                StrtabMode.Lazy { probes: 0u64, budget: chunks * ELF_DEPLIBS_PROBES_PER_CHUNK }
             }
+            strtab = StrtabReader { base: st_base, len: st_len, mode }
         }
     }
 
@@ -575,12 +575,20 @@ priv fn elf64_push_deplibs_fd_obj(
             let is_deplibs = if sh.sh_type == binfmt.SHT_LLVM_DEPENDENT_LIBRARIES {
                 true
             } else if sh.sh_type == compiler.SHT_PROGBITS && strtab.len > 0u64 {
-                let remaining = sh_count - (idx + j)
-                match elf64_fd_strtab_is_blood_deplibs(
-                    fd, mut strtab, sh.sh_name.to_u64(), remaining, mut strtab_buf, mut sec_buf,
-                ) {
-                    .Ok(hit) => hit
-                    .Err(scan) => return scan
+                let off = sh.sh_name.to_u64()
+                if strtab.mode is .Cached {
+                    match elf64_strtab_is_blood_deplibs(strtab_buf.view_of(), off) {
+                        .Ok(hit) => hit
+                        .Err(err) => return .Msg { text: err }
+                    }
+                } else {
+                    let remaining = sh_count - (idx + j)
+                    match elf64_fd_strtab_is_blood_deplibs(
+                        fd, mut strtab, off, remaining, mut strtab_buf, mut sec_buf,
+                    ) {
+                        .Ok(hit) => hit
+                        .Err(scan) => return scan
+                    }
                 }
             } else {
                 false
