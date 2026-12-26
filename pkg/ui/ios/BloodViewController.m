@@ -5,10 +5,10 @@
 
 // HostEvent on the wire: points in sixteenths, time in monotonic ns.
 enum { Tick = 1, Resize, Move, Down, Up, Scroll, Key };
-// ui.ios.EV_SELECT: UTF-16 selection ends in a and b.
-enum { Select = 256 };
+// ui.ios.EV_SELECT (UTF-16 selection) and private EV_SCROLL_ANCHOR (1/16 pt).
+enum { Select = 256, ScrollAnchor = 512 };
 // Bit 3 (8) is reserved for host key-handled replies.
-enum { WantsFrame = 1, WantsKeyboard = 2, Snapshot = 4, Dragging = 16 };
+enum { WantsFrame = 1, WantsKeyboard = 2, Snapshot = 4, Dragging = 16, InputCapture = 64 };
 
 @interface BloodSurface : UIView <UITextFieldDelegate>
 @property(nonatomic) uint64_t handle;
@@ -22,8 +22,9 @@ enum { WantsFrame = 1, WantsKeyboard = 2, Snapshot = 4, Dragging = 16 };
 @property(nonatomic) NSUInteger editorBytes;
 @property(nonatomic) NSDictionary<NSNumber *, UIAccessibilityElement *> *elements;
 @property(nonatomic, weak) UITouch *finger;
-@property(nonatomic) CGPoint origin, previous;
+@property(nonatomic) CGPoint origin, previous, dragPoint, scrollOffset;
 @property(nonatomic) BOOL dragging, controlDrag, wantsKeyboard, mirroring, suspended, retry, inFlight;
+@property(nonatomic) BOOL inputCapture, inLayout, keyboardSyncPending, cancelOnResume, rebaseScroll;
 @property(nonatomic) CGSize size;
 @property(nonatomic) CGFloat scale;
 - (BOOL)send:(uint32_t)kind mods:(uint32_t)mods a:(int32_t)a b:(int32_t)b text:(NSData *)text;
@@ -239,9 +240,10 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
 
 - (void)suspend:(NSNotification *)notification {
     (void)notification;
+    if (_finger) _cancelOnResume = YES;
     _finger = nil;
-    _controlDrag = NO;
-    _dragging = NO;
+    _controlDrag = _inputCapture = NO;
+    _dragging = _rebaseScroll = NO;
     _suspended = YES;
     _link.paused = YES;
 }
@@ -259,9 +261,6 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
     CGFloat scale = self.window.screen.scale;
     if (_suspended || !self.window || size.width < 1 || size.height < 1 || scale <= 0) return;
     if (_handle && _renderer && CGSizeEqualToSize(_size, size) && _scale == scale) return;
-    _finger = nil;
-    _controlDrag = NO;
-    _dragging = NO;
     if (!_handle) {
         NSData *data = [NSData dataWithContentsOfURL:_snapshotURL];
         _handle = blood_ios_open(data.bytes, data.length);
@@ -275,7 +274,14 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
     }
     _size = size;
     _scale = scale;
+    _inLayout = YES;
+    if (_cancelOnResume) {
+        _cancelOnResume = NO;
+        [self point:UI_EV_BLUR at:CGPointZero];
+    }
     [self send:Resize mods:0 a:fixed(size.width) b:fixed(size.height) text:nil];
+    if (_finger) _rebaseScroll = YES;
+    _inLayout = NO;
 }
 
 - (void)tick:(CADisplayLink *)link {
@@ -324,19 +330,36 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
     if (a && b) _input.selectedTextRange = [_input textRangeFromPosition:a toPosition:b];
 }
 
-// Defers opening/closing the software keyboard while a touch is active so
-// keyboardLayoutGuide resizes never cancel an in-flight button press or drag.
+- (void)scheduleKeyboardSync {
+    if (_keyboardSyncPending) return;
+    _keyboardSyncPending = YES;
+    __weak BloodSurface *weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        BloodSurface *strong = weakSelf;
+        if (!strong) return;
+        strong.keyboardSyncPending = NO;
+        if (!strong.suspended && strong.window) [strong syncKeyboard:NO];
+    });
+}
+
+// Defers opening/closing the software keyboard while a touch is active or
+// inside layoutSubviews so keyboardLayoutGuide never shifts mid-layout (which
+// can skip a follow-up layoutSubviews) or interrupts an in-flight touch.
 - (void)syncKeyboard:(BOOL)edited {
     if (_wantsKeyboard) {
-        _mirroring = YES;
         if (_input.isFirstResponder) {
+            _mirroring = YES;
             [self mirror:edited];
+            _mirroring = NO;
         } else if (!_finger) {
+            if (_inLayout) { [self scheduleKeyboardSync]; return; }
+            _mirroring = YES;
             [self mirror:NO];
             if ([_input becomeFirstResponder]) [self mirror:NO];
+            _mirroring = NO;
         }
-        _mirroring = NO;
     } else if (!_finger && (_input.isFirstResponder || _input.hasText || _mirrored)) {
+        if (_inLayout && _input.isFirstResponder) { [self scheduleKeyboardSync]; return; }
         _mirroring = YES;
         if (_input.isFirstResponder) [_input resignFirstResponder];
         _input.text = @"";
@@ -359,8 +382,22 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
     _inFlight = NO;
     if (blood_last_trap_code()) { NSLog(@"Blood frame failed: %s", blood_last_trap_msg()); _link.paused = YES; return NO; }
     _link.paused = !_retry && !(requests & WantsFrame);
-    if (kind == Down && _finger) _controlDrag = (requests & Dragging) != 0;
-    else if (!_finger) _controlDrag = NO;
+    if (kind == Down && _finger) {
+        _controlDrag = (requests & Dragging) != 0;
+        _inputCapture = (requests & InputCapture) != 0;
+    } else if (kind == Resize &&
+               ((_controlDrag && !(requests & Dragging)) ||
+                (_inputCapture && !(requests & InputCapture)))) {
+        // Resize cancelled the active drag or on_input capture; drop the touch
+        // so it cannot turn into a scroll or a stray release.
+        _finger = nil;
+        _controlDrag = _inputCapture = NO;
+        _dragging = NO;
+    } else if (!_finger) {
+        _controlDrag = _inputCapture = NO;
+    } else if (!(requests & InputCapture)) {
+        _inputCapture = NO;
+    }
     if (requests & Snapshot) {
         NSMutableData *data = [NSMutableData dataWithLength:8192];
         uint64_t n = blood_ios_snapshot(_handle, data.mutableBytes, data.length);
@@ -387,28 +424,51 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
 }
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
+    if (_cancelOnResume) {
+        _cancelOnResume = NO;
+        [self point:UI_EV_BLUR at:CGPointZero];
+    }
     _finger = touches.anyObject;
-    _origin = _previous = [_finger locationInView:self];
-    _dragging = _controlDrag = NO;
-    [self point:Down at:_origin];
+    // Measure scroll slop and deltas in window coordinates so a safe-area or
+    // frame shift under a stationary finger does not look like a drag.
+    _origin = _previous = [_finger locationInView:nil];
+    _dragPoint = [_finger locationInView:self];
+    _scrollOffset = CGPointMake(_origin.x - _dragPoint.x, _origin.y - _dragPoint.y);
+    _dragging = _controlDrag = _inputCapture = _rebaseScroll = NO;
+    [self point:Down at:_dragPoint];
 }
 - (void)track:(UITouch *)touch {
     CGPoint p = [touch locationInView:self];
     if (_controlDrag) {
-        if (!CGPointEqualToPoint(p, _previous)) {
-            _previous = p;
+        if (!CGPointEqualToPoint(p, _dragPoint)) {
+            _dragPoint = p;
             [self point:Move at:p];
         }
         return;
     }
-    if (!_dragging && hypot(p.x - _origin.x, p.y - _origin.y) > 7) {
+    CGPoint wp = [touch locationInView:nil];
+    if (!_dragging && hypot(wp.x - _origin.x, wp.y - _origin.y) > 7) {
         _dragging = YES;
-        [self point:UI_EV_BLUR at:_origin];
+        [self point:UI_EV_BLUR at:p];
     }
     if (_dragging) {
+        CGPoint offset = CGPointMake(wp.x - p.x, wp.y - p.y);
+        if (_rebaseScroll || fabs(offset.x - _scrollOffset.x) > 0.5 ||
+            fabs(offset.y - _scrollOffset.y) > 0.5) {
+            if (!CGRectContainsPoint(CGRectMake(0, 0, _size.width, _size.height), p) ||
+                fixed(p.x) >= fixed(_size.width) || fixed(p.y) >= fixed(_size.height)) {
+                // Keep the rebase pending until the finger re-enters the half-open
+                // viewport; advance _previous so re-entry does not jump.
+                _previous = wp;
+                return;
+            }
+            _rebaseScroll = NO;
+            _scrollOffset = offset;
+            [self point:ScrollAnchor at:p];
+        }
         // EV_SCROLL uses content-motion sign (+b moves content down, matching AppKit scrollingDeltaY).
-        [self send:Scroll mods:0 a:0 b:fixed(p.y - _previous.y) text:nil];
-        _previous = p;
+        [self send:Scroll mods:0 a:0 b:fixed(wp.y - _previous.y) text:nil];
+        _previous = wp;
     }
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
@@ -422,18 +482,19 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
     [self track:touch];
     BOOL wasDragging = _dragging;
     _finger = nil;
-    _controlDrag = NO;
-    _dragging = NO;
+    _controlDrag = _inputCapture = NO;
+    _dragging = _rebaseScroll = NO;
     if (!wasDragging) [self point:Up at:[touch locationInView:self]];
     else [self syncKeyboard:NO];
 }
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
     if (!_finger || (touches && ![touches containsObject:_finger])) return;
+    CGPoint p = [_finger locationInView:self];
     _finger = nil;
-    _controlDrag = NO;
-    _dragging = NO;
-    [self point:UI_EV_BLUR at:_origin];
+    _controlDrag = _inputCapture = NO;
+    _dragging = _rebaseScroll = NO;
+    [self point:UI_EV_BLUR at:p];
 }
 - (BOOL)accessibilityScroll:(UIAccessibilityScrollDirection)direction {
     if (direction != UIAccessibilityScrollDirectionDown && direction != UIAccessibilityScrollDirectionUp) return NO;
