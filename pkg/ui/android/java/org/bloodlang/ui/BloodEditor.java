@@ -55,6 +55,10 @@ final class BloodEditor extends EditText {
     private static final int ACTION_SMOOTH_IME_STEP = 0x00800000;
     private static final int ACTION_HIDE_PAINT = 0x00400000;
     private static final int ACTION_MASK = 0x003fffff;
+    private static final int EV_EDITOR_TAP = 271;
+    private static final int TAP_FLAG_LAST_VISIBLE_LINE = 1;
+    private static final float TAP_SLOP_DP = 10f;
+    private static final long TAP_MAX_DURATION_MS = 350L;
     private static final float SWIPE_MIN_DP = 18f;
     private static final float SWIPE_PREDICTED_DP = 60f;
     private static final float SWIPE_FLING_MIN_DP = 10f;
@@ -74,6 +78,7 @@ final class BloodEditor extends EditText {
     private final BloodView owner;
     private final InputMethodManager ime;
     private final int touchSlop;
+    private final int defaultHighlightColor;
     private long field, revision;
     private int kind, action;
     private boolean updating, holdIme, hidePaint, heldDirty, noCapSentences, showImeWhileHeld, forwardArrows;
@@ -94,6 +99,10 @@ final class BloodEditor extends EditText {
     private float swipeDownX, swipeDownY;
     private long swipeDownTime;
     private VelocityTracker swipeVelocity;
+    private boolean tapTracking;
+    private int tapPointerId, tapDownScrollX, tapDownScrollY;
+    private float tapDownX, tapDownY;
+    private long tapDownTime, tapField, tapRevision;
     private int topInsetPx;
     private Path insetHighlightPath;
     private Paint insetHighlightPaint;
@@ -130,6 +139,7 @@ final class BloodEditor extends EditText {
         this.owner = owner;
         ViewConfiguration vc = ViewConfiguration.get(owner.getContext());
         touchSlop = vc.getScaledTouchSlop();
+        defaultHighlightColor = getHighlightColor();
         minFlingVelocity = vc.getScaledMinimumFlingVelocity();
         maxFlingVelocity = vc.getScaledMaximumFlingVelocity();
         flingScroller = new OverScroller(owner.getContext());
@@ -263,6 +273,7 @@ final class BloodEditor extends EditText {
     }
 
     @Override protected void onDetachedFromWindow() {
+        tapTracking = false;
         resetSwipe();
         resetScrollVelocity();
         stopScrollMotion();
@@ -680,9 +691,115 @@ final class BloodEditor extends EditText {
         return false;
     }
 
+    private void emitEditorTap(float downX, float downY, int scrollX, int scrollY,
+            long beganMs, long endedMs) {
+        if (password()) return;
+        if (field == 0 || holdIme || kind != 1 || !(density > 0f) || !Float.isFinite(density)) return;
+        if (!Float.isFinite(downX) || !Float.isFinite(downY) || beganMs < 0L || endedMs < beganMs) return;
+        Layout layout = getLayout();
+        Editable text = getText();
+        if (layout == null || text == null) return;
+        int lineCount = layout.getLineCount();
+        if (lineCount <= 0) return;
+        int padLeft = getTotalPaddingLeft();
+        int padTop = getTotalPaddingTop();
+        int fieldW = getWidth() - padLeft - getTotalPaddingRight();
+        int viewportH = getHeight() - padTop - getTotalPaddingBottom();
+        if (fieldW <= 0 || viewportH <= 0) return;
+        float localX = downX - padLeft;
+        float localY = downY - padTop;
+        float lx = localX + scrollX;
+        float ly = localY + scrollY;
+        if (!Float.isFinite(lx) || !Float.isFinite(ly)) return;
+        int line = layout.getLineForVertical(Math.round(ly));
+        if (line < 0) line = 0;
+        else if (line >= lineCount) line = lineCount - 1;
+        int utf16 = layout.getOffsetForHorizontal(line, lx);
+        int utf8Offset = utf16ToUtf8(text, utf16);
+        int lineTop = layout.getLineTop(line);
+        int lineBottom = layout.getLineBottom(line);
+        float lineHeight = Math.max(1f, (float) lineBottom - (float) lineTop);
+        float visibleBottom = (float) scrollY + (float) viewportH;
+        int lastLine = lineCount - 1;
+        float lineCenterY = ((float) lineTop + (float) lineBottom) * 0.5f;
+        float lastCenterY = ((float) layout.getLineTop(lastLine) + (float) layout.getLineBottom(lastLine)) * 0.5f;
+        boolean onLastVisibleLine = line == lastLine
+                || (float) lineBottom + lineHeight > visibleBottom + 1f
+                || Math.abs(lastCenterY - lineCenterY) < lineHeight * 0.5f;
+        float localXDp = localX / density;
+        float localYDp = localY / density;
+        float fieldWDp = fieldW / density;
+        float viewportHDp = viewportH / density;
+        if (!Float.isFinite(localXDp) || !Float.isFinite(localYDp)
+                || !Float.isFinite(fieldWDp) || !Float.isFinite(viewportHDp)) {
+            return;
+        }
+        ByteBuffer payload = header(40)
+                .putFloat(localXDp)
+                .putFloat(localYDp)
+                .putFloat(fieldWDp)
+                .putFloat(viewportHDp)
+                .putLong(beganMs)
+                .putLong(endedMs)
+                .putInt(utf8Offset)
+                .putInt(onLastVisibleLine ? TAP_FLAG_LAST_VISIBLE_LINE : 0);
+        owner.editorEvent(EV_EDITOR_TAP, 0, 0, payload.array());
+    }
+
     @Override public boolean onTouchEvent(MotionEvent event) {
-        if (holdIme) return false;
+        if (holdIme) {
+            tapTracking = false;
+            return false;
+        }
         int masked = event.getActionMasked();
+        boolean wasScrollMoved = scrollMoved;
+        boolean emitTap = false;
+        long tapEndedMs = 0L;
+        if (masked == MotionEvent.ACTION_DOWN) {
+            tapTracking = kind == 1 && !password() && field != 0 && density > 0f && Float.isFinite(density)
+                    && event.getPointerCount() == 1
+                    && event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER;
+            if (tapTracking) {
+                tapPointerId = event.getPointerId(0);
+                tapDownX = event.getX();
+                tapDownY = event.getY();
+                tapDownScrollX = getScrollX();
+                tapDownScrollY = getScrollY();
+                tapDownTime = event.getEventTime();
+                tapField = field;
+                tapRevision = revision;
+            }
+        } else if (masked == MotionEvent.ACTION_MOVE) {
+            if (tapTracking && (event.getPointerCount() != 1
+                    || event.getPointerId(0) != tapPointerId
+                    || event.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER
+                    || getScrollX() != tapDownScrollX
+                    || getScrollY() != tapDownScrollY
+                    || !(Math.hypot(event.getX() - tapDownX, event.getY() - tapDownY) <= TAP_SLOP_DP * density))) {
+                tapTracking = false;
+            }
+        } else if (masked == MotionEvent.ACTION_UP) {
+            if (tapTracking) {
+                tapEndedMs = event.getEventTime();
+                long dur = tapEndedMs - tapDownTime;
+                emitTap = !wasScrollMoved && kind == 1 && !password() && field != 0
+                        && field == tapField && revision == tapRevision
+                        && event.getPointerCount() == 1
+                        && event.getPointerId(0) == tapPointerId
+                        && event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER
+                        && getScrollX() == tapDownScrollX
+                        && getScrollY() == tapDownScrollY
+                        && tapDownTime >= 0L && tapEndedMs >= tapDownTime
+                        && dur < TAP_MAX_DURATION_MS
+                        && dur < ViewConfiguration.getLongPressTimeout()
+                        && Math.hypot(event.getX() - tapDownX, event.getY() - tapDownY) <= TAP_SLOP_DP * density;
+                tapTracking = false;
+            }
+        } else if (masked == MotionEvent.ACTION_POINTER_DOWN
+                || masked == MotionEvent.ACTION_POINTER_UP
+                || masked == MotionEvent.ACTION_CANCEL) {
+            tapTracking = false;
+        }
         boolean cancelScrollUp = false;
         int flingVy = 0;
         if (followCaretEnabled && kind == 1) {
@@ -725,6 +842,7 @@ final class BloodEditor extends EditText {
             }
         }
         if (swipeDismiss && kind == 1 && handleSwipeDismiss(event)) {
+            tapTracking = false;
             resetScrollVelocity();
             stopScrollMotion();
             scrollTouchActive = false;
@@ -732,6 +850,7 @@ final class BloodEditor extends EditText {
             return true;
         }
         if (cancelScrollUp) {
+            tapTracking = false;
             // Match a scrollable text field: lifting after a vertical scroll keeps the caret put.
             MotionEvent cancel = MotionEvent.obtain(event);
             cancel.setAction(MotionEvent.ACTION_CANCEL);
@@ -762,6 +881,12 @@ final class BloodEditor extends EditText {
             scrollMoved = true;
             pinsToEnd = false;
             followsCaret = false;
+        }
+        if (tapTracking && (scrollMoved || getScrollX() != tapDownScrollX || getScrollY() != tapDownScrollY)) {
+            tapTracking = false;
+        }
+        if (emitTap && !holdIme && !password() && field == tapField && revision == tapRevision && !hasSelection()) {
+            emitEditorTap(tapDownX, tapDownY, tapDownScrollX, tapDownScrollY, tapDownTime, tapEndedMs);
         }
         return handled;
     }
@@ -874,6 +999,7 @@ final class BloodEditor extends EditText {
         if (holdIme == hold) return;
         holdIme = hold;
         if (hold) {
+            tapTracking = false;
             resetSwipe();
             resetScrollVelocity();
             stopScrollMotion();
@@ -1020,6 +1146,7 @@ final class BloodEditor extends EditText {
             lastMaxScrollY = -1;
             resetScrollVelocity();
             stopScrollMotion();
+            tapTracking = false;
             resetSwipe();
             if (topInsetPx != 0) {
                 topInsetPx = 0;
@@ -1068,6 +1195,7 @@ final class BloodEditor extends EditText {
         swipeDismiss = keyboard == 1 && (actionWord & ACTION_SWIPE_DISMISS) != 0;
         followCaretEnabled = keyboard == 1 && (actionWord & ACTION_FOLLOW_CARET) != 0;
         smoothImeStep = keyboard == 1 && (actionWord & ACTION_SMOOTH_IME_STEP) != 0;
+        if (field != id || keyboard != 1) tapTracking = false;
         if (!swipeDismiss) resetSwipe();
         if (!followCaretEnabled) {
             followsCaret = false;
@@ -1123,13 +1251,15 @@ final class BloodEditor extends EditText {
         if (getCurrentHintTextColor() != hintColor) setHintTextColor(hintColor);
         if (!android.text.TextUtils.equals(getHint(), hint)) setHint(hint);
         if (caretColor != lastCaret && Build.VERSION.SDK_INT >= 29) {
-            Drawable cursor = getTextCursorDrawable();
-            if (cursor != null) {
-                cursor = cursor.mutate();
-                if (caretColor == 0) cursor.setTintList(null);
-                else cursor.setTint(caretColor);
-                setTextCursorDrawable(cursor);
-            }
+            Drawable cursor = tintDrawable(getTextCursorDrawable(), caretColor);
+            if (cursor != null) setTextCursorDrawable(cursor);
+            setHighlightColor(caretColor == 0 ? defaultHighlightColor : ((caretColor & 0x00ffffff) | 0x66000000));
+            Drawable handle = tintDrawable(getTextSelectHandle(), caretColor);
+            if (handle != null) setTextSelectHandle(handle);
+            Drawable handleLeft = tintDrawable(getTextSelectHandleLeft(), caretColor);
+            if (handleLeft != null) setTextSelectHandleLeft(handleLeft);
+            Drawable handleRight = tintDrawable(getTextSelectHandleRight(), caretColor);
+            if (handleRight != null) setTextSelectHandleRight(handleRight);
             lastCaret = caretColor;
         }
         boolean requestHeldIme = hold && showWhileHeld && !showImeWhileHeld;
@@ -1287,6 +1417,50 @@ final class BloodEditor extends EditText {
             }
         }
         return Math.min(chars, maxChars);
+    }
+
+    private static Drawable tintDrawable(Drawable drawable, int color) {
+        if (drawable == null) return null;
+        Drawable copy = drawable.mutate();
+        if (color == 0) copy.setTintList(null);
+        else copy.setTint(color);
+        return copy;
+    }
+
+    private static int utf16ToUtf8(CharSequence text, int offset) {
+        if (text == null || offset <= 0) return 0;
+        int len = text.length();
+        int limit = Math.min(offset, len);
+        if (limit > 0 && limit < len
+                && Character.isHighSurrogate(text.charAt(limit - 1))
+                && Character.isLowSurrogate(text.charAt(limit))) {
+            limit--;
+        }
+        long bytes = 0L;
+        int i = 0;
+        while (i < limit) {
+            char c = text.charAt(i);
+            if (c < 0x80) {
+                bytes += 1L;
+                i += 1;
+            } else if (c < 0x800) {
+                bytes += 2L;
+                i += 1;
+            } else if (Character.isHighSurrogate(c) && i + 1 < limit
+                    && Character.isLowSurrogate(text.charAt(i + 1))) {
+                bytes += 4L;
+                i += 2;
+            } else if (Character.isSurrogate(c)) {
+                // Matches String.getBytes(StandardCharsets.UTF_8) replacing an unpaired surrogate with '?'.
+                bytes += 1L;
+                i += 1;
+            } else {
+                bytes += 3L;
+                i += 1;
+            }
+            if (bytes >= Integer.MAX_VALUE) return Integer.MAX_VALUE;
+        }
+        return (int) bytes;
     }
 
     private int px(ByteBuffer data) { return Math.round(data.getFloat() * density); }
