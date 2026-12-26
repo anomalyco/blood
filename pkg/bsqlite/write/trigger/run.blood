@@ -14,45 +14,20 @@ priv struct TriggerCursor {
     priv resolved: Option<Box<Query>> = .None,
 }
 
-@inline
-priv fn charge_scaled(mut bytes: u64, count: u64, each: u64) fails { Error } {
-    if each != 0 && count > (MAX_RETAINED - bytes) / each { fail Error.ResourceLimit }
-    bytes += count * each
-}
-
-/// Releases pre-index buffers cleared by `index_set` and returns a retained byte estimate
-/// for a boxed, resolved trigger UPDATE query, including `IntSet` and `SecureMap` IN sets.
+/// Releases post-bind `q.subqueries` and `q.sources` buffers and returns a retained byte
+/// estimate for a boxed, resolved trigger UPDATE query, including defaults and IN sets.
 priv fn resolved_query_bytes(mut q: Query) -> u64 fails { Error } {
+    // Nothing reads q.subqueries or q.sources after bind_write_resolved and
+    // reject_indexed_between; drop raw sub.sql slices and cloned target names.
+    q.subqueries = []
+    q.sources = []
     let n: u64 = 0
     // Mirror bind_trigger's arena charge (covers boxed Query, facts, args, and sources).
     charge(mut n, 4096)?
     charge(mut n, ss_query_bytes(q))?
     charge_scaled(mut n, q.exprs.len(), 256)?
-    for set in mut q.sets {
-        // index_set calls clear() without freeing capacity; drop empty staging buffers.
-        if set.keys.is_empty() { set.keys = [] }
-        if set.poison_keys.is_empty() { set.poison_keys = [] }
-        if set.poison_errs.is_empty() { set.poison_errs = [] }
-        if set.row_errs.is_empty() { set.row_errs = [] }
-    }
-    for set in q.sets {
-        // 640 covers Membership's inline fields; 128 covers SecureMap entry + slot overhead.
-        charge(mut n, 640)?
-        charge_scaled(mut n, set.keys.len(), 24)?
-        charge_scaled(mut n, set.payload.len(), 24)?
-        charge_scaled(mut n, set.poison_keys.len(), 24)?
-        charge_scaled(mut n, set.errs.len(), 16)?
-        charge_scaled(mut n, set.row_errs.len(), 32)?
-        charge_scaled(mut n, set.poison_errs.len(), 16)?
-        charge_scaled(mut n, set.null_rows.len(), 4)?
-        charge_scaled(mut n, set.int_set.bits.len(), 8)?
-        charge_scaled(mut n, set.int_set.keys.len(), 8)?
-        charge(mut n, set.int_set.occ.len())?
-        for k in set.index.keys_view() {
-            charge(mut n, 128)?
-            charge(mut n, k.len())?
-        }
-    }
+    charge_scaled(mut n, q.defaults.len(), std.mem.size_of<ColDefault>())?
+    for set in q.sets { charge_membership(mut n, set)? }
     n
 }
 
@@ -302,17 +277,48 @@ priv fn try_direct_trigger_insert(mut p: Pager, cat: Catalog, owner: Table, even
 }
 
 @derive(Copy)
-priv enum TriggerSubMode { All, DeferAll, Root(ExprId) }
+priv enum TriggerSubDefer {
+    /// Defer only subqueries inside row-value tests (matches DELETE and top-level DML).
+    RowTest,
+    /// Defer row-value tests, TVF arguments, and projection-only INSERT subqueries
+    /// outside conditional BETWEEN (keeps empty-source deferral safe for reject_indexed_between).
+    Insert,
+    /// Defer all selected subqueries until expression evaluation (WHEN and RAISE).
+    Always,
+}
+
+@derive(Copy)
+priv struct TriggerSubMode {
+    priv root: Option<ExprId> = .None,
+    priv deferral: TriggerSubDefer,
+}
+
+priv fn insert_sub_can_defer(mut p: Pager, q: Query, target: ExprId, s: Schema,
+    hash_key: std.crypto.SipKey) -> bool needs { std.sys.Fs } {
+    if sub_in_row_test(q, target) || sub_in_tvf_arg(q, target) { return true }
+    if q.value_rows.len() != 0 { return false }
+    let root = enclosing_sub_target(q, target)
+    if q.having is .Some(he) && expr_reaches_sub_or_alias(q, he, target, root) { return false }
+    for ge in q.group_by {
+        if expr_reaches(q, ge, root, 0) { return false }
+    }
+    if q.sources.len() != 0 && sub_in_proj_cond_between(q, target, root) { return false }
+    let env = Scope {
+        tables: [], retained: 0, statements: 0, params: [], pass: .Describe([]),
+        describe_only: true, hash_key,
+    }
+    sub_only_in_projection(mut p, q, target, false, s, mut env, 0)
+}
 
 priv fn trigger_resolve_subqueries(mut p: Pager, cat: Catalog, owner: Table, event: EventFrame,
     mut q: Query, hash_key: std.crypto.SipKey, mode: TriggerSubMode)
     needs { std.sys.Fs } fails { Error } {
     for si in 0..q.subqueries.len() {
         let sub = q.subqueries[si]
-        if mode is .Root(e) && !expr_reaches(q, e, enclosing_sub_target(q, sub.target), 0) {
+        if sub.row_count >= 2 || sub.row_pair != 0 { fail Error.Unsupported }
+        if mode.root is .Some(e) && !expr_reaches(q, e, enclosing_sub_target(q, sub.target), 0) {
             continue
         }
-        if sub.row_count >= 2 || sub.row_pair != 0 { fail Error.Unsupported }
         if sub_only_in_empty_row_in(q, sub.target) {
             q.exprs[sub.target.raw].kind = ExprKind.Lit(Val.Null)
             q.exprs[sub.target.raw].hint |= EXPR_HINT_EMPTY_IN_SUB
@@ -321,9 +327,11 @@ priv fn trigger_resolve_subqueries(mut p: Pager, cat: Catalog, owner: Table, eve
         let (side, used_cols) = trigger_sub_outer_side(mut p, cat.schema, owner, sub.sql, event.verb)?
         let outer_row: Option<WriteRow> = if side == 1u8 { event.new } else if side == 2u8 { event.old } else { .None }
         let outer = trigger_outer_scope(owner, side, outer_row, used_cols.view_of())?
-        // Root-scoped (WHEN, RAISE, UPDATE) and DeferAll (INSERT) callers defer runtime
-        // errors until the expression is evaluated; DELETE (.All) keeps row-test deferral.
-        let can_defer = !(mode is .All) || sub_in_row_test(q, sub.target)
+        let can_defer = match mode.deferral {
+            .Always => true,
+            .RowTest => sub_in_row_test(q, sub.target),
+            .Insert => insert_sub_can_defer(mut p, q, sub.target, cat.schema, hash_key),
+        }
         let tmpl: Option<Query> = .None
         let entry = deferred_plain_entry_cached(mut p, cat, sub, outer, sub.kind, can_defer, hash_key, mut tmpl)?
         apply_entry(mut q, sub.target, sub.probe, sub.kind, entry)?
@@ -335,7 +343,8 @@ priv fn trigger_resolve_subqueries(mut p: Pager, cat: Catalog, owner: Table, eve
 /// subqueries belonging to the expression selected by this firing.
 priv fn bind_trigger_expr(mut p: Pager, cat: Catalog, owner: Table, event: EventFrame,
                           mut q: Query, hash_key: std.crypto.SipKey, expr: ExprId, tab: TableRef) needs { std.sys.Fs } fails { Error } {
-    trigger_resolve_subqueries(mut p, cat, owner, event, mut q, hash_key, .Root(expr))?
+    let mode = TriggerSubMode { root: .Some(expr), deferral: .Always }
+    trigger_resolve_subqueries(mut p, cat, owner, event, mut q, hash_key, mode)?
     bind_query(mut q, tab)?
 }
 
@@ -422,11 +431,19 @@ priv fn open_command(mut p: Pager, cat: Catalog, cache: TriggerCache, owner: Tab
         let input = DmlInput.Prepared(values, step.fragments.view_of())
         if step.arena.subqueries.len() != 0 {
             let q = step.arena.clone()
-            trigger_resolve_subqueries(mut p, cat, owner, event, mut q, cache.hash_key,
-                .DeferAll)?
-            // Keep entries so bind_query still indexes IN sets and keeps scalar affinity.
-            for sub in mut q.subqueries { sub.resolved = true }
-            mu_source(mut p, cat, q, step.width, input, mut e, mut rows)?
+            if q.bounds.len() > 0 {
+                apply_limit_plan(mut q, q.bounds[0], values)?
+                q.bounds = []
+            }
+            if q.bad_limit is .Some(at) { fail Error.Sql { at } }
+            // Match run_query's LIMIT 0 suppression; compile_trigger_step already validated q.
+            if q.limit != .Some(0) {
+                trigger_resolve_subqueries(mut p, cat, owner, event, mut q, cache.hash_key,
+                    TriggerSubMode { deferral: .Insert })?
+                // Keep entries so bind_query still indexes IN sets and keeps scalar affinity.
+                for sub in mut q.subqueries { sub.resolved = true }
+                mu_source(mut p, cat, q, step.width, input, mut e, mut rows)?
+            }
         } else {
             mu_source(mut p, cat, step.arena, step.width, input, mut e, mut rows)?
         }
@@ -440,10 +457,11 @@ priv fn open_command(mut p: Pager, cat: Catalog, cache: TriggerCache, owner: Tab
                 // Defer SET subqueries until the first matching row in command_row.
                 if q.filter is .Some(f) {
                     trigger_resolve_subqueries(mut p, cat, owner, event, mut q, cache.hash_key,
-                        .Root(f))?
+                        TriggerSubMode { root: .Some(f), deferral: .RowTest })?
                 }
             } else {
-                trigger_resolve_subqueries(mut p, cat, owner, event, mut q, cache.hash_key, .All)?
+                trigger_resolve_subqueries(mut p, cat, owner, event, mut q, cache.hash_key,
+                    TriggerSubMode { deferral: .RowTest })?
             }
             bind_write_resolved(mut q, dest_t, .None)?
         } else {
@@ -566,9 +584,10 @@ priv fn command_row(mut p: Pager, cat: Catalog, cache: TriggerCache, owner: Tabl
                     for ci in 0..q.cols.len() {
                         let ce = q.cols[ci].expr
                         trigger_resolve_subqueries(mut p, cat, owner, outer_event, mut q,
-                            cache.hash_key, .Root(ce))?
+                            cache.hash_key, TriggerSubMode { root: .Some(ce), deferral: .RowTest })?
                     }
                     bind_write_resolved(mut q, t, .None)?
+                    reject_indexed_between(writable_ref(t), q)?
                     let extra = resolved_query_bytes(mut q)?
                     charge(mut budget.bytes, extra)?
                     cursor.retained += extra

@@ -92,6 +92,7 @@ priv fn trigger_registers(mut q: Query, owner: Table, verb: RowVerb, local: Opti
 priv fn trigger_check_subqueries(subs: [Subquery], depth: u64) fails { Error } {
     let statements: u64 = 0
     for sub in subs {
+        if sub.row_count >= 2 || sub.row_pair != 0 { fail Error.Unsupported }
         check_read_tree(sub.sql, .None, .Stored, depth, mut statements)?
     }
 }
@@ -462,18 +463,89 @@ priv fn trigger_validate_subqueries(mut p: Pager, cat: Catalog, owner: Table, ve
     untrusted
 }
 
-priv fn trigger_validate_scoped_subqueries(mut p: Pager, cat: Catalog, owner: Table,
-    verb: RowVerb, outers: [OuterScope], subs: [Subquery]) -> bool
+priv fn outers_have_col(outers: [OuterScope], name: str) -> bool {
+    for o in outers {
+        if o.require_qualifier { continue }
+        for c in o.cols {
+            if name_eq(c.name, name) { return true }
+        }
+    }
+    false
+}
+
+/// Checks whether `sub` would silently bind an unqualified `true`/`false` literal
+/// where an enclosing DML column or `INSERT` projection alias exposes that name.
+priv fn trigger_sub_uses_outer_truth(schema: Schema, q: Query, outers: [OuterScope],
+    sub: Subquery) -> bool fails { Error } {
+    let has_true = outers_have_col(outers, "true") || parent_has_alias(q, sub.probe, "true")
+    let has_false = outers_have_col(outers, "false") || parent_has_alias(q, sub.probe, "false")
+    let mask: OuterTruthCols = if has_true && has_false { .Both }
+        else if has_true { .TrueOnly }
+        else if has_false { .FalseOnly }
+        else { return false }
+    let child = parse_deferred_child(sub)?
+    let env = Scope {
+        tables: [], retained: 0, statements: 0, params: [],
+        pass: .Describe(sub.uses.view_of()), no_values_merge: sub.after_with,
+        describe_only: true, hash_key: schema.hash_key,
+    }
+    let seen_ctes: Vec<u8> = []
+    query_uses_outer_truth(child, schema, mut env, [], mask, 0, false, mut seen_ctes)?
+}
+
+/// Describes `INSERT ... SELECT` `FROM` sources without mutating `TriggerCache.views`,
+/// preserving `USING` visibility and non-table sources (views, TVFs, `sqlite_schema`, FTS5).
+priv fn trigger_source_outers(mut p: Pager, schema: Schema, q: Query) -> Vec<OuterScope>
     needs { std.sys.Fs } fails { Error } {
+    if q.sources.len() == 0 { return [] }
+    let env = Scope {
+        tables: [], retained: 0, statements: 0, params: [], pass: .Describe([]),
+        describe_only: true, hash_key: schema.hash_key,
+    }
+    let probe = q.clone()
+    let cols: Vec<ColSpec> = []
+    let ids: Vec<u64> = []
+    prepare_sources(mut p, mut probe, schema, mut env, 0, false, .Absent, mut cols, mut ids)?
+    let t = TableRef { cols: cols.view_of(), rowid_alias: .None, root: 0 }
+    let (first, extra, _) = build_row_outer_scopes(probe, t, 0, [], .None, [], schema, false, false)
+    let outers: Vec<OuterScope> = Vec.with_capacity(extra.len() + 1)
+    match move first {
+        .Some(o) => outers.push(move o),
+        .None => (),
+    }
+    for o in extra { outers.push(o.clone()) }
+    outers
+}
+
+priv fn trigger_validate_scoped_subqueries(mut p: Pager, cat: Catalog, owner: Table,
+    verb: RowVerb, move initial: Option<Vec<OuterScope>>, q: Query) -> bool
+    needs { std.sys.Fs } fails { Error } {
+    let loaded = move initial
     let untrusted = false
-    for sub in subs {
+    for sub in q.subqueries {
         if sub.row_count >= 2 || sub.row_pair != 0 { fail Error.Unsupported }
         let (side, _) = trigger_sub_outer_side(mut p, cat.schema, owner, sub.sql, verb)?
         match (try trigger_validate_one(mut p, cat, owner, side, sub)) {
-            .Ok(saw) => if saw { untrusted = true },
+            .Ok(saw) => {
+                if sql_contains_ident_ci(sub.sql, "true") ||
+                    sql_contains_ident_ci(sub.sql, "false") {
+                    if loaded is .None {
+                        loaded = .Some(trigger_source_outers(mut p, cat.schema, q)?)
+                    }
+                    let .Some(outers) = loaded else { fail Error.Corrupt }
+                    if trigger_sub_uses_outer_truth(cat.schema, q, outers.view_of(), sub)? {
+                        fail Error.Unsupported
+                    }
+                }
+                if saw { untrusted = true }
+            }
             // Report target- or source-correlated subqueries as Unsupported rather than NotFound.
             .Err(Error.NotFound) => {
-                if trigger_sub_matches_outers(mut p, cat, owner, side, outers, sub)? {
+                if loaded is .None {
+                    loaded = .Some(trigger_source_outers(mut p, cat.schema, q)?)
+                }
+                let .Some(outers) = loaded else { fail Error.Corrupt }
+                if trigger_sub_matches_outers(mut p, cat, owner, side, outers.view_of(), sub)? {
                     fail Error.Unsupported
                 }
                 fail Error.NotFound
@@ -482,18 +554,6 @@ priv fn trigger_validate_scoped_subqueries(mut p: Pager, cat: Catalog, owner: Ta
         }
     }
     untrusted
-}
-
-priv fn trigger_source_outers(cat: Catalog, cache: TriggerCache,
-    sources: [Source]) -> Vec<OuterScope> fails { Error } {
-    let outers: Vec<OuterScope> = []
-    for src in sources {
-        if !(src.tvf_kind is .None) { continue }
-        let .Ok(dest) = (try resolve_target(cat, src.name)) else { continue }
-        let st = target_meta(cat, cache.views.view_of(), dest)?
-        outers.push(validation_outer(st, src.alias))
-    }
-    outers
 }
 
 /// Preserve the unbound template when a firing must supply subquery
@@ -547,11 +607,6 @@ priv fn compile_trigger_step(mut p: Pager, cat: Catalog, rule: TriggerRule, mut 
     let syntax = trigger_syntax(sql, .Direct)?
     let verb = syntax.verb
     if syntax.table.len != 0 { ensure_view(mut p, cat, syntax.table, mut cache)? }
-    if verb == .Insert && syntax.arena.subqueries.len() != 0 {
-        for src in syntax.arena.sources {
-            if src.tvf_kind is .None { ensure_view(mut p, cat, src.name, mut cache)? }
-        }
-    }
     let owner = target_meta(cat, cache.views.view_of(), event_target(cat, rule.target)?)?
     let local: Option<str> = if verb == .Update || verb == .Delete { .Some(syntax.table.clone()) } else { .None }
     let q = move syntax.arena
@@ -570,9 +625,9 @@ priv fn compile_trigger_step(mut p: Pager, cat: Catalog, rule: TriggerRule, mut 
         target = .Some(dest)
         if verb != .Insert {
             if q.subqueries.len() != 0 {
-                let outers = [validation_outer(t, .None)]
-                if trigger_validate_scoped_subqueries(mut p, cat, owner, rule.verb, outers,
-                    q.subqueries.view_of())? {
+                let initial: Option<Vec<OuterScope>> = .Some([validation_outer(t, .None)])
+                if trigger_validate_scoped_subqueries(mut p, cat, owner, rule.verb,
+                    move initial, q)? {
                     q.has_untrusted = true
                 }
                 let chk = q.clone()
@@ -584,9 +639,9 @@ priv fn compile_trigger_step(mut p: Pager, cat: Catalog, rule: TriggerRule, mut 
     }
     if verb == .Select || verb == .Insert || (verb == .Raise && q.sources.len() != 0) {
         let cols = if verb == .Insert && q.subqueries.len() != 0 {
-            let outers = trigger_source_outers(cat, cache, q.sources.view_of())?
-            if trigger_validate_scoped_subqueries(mut p, cat, owner, rule.verb, outers.view_of(),
-                q.subqueries.view_of())? {
+            let initial: Option<Vec<OuterScope>> = .None
+            if trigger_validate_scoped_subqueries(mut p, cat, owner, rule.verb,
+                move initial, q)? {
                 q.has_untrusted = true
             }
             // Subqueries are validated above and resolved per firing before mu_source;
