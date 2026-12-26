@@ -861,20 +861,81 @@ priv enum IndexProbeResult {
     Fallback(RowRange),
 }
 
+priv enum DisjProbe {
+    Collected(Vec<i64>, Plan),
+    Exceeded,
+}
+
+priv fn sort_unique_index_rowids(mut ids: Vec<i64>) fails { Error } {
+    let n = ids.len()
+    if n <= 1 { return }
+    let sorted = ids.slice_mut(0, n)
+    sorted.sort_i64()
+    for i in 1..n {
+        if sorted[i] == sorted[i - 1] { fail Error.Corrupt }
+    }
+}
+
+/// Probe each key in `disj` under one cumulative budget `cap`, charging at
+/// least 1 for zero-hit probes and always clipping kept rowids to `range`.
+/// Rejects duplicate rowids within a single key probe with `Error.Corrupt`,
+/// then sorts and deduplicates across probes.
+priv fn probe_disjunctive_rowids(
+    mut p: Pager, disj: DisjunctiveIndex, lits: [u8], range: RowRange, cap: u64,
+) -> DisjProbe needs { std.sys.Fs } fails { Error } {
+    let all_ids: Vec<i64> = []
+    let probe_ids: Vec<i64> = []
+    let total_probed: u64 = 0
+    let reported: Plan = .IndexEq
+    for i in 0..disj.values.len() {
+        let rem = cap - total_probed
+        if rem == 0 { return .Exceeded }
+        let plan = disjunctive_subplan(disj, i)
+        if i == 0 { reported = index_plan(plan) }
+        probe_ids.clear()
+        index_rowids(mut p, plan, lits, rem, mut probe_ids)?
+        let pn = probe_ids.len()
+        if pn >= rem { return .Exceeded }
+        total_probed += std.num.max<u64>(pn, 1)
+        sort_unique_index_rowids(mut probe_ids)?
+        all_ids.reserve(pn)
+        for rid in probe_ids {
+            if rid >= range.lo && rid <= range.hi { all_ids.push(rid) }
+        }
+    }
+    let n = all_ids.len()
+    if n > 1 {
+        let sorted = all_ids.slice_mut(0, n)
+        sorted.sort_i64()
+        all_ids.dedup()
+    }
+    .Collected(move all_ids, reported)
+}
+
+/// Whether `probe_physical_index` eagerly probes `index` after no disjunctive
+/// plan succeeds, or returns `.Fallback` so a pull caller can stream `index`.
+@derive(Copy)
+priv enum ProbeFallback { ProbeIndex, StreamIndex }
+
 /// Probe rowid bounds and any chosen secondary index without fetching table
-/// rows. Returns `.Fallback(range)` only when no index applies or an unforced,
-/// untrimmed probe reaches `probe_budget`. Every sorted secondary-index probe
-/// rejects duplicate rowids with `Error.Corrupt` so a corrupt index cannot emit
-/// a row twice; user-supplied rowid lists are deduplicated instead.
-priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, index: Option<IndexPlan>) -> IndexProbeResult needs { std.sys.Fs } fails { Error } {
+/// rows. Returns `.Fallback(range)` when no index applies, a `.StreamIndex`
+/// caller should stream `index` directly, or an unforced, untrimmed probe
+/// reaches `probe_budget`. Every sorted secondary-index probe rejects duplicate
+/// rowids within a single key probe with `Error.Corrupt` so a corrupt index
+/// cannot emit a row twice; user-supplied rowid lists and merged disjunctive
+/// key probes are deduplicated instead.
+priv fn probe_physical_index(
+    mut p: Pager, q: Query, t: TableRef, s: Schema, index: Option<IndexPlan>,
+    fallback: ProbeFallback,
+) -> IndexProbeResult needs { std.sys.Fs } fails { Error } {
     let range = RowRange {}
     if q.filter is .Some(fe) { narrow_rows(q, t, fe, mut range) }
     if range.lo > range.hi { return .Empty(range) }
     let forced = q.sources[0].hint is .Force
     if !forced && range.lo == range.hi { return .Point(range.lo) }
     let auto_cap = probe_budget(p)
-    if !forced {
-        if q.filter is .Some(fe) {
+    if q.filter is .Some(fe) {
+        if !forced {
             if select_rowid_in_or(q, t, fe, range, auto_cap, index) is .Some(rids) {
                 if rids.len() == 0 { return .Empty(RowRange { lo: 1, hi: 0 }) }
                 if rids.len() == 1 { return .Point(rids[0]) }
@@ -885,8 +946,31 @@ priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, ind
                 }
             }
         }
+        let allow_sec = match index {
+            .None => true,
+            .Some(ix) => ix.access is .All || !ix.unique_eq,
+        }
+        if allow_sec && has_disjunctive_conjunct(q, fe, 0) {
+            let cap = if forced && fallback is .ProbeIndex { MAX_INDEX_IDS } else { auto_cap }
+            let lim = DisjunctiveLimit { max_keys: cap, dedup: .RowidPost }
+            if choose_index_with(s, q, t, .Some(lim), index)?.1 is .Some(disj) {
+                if disj.values.len() == 0 { return .Empty(RowRange { lo: 1, hi: 0 }) }
+                match probe_disjunctive_rowids(mut p, disj, q.lits.view_of(), range, cap)? {
+                    .Collected(ids, plan) => {
+                        if q.row_order ?? false { ids.reverse() }
+                        return .Rowids {
+                            ids: move ids, plan, trimmed: false, presence: .Required, cap,
+                        }
+                    }
+                    // Fall through to `index` under `.ProbeIndex` (which can apply
+                    // `trim_index_order` and enforces `Error.ResourceLimit` when
+                    // forced), or return `.Fallback` so `.StreamIndex` streams it.
+                    .Exceeded => (),
+                }
+            }
+        }
     }
-    if index is .Some(ix) {
+    if fallback is .ProbeIndex && index is .Some(ix) {
         let base_cap: u64 = if forced { MAX_INDEX_IDS } else { auto_cap }
         let (trimmed, rev_scan, cap): (bool, bool, u64) = match trim_index_order(s, q, t, ix, base_cap) {
             .Some(tr) => (true, tr.1, tr.0),
@@ -904,11 +988,8 @@ priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, ind
             // on every sorted probe regardless of length.
             let expanded = !forced && ids.len() >= INDEX_PROBE_CAP
             if trimmed || expanded || q.row_order is .Some {
-                let n = ids.len()
-                if n > 1 {
-                    let sorted = ids.slice_mut(0, n)
-                    sorted.sort_i64()
-                    for i in 1..n { if sorted[i] == sorted[i - 1] { fail Error.Corrupt } }
+                if ids.len() > 1 {
+                    sort_unique_index_rowids(mut ids)?
                     if !trimmed && (q.row_order ?? false) { ids.reverse() }
                 }
             }
@@ -924,7 +1005,7 @@ priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, ind
 /// no index applies or an unforced, untrimmed probe reaches `probe_budget` with
 /// `acc` and `out` untouched.
 priv fn scan_physical_probe(mut p: Pager, q: Query, t: TableRef, s: Schema, index: Option<IndexPlan>, mut acc: Acc, mut out: Output) -> PhysicalIndex needs { std.sys.Fs } fails { Error } {
-    let probed = probe_physical_index(mut p, q, t, s, index)?
+    let probed = probe_physical_index(mut p, q, t, s, index, .ProbeIndex)?
     match move probed {
         .Empty(range) => .Done(Plan.RowidRange(range)),
         .Point(key) => {
