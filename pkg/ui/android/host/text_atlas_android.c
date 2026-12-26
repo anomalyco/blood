@@ -704,6 +704,13 @@ static bool compact_plane(BloodAndroidTextAtlas *a, uint64_t frame_seq) {
     }
 
     clear_plane(a);
+    // Repacked and later shelf_alloc calls each include their own 1 px zero
+    // border in the dirty rect, so upload only the repacked bounding box.
+    // Keep (0, 0) dirty on the mask plane for a color-only frame.
+    a->dirty_left = a->stride == 4u ? a->dim : 0u;
+    a->dirty_right = a->stride == 4u ? 0u : 1u;
+    a->dirty_top = a->stride == 4u ? a->height : 0u;
+    a->dirty_bot = a->stride == 4u ? 0u : 1u;
 
     p_off = 0u;
     k_off = 0u;

@@ -85,7 +85,17 @@ struct JNINativeInterface_ {
 
 #include "text_android.h"
 #include "text_android.c"
+#include "text_atlas_android.h"
+#include "../../ui_clips.h"
+
+static bool g_fail_atlas_malloc = false;
+static void *test_atlas_malloc(size_t size) {
+    if (g_fail_atlas_malloc) return NULL;
+    return malloc(size);
+}
+#define malloc test_atlas_malloc
 #include "text_atlas_android.c"
+#undef malloc
 
 typedef enum FakeKind {
     FK_CLASS,
@@ -1202,8 +1212,9 @@ static int run_text_atlas_perf_tests(void) {
     CHECK(atlas_get_or_insert(a, 0u, 224u, (const uint8_t *)"zz", 2u, NULL, 0u, white, &out_e, &out_p) == LOOKUP_FULL);
     CHECK(fc.raster_calls == raster_before);
 
-    // 4. In shape(), LOOKUP_FULL clears plane, rasterizes only once, keeps metrics cache,
-    //    and resets dirty rect to full width.
+    // 4. In shape(), LOOKUP_FULL compacts the two live entries from the previous
+    //    frame plus the new run, rasterizes only once, keeps metrics cache, and
+    //    marks only the repacked bounding box dirty (3 x 10x12 -> [0, 34) x [0, 14)).
     uint32_t metrics_before = fc.metrics_calls;
     uint64_t gen_before = blood_android_text_atlas_generation(a);
     TextRun rnew = make_test_run(0u, 2u, 224u, 12u, 34u, 56u);
@@ -1213,7 +1224,7 @@ static int run_text_atlas_perf_tests(void) {
     CHECK(fc.raster_calls == raster_before + 1u);
     CHECK(fc.metrics_calls == metrics_before);
     CHECK(blood_android_text_atlas_take_dirty_rect(a, &x0, &y0, &x1, &y1));
-    CHECK(x0 == 0u && x1 == 256u && y0 == 0u && y1 == 14u);
+    CHECK(x0 == 0u && x1 == 34u && y0 == 0u && y1 == 14u);
     // 1 px outer border remains zeroed after clear_plane.
     const uint8_t *px = blood_android_text_atlas_pixels(a, NULL);
     CHECK(px[0] == 0u && px[256u] == 0u && px[256u + 11u] == 0u && px[13u * 256u + 1u] == 0u);
@@ -1539,10 +1550,164 @@ static int run_text_atlas_descender_clip_tests(void) {
     return 0;
 }
 
+static void sim_gpu_upload(uint8_t *gpu, const BloodAndroidTextAtlas *p,
+                           uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+    if (p->stride == 1u) {
+        x0 &= ~3u;
+        uint32_t ax1 = (x1 + 3u) & ~3u;
+        x1 = ax1 > p->dim ? p->dim : ax1;
+    }
+    size_t row_bytes = (size_t)p->dim * p->stride;
+    size_t copy_bytes = (size_t)(x1 - x0) * p->stride;
+    for (uint32_t y = y0; y < y1; ++y) {
+        memcpy(gpu + (size_t)y * row_bytes + (size_t)x0 * p->stride,
+               p->pixels + (size_t)y * row_bytes + (size_t)x0 * p->stride,
+               copy_bytes);
+    }
+}
+
+static bool sim_gpu_border_zero(const uint8_t *gpu, const BloodAndroidTextAtlas *p,
+                                uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    if (x == 0u || y == 0u || x + w >= p->dim || y + h >= p->height) return false;
+    size_t row_bytes = (size_t)p->dim * p->stride;
+    for (uint32_t cx = x - 1u; cx <= x + w; ++cx) {
+        for (uint32_t c = 0u; c < p->stride; ++c) {
+            if (gpu[(size_t)(y - 1u) * row_bytes + (size_t)cx * p->stride + c] != 0u) return false;
+            if (gpu[(size_t)(y + h) * row_bytes + (size_t)cx * p->stride + c] != 0u) return false;
+        }
+    }
+    for (uint32_t cy = y; cy < y + h; ++cy) {
+        for (uint32_t c = 0u; c < p->stride; ++c) {
+            if (gpu[(size_t)cy * row_bytes + (size_t)(x - 1u) * p->stride + c] != 0u) return false;
+            if (gpu[(size_t)cy * row_bytes + (size_t)(x + w) * p->stride + c] != 0u) return false;
+        }
+    }
+    return true;
+}
+
+static int run_text_atlas_compact_tests(void) {
+    const uint8_t keys[] = "s0s1s2s3s4l0n0n1";
+    const uint32_t klen = (uint32_t)(sizeof(keys) - 1u);
+    BloodAndroidTextQuad q[2];
+    uint32_t bn = 0u, on = 0u;
+
+    for (uint32_t is_color = 0u; is_color < 2u; ++is_color) {
+        AtlasFakeCtx fc = { .w = 200u, .h = 20u, .color = is_color != 0u };
+        BloodAndroidTextSource src = {
+            .ctx = &fc,
+            .rasterize = atlas_fake_rasterize,
+            .font_metrics = atlas_fake_metrics,
+            .free_bitmap = blood_android_text_free_bitmap,
+            .encoded = is_color == 0u,
+        };
+        BloodAndroidTextAtlas *a = blood_android_text_atlas_create(256u, 1.0f, &src);
+        CHECK(a != NULL);
+
+        // Fill 5 stale shelves (each 200x20 occupies its own shelf in 256-wide atlas).
+        for (uint32_t i = 0u; i < 5u; ++i) {
+            TextRun tr = make_test_run(i * 2u, 2u, 224u, 200u, 50u, (uint8_t)(10u + i));
+            CHECK(blood_android_text_atlas_shape(a, &tr, 1u, keys, klen, NULL, 0u, q, 2u, &bn, &on));
+            CHECK(bn == 1u);
+        }
+        BloodAndroidTextAtlas *p = is_color ? blood_android_text_atlas_color(a, NULL) : a;
+        CHECK(p != NULL);
+        CHECK(p->stride == (is_color ? 4u : 1u));
+
+        // Advance frame_seq past the 5 stale entries, then insert one narrow live entry.
+        a->frame_seq += 5u;
+        if (a->color) a->color->frame_seq = a->frame_seq;
+        fc.w = 24u;
+        fc.h = 12u;
+        TextRun live = make_test_run(10u, 2u, 224u, 30u, 180u, 90u);
+        CHECK(blood_android_text_atlas_shape(a, &live, 1u, keys, klen, NULL, 0u, q, 2u, &bn, &on));
+        CHECK(bn == 1u);
+        uint32_t old_used = p->shelf_y + p->shelf_h + 1u;
+        CHECK(old_used > 100u);
+        (void)blood_android_text_atlas_take_dirty_rect(p, NULL, NULL, NULL, NULL);
+
+        // Simulate a GPU image holding stale 0xFF texels everywhere before compaction.
+        size_t gpu_bytes = (size_t)p->dim * p->height * p->stride;
+        uint8_t *gpu = (uint8_t *)malloc(gpu_bytes);
+        CHECK(gpu != NULL);
+        memset(gpu, 0xFF, gpu_bytes);
+
+        // 1. Compaction keeps only the live 24x12 entry at (1, 1) and marks only
+        //    [0, 26) x [0, 14) dirty instead of [0, 256) x [0, old_used).
+        uint64_t gen0 = p->generation;
+        CHECK(compact_plane(p, a->frame_seq));
+        CHECK(p->generation == gen0 + 1u);
+        CHECK(p->entry_count == 1u);
+        uint32_t x0 = 0u, y0 = 0u, x1 = 0u, y1 = 0u;
+        CHECK(blood_android_text_atlas_take_dirty_rect(p, &x0, &y0, &x1, &y1));
+        CHECK(x0 == 0u && x1 == 26u && y0 == 0u && y1 == 14u);
+        CHECK(y1 < old_used && x1 < p->dim);
+        sim_gpu_upload(gpu, p, x0, y0, x1, y1);
+        CHECK(sim_gpu_border_zero(gpu, p, 1u, 1u, 24u, 12u));
+        // Rows >= new_used were not uploaded and still hold stale 0xFF in the simulated GPU.
+        CHECK(gpu[(size_t)20u * p->dim * p->stride + 4u * p->stride] == 0xFFu);
+
+        // 2. Next allocation on the same shelf past dirty_right (x=26) and a wide
+        //    allocation on a new shelf past new_used (y=14) both upload their full
+        //    1 px zero gutter over the stale GPU texels.
+        fc.w = 16u;
+        fc.h = 10u;
+        TextRun n0 = make_test_run(12u, 2u, 224u, 90u, 40u, 210u);
+        CHECK(blood_android_text_atlas_shape(a, &n0, 1u, keys, klen, NULL, 0u, q, 2u, &bn, &on));
+        CHECK(bn == 1u);
+        CHECK(blood_android_text_atlas_take_dirty_rect(p, &x0, &y0, &x1, &y1));
+        CHECK(x0 == 25u && x1 == 43u && y0 == 0u && y1 == 12u);
+        sim_gpu_upload(gpu, p, x0, y0, x1, y1);
+        CHECK(sim_gpu_border_zero(gpu, p, 26u, 1u, 16u, 10u));
+
+        fc.w = 220u;
+        fc.h = 16u;
+        TextRun n1 = make_test_run(14u, 2u, 224u, 120u, 120u, 10u);
+        CHECK(blood_android_text_atlas_shape(a, &n1, 1u, keys, klen, NULL, 0u, q, 2u, &bn, &on));
+        CHECK(bn == 1u);
+        CHECK(blood_android_text_atlas_take_dirty_rect(p, &x0, &y0, &x1, &y1));
+        CHECK(x0 == 0u && x1 == 222u && y0 == 13u && y1 == 31u);
+        sim_gpu_upload(gpu, p, x0, y0, x1, y1);
+        CHECK(sim_gpu_border_zero(gpu, p, 1u, 14u, 220u, 16u));
+        free(gpu);
+
+        // 3. OOM fallback clears the plane with clear_plane's dirty-rect contract.
+        uint64_t gen_oom = p->generation;
+        g_fail_atlas_malloc = true;
+        CHECK(!compact_plane(p, a->frame_seq));
+        g_fail_atlas_malloc = false;
+        CHECK(p->generation == gen_oom + 1u && p->entry_count == 0u);
+        if (is_color) {
+            CHECK(!blood_android_text_atlas_take_dirty_rect(p, &x0, &y0, &x1, &y1));
+        } else {
+            CHECK(blood_android_text_atlas_take_dirty_rect(p, &x0, &y0, &x1, &y1));
+            CHECK(x0 == 0u && x1 == 256u && y0 == 0u && y1 == 1u);
+        }
+
+        // 4. Empty repack (all entries stale, new_used == 0) clears cleanly.
+        fc.w = 12u;
+        fc.h = 8u;
+        CHECK(blood_android_text_atlas_shape(a, &live, 1u, keys, klen, NULL, 0u, q, 2u, &bn, &on));
+        (void)blood_android_text_atlas_take_dirty_rect(p, NULL, NULL, NULL, NULL);
+        uint64_t gen_empty = p->generation;
+        CHECK(!compact_plane(p, a->frame_seq + 10u));
+        CHECK(p->generation == gen_empty + 1u && p->entry_count == 0u);
+        if (is_color) {
+            CHECK(!blood_android_text_atlas_take_dirty_rect(p, &x0, &y0, &x1, &y1));
+        } else {
+            CHECK(blood_android_text_atlas_take_dirty_rect(p, &x0, &y0, &x1, &y1));
+            CHECK(x0 == 0u && x1 == 256u && y0 == 0u && y1 == 1u);
+        }
+
+        blood_android_text_atlas_destroy(a);
+    }
+    return 0;
+}
+
 int main(void) {
     if (run_android_text_tests() != 0) return 1;
     if (run_text_scratch_tests() != 0) return 1;
     if (run_text_atlas_perf_tests() != 0) return 1;
+    if (run_text_atlas_compact_tests() != 0) return 1;
     if (run_text_locale_tests() != 0) return 1;
     if (run_text_atlas_descender_clip_tests() != 0) return 1;
     printf("vulkan_android_test[android-text]: ok\n");
