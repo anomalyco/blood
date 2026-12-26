@@ -8,7 +8,7 @@ Blood's own packages. With a released compiler, `blood pkg add csv` fetches the 
 
 - `arrow` (early): Apache Arrow arrays, record batches, compute kernels and IPC files
 - `cbor` (early): CBOR encoding and decoding
-- `config`: settings merged from `.env` and TOML, with secrets kept out of errors
+- `config`: settings from `.env` (dotenv) and TOML, secrets kept out of errors
 - `csv`: CSV and TSV reading and writing
 - `gguf` (early): GGUF model headers, metadata and tensor tables
 - `html` (early): entities and escaping
@@ -45,7 +45,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 ## Networking
 
 - `grpc`: gRPC clients and servers
-- `http`: HTTP/1.1 and HTTP/2 clients and servers, routing, SSE and WebSockets
+- `http`: HTTP/1.1 and HTTP/2 clients/servers, routing, OpenAPI, SSE and WebSockets
 - `http.h3` (early): HTTP/3 over `quic`
 - `http.tls`: HTTPS for `http` clients
 - `jsonrpc` (early): JSON-RPC 2.0 messages, clients and servers
@@ -68,16 +68,16 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 
 - `bitmap` (early): dense and Roaring bitmaps
 - `blas`, `blas.cblas` (early): vector and matrix routines, in Blood or on Accelerate and OpenBLAS
-- `cache` (early): bounded caches with LRU or TinyLFU eviction and expiry
+- `cache` (early): bounded LRU/TinyLFU caches with TTL/TTI and single-flight loading
 - `decimal` (early): exact decimal arithmetic for money
 - `graph` (early): graphs, traversals and shortest paths
 - `kmeans`: k-means clustering
 - `math`: 2D and 3D vectors, matrices and quaternions
 - `math.tex`: parses and lays out LaTeX math
 - `pool`: bounded pools for connections and other resources
-- `ratelimit` (early): token-bucket rate limits
+- `ratelimit` (early): token-bucket and GCRA rate limits
 - `rational` (early): exact fractions
-- `schedule`: retry and repeat schedules with jitter
+- `schedule`: retry/repeat schedules: backoff, jitter and 5-field cron
 - `sketch` (early): Bloom and cuckoo filters, HyperLogLog, Count-Min and KLL
 - `trie` (early): radix tries and IP routing tables
 - `uint` (early): 128, 256 and 512-bit unsigned integers
