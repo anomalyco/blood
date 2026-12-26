@@ -149,6 +149,7 @@ priv struct ReactorHub {
     priv shutting_down: bool,
     priv initializing: bool,
     priv has_leader: bool,
+    priv leader_polling: bool,
     priv cancel_all_epoch: u64,
     priv core: Option<ClientReactorCore>,
     priv waker: Option<std.sys.Waker>,
@@ -189,16 +190,53 @@ priv enum LeadPost {
     },
 }
 
-priv enum CloseAdmit {
-    Unavailable,
-    Done(Option<ClientError>),
-    Queued(WaitId),
+/// Caller cancellation lifecycle across one `reactor_wait_from_step` call.
+@derive(Copy, Eq)
+priv enum CancelState {
+    Ignored,
+    Watching,
+    Triggered,
+    Sent,
 }
 
-priv enum ReadAdmit {
+/// Per-waiter scratch buffers and cancellation/wake state carried across hub-lock rounds.
+priv struct WaitContext {
+    priv cancel: CancelState,
+    priv wake_needed: bool,
+    priv wakes: Vec<std.sync.Shared<std.sync.WaitFlag>>,
+    priv drops: Vec<std.sync.Shared<std.sync.WaitFlag>>,
+}
+
+/// Next transition of the sticky poll-only leader loop; every active/shutdown arm owns `core`.
+priv enum LeadNext {
+    Poll { core: ClientReactorCore },
+    Done { outcome: WaitOutcome, drop_core: Option<ClientReactorCore> },
+    Reloop { drop_core: Option<ClientReactorCore> },
+    Shutdown {
+        core: ClientReactorCore,
+        waker: Option<std.sys.Waker>,
+        done: std.sync.Shared<std.sync.WaitFlag>,
+    },
+}
+
+priv enum OpenSubmit {
+    Cancelled,
+    NeedInit(PreparedOpen),
+    Started { wid: WaitId, step: WaitStep },
+}
+
+priv enum ReadSubmit {
+    BadIssuer,
     Unavailable,
-    Done(Result<ClientBodyChunk, ClientError>),
-    Queued(WaitId),
+    Immediate(Result<ClientBodyChunk, ClientError>),
+    Started { issuer: BodyMintCap, wid: WaitId, step: WaitStep },
+}
+
+priv enum CloseSubmit {
+    BadIssuer,
+    Unavailable,
+    DoneNow(Option<ClientError>),
+    Started { issuer: BodyMintCap, wid: WaitId, step: WaitStep },
 }
 
 priv enum CloseAction {
@@ -254,6 +292,7 @@ priv fn reactor_hub_new() -> std.sync.Mutex<ReactorHub> {
         shutting_down: false,
         initializing: false,
         has_leader: false,
+        leader_polling: false,
         cancel_all_epoch: 0u64,
         core: Option.None,
         waker: Option.None,
@@ -382,6 +421,55 @@ priv fn reactor_share_waker(h: ReactorHub) -> Option<std.sys.Waker> {
         .Some(w) => Option.Some(w.share()),
         .None => Option.None,
     }
+}
+
+/// Returns a waker handle only when the leader is inside (or entering) `wait_poll`. Coalescing
+/// and retry after a failed kernel wake stay in `std.sys.Waker.wake` (`WAKE_STATE_RETRY`).
+priv fn reactor_take_wake(h: ReactorHub) -> Option<std.sys.Waker> {
+    if !h.leader_polling { return .None }
+    reactor_share_waker(h)
+}
+
+/// True when any command queue on `h` holds at least one pending item.
+priv fn reactor_has_cmds(h: ReactorHub) -> bool {
+    !h.hi_cmds.is_empty() || !h.read_cmds.is_empty() || h.open_cmds.len_linear() > 0
+}
+
+/// Shuts down an optional displaced `ClientReactorCore` outside the hub mutex.
+priv fn reactor_drop_core(move drop_core: Option<ClientReactorCore>)
+    needs { std.sys.Net, std.sys.Poll } {
+    if move drop_core is .Some(unused) { unused.shutdown() }
+}
+
+/// Creates a fresh `WaitContext` with `wake_needed` armed for the caller's first park.
+priv fn wait_context_new(cancel: CancelState) -> WaitContext {
+    WaitContext {
+        cancel,
+        wake_needed: true,
+        wakes: Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>(),
+        drops: Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>(),
+    }
+}
+
+/// Samples `tok` and transitions `Watching` to `Triggered` once cancellation is observed.
+priv fn wait_context_refresh_cancel(mut ctx: WaitContext, tok: std.tasks.CancelToken)
+    needs { std.tasks.Tasks } {
+    if ctx.cancel is .Watching && reactor_is_cancelled(tok) {
+        ctx.cancel = .Triggered
+    }
+}
+
+/// Notifies queued wakes and releases queued `WaitFlag` handles outside the hub mutex.
+priv fn wait_context_flush(mut ctx: WaitContext) {
+    reactor_drain_notify_wakes(mut ctx.wakes)
+    reactor_drain_release_flags(mut ctx.drops)
+}
+
+/// Releases any remaining `WaitFlag` handles when exiting a wait without pending notifications.
+priv fn wait_context_finish(move ctx: WaitContext) {
+    let WaitContext { wakes, drops, .. } = move ctx
+    reactor_notify_wakes(move wakes)
+    reactor_release_flags(move drops)
 }
 
 /// Closes an uncollected `Opened` body handle, routing detached slots through `ReadyBodies` and
@@ -1208,7 +1296,7 @@ priv fn reactor_drain_cmds(
     now_ns: u64,
     mut wakes: Vec<std.sync.Shared<std.sync.WaitFlag>>,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    if h.hi_cmds.len() == 0u64 && h.read_cmds.len() == 0u64 && h.open_cmds.len_linear() == 0u64 {
+    if !reactor_has_cmds(h) {
         return false
     }
     let hi: Vec<HiCmd> = std.mem.replace<Vec<HiCmd>>(mut h.hi_cmds, [])
@@ -1487,8 +1575,7 @@ priv fn reactor_hub_close(hub: std.sync.Mutex<ReactorHub>) needs { std.sys.Net, 
                 let sd: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.share<std.sync.WaitFlag>(h.shutdown_done)
                 return CloseAction.WaitDone { flag: move sd, waker: Option.None }
             }
-            let has_work: bool = h.core is .Some(_) || h.waker is .Some(_)
-                || h.hi_cmds.len() > 0u64 || h.read_cmds.len() > 0u64 || h.open_cmds.len_linear() > 0u64
+            let has_work = h.core is .Some || h.waker is .Some || reactor_has_cmds(h)
             if !has_work {
                 let already: bool = std.sync.Shared.with<std.sync.WaitFlag, bool>(h.shutdown_done, |wf: std.sync.WaitFlag| -> bool { wf.is_set() })
                 if already {
@@ -1576,23 +1663,34 @@ priv fn reactor_is_cancelled(tok: std.tasks.CancelToken) -> bool needs { std.tas
     tok.is_cancelled() || std.tasks.scope_cancelled()
 }
 
-/// Ends a leader's turn on a closed hub: fails every waiter and hands `core` out to be shut down
-/// outside the mutex.
+/// Clears leader state, zeroes live counters, and fails every waiter on a closed hub, returning
+/// `(waker, shutdown_done)` so the caller can shut `core` down outside the mutex.
+priv fn reactor_begin_shutdown_locked(
+    mut h: ReactorHub,
+    core: ClientReactorCore,
+    mut wakes: Vec<std.sync.Shared<std.sync.WaitFlag>>,
+) -> (Option<std.sys.Waker>, std.sync.Shared<std.sync.WaitFlag>) {
+    h.has_leader = false
+    h.leader_polling = false
+    h.shutting_down = true
+    reactor_sync_stats(mut h, core)
+    h.stat_active = 0
+    h.stat_open_body = 0
+    h.stat_idle = 0
+    let sw = std.mem.replace<Option<std.sys.Waker>>(mut h.waker, .None)
+    reactor_fail_all_for_shutdown(mut h, mut wakes)
+    let sd = std.sync.Shared.share<std.sync.WaitFlag>(h.shutdown_done)
+    (move sw, move sd)
+}
+
+/// Ends a batch leader's turn on a closed hub, handing `core` out to shut down outside the mutex.
 priv fn reactor_lead_closed(
     mut h: ReactorHub,
     move core: ClientReactorCore,
     mut wakes: Vec<std.sync.Shared<std.sync.WaitFlag>>,
 ) -> LeadPost {
-    h.has_leader = false
-    h.shutting_down = true
-    reactor_sync_stats(mut h, core)
-    h.stat_active = 0u64
-    h.stat_open_body = 0u64
-    h.stat_idle = 0u64
-    let sw: Option<std.sys.Waker> = std.mem.replace<Option<std.sys.Waker>>(mut h.waker, Option.None)
-    reactor_fail_all_for_shutdown(mut h, mut wakes)
-    let sd: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.share<std.sync.WaitFlag>(h.shutdown_done)
-    LeadPost.Shutdown { core: move core, waker: move sw, done: move sd }
+    let (sw, sd) = reactor_begin_shutdown_locked(mut h, core, mut wakes)
+    .Shutdown { core: move core, waker: move sw, done: move sd }
 }
 
 /// Runs the part of a leader's turn that must stay outside the mutex: waking peers, or shutting the
@@ -1604,7 +1702,7 @@ priv fn reactor_finish_lead(
 ) needs { std.sys.Net, std.sys.Poll } {
     match move post {
         LeadPost.Continue { drop_core } => {
-            if move drop_core is .Some(unused) { unused.shutdown() }
+            reactor_drop_core(move drop_core)
             reactor_drain_notify_wakes(mut wakes)
         },
         LeadPost.Shutdown { core: sc, waker: sw, done: sd } => {
@@ -1617,177 +1715,280 @@ priv fn reactor_finish_lead(
     }
 }
 
+/// Enqueues a single `HiCmd.Cancel` for `wid` once `ctx.cancel` reaches `Triggered`.
+priv fn reactor_record_cancel(mut h: ReactorHub, wid: WaitId, mut ctx: WaitContext) {
+    if !(ctx.cancel is .Triggered) { return }
+    ctx.cancel = .Sent
+    if reactor_waiter_valid(h, wid) && !h.waiters[wid.idx.to_u64()].cancel_requested {
+        reactor_mark_cancel_requested(mut h, wid.idx.to_u64())
+        if reactor_waiter_needs_cancel_cmd(h, wid) {
+            h.hi_cmds.push(.Cancel { wid })
+            ctx.wake_needed = true
+        }
+    }
+}
+
+/// Returns `core` to `h`, clears leader flags, wakes the next parked waiter if needed, and returns
+/// any displaced core so the caller drops it outside the hub mutex.
+priv fn reactor_return_core(
+    mut h: ReactorHub,
+    move core: ClientReactorCore,
+    mut wakes: Vec<std.sync.Shared<std.sync.WaitFlag>>,
+) -> Option<ClientReactorCore> {
+    let old_c = std.mem.replace<Option<ClientReactorCore>>(mut h.core, .Some(move core))
+    h.has_leader = false
+    h.leader_polling = false
+    reactor_maybe_wake_leader(mut h, mut wakes)
+    move old_c
+}
+
+/// Decides the next action for `wid` while holding the hub mutex. Drains queued commands under
+/// the lock when taking leadership and always syncs stats before returning.
+priv fn reactor_step_locked(
+    mut h: ReactorHub,
+    wid: WaitId,
+    mut ctx: WaitContext,
+) -> WaitStep needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    if h.closed {
+        reactor_clear_waiter_flag(mut h, wid, mut ctx.drops)
+        if h.has_leader || h.shutting_down {
+            let w_opt = reactor_share_waker(h)
+            let sd = std.sync.Shared.share<std.sync.WaitFlag>(h.shutdown_done)
+            return .Park { flag: move sd, cancelable: false, waker: move w_opt }
+        }
+        let out = reactor_take_and_free_waiter(mut h, wid, mut ctx.drops)
+        return .Done { outcome: move out, drop_core: .None }
+    }
+
+    reactor_record_cancel(mut h, wid, mut ctx)
+
+    if reactor_waiter_is_done(h, wid) {
+        let out = reactor_take_and_free_waiter(mut h, wid, mut ctx.drops)
+        if !h.has_leader { reactor_maybe_wake_leader(mut h, mut ctx.wakes) }
+        return .Done { outcome: move out, drop_core: .None }
+    }
+
+    if !h.has_leader {
+        let core_opt = std.mem.replace<Option<ClientReactorCore>>(mut h.core, .None)
+        match move core_opt {
+            .None => {
+                let out = reactor_take_and_free_waiter(mut h, wid, mut ctx.drops)
+                return .Done { outcome: move out, drop_core: .None }
+            },
+            .Some(core) => {
+                reactor_clear_waiter_flag(mut h, wid, mut ctx.drops)
+                ctx.wake_needed = false
+                if reactor_has_cmds(h) || !h.close_idle_waiters.is_empty() {
+                    let now_ns = std.sys.Clock.now()
+                    let _ = reactor_drain_cmds(mut h, mut core, now_ns, mut ctx.wakes)
+                    reactor_resolve_close_idle_waiters(mut h, core, true, mut ctx.wakes)
+                    reactor_sync_stats(mut h, core)
+                    if reactor_waiter_is_done(h, wid) {
+                        let out = reactor_take_and_free_waiter(mut h, wid, mut ctx.drops)
+                        let drop_core = reactor_return_core(mut h, move core, mut ctx.wakes)
+                        return .Done { outcome: move out, drop_core: move drop_core }
+                    }
+                }
+                h.has_leader = true
+                h.leader_polling = true
+                return .Lead { core: move core }
+            },
+        }
+    }
+
+    let reused_flag: Option<std.sync.Shared<std.sync.WaitFlag>> = if reactor_waiter_valid(h, wid) {
+        match h.waiters[wid.idx.to_u64()].flag {
+            .Some(existing) => {
+                let already_set = std.sync.Shared.with<std.sync.WaitFlag, bool>(
+                    existing,
+                    { f => f.is_set() },
+                )
+                if !already_set {
+                    .Some(std.sync.Shared.share<std.sync.WaitFlag>(existing))
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let flag: std.sync.Shared<std.sync.WaitFlag> = match move reused_flag {
+        .Some(f) => move f,
+        .None => {
+            let fresh = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+            let stored = std.sync.Shared.share<std.sync.WaitFlag>(fresh)
+            if reactor_waiter_valid(h, wid) {
+                reactor_set_waiter_flag(mut h, wid, move stored, mut ctx.drops)
+            } else {
+                ctx.drops.push_linear(move stored)
+            }
+            move fresh
+        },
+    }
+    let w_opt: Option<std.sys.Waker> = if ctx.wake_needed {
+        ctx.wake_needed = false
+        reactor_take_wake(h)
+    } else {
+        .None
+    }
+    // Once its scope is cancelled the caller waits here for the leader to act on its `Cancel`,
+    // so that park must not end on the same cancellation again.
+    .Park { flag: move flag, cancelable: ctx.cancel is .Watching, waker: move w_opt }
+}
+
+/// Keeps `core` across `wait_poll` rounds until `wid` resolves, a poll error releases leadership,
+/// or the hub closes, avoiding a lock/unlock and leader handoff on every poll round.
+priv fn reactor_run_leader(
+    hub: std.sync.Mutex<ReactorHub>,
+    wid: WaitId,
+    tok: std.tasks.CancelToken,
+    mut ctx: WaitContext,
+    move initial_core: ClientReactorCore,
+) -> Option<WaitOutcome>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    loop (core: ClientReactorCore = move initial_core) {
+        wait_context_flush(mut ctx)
+        let poll_cap = reactor_cancel_cap(tok, ctx.cancel is .Watching)
+        let poll_res: Result<u64, std.sys.IoError> = try {
+            .Ok(core.wait_poll(poll_cap)?)
+        } catch {
+            err => .Err(err),
+        }
+        wait_context_refresh_cancel(mut ctx, tok)
+        let now_ns = std.sys.Clock.now()
+        let nxt = std.sync.Mutex.with<ReactorHub, LeadNext>(hub, { mut h =>
+            h.leader_polling = false
+            if h.closed {
+                let (sw, sd) = reactor_begin_shutdown_locked(mut h, core, mut ctx.wakes)
+                return .Shutdown { core: move core, waker: move sw, done: move sd }
+            }
+            wait_context_refresh_cancel(mut ctx, tok)
+            reactor_record_cancel(mut h, wid, mut ctx)
+            // Drain commands ahead of dispatching ready events so cancels beat new work.
+            let _ = reactor_drain_cmds(mut h, mut core, now_ns, mut ctx.wakes)
+            let poll_err = false
+            match poll_res {
+                .Ok(n_ready) => {
+                    if n_ready > 0 {
+                        core.dispatch_ready(now_ns)
+                        reactor_flush_events(mut h, mut core, now_ns, .None, mut ctx.wakes)
+                    }
+                    reactor_resolve_close_idle_waiters(mut h, core, true, mut ctx.wakes)
+                },
+                .Err(io_err) => {
+                    reactor_fail_waiter_io(mut h, mut core, wid, io_err, now_ns, mut ctx.wakes)
+                    reactor_resolve_close_idle_waiters(mut h, core, false, mut ctx.wakes)
+                    poll_err = true
+                },
+            }
+            // Re-sample cancellation after dispatch so a cancel arriving while awaiting the lock
+            // or dispatching cancels a newly completed ReadDone/Opened before returning it.
+            wait_context_refresh_cancel(mut ctx, tok)
+            if ctx.cancel is .Triggered {
+                reactor_record_cancel(mut h, wid, mut ctx)
+                if !h.hi_cmds.is_empty() {
+                    let hi = std.mem.replace<Vec<HiCmd>>(mut h.hi_cmds, [])
+                    reactor_drain_hi_cmds(mut h, mut core, hi, now_ns, mut ctx.wakes)
+                }
+            }
+            reactor_sync_stats(mut h, core)
+            if reactor_waiter_is_done(h, wid) {
+                let out = reactor_take_and_free_waiter(mut h, wid, mut ctx.drops)
+                let drop_core = reactor_return_core(mut h, move core, mut ctx.wakes)
+                return .Done { outcome: move out, drop_core: move drop_core }
+            }
+            if poll_err {
+                let drop_core = reactor_return_core(mut h, move core, mut ctx.wakes)
+                return .Reloop { drop_core: move drop_core }
+            }
+            h.leader_polling = true
+            .Poll { core: move core }
+        })
+        match move nxt {
+            .Poll { core: next_core } => continue(move next_core),
+            .Done { outcome, drop_core } => {
+                reactor_drop_core(move drop_core)
+                wait_context_flush(mut ctx)
+                return .Some(move outcome)
+            },
+            .Reloop { drop_core } => {
+                reactor_drop_core(move drop_core)
+                wait_context_flush(mut ctx)
+                return .None
+            },
+            .Shutdown { core: sc, waker: sw, done: sd } => {
+                let shut_wakes = std.mem.replace<Vec<std.sync.Shared<std.sync.WaitFlag>>>(
+                    mut ctx.wakes,
+                    Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>(),
+                )
+                reactor_finish_shutdown(hub, .Some(move sc), move sw, move shut_wakes, move sd)
+                return .None
+            },
+        }
+    }
+}
+
+/// Drives `wid` to completion starting from an already-computed first `WaitStep`.
+priv fn reactor_wait_from_step(
+    hub: std.sync.Mutex<ReactorHub>,
+    wid: WaitId,
+    tok: std.tasks.CancelToken,
+    move first: WaitStep,
+    move ctx: WaitContext,
+) -> WaitOutcome
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    loop (cur: WaitStep = move first) {
+        wait_context_flush(mut ctx)
+        match move cur {
+            .Done { outcome, drop_core } => {
+                reactor_drop_core(move drop_core)
+                wait_context_finish(move ctx)
+                return move outcome
+            },
+            .Park { flag, cancelable, waker } => {
+                reactor_ring_waker(move waker)
+                reactor_park(move flag, cancelable, reactor_cancel_cap(tok, cancelable))
+            },
+            .Lead { core } => {
+                let res = reactor_run_leader(hub, wid, tok, mut ctx, move core)
+                match move res {
+                    .Some(outcome) => {
+                        wait_context_finish(move ctx)
+                        return move outcome
+                    },
+                    .None => (),
+                }
+            },
+        }
+        wait_context_refresh_cancel(mut ctx, tok)
+        let nxt = std.sync.Mutex.with<ReactorHub, WaitStep>(hub, { mut h =>
+            reactor_step_locked(mut h, wid, mut ctx)
+        })
+        continue(move nxt)
+    }
+}
+
 priv fn reactor_wait_for(
     hub: std.sync.Mutex<ReactorHub>,
     wid: WaitId,
     tok: std.tasks.CancelToken,
     check_cancel: bool,
-) -> WaitOutcome needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
-    let wake_needed: bool = true
-    let sent_cancel: bool = false
-    let wakes: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
-    let drops: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
-
-    loop {
-        let cancelled_now: bool = check_cancel && reactor_is_cancelled(tok)
-
-        let step: WaitStep = std.sync.Mutex.with<ReactorHub, WaitStep>(hub, |mut h: ReactorHub| -> WaitStep {
-            if h.closed {
-                reactor_clear_waiter_flag(mut h, wid, mut drops)
-                if h.has_leader || h.shutting_down {
-                    let w_opt: Option<std.sys.Waker> = reactor_share_waker(h)
-                    let sd: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.share<std.sync.WaitFlag>(h.shutdown_done)
-                    return WaitStep.Park { flag: move sd, cancelable: false, waker: move w_opt }
-                }
-                let out: WaitOutcome = reactor_take_and_free_waiter(mut h, wid, mut drops)
-                return WaitStep.Done { outcome: move out, drop_core: Option.None }
-            }
-
-            if cancelled_now && !sent_cancel {
-                sent_cancel = true
-                if reactor_waiter_valid(h, wid) && !h.waiters[wid.idx.to_u64()].cancel_requested {
-                    reactor_mark_cancel_requested(mut h, wid.idx.to_u64())
-                    if reactor_waiter_needs_cancel_cmd(h, wid) {
-                        h.hi_cmds.push(HiCmd.Cancel { wid })
-                        wake_needed = true
-                    }
-                }
-            }
-
-            if !h.has_leader && h.core is .Some(_) {
-                reactor_clear_waiter_flag(mut h, wid, mut drops)
-                let core_opt: Option<ClientReactorCore> = std.mem.replace<Option<ClientReactorCore>>(mut h.core, Option.None)
-                if move core_opt is .Some(core) {
-                    let now_ns: u64 = std.sys.Clock.now()
-                    let _ = reactor_drain_cmds(mut h, mut core, now_ns, mut wakes)
-                    reactor_resolve_close_idle_waiters(mut h, core, true, mut wakes)
-                    reactor_sync_stats(mut h, core)
-                    if reactor_waiter_is_done(h, wid) {
-                        let out: WaitOutcome = reactor_take_and_free_waiter(mut h, wid, mut drops)
-                        let old_c: Option<ClientReactorCore> = std.mem.replace<Option<ClientReactorCore>>(mut h.core, Option.Some(move core))
-                        reactor_maybe_wake_leader(mut h, mut wakes)
-                        return WaitStep.Done { outcome: move out, drop_core: move old_c }
-                    }
-                    h.has_leader = true
-                    return WaitStep.Lead { core: move core }
-                }
-            }
-
-            if reactor_waiter_is_done(h, wid) || (!h.has_leader && h.core is .None) {
-                let out: WaitOutcome = reactor_take_and_free_waiter(mut h, wid, mut drops)
-                return WaitStep.Done { outcome: move out, drop_core: Option.None }
-            }
-
-            let reused_flag: Option<std.sync.Shared<std.sync.WaitFlag>> = if reactor_waiter_valid(h, wid) {
-                match h.waiters[wid.idx.to_u64()].flag {
-                    .Some(existing) => {
-                        let already_set: bool = std.sync.Shared.with<std.sync.WaitFlag, bool>(existing, |wf: std.sync.WaitFlag| -> bool {
-                            wf.is_set()
-                        })
-                        if !already_set {
-                            Option.Some(std.sync.Shared.share<std.sync.WaitFlag>(existing))
-                        } else {
-                            Option.None
-                        }
-                    },
-                    .None => Option.None,
-                }
-            } else {
-                Option.None
-            }
-            let flag: std.sync.Shared<std.sync.WaitFlag> = match move reused_flag {
-                .Some(f) => move f,
-                .None => {
-                    let fresh: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
-                    let stored: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.share<std.sync.WaitFlag>(fresh)
-                    if reactor_waiter_valid(h, wid) {
-                        reactor_set_waiter_flag(mut h, wid, move stored, mut drops)
-                    } else {
-                        drops.push_linear(move stored)
-                    }
-                    move fresh
-                },
-            }
-            let w_opt: Option<std.sys.Waker> = if wake_needed {
-                wake_needed = false
-                reactor_share_waker(h)
-            } else {
-                Option.None
-            }
-            // Once its scope is cancelled the caller waits here for the leader to act on its
-            // `Cancel`, so that park must not end on the same cancellation again.
-            WaitStep.Park { flag: move flag, cancelable: check_cancel && !cancelled_now, waker: move w_opt }
-        })
-
-        reactor_drain_notify_wakes(mut wakes)
-        reactor_drain_release_flags(mut drops)
-
-        match move step {
-            WaitStep.Done { outcome, drop_core } => {
-                if move drop_core is .Some(unused) { unused.shutdown() }
-                reactor_release_flags(move wakes)
-                reactor_release_flags(move drops)
-                return move outcome
-            },
-            WaitStep.Park { flag, cancelable, waker } => {
-                reactor_ring_waker(move waker)
-                reactor_park(move flag, cancelable, reactor_cancel_cap(tok, cancelable))
-            },
-            WaitStep.Lead { core } => {
-                let poll_cap: Option<u64> = reactor_cancel_cap(tok, check_cancel && !cancelled_now)
-                let poll_res: Result<u64, std.sys.IoError> = try {
-                    Result<u64, std.sys.IoError>.Ok(core.wait_poll(poll_cap)?)
-                } catch {
-                    err => Result<u64, std.sys.IoError>.Err(err),
-                }
-                let post_cancelled = check_cancel && reactor_is_cancelled(tok)
-                let now_ns: u64 = std.sys.Clock.now()
-                let post: LeadPost = std.sync.Mutex.with<ReactorHub, LeadPost>(hub, |mut h: ReactorHub| -> LeadPost {
-                    if h.closed {
-                        return reactor_lead_closed(mut h, move core, mut wakes)
-                    }
-                    // Record cancellation observed during wait_poll before dispatching so a
-                    // just-completed open is aborted instead of detached and pooled.
-                    if check_cancel && !sent_cancel
-                        && (post_cancelled || std.tasks.scope_cancelled()) {
-                        sent_cancel = true
-                        if reactor_waiter_valid(h, wid)
-                            && !h.waiters[wid.idx.to_u64()].cancel_requested {
-                            reactor_mark_cancel_requested(mut h, wid.idx.to_u64())
-                            if reactor_waiter_needs_cancel_cmd(h, wid) {
-                                h.hi_cmds.push(.Cancel { wid })
-                            }
-                        }
-                    }
-                    // Drain commands ahead of dispatching ready events so cancels beat new work.
-                    let _ = reactor_drain_cmds(mut h, mut core, now_ns, mut wakes)
-                    let poll_err: bool = false
-                    match poll_res {
-                        .Ok(n_ready) => {
-                            if n_ready > 0u64 {
-                                core.dispatch_ready(now_ns)
-                                reactor_flush_events(mut h, mut core, now_ns, Option.None, mut wakes)
-                            }
-                            reactor_resolve_close_idle_waiters(mut h, core, true, mut wakes)
-                        },
-                        .Err(io_err) => {
-                            reactor_fail_waiter_io(mut h, mut core, wid, io_err, now_ns, mut wakes)
-                            reactor_resolve_close_idle_waiters(mut h, core, false, mut wakes)
-                            poll_err = true
-                        },
-                    }
-                    reactor_sync_stats(mut h, core)
-                    let old_c: Option<ClientReactorCore> = std.mem.replace<Option<ClientReactorCore>>(mut h.core, Option.Some(move core))
-                    h.has_leader = false
-                    if poll_err || reactor_waiter_is_done(h, wid) {
-                        reactor_maybe_wake_leader(mut h, mut wakes)
-                    }
-                    LeadPost.Continue { drop_core: move old_c }
-                })
-                reactor_finish_lead(hub, move post, mut wakes)
-            },
-        }
+) -> WaitOutcome
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    let cancel = if !check_cancel {
+        CancelState.Ignored
+    } else if reactor_is_cancelled(tok) {
+        CancelState.Triggered
+    } else {
+        CancelState.Watching
     }
+    let ctx = wait_context_new(cancel)
+    let first = std.sync.Mutex.with<ReactorHub, WaitStep>(hub, { mut h =>
+        reactor_step_locked(mut h, wid, mut ctx)
+    })
+    reactor_wait_from_step(hub, wid, tok, move first, move ctx)
 }
 
 // ---------------------------------------------------------------------------
@@ -2008,58 +2209,92 @@ priv fn reactor_wait_if_shutting_down(hub: std.sync.Mutex<ReactorHub>) {
     }
 }
 
+/// Completes a `CloseSubmit` produced under the hub mutex.
+priv fn reactor_finish_close_submit(
+    hub: std.sync.Mutex<ReactorHub>,
+    move sub: CloseSubmit,
+    tok: std.tasks.CancelToken,
+    move ctx: WaitContext,
+) -> Option<ClientError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    match move sub {
+        .BadIssuer => {
+            wait_context_finish(move ctx)
+            .Some(invalid_body_handle_error(.Get, "", "body handle belongs to a different client"))
+        },
+        .DoneNow(err) => {
+            wait_context_finish(move ctx)
+            err
+        },
+        .Unavailable => {
+            wait_context_finish(move ctx)
+            if reactor_is_closed(hub) {
+                reactor_wait_if_shutting_down(hub)
+                .None
+            } else {
+                .Some(invalid_body_handle_error(.Get, "", "stale or closed body handle"))
+            }
+        },
+        .Started { issuer, wid, step } => {
+            match reactor_wait_from_step(hub, wid, tok, move step, move ctx) {
+                .Closed => .None,
+                .CloseFailed { err } => .Some(err),
+                other => {
+                    reactor_drop_outcome(issuer, move other)
+                    .None
+                },
+            }
+        },
+    }
+}
+
+/// Routes a body close and, for core-owned slots, enqueues `HiCmd.Close` and takes the first wait
+/// step under the same hub-mutex acquisition.
+priv fn reactor_enqueue_close_locked(
+    mut h: ReactorHub,
+    slot: u32,
+    gen: u32,
+    abort: bool,
+    mut ctx: WaitContext,
+) -> CloseSubmit needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    if h.closed { return .Unavailable }
+    let do_abort = abort || std.tasks.scope_cancelled()
+    if do_abort { ctx.cancel = .Ignored }
+    let ticket = match ready_bodies_route_close(mut h.ready, slot, gen) {
+        .Closed => return .DoneNow(.None),
+        .Stale => return .DoneNow(.Some(
+            invalid_body_handle_error(.Get, "", "stale or closed body handle"),
+        )),
+        .Core(ct) => ct,
+    }
+    if !h.has_leader && h.core is .None { return .Unavailable }
+    let issuer = h.issuer
+    let wid = reactor_alloc_waiter(mut h, .Close, .Get, "")
+    h.hi_cmds.push(.Close { wid, slot: ticket.slot, gen: ticket.gen, abort: do_abort })
+    let step = reactor_step_locked(mut h, wid, mut ctx)
+    .Started { issuer, wid, step: move step }
+}
+
 priv fn reactor_submit_close_inner(
     hub: std.sync.Mutex<ReactorHub>,
     slot: u32,
     gen: u32,
     abort: bool,
     tok: std.tasks.CancelToken,
-) -> Option<ClientError> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
-    let admit = std.sync.Mutex.with<ReactorHub, CloseAdmit>(hub, { mut h =>
-        if h.closed { return .Unavailable }
-        let ticket = match ready_bodies_route_close(mut h.ready, slot, gen) {
-            .Closed => return .Done(.None),
-            .Stale => return .Done(.Some(
-                invalid_body_handle_error(.Get, "", "stale or closed body handle"),
-            )),
-            .Core(ct) => ct,
-        }
-        if !h.has_leader && h.core is .None { return .Unavailable }
-        let wid = reactor_alloc_waiter(mut h, .Close, .Get, "")
-        h.hi_cmds.push(.Close { wid, slot: ticket.slot, gen: ticket.gen, abort })
-        .Queued(wid)
+) -> Option<ClientError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    let cancel = if abort {
+        CancelState.Ignored
+    } else if reactor_is_cancelled(tok) {
+        CancelState.Triggered
+    } else {
+        CancelState.Watching
+    }
+    let ctx = wait_context_new(cancel)
+    let sub = std.sync.Mutex.with<ReactorHub, CloseSubmit>(hub, { mut h =>
+        reactor_enqueue_close_locked(mut h, slot, gen, abort, mut ctx)
     })
-    let wid = match move admit {
-        .Done(err) => return err,
-        .Unavailable => {
-            if reactor_is_closed(hub) {
-                reactor_wait_if_shutting_down(hub)
-                return .None
-            }
-            return .Some(invalid_body_handle_error(.Get, "", "stale or closed body handle"))
-        },
-        .Queued(w) => w,
-    }
-    match reactor_wait_for(hub, wid, tok, !abort) {
-        WaitOutcome.Closed => Option.None,
-        WaitOutcome.CloseFailed { err } => Option.Some(err),
-        other => {
-            reactor_drop_outcome(reactor_hub_issuer(hub), move other)
-            Option.None
-        },
-    }
-}
-
-priv fn reactor_submit_close_and_wait(
-    hub: std.sync.Mutex<ReactorHub>,
-    slot: u32,
-    gen: u32,
-    abort: bool,
-    tok: std.tasks.CancelToken,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { ClientError } {
-    if reactor_submit_close_inner(hub, slot, gen, abort, tok) is .Some(err) {
-        fail err
-    }
+    reactor_finish_close_submit(hub, move sub, tok, move ctx)
 }
 
 priv fn reactor_open_once(
@@ -2074,65 +2309,91 @@ priv fn reactor_open_once(
 ) -> Result<OpenedResponse, (ClientError, bool)>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
     let method: Method = req.method
-    if reactor_hub_cancelled_now(hub, epoch0) {
-        return Result.Err((reactor_cancelled_err(method, req.url), false))
+    // `reactor_open` just read `(closed, epoch0)` under the lock before the initial attempt.
+    if force_fresh && reactor_hub_cancelled_now(hub, epoch0) {
+        return .Err((reactor_cancelled_err(method, req.url), false))
     }
     let prep: PreparedOpen = try {
         reactor_prepare_attempt(hub, cfg, req, connect_dl, total_dl, tok, force_fresh)?
     } catch {
-        err => return Result.Err((reactor_prepare_err(hub, epoch0, req, tok, move err), false)),
+        err => return .Err((reactor_prepare_err(hub, epoch0, req, tok, move err), false)),
     }
-    if reactor_is_cancelled(tok) || reactor_hub_cancelled_now(hub, epoch0) {
-        PreparedOpen.zeroize(move prep)
-        return Result.Err((reactor_cancelled_err(method, req.url), false))
-    }
-    let ensure_res: Result<(), ClientError> = try {
-        reactor_ensure_open(hub, cfg, method, req.url, req.timeout, connect_dl, total_dl, tok, epoch0)?
-        Result.Ok(())
-    } catch {
-        err => Result.Err(err),
-    }
-    if ensure_res is .Err(err) {
-        PreparedOpen.zeroize(move prep)
-        return Result.Err((reactor_prepare_err(hub, epoch0, req, tok, move err), false))
-    }
-    if reactor_is_cancelled(tok) {
-        PreparedOpen.zeroize(move prep)
-        return Result.Err((reactor_cancelled_err(method, req.url), false))
-    }
-    let rem_res: Result<ClientTimeout, ClientError> = try {
-        Result.Ok(reactor_remaining_timeout(method, req.url, std.sys.Clock.now(), connect_dl, total_dl, req.timeout)?)
-    } catch {
-        err => Result.Err(err),
-    }
-    match rem_res {
-        .Ok(rem_to) => {
-            prep.timeout = rem_to
-            prep.connect_dl = connect_dl
-            prep.total_dl = total_dl
-        },
-        .Err(err) => {
+    let did_init = false
+    let outcome: WaitOutcome = loop {
+        if reactor_is_cancelled(tok) {
             PreparedOpen.zeroize(move prep)
-            return Result.Err((err, false))
-        },
-    }
-    if reactor_hub_cancelled_now(hub, epoch0) {
-        PreparedOpen.zeroize(move prep)
-        return Result.Err((reactor_cancelled_err(method, req.url), false))
-    }
-    let wid_opt: Option<WaitId> = std.sync.Mutex.with<ReactorHub, Option<WaitId>>(hub, |mut h: ReactorHub| -> Option<WaitId> {
-        if h.closed || h.cancel_all_epoch != epoch0 {
-            PreparedOpen.zeroize(move prep)
-            return Option.None
+            return .Err((reactor_cancelled_err(method, req.url), false))
         }
-        let wid: WaitId = reactor_alloc_waiter(mut h, WaitKind.Open, method, req.url)
-        h.open_cmds.push_linear(OpenCmd { wid, prep: move prep, epoch: epoch0 })
-        Option.Some(wid)
-    })
-    let .Some(wid) = wid_opt else {
-        return Result.Err((reactor_cancelled_err(method, req.url), false))
+        let rem_res: Result<ClientTimeout, ClientError> = try {
+            .Ok(reactor_remaining_timeout(
+                method, req.url, std.sys.Clock.now(), connect_dl, total_dl, req.timeout,
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+        match rem_res {
+            .Ok(rem_to) => {
+                prep.timeout = rem_to
+                prep.connect_dl = connect_dl
+                prep.total_dl = total_dl
+            },
+            .Err(err) => {
+                PreparedOpen.zeroize(move prep)
+                if !did_init && reactor_hub_cancelled_now(hub, epoch0) {
+                    client_error_zeroize(move err)
+                    return .Err((reactor_cancelled_err(method, req.url), false))
+                }
+                return .Err((err, false))
+            },
+        }
+        let cancel = if reactor_is_cancelled(tok) {
+            CancelState.Triggered
+        } else {
+            CancelState.Watching
+        }
+        let ctx = wait_context_new(cancel)
+        let sub = std.sync.Mutex.with<ReactorHub, OpenSubmit>(hub, { mut h =>
+            if h.closed || h.cancel_all_epoch != epoch0
+                || ctx.cancel is .Triggered || std.tasks.scope_cancelled() {
+                PreparedOpen.zeroize(move prep)
+                return .Cancelled
+            }
+            if !h.has_leader && h.core is .None {
+                return .NeedInit(move prep)
+            }
+            let wid = reactor_alloc_waiter(mut h, .Open, method, req.url)
+            h.open_cmds.push_linear(OpenCmd { wid, prep: move prep, epoch: epoch0 })
+            let step = reactor_step_locked(mut h, wid, mut ctx)
+            .Started { wid, step: move step }
+        })
+        match move sub {
+            .Cancelled => {
+                wait_context_finish(move ctx)
+                return .Err((reactor_cancelled_err(method, req.url), false))
+            },
+            .NeedInit(kept) => {
+                wait_context_finish(move ctx)
+                prep = move kept
+                did_init = true
+                let ensure_res: Result<(), ClientError> = try {
+                    reactor_ensure_open(
+                        hub, cfg, method, req.url, req.timeout, connect_dl, total_dl, tok, epoch0,
+                    )?
+                    .Ok(())
+                } catch {
+                    err => .Err(err),
+                }
+                if ensure_res is .Err(err) {
+                    PreparedOpen.zeroize(move prep)
+                    return .Err((reactor_prepare_err(hub, epoch0, req, tok, move err), false))
+                }
+            },
+            .Started { wid, step } => {
+                break reactor_wait_from_step(hub, wid, tok, move step, move ctx)
+            },
+        }
     }
-    match reactor_wait_for(hub, wid, tok, true) {
+    match move outcome {
         WaitOutcome.Opened { response } => {
             if reactor_is_cancelled(tok) {
                 let body: BodyHandle = reactor_take_body_and_wipe_headers(move response)
@@ -2199,22 +2460,24 @@ priv fn reactor_read_body(
 ) -> ClientBodyChunk
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks }
     fails { ClientError } {
-    let issuer: BodyMintCap = reactor_hub_issuer(hub)
-    let .Some((slot, gen)) = BodyHandle.parts(issuer, handle) else {
-        fail invalid_body_handle_error(Method.Get, "", "body handle belongs to a different client")
-    }
     let res: Result<ClientBodyChunk, ClientError> = scope {
-        let tok: std.tasks.CancelToken = std.tasks.scope_token()
-        let pre_cancelled: bool = reactor_is_cancelled(tok)
-        let admit = std.sync.Mutex.with<ReactorHub, ReadAdmit>(hub, { mut h =>
+        let tok = std.tasks.scope_token()
+        let pre_cancelled = reactor_is_cancelled(tok)
+        let ctx = wait_context_new(if pre_cancelled { .Sent } else { .Watching })
+        let sub = std.sync.Mutex.with<ReactorHub, ReadSubmit>(hub, { mut h =>
+            let issuer = h.issuer
+            let .Some((slot, gen)) = BodyHandle.parts(issuer, handle) else {
+                return .BadIssuer
+            }
             if h.closed { return .Unavailable }
             let cancelled = pre_cancelled || std.tasks.scope_cancelled()
+            if cancelled { ctx.cancel = .Sent }
             let ticket = match body_slot_decode(slot) {
                 .Core(s) => ReactorTicket { slot: s, gen },
                 .Ready(idx) => {
                     let cancel = if cancelled { ReadCancel.PreCancelled } else { ReadCancel.Active }
                     match ready_bodies_read(mut h.ready, idx, gen, max_bytes, cancel, .None) {
-                        .Done(res) => return .Done(move res),
+                        .Done(result) => return .Immediate(move result),
                         .ForwardCancel(ct) => ct,
                     }
                 },
@@ -2231,23 +2494,38 @@ priv fn reactor_read_body(
                     wid, slot: ticket.slot, gen: ticket.gen, max_bytes, epoch,
                 })
             }
-            .Queued(wid)
+            let step = reactor_step_locked(mut h, wid, mut ctx)
+            .Started { issuer, wid, step: move step }
         })
-        match move admit {
-            .Done(result) => move result,
-            .Unavailable => if reactor_is_closed(hub) {
-                reactor_wait_if_shutting_down(hub)
-                .Err(reactor_cancelled_err(.Get, ""))
-            } else {
-                .Err(invalid_body_handle_error(.Get, "", "stale or closed body handle"))
+        match move sub {
+            .BadIssuer => {
+                wait_context_finish(move ctx)
+                .Err(invalid_body_handle_error(
+                    .Get, "", "body handle belongs to a different client",
+                ))
             },
-            .Queued(wid) => match reactor_wait_for(hub, wid, tok, true) {
-                WaitOutcome.ReadDone { chunk } => Result.Ok(chunk),
-                WaitOutcome.ReadFailed { err } => Result.Err(err),
-                other => {
-                    reactor_drop_outcome(issuer, move other)
-                    Result.Err(reactor_cancelled_err(Method.Get, ""))
-                },
+            .Immediate(result) => {
+                wait_context_finish(move ctx)
+                move result
+            },
+            .Unavailable => {
+                wait_context_finish(move ctx)
+                if reactor_is_closed(hub) {
+                    reactor_wait_if_shutting_down(hub)
+                    .Err(reactor_cancelled_err(.Get, ""))
+                } else {
+                    .Err(invalid_body_handle_error(.Get, "", "stale or closed body handle"))
+                }
+            },
+            .Started { issuer, wid, step } => {
+                match reactor_wait_from_step(hub, wid, tok, move step, move ctx) {
+                    .ReadDone { chunk } => .Ok(chunk),
+                    .ReadFailed { err } => .Err(err),
+                    other => {
+                        reactor_drop_outcome(issuer, move other)
+                        .Err(reactor_cancelled_err(.Get, ""))
+                    },
+                }
             },
         }
     }
@@ -2261,24 +2539,23 @@ priv fn reactor_close_body(
     hub: std.sync.Mutex<ReactorHub>,
     _cfg: ClientReactorConfig,
     move handle: BodyHandle,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { ClientError } {
-    let issuer: BodyMintCap = reactor_hub_issuer(hub)
-    let .Some((slot, gen)) = BodyHandle.unpack(issuer, move handle) else {
-        fail invalid_body_handle_error(Method.Get, "", "body handle belongs to a different client")
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks }
+    fails { ClientError } {
+    let err_opt: Option<ClientError> = scope {
+        let tok = std.tasks.scope_token()
+        let abort = reactor_is_cancelled(tok)
+        let ctx = wait_context_new(if abort { .Ignored } else { .Watching })
+        let sub = std.sync.Mutex.with<ReactorHub, CloseSubmit>(hub, { mut h =>
+            let issuer = h.issuer
+            let .Some((slot, gen)) = BodyHandle.unpack(issuer, move handle) else {
+                return .BadIssuer
+            }
+            reactor_enqueue_close_locked(mut h, slot, gen, abort, mut ctx)
+        })
+        reactor_finish_close_submit(hub, move sub, tok, move ctx)
     }
-    let res: Result<(), ClientError> = scope {
-        let tok: std.tasks.CancelToken = std.tasks.scope_token()
-        let abort: bool = reactor_is_cancelled(tok)
-        try {
-            reactor_submit_close_and_wait(hub, slot, gen, abort, tok)?
-            Result.Ok(())
-        } catch {
-            err => Result.Err(err),
-        }
-    }
-    match res {
-        .Ok(()) => (),
-        .Err(err) => fail err,
+    if err_opt is .Some(err) {
+        fail err
     }
 }
 
@@ -3001,7 +3278,8 @@ priv fn batch_step_leading(
     }
     batch_detach_flag(mut h, mut run, mut drops)
     h.has_leader = true
-    let queued: bool = h.hi_cmds.len() > 0u64 || h.read_cmds.len() > 0u64 || h.open_cmds.len_linear() > 0u64
+    let queued = reactor_has_cmds(h)
+    h.leader_polling = !queued
     BatchStep.Lead { core: move core, timeout_ns: if queued { Option.Some(0u64) } else { Option.None } }
 }
 
@@ -3024,7 +3302,7 @@ priv fn batch_step_following(
     if run.can_start() { return BatchStep.Refill { drop_core: Option.None } }
     if run.active.len() == 0u64 { return BatchStep.Finished { drop_core: Option.None } }
     let parked: std.sync.Shared<std.sync.WaitFlag> = batch_attach_flag(mut h, mut run, mut flag, mut drops)
-    let w_opt: Option<std.sys.Waker> = if run.ring { reactor_share_waker(h) } else { Option.None }
+    let w_opt: Option<std.sys.Waker> = if run.ring { reactor_take_wake(h) } else { .None }
     run.ring = false
     BatchStep.Park { flag: move parked, cancelable: !cancelled_now, waker: move w_opt }
 }
@@ -3211,6 +3489,7 @@ priv fn batch_lead(
     let post_cancelled = reactor_is_cancelled(tok)
     let now_ns: u64 = std.sys.Clock.now()
     let post: LeadPost = std.sync.Mutex.with<ReactorHub, LeadPost>(hub, |mut h: ReactorHub| -> LeadPost {
+        h.leader_polling = false
         if h.closed {
             return reactor_lead_closed(mut h, move core, mut wakes)
         }
@@ -3250,10 +3529,6 @@ priv fn batch_lead(
     reactor_drain_release_flags(mut drops)
 }
 
-priv fn batch_drop_core(move drop_core: Option<ClientReactorCore>) needs { std.sys.Net, std.sys.Poll } {
-    if move drop_core is .Some(unused) { unused.shutdown() }
-}
-
 /// Starts requests as the limits allow and drives them until every one has settled and released
 /// its connection.
 priv fn batch_drive(
@@ -3284,9 +3559,9 @@ priv fn batch_drive(
         reactor_drain_notify_wakes(mut wakes)
         reactor_drain_release_flags(mut drops)
         match move step {
-            BatchStep.Refill { drop_core } => batch_drop_core(move drop_core),
+            BatchStep.Refill { drop_core } => reactor_drop_core(move drop_core),
             BatchStep.Finished { drop_core } => {
-                batch_drop_core(move drop_core)
+                reactor_drop_core(move drop_core)
                 break
             },
             BatchStep.Park { flag: parked, cancelable, waker } => {
