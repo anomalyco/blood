@@ -1,7 +1,7 @@
 /**
  * The instruments and the songs of the arrow-key groove (bloodGroove.ts), on plain Web Audio.
  *
- * The kit: a Reese lead and a Reese sub-bass voiced like `blood_sfx.wasm`'s "reese sub" (two
+ * The kit: a Reese lead and a Reese sub-bass voiced like the former `blood_sfx.wasm` "reese sub" (two
  * saws 14 cents either side of the note over a sine, a low-pass that snaps shut, a soft clip),
  * analog drums, a glass whisper, a dub chord, and one warm compressor that glues them. Every
  * stem passes its own analyser, so the page can meter the kick, the sub, the snare, the lead,
@@ -24,7 +24,7 @@ export const GROOVE_BPM = 122
 
 /* ------------------------------------------------------------------ levels */
 
-// Calibrated against bloodSfx's reese-sub clicks (a tab is a 0.29 peak, a copy 0.42) by rendering
+// Calibrated against the former reese-sub clicks (a tab was a 0.29 peak, a copy 0.42) by rendering
 // each held song offline: one riff note peaks near 0.21, and full bloom stays under 0.4 (about
 // -19 dBFS RMS) after the compressor, so nothing clips and nothing startles.
 const MASTER_GAIN = 0.46
