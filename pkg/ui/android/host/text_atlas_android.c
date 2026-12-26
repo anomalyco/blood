@@ -274,7 +274,7 @@ static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face,
     }
 
     BloodAndroidTextBitmap bmp = {0};
-    float size_pt = (float)size_milli / 16.0f;
+    float size_pt = (float)size_milli / 64.0f;
     if (!atlas_rasterize(&a->src, text, byte_len, size_pt, face, locale, loc_len, a->scale, paint, &bmp)) {
         return LOOKUP_SKIP;
     }
@@ -372,7 +372,8 @@ static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face,
 static bool atlas_font_metrics(BloodAndroidTextAtlas *a, uint8_t face, uint16_t size_milli,
                                float out[4]) {
     if (a->src.font_metrics == NULL) return false;
-    uint32_t slot = (((uint32_t)face * 31u) ^ (uint32_t)size_milli) & (BLOOD_ATLAS_METRICS_CAP - 1u);
+    uint32_t sm = (uint32_t)size_milli;
+    uint32_t slot = (((uint32_t)face * 31u) ^ sm ^ (sm >> 6u)) & (BLOOD_ATLAS_METRICS_CAP - 1u);
     MetricsSlot *ms = &a->metrics[slot];
     if (ms->valid && ms->face == face && ms->size_milli == size_milli) {
         if (!ms->ok) return false;
@@ -381,7 +382,7 @@ static bool atlas_font_metrics(BloodAndroidTextAtlas *a, uint8_t face, uint16_t 
     }
 
     float m[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    float size_pt = (float)size_milli / 16.0f;
+    float size_pt = (float)size_milli / 64.0f;
     bool ok = a->src.font_metrics(a->src.ctx, size_pt, (uint32_t)face, m)
         && isfinite(m[0]) && m[0] > 0.0f
         && isfinite(m[1]) && m[1] >= 0.0f
@@ -814,6 +815,21 @@ restart:
         float qw = (float)entry->w / density_x;
         float qh = (float)entry->h / density_y;
         if (!rect4_finite(qx, qy, qw, qh)) continue;
+
+        // tr->rect height comes from the primary font's metrics, so fallback
+        // scripts (such as Arabic dots below final yeh) can overhang [ry, ry + rh].
+        // Expand only the run's own vertical clip to cover the rasterized quad
+        // while keeping [rx, rx + rw] and any parent clip intact.
+        if (fade_y == 0.0f) {
+            float cy0 = fminf(ry, qy);
+            float cy1 = fmaxf(ry + rh, qy + qh);
+            float ch = cy1 - cy0;
+            if ((cy0 < ry || cy1 > ry + rh) && isfinite(cy0) && isfinite(cy1)
+                && isfinite(ch) && ch > 0.0f) {
+                if (!resolve_run_clip(tr, clips, fb_cn, rx, cy0, rw, ch,
+                                      clip_box, clip_radii, &fade_y, fade_clip_y)) continue;
+            }
+        }
 
         float alpha_f = (float)tr->rgba[3] / 255.0f;
         bool is_ov = (tr->align & UI_RUN_OVERLAY) != 0u;

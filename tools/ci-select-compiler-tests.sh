@@ -69,6 +69,7 @@ is_test_file() {
 warn() { printf 'tools/ci-select-compiler-tests.sh: warning: %s\n' "$*" >&2; }
 
 target_os=any
+emit_host_eres=0
 while [ $# -gt 0 ]; do
   case $1 in
     -h|--help) usage; exit 0 ;;
@@ -79,6 +80,10 @@ while [ $# -gt 0 ]; do
       ;;
     --os=*)
       target_os=${1#--os=}
+      shift
+      ;;
+    --host-input-eres)
+      emit_host_eres=1
       shift
       ;;
     --)
@@ -99,6 +104,142 @@ case $target_os in
   any|linux|macos|windows) ;;
   *) die "invalid --os value: $target_os (expected any, linux, macos, or windows)" ;;
 esac
+
+manifest_path=tools/ci-host-test-inputs.tsv
+
+# Single validator + glob_to_ere implementation for tools/ci-host-test-inputs.tsv, shared by
+# both blobless `--host-input-eres` (used by CI `scope`) and full selector runs.
+host_manifest_awk() {
+  _hma_mode=$1
+  shift
+  case $_hma_mode in
+    validate)
+      _hma_raw=$1; _hma_label=$2; _hma_out_rows=$3; _hma_out_tests=$4
+      awk -v path="$_hma_label" -v out_rows="$_hma_out_rows" -v out_tests="$_hma_out_tests" '
+        function fail(msg) {
+          printf "tools/ci-select-compiler-tests.sh: %s:%d: %s\n", path, NR, msg > "/dev/stderr"
+          bad = 1
+          exit 1
+        }
+        function bad_relpath(p,   n) {
+          n = length(p)
+          if (n == 0 || substr(p, 1, 1) == "/" || substr(p, n, 1) == "/") return 1
+          if (index(p, "//") > 0) return 1
+          if (p == "." || p == "..") return 1
+          if ((n >= 2 && substr(p, 1, 2) == "./") || (n >= 3 && substr(p, 1, 3) == "../")) return 1
+          if ((n >= 2 && substr(p, n - 1, 2) == "/.") || (n >= 3 && substr(p, n - 2, 3) == "/..")) return 1
+          if (index(p, "/./") > 0 || index(p, "/../") > 0) return 1
+          return 0
+        }
+        BEGIN { FS = "\t"; bad = 0 }
+        {
+          if (index($0, "\r") > 0) fail("CR byte (CRLF) is not allowed")
+          if ($0 ~ /^[ \t]*$/ || $0 ~ /^[ \t]*#/) next
+          if (NF != 3) fail("expected exactly 3 tab-separated columns (test, required_os, input_roots)")
+          t = $1; os = $2; roots = $3
+          if (t == "" || t ~ /[^A-Za-z0-9._\/-]/ || bad_relpath(t)) {
+            fail("invalid test path: " t)
+          }
+          if (t !~ /\.blood$/) fail("test path must end in .blood: " t)
+          if (t in seen) fail("duplicate test entry: " t)
+          seen[t] = 1
+          if (os != "any" && os != "linux" && os != "macos" && os != "windows") {
+            fail("invalid required_os: " os " (expected any, linux, macos, or windows)")
+          }
+          if (roots == "" || roots ~ /[^A-Za-z0-9._\/*,-]/) {
+            fail("invalid input_roots: " roots)
+          }
+          nr = split(roots, arr, ",")
+          for (i = 1; i <= nr; i++) {
+            if (bad_relpath(arr[i])) fail("invalid input root in input_roots: " arr[i])
+          }
+          printf "%s\t%s\t%s\n", t, os, roots > out_rows
+          printf "%s\n", t > out_tests
+        }
+        END { if (bad) exit 1 }
+      ' "$_hma_raw"
+      ;;
+    eres|match)
+      _hma_rows=$1; _hma_os=$2; _hma_changed=${3:-}
+      awk -v mode="$_hma_mode" -v target_os="$_hma_os" -v changed_file="$_hma_changed" '
+        function glob_to_ere(g,   n, i, c, re) {
+          n = length(g)
+          i = 1
+          re = "^"
+          while (i <= n) {
+            if (substr(g, i, 3) == "**/") {
+              re = re "(.*/)?"
+              i += 3
+            } else if (substr(g, i, 2) == "**") {
+              re = re ".*"
+              i += 2
+            } else {
+              c = substr(g, i, 1)
+              if (c == "*") {
+                re = re "[^/]*"
+              } else if (index(".+()[]{}^$|\\", c) > 0) {
+                re = re "\\" c
+              } else {
+                re = re c
+              }
+              i++
+            }
+          }
+          return re "$"
+        }
+        BEGIN { FS = "\t"; nc = 0 }
+        mode == "match" && FILENAME == changed_file {
+          p = $0
+          if (length(p) >= 2 && substr(p, 1, 1) == "\"" && substr(p, length(p), 1) == "\"") {
+            p = substr(p, 2, length(p) - 2)
+          }
+          changed[++nc] = p
+          next
+        }
+        {
+          if (target_os != "any" && $2 != "any" && $2 != target_os) next
+          nr = split($3, roots, ",")
+          for (r = 1; r <= nr; r++) {
+            re = glob_to_ere(roots[r])
+            if (mode == "eres") {
+              if (!(re in seen_re)) {
+                seen_re[re] = 1
+                print re
+              }
+            } else {
+              for (i = 1; i <= nc; i++) {
+                if (changed[i] ~ re) {
+                  print $1
+                  next
+                }
+              }
+            }
+          }
+        }
+      ' ${_hma_changed:+"$_hma_changed"} "$_hma_rows"
+      ;;
+  esac
+}
+
+if [ "$emit_host_eres" -eq 1 ]; then
+  [ $# -le 1 ] || die "--host-input-eres takes at most one manifest path"
+  if [ $# -eq 1 ]; then
+    [ -n "$1" ] || die "--host-input-eres manifest path must not be empty"
+    manifest_file=$1
+  else
+    manifest_file=$manifest_path
+  fi
+  [ -f "$manifest_file" ] && [ ! -L "$manifest_file" ] || die "missing or non-regular manifest: $manifest_file"
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/ci-select.XXXXXX")
+  trap 'rm -rf "$tmp"' EXIT
+  : > "$tmp/manifest"
+  : > "$tmp/manifest_tests"
+  host_manifest_awk validate "$manifest_file" "$manifest_file" "$tmp/manifest" "$tmp/manifest_tests" || exit 2
+  if [ -s "$tmp/manifest" ]; then
+    host_manifest_awk eres "$tmp/manifest" "$target_os"
+  fi
+  exit 0
+fi
 
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 # shellcheck source=tools/workspace-manifest.sh
@@ -150,55 +291,12 @@ git -c core.quotePath=true ls-tree -r --name-only "$head" -- "$@" > "$tmp/tree"
 : > "$tmp/manifest"
 : > "$tmp/manifest_tests"
 
-manifest_path=tools/ci-host-test-inputs.tsv
 has_manifest=0
 if manifest_type=$(git cat-file -t "$head:$manifest_path" 2>/dev/null); then
   [ "$manifest_type" = blob ] || die "$manifest_path in HEAD is not a regular file"
   git cat-file blob "$head:$manifest_path" > "$tmp/manifest.raw"
   has_manifest=1
-  if ! awk -v path="$manifest_path" -v out_rows="$tmp/manifest" -v out_tests="$tmp/manifest_tests" '
-    function fail(msg) {
-      printf "tools/ci-select-compiler-tests.sh: %s:%d: %s\n", path, NR, msg > "/dev/stderr"
-      bad = 1
-      exit 1
-    }
-    function bad_relpath(p,   n) {
-      n = length(p)
-      if (n == 0 || substr(p, 1, 1) == "/" || substr(p, n, 1) == "/") return 1
-      if (index(p, "//") > 0) return 1
-      if (p == "." || p == "..") return 1
-      if ((n >= 2 && substr(p, 1, 2) == "./") || (n >= 3 && substr(p, 1, 3) == "../")) return 1
-      if ((n >= 2 && substr(p, n - 1, 2) == "/.") || (n >= 3 && substr(p, n - 2, 3) == "/..")) return 1
-      if (index(p, "/./") > 0 || index(p, "/../") > 0) return 1
-      return 0
-    }
-    BEGIN { FS = "\t"; bad = 0 }
-    {
-      if (index($0, "\r") > 0) fail("CR byte (CRLF) is not allowed")
-      if ($0 ~ /^[ \t]*$/ || $0 ~ /^[ \t]*#/) next
-      if (NF != 3) fail("expected exactly 3 tab-separated columns (test, required_os, input_roots)")
-      t = $1; os = $2; roots = $3
-      if (t == "" || t ~ /[^A-Za-z0-9._\/-]/ || bad_relpath(t)) {
-        fail("invalid test path: " t)
-      }
-      if (t !~ /\.blood$/) fail("test path must end in .blood: " t)
-      if (t in seen) fail("duplicate test entry: " t)
-      seen[t] = 1
-      if (os != "any" && os != "linux" && os != "macos" && os != "windows") {
-        fail("invalid required_os: " os " (expected any, linux, macos, or windows)")
-      }
-      if (roots == "" || roots ~ /[^A-Za-z0-9._\/*,-]/) {
-        fail("invalid input_roots: " roots)
-      }
-      nr = split(roots, arr, ",")
-      for (i = 1; i <= nr; i++) {
-        if (bad_relpath(arr[i])) fail("invalid input root in input_roots: " arr[i])
-      }
-      printf "%s\t%s\t%s\n", t, os, roots > out_rows
-      printf "%s\n", t > out_tests
-    }
-    END { if (bad) exit 1 }
-  ' "$tmp/manifest.raw"; then
+  if ! host_manifest_awk validate "$tmp/manifest.raw" "$manifest_path" "$tmp/manifest" "$tmp/manifest_tests"; then
     exit 2
   fi
   while IFS= read -r mt; do
@@ -515,14 +613,14 @@ while IFS= read -r f; do
     compiler/prove/*) printf 'compiler/prove/\n' >> "$tmp/prefixes"; expanded=1 ;;
     compiler/drive/session/resident.blood) pick "compiler/drive/daemon/state_tests.blood"; pick "compiler/drive/daemon/daemon_tests.blood" ;;
     compiler/drive/session/execute.blood) pick "compiler/drive/run_tests.blood"; pick "compiler/drive/qv2/frozen_ordinary_tests.blood"; pick "compiler/drive/qv2/scoped_borrow_tests.blood"; pick "compiler/drive/qv2/staged_tests.blood" ;;
-    compiler/query/stage/entry_needs.blood|compiler/drive/profile/query_prove.blood)
+    compiler/query/stage/entry_needs.blood|compiler/drive/profile/query_prove.blood|compiler/drive/lint/config.blood)
       pick "compiler/drive/session/prepare_readonly_tests.blood"
       ;;
     compiler/drive/test_plan_k2.blood) pick "compiler/drive/test_run/plan_tests.blood" ;; # drop once test_plan_k2.blood moves to test_run/plan.blood
     compiler/drive/test_run/exec/entry.blood|compiler/drive/test_run/exec/lock.blood) pick "compiler/drive/test_run/concurrent_tests.blood"; pick "compiler/drive/test_run/plan_tests.blood" ;;
     compiler/drive/test_run/exec/run.blood|compiler/drive/test_run/exec/batch.blood) pick "compiler/drive/test_run/concurrent_tests.blood" ;;
     compiler/drive/test_run/exec/core.blood) pick "compiler/drive/scalpel_tests.blood"; pick "compiler/drive/test_run/concurrent_tests.blood" ;;
-    compiler/drive/test_run/replay.blood) pick "compiler/drive/qv2/staged_tests.blood"; pick "compiler/drive/test_run/concurrent_tests.blood" ;;
+    compiler/drive/test_run/replay.blood) pick "compiler/drive/qv2/staged_tests.blood"; pick "compiler/drive/test_run/concurrent_tests.blood"; pick "compiler/drive/test_run/verdicts_tests.blood" ;;
     compiler/drive/cli_guide.blood) pick "compiler/drive/cli/eval_dx_tests.blood"; pick "compiler/drive/cli/new_tests.blood"; pick "compiler/drive/cli_tests.blood"; pick "compiler/drive/read/query_tests.blood"; pick "compiler/drive/scalpel_tests.blood" ;;
     compiler/drive/guide_data.blood) pick "compiler/drive/cli_parse_tests.blood"; pick "compiler/drive/cli_tests.blood" ;;
     compiler/drive/scalpel_cli.blood|compiler/drive/terminal.blood|compiler/drive/cli/views.blood|compiler/drive/test_run/receipt.blood|compiler/drive/packages/cli/authority.blood|compiler/drive/lint/cache.blood|compiler/drive/qv2/evidence.blood) pick "compiler/drive/scalpel_tests.blood" ;;
@@ -538,6 +636,38 @@ while IFS= read -r f; do
     compiler/drive_core/toolchain/musl.blood)
       pick "compiler/drive_core/toolchain/direct_ld_tests.blood"
       pick "compiler/drive_core/toolchain/link_exec_tests.blood"
+      ;;
+    compiler/drive/cli/rewrite.blood|compiler/drive/cli/rewrite/*.blood)
+      if ! is_test_file "$f"; then
+        pick "compiler/drive/cli/rewrite/hints_tests.blood"
+        pick "compiler/drive/cli/rewrite/release_tests.blood"
+        pick "compiler/drive/rewrite_tests.blood"
+      fi
+      ;;
+    compiler/drive_core/toolchain/clang_config.blood)
+      for _tt in direct_ld link_toolchain lld win_lld link_exec; do
+        pick "compiler/drive_core/toolchain/${_tt}_tests.blood"
+      done
+      pick "compiler/emit/cc/toolcache_tests.blood"
+      pick "compiler/emit/link_proof_tests.blood"
+      pick "compiler/emit/darwin_shim_tests.blood"
+      ;;
+    compiler/drive_core/workspace/locked_cache.blood)
+      pick "compiler/drive_core/workspace/lock_tests.blood"
+      pick "compiler/drive_core/workspace/pkg_manifest_tests.blood"
+      pick "compiler/drive_core/workspace/ws_sibling_tests.blood"
+      pick "compiler/drive/packages/fetch_tests.blood"
+      pick "compiler/drive/packages/cli_tests.blood"
+      ;;
+    compiler/emit/dev/selection.blood|compiler/emit/dev/projection.blood)
+      pick "compiler/emit/dev/index_tests.blood"
+      pick "compiler/emit/dev_incremental_tests.blood"
+      ;;
+    compiler/emit/cc_digest.blood)
+      pick "compiler/emit/cc_tests.blood"
+      ;;
+    compiler/emit/native/probe/paths.blood)
+      pick "compiler/emit/darwin_shim_tests.blood"
       ;;
     compiler/codec/expr/read_work.blood) pick "compiler/codec/tests/codec_expr_read_stack_tests.blood" ;;
     compiler/link/nominal_instances.blood|compiler/link/nominal.blood) pick "compiler/link/nominal_tests.blood"; pick "compiler/link/nominal_handoff_tests.blood"; pick "compiler/link/nominal_pipeline_tests.blood"; pick "compiler/drive/generic_recursive_e2e_tests.blood"; pick "compiler/emit/cdylib_header_tests.blood" ;;
@@ -555,7 +685,8 @@ while IFS= read -r f; do
     compiler/check/sig/type_wf.blood) pick "compiler/check/default_generic_args_tests.blood" ;;
     compiler/check/check/flow.blood|compiler/check/contracts/requires.blood|compiler/check/pattern/refutable.blood|compiler/check/provide/assert.blood|compiler/check/types/obligations/finish.blood) pick "compiler/check/pattern_guard_tests.blood" ;;
     compiler/check/call/materialize.blood|compiler/check/types/generic.blood|compiler/check/types/infer.blood|compiler/check/types/traits/evidence.blood) pick "compiler/check/aggregate_tests.blood" ;;
-    compiler/resolve/pat.blood|compiler/check/pattern.blood) pick "compiler/check/pattern_bare_tests.blood" ;;
+    compiler/resolve/pat.blood) pick "compiler/check/pattern_bare_tests.blood"; pick "compiler/resolve/pat_bare_tests.blood" ;;
+    compiler/check/pattern.blood) pick "compiler/check/pattern_bare_tests.blood" ;;
     compiler/syntax/parse/control.blood)
       for _pt in parse_pat parse_let_mut parse_if_chain parse_while parse_empty_body parse_words; do
         pick "compiler/syntax/${_pt}_tests.blood"
@@ -570,14 +701,14 @@ while IFS= read -r f; do
       ;;
     compiler/bir/symbol_id.blood) pick "compiler/llvm/llvm_preamble_tests.blood" ;;
     compiler/cfg/emit_bir.blood) pick "compiler/check/scalar_tests.blood" ;;
-    compiler/cfg/layer_call.blood|compiler/cfg/expand_cfg/splice.blood|compiler/cfg/lower_bir.blood|compiler/cfg/lower_bir/*)
+    compiler/cfg/emit_bir/blocks.blood|compiler/cfg/layer_call.blood|compiler/cfg/expand_cfg/splice.blood|compiler/cfg/lower_bir.blood|compiler/cfg/lower_bir/*)
       if ! is_test_file "$f"; then
         pick "compiler/cfg/lower_bir_bounds_tests.blood"
       fi
       ;;
     compiler/dev/worker.blood) pick "compiler/dev/channel_tests.blood"; pick "compiler/dev/cases_tests.blood" ;;
     compiler/dev/cases.blood) pick "compiler/dev/channel_tests.blood" ;;
-    compiler/diag/render/human.blood|compiler/diag/render/human_views.blood) pick "compiler/diag/scalpel_tests.blood" ;;
+    compiler/diag/render/highlight.blood|compiler/diag/render/human.blood|compiler/diag/render/human_views.blood) pick "compiler/diag/scalpel_tests.blood" ;;
     compiler/eval/schema/attrs.blood) pick "compiler/eval/schema_attr_key_tests.blood" ;;
     # compiler/eval/ has no eval_tests.blood or value_tests.blood, so value.blood and
     # value/*.blood edits otherwise select zero eval suites and miss regressions such as
@@ -776,10 +907,9 @@ while IFS= read -r hf; do
   esac
 done < "$tmp/all_changed"
 
-# Incremental cache-key property tests and warm-vs-cold differential suites span multiple emitter,
-# driver, and close modules whose stems do not match those test files. Scan `changed` separately so
-# existing per-file `case $f in` arms (such as `compiler/drive/test_run/replay.blood`) are never
-# shadowed, and skip test-only edits.
+# Non-shadowing second pass over non-test `changed` files: adds cross-cutting and multi-suite
+# triggers (cache-key/differential, toolchain, lint, and std/rt mappings) without shadowing or
+# duplicating existing per-file `case $f in` arms (such as `replay.blood` or `cli/views.blood`).
 while IFS= read -r cf; do
   case $cf in
     *.blood|*.blood\") ;;
@@ -861,6 +991,17 @@ while IFS= read -r cf; do
     compiler/lint/types.blood|compiler/drive/lint/fix_plan.blood|compiler/drive/lint/run.blood)
       pick "compiler/lint/fixable_tests.blood"
       ;;
+    compiler/drive/lint/graph.blood|compiler/drive/cli/views.blood|compiler/drive/cli.blood)
+      pick "compiler/drive/lint/dead_tests.blood"
+      ;;
+    compiler/drive_core/toolchain/direct_ld.blood)
+      pick "compiler/drive_core/toolchain/clang_config_tests.blood"
+      pick "compiler/drive_core/toolchain/lld_tests.blood"
+      ;;
+    compiler/drive_core/toolchain/link_toolchain.blood)
+      pick "compiler/drive_core/toolchain/clang_config_tests.blood"
+      pick "compiler/drive_core/toolchain/win_lld_tests.blood"
+      ;;
   esac
 done < "$tmp/changed"
 
@@ -895,55 +1036,7 @@ if [ -s "$tmp/manifest" ]; then
       }
     ' "$tmp/manifest" > "$tmp/host_picked"
   elif [ -s "$tmp/all_changed" ]; then
-    awk -v target_os="$target_os" -v changed_file="$tmp/all_changed" '
-      function glob_to_ere(g,   n, i, c, re) {
-        n = length(g)
-        i = 1
-        re = "^"
-        while (i <= n) {
-          if (substr(g, i, 3) == "**/") {
-            re = re "(.*/)?"
-            i += 3
-          } else if (substr(g, i, 2) == "**") {
-            re = re ".*"
-            i += 2
-          } else {
-            c = substr(g, i, 1)
-            if (c == "*") {
-              re = re "[^/]*"
-            } else if (index(".+()[]{}^$|\\", c) > 0) {
-              re = re "\\" c
-            } else {
-              re = re c
-            }
-            i++
-          }
-        }
-        return re "$"
-      }
-      BEGIN { FS = "\t"; nc = 0 }
-      FILENAME == changed_file {
-        p = $0
-        if (length(p) >= 2 && substr(p, 1, 1) == "\"" && substr(p, length(p), 1) == "\"") {
-          p = substr(p, 2, length(p) - 2)
-        }
-        changed[++nc] = p
-        next
-      }
-      {
-        if (target_os != "any" && $2 != "any" && $2 != target_os) next
-        nr = split($3, roots, ",")
-        for (r = 1; r <= nr; r++) {
-          re = glob_to_ere(roots[r])
-          for (i = 1; i <= nc; i++) {
-            if (changed[i] ~ re) {
-              print $1
-              next
-            }
-          }
-        }
-      }
-    ' "$tmp/all_changed" "$tmp/manifest" > "$tmp/host_picked"
+    host_manifest_awk match "$tmp/manifest" "$target_os" "$tmp/all_changed" > "$tmp/host_picked"
   else
     : > "$tmp/host_picked"
   fi

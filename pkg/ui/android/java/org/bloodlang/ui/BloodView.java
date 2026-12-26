@@ -53,6 +53,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private static final int PREVIEW = 128, BACK_GESTURE = 267;
     private static final int BEGAN = 2, CHANGED = 3, ENDED = 5, CANCELLED = 6;
     private static final int PRECISE = 1 << 22;
+    private static final int NON_FINGER = 1 << 23;
     private final Choreographer clock = Choreographer.getInstance();
     private final ViewConfiguration config;
     // OverScroller reads AnimationUtils.currentAnimationTimeMillis(), which falls
@@ -882,13 +883,18 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             case KeyEvent.KEYCODE_DPAD_RIGHT: key = 63235; break;
             default: return super.dispatchKeyEvent(e);
         }
-        boolean arrow = (key == 63232 || key == 63233) && editor.forwardsArrows()
-                && !e.isShiftPressed() && !e.isCtrlPressed() && !e.isAltPressed() && !e.isMetaPressed();
-        if (editor.hasFocus() && key != 9 && key != 27 && !arrow) return super.dispatchKeyEvent(e);
+        boolean unmodified = !e.isShiftPressed() && !e.isCtrlPressed() && !e.isAltPressed() && !e.isMetaPressed();
+        boolean menuEnter = code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER;
+        boolean menuKey = (key == 63232 || key == 63233 || menuEnter) && editor.forwardsArrows() && unmodified;
+        if (editor.hasFocus() && key != 9 && key != 27 && !menuKey) return super.dispatchKeyEvent(e);
         int mods = (e.isMetaPressed() ? 1 : 0) | (e.isShiftPressed() ? 2 : 0)
                 | (e.isAltPressed() ? 4 : 0) | (e.isCtrlPressed() ? 8 : 0)
                 | (e.getRepeatCount() > 0 ? 16 : 0);
         if (key == 9 && e.getAction() == KeyEvent.ACTION_DOWN) {
+            if (editor.hasFocus() && editor.forwardsArrows() && unmodified) {
+                send(7, mods, key, code, e.getEventTime() * 1000000L, null);
+                return true;
+            }
             navigate(mods, e.getEventTime() * 1000000L);
             return true;
         }
@@ -1658,7 +1664,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             x = e.getX();
             y = e.getY();
             velocity = VelocityTracker.obtain();
-            send(DOWN, 0, dp(x), dp(y), ns, null);
+            int mods = e.getPointerCount() == 0 || e.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER
+                    ? NON_FINGER : 0;
+            send(DOWN, mods, dp(x), dp(y), ns, null);
             if (fromEditor && !dragging) {
                 cancelTouch(ns);
                 return;
