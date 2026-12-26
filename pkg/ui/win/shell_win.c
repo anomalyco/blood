@@ -4720,13 +4720,19 @@ void blood_ui_wait(uint64_t wait_ms) {
     pump_win_messages();
 }
 
-// Windows has no native caret map: pkg/ui/field_offsets.blood lays the line out in Blood
-// over blood_ui_measure_text when this returns 0.
+// Native DirectWrite caret map for LTR lines; returns 0 on RTL/bidi or over-cap
+// lines so pkg/ui/field/offsets.blood falls back to UAX #9 bidi_offsets.
 uint64_t blood_ui_field_offsets(uint64_t host, const uint8_t *text, uint64_t len, float size,
                                 uint64_t face, const uint64_t *bytes, uint64_t count,
                                 float *out, uint64_t cap) {
-    (void)host; (void)text; (void)len; (void)size; (void)face; (void)bytes; (void)count; (void)out; (void)cap;
-    return 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu || face > (uint64_t)UINT32_MAX) return 0uLL;
+    // Font.measure_key() packs feature bits (0x7ff00) above the 8-bit face slot.
+    _Static_assert(UI_FACE_SLOTS == 256u, "8-bit face slot mask requires 256 slots");
+    return ui_text_field_offsets(
+        ui_gpu_text(s->gpu), effective_scale(s), text, len, size,
+        (uint32_t)(face & 255u), bytes, count, out, cap
+    );
 }
 
 uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
