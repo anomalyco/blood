@@ -50,6 +50,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private static native byte[] readerState(long token);
     private static native byte[] editorState(long token);
     private static native byte[] save(long token);
+    private static native long lastFrameWaitNs(long token);
 
     private static final int TICK = 1, RESIZE = 2, MOVE = 3, DOWN = 4, UP = 5, SCROLL = 6;
     private static final int BLUR = 12, FOCUS = 13;
@@ -205,12 +206,14 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                     imeAnimating = true;
                     low = bounds.getLowerBound().bottom;
                     high = bounds.getUpperBound().bottom;
+                    updateRate();
                 }
                 return bounds;
             }
             @Override public WindowInsets onProgress(WindowInsets current, List<WindowInsetsAnimation> running) {
                 updateEdges(current);
                 if (keyboard != null && running.contains(keyboard)) {
+                    updateRate();
                     reportKeyboard(current, 1);
                     drawInsetsFrame(true);
                 }
@@ -224,6 +227,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 if (wasKeyboard) {
                     keyboard = null;
                     imeAnimating = false;
+                    updateRate();
                     reportKeyboard(getRootWindowInsets(), 0);
                 }
                 if (--animations == 0) updateEdges(getRootWindowInsets());
@@ -435,13 +439,15 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     @Override protected void onAttachedToWindow() {
         super.onAttachedToWindow();
-        getContext().getSystemService(DisplayManager.class).registerDisplayListener(this, main);
+        DisplayManager displays = getContext().getSystemService(DisplayManager.class);
+        if (displays != null) displays.registerDisplayListener(this, main);
         if (thread == null) {
             thread = new HandlerThread("BloodView");
             thread.start();
         }
         refreshRate();
         Context appContext = getContext().getApplicationContext();
+        final int uiTid = android.os.Process.myTid();
         Handler owner = new Handler(thread.getLooper());
         owner.post(() -> {
             // Keep default priority during open() so native worker threads
@@ -454,7 +460,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             } finally {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY);
             }
-            openHintSession(appContext);
+            openHintSession(appContext, uiTid);
         });
         worker = owner;
         reduced = !android.animation.ValueAnimator.areAnimatorsEnabled();
@@ -480,8 +486,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (target != surface) {
             target = surface;
             voted = 0;
+            votedCompatibility = Surface.FRAME_RATE_COMPATIBILITY_DEFAULT;
         }
         refreshRate();
+        updateRate();
         owner.post(() -> {
             cancelTouch(System.nanoTime());
             synchronized (live) {
@@ -520,6 +528,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         stopFrames();
         target = null;
         voted = 0;
+        votedCompatibility = Surface.FRAME_RATE_COMPATIBILITY_DEFAULT;
         synchronized (surfaceLive) {
             surfaceLive[LIVE] = false;
             long end = android.os.SystemClock.uptimeMillis() + 400;
@@ -615,7 +624,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         cancelImeStep();
         editor.commitImeMove(false);
         animations = 0;
-        getContext().getSystemService(DisplayManager.class).unregisterDisplayListener(this);
+        DisplayManager displays = getContext().getSystemService(DisplayManager.class);
+        if (displays != null) displays.unregisterDisplayListener(this);
         super.onDetachedFromWindow();
     }
 
@@ -1230,115 +1240,385 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     // UI thread. Only vote on the Vulkan surface, never change the window mode.
+    private static final int FRAME_RATE_COMPATIBILITY_AT_LEAST = 2; // API 36
+    private static final long TOUCH_BOOST_HOLD_MS = 3000L;
+    private static final long DRAW_IDLE_HOLD_MS = 750L;
+    private static final long STATIONARY_TOUCH_TIMEOUT_MS = 3000L;
+    private static final long MIN_FRAME_INTERVAL_NS = 1_000_000L;   // 1000 Hz
+    private static final long MAX_FRAME_INTERVAL_NS = 16_666_667L;  // 60 Hz (guards 1-10 Hz LTPO idle)
     private Surface target;
     private float voted;
-    private boolean touching, flinging, animating, boosting, boostAnimations = true;
+    private int votedCompatibility = Surface.FRAME_RATE_COMPATIBILITY_DEFAULT;
+    private boolean touching, touchStationary, flinging, animating, rateActive, boosting, boostAnimations = true;
+    private float lastTouchX, lastTouchY;
+    private long lastTouchMoveMs, holdUntilMs, releaseScheduledAtMs;
     private final Runnable releaseRate = () -> {
-        vote(0);
-        refreshRate();
+        releaseScheduledAtMs = 0L;
+        updateRate(false);
+    };
+    private final Runnable expireTouch = new Runnable() {
+        @Override public void run() {
+            if (!touching || touchStationary) return;
+            long remaining = STATIONARY_TOUCH_TIMEOUT_MS - (SystemClock.uptimeMillis() - lastTouchMoveMs);
+            if (remaining > 0L) {
+                main.postDelayed(this, remaining);
+                return;
+            }
+            touchStationary = true;
+            updateRate(false);
+        }
     };
 
-    // ADPF render-thread session (API 31+). Session is owned by the worker
-    // thread; desiredHintTargetNs is written on the UI thread.
-    private static final long MIN_HINT_TARGET_NS = 4_000_000L;
-    private static final long MAX_HINT_TARGET_NS = 16_666_667L;
+    // ADPF session (API 31+) covering the render worker and UI thread.
+    // Owned by the worker thread; desiredHintTargetNs is written on the UI thread.
+    private static final long MIN_HINT_TARGET_NS = 1_000_000L;   // 1 ms (covers 240+ Hz)
+    private static final long MAX_HINT_TARGET_NS = 23_333_333L;  // 0.70 * 33.33 ms (30 Hz)
     private volatile long desiredHintTargetNs = hintTargetNs(60f);
-    private PerformanceHintManager.Session hintSession;
+    private HintApi31 hint;
     private long appliedHintTargetNs;
+    private long lastHintTargetUpdateNs;
+
+    private static boolean isValidHz(float hz) {
+        return Float.isFinite(hz) && hz > 0f;
+    }
 
     private static long hintTargetNs(float hz) {
-        if (!(hz > 0f)) hz = 60f;
-        long target = Math.round(850_000_000.0 / hz);
-        return Math.max(MIN_HINT_TARGET_NS, Math.min(MAX_HINT_TARGET_NS, target));
+        if (!isValidHz(hz)) hz = 60f;
+        // Match AOSP HWUI's 0.70 CPU-only share of the frame interval.
+        long targetNs = Math.round(700_000_000.0 / hz);
+        return Math.max(MIN_HINT_TARGET_NS, Math.min(MAX_HINT_TARGET_NS, targetNs));
     }
 
-    private void openHintSession(Context context) {
-        if (Build.VERSION.SDK_INT < 31 || context == null) return;
-        try {
-            PerformanceHintManager manager = context.getSystemService(PerformanceHintManager.class);
-            if (manager == null) return;
-            int tid = android.os.Process.myTid();
-            if (tid <= 0) return;
-            long target = desiredHintTargetNs;
-            hintSession = manager.createHintSession(new int[] { tid }, target);
-            appliedHintTargetNs = target;
-        } catch (RuntimeException ignored) {
-            hintSession = null;
+    private static final class HintApi31 {
+        private final PerformanceHintManager.Session session;
+        final long preferredUpdateRateNs;
+
+        private HintApi31(PerformanceHintManager.Session session, long preferredUpdateRateNs) {
+            this.session = session;
+            this.preferredUpdateRateNs = preferredUpdateRateNs;
         }
-    }
 
-    private void reportHintWork(long elapsedNs) {
-        if (Build.VERSION.SDK_INT < 31 || hintSession == null || elapsedNs <= 0) return;
-        try {
-            long target = desiredHintTargetNs;
-            if (target != appliedHintTargetNs) {
-                hintSession.updateTargetWorkDuration(target);
-                appliedHintTargetNs = target;
+        static HintApi31 open(Context context, int[] tids, long targetNs) {
+            try {
+                PerformanceHintManager manager = context.getSystemService(PerformanceHintManager.class);
+                if (manager == null) return null;
+                long rateNs = manager.getPreferredUpdateRateNanos();
+                PerformanceHintManager.Session session = manager.createHintSession(tids, targetNs);
+                if (session == null) return null;
+                return new HintApi31(session, rateNs > 0L ? rateNs : 0L);
+            } catch (RuntimeException ignored) {
+                return null;
             }
-            hintSession.reportActualWorkDuration(elapsedNs);
-        } catch (RuntimeException ignored) {
         }
+
+        boolean updateTarget(long targetNs) {
+            try {
+                session.updateTargetWorkDuration(targetNs);
+                return true;
+            } catch (RuntimeException ignored) {
+                return false;
+            }
+        }
+
+        void reportActual(long elapsedNs) {
+            try {
+                session.reportActualWorkDuration(elapsedNs);
+            } catch (RuntimeException ignored) {
+            }
+        }
+
+        void close() {
+            try {
+                session.close();
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    private static final class DisplayApi31 {
+        static float[] alternativeRefreshRates(Display.Mode mode) {
+            return mode.getAlternativeRefreshRates();
+        }
+    }
+
+    private static final class DisplayApi36 {
+        private static final java.lang.reflect.Method HAS_ARR_SUPPORT = findHasArrSupport();
+
+        private static java.lang.reflect.Method findHasArrSupport() {
+            try {
+                return Display.class.getMethod("hasArrSupport");
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                return null;
+            }
+        }
+
+        static boolean hasArrSupport(Display display) {
+            if (display == null || HAS_ARR_SUPPORT == null) return false;
+            try {
+                return Boolean.TRUE.equals(HAS_ARR_SUPPORT.invoke(display));
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                return false;
+            }
+        }
+    }
+
+    private void openHintSession(Context context, int uiTid) {
+        if (Build.VERSION.SDK_INT < 31 || context == null) return;
+        int workerTid = android.os.Process.myTid();
+        if (workerTid <= 0) return;
+        int[] tids = (uiTid > 0 && uiTid != workerTid)
+                ? new int[] { workerTid, uiTid }
+                : new int[] { workerTid };
+        long targetNs = desiredHintTargetNs;
+        hint = HintApi31.open(context, tids, targetNs);
+        appliedHintTargetNs = hint != null ? targetNs : 0L;
+        lastHintTargetUpdateNs = 0L;
+    }
+
+    private void syncHintTarget(long nowNs) {
+        if (Build.VERSION.SDK_INT < 31 || hint == null) return;
+        long targetNs = desiredHintTargetNs;
+        if (targetNs == appliedHintTargetNs) return;
+        long minGapNs = hint.preferredUpdateRateNs;
+        if (minGapNs > 0L && lastHintTargetUpdateNs != 0L && nowNs - lastHintTargetUpdateNs < minGapNs) {
+            return;
+        }
+        lastHintTargetUpdateNs = nowNs;
+        if (hint.updateTarget(targetNs)) {
+            appliedHintTargetNs = targetNs;
+        }
+    }
+
+    private void reportHintWork(long elapsedNs, long nowNs) {
+        if (Build.VERSION.SDK_INT < 31 || hint == null || elapsedNs <= 0L) return;
+        syncHintTarget(nowNs);
+        hint.reportActual(elapsedNs);
     }
 
     private void closeHintSession() {
-        if (Build.VERSION.SDK_INT < 31 || hintSession == null) return;
-        PerformanceHintManager.Session session = hintSession;
-        hintSession = null;
-        appliedHintTargetNs = 0;
-        try {
-            session.close();
-        } catch (RuntimeException ignored) {
-        }
+        if (Build.VERSION.SDK_INT < 31 || hint == null) return;
+        HintApi31 current = hint;
+        hint = null;
+        appliedHintTargetNs = 0L;
+        lastHintTargetUpdateNs = 0L;
+        current.close();
     }
 
-    /** UI thread: disable while only decorative animation needs ticks. */
+    /**
+     * Disable high-refresh boosting while only decorative animation needs ticks.
+     * Safe to call from any thread; off-main calls are queued on this view's
+     * async main handler to stay ordered with frame completions.
+     */
     public void setBoostAnimations(boolean enabled) {
+        if (android.os.Looper.myLooper() != main.getLooper()) {
+            main.post(() -> setBoostAnimations(enabled));
+            return;
+        }
+        if (boostAnimations == enabled) return;
         boostAnimations = enabled;
         updateRate();
     }
 
-    private void updateRate() {
+    void noteInputBoost() {
         if (!visible || !ready || target == null || Build.VERSION.SDK_INT < 30) return;
-        boolean active = touching || flinging || (animating && boostAnimations);
-        if (active == boosting) return;
-        boosting = active;
-        if (active) {
-            main.removeCallbacks(releaseRate);
-            refreshRate();
-        } else {
-            main.postDelayed(releaseRate, 250);
+        extendHold(TOUCH_BOOST_HOLD_MS);
+        updateRate();
+    }
+
+    private void extendHold(long durationMs) {
+        long deadline = SystemClock.uptimeMillis() + durationMs;
+        if (deadline > holdUntilMs) holdUntilMs = deadline;
+    }
+
+    private void scheduleRelease(long delayMs) {
+        if (releaseScheduledAtMs != 0L && releaseScheduledAtMs <= holdUntilMs) return;
+        main.removeCallbacks(releaseRate);
+        releaseScheduledAtMs = holdUntilMs;
+        main.postDelayed(releaseRate, Math.max(1L, delayMs));
+    }
+
+    private void armStationaryTouch() {
+        main.removeCallbacks(expireTouch);
+        main.postDelayed(expireTouch, STATIONARY_TOUCH_TIMEOUT_MS);
+    }
+
+    private void noteTouch(MotionEvent e) {
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            boolean wasActive = touching && !touchStationary;
+            touching = false;
+            touchStationary = false;
+            main.removeCallbacks(expireTouch);
+            if (wasActive) extendHold(TOUCH_BOOST_HOLD_MS);
+            updateRate();
+            return;
         }
+        float ex = e.getX(), ey = e.getY();
+        boolean finite = Float.isFinite(ex) && Float.isFinite(ey);
+        if (!touching || action == MotionEvent.ACTION_DOWN
+                || action == MotionEvent.ACTION_POINTER_DOWN
+                || action == MotionEvent.ACTION_POINTER_UP) {
+            touching = true;
+            touchStationary = false;
+            lastTouchX = finite ? ex : 0f;
+            lastTouchY = finite ? ey : 0f;
+            lastTouchMoveMs = SystemClock.uptimeMillis();
+            armStationaryTouch();
+            updateRate();
+            return;
+        }
+        if (action == MotionEvent.ACTION_MOVE) {
+            float threshold = Math.max(1f, density);
+            boolean moved = e.getPointerCount() > 1
+                    || (finite && Math.hypot(ex - lastTouchX, ey - lastTouchY) >= threshold);
+            if (moved) {
+                if (finite) {
+                    lastTouchX = ex;
+                    lastTouchY = ey;
+                }
+                lastTouchMoveMs = SystemClock.uptimeMillis();
+                if (touchStationary) {
+                    touchStationary = false;
+                    armStationaryTouch();
+                    updateRate();
+                }
+            }
+        }
+    }
+
+    private boolean isRateActive() {
+        return (touching && !touchStationary)
+                || flinging
+                || imeAnimating
+                || imeStepActive
+                || (animating && boostAnimations);
+    }
+
+    private void updateRate() {
+        updateRate(true);
+    }
+
+    private void updateRate(boolean holdOnStop) {
+        if (!visible || !ready || target == null || Build.VERSION.SDK_INT < 30) return;
+        if (isRateActive()) {
+            rateActive = true;
+            if (releaseScheduledAtMs != 0L) {
+                main.removeCallbacks(releaseRate);
+                releaseScheduledAtMs = 0L;
+            }
+            if (!boosting) {
+                boosting = true;
+                refreshRate();
+            }
+            return;
+        }
+        if (rateActive) {
+            rateActive = false;
+            if (holdOnStop) extendHold(DRAW_IDLE_HOLD_MS);
+        }
+        long now = SystemClock.uptimeMillis();
+        if (holdUntilMs > now) {
+            if (!boosting) {
+                boosting = true;
+                refreshRate();
+            }
+            scheduleRelease(holdUntilMs - now);
+        } else if (boosting || voted != 0f) {
+            main.removeCallbacks(releaseRate);
+            releaseScheduledAtMs = 0L;
+            boosting = false;
+            vote(0f, false);
+            refreshRate();
+        }
+    }
+
+    private static float peakRefreshRate(Display display) {
+        Display.Mode current = display.getMode();
+        float fallback = display.getRefreshRate();
+        if (!isValidHz(fallback)) fallback = 60f;
+        if (current == null) return fallback;
+        float peak = isValidHz(current.getRefreshRate()) ? current.getRefreshRate() : 0f;
+        boolean hasAlternatives = false;
+        if (Build.VERSION.SDK_INT >= 31) {
+            float[] alts = DisplayApi31.alternativeRefreshRates(current);
+            if (alts != null) {
+                for (float rate : alts) {
+                    if (isValidHz(rate)) {
+                        hasAlternatives = true;
+                        if (rate > peak) peak = rate;
+                    }
+                }
+            }
+        }
+        if (!hasAlternatives) {
+            // Fall back to same-resolution modes on API < 31 or when a device
+            // leaves alternativeRefreshRates empty; 2-arg setFrameRate still
+            // enforces ONLY_IF_SEAMLESS in SurfaceFlinger.
+            Display.Mode[] modes = display.getSupportedModes();
+            if (modes != null) {
+                int w = current.getPhysicalWidth();
+                int h = current.getPhysicalHeight();
+                for (Display.Mode mode : modes) {
+                    if (mode == null) continue;
+                    if (mode.getPhysicalWidth() == w && mode.getPhysicalHeight() == h) {
+                        float rate = mode.getRefreshRate();
+                        if (isValidHz(rate) && rate > peak) peak = rate;
+                    }
+                }
+            }
+        }
+        return peak > 0f ? peak : fallback;
     }
 
     private void refreshRate() {
         Display display = getDisplay();
         if (display == null) return;
-        Display.Mode current = display.getMode();
-        float peak = current.getRefreshRate();
-        for (Display.Mode mode : display.getSupportedModes()) {
-            if (mode.getPhysicalWidth() == current.getPhysicalWidth()
-                    && mode.getPhysicalHeight() == current.getPhysicalHeight()) {
-                peak = Math.max(peak, mode.getRefreshRate());
+        float peak = peakRefreshRate(display);
+        float granted = display.getRefreshRate();
+        if (!isValidHz(granted)) granted = Math.min(60f, peak);
+        // Target the granted rate so Battery Saver and user 60 Hz caps are not
+        // over-driven, while flooring at min(60, peak) when boosting (and
+        // min(30, peak) when idle) so 1-24 Hz LTPO idle states stay bounded.
+        float floor = Math.min(boosting ? 60f : 30f, peak);
+        float targetHz = Math.max(floor, Math.min(granted, peak));
+        long nextTargetNs = hintTargetNs(targetHz);
+        if (nextTargetNs != desiredHintTargetNs) {
+            desiredHintTargetNs = nextTargetNs;
+            Handler owner = worker;
+            if (Build.VERSION.SDK_INT >= 31 && owner != null) {
+                owner.post(() -> syncHintTarget(System.nanoTime()));
             }
         }
-        desiredHintTargetNs = hintTargetNs(boosting ? peak : display.getRefreshRate());
-        if (boosting) vote(peak);
+        if (boosting) {
+            boolean arr = Build.VERSION.SDK_INT >= 36 && DisplayApi36.hasArrSupport(display);
+            vote(peak, arr);
+        }
     }
 
     @android.annotation.SuppressLint("WrongConstant")
-    private void vote(float hz) {
-        if (Build.VERSION.SDK_INT < 30 || hz == voted || target == null || !target.isValid()) return;
-        // Two arguments request seamless changes only. AT_LEAST (API 36) is
-        // the UI compatibility value; keep compilation with SDK 30 possible.
-        int compatibility = Build.VERSION.SDK_INT >= 36 && hz > 0 ? 2 : Surface.FRAME_RATE_COMPATIBILITY_DEFAULT;
-        target.setFrameRate(hz, compatibility);
-        voted = hz;
+    private void vote(float hz, boolean arr) {
+        if (Build.VERSION.SDK_INT < 30 || target == null || !target.isValid()) return;
+        if (!isValidHz(hz)) hz = 0f;
+        // Two arguments request seamless changes only. Use AT_LEAST (API 36) only
+        // on ARR displays; MRR displays keep DEFAULT so focused apps can reach
+        // appRequestRanges above primaryRanges.
+        int compatibility = (Build.VERSION.SDK_INT >= 36 && arr && hz > 0f)
+                ? FRAME_RATE_COMPATIBILITY_AT_LEAST
+                : Surface.FRAME_RATE_COMPATIBILITY_DEFAULT;
+        if (hz == voted && compatibility == votedCompatibility) return;
+        try {
+            target.setFrameRate(hz, compatibility);
+            voted = hz;
+            votedCompatibility = compatibility;
+        } catch (IllegalArgumentException | IllegalStateException ignored) {
+        }
     }
 
     @Override public void onDisplayAdded(int id) {}
     @Override public void onDisplayRemoved(int id) {}
     @Override public void onDisplayChanged(int id) {
-        refreshRate();
+        Display display = getDisplay();
+        if (display != null && display.getDisplayId() == id) refreshRate();
     }
 
     /** Request a single display tick on the UI thread. */
@@ -1352,8 +1632,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private long frameIntervalNs() {
         Display display = getDisplay();
         float hz = display == null ? 60f : display.getRefreshRate();
-        if (!(hz > 0f)) hz = 60f;
-        return Math.round(1_000_000_000.0 / hz);
+        if (!isValidHz(hz)) hz = 60f;
+        long interval = Math.round(1_000_000_000.0 / hz);
+        return Math.max(MIN_FRAME_INTERVAL_NS, Math.min(MAX_FRAME_INTERVAL_NS, interval));
     }
 
     private boolean drewThisVsync(long nowNs) {
@@ -1388,7 +1669,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private void drawInsetsFrame(boolean sync) {
         if (!visible || !ready || worker == null) return;
         long intervalNs = frameIntervalNs();
-        long budgetMs = Math.min(IME_SYNC_WAIT_MS, Math.max(4L, intervalNs / 1_000_000L - 3L));
+        long budgetMs = Math.min(IME_SYNC_WAIT_MS, Math.max(1L, intervalNs / 1_000_000L - 3L));
         long entryNs = System.nanoTime();
         long deadlineNs = entryNs + budgetMs * 1_000_000L;
         int targetSeq;
@@ -1448,14 +1729,18 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     private void stopFrames() {
         main.removeCallbacks(releaseRate);
+        main.removeCallbacks(expireTouch);
         main.removeCallbacks(flushDeferred);
+        releaseScheduledAtMs = 0L;
+        holdUntilMs = 0L;
+        lastTouchMoveMs = 0L;
         deferredNs = 0;
         inFlightStartNs = 0;
-        touching = flinging = animating = boosting = false;
-        vote(0);
+        touching = touchStationary = flinging = animating = rateActive = boosting = false;
+        vote(0f, false);
         clock.removeFrameCallback(frame);
         scheduled = false;
-        stopTouch();
+        stopTouch(false);
     }
 
     private final Choreographer.FrameCallback frame = ns -> {
@@ -1501,6 +1786,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         Handler owner = worker;
         owner.post(() -> {
             final long workStartNs = System.nanoTime();
+            syncHintTarget(workStartNs);
             final boolean moving;
             final boolean rendered;
             final int flags;
@@ -1529,13 +1815,20 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             boolean hasSpans = state != null && state.length >= 96
                     && (state[92] | state[93] | state[94] | state[95]) != 0;
             android.graphics.Typeface mediumFont = hasSpans ? typeface(token, 1) : null;
-            if (rendered) reportHintWork(System.nanoTime() - workStartNs);
+            if (rendered && Build.VERSION.SDK_INT >= 31 && hint != null) {
+                long waitNs = lastFrameWaitNs(token);
+                if (waitNs >= 0L) {
+                    long nowNs = System.nanoTime();
+                    long workNs = (nowNs - workStartNs) - waitNs;
+                    if (workNs > 0L) reportHintWork(workNs, nowNs);
+                }
+            }
             main.post(() -> {
                 if (worker != owner) return;
                 boolean currentSurface = visible && ready && surfaceLive == live;
                 if (currentSurface) {
                     flinging = moving;
-                    animating = pending || (flags & FRAME) != 0 || imeAnimating || imeStepActive;
+                    animating = pending || (flags & FRAME) != 0;
                     updateRate();
                     editor.sync(state, density, font, mediumFont);
                     if (frameImeMoving) editor.commitImeMove(true);
@@ -1561,9 +1854,14 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private int flingX, flingY;
 
     private void stopTouch() {
+        stopTouch(true);
+    }
+
+    private void stopTouch(boolean refresh) {
         clearIntercept();
-        touching = flinging = false;
-        updateRate();
+        main.removeCallbacks(expireTouch);
+        touching = touchStationary = flinging = false;
+        if (refresh) updateRate();
         if (latestMove != null) {
             latestMove.recycle();
             latestMove = null;
@@ -1846,9 +2144,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     private boolean queueTouch(MotionEvent e, boolean fromEditor) {
         if (!ready) return false;
-        int action = e.getActionMasked();
-        touching = action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL;
-        updateRate();
+        noteTouch(e);
         if (e.getActionMasked() == MotionEvent.ACTION_MOVE && e.getPointerCount() == 1) {
             if (latestMove != null) {
                 for (int i = 0; i < e.getHistorySize(); i++) {
@@ -2010,6 +2306,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     @Override public boolean onGenericMotionEvent(MotionEvent e) {
         if (e.getActionMasked() != MotionEvent.ACTION_SCROLL) return super.onGenericMotionEvent(e);
+        noteInputBoost();
         long ns = e.getEventTime() * 1000000L;
         send(MOVE, 0, dp(e.getX()), dp(e.getY()), ns, null);
         send(SCROLL, 0, dp(-e.getAxisValue(MotionEvent.AXIS_HSCROLL) * config.getScaledHorizontalScrollFactor()),

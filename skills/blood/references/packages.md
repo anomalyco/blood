@@ -2,7 +2,7 @@
      edit those sources, then run blood-dev gen-packages --out skills/blood/references/packages.md. -->
 # First-party packages
 
-Add a package instead of reimplementing it:
+Reuse a package instead of hand-rolling it, even for small helpers:
 
 ```sh
 blood pkg add <name>
@@ -10,7 +10,8 @@ blood map '<name>.*' --docs
 ```
 
 When a package needs capabilities, FFI, or transitive grants, `blood pkg add` prints the exact
-`--caps`, `--allow-ffi`, and `Grant` lines before modifying files (see `blood guide packages`).
+`--caps`, `--allow-ffi`, and `Grant` lines before modifying files; re-run with those flags
+(and run `blood pkg lock` after adding any `Grant`s; see `blood guide packages`).
 Inside the Blood workspace itself, add `Dep { name: "<name>" }` with no `source`. Packages marked
 `early` have had less testing and change more often; packages marked `workspace-only` cannot be
 fetched as external `.Blood` dependencies. In the `Authority` column, `ffi` means the package
@@ -24,9 +25,8 @@ marks a wrapper that forwards a dependency's `extern service` in its `needs`.
 **Already in `std` (no `pkg add`):** `std.Redacted` (secrets), `std.sync.SingleFlight` (in-flight
 dedup), `std.tasks` (structured concurrency, `SimClock`; also `std.sim.SimClock`),
 `std.sys.Clock.{Test,Fixed}` (deterministic test clocks), `std.sys.MemFs` (in-memory filesystem
-for tests), `std.Log` (service; `log` provides sinks), `std.cli` (CLI parsing), `std.compress`
-(gzip, deflate, zstd),
-`std.json`, `std.url`, `std.SecureMap` (untrusted keys).
+for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI parsing),
+`std.compress` (gzip, deflate, zstd), `std.json`, `std.url`, `std.SecureMap` (untrusted keys).
 
 ## Data formats
 
@@ -180,6 +180,7 @@ for tests), `std.Log` (service; `log` provides sinks), `std.cli` (CLI parsing), 
 | `binfmt` | ELF, Mach-O, PE, archives and DWARF line tables | pure |
 | `blood_core` | shared types for assets, snapshots and caches | pure |
 | `git` (early) | reads a local Git repository: index, objects, refs, history, diffs and status | `Env`, `Fs` |
+| `git.config` (early) | lexes Git config bytes | pure |
 | `jni` (early, workspace-only) | Java Native Interface bindings | `ffi` |
 | `log` | where `std.Log` output goes: stderr, files or memory | `Clock`, `Env`, `Fs`, `Stdio` |
 | `log.otlp` | sends `std.Log` output to an OpenTelemetry collector | `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `Stdio` |
