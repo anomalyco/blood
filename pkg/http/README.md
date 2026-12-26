@@ -60,7 +60,7 @@ pub fn main() fails { http.ClientError, std.sys.IoError } {
 `http.Client` is `shareable`. `ClientRequest` has `get`/`post`/`put`/`patch`/`delete`/`head`/`new` and `with_*` builders. `Client.execute(req)?` buffers a `ClientResponse` up to `req.max_response_bytes` (default `CLIENT_DEFAULT_MAX_RESPONSE_BYTES`, 8 MiB). `Client.execute_all(reqs, max_in_flight)` returns one result per request in input order: `0` uses the reactor's default upper bound of 256 in flight (`ClientFetch` and `Client.Stub` ignore `max_in_flight` and execute one request at a time), `Client.Reactor` caps per-host connections at 64 (or `cfg.max_conns_per_host`), and 256 MiB bounds bodies kept or in flight. `Client.open(req)?` returns a linear `OpenedResponse`. `status` is the code the server sent, from 100 to 999; treat one above 599 as a server error. For a header value that is not UTF-8, `headers.get` returns `None` and `headers.get_bytes` returns the bytes.
 
 - **ClientFetch:** each `open` runs one single-hop HTTP/1.1 exchange on a fresh connection (no pooling or keep-alive reuse) and buffers the body. `ClientTimeout` (10 s connect, 30 s headers, 60 s total, 30 s idle; `0` disables a phase) enforces `connect_ms` (DNS, dial, and TLS), `headers_ms` (request send and response head), and `idle_ms` (each body read) independently, each capped by `total_ms` (falling back to `CLIENT_FETCH_NO_TIMEOUT_MS` when both the active phase and `total_ms` are `0`), reporting the expiring `TimeoutPhase`. Task-scope cancellation fails `RequestError.Cancelled`.
-- **Reactor and policy:** `http.Client.Reactor(config)` (`ClientReactorConfig.default()`) adds streaming, keep-alive pooling and per-phase timeouts over one `std.sys.Poller`; `max_idle_per_host: 0` or `idle_pool_timeout_ms: 0` disables pooling and emits `Connection: close`. Defaults refuse cleartext `http://` with `RequestError.Insecure` unless `allow_http: true`, and private addresses unless `allow_private_ips: true`; resolved addresses must pass strict `http.parse_ip` and be global RFC 6890 (`http.is_private`). The dialer tries IPv4 addresses first, then IPv6.
+- **Reactor and policy:** `http.Client.Reactor(config)` (`ClientReactorConfig.default()`) adds streaming, keep-alive pooling and per-phase timeouts over one `std.sys.Poller`; `max_idle_per_host: 0` or `idle_pool_timeout_ms: 0` disables pooling and emits `Connection: close`. Defaults refuse cleartext `http://` with `RequestError.Insecure` unless `allow_http: true`, and private addresses with `RequestError.PrivateAddress` unless `allow_private_ips: true`; resolved addresses must pass strict `http.parse_ip` and be global RFC 6890 (`http.is_private`). The dialer tries IPv4 addresses first, then IPv6.
 - **Redirects and retries:** `ClientFetch` is single-hop. `execute_with_redirects` (`RedirectConfig`: `301`/`302`/`303`/`307`/`308`, default `max_redirects` 10, `strip_sensitive_cross_origin: true`, `allow_https_downgrade: false` failing `RequestError.Downgrade`, rewriting `303` and `301`/`302` `POST` to `GET` without body or representation headers), `execute_with_retry` (`RetryConfig` over `pkg/schedule`: idempotent methods on `408`/`425`/`429`/`500`/`502`/`503`/`504`, `retry_non_idempotent: true` to widen, `Retry-After`) and `execute_with_retry_and_redirects`.
 - **Streaming:** `http.HttpStream` streams HTTP/1.1 bodies and WHATWG §9.2.6 SSE over `http.Tls` or plain TCP `std.os.Fd`, with per-phase deadlines, task-scope cancellation and optional `std.tasks.CancelToken` abort. `StreamConfig.max_body_bytes` defaults to `None`; close linear streams with `defer http.HttpStream.close(move s)`.
 
@@ -75,7 +75,7 @@ namespace app
 struct Note { id: u64, text: str }
 
 @derive(std.Json)
-struct NewNote { text: str }
+struct Note.Draft { text: str }
 
 @derive(http.Api)
 service Notes {
@@ -87,10 +87,10 @@ service Notes {
 
     @http.post(path: "/notes", status: 201)
     @http.body(note)
-    fn add(note: NewNote) -> Note
+    fn add(note: Note.Draft) -> Note
 }
 
-layer NotesInMemory: Notes {
+layer Notes.Memory: Notes {
     let notes: std.sync.Shared<std.sync.Mutex<Vec<Note>>> = std.sync.Shared.new_mutex<Vec<Note>>([])
 
     fn list() -> Vec<Note> { std.sync.Shared.with_mutex(notes, { ns => ns.clone() }) }
@@ -100,7 +100,7 @@ layer NotesInMemory: Notes {
         found ?? fail std.NotFound {}
     }
 
-    fn add(note: NewNote) -> Note {
+    fn add(note: Note.Draft) -> Note {
         std.sync.Shared.with_mutex(notes, { mut ns =>
             let made = Note { id: ns.len() + 1, text: note.text.clone() }
             ns.push(made.clone())
@@ -110,16 +110,16 @@ layer NotesInMemory: Notes {
 }
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
-    provide { std.sys.Host, NotesInMemory, Notes.Http.App } {
+    provide { std.sys.Host, Notes.Memory, Notes.Http.App } {
         std.sys.Stdio.eprintln("http://localhost:8080/notes")
         http.serve(8080)?
     }
 }
 
 test "a new note can be read back" {
-    provide { NotesInMemory, Notes.Http.App, http.Call.Loopback } {
+    provide { Notes.Memory, Notes.Http.App, http.Call.Loopback } {
         let api = Notes.Http.Client { base: "http://local" }
-        let made = api.add(NewNote { text: "milk" })?
+        let made = api.add(Note.Draft { text: "milk" })?
         assert api.get(made.id)? == made
         assert api.list()?.len() == 1
     }
@@ -134,7 +134,7 @@ To stop cleanly on Ctrl-C or when a container is stopped, let `main` watch for t
 
 ```blood
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
-    provide { std.sys.Host, NotesInMemory, Notes.Http.App } {
+    provide { std.sys.Host, Notes.Memory, Notes.Http.App } {
         let listener = http.listen(8080)?
         defer { std.sys.Net.close(move listener) ?? () }
         let signals = std.sys.Signals.open([.Int, .Term])?
@@ -147,7 +147,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
 To read requests and build responses yourself, write an `http.App` layer. `routes` gives each path a number, and `handle` answers it:
 
 ```blood
-layer Hello: http.App {
+layer App.Hello: http.App {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 0)?
         b.add(.Get, "/hello/{name}", 1)?
@@ -163,7 +163,7 @@ layer Hello: http.App {
 }
 ```
 
-`main` provides it the same way: `provide { std.sys.Host, Hello } { http.serve(8080)? }`.
+`main` provides it the same way: `provide { std.sys.Host, App.Hello } { http.serve(8080)? }`.
 
 ### Traps and recoverable failures
 

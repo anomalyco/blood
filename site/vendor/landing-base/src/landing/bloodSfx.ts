@@ -1,20 +1,19 @@
 /**
  * Procedural UI micro-foley & simulation-reactive synth engine for blood-lang.org:
- *  - Short tactile UI cues (tabs, copy, drop, chips) synthesized by `/wasm/blood_sfx.wasm`
- *    (safe Blood compiled to wasm32-unknown-unknown, 0 imports, 0 unsafe).
+ *  - Short tactile UI cues (buttons, tabs, links, copy, drop): a soft paper press rendered
+ *    offline at 48 kHz with nothing below 300 Hz (SfxVoice.ts, routed under "Paper press").
  *  - Sustained, physics-matched simulation gestures (rising held scan hum, ink-arc glides,
  *    proof strikethroughs, power-cut sags, WAL recovery sweeps, sorted vs unsorted scales)
  *    synthesized on the same Web Audio graph in one cohesive dark-analog D-minor palette.
  */
 
-export type SfxKind = "tab" | "copy" | "drop" | "tick" | "pop" | "grow"
+import { nextHeat, playPaper, type Paper } from "./SfxVoice"
+
+export type SfxKind = "tab" | "copy" | "drop" | "tick" | "star" | "pop" | "grow"
 export type GlideVoice = "ink" | "powerdown" | "recover" | "shimmer" | "dissolve"
 export type ResolveKind = "land" | "strike" | "check" | "reject"
 
-/**
- * The one voice the page ships: `blood_sfx.wasm`'s "reese sub". Every cue, hum and glide is in
- * it, so there is no bank to choose between and none to leak into the bundle.
- */
+/** `blood_sfx.wasm`'s "reese sub" bank, kept only for the rare cues the paper press doesn't cover. */
 const BANK = 4
 
 interface BloodSfxWasm {
@@ -25,9 +24,9 @@ interface BloodSfxWasm {
 }
 
 const MUTE_KEY = "blood:sfx-muted"
-const KIND_ID: Record<SfxKind, number> = { tab: 0, copy: 1, drop: 2, tick: 3, pop: 4, grow: 5 }
-const KIND_SEC: Record<SfxKind, number> = { tab: 0.078, copy: 0.142, drop: 0.142, tick: 0.056, pop: 0.058, grow: 0.026 }
-const BASS_PEAK: Record<SfxKind, number> = { tab: 0.29, copy: 0.42, drop: 0.34, tick: 0.22, pop: 0.25, grow: 0.14 }
+const KIND_ID: Record<SfxKind, number> = { tab: 0, copy: 1, drop: 2, tick: 3, star: 3, pop: 4, grow: 5 }
+const KIND_SEC: Record<SfxKind, number> = { tab: 0.078, copy: 0.142, drop: 0.142, tick: 0.056, star: 0.056, pop: 0.058, grow: 0.026 }
+const BASS_PEAK: Record<SfxKind, number> = { tab: 0.29, copy: 0.42, drop: 0.34, tick: 0.22, star: 0.22, pop: 0.25, grow: 0.14 }
 
 const SYNTH_PITCHES = [0.8909, 1.0, 1.1225, 1.1892, 1.3348, 1.4983, 1.0, 1.1892] as const
 const SEEDS = [0.4173, 0.2917, 0.6341, 0.7823, 0.3519, 0.5629, 0.8191, 0.2387] as const
@@ -42,7 +41,9 @@ let wasmPromise: Promise<BloodSfxWasm | null> | null = null
 let wasmReady: BloodSfxWasm | null = null
 let ctx: AudioContext | null = null
 const cache = new Map<string, AudioBuffer>()
-const lastByKind: Record<SfxKind, number> = { tab: 0, copy: 0, drop: 0, tick: 0, pop: 0, grow: 0 }
+const lastByKind: Record<SfxKind, number> = { tab: 0, copy: 0, drop: 0, tick: 0, star: 0, pop: 0, grow: 0 }
+/** When the last cue sounded, so the page-wide click listener (Click.ts) never adds a second one. */
+let cueAt = -1e9
 let rr = 0
 
 let muted = false
@@ -544,6 +545,7 @@ function kawaiiVoice(ac: AudioContext, kind: SfxKind, index: number | undefined,
       partial(ac, out, t, hz * 2, 0.022 * s, 0.05)
       return
     }
+    case "star":
     case "tick": {
       // A pastel bubble plip: one sine bending up a fifth-and-a-bit in 45 ms.
       partial(ac, out, t, 660, 0.12 * s, 0.05, { toHz: 920, glide: 0.045 })
@@ -593,15 +595,53 @@ function fireKawaii(ac: AudioContext, kind: SfxKind, index: number | undefined):
   else void ac.resume().then(go).catch(() => {})
 }
 
+/* ------------------------------------------------------------------ Paper press */
+
+/** The plain cues all play the soft paper press from SfxVoice.ts; the rest keep their own voices. */
+const PAPER_CUE: Partial<Record<SfxKind, Paper>> = { tab: "button", tick: "button", star: "star", copy: "copy", drop: "drop" }
+
+// Quick plain presses in a row, or a held arrow key, get quieter. The groove can also fade them
+// (setTabSfxGain), as it did the old tab and tick clicks.
+let pressHeat = 0, pressAt = -1e9
+
+function firePaper(ac: AudioContext, paper: Paper): void {
+  let gain = 1
+  if (paper === "button" || paper === "star") {
+    const now = performance.now()
+    pressHeat = nextHeat(pressHeat, pressAt, now, 900, 0.12)
+    pressAt = now
+    gain = tabGainScale * (1 - 1.06 * Math.max(0, pressHeat - 0.2))
+  }
+  if (!(gain >= 0.01)) return
+  const go = () => { try { playPaper(ac, paper, gain) } catch { /* audio is a nicety */ } }
+  if (ac.state === "running") { go(); return }
+  // Safari and iOS only start audio inside the gesture that asked for it, so resume now. A press
+  // still waiting when the reader mutes, or after 180 ms, is dropped rather than played late.
+  const asked = performance.now()
+  void ac.resume().then(() => {
+    if (ac.state === "running" && sfxAudible() && performance.now() - asked < 180) go()
+  }, () => {})
+}
+
+/** True when a cue sounded in the last `ms`; a tab or chart that already pressed wins over the page-wide click. */
+export function cuedRecently(ms = 60): boolean {
+  return typeof performance !== "undefined" && performance.now() - cueAt < ms
+}
+
 export function playSfx(kind: SfxKind, index?: number): void {
   if (typeof window === "undefined" || muted || reducedMotion()) return
   const now = performance.now()
-  if (kind === "tab" && now < tabHushUntil) return
+  // A hushed tab step still counts as this gesture's cue, so the page-wide click stays quiet too.
+  if (kind === "tab" && now < tabHushUntil) { cueAt = now; return }
   if (now - lastByKind[kind] < 16) return
   lastByKind[kind] = now
   const ac = ensureCtx()
   if (!ac) return
+  // Stamped once the context exists: creating it can take longer than the click window.
+  cueAt = performance.now()
   if (kawaiiOn()) { fireKawaii(ac, kind, index); return }
+  const paper = PAPER_CUE[kind]
+  if (paper) { firePaper(ac, paper); return }
   // Safari and iOS only start audio inside the gesture that asked for it: resume now, before
   // the wasm module resolves, so the first click of a visit is never swallowed.
   if (ac.state !== "running") void ac.resume().catch(() => {})
@@ -619,13 +659,17 @@ export function playSfxIfUnlocked(kind: SfxKind, index?: number): void {
     const now = performance.now()
     if (now - lastByKind[kind] < 14) return
     lastByKind[kind] = now
+    cueAt = now
     fireKawaii(ctx, kind, index)
     return
   }
-  if (!ctx || ctx.state !== "running" || !wasmReady) return
+  const paper = PAPER_CUE[kind]
+  if (!ctx || ctx.state !== "running" || (!paper && !wasmReady)) return
   const now = performance.now()
   if (now - lastByKind[kind] < 14) return
   lastByKind[kind] = now
+  cueAt = now
+  if (paper) { firePaper(ctx, paper); return }
   const variant = index !== undefined ? Math.abs(index) & 7 : (++rr & 7)
-  fire(wasmReady, ctx, kind, variant)
+  fire(wasmReady!, ctx, kind, variant)
 }
