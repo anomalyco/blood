@@ -256,6 +256,7 @@ struct BloodAndroidRenderer {
     size_t text_run_scratch_bytes, text_byte_scratch_bytes, text_clip_scratch_bytes;
     BloodVkFrame frames[BLOOD_VK_FRAMES];
     uint64_t dropped_frames;
+    uint64_t wait_ns;
 };
 
 _Static_assert(BLOOD_VK_FRAMES == BLOOD_VK_TEXT_FRAMES, "frame slot count mismatch");
@@ -393,6 +394,20 @@ static uint64_t vk_elapsed_us(struct timespec t0, struct timespec t1) {
         us = us > borrow ? us - borrow : 1uLL;
     }
     return us == 0uLL ? 1uLL : us;
+}
+
+static uint64_t vk_now_ns(void) {
+    struct timespec ts = { 0 };
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0uLL;
+    return (uint64_t)ts.tv_sec * 1000000000uLL + (uint64_t)ts.tv_nsec;
+}
+
+static void vk_add_wait_ns(BloodAndroidRenderer *r, uint64_t start_ns) {
+    if (start_ns == 0uLL) return;
+    uint64_t end_ns = vk_now_ns();
+    if (end_ns <= start_ns) return;
+    uint64_t delta = end_ns - start_ns;
+    r->wait_ns = (UINT64_MAX - r->wait_ns < delta) ? UINT64_MAX : (r->wait_ns + delta);
 }
 
 #if defined(__aarch64__)
@@ -2489,7 +2504,9 @@ static uint64_t blood_vk_present(
         r->device_lost = true;
         return 0uLL;
     }
+    uint64_t w0 = vk_now_ns();
     VkResult rc = r->vk.WaitForFences(r->device, 1u, &f->in_flight, VK_TRUE, UINT64_MAX);
+    vk_add_wait_ns(r, w0);
     if (rc != VK_SUCCESS) { vk_note_err(r, rc); goto drop; }
     if ((r->surface_lost || r->surface == VK_NULL_HANDLE || r->swapchain == VK_NULL_HANDLE || r->swapchain_dirty) &&
         !vk_recreate_swapchain(r)) goto drop;
@@ -2533,14 +2550,18 @@ static uint64_t blood_vk_present(
     }
 
     if (f->acquire_fence_pending) {
+        w0 = vk_now_ns();
         rc = r->vk.WaitForFences(r->device, 1u, &f->acquire_fence, VK_TRUE, UINT64_MAX);
+        vk_add_wait_ns(r, w0);
         if (rc != VK_SUCCESS) { vk_note_err(r, rc); goto drop; }
         f->acquire_fence_pending = false;
         if (!vk_reset_acquire_fence(r, f)) goto drop;
     }
     uint32_t img_idx = 0u;
+    w0 = vk_now_ns();
     VkResult acq = r->vk.AcquireNextImageKHR(
         r->device, r->swapchain, BLOOD_VK_ACQUIRE_TIMEOUT_NS, f->image_available, f->acquire_fence, &img_idx);
+    vk_add_wait_ns(r, w0);
     if (acq == VK_TIMEOUT || acq == VK_NOT_READY) goto drop;
     if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
         vk_note_err(r, acq);
@@ -2555,7 +2576,9 @@ static uint64_t blood_vk_present(
     }
     bool suboptimal = (acq == VK_SUBOPTIMAL_KHR);
     if (r->images_in_flight[img_idx] != VK_NULL_HANDLE && r->images_in_flight[img_idx] != f->in_flight) {
+        w0 = vk_now_ns();
         rc = r->vk.WaitForFences(r->device, 1u, &r->images_in_flight[img_idx], VK_TRUE, UINT64_MAX);
+        vk_add_wait_ns(r, w0);
         if (rc != VK_SUCCESS) {
             vk_note_err(r, rc);
             (void)vk_recover_sync(r, f, false);
@@ -2600,7 +2623,9 @@ static uint64_t blood_vk_present(
         .waitSemaphoreCount = 1u, .pWaitSemaphores = &r->render_finished[img_idx],
         .swapchainCount = 1u, .pSwapchains = &r->swapchain, .pImageIndices = &img_idx,
     };
+    w0 = vk_now_ns();
     VkResult pres = r->vk.QueuePresentKHR(r->queue, &pres_ci);
+    vk_add_wait_ns(r, w0);
     r->frame_index = (r->frame_index + 1u) % BLOOD_VK_FRAMES;
     if (pres != VK_SUCCESS && pres != VK_SUBOPTIMAL_KHR) {
         vk_note_err(r, pres);
@@ -2666,6 +2691,13 @@ static const BloodAndroidRendererOps k_blood_android_vulkan_ops = {
     .set_fonts = blood_vk_set_fonts,
     .set_images = blood_vk_set_images,
 };
+
+uint64_t blood_android_vulkan_take_wait_ns(BloodAndroidRenderer *r) {
+    if (r == NULL) return 0uLL;
+    uint64_t ns = r->wait_ns;
+    r->wait_ns = 0uLL;
+    return ns;
+}
 
 BLOOD_ANDROID_EXPORT const BloodAndroidRendererOps *blood_android_vulkan_renderer_ops(void) {
     return &k_blood_android_vulkan_ops;
