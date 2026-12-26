@@ -125,6 +125,8 @@ typedef struct LinuxShell {
     char          png_buf[1024];
     int           script_step;
     int           script_len;
+    // Finite poll limit from --frames N in silent headless mode (0 = unlimited).
+    int           max_frames;
     // Live windowed --frames N limit (0 = unlimited).
     int           live_frame_limit;
     uint32_t      live_frames_presented;

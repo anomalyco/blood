@@ -3361,7 +3361,73 @@ static bool test_shell_polish(void) {
     return ok;
 }
 
-int main(void) {
+static int test_headless_render_mode(int frames) {
+    static const uint8_t t[] = "Headless Silent";
+    const uint64_t std_kind = UI_WINDOW_STANDARD | UI_WINDOW_SCALE_1X;
+    const uint64_t dm_kind = UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X;
+    HostEvent ev[4];
+    bool ok = true;
+    (void)SetEnvironmentVariableW(L"BLOOD_UI_HEADLESS_SCRIPT", NULL);
+    uint64_t h = blood_ui_open(64uLL, 64uLL, t, sizeof(t) - 1u, std_kind);
+    if (!h) return 2;
+    for (int i = 0; i < frames && ok; i++) ok &= (blood_ui_poll(h, 0uLL, ev, 4uLL) == 0uLL);
+    ok &= (blood_ui_poll(h, 0uLL, ev, 4uLL) == 1uLL && ev[0].kind == 10u);
+    (void)blood_ui_close(h);
+
+    uint64_t hp = blood_ui_open(64uLL, 64uLL, t, sizeof(t) - 1u, std_kind);
+    ok &= (hp != 0uLL && blood_ui_post_event(hp, 1uLL, 0uLL, 0, 0) == 1uLL);
+    ok &= (hp != 0uLL && blood_ui_poll(hp, 0uLL, ev, 4uLL) == 1uLL && ev[0].kind == 1u);
+    for (int i = 0; i <= frames && ok; i++) ok &= (blood_ui_poll(hp, 0uLL, ev, 4uLL) == 0uLL);
+    if (hp) (void)blood_ui_close(hp);
+
+    (void)SetEnvironmentVariableW(L"BLOOD_UI_HEADLESS_SCRIPT", L"2");
+    uint64_t h2 = blood_ui_open(64uLL, 64uLL, t, sizeof(t) - 1u, std_kind);
+    ok &= (h2 != 0uLL && blood_ui_poll(h2, 0uLL, ev, 4uLL) == 0uLL);
+    if (h2) (void)blood_ui_close(h2);
+
+    (void)SetEnvironmentVariableW(L"BLOOD_UI_HEADLESS_SCRIPT", L"1");
+    uint64_t hs = blood_ui_open(64uLL, 64uLL, t, sizeof(t) - 1u, std_kind);
+    ok &= (hs != 0uLL && blood_ui_poll(hs, 0uLL, ev, 4uLL) == 1uLL && ev[0].kind == 3u);
+    ok &= (hs != 0uLL && blood_ui_poll(hs, 0uLL, ev, 4uLL) == 1uLL
+           && ev[0].kind == 7u && ev[0].a == UI_KEY_TAB);
+    if (hs) (void)blood_ui_close(hs);
+
+    uint64_t hd = blood_ui_open(64uLL, 64uLL, t, sizeof(t) - 1u, dm_kind);
+    ok &= (hd != 0uLL);
+    for (int i = 0; i <= frames && ok; i++) ok &= (blood_ui_poll(hd, 0uLL, ev, 4uLL) == 0uLL);
+    if (hd) (void)blood_ui_close(hd);
+    printf("smoke_shell_win[headless_render]: %s\n", ok ? "ok" : "FAILED");
+    return ok ? 0 : 1;
+}
+
+static int run_quoted_frames_child(const char *png_utf8) {
+    wchar_t self[MAX_PATH], png_w[MAX_PATH], cmd[MAX_PATH * 3];
+    DWORD sn = GetModuleFileNameW(NULL, self, MAX_PATH);
+    int pn = MultiByteToWideChar(CP_UTF8, 0u, png_utf8, -1, png_w, MAX_PATH);
+    if (sn == 0u || sn >= MAX_PATH || pn <= 0) return 3;
+    int cn = swprintf(
+        cmd, MAX_PATH * 3, L"\"%ls\" --headless-render \"%ls\" --frames \"3\" --quoted",
+        self, png_w
+    );
+    if (cn <= 0 || cn >= MAX_PATH * 3) return 3;
+    STARTUPINFOW si = { .cb = sizeof(si) };
+    PROCESS_INFORMATION pi = { 0 };
+    if (!CreateProcessW(self, cmd, NULL, NULL, FALSE, 0u, NULL, NULL, &si, &pi)) return 4;
+    DWORD wr = WaitForSingleObject(pi.hProcess, 15000u);
+    DWORD code = 5u;
+    if (wr == WAIT_OBJECT_0) (void)GetExitCodeProcess(pi.hProcess, &code);
+    (void)CloseHandle(pi.hThread);
+    (void)CloseHandle(pi.hProcess);
+    return (wr == WAIT_OBJECT_0 && code == 0u) ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+    if (argc >= 5 && strcmp(argv[1], "--headless-render") == 0
+        && strcmp(argv[3], "--frames") == 0) {
+        int rc = test_headless_render_mode(atoi(argv[4]));
+        if (rc != 0 || argc > 5) return rc;
+        return run_quoted_frames_child(argv[2]);
+    }
     g_pre_open_appear_n = blood_win_system_appearance(g_pre_open_appear, BLOOD_WIN_APPEARANCE_WORDS);
     bool ok = true;
     ok &= test_offscreen_shell_and_43_symbols();

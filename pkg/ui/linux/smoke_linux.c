@@ -494,11 +494,34 @@ static bool draws_every_instance(void) {
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--x11-origin")) return smoke_x11_origin();
     const char *png = NULL;
-    for (int i = 1; i + 1 < argc; i++) if (strcmp(argv[i], "--headless-render") == 0) png = argv[i + 1];
+    int frames_arg = 0;
+    for (int i = 1; i + 1 < argc; i++) {
+        if (strcmp(argv[i], "--headless-render") == 0) png = argv[i + 1];
+        else if (strcmp(argv[i], "--frames") == 0) {
+            int n = atoi(argv[i + 1]);
+            frames_arg = n < 1 ? 1 : (n > 100000 ? 100000 : n);
+        }
+    }
     if (!png) { fprintf(stderr, "usage: smoke_linux --headless-render out.png [--frames N]\n"); return 2; }
+    // Default --headless-render stays silent for --frames N polls unless opted into the script.
+    unsetenv("BLOOD_UI_HEADLESS_SCRIPT");
+    bool silent_ok = true;
+    if (frames_arg > 0) {
+        static const char stitle[] = "Silent";
+        uint64_t sh = blood_linux_open(64, 64, (const uint8_t *)stitle, sizeof(stitle) - 1);
+        HostEvent sev[4];
+        silent_ok = sh != 0;
+        for (int f = 0; f < frames_arg && silent_ok; f++) {
+            silent_ok = blood_linux_poll(sh, 0, sev, 4) == 0;
+        }
+        silent_ok = silent_ok && blood_linux_poll(sh, 0, sev, 4) == 1 && sev[0].kind == 10u;
+        if (sh) blood_linux_close(sh);
+    }
     // Its window closes first: the PNG checked below is the one the main window writes.
     bool many_ok = draws_every_instance();
-    printf("smoke_linux: many_instances=%s\n", many_ok ? "ok" : "FAILED");
+    printf("smoke_linux: many_instances=%s silent=%s\n",
+           many_ok ? "ok" : "FAILED", silent_ok ? "ok" : "FAILED");
+    setenv("BLOOD_UI_HEADLESS_SCRIPT", "1", 1);
     static const char title[] = "UI Smoke";
     uint64_t host = blood_linux_open(W_PT, H_PT, (const uint8_t *)title, sizeof(title) - 1);
     if (!host) { fprintf(stderr, "smoke_linux: no host\n"); return 2; }
@@ -601,6 +624,7 @@ int main(int argc, char **argv) {
     bool ok = loaded && many_ok && unseen_ok && lit(&p, 394, 24, 12, 12) > 200 && shift_ok && fam_ok == 1 && file_ok == 1 && miss_ok == 0 && image == 1 && again == 1 && spare == 2 && freed == 1
         && short_ok == 0 && full == 0 && keys == 6 && ticks > 100 && frames > 100 && loaded
         && pic > 30000 && coloured > 30000 && words > 500 && serif > 200 && lines > 500;
+    ok = ok && silent_ok;
     free(p.px);
     printf("smoke_linux: family=%llu file=%llu missing=%llu image=%llu replace=%llu spare=%llu freed=%llu short=%llu fullscreen=%llu keys=%u ticks=%u frames=%u png=%zux%zu image_px=%zu coloured=%zu title_px=%zu serif_px=%zu stroke_px=%zu text_shift=%s (%.3f, %.3f) -> %s\n",
            (unsigned long long)fam_ok, (unsigned long long)file_ok, (unsigned long long)miss_ok, (unsigned long long)image,
