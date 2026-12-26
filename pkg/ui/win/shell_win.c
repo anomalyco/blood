@@ -3374,6 +3374,10 @@ void blood_win_wake_ui(void) {
     if (ev) (void)SetEvent(ev);
 }
 
+void *blood_win_hwnd_for_host(uint64_t host) {
+    return ui_win_hwnd_for_host(host);
+}
+
 uint32_t blood_win_set_window_opacity(void *hwnd, float alpha) {
     if (!hwnd || isnan(alpha)) return 0u;
     if (alpha < 0.0f) alpha = 0.0f;
@@ -4466,7 +4470,7 @@ static const WinIconMap k_win_icon_map[] = {
     { "flame.fill",                 "\xF0\x9F\x94\xA5", "*", false },         // emoji fallback / *
     { "pin",                        "\xEE\x9C\x98", "\xE2\x80\xA2", true }, // E718 Pin / •
     { "pin.fill",                   "\xEE\xA1\x80", "\xE2\x80\xA2", true }, // E840 Pinned / •
-    { "slider.horizontal.3",        "\xEE\x9C\x9C", "=", true },               // E71C Filter / =
+    { "slider.horizontal.3",        "\xEE\xA7\xA9", "=", true },               // E9E9 Equalizer / =
     { "rectangle.split.2x1.fill",   "\xEE\xA2\xA9", "=", true },               // E8A9 ViewAll / =
     { "text.alignleft",             "\xEE\xA3\xA4", "=", true },               // E8E4 AlignLeft / =
     { "message",                    "\xEE\xA2\xBD", "\xE2\x80\xA2", true }, // E8BD Message / •
@@ -4573,6 +4577,29 @@ static const WinIconMap k_win_icon_map[] = {
     { "person.2.slash",                           "\xEE\xA3\xB8", "x",            true }, // E8F8 BlockContact / x
     { "person.2.wave.2",                          "\xEE\x9C\x96", "o",            true }, // E716 People / o
     { "timer",                                    "\xEE\xA4\x96", "o",            true }, // E916 Stopwatch / o
+    { "arrow.down.to.line",                       "\xEE\xA2\x96", "\xE2\x86\x93", true }, // E896 Download / down arrow
+    { "arrow.up.to.line",                         "\xEE\xA2\x98", "\xE2\x86\x91", true }, // E898 Upload / up arrow
+    { "arrow.left.to.line",                       "\xEE\xA9\x92", "\xE2\x86\x90", true }, // EA52 ImportMirrored / left arrow
+    { "arrow.right.to.line",                      "\xEE\xA2\xB5", "\xE2\x86\x92", true }, // E8B5 Import / right arrow
+    { "arrow.left.and.right",                     "\xEE\xA2\xAB", "\xE2\x86\x94", true }, // E8AB Switch / left-right arrow
+    { "arrow.up.left.and.arrow.down.right",       "\xEE\x9D\x80", "\xE2\xA4\xA2", true }, // E740 FullScreen / expand
+    { "equal.square",                             "\xEE\xA5\x8E", "=",            true }, // E94E CalculatorEqualTo / =
+    { "info.circle.fill",                         "\xEF\x85\xA7", "i",            true }, // F167 InfoSolid (Fluent) / i
+    { "macwindow.badge.plus",                     "\xEE\xA2\xA7", "+",            true }, // E8A7 OpenInNewWindow / +
+    { "plus.square.on.square",                    "\xEE\xB3\x88", "+",            true }, // ECC8 AddTo / +
+    { "plus.rectangle.on.rectangle",              "\xEE\xB3\x88", "+",            true }, // ECC8 AddTo / +
+    { "power",                                    "\xEE\x9F\xA8", "o",            true }, // E7E8 PowerButton / o
+    { "rectangle.split.1x2",                      "\xEE\xA4\x8E", "=",            true }, // E90E DockBottom / =
+    { "square.split.1x2",                         "\xEE\xA4\x8E", "=",            true }, // E90E DockBottom / =
+    { "rectangle.split.2x1",                      "\xEF\x95\xBC", "|",            true }, // F57C SplitVertical (Fluent) / |
+    { "square.split.2x1",                         "\xEF\x95\xBC", "|",            true }, // F57C SplitVertical (Fluent) / |
+    { "rectangle.stack",                          "\xEE\x9F\x84", "\xE2\x96\xA1", true }, // E7C4 TaskView / square
+    { "textformat",                               "\xEE\xA3\x92", "A",            true }, // E8D2 Font / A
+    { "textformat.size",                          "\xEE\xA3\xA9", "A",            true }, // E8E9 FontSize / A
+    { "textformat.size.larger",                   "\xEE\xA3\xA8", "A",            true }, // E8E8 FontIncrease / A
+    { "textformat.size.smaller",                  "\xEE\xA3\xA7", "A",            true }, // E8E7 FontDecrease / A
+    { "xmark.square",                             "\xEE\x9C\x91", "\xC3\x97",     true }, // E711 Cancel / x
+    { "xmark.rectangle",                          "\xEE\xA8\xB9", "\xC3\x97",     true }, // EA39 ErrorBadge / x
 };
 
 static void *win_ensure_buf(void *ptr, size_t *cap, size_t need, size_t elem_size) {
