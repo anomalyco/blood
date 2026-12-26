@@ -207,6 +207,12 @@ priv fn eval_owned_into(mut ast: Ast, id: NodeId, move input: Value, mut out: bu
         Node.Binary { op: .Mul, left, right }
             if input is .Object && mul_chain_starts_at_dot(ast, left) =>
         {
+            if ast.nodes[left.raw] is .Identity
+                && ast.nodes[right.raw] is .Literal | .Var | .EnvVar
+            {
+                out.push(mul_owned_direct(ast, move input, right)?)
+                return
+            }
             if mul_keeps_borrowed(ast, left, right, input)? {
                 eval_borrowed_drop_owned(mut ast, id, move input, mut out)?
                 return
@@ -269,8 +275,10 @@ priv fn is_borrowed_obj_rhs_mismatch(
     }? is .Some
 }
 
-/// Whether a depth-1 or depth-2 `.Mul` node rooted at `.` has a mismatched RHS atom that
-/// [[eval_binary_node_one]] can reject while borrowed instead of cloning it just to fail.
+/// Whether a depth-1 or depth-2 `.Mul` node rooted at `.` should stay on [[eval_binary_node_one]]
+/// so a mismatched `.Field` RHS, an inner `.Add` mismatch, or an inner `.Mul` mismatch beneath an
+/// outer `.`/`.Field` RHS (which aliases `input`) is rejected without cloning. Direct `.Mul`
+/// atoms are borrowed by [[mul_owned_direct]] instead.
 priv fn mul_keeps_borrowed(
     ast: Ast,
     left: NodeId,
@@ -278,21 +286,36 @@ priv fn mul_keeps_borrowed(
     input: Value,
 ) -> bool fails { Fault } {
     match ast.nodes[left.raw] {
-        .Identity => is_borrowed_obj_rhs_mismatch(ast, .Mul, right, input)?,
+        .Identity => ast.nodes[right.raw] is .Field
+            && is_borrowed_obj_rhs_mismatch(ast, .Mul, right, input)?,
         .Binary { op: inner_op, left: ll, right: inner_r } if ast.nodes[ll.raw] is .Identity => {
-            // Match eval_binary_node_one: .EnvVar is only borrowed when its LHS is frame-pure.
-            if ast.nodes[right.raw] is .Literal | .Var | .Field
+            if ast.nodes[right.raw] is .Field
                 && is_borrowed_obj_rhs_mismatch(ast, .Mul, right, input)?
             {
                 return true
             }
             match inner_op {
                 .Add => is_borrowed_obj_rhs_mismatch(ast, .Add, inner_r, input)?,
-                .Mul => is_borrowed_obj_rhs_mismatch(ast, .Mul, inner_r, input)?,
+                .Mul => (ast.nodes[inner_r.raw] is .Field
+                    || ast.nodes[right.raw] is .Identity | .Field)
+                    && is_borrowed_obj_rhs_mismatch(ast, .Mul, inner_r, input)?,
                 _ => false,
             }
         },
         _ => false,
+    }
+}
+
+/// Multiplies an owned `a` by a borrowed direct atom (`.Literal`, `.Var`, `.EnvVar`) without
+/// cloning the atom.
+priv fn mul_owned_direct(ast: Ast, move a: Value, id: NodeId) -> Value fails { Fault } {
+    let slot = move a
+    let got = with_borrowed_atom(ast, id, .Null) { rv =>
+        .Some(value_mul_owned_borrowed(std.mem.replace(mut slot, .Null), rv)?)
+    }?
+    match move got {
+        .Some(res) => move res,
+        .None => fail runtime("internal: direct mul atom yielded empty"),
     }
 }
 
@@ -304,7 +327,7 @@ priv fn backfill_pooled(mut r_steps: Vec<OwnedRhs>, count: u64) {
 }
 
 /// Whether `id` is a direct atom (`.Literal`, `.Var`, `.EnvVar`) holding a non-empty container
-/// or non-SSO string, so deferring its clone avoids eager heap copies on failing inner steps.
+/// or non-SSO string or number (`> 23` bytes), so deferring it borrows instead of cloning.
 priv fn is_heap_direct_rhs(ast: Ast, id: NodeId) -> bool fails { Fault } {
     if !(ast.nodes[id.raw] is .Literal | .Var | .EnvVar) { return false }
     // `with_borrowed_atom` returns `Option<Value>`; `.Some(.Null)` encodes `true`.
@@ -313,29 +336,40 @@ priv fn is_heap_direct_rhs(ast: Ast, id: NodeId) -> bool fails { Fault } {
             .Object(JsonObj { keys, .. }) => keys.len() > 0,
             .List { items } => items.len() > 0,
             .Str { value } => value.len() > 23,
-            .Null | .Bool | .Number => false,
+            .Number { value } => value.text.len() > 23,
+            .Null | .Bool => false,
         }
         if heap { .Some(.Null) } else { .None }
     }? is .Some
 }
 
-/// Folds single-valued `.Mul` RHS steps inner-to-outer into `seed` when `r_steps` is non-empty,
-/// cloning deferred direct atoms only after every inner step succeeds.
-priv fn fold_deferred_mul_rhs(
+/// Folds single-valued `.Add` or `.Mul` RHS steps inner-to-outer into `seed`, keeping `match op`
+/// hoisted when `r_steps` is empty and borrowing deferred `.Mul` direct atoms via
+/// [[mul_owned_direct]].
+@inline
+priv fn fold_single_bin_rhs(
     ast: Ast,
+    op: OwnedBinOp,
     move seed: Value,
     mut r_pool: buf<Value>,
     r_steps: [OwnedRhs],
 ) -> Value fails { Fault } {
     let acc = move seed
+    if r_steps.is_empty() {
+        match op {
+            .Add => while r_pool.len() > 0 { acc = value_add_owned(move acc, r_pool.pop())? },
+            .Mul => while r_pool.len() > 0 { acc = value_mul_owned(move acc, r_pool.pop())? },
+        }
+        return move acc
+    }
+    // `all_single && !r_steps.is_empty()` only holds when a `.Mul` step pushed `.Direct`.
     let k = r_steps.len()
     while k > 0 {
         k -= 1
-        let rv = match r_steps[k] {
-            .Pooled => r_pool.pop(),
-            .Direct(id) => read_direct(ast, id)?,
+        acc = match r_steps[k] {
+            .Pooled => value_mul_owned(move acc, r_pool.pop())?,
+            .Direct(id) => mul_owned_direct(ast, move acc, id)?,
         }
-        acc = value_mul_owned(move acc, move rv)?
     }
     move acc
 }
@@ -343,9 +377,9 @@ priv fn fold_deferred_mul_rhs(
 /// Evaluates a left-nested `.Add` or `.Mul` chain against an owned `input` in O(1) call stack.
 /// Right operands run outer-to-inner against borrowed `input` (matching jq's RHS-outer order and
 /// returning early on `empty`), except on `.Mul` chains a heap-backed direct atom (`.Literal`,
-/// `.Var`, `.EnvVar`) above a non-`.` LHS is deferred until its fold step so a failing or empty
-/// inner op never clones it. `input` then moves into the base `left` once, and the hoisted fold
-/// loop combines inner-to-outer so container appends and merges reuse buffers.
+/// `.Var`, `.EnvVar`) is deferred and merged or rejected while borrowed in [[fold_single_bin_rhs]].
+/// `input` then moves into the base `left` once, and the fold loop combines inner-to-outer so
+/// container appends and merges reuse buffers.
 priv fn eval_bin_owned_into(
     mut ast: Ast,
     op: OwnedBinOp,
@@ -363,10 +397,7 @@ priv fn eval_bin_owned_into(
         let same_op = match op { .Add => node_op is .Add, .Mul => node_op is .Mul }
         if !same_op || ast.flow[cur.raw] is .Product { break }
         let s = r_pool.len()
-        if op is .Mul
-            && !(ast.nodes[left.raw] is .Identity)
-            && is_heap_direct_rhs(ast, right)?
-        {
+        if op is .Mul && is_heap_direct_rhs(ast, right)? {
             backfill_pooled(mut r_steps, s)
             r_steps.push(.Direct(right))
             cur = left
@@ -388,17 +419,7 @@ priv fn eval_bin_owned_into(
         cur = left
     }
     if all_single && ast.nodes[cur.raw] is .Identity {
-        let acc = move input
-        if r_steps.is_empty() {
-            match op {
-                .Add => while r_pool.len() > 0 { acc = value_add_owned(move acc, r_pool.pop())? },
-                .Mul => while r_pool.len() > 0 { acc = value_mul_owned(move acc, r_pool.pop())? },
-            }
-        } else {
-            // `all_single && !r_steps.is_empty()` only holds when a `.Mul` step pushed `.Direct`.
-            acc = fold_deferred_mul_rhs(ast, move acc, mut r_pool, r_steps.view_of())?
-        }
-        out.push(move acc)
+        out.push(fold_single_bin_rhs(ast, op, move input, mut r_pool, r_steps.view_of())?)
         return
     }
     let lefts = std.buf.new<Value>()
@@ -406,17 +427,7 @@ priv fn eval_bin_owned_into(
     eval_owned_into(mut ast, cur, move input, mut lefts)?
     if lefts.len() == 0 { return }
     if all_single && lefts.len() == 1 {
-        let acc = lefts.pop()
-        if r_steps.is_empty() {
-            match op {
-                .Add => while r_pool.len() > 0 { acc = value_add_owned(move acc, r_pool.pop())? },
-                .Mul => while r_pool.len() > 0 { acc = value_mul_owned(move acc, r_pool.pop())? },
-            }
-        } else {
-            // `all_single && !r_steps.is_empty()` only holds when a `.Mul` step pushed `.Direct`.
-            acc = fold_deferred_mul_rhs(ast, move acc, mut r_pool, r_steps.view_of())?
-        }
-        out.push(move acc)
+        out.push(fold_single_bin_rhs(ast, op, lefts.pop(), mut r_pool, r_steps.view_of())?)
         return
     }
     // Defensive fallback matching eval_strict_chain_into if a non-.Product node yields >1 value.
