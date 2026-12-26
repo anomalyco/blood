@@ -664,6 +664,13 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private boolean[] readerLive;
     private final Runnable flushReader = this::runReaderFlush;
 
+    private boolean deferReaderForScroll() {
+        if (!(velocity != null && scrolling) && !coasting()) return false;
+        android.view.accessibility.AccessibilityManager am =
+                getContext().getSystemService(android.view.accessibility.AccessibilityManager.class);
+        return am == null || !am.isTouchExplorationEnabled();
+    }
+
     private void runReaderFlush() {
         readerFlushScheduled = false;
         Handler owner = worker;
@@ -672,6 +679,11 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (!readerDirty || !reader.enabled || !visible || !ready || !configured || token == 0 || live == null) {
             readerDirty = false;
             readerLive = null;
+            return;
+        }
+        if (!readerUrgent && deferReaderForScroll()) {
+            readerFlushScheduled = true;
+            owner.postDelayed(flushReader, READER_INTERVAL_MS);
             return;
         }
         readerDirty = false;
@@ -702,8 +714,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             return null;
         }
         long nowMs = SystemClock.uptimeMillis();
-        boolean due = lastReaderSyncMs == 0 || nowMs - lastReaderSyncMs >= READER_INTERVAL_MS;
-        if (due || !busy || urgent || readerUrgent) {
+        boolean force = urgent || readerUrgent;
+        boolean hold = !force && deferReaderForScroll();
+        boolean due = !hold && (lastReaderSyncMs == 0 || nowMs - lastReaderSyncMs >= READER_INTERVAL_MS);
+        if (due || (!busy && !hold) || force) {
             cancelReaderFlush(owner);
             readerUrgent = false;
             lastReaderSyncMs = nowMs;
@@ -713,7 +727,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         readerLive = live;
         if (!readerFlushScheduled) {
             readerFlushScheduled = true;
-            long delay = Math.max(1L, READER_INTERVAL_MS - (nowMs - lastReaderSyncMs));
+            long delay = hold ? READER_INTERVAL_MS : Math.max(1L, READER_INTERVAL_MS - (nowMs - lastReaderSyncMs));
             owner.postDelayed(flushReader, delay);
         }
         return null;
@@ -1631,7 +1645,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     private void moveTouch(MotionEvent e, long ns) {
-        float dx = e.getX() - x, dy = e.getY() - y;
+        float ex = e.getX(), ey = e.getY();
+        if (!Float.isFinite(ex) || !Float.isFinite(ey)) return;
+        float dx = ex - x, dy = ey - y;
         if (!scrolling && !scrubbing) {
             int slop = config.getScaledTouchSlop();
             double dist = Math.hypot(dx, dy);
@@ -1645,14 +1661,18 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             }
         }
         if (scrubbing) {
-            send(MOVE, 0, dp(e.getX()), dp(e.getY()), ns, null);
+            send(MOVE, 0, dp(ex), dp(ey), ns, null);
         } else {
-            int ddx = dp(e.getX()) - dp(x), ddy = dp(e.getY()) - dp(y);
-            send(SCROLL, PRECISE | (scrolling ? CHANGED : BEGAN) << 16, ddx, ddy, ns, null);
-            if (ddx != 0 || ddy != 0) scrolledSinceTick = true;
-            scrolling = true;
-            x = e.getX();
-            y = e.getY();
+            float d = density;
+            int ddx = Math.round(16 * ex / d) - Math.round(16 * x / d);
+            int ddy = Math.round(16 * ey / d) - Math.round(16 * y / d);
+            if (!scrolling || ddx != 0 || ddy != 0) {
+                send(SCROLL, PRECISE | (scrolling ? CHANGED : BEGAN) << 16, ddx, ddy, ns, null);
+                if (ddx != 0 || ddy != 0) scrolledSinceTick = true;
+                scrolling = true;
+            }
+            x = ex;
+            y = ey;
         }
     }
 
