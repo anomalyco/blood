@@ -1,0 +1,1131 @@
+/// Pure outbound terminal image protocol encoders: Kitty graphics (base64 chunked
+/// PNG/RGB/RGBA transmission, optional zlib, file-reference APCs, placements, deletion,
+/// multiplexer passthrough) and Sixel (Wu 33^3-moment box quantizer, RLE payload, and
+/// validated DCS framing). Zero FFI and zero filesystem syscalls.
+namespace terminal
+
+/// A decoded image view for outbound encoding. `pixels` holds RGBA bytes and `png` holds
+/// optional PNG passthrough bytes (format 100); `.Some(b"")` marks an empty PNG payload
+/// present, while `.None` encodes from `pixels`. Kitty raw encoders require exact
+/// `pixels.len() == width * height * 4`; Sixel encoders ignore `png` and `has_alpha`,
+/// accept `pixels.len() >= width * height * 4`, and treat alpha `< 128` as transparent.
+@derive(Copy)
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: [u8],
+    pub has_alpha: bool,
+    pub png: Option<[u8]> = .None,
+}
+
+/// Errors raised by the terminal image protocol encoders and Sixel quantizer.
+@derive(Eq, Show, Copy)
+pub enum Image.Error {
+    /// Image dimensions, pixels, or Sixel payload bytes are invalid or overflow.
+    InvalidImageData,
+    /// A caller argument (such as a Kitty file-reference path) is outside its accepted range.
+    InvalidArgument,
+    /// Multiplexer cannot safely embed ST-terminated Kitty APC or Sixel DCS sequences
+    /// (GNU screen DCS passthrough closes on the first inner `ESC \\`).
+    UnsupportedMux,
+}
+
+/// Requested pixel format for `write_kitty_transmit`.
+@derive(Eq, Show, Copy)
+pub enum KittyPixelFormat { Auto, Rgb, Rgba }
+
+/// Compression choice for `write_kitty_transmit`.
+@derive(Eq, Show, Copy)
+pub enum KittyCompression { Uncompressed, Zlib }
+
+/// Effective Kitty transmission encoding reported by `write_kitty_transmit`.
+@derive(Eq, Show, Copy)
+pub enum KittyEncoding { Raw, Zlib, Png }
+
+/// Parameters for `write_kitty_reference` (`t=f`, `q=0`).
+@derive(Copy)
+pub struct KittyReference {
+    pub path: [u8],
+    pub format: KittyReference.Format,
+    pub id: u32,
+    pub action: KittyReference.Action = .Transmit,
+}
+
+/// Pixel format and dimensions for a Kitty file-reference APC (`t=f`).
+/// `Rgb` (`f=24`) and `Rgba` (`f=32`) emit `s=<width>,v=<height>`; `Png` (`f=100`) omits them.
+@derive(Eq, Show, Copy)
+pub enum KittyReference.Format {
+    Rgb { width: u32, height: u32 },
+    Rgba { width: u32, height: u32 },
+    Png,
+}
+
+/// Kitty file-reference APC action: transmit (`a=t`) or query (`a=q`).
+@derive(Eq, Show, Copy)
+pub enum KittyReference.Action { Transmit, Query }
+
+/// Configuration for `write_kitty_placement`: image/placement ids, cell size (`width`,
+/// `height`), optional 0-based target cell `(col, row)` (`position`, emitted as 1-based
+/// `CSI row;colH` clamped to `GRID_MAX_DIM`; `.None` places at the current cursor), optional
+/// source crop rectangle in pixels (`source_*`; emitted whenever any crop field is non-zero),
+/// and z-index (`z`).
+@derive(Eq, Show, Copy)
+pub struct KittyPlacement {
+    pub id: u32,
+    pub placement_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub position: Option<(u32, u32)> = .None,
+    pub source_x: u32 = 0,
+    pub source_y: u32 = 0,
+    pub source_width: u32 = 0,
+    pub source_height: u32 = 0,
+    pub z: i32 = 0,
+}
+
+/// Target selector for `write_kitty_delete`.
+@derive(Eq, Show, Copy)
+pub enum KittyDelete {
+    /// All visible placements (`d=A|a`).
+    All,
+    /// Placements intersecting the current cursor cell (`d=C|c`).
+    AtCursor,
+    /// All placements of image `id` (`d=I|i,i=<id>`). `id` must be non-zero.
+    Image(u32),
+    /// One specific placement (`d=I|i,i=<id>,p=<placement_id>`). Both `id` and `placement_id`
+    /// must be non-zero (Kitty treats `p=0` as a wildcard; use `.Image(id)` for all placements).
+    Placement { id: u32, placement_id: u32 },
+    /// All placements at the given z-index (`d=Z|z,z=<z>`).
+    ZIndex(i32),
+}
+
+/// Whether `write_kitty_delete` frees underlying image data (`Free`, uppercase selector)
+/// or keeps it cached (`Keep`, lowercase selector).
+@derive(Eq, Show, Copy)
+pub enum KittyDelete.Data { Keep, Free }
+
+/// Recommended 64 MiB per-image payload budget (enforced by callers before staging files;
+/// `write_kitty_transmit` skips zlib compression above this ceiling and streams raw chunks).
+pub const KITTY_PREPARE_BYTES_MAX: u64 = 64 * 1024 * 1024
+
+/// Raw bytes carried per Kitty graphics APC chunk (base64-encoded to 4096 ASCII bytes).
+priv const KITTY_RAW_CHUNK: u64 = 3072
+
+priv const KITTY_APC_START: str = "\u{1b}_G"
+priv const KITTY_APC_END: str = "\u{1b}\\"
+
+@derive(Copy)
+priv enum KittyChunkState { Final, More }
+
+@derive(Copy)
+priv enum KittyChunkSource { Bytes, StripAlpha }
+
+priv fn img_proto_pixel_count(img: Image) -> u64 fails { Image.Error } {
+    std.u64.checked_mul(img.width.to_u64(), img.height.to_u64()) catch {
+        std.Overflow { .. } => fail .InvalidImageData,
+    }
+}
+
+priv fn img_proto_rgba_len(count: u64) -> u64 fails { Image.Error } {
+    std.u64.checked_mul(count, 4) catch { std.Overflow { .. } => fail .InvalidImageData }
+}
+
+priv fn img_proto_rgb_len(count: u64) -> u64 fails { Image.Error } {
+    std.u64.checked_mul(count, 3) catch { std.Overflow { .. } => fail .InvalidImageData }
+}
+
+/// Appends tightly packed RGB bytes stripped from `count` RGBA pixels in `pixels`.
+priv fn kitty_push_rgb_pixels(mut out: std.bytes.Bytes, pixels: [u8], count: u64) {
+    let i: u64 = 0
+    while i < count {
+        let at = i * 4
+        out.push_byte(pixels[at])
+        out.push_byte(pixels[at + 1])
+        out.push_byte(pixels[at + 2])
+        i += 1
+    }
+}
+
+/// Number of payload bytes `write_kitty_payload` will emit: the PNG length when `img.png` is
+/// `.Some`, otherwise 3 bytes per pixel without alpha or 4 bytes per pixel with alpha.
+/// Always checks `width * height * 4` overflow even when PNG passthrough is active.
+pub fn kitty_payload_size(img: Image) -> u64 fails { Image.Error } {
+    let count = img_proto_pixel_count(img)?
+    let rgba_len = img_proto_rgba_len(count)?
+    if img.png is .Some(png) { return png.len() }
+    if img.has_alpha { rgba_len } else { img_proto_rgb_len(count)? }
+}
+
+/// Appends the raw Kitty payload: PNG passthrough bytes when `img.png` is `.Some`, else RGBA
+/// pixels (or tightly packed RGB pixels when `img.has_alpha` is false).
+pub fn write_kitty_payload(mut out: std.bytes.Bytes, img: Image) fails { Image.Error } {
+    let count = img_proto_pixel_count(img)?
+    let rgba_len = img_proto_rgba_len(count)?
+    if img.png is .Some(png) {
+        out.reserve(png.len())
+        out.push_bytes(png)
+        return
+    }
+    if img.pixels.len() != rgba_len { fail .InvalidImageData }
+    if img.has_alpha {
+        out.reserve(rgba_len)
+        out.push_bytes(img.pixels[0..rgba_len])
+        return
+    }
+    let rgb_len = img_proto_rgb_len(count)?
+    out.reserve(rgb_len)
+    kitty_push_rgb_pixels(mut out, img.pixels, count)
+}
+
+/// Rejects `Mux.Screen` because GNU screen's `ESC P ... ESC \` DCS passthrough closes on the
+/// first inner `ESC \` (ST) of a Kitty APC or Sixel DCS sequence.
+priv fn img_require_st_mux(mux: Mux) fails { Image.Error } {
+    if mux is .Screen { fail .UnsupportedMux }
+}
+
+priv fn mux_needs_passthrough(mux: Mux) -> bool {
+    mux is .Tmux
+}
+
+/// Appends `prefix + body + suffix` directly when passthrough is off, or wraps it through
+/// `write_passthrough` for `Mux.Tmux`. Fails `UnsupportedMux` for `Mux.Screen`.
+priv fn mux_write_framed(
+    mut out: std.bytes.Bytes,
+    prefix: str,
+    body: [u8],
+    suffix: str,
+    mux: Mux,
+) fails { Image.Error } {
+    img_require_st_mux(mux)?
+    let total = prefix.len() + body.len() + suffix.len()
+    if !mux_needs_passthrough(mux) {
+        out.reserve(total)
+        out.push_str(prefix)
+        out.push_bytes(body)
+        out.push_str(suffix)
+        return
+    }
+    let raw = std.bytes.Bytes.with_capacity(total)
+    raw.push_str(prefix)
+    raw.push_bytes(body)
+    raw.push_str(suffix)
+    write_passthrough(mut out, raw.view_of(), mux)
+}
+
+priv fn kitty_write_apc(mut out: std.bytes.Bytes, body: [u8], mux: Mux) fails { Image.Error } {
+    mux_write_framed(mut out, KITTY_APC_START, body, KITTY_APC_END, mux)?
+}
+
+priv fn kitty_write_chunk(
+    mut out: std.bytes.Bytes,
+    header: [u8],
+    payload: [u8],
+    more: KittyChunkState,
+    mux: Mux,
+) {
+    let b64_len = std.enc.base64_encoded_len(payload.len(), .Standard)
+    let cap = 5 + header.len() + 8 + b64_len
+    let more_byte: u8 = match more { .More => '1', .Final => '0' }
+    if !mux_needs_passthrough(mux) {
+        out.reserve(cap)
+        out.push_str(KITTY_APC_START)
+        if header.len() > 0 { out.push_bytes(header) }
+        out.push_str("m=")
+        out.push_byte(more_byte)
+        out.push_str(",q=2;")
+        term_push_base64(mut out, payload)
+        out.push_str(KITTY_APC_END)
+        return
+    }
+    let raw = std.bytes.Bytes.with_capacity(cap)
+    raw.push_str(KITTY_APC_START)
+    if header.len() > 0 { raw.push_bytes(header) }
+    raw.push_str("m=")
+    raw.push_byte(more_byte)
+    raw.push_str(",q=2;")
+    term_push_base64(mut raw, payload)
+    raw.push_str(KITTY_APC_END)
+    write_passthrough(mut out, raw.view_of(), mux)
+}
+
+/// Emits `bytes` across `KITTY_RAW_CHUNK`-byte base64 Kitty APC chunks using `first_header`
+/// on chunk 0 (ending with `,`). Fails `UnsupportedMux` for `Mux.Screen`.
+priv fn kitty_write_chunked_payload(
+    mut out: std.bytes.Bytes,
+    first_header: [u8],
+    bytes: [u8],
+    source: KittyChunkSource,
+    mux: Mux,
+) fails { Image.Error } {
+    img_require_st_mux(mux)?
+    let total: u64 = match source {
+        .Bytes => bytes.len(),
+        .StripAlpha => (bytes.len() / 4) * 3,
+    }
+    if total == 0 { return }
+    let rgb_buf: [u8; 3072] = [0; 3072]
+    let empty_hdr: [u8] = b""
+    let offset: u64 = 0
+    while offset < total {
+        let rem = total - offset
+        let chunk_len = std.num.min<u64>(rem, KITTY_RAW_CHUNK)
+        let more: KittyChunkState = if offset + chunk_len < total { .More } else { .Final }
+        let hdr: [u8] = if offset == 0 { first_header } else { empty_hdr }
+        match source {
+            .Bytes => {
+                kitty_write_chunk(mut out, hdr, bytes[offset..offset + chunk_len], more, mux)
+            },
+            .StripAlpha => {
+                let first_pixel = offset / 3
+                let chunk_pixels = chunk_len / 3
+                for idx in 0..chunk_pixels {
+                    let src = (first_pixel + idx) * 4
+                    rgb_buf[idx * 3] = bytes[src]
+                    rgb_buf[idx * 3 + 1] = bytes[src + 1]
+                    rgb_buf[idx * 3 + 2] = bytes[src + 2]
+                }
+                kitty_write_chunk(mut out, hdr, rgb_buf[0..chunk_len], more, mux)
+            },
+        }
+        offset += chunk_len
+    }
+}
+
+priv fn kitty_push_format_dims_id(
+    mut hdr: std.bytes.Bytes,
+    format: u64,
+    width: u32,
+    height: u32,
+    id: u32,
+) {
+    hdr.push_str("f=")
+    td_decimal(mut hdr, format)
+    hdr.push_str(",s=")
+    td_decimal(mut hdr, width.to_u64())
+    hdr.push_str(",v=")
+    td_decimal(mut hdr, height.to_u64())
+    hdr.push_str(",i=")
+    td_decimal(mut hdr, id.to_u64())
+}
+
+priv fn kitty_push_transmit_header(
+    mut hdr: std.bytes.Bytes,
+    format: u64,
+    width: u32,
+    height: u32,
+    id: u32,
+    compression: KittyCompression,
+) {
+    hdr.push_str("a=t,")
+    if format == 100 {
+        hdr.push_str("f=100,i=")
+        td_decimal(mut hdr, id.to_u64())
+    } else {
+        kitty_push_format_dims_id(mut hdr, format, width, height, id)
+    }
+    if compression is .Zlib { hdr.push_str(",o=z") }
+    hdr.push_byte(',')
+}
+
+/// Appends a single Kitty file-reference APC (`t=f`, `q=0`). Kitty `m=1` chunking applies
+/// only to direct transmission (`t=d`), so paths longer than 3072 bytes are rejected (note:
+/// Kitty itself rejects `t=f` filenames `> 2048` bytes). Rejects `id == 0` and empty,
+/// overlong, or embedded-`NUL` paths (`InvalidArgument`), zero `width`/`height` on `Rgb`
+/// or `Rgba` formats (`InvalidImageData`), and `Mux.Screen` (`UnsupportedMux`).
+/// Security note: `t=f` directs the terminal emulator to open and read any filesystem path
+/// accessible to the terminal user; callers must pass only trusted paths.
+pub fn write_kitty_reference(
+    mut out: std.bytes.Bytes,
+    reference: KittyReference,
+    mux: Mux = .None,
+) fails { Image.Error } {
+    img_require_st_mux(mux)?
+    if reference.id == 0 || reference.path.len() == 0 || reference.path.len() > KITTY_RAW_CHUNK {
+        fail .InvalidArgument
+    }
+    for b in reference.path {
+        if b == 0 { fail .InvalidArgument }
+    }
+    match reference.format {
+        .Rgb { width, height } | .Rgba { width, height } => {
+            if width == 0 || height == 0 { fail .InvalidImageData }
+        },
+        .Png => {},
+    }
+    let b64_len = std.enc.base64_encoded_len(reference.path.len(), .Standard)
+    let body = std.bytes.Bytes.with_capacity(64 + b64_len)
+    body.push_str("a=")
+    body.push_byte(match reference.action { .Transmit => 't', .Query => 'q' })
+    body.push_str(",t=f,")
+    match reference.format {
+        .Rgb { width, height } => {
+            kitty_push_format_dims_id(mut body, 24, width, height, reference.id)
+        },
+        .Rgba { width, height } => {
+            kitty_push_format_dims_id(mut body, 32, width, height, reference.id)
+        },
+        .Png => {
+            body.push_str("f=100,i=")
+            td_decimal(mut body, reference.id.to_u64())
+        },
+    }
+    body.push_str(",q=0;")
+    term_push_base64(mut body, reference.path)
+    kitty_write_apc(mut out, body.view_of(), mux)?
+}
+
+/// Appends Kitty transmit (`a=t`) APC chunks and reports the effective encoding.
+/// `format = .Auto` prefers PNG passthrough (`f=100`, never zlib-compressed) when `img.png`
+/// is `.Some`, otherwise RGB (`f=24`) without alpha or RGBA (`f=32`) with alpha. Explicit
+/// `.Rgb` or `.Rgba` encodes from `img.pixels` even when `img.png` is present. When
+/// `compression` is `.Zlib`, raw payloads in `(8, KITTY_PREPARE_BYTES_MAX]` use `o=z` only
+/// when the compressed base64 form plus `,o=z` (4 bytes) is strictly smaller than the raw
+/// base64 payload. Chunks carry at most 3072 raw bytes (`m=1` until final `m=0`, `q=2`).
+/// Empty payloads (zero dimensions without PNG, or `png: .Some(b"")` under `.Auto`) write no
+/// APC chunks and return `.Raw` or `.Png` respectively. Display separately via
+/// `write_kitty_placement`. Fails `InvalidArgument` for `id == 0` and `UnsupportedMux` for
+/// `Mux.Screen`.
+pub fn write_kitty_transmit(
+    mut out: std.bytes.Bytes,
+    img: Image,
+    id: u32,
+    mux: Mux = .None,
+    format: KittyPixelFormat = .Auto,
+    compression: KittyCompression = .Uncompressed,
+) -> KittyEncoding fails { Image.Error } {
+    img_require_st_mux(mux)?
+    if id == 0 { fail .InvalidArgument }
+    let count = img_proto_pixel_count(img)?
+    let rgba_len = img_proto_rgba_len(count)?
+    if format is .Auto {
+        if img.png is .Some(png) {
+            let hdr = std.bytes.Bytes.with_capacity(48)
+            kitty_push_transmit_header(mut hdr, 100, img.width, img.height, id, .Uncompressed)
+            kitty_write_chunked_payload(mut out, hdr.view_of(), png, .Bytes, mux)?
+            return .Png
+        }
+    }
+    if img.pixels.len() != rgba_len { fail .InvalidImageData }
+    let eff_format: KittyPixelFormat = match format {
+        .Auto => if img.has_alpha { .Rgba } else { .Rgb },
+        .Rgb => .Rgb,
+        .Rgba => .Rgba,
+    }
+    let fmt_code: u64 = if eff_format is .Rgb { 24 } else { 32 }
+    let raw_size: u64 = if eff_format is .Rgb { img_proto_rgb_len(count)? } else { rgba_len }
+    if compression is .Zlib && raw_size > 8 && raw_size <= KITTY_PREPARE_BYTES_MAX {
+        let compressed = if eff_format is .Rgba {
+            std.compress.deflate.deflate_zlib_level(img.pixels[0..rgba_len], 1)
+        } else {
+            let raw = std.bytes.Bytes.with_capacity(raw_size)
+            kitty_push_rgb_pixels(mut raw, img.pixels, count)
+            std.compress.deflate.deflate_zlib_level(raw.view_of(), 1)
+        }
+        let raw_b64 = std.enc.base64_encoded_len(raw_size, .Standard)
+        let zlib_b64 = std.enc.base64_encoded_len(compressed.len(), .Standard)
+        if zlib_b64 + 4 < raw_b64 {
+            let hdr = std.bytes.Bytes.with_capacity(64)
+            kitty_push_transmit_header(mut hdr, fmt_code, img.width, img.height, id, .Zlib)
+            kitty_write_chunked_payload(mut out, hdr.view_of(), compressed.view_of(), .Bytes, mux)?
+            return .Zlib
+        }
+    }
+    let hdr = std.bytes.Bytes.with_capacity(64)
+    kitty_push_transmit_header(mut hdr, fmt_code, img.width, img.height, id, .Uncompressed)
+    let source: KittyChunkSource = if eff_format is .Rgb { .StripAlpha } else { .Bytes }
+    kitty_write_chunked_payload(mut out, hdr.view_of(), img.pixels[0..rgba_len], source, mux)?
+    .Raw
+}
+
+/// Appends a Kitty placement APC (`a=p`) with columns/rows cell size (`c`/`r`), optional
+/// source crop rectangle (`x`/`y`/`w`/`h`, omitted when all four are 0), z-index, and quiet
+/// mode `q=2`. When `placement.position` is `.Some((col, row))`, first moves the cursor to
+/// 1-based `CSI (row+1);(col+1)H` (clamped to `GRID_MAX_DIM`); `.None` places at the current
+/// cursor. Fails `InvalidArgument` for `placement.id == 0` and `UnsupportedMux` for
+/// `Mux.Screen` before writing to `out`.
+pub fn write_kitty_placement(
+    mut out: std.bytes.Bytes,
+    placement: KittyPlacement,
+    mux: Mux = .None,
+) fails { Image.Error } {
+    img_require_st_mux(mux)?
+    if placement.id == 0 { fail .InvalidArgument }
+    if placement.position is .Some((col_in, row_in)) {
+        let row = std.num.min<u64>(row_in.to_u64() + 1, GRID_MAX_DIM)
+        let col = std.num.min<u64>(col_in.to_u64() + 1, GRID_MAX_DIM)
+        td_csi(mut out)
+        td_decimal(mut out, row)
+        out.push_byte(';')
+        td_decimal(mut out, col)
+        out.push_byte('H')
+    }
+    let body = std.bytes.Bytes.with_capacity(128)
+    body.push_str("a=p,i=")
+    td_decimal(mut body, placement.id.to_u64())
+    body.push_str(",p=")
+    td_decimal(mut body, placement.placement_id.to_u64())
+    body.push_str(",c=")
+    td_decimal(mut body, placement.width.to_u64())
+    body.push_str(",r=")
+    td_decimal(mut body, placement.height.to_u64())
+    let has_crop = (placement.source_x | placement.source_y
+        | placement.source_width | placement.source_height) != 0
+    if has_crop {
+        body.push_str(",x=")
+        td_decimal(mut body, placement.source_x.to_u64())
+        body.push_str(",y=")
+        td_decimal(mut body, placement.source_y.to_u64())
+        body.push_str(",w=")
+        td_decimal(mut body, placement.source_width.to_u64())
+        body.push_str(",h=")
+        td_decimal(mut body, placement.source_height.to_u64())
+    }
+    body.push_str(",C=1,z=")
+    body.push_i64(placement.z.to_i64())
+    body.push_str(",q=2")
+    kitty_write_apc(mut out, body.view_of(), mux)?
+}
+
+/// Appends a Kitty delete APC (`a=d,d=...,q=2`) for `target`, choosing uppercase (`Free`)
+/// vs lowercase (`Keep`) via `data`. Fails `InvalidArgument` for `.Image(0)` or `.Placement`
+/// with `id == 0` or `placement_id == 0` (use `.Image(id)` for all placements of an image)
+/// and `UnsupportedMux` for `Mux.Screen`.
+pub fn write_kitty_delete(
+    mut out: std.bytes.Bytes,
+    target: KittyDelete,
+    data: KittyDelete.Data = .Keep,
+    mux: Mux = .None,
+) fails { Image.Error } {
+    img_require_st_mux(mux)?
+    match target {
+        .All | .AtCursor | .ZIndex(_) => {},
+        .Image(id) => if id == 0 { fail .InvalidArgument },
+        .Placement { id, placement_id } => {
+            if id == 0 || placement_id == 0 { fail .InvalidArgument }
+        },
+    }
+    let free = data is .Free
+    let body = std.bytes.Bytes.with_capacity(48)
+    body.push_str("a=d,d=")
+    match target {
+        .All => body.push_byte(if free { 'A' } else { 'a' }),
+        .AtCursor => body.push_byte(if free { 'C' } else { 'c' }),
+        .Image(id) => {
+            body.push_byte(if free { 'I' } else { 'i' })
+            body.push_str(",i=")
+            td_decimal(mut body, id.to_u64())
+        },
+        .Placement { id, placement_id } => {
+            body.push_byte(if free { 'I' } else { 'i' })
+            body.push_str(",i=")
+            td_decimal(mut body, id.to_u64())
+            body.push_str(",p=")
+            td_decimal(mut body, placement_id.to_u64())
+        },
+        .ZIndex(z) => {
+            body.push_byte(if free { 'Z' } else { 'z' })
+            body.push_str(",z=")
+            body.push_i64(z.to_i64())
+        },
+    }
+    body.push_str(",q=2")
+    kitty_write_apc(mut out, body.view_of(), mux)?
+}
+
+// --- Sixel -----------------------------------------------------------------
+
+/// One Sixel palette color.
+@derive(Eq, Show, Copy)
+priv struct SixelColor {
+    priv r: u8 = 0,
+    priv g: u8 = 0,
+    priv b: u8 = 0,
+}
+
+/// Result of adaptive Sixel quantization: up to 255 palette colors and one index per
+/// pixel (255 marks transparent pixels).
+priv struct QuantizedSixel {
+    priv palette: [SixelColor; 255],
+    priv palette_len: u64,
+    priv indices: Vec<u8>,
+}
+
+@derive(Copy)
+priv enum SixelAxis { Red, Green, Blue }
+
+@derive(Copy)
+priv struct SixelMoment {
+    priv count: u64 = 0,
+    priv r: u64 = 0,
+    priv g: u64 = 0,
+    priv b: u64 = 0,
+    priv square: u64 = 0,
+}
+
+@derive(Copy)
+priv struct SixelBox {
+    priv r0: u64 = 0,
+    priv r1: u64 = 32,
+    priv g0: u64 = 0,
+    priv g1: u64 = 32,
+    priv b0: u64 = 0,
+    priv b1: u64 = 32,
+}
+
+@derive(Copy)
+priv struct SixelCut {
+    priv axis: SixelAxis = .Red,
+    priv at: u64 = 0,
+    priv score: f64 = 0.0,
+}
+
+priv const SIXEL_HISTOGRAM_SIDE: u64 = 33
+priv const SIXEL_HISTOGRAM_LEN: u64 = 33 * 33 * 33
+priv const SIXEL_RLE_MAX: u64 = 255
+priv const SIXEL_FAST_MASK_MAX: u64 = 1024 * 1024
+// Maximum pixels whose weighted square sum (<= 9 * 255^2 = 585_225 per pixel) fits in i64.
+priv const SIXEL_MAX_PIXELS: u64 = 15_000_000_000_000
+
+priv fn sixel_moment_index(r: u64, g: u64, b: u64) -> u64 {
+    (r * SIXEL_HISTOGRAM_SIDE + g) * SIXEL_HISTOGRAM_SIDE + b
+}
+
+priv fn sixel_moment_add(a: SixelMoment, b: SixelMoment) -> SixelMoment {
+    SixelMoment {
+        count: a.count + b.count,
+        r: a.r + b.r,
+        g: a.g + b.g,
+        b: a.b + b.b,
+        square: a.square + b.square,
+    }
+}
+
+priv fn sixel_corner(moments: buf<SixelMoment>, r: u64, g: u64, b: u64) -> SixelMoment {
+    moments.get(sixel_moment_index(r, g, b))
+}
+
+priv fn sixel_ie(
+    v0: u64,
+    v1: u64,
+    v2: u64,
+    v3: u64,
+    v4: u64,
+    v5: u64,
+    v6: u64,
+    v7: u64,
+) -> u64 {
+    let acc = v0.to_i64() - v1.to_i64() - v2.to_i64() + v3.to_i64()
+        - v4.to_i64() + v5.to_i64() + v6.to_i64() - v7.to_i64()
+    acc.to_u64()
+}
+
+/// Computes all 5 Wu box moments in a single 8-corner inclusion-exclusion pass.
+priv fn sixel_box_moment(moments: buf<SixelMoment>, box: SixelBox) -> SixelMoment {
+    let c0 = sixel_corner(moments, box.r1, box.g1, box.b1)
+    let c1 = sixel_corner(moments, box.r1, box.g1, box.b0)
+    let c2 = sixel_corner(moments, box.r1, box.g0, box.b1)
+    let c3 = sixel_corner(moments, box.r1, box.g0, box.b0)
+    let c4 = sixel_corner(moments, box.r0, box.g1, box.b1)
+    let c5 = sixel_corner(moments, box.r0, box.g1, box.b0)
+    let c6 = sixel_corner(moments, box.r0, box.g0, box.b1)
+    let c7 = sixel_corner(moments, box.r0, box.g0, box.b0)
+    SixelMoment {
+        count: sixel_ie(
+            c0.count, c1.count, c2.count, c3.count,
+            c4.count, c5.count, c6.count, c7.count,
+        ),
+        r: sixel_ie(c0.r, c1.r, c2.r, c3.r, c4.r, c5.r, c6.r, c7.r),
+        g: sixel_ie(c0.g, c1.g, c2.g, c3.g, c4.g, c5.g, c6.g, c7.g),
+        b: sixel_ie(c0.b, c1.b, c2.b, c3.b, c4.b, c5.b, c6.b, c7.b),
+        square: sixel_ie(
+            c0.square, c1.square, c2.square, c3.square,
+            c4.square, c5.square, c6.square, c7.square,
+        ),
+    }
+}
+
+priv fn sixel_moment_energy(m: SixelMoment) -> f64 {
+    if m.count == 0 { return 0.0 }
+    let r = m.r.to_f64()
+    let g = m.g.to_f64()
+    let b = m.b.to_f64()
+    (2.0 * r * r + 4.0 * g * g + 3.0 * b * b) / (8.0 * m.count.to_f64())
+}
+
+priv fn sixel_box_variance(moments: buf<SixelMoment>, box: SixelBox) -> f64 {
+    let m = sixel_box_moment(moments, box)
+    let diff = m.square.to_f64() / 8.0 - sixel_moment_energy(m)
+    std.num.max<f64>(diff, 0.0)
+}
+
+priv fn sixel_best_box_cut(moments: buf<SixelMoment>, box: SixelBox) -> Option<SixelCut> {
+    let axes: [SixelAxis; 3] = [.Red, .Green, .Blue]
+    let best: Option<SixelCut> = .None
+    for axis in axes {
+        let low = match axis { .Red => box.r0, .Green => box.g0, .Blue => box.b0 }
+        let high = match axis { .Red => box.r1, .Green => box.g1, .Blue => box.b1 }
+        let at = low + 1
+        while at < high {
+            let first = box
+            let second = box
+            match axis {
+                .Red => {
+                    first.r1 = at
+                    second.r0 = at
+                },
+                .Green => {
+                    first.g1 = at
+                    second.g0 = at
+                },
+                .Blue => {
+                    first.b1 = at
+                    second.b0 = at
+                },
+            }
+            let m1 = sixel_box_moment(moments, first)
+            let m2 = sixel_box_moment(moments, second)
+            if m1.count != 0 && m2.count != 0 {
+                let score = sixel_moment_energy(m1) + sixel_moment_energy(m2)
+                let take = match best {
+                    .Some(current) => score > current.score,
+                    .None => true,
+                }
+                if take {
+                    best = .Some(SixelCut { axis, at, score })
+                }
+            }
+            at += 1
+        }
+    }
+    best
+}
+
+/// Quantizes an RGBA image to at most `max_colors` Sixel palette entries using Wu's
+/// 33x33x33 moment-box cut and maps each pixel by its tagged final box. `img.pixels` must
+/// contain at least `width * height * 4` RGBA bytes (matching OpenTUI's Sixel contract).
+/// Transparent pixels (alpha < 128) receive index 255.
+priv fn quantize_sixel(
+    img: Image,
+    max_colors: u64,
+) -> QuantizedSixel fails { Image.Error } {
+    if max_colors == 0 || max_colors > 255 { fail .InvalidArgument }
+    let count = img_proto_pixel_count(img)?
+    if count > SIXEL_MAX_PIXELS { fail .InvalidImageData }
+    let rgba_len = img_proto_rgba_len(count)?
+    if img.pixels.len() < rgba_len { fail .InvalidImageData }
+    if count == 0 {
+        return QuantizedSixel {
+            palette: [SixelColor {}; 255],
+            palette_len: 0,
+            indices: Vec.new<u8>(),
+        }
+    }
+    let moments = std.buf.filled<SixelMoment>(SIXEL_HISTOGRAM_LEN, SixelMoment {})
+    let active_bins: u64 = 0
+    let pixel: u64 = 0
+    while pixel < count {
+        let offset = pixel * 4
+        if img.pixels[offset + 3] >= 128 {
+            let r = img.pixels[offset].to_u64()
+            let g = img.pixels[offset + 1].to_u64()
+            let b = img.pixels[offset + 2].to_u64()
+            let bin_index = sixel_moment_index((r >> 3) + 1, (g >> 3) + 1, (b >> 3) + 1)
+            let old = moments.get(bin_index)
+            if old.count == 0 { active_bins += 1 }
+            let square_add = 2 * r * r + 4 * g * g + 3 * b * b
+            moments.set(bin_index, SixelMoment {
+                count: old.count + 1,
+                r: old.r + r,
+                g: old.g + g,
+                b: old.b + b,
+                square: old.square + square_add,
+            })
+        }
+        pixel += 1
+    }
+    let indices = Vec.filled<u8>(count, 255)
+    if active_bins == 0 {
+        return QuantizedSixel { palette: [SixelColor {}; 255], palette_len: 0, indices }
+    }
+    let r_i: u64 = 1
+    while r_i < SIXEL_HISTOGRAM_SIDE {
+        let area: [SixelMoment; 33] = [SixelMoment {}; 33]
+        let g_i: u64 = 1
+        while g_i < SIXEL_HISTOGRAM_SIDE {
+            let line = SixelMoment {}
+            let b_i: u64 = 1
+            while b_i < SIXEL_HISTOGRAM_SIDE {
+                let idx = sixel_moment_index(r_i, g_i, b_i)
+                line = sixel_moment_add(line, moments.get(idx))
+                area[b_i] = sixel_moment_add(area[b_i], line)
+                let prev = moments.get(sixel_moment_index(r_i - 1, g_i, b_i))
+                moments.set(idx, sixel_moment_add(prev, area[b_i]))
+                b_i += 1
+            }
+            g_i += 1
+        }
+        r_i += 1
+    }
+    let boxes: [SixelBox; 255] = [SixelBox {}; 255]
+    let variances: [f64; 255] = [0.0; 255]
+    variances[0] = sixel_box_variance(moments, boxes[0])
+    let box_count: u64 = 1
+    let target = std.num.min<u64>(active_bins, max_colors)
+    while box_count < target {
+        let split_index: Option<u64> = .None
+        let highest: f64 = 0.0
+        let i: u64 = 0
+        while i < box_count {
+            if variances[i] > highest {
+                highest = variances[i]
+                split_index = .Some(i)
+            }
+            i += 1
+        }
+        let .Some(split) = split_index else { break }
+        match sixel_best_box_cut(moments, boxes[split]) {
+            .None => {
+                variances[split] = 0.0
+            },
+            .Some(cut) => {
+                let second = boxes[split]
+                match cut.axis {
+                    .Red => {
+                        boxes[split].r1 = cut.at
+                        second.r0 = cut.at
+                    },
+                    .Green => {
+                        boxes[split].g1 = cut.at
+                        second.g0 = cut.at
+                    },
+                    .Blue => {
+                        boxes[split].b1 = cut.at
+                        second.b0 = cut.at
+                    },
+                }
+                boxes[box_count] = second
+                variances[split] = sixel_box_variance(moments, boxes[split])
+                variances[box_count] = sixel_box_variance(moments, second)
+                box_count += 1
+            },
+        }
+    }
+    let palette_len = box_count
+    let box_counts: [u64; 255] = [0; 255]
+    let bi: u64 = 0
+    while bi < box_count {
+        box_counts[bi] = sixel_box_moment(moments, boxes[bi]).count
+        bi += 1
+    }
+    let sort_i: u64 = 1
+    while sort_i < box_count {
+        let box = boxes[sort_i]
+        let count_i = box_counts[sort_i]
+        let destination = sort_i
+        while destination > 0 && box_counts[destination - 1] < count_i {
+            boxes[destination] = boxes[destination - 1]
+            box_counts[destination] = box_counts[destination - 1]
+            destination -= 1
+        }
+        boxes[destination] = box
+        box_counts[destination] = count_i
+        sort_i += 1
+    }
+    let palette: [SixelColor; 255] = [SixelColor {}; 255]
+    let tags: [u8; 32768] = [0; 32768]
+    let p_i: u64 = 0
+    while p_i < box_count {
+        let box = boxes[p_i]
+        let stats = sixel_box_moment(moments, box)
+        let half = stats.count / 2
+        palette[p_i] = SixelColor {
+            r: ((stats.r + half) / stats.count).to_u8(),
+            g: ((stats.g + half) / stats.count).to_u8(),
+            b: ((stats.b + half) / stats.count).to_u8(),
+        }
+        let rr = box.r0
+        while rr < box.r1 {
+            let gg = box.g0
+            while gg < box.g1 {
+                let bb = box.b0
+                while bb < box.b1 {
+                    tags[(rr << 10) | (gg << 5) | bb] = p_i.to_u8()
+                    bb += 1
+                }
+                gg += 1
+            }
+            rr += 1
+        }
+        p_i += 1
+    }
+    let w64 = img.width.to_u64()
+    let h64 = img.height.to_u64()
+    let y: u64 = 0
+    while y < h64 {
+        let x: u64 = 0
+        while x < w64 {
+            let pixel_index = y * w64 + x
+            let offset = pixel_index * 4
+            if img.pixels[offset + 3] >= 128 {
+                let tag = (img.pixels[offset].to_u64() >> 3) << 10
+                    | (img.pixels[offset + 1].to_u64() >> 3) << 5
+                    | (img.pixels[offset + 2].to_u64() >> 3)
+                indices[pixel_index] = tags[tag]
+            }
+            x += 1
+        }
+        y += 1
+    }
+    QuantizedSixel { palette, palette_len, indices }
+}
+
+priv fn sixel_push_raster_header(mut out: std.bytes.Bytes, width: u64, height: u64) {
+    out.push_str("0;1;0q")
+    out.push_byte('"')
+    out.push_str("1;1;")
+    td_decimal(mut out, width)
+    out.push_byte(';')
+    td_decimal(mut out, height)
+}
+
+priv fn sixel_push_palette(mut out: std.bytes.Bytes, palette: [SixelColor]) {
+    for index in 0..palette.len() {
+        let color = palette[index]
+        out.push_byte('#')
+        td_decimal(mut out, index)
+        out.push_str(";2;")
+        td_decimal(mut out, (color.r.to_u64() * 100 + 127) / 255)
+        out.push_byte(';')
+        td_decimal(mut out, (color.g.to_u64() * 100 + 127) / 255)
+        out.push_byte(';')
+        td_decimal(mut out, (color.b.to_u64() * 100 + 127) / 255)
+    }
+}
+
+priv fn sixel_push_run(mut out: std.bytes.Bytes, ch: u8, run: u64) {
+    let rem = run
+    while rem > 0 {
+        let chunk = std.num.min<u64>(rem, SIXEL_RLE_MAX)
+        if chunk >= 4 {
+            out.push_byte('!')
+            td_decimal(mut out, chunk)
+            out.push_byte(ch)
+        } else {
+            let ri: u64 = 0
+            while ri < chunk {
+                out.push_byte(ch)
+                ri += 1
+            }
+        }
+        rem -= chunk
+    }
+}
+
+/// Appends a sixel payload with `0;1;0q"1;1;width;height` raster framing, palette
+/// definitions, per-band run-length encoded planes, and `-` band separators.
+priv fn write_sixel_indexed_payload(
+    mut out: std.bytes.Bytes,
+    indices: [u8],
+    palette: [SixelColor],
+    width: u32,
+    height: u32,
+) fails { Image.Error } {
+    if width == 0 || height == 0 || palette.len() == 0 || palette.len() > 255 {
+        fail .InvalidImageData
+    }
+    let width64 = width.to_u64()
+    let height64 = height.to_u64()
+    let count = std.u64.checked_mul(width64, height64) catch {
+        std.Overflow { .. } => fail .InvalidImageData,
+    }
+    if indices.len() < count { fail .InvalidImageData }
+    // Validate all palette indices upfront so `out` is never partially written on error.
+    let pal_len = palette.len()
+    for idx_i in 0..count {
+        let p = indices[idx_i]
+        if p != 255 && p.to_u64() >= pal_len { fail .InvalidImageData }
+    }
+    // Single-pass mask table when palette * width <= 1 MiB; O(width) single-plane fallback else.
+    let fast_mul: Result<u64, std.Overflow> = try std.u64.checked_mul(pal_len, width64)
+    let fast_size: u64 = match fast_mul {
+        .Ok(v) => if v <= SIXEL_FAST_MASK_MAX { v } else { 0 },
+        .Err(_) => 0,
+    }
+    let use_fast = fast_size > 0
+    let masks = std.buf.filled<u8>(if use_fast { fast_size } else { width64 }, 0)
+    sixel_push_raster_header(mut out, width64, height64)
+    sixel_push_palette(mut out, palette)
+    let generations: [u32; 256] = [0; 256]
+    let last_nonzero: [u64; 256] = [0; 256]
+    let generation: u32 = 0
+    let band_y: u64 = 0
+    while band_y < height64 {
+        generation += 1
+        let band_end = std.num.min<u64>(band_y + 6, height64)
+        for bit in 0..(band_end - band_y) {
+            let row_base = (band_y + bit) * width64
+            let bit_mask: u8 = 1 << bit.to_u8()
+            for x in 0..width64 {
+                let palette_index = indices[row_base + x]
+                if palette_index != 255 {
+                    let pi = palette_index.to_u64()
+                    if generations[pi] != generation {
+                        generations[pi] = generation
+                        if use_fast {
+                            let mask_base = pi * width64
+                            for zx in 0..width64 { masks.set(mask_base + zx, 0) }
+                        }
+                        last_nonzero[pi] = x + 1
+                    } else {
+                        last_nonzero[pi] = std.num.max<u64>(last_nonzero[pi], x + 1)
+                    }
+                    if use_fast {
+                        let slot = pi * width64 + x
+                        masks.set(slot, masks.get(slot) | bit_mask)
+                    }
+                }
+            }
+        }
+        let first_plane = true
+        for pi in 0..pal_len {
+            if generations[pi] == generation {
+                if !first_plane { out.push_byte('$') }
+                first_plane = false
+                out.push_byte('#')
+                td_decimal(mut out, pi)
+                let plane_len = last_nonzero[pi]
+                if plane_len > 0 {
+                    let plane_base = if use_fast {
+                        pi * width64
+                    } else {
+                        let target = pi.to_u8()
+                        for x in 0..plane_len { masks.set(x, 0) }
+                        for bit in 0..(band_end - band_y) {
+                            let row_base = (band_y + bit) * width64
+                            let bit_mask: u8 = 1 << bit.to_u8()
+                            for x in 0..plane_len {
+                                if indices[row_base + x] == target {
+                                    masks.set(x, masks.get(x) | bit_mask)
+                                }
+                            }
+                        }
+                        0
+                    }
+                    let plane = std.buf.slice_u8(masks, plane_base, plane_base + plane_len)
+                    let px: u64 = 0
+                    while px < plane.len() {
+                        let mask = plane[px]
+                        let ch: u8 = 63 + mask
+                        let run: u64 = 1
+                        while px + run < plane.len() && plane[px + run] == mask {
+                            run += 1
+                        }
+                        sixel_push_run(mut out, ch, run)
+                        px += run
+                    }
+                }
+            }
+        }
+        if band_y + 6 < height64 { out.push_byte('-') }
+        band_y += 6
+    }
+}
+
+priv fn sixel_write_quantized(
+    mut out: std.bytes.Bytes,
+    quantized: QuantizedSixel,
+    width: u32,
+    height: u32,
+) fails { Image.Error } {
+    if quantized.palette_len == 0 {
+        sixel_push_raster_header(mut out, width.to_u64(), height.to_u64())
+        return
+    }
+    let palette_slice = quantized.palette[0..quantized.palette_len]
+    write_sixel_indexed_payload(
+        mut out,
+        quantized.indices.view_of(),
+        palette_slice,
+        width,
+        height,
+    )?
+}
+
+/// Quantizes `img.pixels` (RGBA, accepting `len >= width * height * 4`, ignoring `png` and
+/// `has_alpha`, alpha `< 128` transparent) to up to 255 colors and appends its unframed
+/// sixel payload (suitable for caller-side caching and framing via
+/// `write_sixel_framed_payload`). A non-empty fully transparent image emits the empty raster
+/// header (`0;1;0q"1;1;w;h`).
+pub fn write_sixel_payload(mut out: std.bytes.Bytes, img: Image) fails { Image.Error } {
+    if img.width == 0 || img.height == 0 { fail .InvalidImageData }
+    let quantized = quantize_sixel(img, 255)?
+    sixel_write_quantized(mut out, quantized, img.width, img.height)?
+}
+
+priv fn sixel_has_introducer(payload: [u8]) -> bool {
+    let i: u64 = 0
+    while i < payload.len() {
+        let b = payload[i]
+        if b == 'q' { return true }
+        if !std.text.is_ascii_digit(b) && b != ';' { return false }
+        i += 1
+    }
+    false
+}
+
+/// Wraps a Sixel payload in DCS framing (`ESC P ... ESC \`), wrapped via `write_passthrough`
+/// for `Mux.Tmux` or written directly to `out` when passthrough is off (`Mux.None`/`Mux.Zellij`).
+/// Fails `UnsupportedMux` for `Mux.Screen`. Rejects payloads lacking a Sixel `[0-9;]*q`
+/// introducer (preventing non-Sixel DCS commands like `DECRQSS` `$q` or `XTGETTCAP` `+q`)
+/// and rejects any non-printable-ASCII byte (`< 0x20` or `>= 0x7F`, including ESC `0x1B`,
+/// ST `\x1b\\`, C1 ST `0x9C`, CAN `0x18`, SUB `0x1A`, BEL `0x07`, and DEL `0x7F`) before
+/// writing to `out`.
+pub fn write_sixel_framed_payload(
+    mut out: std.bytes.Bytes,
+    payload: [u8],
+    mux: Mux = .None,
+) fails { Image.Error } {
+    img_require_st_mux(mux)?
+    if !sixel_has_introducer(payload) { fail .InvalidImageData }
+    for b in payload {
+        if b < 32 || b >= 127 { fail .InvalidImageData }
+    }
+    mux_write_framed(mut out, "\u{1b}P", payload, "\u{1b}\\", mux)?
+}
+
+/// Quantizes `img.pixels` (RGBA, `len >= width * height * 4`, ignoring `png` and
+/// `has_alpha`, alpha `< 128` transparent) and appends a complete framed sixel sequence to
+/// `out`, writing directly without an extra copy buffer when passthrough is off and using
+/// `write_passthrough` for `Mux.Tmux`. Fails `UnsupportedMux` for `Mux.Screen`.
+pub fn write_sixel(
+    mut out: std.bytes.Bytes,
+    img: Image,
+    mux: Mux = .None,
+) fails { Image.Error } {
+    img_require_st_mux(mux)?
+    if img.width == 0 || img.height == 0 { fail .InvalidImageData }
+    let quantized = quantize_sixel(img, 255)?
+    if !mux_needs_passthrough(mux) {
+        let start = out.len()
+        out.push_str("\u{1b}P")
+        let res: Result<(), Image.Error> = try sixel_write_quantized(
+            mut out,
+            quantized,
+            img.width,
+            img.height,
+        )
+        match res {
+            .Ok(_) => out.push_str("\u{1b}\\"),
+            .Err(err) => {
+                out.truncate(start)
+                fail err
+            },
+        }
+        return
+    }
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("\u{1b}P")
+    sixel_write_quantized(mut raw, quantized, img.width, img.height)?
+    raw.push_str("\u{1b}\\")
+    write_passthrough(mut out, raw.view_of(), mux)
+}
