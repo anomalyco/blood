@@ -423,6 +423,13 @@ priv fn wake_ring(mut cache: Cache, mut wave: Wave, task: u64) needs { std.sys.F
         let p = task_product(mut cache, cursor)?
         wake_task(mut wave, p)
         let .Some(link) = link_of(mut cache, cursor)? else { break }
+        // Splice the retired task out so `prior_ring` stays closed for survivors instead of
+        // returning a severed suffix; `converged_ring` still rejects replay via `memo.peers`.
+        if link.next == task && !(wave.publication is .ReadOnly) {
+            if cursor == head.next { clear_link(mut cache, cursor)? }
+            else { set_link(mut cache, GroupLink { task: cursor, next: head.next })? }
+            break
+        }
         cursor = link.next
     }
 }
@@ -3385,9 +3392,13 @@ struct ReadyFrontier {
     // Active `prior_ring` leader claim index per member so sibling peers park once instead of
     // repeating `replay_group`, `prior_ring`, and `await_prior_ring_deps`.
     priv ring_owner: Map<blood_core.Product, u64> = Map.new()
+    // Leaders that have already scanned their `prior_ring`'s external `.Access` deps once.
+    priv ring_scanned: Set<u64> = Set.new()
     // Ready `prior_ring` leaders deferred while a round already held tasks, indexed by band (lazy).
     priv ring_ready: Vec<Vec<u64>> = []
     priv ring_ready_at: Vec<u64> = []
+    // Total sink-member and reader-slot visits in `frontier_release` (work-budget counter).
+    priv release_scans: u64 = 0
     // Requested worker width for frontier batches (`frontier_round`/`frontier_stall`) and serial group solves.
     priv solve_width: u64 = 1
     // Dirty-only refusal attribution state transferred onto `Wave` when `wave.issues.len() != 0`.
@@ -4411,31 +4422,33 @@ priv fn ReadyFrontier.pop_ready_ring(mut f: ReadyFrontier, band: u64) -> Option<
 }
 
 priv fn ReadyFrontier.claim_ring(mut f: ReadyFrontier, ring: [blood_core.Product], rep: u64) {
-    if f.ring_owner.get_cloned(f.index.keys_view()[rep]) == .Some(rep) { return }
     for m in ring { f.ring_owner.insert(m, rep) }
 }
 
-/// Park a sibling member of an already-claimed `prior_ring` directly on its leader with one
-/// `await_dep` edge (bypassing `FRONTIER_AHEAD_SCAN` so wide rings stay linear; `frontier_release`
-/// detaches the edge if an external callee closes a cycle back through this peer).
+/// Park `i` (`p`) on the active `ring_owner` of `key` with one `await_dep` edge (bypassing
+/// `FRONTIER_AHEAD_SCAN` so wide rings stay linear; `frontier_release` detaches cycles linearly).
+/// When `key != p` (an already-open `GroupLink` chain), record `p -> i` so earlier chain members
+/// link linearly onto `i` instead of re-parking quadratically after `rep` settles.
 priv fn ReadyFrontier.await_ring_owner(
-    mut f: ReadyFrontier, wave: Wave, i: u64, p: blood_core.Product,
+    mut f: ReadyFrontier, wave: Wave, i: u64, p: blood_core.Product, key: blood_core.Product,
 ) -> bool {
     if f.todo[i].started { return false }
-    let .Some(rep) = f.ring_owner.get_cloned(p) else { return false }
+    let .Some(rep) = f.ring_owner.get_cloned(key) else { return false }
     if rep == i { return false }
     let rep_p = f.index.keys_view()[rep]
     if wave.computed.contains(rep_p) || f.todo[rep].started || !(f.todo[rep].kind is .Demanded) {
-        let _ = f.ring_owner.remove(p)
+        let _ = f.ring_owner.remove(key)
         return false
     }
-    // A released peer may only re-park on a leader already released with no remaining waits,
-    // which is queued to enter `frontier_solve` without taking any further wait edge.
+    // A released peer may only re-park on a released claim with `needs == 0`; parking sets
+    // `i.needs = 1`, so edges among released claims stay strictly acyclic.
     if f.todo[i].ahead is .Released && !(f.todo[rep].ahead is .Released && f.todo[rep].needs == 0) {
         return false
     }
     if f.todo[i].ahead is .Waiting { f.todo[i].early.clear() }
     if f.await_dep(i, rep_p) {
+        if key != p { f.ring_owner.insert(p, i) }
+        f.refusal.taint(p)
         if p.phase is .Access && rep_p.phase is .Access { f.loops += 1 }
         return true
     }
@@ -4454,17 +4467,18 @@ priv fn ReadyFrontier.await_prior_ring_deps<S: blood_core.Stage<WaveRecorder>>(
     at: blood_core.SnapshotId, i: u64, ring: [blood_core.Product],
 ) -> bool needs { std.sys.Fs } fails { QueryFault } {
     if f.todo[i].ahead is .Released || !access_ring_members(ring) { return false }
+    if f.ring_scanned.contains(i) { f.todo[i].ahead = .Released; return false }
     let waited_check = false
-    let missing_check = false
     for m in ring {
         let .Member(id) = m.subject else { continue }
         if m.specialization is .Some || wave.removed.contains(id) { continue }
         let own = member_product(id, .Check)
-        if !wave.computed.contains(own) && joint_offers(stage, at, m) {
-            if f.await_dep(i, own) { waited_check = true } else { missing_check = true }
+        if !wave.computed.contains(own) && joint_offers(stage, at, m) && f.await_dep(i, own) {
+            waited_check = true
         }
     }
     if waited_check { return true }
+    let _ = f.ring_scanned.insert(i)
     // Seed `seen_exact` with `ring` so internal edges are skipped and exact hints beat prior reads.
     let seen_exact = Set.new<blood_core.Product>()
     for m in ring { let _ = seen_exact.insert(m) }
@@ -4526,7 +4540,7 @@ priv fn ReadyFrontier.await_prior_ring_deps<S: blood_core.Stage<WaveRecorder>>(
         let kept = f.filter_warm_hints(mut cache, mut wave, prior.view_of(), true)?
         if f.await_hints_as(wave, i, kept.view_of(), true) { waited = true }
     }
-    if !waited && !missing_check { f.todo[i].ahead = .Released }
+    if !waited { f.todo[i].ahead = .Released }
     waited
 }
 
@@ -4736,7 +4750,7 @@ priv fn frontier_tasks<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, 
         }
         // Coalesce sibling members of an already-claimed `prior_ring` onto its leader before
         // `replay_claim` so each waiting or deferred ring runs `replay_group` once, not per peer.
-        if cache.parent is .Some(_) && f.await_ring_owner(wave, i, p) {
+        if cache.parent is .Some(_) && f.await_ring_owner(wave, i, p, p) {
             f.at[band] += 1
             continue
         }
@@ -4804,6 +4818,15 @@ priv fn frontier_tasks<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, 
                         f.drop_speculative(wave, i)?
                         continue
                     }
+                    // Already-open `GroupLink` chains (e.g. after `retire_unclean_seeds`) can miss
+                    // `ring_owner[p]`; park on the first claimed peer in `ring` so overlapping
+                    // suffixes never elect a second leader or copy a leader's `early` list.
+                    if f.ring_owner.len() != 0 {
+                        let parked = for m in ring {
+                            if m != p && f.await_ring_owner(wave, i, p, m) { break true }
+                        } else { false }
+                        if parked { f.at[band] += 1; continue }
+                    }
                     let t_ring = cache.stats.prof.now()
                     let at = frontier_fence(owner, wave).head
                     let ring_waited = f.await_prior_ring_deps(
@@ -4811,6 +4834,7 @@ priv fn frontier_tasks<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, 
                     )?
                     cache.stats.prof.lap(PROF_HINT, t_ring)
                     if ring_waited {
+                        f.refusal.taint(p)
                         f.claim_ring(ring.view_of(), i)
                         f.at[band] += 1
                         continue
@@ -5320,26 +5344,62 @@ priv fn frontier_release(mut f: ReadyFrontier, wave: Wave, group: QueryGroup) ->
     }
     if !needs_release { return false }
     let ids = Vec.with_capacity<u64>(group.members.len())
+    let spec_set = Set.new<u64>()
+    let dem_set = Set.new<u64>()
     for p in group.members.view_of() {
         let .Some(i) = f.index.get_cloned(p) else { fail QueryFault.Invalid }
         ids.push(i)
+        let kind = f.todo[i].kind
+        if kind is .Speculative | .Aborting { let _ = spec_set.insert(i) }
+        else if kind is .Demanded && !f.todo[i].started { let _ = dem_set.insert(i) }
     }
-    let released = false
-    let spec_ids: Vec<u64> = []
-    for i in ids {
-        if f.todo[i].kind is .Speculative | .Aborting {
-            let _ = f.detach_waits(i, ids.view_of())?
-            spec_ids.push(i)
-            released = true
+    if spec_set.len() != 0 {
+        let _ = f.detach_group_waits(spec_set, ids.view_of())?
+        for i in ids {
+            if spec_set.remove(i) { f.drop_speculative(wave, i)? }
         }
     }
-    for i in spec_ids { f.drop_speculative(wave, i)? }
-    for i in ids {
-        if f.todo[i].started || !(f.todo[i].kind is .Demanded) { continue }
-        f.release(i, ids.view_of())?
-        released = true
+    if dem_set.len() != 0 {
+        let dropped = f.detach_group_waits(dem_set, ids.view_of())?
+        for i in ids {
+            if !dropped.remove(i) { continue }
+            let p = f.index.keys_view()[i]
+            f.refusal.taint(p)
+            if f.todo[i].needs == 0 { f.bands[member_rank(p.phase)].push(i) }
+        }
     }
-    released
+    true
+}
+
+/// Detach every wait from `targets` onto `deps` in one `O(|deps| + sum |readers|)` pass, preserving
+/// remaining reader order and external waits, and return the subset of `targets` that lost an edge.
+priv fn ReadyFrontier.detach_group_waits(
+    mut f: ReadyFrontier, targets: Set<u64>, deps: [u64],
+) -> Set<u64> fails { QueryFault } {
+    let dropped = Set.new<u64>()
+    for d in deps {
+        let n = f.todo[d].readers.len()
+        f.release_scans += 1 + n
+        if n == 0 { continue }
+        let kept: u64 = 0
+        for k in 0..n {
+            let r = f.todo[d].readers[k]
+            if targets.contains(r) {
+                if f.todo[r].needs == 0 { fail QueryFault.Invalid }
+                f.todo[r].needs -= 1
+                let _ = dropped.insert(r)
+            } else {
+                if kept != k { f.todo[d].readers[kept] = r }
+                kept += 1
+            }
+        }
+        if kept != n { f.todo[d].readers.truncate(kept) }
+    }
+    for i in targets.items_view() {
+        f.todo[i].ahead = .Released
+        if f.todo[i].early.len() != 0 { f.todo[i].early = [] }
+    }
+    dropped
 }
 
 /// Admit one sink's ticket. `false` when a serial fallback may have reached outside the group:
