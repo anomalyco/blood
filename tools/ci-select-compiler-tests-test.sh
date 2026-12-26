@@ -4295,5 +4295,29 @@ else
   fail=$((fail + 1))
 fi
 
+init_repo r_ir_derive
+put_file r_ir_derive compiler/ir/codes.blood 'fn c() -> u32 { 1 }'
+put_file r_ir_derive compiler/ir/diag.blood 'fn d() -> u32 { 1 }'
+put_file r_ir_derive compiler/ir/other.blood 'fn o() -> u32 { 1 }'
+put_file r_ir_derive compiler/derive/ir_tests.blood 'test "ir" {}'
+commit_all r_ir_derive base
+
+put_file r_ir_derive compiler/ir/codes.blood 'fn c() -> u32 { 2 }'
+commit_all r_ir_derive edit-codes
+check_select r_ir_derive "compiler/ir/codes.blood selects derive/ir_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/derive/ir_tests.blood
+EOF
+
+put_file r_ir_derive compiler/ir/diag.blood 'fn d() -> u32 { 2 }'
+commit_all r_ir_derive edit-diag
+check_select r_ir_derive "compiler/ir/diag.blood selects derive/ir_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/derive/ir_tests.blood
+EOF
+
+put_file r_ir_derive compiler/ir/other.blood 'fn o() -> u32 { 2 }'
+commit_all r_ir_derive edit-other
+check_select r_ir_derive "compiler/ir/other.blood selects nothing" HEAD~1 HEAD 0 <<'EOF'
+EOF
+
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
