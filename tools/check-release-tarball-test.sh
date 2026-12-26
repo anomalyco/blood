@@ -2510,6 +2510,53 @@ else
     fi
 fi
 
+# Bundled std-store/**/*.so shared libraries in Linux compiler tarballs must pass the same ELF,
+# DT_RELR, numeric --max-glibc, and leak checks (without requiring an x86-64-v3 property note).
+printf 'int rt_add(int a, int b) { return a + b; }\nstatic int (*const rt_fn)(int, int) = rt_add;\nint rt_call(int a) { return rt_fn(a, 1); }\n' > "$work/rt_so.c"
+printf 'const char *rt_tag(void) { return "%s"; }\n' "$repo_private" > "$work/rt_so_leak.c"
+if gcc -shared -fPIC -O2 -march=x86-64 -Wl,-z,nopack-relative-relocs "$work/rt_so.c" -o "$work/rt-ok.so" 2>/dev/null &&
+    gcc -shared -fPIC -O2 -march=x86-64 -Wl,-z,pack-relative-relocs "$work/rt_so.c" -o "$work/rt-relr.so" 2>/dev/null &&
+    gcc -shared -fPIC -O2 -march=x86-64 -Wl,-z,nopack-relative-relocs "$work/rt_so_leak.c" -o "$work/rt-leak.so" 2>/dev/null; then
+    for _case in ok relr leak bad; do
+        _dir="$work/compstoreso_$_case"
+        stage_compiler_store "$_dir"
+        mkdir -p "$_dir/std-store/k2-std/0123/dev-runtime"
+        chmod 0755 "$_dir/std-store/k2-std/0123/dev-runtime"
+        case $_case in
+            ok) cp "$work/rt-ok.so" "$_dir/std-store/k2-std/0123/dev-runtime/libblood_rt_dev.so" ;;
+            relr) cp "$work/rt-relr.so" "$_dir/std-store/k2-std/0123/dev-runtime/libblood_rt_dev.so" ;;
+            leak) cp "$work/rt-leak.so" "$_dir/std-store/k2-std/0123/dev-runtime/libblood_rt_dev.so" ;;
+            bad) printf 'not an elf\n' > "$_dir/std-store/k2-std/0123/dev-runtime/libblood_rt_dev.so" ;;
+        esac
+        chmod 0644 "$_dir/std-store/k2-std/0123/dev-runtime/libblood_rt_dev.so"
+        pack_compiler_store "compstoreso_$_case/$compiler_tar" "$_dir"
+    done
+    expect_ok "a compiler tarball with a clean std-store .so (no x86-64-v3 note) passes" "compstoreso_ok/$compiler_tar" --max-glibc 2.34
+    if readelf -d "$work/rt-relr.so" 2>/dev/null | grep -q '(RELR)'; then
+        expect_fail "a compiler tarball with DT_RELR in std-store .so fails" "compstoreso_relr/$compiler_tar" relr --max-glibc 2.34
+    else
+        skip "rt-relr.so carried no DT_RELR on this linker"
+    fi
+    expect_fail "a compiler tarball with a private string in std-store .so fails" "compstoreso_leak/$compiler_tar" leak --max-glibc 2.34
+    expect_fail "a compiler tarball with a non-ELF std-store .so fails" "compstoreso_bad/$compiler_tar" elf --max-glibc 2.34
+    _real_re=$(command -v readelf)
+    mkdir -p "$work/re-so-glibc"
+    cat > "$work/re-so-glibc/readelf" <<EOF_RE
+#!/bin/sh
+"$_real_re" "\$@" || exit \$?
+case " \$* " in
+    *" -V "*"libblood_rt_dev.so "*) printf '  0x0010:   Name: GLIBC_2.99  Flags: none  Version: 9\\n' ;;
+esac
+EOF_RE
+    chmod 0755 "$work/re-so-glibc/readelf"
+    _old_path=$PATH
+    PATH="$work/re-so-glibc:$PATH"
+    expect_fail "a compiler tarball whose std-store .so exceeds --max-glibc fails" "compstoreso_ok/$compiler_tar" glibc --max-glibc 2.34
+    PATH=$_old_path
+else
+    no "could not compile std-store .so test fixtures"
+fi
+
 printf '\n'
 total=$((okc + badc))
 if [ "$badc" -gt 0 ]; then
