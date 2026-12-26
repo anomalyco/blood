@@ -68,18 +68,6 @@ await adapt("bloodGroove.ts",text=>{
  t=mustReplace(t,'  window.addEventListener("keyup", onKeyUp)','  window.addEventListener("keyup", onKeyUp, true)\n  window.matchMedia?.("(prefers-reduced-motion: reduce)").addEventListener("change", () => { if (reducedMotion()) halt() })',"bloodGroove.keyup")
  return t
 })
-// Opening the audio device can block for 150 ms. Do it once the page is idle,
-// not inside the first click. It stays suspended until someone plays a sound.
-await adapt("bloodSfx.ts",text=>{
- const warmed=text.replace("  void ensureWasm()\n}",`  void ensureWasm()
-  const warm = () => { if (sfxAudible()) ensureCtx() }
-  const idle = () => window.requestIdleCallback ? window.requestIdleCallback(warm, { timeout: 2000 }) : window.setTimeout(warm, 600)
-  if (document.readyState === "complete") idle()
-  else window.addEventListener("load", idle, { once: true })
-}`)
- if(warmed===text)throw new Error("bloodSfx: warm-up")
- return warmed
-})
 await cp(work+"/public/audio",out+"/audio",{recursive:true})
 await cp(work+"/public/wasm",out+"/wasm",{recursive:true})
 await rm(out+"/wasm/blood_motion.wasm.publish.lock",{force:true})
@@ -276,7 +264,7 @@ const result=await Bun.build({entrypoints:[landing+"entry.tsx"],naming:"Home.[ex
  // MUTE=1 builds a staging copy that starts muted. Otherwise the page keeps the reader's saved choice.
  name:"silent staging",setup(build){
   if(Bun.env.MUTE!=="1")return
-  build.onLoad({filter:/bloodSfx\.ts$/},async args=>({contents:(await Bun.file(args.path).text()).replace("let muted = false","let muted = true").replace(/muted = window.localStorage.*$/m,"muted = true").replace("void ensureWasm()",""),loader:"ts"}))
+  build.onLoad({filter:/bloodSfx\.ts$/},async args=>({contents:(await Bun.file(args.path).text()).replace("let muted = false","let muted = true").replace(/muted = window.localStorage.*$/m,"muted = true"),loader:"ts"}))
  }
 }]})
 if(!result.success)throw new Error(result.logs.join("\n"))

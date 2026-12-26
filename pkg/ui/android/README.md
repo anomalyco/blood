@@ -355,7 +355,8 @@ After `step`, while enabled, keep the result of
 `blood_android_reader(handle: u64, mut out: [u8]) -> u64` like the editor:
 return the byte count and copy the projection when the buffer fits. An empty
 `Vec<ui.android.ReaderAction>` is fine. Add an entry for each extra named
-action on a node, setting `long_click` for its hold action.
+action on a node, setting `kind` to `.LongClick` for its hold action (or
+`.Expand`, `.Collapse`, or `.Dismiss`; defaults to `.Custom`).
 
 Route `EV_A11Y_ACTION` normally for press and focus. For `EV_ACCESS_ACTION`,
 `ui.engine.a11y_event_id(ev)` identifies the target and `ev.mods` the action:
