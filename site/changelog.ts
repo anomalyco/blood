@@ -1,6 +1,7 @@
 import { readdir } from "node:fs/promises"
 import { join } from "node:path"
-import { highlightBlood, highlightShell } from "./vendor/landing-base/src/highlight"
+import { highlights, type Highlight } from "./highlights"
+import { highlightBlood } from "./vendor/landing-base/src/highlight"
 
 const REPO_URL = "https://github.com/anomalyco/blood"
 const WORKFLOW_RUN_PREFIX = `${REPO_URL}/actions/runs/`
@@ -23,9 +24,12 @@ const ANTON_CAP = 347.19
 const ANTON_LEFT = ANTON_BLOOD[1] * ANTON_STRETCH
 const ANTON_WIDTH = (ANTON_BLOOD[2] - ANTON_BLOOD[1]) * ANTON_STRETCH
 const ANTON_ADV = ANTON_BLOOD[0] * ANTON_STRETCH
+// The lockup's width in cap heights, so landing.css can fit it to a phone.
+const LOCKUP_CAPS = 316 / 450.54 + 0.2 + ANTON_WIDTH / ANTON_CAP
+const STAMP_CUTS = [7, 19, 31, 43]
 
 const OUT_ARROW =
-  '<svg class="cl-out" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2.25 9.75 9.5 2.5" vector-effect="non-scaling-stroke"/><path d="M4.25 2.25H9.75V7.75" vector-effect="non-scaling-stroke"/></svg>'
+  '<svg class="bs-out" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2.25 9.75 9.5 2.5" vector-effect="non-scaling-stroke"/><path d="M4.25 2.25H9.75V7.75" vector-effect="non-scaling-stroke"/></svg>'
 
 export interface ReleaseAsset {
   name: string
@@ -45,7 +49,6 @@ export interface Release {
   assets: ReleaseAsset[]
   assetsNoteHtml: string
   platforms: string[]
-  hasChecksums: boolean
   hasBreaking: boolean
 }
 
@@ -103,12 +106,19 @@ function cellAlign(meta?: { align?: "left" | "center" | "right" }): string {
   return align === "left" || align === "center" || align === "right" ? ` align="${align}"` : ""
 }
 
+/** The homepage's copy control (Home.tsx, Command). changelog.js copies the lines on a click. */
+export function renderCommand(commands: string): string {
+  const lines = commands.split("\n")
+  const label = lines.length > 1 ? "Copy the terminal commands" : `Copy the command ${commands}`
+  const words = (line: string) => Bun.escapeHTML(line).replace(/(?<= )--?[a-z][\w-]*/g, '<span class="cl-word">$&</span>')
+  const body = lines.map(line => `\n<span class="start-line">${words(line)}</span>`).join("")
+  return `<div class="bs-install-inline"><button type="button" class="bs-command start-command" aria-label="${Bun.escapeHTML(label)}"><span class="start-lines">${body}</span><span class="bs-copy"><span class="bs-dec bs-dec-left"><span class="bs-dec-text">copy</span><span class="bs-dec-live" aria-hidden="true"></span></span></span></button></div>`
+}
+
 function renderCodeBlock(code: string, langRaw: string): string {
   const lang = langRaw.trim().toLowerCase().split(/\s+/)[0] ?? ""
-  let inner: string
-  if (lang === "blood") inner = highlightBlood(code)
-  else if (lang === "sh" || lang === "bash" || lang === "zsh" || lang === "shell") inner = highlightShell(code)
-  else inner = Bun.escapeHTML(code)
+  if (/^(?:sh|bash|zsh|shell)$/.test(lang)) return renderCommand(code)
+  const inner = lang === "blood" ? highlightBlood(code) : Bun.escapeHTML(code)
   const attr = lang && /^[a-z0-9_+-]+$/.test(lang) ? ` data-lang="${Bun.escapeHTML(lang)}"` : ""
   return `<pre class="cl-code"><code${attr}>${inner}</code></pre>`
 }
@@ -364,7 +374,6 @@ export function parseRelease(tag: string, rawMarkdown: string): Release {
     assets,
     assetsNoteHtml,
     platforms: detectPlatforms(assets),
-    hasChecksums: assets.some(a => a.name === "SHA256SUMS.txt"),
     hasBreaking,
   }
 }
@@ -394,83 +403,176 @@ export async function loadReleases(releasesDir: string): Promise<Release[]> {
   return releases
 }
 
-function renderAssets(release: Release): string {
-  if (release.assets.length === 0 && !release.workflowUrl && !release.assetsNoteHtml) return ""
-  const rows = release.assets.map(asset => {
-    const nameHtml = asset.downloadUrl
-      ? `<a class="cl-asset-name" href="${Bun.escapeHTML(asset.downloadUrl)}" target="_blank" rel="noopener">${Bun.escapeHTML(asset.name)}</a>`
-      : `<span class="cl-asset-name">${Bun.escapeHTML(asset.name)}</span>`
-    const noteHtml = asset.note ? `<span class="cl-asset-note">${Bun.escapeHTML(asset.note)}</span>` : ""
-    return `<li class="cl-asset-row"><div class="cl-asset-file">${nameHtml}${noteHtml}</div><code class="cl-asset-sha" title="SHA-256">${Bun.escapeHTML(asset.sha256)}</code></li>`
-  }).join("\n")
+interface Section {
+  title: string
+  kind: "breaking" | "upgrade" | "known" | "changes" | "other"
+  html: string
+  count: number
+}
 
-  const provParts: string[] = []
-  if (release.commitSha) {
-    const shaEsc = Bun.escapeHTML(release.commitSha)
-    const shortEsc = Bun.escapeHTML(release.commitSha.slice(0, 12))
-    provParts.push(`built from <a href="${REPO_URL}/commit/${shaEsc}" target="_blank" rel="noopener"><code>${shortEsc}</code></a>`)
-  }
-  if (release.workflowUrl) {
-    provParts.push(`<a href="${Bun.escapeHTML(release.workflowUrl)}" target="_blank" rel="noopener">workflow run${OUT_ARROW}</a>`)
-  }
-  const provenance = provParts.length ? `<p class="cl-assets-prov">${provParts.join(" · ")}</p>` : ""
-  const listHtml = release.assets.length ? `<ul class="cl-asset-list">\n      ${rows}\n    </ul>` : ""
+const SECTION_ORDER = ["breaking", "upgrade", "known", "other", "changes"]
 
-  return `<details class="cl-assets">
-  <summary><span>assets &amp; sha-256 checksums</span><span class="cl-count">${release.assets.length}</span></summary>
-  <div class="cl-assets-body">
-    ${provenance}
-    ${listHtml}
-    ${release.assetsNoteHtml ? `<div class="cl-assets-note">${release.assetsNoteHtml}</div>` : ""}
-  </div>
+// A "Known issues" callout at the end of a section is a section of its own.
+const KNOWN_CALLOUT_RE = /<aside class="cl-callout[^>]*><p class="cl-callout-label">[a-z]+<\/p><p><strong>(Known issues?\b[^<]*?):?<\/strong><\/p>([\s\S]*?)<\/aside>\s*(?=<h3|$)/g
+
+/** Split rendered notes at their top-level headings and count the bullets under each one. */
+function splitSections(notes: string): Section[] {
+  const html = notes.replace(KNOWN_CALLOUT_RE, '<h3 data-kind="known">$1</h3>$2\n')
+  const sections: Section[] = [{ title: "", kind: "changes", html: "", count: 0 }]
+  let depth = 0
+  let from = 0
+  for (const m of html.matchAll(/<(\/?)(h3|li|ul|ol|blockquote|aside|table)\b([^>]*)>/g)) {
+    const [tag, closing, name, attrs] = m
+    const section = sections.at(-1)!
+    if (name === "li") {
+      if (!closing && depth === 1) section.count++
+    } else if (name !== "h3") {
+      depth += closing ? -1 : 1
+    } else if (depth === 0 && !closing) {
+      section.html = html.slice(from, m.index)
+      const start = m.index + tag.length
+      const end = html.indexOf("</h3>", start)
+      const title = html.slice(start, end).replace(/<[^>]*>/g, "")
+      const kind = /data-kind="(breaking|known)"/.exec(attrs!)?.[1] as "breaking" | "known" | undefined
+      sections.push({
+        title,
+        kind: kind ?? (/^upgrad/i.test(title) ? "upgrade" : /^(?:highlights|changes)$/i.test(title) ? "changes" : "other"),
+        html: "",
+        count: 0,
+      })
+      from = end + "</h3>".length
+    }
+  }
+  sections.at(-1)!.html = html.slice(from)
+  return sections
+}
+
+/** Split at semicolons that are not inside an element, an entity or parentheses. */
+function splitClauses(html: string): string[] {
+  const parts: string[] = []
+  let depth = 0
+  let parens = 0
+  let from = 0
+  for (const m of html.matchAll(/<(\/?)[a-z][^>]*>|&[#\w]+;|[()]|; /g)) {
+    if (m[0][0] === "<") depth += m[1] ? -1 : 1
+    else if (depth > 0) continue
+    else if (m[0] === "(") parens++
+    else if (m[0] === ")") parens--
+    else if (m[0] === "; " && parens === 0) {
+      parts.push(html.slice(from, m.index))
+      from = m.index + 2
+    }
+  }
+  parts.push(html.slice(from))
+  return parts
+}
+
+const REF = '<a class="cl-ref"[^>]*>#\\d+</a>'
+const REF_GROUP_RE = new RegExp(`( ?)\\((${REF}(?:, ${REF})*)\\)(:?)`, "g")
+const LABELED_ITEM_RE = /<li>(<strong>(?:(?!<\/strong>)[\s\S])*<\/strong>) ((?:(?!<\/?(?:li|ul|ol|p|pre|div)\b)[\s\S])*)<\/li>/g
+
+/** Make archived notes easier to scan: PR numbers become chips, and a labeled run of clauses becomes a list. */
+export function tidyNotes(html: string): string {
+  return html
+    .replace(REF_GROUP_RE, (_, space: string, refs: string, colon: string) =>
+      `${colon}${space}<span class="cl-refs">${refs.replaceAll("</a>, <a", "</a> <a")}</span>`)
+    .replace(LABELED_ITEM_RE, (item: string, label: string, rest: string) => {
+      const clauses = splitClauses(rest)
+      return clauses.length < 3 ? item : `<li>${label}<ul>${clauses.map(c => `<li>${c.replace(/\.$/, "")}</li>`).join("")}</ul></li>`
+    })
+}
+
+function outLink(href: string, label: string): string {
+  return `<a href="${Bun.escapeHTML(href)}" target="_blank" rel="noopener">${label}${OUT_ARROW}</a>`
+}
+
+function renderMore(name: string, note: string, html: string, attrs = ""): string {
+  return `<details class="cl-more"${attrs}>
+  <summary><span class="cl-more-name">${name}</span><span class="cl-more-note">${note}</span></summary>
+  <div class="cl-notes">${html}</div>
 </details>`
 }
 
+function renderAssets(release: Release): string {
+  if (release.assets.length === 0 && !release.commitSha && !release.assetsNoteHtml) return ""
+  const rows = release.assets.map(asset => {
+    const name = Bun.escapeHTML(asset.name)
+    const file = asset.downloadUrl
+      ? `<a href="${Bun.escapeHTML(asset.downloadUrl)}" target="_blank" rel="noopener">${name}</a>`
+      : name
+    const note = asset.note ? ` <span class="cl-asset-note">${Bun.escapeHTML(asset.note)}</span>` : ""
+    return `<li><span class="cl-asset-name">${file}${note}</span><code class="cl-asset-sha" title="SHA-256">${asset.sha256}</code></li>`
+  }).join("\n")
+  const list = rows ? `<ul class="cl-asset-list">\n${rows}\n</ul>` : ""
+  const built = [
+    release.commitSha ? `built from <a href="${REPO_URL}/commit/${release.commitSha}" target="_blank" rel="noopener">${release.commitSha.slice(0, 12)}</a>` : "",
+    release.workflowUrl ? outLink(release.workflowUrl, "workflow run") : "",
+  ].filter(Boolean).join(" · ")
+  const systems = [...new Set(release.platforms.map(p => p.split(" ")[0]))].join(" · ")
+  return renderMore("downloads and checksums", systems, `${list}${built ? `<p>${built}</p>` : ""}${release.assetsNoteHtml}`, ' data-kind="files"')
+}
+
+/** Everything the archived notes say, folded up. Open when there is nothing else to show. */
+function renderNotes(release: Release, open: boolean): string {
+  const sections = splitSections(tidyNotes(release.bodyHtml))
+  const changes = sections.filter(s => s.kind === "changes")
+  const [preface, ...listed] = changes
+  const lead = release.leadHtml && !open ? `<p>${tidyNotes(release.leadHtml)}</p>` : ""
+  const all = [lead, ...listed.map(s => s.html), preface!.html].map(html => html.trim()).filter(Boolean).join("\n")
+  const rest = sections.filter(s => s.kind !== "changes")
+    .sort((a, b) => SECTION_ORDER.indexOf(a.kind) - SECTION_ORDER.indexOf(b.kind))
+    .map(s => renderMore(s.title, s.count > 1 ? String(s.count) : "", s.html.trim(), ` data-kind="${s.kind}"`))
+  const everything = all ? renderMore("all changes", "", all, open ? " open" : "") : ""
+  return [...(open ? [everything, ...rest] : [...rest, everything]), renderAssets(release)].filter(Boolean).join("\n")
+}
+
+function inline(markdown: string): string {
+  return renderMarkdown(markdown).replace(/^<p>|<\/p>$/g, "")
+}
+
+function renderHighlight(item: Highlight): string {
+  const links = [
+    item.link ? outLink(item.link.href, Bun.escapeHTML(item.link.label)) : "",
+    item.refs ? `<span class="cl-refs">${item.refs.map(n => issueLink(String(n))).join(" ")}</span>` : "",
+  ].filter(Boolean).join(" ")
+  const code = item.blood ? renderCodeBlock(item.blood, "blood") : item.sh ? renderCommand(item.sh) : ""
+  return `<div class="cl-feature">
+  <div><h3>${inline(item.title)}</h3><p>${inline(item.text)}</p>${links ? `<p class="cl-feature-links">${links}</p>` : ""}</div>
+  ${code}
+</div>`
+}
+
+function renderHighlights(items: Highlight[]): string {
+  const shown = items.filter(i => i.blood || i.sh).map(renderHighlight)
+  const brief = items.filter(i => !i.blood && !i.sh).map(renderHighlight)
+  return shown.join("\n") + (brief.length ? `\n<div class="cl-briefs">${brief.join("\n")}</div>` : "")
+}
+
 function renderRelease(release: Release, isLatest: boolean, prevTag: string | null): string {
-  const tagEsc = Bun.escapeHTML(release.tag)
-  const releaseUrl = `${REPO_URL}/releases/tag/${encodeURIComponent(release.tag)}`
-  const links: string[] = [
-    `<a href="${releaseUrl}" target="_blank" rel="noopener">release${OUT_ARROW}</a>`,
-  ]
-  if (prevTag) {
-    links.push(
-      `<a href="${REPO_URL}/compare/${encodeURIComponent(prevTag)}...${encodeURIComponent(release.tag)}" target="_blank" rel="noopener">compare${OUT_ARROW}</a>`,
-    )
-  }
-  if (release.hasChecksums) {
-    links.push(
-      `<a href="${REPO_URL}/releases/download/${encodeURIComponent(release.tag)}/SHA256SUMS.txt" target="_blank" rel="noopener">checksums${OUT_ARROW}</a>`,
-    )
-  }
-
-  const commitHtml = release.commitSha
-    ? `<p class="cl-commit">commit <a href="${REPO_URL}/commit/${Bun.escapeHTML(release.commitSha)}" target="_blank" rel="noopener">${Bun.escapeHTML(release.commitSha.slice(0, 7))}</a></p>`
+  const tag = Bun.escapeHTML(release.tag)
+  const picked = highlights[release.tag]
+  const when = picked
+    ? `<time datetime="${picked.date}">${new Date(picked.date).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" })}</time>`
     : ""
-  const platformsHtml = release.platforms.length
-    ? `<p class="cl-platforms">${release.platforms.map(p => Bun.escapeHTML(p)).join(" · ")}</p>`
-    : ""
-  const badges: string[] = []
-  if (isLatest) badges.push('<span class="cl-stamp">latest</span>')
-  if (release.hasBreaking) badges.push('<span class="cl-flag">breaking</span>')
+  const flag = release.hasBreaking ? '<span class="cl-flag">breaking</span>' : ""
+  const links = [
+    outLink(`${REPO_URL}/releases/tag/${encodeURIComponent(release.tag)}`, "release"),
+    prevTag ? outLink(`${REPO_URL}/compare/${encodeURIComponent(prevTag)}...${encodeURIComponent(release.tag)}`, "compare") : "",
+  ].filter(Boolean).join(" ")
+  const lead = picked ? inline(picked.lead) : release.leadHtml
 
-  return `<article id="${tagEsc}" class="cl-release" aria-labelledby="h-${tagEsc}">
+  return `<article id="${tag}" class="cl-band cl-release" aria-labelledby="h-${tag}">
   <header class="cl-rail">
-    <div class="cl-rail-inner">
-      <div class="cl-ver-row">
-        <h2 id="h-${tagEsc}" class="cl-ver"><a href="#${tagEsc}">${tagEsc}</a></h2>
-        ${badges.join("")}
-      </div>
-      ${commitHtml}
-      ${platformsHtml}
-      <nav class="cl-links" aria-label="${tagEsc} links">
-        ${links.join("\n        ")}
-      </nav>
-    </div>
+    <h2 id="h-${tag}"><a href="#${tag}">${tag}</a>${isLatest ? ' <span class="bs-stamp">latest</span>' : ""}</h2>
+    ${when || flag ? `<p class="cl-when">${[when, flag].filter(Boolean).join(" ")}</p>` : ""}
+    <p class="cl-away">${links}</p>
   </header>
   <div class="cl-body">
-    ${release.leadHtml ? `<p class="cl-lead">${release.leadHtml}</p>` : ""}
-    ${release.bodyHtml}
-    ${renderAssets(release)}
+    ${lead ? `<p class="cl-lead">${lead}</p>` : ""}
+    ${picked ? renderHighlights(picked.items) : ""}
+    <div class="cl-mores">
+${renderNotes(release, !picked)}
+    </div>
   </div>
 </article>`
 }
@@ -478,18 +580,21 @@ function renderRelease(release: Release, isLatest: boolean, prevTag: string | nu
 /** Render the standalone static /changelog HTML page (zero inline scripts or event handlers). */
 export function renderChangelogPage(
   releases: Release[],
-  opts: { cssHref: string; jsHref: string },
+  opts: { homeCssHref: string; cssHref: string; jsHref: string },
 ): string {
   if (releases.length === 0) throw new Error("Cannot render changelog with zero releases")
-  const latest = releases[0]!
-  const countLabel = `${releases.length} ${releases.length === 1 ? "release" : "releases"}`
-  const description = `Release notes, breaking changes, and SHA-256 checksums for the Blood compiler. Latest release: ${latest.tag}.`
-  const jumpLinks = releases
-    .map((r, i) => `<a href="#${Bun.escapeHTML(r.tag)}"${i === 0 ? ' data-latest=""' : ""}>${Bun.escapeHTML(r.tag)}</a>`)
-    .join("")
+  const latest = Bun.escapeHTML(releases[0]!.tag)
+  const description = `What changed in each release of Blood, with upgrade notes and SHA-256 checksums. The latest release is ${latest}.`
+  const versions = releases
+    .map(r => `<a href="#${Bun.escapeHTML(r.tag)}">${Bun.escapeHTML(r.tag)}</a>`)
+    .join(" ")
   const articles = releases
     .map((r, i) => renderRelease(r, i === 0, releases[i + 1]?.tag ?? null))
     .join("\n")
+  const stampInk = STAMP_CUTS.map((seed, i) => `<filter id="bs-stamp-ink${i ? `-${i + 1}` : ""}" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="${seed}" result="n"/>
+      <feDisplacementMap in="SourceGraphic" in2="n" scale="3.4" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>`).join("\n    ")
 
   return `<!doctype html>
 <html lang="en">
@@ -497,7 +602,7 @@ export function renderChangelogPage(
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Changelog - Blood</title>
-<meta name="description" content="${Bun.escapeHTML(description)}">
+<meta name="description" content="${description}">
 <meta name="theme-color" content="#090909">
 <link rel="canonical" href="${SITE_URL}/changelog">
 <link rel="alternate" type="text/plain" href="./llms.txt">
@@ -505,7 +610,7 @@ export function renderChangelogPage(
 <meta property="og:site_name" content="Blood">
 <meta property="og:url" content="${SITE_URL}/changelog">
 <meta property="og:title" content="Changelog - Blood">
-<meta property="og:description" content="${Bun.escapeHTML(description)}">
+<meta property="og:description" content="${description}">
 <meta property="og:image" content="${SITE_URL}/card.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
@@ -517,86 +622,64 @@ export function renderChangelogPage(
 <link rel="preload" href="./fonts/openmono-brand-700.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="./fonts/openmono-cond-500.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="./fonts/anton.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="${Bun.escapeHTML(opts.homeCssHref)}">
 <link rel="stylesheet" href="${Bun.escapeHTML(opts.cssHref)}">
 </head>
 <body>
-<div class="cl-root">
-  <svg width="0" height="0" class="cl-ink-defs" aria-hidden="true">
+<div class="blood-root">
+  <svg width="0" height="0" class="bs-ink-defs" aria-hidden="true">
     <filter id="bs-ink" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB">
       <feTurbulence type="fractalNoise" baseFrequency="0.025 0.0325" numOctaves="2" seed="3" result="n"/>
       <feDisplacementMap in="SourceGraphic" in2="n" scale="1.9" xChannelSelector="R" yChannelSelector="G"/>
     </filter>
-    <filter id="bs-stamp-ink" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
-      <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="7" result="n"/>
-      <feDisplacementMap in="SourceGraphic" in2="n" scale="3.4" xChannelSelector="R" yChannelSelector="G"/>
-    </filter>
+    ${stampInk}
   </svg>
-  <div class="cl-ink-grain" aria-hidden="true"></div>
-  <div class="cl-ink-grain cl-ink-paper" aria-hidden="true"></div>
+  <div class="bs-ink-grain" aria-hidden="true"></div>
+  <div class="bs-ink-grain bs-ink-paper" aria-hidden="true"></div>
 
-  <div class="cl-sheet">
+  <div class="blood-sheet bs-full rd-page">
     <main class="cl-main">
-      <header class="cl-hero">
-        <div class="cl-lockup-bar">
-          <a class="cl-lockup" href="./" aria-label="Back to Blood" title="blood-lang.org">
-            <svg class="cl-lockup-drop" viewBox="${DROP_BOX}" fill="currentColor" aria-hidden="true">
+      <header>
+        <div class="bs-lockup-bar">
+          <a class="bs-lockup" href="./" aria-label="Back to Blood" title="blood-lang.org" style="--bs-lockup-caps:${LOCKUP_CAPS.toFixed(3)}">
+            <svg class="bs-lockup-drop" viewBox="${DROP_BOX}" fill="currentColor" aria-hidden="true">
               <path d="${DROP_PATH}"/>
             </svg>
-            <svg class="cl-lockup-word" viewBox="${ANTON_LEFT} 0 ${ANTON_WIDTH} ${ANTON_CAP}" preserveAspectRatio="none" aria-hidden="true">
+            <svg class="bs-lockup-word" viewBox="${ANTON_LEFT} 0 ${ANTON_WIDTH} ${ANTON_CAP}" style="aspect-ratio:${ANTON_WIDTH} / ${ANTON_CAP}" preserveAspectRatio="none" aria-hidden="true">
               <text x="0" y="${ANTON_CAP}" textLength="${ANTON_ADV}" lengthAdjust="spacingAndGlyphs" font-size="404" fill="currentColor">BLOOD</text>
             </svg>
           </a>
-          <nav class="cl-folio" aria-label="Site">
+          <nav class="bs-folio" aria-label="Site">
             <a href="./">home</a>
-            <a href="${REPO_URL}" target="_blank" rel="noopener">github${OUT_ARROW}</a>
-            <a href="${DISCORD_URL}" target="_blank" rel="noopener">discord${OUT_ARROW}</a>
+            ${outLink(REPO_URL, "github")}
+            ${outLink(DISCORD_URL, "discord")}
             <a href="./llms.txt">llms.txt</a>
           </nav>
         </div>
-
-        <div class="cl-masthead">
-          <div class="cl-title-row">
+        <div class="cl-band">
+          <div class="cl-rail">
             <h1>changelog</h1>
-            <p class="cl-meta-line"><span>${Bun.escapeHTML(countLabel)}</span><span>latest <a href="#${Bun.escapeHTML(latest.tag)}">${Bun.escapeHTML(latest.tag)}</a></span></p>
+            <p>what changed in each release.</p>
           </div>
-          <p class="cl-intro">
-            Compiler releases, breaking changes, and SHA-256 checksums.
-            <span class="cl-intro-sub">Every entry is generated directly from the archived release notes in <a href="${REPO_URL}/tree/HEAD/releases" target="_blank" rel="noopener">releases/</a>.</span>
-          </p>
-          <p class="cl-warning">
-            <strong>early pre-alpha.</strong> no backward compatibility before 1.0. cryptography and TLS are unaudited; do not use them in production.
-          </p>
-
-          <div class="cl-update">
-            <div class="cl-cmd-box">
-              <span class="cl-prompt" aria-hidden="true">$</span>
-              <code class="cl-cmd">blood update</code>
-              <button type="button" class="cl-copy" data-copy="blood update" aria-label="Copy blood update command">copy</button>
-            </div>
-            <div class="cl-update-links">
-              <a href="${REPO_URL}#readme" target="_blank" rel="noopener">install guide${OUT_ARROW}</a>
-              <a href="${REPO_URL}/releases" target="_blank" rel="noopener">all GitHub releases${OUT_ARROW}</a>
-            </div>
+          <div class="cl-body">
+            <p class="cl-get">get the latest release, <a href="#${latest}">${latest}</a>.</p>
+            ${renderCommand("blood update")}
+            <p class="cl-away">${outLink(`${REPO_URL}#readme`, "install Blood")} ${outLink(`${REPO_URL}/releases`, "releases on GitHub")}</p>
+            <p class="cl-warning"><strong>early pre-alpha.</strong> any release before 1.0 can break your code. cryptography and TLS are unaudited. do not use them in production.</p>
+            <nav class="cl-versions" aria-label="Versions">${versions}</nav>
           </div>
-
-          <nav class="cl-jump" aria-label="Jump to version">
-            <span class="cl-jump-label">versions</span>
-            <div class="cl-jump-list">${jumpLinks}</div>
-          </nav>
         </div>
       </header>
 
-      <section class="cl-releases" aria-label="Releases">
+      <section aria-label="Releases">
         ${articles}
       </section>
     </main>
 
-    <footer class="cl-footer">
-      <div class="cl-copyright">
-        <a class="cl-sig-link" href="https://anoma.ly" aria-label="Anomaly">
-          <span class="cl-sig-mark" aria-hidden="true"></span>
-        </a>
-        <p class="cl-colophon">
+    <footer class="bs-footer">
+      <div class="bs-copyright">
+        <a class="bs-sig-link" href="https://anoma.ly" aria-label="Anomaly"><span class="bs-sig-mark" aria-hidden="true"></span></a>
+        <p class="bs-colophon">
           ©2026 <a href="https://anoma.ly">anomaly</a> · <a href="./">home</a> · <a href="${REPO_URL}" target="_blank" rel="noopener">github</a> · <a href="${DISCORD_URL}" target="_blank" rel="noopener">discord</a> · <a href="./llms.txt">llms.txt</a>
         </p>
       </div>

@@ -8,12 +8,16 @@ import {
   parseRelease,
   renderChangelogPage,
   renderMarkdown,
+  renderCommand,
   safeHref,
+  tidyNotes,
 } from "./changelog"
+import { highlights } from "./highlights"
 import worker from "./worker"
 
 const RELEASES_DIR = resolve(import.meta.dir, "../releases")
 const DIST_ASSETS = resolve(import.meta.dir, "./dist/assets")
+const HREFS = { homeCssHref: "./Home.css", cssHref: "./changelog.css", jsHref: "./changelog.js" }
 
 describe("semver sorting", () => {
   test("orders releases descending with stable ahead of prerelease and build metadata", () => {
@@ -70,7 +74,7 @@ describe("loadReleases", () => {
 
       const releases = await loadReleases(dir)
       expect(releases.map(r => r.tag)).toEqual(["v0.0.10", "v0.0.2"])
-      const html = renderChangelogPage(releases, { cssHref: "./changelog.css", jsHref: "./changelog.js" })
+      const html = renderChangelogPage(releases, HREFS)
       expect(html).not.toContain("UNRELEASED_SECRET")
       expect(html).not.toContain("PRIVATE_SECRET")
     } finally {
@@ -92,7 +96,6 @@ describe("loadReleases", () => {
 
     const v21 = releases.find(r => r.tag === "v0.0.21")!
     expect(v21.hasBreaking).toBe(true)
-    expect(v21.hasChecksums).toBe(true)
     expect(v21.platforms).toEqual(["macOS arm64", "Linux x86-64", "Linux arm64", "Windows x86-64"])
     expect(v21.assets.length).toBe(8)
     expect(v21.commitSha).toBe("37743b769c9addf5c6ed0357caede6d6e8979992")
@@ -221,7 +224,7 @@ describe("markdown safety and rendering", () => {
     expect(html).toContain('<a href="https://example.com/" title="title"')
     expect(html).toContain("<table><thead><tr><th align=\"left\">col</th><th align=\"right\">val</th></tr></thead>")
     expect(html).toContain("<ul><li>outer<ul><li>inner</li></ul>")
-    expect(html).toContain('<pre class="cl-code"><code data-lang="sh">')
+    expect(html).toContain(renderCommand("echo hi"))
 
     const t0 = performance.now()
     renderMarkdown("*a ".repeat(5000))
@@ -352,7 +355,7 @@ describe("markdown safety and rendering", () => {
         "Source-only tag.",
       ].join("\n"),
     )
-    const page = renderChangelogPage([noAssets], { cssHref: "./changelog.css", jsHref: "./changelog.js" })
+    const page = renderChangelogPage([noAssets], HREFS)
     expect(page).toContain("https://github.com/anomalyco/blood/actions/runs/42")
     expect(page).toContain("Source-only tag.")
     expect(page).not.toContain('class="cl-asset-list"')
@@ -411,12 +414,149 @@ describe("markdown safety and rendering", () => {
     )
     expect(escapedClose.bodyHtml).toBe("<p>Body.</p>")
 
-    const page = renderChangelogPage([setext, plusList], { cssHref: "./changelog.css", jsHref: "./changelog.js" })
+    const page = renderChangelogPage([setext, plusList], HREFS)
     expect(page).toContain('<span class="cl-flag">breaking</span>')
     expect(page).not.toContain('class="cl-lead"')
   })
 })
 
+describe("release notes at a glance", () => {
+  // Text as a reader sees it, without the marks that tidyNotes swaps for chips and bullets.
+  const words = (html: string) => html.replace(/<[^>]*>/g, " ").replace(/[\s();:,.]+/g, " ").trim()
+  const hrefs = (html: string) => [...html.matchAll(/href="([^"]*)"/g)].map(m => m[1]!).sort()
+
+  test("turns PR lists into chips and long labeled items into bullets", () => {
+    const { bodyHtml } = parseRelease("v0.0.99", [
+      "# Blood 0.0.99",
+      "",
+      "- **Cache (#1, #2):** moved.",
+      "- **Tools:** one `a; b` (#3); two (x; y); three &amp; four; five.",
+      "- **Pair:** one; two (#4, for `dev`).",
+    ].join("\n"))
+    const html = tidyNotes(bodyHtml)
+    expect(html).toMatch(/<strong>Cache: <span class="cl-refs"><a [^>]*>#1<\/a> <a [^>]*>#2<\/a><\/span><\/strong> moved\./)
+    expect(html).toMatch(/<strong>Tools:<\/strong><ul><li>one <code>a; b<\/code> <span class="cl-refs"><a [^>]*>#3<\/a><\/span><\/li><li>two \(x; y\)<\/li><li>three &amp; four<\/li><li>five<\/li><\/ul>/)
+    expect(html).toMatch(/<strong>Pair:<\/strong> one; two \(<a [^>]*>#4<\/a>, for <code>dev<\/code>\)\./)
+  })
+
+  test("keeps every word and link of the archived notes on the page", async () => {
+    for (const release of await loadReleases(RELEASES_DIR)) {
+      const page = renderChangelogPage([release], HREFS)
+      const tidy = tidyNotes(release.bodyHtml)
+      expect(words(tidy)).toBe(words(release.bodyHtml))
+      expect(hrefs(tidy)).toEqual(hrefs(release.bodyHtml))
+      // The word "note" goes when a known issues callout becomes a row of its own.
+      const shown = words(page)
+      const blocks = tidy.match(/<(?:li|p(?! class="cl-callout-label")|pre)\b[^>]*>(?:(?!<\/?(?:li|p|pre|ul|ol)\b)[\s\S])+/g)!
+      for (const block of blocks) expect(shown).toContain(words(block))
+      expect(page).toContain(release.leadHtml)
+      for (const asset of release.assets) {
+        expect(page).toContain(asset.sha256)
+        expect(page).toContain(asset.downloadUrl!)
+      }
+      expect(page).toContain(release.workflowUrl ?? release.commitSha!)
+    }
+  })
+
+  test("leads with the highlights and folds the notes, or opens them when there are none", async () => {
+    const notes = "\n\nLead.\n\n> [!WARNING]\n> Careful.\n\n## Highlights\n\n- a\n\n## Breaking changes\n\n- b\n- c\n\n## Upgrade\n\n```sh\nblood update\n```\n\n> [!NOTE]\n> **Known issues (fixing soon):**\n> - d\n> - e\n"
+    const summaries = (html: string) => [...html.matchAll(/<details class="cl-more"([^>]*)>\s*<summary><span class="cl-more-name">([^<]*)<\/span><span class="cl-more-note">([^<]*)/g)]
+      .map(([, attrs, name, note]) => [name, note, attrs!.includes("open")])
+    const picked = renderChangelogPage([parseRelease("v0.0.23", "# Blood 0.0.23" + notes)], HREFS)
+    expect(picked).toContain('<time datetime="2026-12-25">Dec 25, 2026</time>')
+    expect(picked).toContain("<h3>breakpoints in VS Code</h3>")
+    expect(summaries(picked)).toEqual([
+      ["Breaking changes", "2", false], ["Upgrade", "", false], ["Known issues (fixing soon)", "2", false], ["all changes", "", false],
+    ])
+
+    const unknown = renderChangelogPage([parseRelease("v9.9.9", "# Blood 9.9.9" + notes)], HREFS)
+    expect(unknown).toContain('<p class="cl-lead">Lead.</p>')
+    expect(unknown).not.toContain("cl-feature")
+    expect(unknown).not.toContain("<time")
+    expect(summaries(unknown)[0]).toEqual(["all changes", "", true])
+  })
+
+  test("shows highlights only for releases with published notes", async () => {
+    const releases = await loadReleases(RELEASES_DIR)
+    const html = await Bun.file(join(DIST_ASSETS, "changelog.html")).text()
+    for (const [tag, { date, items }] of Object.entries(highlights)) {
+      expect(tag).toMatch(/^v\d+\.\d+\.\d+$/)
+      expect(new Date(date).toISOString()).toStartWith(date)
+      expect(items.length).toBeGreaterThan(0)
+      expect(html.includes(`<time datetime="${date}">`)).toBe(releases.some(r => highlights[r.tag]?.date === date))
+      expect(html.includes(`id="${tag}"`)).toBe(releases.some(r => r.tag === tag))
+      for (const item of items) for (const line of (item.blood ?? item.sh ?? "").split("\n")) expect(line.length).toBeLessThan(53)
+    }
+  })
+})
+
+describe("the homepage's copy control", () => {
+  test("has the homepage's markup", async () => {
+    const home = await Bun.file(join(DIST_ASSETS, "index.html")).text()
+    const shape = (html: string) => html
+      .replace(/aria-label="[^"]*"/, "aria-label")
+      .replace(/(<span class="start-lines">)[\s\S]*?(<\/span><span class="bs-copy">)/, "$1$2")
+    const buttons = home.match(/<button type="button" class="bs-command start-command"[\s\S]*?<\/button>/g)!
+    expect(buttons.length).toBe(2)
+    const ours = /<button[\s\S]*<\/button>/.exec(renderCommand("blood update"))![0]
+    for (const button of buttons) expect(shape(ours)).toBe(shape(button))
+    expect(ours).toContain('\n<span class="start-line">blood update</span>')
+    expect(home).toContain('\n<span class="start-line">blood new hello')
+    expect(renderCommand("blood rewrite --to 1").replace(/<[^>]*>/g, "")).toContain("blood rewrite --to 1")
+    expect(renderCommand("a && b\nc")).toContain('aria-label="Copy the terminal commands"')
+    expect(renderCommand("a && b\nc")).toContain('\n<span class="start-line">a &amp;&amp; b</span>\n<span class="start-line">c</span>')
+  })
+
+  test("has the homepage's timing, tilts and stylesheet", async () => {
+    const ui = await Bun.file(join(import.meta.dir, "vendor/landing-base/src/landing/bloodUi.tsx")).text()
+    const ours = await Bun.file(join(import.meta.dir, "changelog.js")).text()
+    for (const name of [/COPIED_MS = (\d+)/, /STAMP_TILTS = (\[[^\]]*\])/]) expect(name.exec(ours)![1]).toBe(name.exec(ui)![1]!)
+    const index = await Bun.file(join(DIST_ASSETS, "index.html")).text()
+    const page = await Bun.file(join(DIST_ASSETS, "changelog.html")).text()
+    const sheet = /href="(\.\/Home\.css\?v=[^"]+)"/
+    expect(sheet.exec(page)![1]).toBe(sheet.exec(index)![1]!)
+  })
+
+  test("copies every line, then stamps COPIED until the timer clears it", async () => {
+    const script = await Bun.file(join(DIST_ASSETS, "changelog.js")).text()
+    const attrs = new Set<string>()
+    let stamp: any = null
+    let click = async () => {}
+    let clear = () => {}
+    const copied: string[] = []
+    const hint = {
+      toggleAttribute: (name: string, on: boolean) => { on ? attrs.add(name) : attrs.delete(name) },
+      querySelector: () => stamp && { remove: () => { stamp = null } },
+      append: (el: unknown) => { stamp = el },
+    }
+    const button = {
+      querySelector: () => hint,
+      querySelectorAll: () => [{ textContent: "blood pkg update" }, { textContent: "blood test" }],
+      addEventListener: (_: string, fn: () => Promise<void>) => { click = fn },
+    }
+    const document = {
+      querySelectorAll: () => [button],
+      createElement: () => ({ style: { setProperty(name: string, value: string) { this[name] = value } } as any, role: "", setAttribute(_: string, value: string) { this.role = value } }),
+      documentElement: { dataset: {} },
+      addEventListener() {},
+    }
+    const navigator = { clipboard: { writeText: async (text: string) => { copied.push(text) } } }
+    const timeout = (fn: (n: number) => void, ms: number, arg: number) => { expect(ms).toBe(1380); clear = () => fn(arg); return 1 }
+    new Function("document", "navigator", "setTimeout", "clearTimeout", script)(document, navigator, timeout, () => {})
+
+    await click()
+    expect(copied).toEqual(["blood pkg update\nblood test"])
+    expect([...attrs].sort()).toEqual(["data-copied", "data-odd"])
+    expect(stamp).toMatchObject({ className: "bs-stamp bs-copied", textContent: "COPIED", role: "status" })
+    expect(stamp.style["--bs-tilt"]).toBe("1.5deg")
+    await click()
+    expect([...attrs]).toEqual(["data-copied"])
+    expect(stamp.style["--bs-tilt"]).toBe("-1.3deg")
+    clear()
+    expect(attrs.size).toBe(0)
+    expect(stamp).toBeNull()
+  })
+})
 describe("built output and CSP compliance", () => {
   test("changelog.html renders every release with no inline scripts or event handlers", async () => {
     const releases = await loadReleases(RELEASES_DIR)
@@ -426,7 +566,7 @@ describe("built output and CSP compliance", () => {
       expect(html).toContain(`id="${r.tag}"`)
       expect(html).toContain(`href="https://github.com/anomalyco/blood/releases/tag/${r.tag}"`)
     }
-    expect(html).toContain('<span class="cl-stamp">latest</span>')
+    expect(html.match(/<span class="bs-stamp">latest<\/span>/g)).toHaveLength(1)
     expect(html).toContain("blood update")
 
     // Every <script> tag must be an external src with an empty body (matches worker.ts CSP).
