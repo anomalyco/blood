@@ -101,23 +101,39 @@ needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     cuts.edge()?
 }
 
-priv fn write_segment(path: str, start: u64, raw: [u8], mut cuts: Cuts)
-needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+/// Open `path` as a verified single-link regular segment and trim any uncommitted tail past
+/// `start`. Every `IoError` after opening is attributed to `path`.
+priv fn open_segment(path: str, start: u64, mut cuts: Cuts)
+-> std.os.Fd needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     if shared_linked_pack_stat(path)? is .Some(expected) {
         detach_shared_pack_at(path, expected, cuts.mode)?
     }
     let .Some((fd, fd_stat)) =
         open_regular_stat(path, .ReadWriteCreateNoFollow, .None, .Normalize)?
         else { fail DiskFault.Corrupt }
-    defer std.sys.close_quiet(move fd)
-    verify_single_link_pack(path, fd_stat)?
-    try {
-        let size = std.sys.Fs.size(fd)?
-        if size < start { fail DiskFault.Corrupt }
-        if size != start {
-            std.sys.Fs.truncate(fd, start)?
-            cuts.edge()?
+    {
+        errdefer std.sys.close_quiet(move fd)
+        verify_single_link_pack(path, fd_stat)?
+        try {
+            let size = std.sys.Fs.size(fd)?
+            if size < start { fail DiskFault.Corrupt }
+            if size != start {
+                std.sys.Fs.truncate(fd, start)?
+                cuts.edge()?
+            }
+        } catch {
+            std.sys.IoError { kind, path: ep } => fail std.sys.io(kind, ep).with_path(path)
+            _ => ?
         }
+    }
+    move fd
+}
+
+priv fn write_segment(path: str, start: u64, raw: [u8], mut cuts: Cuts)
+needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let fd = open_segment(path, start, mut cuts)?
+    defer std.sys.close_quiet(move fd)
+    try {
         // `ReadWriteCreateNoFollow` has no `O_APPEND`: write at `start` explicitly.
         let _ = std.sys.Fs.write_at(fd, start, raw)?
         cuts.edge()?
@@ -138,14 +154,10 @@ needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     replace_durable("$dir/HEAD", raw.view_of(), mut cuts)?
 }
 
-pub struct Publication { next: Anchor, frame: Frame, raw: Vec<u8>, data: Vec<u8> }
+priv struct Publication { next: Anchor, frame: Frame, raw: Vec<u8> }
 
-pub fn publication(store: Store, prior: Option<Anchor>, history_len: u64, extent: u64, journal: u64) -> Publication fails { DiskFault } {
-    finish_publication(store, prior, history_len, journal, pack_objects(store.pages, extent)?)?
-}
-
-fn finish_publication(store: Store, prior: Option<Anchor>, history_len: u64, journal: u64, move staged: Staging) -> Publication fails { DiskFault } {
-    let frame = make_frame(store, prior, history_len, move staged.directory, staged.data.len())?
+priv fn finish_publication(store: Store, prior: Option<Anchor>, history_len: u64, journal: u64, move directory: Vec<Block>, size: u64) -> Publication fails { DiskFault } {
+    let frame = make_frame(store, prior, history_len, move directory, size)?
     validate_frame(frame, prior, store)?
     let raw = wal_frame(frame)
     if raw.len() > MAX_FRAME + 40 { fail DiskFault.Limit }
@@ -153,7 +165,47 @@ fn finish_publication(store: Store, prior: Option<Anchor>, history_len: u64, jou
         format: layout(prior), fence: frame.fence, serial: frame.serial,
         journal: journal + raw.len(), extent: frame.end, checksum: wal_address(raw)
     }
-    Publication { next, frame, raw, data: move staged.data }
+    Publication { next, frame, raw }
+}
+
+priv fn stream_objects_into(
+    fd: std.os.Fd, store: Store, prior: Option<Anchor>, history_len: u64,
+    extent: u64, journal: u64, addresses: Vec<blood_core.ContentDigest>,
+) -> Publication needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let sink = pack_sink_new(extent)
+    errdefer {
+        // Drop uncommitted bytes when packing or frame validation fails before `cuts.edge()`,
+        // while leaving post-write crash cuts intact for recovery tests.
+        if sink.touched { let _ = try std.sys.Fs.truncate(fd, extent) }
+    }
+    let directory = stream_pack_sorted(mut sink, fd, store.pages, addresses)?
+    pack_sink_flush(mut sink, fd)?
+    finish_publication(store, prior, history_len, journal, move directory, sink.written - extent)?
+}
+
+/// Stream `addresses` straight into `path` at `extent` through `PackSink` and validate the
+/// resulting WAL frame without buffering the whole object segment in memory.
+priv fn stream_publication(
+    path: str, store: Store, prior: Option<Anchor>, history_len: u64,
+    extent: u64, journal: u64, addresses: Vec<blood_core.ContentDigest>, mut cuts: Cuts,
+) -> Publication needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if addresses.len() == 0 {
+        let batch = finish_publication(store, prior, history_len, journal, [], 0)?
+        write_segment(path, extent, [], mut cuts)?
+        return batch
+    }
+    let fd = open_segment(path, extent, mut cuts)?
+    defer std.sys.close_quiet(move fd)
+    try {
+        let batch = stream_objects_into(fd, store, prior, history_len, extent, journal, addresses)?
+        cuts.edge()?
+        std.sys.Fs.sync(fd, cuts.mode)?
+        cuts.edge()?
+        batch
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail std.sys.io(kind, ep).with_path(path)
+        _ => ?
+    }
 }
 
 /// Optional uncertainty protocol. Keep this ticket independently of the
@@ -418,9 +470,9 @@ priv fn install_with(
         detach_shared_backing(dir, mut detached)?
     }
     let excluded: Vec<blood_core.ContentDigest> = []
-    let batch = if !mounted && skip == 0 { publication(store, prior, history_len, extent, journal)? }
-        else { finish_publication(store, prior, history_len, journal, pack_overlay(store, skip, extent, mut excluded)?)? }
-    write_segment(part_path(dir, batch.next.format, "objects"), extent, batch.data, mut cuts)?
+    let addresses = if !mounted && skip == 0 { ordered_addresses(store.pages.staged()) }
+        else { overlay_addresses(store, skip, mut excluded)? }
+    let batch = stream_publication(part_path(dir, layout(prior), "objects"), store, prior, history_len, extent, journal, addresses, mut cuts)?
     write_segment(part_path(dir, batch.next.format, "journal"), journal, batch.raw, mut cuts)?
     if prior is .None { sync_directory(dir, mut cuts)? }
     replace_anchor(dir, batch.next, mut cuts)?

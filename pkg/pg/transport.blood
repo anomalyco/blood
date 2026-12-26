@@ -294,6 +294,33 @@ priv fn map_tls_err(err: tls.Error) -> Error {
     Error.Tls(std.text.show(err))
 }
 
+priv fn collect_ready_flags(events: [std.sys.PollEvent]) -> ReadyFlags {
+    let r = false
+    let w = false
+    let h = false
+    let e = false
+    for i in 0..events.len() {
+        let ev: std.sys.PollEvent = events[i]
+        if ev.readable { r = true }
+        if ev.writable { w = true }
+        if ev.hangup { h = true }
+        if ev.error { e = true }
+    }
+    ReadyFlags { readable: r, writable: w, hangup: h, error: e }
+}
+
+/// Fails immediately when a write-only wait wakes with hangup or error and no
+/// writability (such as Windows `WSAPoll` or a custom `Poll`), preventing a
+/// spin on repeated `WouldBlock` sends. Writable wakeups still retry `send`
+/// so the socket's own error or progress surfaces; read-interested waits still
+/// return so `recv` can observe EOF or buffered data.
+priv fn check_write_only_ready(want: std.sys.Interest, flags: ReadyFlags) fails { Error } {
+    if want.contains(.Writable) && !want.contains(.Readable) && !flags.writable && (flags.hangup || flags.error) {
+        let code = if flags.error { std.os.EIO } else { std.os.EPIPE }
+        fail Error.Io(std.text.show(std.sys.io_of(code, "poll")))
+    }
+}
+
 priv fn poll_wait_flags_synced(
     mut poll: std.sys.Poller,
     mut events: Vec<std.sys.PollEvent>,
@@ -301,19 +328,9 @@ priv fn poll_wait_flags_synced(
     while true {
         // `Poll.wait` returns `Ok(0)` on `EINTR` or cancel; `poll_wait_once` fails on cancel.
         if poll_wait_once(mut poll, mut events, .None)? == 0 { continue }
-        let r = false
-        let w = false
-        let h = false
-        let e = false
-        for i in 0..events.len() {
-            let ev: std.sys.PollEvent = events[i]
-            if ev.readable { r = true }
-            if ev.writable { w = true }
-            if ev.hangup { h = true }
-            if ev.error { e = true }
-        }
-        if r || w || h || e {
-            return ReadyFlags { readable: r, writable: w, hangup: h, error: e }
+        let flags = collect_ready_flags(events.view_of())
+        if flags.readable || flags.writable || flags.hangup || flags.error {
+            return flags
         }
     }
     ReadyFlags { readable: false, writable: false, hangup: false, error: false }
@@ -352,12 +369,14 @@ priv fn opt_poll_wait_flags(
 }
 
 priv fn poll_wait_ready(fd: std.os.BorrowedFd, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, want: std.sys.Interest) needs { std.sys.Poll } fails { Error } {
-    let _ = poll_wait_flags(fd, mut poll, mut events, want)?
+    let flags = poll_wait_flags(fd, mut poll, mut events, want)?
+    check_write_only_ready(want, flags)?
 }
 
 priv fn poll_wait_deadline_synced(
     mut poll: std.sys.Poller,
     mut events: Vec<std.sys.PollEvent>,
+    want: std.sys.Interest,
     deadline_ns: u64,
 ) -> bool needs { std.sys.Poll, std.sys.Clock } fails { Error } {
     while true {
@@ -369,7 +388,11 @@ priv fn poll_wait_deadline_synced(
             .Some(std.num.min<u64>(deadline_ns - now, POLL_SLICE_NS))
         }
         if poll_wait_once(mut poll, mut events, timeout)? > 0 {
-            return !deadline_expired(deadline_ns)
+            if deadline_expired(deadline_ns) { return false }
+            let flags = collect_ready_flags(events.view_of())
+            if !(flags.readable || flags.writable || flags.hangup || flags.error) { continue }
+            check_write_only_ready(want, flags)?
+            return true
         }
         if deadline_expired(deadline_ns) { return false }
     }
@@ -387,7 +410,7 @@ priv fn poll_wait_deadline(
         return false
     }
     poll_set_interest(fd, mut poll, want)?
-    poll_wait_deadline_synced(mut poll, mut events, deadline_ns)?
+    poll_wait_deadline_synced(mut poll, mut events, want, deadline_ns)?
 }
 
 /// Lazily opens and reuses `slot` to wait for `want` until `deadline_ns`.
@@ -407,7 +430,7 @@ priv fn opt_poll_wait_deadline(
     }
     let res: Result<bool, Error> = try {
         tcp_poll_sync_interest(fd, mut p, want)?
-        .Ok(poll_wait_deadline_synced(mut p.poll, mut p.events, deadline_ns)?)
+        .Ok(poll_wait_deadline_synced(mut p.poll, mut p.events, want, deadline_ns)?)
     } catch { err => .Err(err) }
     slot = .Some(move p)
     match res {
@@ -571,34 +594,6 @@ priv fn plain_ensure_nonblocking(mut p: PlainTransport) needs { std.sys.Net } fa
     p.nonblocking = true
 }
 
-priv fn plain_write_all(
-    mut p: PlainTransport,
-    data: [u8],
-) needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    if !p.nonblocking {
-        p.tcp.write_all(data)?
-        return
-    }
-    let at: u64 = 0
-    while at < data.len() {
-        match tcp_send_nb_once(p.tcp.fd, data[at..])? {
-            .Interrupted => continue,
-            .Wrote(n) => {
-                if n == 0 { fail Error.Io("socket write made no progress") }
-                at += n
-            }
-            .WouldBlock => {
-                let want = std.sys.Interest.of(.Writable)
-                let flags = opt_poll_wait_flags(p.tcp.fd.borrow(), mut p.poll, want)?
-                if !flags.writable && (flags.hangup || flags.error) {
-                    let code = if flags.error { std.os.EIO } else { std.os.EPIPE }
-                    fail Error.Io(std.text.show(std.sys.io_of(code, "poll")))
-                }
-            }
-        }
-    }
-}
-
 priv fn plain_flush_interleaved(
     mut p: PlainTransport,
     data: [u8],
@@ -644,8 +639,8 @@ priv fn plain_try_read_some(
     tcp_recv_nb_exact(p.tcp.fd, mut dst, max_bytes)?
 }
 
-/// Writes all of `data` before `deadline_ns` (kept separate from untimed `plain_write_all` so
-/// `Conn.{simple_query,exec,query}` do not add `std.sys.Clock` to their public `needs`).
+/// Writes all of `data` before `deadline_ns` (used by startup writes; stays blocking when
+/// `deadline_ns == std.u64.MAX` and `p` is not yet non-blocking, else uses `tcp_write_all_nb`).
 priv fn plain_write_all_deadline(
     mut p: PlainTransport,
     data: [u8],
@@ -653,8 +648,8 @@ priv fn plain_write_all_deadline(
     timeout_msg: str,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     if data.len() == 0 { return }
-    if deadline_ns == std.u64.MAX {
-        plain_write_all(mut p, data)?
+    if deadline_ns == std.u64.MAX && !p.nonblocking {
+        p.tcp.write_all(data)?
         return
     }
     if !p.nonblocking {
