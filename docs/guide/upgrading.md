@@ -27,12 +27,12 @@ Read `UPGRADE.md` and `api-diff.txt` first. Skill dir: `SKILL.md`, `references/`
 ## 3. Packages
 
 ```sh
-blood pkg update [NAME] # re-resolve all/one; rewrites package.lock only
-blood pkg fetch # fetch and verify existing package.lock
+blood pkg update [NAME] # rewrites package.lock only
+blood pkg fetch # fetch/verify package.lock
 ```
 
-- `source: .Blood` locks to active `refs/tags/v<X.Y.Z>` (no `@ref`/`--tag`/`--branch`/`--rev`). Run `blood pkg update` (`--dry-run`, `--offline`; refuses `--frozen`) after switching compilers.
-- `blood pkg fetch` (`--offline`) never rewrites `package.lock`; `--frozen` verifies cache read-only, no network.
+- `source: .Blood` locks to `refs/tags/v<X.Y.Z>` (no `@ref`/`--tag`/`--branch`/`--rev`). Run `blood pkg update` (`--dry-run`, `--offline`; no `--frozen`); if still on an older pin, prefix `BLOOD_TOOLCHAIN=local` (or `X.Y.Z`).
+- `blood pkg fetch` (`--offline`) keeps `package.lock`; `--frozen` checks cache read-only, offline.
 
 ## 4. `blood rewrite`
 
