@@ -52,11 +52,13 @@ reads a literal file named `-`. Multiple files are followed by a `total` row.
   `-L` tab-stop phases without falling back sequentially when a file lacks newlines. Any short read,
   `Errno`, or `fstat` size mismatch falls back to the sequential 256 KiB loop. Seekable regular-file
   standard input with at least 8 MiB remaining uses the same parallel path from its current offset
-  and calls `SEEK_SET` to EOF on success (leaving the offset unchanged on fallback). Multi-file runs
-  batch consecutive regular files under 8 MiB (up to 256 files or 32 MiB) across persistent
-  per-worker buffers, stopping at stdin, descriptor aliases, missing or non-regular paths, and large
-  files while preserving output order and early `EPIPE` exits. Windows, non-seekable stdin, and
-  single-worker runs stream sequentially through one 256 KiB buffer.
+  and calls `SEEK_SET` to EOF on success (leaving the offset unchanged on fallback). On Linux,
+  multi-file runs batch consecutive regular files under 8 MiB (up to 256 files or 32 MiB) across
+  persistent per-worker buffers, pinning each target with `O_PATH` before reopening
+  `/proc/self/fd/<fd>` and stopping at stdin, descriptor aliases, missing or non-regular paths, and
+  large files while preserving output order and early `EPIPE` exits; non-Linux multi-file runs stay
+  sequential. Windows, non-seekable stdin, and single-worker runs stream sequentially through one
+  256 KiB buffer.
 - **The locale decides what a character is.** `LC_ALL`, then `LC_CTYPE`, then `LANG`; an explicit
   `.UTF-8`/`.utf8` codeset means UTF-8, and anything else — including unset, `C` or `POSIX` — means
   the single-byte locale, where every byte is a character and only printable ASCII has width.
