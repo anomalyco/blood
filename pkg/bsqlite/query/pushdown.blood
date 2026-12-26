@@ -79,7 +79,14 @@ priv enum PushedRef {
 priv enum PushSourceKind { Derived, MainView }
 
 @derive(Copy, Eq)
-priv enum PushMode { Always, SeekOnly }
+priv enum PushMode { Always, UncontestedSeek, SeekOnly }
+
+/// Source shape of a candidate `SELECT` arm before `run_query` consumes `q.ctes`.
+/// `FilterGuarded` covers FTS5 sources (whose `rowid` predicates are extracted
+/// ahead of `WHERE`) and unresolved/over-budget single-source names so fallible
+/// inner filters always fail closed.
+@derive(Copy, Eq)
+priv enum ArmSource { Other, Base(u64), FilterGuarded }
 
 @derive(Copy, Eq)
 priv enum ProjSafety { Infallible, RowFallible, ConstFallible }
@@ -96,6 +103,14 @@ priv struct GuardTarget {
     priv src_idx: u64,
     priv kind: PushSourceKind,
     priv scope: GuardScope,
+}
+
+/// Expression-binding context for `scan_conj_safe`.
+@derive(Copy)
+priv enum ScanMode {
+    Unbound,
+    Collect(GuardTarget),
+    BoundBase(u64),
 }
 
 /// Described output-column metadata for one `SELECT` arm before `name_relation`.
@@ -115,6 +130,7 @@ priv struct PushColMeta {
 priv struct ArmSeekInfo {
     priv table_idx: u64,
     priv allow_sec_unique: bool,
+    priv no_prior_index: bool,
     priv uses_rowid: bool,
     priv used_cols: Vec<bool>,
 }
@@ -132,6 +148,7 @@ priv struct PushArmMeta {
     priv cols: Vec<PushColMeta>,
     priv filter_depth: u32,
     priv can_push: bool,
+    priv init_mode: PushMode = .Always,
     priv seek: Option<ArmSeekInfo> = .None,
     priv hits: Vec<ArmPushHit> = [],
 }
@@ -210,18 +227,42 @@ priv fn source_cte_match(env: Scope, q: Query, src: Source, mut budget: u64) -> 
     if lookup_cte(env, src.name) is .Some { .Yes } else { .No }
 }
 
-/// Return the schema table index when `q` reads a single, non-CTE-shadowed base
-/// table. Call before `run_query` consumes `q.ctes`.
-priv fn single_base_table(s: Schema, env: Scope, q: Query) -> Option<u64> {
-    if q.sources.len() != 1 { return .None }
-    let src = q.sources[0]
-    if src.sql.len() > 0 || !(src.tvf_kind is .None) || src.name.len() > MAX_PUSH_IDENT_BYTES {
-        return .None
-    }
+/// Classify whether `q` can hoist an appended `WHERE` equality ahead of its
+/// existing filter (single base table or any FTS5 source). Call before
+/// `run_query` consumes `q.ctes`.
+priv fn classify_arm_source(s: Schema, env: Scope, q: Query) -> ArmSource {
     let budget = MAX_PUSH_SCAN_STEPS
-    if !(source_cte_match(env, q, src, mut budget) is .No) { return .None }
-    if !spend_push_step(mut budget, s.tables.len()) { return .None }
-    s.table_index(src.name)
+    if q.sources.len() == 1 {
+        let src = q.sources[0]
+        if src.sql.len() > 0 || !(src.tvf_kind is .None) { return .Other }
+        if src.name.len() > MAX_PUSH_IDENT_BYTES { return .FilterGuarded }
+        match source_cte_match(env, q, src, mut budget) {
+            .Unknown => return .FilterGuarded,
+            .Yes => return .Other,
+            .No => (),
+        }
+        if !spend_push_step(mut budget, s.tables.len()) { return .FilterGuarded }
+        if s.table_index(src.name) is .Some(ti) { return .Base(ti) }
+        if s.fts.len() > 0 && (!spend_push_step(mut budget, s.fts.len()) || s.fts_index(src.name) is .Some) {
+            return .FilterGuarded
+        }
+        return .Other
+    }
+    if s.fts.len() == 0 || q.filter is .None { return .Other }
+    for src in q.sources {
+        if !spend_push_step(mut budget, 1) { return .FilterGuarded }
+        if src.sql.len() > 0 || !(src.tvf_kind is .None) { continue }
+        if src.name.len() > MAX_PUSH_IDENT_BYTES { return .FilterGuarded }
+        match source_cte_match(env, q, src, mut budget) {
+            .Unknown => return .FilterGuarded,
+            .Yes => continue,
+            .No => (),
+        }
+        if !spend_push_step(mut budget, s.fts.len()) || s.fts_index(src.name) is .Some {
+            return .FilterGuarded
+        }
+    }
+    .Other
 }
 
 /// Classify whether `src` is a derived table or persisted view eligible for
@@ -330,7 +371,10 @@ priv fn is_unsafe_col(
             let table = s.tables[ti]
             if !spend_push_step(mut budget, table.cols.len()) { return true }
             if table.col_index(name) is .Some(ci) {
-                if !fast_col_safe(table_ref_of(table), ci.to_u32()) { return true }
+                if !fast_col_safe(table_ref_of(table), ci.to_u32()) ||
+                    (check is .GuardLeaf && table.cols[ci].coll is .Unknown) {
+                    return true
+                }
                 if table.cols[ci].visibility is .Visible { found_base = true }
             } else if check is .GuardLeaf && !table.without_rowid && is_rowid_alias(name) {
                 found_base = true
@@ -375,29 +419,35 @@ priv fn scan_name_safe(
     !is_unsafe_col(s, env, q, name, node.qualifier, .GuardLeaf, mut st.budget)
 }
 
+priv fn bound_col_safe(table: Table, ci: u32) -> bool {
+    if !fast_col_safe(table_ref_of(table), ci) { return false }
+    ci == ROWID_COL || (ci.to_u64() < table.cols.len() && !(table.cols[ci].coll is .Unknown))
+}
+
 priv fn scan_args_safe(
     s: Schema, env: Scope, q: Query, first: u32, count: u32,
-    target: Option<GuardTarget>, depth: u32, mut st: CollectState,
+    mode: ScanMode, depth: u32, mut st: CollectState,
 ) -> bool {
     let base = first.to_u64()
     let n = count.to_u64()
     if !expr_args_in_bounds(q.args.len(), base, n) { return false }
     for k in 0..n {
-        if !scan_conj_safe(s, env, q, q.args[base + k], target, depth, mut st) { return false }
+        if !scan_conj_safe(s, env, q, q.args[base + k], mode, depth, mut st) { return false }
     }
     true
 }
 
-/// Single-pass, budgeted check that an unbound expression `e` cannot raise a
-/// runtime error on its own. Mirrors `expr_may_fail` (plus `coalesce`/`ifnull`,
-/// which only evaluates its arguments and returns the first non-NULL) and
+/// Single-pass, budgeted check that an expression `e` cannot raise a runtime
+/// error on its own. Mirrors `expr_may_fail` (plus `coalesce`/`ifnull`, which
+/// only evaluates its arguments and returns the first non-NULL) and
 /// conservatively rejects all subquery-bearing nodes via `PUSH_SUB_HINTS` and
-/// binary-searched `find_sub_by_target`. When `target` is `.Some`, references
-/// to the target source are recorded as ordered `PushItem.Guard` entries to be
-/// verified against its described output columns.
+/// binary-searched `find_sub_by_target`. Under `.Collect(tg)`, references to
+/// the target source are recorded as ordered `PushItem.Guard` entries; under
+/// `.BoundBase(ti)`, bound local `.Col`/`.CmpCol` leaves are checked against
+/// `s.tables[ti]`.
 priv fn scan_conj_safe(
     s: Schema, env: Scope, q: Query, e: ExprId,
-    target: Option<GuardTarget>, depth: u32, mut st: CollectState,
+    mode: ScanMode, depth: u32, mut st: CollectState,
 ) -> bool {
     if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return false }
     if !spend_push_step(mut st.budget, 1) { return false }
@@ -408,26 +458,38 @@ priv fn scan_conj_safe(
     match node.kind {
         .Lit(v) => !((node.json_lit is .Tvf | .Fn) && (v is .LitText)),
         .Truth(_) | .Rowid => true,
-        .Name(span) => scan_name_safe(s, env, q, node, span, target, mut st),
+        .Name(span) => match mode {
+            .Unbound => scan_name_safe(s, env, q, node, span, .None, mut st),
+            .Collect(tg) => scan_name_safe(s, env, q, node, span, .Some(tg), mut st),
+            .BoundBase(_) => false,
+        },
+        .Col(ci) => match mode {
+            .BoundBase(ti) => !node.from_outer && bound_col_safe(s.tables[ti], ci),
+            _ => false,
+        },
+        .CmpCol(x) => match mode {
+            .BoundBase(ti) => !(x.coll is .Unknown) && bound_col_safe(s.tables[ti], x.col),
+            _ => false,
+        },
         .Alias(x) | .Positive(x) | .Neg(x) | .Not(x) =>
-            scan_conj_safe(s, env, q, x, target, next, mut st),
-        .IsNull(x) => scan_conj_safe(s, env, q, x.operand, target, next, mut st),
+            scan_conj_safe(s, env, q, x, mode, next, mut st),
+        .IsNull(x) => scan_conj_safe(s, env, q, x.operand, mode, next, mut st),
         .And(a, b) | .Or(a, b) =>
-            scan_conj_safe(s, env, q, a, target, next, mut st) &&
-            scan_conj_safe(s, env, q, b, target, next, mut st),
+            scan_conj_safe(s, env, q, a, mode, next, mut st) &&
+            scan_conj_safe(s, env, q, b, mode, next, mut st),
         .Bin(x) =>
             x.op != OP_CONCAT && x.op != OP_ARROW && x.op != OP_ARROW2 &&
-            scan_conj_safe(s, env, q, x.lhs, target, next, mut st) &&
-            scan_conj_safe(s, env, q, x.rhs, target, next, mut st),
+            scan_conj_safe(s, env, q, x.lhs, mode, next, mut st) &&
+            scan_conj_safe(s, env, q, x.rhs, mode, next, mut st),
         .Between(x) =>
-            scan_conj_safe(s, env, q, x.operand, target, next, mut st) &&
-            scan_conj_safe(s, env, q, x.lo, target, next, mut st) &&
-            scan_conj_safe(s, env, q, x.hi, target, next, mut st),
+            scan_conj_safe(s, env, q, x.operand, mode, next, mut st) &&
+            scan_conj_safe(s, env, q, x.lo, mode, next, mut st) &&
+            scan_conj_safe(s, env, q, x.hi, mode, next, mut st),
         .InList(x) =>
-            scan_conj_safe(s, env, q, x.operand, target, next, mut st) &&
-            scan_args_safe(s, env, q, x.first, x.count, target, next, mut st),
+            scan_conj_safe(s, env, q, x.operand, mode, next, mut st) &&
+            scan_args_safe(s, env, q, x.first, x.count, mode, next, mut st),
         .Call(c) if c.func is .Coalesce =>
-            scan_args_safe(s, env, q, c.first, c.count, target, next, mut st),
+            scan_args_safe(s, env, q, c.first, c.count, mode, next, mut st),
         _ => false,
     }
 }
@@ -498,7 +560,7 @@ priv fn collect_eq_conjuncts(
         return collect_eq_conjuncts(s, env, q, rhs, tg, depth + 1, mut st)
     }
     push_eq_conjunct(q, node, tg, mut st)
-    scan_conj_safe(s, env, q, e, .Some(tg), depth, mut st)
+    scan_conj_safe(s, env, q, e, .Collect(tg), depth, mut st)
 }
 
 /// Collect outer equality predicates (and preceding target-column guards)
@@ -528,11 +590,12 @@ priv fn collect_source_pushdown(
     }
     if keep && inner_on {
         for src in q.sources {
+            if has_unsafe_using(s, env, q, src, mut st.budget) { break }
             let .Some(oe) = src.on else { continue }
             if src.join is .Inner {
                 if !collect_eq_conjuncts(s, env, q, oe, tg, 0, mut st) { break }
             } else if src.join is .Left {
-                if !scan_conj_safe(s, env, q, oe, .Some(tg), 0, mut st) { break }
+                if !scan_conj_safe(s, env, q, oe, .Collect(tg), 0, mut st) { break }
             }
         }
     }
@@ -563,10 +626,20 @@ priv fn has_forced_partial_index(s: Schema, q: Query) -> bool {
     false
 }
 
+/// True when any unlowered `JOIN ... USING (...)` column on `src` cannot be
+/// proven a safe stored base-table column (runs before `lower_using`).
+priv fn has_unsafe_using(s: Schema, env: Scope, q: Query, src: Source, mut budget: u64) -> bool {
+    for uc in src.using_cols {
+        if is_unsafe_col(s, env, q, uc, .None, .GuardLeaf, mut budget) { return true }
+    }
+    false
+}
+
 priv fn has_fallible_join_on(s: Schema, env: Scope, q: Query) -> bool {
     let st = CollectState { spare: 0, budget: MAX_PUSH_SCAN_STEPS }
     for src in q.sources {
-        if src.on is .Some(oe) && !scan_conj_safe(s, env, q, oe, .None, 0, mut st) {
+        if has_unsafe_using(s, env, q, src, mut st.budget) { return true }
+        if src.on is .Some(oe) && !scan_conj_safe(s, env, q, oe, .Unbound, 0, mut st) {
             return true
         }
     }
@@ -758,11 +831,13 @@ priv fn build_arm_seek_info(
     if table.root < 2 || table.cols.len() > MAX_PUSH_SCAN_STEPS || s.indexes.len() > MAX_PUSH_SCAN_STEPS { return .None }
     if !spend_push_step(mut budget, probe.exprs.len() + probe.cols.len()) { return .None }
     let tref = table_ref_of(table)
-    let allow_sec_unique = match try choose_index(s, probe, tref) {
-        .Ok(.None) => true,
-        .Ok(.Some(plan)) =>
+    let (allow_sec_unique, no_prior_index) = match try choose_index(s, probe, tref) {
+        .Ok(.None) => (true, true),
+        .Ok(.Some(plan)) => (
             !plan.unique_eq &&
-            access_score(plan.access, plan.tail is .Clustered, false, 1) < UNIQUE_EQ_SCORE,
+                access_score(plan.access, plan.tail is .Clustered, false, 1) < UNIQUE_EQ_SCORE,
+            false,
+        ),
         .Err(_) => return .None,
     }
     let used_cols: Vec<bool> = Vec.filled(table.cols.len(), false)
@@ -792,7 +867,7 @@ priv fn build_arm_seek_info(
             for b in mut blocked { b = true }
         }
     }
-    .Some((ArmSeekInfo { table_idx: ti, allow_sec_unique, uses_rowid, used_cols }, move blocked))
+    .Some((ArmSeekInfo { table_idx: ti, allow_sec_unique, no_prior_index, uses_rowid, used_cols }, move blocked))
 }
 
 priv fn classify_proj_safety(
@@ -831,21 +906,76 @@ priv fn items_guard_flags(items: [PushItem]) -> (bool, bool) {
     (any_guard, single_guard)
 }
 
+/// Classify every top-level `AND` conjunct of a bound single-base-table
+/// `probe.filter` so an appended equality cannot seek past a 0-column (or
+/// constant-pinned) fallible predicate.
+priv fn classify_filter_safety(
+    s: Schema, env: Scope, probe: Query, ti: u64, e: ExprId,
+    blocked: [bool], depth: u32, mut st: CollectState,
+) -> ProjSafety {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= probe.exprs.len() { return .ConstFallible }
+    if !spend_push_step(mut st.budget, 1) { return .ConstFallible }
+    match probe.exprs[e.raw].kind {
+        .And(a, b) => {
+            let la = classify_filter_safety(s, env, probe, ti, a, blocked, depth + 1, mut st)
+            if la is .ConstFallible { return .ConstFallible }
+            let lb = classify_filter_safety(s, env, probe, ti, b, blocked, depth + 1, mut st)
+            if lb is .ConstFallible { .ConstFallible }
+            else if la is .RowFallible || lb is .RowFallible { .RowFallible }
+            else { .Infallible }
+        }
+        .Alias(x) => classify_filter_safety(s, env, probe, ti, x, blocked, depth + 1, mut st),
+        _ => {
+            if scan_conj_safe(s, env, probe, e, .BoundBase(ti), depth, mut st) {
+                .Infallible
+            } else if blocked.len() > 0 &&
+                expr_has_unpinned_col(probe, table_ref_of(s.tables[ti]), e, blocked, depth, mut st.budget) {
+                .RowFallible
+            } else {
+                .ConstFallible
+            }
+        }
+    }
+}
+
 priv fn snapshot_arm_meta(
-    s: Schema, probe: Query, rel: Relation, base_ti: Option<u64>,
+    s: Schema, env: Scope, probe: Query, rel: Relation, arm_src: ArmSource,
     can_push: bool, items: [PushItem],
 ) -> PushArmMeta {
     let (any_guard, single_guard) = items_guard_flags(items)
-    let budget = MAX_PUSH_SCAN_STEPS
+    let st = CollectState { spare: 0, budget: MAX_PUSH_SCAN_STEPS }
+    let base_ti: Option<u64> = if arm_src is .Base(ti) { .Some(ti) } else { .None }
+    let filter_safe = if can_push && probe.filter is .Some(fe) {
+        match arm_src {
+            .Base(ti) => scan_conj_safe(s, env, probe, fe, .BoundBase(ti), 0, mut st),
+            .FilterGuarded => scan_conj_safe(s, env, probe, fe, .Unbound, 0, mut st),
+            .Other => true,
+        }
+    } else {
+        true
+    }
+    let arm_can_push = can_push && (filter_safe || base_ti is .Some)
     let (seek, blocked): (Option<ArmSeekInfo>, Vec<bool>) =
-        if single_guard && can_push && base_ti is .Some(ti) {
-            match build_arm_seek_info(s, probe, ti, mut budget) {
+        if arm_can_push && (single_guard || !filter_safe) && base_ti is .Some(ti) {
+            match build_arm_seek_info(s, probe, ti, mut st.budget) {
                 .Some((info, blk)) => (.Some(move info), move blk),
                 .None => (.None, []),
             }
         } else {
             (.None, [])
         }
+    let init_mode: PushMode = .Always
+    if arm_can_push && !filter_safe {
+        if base_ti is .Some(ti) && probe.filter is .Some(fe) && seek is .Some {
+            match classify_filter_safety(s, env, probe, ti, fe, blocked.view_of(), 0, mut st) {
+                .Infallible => (),
+                .RowFallible => init_mode = .UncontestedSeek,
+                .ConstFallible => arm_can_push = false,
+            }
+        } else {
+            arm_can_push = false
+        }
+    }
     let base_tref: Option<TableRef> = match base_ti {
         .Some(ti) => .Some(table_ref_of(s.tables[ti])),
         .None => .None,
@@ -867,8 +997,8 @@ priv fn snapshot_arm_meta(
                         _ => .None,
                     }
                 }
-                let saf: ProjSafety = if any_guard {
-                    classify_proj_safety(probe, pe, base_tref, blocked.view_of(), mut budget)
+                let saf: ProjSafety = if any_guard && arm_can_push {
+                    classify_proj_safety(probe, pe, base_tref, blocked.view_of(), mut st.budget)
                 } else {
                     .ConstFallible
                 }
@@ -890,7 +1020,7 @@ priv fn snapshot_arm_meta(
             safety,
         })
     }
-    PushArmMeta { cols, filter_depth: snapshot_filter_depth(probe), can_push, seek }
+    PushArmMeta { cols, filter_depth: snapshot_filter_depth(probe), can_push: arm_can_push, init_mode, seek }
 }
 
 priv fn effective_push_coll(col_decl: Option<Collation>, pred: PushedEq) -> Collation {
@@ -902,9 +1032,13 @@ priv fn effective_push_coll(col_decl: Option<Collation>, pred: PushedEq) -> Coll
     l_exp ?? (r_exp ?? (l_decl ?? (r_decl ?? .Binary)))
 }
 
+priv fn key_matches(k: IndexKey, ci: u32, eff_coll: Collation) -> bool {
+    k.column == ci && k.coll == eff_coll
+}
+
 priv fn keys_compete(keys: [IndexKey], ci: u32, eff_coll: Collation, used: [bool]) -> bool {
     for k in keys {
-        if k.column == ci && k.coll == eff_coll { return false }
+        if key_matches(k, ci, eff_coll) { return false }
     }
     for k in keys {
         if k.column.to_u64() >= used.len() || !used[k.column] { return false }
@@ -912,11 +1046,27 @@ priv fn keys_compete(keys: [IndexKey], ci: u32, eff_coll: Collation, used: [bool
     true
 }
 
-/// True when `col = pred.val` is guaranteed to execute as a 1-row unique point
-/// seek (INTEGER PRIMARY KEY / rowid, 1-column non-partial UNIQUE index, or
-/// 1-column WITHOUT ROWID clustered PK) with no competing unique key or rowid
-/// reference in the arm.
-priv fn can_seek_unique_eq(s: Schema, seek: ArmSeekInfo, meta: PushColMeta, pred: PushedEq) -> bool {
+priv fn lead_competes(keys: [IndexKey], ci: u32, eff_coll: Collation, used: [bool]) -> bool {
+    if keys.len() == 0 { return true }
+    let k = keys[0]
+    !key_matches(k, ci, eff_coll) && k.column.to_u64() < used.len() && used[k.column]
+}
+
+/// True when `col = pred.val` is guaranteed to win index selection in both
+/// `bsqlite` and SQLite 3.55.0:
+/// - IPK/`rowid` with `BINARY` collation and `INTEGER` comparison affinity.
+/// - Non-IPK `SeekOnly`: 1-column non-partial `UNIQUE` index or 1-column
+///   `WITHOUT ROWID` clustered PK, no `rowid` reference, and no competing
+///   unique key whose full layout omits `(col, eff_coll)` and is referenced in
+///   the arm (on `WITHOUT ROWID` tables, `secondary_keys` appends the PK
+///   suffix, which SQLite filters before reading the table row).
+/// - `UncontestedSeek`: also accepts a non-unique non-partial index (or ordered
+///   `WITHOUT ROWID` PK) leading with `(col, eff_coll)` when no prior index was
+///   chosen, `sqlite_stat1` is absent, and no other index or clustered PK is
+///   unparsed or leads with a referenced column other than `(col, eff_coll)`.
+priv fn can_seek_eq(
+    s: Schema, seek: ArmSeekInfo, meta: PushColMeta, pred: PushedEq, mode: PushMode,
+) -> bool {
     let .Some(ci) = meta.base_col else { return false }
     let table = s.tables[seek.table_idx]
     let is_ipk = !table.without_rowid && (ci == ROWID_COL || table.rowid_alias == .Some(ci))
@@ -932,26 +1082,52 @@ priv fn can_seek_unique_eq(s: Schema, seek: ArmSeekInfo, meta: PushColMeta, pred
     let .Some(ea) = folded_comparison_affinity(col.affinity, pred.lit_aff) else { return false }
     if ea != col.affinity && !(col.affinity is .Text && ea is .Blob) { return false }
     let eff_coll = effective_push_coll(.Some(col.coll), pred)
-    let has_match = false
+    let used = seek.used_cols.view_of()
+    let uniq_match = false
+    let uniq_blocked = false
+    let any_match = false
+    let any_blocked = !(mode is .UncontestedSeek) || !seek.no_prior_index
     if table.without_rowid {
         let .Some(cl) = table.cluster else { return false }
-        if cl.ordered && cl.terms.len() == 1 && cl.terms[0].column == ci && cl.terms[0].coll == eff_coll {
-            has_match = true
-        } else if cl.terms.len() == 0 || keys_compete(cl.terms.view_of(), ci, eff_coll, seek.used_cols.view_of()) {
-            return false
+        let terms = cl.terms.view_of()
+        if cl.ordered && terms.len() == 1 && key_matches(terms[0], ci, eff_coll) {
+            uniq_match = true
+            any_match = true
+        } else {
+            if terms.len() == 0 || keys_compete(terms, ci, eff_coll, used) { uniq_blocked = true }
+            if cl.ordered && terms.len() > 0 && key_matches(terms[0], ci, eff_coll) {
+                any_match = true
+            } else if lead_competes(terms, ci, eff_coll, used) {
+                any_blocked = true
+            }
         }
     }
     for ix in s.indexes {
-        if !ix.unique || !name_eq(ix.table, table.name) { continue }
-        if ix.predicate.len() == 0 && ix.root >= 2 && ix.layout.arity == 1 &&
-            ix.layout.keys.len() == 1 && ix.layout.keys[0].column == ci && ix.layout.keys[0].coll == eff_coll {
-            has_match = true
-        } else if ix.layout.keys.len() == 0 || ix.layout.keys.len() != ix.layout.arity ||
-            keys_compete(ix.layout.keys.view_of(), ci, eff_coll, seek.used_cols.view_of()) {
-            return false
+        if !name_eq(ix.table, table.name) { continue }
+        let keys = ix.layout.keys.view_of()
+        let parsed = keys.len() > 0 && keys.len() == ix.layout.arity
+        let usable = usable_table_index(ix, table)
+        if ix.unique {
+            if usable && ix.layout.arity == 1 && keys.len() == 1 && key_matches(keys[0], ci, eff_coll) {
+                uniq_match = true
+            } else if !parsed || keys_compete(keys, ci, eff_coll, used) {
+                uniq_blocked = true
+            }
         }
+        if !any_blocked {
+            if !parsed {
+                any_blocked = true
+            } else if usable && key_matches(keys[0], ci, eff_coll) {
+                any_match = true
+            } else if lead_competes(keys, ci, eff_coll, used) {
+                any_blocked = true
+            }
+        }
+        if uniq_blocked && any_blocked { return false }
     }
-    has_match
+    if uniq_match && !uniq_blocked { return true }
+    any_match && !any_blocked && s.tables.len() <= MAX_PUSH_SCAN_STEPS &&
+        s.table_index("sqlite_stat1") is .None
 }
 
 priv fn find_named_col(cols: [ColSpec], name: str) -> Option<u64> {
@@ -973,7 +1149,7 @@ priv fn resolve_arm_hits(
     items: [PushItem], mut arm: PushArmMeta,
 ) -> bool {
     if !arm.can_push { return false }
-    let mode: PushMode = .Always
+    let mode: PushMode = arm.init_mode
     for ii in 0..items.len() {
         match items[ii] {
             .Guard { col, scope } => {
@@ -1006,9 +1182,9 @@ priv fn resolve_arm_hits(
                         continue
                     }
                 }
-                if mode is .SeekOnly {
+                if !(mode is .Always) {
                     let .Some(seek) = arm.seek else { continue }
-                    if !can_seek_unique_eq(s, seek, ac, pred) { continue }
+                    if !can_seek_eq(s, seek, ac, pred, mode) { continue }
                 }
                 arm.hits.push(ArmPushHit { col_idx: k, item_idx: ii })
             }
@@ -1122,7 +1298,7 @@ priv fn push_into_select(
         env.push_work = env.push_work.saturating_add(1)
         return
     }
-    let base_ti = single_base_table(s, env, child)
+    let arm_src = classify_arm_source(s, env, child)
     let guard = enter_push_probe(mut env)
     charge_spec_work(mut env, 1)
     let described: Result<(PushArmMeta, Vec<ColSpec>), Error> = try {
@@ -1138,7 +1314,7 @@ priv fn push_into_select(
         let rel = relation()
         let sink = Output.memory()
         let _ = run_query(mut p, mut probe, s, mut env, Run { destination: .Typed, depth }, mut rel, mut sink)?
-        let meta = snapshot_arm_meta(s, probe, rel, base_ti, true, items)
+        let meta = snapshot_arm_meta(s, env, probe, rel, arm_src, true, items)
         name_relation(mut rel, col_names, env.hash_key)?
         (move meta, move rel.cols)
     }
@@ -1173,7 +1349,7 @@ priv fn plan_compound_pushdown(
             let probe = child_query(mut env, arm.sql, arm.base)?
             if q.derived && ai == 0 { probe.derived = true }
             let can_push = can_push_select_shape(s, probe) && !has_fallible_join_on(s, env, probe)
-            let base_ti = single_base_table(s, env, probe)
+            let arm_src: ArmSource = if can_push { classify_arm_source(s, env, probe) } else { .Other }
             let (co, ce, ob) = if q.outer is .Some {
                 charge_clone_outer_pair(mut env.retained, q.outer, q.outer_extra.view_of(), depth)?
             } else {
@@ -1185,7 +1361,7 @@ priv fn plan_compound_pushdown(
             let arm_res = try { run_compound_arm(mut p, mut q, mut probe, s, mut env, depth, false, mut rows)? }
             env.retained -= ob
             if arm_res is .Err(err) { fail err }
-            arms.push(snapshot_arm_meta(s, probe, rows, base_ti, can_push, items))
+            arms.push(snapshot_arm_meta(s, env, probe, rows, arm_src, can_push, items))
             if arm.op is .Start {
                 merged = move rows
             } else {
