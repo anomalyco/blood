@@ -29,9 +29,9 @@
 #     matching regular marker file.
 #   - Scrubs all ambient `BLOOD_*` variables (retaining only `BLOOD_JOBS` and `BLOOD_OFFLINE`,
 #     plus the resolved `--cc` and `--cpu` values) and `LLVM_PROFILE_FILE`, and forces
-#     `BLOOD_STD_STORE=0`, `BLOOD_OBJ_CACHE=0`, `BLOOD_DAEMON=0`, and a staged
-#     `BLOOD_CACHE_DIR` so builds compile directly from the staged checkout through the pinned
-#     `--cc` driver with no cached objects or ambient overrides. Ambient `BLOOD_LTO` and
+#     `BLOOD_STD_STORE=0`, `BLOOD_OBJ_CACHE=0`, `BLOOD_DAEMON=0`, and a staged `0700`
+#     `XDG_CACHE_HOME` (leaving `BLOOD_CACHE_DIR` unset) so builds compile directly from the
+#     staged checkout with no cached objects or ambient `BLOOD_*` overrides. Ambient `BLOOD_LTO` and
 #     `BLOOD_NO_LTO` are ignored; pass `--lto` to select a non-default LTO mode.
 #   - `--lto` and `--opt` apply only to the linked binary build; `blood build --emit-ir`
 #     exports plain un-LTO'd release IR and rejects `--lto` and `--opt`.
@@ -508,7 +508,8 @@ ws_dir="$stage_abs/ws"
 db_dir="$stage_abs/db"
 cache_dir="$stage_abs/cache"
 blood_env_list="$stage_abs/blood-env.txt"
-mkdir -p -- "$ws_dir/pkg" "$cache_dir" "$(dirname -- "$ws_dir/$harness_dst")"
+mkdir -p -- "$ws_dir/pkg" "$(dirname -- "$ws_dir/$harness_dst")"
+mkdir -m 0700 -- "$cache_dir"
 cp -P -- "$repo_root/package.blood" "$ws_dir/package.blood"
 cp -R -P -- "$repo_root/std" "$ws_dir/std"
 cp -R -P -- "$repo_root/pkg/verify" "$ws_dir/pkg/verify"
@@ -573,7 +574,7 @@ printf 'tls-audit-dump: staging %s (%s) into %s\n' "$harness" "$entry" "$out_dir
     export BLOOD_STD_STORE=0
     export BLOOD_OBJ_CACHE=0
     export BLOOD_DAEMON=0
-    export BLOOD_CACHE_DIR="$cache_dir"
+    export XDG_CACHE_HOME="$cache_dir"
     export BLOOD_DB="$db_dir"
     export BLOOD_CC="$cc_abs"
     if [ -n "$cpu" ]; then
