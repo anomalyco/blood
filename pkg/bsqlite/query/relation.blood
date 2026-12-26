@@ -736,17 +736,72 @@ priv fn prefer_per_row_seek(q: Query, probe: ExprId, child: Query, c: Correlatio
     col_matches_key(s, tbl, src.hint, in_ci, cmp_coll, .Leading)
 }
 
+/// Prefer an earlier error deferred solely by `lazy_mask` over a later
+/// post-parse failure (including nested `Error.Sql` from `LIMIT`/`OFFSET`
+/// evaluated under `describe_only`), keeping `NotFound` and `Ambiguous` eager.
+priv fn pick_lazy_error(first: Option<Error>, err: Error) -> Error {
+    let .Some(prev) = first else { return err }
+    match err {
+        .NotFound | .Ambiguous => err,
+        .Io | .Truncated | .Corrupt | .InvalidHeader | .Unsupported | .Sql |
+        .Usage | .IntegerOverflow | .ResourceLimit | .Full | .BrokenPipe |
+        .Busy | .Constraint | .Mismatch | .Transaction => prev,
+    }
+}
+
+/// Preserve `first` when `parse_subquery` fails on runtime `LIMIT`/`OFFSET`
+/// evaluation (including `Error.Sql` from `LIMIT NULL`, `LIMIT json('!')`, or
+/// non-integer `OFFSET`), keeping genuine syntax, name, and trust errors.
+priv fn pick_lazy_parse_error(
+    first: Option<Error>, sub: Subquery, env: Scope, err: Error,
+) -> Error {
+    let .Some(prev) = first else { return err }
+    if env.trust_rejected { return err }
+    if err is .Sql {
+        let syntax_ok = if sub.values.len() > 0 {
+            let ss = SlotSource { uses: sub.uses.view_of(), base: sub.base }
+            (try parse_read(sub.sql, [], .Some(ss))) is .Ok
+        } else if env.pass is .Execute {
+            true
+        } else if env.params.len() > 0 && env.view_stack.len() == 0 {
+            match try number_slots(sub.sql) {
+                .Ok(plan) => {
+                    let ss = SlotSource { uses: plan.uses.view_of(), base: .Some(0) }
+                    (try parse_read(sub.sql, [], .Some(ss))) is .Ok
+                }
+                .Err => false,
+            }
+        } else {
+            let ss = SlotSource { uses: [], base: .None }
+            (try parse_read(sub.sql, [], .Some(ss))) is .Ok
+        }
+        return if syntax_ok { prev } else { err }
+    }
+    pick_lazy_error(first, err)
+}
+
 priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, depth: u64, parent_exists: bool) needs { std.sys.Fs } fails { Error } {
     if env.lexical_probe is .Active {
         return prepare_nested_lexical(mut p, mut q, s, mut env, depth)?
     }
     let outer_bounded: Option<bool> = .None
+    let first_lazy_error: Option<Error> = .None
+    let (lazy_mask, lazy_charge): (Vec<bool>, u64) =
+        if q.subqueries.len() > 0 && !(env.pass is .Describe) && !env.describe_only {
+            build_lazy_branch_mask(q, mut env.retained)?
+        } else {
+            ([], 0)
+        }
+    defer { env.retained -= lazy_charge }
     for i in 0..q.subqueries.len() {
         if q.subqueries[i].resolved { continue }
         let pre_snap = save_nested_scope(env)
         let target: ExprId = q.subqueries[i].target
         let kind: SubqueryKind = q.subqueries[i].kind
-        let child: Query = parse_subquery(q.subqueries[i], mut env)?
+        let child: Query = match try parse_subquery(q.subqueries[i], mut env) {
+            .Ok(c) => c,
+            .Err(perr) => fail pick_lazy_parse_error(first_lazy_error, q.subqueries[i], env, perr),
+        }
         let probe: ExprId = q.subqueries[i].probe
         let is_plain_sub: bool = q.subqueries[i].row_count == 0 && q.subqueries[i].row_pair == 0
         let in_empty_in: bool = is_plain_sub && sub_only_in_empty_row_in(q, target)
@@ -812,7 +867,12 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
         } else { false }
         let copy_outer: bool = lifted is .None && child.outer is .None && (!has_outer_ref || trig_covers)
         if copy_outer {
-            let (co, ce, ob) = charge_clone_outer_pair(mut env.retained, env.outer, env.outer_extra.view_of(), depth)?
+            let (co, ce, ob) = match try charge_clone_outer_pair(
+                mut env.retained, env.outer, env.outer_extra.view_of(), depth,
+            ) {
+                .Ok(v) => v,
+                .Err(cerr) => fail pick_lazy_error(first_lazy_error, cerr),
+            }
             child.outer = move co
             child.outer_extra = move ce
             outer_charge = ob
@@ -846,11 +906,13 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
             .Some(c) => .Append(c.inner),
             .None => .None,
         }
-        let can_defer_err: bool = lifted is .None && !outer && !in_empty_in && !unresolved_outer &&
-            !(env.pass is .Describe) && (
-                (is_plain_sub && (sub_in_row_test(q, target) || sub_in_tvf_arg(q, target) || q.defer_key_err)) ||
-                (!is_plain_sub && sub_in_tvf_arg(q, target))
-            )
+        let in_lazy = target.raw.to_u64() < lazy_mask.len() && lazy_mask[target.raw]
+        let defer_base = lifted is .None && !outer && !in_empty_in && !unresolved_outer &&
+            !(env.pass is .Describe)
+        let prior_defer = defer_base && ((is_plain_sub && (sub_in_row_test(q, target) ||
+            sub_in_tvf_arg(q, target) || q.defer_key_err)) ||
+            (!is_plain_sub && sub_in_tvf_arg(q, target)))
+        let can_defer_err = prior_defer || (defer_base && is_plain_sub && in_lazy)
         let after_with: bool = q.subqueries[i].after_with
         let had_ctes: bool = child.ctes.len() > 0
         let saved_desc: bool = env.describe_only
@@ -940,7 +1002,7 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
                 let defer_min_nt = run_min_nt
                 let defer_min_d = run_min_d
                 if !env.trust_rejected && !saved_desc && is_deferrable_sub_err(err) && (need_defer_desc || try_per_row_desc) {
-                    if spec_work_exhausted(env) { fail Error.ResourceLimit }
+                    if spec_work_exhausted(env) { fail first_lazy_error ?? Error.ResourceLimit }
                     let saved_track: bool = env.tracking
                     let saved_orefs_d: u64 = env.outer_refs.len()
                     let saved_used_d: bool = env.used_outer
@@ -1011,7 +1073,9 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
                             ))) {
                             fail Error.Unsupported
                         }
-                        fail derr
+                        fail if env.trust_rejected { derr } else {
+                            pick_lazy_error(first_lazy_error, derr)
+                        }
                     }
                 }
                 if !env.trust_rejected && can_defer_err && !saved_desc && is_deferrable_sub_err(err) && rel.cols.len() > 0 {
@@ -1048,10 +1112,16 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
                         continue
                     }
                     if !(kind is .Exists) && rel.cols.len() != 1 { fail Error.Unsupported }
+                    if in_lazy && !prior_defer && first_lazy_error is .None {
+                        first_lazy_error = .Some(err)
+                    }
                     bind_deferred_err(mut q, target, probe, kind, rel_in_aff(rel, 0), err)
                     continue
                 }
-                fail err
+                let bad_width = rel.cols.len() > 0 && !(kind is .Exists) && rel.cols.len() != 1
+                fail if env.trust_rejected || bad_width { err } else {
+                    pick_lazy_error(first_lazy_error, err)
+                }
             }
         }
         if lifted is .Some(c) { bind_set(mut q, target, probe, c.kind, c.inner_first, rel)? }
@@ -1064,8 +1134,18 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
                 q.exprs[target.raw].hint |= EXPR_HINT_LIFTED_IN
             }
         }
-        else if kind is .Membership(e, negated) { bind_set(mut q, target, e, TestKind.In(negated), false, rel)? }
-        else { bind_result(mut q, target, kind, rel)? }
+        else if kind is .Membership(e, negated) {
+            let width_ok = rel.cols.len() == 1
+            if (try bind_set(mut q, target, e, TestKind.In(negated), false, rel)) is .Err(berr) {
+                fail if width_ok { pick_lazy_error(first_lazy_error, berr) } else { berr }
+            }
+        }
+        else {
+            let width_ok = kind is .Exists || rel.cols.len() == 1
+            if (try bind_result(mut q, target, kind, rel)) is .Err(berr) {
+                fail if width_ok { pick_lazy_error(first_lazy_error, berr) } else { berr }
+            }
+        }
     }
 }
 
