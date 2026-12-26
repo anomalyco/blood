@@ -8,7 +8,7 @@ Pure-Blood dense and Roaring (32-bit and 64-bit) bitmaps with SIMD-accelerated s
 | --- | --- | --- | --- |
 | `Dense` | `0..Dense.MAX_BITS` (`2^30`) | Canonical trimmed `Vec<u64>` (no trailing zero words) | Portable little-endian `"BDNS"` v1 |
 | `Roaring` | `0..=u32.MAX` | Sorted `keys: Vec<u16>` + inline `Container` (`Array`, `Bitset`, `Run`); bitsets canonical little-endian (`bit i` at `bytes[i >> 3] & (1 << (i & 7))`) | Standard 32-bit Roaring Portable Spec (`12346` / `12347`) |
-| `Roaring64` | `0..=u64.MAX` | Sorted `highs: Vec<u32>` + `buckets: Vec<Roaring>` | Standard 64-bit Roaring Portable Spec |
+| `Roaring64` | `0..=u64.MAX` | `std.BTreeMap<u32, u32>` index + dense `Vec<Roaring>` | Standard 64-bit Roaring Portable Spec |
 
 ## API
 
@@ -56,6 +56,6 @@ assert decoded == b && inter.len() == 2u64
 
 - `Dense` caps backing storage at `Dense.MAX_WORDS = 16_777_216` (`128 MiB`, matching `std.BitSet`); bits must be `< 2^30` (`>= Dense.MAX_BITS` rejected), bounding memory on untrusted indices.
 - `Roaring.decode_portable` recomputes and validates exact popcount for every bitset container, strict monotonicity for every array container, and exact offset table parity on untrusted wire bytes.
-- `Roaring64` stores distinct high-32 buckets in a sorted `Vec<u32>`. Lookups and set merges are `O(log B)` / `O(B)`, and `from_sorted` is `O(n)`, but random single-element insertions across very large numbers of distinct high-32 prefixes incur `O(B)` array shifts.
+- `Roaring64` indexes distinct high-32 buckets with `std.BTreeMap<u32, u32>` over a dense `Vec<Roaring>`. Lookups, insertions, and removals are `O(log B)` in the number of high-32 buckets `B` (plus the 32-bit `Roaring` operation); `from_sorted` and set merges insert each output bucket in `O(log B)`.
 - No frozen/mmap zero-copy views or copy-on-write sharing: bitmaps are single-owner values with explicit `.clone()`; frozen zero-copy deserialization is not implemented.
 - Blood's zero-`unsafe` `Vec.filled` zero-initializes newly allocated 8 KiB bitset buffers before SIMD writes overwrite them.
