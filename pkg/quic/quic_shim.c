@@ -386,7 +386,7 @@ static int bq_client_hello_cb(SSL *ssl, int *al, void *arg) {
             TLSEXT_TYPE_application_layer_protocol_negotiation,
             &alpn,
             &alpn_len)) {
-        if (al) *al = SSL_AD_NO_APPLICATION_PROTOCOL;
+        *al = SSL_AD_NO_APPLICATION_PROTOCOL;
         return SSL_CLIENT_HELLO_ERROR;
     }
     return SSL_CLIENT_HELLO_SUCCESS;
@@ -1863,22 +1863,16 @@ void *blood_quic_conn_server_new(
         return NULL;
     }
     if (read_rv != 0) {
+        const char *detail = ngtcp2_strerror(read_rv);
+        char msg[64];
         uint8_t alert = (read_rv == NGTCP2_ERR_CRYPTO)
             ? ngtcp2_conn_get_tls_alert2(c->conn)
             : 0;
         if (alert != 0) {
-            char msg[64];
-            snprintf(
-                msg,
-                sizeof(msg),
-                "%s (tls alert %u)",
-                ngtcp2_strerror(read_rv),
-                (unsigned)alert
-            );
-            bq_set_err(err_buf, err_cap, err_len, msg);
-        } else {
-            bq_set_err(err_buf, err_cap, err_len, ngtcp2_strerror(read_rv));
+            snprintf(msg, sizeof(msg), "%s (tls alert %u)", detail, (unsigned)alert);
+            detail = msg;
         }
+        bq_set_err(err_buf, err_cap, err_len, detail);
         blood_quic_conn_free(c);
         return NULL;
     }
