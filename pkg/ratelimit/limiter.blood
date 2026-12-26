@@ -23,6 +23,9 @@ pub struct Limiter {
     /// returns `state` to its initial representation still causes later rate changes to bump
     /// `rate_gen`.
     priv used: bool = false,
+    /// Active reservation deficit carried while `params.rate` is [[Rate.zero]].
+    /// Always `.Absent` for finite-positive and unlimited rates.
+    priv zero_deficit: ZeroDeficit = .Absent,
 }
 
 /// Creates a new full [[Limiter]] with the given `config`.
@@ -149,7 +152,10 @@ pub fn Limiter.reserve_n(
 /// pre-reset reservations rather than passing them back to `cancel`.
 @inline
 pub fn Limiter.cancel(mut lim: Limiter, now_ns: u64, reservation: Reservation) {
-    if lim.rate_gen == std.u64.MAX || reservation.rate_gen != lim.rate_gen {
+    if lim.rate_gen == std.u64.MAX
+        || reservation.rate_gen != lim.rate_gen
+        || lim.zero_deficit is .Exact | .Clamped
+    {
         return
     }
     bucket_cancel(lim.params, mut lim.state, now_ns, reservation)
@@ -172,6 +178,65 @@ pub fn Limiter.reset(mut lim: Limiter) {
     lim.state = bucket_state_new()
     lim.rate_gen = 0u64
     lim.used = false
+    lim.zero_deficit = .Absent
+}
+
+/// Preserved active reservation deficit while a [[Limiter]] is held at [[Rate.zero]].
+/// `Exact` stores `whole + rem / den` tokens in canonical reduced form (`den > 0`, `rem < den`,
+/// `gcd(rem, den) == 1`, and `whole > 0 || rem > 0`). `Clamped` preserves fail-closed overflow.
+@derive(Eq, Show, Copy)
+priv enum ZeroDeficit {
+    Absent,
+    Exact {
+        priv whole: u64,
+        priv rem: u64,
+        priv den: u64,
+    },
+    Clamped,
+}
+
+/// Constructs a canonical [[ZeroDeficit.Exact]] from `whole + rem / den`.
+@inline
+priv fn zero_deficit_exact(whole: u64, rem: u64, den: u64) -> ZeroDeficit
+    requires den > 0 && rem < den && (whole > 0 || rem > 0)
+{
+    if rem == 0 {
+        return .Exact { whole, rem: 0, den: 1 }
+    }
+    let g = gcd_u64(rem, den)
+    .Exact { whole, rem: rem / g, den: den / g }
+}
+
+/// Canonical [[BucketState]] at `eff_now` with `debt_lo` set to `consumed` and zero remainder.
+@inline
+priv fn zero_rate_state(eff_now: u64, consumed: u64) -> BucketState {
+    BucketState {
+        last_ns: eff_now,
+        debt_lo: consumed,
+        debt_hi: 0,
+        debt_rem: 0,
+        last_event_hi: 0,
+        last_event_ns: eff_now,
+        debt_clamped: false,
+    }
+}
+
+/// Adds a converted `(def_new, inexact)` finite-rate deficit to `new_p.burst_time`, returning
+/// `.None` on saturation or `u128` overflow.
+@inline
+priv fn debt_from_deficit(new_p: RateParams, converted: (RatTime, bool)) -> Option<RatTime>
+    requires new_p.rate.num > 0
+{
+    let (def_new, inexact) = converted
+    if inexact && rat_is_max(def_new, new_p.rate.num) {
+        return .None
+    }
+    let (sum, ovf) = rat_add(new_p.burst_time, def_new, new_p.rate.num)
+    if ovf {
+        .None
+    } else {
+        .Some(sum)
+    }
 }
 
 /// Updates `lim`'s replenishment rate and burst capacity as of `now_ns`, preserving current token
@@ -181,6 +246,8 @@ pub fn Limiter.reset(mut lim: Limiter) {
 /// before the change (fail-closed no-op, until [[Limiter.reset]]). Burst-only changes preserve the
 /// cancellation generation and do not shorten an outstanding event tail (advancing an older event
 /// to the effective timestamp); debt overflow still clamps the bucket and disables cancellation.
+/// Active reservation debt (and clamped overflow) is preserved in tokens across [[Rate.zero]]
+/// without draining while the rate is zero, and is cleared on [[Rate.unlimited]].
 pub fn Limiter.set_config(mut lim: Limiter, now_ns: u64, config: Config) {
     let old_p: RateParams = lim.params
     let new_p: RateParams = rate_params_new(config)
@@ -193,6 +260,7 @@ pub fn Limiter.set_config(mut lim: Limiter, now_ns: u64, config: Config) {
     if new_p.rate.is_unlimited() {
         lim.params = new_p
         lim.state = bucket_state_new()
+        lim.zero_deficit = .Absent
         return
     }
     // Capture current state at `now_ns` under `old_p`.
@@ -200,46 +268,105 @@ pub fn Limiter.set_config(mut lim: Limiter, now_ns: u64, config: Config) {
     if old_p.rate.is_unlimited() {
         // Was full / unlimited -> starts full under new config.
         lim.params = new_p
-        lim.state = BucketState {
-            last_ns: eff_now,
-            debt_lo: 0,
-            debt_hi: 0,
-            debt_rem: 0,
-            last_event_hi: 0,
-            last_event_ns: eff_now,
-            debt_clamped: false,
-        }
+        lim.state = zero_rate_state(eff_now, 0)
+        lim.zero_deficit = .Absent
         return
     }
     if new_p.rate.is_zero() {
-        let avail: u64 = bucket_available_tokens(old_p, lim.state, eff_now)
-        let kept: u64 = if avail > new_p.burst { new_p.burst } else { avail }
-        lim.params = new_p
-        lim.state = BucketState {
-            last_ns: eff_now,
-            debt_lo: new_p.burst - kept,
-            debt_hi: 0,
-            debt_rem: 0,
-            last_event_hi: 0,
-            last_event_ns: eff_now,
-            debt_clamped: false,
+        let (consumed, deficit): (u64, ZeroDeficit) = if old_p.rate.is_zero() {
+            match lim.zero_deficit {
+                .Absent => {
+                    let avail = std.u64.saturating_sub(old_p.burst, lim.state.debt_lo)
+                    let kept = if avail > new_p.burst { new_p.burst } else { avail }
+                    (new_p.burst - kept, .Absent)
+                },
+                .Exact { whole, rem, den } => (new_p.burst, .Exact { whole, rem, den }),
+                .Clamped => (new_p.burst, .Clamped),
+            }
+        } else if lim.state.debt_clamped {
+            (new_p.burst, .Clamped)
+        } else {
+            let elapsed = std.u64.saturating_sub(eff_now, lim.state.last_ns)
+            let old_debt = RatTime {
+                hi: lim.state.debt_hi,
+                lo: lim.state.debt_lo,
+                rem: lim.state.debt_rem,
+            }
+            let cur_old = rat_sub_u64_sat(old_debt, elapsed)
+            if rat_le(cur_old, old_p.burst_time) {
+                let avail_old = rat_sub_sat(old_p.burst_time, cur_old, old_p.rate.num)
+                let avail = rat_to_tokens_floor(avail_old, old_p.rate.num, old_p.rate.den)
+                let kept = if avail > new_p.burst { new_p.burst } else { avail }
+                (new_p.burst - kept, .Absent)
+            } else {
+                let def_old = rat_sub_sat(cur_old, old_p.burst_time, old_p.rate.num)
+                let split = rat_split_tokens(def_old, old_p.rate.num, old_p.rate.den)
+                let def: ZeroDeficit = match split {
+                    .Some((whole, rem)) => zero_deficit_exact(whole, rem, old_p.rate.den),
+                    .None => .Clamped,
+                }
+                (new_p.burst, def)
+            }
         }
+        lim.params = new_p
+        lim.state = zero_rate_state(eff_now, consumed)
+        lim.zero_deficit = deficit
         return
     }
     if old_p.rate.is_zero() {
-        let avail: u64 = std.u64.saturating_sub(old_p.burst, lim.state.debt_lo)
-        let kept: u64 = if avail > new_p.burst { new_p.burst } else { avail }
-        let missing: u64 = new_p.burst - kept
-        let new_debt: RatTime = mul_div_rat(missing, new_p.rate.den, new_p.rate.num)
-        lim.params = new_p
-        lim.state = BucketState {
-            last_ns: eff_now,
-            debt_lo: new_debt.lo,
-            debt_hi: new_debt.hi,
-            debt_rem: new_debt.rem,
-            last_event_hi: 0,
-            last_event_ns: eff_now,
-            debt_clamped: false,
+        let deficit = lim.zero_deficit
+        lim.zero_deficit = .Absent
+        match deficit {
+            .Absent => {
+                let avail = std.u64.saturating_sub(old_p.burst, lim.state.debt_lo)
+                let kept = if avail > new_p.burst { new_p.burst } else { avail }
+                let missing = new_p.burst - kept
+                let new_debt = mul_div_rat(missing, new_p.rate.den, new_p.rate.num)
+                lim.params = new_p
+                lim.state = BucketState {
+                    last_ns: eff_now,
+                    debt_lo: new_debt.lo,
+                    debt_hi: new_debt.hi,
+                    debt_rem: new_debt.rem,
+                    last_event_hi: 0,
+                    last_event_ns: eff_now,
+                    debt_clamped: false,
+                }
+            },
+            .Exact { whole, rem, den } => {
+                let converted = tokens_to_rat_checked(
+                    whole,
+                    rem,
+                    den,
+                    new_p.rate.num,
+                    new_p.rate.den,
+                )
+                let .Some(sum) = debt_from_deficit(new_p, converted) else {
+                    lim.params = new_p
+                    lim.state = bucket_state_clamped(eff_now, new_p.rate.num)
+                    return
+                }
+                let (ev_hi, ev_lo) = bucket_wait_event_128(
+                    eff_now,
+                    sum,
+                    new_p.burst_time,
+                    new_p.rate.num,
+                )
+                lim.params = new_p
+                lim.state = BucketState {
+                    last_ns: eff_now,
+                    debt_lo: sum.lo,
+                    debt_hi: sum.hi,
+                    debt_rem: sum.rem,
+                    last_event_hi: ev_hi,
+                    last_event_ns: ev_lo,
+                    debt_clamped: false,
+                }
+            },
+            .Clamped => {
+                lim.params = new_p
+                lim.state = bucket_state_clamped(eff_now, new_p.rate.num)
+            },
         }
         return
     }
@@ -276,16 +403,14 @@ pub fn Limiter.set_config(mut lim: Limiter, now_ns: u64, config: Config) {
         }
     } else {
         let def_old: RatTime = rat_sub_sat(cur_old, old_p.burst_time, old_p.rate.num)
-        let (def_new, def_inex): (RatTime, bool) = rat_convert_rate_checked(
+        let converted = rat_convert_rate_checked(
             def_old,
             old_p.rate.num,
             old_p.rate.den,
             new_p.rate.num,
             new_p.rate.den,
         )
-        let def_sat: bool = def_inex && rat_is_max(def_new, new_p.rate.num)
-        let (sum, ovf): (RatTime, bool) = rat_add(new_p.burst_time, def_new, new_p.rate.num)
-        if def_sat || ovf {
+        let .Some(sum) = debt_from_deficit(new_p, converted) else {
             lim.params = new_p
             lim.state = bucket_state_clamped(eff_now, new_p.rate.num)
             return
