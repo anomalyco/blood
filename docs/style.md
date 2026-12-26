@@ -204,7 +204,7 @@ Under `apps/*`, match folder, package, and binary names with `main` in `main.blo
 Keep raw argument bytes for path-taking commands (see [`apps/btoml/main.blood`](../apps/btoml/main.blood), [`apps/bdu/main.blood`](../apps/bdu/main.blood)):
 
 1. Read `std.os.args_bytes()` in `main` and pass a slice to `exec_raw(raw: [std.bytes.Bytes])` for tests.
-2. Parse derived commands (`@derive(cli.Command)`) with `cli.parse_bytes<T>(std.os.args_bytes())` or `cli.parse_versioned_bytes`, using `std.path.OsPath` options and `cli.RawOperand` positionals; on a hand-built `cli.Spec` call `cli.matches_bytes` with `cli.ArgOptions { raw_bytes: true }` or `cli.ArgOptions { raw_pair_value: true }`. Keep paths as `std.path.OsPath` through `std.sys.Fs` `_os` operations; text conversion can merge distinct filenames.
+2. Parse derived commands (`@derive(cli.Command)`) with `cli.parse_bytes<T>(std.os.args_bytes())` or `cli.parse_versioned_bytes`, using `std.path.OsPath` options and `cli.RawOperand` positionals; on a hand-built `cli.Spec` call `cli.matches_bytes` with `raw_bytes: true` or `raw_pair_value: true` in a `cli.Arg` passed to `Spec.push_arg`. Keep paths as `std.path.OsPath` through `std.sys.Fs` `_os` operations; text conversion can merge distinct filenames.
 3. Test a non-UTF-8 name beside one containing U+FFFD.
 
 ## 7. Linting and enforcement
