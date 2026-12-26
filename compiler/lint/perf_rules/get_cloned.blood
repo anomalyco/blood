@@ -49,6 +49,124 @@ priv fn gc_read_only(g: blood.cfg.Cfg, site: blood.cfg.UseId) -> bool {
     g.uses.rows[i].how is blood.cfg.Use.View | blood.cfg.Use.Value
 }
 
+@derive(Copy)
+priv enum GcStrParam {
+    AcceptsView
+    MayEscape
+    CheckOutputs
+}
+
+/// Whether `arg` peels to `str`, a type parameter, or an unresolved type (matching the
+/// borrowed-string escape check in `compiler/own/check/calls.blood`). Fails closed on bad IDs.
+priv fn gc_arg_is_text(g: blood.cfg.Cfg, arg: blood.cfg.Arg) -> bool {
+    let .Some(ty) = copy_arg_ty(g, arg) else { return true }
+    let .Some(idx) = peel_sig_ty_idx(g.types, ty) else { return true }
+    g.types.nodes[idx] is .Str | .Param | .Infer
+}
+
+/// Whether `arg` peels to a callable (`Closure` or `Fn`), which can retain a copied string in
+/// its captures (`flow_call_reaches_callable` in `compiler/own/flow/step.blood`). Fails closed.
+priv fn gc_arg_is_callable(g: blood.cfg.Cfg, arg: blood.cfg.Arg) -> bool {
+    let .Some(ty) = copy_arg_ty(g, arg) else { return true }
+    let .Some(idx) = peel_sig_ty_idx(g.types, ty) else { return true }
+    g.types.nodes[idx] is .Closure | .Fn | .Infer
+}
+
+/// Whether formal parameter `k` is explicitly `view`, `mut`, or a slice, which `[access]`
+/// accepts for a borrowed `view str` without consulting callee `FactsSig.transient`.
+priv fn gc_formal_accepts_view(sig: blood.Sig, params: Vec<blood.SigParam>, k: u64) -> bool {
+    if k >= params.len() { return false }
+    let pi = blood.Ordinal.index(params[k].ty)
+    if pi >= sig.types.nodes.len() { return false }
+    sig.types.nodes[pi] is .View | .Mut | .Slice
+}
+
+/// Classify how a resolved callee signature treats a borrowed `str` at argument `k`.
+priv fn gc_classify_str_param(sig: blood.Sig, info: BorrowCallee, k: u64) -> GcStrParam {
+    if info.foreign || info.ptr_params != 0 || info.variadic_from is .Some {
+        return .MayEscape
+    }
+    match sig.node {
+        .Fn { params, needs, fails: row, from, forwards_fails, .. }
+            if info.op_idx == std.u32.MAX =>
+        {
+            if gc_formal_accepts_view(sig, params, k) { return .AcceptsView }
+            if needs.len() != 0 || row.len() != 0 || forwards_fails
+                || copy_from_names_param(from, k.to_u32())
+            {
+                return .MayEscape
+            }
+            for pi in 0..params.len() {
+                if pi == k { continue }
+                let .Some(idx) = peel_sig_ty_idx(sig.types, params[pi].ty) else {
+                    return .MayEscape
+                }
+                if sig.types.nodes[idx] is .Closure | .Fn | .Infer { return .MayEscape }
+            }
+            .CheckOutputs
+        }
+        .Service { ops, .. } | .Trait { ops, .. }
+            if info.op_idx.to_u64() < ops.len() =>
+        {
+            if gc_formal_accepts_view(sig, ops[info.op_idx.to_u64()].params, k) {
+                .AcceptsView
+            } else {
+                .MayEscape
+            }
+        }
+        _ => .MayEscape,
+    }
+}
+
+/// Whether passing a borrowed `str` (after rewriting `get_cloned` to `get_view`) at `args[k]`
+/// may be rejected by `[access]` with `view_escapes`. `LintSubject` does not carry callee
+/// `FactsSig` summaries, so bare-`str` formals are rejected whenever the callee is unresolved,
+/// effectful, fallible, a trait/service op, returns a non-`Copy` value, or takes a `mut` or
+/// callable sibling argument.
+priv fn gc_call_str_may_escape(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    callee: blood.Callee,
+    evidence: Vec<blood.EvidenceId>,
+    dst: blood.cfg.TempId,
+    args: Vec<blood.cfg.Arg>,
+    conventions: Vec<blood.Binder>,
+    k: u64,
+    mut copy_cache: PerfCopyCache,
+) -> bool {
+    if !gc_arg_is_text(g, args[k]) { return false }
+    let .Some(info) = copy_resolve_callee(subject, g, callee, evidence) else { return true }
+    let cls = if info.row_is_self {
+        let .Some(own) = subject.sig else { return true }
+        gc_classify_str_param(own, info, k)
+    } else {
+        let ru = info.sig_row.to_u64()
+        if ru >= subject.env.sig_count() { return true }
+        gc_classify_str_param(subject.env.sig_view(ru), info, k)
+    }
+    match cls {
+        .AcceptsView => false,
+        .MayEscape => true,
+        .CheckOutputs => {
+            let di = blood.Ordinal.index(dst)
+            if di >= g.temps.rows.len()
+                || !gc_copy_safe(subject, g, g.temps.rows[di], mut copy_cache)
+            {
+                return true
+            }
+            for aj in 0..args.len() {
+                if aj == k { continue }
+                if aj >= conventions.len() || conventions[aj] is .Mut
+                    || gc_arg_is_callable(g, args[aj])
+                {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
 priv fn gc_temp_tainted(tainted: Vec<bool>, temp: blood.cfg.TempId) -> bool {
     let ti = blood.Ordinal.index(temp)
     ti < tainted.len() && tainted[ti]
@@ -120,11 +238,25 @@ priv fn gc_bound_read_only(subject: LintSubject, g: blood.cfg.Cfg, bound: Vec<bo
                 if !gc_read_only(g, site) { if !gc_mark_bad(tc, mut bad) { return false } }
                 else { gc_flow_touch(subject, g, mut tainted, mut work, mut edge_slot, mut edge_lists, tc, dst, mut copy_cache) }
             }
-            blood.cfg.Op.Call { dst, args, conventions, .. } => for j in 0..args.len() {
-                let tc = gc_arg_touch(g, bound, tn, args[j])
-                let bad_a = (args[j] is blood.cfg.Arg.Site { site } && !gc_read_only(g, site)) || j >= conventions.len() || !(conventions[j] is blood.Binder.View)
-                if bad_a { if !gc_mark_bad(tc, mut bad) { return false } }
-                else { gc_flow_touch(subject, g, mut tainted, mut work, mut edge_slot, mut edge_lists, tc, dst, mut copy_cache) }
+            blood.cfg.Op.Call { dst, callee, args, evidence, conventions, .. } => {
+                for j in 0..args.len() {
+                    let tc = gc_arg_touch(g, bound, tn, args[j])
+                    let bad_a = (args[j] is blood.cfg.Arg.Site { site } && !gc_read_only(g, site))
+                        || j >= conventions.len()
+                        || !(conventions[j] is blood.Binder.View)
+                        || (!(tc is .None) && gc_call_str_may_escape(
+                            subject, g, callee, evidence, dst, args, conventions, j,
+                            mut copy_cache,
+                        ))
+                    if bad_a {
+                        if !gc_mark_bad(tc, mut bad) { return false }
+                    } else {
+                        gc_flow_touch(
+                            subject, g, mut tainted, mut work, mut edge_slot, mut edge_lists,
+                            tc, dst, mut copy_cache,
+                        )
+                    }
+                }
             }
             blood.cfg.Op.Intrinsic { dst, row, args, .. } => {
                 let n = args.len(); let info = blood.intrinsics.row_at(row)
