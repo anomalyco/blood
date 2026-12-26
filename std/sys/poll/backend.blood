@@ -1176,3 +1176,274 @@ priv fn poll_cancel_cell(mut p: std.sys.Poller) -> u64 {
     };
     cell
 }
+
+/// Outcome of one cancellation-armed POSIX socket wait ([[std.os.net_poll_armed]]).
+@derive(Copy)
+priv enum std.os.NetPollArmed {
+    /// No wake channel could be used (or the wake descriptor failed); run the sliced fallback.
+    Fallback,
+    /// The wait returned empty or on `EINTR` while the scope stayed live.
+    Empty,
+    /// The target socket reported non-zero `revents`.
+    Ready,
+}
+
+/// Marks `cell` closed and reports whether no [[std.rt.poll_cancel_wake]] was in flight. Declared
+/// under `namespace std.sys` to reuse `WAKE_*` layout constants without duplicating them, while
+/// named in `std.rt` so [[std.rt.net_wake_close_cell]] stays step-uncounted.
+@inline
+priv fn std.rt.net_wake_mark_closed(cell: u64) -> bool {
+    let prev = std.rt.atomic_fetch_or_at<u64>(cell + WAKE_OFF_STATE, WAKE_STATE_CLOSED, .SeqCst)
+    (prev & WAKE_INFLIGHT_MASK) == 0
+}
+
+@inline
+priv fn std.rt.net_wake_is_posix_kind(kind: u32) -> bool {
+    kind == WAKE_KIND_EVENTFD || kind == WAKE_KIND_KQUEUE
+}
+
+@inline
+priv fn std.rt.net_wake_is_win_kind(kind: u32) -> bool {
+    kind == WAKE_KIND_WINSOCK
+}
+
+/// Drops `cell` from [[std.rt.TLS_NET_WAKE]] (if still installed) and closes it.
+priv fn std.net_wake_discard(cell: u64, close_handle: bool) {
+    if cell == 0 { return }
+    if std.rt.net_wake_tls_get() == cell {
+        std.rt.net_wake_tls_set(0)
+    }
+    std.rt.net_wake_close_cell(cell, close_handle)
+}
+
+/// Returns the calling thread's standalone internal cancellation wake cell (reusing the 64-byte
+/// [[std.rt.poll_cancel_wake]] layout with a single reference, separate from any `Poller`),
+/// opening it on first use. Returns `0` under the VM, on Wasm, or when the OS cannot open a
+/// descriptor (for example `EMFILE`).
+priv fn std.net_wake_cell_get() -> u64 {
+    if std.perf.steps() != 0 || std.os.target() is .Wasm { return 0 }
+    let tag = if std.os.target() is .Windows {
+        std.sys.WAKE_CHANNEL_TOKEN.raw
+    } else {
+        std.rt.net_wake_pid()
+    }
+    let cur = std.rt.net_wake_tls_get()
+    if cur != 0 {
+        if std.os.target() is .Windows || wake_cell_token(cur) == tag { return cur }
+        // Inherited across POSIX `fork(2)`: close the child's `eventfd` copy on Linux so it never
+        // drains the parent's wake; leave Darwin's un-inherited `kqueue` number untouched.
+        std.rt.net_wake_tls_set(0)
+        std.rt.net_wake_close_cell(cur, std.os.linux())
+    }
+    let cell = if std.os.linux() {
+        let efd = uring_open_eventfd()
+        if efd < 0 { return 0 }
+        wake_cell_new(WAKE_KIND_EVENTFD, efd, tag)
+    } else if std.os.target() is .MacOs {
+        let kq = match (try poll_open_raw()) {
+            .Ok(fd) => fd,
+            .Err(_) => return 0,
+        }
+        if (try darwin_register_wake(kq, std.sys.Token { raw: tag })) is .Err(_) {
+            provide { std.os.Libc } { std.os.close_quiet(move std.os.from_raw(kq)) }
+            return 0
+        }
+        wake_cell_new(WAKE_KIND_KQUEUE, kq, tag)
+    } else if std.os.target() is .Windows {
+        let (rd, wr) = match (try win_waker_open_pair()) {
+            .Ok(pair) => pair,
+            .Err(_) => return 0,
+        }
+        wake_cell_new_win(rd, wr, tag)
+    } else {
+        return 0
+    }
+    let _ = std.rt.atomic_fetch_or_at<u32>(cell + WAKE_OFF_FLAGS, WAKE_FLAG_INTERNAL, .Release)
+    wake_cell_dec(cell)
+    std.rt.net_wake_tls_set(cell)
+    cell
+}
+
+/// Windows loopback wake read `SOCKET` for a [[std.net_wake_cell_get]] cell.
+priv fn std.net_wake_win_sock(cell: u64) -> u64 {
+    wake_cell_win_read_sock(cell)
+}
+
+/// Whether [[std.rt.poll_cancel_wake]] has set `WAKE_FLAG_CANCEL` on `cell` since its last drain.
+priv fn std.net_wake_has_cancel(cell: u64) -> bool {
+    cell != 0 && (std.rt.atomic_load_at<u32>(cell + WAKE_OFF_FLAGS, .Acquire) & WAKE_FLAG_CANCEL) != 0
+}
+
+/// Pops the single `EV_CLEAR` `EVFILT_USER` wake event from standalone Darwin `kq` without waiting.
+priv fn darwin_drain_wake(kq: i32) {
+    if !(std.os.target() is .MacOs) { return }
+    let zero = std.os.Kevent64.zero()
+    let ev = std.os.Kevent64.zero()
+    let ts = std.os.Timespec { sec: 0, nsec: 0 }
+    provide { std.os.KqueueSys } {
+        loop {
+            let again = try {
+                let _ = std.os.KqueueSys.kevent64_one(kq, zero, 0, mut ev, 1, 0, .Some(ts))?
+                false
+            } catch {
+                std.os.Errno { code } => code == std.os.EINTR,
+            }
+            if !again { break }
+        }
+    }
+}
+
+/// Drains a standalone [[std.net_wake_cell_get]] cell's kernel signal and clears
+/// `WAKE_FLAG_CANCEL`. Call only while no `CancelWaitNode` is armed on `cell`.
+priv fn std.net_wake_drain(cell: u64) {
+    if cell == 0 { return }
+    if std.os.linux() {
+        let efd = wake_cell_fd(cell)
+        if efd >= 0 { provide { std.os.EpollSys } { let _ = linux_drain_eventfd(efd) } }
+    } else if std.os.target() is .MacOs {
+        let kq = wake_cell_fd(cell)
+        if kq >= 0 { darwin_drain_wake(kq) }
+    } else if std.os.target() is .Windows {
+        let rd = wake_cell_win_read_sock(cell)
+        if rd != WAKE_NO_SOCK { win_waker_drain(rd) }
+    }
+    let _ = wake_consume(cell)
+}
+
+/// Millisecond timeout for an armed socket wait: `left_ms` (`-1` for none) capped by
+/// [[CANCEL_POLL_BACKSTOP_NS]] and any active pool rescue slice `pool_ns`.
+priv fn std.net_wake_step_ms(left_ms: i32, pool_ns: u64) -> i32 {
+    let slice_ns = if pool_ns == 0 {
+        CANCEL_POLL_BACKSTOP_NS
+    } else {
+        std.num.min<u64>(pool_ns, CANCEL_POLL_BACKSTOP_NS)
+    }
+    let cap = std.sys.poll_timeout_ms(.Some(slice_ns))
+    if left_ms < 0 || left_ms > cap { cap } else { left_ms }
+}
+
+/// One POSIX `poll(2)` on `raw` paired with the calling thread's cancellation wake descriptor.
+/// Callers must have just observed `CANCEL_SCOPE_LIVE` and [[std.rt.cancel_poll_trackable]] while
+/// holding an active `std.rt.enter_blocking` bracket, with `left_ms != 0`.
+priv fn std.os.net_poll_armed(
+    raw: i32,
+    events: i16,
+    left_ms: i32,
+    pool_ns: u64,
+) -> std.os.NetPollArmed needs { std.os.Libc } fails { std.os.Errno } {
+    if !(std.os.linux() || std.os.target() is .MacOs) { return .Fallback }
+    let cell = std.net_wake_cell_get()
+    if cell == 0 { return .Fallback }
+    let wake_fd = wake_cell_fd(cell)
+    if wake_fd < 0 { return .Fallback }
+    if std.net_wake_has_cancel(cell) { std.net_wake_drain(cell) }
+    let step = std.net_wake_step_ms(left_ms, pool_ns)
+    let pfd = std.os.poll_batch(raw, events)
+    pfd.items[1] = std.os.PollFd { fd: wake_fd, events: std.os.POLLIN, revents: 0 }
+    let node = std.rt.cancel_poll_node(cell)
+    if !std.rt.cancel_poll_arm(node) {
+        // Scope flipped live -> cancelled mid-entry: still deliver an already-ready socket, else
+        // fail at once instead of paying the 20 ms already-cancelled throttle.
+        let ready = try {
+            std.os.Libc.poll(mut pfd, std.ffi.CNfds.from_u64(1), 0)? > 0
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        if ready { return .Ready }
+        fail std.os.Errno { code: std.os.ECANCELED }
+    }
+    let got: std.os.Attempt<i32> = {
+        defer std.rt.cancel_wait_unregister(node)
+        try {
+            .Done(std.os.Libc.poll(mut pfd, std.ffi.CNfds.from_u64(2), step)?)
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        }
+    }
+    // `node` is now unlinked and any in-flight `poll_cancel_wake` has returned before draining.
+    let (sock_rev, wake_rev) = match got {
+        .Done(rc) if rc > 0 => (pfd.items[0].revents, pfd.items[1].revents),
+        _ => (0i16, 0i16),
+    }
+    let wake_bad = (wake_rev & (std.os.POLLERR | std.os.POLLHUP | std.rt.TH_POLLNVAL)) != 0
+    if wake_bad {
+        std.net_wake_discard(cell, (wake_rev & std.rt.TH_POLLNVAL) == 0)
+    } else if wake_rev != 0 || std.net_wake_has_cancel(cell) {
+        std.net_wake_drain(cell)
+    }
+    let settled = std.os.settle(got)?
+    if settled is .Some(rc) && rc > 0 && sock_rev != 0 {
+        return .Ready
+    }
+    if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED {
+        fail std.os.Errno { code: std.os.ECANCELED }
+    }
+    if settled is .Some(rc) && rc == 0 && pool_ns != 0 {
+        std.rt.pool_block_hint()
+    }
+    if wake_bad { .Fallback } else { .Empty }
+}
+
+namespace std.rt;
+
+@inline
+priv fn net_wake_tls_get() -> u64 { tls_get(TLS_NET_WAKE) }
+
+@inline
+priv fn net_wake_tls_set(cell: u64) { tls_set(TLS_NET_WAKE, cell) }
+
+/// Current POSIX process id for tagging [[TLS_NET_WAKE]] across `fork(2)`.
+priv fn net_wake_pid() -> u64 {
+    if !(std.os.linux() || std.os.target() is .MacOs) { return 0 }
+    let pid = provide { std.sys.FsSys } { std.sys.FsSys.getpid() }
+    if pid > 0 { pid.to_u64() } else { 0 }
+}
+
+/// Closes a standalone [[TLS_NET_WAKE]] cell and drops its single reference. Callers must ensure
+/// no `CancelWaitNode` is armed on `cell` ([[cancel_wait_unregister]] has returned, so no
+/// [[poll_cancel_wake]] is in flight). When `close_handle` is `false`, skips closing the
+/// read/POSIX descriptor (used on `POLLNVAL` or a Darwin `kqueue` not inherited across `fork(2)`).
+/// Lives in `std.rt` so `worker_teardown` introduces no counted call edge.
+priv fn net_wake_close_cell(cell: u64, close_handle: bool) {
+    if cell == 0 { return }
+    wake_check_live(net_wake_mark_closed(cell))
+    let kind = wake_cell_kind(cell)
+    if net_wake_is_posix_kind(kind) {
+        if close_handle && (std.os.linux() || std.os.target() is .MacOs) {
+            let fd = wake_cell_fd(cell)
+            if fd >= 0 {
+                let _ = provide { NetWakeCloseSys } { NetWakeCloseSys.close(fd) }
+            }
+        }
+    } else if net_wake_is_win_kind(kind) {
+        if std.os.target() is .Windows {
+            if close_handle { win_wsa_close_socket(wake_cell_win_read_sock(cell)) }
+            win_wsa_close_socket(wake_cell_win_write_sock(cell))
+        }
+    }
+    wake_cell_dec(cell)
+}
+
+/// Releases the calling thread's cached [[TLS_NET_WAKE]] cell, if any. Idempotent and
+/// step-uncounted for `worker_teardown`.
+priv fn net_wake_thread_exit() {
+    if std.os.target() is .Wasm { return }
+    let cell = tls_get(TLS_NET_WAKE)
+    if cell == 0 { return }
+    tls_set(TLS_NET_WAKE, 0)
+    // Darwin does not inherit `kqueue` descriptors across `fork(2)`, so avoid closing a descriptor
+    // number a child may have reused. Linux inherits its own copy of `eventfd`, so close it.
+    let close_handle = if std.os.target() is .MacOs {
+        wake_cell_token(cell) == net_wake_pid()
+    } else {
+        true
+    }
+    net_wake_close_cell(cell, close_handle)
+}
+
+/// Uncounted POSIX `close(2)` for [[net_wake_close_cell]] (`std.os.FdAtSys.close` is sealed to
+/// `std.os`, and `std.os.close_quiet` is step-counted).
+@target(os: "linux", os: "macos")
+priv shareable extern service NetWakeCloseSys {
+    fn close(fd: i32) -> i32 = "close";
+}

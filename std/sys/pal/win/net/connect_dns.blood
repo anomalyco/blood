@@ -1,11 +1,93 @@
 /// Windows Winsock2 TCP connect (blocking, deadline, async) and DNS lookup helpers for `std/sys/pal/win/net.blood`.
 namespace std;
 
+/// Two-slot contiguous `WSAPOLLFD` array for waiting on a socket beside the thread's wake socket.
+@derive(Copy)
+@repr(C)
+priv struct WinPollPair {
+    items: [std.sys.WsaPollFd; 2],
+}
+
+priv fn win_poll_pair_addr(p: WinPollPair) -> u64 = @intrinsic("atomic_addr");
+
+/// Outcome of one cancellation-armed Windows `WSAPoll` wait ([[win_net_poll_armed]]).
+@derive(Copy)
+priv enum WinPollArmed {
+    Fallback,
+    Empty,
+    Ready(i16),
+}
+
+/// One `WSAPoll` on `sock` paired with the calling thread's loopback cancellation wake socket.
+/// Callers must have just observed `CANCEL_SCOPE_LIVE` and [[std.rt.cancel_poll_trackable]] while
+/// holding an active `std.rt.enter_blocking` bracket, with `left_ms != 0`.
+priv fn win_net_poll_armed(sock: u64, ev: i16, left_ms: i32, pool_ns: u64) -> WinPollArmed fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) { return .Fallback }
+    let cell = net_wake_cell_get()
+    if cell == 0 { return .Fallback }
+    let wake_sock = net_wake_win_sock(cell)
+    if wake_sock == std.sys.WIN_INVALID_SOCKET || wake_sock == 0 { return .Fallback }
+    if net_wake_has_cancel(cell) { net_wake_drain(cell) }
+    let step = net_wake_step_ms(left_ms, pool_ns)
+    let node = std.rt.cancel_poll_node(cell)
+    if !std.rt.cancel_poll_arm(node) {
+        let probe = std.sys.WsaPollFd.new(sock, ev)
+        let prc = provide { WinNetSys } { WinNetSys.wsa_poll(mut probe, 1u32, 0i32) }
+        if prc > 0 && probe.revents != 0 {
+            if (probe.revents & std.sys.WSA_POLLNVAL) != 0 { fail std.os.Errno { code: std.os.EBADF } }
+            return .Ready(probe.revents)
+        }
+        fail std.os.Errno { code: std.os.ECANCELED }
+    }
+    let pair = WinPollPair {
+        items: [
+            std.sys.WsaPollFd.new(sock, ev),
+            std.sys.WsaPollFd.new(wake_sock, std.sys.WSA_POLLRDNORM),
+        ],
+    }
+    let addr = win_poll_pair_addr(pair)
+    let (rc, err_code) = {
+        defer std.rt.cancel_wait_unregister(node)
+        let r = std.rt.win_wsa_poll_many(addr, 2u32, step)
+        let e = if r == std.sys.WIN_SOCKET_ERROR { win_last_wsa_errno() } else { 0i32 }
+        (r, e)
+    }
+    let (sock_rev, wake_rev) = if rc > 0 {
+        let s0 = std.rt.cell_load_at<std.sys.WsaPollFd>(addr)
+        let s1 = std.rt.cell_load_at<std.sys.WsaPollFd>(addr + std.mem.size_of<std.sys.WsaPollFd>())
+        (s0.revents, s1.revents)
+    } else {
+        (0i16, 0i16)
+    }
+    let _ = std.u64.black_box(addr)
+    let wake_bad = (wake_rev & (std.sys.WSA_POLLERR | std.sys.WSA_POLLHUP | std.sys.WSA_POLLNVAL)) != 0
+    if wake_bad {
+        net_wake_discard(cell, (wake_rev & std.sys.WSA_POLLNVAL) == 0)
+    } else if wake_rev != 0 || net_wake_has_cancel(cell) {
+        net_wake_drain(cell)
+    }
+    if rc == std.sys.WIN_SOCKET_ERROR && err_code != std.os.EINTR {
+        fail std.os.Errno { code: err_code }
+    }
+    if rc > 0 && sock_rev != 0 {
+        if (sock_rev & std.sys.WSA_POLLNVAL) != 0 { fail std.os.Errno { code: std.os.EBADF } }
+        return .Ready(sock_rev)
+    }
+    if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED {
+        fail std.os.Errno { code: std.os.ECANCELED }
+    }
+    if rc == 0 && pool_ns != 0 {
+        std.rt.pool_block_hint()
+    }
+    if wake_bad { .Fallback } else { .Empty }
+}
+
 /// Waits for an in-progress Winsock `connect` on `sock` via `WSAPoll` with `WSA_POLLWRNORM`
 /// (`0x0010`), checks `revents & (WSA_POLLWRNORM | WSA_POLLERR | WSA_POLLHUP)`, and translates
 /// `SO_ERROR` through `wsa_err_to_errno`. `has_deadline == 0` waits indefinitely. Only when
-/// `sliced != 0` (caller holds an active `std.rt.enter_blocking` bracket) are waits cut into
-/// [[std.net_wait_slice_ns]] slices, ended by a cancelled scope (`ECANCELED`), and
+/// `sliced != 0` (caller holds an active `std.rt.enter_blocking` bracket) are waits armed with the
+/// thread's cancellation wake channel in live trackable scopes (falling back to
+/// [[std.net_wait_slice_ns]] slices otherwise), ended by a cancelled scope (`ECANCELED`), and
 /// `std.rt.pool_block_hint()` issued.
 ///
 /// Minimum OS floor: Windows 10 version 2004 (build 19041) or later, where Microsoft fixed
@@ -17,6 +99,29 @@ priv fn win_wait_connect(raw: i32, sock: u64, has_deadline: u32, end_ns: u64, sl
     let began_ns: u64 = std.rt.monotonic_ns()
     let revents: i16 = loop {
         let pool_ns: u64 = if sliced != 0u32 { std.rt.pool_host_wait_slice_ns() } else { 0u64 }
+        if sliced != 0u32
+            && std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_LIVE
+            && std.rt.cancel_poll_trackable()
+        {
+            let left = if has_deadline != 0u32 {
+                let l = std.os.remaining_ms(end_ns, std.rt.monotonic_ns())
+                if l <= 0i32 { fail std.os.Errno { code: std.os.ETIMEDOUT } }
+                l
+            } else {
+                -1i32
+            }
+            match win_net_poll_armed(sock, std.sys.WSA_POLLWRNORM, left, pool_ns)? {
+                .Ready(rev) => {
+                    if std.sys.wsa_connect_revents_ready(rev) { break rev }
+                    if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED {
+                        fail std.os.Errno { code: std.os.ECANCELED }
+                    }
+                    continue
+                },
+                .Empty => continue,
+                .Fallback => (),
+            }
+        }
         let s: u64 = if sliced != 0u32 { net_wait_slice_ns(began_ns, pool_ns)? } else { 0u64 }
         let left: i32 = if has_deadline != 0u32 {
             let l = std.os.remaining_ms(end_ns, std.rt.monotonic_ns())
@@ -241,7 +346,8 @@ priv fn std.os.win_net_confirmed_blocking(raw: i32) -> bool {
 }
 
 /// Waits for Winsock socket `raw` to become ready for the operation `kind` in a call begun at
-/// `began_ns`, polling with `WSAPoll` in [[std.net_wait_slice_ns]] slices, failing `ECANCELED` once
+/// `began_ns`, polling with `WSAPoll` (armed with the thread's cancellation wake channel in live
+/// trackable scopes, else in [[std.net_wait_slice_ns]] slices), failing `ECANCELED` once
 /// the calling task's scope is cancelled, and honoring the socket's own
 /// `SO_SNDTIMEO` / `SO_RCVTIMEO` timeout as a monotonic deadline (skipped for `kind == 0`, which
 /// waits with no deadline). Already-nonblocking sockets return immediately. `kind` selects the
@@ -305,6 +411,22 @@ priv fn win_net_wait_ready_sliced(raw: i32, kind: u8, began_ns: u64) fails { std
     let ev: i16 = if is_send { std.sys.WSA_POLLWRNORM } else { std.sys.WSA_POLLRDNORM }
     loop {
         let pool_ns: u64 = std.rt.pool_host_wait_slice_ns()
+        if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_LIVE
+            && std.rt.cancel_poll_trackable()
+        {
+            let left = if has_dl != 0u32 {
+                let l = std.os.remaining_ms(end_ns, std.rt.monotonic_ns())
+                if l <= 0i32 { fail std.os.Errno { code: std.os.ETIMEDOUT } }
+                l
+            } else {
+                -1i32
+            }
+            match win_net_poll_armed(sock, ev, left, pool_ns)? {
+                .Ready(_) => return (),
+                .Empty => continue,
+                .Fallback => (),
+            }
+        }
         let s: u64 = net_wait_slice_ns(began_ns, pool_ns)?
         if s == 0u64 && has_dl == 0u32 {
             return ()
