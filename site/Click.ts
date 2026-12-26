@@ -1,9 +1,9 @@
-import {playSfx, sfxAudible, sfxContext} from "./bloodSfx"
-import {air as playAir, nextHeat, noiseBuffer, swell as makeSwell, tone as playTone} from "./SfxVoice"
+import {cuedRecently, playPaper, playSfx, sfxAudible, sfxContext} from "./bloodSfx"
+import {air as playAir, noiseBuffer, swell as makeSwell, tone as playTone} from "./SfxVoice"
 
-// Every press makes one short, dry click. Quick presses in a row, or a held
-// arrow key, get quieter.
-let heat = 0, last = -1e9
+// Every plain press is the soft paper press from bloodSfx.ts. The Star on GitHub
+// link gets a slightly brighter one.
+const STAR = ".star-link,a[href=\"https://github.com/anomalyco/blood\"]"
 
 const swell = (ac: AudioContext, peak: number, attack: number, length: number) =>
   makeSwell(ac, ac.destination, ac.currentTime, peak, attack, length)
@@ -14,15 +14,9 @@ const air = (ac: AudioContext, from: number, to: number, q: number, out: AudioNo
   playAir(ac, out, ac.currentTime, from, to, q, length, Math.random()*.4, buf, .02)
 }
 
+/** One plain press. build.ts points the "tab" and "tick" cues here as well. */
 export function click(ac: AudioContext, gain: number) {
-  const now = performance.now()
-  heat = nextHeat(heat, last, now, 900, .12)
-  last = now
-  const loud = gain*(1 - 1.06*Math.max(0, heat-.2)), hz = 1500 + Math.random()*180
-  if (loud < .01) return
-  air(ac, 3400, 2300, 1.1, swell(ac, .19*loud, .0008, .014), .014)
-  tone(ac, hz, hz*.5, swell(ac, .08*loud, .001, .022), .022)
-  tone(ac, 210, 120, swell(ac, .08*loud, .002, .04), .04)
+  playPaper(ac, "button", gain)
 }
 
 /** The camera moving through the sky: up when it closes in, down when it backs away. */
@@ -40,10 +34,10 @@ export function clicks() {
   let x = 0, y = 0
   const down = (e: PointerEvent) => { x = e.clientX; y = e.clientY }
   const up = (e: MouseEvent) => {
-    if (!(e.target instanceof Element) || performance.now()-last < 60) return
+    if (!(e.target instanceof Element) || cuedRecently()) return
     if (e.detail && Math.hypot(e.clientX-x, e.clientY-y) > 5) return
     const hit = e.target.closest("button,[role=button],a")
-    if (hit && !hit.closest(".bs-command,.bs-lockup,.liquid,.ui-controls,[disabled],[role=slider]")) playSfx("tick")
+    if (hit && !hit.closest(".bs-command,.bs-lockup,.liquid,.ui-controls,[disabled],[role=slider]")) playSfx(hit.closest(STAR) ? "star" : "tick")
   }
   document.addEventListener("pointerdown", down, {passive:true})
   document.addEventListener("click", up)

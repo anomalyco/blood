@@ -1,20 +1,17 @@
 /**
  * Procedural UI micro-foley & simulation-reactive synth engine for blood-lang.org:
- *  - Short tactile UI cues (tabs, copy, drop, chips) synthesized by `/wasm/blood_sfx.wasm`
- *    (safe Blood compiled to wasm32-unknown-unknown, 0 imports, 0 unsafe).
+ *  - Short tactile UI cues (buttons, tabs, links, copy, drop): a soft paper press, rendered
+ *    offline in this file at 48 kHz with nothing below 300 Hz (see "Paper press" below).
  *  - Sustained, physics-matched simulation gestures (rising held scan hum, ink-arc glides,
  *    proof strikethroughs, power-cut sags, WAL recovery sweeps, sorted vs unsorted scales)
  *    synthesized on the same Web Audio graph in one cohesive dark-analog D-minor palette.
  */
 
-export type SfxKind = "tab" | "copy" | "drop" | "tick" | "pop" | "grow"
+export type SfxKind = "tab" | "copy" | "drop" | "tick" | "star" | "pop" | "grow"
 export type GlideVoice = "ink" | "powerdown" | "recover" | "shimmer" | "dissolve"
 export type ResolveKind = "land" | "strike" | "check" | "reject"
 
-/**
- * The one voice the page ships: `blood_sfx.wasm`'s "reese sub". Every cue, hum and glide is in
- * it, so there is no bank to choose between and none to leak into the bundle.
- */
+/** `blood_sfx.wasm`'s "reese sub" bank, kept only for the rare cues the paper press doesn't cover. */
 const BANK = 4
 
 interface BloodSfxWasm {
@@ -25,9 +22,9 @@ interface BloodSfxWasm {
 }
 
 const MUTE_KEY = "blood:sfx-muted"
-const KIND_ID: Record<SfxKind, number> = { tab: 0, copy: 1, drop: 2, tick: 3, pop: 4, grow: 5 }
-const KIND_SEC: Record<SfxKind, number> = { tab: 0.078, copy: 0.142, drop: 0.142, tick: 0.056, pop: 0.058, grow: 0.026 }
-const BASS_PEAK: Record<SfxKind, number> = { tab: 0.29, copy: 0.42, drop: 0.34, tick: 0.22, pop: 0.25, grow: 0.14 }
+const KIND_ID: Record<SfxKind, number> = { tab: 0, copy: 1, drop: 2, tick: 3, star: 3, pop: 4, grow: 5 }
+const KIND_SEC: Record<SfxKind, number> = { tab: 0.078, copy: 0.142, drop: 0.142, tick: 0.056, star: 0.056, pop: 0.058, grow: 0.026 }
+const BASS_PEAK: Record<SfxKind, number> = { tab: 0.29, copy: 0.42, drop: 0.34, tick: 0.22, star: 0.22, pop: 0.25, grow: 0.14 }
 
 const SYNTH_PITCHES = [0.8909, 1.0, 1.1225, 1.1892, 1.3348, 1.4983, 1.0, 1.1892] as const
 const SEEDS = [0.4173, 0.2917, 0.6341, 0.7823, 0.3519, 0.5629, 0.8191, 0.2387] as const
@@ -42,7 +39,9 @@ let wasmPromise: Promise<BloodSfxWasm | null> | null = null
 let wasmReady: BloodSfxWasm | null = null
 let ctx: AudioContext | null = null
 const cache = new Map<string, AudioBuffer>()
-const lastByKind: Record<SfxKind, number> = { tab: 0, copy: 0, drop: 0, tick: 0, pop: 0, grow: 0 }
+const lastByKind: Record<SfxKind, number> = { tab: 0, copy: 0, drop: 0, tick: 0, star: 0, pop: 0, grow: 0 }
+/** When the last cue sounded, so the page-wide click listener (Click.ts) never adds a second one. */
+let cueAt = -1e9
 let rr = 0
 
 let muted = false
@@ -544,6 +543,7 @@ function kawaiiVoice(ac: AudioContext, kind: SfxKind, index: number | undefined,
       partial(ac, out, t, hz * 2, 0.022 * s, 0.05)
       return
     }
+    case "star":
     case "tick": {
       // A pastel bubble plip: one sine bending up a fifth-and-a-bit in 45 ms.
       partial(ac, out, t, 660, 0.12 * s, 0.05, { toHz: 920, glide: 0.045 })
@@ -593,18 +593,167 @@ function fireKawaii(ac: AudioContext, kind: SfxKind, index: number | undefined):
   else void ac.resume().then(go).catch(() => {})
 }
 
+/* ------------------------------------------------------------------ Paper press */
+
+/**
+ * The plain UI cues are one soft paper press: noise band-passed to roughly 450 to 1900 Hz with a
+ * faint body, high-passed so nothing lands below 300 Hz, about 20 ms long. Copy presses and
+ * lifts; the drop adds a small bubble. Each is rendered once, deterministically, at 48 kHz and
+ * the browser resamples it to the device rate.
+ */
+export type Paper = "button" | "star" | "copy" | "drop"
+export const PAPER_RATE = 48000
+const PAPER_CUE: Partial<Record<SfxKind, Paper>> = { tab: "button", tick: "button", star: "star", copy: "copy", drop: "drop" }
+
+/** Which paper press a cue plays, or null for a cue that keeps its own voice. */
+export function paperFor(kind: SfxKind): Paper | null { return PAPER_CUE[kind] ?? null }
+
+const frames = (ms: number) => Math.round(ms * PAPER_RATE / 1000)
+
+function lcg(seed: number): () => number {
+  let s = seed >>> 0
+  return () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 2147483648 - 1 }
+}
+
+function biquad(x: Float32Array, type: "lp" | "hp" | "bp", hz: number, q: number): Float32Array {
+  const w = 2 * Math.PI * hz / PAPER_RATE, c = Math.cos(w), al = Math.sin(w) / (2 * q), a0 = 1 + al
+  const [b0, b1, b2] = type === "lp" ? [(1 - c) / 2, 1 - c, (1 - c) / 2] : type === "hp" ? [(1 + c) / 2, -(1 + c), (1 + c) / 2] : [al, 0, -al]
+  const a1 = -2 * c / a0, a2 = (1 - al) / a0, n0 = b0 / a0, n1 = b1 / a0, n2 = b2 / a0
+  const y = new Float32Array(x.length)
+  let x1 = 0, x2 = 0, y1 = 0, y2 = 0
+  for (let i = 0; i < x.length; i++) {
+    const v = n0 * x[i]! + n1 * x1 + n2 * x2 - a1 * y1 - a2 * y2
+    x2 = x1; x1 = x[i]!; y2 = y1; y1 = v; y[i] = v
+  }
+  return y
+}
+
+/** Add a sine partial with a linear attack and exponential decay (ms), gliding by `glide`x. */
+function sine(out: Float32Array, at: number, hz: number, amp: number, tau: number, atk: number, glide = 1, glideMs = 10) {
+  const s0 = frames(at), a = Math.max(1, frames(atk)), k = 1000 / (tau * PAPER_RATE)
+  let ph = 0
+  for (let i = 0; s0 + i < out.length; i++) {
+    const g = Math.exp(-i * k) * Math.min(1, i / a)
+    if (g < 1e-5 && i > a) break
+    ph += 2 * Math.PI * hz * Math.pow(glide, Math.min(1, i * 1000 / (glideMs * PAPER_RATE))) / PAPER_RATE
+    out[s0 + i]! += amp * g * Math.sin(ph)
+  }
+}
+
+/** Add a band-passed noise burst. */
+function burst(out: Float32Array, amp: number, tau: number, atk: number, hz: number, q: number, len: number, seed: number) {
+  const n = frames(len), next = lcg(seed), raw = new Float32Array(n), a = Math.max(1, frames(atk)), k = 1000 / (tau * PAPER_RATE)
+  for (let i = 0; i < n; i++) raw[i] = next() * Math.exp(-i * k) * Math.min(1, i / a)
+  const f = biquad(raw, "bp", hz, q)
+  for (let i = 0; i < n && i < out.length; i++) out[i]! += amp * f[i]!
+}
+
+/** High-pass (4th-order Butterworth), fade the last `fade` ms to an exact zero, set the peak in dBFS. */
+function finish(x: Float32Array, hp: number, peakDb: number, fade: number): Float32Array {
+  const y = biquad(biquad(x, "hp", hp, 0.5412), "hp", hp, 1.3066), f = Math.min(y.length, frames(fade))
+  for (let i = 0; i < f; i++) y[y.length - 1 - i]! *= i / f
+  let peak = 0
+  for (const v of y) peak = Math.max(peak, Math.abs(v))
+  const g = peak > 0 ? Math.pow(10, peakDb / 20) / peak : 0
+  for (let i = 0; i < y.length; i++) y[i]! *= g
+  return y
+}
+
+function press(hz: number, peakDb: number, seed: number, len = 20): Float32Array {
+  const y = new Float32Array(frames(len))
+  burst(y, 1, 3.8, 1.4, hz, 0.75, len - 2, seed)
+  sine(y, 0, hz * 0.82, 0.05, 3.5, 1)
+  return finish(biquad(y, "lp", 1900, 0.7), 450, peakDb, 2)
+}
+
+/** A small bubble: a wet tick, then a resonance rising from 760 Hz as it closes. */
+function plink(peakDb: number): Float32Array {
+  const y = new Float32Array(frames(42))
+  burst(y, 0.35, 0.6, 0.15, 3800, 1, 4, 9)
+  sine(y, 1, 760, 1, 9, 0.8, 1.9, 16)
+  sine(y, 1, 2280, 0.12, 4, 0.8, 1.6, 12)
+  return finish(y, 420, peakDb, 6)
+}
+
+function layer(len: number, parts: [Float32Array, number][]): Float32Array {
+  const y = new Float32Array(frames(len))
+  for (const [x, at] of parts) { const s = frames(at); for (let i = 0; i < x.length && s + i < y.length; i++) y[s + i]! += x[i]! }
+  return y
+}
+
+const PAPER_MAKE: Record<Paper, () => Float32Array> = {
+  button: () => press(1000, -22, 5),
+  star: () => press(1350, -23, 8),
+  copy: () => layer(70, [[press(950, -21, 5), 0], [press(1500, -25, 6, 16), 46]]),
+  // The drop is its own line so it can change on its own.
+  drop: () => layer(44, [[press(700, -23, 11, 22), 0], [plink(-26), 2]]),
+}
+const paperPcm = new Map<Paper, Float32Array>()
+const paperBuffers = new WeakMap<BaseAudioContext, Map<Paper, AudioBuffer>>()
+
+/** The 48 kHz mono samples of one paper press (cached; treat as read-only). */
+export function paperSamples(kind: Paper): Float32Array {
+  let pcm = paperPcm.get(kind)
+  if (!pcm) paperPcm.set(kind, pcm = PAPER_MAKE[kind]())
+  return pcm
+}
+
+/** Play one paper press into any BaseAudioContext (live or offline). */
+export function playPaper(ac: BaseAudioContext, kind: Paper, gain = 1, out: AudioNode = ac.destination): void {
+  if (gain <= 0.005) return
+  let map = paperBuffers.get(ac)
+  if (!map) paperBuffers.set(ac, map = new Map())
+  let buf = map.get(kind)
+  if (!buf) {
+    const pcm = paperSamples(kind)
+    buf = ac.createBuffer(1, pcm.length, PAPER_RATE)
+    buf.getChannelData(0).set(pcm)
+    map.set(kind, buf)
+  }
+  const src = ac.createBufferSource()
+  src.buffer = buf
+  const g = gain < 0.999 ? ac.createGain() : null
+  if (g) { g.gain.value = gain; src.connect(g).connect(out) } else src.connect(out)
+  src.onended = () => { src.disconnect(); g?.disconnect() }
+  src.start()
+}
+
+// Quick plain presses in a row, or a held arrow key, get quieter.
+let pressHeat = 0, pressAt = -1e9
+
+function firePaper(ac: AudioContext, paper: Paper, scale: number): void {
+  if (paper === "button" || paper === "star") {
+    const now = performance.now()
+    pressHeat = Math.min(1, pressHeat * Math.exp((pressAt - now) / 900) + 0.12)
+    pressAt = now
+    scale *= 1 - 1.06 * Math.max(0, pressHeat - 0.2)
+  }
+  if (scale < 0.01) return
+  const go = () => { try { playPaper(ac, paper, scale) } catch { /* audio is a nicety */ } }
+  if (ac.state === "running") go()
+  else void ac.resume().then(go).catch(() => {})
+}
+
+/** True when a cue sounded in the last `ms`; a tab or chart that already pressed wins over the page-wide click. */
+export function cuedRecently(ms = 60): boolean {
+  return typeof performance !== "undefined" && performance.now() - cueAt < ms
+}
+
 export function playSfx(kind: SfxKind, index?: number): void {
   if (typeof window === "undefined" || muted || reducedMotion()) return
   const now = performance.now()
   if (kind === "tab" && now < tabHushUntil) return
   if (now - lastByKind[kind] < 16) return
   lastByKind[kind] = now
+  cueAt = now
   const ac = ensureCtx()
   if (!ac) return
   if (kawaiiOn()) { fireKawaii(ac, kind, index); return }
   // Safari and iOS only start audio inside the gesture that asked for it: resume now, before
-  // the wasm module resolves, so the first click of a visit is never swallowed.
+  // anything else resolves, so the first click of a visit is never swallowed.
   if (ac.state !== "running") void ac.resume().catch(() => {})
+  const paper = paperFor(kind)
+  if (paper) { firePaper(ac, paper, kind === "tab" ? tabGainScale : 1); return }
   const variant = index !== undefined ? Math.abs(index) & 7 : (++rr & 7)
   if (wasmReady) {
     fire(wasmReady, ac, kind, variant)
@@ -622,10 +771,13 @@ export function playSfxIfUnlocked(kind: SfxKind, index?: number): void {
     fireKawaii(ctx, kind, index)
     return
   }
-  if (!ctx || ctx.state !== "running" || !wasmReady) return
+  const paper = paperFor(kind)
+  if (!ctx || ctx.state !== "running" || (!paper && !wasmReady)) return
   const now = performance.now()
   if (now - lastByKind[kind] < 14) return
   lastByKind[kind] = now
+  cueAt = now
+  if (paper) { firePaper(ctx, paper, kind === "tab" ? tabGainScale : 1); return }
   const variant = index !== undefined ? Math.abs(index) & 7 : (++rr & 7)
-  fire(wasmReady, ctx, kind, variant)
+  fire(wasmReady!, ctx, kind, variant)
 }
