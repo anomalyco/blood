@@ -61,6 +61,31 @@ static inline uint16_t ui_f32_to_f16_bits(float f) {
     return (uint16_t)h;
 }
 
+// Portable IEEE-754 binary16 unpacker avoiding compiler-rt __extendhfsf2 libcalls on Windows MSVC.
+static inline float ui_f16_bits_to_f32(uint16_t h) {
+    uint32_t sign = ((uint32_t)h & 0x8000u) << 16;
+    uint32_t exp  = ((uint32_t)h >> 10) & 0x1Fu;
+    uint32_t mant = (uint32_t)h & 0x03FFu;
+    uint32_t u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            u = sign;
+        } else {
+            uint32_t e = 0u;
+            while ((mant & 0x0400u) == 0u) { mant <<= 1; e++; }
+            mant &= 0x03FFu;
+            u = sign | ((127u - 14u - e) << 23) | (mant << 13);
+        }
+    } else if (exp == 0x1Fu) {
+        u = sign | 0x7F800000u | (mant << 13);
+    } else {
+        u = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    memcpy(&f, &u, 4u);
+    return f;
+}
+
 static inline blood_f16x2 ui_f16x2(float a, float b) {
     uint16_t bits[2] = { ui_f32_to_f16_bits(a), ui_f32_to_f16_bits(b) };
     blood_f16x2 out;
@@ -119,6 +144,17 @@ const uint8_t *ui_text_atlas(const UiText *t);
 void           ui_text_mark_all_dirty(UiText *t);
 // Restores a dirty row span [y0, y1) when an atlas upload command list aborts before submission.
 void           ui_text_mark_dirty_range(UiText *t, uint32_t y0, uint32_t y1);
+// Enables or disables the lazily allocated 2048x2048 RGBA8 ClearType 3x1 companion atlas.
+// Toggling invalidates cached glyphs so no entry is left with an empty companion slot.
+void           ui_text_set_cleartype(UiText *t, bool enabled);
+// Returns the RGBA8 companion atlas, or NULL (0 bytes allocated) until ClearType is enabled and
+// at least one non-icon ClearType glyph has been rasterized.
+const uint8_t *ui_text_atlas_rgba(const UiText *t);
+bool           ui_text_take_dirty_rgba(UiText *t, uint32_t *y0, uint32_t *y1);
+void           ui_text_mark_dirty_rgba_range(UiText *t, uint32_t y0, uint32_t y1);
+// Optional caller-owned bitset (1 bit per emitted GlyphInst index) written by ui_text_shape* to
+// flag glyphs eligible for ClearType (non-icon, non-PUA/symbol/emoji, unzoomed, has 3x1 bitmap).
+void           ui_text_set_ct_mask(UiText *t, uint32_t *bits, uint32_t bit_cap);
 float          ui_text_measure(
     UiText *t, float scale,
     const uint8_t *text, uint64_t text_len,
@@ -152,10 +188,14 @@ typedef struct UiWinSurface {
     UiWinSurfaceKind kind;
     void            *hwnd;        // HWND when kind == UI_WIN_SURFACE_HWND
     bool             prefer_warp; // Force WARP software rasterizer (deterministic headless CI)
+    bool             is_overlay;  // Overlay HUD surface (disables ClearType; 0 B companion atlas)
 } UiWinSurface;
 
 typedef struct UiGpu UiGpu;
 
+// Re-reads OS ClearType settings (SPI_GETFONTSMOOTHING{,TYPE,CONTRAST,ORIENTATION}) and the
+// BLOOD_UI_CLEARTYPE environment override. Safe to call on WM_SETTINGCHANGE from any thread.
+void     ui_gpu_refresh_cleartype(void);
 UiGpu   *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale);
 void     ui_gpu_destroy(UiGpu *g);
 bool     ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale);

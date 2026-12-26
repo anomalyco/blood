@@ -2162,6 +2162,12 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             if (lp != 0 && wcscmp((const wchar_t *)lp, L"ImmersiveColorSet") == 0) {
                 apply_dwm_attributes(s);
             }
+            if ((wp == 0u && lp == 0) || wp == SPI_SETFONTSMOOTHING || wp == SPI_SETFONTSMOOTHINGTYPE ||
+                wp == SPI_SETFONTSMOOTHINGCONTRAST || wp == SPI_SETFONTSMOOTHINGORIENTATION) {
+                ui_gpu_refresh_cleartype();
+                (void)push_event_shell(s, (HostEvent){ .kind = EV_TICK, .t_ns = mono_ns() });
+                signal_wake(s);
+            }
             return 0;
 
         case WM_DWMCOLORIZATIONCOLORCHANGED:
@@ -3003,6 +3009,7 @@ static bool init_windowed_surface(WinShell *s) {
                     .kind = UI_WIN_SURFACE_DCOMP,
                     .hwnd = hwnd,
                     .prefer_warp = s->prefer_warp,
+                    .is_overlay = s->is_overlay,
                 };
                 UiGpu *gpu = ui_gpu_create(&surf, s->w_pt, s->h_pt, effective_scale(s));
                 if (gpu) {
@@ -3037,6 +3044,7 @@ static bool init_windowed_surface(WinShell *s) {
                 .kind = UI_WIN_SURFACE_HWND,
                 .hwnd = hwnd,
                 .prefer_warp = s->prefer_warp,
+                .is_overlay = s->is_overlay,
             };
             UiGpu *gpu = ui_gpu_create(&surf, s->w_pt, s->h_pt, effective_scale(s));
             if (gpu) {
@@ -3562,6 +3570,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
             .kind = UI_WIN_SURFACE_HEADLESS,
             .hwnd = NULL,
             .prefer_warp = s->prefer_warp,
+            .is_overlay = s->is_overlay,
         };
         s->gpu = ui_gpu_create(&surf, s->w_pt, s->h_pt, effective_scale(s));
         ok = (s->gpu != NULL);
