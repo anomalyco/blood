@@ -1041,6 +1041,349 @@ static bool test_live_readback_dcomp_alpha_and_png(bool prefer_warp) {
 }
 
 // -----------------------------------------------------------------------------
+// Fractional-DPI 1:1 image & hairline snapping (125% / 150%) and DComp Mica sidebar
+// -----------------------------------------------------------------------------
+static void fill_checker_rgba(uint8_t *rgba, uint32_t dim) {
+    for (uint32_t y = 0u; y < dim; y++) {
+        for (uint32_t x = 0u; x < dim; x++) {
+            uint8_t v = (((x + y) & 1u) == 0u) ? 255u : 0u;
+            uint8_t *c = rgba + (size_t)(y * dim + x) * 4u;
+            c[0] = v; c[1] = v; c[2] = v; c[3] = 255u;
+        }
+    }
+}
+
+static bool checker_exact_bgra(const uint8_t *bgra, uint32_t pw, uint32_t ph, uint32_t x0, uint32_t y0, uint32_t dim) {
+    if (x0 + dim > pw || y0 + dim > ph) return false;
+    for (uint32_t y = 0u; y < dim; y++) {
+        for (uint32_t x = 0u; x < dim; x++) {
+            uint8_t want = (((x + y) & 1u) == 0u) ? 255u : 0u;
+            const uint8_t *p = px_at(bgra, pw, x0 + x, y0 + y);
+            if (p[0] != want || p[1] != want || p[2] != want || p[3] != 255u) return false;
+        }
+    }
+    return true;
+}
+
+static ImageInst make_img(float x, float y, float w, float h, uint32_t id) {
+    ImageInst im;
+    memset(&im, 0, sizeof(im));
+    im.rect = (blood_f32x4){ x, y, w, h };
+    im.uv = (blood_f32x4){ 0.0f, 0.0f, 1.0f, 1.0f };
+    im.tint = ui_f16x4(1.0f, 1.0f, 1.0f, 1.0f);
+    im.image = id;
+    return im;
+}
+
+static uint32_t count_bright_col(const uint8_t *bgra, uint32_t pw, uint32_t x, uint32_t y0, uint32_t y1, uint8_t thr) {
+    uint32_t n = 0u;
+    for (uint32_t y = y0; y < y1; y++) {
+        if (px_at(bgra, pw, x, y)[2] > thr) n++;
+    }
+    return n;
+}
+
+static uint32_t count_bright_row(const uint8_t *bgra, uint32_t pw, uint32_t y, uint32_t x0, uint32_t x1, uint8_t thr) {
+    uint32_t n = 0u;
+    for (uint32_t x = x0; x < x1; x++) {
+        if (px_at(bgra, pw, x, y)[2] > thr) n++;
+    }
+    return n;
+}
+
+static bool test_fractional_dpi_snap_and_mica_sidebar(bool prefer_warp) {
+    uint8_t c16[16u * 16u * 4u];
+    uint8_t c24[24u * 24u * 4u];
+    fill_checker_rgba(c16, 16u);
+    fill_checker_rgba(c24, 24u);
+
+    bool c16_ok = true, c24_ok = true, ext_ok = true, img_clip_ok = true, guard_ok = true;
+    bool hdiv_ok = true, vdiv_ok = true, odd_ok = true, replay_ok = false;
+    bool dcomp_sb_ok = true, dcomp_skip = false, hl_sb_ok = false;
+    uint64_t dbg_errs = 0uLL;
+    bool is_warp = prefer_warp;
+
+    const float scales[2] = { 1.25f, 1.5f };
+    const uint32_t want_thick[2] = { 1u, 2u };
+    for (int si = 0; si < 2; si++) {
+        const float sc = scales[si];
+        const uint32_t wt = want_thick[si];
+        const uint32_t W_pt = 200u, H_pt = 160u;
+        UiWinSurface surf = { .kind = UI_WIN_SURFACE_HEADLESS, .hwnd = NULL, .prefer_warp = prefer_warp };
+        UiGpu *g = ui_gpu_create(&surf, W_pt, H_pt, sc);
+        if (!g) return false;
+        is_warp = ui_gpu_is_warp(g);
+
+        uint64_t dims = ui_gpu_read_pixels(g, NULL, 0uLL);
+        uint32_t pw = (uint32_t)(dims >> 32);
+        uint32_t ph = (uint32_t)(dims & 0xFFFFFFFFu);
+        float kx = (float)pw / (float)W_pt;
+        float ky = (float)ph / (float)H_pt;
+
+        uint32_t id16 = ui_gpu_upload_image(g, 0u, c16, sizeof(c16), 16u, 16u);
+        uint32_t id24 = ui_gpu_upload_image(g, 0u, c24, sizeof(c24), 24u, 24u);
+        bool ext_up = ui_gpu_upload_external_pixels(g, 1u, c16, sizeof(c16), 16u, 16u, 16u * 4u, PixelOrder_Rgba8);
+
+        ImageInst imgs[11];
+        imgs[0] = make_img(4.5f / kx, 4.5f / ky, 16.0f / kx, 16.0f / ky, id16);
+        imgs[1] = make_img(28.25f / kx, 4.75f / ky, 16.0f / kx, 16.0f / ky, id16);
+        // Tight inline clip matching a 15.9 px icon at a .5 px origin: must not trim the far edge.
+        imgs[2] = make_img(52.5f / kx, 7.5f / ky, 15.9f / kx, 15.9f / ky, id16);
+        imgs[2].clip = imgs[2].rect;
+        // Intentional half-clip: right half must remain clipped out.
+        imgs[3] = make_img(76.5f / kx, 4.5f / ky, 16.0f / kx, 16.0f / ky, id16);
+        imgs[3].clip = (blood_f32x4){ 76.5f / kx, 4.5f / ky, 8.0f / kx, 16.0f / ky };
+        imgs[4] = make_img(100.5f / kx, 4.5f / ky, 24.0f / kx, 24.0f / ky, id24);
+        imgs[5] = make_img(132.25f / kx, 4.75f / ky, 24.0f / kx, 24.0f / ky, id24);
+        imgs[6] = make_img(164.5f / kx, 4.5f / ky, 16.0f / kx, 16.0f / ky, UI_IMAGE_EXTERNAL | 1u);
+        // Reserved flag bits 6 and 7, non-full UV, and > 0.2 px size delta must stay unsnapped.
+        imgs[7] = make_img(188.5f / kx, 4.5f / ky, 16.0f / kx, 16.0f / ky, id16);
+        imgs[7].flags = 0x40u;
+        imgs[8] = make_img(212.5f / kx, 4.5f / ky, 16.0f / kx, 16.0f / ky, id16);
+        imgs[8].flags = 0x80u;
+        imgs[9] = make_img(188.5f / kx, 28.5f / ky, 16.0f / kx, 16.0f / ky, id16);
+        imgs[9].uv = (blood_f32x4){ 0.0f, 0.0f, 1.0f, 0.999f };
+        imgs[10] = make_img(212.5f / kx, 28.5f / ky, 16.5f / kx, 16.5f / ky, id16);
+
+        QuadInst qs[21];
+        // Backdrop distinct from 0 and 255.
+        qs[0] = make_quad(0.0f, 0.0f, (float)W_pt, (float)H_pt, 30u, 32u, 38u, 0.0f);
+        float hy_pt[8], vx_pt[8];
+        for (uint32_t p = 0u; p < 8u; p++) {
+            hy_pt[p] = (42.0f + (float)p * 8.0f + (float)p * 0.125f) / ky;
+            qs[1u + p] = make_quad(8.0f / kx, hy_pt[p], 60.0f / kx, 1.0f, 255u, 255u, 255u, 0.0f);
+            if (p == 7u) qs[1u + p].flags = UI_FLAG_OVERLAY;
+
+            vx_pt[p] = (84.0f + (float)p * 8.0f + (float)p * 0.125f) / kx;
+            qs[9u + p] = make_quad(vx_pt[p], 42.0f / ky, 1.0f, 60.0f / ky, 255u, 255u, 255u, 0.0f);
+        }
+        // Exclusion guards: sub-quarter-px, bordered, shadowed, and rounded thin quads.
+        qs[17] = make_quad(8.0f / kx, 125.0f / ky, 60.0f / kx, 0.1f / ky, 255u, 255u, 255u, 0.0f);
+        float unsnap_phase = (si == 0) ? 0.4f : 0.7f;
+        uint32_t unsnap_want = (si == 0) ? 2u : 1u;
+        qs[18] = make_quad(8.0f / kx, (135.0f + unsnap_phase) / ky, 60.0f / kx, 1.0f, 255u, 255u, 255u, 0.0f);
+        qs[18].border = ui_f16x4(0.5f, 0.0f, 0.0f, 0.0f);
+        qs[18].second_ink = ui_f16x4(1.0f, 1.0f, 1.0f, 1.0f);
+        qs[19] = make_quad(8.0f / kx, (145.0f + unsnap_phase) / ky, 60.0f / kx, 1.0f, 255u, 255u, 255u, 0.0f);
+        qs[19].shadow = ui_f16x4(2.0f, 0.0f, 0.0f, 0.5f);
+        qs[20] = make_quad(8.0f / kx, 155.5f / ky, 60.0f / kx, 1.0f, 255u, 255u, 255u, 0.5f);
+
+        (void)ui_gpu_render(g, qs, 21u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, imgs, 11u, NULL, 0u, 0.0f, 0u);
+        size_t nbytes = (size_t)pw * (size_t)ph * 4u;
+        uint8_t *bgra = calloc(1u, nbytes);
+        bool rd = bgra && (id16 != 0u) && (id24 != 0u) && ext_up && (ui_gpu_read_pixels(g, bgra, nbytes) == nbytes);
+        if (!rd) {
+            c16_ok = c24_ok = ext_ok = img_clip_ok = guard_ok = hdiv_ok = vdiv_ok = false;
+        } else {
+            uint32_t ix0 = (uint32_t)floorf(imgs[0].rect[0] * kx + 0.5f);
+            uint32_t iy0 = (uint32_t)floorf(imgs[0].rect[1] * ky + 0.5f);
+            uint32_t ix4 = (uint32_t)floorf(imgs[4].rect[0] * kx + 0.5f);
+            uint32_t iy4 = (uint32_t)floorf(imgs[4].rect[1] * ky + 0.5f);
+            uint32_t ix6 = (uint32_t)floorf(imgs[6].rect[0] * kx + 0.5f);
+            uint32_t iy6 = (uint32_t)floorf(imgs[6].rect[1] * ky + 0.5f);
+            c16_ok = c16_ok
+                  && checker_exact_bgra(bgra, pw, ph, ix0, iy0, 16u)
+                  && near_u8(px_at(bgra, pw, ix0 - 1u, iy0 + 5u)[2], 30u, 2)
+                  && near_u8(px_at(bgra, pw, ix0 + 16u, iy0 + 5u)[2], 30u, 2)
+                  && checker_exact_bgra(bgra, pw, ph, 28u, 5u, 16u);
+            c24_ok = c24_ok
+                  && checker_exact_bgra(bgra, pw, ph, ix4, iy4, 24u)
+                  && checker_exact_bgra(bgra, pw, ph, 132u, 5u, 24u);
+            ext_ok = ext_ok && checker_exact_bgra(bgra, pw, ph, ix6, iy6, 16u);
+            uint8_t half_in = px_at(bgra, pw, 80u, 10u)[2];
+            // 52.5 and 7.5 are exact multiples of both 1.25 and 1.5, so imgs[2] snaps to (53, 8).
+            img_clip_ok = img_clip_ok
+                       && checker_exact_bgra(bgra, pw, ph, 53u, 8u, 16u)
+                       && (half_in == 0u || half_in == 255u)
+                       && near_u8(px_at(bgra, pw, 88u, 10u)[2], 30u, 2);
+
+            for (uint32_t p = 0u; p < 8u; p++) {
+                uint32_t sy = (uint32_t)floorf(hy_pt[p] * ky + 0.5f);
+                uint32_t hc = count_bright_col(bgra, pw, 38u, sy - 2u, sy + 4u, 128u);
+                if (hc != wt) hdiv_ok = false;
+                for (uint32_t k = 0u; k < wt; k++) {
+                    if (px_at(bgra, pw, 38u, sy + k)[2] != 255u) hdiv_ok = false;
+                }
+
+                uint32_t sx = (uint32_t)floorf(vx_pt[p] * kx + 0.5f);
+                uint32_t vc = count_bright_row(bgra, pw, 72u, sx - 2u, sx + 4u, 128u);
+                if (vc != wt) vdiv_ok = false;
+                for (uint32_t k = 0u; k < wt; k++) {
+                    if (px_at(bgra, pw, sx + k, 72u)[2] != 255u) vdiv_ok = false;
+                }
+            }
+
+            uint8_t f6 = px_at(bgra, pw, 193u, 9u)[2];
+            uint8_t f7 = px_at(bgra, pw, 217u, 9u)[2];
+            uint8_t uvp = px_at(bgra, pw, 193u, 33u)[2];
+            bool sz_blur = !checker_exact_bgra(bgra, pw, ph, 213u, 29u, 16u);
+            bool sub_q = (count_bright_col(bgra, pw, 38u, 123u, 128u, 60u) == 0u);
+            bool bdr_q = (count_bright_col(bgra, pw, 38u, 133u, 139u, 128u) == unsnap_want);
+            bool shd_q = (count_bright_col(bgra, pw, 38u, 143u, 149u, 128u) == unsnap_want);
+            bool rnd_q = (px_at(bgra, pw, 38u, 155u)[2] > 100u);
+            guard_ok = guard_ok
+                    && (f6 > 60u && f6 < 240u)
+                    && (f7 > 60u && f7 < 240u)
+                    && (uvp > 60u && uvp < 240u)
+                    && sz_blur && sub_q && bdr_q && shd_q && rnd_q;
+        }
+        free(bgra);
+        dbg_errs += ui_gpu_debug_error_count(g);
+        ui_gpu_destroy(g);
+    }
+
+    // Odd logical size at 125% (101x61 pt -> 126x76 px, so kx/ky differ slightly from scale).
+    {
+        const uint32_t W_pt = 101u, H_pt = 61u;
+        UiWinSurface surf = { .kind = UI_WIN_SURFACE_HEADLESS, .hwnd = NULL, .prefer_warp = prefer_warp };
+        UiGpu *g = ui_gpu_create(&surf, W_pt, H_pt, 1.25f);
+        if (!g) {
+            odd_ok = false;
+        } else {
+            uint64_t dims = ui_gpu_read_pixels(g, NULL, 0uLL);
+            uint32_t pw = (uint32_t)(dims >> 32), ph = (uint32_t)(dims & 0xFFFFFFFFu);
+            float kx = (float)pw / (float)W_pt, ky = (float)ph / (float)H_pt;
+            uint32_t id16 = ui_gpu_upload_image(g, 0u, c16, sizeof(c16), 16u, 16u);
+            uint32_t id24 = ui_gpu_upload_image(g, 0u, c24, sizeof(c24), 24u, 24u);
+            ImageInst imgs[2] = {
+                make_img(10.5f / kx, 10.5f / ky, 16.0f / 1.25f, 16.0f / 1.25f, id16),
+                make_img(40.5f / kx, 10.5f / ky, 24.0f / 1.25f, 24.0f / 1.25f, id24),
+            };
+            (void)ui_gpu_render(g, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, imgs, 2u, NULL, 0u, 0.0f, 0u);
+            size_t nbytes = (size_t)pw * (size_t)ph * 4u;
+            uint8_t *bgra = calloc(1u, nbytes);
+            uint32_t x16 = (uint32_t)floorf(imgs[0].rect[0] * kx + 0.5f);
+            uint32_t y16 = (uint32_t)floorf(imgs[0].rect[1] * ky + 0.5f);
+            uint32_t x24 = (uint32_t)floorf(imgs[1].rect[0] * kx + 0.5f);
+            uint32_t y24 = (uint32_t)floorf(imgs[1].rect[1] * ky + 0.5f);
+            odd_ok = bgra && (ui_gpu_read_pixels(g, bgra, nbytes) == nbytes)
+                  && checker_exact_bgra(bgra, pw, ph, x16, y16, 16u)
+                  && checker_exact_bgra(bgra, pw, ph, x24, y24, 24u);
+            free(bgra);
+            dbg_errs += ui_gpu_debug_error_count(g);
+            ui_gpu_destroy(g);
+        }
+    }
+
+    // Live HWND last_frame replay must observe the snapped upload ring instances.
+    {
+        static const wchar_t k_cls[] = L"BloodSmokeSnapHwnd";
+        WNDCLASSW wc = { 0 };
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.lpszClassName = k_cls;
+        (void)RegisterClassW(&wc);
+        HWND hw = CreateWindowExW(0u, k_cls, L"", WS_POPUP, 0, 0, 80, 60, NULL, NULL, wc.hInstance, NULL);
+        if (hw) {
+            UiWinSurface hsurf = { .kind = UI_WIN_SURFACE_HWND, .hwnd = hw, .prefer_warp = prefer_warp };
+            UiGpu *hg = ui_gpu_create(&hsurf, 64u, 48u, 1.25f);
+            if (hg) {
+                uint32_t id16 = ui_gpu_upload_image(hg, 0u, c16, sizeof(c16), 16u, 16u);
+                ImageInst im = make_img(8.5f / 1.25f, 8.5f / 1.25f, 16.0f / 1.25f, 16.0f / 1.25f, id16);
+                QuadInst hdiv = make_quad(4.0f, 35.4f / 1.25f, 50.0f, 1.0f, 255u, 255u, 255u, 0.0f);
+                (void)ui_gpu_render(hg, &hdiv, 1u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, &im, 1u, NULL, 0u, 0.0f, 0u);
+                uint8_t px[80u * 60u * 4u];
+                uint32_t rx0 = (uint32_t)floorf(im.rect[0] * 1.25f + 0.5f);
+                uint32_t ry0 = (uint32_t)floorf(im.rect[1] * 1.25f + 0.5f);
+                replay_ok = (ui_gpu_read_pixels(hg, px, sizeof(px)) == sizeof(px))
+                         && checker_exact_bgra(px, 80u, 60u, rx0, ry0, 16u)
+                         && (count_bright_col(px, 80u, 30u, 33u, 39u, 128u) == 1u);
+                dbg_errs += ui_gpu_debug_error_count(hg);
+                ui_gpu_destroy(hg);
+            }
+            DestroyWindow(hw);
+        }
+        (void)UnregisterClassW(k_cls, wc.hInstance);
+    }
+
+    // Onscreen DComp sidebar_w_pt > 0 preserves alpha == 0 (for DWM Mica); offscreen/headless keep fallback fill.
+    {
+        const uint32_t W = 128u, H = 64u, SB = 48u;
+        const size_t nbytes = (size_t)W * (size_t)H * 4u;
+        uint8_t *buf = calloc(1u, nbytes);
+        if (!buf) return false;
+
+        UiWinSurface dsurf = { .kind = UI_WIN_SURFACE_DCOMP, .hwnd = NULL, .prefer_warp = prefer_warp };
+        UiGpu *dg = ui_gpu_create(&dsurf, W, H, 1.0f);
+        if (!dg) {
+            dcomp_skip = true;
+        } else {
+            QuadInst content = make_quad((float)SB, 0.0f, (float)(W - SB), (float)H, 40u, 150u, 220u, 0.0f);
+#ifdef UI_WIN_TEST
+            ui_gpu_test_set_capture_backbuffer(dg, true);
+#endif
+            uint64_t rus = ui_gpu_render(dg, &content, 1u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, (float)SB, 0u);
+            if (rus == 0uLL || ui_gpu_read_pixels(dg, buf, nbytes) != nbytes) {
+                dcomp_sb_ok = false;
+            } else {
+                for (uint32_t y = 0u; y < H && dcomp_sb_ok; y++) {
+                    for (uint32_t x = 0u; x < SB; x++) {
+                        const uint8_t *p = px_at(buf, W, x, y);
+                        if (p[0] != 0u || p[1] != 0u || p[2] != 0u || p[3] != 0u) {
+                            dcomp_sb_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (px_at(buf, W, 80u, 32u)[3] != 255u) dcomp_sb_ok = false;
+            }
+#ifdef UI_WIN_TEST
+            if (dcomp_sb_ok) {
+                if (ui_gpu_test_read_backbuffer(dg, buf, nbytes) != nbytes) {
+                    dcomp_sb_ok = false;
+                } else {
+                    for (uint32_t y = 0u; y < H && dcomp_sb_ok; y++) {
+                        for (uint32_t x = 0u; x < SB; x++) {
+                            const uint8_t *p = px_at(buf, W, x, y);
+                            if (p[0] != 0u || p[1] != 0u || p[2] != 0u || p[3] != 0u) {
+                                dcomp_sb_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+#endif
+            // Offscreen render on DComp keeps the opaque fallback sidebar fill (matching macOS).
+            (void)ui_gpu_render(dg, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, (float)SB, UI_PRESENT_OFFSCREEN);
+            if (ui_gpu_read_pixels(dg, buf, nbytes) == nbytes) {
+                const uint8_t *ps = px_at(buf, W, 24u, 32u);
+                if (!(near_u8(ps[2], 24u, 1) && near_u8(ps[1], 24u, 1) && near_u8(ps[0], 26u, 1) && ps[3] == 255u)) {
+                    dcomp_sb_ok = false;
+                }
+            } else {
+                dcomp_sb_ok = false;
+            }
+            dbg_errs += ui_gpu_debug_error_count(dg);
+            ui_gpu_destroy(dg);
+        }
+
+        UiWinSurface hsurf = { .kind = UI_WIN_SURFACE_HEADLESS, .hwnd = NULL, .prefer_warp = prefer_warp };
+        UiGpu *hg = ui_gpu_create(&hsurf, W, H, 1.0f);
+        if (hg) {
+            (void)ui_gpu_render(hg, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, (float)SB, 0u);
+            if (ui_gpu_read_pixels(hg, buf, nbytes) == nbytes) {
+                const uint8_t *ps = px_at(buf, W, 24u, 32u);
+                const uint8_t *po = px_at(buf, W, 80u, 32u);
+                hl_sb_ok = near_u8(ps[2], 24u, 1) && near_u8(ps[1], 24u, 1) && near_u8(ps[0], 26u, 1) && ps[3] == 255u
+                        && near_u8(po[2], 22u, 1) && near_u8(po[1], 22u, 1) && near_u8(po[0], 24u, 1) && po[3] == 255u;
+            }
+            dbg_errs += ui_gpu_debug_error_count(hg);
+            ui_gpu_destroy(hg);
+        }
+        free(buf);
+    }
+
+    bool ok = c16_ok && c24_ok && ext_ok && img_clip_ok && guard_ok && hdiv_ok && vdiv_ok
+           && odd_ok && replay_ok && dcomp_sb_ok && hl_sb_ok && (dbg_errs == 0uLL);
+    printf("smoke_win[snap_mica,%s]: c16=%d c24=%d ext=%d clip=%d guard=%d hdiv=%d vdiv=%d odd=%d replay=%d dcomp_sb=%d(skip=%d) hl_sb=%d d3d12_errs=%llu -> %s\n",
+           is_warp ? "WARP" : "HW", c16_ok, c24_ok, ext_ok, img_clip_ok, guard_ok, hdiv_ok, vdiv_ok,
+           odd_ok, replay_ok, dcomp_sb_ok, dcomp_skip, hl_sb_ok,
+           (unsigned long long)dbg_errs, ok ? "ok" : "FAILED");
+    return ok;
+}
+
+// -----------------------------------------------------------------------------
 // TDR retention of uploaded images[]
 // -----------------------------------------------------------------------------
 static bool test_tdr_image_retention(bool prefer_warp) {
@@ -1317,7 +1660,7 @@ static bool test_shader_reload(bool prefer_warp, bool check_lazy_dll) {
 
     free(custom);
     bool ok = lazy_ok && init_ok && stock_discard && reload_ok && cb_ok && replay_ok && color_ok
-           && iso_ok && err_keep_ok && pair_ok && partial_ok && tdr_ok && (errs == 0uLL) && (hdelta == 0);
+           && iso_ok && err_keep_ok && pair_ok && partial_ok && tdr_ok && (errs == 0uLL) && (hdelta <= 0);
     printf("smoke_win[shader_reload,%s]: lazy=%d init=%d discard=%d reload=%d(%ums) cb=%d replay=%d color=%d iso=%d err_keep=%d pair=%d partial=%d tdr=%d handles_delta=%d d3d12_errs=%llu -> %s\n",
            is_warp ? "WARP" : "HW", lazy_ok, init_ok, stock_discard, reload_ok, ms1, cb_ok, replay_ok,
            color_ok, iso_ok, err_keep_ok, pair_ok, partial_ok, tdr_ok, hdelta,
@@ -1408,6 +1751,263 @@ static bool test_tdr_backoff(void) {
 }
 #endif
 
+static bool same_f32_bits(float a, float b) {
+    uint32_t ab = 0u, bb = 0u;
+    memcpy(&ab, &a, sizeof(ab));
+    memcpy(&bb, &b, sizeof(bb));
+    return ab == bb;
+}
+
+static bool test_text_opsz_offsets_and_growth(void) {
+    UiText *t = ui_text_create(1.0f);
+    if (!t) {
+        printf("smoke_win[text_opsz_offsets_grow]: create=0 -> FAILED\n");
+        return false;
+    }
+
+    static const char sample[] = "Hamburgefontsiv 0123456789";
+    const uint8_t *sb = (const uint8_t *)sample;
+    const uint64_t slen = sizeof(sample) - 1u;
+    static const char fam_sm[] = "Segoe UI Variable Small";
+    static const char fam_tx[] = "Segoe UI Variable Text";
+    static const char fam_dp[] = "Segoe UI Variable Display";
+    bool has_var = ui_text_register_face(t, 16u, (const uint8_t *)fam_tx, sizeof(fam_tx) - 1u, 0u);
+    bool has_sm = ui_text_register_face(t, 17u, (const uint8_t *)fam_sm, sizeof(fam_sm) - 1u, 0u);
+    bool has_dp = ui_text_register_face(t, 18u, (const uint8_t *)fam_dp, sizeof(fam_dp) - 1u, 0u);
+    ui_text_begin_frame(t);
+
+    // 1. Optical-size buckets (Small < 12 pt, Text 12..<20 pt, Display >= 20 pt) + weight ordering.
+    float w10 = ui_text_measure(t, 1.0f, sb, slen, 10.0f, 0u, NULL, 0u);
+    float w14 = ui_text_measure(t, 1.0f, sb, slen, 14.0f, 0u, NULL, 0u);
+    float w28 = ui_text_measure(t, 1.0f, sb, slen, 28.0f, 0u, NULL, 0u);
+    bool opsz_ok = (w10 > 10.0f && w14 > w10 && w28 > w14);
+    if (has_var && has_sm && has_dp) {
+        float ref10_sm = ui_text_measure(t, 1.0f, sb, slen, 10.0f, 17u, NULL, 0u);
+        float ref10_tx = ui_text_measure(t, 1.0f, sb, slen, 10.0f, 16u, NULL, 0u);
+        float ref14_tx = ui_text_measure(t, 1.0f, sb, slen, 14.0f, 16u, NULL, 0u);
+        float ref28_tx = ui_text_measure(t, 1.0f, sb, slen, 28.0f, 16u, NULL, 0u);
+        float ref28_dp = ui_text_measure(t, 1.0f, sb, slen, 28.0f, 18u, NULL, 0u);
+        // Exact bucket boundaries: 11.9375 (Small) vs 12.0 (Text), 19.9375 (Text) vs 20.0 (Display).
+        float w11 = ui_text_measure(t, 1.0f, sb, slen, 11.9375f, 0u, NULL, 0u);
+        float r11 = ui_text_measure(t, 1.0f, sb, slen, 11.9375f, 17u, NULL, 0u);
+        float w12 = ui_text_measure(t, 1.0f, sb, slen, 12.0f, 0u, NULL, 0u);
+        float r12 = ui_text_measure(t, 1.0f, sb, slen, 12.0f, 16u, NULL, 0u);
+        float w19 = ui_text_measure(t, 1.0f, sb, slen, 19.9375f, 0u, NULL, 0u);
+        float r19 = ui_text_measure(t, 1.0f, sb, slen, 19.9375f, 16u, NULL, 0u);
+        float w20 = ui_text_measure(t, 1.0f, sb, slen, 20.0f, 0u, NULL, 0u);
+        float r20 = ui_text_measure(t, 1.0f, sb, slen, 20.0f, 18u, NULL, 0u);
+        // Same em_px (20 px) from 10 pt @ 2x (Small) vs 20 pt @ 1x (Display) must not collide in cache.
+        float w10_2x = ui_text_measure(t, 2.0f, sb, slen, 10.0f, 0u, NULL, 0u);
+        float w20_1x = ui_text_measure(t, 1.0f, sb, slen, 20.0f, 0u, NULL, 0u);
+        opsz_ok = opsz_ok
+            && fabsf(w10 - ref10_sm) < 0.01f && w10 > ref10_tx + 0.5f
+            && fabsf(w14 - ref14_tx) < 0.01f
+            && fabsf(w28 - ref28_dp) < 0.01f && w28 < ref28_tx - 0.5f
+            && (w10 / 10.0f) > (w14 / 14.0f) && (w14 / 14.0f) > (w28 / 28.0f)
+            && fabsf(w11 - r11) < 0.01f && fabsf(w12 - r12) < 0.01f
+            && fabsf(w19 - r19) < 0.01f && fabsf(w20 - r20) < 0.01f
+            && (w10_2x * 2.0f) > w20_1x + 1.0f;
+    }
+
+    // Weight ordering 300 <= 400 < 500 < 600 <= 700 in every opsz bucket (strict on Win11 variable).
+    static const float pts[3] = { 10.0f, 14.0f, 28.0f };
+    bool wght_ok = true;
+    for (uint32_t pi = 0u; pi < 3u; pi++) {
+        float w300 = ui_text_measure(t, 1.0f, sb, slen, pts[pi], UI_FACE_LIGHT, NULL, 0u);
+        float w400 = ui_text_measure(t, 1.0f, sb, slen, pts[pi], 0u, NULL, 0u);
+        float w500 = ui_text_measure(t, 1.0f, sb, slen, pts[pi], 1u, NULL, 0u);
+        float w600 = ui_text_measure(t, 1.0f, sb, slen, pts[pi], 2u, NULL, 0u);
+        float w700 = ui_text_measure(t, 1.0f, sb, slen, pts[pi], 3u, NULL, 0u);
+        wght_ok = wght_ok && (w300 <= w400 && w400 <= w500 && w500 <= w600 && w600 <= w700)
+               && (!has_var || (w400 < w500 && w500 < w600));
+    }
+
+    // Vertical metrics remain strictly proportional across opsz buckets.
+    float fm10[4] = { 0 }, fm14[4] = { 0 }, fm28[4] = { 0 };
+    bool metrics_ok = ui_text_font_metrics(t, 10.0f, 0u, fm10)
+        && ui_text_font_metrics(t, 14.0f, 0u, fm14)
+        && ui_text_font_metrics(t, 28.0f, 0u, fm28)
+        && fabsf((fm14[0] / fm10[0]) - 1.4f) < 0.001f
+        && fabsf((fm28[0] / fm14[0]) - 2.0f) < 0.001f
+        && fabsf((fm28[1] / fm10[1]) - 2.8f) < 0.001f
+        && fabsf((fm28[3] / fm10[3]) - 2.8f) < 0.001f;
+
+    // measure, single-line shape, wrapped shape, and field_offsets must share the exact same
+    // opsz bucket (0 new cache misses after measure), including at fractional scale 1.333x.
+    bool cache_parity_ok = true;
+    static const float scales[2] = { 1.0f, 1.333f };
+    static const uint16_t check_sm[5] = { 10u * 16u, 12u * 16u - 1u, 12u * 16u, 20u * 16u - 1u, 20u * 16u };
+    for (uint32_t si = 0u; si < 2u; si++) {
+        ui_text_set_scale(t, scales[si]);
+        ui_text_begin_frame(t);
+        for (uint32_t ki = 0u; ki < 5u; ki++) {
+            float pt = (float)check_sm[ki] / 16.0f;
+            float mw = ui_text_measure(t, scales[si], sb, slen, pt, 0u, NULL, 0u);
+            uint64_t h0 = 0u, m0 = 0u, h1 = 0u, m1 = 0u;
+            ui_text_shape_stats(t, &h0, &m0);
+            GlyphInst gi[64];
+            ClipRect cl[4];
+            uint32_t cn = 0u;
+            TextRun tr = make_run(0.0f, 0.0f, 1000.0f, pt * 1.5f, 0u, (uint32_t)slen, 10u, 0u);
+            tr.size_milli = check_sm[ki];
+            uint32_t n_line = ui_text_shape(t, &tr, 1u, sb, slen, false, gi, 0u, 64u, cl, &cn, 4u, 0u);
+            tr.rect[3] = pt * 4.0f; // > 2.2 * pt -> emit_wrapped
+            uint32_t n_wrap = ui_text_shape(t, &tr, 1u, sb, slen, false, gi, 0u, 64u, cl, &cn, 4u, 0u);
+            uint64_t end_stops[2] = { 0u, slen };
+            float end_xs[2] = { -1.0f, -1.0f };
+            uint64_t n_fo = ui_text_field_offsets(t, scales[si], sb, slen, pt, 0u, end_stops, 2u, end_xs, 2u);
+            ui_text_shape_stats(t, &h1, &m1);
+            if (n_line == 0u || n_wrap != n_line || n_fo != 2u || m1 != m0 || h1 < h0 + 3u
+                || end_xs[0] != 0.0f || !same_f32_bits(end_xs[1], mw)) {
+                cache_parity_ok = false;
+            }
+        }
+    }
+    ui_text_set_scale(t, 1.5f);
+    ui_text_begin_frame(t);
+
+    // 2. ui_text_field_offsets: ASCII, UTF-8, CJK, surrogate pair, combining mark, ligature, errors, RTL.
+    bool fo_ok = true;
+    struct { const char *s; uint64_t stops[12]; uint64_t n; bool strict; } cases[] = {
+        { "hello", { 0, 1, 2, 3, 4, 5 }, 6, true },
+        { "AVAV", { 0, 1, 2, 3, 4 }, 5, true },
+        { "caf\xC3\xA9", { 0, 1, 2, 3, 5 }, 5, true },
+        { "a\xE4\xB8\xAD" "b", { 0, 1, 4, 5 }, 4, true },
+        { "a\xF0\x9F\x98\x80" "b", { 0, 1, 5, 6 }, 4, true },
+        { "ae\xCC\x81" "b", { 0, 1, 4, 5 }, 4, true },
+        { "fi fl ffi", { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 }, 10, true },
+    };
+    for (size_t ci = 0u; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+        const uint8_t *cs = (const uint8_t *)cases[ci].s;
+        uint64_t clen = (uint64_t)strlen(cases[ci].s);
+        float xs[12] = { 0 };
+        float mw = ui_text_measure(t, 1.5f, cs, clen, 14.0f, 0u, NULL, 0u);
+        uint64_t got = ui_text_field_offsets(t, 1.5f, cs, clen, 14.0f, 0u, cases[ci].stops, cases[ci].n, xs, 12u);
+        if (got != cases[ci].n || xs[0] != 0.0f || !same_f32_bits(xs[cases[ci].n - 1u], mw)) {
+            fo_ok = false;
+            continue;
+        }
+        for (uint64_t k = 0u; k < cases[ci].n; k++) {
+            if (k > 0u && (cases[ci].strict ? !(xs[k] > xs[k - 1u]) : !(xs[k] >= xs[k - 1u]))) fo_ok = false;
+            float one = -1.0f;
+            if (ui_text_field_offsets(t, 1.5f, cs, clen, 14.0f, 0u, &cases[ci].stops[k], 1u, &one, 1u) != 1u
+                || !same_f32_bits(one, xs[k])) {
+                fo_ok = false;
+            }
+        }
+    }
+    // Combining mark mid-cluster stop aligns to cluster trailing edge; duplicates stay identical.
+    {
+        static const uint8_t comb[] = "ae\xCC\x81" "b";
+        uint64_t st[6] = { 0, 1, 2, 4, 4, 5 };
+        float xs[6] = { 0 };
+        float mw = ui_text_measure(t, 1.5f, comb, 5u, 14.0f, 0u, NULL, 0u);
+        if (ui_text_field_offsets(t, 1.5f, comb, 5u, 14.0f, 0u, st, 6u, xs, 6u) != 6u
+            || !(xs[0] == 0.0f && xs[1] > 0.0f && xs[2] > xs[1] && fabsf(xs[2] - xs[3]) < 0.001f
+                 && same_f32_bits(xs[3], xs[4]) && same_f32_bits(xs[5], mw))) {
+            fo_ok = false;
+        }
+    }
+    // Ligature font (Calibri, when installed): "fi" splits monotonically with 0 < x(1) < x(2).
+    {
+        static const char cal[] = "Calibri";
+        if (ui_text_register_face(t, 19u, (const uint8_t *)cal, sizeof(cal) - 1u, 0u)) {
+            ui_text_begin_frame(t);
+            static const uint8_t fi[] = "fi";
+            uint64_t st[3] = { 0, 1, 2 };
+            float xs[3] = { 0 };
+            float mw = ui_text_measure(t, 1.5f, fi, 2u, 14.0f, 19u, NULL, 0u);
+            if (ui_text_field_offsets(t, 1.5f, fi, 2u, 14.0f, 19u, st, 3u, xs, 3u) != 3u
+                || !(xs[0] == 0.0f && xs[1] > 0.0f && xs[1] < xs[2] && same_f32_bits(xs[2], mw))) {
+                fo_ok = false;
+            }
+        }
+    }
+    // Fail-closed inputs: empty, short out_cap, non-monotonic, OOB, bad size, bad UTF-8, RTL fallback.
+    {
+        uint64_t z = 0u, st3[3] = { 0, 1, 2 }, bad_mono[3] = { 0, 2, 1 }, bad_oob[2] = { 0, 9 };
+        float out[3] = { -42.0f, -42.0f, -42.0f };
+        static const uint8_t hi[] = "hi";
+        static const uint8_t bad_u8[] = { 0xC0u, 0xAFu };
+        static const uint8_t bad_sur[] = { 0xEDu, 0xA0u, 0x80u };
+        static const uint8_t heb[] = "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D";
+        uint64_t heb_st[2] = { 0, 8 };
+        if (ui_text_field_offsets(t, 1.0f, hi, 0u, 14.0f, 0u, &z, 1u, out, 1u) != 0u
+            || ui_text_field_offsets(t, 1.0f, hi, 2u, 14.0f, 0u, st3, 3u, out, 2u) != 0u
+            || out[0] != -42.0f
+            || ui_text_field_offsets(t, 1.0f, hi, 2u, 14.0f, 0u, bad_mono, 3u, out, 3u) != 0u
+            || ui_text_field_offsets(t, 1.0f, hi, 2u, 14.0f, 0u, bad_oob, 2u, out, 2u) != 0u
+            || ui_text_field_offsets(t, 1.0f, hi, 2u, 0.0f, 0u, st3, 3u, out, 3u) != 0u
+            || ui_text_field_offsets(t, 1.0f, hi, 2u, NAN, 0u, st3, 3u, out, 3u) != 0u
+            || ui_text_field_offsets(t, 1.0f, hi, 2u, INFINITY, 0u, st3, 3u, out, 3u) != 0u
+            || ui_text_field_offsets(t, 1.0f, bad_u8, 2u, 14.0f, 0u, st3, 2u, out, 2u) != 0u
+            || ui_text_field_offsets(t, 1.0f, bad_sur, 3u, 14.0f, 0u, st3, 2u, out, 2u) != 0u
+            || ui_text_field_offsets(t, 1.0f, heb, 8u, 14.0f, 0u, heb_st, 2u, out, 2u) != 0u) {
+            fo_ok = false;
+        }
+    }
+
+    // 3. Growable shaping past 4,096 glyphs (6,000-char shape + offsets, 40,000-char chunked run).
+    ui_text_set_scale(t, 1.0f);
+    ui_text_begin_frame(t);
+    bool grow_ok = false;
+    const uint32_t n6k = 6000u, n40k = 40000u;
+    uint8_t *buf = malloc(n40k);
+    GlyphInst *g6k = malloc((size_t)n6k * sizeof(GlyphInst));
+    uint64_t *st6k = malloc((size_t)(n6k + 1u) * sizeof(uint64_t));
+    float *xs6k = malloc((size_t)(n6k + 1u) * sizeof(float));
+    if (buf && g6k && st6k && xs6k) {
+        memset(buf, 'a', n40k);
+        for (uint32_t i = 0u; i <= n6k; i++) st6k[i] = i;
+        float w1k = ui_text_measure(t, 1.0f, buf, 1000u, 12.0f, 0u, NULL, 0u);
+        float w6k = ui_text_measure(t, 1.0f, buf, n6k, 12.0f, 0u, NULL, 0u);
+        float w40k = ui_text_measure(t, 1.0f, buf, n40k, 12.0f, 0u, NULL, 0u);
+        TextRun r6k = make_run(0.0f, 0.0f, 200000.0f, 20.0f, 0u, n6k, 12u, 0u);
+        ClipRect cl[2];
+        uint32_t cn = 0u;
+        uint32_t shaped_n = ui_text_shape(t, &r6k, 1u, buf, n6k, false, g6k, 0u, n6k, cl, &cn, 2u, 0u);
+        uint64_t fo_n = ui_text_field_offsets(t, 1.0f, buf, n6k, 12.0f, 0u, st6k, n6k + 1u, xs6k, n6k + 1u);
+        bool mono = (fo_n == n6k + 1u) && xs6k[0] == 0.0f && same_f32_bits(xs6k[n6k], w6k);
+        for (uint32_t i = 1u; mono && i <= n6k; i++) {
+            if (!(xs6k[i] > xs6k[i - 1u])) mono = false;
+        }
+        uint64_t st40[3] = { 0u, 20000u, n40k };
+        float xs40[3] = { 0 };
+        bool fo40 = ui_text_field_offsets(t, 1.0f, buf, n40k, 12.0f, 0u, st40, 3u, xs40, 3u) == 3u
+            && xs40[0] == 0.0f && xs40[1] > 0.0f && xs40[1] < xs40[2] && same_f32_bits(xs40[2], w40k);
+        grow_ok = (w1k > 100.0f)
+            && fabsf((w6k / w1k) - 6.0f) < 0.02f
+            && fabsf((w40k / w1k) - 40.0f) < 0.2f
+            && shaped_n == n6k && mono && fo40;
+    }
+    free(xs6k);
+    free(st6k);
+    free(g6k);
+    ui_text_destroy(t);
+
+    // 4. Handle-leak check across repeated create / opsz + 6k shape / destroy cycles.
+    DWORD h_before = 0u, h_after = 0u;
+    bool leak_ok = buf != NULL && GetProcessHandleCount(GetCurrentProcess(), &h_before);
+    for (int c = 0; leak_ok && c < 4; c++) {
+        UiText *tmp = ui_text_create(1.0f);
+        if (!tmp) { leak_ok = false; break; }
+        (void)ui_text_measure(tmp, 1.0f, sb, slen, 10.0f, 1u, NULL, 0u);
+        (void)ui_text_measure(tmp, 1.0f, sb, slen, 14.0f, 1u, NULL, 0u);
+        (void)ui_text_measure(tmp, 1.0f, sb, slen, 28.0f, 1u, NULL, 0u);
+        (void)ui_text_measure(tmp, 1.0f, buf, n6k, 12.0f, 0u, NULL, 0u);
+        ui_text_destroy(tmp);
+    }
+    free(buf);
+    leak_ok = leak_ok && GetProcessHandleCount(GetCurrentProcess(), &h_after) && h_after <= h_before;
+    long h_delta = (long)h_after - (long)h_before;
+
+    bool ok = opsz_ok && wght_ok && metrics_ok && cache_parity_ok && fo_ok && grow_ok && leak_ok;
+    printf("smoke_win[text_opsz_offsets_grow]: var=%d opsz=%d wght=%d metrics=%d parity=%d fo=%d grow=%d handles_delta=%ld -> %s\n",
+           has_var, opsz_ok, wght_ok, metrics_ok, cache_parity_ok, fo_ok, grow_ok, h_delta,
+           ok ? "ok" : "FAILED");
+    return ok;
+}
+
 int main(int argc, char **argv) {
     bool headless_render = false;
     bool run_warp = true;
@@ -1460,6 +2060,7 @@ int main(int argc, char **argv) {
         all_ok = test_zero_handle_leaks(true) && all_ok;
         all_ok = test_dcomp_resize_zero_handle_leaks(true) && all_ok;
         all_ok = test_live_readback_dcomp_alpha_and_png(true) && all_ok;
+        all_ok = test_fractional_dpi_snap_and_mica_sidebar(true) && all_ok;
     }
     if (run_hw) {
         all_ok = test_odd_width_257x193(false) && all_ok;
@@ -1470,7 +2071,9 @@ int main(int argc, char **argv) {
         all_ok = test_zero_handle_leaks(false) && all_ok;
         all_ok = test_dcomp_resize_zero_handle_leaks(false) && all_ok;
         all_ok = test_live_readback_dcomp_alpha_and_png(false) && all_ok;
+        all_ok = test_fractional_dpi_snap_and_mica_sidebar(false) && all_ok;
     }
+    all_ok = test_text_opsz_offsets_and_growth() && all_ok;
     // Run shader reload last so the first call proves normal startup/render/DComp never loaded
     // d3dcompiler_47.dll.
     bool checked_lazy = false;

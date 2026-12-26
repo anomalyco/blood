@@ -125,6 +125,15 @@ float          ui_text_measure(
     float size_pt, uint32_t weight,
     const uint8_t *family, uint64_t family_len
 );
+// Fills `out[0..count)` with logical-point caret x offsets for non-decreasing UTF-8 byte stops.
+// Returns `count` on success, or 0 on invalid input, short `out_cap`, RTL/bidi, or over-cap lines.
+uint64_t       ui_text_field_offsets(
+    UiText *t, float scale,
+    const uint8_t *text, uint64_t text_len,
+    float size_pt, uint32_t face,
+    const uint64_t *bytes, uint64_t count,
+    float *out, uint64_t out_cap
+);
 // out[0..4] = ascent, descent (positive), leading, cap height in points.
 bool           ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4]);
 // Returns cumulative shaped-glyph cache hits and misses (reshapes).
