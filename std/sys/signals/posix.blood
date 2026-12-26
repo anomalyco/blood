@@ -39,7 +39,17 @@ priv fn darwin_release_locked(tbl: u64, bumped: u8) needs { std.sys.ProcSys } {
                         && cur.mask == 0u32
                         && cur.flags == 0
                     {
+                        // `c == 1` means the last watcher's own kqueue is already closed (in
+                        // `darwin_close`) or being rolled back (in `darwin_open`), and this
+                        // `SIG_IGN` is strictly the watcher's temporary one. Flush first to drop
+                        // signals absorbed while watched, then register `num` before restoring a
+                        // non-`SIG_IGN` disposition so signals arriving during teardown are
+                        // delivered to `restore` rather than dropped or stranded on another thread.
+                        darwin_batch_kq_flush_locked(tbl)
                         let restore: std.os.DarwinSigaction = sig_saved_darwin_get(tbl, i);
+                        if restore.handler != std.os.SIG_IGN {
+                            darwin_batch_kq_watch_locked(tbl, num)
+                        }
                         let dummy: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0 };
                         let _ = darwin_sigaction_retry(num, std.Option.Some { value: restore }, mut dummy)
                     }
@@ -148,6 +158,9 @@ priv fn darwin_open(signals: std.Vec<std.sys.Signal>) -> std.sys.SignalWatcher n
                     fail std.sys.io_of(err, "")
                 };
                 sig_saved_darwin_set(tbl, i, old)
+                // Installing SIG_IGN discards pending signals on Darwin; drop any matching bit
+                // already recorded or queued in an active batch-guard epoch.
+                darwin_batch_discard_signal_locked(tbl, num)
             };
             sig_count_set(tbl, i, c + 1u32);
             bumped = bumped | bit
@@ -287,6 +300,652 @@ priv fn darwin_close(move fd: std.Option<std.os.Fd>, mask: u8) needs { std.os.Li
     sig_table_lock(tbl);
     defer sig_table_unlock(tbl);
     darwin_release_locked(tbl, mask)
+}
+
+/// Darwin-only `sigwait(2)`, `pthread_sigmask(3)`, and errno-reporting `sigprocmask(2)` for the
+/// process-wide batch signal guard.
+@target(os: "macos")
+priv shareable extern service DarwinBatchSigSys {
+    fn sigwait(set: std.sys.SigSet, mut sig: i32) -> i32 = "sigwait";
+    fn pthread_sigmask(
+        how: i32,
+        set: std.sys.SigSet,
+        mut old: std.sys.SigSet,
+    ) -> i32 = "pthread_sigmask";
+    fn sigprocmask(
+        how: i32,
+        mut set: std.sys.SigSet,
+        mut old: std.sys.SigSet,
+    ) -> i32 fails { std.os.Errno } = "sigprocmask";
+}
+
+/// Calls Darwin `sigprocmask(2)`, propagating any failure as `IoError` with its real `errno`.
+priv fn darwin_batch_sigmask(
+    how: i32,
+    mut set: std.sys.SigSet,
+    mut old: std.sys.SigSet,
+) fails { std.sys.IoError } {
+    if !(std.os.target() is .MacOs) { fail std.sys.io_of(std.os.ENOSYS, "sigprocmask") }
+    try {
+        let _ = provide { DarwinBatchSigSys } {
+            DarwinBatchSigSys.sigprocmask(how, mut set, mut old)?
+        }
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "sigprocmask"),
+    }
+}
+
+/// Signal numbers matching `std.sys.BATCH_GUARD_BITS` (`SIGHUP`, `SIGINT`, `SIGTERM`).
+priv const DARWIN_BATCH_GUARD_SIGS: [i32; 3] = [std.os.SIGHUP, std.os.SIGINT, std.os.SIGTERM]
+
+/// Upper bound on `sigwait(2)` iterations when draining one pending signal on `N -> N-1` exit.
+priv const DARWIN_BATCH_DRAIN_LIMIT: u64 = 64
+
+/// Sentinel stored in `SIG_TBL_DARWIN_BATCH_PENDING` while `depth == 0` and the exiting (or
+/// rolling-back) thread is executing its post-unlock `kill(getpid(), sig)` replay. New `0 -> 1`
+/// callers park on `SIG_TBL_DARWIN_BATCH_PENDING` until it clears so a subsequent epoch cannot
+/// consume a still-pending caught signal before the prior epoch finishes replaying it.
+priv const DARWIN_BATCH_REPLAY_BIT: u32 = 1u32 << 31
+
+/// Outcome of `darwin_batch_guard_enter_locked`, carrying any rollback replay bits to send after
+/// releasing `SIG_TBL_LOCK` when post-block `kevent` registration fails.
+priv enum DarwinBatchEnter {
+    Entered,
+    Failed { err: std.sys.IoError, reraise: u32, late_dfl: u32 },
+}
+
+/// Returns the `BATCH_GUARD_BITS` subset owned by the active Darwin batch epoch (`0` when idle).
+/// Caller must hold `SIG_TBL_LOCK`.
+priv fn darwin_batch_guard_owned_locked(tbl: u64) -> u32 {
+    if std.rt.atomic_load_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_DEPTH, .Relaxed) == 0 {
+        return 0
+    }
+    std.rt.atomic_load_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_OWNED, .Relaxed)
+}
+
+/// Queries the current Darwin `sa_handler` for `sig`, returning `.None` if `sigaction` fails.
+priv fn darwin_signal_handler(sig: i32) -> std.Option<u64> needs { std.sys.ProcSys } {
+    let cur = std.os.DarwinSigaction { handler: 0, mask: 0, flags: 0 }
+    if darwin_sigaction_retry(sig, .None, mut cur) == 0 { .Some(cur.handler) } else { .None }
+}
+
+/// Returns whether `sig` currently has disposition `SIG_IGN` on Darwin.
+priv fn darwin_signal_ignored(sig: i32) -> bool needs { std.sys.ProcSys } {
+    darwin_signal_handler(sig) is .Some(h) && h == std.os.SIG_IGN
+}
+
+/// Returns whether `sig` currently has disposition `SIG_DFL` on Darwin.
+priv fn darwin_signal_is_dfl(sig: i32) -> bool needs { std.sys.ProcSys } {
+    darwin_signal_handler(sig) is .Some(h) && h == std.os.SIG_DFL
+}
+
+/// Splits `bits` by current Darwin disposition into `(dfl_bits, caught_bits)`, omitting `SIG_IGN`.
+/// A signal whose `sigaction` query fails is placed in `caught_bits` (the no-duplicate side).
+priv fn darwin_batch_split_live(bits: u32) -> (u32, u32) needs { std.sys.ProcSys } {
+    if bits == 0 { return (0, 0) }
+    let dfl: u32 = 0
+    let caught: u32 = 0
+    for sig in DARWIN_BATCH_GUARD_SIGS {
+        let bit = 1u32 << (sig - 1).to_u32()
+        if (bits & bit) != 0 {
+            match darwin_signal_handler(sig) {
+                .Some(h) if h == std.os.SIG_IGN => (),
+                .Some(h) if h == std.os.SIG_DFL => { dfl = dfl | bit },
+                .Some(_) | .None => { caught = caught | bit },
+            }
+        }
+    }
+    (dfl, caught)
+}
+
+/// Keeps only bits in `bits` whose Darwin signal disposition is not currently `SIG_IGN`.
+priv fn darwin_batch_filter_live(bits: u32) -> u32 needs { std.sys.ProcSys } {
+    let (dfl, caught) = darwin_batch_split_live(bits)
+    dfl | caught
+}
+
+/// Registers `EVFILT_SIGNAL` (`EV_ADD | EV_CLEAR`) on `kq` for every guard bit in `watch`,
+/// failing with the kernel `errno` on the first registration error.
+priv fn darwin_batch_kq_register(kq: i32, watch: u32) fails { std.sys.IoError } {
+    if !(std.os.target() is .MacOs) { fail std.sys.io_of(std.os.ENOSYS, "kevent") }
+    for sig in DARWIN_BATCH_GUARD_SIGS {
+        let bit = 1u32 << (sig - 1).to_u32()
+        if (watch & bit) != 0 {
+            let reg = provide { std.os.KqueueSys } { darwin_register_signal_retry(kq, sig) }
+            if reg != 0 {
+                fail std.sys.io_of(reg, "kevent")
+            }
+        }
+    }
+}
+
+/// Opens a close-on-exec `kqueue` and registers `EVFILT_SIGNAL` for every guard bit in `watch`
+/// (`0` allocates the queue before `SIG_BLOCK` so caught bits can be registered after), returning
+/// `fd + 1`. Closes the descriptor and fails with the kernel `errno` on `kqueue`, `fcntl`, or
+/// `kevent` failure. Caller holds `SIG_TBL_LOCK`, closing any `FD_CLOEXEC` race with `spawn_in`.
+priv fn darwin_batch_kq_open(watch: u32) -> u32 fails { std.sys.IoError } {
+    if !(std.os.target() is .MacOs) { fail std.sys.io_of(std.os.ENOSYS, "kqueue") }
+    let kq = try {
+        provide { std.os.KqueueSys } { darwin_kqueue_retry()? }
+    } catch {
+        std.sys.IoError { kind, .. } => fail std.sys.io(kind, "kqueue"),
+    }
+    let cloexec = provide { std.os.Libc } { set_cloexec_retry(kq) }
+    if cloexec != 0 {
+        provide { std.os.Libc } { std.os.close_quiet(move std.os.from_raw(kq)) }
+        fail std.sys.io_of(cloexec, "fcntl")
+    }
+    try {
+        darwin_batch_kq_register(kq, watch)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            provide { std.os.Libc } { std.os.close_quiet(move std.os.from_raw(kq)) }
+            fail std.sys.io(kind, path)
+        },
+    }
+    kq.to_u32() + 1
+}
+
+/// Closes the `kqueue` encoded in `kq_slot` (`fd + 1`), if non-zero.
+priv fn darwin_batch_kq_close(kq_slot: u32) {
+    if kq_slot != 0 {
+        provide { std.os.Libc } { std.os.close_quiet(move std.os.from_raw((kq_slot - 1).to_i32())) }
+    }
+}
+
+/// Ensures `num` is watched on the active batch epoch's `kqueue` when `num` is in `owned`, opening
+/// the `kqueue` lazily if all owned signals were `SIG_IGN` at `0 -> 1`. Best-effort on
+/// `EMFILE`/`ENOMEM` because `darwin_release_locked` and `std.rt.sigaction_restore` are infallible
+/// and must still restore the caller's saved disposition instead of leaving a temporary handler
+/// stuck. Caller holds `SIG_TBL_LOCK`.
+priv fn darwin_batch_kq_watch_locked(tbl: u64, num: i32) {
+    if !(std.os.target() is .MacOs) || num < 1 || num > 31 { return }
+    let bit = 1u32 << (num - 1).to_u32()
+    if (darwin_batch_guard_owned_locked(tbl) & bit) == 0 { return }
+    let kq_slot = std.rt.atomic_load_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_KQ, .Relaxed)
+    if kq_slot == 0 {
+        let opened = darwin_batch_kq_open(bit) ?? 0
+        if opened != 0 {
+            std.rt.atomic_store_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_KQ, opened, .Release)
+        }
+        return
+    }
+    let _ = provide { std.os.KqueueSys } {
+        darwin_register_signal_retry((kq_slot - 1).to_i32(), num)
+    }
+}
+
+/// Drains up to `DARWIN_BATCH_GUARD_SIGS.len()` queued `EVFILT_SIGNAL` events from `kq` with a
+/// zero timeout and returns the subset of `owned` whose current disposition is not `SIG_IGN`.
+/// Caller must hold `SIG_TBL_LOCK` so dequeue and disposition checks stay serialized with
+/// `Signals` watcher transitions.
+priv fn darwin_batch_kq_poll_locked(kq: i32, owned: u32) -> u32 needs { std.sys.ProcSys } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    let bits: u32 = 0
+    for _ in 0..DARWIN_BATCH_GUARD_SIGS.len() {
+        let ev: std.Option<std.sys.Signal> = provide { std.os.KqueueSys } {
+            darwin_try_recv(kq) ?? .None
+        }
+        let .Some(sig) = ev else { break }
+        let num = std.sys.Signal.number(sig)
+        if num >= 1 && num <= 31 {
+            let bit = 1u32 << (num - 1).to_u32()
+            if (owned & bit) != 0 && !darwin_signal_ignored(num) {
+                bits = bits | bit
+            }
+        }
+    }
+    bits
+}
+
+/// Flushes any active batch-guard `kqueue` events into `SIG_TBL_DARWIN_BATCH_PENDING`, dropping
+/// signals currently set to `SIG_IGN`. Caller must hold `SIG_TBL_LOCK`.
+priv fn darwin_batch_kq_flush_locked(tbl: u64) needs { std.sys.ProcSys } {
+    let owned = darwin_batch_guard_owned_locked(tbl)
+    if owned == 0 { return }
+    let kq_slot = std.rt.atomic_load_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_KQ, .Relaxed)
+    if kq_slot == 0 { return }
+    let bits = darwin_batch_kq_poll_locked((kq_slot - 1).to_i32(), owned)
+    if bits != 0 {
+        let _ = std.rt.atomic_fetch_or_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_PENDING, bits, .AcqRel)
+    }
+}
+
+/// Installs `act` for `sig` on Darwin under `SIG_TBL_LOCK`, keeping any active batch-guard epoch
+/// synchronized: installing `SIG_IGN` cannot race `darwin_batch_drain_self_locked`'s `sigwait` and
+/// discards matching pending/queued bits, while installing a non-`SIG_IGN` handler flushes ignored
+/// events and ensures `sig` is watched before the swap.
+priv fn darwin_sigaction_set_synced(
+    sig: i32,
+    act: std.os.DarwinSigaction,
+    mut old: std.os.DarwinSigaction,
+) -> i32 needs { std.sys.ProcSys } {
+    if !(std.os.target() is .MacOs) { return std.os.ENOSYS }
+    let tbl = sig_table_get()
+    sig_table_lock(tbl)
+    defer sig_table_unlock(tbl)
+    if act.handler != std.os.SIG_IGN {
+        darwin_batch_kq_flush_locked(tbl)
+        darwin_batch_kq_watch_locked(tbl, sig)
+    }
+    let rc = darwin_sigaction_retry(sig, .Some(act), mut old)
+    if rc == 0 && act.handler == std.os.SIG_IGN {
+        darwin_batch_discard_signal_locked(tbl, sig)
+    }
+    rc
+}
+
+/// Clears `num` from `SIG_TBL_DARWIN_BATCH_PENDING` and flushes any queued `EVFILT_SIGNAL` event
+/// for it after `SIG_IGN` is installed. Caller must hold `SIG_TBL_LOCK`.
+priv fn darwin_batch_discard_signal_locked(tbl: u64, num: i32) needs { std.sys.ProcSys } {
+    if !(std.os.target() is .MacOs) || num < 1 || num > 31 { return }
+    let bit = 1u32 << (num - 1).to_u32()
+    if (darwin_batch_guard_owned_locked(tbl) & bit) == 0 { return }
+    let addr = tbl + SIG_TBL_DARWIN_BATCH_PENDING
+    loop {
+        let cur = std.rt.atomic_load_at<u32>(addr, .Acquire)
+        if (cur & bit) == 0 { break }
+        let (_, won) = std.rt.atomic_cas_at<u32>(addr, cur, cur & ~bit, .AcqRel, .Acquire)
+        if won { break }
+    }
+    darwin_batch_kq_flush_locked(tbl)
+}
+
+/// Samples the calling thread's pending `owned` guard bits on `N -> N-1` exit, records each
+/// still-masked, non-`SIG_IGN` bit in `SIG_TBL_DARWIN_BATCH_PENDING`, and drains caught signals
+/// (custom handlers) via `sigwait(2)` until clear on the calling thread (bounded). Caller must
+/// hold `SIG_TBL_LOCK`.
+priv fn darwin_batch_drain_self_locked(tbl: u64, owned: u32) needs { std.sys.ProcSys } {
+    if !(std.os.target() is .MacOs) { return }
+    let pend = std.sys.SigSet { words: [0; 16] }
+    if std.sys.ProcSys.sigpending(mut pend) != 0 { return }
+    let hits = (pend.words[0] & owned.to_u64()).to_u32()
+    if hits == 0 { return }
+    let empty = std.sys.SigSet { words: [0; 16] }
+    let mask = std.sys.SigSet { words: [0; 16] }
+    let mrc = provide { DarwinBatchSigSys } {
+        DarwinBatchSigSys.pthread_sigmask(std.sys.SIG_BLOCK, empty, mut mask)
+    }
+    if mrc != 0 { return }
+    let masked_hits = hits & (mask.words[0] & owned.to_u64()).to_u32()
+    let live: u32 = 0
+    for sig in DARWIN_BATCH_GUARD_SIGS {
+        let bit = 1u32 << (sig - 1).to_u32()
+        if (masked_hits & bit) == 0 { continue }
+        let .Some(handler) = darwin_signal_handler(sig) else { continue }
+        if handler == std.os.SIG_IGN { continue }
+        live = live | bit
+        // SIG_DFL terminates the process on the `1 -> 0` re-raise, so skip `sigwait` there.
+        if handler == std.os.SIG_DFL { continue }
+        // On XNU, `sigwait` scans the process thread list from the head and can consume another
+        // thread's pending copy before the caller's, so re-check `sigpending` in a bounded loop.
+        // macOS provides no `sigtimedwait`; `SIG_TBL_LOCK` serializes this against sibling batch
+        // drains and `Signals.open` (matching `te_drain_sigpipe` in `std/rt/term_exit/abi.blood`).
+        let one = std.sys.SigSet { words: [0; 16] }
+        one.words[0] = bit.to_u64()
+        for _ in 0..DARWIN_BATCH_DRAIN_LIMIT {
+            let got: i32 = 0
+            let _ = provide { DarwinBatchSigSys } { DarwinBatchSigSys.sigwait(one, mut got) }
+            let again = std.sys.SigSet { words: [0; 16] }
+            if std.sys.ProcSys.sigpending(mut again) != 0 { break }
+            if (again.words[0] & bit.to_u64()) == 0 { break }
+            if darwin_signal_ignored(sig) { break }
+        }
+    }
+    if live != 0 {
+        let _ = std.rt.atomic_fetch_or_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_PENDING, live, .AcqRel)
+    }
+}
+
+/// Acquires one process-wide Darwin batch signal-guard hold under `SIG_TBL_LOCK`, writing the
+/// calling thread's effective pre-batch mask (with epoch-owned guard bits cleared) into `prior`.
+/// On `0 -> 1`, queries the caller's mask first and blocks only the `BATCH_GUARD_BITS` not already
+/// blocked on the caller. Because XNU has no atomic `sigprocmask` + `kevent` syscall, `EV_ADD`
+/// ordering splits by disposition (serialized with `Signals` and `darwin_sigaction_set_synced`
+/// under `SIG_TBL_LOCK`):
+/// - `SIG_DFL` bits register `EVFILT_SIGNAL` before `SIG_BLOCK` (a signal in `[EV_ADD, SIG_BLOCK]`
+///   terminates the process immediately, giving zero stranding and zero duplicate risk).
+/// - Caught/custom-handler bits register `EVFILT_SIGNAL` after `SIG_BLOCK` (at-most-once across
+///   the `[SIG_BLOCK, EV_ADD]` gap, so a custom handler never double-fires and an `SA_RESETHAND`
+///   handler is never killed by a replay).
+/// - When all newly blocked bits are `SIG_IGN`, no `kqueue` is opened;
+///   `darwin_batch_kq_watch_locked` opens one lazily if a disposition turns live mid-epoch.
+///
+/// On `N -> N+1`, re-asserts only the epoch-owned bits and clears them from `prior` so nested or
+/// overlapping batches neither pass blocked guard bits to children nor ignore pending signals.
+/// Fails closed with the kernel `errno` on `kqueue`, `fcntl`, `kevent`, or `sigprocmask` failure
+/// (or `EAGAIN` on `u32.MAX` depth saturation), closing any opened `kqueue`, unblocking any newly
+/// blocked `got` bits (and replaying any already-observed signals) on post-block `kevent` failure,
+/// and leaving the epoch slots clean on return.
+///
+/// Because Darwin `sigprocmask(2)` updates every thread's mask without returning other threads'
+/// prior masks, a guard bit blocked solely on another thread via `pthread_sigmask` before
+/// `0 -> 1` cannot be preserved across `1 -> 0`; conversely, a guard bit blocked solely on the
+/// `0 -> 1` thread stays outside `owned` so `1 -> 0` does not unblock it and `N -> N+1` does not
+/// install an untracked per-thread block inherited by nested batches, `WatchedSpawn`, or new
+/// threads.
+priv fn std.darwin_batch_guard_enter(
+    mut prior: std.sys.SigSet,
+) -> u64 needs { std.sys.ProcSys } fails { std.sys.IoError } {
+    if !(std.os.target() is .MacOs) { fail std.sys.io_of(std.os.ENOSYS, "") }
+    let tbl = sig_table_get()
+    let outcome = {
+        // Wait out any in-flight post-unlock replay from the prior epoch before starting `0 -> 1`,
+        // so a new epoch cannot consume a still-pending caught signal before the prior replay runs.
+        let pend_addr = tbl + SIG_TBL_DARWIN_BATCH_PENDING
+        loop {
+            sig_table_lock(tbl)
+            let d = std.rt.atomic_load_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_DEPTH, .Relaxed)
+            let p = std.rt.atomic_load_at<u32>(pend_addr, .Acquire)
+            if d != 0 || p != DARWIN_BATCH_REPLAY_BIT {
+                break
+            }
+            sig_table_unlock(tbl)
+            std.rt.park_u32(pend_addr, DARWIN_BATCH_REPLAY_BIT)
+        }
+        defer sig_table_unlock(tbl)
+        darwin_batch_guard_enter_locked(tbl, mut prior)
+    }
+    match outcome {
+        .Entered => tbl,
+        .Failed { err, reraise, late_dfl } => {
+            std.darwin_batch_finish_replay(tbl, reraise, late_dfl)
+            fail err
+        },
+    }
+}
+
+/// Locked body of [[std.darwin_batch_guard_enter]]. Caller holds `SIG_TBL_LOCK` and has already
+/// waited for `DARWIN_BATCH_REPLAY_BIT` to clear when `depth == 0`.
+priv fn darwin_batch_guard_enter_locked(
+    tbl: u64,
+    mut prior: std.sys.SigSet,
+) -> DarwinBatchEnter needs { std.sys.ProcSys } {
+    let depth = std.rt.atomic_load_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_DEPTH, .Relaxed)
+    if depth == std.u32.MAX {
+        return .Failed { err: std.sys.io_of(std.os.EAGAIN, ""), reraise: 0, late_dfl: 0 }
+    }
+    if depth == 0 {
+        let empty = std.sys.SigSet { words: [0; 16] }
+        let cur = std.sys.SigSet { words: [0; 16] }
+        try {
+            darwin_batch_sigmask(std.sys.SIG_BLOCK, mut empty, mut cur)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                return .Failed { err: std.sys.io(kind, path), reraise: 0, late_dfl: 0 }
+            },
+        }
+        let want = std.sys.BATCH_GUARD_BITS & ~cur.words[0]
+        let (owned, kq_slot): (u32, u32) = if want == 0 {
+            prior = cur
+            (0, 0)
+        } else {
+            let (dfl_bits, caught_bits) = darwin_batch_split_live(want.to_u32())
+            let opened: u32 = if (dfl_bits | caught_bits) != 0 {
+                try {
+                    darwin_batch_kq_open(dfl_bits)?
+                } catch {
+                    std.sys.IoError { kind, path } => {
+                        return .Failed { err: std.sys.io(kind, path), reraise: 0, late_dfl: 0 }
+                    },
+                }
+            } else {
+                0
+            }
+            let block = std.sys.SigSet { words: [0; 16] }
+            block.words[0] = want
+            let before = std.sys.SigSet { words: [0; 16] }
+            try {
+                darwin_batch_sigmask(std.sys.SIG_BLOCK, mut block, mut before)?
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    darwin_batch_kq_close(opened)
+                    return .Failed { err: std.sys.io(kind, path), reraise: 0, late_dfl: 0 }
+                },
+            }
+            let got = (want & ~before.words[0]).to_u32()
+            if got == 0 || ((dfl_bits | caught_bits) & got) == 0 {
+                darwin_batch_kq_close(opened)
+                prior = before
+                (got, 0)
+            } else {
+                let caught_got = caught_bits & got
+                if caught_got != 0 {
+                    try {
+                        darwin_batch_kq_register((opened - 1).to_i32(), caught_got)?
+                    } catch {
+                        std.sys.IoError { kind, path } => {
+                            // Reuse final-release polling so any signal already observed while
+                            // `got` was masked (e.g. a pre-registered `SIG_DFL` bit) is replayed
+                            // after unlock instead of being stranded when `opened` closes.
+                            let (reraise, late_dfl) = darwin_batch_unblock_and_poll_locked(
+                                got,
+                                dfl_bits & got,
+                                opened,
+                                0,
+                            )
+                            if (reraise | late_dfl) != 0 {
+                                std.rt.atomic_store_at<u32>(
+                                    tbl + SIG_TBL_DARWIN_BATCH_PENDING,
+                                    DARWIN_BATCH_REPLAY_BIT,
+                                    .Release,
+                                )
+                            }
+                            return .Failed { err: std.sys.io(kind, path), reraise, late_dfl }
+                        },
+                    }
+                }
+                prior = before
+                (got, opened)
+            }
+        }
+        std.rt.atomic_store_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_OWNED, owned, .Relaxed)
+        std.rt.atomic_store_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_PENDING, 0, .Release)
+        std.rt.atomic_store_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_KQ, kq_slot, .Release)
+        std.rt.atomic_store_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_DEPTH, 1, .Relaxed)
+        return .Entered
+    }
+    let owned = std.rt.atomic_load_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_OWNED, .Relaxed)
+    let block = std.sys.SigSet { words: [0; 16] }
+    block.words[0] = owned.to_u64()
+    let cur = std.sys.SigSet { words: [0; 16] }
+    try {
+        darwin_batch_sigmask(std.sys.SIG_BLOCK, mut block, mut cur)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            return .Failed { err: std.sys.io(kind, path), reraise: 0, late_dfl: 0 }
+        },
+    }
+    cur.words[0] = cur.words[0] & ~owned.to_u64()
+    prior = cur
+    std.rt.atomic_store_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_DEPTH, depth + 1, .Relaxed)
+    .Entered
+}
+
+/// Polls `kq_slot` and the calling thread's `sigpending`, unblocks `owned`, polls once more for
+/// pre-unblock `dfl_bits`, closes `kq_slot`, and returns `(reraise, late_dfl)` for post-unlock
+/// replay. Shared by `1 -> 0` exit and post-block `kevent` rollback. Caller holds `SIG_TBL_LOCK`.
+priv fn darwin_batch_unblock_and_poll_locked(
+    owned: u32,
+    dfl_bits: u32,
+    kq_slot: u32,
+    prior_pending: u32,
+) -> (u32, u32) needs { std.sys.ProcSys } {
+    // Poll kqueue before sigpending so a signal already queued on this thread is reflected in
+    // self_pending and delivered once by SIG_UNBLOCK without a duplicate kill.
+    let kq_bits = if kq_slot != 0 {
+        darwin_batch_kq_poll_locked((kq_slot - 1).to_i32(), owned)
+    } else {
+        0
+    }
+    let self_set = std.sys.SigSet { words: [0; 16] }
+    let self_pending: u32 = if owned != 0 && std.sys.ProcSys.sigpending(mut self_set) == 0 {
+        (self_set.words[0] & owned.to_u64()).to_u32()
+    } else {
+        0
+    }
+    let pending = prior_pending | kq_bits
+    if owned != 0 {
+        let unblock = std.sys.SigSet { words: [0; 16] }
+        unblock.words[0] = owned.to_u64()
+        let was = std.sys.SigSet { words: [0; 16] }
+        let _ = std.sys.ProcSys.sigmask(std.os.SIG_UNBLOCK, mut unblock, mut was)
+    }
+    // Poll once more after SIG_UNBLOCK only for pre-unblock SIG_DFL bits, closing the
+    // [kq_poll, SIG_UNBLOCK] stranding window without risking a duplicate on caught handlers.
+    let late_bits = if kq_slot != 0 && dfl_bits != 0 {
+        darwin_batch_kq_poll_locked((kq_slot - 1).to_i32(), dfl_bits)
+    } else {
+        0
+    }
+    darwin_batch_kq_close(kq_slot)
+    let reraise = darwin_batch_filter_live(pending & owned & ~self_pending)
+    let late_only = late_bits & dfl_bits & ~pending & ~self_pending
+    (reraise, late_only)
+}
+
+/// Decrements the Darwin batch-guard refcount under `SIG_TBL_LOCK`, returning `(reraise, late_dfl)`
+/// for [[darwin_batch_finish_replay]] after releasing the lock. When either mask is non-zero, sets
+/// `DARWIN_BATCH_REPLAY_BIT` in `SIG_TBL_DARWIN_BATCH_PENDING` so the next `0 -> 1` epoch waits
+/// until replay completes. `reraise` holds non-`SIG_IGN` owned bits observed before `SIG_UNBLOCK`
+/// (excluding `self_pending`). `late_dfl` holds disjoint bits observed in the post-`SIG_UNBLOCK`
+/// `kqueue` poll that were `SIG_DFL` before `SIG_UNBLOCK`: `SIG_DFL` gets zero stranding across
+/// `[kq_poll, SIG_UNBLOCK]` because delivery terminates the process, while caught bits are excluded
+/// so a signal delivered in `[SIG_UNBLOCK, late_poll]` never double-fires a custom handler or kills
+/// an `SA_RESETHAND` handler.
+priv fn darwin_batch_guard_exit_locked(tbl: u64) -> (u32, u32) needs { std.sys.ProcSys } {
+    let depth = std.rt.atomic_load_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_DEPTH, .Relaxed)
+    if depth == 0 { return (0, 0) }
+    let owned = std.rt.atomic_load_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_OWNED, .Relaxed)
+    let next = depth - 1
+    std.rt.atomic_store_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_DEPTH, next, .Relaxed)
+    if next != 0 {
+        if owned != 0 { darwin_batch_drain_self_locked(tbl, owned) }
+        return (0, 0)
+    }
+    let kq_slot = std.rt.atomic_load_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_KQ, .Relaxed)
+    // Snapshot SIG_DFL bits before SIG_UNBLOCK so an SA_RESETHAND handler that fires during
+    // SIG_UNBLOCK and resets to SIG_DFL is still treated as caught for the post-unblock poll.
+    let (dfl_bits, _caught_bits) = darwin_batch_split_live(owned)
+    let prior_pending = std.rt.atomic_load_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_PENDING, .Acquire)
+    std.rt.atomic_store_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_OWNED, 0, .Relaxed)
+    std.rt.atomic_store_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_PENDING, 0, .Release)
+    std.rt.atomic_store_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_KQ, 0, .Release)
+    let (reraise, late_only) = darwin_batch_unblock_and_poll_locked(
+        owned,
+        dfl_bits,
+        kq_slot,
+        prior_pending,
+    )
+    if (reraise | late_only) != 0 {
+        std.rt.atomic_store_at<u32>(
+            tbl + SIG_TBL_DARWIN_BATCH_PENDING,
+            DARWIN_BATCH_REPLAY_BIT,
+            .Release,
+        )
+    }
+    (reraise, late_only)
+}
+
+/// Re-raises `(reraise, late_dfl)` via `kill(getpid(), sig)` after `SIG_TBL_LOCK` is released, then
+/// clears `DARWIN_BATCH_REPLAY_BIT` and wakes any `darwin_batch_guard_enter` callers waiting to
+/// start the next epoch. `late_dfl` bits are re-raised only if still `SIG_DFL`, so a handler
+/// installed after unlock cannot receive a duplicate.
+priv fn std.darwin_batch_finish_replay(
+    tbl: u64,
+    reraise: u32,
+    late_dfl: u32,
+) needs { std.sys.ProcSys } {
+    if (reraise | late_dfl) == 0 { return }
+    defer {
+        let addr = tbl + SIG_TBL_DARWIN_BATCH_PENDING
+        std.rt.atomic_store_at<u32>(addr, 0, .Release)
+        std.rt.wake_all_u32(addr)
+    }
+    let pid = std.os.current_pid().to_i32()
+    for sig in DARWIN_BATCH_GUARD_SIGS {
+        let bit = 1u32 << (sig - 1).to_u32()
+        let send = if (reraise & bit) != 0 {
+            !darwin_signal_ignored(sig)
+        } else if (late_dfl & bit) != 0 {
+            darwin_signal_is_dfl(sig)
+        } else {
+            false
+        }
+        if send {
+            let _ = std.sys.ProcSys.kill(pid, sig)
+        }
+    }
+}
+
+/// Runs the locked half of [[std.darwin_batch_guard_exit]], returning `(reraise, late_dfl)` for
+/// [[std.darwin_batch_finish_replay]] after `SIG_TBL_LOCK` is released.
+priv fn std.darwin_batch_guard_exit_begin(tbl: u64) -> (u32, u32) needs { std.sys.ProcSys } {
+    if !(std.os.target() is .MacOs) { return (0, 0) }
+    sig_table_lock(tbl)
+    defer sig_table_unlock(tbl)
+    darwin_batch_guard_exit_locked(tbl)
+}
+
+/// Releases one Darwin batch signal-guard hold. On `N -> N-1`, records (and for caught signals
+/// drains) any pending owned guard signal on the calling thread into the epoch bitmask. On
+/// `1 -> 0`, clears epoch state, unblocks `owned` under `SIG_TBL_LOCK`, closes the `kqueue`, and
+/// after unlocking re-raises observed owned signals not already pending on the calling thread via
+/// [[std.darwin_batch_finish_replay]] (on XNU, `sigprocmask(SIG_UNBLOCK)` does not schedule
+/// delivery on another thread that already holds a queued signal and returned from a syscall while
+/// masked).
+priv fn std.darwin_batch_guard_exit(tbl: u64) needs { std.sys.ProcSys } {
+    if !(std.os.target() is .MacOs) { return }
+    let (reraise, late_dfl) = std.darwin_batch_guard_exit_begin(tbl)
+    std.darwin_batch_finish_replay(tbl, reraise, late_dfl)
+}
+
+/// Publishes `local_hit` bits overlapping the epoch's owned guard bits and reports whether any
+/// active Darwin batch (or the epoch's `EVFILT_SIGNAL` `kqueue`) has seen a pending owned guard
+/// signal. On XNU a process-directed signal blocked on all threads is queued on a single thread
+/// (possibly a non-batch thread), so sharing the bitmask lets active batches abandon their children
+/// promptly. Caller must hold an active guard from [[std.darwin_batch_guard_enter]].
+priv fn std.darwin_batch_guard_pending(
+    tbl: u64,
+    local_hit: u64,
+) -> bool needs { std.sys.ProcSys } {
+    if !(std.os.target() is .MacOs) { return local_hit != 0 }
+    let owned = std.rt.atomic_load_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_OWNED, .Relaxed)
+    if local_hit != 0 {
+        let owned_hit = (local_hit & owned.to_u64()).to_u32()
+        if owned_hit != 0 {
+            sig_table_lock(tbl)
+            defer sig_table_unlock(tbl)
+            // Re-sample under SIG_TBL_LOCK so a signal discarded by a concurrent Signals.open
+            // (even one that also closed before we acquired the lock) is not republished.
+            let fresh = std.sys.SigSet { words: [0; 16] }
+            let still = if std.sys.ProcSys.sigpending(mut fresh) == 0 {
+                (fresh.words[0] & owned_hit.to_u64()).to_u32()
+            } else {
+                0
+            }
+            let live = darwin_batch_filter_live(still)
+            if live != 0 {
+                let _ = std.rt.atomic_fetch_or_at<u32>(
+                    tbl + SIG_TBL_DARWIN_BATCH_PENDING,
+                    live,
+                    .AcqRel,
+                )
+                return true
+            }
+        }
+        if (local_hit & ~owned.to_u64()) != 0 { return true }
+    }
+    if std.rt.atomic_load_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_PENDING, .Acquire) != 0 {
+        return true
+    }
+    if owned == 0 || std.rt.atomic_load_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_KQ, .Acquire) == 0 {
+        return false
+    }
+    sig_table_lock(tbl)
+    defer sig_table_unlock(tbl)
+    darwin_batch_kq_flush_locked(tbl)
+    std.rt.atomic_load_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_PENDING, .Acquire) != 0
 }
 
 /// Retries Linux `sigaction(2)` across `EINTR`, in the loaded libc's struct layout.
