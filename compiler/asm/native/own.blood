@@ -56,11 +56,23 @@ fn NativeCode.init_owners(mut c: NativeCode, b: NativeBody, own: FnOwnership) fa
         if own.regs[i].needs_zero && b.frame.homes.cells[i].depth != 0 { c.clear_reg(b, i.to_u32()) }
     }
 }
-fn NativeCode.glue(mut c: NativeCode, b: NativeBody, ty: u32, verb: str) {
+fn NativeCode.glue(mut c: NativeCode, b: NativeBody, ty: u32, verb: str) requires verb != "retain" {
     if b.sites.glue.get_view(ty) is .Some(tag) { c.call_sym("__blood_${verb}_$tag") }
 }
-fn NativeCode.reg_glue(mut c: NativeCode, b: NativeBody, r: u32, verb: str) {
+fn NativeCode.reg_glue(mut c: NativeCode, b: NativeBody, r: u32, verb: str) requires verb != "retain" {
     if b.sites.glue.contains(b.ty(r)) { c.reg_addr(b, .A0, r); c.glue(b, b.ty(r), verb) }
+}
+/// Emits `__blood_retain_<tag>` on `A0`, failing closed at compile time for types that
+/// transitively reach a `linear` nominal (paired glue bodies remain emitted for drop-only types).
+priv fn native_retain(mut c: NativeCode, b: NativeBody, ty: u32) fails { NativeGap } {
+    if b.sites.glue.get_view(ty) is .Some(tag) {
+        if type_has_linear_or_unknown(b.m, ty, mut c.memo) { fail .Ownership(.LinearRetain) }
+        c.call_sym("__blood_retain_$tag")
+    }
+}
+priv fn native_reg_retain(mut c: NativeCode, b: NativeBody, r: u32) fails { NativeGap } {
+    let ty = b.ty(r)
+    if b.sites.glue.contains(ty) { c.reg_addr(b, .A0, r); native_retain(mut c, b, ty)? }
 }
 fn NativeCode.reg_drop(mut c: NativeCode, b: NativeBody, own: FnOwnership, r: u32, moved: bool) {
     let flags = own.regs[r.to_u64()]
@@ -97,7 +109,7 @@ fn NativeCode.replace(mut c: NativeCode, b: NativeBody, ty: u32, src: BirValueUs
     if acquire {
         c.home(.A0, .Fp, b.frame.stage, l.align)
         c.copy_to(b, .A0, 0, r)?
-        c.glue(b, ty, "retain")
+        native_retain(mut c, b, ty)?
     }
     let write = c.label()
     if taken {
@@ -124,7 +136,7 @@ priv fn NativeCode.store_owner(mut c: NativeCode, b: NativeBody, place: BirPlace
     if owns && replace { c.replace(b, ty, src, false)? }
     else {
         c.copy_to(b, .Ptr, 0, r)?
-        if owns && src is .Acquire { c.mov(.A0, .Ptr); c.glue(b, ty, "retain") }
+        if owns && src is .Acquire { c.mov(.A0, .Ptr); native_retain(mut c, b, ty)? }
     }
     c.full(b, place.root, true)
     if owns && src is .Consume { .Some(r) } else { .None }
@@ -135,7 +147,7 @@ priv fn NativeCode.solved(mut c: NativeCode, b: NativeBody, own: FnOwnership, st
             let p = access_place(access)
             let ty = b.ty(dst)
             c.load_place(b, dst, p)?
-            if row is .Copy { c.reg_glue(b, dst, "retain") }
+            if row is .Copy { native_reg_retain(mut c, b, dst)? }
             else if native_deref_str(b.m, p) { return .None }
             else if row is .Take {
                 if b.sites.glue.contains(ty) { let size = c.size(b, ty)?; c.zero(.Ptr, 0, size) }
@@ -149,7 +161,10 @@ priv fn NativeCode.solved(mut c: NativeCode, b: NativeBody, own: FnOwnership, st
             let r = operand_reg(src)
             if dst == r { return .None }
             c.copy_reg(b, dst, r)?
-            if src is .Acquire { c.reg_glue(b, dst, "retain") }
+            if src is .Acquire {
+                if c.transfers(b, r) { return .Some(r) }
+                native_reg_retain(mut c, b, dst)?
+            }
             if src is .Consume { return .Some(r) }
         }
         .Lend | .LendValue | .End => ()
@@ -193,22 +208,40 @@ priv fn NativeCode.solved(mut c: NativeCode, b: NativeBody, own: FnOwnership, st
     .None
 }
 
-priv fn NativeCode.field_glue(mut c: NativeCode, b: NativeBody, r: u32, vi: Option<u32>, i: u64, ft: u32, verb: str) fails { NativeGap } {
+priv fn NativeCode.field_addr(mut c: NativeCode, b: NativeBody, r: u32, vi: Option<u32>, i: u64) fails { NativeGap } {
     let off = c.offset(b, b.ty(r), vi, i)?
     c.reg_addr(b, .A0, r)
     if off != 0 { c.addr(.A0, .A0, off) }
-    c.glue(b, ft, verb)
 }
 priv fn NativeCode.finish_fields(mut c: NativeCode, b: NativeBody, dst: u32, vi: Option<u32>, fields: Vec<u32>) fails { NativeGap } {
     for i in 0..fields.len() {
         let r = fields[i]
         let ty = b.ty(r)
-        if b.sites.glue.contains(ty) && !c.transfers(b, r) { c.field_glue(b, dst, vi, i, ty, "retain")? }
+        if b.sites.glue.contains(ty) && !c.transfers(b, r) {
+            c.field_addr(b, dst, vi, i)?
+            native_retain(mut c, b, ty)?
+        }
     }
 }
 
-/// A last-use projection can transfer its inline field. Release all the
-/// siblings; the contents of a heap cell may still be shared.
+/// Zeroes field `(vi, fi)` of an owned tagged or uniquely owned recursive-cell enum register `src`
+/// after `c.instruction` copied it to `dst`, avoiding a retain while leaving `src` unmoved so its
+/// eventual drop frees the cell shell and any untaken siblings.
+priv fn NativeCode.take_enum_field_zero(
+    mut c: NativeCode, b: NativeBody, own: FnOwnership,
+    dst: u32, enum_hash: u32, src: u32, vi: u32, fi: u64,
+) -> bool fails { NativeGap } {
+    if dst == src || !enum_take_can_zero(b.m, mut c.memo, enum_hash, vi) { return false }
+    if !can_take_enum_field(b.f, own, c.bi, c.ii, src, enum_hash, vi, fi, mut c.enum_take_lent) { return false }
+    let n = c.size(b, b.ty(dst))?
+    c.reg_addr(b, .Ptr, src)
+    c.variant(b, b.ty(src), vi, fi)?
+    c.zero(.Ptr, 0, n)
+    true
+}
+
+/// A last-use projection can transfer its inline field and release all siblings. Recursive heap
+/// cells are moved via [[NativeCode.take_enum_field_zero]] so `src`'s drop still frees the shell.
 priv fn NativeCode.take_inline(mut c: NativeCode, b: NativeBody, r: u32, vi: Option<u32>, index: u64) -> bool fails { NativeGap } {
     if !c.transfers(b, r) { return false }
     let ty = b.ty(r)
@@ -228,7 +261,10 @@ priv fn NativeCode.take_inline(mut c: NativeCode, b: NativeBody, r: u32, vi: Opt
         _ => return false
     }
     for i in 0..fields.len() {
-        if i != index && b.sites.glue.contains(fields[i]) { c.field_glue(b, r, vi, i, fields[i], "drop")? }
+        if i != index && b.sites.glue.contains(fields[i]) {
+            c.field_addr(b, r, vi, i)?
+            c.glue(b, fields[i], "drop")
+        }
     }
     true
 }
@@ -244,10 +280,13 @@ priv fn NativeCode.finish_owner(mut c: NativeCode, b: NativeBody, own: FnOwnersh
             match op {
                 .Copy { src, .. } => if c.transfers(b, src) { return .Some(src) }
                 .ExtractField { base, field_idx, .. } => if c.take_inline(b, base, .None, field_idx)? { return .Some(base) }
-                .ExtractEnumField { src, variant_idx, field_idx, .. } => if c.take_inline(b, src, .Some(variant_idx), field_idx)? { return .Some(src) }
+                .ExtractEnumField { enum_hash, src, variant_idx, field_idx, .. } => {
+                    if c.take_inline(b, src, .Some(variant_idx), field_idx)? { return .Some(src) }
+                    if c.take_enum_field_zero(b, own, dst, enum_hash, src, variant_idx, field_idx)? { return .None }
+                }
                 _ => ()
             }
-            c.reg_glue(b, dst, "retain")
+            native_reg_retain(mut c, b, dst)?
         }
         .BufIntoStr { dst, src, .. } => {
             if c.transfers(b, src) {
@@ -262,7 +301,7 @@ priv fn NativeCode.finish_owner(mut c: NativeCode, b: NativeBody, own: FnOwnersh
                 return .Some(src)
             }
             c.reg_addr(b, .A0, dst)
-            c.glue(b, b.ty(src), "retain")
+            native_retain(mut c, b, b.ty(src))?
         }
         _ => ()
     }
