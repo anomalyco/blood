@@ -431,6 +431,64 @@ else
         bad ".github/release/stage-homebrew.sh does not install THIRD-PARTY-NOTICES.md"
     fi
 fi
+# Shared stage-{homebrew,aur}.sh must render blood with the bundle layout and fail closed on
+# malformed or mismatched manifest URLs and SHA-256 digests (no masked command-substitution exits).
+if [ -f "$aur_stage" ] && [ -f "$brew_stage" ] && command -v bash >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+    _st_bin=$work/stage-stub-bin
+    _st_out=$work/stage-out
+    mkdir -p "$_st_bin" "$_st_out"
+    cat > "$_st_bin/curl" <<'STUB'
+#!/bin/sh
+cat "$MOCK_MANIFEST"
+STUB
+    cat > "$_st_bin/makepkg" <<'STUB'
+#!/bin/sh
+if [ "${1:-}" = "--printsrcinfo" ]; then printf 'pkgbase = blood-lang-bin\n'; fi
+STUB
+    cat > "$_st_bin/namcap" <<'STUB'
+#!/bin/sh
+exit 0
+STUB
+    chmod +x "$_st_bin/curl" "$_st_bin/makepkg" "$_st_bin/namcap"
+    _sha_m=1111111111111111111111111111111111111111111111111111111111111111
+    _sha_x=2222222222222222222222222222222222222222222222222222222222222222
+    _sha_a=3333333333333333333333333333333333333333333333333333333333333333
+    cat > "$work/good-blood.json" <<JSON
+{"release":{"version":"0.0.24","targets":{"macos-arm64":{"url":"/release/blood/files/$_sha_m/blood-0.0.24-macos-arm64.tar.gz","sha256":"$_sha_m"},"linux-x64":{"url":"/release/blood/files/$_sha_x/blood-0.0.24-linux-x86_64.tar.gz","sha256":"$_sha_x"},"linux-arm64":{"url":"/release/blood/files/$_sha_a/blood-0.0.24-linux-arm64.tar.gz","sha256":"$_sha_a"}}}}
+JSON
+    if PATH="$_st_bin:$PATH" MOCK_MANIFEST="$work/good-blood.json" bash "$brew_stage" blood 0.0.24 "$_st_out/brew-ok" >/dev/null 2>&1 \
+        && grep -qF 'desc "Stupidly fast language for building anything"' "$_st_out/brew-ok/blood.rb" \
+        && grep -qF 'libexec.install Dir["*"]' "$_st_out/brew-ok/blood.rb" \
+        && grep -qF 'bin.install_symlink libexec/"blood-dev"' "$_st_out/brew-ok/blood.rb"; then
+        pass "stage-homebrew.sh renders blood.rb with approved desc and libexec layout"
+    else
+        bad "stage-homebrew.sh failed to render blood.rb cleanly"
+    fi
+    if PATH="$_st_bin:$PATH" MOCK_MANIFEST="$work/good-blood.json" bash "$aur_stage" blood 0.0.24 "$_st_out/aur-ok" >/dev/null 2>&1 \
+        && grep -qxF 'pkgname=blood-lang-bin' "$_st_out/aur-ok/PKGBUILD" \
+        && grep -qxF 'pkgdesc="Stupidly fast language for building anything"' "$_st_out/aur-ok/PKGBUILD" \
+        && grep -qF 'cp -a "$srcdir/std-store" "$pkgdir/usr/lib/blood/std-store"' "$_st_out/aur-ok/PKGBUILD"; then
+        pass "stage-aur.sh renders blood-lang-bin PKGBUILD with approved pkgdesc and bundle layout"
+    else
+        bad "stage-aur.sh failed to render blood-lang-bin PKGBUILD cleanly"
+    fi
+    cat > "$work/bad-url-brew.json" <<JSON
+{"release":{"version":"0.0.24","targets":{"macos-arm64":{"url":"/release/blood/files/$_sha_m/blood-0.0.24-macos-arm64.tar.gz","sha256":"$_sha_m"},"linux-x64":{"url":"https://evil.invalid/x.tar.gz","sha256":"$_sha_x"}}}}
+JSON
+    cat > "$work/bad-dotdot-aur.json" <<JSON
+{"release":{"version":"0.0.24","targets":{"linux-x64":{"url":"/release/blood/files/$_sha_x/blood-0.0.24-linux-x86_64.tar.gz","sha256":"$_sha_x"},"linux-arm64":{"url":"/release/blood/files/$_sha_a/..","sha256":"$_sha_a"}}}}
+JSON
+    cat > "$work/bad-sha-brew.json" <<JSON
+{"release":{"version":"0.0.24","targets":{"macos-arm64":{"url":"/release/blood/files/$_sha_m/blood-0.0.24-macos-arm64.tar.gz","sha256":"$_sha_m"},"linux-x64":{"url":"/release/blood/files/$_sha_x/blood-0.0.24-linux-x86_64.tar.gz","sha256":"not-a-sha"}}}}
+JSON
+    if ! PATH="$_st_bin:$PATH" MOCK_MANIFEST="$work/bad-url-brew.json" bash "$brew_stage" blood 0.0.24 "$_st_out/brew-bad1" >/dev/null 2>&1 \
+        && ! PATH="$_st_bin:$PATH" MOCK_MANIFEST="$work/bad-sha-brew.json" bash "$brew_stage" blood 0.0.24 "$_st_out/brew-bad2" >/dev/null 2>&1 \
+        && ! PATH="$_st_bin:$PATH" MOCK_MANIFEST="$work/bad-dotdot-aur.json" bash "$aur_stage" blood 0.0.24 "$_st_out/aur-bad1" >/dev/null 2>&1; then
+        pass "stage-{homebrew,aur}.sh fail closed on malformed URLs, dotdot paths, and bad sha256"
+    else
+        bad "stage-{homebrew,aur}.sh did not fail closed on malformed manifest targets"
+    fi
+fi
 # The tarball builders ship both notices; rt_notices must name them or stop when one is missing.
 mkdir -p "$work/notices-ok" "$work/notices-missing" "$work/notices-no-tp"
 : > "$work/notices-ok/UNICODE-LICENSE.txt"

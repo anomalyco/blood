@@ -6,7 +6,7 @@
 
 tool=$1 formula=$2 version=$3
 : "${HOMEBREW_TAP_DEPLOY_KEY:?Set HOMEBREW_TAP_DEPLOY_KEY to the tap deploy key}"
-grep -q "^  version \"$version\"$" "$formula" || die "The formula is not version $version."
+grep -qxF "  version \"$version\"" "$formula" || die "The formula is not version $version."
 temporary=$(mktemp -d)
 trap 'rm -rf "$temporary"' EXIT
 (umask 077 && printf '%s\n' "$HOMEBREW_TAP_DEPLOY_KEY" > "$temporary/key")

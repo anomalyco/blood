@@ -54,6 +54,30 @@ manifest() {
   printf '%s' "$m"
 }
 
+# manifest_target_sha <manifest> <app> <version> <target>: validated 64-hex SHA-256 of <target>.
+manifest_target_sha() {
+  local m=$1 app=$2 ver=$3 tgt=$4 sha
+  sha=$(jq -er --arg t "$tgt" '.release.targets[$t].sha256 | select(type == "string")' <<< "$m") ||
+    die "$app $ver target '$tgt' lacks sha256."
+  is_sha256 "$sha" || die "Invalid sha256 '$sha' for $app $ver target '$tgt'."
+  printf '%s' "$sha"
+}
+
+# manifest_target_url <manifest> <app> <version> <target> <sha256>: validated relative download path
+# under /release/<app>/files/<sha256>/<file> (no dot segments or traversal).
+manifest_target_url() {
+  local m=$1 app=$2 ver=$3 tgt=$4 sha=$5 url prefix fname
+  url=$(jq -er --arg t "$tgt" '.release.targets[$t].url | select(type == "string")' <<< "$m") ||
+    die "$app $ver target '$tgt' lacks url."
+  prefix="/release/$app/files/$sha/"
+  [[ "$url" == "$prefix"* ]] ||
+    die "Unexpected url '$url' for $app $ver target '$tgt' (expected prefix '$prefix')."
+  fname=${url#"$prefix"}
+  [[ "$fname" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && [[ "$fname" != *".."* ]] ||
+    die "Unexpected archive filename '$fname' in url '$url' for $app $ver target '$tgt'."
+  printf '%s' "$url"
+}
+
 # sha256_of <file>: lowercase hex SHA-256 (Linux sha256sum or macOS shasum).
 sha256_of() {
   if command -v sha256sum > /dev/null 2>&1; then
