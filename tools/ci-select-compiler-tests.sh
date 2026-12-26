@@ -735,6 +735,12 @@ while IFS= read -r cf; do
       pick "compiler/drive/build/ref_swap_tests.blood"
       pick "compiler/drive/build/incremental_diff_tests.blood"
       ;;
+    compiler/drive/env_knobs.blood)
+      pick "compiler/drive/daemon/daemon_tests.blood"
+      pick "compiler/drive/test_run/verdicts_tests.blood"
+      pick "compiler/drive/build/ref_swap_tests.blood"
+      pick "compiler/drive/build/incremental_diff_tests.blood"
+      ;;
     compiler/emit/cc.blood)
       pick "compiler/emit/thinlto_partition_tests.blood"
       ;;
