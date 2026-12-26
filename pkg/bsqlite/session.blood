@@ -235,14 +235,44 @@ priv fn is_dml(b: [u8], t: Token) -> bool {
 
 /// Preserve statement-relative coordinates in cached compilers. The scanner
 /// never tokenizes a whole streamed VALUES list just to split its tail.
+priv struct SqlExtent {
+    priv end: u64,
+    priv returning: Option<u64>,
+    priv main_verb: Token,
+    priv conflict: Option<u64>,
+    priv last_subquery: Option<u64>,
+}
 @derive(Copy)
-priv struct SqlExtent { priv end: u64, priv returning: Option<u64>, priv main_verb: Token, priv conflict: Option<u64> }
+priv struct InsertTail {
+    priv values_end: u64,
+    priv returning: u64,
+    priv last_subquery: Option<u64>,
+}
 @derive(Copy)
-priv struct InsertTail { priv values_end: u64, priv returning: u64 }
+priv enum ExtentPrev { Other, LParen, In }
 
 priv fn insert_tail(extent: SqlExtent, base: u64) -> InsertTail {
     let ret = extent.returning ?? extent.end
-    InsertTail { values_end: (extent.conflict ?? ret) - base, returning: ret - base }
+    let last_subquery: Option<u64> = match extent.last_subquery {
+        .Some(off) if off >= base => .Some(off - base),
+        .Some | .None => .None,
+    }
+    InsertTail {
+        values_end: (extent.conflict ?? ret) - base,
+        returning: ret - base,
+        last_subquery,
+    }
+}
+
+/// Whether `scan_extent` saw a subquery before top-level `ON CONFLICT` / `RETURNING`.
+/// Depth >= 2 after `(` skips the column list; `ON CONFLICT` / `RETURNING` stop tracking.
+priv fn values_has_subquery(tail: InsertTail) -> bool {
+    tail.last_subquery is .Some
+}
+
+/// Whether an `InsertSource.Select` came from a single-row, non-compound, non-CTE `VALUES`.
+priv fn is_single_values_query(q: Query) -> bool {
+    q.value_rows.len() == 1 && q.arms.len() == 0 && q.ctes.len() == 0
 }
 
 priv fn sql_extent(sql: [u8], start: u64) -> SqlExtent fails { Error } {
@@ -258,21 +288,64 @@ priv fn scan_extent(sql: [u8], main: Token, mut out: TokenSink) -> SqlExtent fai
         if tok_is(sql, next, "TRIGGER") {
             out.push(main)
             let end = trigger_end(sql, next, mut out)?
-            return SqlExtent { end, returning: .None, main_verb: main, conflict: .None }
+            return SqlExtent {
+                end, returning: .None, main_verb: main, conflict: .None, last_subquery: .None,
+            }
         }
     }
     let t = main
     let ret: Option<u64> = .None
     let conflict: Option<u64> = .None
     let depth = 0u64
+    let prev = ExtentPrev.Other
+    let param_end = 0u64
+    let bad_param_end = 0u64
+    let last_subquery: Option<u64> = .None
     loop {
         if t.kind == TK_BAD { fail Error.Sql { at: t.off } }
         if t.kind == TK_END || tok_punct(sql, t, ';') {
-            return SqlExtent { end: t.off, returning: ret, main_verb: main, conflict }
+            return SqlExtent {
+                end: t.off, returning: ret, main_verb: main, conflict, last_subquery,
+            }
         }
         out.push(t)
-        if tok_punct(sql, t, '(') { depth += 1 }
-        if tok_punct(sql, t, ')') && depth > 0 { depth -= 1 }
+        if t.off < param_end {
+            prev = .Other
+            t = lex_at(sql, tok_after(t))
+            continue
+        }
+        if is_param_sigil(sql, t) {
+            if sql[t.off] == '?' {
+                if try_slot_number(sql, t, 0) is .Some((_, end)) { param_end = end }
+            } else if t.off >= bad_param_end {
+                match scan_named_end(sql, t) {
+                    .Valid(end) => param_end = end,
+                    .Invalid(end) => bad_param_end = end,
+                }
+            }
+            prev = .Other
+            t = lex_at(sql, tok_after(t))
+            continue
+        }
+        if tok_punct(sql, t, '(') {
+            depth += 1
+            prev = .LParen
+        } else {
+            let in_body = conflict is .None && ret is .None
+            if in_body {
+                match prev {
+                    .LParen => if depth >= 2 && is_read(sql, t) {
+                        last_subquery = .Some(t.off)
+                    },
+                    .In => if depth >= 1 && is_ident_token(t) {
+                        last_subquery = .Some(t.off)
+                    },
+                    .Other => (),
+                }
+            }
+            prev = if in_body && depth >= 1 && tok_is(sql, t, "IN") { .In } else { .Other }
+            if tok_punct(sql, t, ')') && depth > 0 { depth -= 1 }
+        }
         if depth == 0 && t.kind == TK_IDENT && ret is .None {
             if tok_is(sql, t, "RETURNING") { ret = .Some(t.off) }
             else if conflict is .None && tok_is(sql, t, "ON") {
@@ -612,16 +685,18 @@ priv fn ss_prefix_ci(b: [u8], word: str) -> bool {
 
 /// The VALUES skeleton is the header through VALUES plus the conflict/RETURNING
 /// tail: run_sql_dml reads every tuple from the current SQL, never the cache.
+/// VALUES clauses containing a subquery compile as InsertSource.Select and key on full SQL.
 priv fn ss_write_insert_key(b: [u8], mut key: std.bytes.Bytes) -> bool {
     if b.len > SS_KEY_TEXT { return false }
     let source = ss_source(b)
     if source.kind == TK_END { return false }
     let .Some(extent) = (try sql_extent(b, 0)).ok() else { return false }
-    let ret = insert_tail(extent, 0).values_end
+    let split = insert_tail(extent, 0)
+    let ret = split.values_end
     if extent.end != b.len || ret < tok_after(source) { return false }
     key.clear()
     key.push_byte(SS_INSERT)
-    if !tok_is(b, source, "VALUES") {
+    if !tok_is(b, source, "VALUES") || values_has_subquery(split) {
         key.push_bytes(b)
         return true
     }
@@ -686,13 +761,14 @@ priv fn compile_insert(b: [u8], cat: Catalog, scanned: Option<InsertTail>, slots
         .Some(plan_upsert(cat, id, alias, b[stop..ret], plan)?)
     } else { .None }
     let tuples = ValueList { fields: [], expressions: [] }
+    let is_values = !defaults && tok_is(b, source, "VALUES")
     let input: InsertSource = if defaults {
         let next = lex_at(b, tok_after(source))
         if !tok_is(b, next, "VALUES") || tok_after(next) > ret || lex_at(b, tok_after(next)).off != ret {
             fail Error.Sql { at: next.off }
         }
         .Defaults
-    } else if tok_is(b, source, "VALUES") {
+    } else if is_values && !values_has_subquery(split) {
         if slots is .Some(src) {
             tuples = plan_values(b[0..stop], tok_after(source), targets.len(), src.uses, true)?
         }
@@ -700,7 +776,18 @@ priv fn compile_insert(b: [u8], cat: Catalog, scanned: Option<InsertTail>, slots
     } else {
         let select = b[source.off..stop]
         if upsert is .Some && ambiguous_join(select) { fail Error.Sql { at: stop } }
-        .Select(parse_read(select, [], slot_source(slots, source.off))?)
+        let q = parse_read(select, [], slot_source(slots, source.off))?
+        if is_values {
+            let width = if q.arms.len() > 0 {
+                let arm = q.arms[0]
+                let uses: [SlotUse] = if slots is .Some(s) { s.uses } else { [] }
+                parse_deferred_parts(arm.sql, arm.base, uses)?.cols.len()
+            } else {
+                q.cols.len()
+            }
+            if width != targets.len() { fail Error.Sql { at: tok_after(source) } }
+        }
+        .Select(move q)
     }
     let tail: [u8] = b[ret..b.len]
     let rp = Parser { b: tail, toks: tokenize(tail)?, params: [], pos: 0, slots: slot_source(slots, ret) }
