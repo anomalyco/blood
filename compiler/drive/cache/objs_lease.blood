@@ -55,6 +55,19 @@ priv fn is_objs_leased_kind(kind: HostCacheEntryKind) -> bool {
     kind is .Objs | .ObjReceipts | .ThinLto | .DevProvider | .DevProviderObjs | .DevX64Provider
 }
 
+/// Whether an entry classified as `kind` under `spec` requires `objs/.lease.lock` to evict and
+/// counts toward `objs_bytes`. On a physically merged root, `hc_classify_entry_name_kind` checks
+/// `k2-std` before `dev-provider` and `thinlto`, so `.K2Std` entries whose names also match an
+/// enabled `dev-provider` or `thinlto` grammar stay leased.
+priv fn item_needs_objs_lease(spec: HostCacheRoot, kind: HostCacheEntryKind, name: str) -> bool {
+    if spec.objs_lease is .Unleased { return false }
+    if is_objs_leased_kind(kind) { return true }
+    kind is .K2Std && (
+        (spec.allow_dev_provider && host_cache_pkgs_entry_ok(name))
+            || (spec.allow_thinlto && host_cache_thinlto_entry_ok(name))
+    )
+}
+
 @derive(Copy, std.Eq)
 priv enum DirLockOpen {
     ReadOnly
@@ -170,6 +183,10 @@ priv fn acquire_dir_lock(
 /// Must be consumed by `release_objs_read_lease` (typically via `defer`).
 priv linear struct ObjsReadLease {
     priv raw: i32 = HC_FD_NONE
+    /// True only when a `.ReadOnly` open passed safe-root checks, saw no unusable `.gate.lock`,
+    /// found `.lease.lock` missing, and confirmed the directory is non-writable (so a pruner
+    /// cannot create `.lease.lock` or unlink entries).
+    priv ro_unwritable: bool = false
 }
 
 priv fn objs_read_lease_is_held(lease: ObjsReadLease) -> bool {
@@ -186,7 +203,7 @@ priv fn release_objs_read_lease_early(mut lease: ObjsReadLease) needs { std.os.L
 
 /// Consumes `lease` and releases its shared `objs/.lease.lock` if still held.
 priv fn release_objs_read_lease(move lease: ObjsReadLease) needs { std.os.Libc } {
-    let ObjsReadLease { raw } = move lease
+    let ObjsReadLease { raw, .. } = move lease
     unlock_and_close_raw(raw)
 }
 
@@ -243,8 +260,40 @@ priv fn acquire_objs_read_lease(
     defer unlock_and_close_raw(gate_raw)
     match acquire_objs_shared_lock(dir_fd, OBJS_LEASE_LOCK_LEAF, access) {
         .Acquired(lfd) => ObjsReadLease { raw: std.os.into_raw(move lfd) }
-        .Busy | .Missing | .Unavailable => ObjsReadLease {}
+        .Missing => {
+            let ro_ok = access is .ReadOnly
+                && blood.drive_core.is_cache_dir_usable(valid, [], .ReadOnly)
+                && !blood.drive_core.is_cache_dir_usable(valid, [], .ReadWrite)
+            ObjsReadLease { ro_unwritable: ro_ok }
+        }
+        .Busy | .Unavailable => ObjsReadLease {}
     }
+}
+
+/// Gate `host_cache` on a held [[ObjsReadLease]] before direct-publishing or direct-linking from
+/// `objs/`. Under `.ReadWrite`, an unheld lease drops `host_cache` to `.None` (warning on stderr
+/// when warnings are allowed) so builders never link an unleased object across a concurrent prune.
+/// Under `.ReadOnly`, an unheld lease is kept only for a validated non-writable directory missing
+/// `.lease.lock`; a writable directory without `.lease.lock` drops to `.None` and misses cleanly
+/// into scratch.
+priv fn leased_host_cache(
+    host_cache: Option<str>,
+    access: blood.emit.HostCacheAccess,
+    lease: ObjsReadLease,
+) -> Option<str> needs { std.os.Libc } {
+    let .Some(dir) = host_cache else { return .None }
+    if std.os.target() is .Wasm || objs_read_lease_is_held(lease) {
+        return .Some(dir.clone())
+    }
+    if access is .ReadOnly {
+        return if lease.ro_unwritable { .Some(dir.clone()) } else { .None }
+    }
+    if dir != "" {
+        let tail = "using local store"
+        let msg = "blood: warning: shared object cache lease unavailable for $dir; $tail"
+        emit_auto_prune_warning(k2_sanitize_terminal_text(move msg, false))
+    }
+    .None
 }
 
 /// Whether a pruner facing a busy `objs/.lease.lock` should engage `objs/.gate.lock` and wait for
@@ -369,6 +418,22 @@ priv fn ensure_objs_prune_lease(
     }
     let owner = std.os.DirFd.from_raw(lease.owner_raw)
     defer { let _: i32 = std.os.DirFd.into_raw(move owner) }
+    // Match `acquire_objs_read_lease`: refuse to prune on the fast path when an existing
+    // `.gate.lock` is not an owner-private single-link regular file (or cannot be inspected).
+    match (try owner.fstatat(OBJS_GATE_LOCK_LEAF, std.os.AT_SYMLINK_NOFOLLOW)) {
+        .Ok(gst) => {
+            if !dir_lock_stat_ok(gst, .OwnerPrivate) {
+                lease.state = .Unavailable
+                return false
+            }
+        }
+        .Err(std.os.Errno { code }) => {
+            if code != std.os.ENOENT {
+                lease.state = .Unavailable
+                return false
+            }
+        }
+    }
     match acquire_dir_lock(owner, OBJS_LEASE_LOCK_LEAF, .ReadWriteCreate, .OwnerPrivate, .ExclusiveNonBlocking) {
         .Acquired(fd) => {
             lease.lease_raw = std.os.into_raw(move fd)
