@@ -3782,6 +3782,125 @@ test "Fs.read_regular_bounded_fd reads from zero and preserves a pre-seeked offs
     }
 }
 
+test "Fs.read_regular_bounded sizes block-backed files tightly and caps sparse or virtual hints at 16 MiB" {
+    let mib: u64 = 1_048_576
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("blood-fs-bounded-large")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "dense.bin")
+        let chunk = std.rand.stream_bytes(0, mib)
+        let written_mib: u64 = 0
+        let dense_backed = false
+        // (size_mib, max_bytes, want_cap, want_fd_allocs)
+        let cases: [(u64, u64, u64, u64); 6] = [
+            (0, 0, 0, 1),
+            (0, std.u64.MAX, 0, 1),
+            (16, 16 * mib, 16 * mib, 2),
+            (16, 64 * mib, 16 * mib + 1, 1),
+            (20, 20 * mib, 20 * mib, 2),
+            (20, std.u64.MAX, 20 * mib + 1, 1),
+        ]
+        std.sys.Fs.write(path, [])?
+        for (size_mib, max_bytes, want_cap, want_allocs) in cases {
+            if size_mib > written_mib {
+                let wfd = std.sys.Fs.open(path, .Append)?
+                defer std.sys.Fs.close_quiet(move wfd)
+                for _ in written_mib..size_mib {
+                    std.sys.Fs.write_all(wfd, chunk.view_of())?
+                }
+                written_mib = size_mib
+            }
+            let size = size_mib * mib
+            let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let backed = if size_mib <= 16 {
+                true
+            } else {
+                let blocks = std.sys.stat_blocks(fd.fstat()?)
+                blocks > 0 && blocks.to_u64() >= (size + 2047) / 2048
+            }
+            if size_mib == 20 { dense_backed = backed }
+            let a0 = std.perf.heap_allocs()
+            let b0 = std.perf.heap_bytes()
+            let got = std.sys.Fs.read_regular_bounded_fd(fd, max_bytes)?
+            let a1 = std.perf.heap_allocs()
+            let b1 = std.perf.heap_bytes()
+            assert got.len() == size
+            if backed {
+                assert got.cap() == want_cap
+                assert a1 - a0 == want_allocs
+                assert b1 - b0 <= want_cap + 4096
+            }
+            if size > 0 {
+                assert got.byte(0) == chunk[0]
+                assert got.byte(size - 1) == chunk[mib - 1]
+            }
+        }
+
+        // Path entry point matches single-buffer sizing and rejects st.len > max_bytes before alloc.
+        // Path-level byte budgets leave room for long-path UTF-16 encoding on Windows.
+        let full = 20 * mib
+        {
+            let pb0 = std.perf.heap_bytes()
+            let by_path = std.sys.Fs.read_regular_bounded(path, std.u64.MAX)?
+            let pb1 = std.perf.heap_bytes()
+            assert by_path.len() == full
+            if dense_backed {
+                assert by_path.cap() == full + 1
+                assert pb1 - pb0 <= full + mib
+            }
+        }
+
+        let rb0 = std.perf.heap_bytes()
+        let .Some(over) = read_regular_bounded_err(path, full - 1) else {
+            assert false
+            return
+        }
+        let rb1 = std.perf.heap_bytes()
+        assert over.kind is .Invalid
+        assert over.path == path
+        assert rb1 - rb0 < mib
+
+        // A `..` forwarding layer inherits the 16 MiB default hint instead of forwarding to SystemFs.
+        provide { ForwardReadSomeMaxFs } {
+            let fwd = std.sys.Fs.read_regular_bounded(path, 64 * mib)?
+            assert fwd.len() == full
+            assert fwd.cap() == 32 * mib
+        }
+        std.sys.Fs.remove(path)?
+
+        // An unbacked 20 MiB sparse file keeps the 16 MiB initial hint (doubling to 32 MiB on read).
+        if !(std.os.target() is .Windows | .Wasm) {
+            let sparse = std.path.join(td.path(), "sparse.bin")
+            let sparse_blocks: i64 = {
+                let sfd = std.sys.Fs.open(sparse, .ReadWriteCreate)?
+                defer std.sys.Fs.close_quiet(move sfd)
+                std.sys.Fs.truncate(sfd, full)?
+                std.sys.stat_blocks(sfd.fstat()?)
+            }
+            let sgot = std.sys.Fs.read_regular_bounded(sparse, 64 * mib)?
+            assert sgot.len() == full
+            // 8192 * 2048 == 16 MiB (READ_PREALLOC_CAP).
+            if sparse_blocks <= 8192 {
+                assert sgot.cap() == 32 * mib
+            }
+            std.sys.Fs.remove(sparse)?
+        }
+    }
+
+    // Virtual layer with a huge spoofed stat_len stays capped at 16 MiB without over-allocating.
+    provide { GrowingReadCtrlLive, GrowingReadFs } {
+        GrowingReadCtrl.reset(GrowingReadState {
+            stat_len: 1_099_511_627_776,
+            chunk_count: 1,
+            ..default_growing_state()
+        })
+        let got = std.sys.Fs.read_regular_bounded("spoofed.bin", std.u64.MAX)?
+        assert got.to_str()? == "abcd"
+        assert got.cap() == 16 * mib
+    }
+}
+
 test "Fs.read_regular_bounded_nofollow uses ReadNonBlockNoFollow and rejects final-component symlinks" {
     // 1. Mock Fs confirms exact OpenHow.ReadNonBlockNoFollow dispatch, FileKind.Symlink rejection,
     // concurrent-growth bound enforcement, and balanced close calls.
@@ -4297,6 +4416,47 @@ test "AtomicFile.commit_durable_staged distinguishes sync, close, rename, and po
 }
 
 namespace std;
+
+priv layer std.sys.Fs.GrowPastPrealloc: std.sys.Fs needs { std.sys.Fs } {
+    fn read_prealloc_fd(_fd: std.os.Fd) -> u64 { READ_BACKED_PREALLOC_CAP }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Fs.read_at(fd, at, len, mut into)?
+        if n == 0 && len > 0 {
+            into.push_bytes(b"!")
+            return 1
+        }
+        n
+    }
+    ..
+}
+
+test "Fs.read_regular_bounded_fd clamps prealloc hints to stat len and catches growth past max_bytes" {
+    let size: u64 = READ_PREALLOC_CAP + 1_048_576
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("blood-fs-bounded-grow")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "grow.bin")
+        {
+            let wfd = std.sys.Fs.open(path, .ReadWriteCreate)?
+            defer std.sys.Fs.close_quiet(move wfd)
+            std.sys.Fs.truncate(wfd, size)?
+        }
+        {
+            let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+            defer std.sys.Fs.close_quiet(move fd)
+            provide { std.sys.Fs.GrowPastPrealloc } {
+                for limit in [size, size + 1] {
+                    let b0 = std.perf.heap_bytes()
+                    let res = try std.sys.Fs.read_regular_bounded_fd(fd, limit)
+                    let b1 = std.perf.heap_bytes()
+                    assert res is .Err(e) && e.kind is .Invalid
+                    assert b1 - b0 <= limit + 4096
+                }
+            }
+        }
+        std.sys.Fs.remove(path)?
+    }
+}
 
 priv layer EioReplaceModeProbe: ReplaceModeProbe {
     fn lstat_code(_path: [u8], mut _st: std.sys.CStat) -> i32 {

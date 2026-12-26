@@ -825,7 +825,9 @@ static bool apply_appearance(MacShell *s, bool light) {
 }
 
 // Lays s->glass onto the window: glass and frost behind the Metal view at their opacities, tinted
-// and rounded, and the opaque backing hidden while either shows.
+// and rounded, and the opaque backing hidden while either shows. Still clips the content view to
+// corner_radius (and clears a prior clip) when neither shows, without creating glass or frost
+// views.
 static void apply_glass(MacShell *s) {
     if (!s || s->headless || !s->window || !s->metal_view) return;
     const GlassKnobs *k = &s->glass;
@@ -835,7 +837,13 @@ static void apply_glass(MacShell *s) {
     bool want_glass = gop > 0.002;
     bool want = want_glass || want_frost;
     NSView *root = s->window.contentView;
-    if (!root || (!want && !s->glass_view && !s->frost_view)) return;
+    if (!root) return;
+    float ui_sc = s->ui_scale > 0.0f ? s->ui_scale : 1.0f;
+    CGFloat radius = (isfinite(k->corner_radius) && k->corner_radius > 0.0f)
+        ? ((CGFloat)k->corner_radius * (CGFloat)ui_sc)
+        : 0.0;
+    bool had_radius = root.layer && root.layer.cornerRadius > 0.0;
+    if (!want && !s->glass_view && !s->frost_view && radius <= 0.0 && !had_radius) return;
     NSRect full = root.bounds;
     if (!s->frost_view && want_frost) {
         NSVisualEffectView *fv = [[NSVisualEffectView alloc] initWithFrame:full];
@@ -860,8 +868,6 @@ static void apply_glass(MacShell *s) {
         ap_changed = apply_appearance(s, s->theme_light);
     }
     s->glass_was_active = want;
-    float ui_sc = s->ui_scale > 0.0f ? s->ui_scale : 1.0f;
-    CGFloat radius = (isfinite(k->corner_radius) && k->corner_radius > 0.0f) ? (CGFloat)(k->corner_radius * ui_sc) : 0.0;
     root.wantsLayer = YES;
     root.layer.cornerRadius = radius;
     root.layer.cornerCurve = kCACornerCurveContinuous;

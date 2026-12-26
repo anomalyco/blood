@@ -95,7 +95,7 @@ blood build --dev bterm.main -o /tmp/bterm
   so the PTY grid matches the requested dimensions. On macOS, windows use `tabbed: true` so
   `Cmd+W` is delivered to the app as `EV_KEY` to close panes/tabs instead of closing the window.
   On Windows, `bterm` links with `/SUBSYSTEM:WINDOWS` (attaching to the parent console only for
-  `--help`, `--version`, parse errors, and `--screenshot` when stdio is not redirected), reserves a
+  `--help`, `--version`, parse and fatal startup errors, and `--screenshot` when stdio is not redirected), reserves a
   40 pt unified titlebar clear of the 138 pt host caption buttons with `HTCLIENT` cutouts for tabs
   and actions, and registers global Quick Terminal hotkeys via Win32 virtual key codes. A multi-size
   icon is staged at `assets/bterm.ico` for `Package.windows` once the pinned seed compiler advances
