@@ -2224,6 +2224,7 @@ UI_LINUX_DEP_LIB("freetype");
 #include <stdlib.h>
 #include <strings.h>
 #include <fontconfig/fontconfig.h>
+#include "fc_linux.h"
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include <hb.h>
@@ -2281,45 +2282,18 @@ static int ui_measure_fc_weight(uint32_t w) {
     return w == 0u ? FC_WEIGHT_REGULAR : (w == 1u ? FC_WEIGHT_MEDIUM : (w == 2u ? FC_WEIGHT_SEMIBOLD : FC_WEIGHT_BOLD));
 }
 
-static bool ui_measure_name_matches(FcPattern *m, const char *object, const char *want) {
-    FcChar8 *got = NULL;
-    for (int i = 0; FcPatternGetString(m, object, i, &got) == FcResultMatch; i++) {
-        if (got && strcasecmp((const char *)got, want) == 0) return true;
+static bool ui_measure_fc_find(const char *name, int weight, bool exact, MeasureFaceFile *out) {
+    size_t n = 0u;
+    if (!ui_fc_find_family(name, weight, FC_SLANT_ROMAN, exact,
+                           out->path, sizeof(out->path), &out->face_ix, &n)) {
+        return false;
     }
-    return false;
+    out->path_hash = ui_measure_fnv1a((const uint8_t *)out->path, n);
+    out->set = true;
+    return true;
 }
 
-static bool ui_measure_fc_find(const char *object, const char *name, int weight, bool exact, MeasureFaceFile *out) {
-    FcPattern *pat = FcPatternCreate();
-    if (!pat) return false;
-    FcPatternAddString(pat, object, (const FcChar8 *)name);
-    FcPatternAddInteger(pat, FC_WEIGHT, weight);
-    FcConfigSubstitute(NULL, pat, FcMatchPattern);
-    FcDefaultSubstitute(pat);
-    FcResult res = FcResultNoMatch;
-    FcPattern *m = FcFontMatch(NULL, pat, &res);
-    bool ok = false;
-    if (m) {
-        FcChar8 *file = NULL;
-        int fix = 0;
-        if (FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch && file &&
-            (!exact || ui_measure_name_matches(m, object, name))) {
-            if (FcPatternGetInteger(m, FC_INDEX, 0, &fix) != FcResultMatch) fix = 0;
-            int nw = snprintf(out->path, sizeof(out->path), "%s", (const char *)file);
-            if (nw > 0 && (size_t)nw < sizeof(out->path)) {
-                out->path_hash = ui_measure_fnv1a((const uint8_t *)out->path, (size_t)nw);
-                out->face_ix = fix;
-                out->set = true;
-                ok = true;
-            }
-        }
-        FcPatternDestroy(m);
-    }
-    FcPatternDestroy(pat);
-    return ok;
-}
-
-static bool ui_measure_resolve_spec(FT_Library ft, const char *name, size_t len, uint32_t weight, bool allow_alias, MeasureFaceFile *out) {
+static bool ui_measure_resolve_spec(FT_Library ft, const char *name, size_t len, uint32_t weight, MeasureFaceFile *out) {
     memset(out, 0, sizeof(*out));
     if (memchr(name, '/', len) != NULL) {
         FT_Face probe = NULL;
@@ -2337,9 +2311,12 @@ static bool ui_measure_resolve_spec(FT_Library ft, const char *name, size_t len,
         return false;
     }
     int fw = ui_measure_fc_weight(weight == UI_FACE_LIGHT ? UI_FACE_LIGHT : (weight > 3u ? 3u : weight));
-    if (ui_measure_fc_find(FC_FAMILY, name, fw, true, out)) return true;
-    if (ui_measure_fc_find(FC_POSTSCRIPT_NAME, name, fw, true, out)) return true;
-    if (allow_alias) return ui_measure_fc_find(FC_FAMILY, name, fw, false, out);
+    size_t n = 0u;
+    if (ui_fc_resolve_name(name, fw, out->path, sizeof(out->path), &out->face_ix, &n)) {
+        out->path_hash = ui_measure_fnv1a((const uint8_t *)out->path, n);
+        out->set = true;
+        return true;
+    }
     return false;
 }
 
@@ -2354,13 +2331,13 @@ static bool ui_measure_ensure_init_locked(void) {
         return false;
     }
     for (uint32_t w = 0; w < 4u; w++) {
-        ui_measure_fc_find(FC_FAMILY, "sans-serif", ui_measure_fc_weight(w), false, &g_measure.sys_faces[w]);
+        ui_measure_fc_find("sans-serif", ui_measure_fc_weight(w), false, &g_measure.sys_faces[w]);
     }
-    ui_measure_fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[UI_FACE_MONO]);
-    ui_measure_fc_find(FC_FAMILY, "sans-serif", FC_WEIGHT_LIGHT, false, &g_measure.sys_faces[UI_FACE_LIGHT]);
-    ui_measure_fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[UI_FACE_TABULAR_MONO]);
-    if (!ui_measure_fc_find(FC_FAMILY, "DejaVu Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback) &&
-        !ui_measure_fc_find(FC_FAMILY, "Noto Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback)) {
+    ui_measure_fc_find("monospace", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[UI_FACE_MONO]);
+    ui_measure_fc_find("sans-serif", FC_WEIGHT_LIGHT, false, &g_measure.sys_faces[UI_FACE_LIGHT]);
+    ui_measure_fc_find("monospace", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[UI_FACE_TABULAR_MONO]);
+    if (!ui_measure_fc_find("DejaVu Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback) &&
+        !ui_measure_fc_find("Noto Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback)) {
         g_measure.fallback = g_measure.sys_faces[0];
     }
     if (!g_measure.sys_faces[0].set) {
@@ -2474,7 +2451,7 @@ static void ui_measure_note_face(const UiText *t, uint32_t face, const uint8_t *
         memcpy(name, spec, (size_t)spec_len);
         name[spec_len] = '\0';
         MeasureFaceFile ff;
-        if (ui_measure_resolve_spec(g_measure.ft, name, (size_t)spec_len, weight, false, &ff)) {
+        if (ui_measure_resolve_spec(g_measure.ft, name, (size_t)spec_len, weight, &ff)) {
             uint32_t dst_ix = slot < MEASURE_REG_CAP ? slot : free_ix;
             if (dst_ix < MEASURE_REG_CAP) {
                 uint64_t id = ++g_measure.next_reg_id;
@@ -2556,9 +2533,7 @@ float ui_text_measure(
         memcpy(fname, family, (size_t)family_len);
         fname[family_len] = '\0';
         uint32_t cw = weight == UI_FACE_LIGHT ? UI_FACE_LIGHT : (weight <= 3u ? weight : 0u);
-        bool is_generic = strcasecmp(fname, "monospace") == 0 || strcasecmp(fname, "sans-serif") == 0 ||
-                          strcasecmp(fname, "serif") == 0 || strcasecmp(fname, "system-ui") == 0;
-        if (ui_measure_resolve_spec(g_measure.ft, fname, (size_t)family_len, cw, is_generic, &custom_ff)) {
+        if (ui_measure_resolve_spec(g_measure.ft, fname, (size_t)family_len, cw, &custom_ff)) {
             ff = &custom_ff;
         }
     }
