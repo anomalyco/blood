@@ -916,7 +916,9 @@ void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale)
         ui_text_set_scale(g->text, next_sc);
     }
     g->surface_ok = false;
-    configure_targets(g);
+    // Windowed surfaces reconfigure once in ui_gpu_render_scene so bursts of resize events
+    // coalesce instead of recreating the swapchain on every configure.
+    if (g->headless) configure_targets(g);
 }
 
 void ui_gpu_retire_swapchain(UiGpu *g) {
