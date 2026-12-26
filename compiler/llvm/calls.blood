@@ -35,6 +35,11 @@ priv fn push_direct_call_inner(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirM
     invalidate_union_caps_args(mut e.out, fe, args)
     let zero_after: Vec<u32> = Vec.new()
     let staged = stage_call_args_ref(mut e, mut fe, c, m, dst, abi, param_tys, args, Option<ClosureArg>.None, mut zero_after)?
+    let mut_backs: Vec<ScalarMutBack> = if direct_ret {
+        []
+    } else {
+        stage_mut_scalar_args(mut e, mut fe, c, m, abi, param_tys, args, mut staged)
+    }
     let post_freezes: Vec<PostFreeze> = Vec.new()
     let sret_ptr: str = if direct_ret && abi.ret is RetAbi.Sret { "%__sret" } else { "" }
     let list = render_call_args_ref(mut e, mut fe, c, m, dst, abi, param_tys, args, Option<ClosureArg>.None, staged, CallSiteKind.Direct, sret_ptr, mut post_freezes)?
@@ -55,12 +60,209 @@ priv fn push_direct_call_inner(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirM
         if std.mem.replace(mut fe.cont_call, Option<ContActiveCall>.None) is Option.Some(ac) {
             cont_emit_post_call_split(mut e.out, mut fe, c, m, mut e.memo, ac, Option.Some(abi.ret.clone()))?
         }
+        push_mut_scalar_backs(mut e.out, mut fe, mut_backs)
         ("", "")
     }
     for r in zero_after { zero_value(mut e.out, fe, c, m, mut e.memo, body_reg_ty(c, r), "%areg_$r", ValueStorage.Register) }
     push_post_freezes(mut e.out, mut fe, post_freezes)
     drop_call_args_ref(mut e, mut fe, c, m, args, Option<ClosureArg>.None)?
     ret_pair
+}
+
+/// Copy-back record for a local `bool`/scalar `mut` argument staged into a call-scoped scratch
+/// `alloca` so the caller's own `%slot_<id>` stays promotable to an SSA register across loops.
+priv struct ScalarMutBack {
+    priv slot_ptr: str
+    priv tmp_ptr: str
+    priv ty: str
+    priv size: u64
+    priv align: u64
+}
+
+/// Cached per-function eligibility and address-captured slot mask for staging local `mut` scalars
+/// across `nocapture` direct calls.
+priv enum MutScalarStage { Unknown, Allowed { captured: buf<bool> }, Refused }
+
+/// Whether `c.f` contains a CFG cycle, has no `setjmp`-family `CCall`, and never captures `slot`'s
+/// address (via [[note_addr_captured]], folding `hard` into `esc`).
+priv fn allows_mut_scalar_stage(
+    mut fe: FnEmitter, m: BirModule, mut memo: AbiMemo, c: FnCtx, slot: u64,
+) -> bool {
+    if fe.mut_scalar_stage is .Unknown {
+        let has_cycle = for i in 0..fe.cycles.on_cycle.len() {
+            if fe.cycles.on_cycle.get(i) { break true }
+        } else { false }
+        if !has_cycle {
+            fe.mut_scalar_stage = .Refused
+            return false
+        }
+        let f = c.f
+        let ns = f.slots.len()
+        let esc = std.buf.filled<bool>(ns, false)
+        let hard = std.buf.filled<bool>(ns, false)
+        let lends: Vec<LendSite> = []
+        for b in 0..f.blocks.len() {
+            for j in 0..f.blocks[b].insts.len() {
+                let inst = f.blocks[b].insts[j]
+                if inst.op is .CCall { sig, .. } && is_setjmp_sym(sig.symbol) {
+                    fe.mut_scalar_stage = .Refused
+                    return false
+                }
+                note_addr_captured(
+                    m, mut memo, c, inst.op, inst.ownership, b, j, mut esc, mut hard, mut lends,
+                )
+            }
+        }
+        for s in 0..ns { if hard.get(s) { esc.set(s, true) } }
+        fe.mut_scalar_stage = .Allowed { captured: move esc }
+    }
+    match fe.mut_scalar_stage {
+        .Allowed { captured } => slot < captured.len() && !captured.get(slot)
+        .Refused | .Unknown => false
+    }
+}
+
+priv const CALL_ARG_LINEAR_MAX: u64 = 8
+
+/// Repeated `ByPlace` roots and lowered storage names across a wide call's arguments.
+priv struct CallArgRepeats { priv roots: Set<u32>, priv names: Set<str> }
+
+/// Collects every `ByPlace` root and lowered storage name appearing more than once in `args`.
+priv fn collect_call_arg_repeats(fe: FnEmitter, args: Vec<BirCallArg>) -> CallArgRepeats {
+    let seen_roots: Set<u32> = Set.new()
+    let dup_roots: Set<u32> = Set.new()
+    let seen_names: Set<str> = Set.new()
+    let dup_names: Set<str> = Set.new()
+    for arg in args {
+        let .ByPlace { place, .. } = arg else { continue }
+        if !seen_roots.insert(place.root) { let _ = dup_roots.insert(place.root) }
+        let su = place.root.to_u64()
+        if su >= fe.frame.slots.len() { continue }
+        match fe.frame.slots[su] {
+            .Ptr { name } | .SsaView { cell: name, .. } | .IndirectPtr { cell: name } =>
+                if name.len() > 0 && !seen_names.insert_str_view(name) {
+                    let _ = dup_names.insert_str_view(name)
+                }
+            .SsaSlice | .Dead => ()
+        }
+    }
+    CallArgRepeats { roots: move dup_roots, names: move dup_names }
+}
+
+/// Whether another `ByPlace` argument in `args` shares `root` or its lowered storage `name`.
+priv fn call_arg_shares_slot(
+    fe: FnEmitter, args: Vec<BirCallArg>, idx: u64, root: u32, name: str,
+) -> bool {
+    for j in 0..args.len() {
+        if j != idx && args[j] is .ByPlace { place, .. }
+            && (place.root == root || slot_ptr_eq(fe, place.root, name)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Copies eligible local `bool`/scalar `Inout` arguments into lifetime-bracketed entry scratch
+/// slots before a direct `nocapture` call inside an optimized function with a loop. The callee
+/// receives the scratch pointer instead of `%slot_<id>`, keeping the local eligible for `mem2reg`
+/// on hot paths that skip the call; [[push_mut_scalar_backs]] writes the updated value back.
+priv fn stage_mut_scalar_args(
+    mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, abi: FnAbi,
+    param_tys: Vec<u32>, args: Vec<BirCallArg>, mut staged: Vec<str>,
+) -> Vec<ScalarMutBack> {
+    if !e.md.optimized || c.recoverable_handles || fe.cont_call is .Some
+        || fe.mut_scalar_stage is .Refused || fe.frame_bytes > MAX_STACK_FRAME_BYTES {
+        return []
+    }
+    let backs: Vec<ScalarMutBack> = []
+    let repeats: Option<CallArgRepeats> = .None
+    for i in 0..args.len() {
+        if i >= abi.params.len() { break }
+        if i < staged.len() && staged[i].len() > 0 { continue }
+        let .ByPlace { place, convention: .Inout } = args[i] else { continue }
+        if !place.projections.is_empty() { continue }
+        let pa = abi.params[i]
+        let .RefPtr { access: .ExclusiveMut, via: .Place, size: pa_size, align: pa_align } = pa
+            else { continue }
+        if !(escape_at(abi, i) is .Cannot) { continue }
+        let ru = place.root.to_u64()
+        if ru >= c.f.slots.len() || ru >= fe.frame.slots.len() || ru >= c.ownership.slots.len() {
+            continue
+        }
+        let sl = c.f.slots[ru]
+        if sl.id != place.root || !(sl.kind is .Local | .Temp) || sl.guarded
+            || !(sl.ownership is .Ordinary) {
+            continue
+        }
+        // Defensive check: ordinary scalar slots carry neither flag in solved BIR.
+        if c.ownership.slots[ru].borrowed || c.ownership.slots[ru].needs_zero { continue }
+        if sl.ty.to_u64() >= m.types.len() || !(m.types[sl.ty.to_u64()] is .Bool | .Scalar) {
+            continue
+        }
+        let want: Option<u32> = if i < param_tys.len() { .Some(param_tys[i]) } else { .None }
+        if pointee_depth(m, pa, want) != 0 { continue }
+        let .Ptr { name } = fe.frame.slots[ru] else { continue }
+        let slot_ptr = static_slot_name(ru)
+        if name != slot_ptr { continue }
+        let sa = type_size_align(m, mut e.memo.abi, sl.ty)
+        if sa.size == 0 || pa_size != sa.size || pa_align > sa.align { continue }
+        if !allows_mut_scalar_stage(mut fe, m, mut e.memo.abi, c, ru) {
+            if fe.mut_scalar_stage is .Refused { break }
+            continue
+        }
+        let shared = if args.len() <= CALL_ARG_LINEAR_MAX {
+            call_arg_shares_slot(fe, args, i, place.root, slot_ptr)
+        } else {
+            if repeats is .None { repeats = .Some(collect_call_arg_repeats(fe, args)) }
+            match repeats {
+                .Some(rep) => rep.roots.contains(place.root) || rep.names.contains_str(slot_ptr)
+                .None => false
+            }
+        }
+        if shared || !fn_frame_charge_optional(mut fe, sa.size, sa.align) { continue }
+        // Stage f16 as i16 so copy-in/copy-back stays bit-exact (no sNaN quieting on wasm32).
+        let mty = if m.types[sl.ty.to_u64()] is .Scalar { scalar: .F16 } {
+            "i16"
+        } else {
+            mem_ty(m, mut e.memo, sl.ty)
+        }
+        let n = fresh_tmp(mut fe)
+        let tmp_ptr = ir_id("%mutarg_", n)
+        let in_val = ir_id("%mutin_", n)
+        let bytes = "${sa.size}"
+        c_push_entry_alloca(mut fe, tmp_ptr, mty, sa.align)
+        if backs.is_empty() { push_lifetime_decls(mut fe.traps.sites) }
+        emit_ir2(
+            mut e.out, fe, "  call void @llvm.lifetime.start.p0(i64 ~0, ptr ~1)\n",
+            n, bytes, tmp_ptr,
+        )
+        push_ir_load(mut e.out, fe, in_val, mty, slot_ptr, sa.align)
+        push_ir_store(mut e.out, fe, mty, in_val, tmp_ptr, sa.align)
+        if staged.len() <= i {
+            staged.reserve(i + 1 - staged.len())
+            while staged.len() < i { staged.push("") }
+            staged.push(tmp_ptr.clone())
+        } else {
+            staged[i] = tmp_ptr.clone()
+        }
+        backs.push(ScalarMutBack { slot_ptr, tmp_ptr, ty: mty, size: sa.size, align: sa.align })
+    }
+    backs
+}
+
+/// Copies each staged `mut` scalar scratch slot back to its caller slot and ends its lifetime.
+priv fn push_mut_scalar_backs(mut out: str, mut fe: FnEmitter, backs: Vec<ScalarMutBack>) {
+    for wb in backs {
+        let n = fresh_tmp(mut fe)
+        let out_val = ir_id("%mutout_", n)
+        let bytes = "${wb.size}"
+        push_ir_load(mut out, fe, out_val, wb.ty, wb.tmp_ptr, wb.align)
+        push_ir_store(mut out, fe, wb.ty, out_val, wb.slot_ptr, wb.align)
+        emit_ir2(
+            mut out, fe, "  call void @llvm.lifetime.end.p0(i64 ~0, ptr ~1)\n",
+            n, bytes, wb.tmp_ptr,
+        )
+    }
 }
 
 pub struct ClosureArg { reg: u32, ptr: str }
@@ -240,19 +442,50 @@ pub fn stage_str_view_slot(mut out: str, mut fe: FnEmitter, dst: str, ptr: str, 
 /// `CallStage.OwnedValue` reserves its slot index here and emits its entry `alloca` via
 /// `c_push_entry_alloca` in `stage_call_args_ref` only when it cannot hand `%areg_` over directly
 /// (`run.state.at` and `run.state.frame.homes` are populated after `call_allocas`).
-priv fn alloc_call_arg_stage(mut e: Emit, run: FnEmit, c: FnCtx, m: BirModule, mut slots: CallSlots, args: Vec<BirCallArg>, i: u64, want: Option<u32>, want_kind: Option<StageParamKind>) {
-    match call_arg_stage_at(m, mut e.memo.abi, c, run.state, args, i, want, want_kind) {
-        CallStage.None => (), CallStage.ViewStrAsStr => c_scratch(mut e.out, run.state, mut slots, str_handle_ty(e.memo.abi.ptr), 8)
-        CallStage.ViewPairDeref => c_scratch(mut e.out, run.state, mut slots, WORD_PAIR_TY, 8)
-        CallStage.SliceSlot => c_scratch(mut e.out, run.state, mut slots, "{ ptr, i64 }", 8)
-        CallStage.OwnedValue => { slots.next = slots.next + 1 }
-        CallStage.SpillValue => if args[i] is BirCallArg.ByValue { reg, .. } { let (lty, al) = reg_alloca_ty_align(m, mut e.memo, body_reg_ty(c, reg)); c_scratch(mut e.out, run.state, mut slots, lty, al) }
+priv fn alloc_call_arg_stage(
+    mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut slots: CallSlots,
+    args: Vec<BirCallArg>, i: u64, want: Option<u32>, want_kind: Option<StageParamKind>,
+) {
+    // Projected union reads may allocate a body-time `%fzarg_` in `freeze_place_ref_union_ptr`.
+    if args[i] is .ByPlace { place, .. } && place_has_union_field(place) {
+        fe.frame_bytes = MAX_STACK_FRAME_BYTES + 1
+    }
+    let stage = call_arg_stage_at(m, mut e.memo.abi, c, fe, args, i, want, want_kind)
+    match stage {
+        .None => ()
+        .ViewStrAsStr => {
+            fn_frame_record(mut fe, 24, 8)
+            c_scratch(mut e.out, fe, mut slots, str_handle_ty(e.memo.abi.ptr), 8)
+        }
+        .ViewPairDeref => {
+            fn_frame_record(mut fe, 16, 8)
+            c_scratch(mut e.out, fe, mut slots, WORD_PAIR_TY, 8)
+        }
+        .SliceSlot => {
+            fn_frame_record(mut fe, 16, 8)
+            c_scratch(mut e.out, fe, mut slots, "{ ptr, i64 }", 8)
+        }
+        .OwnedValue | .SpillValue => {
+            if args[i] is .ByValue { reg, .. } {
+                let rt = body_reg_ty(c, reg)
+                let (lty, al) = reg_alloca_ty_align(m, mut e.memo, rt)
+                let sa = type_size_align(m, mut e.memo.abi, rt)
+                let sz = if sa.size < 16 && lty == WORD_PAIR_TY { 16 } else { sa.size }
+                fn_frame_record(mut fe, sz, al)
+                if stage is .SpillValue {
+                    c_scratch(mut e.out, fe, mut slots, lty, al)
+                    return
+                }
+            }
+            if stage is .OwnedValue { slots.next = slots.next + 1 }
+        }
     }
 }
 
 pub fn call_allocas(mut e: Emit, mut run: FnEmit, m: BirModule) fails { BodyGap } {
     let c = run.ctx
     let ops = run.ops
+    let prev_allocas = run.state.allocas.len()
     let next: u64 = 0
     for bi in 0..c.f.blocks.len() {
         let bid = c.f.blocks[bi].id
@@ -276,7 +509,9 @@ pub fn call_allocas(mut e: Emit, mut run: FnEmit, m: BirModule) fails { BodyGap 
                             }
                             (.Some(fp.ty), .Some(kind))
                         } else { (.None, .None) }
-                        alloc_call_arg_stage(mut e, run, c, m, mut slots, args, i, want, want_kind)
+                        alloc_call_arg_stage(
+                            mut e, mut run.state, c, m, mut slots, args, i, want, want_kind,
+                        )
                     }
                 }
                 BirOp.CCall { dst, sig, .. } => {
@@ -293,8 +528,12 @@ pub fn call_allocas(mut e: Emit, mut run: FnEmit, m: BirModule) fails { BodyGap 
                     }
                     let slots = CallSlots { block: bid, inst: j, next: 0 }
                     c_allocas(mut e.out, run.state, mut slots, c, m, mut e.memo, sig)?
+                    // C calls and capturing stack closures emit body-time scratch (e.g. `%ecap_`,
+                    // callback/ObjC cells) outside `fn_allocas`; decline optional staging here.
+                    run.state.frame_bytes = MAX_STACK_FRAME_BYTES + 1
                 }
                 BirOp.MakeStackFn { dst, code, captures } => if captures.len() > 0 {
+                    run.state.frame_bytes = MAX_STACK_FRAME_BYTES + 1
                     let slots = CallSlots { block: bid, inst: j, next: 0 }
                     let is_pkt = is_task_packet_dst(m, body_reg_ty(c, dst), captures.len())
                     let pal = ptr_bytes(e.memo.abi.ptr)
@@ -327,7 +566,9 @@ pub fn call_allocas(mut e: Emit, mut run: FnEmit, m: BirModule) fails { BodyGap 
                                 _ => (.None, .None)
                             }
                         } else { (.None, .None) }
-                        alloc_call_arg_stage(mut e, run, c, m, mut slots, args, i, want, want_kind)
+                        alloc_call_arg_stage(
+                            mut e, mut run.state, c, m, mut slots, args, i, want, want_kind,
+                        )
                     }
                 }
                 _ => ()
@@ -335,6 +576,11 @@ pub fn call_allocas(mut e: Emit, mut run: FnEmit, m: BirModule) fails { BodyGap 
         }
     }
     scan_union_provenance(mut run.state, c, ops, m, mut e.memo.abi)?
+    if run.state.allocas.len() > prev_allocas
+        || !run.state.union_slice_slots.is_empty()
+        || !run.state.union_fn_slot_caps.is_empty() {
+        run.state.frame_bytes = MAX_STACK_FRAME_BYTES + 1
+    }
 }
 
 priv fn push_arg_sep(mut out: str) {
