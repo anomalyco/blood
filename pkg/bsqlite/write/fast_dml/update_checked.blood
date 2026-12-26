@@ -751,6 +751,24 @@ priv fn fd_find_adj_index_cell(p: Pager, ticket: Ticket, uleaf: PageId, unode: N
     .None
 }
 
+/// True when every midpoint `tr_find_record` will probe on `node` after
+/// removing `old_slot` to insert a non-matching key at `new_slot` stays within
+/// `MAX_BUFFERED_RECORD`, reading only in-page cell headers.
+priv fn fd_post_remove_midpoints_ok(page: [u8], id: PageId, g: Geometry, node: Node,
+                                    old_slot: u32, new_slot: u32) -> bool {
+    if node.count == 0 { return true }
+    let target = if new_slot > old_slot { new_slot - 1 } else { new_slot }
+    let (lo, hi) = (0u32, node.count - 1)
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let pre = if mid >= old_slot { mid + 1 } else { mid }
+        let .Ok((_, .Some(cd))) = try tr_cell_at(page, id, g, node, pre) else { return false }
+        if cd.total > MAX_BUFFERED_RECORD { return false }
+        if mid < target { lo = mid + 1 } else { hi = mid }
+    }
+    true
+}
+
 priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8], values: [OwnedVal]) -> bool needs { std.sys.Fs } fails { Error } {
     if !fd_ready_session(s) { return false }
     let .Some(cat) = s.catalog else { return false }
@@ -808,25 +826,17 @@ priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8],
         let record = page[off..(off + total)]
         checked_record(record, total, mut s.exec.decode.left)?
         if s.exec.decode.left.types.len() != pslots_len { return false }
-        plan = fd_splice(sets, t, rules, record, s.exec.decode.left, values, lits, max_local, true,
+        let mode: SpliceMode = if fast.general_checks { .Materialize } else { .Patch }
+        plan = fd_splice(sets, t, rules, record, s.exec.decode.left, values, lits, max_local, mode,
                          mut s.insert.cells, mut s.insert.record.bytes)?
         if plan is .Reject { return false }
         let cells = s.insert.cells.view_of()
         if fast.general_checks {
-            let ok = if plan is .Spliced {
-                fd_checks_pass_record(t, rules.checks.view_of(), s.insert.record.bytes.view_of(),
+            if !fd_checks_pass_record(t, rules.checks.view_of(), s.insert.record.bytes.view_of(),
                                       id, live_sql(s.pager), mut s.exec.decode.right,
-                                      mut s.exec.decode.bytes)
-            } else {
-                s.tree.out.ops.clear()
-                s.tree.out.bytes.clear()
-                fd_emit_same(sets, cells, s.exec.decode.left, record, off, plan, values, lits,
-                             mut s.tree.out)?
-                fd_checks_pass_patched(t, rules.checks.view_of(), record, off, s.tree.out, id,
-                                       live_sql(s.pager), mut s.insert.record.bytes,
-                                       mut s.exec.decode.right, mut s.exec.decode.bytes)
+                                      mut s.exec.decode.bytes) {
+                return false
             }
-            if !ok { return false }
         } else {
             for ci in 0..fast.nchecks.to_u64() {
                 let ck = fast.checks[ci]
@@ -873,10 +883,12 @@ priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8],
             u_land = .Some((unode, uticket, st.page, st.child))
         }
     } else if sec_changed &&
-        !mu_coverage_exact(cat, s.pager, s.facts, cat.trees[fast.sec_tree.raw]) {
-        // Non-unique indexes are never certified by mu_batch; preflight both
-        // entries before mutating the primary page so a corrupt or oversized
-        // entry falls back without poisoning the pager.
+        (s.pager.stepped ||
+         !mu_coverage_exact(cat, s.pager, s.facts, cat.trees[fast.sec_tree.raw])) {
+        // Non-unique indexes are not certified by mu_batch, and membership
+        // coverage does not bound payload size under stepped execution;
+        // preflight both entries before mutating the primary page so a corrupt
+        // or oversized entry falls back without poisoning the pager.
         let sec = cat.trees[fast.sec_tree.raw]
         let terms = sec.order.len().to_u32()
         let (ohit, onode, oticket) = tr_find_record(mut s.pager, sec,
@@ -885,7 +897,7 @@ priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8],
         if !ohit || s.tree.path.len() == 0 { return false }
         let otop = s.tree.path[s.tree.path.len() - 1]
         if otop.page == leaf { return false }
-        let (_, odata) = tr_cell_view(s.pager, oticket, otop.page, onode, otop.child)?
+        let (ocell, odata) = tr_cell_view(s.pager, oticket, otop.page, onode, otop.child)?
         let .Some(od) = odata else { return false }
         if od.first is .Some { return false }
         {
@@ -896,16 +908,39 @@ priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8],
             if !mu_bytes(opage[ooff..(ooff + olen)], s.work.val_buf.bytes.view_of()) {
                 return false
             }
+            // Under stepped execution, keep removal local to an IndexLeaf so
+            // neither a branch delete nor an underflow rebalance can expose an
+            // unprobed >MAX_BUFFERED_RECORD cell after editing the primary page.
+            if s.pager.stepped {
+                if !(onode.kind is .IndexLeaf) || ocell.end < ocell.begin { return false }
+                let stored = (ocell.end - ocell.begin).to_u64()
+                let quiet = try slab_check_remove(opage, otop.page, s.pager.pool.geometry, sec,
+                                                  onode, otop.child, ocell.begin.to_u64(), stored)
+                if !(quiet is .Ok(.Some)) { return false }
+            }
         }
-        let (nhit, nnode, nticket) = tr_find_record(mut s.pager, sec,
-                                                    s.work.key_buf.bytes.view_of(), terms,
-                                                    mut s.tree)?
+        // Ordinary DML removes old_sec before searching for new_sec, so a
+        // pre-removal ResourceLimit can be an inverse midpoint shift; fall back.
+        let (nhit, nnode, nticket) = match try tr_find_record(mut s.pager, sec,
+                                                              s.work.key_buf.bytes.view_of(),
+                                                              terms, mut s.tree) {
+            .Ok(found) => found,
+            .Err(.ResourceLimit) => return false,
+            .Err(e) => fail e,
+        }
         if nhit { return false }
         let plen = s.tree.path.len()
-        if plen != 0 && nnode.kind is .IndexLeaf && s.tree.path[plen - 1].page != leaf {
-            let st = s.tree.path[plen - 1]
-            u_land = .Some((nnode, nticket, st.page, st.child))
+        if plen == 0 || !(nnode.kind is .IndexLeaf) { return false }
+        let ntop = s.tree.path[plen - 1]
+        if ntop.page == leaf { return false }
+        if s.pager.stepped && otop.page == ntop.page {
+            let npage = page_view(s.pager, nticket)?
+            if !fd_post_remove_midpoints_ok(npage, ntop.page, s.pager.pool.geometry, nnode,
+                                            otop.child, ntop.child) {
+                return false
+            }
         }
+        u_land = .Some((nnode, nticket, ntop.page, ntop.child))
     }
     if s.rules.foreign_keys {
         for fi in 0..fast.nfks.to_u64() {
