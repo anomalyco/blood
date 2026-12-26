@@ -69,9 +69,18 @@ Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, eng
 - `may_draw`: cheap source check for whether a streaming preview is ready to draw.
 - `layout`, `layout_with`, `layout_flowchart`, `layout_sequence`, `layout_state`, `layout_pie`, `layout_class`: lay out a diagram into a `Scene` using a `Style` (and a caller-supplied `TextMeasure` via `layout_with` / `layout_flowchart` / `layout_sequence` / `layout_state` / `layout_pie` / `layout_class`).
 - `to_svg`, `to_svg_bare`, `render_svg`, `render_svg_bare`, `render_svg_with`: export a `Scene` as a standalone SVG document or a bare SVG fragment.
+- `to_text`, `render_text`, `render_text_with_limits`, `TextOptions`, `TextCharset`: render a `Scene` or Mermaid source onto a bounded plain-text monospace grid (Unicode box-drawing or pure ASCII).
 - `TextMeasure`, `HeadlessMeasure`: zero-FFI text measurement trait and deterministic headless implementation.
 - `Style.dark`, `Style.light`: built-in dark and light palettes.
 - `Scene`, `Error`, `Limits`: engine-neutral geometry IR, structured parse and layout errors, and resource bounds.
+
+## Monospace text output
+
+`render_text` and `render_text_with_limits` parse with `parse_with_limits`, lay out with a cell-aligned `TextMeasure` (8 × 16 pt per cell) and tuned `Style`, and rasterize the resulting `Scene` via `to_text`. `Diagram.Pie` renders directly from its parsed slices as a horizontal bar chart with rounded percentages, optional title, and `[value]` suffixes when `showData` is set.
+
+- `TextOptions` configures `charset` (`TextCharset.Unicode` default, or `TextCharset.Ascii`), `max_cols` (default `120`), and `max_rows` (default `120`).
+- `to_text` accepts any laid-out `Scene`, draws fills and strokes in layer order using directional box-drawing masks (merging corners, junctions, rounded rects, dotted and thick strokes), places arrowheads and `[*]` state markers, and draws labels last using `std.text` display widths.
+- Trailing spaces and trailing blank lines are trimmed; zero bounds, empty scenes, and non-finite coordinates are handled safely without unbounded allocation.
 
 ## pkg/ui adapter mapping
 
@@ -118,4 +127,4 @@ The planned adapter maps the `Scene` IR onto `pkg/ui` as follows:
 
 - Only flowcharts (`flowchart`, `flowchart-v2`, `graph`), sequence diagrams (`sequenceDiagram`), state diagrams (`stateDiagram`, `stateDiagram-v2`), pie charts (`pie`), and class diagrams (`classDiagram`, `classDiagram-v2`) parse. Other diagram kinds, such as `erDiagram`, fail with `Error.UnsupportedDiagram`, and `may_draw` returns `false` for them.
 - No streaming scene caches; each `layout` call lays out the whole diagram.
-- No Unicode or ANSI terminal cell output; `Scene` and SVG are the only outputs.
+- Plain-text output carries no ANSI color escapes and crops scenes that exceed `TextOptions.max_cols` or `TextOptions.max_rows` (each capped at 1,024).
