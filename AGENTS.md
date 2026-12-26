@@ -21,7 +21,7 @@ Read [skills/blood/SKILL.md](skills/blood/SKILL.md), [docs/style.md](docs/style.
 
 ## Workflow
 
-Iterate with `blood test` (auto-syncs default branch unless `--frozen`; piped output is compact). Run the finish gate once at the end:
+Iterate with `blood test` (auto-syncs default branch unless `--read-only-store`; piped output is compact). Run the finish gate once at the end:
 
 ```sh
 blood load --stage-only .                             # once; store is in the user cache (--db / $BLOOD_DB)
