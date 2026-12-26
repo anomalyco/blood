@@ -440,15 +440,21 @@ is_git_workspace_manifest() {
   git cat-file blob "$head:$1" 2>/dev/null | is_workspace_manifest_stream
 }
 
+nl='
+'
+pkg_manifest_dirs=$(awk '/\/package\.blood$/ { sub(/\/package\.blood$/, ""); print }' "$tmp/tree")
+ws_manifest_dirs=$(awk '/\/workspace\.blood$/ { sub(/\/workspace\.blood$/, ""); print }' "$tmp/tree")
+
+: > "$tmp/cand_pick"
+: > "$tmp/cand_direct"
+: > "$tmp/std_pfx"
+: > "$tmp/prefixes"
+
 pick() {
-  if grep -qxF -e "$1" "$tmp/tree" && ! covered "$1"; then
-    printf '%s\n' "$1" >> "$tmp/picked"
-  fi
+  printf '%s\n' "$1" >> "$tmp/cand_pick"
 }
 pick_direct() {
-  if grep -qxF -e "$1" "$tmp/tree"; then
-    printf '%s\n' "$1" >> "$tmp/picked"
-  fi
+  printf '%s\n' "$1" >> "$tmp/cand_direct"
 }
 pick_stem() {
   for _s in _tests _test _spec; do
@@ -459,7 +465,9 @@ pick_dir_stem() {
   pick_stem "$1/$2"
   pick_stem "$1/tests/$2"
 }
-: > "$tmp/prefixes"
+pick_std_tests_prefix() {
+  printf '%s\n' "$1" >> "$tmp/std_pfx"
+}
 
 while IFS= read -r f; do
   case $f in
@@ -644,12 +652,14 @@ while IFS= read -r f; do
           case $parent in
             pkg|apps|.|"") break ;;
           esac
-          if grep -qxF -e "$cur/package.blood" "$tmp/tree"; then
-            break
-          fi
-          if grep -qxF -e "$cur/workspace.blood" "$tmp/tree" && is_git_workspace_manifest "$cur/workspace.blood"; then
-            break
-          fi
+          case "$nl$pkg_manifest_dirs$nl" in
+            *"$nl$cur$nl"*) break ;;
+          esac
+          case "$nl$ws_manifest_dirs$nl" in
+            *"$nl$cur$nl"*)
+              if is_git_workspace_manifest "$cur/workspace.blood"; then break; fi
+              ;;
+          esac
           cur_base=${cur##*/}
           parent_base=${parent##*/}
           folded="${cur_base}_${folded}"
@@ -676,6 +686,20 @@ while IFS= read -r f; do
           cur=$parent
         done
       fi
+      # Map non-test std/**/*.blood edits across every path segment to matching compiler/std_tests/* suites.
+      case $f in
+        std/*)
+          _sd_rem=${stem#std/}
+          while [ -n "$_sd_rem" ]; do
+            case $_sd_rem in
+              */*) _sd_seg=${_sd_rem%%/*}; _sd_rem=${_sd_rem#*/} ;;
+              *) _sd_seg=$_sd_rem; _sd_rem="" ;;
+            esac
+            pick_std_tests_prefix "$_sd_seg"
+            pick_std_tests_prefix "cov_$_sd_seg"
+          done
+          ;;
+      esac
   fi
 done < "$tmp/changed"
 
@@ -744,6 +768,26 @@ while IFS= read -r cf; do
       ;;
     compiler/emit/link_proof.blood|compiler/drive_core/toolchain/lld.blood)
       pick "compiler/emit/link_proof_compiler_path_tests.blood"
+      ;;
+    compiler/emit/native/probe/*)
+      pick "compiler/drive/build/product_tests.blood"
+      ;;
+    std/meta/derive.blood|std/meta/derive/*|std/meta/json.blood|std/meta/json/*)
+      pick "compiler/std_tests/derived_refined_tests.blood"
+      pick "compiler/std_tests/f32_derive_tests.blood"
+      ;;
+    std/bind/pack_derive.blood)
+      pick "compiler/std_tests/derived_refined_tests.blood"
+      ;;
+    std/rand.blood)
+      pick "compiler/std_tests/random_tests.blood"
+      pick "compiler/std_tests/random_sys_tests.blood"
+      ;;
+    std/hash.blood)
+      pick "compiler/std_tests/blake3_speed_tests.blood"
+      ;;
+    pkg/ui/terminal/workspaces.blood)
+      pick "pkg/ui/terminal/workspace_tests.blood"
       ;;
   esac
 done < "$tmp/changed"
@@ -834,6 +878,46 @@ if [ -s "$tmp/manifest" ]; then
   while IFS= read -r ht; do
     pick "$ht"
   done < "$tmp/host_picked"
+fi
+
+if [ -s "$tmp/std_pfx" ]; then
+  awk -v pfx_file="$tmp/std_pfx" '
+    FILENAME == pfx_file {
+      if ($0 != "") pfx[$0] = 1
+      next
+    }
+    {
+      u = $0
+      if (substr(u, 1, 1) == "\"" && substr(u, length(u), 1) == "\"") {
+        u = substr(u, 2, length(u) - 2)
+      }
+      if (u ~ /^compiler\/std_tests\/.*(_tests|_test|_spec)\.blood$/ || u ~ /^compiler\/std_tests\/.*\/tests\.blood$/) {
+        base = substr(u, 20)
+        for (k in pfx) {
+          kl = length(k)
+          if (substr(base, 1, kl) == k) {
+            sep = substr(base, kl + 1, 1)
+            if (sep == "_" || sep == "-" || sep == "/") {
+              print $0
+              next
+            }
+          }
+        }
+      }
+    }
+  ' "$tmp/std_pfx" "$tmp/tree" >> "$tmp/cand_pick"
+fi
+if [ -s "$tmp/cand_pick" ]; then
+  awk -v tree_file="$tmp/tree" 'FILENAME == tree_file { tree[$0] = 1; next } tree[$0] && !seen[$0]++ { print }' "$tmp/tree" "$tmp/cand_pick" > "$tmp/cand_pick.hit"
+  while IFS= read -r _cp; do
+    case $_cp in
+      *[!A-Za-z0-9._/-]*) die "refusing a path with unsupported characters: $_cp" ;;
+    esac
+    if ! covered "$_cp"; then printf '%s\n' "$_cp" >> "$tmp/picked"; fi
+  done < "$tmp/cand_pick.hit"
+fi
+if [ -s "$tmp/cand_direct" ]; then
+  awk -v tree_file="$tmp/tree" 'FILENAME == tree_file { tree[$0] = 1; next } tree[$0] && !seen[$0]++ { print }' "$tmp/tree" "$tmp/cand_direct" >> "$tmp/picked"
 fi
 
 sort -u "$tmp/picked"

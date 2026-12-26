@@ -2567,12 +2567,31 @@ else
           saw_block = 1
           next
         }
+        if (code == "  if is_test_file \"$cf\"; then continue; fi") { saw_cf = 1; next }
+        if (saw_cf && code == "  case $cf in") {
+          inblock = 2
+          nested_case = 0
+          saw_cf_block = 1
+          cf_cont = ""
+          next
+        }
         next
       }
-      if (code ~ /^[ \t]*$/) next
+      if (code ~ /^[ \t]*$/) {
+        if (inblock == 2 && cf_cont != "") {
+          bad(FNR ": unterminated line continuation before blank/comment line in case $cf block")
+          cf_cont = ""
+        }
+        next
+      }
       if (code == "  esac" && nested_case == 0) {
+        if (inblock == 2 && cf_cont != "") {
+          bad(FNR ": unterminated line continuation in case $cf block")
+          cf_cont = ""
+        }
         inblock = 0
         saw_expanded = 0
+        saw_cf = 0
         next
       }
       if (code ~ /(^|[ \t;&|()<>])(case|esac)([ \t;&|()<>]|$)/) {
@@ -2588,6 +2607,19 @@ else
       if (code ~ /^[ \t]*\(/) {
         bad(FNR ": unsupported parenthesized arm or subshell in selector case block")
         next
+      }
+      if (inblock == 2 && odd_trailing_bs(raw_code)) {
+        part = raw_code
+        sub(/\\$/, "", part)
+        sub(/^[ \t]+/, "", part)
+        sub(/[ \t]+$/, "", part)
+        cf_cont = (cf_cont == "" ? part : cf_cont " " part)
+        next
+      }
+      if (inblock == 2 && cf_cont != "") {
+        sub(/^[ \t]+/, "", code)
+        code = cf_cont " " code
+        cf_cont = ""
       }
       if (code ~ /\\$/) {
         bad(FNR ": unsupported line continuation in selector case block")
@@ -2712,6 +2744,7 @@ else
       if (ncov == 0) bad("0: could not extract covered() patterns from script")
       if (incov != 0) bad("0: unterminated covered() function")
       if (saw_block == 0) bad("0: could not locate selector case block in script")
+      if (require_cf && saw_cf_block == 0) bad("0: could not locate case $cf block in script")
       if (inblock != 0) bad("0: unterminated selector case block")
       if (loopvar != "") bad("0: unterminated for loop in selector case block")
       if (checked == 0) bad("0: selector case block matched zero arms or picks")
@@ -2720,7 +2753,7 @@ else
     }
   '
   r43_rc=0
-  LC_ALL=C awk "$r43_awk" "$tmp/r43.tracked" "$script" > "$tmp/r43.count" 2> "$tmp/r43.err" || r43_rc=$?
+  LC_ALL=C awk -v require_cf=1 "$r43_awk" "$tmp/r43.tracked" "$script" > "$tmp/r43.count" 2> "$tmp/r43.err" || r43_rc=$?
   r43_count=$(cat "$tmp/r43.count")
   if [ "$r43_rc" -ne 0 ]; then
     printf 'FAIL: live selector path guard found stale selector paths or pick targets:\n' >&2
@@ -2783,6 +2816,14 @@ covered() {
     compiler/zz*) ;; # excluded
     compiler/[+--0-5].blood) : ;;
   esac
+  if is_test_file "$cf"; then continue; fi
+  case $cf in
+    compiler/a.blood|\
+    compiler/cf_missing.blood)
+      pick \
+        "compiler/cf_missing_tests.blood"
+      ;;
+  esac
 EOF
   cat > "$tmp/r43.mini_want" <<'EOF'
 10: compiler/missing.blood
@@ -2813,6 +2854,8 @@ EOF
 37: unsupported nested or inline case/esac in selector case block
 38: compiler/after_nested.blood
 41: compiler/[+--0-5].blood
+46: compiler/cf_missing.blood
+48: compiler/cf_missing_tests.blood
 EOF
   r43_neg_rc=0
   LC_ALL=C awk "$r43_awk" "$tmp/r43.mini_tracked" "$tmp/r43.mini_bad" > "$tmp/r43.mini_out" 2> "$tmp/r43.mini_err" || r43_neg_rc=$?
@@ -2892,6 +2935,16 @@ EOF
   else
     printf 'ok   live selector path guard self-test rejects invalid covered() forms\n'
     pass=$((pass + 1))
+  fi
+  r43_nocf_rc=0
+  LC_ALL=C awk -v require_cf=1 "$r43_awk" "$tmp/r43.mini_tracked" "$tmp/r43.mini_cov" >/dev/null 2>"$tmp/r43.nocf_err" || r43_nocf_rc=$?
+  if [ "$r43_nocf_rc" -eq 1 ] && grep -qF 'could not locate case $cf block' "$tmp/r43.nocf_err"; then
+    printf 'ok   live selector path guard self-test requires case $cf block when require_cf=1\n'
+    pass=$((pass + 1))
+  else
+    printf 'FAIL: live selector path guard require_cf=1 self-test failed (rc=%s)\n' "$r43_nocf_rc" >&2
+    cat "$tmp/r43.nocf_err" >&2
+    fail=$((fail + 1))
   fi
   r43_roots_ok=1
   r43_roots_n=0
@@ -3658,6 +3711,218 @@ commit_all r52 edit-lld-tests
 check_select r52 "lld_tests.blood edit stays direct-only" HEAD~1 HEAD 0 <<'EOF'
 compiler/drive_core/toolchain/lld_tests.blood
 EOF
+
+# 53. std/ multi-segment -> compiler/std_tests/, real deriver/rand/hash/probe/terminal mappings,
+#     kitty_transfer.c via ci-host-test-inputs.tsv, and fail-closed space/quoted path checks.
+init_repo r53
+put_file r53 tools/ci-host-test-inputs.tsv "$(cat "$repo/tools/ci-host-test-inputs.tsv")"
+put_file r53 std/bytes.blood 'fn b() -> u32 { 1 }'
+put_file r53 std/bytes_tests.blood 'test "bt" {}'
+put_file r53 std/sys/fs/lock.blood 'fn l() -> u32 { 1 }'
+put_file r53 std/meta/derive/variants.blood 'fn v() -> u32 { 1 }'
+put_file r53 std/meta/json/encode.blood 'fn j() -> u32 { 1 }'
+put_file r53 std/bind/pack_derive.blood 'fn p() -> u32 { 1 }'
+put_file r53 std/rand.blood 'fn r() -> u32 { 1 }'
+put_file r53 std/hash.blood 'fn h() -> u32 { 1 }'
+put_file r53 compiler/emit/native/probe/scan.blood 'fn s() -> u32 { 1 }'
+put_file r53 compiler/drive/build/product_tests.blood 'test "prod" {}'
+put_file r53 pkg/ui/terminal/kitty_transfer.c 'int k = 1;'
+put_file r53 pkg/ui/terminal/kitty_transfer_tests.blood 'test "kt" {}'
+put_file r53 pkg/ui/terminal/workspaces.blood 'fn w() -> u32 { 1 }'
+put_file r53 pkg/ui/terminal/workspace_tests.blood 'test "ws" {}'
+put_file r53 pkg/ui/terminal/orphan_tests.blood 'test "orph" {}'
+put_file r53 compiler/std_tests/bytes_eq_tests.blood 'test "be" {}'
+put_file r53 compiler/std_tests/cov_fs_tests.blood 'test "cf" {}'
+put_file r53 compiler/std_tests/sys_read_tests.blood 'test "sr" {}'
+put_file r53 compiler/std_tests/derive_strict_edge_tests.blood 'test "ds" {}'
+put_file r53 compiler/std_tests/derived_refined_tests.blood 'test "dr" {}'
+put_file r53 compiler/std_tests/f32_derive_tests.blood 'test "fd" {}'
+put_file r53 compiler/std_tests/json_derive_tests.blood 'test "jd" {}'
+put_file r53 compiler/std_tests/random_tests.blood 'test "rt" {}'
+put_file r53 compiler/std_tests/random_sys_tests.blood 'test "rs" {}'
+put_file r53 compiler/std_tests/blake3_speed_tests.blood 'test "b3" {}'
+put_file r53 compiler/std_tests/unrelated_tests.blood 'test "u" {}'
+commit_all r53 base
+
+put_file r53 std/bytes.blood 'fn b() -> u32 { 2 }'
+commit_all r53 edit-std-bytes
+check_select r53 "std/bytes.blood selects bytes_tests and compiler/std_tests/bytes_*" HEAD~1 HEAD 0 <<'EOF'
+compiler/std_tests/bytes_eq_tests.blood
+std/bytes_tests.blood
+EOF
+
+put_file r53 std/sys/fs/lock.blood 'fn l() -> u32 { 2 }'
+commit_all r53 edit-std-sys-fs-lock
+check_select r53 "std/sys/fs/lock.blood selects cov_fs_tests and sys_* via multi-segment scan" HEAD~1 HEAD 0 <<'EOF'
+compiler/std_tests/cov_fs_tests.blood
+compiler/std_tests/sys_read_tests.blood
+EOF
+
+put_file r53 std/meta/derive/variants.blood 'fn v() -> u32 { 2 }'
+commit_all r53 edit-std-meta-derive-variants
+check_select r53 "std/meta/derive/variants.blood selects derive_*, derived_refined, f32_derive" HEAD~1 HEAD 0 <<'EOF'
+compiler/std_tests/derive_strict_edge_tests.blood
+compiler/std_tests/derived_refined_tests.blood
+compiler/std_tests/f32_derive_tests.blood
+EOF
+
+put_file r53 std/meta/json/encode.blood 'fn j() -> u32 { 2 }'
+commit_all r53 edit-std-meta-json-encode
+check_select r53 "std/meta/json/encode.blood selects json_*, derived_refined, f32_derive" HEAD~1 HEAD 0 <<'EOF'
+compiler/std_tests/derived_refined_tests.blood
+compiler/std_tests/f32_derive_tests.blood
+compiler/std_tests/json_derive_tests.blood
+EOF
+
+put_file r53 std/bind/pack_derive.blood 'fn p() -> u32 { 2 }'
+commit_all r53 edit-std-bind-pack-derive
+check_select r53 "std/bind/pack_derive.blood selects derived_refined_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/std_tests/derived_refined_tests.blood
+EOF
+
+put_file r53 std/rand.blood 'fn r() -> u32 { 2 }'
+commit_all r53 edit-std-rand
+check_select r53 "std/rand.blood selects random_tests and random_sys_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/std_tests/random_sys_tests.blood
+compiler/std_tests/random_tests.blood
+EOF
+
+put_file r53 std/hash.blood 'fn h() -> u32 { 2 }'
+commit_all r53 edit-std-hash
+check_select r53 "std/hash.blood selects blake3_speed_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/std_tests/blake3_speed_tests.blood
+EOF
+
+put_file r53 compiler/emit/native/probe/scan.blood 'fn s() -> u32 { 2 }'
+commit_all r53 edit-native-probe
+check_select r53 "compiler/emit/native/probe/* selects compiler/drive/build/product_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/build/product_tests.blood
+EOF
+
+put_file r53 pkg/ui/terminal/kitty_transfer.c 'int k = 2;'
+commit_all r53 edit-kitty-c
+check_select r53 "pkg/ui/terminal/kitty_transfer.c selects kitty_transfer_tests only via host manifest" HEAD~1 HEAD 0 <<'EOF'
+pkg/ui/terminal/kitty_transfer_tests.blood
+EOF
+
+put_file r53 pkg/ui/terminal/workspaces.blood 'fn w() -> u32 { 2 }'
+commit_all r53 edit-terminal-workspaces
+check_select r53 "pkg/ui/terminal/workspaces.blood selects pkg/ui/terminal/workspace_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+pkg/ui/terminal/workspace_tests.blood
+EOF
+
+put_file r53 std/bytes_tests.blood 'test "bt2" {}'
+commit_all r53 edit-std-bytes-test
+check_select r53 "std/bytes_tests.blood test-only edit stays direct-only" HEAD~1 HEAD 0 <<'EOF'
+std/bytes_tests.blood
+EOF
+
+# Fail-closed space and core.quotePath=true non-ASCII regression checks for std_pfx expansion.
+init_repo r53_space
+put_file r53_space std/bytes.blood 'fn b() -> u32 { 1 }'
+put_file r53_space "compiler/std_tests/bytes_bad name_tests.blood" 'test "bad" {}'
+commit_all r53_space base
+put_file r53_space std/bytes.blood 'fn b() -> u32 { 2 }'
+commit_all r53_space edit
+check_select r53_space "std_pfx refuses tracked test path with space" HEAD~1 HEAD 2 <<'EOF'
+EOF
+
+init_repo r53_utf8
+put_file r53_utf8 std/bytes.blood 'fn b() -> u32 { 1 }'
+_r53_u8=$(printf 'compiler/std_tests/bytes_caf\303\251_tests.blood')
+put_file r53_utf8 "$_r53_u8" 'test "u8" {}'
+commit_all r53_utf8 base
+put_file r53_utf8 std/bytes.blood 'fn b() -> u32 { 2 }'
+commit_all r53_utf8 edit
+check_select r53_utf8 "std_pfx refuses quoted non-ASCII tracked test path" HEAD~1 HEAD 2 <<'EOF'
+EOF
+
+# 54. Fail-closed live unmapped-test ratchet over the trees owned by compiler-tests
+#     (compiler/, std/, pkg/ui/terminal/) using the real selector and sourced is_test_file()/covered().
+sed -n '/^covered() {/,/^}/p; /^is_test_file() {/,/^}/p' "$script" > "$tmp/r54.fns.sh"
+git -C "$repo" -c core.quotePath=true ls-files > "$tmp/r54.files"
+_r54_fn_rc=0
+(
+  # shellcheck disable=SC1090
+  . "$tmp/r54.fns.sh"
+  command -v is_test_file >/dev/null 2>&1 || exit 91
+  command -v covered >/dev/null 2>&1 || exit 92
+  while IFS= read -r _f; do
+    if is_test_file "$_f"; then
+      printf '%s\n' "$_f"
+    fi
+  done < "$tmp/r54.files"
+) > "$tmp/r54.all_tests" || _r54_fn_rc=$?
+
+if [ "$_r54_fn_rc" -ne 0 ] || [ ! -s "$tmp/r54.all_tests" ]; then
+  printf 'FAIL: live unmapped-test ratchet failed to extract is_test_file()/covered() (rc=%s)\n' "$_r54_fn_rc" >&2
+  fail=$((fail + 1))
+else
+  init_repo r54
+  git -C "$tmp/r54" symbolic-ref HEAD refs/heads/main
+  {
+    printf 'blob\nmark :1\ndata 2\nx\n\n'
+    printf 'blob\nmark :2\ndata 2\ny\n\n'
+    printf 'blob\nmark :3\ndata %d\n' "$(wc -c < "$repo/tools/ci-host-test-inputs.tsv")"
+    cat "$repo/tools/ci-host-test-inputs.tsv"
+    printf '\nblob\nmark :4\ndata %d\n' "$(wc -c < "$repo/workspace.blood")"
+    cat "$repo/workspace.blood"
+    printf '\n'
+    printf 'commit refs/heads/main\nmark :10\ncommitter test <test@example.com> 1700000000 +0000\ndata 4\nbase\n'
+    awk '
+      $0 == "tools/ci-host-test-inputs.tsv" { print "M 100644 :3 " $0; next }
+      $0 == "workspace.blood" { print "M 100644 :4 " $0; next }
+      { print "M 100644 :1 " $0 }
+    ' "$tmp/r54.files"
+    printf '\ncommit refs/heads/main\nmark :11\ncommitter test <test@example.com> 1700000001 +0000\ndata 4\nedit\nfrom :10\n'
+    awk -v tfile="$tmp/r54.all_tests" '
+      FILENAME == tfile { is_t[$0] = 1; next }
+      $0 == "tools/ci-host-test-inputs.tsv" || $0 == "workspace.blood" || $0 ~ /\/workspace\.blood$/ || is_t[$0] { next }
+      { print "M 100644 :2 " $0 }
+    ' "$tmp/r54.all_tests" "$tmp/r54.files"
+    printf '\n'
+  } | git -C "$tmp/r54" fast-import --quiet
+
+  _r54_sel_rc=0
+  (cd "$tmp/r54" && "$test_sh" "$script" HEAD~1 HEAD) > "$tmp/r54.sel" || _r54_sel_rc=$?
+  if [ "$_r54_sel_rc" -ne 0 ] || [ ! -s "$tmp/r54.sel" ]; then
+    printf 'FAIL: live unmapped-test ratchet selector produced empty output or exited %s\n' "$_r54_sel_rc" >&2
+    fail=$((fail + 1))
+  else
+    awk -v sfile="$tmp/r54.sel" '
+      FILENAME == sfile { sel[$0] = 1; next }
+      /^(compiler|std|pkg\/ui\/terminal)\// && !sel[$0] { print }
+    ' "$tmp/r54.sel" "$tmp/r54.all_tests" > "$tmp/r54.not_sel"
+    (
+      # shellcheck disable=SC1090
+      . "$tmp/r54.fns.sh"
+      while IFS= read -r _ut; do
+        if ! covered "$_ut"; then printf '%s\n' "$_ut"; fi
+      done < "$tmp/r54.not_sel"
+    ) > "$tmp/r54.unmapped"
+
+    _r54_c=$(awk '/^compiler\// { n++ } END { print n + 0 }' "$tmp/r54.unmapped")
+    _r54_s=$(awk '/^std\// { n++ } END { print n + 0 }' "$tmp/r54.unmapped")
+    _r54_t=$(awk '/^pkg\/ui\/terminal\// { n++ } END { print n + 0 }' "$tmp/r54.unmapped")
+    # Ratchet ceilings (lower as more suites gain source mappings; never raise).
+    _r54_max_c=402
+    _r54_max_s=48
+    _r54_max_t=3
+    if [ "$_r54_c" -le "$_r54_max_c" ] && [ "$_r54_s" -le "$_r54_max_s" ] && [ "$_r54_t" -le "$_r54_max_t" ]; then
+      printf 'ok   live unmapped-test ratchet (compiler=%d<=%d std=%d<=%d pkg/ui/terminal=%d<=%d)\n' \
+        "$_r54_c" "$_r54_max_c" "$_r54_s" "$_r54_max_s" "$_r54_t" "$_r54_max_t"
+      pass=$((pass + 1))
+    else
+      printf 'FAIL: live unmapped-test ratchet exceeded (compiler=%d/%d std=%d/%d pkg/ui/terminal=%d/%d)\n' \
+        "$_r54_c" "$_r54_max_c" "$_r54_s" "$_r54_max_s" "$_r54_t" "$_r54_max_t" >&2
+      for _r54_pfx in 'compiler/' 'std/' 'pkg/ui/terminal/'; do
+        printf '  unmapped under %s (first 20):\n' "$_r54_pfx" >&2
+        grep "^$_r54_pfx" "$tmp/r54.unmapped" | head -n 20 | sed 's/^/    /' >&2 || true
+      done
+      fail=$((fail + 1))
+    fi
+  fi
+fi
 
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
