@@ -141,6 +141,30 @@ bpm)
     grep -q '^ *PID USER' "$tmp/bpm.txt" || fail "bpm --once printed no header"
     [ "$(wc -l < "$tmp/bpm.txt")" -ge 2 ] || fail "bpm --once printed no process rows"
     ;;
+bsqlite)
+    got=$("$exe" :memory: "SELECT 6 * 7;") || fail "bsqlite :memory: exited $?"
+    [ "$got" = "42" ] || fail "bsqlite :memory: printed '$got', not 42"
+    db_dir="$tmp/db dir"
+    mkdir -p "$db_dir" || fail "bsqlite could not create temp db dir"
+    db="$db_dir/smoke.db"
+    if command -v cygpath >/dev/null 2>&1; then
+        db=$(cygpath -w "$db")
+    fi
+    got=$("$exe" "$db" "PRAGMA journal_mode=WAL; BEGIN; CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t VALUES (1, 'alpha'), (2, 'beta'); COMMIT;") \
+        || fail "bsqlite WAL write exited $?"
+    [ "$got" = "wal" ] || fail "bsqlite WAL switch printed '$got', not wal"
+    got=$(printf '%s\r\n' '-- comment' 'SELECT id, name FROM t' 'ORDER BY id;' | "$exe" --header "$db") \
+        || fail "bsqlite CRLF stdin query exited $?"
+    want=$(printf 'id\tname\n1\talpha\n2\tbeta')
+    [ "$got" = "$want" ] || fail "bsqlite query printed '$got', expected header and 2 rows"
+    "$exe" :memory: "SELECT hex(zeroblob(40000));" > "$tmp/bsq.spill" \
+        || fail "bsqlite spill query exited $?"
+    spill_len=$(wc -c < "$tmp/bsq.spill" | tr -d '[:space:]')
+    [ "$spill_len" = "80001" ] || fail "bsqlite spill printed $spill_len bytes, expected 80001"
+    [ ! -e "$db_dir/smoke.db-wal" ] && [ ! -e "$db_dir/smoke.db-shm" ] \
+        || fail "bsqlite left WAL sidecars behind after close"
+    rm -rf "$db_dir" || fail "bsqlite left an open handle blocking cleanup"
+    ;;
 *)
     fail "no live smoke defined for '$tool' (add one here and in tools/win-release-targets.tsv)"
     ;;
