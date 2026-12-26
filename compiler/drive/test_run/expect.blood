@@ -1,18 +1,26 @@
 /// In-source expect snapshot rewriting for `blood test --update` and stderr marker stripping.
 ///
 /// Matches the record contract emitted by `std.test.expect_at` in `std/asserts.blood`:
-/// `<file>:<line>: \x1eBLOOD_EXPECT_V1\x1f<byte-len>\x1f<lowercase-utf8-hex>\x1e\n`.
+/// `<file>:<line>: \x1eBLOOD_EXPECT_V2\x1f<got-len>\x1f<got-hex>\x1f<want-len>\x1f<want-hex>\x1e`
+/// followed by `\n`.
 namespace blood.drive;
 
-priv const EXPECT_MARKER_SEP: str = ": \x1eBLOOD_EXPECT_V1\x1f"
+priv const EXPECT_MARKER_SEP: str = ": \x1eBLOOD_EXPECT_V2\x1f"
 priv const EXPECT_ASSERT_FAIL_TAG: str = "blood failure: assert failed"
+priv const EXPECT_ASSERT_FAIL_IN: str = "blood failure: assert failed in "
+priv const EXPECT_DIFF_CONTEXT: u64 = 2
+priv const EXPECT_DIFF_MAX_LINES: u64 = 80
+priv const EXPECT_DIFF_MAX_INPUT_BYTES: u64 = 262_144
 
 /// One decoded mismatch record reported by a failing `std.test.expect` call.
+/// `want` carries the expected snapshot for multiline diff rendering and is ignored by
+/// [[expect_plan_records]] and [[expect_rewrite_source]].
 @derive(Eq)
 pub struct ExpectRecord {
     file: str
     line: u64
     got: str
+    pub want: str = ""
 }
 
 /// Result of parsing a single stderr line for an expect mismatch marker.
@@ -58,11 +66,42 @@ priv struct ExpectSpanEdit {
     replacement: str
 }
 
+@derive(Copy, Eq)
+priv enum QuoteEscape {
+    All
+    TripleRuns
+}
+
+@derive(Copy, Eq)
+priv enum ExpectDecodeError {
+    Invalid
+    Interpolated
+}
+
+priv enum ExpectLitKind {
+    Plain
+    Block { margin: str, eol: str }
+    Raw { hashes: u64 }
+}
+
+priv struct ExpectContentLit {
+    lo: u64
+    hi: u64
+    kind: ExpectLitKind
+}
+
 /// Strip inline failure markers from `obs.detail` unless `obs.stop` is `.Skipped` (out-of-band
 /// reason already sanitized) or `.Timeout` (native detail is already stripped once in
 /// [[blood.runner.format_timeout_detail]] before escaping; VM timeout detail holds only `limit_ms`).
+/// For a `.Failed` observation whose `assert_eq_str` header is immediately preceded by a framed
+/// multiline `std.test.expect` mismatch record, replaces the comparison body with a compact
+/// unified line diff.
 priv fn clean_observation_detail(obs: blood.runner.TestObservation) -> str {
-    if obs.stop is .Skipped | .Timeout { obs.detail.clone() } else { blood.runner.strip_expect_markers(obs.detail) }
+    if obs.stop is .Skipped | .Timeout { return obs.detail.clone() }
+    if obs.stop is .Failed && obs.detail.contains(blood.runner.EXPECT_MARKER) {
+        if expect_render_detail_diff(obs.detail) is .Some(rendered) { return rendered }
+    }
+    blood.runner.strip_expect_markers(obs.detail)
 }
 
 /// Apply [[blood.runner.strip_expect_markers]] (`EXPECT_MARKER` lines, `EXPECT_LEAD` sentinels,
@@ -80,7 +119,7 @@ pub fn expect_sanitize_receipt(mut receipt: K2Receipt) {
                 if has_err || has_det {
                     let cleaned = obs.clone()
                     if has_err { cleaned.stderr = blood.runner.strip_expect_markers(cleaned.stderr) }
-                    if has_det { cleaned.detail = blood.runner.strip_expect_markers(cleaned.detail) }
+                    if has_det { cleaned.detail = clean_observation_detail(obs) }
                     Option.Some(move cleaned)
                 } else {
                     Option.None
@@ -119,7 +158,184 @@ pub fn expect_decode_hex_utf8(hex: str) -> Result<str, str> {
     Result.Ok(decoded)
 }
 
-/// Parse one line of stderr for `<file>:<line>: \x1eBLOOD_EXPECT_V1\x1f<byte-len>\x1f<hex>\x1e`.
+priv fn expect_trim_cr_end(s: str, start: u64, end: u64) -> u64 {
+    if end > start && s.byte(end - 1) == '\r' { end - 1 } else { end }
+}
+
+priv fn expect_decode_len_hex(len_str: str, hex: str, label: str) -> Result<str, str> {
+    if len_str.len() == 0 {
+        return .Err("empty ${label} byte length in expect payload")
+    }
+    let byte_len: u64 = try { std.num.parse_u64(len_str)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            return .Err("malformed ${label} byte length `${len_str}`")
+        }
+    }
+    let hex_len = hex.len()
+    if (hex_len & 1) != 0 || byte_len != hex_len / 2 {
+        return .Err("expect ${label} payload length mismatch (declared ${byte_len} bytes, got ${hex_len} hex digits)")
+    }
+    expect_decode_hex_utf8(hex)
+}
+
+/// Decode `<got-len>\x1f<got-hex>\x1f<want-len>\x1f<want-hex>\x1e` into `(got, want)`.
+priv fn expect_parse_payload(payload: str) -> Result<(str, str), str> {
+    if payload.len() == 0 || payload.byte(payload.len() - 1) != 0x1eu8 {
+        return .Err("missing closing record delimiter (truncated or trailing output)")
+    }
+    let inner = payload[0..(payload.len() - 1)]
+    let n = inner.len()
+    let us1 = inner.find_byte_in(0, n, 0x1fu8)
+    if us1 >= n { return .Err("missing byte-length delimiter in expect payload") }
+    let us2 = if us1 + 1 < n { inner.find_byte_in(us1 + 1, n, 0x1fu8) } else { n }
+    if us2 >= n { return .Err("missing expected-value delimiter in expect payload") }
+    let us3 = if us2 + 1 < n { inner.find_byte_in(us2 + 1, n, 0x1fu8) } else { n }
+    if us3 >= n { return .Err("missing expected-value byte-length delimiter in expect payload") }
+    if us3 + 1 < n && inner.find_byte_in(us3 + 1, n, 0x1fu8) < n {
+        return .Err("unexpected extra delimiter in expect payload")
+    }
+    let got = match expect_decode_len_hex(inner[0..us1], inner[(us1 + 1)..us2], "actual") {
+        .Ok(v) => v
+        .Err(why) => return .Err(why)
+    }
+    let want = match expect_decode_len_hex(inner[(us2 + 1)..us3], inner[(us3 + 1)..n], "expected") {
+        .Ok(v) => v
+        .Err(why) => return .Err(why)
+    }
+    .Ok((got, want))
+}
+
+priv fn expect_prev_line_start(s: str, end: u64) -> u64 {
+    let i = end
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '\n' { return i + 1 }
+    }
+    0
+}
+
+priv fn expect_ends_with_len_tag(s: str, end: u64) -> bool {
+    if end < 10 || s.byte(end - 1) != ')' { return false }
+    let i = end - 1
+    while i > 0 && s.byte(i - 1) >= '0' && s.byte(i - 1) <= '9' { i -= 1 }
+    if i == end - 1 { return false }
+    s[0..i].ends_with("\u{2026} (len ")
+}
+
+/// Return true when `body` is the `std.test.assert_eq_str("expect", ...)` comparison payload:
+/// short native output (`@__blood_rt_write_err_escaped` keeps raw `\n` and `"`), windowed
+/// `format_assert_str_cmp` output (with optional `first diff at byte ...`), `format_assert_str`
+/// fallback, or `bound_native_assert_message`'s `... (len N)` truncation.
+priv fn expect_is_assert_eq_body(body: str) -> bool {
+    let raw_end = if body.len() > 0 && body.byte(body.len() - 1) == '\n' { body.len() - 1 } else { body.len() }
+    let end = expect_trim_cr_end(body, 0, raw_end)
+    if end == 0 { return false }
+    let trimmed = body[0..end]
+    let nl = body.find_byte_in(0, end, '\n')
+    let is_window_tail = if nl < end {
+        let rest_start = nl + 1
+        body.find_byte_in(rest_start, end, '\n') >= end
+            && body[rest_start..end].starts_with("first diff at byte ")
+            && body.byte(end - 1) == ')'
+    } else {
+        false
+    }
+    if trimmed.starts_with("\u{2026}\"") {
+        if nl >= end { return body.byte(end - 1) == '"' || expect_ends_with_len_tag(body, end) }
+        return is_window_tail
+    }
+    if !trimmed.starts_with("\"expect: ") { return false }
+    if is_window_tail || expect_ends_with_len_tag(body, end) { return true }
+    body.byte(end - 1) == '"' && trimmed.contains(" != \"expect: ")
+}
+
+priv fn expect_cap_diff_lines(patch: str, max_lines: u64) -> str {
+    let n = patch.len()
+    let end = if n > 0 && patch.byte(n - 1) == '\n' { n - 1 } else { n }
+    if end == 0 { return "" }
+    let lines: u64 = 0
+    let cut: u64 = end
+    let pos: u64 = 0
+    while pos <= end {
+        lines += 1
+        let nl = if pos < end { patch.find_byte_in(pos, end, '\n') } else { end }
+        if lines == max_lines { cut = nl }
+        if nl >= end { break }
+        pos = nl + 1
+    }
+    if lines <= max_lines {
+        patch[0..end].clone()
+    } else {
+        "${patch[0..cut]}\n... (${lines - max_lines} more diff line(s))"
+    }
+}
+
+priv fn expect_format_multiline_diff(loc: Option<(str, u64)>, got: str, want: str) -> Option<str> {
+    if got == want { return .None }
+    if !got.contains("\n") && !want.contains("\n") { return .None }
+    if want.len() > EXPECT_DIFF_MAX_INPUT_BYTES || got.len() > EXPECT_DIFF_MAX_INPUT_BYTES - want.len() {
+        return .None
+    }
+    let want_bytes: [u8] = want
+    let got_bytes: [u8] = got
+    let raw_patch = diff.format_unified(want_bytes, got_bytes, "expected", "actual", EXPECT_DIFF_CONTEXT)
+    if raw_patch.len() == 0 { return .None }
+    let patch = std.text.from_utf8_lossy(raw_patch.view_of())
+    let capped = expect_cap_diff_lines(patch, EXPECT_DIFF_MAX_LINES)
+    let header = match loc {
+        .Some((file, line)) => {
+            let safe_file = k2_sanitize_terminal_text(file.clone(), false)
+            "expect mismatch at ${safe_file}:${line}:"
+        }
+        .None => "expect mismatch:"
+    }
+    .Some(blood.format_fail_msg("${header}\n${capped}"))
+}
+
+/// If `detail` ends with an `assert_eq_str` failure immediately preceded by `EXPECT_LEAD` and a
+/// valid `BLOOD_EXPECT_V2` record for a multiline mismatch, strip markers from the prefix/header
+/// once and replace the comparison body with a compact unified line diff.
+priv fn expect_render_detail_diff(detail: str) -> Option<str> {
+    // Anchor on the last raw EXPECT_MARKER rather than the last assert header: native
+    // `@__blood_rt_write_err_escaped` keeps raw `\n` inside short operands (so a snapshot may
+    // contain a line starting with `blood failure: assert failed in `), while escaping `0x1e`.
+    let n = detail.len()
+    let mk_at = expect_find_last_sub(detail, blood.runner.EXPECT_MARKER) ?? return .None
+    let marker_start = expect_prev_line_start(detail, mk_at)
+    if marker_start == 0 { return .None }
+    let marker_end = detail.find_byte_in(mk_at, n, '\n')
+    if marker_end >= n { return .None }
+    let lead_end = marker_start - 1
+    let lead_start = expect_prev_line_start(detail, lead_end)
+    let lead_hi = expect_trim_cr_end(detail, lead_start, lead_end)
+    if !detail[lead_start..lead_hi].ends_with(blood.runner.EXPECT_LEAD) {
+        return .None
+    }
+    let fail_at = marker_end + 1
+    if fail_at + EXPECT_ASSERT_FAIL_IN.len() > n { return .None }
+    if !detail[fail_at..n].starts_with(EXPECT_ASSERT_FAIL_IN) { return .None }
+    let hdr_nl = detail.find_byte_in(fail_at + EXPECT_ASSERT_FAIL_IN.len(), n, '\n')
+    if hdr_nl >= n { return .None }
+    if !detail[fail_at..hdr_nl].contains("assert_eq_str") { return .None }
+    if !expect_is_assert_eq_body(detail[(hdr_nl + 1)..n]) { return .None }
+    let marker_hi = expect_trim_cr_end(detail, marker_start, marker_end)
+    let marker_line = detail[marker_start..marker_hi].clone()
+    let (loc, got, want): (Option<(str, u64)>, str, str) = if marker_line.starts_with(blood.runner.EXPECT_MARKER) {
+        let payload = marker_line[blood.runner.EXPECT_MARKER.len()..marker_line.len()].clone()
+        let .Ok((g, w)) = expect_parse_payload(payload) else { return .None }
+        (.None, g, w)
+    } else {
+        let .Record(rec) = expect_parse_stderr_line(marker_line) else { return .None }
+        (.Some((rec.file, rec.line)), rec.got, rec.want)
+    }
+    let rendered = expect_format_multiline_diff(loc, got, want) ?? return .None
+    let head = blood.runner.strip_expect_markers(detail[0..(hdr_nl + 1)].clone())
+    let tail = if detail.byte(n - 1) == '\n' { "\n" } else { "" }
+    .Some("${head}${rendered}${tail}")
+}
+
+/// Parse one line of stderr for
+/// `<file>:<line>: \x1eBLOOD_EXPECT_V2\x1f<got-len>\x1f<got-hex>\x1f<want-len>\x1f<want-hex>\x1e`.
 /// Allows a single optional trailing `\r` (from CRLF) and rejects anything after the closing `\x1e`.
 /// Splits backwards from the marker separator so file paths containing colons stay intact.
 pub fn expect_parse_stderr_line(raw_line: str) -> ExpectParseLine {
@@ -157,30 +373,9 @@ pub fn expect_parse_stderr_line(raw_line: str) -> ExpectParseLine {
         return ExpectParseLine.Malformed { why: "line number must be >= 1" }
     }
     let payload = line[(sep_at + EXPECT_MARKER_SEP.len())..line.len()]
-    if payload.len() == 0u64 || payload.byte(payload.len() - 1u64) != 0x1eu8 {
-        return ExpectParseLine.Malformed { why: "missing closing record delimiter (truncated or trailing output)" }
-    }
-    let inner = payload[0u64..(payload.len() - 1u64)]
-    let inner_len = inner.len()
-    let us_at = inner.find_byte_in(0u64, inner_len, 0x1fu8)
-    if us_at >= inner_len {
-        return ExpectParseLine.Malformed { why: "missing byte-length delimiter in expect payload" }
-    }
-    let len_str = inner[0u64..us_at]
-    let hex = inner[(us_at + 1u64)..inner_len]
-    if len_str.len() == 0u64 {
-        return ExpectParseLine.Malformed { why: "empty byte length in expect payload" }
-    }
-    let byte_len: u64 = try { std.num.parse_u64(len_str)? } catch {
-        std.Malformed { .. } | std.Overflow { .. } => return ExpectParseLine.Malformed { why: "malformed byte length `${len_str}`" }
-    }
-    let hex_len = hex.len()
-    if (hex_len % 2u64) != 0u64 || byte_len != hex_len / 2u64 {
-        return ExpectParseLine.Malformed { why: "expect payload length mismatch (declared ${byte_len} bytes, got ${hex_len} hex digits)" }
-    }
-    match expect_decode_hex_utf8(hex) {
-        Result.Ok(got) => ExpectParseLine.Record(ExpectRecord { file, line: line_no, got })
-        Result.Err(why) => ExpectParseLine.Malformed { why }
+    match expect_parse_payload(payload) {
+        .Ok((got, want)) => .Record(ExpectRecord { file, line: line_no, got, want })
+        .Err(why) => .Malformed { why }
     }
 }
 
@@ -276,43 +471,178 @@ pub fn expect_plan_records(records: Vec<ExpectRecord>, initial_warnings: Vec<str
     ExpectPlan { edits, warnings }
 }
 
+priv fn expect_push_escaped(mut out: str, s: str, quotes: QuoteEscape) {
+    let bytes: [u8] = s
+    let n = bytes.len
+    let run: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if b == '"' && quotes is .TripleRuns {
+            let qend = i + 1
+            while qend < n && bytes[qend] == '"' { qend += 1 }
+            if qend - i >= 3 {
+                if i > run { out.push(s[run..i]) }
+                for _ in i..qend { out.push("\\\"") }
+                run = qend
+            }
+            i = qend
+            continue
+        }
+        let esc: Option<str> = match b {
+            '\\' => .Some("\\\\")
+            '"' => .Some("\\\"")
+            '\n' => .Some("\\n")
+            '\r' => .Some("\\r")
+            '\t' => .Some("\\t")
+            0u8 => .Some("\\0")
+            '$' => .Some("$$$$")
+            _ => if b < 0x20u8 || b == 0x7fu8 {
+                let one: [u8; 1] = [b]
+                .Some("\\x${std.enc.hex_str(one)}")
+            } else {
+                .None
+            }
+        }
+        if esc is .Some(rep) {
+            if i > run { out.push(s[run..i]) }
+            out.push(rep)
+            run = i + 1
+        }
+        i += 1
+    }
+    if n > run { out.push(s[run..n]) }
+}
+
 /// Encode `s` as a valid plain Blood double-quoted string literal (`"..."`) matching
 /// `compiler/syntax/parse/string/scan.blood`: `\\`, `\"`, `\n`, `\r`, `\t`, `\0`, `$$` (Blood
 /// writes `$$` for a literal `$`, never `\$`), and `\xNN` for other ASCII control bytes.
 pub fn expect_escape_str(s: str) -> str {
-    let bytes: [u8] = s
-    let n = bytes.len
-    let out = std.text.with_capacity(n + 2u64)
+    let out = std.text.with_capacity(s.len() + 2)
     out.push("\"")
-    let run: u64 = 0u64
-    let i: u64 = 0u64
-    while i < n {
-        let b = bytes[i]
-        let esc: Option<str> = match b {
-            '\\' => Option.Some("\\\\")
-            '"' => Option.Some("\\\"")
-            '\n' => Option.Some("\\n")
-            '\r' => Option.Some("\\r")
-            '\t' => Option.Some("\\t")
-            0u8 => Option.Some("\\0")
-            '$' => Option.Some("$$$$")
-            _ => if b < 0x20u8 || b == 0x7fu8 {
-                let one: [u8; 1] = [b]
-                Option.Some("\\x${std.enc.hex_str(one)}")
-            } else {
-                Option.None
-            }
-        }
-        if esc is Option.Some(rep) {
-            if i > run { out.push(s[run..i]) }
-            out.push(rep)
-            run = i + 1u64
-        }
-        i += 1u64
-    }
-    if n > run { out.push(s[run..n]) }
+    expect_push_escaped(mut out, s, .All)
     out.push("\"")
     out
+}
+
+/// Encode `s` as a Blood `"""..."""` block string preserving the closer's `margin` and `eol`.
+/// Empty lines omit `margin` so no trailing whitespace is written; runs of three or more `"` are
+/// escaped as `\"` while single and double `"` stay verbatim.
+priv fn expect_format_block_str(s: str, margin: str, eol: str) -> str {
+    let n = s.len()
+    let out = std.text.with_capacity(n + margin.len() + 8)
+    out.push("\"\"\"")
+    out.push(eol)
+    if n > 0 {
+        let pos: u64 = 0
+        while pos <= n {
+            let nl = if pos < n { s.find_byte_in(pos, n, '\n') } else { n }
+            let seg_end = if nl < n { nl } else { n }
+            if seg_end > pos {
+                out.push(margin)
+                expect_push_escaped(mut out, s[pos..seg_end], .TripleRuns)
+            }
+            out.push(eol)
+            if nl >= n { break }
+            pos = nl + 1
+        }
+    }
+    out.push(margin)
+    out.push("\"\"\"")
+    out
+}
+
+/// Encode `s` as a Blood raw string (`r"..."`, `r#"..."#`, ...), preserving at least `min_hashes`
+/// and widening `#` count whenever `s` contains `"` followed by that many `#` bytes. Falls back to
+/// [[expect_escape_str]] when `s` contains ASCII control bytes other than `\n` and `\t` (such as
+/// NUL, `\r`, ESC, or DEL), which raw strings cannot escape.
+priv fn expect_format_raw_str(s: str, min_hashes: u64) -> str {
+    let bytes: [u8] = s
+    let n = bytes.len
+    let hashes = min_hashes
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if (b < 0x20u8 && b != '\n' && b != '\t') || b == 0x7fu8 {
+            return expect_escape_str(s)
+        }
+        if b == '"' {
+            let k: u64 = 0
+            while i + 1 + k < n && bytes[i + 1 + k] == '#' { k += 1 }
+            if k + 1 > hashes { hashes = k + 1 }
+            i = i + 1 + k
+            continue
+        }
+        i += 1
+    }
+    let fence = std.text.repeat("#", hashes)
+    "r${fence}\"${s}\"${fence}"
+}
+
+priv fn expect_decode_plain_literal(raw: str) -> Result<str, ExpectDecodeError> {
+    let frame = try { blood.string_frame(raw, 0)? } catch {
+        blood.Rejected { .. } => return .Err(.Invalid)
+    }
+    if frame.end != raw.len() { return .Err(.Invalid) }
+    let out = std.text.with_capacity(raw.len())
+    for p in frame.pieces {
+        match p {
+            .Raw { lo, hi } => out.push(raw[lo..hi])
+            .Scalar { value } => out.push(std.text.from_scalar(value))
+            .Name { .. } | .Expr { .. } => return .Err(.Interpolated)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn expect_classify_literal(raw: str, file: str, target_line: u64) -> Result<ExpectLitKind, str> {
+    let bytes: [u8] = raw
+    let n = bytes.len
+    let rq = blood.raw_string_quote(bytes, 0)
+    if rq != 0 {
+        let end = try { blood.raw_string_scan_end(bytes, 0)? } catch {
+            blood.Rejected { .. } => return .Err("invalid string literal on ${file}:${target_line}")
+        }
+        if end != n { return .Err("invalid string literal on ${file}:${target_line}") }
+        return .Ok(.Raw { hashes: rq - 1 })
+    }
+    if n < 2 || bytes[0] != '"' || bytes[n - 1] != '"' {
+        return .Err("`content` argument on ${file}:${target_line} is not a string literal")
+    }
+    if n >= 3 && bytes[1] == '"' && bytes[2] == '"' {
+        match expect_decode_plain_literal(raw) {
+            .Ok(_) => ()
+            .Err(.Invalid) => return .Err("invalid string literal on ${file}:${target_line}")
+            .Err(.Interpolated) => return .Err("cannot update interpolated string literal on ${file}:${target_line}")
+        }
+        let open: u64 = 3
+        while open < n && (bytes[open] == ' ' || bytes[open] == '\t') { open += 1 }
+        let eol = if open + 1 < n && bytes[open] == '\r' && bytes[open + 1] == '\n' { "\r\n" } else { "\n" }
+        let close = n - 3
+        let m = close
+        while m > 0 && bytes[m - 1] != '\n' && bytes[m - 1] != '\r' { m -= 1 }
+        return .Ok(.Block { margin: raw[m..close].clone(), eol })
+    }
+    let plain = try { blood.string_ordinary_no_holes(raw, bytes)? } catch {
+        blood.Rejected { .. } => return .Err("invalid string literal on ${file}:${target_line}")
+    }
+    if !plain {
+        return .Err("cannot update interpolated string literal on ${file}:${target_line}")
+    }
+    .Ok(.Plain)
+}
+
+priv fn expect_format_literal(kind: ExpectLitKind, got: str) -> Result<str, str> {
+    let rep = match kind {
+        .Plain => expect_escape_str(got)
+        .Block { margin, eol } => expect_format_block_str(got, margin, eol)
+        .Raw { hashes } => expect_format_raw_str(got, hashes)
+    }
+    if expect_decode_plain_literal(rep) is .Ok(decoded) && decoded == got {
+        .Ok(rep)
+    } else {
+        .Err("encoded string literal did not round-trip cleanly")
+    }
 }
 
 /// Resolve `raw_file` to a normalized checkout-relative path strictly inside `root`.
@@ -387,9 +717,9 @@ priv fn expect_prev_is_fn(tokens: [blood.LexToken], idx: u64) -> bool {
     false
 }
 
-/// Locate the single plain double-quoted `content` string literal span for the unique
-/// `expect(...)` call starting on `target_line` (1-based).
-priv fn expect_find_content_span(tokens: [blood.LexToken], starts: [u64], file: str, target_line: u64) -> Result<(u64, u64), str> {
+/// Locate the single non-interpolated `content` string literal (plain, block `"""`, or raw
+/// `r#*"..."#*`) for the unique `expect(...)` call starting on `target_line` (1-based).
+priv fn expect_find_content_lit(tokens: [blood.LexToken], starts: [u64], file: str, target_line: u64) -> Result<ExpectContentLit, str> {
     let lparen_hits: Vec<u64> = []
     let i: u64 = 0u64
     while i < tokens.len {
@@ -475,26 +805,16 @@ priv fn expect_find_content_span(tokens: [blood.LexToken], starts: [u64], file: 
     if !(lit.kind is blood.Tok.Quoted) {
         return Result.Err("`content` argument on ${file}:${target_line} is not a string literal")
     }
-    let raw = lit.text
-    let bytes: [u8] = raw
-    if bytes.len < 2u64 || bytes[0u64] != '"' || bytes[bytes.len - 1u64] != '"' {
-        return Result.Err("`content` argument on ${file}:${target_line} is not a plain double-quoted string literal")
-    }
-    if bytes.len >= 3u64 && bytes[1u64] == '"' && bytes[2u64] == '"' {
-        return Result.Err("cannot update block string literal on ${file}:${target_line}")
-    }
-    let plain = try { blood.string_ordinary_no_holes(raw, bytes)? } catch {
-        blood.Rejected { .. } => return Result.Err("invalid string literal on ${file}:${target_line}")
-    }
-    if !plain {
-        return Result.Err("cannot update interpolated string literal on ${file}:${target_line}")
+    let kind = match expect_classify_literal(lit.text, file, target_line) {
+        .Ok(k) => k
+        .Err(why) => return .Err(why)
     }
     let lo = lit.span.lo.to_u64()
     let hi = lit.span.hi.to_u64()
     if hi < lo {
         return Result.Err("invalid string literal span on ${file}:${target_line}")
     }
-    Result.Ok((lo, hi))
+    .Ok(ExpectContentLit { lo, hi, kind })
 }
 
 /// Apply all planned `edits` for a single file `file` (whose edits should already be sorted by
@@ -513,15 +833,18 @@ pub fn expect_rewrite_source(file: str, src: str, edits: Vec<ExpectRecord>) -> E
     let spans: Vec<ExpectSpanEdit> = []
     let src_len = src.len()
     for ed in edits {
-        match expect_find_content_span(tokens.view_of(), starts.view_of(), file, ed.line) {
-            Result.Ok((lo, hi)) => {
-                if hi > src_len || lo > hi {
+        match expect_find_content_lit(tokens.view_of(), starts.view_of(), file, ed.line) {
+            .Ok(lit) => {
+                if lit.hi > src_len || lit.lo > lit.hi {
                     warnings.push("expect update skipped ${file}:${ed.line}: span out of bounds")
                 } else {
-                    spans.push(ExpectSpanEdit { lo, hi, replacement: expect_escape_str(ed.got) })
+                    match expect_format_literal(lit.kind, ed.got) {
+                        .Ok(replacement) => spans.push(ExpectSpanEdit { lo: lit.lo, hi: lit.hi, replacement })
+                        .Err(why) => warnings.push("expect update skipped ${file}:${ed.line}: ${why}")
+                    }
                 }
             }
-            Result.Err(why) => warnings.push("expect update skipped: ${why}")
+            .Err(why) => warnings.push("expect update skipped: ${why}")
         }
     }
     if spans.len() == 0u64 { return ExpectRewrite { text: src.clone(), updated: 0u64, warnings } }
@@ -631,7 +954,7 @@ pub fn expect_harvest_receipt(root: str, receipt: K2Receipt, show_output: bool) 
                 let choice_malformed = scan.malformed.len()
                 for rec in scan.records {
                     match expect_resolve_rel(root, rec.file) {
-                        Result.Ok(rel) => out.records.push(ExpectRecord { file: rel, line: rec.line, got: rec.got.clone() })
+                        Result.Ok(rel) => out.records.push(ExpectRecord { file: rel, line: rec.line, got: rec.got.clone(), want: rec.want.clone() })
                         Result.Err(why) => out.warnings.push("expect update skipped ${rec.file}:${rec.line}: ${why}")
                     }
                     choice_markers += 1u64
