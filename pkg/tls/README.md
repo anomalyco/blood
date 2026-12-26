@@ -16,7 +16,7 @@ service).
 
 Both roles support all three RFC 8446 §B.4 suites, X25519/P-256, at most one HelloRetryRequest and
 ALPN. The server selects an SNI identity with optional fallback and signs CertificateVerify with
-Ed25519, ECDSA P-256/P-384 (RFC 6979), or RSA-PSS (`rsa_pss_rsae_sha256/384/512`) for
+Ed25519, ECDSA P-256/P-384 (RFC 6979), or RSA-PSS (`rsa_pss_rsae_*` and `rsa_pss_pss_*`) for
 2048–4096-bit two-prime keys. RSA-PSS signing is blinded and post-checked (a failed post-check wipes the candidate signature before returning `BadSignature`); signing failures (blinding
 exhaustion, failed `r * r^-1 == 1 mod n`, malformed packed RSA keys, mismatched key/scheme pairs)
 fail `BadSignature` rather than trapping, and in a server handshake fail `Rule.InternalError`
@@ -25,11 +25,11 @@ fail `BadSignature` rather than trapping, and in a server handshake fail `Rule.I
 
 `ServerIdentity.from_pem` loads a leaf-first chain (up to 8 certificates) and an unencrypted
 key: PKCS#8 (Ed25519, P-256/P-384, two-prime RSA), SEC1 (P-256/P-384), or PKCS#1 (two-prime RSA); encrypted keys are rejected. It
-checks links, CA/usage constraints, RSA CRT relations and key correspondence. `ServerKey` is a public type with private fields wrapped behind linear `WipeGuard` (cleared via `wipe`); RSA needs an `rsaEncryption` leaf key.
+checks links, CA/usage constraints, RSA CRT relations and key correspondence. `ServerKey` is a public type with private fields wrapped behind linear `WipeGuard` (cleared via `wipe`). RSA private material binds to the leaf's RSAE or PSS form; explicit id-RSASSA-PSS parameters pin the permitted signing hash.
 The client checks chain, trust store, time and SAN DNS/IP; common names never establish identity.
 
 TLS 1.3 only; NewSessionTicket is parsed and discarded. No resumption, 0-RTT, client certificate
-authentication, `rsa_pss_pss_*` leaf signing or OCSP/CRL checking.
+authentication or OCSP/CRL checking.
 
 ## Using it
 
