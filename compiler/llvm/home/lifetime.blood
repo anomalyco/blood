@@ -20,11 +20,6 @@ priv fn bump_pred(mut preds: buf<u8>, target: u32, nb: u64) -> bool {
     true
 }
 
-/// Groups blocks joined by unconditional single-predecessor `Jump` edges (such as
-/// `@inline` `block_expand` splits) into straight-line chains, storing each block's
-/// chain head and cumulative instruction offset so out-of-order block indices still
-/// compare in execution order. Entry block 0 stays a head; non-dense block ids,
-/// out-of-range targets, and isolated unreachable cycles stay single-block.
 /// Saturating (0/1/2) incoming-edge count per block, or `.None` when block ids are
 /// non-dense or any terminator names an out-of-range block.
 priv fn block_preds(f: BirFunction) -> Option<buf<u8>> {
@@ -47,6 +42,11 @@ priv fn block_preds(f: BirFunction) -> Option<buf<u8>> {
     .Some(preds)
 }
 
+/// Groups blocks joined by unconditional single-predecessor `Jump` edges (such as
+/// `@inline` `block_expand` splits) into straight-line chains, storing each block's
+/// chain head and cumulative instruction offset so out-of-order block indices still
+/// compare in execution order. Entry block 0 stays a head; non-dense block ids,
+/// out-of-range targets, and isolated unreachable cycles stay single-block.
 priv fn linear_chains(f: BirFunction) -> BlockChains {
     let nb = f.blocks.len()
     if nb <= 1 { return single_block_chains(nb) }
@@ -205,6 +205,9 @@ priv fn scratch_call_windows(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec
 
 priv const SRET_MAX_ARMS: u64 = 32
 
+@derive(Copy)
+priv enum SretState { DefOnly, WithArms, Rejected }
+
 priv struct SretCand {
     priv reg: u32
     priv b_def: u64
@@ -213,8 +216,16 @@ priv struct SretCand {
     priv bytes: u64
     priv arms: Vec<u64>
     priv arm_last: Vec<u64>
-    priv any_arm: bool
-    priv ok: bool
+    priv state: SretState
+}
+
+priv fn sret_active_cand(cands: Vec<SretCand>, cand_of: buf<u32>, r: u32) -> Option<u64> {
+    let ru = r.to_u64()
+    if ru >= cand_of.len() { return .None }
+    let ci = cand_of.get(ru)
+    if ci == std.u32.MAX { return .None }
+    let cu = ci.to_u64()
+    if cands[cu].state is .Rejected { .None } else { .Some(cu) }
 }
 
 priv fn sret_arm_ok(target: u32, b_def: u64, preds: buf<u8>) -> bool {
@@ -253,14 +264,14 @@ priv fn sret_find_arm(arms: Vec<u64>, b: u64) -> Option<u64> {
 }
 
 priv fn sret_note_touch(mut cand: SretCand, b: u64, k: u64) {
-    if !cand.ok { return }
+    if cand.state is .Rejected { return }
     if b == cand.b_def {
-        if k <= cand.k_def { cand.ok = false; return }
+        if k <= cand.k_def { cand.state = .Rejected; return }
         if k > cand.def_last { cand.def_last = k }
         return
     }
-    let .Some(ai) = sret_find_arm(cand.arms, b) else { cand.ok = false; return }
-    cand.any_arm = true
+    let .Some(ai) = sret_find_arm(cand.arms, b) else { cand.state = .Rejected; return }
+    cand.state = .WithArms
     let cur = cand.arm_last[ai]
     if cur == std.u64.MAX || k > cur { cand.arm_last[ai] = k }
 }
@@ -280,17 +291,67 @@ priv fn local_sret_own_ok(homes: FrameHomes, own: Option<OwnershipOp>, r: u32) -
     }
 }
 
-/// Whether `op` (with optional solved `own`) reads `%areg_r` solely by value or
-/// `nocapture` call without letting any pointer into `%areg_r` outlive the instruction.
-priv fn local_sret_use_ok(m: BirModule, mut memo: AbiMemo, homes: FrameHomes, op: BirOp, own: Option<OwnershipOp>, r: u32) -> bool {
+/// Whether a non-`Call` `op` (with optional solved `own`) reads `%areg_r` solely by value
+/// without letting any pointer into `%areg_r` outlive the instruction. Direct `Call` with
+/// `own is .None` is handled in one `O(args.len())` pass by [[sret_note_call_args]].
+priv fn local_sret_use_ok(homes: FrameHomes, op: BirOp, own: Option<OwnershipOp>, r: u32) -> bool {
     if own is .Some { return local_sret_own_ok(homes, own, r) }
     match op {
-        .ExtractEnumTag { .. } | .MakeStruct { .. } | .MakeTuple { .. } | .MakeEnum { .. } | .Copy { .. } => true
+        .ExtractEnumTag { .. } | .MakeStruct { .. } | .MakeTuple { .. } | .MakeEnum { .. } => true
         .ExtractEnumField { dst, .. } | .ExtractField { dst, .. } =>
             dst.to_u64() < homes.regs.len() && !(homes.regs[dst.to_u64()] is .InlinePlace { .. })
         .StorePlace { place, src } => src == r && sret_store_root_ok(homes, place)
-        .Call { callee, args, .. } => call_reg_nocapture(m, mut memo, callee, args, r)
         _ => false
+    }
+}
+
+/// Check a direct `BirOp.Call` (with `ownership: .None`) in `O(args.len())`, fetching
+/// `callee_abi` lazily at most once on the first active `ByValue` candidate so a call
+/// taking `A` `sret` arguments never clones `FnAbi` or rescans `args` per argument.
+priv fn sret_note_call_args(
+    mut cands: Vec<SretCand>,
+    mut memo: AbiMemo,
+    mut sc_reads: Vec<u32>,
+    m: BirModule,
+    cand_of: buf<u32>,
+    callee: u32,
+    args: Vec<BirCallArg>,
+    b: u64,
+    k: u64,
+) {
+    let first_val = args.len()
+    for i in 0..args.len() {
+        match args[i] {
+            .ByValue { reg, .. } => {
+                if first_val == args.len() && sret_active_cand(cands, cand_of, reg) is .Some {
+                    first_val = i
+                }
+            }
+            .ByPlace { place, .. } => {
+                if place.projections.len() == 0 { continue }
+                sc_reads.clear()
+                BirIds.push_reads(place, mut sc_reads)
+                for r in sc_reads {
+                    if sret_active_cand(cands, cand_of, r) is .Some(cu) { cands[cu].state = .Rejected }
+                }
+            }
+        }
+    }
+    if first_val == args.len() { return }
+    let .Some(row) = fn_row(memo.functions, callee) else {
+        for i in first_val..args.len() {
+            if args[i] is .ByValue { reg, .. } && sret_active_cand(cands, cand_of, reg) is .Some(cu) {
+                cands[cu].state = .Rejected
+            }
+        }
+        return
+    }
+    let abi: FnAbi = callee_abi(m, mut memo, callee, m.functions[row].function)
+    for i in first_val..args.len() {
+        let .ByValue { reg, .. } = args[i] else { continue }
+        let .Some(cu) = sret_active_cand(cands, cand_of, reg) else { continue }
+        if escape_at(abi, i) is PtrEscape.Cannot { sret_note_touch(mut cands[cu], b, k) }
+        else { cands[cu].state = .Rejected }
     }
 }
 
@@ -327,67 +388,55 @@ priv fn push_scratch_sret_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: 
         }
         let arm_last = Vec.filled(arms.len(), std.u64.MAX)
         cand_of.set(r, cands.len().to_u32())
-        cands.push(SretCand { reg: r.to_u32(), b_def, k_def, def_last: k_def, bytes, arms, arm_last, any_arm: false, ok: true })
+        cands.push(SretCand { reg: r.to_u32(), b_def, k_def, def_last: k_def, bytes, arms, arm_last, state: .DefOnly })
     }
     if cands.len() == 0 { return }
-    let sc_defs: Vec<u32> = []
     let sc_reads: Vec<u32> = []
-    let sc_slots: Vec<u32> = []
     for b in 0..nb {
         let bstart = lf.start.get(b)
         let bo = c.ownership.blocks[b]
         for r in bo.dead_on_entry {
-            let ru = r.to_u64()
-            if ru >= nr { continue }
-            let ci = cand_of.get(ru)
-            if ci == std.u32.MAX { continue }
-            let cu = ci.to_u64()
-            if sret_find_arm(cands[cu].arms, b) is .Some { cands[cu].any_arm = true }
-            else { cands[cu].ok = false }
+            if sret_active_cand(cands, cand_of, r) is .Some(cu) {
+                cands[cu].state = if sret_find_arm(cands[cu].arms, b) is .Some { .WithArms } else { .Rejected }
+            }
         }
         let ni = f.blocks[b].insts.len()
         for j in 0..ni {
             let k = bstart + j
             let io = bo.insts[j]
             for r in io.dead_uses {
-                let ru = r.to_u64()
-                if ru < nr && cand_of.get(ru) != std.u32.MAX {
-                    sret_note_touch(mut cands[cand_of.get(ru).to_u64()], b, k)
+                if sret_active_cand(cands, cand_of, r) is .Some(cu) {
+                    sret_note_touch(mut cands[cu], b, k)
                 }
             }
-            if io.unused_def is .Some(r) && r.to_u64() < nr && cand_of.get(r.to_u64()) != std.u32.MAX {
-                let cu = cand_of.get(r.to_u64()).to_u64()
-                if b != cands[cu].b_def || k != cands[cu].k_def { cands[cu].ok = false }
+            if io.unused_def is .Some(r) && sret_active_cand(cands, cand_of, r) is .Some(cu) {
+                if b != cands[cu].b_def || k != cands[cu].k_def { cands[cu].state = .Rejected }
             }
             let iown = f.blocks[b].insts[j].ownership
-            sc_defs.clear(); sc_reads.clear(); sc_slots.clear()
-            home_push_operands(ops[k], mut sc_defs, mut sc_reads, mut sc_slots)
-            for r in sc_reads {
-                let ru = r.to_u64()
-                if ru >= nr { continue }
-                let ci = cand_of.get(ru)
-                if ci == std.u32.MAX { continue }
-                let cu = ci.to_u64()
-                if !cands[cu].ok { continue }
-                if !local_sret_use_ok(m, mut memo, homes, ops[k], iown, r) { cands[cu].ok = false }
-                else { sret_note_touch(mut cands[cu], b, k) }
-            }
-            if own_read_reg(iown) is .Some(r) && r.to_u64() < nr && cand_of.get(r.to_u64()) != std.u32.MAX {
-                let cu = cand_of.get(r.to_u64()).to_u64()
-                if cands[cu].ok {
-                    if !local_sret_own_ok(homes, iown, r) { cands[cu].ok = false }
+            if iown is .None && ops[k] is .Call { callee, args, .. } {
+                sret_note_call_args(mut cands, mut memo, mut sc_reads, m, cand_of, callee, args, b, k)
+            } else {
+                sc_reads.clear()
+                BirIds.push_reads(ops[k], mut sc_reads)
+                for r in sc_reads {
+                    let .Some(cu) = sret_active_cand(cands, cand_of, r) else { continue }
+                    if !local_sret_use_ok(homes, ops[k], iown, r) { cands[cu].state = .Rejected }
                     else { sret_note_touch(mut cands[cu], b, k) }
                 }
             }
+            if own_read_reg(iown) is .Some(r) && sret_active_cand(cands, cand_of, r) is .Some(cu) {
+                if !local_sret_own_ok(homes, iown, r) { cands[cu].state = .Rejected }
+                else { sret_note_touch(mut cands[cu], b, k) }
+            }
         }
-        if term_read(f.blocks[b].term) is .Some(r) && r.to_u64() < nr && cand_of.get(r.to_u64()) != std.u32.MAX {
-            cands[cand_of.get(r.to_u64()).to_u64()].ok = false
+        if term_read(f.blocks[b].term) is .Some(r) && sret_active_cand(cands, cand_of, r) is .Some(cu) {
+            cands[cu].state = .Rejected
         }
     }
     for cand in cands {
-        if !cand.ok { continue }
+        if cand.state is .Rejected { continue }
         let target = LifetimeTarget.Reg { id: cand.reg }
-        if !cand.any_arm {
+        if cand.state is .DefOnly {
             marks.push(LifetimeMark { inst: cand.k_def, edge: .Start, target, bytes: cand.bytes })
             marks.push(LifetimeMark { inst: cand.def_last, edge: .End, target, bytes: cand.bytes })
             continue
