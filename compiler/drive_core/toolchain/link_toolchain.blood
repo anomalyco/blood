@@ -293,7 +293,7 @@ priv enum VersionedClangProbe {
 }
 
 /// Outcome of scanning a single `PATH` directory for `clang-NN`; `FdExhausted` flags `EMFILE` /
-/// `ENFILE` during a parallel `list_dir` sweep so the caller retries that directory serially after
+/// `ENFILE` during a parallel directory sweep so the caller retries that directory serially after
 /// worker descriptors are released.
 @derive(Copy)
 priv enum DirClangScan {
@@ -301,23 +301,45 @@ priv enum DirClangScan {
     FdExhausted
 }
 
-/// Scan `dir` for the highest executable `clang-NN` major version under `probe`, returning
-/// `Major { ver: 0 }` when absent and `FdExhausted` on `EMFILE` / `ENFILE` so parallel callers can
-/// retry serially.
-priv fn path_dir_newest_clang(dir: str, probe: VersionedClangProbe) -> DirClangScan needs { std.os.Libc } {
-    let entries: Vec<std.sys.DirEntry> = match (try std.os.list_dir(dir)) {
-        .Ok(es) => es
+/// Scratch chunk size for streaming `PATH` directory scans with `std.os.DirCursor`.
+priv const CLANG_DIR_SCAN_CHUNK: u64 = 32768
+
+/// Stream `dir` with `std.os.DirCursor` into caller-owned `buf` for the highest executable
+/// `clang-NN` major version strictly above `floor` under `probe`, avoiding per-entry `str`
+/// allocations and `DT_UNKNOWN` stats. Returns `Major { ver: 0 }` when absent (or on non-fd
+/// errors) and `FdExhausted` on `EMFILE` / `ENFILE` so parallel callers can retry serially.
+priv fn path_dir_newest_clang_in(
+    dir: str,
+    probe: VersionedClangProbe,
+    mut buf: std.bytes.Bytes,
+    floor: u64,
+) -> DirClangScan needs { std.os.Libc } {
+    let opened = try std.os.DirFd.open_dir(dir)
+    let dir_fd: std.os.DirFd = match move opened {
+        .Ok(fd) => fd
         .Err(std.os.Errno { code }) => {
             if code == std.os.EMFILE || code == std.os.ENFILE { return .FdExhausted }
             return .Major { ver: 0 }
         }
     }
-    let best = 0u64
-    for e in entries {
-        let major = match probe {
-            .WinPathext { .. } => clang_major_from_stem(win_native_basename_stem(e.name)) ?? 0
-            .Direct { .. } => clang_major(e.name) ?? 0
+    defer std.os.DirFd.close_quiet(move dir_fd)
+    let suffix_mode: ClangMajorSuffix = match probe {
+        .WinPathext { .. } => .ExeOrCom
+        .Direct { .. } => .ExeOnly
+    }
+    let cur = std.os.DirCursor.new()
+    let best = floor
+    loop {
+        let dent = match (try cur.next(dir_fd, mut buf, CLANG_DIR_SCAN_CHUNK)) {
+            .Ok(.Some(d)) => d
+            .Ok(.None) => break
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.EMFILE || code == std.os.ENFILE { return .FdExhausted }
+                return .Major { ver: 0 }
+            }
         }
+        let name = buf.view_of()[dent.name_off..(dent.name_off + dent.name_len)]
+        let major = clang_major_bytes(name, suffix_mode) ?? 0
         if major <= best { continue }
         let ok = match probe {
             .WinPathext { pathext } => {
@@ -330,26 +352,58 @@ priv fn path_dir_newest_clang(dir: str, probe: VersionedClangProbe) -> DirClangS
         }
         if ok { best = major }
     }
-    .Major { ver: best }
+    .Major { ver: if best > floor { best } else { 0 } }
+}
+
+priv fn path_dir_newest_clang(dir: str, probe: VersionedClangProbe) -> DirClangScan needs { std.os.Libc } {
+    let buf = std.bytes.Bytes.new()
+    path_dir_newest_clang_in(dir, probe, mut buf, 0)
+}
+
+/// Drop duplicate POSIX `PATH` directories that resolve to the same `(dev, ino)` (such as
+/// merged-`/usr` `/bin` and `/usr/bin`), preserving order and keeping entries whose `stat` fails
+/// or reports `ino == 0`.
+priv fn path_dedup_dir_inodes(move dirs: Vec<str>) -> Vec<str> needs { std.os.Libc } {
+    if std.os.target() is .Windows || dirs.len() <= 1 { return dirs }
+    let out: Vec<str> = Vec.with_capacity(dirs.len())
+    let seen = Set.new<(u64, u64)>()
+    for d in move dirs {
+        if d != "" && (try std.os.stat_bytes(d)).ok() is .Some(st) {
+            let ino = std.sys.stat_ino(st)
+            if ino != 0 && !seen.insert((std.sys.stat_dev(st), ino)) { continue }
+        }
+        out.push(move d)
+    }
+    out
 }
 
 /// Highest `NN` for an executable `clang-NN` across `dirs`. Shared by [[cc_wasm_windows_for]]
 /// (using trusted [[host_tool_win_path_dirs]] and `PATHEXT`) and [[newest_versioned_clang_for]].
-/// Deduplicates `dirs`, dispatches via [[path_map_dirs]], and retries `EMFILE`/`ENFILE` hits
-/// serially after joining.
+/// Deduplicates `dirs` by spelling and POSIX `(dev, ino)`, reuses one scratch buffer below
+/// [[PATH_PAR_MIN_DIRS]], otherwise dispatches via [[path_map_dirs]] and retries `EMFILE`/`ENFILE`
+/// hits serially after joining.
 priv fn highest_versioned_clang_in_dirs(
     move dirs: Vec<str>,
     probe: VersionedClangProbe,
 ) -> u64 needs { std.os.Libc } {
-    let unique = path_unique_dirs(move dirs)
-    let parallel = unique.len() >= PATH_PAR_MIN_DIRS
-    let scans = path_map_dirs(unique.view_of(), { d => path_dir_newest_clang(d, probe) })
+    let unique = path_dedup_dir_inodes(path_unique_dirs(move dirs))
     let best = 0u64
+    if unique.len() < PATH_PAR_MIN_DIRS {
+        let buf = std.bytes.Bytes.new()
+        for d in unique {
+            if path_dir_newest_clang_in(d, probe, mut buf, best) is .Major { ver } && ver > best {
+                best = ver
+            }
+        }
+        return best
+    }
+    let scans = path_map_dirs(unique.view_of(), { d => path_dir_newest_clang(d, probe) })
+    let retry_buf = std.bytes.Bytes.new()
     for i in 0..scans.len() {
         match scans[i] {
             .Major { ver } => if ver > best { best = ver }
-            .FdExhausted => if parallel {
-                if path_dir_newest_clang(unique[i], probe) is .Major { ver } && ver > best {
+            .FdExhausted => {
+                if path_dir_newest_clang_in(unique[i], probe, mut retry_buf, best) is .Major { ver } && ver > best {
                     best = ver
                 }
             }
@@ -525,20 +579,49 @@ pub fn newest_versioned_clang(path: str) -> Option<str> needs { std.os.Libc } {
     newest_versioned_clang_for(path, host_path_style())
 }
 
+/// Optional trailing executable suffix stripped once by [[clang_major_bytes]].
+@derive(Copy)
+priv enum ClangMajorSuffix {
+    ExeOnly
+    ExeOrCom
+}
+
+/// `NN` when `name[start..end]` is one or more ASCII decimal digits fitting in `u64`.
+priv fn clang_major_digits(name: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end { return .None }
+    let digits = name[start..end]
+    let at = 0u64
+    let ver = try { std.bytes.parse_u64(digits, 10, mut at)? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if at == digits.len() { .Some(ver) } else { .None }
+}
+
+/// Zero-allocation [[clang_major]] over raw directory-entry bytes, stripping at most one ASCII
+/// case-insensitive suffix allowed by `suffix`.
+priv fn clang_major_bytes(name: [u8], suffix: ClangMajorSuffix) -> Option<u64> {
+    if name.len() < 7 || std.text.ascii_lower(name[0]) != 'c' { return .None }
+    if !std.bytes.eq_ignore_ascii_case(name, 0, 6, "clang-") { return .None }
+    let end = name.len()
+    if end >= 11 && (std.bytes.eq_ignore_ascii_case(name, end - 4, end, ".exe")
+        || (suffix is .ExeOrCom && std.bytes.eq_ignore_ascii_case(name, end - 4, end, ".com")))
+    {
+        end = end - 4
+    }
+    clang_major_digits(name, 6, end)
+}
+
 /// `NN` when already-lowercased, already-stripped `stem` is `clang-` followed by ASCII digits only.
 priv fn clang_major_from_stem(stem: str) -> Option<u64> {
-    if !stem.starts_with("clang-") || stem.len() == 6 { return .None }
-    for i in 6..stem.len() {
-        let c = stem.byte(i)
-        if c < '0' || c > '9' { return .None }
-    }
-    try { .Some(std.num.parse_u64(stem[6..stem.len()])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+    if !stem.starts_with("clang-") { return .None }
+    clang_major_digits(stem, 6, stem.len())
 }
 
 /// `NN` when `name` is `clang-` and decimal digits only (allowing optional `.exe` suffix):
 /// `clang-cl-23`, `clang-cpp-18` and `clang-format-21` are not the compiler.
 pub fn clang_major(name: str) -> Option<u64> {
-    clang_major_from_stem(ascii_lower(strip_exe_suffix(name)))
+    clang_major_bytes(name, .ExeOnly)
 }
 
 /// Parse the major version number from `clang --version` output (e.g.
