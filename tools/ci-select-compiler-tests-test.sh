@@ -2052,6 +2052,98 @@ compiler/eval/interp_edges_tests.blood
 compiler/eval/interp_test_tests.blood
 compiler/eval/interp_tests.blood
 EOF
+put_file r39 pkg/ui/app/guide_tests.blood 'pub fn main() -> u8 { 0 }'
+put_file r39 pkg/ui/terminal/workspace_tests.blood 'test "w" {}'
+commit_all r39 add-guide
+put_file r39 pkg/ui/app/guide_tests.blood 'pub fn main() -> u8 { 1 }'
+put_file r39 pkg/ui/terminal/workspace_tests.blood 'test "w" { assert true }'
+commit_all r39 edit-guide-and-workspace
+check_select r39 "compile-only pkg/ui/app/guide_tests.blood is excluded alongside workspace_tests" HEAD~1 HEAD 0 <<'EOF'
+pkg/ui/terminal/workspace_tests.blood
+EOF
+put_file r39 pkg/ui/app/guide_tests.blood 'pub fn main() -> u8 { 2 }'
+commit_all r39 edit-guide-only
+check_select r39 "compile-only pkg/ui/app/guide_tests.blood alone selects nothing" HEAD~1 HEAD 0 <<'EOF'
+EOF
+put_file r39 compiler/syntax/parse_repo_support_tests.blood 'pub fn helper() -> u32 { 1 }'
+put_file r39 compiler/syntax/parse_repo_tests.blood 'test "p" { assert helper() == 1 }'
+put_file r39 compiler/syntax/foo.blood 'fn foo() -> u32 { 1 }'
+put_file r39 compiler/syntax/foo_tests.blood 'test "f" {}'
+commit_all r39 add-helper-caller
+put_file r39 compiler/syntax/parse_repo_support_tests.blood 'pub fn helper() -> u32 { 2 }'
+put_file r39 compiler/syntax/parse_repo_tests.blood 'test "p" { assert helper() == 2 }'
+put_file r39 compiler/syntax/foo.blood 'fn foo() -> u32 { 2 }'
+commit_all r39 edit-helper-caller-and-src
+(cd "$tmp/r39/compiler" && "$test_sh" "$script" --direct-out ../direct.out HEAD~1 HEAD) > "$tmp/r39.all"
+if [ "$(cat "$tmp/r39/direct.out")" = "$(printf '%s\n%s' compiler/syntax/parse_repo_support_tests.blood compiler/syntax/parse_repo_tests.blood)" ] && \
+   [ "$(comm -23 "$tmp/r39.all" "$tmp/r39/direct.out")" = "compiler/syntax/foo_tests.blood" ]; then
+  printf 'ok   --direct-out separates directly edited helper+caller from inferred sibling\n'
+  pass=$((pass + 1))
+else
+  printf 'FAIL: --direct-out mismatch (all=[%s] direct=[%s])\n' "$(cat "$tmp/r39.all")" "$(cat "$tmp/r39/direct.out")" >&2
+  fail=$((fail + 1))
+fi
+rm -f "$tmp/r39/direct.out"
+_do_rc=0
+(cd "$tmp/r39" && "$test_sh" "$script" --direct-out "" HEAD~1 HEAD) >/dev/null 2>&1 || _do_rc=$?
+if [ "$_do_rc" -eq 2 ]; then
+  printf 'ok   --direct-out rejects empty path\n'
+  pass=$((pass + 1))
+else
+  printf 'FAIL: --direct-out empty path exited %s (want 2)\n' "$_do_rc" >&2
+  fail=$((fail + 1))
+fi
+put_file r39 compiler/drive/stage_sneaky_tests.blood 'test "s" { let _ = drive_stage_std("d")? }'
+commit_all r39 add-stage-sneaky
+check_select r39 "host manifest: undeclared drive_stage_std caller exits 2" HEAD~1 HEAD 2 <<'EOF'
+EOF
+# Declaration-free helper pkg/tls/ecdsa_rcb_tests.blood is omitted from inferred
+# expansion (so it cannot land alone in a scrubbed crypto shard), yet stays in
+# --direct-out when directly edited alongside an unedited inferred caller.
+init_repo r39b
+put_file r39b tools/ci-host-test-inputs.tsv "$(cat "$repo/tools/ci-host-test-inputs.tsv")"
+put_file r39b pkg/tls/ecdsa_rcb_tests.blood 'priv fn ec_helper() -> u32 { 1 }'
+put_file r39b pkg/tls/p256_tests.blood 'test "p" {}'
+put_file r39b pkg/tls/x509_tests.blood 'test "x" {}'
+put_file r39b std/hash.blood 'fn h() -> u32 { 1 }'
+put_file r39b compiler/drive/dbg_release_tests.blood 'test "d" {}'
+put_file r39b compiler/drive_core/toolchain/android_cdylib_e2e_tests.blood 'test "a" {}'
+put_file r39b compiler/drive_core/toolchain/objc_cdylib_mutex_tests.blood 'test "o" {}'
+commit_all r39b base
+put_file r39b pkg/tls/x509_tests.blood 'test "x" { assert true }'
+commit_all r39b edit-tls-sibling
+(cd "$tmp/r39b" && "$test_sh" "$script" --direct-out "$tmp/r39b.dir" HEAD~1 HEAD) > "$tmp/r39b.all" 2>/dev/null
+if [ "$(comm -23 "$tmp/r39b.all" "$tmp/r39b.dir")" = "pkg/tls/p256_tests.blood" ] && \
+   [ "$(cat "$tmp/r39b.dir")" = "pkg/tls/x509_tests.blood" ]; then
+  printf 'ok   inferred pkg/tls expansion omits declaration-free ecdsa_rcb_tests.blood\n'
+  pass=$((pass + 1))
+else
+  printf 'FAIL: inferred pkg/tls kept helper (all=[%s] dir=[%s])\n' "$(cat "$tmp/r39b.all")" "$(cat "$tmp/r39b.dir")" >&2
+  fail=$((fail + 1))
+fi
+put_file r39b pkg/tls/ecdsa_rcb_tests.blood 'priv fn ec_helper() -> u32 { 2 }'
+commit_all r39b edit-tls-helper
+(cd "$tmp/r39b" && "$test_sh" "$script" --direct-out "$tmp/r39b.dir" HEAD~1 HEAD) > "$tmp/r39b.all" 2>/dev/null
+if [ "$(cat "$tmp/r39b.dir")" = "pkg/tls/ecdsa_rcb_tests.blood" ] && \
+   [ "$(comm -23 "$tmp/r39b.all" "$tmp/r39b.dir")" = "$(printf '%s\n%s' pkg/tls/p256_tests.blood pkg/tls/x509_tests.blood)" ]; then
+  printf 'ok   direct ecdsa_rcb_tests.blood edit stays in --direct-out with unedited inferred callers\n'
+  pass=$((pass + 1))
+else
+  printf 'FAIL: direct ecdsa_rcb_tests.blood mismatch (all=[%s] dir=[%s])\n' "$(cat "$tmp/r39b.all")" "$(cat "$tmp/r39b.dir")" >&2
+  fail=$((fail + 1))
+fi
+put_file r39b std/hash.blood 'fn h() -> u32 { 2 }'
+commit_all r39b edit-std
+_r39b_mac=$(cd "$tmp/r39b" && "$test_sh" "$script" --os macos HEAD~1 HEAD 2>/dev/null)
+_r39b_lin=$(cd "$tmp/r39b" && "$test_sh" "$script" --os linux HEAD~1 HEAD 2>/dev/null)
+if [ "$_r39b_mac" = "$(printf '%s\n%s\n%s' compiler/drive/dbg_release_tests.blood compiler/drive_core/toolchain/android_cdylib_e2e_tests.blood compiler/drive_core/toolchain/objc_cdylib_mutex_tests.blood)" ] && \
+   [ "$_r39b_lin" = "$(printf '%s\n%s' compiler/drive/dbg_release_tests.blood compiler/drive_core/toolchain/android_cdylib_e2e_tests.blood)" ]; then
+  printf 'ok   drive_stage_std manifest rows match --os macos and --os linux\n'
+  pass=$((pass + 1))
+else
+  printf 'FAIL: drive_stage_std OS filter mismatch (mac=[%s] lin=[%s])\n' "$_r39b_mac" "$_r39b_lin" >&2
+  fail=$((fail + 1))
+fi
 
 # 40. Live manifest maps compiler/lint/rules/landmines.blood and pkg/verify/**/*.blood
 # to compiler/lint/fake_test_tests.blood.
@@ -2162,7 +2254,6 @@ pkg/verify/sub/nested_tests.blood
 pkg/verify/sweep_tests.blood
 pkg/verify/sync_linear_tests.blood
 pkg/verify/verify_tests.blood
-pkg/verify/walk_models_tests.blood
 EOF
 
 put_file r42 pkg/verify/shrink.blood 'fn shrink() -> u32 { 2 }'
@@ -2174,7 +2265,6 @@ pkg/verify/sub/nested_tests.blood
 pkg/verify/sweep_tests.blood
 pkg/verify/sync_linear_tests.blood
 pkg/verify/verify_tests.blood
-pkg/verify/walk_models_tests.blood
 EOF
 
 put_file r42 pkg/verify/walk_models_tests.blood 'fn walk_helper() -> u32 { 2 }'
@@ -2198,7 +2288,6 @@ pkg/verify/sub/nested_tests.blood
 pkg/verify/sweep_tests.blood
 pkg/verify/sync_linear_tests.blood
 pkg/verify/verify_tests.blood
-pkg/verify/walk_models_tests.blood
 EOF
 
 put_file r42 pkg/verify/sub/helper.blood 'fn h() -> u32 { 2 }'
@@ -2210,7 +2299,6 @@ pkg/verify/sub/nested_tests.blood
 pkg/verify/sweep_tests.blood
 pkg/verify/sync_linear_tests.blood
 pkg/verify/verify_tests.blood
-pkg/verify/walk_models_tests.blood
 EOF
 
 put_file r42 pkg/verify/shrink_cursor_tests.blood 'test "sc2" {}'
