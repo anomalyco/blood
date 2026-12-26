@@ -197,6 +197,7 @@ priv service SocketTransportOps {
     /// (such as TLS `close_notify`) with no buffered plaintext left to read.
     fn peer_closed(_fd: i32) -> bool { false }
     fn deadline(_fd: i32) -> Option<u64> { Option.None }
+    fn pending_write(_fd: i32) -> u64 { 0u64 }
     fn set_now(_ms: u64) {}
 }
 
@@ -865,6 +866,7 @@ priv fn dispatch_core<T: Transport>(mut r: Reactor, mut t: T, now: Now, on_bytes
         }
         let id: ConnId = ConnId { slot: slot.to_u32(), gen }
         let closed_hup: bool = ev.hangup && !ev.readable && r.slots[slot].conn.phase() is Phase.Closing { .. }
+        let write_mark: Option<(u64, u64)> = begin_write_hup_mark(r, slot, i, ev)
         if ready_before(mut r, mut t, slot, ev.error || closed_hup, now) is .Some((before, got)) {
             let draining: bool = r.phase is ReactorPhase.Draining
             if got {
@@ -878,7 +880,6 @@ priv fn dispatch_core<T: Transport>(mut r: Reactor, mut t: T, now: Now, on_bytes
                 apply_drive_result(mut r, slot, outcome, now.ms)
             }
             if draining && r.slot_kind[slot] == KIND_HTTP { r.slots[slot].conn.close_after_write() }
-            let write_rem: u64 = if got { 0 } else { http_write_rem(r, slot) }
             let drained_any: bool = false
             while flush_owed(mut r, mut t, slot, ev.hangup, now.ms) {
                 drained_any = true
@@ -893,7 +894,9 @@ priv fn dispatch_core<T: Transport>(mut r: Reactor, mut t: T, now: Now, on_bytes
                 if draining && r.slot_kind[slot] == KIND_HTTP { r.slots[slot].conn.close_after_write() }
                 if r.slots[slot].conn.tx.len() == 0 { break }
             }
-            if !drained_any { close_stalled_write_hup(mut r, slot, ev, write_rem) }
+            if !got && !drained_any && write_mark is .Some((b_tx, b_tls)) {
+                close_stalled_write_hup(mut r, slot, b_tx, b_tls)
+            }
             settle(mut r, mut t, slot, before)
         }
     }
@@ -1180,18 +1183,51 @@ priv fn flush_owed<T: Transport>(mut r: Reactor, mut t: T, slot: u64, hangup: bo
     r.slots[slot].conn.phase() is Phase.Reading { until_ms: _ } && r.slots[slot].conn.owed()
 }
 
-priv fn http_write_rem(r: Reactor, slot: u64) -> u64 {
-    if r.slot_kind[slot] != KIND_HTTP || !(r.slots[slot].state is SlotState.Open { .. }) { return 0 }
-    if interest(r.slots[slot].conn) != Interest.Write { return 0 }
-    std.u64.saturating_sub(r.slots[slot].conn.tx.len(), r.slots[slot].conn.sent)
+priv fn http_write_mark(r: Reactor, slot: u64) -> (u64, u64) needs { SocketTransportOps } {
+    let SlotState.Open { fd } = r.slots[slot].state else { return (0, 0) }
+    if r.slot_kind[slot] != KIND_HTTP { return (0, 0) }
+    let tx_rem: u64 = if interest(r.slots[slot].conn) == Interest.Write {
+        std.u64.saturating_sub(r.slots[slot].conn.tx.len(), r.slots[slot].conn.sent)
+    } else {
+        0
+    }
+    (tx_rem, SocketTransportOps.pending_write(fd))
+}
+
+/// On the cold non-writable hangup path, captures `(conn_tx_rem, transport_pending_write)` before
+/// `ready_before` when `slot` watched strictly `.Writable` entering this `r.ready` batch. Skips
+/// when an earlier same-token entry in `r.ready` may have narrowed `r.watched[slot]` (such as
+/// macOS kqueue split read/write filters) and folds later same-token entries before calling
+/// [[write_poll_errno]].
+priv fn begin_write_hup_mark(r: Reactor, slot: u64, ready_idx: u64, ev: std.sys.PollEvent) -> Option<(u64, u64)> needs { SocketTransportOps } {
+    if !ev.hangup || ev.writable || ev.error { return .None }
+    let want: std.sys.Interest = r.watched[slot]
+    if !(write_poll_errno(want, [ev]) is .Some) { return .None }
+    let folded: std.sys.PollEvent = ev
+    for j in 0..r.ready.len() {
+        if j == ready_idx || r.ready[j].token.raw != ev.token.raw { continue }
+        if j < ready_idx { return .None }
+        let other: std.sys.PollEvent = r.ready[j]
+        folded = std.sys.PollEvent {
+            token: ev.token,
+            readable: folded.readable || other.readable,
+            writable: folded.writable || other.writable,
+            hangup: folded.hangup || other.hangup,
+            error: folded.error || other.error,
+        }
+    }
+    if !(write_poll_errno(want, [folded]) is .Some) { return .None }
+    let (b_tx, b_tls) = http_write_mark(r, slot)
+    if b_tx == 0 && b_tls == 0 { .None } else { .Some((b_tx, b_tls)) }
 }
 
 /// Marks a `KIND_HTTP` slot hung up when a strictly write-only poll woke on a non-writable hangup
-/// (or error) and the post-wakeup flush made no progress while still waiting to write.
-priv fn close_stalled_write_hup(mut r: Reactor, slot: u64, ev: std.sys.PollEvent, before_rem: u64) {
-    if before_rem == 0 { return }
-    let rem: u64 = http_write_rem(r, slot)
-    if rem >= before_rem && write_poll_errno(r.watched[slot], [ev]) is .Some {
+/// and neither `conn.tx` nor layered-transport queued bytes shrank during this turn.
+priv fn close_stalled_write_hup(mut r: Reactor, slot: u64, before_tx: u64, before_tls: u64) needs { SocketTransportOps } {
+    if r.slot_kind[slot] != KIND_HTTP || !(r.slots[slot].state is SlotState.Open { .. }) { return }
+    if r.slots[slot].conn.phase() is Phase.Closed | Phase.Upgraded { return }
+    let (after_tx, after_tls) = http_write_mark(r, slot)
+    if after_tx >= before_tx && after_tls >= before_tls {
         r.slots[slot].conn.hung_up()
     }
 }
