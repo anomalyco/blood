@@ -221,3 +221,80 @@ test "migration hint loader keeps newest ascending window, gates on system disk 
         assert enrich_migration_hints_with(sdisk, .Query(.Invalid), .None, "0.0.24") is .Query(.Invalid)
     }
 }
+
+priv fn ht_remap_share(path: str, from_share: str, to_share: str) -> str {
+    if path == from_share { return to_share.clone() }
+    let prefix = "$from_share/"
+    if path.starts_with(prefix) { return "$to_share/${path[prefix.len()..path.len()]}" }
+    path.clone()
+}
+
+priv layer HtShareRemapFs(from_share: str, to_share: str): std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(ht_remap_share(path, from_share, to_share))? }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(ht_remap_share(dir, from_share, to_share))? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open(ht_remap_share(path, from_share, to_share), how)? }
+    ..
+}
+
+priv fn ht_admit_refusal(mut disk: blood.drive_core.Disk, db: str, root: str, id: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let inv = b2b_inv(db, .Check { names: [] })
+    let q = qv2_request(db, inv.cmd, id)
+    let policy = blood.drive.admit.AdmitPolicy.ephemeral(blood.drive.admit.OracleMode.from_cache(q.mode))
+    let .Ok(owner) = admit_open_store(mut disk, policy, .Some(db.clone()), k2_store_dir(db), blood.query.K2_WRITER, inv.branch, .CreateIfMissing, "check") else { return "" }
+    let lib = QueryStd {}
+    let phase = blood.drive_core.start_span(mut prof, .Discover)
+    defer { let _ = blood.drive_core.finish_span(mut prof, phase) }
+    try { let _ = qv2_admit_checkout(mut disk, inv, root, mut lib, mut owner, mut q, mut prof, mut phase)?; "" } catch {
+        HostRefusal { text, .. } => text
+        _ => ?
+    }
+}
+
+test "migration hints wire through warm and cold prepare, admit_checkout, and LSP refresh" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-mig-hints-wire")?
+        defer { let _ = try tmp.close() }
+        let exe = blood.drive_core.self_image_path() ?? fail NotFound {}
+        let from_share = std.path.join_in(std.path.host_flavor(), cli_dir_of(exe), "share")
+        let to_share = "${tmp.path}/share"
+        b2b_put(to_share, "migrations/to-0.0.24.blood", "Migration { to: \"0.0.24\", rules: [.Rename { from: \"oldpkg.Gone\", to: \"newpkg.Here\" }] }\n")
+        let root = "${tmp.path}/ws"
+        let warm_db = "${tmp.path}/warm"
+        b2b_put(root, "package.blood", "Package { name: \"app\" }\n")
+        b2b_put(root, "src/lib.blood", "namespace app\npub fn ok() -> u64 { 1u64 }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 91, b: 92, c: 93, d: 94 }, "")?
+        let seed_lib = QueryStd {}
+        let p_seed = qv2_test_profile()
+        assert qv2_run(b2b_inv(warm_db, .Check { names: [] }), root, mut seed_lib, id, mut p_seed)?.code == 0u8
+        let broken = "namespace app\npub fn ok() -> u64 { let _ = oldpkg.Gone; 1u64 }\n"
+        b2b_put(root, "src/lib.blood", broken)
+        let fb = blood.drive_core.ProfileStage.FallbackFullStage.wire_ordinal()
+        let want = "renamed to newpkg.Here in 0.0.24"
+        provide { HtShareRemapFs(from_share, to_share) } {
+            let w_inv = b2b_inv(warm_db, .Check { names: [] })
+            let c_inv = b2b_inv("${tmp.path}/cold", .Check { names: [] })
+            let (w_lib, c_lib) = (QueryStd {}, QueryStd {})
+            let (p_w, p_c) = (qv2_test_profile(), qv2_test_profile())
+            let .Err(w_err) = qv2_b2b_prepare(w_inv, root, mut w_lib, id, w_inv.cmd, [], .None, [], mut p_w)? else { assert false; return }
+            let .Err(c_err) = qv2_b2b_prepare(c_inv, root, mut c_lib, id, c_inv.cmd, [], .None, [], mut p_c)? else { assert false; return }
+            assert p_w.stats[fb].calls == 0u64 && p_c.stats[fb].calls > 0u64
+            assert w_err.text.contains(want) && w_err.text == c_err.text
+            let disk = blood.drive_core.system_disk()
+            let (p_aw, p_ac) = (qv2_test_profile(), qv2_test_profile())
+            let aw = ht_admit_refusal(mut disk, warm_db, root, id, mut p_aw)?
+            let ac = ht_admit_refusal(mut disk, "${tmp.path}/cold_admit", root, id, mut p_ac)?
+            assert p_aw.stats[fb].calls == 0u64 && p_ac.stats[fb].calls > 0u64
+            assert aw.contains(want) && ac.contains(want)
+            let uri = blood.lsp.path_to_uri("$root/src/lib.blood")?
+            for ldb in ["${tmp.path}/lsp_cold", warm_db.clone()] {
+                let be = lsp_backend_new(LspBackendConfig { root: root.clone(), db: ldb.clone(), identity: id.clone(), std_store: .Some("0") })
+                defer lsp_backend_close(mut be)
+                let rep = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri.clone(), 1, broken.clone()) })
+                let (_, diags) = lt_diags_for(rep, uri) ?? fail NotFound {}
+                assert diags.len() > 0 && diags[0].message.contains(want)
+            }
+        }
+    }
+}
