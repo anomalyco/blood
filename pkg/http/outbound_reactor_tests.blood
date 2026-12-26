@@ -1444,6 +1444,128 @@ test "ClientReactorCore ClosingTls handles immediate close_notify, EAGAIN 50ms t
     }
 }
 
+test "ClientReactorCore stops stalled ClosingTls and BodyIdle TLS flushes on non-writable hangup" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, OrcSpyMem } {
+        provide { OrcBaseNetFwd } {
+            provide { OrcSpyNet } {
+                std.sim.TapeCtrl.seed(91u64)
+                std.sim.ClockCtrl.set_wall_base(1_750_000_000i64 * 1_000_000_000i64)
+                let (listener, port) = outbound_listen_local()?
+                defer orc_close_fd(move listener)
+                let srv_tls: tls.TlsServer = sock_test_server(["http/1.1"], 23u8)?
+                defer srv_tls.close()
+                let cfg: ClientReactorConfig = ClientReactorConfig.default().with_allow_private_ips(true).with_max_idle_per_host(0u64)
+                let core: ClientReactorCore = ClientReactorCore.open(cfg)?
+                defer core.shutdown()
+                let accepted: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+                defer orc_close_fds(move accepted)
+
+                // 1. ClosingTls: writable hangup stays armed; non-writable hangup tries once, then closes.
+                outbound_submit_tls_get(mut core, cfg, port, "/cn-hup", .Some(orc_make_roots_with(sock_test_root()?)?))?
+                orc_drain_accept(listener, mut accepted)
+                let sfd0: std.os.Fd = accepted.pop_linear()?
+                let .Some(ss0) = orc_run_tls_handshake(mut core, srv_tls, move sfd0, 14u8) else {
+                    assert false
+                    return
+                }
+                let sreq0 = std.bytes.Bytes.new()
+                let (ss0_a, _) = ss0.read(mut sreq0)
+                let (ss0_b, _) = ss0_a.write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                defer ss0_b.close()
+                OrcSpyCtrl.set_block_sends(true)
+                assert (try core.poll_once(.Some(1_000u64))).is_ok()
+                let .Ok((_, cticket, false)) = (try outbound_close_open_result(mut core)) else {
+                    OrcSpyCtrl.set_block_sends(false)
+                    assert false
+                    return
+                }
+                let cs = cticket.slot.to_u64()
+                assert core.closing_count() == 1u64 && core.inner.slots[cs].phase is ClientSlotPhase.ClosingTls { .. }
+                let ctok = slot_token(cs, core.inner.gens[cs])
+                let wr_hup = std.sys.PollEvent { token: ctok, readable: true, writable: true, hangup: true, error: false }
+                let rd_hup = std.sys.PollEvent { token: ctok, readable: true, writable: false, hangup: true, error: false }
+                on_slot_event(mut core.inner, mut core.poll, cs, wr_hup, std.sys.Clock.now())
+                assert core.closing_count() == 1u64
+                OrcSpyCtrl.reset_calls()
+                on_slot_event(mut core.inner, mut core.poll, cs, rd_hup, std.sys.Clock.now())
+                assert OrcSpyCtrl.send_calls() == 1u64 && core.closing_count() == 0u64 && core.has_events()
+                orc_discard_events(mut core)
+                OrcSpyCtrl.set_block_sends(false)
+
+                // 2. BodyIdle with queued TLS ciphertext: writable hangup and draining hangup stay open;
+                //    stalled non-writable hangup transitions to BodyDone with Transport error.
+                outbound_submit_tls_get(mut core, cfg, port, "/bi-hup", .Some(orc_make_roots_with(sock_test_root()?)?))?
+                orc_drain_accept(listener, mut accepted)
+                let sfd1: std.os.Fd = accepted.pop_linear()?
+                let .Some(ss1) = orc_run_tls_handshake(mut core, srv_tls, move sfd1, 15u8) else {
+                    assert false
+                    return
+                }
+                let sreq1 = std.bytes.Bytes.new()
+                let (ss1_a, _) = ss1.read(mut sreq1)
+                let (ss1_b, _) = ss1_a.write("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")
+                defer ss1_b.close()
+                assert (try core.poll_once(.Some(1_000u64))).is_ok()
+                let .Ok((_, _, body)) = (try outbound_expect_open(mut core)) else {
+                    assert false
+                    return
+                }
+                let bs: u64 = 0u64
+                for i in 0u64..core.inner.slots.len_linear() {
+                    if core.inner.slots[i].phase is ClientSlotPhase.BodyIdle { .. } { bs = i }
+                }
+                let btok = slot_token(bs, core.inner.gens[bs])
+                let b_wr_hup = std.sys.PollEvent { token: btok, readable: true, writable: true, hangup: true, error: false }
+                let b_rd_hup = std.sys.PollEvent { token: btok, readable: true, writable: false, hangup: true, error: false }
+                for round in 0u64..2u64 {
+                    OrcSpyCtrl.set_block_sends(true)
+                    let ph = take_slot_phase(mut core.inner, bs)
+                    match move ph {
+                        ClientSlotPhase.BodyIdle { transport, head, rem, chunked, empty_reads, total_read } => {
+                            let next_t = match move transport {
+                                LiveTransport.Tls { stream } => {
+                                    let (s2, _) = stream.write("x")
+                                    assert s2.wants_write() && s2.pending_write() > 0u64
+                                    LiveTransport.Tls { stream: s2 }
+                                },
+                                clear => {
+                                    assert false
+                                    move clear
+                                },
+                            }
+                            enter_body_idle(mut core.inner, mut core.poll, bs, move next_t, move head, rem, chunked, empty_reads, total_read)
+                        },
+                        other => {
+                            put_slot_phase(mut core.inner, bs, move other)
+                            assert false
+                        },
+                    }
+                    assert core.slot_watched(bs.to_u32()) == std.sys.Interest.of(.Writable)
+                    if round == 0u64 {
+                        on_slot_event(mut core.inner, mut core.poll, bs, b_wr_hup, std.sys.Clock.now())
+                        assert core.inner.slots[bs].phase is ClientSlotPhase.BodyIdle { .. }
+                        assert core.slot_watched(bs.to_u32()) == std.sys.Interest.of(.Writable)
+                        OrcSpyCtrl.set_block_sends(false)
+                        on_slot_event(mut core.inner, mut core.poll, bs, b_rd_hup, std.sys.Clock.now())
+                        assert core.inner.slots[bs].phase is ClientSlotPhase.BodyIdle { .. }
+                        assert core.slot_watched(bs.to_u32()).is_empty()
+                    } else {
+                        OrcSpyCtrl.reset_calls()
+                        on_slot_event(mut core.inner, mut core.poll, bs, b_rd_hup, std.sys.Clock.now())
+                        assert OrcSpyCtrl.send_calls() == 1u64
+                        assert core.inner.slots[bs].phase is ClientSlotPhase.BodyDone { .. }
+                        assert core.slot_watched(bs.to_u32()).is_empty()
+                    }
+                }
+                OrcSpyCtrl.set_block_sends(false)
+                assert core.submit_read(body, 16u64, std.sys.Clock.now()).is_ok()
+                assert orc_take_single_read(mut core) is .Err(.Request { kind: .Transport { .. }, .. })
+                outbound_close_body(mut core, move body)
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 10. Cross-issuer BodyHandle, stale gen, cancel_all, and shutdown cleanup
 // ---------------------------------------------------------------------------
