@@ -135,6 +135,7 @@ typedef struct {
     uint32_t len;
     uint16_t size_milli;
     uint8_t  face;
+    bool     by_lines;
     bool     used;
     uint8_t *text;
     CTFrameRef frame;
@@ -1289,23 +1290,26 @@ static inline uint64_t fnv1a_bytes(const uint8_t *bytes, uint32_t len) {
 }
 
 static uint64_t txb_frame_hash(const uint8_t *text, uint32_t len, uint16_t size_milli,
-                               uint8_t face, uint64_t width_milli, uint64_t height_milli) {
+                               uint8_t face, bool by_lines,
+                               uint64_t width_milli, uint64_t height_milli) {
     uint64_t h = fnv1a_bytes(text, len);
     h = (h ^ (uint64_t)len) * 1099511628211uLL;
     h = (h ^ size_milli) * 1099511628211uLL;
     h = (h ^ face) * 1099511628211uLL;
+    h = (h ^ (uint64_t)by_lines) * 1099511628211uLL;
     h = (h ^ width_milli) * 1099511628211uLL;
     h = (h ^ height_milli) * 1099511628211uLL;
     return h;
 }
 
 // Returns a retained cached frame for the exact key, or NULL. Four-slot linear probing keeps
-// lookups bounded while avoiding direct-map thrash between two nearby labels.
+// lookups bounded while avoiding direct-map thrash between two nearby labels. When `by_lines` is
+// true, `height_milli` holds the requested line count rather than a box height in milli-points.
 static CTFrameRef txb_frame_cache_lookup(UiMetal *m, const uint8_t *text, uint32_t len,
-                                         uint16_t size_milli, uint8_t face,
+                                         uint16_t size_milli, uint8_t face, bool by_lines,
                                          uint64_t width_milli, uint64_t height_milli) {
     if (!m || !text || len == 0) return NULL;
-    uint64_t h = txb_frame_hash(text, len, size_milli, face, width_milli, height_milli);
+    uint64_t h = txb_frame_hash(text, len, size_milli, face, by_lines, width_milli, height_milli);
     uint32_t base = (uint32_t)(h & (CTFRAME_CACHE_SIZE - 1));
     CTFrameRef found = NULL;
     os_unfair_lock_lock(&m->txb_frame_mu);
@@ -1313,6 +1317,7 @@ static CTFrameRef txb_frame_cache_lookup(UiMetal *m, const uint8_t *text, uint32
         CTFrameCacheEntry *e = &m->txb_frames[(base + i) & (CTFRAME_CACHE_SIZE - 1)];
         if (!e->used) break;
         if (e->hash == h && e->len == len && e->size_milli == size_milli && e->face == face &&
+            e->by_lines == by_lines &&
             e->width_milli == width_milli && e->height_milli == height_milli &&
             e->frame && e->text && memcmp(e->text, text, len) == 0) {
             e->last_use = ++m->txb_frame_clock;
@@ -1327,14 +1332,14 @@ static CTFrameRef txb_frame_cache_lookup(UiMetal *m, const uint8_t *text, uint32
 // Stores a retained frame and a full copy of its text, evicting the coldest probed entry when
 // the four-slot window is full. Copy failure simply skips caching; rendering still proceeds.
 static void txb_frame_cache_store(UiMetal *m, const uint8_t *text, uint32_t len,
-                                  uint16_t size_milli, uint8_t face,
+                                  uint16_t size_milli, uint8_t face, bool by_lines,
                                   uint64_t width_milli, uint64_t height_milli,
                                   CTFrameRef frame) {
     if (!m || !text || len == 0 || !frame) return;
     uint8_t *copy = malloc(len);
     if (!copy) return;
     memcpy(copy, text, len);
-    uint64_t h = txb_frame_hash(text, len, size_milli, face, width_milli, height_milli);
+    uint64_t h = txb_frame_hash(text, len, size_milli, face, by_lines, width_milli, height_milli);
     uint32_t base = (uint32_t)(h & (CTFRAME_CACHE_SIZE - 1));
     os_unfair_lock_lock(&m->txb_frame_mu);
     uint32_t slot = base;
@@ -1352,7 +1357,7 @@ static void txb_frame_cache_store(UiMetal *m, const uint8_t *text, uint32_t len,
     *dst = (CTFrameCacheEntry){
         .hash = h, .width_milli = width_milli, .height_milli = height_milli,
         .last_use = ++m->txb_frame_clock, .len = len, .size_milli = size_milli,
-        .face = face, .used = true, .text = copy, .frame = frame,
+        .face = face, .by_lines = by_lines, .used = true, .text = copy, .frame = frame,
     };
     os_unfair_lock_unlock(&m->txb_frame_mu);
 }
@@ -3597,6 +3602,31 @@ static inline bool run_clip_is_unclipped(bool banded, uint32_t ref_ix) {
     return banded && ref_ix == UI_NO_CLIP;
 }
 
+// Decodes Font.run_style's baseline pitch (1/16 pt, bits 19..30) and untrimmed flag (bit 31)
+// from indexed, banded TextRun clip lane 1 (matches pkg/ui/slab/slab.blood and host/text.blood).
+static inline float ui_run_line_pitch(const TextRun *tr, bool *out_untrimmed) {
+    *out_untrimmed = false;
+    if ((tr->align & (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) !=
+        (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) {
+        return 0.0f;
+    }
+    uint32_t lane1 = 0u;
+    memcpy(&lane1, (const uint8_t *)&tr->clip + sizeof(uint32_t), sizeof(lane1));
+    uint32_t pitch_16 = (lane1 >> 19u) & 0xFFFu;
+    if (pitch_16 == 0u) return 0.0f;
+    *out_untrimmed = (lane1 & 0x80000000u) != 0u;
+    return (float)pitch_16 / 16.0f;
+}
+
+// Matches ui.line_inset in pkg/ui/slab/slab.blood: extra leading follows the ascent ratio;
+// contracting a line reverses the split.
+static inline float ui_line_inset(float pitch, float natural, float baseline) {
+    if (!(natural > 0.0f)) return 0.0f;
+    float ratio = baseline / natural;
+    float extra = pitch - natural;
+    return extra * (extra >= 0.0f ? ratio : (1.0f - ratio));
+}
+
 // Matches glyph_fs (shaders.metal.inc): low 16 bits == 0xFFFF skip clip_coverage while keeping
 // backdrop polarity in bits 30..31. Emitted only when every glyph quad lies strictly inside the
 // run's effective clip with zero vertical feather (never as a fallback on clip-table overflow).
@@ -3733,7 +3763,7 @@ static bool shape_runs_to_glyphs(
     bool cur_has_features = false;
     bool cur_is_mono = false;
     bool cur_has_color = false;
-    float cur_asc = 0.0f, cur_desc = 0.0f, cur_cap = 0.0f;
+    float cur_asc = 0.0f, cur_desc = 0.0f, cur_lead = 0.0f, cur_cap = 0.0f;
     for (uint32_t i = 0; i < run_count; i++) {
         const TextRun *tr = &runs[i];
         bool is_ov = (tr->align & 0x80u) != 0;
@@ -3839,6 +3869,7 @@ static bool shape_runs_to_glyphs(
             cur_has_color = (traits & kCTFontColorGlyphsTrait) != 0u;
             cur_asc = (float)CTFontGetAscent(cur_font);
             cur_desc = (float)CTFontGetDescent(cur_font);
+            cur_lead = (float)CTFontGetLeading(cur_font);
             cur_cap = (float)CTFontGetCapHeight(cur_font);
         } else if (m->font_id_count == FONT_ID_CAP && m->last_font_id != cur_font_id) {
             cur_font_id = font_id_for_ctfont(m, cur_font);
@@ -3861,25 +3892,47 @@ static bool shape_runs_to_glyphs(
         float size_pt = (float)tr->size_milli / 64.0f;
         bool ok = true;
         bool trim_cap = (tr->align & UI_RUN_TRIM_CAP) != 0u;
+        bool untrimmed = false;
+        float pitch = ui_run_line_pitch(tr, &untrimmed);
         if (!trim_cap && tr->rect[3] > size_pt * 2.2f) {
             const uint8_t *run_text = text_bytes + tr->byte_off;
             uint32_t run_len = tr->byte_len;
+            // Match Blood layout's line box: ascent + descent + leading (1.0x metric
+            // height) with no paragraph spacing. CoreText's natural line height rounds up,
+            // which would drop trailing lines from an N-line box.
+            CGFloat line_h = CTFontGetAscent(font) + CTFontGetDescent(font) + CTFontGetLeading(font);
+            if (!(line_h > 0.0) || !isfinite(line_h)) line_h = (CGFloat)tr->size_milli / 64.0;
+            // Keep the CTFrame laid out at natural line_h so trimmed and contracted pitches
+            // neither drop trailing lines nor shift line 0; space baselines by pitch when drawing.
+            bool by_lines = pitch > 0.0f;
+            double rel_bottom = (double)tr->rect[3] + 0.5;
+            double frame_h = (double)tr->rect[3];
+            CFIndex need_lines = 0;
+            if (by_lines) {
+                double first_end = untrimmed ? (double)pitch : (double)line_h;
+                if (first_end > rel_bottom) continue;
+                double est = untrimmed
+                    ? floor(rel_bottom / (double)pitch)
+                    : floor((rel_bottom - (double)line_h) / (double)pitch) + 1.0;
+                // Keep one extra line of headroom and let the draw loop's double-precision
+                // rel_end <= rel_bottom check be the single authoritative fit predicate.
+                double need_d = fmin(fmax(est, 1.0) + 1.0, (double)run_len + 1.0);
+                need_lines = (CFIndex)need_d;
+                frame_h = fmin(need_d * (ceil((double)line_h) + 4.0) * 2.0, 1e10);
+            }
             double w_milli_d = round((double)tr->rect[2] * 1000.0);
-            double h_milli_d = round((double)tr->rect[3] * 1000.0);
+            double h_milli_d = round(frame_h * 1000.0);
             uint64_t width_milli = w_milli_d > 1e13 ? 10000000000000ull : (uint64_t)w_milli_d;
-            uint64_t height_milli = h_milli_d > 1e13 ? 10000000000000ull : (uint64_t)h_milli_d;
-            CTFrameRef frame = txb_frame_cache_lookup(m, run_text, run_len, tr->size_milli, tr->face, width_milli, height_milli);
+            uint64_t height_milli = by_lines
+                ? (uint64_t)need_lines
+                : (h_milli_d > 1e13 ? 10000000000000ull : (uint64_t)h_milli_d);
+            CTFrameRef frame = txb_frame_cache_lookup(m, run_text, run_len, tr->size_milli, tr->face, by_lines, width_milli, height_milli);
             if (!frame) {
                 // The caller lends its text only until present returns. A cached CTFrame
                 // keeps its attributed string, so it needs an owning copy even on ASCII input.
                 CFStringRef str = CFStringCreateWithBytes(NULL, run_text, run_len,
                                                           kCFStringEncodingUTF8, false);
                 if (!str) continue;
-                // Match Blood layout's line box: ascent + descent + leading (1.0x metric
-                // height) with no paragraph spacing. CoreText's natural line height rounds up,
-                // which would drop trailing lines from an N-line box.
-                CGFloat line_h = CTFontGetAscent(font) + CTFontGetDescent(font) + CTFontGetLeading(font);
-                if (!(line_h > 0.0) || !isfinite(line_h)) line_h = (CGFloat)tr->size_milli / 64.0;
                 CGFloat line_mult = 1.0;
                 CGFloat para_space = 0.0;
                 CTParagraphStyleSetting psettings[4] = {
@@ -3901,68 +3954,122 @@ static bool shape_runs_to_glyphs(
 #ifdef UI_METAL_TEST
                 if (fs) m->txb_frame_builds++;
 #endif
+                CFIndex str_len = CFAttributedStringGetLength(astr);
+                double try_h = frame_h;
                 CGMutablePathRef path = fs ? CGPathCreateMutable() : NULL;
-                if (path) CGPathAddRect(path, NULL, CGRectMake(0, 0, tr->rect[2], tr->rect[3]));
+                if (path) CGPathAddRect(path, NULL, CGRectMake(0, 0, tr->rect[2], (CGFloat)try_h));
                 frame = (fs && path) ? CTFramesetterCreateFrame(fs, CFRangeMake(0, 0), path, NULL) : NULL;
+                if (path) CGPathRelease(path);
+                // CoreText's effective line advance includes rounded and fallback-font metrics,
+                // so grow the frame until it holds need_lines or exhausts the attributed string.
+                while (by_lines && frame && try_h < 1e10) {
+                    CFArrayRef fl = CTFrameGetLines(frame);
+                    CFIndex got = fl ? CFArrayGetCount(fl) : 0;
+                    CFRange vis = CTFrameGetVisibleStringRange(frame);
+                    if (got >= need_lines || vis.location + vis.length >= str_len) break;
+                    CFRelease(frame);
+                    try_h = fmin(try_h * 4.0, 1e10);
+                    CGMutablePathRef p2 = CGPathCreateMutable();
+                    if (p2) CGPathAddRect(p2, NULL, CGRectMake(0, 0, tr->rect[2], (CGFloat)try_h));
+                    frame = p2 ? CTFramesetterCreateFrame(fs, CFRangeMake(0, 0), p2, NULL) : NULL;
+                    if (p2) CGPathRelease(p2);
+                }
                 if (frame && __builtin_expect(m->trace.enabled, 0)) {
                     m->trace.cur.line_builds++;
                     m->trace.cur.frame_builds++;
                 }
-                if (frame) txb_frame_cache_store(m, run_text, run_len, tr->size_milli, tr->face, width_milli, height_milli, frame);
-                if (path) CGPathRelease(path);
+                if (frame) txb_frame_cache_store(m, run_text, run_len, tr->size_milli, tr->face, by_lines, width_milli, height_milli, frame);
                 if (fs) CFRelease(fs);
                 CFRelease(astr);
             }
             if (frame) {
                 CFArrayRef lines = CTFrameGetLines(frame);
                 CFIndex nlines = lines ? CFArrayGetCount(lines) : 0;
+                CGFloat built_h = (pitch > 0.0f)
+                    ? CGPathGetBoundingBox(CTFrameGetPath(frame)).size.height
+                    : (CGFloat)tr->rect[3];
+                float nat_f = (float)line_h;
+                float inset = (pitch > 0.0f && untrimmed)
+                    ? ui_line_inset(pitch, nat_f, cur_asc + cur_lead * 0.5f)
+                    : 0.0f;
+                float first_base = cur_asc;
+                bool stop = false;
                 // Every line the frame holds draws: origins come in 64-line chunks of stack
                 // scratch, so a long paragraph is never cut at an arbitrary line count.
                 CGPoint origins[64];
                 uint8_t al = tr->align & 0x03u;
-                for (CFIndex first = 0; ok && first < nlines; first += 64) {
+                for (CFIndex first = 0; ok && !stop && first < nlines; first += 64) {
                     CFIndex chunk = nlines - first < 64 ? nlines - first : 64;
                     CTFrameGetLineOrigins(frame, CFRangeMake(first, chunk), origins);
+                    if (by_lines && first == 0 && chunk > 0) {
+                        first_base = (float)(built_h - origins[0].y);
+                    }
                     for (CFIndex li = 0; li < chunk; li++) {
-                        CTLineRef ln = (CTLineRef)CFArrayGetValueAtIndex(lines, first + li);
+                        CFIndex idx = first + li;
+                        float by;
+                        if (by_lines) {
+                            double rel_end = untrimmed
+                                ? (double)(idx + 1) * (double)pitch
+                                : (double)idx * (double)pitch + (double)line_h;
+                            if (rel_end > rel_bottom) { stop = true; break; }
+                            float line_y = tr->rect[1] + inset + (float)idx * pitch;
+                            by = line_y + first_base;
+                        } else {
+                            by = tr->rect[1] + tr->rect[3] - (float)origins[li].y;
+                        }
+                        CTLineRef ln = (CTLineRef)CFArrayGetValueAtIndex(lines, idx);
                         float bx = tr->rect[0] + (float)origins[li].x;
                         if (al == 1u || al == 2u) {
                             bx += (float)CTLineGetPenOffsetForFlush(ln, al == 1u ? 0.5 : 1.0, (double)tr->rect[2]);
                         }
-                        float by = tr->rect[1] + tr->rect[3] - (float)origins[li].y;
                         ok = emit_ct_line_glyphs(m, ln, tr->size_milli, tr->face, bx, by, shift_px, loose, col, clip_ix, out_glyphs, out_glyph_count);
                         if (!ok) break;
                     }
                 }
                 CFRelease(frame);
             }
-        } else if (cur_has_features || !try_emit_fast_single_line(m, tr, text_bytes + tr->byte_off, tr->byte_len,
-                                              trim_cap, self_clipped_scroll, font, cur_font_id,
-                                              cur_system_mono, cur_is_mono, cur_has_color,
-                                              cur_asc, cur_desc, cur_cap, shift_px, loose, col,
-                                              out_glyphs, out_glyph_count, &ok)) {
-            double tw = 0;
-            Label *slot = NULL;
-            CTLineRef line = copy_label(m, font, tr, text_bytes + tr->byte_off, &tw, &slot);
-            if (line) {
-                CTLineRef draw_line = line;
-                if (!self_clipped_scroll && tw > tr->rect[2] + 1.0 && tr->rect[2] > 20.0) {
-                    double cut_w = tw;
-                    CTLineRef trunc = copy_truncated(m, slot, line, font, tr->rect[2], &cut_w);
-                    if (trunc) { draw_line = trunc; tw = cut_w; }
+        } else {
+            // Untrimmed single-line runs keep outer leading; place the natural box at the
+            // requested baseline while leaving tr unchanged for run_box clipping below.
+            TextRun line_tr = *tr;
+            if (!trim_cap && untrimmed && pitch > 0.0f) {
+                float nat_h = cur_asc + cur_desc + cur_lead;
+                if (nat_h > 0.0f && isfinite(nat_h)) {
+                    float base = cur_asc + cur_lead * 0.5f;
+                    line_tr.rect[1] += (tr->rect[3] - pitch) * 0.5f +
+                        ui_line_inset(pitch, nat_h, base);
+                    line_tr.rect[3] = nat_h;
                 }
-                uint8_t al = tr->align & 0x03u;
-                float ox = 0.0f, by = 0.0f;
-                single_line_origin(tr, trim_cap, al, tw, cur_asc, cur_desc, cur_cap, &ox, &by);
-                if (al == 1u && tw < tr->rect[2] && trim_cap && draw_line == line && tr->byte_len <= 16u) {
-                    CGRect gb = CTLineGetBoundsWithOptions(draw_line, kCTLineBoundsUseGlyphPathBounds);
-                    if (gb.size.width > 0.0 && gb.size.width < tr->rect[2]) {
-                        ox = tr->rect[0] + (float)((tr->rect[2] - gb.size.width) * 0.5 - gb.origin.x);
+            }
+            const TextRun *sl = &line_tr;
+            if (cur_has_features || !try_emit_fast_single_line(m, sl, text_bytes + sl->byte_off, sl->byte_len,
+                                                  trim_cap, self_clipped_scroll, font, cur_font_id,
+                                                  cur_system_mono, cur_is_mono, cur_has_color,
+                                                  cur_asc, cur_desc, cur_cap, shift_px, loose, col,
+                                                  out_glyphs, out_glyph_count, &ok)) {
+                double tw = 0;
+                Label *slot = NULL;
+                CTLineRef line = copy_label(m, font, sl, text_bytes + sl->byte_off, &tw, &slot);
+                if (line) {
+                    CTLineRef draw_line = line;
+                    if (!self_clipped_scroll && tw > sl->rect[2] + 1.0 && sl->rect[2] > 20.0) {
+                        double cut_w = tw;
+                        CTLineRef trunc = copy_truncated(m, slot, line, font, sl->rect[2], &cut_w);
+                        if (trunc) { draw_line = trunc; tw = cut_w; }
                     }
+                    uint8_t al = sl->align & 0x03u;
+                    float ox = 0.0f, by = 0.0f;
+                    single_line_origin(sl, trim_cap, al, tw, cur_asc, cur_desc, cur_cap, &ox, &by);
+                    if (al == 1u && tw < sl->rect[2] && trim_cap && draw_line == line && sl->byte_len <= 16u) {
+                        CGRect gb = CTLineGetBoundsWithOptions(draw_line, kCTLineBoundsUseGlyphPathBounds);
+                        if (gb.size.width > 0.0 && gb.size.width < sl->rect[2]) {
+                            ox = sl->rect[0] + (float)((sl->rect[2] - gb.size.width) * 0.5 - gb.origin.x);
+                        }
+                    }
+                    ok = emit_ct_line_glyphs(m, draw_line, sl->size_milli, sl->face, ox, by, shift_px, loose, col, clip_ix, out_glyphs, out_glyph_count);
+                    if (draw_line != line) CFRelease(draw_line);
+                    CFRelease(line);
                 }
-                ok = emit_ct_line_glyphs(m, draw_line, tr->size_milli, tr->face, ox, by, shift_px, loose, col, clip_ix, out_glyphs, out_glyph_count);
-                if (draw_line != line) CFRelease(draw_line);
-                CFRelease(line);
             }
         }
         if (!ok) {
