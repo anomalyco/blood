@@ -82,9 +82,10 @@ priv enum PushSourceKind { Derived, MainView }
 priv enum PushMode { Always, UncontestedSeek, SeekOnly }
 
 /// Source shape of a candidate `SELECT` arm before `run_query` consumes `q.ctes`.
-/// `FilterGuarded` covers FTS5 sources (whose `rowid` predicates are extracted
-/// ahead of `WHERE`) and unresolved/over-budget single-source names so fallible
-/// inner filters always fail closed.
+/// `FilterGuarded` covers `sqlite_schema`/`sqlite_master` (scanned at root 1),
+/// FTS5 sources (whose `rowid` predicates are extracted ahead of `WHERE`), and
+/// any non-view/unresolved/over-budget single-source name so fallible inner
+/// filters always fail closed.
 @derive(Copy, Eq)
 priv enum ArmSource { Other, Base(u64), FilterGuarded }
 
@@ -241,9 +242,15 @@ priv fn classify_arm_source(s: Schema, env: Scope, q: Query) -> ArmSource {
             .Yes => return .Other,
             .No => (),
         }
+        if name_eq(src.name, "sqlite_schema") || name_eq(src.name, "sqlite_master") {
+            return .FilterGuarded
+        }
         if !spend_push_step(mut budget, s.tables.len()) { return .FilterGuarded }
         if s.table_index(src.name) is .Some(ti) { return .Base(ti) }
         if s.fts.len() > 0 && (!spend_push_step(mut budget, s.fts.len()) || s.fts_index(src.name) is .Some) {
+            return .FilterGuarded
+        }
+        if !spend_push_step(mut budget, s.views.len()) || s.view_index(src.name) is .None {
             return .FilterGuarded
         }
         return .Other
@@ -780,11 +787,46 @@ priv fn args_have_unpinned_col(
     false
 }
 
+/// True when `e` reduces (through `.Alias` and unary `+`/`-`) to a column,
+/// `rowid`, or literal, or hits a depth/bounds/budget limit. SQLite's
+/// `sqlite3ExprCanBeNull` strips unary `+`/`-` and folds `e IS [NOT] NULL` to
+/// 0/1 in `WHERE` for `NOT NULL` columns (including `WITHOUT ROWID` and `STRICT`
+/// primary keys), so such operands cannot prove row dependence.
+priv fn is_foldable_null_operand(q: Query, e: ExprId, depth: u32, mut budget: u64) -> bool {
+    let cur = e
+    let d = depth
+    while d < MAX_EXPR_DEPTH && cur.raw.to_u64() < q.exprs.len() {
+        if !spend_push_step(mut budget, 1) { return true }
+        let node = q.exprs[cur.raw]
+        if (node.hint & PUSH_SUB_HINTS) != 0 || find_sub_by_target(q, cur) is .Some { return true }
+        match node.kind {
+            .Alias(x) | .Positive(x) | .Neg(x) => { cur = x; d += 1 }
+            .Col(_) | .Rowid | .Lit(_) | .Truth(_) => return true,
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn is_null_rhs(q: Query, e: ExprId, depth: u32, mut budget: u64) -> bool {
+    let cur = e
+    let d = depth
+    while d < MAX_EXPR_DEPTH && cur.raw.to_u64() < q.exprs.len() {
+        if !spend_push_step(mut budget, 1) { return true }
+        match q.exprs[cur.raw].kind {
+            .Alias(x) => { cur = x; d += 1 }
+            .Lit(.Null) => return true,
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// True when `e` references at least one stored, non-virtual local column that
 /// is neither bare-projected (so no outer `col = const` can propagate into it)
-/// nor pinned in `probe.filter`, and cannot be dropped by SQLite's syntactic
-/// `0 AND x`, `1 OR x`, or `x IN ()` folding. Such a projection cannot be
-/// hoisted by SQLite as a 0-column `WHERE` constant ahead of an index seek.
+/// nor pinned in `probe.filter`, and cannot be dropped by SQLite's `0 AND x`,
+/// `1 OR x`, `x IN ()`, or `NOT NULL` `IS [NOT] NULL` folding. Such an
+/// expression cannot be hoisted as a 0-column `WHERE` constant ahead of a seek.
 priv fn expr_has_unpinned_col(
     q: Query, tref: TableRef, e: ExprId, blocked: [bool], depth: u32, mut budget: u64,
 ) -> bool {
@@ -798,13 +840,20 @@ priv fn expr_has_unpinned_col(
         .CmpCol(x) => col_is_unpinned(tref, x.col, blocked),
         .Alias(x) | .Positive(x) | .Neg(x) | .Not(x) =>
             expr_has_unpinned_col(q, tref, x, blocked, next, mut budget),
-        .IsNull(x) => expr_has_unpinned_col(q, tref, x.operand, blocked, next, mut budget),
+        .IsNull(x) =>
+            !is_foldable_null_operand(q, x.operand, next, mut budget) &&
+            expr_has_unpinned_col(q, tref, x.operand, blocked, next, mut budget),
         .And(a, b) | .Or(a, b) =>
             expr_has_unpinned_col(q, tref, a, blocked, next, mut budget) &&
             expr_has_unpinned_col(q, tref, b, blocked, next, mut budget),
-        .Bin(x) =>
+        .Bin(x) => {
+            if (x.op == CMP_IS || x.op == CMP_IS_NOT) && is_null_rhs(q, x.rhs, next, mut budget) {
+                return !is_foldable_null_operand(q, x.lhs, next, mut budget) &&
+                    expr_has_unpinned_col(q, tref, x.lhs, blocked, next, mut budget)
+            }
             expr_has_unpinned_col(q, tref, x.lhs, blocked, next, mut budget) ||
-            expr_has_unpinned_col(q, tref, x.rhs, blocked, next, mut budget),
+                expr_has_unpinned_col(q, tref, x.rhs, blocked, next, mut budget)
+        }
         .Between(x) =>
             expr_has_unpinned_col(q, tref, x.operand, blocked, next, mut budget) ||
             expr_has_unpinned_col(q, tref, x.lo, blocked, next, mut budget) ||
@@ -915,7 +964,12 @@ priv fn classify_filter_safety(
 ) -> ProjSafety {
     if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= probe.exprs.len() { return .ConstFallible }
     if !spend_push_step(mut st.budget, 1) { return .ConstFallible }
-    match probe.exprs[e.raw].kind {
+    let node = probe.exprs[e.raw]
+    if (node.hint & PUSH_SUB_HINTS) != 0 || node.collate is .Some(.Unknown) ||
+        find_sub_by_target(probe, e) is .Some {
+        return .ConstFallible
+    }
+    match node.kind {
         .And(a, b) => {
             let la = classify_filter_safety(s, env, probe, ti, a, blocked, depth + 1, mut st)
             if la is .ConstFallible { return .ConstFallible }
