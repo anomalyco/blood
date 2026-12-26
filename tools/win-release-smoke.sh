@@ -132,6 +132,15 @@ blood-tools)
     "$exe" shim --dir "$tmp/shims" > "$tmp/shim.out" || fail "blood-tools shim exited $?"
     [ -f "$tmp/shims/rg" ] || fail "blood-tools shim wrote no rg shim"
     ;;
+bpm)
+    "$exe" --json --kernel --sort pid > "$tmp/bpm.json" || fail "bpm --json exited $?"
+    grep -q '"pid":4,' "$tmp/bpm.json" || fail "bpm --json did not list System (pid 4)"
+    grep -q '"name":"System"' "$tmp/bpm.json" || fail "bpm --json did not name System"
+    grep -q '"kernel":false' "$tmp/bpm.json" || fail "bpm --json listed no user process"
+    "$exe" --once --sort mem > "$tmp/bpm.txt" || fail "bpm --once exited $?"
+    grep -q '^ *PID USER' "$tmp/bpm.txt" || fail "bpm --once printed no header"
+    [ "$(wc -l < "$tmp/bpm.txt")" -ge 2 ] || fail "bpm --once printed no process rows"
+    ;;
 *)
     fail "no live smoke defined for '$tool' (add one here and in tools/win-release-targets.tsv)"
     ;;

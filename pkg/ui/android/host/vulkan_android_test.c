@@ -3105,6 +3105,8 @@ static VkFence g_img_fences[1];
 static VkQuadGpu g_vb_storage[2][9];
 static uint32_t draw_first[8], draw_vertices[8];
 static bool saw_icon;
+static TextRun g_last_runs[4];
+static uint32_t g_last_run_count;
 
 BloodVkText *blood_vk_text_create(
     JavaVM *vm, float scale, uint32_t max_image_dim_2d,
@@ -3145,6 +3147,11 @@ bool blood_vk_text_prepare(
     BloodVkTextFramePrep *out) {
     (void)vt; (void)frame_idx; (void)runs; (void)nr;
     (void)bytes; (void)nb; (void)clips; (void)nc;
+    g_last_run_count = nr;
+    if (runs != NULL && nr > 0u) {
+        uint32_t keep = nr < 4u ? nr : 4u;
+        memcpy(g_last_runs, runs, (size_t)keep * sizeof(TextRun));
+    }
     if (nr == 2 && runs[0].byte_len == 3 && runs[0].byte_off + 3 <= nb) {
         saw_icon = !memcmp(bytes + runs[0].byte_off, "★", 3) && runs[1].byte_off == 0 &&
             ui_run_band(runs) == 2 && nc == 2 && clips[1].rect[2] == 40;
@@ -3750,10 +3757,11 @@ static int test_card(void) {
     int waits_before = g_wait_fences_calls;
     g_card_destroy_calls = 0;
     CHECK(card_prepare_one(&r, &f, &draws, &text, 2.625f, &range));
-    // Reuses larger 120x100 texture for 58x48 card without waiting or freeing.
+    // Reuses larger 120x100 texture for snapped 59x48 card (x: floor(10.5)=10..ceil(52.5)=53 + 2*8)
+    // without waiting or freeing.
     CHECK(g_wait_fences_calls == waits_before && g_card_destroy_calls == 0);
-    CHECK(range.size.width == 58u && range.size.height == 48u);
-    CHECK(fabsf(range.pose.uv_scale[0] - (58.0f / 120.0f)) < 1e-6f);
+    CHECK(range.size.width == 59u && range.size.height == 48u);
+    CHECK(fabsf(range.pose.uv_scale[0] - (59.0f / 120.0f)) < 1e-6f);
     CHECK(fabsf(range.pose.uv_scale[1] - (48.0f / 100.0f)) < 1e-6f);
     CHECK(range.pose.alpha == 0.5f);
     uint64_t gkey = r.card.slots[0].pending;
@@ -4078,15 +4086,234 @@ static int test_multi_card(void) {
     g_rp_count = g_vp_count = g_sc_count = 0u;
     CHECK(vk_record_frame(&rr, &rr.frames[0], 0u, 0u, &rd, &text));
     CHECK(g_rp_count == 2u && g_vp_count == 2u && g_sc_count == 2u);
-    CHECK(g_rp_areas[0].width == 59u && g_rp_areas[0].height == 49u);
-    CHECK(g_rp_viewports[0].width == 58.0f && g_rp_viewports[0].height == 48.0f);
-    CHECK(g_rp_scissors[0].width == 58u && g_rp_scissors[0].height == 48u);
+    CHECK(g_rp_areas[0].width == 60u && g_rp_areas[0].height == 49u);
+    CHECK(g_rp_viewports[0].width == 59.0f && g_rp_viewports[0].height == 48.0f);
+    CHECK(g_rp_scissors[0].width == 59u && g_rp_scissors[0].height == 48u);
     // Exact-fit backing image clamps renderArea to slot size (no out-of-bounds +1).
-    rr.card.slots[0].size = (VkExtent2D){ 58u, 48u };
+    rr.card.slots[0].size = (VkExtent2D){ 59u, 48u };
     rr.card.slots[0].content = 0u;
     g_rp_count = g_vp_count = g_sc_count = 0u;
     CHECK(vk_record_frame(&rr, &rr.frames[0], 0u, 0u, &rd, &text));
-    CHECK(g_rp_areas[0].width == 58u && g_rp_areas[0].height == 48u);
+    CHECK(g_rp_areas[0].width == 59u && g_rp_areas[0].height == 48u);
+    return 0;
+}
+
+static TextRun make_banded_run(float x, float y, float sx, float sy, uint32_t band, bool overlay) {
+    TextRun tr = {
+        .rect = { x, y, 40.0f, 12.0f },
+        .shift = { sx, sy },
+        .align = (uint8_t)(UI_RUN_BANDED | UI_RUN_CLIP_INDEX | (overlay ? 0x80u : 0u)),
+        .size_milli = 16u * 64u,
+        .byte_len = 9u,
+    };
+    uint32_t lanes[4] = { UI_NO_CLIP, band, 0u, 0u };
+    memcpy(&tr.clip, lanes, sizeof(lanes));
+    return tr;
+}
+
+static int test_card_pixel_snap(void) {
+    const float s = 2.625f;
+    BloodAndroidRenderer r = {
+        .scale = s,
+        .max_image_dim_2d = 2048u,
+        .max_fb_width = 2048u,
+        .max_fb_height = 2048u,
+        .card = { .pass = FAKE_HANDLE(VkRenderPass, 9u), .pipeline = FAKE_HANDLE(VkPipeline, 10u) },
+    };
+    r.vk.GetPhysicalDeviceFormatProperties = sampled_format;
+    r.vk.CreateImage = no_card_memory;
+    r.vk.WaitForFences = stub_WaitForFences;
+    r.vk.DestroyImage = free_card_image;
+    r.card.slots[0].image = FAKE_HANDLE(VkImage, 1u);
+    r.card.slots[0].size = (VkExtent2D){ 300u, 200u };
+
+    // 1. Fractional axis-aligned VK_CARD_ROTATE (angle == 0) snaps to integer physical pixels:
+    //    box = {10.0, 20.3, 100.0, 50.0} at s = 2.625, pad = ceil(2 * 2.625) + 2 = 8.
+    //    x: floor(26.25) = 26, ceil(288.75) = 289 -> ox = 18 px, w = 263 + 16 = 279 px.
+    //    y: floor(53.2875) = 53, ceil(184.5375) = 185 -> oy = 45 px, h = 132 + 16 = 148 px.
+    QuadInst m = make_card_marker(VK_CARD_ROTATE, 2u, 3u, false, 0x4000u, 0x3800u); // alpha 0.5
+    m.rect = (blood_f32x4){ 10.0f, 20.3f, 100.0f, 50.0f };
+    VkQuadGpu rect = { .rect = { 10.0f, 20.3f, 100.0f, 50.0f }, .fill = { 1, 1, 1, 1 } };
+    VkTextQuadGpu glyph = { .rect = { 68.0f / s, 90.0f / s, 10.0f, 10.0f }, .color = { 0, 0, 0, 1 } };
+    BloodVkFrame f = { .vb_mapped = &rect };
+    BloodVkTextFramePrep text = { .vertices = &glyph };
+    text.band_counts[2] = 1u;
+    VkDraws draws = { .cards = { .items = { m }, .count = 1u } };
+    draws.counts[RECT][2] = 1u;
+    CardRange range = {0};
+    CHECK(card_prepare_one(&r, &f, &draws, &text, s, &range));
+    CHECK(fabsf(range.pose.rect[0] * s - 18.0f) < 1e-4f);
+    CHECK(fabsf(range.pose.rect[1] * s - 45.0f) < 1e-4f);
+    CHECK(range.size.width == 279u && range.size.height == 148u);
+    CHECK(fabsf(range.pose.rect[2] * s - 279.0f) < 1e-4f);
+    CHECK(fabsf(range.pose.rect[3] * s - 148.0f) < 1e-4f);
+    CHECK(fabsf(range.pose.uv_scale[0] - (279.0f / 300.0f)) < 1e-6f);
+    CHECK(fabsf(range.pose.uv_scale[1] - (148.0f / 200.0f)) < 1e-6f);
+    // Screen-pixel-snapped glyph (68, 90) lands on exact local texel (50, 45) within card_point eps.
+    CHECK(fabsf(glyph.rect[0] * s - 50.0f) < 0.002f);
+    CHECK(fabsf(glyph.rect[1] * s - 45.0f) < 0.002f);
+    uint64_t key = r.card.slots[0].pending;
+
+    // 2. Stationary card hits the cache across alpha changes and -0.0f angle.
+    set_f16_lane0(&draws.cards.items[0].border, 0x3400u); // 0.25
+    draws.cards.items[0].clip[0] = -0.0f;
+    rect.rect[0] = 10.0f; rect.rect[1] = 20.3f;
+    glyph.rect[0] = 68.0f / s; glyph.rect[1] = 90.0f / s;
+    CHECK(card_prepare_one(&r, &f, &draws, &text, s, &range));
+    CHECK(range.pose.alpha == 0.25f && r.card.slots[0].pending == key);
+
+    // 3. Negative fractional origin floors toward -infinity.
+    draws.cards.items[0].rect = (blood_f32x4){ -10.0f, -20.3f, 30.0f, 20.0f };
+    rect.rect[0] = -10.0f; rect.rect[1] = -20.3f;
+    glyph.rect[0] = 0.0f; glyph.rect[1] = 0.0f;
+    CHECK(card_prepare_one(&r, &f, &draws, &text, s, &range));
+    CHECK(fabsf(range.pose.rect[0] * s - (-35.0f)) < 1e-4f); // floor(-26.25) - 8
+    CHECK(fabsf(range.pose.rect[1] * s - (-62.0f)) < 1e-4f); // floor(-53.2875) - 8
+    CHECK(range.size.width == (uint32_t)(53 - (-27) + 16)); // ceil(52.5) = 53
+    CHECK(range.size.height == (uint32_t)(0 - (-54) + 16)); // ceil(-0.7875) = 0
+
+    // 4. vk_prepare_text shifts icons and re-bases encode.blood-shifted TextRuns to the
+    //    same snapped origin (26/s, 53/s), matching direct-draw glyph pixel snapping.
+    int saved_calls = g_text_prepare_calls;
+    bool saved_ok = g_text_ok, saved_lost = g_text_device_lost, saved_saw = saw_icon;
+    g_text_ok = true;
+    g_text_device_lost = false;
+    const float want_sx = (float)(26.0 / (double)s);
+    const float want_sy = (float)(53.0 / (double)s);
+    const uint8_t *label = (const uint8_t *)"star.fill";
+    CardMarkers cm = { .items = { m }, .count = 1u };
+    IconRun ic = { .rect = { 26.0f, 30.0f, 20.0f, 20.0f }, .kind = 2u << UI_ICON_BAND_LO_SHIFT,
+        .byte_len = 9u, .rgba = { 1, 2, 3, 255 } };
+    TextRun runs[3] = {
+        make_banded_run(26.0f - 10.0f, 30.0f - 20.3f, 10.0f, 20.3f, 2u, false),
+        make_banded_run(26.0f - 10.0f, 30.0f - 20.3f, 10.0f, 20.3f, 2u, true),  // overlay mismatch
+        make_banded_run(50.0f, 60.0f, 0.0f, 0.0f, 5u, false),                   // outside card
+    };
+    BloodVkTextFramePrep prep = {0};
+    CHECK(vk_prepare_text(&r, &ic, 1u, runs, 3u, label, 9u, NULL, 0u, &cm, &prep));
+    CHECK(g_last_run_count == 4u);
+    CHECK(fabsf(g_last_runs[0].shift[0] - want_sx) < 1e-6f && fabsf(g_last_runs[0].shift[1] - want_sy) < 1e-6f);
+    CHECK(fabsf((g_last_runs[0].rect[0] + g_last_runs[0].shift[0]) - 26.0f) < 1e-5f);
+    CHECK(fabsf(g_last_runs[1].shift[0] - want_sx) < 1e-6f && fabsf(g_last_runs[1].shift[1] - want_sy) < 1e-6f);
+    CHECK(fabsf((g_last_runs[1].rect[0] + g_last_runs[1].shift[0]) - 26.0f) < 1e-5f);
+    CHECK(fabsf((floorf(g_last_runs[1].rect[0] * s + 2e-3f) + g_last_runs[1].shift[0] * s) - 68.0f) < 1e-4f);
+    CHECK(g_last_runs[2].shift[0] == 10.0f && g_last_runs[2].shift[1] == 20.3f);
+    CHECK(g_last_runs[3].rect[0] == 50.0f && g_last_runs[3].shift[0] == 0.0f);
+
+    // Text-only frame (ni == 0) also snaps and reuses text_run_scratch in place.
+    // r0 = 26.3 dp -> 69.0375 px (direct draw 69 px, vs un-snapped 68.25 px).
+    TextRun *prev_scratch = r.text_run_scratch;
+    TextRun tr_only = make_banded_run(26.3f - 10.0f, 30.0f - 20.3f, 10.0f, 20.3f, 3u, false);
+    CHECK(vk_prepare_text(&r, NULL, 0u, &tr_only, 1u, label, 9u, NULL, 0u, &cm, &prep));
+    CHECK(g_last_run_count == 1u && r.text_run_scratch == prev_scratch);
+    CHECK(fabsf(g_last_runs[0].shift[0] - want_sx) < 1e-6f);
+    CHECK(fabsf((floorf(g_last_runs[0].rect[0] * s + 2e-3f) + g_last_runs[0].shift[0] * s) - 69.0f) < 1e-4f);
+
+    // Hardening: clamp cards->count to VK_MAX_CARDS and reject invalid clip[3] via card_marker_bands.
+    CardMarkers bad_cm = {0};
+    bad_cm.count = 99u;
+    bad_cm.items[0] = m; bad_cm.items[0].clip[3] = NAN;
+    bad_cm.items[1] = m; bad_cm.items[1].clip[3] = -1.0f;
+    bad_cm.items[2] = m; bad_cm.items[2].clip[3] = 300.0f;
+    bad_cm.items[3] = m; bad_cm.items[3].clip[3] = 1.0f; // last < first (2)
+    CHECK(vk_prepare_text(&r, &ic, 1u, &tr_only, 1u, label, 9u, NULL, 0u, &bad_cm, &prep));
+    CHECK(g_last_runs[0].shift[0] == 0.0f && g_last_runs[1].shift[0] == 10.0f);
+
+    // Invalid box/data markers do not shadow a later valid marker, and overlapping markers
+    // are skipped for icons just like text runs.
+    CardMarkers ov_cm = {0};
+    ov_cm.count = 3u;
+    ov_cm.items[0] = m; ov_cm.items[0].rect[2] = 0.0f;
+    ov_cm.items[1] = m; // bands [2, 3]
+    ov_cm.items[2] = make_card_marker(VK_CARD_ROTATE, 3u, 5u, false, 0x4100u, 0x3800u);
+    ov_cm.items[2].rect = (blood_f32x4){ 12.0f, 14.0f, 50.0f, 50.0f };
+    IconRun ics[2] = { ic, ic };
+    ics[1].kind = 4u << UI_ICON_BAND_LO_SHIFT; // only inside rejected overlapping marker
+    CHECK(vk_prepare_text(&r, ics, 2u, &tr_only, 1u, label, 9u, NULL, 0u, &ov_cm, &prep));
+    CHECK(g_last_run_count == 3u);
+    CHECK(fabsf(g_last_runs[0].shift[0] - want_sx) < 1e-6f);
+    CHECK(g_last_runs[1].shift[0] == 0.0f && g_last_runs[1].shift[1] == 0.0f);
+    CHECK(fabsf(g_last_runs[2].shift[0] - want_sx) < 1e-6f);
+
+    // Rotated VK_CARD_ROTATE (angle != 0) keeps raw origin shift and leaves TextRun untouched.
+    cm.items[0].clip[0] = 5.0f;
+    CHECK(vk_prepare_text(&r, &ic, 1u, &tr_only, 1u, label, 9u, NULL, 0u, &cm, &prep));
+    CHECK(g_last_runs[0].shift[0] == 10.0f && g_last_runs[0].shift[1] == 20.3f);
+    CHECK(g_last_runs[1].shift[0] == 10.0f && g_last_runs[1].shift[1] == 20.3f);
+
+    // 5. NaN / Inf / huge-coord / 2^24 edge / tiny-scale / VK_CARD_MAX_PIXELS fall back cleanly
+    //    with alpha scaling, without hitting CreateImage (no_card_memory).
+    const float bad_x[6] = { NAN, INFINITY, -INFINITY, 1e8f, -1e8f, 1e38f };
+    for (int i = 0; i < 6; i++) {
+        r.card.slots[0].image = FAKE_HANDLE(VkImage, 1u);
+        r.card.slots[0].size = (VkExtent2D){ 300u, 200u };
+        g_card_create_calls = 0;
+        draws.cards.items[0] = m;
+        draws.cards.items[0].rect[0] = bad_x[i];
+        rect.fill[3] = 1.0f;
+        glyph.color[3] = 1.0f;
+        CHECK(!card_prepare_one(&r, &f, &draws, &text, s, &range));
+        CHECK(g_card_create_calls == 0);
+        CHECK(fabsf(rect.fill[3] - 0.5f) < 1e-6f && fabsf(glyph.color[3] - 0.5f) < 1e-6f);
+    }
+    // x0 = 2^24 + 4 with pad = 4 (ox_px = 2^24) is rejected by both origin and bounds checks.
+    float dummy_sx = 0.0f, dummy_sy = 0.0f;
+    CHECK(!card_snap_origin(16777220.0f, 0.0f, 1.0f, &dummy_sx, &dummy_sy));
+    CHECK(!card_snap_origin(-1.0f, 0.0f, 1e-40f, &dummy_sx, &dummy_sy));
+    r.card.slots[0].image = FAKE_HANDLE(VkImage, 1u);
+    r.card.slots[0].size = (VkExtent2D){ 300u, 200u };
+    g_card_create_calls = 0;
+    draws.cards.items[0] = m;
+    draws.cards.items[0].rect[0] = 16777220.0f;
+    rect.fill[3] = 1.0f;
+    CHECK(!card_prepare_one(&r, &f, &draws, &text, 1.0f, &range));
+    CHECK(g_card_create_calls == 0 && fabsf(rect.fill[3] - 0.5f) < 1e-6f);
+
+    r.card.slots[0].image = FAKE_HANDLE(VkImage, 1u);
+    r.card.slots[0].size = (VkExtent2D){ 300u, 200u };
+    g_card_create_calls = 0;
+    draws.cards.items[0] = m;
+    rect.fill[3] = 1.0f;
+    CHECK(!card_prepare_one(&r, &f, &draws, &text, 1e-38f, &range));
+    CHECK(g_card_create_calls == 0 && fabsf(rect.fill[3] - 0.5f) < 1e-6f);
+
+    r.max_image_dim_2d = r.max_fb_width = r.max_fb_height = 16384u;
+    r.card.slots[0].image = FAKE_HANDLE(VkImage, 1u);
+    r.card.slots[0].size = (VkExtent2D){ 300u, 200u };
+    g_card_create_calls = 0;
+    draws.cards.items[0].rect = (blood_f32x4){ 0.5f, 0.0f, 4096.0f, 4096.0f };
+    rect.fill[3] = 1.0f;
+    CHECK(!card_prepare_one(&r, &f, &draws, &text, 1.0f, &range));
+    CHECK(g_card_create_calls == 0 && fabsf(rect.fill[3] - 0.5f) < 1e-6f);
+
+    // 6. VK_CARD_STRETCH is untouched (raw fractional origin, zero gutter, raw text shift).
+    r.card.slots[0].image = FAKE_HANDLE(VkImage, 2u);
+    r.card.slots[0].size = (VkExtent2D){ 300u, 200u };
+    QuadInst sm = make_card_marker(VK_CARD_STRETCH, 2u, 3u, false, 0x4200u, 0x0000u);
+    sm.rect = (blood_f32x4){ 10.0f, 20.3f, 16.0f, 12.0f };
+    sm.clip = (blood_f32x4){ 0.02f, 0.0f, 0.0f, 3.0f };
+    draws.cards.items[0] = sm;
+    rect.rect[0] = 10.0f; rect.rect[1] = 20.3f;
+    glyph.rect[0] = 12.0f; glyph.rect[1] = 22.3f;
+    CHECK(card_prepare_one(&r, &f, &draws, &text, s, &range));
+    CHECK(range.pose.rect[0] == 10.0f && range.pose.rect[1] == 20.3f);
+    CHECK(range.pose.rect[2] == 16.0f && range.pose.rect[3] == 12.0f);
+    CHECK(range.size.width == 42u && range.size.height == 32u);
+    CHECK(fabsf(range.pose.uv_scale[0] - (42.0f / 300.0f)) < 1e-6f);
+    CHECK(fabsf(range.pose.uv_scale[1] - (31.5f / 200.0f)) < 1e-6f);
+    CHECK(rect.rect[0] == 0.0f && rect.rect[1] == 0.0f);
+    cm.items[0] = sm;
+    CHECK(vk_prepare_text(&r, &ic, 1u, &tr_only, 1u, label, 9u, NULL, 0u, &cm, &prep));
+    CHECK(g_last_runs[0].shift[0] == 10.0f && g_last_runs[0].shift[1] == 20.3f);
+    CHECK(g_last_runs[1].shift[0] == 10.0f && g_last_runs[1].shift[1] == 20.3f);
+
+    free(r.text_clip_scratch);
+    free(r.text_byte_scratch);
+    free(r.text_run_scratch);
+    g_text_prepare_calls = saved_calls;
+    g_text_ok = saved_ok;
+    g_text_device_lost = saved_lost;
+    saw_icon = saved_saw;
     return 0;
 }
 
@@ -4673,6 +4900,7 @@ static int run_scene_tests(void) {
 int main(void) {
     if (test_card()) return 1;
     if (test_multi_card()) return 1;
+    if (test_card_pixel_snap()) return 1;
     if (run_renderer_tests()) return 1;
     return run_scene_tests();
 }
