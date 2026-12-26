@@ -110,12 +110,13 @@ pub fn http.poll.timeout_until(deadline_ns: Option<u64>, max_slice_ns: Option<u6
     }
 }
 
-/// Runs one `std.sys.Poll.wait` slice for `timeout_ns`, treating `EINTR` as `0` ready events.
+/// Clears `events` and runs one `std.sys.Poll.wait` slice for `timeout_ns`, treating `EINTR` as `0` ready events.
 pub fn http.poll.wait_once(
     mut poll: std.sys.Poller,
     mut events: Vec<std.sys.PollEvent>,
     timeout_ns: Option<u64>,
 ) -> u64 needs { std.sys.Poll } fails { std.sys.IoError } {
+    events.clear()
     let wait_res = try std.sys.Poll.wait(mut poll, mut events, timeout_ns)
     match wait_res {
         .Ok(n) => n,
@@ -242,6 +243,35 @@ priv fn socket_wait_fault(
     }
 }
 
+/// Returns `Some(EIO)` or `Some(EPIPE)` when a strictly write-only `Poll.wait` wakeup reported
+/// `error` or `hangup` without `writable` across `events` (for example `WSAPoll` reporting
+/// `POLLHUP` without `POLLWRNORM`, or `epoll` reporting `EPOLLHUP` without `EPOLLOUT`).
+/// Callers still attempt one post-wakeup I/O step first so the socket's own error (such as
+/// `ECONNRESET` or a buffered TLS alert) or progress surfaces, failing with this errno only if
+/// that step stays blocked without progress.
+priv fn write_poll_errno(want: std.sys.Interest, events: [std.sys.PollEvent]) -> Option<i32> {
+    if !want.contains(.Writable) || want.contains(.Readable) { return .None }
+    let writable = false
+    let hangup = false
+    let failed = false
+    for i in 0..events.len() {
+        let ev = events[i]
+        if ev.writable { writable = true }
+        if ev.hangup { hangup = true }
+        if ev.error { failed = true }
+    }
+    if writable || (!hangup && !failed) { return .None }
+    .Some(if failed { std.os.EIO } else { std.os.EPIPE })
+}
+
+priv fn socket_fail_write_poll(poll_errno: Option<i32>, deadline: u64)
+    needs { std.sys.Clock } fails { SocketFault } {
+    if poll_errno is .Some(code) {
+        if socket_expired(deadline) { fail .Timeout }
+        fail .Io(std.sys.io_of(code, "poll"))
+    }
+}
+
 /// Writes `tx[start..]` under `deadline`, retrying `WouldBlock`/`EAGAIN`, `EINTR`, and short writes.
 priv fn socket_send_fd(
     fd: std.os.Fd,
@@ -254,14 +284,23 @@ priv fn socket_send_fd(
     socket_check_cancel()?
     let total: u64 = tx.len()
     let sent: u64 = start
+    let want = std.sys.Interest.of(.Writable)
     while sent < total {
-        socket_wait_fault(fd.borrow(), mut poll, mut events, std.sys.Interest.of(.Writable), deadline)?
+        socket_wait_fault(fd.borrow(), mut poll, mut events, want, deadline)?
+        let poll_errno = write_poll_errno(want, events.view_of())
         let step: Option<u64> = try {
             .Some(std.sys.Net.send_from(fd, tx, sent)?)
         } catch {
             err => {
                 socket_check_cancel()?
-                if socket_is_retryable(err) { .None } else { fail .Io(err) }
+                if fetch_is_errno(err, std.os.EINTR) {
+                    .None
+                } else if fetch_is_errno(err, std.os.EAGAIN) {
+                    socket_fail_write_poll(poll_errno, deadline)?
+                    .None
+                } else {
+                    fail .Io(err)
+                }
             },
         }
         if step is .Some(n) {
@@ -335,27 +374,39 @@ priv fn tls_send_slice(
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SocketFault } {
     socket_check_cancel()?
     let at: u64 = 0
+    let want = std.sys.Interest.of(.Writable)
     while at < data.len() || stream.wants_write() {
-        socket_wait_fault(stream.borrow_fd(), mut poll, mut events, std.sys.Interest.of(.Writable), deadline)?
-        if at == data.len() {
-            if stream.flush() is tls.io.Flush.Failed { error } {
-                socket_check_cancel()?
-                fail tls_socket_fault(move error)
-            }
+        socket_wait_fault(stream.borrow_fd(), mut poll, mut events, want, deadline)?
+        let poll_errno = write_poll_errno(want, events.view_of())
+        let before_pw = stream.pending_write()
+        let stalled = if at == data.len() {
+            let flushed = stream.flush()
             socket_check_cancel()?
-            continue
+            match flushed {
+                .Done => false,
+                .Pending => stream.pending_write() >= before_pw,
+                .Failed { error } => fail tls_socket_fault(move error),
+            }
+        } else {
+            let n: u64 = std.num.min<u64>(TLS_WRITE_CHUNK, data.len() - at)
+            let current = move stream
+            let (next, flow) = current.write(data[at..at + n])
+            stream = next
+            socket_check_cancel()?
+            match flow {
+                .Moved(sent) => {
+                    if sent == 0 { fail .Short }
+                    at += sent
+                    // `Stream.write` returns `Moved` once plaintext is sealed, even when 0
+                    // ciphertext bytes left the socket; `before_pw > 0` drained prior bytes first.
+                    before_pw == 0 && stream.wants_write() && stream.sent_bytes() == 0
+                },
+                .Blocked => stream.pending_write() >= before_pw,
+                .Ended => fail .Short,
+                .Failed(error) => fail tls_socket_fault(move error),
+            }
         }
-        let n: u64 = std.num.min<u64>(TLS_WRITE_CHUNK, data.len() - at)
-        let current = move stream
-        let (next, flow) = current.write(data[at..at + n])
-        stream = next
-        socket_check_cancel()?
-        match flow {
-            .Moved(sent) => if sent == 0 { fail .Short } else { at += sent },
-            .Blocked => (),
-            .Ended => fail .Short,
-            .Failed(error) => fail tls_socket_fault(move error),
-        }
+        if stalled { socket_fail_write_poll(poll_errno, deadline)? }
     }
 }
 
@@ -434,7 +485,7 @@ priv fn socket_read(mut io: SocketIO, mut plain: std.bytes.Bytes, deadline: u64)
 priv fn socket_handshake_io(move initial: tls.io.Handshake, move poll: std.sys.Poller, deadline: u64) -> (SocketIO, Option<str>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SocketFault } {
     let events: Vec<std.sys.PollEvent> = []
-    loop (hs: tls.io.Handshake = initial) {
+    loop (hs: tls.io.Handshake = initial, poll_errno: Option<i32> = .None) {
         if std.tasks.scope_cancelled() {
             hs.close()
             fetch_close_poll(mut poll)
@@ -445,6 +496,9 @@ priv fn socket_handshake_io(move initial: tls.io.Handshake, move poll: std.sys.P
             fetch_close_poll(mut poll)
             fail .Timeout
         }
+        let before_pw = hs.pending_write()
+        let before_br = hs.buffered_read()
+        let before_ww = hs.wants_write()
         let progress = try { hs.advance()? } catch {
             err => {
                 fetch_close_poll(mut poll)
@@ -463,10 +517,18 @@ priv fn socket_handshake_io(move initial: tls.io.Handshake, move poll: std.sys.P
                 break (SocketIO { transport: .Tls(stream), poll, events }, alpn)
             },
             .Waiting(next) => {
+                let progressed = next.pending_write() != before_pw
+                    || next.buffered_read() != before_br
+                    || next.wants_write() != before_ww
                 let want: std.sys.Interest = if next.wants_write() { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
-                try { socket_wait_fault(next.borrow_fd(), mut poll, mut events, want, deadline)? }
-                catch { err => { next.close(); fetch_close_poll(mut poll); fail err } }
-                continue(next)
+                try {
+                    if !progressed {
+                        socket_check_cancel()?
+                        socket_fail_write_poll(poll_errno, deadline)?
+                    }
+                    socket_wait_fault(next.borrow_fd(), mut poll, mut events, want, deadline)?
+                } catch { err => { next.close(); fetch_close_poll(mut poll); fail err } }
+                continue(next, write_poll_errno(want, events.view_of()))
             },
         }
     }
@@ -489,6 +551,7 @@ priv fn socket_close_before(move io: SocketIO, until: u64)
                 return
             }
             let deadline = std.num.min<u64>(until, sat_add_u64(std.sys.Clock.now(), FETCH_CLOSE_BUDGET_NS))
+            let want = std.sys.Interest.of(.Writable)
             loop (outcome: tls.io.Shutdown = stream.shutdown_write()) {
                 match move outcome {
                     .Done | .Failed { .. } => {
@@ -496,7 +559,7 @@ priv fn socket_close_before(move io: SocketIO, until: u64)
                         break
                     },
                     .Pending { closing } => {
-                        let waited: SocketWait = try { socket_wait_fd(closing.borrow(), mut poll, mut events, std.sys.Interest.of(.Writable), deadline)? } catch {
+                        let waited: SocketWait = try { socket_wait_fd(closing.borrow(), mut poll, mut events, want, deadline)? } catch {
                             std.sys.IoError { .. } => .TimedOut,
                         }
                         if !(waited is .Ready) || std.tasks.scope_cancelled() || socket_expired(deadline) {
@@ -504,7 +567,20 @@ priv fn socket_close_before(move io: SocketIO, until: u64)
                             closing.close()
                             break
                         }
-                        continue(closing.finish())
+                        let had_poll_err = write_poll_errno(want, events.view_of()) is .Some
+                        match closing.finish() {
+                            .Pending { closing: next } => {
+                                // `Closing` is best-effort and exposes no `pending_write`, so stop
+                                // after one still-pending drain on a non-writable hangup or error.
+                                if had_poll_err {
+                                    fetch_close_poll(mut poll)
+                                    next.close()
+                                    break
+                                }
+                                continue(.Pending { closing: next })
+                            },
+                            done => continue(done),
+                        }
                     },
                 }
             }
