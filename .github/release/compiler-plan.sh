@@ -23,6 +23,7 @@ fi
 event=${GITHUB_EVENT_NAME:-workflow_dispatch}
 ref=${GITHUB_REF:-}
 publish=${INPUT_PUBLISH:-false}
+dev_cut=${INPUT_DEV_CUT:-false}
 input_tag=${INPUT_TAG:-}
 open_seed_pr=${INPUT_OPEN_SEED_PR:-true}
 include_linux_arm64=${INPUT_INCLUDE_LINUX_ARM64:-true}
@@ -30,6 +31,7 @@ include_windows=${INPUT_INCLUDE_WINDOWS:-true}
 input_release_sha=${INPUT_RELEASE_SHA:-}
 event_repo_private=${EVENT_REPO_PRIVATE:-false}
 initial_release=${INITIAL_RELEASE:-false}
+skip_dev_cut=false
 
 case "$publish" in
   true | false) ;;
@@ -55,8 +57,47 @@ case "$initial_release" in
   true | false) ;;
   *) die "Invalid INITIAL_RELEASE: '$initial_release' (expected true or false)." ;;
 esac
-if [ "$initial_release" = true ] && [ "$publish" = true ]; then
-  die "INITIAL_RELEASE=true is only valid when publish=false."
+case "$dev_cut" in
+  true | false) ;;
+  *) die "Invalid dev_cut input: '$dev_cut' (expected true or false)." ;;
+esac
+if [ "$event" = schedule ]; then
+  if [ "${GITHUB_REPOSITORY:-}" != "anomalyco/blood" ] || [ "$event_repo_private" = true ] || [ "$ref" != refs/heads/dev ]; then
+    skip_dev_cut=true
+    dev_cut=false
+    publish=false
+    open_seed_pr=false
+    include_linux_arm64=false
+    include_windows=false
+    if [ -n "${GITHUB_OUTPUT:-}" ]; then
+      {
+        echo "version="
+        echo "release_version="
+        echo "tag="
+        echo "prev_tag="
+        echo "release_sha="
+        echo "publish=false"
+        echo "dev_cut=false"
+        echo "skip_dev_cut=true"
+        echo "open_seed_pr=false"
+        echo "include_linux_arm64=false"
+        echo "include_windows=false"
+      } >> "$GITHUB_OUTPUT"
+    fi
+    echo "plan: skipping scheduled dev cut outside public anomalyco/blood refs/heads/dev."
+    exit 0
+  fi
+  dev_cut=true
+  publish=false
+  open_seed_pr=false
+  include_linux_arm64=true
+  include_windows=true
+fi
+if [ "$dev_cut" = true ] && [ "$publish" = true ]; then
+  die "Cannot combine dev_cut=true with publish=true."
+fi
+if [ "$initial_release" = true ] && { [ "$publish" = true ] || [ "$dev_cut" = true ]; }; then
+  die "INITIAL_RELEASE=true is only valid when publish=false and dev_cut=false."
 fi
 
 if [ -n "$input_release_sha" ]; then
@@ -70,7 +111,7 @@ base_sha=${GITHUB_SHA:-$(git -C "$root" rev-parse --verify HEAD 2>/dev/null || t
 is_git_sha "$base_sha" || die "Could not resolve base commit SHA ('$base_sha')."
 target_sha=${input_release_sha:-$base_sha}
 
-if [ "$publish" = true ] || [ "$target_sha" != "$base_sha" ]; then
+if [ "$publish" = true ] || [ "$dev_cut" = true ] || [ "$target_sha" != "$base_sha" ]; then
   repo=${GITHUB_REPOSITORY:-}
   [[ "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] ||
     die "Invalid or missing GITHUB_REPOSITORY: '$repo'."
@@ -179,34 +220,99 @@ if [ "$publish" = true ]; then
     die "$pending_path is $pending_size bytes (limit 4096). Shorten it and regenerate with \`sh tools/release-diff.sh\`."
   LC_ALL=C tr -d '\000' < "$plan_tmp/pending.md" | cmp -s -- - "$plan_tmp/pending.md" ||
     die "$pending_path contains NUL bytes. Regenerate it with \`sh tools/release-diff.sh\`."
+elif [ "$dev_cut" = true ]; then
+  [ "$event" = schedule ] || [ "$event" = workflow_dispatch ] ||
+    die "dev_cut requires schedule or workflow_dispatch (got '$event')."
+  [ "$repo" = "anomalyco/blood" ] && [ "$event_repo_private" != true ] ||
+    die "dev_cut is only allowed on public anomalyco/blood (refusing private or fork cut)."
+  [ "$ref" = refs/heads/dev ] ||
+    die "dev_cut is only allowed on refs/heads/dev (got '$ref')."
+  [ -z "$input_tag" ] ||
+    die "Leave 'tag' empty when dev_cut=true; dev prerelease tags are computed automatically."
+  [ -z "$input_release_sha" ] ||
+    die "Leave 'release_sha' empty when dev_cut=true; nightly dev cuts always target HEAD of dev."
+  open_seed_pr=false
+  verify_workflows_match_main "$repo" "$target_sha"
+
+  # Skip cleanly if HEAD already has a published dev prerelease cut (avoids duplicate nightly builds).
+  existing_dev_tag=$(gh api "repos/$repo/releases?per_page=50" | jq -r --arg sha "$target_sha" '
+    [.[]
+      | select(.draft == false and .prerelease == true
+        and (.tag_name | test("\\Av(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)-dev\\."))
+        and .target_commitish == $sha)
+      | .tag_name] | .[0] // ""
+  ') || die "Could not inspect recent releases for $repo."
+  if [ -n "$existing_dev_tag" ]; then
+    skip_dev_cut=true
+    dev_cut=false
+    include_linux_arm64=false
+    include_windows=false
+    release_version=${existing_dev_tag#v}
+    expected_tag=$existing_dev_tag
+  else
+    seed_ver=${prev_tag#v}
+    cmp_seed=$(semver_cmp "$version" "$seed_ver") ||
+      die "Could not compare compiler version '$version' against seed '$seed_ver'."
+    if [ "$cmp_seed" -gt 0 ]; then
+      next_base=$version
+    else
+      IFS=. read -r v_maj v_min v_pat <<< "$version"
+      next_base="${v_maj}.${v_min}.$((v_pat + 1))"
+    fi
+    utc_date=${DEV_CUT_DATE:-$(date -u +%Y%m%d)}
+    [[ "$utc_date" =~ ^[1-9][0-9]{7}$ ]] || die "Invalid DEV_CUT_DATE: '$utc_date'."
+    run_num=${GITHUB_RUN_NUMBER:-1}
+    [[ "$run_num" =~ ^[1-9][0-9]*$ ]] || die "Invalid GITHUB_RUN_NUMBER: '$run_num'."
+    release_version="${next_base}-dev.${utc_date}.${run_num}"
+    is_dev_semver "$release_version" || die "Computed invalid dev version '$release_version'."
+    expected_tag="v$release_version"
+    check_tag_and_release_absent "$repo" "$expected_tag"
+  fi
 else
   if [ -n "$input_tag" ]; then
     die "The 'tag' input ('$input_tag') is only valid when publish=true; leave it empty for a check run."
   fi
   open_seed_pr=false
+  release_version=$version
 fi
+release_version=${release_version:-$version}
 
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   {
     echo "version=$version"
+    echo "release_version=$release_version"
     echo "tag=$expected_tag"
     echo "prev_tag=$prev_tag"
     echo "release_sha=$target_sha"
     echo "publish=$publish"
+    echo "dev_cut=$dev_cut"
+    echo "skip_dev_cut=$skip_dev_cut"
     echo "open_seed_pr=$open_seed_pr"
     echo "include_linux_arm64=$include_linux_arm64"
     echo "include_windows=$include_windows"
   } >> "$GITHUB_OUTPUT"
 fi
 
-echo "plan: version=$version tag=$expected_tag prev_tag=$prev_tag release_sha=$target_sha publish=$publish open_seed_pr=$open_seed_pr include_linux_arm64=$include_linux_arm64 include_windows=$include_windows"
+mode_label=check
+if [ "$publish" = true ]; then
+  mode_label=publish
+elif [ "$dev_cut" = true ]; then
+  mode_label=dev-cut
+elif [ "$skip_dev_cut" = true ]; then
+  mode_label=dev-cut-skipped
+fi
+echo "plan: version=$version release_version=$release_version tag=$expected_tag prev_tag=$prev_tag release_sha=$target_sha publish=$publish dev_cut=$dev_cut skip_dev_cut=$skip_dev_cut open_seed_pr=$open_seed_pr include_linux_arm64=$include_linux_arm64 include_windows=$include_windows"
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
     echo "### Compiler release plan"
-    echo "- Version: \`$version\` (\`$expected_tag\`)"
+    echo "- Compiler version: \`$version\`"
+    echo "- Release version: \`$release_version\` (\`$expected_tag\`)"
     echo "- Previous seed: \`$prev_tag\`"
     echo "- Release commit: \`$target_sha\`"
-    echo "- Mode: \`$([ "$publish" = true ] && echo publish || echo check)\`"
+    echo "- Mode: \`$mode_label\`"
+    if [ "$skip_dev_cut" = true ]; then
+      echo "- Skipped: commit \`$target_sha\` is already published as \`$expected_tag\`"
+    fi
     echo "- Open seed-bump PR: \`$open_seed_pr\`"
     echo "- Linux arm64: \`$include_linux_arm64\`"
     echo "- Windows x86_64 (experimental in 0.x): \`$include_windows\`"
