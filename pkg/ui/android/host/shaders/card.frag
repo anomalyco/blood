@@ -8,7 +8,7 @@ layout(push_constant) uniform Pose {
     vec2 stretch;
     vec2 uv_scale;
     float scale;
-    float _pad;
+    float fade_top;
     vec4 clip;
     vec4 clip_radii;
 } pose;
@@ -84,11 +84,20 @@ void main() {
             discard;
         }
     }
+    if (pose.fade_top > 1e-3) {
+        cov *= clamp((uv.y * pose.rect.w) / pose.fade_top, 0.0, 1.0);
+        if (cov <= 0.0005) {
+            discard;
+        }
+    }
     vec2 suv = uv;
     if (pose.stretch.x != 0.0 || pose.stretch.y != 0.0) {
         vec2 src = vec2(stretch_coord(uv.x, pose.stretch.x), stretch_coord(uv.y, pose.stretch.y));
         vec2 max_uv = max(pose.uv_scale - 0.5 / vec2(textureSize(card, 0)), vec2(0.0));
         suv = clamp(src * pose.uv_scale, vec2(0.0), max_uv);
+    } else if (pose.uv_scale.x != 1.0 || pose.uv_scale.y != 1.0) {
+        vec2 max_uv = max(pose.uv_scale - 0.5 / vec2(textureSize(card, 0)), vec2(0.0));
+        suv = clamp(uv * pose.uv_scale, vec2(0.0), max_uv);
     }
     // Sampling the attachment's own format filters premultiplied RGBA
     // in the same space the main pass uses for blending.

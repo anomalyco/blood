@@ -314,8 +314,24 @@ static bool test_text_shift_and_multiframe(bool prefer_warp, const char *png_pat
         && (w_tab_i > 10.0f && fabsf(w_tab_w - w_tab_i) < 0.5f)
         && (w_u17_i > 10.0f && fabsf(w_u17_w - w_u17_i) < 0.5f)
         && (w_u16_w > w_u16_i * 1.5f);
+    static const char mw_sample[] = "Hamburgefontsiv 0123456789";
+    static const char fam_var[] = "Segoe UI Variable Text";
+    static const char fam_segoe[] = "Segoe UI";
+    float w_400 = ui_text_measure(ui_gpu_text(g), SCALE, (const uint8_t *)mw_sample, sizeof(mw_sample) - 1u, 28.0f, 0u, NULL, 0u);
+    float w_500 = ui_text_measure(ui_gpu_text(g), SCALE, (const uint8_t *)mw_sample, sizeof(mw_sample) - 1u, 28.0f, 1u, NULL, 0u);
+    float w_600 = ui_text_measure(ui_gpu_text(g), SCALE, (const uint8_t *)mw_sample, sizeof(mw_sample) - 1u, 28.0f, 2u, NULL, 0u);
+    float w_700 = ui_text_measure(ui_gpu_text(g), SCALE, (const uint8_t *)mw_sample, sizeof(mw_sample) - 1u, 28.0f, 3u, NULL, 0u);
+    bool has_var = ui_gpu_register_face(g, 19u, (const uint8_t *)fam_var, sizeof(fam_var) - 1u, 1u);
+    bool w_ok = (w_400 <= w_500 && w_500 <= w_600 && w_600 <= w_700)
+             && (!has_var || (w_400 < w_500 && w_500 < w_600));
+    if (ui_gpu_register_face(g, 20u, (const uint8_t *)fam_segoe, sizeof(fam_segoe) - 1u, UI_FACE_LIGHT)
+        && ui_gpu_register_face(g, 21u, (const uint8_t *)fam_segoe, sizeof(fam_segoe) - 1u, 3u)) {
+        float w_sl = ui_text_measure(ui_gpu_text(g), SCALE, (const uint8_t *)mw_sample, sizeof(mw_sample) - 1u, 28.0f, 20u, NULL, 0u);
+        float w_sb = ui_text_measure(ui_gpu_text(g), SCALE, (const uint8_t *)mw_sample, sizeof(mw_sample) - 1u, 28.0f, 21u, NULL, 0u);
+        w_ok = w_ok && (w_sl > 10.0f && w_sl < w_sb);
+    }
     bool meas_ok = (w1 > 10.0f && w2 > w1 * 1.6f && w3 > w1 * 1.7f && w3 < w1 * 2.3f) &&
-                   (w_mono_i > 10.0f && fabsf(w_mono_w - w_mono_i) < 0.5f) && user_meas_ok;
+                   (w_mono_i > 10.0f && fabsf(w_mono_w - w_mono_i) < 0.5f) && user_meas_ok && w_ok;
 
     // UTF-8 text including non-ASCII fallback (café + em-dash + CJK) and CJK rendered via custom .ttf slot 17!
     static const char text[] = "Blood UI on Windows" "Georgia" "let x = 1" "caf\xC3\xA9 \xE2\x80\x94 \xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E";
