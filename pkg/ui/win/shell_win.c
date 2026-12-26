@@ -2968,12 +2968,43 @@ static void clamp_window_to_work(
     }
 }
 
+enum { WIN_TITLE_CAP = 256 };
+
+// Copies up to WIN_TITLE_CAP - 1 valid UTF-8 bytes (stopping at the first NUL) into dst.
+static size_t win_copy_title_utf8(char dst[WIN_TITLE_CAP], const uint8_t *title, uint64_t title_len) {
+    size_t tl = 0u;
+    if (title && title_len > 0uLL) {
+        const size_t cap = (size_t)WIN_TITLE_CAP - 1u;
+        size_t max_t = title_len < (uint64_t)cap ? (size_t)title_len : cap;
+        const uint8_t *nul = memchr(title, 0, max_t);
+        if (nul) max_t = (size_t)(nul - title);
+        tl = ui_utf8_clamp(title, max_t, max_t);
+        if (tl > 0u) memcpy(dst, title, tl);
+    }
+    dst[tl] = '\0';
+    return tl;
+}
+
+// Converts a NUL-terminated UTF-8 title (at most WIN_TITLE_CAP - 1 bytes, hence at most
+// WIN_TITLE_CAP - 1 UTF-16 code units plus NUL) into dst, or copies fallback when empty or on
+// failure. With cbMultiByte = -1, cchWideChar must include the trailing NUL.
+static void win_title_to_wide(const char *title_utf8, wchar_t dst[WIN_TITLE_CAP], const wchar_t *fallback) {
+    if (title_utf8 && title_utf8[0] != '\0') {
+        int n = MultiByteToWideChar(CP_UTF8, 0u, title_utf8, -1, dst, WIN_TITLE_CAP);
+        if (n > 0) {
+            dst[WIN_TITLE_CAP - 1] = L'\0';
+            return;
+        }
+    }
+    wcscpy_s(dst, (size_t)WIN_TITLE_CAP, fallback);
+}
+
 static bool init_windowed_surface(WinShell *s) {
     if (!win_wndclass_acquire()) return false;
 
-    wchar_t wtitle[256];
-    int tn = MultiByteToWideChar(CP_UTF8, 0u, s->title, -1, wtitle, 255);
-    if (tn <= 0) wcscpy_s(wtitle, 256u, L"Blood UI");
+    _Static_assert(sizeof(s->title) == (size_t)WIN_TITLE_CAP, "WinShell.title must match WIN_TITLE_CAP");
+    wchar_t wtitle[WIN_TITLE_CAP];
+    win_title_to_wide(s->title, wtitle, L"Blood UI");
 
     // Keep WS_OVERLAPPEDWINDOW (including WS_CAPTION, which CreateWindowExW adds to WS_OVERLAPPED
     // anyway): stripping WS_CAPTION after creation makes SW_MAXIMIZE cover the taskbar and drop
@@ -3715,15 +3746,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
     s->hcursor = LoadCursorW(NULL, IDC_ARROW);
     s->prefer_warp = env_flag_set(L"BLOOD_UI_PREFER_WARP");
 
-    size_t tl = 0u;
-    if (title && title_len > 0uLL) {
-        size_t max_t = title_len < (uint64_t)(sizeof(s->title) - 1u) ? (size_t)title_len : (sizeof(s->title) - 1u);
-        const uint8_t *nul = memchr(title, 0, max_t);
-        if (nul) max_t = (size_t)(nul - title);
-        tl = ui_utf8_clamp(title, max_t, max_t);
-        if (tl > 0u) memcpy(s->title, title, tl);
-    }
-    if (tl == 0u) {
+    if (win_copy_title_utf8(s->title, title, title_len) == 0u) {
         snprintf(s->title, sizeof(s->title), "Blood UI");
     }
 
@@ -4020,23 +4043,14 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
 uint64_t blood_ui_set_title(uint64_t host, const uint8_t *title, uint64_t title_len) {
     BORROW_SHELL(s, host);
     if (!s || (title_len > 0uLL && !title)) return 0uLL;
-    size_t tl = 0u;
-    if (title && title_len > 0uLL) {
-        size_t max_t = title_len < (uint64_t)(sizeof(s->title) - 1u) ? (size_t)title_len : (sizeof(s->title) - 1u);
-        const uint8_t *nul = memchr(title, 0, max_t);
-        if (nul) max_t = (size_t)(nul - title);
-        tl = ui_utf8_clamp(title, max_t, max_t);
-        if (tl > 0u) memcpy(s->title, title, tl);
-    }
-    s->title[tl] = '\0';
+    (void)win_copy_title_utf8(s->title, title, title_len);
     AcquireSRWLockShared(&s->a11y_mu);
     if (s->a11y) ui_win_a11y_set_title(s->a11y, s->title);
     ReleaseSRWLockShared(&s->a11y_mu);
     if (s->headless) return 1uLL;
     if (!s->hwnd) return 0uLL;
-    wchar_t wtitle[256];
-    int wn = tl > 0u ? MultiByteToWideChar(CP_UTF8, 0u, s->title, (int)tl, wtitle, 255) : 0;
-    wtitle[wn > 0 ? wn : 0] = L'\0';
+    wchar_t wtitle[WIN_TITLE_CAP];
+    win_title_to_wide(s->title, wtitle, L"");
     return SetWindowTextW(s->hwnd, wtitle) ? 1uLL : 0uLL;
 }
 
