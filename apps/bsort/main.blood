@@ -33,7 +33,7 @@ pub fn main() -> u8 {
                 std.os.Errno { .. } => .None,
             }
             let raw_args: Vec<std.bytes.Bytes> = std.os.args_bytes()
-            let (code, caught) = exec_raw_with_prog_status(CLI_PROG, raw_args.view_of(), .Native)
+            let (code, caught) = exec_raw_with_prog_status(CLI_PROG, raw_args.view_of())
             let broken_pipe: bool = false
             if caught is .Some(number) {
                 if number == std.sys.SIGPIPE { broken_pipe = true }
@@ -149,35 +149,36 @@ priv fn main_physical_bytes_raw(raw: [std.bytes.Bytes]) -> u64 needs { std.sys.F
     match main_meminfo_bytes(text, "MemTotal:") { .Some(b) if b > 0 => b, _ => CLI_PHYS_BYTES }
 }
 
-/// Probes host memory to bound a single run below both available RAM and `EXT_MAX_CHUNK`.
-/// Default runs use half of Linux `MemAvailable` (a quarter when only total RAM is reported);
-/// explicit `-S` is honored up to three quarters of reported RAM to leave headroom for runtime
-/// and I/O buffers.
+/// Probes host-reported memory to bound a single run below both reported RAM and its ceiling.
+/// Default runs stay capped at `EXT_BASE_CHUNK` (512 MiB) because host `/proc/meminfo` omits
+/// Linux cgroup limits, shrinking to half of `MemAvailable` (a quarter of total RAM) only on
+/// low-memory hosts. Explicit `-S` is honored up to three quarters of host-reported RAM within
+/// `EXT_MAX_CHUNK` to leave headroom for runtime and I/O buffers.
 priv fn main_probe_chunk_cap(opts: Options) -> u64 needs { std.sys.Fs, DarwinHostMem } {
     let explicit = opts.buffer_size != 0
-    let fallback = if explicit { EXT_MAX_CHUNK } else { EXT_BASE_CHUNK }
+    let ceiling = if explicit { EXT_MAX_CHUNK } else { EXT_BASE_CHUNK }
     let (mem, is_avail): (u64, bool) = if std.os.macos() {
-        match DarwinHostMem.memsize() { .Some(b) if b > 0 => (b, false), _ => return fallback }
+        match DarwinHostMem.memsize() { .Some(b) if b > 0 => (b, false), _ => return ceiling }
     } else if std.os.linux() {
-        let raw = try { std.sys.Fs.read("/proc/meminfo")? } catch { std.sys.IoError { .. } => return fallback }
+        let raw = try { std.sys.Fs.read("/proc/meminfo")? } catch { std.sys.IoError { .. } => return ceiling }
         let text = std.bytes.to_str(raw.view_of()) ?? ""
         match main_meminfo_bytes(text, "MemAvailable:") {
             .Some(b) => (b, true),
             .None => match main_meminfo_bytes(text, "MemTotal:") {
                 .Some(b) if b > 0 => (b, false),
-                _ => return fallback,
+                _ => return ceiling,
             },
         }
     } else {
-        return fallback
+        return ceiling
     }
     let budget = if explicit { mem - mem / 4 } else if is_avail { mem / 2 } else { mem / 4 }
-    std.num.clamp<u64>(budget, EXT_PAR_SPILL_MIN, EXT_MAX_CHUNK)
+    std.num.clamp<u64>(budget, EXT_PAR_SPILL_MIN, ceiling)
 }
 
 /// The embedded status and, separately, a signal to re-raise at the
 /// process boundary. Every output, including help, uses the same writer.
-priv fn exec_raw_with_prog_status(prog: str, raw: [std.bytes.Bytes], stdin_kind: StdinKind) -> (u8, Option<i32>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } {
+priv fn exec_raw_with_prog_status(prog: str, raw: [std.bytes.Bytes]) -> (u8, Option<i32>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } {
     let (_, seed) = std.sys.Fs.temp_seed(CLI_PROG)
     try {
         let files = std.os.nofile_soft_limit()
@@ -194,7 +195,7 @@ priv fn exec_raw_with_prog_status(prog: str, raw: [std.bytes.Bytes], stdin_kind:
             },
             .Run => (),
         }
-        (exec_opts(opts, stdin_kind)?, .None)
+        (exec_opts(opts)?, .None)
     } catch {
         fault => main_report(prog, fault),
     }
@@ -246,7 +247,7 @@ priv fn main_report(prog: str, fault: SortFault) -> (u8, Option<i32>) needs { st
 /// Mapping an overlapping output would invalidate our own input. Otherwise
 /// try a read-only mapping, accepting it only if both the data and the exact
 /// index fit the run budget. Unknown inputs (including pipes) stream.
-priv fn exec_opts(opts: Options, stdin_kind: StdinKind) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } fails { SortFault } {
+priv fn exec_opts(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } fails { SortFault } {
     if !(opts.check is .None) { return eng_check_inputs(opts)? }
     let overlaps = match opts.output_path {
         .Some(path) => io_output_overlaps_inputs_os(path, opts.files),
@@ -254,27 +255,22 @@ priv fn exec_opts(opts: Options, stdin_kind: StdinKind) -> u8 needs { std.sys.Fs
     }
     let cap_hint: Option<u64> = .None
     if !opts.merge {
-        let stdin_span: Option<RegFdSpan> = if io_has_stdin(opts.files.view_of()) { io_stdin_reg_span(stdin_kind) } else { .None }
-        let total = io_total_input_size(opts.files, stdin_span)
+        let total = io_total_input_size(opts.files)
         if total > 0 {
-            let need_probe = total > EXT_PAR_SPILL_MIN && (opts.buffer_size == 0 || opts.buffer_size > EXT_PAR_SPILL_MIN)
-            let cap = if need_probe {
+            let limits = ext_limits(opts, EXT_BASE_CHUNK)
+            // Probe once worst-case charged work (all 1-byte records plus per-file trailing
+            // delimiters) can exceed `EXT_PAR_SPILL_MIN`, so tiny inputs skip `/proc/meminfo`.
+            if limits.work > EXT_PAR_SPILL_MIN
+                && total.saturating_add(opts.files.len()) > EXT_PAR_SPILL_MIN / (limits.per_line + 1) {
                 let c = main_probe_chunk_cap(opts)
                 cap_hint = .Some(c)
-                c
-            } else { EXT_BASE_CHUNK }
-            let limits = ext_limits(opts, cap)
-            let stdin_only = opts.files.len() == 0 || (opts.files.len() == 1 && opts.files[0].is_dash())
-            if total >= main_MMAP_MIN && !overlaps {
-                if stdin_only {
-                    if stdin_span is .Some(span) && main_mapped_fd(opts, limits, 0, span)? { return 0 }
-                } else if opts.files.len() == 1 && main_mapped(opts, limits)? {
-                    return 0
-                }
+                limits = ext_limits(opts, c)
             }
-            let n_inputs: u64 = if opts.files.len() == 0 { 1 } else { opts.files.len() }
+            if opts.files.len() == 1 && total >= main_MMAP_MIN && !overlaps {
+                if main_mapped(opts, limits)? { return 0 }
+            }
             let fits_lines = total <= limits.work / (limits.per_line + 1)
-            if total <= limits.work && fits_lines && n_inputs <= limits.work - total {
+            if total <= limits.work && fits_lines && opts.files.len() <= limits.work - total {
                 main_memory(opts, total)?
                 return 0
             }
@@ -314,38 +310,6 @@ priv fn exec_opts(opts: Options, stdin_kind: StdinKind) -> u8 needs { std.sys.Fs
     0
 }
 
-/// Sorts a read-only mapped slice in place when it fits `limits` (or is a single/sparse record).
-/// Returns `false` without opening output or seeking when the caller must fall back to streaming;
-/// otherwise advances `seek_eof` right before emitting so shared stdin/stdout descriptions and
-/// mid-emit errors or signals observe the consumed cursor.
-priv fn main_mapped_data(opts: Options, limits: RunLimits, data: [u8], seek_eof: Option<(i32, u64)>) -> bool needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
-    if data.len > limits.work.saturating_sub(limits.per_line) {
-        let workers = ext_run_workers(opts, limits, data.len())
-        let end = rdx_find_byte_par(data, limits.delim, workers)
-        if end < data.len - 1 {
-            if opts.buffer_size != 0 || data.len > std.u32.MAX.to_u64() { return false }
-            return main_sparse(opts, data, end, limits, seek_eof)?
-        }
-        if seek_eof is .Some((fd, pos)) { io_seek_fd_set(fd, pos)? }
-        let sink = io_stream_sink(opts.output_path)
-        {
-            errdefer io_sink_close_quiet(move sink)
-            io_sink_write_line(mut sink, data, 0, end, limits.delim)?
-        }
-        io_sink_finish(move sink)?
-        return true
-    }
-    let rows = (limits.work - data.len) / limits.per_line
-    match rdx_sort_bounded(data, opts, eng_sort_workers(opts, data.len()), rows) {
-        .Some(run) => {
-            if seek_eof is .Some((fd, pos)) { io_seek_fd_set(fd, pos)? }
-            main_emit(opts, data, run)?
-            true
-        },
-        .None => false,
-    }
-}
-
 /// Sorts one large regular file zero-copy: `std.sys.Fs.mmap_ro_os` maps it read-only, the line scan
 /// and sort read the mapping in place, and the map is unmapped on every exit path.
 priv fn main_mapped(opts: Options, limits: RunLimits) -> bool needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
@@ -358,36 +322,39 @@ priv fn main_mapped(opts: Options, limits: RunLimits) -> bool needs { std.sys.Fs
         .Some(m) => {
             let map: std.ReadMap = move m
             defer { let _closed: bool = try { std.ReadMap.close(move map)?; true } catch { std.os.Errno { .. } => false }; () }
-            main_mapped_data(opts, limits, std.ReadMap.view_of(map), .None)?
+            let data: [u8] = std.ReadMap.view_of(map)
+            if data.len > limits.work.saturating_sub(limits.per_line) {
+                let workers = ext_run_workers(opts, limits, data.len())
+                let end = rdx_find_byte_par(data, limits.delim, workers)
+                if end < data.len - 1 {
+                    if opts.buffer_size != 0 || data.len > std.u32.MAX.to_u64() { return false }
+                    return main_sparse(opts, data, end, limits)?
+                }
+                let sink = io_stream_sink(opts.output_path)
+                {
+                    errdefer io_sink_close_quiet(move sink)
+                    io_sink_write_line(mut sink, data, 0, end, limits.delim)?
+                }
+                io_sink_finish(move sink)?
+                return true
+            }
+            let rows = (limits.work - data.len) / limits.per_line
+            match rdx_sort_bounded(data, opts, eng_sort_workers(opts, data.len()), rows) {
+                .Some(run) => {
+                    main_emit(opts, data, run)?
+                    true
+                },
+                .None => false,
+            }
         },
         .None => false,
     }
 }
 
-/// Sorts `[span.pos, span.len)` of borrowed regular-file descriptor `raw_fd` via a page-aligned
-/// read-only mapping. Leaves `raw_fd`'s offset untouched when declining (`false`), and advances it
-/// to `span.len` right before emitting once accepted.
-priv fn main_mapped_fd(opts: Options, limits: RunLimits, raw_fd: i32, span: RegFdSpan) -> bool needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
-    let map_off = span.pos - span.pos % IO_MMAP_ALIGN
-    let skip = span.pos - map_off
-    let map_len = span.len - map_off
-    let map_opt: Option<std.ReadMap> = {
-        let fd = std.os.from_raw(raw_fd)
-        defer { let _ = std.os.into_raw(move fd) }
-        try { .Some(std.os.mmap_ro_fd_at(fd.borrow(), map_off, map_len)?) } catch { std.os.Errno { .. } => .None }
-    }
-    let .Some(m) = move map_opt else { return false }
-    let map: std.ReadMap = move m
-    defer { let _ = try std.ReadMap.close(move map) }
-    let full = std.ReadMap.view_of(map)
-    if full.len() < skip { return false }
-    main_mapped_data(opts, limits, full[skip..full.len()], .Some((raw_fd, span.len)))?
-}
-
 /// A few long records need only a small index over the read-only map.
 /// Stop at the parallel threshold (at most 1 MiB for rows and scratch)
 /// and decline before opening output if this is really a dense input.
-priv fn main_sparse(opts: Options, data: [u8], first_end: u64, limits: RunLimits, seek_eof: Option<(i32, u64)>) -> bool needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
+priv fn main_sparse(opts: Options, data: [u8], first_end: u64, limits: RunLimits) -> bool needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
     let plan = rdx_primary(opts)
     let part = rdx_empty()
     let filter_buf: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -404,7 +371,6 @@ priv fn main_sparse(opts: Options, data: [u8], first_end: u64, limits: RunLimits
     // Charge everything except the one record a run must always accept.
     if data.len - longest + part.rows.len() * limits.per_line > limits.work { return false }
     let run = rdx_single(data, plan, opts, move part)
-    if seek_eof is .Some((fd, pos)) { io_seek_fd_set(fd, pos)? }
     main_emit(opts, data, run)?
     true
 }
