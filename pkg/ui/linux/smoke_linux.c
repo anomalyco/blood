@@ -17,10 +17,63 @@
 #include <time.h>
 #include "ui_linux.h"
 #include "../ui_clips.h"
+#if __has_include(<fontconfig/fontconfig.h>)
+#include <fontconfig/fontconfig.h>
+#define SMOKE_HAS_FONTCONFIG 1
+#else
+#define SMOKE_HAS_FONTCONFIG 0
+#endif
 
 #define W_PT 480u
 #define H_PT 320u
 #define PNG_MAX_DIM 16384u
+
+// Requests bold DejaVu Sans Mono via Fontconfig and uses the readable matched font file (which may
+// be a Fontconfig substitute, covering non-FHS layouts such as NixOS) before trying FHS paths.
+static bool find_mono_font_file(char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+#if SMOKE_HAS_FONTCONFIG
+    if (FcInit()) {
+        FcPattern *pat = FcPatternCreate();
+        if (pat) {
+            FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)"DejaVu Sans Mono");
+            FcPatternAddInteger(pat, FC_WEIGHT, FC_WEIGHT_BOLD);
+            FcConfigSubstitute(NULL, pat, FcMatchPattern);
+            FcDefaultSubstitute(pat);
+            FcResult res = FcResultNoMatch;
+            FcPattern *m = FcFontMatch(NULL, pat, &res);
+            bool found = false;
+            if (m) {
+                FcChar8 *path = NULL;
+                if (FcPatternGetString(m, FC_FILE, 0, &path) == FcResultMatch && path) {
+                    const char *s = (const char *)path;
+                    size_t n = strlen(s);
+                    if (n > 0 && n < cap && strchr(s, '/') != NULL && access(s, R_OK) == 0) {
+                        memcpy(out, s, n + 1);
+                        found = true;
+                    }
+                }
+                FcPatternDestroy(m);
+            }
+            FcPatternDestroy(pat);
+            if (found) return true;
+        }
+    }
+#endif
+    static const char *const fallbacks[] = {
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
+    };
+    for (size_t i = 0; i < sizeof(fallbacks) / sizeof(fallbacks[0]); i++) {
+        size_t n = strlen(fallbacks[i]);
+        if (n < cap && access(fallbacks[i], R_OK) == 0) {
+            memcpy(out, fallbacks[i], n + 1);
+            return true;
+        }
+    }
+    out[0] = '\0';
+    return false;
+}
 
 static QuadInst quad(float x, float y, float w, float h, float r, float g, float b) {
     QuadInst q;
@@ -506,8 +559,8 @@ int main(int argc, char **argv) {
     unsigned passes = 0;
     if (!blood_linux_post_next(host, count_pass, &passes)) return 2;
     static const char family[] = "DejaVu Serif";
-    const char *file = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf";
-    if (access(file, R_OK) != 0) file = "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf";
+    char file[1024];
+    (void)find_mono_font_file(file, sizeof(file));
     static const char missing[] = "No Such Family Anywhere";
     uint64_t fam_ok = blood_linux_font(host, 16, (const uint8_t *)family, sizeof(family) - 1, 2);
     uint64_t file_ok = blood_linux_font(host, 17, (const uint8_t *)file, strlen(file), 0);
