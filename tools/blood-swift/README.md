@@ -12,10 +12,11 @@ This directory is an **opt-in workspace**, not a root-workspace member. The comp
 ```sh
 ROOT=/path/to/fresh/blood-checkout
 WORK=$ROOT/target/apple-bindings/work/checkout
-mkdir -p "$WORK/tools"
+mkdir -p "$WORK/pkg" "$WORK/tools"
 cp -R "$ROOT/std" "$WORK/std"
+cp -R "$ROOT/pkg/abi" "$WORK/pkg/abi"
 cp -R "$ROOT/tools/blood-swift" "$WORK/tools/blood-swift"
-printf 'Workspace { members: ["std", "tools/blood-swift"] }\n' > "$WORK/workspace.blood"
+printf 'Workspace { members: ["std", "pkg/abi", "tools/blood-swift"] }\n' > "$WORK/workspace.blood"
 
 BLOOD=/path/to/blood
 $BLOOD --db $ROOT/target/db-apple load "$WORK"
