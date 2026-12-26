@@ -78,6 +78,8 @@ pub struct Matcher {
     priv single_lead: SingleLead = SingleLead.None,
     /// Return POSIX leftmost-longest whole-match spans across every backend (DFA, PikeVM, Teddy, Aho-Corasick).
     priv longest: bool = false,
+    /// Cached EOF-only acceptance summary for unanchored `is_match` scans.
+    priv eof_anchor: EofAnchor = EofAnchor.Absent,
 }
 
 /// The bytes that leave an unanchored search's idle start state(s): 1..3 exact ASCII bytes,
@@ -93,9 +95,19 @@ priv enum SkipKind {
     Range { lo: u8, span: u8 },
 }
 
+/// Compile-time summary for an unanchored flat DFA whose accepting states match only at EOF.
+@derive(Copy, Eq)
+priv enum EofAnchor {
+    Absent,
+    Unbounded { last_mask: u64 },
+    Bounded { max_bytes: u64, last_mask: u64 },
+}
+
 /// One row per state of `1 << shift` entries: `trans[state << shift | class]`. The state part of
 /// an entry is already scaled, so a scan reads `trans[(state & STATE_MASK) + class]` and its top
-/// bits say what the arrival state accepts. Empty for a counted run or an oversized table.
+/// bits say what the arrival state accepts. Empty for a counted run or an oversized table. When
+/// `Matcher.eof_anchor` is not `.Absent`, `un.direct` omits `0x8000`, so every `un.direct` loop
+/// checks `un_eof_step(..., true)` at `d.len` (and `find_all_direct_into` is skipped for EOF-only matchers).
 priv struct Dfa {
     priv trans: buf<u32>,
     priv accepts: buf<u64>,
@@ -494,14 +506,20 @@ priv fn matcher_from_parsed(parsed: Parsed, extra_wb: u64, wrap_word: bool, budg
         LeadSkip.Fold { full, .. } => full,
         _ => false,
     }
+    let eof_anchor: EofAnchor = if has_flat && !parsed.anchored && !prog.byte_empty_wb {
+        match_eof_anchor(un, un_states, count, prog.min_bytes, word_mask, parsed)
+    } else {
+        EofAnchor.Absent
+    }
     if !teddy_full && !lead_full {
         if fwd.trans.len() > 0u64 && fwd_states >= 2u64 && fwd_states <= DIRECT_MAX_STATES {
-            fwd.direct = match_build_direct(fwd, fwd_states, count, alphabet)
+            fwd.direct = match_build_direct(fwd, fwd_states, count, alphabet, 0xc000u32)
         }
         let un_hot: bool = has_flat && !parsed.anchored && (teddy_opt is .None)
             && (!(inner is .None) || ((lead is .None) && ((skip is .None) || (skip is .Range { .. }))))
         if un_hot && un_states >= 2u64 && un_states <= DIRECT_MAX_STATES {
-            un.direct = match_build_direct(un, un_states, count, alphabet)
+            let un_tags: u32 = if eof_anchor is .Absent { 0xc000u32 } else { DPURE_MATCH_BIT }
+            un.direct = match_build_direct(un, un_states, count, alphabet, un_tags)
         }
     }
     let non_ascii_pike: bool = has_uni_nwb || sh_conflict
@@ -521,7 +539,7 @@ priv fn matcher_from_parsed(parsed: Parsed, extra_wb: u64, wrap_word: bool, budg
         anchored: parsed.anchored, fwd, un, fast, skip, lead, inner, teddy: move teddy_opt,
         teddy_full, prefilter, wide: .None, word_mask, word_start, prog: move prog,
         use_pike: lazy_dfa, wrap_word, ill_prev_word, word_uni, has_uni_nwb: non_ascii_pike,
-        single_lead, longest: non_ascii_pike,
+        single_lead, longest: non_ascii_pike, eof_anchor,
     }
 }
 
@@ -595,8 +613,10 @@ priv fn match_flat(m: Matcher, classes: u64, mut fast: bool) -> Dfa {
 /// Expand a compact flat `Dfa` (`states <= DIRECT_MAX_STATES`) into a power-of-two 256-entry
 /// `u16` table indexed by `(state << 8) + byte`, removing the `alphabet.ascii` load and
 /// `b < 128` branch on the hot ASCII scan path. Non-ASCII entries (`128..256`) hold `DWIDE_ENTRY`.
+/// `tag_mask` selects which high accept bits (`0xc000` or `DPURE_MATCH_BIT`) are copied onto ASCII
+/// entries; EOF-only `un.direct` omits `0x8000` and relies on loop-exit EOF checks at `d.len`.
 @overflow(wrap)
-priv fn match_build_direct(dfa: Dfa, states: u64, eof: u64, alphabet: Alphabet) -> buf<u16> {
+priv fn match_build_direct(dfa: Dfa, states: u64, eof: u64, alphabet: Alphabet, tag_mask: u32) -> buf<u16> {
     let trans: [u32] = dfa.trans.slice(0, dfa.trans.len())
     if states < 2u64 || states > DIRECT_MAX_STATES || eof == 0u64 || eof > 64u64 || trans.len == 0u64 {
         return std.buf.new<u16>()
@@ -619,7 +639,7 @@ priv fn match_build_direct(dfa: Dfa, states: u64, eof: u64, alphabet: Alphabet) 
                 DDEAD_ENTRY
             } else {
                 let to: u32 = (e & STATE_MASK) >> shift
-                ((to << 8u32) | ((e >> 16u32) & 0xc000u32)).to_u16()
+                ((to << 8u32) | ((e >> 16u32) & tag_mask)).to_u16()
             }
             k = k + 1u64
         }
@@ -738,6 +758,59 @@ pub fn Matcher.teddy_is_full(m: Matcher) -> bool {
     m.teddy_full || m.prog.teddy_full
 }
 
+/// Classify an unanchored flat DFA that accepts exclusively at end of input (never before a valid
+/// scalar or an ill-formed byte), recording the class bitmask of possible final scalars and, when
+/// finite, the maximum UTF-8 match length in bytes. Callers already return early on `pike_only`
+/// (including `has_multiline`), and `un.inv` subsumes `fwd.inv` because `un` starts from both lanes.
+priv fn match_eof_anchor(
+    un: Dfa, un_states: u64, count: u64, min_bytes: u64, word_mask: u64, parsed: Parsed,
+) -> EofAnchor {
+    if count == 0u64 || count >= 64u64 || un_states < 2u64
+        || un.trans.len() == 0u64 || un.accepts.len() < un_states
+    {
+        return .Absent
+    }
+    let eof_bit: u64 = 1u64 << count
+    let any_acc: bool = false
+    for s in 0u64..un.accepts.len() {
+        let acc: u64 = un.accepts.get(s)
+        if acc != 0u64 {
+            if acc != eof_bit { return .Absent }
+            any_acc = true
+        }
+    }
+    if !any_acc { return .Absent }
+    for i in 0u64..un.inv.len() {
+        if un.inv.get(i) != 0u64 { return .Absent }
+    }
+    let empty_ok: bool = min_bytes == 0u64 || un.accepts.get(1u64) != 0u64
+        || (word_mask != 0u64 && un.accepts.len() > 2u64 && un.accepts.get(2u64) != 0u64)
+    let last_mask: u64 = if empty_ok {
+        std.u64.MAX
+    } else {
+        let shift: u64 = un.shift.to_u64() & 31u64
+        let row: u64 = 1u64 << shift
+        let tlen: u64 = un.trans.len()
+        if count > row || (tlen & (tlen - 1u64)) != 0u64 || row > tlen / un_states { return .Absent }
+        let mask: u64 = 0u64
+        for s in 1u64..un_states {
+            let base: u64 = s * row
+            for k in 0u64..count {
+                if un.trans.get(base + k) >= MATCH_BIT {
+                    mask = mask | (1u64 << k)
+                }
+            }
+        }
+        mask
+    }
+    let b: ByteBounds = pf_bounds_mode(parsed.parts, parsed.sets, parsed.root, 0u64, parsed.raw_ill)
+    if b.dead { return .Absent }
+    if b.max < std.u64.MAX {
+        EofAnchor.Bounded { max_bytes: b.max, last_mask }
+    } else {
+        EofAnchor.Unbounded { last_mask }
+    }
+}
 
 /// ASCII bytes that leave idle start state(s) (`1`, and `2` when `has_wb`) when no non-ASCII
 /// scalar (`>= 128`) can leave them and idle states never accept.
