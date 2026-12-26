@@ -79,6 +79,18 @@ priv fn eval_stage_limited_at(
                 }
                 return
             },
+            Node.Array { body } if !ast.effects && is_length_call(ast, conts[at].id) => {
+                let n = match body { .Some(b) => eval_count(mut ast, b, v)?, .None => 0 }
+                let nv = Value.Number { value: std.json.Number { text: u64_text(n) } }
+                eval_pipe_owned_limited(mut ast, conts, at + 1, move nv, stop, mut sink)?
+                return
+            },
+            Node.Call { op: .Map, arg: .Some(f) } if !ast.effects && is_length_call(ast, conts[at].id) => {
+                let n = count_map(mut ast, f, v)?
+                let nv = Value.Number { value: std.json.Number { text: u64_text(n) } }
+                eval_pipe_owned_limited(mut ast, conts, at + 1, move nv, stop, mut sink)?
+                return
+            },
             _ => (),
         }
     }
@@ -189,10 +201,15 @@ priv fn eval_stage_limited_at(
             }
         },
         Node.CallUser { func, holder, args } => {
-            let caller = ast.cur
-            let frame = open_call(mut ast, holder, args)?
-            defer { close_call(mut ast, frame, caller) }
-            call_arguments(mut ast, func, frame, 0, v, conts, at, stop, mut sink)?
+            if all_val_args_single(ast, func, id) && (is_cheap_value(v) || !reads_dot_at(ast, id)) {
+                let start_in = if is_cheap_value(v) { clone_value(v) } else { Value.Null }
+                eval_call_stage_iter(mut ast, id, move start_in, conts, at, stop, mut sink)?
+            } else {
+                let caller = ast.cur
+                let frame = open_call(mut ast, holder, args)?
+                defer { close_call(mut ast, frame, caller) }
+                call_arguments(mut ast, func, frame, 0, v, conts, at, stop, mut sink)?
+            }
         },
         Node.CallParam { holder, slot, .. } => eval_call_param_limited(mut ast, holder, slot, conts, at, v, stop, mut sink)?,
         Node.Iterate { optional } => iterate_limited(mut ast, v, optional, conts, at, borrow_depth, stop, mut sink)?,
@@ -297,4 +314,268 @@ priv fn eval_stage_limited_at(
         },
         _ => forward_whole(mut ast, id, conts, at, v, stop, mut sink)?,
     }
+}
+
+/// Hard cap on pending heap-trampoline frames and deferred comma branches so diverging
+/// non-tail generator recursion faults cleanly instead of exhausting memory.
+priv const MAX_HEAP_CALL_DEPTH: u64 = 4_194_304
+
+@inline
+priv fn is_cheap_value(v: Value) -> bool {
+    match v {
+        .Null | .Bool | .Number => true,
+        .Str { value } => value.len() <= 64,
+        .List | .Object => false,
+    }
+}
+
+@inline
+priv fn is_pure_access_leaf(ast: Ast, id: NodeId) -> bool {
+    ast.nodes[id.raw] is .Identity | .Field | .Index | .Slice
+}
+
+/// Evaluates a single-value pipe LHS against an owned non-cheap input, moving through
+/// `.Field`/`.Index`/`.Slice` chains (including `parse_brackets`'s `Pipe(Identity, ...)` wrapper
+/// for `.[0]`, `.[a:b]`, `.["k"]`, and `.a.b`) without cloning intermediate containers.
+priv fn eval_pipe_lhs_owned(
+    mut ast: Ast, left: NodeId, move input: Value, mut scratch: buf<Value>,
+) -> Option<Value> needs { QueryHost } fails { Fault } {
+    if is_pure_access_leaf(ast, left) {
+        return pure_step_owned(mut ast, left, move input)?
+    }
+    if ast.nodes[left.raw] is .Pipe {
+        let steps = flatten_pipe(ast, left)
+        for s in steps {
+            if !is_pure_access_leaf(ast, s) { break }
+        } else {
+            let cur = move input
+            let i = steps.len()
+            while i > 0 {
+                i -= 1
+                let step_in = std.mem.replace(mut cur, .Null)
+                let .Some(next) = pure_step_owned(mut ast, steps[i], move step_in)? else { return .None }
+                cur = move next
+            }
+            return .Some(move cur)
+        }
+    }
+    eval_owned_into(mut ast, left, move input, mut scratch)?
+    if scratch.len() == 0 { .None } else { .Some(scratch.pop()) }
+}
+
+priv enum StageWork {
+    Eval { id: NodeId, env: u64, depth: u64, prog: u64, input: Value },
+    Close { frame: u64 },
+}
+
+priv fn drain_stage_work(mut work: Vec<StageWork>) {
+    while work.len() > 0 {
+        match move work.items.pop() {
+            .Eval { input, .. } => drop_value_iter(move input),
+            .Close => (),
+        }
+    }
+}
+
+/// Iterative heap-stack driver for streamed user calls whose value parameters are `Flow.Single`
+/// and whose entry input is cheap or unused (container-reading recursion stays borrowed above).
+/// Keeps `Comma`, `If`, scalar-LHS `Pipe`, scalar `Bind`, and nested `CallUser` steps in O(1)
+/// native stack with tail-frame reuse, delegating all other nodes to [[eval_stage_limited_at]].
+priv fn eval_call_stage_iter(
+    mut ast: Ast,
+    start_id: NodeId,
+    move start_in: Value,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if ast.depth >= ast.max_depth {
+        drop_value_iter(move start_in)
+        fail runtime("recursion limit exceeded")
+    }
+    let base_frames = ast.frames.len()
+    let base_cur = ast.cur
+    let base_depth = ast.depth
+    ast.depth += 1
+    let work: Vec<StageWork> = []
+    let scratch = std.buf.new<Value>()
+    let cur_id = start_id
+    let cur_env = base_cur
+    let cur_in = move start_in
+    let have_cur = true
+    let bounded = stop is .Some || has_take_cont(conts, at)
+    // Logical call-chain depth (since entry, or since this branch last saw outer-bound progress),
+    // saved per deferred sibling so wide shallow trees are not capped by total call count.
+    let cur_depth: u64 = 0
+    let last_prog: u64 = if bounded { outer_bound_progress(ast, conts, at, sink) } else { 0 }
+    let failed: Option<Fault> = try {
+        loop {
+            if sink_reached(sink, stop) { break }
+            if !have_cur {
+                let got = false
+                while work.len() > 0 {
+                    match move work.items.pop() {
+                        .Close { frame } => pop_frame(mut ast, frame, base_cur),
+                        .Eval { id, env, depth, prog, input } => {
+                            cur_id = id
+                            cur_env = env
+                            cur_depth = depth
+                            last_prog = prog
+                            cur_in = move input
+                            got = true
+                            break
+                        },
+                    }
+                }
+                if !got { break }
+                have_cur = true
+            }
+            ast.cur = cur_env
+            if ast.flow[cur_id.raw] is .Product {
+                let step_in = std.mem.replace(mut cur_in, .Null)
+                have_cur = false
+                defer { drop_value_iter(move step_in) }
+                product_stage(mut ast, cur_id, step_in, conts, at, stop, mut sink)?
+                continue
+            }
+            match ast.nodes[cur_id.raw] {
+                .Identity => {
+                    let step_in = std.mem.replace(mut cur_in, .Null)
+                    have_cur = false
+                    if at >= conts.len() { sink_push(mut sink, move step_in)? }
+                    else { eval_pipe_owned_limited(mut ast, conts, at, move step_in, stop, mut sink)? }
+                },
+                .Comma { left, right } if is_cheap_value(cur_in)
+                    || ast.nodes[left.raw] is .Identity
+                    || !reads_dot_at(ast, left)
+                    || !reads_dot_at(ast, right) =>
+                {
+                    if ast.nodes[left.raw] is .Identity {
+                        eval_pipe_limited(mut ast, conts, at, cur_in, stop, mut sink)?
+                        cur_id = right
+                    } else {
+                        if work.len() >= MAX_HEAP_CALL_DEPTH { fail runtime("recursion limit exceeded") }
+                        let rhs_in: Value = if !reads_dot_at(ast, right) {
+                            Value.Null
+                        } else if !reads_dot_at(ast, left) {
+                            std.mem.replace(mut cur_in, .Null)
+                        } else {
+                            clone_value(cur_in)
+                        }
+                        work.push(.Eval { id: right, env: cur_env, depth: cur_depth, prog: last_prog, input: move rhs_in })
+                        cur_id = left
+                    }
+                },
+                .If { cond, then, els } => {
+                    let .Some(cv) = eval_single_scratch(mut ast, cond, cur_in, mut scratch)? else {
+                        drop_value_iter(std.mem.replace(mut cur_in, .Null))
+                        have_cur = false
+                        continue
+                    }
+                    let ok = truthy(cv)
+                    drop_value_iter(move cv)
+                    cur_id = if ok { then } else { els }
+                },
+                .Pipe { left, right } if !ast.effects && !multiple(ast.flow, left)
+                    && !(ast.bind_memo.len() > 0 && ast.nodes[left.raw] is .EnvVar)
+                    && !(is_fused_count_step(ast, left) && is_length_call(ast, right)) =>
+                {
+                    if ast.nodes[left.raw] is .Identity {
+                        cur_id = right
+                        continue
+                    }
+                    let got = if !is_cheap_value(cur_in) {
+                        let owned_in = std.mem.replace(mut cur_in, .Null)
+                        eval_pipe_lhs_owned(mut ast, left, move owned_in, mut scratch)?
+                    } else {
+                        let r = eval_single_scratch(mut ast, left, cur_in, mut scratch)?
+                        drop_value_iter(std.mem.replace(mut cur_in, .Null))
+                        move r
+                    }
+                    let .Some(nv) = move got else {
+                        have_cur = false
+                        continue
+                    }
+                    cur_in = move nv
+                    cur_id = right
+                },
+                .Bind { expr, pattern: .Var { slot }, body }
+                    if !multiple(ast.flow, expr) && !(ast.nodes[expr.raw] is .Identity) =>
+                {
+                    let .Some(bv) = eval_single_scratch(mut ast, expr, cur_in, mut scratch)? else {
+                        drop_value_iter(std.mem.replace(mut cur_in, .Null))
+                        have_cur = false
+                        continue
+                    }
+                    if work.len() >= MAX_HEAP_CALL_DEPTH {
+                        drop_value_iter(move bv)
+                        fail runtime("recursion limit exceeded")
+                    }
+                    let frame = push_frame(mut ast, cur_env, single_var_frame_owned(slot, move bv), [])
+                    work.push(.Close { frame })
+                    cur_env = frame
+                    cur_id = body
+                },
+                .CallUser { func, holder, .. } if all_val_args_single(ast, func, cur_id)
+                    && (is_cheap_value(cur_in) || !reads_dot_at(ast, cur_id)) =>
+                {
+                    if !is_cheap_value(cur_in) {
+                        drop_value_iter(std.mem.replace(mut cur_in, .Null))
+                    }
+                    if bounded {
+                        let prog = outer_bound_progress(ast, conts, at, sink)
+                        if prog != last_prog {
+                            cur_depth = 0
+                            last_prog = prog
+                        }
+                    }
+                    if cur_depth >= MAX_LOOP_STEPS { fail runtime("recursion limit exceeded") }
+                    cur_depth += 1
+                    let need_funcs = ast.funcs[func].has_call_param
+                    if ast.frames.len() - base_frames >= MAX_HEAP_CALL_DEPTH || work.len() >= MAX_HEAP_CALL_DEPTH {
+                        fail runtime("recursion limit exceeded")
+                    }
+                    let frame = open_call_heap(mut ast, holder, cur_id, need_funcs)
+                    let .Some(body) = fill_scalar_call_args(mut ast, func, frame, cur_id, cur_in, mut scratch)? else {
+                        pop_frame(mut ast, frame, cur_env)
+                        drop_value_iter(std.mem.replace(mut cur_in, .Null))
+                        have_cur = false
+                        continue
+                    }
+                    let can_tco = !need_funcs
+                        && work.len() > 0
+                        && (match work[work.len() - 1] {
+                            .Close { frame: prev_f } =>
+                                prev_f + 1 == frame
+                                    && ast.frames[frame].parent < prev_f
+                                    && !has_bind_memo_from(ast, prev_f),
+                            .Eval => false,
+                        })
+                    if can_tco {
+                        let dst = frame - 1
+                        replace_tail_frame(mut ast, dst)
+                        cur_env = dst
+                    } else {
+                        work.push(.Close { frame })
+                        cur_env = frame
+                    }
+                    cur_id = body
+                },
+                _ => {
+                    let step_in = std.mem.replace(mut cur_in, .Null)
+                    have_cur = false
+                    defer { drop_value_iter(move step_in) }
+                    eval_stage_limited_at(mut ast, cur_id, conts, at, 0, step_in, stop, mut sink)?
+                },
+            }
+        }
+        .None
+    } catch { err => .Some(err) }
+    if have_cur { drop_value_iter(move cur_in) }
+    drain_buf_iter(mut scratch)
+    drain_stage_work(mut work)
+    pop_frame(mut ast, base_frames, base_cur)
+    ast.depth = base_depth
+    if failed is .Some(err) { fail err }
 }
