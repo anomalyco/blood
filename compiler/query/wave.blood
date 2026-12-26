@@ -3354,9 +3354,12 @@ struct ReadyFrontier {
     following: Map<CallEdge, Option<u64>> = Map.new()
     lanes: Vec<Lane> = []
     arrivals: ReadyQueue = ReadyQueue {}
-    // Ready claims held above `rank_cap` on a ranked warm wave until `clean_prefix` advances.
+    // Ready claims held above `rank_cap` on a small ranked warm wave until `clean_prefix` advances.
     priv rank_wait: ReadyQueue = ReadyQueue {}
     priv rank_cap: u32 = std.u32.MAX
+    // High-water mark of `rank_cap` while `bands` is non-empty so released leftovers never bounce.
+    priv rank_floor: u32 = 0
+    priv rank_fallback: RankFallback = .Idle
     index: Map<blood_core.Product, u64> = Map.new()
     todo: Vec<PendingClaim> = []
     bands: Vec<Vec<u64>> = []
@@ -4077,6 +4080,17 @@ fn ReadyFrontier.arrive(mut f: ReadyFrontier, mut cache: Cache, wave: Wave) need
     }
 }
 
+/// Fallback state when nothing at or below `clean_prefix` is ready on a gated ranked wave.
+@derive(Copy)
+priv enum RankFallback {
+    Idle
+    /// Released one lowest held stratum while `clean_prefix` was this value.
+    Tried(u32)
+    /// `clean_prefix` stayed at or below this value after a fallback stratum drained,
+    /// leave the gate open until `clean_prefix` strictly advances past it.
+    Open(u32)
+}
+
 /// Lowest non-empty ready band, or `.None` when every band cursor has reached its end.
 priv fn ReadyFrontier.first_ready_band(f: ReadyFrontier) -> Option<u64> {
     for band in 1..14 {
@@ -4095,6 +4109,70 @@ priv fn ReadyFrontier.release_rank_wait(mut f: ReadyFrontier, wave: Wave, cap: u
             f.bands[member_rank(p.phase)].push(i)
         }
     }
+}
+
+/// Refresh `f.rank_cap`, release newly eligible `f.rank_wait` claims, and return the lowest
+/// ready band. Skips `clean_prefix` when no ready or held work exists (such as during
+/// `retire_deferred`) or once `wave.invalidated` exceeds `RANKED_LINK_DIRTY_MAX`. Keeps
+/// `f.rank_floor` monotonic while any band is non-empty so released leftovers never bounce.
+priv fn frontier_advance_rank_cap(
+    mut f: ReadyFrontier, mut cache: Cache, mut wave: Wave,
+) -> Option<u64> needs { std.sys.Fs } fails { QueryFault } {
+    let next = f.first_ready_band()
+    if next is .None {
+        f.rank_floor = 0
+        if f.rank_wait.heap.len() == 0 {
+            f.rank_cap = std.u32.MAX
+            return .None
+        }
+    }
+    let gate = wave.ranked && !wave.selection &&
+        wave.invalidated.len() != 0 && wave.invalidated.len() <= RANKED_LINK_DIRTY_MAX
+    let cut: u32 = 0
+    let rank_cap = if !gate || f.rank_floor == std.u32.MAX {
+        std.u32.MAX
+    } else {
+        cut = try { clean_prefix(mut cache, mut wave)? } catch {
+            fault => fail QueryFault.Cache(fault)
+        }
+        match f.rank_fallback {
+            .Tried(prev) | .Open(prev) => if cut > prev { f.rank_fallback = .Idle }
+            .Idle => ()
+        }
+        if cut == 0 || f.rank_fallback is .Open(_) {
+            std.u32.MAX
+        } else if f.rank_floor > cut {
+            f.rank_floor
+        } else {
+            cut
+        }
+    }
+    if f.rank_wait.heap.len() != 0 {
+        f.release_rank_wait(wave, rank_cap)
+        next = f.first_ready_band()
+    }
+    if next is .None && f.rank_wait.heap.len() != 0 {
+        // Nothing at or below `cut` is ready (a rewind lowered `cut`, a deferred demand-only or
+        // omitted `.ReadOnly` product anchors it, or a rewritten low-rank claim waits on a
+        // higher-rank one). Try the lowest held stratum once; if `cut` still does not advance
+        // after it drains, open the gate until `cut` moves past the anchor.
+        if f.rank_fallback is .Tried(prev) {
+            f.rank_fallback = .Open(prev)
+            rank_cap = std.u32.MAX
+            f.release_rank_wait(wave, rank_cap)
+            next = f.first_ready_band()
+        } else {
+            while next is .None && f.rank_wait.heap.len() != 0 {
+                rank_cap = f.rank_wait.heap[0].rank
+                f.release_rank_wait(wave, rank_cap)
+                next = f.first_ready_band()
+            }
+            if next is .Some(_) { f.rank_fallback = .Tried(cut) }
+        }
+    }
+    if next is .Some(_) && rank_cap > f.rank_floor { f.rank_floor = rank_cap }
+    f.rank_cap = rank_cap
+    next
 }
 
 /// On a warm selection Link can retain the exact observed calls of
@@ -4461,8 +4539,8 @@ priv fn frontier_tasks<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, 
                 continue
             }
         }
-        // A warm-inserted member can share its `Check` rank (`store_ticket` keeps `best`, not
-        // `best + 1`), so wait on an invalidated own `Check` before a doomed `replay_claim` walk.
+        // Wait on an invalidated own `Check` before a doomed `replay_claim` walk (covers
+        // warm-inserted equal-rank members and dirty sets above `RANKED_LINK_DIRTY_MAX`).
         if !f.todo[i].started && f.todo[i].ahead is .Open && wave.ranked &&
             p.phase is .Access && p.specialization is .None && p.subject is .Member(id) &&
             wave.invalidated.contains(member_product(id, .Check)) &&
@@ -5131,25 +5209,7 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
         f.wake(wave)?
         f.arrive(mut cache, wave)?
         cache.stats.prof.lap(PROF_WAKE, t0)
-        let rank_cap = if wave.ranked && !wave.selection && wave.invalidated.len() != 0 {
-            let cut = try { clean_prefix(mut cache, mut wave)? } catch {
-                fault => fail QueryFault.Cache(fault)
-            }
-            if cut == 0 { std.u32.MAX } else { cut }
-        } else {
-            std.u32.MAX
-        }
-        if f.rank_wait.heap.len() != 0 { f.release_rank_wait(wave, rank_cap) }
-        let next = f.first_ready_band()
-        while next is .None && f.rank_wait.heap.len() != 0 {
-            // Nothing at or below `cut` is ready (a rewind lowered `cut`, a deferred demand-only
-            // product anchors it, a read-only scoped wave omitted it, or a rewritten low-rank
-            // claim now waits on a higher-rank one). Release only the lowest held rank stratum.
-            rank_cap = f.rank_wait.heap[0].rank
-            f.release_rank_wait(wave, rank_cap)
-            next = f.first_ready_band()
-        }
-        f.rank_cap = rank_cap
+        let next = frontier_advance_rank_cap(mut f, mut cache, mut wave)?
         if next is .Some(band) {
             let tasks: Vec<Claim> = []
             let warm_group: u64 = 0
