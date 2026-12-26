@@ -587,6 +587,8 @@ typedef struct WinShell {
     uint64_t          next_tick_ns;
     int               script_step;
     int               script_len;
+    // Finite poll limit from --frames N in silent headless mode (0 = unlimited).
+    int               max_frames;
     int               live_frame_limit;
     uint32_t          live_frames_presented;
     bool              live_quit_sent;
@@ -2773,6 +2775,21 @@ static bool env_flag_set(const wchar_t *name) {
     return n > 0u && n < 16u && buf[0] != L'0' && buf[0] != L'\0';
 }
 
+static size_t next_win_token(const wchar_t **pp, wchar_t *out, size_t cap) {
+    const wchar_t *p = *pp;
+    while (*p == L' ' || *p == L'\t') p++;
+    size_t n = 0u;
+    bool in_q = false;
+    while (*p && (in_q || (*p != L' ' && *p != L'\t'))) {
+        if (*p == L'"') { in_q = !in_q; p++; continue; }
+        if (n + 1u < cap) out[n++] = *p;
+        p++;
+    }
+    out[n] = L'\0';
+    *pp = p;
+    return n;
+}
+
 static void parse_win_cmdline(WinShell *s) {
     const wchar_t *cmd = GetCommandLineW();
     if (!cmd) return;
@@ -2783,49 +2800,31 @@ static void parse_win_cmdline(WinShell *s) {
         while (*p == L' ' || *p == L'\t') p++;
         if (!*p) break;
         wchar_t tok[512];
-        size_t tn = 0u;
-        bool in_q = false;
-        while (*p && (in_q || (*p != L' ' && *p != L'\t'))) {
-            if (*p == L'"') {
-                in_q = !in_q;
-                p++;
-                continue;
-            }
-            if (tn + 1u < 512u) tok[tn++] = *p;
-            p++;
-        }
-        tok[tn] = L'\0';
+        (void)next_win_token(&p, tok, 512u);
         if (first) { first = false; continue; }
         if (wcscmp(tok, L"--headless-daemon") == 0) {
             s->headless_daemon = true;
             s->custom_headless = true;
         } else if (wcscmp(tok, L"--headless-render") == 0) {
-            while (*p == L' ' || *p == L'\t') p++;
-            if (*p) {
-                wchar_t arg[1024];
-                size_t an = 0u;
-                bool aq = false;
-                while (*p && (aq || (*p != L' ' && *p != L'\t'))) {
-                    if (*p == L'"') { aq = !aq; p++; continue; }
-                    if (an + 1u < 1024u) arg[an++] = *p;
-                    p++;
-                }
-                arg[an] = L'\0';
-                int n8 = WideCharToMultiByte(CP_UTF8, 0u, arg, (int)an, s->png_buf, (int)sizeof(s->png_buf) - 1, NULL, NULL);
+            wchar_t arg[1024];
+            size_t an = next_win_token(&p, arg, 1024u);
+            if (an > 0u) {
+                int n8 = WideCharToMultiByte(
+                    CP_UTF8, 0u, arg, (int)an, s->png_buf, (int)sizeof(s->png_buf) - 1, NULL, NULL
+                );
                 if (n8 > 0) {
                     s->png_buf[n8] = '\0';
                     s->png_path = s->png_buf;
                 }
             }
         } else if (wcscmp(tok, L"--frames") == 0) {
-            while (*p == L' ' || *p == L'\t') p++;
-            if (*p) {
+            wchar_t arg[64];
+            if (next_win_token(&p, arg, 64u) > 0u) {
                 wchar_t *endp = NULL;
-                long v = wcstol(p, &endp, 10);
-                if (endp && endp != p) {
+                long v = wcstol(arg, &endp, 10);
+                if (endp && endp != arg && *endp == L'\0') {
                     s->script_len = v < 16 ? 16 : (v > 100000 ? 100000 : (int)v);
                     s->live_frame_limit = v < 1 ? 1 : (v > 100000 ? 100000 : (int)v);
-                    p = endp;
                 }
             }
         }
@@ -3259,7 +3258,7 @@ static void destroy_shell(WinShell *s, bool save_png) {
 }
 
 // -----------------------------------------------------------------------------
-// Headless scripted event generator & poll helpers
+// Opt-in headless smoke script (BLOOD_UI_HEADLESS_SCRIPT=1) & poll helpers
 // -----------------------------------------------------------------------------
 static uint64_t headless_next_event(WinShell *s, HostEvent *ev_buf) {
     HostEvent ev;
@@ -3741,6 +3740,18 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
     bool ok = false;
     if (s->png_path || s->headless_daemon) {
         s->headless = true;
+        if (s->headless_daemon) {
+            s->max_frames = 0;
+        } else if (!s->custom_headless) {
+            wchar_t script_buf[4];
+            DWORD script_n = GetEnvironmentVariableW(L"BLOOD_UI_HEADLESS_SCRIPT", script_buf, 4u);
+            if (script_n == 1u && script_buf[0] == L'1') {
+                s->max_frames = 0;
+            } else {
+                s->custom_headless = true;
+                s->max_frames = s->live_frame_limit;
+            }
+        }
         s->scale = (kind & UI_WINDOW_SCALE_1X) != 0uLL ? 1.0f : 2.0f;
         UiWinSurface surf = {
             .kind = UI_WIN_SURFACE_HEADLESS,
@@ -4159,6 +4170,7 @@ uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_
     };
     AcquireSRWLockExclusive(&s->mu);
     s->custom_headless = true;
+    s->max_frames = 0;
     bool ok = push_locked(s, ev);
     if (ok && s->wake_event) (void)SetEvent(s->wake_event);
     ReleaseSRWLockExclusive(&s->mu);
@@ -4178,6 +4190,15 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
         bool explicit_wake = s->wake_signaled;
         s->wake_signaled = false;
         if (empty && !explicit_wake && s->wake_event) (void)ResetEvent(s->wake_event);
+        if (custom && !ui_shell_core_is_closing(&s->core) && empty && s->max_frames > 0) {
+            bool done = s->script_step >= s->max_frames;
+            if (!done) s->script_step++;
+            uint64_t quit_ts = done ? mono_ns() : 0uLL;
+            ReleaseSRWLockExclusive(&s->mu);
+            if (!done) return 0uLL;
+            ev_buf[0] = (HostEvent){ .kind = EV_QUIT, .t_ns = quit_ts };
+            return 1uLL;
+        }
         ReleaseSRWLockExclusive(&s->mu);
         if (!custom) return headless_next_event(s, ev_buf);
         if (ui_shell_core_is_closing(&s->core)) return 0uLL;

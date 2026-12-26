@@ -859,6 +859,17 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
     bool ok = false;
     if (s->png_path || s->headless_daemon) {
         s->kind = UI_SURFACE_HEADLESS;
+        if (s->headless_daemon) {
+            s->max_frames = 0;
+        } else if (!s->custom_headless) {
+            const char *script_env = getenv("BLOOD_UI_HEADLESS_SCRIPT");
+            if (script_env && strcmp(script_env, "1") == 0) {
+                s->max_frames = 0;
+            } else {
+                s->custom_headless = true;
+                s->max_frames = s->live_frame_limit;
+            }
+        }
         s->scale = (kind & UI_WINDOW_SCALE_1X) != 0 ? 1.0f : 2.0f;
         s->gpu = ui_gpu_create(NULL, s->w_pt, s->h_pt, s->scale);
         ok = s->gpu != NULL;
@@ -893,9 +904,9 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
     return handle;
 }
 
-// One generic headless input script, so a window proves itself with no screen: a move to the
-// centre, Tab, Space, Right, Down, a typed 'a' and Ctrl+Super+F, then 120 Hz ticks until
-// script_len events have run, and a quit. The Mac host runs the same script.
+// Opt-in headless smoke script (enabled only when BLOOD_UI_HEADLESS_SCRIPT=1 without
+// --headless-daemon / UI_WINDOW_HEADLESS_DAEMON): a move to the centre, Tab, Space, Right, Down,
+// a typed 'a' and Ctrl+Super+F, then 120 Hz ticks until script_len events have run, and a quit.
 static uint64_t headless_next_event(LinuxShell *s, HostEvent *ev_buf) {
     HostEvent ev;
     memset(&ev, 0, sizeof(ev));
@@ -1183,6 +1194,7 @@ uint64_t blood_linux_post_event(uint64_t host, uint64_t kind, uint64_t mods, int
     HostEvent ev = { .kind = (uint32_t)kind, .mods = (uint32_t)mods, .a = (int32_t)a, .b = (int32_t)b, .t_ns = mono_ns() };
     pthread_mutex_lock(&s->mu);
     s->custom_headless = true;
+    s->max_frames = 0;
     bool ok = post_locked(s, ev);
     pthread_mutex_unlock(&s->mu);
     if (ok) signal_wake(s);
@@ -1196,12 +1208,27 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
         pthread_mutex_lock(&s->mu);
         bool custom = s->custom_headless;
         bool empty = s->head == s->tail && !s->quit_pending && s->posts.head == s->posts.tail;
+        bool bounded = custom && s->max_frames > 0;
         pthread_mutex_unlock(&s->mu);
         if (!custom) return headless_next_event(s, ev_buf);
         if (ui_shell_core_is_closing(&s->core)) return 0;
-        int timeout = wait_ms > 2000u ? 2000 : (int)wait_ms;
-        (void)ui_linux_poll_fds(s, host, NULL, empty ? timeout : 0);
-        return drain_events(s, host, ev_buf, ev_cap);
+        int timeout = (empty && !bounded) ? (wait_ms > 2000u ? 2000 : (int)wait_ms) : 0;
+        (void)ui_linux_poll_fds(s, host, NULL, timeout);
+        uint64_t n = drain_events(s, host, ev_buf, ev_cap);
+        if (n > 0 || !bounded) return n;
+        pthread_mutex_lock(&s->mu);
+        bool still_empty = s->head == s->tail && !s->quit_pending && s->posts.head == s->posts.tail;
+        if (ui_shell_core_is_closing(&s->core) || !still_empty || s->max_frames <= 0) {
+            pthread_mutex_unlock(&s->mu);
+            return 0;
+        }
+        bool done = s->script_step >= s->max_frames;
+        if (!done) s->script_step++;
+        uint64_t quit_ts = done ? mono_ns() : 0uLL;
+        pthread_mutex_unlock(&s->mu);
+        if (!done) return 0;
+        ev_buf[0] = (HostEvent){ .kind = EV_QUIT, .t_ns = quit_ts };
+        return 1;
     }
     if (ui_shell_core_is_closing(&s->core)) return 0;
     if (!s->dead && s->kind == UI_SURFACE_XCB) {
