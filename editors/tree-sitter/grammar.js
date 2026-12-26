@@ -52,12 +52,22 @@ const VIEW_EXCLUDED_WORDS = [
 const CONTEXT_WORDS = [
   'pub', 'prop', 'default', 'bundle', 'shareable',
   'extern', 'service', 'layer', 'trait', 'impl', 'type', 'linear',
-  'defer', 'errdefer', 'view', 'dyn',
-  'fail', 'try', 'provide',
+  'defer', 'errdefer', 'view', 'dyn', 'provide',
 ];
 
+// Contextual operand heads that consume a following expression rather than
+// starting a bare tagged string (`fail"x"`, `try"x"`, plus `assert"x"` below);
+// they remain valid as dotted member tags (`m.fail"x"`).
+const OPERAND_HEAD_WORDS = ['fail', 'try'];
+
+// Single-letter prefixes that `lex_one` consumes before `"` as raw, byte, or
+// C-string literals rather than as a `Tok.Word`. They may precede `.` in a
+// dotted tag (`r.foo"..."`) but cannot immediately precede `"` (such as
+// `m.r"..."`, `m.b"..."`, or `m.c"..."`).
+const LITERAL_PREFIX_WORDS = ['b', 'c', 'r'];
+
+
 const FORK_CONTEXT_WORDS = [
-  'assert',
   'scope', 'fork', 'all', 'race', 'race_ok', 'with_timeout', 'quote',
 ];
 
@@ -86,7 +96,9 @@ module.exports = grammar({
     $._no_postfix_open,
     $._no_postfix_brace,
     $._no_detached_dot,
-    $._no_member_dot,
+    $._tag_open,
+    $._plain_string_hole,
+    $._invalid_plain_string_hole,
     $._error_sentinel,
   ],
 
@@ -94,9 +106,21 @@ module.exports = grammar({
     [$.closure_type_parameter, $.tuple_type],
     [$.primary, $.construct_expr],
     [$.primary, $.call_block_expr],
-    [$.path],
+    [$.view_type, $._binder, $._tag_end_ident],
+    [$._view_atom_type, $.view_type, $._binder, $._tag_end_ident],
+    [$._tag_path, $._tag_open_path, $.path],
+    [$._ident, $._lit_prefix_segment],
+    [$._ident, $._op_head_segment],
+    [$._ident, $._tag_end_segment],
+    [$._name, $._tag_end_segment],
+    [$.assert_expr, $._op_head_ident],
+    [$.quote_open, $._tag_end_ident],
+    [$.with_timeout_expr, $._tag_end_ident],
+    [$.race_expr, $._tag_end_ident],
+    [$.all_expr, $._tag_end_ident],
+    [$.fork_expr, $._tag_end_ident],
+    [$.scope_expr, $._tag_end_ident],
     [$._postfix, $.call_block_expr],
-    [$._view_atom_type, $.view_type, $._binder, $._ident],
     [$._postfix, $.construct_expr],
     // The `<` fork: after a postfix expression, `<` can start a binary
     // comparison or type arguments (generic call / applied member / construct
@@ -108,16 +132,6 @@ module.exports = grammar({
     [$.list_expr, $.comprehension],
     [$.return_expr],
     [$.break_expr],
-    [$.scope_expr, $._ident],
-    [$.fork_expr, $._ident],
-    [$.all_expr, $._ident],
-    [$.race_expr, $._ident],
-    [$.with_timeout_expr, $._ident],
-    // Additional contextual words allowed in `_ident` (compiler/syntax/parse_words.blood).
-    [$.assert_expr, $._ident],
-    [$.view_type, $._binder, $._ident],
-    [$.path_segment, $.block_params],
-    [$.quote_open, $._ident],
     [$._view_atom_type, $.view_type],
     [$._closure_return],
     [$._closure_return_nfa],
@@ -315,8 +329,13 @@ module.exports = grammar({
     test_item: $ => seq(
       optional($._item_head),
       choice(
-        seq('test', field('name', $.string), optional($.parameters)),
-        seq('prop', field('name', $.string), optional($.parameters), optional(seq('where', field('guard', $._expr)))),
+        seq('test', field('name', alias($._plain_string, $.string)), optional($.parameters)),
+        seq(
+          'prop',
+          field('name', alias($._plain_string, $.string)),
+          optional($.parameters),
+          optional(seq('where', field('guard', $._expr))),
+        ),
       ),
       optional(seq('provide', $._provide_list)),
       field('body', alias($._header_block, $.block)),
@@ -718,6 +737,7 @@ module.exports = grammar({
 
     _postfix: $ => choice(
       $.primary,
+      $.tagged_string,
       $.construct_expr,
       $.call_block_expr,
       $.provide_expr,
@@ -841,9 +861,56 @@ module.exports = grammar({
       $.dollar_hole,
     ),
 
-    path: $ => seq($.path_segment, repeat(seq(alias($._member_dot, '.'), $.path_segment))),
+    // Matches `expr_strong` in `compiler/syntax/parse/expr.blood`: plain,
+    // raw, contextual, and prelude scalar name paths may tag an immediately
+    // adjacent string (operand heads like `assert`/`fail`/`try`/`return` win
+    // via their own rules). Separates trailing `b`/`c`/`r` (`_tag_open_path`)
+    // so `r.foo"..."` works while `m.r"..."`, `m.b"..."`, and `m.c"..."` stay
+    // non-tagged.
+    _lit_prefix_ident: $ => prec(-1, alias(choice(...LITERAL_PREFIX_WORDS), $.identifier)),
+
+    _tag_end_segment: $ => field('name', choice(
+      $._tag_end_ident,
+      $.raw_identifier,
+      alias($.scalar_type, $.identifier),
+    )),
+
+    _op_head_ident: $ => choice(
+      prec(-1, alias(choice(...OPERAND_HEAD_WORDS), $.identifier)),
+      alias('assert', $.identifier),
+    ),
+
+    _lit_prefix_segment: $ => field('name', $._lit_prefix_ident),
+
+    _op_head_segment: $ => field('name', $._op_head_ident),
+
+    _tag_path: $ => choice(
+      alias($._tag_end_segment, $.path_segment),
+      seq(
+        choice($._tag_path, $._tag_open_path),
+        alias($._member_dot, '.'),
+        alias(choice($._tag_end_segment, $._op_head_segment), $.path_segment),
+      ),
+    ),
+
+    _tag_open_path: $ => choice(
+      alias(choice($._lit_prefix_segment, $._op_head_segment), $.path_segment),
+      seq(
+        choice($._tag_path, $._tag_open_path),
+        alias($._member_dot, '.'),
+        alias($._lit_prefix_segment, $.path_segment),
+      ),
+    ),
+
+    path: $ => choice($._tag_path, $._tag_open_path),
 
     path_segment: $ => field('name', choice($._name, alias($.scalar_type, $.identifier))),
+
+    tagged_string: $ => prec(PREC.POSTFIX, seq(
+      field('tag', alias($._tag_path, $.path)),
+      $._tag_open,
+      field('body', choice($.string, $.block_string)),
+    )),
 
     // Only the trailing segment takes type arguments (`parse_type_atom` in
     // `compiler/syntax/parse/type.blood`), so `|v| -> view Option<u64> .None`
@@ -1072,7 +1139,7 @@ module.exports = grammar({
       $._catch_block,
     )),
 
-    try_result_expr: $ => prec.right(PREC.PREFIX, seq('try', choice($._no_postfix_open, $._no_postfix_brace, $._no_member_dot, field('operand', $._expr)))),
+    try_result_expr: $ => prec.right(PREC.PREFIX, seq('try', choice($._no_postfix_open, $._no_postfix_brace, $._no_detached_dot, field('operand', $._expr)))),
 
     catch_arm: $ => seq(
       field('pattern', $._expr),
@@ -1190,17 +1257,21 @@ module.exports = grammar({
     // match arms stay at default precedence with explicit `conflicts:` entries above.
     _view_ident: $ => choice(
       $.identifier,
+      $._lit_prefix_ident,
+      $._op_head_ident,
       prec(-1, alias(choice(...CONTEXT_WORDS), $.identifier)),
       alias($._view_eol, $.identifier),
       alias(choice(...FORK_CONTEXT_WORDS), $.identifier),
     ),
 
-    _ident: $ => choice(
+    _tag_end_ident: $ => choice(
       $.identifier,
       prec(-1, alias(choice(...CONTEXT_WORDS, ...VIEW_EXCLUDED_WORDS), $.identifier)),
       alias($._view_eol, $.identifier),
       alias(choice(...FORK_CONTEXT_WORDS), $.identifier),
     ),
+
+    _ident: $ => choice($._tag_end_ident, $._lit_prefix_ident, $._op_head_ident),
 
     _view_name: $ => choice($._view_ident, $.raw_identifier),
     _name: $ => choice($._ident, $.raw_identifier),
@@ -1224,11 +1295,28 @@ module.exports = grammar({
       /[0-9]([0-9_]*[0-9])?(_?(f32|f64)|u8|u16|u32|u64|i8|i16|i32|i64)?/,
     )),
 
-    string: $ => seq(
+    string: $ => seq('"', repeat($._string_part), '"'),
+
+    _string_part: $ => choice(
+      $.interpolation_name,
+      $.interpolation_expression,
+      $.escape_sequence,
+      $.string_dollar,
+      $.string_dollar_raw,
+      $.string_content,
+    ),
+
+    // `test` and `prop` names disable `$` interpolation (`item_test_name_decode`
+    // in `compiler/syntax/parse/item.blood`), while still framing `${...}` in one
+    // external token so `//` extras cannot be skipped after `${`. The fallback
+    // `token(/\$\{/)` beats `string_dollar_raw` and stalls on the never-emitted
+    // `_invalid_plain_string_hole` sentinel when a hole is malformed or unclosed.
+    _plain_string: $ => seq(
       '"',
       repeat(choice(
-        $.interpolation_name,
-        $.interpolation_expression,
+        alias($.interpolation_name, $.string_content),
+        alias($._plain_string_hole, $.string_content),
+        seq(token(/\$\{/), $._invalid_plain_string_hole),
         $.escape_sequence,
         $.string_dollar,
         $.string_dollar_raw,
@@ -1250,9 +1338,9 @@ module.exports = grammar({
 
     block_string: _ => token(/"""([^"]|"[^"]|""[^"])*"""/),
 
-    bytes_string: _ => token(/b"([^"\\\n]|\\[^\n])*"/),
+    bytes_string: _ => token(/b"([^"\\]|\\[^\r\n])*"/),
 
-    c_string: _ => token(/c"([^"\\\n]|\\[^\n])*"/),
+    c_string: _ => token(/c"([^"\\]|\\[^\r\n])*"/),
 
     char: _ => token(/'([^'\\\n]|\\[^\n])+'/),
   },
