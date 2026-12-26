@@ -41,11 +41,11 @@ called on the type's name; a resource opens with `T.open`.
 
 ## Visibility
 
-Write `pub` on items and `pub struct` fields other files use. Under the planned visibility target rule
-(`pub` only), bare top-level items will be package-private, bare struct fields `(pkg, ns)`-private,
-and `@sealed` will mark sealed traits and services. Today the parser still treats bare items as
-public, so do not leave new local helpers bare: write `priv` on new items or fields that should stay
-hidden until bare flips, and keep existing `priv` markers unless you mean to change name lookup.
+Write `pub` on items and `pub struct` fields other files use. Under the planned `pub`-only rule,
+bare top-level items are package-private, bare struct fields `(pkg, ns)`-private, and `@sealed`
+marks sealed traits and services. Today bare items still parse as public, so write `priv` on
+hidden items and fields, and keep existing `priv` markers unless changing lookup. A trait's own
+same-home primary `@deriver` may emit its `priv fn` ops; they stay non-callable outside its home.
 
 Each package can declare `p.helper` once, whether the declaration is `priv`, `pub` or bare.
 Changing files or visibility does not make a second declaration legal. Rename one side of a
