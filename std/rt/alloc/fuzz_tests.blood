@@ -1,0 +1,2399 @@
+/// Deterministic stateful differential fuzzers and independent structural
+/// invariant checkers for `std.rt.alloc`.
+///
+/// Every test executes inside an isolated forked POSIX child with `alarm(30)`
+/// and a freshly reset allocator root so fault injection, `SCRUB` mode, and
+/// exact `stats()` checks never affect sibling tests.
+namespace std.rt.alloc
+
+// ---------------------------------------------------------------------------
+// POSIX child isolation and raw pthread bindings
+// ---------------------------------------------------------------------------
+
+/// Opaque pointer-sized carrier matching `std.rt.ThreadPtr` so `pthread_create`
+/// and `pthread_join` share the exact LLVM `ptr` ABI with runtime declarations.
+@derive(Copy)
+priv enum FzPtr {
+    priv Raw { addr: u64 },
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service FzChildSys {
+    fn fork() -> i32 = "fork"
+    fn waitpid(pid: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    fn alarm(seconds: u32) -> u32 = "alarm"
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service FzPthread {
+    fn create(mut tid: u64, attr: Option<FzPtr>, start: std.ffi.CFn<u64>, arg: FzPtr) -> i32 = "pthread_create"
+    fn join(tid: FzPtr, ret: Option<FzPtr>) -> i32 = "pthread_join"
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service FzPthreadSyms {
+    @c_symbol("blood_rt_alloc_fz_worker") fn worker() -> std.ffi.CFn<u64>
+}
+
+priv const FZ_PAGE_SCRATCH: u64 = 16_384
+priv const FZ_ZERO_FULL_LIMIT: u64 = 262_144
+priv const FZ_PAT_FULL_LIMIT: u64 = 4096
+priv const FZ_REC_SHIFT: u64 = 6
+priv const FZ_MAX_SEGS_GUARD: u64 = 16_384
+priv const FZ_BATCH_MAX: u64 = 16
+
+priv const FZ_MT_THREADS: u64 = 4
+priv const FZ_MT_OPS: u64 = 4000
+priv const FZ_MT_RING_SLOTS: u64 = 256
+priv const FZ_MT_RING_MASK: u64 = 255
+priv const FZ_MT_LOCAL_CAP: u64 = 64
+
+priv const FZ_MT_HDR_ERR: u64 = 0
+priv const FZ_MT_HDR_ERR_TID: u64 = 4
+priv const FZ_MT_HDR_ERR_OP: u64 = 8
+priv const FZ_MT_HDR_GATE: u64 = 16
+priv const FZ_MT_ARGS_OFF: u64 = 128
+priv const FZ_MT_RING_OFF: u64 = 512
+priv const FZ_MT_LOCAL_OFF: u64 = 20_480
+priv const FZ_MT_SHARED_BYTES: u64 = 49_152
+
+priv const FZ_SLOT_EMPTY: u32 = 0
+priv const FZ_SLOT_WRITING: u32 = 1
+priv const FZ_SLOT_FULL: u32 = 2
+priv const FZ_SLOT_READING: u32 = 3
+
+priv fn fz_reset_child_alloc() {
+    tls_disarm()
+    std.rt.tls_set(TLS_REAL_HEAP, 0)
+    std.rt.tls_set(TLS_TRIM_EPOCH, 0)
+    std.rt.tls_set(TLS_ALLOC_FLAGS, 0)
+    std.rt.atomic_store_at<u64>(root_slot(ROOT_ALLOC_OS_MOCK), 0, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u64>(root_slot(ROOT_ALLOC_GLOBAL), 0, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u32>(root_slot(ROOT_ALLOC_STATE), INIT_UNINIT, std.sync.Ordering.Release)
+}
+
+priv fn fz_wait_child(pid: i32) -> i32 {
+    if std.os.target_os() >= 2 {
+        return 0
+    }
+    let st = std.sys.SpawnStatus { value: 0 }
+    loop {
+        let rc = provide { FzChildSys } {
+            FzChildSys.waitpid(pid, mut st, 0) catch {
+                std.os.Errno { code } => if code == std.os.EINTR { -1 } else { -2 },
+            }
+        }
+        if rc == -1 {
+            continue
+        }
+        if rc < 0 {
+            return -1
+        }
+        return st.value
+    }
+}
+
+priv fn fz_run_in_child(label: str, body: || -> i32) -> i32 {
+    if std.os.target_os() >= 2 {
+        return 0
+    }
+    let pid = provide { FzChildSys } { FzChildSys.fork() }
+    if pid < 0 {
+        std.rt.diag_write(0, "fuzz [${label}]: fork failed")
+        return -1
+    }
+    if pid == 0 {
+        let _ = provide { FzChildSys } { FzChildSys.alarm(30) }
+        fz_reset_child_alloc()
+        let code = body()
+        provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
+    }
+    let status = fz_wait_child(pid)
+    if status != 0 {
+        let sig = status & 127
+        let code = (status >> 8) & 255
+        std.rt.diag_write(0, "fuzz [${label}]: child status=${status} sig=${sig} exit=${code}")
+    }
+    status
+}
+
+priv fn fz_fail(label: str, seed: u64, op: u64, code: i32, msg: str) -> i32 {
+    std.rt.diag_write(0, "fuzz fail [${label}] seed=${seed} op=${op} code=${code}: ${msg}")
+    code
+}
+
+// ---------------------------------------------------------------------------
+// Independent structural invariant checker (strictly read-only)
+// ---------------------------------------------------------------------------
+
+priv struct FzHeapAcc {
+    priv retained_bytes: u64,
+    priv used_bytes: u64,
+    priv empty_segs: u64,
+    priv free_tlsf: u64,
+    priv live_ext: u64,
+    priv bin_counts: [u64; 48],
+}
+
+@overflow(wrap)
+priv fn fz_slice_bm_is_zero(seg: u64, slice_idx: u64) -> bool {
+    let fs_at = seg + SEG_FS_BASE + (slice_idx << 7)
+    let fe_at = seg + SEG_FE_BASE + (slice_idx << 7)
+    let w: u64 = 0
+    while w < 16 {
+        if std.rt.cell_load_at<u64>(fs_at + (w << 3)) != 0 {
+            return false
+        }
+        if std.rt.cell_load_at<u64>(fe_at + (w << 3)) != 0 {
+            return false
+        }
+        w += 1
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn fz_check_small_slice(seg: u64, s: u64, d: u64, mut acc: FzHeapAcc) -> Option<str> {
+    if std.rt.cell_load_at<u8>(d + SD_SLICE_IDX).to_u64() != s {
+        return .Some("small: slice_idx mismatch")
+    }
+    let bin = std.rt.cell_load_at<u8>(d + SD_BIN).to_u64()
+    if bin >= SMALL_CLASSES {
+        return .Some("small: bin out of range")
+    }
+    let bsz = std.rt.cell_load_at<u32>(d + SD_BLOCK_SIZE).to_u64()
+    if bsz != CLASS_SIZE[bin].to_u64() {
+        return .Some("small: block_size mismatch")
+    }
+    let res = std.rt.cell_load_at<u16>(d + SD_RESERVED).to_u64()
+    if res != SLICE_SIZE / bsz {
+        return .Some("small: reserved mismatch")
+    }
+    let cap = std.rt.atomic_load_at<u16>(d + SD_CAPACITY, std.sync.Ordering.Relaxed).to_u64()
+    if cap > res {
+        return .Some("small: capacity exceeds reserved")
+    }
+    let flags = std.rt.cell_load_at<u8>(d + SD_FLAGS)
+    if (flags & PAGE_FLAG_NOT_SMALL) != 0 {
+        return .Some("small: NOT_SMALL flag set")
+    }
+    let used = std.rt.cell_load_at<u32>(d + SD_USED).to_u64()
+    let fiz = std.rt.cell_load_at<u8>(d + SD_FREE_IS_ZERO)
+    if fiz > 1 {
+        return .Some("small: invalid free_is_zero")
+    }
+
+    let slice_base = seg + (s << SLICE_SHIFT)
+    let cap_end = slice_base + cap * bsz
+    let seen: [u64; 64] = [0; 64]
+
+    // Walk `free` list.
+    let free_len: u64 = 0
+    let cur = std.rt.cell_load_at<u64>(d + SD_FREE)
+    while cur != 0 {
+        if free_len >= cap {
+            return .Some("small: free list cycle or overflow")
+        }
+        if cur < slice_base || cur >= cap_end {
+            return .Some("small: free node outside initialized slice")
+        }
+        let rel = cur - slice_base
+        if (rel % bsz) != 0 {
+            return .Some("small: free node misaligned")
+        }
+        let bi = rel / bsz
+        let wi = bi >> 6
+        let bit = 1u64 << (bi & 63)
+        if (seen[wi] & bit) != 0 {
+            return .Some("small: duplicate node in free list")
+        }
+        seen[wi] = seen[wi] | bit
+        if fiz == 1 && bsz > 8 && !check_filled(cur + 8, bsz - 8, 0, 0) {
+            return .Some("small: free_is_zero block has non-zero tail")
+        }
+        cur = std.rt.cell_load_at<u64>(cur)
+        free_len += 1
+    }
+
+    // Walk `local_free` list.
+    let lf_len: u64 = 0
+    let lcur = std.rt.cell_load_at<u64>(d + SD_LOCAL_FREE)
+    while lcur != 0 {
+        if free_len + lf_len >= cap {
+            return .Some("small: local_free list cycle or overflow")
+        }
+        if lcur < slice_base || lcur >= cap_end {
+            return .Some("small: local_free node outside initialized slice")
+        }
+        let rel = lcur - slice_base
+        if (rel % bsz) != 0 {
+            return .Some("small: local_free node misaligned")
+        }
+        let bi = rel / bsz
+        let wi = bi >> 6
+        let bit = 1u64 << (bi & 63)
+        if (seen[wi] & bit) != 0 {
+            return .Some("small: duplicate node in local_free list")
+        }
+        seen[wi] = seen[wi] | bit
+        lcur = std.rt.cell_load_at<u64>(lcur)
+        lf_len += 1
+    }
+
+    if used + free_len + lf_len != cap {
+        return .Some("small: used + free + local_free != capacity")
+    }
+
+    // Check `xthread_free` tag and, when quiescent, verify queued nodes are distinct and in-bounds.
+    let xt = std.rt.atomic_load_at<u64>(d + SD_XTHREAD_FREE, std.sync.Ordering.Acquire)
+    let tag = xt & DF_TAG_MASK
+    if tag != DF_USE_DELAYED && tag != DF_DELAYED && tag != DF_NO_DELAYED {
+        return .Some("small: invalid xthread_free tag")
+    }
+    let xt_len: u64 = 0
+    let xcur = xt & DF_PTR_MASK
+    while xcur != 0 {
+        if xt_len >= used {
+            return .Some("small: xthread_free exceeds used or cycles")
+        }
+        if xcur < slice_base || xcur >= cap_end {
+            return .Some("small: xthread_free node outside initialized slice")
+        }
+        let rel = xcur - slice_base
+        if (rel % bsz) != 0 {
+            return .Some("small: xthread_free node misaligned")
+        }
+        let bi = rel / bsz
+        let wi = bi >> 6
+        let bit = 1u64 << (bi & 63)
+        if (seen[wi] & bit) != 0 {
+            return .Some("small: duplicate node in xthread_free")
+        }
+        seen[wi] = seen[wi] | bit
+        xcur = std.rt.cell_load_at<u64>(xcur)
+        xt_len += 1
+    }
+
+    let qbin = if (flags & PAGE_FLAG_IN_FULL) != 0 { BIN_FULL } else { bin }
+    acc.bin_counts[qbin] = acc.bin_counts[qbin] + 1
+    .None
+}
+
+@overflow(wrap)
+priv fn fz_check_seg_extents(seg: u64, seed: u64, mut acc: FzHeapAcc) -> Option<str> {
+    // 1. Walk every `FS` bit in data slices `1..64` and compare `FS`/`FE` popcounts.
+    let fs_pop: u64 = 0
+    let fe_pop: u64 = 0
+    let prev_free_end: u64 = 0
+    let s: u64 = 1
+    while s < SLICES_PER_SEG {
+        let fs_at = seg + SEG_FS_BASE + (s << 7)
+        let fe_at = seg + SEG_FE_BASE + (s << 7)
+        let w: u64 = 0
+        while w < 16 {
+            let fs_w = std.rt.cell_load_at<u64>(fs_at + (w << 3))
+            let fe_w = std.rt.cell_load_at<u64>(fe_at + (w << 3))
+            fs_pop += std.u64.popcount(fs_w)
+            fe_pop += std.u64.popcount(fe_w)
+            let rem = fs_w
+            while rem != 0 {
+                let bp = std.u64.trailing_zeros(rem)
+                rem = rem & bit_not64(1u64 << bp)
+                let start_g = (s << 10) + (w << 6) + bp
+                if prev_free_end != 0 {
+                    if start_g < prev_free_end {
+                        return .Some("ext: overlapping free extents")
+                    }
+                    if start_g == prev_free_end {
+                        return .Some("ext: adjacent uncoalesced free extents")
+                    }
+                }
+                let e_addr = seg + (start_g << GRANULE_SHIFT)
+                let w0 = std.rt.cell_load_at<u64>(e_addr)
+                let chk = std.rt.cell_load_at<u64>(e_addr + 8)
+                if chk != ext_chk(e_addr, w0, seed) {
+                    return .Some("ext: free extent checksum mismatch")
+                }
+                let len_g = ext_w0_granules(w0)
+                let st = ext_w0_state(w0)
+                if len_g == 0 || len_g > EXT_MAX_FREE_G {
+                    return .Some("ext: free extent len_g out of 1..=2046")
+                }
+                let end_g = start_g + len_g
+                if end_g > GRANULES_PER_SEG {
+                    return .Some("ext: free extent runs past segment end")
+                }
+                let (ff, lf) = carve_bounds(start_g, end_g)
+                if ff < lf {
+                    return .Some("ext: free extent contains whole slice")
+                }
+                let last_s = (end_g - 1) >> 10
+                let cs = start_g >> 10
+                while cs <= last_s {
+                    let ck = std.rt.atomic_load_at<u8>(slice_desc_at(seg, cs) + SD_KIND, std.sync.Ordering.Acquire)
+                    if ck != SLICE_KIND_EXTENT {
+                        return .Some("ext: free extent spans non-EXTENT slice")
+                    }
+                    cs += 1
+                }
+                if !ext_bm_get(seg, SEG_FE_BASE, end_g - 1) {
+                    return .Some("ext: missing matching FE bit")
+                }
+                let footer = std.rt.cell_load_at<u64>(seg + (end_g << GRANULE_SHIFT) - 8)
+                if footer != len_g {
+                    return .Some("ext: free extent footer mismatch")
+                }
+                if len_g < EXT_MIN_TLSF_G {
+                    if st != EXT_STATE_FREE_ORPHAN {
+                        return .Some("ext: len_g < 16 not FREE_ORPHAN")
+                    }
+                } else {
+                    if st != EXT_STATE_FREE_TLSF {
+                        return .Some("ext: len_g >= 16 not FREE_TLSF")
+                    }
+                    acc.free_tlsf = acc.free_tlsf + 1
+                }
+                prev_free_end = end_g
+            }
+            w += 1
+        }
+        s += 1
+    }
+    if fs_pop != fe_pop {
+        return .Some("ext: FS popcount != FE popcount")
+    }
+
+    // 2. Walk every contiguous run of `SLICE_KIND_EXTENT` slices to verify exact
+    //    granule partitioning and count live extents.
+    let rs: u64 = 1
+    while rs < SLICES_PER_SEG {
+        let rk = std.rt.atomic_load_at<u8>(slice_desc_at(seg, rs) + SD_KIND, std.sync.Ordering.Acquire)
+        if rk != SLICE_KIND_EXTENT {
+            rs += 1
+            continue
+        }
+        let re = rs + 1
+        while re < SLICES_PER_SEG {
+            let ek = std.rt.atomic_load_at<u8>(slice_desc_at(seg, re) + SD_KIND, std.sync.Ordering.Acquire)
+            if ek != SLICE_KIND_EXTENT {
+                break
+            }
+            re += 1
+        }
+        let g_cur = rs << 10
+        let g_end = re << 10
+        let prev_free = false
+        while g_cur < g_end {
+            let e_addr = seg + (g_cur << GRANULE_SHIFT)
+            let w0 = std.rt.cell_load_at<u64>(e_addr)
+            let chk = std.rt.cell_load_at<u64>(e_addr + 8)
+            if chk != ext_chk(e_addr, w0, seed) {
+                return .Some("ext: run walk checksum mismatch")
+            }
+            let len_g = ext_w0_granules(w0)
+            let off = ext_w0_off(w0)
+            let st = ext_w0_state(w0)
+            if len_g == 0 || len_g > g_end - g_cur {
+                return .Some("ext: run walk extent crosses run boundary")
+            }
+            if st == EXT_STATE_LIVE {
+                if (off != 16 && off != 64) || (len_g << GRANULE_SHIFT) <= off {
+                    return .Some("ext: live extent invalid header offset")
+                }
+                if ext_bm_get(seg, SEG_FS_BASE, g_cur) {
+                    return .Some("ext: live extent has FS bit set")
+                }
+                acc.live_ext = acc.live_ext + 1
+                prev_free = false
+            } else if st == EXT_STATE_FREE_TLSF || st == EXT_STATE_FREE_ORPHAN {
+                if prev_free {
+                    return .Some("ext: run walk saw adjacent free extents")
+                }
+                if !ext_bm_get(seg, SEG_FS_BASE, g_cur) || !ext_bm_get(seg, SEG_FE_BASE, g_cur + len_g - 1) {
+                    return .Some("ext: run walk free extent missing FS/FE")
+                }
+                prev_free = true
+            } else {
+                return .Some("ext: run walk unknown extent state")
+            }
+            g_cur += len_g
+        }
+        if g_cur != g_end {
+            return .Some("ext: run walk did not land on slice boundary")
+        }
+        rs = re
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn fz_check_segment(g: u64, h: u64, seg: u64, seed: u64, mut acc: FzHeapAcc) -> Option<str> {
+    if (seg & SEG_OFF_MASK) != 0 {
+        return .Some("seg: misaligned segment base")
+    }
+    if std.rt.atomic_load_at<u64>(seg + SEG_OWNER, std.sync.Ordering.Acquire) != h {
+        return .Some("seg: owner mismatch")
+    }
+    if std.rt.cell_load_at<u64>(seg + SEG_MAGIC) != (seg ^ seed) {
+        return .Some("seg: magic mismatch")
+    }
+    if std.rt.cell_load_at<u32>(seg + SEG_KIND) != SEG_KIND_NORMAL {
+        return .Some("seg: kind != NORMAL")
+    }
+    if !radix_get(g, seg) {
+        return .Some("seg: missing from radix")
+    }
+
+    let fm = std.rt.cell_load_at<u64>(seg + SEG_FREE_MASK)
+    let cm = std.rt.cell_load_at<u64>(seg + SEG_COMMIT_MASK)
+    let dm = std.rt.cell_load_at<u64>(seg + SEG_DIRTY_MASK)
+    let zm = std.rt.cell_load_at<u64>(seg + SEG_ZERO_MASK)
+    let rm = std.rt.cell_load_at<u64>(seg + SEG_REUSABLE_MASK)
+
+    if (fm & 1) != 0 {
+        return .Some("seg: slice 0 in free_mask")
+    }
+    if (cm & 1) == 0 {
+        return .Some("seg: slice 0 not in commit_mask")
+    }
+    let used_m = bit_not64(fm) & ALL_DATA_MASK
+    if (used_m & cm) != used_m {
+        return .Some("seg: non-free slice not committed")
+    }
+    if (used_m & rm) != 0 {
+        return .Some("seg: non-free slice in reusable_mask")
+    }
+    if (rm & zm) != 0 {
+        return .Some("seg: reusable_mask overlaps zero_mask")
+    }
+    if (fm & dm & zm & ALL_DATA_MASK) != 0 {
+        return .Some("seg: dirty_mask overlaps zero_mask on free slice")
+    }
+    if (used_m & zm) != 0 {
+        return .Some("seg: non-free slice in zero_mask")
+    }
+
+    let ret_m = fm & cm & dm & bit_not64(rm) & ALL_DATA_MASK
+    acc.retained_bytes = acc.retained_bytes + std.u64.popcount(ret_m) * SLICE_SIZE
+    acc.used_bytes = acc.used_bytes + std.u64.popcount(used_m) * SLICE_SIZE
+    if fm == ALL_DATA_MASK {
+        acc.empty_segs = acc.empty_segs + 1
+    }
+
+    if !fz_slice_bm_is_zero(seg, 0) {
+        return .Some("seg: slice 0 has FS/FE bits set")
+    }
+
+    let s: u64 = 1
+    while s < SLICES_PER_SEG {
+        let d = slice_desc_at(seg, s)
+        let kind = std.rt.atomic_load_at<u8>(d + SD_KIND, std.sync.Ordering.Acquire)
+        let is_free = (fm & (1u64 << s)) != 0
+        if is_free {
+            if kind != SLICE_KIND_FREE {
+                return .Some("seg: free slice kind != FREE")
+            }
+            if (std.rt.cell_load_at<u8>(d + SD_FLAGS) & PAGE_FLAG_NOT_SMALL) == 0 {
+                return .Some("seg: free slice missing NOT_SMALL")
+            }
+            if !fz_slice_bm_is_zero(seg, s) {
+                return .Some("seg: free slice has FS/FE bits set")
+            }
+        } else if kind == SLICE_KIND_SMALL {
+            if !fz_slice_bm_is_zero(seg, s) {
+                return .Some("seg: small slice has FS/FE bits set")
+            }
+            let err = fz_check_small_slice(seg, s, d, mut acc)
+            if err is .Some(_) {
+                return err
+            }
+        } else if kind == SLICE_KIND_EXTENT {
+            if (std.rt.cell_load_at<u8>(d + SD_FLAGS) & PAGE_FLAG_NOT_SMALL) == 0 {
+                return .Some("seg: extent slice missing NOT_SMALL")
+            }
+        } else {
+            return .Some("seg: non-free slice has invalid kind")
+        }
+        s += 1
+    }
+
+    fz_check_seg_extents(seg, seed, mut acc)
+}
+
+@overflow(wrap)
+priv fn fz_check_heap_bins(h: u64, empty_pg: u64, acc: FzHeapAcc) -> Option<str> {
+    let b: u64 = 0
+    while b < NUM_BINS {
+        let first = std.rt.cell_load_at<u64>(bin_first_addr(h, b))
+        let last = std.rt.cell_load_at<u64>(bin_last_addr(h, b))
+        let want_cnt = acc.bin_counts[b]
+        if first == 0 {
+            if last != 0 {
+                return .Some("bin: first is 0 but last != 0")
+            }
+            if want_cnt != 0 {
+                return .Some("bin: missing small slice(s) in empty bin")
+            }
+        } else {
+            if last == 0 {
+                return .Some("bin: first != 0 but last is 0")
+            }
+            let cur = first
+            let prev: u64 = 0
+            let cnt: u64 = 0
+            while cur != 0 {
+                if cnt >= want_cnt {
+                    return .Some("bin: cycle or extra page")
+                }
+                if std.rt.cell_load_at<u64>(cur + SD_PREV) != prev {
+                    return .Some("bin: prev pointer mismatch")
+                }
+                let pseg = cur & SEG_MASK
+                if std.rt.atomic_load_at<u64>(pseg + SEG_OWNER, std.sync.Ordering.Acquire) != h {
+                    return .Some("bin: page owned by another heap")
+                }
+                let sidx = std.rt.cell_load_at<u8>(cur + SD_SLICE_IDX).to_u64()
+                if sidx == 0 || sidx >= SLICES_PER_SEG || slice_desc_at(pseg, sidx) != cur {
+                    return .Some("bin: invalid SliceDesc pointer")
+                }
+                if std.rt.atomic_load_at<u8>(cur + SD_KIND, std.sync.Ordering.Acquire) != SLICE_KIND_SMALL {
+                    return .Some("bin: page kind != SMALL")
+                }
+                let fl = std.rt.cell_load_at<u8>(cur + SD_FLAGS)
+                if b == BIN_FULL {
+                    if (fl & PAGE_FLAG_IN_FULL) == 0 {
+                        return .Some("bin: BIN_FULL page missing IN_FULL")
+                    }
+                } else {
+                    if (fl & PAGE_FLAG_IN_FULL) != 0 {
+                        return .Some("bin: active bin page has IN_FULL")
+                    }
+                    if std.rt.cell_load_at<u8>(cur + SD_BIN).to_u64() != b {
+                        return .Some("bin: page in wrong bin")
+                    }
+                }
+                prev = cur
+                cur = std.rt.cell_load_at<u64>(cur + SD_NEXT)
+                cnt += 1
+            }
+            if prev != last {
+                return .Some("bin: last pointer mismatch")
+            }
+            if cnt != want_cnt {
+                return .Some("bin: page count mismatch")
+            }
+        }
+        b += 1
+    }
+
+    let i: u64 = 0
+    while i < DIRECT_LEN {
+        let pd = std.rt.cell_load_at<u64>(h + HEAP_PAGES_DIRECT + (i << 3))
+        if pd == 0 {
+            return .Some("heap: pages_direct entry is 0")
+        }
+        let cls = DIRECT_CLASS[i].to_u64()
+        let first = std.rt.cell_load_at<u64>(bin_first_addr(h, cls))
+        let want = if first != 0 { first } else { empty_pg }
+        if pd != want {
+            return .Some("heap: pages_direct mismatch")
+        }
+        i += 1
+    }
+
+    let eb: u64 = 0
+    while eb < SMALL_CLASSES {
+        let ep = std.rt.cell_load_at<u64>(bin_first_addr(h, eb))
+        if ep != 0 && std.rt.cell_load_at<u32>(ep + SD_USED) == 0
+            && std.rt.cell_load_at<u32>(h + HEAP_HAS_EMPTY_PAGE) == 0
+        {
+            return .Some("heap: retained empty page with HEAP_HAS_EMPTY_PAGE == 0")
+        }
+        eb += 1
+    }
+    if std.rt.atomic_load_at<u32>(h + HEAP_HAS_OWNER, std.sync.Ordering.Acquire) == 1
+        && std.rt.tls_get(TLS_FAST_HEAP) == h
+    {
+        let tb: u64 = 0
+        while tb < TLS_SMALL_COUNT {
+            let first = std.rt.cell_load_at<u64>(bin_first_addr(h, tb))
+            if std.rt.tls_get(TLS_SMALL_BASE + (tb << 3)) != first {
+                return .Some("heap: TLS_SMALL_PAGES mismatch")
+            }
+            tb += 1
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn fz_check_heap_tlsf(h: u64, seed: u64, want_nodes: u64) -> Option<str> {
+    let fl_bm = std.rt.cell_load_at<u32>(h + HEAP_TLSF_FL).to_u64()
+    if (fl_bm & bit_not64(0x7F)) != 0 {
+        return .Some("tlsf: stray upper bits in FL bitmap")
+    }
+    let total: u64 = 0
+    let fl: u64 = 0
+    while fl < TLSF_FL_COUNT {
+        let sl_bm = std.rt.cell_load_at<u8>(h + HEAP_TLSF_SL + fl).to_u64()
+        let fl_set = (fl_bm & (1u64 << fl)) != 0
+        if fl_set != (sl_bm != 0) {
+            return .Some("tlsf: FL bitmap disagrees with SL bitmap")
+        }
+        let sl: u64 = 0
+        while sl < TLSF_SL_COUNT {
+            let idx = (fl << TLSF_SL_SHIFT) + sl
+            let head = std.rt.cell_load_at<u64>(h + HEAP_TLSF_HEADS + (idx << 3))
+            let sl_set = (sl_bm & (1u64 << sl)) != 0
+            if sl_set != (head != 0) {
+                return .Some("tlsf: SL bitmap disagrees with bucket head")
+            }
+            let cur = head
+            let prev: u64 = 0
+            while cur != 0 {
+                if total >= want_nodes {
+                    return .Some("tlsf: cycle or extra node")
+                }
+                if (cur & GRANULE_MASK) != 0 {
+                    return .Some("tlsf: misaligned node")
+                }
+                let nseg = cur & SEG_MASK
+                if cur < nseg + SLICE_SIZE {
+                    return .Some("tlsf: node inside slice 0")
+                }
+                if std.rt.atomic_load_at<u64>(nseg + SEG_OWNER, std.sync.Ordering.Acquire) != h {
+                    return .Some("tlsf: node owned by another heap")
+                }
+                if std.rt.cell_load_at<u64>(cur + 24) != prev {
+                    return .Some("tlsf: prev link mismatch")
+                }
+                let w0 = std.rt.cell_load_at<u64>(cur)
+                let chk = std.rt.cell_load_at<u64>(cur + 8)
+                if chk != ext_chk(cur, w0, seed) {
+                    return .Some("tlsf: node checksum mismatch")
+                }
+                if ext_w0_state(w0) != EXT_STATE_FREE_TLSF {
+                    return .Some("tlsf: node state != FREE_TLSF")
+                }
+                let lg = ext_w0_granules(w0)
+                if lg < EXT_MIN_TLSF_G || lg > EXT_MAX_FREE_G {
+                    return .Some("tlsf: node len_g out of 16..=2046")
+                }
+                let (mfl, msl) = tlsf_insert_map(lg)
+                if mfl != fl || msl != sl {
+                    return .Some("tlsf: node in wrong (fl, sl) bucket")
+                }
+                let sg = (cur - nseg) >> GRANULE_SHIFT
+                if !ext_bm_get(nseg, SEG_FS_BASE, sg) {
+                    return .Some("tlsf: node missing FS bit")
+                }
+                prev = cur
+                cur = std.rt.cell_load_at<u64>(cur + 16)
+                total += 1
+            }
+            sl += 1
+        }
+        fl += 1
+    }
+    if total != want_nodes {
+        return .Some("tlsf: total node count != FREE_TLSF extents")
+    }
+    .None
+}
+
+/// Checks all structural invariants of a single quiescent / owner-held `ThreadHeap`.
+@overflow(wrap)
+priv fn fz_check_heap_invariants(h: u64) -> Option<str> {
+    if h == 0 {
+        return .Some("heap: null pointer")
+    }
+    let g = std.rt.cell_load_at<u64>(h + HEAP_GLOBAL_PTR)
+    if g == 0 {
+        return .Some("heap: null global_ptr")
+    }
+    let seed = std.rt.cell_load_at<u64>(h + HEAP_SEED)
+    if seed != std.rt.cell_load_at<u64>(g + G_SEED) {
+        return .Some("heap: seed mismatch")
+    }
+    let empty_pg = std.rt.cell_load_at<u64>(h + HEAP_EMPTY_PAGE)
+    if empty_pg == 0 || empty_pg != std.rt.cell_load_at<u64>(g + G_EMPTY_PAGE) {
+        return .Some("heap: empty_page mismatch")
+    }
+
+    let exp_segs = std.rt.cell_load_at<u32>(h + HEAP_SEG_COUNT).to_u64()
+    let cur_seg = std.rt.cell_load_at<u64>(h + HEAP_CUR_SEG)
+    let found_cur = cur_seg == 0
+    let acc = FzHeapAcc {
+        retained_bytes: 0,
+        used_bytes: 0,
+        empty_segs: 0,
+        free_tlsf: 0,
+        live_ext: 0,
+        bin_counts: [0; 48],
+    }
+
+    let seg = std.rt.cell_load_at<u64>(h + HEAP_SEG_HEAD)
+    let prev: u64 = 0
+    let seg_cnt: u64 = 0
+    while seg != 0 {
+        if seg_cnt >= exp_segs || seg_cnt >= FZ_MAX_SEGS_GUARD {
+            return .Some("heap: seg_head cycle or count overflow")
+        }
+        if std.rt.cell_load_at<u64>(seg + SEG_PREV) != prev {
+            return .Some("heap: seg prev link mismatch")
+        }
+        if seg == cur_seg {
+            found_cur = true
+        }
+        let serr = fz_check_segment(g, h, seg, seed, mut acc)
+        if serr is .Some(_) {
+            return serr
+        }
+        prev = seg
+        seg = std.rt.cell_load_at<u64>(seg + SEG_NEXT)
+        seg_cnt += 1
+    }
+    if seg_cnt != exp_segs {
+        return .Some("heap: seg_count mismatch")
+    }
+    if !found_cur {
+        return .Some("heap: cur_seg not in seg list")
+    }
+    if acc.retained_bytes != std.rt.atomic_load_at<u64>(h + HEAP_RETAINED_FREE, std.sync.Ordering.Relaxed) {
+        return .Some("heap: retained_free_bytes mismatch")
+    }
+    if acc.used_bytes != std.rt.cell_load_at<u64>(h + HEAP_USED_SLICE_BYTES) {
+        return .Some("heap: used_slice_bytes mismatch")
+    }
+    if acc.empty_segs != std.rt.cell_load_at<u32>(h + HEAP_EMPTY_SEG_COUNT).to_u64() {
+        return .Some("heap: empty_seg_count mismatch")
+    }
+    if acc.live_ext != std.rt.cell_load_at<u64>(h + HEAP_LIVE_EXTENTS) {
+        return .Some("heap: live_extents mismatch")
+    }
+
+    let want_tlsf = acc.free_tlsf
+    let berr = fz_check_heap_bins(h, empty_pg, acc)
+    if berr is .Some(_) {
+        return berr
+    }
+    fz_check_heap_tlsf(h, seed, want_tlsf)
+}
+
+/// Checks all structural invariants of a quiescent `Global` and every heap in `heap_dir`.
+@overflow(wrap)
+priv fn fz_check_global_invariants(g: u64) -> Option<str> {
+    if g == 0 {
+        return .Some("global: null pointer")
+    }
+    let seed = std.rt.cell_load_at<u64>(g + G_SEED)
+    let empty_pg = std.rt.cell_load_at<u64>(g + G_EMPTY_PAGE)
+    if empty_pg != g + G_EMPTY_PAGE_OFF {
+        return .Some("global: empty_page offset mismatch")
+    }
+    if std.rt.cell_load_at<u64>(empty_pg + SD_FREE) != 0 {
+        return .Some("global: empty_page.free != 0")
+    }
+    if std.rt.cell_load_at<u8>(empty_pg + SD_FLAGS) != PAGE_FLAG_NOT_SMALL {
+        return .Some("global: empty_page missing NOT_SMALL")
+    }
+
+    let heap_cnt = std.rt.atomic_load_at<u32>(g + G_HEAP_COUNT, std.sync.Ordering.Acquire).to_u64()
+    if heap_cnt > HEAP_DIR_MAX {
+        return .Some("global: heap_count > HEAP_DIR_MAX")
+    }
+
+    let cache_cnt = std.rt.cell_load_at<u32>(g + G_SEG_CACHE_COUNT)
+    if cache_cnt > SEG_CACHE_CAP {
+        return .Some("global: seg_cache_count > SEG_CACHE_CAP")
+    }
+    if std.rt.atomic_load_at<u32>(g + G_SEG_CACHE_RESV, std.sync.Ordering.Relaxed) != 0 {
+        return .Some("global: seg_cache_resv != 0 while quiescent")
+    }
+    let seen_cache: [u64; 128] = [0; 128]
+    let cseg = std.rt.cell_load_at<u64>(g + G_SEG_CACHE_HEAD)
+    let cwalk: u64 = 0
+    while cseg != 0 {
+        if cwalk >= cache_cnt.to_u64() || cwalk >= 128 {
+            return .Some("global: seg_cache cycle or count overflow")
+        }
+        let k: u64 = 0
+        while k < cwalk {
+            if seen_cache[k] == cseg {
+                return .Some("global: duplicate segment in seg_cache")
+            }
+            k += 1
+        }
+        seen_cache[cwalk] = cseg
+        if (cseg & SEG_OFF_MASK) != 0 {
+            return .Some("global: cached seg misaligned")
+        }
+        if std.rt.atomic_load_at<u64>(cseg + SEG_OWNER, std.sync.Ordering.Acquire) != 0 {
+            return .Some("global: cached seg owner != 0")
+        }
+        if std.rt.cell_load_at<u32>(cseg + SEG_KIND) != SEG_KIND_NORMAL {
+            return .Some("global: cached seg kind != NORMAL")
+        }
+        if std.rt.cell_load_at<u64>(cseg + SEG_MAGIC) != (cseg ^ seed) {
+            return .Some("global: cached seg magic mismatch")
+        }
+        if std.rt.cell_load_at<u64>(cseg + SEG_FREE_MASK) != ALL_DATA_MASK {
+            return .Some("global: cached seg not completely free")
+        }
+        if (std.rt.cell_load_at<u64>(cseg + SEG_COMMIT_MASK) & 1) == 0 {
+            return .Some("global: cached seg slice 0 uncommitted")
+        }
+        let rm = std.rt.cell_load_at<u64>(cseg + SEG_REUSABLE_MASK)
+        let zm = std.rt.cell_load_at<u64>(cseg + SEG_ZERO_MASK)
+        let dm = std.rt.cell_load_at<u64>(cseg + SEG_DIRTY_MASK)
+        if (rm & zm) != 0 || (dm & zm) != 0 {
+            return .Some("global: cached seg mask overlap")
+        }
+        if !radix_get(g, cseg) {
+            return .Some("global: cached seg missing from radix")
+        }
+        cseg = std.rt.cell_load_at<u64>(cseg + SEG_NEXT)
+        cwalk += 1
+    }
+    if cwalk != cache_cnt.to_u64() {
+        return .Some("global: seg_cache length != G_SEG_CACHE_COUNT")
+    }
+
+    let total_segs: u64 = cwalk
+    let total_retained: u64 = 0
+    let i: u64 = 0
+    while i < heap_cnt {
+        let h = heap_dir_get_raw(g, i)
+        if h == 0 {
+            return .Some("global: null heap_dir entry")
+        }
+        if std.rt.cell_load_at<u64>(h + HEAP_GLOBAL_PTR) != g {
+            return .Some("global: heap global_ptr mismatch")
+        }
+        if std.rt.cell_load_at<u32>(h + HEAP_IDX).to_u64() != i {
+            return .Some("global: heap idx mismatch")
+        }
+        let hs = std.rt.atomic_load_at<u32>(h + HEAP_STATE, std.sync.Ordering.Acquire)
+        if hs == HEAP_REAPING {
+            return .Some("global: heap stuck in REAPING while quiescent")
+        }
+        if hs == HEAP_LIVE || hs == HEAP_IDLE {
+            let herr = fz_check_heap_invariants(h)
+            if herr is .Some(_) {
+                return herr
+            }
+            total_segs += std.rt.cell_load_at<u32>(h + HEAP_SEG_COUNT).to_u64()
+            total_retained += std.rt.atomic_load_at<u64>(h + HEAP_RETAINED_FREE, std.sync.Ordering.Relaxed)
+        } else if hs != HEAP_LEAKED {
+            return .Some("global: unknown heap state")
+        }
+        i += 1
+    }
+
+    if total_segs != std.rt.atomic_load_at<u64>(g + G_STAT_SEG_COUNT, std.sync.Ordering.Relaxed) {
+        return .Some("global: G_STAT_SEG_COUNT mismatch")
+    }
+    if total_retained != stats().retained_idle_bytes {
+        return .Some("global: stats().retained_idle_bytes mismatch")
+    }
+    .None
+}
+
+priv fn fz_verify_global_now(label: str, seed: u64, op: u64, code: i32) -> i32 {
+    let g = global_peek()
+    if g == 0 {
+        return 0
+    }
+    match fz_check_global_invariants(g) {
+        .Some(msg) => fz_fail(label, seed, op, code, msg),
+        .None => 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SplitMix64 PRNG, payload pattern, and zero-check helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct FzRng {
+    priv state: u64,
+}
+
+@overflow(wrap)
+priv fn fz_next(mut rng: FzRng) -> u64 {
+    rng.state = rng.state + 0x9E37_79B9_7F4A_7C15
+    mix64(rng.state)
+}
+
+@overflow(wrap)
+priv fn fz_range(mut rng: FzRng, lo: u64, hi_incl: u64) -> u64 {
+    if hi_incl <= lo {
+        return lo
+    }
+    lo + (fz_next(mut rng) % (hi_incl - lo + 1))
+}
+
+/// Deterministic byte pattern that strictly avoids `0x00` and `0xDD` (`SCRUB_BYTE`).
+@inline(always)
+@overflow(wrap)
+priv fn fz_pat_byte(tag: u64, off: u64) -> u8 {
+    let raw = (((tag ^ (tag >> 13)) + off * 131 + (off >> 7) * 17) & 0xFF).to_u8()
+    if raw == 0x00 {
+        0x5A
+    } else if raw == SCRUB_BYTE {
+        0x3C
+    } else {
+        raw
+    }
+}
+
+@overflow(wrap)
+priv fn fz_fill_span(ptr: u64, start: u64, end: u64, tag: u64) {
+    let i = start
+    while i < end {
+        std.rt.cell_store_at<u8>(ptr + i, fz_pat_byte(tag, i))
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn fz_check_span(ptr: u64, start: u64, end: u64, limit: u64, tag: u64) -> bool {
+    if start >= limit {
+        return true
+    }
+    let stop = if end < limit { end } else { limit }
+    let i = start
+    while i < stop {
+        if std.rt.cell_load_at<u8>(ptr + i) != fz_pat_byte(tag, i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Fills all bytes for `size <= 4096`; for larger blocks fills head, tail,
+/// every 4096-byte page boundary, and 8 deterministic interior samples.
+@overflow(wrap)
+priv fn fz_fill_payload(ptr: u64, size: u64, tag: u64) {
+    if size == 0 {
+        return
+    }
+    if size <= FZ_PAT_FULL_LIMIT {
+        fz_fill_span(ptr, 0, size, tag)
+        return
+    }
+    fz_fill_span(ptr, 0, 128, tag)
+    let p: u64 = 0
+    while p < size {
+        let pe = if p + 16 < size { p + 16 } else { size }
+        fz_fill_span(ptr, p, pe, tag)
+        p += 4096
+    }
+    let k: u64 = 0
+    while k < 8 {
+        let off = mix64(tag ^ (k + 1)) % size
+        let oe = if off + 8 < size { off + 8 } else { size }
+        fz_fill_span(ptr, off, oe, tag)
+        k += 1
+    }
+    fz_fill_span(ptr, size - 128, size, tag)
+}
+
+/// Verifies every position filled for `orig_size` that falls within `[0, check_len)`.
+/// Safe across `realloc` shrinks from sampled (`> 4096`) to small (`<= 4096`).
+@overflow(wrap)
+priv fn fz_check_payload_prefix(ptr: u64, orig_size: u64, check_len: u64, tag: u64) -> bool {
+    let lim = if check_len < orig_size { check_len } else { orig_size }
+    if lim == 0 {
+        return true
+    }
+    if orig_size <= FZ_PAT_FULL_LIMIT {
+        return fz_check_span(ptr, 0, orig_size, lim, tag)
+    }
+    if !fz_check_span(ptr, 0, 128, lim, tag) {
+        return false
+    }
+    let p: u64 = 0
+    while p < lim {
+        let pe = if p + 16 < orig_size { p + 16 } else { orig_size }
+        if !fz_check_span(ptr, p, pe, lim, tag) {
+            return false
+        }
+        p += 4096
+    }
+    let k: u64 = 0
+    while k < 8 {
+        let off = mix64(tag ^ (k + 1)) % orig_size
+        let oe = if off + 8 < orig_size { off + 8 } else { orig_size }
+        if !fz_check_span(ptr, off, oe, lim, tag) {
+            return false
+        }
+        k += 1
+    }
+    fz_check_span(ptr, orig_size - 128, orig_size, lim, tag)
+}
+
+priv fn fz_check_payload(ptr: u64, size: u64, tag: u64) -> bool {
+    fz_check_payload_prefix(ptr, size, size, tag)
+}
+
+/// Checks 100% of bytes when `full || size <= 256 KiB`; otherwise checks head,
+/// tail, and 64 bytes at every 4096-byte page stride.
+@overflow(wrap)
+priv fn fz_check_zeroed(ptr: u64, size: u64, full: bool) -> bool {
+    if size == 0 {
+        return true
+    }
+    if full || size <= FZ_ZERO_FULL_LIMIT {
+        return check_filled(ptr, size, 0, 0)
+    }
+    if !check_filled(ptr, 4096, 0, 0) {
+        return false
+    }
+    if !check_filled(ptr + size - 4096, 4096, 0, 0) {
+        return false
+    }
+    let p: u64 = 4096
+    while p < size {
+        let take = if size - p < 64 { size - p } else { 64 }
+        if !check_filled(ptr + p, take, 0, 0) {
+            return false
+        }
+        p += 4096
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Sorted interval oracle backed by `os_alloc_raw` (zero allocator recursion)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct FzRec {
+    priv ptr: u64,
+    priv size: u64,
+    priv usable: u64,
+    priv align: u64,
+    priv tag: u64,
+    priv is_16: u64,
+}
+
+@derive(Copy)
+priv struct FzOracle {
+    priv base: u64,
+    priv len: u64,
+    priv cap: u64,
+    priv bytes: u64,
+}
+
+@overflow(wrap)
+priv fn fz_rec_load(base: u64, idx: u64) -> FzRec {
+    let a = base + (idx << FZ_REC_SHIFT)
+    FzRec {
+        ptr: std.rt.cell_load_at<u64>(a),
+        size: std.rt.cell_load_at<u64>(a + 8),
+        usable: std.rt.cell_load_at<u64>(a + 16),
+        align: std.rt.cell_load_at<u64>(a + 24),
+        tag: std.rt.cell_load_at<u64>(a + 32),
+        is_16: std.rt.cell_load_at<u64>(a + 40),
+    }
+}
+
+@overflow(wrap)
+priv fn fz_rec_store(base: u64, idx: u64, r: FzRec) {
+    let a = base + (idx << FZ_REC_SHIFT)
+    std.rt.cell_store_at<u64>(a, r.ptr)
+    std.rt.cell_store_at<u64>(a + 8, r.size)
+    std.rt.cell_store_at<u64>(a + 16, r.usable)
+    std.rt.cell_store_at<u64>(a + 24, r.align)
+    std.rt.cell_store_at<u64>(a + 32, r.tag)
+    std.rt.cell_store_at<u64>(a + 40, r.is_16)
+}
+
+@overflow(wrap)
+priv fn fz_oracle_new(cap: u64) -> FzOracle {
+    let bytes = align_up_pow2(cap << FZ_REC_SHIFT, FZ_PAGE_SCRATCH)
+    let base = os_alloc_raw(bytes)
+    FzOracle { base, len: 0, cap, bytes }
+}
+
+priv fn fz_oracle_drop(o: FzOracle) {
+    if o.base != 0 {
+        os_free_raw(o.base, o.bytes)
+    }
+}
+
+@overflow(wrap)
+priv fn fz_oracle_lower_bound(o: FzOracle, ptr: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = o.len
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let mp = std.rt.cell_load_at<u64>(o.base + (mid << FZ_REC_SHIFT))
+        if mp < ptr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Inserts `r` in sorted `ptr` order, returning `false` on any `[ptr, ptr + usable)` overlap.
+@overflow(wrap)
+priv fn fz_oracle_insert(mut o: FzOracle, r: FzRec) -> bool {
+    if o.len >= o.cap || r.ptr == 0 || r.usable == 0 || r.ptr > std.u64.MAX - r.usable {
+        return false
+    }
+    let idx = fz_oracle_lower_bound(o, r.ptr)
+    if idx > 0 {
+        let prev = fz_rec_load(o.base, idx - 1)
+        if prev.ptr + prev.usable > r.ptr {
+            return false
+        }
+    }
+    if idx < o.len {
+        let nxt = fz_rec_load(o.base, idx)
+        if r.ptr + r.usable > nxt.ptr {
+            return false
+        }
+    }
+    let i = o.len
+    while i > idx {
+        let mv = fz_rec_load(o.base, i - 1)
+        fz_rec_store(o.base, i, mv)
+        i -= 1
+    }
+    fz_rec_store(o.base, idx, r)
+    o.len = o.len + 1
+    true
+}
+
+@overflow(wrap)
+priv fn fz_oracle_remove_at(mut o: FzOracle, idx: u64) -> FzRec {
+    let out = fz_rec_load(o.base, idx)
+    let i = idx + 1
+    while i < o.len {
+        let mv = fz_rec_load(o.base, i)
+        fz_rec_store(o.base, i - 1, mv)
+        i += 1
+    }
+    o.len = o.len - 1
+    out
+}
+
+@overflow(wrap)
+priv fn fz_check_fresh_ptr(ptr: u64, size: u64, align: u64) -> (u64, bool) {
+    let eff_align = if align <= MIN_ALIGN { MIN_ALIGN } else { align }
+    if (ptr & (eff_align - 1)) != 0 {
+        return (0, false)
+    }
+    if !owns(ptr) {
+        return (0, false)
+    }
+    let u = usable_size(ptr)
+    let min_u = if size < MIN_ALIGN { MIN_ALIGN } else { size }
+    if u < min_u {
+        return (0, false)
+    }
+    (u, true)
+}
+
+@overflow(wrap)
+priv fn fz_drain_oracle(mut o: FzOracle, label: str, seed: u64, op: u64, base_code: i32) -> i32 {
+    while o.len > 0 {
+        let r = fz_oracle_remove_at(mut o, o.len - 1)
+        if !owns(r.ptr) {
+            return fz_fail(label, seed, op, base_code, "drain: owns returned false")
+        }
+        if usable_size(r.ptr) != r.usable {
+            return fz_fail(label, seed, op, base_code + 1, "drain: usable_size changed")
+        }
+        if !fz_check_payload(r.ptr, r.size, r.tag) {
+            return fz_fail(label, seed, op, base_code + 2, "drain: payload corrupted")
+        }
+        if (o.len & 1) == 0 {
+            free_sized(r.ptr, r.size)
+        } else {
+            free(r.ptr)
+        }
+    }
+    0
+}
+
+priv fn fz_check_clean_stats(label: str, seed: u64, op: u64, code: i32) -> i32 {
+    let st = stats()
+    if st.seg_count != 0 {
+        return fz_fail(label, seed, op, code, "teardown: seg_count=${st.seg_count} != 0")
+    }
+    if st.huge_live_bytes != 0 {
+        return fz_fail(label, seed, op, code, "teardown: huge_live_bytes=${st.huge_live_bytes} != 0")
+    }
+    if st.retained_idle_bytes != 0 {
+        return fz_fail(label, seed, op, code, "teardown: retained_idle_bytes=${st.retained_idle_bytes} != 0")
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: ST mixed 3-tier differential + invariants
+// ---------------------------------------------------------------------------
+
+priv fn fz_pick_mixed_size(mut rng: FzRng, allow_huge: bool) -> u64 {
+    let r = fz_next(mut rng) % 1000
+    if r < 25 {
+        0
+    } else if r < 350 {
+        fz_range(mut rng, 1, 256)
+    } else if r < 600 {
+        fz_range(mut rng, 257, 2064)
+    } else if r < 700 {
+        // Bias toward 1024 B so a 64-block page hits BIN_FULL frequently.
+        1024
+    } else if r < 900 {
+        fz_range(mut rng, 2065, 65_536)
+    } else if r < 990 || !allow_huge {
+        fz_range(mut rng, 65_537, 262_144)
+    } else if r < 996 {
+        1_048_576
+    } else {
+        8_388_608
+    }
+}
+
+@overflow(wrap)
+priv fn fz_pick_mixed_align(mut rng: FzRng, allow_huge_align: bool) -> u64 {
+    let r = fz_next(mut rng) % 1000
+    if r < 100 {
+        1u64 << fz_range(mut rng, 0, 3)
+    } else if r < 992 || !allow_huge_align {
+        1u64 << fz_range(mut rng, 4, 16)
+    } else if r < 996 {
+        1_048_576
+    } else {
+        8_388_608
+    }
+}
+
+@overflow(wrap)
+priv fn fz_run_st_mixed_seed(mut o: FzOracle, batch_buf: u64, seed: u64, ops: u64) -> i32 {
+    let label = "st-mixed"
+    let rng = FzRng { state: seed }
+    let next_tag: u64 = seed ^ 0xA5A5_1234_5678_9BCD
+    let huge_live: u64 = 0
+
+    // Sanity checks on boundary / invalid inputs.
+    free(0)
+    if owns(0) || owns(o.base) || usable_size(0) != 0 {
+        return fz_fail(label, seed, 0, 10, "boundary owns/usable_size failed")
+    }
+    if alloc_aligned(64, 0) != 0 || alloc_aligned(64, 3) != 0 {
+        return fz_fail(label, seed, 0, 11, "invalid align did not return 0")
+    }
+
+    let op: u64 = 0
+    while op < ops {
+        let act = fz_next(mut rng) % 100
+        let force_alloc = o.len == 0
+        let force_free = o.len >= o.cap
+
+        if !force_alloc && !force_free && op > 0 && (op % 1000) == 0 {
+            thread_exit()
+            // Exercise freeing a live block while detached before re-attaching.
+            if o.len > 0 {
+                let idx = fz_next(mut rng) % o.len
+                let r = fz_oracle_remove_at(mut o, idx)
+                if !fz_check_payload(r.ptr, r.size, r.tag) {
+                    return fz_fail(label, seed, op, 12, "detached free payload corrupted")
+                }
+                if r.size > EXT_MAX_BYTES || r.align > EXT_MAX_ALIGN {
+                    if huge_live > 0 { huge_live -= 1 }
+                }
+                free(r.ptr)
+            }
+        } else if !force_alloc && !force_free && act == 98 {
+            thread_idle()
+        } else if !force_alloc && !force_free && act == 99 {
+            let _ = trim()
+        } else if !force_alloc && !force_free && act >= 94 {
+            // Introspection check on a random live allocation.
+            let idx = fz_next(mut rng) % o.len
+            let r = fz_rec_load(o.base, idx)
+            if !owns(r.ptr) || usable_size(r.ptr) != r.usable {
+                return fz_fail(label, seed, op, 13, "owns/usable_size mismatch")
+            }
+            if !fz_check_payload(r.ptr, r.size, r.tag) {
+                return fz_fail(label, seed, op, 14, "live payload corrupted")
+            }
+        } else if force_alloc || (!force_free && act < 48) {
+            let allow_h = huge_live < 2
+            let kind = fz_next(mut rng) % 10
+            let size: u64 = 0
+            let align: u64 = MIN_ALIGN
+            let zeroed = false
+            let is16: u64 = 0
+            let p: u64 = 0
+            if kind < 2 {
+                size = 16
+                is16 = 1
+                p = alloc_16()
+            } else if kind < 5 {
+                size = fz_pick_mixed_size(mut rng, allow_h)
+                p = alloc(size)
+                if size <= 16 { is16 = 1 }
+            } else if kind < 7 {
+                size = fz_pick_mixed_size(mut rng, allow_h)
+                zeroed = true
+                p = alloc_zeroed(size)
+                if size <= 16 { is16 = 1 }
+            } else if kind < 9 {
+                align = fz_pick_mixed_align(mut rng, allow_h)
+                size = if align > EXT_MAX_ALIGN {
+                    fz_range(mut rng, 16, 16_384)
+                } else {
+                    fz_pick_mixed_size(mut rng, allow_h)
+                }
+                p = alloc_aligned(size, align)
+                if size <= 16 && align <= 16 { is16 = 1 }
+            } else {
+                align = fz_pick_mixed_align(mut rng, false)
+                size = fz_pick_mixed_size(mut rng, false)
+                zeroed = true
+                p = alloc_zeroed_aligned(size, align)
+                if size <= 16 && align <= 16 { is16 = 1 }
+            }
+            if p == 0 {
+                return fz_fail(label, seed, op, 15, "unexpected alloc returned 0")
+            }
+            let (u, ok) = fz_check_fresh_ptr(p, size, align)
+            if !ok {
+                return fz_fail(label, seed, op, 16, "fresh alloc failed align/owns/usable")
+            }
+            if zeroed && !fz_check_zeroed(p, size, false) {
+                return fz_fail(label, seed, op, 17, "alloc_zeroed returned non-zero byte")
+            }
+            next_tag += 1
+            let tag = mix64(next_tag)
+            fz_fill_payload(p, size, tag)
+            let rec = FzRec { ptr: p, size, usable: u, align, tag, is_16: is16 }
+            if !fz_oracle_insert(mut o, rec) {
+                return fz_fail(label, seed, op, 18, "oracle detected overlapping allocation")
+            }
+            if size > EXT_MAX_BYTES || align > EXT_MAX_ALIGN {
+                huge_live += 1
+            }
+        } else if !force_free && act < 64 {
+            // Realloc: grow, shrink, cross-tier, and realign.
+            let idx = fz_next(mut rng) % o.len
+            let old = fz_rec_load(o.base, idx)
+            if !fz_check_payload(old.ptr, old.size, old.tag) {
+                return fz_fail(label, seed, op, 19, "pre-realloc payload corrupted")
+            }
+            let old_huge = old.size > EXT_MAX_BYTES || old.align > EXT_MAX_ALIGN
+            let allow_h = huge_live < 2 || old_huge
+            let new_align = if (fz_next(mut rng) & 3) == 0 {
+                fz_pick_mixed_align(mut rng, false)
+            } else {
+                MIN_ALIGN
+            }
+            let new_size = fz_pick_mixed_size(mut rng, allow_h)
+            let np = realloc(old.ptr, new_size, new_align)
+            if np == 0 {
+                return fz_fail(label, seed, op, 20, "unexpected realloc returned 0")
+            }
+            let (nu, ok) = fz_check_fresh_ptr(np, new_size, new_align)
+            if !ok {
+                return fz_fail(label, seed, op, 21, "realloc result failed align/owns/usable")
+            }
+            let keep = if old.size < new_size { old.size } else { new_size }
+            if !fz_check_payload_prefix(np, old.size, keep, old.tag) {
+                return fz_fail(label, seed, op, 22, "realloc did not preserve prefix")
+            }
+            let _ = fz_oracle_remove_at(mut o, idx)
+            next_tag += 1
+            let ntag = mix64(next_tag)
+            fz_fill_payload(np, new_size, ntag)
+            let nis16: u64 = if new_size <= 16 && new_align <= 16 && nu == 16 { 1 } else { 0 }
+            let nrec = FzRec { ptr: np, size: new_size, usable: nu, align: new_align, tag: ntag, is_16: nis16 }
+            if !fz_oracle_insert(mut o, nrec) {
+                return fz_fail(label, seed, op, 23, "realloc overlapped live block")
+            }
+            let new_huge = new_size > EXT_MAX_BYTES || new_align > EXT_MAX_ALIGN
+            if old_huge && !new_huge && huge_live > 0 {
+                huge_live -= 1
+            } else if !old_huge && new_huge {
+                huge_live += 1
+            }
+        } else if !force_free && act < 70 {
+            // `free_batch_16` over up to `FZ_BATCH_MAX` live 16-byte blocks (plus a NULL slot).
+            let cnt: u64 = 0
+            let i = o.len
+            while i > 0 && cnt + 1 < FZ_BATCH_MAX {
+                i -= 1
+                let r = fz_rec_load(o.base, i)
+                if r.is_16 == 1 {
+                    if !fz_check_payload(r.ptr, r.size, r.tag) {
+                        return fz_fail(label, seed, op, 24, "batch_16 payload corrupted")
+                    }
+                    let _ = fz_oracle_remove_at(mut o, i)
+                    std.rt.cell_store_at<u64>(batch_buf + (cnt << 3), r.ptr)
+                    cnt += 1
+                }
+            }
+            if cnt > 0 {
+                // Append a NULL entry to verify `free_batch_16` skips 0 cleanly.
+                std.rt.cell_store_at<u64>(batch_buf + (cnt << 3), 0)
+                free_batch_16(batch_buf, cnt + 1)
+            }
+        } else {
+            let idx = fz_next(mut rng) % o.len
+            let r = fz_oracle_remove_at(mut o, idx)
+            if !fz_check_payload(r.ptr, r.size, r.tag) {
+                return fz_fail(label, seed, op, 25, "pre-free payload corrupted")
+            }
+            if r.size > EXT_MAX_BYTES || r.align > EXT_MAX_ALIGN {
+                if huge_live > 0 { huge_live -= 1 }
+            }
+            let fk = fz_next(mut rng) % 3
+            if fk == 0 && r.is_16 == 1 {
+                free_16(r.ptr)
+            } else if fk == 1 {
+                free_sized(r.ptr, r.size)
+            } else {
+                free(r.ptr)
+            }
+        }
+
+        op += 1
+        if (op % 500) == 0 {
+            let ic = fz_verify_global_now(label, seed, op, 26)
+            if ic != 0 {
+                return ic
+            }
+        }
+    }
+
+    let dc = fz_drain_oracle(mut o, label, seed, ops, 30)
+    if dc != 0 {
+        return dc
+    }
+    let _ = trim()
+    let ic = fz_verify_global_now(label, seed, ops, 35)
+    if ic != 0 {
+        return ic
+    }
+    fz_check_clean_stats(label, seed, ops, 36)
+}
+
+@overflow(wrap)
+priv fn fz_child_st_mixed() -> i32 {
+    let o = fz_oracle_new(512)
+    if o.base == 0 {
+        return 2
+    }
+    let batch_buf = os_alloc_raw(FZ_PAGE_SCRATCH)
+    if batch_buf == 0 {
+        fz_oracle_drop(o)
+        return 3
+    }
+    let seeds: [u64; 3] = [
+        0x1357_9BDF_2468_ACE0,
+        0xCAFE_BABE_DEAD_BEEF,
+        0x0123_4567_89AB_CDEF,
+    ]
+    let s: u64 = 0
+    while s < 3 {
+        let rc = fz_run_st_mixed_seed(mut o, batch_buf, seeds[s], 8000)
+        if rc != 0 {
+            os_free_raw(batch_buf, FZ_PAGE_SCRATCH)
+            fz_oracle_drop(o)
+            return rc
+        }
+        s += 1
+    }
+    os_free_raw(batch_buf, FZ_PAGE_SCRATCH)
+    fz_oracle_drop(o)
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: ST extent fragmentation, alignment, and fault-injection
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn fz_clear_mock_fails(mock: u64) {
+    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_MAP, 0, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_COMMIT, 0, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_UNPURGE, 0, std.sync.Ordering.Release)
+}
+
+priv fn fz_pick_ext_size(mut rng: FzRng) -> u64 {
+    let r = fz_next(mut rng) % 10
+    if r == 0 {
+        4104
+    } else if r == 1 {
+        65_544
+    } else if r == 2 {
+        131_080
+    } else if r < 7 {
+        fz_range(mut rng, 2065, 65_536)
+    } else {
+        fz_range(mut rng, 65_537, 300_000)
+    }
+}
+
+@overflow(wrap)
+priv fn fz_run_ext_phase(
+    mut o: FzOracle,
+    mock: u64,
+    flags: u64,
+    seed: u64,
+    ops: u64,
+    reusable_first_half: bool,
+) -> i32 {
+    let label = "st-ext-fault"
+    fz_reset_child_alloc()
+    fill_bytes(mock, MOCK_SIZE, 0)
+    std.rt.atomic_store_at<u64>(mock + MOCK_FLAGS, flags, std.sync.Ordering.Release)
+    set_os_mock(mock)
+
+    let rng = FzRng { state: seed }
+    let next_tag: u64 = seed ^ 0x7777_3333_5555_1111
+    let op: u64 = 0
+    while op < ops {
+        let act = fz_next(mut rng) % 100
+        let force_alloc = o.len == 0
+        let force_free = o.len >= o.cap
+
+        // Arm a deterministic fault roughly every 25 ops. During the first half
+        // of the reusable-purge phase, inject only `MOCK_FAIL_UNPURGE` so strict
+        // overcommit does not latch early and bypass `PurgeOutcome.Reusable`.
+        let armed = false
+        if op > 16 && (op % 25) == 0 {
+            let cd = if (fz_next(mut rng) & 1) == 0 { 1u32 } else { 2u32 }
+            if reusable_first_half && op < ops / 2 {
+                std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_UNPURGE, 1, std.sync.Ordering.Release)
+            } else {
+                let which = fz_next(mut rng) % 3
+                if which == 0 {
+                    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_COMMIT, cd, std.sync.Ordering.Release)
+                } else if which == 1 {
+                    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_UNPURGE, 1, std.sync.Ordering.Release)
+                } else {
+                    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_MAP, cd, std.sync.Ordering.Release)
+                }
+            }
+            armed = true
+        }
+
+        if !force_alloc && !force_free && act >= 96 {
+            if (act & 1) == 0 {
+                thread_idle()
+            } else {
+                let _ = trim()
+            }
+        } else if force_alloc || (!force_free && act < 48) {
+            let size = fz_pick_ext_size(mut rng)
+            let align = 1u64 << fz_range(mut rng, 4, 16)
+            let zeroed = (fz_next(mut rng) % 3) == 0
+            let p = if zeroed {
+                if align == MIN_ALIGN { alloc_zeroed(size) } else { alloc_zeroed_aligned(size, align) }
+            } else if align == MIN_ALIGN {
+                alloc(size)
+            } else {
+                alloc_aligned(size, align)
+            }
+            if p == 0 {
+                if !armed {
+                    fz_clear_mock_fails(mock)
+                    return fz_fail(label, seed, op, 40, "unexpected extent alloc OOM")
+                }
+            } else {
+                let (u, ok) = fz_check_fresh_ptr(p, size, align)
+                if !ok {
+                    fz_clear_mock_fails(mock)
+                    return fz_fail(label, seed, op, 41, "extent alloc failed align/owns/usable")
+                }
+                if zeroed && !fz_check_zeroed(p, size, true) {
+                    fz_clear_mock_fails(mock)
+                    return fz_fail(label, seed, op, 42, "extent alloc_zeroed had non-zero byte")
+                }
+                next_tag += 1
+                let tag = mix64(next_tag)
+                fz_fill_payload(p, size, tag)
+                let rec = FzRec { ptr: p, size, usable: u, align, tag, is_16: 0 }
+                if !fz_oracle_insert(mut o, rec) {
+                    fz_clear_mock_fails(mock)
+                    return fz_fail(label, seed, op, 43, "extent alloc overlapped live block")
+                }
+            }
+        } else if !force_free && act < 66 {
+            let idx = fz_next(mut rng) % o.len
+            let old = fz_rec_load(o.base, idx)
+            if !fz_check_payload(old.ptr, old.size, old.tag) {
+                fz_clear_mock_fails(mock)
+                return fz_fail(label, seed, op, 44, "extent pre-realloc payload corrupted")
+            }
+            let new_size = fz_pick_ext_size(mut rng)
+            let new_align = if (fz_next(mut rng) & 1) == 0 {
+                old.align
+            } else {
+                1u64 << fz_range(mut rng, 4, 16)
+            }
+            let np = realloc(old.ptr, new_size, new_align)
+            if np == 0 {
+                if !armed {
+                    fz_clear_mock_fails(mock)
+                    return fz_fail(label, seed, op, 45, "unexpected extent realloc OOM")
+                }
+                if !owns(old.ptr) || usable_size(old.ptr) != old.usable || !fz_check_payload(old.ptr, old.size, old.tag) {
+                    fz_clear_mock_fails(mock)
+                    return fz_fail(label, seed, op, 46, "failed realloc damaged original block")
+                }
+            } else {
+                let (nu, ok) = fz_check_fresh_ptr(np, new_size, new_align)
+                if !ok {
+                    fz_clear_mock_fails(mock)
+                    return fz_fail(label, seed, op, 47, "extent realloc failed align/owns/usable")
+                }
+                let keep = if old.size < new_size { old.size } else { new_size }
+                if !fz_check_payload_prefix(np, old.size, keep, old.tag) {
+                    fz_clear_mock_fails(mock)
+                    return fz_fail(label, seed, op, 48, "extent realloc lost prefix")
+                }
+                let _ = fz_oracle_remove_at(mut o, idx)
+                next_tag += 1
+                let ntag = mix64(next_tag)
+                fz_fill_payload(np, new_size, ntag)
+                let nrec = FzRec { ptr: np, size: new_size, usable: nu, align: new_align, tag: ntag, is_16: 0 }
+                if !fz_oracle_insert(mut o, nrec) {
+                    fz_clear_mock_fails(mock)
+                    return fz_fail(label, seed, op, 49, "extent realloc overlapped live block")
+                }
+            }
+        } else {
+            let idx = fz_next(mut rng) % o.len
+            let r = fz_oracle_remove_at(mut o, idx)
+            if !fz_check_payload(r.ptr, r.size, r.tag) {
+                fz_clear_mock_fails(mock)
+                return fz_fail(label, seed, op, 50, "extent pre-free payload corrupted")
+            }
+            if (op & 1) == 0 {
+                free_sized(r.ptr, r.size)
+            } else {
+                free(r.ptr)
+            }
+        }
+
+        if armed {
+            fz_clear_mock_fails(mock)
+        }
+        op += 1
+        if armed || (op % 200) == 0 {
+            let ic = fz_verify_global_now(label, seed, op, 51)
+            if ic != 0 {
+                return ic
+            }
+        }
+    }
+
+    fz_clear_mock_fails(mock)
+    let dc = fz_drain_oracle(mut o, label, seed, ops, 52)
+    if dc != 0 {
+        return dc
+    }
+    let _ = trim()
+    let ic = fz_verify_global_now(label, seed, ops, 56)
+    if ic != 0 {
+        return ic
+    }
+    let sc = fz_check_clean_stats(label, seed, ops, 57)
+    if sc != 0 {
+        return sc
+    }
+    set_os_mock(0)
+    0
+}
+
+priv fn fz_child_st_extent_fault() -> i32 {
+    let o = fz_oracle_new(192)
+    if o.base == 0 {
+        return 2
+    }
+    let mock = os_alloc_raw(FZ_PAGE_SCRATCH)
+    if mock == 0 {
+        fz_oracle_drop(o)
+        return 3
+    }
+    let r0 = fz_run_ext_phase(mut o, mock, 0, 0x2222_4444_6666_8888, 1800, false)
+    if r0 != 0 {
+        set_os_mock(0)
+        os_free_raw(mock, FZ_PAGE_SCRATCH)
+        fz_oracle_drop(o)
+        return r0
+    }
+    let r1 = fz_run_ext_phase(mut o, mock, MOCK_SIM_REUSABLE_PURGE, 0x3333_5555_7777_9999, 1800, true)
+    if r1 != 0 {
+        set_os_mock(0)
+        os_free_raw(mock, FZ_PAGE_SCRATCH)
+        fz_oracle_drop(o)
+        return r1
+    }
+    let r2 = fz_run_ext_phase(mut o, mock, MOCK_SIM_DECOMMIT_PURGE, 0x4444_6666_8888_AAAA, 1800, false)
+    set_os_mock(0)
+    os_free_raw(mock, FZ_PAGE_SCRATCH)
+    fz_oracle_drop(o)
+    r2
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: ST SCRUB mode differential
+// ---------------------------------------------------------------------------
+
+priv fn fz_pick_scrub_size(mut rng: FzRng) -> u64 {
+    let r = fz_next(mut rng) % 100
+    if r < 5 {
+        0
+    } else if r < 60 {
+        fz_range(mut rng, 1, 2064)
+    } else if r < 95 {
+        fz_range(mut rng, 2065, 65_536)
+    } else if r < 99 {
+        fz_range(mut rng, 65_537, 131_072)
+    } else {
+        // Above `QUAR_MAX_ITEM` (1 MiB): exercises immediate verified bypass.
+        1_100_000
+    }
+}
+
+@overflow(wrap)
+priv fn fz_child_st_scrub() -> i32 {
+    let label = "st-scrub"
+    let seed: u64 = 0x5C0B_5C0B_1234_5678
+    let ops: u64 = 5000
+    let o = fz_oracle_new(256)
+    if o.base == 0 {
+        return 2
+    }
+    let batch_buf = os_alloc_raw(FZ_PAGE_SCRATCH)
+    if batch_buf == 0 {
+        fz_oracle_drop(o)
+        return 3
+    }
+
+    set_scrub(true)
+    if is_thread_armed() {
+        os_free_raw(batch_buf, FZ_PAGE_SCRATCH)
+        fz_oracle_drop(o)
+        return fz_fail(label, seed, 0, 60, "TLS armed after set_scrub(true)")
+    }
+
+    let rng = FzRng { state: seed }
+    let next_tag: u64 = seed ^ 0xDEAD_0000_BEEF_0000
+    let op: u64 = 0
+    while op < ops {
+        let act = fz_next(mut rng) % 100
+        let force_alloc = o.len == 0
+        let force_free = o.len >= o.cap
+
+        if !force_alloc && !force_free && op > 0 && (op % 1250) == 0 {
+            thread_exit()
+        } else if !force_alloc && !force_free && act == 99 {
+            let _ = trim()
+        } else if force_alloc || (!force_free && act < 48) {
+            let kind = fz_next(mut rng) % 6
+            let size: u64 = 0
+            let align: u64 = MIN_ALIGN
+            let zeroed = false
+            let is16: u64 = 0
+            let p: u64 = 0
+            if kind == 0 {
+                size = 16
+                is16 = 1
+                p = alloc_16()
+            } else if kind < 3 {
+                size = fz_pick_scrub_size(mut rng)
+                p = alloc(size)
+                if size <= 16 { is16 = 1 }
+            } else if kind < 5 {
+                size = fz_pick_scrub_size(mut rng)
+                zeroed = true
+                p = alloc_zeroed(size)
+                if size <= 16 { is16 = 1 }
+            } else {
+                align = 1u64 << fz_range(mut rng, 4, 16)
+                size = fz_pick_scrub_size(mut rng)
+                p = alloc_aligned(size, align)
+                if size <= 16 && align <= 16 { is16 = 1 }
+            }
+            if p == 0 {
+                os_free_raw(batch_buf, FZ_PAGE_SCRATCH)
+                fz_oracle_drop(o)
+                return fz_fail(label, seed, op, 61, "scrub alloc returned 0")
+            }
+            let (u, ok) = fz_check_fresh_ptr(p, size, align)
+            if !ok {
+                os_free_raw(batch_buf, FZ_PAGE_SCRATCH)
+                fz_oracle_drop(o)
+                return fz_fail(label, seed, op, 62, "scrub alloc failed align/owns/usable")
+            }
+            if zeroed && !fz_check_zeroed(p, size, false) {
+                os_free_raw(batch_buf, FZ_PAGE_SCRATCH)
+                fz_oracle_drop(o)
+                return fz_fail(label, seed, op, 63, "scrub alloc_zeroed non-zero")
+            }
+            next_tag += 1
+            let tag = mix64(next_tag)
+            fz_fill_payload(p, size, tag)
+            if !fz_oracle_insert(mut o, FzRec { ptr: p, size, usable: u, align, tag, is_16: is16 }) {
+                os_free_raw(batch_buf, FZ_PAGE_SCRATCH)
+                fz_oracle_drop(o)
+                return fz_fail(label, seed, op, 64, "scrub alloc overlap")
+            }
+        } else if !force_free && act < 64 {
+            let idx = fz_next(mut rng) % o.len
+            let old = fz_rec_load(o.base, idx)
+            if !fz_check_payload(old.ptr, old.size, old.tag) {
+                os_free_raw(batch_buf, FZ_PAGE_SCRATCH)
+                fz_oracle_drop(o)
+                return fz_fail(label, seed, op, 65, "scrub pre-realloc payload corrupted")
+            }
+            let new_size = fz_pick_scrub_size(mut rng)
+            let new_align = if (fz_next(mut rng) & 3) == 0 { 1u64 << fz_range(mut rng, 4, 12) } else { MIN_ALIGN }
+            let np = realloc(old.ptr, new_size, new_align)
+            if np == 0 {
+                os_free_raw(batch_buf, FZ_PAGE_SCRATCH)
+                fz_oracle_drop(o)
+                return fz_fail(label, seed, op, 66, "scrub realloc returned 0")
+            }
+            let (nu, ok) = fz_check_fresh_ptr(np, new_size, new_align)
+            if !ok {
+                os_free_raw(batch_buf, FZ_PAGE_SCRATCH)
+                fz_oracle_drop(o)
+                return fz_fail(label, seed, op, 67, "scrub realloc failed align/owns/usable")
+            }
+            let keep = if old.size < new_size { old.size } else { new_size }
+            if !fz_check_payload_prefix(np, old.size, keep, old.tag) {
+                os_free_raw(batch_buf, FZ_PAGE_SCRATCH)
+                fz_oracle_drop(o)
+                return fz_fail(label, seed, op, 68, "scrub realloc lost prefix")
+            }
+            let _ = fz_oracle_remove_at(mut o, idx)
+            next_tag += 1
+            let ntag = mix64(next_tag)
+            fz_fill_payload(np, new_size, ntag)
+            let nis16: u64 = if new_size <= 16 && new_align <= 16 && nu == 16 { 1 } else { 0 }
+            if !fz_oracle_insert(mut o, FzRec { ptr: np, size: new_size, usable: nu, align: new_align, tag: ntag, is_16: nis16 }) {
+                os_free_raw(batch_buf, FZ_PAGE_SCRATCH)
+                fz_oracle_drop(o)
+                return fz_fail(label, seed, op, 69, "scrub realloc overlap")
+            }
+        } else if !force_free && act < 70 {
+            let cnt: u64 = 0
+            let i = o.len
+            while i > 0 && cnt < 8 {
+                i -= 1
+                let r = fz_rec_load(o.base, i)
+                if r.is_16 == 1 {
+                    if !fz_check_payload(r.ptr, r.size, r.tag) {
+                        os_free_raw(batch_buf, FZ_PAGE_SCRATCH)
+                        fz_oracle_drop(o)
+                        return fz_fail(label, seed, op, 70, "scrub batch_16 payload corrupted")
+                    }
+                    let _ = fz_oracle_remove_at(mut o, i)
+                    std.rt.cell_store_at<u64>(batch_buf + (cnt << 3), r.ptr)
+                    cnt += 1
+                }
+            }
+            if cnt > 0 {
+                free_batch_16(batch_buf, cnt)
+            }
+        } else {
+            let idx = fz_next(mut rng) % o.len
+            let r = fz_oracle_remove_at(mut o, idx)
+            if !fz_check_payload(r.ptr, r.size, r.tag) {
+                os_free_raw(batch_buf, FZ_PAGE_SCRATCH)
+                fz_oracle_drop(o)
+                return fz_fail(label, seed, op, 71, "scrub pre-free payload corrupted")
+            }
+            if (op & 1) == 0 {
+                free_sized(r.ptr, r.size)
+            } else {
+                free(r.ptr)
+            }
+        }
+
+        op += 1
+        if (op % 250) == 0 {
+            if is_thread_armed() {
+                os_free_raw(batch_buf, FZ_PAGE_SCRATCH)
+                fz_oracle_drop(o)
+                return fz_fail(label, seed, op, 72, "TLS became armed in SCRUB mode")
+            }
+            if !scrub_verify_quarantine() {
+                os_free_raw(batch_buf, FZ_PAGE_SCRATCH)
+                fz_oracle_drop(o)
+                return fz_fail(label, seed, op, 73, "scrub_verify_quarantine returned false")
+            }
+            let h = std.rt.tls_get(TLS_REAL_HEAP)
+            if h != 0 {
+                let ql = std.rt.cell_load_at<u32>(h + HEAP_QUAR_LEN).to_u64()
+                let qb = std.rt.cell_load_at<u64>(h + HEAP_QUAR_BYTES)
+                if ql > QUAR_CAP_ENTRIES || qb > QUAR_CAP_BYTES {
+                    os_free_raw(batch_buf, FZ_PAGE_SCRATCH)
+                    fz_oracle_drop(o)
+                    return fz_fail(label, seed, op, 74, "quarantine exceeded cap")
+                }
+            }
+            let st = stats()
+            if st.seg_count > 32 {
+                os_free_raw(batch_buf, FZ_PAGE_SCRATCH)
+                fz_oracle_drop(o)
+                return fz_fail(label, seed, op, 75, "scrub seg_count=${st.seg_count} exceeded bound")
+            }
+            let ic = fz_verify_global_now(label, seed, op, 76)
+            if ic != 0 {
+                os_free_raw(batch_buf, FZ_PAGE_SCRATCH)
+                fz_oracle_drop(o)
+                return ic
+            }
+        }
+    }
+
+    let dc = fz_drain_oracle(mut o, label, seed, ops, 77)
+    os_free_raw(batch_buf, FZ_PAGE_SCRATCH)
+    fz_oracle_drop(o)
+    if dc != 0 {
+        return dc
+    }
+    if !scrub_verify_quarantine() {
+        return fz_fail(label, seed, ops, 80, "final scrub_verify_quarantine failed")
+    }
+    let _ = trim()
+    let h = std.rt.tls_get(TLS_REAL_HEAP)
+    if h != 0 {
+        if std.rt.cell_load_at<u32>(h + HEAP_QUAR_LEN) != 0 || std.rt.cell_load_at<u64>(h + HEAP_QUAR_BYTES) != 0 {
+            return fz_fail(label, seed, ops, 81, "trim did not flush quarantine")
+        }
+    }
+    let ic = fz_verify_global_now(label, seed, ops, 82)
+    if ic != 0 {
+        return ic
+    }
+    fz_check_clean_stats(label, seed, ops, 83)
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: MT 4-thread cross-thread handoff + churn + exit + trim
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn fz_mt_record_err(shared: u64, tid: u64, op: u64, code: u32) {
+    let (_, won) = std.rt.atomic_cas_at<u32>(
+        shared + FZ_MT_HDR_ERR, 0, code,
+        std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed,
+    )
+    if won {
+        std.rt.atomic_store_at<u32>(shared + FZ_MT_HDR_ERR_TID, tid.to_u32(), std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u64>(shared + FZ_MT_HDR_ERR_OP, op, std.sync.Ordering.Release)
+    }
+}
+
+@overflow(wrap)
+priv fn fz_ring_try_push(shared: u64, slot_idx: u64, r: FzRec) -> bool {
+    let sa = shared + FZ_MT_RING_OFF + ((slot_idx & FZ_MT_RING_MASK) << 6)
+    let (_, won) = std.rt.atomic_cas_at<u32>(
+        sa, FZ_SLOT_EMPTY, FZ_SLOT_WRITING,
+        std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed,
+    )
+    if !won {
+        return false
+    }
+    std.rt.cell_store_at<u64>(sa + 8, r.ptr)
+    std.rt.cell_store_at<u64>(sa + 16, r.size)
+    std.rt.cell_store_at<u64>(sa + 24, r.align)
+    std.rt.cell_store_at<u64>(sa + 32, r.tag)
+    std.rt.atomic_store_at<u32>(sa, FZ_SLOT_FULL, std.sync.Ordering.Release)
+    true
+}
+
+@overflow(wrap)
+priv fn fz_ring_try_pop(shared: u64, slot_idx: u64) -> (FzRec, bool) {
+    let sa = shared + FZ_MT_RING_OFF + ((slot_idx & FZ_MT_RING_MASK) << 6)
+    let (_, won) = std.rt.atomic_cas_at<u32>(
+        sa, FZ_SLOT_FULL, FZ_SLOT_READING,
+        std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed,
+    )
+    if !won {
+        return (FzRec { ptr: 0, size: 0, usable: 0, align: 0, tag: 0, is_16: 0 }, false)
+    }
+    let ptr = std.rt.cell_load_at<u64>(sa + 8)
+    let size = std.rt.cell_load_at<u64>(sa + 16)
+    let align = std.rt.cell_load_at<u64>(sa + 24)
+    let tag = std.rt.cell_load_at<u64>(sa + 32)
+    std.rt.atomic_store_at<u32>(sa, FZ_SLOT_EMPTY, std.sync.Ordering.Release)
+    (FzRec { ptr, size, usable: 0, align, tag, is_16: 0 }, true)
+}
+
+priv fn fz_pick_mt_size(mut rng: FzRng) -> u64 {
+    let r = fz_next(mut rng) % 100
+    if r < 4 {
+        0
+    } else if r < 55 {
+        fz_range(mut rng, 1, 256)
+    } else if r < 78 {
+        fz_range(mut rng, 257, 2064)
+    } else {
+        fz_range(mut rng, 2065, 90_000)
+    }
+}
+
+@c_fn("blood_rt_alloc_fz_worker")
+@overflow(wrap)
+priv fn fz_mt_worker(arg: u64) -> u64 {
+    if arg == 0 {
+        return 0
+    }
+    let shared = std.rt.cell_load_at<u64>(arg)
+    let tid = std.rt.cell_load_at<u64>(arg + 8)
+    let seed = std.rt.cell_load_at<u64>(arg + 16)
+    let ops = std.rt.cell_load_at<u64>(arg + 24)
+    let local_buf = std.rt.cell_load_at<u64>(arg + 32)
+
+    while std.rt.atomic_load_at<u32>(shared + FZ_MT_HDR_GATE, std.sync.Ordering.Acquire) == 0 {
+        std.rt.park_u32_raw(shared + FZ_MT_HDR_GATE, 0)
+    }
+
+    let rng = FzRng { state: seed }
+    let local_len: u64 = 0
+    let seq: u64 = (tid + 1) << 40
+    let op: u64 = 0
+    while op < ops {
+        if std.rt.atomic_load_at<u32>(shared + FZ_MT_HDR_ERR, std.sync.Ordering.Relaxed) != 0 {
+            break
+        }
+        if op > 0 && (op % 600) == 0 {
+            thread_exit()
+        } else if op > 0 && (op % 500) == 0 {
+            let _ = trim()
+        } else if op > 0 && (op % 250) == 0 {
+            thread_idle()
+        }
+
+        let act = fz_next(mut rng) % 100
+        if act < 45 {
+            // Allocate and either hand off to the shared ring or keep locally.
+            let kind = fz_next(mut rng) % 100
+            let size: u64 = 0
+            let align: u64 = MIN_ALIGN
+            let zeroed = false
+            let p: u64 = 0
+            if kind < 15 {
+                size = 16
+                p = alloc_16()
+            } else if kind < 55 {
+                size = fz_pick_mt_size(mut rng)
+                p = alloc(size)
+            } else if kind < 80 {
+                size = fz_pick_mt_size(mut rng)
+                zeroed = true
+                p = alloc_zeroed(size)
+            } else if kind < 98 {
+                align = 1u64 << fz_range(mut rng, 4, 16)
+                size = fz_pick_mt_size(mut rng)
+                p = alloc_aligned(size, align)
+            } else {
+                // Small-payload Tier 3 (align > 64 KiB) to exercise remote huge free cheaply.
+                align = 131_072
+                size = 4096
+                p = alloc_aligned(size, align)
+            }
+            if p == 0 {
+                fz_mt_record_err(shared, tid, op, 90)
+                break
+            }
+            let (u, ok) = fz_check_fresh_ptr(p, size, align)
+            if !ok {
+                fz_mt_record_err(shared, tid, op, 91)
+                break
+            }
+            if zeroed && !fz_check_zeroed(p, size, false) {
+                fz_mt_record_err(shared, tid, op, 92)
+                break
+            }
+            seq += 1
+            let tag = mix64(seq ^ seed)
+            fz_fill_payload(p, size, tag)
+            let rec = FzRec { ptr: p, size, usable: u, align, tag, is_16: 0 }
+            let slot = fz_next(mut rng)
+            let pushed = if (fz_next(mut rng) & 1) == 0 {
+                fz_ring_try_push(shared, slot, rec)
+            } else {
+                false
+            }
+            if !pushed {
+                if local_len < FZ_MT_LOCAL_CAP {
+                    fz_rec_store(local_buf, local_len, rec)
+                    local_len += 1
+                } else {
+                    free_sized(p, size)
+                }
+            }
+        } else if act < 78 {
+            // Pull a block from the shared ring (typically allocated by another thread).
+            let start = fz_next(mut rng)
+            let got = false
+            let r = FzRec { ptr: 0, size: 0, usable: 0, align: 0, tag: 0, is_16: 0 }
+            let probe: u64 = 0
+            while probe < 4 {
+                let (cand, ok) = fz_ring_try_pop(shared, start + probe)
+                if ok {
+                    r = cand
+                    got = true
+                    break
+                }
+                probe += 1
+            }
+            if got {
+                let (_, ok) = fz_check_fresh_ptr(r.ptr, r.size, r.align)
+                if !ok {
+                    fz_mt_record_err(shared, tid, op, 93)
+                    break
+                }
+                if !fz_check_payload(r.ptr, r.size, r.tag) {
+                    fz_mt_record_err(shared, tid, op, 94)
+                    break
+                }
+                let sub = fz_next(mut rng) % 10
+                if sub < 6 {
+                    if (sub & 1) == 0 { free(r.ptr) } else { free_sized(r.ptr, r.size) }
+                } else if sub < 9 {
+                    // Remote realloc (grow/shrink/cross-tier).
+                    let ns = fz_pick_mt_size(mut rng)
+                    let na = if (fz_next(mut rng) & 3) == 0 { 1u64 << fz_range(mut rng, 4, 12) } else { MIN_ALIGN }
+                    let np = realloc(r.ptr, ns, na)
+                    if np == 0 {
+                        fz_mt_record_err(shared, tid, op, 95)
+                        break
+                    }
+                    let (nu, nok) = fz_check_fresh_ptr(np, ns, na)
+                    if !nok {
+                        fz_mt_record_err(shared, tid, op, 96)
+                        break
+                    }
+                    let keep = if r.size < ns { r.size } else { ns }
+                    if !fz_check_payload_prefix(np, r.size, keep, r.tag) {
+                        fz_mt_record_err(shared, tid, op, 97)
+                        break
+                    }
+                    seq += 1
+                    let ntag = mix64(seq ^ seed)
+                    fz_fill_payload(np, ns, ntag)
+                    let nr = FzRec { ptr: np, size: ns, usable: nu, align: na, tag: ntag, is_16: 0 }
+                    if !fz_ring_try_push(shared, fz_next(mut rng), nr) {
+                        if local_len < FZ_MT_LOCAL_CAP {
+                            fz_rec_store(local_buf, local_len, nr)
+                            local_len += 1
+                        } else {
+                            free(np)
+                        }
+                    }
+                } else if local_len < FZ_MT_LOCAL_CAP {
+                    fz_rec_store(local_buf, local_len, r)
+                    local_len += 1
+                } else {
+                    free(r.ptr)
+                }
+            }
+        } else if local_len > 0 {
+            let idx = fz_next(mut rng) % local_len
+            let r = fz_rec_load(local_buf, idx)
+            local_len -= 1
+            if idx < local_len {
+                let tail = fz_rec_load(local_buf, local_len)
+                fz_rec_store(local_buf, idx, tail)
+            }
+            if !fz_check_payload(r.ptr, r.size, r.tag) {
+                fz_mt_record_err(shared, tid, op, 98)
+                break
+            }
+            let sub = fz_next(mut rng) % 4
+            if sub == 0 {
+                if !fz_ring_try_push(shared, fz_next(mut rng), r) {
+                    free(r.ptr)
+                }
+            } else if sub == 1 {
+                free_sized(r.ptr, r.size)
+            } else if sub == 2 {
+                let ns = fz_pick_mt_size(mut rng)
+                let np = realloc(r.ptr, ns, MIN_ALIGN)
+                if np == 0 {
+                    fz_mt_record_err(shared, tid, op, 99)
+                    break
+                }
+                let keep = if r.size < ns { r.size } else { ns }
+                if !fz_check_payload_prefix(np, r.size, keep, r.tag) {
+                    fz_mt_record_err(shared, tid, op, 100)
+                    break
+                }
+                seq += 1
+                let ntag = mix64(seq ^ seed)
+                fz_fill_payload(np, ns, ntag)
+                fz_rec_store(local_buf, local_len, FzRec { ptr: np, size: ns, usable: 0, align: MIN_ALIGN, tag: ntag, is_16: 0 })
+                local_len += 1
+            } else {
+                free(r.ptr)
+            }
+        }
+        op += 1
+    }
+
+    // Drain remaining local records.
+    while local_len > 0 {
+        local_len -= 1
+        let r = fz_rec_load(local_buf, local_len)
+        if !fz_check_payload(r.ptr, r.size, r.tag) {
+            fz_mt_record_err(shared, tid, ops, 101)
+        }
+        free(r.ptr)
+    }
+
+    // Even workers call `thread_exit()` explicitly; odd workers rely on the
+    // POSIX `pthread_key_create` TLS destructor (`tls_dtor`).
+    if (tid & 1) == 0 {
+        thread_exit()
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn fz_child_mt_handoff() -> i32 {
+    if std.os.target_os() >= 2 {
+        return 0
+    }
+    // Keep `blood_rt_alloc_fz_worker` rooted for `close.blood`.
+    if false { let _ = fz_mt_worker(0) }
+
+    let label = "mt-handoff"
+    let base_seed: u64 = 0x9E37_79B9_1122_3344
+    let shared = os_alloc_raw(FZ_MT_SHARED_BYTES)
+    if shared == 0 {
+        return 2
+    }
+
+    let sym = provide { FzPthreadSyms } { FzPthreadSyms.worker() }
+    let tids: [u64; 4] = [0; 4]
+    let spawned: u64 = 0
+    let t: u64 = 0
+    while t < FZ_MT_THREADS {
+        let a = shared + FZ_MT_ARGS_OFF + (t << 6)
+        std.rt.cell_store_at<u64>(a, shared)
+        std.rt.cell_store_at<u64>(a + 8, t)
+        std.rt.cell_store_at<u64>(a + 16, mix64(base_seed ^ (t + 1)))
+        std.rt.cell_store_at<u64>(a + 24, FZ_MT_OPS)
+        std.rt.cell_store_at<u64>(a + 32, shared + FZ_MT_LOCAL_OFF + (t << 12))
+        let pt: u64 = 0
+        let rc = provide { FzPthread } {
+            FzPthread.create(mut pt, .None, sym, FzPtr.Raw { addr: a })
+        }
+        if rc != 0 || pt == 0 {
+            fz_mt_record_err(shared, t, 0, 102)
+            break
+        }
+        tids[t] = pt
+        spawned += 1
+        t += 1
+    }
+
+    // Release all spawned workers together.
+    std.rt.atomic_store_at<u32>(shared + FZ_MT_HDR_GATE, 1, std.sync.Ordering.Release)
+    std.rt.wake_all_u32_raw(shared + FZ_MT_HDR_GATE)
+
+    let j: u64 = 0
+    while j < spawned {
+        let jrc = provide { FzPthread } {
+            FzPthread.join(FzPtr.Raw { addr: tids[j] }, .None)
+        }
+        if jrc != 0 {
+            fz_mt_record_err(shared, j, FZ_MT_OPS, 103)
+        }
+        j += 1
+    }
+
+    let err = std.rt.atomic_load_at<u32>(shared + FZ_MT_HDR_ERR, std.sync.Ordering.Acquire)
+    if err != 0 {
+        let etid = std.rt.atomic_load_at<u32>(shared + FZ_MT_HDR_ERR_TID, std.sync.Ordering.Relaxed)
+        let eop = std.rt.atomic_load_at<u64>(shared + FZ_MT_HDR_ERR_OP, std.sync.Ordering.Relaxed)
+        os_free_raw(shared, FZ_MT_SHARED_BYTES)
+        return fz_fail(label, base_seed, eop, err.to_i32(), "worker tid=${etid} failed")
+    }
+
+    // Drain any blocks still sitting in the shared handoff ring.
+    let s: u64 = 0
+    while s < FZ_MT_RING_SLOTS {
+        let sa = shared + FZ_MT_RING_OFF + (s << 6)
+        let st = std.rt.atomic_load_at<u32>(sa, std.sync.Ordering.Acquire)
+        if st == FZ_SLOT_FULL {
+            let (r, ok) = fz_ring_try_pop(shared, s)
+            if !ok {
+                os_free_raw(shared, FZ_MT_SHARED_BYTES)
+                return fz_fail(label, base_seed, s, 104, "ring drain pop failed")
+            }
+            if !fz_check_payload(r.ptr, r.size, r.tag) {
+                os_free_raw(shared, FZ_MT_SHARED_BYTES)
+                return fz_fail(label, base_seed, s, 105, "ring drain payload corrupted")
+            }
+            free_sized(r.ptr, r.size)
+        } else if st != FZ_SLOT_EMPTY {
+            os_free_raw(shared, FZ_MT_SHARED_BYTES)
+            return fz_fail(label, base_seed, s, 106, "ring slot stuck mid-transition")
+        }
+        s += 1
+    }
+
+    os_free_raw(shared, FZ_MT_SHARED_BYTES)
+
+    let _ = trim()
+    let ic = fz_verify_global_now(label, base_seed, FZ_MT_OPS, 107)
+    if ic != 0 {
+        return ic
+    }
+    fz_check_clean_stats(label, base_seed, FZ_MT_OPS, 108)
+}
+
+// ---------------------------------------------------------------------------
+// Test entry points
+// ---------------------------------------------------------------------------
+
+test "fuzz: ST mixed 3-tier differential + invariants" {
+    if std.os.target_os() >= 2 {
+        return
+    }
+    let status = fz_run_in_child("st-mixed", || fz_child_st_mixed())
+    assert status == 0
+}
+
+test "fuzz: ST extent fragmentation, alignment, and fault-injection" {
+    if std.os.target_os() >= 2 {
+        return
+    }
+    let status = fz_run_in_child("st-ext-fault", || fz_child_st_extent_fault())
+    assert status == 0
+}
+
+test "fuzz: ST SCRUB mode differential" {
+    if std.os.target_os() >= 2 {
+        return
+    }
+    let status = fz_run_in_child("st-scrub", || fz_child_st_scrub())
+    assert status == 0
+}
+
+test "fuzz: MT 4-thread cross-thread handoff + churn + exit + trim" {
+    if std.os.target_os() >= 2 {
+        return
+    }
+    let status = fz_run_in_child("mt-handoff", || fz_child_mt_handoff())
+    assert status == 0
+}

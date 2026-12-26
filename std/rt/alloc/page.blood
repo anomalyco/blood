@@ -1,0 +1,535 @@
+/// Tier 1 single-slice (64 KiB) 3-list pages for sizes `0..=2064` B (47 classes).
+///
+/// Each page owns three disjoint intrusive LIFO lists:
+/// - `free` (owner-only pop; `free_is_zero == 1` iff every block's `[8..block_size)` is OS-zero)
+/// - `local_free` (owner-only push)
+/// - `xthread_free` (isolated CL1, remote push-by-CAS, tagged with 2-bit delayed-free state:
+///   `0 = DF_USE_DELAYED`, `1 = DF_DELAYED`, `2 = DF_NO_DELAYED`)
+///
+/// Every Tier 1 page is strictly 1 slice (64 KiB) and has NO `HAS_ALIGNED` flag:
+/// aligned requests `<= 2048` choose a class whose stride is a multiple of `align`.
+namespace std.rt.alloc
+
+@inline(always)
+@overflow(wrap)
+priv fn bin_first_addr(h: u64, bin: u64) -> u64 {
+    h + HEAP_BINS + (bin << 4)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bin_last_addr(h: u64, bin: u64) -> u64 {
+    h + HEAP_BINS + (bin << 4) + 8
+}
+
+/// Updates `h.pages_direct[lo..=hi]` (and `TLS_SMALL_PAGES[0]` for bin 0 ONLY when `h`
+/// is currently armed in the calling thread's `TLS_FAST_HEAP`) to reflect `bins[bin].first`.
+@inline(never)
+@overflow(wrap)
+priv fn heap_sync_bin_head(h: u64, bin: u64) {
+    if bin >= SMALL_CLASSES {
+        return
+    }
+    let first = std.rt.cell_load_at<u64>(bin_first_addr(h, bin))
+    let empty_pg = std.rt.cell_load_at<u64>(h + HEAP_EMPTY_PAGE)
+    let target = if first != 0 { first } else { empty_pg }
+    let lo = CLASS_DIRECT_LO[bin].to_u64()
+    let hi = CLASS_DIRECT_HI[bin].to_u64()
+    let i = lo
+    while i <= hi {
+        std.rt.cell_store_at<u64>(h + HEAP_PAGES_DIRECT + (i << 3), target)
+        i += 1
+    }
+    if bin < TLS_SMALL_COUNT
+        && std.rt.atomic_load_at<u32>(h + HEAP_HAS_OWNER, std.sync.Ordering.Relaxed) == 1
+        && std.rt.tls_get(TLS_FAST_HEAP) == h
+    {
+        std.rt.tls_set(TLS_SMALL_BASE + (bin << 3), first)
+    }
+}
+
+/// Arms `TLS_FAST_HEAP` and `TLS_SMALL_PAGES[0]` (16 B bin) for `h` on the calling thread.
+@overflow(wrap)
+priv fn tls_arm_heap(h: u64) {
+    std.rt.tls_set(TLS_FAST_HEAP, h)
+    std.rt.tls_set(TLS_SMALL_BASE, std.rt.cell_load_at<u64>(bin_first_addr(h, 0)))
+}
+
+/// Disarms `TLS_FAST_HEAP` and zeroes `TLS_SMALL_PAGES[0]`.
+priv fn tls_disarm() {
+    std.rt.tls_set(TLS_FAST_HEAP, 0)
+    std.rt.tls_set(TLS_SMALL_BASE, 0)
+}
+
+@overflow(wrap)
+priv fn page_queue_push_front(h: u64, bin: u64, page: u64) {
+    let fa = bin_first_addr(h, bin)
+    let la = bin_last_addr(h, bin)
+    let first = std.rt.cell_load_at<u64>(fa)
+    std.rt.cell_store_at<u64>(page + SD_PREV, 0)
+    std.rt.cell_store_at<u64>(page + SD_NEXT, first)
+    if first != 0 {
+        std.rt.cell_store_at<u64>(first + SD_PREV, page)
+    } else {
+        std.rt.cell_store_at<u64>(la, page)
+    }
+    std.rt.cell_store_at<u64>(fa, page)
+    if bin < SMALL_CLASSES {
+        heap_sync_bin_head(h, bin)
+    }
+}
+
+@overflow(wrap)
+priv fn page_queue_push_back(h: u64, bin: u64, page: u64) {
+    let fa = bin_first_addr(h, bin)
+    let la = bin_last_addr(h, bin)
+    let last = std.rt.cell_load_at<u64>(la)
+    std.rt.cell_store_at<u64>(page + SD_PREV, last)
+    std.rt.cell_store_at<u64>(page + SD_NEXT, 0)
+    if last != 0 {
+        std.rt.cell_store_at<u64>(last + SD_NEXT, page)
+    } else {
+        std.rt.cell_store_at<u64>(fa, page)
+        if bin < SMALL_CLASSES {
+            heap_sync_bin_head(h, bin)
+        }
+    }
+    std.rt.cell_store_at<u64>(la, page)
+}
+
+@overflow(wrap)
+priv fn page_queue_remove(h: u64, bin: u64, page: u64) {
+    let fa = bin_first_addr(h, bin)
+    let la = bin_last_addr(h, bin)
+    let prev = std.rt.cell_load_at<u64>(page + SD_PREV)
+    let next = std.rt.cell_load_at<u64>(page + SD_NEXT)
+    let was_first = prev == 0
+    if prev != 0 {
+        std.rt.cell_store_at<u64>(prev + SD_NEXT, next)
+    } else {
+        std.rt.cell_store_at<u64>(fa, next)
+    }
+    if next != 0 {
+        std.rt.cell_store_at<u64>(next + SD_PREV, prev)
+    } else {
+        std.rt.cell_store_at<u64>(la, prev)
+    }
+    std.rt.cell_store_at<u64>(page + SD_PREV, 0)
+    std.rt.cell_store_at<u64>(page + SD_NEXT, 0)
+    if was_first && bin < SMALL_CLASSES {
+        heap_sync_bin_head(h, bin)
+    }
+}
+
+/// Initializes a freshly claimed 1-slice Tier 1 page and pushes it to `bins[bin]`.
+@overflow(wrap)
+priv fn page_init(h: u64, seg: u64, slice_idx: u64, bin: u64, was_zero: bool, scrub: bool) -> u64 {
+    let page = slice_desc_at(seg, slice_idx)
+    let bsz = CLASS_SIZE[bin].to_u64()
+    let reserved = SLICE_SIZE / bsz
+    let init_step = if bsz >= 4096 { 1 } else { 4096 / bsz }
+    let step = if init_step > 64 { 64 } else if init_step == 0 { 1 } else { init_step }
+
+    let sfl = std.rt.atomic_load_at<u32>(seg + SEG_FLAGS, std.sync.Ordering.Relaxed)
+    if scrub || (sfl & SEG_FLAG_SCRUB_USED) != 0 {
+        if scrub && (sfl & SEG_FLAG_SCRUB_USED) == 0 {
+            let _ = std.rt.atomic_fetch_or_at<u32>(seg + SEG_FLAGS, SEG_FLAG_SCRUB_USED, std.sync.Ordering.Relaxed)
+        }
+        scrub_clear_slice_bitmap(seg, slice_idx, reserved)
+    }
+
+    std.rt.cell_store_at<u64>(page + SD_FREE, 0)
+    std.rt.cell_store_at<u32>(page + SD_USED, 0)
+    std.rt.cell_store_at<u8>(page + SD_FLAGS, 0)
+    std.rt.cell_store_at<u8>(page + SD_BIN, bin.to_u8())
+    std.rt.cell_store_at<u8>(page + SD_FREE_IS_ZERO, 0)
+    std.rt.cell_store_at<u64>(page + SD_LOCAL_FREE, 0)
+    std.rt.cell_store_at<u32>(page + SD_BLOCK_SIZE, bsz.to_u32())
+    std.rt.atomic_store_at<u16>(page + SD_CAPACITY, 0, std.sync.Ordering.Relaxed)
+    std.rt.cell_store_at<u16>(page + SD_RESERVED, reserved.to_u16())
+    std.rt.cell_store_at<u64>(page + SD_PREV, 0)
+    std.rt.cell_store_at<u64>(page + SD_NEXT, 0)
+    std.rt.cell_store_at<u16>(page + SD_DIRTY4K, 0)
+    std.rt.cell_store_at<u8>(page + SD_SLICE_IDX, slice_idx.to_u8())
+    std.rt.cell_store_at<u8>(page + SD_SLICE_IS_ZERO, if was_zero { 1 } else { 0 })
+    std.rt.cell_store_at<u16>(page + SD_EXTEND_STEP, step.to_u16())
+    std.rt.atomic_store_at<u64>(page + SD_XTHREAD_FREE, DF_NO_DELAYED, std.sync.Ordering.Relaxed)
+    // Publish `kind = SMALL` with Release after all immutable geometry is written.
+    std.rt.atomic_store_at<u8>(page + SD_KIND, SLICE_KIND_SMALL, std.sync.Ordering.Release)
+
+    page_queue_push_front(h, bin, page)
+    page
+}
+
+/// Cold `SCRUB`-mode arm of `page_extend`: poisons each fresh block and marks it freed.
+@cold
+@overflow(wrap)
+priv fn page_extend_scrub(seg: u64, slice_idx: u64, first: u64, cap: u64, count: u64, bsz: u64) {
+    let i: u64 = 0
+    while i < count {
+        let blk = first + i * bsz
+        let next = if i + 1 < count { blk + bsz } else { 0 }
+        fill_bytes(blk + 8, bsz - 8, SCRUB_BYTE)
+        scrub_mark_freed_init(seg, slice_idx, cap + i)
+        std.rt.cell_store_at<u64>(blk, next)
+        i += 1
+    }
+}
+
+/// Lazily threads a batch of fresh blocks from `[capacity, capacity + count)` onto
+/// `page.free`. Caller MUST ensure `page.free == 0` so `free_is_zero` stays exact.
+/// Returns `true` if at least one block was added.
+@overflow(wrap)
+priv fn page_extend(seg: u64, page: u64, scrub: bool) -> bool {
+    let cap = std.rt.atomic_load_at<u16>(page + SD_CAPACITY, std.sync.Ordering.Relaxed).to_u64()
+    let res = std.rt.cell_load_at<u16>(page + SD_RESERVED).to_u64()
+    if cap >= res {
+        return false
+    }
+    let bsz = std.rt.cell_load_at<u32>(page + SD_BLOCK_SIZE).to_u64()
+    let step = std.rt.cell_load_at<u16>(page + SD_EXTEND_STEP).to_u64()
+    let rem = res - cap
+    // First touch stays within ~1 4 KiB page; subsequent extensions double up to 256 blocks
+    // (capped at 16 KiB per batch to avoid faulting unused pages on small live sets).
+    let max_batch = if bsz >= 4096 { 1 } else {
+        let by_bytes = 16_384 / bsz
+        if by_bytes > 256 { 256 } else if by_bytes == 0 { 1 } else { by_bytes }
+    }
+    let want = if step == 0 { 1 } else if step > max_batch { max_batch } else { step }
+    let count = if want < rem { want } else { rem }
+
+    let slice_idx = std.rt.cell_load_at<u8>(page + SD_SLICE_IDX).to_u64()
+    let slice_base = seg + (slice_idx << SLICE_SHIFT)
+    let first = slice_base + cap * bsz
+    if scrub {
+        page_extend_scrub(seg, slice_idx, first, cap, count, bsz)
+    } else {
+        let blk = first
+        let last = first + (count - 1) * bsz
+        while blk < last {
+            let next = blk + bsz
+            std.rt.cell_store_at<u64>(blk, next)
+            blk = next
+        }
+        std.rt.cell_store_at<u64>(last, 0)
+    }
+    std.rt.cell_store_at<u64>(page + SD_FREE, first)
+    // Release so remote `scrub_free` sees `scrub_mark_freed_init` before the new `capacity`.
+    std.rt.atomic_store_at<u16>(page + SD_CAPACITY, (cap + count).to_u16(), std.sync.Ordering.Release)
+    let next_step = if want < max_batch { want << 1 } else { max_batch }
+    std.rt.cell_store_at<u16>(page + SD_EXTEND_STEP, next_step.to_u16())
+    let is_z = if scrub { 0u8 } else { std.rt.cell_load_at<u8>(page + SD_SLICE_IS_ZERO) }
+    std.rt.cell_store_at<u8>(page + SD_FREE_IS_ZERO, is_z)
+    true
+}
+
+/// Splices a detached `xthread_free` list onto `page.local_free` and decrements
+/// `page.used` by its exact length. Returns the number of blocks spliced.
+@overflow(wrap)
+priv fn page_splice_remote_list(page: u64, head: u64) -> u64 {
+    if head == 0 {
+        return 0
+    }
+    let count: u64 = 1
+    let tail = head
+    loop {
+        let nxt = std.rt.cell_load_at<u64>(tail)
+        if nxt == 0 {
+            break
+        }
+        tail = nxt
+        count += 1
+    }
+    let lf = std.rt.cell_load_at<u64>(page + SD_LOCAL_FREE)
+    std.rt.cell_store_at<u64>(tail, lf)
+    std.rt.cell_store_at<u64>(page + SD_LOCAL_FREE, head)
+    let used = std.rt.cell_load_at<u32>(page + SD_USED)
+    std.rt.cell_store_at<u32>(page + SD_USED, used - count.to_u32())
+    count
+}
+
+/// Detaches `page.xthread_free` while strictly preserving its 2-bit delayed-free
+/// state (CRITICAL: never clears `DF_DELAYED` = 1; only `drain_delayed` may do that!).
+/// Returns the number of remote blocks collected.
+@overflow(wrap)
+priv fn page_collect_remote(page: u64) -> u64 {
+    let xt_at = page + SD_XTHREAD_FREE
+    let old = std.rt.atomic_load_at<u64>(xt_at, std.sync.Ordering.Relaxed)
+    loop {
+        let head = old & DF_PTR_MASK
+        if head == 0 {
+            return 0
+        }
+        let st = old & DF_TAG_MASK
+        let (cur, ok) = std.rt.atomic_cas_at<u64>(
+            xt_at, old, st,
+            std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed,
+        )
+        if ok {
+            return page_splice_remote_list(page, head)
+        }
+        old = cur
+    }
+}
+
+/// Collects `xthread_free` (if `force` or non-empty) and moves `local_free` into `free`
+/// (clearing `free_is_zero` whenever any recycled block enters `free`).
+/// Returns the number of remote blocks drained.
+@overflow(wrap)
+priv fn page_collect(page: u64, force_remote: bool) -> u64 {
+    let drained: u64 = 0
+    if force_remote || (std.rt.atomic_load_at<u64>(page + SD_XTHREAD_FREE, std.sync.Ordering.Relaxed) & DF_PTR_MASK) != 0 {
+        drained = page_collect_remote(page)
+    }
+    let lf = std.rt.cell_load_at<u64>(page + SD_LOCAL_FREE)
+    if lf != 0 {
+        let f = std.rt.cell_load_at<u64>(page + SD_FREE)
+        if f == 0 {
+            std.rt.cell_store_at<u64>(page + SD_FREE, lf)
+            std.rt.cell_store_at<u64>(page + SD_LOCAL_FREE, 0)
+            std.rt.cell_store_at<u8>(page + SD_FREE_IS_ZERO, 0)
+        } else if force_remote {
+            // Splice `local_free` in front of `free` when forcing a full collect.
+            let tail = lf
+            loop {
+                let nxt = std.rt.cell_load_at<u64>(tail)
+                if nxt == 0 { break }
+                tail = nxt
+            }
+            std.rt.cell_store_at<u64>(tail, f)
+            std.rt.cell_store_at<u64>(page + SD_FREE, lf)
+            std.rt.cell_store_at<u64>(page + SD_LOCAL_FREE, 0)
+            std.rt.cell_store_at<u8>(page + SD_FREE_IS_ZERO, 0)
+        }
+    }
+    drained
+}
+
+/// Attempts to transition `page.xthread_free` from `(0, DF_NO_DELAYED)` to
+/// `(0, DF_USE_DELAYED)` in a CAS loop, draining any racing remote pushes.
+/// Leaves `DF_DELAYED` (1) untouched (a trigger is already in flight!).
+/// Returns `(armed_or_delayed, drained_count)`.
+@overflow(wrap)
+priv fn page_rearm_delayed(page: u64) -> (bool, u64) {
+    let xt_at = page + SD_XTHREAD_FREE
+    let drained: u64 = 0
+    loop {
+        let old = std.rt.atomic_load_at<u64>(xt_at, std.sync.Ordering.Acquire)
+        let head = old & DF_PTR_MASK
+        let st = old & DF_TAG_MASK
+        if head != 0 {
+            let (_, ok) = std.rt.atomic_cas_at<u64>(
+                xt_at, old, st,
+                std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed,
+            )
+            if ok {
+                drained += page_splice_remote_list(page, head)
+                return (false, drained)
+            }
+            continue
+        }
+        if st == DF_USE_DELAYED || st == DF_DELAYED {
+            return (true, drained)
+        }
+        // `old == (0, DF_NO_DELAYED)`: atomically arm `DF_USE_DELAYED`.
+        let (_, ok) = std.rt.atomic_cas_at<u64>(
+            xt_at, DF_NO_DELAYED, DF_USE_DELAYED,
+            std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+        )
+        if ok {
+            return (true, drained)
+        }
+    }
+}
+
+/// Releases a completely empty Tier 1 page (`used == 0`) back to its segment.
+/// Because `used == 0`, zero blocks are `LIVE`, in `xthread_free`, or in
+/// `thread_delayed_free`, and `dfState != DF_DELAYED`.
+priv fn page_release(h: u64, seg: u64, page: u64) {
+    page_release_ex(h, seg, page, true)
+}
+
+/// Releases an empty Tier 1 page; pass `allow_unpin = false` while walking a bin
+/// list (e.g. `heap_collect_all_pages`) or during an unpin sweep.
+@overflow(wrap)
+priv fn page_release_ex(h: u64, seg: u64, page: u64, allow_unpin: bool) {
+    if std.rt.atomic_load_at<u64>(h + HEAP_WARM_PAGE, std.sync.Ordering.Relaxed) == page {
+        std.rt.atomic_store_at<u64>(h + HEAP_WARM_PAGE, 0, std.sync.Ordering.Relaxed)
+    }
+    let flags = std.rt.cell_load_at<u8>(page + SD_FLAGS)
+    let bin = if (flags & PAGE_FLAG_IN_FULL) != 0 {
+        BIN_FULL
+    } else {
+        std.rt.cell_load_at<u8>(page + SD_BIN).to_u64()
+    }
+    page_queue_remove(h, bin, page)
+    let slice_idx = std.rt.cell_load_at<u8>(page + SD_SLICE_IDX).to_u64()
+    std.rt.cell_store_at<u64>(page + SD_FREE, 0)
+    std.rt.cell_store_at<u64>(page + SD_LOCAL_FREE, 0)
+    std.rt.cell_store_at<u8>(page + SD_FLAGS, PAGE_FLAG_NOT_SMALL)
+    std.rt.cell_store_at<u8>(page + SD_FREE_IS_ZERO, 0)
+    std.rt.atomic_store_at<u16>(page + SD_CAPACITY, 0, std.sync.Ordering.Relaxed)
+    std.rt.cell_store_at<u16>(page + SD_RESERVED, 0)
+    std.rt.cell_store_at<u32>(page + SD_BLOCK_SIZE, 0)
+    std.rt.atomic_store_at<u64>(page + SD_XTHREAD_FREE, DF_NO_DELAYED, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u8>(page + SD_KIND, SLICE_KIND_FREE, std.sync.Ordering.Release)
+    seg_release_slices_ex(h, seg, slice_idx, 1, allow_unpin)
+}
+
+/// Slow-path Tier 1 allocation from `h` for `bin < SMALL_CLASSES`.
+/// Returns `(ptr, was_zero)` or `(0, false)`.
+@overflow(wrap)
+priv fn page_alloc_slow(h: u64, bin: u64, scrub: bool) -> (u64, bool) {
+    let page = std.rt.cell_load_at<u64>(bin_first_addr(h, bin))
+    while page != 0 {
+        let next = std.rt.cell_load_at<u64>(page + SD_NEXT)
+        let seg = page & SEG_MASK
+        let _ = page_collect(page, false)
+        let blk = std.rt.cell_load_at<u64>(page + SD_FREE)
+        if blk == 0 {
+            if page_extend(seg, page, scrub) {
+                blk = std.rt.cell_load_at<u64>(page + SD_FREE)
+            }
+        }
+        if blk != 0 {
+            // Promote to front if not already there so `pages_direct`/`TLS` hit it.
+            if std.rt.cell_load_at<u64>(bin_first_addr(h, bin)) != page {
+                page_queue_remove(h, bin, page)
+                page_queue_push_front(h, bin, page)
+            }
+            let nxt = std.rt.cell_load_at<u64>(blk)
+            std.rt.cell_store_at<u64>(page + SD_FREE, nxt)
+            let used = std.rt.cell_load_at<u32>(page + SD_USED)
+            std.rt.cell_store_at<u32>(page + SD_USED, used + 1)
+            let wz = std.rt.cell_load_at<u8>(page + SD_FREE_IS_ZERO) != 0
+            return (blk, wz)
+        }
+        // Page is completely full: atomically arm `DF_USE_DELAYED` before moving to `BIN_FULL`.
+        let (armed, _) = page_rearm_delayed(page)
+        if !armed {
+            // A remote free raced in and was spliced to `local_free`; retry this page!
+            continue
+        }
+        page_queue_remove(h, bin, page)
+        std.rt.cell_store_at<u8>(page + SD_FLAGS, PAGE_FLAG_IN_FULL)
+        page_queue_push_back(h, BIN_FULL, page)
+        page = next
+    }
+
+    // No non-full page in `bins[bin]`: allocate a fresh 1-slice page.
+    let (seg, slice_idx, was_zero) = seg_alloc_one_slice(h)
+    if seg == 0 {
+        return (0, false)
+    }
+    let fresh = page_init(h, seg, slice_idx, bin, was_zero, scrub)
+    if !page_extend(seg, fresh, scrub) {
+        page_release(h, seg, fresh)
+        return (0, false)
+    }
+    let blk = std.rt.cell_load_at<u64>(fresh + SD_FREE)
+    let nxt = std.rt.cell_load_at<u64>(blk)
+    std.rt.cell_store_at<u64>(fresh + SD_FREE, nxt)
+    std.rt.cell_store_at<u32>(fresh + SD_USED, 1)
+    let wz = std.rt.cell_load_at<u8>(fresh + SD_FREE_IS_ZERO) != 0
+    (blk, wz)
+}
+
+/// Moves a page out of `BIN_FULL` back into its size-class bin (leaving
+/// `DF_DELAYED` untouched). If the bin's current front page is a retained empty
+/// page (`used == 0`), releases it first so allocations refill the partial page.
+@overflow(wrap)
+priv fn page_return_from_full(h: u64, page: u64) {
+    let bin = std.rt.cell_load_at<u8>(page + SD_BIN).to_u64()
+    let front = std.rt.cell_load_at<u64>(bin_first_addr(h, bin))
+    if front != 0 && std.rt.cell_load_at<u32>(front + SD_USED) == 0 {
+        page_release(h, front & SEG_MASK, front)
+    }
+    page_queue_remove(h, BIN_FULL, page)
+    std.rt.cell_store_at<u8>(page + SD_FLAGS, 0)
+    page_queue_push_back(h, bin, page)
+}
+
+/// Pushes a local block onto a `SMALL` page that may be in `BIN_FULL` (leaving
+/// `DF_DELAYED` untouched if a remote trigger is in flight!).
+@overflow(wrap)
+priv fn page_free_local_slow(h: u64, seg: u64, page: u64, ptr: u64, check_size: u64, has_size: bool) {
+    let bsz = std.rt.cell_load_at<u32>(page + SD_BLOCK_SIZE).to_u64()
+    if bsz == 0 {
+        trap_double_free()
+        return
+    }
+    if has_size && check_size > bsz {
+        trap_double_free()
+        return
+    }
+    let in_slice = ptr & 0xFFFF
+    let cap = std.rt.atomic_load_at<u16>(page + SD_CAPACITY, std.sync.Ordering.Relaxed).to_u64()
+    if (in_slice % bsz) != 0 || (in_slice / bsz) >= cap {
+        trap_double_free()
+        return
+    }
+    let lf = std.rt.cell_load_at<u64>(page + SD_LOCAL_FREE)
+    if ptr == lf {
+        trap_double_free()
+        return
+    }
+    let used = std.rt.cell_load_at<u32>(page + SD_USED)
+    if used == 0 {
+        trap_double_free()
+        return
+    }
+    std.rt.cell_store_at<u64>(ptr, lf)
+    std.rt.cell_store_at<u64>(page + SD_LOCAL_FREE, ptr)
+    let new_used = used - 1
+    std.rt.cell_store_at<u32>(page + SD_USED, new_used)
+    if new_used == 0 {
+        page_release(h, seg, page)
+        return
+    }
+    if (std.rt.cell_load_at<u8>(page + SD_FLAGS) & PAGE_FLAG_IN_FULL) != 0 {
+        page_return_from_full(h, page)
+    }
+}
+
+/// Zero-spin remote free of a `LIVE` Tier 1 block.
+///
+/// Reads `owner_heap` BEFORE the publishing CAS. Once the publishing CAS succeeds,
+/// NEVER dereferences `blk`, `page`, or `seg` again (only type-stable `owner_heap`).
+@cold
+@overflow(wrap)
+priv fn page_free_remote(owner_heap: u64, page: u64, blk: u64) {
+    let xt_at = page + SD_XTHREAD_FREE
+    let old = std.rt.atomic_load_at<u64>(xt_at, std.sync.Ordering.Relaxed)
+    loop {
+        let st = old & DF_TAG_MASK
+        if st != DF_USE_DELAYED {
+            std.rt.cell_store_at<u64>(blk, old & DF_PTR_MASK)
+            let (cur, ok) = std.rt.atomic_cas_at<u64>(
+                xt_at, old, blk | st,
+                std.sync.Ordering.Release, std.sync.Ordering.Relaxed,
+            )
+            if ok {
+                // `blk`, `page`, and `seg` are NO LONGER pinned! Touch only `owner_heap`.
+                heap_notify_remote_free(owner_heap, false, false)
+                return
+            }
+            old = cur
+            continue
+        }
+        // `st == DF_USE_DELAYED`: claim the unique trigger `0 -> 1` while `blk` stays LIVE.
+        let (cur, ok) = std.rt.atomic_cas_at<u64>(
+            xt_at, old, (old & DF_PTR_MASK) | DF_DELAYED,
+            std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed,
+        )
+        if !ok {
+            old = cur
+            continue
+        }
+        // Push `blk` onto type-stable `owner_heap.thread_delayed_free` (SeqCst for
+        // the `LIVE/REAPING -> IDLE` Dekker handshake).
+        heap_push_delayed(owner_heap, blk)
+        // `blk`, `page`, and `seg` are NO LONGER pinned!
+        heap_notify_remote_free(owner_heap, true, false)
+        return
+    }
+}

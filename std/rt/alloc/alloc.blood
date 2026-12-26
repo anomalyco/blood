@@ -1,0 +1,822 @@
+/// Public entry points for `std.rt.alloc`.
+///
+/// Every `@inline(always)` fast path calls ONLY `@cold` (out-of-line) slow
+/// callees so LLVM predicts the fast path and ThinLTO never absorbs slow paths
+/// into callers. When TLS is disarmed (uninitialized, exiting, `SCRUB`, or outer
+/// `NOCACHE`/`GUARD`/profiler mode), `TLS_SMALL_PAGES[0]` and `TLS_FAST_HEAP`
+/// are all `0`, so the fast path never dereferences any pointer.
+namespace std.rt.alloc
+
+// ---------------------------------------------------------------------------
+// Slow-path allocation
+// ---------------------------------------------------------------------------
+
+@cold
+@overflow(wrap)
+priv fn alloc_slow(size: u64, align: u64, zeroed: bool) -> u64 {
+    if size > MAX_ALLOC_SIZE || !is_pow2(align) || align > MAX_ALIGN {
+        return 0
+    }
+    let h = std.rt.tls_get(TLS_REAL_HEAP)
+    if h == 0 {
+        h = heap_attach()
+        if h == 0 {
+            return 0
+        }
+    }
+    let g = std.rt.cell_load_at<u64>(h + HEAP_GLOBAL_PTR)
+    let scrub = std.rt.atomic_load_at<u32>(g + G_SCRUB_MODE, std.sync.Ordering.Acquire) != 0
+    if scrub && std.rt.tls_get(TLS_FAST_HEAP) != 0 {
+        tls_disarm()
+    }
+    if std.rt.cell_load_at<u32>(h + HEAP_HAS_EMPTY_PAGE) != 0
+        && std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.Relaxed) != 0
+    {
+        let _ = heap_flush_empty_pages(h)
+    }
+    if std.rt.atomic_load_at<u64>(g + G_TRIM_EPOCH, std.sync.Ordering.Acquire) != std.rt.tls_get(TLS_TRIM_EPOCH) {
+        heap_check_trim_epoch(h)
+    }
+    if std.rt.atomic_load_at<u64>(h + HEAP_DELAYED_FREE, std.sync.Ordering.Relaxed) != 0 {
+        let _ = heap_drain_delayed(h)
+    }
+    let tick = std.rt.cell_load_at<u32>(h + HEAP_SLOW_TICK) + 1
+    std.rt.cell_store_at<u32>(h + HEAP_SLOW_TICK, tick)
+    if (tick & 255) == 0 {
+        heap_maybe_decay_slow(h)
+    }
+
+    let eff_align = if align <= MIN_ALIGN { MIN_ALIGN } else { align }
+    let cls = size_to_aligned_class(size, eff_align)
+    if cls < SMALL_CLASSES {
+        let (ptr, was_zero) = page_alloc_slow(h, cls, scrub)
+        if ptr == 0 {
+            return 0
+        }
+        if scrub {
+            scrub_on_small_alloc(ptr, CLASS_SIZE[cls].to_u64())
+            if zeroed {
+                zero_bytes_16(ptr, (size + 15) & bit_not64(15))
+            }
+        } else if zeroed {
+            if was_zero {
+                std.rt.cell_store_at<u64>(ptr, 0)
+            } else {
+                zero_bytes_16(ptr, (size + 15) & bit_not64(15))
+            }
+        }
+        return ptr
+    }
+
+    if fits_extent(size, eff_align) {
+        return extent_alloc(h, size, eff_align, zeroed)
+    }
+
+    // Fresh `mmap` / `VirtualAlloc` huge pages are guaranteed OS-zeroed.
+    huge_alloc(g, size, eff_align)
+}
+
+// ---------------------------------------------------------------------------
+// Public allocation fast paths
+// ---------------------------------------------------------------------------
+
+/// Specialized constant-class 16-byte allocation (`TLS_SMALL_PAGES[0]`).
+@inline(always)
+@overflow(wrap)
+pub fn alloc_16() -> u64 {
+    let page = std.rt.tls_get(TLS_SMALL_BASE)
+    if page != 0 {
+        let blk = std.rt.cell_load_at<u64>(page)
+        if blk != 0 {
+            let next = std.rt.cell_load_at<u64>(blk)
+            std.rt.cell_store_at<u64>(page, next)
+            let used = std.rt.cell_load_at<u32>(page + SD_USED)
+            std.rt.cell_store_at<u32>(page + SD_USED, used + 1)
+            return blk
+        }
+    }
+    alloc_slow(16, MIN_ALIGN, false)
+}
+
+/// Allocates a 16-byte-aligned block of at least `max(size, 16)` bytes, or `0` on OOM/overflow.
+@inline(always)
+@overflow(wrap)
+pub fn alloc(size: u64) -> u64 {
+    if size <= SMALL_MAX {
+        let h = std.rt.tls_get(TLS_FAST_HEAP)
+        if h != 0 {
+            let page = std.rt.cell_load_at<u64>(h + HEAP_PAGES_DIRECT + (((size + 15) >> 4) << 3))
+            let blk = std.rt.cell_load_at<u64>(page)
+            if blk != 0 {
+                let next = std.rt.cell_load_at<u64>(blk)
+                std.rt.cell_store_at<u64>(page, next)
+                let used = std.rt.cell_load_at<u32>(page + SD_USED)
+                std.rt.cell_store_at<u32>(page + SD_USED, used + 1)
+                return blk
+            }
+        }
+    }
+    alloc_slow(size, MIN_ALIGN, false)
+}
+
+/// Allocates a `max(align, 16)`-aligned block of at least `max(size, 16)` bytes.
+/// Returns `0` if `align` is not a power of two, exceeds `MAX_ALIGN`, or on OOM/overflow.
+@inline(always)
+@overflow(wrap)
+pub fn alloc_aligned(size: u64, align: u64) -> u64 {
+    if align != 0 && align <= MIN_ALIGN && (align & (align - 1)) == 0 {
+        return alloc(size)
+    }
+    alloc_slow(size, align, false)
+}
+
+/// Allocates a 16-byte-aligned block with `[ptr, ptr + size)` guaranteed zero-filled.
+@inline(always)
+@overflow(wrap)
+pub fn alloc_zeroed(size: u64) -> u64 {
+    if size <= SMALL_MAX {
+        let h = std.rt.tls_get(TLS_FAST_HEAP)
+        if h != 0 {
+            let page = std.rt.cell_load_at<u64>(h + HEAP_PAGES_DIRECT + (((size + 15) >> 4) << 3))
+            let blk = std.rt.cell_load_at<u64>(page)
+            if blk != 0 {
+                let next = std.rt.cell_load_at<u64>(blk)
+                std.rt.cell_store_at<u64>(page, next)
+                let used = std.rt.cell_load_at<u32>(page + SD_USED)
+                std.rt.cell_store_at<u32>(page + SD_USED, used + 1)
+                if std.rt.cell_load_at<u8>(page + SD_FREE_IS_ZERO) != 0 {
+                    std.rt.cell_store_at<u64>(blk, 0)
+                } else {
+                    zero_bytes_16(blk, (size + 15) & bit_not64(15))
+                }
+                return blk
+            }
+        }
+    }
+    alloc_slow(size, MIN_ALIGN, true)
+}
+
+/// Allocates a `max(align, 16)`-aligned, zero-filled block.
+@inline(always)
+@overflow(wrap)
+pub fn alloc_zeroed_aligned(size: u64, align: u64) -> u64 {
+    if align != 0 && align <= MIN_ALIGN && (align & (align - 1)) == 0 {
+        return alloc_zeroed(size)
+    }
+    alloc_slow(size, align, true)
+}
+
+// ---------------------------------------------------------------------------
+// Slow-path deallocation
+// ---------------------------------------------------------------------------
+
+/// Handles `off < 65536`: `NULL`, `HUGE` with `payload_off < 64 KiB`,
+/// `HUGE` with `align >= 4 MiB` (`off == 0`), and bogus slice-0 / `seg2_base` pointers.
+/// Always checks the radix AND `huge_matches_ptr` before touching/unmapping.
+@cold
+@overflow(wrap)
+priv fn free_slow_special(ptr: u64, check_size: u64, has_size: bool) {
+    if ptr == 0 {
+        return
+    }
+    if (ptr & 15) != 0 {
+        trap_double_free()
+        return
+    }
+    let g = global_peek()
+    if g == 0 {
+        trap_double_free()
+        return
+    }
+    let base = seg_of_ptr(ptr)
+    if !radix_get(g, base) {
+        trap_double_free()
+        return
+    }
+    let scrub = std.rt.atomic_load_at<u32>(g + G_SCRUB_MODE, std.sync.Ordering.Relaxed) != 0
+    huge_free(g, base, ptr, check_size, has_size, scrub)
+}
+
+/// Handles `seg.owner != self_heap` (remote Tier 1, remote Tier 2, or `HUGE` with
+/// `64 KiB <= align <= 2 MiB`). Checks `HUGE_OWNER` BEFORE indexing `SliceDesc`.
+@cold
+@overflow(wrap)
+priv fn free_remote_or_huge(ptr: u64, seg: u64, check_size: u64, has_size: bool) {
+    let owner = std.rt.atomic_load_at<u64>(seg + SEG_OWNER, std.sync.Ordering.Acquire)
+    if owner == HUGE_OWNER {
+        let g = global_peek()
+        if g == 0 {
+            trap_double_free()
+            return
+        }
+        huge_free(g, seg, ptr, check_size, has_size, false)
+        return
+    }
+    if owner == 0 {
+        trap_double_free()
+        return
+    }
+    let slice_idx = (ptr & SEG_OFF_MASK) >> SLICE_SHIFT
+    let desc = slice_desc_at(seg, slice_idx)
+    let kind = std.rt.atomic_load_at<u8>(desc + SD_KIND, std.sync.Ordering.Acquire)
+    if kind == SLICE_KIND_SMALL {
+        if has_size {
+            let bsz = std.rt.cell_load_at<u32>(desc + SD_BLOCK_SIZE).to_u64()
+            if check_size > bsz {
+                trap_double_free()
+                return
+            }
+        }
+        page_free_remote(owner, desc, ptr)
+    } else if kind == SLICE_KIND_EXTENT {
+        let seed = std.rt.cell_load_at<u64>(owner + HEAP_SEED)
+        let usable = extent_usable(seg, ptr, seed)
+        if usable == 0 || (has_size && check_size > usable) {
+            trap_double_free()
+            return
+        }
+        heap_push_delayed(owner, ptr)
+        heap_notify_remote_free_sized(owner, true, true, usable >= IDLE_REAP_LARGE_EXT_BYTES)
+    } else {
+        trap_double_free()
+    }
+}
+
+/// Handles local `free` when `page.flags != 0` (`IN_FULL`, `EXTENT`, or `FREE`).
+@cold
+@overflow(wrap)
+priv fn free_slow_page(h: u64, seg: u64, desc: u64, ptr: u64, check_size: u64, has_size: bool) {
+    let kind = std.rt.atomic_load_at<u8>(desc + SD_KIND, std.sync.Ordering.Relaxed)
+    if kind == SLICE_KIND_SMALL {
+        page_free_local_slow(h, seg, desc, ptr, check_size, has_size)
+    } else if kind == SLICE_KIND_EXTENT {
+        extent_free_local(h, seg, ptr, check_size, has_size)
+    } else {
+        trap_double_free()
+    }
+}
+
+/// Handles local `free` when `page.used` drops to `0`.
+/// Keeps the sole page of a bin warm (1-empty-page hysteresis) in non-strict
+/// mode to eliminate single-block alloc/free page-release thrash; `trim()`,
+/// `thread_idle()`, `thread_exit()`, `heap_check_trim_epoch()`,
+/// `heap_maybe_decay_slow()`, and strict-overcommit reclaim release retained empty pages.
+@cold
+@overflow(wrap)
+priv fn free_slow_empty(h: u64, seg: u64, page: u64) {
+    // `global_latch_strict` clears `HEAP_WARM_PAGE` on every published heap with `SeqCst`,
+    // so `prev_warm == page` normally implies non-strict mode without loading `Global`
+    // (a stale relaxed read only lags releasing this one empty page until the next slow path).
+    let prev_warm = std.rt.atomic_load_at<u64>(h + HEAP_WARM_PAGE, std.sync.Ordering.Relaxed)
+    if prev_warm == page
+        && std.rt.cell_load_at<u32>(h + HEAP_SEG_COUNT) == 1
+        && (std.rt.cell_load_at<u64>(page + SD_PREV) | std.rt.cell_load_at<u64>(page + SD_NEXT)) == 0
+    {
+        return
+    }
+    free_slow_empty_cold(h, seg, page, prev_warm)
+}
+
+@cold
+@overflow(wrap)
+priv fn free_slow_empty_cold(h: u64, seg: u64, page: u64, prev_warm: u64) {
+    let g = std.rt.cell_load_at<u64>(h + HEAP_GLOBAL_PTR)
+    if (std.rt.cell_load_at<u64>(page + SD_PREV) | std.rt.cell_load_at<u64>(page + SD_NEXT)) == 0 {
+        if std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.Relaxed) == 0 {
+            // Never let retained empty pages pin an otherwise-empty extra segment
+            // (only the owner writes `SEG_FREE_MASK`, `SD_KIND`, and `SD_USED`).
+            if std.rt.cell_load_at<u32>(h + HEAP_SEG_COUNT) > 1 {
+                let sidx = std.rt.cell_load_at<u8>(page + SD_SLICE_IDX).to_u64()
+                let other_used = ALL_DATA_MASK & bit_not64(std.rt.cell_load_at<u64>(seg + SEG_FREE_MASK) | (1u64 << sidx))
+                if seg_only_empty_small(seg, other_used) {
+                    page_release(h, seg, page)
+                    return
+                }
+            }
+            if prev_warm == page {
+                return
+            }
+            std.rt.cell_store_at<u32>(h + HEAP_HAS_EMPTY_PAGE, 1)
+            let cap = std.rt.atomic_load_at<u16>(page + SD_CAPACITY, std.sync.Ordering.Relaxed).to_u64()
+            let bsz = std.rt.cell_load_at<u32>(page + SD_BLOCK_SIZE).to_u64()
+            let is_small = cap * bsz <= 4096
+            if !is_small || prev_warm == 0 {
+                // Dekker handshake with `global_latch_strict`: publish `HEAP_WARM_PAGE`
+                // then re-check `G_OVERCOMMIT_STRICT` under `SeqCst`.
+                std.rt.atomic_store_at<u64>(h + HEAP_WARM_PAGE, page, std.sync.Ordering.SeqCst)
+                if std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.SeqCst) != 0 {
+                    let _ = heap_flush_empty_pages(h)
+                    return
+                }
+            }
+            // Keep at most 1 larger (> 4 KiB extended) empty page per heap (<= 64 KiB),
+            // evicting the previous one if it is still empty.
+            if !is_small && prev_warm != 0 && std.rt.cell_load_at<u32>(prev_warm + SD_USED) == 0 {
+                page_release(h, prev_warm & SEG_MASK, prev_warm)
+            }
+            return
+        }
+        page_release(h, seg, page)
+        let _ = heap_flush_empty_pages(h)
+        return
+    }
+    page_release(h, seg, page)
+}
+
+/// Handles `free` when `TLS_FAST_HEAP == 0` (uninitialized/foreign thread, exiting,
+/// `SCRUB`, or host-disarmed). Checks `radix_get` before dereferencing `ptr`!
+@cold
+@overflow(wrap)
+priv fn free_slow_mode(ptr: u64, check_size: u64, has_size: bool) {
+    if ptr == 0 {
+        return
+    }
+    if (ptr & 15) != 0 {
+        trap_double_free()
+        return
+    }
+    let g = global_peek()
+    if g == 0 {
+        trap_double_free()
+        return
+    }
+    if std.rt.atomic_load_at<u32>(g + G_SCRUB_MODE, std.sync.Ordering.Acquire) != 0 {
+        scrub_free(g, ptr, check_size, has_size)
+        return
+    }
+    let off = ptr & SEG_OFF_MASK
+    if off < SLICE_SIZE {
+        free_slow_special(ptr, check_size, has_size)
+        return
+    }
+    let seg = ptr - off
+    if !radix_get(g, seg) {
+        trap_double_free()
+        return
+    }
+    let self_h = std.rt.tls_get(TLS_REAL_HEAP)
+    let owner = std.rt.atomic_load_at<u64>(seg + SEG_OWNER, std.sync.Ordering.Acquire)
+    if self_h != 0 && owner == self_h {
+        let desc = slice_desc_at(seg, off >> SLICE_SHIFT)
+        free_slow_page(self_h, seg, desc, ptr, check_size, has_size)
+    } else {
+        free_remote_or_huge(ptr, seg, check_size, has_size)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public deallocation fast paths
+// ---------------------------------------------------------------------------
+
+/// Frees any block returned by this allocator (any size, alignment, or thread).
+@inline(always)
+@overflow(wrap)
+pub fn free(ptr: u64) {
+    let h = std.rt.tls_get(TLS_FAST_HEAP)
+    if h == 0 {
+        free_slow_mode(ptr, 0, false)
+        return
+    }
+    let off = ptr & SEG_OFF_MASK
+    if off < SLICE_SIZE {
+        free_slow_special(ptr, 0, false)
+        return
+    }
+    if (ptr & 15) != 0 {
+        trap_double_free()
+        return
+    }
+    let seg = ptr - off
+    if std.rt.atomic_load_at<u64>(seg + SEG_OWNER, std.sync.Ordering.Relaxed) != h {
+        free_remote_or_huge(ptr, seg, 0, false)
+        return
+    }
+    let page = seg + SEG_DESC_BASE + ((off >> SLICE_SHIFT) << SLICE_DESC_SHIFT)
+    if std.rt.cell_load_at<u8>(page + SD_FLAGS) != 0 {
+        free_slow_page(h, seg, page, ptr, 0, false)
+        return
+    }
+    let lf = std.rt.cell_load_at<u64>(page + SD_LOCAL_FREE)
+    if ptr == lf {
+        trap_double_free()
+        return
+    }
+    std.rt.cell_store_at<u64>(ptr, lf)
+    std.rt.cell_store_at<u64>(page + SD_LOCAL_FREE, ptr)
+    let used = std.rt.cell_load_at<u32>(page + SD_USED) - 1
+    std.rt.cell_store_at<u32>(page + SD_USED, used)
+    if used == 0 {
+        free_slow_empty(h, seg, page)
+    }
+}
+
+/// Frees a block while verifying `size <= usable_size(ptr)` (does not require `align`).
+@inline(always)
+@overflow(wrap)
+pub fn free_sized(ptr: u64, size: u64) {
+    let h = std.rt.tls_get(TLS_FAST_HEAP)
+    if h == 0 {
+        free_slow_mode(ptr, size, true)
+        return
+    }
+    let off = ptr & SEG_OFF_MASK
+    if off < SLICE_SIZE {
+        free_slow_special(ptr, size, true)
+        return
+    }
+    if (ptr & 15) != 0 {
+        trap_double_free()
+        return
+    }
+    let seg = ptr - off
+    if std.rt.atomic_load_at<u64>(seg + SEG_OWNER, std.sync.Ordering.Relaxed) != h {
+        free_remote_or_huge(ptr, seg, size, true)
+        return
+    }
+    let page = seg + SEG_DESC_BASE + ((off >> SLICE_SHIFT) << SLICE_DESC_SHIFT)
+    if std.rt.cell_load_at<u8>(page + SD_FLAGS) != 0 {
+        free_slow_page(h, seg, page, ptr, size, true)
+        return
+    }
+    if size > std.rt.cell_load_at<u32>(page + SD_BLOCK_SIZE).to_u64() {
+        trap_double_free()
+        return
+    }
+    let lf = std.rt.cell_load_at<u64>(page + SD_LOCAL_FREE)
+    if ptr == lf {
+        trap_double_free()
+        return
+    }
+    std.rt.cell_store_at<u64>(ptr, lf)
+    std.rt.cell_store_at<u64>(page + SD_LOCAL_FREE, ptr)
+    let used = std.rt.cell_load_at<u32>(page + SD_USED) - 1
+    std.rt.cell_store_at<u32>(page + SD_USED, used)
+    if used == 0 {
+        free_slow_empty(h, seg, page)
+    }
+}
+
+/// Specialized 16-byte free (local or remote).
+@inline(always)
+@overflow(wrap)
+pub fn free_16(ptr: u64) {
+    free(ptr)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn batch_flush_cached(h: u64, last_page: u64, cur_lf: u64, cur_used: u32) {
+    if last_page == 0 {
+        return
+    }
+    std.rt.cell_store_at<u64>(last_page + SD_LOCAL_FREE, cur_lf)
+    std.rt.cell_store_at<u32>(last_page + SD_USED, cur_used)
+    if cur_used == 0 {
+        free_slow_empty(h, last_page & SEG_MASK, last_page)
+    }
+}
+
+/// Frees `count` `u64` pointers at `ptrs_addr`, caching the active local 16-byte
+/// slice in registers across consecutive same-slice pointers (MT-safe, zero atomics
+/// on local hits). Flushes before every slow call and at loop exit.
+@overflow(wrap)
+pub fn free_batch_16(ptrs_addr: u64, count: u64) {
+    if ptrs_addr == 0 || count == 0 {
+        return
+    }
+    let h = std.rt.tls_get(TLS_FAST_HEAP)
+    if h == 0 {
+        let i: u64 = 0
+        while i < count {
+            free_slow_mode(std.rt.cell_load_at<u64>(ptrs_addr + (i << 3)), 16, true)
+            i += 1
+        }
+        return
+    }
+    // Initialize `last_slice` to `u64::MAX` so `NULL & ~0xFFFF == 0` never matches!
+    let last_slice: u64 = std.u64.MAX
+    let last_page: u64 = 0
+    let cur_lf: u64 = 0
+    let cur_used: u32 = 0
+    let slice_mask: u64 = 0xFFFF_FFFF_FFFF_0000
+
+    let i: u64 = 0
+    while i < count {
+        let ptr = std.rt.cell_load_at<u64>(ptrs_addr + (i << 3))
+        i += 1
+        if ptr == 0 {
+            continue
+        }
+        if (ptr & 15) != 0 {
+            batch_flush_cached(h, last_page, cur_lf, cur_used)
+            trap_double_free()
+            return
+        }
+        let sb = ptr & slice_mask
+        if sb == last_slice {
+            if ptr == cur_lf || cur_used == 0 {
+                batch_flush_cached(h, last_page, cur_lf, cur_used)
+                trap_double_free()
+                return
+            }
+            std.rt.cell_store_at<u64>(ptr, cur_lf)
+            cur_lf = ptr
+            cur_used -= 1
+            if cur_used == 0 {
+                batch_flush_cached(h, last_page, cur_lf, 0)
+                last_slice = std.u64.MAX
+                last_page = 0
+            }
+            continue
+        }
+        if last_page != 0 {
+            batch_flush_cached(h, last_page, cur_lf, cur_used)
+            last_slice = std.u64.MAX
+            last_page = 0
+        }
+        let off = ptr & SEG_OFF_MASK
+        if off < SLICE_SIZE {
+            free_slow_special(ptr, 16, true)
+            continue
+        }
+        let seg = ptr - off
+        if std.rt.atomic_load_at<u64>(seg + SEG_OWNER, std.sync.Ordering.Relaxed) != h {
+            free_remote_or_huge(ptr, seg, 16, true)
+            continue
+        }
+        let page = seg + SEG_DESC_BASE + ((off >> SLICE_SHIFT) << SLICE_DESC_SHIFT)
+        if std.rt.cell_load_at<u8>(page + SD_FLAGS) != 0 {
+            free_slow_page(h, seg, page, ptr, 16, true)
+            continue
+        }
+        let lf = std.rt.cell_load_at<u64>(page + SD_LOCAL_FREE)
+        let used = std.rt.cell_load_at<u32>(page + SD_USED)
+        if ptr == lf || used == 0 {
+            trap_double_free()
+            return
+        }
+        std.rt.cell_store_at<u64>(ptr, lf)
+        let nu = used - 1
+        if nu == 0 {
+            std.rt.cell_store_at<u64>(page + SD_LOCAL_FREE, ptr)
+            std.rt.cell_store_at<u32>(page + SD_USED, 0)
+            free_slow_empty(h, seg, page)
+        } else {
+            last_slice = sb
+            last_page = page
+            cur_lf = ptr
+            cur_used = nu
+        }
+    }
+    batch_flush_cached(h, last_page, cur_lf, cur_used)
+}
+
+// ---------------------------------------------------------------------------
+// Realloc, introspection, mode controls, and stats
+// ---------------------------------------------------------------------------
+
+/// Resizes `ptr` to at least `max(new_size, 16)` bytes with `max(align, 16)` alignment,
+/// preserving `min(old_usable, new_size)` bytes. Returns `0` on failure leaving `ptr` intact.
+@overflow(wrap)
+pub fn realloc(ptr: u64, new_size: u64, align: u64) -> u64 {
+    if new_size > MAX_ALLOC_SIZE || !is_pow2(align) || align > MAX_ALIGN {
+        return 0
+    }
+    if ptr == 0 {
+        return alloc_aligned(new_size, align)
+    }
+    if (ptr & 15) != 0 {
+        trap_double_free()
+        return 0
+    }
+    let g = global_peek()
+    if g == 0 {
+        trap_double_free()
+        return 0
+    }
+    let eff_align = if align <= MIN_ALIGN { MIN_ALIGN } else { align }
+    let scrub = std.rt.atomic_load_at<u32>(g + G_SCRUB_MODE, std.sync.Ordering.Acquire) != 0
+    let base = seg_of_ptr(ptr)
+    if (ptr & SEG_OFF_MASK) < SLICE_SIZE || scrub || std.rt.tls_get(TLS_FAST_HEAP) == 0 {
+        if !radix_get(g, base) {
+            trap_double_free()
+            return 0
+        }
+    }
+    let owner = std.rt.atomic_load_at<u64>(base + SEG_OWNER, std.sync.Ordering.Acquire)
+    let old_usable: u64 = 0
+
+    if owner == HUGE_OWNER {
+        if !scrub {
+            let (np, ou) = huge_try_realloc(g, base, ptr, new_size, eff_align)
+            if np != 0 {
+                return np
+            }
+            old_usable = ou
+        } else {
+            if !huge_matches_ptr(g, base, ptr) {
+                trap_double_free()
+                return 0
+            }
+            old_usable = std.rt.cell_load_at<u64>(base + HUGE_USABLE)
+        }
+    } else if owner == 0 || (ptr & SEG_OFF_MASK) < SLICE_SIZE {
+        trap_double_free()
+        return 0
+    } else {
+        let slice_idx = (ptr & SEG_OFF_MASK) >> SLICE_SHIFT
+        let desc = slice_desc_at(base, slice_idx)
+        let kind = std.rt.atomic_load_at<u8>(desc + SD_KIND, std.sync.Ordering.Acquire)
+        if kind == SLICE_KIND_SMALL {
+            old_usable = std.rt.cell_load_at<u32>(desc + SD_BLOCK_SIZE).to_u64()
+            if !scrub && new_size <= old_usable && (ptr & (eff_align - 1)) == 0 {
+                return ptr
+            }
+        } else if kind == SLICE_KIND_EXTENT {
+            let self_h = std.rt.tls_get(TLS_REAL_HEAP)
+            if !scrub && self_h != 0 && owner == self_h {
+                let (ok, ou) = extent_try_realloc_inplace(self_h, base, ptr, new_size, eff_align)
+                if ok {
+                    return ptr
+                }
+                old_usable = ou
+            } else {
+                let seed = std.rt.cell_load_at<u64>(g + G_SEED)
+                old_usable = extent_usable(base, ptr, seed)
+                if old_usable == 0 {
+                    trap_double_free()
+                    return 0
+                }
+                if !scrub && new_size <= old_usable && (ptr & (eff_align - 1)) == 0 {
+                    return ptr
+                }
+            }
+        } else {
+            trap_double_free()
+            return 0
+        }
+    }
+
+    let fresh = alloc_aligned(new_size, eff_align)
+    if fresh == 0 {
+        if !scrub && new_size <= old_usable && (ptr & (eff_align - 1)) == 0 {
+            return ptr
+        }
+        return 0
+    }
+    let copy_n = if old_usable < new_size { old_usable } else { new_size }
+    if copy_n > 0 {
+        raw_memcpy(fresh, 0, ptr, 0, copy_n)
+    }
+    free(ptr)
+    fresh
+}
+
+/// Returns usable payload bytes of a live allocation (`0` for `0`).
+@overflow(wrap)
+pub fn usable_size(ptr: u64) -> u64 {
+    if ptr == 0 {
+        return 0
+    }
+    let g = global_peek()
+    if g == 0 {
+        return 0
+    }
+    let base = seg_of_ptr(ptr)
+    if !radix_get(g, base) {
+        return 0
+    }
+    let owner = std.rt.atomic_load_at<u64>(base + SEG_OWNER, std.sync.Ordering.Acquire)
+    if owner == HUGE_OWNER {
+        if huge_matches_ptr(g, base, ptr) {
+            return std.rt.cell_load_at<u64>(base + HUGE_USABLE)
+        }
+        return 0
+    }
+    let off = ptr & SEG_OFF_MASK
+    if owner == 0 || off < SLICE_SIZE {
+        return 0
+    }
+    let desc = slice_desc_at(base, off >> SLICE_SHIFT)
+    let kind = std.rt.atomic_load_at<u8>(desc + SD_KIND, std.sync.Ordering.Acquire)
+    if kind == SLICE_KIND_SMALL {
+        std.rt.cell_load_at<u32>(desc + SD_BLOCK_SIZE).to_u64()
+    } else if kind == SLICE_KIND_EXTENT {
+        let seed = std.rt.cell_load_at<u64>(g + G_SEED)
+        extent_usable(base, ptr, seed)
+    } else {
+        0
+    }
+}
+
+/// Slow-path radix-backed ownership check; never dereferences unowned virtual addresses.
+@overflow(wrap)
+pub fn owns(ptr: u64) -> bool {
+    if ptr == 0 {
+        return false
+    }
+    let g = global_peek()
+    if g == 0 {
+        return false
+    }
+    let base = seg_of_ptr(ptr)
+    if !radix_get(g, base) {
+        return false
+    }
+    let owner = std.rt.atomic_load_at<u64>(base + SEG_OWNER, std.sync.Ordering.Acquire)
+    if owner == HUGE_OWNER {
+        return huge_matches_ptr(g, base, ptr)
+    }
+    let off = ptr & SEG_OFF_MASK
+    owner != 0 && off >= SLICE_SIZE
+}
+
+/// Enables or disables `SCRUB` mode (`0xDD` poison + bounded quarantine + exact
+/// double-free bitmap). Intended to be configured before concurrent MT traffic.
+@overflow(wrap)
+pub fn set_scrub(enabled: bool) {
+    let g = global_ensure()
+    if g == 0 {
+        return
+    }
+    let h = std.rt.tls_get(TLS_REAL_HEAP)
+    if !enabled && h != 0 {
+        scrub_flush_quarantine(h)
+    }
+    std.rt.atomic_store_at<u32>(g + G_SCRUB_MODE, if enabled { 1 } else { 0 }, std.sync.Ordering.Release)
+    if enabled {
+        tls_disarm()
+    } else if h != 0 && should_arm_tls(g) {
+        tls_arm_heap(h)
+    }
+}
+
+/// Disarms or rearms the calling thread's TLS fast path (for outer profiler /
+/// `NOCACHE` / `GUARD` adapters).
+@overflow(wrap)
+pub fn set_thread_disarmed(disarmed: bool) {
+    let tf = std.rt.tls_get(TLS_ALLOC_FLAGS)
+    if disarmed {
+        std.rt.tls_set(TLS_ALLOC_FLAGS, tf | TLS_FLAG_HOST_DISARMED)
+        tls_disarm()
+    } else {
+        std.rt.tls_set(TLS_ALLOC_FLAGS, tf & bit_not64(TLS_FLAG_HOST_DISARMED))
+        let h = std.rt.tls_get(TLS_REAL_HEAP)
+        let g = global_peek()
+        if h != 0 && g != 0 && should_arm_tls(g) {
+            tls_arm_heap(h)
+        }
+    }
+}
+
+/// Reports whether the calling thread's plain-mode TLS fast path is armed.
+@inline(always)
+pub fn is_thread_armed() -> bool {
+    std.rt.tls_get(TLS_FAST_HEAP) != 0
+}
+
+/// Reports whether the calling thread currently holds an attached `ThreadHeap`
+/// (including while its fast path is disarmed for `SCRUB` or profiling).
+@inline(always)
+pub fn is_thread_attached() -> bool {
+    std.rt.tls_get(TLS_REAL_HEAP) != 0
+}
+
+/// Returns a snapshot of relaxed process-wide allocator counters.
+@overflow(wrap)
+pub fn stats() -> Stats {
+    let g = global_peek()
+    if g == 0 {
+        return Stats {
+            mapped_bytes: 0, committed_bytes: 0, retained_idle_bytes: 0,
+            huge_live_bytes: 0, seg_count: 0, heap_count: 0,
+            map_calls: 0, unmap_calls: 0, commit_calls: 0,
+            purge_calls: 0, remap_calls: 0, decommit_calls: 0, unpurge_calls: 0,
+        }
+    }
+    let hc = std.rt.atomic_load_at<u32>(g + G_HEAP_COUNT, std.sync.Ordering.Acquire).to_u64()
+    let retained: u64 = 0
+    let i: u64 = 0
+    while i < hc {
+        let hp = heap_dir_get_raw(g, i)
+        if hp != 0 && std.rt.atomic_load_at<u32>(hp + HEAP_STATE, std.sync.Ordering.Relaxed) != HEAP_LEAKED {
+            retained += std.rt.atomic_load_at<u64>(hp + HEAP_RETAINED_FREE, std.sync.Ordering.Relaxed)
+        }
+        i += 1
+    }
+    Stats {
+        mapped_bytes: std.rt.atomic_load_at<u64>(g + G_STAT_MAPPED, std.sync.Ordering.Relaxed),
+        committed_bytes: std.rt.atomic_load_at<u64>(g + G_STAT_COMMITTED, std.sync.Ordering.Relaxed),
+        retained_idle_bytes: retained,
+        huge_live_bytes: std.rt.atomic_load_at<u64>(g + G_STAT_HUGE_LIVE, std.sync.Ordering.Relaxed),
+        seg_count: std.rt.atomic_load_at<u64>(g + G_STAT_SEG_COUNT, std.sync.Ordering.Relaxed),
+        heap_count: hc,
+        map_calls: std.rt.atomic_load_at<u64>(g + G_STAT_MAP_CALLS, std.sync.Ordering.Relaxed),
+        unmap_calls: std.rt.atomic_load_at<u64>(g + G_STAT_UNMAP_CALLS, std.sync.Ordering.Relaxed),
+        commit_calls: std.rt.atomic_load_at<u64>(g + G_STAT_COMMIT_CALLS, std.sync.Ordering.Relaxed),
+        purge_calls: std.rt.atomic_load_at<u64>(g + G_STAT_PURGE_CALLS, std.sync.Ordering.Relaxed),
+        remap_calls: std.rt.atomic_load_at<u64>(g + G_STAT_REMAP_CALLS, std.sync.Ordering.Relaxed),
+        decommit_calls: std.rt.atomic_load_at<u64>(g + G_STAT_DECOMMIT_CALLS, std.sync.Ordering.Relaxed),
+        unpurge_calls: std.rt.atomic_load_at<u64>(g + G_STAT_UNPURGE_CALLS, std.sync.Ordering.Relaxed),
+    }
+}

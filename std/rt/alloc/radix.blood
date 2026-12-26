@@ -1,0 +1,162 @@
+/// Full 64-bit, 4-level (`9/9/9/9 + 6`) append-only segment-presence radix tree.
+///
+/// Indexes 42-bit segment keys `base >> 22` (`4 * 9 + 6 + 22 = 64` bits), so
+/// 48-, 52-, 57-, and full 64-bit virtual addresses have zero collisions and
+/// zero ceiling. Every node is 4 KiB (512 x `u64`), carved from an append-only
+/// 16 KiB (or OS-page-sized) slab and never unmapped.
+///
+/// Writers hold `Global.glock`; readers are lock-free via `Acquire` loads.
+/// Always call `radix_set` AFTER `mmap` and `radix_clear` BEFORE `munmap`.
+namespace std.rt.alloc
+
+priv const RADIX_NODE_BYTES: u64 = 4096
+priv const RADIX_SLAB_MIN: u64 = 16_384
+priv const RADIX_IDX_MASK: u64 = 511
+
+@cold
+@overflow(wrap)
+priv fn radix_alloc_node_locked(g: u64) -> u64 {
+    let cur = std.rt.cell_load_at<u64>(g + G_RADIX_SLAB_CUR)
+    let end = std.rt.cell_load_at<u64>(g + G_RADIX_SLAB_END)
+    if cur != 0 && end - cur >= RADIX_NODE_BYTES {
+        std.rt.cell_store_at<u64>(g + G_RADIX_SLAB_CUR, cur + RADIX_NODE_BYTES)
+        return cur
+    }
+    let pg = std.rt.cell_load_at<u64>(g + G_OS_PAGE_SIZE)
+    let slab_len = if pg > RADIX_SLAB_MIN { pg } else { RADIX_SLAB_MIN }
+    let mem = os_alloc_raw(slab_len)
+    if mem == 0 {
+        return 0
+    }
+    stat_add(g, G_STAT_MAPPED, slab_len)
+    stat_add(g, G_STAT_COMMITTED, slab_len)
+    std.rt.cell_store_at<u64>(g + G_RADIX_SLAB_CUR, mem + RADIX_NODE_BYTES)
+    std.rt.cell_store_at<u64>(g + G_RADIX_SLAB_END, mem + slab_len)
+    mem
+}
+
+@cold
+priv fn radix_ensure_child_locked(g: u64, slot: u64) -> u64 {
+    let existing = std.rt.atomic_load_at<u64>(slot, std.sync.Ordering.Relaxed)
+    if existing != 0 {
+        return existing
+    }
+    let node = radix_alloc_node_locked(g)
+    if node == 0 {
+        return 0
+    }
+    // `node` is freshly zero-filled by the OS; publish with Release.
+    std.rt.atomic_store_at<u64>(slot, node, std.sync.Ordering.Release)
+    node
+}
+
+/// Ensures the leaf node for 4 MiB-aligned `base` exists, returning the address
+/// of its `u64` bitmap word (or `0` on OOM). Caller must hold `Global.glock`.
+@cold
+@overflow(wrap)
+priv fn radix_prepare_locked(g: u64, base: u64) -> u64 {
+    let key = base >> SEG_SHIFT
+    let i0 = (key >> 33) & RADIX_IDX_MASK
+    let i1 = (key >> 24) & RADIX_IDX_MASK
+    let i2 = (key >> 15) & RADIX_IDX_MASK
+    let i3 = (key >> 6) & RADIX_IDX_MASK
+    let l0 = radix_ensure_child_locked(g, g + G_RADIX_ROOT)
+    if l0 == 0 { return 0 }
+    let l1 = radix_ensure_child_locked(g, l0 + (i0 << 3))
+    if l1 == 0 { return 0 }
+    let l2 = radix_ensure_child_locked(g, l1 + (i1 << 3))
+    if l2 == 0 { return 0 }
+    let l3 = radix_ensure_child_locked(g, l2 + (i2 << 3))
+    if l3 == 0 { return 0 }
+    l3 + (i3 << 3)
+}
+
+/// Pre-allocates the leaf for `base` (used before `mremap` so post-remap
+/// registration cannot fail). Returns `true` on success.
+@cold
+@overflow(wrap)
+priv fn radix_prepare(g: u64, base: u64) -> bool {
+    if mock_fail_radix() {
+        return false
+    }
+    raw_lock_acquire(g + G_LOCK)
+    let word_addr = radix_prepare_locked(g, base)
+    raw_lock_release(g + G_LOCK)
+    word_addr != 0
+}
+
+/// Sets the presence bit for `base` (allocating missing nodes). Returns `false` on OOM.
+@cold
+@overflow(wrap)
+priv fn radix_set(g: u64, base: u64) -> bool {
+    if mock_fail_radix() {
+        return false
+    }
+    raw_lock_acquire(g + G_LOCK)
+    let word_addr = radix_prepare_locked(g, base)
+    if word_addr != 0 {
+        let bit = 1u64 << ((base >> SEG_SHIFT) & 63)
+        let old = std.rt.atomic_load_at<u64>(word_addr, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u64>(word_addr, old | bit, std.sync.Ordering.Release)
+    }
+    raw_lock_release(g + G_LOCK)
+    word_addr != 0
+}
+
+/// Sets or clears the presence bit for `base` on an already-allocated leaf.
+@inline(never)
+@overflow(wrap)
+priv fn radix_write_prepared(g: u64, base: u64, set: bool) {
+    let key = base >> SEG_SHIFT
+    raw_lock_acquire(g + G_LOCK)
+    let l0 = std.rt.atomic_load_at<u64>(g + G_RADIX_ROOT, std.sync.Ordering.Relaxed)
+    if l0 != 0 {
+        let l1 = std.rt.atomic_load_at<u64>(l0 + (((key >> 33) & RADIX_IDX_MASK) << 3), std.sync.Ordering.Relaxed)
+        if l1 != 0 {
+            let l2 = std.rt.atomic_load_at<u64>(l1 + (((key >> 24) & RADIX_IDX_MASK) << 3), std.sync.Ordering.Relaxed)
+            if l2 != 0 {
+                let l3 = std.rt.atomic_load_at<u64>(l2 + (((key >> 15) & RADIX_IDX_MASK) << 3), std.sync.Ordering.Relaxed)
+                if l3 != 0 {
+                    let word_addr = l3 + (((key >> 6) & RADIX_IDX_MASK) << 3)
+                    let bit = 1u64 << (key & 63)
+                    let old = std.rt.atomic_load_at<u64>(word_addr, std.sync.Ordering.Relaxed)
+                    if set {
+                        std.rt.atomic_store_at<u64>(word_addr, old | bit, std.sync.Ordering.Release)
+                    } else {
+                        std.rt.atomic_store_at<u64>(word_addr, old & bit_not64(bit), std.sync.Ordering.Release)
+                    }
+                }
+            }
+        }
+    }
+    raw_lock_release(g + G_LOCK)
+}
+
+/// Sets the presence bit for `base` whose leaf was already prepared (cannot fail).
+priv fn radix_set_prepared(g: u64, base: u64) {
+    radix_write_prepared(g, base, true)
+}
+
+/// Clears the presence bit for `base` (MUST be called BEFORE `munmap`).
+priv fn radix_clear(g: u64, base: u64) {
+    radix_write_prepared(g, base, false)
+}
+
+/// Lock-free check whether 4 MiB-aligned `base` is a currently registered segment.
+@overflow(wrap)
+priv fn radix_get(g: u64, base: u64) -> bool {
+    if g == 0 {
+        return false
+    }
+    let key = base >> SEG_SHIFT
+    let l0 = std.rt.atomic_load_at<u64>(g + G_RADIX_ROOT, std.sync.Ordering.Acquire)
+    if l0 == 0 { return false }
+    let l1 = std.rt.atomic_load_at<u64>(l0 + (((key >> 33) & RADIX_IDX_MASK) << 3), std.sync.Ordering.Acquire)
+    if l1 == 0 { return false }
+    let l2 = std.rt.atomic_load_at<u64>(l1 + (((key >> 24) & RADIX_IDX_MASK) << 3), std.sync.Ordering.Acquire)
+    if l2 == 0 { return false }
+    let l3 = std.rt.atomic_load_at<u64>(l2 + (((key >> 15) & RADIX_IDX_MASK) << 3), std.sync.Ordering.Acquire)
+    if l3 == 0 { return false }
+    let word = std.rt.atomic_load_at<u64>(l3 + (((key >> 6) & RADIX_IDX_MASK) << 3), std.sync.Ordering.Acquire)
+    (word & (1u64 << (key & 63))) != 0
+}

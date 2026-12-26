@@ -389,8 +389,8 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
     `format_terminal_plain` / `format_terminal_vt` / `search_step` or call
     `decompress_all_scrollback` first.
 - Runtime page release:
-  - Replacing backing fields with zero-capacity buffers routes every buffer with `> 4096` B usable payload (`> 4104` B whole-block, per `BUF_CACHE_CLASS_MAX = 4104` and `BUF_GUARD_BYTES = 8` in `std/rt/mem.blood`) directly to `rt_host_free` via `std/rt/buf.blood`; 32/64 B blocks live in `std/rt/slab.blood` 16 KiB slabs released via `madvise` (`MADV_DONTNEED` / `MADV_FREE_REUSABLE`) / `VirtualAlloc(MEM_RESET)` and chunk `munmap`.
-  - On single-threaded Linux glibc, `tune_glibc_mmap` (`std/rt/buf.blood`) raises `M_MMAP_THRESHOLD` to 32 MiB + 64 KiB and `M_TRIM_THRESHOLD` to 64 MiB + 128 KiB (unless overridden by `MALLOC_MMAP_THRESHOLD_` / `MALLOC_TRIM_THRESHOLD_` / `GLIBC_TUNABLES`), so freed 256 KiB slabs remain on glibc's `brk` heap for reuse until trimmed. `std.rt.trim_heap()` (`std/rt/libc.blood`) stays fenced out of `pkg/*`, while callers can invoke `std.mem.trim_heap()` (`std/mem.blood`) to return freed `brk` pages promptly.
+  - Replacing backing fields with zero-capacity buffers returns buffer memory to `std.rt.alloc` (`std/rt/alloc/`, or the host allocator under `BLOOD_RT_NOCACHE=1`), which releases free 64 KiB slices adaptively via `madvise` (`MADV_DONTNEED` on Linux, `MADV_FREE_REUSABLE` on Darwin) or `VirtualFree(MEM_DECOMMIT)` on Windows and unmaps empty 4 MiB segments past its retention cap.
+  - `std.rt.trim_heap()` (`std/rt/libc.blood`) stays fenced out of `pkg/*`, while callers can invoke `std.mem.trim_heap()` (`std/mem.blood`) to purge retained free slices and flush cached segments promptly.
 
 ## 4. Call-Site Examples
 

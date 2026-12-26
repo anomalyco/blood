@@ -1,0 +1,1149 @@
+/// Narrow OS virtual-memory and process/thread seam for `std.rt.alloc`.
+///
+/// All OS calls are isolated here so a future direct-syscall Linux runtime swaps
+/// only the extern bindings, and tests can attach a deterministic fault-injecting
+/// `OsMock` via `ROOT_ALLOC_OS_MOCK` without affecting fast paths.
+namespace std.rt.alloc
+
+/// Outcome of `os_purge`.
+@derive(Copy, std.Eq, std.Show)
+priv enum PurgeOutcome {
+    /// Pages were discarded and are guaranteed zero-filled on next access (Linux `MADV_DONTNEED`).
+    Zeroed,
+    /// Pages were marked reusable; contents are NOT guaranteed zeroed and `os_unpurge` is required (macOS).
+    Reusable,
+    /// Pages were decommitted and must be recommitted before access (Windows `MEM_DECOMMIT`).
+    Decommitted,
+    /// Purge failed or was refused; page state must stay unchanged.
+    Failed,
+}
+
+/// Outcome of `os_remap_fixed`.
+@derive(Copy, std.Eq, std.Show)
+priv enum RemapOutcome {
+    /// Mapping moved to `dst`; old address is gone.
+    Ok,
+    /// Failed while `dst` remains owned (before kernel `mremap`, or on macOS after
+    /// `mach_vm_remap` when `cur_prot` lacks RW or tail `mprotect` fails, in which case
+    /// `dst[0..min(old_len, new_len))` aliases `old_addr`). Release `dst` via `os_release`
+    /// without writing to it.
+    FailedDstIntact,
+    /// Kernel `mremap(MREMAP_FIXED)` failed; old mapping is intact, but `dst` may
+    /// already have been unmapped (and reused by another thread), so never `munmap` it.
+    FailedDstUnknown,
+}
+
+/// Flags for the test-only `OsMock` descriptor stored at `ROOT_ALLOC_OS_MOCK`.
+priv const MOCK_SIM_REUSABLE_PURGE: u64 = 1
+priv const MOCK_SIM_NO_PARTIAL_RELEASE: u64 = 2
+priv const MOCK_SIM_UNALIGNED_HINT: u64 = 4
+priv const MOCK_SIM_STRICT_OVERCOMMIT: u64 = 8
+priv const MOCK_SIM_FORCE_REMAP_MOVE: u64 = 16
+priv const MOCK_SIM_NO_REMAP: u64 = 32
+priv const MOCK_SIM_DECOMMIT_PURGE: u64 = 64
+priv const MOCK_SIM_REMAP_FAIL_UNMAPPED: u64 = 128
+
+/// Byte offsets inside a 192-byte test-only `OsMock` control block.
+priv const MOCK_SIZE: u64 = 192
+priv const MOCK_FLAGS: u64 = 0
+priv const MOCK_SIM_PAGE_SIZE: u64 = 8
+priv const MOCK_COMMIT_LIMIT: u64 = 16
+priv const MOCK_PURGE_PAUSE_ADDR: u64 = 24
+priv const MOCK_FAIL_MAP: u64 = 32
+priv const MOCK_FAIL_COMMIT: u64 = 36
+priv const MOCK_FAIL_PURGE: u64 = 40
+priv const MOCK_FAIL_UNPURGE: u64 = 44
+priv const MOCK_FAIL_REMAP: u64 = 48
+priv const MOCK_FAIL_DECOMMIT: u64 = 52
+priv const MOCK_FAIL_RADIX: u64 = 56
+priv const MOCK_MAP_COUNT: u64 = 64
+priv const MOCK_RELEASE_COUNT: u64 = 72
+priv const MOCK_COMMIT_COUNT: u64 = 80
+priv const MOCK_DECOMMIT_COUNT: u64 = 88
+priv const MOCK_PURGE_COUNT: u64 = 96
+priv const MOCK_UNPURGE_COUNT: u64 = 104
+priv const MOCK_REMAP_MOVE_COUNT: u64 = 112
+priv const MOCK_COMMITTED_BYTES: u64 = 128
+priv const MOCK_LAST_OVERMAP_BASE: u64 = 136
+priv const MOCK_LAST_OVERMAP_LEN: u64 = 144
+priv const MOCK_LAST_RELEASE_BASE: u64 = 152
+priv const MOCK_LAST_RELEASE_LEN: u64 = 160
+priv const MOCK_PURGE_PAUSE_ONCE: u64 = 168
+
+priv const MADV_DONTNEED_LINUX: i32 = std.rt.MADV_DONTNEED_LINUX
+priv const MADV_FREE_REUSABLE_DARWIN: i32 = std.rt.MADV_FREE_REUSABLE_DARWIN
+priv const MADV_FREE_REUSE_DARWIN: i32 = std.rt.MADV_FREE_REUSE_DARWIN
+priv const VM_FLAGS_FIXED_DARWIN: i32 = 0
+priv const VM_FLAGS_OVERWRITE_DARWIN: i32 = 0x4000
+priv const VM_INHERIT_COPY_DARWIN: u32 = 1
+priv const VM_PROT_RW_DARWIN: i32 = 3
+priv const MREMAP_MAYMOVE: i32 = 1
+priv const MREMAP_FIXED: i32 = 2
+priv const RLIMIT_DATA_LINUX: i32 = 2
+priv const O_RDONLY_CLOEXEC_LINUX: i32 = 0x80000
+
+priv const WIN_MEM_COMMIT: u32 = 0x1000
+priv const WIN_MEM_RESERVE: u32 = 0x2000
+priv const WIN_MEM_DECOMMIT: u32 = 0x4000
+priv const WIN_MEM_RELEASE: u32 = 0x8000
+priv const WIN_PAGE_NOACCESS: u32 = 0x01
+priv const WIN_PAGE_READWRITE: u32 = 0x04
+
+@derive(Copy)
+@repr(C)
+priv struct RLimit {
+    priv cur: u64,
+    priv max: u64,
+}
+
+@derive(Copy)
+@repr(C)
+priv struct SmallReadBuf {
+    priv bytes: [u8; 8],
+}
+
+@derive(Copy)
+@repr(C)
+priv struct ProcPathBuf {
+    priv bytes: [u8; 32],
+}
+
+@derive(Copy)
+@repr(C)
+priv struct WinSysInfo {
+    priv oem_id: u32,
+    priv page_size: u32,
+    priv min_app_addr: u64,
+    priv max_app_addr: u64,
+    priv active_proc_mask: u64,
+    priv num_procs: u32,
+    priv proc_type: u32,
+    priv alloc_gran: u32,
+    priv proc_level: u16,
+    priv proc_rev: u16,
+}
+
+/// Standard byte-fill primitive (already required by LLVM's `llvm.memset` on all
+/// Blood targets; not an allocator call). Replace with `@intrinsic("rt_memset")`
+/// once the compiler exposes it alongside `rt_memcpy`.
+priv shareable extern service AllocMem {
+    fn memset(dst: u64, val: i32, len: u64) -> u64 = "memset"
+}
+
+@inline(always)
+priv fn os_memset(dst: u64, byte: u8, len: u64) {
+    if len != 0 {
+        let _ = provide { AllocMem } { AllocMem.memset(dst, byte.to_i32(), len) }
+    }
+}
+
+@inline(always)
+priv fn os_memzero(dst: u64, len: u64) {
+    os_memset(dst, 0, len)
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service AllocPosixVm {
+    fn mmap(hint: u64, bytes: u64, prot: i32, flags: i32, fd: i32, off: u64) -> u64 = "mmap"
+    fn munmap(addr: u64, bytes: u64) -> i32 = "munmap"
+    fn mprotect(addr: u64, bytes: u64, prot: i32) -> i32 = "mprotect"
+    fn madvise(addr: u64, bytes: u64, advice: i32) -> i32 = "madvise"
+    fn getpagesize() -> i32 = "getpagesize"
+    fn getpid() -> i32 = "getpid"
+    fn pthread_self() -> u64 = "pthread_self"
+    fn pthread_equal(a: u64, b: u64) -> i32 = "pthread_equal"
+    fn pthread_atfork(
+        prepare: Option<std.ffi.CFn<u64>>,
+        parent: Option<std.ffi.CFn<u64>>,
+        child: Option<std.ffi.CFn<u64>>,
+    ) -> i32 = "pthread_atfork"
+}
+
+@target(os: "linux")
+priv shareable extern service AllocLinuxKey {
+    fn key_create(mut key: u32, dtor: std.ffi.CFn<u64>) -> i32 = "pthread_key_create"
+    fn setspecific(key: u32, val: u64) -> i32 = "pthread_setspecific"
+}
+
+@target(os: "macos")
+priv shareable extern service AllocDarwinKey {
+    fn key_create(mut key: u64, dtor: std.ffi.CFn<u64>) -> i32 = "pthread_key_create"
+    fn setspecific(key: u64, val: u64) -> i32 = "pthread_setspecific"
+}
+
+/// Darwin Mach VM bindings. Note: libSystem's exported `_mach_task_self` function
+/// is `task_self_trap` (unlike the C macro reading `mach_task_self_`), so every
+/// call adds +1 `MACH_PORT_RIGHT_SEND` uref and MUST be paired with
+/// `mach_port_deallocate(task, task)`.
+@target(os: "macos")
+priv shareable extern service AllocDarwinVm {
+    fn mach_task_self() -> u32 = "mach_task_self"
+    fn mach_port_deallocate(task: u32, name: u32) -> i32 = "mach_port_deallocate"
+    fn mach_vm_allocate(target: u32, mut address: u64, size: u64, flags: i32) -> i32 = "mach_vm_allocate"
+    fn mach_vm_remap(
+        target_task: u32,
+        mut target_address: u64,
+        size: u64,
+        mask: u64,
+        flags: i32,
+        src_task: u32,
+        src_address: u64,
+        copy: i32,
+        mut cur_protection: i32,
+        mut max_protection: i32,
+        inheritance: u32,
+    ) -> i32 = "mach_vm_remap"
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service AllocPosixSyms {
+    @c_symbol("blood_rt_alloc_atfork_prepare") fn atfork_prepare() -> std.ffi.CFn<u64>
+    @c_symbol("blood_rt_alloc_atfork_parent") fn atfork_parent() -> std.ffi.CFn<u64>
+    @c_symbol("blood_rt_alloc_atfork_child") fn atfork_child() -> std.ffi.CFn<u64>
+    @c_symbol("blood_rt_alloc_tls_dtor") fn tls_dtor() -> std.ffi.CFn<u64>
+}
+
+@target(os: "linux")
+priv shareable extern service AllocLinuxVm {
+    fn mremap(old_addr: u64, old_size: u64, new_size: u64, flags: i32, new_addr: u64) -> u64 = "mremap"
+    fn getrlimit(resource: i32, mut rlim: RLimit) -> i32 = "getrlimit"
+    fn open_ro(mut path: ProcPathBuf, flags: i32) -> i32 = "open"
+    fn read_buf(fd: i32, mut buf: SmallReadBuf, count: u64) -> i64 = "read"
+    fn close_fd(fd: i32) -> i32 = "close"
+}
+
+@target(os: "windows")
+priv shareable extern service AllocWinVm {
+    fn virtual_alloc(addr: u64, size: u64, alloc_type: u32, protect: u32) -> u64 = "VirtualAlloc"
+    fn virtual_free(addr: u64, size: u64, free_type: u32) -> i32 = "VirtualFree"
+    fn get_system_info(mut info: WinSysInfo) = "GetSystemInfo"
+    fn get_current_thread_id() -> u32 = "GetCurrentThreadId"
+}
+
+// ---------------------------------------------------------------------------
+// Mock fault-injection helpers (slow-path only)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn os_mock_ptr() -> u64 {
+    std.rt.atomic_load_at<u64>(root_slot(ROOT_ALLOC_OS_MOCK), std.sync.Ordering.Acquire)
+}
+
+/// Installs (or clears with `0`) the test-only `OsMock` control block pointer.
+priv fn set_os_mock(ptr: u64) {
+    std.rt.atomic_store_at<u64>(root_slot(ROOT_ALLOC_OS_MOCK), ptr, std.sync.Ordering.Release)
+}
+
+@cold
+@overflow(wrap)
+priv fn mock_should_fail(mock: u64, off: u64) -> bool {
+    if mock == 0 {
+        return false
+    }
+    let addr = mock + off
+    loop {
+        let cur = std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Relaxed)
+        if cur == 0 {
+            return false
+        }
+        let (_, ok) = std.rt.atomic_cas_at<u32>(
+            addr, cur, cur - 1, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed,
+        )
+        if ok {
+            return cur == 1
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mock_flags(mock: u64) -> u64 {
+    if mock == 0 {
+        0
+    } else {
+        std.rt.atomic_load_at<u64>(mock + MOCK_FLAGS, std.sync.Ordering.Relaxed)
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn mock_inc(mock: u64, off: u64) {
+    if mock != 0 {
+        let _ = std.rt.atomic_fetch_add_at<u64>(mock + off, 1, std.sync.Ordering.Relaxed)
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn mock_charge_commit(mock: u64, bytes: u64) -> bool {
+    if mock == 0 || bytes == 0 {
+        return true
+    }
+    let limit = std.rt.atomic_load_at<u64>(mock + MOCK_COMMIT_LIMIT, std.sync.Ordering.Relaxed)
+    if limit == 0 {
+        let _ = std.rt.atomic_fetch_add_at<u64>(mock + MOCK_COMMITTED_BYTES, bytes, std.sync.Ordering.Relaxed)
+        return true
+    }
+    loop {
+        let cur = std.rt.atomic_load_at<u64>(mock + MOCK_COMMITTED_BYTES, std.sync.Ordering.Relaxed)
+        if bytes > limit || cur > limit - bytes {
+            return false
+        }
+        let (_, ok) = std.rt.atomic_cas_at<u64>(
+            mock + MOCK_COMMITTED_BYTES, cur, cur + bytes,
+            std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed,
+        )
+        if ok {
+            return true
+        }
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn mock_refund_commit(mock: u64, bytes: u64) {
+    if mock == 0 || bytes == 0 {
+        return
+    }
+    loop {
+        let cur = std.rt.atomic_load_at<u64>(mock + MOCK_COMMITTED_BYTES, std.sync.Ordering.Relaxed)
+        let next = if cur > bytes { cur - bytes } else { 0 }
+        let (_, ok) = std.rt.atomic_cas_at<u64>(
+            mock + MOCK_COMMITTED_BYTES, cur, next,
+            std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed,
+        )
+        if ok {
+            return
+        }
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn mock_fail_radix() -> bool {
+    mock_should_fail(os_mock_ptr(), MOCK_FAIL_RADIX)
+}
+
+// ---------------------------------------------------------------------------
+// Process, thread, and OS-query helpers
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn os_page_size_query() -> u64 {
+    let mock = os_mock_ptr()
+    if mock != 0 {
+        let sp = std.rt.atomic_load_at<u64>(mock + MOCK_SIM_PAGE_SIZE, std.sync.Ordering.Relaxed)
+        if sp >= 4096 && sp <= SLICE_SIZE && is_pow2(sp) {
+            return sp
+        }
+    }
+    if std.os.target_os() == 2 {
+        let info = WinSysInfo {
+            oem_id: 0, page_size: 0, min_app_addr: 0, max_app_addr: 0,
+            active_proc_mask: 0, num_procs: 0, proc_type: 0, alloc_gran: 0,
+            proc_level: 0, proc_rev: 0,
+        }
+        provide { AllocWinVm } { AllocWinVm.get_system_info(mut info) }
+        let pg = info.page_size.to_u64()
+        if pg >= 4096 && pg <= SLICE_SIZE && is_pow2(pg) { pg } else { 4096 }
+    } else if std.os.target_os() < 2 {
+        let got = provide { AllocPosixVm } { AllocPosixVm.getpagesize() }
+        let pg = if got > 0 { got.to_u64() } else { 4096 }
+        if pg >= 4096 && pg <= SLICE_SIZE && is_pow2(pg) { pg } else { 4096 }
+    } else {
+        4096
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn os_probe_strict_overcommit() -> bool {
+    let mock = os_mock_ptr()
+    if (mock_flags(mock) & MOCK_SIM_STRICT_OVERCOMMIT) != 0 {
+        return true
+    }
+    if std.os.target_os() == 2 {
+        return true
+    }
+    if std.os.linux() {
+        let rl = RLimit { cur: std.u64.MAX, max: std.u64.MAX }
+        let rc = provide { AllocLinuxVm } { AllocLinuxVm.getrlimit(RLIMIT_DATA_LINUX, mut rl) }
+        if rc == 0 && rl.cur != std.u64.MAX {
+            return true
+        }
+        // Stack-resident NUL-terminated "/proc/sys/vm/overcommit_memory" (zero heap allocation).
+        let path = ProcPathBuf {
+            bytes: [47, 112, 114, 111, 99, 47, 115, 121, 115, 47, 118, 109, 47, 111, 118, 101, 114, 99, 111, 109, 109, 105, 116, 95, 109, 101, 109, 111, 114, 121, 0, 0],
+        }
+        let fd = provide { AllocLinuxVm } {
+            AllocLinuxVm.open_ro(mut path, O_RDONLY_CLOEXEC_LINUX)
+        }
+        if fd >= 0 {
+            let buf = SmallReadBuf { bytes: [0; 8] }
+            let n = provide { AllocLinuxVm } { AllocLinuxVm.read_buf(fd, mut buf, 4) }
+            let _ = provide { AllocLinuxVm } { AllocLinuxVm.close_fd(fd) }
+            if n > 0 && buf.bytes[0] == '2' {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@inline
+@overflow(wrap)
+priv fn os_pid_29() -> u32 {
+    if std.os.target_os() < 2 {
+        let raw = provide { AllocPosixVm } { AllocPosixVm.getpid() }
+        let masked = raw.to_u32() & PID_MASK
+        if masked == 0 { 1 } else { masked }
+    } else {
+        0
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn os_self_tid() -> u64 {
+    if std.os.target_os() < 2 {
+        provide { AllocPosixVm } { AllocPosixVm.pthread_self() }
+    } else if std.os.target_os() == 2 {
+        provide { AllocWinVm } { AllocWinVm.get_current_thread_id().to_u64() }
+    } else {
+        1
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn os_tid_eq(a: u64, b: u64) -> bool {
+    if std.os.target_os() < 2 {
+        provide { AllocPosixVm } { AllocPosixVm.pthread_equal(a, b) } != 0
+    } else {
+        a == b
+    }
+}
+
+@overflow(wrap)
+priv fn os_register_atfork_hooks() -> bool {
+    if std.os.target_os() >= 2 {
+        return true
+    }
+    // Keep `@c_fn` fork hooks rooted for `close.blood`.
+    if false {
+        atfork_prepare()
+        atfork_parent()
+        atfork_child()
+    }
+    let child_sym = provide { AllocPosixSyms } { AllocPosixSyms.atfork_child() }
+    let rc = if std.os.target_os() == 1 {
+        let prep_sym = provide { AllocPosixSyms } { AllocPosixSyms.atfork_prepare() }
+        let parent_sym = provide { AllocPosixSyms } { AllocPosixSyms.atfork_parent() }
+        provide { AllocPosixVm } {
+            AllocPosixVm.pthread_atfork(.Some(prep_sym), .Some(parent_sym), .Some(child_sym))
+        }
+    } else {
+        provide { AllocPosixVm } {
+            AllocPosixVm.pthread_atfork(.None, .None, .Some(child_sym))
+        }
+    }
+    rc == 0
+}
+
+@overflow(wrap)
+priv fn os_tls_key_create() -> (u64, bool) {
+    // Keep `blood_rt_alloc_tls_dtor` rooted for `close.blood`.
+    if false { tls_dtor(0) }
+    if std.os.linux() {
+        let sym = provide { AllocPosixSyms } { AllocPosixSyms.tls_dtor() }
+        let key: u32 = 0
+        let rc = provide { AllocLinuxKey } { AllocLinuxKey.key_create(mut key, sym) }
+        (key.to_u64(), rc == 0)
+    } else if std.os.target_os() == 1 {
+        let sym = provide { AllocPosixSyms } { AllocPosixSyms.tls_dtor() }
+        let key: u64 = 0
+        let rc = provide { AllocDarwinKey } { AllocDarwinKey.key_create(mut key, sym) }
+        (key, rc == 0)
+    } else {
+        (0, false)
+    }
+}
+
+@overflow(wrap)
+priv fn os_tls_key_set(key: u64, val: u64) {
+    if std.os.linux() {
+        let _ = provide { AllocLinuxKey } { AllocLinuxKey.setspecific(key.to_u32(), val) }
+    } else if std.os.target_os() == 1 {
+        let _ = provide { AllocDarwinKey } { AllocDarwinKey.setspecific(key, val) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Raw VM primitives (no mock checks on `os_map_raw_untracked`)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn posix_mmap(hint: u64, len: u64, prot: i32, flags: i32) -> u64 {
+    let p = provide { AllocPosixVm } {
+        AllocPosixVm.mmap(hint, len, prot, flags, -1, 0)
+    }
+    if p == 0 || p == std.rt.MAP_FAILED { 0 } else { p }
+}
+
+/// Direct unprofiled page-rounded RW allocation (for `Global`, heaps, radix, profiler).
+@overflow(wrap)
+priv fn os_alloc_raw(bytes: u64) -> u64 {
+    if bytes == 0 || bytes > MAX_ALLOC_SIZE {
+        return 0
+    }
+    let mock = os_mock_ptr()
+    if mock_should_fail(mock, MOCK_FAIL_MAP) {
+        return 0
+    }
+    mock_inc(mock, MOCK_MAP_COUNT)
+    if std.os.target_os() == 2 {
+        provide { AllocWinVm } {
+            AllocWinVm.virtual_alloc(0, bytes, WIN_MEM_RESERVE | WIN_MEM_COMMIT, WIN_PAGE_READWRITE)
+        }
+    } else if std.os.target_os() < 2 {
+        posix_mmap(0, bytes, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_PRIVATE | std.rt.MAP_ANON)
+    } else {
+        0
+    }
+}
+
+/// Direct release of a mapping returned by `os_alloc_raw`.
+@overflow(wrap)
+priv fn os_free_raw(addr: u64, bytes: u64) {
+    if addr == 0 || bytes == 0 {
+        return
+    }
+    if std.os.target_os() == 2 {
+        let _ = provide { AllocWinVm } { AllocWinVm.virtual_free(addr, 0, WIN_MEM_RELEASE) }
+    } else if std.os.target_os() < 2 {
+        let _ = provide { AllocPosixVm } { AllocPosixVm.munmap(addr, bytes) }
+    }
+}
+
+/// Reserves (and optionally commits as RW) `len` bytes with `addr % align == 0`
+/// (where `len` is a multiple of `os_page_size` and `align >= os_page_size` is a power of two).
+/// Returns `(aligned_addr, os_base, os_len)` or `(0, 0, 0)` on failure.
+@cold
+@overflow(wrap)
+priv fn os_map_aligned(
+    g: u64,
+    len: u64,
+    align: u64,
+    commit_rw: bool,
+    noreserve: bool,
+    hint: u64,
+) -> (u64, u64, u64) {
+    if len == 0 || !is_pow2(align) || len > MAX_ALLOC_SIZE || align > MAX_ALIGN {
+        return (0, 0, 0)
+    }
+    let mock = os_mock_ptr()
+    if mock_should_fail(mock, MOCK_FAIL_MAP) {
+        return (0, 0, 0)
+    }
+    if commit_rw && !mock_charge_commit(mock, len) {
+        return (0, 0, 0)
+    }
+    let mflags = mock_flags(mock)
+    let no_partial = (mflags & MOCK_SIM_NO_PARTIAL_RELEASE) != 0
+    let skip_hint = (mflags & MOCK_SIM_UNALIGNED_HINT) != 0 || no_partial
+    let mask = align - 1
+
+    if std.os.target_os() == 2 {
+        let atype = if commit_rw { WIN_MEM_RESERVE | WIN_MEM_COMMIT } else { WIN_MEM_RESERVE }
+        let prot = if commit_rw { WIN_PAGE_READWRITE } else { WIN_PAGE_NOACCESS }
+        if !skip_hint && hint != 0 && (hint & mask) == 0 {
+            let p = provide { AllocWinVm } { AllocWinVm.virtual_alloc(hint, len, atype, prot) }
+            if p != 0 && (p & mask) == 0 {
+                mock_inc(mock, MOCK_MAP_COUNT)
+                stat_add(g, G_STAT_MAP_CALLS, 1)
+                return (p, p, len)
+            }
+            if p != 0 {
+                let _ = provide { AllocWinVm } { AllocWinVm.virtual_free(p, 0, WIN_MEM_RELEASE) }
+            }
+        }
+        if len > std.u64.MAX - align {
+            if commit_rw { mock_refund_commit(mock, len) }
+            return (0, 0, 0)
+        }
+        let over = len + align
+        let raw = provide { AllocWinVm } {
+            AllocWinVm.virtual_alloc(0, over, WIN_MEM_RESERVE, WIN_PAGE_NOACCESS)
+        }
+        if raw == 0 {
+            if commit_rw { mock_refund_commit(mock, len) }
+            return (0, 0, 0)
+        }
+        let aligned = align_up_pow2(raw, align)
+        if commit_rw {
+            let c = provide { AllocWinVm } {
+                AllocWinVm.virtual_alloc(aligned, len, WIN_MEM_COMMIT, WIN_PAGE_READWRITE)
+            }
+            if c == 0 {
+                let _ = provide { AllocWinVm } { AllocWinVm.virtual_free(raw, 0, WIN_MEM_RELEASE) }
+                mock_refund_commit(mock, len)
+                return (0, 0, 0)
+            }
+        }
+        mock_inc(mock, MOCK_MAP_COUNT)
+        stat_add(g, G_STAT_MAP_CALLS, 1)
+        return (aligned, raw, over)
+    }
+
+    if std.os.target_os() >= 2 {
+        if commit_rw { mock_refund_commit(mock, len) }
+        return (0, 0, 0)
+    }
+
+    let prot = if commit_rw { std.rt.PROT_READ | std.rt.PROT_WRITE } else { std.rt.PROT_NONE }
+    let base_flags = std.rt.MAP_PRIVATE | std.rt.MAP_ANON
+    let flags = if noreserve || !commit_rw { base_flags | std.rt.MAP_NORESERVE } else { base_flags }
+
+    // Fast 1-syscall path when the aligned hint lands on target.
+    if !skip_hint && hint != 0 && (hint & mask) == 0 {
+        let p = posix_mmap(hint, len, prot, flags)
+        if p != 0 {
+            if (p & mask) == 0 {
+                mock_inc(mock, MOCK_MAP_COUNT)
+                stat_add(g, G_STAT_MAP_CALLS, 1)
+                return (p, p, len)
+            }
+            let _ = provide { AllocPosixVm } { AllocPosixVm.munmap(p, len) }
+            stat_add(g, G_STAT_UNMAP_CALLS, 1)
+        }
+    }
+
+    // Over-map and trim prefix/suffix (or retain full `(raw, over)` when simulating Windows).
+    if len > std.u64.MAX - align {
+        if commit_rw { mock_refund_commit(mock, len) }
+        return (0, 0, 0)
+    }
+    let over = len + align
+    // Defer RW commit when simulating Windows or under strict commit accounting
+    // (`!noreserve`) so over-mapping never transiently charges `len + align`.
+    let defer_commit = commit_rw && (no_partial || !noreserve)
+    let raw = if defer_commit {
+        posix_mmap(0, over, std.rt.PROT_NONE, base_flags | std.rt.MAP_NORESERVE)
+    } else {
+        posix_mmap(0, over, prot, flags)
+    }
+    if raw == 0 {
+        if commit_rw { mock_refund_commit(mock, len) }
+        return (0, 0, 0)
+    }
+    let aligned = align_up_pow2(raw, align)
+    if no_partial {
+        if commit_rw {
+            let rc = provide { AllocPosixVm } {
+                AllocPosixVm.mprotect(aligned, len, std.rt.PROT_READ | std.rt.PROT_WRITE)
+            }
+            if rc != 0 {
+                let _ = provide { AllocPosixVm } { AllocPosixVm.munmap(raw, over) }
+                mock_refund_commit(mock, len)
+                return (0, 0, 0)
+            }
+        }
+        if mock != 0 {
+            std.rt.atomic_store_at<u64>(mock + MOCK_LAST_OVERMAP_BASE, raw, std.sync.Ordering.Relaxed)
+            std.rt.atomic_store_at<u64>(mock + MOCK_LAST_OVERMAP_LEN, over, std.sync.Ordering.Relaxed)
+        }
+        mock_inc(mock, MOCK_MAP_COUNT)
+        stat_add(g, G_STAT_MAP_CALLS, 1)
+        return (aligned, raw, over)
+    }
+    let lead = aligned - raw
+    if lead > 0 {
+        let _ = provide { AllocPosixVm } { AllocPosixVm.munmap(raw, lead) }
+        stat_add(g, G_STAT_UNMAP_CALLS, 1)
+    }
+    let trail = over - lead - len
+    if trail > 0 {
+        let _ = provide { AllocPosixVm } { AllocPosixVm.munmap(aligned + len, trail) }
+        stat_add(g, G_STAT_UNMAP_CALLS, 1)
+    }
+    if defer_commit {
+        let rc = provide { AllocPosixVm } {
+            AllocPosixVm.mprotect(aligned, len, std.rt.PROT_READ | std.rt.PROT_WRITE)
+        }
+        if rc != 0 {
+            let _ = provide { AllocPosixVm } { AllocPosixVm.munmap(aligned, len) }
+            stat_add(g, G_STAT_UNMAP_CALLS, 1)
+            mock_refund_commit(mock, len)
+            return (0, 0, 0)
+        }
+        stat_add(g, G_STAT_COMMIT_CALLS, 1)
+    }
+    mock_inc(mock, MOCK_MAP_COUNT)
+    stat_add(g, G_STAT_MAP_CALLS, 1)
+    (aligned, aligned, len)
+}
+
+/// Reserves a `PROT_NONE` region for a super-aligned huge allocation (`align > SEG_SIZE`)
+/// such that `payload = base + SEG_SIZE` satisfies `payload % align == 0` and
+/// `base % SEG_SIZE == 0`, with total span `[base, base + SEG_SIZE + payload_len)`.
+/// Returns `(base, os_base, os_len)` or `(0, 0, 0)`.
+@cold
+@overflow(wrap)
+priv fn os_reserve_super_aligned(g: u64, payload_len: u64, align: u64) -> (u64, u64, u64) {
+    if payload_len == 0 || !is_pow2(align) || align <= SEG_SIZE || align > MAX_ALIGN {
+        return (0, 0, 0)
+    }
+    if payload_len > MAX_ALLOC_SIZE {
+        return (0, 0, 0)
+    }
+    let mock = os_mock_ptr()
+    if mock_should_fail(mock, MOCK_FAIL_MAP) {
+        return (0, 0, 0)
+    }
+    let total = SEG_SIZE + payload_len
+    let over = total + align
+    let no_partial = (mock_flags(mock) & MOCK_SIM_NO_PARTIAL_RELEASE) != 0
+    if std.os.target_os() == 2 {
+        let raw = provide { AllocWinVm } {
+            AllocWinVm.virtual_alloc(0, over, WIN_MEM_RESERVE, WIN_PAGE_NOACCESS)
+        }
+        if raw == 0 {
+            return (0, 0, 0)
+        }
+        let payload = align_up_pow2(raw + SEG_SIZE, align)
+        let base = payload - SEG_SIZE
+        mock_inc(mock, MOCK_MAP_COUNT)
+        stat_add(g, G_STAT_MAP_CALLS, 1)
+        return (base, raw, over)
+    }
+    if std.os.target_os() >= 2 {
+        return (0, 0, 0)
+    }
+    let raw = posix_mmap(
+        0, over, std.rt.PROT_NONE,
+        std.rt.MAP_PRIVATE | std.rt.MAP_ANON | std.rt.MAP_NORESERVE,
+    )
+    if raw == 0 {
+        return (0, 0, 0)
+    }
+    let payload = align_up_pow2(raw + SEG_SIZE, align)
+    let base = payload - SEG_SIZE
+    if no_partial {
+        if mock != 0 {
+            std.rt.atomic_store_at<u64>(mock + MOCK_LAST_OVERMAP_BASE, raw, std.sync.Ordering.Relaxed)
+            std.rt.atomic_store_at<u64>(mock + MOCK_LAST_OVERMAP_LEN, over, std.sync.Ordering.Relaxed)
+        }
+        mock_inc(mock, MOCK_MAP_COUNT)
+        stat_add(g, G_STAT_MAP_CALLS, 1)
+        return (base, raw, over)
+    }
+    let lead = base - raw
+    if lead > 0 {
+        let _ = provide { AllocPosixVm } { AllocPosixVm.munmap(raw, lead) }
+        stat_add(g, G_STAT_UNMAP_CALLS, 1)
+    }
+    let trail = over - lead - total
+    if trail > 0 {
+        let _ = provide { AllocPosixVm } { AllocPosixVm.munmap(base + total, trail) }
+        stat_add(g, G_STAT_UNMAP_CALLS, 1)
+    }
+    mock_inc(mock, MOCK_MAP_COUNT)
+    stat_add(g, G_STAT_MAP_CALLS, 1)
+    (base, base, total)
+}
+
+/// Releases an entire OS reservation using its original `(os_base, os_len)`.
+@cold
+@overflow(wrap)
+priv fn os_release(g: u64, os_base: u64, os_len: u64, committed_bytes: u64) {
+    if os_base == 0 || os_len == 0 {
+        return
+    }
+    let mock = os_mock_ptr()
+    if mock != 0 {
+        std.rt.atomic_store_at<u64>(mock + MOCK_LAST_RELEASE_BASE, os_base, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u64>(mock + MOCK_LAST_RELEASE_LEN, os_len, std.sync.Ordering.Relaxed)
+        mock_inc(mock, MOCK_RELEASE_COUNT)
+        mock_refund_commit(mock, committed_bytes)
+    }
+    if std.os.target_os() == 2 {
+        let _ = provide { AllocWinVm } { AllocWinVm.virtual_free(os_base, 0, WIN_MEM_RELEASE) }
+    } else if std.os.target_os() < 2 {
+        let _ = provide { AllocPosixVm } { AllocPosixVm.munmap(os_base, os_len) }
+    }
+    stat_add(g, G_STAT_UNMAP_CALLS, 1)
+}
+
+/// Commits `[addr, addr + len)` as readable/writable.
+@cold
+@overflow(wrap)
+priv fn os_commit(g: u64, addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return true
+    }
+    let mock = os_mock_ptr()
+    if mock_should_fail(mock, MOCK_FAIL_COMMIT) {
+        return false
+    }
+    if !mock_charge_commit(mock, len) {
+        return false
+    }
+    let ok = if std.os.target_os() == 2 {
+        provide { AllocWinVm } {
+            AllocWinVm.virtual_alloc(addr, len, WIN_MEM_COMMIT, WIN_PAGE_READWRITE)
+        } != 0
+    } else if std.os.target_os() < 2 {
+        provide { AllocPosixVm } {
+            AllocPosixVm.mprotect(addr, len, std.rt.PROT_READ | std.rt.PROT_WRITE)
+        } == 0
+    } else {
+        false
+    }
+    if ok {
+        mock_inc(mock, MOCK_COMMIT_COUNT)
+        stat_add(g, G_STAT_COMMIT_CALLS, 1)
+    } else {
+        mock_refund_commit(mock, len)
+    }
+    ok
+}
+
+/// Decommits `[addr, addr + len)`, dropping both residency and commit charge.
+/// On POSIX uses `mmap(MAP_FIXED, PROT_NONE | MAP_NORESERVE)` (never `mprotect(PROT_NONE)` alone).
+@cold
+@overflow(wrap)
+priv fn os_decommit(g: u64, addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return true
+    }
+    let mock = os_mock_ptr()
+    if mock_should_fail(mock, MOCK_FAIL_DECOMMIT) {
+        return false
+    }
+    let ok = if std.os.target_os() == 2 {
+        provide { AllocWinVm } { AllocWinVm.virtual_free(addr, len, WIN_MEM_DECOMMIT) } != 0
+    } else if std.os.target_os() < 2 {
+        let p = posix_mmap(
+            addr, len, std.rt.PROT_NONE,
+            std.rt.MAP_PRIVATE | std.rt.MAP_ANON | std.rt.MAP_FIXED | std.rt.MAP_NORESERVE,
+        )
+        p == addr
+    } else {
+        false
+    }
+    if ok {
+        mock_inc(mock, MOCK_DECOMMIT_COUNT)
+        mock_refund_commit(mock, len)
+        stat_add(g, G_STAT_DECOMMIT_CALLS, 1)
+    }
+    ok
+}
+
+/// Returns physical pages in `[addr, addr + len)` to the OS while keeping the VMA.
+@cold
+@overflow(wrap)
+priv fn os_purge(g: u64, addr: u64, len: u64) -> PurgeOutcome {
+    if len == 0 {
+        return .Failed
+    }
+    let mock = os_mock_ptr()
+    if mock != 0 {
+        let pause_at = std.rt.atomic_load_at<u64>(mock + MOCK_PURGE_PAUSE_ADDR, std.sync.Ordering.Acquire)
+        if pause_at != 0 {
+            let (_, armed) = std.rt.atomic_cas_at<u32>(
+                mock + MOCK_PURGE_PAUSE_ONCE, 1, 0,
+                std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed,
+            )
+            if armed {
+                std.rt.atomic_store_at<u32>(pause_at, 1, std.sync.Ordering.Release)
+                std.rt.wake_all_u32_raw(pause_at)
+                while std.rt.atomic_load_at<u32>(pause_at, std.sync.Ordering.Acquire) == 1 {
+                    std.rt.park_u32_raw(pause_at, 1)
+                }
+            }
+        }
+        if mock_should_fail(mock, MOCK_FAIL_PURGE) {
+            return .Failed
+        }
+        let mf = mock_flags(mock)
+        if (mf & MOCK_SIM_REUSABLE_PURGE) != 0 {
+            // Deliberately poison with non-zero bytes to catch any false zero-init assumption.
+            fill_bytes(addr, len, 0xA5)
+            mock_inc(mock, MOCK_PURGE_COUNT)
+            stat_add(g, G_STAT_PURGE_CALLS, 1)
+            return .Reusable
+        }
+        if (mf & MOCK_SIM_DECOMMIT_PURGE) != 0 {
+            if os_decommit(g, addr, len) {
+                mock_inc(mock, MOCK_PURGE_COUNT)
+                return .Decommitted
+            }
+            return .Failed
+        }
+    }
+    if std.os.target_os() == 2 {
+        if os_decommit(g, addr, len) { .Decommitted } else { .Failed }
+    } else if std.os.linux() {
+        let rc = provide { AllocPosixVm } { AllocPosixVm.madvise(addr, len, MADV_DONTNEED_LINUX) }
+        if rc == 0 {
+            mock_inc(mock, MOCK_PURGE_COUNT)
+            stat_add(g, G_STAT_PURGE_CALLS, 1)
+            .Zeroed
+        } else {
+            .Failed
+        }
+    } else if std.os.target_os() == 1 {
+        let rc = provide { AllocPosixVm } { AllocPosixVm.madvise(addr, len, MADV_FREE_REUSABLE_DARWIN) }
+        if rc == 0 {
+            mock_inc(mock, MOCK_PURGE_COUNT)
+            stat_add(g, G_STAT_PURGE_CALLS, 1)
+            .Reusable
+        } else {
+            .Failed
+        }
+    } else {
+        .Failed
+    }
+}
+
+/// Marks a previously `PurgeOutcome.Reusable` range active again before reuse.
+@cold
+@overflow(wrap)
+priv fn os_unpurge(g: u64, addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return true
+    }
+    let mock = os_mock_ptr()
+    if mock_should_fail(mock, MOCK_FAIL_UNPURGE) {
+        return false
+    }
+    if (mock_flags(mock) & MOCK_SIM_REUSABLE_PURGE) != 0 {
+        mock_inc(mock, MOCK_UNPURGE_COUNT)
+        stat_add(g, G_STAT_UNPURGE_CALLS, 1)
+        return true
+    }
+    if std.os.target_os() == 1 {
+        let rc = provide { AllocPosixVm } { AllocPosixVm.madvise(addr, len, MADV_FREE_REUSE_DARWIN) }
+        if rc == 0 {
+            mock_inc(mock, MOCK_UNPURGE_COUNT)
+            stat_add(g, G_STAT_UNPURGE_CALLS, 1)
+            true
+        } else {
+            false
+        }
+    } else {
+        true
+    }
+}
+
+/// Attempts an in-place (non-moving) resize of a single-VMA huge mapping:
+/// Linux `mremap`, or macOS `mach_vm_allocate(VM_FLAGS_FIXED)` (non-clobbering
+/// tail extend) / `munmap` (tail shrink).
+@cold
+@overflow(wrap)
+priv fn os_remap_inplace(g: u64, addr: u64, old_len: u64, new_len: u64) -> bool {
+    if std.os.target_os() >= 2 {
+        return false
+    }
+    let mock = os_mock_ptr()
+    let mf = mock_flags(mock)
+    if (mf & (MOCK_SIM_FORCE_REMAP_MOVE | MOCK_SIM_NO_REMAP | MOCK_SIM_NO_PARTIAL_RELEASE)) != 0 {
+        return false
+    }
+    if std.os.target_os() == 1 && mock != 0 {
+        let rpg = provide { AllocPosixVm } { AllocPosixVm.getpagesize() }.to_u64()
+        if ((addr | old_len | new_len) & (rpg - 1)) != 0 {
+            return false
+        }
+    }
+    if mock_should_fail(mock, MOCK_FAIL_REMAP) {
+        return false
+    }
+    let grow = if new_len > old_len { new_len - old_len } else { 0 }
+    if grow > 0 && !mock_charge_commit(mock, grow) {
+        return false
+    }
+    let ok = if std.os.linux() {
+        provide { AllocLinuxVm } {
+            AllocLinuxVm.mremap(addr, old_len, new_len, 0, 0)
+        } == addr
+    } else if grow > 0 {
+        let want = addr + old_len
+        let tail = want
+        let kr = provide { AllocDarwinVm } {
+            let task = AllocDarwinVm.mach_task_self()
+            if task == 0 {
+                -1
+            } else {
+                let r = AllocDarwinVm.mach_vm_allocate(task, mut tail, grow, VM_FLAGS_FIXED_DARWIN)
+                let _ = AllocDarwinVm.mach_port_deallocate(task, task)
+                r
+            }
+        }
+        if kr == 0 && tail != want {
+            let _ = provide { AllocPosixVm } { AllocPosixVm.munmap(tail, grow) }
+            false
+        } else {
+            kr == 0
+        }
+    } else if old_len > new_len {
+        provide { AllocPosixVm } {
+            AllocPosixVm.munmap(addr + new_len, old_len - new_len)
+        } == 0
+    } else {
+        true
+    }
+    if ok {
+        if old_len > new_len {
+            mock_refund_commit(mock, old_len - new_len)
+        }
+        stat_add(g, G_STAT_REMAP_CALLS, 1)
+        true
+    } else {
+        if grow > 0 {
+            mock_refund_commit(mock, grow)
+        }
+        false
+    }
+}
+
+/// Attempts a moving zero-copy remap into a caller-reserved 4 MiB-aligned
+/// `PROT_NONE` `dst` of size `new_len`: Linux `mremap(MREMAP_MAYMOVE | MREMAP_FIXED)`,
+/// or macOS `mach_vm_remap(VM_FLAGS_OVERWRITE, copy = 0, VM_INHERIT_COPY)` +
+/// `mprotect` (zero-filled tail) + `munmap(old_addr)`. On `.FailedDstIntact`,
+/// `dst[0..min(old_len, new_len))` may alias `old_addr` on macOS, so the caller
+/// MUST release `dst` via `os_release` without writing to it.
+@cold
+@overflow(wrap)
+priv fn os_remap_fixed(g: u64, old_addr: u64, old_len: u64, new_len: u64, dst: u64) -> RemapOutcome {
+    if std.os.target_os() >= 2 {
+        return .FailedDstIntact
+    }
+    let mock = os_mock_ptr()
+    let mf = mock_flags(mock)
+    if (mf & (MOCK_SIM_NO_REMAP | MOCK_SIM_NO_PARTIAL_RELEASE)) != 0 {
+        return .FailedDstIntact
+    }
+    if std.os.target_os() == 1 && mock != 0 {
+        let rpg = provide { AllocPosixVm } { AllocPosixVm.getpagesize() }.to_u64()
+        if ((old_addr | old_len | new_len | dst) & (rpg - 1)) != 0 {
+            return .FailedDstIntact
+        }
+    }
+    if mock_should_fail(mock, MOCK_FAIL_REMAP) {
+        if (mf & MOCK_SIM_REMAP_FAIL_UNMAPPED) != 0 {
+            // Simulate kernel overwrite-remap unmapping `dst` before failing with ENOMEM.
+            let _ = provide { AllocPosixVm } { AllocPosixVm.munmap(dst, new_len) }
+            return .FailedDstUnknown
+        }
+        return .FailedDstIntact
+    }
+    let grow = if new_len > old_len { new_len - old_len } else { 0 }
+    if grow > 0 && !mock_charge_commit(mock, grow) {
+        return .FailedDstIntact
+    }
+    if std.os.linux() {
+        let got = provide { AllocLinuxVm } {
+            AllocLinuxVm.mremap(old_addr, old_len, new_len, MREMAP_MAYMOVE | MREMAP_FIXED, dst)
+        }
+        if got == dst {
+            if old_len > new_len {
+                mock_refund_commit(mock, old_len - new_len)
+            }
+            mock_inc(mock, MOCK_REMAP_MOVE_COUNT)
+            stat_add(g, G_STAT_REMAP_CALLS, 1)
+            .Ok
+        } else {
+            if grow > 0 {
+                mock_refund_commit(mock, grow)
+            }
+            // Linux `mremap(MREMAP_FIXED)` may unmap `[dst, dst + new_len)` before failing.
+            .FailedDstUnknown
+        }
+    } else {
+        // Remap before committing the tail so a failed `mach_vm_remap` never leaves
+        // a leaked RW tail (only zero-commit `PROT_NONE` VA, matching Linux).
+        let copy_len = if old_len < new_len { old_len } else { new_len }
+        let target = dst
+        let cur_p: i32 = 0
+        let max_p: i32 = 0
+        let task = provide { AllocDarwinVm } { AllocDarwinVm.mach_task_self() }
+        if task == 0 {
+            if grow > 0 {
+                mock_refund_commit(mock, grow)
+            }
+            return .FailedDstIntact
+        }
+        let kr = provide { AllocDarwinVm } {
+            let r = AllocDarwinVm.mach_vm_remap(
+                task, mut target, copy_len, 0,
+                VM_FLAGS_FIXED_DARWIN | VM_FLAGS_OVERWRITE_DARWIN,
+                task, old_addr, 0, mut cur_p, mut max_p, VM_INHERIT_COPY_DARWIN,
+            )
+            let _ = AllocDarwinVm.mach_port_deallocate(task, task)
+            r
+        }
+        if kr != 0 || target != dst {
+            if grow > 0 {
+                mock_refund_commit(mock, grow)
+            }
+            // On `kr != 0`, `VM_FLAGS_OVERWRITE` may have removed `[dst, dst + copy_len)`.
+            .FailedDstUnknown
+        } else {
+            let rw_ok = (cur_p & VM_PROT_RW_DARWIN) == VM_PROT_RW_DARWIN
+            let tail_ok = if !rw_ok {
+                false
+            } else if grow > 0 {
+                provide { AllocPosixVm } {
+                    AllocPosixVm.mprotect(dst + old_len, grow, std.rt.PROT_READ | std.rt.PROT_WRITE)
+                } == 0
+            } else {
+                true
+            }
+            if rw_ok && tail_ok {
+                let _ = provide { AllocPosixVm } { AllocPosixVm.munmap(old_addr, old_len) }
+                if old_len > new_len {
+                    mock_refund_commit(mock, old_len - new_len)
+                }
+                mock_inc(mock, MOCK_REMAP_MOVE_COUNT)
+                stat_add(g, G_STAT_REMAP_CALLS, 1)
+                .Ok
+            } else {
+                if grow > 0 {
+                    mock_refund_commit(mock, grow)
+                }
+                // `dst[0..copy_len)` aliases `old_addr`; caller releases `dst` without writing to it.
+                .FailedDstIntact
+            }
+        }
+    }
+}
+
+/// Reports whether `os_purge` uses reusable (non-zeroing) semantics on this host/mock.
+@inline
+@overflow(wrap)
+priv fn os_purge_is_reusable() -> bool {
+    let mf = mock_flags(os_mock_ptr())
+    if (mf & MOCK_SIM_REUSABLE_PURGE) != 0 {
+        return true
+    }
+    if (mf & MOCK_SIM_DECOMMIT_PURGE) != 0 {
+        return false
+    }
+    std.os.target_os() == 1
+}
+
+/// Reports whether `os_purge` decommits pages (Windows or simulated decommit).
+@inline
+@overflow(wrap)
+priv fn os_purge_is_decommit() -> bool {
+    let mf = mock_flags(os_mock_ptr())
+    if (mf & MOCK_SIM_REUSABLE_PURGE) != 0 {
+        return false
+    }
+    if (mf & MOCK_SIM_DECOMMIT_PURGE) != 0 {
+        return true
+    }
+    std.os.target_os() == 2
+}
