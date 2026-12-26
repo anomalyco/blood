@@ -1,4 +1,5 @@
-/// Process-wide async-signal-safe `SIGTERM` latch for `blood run` (`compiler/drive/cli/run.blood`).
+/// Process-wide async-signal-safe `SIGTERM` latch for `blood run` (`compiler/drive/cli/run.blood`)
+/// and `std.sys` batch windows (`std/sys/process.blood`).
 ///
 /// Installed via `sigaction(2)` rather than Linux `signalfd` so a process-directed `SIGTERM`
 /// delivered to an idle runtime worker thread left over from compilation is latched instead of
@@ -42,6 +43,14 @@ pub fn run_sigterm_take() -> bool {
         0u32,
         std.sync.Ordering.AcqRel,
     ) != 0u32
+}
+
+/// Returns whether `SIGTERM` is currently latched without clearing it.
+priv fn std.run_sigterm_pending() -> bool {
+    std.rt.atomic_load_at<u32>(
+        rt_root_addr<RtRoot>() + ROOT_RUN_SIG_PENDING,
+        .Acquire,
+    ) != 0
 }
 
 /// Saved POSIX `sigaction(2)` disposition (160 B; intentionally not `Copy`).
@@ -101,26 +110,127 @@ pub fn std.rt.sigaction_restore(sig: i32, saved: std.rt.SavedSigaction) needs { 
     }
 }
 
-/// Clears any stale latch and installs `blood_run_on_signal` (with `SA_RESTART`) for `SIGTERM`
-/// unless the current disposition is `SIG_IGN`. `execve` resets the caught handler back to
-/// `SIG_DFL` in spawned children while leaving inherited `SIG_IGN` intact.
+priv fn term_latch_count_get(tbl: u64) -> u32 {
+    std.rt.atomic_load_at<u32>(tbl + SIG_TBL_TERM_LATCH_COUNT, .Relaxed)
+}
+
+priv fn term_latch_count_set(tbl: u64, val: u32) {
+    std.rt.atomic_store_at<u32>(tbl + SIG_TBL_TERM_LATCH_COUNT, val, .Relaxed)
+}
+
+/// Clears any stale latch (when no batch window owns it) and installs `blood_run_on_signal` (with
+/// `SA_RESTART`) for `SIGTERM` unless the current disposition is `SIG_IGN`. `execve` resets the
+/// caught handler back to `SIG_DFL` in spawned children while leaving inherited `SIG_IGN` intact.
 pub fn std.rt.run_sigterm_install() -> Option<std.rt.SavedSigaction> needs { std.sys.ProcSys } {
-    let _ = std.rt.run_sigterm_take()
+    if std.os.target() is .Windows | .Wasm {
+        let _ = std.rt.run_sigterm_take()
+        return .None
+    }
+    let tbl = sig_table_get()
+    sig_table_lock(tbl)
+    defer sig_table_unlock(tbl)
+    if term_latch_count_get(tbl) == 0 {
+        let _ = std.rt.run_sigterm_take()
+    }
     let .Some(cur) = std.rt.sigaction_handler(std.os.SIGTERM) else { return .None }
     if cur == std.os.SIG_IGN { return .None }
     let addr = run_sigterm_handler_addr()
-    if addr == 0u64 { return .None }
+    if addr == 0 { return .None }
     std.rt.sigaction_swap(std.os.SIGTERM, addr, std.rt.TH_SA_RESTART)
 }
 
 /// Restores `saved` for `SIGTERM` when `blood_run_on_signal` is still installed (a no-op on
-/// `None` or if another handler replaced it), then clears any late latched `SIGTERM`.
+/// `None` or if another handler replaced it), then clears any late latched `SIGTERM` when no batch
+/// window owns the latch.
 pub fn std.rt.run_sigterm_restore(saved: Option<std.rt.SavedSigaction>) needs { std.sys.ProcSys } {
+    if std.os.target() is .Windows | .Wasm {
+        let _ = std.rt.run_sigterm_take()
+        return
+    }
+    let tbl = sig_table_get()
+    sig_table_lock(tbl)
+    defer sig_table_unlock(tbl)
     if saved is .Some(prev) {
         let addr = run_sigterm_handler_addr()
-        if addr != 0u64 && std.rt.sigaction_handler(std.os.SIGTERM) is .Some(cur) && cur == addr {
+        if addr != 0 && std.rt.sigaction_handler(std.os.SIGTERM) is .Some(cur) && cur == addr {
             std.rt.sigaction_restore(std.os.SIGTERM, prev)
         }
     }
+    if term_latch_count_get(tbl) == 0 {
+        let _ = std.rt.run_sigterm_take()
+    }
+}
+
+/// Ownership of a batch window's `SIGTERM` latch registration from [[std.run_sigterm_hold_default]].
+@derive(Copy)
+priv enum std.SigtermHold {
+    None,
+    Observe,
+    Owned,
+}
+
+/// Refcounts and installs `blood_run_on_signal` under `SIG_TBL_LOCK` (without invoking
+/// `WatchedSpawn.hold`, which can flush deferred Linux unblocks after `hold_signals`) only when
+/// `SIGTERM` is at `SIG_DFL`, leaving `SIG_IGN`, Darwin `SignalWatcher`, and custom handlers
+/// intact. Returns `.Owned` for callers counted in `SIG_TBL_TERM_LATCH_COUNT`, `.Observe` when an
+/// external caller (such as `run_sigterm_install`) already holds the latch installed (or on
+/// counter saturation), and `.None` otherwise.
+priv fn std.run_sigterm_hold_default() -> std.SigtermHold needs { std.sys.ProcSys } {
+    let addr = run_sigterm_handler_addr()
+    if addr == 0 { return .None }
+    let tbl = sig_table_get()
+    sig_table_lock(tbl)
+    defer sig_table_unlock(tbl)
+    let count = term_latch_count_get(tbl)
+    if count > 0 {
+        if count == std.u32.MAX { return .Observe }
+        term_latch_count_set(tbl, count + 1)
+        return .Owned
+    }
+    let .Some(cur) = std.rt.sigaction_handler(std.os.SIGTERM) else { return .None }
+    if cur == addr { return .Observe }
+    if cur != std.os.SIG_DFL { return .None }
     let _ = std.rt.run_sigterm_take()
+    if std.rt.sigaction_swap(std.os.SIGTERM, addr, std.rt.TH_SA_RESTART) is .None {
+        return .None
+    }
+    term_latch_count_set(tbl, 1)
+    .Owned
+}
+
+/// Drops one `.Owned` batch `SIGTERM` latch hold under `SIG_TBL_LOCK`. While other batch owners
+/// remain, leaves both the handler and any latched `SIGTERM` intact and returns `false` so every
+/// active window can abort its children. On `1 -> 0`, restores `SIG_DFL` (or rewrites a Darwin
+/// `SignalWatcher`'s saved `blood_run_on_signal` slot back to `SIG_DFL` so closing the watcher
+/// cannot resurrect an unowned latch) before draining and returning the latch.
+priv fn std.run_sigterm_release_take(hold: std.SigtermHold) -> bool needs { std.sys.ProcSys } {
+    if !(hold is .Owned) { return false }
+    let tbl = sig_table_get()
+    sig_table_lock(tbl)
+    defer sig_table_unlock(tbl)
+    let count = term_latch_count_get(tbl)
+    if count == 0 { return false }
+    let next = count - 1
+    term_latch_count_set(tbl, next)
+    if next > 0 { return false }
+    let addr = run_sigterm_handler_addr()
+    if addr != 0 {
+        if std.rt.sigaction_handler(std.os.SIGTERM) is .Some(cur) && cur == addr {
+            let _ = std.rt.sigaction_swap(std.os.SIGTERM, std.os.SIG_DFL, 0)
+        } else if std.os.target() is .MacOs {
+            for i in 0..WATCHED_BITS {
+                if std.sys.WATCHED_SIGNALS[i] is .Term
+                    && sig_count_get(tbl, i) > 0
+                    && sig_saved_darwin_get(tbl, i).handler == addr
+                {
+                    sig_saved_darwin_set(
+                        tbl,
+                        i,
+                        std.os.DarwinSigaction { handler: std.os.SIG_DFL, mask: 0, flags: 0 },
+                    )
+                }
+            }
+        }
+    }
+    std.rt.run_sigterm_take()
 }

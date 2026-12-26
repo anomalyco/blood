@@ -2,10 +2,11 @@
 /// link-time reference to `posix_spawn_file_actions_addchdir_np` (added in glibc 2.29).
 ///
 /// On Linux, `std.sys.actions_dir` looks up `posix_spawn_file_actions_addchdir_np` through
-/// `dlsym(RTLD_DEFAULT, ...)` and returns `ENOSYS` when absent. `spawn_child` stays on the
-/// `posix_spawnp` fast path whenever the symbol exists (glibc 2.29+ and dynamic musl 1.2.4+) or
-/// `cmd.cwd` is empty, and falls back to `linux_prepare_fork_fds` + `linux_fork_exec_prepared`
-/// otherwise. The child branch (`linux_fork_child_exec`) runs strictly async-signal-safe calls
+/// `dlsym(RTLD_DEFAULT, ...)` and returns `ENOSYS` when absent. `spawn_child` uses
+/// `linux_prepare_fork_fds` + `linux_fork_exec_prepared` when `cmd.cwd` is set without
+/// `addchdir_np`, and for synchronous grouped children (`SpawnGroup.OwnGroup` and
+/// `SpawnGroup.Masked`) so they arm `PR_SET_PDEATHSIG(SIGKILL)` before `execve`; other spawns stay
+/// on `posix_spawnp`. The child branch (`linux_fork_child_exec`) runs strictly async-signal-safe calls
 /// over buffers and pointer tables built before `fork`, reporting `errno` back through a
 /// close-on-exec status pipe.
 namespace std;
@@ -61,6 +62,7 @@ priv struct ForkChildPlan {
     search_path: bool,
     setsid: bool,
     setpgid: bool,
+    priv pdeath_parent: i32,
     sigdef_bits: u64,
     final_mask: std.sys.SigSet,
 }
@@ -106,10 +108,15 @@ priv shareable extern service LinuxForkSys {
     fn read(fd: i32, buf: ForkPtr, count: u64) -> i64 = "read";
     fn waitpid(pid: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 = "waitpid";
     fn kill(pid: i32, sig: i32) -> i32 = "kill";
+    fn getpid() -> i32 = "getpid"
+    fn getppid() -> i32 = "getppid"
+    fn prctl(option: i32, ...arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32 = "prctl"
     fn errno_location() -> Option<ForkPtr> = "__errno_location";
     fn exit_now(code: i32) = "_exit";
 }
 
+// Linux `prctl(2)` option requesting a signal when the spawning parent thread dies.
+priv const LINUX_PR_SET_PDEATHSIG: i32 = 1
 // Linux-specific errno constants used to match glibc `execvpe` PATH fallback semantics.
 priv const LINUX_ENODEV: i32 = 19i32;
 priv const LINUX_ESTALE: i32 = 116i32;
@@ -274,6 +281,15 @@ priv fn fork_wire_fd(src: i32, dst: i32) -> i32 needs { LinuxForkSys } {
 priv fn linux_fork_child_exec(plan: ForkChildPlan) needs { LinuxForkSys } {
     if !(std.os.target() is .Linux) { return }
     let _ = LinuxForkSys.close(plan.err_read);
+    // Request `SIGKILL` on the direct child if the spawning thread dies (best-effort if a seccomp
+    // filter rejects `prctl`), then re-check `getppid()` to close the fork-to-prctl process-death
+    // race before touching descriptors or running `execve`.
+    if plan.pdeath_parent > 0 {
+        let _ = LinuxForkSys.prctl(LINUX_PR_SET_PDEATHSIG, std.sys.SIGKILL.to_u64(), 0, 0, 0)
+        if LinuxForkSys.getppid() != plan.pdeath_parent {
+            LinuxForkSys.exit_now(126)
+        }
+    }
     let r0: i32 = fork_wire_fd(plan.in_fd, 0i32);
     if r0 != 0i32 { fork_send_errno(plan.err_write, r0); LinuxForkSys.exit_now(127i32) }
     let r1: i32 = fork_wire_fd(plan.out_fd, 1i32);
@@ -281,7 +297,7 @@ priv fn linux_fork_child_exec(plan: ForkChildPlan) needs { LinuxForkSys } {
     let err_src: i32 = if plan.err_fd == -2i32 { 1i32 } else { plan.err_fd };
     let r2: i32 = fork_wire_fd(err_src, 2i32);
     if r2 != 0i32 { fork_send_errno(plan.err_write, r2); LinuxForkSys.exit_now(127i32) }
-    if LinuxForkSys.chdir(ForkPtr { addr: plan.cwd_addr }) < 0i32 {
+    if plan.cwd_addr != 0 && LinuxForkSys.chdir(ForkPtr { addr: plan.cwd_addr }) < 0 {
         fork_send_errno(plan.err_write, fork_raw_errno(std.os.ENOENT));
         LinuxForkSys.exit_now(127i32);
     }
@@ -547,8 +563,9 @@ priv fn linux_fork_exec_prepared(
     envp: Vec<str>,
 ) -> i32 needs { std.os.Libc, std.sys.ProcSys } {
     if !(std.os.target() is .Linux) { return std.os.ENOSYS }
-    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cmd.cwd.len + 1u64);
-    let cwd_off: u64 = fork_push_cstr(mut buf, cmd.cwd);
+    let has_cwd = cmd.cwd.len() > 0
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cmd.cwd.len() + 1)
+    let cwd_off: u64 = if has_cwd { fork_push_cstr(mut buf, cmd.cwd) } else { 0 }
     let argv_offs: Vec<u64> = Vec.with_capacity(argv.len());
     for i in 0u64..argv.len() {
         argv_offs.push(fork_push_cstr(mut buf, argv[i]));
@@ -590,7 +607,7 @@ priv fn linux_fork_exec_prepared(
         in_fd: fds.in_fd,
         out_fd: fds.out_fd,
         err_fd: fds.err_fd,
-        cwd_addr: base + cwd_off,
+        cwd_addr: if has_cwd { base + cwd_off } else { 0 },
         argv_addr: fork_u64_slice_ptr(argv_ptrs[0u64..argv_ptrs.len()]),
         envp_addr: fork_u64_slice_ptr(envp_ptrs[0u64..envp_ptrs.len()]),
         cand_addr: fork_u64_slice_ptr(cand_ptrs[0u64..cand_ptrs.len()]),
@@ -598,9 +615,11 @@ priv fn linux_fork_exec_prepared(
         search_path,
         setsid,
         setpgid,
+        pdeath_parent: 0,
         sigdef_bits,
         final_mask: saved_mask,
     };
+    let want_pdeath = spawn_group_pdeathsig(group)
     let forked: i32 = -1i32;
     let fork_err: i32 = 0i32;
     provide { LinuxForkSys } {
@@ -612,6 +631,9 @@ priv fn linux_fork_exec_prepared(
                 final_mask.words[0] = final_mask.words[0] & (~held.unblock);
             }
             plan.final_mask = final_mask;
+            if want_pdeath {
+                plan.pdeath_parent = LinuxForkSys.getpid()
+            }
             forked = LinuxForkSys.fork();
             if forked == 0i32 {
                 linux_fork_child_exec(plan);
