@@ -500,6 +500,112 @@ priv fn raw_load_gitdir_text_exclude(
     apply_read_res_opt(mut ig, base, bkind, raw_read_file_res(excl.view_of(), true, quiet_dir), Tier.Exclude, excl.view_of(), report_non_utf8, mut bad, mut errors)
 }
 
+/// Separator predicate for stepwise `commondir` traversal; strict verbatim (`\\?\`) paths treat
+/// `/` as a literal byte and split only on `\`.
+priv fn is_step_sep(flavor: std.path.PathFlavor, literal_slash: bool, b: u8) -> bool {
+    if literal_slash { b == 92 } else { std.path.is_sep_in(flavor, b) }
+}
+
+/// Reports whether `path` contains a `..` component after any Windows root prefix.
+priv fn has_dotdot_segment(path: [u8], flavor: std.path.PathFlavor) -> bool {
+    let (start, literal_slash) = if flavor is .Windows {
+        let pfx = std.path.parse_win_prefix(path)
+        (pfx.root_end, std.path.win_kind_seps_literal(pfx.kind))
+    } else {
+        (0u64, false)
+    }
+    let i = start
+    while i < path.len() {
+        while i < path.len() && is_step_sep(flavor, literal_slash, path[i]) { i += 1 }
+        let j = i
+        while j < path.len() && !is_step_sep(flavor, literal_slash, path[j]) { j += 1 }
+        if j - i == 2 && path[i] == '.' && path[i + 1] == '.' { return true }
+        i = j
+    }
+    false
+}
+
+/// Opens `root_rel` one directory segment at a time from `dir`, returning `.None` when `root_rel`
+/// stays at `dir`. Opening each hop resolves symlinks and junctions before `..` is folded on
+/// Windows, where `win_join_wide_path` otherwise collapses `..` lexically.
+priv fn open_dir_stepwise_at(
+    dir: std.os.DirFd, root_rel: [u8], flavor: std.path.PathFlavor,
+) -> Option<std.os.DirFd> needs { std.os.Libc } fails { std.os.Errno } {
+    let (init_cur, start_i, literal_slash): (Option<std.os.DirFd>, u64, bool) =
+        if flavor is .Windows {
+        let pfx = std.path.parse_win_prefix(root_rel)
+        let lit = std.path.win_kind_seps_literal(pfx.kind)
+        if pfx.root_end > 0 {
+            let head = root_rel[0..pfx.root_end]
+            let fd = if pfx.kind is .DriveRel {
+                std.os.DirFd.open_dir_bytes(head)?
+            } else {
+                dir.open_dir_at_bytes(head)?
+            }
+            (.Some(move fd), pfx.root_end, lit)
+        } else {
+            (.None, 0, lit)
+        }
+    } else {
+        (.None, 0, false)
+    }
+    loop (cur: Option<std.os.DirFd> = move init_cur, i: u64 = start_i) {
+        let s = i
+        while s < root_rel.len() && is_step_sep(flavor, literal_slash, root_rel[s]) { s += 1 }
+        if s >= root_rel.len() { break move cur }
+        let j = s
+        while j < root_rel.len() && !is_step_sep(flavor, literal_slash, root_rel[j]) { j += 1 }
+        let seg = root_rel[s..j]
+        if seg.len() == 1 && seg[0] == '.' { continue(move cur, j) }
+        let step: Result<std.os.DirFd, std.os.Errno> = match move cur {
+            .Some(prev) => {
+                let r = try prev.open_dir_at_bytes(seg)
+                std.os.DirFd.close_quiet(move prev)
+                r
+            },
+            .None => try dir.open_dir_at_bytes(seg),
+        }
+        match step {
+            .Ok(next) => continue(.Some(move next), j),
+            .Err(e) => fail e,
+        }
+    }
+}
+
+/// Reports whether Windows must step through `root_rel` via `open_dir_stepwise_at`: either it is
+/// drive-relative (`C:shared`, which `win_join_wide_path` would append under `dir`) or it contains
+/// `..` (which `win_join_wide_path` would fold lexically before expanding symlinks).
+priv fn needs_win_stepwise(root_rel: [u8]) -> bool {
+    let pfx = std.path.parse_win_prefix(root_rel)
+    if pfx.kind is .DriveRel { return true }
+    // Strict verbatim paths keep `/` literal; `open_dir_at_bytes` would convert `/` to `\` in a
+    // relative segment, so avoid stepwise traversal when a strict verbatim path contains `/`.
+    if std.path.win_kind_seps_literal(pfx.kind) {
+        for b in root_rel { if b == 47 { return false } }
+    }
+    has_dotdot_segment(root_rel, .Windows)
+}
+
+/// Reads `<root_rel>/info/exclude` relative to `dir`, stepping through `root_rel` component by
+/// component on Windows when it is drive-relative or contains `..`.
+priv fn read_commondir_exclude_at(
+    dir: std.os.DirFd, root_rel: [u8], rel_excl: [u8], quiet_dir: bool,
+) -> ReadFileRes needs { std.os.Libc } {
+    if (std.os.target() is .Windows) && needs_win_stepwise(root_rel) {
+        let opened = try { open_dir_stepwise_at(dir, root_rel, .Windows)? } catch {
+            std.os.Errno { code } => return errno_to_read_res(code, true, quiet_dir),
+        }
+        return match move opened {
+            .Some(fd) => {
+                defer std.os.DirFd.close_quiet(move fd)
+                read_at_res(fd, b"info/exclude", true, quiet_dir)
+            },
+            .None => read_at_res(dir, b"info/exclude", true, quiet_dir),
+        }
+    }
+    read_at_res(dir, rel_excl, true, quiet_dir)
+}
+
 priv fn raw_load_git_exclude(
     mut ig: Ignore, dir: [u8], base: [u8], bkind: BaseKind, git_kind: std.sys.FileKind,
     report_non_utf8: bool, quiet_dir: bool, mut bad: Option<str>, mut errors: Vec<str>,
@@ -510,8 +616,49 @@ priv fn raw_load_git_exclude(
         _ => git_kind,
     }
     if eff is std.sys.FileKind.Dir {
-        let excl: std.bytes.Bytes = join_path_bytes(git_path.view_of(), b"info/exclude")
-        apply_read_res_opt(mut ig, base, bkind, raw_read_file_res(excl.view_of(), true, quiet_dir), Tier.Exclude, excl.view_of(), report_non_utf8, mut bad, mut errors)
+        // Open `.git` following symlinks so relative `commondir` paths (such as `../..`) anchor
+        // to the resolved gitdir on both POSIX and Windows (via handle-relative `open_at_bytes`).
+        let gfd = try { std.os.DirFd.open_path_bytes(git_path.view_of(), true)? } catch {
+            std.os.Errno { code } => {
+                // POSIX `O_RDONLY | O_DIRECTORY` rejects searchable-only (0111) `.git` dirs with
+                // EACCES; fall back to path-based opens so the kernel traverses `+x` and expands
+                // symlinks before `..`.
+                if !(std.os.target() is .Windows) && code == std.os.EACCES {
+                    let cd_path = join_path_bytes(git_path.view_of(), b"commondir")
+                    let cd_text = raw_read_text_quiet(cd_path.view_of())
+                    let root = join_commondir_bytes(git_path.view_of(), cd_text)
+                    let excl = join_info_exclude_bytes(root.view_of())
+                    let res = raw_read_file_res(excl.view_of(), true, quiet_dir)
+                    apply_read_res_opt(
+                        mut ig, base, bkind, res, .Exclude, excl.view_of(),
+                        report_non_utf8, mut bad, mut errors,
+                    )
+                    return
+                }
+                let res = errno_to_read_res(code, true, quiet_dir)
+                let excl = join_info_exclude_bytes(git_path.view_of())
+                apply_read_res_opt(
+                    mut ig, base, bkind, res, .Exclude, excl.view_of(),
+                    report_non_utf8, mut bad, mut errors,
+                )
+                return
+            },
+        }
+        defer std.os.DirFd.close_quiet(move gfd)
+        let cd_text: Option<str> = match read_at_res(gfd, b"commondir", true, true) {
+            .Ok { data } => decode_utf8_line(data.view_of()),
+            .Skip | .Err => .None,
+        }
+        let rel_root = join_commondir_bytes(b"", cd_text)
+        let rel_excl = join_info_exclude_bytes(rel_root.view_of())
+        let res = read_commondir_exclude_at(gfd, rel_root.view_of(), rel_excl.view_of(), quiet_dir)
+        if !(res is .Skip) {
+            let full = join_path_bytes(git_path.view_of(), rel_excl.view_of())
+            apply_read_res_opt(
+                mut ig, base, bkind, res, .Exclude, full.view_of(),
+                report_non_utf8, mut bad, mut errors,
+            )
+        }
     } else if eff is std.sys.FileKind.File {
         if raw_read_text_quiet(git_path.view_of()) is .Some(ptr) {
             raw_load_gitdir_text_exclude(mut ig, dir, ptr, base, bkind, report_non_utf8, quiet_dir, mut bad, mut errors)
@@ -623,7 +770,24 @@ priv fn load_open_dir_ignores_into(
     let quiet_dir: bool = tool is ToolIgnore.Rgignore
     if load_git_excl && !iopts.no_ignore_exclude && dots.local_git is .Some(gk) && !(policy is GitIgnorePolicy.Never) {
         match gk {
-            std.sys.FileKind.Dir => load_at_tier(mut ig, dir, display_dir, dir_rel, b".git/info/exclude", Tier.Exclude, true, report_non_utf8, quiet_dir, mut bad, mut errors),
+            std.sys.FileKind.Dir => {
+                let cd_text: Option<str> = match read_at_res(dir, b".git/commondir", true, true) {
+                    .Ok { data } => decode_utf8_line(data.view_of()),
+                    .Skip | .Err => .None,
+                }
+                let root_rel = join_commondir_bytes(b".git", cd_text)
+                let leaf = join_info_exclude_bytes(root_rel.view_of())
+                let res = read_commondir_exclude_at(
+                    dir, root_rel.view_of(), leaf.view_of(), quiet_dir,
+                )
+                if !(res is .Skip) {
+                    let full = join_path_bytes(display_dir, leaf.view_of())
+                    apply_read_res_opt(
+                        mut ig, dir_rel, .UnderRoot, res, .Exclude, full.view_of(),
+                        report_non_utf8, mut bad, mut errors,
+                    )
+                }
+            },
             std.sys.FileKind.File => {
                 if read_at_res(dir, b".git", true, false) is ReadFileRes.Ok { data } {
                     if decode_utf8_line(data.view_of()) is .Some(ptr) {
