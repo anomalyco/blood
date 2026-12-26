@@ -699,6 +699,29 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
 UI_LINUX_INTERNAL void key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat) {
     if (!s->xkb_st) return;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_st, key);
+    uint32_t mods = xkb_mods(s->xkb_st);
+    if ((mods & (MOD_PRIMARY | MOD_SUPER)) != 0u && (mods & MOD_SHIFT) != 0u
+        && sym != XKB_KEY_NoSymbol && named_key_code(sym) == 0) {
+        // Report the active layout's unshifted base key so Ctrl+Shift+] emits ']', not '}',
+        // matching macOS and Windows; keep level >= 2 (AltGr) and non-printable level-0.
+        // X11 core-override (xmodmap) calls key_down_sym_repeat directly and is unchanged.
+        struct xkb_keymap *map = xkb_state_get_keymap(s->xkb_st);
+        xkb_layout_index_t lay = map
+            ? xkb_state_key_get_layout(s->xkb_st, key)
+            : XKB_LAYOUT_INVALID;
+        if (lay != XKB_LAYOUT_INVALID
+            && xkb_state_key_get_level(s->xkb_st, key, lay) == 1u) {
+            const xkb_keysym_t *syms = NULL;
+            if (xkb_keymap_key_get_syms_by_level(map, key, lay, 0u, &syms) == 1
+                && syms && syms[0] != XKB_KEY_NoSymbol) {
+                uint32_t base = xkb_keysym_to_utf32(syms[0]);
+                if (base >= 32u && base != 127u
+                    && (base < 0xD800u || base > 0xDFFFu) && base < 0xF700u) {
+                    sym = syms[0];
+                }
+            }
+        }
+    }
     key_down_sym_repeat(s, sym, xkb_state_key_get_utf32(s->xkb_st, key), is_repeat);
 }
 
