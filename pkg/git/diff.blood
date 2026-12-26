@@ -3,7 +3,8 @@
 /// tree/worktree reads; `diff_blobs` and `format_file_patch` are pure).
 namespace git.diff
 
-/// Maximum worktree file size hashed or read during worktree diffing (64 MiB).
+/// Maximum worktree file size buffered and hashed for raw-blob comparison during worktree diffing
+/// (64 MiB); smudged `filter=lfs` payloads are streamed instead (up to SHA-256's `2^61 - 1` limit).
 priv const MAX_WORKTREE_FILE: u64 = 67_108_864u64
 
 /// Kind of change for one file path between two snapshots.
@@ -867,32 +868,33 @@ priv fn deleted_worktree_entry(ix: git.index.Index, idx: u64) -> Option<FileDiff
 
 /// Compares one stage-0 index entry at an already-constructed `abs_path` against the working tree,
 /// using stat-cache fast-path with racy-git protection (`index_mtime_s`). Because this entry point
-/// takes no `Repo`, it does not read repository `config` and always applies the host default
-/// `core.filemode` policy (ignored on Windows, tracked on POSIX); call [[check_worktree_entry]] or
-/// [[diff_index_to_worktree]] to honor an explicit `core.filemode`. Allocates no relative path
-/// string when the entry is clean.
+/// takes no `Repo`, it does not read repository `config`, `.gitattributes`, or objects, so it
+/// applies the host default `core.filemode` policy (ignored on Windows, tracked on POSIX) and
+/// compares raw blob hashes without Git LFS pointer matching; call [[check_worktree_entry]] or
+/// [[diff_index_to_worktree]] to honor them. Allocates no relative path string when the entry is
+/// clean.
 pub fn check_worktree_entry_at(
     abs_path: str,
     ix: git.index.Index,
     idx: u64,
     index_mtime_s: i64,
 ) -> Option<FileDiff> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
-    git.internal.check_worktree_entry_at(
-        abs_path, ix, idx, index_mtime_s, git.internal.default_file_mode(),
-    )?
+    let check = standalone_worktree_check()
+    git.internal.check_worktree_entry_at(abs_path, ix, idx, index_mtime_s, mut check)?
 }
 
-/// Compares one stage-0 index entry at `abs_path` against the working tree under `file_mode`.
+/// Compares one stage-0 index entry at `abs_path` against the working tree under `check`.
 /// Package-internal for `git.diff` and `git.status`; not public API.
 pub fn git.internal.check_worktree_entry_at(
     abs_path: str,
     ix: git.index.Index,
     idx: u64,
     index_mtime_s: i64,
-    file_mode: git.internal.FileMode,
+    mut check: git.internal.WorktreeCheck,
 ) -> Option<FileDiff> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let .Some(e) = ix.entry(idx) else { return .None }
     if !e.stage0() || e.skip_worktree() { return .None }
+    let file_mode = check.file_mode
     let old_mode = canonical_file_mode(e.mode)
 
     let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(abs_path)?) } catch {
@@ -961,9 +963,30 @@ pub fn git.internal.check_worktree_entry_at(
     }
     if stat_match { return .None }
 
+    let old_oid = ix.entry_oid(idx)
+    // Check `filter=lfs` before `hash_worktree_entry` so smudged LFS files stream SHA-256
+    // (including files above `MAX_WORKTREE_FILE`) and size mismatches reject in O(1).
+    if is_file && old_oid is .Some(expected) {
+        match check_lfs_worktree(mut check, e.path(ix), abs_path, st.len, expected)? {
+            .Clean => {
+                if !mode_changed { return .None }
+                return .Some(FileDiff {
+                    path: std.text.from_utf8_lossy(e.path(ix)), kind: .Modified,
+                    old_mode, new_mode: wt_mode, old_oid, new_oid: .Some(expected),
+                })
+            },
+            .Modified => {
+                return .Some(FileDiff {
+                    path: std.text.from_utf8_lossy(e.path(ix)), kind: .Modified,
+                    old_mode, new_mode: wt_mode, old_oid, new_oid: .None,
+                })
+            },
+            .NotLfs => (),
+        }
+    }
+
     // Hash actual content to be 100% certain (eliminates false positives on touch / racy writes)
     let woid = hash_worktree_entry(abs_path, st, ix.object)?
-    let old_oid = ix.entry_oid(idx)
     if old_oid is .Some(expected) {
         if woid == expected && wt_mode == old_mode { return .None }
     }
@@ -1005,7 +1028,7 @@ priv fn check_worktree_entry_below(
     ix: git.index.Index,
     idx: u64,
     index_mtime_s: i64,
-    file_mode: git.internal.FileMode,
+    mut check: git.internal.WorktreeCheck,
     mut verified_parent: Option<str>,
 ) -> Option<FileDiff> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let slash: Option<u64> = std.bytes.rfind_byte(rel, '/')
@@ -1018,12 +1041,14 @@ priv fn check_worktree_entry_below(
         }
         verified_parent = .Some(parent)
     }
-    git.internal.check_worktree_entry_at(abs_path, ix, idx, index_mtime_s, file_mode)?
+    git.internal.check_worktree_entry_at(abs_path, ix, idx, index_mtime_s, mut check)?
 }
 
 /// Compares one stage-0 index entry against the working tree, honoring `repo`'s `core.filemode`
-/// (defaulting to ignored on Windows, tracked on POSIX) and using stat-cache fast-path with
-/// racy-git protection (`index_mtime_s`). Reads `<common_dir>/config` per call; prefer
+/// (defaulting to ignored on Windows, tracked on POSIX) and `filter=lfs` canonical Git LFS v1
+/// pointers, using the stat-cache fast path with racy-git protection (`index_mtime_s`). For a
+/// modified LFS file whose content differs from its pointer, `new_oid` is `.None` (mode-only
+/// changes keep `new_oid: old_oid`). Reads `<common_dir>/config` per call; prefer
 /// [[diff_index_to_worktree]] when checking multiple entries. Returns `None` when clean or bare.
 pub fn check_worktree_entry(
     repo: git.Repo,
@@ -1037,19 +1062,23 @@ pub fn check_worktree_entry(
     if !e.stage0() || e.skip_worktree() { return .None }
     let rel: str = std.text.from_utf8_lossy(e.path(ix))
     let abs: str = std.path.join_in(std.path.host_flavor(), repo.root, rel)
+    let check = git.internal.WorktreeCheck.new(repo, file_mode, .None)
     let verified_parent: Option<str> = .None
     check_worktree_entry_below(
-        repo.root, rel, abs, ix, idx, index_mtime_s, file_mode, mut verified_parent,
+        repo.root, rel, abs, ix, idx, index_mtime_s, mut check, mut verified_parent,
     )?
 }
 
 /// Diffs stage-0 entries in `ix` (parsed with `include_oids: true`) against the working tree,
-/// honoring `repo`'s `core.filemode` (defaulting to ignored on Windows, tracked on POSIX).
+/// honoring `repo`'s `core.filemode` (defaulting to ignored on Windows, tracked on POSIX) and
+/// `filter=lfs` canonical Git LFS v1 pointers (reporting `new_oid: .None` when LFS content
+/// differs, and `new_oid: old_oid` on mode-only changes).
 pub fn diff_index_to_worktree(
     repo: git.Repo, ix: git.index.Index, options: TreeDiffOptions,
 ) -> Vec<FileDiff> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     if repo.bare { return [] }
     let file_mode = git.internal.repo_file_mode(repo)?
+    let check = git.internal.WorktreeCheck.new(repo, file_mode, .None)
     let index_mtime_s: i64 = try {
         std.sys.Fs.stat(repo.index_path())?.modified.ns / 1_000_000_000i64
     } catch { std.sys.IoError { .. } => 0i64 }
@@ -1067,7 +1096,7 @@ pub fn diff_index_to_worktree(
         if is_win {
             let abs: str = std.path.join_in(flavor, repo.root, rel)
             let fd_opt = check_worktree_entry_below(
-                repo.root, rel, abs, ix, i, index_mtime_s, file_mode, mut verified_parent,
+                repo.root, rel, abs, ix, i, index_mtime_s, mut check, mut verified_parent,
             )?
             if fd_opt is .Some(fd) { out.push(fd) }
         } else {
@@ -1080,7 +1109,7 @@ pub fn diff_index_to_worktree(
                 std.text.push(mut path_scratch, std.text.from_utf8_lossy(raw))
             }
             let fd_opt = check_worktree_entry_below(
-                repo.root, rel, path_scratch, ix, i, index_mtime_s, file_mode, mut verified_parent,
+                repo.root, rel, path_scratch, ix, i, index_mtime_s, mut check, mut verified_parent,
             )?
             if fd_opt is .Some(fd) { out.push(fd) }
         }
