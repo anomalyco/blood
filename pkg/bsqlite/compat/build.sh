@@ -197,7 +197,7 @@ else
     (
         cd "$WS"
         "$BLOOD" --db "$USE_DB" build bsqlite.cabi --cdylib --release --emit-ir \
-            -o "$IR" --emit-header "$BLOOD_HEADER"
+            -o "$IR"
     ) >"$TMP/ir.log" 2>&1 || {
         cat "$TMP/ir.log" >&2
         exit 1
