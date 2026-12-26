@@ -847,9 +847,9 @@ priv fn peek_active_slot(pool: Pool) -> Option<ActiveSlotSnap> needs { std.sys.F
             .None
         }
         .Some(tx) => {
-            let ActiveTx { id, conn, poisoned } = move tx
+            let ActiveTx { id, conn, poisoned, restore_fk } = move tx
             let snap = ActiveSlotSnap { id, poisoned }
-            put_active(pool.active, .Some(ActiveTx { id, conn: move conn, poisoned }))
+            put_active(pool.active, .Some(ActiveTx { id, conn: move conn, poisoned, restore_fk }))
             .Some(snap)
         }
     }
@@ -942,7 +942,7 @@ test "poisoned active tx fails all three statement paths and preserves the activ
         match move lock_active(mp)? {
             .Some(tx) => {
                 let ActiveTx { id, conn, .. } = move tx
-                put_active(mp.active, .Some(ActiveTx { id, conn: move conn, poisoned: true }))
+                put_active(mp.active, .Some(ActiveTx { id, conn: move conn, poisoned: true, restore_fk: .Default }))
             }
             .None => {
                 put_active(mp.active, .None)
@@ -965,7 +965,7 @@ test "poisoned active tx fails all three statement paths and preserves the activ
                 let ActiveTx { id, conn, .. } = move tx
                 let _ = try conn.db.exec("ROLLBACK")
                 assert !conn.db.is_in_transaction()
-                put_active(mp.active, .Some(ActiveTx { id, conn: move conn, poisoned: true }))
+                put_active(mp.active, .Some(ActiveTx { id, conn: move conn, poisoned: true, restore_fk: .Default }))
             }
             .None => {
                 put_active(mp.active, .None)
@@ -996,7 +996,7 @@ test "poisoned active tx fails all three statement paths and preserves the activ
                     let _ = try conn.db.exec("COMMIT")
                     let pflag = conn.db.is_poisoned()
                     std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
-                    put_active(fp.active, .Some(ActiveTx { id, conn: move conn, poisoned: false }))
+                    put_active(fp.active, .Some(ActiveTx { id, conn: move conn, poisoned: false, restore_fk: .Default }))
                     pflag
                 }
                 .None => {
@@ -2774,8 +2774,8 @@ test "Sqlite.last_insert_rowid and changes enforce poison, close, and concurrent
 
         match move lock_active(mp)? {
             .Some(tx) => {
-                let ActiveTx { id, conn, .. } = move tx
-                latch_poisoned_tx(mp, id, move conn)
+                let ActiveTx { id, conn, restore_fk, .. } = move tx
+                latch_poisoned_tx(mp, id, move conn, restore_fk)
             }
             .None => {
                 put_active(mp.active, .None)
@@ -2970,14 +2970,20 @@ test "sql.migrate honors SQLite PRAGMA foreign_keys for table rebuilds and resto
     provide { std.sys.Clock.Fixed, Memory } {
         assert sql.migrate([init.clone()])? == 1
         let m2 = sql.Migration { version: 2, name: "rebuild", up: "PRAGMA foreign_keys = OFF; ${rebuild_body}" }
-        // Budget 4 fails on verify right after OFF; budget 5 fails on the first body statement.
-        // External RelayDb sits outside QueryBudget; SlowLog sits inside and forwards restore.
-        for budget: u64 in 4..6 {
+        // begin_with_foreign_keys is uncharged; budget 2 fails on the first body statement right
+        // after toggling OFF, and budget 4 fails mid-body. Both RelayDb orderings (including
+        // RelayDb inside QueryBudget) restore foreign_keys = 1 when the pool retires the tx.
+        for budget: u64 in 2..5 {
+            provide { sql.QueryBudget(budget) } {
+                provide { RelayDb } {
+                    assert err_of(try sql.migrate([init.clone(), m2.clone()])) == .Some(.Usage)
+                }
+            }
+            assert Sqlite.pragma_i64("foreign_keys")? == 1
+            assert sql.scalar<i64>("SELECT count(*) FROM child", [])? == 3
             provide { RelayDb } {
                 provide { sql.QueryBudget(budget) } {
-                    provide { std.Log.Null, sql.SlowLog(0) } {
-                        assert err_of(try sql.migrate([init.clone(), m2.clone()])) == .Some(.Usage)
-                    }
+                    assert err_of(try sql.migrate([init.clone(), m2.clone()])) == .Some(.Usage)
                 }
             }
             assert Sqlite.pragma_i64("foreign_keys")? == 1
@@ -2991,9 +2997,21 @@ test "sql.migrate honors SQLite PRAGMA foreign_keys for table rebuilds and resto
         // Normal migration without PRAGMA foreign_keys still enforces foreign keys.
         let normal_bad = sql.Migration { version: 2, name: "fk_on", up: "INSERT INTO child VALUES(99, 999)" }
         assert err_of(try sql.migrate([init.clone(), normal_bad])) == .Some(.ForeignKeyViolation)
-        // Leading ON while already ON succeeds and keeps ON.
+        // Leading ON while already ON succeeds through RelayDb (proving `..` forwards the op) and InTx.
         let keep_on = sql.Migration { version: 2, name: "keep_on", up: "PRAGMA foreign_keys = ON; INSERT INTO parent VALUES(3,'c')" }
-        assert sql.migrate([init.clone(), keep_on])? == 1
+        provide { RelayDb } {
+            assert sql.migrate([init.clone(), keep_on.clone()])? == 1
+        }
+        let keep_on2 = sql.Migration { version: 3, name: "keep_on2", up: "PRAGMA foreign_keys = ON; INSERT INTO parent VALUES(4,'d')" }
+        let in_tx_ok = sql.tx_write({ mut t => migrate_in_tx(t.id(), [init.clone(), keep_on, keep_on2]) })?
+        assert in_tx_ok == .Ok(1)
+        assert Sqlite.pragma_i64("foreign_keys")? == 1
+    }
+
+    // MemoryWith(migrations:) wires PoolDb.begin_with_foreign_keys and restores ON.
+    let mw_migs: Vec<sql.Migration> = [init.clone(), sql.Migration { version: 2, name: "rebuild", up: "PRAGMA foreign_keys = OFF; ${rebuild_body}" }]
+    provide { std.sys.Clock.Fixed, MemoryWith(migrations: mw_migs) } {
+        assert sql.scalar<i64>("SELECT count(*) FROM child", [])? == 3
         assert Sqlite.pragma_i64("foreign_keys")? == 1
     }
 
@@ -3013,10 +3031,10 @@ test "sql.migrate honors SQLite PRAGMA foreign_keys for table rebuilds and resto
     }
 
     // Pooled file-backed Open(readers: 2) reads prior state from the writer, not a WAL reader.
-    provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
-        let dir = make_wal_test_dir("migrate-fk")?
-        defer remove_wal_test_dir(dir)
-        let db_path = std.path.join(dir, "migrate_fk.db")
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("sql-sqlite-migrate-fk")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(std.r#test.TempDir.path(dir), "migrate_fk.db")
         provide { Open(db_path, .{}) } {
             assert sql.migrate([init.clone()])? == 1
         }
@@ -3033,5 +3051,102 @@ test "sql.migrate honors SQLite PRAGMA foreign_keys for table rebuilds and resto
             assert sql.scalar<i64>("SELECT count(*) FROM child", [])? == 3
             assert Sqlite.pragma_i64("foreign_keys")? == 1
         }
+    }
+}
+
+priv layer PauseOnDrop(entered: std.sync.WaitFlag, go: std.sync.WaitFlag): sql.Db needs { sql.Db } {
+    fn run(
+        tx: sql.TxScope,
+        kind: sql.BatchKind,
+        s: str,
+        params: [sql.Val],
+        stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        if s == "DROP TABLE parent" {
+            entered.notify_all()
+            let _ = go.wait_timeout(5_000 * NS_PER_MS)
+        }
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    ..
+}
+
+priv fn run_paused_migrate(
+    pool: Pool,
+    entered: std.sync.WaitFlag,
+    go: std.sync.WaitFlag,
+    migs: [sql.Migration],
+) -> Result<u64, sql.Error> needs { std.sys.Fs, std.sys.Clock } {
+    provide { PoolDb(pool) } {
+        provide { PauseOnDrop(entered, go) } {
+            try sql.migrate(migs)
+        }
+    }
+}
+
+@timeout(ms: 15_000)
+test "begin_with_foreign_keys restores prior mode before FIFO writer handoff" {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let pool = pool_open_memory(5_000)?
+        defer pool_close(move pool)
+        let init = sql.Migration {
+            version: 1,
+            name: "init",
+            up: "CREATE TABLE parent(id INTEGER PRIMARY KEY); CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE); INSERT INTO parent VALUES(1); INSERT INTO child VALUES(10, 1)",
+        }
+        assert pool_migrate(pool, [init.clone()])? == 1
+
+        // Commit (0), rollback (1), and early finish_tx_step retirement via INSERT OR ROLLBACK (2).
+        for exit_kind: u64 in 0..3 {
+            let waiter_err: Option<sql.Error> = .None
+            scope {
+                let (tx_id, prior) = pool_begin_with_foreign_keys(pool, .Off)?
+                assert prior == .On
+                assert decode_scalar_i64_rows(pool_rows_at(pool, .In(tx_id), .Query, "PRAGMA foreign_keys", [], 0)?)? == 0
+                let queued = fork {
+                    err_of(try pool_run(pool, .Auto, .Exec, "INSERT INTO child VALUES(99, 999)", [], 0))
+                }
+                wait_for_writer_waiters(pool, 1)
+                let exit_res: Result<(), sql.Error> = if exit_kind == 0 {
+                    try pool_commit(pool, tx_id)
+                } else if exit_kind == 1 {
+                    try pool_rollback(pool, tx_id)
+                } else {
+                    let rb = err_of(try pool_run(pool, .In(tx_id), .Exec, "INSERT OR ROLLBACK INTO parent VALUES(1)", [], 0))
+                    assert rb == .Some(.UniqueViolation)
+                    .Ok(())
+                }
+                waiter_err = queued.join_ok()
+                exit_res?
+            }
+            assert waiter_err == .Some(.ForeignKeyViolation)
+            assert pool_pragma_i64(pool, "foreign_keys")? == 1
+        }
+
+        // End-to-end sql.migrate rebuild with Task B parked in the FIFO queue before commit.
+        let entered = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move entered)
+        let go = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move go)
+        let rebuild = sql.Migration {
+            version: 2,
+            name: "rebuild",
+            up: "PRAGMA foreign_keys = OFF; CREATE TABLE parent_new(id INTEGER PRIMARY KEY); INSERT INTO parent_new SELECT id FROM parent; DROP TABLE parent; ALTER TABLE parent_new RENAME TO parent",
+        }
+        scope {
+            let migrator = fork {
+                run_paused_migrate(pool, entered, go, [init.clone(), rebuild.clone()])
+            }
+            assert entered.wait_timeout(5_000 * NS_PER_MS)
+            let queued = fork {
+                err_of(try pool_run(pool, .Auto, .Exec, "INSERT INTO child VALUES(99, 999)", [], 0))
+            }
+            wait_for_writer_waiters(pool, 1)
+            go.notify_all()
+            assert migrator.join_ok() == .Ok(1)
+            assert queued.join_ok() == .Some(.ForeignKeyViolation)
+        }
+        assert pool_pragma_i64(pool, "foreign_keys")? == 1
+        assert decode_scalar_i64_rows(pool_rows_at(pool, .Auto, .Query, "SELECT count(*) FROM child", [], 0)?)? == 1
     }
 }
