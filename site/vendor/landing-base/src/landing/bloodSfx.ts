@@ -1,25 +1,16 @@
 /**
- * Procedural UI micro-foley & simulation-reactive synth engine for blood-lang.org:
+ * Procedural UI micro-foley for blood-lang.org:
  *  - Short tactile UI cues (buttons, tabs, links, copy, drop): a soft paper press rendered
  *    offline at 48 kHz with nothing below 300 Hz (SfxVoice.ts, routed under "Paper press").
- *  - Sustained, physics-matched simulation gestures (rising held scan hum, ink-arc glides,
- *    proof strikethroughs, power-cut sags, WAL recovery sweeps, sorted vs unsorted scales)
- *    synthesized on the same Web Audio graph in one cohesive dark-analog D-minor palette.
+ *  - Kawaii Mode toy-box cues (including "pop"), synthesized on the same AudioContext when
+ *    `data-hemo-mode="1"` is set.
  */
 
 import { nextHeat, playPaper, type Paper } from "./SfxVoice"
 
 export type SfxKind = "tab" | "copy" | "drop" | "tick" | "star" | "pop"
-export type GlideVoice = "ink" | "powerdown" | "recover" | "shimmer" | "dissolve"
-export type ResolveKind = "land" | "strike" | "check" | "reject"
 
 const MUTE_KEY = "blood:sfx-muted"
-
-// 16-note climbing D-minor pentatonic scale (D2 -> D5) for sorted vs unsorted stdout landings
-const SCALE_16 = [
-  110.00, 130.81, 146.83, 174.61, 196.00, 220.00, 261.63, 293.66,
-  329.63, 349.23, 392.00, 440.00, 523.25, 587.33, 659.25, 698.46,
-] as const
 
 let ctx: AudioContext | null = null
 const lastByKind: Record<SfxKind, number> = { tab: 0, copy: 0, drop: 0, tick: 0, star: 0, pop: 0 }
@@ -33,300 +24,6 @@ if (typeof window !== "undefined") {
   try {
     muted = window.localStorage.getItem(MUTE_KEY) === "1"
   } catch {}
-}
-
-// Persistent smooth held bass-synth drone while ReorderSim bars are lengthening
-interface ScanHum {
-  osc1: OscillatorNode
-  osc2: OscillatorNode
-  filter: BiquadFilterNode
-  gain: GainNode
-}
-let hum: ScanHum | null = null
-let lastHumLanes = 0
-let humWatchdog: number | null = null
-
-function ensureHum(ac: AudioContext): ScanHum {
-  if (hum) return hum
-  const osc1 = ac.createOscillator()
-  const osc2 = ac.createOscillator()
-  const filter = ac.createBiquadFilter()
-  const gain = ac.createGain()
-  osc1.type = "triangle"
-  osc2.type = "triangle"
-  osc1.frequency.value = 73.42 // D2
-  osc2.frequency.value = 73.92
-  filter.type = "lowpass"
-  filter.frequency.value = 140
-  filter.Q.value = 1.5
-  gain.gain.value = 0
-  osc1.connect(filter)
-  osc2.connect(filter)
-  filter.connect(gain)
-  gain.connect(ac.destination)
-  osc1.start()
-  osc2.start()
-  hum = { osc1, osc2, filter, gain }
-  return hum
-}
-
-/**
- * Smoothly hold a rising warm bass-synth hum while ReorderSim worker bars lengthen.
- * - `progress` (0..1) climbs pitch softly by a musical fourth and opens the low-pass filter.
- * - `activeLanes` (1..8) widens harmonic spread (`rg` stays narrow/solitary, 8-lane `bgrep` swells wider).
- * - Protected by a 140 ms dead-man's watchdog so scrolling offscreen or navigating away can never stick it on.
- */
-export function setScanHum(activeLanes: number, progress = 0): void {
-  if (typeof window === "undefined") return
-  if (humWatchdog !== null) { window.clearTimeout(humWatchdog); humWatchdog = null }
-  const lanes = muted || reducedMotion() ? 0 : Math.max(0, Math.min(8, activeLanes))
-  if (!ctx || ctx.state !== "running") {
-    lastHumLanes = 0
-    return
-  }
-  if (lanes === 0 && !hum) return
-  if (lanes === lastHumLanes && lanes === 0) return
-  lastHumLanes = lanes
-
-  const h = ensureHum(ctx)
-  const now = ctx.currentTime
-  if (lanes === 0) {
-    h.gain.gain.setTargetAtTime(0, now, 0.045)
-    h.filter.frequency.setTargetAtTime(110, now, 0.05)
-    return
-  }
-
-  humWatchdog = window.setTimeout(() => {
-    humWatchdog = null
-    setScanHum(0)
-  }, 140)
-
-  const p = Math.max(0, Math.min(1, progress))
-  if (h.osc1.type !== "sawtooth") h.osc1.type = "sawtooth"
-  const root = 58.27 // Bb1, the reese sub bank's root
-  const spread = (lanes - 1) / 7
-  // Subtle, musical upward rise (up a fourth over the run!) as bars lengthen across the timeline
-  const climb = 1 + p * 0.3348
-  const baseHz = root * climb * (1 + spread * 0.03)
-  const detuneRatio = 1.012
-  h.osc1.frequency.setTargetAtTime(baseHz, now, 0.075)
-  h.osc2.frequency.setTargetAtTime(baseHz * detuneRatio, now, 0.075)
-  const cutoff = 155 + spread * 160 + p * 185
-  h.filter.frequency.setTargetAtTime(cutoff, now, 0.065)
-  const level = 0.072 + spread * 0.032 + p * 0.014
-  h.gain.gain.setTargetAtTime(level, now, 0.045)
-}
-
-/**
- * Play a sustained, gliding analog synth gesture synced to an animated arc or state sweep:
- * - `ink`: warm rising pitch+filter glide as a crimson proof/effect/dependency arc draws
- * - `powerdown`: warm analog voltage sag for `EIO` crash / power cut
- * - `recover`: upward harmonic lift for `reboot -> replay wal`
- * - `shimmer`: subtle crystalline zero-cost flutter for in-place `rename`
- * - `dissolve`: quiet downward breath when proof rays fade away
- */
-export function playArcGlide(opts: {
-  fromHz: number
-  toHz: number
-  dur: number
-  gain?: number
-  voice?: GlideVoice
-}): void {
-  if (typeof window === "undefined" || muted || reducedMotion()) return
-  if (!ctx || ctx.state !== "running") return
-  const ac = ctx
-  const now = ac.currentTime
-  const dur = Math.max(0.08, Math.min(0.8, opts.dur))
-  const voice = opts.voice ?? "ink"
-
-  const osc1 = ac.createOscillator()
-  const osc2 = ac.createOscillator()
-  const filter = ac.createBiquadFilter()
-  const g = ac.createGain()
-
-  if (voice === "powerdown") {
-    osc1.type = "sawtooth"
-    osc2.type = "triangle"
-    osc1.frequency.setValueAtTime(opts.fromHz, now)
-    osc1.frequency.exponentialRampToValueAtTime(Math.max(36, opts.toHz), now + dur)
-    osc2.frequency.setValueAtTime(opts.fromHz * 0.5, now)
-    osc2.frequency.exponentialRampToValueAtTime(Math.max(28, opts.toHz * 0.5), now + dur)
-    filter.type = "lowpass"
-    filter.frequency.setValueAtTime(620, now)
-    filter.frequency.exponentialRampToValueAtTime(95, now + dur)
-    filter.Q.value = 2.2
-  } else if (voice === "shimmer") {
-    osc1.type = "sine"
-    osc2.type = "triangle"
-    osc1.frequency.setValueAtTime(opts.fromHz, now)
-    osc1.frequency.exponentialRampToValueAtTime(opts.toHz, now + dur)
-    osc2.frequency.setValueAtTime(opts.fromHz * 1.4983, now)
-    osc2.frequency.exponentialRampToValueAtTime(opts.toHz * 1.503, now + dur)
-    filter.type = "bandpass"
-    filter.frequency.setValueAtTime(opts.fromHz * 1.8, now)
-    filter.Q.value = 1.4
-  } else if (voice === "dissolve") {
-    osc1.type = "triangle"
-    osc2.type = "sine"
-    osc1.frequency.setValueAtTime(opts.fromHz, now)
-    osc1.frequency.exponentialRampToValueAtTime(Math.max(45, opts.toHz), now + dur)
-    osc2.frequency.setValueAtTime(opts.fromHz * 0.5, now)
-    osc2.frequency.exponentialRampToValueAtTime(Math.max(36, opts.toHz * 0.5), now + dur)
-    filter.type = "lowpass"
-    filter.frequency.setValueAtTime(340, now)
-    filter.frequency.exponentialRampToValueAtTime(120, now + dur)
-    filter.Q.value = 0.8
-  } else {
-    // `ink` or `recover`
-    osc1.type = "sawtooth"
-    osc2.type = "sine"
-    osc1.frequency.setValueAtTime(opts.fromHz, now)
-    osc1.frequency.exponentialRampToValueAtTime(opts.toHz, now + dur)
-    const ratio = voice === "recover" ? 1.4983 : 0.5
-    osc2.frequency.setValueAtTime(opts.fromHz * ratio, now)
-    osc2.frequency.exponentialRampToValueAtTime(opts.toHz * ratio, now + dur)
-    filter.type = "lowpass"
-    filter.frequency.setValueAtTime(voice === "recover" ? 260 : 210, now)
-    filter.frequency.exponentialRampToValueAtTime(voice === "recover" ? 720 : 540, now + dur * 0.85)
-    filter.Q.value = 1.4
-  }
-
-  const peak = (opts.gain ?? (voice === "powerdown" ? 0.13 : voice === "shimmer" ? 0.065 : 0.095))
-  const atk = Math.min(0.024, dur * 0.2)
-  g.gain.setValueAtTime(0.0001, now)
-  g.gain.linearRampToValueAtTime(peak, now + atk)
-  g.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.04)
-
-  osc1.connect(filter)
-  osc2.connect(filter)
-  filter.connect(g)
-  g.connect(ac.destination)
-
-  osc1.start(now)
-  osc2.start(now)
-  osc1.stop(now + dur + 0.05)
-  osc2.stop(now + dur + 0.05)
-}
-
-/**
- * Play a musical, restrained dark-analog resolution note synced to a simulation milestone:
- * - `land`: pitched by file index (`0..15`) on a rising D-minor pentatonic scale so sorted output
- *   audibly climbs in order while unsorted output scatters; final landing adds a warm fifth tail!
- * - `strike`: crisp cancel-snick + warm triad confirmation as a proof strikes out a runtime trap
- * - `check`: calm warm two-note fifth bloom for `tests ✓`, `db valid ✓`, or swapped handlers
- * - `reject`: dry, dead-stopped low tritone refusal when undeclared `Net` hits the `✕` barrier
- */
-export function playResolveNote(step: number, opts?: { kind?: ResolveKind; final?: boolean; warm?: boolean }): void {
-  if (typeof window === "undefined" || muted || reducedMotion()) return
-  if (!ctx || ctx.state !== "running") return
-  const ac = ctx
-  const now = ac.currentTime
-  const kind = opts?.kind ?? "land"
-
-  const filter = ac.createBiquadFilter()
-  const g = ac.createGain()
-  filter.type = "lowpass"
-  filter.connect(g)
-  g.connect(ac.destination)
-
-  if (kind === "reject") {
-    // Dead-stopped dry low tritone thud — zero ring!
-    const o1 = ac.createOscillator()
-    const o2 = ac.createOscillator()
-    o1.type = "triangle"
-    o2.type = "sawtooth"
-    o1.frequency.setValueAtTime(92, now)
-    o1.frequency.exponentialRampToValueAtTime(64, now + 0.085)
-    o2.frequency.setValueAtTime(130, now) // tritone crunch
-    o2.frequency.exponentialRampToValueAtTime(90, now + 0.085)
-    filter.frequency.setValueAtTime(340, now)
-    filter.frequency.exponentialRampToValueAtTime(110, now + 0.085)
-    g.gain.setValueAtTime(0.0001, now)
-    g.gain.linearRampToValueAtTime(0.19, now + 0.004)
-    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.095)
-    o1.connect(filter)
-    o2.connect(filter)
-    o1.start(now); o2.start(now)
-    o1.stop(now + 0.11); o2.stop(now + 0.11)
-    return
-  }
-
-  if (kind === "check") {
-    // Calm two-note fifth bloom (`D3 + A3`, or `A2 + E3` when warm/OS)
-    const root = opts?.warm ? 110.0 : 146.83
-    const base = root * (1 + (step % 3) * 0.12)
-    const o1 = ac.createOscillator()
-    const o2 = ac.createOscillator()
-    o1.type = "triangle"
-    o2.type = "sine"
-    o1.frequency.setValueAtTime(base, now)
-    o2.frequency.setValueAtTime(base * 1.4983, now)
-    filter.frequency.setValueAtTime(680, now)
-    filter.frequency.exponentialRampToValueAtTime(240, now + 0.24)
-    g.gain.setValueAtTime(0.0001, now)
-    g.gain.linearRampToValueAtTime(0.11, now + 0.01)
-    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.26)
-    o1.connect(filter)
-    o2.connect(filter)
-    o1.start(now); o2.start(now)
-    o1.stop(now + 0.28); o2.stop(now + 0.28)
-    return
-  }
-
-  if (kind === "strike") {
-    // Crisp proof slash transient + warm triad confirmation (`D3`, `F3`, `A3`)
-    const triad = [146.83, 174.61, 220.0] as const
-    const hz = triad[Math.abs(step) % triad.length]!
-    const o1 = ac.createOscillator()
-    const o2 = ac.createOscillator()
-    o1.type = "triangle"
-    o2.type = "sine"
-    o1.frequency.setValueAtTime(hz * 1.25, now)
-    o1.frequency.exponentialRampToValueAtTime(hz, now + 0.025)
-    o2.frequency.setValueAtTime(hz * 2, now)
-    filter.frequency.setValueAtTime(920, now)
-    filter.frequency.exponentialRampToValueAtTime(260, now + 0.15)
-    g.gain.setValueAtTime(0.0001, now)
-    g.gain.linearRampToValueAtTime(0.125, now + 0.003)
-    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.17)
-    o1.connect(filter)
-    o2.connect(filter)
-    o1.start(now); o2.start(now)
-    o1.stop(now + 0.19); o2.stop(now + 0.19)
-    return
-  }
-
-  // `land` (ReorderSim stdout slot 0..15): pitch maps to file index so sorted runs climb cleanly!
-  const hz = SCALE_16[Math.max(0, Math.min(SCALE_16.length - 1, step))]!
-  const dur = opts?.final ? 0.28 : 0.11
-  const o1 = ac.createOscillator()
-  const o2 = ac.createOscillator()
-  o1.type = "triangle"
-  o2.type = "sine"
-  o1.frequency.setValueAtTime(hz, now)
-  o2.frequency.setValueAtTime(opts?.final ? hz * 0.5 : hz * 0.5, now)
-  filter.frequency.setValueAtTime(Math.min(1100, hz * 2.8), now)
-  filter.frequency.exponentialRampToValueAtTime(Math.max(180, hz * 1.1), now + dur)
-  g.gain.setValueAtTime(0.0001, now)
-  g.gain.linearRampToValueAtTime(opts?.final ? 0.13 : 0.095, now + 0.004)
-  g.gain.exponentialRampToValueAtTime(0.0001, now + dur)
-  o1.connect(filter)
-  o2.connect(filter)
-  o1.start(now); o2.start(now)
-  o1.stop(now + dur + 0.02)
-  o2.stop(now + dur + 0.02)
-}
-
-if (typeof document !== "undefined") {
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden) setScanHum(0)
-  })
-}
-if (typeof window !== "undefined") {
-  const stopHum = () => setScanHum(0)
-  window.addEventListener("blur", stopHum)
-  window.addEventListener("pagehide", stopHum)
-  window.addEventListener("popstate", stopHum)
 }
 
 export function isSfxMuted(): boolean { return muted }
@@ -356,11 +53,8 @@ export function subscribeSfx(fn: () => void): () => void {
   subs.add(fn)
   return () => { subs.delete(fn) }
 }
-export const subscribeSfxMuted = subscribeSfx
-
 export function toggleSfxMuted(): boolean {
   muted = !muted
-  if (muted) setScanHum(0)
   try { window.localStorage.setItem(MUTE_KEY, muted ? "1" : "0") } catch {}
   for (const fn of subs) fn()
   if (!muted) playSfx("tab", 2)
@@ -373,7 +67,7 @@ function reducedMotion(): boolean {
 
 // Opening the audio device can block for 150 ms. Do it once the page is idle,
 // not inside the first click. It stays suspended until someone plays a sound.
-if (typeof window !== "undefined" && !reducedMotion()) {
+if (sfxAudible()) {
   const warm = () => { if (sfxAudible()) ensureCtx() }
   const idle = () => typeof window.requestIdleCallback === "function"
     ? window.requestIdleCallback(warm, { timeout: 2000 })
@@ -406,7 +100,7 @@ const KAWAII_SCALE = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5, 1174.66, 13
 const NOTE = { C6: 1046.5, E6: 1318.51, G6: 1567.98, B6: 1975.53, D7: 2349.32 } as const
 const GLOCK = [NOTE.E6, NOTE.G6, NOTE.B6, NOTE.D7] as const
 
-/** The kawaii voices' own round-robin, so the dark sheet's variant order is never disturbed. */
+/** Round-robin cursor for unindexed Kawaii Mode tab and pop cues. */
 let kawaiiRr = 0
 let kawaiiBus: { ac: AudioContext; in: GainNode } | null = null
 

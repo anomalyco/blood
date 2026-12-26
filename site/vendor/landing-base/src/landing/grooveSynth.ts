@@ -77,7 +77,7 @@ function master(ac: BaseAudioContext): Master {
     x ^= x << 13; x ^= x >>> 17; x ^= x << 5
     data[i] = ((x >>> 0) / 0xffffffff) * 2 - 1
   }
-  // The wasm bank's soft clip, as a curve: the Reese growls a little when both saws line up.
+  // The former wasm bank's soft clip, as a curve: the Reese growls a little when both saws line up.
   const clip = new Float32Array(1025)
   for (let i = 0; i < clip.length; i++) clip[i] = Math.tanh((i / 512 - 1) * 1.65)
 
@@ -283,7 +283,7 @@ export class GrooveSynth {
 
   /**
    * One note of the riff, the reader's own: step `idx` of the song's riff over bar `bar`. Alone
-   * (stage 0) it is the reese-sub bank's dark pluck, and `lean` (0..1) opens it as a hold nears
+   * (stage 0) it is the former reese-sub bank's dark pluck, and `lean` (0..1) opens it as a hold nears
    * the drop; in the kit it sits an octave up and resonates.
    */
   leadNote(t: number, idx: number, bar: number, stage: 0 | 1 | 2, sinceBloom: number, lean = 0): void {
