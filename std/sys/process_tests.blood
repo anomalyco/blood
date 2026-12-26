@@ -112,6 +112,144 @@ test "a batch child starts with its caller's signal mask, and the batch puts the
     assert (now.words[0] & std.sys.BATCH_GUARD_BITS) == 0
 }
 
+@derive(Copy)
+priv enum BatchExitOrder {
+    FirstThenSecond,
+    SecondThenFirst,
+}
+
+/// Applies `how` to `bits` via `ProcSys.sigmask` and returns the prior mask.
+priv fn set_guard_mask(how: i32, bits: u64) -> std.sys.SigSet {
+    let set = std.sys.SigSet { words: [0; 16] }
+    let old = std.sys.SigSet { words: [0; 16] }
+    set.words[0] = bits
+    let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.sigmask(how, mut set, mut old) }
+    old
+}
+
+/// Synchronizes one side of a named-pipe barrier without writing bytes (avoiding `SIGPIPE`).
+priv fn fifo_touch(path: str, flags: i32) -> bool {
+    provide { std.os.Libc } {
+        try {
+            std.os.close_quiet(move std.os.open(path, flags, 0)?)
+            true
+        } catch {
+            std.os.Errno => false,
+        }
+    }
+}
+
+/// Runs one bounded `run_capture_batch` shell script and returns its exit status.
+priv fn run_gated_batch(script: str) -> std.sys.Exit {
+    let cmd = sh(script)
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    let outs = provide { std.sys.SystemProcess } {
+        try { std.sys.run_capture_batch([move cmd], 1)? } catch {
+            std.sys.IoError => return .Unknown,
+        }
+    }
+    if outs.len() == 1 { outs[0].status } else { .Unknown }
+}
+
+/// Runs two overlapping `run_capture_batch` calls on dedicated OS threads with `pre` blocked,
+/// restoring the caller's original mask before returning `(mid_bits, after_bits, b_exit, ok)`.
+priv fn overlap_batches(
+    root: str,
+    tag: str,
+    pre: u64,
+    order: BatchExitOrder,
+) -> (u64, u64, std.sys.Exit, bool) fails { std.sys.IoError } {
+    let ar = std.path.join(root, "${tag}_ar")
+    let ag = std.path.join(root, "${tag}_ag")
+    let br = std.path.join(root, "${tag}_br")
+    let bg = std.path.join(root, "${tag}_bg")
+    let mk = provide { std.sys.SystemProcess } {
+        std.sys.Process.run_status(sh("mkfifo '${ar}' '${ag}' '${br}' '${bg}'"))?
+    }
+    assert mk.status is .Code { code: 0 }
+    let saved = set_guard_mask(std.os.SIG_UNBLOCK, std.sys.BATCH_GUARD_BITS)
+    defer {
+        let back = saved
+        let was = std.sys.SigSet { words: [0; 16] }
+        let _ = provide { std.sys.ProcSys } {
+            std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut back, mut was)
+        }
+    }
+    if pre != 0 { let _ = set_guard_mask(std.sys.SIG_BLOCK, pre) }
+    let sa = ": > '${ar}'; : < '${ag}'"
+    let sb = ": > '${br}'; : < '${bg}'; kill -TERM $$$$; exit 0"
+    let (mid, b_exit, ok) = provide { std.sys.Threads.Live } {
+        let ta = match std.sys.Thread.spawn(move sa, { move s => run_gated_batch(s) }) {
+            .Ok(t) => t,
+            .Err(e) => fail e.error,
+        }
+        let ok1 = fifo_touch(ar, std.os.O_RDONLY)
+        let tb = match std.sys.Thread.spawn(move sb, { move s => run_gated_batch(s) }) {
+            .Ok(t) => t,
+            .Err(e) => {
+                let _ = fifo_touch(ag, std.os.O_WRONLY)
+                let _ = std.sys.Thread.join(move ta)
+                fail e.error
+            },
+        }
+        let ok2 = fifo_touch(br, std.os.O_RDONLY)
+        let (m, bx, ok3) = match order {
+            .FirstThenSecond => {
+                let g1 = fifo_touch(ag, std.os.O_WRONLY)
+                let _ = std.sys.Thread.join(move ta)
+                let cur = set_guard_mask(std.sys.SIG_BLOCK, 0).words[0] & std.sys.BATCH_GUARD_BITS
+                let g2 = fifo_touch(bg, std.os.O_WRONLY)
+                (cur, std.sys.Thread.join(move tb), g1 && g2)
+            },
+            .SecondThenFirst => {
+                let g1 = fifo_touch(bg, std.os.O_WRONLY)
+                let exit_b = std.sys.Thread.join(move tb)
+                let cur = set_guard_mask(std.sys.SIG_BLOCK, 0).words[0] & std.sys.BATCH_GUARD_BITS
+                let g2 = fifo_touch(ag, std.os.O_WRONLY)
+                let _ = std.sys.Thread.join(move ta)
+                (cur, exit_b, g1 && g2)
+            },
+        }
+        (m, bx, ok1 && ok2 && ok3)
+    }
+    let after = set_guard_mask(std.sys.SIG_BLOCK, 0).words[0] & std.sys.BATCH_GUARD_BITS
+    (mid, after, b_exit, ok)
+}
+
+test "overlapping run_capture_batch calls restore guard signals and preserve pre-blocked bits" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let root = provide { std.os.Libc } { std.os.temp_dir("/tmp", "b2_batch_sigmask")? }
+    defer { provide { std.os.Libc } { cleanup_dir_quiet(root) } }
+    let hup_bit: u64 = 1
+    let cases = [
+        ("fifo", 0u64, BatchExitOrder.FirstThenSecond),
+        ("lifo", 0u64, BatchExitOrder.SecondThenFirst),
+        ("pre", hup_bit, BatchExitOrder.FirstThenSecond),
+    ]
+    for (tag, pre, order) in cases {
+        let (mid, after, b_exit, ok) = overlap_batches(root, tag, pre, order)?
+        let want_mid = if std.os.target() is .MacOs { std.sys.BATCH_GUARD_BITS } else { pre }
+        assert ok
+        assert after == pre
+        assert mid == want_mid
+        assert b_exit is .Signal { number: 15 }
+    }
+    if std.os.target() is .MacOs {
+        let nested_exit = std.sys.Exit.Unknown
+        let out: Vec<std.sys.Output> = Vec.new()
+        let prog = std.sys.batch_progress()
+        let err = provide { std.sys.SystemProcess } {
+            std.sys.run_batch_each([sh("exit 0")], 1, mut out, mut prog, { _p, _o =>
+                nested_exit = run_gated_batch("kill -TERM $$$$; exit 0")
+                true
+            })
+        }
+        assert err is .None
+        assert nested_exit is .Signal { number: 15 }
+        assert (set_guard_mask(std.sys.SIG_BLOCK, 0).words[0] & std.sys.BATCH_GUARD_BITS) == 0
+    }
+}
+
 /// This process's own CPU time so far (`utime + stime` ticks), from Linux's `/proc/self/stat`: one
 /// tick is 10 ms, so 300 ms at 100% costs about 30 of them and a sleeping wait about none. Context
 /// switches cannot tell a spin from a sleep, because a spin yields none at all: that is why the

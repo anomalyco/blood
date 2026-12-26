@@ -289,6 +289,115 @@ priv fn darwin_close(move fd: std.Option<std.os.Fd>, mask: u8) needs { std.os.Li
     darwin_release_locked(tbl, mask)
 }
 
+/// Returns the `BATCH_GUARD_BITS` subset owned by the active Darwin batch epoch (`0` when idle).
+/// Caller must hold `SIG_TBL_LOCK`.
+priv fn darwin_batch_guard_owned_locked(tbl: u64) -> u32 {
+    if std.rt.atomic_load_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_DEPTH, .Relaxed) == 0 {
+        return 0
+    }
+    std.rt.atomic_load_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_OWNED, .Relaxed)
+}
+
+/// Acquires one process-wide Darwin batch signal-guard hold under `SIG_TBL_LOCK`, writing the
+/// calling thread's effective pre-batch mask (with epoch-owned guard bits cleared) into `prior`.
+/// On `0 -> 1`, queries the caller's mask first and blocks only the `BATCH_GUARD_BITS` not already
+/// blocked on the caller, so pre-blocked bits stay untouched and are not propagated to other
+/// threads. On `N -> N+1`, re-asserts only the epoch-owned bits and clears them from `prior` so
+/// nested or overlapping batches neither pass blocked guard bits to children nor ignore pending
+/// signals. Returns `.Some(tbl)` when a refcount was taken, or `.None` on `sigprocmask` refusal or
+/// `u32.MAX` depth saturation.
+///
+/// Because Darwin `sigprocmask(2)` updates every thread's mask without returning other threads'
+/// prior masks, a guard bit blocked solely on another thread via `pthread_sigmask` before
+/// `0 -> 1` cannot be preserved across `1 -> 0`.
+priv fn std.darwin_batch_guard_enter(
+    mut prior: std.sys.SigSet,
+) -> std.Option<u64> needs { std.sys.ProcSys } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let tbl = sig_table_get()
+    sig_table_lock(tbl)
+    defer sig_table_unlock(tbl)
+    let depth = std.rt.atomic_load_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_DEPTH, .Relaxed)
+    if depth == std.u32.MAX { return .None }
+    if depth == 0 {
+        let empty = std.sys.SigSet { words: [0; 16] }
+        let cur = std.sys.SigSet { words: [0; 16] }
+        if std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut empty, mut cur) != 0 {
+            return .None
+        }
+        let want = std.sys.BATCH_GUARD_BITS & ~cur.words[0]
+        let owned: u32 = if want == 0 {
+            prior = cur
+            0
+        } else {
+            let block = std.sys.SigSet { words: [0; 16] }
+            block.words[0] = want
+            let before = std.sys.SigSet { words: [0; 16] }
+            if std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut block, mut before) != 0 {
+                prior = cur
+                return .None
+            }
+            prior = before
+            (want & ~before.words[0]).to_u32()
+        }
+        std.rt.atomic_store_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_OWNED, owned, .Relaxed)
+        std.rt.atomic_store_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_PENDING, 0, .Release)
+        std.rt.atomic_store_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_DEPTH, 1, .Relaxed)
+        return .Some(tbl)
+    }
+    let owned = std.rt.atomic_load_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_OWNED, .Relaxed)
+    let block = std.sys.SigSet { words: [0; 16] }
+    block.words[0] = owned.to_u64()
+    let cur = std.sys.SigSet { words: [0; 16] }
+    if std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut block, mut cur) != 0 {
+        return .None
+    }
+    cur.words[0] = cur.words[0] & ~owned.to_u64()
+    prior = cur
+    std.rt.atomic_store_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_DEPTH, depth + 1, .Relaxed)
+    .Some(tbl)
+}
+
+/// Releases one Darwin batch signal-guard hold under `SIG_TBL_LOCK`. Only the `1 -> 0` exit
+/// clears the epoch state and calls `sigprocmask(SIG_UNBLOCK)` on the owned bits, leaving
+/// pre-blocked guard bits and unrelated per-thread blocked signals intact.
+priv fn std.darwin_batch_guard_exit(tbl: u64) needs { std.sys.ProcSys } {
+    if !(std.os.target() is .MacOs) { return }
+    sig_table_lock(tbl)
+    defer sig_table_unlock(tbl)
+    let depth = std.rt.atomic_load_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_DEPTH, .Relaxed)
+    if depth == 0 { return }
+    let next = depth - 1
+    std.rt.atomic_store_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_DEPTH, next, .Relaxed)
+    if next != 0 { return }
+    let owned = std.rt.atomic_load_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_OWNED, .Relaxed)
+    std.rt.atomic_store_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_OWNED, 0, .Relaxed)
+    std.rt.atomic_store_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_PENDING, 0, .Release)
+    if owned != 0 {
+        let unblock = std.sys.SigSet { words: [0; 16] }
+        unblock.words[0] = owned.to_u64()
+        let was = std.sys.SigSet { words: [0; 16] }
+        let _ = std.sys.ProcSys.sigmask(std.os.SIG_UNBLOCK, mut unblock, mut was)
+    }
+}
+
+/// Publishes `local_hit` when it overlaps the epoch's owned guard bits and reports whether any
+/// active Darwin batch in this epoch has seen a pending owned guard signal. On XNU a
+/// process-directed signal blocked on all threads is queued on a single thread, so sharing the
+/// observation lets sibling batches abandon their children instead of holding the epoch open until
+/// they finish naturally. Caller must hold an active guard from [[std.darwin_batch_guard_enter]].
+priv fn std.darwin_batch_guard_pending(tbl: u64, local_hit: u64) -> bool {
+    if !(std.os.target() is .MacOs) { return local_hit != 0 }
+    if local_hit != 0 {
+        let owned = std.rt.atomic_load_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_OWNED, .Relaxed)
+        if (local_hit & owned.to_u64()) != 0 {
+            std.rt.atomic_store_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_PENDING, 1, .Release)
+        }
+        return true
+    }
+    std.rt.atomic_load_at<u32>(tbl + SIG_TBL_DARWIN_BATCH_PENDING, .Acquire) != 0
+}
+
 /// Retries Linux `sigaction(2)` across `EINTR`, in the loaded libc's struct layout.
 priv fn linux_sigaction_retry(num: i32, act: std.Option<std.os.LinuxSigaction>, mut old: std.os.LinuxSigaction) -> i32 {
     loop {
