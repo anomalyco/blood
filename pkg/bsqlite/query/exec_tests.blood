@@ -343,3 +343,162 @@ test "match_keys_order_limit accepts explicit and implicit rowid tiebreakers" {
         }
     }
 }
+
+test "non-constant DEFAULT (expr) keeps trimmed index scans and reads NULL on short rows" {
+    for expr in [
+        "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+        "datetime('now')",
+        "unixepoch()",
+        "lower(hex(randomblob(16)))",
+        "CAST(strftime('%s', 'now') AS INTEGER)",
+        "1 + 2",
+        "-(1 + 2)",
+        "'a' || 'b'",
+        "'a' GLOB 'b'",
+        "1 IN (1)",
+        "1 OR 0",
+        "NOT (1 AND 0)",
+        "~1",
+        "1 BETWEEN 0 AND 2",
+        "CAST(1 + 2 AS TEXT)",
+        "'x' COLLATE NOCASE",
+        "CAST('x' COLLATE NOCASE AS TEXT)",
+        "-(CURRENT_DATE)",
+        "CASE WHEN 1 THEN 'y' ELSE 'n' END",
+        "/* lead */ strftime('%s', 'now')",
+    ] {
+        let d = dflt_expr(expr.clone())
+        assert !dflt_short_unsupported(d)
+        assert dflt_needs_eval(d)
+        assert dflt_is_dynamic(d)
+    }
+    for expr in [
+        "CAST(5 AS TEXT)",
+        "/* lead */ CAST(5 AS TEXT)",
+        "-'5'",
+        "-('5')",
+        "-TRUE",
+        "-(0x8000000000000000)",
+        // SQLite 3.55.0 parse-time folds to TK_INTEGER (0/1).
+        "1 IS NOT NULL",
+        "1 IS (NULL)",
+        "1 IS DISTINCT FROM NULL",
+        "-(1 NOTNULL)",
+        "1 NOT IN ()",
+        "(1, 2) NOT IN ()",
+        "~1 NOT IN ()",
+        "strftime('%s', 'now') COLLATE BINARY NOT IN ()",
+        "CURRENT_DATE COLLATE BINARY NOT IN ()",
+        "(SELECT 1) NOT IN ()",
+        "CAST(1 NOT IN () AS TEXT)",
+        "1 AND 0",
+        "1 AND (1 IS NULL)",
+        "NOT 1 AND 0",
+        "CASE WHEN 1 THEN 1 END AND 0",
+        "EXISTS(SELECT 1) AND 0",
+        "random() COLLATE BINARY AND 0",
+        // Unparseable, unknown-function, and name-bearing defaults fail closed.
+        "\"foo\"",
+        "1 + foo",
+        "foo +",
+        "strftime(1, )",
+        "~",
+        "CAST(5)",
+        "my_udf()",
+        "sandbox(1, 5, 1)",
+    ] {
+        assert dflt_short_unsupported(dflt_expr(expr.clone()))
+    }
+    // UTF-8 BOM is whitespace in SQLite (so `DEFAULT (+ <BOM>(5))` folds to 5).
+    let boms: [[u8]; 3] = [b"+ \xef\xbb\xbf(5)", b"\xef\xbb\xbf5", b"+ \xef\xbb\xbf 5"]
+    for bom in boms {
+        let s = std.text.from_utf8_slice(bom)?
+        assert dflt_short_unsupported(dflt_expr(move s))
+    }
+    assert dflt_short_unsupported(.Unsupported)
+
+    provide { std.sys.MemFs } {
+        let path = "/exec_expr_dflt.db"
+        {
+            let db = Database.open_writer(path, "")?
+            defer Database.close(move db)
+            let pad = ""
+            for _ in 0..120 { pad.push("x") }
+            let vals = ""
+            for i in 1i64..=600i64 {
+                let sep = if i > 1 { "," } else { "" }
+                let ts = 1000 + (i / 3)
+                vals.push("$sep($i, '2025-01-01T00:$ts', '$pad')")
+            }
+            let _ = db.exec(
+                "PRAGMA page_size = 512;
+                 CREATE TABLE t_strf(id INTEGER PRIMARY KEY, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), body TEXT);
+                 CREATE INDEX ix_strf ON t_strf(created_at DESC, id DESC);
+                 CREATE TABLE t_add(id INTEGER PRIMARY KEY, k INT NOT NULL DEFAULT (1 + 2));
+                 CREATE INDEX ix_add ON t_add(k DESC, id DESC);
+                 CREATE TABLE t_cast(id INTEGER PRIMARY KEY, created_at TEXT NOT NULL DEFAULT (CAST('2025' AS TEXT)));
+                 CREATE INDEX ix_cast ON t_cast(created_at DESC, id DESC);
+                 CREATE TABLE t_neg(id INTEGER PRIMARY KEY, k TEXT DEFAULT (-'5'));
+                 CREATE INDEX ix_neg ON t_neg(k DESC, id DESC);
+                 CREATE TABLE t_cast_fn(id INTEGER PRIMARY KEY, k INT DEFAULT (CAST(strftime('%s', 'now') AS INTEGER)));
+                 CREATE INDEX ix_cast_fn ON t_cast_fn(k DESC, id DESC);
+                 CREATE TABLE t_fold(id INTEGER PRIMARY KEY, k INT DEFAULT (1 IS NOT NULL));
+                 CREATE INDEX ix_fold ON t_fold(k DESC, id DESC);
+                 INSERT INTO t_strf VALUES $vals;
+                 CREATE TABLE src(id INTEGER PRIMARY KEY);
+                 CREATE TABLE dst(id INTEGER PRIMARY KEY, v INT DEFAULT (1 + 2));
+                 CREATE TRIGGER tr_dst AFTER INSERT ON src BEGIN INSERT INTO dst(id) VALUES (NEW.id); END;
+                 INSERT INTO src VALUES (7);
+                 CREATE TABLE sr(id INTEGER PRIMARY KEY);
+                 INSERT INTO sr VALUES (1);
+                 ALTER TABLE sr ADD COLUMN c TEXT DEFAULT 'init';
+                 INSERT INTO sr VALUES (2, 'hi');",
+            )?
+            // Trigger INSERT omitting a non-constant DEFAULT (expr) column still evaluates it.
+            assert isp_query_tsv(mut db, "SELECT id, v FROM dst")?.0 == "7\t3\n"
+            // Short-row reads match SQLite 3.55.0: NULL for non-constant expr, Unsupported for unfolded constant expr.
+            let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+            let .Some(ti) = cat.schema.table_index("sr") else { fail Error.Corrupt }
+            for expr in ["strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", "1 + 2", "CAST(1 + 2 AS TEXT)", "CAST(strftime('%s', 'now') AS INTEGER)"] {
+                cat.schema.tables[ti].cols[1].dflt = dflt_expr(expr.clone())
+                let q = parse_bound("SELECT id, c FROM sr ORDER BY id", [])?
+                let env = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: cat.schema.hash_key }
+                let rel = relation()
+                let sink = Output.memory()
+                let _ = run_query(mut db.session.pager, mut q, cat.schema, mut env, Run { destination: .Typed, depth: 0 }, mut rel, mut sink)?
+                assert rel.rows.len() == 2
+                assert rel.rows[0].vals[1] is .Null
+                let .Text(s) = rel.rows[1].vals[1] else { fail Error.Corrupt }
+                assert s.view_of().eq(b"hi")
+            }
+            for expr in ["CAST(5 AS TEXT)", "-'5'", "-TRUE", "-(0x8000000000000000)", "1 IS NOT NULL", "1 NOT IN ()", "1 AND 0", "strftime('%s', 'now') COLLATE BINARY NOT IN ()"] {
+                cat.schema.tables[ti].cols[1].dflt = dflt_expr(expr.clone())
+                let q = parse_bound("SELECT id, c FROM sr ORDER BY id", [])?
+                let env = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: cat.schema.hash_key }
+                let rel = relation()
+                let sink = Output.memory()
+                assert (try run_query(mut db.session.pager, mut q, cat.schema, mut env, Run { destination: .Typed, depth: 0 }, mut rel, mut sink)) is .Err(.Unsupported)
+            }
+        }
+        let p = Pager.open(path)?
+        defer Pager.close(move p)
+        let s = load_schema(mut p)?
+        assert exec_trim(s, "SELECT id, created_at FROM t_strf ORDER BY created_at DESC, id DESC LIMIT 5")? == .Some((5, false))
+        assert exec_trim(s, "SELECT id, k FROM t_add ORDER BY k DESC, id DESC LIMIT 5")? == .Some((5, false))
+        assert exec_trim(s, "SELECT id, created_at FROM t_cast ORDER BY created_at DESC, id DESC LIMIT 5")? is .None
+        assert exec_trim(s, "SELECT id, k FROM t_neg ORDER BY k DESC, id DESC LIMIT 5")? is .None
+        assert exec_trim(s, "SELECT id, k FROM t_cast_fn ORDER BY k DESC, id DESC LIMIT 5")? == .Some((5, false))
+        assert exec_trim(s, "SELECT id, k FROM t_fold ORDER BY k DESC, id DESC LIMIT 5")? is .None
+
+        let ro = Database.open(path)?
+        defer Database.close(move ro)
+        let before = ro.session.pager.bytes_read
+        let (got, _) = isp_query_tsv(mut ro, "SELECT id, created_at FROM t_strf ORDER BY created_at DESC, id DESC LIMIT 5")?
+        let read_trimmed = ro.session.pager.bytes_read - before
+        let (want, _) = isp_query_tsv(mut ro, "SELECT id, created_at FROM t_strf NOT INDEXED ORDER BY created_at DESC, id DESC LIMIT 5")?
+        assert got == want
+        assert read_trimmed < 8192
+        let prep = fs_prepared(mut ro, "SELECT id, created_at FROM t_strf ORDER BY created_at DESC, id DESC LIMIT 5", [])?
+        assert prep == want
+    }
+}

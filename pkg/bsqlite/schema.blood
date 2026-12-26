@@ -18,18 +18,87 @@ priv enum Dflt {
     CurrentTime,
     CurrentTimestamp,
     /// A parenthesized default expression (`DEFAULT (unixepoch())`, `DEFAULT (1 + 2)`),
-    /// evaluated once per inserted row. Short-row reads still fail `Unsupported`
-    /// (SQLite forbids adding non-constant defaults to non-empty tables; constant
-    /// expression forms such as `DEFAULT (CAST(...))` on non-empty ALTER are not folded yet).
-    Expr(str),
+    /// evaluated once per inserted row and classified once at parse time for short-row
+    /// reads (`ShortDflt`). Full writer admission (`storage/admit.blood`) still rejects
+    /// short rows missing any `Dflt.Expr` column with `Unsupported`.
+    Expr(ExprDflt),
     /// A default this reader cannot evaluate; reading a short row for the column
     /// fails `Unsupported` instead of inventing a value.
     Unsupported,
 }
 
+/// Short-row read class of a `Dflt.Expr`, computed once when constructing `ExprDflt`.
+@derive(Copy, Eq)
+priv enum ShortDflt {
+    /// Proven non-constant in SQLite 3.55.0 (rejected on non-empty `ALTER TABLE ... ADD COLUMN`;
+    /// reads as `NULL` on short rows).
+    Null,
+    /// May fold to a constant in SQLite 3.55.0, or failed `.SchemaExpr` parsing;
+    /// short-row reads fail closed with `Error.Unsupported`.
+    MayBeConst,
+}
+
+/// Stored parenthesized default expression paired with its parse-time short-row class.
+/// `short` is a pure function of `text`, so derived `Eq` agrees with text equality.
+@derive(Eq)
+priv struct ExprDflt {
+    priv text: str,
+    priv short: ShortDflt,
+}
+
+/// Classify `expr` once using `parse_schema_expr` (`.SchemaExpr`, which keeps real call
+/// nodes and rejects unknown functions/collations and syntax errors). Returns `.MayBeConst`
+/// for anything SQLite 3.55.0 can evaluate via `sqlite3ValueFromExpr` (`pCtx = 0`) after
+/// its three parse-time folds to `TK_INTEGER` (`sqlite3ExprAnd` with `EP_IsFalse`,
+/// `sqlite3PExprIsNull`/`sqlite3PExprIs`, and empty `[NOT] IN ()`), and for any
+/// unparseable, non-plain, or name-bearing expression (including UTF-8 BOM tokens).
+priv fn classify_short_dflt(expr: str) -> ShortDflt {
+    let .Ok(q) = (try parse_schema_expr(expr)) else { return .MayBeConst }
+    if q.cols.len() != 1 || !is_plain_schema_query(q) { return .MayBeConst }
+    for n in q.exprs {
+        if n.kind is .Name(_) | .Col(_) | .CmpCol(_) | .Rowid | .Star | .Extension(_) | .Agg(_) | .Win(_) {
+            return .MayBeConst
+        }
+    }
+    let cur = q.cols[0].expr
+    for _ in 0..MAX_EXPR_DEPTH {
+        if cur.raw.to_u64() >= q.exprs.len() { return .MayBeConst }
+        let node = q.exprs[cur.raw]
+        if node.collate is .Some { return .Null }
+        match node.kind {
+            .Neg(inner) | .Positive(inner) | .Alias(inner) => cur = inner,
+            .Call(c) => {
+                if !(c.func is .Cast(_)) { return .Null }
+                if c.count != 1 || c.first.to_u64() >= q.args.len() { return .MayBeConst }
+                cur = q.args[c.first.to_u64()]
+            }
+            .Lit(_) | .Truth(_) | .Name(_) | .Col(_) | .CmpCol(_) | .Rowid |
+            .Star | .Extension(_) | .Agg(_) | .Win(_) => return .MayBeConst,
+            .And(_, _) | .IsNull(_) | .SetTest(_) => return .MayBeConst,
+            .InList(x) => return if x.count == 0 { .MayBeConst } else { .Null },
+            .Bin(x) => return if x.op == CMP_IS || x.op == CMP_IS_NOT { .MayBeConst } else { .Null },
+            .Not(_) | .Or(_, _) | .Between(_) | .Like(_) => return .Null,
+        }
+    }
+    .MayBeConst
+}
+
+priv fn dflt_expr(move text: str) -> Dflt {
+    let short = classify_short_dflt(text)
+    .Expr(ExprDflt { text: move text, short })
+}
+
+/// Whether `d` requires per-row expression evaluation (or deferred rejection) on insert.
+@inline
+priv fn dflt_needs_eval(d: Dflt) -> bool {
+    d is .Expr(_) | .Unsupported
+}
+
+/// Whether reading a missing trailing column (short record) with default `d` must fail
+/// `Error.Unsupported` because `d` may carry an unfolded non-NULL constant default.
 @inline
 priv fn dflt_short_unsupported(d: Dflt) -> bool {
-    d is .Expr(_) | .Unsupported
+    d is .Unsupported || (d is .Expr(e) && e.short is .MayBeConst)
 }
 
 @inline
@@ -39,7 +108,7 @@ priv fn dflt_is_clock(d: Dflt) -> bool {
 
 @inline
 priv fn dflt_is_dynamic(d: Dflt) -> bool {
-    dflt_is_clock(d) || dflt_short_unsupported(d)
+    dflt_is_clock(d) || dflt_needs_eval(d)
 }
 
 @derive(Copy, Eq)
@@ -525,7 +594,7 @@ priv fn parse_default_inner(b: [u8], at: u64, to: u64, depth: u64) -> ParsedDefa
         if close >= to { return ParsedDefault { value: .Unsupported, next: close } }
         let inner: ParsedDefault = parse_default_inner(b, lit_tok.off + 1, close, depth + 1)
         let after: Token = lex_at(b, inner.next)
-        let single_const: bool = !(inner.value is .Unsupported | .Expr(_)) && (after.kind == TK_END || tok_after(after) > close)
+        let single_const: bool = !dflt_needs_eval(inner.value) && (after.kind == TK_END || tok_after(after) > close)
         if single_const {
             if sign == '-' {
                 let value = negate_default(inner.value, inner.neg_lit)
@@ -540,7 +609,7 @@ priv fn parse_default_inner(b: [u8], at: u64, to: u64, depth: u64) -> ParsedDefa
         if depth == 0 {
             let expr: str = raw_text(b, Token { kind: TK_IDENT, off: lit_tok.off + 1, len: close - lit_tok.off - 1 }).trim()
             if expr.len() == 0 { return ParsedDefault { value: .Unsupported, next: close + 1 } }
-            return ParsedDefault { value: .Expr(expr), next: close + 1 }
+            return ParsedDefault { value: dflt_expr(move expr), next: close + 1 }
         }
         return ParsedDefault { value: .Unsupported, next: close + 1 }
     }
