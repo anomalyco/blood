@@ -14,7 +14,7 @@ blood load --stage-only .
 - `--stage-only` skips checking; `blood load .` checks the whole workspace.
 - The store lives in [the cache](#the-cache) (`--db DIR` overrides it). Keep it warm between runs.
 - Here, Blood uses the `std/` you're editing, not the compiler's bundled copy.
-- Commands pick up edits automatically; `--frozen` disables that and refuses changed files.
+- Commands pick up edits automatically; `--read-only-store` disables that and refuses changed files.
 - `blood --version` prints the active compiler.
 
 ## The loop

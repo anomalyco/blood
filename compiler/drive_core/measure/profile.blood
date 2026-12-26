@@ -58,6 +58,11 @@ pub enum ProfileStage {
     ProductPrep,
     NominalLabels,
     ReleaseForEmit,
+    StageParse,
+    StageIndex,
+    StageBind,
+    StageRecords,
+    StageImport,
 }
 
 /// Whether `s` is a nested sub-stage recorded inside an outer phase (so it must not be added
@@ -65,16 +70,18 @@ pub enum ProfileStage {
 pub fn ProfileStage.is_nested(s: ProfileStage) -> bool {
     match s {
         .LockWait | .CaptureStat | .CaptureReadHash | .CatalogReadUnpack | .FallbackFullStage |
-        .PublishCatalog | .PublishText | .EvidenceReplay => true
+        .PublishCatalog | .PublishText | .EvidenceReplay |
+        .StageParse | .StageIndex | .StageBind | .StageRecords | .StageImport => true
         _ => false
     }
 }
 
-/// The unique outer stage enclosing nested sub-stage `s`, or `None` when `s` is not nested
+/// The unique immediate stage enclosing nested sub-stage `s`, or `None` when `s` is not nested
 /// or can run under multiple outer stages (`CaptureStat`, `CaptureReadHash`, `LockWait`).
 pub fn ProfileStage.parent_stage(s: ProfileStage) -> Option<ProfileStage> {
     match s {
         .CatalogReadUnpack | .FallbackFullStage => .Some(.Stage)
+        .StageParse | .StageIndex | .StageBind | .StageRecords | .StageImport => .Some(.FallbackFullStage)
         .PublishCatalog | .PublishText => .Some(.CheckoutPublish)
         .EvidenceReplay => .Some(.Select)
         _ => .None
@@ -152,10 +159,16 @@ pub struct TimelineSpan {
 /// `bytes` only calls recorded through `record_cache`. The `rss_*` fields count only spans that
 /// sampled RSS at both ends: `rss_delta_bytes` sums resident bytes kept from enter to exit (a
 /// stage that frees what it allocates nets ~0) and `rss_peak_bytes` is the most seen inside one.
-/// `allocs` and `alloc_bytes` sum the calling thread's heap allocations inside spans opened by
-/// `start_span` or `advance_span`, net of `exclude_observer_allocs`. Totals are inclusive for
-/// overlapping/nested spans (unlike `nested_ns`, which adjusts time only); only profiles with
-/// `top_k > 0` sample them, so default telemetry runs read no heap counters.
+/// `allocs` and `alloc_bytes` sum the calling thread's heap allocations inside the `alloc_calls`
+/// spans opened by `start_span` or `advance_span`, net of `exclude_observer_allocs` (calls recorded
+/// through `record_stage` do not sample the heap). `total_allocs` and `total_alloc_bytes` sum
+/// process-wide allocations (owner thread plus completed worker jobs, also net of observer
+/// allocations) across the `total_alloc_calls` of those spans where
+/// `std.rt.rt_prof_snapshot_allocs` succeeded at both entry and exit; they are complete only when
+/// `alloc_calls > 0 && total_alloc_calls == alloc_calls` and never fall back to calling-thread
+/// counts. Totals are inclusive for overlapping/nested spans (unlike `nested_ns`, which adjusts
+/// time only); only profiles with `top_k > 0` sample them, so default telemetry runs read no heap
+/// counters.
 @derive(Copy)
 pub struct StageStat {
     calls: u64 = 0
@@ -169,6 +182,10 @@ pub struct StageStat {
     rss_peak_bytes: u64 = 0
     allocs: u64 = 0
     alloc_bytes: u64 = 0
+    pub total_allocs: u64 = 0
+    pub total_alloc_bytes: u64 = 0
+    pub alloc_calls: u64 = 0
+    pub total_alloc_calls: u64 = 0
 }
 
 /// Whether spans sample process RSS at their boundaries. `Live` costs one RSS and one peak-RSS
@@ -298,10 +315,13 @@ pub struct RunProfile {
     intervals: Vec<WallInterval> = []
     asks: Option<AskCounts> = Option<AskCounts>.None
     query: Option<QueryProfile> = Option<QueryProfile>.None
+    /// Number of `RunProfile.add_query` breakdown calls folded into `query`, excluding zero-time
+    /// marker-only calls (`fallback`, standalone `seal_hits`, and close counters).
+    priv query_breakdowns: u64 = 0
     emit: Option<EmitProfile> = Option<EmitProfile>.None
     /// Number of `RunProfile.add_emit` breakdown calls folded into `emit`, excluding zero-time
     /// `artifact_hit` markers (which record a cache hit outside any `ProfileStage.Emit` span).
-    emit_breakdowns: u64 = 0
+    priv emit_breakdowns: u64 = 0
     alloc: Option<MainThreadAlloc> = Option<MainThreadAlloc>.None
     total_alloc: Option<MainThreadAlloc> = Option<MainThreadAlloc>.None
     /// Profile-observer allocations on this thread excluded from `alloc` and `total_alloc` (not merged from shards).
@@ -313,10 +333,15 @@ pub struct RunProfile {
     rss: RssProbe = RssProbe.Off
 }
 
-/// Heap counters a span read on entry: the thread's raw totals and the observer allocations
-/// already excluded, so the exit read charges the stage only its own allocations.
+/// Heap counters a span read on entry: the calling thread's raw totals, the observer allocations
+/// already excluded, and an optional process-wide snapshot from `std.rt.rt_prof_snapshot_allocs`,
+/// so the exit read charges the stage only its own allocations.
 @derive(Copy)
-pub struct HeapMark { raw: MainThreadAlloc, observer: MainThreadAlloc }
+pub struct HeapMark {
+    raw: MainThreadAlloc
+    observer: MainThreadAlloc
+    priv total: Option<MainThreadAlloc> = .None
+}
 
 /// A timing in progress: Off when the profile is off, so no clock is read. `mem` is the RSS read
 /// on entry when the profile samples memory; `heap` the heap counters when it tracks allocations.
@@ -352,17 +377,31 @@ pub fn test_phase_trace(label: str, started: u64) needs { std.os.Libc } {
     let _ = (try std.os.eprint(profile_phase_line(label, started, std.rt.monotonic_ns()))).ok()
 }
 
+/// Saturating sum of the six disjoint measured `*_ns` wall-time fields inside `q` (excluding
+/// `leftover_ns`, which is itself the caller-computed wave residual).
+priv fn query_breakdown_ns(q: QueryProfile) -> u64 {
+    let a = std.u64.saturating_add(std.u64.saturating_add(q.pool_ns, q.accept_ns), q.replay_ns)
+    let b = std.u64.saturating_add(std.u64.saturating_add(q.lookup_ns, q.proof_ns), q.producer_ns)
+    std.u64.saturating_add(a, b)
+}
+
+/// Fold one query breakdown or counter marker into `p`. No-op when off. Increments
+/// `query_breakdowns` when `q` carries measured or leftover time or a `seal_misses` count,
+/// skipping zero-time marker-only calls (`fallback`, standalone `seal_hits`, and close counters).
 pub fn RunProfile.add_query(mut p: RunProfile, q: QueryProfile) {
     if !is_on(p) { return }
+    if query_breakdown_ns(q) > 0u64 || q.leftover_ns > 0u64 || q.seal_misses > 0u64 {
+        p.query_breakdowns = std.u64.saturating_add(p.query_breakdowns, 1u64)
+    }
     let sum = q
     if p.query is .Some(prior) {
-        sum.pool_ns += prior.pool_ns
-        sum.accept_ns += prior.accept_ns
-        sum.leftover_ns += prior.leftover_ns
-        sum.replay_ns += prior.replay_ns
-        sum.lookup_ns += prior.lookup_ns
-        sum.proof_ns += prior.proof_ns
-        sum.producer_ns += prior.producer_ns
+        sum.pool_ns = std.u64.saturating_add(sum.pool_ns, prior.pool_ns)
+        sum.accept_ns = std.u64.saturating_add(sum.accept_ns, prior.accept_ns)
+        sum.leftover_ns = std.u64.saturating_add(sum.leftover_ns, prior.leftover_ns)
+        sum.replay_ns = std.u64.saturating_add(sum.replay_ns, prior.replay_ns)
+        sum.lookup_ns = std.u64.saturating_add(sum.lookup_ns, prior.lookup_ns)
+        sum.proof_ns = std.u64.saturating_add(sum.proof_ns, prior.proof_ns)
+        sum.producer_ns = std.u64.saturating_add(sum.producer_ns, prior.producer_ns)
         sum.blocks += prior.blocks
         sum.pages += prior.pages
         sum.filter_reads += prior.filter_reads
@@ -391,15 +430,13 @@ pub fn RunProfile.add_query(mut p: RunProfile, q: QueryProfile) {
 
 /// Saturating sum of the ten disjoint `*_ns` wall-time fields inside `e`.
 priv fn emit_breakdown_ns(e: EmitProfile) -> u64 {
-    let a = profile_sat_add(
-        profile_sat_add(profile_sat_add(e.probe_ns, e.scan_ns), profile_sat_add(e.plan_ns, e.leaves_ns)),
-        e.ask_ns,
-    )
-    let b = profile_sat_add(
-        profile_sat_add(profile_sat_add(e.ir_ns, e.glue_ns), profile_sat_add(e.render_ns, e.publish_ns)),
-        e.fence_ns,
-    )
-    profile_sat_add(a, b)
+    let a0 = std.u64.saturating_add(e.probe_ns, e.scan_ns)
+    let a1 = std.u64.saturating_add(e.plan_ns, e.leaves_ns)
+    let a = std.u64.saturating_add(std.u64.saturating_add(a0, a1), e.ask_ns)
+    let b0 = std.u64.saturating_add(e.ir_ns, e.glue_ns)
+    let b1 = std.u64.saturating_add(e.render_ns, e.publish_ns)
+    let b = std.u64.saturating_add(std.u64.saturating_add(b0, b1), e.fence_ns)
+    std.u64.saturating_add(a, b)
 }
 
 /// Fold one emit's breakdown into `p`. No-op when off. Also increments `p.emit_breakdowns` for
@@ -408,20 +445,20 @@ priv fn emit_breakdown_ns(e: EmitProfile) -> u64 {
 pub fn RunProfile.add_emit(mut p: RunProfile, e: EmitProfile) {
     if !is_on(p) { return }
     if !e.artifact_hit || emit_breakdown_ns(e) > 0u64 {
-        p.emit_breakdowns = profile_sat_add(p.emit_breakdowns, 1u64)
+        p.emit_breakdowns = std.u64.saturating_add(p.emit_breakdowns, 1u64)
     }
     let sum = e
     if p.emit is .Some(prior) {
-        sum.probe_ns += prior.probe_ns
-        sum.scan_ns += prior.scan_ns
-        sum.plan_ns += prior.plan_ns
-        sum.leaves_ns += prior.leaves_ns
-        sum.ask_ns += prior.ask_ns
-        sum.ir_ns += prior.ir_ns
-        sum.glue_ns += prior.glue_ns
-        sum.render_ns += prior.render_ns
-        sum.publish_ns += prior.publish_ns
-        sum.fence_ns += prior.fence_ns
+        sum.probe_ns = std.u64.saturating_add(sum.probe_ns, prior.probe_ns)
+        sum.scan_ns = std.u64.saturating_add(sum.scan_ns, prior.scan_ns)
+        sum.plan_ns = std.u64.saturating_add(sum.plan_ns, prior.plan_ns)
+        sum.leaves_ns = std.u64.saturating_add(sum.leaves_ns, prior.leaves_ns)
+        sum.ask_ns = std.u64.saturating_add(sum.ask_ns, prior.ask_ns)
+        sum.ir_ns = std.u64.saturating_add(sum.ir_ns, prior.ir_ns)
+        sum.glue_ns = std.u64.saturating_add(sum.glue_ns, prior.glue_ns)
+        sum.render_ns = std.u64.saturating_add(sum.render_ns, prior.render_ns)
+        sum.publish_ns = std.u64.saturating_add(sum.publish_ns, prior.publish_ns)
+        sum.fence_ns = std.u64.saturating_add(sum.fence_ns, prior.fence_ns)
         sum.scan_hits += prior.scan_hits
         sum.scan_misses += prior.scan_misses
         sum.miss_edited += prior.miss_edited
@@ -467,8 +504,8 @@ pub fn RunProfile.set_main_thread_allocs(mut p: RunProfile, allocs: u64, bytes: 
 pub fn RunProfile.set_total_allocs(mut p: RunProfile, allocs: u64, bytes: u64) {
     if !is_on(p) { return }
     p.total_alloc = Option<MainThreadAlloc>.Some { value: MainThreadAlloc {
-        allocs: profile_sat_sub(allocs, p.observer_alloc.allocs),
-        bytes: profile_sat_sub(bytes, p.observer_alloc.bytes),
+        allocs: std.u64.saturating_sub(allocs, p.observer_alloc.allocs),
+        bytes: std.u64.saturating_sub(bytes, p.observer_alloc.bytes),
     } }
 }
 
@@ -534,7 +571,8 @@ priv fn profile_with_sink_at(sink: ProfileSink, origin_ns: u64) -> RunProfile {
 priv fn is_on(p: RunProfile) -> bool { p.mode is ProfileMode.On { .. } }
 
 /// Whether phase-level nested sub-stages (`CatalogReadUnpack`, `FallbackFullStage`,
-/// `PublishCatalog`, `PublishText`, `EvidenceReplay` — bounded per run, not per file) should
+/// `StageParse`..`StageImport`, `PublishCatalog`, `PublishText`, `EvidenceReplay` — bounded per
+/// run, not per file) should
 /// sample the clock. Enabled for all active profiles, including `ProfileSink.Telemetry`, so
 /// stage residuals stay populated under telemetry-only CLI runs without `--self-profile`.
 pub fn RunProfile.record_sub_stages(p: RunProfile) -> bool {
@@ -675,11 +713,31 @@ priv fn tracks_heap(p: RunProfile) -> bool {
     match p.mode { ProfileMode.Off => false, ProfileMode.On { top_k } => top_k > 0 }
 }
 
+/// Process-wide allocation snapshot, or `.None` when runtime counters are inactive, contended,
+/// called off the owner thread, or incomplete (for example while a peer worker job is in flight).
+priv fn snapshot_total_alloc() -> Option<MainThreadAlloc> {
+    match std.rt.rt_prof_snapshot_allocs() {
+        .Some((allocs, bytes)) => .Some(MainThreadAlloc { allocs, bytes })
+        .None => .None
+    }
+}
+
+/// Saturating `exit - enter` allocation delta after subtracting `obs` observer allocations.
+priv fn net_alloc_delta(enter: MainThreadAlloc, exit: MainThreadAlloc, obs: MainThreadAlloc) -> MainThreadAlloc {
+    let raw_a = std.u64.saturating_sub(exit.allocs, enter.allocs)
+    let raw_b = std.u64.saturating_sub(exit.bytes, enter.bytes)
+    MainThreadAlloc {
+        allocs: std.u64.saturating_sub(raw_a, obs.allocs),
+        bytes: std.u64.saturating_sub(raw_b, obs.bytes),
+    }
+}
+
 /// The heap counters now, when `p` tracks allocations.
 priv fn heap_mark(p: RunProfile) -> Option<HeapMark> {
-    if !tracks_heap(p) { return Option<HeapMark>.None }
+    if !tracks_heap(p) { return .None }
     let raw = MainThreadAlloc { allocs: std.perf.heap_allocs(), bytes: std.perf.heap_bytes() }
-    Option<HeapMark>.Some(HeapMark { raw, observer: p.observer_alloc })
+    let total = snapshot_total_alloc()
+    .Some(HeapMark { raw, observer: p.observer_alloc, total })
 }
 
 /// `span` carrying the heap counters read last, after the open's own bookkeeping.
@@ -690,22 +748,44 @@ priv fn span_with_heap(p: RunProfile, span: ProfileSpan) -> ProfileSpan {
     }
 }
 
-priv fn profile_sat_sub(a: u64, b: u64) -> u64 { if a >= b { a - b } else { 0u64 } }
-
-priv fn profile_sat_add(a: u64, b: u64) -> u64 { if std.u64.MAX - a < b { std.u64.MAX } else { a + b } }
+/// Pure core of `record_span_heap` at explicit exit readings, net of observer allocations recorded
+/// since `enter`. Increments `total_alloc_calls` only when both `enter.total` and `exit_total` are
+/// `.Some`, so partial snapshots never mix with calling-thread counts.
+priv fn record_span_heap_at(
+    mut p: RunProfile,
+    stage: ProfileStage,
+    enter: HeapMark,
+    exit_raw: MainThreadAlloc,
+    exit_total: Option<MainThreadAlloc>,
+) {
+    let obs = MainThreadAlloc {
+        allocs: std.u64.saturating_sub(p.observer_alloc.allocs, enter.observer.allocs),
+        bytes: std.u64.saturating_sub(p.observer_alloc.bytes, enter.observer.bytes),
+    }
+    let delta = net_alloc_delta(enter.raw, exit_raw, obs)
+    let i = stage.wire_ordinal()
+    p.stats[i].alloc_calls = std.u64.saturating_add(p.stats[i].alloc_calls, 1)
+    p.stats[i].allocs = std.u64.saturating_add(p.stats[i].allocs, delta.allocs)
+    p.stats[i].alloc_bytes = std.u64.saturating_add(p.stats[i].alloc_bytes, delta.bytes)
+    if enter.total is .Some(ts) {
+        if exit_total is .Some(te) {
+            let total_delta = net_alloc_delta(ts, te, obs)
+            p.stats[i].total_alloc_calls = std.u64.saturating_add(p.stats[i].total_alloc_calls, 1)
+            p.stats[i].total_allocs = std.u64.saturating_add(p.stats[i].total_allocs, total_delta.allocs)
+            p.stats[i].total_alloc_bytes = std.u64.saturating_add(p.stats[i].total_alloc_bytes, total_delta.bytes)
+        }
+    }
+}
 
 /// Charges `span`'s stage the heap allocations since it opened, net of observer allocations.
-/// Reads the counters first so the close's own bookkeeping is not charged. No-op unless the span
+/// Reads the counters first so the close's own bookkeeping is not charged, and queries
+/// `std.rt.rt_prof_snapshot_allocs` at exit only when entry captured one. No-op unless the span
 /// sampled on entry.
 priv fn record_span_heap(mut p: RunProfile, span: ProfileSpan) {
-    if span is ProfileSpan.Running { stage, heap: Option.Some(enter), .. } {
-        let a1 = std.perf.heap_allocs()
-        let b1 = std.perf.heap_bytes()
-        let da = profile_sat_sub(profile_sat_sub(a1, enter.raw.allocs), profile_sat_sub(p.observer_alloc.allocs, enter.observer.allocs))
-        let db = profile_sat_sub(profile_sat_sub(b1, enter.raw.bytes), profile_sat_sub(p.observer_alloc.bytes, enter.observer.bytes))
-        let i = stage.wire_ordinal()
-        p.stats[i].allocs = profile_sat_add(p.stats[i].allocs, da)
-        p.stats[i].alloc_bytes = profile_sat_add(p.stats[i].alloc_bytes, db)
+    if span is .Running { stage, heap: .Some(enter), .. } {
+        let exit_total: Option<MainThreadAlloc> = if enter.total is .Some(_) { snapshot_total_alloc() } else { .None }
+        let exit_raw = MainThreadAlloc { allocs: std.perf.heap_allocs(), bytes: std.perf.heap_bytes() }
+        record_span_heap_at(mut p, stage, enter, exit_raw, exit_total)
     }
 }
 
@@ -1009,39 +1089,43 @@ pub fn profile_unattributed_ns_for(p: RunProfile, wall_ns: u64) -> u64 {
     gap
 }
 
-/// Nanoseconds inside `stage` not accounted for by its disjoint sub-breakdown (`EmitProfile` for
-/// `Emit`, and unambiguous nested `parent_stage` children for `Stage`, `CheckoutPublish`, and
-/// `Select` when `RunProfile.record_sub_stages(p)` is true, which holds for all enabled sinks
-/// including `ProfileSink.Telemetry`, so `Stage`, `CheckoutPublish`, and `Select` residuals are
-/// emitted without `--self-profile` while per-file `CaptureStat`/`CaptureReadHash` remain
-/// excluded). `Check` is deferred until
-/// `QueryProfile.accept_ns` excludes nested `replay_ns`/`lookup_ns`.
+/// Nanoseconds inside `stage` not accounted for by its disjoint sub-breakdown (`QueryProfile` for
+/// `Check`, `EmitProfile` for `Emit`, and unambiguous immediate `parent_stage` children for
+/// `Stage`, `FallbackFullStage`, `CheckoutPublish`, and `Select` when
+/// `RunProfile.record_sub_stages(p)` is true, which holds for all enabled sinks including
+/// `ProfileSink.Telemetry`, so their residuals are emitted without `--self-profile` while per-file
+/// `CaptureStat`/`CaptureReadHash` remain excluded).
 /// Returns `None` when `p` is off, `stage` did not run, or no breakdown is active for `stage`.
+/// For `Check`, also returns `None` when `p.stats[Check].calls` exceeds `p.query_breakdowns`, so
+/// uncovered `Check` spans or zero-time marker-only `add_query` calls cannot inflate the residual
+/// (a zero-nanosecond `seal_hit` wave is conservatively treated like a standalone marker).
 /// For `Emit`, also returns `None` when `p.stats[Emit].calls` exceeds `p.emit_breakdowns`, so
 /// uncovered `Emit` spans mixed with an `add_emit` call (or paired only with a zero-time
 /// `artifact_hit` record) cannot inflate the residual. For `Select`, also returns `None` when
 /// nested `parent_stage` child calls (currently only `EvidenceReplay`, recorded at most once per
 /// `Select` span) are fewer than `p.stats[Select].calls`, so uncovered `Select` spans do not
-/// report their full duration as residual.
+/// report their full duration as residual. For `FallbackFullStage`, also returns `None` when
+/// `StageParse` calls are fewer than `p.stats[FallbackFullStage].calls`, so uncovered spans (or
+/// runs failing before staging begins) do not report their full duration as residual; when covered,
+/// the residual covers base-branch listing, mounted standard-library seeding/copying, path-retry
+/// filtering, and local teardown.
 pub fn profile_stage_residual_ns(p: RunProfile, stage: ProfileStage) -> Option<u64> {
     if !is_on(p) { return .None }
     let ord = stage.wire_ordinal()
     if ord >= p.stats.len() || p.stats[ord].calls == 0 { return .None }
     let total = p.stats[ord].total_ns
     match stage {
-        .Check => .None,
-        // Deferred: `QueryProfile.accept_ns` currently wraps nested `replay_ns` (`frontier_wait` ->
-        // `frontier_facet` in `compiler/query/wave.blood`) and `lookup_ns` (`readers` ->
-        // `foreign_readers` in `compiler/query/graph.blood`), while `replay_ns` can also run outside
-        // `accept_ns` (e.g. warm replay with `accept_ns == 0`). Subtracting them would double-count
-        // and understate `residual_ms.check`, masking `stage_unexplained` alarms; defer until
-        // admission timing excludes nested charges.
+        .Check => {
+            let .Some(q) = p.query else { return .None }
+            if p.query_breakdowns < p.stats[ord].calls { return .None }
+            .Some(profile_since_ns(query_breakdown_ns(q), total))
+        }
         .Emit => {
             let .Some(e) = p.emit else { return .None }
             if p.emit_breakdowns < p.stats[ord].calls { return .None }
             Option<u64>.Some(profile_since_ns(emit_breakdown_ns(e), total))
         }
-        .Stage | .CheckoutPublish | .Select => {
+        .Stage | .FallbackFullStage | .CheckoutPublish | .Select => {
             if !RunProfile.record_sub_stages(p) { return .None }
             let all = profile_stages()
             let limit = if p.stats.len() < all.len() { p.stats.len() } else { all.len() }
@@ -1049,11 +1133,15 @@ pub fn profile_stage_residual_ns(p: RunProfile, stage: ProfileStage) -> Option<u
             let child_calls: u64 = 0
             for i in 0..limit {
                 if all[i].parent_stage() is .Some(parent) && parent == stage {
-                    acc = profile_sat_add(acc, p.stats[i].total_ns)
-                    child_calls = profile_sat_add(child_calls, p.stats[i].calls)
+                    acc = std.u64.saturating_add(acc, p.stats[i].total_ns)
+                    child_calls = std.u64.saturating_add(child_calls, p.stats[i].calls)
                 }
             }
             if stage is .Select && child_calls < p.stats[ord].calls { return .None }
+            if stage is .FallbackFullStage {
+                let parse_ord = ProfileStage.StageParse.wire_ordinal()
+                if parse_ord >= p.stats.len() || p.stats[parse_ord].calls < p.stats[ord].calls { return .None }
+            }
             Option<u64>.Some(profile_since_ns(acc, total))
         }
         _ => .None
@@ -1164,12 +1252,14 @@ priv fn profile_has_rss(p: RunProfile) -> bool {
     }
 }
 
-/// `rss: parse +1.0G -> access +4.0G -> store_commit +12.0M`: what each sampled stage kept, in
-/// pipeline order, or nothing when no stage sampled RSS.
+/// `rss: parse +1.0G -> access +4.0G -> store_commit +12.0M`: what each sampled outer stage kept,
+/// in pipeline order, or nothing when no outer stage sampled RSS. Nested sub-stages are omitted
+/// here so their deltas are not double-counted; they still keep their table and JSON RSS fields.
 priv fn format_rss_staircase(p: RunProfile) -> str {
     if !profile_has_rss(p) { return "" }
     let all = profile_stages()
-    let steps: Vec<str> = ["${all[i].name()} ${profile_size_signed(p.stats[i].rss_delta_bytes)}" for i in 0..p.stats.len() if p.stats[i].rss_calls > 0]
+    let steps: Vec<str> = ["${all[i].name()} ${profile_size_signed(p.stats[i].rss_delta_bytes)}" for i in 0..p.stats.len() if p.stats[i].rss_calls > 0 && !all[i].is_nested()]
+    if steps.len() == 0 { return "" }
     let sep = " -> "
     "rss: ${std.text.join(steps, sep)}\n"
 }
@@ -1278,8 +1368,10 @@ priv fn format_asks_text(p: RunProfile) -> str {
 }
 
 /// One stage's JSON object; `rss_delta_bytes` and `rss_peak_bytes` appear only on stages that
-/// sampled RSS, and `allocs` and `alloc_bytes` only on stages that counted heap allocations, so
-/// reports without sampling keep their exact shape.
+/// sampled RSS, `allocs` and `alloc_bytes` only on stages with nonzero calling-thread allocations,
+/// and `total_allocs` and `total_alloc_bytes` only when every heap-sampled span captured a complete
+/// process-wide snapshot and the sum is nonzero, so reports without sampling keep their exact
+/// shape.
 priv fn profile_stage_json(s: ProfileStage, st: StageStat) -> str {
     let fields: Vec<(str, str)> = [("stage", json_str(s.name())), ("calls", "${st.calls}"), ("total_ns", "${st.total_ns}"), ("max_ns", "${st.max_ns}"), ("hits", "${st.hits}"), ("misses", "${st.misses}"), ("bytes", "${st.bytes}")]
     if st.rss_calls > 0 {
@@ -1289,6 +1381,10 @@ priv fn profile_stage_json(s: ProfileStage, st: StageStat) -> str {
     if st.allocs > 0 || st.alloc_bytes > 0 {
         fields.push(("allocs", "${st.allocs}"))
         fields.push(("alloc_bytes", "${st.alloc_bytes}"))
+    }
+    if st.alloc_calls > 0 && st.total_alloc_calls == st.alloc_calls && (st.total_allocs > 0 || st.total_alloc_bytes > 0) {
+        fields.push(("total_allocs", "${st.total_allocs}"))
+        fields.push(("total_alloc_bytes", "${st.total_alloc_bytes}"))
     }
     json_obj(fields)
 }
@@ -1392,7 +1488,9 @@ priv fn format_profile_json_with(p: RunProfile, peak_rss: Option<u64>) -> str {
 
 /// The machine report, one JSON object: `{"profile":1,"mode":"off"}` when off; else the mode,
 /// `top_k`, `wall_ns`, `stage_ns`, `unattributed_ns`, every stage with a call in pipeline order
-/// (with `rss_delta_bytes` and `rss_peak_bytes` when it sampled RSS),
+/// (with `rss_delta_bytes`/`rss_peak_bytes` when it sampled RSS, `allocs`/`alloc_bytes` for nonzero
+/// calling-thread allocations, and `total_allocs`/`total_alloc_bytes` when every heap-sampled span
+/// had a complete process-wide snapshot with a nonzero sum),
 /// the slowest items slowest first, `asks`, and `peak_rss_bytes` (`null` when unavailable), then
 /// the optional `query`, `emit`, `alloc` and `slowest_tests` (only when a test was offered).
 /// Times are exact nanoseconds so two runs diff without rounding.
