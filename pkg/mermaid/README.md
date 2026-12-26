@@ -1,6 +1,6 @@
 # mermaid
 
-Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, engine-neutral `Scene` IR, and static SVG 1.1 exporter in `namespace mermaid`. The package uses `caps: []` and contains zero `unsafe` and zero FFI.
+Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, engine-neutral `Scene` IR, static SVG 1.1 exporter, and bounded monospace plain-text renderer in `namespace mermaid`. The package uses `caps: []` and contains zero `unsafe` and zero FFI.
 
 ## Dependencies and capabilities
 
@@ -69,18 +69,18 @@ Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, eng
 - `may_draw`: cheap source check for whether a streaming preview is ready to draw.
 - `layout`, `layout_with`, `layout_flowchart`, `layout_sequence`, `layout_state`, `layout_pie`, `layout_class`: lay out a diagram into a `Scene` using a `Style` (and a caller-supplied `TextMeasure` via `layout_with` / `layout_flowchart` / `layout_sequence` / `layout_state` / `layout_pie` / `layout_class`).
 - `to_svg`, `to_svg_bare`, `render_svg`, `render_svg_bare`, `render_svg_with`: export a `Scene` as a standalone SVG document or a bare SVG fragment.
-- `to_text`, `render_text`, `render_text_with_limits`, `TextOptions`, `TextCharset`: render a `Scene` or Mermaid source onto a bounded plain-text monospace grid (Unicode box-drawing or pure ASCII).
+- `to_text`, `render_text`, `TextOptions`, `TextOptions.Charset`: render a `Scene` or Mermaid source onto a bounded plain-text monospace grid (Unicode box-drawing or pure ASCII).
 - `TextMeasure`, `HeadlessMeasure`: zero-FFI text measurement trait and deterministic headless implementation.
 - `Style.dark`, `Style.light`: built-in dark and light palettes.
 - `Scene`, `Error`, `Limits`: engine-neutral geometry IR, structured parse and layout errors, and resource bounds.
 
 ## Monospace text output
 
-`render_text` and `render_text_with_limits` parse with `parse_with_limits`, lay out with a cell-aligned `TextMeasure` (8 × 16 pt per cell) and tuned `Style`, and rasterize the resulting `Scene` via `to_text`. `Diagram.Pie` renders directly from its parsed slices as a horizontal bar chart with rounded percentages, optional title, and `[value]` suffixes when `showData` is set.
+`render_text` parses with `parse_with_limits` using `options.limits`, lays out with a cell-aligned `TextMeasure` (8 × 16 pt per cell) and tuned `Style`, and rasterizes the resulting `Scene` via `to_text`. `Diagram.Pie` renders directly from its parsed slices as a horizontal bar chart with rounded percentages, optional title, and `[value]` suffixes when `showData` is set.
 
-- `TextOptions` configures `charset` (`TextCharset.Unicode` default, or `TextCharset.Ascii`), `max_cols` (default `120`), and `max_rows` (default `120`).
+- `TextOptions` configures `charset` (`TextOptions.Charset.Unicode` default, or `TextOptions.Charset.Ascii`), `max_cols` (default `120`), `max_rows` (default `120`), and `limits` (default `Limits {}`, enforced by `render_text` and ignored by `to_text`).
 - `to_text` accepts any laid-out `Scene`, draws fills and strokes in layer order using directional box-drawing masks (merging corners, junctions, rounded rects, dotted and thick strokes), places arrowheads and `[*]` state markers, and draws labels last using `std.text` display widths.
-- Trailing spaces and trailing blank lines are trimmed; zero bounds, empty scenes, and non-finite coordinates are handled safely without unbounded allocation.
+- Zero-width scalars (C0 controls and combining marks) are omitted. Trailing spaces and trailing blank lines are trimmed; zero bounds, empty scenes, and non-finite coordinates are handled safely without unbounded allocation.
 
 ## pkg/ui adapter mapping
 
