@@ -9,6 +9,8 @@
 // shifted by a fraction of a pixel (TextRun.shift) landed that fraction from its rest.
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -506,6 +508,98 @@ static bool present_center_bgra(uint64_t host, uint8_t *px, size_t len, uint32_t
     return true;
 }
 
+static uint64_t smoke_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000uLL + (uint64_t)ts.tv_nsec;
+}
+
+static char *splice_wgsl(const char *anchor, const char *insert, bool after, size_t *out_len) {
+    const size_t base_len = sizeof(ui_shaders_wgsl) - 1u;
+    const char *at = strstr(ui_shaders_wgsl, anchor);
+    if (!at) return NULL;
+    size_t ins_len = strlen(insert);
+    size_t head = (size_t)(at - ui_shaders_wgsl) + (after ? strlen(anchor) : 0u);
+    char *buf = malloc(base_len + ins_len + 1u);
+    if (!buf) return NULL;
+    memcpy(buf, ui_shaders_wgsl, head);
+    memcpy(buf + head, insert, ins_len);
+    memcpy(buf + head + ins_len, ui_shaders_wgsl + head, base_len - head + 1u);
+    *out_len = base_len + ins_len;
+    return buf;
+}
+
+static void drain_host_events(uint64_t host) {
+    HostEvent ev[8];
+    while (blood_linux_poll(host, 0, ev, 8) > 0uLL) {}
+}
+
+// Waits until shader_reload_status leaves BUSY (1), either by pumping blood_linux_poll until an
+// EV_TICK wake also arrives (use_poll=true) or by polling status alone (use_poll=false).
+static uint64_t wait_reload(uint64_t host, uint8_t *msg, size_t msg_cap, bool use_poll, bool *saw_tick_out, bool *saw_busy_io) {
+    const uint64_t deadline = smoke_now_ns() + 15000000000uLL;
+    bool saw_tick = false;
+    uint64_t packed = 0uLL;
+    for (;;) {
+        packed = blood_ui_shader_reload_status(host, msg, (uint64_t)msg_cap);
+        uint32_t state = (uint32_t)((packed >> 32) & 0xFu);
+        if (state == 1u && saw_busy_io) *saw_busy_io = true;
+        if (state != 1u && (!use_poll || saw_tick)) break;
+        if (smoke_now_ns() >= deadline) break;
+        if (use_poll) {
+            HostEvent ev[8];
+            uint64_t nev = blood_linux_poll(host, 20, ev, 8);
+            for (uint64_t i = 0; i < nev; i++) if (ev[i].kind == 1u) saw_tick = true;
+        } else {
+            struct timespec ts = { 0, 1000000L };
+            nanosleep(&ts, NULL);
+        }
+    }
+    if (saw_tick_out) *saw_tick_out = saw_tick;
+    return packed;
+}
+
+typedef struct {
+    uint64_t      host;
+    const char   *src_a;
+    size_t        len_a;
+    const char   *src_b;
+    size_t        len_b;
+    int           iters;
+    atomic_bool  *saw_busy;
+    atomic_bool  *failed;
+    atomic_int   *done_count;
+} ReloadStressArg;
+
+static void *reload_stress_thread(void *arg) {
+    ReloadStressArg *a = (ReloadStressArg *)arg;
+    uint8_t buf[128];
+    for (int i = 0; i < a->iters; i++) {
+        const char *src = (i & 1) == 0 ? a->src_a : a->src_b;
+        size_t slen = (i & 1) == 0 ? a->len_a : a->len_b;
+        if (blood_ui_reload_shaders(a->host, (const uint8_t *)src, (uint64_t)slen) != 1uLL) {
+            atomic_store_explicit(a->failed, true, memory_order_release);
+            break;
+        }
+        uint64_t packed = blood_ui_shader_reload_status(a->host, buf, sizeof(buf));
+        uint32_t state = (uint32_t)((packed >> 32) & 0xFu);
+        if (state == 1u) atomic_store_explicit(a->saw_busy, true, memory_order_release);
+        if (state < 1u || state > 3u) {
+            atomic_store_explicit(a->failed, true, memory_order_release);
+            break;
+        }
+        if ((i % 2) == 1) {
+            struct timespec ts = { 0, 2000000L };
+            nanosleep(&ts, NULL);
+        }
+    }
+    atomic_fetch_add_explicit(a->done_count, 1, memory_order_release);
+    return NULL;
+}
+
+static bool is_red_bgra(const uint8_t c[4]) { return c[2] > 200u && c[1] < 30u && c[0] < 30u; }
+static bool is_green_bgra(const uint8_t c[4]) { return c[1] > 200u && c[2] < 30u && c[0] < 30u; }
+
 static bool reloads_shaders(void) {
     if ((blood_ui_capabilities() & UI_CAP_SHADER_RELOAD) == 0uLL) return false;
     static const char title[] = "Reload";
@@ -530,49 +624,40 @@ static bool reloads_shaders(void) {
     uint32_t w = (uint32_t)(dim >> 32), h = (uint32_t)dim;
     size_t len = (size_t)w * h * 4u;
     uint8_t *px = len ? malloc(len) : NULL;
-    ok = ok && px != NULL;
+    uint8_t *green_px = len ? malloc(len) : NULL;
+    ok = ok && px != NULL && green_px != NULL;
 
     uint8_t bgra[4] = { 0 };
-    ok = ok && present_center_bgra(host, px, len, w, h, bgra)
-        && bgra[2] > 200u && bgra[1] < 30u && bgra[0] < 30u;
+    ok = ok && present_center_bgra(host, px, len, w, h, bgra) && is_red_bgra(bgra);
 
-    // Build a valid override that paints kind-0 quads solid green.
-    static const char anchor[] = "if (q.kind == 1u) {";
-    static const char inject[] = "if (q.kind == 0u) { return vec4<f32>(0.0, 1.0, 0.0, 1.0); }\n    ";
-    const char *at = strstr(ui_shaders_wgsl, anchor);
-    size_t green_len = at ? base_len + (sizeof(inject) - 1u) : 0u;
-    char *green = green_len ? malloc(green_len + 1u) : NULL;
-    if (green && at) {
-        size_t head = (size_t)(at - ui_shaders_wgsl);
-        memcpy(green, ui_shaders_wgsl, head);
-        memcpy(green + head, inject, sizeof(inject) - 1u);
-        memcpy(green + head + (sizeof(inject) - 1u), at, base_len - head + 1u);
-    } else {
-        ok = false;
-    }
+    size_t green_len = 0u, big_uni_len = 0u;
+    char *green = splice_wgsl("if (q.kind == 1u) {",
+        "if (q.kind == 0u) { return vec4<f32>(0.0, 1.0, 0.0, 1.0); }\n    ", false, &green_len);
+    char *big_uni = splice_wgsl("frame_ix: u32,\n", "    extra: vec4<f32>,\n", true, &big_uni_len);
+    ok = ok && green != NULL && big_uni != NULL;
 
-    // 1. Valid WGSL reload succeeds (OK = 2, gen = 1), wakes poll with EV_TICK, and paints green.
+    bool saw_busy = false;
+    bool saw_tick = false;
+
+    // 1. Valid WGSL reload publishes BUSY/completes async (OK = 2, gen = 1), wakes poll with EV_TICK, paints green.
     if (ok && blood_ui_reload_shaders(host, (const uint8_t *)green, (uint64_t)green_len) == 1uLL) {
-        uint64_t st = blood_ui_shader_reload_status(host, msg, sizeof(msg));
+        uint64_t st = wait_reload(host, msg, sizeof(msg), true, &saw_tick, &saw_busy);
         uint64_t st_no_buf = blood_ui_shader_reload_status(host, NULL, 0uLL);
-        HostEvent ev[8];
-        uint64_t nev = blood_linux_poll(host, 0, ev, 8);
-        bool saw_tick = false;
-        for (uint64_t i = 0; i < nev; i++) if (ev[i].kind == 1u) saw_tick = true;
         ok = (uint32_t)st == 1u && ((st >> 32) & 0xFu) == 2u && ((st >> 52) & 0xFFFu) > 0u
             && (uint32_t)st_no_buf == 1u && ((st_no_buf >> 32) & 0xFu) == 2u && ((st_no_buf >> 52) & 0xFFFu) == 0u
             && saw_tick
-            && present_center_bgra(host, px, len, w, h, bgra)
-            && bgra[1] > 200u && bgra[2] < 30u && bgra[0] < 30u;
+            && present_center_bgra(host, px, len, w, h, bgra) && is_green_bgra(bgra);
+        if (ok) memcpy(green_px, px, len);
+        drain_host_events(host);
     } else {
         ok = false;
     }
 
-    // 2. Invalid WGSL fails (ERROR = 3, gen = 2, non-empty message) and keeps the green pipeline.
+    // 2. Invalid WGSL completes without calling poll (ERROR = 3, gen = 2) and preserves exact green pixels.
     static const char bad_wgsl[] = "@fragment fn broken( { nope";
     if (ok && blood_ui_reload_shaders(host, (const uint8_t *)bad_wgsl, sizeof(bad_wgsl) - 1u) == 1uLL) {
         memset(msg, 0, sizeof(msg));
-        uint64_t st = blood_ui_shader_reload_status(host, msg, sizeof(msg));
+        uint64_t st = wait_reload(host, msg, sizeof(msg), false, NULL, &saw_busy);
         uint8_t small[9];
         memset(small, 0xAA, sizeof(small));
         uint64_t st_small = blood_ui_shader_reload_status(host, small, 8uLL);
@@ -581,38 +666,134 @@ static bool reloads_shaders(void) {
         ok = (uint32_t)st == 2u && ((st >> 32) & 0xFu) == 3u && mlen > 0u && msg[0] != 0u
             && slen > 0u && slen <= 8u && small[8] == 0xAAu
             && present_center_bgra(host, px, len, w, h, bgra)
-            && bgra[1] > 200u && bgra[2] < 30u && bgra[0] < 30u;
+            && memcmp(px, green_px, len) == 0;
+        drain_host_events(host);
     } else {
         ok = false;
     }
 
-    // 3. Valid WGSL missing required entry points fails PSO creation and keeps the green pipeline.
+    // 3. Valid WGSL missing required entry points fails PSO creation and preserves exact green pixels.
     static const char missing_ep[] = "@vertex fn only_vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }\n";
     if (ok && blood_ui_reload_shaders(host, (const uint8_t *)missing_ep, sizeof(missing_ep) - 1u) == 1uLL) {
         memset(msg, 0, sizeof(msg));
-        uint64_t st = blood_ui_shader_reload_status(host, msg, sizeof(msg));
+        uint64_t st = wait_reload(host, msg, sizeof(msg), false, NULL, &saw_busy);
         ok = (uint32_t)st == 3u && ((st >> 32) & 0xFu) == 3u && ((st >> 52) & 0xFFFu) > 0u && msg[0] != 0u
             && present_center_bgra(host, px, len, w, h, bgra)
-            && bgra[1] > 200u && bgra[2] < 30u && bgra[0] < 30u;
+            && memcmp(px, green_px, len) == 0;
+        drain_host_events(host);
     } else {
         ok = false;
     }
 
-    // 4. Reloading stock WGSL restores the original red pipeline (OK = 2, gen = 4).
-    if (ok && blood_ui_reload_shaders(host, (const uint8_t *)ui_shaders_wgsl, (uint64_t)base_len) == 1uLL) {
-        uint64_t st = blood_ui_shader_reload_status(host, msg, sizeof(msg));
-        ok = (uint32_t)st == 4u && ((st >> 32) & 0xFu) == 2u
+    // 4. Otherwise-valid WGSL that grows FrameUniforms is rejected at PSO creation (minBindingSize)
+    // and keeps the exact previous pixels instead of breaking subsequent draws.
+    if (ok && blood_ui_reload_shaders(host, (const uint8_t *)big_uni, (uint64_t)big_uni_len) == 1uLL) {
+        memset(msg, 0, sizeof(msg));
+        uint64_t st = wait_reload(host, msg, sizeof(msg), false, NULL, &saw_busy);
+        ok = (uint32_t)st == 4u && ((st >> 32) & 0xFu) == 3u && ((st >> 52) & 0xFFFu) > 0u && msg[0] != 0u
             && present_center_bgra(host, px, len, w, h, bgra)
-            && bgra[2] > 200u && bgra[1] < 30u && bgra[0] < 30u;
+            && memcmp(px, green_px, len) == 0;
+        drain_host_events(host);
     } else {
         ok = false;
     }
 
-    free(green);
-    free(px);
-    blood_linux_close(host);
+    // 5. Invalid WGSL quoting "device is lost" reports ERROR without latching device loss.
+    static const char lost_text_wgsl[] = "// device is lost\nlet x = device is lost;\n";
+    if (ok && blood_ui_reload_shaders(host, (const uint8_t *)lost_text_wgsl, sizeof(lost_text_wgsl) - 1u) == 1uLL) {
+        memset(msg, 0, sizeof(msg));
+        uint64_t st = wait_reload(host, msg, sizeof(msg), false, NULL, &saw_busy);
+        ok = (uint32_t)st == 5u && ((st >> 32) & 0xFu) == 3u && ((st >> 52) & 0xFFFu) > 0u && msg[0] != 0u
+            && present_center_bgra(host, px, len, w, h, bgra)
+            && memcmp(px, green_px, len) == 0;
+        drain_host_events(host);
+    } else {
+        ok = false;
+    }
+
+    // 6. Reloading stock WGSL still succeeds after step 5 and restores red (OK = 2, gen = 6).
+    if (ok && blood_ui_reload_shaders(host, (const uint8_t *)ui_shaders_wgsl, (uint64_t)base_len) == 1uLL) {
+        saw_tick = false;
+        uint64_t st = wait_reload(host, msg, sizeof(msg), true, &saw_tick, &saw_busy);
+        ok = (uint32_t)st == 6u && ((st >> 32) & 0xFu) == 2u && saw_tick
+            && present_center_bgra(host, px, len, w, h, bgra) && is_red_bgra(bgra);
+        drain_host_events(host);
+    } else {
+        ok = false;
+    }
+
+    // 7. Back-to-back reloads coalesce latest-wins: final green override wins over earlier bad WGSL.
+    if (ok && blood_ui_reload_shaders(host, (const uint8_t *)ui_shaders_wgsl, (uint64_t)base_len) == 1uLL
+           && blood_ui_reload_shaders(host, (const uint8_t *)bad_wgsl, sizeof(bad_wgsl) - 1u) == 1uLL
+           && blood_ui_reload_shaders(host, (const uint8_t *)green, (uint64_t)green_len) == 1uLL) {
+        uint64_t st = wait_reload(host, msg, sizeof(msg), false, NULL, &saw_busy);
+        ok = (uint32_t)st >= 7u && ((st >> 32) & 0xFu) == 2u
+            && present_center_bgra(host, px, len, w, h, bgra) && is_green_bgra(bgra);
+        drain_host_events(host);
+    } else {
+        ok = false;
+    }
+
+    // 8. Concurrent reload callers + main-thread rendering/polling never race, UAF, or corrupt frames.
+    if (ok) {
+        atomic_bool stress_busy = false;
+        atomic_bool stress_failed = false;
+        atomic_int done_count = 0;
+        ReloadStressArg args[3] = {
+            { host, green, green_len, ui_shaders_wgsl, base_len, 6, &stress_busy, &stress_failed, &done_count },
+            { host, ui_shaders_wgsl, base_len, green, green_len, 6, &stress_busy, &stress_failed, &done_count },
+            { host, bad_wgsl, sizeof(bad_wgsl) - 1u, green, green_len, 6, &stress_busy, &stress_failed, &done_count },
+        };
+        pthread_t th[3];
+        int spawned = 0;
+        for (int i = 0; i < 3; i++) {
+            if (pthread_create(&th[i], NULL, reload_stress_thread, &args[i]) != 0) { ok = false; break; }
+            spawned++;
+        }
+        while (atomic_load_explicit(&done_count, memory_order_acquire) < spawned) {
+            if (!present_center_bgra(host, px, len, w, h, bgra) || (!is_red_bgra(bgra) && !is_green_bgra(bgra))) {
+                ok = false;
+            }
+            drain_host_events(host);
+        }
+        for (int i = 0; i < spawned; i++) (void)pthread_join(th[i], NULL);
+        if (atomic_load_explicit(&stress_busy, memory_order_acquire)) saw_busy = true;
+        if (atomic_load_explicit(&stress_failed, memory_order_acquire)) ok = false;
+        uint64_t settled = wait_reload(host, msg, sizeof(msg), false, NULL, &saw_busy);
+        uint32_t settled_state = (uint32_t)((settled >> 32) & 0xFu);
+        ok = ok && (settled_state == 2u || settled_state == 3u)
+            && present_center_bgra(host, px, len, w, h, bgra)
+            && (is_red_bgra(bgra) || is_green_bgra(bgra));
+    }
+
+    // 9. Immediate close while reloads are queued/in flight cancels and joins cleanly.
+    if (ok) {
+        ok = blood_ui_reload_shaders(host, (const uint8_t *)green, (uint64_t)green_len) == 1uLL
+            && blood_ui_reload_shaders(host, (const uint8_t *)ui_shaders_wgsl, (uint64_t)base_len) == 1uLL;
+    }
+    blood_ui_close(host);
     ok = ok && blood_ui_reload_shaders(host, (const uint8_t *)ui_shaders_wgsl, (uint64_t)base_len) == 0uLL
         && blood_ui_shader_reload_status(host, msg, sizeof(msg)) == 0uLL;
+
+    if (ok) {
+        uint64_t h2 = blood_ui_open(32, 32, (const uint8_t *)title, sizeof(title) - 1u,
+                                    UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+        if (!h2) {
+            ok = false;
+        } else {
+            bool queued = blood_ui_reload_shaders(h2, (const uint8_t *)green, (uint64_t)green_len) == 1uLL;
+            uint64_t imm = blood_ui_shader_reload_status(h2, NULL, 0uLL);
+            if (((imm >> 32) & 0xFu) == 1u) saw_busy = true;
+            blood_ui_close(h2);
+            ok = queued;
+        }
+    }
+
+    ok = ok && saw_busy;
+    free(big_uni);
+    free(green);
+    free(green_px);
+    free(px);
     return ok;
 }
 

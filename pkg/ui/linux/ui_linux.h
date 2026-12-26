@@ -249,9 +249,12 @@ void     ui_gpu_release_image(UiGpu *g, uint32_t image);
 UiText  *ui_gpu_text(UiGpu *g);
 bool     ui_gpu_save_png(UiGpu *g, const char *path);
 uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap);
-// Recompiles all scene pipelines from WGSL source and swaps them atomically on success.
-// Returns true when the request was accepted (inspect ui_gpu_shader_reload_status for OK/ERROR),
-// or false on invalid input (NULL, empty, > 8 MiB, embedded NUL, invalid UTF-8) or unavailable GPU.
+// Registers a completion callback invoked from the shader-reload worker (with no GPU locks held)
+// after a non-superseded reload commits OK or ERROR. ui_gpu_destroy joins the worker before return.
+void     ui_gpu_set_shader_ready_cb(UiGpu *g, void (*cb)(void *), void *ctx);
+// Queues an async recompile of all scene pipelines from WGSL source (latest-wins coalescing),
+// publishing SHADER_RELOAD_BUSY before returning true. Returns false without changing status on
+// invalid input (NULL, empty, > 8 MiB, embedded NUL, invalid UTF-8), worker failure, or lost GPU.
 bool     ui_gpu_reload_shaders(UiGpu *g, const uint8_t *wgsl_src, uint64_t len);
 // Packed status matching WindowHost.shader_reload_status:
 // gen_u32 | (state << 32) | (ms_u16 << 36) | (msg_len_u12 << 52).
