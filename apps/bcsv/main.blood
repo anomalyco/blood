@@ -12,7 +12,7 @@ CSV output keeps the input dialect. to-tsv uses tab and double quote.
 exit: 0 ok or closed pipe, 2 usage, parse or I/O error
 """
 
-/// `bcsv`: CLI parsing, high-water-mark buffered stdout encoding, 64 KiB streaming chunk I/O over
+/// `bcsv`: CLI parsing, high-water-mark buffered stdout encoding, 256 KiB streaming chunk I/O over
 /// `pkg/csv`'s `StreamReader`, dispatch, and actionable 1-line error reporting. CSV/TSV sinks and
 /// transforms live in `ops.blood`; all parsing rules live in `pkg/csv`.
 pub enum Fault {
@@ -24,7 +24,10 @@ pub enum BadUtf8 {
     Invalid { line: u64, at: u64 }
 }
 
-priv const IN_CHUNK: u64 = 65536u64
+priv const IN_CHUNK: u64 = 262144u64
+priv const AUTO_JOBS_MIN_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const AUTO_COUNT_STRIPE: u64 = 4u64 * 1024u64 * 1024u64
+priv const AUTO_STATS_STRIPE: u64 = 1024u64 * 1024u64
 priv const MAX_JOBS: u64 = 32
 priv const OUT_FLUSH: u64 = 65536u64
 priv const OUT_CAP: u64 = 73728u64
@@ -144,6 +147,7 @@ pub struct Opts {
     comment: Option<u8>
     max_field_bytes: u64
     jobs: u64 = 1
+    priv auto_jobs: bool = false
     headers: bool
     strict: bool
     bom: bool
@@ -184,7 +188,7 @@ priv struct Cli {
     @cli.Command(short: "q", value_name: "CHAR", help: "quote byte (default \"); double it to escape") quote: Option<str>
     @cli.Command(value_name: "CHAR", help: "skip lines beginning with CHAR between records") comment: Option<str>
     @cli.Command(value_name: "N", help: "raw field size limit (default 16777216)") max_field_bytes: Option<u64>
-    @cli.Command(value_name: "N", help: "parallel count, stats or index on a file (1..32, default 1)") jobs: Option<u64>
+    @cli.Command(value_name: "N", help: "parallel count, stats or index on a file (1..32; auto for large count/stats, else 1)") jobs: Option<u64>
     @cli.Command(value_name: "N", help: "first zero-based data row for 'slice'") start: Option<u64>
     @cli.Command(value_name: "M", help: "maximum data rows for 'slice'") len: Option<u64>
     /// An `OsPath` keeps `-o` / `--output=` bytes lossless on POSIX and fails closed on Windows.
@@ -475,6 +479,7 @@ pub fn parse_raw(raw: [std.bytes.Bytes]) -> Opts fails { Fault } {
         }
         o.comment = .Some(marker)
     }
+    let jobs_explicit = c.jobs is .Some(_)
     if c.jobs is .Some(n) {
         if n == 0 || n > MAX_JOBS { fail Fault.Usage { msg: "--jobs must be in 1..$MAX_JOBS" } }
         o.jobs = n
@@ -552,6 +557,7 @@ pub fn parse_raw(raw: [std.bytes.Bytes]) -> Opts fails { Fault } {
     if o.jobs > 1 && (o.input.is_stdin() || !splittable || o.comment is .Some(_)) {
         fail Fault.Usage { msg: "parallel jobs require count, stats or index on a file without --comment" }
     }
+    o.auto_jobs = !jobs_explicit && (cmd is .Count || cmd is .Stats) && o.comment is .None
     o
 }
 
@@ -1009,7 +1015,7 @@ priv fn run_stream(move o: Opts, path: str,
 {
     let st = stream_new(move o)?
     let early = st.sink is .AwaitHeader(.Headers)
-    let may_split = st.o.jobs > 1
+    let may_split = st.o.jobs > 1 || st.o.auto_jobs
     let chunk = std.bytes.Bytes.with_capacity(IN_CHUNK)
     let hit_eof = false
     loop {
@@ -1049,6 +1055,25 @@ pub fn run_stdin(move o: Opts) -> u8 needs { std.sys.Stdio } fails { Fault, BadU
     run_stream(move o, "<stdin>",
         |mut chunk: std.bytes.Bytes| { try std.sys.Stdio.read_in(mut chunk) },
         |mut _st: StreamState| { false })?
+}
+
+/// Starting POSIX offset when `fd` is a regular file with at least
+/// `AUTO_JOBS_MIN_BYTES` remaining from its current cursor.
+priv fn stdin_parallel_base(fd: std.os.Fd) -> Option<u64> needs { std.sys.Fs, std.os.Libc } {
+    let meta = std.sys.Fs.stat_fd(fd) ?? return .None
+    if !(meta.kind is .File) || meta.len > std.sys.MAX_FILE_LEN || meta.len < AUTO_JOBS_MIN_BYTES { return .None }
+    let pos = fd.lseek(0i64, std.os.SEEK_CUR) ?? return .None
+    if pos > meta.len || meta.len - pos < AUTO_JOBS_MIN_BYTES { return .None }
+    .Some(pos)
+}
+
+priv fn run_stdin_fd_at(move o: Opts, fd: std.os.Fd, base_off: u64) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.os.Libc }
+    fails { Fault, BadUtf8, csv.Error, std.sys.IoError, std.Malformed }
+{
+    run_stream(move o, "<stdin>",
+        |mut chunk: std.bytes.Bytes| { try std.sys.Fs.read_some(fd, mut chunk) },
+        |mut st: StreamState| { reduce_file_at(fd, .Some(base_off), mut st) })?
 }
 
 priv fn run_file(move o: Opts, input_os: std.path.OsPath) -> u8 needs { std.sys.Fs, std.sys.Stdio, FileJobs } fails { Fault, BadUtf8, csv.Error, std.sys.IoError, std.Malformed } {
@@ -1102,9 +1127,37 @@ pub fn run_raw(raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Fs, std.sys.Stdio, 
     run_opts(move o)?
 }
 
-pub fn exec_raw(raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Fs, std.sys.Stdio, FileJobs } {
-    try {
+/// Only `main()` binds `NativeStdinRunner` to inspect process fd 0; `exec_raw`
+/// stays on `run_raw` so captured `Stdio` remains hermetic.
+priv service RawRunner {
+    fn run(raw: [std.bytes.Bytes]) -> u8 fails { Fault, BadUtf8, csv.Error, std.sys.IoError, std.Malformed }
+}
+
+priv layer DefaultRunner: RawRunner needs { std.sys.Fs, std.sys.Stdio, FileJobs } {
+    fn run(raw: [std.bytes.Bytes]) -> u8 fails { Fault, BadUtf8, csv.Error, std.sys.IoError, std.Malformed } {
         run_raw(raw)?
+    }
+}
+
+priv layer NativeStdinRunner(base_off: u64): RawRunner needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, FileJobs } {
+    fn run(raw: [std.bytes.Bytes]) -> u8 fails { Fault, BadUtf8, csv.Error, std.sys.IoError, std.Malformed } {
+        let o = parse_raw(raw)?
+        if o.auto_jobs && o.input.is_stdin() {
+            let fd = std.os.from_raw(0)
+            defer { let _ = std.os.into_raw(move fd) }
+            return run_stdin_fd_at(move o, fd, base_off)?
+        }
+        run_opts(move o)?
+    }
+}
+
+pub fn exec_raw(raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Fs, std.sys.Stdio, FileJobs } {
+    provide { DefaultRunner } { exec_raw_with(raw) }
+}
+
+priv fn exec_raw_with(raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Stdio, RawRunner } {
+    try {
+        RawRunner.run(raw)?
     } catch {
         Fault.Usage { msg } => {
             std.sys.Stdio.eprintln("bcsv: $msg")
@@ -1156,6 +1209,18 @@ pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.tasks.Tasks = std.tasks.PoolTasks, std.os.Libc, SystemJobs } {
         std.sys.Process.ignore_sigpipe()
         let raw: std.Vec<std.bytes.Bytes> = std.os.args_bytes()
-        exec_raw(raw.view_of())
+        let rv = raw.view_of()
+        match std.os.target() {
+            .Linux | .MacOs => {
+                let fd = std.os.from_raw(0)
+                let base = stdin_parallel_base(fd)
+                let _ = std.os.into_raw(move fd)
+                if base is .Some(base_off) {
+                    return provide { NativeStdinRunner(base_off) } { exec_raw_with(rv) }
+                }
+            },
+            .Windows | .Wasm => (),
+        }
+        exec_raw(rv)
     }
 }
