@@ -7,6 +7,7 @@ import android.hardware.display.DisplayManager;
 import android.view.Display;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Parcelable;
@@ -23,7 +24,11 @@ import android.view.VelocityTracker;
 import android.view.ViewConfiguration;
 import android.view.WindowInsets;
 import android.view.WindowInsetsAnimation;
+import android.view.WindowInsetsAnimationControlListener;
+import android.view.WindowInsetsAnimationController;
 import android.view.WindowInsetsController;
+import android.view.accessibility.AccessibilityManager;
+import android.view.animation.LinearInterpolator;
 import android.widget.FrameLayout;
 
 import android.view.KeyEvent;
@@ -86,6 +91,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private long pendingImeNs;
     private byte[] pendingImeUpper;
     private int imeAnimations;
+    private final ImeFollower imeFollower = Build.VERSION.SDK_INT >= 30 ? new ImeFollower() : null;
     // Unanimated docked IME height step smoothing (0.5 < |step| <= 80 dp):
     // hold one frame, then settle on a 0.34 s critically damped spring.
     private static final float IME_STEP_MIN_DP = 0.5f;
@@ -197,6 +203,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             }
             @Override public void onEnd(WindowInsetsAnimation animation) {
                 boolean isIme = (animation.getTypeMask() & WindowInsets.Type.ime()) != 0;
+                boolean controlled = isIme && animation.getDurationMillis() < 0L;
                 if (isIme && imeAnimations > 0) imeAnimations--;
                 boolean wasKeyboard = keyboard == animation;
                 if (wasKeyboard) {
@@ -205,10 +212,212 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                     reportKeyboard(getRootWindowInsets(), 0);
                 }
                 if (--animations == 0) updateEdges(getRootWindowInsets());
+                if (controlled) resyncImeInsets();
                 if (wasKeyboard || (isIme && imeAnimations == 0)) drawInsetsFrame(false);
             }
         });
     }
+    private boolean isTouchExplorationEnabled() {
+        AccessibilityManager am = getContext().getSystemService(AccessibilityManager.class);
+        return am != null && am.isTouchExplorationEnabled();
+    }
+
+    private boolean isImeFollowing() {
+        return Build.VERSION.SDK_INT >= 30 && imeFollower != null && imeFollower.isActive();
+    }
+
+    void followIme(float shownFraction) {
+        if (Build.VERSION.SDK_INT < 30 || imeFollower == null) return;
+        imeFollower.follow(shownFraction);
+    }
+
+    void releaseImeFollow(boolean shown) {
+        if (Build.VERSION.SDK_INT < 30 || imeFollower == null) return;
+        imeFollower.release(shown);
+    }
+
+    void cancelImeFollow() {
+        if (Build.VERSION.SDK_INT < 30 || imeFollower == null) return;
+        imeFollower.cancel();
+    }
+
+    boolean hideIme() {
+        return Build.VERSION.SDK_INT >= 30 && ImeApi30.hide(this);
+    }
+
+    private static final class ImeApi30 {
+        static boolean hide(android.view.View view) {
+            WindowInsetsController controller = view.getWindowInsetsController();
+            if (controller == null) return false;
+            try {
+                controller.hide(WindowInsets.Type.ime());
+                return true;
+            } catch (RuntimeException ignored) {
+                return false;
+            }
+        }
+    }
+
+    private void resyncImeInsets() {
+        if (!isAttachedToWindow() || worker == null) return;
+        if (animations == 0 && !imeStepActive) updateEdges(getRootWindowInsets());
+        requestApplyInsets();
+        postOnAnimation(() -> {
+            if (!isAttachedToWindow() || worker == null) return;
+            if (animations == 0 && !imeStepActive) updateEdges(getRootWindowInsets());
+            requestApplyInsets();
+        });
+    }
+
+    /**
+     * Drives one controlled IME insets animation at a time (API 30+).
+     * Any pending or stale controller is finished immediately so the IME
+     * cannot be locked out of subsequent show requests.
+     */
+    private final class ImeFollower {
+        private WindowInsetsAnimationController controller;
+        private CancellationSignal cancellation;
+        private boolean requested;
+        private boolean refused;
+        private boolean orphanShown = true;
+        private float fraction = 1f;
+        private int generation;
+
+        boolean isActive() {
+            return requested || controller != null;
+        }
+
+        void follow(float rawFraction) {
+            if (Build.VERSION.SDK_INT < 30 || !isAttachedToWindow() || !hasWindowFocus()
+                    || isTouchExplorationEnabled()) {
+                cancel();
+                return;
+            }
+            fraction = clampFraction(rawFraction);
+            if (controller != null) {
+                apply(controller);
+                return;
+            }
+            if (requested || refused) return;
+            WindowInsetsController insetsController = getWindowInsetsController();
+            if (insetsController == null) return;
+            cancelImeStep();
+            final int gen = ++generation;
+            final CancellationSignal signal = new CancellationSignal();
+            requested = true;
+            cancellation = signal;
+            WindowInsetsAnimationControlListener listener = new WindowInsetsAnimationControlListener() {
+                @Override public void onReady(WindowInsetsAnimationController c, int types) {
+                    if (c == null) return;
+                    if (!requested || gen != generation || signal.isCanceled()
+                            || !isAttachedToWindow() || !hasWindowFocus()
+                            || isTouchExplorationEnabled()) {
+                        boolean shown = (requested && gen == generation)
+                                ? clampFraction(fraction) >= 0.5f : orphanShown;
+                        if (gen == generation) reset();
+                        finishSafely(c, shown);
+                        resyncImeInsets();
+                        return;
+                    }
+                    controller = c;
+                    apply(c);
+                }
+
+                @Override public void onFinished(WindowInsetsAnimationController c) {
+                    if (gen == generation && (controller == null || controller == c)) {
+                        reset();
+                    }
+                    resyncImeInsets();
+                }
+
+                @Override public void onCancelled(WindowInsetsAnimationController c) {
+                    if (gen == generation && (c == null || controller == null || controller == c)) {
+                        boolean wasRequested = requested;
+                        reset();
+                        if (wasRequested && !signal.isCanceled()) refused = true;
+                    }
+                    resyncImeInsets();
+                }
+            };
+            try {
+                insetsController.controlWindowInsetsAnimation(
+                        WindowInsets.Type.ime(), -1L, new LinearInterpolator(), signal, listener);
+            } catch (RuntimeException ignored) {
+                if (gen == generation) {
+                    reset();
+                    refused = true;
+                }
+            }
+        }
+
+        void release(boolean shown) {
+            refused = false;
+            WindowInsetsAnimationController current = controller;
+            CancellationSignal pending = cancellation;
+            if (current == null && !requested && pending == null) return;
+            orphanShown = shown;
+            generation++;
+            reset();
+            if (current != null) {
+                end(current, shown);
+            } else if (pending != null) {
+                try {
+                    pending.cancel();
+                } catch (RuntimeException ignored) {
+                }
+            }
+        }
+
+        void cancel() {
+            release(clampFraction(fraction) >= 0.5f);
+        }
+
+        private float clampFraction(float f) {
+            if (Float.isNaN(f) || f <= 0f) return 0f;
+            if (f >= 1f) return 1f;
+            return f;
+        }
+
+        private void apply(WindowInsetsAnimationController c) {
+            try {
+                if (!c.isReady() || c.isFinished() || c.isCancelled()) return;
+                float clamped = clampFraction(fraction);
+                int hidden = c.getHiddenStateInsets().bottom;
+                int shown = c.getShownStateInsets().bottom;
+                int bottom = Math.max(0, hidden + Math.round((shown - hidden) * clamped));
+                c.setInsetsAndAlpha(Insets.of(0, 0, 0, bottom), 1f, clamped);
+            } catch (RuntimeException ignored) {
+            }
+        }
+
+        private void end(WindowInsetsAnimationController c, boolean shown) {
+            try {
+                if (c.isReady() && !c.isFinished() && !c.isCancelled()) {
+                    fraction = shown ? 1f : 0f;
+                    apply(c);
+                    c.finish(shown);
+                }
+            } catch (RuntimeException ignored) {
+            }
+            resyncImeInsets();
+        }
+
+        private void finishSafely(WindowInsetsAnimationController c, boolean shown) {
+            try {
+                if (c.isReady() && !c.isFinished() && !c.isCancelled()) {
+                    c.finish(shown);
+                }
+            } catch (RuntimeException ignored) {
+            }
+        }
+
+        private void reset() {
+            controller = null;
+            cancellation = null;
+            requested = false;
+        }
+    }
+
     @Override protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         getContext().getSystemService(DisplayManager.class).registerDisplayListener(this, main);
@@ -356,6 +565,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         stopFrames();
         Handler owner = worker;
         worker = null;
+        releaseImeFollow(false);
         owner.post(() -> {
             cancelReaderFlush(owner);
             lastReaderSyncMs = 0;
@@ -398,7 +608,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         visible = shown;
         updateBack();
         if (shown) requestFrame();
-        else stopFrames();
+        else {
+            releaseImeFollow(false);
+            stopFrames();
+        }
     }
 
     @Override public void onWindowFocusChanged(boolean focused) {
@@ -406,7 +619,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (focused) {
             reduced = !android.animation.ValueAnimator.areAnimatorsEnabled();
             applyIcons();
-        } else stopTouch();
+        } else {
+            cancelImeFollow();
+            stopTouch();
+        }
         send(focused ? FOCUS : BLUR, 0, 0, 0, System.nanoTime(), null);
     }
 
@@ -437,7 +653,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     @Override public WindowInsets onApplyWindowInsets(WindowInsets current) {
-        if (animations == 0) updateEdges(current, imeAnimations == 0);
+        if (animations == 0) updateEdges(current, imeAnimations == 0 && !isImeFollowing());
         return current;
     }
 

@@ -54,7 +54,15 @@ final class BloodEditor extends EditText {
     private static final int ACTION_FOLLOW_CARET = 0x01000000;
     private static final int ACTION_SMOOTH_IME_STEP = 0x00800000;
     private static final int ACTION_HIDE_PAINT = 0x00400000;
-    private static final int ACTION_MASK = 0x003fffff;
+    private static final int ACTION_IME_FOLLOW = 0x00200000;
+    private static final int ACTION_MASK = 0x001fffff;
+    private static final int IME_FOLLOW_NONE = 0;
+    private static final int IME_FOLLOW_DRIVE = 1;
+    private static final int IME_FOLLOW_FINISH_HIDDEN = 2;
+    private static final int IME_FOLLOW_FINISH_SHOWN = 3;
+    private static final int IME_FOLLOW_HIDE_WHILE_HELD = 4;
+    private static final int IME_FOLLOW_SCALE = 10000;
+    private static final int IME_FOLLOW_RESERVED_MASK = 0x0000ff00;
     private static final int EV_EDITOR_TAP = 271;
     private static final int TAP_FLAG_LAST_VISIBLE_LINE = 1;
     private static final float TAP_SLOP_DP = 10f;
@@ -81,7 +89,7 @@ final class BloodEditor extends EditText {
     private final int defaultHighlightColor;
     private long field, revision;
     private int kind, action;
-    private boolean updating, holdIme, hidePaint, heldDirty, noCapSentences, showImeWhileHeld, forwardArrows;
+    private boolean updating, holdIme, hidePaint, heldDirty, noCapSentences, showImeWhileHeld, hideImeWhileHeld, forwardArrows;
     private boolean swipeDismiss, followCaretEnabled, smoothImeStep;
     private boolean followsCaret, pinsToEnd, scrollTouchActive, scrollMoved, scrollHadSelection;
     private int scrollDownScrollY, scrollPointerId, lastMaxScrollY = -1;
@@ -279,6 +287,8 @@ final class BloodEditor extends EditText {
         stopScrollMotion();
         scrollTouchActive = false;
         scrollMoved = false;
+        hideImeWhileHeld = false;
+        owner.releaseImeFollow(false);
         cancelPendingDrawn();
         super.onDetachedFromWindow();
     }
@@ -1125,8 +1135,54 @@ final class BloodEditor extends EditText {
         lastLine = line;
     }
 
+    private void applyImeFollow(boolean hold, boolean fieldChanged, boolean showWhileHeld,
+            int mode, float fraction) {
+        if (fieldChanged) {
+            hideImeWhileHeld = false;
+            boolean wantShown = mode == IME_FOLLOW_FINISH_SHOWN
+                    || (mode != IME_FOLLOW_FINISH_HIDDEN && mode != IME_FOLLOW_HIDE_WHILE_HELD
+                            && (!hold || showWhileHeld));
+            owner.releaseImeFollow(wantShown);
+        }
+        if (!hold) {
+            hideImeWhileHeld = false;
+            if (mode == IME_FOLLOW_FINISH_HIDDEN) {
+                owner.releaseImeFollow(false);
+            } else if (mode == IME_FOLLOW_FINISH_SHOWN) {
+                owner.releaseImeFollow(true);
+            } else {
+                owner.cancelImeFollow();
+            }
+            return;
+        }
+        if (mode == IME_FOLLOW_DRIVE) {
+            hideImeWhileHeld = false;
+            owner.followIme(fraction);
+        } else if (mode == IME_FOLLOW_FINISH_HIDDEN) {
+            hideImeWhileHeld = false;
+            owner.releaseImeFollow(false);
+        } else if (mode == IME_FOLLOW_FINISH_SHOWN) {
+            hideImeWhileHeld = false;
+            owner.releaseImeFollow(true);
+        } else if (mode == IME_FOLLOW_HIDE_WHILE_HELD) {
+            owner.releaseImeFollow(false);
+            if (!hideImeWhileHeld) {
+                hideImeWhileHeld = true;
+                if (!owner.hideIme()) {
+                    android.os.IBinder token = getWindowToken();
+                    if (token != null) ime.hideSoftInputFromWindow(token, 0);
+                }
+            }
+        } else {
+            hideImeWhileHeld = false;
+            owner.cancelImeFollow();
+        }
+    }
+
     void sync(byte[] bytes, float scale, Typeface font, Typeface mediumFont) {
         if (bytes == null) {
+            hideImeWhileHeld = false;
+            owner.releaseImeFollow(false);
             if (field == 0) return;
             field = 0;
             clearDrawn();
@@ -1162,7 +1218,11 @@ final class BloodEditor extends EditText {
             owner.requestFocus();
             return;
         }
-        if (bytes.length < HEADER_BYTES) return;
+        if (bytes.length < HEADER_BYTES) {
+            hideImeWhileHeld = false;
+            owner.cancelImeFollow();
+            return;
+        }
         density = scale;
         ByteBuffer data = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
         long id = data.getLong(), version = data.getLong();
@@ -1174,13 +1234,40 @@ final class BloodEditor extends EditText {
         int color = data.getInt() | 0xff000000, face = data.getInt();
         int keyboard = data.getInt(), actionWord = data.getInt();
         boolean hasTopInset = (actionWord & ACTION_TOP_INSET) != 0;
-        int tailBytes = hasTopInset ? 4 : 0;
-        if (bytes.length < HEADER_BYTES + tailBytes) return;
+        boolean hasImeFollow = (actionWord & ACTION_IME_FOLLOW) != 0;
+        int tailBytes = (hasTopInset ? 4 : 0) + (hasImeFollow ? 4 : 0);
+        if (bytes.length < HEADER_BYTES + tailBytes) {
+            hideImeWhileHeld = false;
+            owner.cancelImeFollow();
+            return;
+        }
+        int tailAt = bytes.length - tailBytes;
         int nextTopInset = 0;
-        if (hasTopInset && keyboard == 1) {
-            float insetDp = data.getFloat(bytes.length - 4);
-            if (Float.isFinite(insetDp) && insetDp > 0f) {
-                nextTopInset = Math.round(insetDp * scale);
+        if (hasTopInset) {
+            if (keyboard == 1) {
+                float insetDp = data.getFloat(tailAt);
+                if (Float.isFinite(insetDp) && insetDp > 0f) {
+                    nextTopInset = Math.round(insetDp * scale);
+                }
+            }
+            tailAt += 4;
+        }
+        int imeFollowMode = IME_FOLLOW_NONE;
+        float imeFollowFraction = 0f;
+        if (hasImeFollow) {
+            int followWord = data.getInt(tailAt);
+            if ((followWord & IME_FOLLOW_RESERVED_MASK) == 0) {
+                int rawMode = followWord & 0xff;
+                int rawFrac = (followWord >>> 16) & 0xffff;
+                if (rawMode == IME_FOLLOW_DRIVE) {
+                    if (rawFrac > IME_FOLLOW_SCALE) rawFrac = IME_FOLLOW_SCALE;
+                    imeFollowMode = rawMode;
+                    imeFollowFraction = rawFrac / (float) IME_FOLLOW_SCALE;
+                } else if (rawMode >= IME_FOLLOW_FINISH_HIDDEN
+                        && rawMode <= IME_FOLLOW_HIDE_WHILE_HELD
+                        && rawFrac == 0) {
+                    imeFollowMode = rawMode;
+                }
             }
         }
         int viewY = y - nextTopInset;
@@ -1242,7 +1329,11 @@ final class BloodEditor extends EditText {
         int caretColor = data.getInt();
         int spanCount = data.getInt();
         int bodyLen = bytes.length - HEADER_BYTES - tailBytes;
-        if (length < 0 || length > bodyLen || spanCount < 0 || spanCount > (bodyLen - length) / SPAN_BYTES) return;
+        if (length < 0 || length > bodyLen || spanCount < 0 || spanCount > (bodyLen - length) / SPAN_BYTES) {
+            hideImeWhileHeld = false;
+            owner.cancelImeFollow();
+            return;
+        }
         int spanBytes = spanCount * SPAN_BYTES;
         int valueStart = HEADER_BYTES + length;
         int valueLen = bodyLen - length - spanBytes;
@@ -1262,8 +1353,10 @@ final class BloodEditor extends EditText {
             if (handleRight != null) setTextSelectHandleRight(handleRight);
             lastCaret = caretColor;
         }
-        boolean requestHeldIme = hold && showWhileHeld && !showImeWhileHeld;
-        showImeWhileHeld = hold && showWhileHeld;
+        boolean wantShowWhileHeld = hold && showWhileHeld && imeFollowMode != IME_FOLLOW_HIDE_WHILE_HELD;
+        boolean requestHeldIme = wantShowWhileHeld && !showImeWhileHeld;
+        showImeWhileHeld = wantShowWhileHeld;
+        applyImeFollow(hold, field != id, showWhileHeld, imeFollowMode, imeFollowFraction);
         boolean changed = field != id || keyboard != kind || action != enter || noCapSentences != noCaps;
         boolean restore = wasHeld && !hold && heldDirty;
         // An echo, even one several frames old, must never reset the live Editable.
@@ -1277,7 +1370,7 @@ final class BloodEditor extends EditText {
                 if (getVisibility() != VISIBLE) setVisibility(VISIBLE);
                 if (!hasFocus()) requestFocus();
                 post(() -> {
-                    if (hasFocus() && field == id) ime.showSoftInput(this, 0);
+                    if (hasFocus() && field == id && !hideImeWhileHeld) ime.showSoftInput(this, 0);
                 });
             }
             if (spanCount == 0 && ownedSpans.isEmpty()) return;
@@ -1324,8 +1417,8 @@ final class BloodEditor extends EditText {
         requestFocus();
         updating = false;
         ime.restartInput(this);
-        if ((changed && (!hold || showWhileHeld)) || requestHeldIme) post(() -> {
-            if (hasFocus() && field == id) ime.showSoftInput(this, 0);
+        if ((changed && (!hold || wantShowWhileHeld)) || requestHeldIme) post(() -> {
+            if (hasFocus() && field == id && !hideImeWhileHeld) ime.showSoftInput(this, 0);
         });
     }
 
