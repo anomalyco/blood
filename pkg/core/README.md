@@ -7,6 +7,7 @@ Relocatable workspace member (`namespace blood_core`) providing shared value typ
 - `assets.blood` — relative UTF-8 asset paths and namespace path mapping
 - `cache.blood`, `store.blood` — content-addressed digests and storage helpers
 - `identity.blood`, `query.blood`, `snapshot.blood` — identifiers, queries, and snapshot records
+- `key.blood`, `key_derive.blood`, `domain.blood` - typed digests, `StableHash`/`CacheKey` derivers, and closed `Domain` registry
 
 ## Tests
 
