@@ -6754,7 +6754,7 @@ bool ui_shell_test_modal_present_no_glyph_budget(void) {
         TextRun tr;
         memset(&tr, 0, sizeof(tr));
         tr.rect = (blood_f32x4){ 2.0f, 2.0f, 300.0f, 48.0f };
-        tr.size_milli = 20u * 16u;
+        tr.size_milli = 20u * 64u;
         tr.rgba[0] = tr.rgba[1] = tr.rgba[2] = tr.rgba[3] = 255u;
         tr.byte_len = 6u;
         static const uint8_t txt1[] = "ABCDEF";

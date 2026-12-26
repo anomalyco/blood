@@ -344,7 +344,7 @@ static bool test_offscreen_shell_and_43_symbols(void) {
                 memset(&tr, 0, sizeof(tr));
                 tr.rect = (blood_f32x4){ 0.0f, 0.0f, 64.0f, 32.0f };
                 tr.byte_len = 1u;
-                tr.size_milli = (uint16_t)(20u * 16u);
+                tr.size_milli = (uint16_t)(20u * 64u);
                 tr.face = (uint8_t)UI_FACE_USER;
                 tr.rgba[0] = 255u; tr.rgba[1] = 255u; tr.rgba[2] = 255u; tr.rgba[3] = 255u;
                 GlyphInst g_reg[4], g_ital[4];
