@@ -64,13 +64,14 @@ Idempotent passes:
 ```text
 Migration { rules: [
   .Rename { from: "cache.Old", to: "cache.New", origin: .Blood }
+  .Replace { pattern: r#"cache.old($x)"#, to: r#"cache.new($x)"# }
   .Note { symbol: "cache.gone", message: "use cache.New", origin: .Blood }
   .Pass { name: "namespace-semicolon" }
 ] }
 ```
 
-- `RULES.blood` matches staged public symbols (skips absent; run before bumping). `--to` also overlays removed external symbols. `.Rename` re-stages in memory (blocked: exit 1, nothing written); `.Pass` runs after `.Rename`.
-- Not shipped: `.Replace`. Dot-calls (`x.method()`) are not rewritten (block unpaired local moves; note external/merge; paired owner+companion allowed).
+- Order: `.Rename`/`.Note`, `.Replace` (typed; notes comment loss), `.Pass`. Absent symbols skip; `--to` overlays removed externals and stops at `bridge` or `.Replace` before later steps.
+- `.Rename` re-stages in memory (blocked: exit 1); skips `x.method()` (blocks unpaired local moves; notes external/merge; paired owner+companion ok).
 
 ## 5. `blood lint --fix` and verify
 
