@@ -246,14 +246,33 @@ priv fn flush_out(mut out: std.bytes.Bytes) -> WriteRes needs { std.sys.Stdio } 
     res
 }
 
+/// Whether raw OS `path` names a POSIX descriptor alias that can share an open file description
+/// (and read offset) with standard streams or another operand.
+priv fn is_fd_alias(path: [u8]) -> bool {
+    std.bytes.eq(path, b"/dev/stdin")
+        || std.bytes.eq(path, b"/dev/stdout")
+        || std.bytes.eq(path, b"/dev/stderr")
+        || std.bytes.starts_with(path, b"/dev/fd/")
+        || std.bytes.starts_with(path, b"/proc/self/fd/")
+        || std.bytes.starts_with(path, b"/proc/thread-self/fd/")
+}
+
+priv fn stdin_sized(stdin_mode: StdinMode) -> Sized needs { std.sys.Fs, std.os.Libc } {
+    if stdin_mode is .NativeFd {
+        probe_stdin()
+    } else {
+        Sized { statted: true, regular: false, len: 0u64, rest: 0u64 }
+    }
+}
+
 /// Extends a bounded run of consecutive non-stdin regular files smaller than `STRIPE_MIN`.
-/// Stdin, missing paths, directories, FIFOs/devices, and large files act as barriers so we never
-/// reorder stdin, block on a speculative FIFO open, or nest striping inside a file batch.
+/// Stdin, fd aliases, missing paths, directories, FIFOs/devices, and large files act as barriers
+/// so we never race shared descriptors, block on a FIFO open, or nest striping inside a batch.
 priv fn plan_file_batch(inputs: [Input], sizeds: [Sized], start: u64) -> (u64, u64) {
     let j: u64 = start
     let bytes: u64 = 0u64
     while j < inputs.len() && j - start < BATCH_MAX_FILES {
-        if inputs[j].stdin { break }
+        if inputs[j].stdin || is_fd_alias(inputs[j].path.view_of()) { break }
         let s: Sized = sizeds[j]
         if !s.statted || !s.regular || s.len >= STRIPE_MIN { break }
         if j > start && sat_add(bytes, s.len) > BATCH_MAX_BYTES { break }
@@ -305,7 +324,15 @@ priv fn emit_outcome(
     (WriteRes.Ok, pushed)
 }
 
-pub fn count_all(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.tasks.Tasks } {
+priv fn count_all(o: Options) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.tasks.Tasks }
+{
+    count_all_with(o, .Service)
+}
+
+priv fn count_all_with(
+    o: Options, stdin_mode: StdinMode,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.tasks.Tasks } {
     let enc: Encoding = encoding()
     let n_inputs: u64 = o.inputs.len()
     let operands: u64 = if n_inputs == 0u64 { 1u64 } else { n_inputs }
@@ -315,12 +342,15 @@ pub fn count_all(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.En
     let stat_files: bool = want_stats || stat_sized(o.want, enc)
     let bad: bool = false
     if n_inputs == 0u64 {
-        let stdin_size: Sized = if stat_files { probe_stdin() } else { Sized.missing() }
+        let stdin_size: Sized = if stat_files { stdin_sized(stdin_mode) } else { Sized.missing() }
         let sizeds: Vec<Sized> = Vec.with_capacity<Sized>(1u64)
         sizeds.push(stdin_size)
         let width: u64 = if want_stats { number_width(sizeds) } else { 1u64 }
         let counts: Counts = try {
-            count_source(Source.Stdin, o.want, enc, stdin_size)?
+            match try_native_stdin(o.want, enc, stdin_size, stat_files, stdin_mode) {
+                .Some(done) => done,
+                .None => count_source(Source.Stdin, o.want, enc, stdin_size)?,
+            }
         } catch {
             std.sys.IoError { kind, .. } => {
                 std.sys.Stdio.eprintln("bwc: <stdin>: $kind")
@@ -345,7 +375,7 @@ pub fn count_all(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.En
         && n_inputs >= PAR_STAT_MIN_FILES
     {
         std.tasks.par_map(o.inputs.view_of()) { inp: Input =>
-            if inp.stdin { probe_stdin() } else { probe_path(inp.path.view_of()) }
+            if inp.stdin { stdin_sized(stdin_mode) } else { probe_path(inp.path.view_of()) }
         }
     } else {
         let out: Vec<Sized> = Vec.with_capacity<Sized>(n_inputs)
@@ -353,7 +383,7 @@ pub fn count_all(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.En
             let sized: Sized = if !stat_files {
                 Sized.missing()
             } else if inp.stdin {
-                probe_stdin()
+                stdin_sized(stdin_mode)
             } else {
                 probe_path(inp.path.view_of())
             }
@@ -385,18 +415,29 @@ pub fn count_all(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.En
                 }
                 if pool_w > 1u64 {
                     let results = count_file_batch(
-                        o.inputs.view_of()[i..end_i], sizeds.view_of()[i..end_i],
-                        o.want, enc, pool_w, mut slots,
+                        o.inputs.view_of()[i..end_i], o.want, enc, pool_w, mut slots,
                     )
                     let k: u64 = 0u64
                     for entry in move results {
                         let idx: u64 = i + k
                         let outcome: Result<Counts, std.sys.IoKind> = match move entry {
                             .Some(r) => r,
-                            .None => count_file_bytes_serial(
-                                o.inputs[idx].path.view_of(), o.want, enc,
-                                sizeds[idx], mut read_buf,
-                            ),
+                            .None => {
+                                // Flush prior rows before a blocking retry (e.g. swapped FIFO).
+                                match flush_out(mut out_buf) {
+                                    .Ok => (),
+                                    .BrokenPipe => return 0u8,
+                                    .Err => return 1u8,
+                                }
+                                try {
+                                    .Ok(count_file_bytes(
+                                        o.inputs[idx].path.view_of(), o.want, enc,
+                                        Sized.missing(), false, mut read_buf,
+                                    )?)
+                                } catch {
+                                    std.sys.IoError { kind, .. } => .Err(kind),
+                                }
+                            },
                         }
                         let (wr, _pushed): (WriteRes, bool) = emit_outcome(
                             mut out_buf, mut total, mut bad, o.inputs[idx], move outcome,
@@ -432,7 +473,12 @@ pub fn count_all(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.En
         let err_path: str = ""
         let outcome: Result<Counts, std.sys.IoKind> = try {
             let counts: Counts = if inp.stdin {
-                count_source_buf(Source.Stdin, o.want, enc, sized, stat_files, mut read_buf)?
+                match try_native_stdin(o.want, enc, sized, stat_files, stdin_mode) {
+                    .Some(done) => done,
+                    .None => count_source_buf(
+                        Source.Stdin, o.want, enc, sized, stat_files, mut read_buf,
+                    )?,
+                }
             } else {
                 count_file_bytes(inp.path.view_of(), o.want, enc, sized, stat_files, mut read_buf)?
             }
@@ -467,10 +513,18 @@ pub fn count_all(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.En
     }
 }
 
-pub fn exec_raw_words(raw_words: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.tasks.Tasks } {
+priv fn exec_raw_words(raw_words: Vec<std.bytes.Bytes>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.tasks.Tasks }
+{
+    exec_raw_words_with(raw_words, .Service)
+}
+
+priv fn exec_raw_words_with(
+    raw_words: Vec<std.bytes.Bytes>, stdin_mode: StdinMode,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.tasks.Tasks } {
     try {
         let o: Options = parse_raw_words(raw_words)?
-        count_all(o)
+        count_all_with(o, stdin_mode)
     } catch {
         Fault.Help => write_info(HELP),
         Fault.Version => write_info("$VERSION\n"),
@@ -483,6 +537,6 @@ pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
         std.sys.Process.ignore_sigpipe()
         let raw_args: Vec<std.bytes.Bytes> = provide { std.os.Argv } { std.os.args_bytes() }
-        exec_raw_words(raw_args)
+        exec_raw_words_with(raw_args, .NativeFd)
     }
 }
