@@ -1634,7 +1634,9 @@ void *blood_quic_conn_client_new(
         }
         if (tctx->verify_peer) {
             X509_VERIFY_PARAM *vparam = SSL_get0_param(c->ssl);
-            X509_VERIFY_PARAM_set_hostflags(vparam, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+            /* Match subjectAltName only (RFC 9525); OpenSSL 3.x otherwise falls back to CN. */
+            X509_VERIFY_PARAM_set_hostflags(
+                vparam, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
             int ok = is_ip
                 ? X509_VERIFY_PARAM_set1_ip(vparam, server_name, server_name_len)
                 : X509_VERIFY_PARAM_set1_host(vparam, host_buf, server_name_len);
