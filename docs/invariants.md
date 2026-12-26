@@ -2,7 +2,7 @@
 
 Status: normative
 
-Enforce rules with types, `compiler/lint/`, `compiler/rewrite/`, and CI diff ratchets first; keep prose here to locate owners or guide review judgment.
+Enforce rules with types, `compiler/lint/`, `compiler/rewrite/`, and CI diff ratchets first; keep prose here for owners and review judgment.
 
 ## Where each rule lives
 
@@ -20,7 +20,7 @@ Edit each rule in its single owner; never duplicate.
 
 - **Stop instead of hacking.** Never duplicate, mirror, or stack workarounds around another module's analysis, parser, table, resolver, or invariant. Fix the root, or stop and report the gap.
 - **No forced merging or surface bloat.** Keep distinct concepts separate. Do not widen `std` for trivial codec-local `const` tables, or `priv` types to `pub` for cross-file helpers (prefer free `priv fn`s; `pub fn Type.method` on a `priv` type only for dot syntax). Keep test-only helpers/oracles in `*_tests.blood`.
-- **Pure, tracked queries.** Producers implement `Stage<R>` over `R: Reads` (`pkg/core/query.blood`) with no ambient FS, env, or cache. Every read (including absence) enters a canonically sorted `blood_core.CacheKey`.
+- **Pure, tracked queries.** Producers implement `Stage<R>` over `R: Reads` (`pkg/core/query.blood`) with no ambient FS, env, or cache. Every read (including absence) enters a canonically sorted `blood_core.ReadKey`.
 - **No new bespoke caches or hand-rolled keys.** Outside the digest/store owners below, add no persistent cache, sidecar, `*_DOMAIN` const, raw `std.hash.Blake3.derive_key` / `std.hash.blake3_derive_key` / unkeyed BLAKE3, or custom key-framing helper for compiler caching. *(target)* One closed domain registry, derived key encoder, and lookup path for post-query caches: one input struct is each step's sole arg and whole key; later steps key on earlier outputs, never re-derived inputs.
 - **Cache-key soundness.** Use full 256-bit digests (never truncated), length-framed and variant-tagged fields (no raw concat; no `if x is .Some { pack }` without an `else` tag), preserving order unless order-independence is proven. Exclude zero-digest sentinels, `stat` metadata (accelerator only), and store-local ordinals from shared keys. Name new domains `blood.*` (not `b2.*`/`k2.*`), bump versions on input changes, and register persistent caches with `blood cache prune`. *(target)* Key objects by IR bytes plus resolved toolchain identity; keep IR-skipping keys workspace-local until recompute-and-compare passes; never share incrementally patched dev binaries.
 - **No untracked bypass knobs.** Avoid new `BLOOD_*` bypass/debug env vars. Env vars affecting compilation, output, or caching read via `compiler/drive_core/host.blood` and enter `compiler/drive/test_run/verdicts.blood` (guarded by `compiler/drive/test_run/verdict_env_drift_tests.blood`).
@@ -37,8 +37,8 @@ Check before adding a helper; query live symbols via `blood map` / `blood show`.
 | Type check, sealing | `compiler/check/stage.blood`, `compiler/check/seal.blood`, `compiler/check/call/dot.blood` | `check_subject_with_sig`, `SealPatch`, `dot_build_entries` |
 | Ownership, liveness | `compiler/own/` | `LiveResult`, `FlowResult`, `plan_cfg`, `solve_scc_sigs_with` |
 | Layout, ABI | `compiler/codegen/layout.blood`, `compiler/codegen/abi.blood`, `compiler/codegen/cabi.blood` | `type_layout`, `struct_plan`, `param_abi`, `return_abi` |
-| Tracked queries, cache keys | `pkg/core/query.blood`, `pkg/core/cache.blood`, `compiler/query/` | `Stage<R>`, `Reads`, `CacheKey`, `cache_key` |
-| Digests, cache format | `pkg/core/identity.blood`, `compiler/ir/hash.blood`, `std/hash.blood` | `blood_core.digest`, `ContentDigest`, `CACHE_FORMAT`, `blood.Hash` |
+| Tracked queries, cache keys | `pkg/core/{query,cache,key,domain}.blood`, `compiler/query/` | `Stage<R>`, `Reads`, `ReadKey`, `CacheKey`, `key_of`, `Domain` |
+| Digests, cache format | `pkg/core/{identity,key}.blood`, `compiler/ir/hash.blood`, `std/hash.blood` | `Digest`, `blood_core.digest`, `ContentDigest`, `CACHE_FORMAT`, `blood.Hash` |
 | Store, WAL, envelopes, packs | `compiler/store_v2/wal.blood`, `compiler/store_v2/backing/pin.blood` | `envelope`, `open_envelope`, `detach_shared_pack_at`, `verify_and_sync_private_copy` |
 | Cache roots, access, pruning | `compiler/host/cache_paths.blood`, `compiler/drive_core/paths.blood`, `compiler/drive/cache/` | `CacheEnv`, `CacheAccess`, `cache_override_dir`, `WorkspaceStore`, `is_cache_dir_usable` |
 | Private dirs, POSIX masks | `compiler/dev/worker.blood`, `compiler/drive_core/paths.blood` | `GROUP_OTHER_WRITE_MASK`, `verify_private_dir`, `private_worker_dir_path` |
