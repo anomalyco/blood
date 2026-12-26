@@ -1,154 +1,227 @@
 /// Typed `.Replace { pattern, to }` planning for `blood rewrite`, backed by `blood.find.plan` and
-/// `qv2_b2b_prepare` (sharing `find_build_def` and `CheckCore` dot-site resolution with
-/// `blood lint --fix`).
+/// `qv2_b2b_prepare_with_program` (sharing `find_build_def` and `CheckCore` dot-site resolution
+/// with `blood lint --fix`).
 ///
 /// Runs after `.Rename` (passing spliced post-`.Rename` files as in-memory `Qv2Override`s) and
 /// before `.Pass`. Keeps `blood rewrite` on `StorePolicy.NoStore` when no `.Replace` rule is set;
-/// when `.Replace` is present, opens the workspace's implicit user-cache store under a shared lease
-/// and evaluates ephemerally without advancing the accepted store branch.
+/// with `.Replace`, resolves any existing workspace store strictly read-only (falling back to a
+/// removed temporary scratch store when no `HEAD` exists) without creating or mutating it.
 namespace blood.drive
 
-/// Whether `m` contains any `.Replace` rule.
 priv fn needs_replace(m: blood.rewrite.Migration) -> bool {
-    for rule in m.rules {
-        if rule is .Replace { return true }
-    }
+    for rule in m.rules { if rule is .Replace { return true } }
     false
 }
 
-/// Whether `m` contains any `.Rename` or `.Note` rule.
 priv fn has_rename_or_note(m: blood.rewrite.Migration) -> bool {
-    for rule in m.rules {
-        if rule is .Rename | .Note { return true }
-    }
+    for rule in m.rules { if rule is .Rename | .Note { return true } }
     false
 }
 
-/// Collect workspace-relative paths of local files matching `exclude_id` (an in-workspace
-/// `RULES.blood` file), so `qv2_b2b_prepare` can blank them via `Qv2Override` before parsing.
-priv fn collect_excluded_paths(
-    root: str,
-    files: [blood.drive_core.ManifestFile],
-    exclude_id: Option<std.sys.FileId>,
-) -> Vec<str> needs { std.os.Libc } {
-    let .Some(eid) = exclude_id else { return [] }
-    let out: Vec<str> = []
-    for mf in files {
-        if !blood.drive_core.pkg_external_dir(mf.path) && local_file_id(root, mf.path) == .Some(eid) {
-            out.push(mf.path.clone())
-        }
+priv fn read_replace_snapshot(
+    mut disk: blood.drive_core.Disk, root: str, rel: str, max_bytes: u64,
+) -> SnapshotRead needs { std.os.Libc, std.sys.Fs } {
+    match move read_checkout_snapshot(mut disk, root, rel, .Some(max_bytes)) {
+        .PathDenied { reason: .ManifestDenied } if check_edit_path(rel) is .Err(.ManifestDenied) =>
+            read_manifest_name_readonly(mut disk, root, rel, max_bytes)
+        other => move other
     }
-    out
 }
 
-/// Read one local file snapshot with `O_NOFOLLOW` and verify it matches `expected` digest when set.
+/// Read one local file snapshot with `O_NOFOLLOW` (allowing path-only `ManifestDenied` names
+/// read-only so matches are refused later by `rewrite_process_file`) and verify `expected` digest.
 priv fn read_replace_text(
-    mut disk: blood.drive_core.Disk,
-    root: str,
-    rel: str,
-    max_bytes: u64,
-    expected: Option<blood_core.ContentDigest>,
-    fmt: blood.diag.RenderFormat,
+    mut disk: blood.drive_core.Disk, root: str, rel: str, max_bytes: u64,
+    expected: Option<blood_core.ContentDigest>, fmt: blood.diag.RenderFormat,
 ) -> Result<str, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
-    let snap = match move read_checkout_snapshot(mut disk, root, rel, .Some(max_bytes)) {
+    let snap = match move read_replace_snapshot(mut disk, root, rel, max_bytes) {
         .Ready { snap } => snap
         .PathDenied { reason } => return .Err(rewrite_error("path_denied", "`$rel` ${edit_path_error_text(reason)}", fmt, 1))
         .TooBig => return .Err(rewrite_error("file_too_large", "`$rel` exceeds $max_bytes bytes", fmt, 1))
         .Unreadable => return .Err(rewrite_error("read_failed", "cannot read `$rel` as a regular UTF-8 file", fmt, 1))
     }
-    if expected is .Some(want) {
-        let got = blood.query.as_digest(blood.ingest.source_digest(snap.text))
-        if got != want {
-            return .Err(rewrite_error("stale_file", "`$rel` changed during rewrite; re-run `blood rewrite`", fmt, 1))
-        }
+    if expected is .Some(want) && blood.query.as_digest(blood.ingest.source_digest(snap.text)) != want {
+        return .Err(rewrite_error("stale_file", "`$rel` changed during rewrite; re-run `blood rewrite`", fmt, 1))
     }
     .Ok(snap.text)
 }
 
-/// Build `blood.find.NameSpace` over every admitted entry (plus `std.test`/`std.testing` aliases),
-/// and decode `Trait`/`Service`/`Impl` member-op names and `static_owners` without hydrating
-/// non-owner definitions. Qualified patterns probe only entries whose label appears in a pattern;
-/// an unqualified receiver dot-call (`$x.op(...)`) probes all `Trait`/`Service`/`Impl` tags.
-priv fn build_replace_namespace(
-    mut cs: blood.query.QuerySession,
-    entries: [blood_core.DefEntry],
-    raw_rules: [(str, str)],
-) -> (blood.find.NameSpace, Set<blood_core.DefId>, Map<blood_core.DefId, Vec<str>>) needs { std.sys.Fs } fails { blood.query.QueryFault } {
-    let has_recv_dot = false
+priv struct ReplaceCatalog {
+    priv ns: blood.find.NameSpace
+    priv static_owners: Set<blood_core.DefId>
+    priv owner_ops: Map<blood_core.DefId, Vec<str>>
+    priv display_by_id: Map<blood_core.DefId, str>
+    priv probed: Set<blood_core.DefId>
+}
+
+priv fn canon_may_be_owner(canon: [u8]) -> bool {
+    canon.len() > 0 && (canon[0] == blood.codec.MEMBER_PREFIX
+        || blood.codec.def_tag_of(canon[0]) is .Some(.Trait | .Service | .Impl))
+}
+
+priv fn hydrate_replace_def(input: blood.query.MemberInput) -> Option<blood.Def> fails { blood.query.QueryFault } {
+    try { .Some(blood.ingest.hydrate_slot_def(input.form, input.targets)?) } catch {
+        blood.Unsupported { .. } => .None
+        blood.drive_core.Corrupt { .. } => fail blood.query.QueryFault.Invalid
+    }
+}
+
+priv fn label_leaf(label: str) -> str {
+    try { let p = std.text.rfind(label, ".")?; label[(p + 1)..label.len()].clone() }
+    catch { NotFound {} => label.clone() }
+}
+
+/// Build an exact-binding, public-only `blood.find.NameSpace` plus catalog-wide `display_by_id`
+/// (all entries, including `priv` and out-of-scope defs, so repeated-hole printing and typed holes
+/// never see empty names). Shares `blood.find.push_def_names` and `NameSpace.of`'s `testing_alias`
+/// indexing with `Scope.of`, hydrating only `Trait`/`Service`/`Impl` (or group-member) entries.
+priv fn build_replace_catalog(
+    mut cs: blood.query.QuerySession, entries: [blood_core.DefEntry], raw_rules: [(str, str)],
+) -> ReplaceCatalog needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let need_all_owners = false
     for (pat, _) in raw_rules {
-        if has_recv_dot { break }
+        if need_all_owners { break }
         if (try blood.find.parse_stmts(pat)) is .Ok((tree, _)) {
             for ex in tree.exprs {
-                if ex.kind is .DotCall { recv, .. } {
-                    if blood.resolve.segments(tree, recv) is .None { has_recv_dot = true; break }
+                let wants = match ex.kind {
+                    .DotCall { recv, .. } => blood.resolve.segments(tree, recv) is .None
+                    .Hole { ty: .Some(_), .. } => true
+                    _ => false
                 }
+                if wants { need_all_owners = true; break }
             }
         }
     }
-    let out: Vec<blood.find.NameEntry> = Vec.with_capacity(entries.len())
+    let out: Vec<blood.find.NameEntry> = []
     let static_owners = Set.new<blood_core.DefId>()
     let owner_ops = Map.new<blood_core.DefId, Vec<str>>()
-    let zero = blood.zero_hash()
+    let display_by_id = Map.with_capacity<blood_core.DefId, str>(entries.len())
+    let probed = Set.new<blood_core.DefId>()
     for e in entries {
         if e.name.label == "" { continue }
         let display = blood.declared_join(e.name.ns, e.name.label)
-        out.push(blood.find.NameEntry { display: display.clone(), id: e.id, stem: zero })
-        let alt = blood.testing_alias(display)
-        if alt is .Some(a) {
-            out.push(blood.find.NameEntry { display: a.clone(), id: e.id, stem: zero })
-        }
-        let mentioned = has_recv_dot || (for (pat, _) in raw_rules {
-            if pat.contains(e.name.label) { break true }
-        } else { false })
-        if !mentioned { continue }
+        display_by_id.insert(e.id, display.clone())
+        let leaf = label_leaf(e.name.label)
+        let mentioned = for (pat, _) in raw_rules { if pat.contains(leaf) { break true } } else { false }
+        if !mentioned && !need_all_owners { continue }
         let .Some(input) = cs.member_at(e.id)? else { continue }
-        if input.form.canon.len() == 0
-            || !(blood.codec.def_tag_of(input.form.canon[0]) is .Some(.Trait | .Service | .Impl))
-        {
+        let _ = probed.insert(e.id)
+        let is_pub = input.visibility is .Public
+        let canon = input.form.canon.view_of()
+        if !canon_may_be_owner(canon) {
+            let is_test = canon.len() > 0 && blood.codec.def_tag_of(canon[0]) is .Some(.Test)
+            if is_pub && mentioned && !is_test {
+                out.push(blood.find.NameEntry { display, id: e.id, stem: input.form.stem })
+            }
             continue
         }
-        let draft = try { blood.ingest.hydrate_slot_draft(input.form, input.targets)? } catch {
-            blood.Unsupported { .. } => continue
-            blood.drive_core.Corrupt { .. } => fail blood.query.QueryFault.Invalid
+        let .Some(def) = hydrate_replace_def(input)? else { continue }
+        let is_owner = blood.check.is_static_owner_kind(def.kind)
+        if is_pub && !(def.kind is .Test) && (mentioned || is_owner) {
+            blood.find.push_def_names(mut out, mut static_owners, display, e.id, def.stem, def.kind)
+        } else if is_owner {
+            let _ = static_owners.insert(e.id)
         }
-        if !blood.check.is_static_owner_kind(draft.def.kind) { continue }
-        let _ = static_owners.insert(e.id)
-        let op_names: Vec<str> = match draft.def.kind {
-            .Trait { ops, .. } | .Service { ops, .. } => [op.name.clone() for op in ops]
-            .Impl { ops, .. } => [op.name.clone() for op in ops]
-            _ => []
+        if is_owner {
+            let op_names: Vec<str> = match def.kind {
+                .Trait { ops, .. } | .Service { ops, .. } => [op.name.clone() for op in ops]
+                .Impl { ops, .. } => [op.name.clone() for op in ops]
+                _ => []
+            }
+            if op_names.len() > 0 { owner_ops.insert(e.id, move op_names) }
         }
-        for op_name in op_names {
-            out.push(blood.find.NameEntry { display: "$display.$op_name", id: e.id, stem: draft.def.stem, member_op: true })
-            if alt is .Some(a) {
-                out.push(blood.find.NameEntry { display: "$a.$op_name", id: e.id, stem: draft.def.stem, member_op: true })
+    }
+    ReplaceCatalog { ns: blood.find.NameSpace.of(out, .Exact), static_owners, owner_ops, display_by_id, probed }
+}
+
+/// Probe unmentioned static-owner refs inside `fdefs` (for `subject_from_scope` normalization) and,
+/// when `has_typed_hole` is set, append 1-hop referenced out-of-scope callee defs for `expr_ty`.
+priv fn enrich_replace_scope_refs(
+    mut cs: blood.query.QuerySession, display_by_id: Map<blood_core.DefId, str>,
+    has_typed_hole: bool, mut probed: Set<blood_core.DefId>,
+    mut static_owners: Set<blood_core.DefId>, mut fdefs: Vec<blood.find.FindDef>,
+) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let seen = Set.new<blood_core.DefId>()
+    let owner_refs: Vec<blood_core.DefId> = []
+    let callee_refs: Vec<blood_core.DefId> = []
+    for fd in fdefs { let _ = seen.insert(fd.id) }
+    for fd in fdefs {
+        if fd.open.len() > 0 {
+            for ex in fd.def.exprs {
+                if blood.check.dot_owner_call_ref(ex, fd.def.exprs) is .Some(oref)
+                    && oref.id < fd.def.refs.len() && fd.def.refs[oref.id] is .External { slot }
+                    && slot.to_u64() < fd.slots.len()
+                {
+                    let oid = fd.slots[slot.to_u64()]
+                    if (oid.hi != 0 || oid.lo != 0) && !seen.contains(oid) && probed.insert(oid) {
+                        owner_refs.push(oid)
+                    }
+                }
             }
         }
-        if op_names.len() > 0 { owner_ops.insert(e.id, move op_names) }
+        if !has_typed_hole { continue }
+        for sid in fd.slots {
+            if (sid.hi != 0 || sid.lo != 0) && seen.insert(sid) { callee_refs.push(sid) }
+        }
+        for ds in fd.dot_sites {
+            for c in ds.dots {
+                if blood.slot_lineage_words(c.target) is .Some((hi, lo)) {
+                    let tid = blood_core.DefId { hi, lo }
+                    if seen.insert(tid) { callee_refs.push(tid) }
+                }
+            }
+        }
     }
-    (blood.find.NameSpace.of(out), static_owners, owner_ops)
+    for oid in owner_refs {
+        let .Some(input) = cs.member_at(oid)? else { continue }
+        if !canon_may_be_owner(input.form.canon.view_of()) { continue }
+        if input.form.canon[0] != blood.codec.MEMBER_PREFIX { let _ = static_owners.insert(oid); continue }
+        if hydrate_replace_def(input)? is .Some(def) && blood.check.is_static_owner_kind(def.kind) {
+            let _ = static_owners.insert(oid)
+        }
+    }
+    for rid in callee_refs {
+        let .Some(input) = cs.member_at(rid)? else { continue }
+        let canon = input.form.canon.view_of()
+        let is_callee = canon_may_be_owner(canon) || (canon.len() > 0 && blood.codec.def_tag_of(canon[0]) is .Some(.Fn))
+        if !is_callee { continue }
+        let slots = find_slot_ids(input.targets.view_of())
+        let private = input.visibility is .Private
+        let .Some(def) = hydrate_replace_def(input)? else { continue }
+        let stem = def.stem
+        fdefs.push(blood.find.FindDef {
+            id: rid, display: display_by_id.get_cloned(rid) ?? "", path: "", stem, source: "",
+            spans: [], prefix: 0u32, locals: [], type_params: [], def, open: [], dots: [], slots, private,
+        })
+    }
+}
+
+/// Whether an unbound `.Replace` symbol belongs to `std`, a bare receiver member, or a package or
+/// namespace present in this workspace (so `--to` holds `toolchain:` past a possibly removed
+/// symbol while still advancing past rules for optional packages the workspace does not use).
+priv fn unbound_may_be_removed(
+    program: blood.drive_core.PkgProgram, entries: [blood_core.DefEntry], name: str,
+) -> bool {
+    let parts = name.split(".")
+    if parts.len() < 2 { return true }
+    let head = parts[0]
+    if head == "std" { return true }
+    for p in program.pkgs {
+        if (program.names.get_cloned(p.id) ?? p.name.clone()) == head { return true }
+    }
+    let prefix = "$head."
+    for e in entries { if e.name.ns == head || e.name.ns.starts_with(prefix) { return true } }
+    false
 }
 
 priv fn flush_replace_blocked(
-    mut disk: blood.drive_core.Disk,
-    root: str,
-    max_bytes: u64,
-    post_texts: Map<str, str>,
-    mut rp: RewritePlan,
-    move blocked: Vec<RewriteBlockedJson>,
+    mut disk: blood.drive_core.Disk, root: str, max_bytes: u64, post_texts: Map<str, str>,
+    mut rp: RewritePlan, move blocked: Vec<RewriteBlockedJson>,
 ) needs { std.os.Libc, std.sys.Fs } {
-    let entries = rp.files.entries_cloned()
-    for (rel, pf) in move entries {
+    for (rel, pf) in rp.files.entries_cloned() {
         if pf.notes.len() > 0 {
-            let base_text = match move read_checkout_snapshot(mut disk, root, rel, .Some(max_bytes)) {
+            let base_text = match move read_replace_snapshot(mut disk, root, rel, max_bytes) {
                 .Ready { snap } => snap.text
-                .PathDenied { reason: .ManifestDenied } if check_edit_path(rel) is .Err(.ManifestDenied) => {
-                    let parts = rel.split("/")
-                    match move read_snapshot_parts(mut disk, root, rel, parts.view_of(), edit_io_mode(disk), .Some(max_bytes)) {
-                        .Ready { snap } => snap.text
-                        _ => ""
-                    }
-                }
                 _ => ""
             }
             for n in pf.notes { rp.notes.push(to_note_json(rel, base_text, n)) }
@@ -158,42 +231,28 @@ priv fn flush_replace_blocked(
             for n in pf.replace_notes { rp.notes.push(to_note_json(rel, cur, n)) }
         }
     }
-    blocked.sort()
-    blocked.dedup()
+    blocked.sort(); blocked.dedup()
     rp.files = std.BTreeMap.new()
     rp.blocked = move blocked
 }
 
 priv fn push_replace_note(mut rp: RewritePlan, rel: str, at: u64, symbol: str, message: str) {
     let pf = rp.files.remove(rel) ?? PlannedFile {}
-    pf.replace_notes.push(blood.rewrite.Migration.Note {
-        at: .Some(at),
-        symbol: symbol.clone(),
-        message: message.clone(),
-    })
+    pf.replace_notes.push(blood.rewrite.Migration.Note { at: .Some(at), symbol: symbol.clone(), message: message.clone() })
     rp.files.insert(rel.clone(), move pf)
 }
 
 priv fn plan_replace_with_read(
-    mut disk: blood.drive_core.Disk,
-    root: str,
-    migration_path: str,
-    raw_rules: [(str, str)],
-    excluded: Set<str>,
-    filters: [(str, str)],
-    max_bytes: u64,
-    had_rename_plan: bool,
-    fmt: blood.diag.RenderFormat,
-    mut read: Qv2Read,
-    mut post_texts: Map<str, str>,
-    mut rp: RewritePlan,
+    mut disk: blood.drive_core.Disk, root: str, migration_path: str, raw_rules: [(str, str)],
+    filters: [(str, str)], max_bytes: u64, had_rename_plan: bool, is_release_to: bool,
+    fmt: blood.diag.RenderFormat, mut read: Qv2Read, mut post_texts: Map<str, str>, mut rp: RewritePlan,
 ) -> Result<(), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
     // Reconcile captured file digests (before overrides) against `.Rename`'s snapshot, or populate
     // `rp.digests` for `.Replace`-only runs.
     let local_observed: std.BTreeMap<str, blood_core.ContentDigest> = std.BTreeMap.new()
     let batch_by_path = Map.new<str, str>()
     for mf in read.program.files {
-        if blood.drive_core.pkg_external_dir(mf.path) || excluded.contains(mf.path) { continue }
+        if blood.drive_core.pkg_external_dir(mf.path) { continue }
         batch_by_path.insert(mf.path.clone(), mf.batch.clone())
         let .Some(dig) = read.observed.get_cloned(mf.path) else {
             return .Err(rewrite_error("resolve_failed", "workspace capture omitted digest for `${mf.path}`", fmt, 1))
@@ -213,29 +272,40 @@ priv fn plan_replace_with_read(
         rp.digests = move local_observed
     }
 
-    let (ns, extra_owners, owner_ops) = match (try build_replace_namespace(mut read.cs, read.entries.view_of(), raw_rules)) {
+    let cat = match (try build_replace_catalog(mut read.cs, read.entries.view_of(), raw_rules)) {
         .Ok(v) => v
         .Err(fault) => return .Err(rewrite_error("resolve_failed", qv2_b2b_qfault(fault, .Compact).text.trim(), fmt, 1, [], .Multi))
     }
+    let ReplaceCatalog { ns, static_owners, owner_ops, display_by_id, probed } = move cat
 
-    // Compile patterns against the full catalog; skip rules naming an absent symbol (matching
-    // `.Rename`), and fail closed with exit 2 on syntax, shape, or hole errors.
+    // Compile against exact public catalog names; skip and note absent symbols (holding `--to` pin
+    // when the symbol's package is present), and fail closed with exit 2 on invalid rules.
     let bound_rules: Vec<blood.find.Rule> = []
     let want_members = Set.new<str>()
+    let has_typed_hole = false
     for (pattern, to) in raw_rules {
         match (try blood.find.Pattern.parse_with(pattern, ns)) {
             .Ok(pat) => {
                 for node in pat.nodes {
-                    if node is .Call { member, .. } {
-                        if member != "" { let _ = want_members.insert(member.clone()) }
+                    match node {
+                        .Call { member, .. } => if member != "" { let _ = want_members.insert(member.clone()) }
+                        .Hole { ty, .. } => if ty.len() > 0 { has_typed_hole = true }
+                        _ => ()
                     }
                 }
-                bound_rules.push(blood.find.Rule {
-                    pattern: pattern.clone(),
-                    into: .Each { to: to.clone() },
-                })
+                bound_rules.push(blood.find.Rule { pattern: pattern.clone(), into: .Each { to: to.clone() } })
             }
-            .Err(blood.find.PatFault { why: .Unbound { .. } }) => ()
+            .Err(blood.find.PatFault { why: .Unbound { name } }) => {
+                rp.notes.push(RewriteNoteJson {
+                    path: migration_path.clone(), line: 1, col: 1, symbol: name.clone(),
+                    message: "skipped `.Replace` `$pattern`: no public definition is named `$name`",
+                })
+                if is_release_to && unbound_may_be_removed(read.program, read.entries.view_of(), name)
+                    && !rp.unbound_replace.contains(name)
+                {
+                    rp.unbound_replace.push(name)
+                }
+            }
             .Err(blood.find.PatFault { why }) => {
                 return .Err(rewrite_error("invalid_migration", "$migration_path: .Replace `$pattern`: ${why.text()}", fmt, 2))
             }
@@ -249,15 +319,15 @@ priv fn plan_replace_with_read(
     // is the ingest lineage, whereas `QuerySession` and `CheckCore` are keyed by `DefEntry.id`.
     let wanted_names = Set.new<blood_core.DefName>()
     for d in read.decls {
-        if !rp.digests.contains(d.path) || !matches_any_filter(d.path, filters) { continue }
-        if check_edit_path(d.path) is .Err(.ManifestDenied) { continue }
-        let _ = wanted_names.insert(d.name.clone())
+        if rp.digests.contains(d.path) && matches_any_filter(d.path, filters) {
+            let _ = wanted_names.insert(d.name.clone())
+        }
     }
     let names = Map.new<blood_core.DefId, str>()
     let eols = Map.new<str, str>()
     let fdefs: Vec<blood.find.FindDef> = []
     let anchors = Map.new<blood_core.DefId, u64>()
-    let dot_mode = FindDotMode.CheckedMembers { members: want_members, owner_ops }
+    let dot_mode = FindDotMode.CheckedMembers { members: want_members, owner_ops, scan_all: has_typed_hole }
 
     for entry in read.entries {
         if !wanted_names.contains(entry.name) { continue }
@@ -276,11 +346,8 @@ priv fn plan_replace_with_read(
         let eol = match eols.get_cloned(path) {
             .Some(e) => e
             .None => {
-                let existing_eol: Option<str> = match post_texts.get_view(path) {
-                    .Some(cur) => .Some(ws_line_ending(cur))
-                    .None => .None
-                }
-                let found = match existing_eol {
+                let existing: Option<str> = match post_texts.get_view(path) { .Some(cur) => .Some(ws_line_ending(cur)), .None => .None }
+                let found = match existing {
                     .Some(e) => e
                     .None => {
                         let text = match read_replace_text(mut disk, root, path, max_bytes, rp.digests.get_cloned(path), fmt) {
@@ -305,17 +372,20 @@ priv fn plan_replace_with_read(
         fdefs.push(move fd)
     }
 
-    let scope = blood.find.Scope.of(move fdefs)
-    for oid in extra_owners.items_view() { let _ = scope.static_owners.insert(oid) }
-    scope.names = move ns
-
-    let fplan = match (try blood.find.plan(scope, bound_rules, .None)) {
+    let in_scope_count = fdefs.len()
+    if (try enrich_replace_scope_refs(
+        mut read.cs, display_by_id, has_typed_hole, mut probed, mut static_owners, mut fdefs,
+    )) is .Err(fault) {
+        return .Err(rewrite_error("resolve_failed", qv2_b2b_qfault(fault, .Compact).text.trim(), fmt, 1, [], .Multi))
+    }
+    let only: Option<Vec<u64>> = if fdefs.len() > in_scope_count { .Some([i for i in 0..in_scope_count]) } else { .None }
+    let scope = blood.find.Scope.with_catalog(move fdefs, move ns, move static_owners, move display_by_id)
+    let fplan = match (try blood.find.plan(scope, bound_rules, only)) {
         .Ok(p) => p
         .Err(blood.find.RewriteFault { why }) => match why {
             .Pattern | .Unfilled => return .Err(rewrite_error("invalid_migration", "$migration_path: ${why.text()}", fmt, 2))
             .Overlap { symbol } | .Unmapped { symbol } => {
-                let b: Vec<RewriteBlockedJson> = [to_blocked_json(migration_path, "", .None, symbol, why.text())]
-                flush_replace_blocked(mut disk, root, max_bytes, post_texts, mut rp, move b)
+                flush_replace_blocked(mut disk, root, max_bytes, post_texts, mut rp, [to_blocked_json(migration_path, "", .None, symbol, why.text())])
                 return .Ok(())
             }
         }
@@ -324,17 +394,11 @@ priv fn plan_replace_with_read(
     for ce in fplan.comment_skipped {
         let base = anchors.get_cloned(ce.id) ?? 0
         let at = if ce.lo <= std.u64.MAX - base { base + ce.lo } else { base }
-        push_replace_note(
-            mut rp, ce.path, at, ce.symbol,
-            "skipped `.Replace`: comment inside matched span would be lost",
-        )
+        push_replace_note(mut rp, ce.path, at, ce.symbol, "skipped `.Replace`: comment inside matched span would be lost")
     }
     if fplan.unmapped > 0 {
         rp.notes.push(RewriteNoteJson {
-            path: migration_path.clone(),
-            line: 1,
-            col: 1,
-            symbol: "",
+            path: migration_path.clone(), line: 1, col: 1, symbol: "",
             message: "skipped ${fplan.unmapped} `.Replace` edit(s) that could not be safely finalized in place",
         })
     }
@@ -345,15 +409,10 @@ priv fn plan_replace_with_read(
         if pe.after == pe.before { continue }
         let .Some(base) = anchors.get_cloned(pe.id) else { continue }
         let .Some(text) = post_texts.get_view(pe.path) else { continue }
-        if pe.lo >= pe.hi || base > text.len() || pe.hi > text.len() - base {
-            blocked.push(to_blocked_json(pe.path, text, .None, pe.symbol, "`.Replace` span does not match current source bytes"))
-            continue
-        }
-        let lo = base + pe.lo
-        let hi = base + pe.hi
-        if !blood.rewrite.is_edit_boundary(text, lo)
-            || !blood.rewrite.is_edit_boundary(text, hi)
-            || text[lo..hi] != pe.before
+        let in_bounds = pe.lo < pe.hi && base <= text.len() && pe.hi <= text.len() - base
+        let (lo, hi) = if in_bounds { (base + pe.lo, base + pe.hi) } else { (0u64, 0u64) }
+        if !in_bounds || !blood.rewrite.is_edit_boundary(text, lo)
+            || !blood.rewrite.is_edit_boundary(text, hi) || text[lo..hi] != pe.before
         {
             blocked.push(to_blocked_json(pe.path, text, .None, pe.symbol, "`.Replace` span does not match current source bytes"))
             continue
@@ -363,8 +422,7 @@ priv fn plan_replace_with_read(
         by_file.insert(pe.path.clone(), move list)
     }
 
-    // Splice and parse-check every edited file before committing so `.Replace` never writes
-    // overlapping spans or syntactically invalid Blood.
+    // Splice and parse-check every edited file before committing.
     let file_entries = by_file.entries_cloned()
     for (rel, edits) in move file_entries {
         let .Some(text) = post_texts.get_cloned(rel) else { continue }
@@ -375,8 +433,7 @@ priv fn plan_replace_with_read(
                 continue
             }
         }
-        let batch = batch_by_path.get_cloned(rel) ?? ""
-        if (try blood.resolve.parse_for_unit(rel, batch, spliced, "")) is .Err {
+        if (try blood.resolve.parse_for_unit(rel, batch_by_path.get_cloned(rel) ?? "", spliced, "")) is .Err {
             blocked.push(to_blocked_json(rel, text, .None, "", "`.Replace` output failed to parse"))
             continue
         }
@@ -384,33 +441,22 @@ priv fn plan_replace_with_read(
         pf.replace_edits = move edits
         rp.files.insert(move rel, move pf)
     }
-
-    if blocked.len() > 0 {
-        flush_replace_blocked(mut disk, root, max_bytes, post_texts, mut rp, move blocked)
-    }
+    if blocked.len() > 0 { flush_replace_blocked(mut disk, root, max_bytes, post_texts, mut rp, move blocked) }
     .Ok(())
 }
 
-/// Plan `.Replace` rules from `migration` onto `rp` (after `.Rename` when `had_rename_plan` is
-/// `true`, or standalone for `.Replace`-only migrations).
+/// Plan `.Replace` rules from `migration` onto `rp` using the strictly discovered `program` (after
+/// `.Rename` when `had_rename_plan` is `true`, or standalone for `.Replace`-only migrations).
 priv fn apply_replace_plan(
-    mut disk: blood.drive_core.Disk,
-    root: str,
-    migration_path: str,
-    migration: blood.rewrite.Migration,
-    exclude_paths: [str],
-    filters: [(str, str)],
-    opts: RewriteOptions,
-    had_rename_plan: bool,
-    fmt: blood.diag.RenderFormat,
-    mut rp: RewritePlan,
+    mut disk: blood.drive_core.Disk, root: str, move program: blood.drive_core.PkgProgram,
+    migration_path: str, migration: blood.rewrite.Migration, filters: [(str, str)],
+    opts: RewriteOptions, had_rename_plan: bool, fmt: blood.diag.RenderFormat, mut rp: RewritePlan,
 ) -> Result<(), blood.diag.Rendered> needs { std.os.Libc } {
     let raw_rules: Vec<(str, str)> = []
     for rule in migration.rules {
         if rule is .Replace { pattern, to } { raw_rules.push((pattern.clone(), to.clone())) }
     }
     if raw_rules.len() == 0 { return .Ok(()) }
-
     let id = match resolve_rewrite_identity() {
         .Ok(v) => v
         .Err(msg) => return .Err(rewrite_error("resolve_failed", msg, fmt, 1))
@@ -419,58 +465,67 @@ priv fn apply_replace_plan(
         .Ok(v) => v
         .Err(msg) => return .Err(rewrite_error("resolve_failed", msg, fmt, 1))
     }
+    lib.frozen = true
     let check_cmd = Command.Check { names: [] }
-    let (db_seed, db_explicit) = match opts.db_override {
-        .Some(d) => (d.clone(), true)
-        .None => ("", false)
-    }
     let base_inv = CliInvocation {
-        db: db_seed,
-        branch: DRIVE_DEFAULT_BRANCH,
-        format: .Compact,
-        db_explicit,
-        db_from_flag: db_explicit,
-        cmd: check_cmd.clone(),
-        verb: "check",
+        db: opts.db.clone(), branch: DRIVE_DEFAULT_BRANCH, format: .Compact,
+        db_explicit: opts.db_explicit, db_from_flag: opts.db_from_flag,
+        slot: opts.slot.clone(), cmd: check_cmd.clone(), verb: "rewrite",
     }
+    let warn: DotBloodWarn = if fmt is .Json { .Suppress } else { .EmitStderr }
     let (resolved, store_lease) = match move cli_resolve_invocation_db_leased(
-        mut disk, base_inv, .ReadWrite, .Require, .EmitStderr, .Some(root.clone()),
+        mut disk, base_inv, .ReadOnly, .AbsentEmpty, warn, .Some(root.clone()),
     ) {
         .Ok(pair) => move pair
-        .Err(refusal) => return .Err(rewrite_error("resolve_failed", refusal.text.trim(), fmt, 1, [], .Multi))
+        .Err(refusal) => return .Err(rewrite_error("resolve_failed", refusal.text.trim(), fmt, refusal.code, [], .Multi))
     }
     defer release_cli_store_lease(move store_lease)
-    let check_inv = CliInvocation { db: resolved.db, ..base_inv }
-
-    let excluded = Set.new<str>()
-    let overrides: Vec<Qv2Override> = []
-    for ep in exclude_paths {
-        if excluded.insert(ep.clone()) {
-            overrides.push(Qv2Override { path: ep.clone(), text: "" })
-        }
-    }
 
     provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let has_head = if resolved.db == "" { false } else {
+            let sdir = k2_store_dir(resolved.db)
+            match move admit_has_head(sdir) {
+                .Ok(v) => v
+                .Err(err) => return .Err(rewrite_error("resolve_failed", admit_open_error_text(err, sdir), fmt, 1))
+            }
+        }
+        let scratch_db: Option<str> = .None
+        let (use_db, head_mode): (str, StoreHeadMode) = if has_head {
+            (resolved.db.clone(), .RequireExisting)
+        } else {
+            let dir = match (try blood.drive_core.scratch_work_dir("blood-rewrite")) {
+                .Ok(d) => d
+                .Err(blood.drive_core.IoFailed { path, code }) => return .Err(rewrite_error("resolve_failed", blood.drive_core.io_code_text(path, code), fmt, 1))
+            }
+            scratch_db = .Some(dir.clone())
+            (dir, .CreateIfMissing)
+        }
+        defer { if scratch_db is .Some(dir) { std.os.remove_all(dir) ?? () } }
+        let check_inv = CliInvocation { db: use_db, ..base_inv }
+
+        let overrides: Vec<Qv2Override> = []
         let post_texts = Map.new<str, str>()
         if had_rename_plan {
-            let planned_entries = rp.files.entries_cloned()
-            for (rel, pf) in move planned_entries {
+            for (rel, pf) in rp.files.entries_cloned() {
                 if pf.edits.len() == 0 { continue }
                 let base_text = match read_replace_text(mut disk, root, rel, opts.max_file_bytes, rp.digests.get_cloned(rel), fmt) {
                     .Ok(t) => t
                     .Err(err) => return .Err(err)
                 }
-                let spliced = match (try blood.rewrite.apply_span_edits(base_text, move pf.edits)) {
+                let spliced = match (try blood.rewrite.apply_span_edits(base_text, pf.edits.clone())) {
                     .Ok(s) => s
                     .Err(blood.rewrite.Error { message, .. }) => return .Err(rewrite_error("invalid_edit", "`$rel`: $message", fmt, 1))
                 }
                 overrides.push(Qv2Override { path: rel.clone(), text: spliced.clone() })
-                post_texts.insert(move rel, move spliced)
+                post_texts.insert(rel.clone(), move spliced)
             }
         }
         let prof = blood.drive_core.RunProfile.off()
         let prep = try {
-            qv2_b2b_prepare(check_inv, root, mut lib, id, check_cmd, [], .None, overrides, mut prof)?
+            qv2_b2b_prepare_with_program(
+                check_inv, root, mut lib, id, check_cmd, .Named([]), .None, overrides,
+                .Some(move program), head_mode, mut prof,
+            )?
         } catch {
             blood.drive_core.IoFailed { path, code } => return .Err(rewrite_error("resolve_failed", blood.drive_core.io_code_text(path, code), fmt, 1))
             blood.drive_core.BackingRefused { dir, .. } => return .Err(rewrite_error("resolve_failed", "the workspace store at `$dir` was refused", fmt, 1))
@@ -480,8 +535,8 @@ priv fn apply_replace_plan(
             .Err(rendered) => return .Err(rewrite_error("resolve_failed", rendered.text.trim(), fmt, 1, [], .Multi))
         }
         let out = plan_replace_with_read(
-            mut disk, root, migration_path, raw_rules.view_of(), excluded, filters,
-            opts.max_file_bytes, had_rename_plan, fmt, mut read, mut post_texts, mut rp,
+            mut disk, root, migration_path, raw_rules.view_of(), filters,
+            opts.max_file_bytes, had_rename_plan, opts.target is .To, fmt, mut read, mut post_texts, mut rp,
         )
         read.cs.close()
         out

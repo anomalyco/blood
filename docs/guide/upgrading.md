@@ -57,7 +57,7 @@ Idempotent passes:
 | `callable-type` | Pipe closure types to arrow (`A -> R`); drops redundant single-param parens |
 | `attribute-syntax` | `=`-keyed attr args (`@target(os = "linux")`) to `:`; drops empty `@attr()` parens |
 
-**`flip-visibility` is disabled:** reserved one-shot, non-idempotent cutover for private-by-default; omitted from `--list` and refused by `blood rewrite` (exit 2) until the flip.
+**`flip-visibility` is disabled:** reserved one-shot, non-idempotent cutover for private-by-default; omitted from `--list`, refused (exit 2) until the flip.
 
 `Migration` (`schema_version` default `1`; optional `to`, `bridge`, `.Pass.from_before`, `origin`: `.Std`/`.Blood`/`.Workspace`/`.Git`):
 
@@ -70,8 +70,8 @@ Migration { rules: [
 ] }
 ```
 
-- Order: `.Rename`/`.Note`, `.Replace` (typed; notes comment loss), `.Pass`. Absent symbols skip; `--to` overlays removed externals and stops at `bridge` or `.Replace` before later steps.
-- `.Rename` re-stages in memory (blocked: exit 1); skips `x.method()` (blocks unpaired local moves; notes external/merge; paired owner+companion ok).
+- Order: `.Rename`/`.Note`, `.Replace` (typed, exact live `pub` paths; run before bumping), `.Pass`. `--to` overlays removed externals for `.Rename`/`.Note` only, isolates `.Replace`, holds pin if deferred or unbound (`std`, present pkg, bare).
+- `.Rename` re-stages (blocked: exit 1); skips `x.method()` (blocks unpaired local moves; notes external/merge; paired ok).
 
 ## 5. `blood lint --fix` and verify
 
