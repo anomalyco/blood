@@ -268,7 +268,19 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         }
         boolean fieldLabel = id > 0 && (id & FIELD_LABEL_BIT) != 0;
         Node n = nodes.get(fieldLabel ? (id & ~FIELD_LABEL_BIT) : id);
-        if (n == null || (fieldLabel && (n.role != 8 || n.label.isEmpty()))) return null;
+        if (n == null) return null;
+        String value = n.value;
+        BloodEditor editor = n.role == 8 ? host.editor : null;
+        boolean liveEditor = editor != null && editor.fieldId() == n.key;
+        boolean isPassword = liveEditor && editor.password();
+        if (liveEditor && !isPassword) {
+            CharSequence live = editor.getText();
+            value = live != null ? live.toString() : "";
+        }
+        // Keep the virtual label child only when the field shows text distinct from its label;
+        // an empty field already exposes n.label on the EditText via setHintText/setText.
+        boolean hasFieldLabel = n.role == 8 && !n.label.isEmpty() && !value.isEmpty() && !n.label.equals(value);
+        if (fieldLabel && !hasFieldLabel) return null;
         AccessibilityNodeInfo info = AccessibilityNodeInfo.obtain();
         info.setSource(host, id);
         if (fieldLabel) info.setParent(host, n.id);
@@ -276,7 +288,7 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         else info.setParent(host, n.parent.id);
         if (!fieldLabel) {
             for (int child : n.children) info.addChild(host, child);
-            if (n.role == 8 && !n.label.isEmpty()) info.addChild(host, n.id | FIELD_LABEL_BIT);
+            if (hasFieldLabel) info.addChild(host, n.id | FIELD_LABEL_BIT);
         }
         info.setPackageName(host.getContext().getPackageName());
         info.setClassName(fieldLabel ? "android.view.View" : className(n));
@@ -296,13 +308,10 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
             info.setEnabled((n.flags & 8) == 0);
             return info;
         }
-        String value = n.value;
         if (n.role == 8) {
-            BloodEditor editor = host.editor;
-            if (editor.fieldId() == n.key) {
-                info.setPassword(editor.password());
-                if (!editor.password()) {
-                    value = editor.getText().toString();
+            if (liveEditor) {
+                info.setPassword(isPassword);
+                if (!isPassword) {
                     info.setTextSelection(editor.getSelectionStart(), editor.getSelectionEnd());
                 }
             }
