@@ -74,6 +74,14 @@ priv struct PendEnt {
     priv kind: Kind,
     priv prev: u32,
     priv next: u32,
+    priv checked_recreate_seq: u64,
+}
+
+/// Latest ordering-relevant transition recorded for a path once a window sees a recreate.
+@derive(Copy)
+priv enum AncestorMark {
+    Recreated(u64),
+    Deleted(u64),
 }
 
 /// Per-path last-event-wins coalescer. Paths live in one byte arena; the open-addressed table
@@ -85,6 +93,8 @@ pub struct Coalescer {
     priv head: u32,
     priv tail: u32,
     priv table: Vec<u32>,
+    priv recreated: Map<Vec<u8>, AncestorMark>,
+    priv recreate_seq: u64,
     priv flush_at: u64,
 }
 
@@ -101,6 +111,8 @@ pub fn Coalescer.new() -> Coalescer {
         head: NO_PEND,
         tail: NO_PEND,
         table,
+        recreated: Map.new(),
+        recreate_seq: 0,
         flush_at: 0,
     }
 }
@@ -174,11 +186,63 @@ priv fn Coalescer.move_to_tail(mut c: Coalescer, idx: u32) {
     c.tail = idx
 }
 
+/// Stores `mark` for `path`, reusing an existing key slot when present.
+priv fn Coalescer.set_ancestor_mark(mut c: Coalescer, path: [u8], mark: AncestorMark) {
+    if std.Map.index_of_slice_opt(c.recreated, path) is .Some(slot) {
+        std.Map.with_value_mut(mut c.recreated, slot, { mut v => v = mark })
+    } else {
+        std.Map.insert(mut c.recreated, std.slice.to_vec(path), mark)
+    }
+}
+
+/// Records `path` as recreated or recreate-advanced at a fresh monotonic epoch.
+priv fn Coalescer.mark_recreated(mut c: Coalescer, path: [u8]) {
+    c.recreate_seq += 1
+    let seq = c.recreate_seq
+    c.set_ancestor_mark(path, .Recreated(seq))
+}
+
+/// Records a delete of `path` so it supersedes earlier recreate epochs anywhere in its subtree.
+priv fn Coalescer.mark_deleted(mut c: Coalescer, path: [u8]) {
+    if c.recreated.is_empty() { return }
+    c.recreate_seq += 1
+    let seq = c.recreate_seq
+    c.set_ancestor_mark(path, .Deleted(seq))
+}
+
+/// Returns whether the newest mark after `since` among strict ancestors of `path` is a recreate.
+priv fn Coalescer.has_recreated_ancestor(c: Coalescer, path: [u8], since: u64) -> bool {
+    if c.recreated.is_empty() { return false }
+    let flavor = std.path.host_flavor()
+    let vals = c.recreated.values_view()
+    let best_seq = since
+    let best_recreated = false
+    let i = path.len()
+    while i > 1 {
+        i -= 1
+        if std.path.is_sep_in(flavor, path[i])
+            && std.Map.index_of_slice_opt(c.recreated, path[0..i]) is .Some(slot)
+        {
+            match vals[slot] {
+                .Recreated(seq) => if seq > best_seq {
+                    best_seq = seq
+                    best_recreated = true
+                },
+                .Deleted(seq) => if seq > best_seq {
+                    best_seq = seq
+                    best_recreated = false
+                },
+            }
+        }
+    }
+    best_recreated
+}
+
 /// Records `path` with `kind`. A repeat inside the window merges the kind; an absorbed
-/// `Create` + `Update` (or duplicate `Create` / `Update`) keeps its slot, while a kind change or
-/// repeat `Delete` moves the entry to the tail so a later delete never precedes earlier child
-/// events. Each path still keeps at most one slot per window (a delete-and-recreate of the same
-/// path merges to the later kind).
+/// `Create` + `Update` (or duplicate `Create` / `Update`) keeps its slot unless an ancestor was
+/// recreated or recreate-advanced after it, while a kind change or repeat `Delete` moves the entry
+/// to the tail so a later delete never precedes earlier child events. Each path still keeps at most
+/// one slot per window (a delete-and-recreate of the same path merges to the later kind).
 pub fn Coalescer.record(mut c: Coalescer, now: u64, window_ns: u64, path: [u8], kind: Kind) {
     if c.ents.len() == 0 { c.flush_at = now.saturating_add(window_ns) }
     let h: u64 = std.hash.fnv1a(path)
@@ -187,16 +251,37 @@ pub fn Coalescer.record(mut c: Coalescer, now: u64, window_ns: u64, path: [u8], 
             let prev_kind = c.ents[idx].kind
             let merged = merge_kind(prev_kind, kind)
             c.ents[idx].kind = merged
-            if merged != prev_kind || kind is .Delete { c.move_to_tail(idx) }
+            if merged is .Delete {
+                c.move_to_tail(idx)
+                c.mark_deleted(path)
+                c.ents[idx].checked_recreate_seq = c.recreate_seq
+            } else if merged != prev_kind {
+                c.move_to_tail(idx)
+                c.mark_recreated(path)
+                c.ents[idx].checked_recreate_seq = c.recreate_seq
+            } else if c.ents[idx].checked_recreate_seq < c.recreate_seq {
+                let since = c.ents[idx].checked_recreate_seq
+                if c.has_recreated_ancestor(path, since) {
+                    c.move_to_tail(idx)
+                    c.mark_recreated(path)
+                }
+                c.ents[idx].checked_recreate_seq = c.recreate_seq
+            }
         },
         .None => {
+            if kind is .Delete { c.mark_deleted(path) }
             if (c.ents.len() + 1) * 2 > c.table.len() { c.grow() }
             let at = c.arena.len()
             c.arena.push_bytes(path)
             let idx = c.ents.len().to_u32()
             let prev = c.tail
             c.ents.push(PendEnt {
-                off: at.to_u32(), len: path.len().to_u32(), kind, prev, next: NO_PEND,
+                off: at.to_u32(),
+                len: path.len().to_u32(),
+                kind,
+                prev,
+                next: NO_PEND,
+                checked_recreate_seq: c.recreate_seq,
             })
             if prev == NO_PEND {
                 c.head = idx
@@ -233,6 +318,12 @@ pub fn Coalescer.flush(mut c: Coalescer, mut out: Vec<Event>) -> u64 {
     c.ents.clear()
     c.head = NO_PEND
     c.tail = NO_PEND
+    if c.recreated.len() > 64 {
+        c.recreated = Map.new()
+    } else {
+        c.recreated.clear()
+    }
+    c.recreate_seq = 0
     if c.table.len() > 64u64 && n * 8u64 < c.table.len() {
         c.table = Vec.filled(64u64, 0u32)
     } else {
