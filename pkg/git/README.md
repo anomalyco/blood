@@ -14,7 +14,7 @@ require no capabilities, and malformed or oversized inputs fail closed with type
 | `git.object` | `object.blood` | Loose + packed `Store`, header probing, blob/tree/commit/tag parsers, abbreviated OID prefix resolution |
 | `git.refs` | `refs.blood` | Loose refs, `packed-refs`, symbolic refs (cycle-bounded), worktree-aware per-worktree vs common refs |
 | `git.rev` | `rev.blood` | `rev_parse` (`@`, 6-rule ref lookup, OID prefix, `~N`, `^N`, `^{type}`, `rev:path`), `Walk` (`CommitDate`, `Topo`, `--first-parent`, `A..B`, `A...B`), `merge_base` |
-| `git.diff` | `diff.blood` | Tree-to-tree (skipping unchanged subtrees), tree-to-index, index-to-worktree (racy-git safe), blob diff & unified patch rendering via `pkg/diff` |
+| `git.diff` | `diff.blood`, `diff/lfs.blood` | Tree-to-tree (skipping unchanged subtrees), tree-to-index, index-to-worktree (racy-git safe, pure-Blood `filter=lfs` v1 pointer matching), blob diff & unified patch rendering via `pkg/diff` |
 | `git.status` | `status.blood` | Staged, unstaged, unmerged conflicts, untracked (`-uall` / `-unormal`), and `.gitignore` / `.git/info/exclude` via `pkg/walk`'s pure `walk.Ignore` |
 
 ## Usage
@@ -55,3 +55,9 @@ let entries: Vec<git.status.Entry> = git.status.status(repo, git.status.Options.
 - Pack indexes: `.idx` v2 (32-bit and 64-bit offsets); legacy `.idx` v1 and multi-pack-index
   (`multi-pack-index`) are not yet implemented.
 - Ref storage: loose refs and `packed-refs`; `reftable` is not yet implemented.
+- Clean filters: repository-aware worktree checks verify `filter=lfs` paths against canonical
+  extension-free Git LFS v1 pointer blobs in pure Blood (reading `<common_dir>/info/attributes` and
+  worktree `.gitattributes`, streaming SHA-256 without loading whole files). Arbitrary external
+  `filter.<name>.clean` commands are never executed (no `std.sys.Process`), and `[attr]` macros,
+  `core.ignorecase`, non-UTF-8 attribute patterns or directory segments, global/system config or
+  attribute files, and index-only `.gitattributes` are not evaluated.
