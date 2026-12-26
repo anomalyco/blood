@@ -681,7 +681,7 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
     if (primary && (mods & MOD_SUPER) == 0 && (sym == XKB_KEY_q || sym == XKB_KEY_Q)) {
         push(s, (HostEvent){ .kind = EV_QUIT, .t_ns = ts });
     } else if ((sym == XKB_KEY_F11 && mods == 0u) || ((mods & (MOD_PRIMARY | MOD_SUPER)) == (MOD_PRIMARY | MOD_SUPER) && (sym == XKB_KEY_f || sym == XKB_KEY_F))) {
-        (void)toggle_fullscreen(s);
+        if (!is_repeat) (void)toggle_fullscreen(s);
     } else if (named != 0) {
         push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = named, .t_ns = ts });
     } else if ((mods & (MOD_PRIMARY | MOD_SUPER)) != 0) {
