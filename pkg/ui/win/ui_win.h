@@ -255,6 +255,25 @@ void     blood_win_wake_ui(void);
 // Must be called on the window's owner thread. Clamps finite/infinite alpha; rejects NULL or NaN.
 // Returns 1 on success, 0 on failure.
 uint32_t blood_win_set_window_opacity(void *hwnd, float alpha);
+// Default unified titlebar drag-region height in logical points and flags for blood_win_set_titlebar.
+#define BLOOD_WIN_TITLEBAR_DEFAULT_HEIGHT_PT 36.0f
+#define BLOOD_WIN_TITLEBAR_CUSTOM_BUTTONS    0x1u // Skip host-drawn Fluent caption buttons (keep HTMIN/MAX/CLOSE).
+#define BLOOD_WIN_TITLEBAR_SYSMENU           0x2u // Expose a 36x36 pt top-left HTSYSMENU icon hit region.
+#define BLOOD_WIN_TITLEBAR_MAX_RECTS         256u
+// Configures the unified titlebar (UI_WINDOW_UNIFIED_TOOLBAR) for the live Blood UI window owning
+// hwnd (opaque HWND): drag-region height in logical points (0 disables HTCAPTION, max 16384),
+// BLOOD_WIN_TITLEBAR_* flags, and optional caller-owned HTCLIENT exclusion rects packed as
+// rect_count * [x, y, w, h] in logical points (up to BLOOD_WIN_TITLEBAR_MAX_RECTS).
+// Must be called on the window's owner thread. Returns 1 on success, 0 on failure.
+uint32_t blood_win_set_titlebar(
+    void *hwnd, float height_pt, uint32_t flags,
+    const float *client_rects_xywh, uint32_t rect_count
+);
+// Sets the per-window ICON_SMALL and ICON_BIG icons (DPI-scaled via CreateIconIndirect) from
+// straight-alpha RGBA8 pixels (1..1024 px per side) for the live Blood UI window owning hwnd
+// (opaque HWND). Pass (hwnd, NULL, 0, 0) to restore the EXE's icon resource 1 at the window's DPI.
+// Must be called on the window's owner thread. Returns 1 on success, 0 on failure.
+uint32_t blood_win_set_window_icon(void *hwnd, const uint8_t *rgba, uint32_t w, uint32_t h);
 // Posts a zero-polling wake signal (PostMessageW(hwnd, WM_APP + 1, 0, 0) + wake event)
 // to wake a UI thread blocked in blood_ui_poll / MsgWaitForMultipleObjectsEx.
 uint64_t ui_win_post_wake(uint64_t host);
