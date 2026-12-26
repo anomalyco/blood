@@ -310,7 +310,6 @@ priv fn delete_drop_stats(mut s: Session, names: [str]) needs { std.sys.Fs } fai
 }
 
 priv enum AppliedSchema {
-    Unchanged,
     NeedsReload,
     Ready(Catalog),
 }
@@ -320,8 +319,7 @@ priv fn apply_schema_edit(
 ) -> AppliedSchema needs { std.sys.Fs } fails { Error } {
     if s.catalog is .None { fail Error.Corrupt }
     match edit {
-        .NoChange => .Unchanged,
-        .Delta => fail Error.Corrupt,
+        .NoChange | .Delta => fail Error.Corrupt,
         .CreateTable { def, .. } => {
             let (make_seq, root, table_row, auto_rows) = {
                 let .Some(cat) = s.catalog else { fail Error.Corrupt }
@@ -598,9 +596,57 @@ priv fn accept_statement(mut s: Session, boundary: WriteBoundary) needs { std.sy
     fts_finish_statement(mut s.work.fts, true)
 }
 
+/// Whether `sql` is a `CREATE ... IF NOT EXISTS` or `DROP ... IF EXISTS` DDL
+/// statement that may resolve to `SchemaEdit.NoChange`.
+priv fn ddl_is_optional(sql: str) -> bool {
+    let b: [u8] = sql
+    let d = Ddl { b, at: 0 }
+    let create = d.accept("CREATE")
+    if !create && !d.accept("DROP") { return false }
+    if create && !d.accept("UNIQUE") { let _ = d.accept("VIRTUAL") }
+    if !(d.accept("TABLE") || d.accept("INDEX") || d.accept("VIEW") || d.accept("TRIGGER")) {
+        return false
+    }
+    d.is_word("IF") && (try ddl_if_clause(mut d, create)) is .Ok
+}
+
+/// Plan a DDL statement against the session's current catalog, loading object
+/// metadata on demand for read-only connections.
+priv fn plan_schema_edit(
+    mut s: Session, sql: str,
+) -> SchemaEdit needs { std.sys.Fs } fails { Error } {
+    let need_objects = match s.catalog {
+        .Some(cat) => cat.objects is .None,
+        .None => fail Error.Corrupt,
+    }
+    let trust = schema_trust(s.pager)
+    let res = if need_objects {
+        let full = ss_writer_catalog_with_key(mut s.pager, s.hash_key)?
+        try schema_edit(full, s.layout, sql, trust)
+    } else {
+        let .Some(cat) = s.catalog else { fail Error.Corrupt }
+        try schema_edit(cat, s.layout, sql, trust)
+    }
+    match move res {
+        .Ok(edit) => move edit,
+        .Err(e) => {
+            if e is .Constraint { s.pager.err_ext = EXT_CONSTRAINT_UNIQUE }
+            fail e
+        }
+    }
+}
+
 /// A real change invalidates idle bindings even if rolled back later.
 /// An IF [NOT] EXISTS no-op changes neither the cookie nor the layout.
 priv fn change_schema(mut s: Session, sql: str) needs { std.sys.Fs } fails { Error } {
+    if ddl_is_optional(sql) {
+        fresh_catalog(mut s)?
+        if plan_schema_edit(mut s, sql)? is .NoChange {
+            s.rules.schema_used = true
+            end_read_rules(mut s)
+            return
+        }
+    }
     require_writer(mut s)?
     // Refresh catalog and layout under the write lock before planning the edit so a DDL
     // that won the lock race is never overwritten; release_session_locks preserves pinned
@@ -613,20 +659,23 @@ priv fn change_schema(mut s: Session, sql: str) needs { std.sys.Fs } fails { Err
     }
     fresh_catalog(mut s)?
     prepare_names(mut s, sql)?
-    let .Some(cat) = s.catalog else { fail Error.Corrupt }
-    let edit = try { schema_edit(cat, s.layout, sql, schema_trust(s.pager))? } catch {
-        e => { if e is .Constraint { s.pager.err_ext = EXT_CONSTRAINT_UNIQUE }; fail e }
-    }
+    let edit = plan_schema_edit(mut s, sql)?
     // Reject mismatched sqlite_stat* foreign keys before fts_flush and
     // begin_statement so prepare-time errors do not clear defer_foreign_keys
     // or upgrade a deferred transaction's write lock.
     if edit is .Drop(names, _) {
+        let .Some(cat) = s.catalog else { fail Error.Corrupt }
         validate_stat_drop(cat, s.rules, names.view_of())?
     }
     run_schema_edit(mut s, edit)?
 }
 
 priv fn run_schema_edit(mut s: Session, edit: SchemaEdit) needs { std.sys.Fs } fails { Error } {
+    if edit is .NoChange {
+        s.rules.schema_used = true
+        end_read_rules(mut s)
+        return
+    }
     fts_flush(mut s)?
     stamp_sql_clock(mut s.pager)
     if edit is .Delta(delta) { execute_delta(mut s, delta.clone())?; return }
@@ -635,35 +684,31 @@ priv fn run_schema_edit(mut s: Session, edit: SchemaEdit) needs { std.sys.Fs } f
     let boundary = begin_statement(mut s)?
     let floor = s.pager.work.spool_top
     let changed = try {
-        // IF NOT EXISTS no-ops arrive as SchemaEdit.NoChange (keep == false); apply_schema_edit
-        // consumes s.catalog for incremental updates, so snapshot before it runs.
+        // apply_schema_edit consumes s.catalog for incremental updates, so snapshot first.
         let before: Option<Catalog> = if keep { s.catalog.clone() } else { .None }
         if edit is .Drop(names, _) {
             delete_drop_stats(mut s, names.view_of())?
         }
         drop_effects(mut s, edit)?
         let applied = apply_schema_edit(mut s, edit)?
-        if !(applied is .Unchanged) {
-            advance_layout(mut s)?
-            let next = match move applied {
-                .Ready(cat) => cat,
-                .NeedsReload => ss_writer_catalog_with_key(mut s.pager, s.hash_key)?,
-                .Unchanged => fail Error.Corrupt,
-            }
-            if keep {
-                match move before {
-                    .Some(old) => {
-                        let kept = preserve_classes_with_key(
-                            mut s.pager, old, next, mut s.facts, s.hash_key,
-                        )?
-                        s.facts.current = move kept
-                    }
-                    .None => s.facts.current = .Unavailable,
-                }
-            } else { s.facts.current = .Unavailable }
-            s.catalog = .Some(move next)
-            check_session(mut s, .Statement)?
+        advance_layout(mut s)?
+        let next = match move applied {
+            .Ready(cat) => cat,
+            .NeedsReload => ss_writer_catalog_with_key(mut s.pager, s.hash_key)?,
         }
+        if keep {
+            match move before {
+                .Some(old) => {
+                    let kept = preserve_classes_with_key(
+                        mut s.pager, old, next, mut s.facts, s.hash_key,
+                    )?
+                    s.facts.current = move kept
+                }
+                .None => s.facts.current = .Unavailable,
+            }
+        } else { s.facts.current = .Unavailable }
+        s.catalog = .Some(move next)
+        check_session(mut s, .Statement)?
     }
     reset_work_to(mut s.pager.work, mut s.work, floor)
     if changed is .Err(e) { let _ = failed_change(mut s, boundary)?; fail e }
