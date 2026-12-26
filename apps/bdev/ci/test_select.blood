@@ -1,0 +1,686 @@
+/// `blood-dev ci select-tests`: pure-Blood reverse-dependency test selector replacing the manual
+/// `.blood` path tables in `tools/ci-select-compiler-tests.sh`.
+///
+/// Supports two modes:
+/// 1. `--host-input-eres [MANIFEST]`: blobless mode for the CI `scope` job (no Git or `blood`
+///    invocation), validating `tools/ci-host-test-inputs.tsv` and emitting anchored POSIX EREs.
+/// 2. `BASE [HEAD]`: resolves the repository top-level and merge base, validates
+///    `tools/ci-host-test-inputs.tsv` and the `drive_copy_std`/`copy_std_sources` guard, verifies
+///    the checked-out commit matches `HEAD`, queries `blood --read-only-store --json test --list
+///    --all-reaching` via `ci_pkg_run_blood_batches`, applies `covered()` subtraction (including
+///    `--own-full-covered`), and prints sorted repo-relative test paths.
+namespace bdev;
+
+priv const CI_SELECT_DEFAULT_MANIFEST: str = "tools/ci-host-test-inputs.tsv"
+priv const CI_SELECT_SCOPED_ROOTS: [str; 6] = [
+    "compiler",
+    "std",
+    "pkg/verify",
+    "pkg/tls",
+    "pkg/http/tls",
+    "pkg/ui",
+]
+
+/// Select compiler, std, verify, crypto/TLS, and pkg/ui tests via reverse dependencies and host manifest.
+@derive(cli.Command)
+@cli.Command(name: "blood-dev ci select-tests")
+priv struct CiSelectArgs {
+    @cli.Command(help: "Filter host-input manifest rows: any, linux, macos, or windows (default: any)", value_name: "OS")
+    os: Option<str>,
+    @cli.Command(help: "Validate manifest and print anchored POSIX EREs (blobless)")
+    host_input_eres: bool,
+    @cli.Command(help: "Blood compiler binary (default: BLOOD env var or blood[.exe])", value_name: "BIN")
+    blood: Option<str>,
+    @cli.Command(help: "Explicit Blood store directory (optional; passed as --db)", value_name: "DIR")
+    db: Option<str>,
+    @cli.Command(help: "Repository root (default: resolved git top-level)", value_name: "DIR")
+    root: Option<str>,
+    @cli.Command(help: "Host-input manifest path (default: tools/ci-host-test-inputs.tsv)", value_name: "PATH")
+    manifest: Option<str>,
+    @cli.Command(help: "Max reverse-dependency hop depth (0 = unlimited, default: 0)", value_name: "N")
+    max_depth: Option<u64>,
+    @cli.Command(help: "Progressive depth budget for hop depth >= 2 (0 = unlimited, default: 0)", value_name: "N")
+    max_files: Option<u64>,
+    @cli.Command(help: "Treat compiler/own/* as already covered by Gate 3a")
+    own_full_covered: bool,
+    @cli.Command(positional: true, help: "BASE [HEAD] for full selection, or optional [MANIFEST] with --host-input-eres", value_name: "ARG")
+    args: Vec<str>,
+}
+
+/// One diff entry normalized for `blood-dev ci select-tests`.
+@derive(std.Eq, std.Show)
+priv struct CiSelectDiffEntry {
+    deleted: bool,
+    path: str,
+}
+
+/// Pure selection result returned by [[ci_select_plan]].
+@derive(std.Eq, std.Show)
+priv struct CiSelectPlan {
+    selected: Vec<str>,
+    missing_manifest_tests: Vec<str>,
+    trimmed_files: u64,
+    trimmed_from_depth: u64,
+}
+
+/// Whether `path` lies inside one of `CI_SELECT_SCOPED_ROOTS`.
+priv fn ci_select_in_scope(path: str) -> bool {
+    for root in CI_SELECT_SCOPED_ROOTS {
+        if path.starts_with("${root}/") { return true }
+    }
+    false
+}
+
+/// Whether `path` is a test file recognized by the workspace classifier (`kaizen_compat_is_test`
+/// plus `/tests/*.blood` subdirectories per `compiler/drive_core/workspace/manifest.blood:269`).
+priv fn ci_select_is_test_file(path: str) -> bool {
+    if path == "compiler/drive/cli_verdict_test.blood" || path == "compiler/eval/interp_test.blood" {
+        return false
+    }
+    kaizen_compat_is_test(path) || (path.ends_with(".blood") && path.contains("/tests/"))
+}
+
+priv fn ci_select_is_manifest_file(path: str) -> bool {
+    path == "package.blood"
+        || path == "workspace.blood"
+        || path.ends_with("/package.blood")
+        || path.ends_with("/workspace.blood")
+}
+
+/// Whether `path` is already covered by another CI step (`compiler-tests` focused suites,
+/// `compiler-build` x64 suites, `skill-drift`, or `Gate 3a` when `own_full_covered` is true).
+priv fn ci_select_is_covered(path: str, own_full_covered: bool) -> bool {
+    if own_full_covered && path.starts_with("compiler/own/") { return true }
+    path.starts_with("compiler/query/")
+        || path.starts_with("compiler/store_v2/")
+        || path.starts_with("compiler/dev_arm64/")
+        || path.starts_with("compiler/dev_x64/")
+        || path.starts_with("compiler/asm/")
+        || path == "compiler/drive/query_v2_tests.blood"
+        || path == "compiler/own/strict_tests.blood"
+        || path == "std/core_tests.blood"
+        || path == "compiler/emit/dev_x64_tests.blood"
+        || path == "compiler/emit/dev_routes_tests.blood"
+        || path == "compiler/drive/test_plan_k2_cohort_x64_tests.blood"
+        || path == "compiler/drive/skill_drift_tests.blood"
+}
+
+priv fn ci_select_norm_rel_path(raw: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..raw.len() {
+        let b: u8 = raw.byte(i)
+        out.push_byte(if b == '\\' { '/' } else { b })
+    }
+    let s: str = std.text.from_utf8_lossy(out.view_of())
+    if s.starts_with("./") { s[2u64..s.len()].clone() } else { s }
+}
+
+priv fn ci_select_parent_dir(path: str) -> str {
+    match std.path.parent_view_in(std.path.PathFlavor.Posix, path) {
+        .Some(p) => p.to_owned(),
+        .None => "",
+    }
+}
+
+priv fn ci_select_security_prefix(path: str, is_test: bool, own_full_covered: bool) -> Option<str> {
+    if path.starts_with("std/crypto/") { return .Some("std/crypto/") }
+    if path.starts_with("pkg/tls/") { return .Some("pkg/tls/") }
+    if path.starts_with("pkg/http/tls/") { return .Some("pkg/http/tls/") }
+    if path.starts_with("compiler/prove/") { return .Some("compiler/prove/") }
+    if !own_full_covered && path.starts_with("compiler/own/") { return .Some("compiler/own/") }
+    if !is_test && path.starts_with("pkg/verify/") { return .Some("pkg/verify/") }
+    .None
+}
+
+/// Collects reverse-dependency query targets for `blood --read-only-store --json test --list
+/// --all-reaching`: surviving non-test `.blood` source files under scoped roots or `pkg/core/`,
+/// plus `<dir>/` directory targets for changed `package.blood` manifests (never passing raw
+/// `package.blood` or `workspace.blood` filenames as test targets).
+priv fn ci_select_reaching_targets(
+    diff_entries: [CiSelectDiffEntry],
+    head_files: std.BTreeSet<str>,
+) -> Result<Vec<str>, str> {
+    let targets: Vec<str> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for e in diff_entries {
+        if !ci_pkg_path_no_traversal(e.path) {
+            return .Err("unsafe diff path: '${e.path}'")
+        }
+        if e.deleted || !e.path.ends_with(".blood") { continue }
+        if !ci_select_in_scope(e.path) && !e.path.starts_with("pkg/core/") { continue }
+        if !ci_pkg_path_safe(e.path) {
+            return .Err("refusing a .blood path with unsupported characters: ${e.path}")
+        }
+        if !head_files.contains(e.path) { continue }
+        if ci_select_is_manifest_file(e.path) {
+            let dir: str = ci_select_parent_dir(e.path)
+            if dir.len() > 0u64 {
+                let target_dir: str = "${dir}/"
+                if seen.insert(target_dir.clone()) { targets.push(move target_dir) }
+            }
+            continue
+        }
+        if ci_select_is_test_file(e.path) { continue }
+        if seen.insert(e.path.clone()) {
+            targets.push(e.path.clone())
+        }
+    }
+    targets.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+    .Ok(targets)
+}
+
+/// Pure selection planner combining Git diff entries, `HEAD` tree files, validated host-input
+/// manifest rules, and reverse-dependency choices into a deterministic sorted list of test files.
+priv fn ci_select_plan(
+    diff_entries: [CiSelectDiffEntry],
+    head_files: std.BTreeSet<str>,
+    manifest_path: str,
+    host_rules: [CiHostRule],
+    listed_choices: [CiListedChoice],
+    target_os: CiHostOs,
+    own_full_covered: bool,
+    max_depth: u64,
+    max_files: u64,
+) -> Result<CiSelectPlan, str> {
+    let changed_paths: Vec<str> = Vec.with_capacity(diff_entries.len())
+    let direct_tests: std.BTreeSet<str> = std.BTreeSet.new()
+    let mandatory_inferred: std.BTreeSet<str> = std.BTreeSet.new()
+    let expand_prefixes: Vec<str> = []
+    let seen_prefixes: std.BTreeSet<str> = std.BTreeSet.new()
+    let deleted_dirs: Vec<str> = []
+    let seen_deleted: std.BTreeSet<str> = std.BTreeSet.new()
+    let manifest_changed: bool = false
+    let want_hot_sizes: bool = false
+
+    for e in diff_entries {
+        if !ci_pkg_path_no_traversal(e.path) {
+            return .Err("unsafe diff path: '${e.path}'")
+        }
+        changed_paths.push(e.path.clone())
+        if e.path == manifest_path {
+            manifest_changed = true
+        }
+        if !e.path.ends_with(".blood") { continue }
+        let in_scope: bool = ci_select_in_scope(e.path)
+        let in_core: bool = e.path.starts_with("pkg/core/")
+        if !in_scope && !in_core { continue }
+        if !ci_pkg_path_safe(e.path) {
+            return .Err("refusing a .blood path with unsupported characters: ${e.path}")
+        }
+        let is_manifest: bool = ci_select_is_manifest_file(e.path)
+        let is_test: bool = !is_manifest && ci_select_is_test_file(e.path)
+        if !e.deleted && head_files.contains(e.path) && in_scope {
+            if is_test {
+                if !(own_full_covered && e.path.starts_with("compiler/own/")) {
+                    let _ = direct_tests.insert(e.path.clone())
+                }
+            } else if is_manifest {
+                let mdir: str = ci_select_parent_dir(e.path)
+                if mdir.len() > 0u64 {
+                    let mpfx: str = "${mdir}/"
+                    if seen_prefixes.insert(mpfx.clone()) { expand_prefixes.push(move mpfx) }
+                }
+            }
+        }
+        if !is_test && (e.path.starts_with("compiler/") || e.path.starts_with("std/") || in_core) {
+            want_hot_sizes = true
+        }
+        if ci_select_security_prefix(e.path, is_test, own_full_covered) is .Some(pfx) {
+            if seen_prefixes.insert(pfx.clone()) { expand_prefixes.push(move pfx) }
+        }
+        if e.deleted && in_scope {
+            let dir: str = ci_select_parent_dir(e.path)
+            if dir.len() > 0u64 && seen_deleted.insert(dir.clone()) {
+                deleted_dirs.push(move dir)
+            }
+        }
+    }
+
+    if want_hot_sizes {
+        let hot: str = "compiler/codegen/hot_sizes_tests.blood"
+        if head_files.contains(hot) && !ci_select_is_covered(hot, own_full_covered) {
+            let _ = mandatory_inferred.insert(hot)
+        }
+    }
+
+    // Resolve surviving tests in scope once for prefix expansion and deleted-directory fallback.
+    if expand_prefixes.len() > 0u64 || deleted_dirs.len() > 0u64 {
+        let scoped_tests: Vec<str> = []
+        for hf in head_files.to_vec_cloned() {
+            if !ci_select_in_scope(hf) || !ci_select_is_test_file(hf) { continue }
+            if ci_select_is_covered(hf, own_full_covered) { continue }
+            scoped_tests.push(hf.clone())
+        }
+        for tf in scoped_tests.view_of() {
+            let hit: bool = for pfx in expand_prefixes {
+                if tf.starts_with(pfx) { break true }
+            } else {
+                false
+            }
+            if hit { let _ = mandatory_inferred.insert(tf.clone()) }
+        }
+        // For each deleted directory, match surviving tests in that dir or `<dir>/tests/`; if
+        // empty, walk up to the nearest test-bearing ancestor inside the same scoped root.
+        for start_dir in deleted_dirs {
+            let cur: str = start_dir.clone()
+            while cur.len() > 0u64 {
+                let direct_hit: bool = false
+                let sub_tests: str = "${cur}/tests/"
+                for tf in scoped_tests.view_of() {
+                    if ci_select_parent_dir(tf) == cur || tf.starts_with(sub_tests) {
+                        let _ = mandatory_inferred.insert(tf.clone())
+                        direct_hit = true
+                    }
+                }
+                if direct_hit { break }
+                let parent: str = ci_select_parent_dir(cur)
+                if parent.len() == 0u64 || !ci_select_in_scope("${parent}/x") { break }
+                cur = parent
+            }
+        }
+    }
+
+    // Check every manifest row for missing HEAD targets (matching shell warning behavior), and
+    // select all OS-matching rules triggered by changed paths (or all rules when manifest changed).
+    let missing_manifest_tests: Vec<str> = []
+    let seen_missing: std.BTreeSet<str> = std.BTreeSet.new()
+    for r in host_rules {
+        if (!head_files.contains(r.test_path) || !ci_select_in_scope(r.test_path))
+            && seen_missing.insert(r.test_path.clone())
+        {
+            missing_manifest_tests.push(r.test_path.clone())
+        }
+    }
+    let manifest_hits: Vec<str> = if manifest_changed {
+        let all_os: Vec<str> = []
+        for r in host_rules {
+            if ci_host_os_matches(r.required_os, target_os) {
+                all_os.push(r.test_path.clone())
+            }
+        }
+        all_os
+    } else {
+        ci_host_match_rules(host_rules, target_os, changed_paths.view_of())
+    }
+    for mt in manifest_hits {
+        if !head_files.contains(mt) || !ci_select_in_scope(mt) { continue }
+        if !ci_select_is_covered(mt, own_full_covered) {
+            let _ = mandatory_inferred.insert(mt.clone())
+        }
+    }
+
+    // Reverse-dependency picks: require non-empty `path` (fail-closed if compiler omits `path`).
+    let min_depth: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let seen_paths: Vec<str> = []
+    for ch in listed_choices {
+        if ch.path.len() == 0u64 {
+            return .Err("blood --json test --list choice '${ch.name}' is missing 'path' (upgrade compiler to emit choice 'path')")
+        }
+        let norm_p: str = ci_select_norm_rel_path(ch.path)
+        if !ci_pkg_path_safe(norm_p) {
+            return .Err("refusing listed test path with unsupported characters: ${ch.path}")
+        }
+        if !norm_p.ends_with(".blood") || !ci_select_in_scope(norm_p) { continue }
+        if !head_files.contains(norm_p) { continue }
+        if ci_select_is_covered(norm_p, own_full_covered) { continue }
+        if direct_tests.contains(norm_p) || mandatory_inferred.contains(norm_p) { continue }
+        if max_depth > 0u64 && ch.depth > max_depth { continue }
+        let keep_depth: u64 = match min_depth.get_cloned(norm_p) {
+            .Some(prev) => if ch.depth < prev { ch.depth } else { prev },
+            .None => {
+                seen_paths.push(norm_p.clone())
+                ch.depth
+            },
+        }
+        min_depth.insert(norm_p, keep_depth)
+    }
+
+    let selected_set: std.BTreeSet<str> = std.BTreeSet.new()
+    for p in direct_tests.to_vec_cloned() { let _ = selected_set.insert(p.clone()) }
+    for p in mandatory_inferred.to_vec_cloned() { let _ = selected_set.insert(p.clone()) }
+
+    let entries: Vec<(u64, str)> = Vec.with_capacity(seen_paths.len())
+    for p in seen_paths {
+        let d: u64 = min_depth.get_cloned(p) ?? 0u64
+        entries.push((d, p.clone()))
+    }
+    let trimmed_files: u64 = 0u64
+    let trimmed_from_depth: u64 = 0u64
+
+    if max_files == 0u64 || selected_set.len() + entries.len() <= max_files {
+        for pair in entries {
+            let _ = selected_set.insert(pair.1.clone())
+        }
+    } else {
+        // Sort once by hop depth (O(N log N)); always keep depth 0 and 1, then admit whole deeper
+        // tiers while within `max_files`.
+        entries.sort_by(|a: (u64, str), b: (u64, str)| -> std.Ordering {
+            if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { std.text.cmp(a.1, b.1) }
+        })
+        let stopped: bool = false
+        let i: u64 = 0u64
+        let en: u64 = entries.len()
+        while i < en {
+            let depth: u64 = entries[i].0
+            let j: u64 = i + 1u64
+            while j < en && entries[j].0 == depth { j += 1u64 }
+            let tier_len: u64 = j - i
+            if depth <= 1u64 || (!stopped && selected_set.len() + tier_len <= max_files) {
+                for k in i..j { let _ = selected_set.insert(entries[k].1.clone()) }
+            } else {
+                if !stopped {
+                    stopped = true
+                    trimmed_from_depth = depth
+                }
+                trimmed_files += tier_len
+            }
+            i = j
+        }
+    }
+
+    let selected: Vec<str> = selected_set.to_vec_cloned()
+    for p in selected {
+        if !ci_pkg_path_safe(p) {
+            return .Err("refusing selected path with unsupported characters: ${p}")
+        }
+    }
+    .Ok(CiSelectPlan { selected, missing_manifest_tests, trimmed_files, trimmed_from_depth })
+}
+
+priv fn ci_select_list_head_files(root: str, head_oid: str, git_env: [str]) -> Result<std.BTreeSet<str>, str> needs { std.sys.Process } {
+    let args: Vec<str> = ["-c", "core.quotepath=false", "ls-tree", "-r", "--full-tree", "--name-only", "-z", head_oid.clone(), "--"]
+    for r in CI_SELECT_SCOPED_ROOTS { args.push(r.clone()) }
+    args.push("pkg/core")
+    let run: CiBytesRun = ci_git_exec_bytes(args.view_of(), root, .Some(git_env))
+    if !run.spawned || run.truncated || run.code != 0u64 {
+        return .Err("git ls-tree failed: ${ci_first_output(run.stderr, "")}")
+    }
+    let names: Vec<str> = match ci_split_nul_strings(run.stdout.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("git ls-tree parse error: ${e}"),
+    }
+    .Ok(ci_pkg_str_set(names.view_of()))
+}
+
+priv fn ci_select_check_undeclared_host_callers(
+    root: str,
+    head_oid: str,
+    manifest_path: str,
+    rules: [CiHostRule],
+    git_env: [str],
+) -> Result<(), str> needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-c", "core.quotepath=false", "grep", "-lI", "-w", "-z", "--full-name",
+        "-e", "drive_copy_std", "-e", "copy_std_sources", head_oid.clone(), "--",
+    ]
+    for r in CI_SELECT_SCOPED_ROOTS { args.push(r.clone()) }
+    let grep_run: CiBytesRun = ci_git_exec_bytes(args.view_of(), root, .Some(git_env))
+    if !grep_run.spawned || grep_run.truncated || grep_run.code > 1u64 {
+        return .Err("git grep failed while scanning for drive_copy_std/copy_std_sources: ${ci_first_output(grep_run.stderr, "")}")
+    }
+    if grep_run.code == 1u64 || grep_run.stdout.len() == 0u64 {
+        return .Ok(())
+    }
+    let declared: std.BTreeSet<str> = std.BTreeSet.new()
+    for r in rules { let _ = declared.insert(r.test_path.clone()) }
+    let cands: Vec<str> = match ci_split_nul_strings(grep_run.stdout.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("git grep parse error: ${e}"),
+    }
+    let prefix: str = "${head_oid}:"
+    let undeclared: Vec<str> = []
+    for entry in cands {
+        let f: str = if entry.starts_with(prefix) {
+            entry[prefix.len()..entry.len()].clone()
+        } else {
+            entry.clone()
+        }
+        if !ci_select_is_test_file(f) { continue }
+        if !ci_pkg_path_safe(f) {
+            return .Err("refusing a path with unsupported characters: ${f}")
+        }
+        if declared.contains(f) { continue }
+        let blob: CiGitBlob = match ci_git_read_regular_blob(root, head_oid, f, .Some(git_env), .None) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(e),
+        }
+        let raw_bytes: Vec<u8> = match move blob {
+            .Bytes(v) => move v,
+            .Missing => continue,
+            .NonRegular => continue,
+        }
+        let text: str = std.text.from_utf8_lossy(raw_bytes.view_of())
+        if ci_host_has_std_copy_call(text) {
+            undeclared.push(move f)
+        }
+    }
+    if undeclared.len() > 0u64 {
+        ci_sort_dedup(mut undeclared)
+        let msg: str = "undeclared drive_copy_std/copy_std_sources caller(s) missing from ${manifest_path}:"
+        for u in undeclared { msg.push("\n  ${u}") }
+        msg.push("\nAdd a row (<test><TAB><required_os><TAB><input_roots>) to ${manifest_path} for each test.")
+        return .Err(msg)
+    }
+    .Ok(())
+}
+
+/// Queries the compiler's reverse-dependency graph using `ci_pkg_run_blood_batches` (enforcing
+/// Win32's 16 KB argv budget and full exit/receipt consistency). Retries any `unknown_targets`
+/// (for example 0-declaration `.blood` files) by their enclosing directory, and fails closed on
+/// missing-library skips (`refusal_skipped > 0`).
+priv fn ci_select_query_reaching(
+    root: str,
+    blood_bin: str,
+    db_dir: Option<str>,
+    targets: [str],
+) -> Result<Vec<CiListedChoice>, str> needs { std.sys.Process } {
+    if targets.len() == 0u64 { return .Ok([]) }
+    let prefix: Vec<str> = ["--read-only-store"]
+    if db_dir is .Some(d) {
+        prefix.push("--db")
+        prefix.push(d.clone())
+    }
+    prefix.push("--json")
+    prefix.push("test")
+    prefix.push("--list")
+    prefix.push("--all-reaching")
+
+    let first: CiPkgReceipt = match ci_pkg_run_blood_batches(blood_bin, prefix.view_of(), targets, root, .None, CiPkgBatchPass.ListInitial) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    if first.refusal_skipped > 0u64 {
+        return .Err("blood --json test --list skipped ${first.refusal_skipped} refusal(s): ${ci_pkg_receipt_error_summary(first, "")}")
+    }
+    let out: Vec<CiListedChoice> = []
+    for ch in move first.listed_choices { out.push(move ch) }
+
+    if first.unknown_targets.len() > 0u64 {
+        let fb_dirs: Vec<str> = []
+        let seen_fb: std.BTreeSet<str> = std.BTreeSet.new()
+        for ut in first.unknown_targets {
+            let parent: str = ci_select_parent_dir(ut)
+            if parent.len() > 0u64 {
+                let d: str = "${parent}/"
+                if seen_fb.insert(d.clone()) { fb_dirs.push(move d) }
+            }
+        }
+        if fb_dirs.len() > 0u64 {
+            let fb: CiPkgReceipt = match ci_pkg_run_blood_batches(blood_bin, prefix.view_of(), fb_dirs.view_of(), root, .None, CiPkgBatchPass.ListFallback) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e),
+            }
+            if fb.refusal_skipped > 0u64 {
+                return .Err("blood --json test --list fallback skipped ${fb.refusal_skipped} refusal(s): ${ci_pkg_receipt_error_summary(fb, "")}")
+            }
+            for ch in move fb.listed_choices { out.push(move ch) }
+        }
+    }
+    .Ok(out)
+}
+
+priv fn ci_select_read_regular_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    match kz_lstat(path) {
+        .Ok(.Some(st)) => {
+            if !(st.kind is .File) {
+                return .Err("missing or non-regular manifest: ${path}")
+            }
+        },
+        .Ok(.None) => return .Err("missing or non-regular manifest: ${path}"),
+        .Err(kind) => return .Err("missing or unreadable manifest '${path}': ${kind}"),
+    }
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot read manifest '${path}': ${kind}"),
+    }
+    try { .Ok(std.text.from_utf8(bytes)?) } catch {
+        std.Malformed { .. } => .Err("manifest '${path}' is not valid UTF-8"),
+    }
+}
+
+priv fn ci_select_exec(args: [str]) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio } {
+    let parsed: CiSelectArgs = try {
+        cli.parse_spec<CiSelectArgs>(cli.describe<CiSelectArgs>("blood-dev ci select-tests"), args)?
+    } catch {
+        u => return match u.kind {
+            .Help { .. } | .Version | .Completion { .. } => .Ok(u.message),
+            .Error { .. } => .Err(cli.show(move u)),
+        },
+    }
+
+    let target_os: CiHostOs = match parsed.os {
+        .Some(raw) => match ci_host_os_parse(raw) { .Ok(v) => v, .Err(e) => return .Err(e) },
+        .None => CiHostOs.Any,
+    }
+    let manifest_path: str = match parsed.manifest {
+        .Some(m) => {
+            if m.len() == 0u64 { return .Err("--manifest must not be empty") }
+            m
+        },
+        .None => CI_SELECT_DEFAULT_MANIFEST,
+    }
+    let max_depth: u64 = parsed.max_depth ?? 0u64
+    let max_files: u64 = parsed.max_files ?? 0u64
+
+    // Mode 1: blobless `--host-input-eres [MANIFEST]` (zero git / blood calls).
+    if parsed.host_input_eres {
+        if parsed.args.len() > 1u64 { return .Err("--host-input-eres takes at most one manifest path") }
+        let mf: str = if parsed.args.len() == 1u64 {
+            if parsed.args[0u64].len() == 0u64 { return .Err("--host-input-eres manifest path must not be empty") }
+            parsed.args[0u64].clone()
+        } else {
+            manifest_path.clone()
+        }
+        let text: str = match ci_select_read_regular_file(mf) { .Ok(t) => t, .Err(e) => return .Err(e) }
+        let rules: Vec<CiHostRule> = match ci_host_parse_manifest(text, mf) { .Ok(r) => r, .Err(e) => return .Err(e) }
+        let eres: Vec<str> = ci_host_emit_eres(rules.view_of(), target_os)
+        let out: str = ""
+        for re in eres { out.push("${re}\n") }
+        return .Ok(out)
+    }
+
+    // Mode 2: full reverse-dependency + manifest selection for `BASE [HEAD]`.
+    if parsed.args.len() < 1u64 || parsed.args.len() > 2u64 { return .Err("expected BASE [HEAD]") }
+    let base_ref: str = parsed.args[0u64].clone()
+    let head_ref: str = if parsed.args.len() == 2u64 { parsed.args[1u64].clone() } else { "HEAD" }
+    if parsed.blood is .Some(b) && b.len() == 0u64 { return .Err("--blood must not be empty") }
+    if parsed.db is .Some(d) && d.len() == 0u64 { return .Err("--db must not be empty") }
+    if !ci_pkg_path_safe(manifest_path) { return .Err("invalid --manifest path: ${manifest_path}") }
+
+    let git_env: Vec<str> = ci_git_isolated_env()
+    let root: str = match ci_resolve_git_toplevel(parsed.root, "blood-dev ci select-tests", .Some(git_env.view_of())) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let base_oid: str = match ci_resolve_commit_oid_env(root, base_ref, .Some(git_env.view_of())) { .Ok(o) => o, .Err(e) => return .Err(e) }
+    let head_oid: str = match ci_resolve_commit_oid_env(root, head_ref, .Some(git_env.view_of())) { .Ok(o) => o, .Err(e) => return .Err(e) }
+    let diff_base: str = match ci_resolve_merge_base_env(root, base_oid, head_oid, .Some(git_env.view_of())) { .Ok(mb) => mb, .Err(e) => return .Err(e) }
+
+    let diff_run: CiBytesRun = ci_git_exec_bytes(
+        ["-c", "core.quotepath=false", "diff", "--name-status", "-z", "--no-renames", diff_base, head_oid.clone()],
+        root,
+        .Some(git_env.view_of()),
+    )
+    if !diff_run.spawned || diff_run.truncated || diff_run.code != 0u64 {
+        return .Err("git diff failed: ${ci_first_output(diff_run.stderr, "")}")
+    }
+    let raw_diff: Vec<(str, str)> = match ci_parse_nul_diff(diff_run.stdout.view_of()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let diff_entries: Vec<CiSelectDiffEntry> = Vec.with_capacity(raw_diff.len())
+    for pair in raw_diff {
+        diff_entries.push(CiSelectDiffEntry { deleted: pair.0 == "D", path: pair.1.clone() })
+    }
+
+    let rules: Vec<CiHostRule> = match ci_git_read_regular_blob(root, head_oid, manifest_path, .Some(git_env.view_of()), .None) {
+        .Ok(.Bytes(raw)) => {
+            let txt: str = try { std.text.from_utf8(raw)? } catch {
+                std.Malformed { .. } => return .Err("${manifest_path} is not valid UTF-8"),
+            }
+            match ci_host_parse_manifest(txt, manifest_path) { .Ok(r) => r, .Err(e) => return .Err(e) }
+        },
+        .Ok(.Missing) => [],
+        .Ok(.NonRegular) => return .Err("non-regular manifest in HEAD: ${manifest_path}"),
+        .Err(e) => return .Err(e),
+    }
+
+    if ci_select_check_undeclared_host_callers(root, head_oid, manifest_path, rules.view_of(), git_env.view_of()) is .Err(e) {
+        return .Err(e)
+    }
+    let head_files: std.BTreeSet<str> = match ci_select_list_head_files(root, head_oid, git_env.view_of()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let query_targets: Vec<str> = match ci_select_reaching_targets(diff_entries.view_of(), head_files) { .Ok(v) => v, .Err(e) => return .Err(e) }
+
+    let listed_choices: Vec<CiListedChoice> = if query_targets.len() > 0u64 {
+        // Bind the queried checkout store to the resolved HEAD argument so an older HEAD ref cannot
+        // silently read a different checked-out commit's store.
+        let checkout_head: str = match ci_resolve_commit_oid_env(root, "HEAD", .Some(git_env.view_of())) { .Ok(o) => o, .Err(e) => return .Err(e) }
+        if checkout_head != head_oid {
+            return .Err("resolved HEAD (${head_oid}) does not match checked-out commit (${checkout_head}); check out ${head_ref} before querying the store")
+        }
+        let blood_raw: str = match parsed.blood {
+            .Some(b) => b,
+            .None => match std.sys.Env.var("BLOOD") {
+                .Some(v) => if v.len() > 0u64 { v } else { default_blood_bin() },
+                .None => default_blood_bin(),
+            },
+        }
+        let blood_bin: str = match ci_resolve_tool_bin(blood_raw) { .Ok(p) => p, .Err(e) => return .Err(e) }
+        match ci_select_query_reaching(root, blood_bin, parsed.db, query_targets.view_of()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    } else {
+        []
+    }
+
+    let plan: CiSelectPlan = match ci_select_plan(
+        diff_entries.view_of(),
+        head_files,
+        manifest_path,
+        rules.view_of(),
+        listed_choices.view_of(),
+        target_os,
+        parsed.own_full_covered,
+        max_depth,
+        max_files,
+    ) { .Ok(p) => p, .Err(e) => return .Err(e) }
+
+    for miss in plan.missing_manifest_tests {
+        std.sys.Stdio.eprintln("blood-dev ci select-tests: warning: manifest test not found in HEAD: ${miss}")
+    }
+    if plan.trimmed_files > 0u64 {
+        std.sys.Stdio.eprintln("blood-dev ci select-tests: trimmed ${plan.trimmed_files} deeper test file(s) starting at depth ${plan.trimmed_from_depth} (--max-files ${max_files})")
+    }
+    let out: str = ""
+    for p in plan.selected { out.push("${p}\n") }
+    .Ok(out)
+}
+
+/// Entry point for `blood-dev ci select-tests`.
+pub fn run_ci_select_tests(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio } {
+    match ci_select_exec(args) {
+        .Ok(out) => ci_write_out(out),
+        .Err(msg) => {
+            if msg.starts_with("blood-dev ci select-tests:") || msg.starts_with("error:") {
+                std.sys.Stdio.eprintln(msg)
+            } else {
+                std.sys.Stdio.eprintln("blood-dev ci select-tests: ${msg}")
+            }
+            2u8
+        },
+    }
+}
