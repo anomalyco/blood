@@ -603,7 +603,7 @@ for a in "$@"; do
     -shared) shared=1 ;;
   esac
 done
-if [ "$shared" = 0 ] && [ -n "${BLOOD_RELEASE_TARGET:-}" ]; then
+if [ -n "${BLOOD_RELEASE_TARGET:-}" ]; then
   has_target=0
   for a in "$@"; do
     case $a in
@@ -617,11 +617,6 @@ fi
 if [ "$compile" = 1 ]; then
   exec "$real" --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" "$@"
 fi
-if [ "$shared" = 1 ]; then
-  # Shared libraries linked on the builder host have no
-  # .note.ABI-tag for the executable ISA linker script.
-  exec "$real" "$@"
-fi
 if [ "${BLOOD_RELEASE_USE_LLD:-0}" = 1 ]; then
   n=$#; i=0
   while [ $i -lt $n ]; do
@@ -632,7 +627,8 @@ if [ "${BLOOD_RELEASE_USE_LLD:-0}" = 1 ]; then
     esac
     i=$((i+1))
   done
-  if [ -n "${BLOOD_RELEASE_ISA_OBJ:-}" ]; then
+  # Shared libraries have no .note.ABI-tag for the executable ISA linker script.
+  if [ "$shared" = 0 ] && [ -n "${BLOOD_RELEASE_ISA_OBJ:-}" ]; then
     exec "$real" --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" \
       --ld-path="$BLOOD_RELEASE_LLD" \
       -Wl,--wrap=posix_spawn_file_actions_addchdir_np \
@@ -781,7 +777,21 @@ readelf -V "$work/tmp/probe" > "$work/tmp/probe.ver" 2>/dev/null || :
 if grep -q 'GLIBC_ABI_DT_RELR' "$work/tmp/probe.ver"; then
     die "sysroot probe binary carries GLIBC_ABI_DT_RELR"
 fi
-rm -rf "$work/tmp/probe" "$work/tmp/probe-in" "$work/tmp/probe-gen" "$work/tmp/probe.c" "$work/tmp/probe.profdata" "$work/tmp/probe-profraw" "$work/tmp/probe.notes" "$work/tmp/probe.dyn" "$work/tmp/probe.ver"
+printf '%s\n' 'extern int posix_spawn_file_actions_addchdir_np(void *, const char *);' \
+    'int blood_probe_so(void) { return posix_spawn_file_actions_addchdir_np(0, "/") != 0; }' > "$work/tmp/probe_so.c"
+if ! "$wrapper" -shared -fPIC -Wl,-soname,libprobe.so -Wl,-Bsymbolic -Wl,-z,defs -Wl,-z,noexecstack \
+    "$work/tmp/probe_so.c" -o "$work/tmp/probe.so" >> "$work/logs/preflight.log" 2>&1; then
+    tail -n 20 "$work/logs/preflight.log" >&2
+    die "sysroot shared-library probe link failed (log: $work/logs/preflight.log)"
+fi
+[ "$cross" = 0 ] || file -b "$work/tmp/probe.so" | grep -q 'ARM aarch64' || die "sysroot shared-library probe is not ARM aarch64"
+readelf -d "$work/tmp/probe.so" > "$work/tmp/probe.dyn" 2>/dev/null || die "readelf -d failed on sysroot shared-library probe"
+! grep -q '(RELR)' "$work/tmp/probe.dyn" || die "sysroot shared-library probe carries DT_RELR"
+readelf -V "$work/tmp/probe.so" > "$work/tmp/probe.ver" 2>/dev/null || die "readelf -V failed on sysroot shared-library probe"
+! grep -q 'GLIBC_ABI_DT_RELR' "$work/tmp/probe.ver" || die "sysroot shared-library probe carries GLIBC_ABI_DT_RELR"
+readelf -Ws "$work/tmp/probe.so" > "$work/tmp/probe.syms" 2>/dev/null || die "readelf -Ws failed on sysroot shared-library probe"
+! grep -q 'UND.*posix_spawn_file_actions_addchdir_np' "$work/tmp/probe.syms" || die "sysroot shared-library probe left posix_spawn_file_actions_addchdir_np unwrapped"
+rm -rf "$work/tmp/probe" "$work/tmp/probe-in" "$work/tmp/probe-gen" "$work/tmp/probe.c" "$work/tmp/probe_so.c" "$work/tmp/probe.so" "$work/tmp/probe.profdata" "$work/tmp/probe-profraw" "$work/tmp/probe.notes" "$work/tmp/probe.dyn" "$work/tmp/probe.ver" "$work/tmp/probe.syms"
 
 run_seed_build() {
     _log=$1
@@ -946,6 +956,16 @@ if find "$stage/std-store" \( -name '.blood-tmp-*' -o -name '*.pdb' \) -print | 
 fi
 store_files=$(find "$stage/std-store" -type f | wc -l | tr -d ' ')
 [ "$store_files" -gt 0 ] || die "std-store is empty"
+find "$stage/std-store" -type f -name '*.so' | LC_ALL=C sort > "$work/tmp/so.list"
+while IFS= read -r _so; do
+    readelf -d "$_so" > "$work/tmp/so.dyn" 2>/dev/null || die "readelf -d failed on $_so"
+    ! grep -q '(RELR)' "$work/tmp/so.dyn" || die "std-store shared library carries DT_RELR: $_so"
+    readelf -V "$_so" > "$work/tmp/so.ver" 2>/dev/null || die "readelf -V failed on $_so"
+    ! grep -q 'GLIBC_ABI_DT_RELR' "$work/tmp/so.ver" || die "std-store shared library carries GLIBC_ABI_DT_RELR: $_so"
+    _so_max=$(grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' "$work/tmp/so.ver" | sed 's/^GLIBC_//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1 || true)
+    printf '  std-so     %s (max GLIBC %s)\n' "${_so#"$stage/"}" "${_so_max:-none}"
+done < "$work/tmp/so.list"
+rm -f "$work/tmp/so.list" "$work/tmp/so.dyn" "$work/tmp/so.ver"
 # The seal leaves std-store files read-only; ship them user-writable (0755 directories, 0644
 # files) so an unpacked release is removed with plain rm -rf. The K2 seal binds bytes, not modes.
 chmod -R u+rwX,go+rX,go-w "$stage/std-store" || die "cannot normalize std-store modes"

@@ -94,6 +94,7 @@ void           ui_text_set_scale(UiText *t, float scale);
 void           ui_text_begin_frame(UiText *t);
 bool           ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 bool           ui_text_has_icon_face(const UiText *t);
+bool           ui_text_has_icon_glyph(const UiText *t, uint32_t codepoint);
 // Returns DWRITE_FONT_STYLE (0 normal, 1 oblique, 2 italic) for a registered slot, or UINT32_MAX if unset.
 uint32_t       ui_text_face_style(const UiText *t, uint32_t face);
 uint32_t       ui_text_shape(
@@ -123,6 +124,15 @@ float          ui_text_measure(
     const uint8_t *text, uint64_t text_len,
     float size_pt, uint32_t weight,
     const uint8_t *family, uint64_t family_len
+);
+// Fills `out[0..count)` with logical-point caret x offsets for non-decreasing UTF-8 byte stops.
+// Returns `count` on success, or 0 on invalid input, short `out_cap`, RTL/bidi, or over-cap lines.
+uint64_t       ui_text_field_offsets(
+    UiText *t, float scale,
+    const uint8_t *text, uint64_t text_len,
+    float size_pt, uint32_t face,
+    const uint64_t *bytes, uint64_t count,
+    float *out, uint64_t out_cap
 );
 // out[0..4] = ascent, descent (positive), leading, cap height in points.
 bool           ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4]);
@@ -177,11 +187,20 @@ bool     ui_gpu_upload_external_pixels(
 );
 bool     ui_gpu_clear_external_texture(UiGpu *g, uint32_t slot);
 UiText  *ui_gpu_text(UiGpu *g);
-// Pixel size query & offscreen readback: dst == NULL || dst_cap == 0 returns ((px_w << 32) | px_h)
-// (even on a live windowed surface before offscreen render); otherwise copies tight BGRA8 rows
-// (px_w * 4 bytes/row) and returns bytes written.
+// Pixel size query & readback: dst == NULL || dst_cap == 0 returns ((px_w << 32) | px_h)
+// (even on a live windowed surface before the first render); otherwise copies tight BGRA8 rows
+// (px_w * 4 bytes/row, sRGB-encoded linear-premultiplied) from the latest rendered frame (replaying
+// the last frame into a transient offscreen target for live HWND surfaces) and returns bytes written.
 uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap);
+// Saves the latest rendered frame as a straight-alpha RGBA8 sRGB PNG (unpremultiplied in linear space).
 bool     ui_gpu_save_png(UiGpu *g, const char *path);
+// Async per-window HLSL shader reload (lazily loads inbox d3dcompiler_47.dll on first call,
+// compiling paired vs_5_1/ps_5_1 DXBC PSO overrides with latest-request coalescing).
+// Status packs: gen_u32 | (state << 32) | (elapsed_ms_u16 << 36) | (msg_len_u12 << 52),
+// where state is 0=IDLE, 1=BUSY, 2=OK, 3=ERROR.
+void     ui_gpu_set_shader_ready_cb(UiGpu *g, void (*cb)(void *), void *ctx);
+bool     ui_gpu_reload_shaders_async(UiGpu *g, const uint8_t *hlsl_src, uint64_t len);
+uint64_t ui_gpu_shader_reload_status(UiGpu *g, uint8_t *msg_out, uint64_t msg_cap);
 // DirectComposition hook: returns IDXGISwapChain3* (opaque void*) and monotonic generation.
 void    *ui_gpu_swapchain(UiGpu *g);
 uint64_t ui_gpu_swapchain_gen(const UiGpu *g);
@@ -208,6 +227,7 @@ uint64_t ui_gpu_debug_error_count(const UiGpu *g);
     UI_CAP_TRIS               | \
     UI_CAP_HOTKEYS            | \
     UI_CAP_EXTERNAL_TEX       | \
+    UI_CAP_SHADER_RELOAD      | \
     UI_CAP_UI_SCALE           | \
     UI_CAP_PANEL_ORIGIN       | \
     UI_CAP_LAYER_OVERLAY      | \
@@ -235,6 +255,25 @@ void     blood_win_wake_ui(void);
 // Must be called on the window's owner thread. Clamps finite/infinite alpha; rejects NULL or NaN.
 // Returns 1 on success, 0 on failure.
 uint32_t blood_win_set_window_opacity(void *hwnd, float alpha);
+// Default unified titlebar drag-region height in logical points and flags for blood_win_set_titlebar.
+#define BLOOD_WIN_TITLEBAR_DEFAULT_HEIGHT_PT 36.0f
+#define BLOOD_WIN_TITLEBAR_CUSTOM_BUTTONS    0x1u // Skip host-drawn Fluent caption buttons (keep HTMIN/MAX/CLOSE).
+#define BLOOD_WIN_TITLEBAR_SYSMENU           0x2u // Expose a 36x36 pt top-left HTSYSMENU icon hit region.
+#define BLOOD_WIN_TITLEBAR_MAX_RECTS         256u
+// Configures the unified titlebar (UI_WINDOW_UNIFIED_TOOLBAR) for the live Blood UI window owning
+// hwnd (opaque HWND): drag-region height in logical points (0 disables HTCAPTION, max 16384),
+// BLOOD_WIN_TITLEBAR_* flags, and optional caller-owned HTCLIENT exclusion rects packed as
+// rect_count * [x, y, w, h] in logical points (up to BLOOD_WIN_TITLEBAR_MAX_RECTS).
+// Must be called on the window's owner thread. Returns 1 on success, 0 on failure.
+uint32_t blood_win_set_titlebar(
+    void *hwnd, float height_pt, uint32_t flags,
+    const float *client_rects_xywh, uint32_t rect_count
+);
+// Sets the per-window ICON_SMALL and ICON_BIG icons (DPI-scaled via CreateIconIndirect) from
+// straight-alpha RGBA8 pixels (1..1024 px per side) for the live Blood UI window owning hwnd
+// (opaque HWND). Pass (hwnd, NULL, 0, 0) to restore the EXE's icon resource 1 at the window's DPI.
+// Must be called on the window's owner thread. Returns 1 on success, 0 on failure.
+uint32_t blood_win_set_window_icon(void *hwnd, const uint8_t *rgba, uint32_t w, uint32_t h);
 // Posts a zero-polling wake signal (PostMessageW(hwnd, WM_APP + 1, 0, 0) + wake event)
 // to wake a UI thread blocked in blood_ui_poll / MsgWaitForMultipleObjectsEx.
 uint64_t ui_win_post_wake(uint64_t host);
@@ -304,6 +343,7 @@ typedef void (*UiWinA11yActionFn)(void *ctx, uint32_t action, uint64_t node_id);
 UiWinA11y *ui_win_a11y_create(const char *title_utf8, UiWinA11yActionFn on_action, void *action_ctx);
 void       ui_win_a11y_set_hwnd(UiWinA11y *a, void *hwnd);
 void       ui_win_a11y_set_scale(UiWinA11y *a, float dpi_scale, float ui_scale);
+void       ui_win_a11y_set_title(UiWinA11y *a, const char *title_utf8);
 // When focus_changed is true, updates focus to focus_id (or clears on 0 / unknown ID).
 // When focus_changed is false, preserves existing focus unless the focused node was removed.
 bool       ui_win_a11y_update(

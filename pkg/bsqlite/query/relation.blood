@@ -444,7 +444,230 @@ priv fn record_sub_outer(mut q: Query, i: u64, min_non_trig: u32, min_outer: u32
     if min_outer < q.min_outer_depth { q.min_outer_depth = min_outer }
 }
 
+/// Maximum outer `LIMIT` for which an indexed correlated projection subquery
+/// skips eager full-table decorrelation for per-row seeks (keeps total seeks
+/// well below `MAX_CORRELATED_EXECS` even with up to 128 subqueries per row).
+priv const MAX_PER_ROW_SEEK_LIMIT: u64 = 4_096
+priv const MAX_POINT_JOIN_SOURCES: u64 = 16
+
+@derive(Copy, Eq)
+priv enum KeyMatch { Leading, Unique }
+
+@derive(Copy, Eq)
+priv enum EqSide { Lhs, Rhs }
+
+@derive(Copy)
+priv struct BaseCol {
+    priv src: u64,
+    priv tbl: u64,
+    priv col: Option<u32>,
+    priv aff: Affinity,
+    priv coll: Collation,
+}
+
+priv fn base_col_meta(q: Query, tbl: Table, name: str) -> Option<(Option<u32>, Affinity, Collation)> {
+    match (try resolve_column_str(q, table_ref_of(tbl), name, .None, false)) {
+        .Ok(.Some(.Rowid)) => .Some((.None, .Integer, .Binary)),
+        .Ok(.Some(.Col(ci))) if ci.to_u64() < tbl.cols.len() => {
+            let col = tbl.cols[ci]
+            .Some((.Some(ci), col.affinity, col.coll))
+        }
+        _ => .None,
+    }
+}
+
+priv fn resolve_outer_base_col(q: Query, s: Schema, env: Scope, e: ExprId) -> Option<BaseCol> {
+    let node = q.exprs[e.raw]
+    if node.collate is .Some || node.in_main { return .None }
+    let .Name(sp) = node.kind else { return .None }
+    let si: u64 = match node.qualifier {
+        .Some(qsp) => {
+            let qual = span_str(q.lits.view_of(), qsp)
+            let found: Option<u64> = .None
+            for k in 0..q.sources.len() {
+                if qualifier_matches(q.sources[k], qual) {
+                    if found is .Some { return .None }
+                    found = .Some(k)
+                }
+            }
+            let .Some(k) = found else { return .None }
+            k
+        }
+        .None => if q.sources.len() == 1 { 0 } else { return .None },
+    }
+    let src = q.sources[si]
+    if !is_base_table_source(src, env) { return .None }
+    let .Some(ti) = s.table_index(src.name) else { return .None }
+    let tbl = s.tables[ti]
+    if tbl.root < 2 { return .None }
+    let .Some((col, aff, coll)) = base_col_meta(q, tbl, span_str(q.lits.view_of(), sp)) else { return .None }
+    .Some(BaseCol { src: si, tbl: ti, col, aff, coll })
+}
+
+priv fn col_matches_key(s: Schema, tbl: Table, hint: IndexHint, ci: Option<u32>, cmp_coll: Collation, need: KeyMatch) -> bool {
+    if hint is .Table { return false }
+    let forced = hint is .Force
+    let .Some(c) = ci else { return !forced }
+    if !tbl.without_rowid && tbl.rowid_alias == .Some(c) && !forced { return true }
+    if tbl.without_rowid && !(tbl.cluster is .Some(cl0) && cl0.ordered) { return false }
+    let col = tbl.cols[c]
+    if col.generated_virtual || col.slot < 0 || cmp_coll is .Unknown { return false }
+    let uniq = need is .Unique
+    if tbl.without_rowid && !forced && tbl.cluster is .Some(cl) &&
+        cl.terms.len() > 0 && (!uniq || cl.terms.len() == 1) &&
+        cl.terms[0].column == c && cl.terms[0].coll == cmp_coll {
+        return true
+    }
+    for ix in s.indexes {
+        if !usable_table_index(ix, tbl) { continue }
+        if uniq && (!ix.unique || ix.layout.keys.len() != 1) { continue }
+        if hint is .Force(nm) && !name_eq(ix.name, nm) { continue }
+        if ix.layout.keys[0].column == c && ix.layout.keys[0].coll == cmp_coll { return true }
+    }
+    false
+}
+
+priv fn is_point_const(q: Query, e: ExprId) -> bool {
+    let n = q.exprs[e.raw]
+    if n.collate is .Some || !(n.affinity is .None) { return false }
+    if (n.hint & (EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN)) != 0 || find_sub_by_target(q, e) is .Some { return false }
+    n.kind is .Lit(_) | .Extension(_)
+}
+
+priv fn try_bound_side(q: Query, s: Schema, env: Scope, key_e: ExprId, val_e: ExprId, side: EqSide,
+                      only_src: Option<u64>, bounded: u64) -> Option<u64> {
+    let .Some(k) = resolve_outer_base_col(q, s, env, key_e) else { return .None }
+    if (bounded & (1u64 << k.src)) != 0 { return .None }
+    if only_src is .Some(want) && k.src != want { return .None }
+    let (val_aff, cmp_coll) = if is_point_const(q, val_e) {
+        (Affinity.None, k.coll)
+    } else if resolve_outer_base_col(q, s, env, val_e) is .Some(v) {
+        if (bounded & (1u64 << v.src)) == 0 { return .None }
+        if only_src is .Some(want) && v.src >= want { return .None }
+        (v.aff, if side is .Lhs { k.coll } else { v.coll })
+    } else { return .None }
+    if folded_comparison_affinity(k.aff, val_aff) is .None { return .None }
+    if col_matches_key(s, s.tables[k.tbl], .Auto, k.col, cmp_coll, .Unique) { .Some(k.src) } else { .None }
+}
+
+priv fn mark_point_eq(q: Query, s: Schema, env: Scope, e: ExprId, only_src: Option<u64>,
+                      depth: u32, mut bounded: u64) {
+    if depth >= MAX_EXPR_DEPTH { return }
+    match q.exprs[e.raw].kind {
+        .And(a, b) => {
+            mark_point_eq(q, s, env, a, only_src, depth + 1, mut bounded)
+            mark_point_eq(q, s, env, b, only_src, depth + 1, mut bounded)
+        }
+        .Bin(bn) if bn.op == CMP_EQ => {
+            if try_bound_side(q, s, env, bn.lhs, bn.rhs, .Lhs, only_src, bounded) is .Some(si) {
+                bounded |= 1u64 << si
+            } else if try_bound_side(q, s, env, bn.rhs, bn.lhs, .Rhs, only_src, bounded) is .Some(si) {
+                bounded |= 1u64 << si
+            }
+        }
+        _ => (),
+    }
+}
+
+/// True when `WHERE` and join `ON` equalities on unique keys prove the outer
+/// query yields at most one row (a `LEFT JOIN` `ON` may bound only its own RHS
+/// from constants or earlier bounded sources, keeping at most one matched or
+/// NULL-padded row).
+priv fn outer_is_point_lookup(q: Query, s: Schema, env: Scope) -> bool {
+    let n = q.sources.len()
+    if n == 0 || n > MAX_POINT_JOIN_SOURCES { return false }
+    let all_mask = (1u64 << n) - 1
+    let bounded = 0u64
+    loop {
+        let prev = bounded
+        if q.filter is .Some(fe) { mark_point_eq(q, s, env, fe, .None, 0, mut bounded) }
+        for si in 0..n {
+            let src = q.sources[si]
+            if src.on is .Some(oe) {
+                let only: Option<u64> = if src.join is .Left { .Some(si) } else { .None }
+                mark_point_eq(q, s, env, oe, only, 0, mut bounded)
+            }
+        }
+        if bounded == all_mask { return true }
+        if bounded == prev { return false }
+    }
+}
+
+/// True when `ORDER BY` contains any subquery (covering unprepared `IN`/row-sub
+/// operands) or may reference any projection item containing a subquery by
+/// ordinal or alias, in which case `run_correlated_rows` may drop `LIMIT`.
+priv fn order_may_use_sub(q: Query) -> bool {
+    if q.order.len() == 0 { return false }
+    if q.subqueries.len() > 128 { return true }
+    for ok in q.order {
+        if expr_matches_mode(q, ok.expr, 0, .AnySub) { return true }
+    }
+    let saw_star = false
+    for ci in 0..q.cols.len() {
+        let c = q.cols[ci]
+        if c.is_star { saw_star = true; continue }
+        if !expr_matches_mode(q, c.expr, 0, .AnySub) { continue }
+        for ok in q.order {
+            if ok.is_ord && (saw_star || ok.ord == (ci + 1).to_i64()) { return true }
+            if c.alias is .Some(_) && expr_matches_mode(q, ok.expr, 0, .UnqualAlias(ci)) { return true }
+        }
+    }
+    false
+}
+
+/// True when `child`'s residual `WHERE` (after `decorrelate` replaced the lifted
+/// equality with `1`) may fail at runtime, including via a `SELECT`-list alias.
+priv fn child_filter_may_fail(child: Query, cols: [ColSpec]) -> bool {
+    let .Some(fe) = child.filter else { return false }
+    if expr_may_fail_mode(child, fe, cols, 0, false) { return true }
+    if child.cols.len() > 64 { return true }
+    for ci in 0..child.cols.len() {
+        if child.cols[ci].alias is .Some(_) && expr_matches_mode(child, fe, 0, .UnqualAlias(ci)) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when a decorrelated `Scalar`/`Exists` subquery can seek its inner base
+/// table by rowid, clustered primary key, or a full leading-column index, and
+/// the outer query is provably bounded (at-most-one-row point lookup or a
+/// pushed-down `LIMIT <= MAX_PER_ROW_SEEK_LIMIT`). Non-rowid seeks stay
+/// decorrelated when the residual `WHERE` may fail, avoiding `probe_budget`
+/// fallback or alternate-index evaluation on unrelated rows.
+priv fn prefer_per_row_seek(q: Query, probe: ExprId, child: Query, c: Correlation, s: Schema,
+                            env: Scope, mut outer_bounded: Option<bool>) -> bool {
+    if !(c.kind is .Scalar(_, _) | .Exists(_)) { return false }
+    if child.sources.len() != 1 || child.subqueries.len() != 0 { return false }
+    let ok_outer = match outer_bounded {
+        .Some(b) => b,
+        .None => {
+            let lim_ok = !q.distinct && q.limit is .Some(lim) && lim <= MAX_PER_ROW_SEEK_LIMIT && !order_may_use_sub(q)
+            let b = lim_ok || outer_is_point_lookup(q, s, env)
+            outer_bounded = .Some(b)
+            b
+        }
+    }
+    if !ok_outer { return false }
+    let src = child.sources[0]
+    if src.hint is .Table || !is_base_table_source(src, env) || is_child_cte([], child.ctes.view_of(), src) { return false }
+    let .Some(ti) = s.table_index(src.name) else { return false }
+    let tbl = s.tables[ti]
+    if tbl.root < 2 { return false }
+    let .Name(in_sp) = child.exprs[c.inner.raw].kind else { return false }
+    let .Some((in_ci, in_aff, in_coll)) = base_col_meta(child, tbl, span_str(child.lits.view_of(), in_sp)) else { return false }
+    // `decorrelate` replaced `child.exprs[c.outer.raw]` with NULL and copied the outer ref to `probe`.
+    if q.exprs[probe.raw].qualifier is .None { return false }
+    let .Some(out_col) = resolve_outer_base_col(q, s, env, probe) else { return false }
+    if folded_comparison_affinity(in_aff, out_col.aff) is .None { return false }
+    let is_rowid = !(src.hint is .Force) && (in_ci is .None || (!tbl.without_rowid && tbl.rowid_alias == in_ci))
+    if !is_rowid && child_filter_may_fail(child, tbl.cols.view_of()) { return false }
+    let cmp_coll = if c.inner_first { in_coll } else { out_col.coll }
+    col_matches_key(s, tbl, src.hint, in_ci, cmp_coll, .Leading)
+}
+
 priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, depth: u64, parent_exists: bool) needs { std.sys.Fs } fails { Error } {
+    let outer_bounded: Option<bool> = .None
     for i in 0..q.subqueries.len() {
         let pre_snap = save_nested_scope(env)
         let target: ExprId = q.subqueries[i].target
@@ -471,12 +694,15 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
         let saved_child_d: Option<Query> = if !in_empty_in && references_outer(q, child) { .Some(child.clone()) } else { .None }
         let lifted: Option<Correlation> = if in_empty_in { .None } else { decorrelate(mut p, mut q, probe, kind, s, mut env, depth, mut child) }
         let per_row_proj_ok: bool = false
-        let checked_proj: bool = lifted is .Some(c) && child.exprs[c.inner.raw].qualifier is .None && can_per_row_base
-        let unqual_proj: bool = checked_proj && sub_only_in_projection(mut p, q, target, false, s, mut env, depth)
-        let extra_outer: bool = !unqual_proj && lifted is .Some &&
+        let checked_proj: bool = lifted is .Some(c) && can_per_row_base &&
+            (child.exprs[c.inner.raw].qualifier is .None ||
+                (!parent_exists && env.outer is .None && env.outer_extra.len() == 0 &&
+                    saved_child_d is .Some && prefer_per_row_seek(q, probe, child, c, s, env, mut outer_bounded)))
+        let defer_proj: bool = checked_proj && sub_only_in_projection(mut p, q, target, false, s, mut env, depth)
+        let extra_outer: bool = !defer_proj && lifted is .Some &&
             has_unqualified_outer_ref_mode(mut p, q, probe, mut child, s, mut env, depth, .None, true)?
-        if unqual_proj || extra_outer {
-            if unqual_proj || (can_per_row_base && !checked_proj && sub_only_in_projection(mut p, q, target, false, s, mut env, depth)) {
+        if defer_proj || extra_outer {
+            if defer_proj || (can_per_row_base && !checked_proj && sub_only_in_projection(mut p, q, target, false, s, mut env, depth)) {
                 if saved_child_d is .Some(orig_child) {
                     q.lits.truncate(saved_lits_d)
                     q.sites.truncate(saved_sites_d)
@@ -773,78 +999,8 @@ priv fn raw_source(name: str, rowid: bool) -> Query {
     q
 }
 
-@derive(Copy, Eq)
-priv enum RowLoad { Resident, Validate }
-
 priv const STORED_ROW_BYTES: u64 = 80
 priv const STORED_SLOT_BYTES: u64 = 32
-
-// The charge and the requested slot's offset depend only on a record's
-// serial header and total length. Retain one exact header per table scan.
-// Never reuse the field value: even adjacent rows have different keys.
-@derive(Copy)
-priv struct InlineShape {
-    priv mask: u64 = 0,
-    priv header: u64 = 0,
-    priv total: u64 = 0,
-    priv bytes: u64 = 0,
-}
-
-// In a complete inline record each physical slot occurs exactly once.
-// Short records may need defaults; defer those and overflow to read_col.
-@inline
-priv fn tally_inline(page: [u8], cell: TableCell, slots: u64, alias: u64,
-                mut retained: u64, mut shape: InlineShape) -> bool fails { Error } {
-    if cell.total != cell.local { return false }
-    let payload = page[cell.payload_off..(cell.payload_off + cell.total)]
-    if payload.len >= 8 && shape.total == payload.len &&
-        (std.bytes.load_u64_le(payload, 0) & shape.mask) == shape.header {
-        charge(mut retained, shape.bytes)?
-        return true
-    }
-    parse_inline(payload, slots, alias, mut retained, mut shape)?
-}
-
-priv fn parse_inline(payload: [u8], slots: u64, alias: u64,
-                mut retained: u64, mut shape: InlineShape) -> bool fails { Error } {
-    let c = SerialCursor.open(payload, payload.len)?
-    let hdr = payload[0..c.len]
-    let size = STORED_ROW_BYTES + STORED_SLOT_BYTES * slots
-    for i in 0..slots {
-        if c.at == c.len { return false }
-        let (serial, width) = c.field(hdr)?
-        if serial >= SERIAL_BLOB && i != alias { size += width }
-    }
-    c.finish()?
-    if c.at == c.len && c.len <= 8 && payload.len >= 8 {
-        let mask = std.u64.MAX >> ((8 - c.len) * 8)
-        shape = InlineShape {
-            mask, header: std.bytes.load_u64_le(payload, 0) & mask,
-            total: payload.len, bytes: size,
-        }
-    }
-    charge(mut retained, size)?
-    true
-}
-
-priv fn decode_table_row(scan: Query, src: TableRef, payload: [u8], cell: TableCell, rec: Rec, rowid: bool, load: RowLoad, mut tmp: std.bytes.Bytes) -> OutRow fails { Error } {
-    let row: RowView = RowView {
-        table: src, payload, rowid: cell.rowid,
-        types: rec.types.view_of(), offsets: rec.offs.view_of(), aggs: [], values: [], sql: scan.sql,
-    }
-    let buf: Buf = Buf { row: payload, lits: scan.lits.view_of(), agg: b"" }
-    let width = src.cols.len + (if rowid { 1u64 } else { 0u64 })
-    let out: OutRow = OutRow { vals: if load == .Resident { Vec.with_capacity(width) } else { [] }, keys: [], ord: 0, bytes: STORED_ROW_BYTES }
-    if rowid { out.vals.push(OwnedVal.Int(cell.rowid)) }
-    for ci in 0..src.cols.len {
-        tmp.clear()
-        let v = read_col(scan, row, ci.to_u32(), mut tmp)?
-        let vbuf: Buf = if src.cols[ci].generated_virtual { Buf { row: payload, lits: scan.lits.view_of(), agg: tmp.view_of() } } else { buf }
-        charge(mut out.bytes, STORED_SLOT_BYTES + val_bytes(v, vbuf).len)?
-        if load == .Resident { out.vals.push(owned_of(v, vbuf)) }
-    }
-    out
-}
 
 priv fn table_description(table: Table, rowid: bool) -> Relation {
     let rel = relation()
@@ -872,83 +1028,6 @@ priv fn table_description(table: Table, rowid: bool) -> Relation {
         rel.in_coll.push(c.coll)
     }
     rel
-}
-
-// The writer already stores the rowid beside the values. Avoid constructing
-// a second relation, prepending a synthetic column and removing it again.
-priv trait StorageRows {
-    fn take_row(mut dest: Self, id: i64, move row: OutRow)
-}
-
-impl StorageRows for Vec<OutRow> {
-    fn take_row(mut dest: Vec<OutRow>, id: i64, move row: OutRow) {
-        dest.push(move row)
-    }
-}
-
-impl StorageRows for Vec<WriteRow> {
-    fn take_row(mut dest: Vec<WriteRow>, id: i64, move row: OutRow) {
-        let OutRow { vals, .. } = move row
-        dest.push(WriteRow { id, vals })
-    }
-}
-
-priv fn storage_scan(src: TableRef) -> Query fails { Error } {
-    let scan = empty_query()
-    bind_defaults(mut scan, src)?
-    for c in src.cols {
-        if c.slot >= 0 && c.slot.to_u64() + 1 > scan.need {
-            scan.need = c.slot.to_u64() + 1
-        }
-    }
-    scan.need_cmp = scan.need
-    for _ in 0..scan.need { scan.resident.push(true) }
-    scan
-}
-
-priv fn read_storage<D: StorageRows>(mut p: Pager, table: Table, rowid: bool, load: RowLoad,
-                               mut dest: D) -> u64 needs { std.sys.Fs } fails { Error } {
-    if table.cols.len() == 0 { fail Error.Unsupported }
-    if table.root < 2 || table.root.to_u64() > page_count(p) { fail Error.Corrupt }
-    let retained: u64 = 0
-    let src = TableRef {
-        cols: table.cols.view_of(), without_rowid: table.without_rowid,
-        rowid_alias: table.rowid_alias, root: table.root, generated: .Some(table.generated.view_of()),
-    }
-    let scan = storage_scan(src)?
-    let tally = load == .Validate && scan.need == src.cols.len
-    let shape = InlineShape {}
-    let alias = if src.rowid_alias is .Some(ci) { src.cols[ci].slot.to_u64() } else { scan.need }
-    let b: ScanBuffers = scan_buffers(p)
-    let vtmp = std.bytes.Bytes.new()
-    if table.without_rowid {
-        let ic: IndexCursor = IndexCursor.open(p, table.root, .None)
-        while ic.next(mut p, b"")? is .Some(i) {
-            let frame: IndexFrame = ic.frames[ic.frames.len() - 1]
-            let page: [u8] = frame.bytes.view_range(0, usable(p))
-            let icell: IndexCell = index_cell(page, frame.layout, i)?
-            let cell: TableCell = TableCell { rowid: 0, payload_off: icell.payload_off, total: icell.total, local: icell.local }
-            if tally && tally_inline(page, cell, scan.need, alias, mut retained, mut shape)? { continue }
-            let tail: RowTail = load_row(mut p, page, cell, scan, mut b.rec, mut b.bytes)?
-            let out_row: OutRow = decode_table_row(scan, src, row_payload(page, cell, tail, b.bytes), cell, b.rec, false, load, mut vtmp)?
-            charge(mut retained, out_row.bytes)?
-            if load == .Resident { dest.take_row(cell.rowid, move out_row) }
-        }
-    } else {
-        let tc: TableCursor = TableCursor.open(p, table.root, false)
-        while tc.next(mut p, mut b.page)? is .Some(h) {
-            let page: [u8] = b.page.view_range(0, usable(p))
-            for i in 0..h.count {
-                let cell: TableCell = tc.cell(page, h, i)?
-                if tally && tally_inline(page, cell, scan.need, alias, mut retained, mut shape)? { continue }
-                let tail: RowTail = load_row(mut p, page, cell, scan, mut b.rec, mut b.bytes)?
-                let out_row: OutRow = decode_table_row(scan, src, row_payload(page, cell, tail, b.bytes), cell, b.rec, rowid, load, mut vtmp)?
-                charge(mut retained, out_row.bytes)?
-                if load == .Resident { dest.take_row(cell.rowid, move out_row) }
-            }
-        }
-    }
-    retained
 }
 
 priv fn source_data(mut p: Pager, s: Schema, mut env: Scope, src: Source, src_idx: u64, depth: u64) -> (u64, bool) needs { std.sys.Fs } fails { Error } {
