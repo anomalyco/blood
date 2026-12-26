@@ -286,6 +286,14 @@ export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(imp
     ['focus', 'EV_FOCUS'], ['mods', 'EV_MODS'], ['preedit', 'EV_PREEDIT'],
     ['commit', 'EV_COMMIT'], ['a11yAction', 'EV_A11Y_ACTION'],
   ]) assert.equal(abi.EV[k], evConsts.get(c), `${c} drift`)
+  assert.equal(abi.MOD_REPEAT, evConsts.get('MOD_REPEAT'), 'MOD_REPEAT drift')
+  for (const [k, c] of [
+    ['enter', 'HOST_KEY_ENTER'], ['escape', 'HOST_KEY_ESCAPE'],
+    ['up', 'HOST_KEY_UP'], ['down', 'HOST_KEY_DOWN'],
+    ['left', 'HOST_KEY_LEFT'], ['right', 'HOST_KEY_RIGHT'],
+    ['home', 'HOST_KEY_HOME'], ['end', 'HOST_KEY_END'],
+    ['pageUp', 'HOST_KEY_PAGE_UP'], ['pageDown', 'HOST_KEY_PAGE_DOWN'],
+  ]) assert.equal(abi.KEY[k], evConsts.get(c), `${c} drift`)
   for (const [k, c] of [
     ['press', 'A11Y_ACT_PRESS'], ['focus', 'A11Y_ACT_FOCUS'], ['voice', 'A11Y_ACT_VOICE'],
   ]) assert.equal(abi.A11Y_ACT[k], evConsts.get(c), `${c} drift`)

@@ -233,6 +233,21 @@ export const EV = Object.freeze({
   a11yAction: 17,
 })
 
+export const MOD_REPEAT = 16
+
+export const KEY = Object.freeze({
+  enter: 13,
+  escape: 27,
+  up: 0xf700,
+  down: 0xf701,
+  left: 0xf702,
+  right: 0xf703,
+  home: 0xf729,
+  end: 0xf72b,
+  pageUp: 0xf72c,
+  pageDown: 0xf72d,
+})
+
 export const A11Y_ACT = Object.freeze({
   press: 1,
   focus: 2,

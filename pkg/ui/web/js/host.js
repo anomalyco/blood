@@ -1,4 +1,4 @@
-import { EV, A11Y_ACT, ROLE, A11Y_FLAG, CTRL_OVERLAY, EDIT_OP, STRIDE } from './abi.js'
+import { EV, A11Y_ACT, ROLE, A11Y_FLAG, CTRL_OVERLAY, EDIT_OP, STRIDE, KEY, MOD_REPEAT } from './abi.js'
 import { bindEditor } from './editor.js'
 import { openWindow } from './window.js'
 import { load, renderer } from './render.js'
@@ -221,8 +221,8 @@ const f32Scratch = new Float32Array(1)
 const u32Scratch = new Uint32Array(f32Scratch.buffer)
 
 // Dual 32-bit FNV-1a snapshot of the rendered frame's geometry, text, and metadata planes,
-// evaluated only around synchronous `EV.scroll` steps when `captureScroll` is false so unconsumed
-// wheel/page-key events fall through to the host page without changing the ABI v2 wire contract.
+// evaluated only around synchronous `EV.scroll` (when `captureScroll` is false) and navigation-key
+// steps so unconsumed wheel/nav-key events fall through without changing the ABI v2 wire contract.
 function frameDigest(frame) {
   let h1 = 0x811c9dc5
   let h2 = 0x01000193
@@ -301,8 +301,20 @@ const isNavKey = key => typeof key === 'string' && (
   key === 'Tab' || key === 'Enter' || key === ' ' ||
   key.startsWith('Arrow') || key === 'Home' || key === 'End' || key === 'PageUp' || key === 'PageDown'
 )
-const keyCode = key => key === 'Enter' ? 13
-  : key === 'Escape' ? 27
+const NAV_KEYS = Object.freeze({
+  ArrowUp: KEY.up,
+  ArrowDown: KEY.down,
+  ArrowLeft: KEY.left,
+  ArrowRight: KEY.right,
+  Home: KEY.home,
+  End: KEY.end,
+  PageUp: KEY.pageUp,
+  PageDown: KEY.pageDown,
+})
+const NAV_KEY_CODES = new Set(Object.values(NAV_KEYS))
+const navKeyCode = key => (typeof key === 'string' && Object.hasOwn(NAV_KEYS, key)) ? NAV_KEYS[key] : 0
+const keyCode = key => key === 'Enter' ? KEY.enter
+  : key === 'Escape' ? KEY.escape
   : typeof key === 'string' && key.length === 1 ? key.codePointAt(0)
   : 0
 
@@ -316,7 +328,8 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
   const pendingBlurDrops = new Map()
   const parked = new Set()
   let syncing = false, destroyed = false, lastFocus = 0n, syncedFocus = 0n, blurring = null
-  let lastSyncOwned = false, hadExternalBlur = false
+  let lastSyncOwned = false, hadExternalBlur = false, pendingRootClaim = false
+  let lastFrame = null, syncSeq = 0
   let modalOpen = false, modalReturnId = 0n, modalReturnEl = null
   let prevAccessInert = false, prevAccessAriaHidden = null
   let prevOverlayRole = null, prevOverlayAriaModal = null, prevOverlayTabIndex = null, prevOverlayAriaLabel = null
@@ -525,7 +538,7 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
       if (e.key === 'Escape' && isEditableTarget(e.target) && inAccess(e.target)) {
         e.preventDefault()
         setClass('pointer-focus', false)
-        if (!e.repeat) send(ev.key, e.shiftKey ? 2 : 0, 27)
+        if (!e.repeat) send(ev.key, e.shiftKey ? 2 : 0, KEY.escape)
         else if (wasPointer) send(ev.key, 0, 0)
         return
       }
@@ -535,11 +548,31 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
       }
       return
     }
+    const nav = navKeyCode(e.key)
+    if (nav) {
+      setClass('pointer-focus', false)
+      // Flush the clock (and clear pointer modality when leaving pointer mode) before snapshotting
+      // so neither a pending tick nor a focus-ring repaint makes an unbound navigation key (such as
+      // PageDown on a plain button) look consumed, while keeping the key's timestamp fresh.
+      if ((wasPointer ? send(ev.key, 0, 0) : send()) === null) return
+      if (destroyed) return
+      const beforeSeq = syncSeq
+      const beforeFocus = lastFocus
+      const beforeDigest = lastFrame ? frameDigest(lastFrame) : null
+      const mods = (e.shiftKey ? 2 : 0) | (e.repeat ? MOD_REPEAT : 0)
+      const res = send(ev.key, mods, nav)
+      if (res === null) return
+      const consumed = syncSeq !== beforeSeq
+        ? (lastFocus !== beforeFocus || (beforeDigest !== null && lastFrame !== null && frameDigest(lastFrame) !== beforeDigest))
+        : true
+      if (consumed) e.preventDefault()
+      return
+    }
     const code = keyCode(e.key)
     if (code || isNavKey(e.key)) setClass('pointer-focus', false)
     if (!code) {
       // Emit zero-key sentinel when switching from pointer to keyboard so Blood clears
-      // pointer modality without preventing native Tab/Shift+Tab or arrow navigation.
+      // pointer modality without preventing native Tab/Shift+Tab navigation.
       if (wasPointer && isNavKey(e.key)) send(ev.key, 0, 0)
       return
     }
@@ -552,9 +585,11 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
     c.onkeydown = onKeyDown
   }
 
-  const sync = (frame, pointerDown) => {
+  const sync = (frame, pointerDown, claimRootFocus = false) => {
     const prevSyncing = syncing
     syncing = true
+    lastFrame = frame
+    syncSeq++
     let clearedParkedFocus = false
     let restoredFocusId = 0n
     const active = document.activeElement
@@ -563,6 +598,10 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
     const surfaceEl = access.parentNode
     const isSurfaceOwned = node => !!node && (inAccess(node) || (surfaceEl != null && node === surfaceEl))
     const activeWasOwned = isSurfaceOwned(active)
+    const activeWasRoot = active == null || active === document.body || active === document.documentElement
+    if (activeWasOwned || !activeWasRoot) pendingRootClaim = false
+    else if (claimRootFocus) pendingRootClaim = true
+    const canClaimFocus = activeWasOwned || (activeWasRoot && pendingRootClaim)
     const activeWasInBase = !!(active && access.contains(active))
     const activeWasInAccess = inAccess(active)
     const activeComposing = !!(activeWasInAccess && active.isComposing?.())
@@ -707,10 +746,8 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
         const savedEl = modalReturnEl
         modalReturnId = 0n
         modalReturnEl = null
-        const body = typeof document !== 'undefined' ? document.body : null
-        const docEl = typeof document !== 'undefined' ? document.documentElement : null
         const canRestore = !activeStillComposing && (
-          activeWasOwned || (lastSyncOwned && !hadExternalBlur && (active == null || active === body || active === docEl))
+          activeWasOwned || (lastSyncOwned && !hadExternalBlur && activeWasRoot)
         )
         if (canRestore && (nextFocus === 0n || nextFocus === savedId)) {
           const byId = savedId !== 0n && !parked.has(savedId) ? nodes.get(savedId) ?? null : null
@@ -762,12 +799,12 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
           focusOverlayFallback()
         }
       } else if (!effectiveComposing) {
-        if (targetUsable && syncedFocus !== nextFocus && activeWasOwned) {
+        if (targetUsable && syncedFocus !== nextFocus && canClaimFocus) {
           if (document.activeElement !== target) focusDom(target)
           syncedFocus = nextFocus
         } else if (targetUsable && document.activeElement === target) {
           syncedFocus = nextFocus
-        } else if (modalJustOpened && activeWasOwned && (!accessOverlay.contains(active) || active.isConnected === false)) {
+        } else if (modalJustOpened && canClaimFocus && (!accessOverlay.contains(active) || active.isConnected === false)) {
           focusOverlayFallback()
         } else if (modalRestoreTarget && document.activeElement !== modalRestoreTarget) {
           focusDom(modalRestoreTarget)
@@ -784,6 +821,8 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
         }
       }
       lastSyncOwned = isSurfaceOwned(document.activeElement)
+      if (lastSyncOwned) hadExternalBlur = false
+      if (lastSyncOwned || nextFocus === 0n || syncedFocus === nextFocus) pendingRootClaim = false
     } finally {
       syncing = prevSyncing
     }
@@ -795,6 +834,8 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
     restoreModalAttrs()
     lastSyncOwned = false
     hadExternalBlur = false
+    pendingRootClaim = false
+    lastFrame = null
     modalReturnId = 0n
     modalReturnEl = null
     for (const c of containers) {
@@ -963,16 +1004,20 @@ export async function start(opts = {}) {
     fail(err)
   }
 
-  function send(type = 0, mods = 0, a = 0, b = 0, now = performance.now()) {
+  function send(type = 0, mods = 0, a = 0, b = 0, now) {
     if (tornDown || ui.dead) return null
+    // Reuse the fresh lastStepNow from semantics' preceding clock flush for navigation keys
+    // (matching dispatchScroll) so RouteDriver.begin_tick does not inject a Tick across frameDigest.
+    const stepNow = now !== undefined ? now
+      : (type === ev.key && NAV_KEY_CODES.has(a) && lastFrame !== null ? lastStepNow : performance.now())
     const mySeq = ++sendSeq
     let frame
     lastFrame = null
     lastInterleaved = false
     try {
       if (type === ev.key) lastInputWasPointer = false
-      lastStepNow = now
-      frame = ui.step(now, type, mods, a, b)
+      lastStepNow = stepNow
+      frame = ui.step(stepNow, type, mods, a, b)
       if (frame.quit) {
         setText('status', 'Closed')
         setText('counter', `${++serial} · closed`)
@@ -982,7 +1027,7 @@ export async function start(opts = {}) {
       lastFrame = frame
       frame.pointerFocus = lastInputWasPointer
       paint(frame)
-      sync(frame, type === ev.down)
+      sync(frame, type === ev.down, captureScroll && type === ev.key && a !== 0)
     } catch (err) {
       failRuntime(err, serial === 0)
       return null
@@ -1213,7 +1258,7 @@ export async function start(opts = {}) {
       if (!ownsKeys) { syncKeyMode(); return }
       if (e.key === 'Escape') {
         e.preventDefault()
-        if (!e.repeat) send(ev.key, e.shiftKey ? 2 : 0, 27)
+        if (!e.repeat) send(ev.key, e.shiftKey ? 2 : 0, KEY.escape)
         else syncKeyMode()
       } else if (typeof e.key === 'string' && e.key.length === 1) {
         e.preventDefault()
