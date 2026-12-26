@@ -36,6 +36,11 @@
 ///   chain (so `\n.Variant`, `\n.{`, and `\n..` end the applied value while
 ///   `\n.method` stays a member access). Returns false on `//` so line/doc
 ///   comments are skipped as extras first.
+/// - `APPLIED_LBRACE`: zero-width guard after a closing `>` when the next
+///   token is a same-line `{`, emitted before `NO_NL_CLOSURE_LBRACE` so
+///   `applied_expr`'s negative-precedence fallback is limited to same-line `{`
+///   headers (`if f<T> { a }`, `match f<T> { ... }`) while `applied_head` still
+///   accepts it for `T<U> { ... }` and `f<T> { x => ... }`.
 /// - `NO_POSTFIX_OPEN`: never emitted; valid immediately after contextual
 ///   prefix keywords (`assert`, `let assert`, `fail`, `try`, `defer`,
 ///   `errdefer`) so `(` and `[` stay plain literals/groups rather than
@@ -67,6 +72,7 @@ enum TokenType {
   MEMBER_DOT,
   VIEW_EOL,
   APPLIED_END,
+  APPLIED_LBRACE,
   NO_POSTFIX_OPEN,
   NO_POSTFIX_BRACE,
   NO_DETACHED_DOT,
@@ -598,11 +604,13 @@ bool tree_sitter_blood_external_scanner_scan(void *payload, TSLexer *lexer,
   if (!valid_symbols[RAW_STRING] && !valid_symbols[NO_NL_LBRACKET] &&
       !valid_symbols[NO_NL_LPAREN] && !valid_symbols[NO_NL_CLOSURE_LBRACE] &&
       !valid_symbols[MEMBER_DOT] && !valid_symbols[VIEW_EOL] &&
-      !valid_symbols[APPLIED_END]) {
+      !valid_symbols[APPLIED_END] && !valid_symbols[APPLIED_LBRACE]) {
     return false;
   }
 
-  if (valid_symbols[APPLIED_END]) lexer->mark_end(lexer);
+  if (valid_symbols[APPLIED_END] || valid_symbols[APPLIED_LBRACE]) {
+    lexer->mark_end(lexer);
+  }
 
   bool saw_newline = false;
   bool saw_hspace = false;
@@ -671,6 +679,12 @@ bool tree_sitter_blood_external_scanner_scan(void *payload, TSLexer *lexer,
       lexer->result_symbol = APPLIED_END;
       return true;
     }
+  }
+
+  if (valid_symbols[APPLIED_LBRACE] && !saw_newline &&
+      lexer->lookahead == '{') {
+    lexer->result_symbol = APPLIED_LBRACE;
+    return true;
   }
 
   if (valid_symbols[VIEW_EOL] && lexer->lookahead == 'v') {

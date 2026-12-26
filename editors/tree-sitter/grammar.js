@@ -84,6 +84,7 @@ module.exports = grammar({
     $._member_dot,
     $._view_eol,
     $._applied_end,
+    $._applied_lbrace,
     $._no_postfix_open,
     $._no_postfix_brace,
     $._no_detached_dot,
@@ -101,8 +102,9 @@ module.exports = grammar({
     [$._postfix, $.construct_expr],
     // The `<` fork: after a postfix expression, `<` can start a binary
     // comparison or type arguments (generic call / applied member / construct
-    // head). Positive prec.dynamic on the type-args rules breaks ties only when both
-    // parses complete (e.g. `a<b>(c)` vs `(a<b)>(c)`).
+    // head). `prec.dynamic(1)` on `type_arguments` breaks ties only when both
+    // parses complete (e.g. `a<b>(c)` vs `(a<b)>(c)`), scaling as `k + 1` vs `k`
+    // for `k` nested generic arguments.
     [$._expr, $.generic_call_expr, $.applied_member_expr, $.applied_head, $.applied_expr],
     [$.applied_head, $.applied_expr],
     [$._postfix, $._call_closure_expr],
@@ -745,21 +747,22 @@ module.exports = grammar({
       $._call_arg_list,
     )),
 
-    generic_call_expr: $ => prec.dynamic(1, seq(
+    generic_call_expr: $ => seq(
       field('function', $._postfix),
       optional('::'),
       $.type_arguments,
       $._call_arg_list,
-    )),
+    ),
 
     _call_arg_list: $ => seq(alias($._no_nl_lparen, '('), repeat(seq($.argument, optional(','))), ')'),
 
     _arg_list: $ => seq('(', repeat(seq($.argument, optional(','))), ')'),
 
-    // Dynamic precedence 2 so `Mod<T>.run { x => x }` (2 + -1 = +1) still beats
-    // `((Mod < T) > .run)` plus a separate block (0), while an enclosing header
-    // block keeps priority (+2 > +1).
-    applied_member_expr: $ => prec.dynamic(2, seq(
+    // Dynamic precedence 1 (+1 from `type_arguments` = 2) so
+    // `Mod<T>.run { x => x }` (2 + -1 = +1) still beats `((Mod < T) > .run)`
+    // plus a separate block (0), while an enclosing header block keeps priority
+    // (+2 > +1) and `k` nested generics score `k + 2` against `k`.
+    applied_member_expr: $ => prec.dynamic(1, seq(
       field('object', $._postfix),
       $.type_arguments,
       alias($._member_dot, '.'),
@@ -880,12 +883,15 @@ module.exports = grammar({
 
     _bare_path: $ => seq($._name, repeat(seq('.', $._name))),
 
-    type_arguments: $ => seq(
+    // Dynamic precedence 1 lives on `type_arguments` itself so an outer generic
+    // containing `k` nested `type_arguments` sums to `k + 1` and strictly beats
+    // a `binary_expr` fork containing `k` `applied_expr` children (`k`).
+    type_arguments: $ => prec.dynamic(1, seq(
       '<',
       repeat(seq(choice($._type, $.number), optional(','))),
       // Dedicated closer token so nested `Vec<Vec<u64>>` lexes as two `>`s.
       alias(token(prec(1, '>')), '>'),
-    ),
+    )),
 
     implicit_variant: $ => seq('.', $._member_name),
 
@@ -940,26 +946,28 @@ module.exports = grammar({
 
     spread: $ => prec.right(seq('..', optional($._expr))),
 
-    applied_head: $ => prec.dynamic(1, seq($._postfix, optional('::'), $.type_arguments)),
+    applied_head: $ => seq($._postfix, optional('::'), $.type_arguments, optional($._applied_lbrace)),
 
     // Standalone generic-applied value (e.g. `Option.None<u64>`, `worker<u64>`).
     // Kept out of `_postfix`. `_applied_end` mirrors `type_scan_close_step`
-    // (`compiler/syntax/parse/expr/type_args.blood`) at `prec.dynamic(1)` so a
-    // value before `)`, `]`, `}`, `,`, `;`, EOF, or a non-member newline beats
-    // a cross-line `<` / `>` comparison (and `foo(a < b<T>, c > d)` stays two
-    // comparison arguments). The `prec.dynamic(-1)` fallback covers same-line
-    // `{` headers (`if f<T> { a }`, `match f<T> { ... }`) while leaving
-    // `f<T>(...)`, `f<T>.x`, `T<U> { ... }`, `f<T> { x => ... }`, and same-line
-    // `<` / `>` comparisons ahead when both parses complete.
+    // (`compiler/syntax/parse/expr/type_args.blood`), inheriting `+1` from
+    // `type_arguments` (so `k` nested generics score `k + 1` vs `k`) before
+    // `)`, `]`, `}`, `,`, `;`, EOF, or a non-member newline. The
+    // `prec.dynamic(-2)` branch (net `k - 1`) is guarded by `_applied_lbrace`
+    // for same-line `{` headers (`if f<T> { a }`, `match f<T> { ... }`), so
+    // `T<U> { ... }` and `f<T> { x => ... }` (`applied_head`, `k + 1`) win and
+    // nested `type_arguments` cannot flip same-line comparisons such as
+    // `foo(i < n, a < b, c > d, x < y >> 1)`.
     applied_expr: $ => choice(
-      prec.dynamic(1, seq(
+      seq(
         field('value', $._postfix),
         $.type_arguments,
         $._applied_end,
-      )),
-      prec.dynamic(-1, seq(
+      ),
+      prec.dynamic(-2, seq(
         field('value', $._postfix),
         $.type_arguments,
+        $._applied_lbrace,
       )),
     ),
 
