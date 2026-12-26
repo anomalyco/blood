@@ -114,18 +114,55 @@ priv struct CompanionOutputs {
     validated: Vec<ValidatedOut>
 }
 
-priv fn dc_scan_derive_work(input: PlanInputs, ix: NameIndex) -> (bool, bool) {
-    let any_multi = false
-    let any_expand = false
+priv struct DcWorkScan {
+    any_multi: bool = false
+    any_expand: bool = false
+    any_forward: bool = false
+    had_proj_expand: bool = false
+    projected_targets: Set<Lineage> = Set.new()
+}
+
+priv fn dc_scan_derive_work(input: PlanInputs, infos: Vec<M1FileInfo>, ix: NameIndex) -> DcWorkScan {
+    let scan = DcWorkScan {}
     for ci in 0..input.children.len() {
         let c = input.children[ci]
         if !(c.key.slot is SynthSlot.PrimaryImpl) { continue }
         let .Some(tl) = c.key.trait_lin else { continue }
         let .Some(tout) = ix.trait_outputs.get_view(tl) else { continue }
-        if dc_has_named_output(tout.outputs) { any_multi = true }
-        if tout.expand_derives.len() > 0 && !input.bad_bundles.contains(tl) { any_expand = true }
+        let is_multi = dc_has_named_output(tout.outputs)
+        let is_expand = tout.expand_derives.len() > 0 && !input.bad_bundles.contains(tl)
+        if !is_multi && !is_expand { continue }
+        if is_multi { scan.any_multi = true }
+        if is_expand { scan.any_expand = true }
+        if c.key.parent_lin != zero_lineage() {
+            let decl = infos[c.unit_idx].decls[c.decl_idx]
+            if decl.claim is .Some(head) && head.owner is ClaimOwner.Projected { .. } {
+                let _ = scan.projected_targets.insert(c.key.parent_lin)
+                if is_expand && decl.key is BindKey.Item { .. } { scan.had_proj_expand = true }
+            }
+        }
     }
-    (any_multi, any_expand)
+    if scan.any_multi || scan.any_expand {
+        scan.any_forward = for tout in ix.trait_outputs.values_view() {
+            if tout.forward_derives.len() > 0 { break true }
+        } else { false }
+    }
+    scan
+}
+
+/// Build the reverse `lineage -> BindKey` map for only the projected derive targets in `wanted`,
+/// keeping the same last-entry-wins order as scanning all of `ix.entries` without cloning unrelated
+/// keys.
+priv fn dc_seed_projected_targets(ix: NameIndex, wanted: Set<Lineage>) -> Map<Lineage, BindKey> {
+    if wanted.len() == 0 { return Map.new() }
+    let rev: Map<Lineage, BindKey> = Map.with_capacity<Lineage, BindKey>(wanted.len())
+    let vals = ix.entries.values_view()
+    let keys = ix.entries.keys_view()
+    for i in 0..vals.len() {
+        let lin = vals[i].lineage
+        if wanted.contains(lin) { rev.insert(lin, keys[i].clone()) }
+    }
+    rev
 }
 
 priv fn dc_resolve_primary_target(
@@ -209,22 +246,135 @@ priv fn dc_collect_and_drop_bundles(
     (is_bundle_child, claimed_primary, bundle_jobs)
 }
 
-priv fn dc_reserve_staged_claims(infos: Vec<M1FileInfo>, ix: NameIndex) -> (Set<str>, Declarations) {
+/// Exact superset of unprefixed declaration labels `plan_derive_companions` may pass to
+/// `dc_claim_synth`, plus every dot-prefix of those labels so owning `service_ops` and
+/// `reserved_members` rows are reserved too.
+priv struct DcWantedLabels {
+    labels: Set<str> = Set.new()
+    owners: Set<str> = Set.new()
+}
+
+priv fn dc_record_wanted_label(mut wanted: DcWantedLabels, full: str) {
+    if full == "" || !wanted.labels.insert_str_view(full) { return }
+    for i in 1..full.len {
+        if full.byte(i) == '.' {
+            let _ = wanted.owners.insert_str_view(full[0u64..i])
+        }
+    }
+}
+
+priv fn dc_collect_trait_wanted(
+    ix: NameIndex,
+    tout: TraitDeriveOutputs,
+    parent_lin: Lineage,
+    target_scope: VisScope,
+    target_ns: str,
+    lex: str,
+    target_short: str,
+    fwd_names: Vec<str>,
+    mut wanted: DcWantedLabels,
+) {
+    let service_ops = ix.service_ops.get_cloned(parent_lin)
+    let has_fwd = tout.forward_derives.len() > 0 && fwd_names.len() > 0
+    let exp_idx: u64 = 0u64
+    let max_out = std.u16.MAX.to_u64()
+    for spec in tout.outputs {
+        let M1DeriveOut.Named { kind, pattern, trait_path } = spec else {
+            if exp_idx > max_out { return }
+            exp_idx += 1u64
+            continue
+        }
+        // On `Gap`, `dc_validate_trait_outputs` rejects the whole trait output list and claims none.
+        let names = try { blood.eval.plan_expand_out_list(pattern, target_short, service_ops)? } catch {
+            blood.eval.Gap { .. } => return
+        }
+        let is_fwd_nom = has_fwd
+            && (kind is blood.OutKind.Struct || kind is blood.OutKind.Enum)
+            && tout.forward_derives.contains(pattern)
+        for expanded in move names {
+            if exp_idx > max_out { return }
+            let (_, full, _, _, _) = dc_companion_names(kind, target_scope, target_ns, lex, expanded, trait_path)
+            dc_record_wanted_label(mut wanted, full)
+            if is_fwd_nom {
+                for tr_short in fwd_names {
+                    let (_, fwd_full, _, _, _) = dc_companion_names(blood.OutKind.Impl, target_scope, target_ns, lex, expanded, tr_short)
+                    dc_record_wanted_label(mut wanted, fwd_full)
+                }
+            }
+            exp_idx += 1u64
+        }
+    }
+}
+
+priv fn dc_collect_wanted_labels(
+    ix: NameIndex,
+    bundle_jobs: Vec<BundleJob>,
+    multi_work: Vec<PrimaryWork>,
+    any_forward: bool,
+    std_fwd: StdForwardTraits,
+) -> DcWantedLabels {
+    let wanted = DcWantedLabels {}
+    let fwd_names: Vec<str> = []
+    if any_forward {
+        for opt in [std_fwd.json, std_fwd.json_enc, std_fwd.json_dec, std_fwd.eq, std_fwd.show] {
+            if opt is .Some(tl) {
+                if dc_forwardable_name(tl, std_fwd.json, std_fwd.json_enc, std_fwd.json_dec, std_fwd.eq, std_fwd.show) is .Some(nm) {
+                    fwd_names.push(nm)
+                }
+            }
+        }
+    }
+    for job in bundle_jobs {
+        for pair in job.leaves {
+            let (_, full, _, _, _) = dc_companion_names(blood.OutKind.Impl, job.claim_scope, job.claim_ns, job.lex, job.target_short, pair.1)
+            dc_record_wanted_label(mut wanted, full)
+            if ix.trait_outputs.get_view(pair.0) is .Some(lt) && dc_has_named_output(lt.outputs) {
+                dc_collect_trait_wanted(ix, lt, job.parent_lin, job.target_scope, job.target_ns, job.lex, job.target_short, fwd_names, mut wanted)
+            }
+        }
+    }
+    for w in multi_work {
+        let .Some(tout) = ix.trait_outputs.get_view(w.trait_lin) else { continue }
+        dc_collect_trait_wanted(ix, tout, w.parent_lin, w.target_scope, w.target_ns, w.lex, w.target_short, fwd_names, mut wanted)
+    }
+    wanted
+}
+
+/// Reserve only existing unstaged and staged declarations that can collide with `wanted`.
+/// Precondition: M1 admission already rejected duplicate declarations and duplicate `impl_slot`s
+/// (`!flags.has_dup && !sv3_blocks_stage(faults)`), so skipping an unrelated `impl_slot` cannot
+/// change whether a matching staged row stays claimed, and `dc_claim_synth` always passes `slot = .None`.
+priv fn dc_reserve_staged_claims(infos: Vec<M1FileInfo>, ix: NameIndex, wanted: DcWantedLabels) -> (Set<str>, Declarations) {
+    if wanted.labels.len() == 0 { return (Set.new(), Declarations {}) }
     let staged: Set<str> = Set.with_capacity<str>(infos.len())
     for info in infos { let _ = staged.insert(UnitOrigin.path(info.origin)) }
     let ignored: Vec<LocatedFault> = []
-    let claims = reserve_declarations(ix, staged, ix.entries.len(), mut ignored)
+    let claims = reserve_matching_declarations(ix, staged, wanted.labels, wanted.owners, mut ignored)
+    let has_owners = wanted.owners.len() > 0
     for info in infos {
-        let file = UnitOrigin.path(info.origin)
-        let file_pkg = pkg_id_of_path(ix.pkgs, file)
+        let file = ""
+        let file_pkg = blood.PackageId { hi: 0, lo: 0 }
+        let file_ready = false
         for d in info.decls {
             if d.store_name == "" { continue }
-            let _ = claim_declaration(mut claims, file_pkg, file, d.store_name, d.impl_slot)
-            if d.service_ops is .Some(ops) {
-                let _ = claim_member_names(mut claims, file_pkg, file, d.span, d.store_name, ops.view_of(), mut ignored)
+            let has_mem = has_owners && (d.service_ops is .Some(_) || d.reserved_members.len() > 0)
+            let (want_self, want_mem) = sv3_store_label_wanted(d.store_name, wanted.labels, wanted.owners, has_mem)
+            if !want_self && !want_mem { continue }
+            if !file_ready {
+                file = UnitOrigin.path(info.origin)
+                file_pkg = pkg_id_of_path(ix.pkgs, file)
+                file_ready = true
             }
-            if d.reserved_members.len() > 0 {
-                let _ = claim_member_names(mut claims, file_pkg, file, d.span, d.store_name, d.reserved_members.view_of(), mut ignored)
+            if want_self {
+                let _ = claim_declaration(mut claims, file_pkg, file, d.store_name, d.impl_slot)
+            }
+            if want_mem {
+                if d.service_ops is .Some(ops) {
+                    let _ = claim_member_names(mut claims, file_pkg, file, d.span, d.store_name, ops.view_of(), mut ignored)
+                }
+                if d.reserved_members.len() > 0 {
+                    let _ = claim_member_names(mut claims, file_pkg, file, d.span, d.store_name, d.reserved_members.view_of(), mut ignored)
+                }
             }
         }
     }
@@ -233,9 +383,11 @@ priv fn dc_reserve_staged_claims(infos: Vec<M1FileInfo>, ix: NameIndex) -> (Set<
 
 priv fn dc_index_primary_work(
     input: PlanInputs, infos: Vec<M1FileInfo>, ix: NameIndex, is_bundle_child: Vec<bool>,
+    any_forward: bool, std_fwd: StdForwardTraits,
     mut rev_built: bool, mut rev: Map<Lineage, BindKey>,
 ) -> (Map<Lineage, Vec<Lineage>>, Vec<PrimaryWork>) {
-    // Index all primary derive claims by target lineage for `forward_derives` lookup.
+    // Index forwardable primary derive claims by target lineage only when some trait declares
+    // `forward_derives`; `dc_plan_forward_derives` is the sole reader and ignores all other traits.
     let sibs_by_parent: Map<Lineage, Vec<Lineage>> = Map.new()
     let multi_work: Vec<PrimaryWork> = []
     for ci in 0..input.children.len() {
@@ -243,8 +395,10 @@ priv fn dc_index_primary_work(
         let c = input.children[ci]
         if !(c.key.slot is SynthSlot.PrimaryImpl) { continue }
         let .Some(trait_lin) = c.key.trait_lin else { continue }
-        let at = sibs_by_parent.ensure(c.key.parent_lin, Vec.new<Lineage>())
-        sibs_by_parent.push_at<Lineage, Lineage>(at, trait_lin)
+        if any_forward && dc_forwardable_name(trait_lin, std_fwd.json, std_fwd.json_enc, std_fwd.json_dec, std_fwd.eq, std_fwd.show) is .Some {
+            let at = sibs_by_parent.ensure(c.key.parent_lin, Vec.new<Lineage>())
+            sibs_by_parent.push_at<Lineage, Lineage>(at, trait_lin)
+        }
         let .Some(tout) = ix.trait_outputs.get_view(trait_lin) else { continue }
         if !dc_has_named_output(tout.outputs) { continue }
         let .Some(pw) = dc_resolve_primary_target(infos, input.own_lins, ix, c, trait_lin, mut rev_built, mut rev) else { continue }
@@ -454,21 +608,29 @@ priv fn plan_derive_companions(
     let plan = SynthPlan {}
     if ix.trait_outputs.len() == 0 || children.len() == 0 { return plan }
     let input = PlanInputs { children, own_lins, pkgs, bad_bundles, expand_memo }
-    let (any_multi, any_expand) = dc_scan_derive_work(input, ix)
-    if !any_multi && !any_expand { return plan }
+    let scan = dc_scan_derive_work(input, infos, ix)
+    if !scan.any_multi && !scan.any_expand { return plan }
 
-    let changed_seen: Set<BindKey> = Set.with_capacity<BindKey>(diff.changed.len() + 16)
-    for k in diff.changed { let _ = changed_seen.insert(k.clone()) }
+    let pending_diff = IndexDiff {}
+    let changed_seen: Set<BindKey> = Set.new()
     let imp = batch_implicit_names(ix)
-    let rev_built = false
-    let rev: Map<Lineage, BindKey> = Map.new()
+    // Seed only the projected targets that `dc_target_item_info` can query, matching the prior lazy
+    // build point (before dropping expanded claims when one is projected, otherwise after).
+    let rev_built = true
+    let rev: Map<Lineage, BindKey> = if scan.had_proj_expand {
+        dc_seed_projected_targets(ix, scan.projected_targets)
+    } else {
+        Map.new()
+    }
 
-    let (is_bundle_child, claimed_primary, bundle_jobs) = if any_expand {
-        dc_collect_and_drop_bundles(input, mut infos, mut rev_built, mut rev, mut ix, mut diff, mut changed_seen, mut plan)
+    let (is_bundle_child, claimed_primary, bundle_jobs) = if scan.any_expand {
+        dc_collect_and_drop_bundles(input, mut infos, mut rev_built, mut rev, mut ix, mut pending_diff, mut changed_seen, mut plan)
     } else {
         (Vec.filled(children.len(), false), Set.new<ChildKey>(), Vec.new<BundleJob>())
     }
-    let (staged, claims) = dc_reserve_staged_claims(infos, ix)
+    if !scan.had_proj_expand && scan.projected_targets.len() > 0 {
+        rev = dc_seed_projected_targets(ix, scan.projected_targets)
+    }
     let std_fwd = StdForwardTraits {
         json: dc_lookup_public_lin(ix, "std", "Json"),
         json_enc: dc_lookup_public_lin(ix, "std.json", "Encode"),
@@ -476,9 +638,11 @@ priv fn plan_derive_companions(
         eq: dc_lookup_public_lin(ix, "std", "Eq"),
         show: dc_lookup_public_lin(ix, "std", "Show"),
     }
-    let (sibs_by_parent, multi_work) = dc_index_primary_work(input, infos, ix, is_bundle_child, mut rev_built, mut rev)
+    let (sibs_by_parent, multi_work) = dc_index_primary_work(input, infos, ix, is_bundle_child, scan.any_forward, std_fwd, mut rev_built, mut rev)
+    let wanted = dc_collect_wanted_labels(ix, bundle_jobs, multi_work, scan.any_forward, std_fwd)
+    let (staged, claims) = dc_reserve_staged_claims(infos, ix, wanted)
     let state = PlanState { claim_state: DcClaimState { claims, staged, changed_seen }, sibs_by_parent, std_fwd, plan }
-    dc_expand_bundle_jobs(bundle_jobs, mut claimed_primary, mut multi_work, mut state, mut ix, mut diff, mut faults)
+    dc_expand_bundle_jobs(bundle_jobs, mut claimed_primary, mut multi_work, mut state, mut ix, mut pending_diff, mut faults)
 
     for w in multi_work {
         let .Some(tout) = ix.trait_outputs.get_cloned(w.trait_lin) else { continue }
@@ -499,10 +663,11 @@ priv fn plan_derive_companions(
         }
         let site = ClaimSite { file_pkg, file, unit_origin, trust }
         let outs = CompanionOutputs { total_outputs: total_expanded, validated }
-        let nom_by_pat = dc_claim_companions(w, site, outs, mut infos, mut state, mut ix, mut diff, mut faults)
-        dc_plan_forward_derives(w, site, tout.forward_derives, nom_by_pat, mut state, mut ix, mut diff, mut faults)
+        let nom_by_pat = dc_claim_companions(w, site, outs, mut infos, mut state, mut ix, mut pending_diff, mut faults)
+        dc_plan_forward_derives(w, site, tout.forward_derives, nom_by_pat, mut state, mut ix, mut pending_diff, mut faults)
     }
     for pair in state.plan.dropped { let _ = ix.used_lineages.remove(pair.1) }
+    sv3_append_new_changes(mut diff, move pending_diff.changed, mut state.claim_state.changed_seen)
     state.plan
 }
 
