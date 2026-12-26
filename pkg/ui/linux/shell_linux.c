@@ -549,10 +549,10 @@ static int32_t named_key_code(xkb_keysym_t sym) {
         case XKB_KEY_Escape: return 27;
         case XKB_KEY_BackSpace: return 127;
         case XKB_KEY_space: return 32;
-        case XKB_KEY_Up: case XKB_KEY_KP_Up: return 0xF700;
-        case XKB_KEY_Down: case XKB_KEY_KP_Down: return 0xF701;
-        case XKB_KEY_Left: case XKB_KEY_KP_Left: return 0xF702;
-        case XKB_KEY_Right: case XKB_KEY_KP_Right: return 0xF703;
+        case XKB_KEY_Up: case XKB_KEY_KP_Up: return UI_KEY_UP;
+        case XKB_KEY_Down: case XKB_KEY_KP_Down: return UI_KEY_DOWN;
+        case XKB_KEY_Left: case XKB_KEY_KP_Left: return UI_KEY_LEFT;
+        case XKB_KEY_Right: case XKB_KEY_KP_Right: return UI_KEY_RIGHT;
         case XKB_KEY_F1:  return UI_KEY_F1;
         case XKB_KEY_F2:  return UI_KEY_F2;
         case XKB_KEY_F3:  return UI_KEY_F3;
