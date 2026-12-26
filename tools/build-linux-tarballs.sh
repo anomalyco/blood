@@ -21,15 +21,18 @@
 #   linux-x64-baseline  SSE2 baseline, zero VEX/AVX/BMI, boots under qemu -cpu qemu64
 #   linux-arm64         aarch64, runs under qemu-aarch64 against the sysroot
 #
-# The compiler's own link step packs relative relocations (DT_RELR), so each target links through
-# a tiny BLOOD_CC shim that appends -Wl,-z,nopack-relative-relocs after the compiler's flags (last
-# wins) and, for x86-64-v3, the -Wl,-z,x86-64-v3 property note the gate requires. The baseline shim
+# The compiler's own link step packs relative relocations (DT_RELR), so each target builds with
+# BLOOD_DIRECT_LD=0 and BLOOD_NO_RELR=1 through a tiny clang-b2-* BLOOD_CC shim (named clang-* so
+# link_cc_is_clang keeps LTO, PGO, and lld --icf=safe enabled). Each shim pins a version-matched
+# ld.lld, appends -Wl,-z,nopack-relative-relocs after the compiler's flags (last wins), and for
+# x86-64-v3 links a .note.blood.isa object mapped into .note.gnu.property (since ld.lld ignores
+# -z x86-64-v3). The baseline shim
 # also pins -mno-avx -mno-avx2 -mno-bmi -mno-bmi2, so no compiler-chosen VEX can reach that asset;
 # a per-function target feature the emitter wrote into the IR still wins, and then the gate refuses
 # the asset instead of shipping a baseline that needs AVX. Every target
 # builds in its own compiler database with BLOOD_OBJ_CACHE=0, so no object crosses an ISA.
 #
-# Needs: <blood-bin> (a release Blood compiler), clang 16+, GNU binutils (readelf, objdump, strip,
+# Needs: <blood-bin> (a release Blood compiler), clang 16+, lld, GNU binutils (readelf, objdump, strip,
 # aarch64-linux-gnu-strip), qemu-user (qemu-x86_64, qemu-aarch64) and an aarch64 sysroot at
 # $BLOOD_AARCH64_SYSROOT. --strict fails on a skipped check, so qemu and binutils are required
 # up front rather than discovered after a build.
@@ -54,6 +57,24 @@ case $clang in
     *[!A-Za-z0-9_./+-]*) die "BLOOD_CLANG may not contain spaces or odd characters: $clang" ;;
 esac
 command -v "$clang" >/dev/null 2>&1 || die "clang not found: $clang (set BLOOD_CLANG)"
+
+clang_major=$("$clang" --version 2>/dev/null | sed -n 's/.*clang version \([0-9][0-9]*\)\..*/\1/p' | head -n 1)
+lld=
+if [ -n "$clang_major" ] && command -v "ld.lld-$clang_major" >/dev/null 2>&1; then
+    lld=$(command -v "ld.lld-$clang_major")
+elif command -v ld.lld >/dev/null 2>&1; then
+    lld=$(command -v ld.lld)
+else
+    die "missing ld.lld; install lld"
+fi
+case $lld in
+    /*) ;;
+    *) lld=$(CDPATH='' cd "$(dirname "$lld")" && pwd)/$(basename "$lld") ;;
+esac
+[ -x "$lld" ] || die "ld.lld is not executable: $lld"
+case $lld in
+    *[!A-Za-z0-9._/+:-]*) die "ld.lld path may not contain spaces or odd characters: $lld" ;;
+esac
 
 rt_need tar "install tar"
 rt_need readelf "install binutils"
@@ -127,38 +148,87 @@ printf '  app        %s (entry %s)\n' "$pkg" "$entry"
 printf '  compiler   %s (%s)\n' "$blood" "$("$blood" --version 2>/dev/null | head -n 1)"
 printf '  sysroot    %s (gcc %s)\n' "$sysroot" "$gcc_dir"
 
-# One BLOOD_CC shim per target: forward probes unchanged, and append the link flags last so they
-# override the compiler's own -Wl,-z,pack-relative-relocs. The shim is deliberately not named
-# clang*: when BLOOD_CC's basename starts with clang, the compiler links through lld-23 with
-# --icf=safe and the GNU property note (the x86-64-v3 ISA declaration) disappears.
-make_cc() { # path, leading flags, trailing link flags
+# ld.lld ignores -z x86-64-v3 and drops GNU_PROPERTY_X86_ISA_1_NEEDED from input
+# .note.gnu.property sections. Place the note in a custom input section and map it into the
+# output .note.gnu.property via INSERT AFTER so ld.lld emits both PT_GNU_PROPERTY and PT_NOTE
+# (same layout as tools/build-linux-compiler-release.sh).
+isa_src=$work/cc/isa-x86-64-v3.S
+isa_obj=$work/cc/isa-x86-64-v3.o
+isa_lds=$work/cc/isa-x86-64-v3.lds
+cat > "$isa_src" <<'ISA_ASM' || die "cannot write x86-64-v3 property note assembly"
+.section .note.blood.isa,"a",@note
+.p2align 3
+.long 4          /* n_namesz: "GNU\0" */
+.long 16         /* n_descsz: one 8-byte-padded GNU property */
+.long 5          /* NT_GNU_PROPERTY_TYPE_0 */
+.asciz "GNU"
+.long 0xc0008002 /* GNU_PROPERTY_X86_ISA_1_NEEDED */
+.long 4          /* pr_datasz */
+.long 0x4        /* GNU_PROPERTY_X86_ISA_1_V3 */
+.long 0          /* 8-byte alignment padding */
+.section .note.GNU-stack,"",@progbits
+ISA_ASM
+if ! "$clang" --target=x86_64-unknown-linux-gnu -c "$isa_src" -o "$isa_obj" \
+    > "$work/logs/isa-note-build.log" 2>&1; then
+    cat "$work/logs/isa-note-build.log" >&2
+    die "cannot assemble x86-64-v3 GNU property note"
+fi
+cat > "$isa_lds" <<'ISA_LDS' || die "cannot write x86-64-v3 property note linker script"
+SECTIONS {
+  .note.gnu.property : ALIGN(8) { KEEP(*(.note.blood.isa)) }
+} INSERT AFTER .note.ABI-tag;
+ISA_LDS
+
+# One BLOOD_CC shim per target, named clang-b2-* so link_cc_is_clang matches its basename (keeping
+# LTO, PGO, and lld --icf=safe enabled). Forward probes unchanged, strip caller linker-selection
+# flags so the version-matched ld.lld always wins, and append trailing link flags last so they
+# override -Wl,-z,pack-relative-relocs. do_build sets BLOOD_DIRECT_LD=0 so the shim is never
+# bypassed by direct ld.lld invocation.
+make_cc() { # path, leading flags, trailing link flags, with_isa (0|1)
     {
-        printf '%s\n' '#!/bin/sh' '# generated by tools/build-linux-tarballs.sh'
-        printf '%s\n' 'probe_v=0; probe_only=1; skip_next=0' \
+        printf '%s\n' '#!/bin/sh' '# generated by tools/build-linux-tarballs.sh' 'set -eu'
+        printf '%s\n' 'probe_v=0; probe_only=1; skip_next=0; compile=0; shared=0' \
             'for a in "$@"; do' \
             '    if [ "$skip_next" = 1 ]; then skip_next=0; continue; fi' \
             '    case $a in' \
-            '        -E|--version|-dumpmachine) exec '"$clang"' "$@" ;;' \
-            '        -c|-S) exec '"$clang"' '"$2"' "$@" ;;' \
+            '        -E|--version|-dumpmachine|-print-*|-###) exec '"$clang"' "$@" ;;' \
             '        -v) probe_v=1 ;;' \
             '        --target=*) ;;' \
             '        --target|-target) skip_next=1 ;;' \
+            '        -c|-S|-M|-MM) compile=1; probe_only=0 ;;' \
+            '        -shared) shared=1; probe_only=0 ;;' \
             '        *) probe_only=0 ;;' \
             '    esac' \
             'done' \
-            'if [ "$probe_v" = 1 ] && [ "$probe_only" = 1 ]; then exec '"$clang"' "$@"; fi'
-        printf 'exec %s %s "$@" %s\n' "$clang" "$2" "$3"
+            'if [ "$probe_v" = 1 ] && [ "$probe_only" = 1 ]; then exec '"$clang"' "$@"; fi' \
+            'if [ "$compile" = 1 ]; then exec '"$clang"' '"$2"' "$@"; fi' \
+            'n=$#; i=0' \
+            'while [ "$i" -lt "$n" ]; do' \
+            '    a=$1; shift' \
+            '    case $a in' \
+            '        -fuse-ld=*|--ld-path=*) ;;' \
+            '        *) set -- "$@" "$a" ;;' \
+            '    esac' \
+            '    i=$((i + 1))' \
+            'done'
+        if [ "$4" = 1 ]; then
+            # Shared libraries have no .note.ABI-tag for the executable ISA linker script.
+            printf '%s\n' 'if [ "$shared" = 0 ]; then' \
+                '    here=$(CDPATH= cd "$(dirname "$0")" && pwd)' \
+                '    set -- "$@" "$here/isa-x86-64-v3.o" -Xlinker -T -Xlinker "$here/isa-x86-64-v3.lds"' \
+                'fi'
+        fi
+        printf 'exec %s --ld-path=%s %s "$@" %s\n' "$clang" "$lld" "$2" "$3"
     } > "$1"
     chmod 0755 "$1"
 }
 
-cc_v3=$work/cc/b2cc-x86_64-v3
-cc_base=$work/cc/b2cc-x86_64-baseline
-cc_arm=$work/cc/b2cc-aarch64
-make_cc "$cc_v3" "" "-Wl,-z,x86-64-v3 -Wl,-z,nopack-relative-relocs"
-make_cc "$cc_base" "-mno-avx -mno-avx2 -mno-bmi -mno-bmi2" "-Wl,-z,nopack-relative-relocs"
-make_cc "$cc_arm" "-B$gcc_dir -L$gcc_dir -L$sysroot/lib -fuse-ld=lld" \
-    "-fuse-ld=lld -Wl,-z,nopack-relative-relocs"
+cc_v3=$work/cc/clang-b2-x86_64-v3
+cc_base=$work/cc/clang-b2-x86_64-baseline
+cc_arm=$work/cc/clang-b2-aarch64
+make_cc "$cc_v3" "" "-Wl,-z,nopack-relative-relocs" 1
+make_cc "$cc_base" "-mno-avx -mno-avx2 -mno-bmi -mno-bmi2" "-Wl,-z,nopack-relative-relocs" 0
+make_cc "$cc_arm" "-B$gcc_dir -L$gcc_dir -L$sysroot/lib" "-Wl,-z,nopack-relative-relocs" 0
 
 : > "$work/logs/preflight.log"
 for shim in "$cc_v3" "$cc_base" "$cc_arm"; do
@@ -180,7 +250,7 @@ do_build() { # target, cpu, cc shim, triple ("" = host)
     printf '  build      %-22s ' "$1"
     rt_load "$work/db/$1" "$log" "$1"
     if [ -n "$4" ]; then
-        BLOOD_OBJ_CACHE=0 BLOOD_CPU=$2 BLOOD_CC=$3 \
+        BLOOD_OBJ_CACHE=0 BLOOD_DIRECT_LD=0 BLOOD_NO_RELR=1 BLOOD_CPU=$2 BLOOD_CC=$3 \
             "$blood" --db "$db" build --target "$4" "$entry" -o "$work/bin/$1/$tool" >> "$log" 2>&1 ||
             {
                 printf 'FAILED\n'
@@ -188,7 +258,7 @@ do_build() { # target, cpu, cc shim, triple ("" = host)
                 die "blood build failed for $1 (full log: $log)"
             }
     else
-        BLOOD_OBJ_CACHE=0 BLOOD_CPU=$2 BLOOD_CC=$3 \
+        BLOOD_OBJ_CACHE=0 BLOOD_DIRECT_LD=0 BLOOD_NO_RELR=1 BLOOD_CPU=$2 BLOOD_CC=$3 \
             "$blood" --db "$db" build "$entry" -o "$work/bin/$1/$tool" >> "$log" 2>&1 ||
             {
                 printf 'FAILED\n'
