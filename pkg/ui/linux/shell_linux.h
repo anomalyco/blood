@@ -245,8 +245,11 @@ typedef struct LinuxShell {
     xcb_atom_t        net_sticky;
     uint64_t          x11_withdraw_deadline_ns;
     uint32_t          x11_withdraw_seq;
+    uint32_t          x11_map_seq;
     uint8_t           x11_above_mode;     // 0 = default (panel/override-redirect), 1 = off, 2 = on
     uint8_t           x11_withdraw_state; // 0 = idle, 1 = pending, 2 = show pending
+    bool              x11_mapped;         // non-synthetic MapNotify seen since open or last hide
+    bool              x11_acked_full;     // last WM-observed _NET_WM_STATE_FULLSCREEN while mapped
 
     pthread_mutex_t mu;
     bool            mu_init;
@@ -295,6 +298,7 @@ static inline void ui_linux_scrub(uint8_t *buf, size_t len) {
 
 // Core dispatcher helpers (shell_linux.c).
 UI_LINUX_INTERNAL uint64_t mono_ns(void);
+UI_LINUX_INTERNAL int      ms_until(uint64_t when, uint64_t now);
 #if UI_LINUX_HAS_TEXT_INPUT
 UI_LINUX_INTERNAL bool     ui_linux_push_locked(LinuxShell *s, HostEvent ev);
 #endif
