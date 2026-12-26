@@ -3104,16 +3104,24 @@ function Remove-BloodFileNonRecursive {
     New-Item -ItemType Directory -Force -Path $docGuardMig, $docGuardSkill, $docGuardOutside, $docGuardApiDir | Out-Null
     [System.IO.File]::WriteAllText((Join-Path $docGuardMig "UPGRADE.md"), "unmanaged-upgrade`n")
     [System.IO.File]::WriteAllText($docGuardOutsideFile, "outside-skill`n")
-    $docGuardIsJunction = $false
+    $docGuardHasSymlink = $false
     try {
         New-Item -ItemType SymbolicLink -Path $docGuardSkillLink -Target $docGuardOutsideFile -ErrorAction Stop | Out-Null
+        $docGuardHasSymlink = $true
     } catch {
-        $docGuardIsJunction = $true
-        & $env:ComSpec /c "mklink /J `"$docGuardSkillLink`" `"$docGuardOutside`"" | Out-Null
+        $inCi = ($env:CI -and $env:CI -ne "0" -and $env:CI -ne "false") -or ($env:GITHUB_ACTIONS -eq "true")
+        $ex = $_.Exception
+        $isPriv = ($ex -is [System.UnauthorizedAccessException]) -or
+            ($ex.HResult -eq -2147023582) -or
+            (($ex -is [System.ComponentModel.Win32Exception]) -and ($ex.NativeErrorCode -eq 1314))
+        if ($inCi -or -not $isPriv) { throw }
+        Write-Warning "[SKIP] SKILL.md file-symlink release-doc check skipped (symlink privilege unavailable outside CI): $($ex.Message)"
     }
     try {
-        $docGuardAttrs = [System.IO.File]::GetAttributes((ConvertTo-BloodExtendedPath -Path $docGuardSkillLink))
-        Assert-True (($docGuardAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) "Test setup created SKILL.md reparse point (junction=$docGuardIsJunction)"
+        if ($docGuardHasSymlink) {
+            $docGuardAttrs = [System.IO.File]::GetAttributes((ConvertTo-BloodExtendedPath -Path $docGuardSkillLink))
+            Assert-True ((($docGuardAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) -and (($docGuardAttrs -band [System.IO.FileAttributes]::Directory) -eq 0)) "Test setup created SKILL.md file symlink (ReparsePoint without Directory)"
+        }
         $docGuardInst = Invoke-PwshSubprocess -Arguments @(
             "-File", $installScript,
             "-ArchivePath", $pkg1.ArchivePath,
@@ -3127,15 +3135,13 @@ function Remove-BloodFileNonRecursive {
         Assert-True ($docGuardInst.ExitCode -eq 0) "Install over unmanaged share\blood doc leaves exits 0"
         Assert-True ($docGuardInst.Stdout -match 'Upgrade guide:.*share\\blood\\migrations\\UPGRADE\.md') "Install prints regular unmanaged UPGRADE.md (positive control)"
         Assert-True ($docGuardInst.Stdout -notmatch 'API diff:') "Install omits directory at share\blood\migrations\api-diff.txt"
-        Assert-True ($docGuardInst.Stdout -notmatch 'Agent skill:') "Install omits reparse point at share\blood\skill\SKILL.md"
+        if ($docGuardHasSymlink) {
+            Assert-True ($docGuardInst.Stdout -notmatch 'Agent skill:') "Install omits file-symlink reparse point at share\blood\skill\SKILL.md"
+        }
     } finally {
-        if (Test-Path -LiteralPath $docGuardSkillLink) {
-            $extLink = ConvertTo-BloodExtendedPath -Path $docGuardSkillLink
-            if ($docGuardIsJunction) {
-                [System.IO.Directory]::Delete($extLink, $false)
-            } else {
-                [System.IO.File]::Delete($extLink)
-            }
+        $extLink = ConvertTo-BloodExtendedPath -Path $docGuardSkillLink
+        if ($null -ne (Get-BloodAttributesOrNull -Path $extLink)) {
+            try { [System.IO.File]::Delete($extLink) } catch {}
         }
     }
 
