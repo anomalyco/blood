@@ -27,6 +27,7 @@ priv struct StreamState {
     bom_len: u64
     fast_rows: u64
     fast_bytes: u64
+    bytes_read: u64 = 0u64
     jkind: u8 = 0u8
     sink: ActiveSink
 }
@@ -68,9 +69,9 @@ priv fn header_stats(o: Opts, opts: csv.Options, data: [u8], spans: Vec<csv.Fiel
         if sp.quoting is .Escaped {
             let scratch = std.bytes.Bytes.new()
             csv.unescape_into(data, opts, sp.start, sp.end, mut scratch)
-            stats.values.add(scratch.view_of())
+            stats_add(mut stats, scratch.view_of())
         } else {
-            stats.values.add(sp.slice(data))
+            stats_add(mut stats, sp.slice(data))
         }
     }
     stats
@@ -438,17 +439,21 @@ priv fn stream_try_fast_plain(mut st: StreamState, slice: [u8]) -> u64
     let consumed: u64 = 0u64
     let added_rows: u64 = 0u64
     match move active {
-        .Count { rows, cols } => { st.sink = .Count { rows, cols } },
+        .Count { rows, cols } => {
+            // Keep serial CRLF counting fast for > 256 B rows (feed_count probes only the first 256 B for CR).
+            if end >= 2u64 && slice[end - 2u64] == 13u8 {
+                let ps = scan_plain_kind(slice, end, st.opts.quote)
+                if ps.kind != 0u8 { consumed = end; added_rows = ps.rows }
+            }
+            st.sink = .Count { rows: rows + added_rows, cols }
+        },
         .Stats { stats, cols } => {
-            let loc = stats
-            let sr = stats_plain_lf_chunk(slice, end, st.opts.delimiter, st.opts.quote, loc.target, mut loc.values)
+            let sr = stats_plain_lf_chunk(slice, end, st.opts.delimiter, st.opts.quote, mut stats)
             if sr.ok {
                 consumed = end
                 added_rows = sr.rows
-                st.sink = .Stats { stats: loc, cols }
-            } else {
-                st.sink = .Stats { stats, cols }
             }
+            st.sink = .Stats { stats: move stats, cols }
         },
         .Select(s) => {
             let ps = scan_plain_kind(slice, end, st.opts.quote)
@@ -597,19 +602,6 @@ priv fn stream_step(mut st: StreamState, slice: [u8], mode: ReadMode) -> u64
     match move active {
         .Count { rows, cols } => {
             if mode is .Chunk {
-                if slice.len >= 128u64 && slice[slice.len - 2u64] == 13u8 && slice[slice.len - 1u64] == 10u8 && st.reader.buffered_bytes() == 0u64 {
-                    let end = plain_chunk_end(slice, st.opts)
-                    if end == slice.len {
-                        let ps = scan_plain_kind(slice, end, st.opts.quote)
-                        if ps.kind != 0u8 {
-                            st.fast_bytes += end
-                            st.fast_rows += ps.rows
-                            n = ps.rows
-                            st.sink = .Count { rows: rows + n, cols }
-                            return n
-                        }
-                    }
-                }
                 n = parsed_rows(try st.reader.feed_count(slice), loff, boff)?
             } else {
                 let noop = csv.NoopSink {}
@@ -619,7 +611,7 @@ priv fn stream_step(mut st: StreamState, slice: [u8], mode: ReadMode) -> u64
         },
         .Stats { stats, cols } => {
             n = parsed_rows(try project_quoted(mut st.reader, slice, mode, mut stats), loff, boff)?
-            st.sink = .Stats { stats, cols }
+            st.sink = .Stats { stats: move stats, cols }
         },
         .Select(s) => {
             n = parsed_rows(try project_quoted(mut st.reader, slice, mode, mut s), loff, boff)?
@@ -661,15 +653,27 @@ priv fn stream_step(mut st: StreamState, slice: [u8], mode: ReadMode) -> u64
     n
 }
 
+priv const PLAIN_WINDOW: u64 = 65536u64
+
 priv fn stream_feed_body(mut st: StreamState, slice: [u8]) needs { std.sys.Stdio } fails { BadUtf8, csv.Error, std.sys.IoError } {
     let rem: [u8] = slice
-    let try_fast: bool = slice.len >= 128u64 && st.o.comment is .None && st.reader.buffered_bytes() == 0u64 && !(st.sink is .Count { .. } || st.sink is .AwaitHeader(_) || st.sink is .Finished)
-    if try_fast {
-        st.jkind = 0u8
-        let done = stream_try_fast_plain(mut st, slice)?
-        if done == slice.len { return }
-        if done > 0u64 { rem = slice[done..slice.len]; st.jkind = 0u8 }
-    } else if st.jkind != 0u8 { st.jkind = 0u8 }
+    st.jkind = 0u8
+    // Keep each plain fast-path window within 64 KiB (default max_fields_per_row)
+    // while reads stay at IN_CHUNK; this reuses plain_chunk_end as-is and keeps
+    // filter/to-json per-window batch sizing bounded.
+    if st.o.comment is .None && st.reader.buffered_bytes() == 0u64 && !(st.sink is .AwaitHeader(_) || st.sink is .Finished) {
+        while rem.len >= 128u64 {
+            let win = if rem.len > PLAIN_WINDOW { rem[0u64..PLAIN_WINDOW] } else { rem }
+            let done = stream_try_fast_plain(mut st, win)?
+            if done == 0u64 {
+                if win.len < rem.len { st.jkind = 0u8 }
+                break
+            }
+            rem = rem[done..rem.len]
+            st.jkind = 0u8
+            if rem.len == 0u64 { return }
+        }
+    }
     // Wide keys or repeated columns can expand one chunk to gigabytes.
     // Check output between records in that case.
     let wide = match st.sink {
@@ -713,7 +717,7 @@ priv fn stream_feed_post_bom(mut st: StreamState, slice: [u8]) -> bool needs { s
     false
 }
 
-/// Feed one input chunk (arbitrary size, 64 KiB in production) into `st`. Returns `true` when the
+/// Feed one input chunk (arbitrary size, 256 KiB in production) into `st`. Returns `true` when the
 /// command finished early (e.g. `headers` after row 1).
 priv fn stream_feed(mut st: StreamState, chunk: [u8]) -> bool needs { std.sys.Stdio } fails { Fault, BadUtf8, csv.Error, std.sys.IoError, std.Malformed } {
     if st.sink is .Finished { return true }
@@ -796,7 +800,7 @@ priv fn stream_finish(mut st: StreamState) needs { std.sys.Stdio } fails { std.s
             out.push_byte('\n')
             out.flush()?
         },
-        .Stats { stats, .. } => std.sys.Stdio.write_out(stats.values.render())?,
+        .Stats { stats, .. } => std.sys.Stdio.write_out(stats_snapshot(stats).render())?,
         .Select(s) => { let out = move s.out; out.flush()? },
         .Filter(s) => { let out = move s.out; out.flush()? },
         .Slice(s) => { let out = move s.out; out.flush()? },
@@ -853,7 +857,7 @@ priv fn reduce_stripe(raw: i32, stripe: Stripe, len: u64, opts: csv.Options, cmd
             let _ = reader.finish_sink(mut stats) ?? return .None
         }
     }
-    .Some(Summary { rows, values: stats.values })
+    .Some(Summary { rows, values: stats_snapshot(stats) })
 }
 
 /// Reduce every stripe in parallel, then merge in stripe order so the
@@ -936,26 +940,70 @@ layer SystemJobs: FileJobs needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc } {
     }
 }
 
+priv fn auto_stripe_bytes(cmd: Cmd) -> u64 {
+    if cmd is .Count { AUTO_COUNT_STRIPE } else { AUTO_STATS_STRIPE }
+}
+
+priv fn choose_auto_jobs(cmd: Cmd, total_len: u64, rem: u64, cpus: u64, width: u64) -> u64 {
+    if total_len < AUTO_JOBS_MIN_BYTES { return 1u64 }
+    let cap = std.num.min(std.num.min(cpus, width), MAX_JOBS)
+    let jobs = std.num.min(cap, rem / auto_stripe_bytes(cmd))
+    if jobs < 2u64 { 1u64 } else { jobs }
+}
+
 priv fn reduce_file(fd: std.os.Fd, mut st: StreamState) -> bool needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc } {
+    reduce_file_at(fd, .None, mut st)
+}
+
+/// Reduce the unread tail of regular file `fd` across worker stripes. Verifies
+/// `fd`'s cursor equals `base_off + st.bytes_read` before starting the pool and
+/// seeks `fd` to `meta.len` before commit so shared open file descriptions
+/// (redirected fd 0, macOS `/dev/stdin` and `/dev/fd/N`) never double-count or
+/// stop short of EOF. Sidecar indexes are skipped when `stdin_base` is `.Some`.
+priv fn reduce_file_at(fd: std.os.Fd, stdin_base: Option<u64>, mut st: StreamState) -> bool needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc } {
     let meta = std.sys.Fs.stat_fd(fd) ?? return false
-    let jobs = st.o.jobs
-    let start = st.reader.consumed_bytes() + st.fast_bytes + st.bom_skipped
-    if !(meta.kind is .File) || meta.len <= start || meta.len - start < jobs * MIN_PARALLEL_STRIPE { return false }
+    let base_off = stdin_base ?? 0u64
+    if !(meta.kind is .File) || meta.len > std.sys.MAX_FILE_LEN || base_off > meta.len { return false }
+    let total_len = meta.len - base_off
+    let consumed = st.reader.consumed_bytes() + st.fast_bytes + st.bom_skipped
+    if consumed >= total_len { return false }
+    let start = base_off + consumed
+    let rem = meta.len - start
     let (width, cmd, target, total) = match st.sink {
         .Count { rows, cols } => (cols, Cmd.Count, 0u64, Summary { rows, values: Moments {} }),
-        .Stats { stats, cols } => (cols, Cmd.Stats, stats.target, Summary { rows: 0, values: stats.values }),
+        .Stats { stats, cols } => (cols, Cmd.Stats, stats.target, Summary { rows: 0, values: stats_snapshot(stats) }),
         _ => return false,
     }
-    let slots = match try_indexed_stripes(fd, st.o, start, meta.len, jobs) {
-        .Some(idx_slots) => idx_slots,
-        .None => sample_stripes(fd, start, meta.len, jobs, st.opts, width) ?? return false,
+    if st.o.auto_jobs {
+        if total_len < AUTO_JOBS_MIN_BYTES || rem < 2u64 * auto_stripe_bytes(cmd) { return false }
+    } else if st.o.jobs < 2u64 || rem < st.o.jobs * MIN_PARALLEL_STRIPE {
+        return false
+    }
+    let cur = fd.lseek(0i64, std.os.SEEK_CUR) ?? return false
+    if cur < base_off || cur - base_off != st.bytes_read { return false }
+    let jobs = if st.o.auto_jobs {
+        let cpus = std.os.cpu_count()
+        if cpus < 2u64 { return false }
+        choose_auto_jobs(cmd, total_len, rem, cpus, std.tasks.Tasks.width())
+    } else {
+        st.o.jobs
+    }
+    if jobs < 2u64 || rem < jobs * MIN_PARALLEL_STRIPE { return false }
+    let slots = if stdin_base is .None {
+        match try_indexed_stripes(fd, st.o, start, meta.len, jobs) {
+            .Some(idx_slots) => idx_slots,
+            .None => sample_stripes(fd, start, meta.len, jobs, st.opts, width) ?? return false,
+        }
+    } else {
+        sample_stripes(fd, start, meta.len, jobs, st.opts, width) ?? return false
     }
     let raw = fd.borrow().raw_fd()
     if !reduce_stripes(raw, slots.view_of(), meta.len, st.opts, cmd, target, mut total) { return false }
     let after = std.sys.Fs.stat_fd(fd) ?? return false
     if after != meta { return false }
-    // Commit only after every stripe and the final file stamp agree. On
-    // failure the serial reader still owns exactly its pre-split state.
+    let _ = fd.lseek(meta.len.to_i64(), std.os.SEEK_SET) ?? return false
+    // Commit only after every stripe, the final file stamp, and the EOF seek
+    // agree. On failure the serial reader still owns its pre-split state.
     st.sink = if cmd is .Count {
         .Count { rows: total.rows, cols: width }
     } else {
