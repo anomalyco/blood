@@ -934,6 +934,8 @@ if ! readelf -n "$stage/blood" > "$work/logs/blood-notes.log" 2>&1; then
     cat "$work/logs/blood-notes.log" >&2
     die "readelf -n failed on stripped compiler"
 fi
+build_id_count=$(awk '/Build ID:/ { n++ } END { print n + 0 }' "$work/logs/blood-notes.log")
+[ "$build_id_count" -eq 1 ] || die "stripped compiler expected 1 NT_GNU_BUILD_ID, found $build_id_count"
 build_id=$(awk '/Build ID:/ { print $3; exit }' "$work/logs/blood-notes.log")
 [ -n "$build_id" ] || die "stripped compiler is missing NT_GNU_BUILD_ID"
 printf '  build-id   %s\n' "$build_id"
