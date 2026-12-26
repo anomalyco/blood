@@ -1,7 +1,8 @@
 /// Structure-of-Arrays companion derive (`@derive(std.SoA)`).
 ///
 /// For a non-empty, non-linear struct `T` (including generic structs) with no field-level
-/// `@align`, emits:
+/// `@align` and no borrowed fields (such as `view T` or `[T]`, directly or nested in value
+/// position), emits:
 /// - `struct {T}.SoA`: one `priv std.Vec<F>` column per field in declaration order (defaulting to
 ///   `std.Vec.new<F>()`), sealed to `T`'s home namespace so external callers cannot construct or
 ///   resize individual columns out of lockstep (matching `std.Map`'s sealed parallel buffers).
@@ -27,8 +28,17 @@
 /// Note: `std.meta.Repr` maps `@repr(C, union)` to `Repr.Default`, so unions are rejected at type
 /// check when `push` destructures `T`. Remaining gaps wait on compiler/stdlib support:
 /// `impl std.Iter<{T}.SoA.Ref> for {T}.SoA.Iter` on generic trait impls in `plan_impl_item`
-/// (`compiler/eval/plan.blood`), and field-level `@align` on over-aligned `buf<T>`
-/// allocation (since `std.Vec<T>` aligns to `alignof(T)`).
+/// (`compiler/eval/plan.blood`), field-level `@align` on over-aligned `buf<T>` allocation
+/// (since `std.Vec<T>` aligns to `alignof(T)`), and borrowed fields (emitting `view F` in
+/// `{T}.SoA.Ref` and sequential disjoint `mut` column calls in `pop`, `swap_remove`, and
+/// `view_of_mut` are rejected by checking and BIR ownership verification). Source variant
+/// types (`E.V`) are sealed as `TyNode.Other` and refused as unreflected types (anywhere in a
+/// field's written type, including phantom and `fn` positions, and in nested by-value fields).
+/// When the schema contains a borrow root or `TyNode.Other`, phantom and `fn`-only type
+/// arguments are skipped for borrow checks using a 64-bit mask per nominal (indices `>= 63`
+/// share bit 63 conservatively). Omitted defaulted type arguments are
+/// not reflected in `std.meta.Schema`, and generic instantiations that introduce borrowed
+/// storage may still fail during checking or lowering.
 namespace std;
 
 @deriver(
@@ -737,6 +747,332 @@ priv fn build_iter_next_body(
     std.meta.if_expr(mut b, cond, none_e, step)
 }
 
+@derive(Copy)
+priv enum BorrowStatus { Clean, Borrowed, Unreflected, Missing }
+
+@derive(Copy)
+priv enum SuspectState { Unknown, Absent, Present }
+
+/// Scratch state for `validate_target`'s iterative field checks. Visited sets stay valid across
+/// fields because validation stops on the first non-`.Clean` result and never rolls back.
+/// `mask_state` records 0 = unsolved, 1 = in active closure, 2 = solved.
+priv struct BorrowScan {
+    priv rep_seen: buf<u8> = std.buf.new<u8>(),
+    priv seen_tys: buf<u8> = std.buf.new<u8>(),
+    priv seen_defs: buf<u8> = std.buf.new<u8>(),
+    priv work: buf<u64> = std.buf.new<u64>(),
+    priv pending_defs: buf<u64> = std.buf.new<u64>(),
+    priv masks: buf<u64> = std.buf.new<u64>(),
+    priv mask_state: buf<u8> = std.buf.new<u8>(),
+    priv suspect: SuspectState = .Unknown,
+}
+
+/// Bit `index` for type parameters `0..63`; bit 63 folds every index `>= 63` conservatively.
+priv fn param_bit(index: u64) -> u64 {
+    let one: u64 = 1
+    if index < 63 { one << index } else { one << 63 }
+}
+
+priv fn is_clean_leaf_ty(node: std.meta.TyNode) -> bool {
+    node is .Unit | .Bool | .Scalar | .Str | .Simd | .Fn | .Param | .Any | .Text | .SelfType | .Emitted
+}
+
+priv fn push_field_tys(fields: std.Vec<std.meta.Field>, nt: u64, mut seen: buf<u8>, mut work: buf<u64>) -> bool {
+    let oob = false
+    for i in 0..fields.len() {
+        if dispatch_push_ty(fields[i].ty.id, nt, mut seen, mut work) { oob = true }
+        if fields[i].refined is .Some(r) && dispatch_push_ty(r.base.id, nt, mut seen, mut work) { oob = true }
+    }
+    oob
+}
+
+priv fn push_shape_tys(shape: std.meta.DefShape, nt: u64, mut seen: buf<u8>, mut work: buf<u64>) -> bool {
+    match shape {
+        .Struct { fields, .. } => push_field_tys(fields, nt, mut seen, mut work),
+        .Enum { variants, .. } => {
+            let oob = false
+            for i in 0..variants.len() {
+                if variants[i].fields.len() > 0 && push_field_tys(variants[i].fields, nt, mut seen, mut work) {
+                    oob = true
+                }
+            }
+            oob
+        },
+        .Refined { refined } => dispatch_push_ty(refined.base.id, nt, mut seen, mut work),
+        .Trait | .Fn | .Service | .Other => false,
+    }
+}
+
+/// Recomputes `s.defs[def_id]`'s by-value type-parameter mask, appending newly reached unsolved
+/// applied nominals (excluding `fn` signatures and param-free leaf arguments) to `group`. Marks
+/// `def_id` solved (2) as soon as it depends on no active nominal or saturates. Returns whether
+/// `def_id`'s mask grew.
+priv fn BorrowScan.step_mask(
+    mut scan: BorrowScan, s: std.meta.Schema, def_id: u64,
+    mut group: buf<u64>, mut seen: buf<u8>, mut work: buf<u64>,
+) -> bool {
+    let cur = scan.masks.get(def_id)
+    if s.defs[def_id].shape is .Trait | .Fn | .Service | .Other {
+        scan.masks.set(def_id, std.u64.MAX)
+        scan.mask_state.set(def_id, 2)
+        return cur != std.u64.MAX
+    }
+    let nd = s.defs.len()
+    let nt = s.types.len()
+    let mask: u64 = if push_shape_tys(s.defs[def_id].shape, nt, mut seen, mut work) { std.u64.MAX } else { 0 }
+    let has_active_dep = false
+    let cursor: u64 = 0
+    while cursor < work.len() && mask != std.u64.MAX {
+        let id = work.get(cursor)
+        cursor += 1
+        match s.types[id] {
+            .Param { index } => mask = mask | param_bit(index.to_u64()),
+            .Other => mask = std.u64.MAX,
+            .Array { elem, .. } | .Buf { elem } => {
+                if dispatch_push_ty(elem.id, nt, mut seen, mut work) { mask = std.u64.MAX }
+            },
+            .Tuple { items } => {
+                if dispatch_push_tys(items, nt, mut seen, mut work) { mask = std.u64.MAX }
+            },
+            .Named { def, args } => {
+                let may_carry = for k in 0..args.len() {
+                    let aid = args[k].id
+                    if aid >= nt || s.types[aid] is .Param | .Array | .Buf | .Tuple | .Named | .Other { break true }
+                } else { false }
+                if may_carry {
+                    if def.id < nd {
+                        let st = scan.mask_state.get(def.id)
+                        if st == 0 {
+                            scan.mask_state.set(def.id, 1)
+                            group.push(def.id)
+                            has_active_dep = true
+                        } else if st == 1 {
+                            has_active_dep = true
+                        }
+                    }
+                    let dm = if def.id < nd { scan.masks.get(def.id) } else { std.u64.MAX }
+                    for k in 0..args.len() {
+                        if (dm & param_bit(k)) != 0 && dispatch_push_ty(args[k].id, nt, mut seen, mut work) {
+                            mask = std.u64.MAX
+                        }
+                    }
+                }
+            },
+            .Unit | .Bool | .Scalar | .Str | .Simd | .Fn | .View | .Mut | .Slice
+            | .Closure | .ClosureFrom | .Variant | .Any | .Text | .SelfType | .Emitted => (),
+        }
+    }
+    while work.len() > 0 { seen.set(work.pop(), 0) }
+    let merged = cur | mask
+    if !has_active_dep || merged == std.u64.MAX { scan.mask_state.set(def_id, 2) }
+    if merged == cur { return false }
+    scan.masks.set(def_id, merged)
+    true
+}
+
+/// Solves the least fixpoint of by-value parameter masks over only `root_def`'s unsolved
+/// by-value applied-nominal closure (bounded overall by `std.derive_soa`'s `@budget`).
+priv fn BorrowScan.solve_mask(mut scan: BorrowScan, s: std.meta.Schema, root_def: u64) -> u64 {
+    let nd = s.defs.len()
+    if scan.masks.len() != nd {
+        scan.masks = std.buf.filled<u64>(nd, 0)
+        scan.mask_state = std.buf.filled<u8>(nd, 0)
+    }
+    let group = std.buf.new<u64>()
+    let seen = std.buf.new<u8>()
+    let work = std.buf.new<u64>()
+    scan.mask_state.set(root_def, 1)
+    group.push(root_def)
+    let scanned: u64 = 0
+    let dirty = false
+    loop {
+        while scanned < group.len() {
+            let d = group.get(scanned)
+            scanned += 1
+            if scan.step_mask(s, d, mut group, mut seen, mut work) { dirty = true }
+        }
+        if !dirty { break }
+        dirty = false
+        let any_active = false
+        let limit = group.len()
+        // Reverse discovery order usually visits referenced defs first; repeat until stable.
+        for k in 0..limit {
+            let d = group.get(limit - 1 - k)
+            if scan.mask_state.get(d) == 2 { continue }
+            if scan.step_mask(s, d, mut group, mut seen, mut work) { dirty = true }
+            if scan.mask_state.get(d) == 1 { any_active = true }
+        }
+        if scanned == group.len() && (!any_active || !dirty) { break }
+    }
+    for i in 0..group.len() { scan.mask_state.set(group.get(i), 2) }
+    scan.masks.get(root_def)
+}
+
+priv fn BorrowScan.mask_for(mut scan: BorrowScan, s: std.meta.Schema, def_id: u64) -> u64 {
+    if def_id >= s.defs.len() { return std.u64.MAX }
+    if scan.suspect is .Unknown {
+        let found = for i in 0..s.types.len() {
+            if s.types[i] is .View | .Mut | .Slice | .Closure | .ClosureFrom | .Other { break true }
+        } else { false }
+        scan.suspect = if found { .Present } else { .Absent }
+    }
+    if scan.suspect is .Absent { return std.u64.MAX }
+    if def_id < scan.mask_state.len() && scan.mask_state.get(def_id) == 2 { return scan.masks.get(def_id) }
+    scan.solve_mask(s, def_id)
+}
+
+priv fn BorrowScan.step_representable(mut scan: BorrowScan, s: std.meta.Schema, id: u64, nt: u64) -> BorrowStatus {
+    let oob = match s.types[id] {
+        // Schema sealing erases source variant types (`E.V`) to `TyNode.Other`, which plan
+        // encoding rejects as a builder-only type even in phantom or `fn` positions.
+        .Other => return .Unreflected,
+        .Named { args, .. } => dispatch_push_tys(args, nt, mut scan.rep_seen, mut scan.work),
+        .Tuple { items } => dispatch_push_tys(items, nt, mut scan.rep_seen, mut scan.work),
+        .Slice { elem } | .Array { elem, .. } | .Buf { elem } | .View { elem } | .Mut { elem } => {
+            dispatch_push_ty(elem.id, nt, mut scan.rep_seen, mut scan.work)
+        },
+        .Fn { ty } => {
+            dispatch_push_binders(ty.params, nt, mut scan.rep_seen, mut scan.work)
+                || dispatch_push_ty(ty.ret.id, nt, mut scan.rep_seen, mut scan.work)
+        },
+        .Closure { ty } | .ClosureFrom { ty, .. } => {
+            dispatch_push_binders(ty.params, nt, mut scan.rep_seen, mut scan.work)
+                || dispatch_push_ty(ty.ret.id, nt, mut scan.rep_seen, mut scan.work)
+        },
+        .Unit | .Bool | .Scalar | .Str | .Simd | .Param
+        | .Variant | .Any | .Text | .SelfType | .Emitted => false,
+    }
+    if oob { .Missing } else { .Clean }
+}
+
+/// Checks the syntactic `s.types` graph of a written field type (without entering `s.defs`) so
+/// erased `TyNode.Other` and out-of-bounds handles cannot reach emitted companion signatures.
+priv fn BorrowScan.check_representable(mut scan: BorrowScan, s: std.meta.Schema, ty: std.meta.Ty) -> BorrowStatus {
+    let nt = s.types.len()
+    if ty.id >= nt { return .Missing }
+    if ty.id < scan.rep_seen.len() && scan.rep_seen.get(ty.id) != 0 { return .Clean }
+    let first = scan.step_representable(s, ty.id, nt)
+    if !(first is .Clean) { return first }
+    if ty.id < scan.rep_seen.len() { scan.rep_seen.set(ty.id, 1) }
+    while scan.work.len() > 0 {
+        let st = scan.step_representable(s, scan.work.pop(), nt)
+        if !(st is .Clean) { return st }
+    }
+    .Clean
+}
+
+priv fn BorrowScan.push_masked_args(
+    mut scan: BorrowScan, s: std.meta.Schema, def_id: u64, args: std.Vec<std.meta.Ty>, nt: u64,
+) -> BorrowStatus {
+    let needs_mask = false
+    for k in 0..args.len() {
+        let arg_id = args[k].id
+        if arg_id >= nt { return .Missing }
+        if !is_clean_leaf_ty(s.types[arg_id])
+            && !(arg_id < scan.seen_tys.len() && scan.seen_tys.get(arg_id) != 0)
+        {
+            needs_mask = true
+        }
+    }
+    if !needs_mask { return .Clean }
+    let mask = scan.mask_for(s, def_id)
+    for k in 0..args.len() {
+        if (mask & param_bit(k)) == 0 { continue }
+        let arg_id = args[k].id
+        match s.types[arg_id] {
+            .View | .Mut | .Slice | .Closure | .ClosureFrom => return .Borrowed,
+            .Other => return .Unreflected,
+            .Array | .Buf | .Tuple | .Named | .Variant => {
+                let _ = dispatch_push_ty(arg_id, nt, mut scan.seen_tys, mut scan.work)
+            },
+            .Unit | .Bool | .Scalar | .Str | .Simd | .Fn | .Param
+            | .Any | .Text | .SelfType | .Emitted => (),
+        }
+    }
+    .Clean
+}
+
+priv fn BorrowScan.expand_def(mut scan: BorrowScan, s: std.meta.Schema, def_id: u64, nt: u64) -> BorrowStatus {
+    if s.defs[def_id].generic_path.len() > 0 {
+        let st = scan.push_masked_args(s, def_id, s.defs[def_id].type_args, nt)
+        if !(st is .Clean) { return st }
+    }
+    if push_shape_tys(s.defs[def_id].shape, nt, mut scan.seen_tys, mut scan.work) { .Missing } else { .Clean }
+}
+
+priv fn BorrowScan.step(mut scan: BorrowScan, s: std.meta.Schema, id: u64, nt: u64) -> BorrowStatus {
+    let oob = match s.types[id] {
+        .View | .Mut | .Slice | .Closure | .ClosureFrom => return .Borrowed,
+        .Other => return .Unreflected,
+        .Array { elem, .. } | .Buf { elem } => dispatch_push_ty(elem.id, nt, mut scan.seen_tys, mut scan.work),
+        .Tuple { items } => dispatch_push_tys(items, nt, mut scan.seen_tys, mut scan.work),
+        .Named { def, args } => {
+            let st = scan.push_masked_args(s, def.id, args, nt)
+            if !(st is .Clean) { return st }
+            // Skip `s.target`'s body so recursive fields are not blamed for a sibling borrowed field.
+            if def.id != s.target.id {
+                let _ = dispatch_push_ty(def.id, s.defs.len(), mut scan.seen_defs, mut scan.pending_defs)
+            }
+            return .Clean
+        },
+        .Variant { target, variant } => {
+            if target.id < s.defs.len() && s.defs[target.id].shape is .Enum { variants, .. } {
+                for i in 0..variants.len() {
+                    if variants[i].name == variant {
+                        break push_field_tys(variants[i].fields, nt, mut scan.seen_tys, mut scan.work)
+                    }
+                } else { false }
+            } else { false }
+        },
+        // `fn(...) -> ...` is a capture-free code pointer; `Param` stays allowed for generic targets.
+        .Unit | .Bool | .Scalar | .Str | .Simd | .Fn | .Param
+        | .Any | .Text | .SelfType | .Emitted => false,
+    }
+    if oob { .Missing } else { .Clean }
+}
+
+priv fn BorrowScan.check_ty(mut scan: BorrowScan, s: std.meta.Schema, ty: std.meta.Ty) -> BorrowStatus {
+    let nt = s.types.len()
+    if ty.id >= nt { return .Missing }
+    if ty.id < scan.seen_tys.len() && scan.seen_tys.get(ty.id) != 0 { return .Clean }
+    // Step `ty` directly so leaf fields never allocate `seen_tys`.
+    let first = scan.step(s, ty.id, nt)
+    if !(first is .Clean) { return first }
+    if ty.id < scan.seen_tys.len() { scan.seen_tys.set(ty.id, 1) }
+    loop {
+        // Drain queued type nodes (including applied arguments) before expanding nominal bodies.
+        while scan.work.len() > 0 {
+            let st = scan.step(s, scan.work.pop(), nt)
+            if !(st is .Clean) { return st }
+        }
+        if scan.pending_defs.len() == 0 { break }
+        let st = scan.expand_def(s, scan.pending_defs.pop(), nt)
+        if !(st is .Clean) { return st }
+    }
+    .Clean
+}
+
+priv fn BorrowScan.check_field(mut scan: BorrowScan, s: std.meta.Schema, f: std.meta.Field) fails { std.meta.Refused } {
+    let status = scan.check_representable(s, f.ty)
+    if status is .Clean { status = scan.check_ty(s, f.ty) }
+    if status is .Clean && f.refined is .Some(r) { status = scan.check_ty(s, r.base) }
+    match status {
+        .Clean => (),
+        .Borrowed => fail std.meta.Refused {
+            field: f.name.clone(),
+            reason: "SoA does not support borrowed fields (such as `view T` or `[T]`, directly or nested); store an owned type like `T` or `Vec<T>` instead",
+        },
+        .Unreflected => fail std.meta.Refused {
+            field: f.name.clone(),
+            reason: "SoA does not support field types not reflected in the schema (such as variant types)",
+        },
+        .Missing => fail std.meta.Refused {
+            field: f.name.clone(),
+            reason: "SoA field type is missing from the schema",
+        },
+    }
+}
+
 priv fn validate_target(s: std.meta.Schema) -> (str, std.Vec<std.meta.Field>) fails { std.meta.Refused } {
     let info: std.meta.DefInfo = std.meta.def_info(s, s.target);
     if info.name.len == 0u64 {
@@ -759,6 +1095,7 @@ priv fn validate_target(s: std.meta.Schema) -> (str, std.Vec<std.meta.Field>) fa
         fail std.meta.Refused { field: "", reason: "SoA requires a struct with at least one field" }
     }
     let lay: std.meta.Layout = std.meta.layout(s, s.target);
+    let scan = BorrowScan {}
     for i: u64 in 0..n {
         let f: std.meta.Field = fields[i];
         if i < lay.fields.len() && lay.fields[i] != 0u32 {
@@ -767,6 +1104,7 @@ priv fn validate_target(s: std.meta.Schema) -> (str, std.Vec<std.meta.Field>) fa
                 reason: "SoA does not support fields with @align",
             }
         }
+        scan.check_field(s, f)?
     }
     (info.name, fields)
 }
