@@ -121,8 +121,8 @@ EOF
     '"pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan"' \
     '"pkg/ui/web", "pkg/audio", "pkg/audio/sfx", "pkg/preview"' >workspace.blood
   blood load --stage-only .
-  blood --frozen check pkg/preview/Ui.blood pkg/preview/BeatSound.blood pkg/preview/frame.blood
-  blood --frozen build preview --cdylib --target wasm32-unknown-unknown -o beat.wasm
+  blood --read-only-store check pkg/preview/Ui.blood pkg/preview/BeatSound.blood pkg/preview/frame.blood
+  blood --read-only-store build preview --cdylib --target wasm32-unknown-unknown -o beat.wasm
 )
 cp "$stage/beat.wasm" ./wasm-bin/beat-ui.wasm
 ```
