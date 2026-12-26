@@ -21,10 +21,10 @@ class FakeContext {
   }
   createGain() { return {gain: {value: 1}, connect: (n: unknown) => n, disconnect() {}} }
   createBufferSource() {
-    let gain = 1
+    let node: {gain: {value: number}} | null = null
     const source = {buffer: null as {data: Float32Array, rate: number} | null, onended: null, disconnect() {},
-      connect: (n: {gain?: {value: number}}) => { if (n.gain) gain = n.gain.value; return n },
-      start: () => played.push({data: source.buffer!.data, rate: source.buffer!.rate, gain})}
+      connect: (n: {gain?: {value: number}}) => { if (n.gain) node = n as {gain: {value: number}}; return n },
+      start: () => played.push({data: source.buffer!.data, rate: source.buffer!.rate, gain: node ? node.gain.value : 1})}
     return source
   }
 }
@@ -54,6 +54,7 @@ afterAll(() => {
 
 // Each cue ignores repeats within 16 ms (of the clock's start, too), and the click window is 60 ms.
 const after = (ms: number) => Bun.sleepSync(ms)
+const live = () => (sfx.sfxContext(), FakeContext.live)
 const press = (kind: string) => { const n = played.length; sfx.playSfx(kind); return played.slice(n) }
 const lowShare = (x: Float32Array, rate: number, below: number) => {
   // Parseval over an n-point DFT: the share of energy in the bins under `below` Hz.
@@ -70,11 +71,13 @@ const lowShare = (x: Float32Array, rate: number, below: number) => {
 
 test("each plain cue plays a quiet, short paper press with no sub, and never fetches the wasm voice", () => {
   after(20)
-  const want = {tab: [-22, 20], tick: [-22, 20], star: [-23, 20], copy: [-21, 70], drop: [-21.5, 44]} as const
+  // Quick plain presses in a row get quieter: the third is about 0.83 of the first.
+  const want = {tab: [-22, 20, 1], tick: [-22, 20, 0.96], star: [-23, 20, 0.83], copy: [-21, 70, 1], drop: [-21.5, 44, 1]} as const
   const heard: Record<string, Float32Array> = {}
-  for (const [kind, [peakDb, ms]] of Object.entries(want)) {
+  for (const [kind, [peakDb, ms, gain]] of Object.entries(want)) {
     const out = press(kind)
     expect(out.length).toBe(1)
+    expect(out[0]!.gain).toBeCloseTo(gain, 1)
     const {data, rate} = out[0]!
     heard[kind] = data
     expect(rate).toBe(48000)
@@ -100,11 +103,15 @@ test("a hushed or faded groove step stays silent and still counts as the gesture
   sfx.setTabSfxGain(0)
   expect(press("tick")).toEqual([])
   expect(press("star")).toEqual([])
+  sfx.setTabSfxGain(0.5)
+  const faded = press("tab")[0]!.gain
+  expect(faded).toBeGreaterThan(0.1)
+  expect(faded).toBeLessThan(0.5)
   sfx.setTabSfxGain(1)
 })
 
 test("a press waiting on a suspended context plays once it resumes, unless the reader mutes or it goes stale", async () => {
-  const ac = FakeContext.live
+  const ac = live()
   const settle = async () => { release!(); await Promise.resolve(); await Promise.resolve() }
   const suspend = () => { ac.state = "suspended"; ac.hold = true; after(20); return played.length }
 
@@ -131,9 +138,10 @@ test("a press waiting on a suspended context plays once it resumes, unless the r
 })
 
 test("only the voices outside the paper press reach for the wasm file", () => {
-  const ac = FakeContext.live
+  const ac = live()
   ac.state = "running"; ac.hold = false
   after(20)
+  expect(press("pop")).toEqual([])
   expect(press("grow")).toEqual([])
   expect(fetched).toEqual(["/wasm/blood_sfx.wasm"])
 })
