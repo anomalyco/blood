@@ -617,6 +617,11 @@ fi
 if [ "$compile" = 1 ]; then
   exec "$real" --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" "$@"
 fi
+# Emit a deterministic NT_GNU_BUILD_ID on executables (overriding -Wl,--build-id=none) so
+# compiler image identity survives patchelf and strip without breaking B2 == B3 determinism.
+if [ "$shared" = 0 ]; then
+  set -- "$@" -Wl,--build-id=sha1
+fi
 if [ "${BLOOD_RELEASE_USE_LLD:-0}" = 1 ]; then
   n=$#; i=0
   while [ $i -lt $n ]; do
@@ -925,6 +930,13 @@ if ! "$strip_cmd" --strip-all "$stage/blood" > "$work/logs/strip.log" 2>&1; then
     cat "$work/logs/strip.log" >&2
     die "strip failed on the built compiler"
 fi
+if ! readelf -n "$stage/blood" > "$work/logs/blood-notes.log" 2>&1; then
+    cat "$work/logs/blood-notes.log" >&2
+    die "readelf -n failed on stripped compiler"
+fi
+build_id=$(awk '/Build ID:/ { print $3; exit }' "$work/logs/blood-notes.log")
+[ -n "$build_id" ] || die "stripped compiler is missing NT_GNU_BUILD_ID"
+printf '  build-id   %s\n' "$build_id"
 blood_bytes=$(wc -c < "$stage/blood" | tr -d ' ')
 readelf -SW "$stage/blood" > "$work/tmp/blood.sects" 2>/dev/null || :
 blood_text_hex=$(awk '{ for (i = 1; i <= NF; i++) if ($i == ".text") { print $(i + 4); exit } }' "$work/tmp/blood.sects")
