@@ -289,9 +289,11 @@ version_file=$root/compiler/ir/version.blood
 for f in compiler/ir/version.blood apps/bdev/package.blood pkg/binfmt/package.blood pkg/tar/package.blood tools/check-release-tarball.sh tools/smoke-linux-compiler-release.sh tools/linux-glibc228-compat.c; do
     [ -f "$root/$f" ] || die "missing $f"
 done
-for f in tools/bootstrap-members.txt tools/stage-bootstrap-ws.sh tools/stage-compiler-share.sh; do
+for f in tools/bootstrap-members.txt tools/stage-bootstrap-ws.sh tools/stage-compiler-share.sh tools/release-tarball-lib.sh; do
     [ -f "$root/$f" ] || die "missing $f"
 done
+rt_prog=build-linux-compiler-release
+. "$root/tools/release-tarball-lib.sh"
 
 version_part() { # MAJOR|MINOR|PATCH
     awk -v part="$1" '
@@ -428,19 +430,7 @@ use_lld=0
 lld=
 if [ "$release_lto" = thin ] || [ "$cross" = 1 ]; then
     use_lld=1
-    if command -v "ld.lld-$clang_major" >/dev/null 2>&1; then
-        lld=$(command -v "ld.lld-$clang_major")
-    elif command -v ld.lld >/dev/null 2>&1; then
-        lld=$(command -v ld.lld)
-    else
-        need ld.lld "install lld"
-    fi
-    case $lld in
-        /*) ;;
-        *) lld=$(CDPATH='' cd "$(dirname "$lld")" && pwd)/$(basename "$lld") ;;
-    esac
-    [ -x "$lld" ] || die "ld.lld is not executable: $lld"
-    lld_version=$("$lld" --version 2>/dev/null | head -n 1 || true)
+    rt_resolve_lld "$clang" "$clang_major"
 else
     need ld.bfd "install GNU binutils"
 fi
@@ -511,35 +501,7 @@ fi
 isa_obj=
 isa_lds=
 if [ "$use_lld" = 1 ] && [ "$cross" = 0 ]; then
-    # ld.lld ignores -z x86-64-v3 and drops GNU_PROPERTY_X86_ISA_1_NEEDED from input
-    # .note.gnu.property sections. Place the note in a custom input section and map it into the
-    # output .note.gnu.property via INSERT AFTER so ld.lld emits both PT_GNU_PROPERTY and PT_NOTE.
-    isa_src=$work/cc/isa-x86-64-v3.S
-    isa_obj=$work/cc/isa-x86-64-v3.o
-    isa_lds=$work/cc/isa-x86-64-v3.lds
-    cat > "$isa_src" <<'ISA_ASM' || die "cannot write x86-64-v3 property note assembly"
-.section .note.blood.isa,"a",@note
-.p2align 3
-.long 4          /* n_namesz: "GNU\0" */
-.long 16         /* n_descsz: one 8-byte-padded GNU property */
-.long 5          /* NT_GNU_PROPERTY_TYPE_0 */
-.asciz "GNU"
-.long 0xc0008002 /* GNU_PROPERTY_X86_ISA_1_NEEDED */
-.long 4          /* pr_datasz */
-.long 0x4        /* GNU_PROPERTY_X86_ISA_1_V3 */
-.long 0          /* 8-byte alignment padding */
-.section .note.GNU-stack,"",@progbits
-ISA_ASM
-    if ! "$clang" --target=x86_64-unknown-linux-gnu -c "$isa_src" -o "$isa_obj" \
-        > "$work/logs/isa-note-build.log" 2>&1; then
-        cat "$work/logs/isa-note-build.log" >&2
-        die "cannot assemble x86-64-v3 GNU property note"
-    fi
-    cat > "$isa_lds" <<'ISA_LDS' || die "cannot write x86-64-v3 property note linker script"
-SECTIONS {
-  .note.gnu.property : ALIGN(8) { KEEP(*(.note.blood.isa)) }
-} INSERT AFTER .note.ABI-tag;
-ISA_LDS
+    rt_build_x86_64_v3_isa_note "$clang" "$work/cc" "$work/logs/isa-note-build.log"
 fi
 
 export BLOOD_RELEASE_CLANG=$clang BLOOD_RELEASE_SYSROOT=$sysroot BLOOD_RELEASE_COMPAT=$compat_obj
@@ -661,6 +623,10 @@ exec "$real" --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" -fuse-ld=bfd \
   "$@" -Wl,-z,nopack-relative-relocs "$compat" -ldl -lpthread
 WRAPPER
 chmod 0755 "$wrapper"
+if [ "$use_lld" = 1 ]; then
+    # Expose the pinned ld.lld beside $work/cc/clang so Blood's sibling probe and link proof see it.
+    ln -s "$lld" "$work/cc/ld.lld" || die "cannot symlink $work/cc/ld.lld"
+fi
 
 unset BLOOD_QUERY_V2 B2_QUERY_V2 BLOOD_DB BLOOD_LTO BLOOD_NO_LTO BLOOD_RELEASE_CC BLOOD_CPU B2_CPU B2_NO_RELR BLOOD_STD_STORE B2_STD_STORE BLOOD_OBJ_CACHE B2_CC BLOOD_CC BLOOD_DEV_CC BLOOD_JOBS B2_JOBS 2>/dev/null || true
 unset BLOOD_PGO_GENERATE BLOOD_PGO_USE BLOOD_DIRECT_LD BLOOD_NO_RELR LLVM_PROFILE_FILE 2>/dev/null || true
