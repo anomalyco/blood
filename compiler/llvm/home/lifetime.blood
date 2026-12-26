@@ -92,13 +92,25 @@ priv fn call_ret_abi(m: BirModule, mut memo: AbiMemo, callee: u32) -> Option<Ret
     .Some(callee_abi(m, mut memo, callee, m.functions[row].function).ret)
 }
 
-/// Like [[local_init_op]], also allowing direct Blood calls whose result returns in
-/// registers (`Scalar` or `Coerced`) and is stored locally into `%areg_dst` without
-/// passing its address as `sret`.
-priv fn reg_init_non_sret(m: BirModule, mut memo: AbiMemo, op: BirOp) -> bool {
-    if local_init_op(op) { return true }
-    if op is .Call { callee, .. } {
-        return call_ret_abi(m, mut memo, callee) is .Some(ret) && !(ret is .Sret { .. })
+@derive(Copy)
+priv enum SretInit { Deny, Allow }
+
+@derive(Copy)
+priv enum MoveArgPolicy { Deny, Allow }
+
+/// Whether `op` initializes its destination register cell without letting a pointer to
+/// that cell outlive `op`: a local init (with [[plain_init_own]]), a direct Blood call
+/// returning in registers (`Scalar` or `Coerced`), or (when `sret` is `.Allow`, i.e.
+/// `ownership_full`, and `ty` is not `@interior_mut`) a direct Blood `sret` call (caller-
+/// owned return storage; `CCall` and `CallFn` are excluded).
+priv fn reg_init_ok(m: BirModule, mut memo: AbiMemo, op: BirOp, own: Option<OwnershipOp>, ty: u32, sret: SretInit) -> bool {
+    if local_init_op(op) { return plain_init_own(own) }
+    if own is .None && op is .Call { callee, .. } {
+        return match call_ret_abi(m, mut memo, callee) {
+            .Some(.Scalar { .. }) | .Some(.Coerced) => true
+            .Some(.Sret { .. }) => sret is .Allow && !interior_mut(m, mut memo, ty)
+            .None => false
+        }
     }
     false
 }
@@ -150,20 +162,22 @@ priv fn call_reg_nocapture(m: BirModule, mut memo: AbiMemo, callee: u32, args: V
 /// Whether passing a caller-owned `ScratchAlloca` register by value at argument `i`
 /// of direct Blood `callee` cannot leave the caller's cell dereferenceable after
 /// the call returns. `Scalar` and `Coerced` load the value out of `%areg_r` before
-/// the call (`render_by_value_arg`), never passing its address. When `allow_move`
-/// holds (`ownership_full`), a `Move` `AggregateByMovePtr` with `PtrAlias.NoAlias`
-/// transfers ownership to the callee's `ParamSink` slot (`LoanSource.MoveParamStorage`),
-/// so the callee may move handles loaded from the cell without keeping the cell's own
-/// storage alive past return; LLVM `nocapture` stays off the signature so
-/// non-dereferenced address-to-int conversions remain valid.
-priv fn call_arg_cell_local(abi: FnAbi, callee_fn: BirFunction, i: u64, conv: ParamConvention, allow_move: bool) -> bool {
+/// the call (`render_by_value_arg`), never passing its address. When `move_policy` is
+/// `.Allow` (`ownership_full`), a `Move` `AggregateByMovePtr` with `PtrAlias.NoAlias`
+/// transfers ownership to the callee's `ParamSink` slot (`LoanSource.MoveParamStorage`,
+/// rejected on escape by `compiler/own/check/refills.blood` and pinned by
+/// `compiler/own/param_storage_escape_tests.blood`), so the callee may move handles
+/// loaded from the cell without keeping the cell's own storage alive past return; LLVM
+/// `nocapture` stays off the signature so non-dereferenced address-to-int conversions
+/// remain valid.
+priv fn call_arg_cell_local(abi: FnAbi, callee_fn: BirFunction, i: u64, conv: ParamConvention, move_policy: MoveArgPolicy) -> bool {
     if escape_at(abi, i) is PtrEscape.Cannot { return true }
     if i >= abi.params.len() { return false }
     match abi.params[i] {
         .Scalar { .. } | .Coerced => true
         .AggregateByMovePtr { alias: .NoAlias, .. } =>
-            allow_move && conv is .Move && i < callee_fn.params.len() && callee_fn.params[i].convention is .Move
-        _ => false
+            move_policy is .Allow && conv is .Move && i < callee_fn.params.len() && callee_fn.params[i].convention is .Move
+        .AggregateByMovePtr { alias: .Shared, .. } | .UnpackedSlice { .. } | .RefPtr { .. } => false
     }
 }
 
@@ -197,6 +211,8 @@ priv fn scratch_call_windows(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec
     let f = c.f
     let nr = homes.regs.len()
     let rwin = Vec.filled(nr, RegWindow.Skip)
+    let sret_init = if own_full { SretInit.Allow } else { SretInit.Deny }
+    let move_policy = if own_full { MoveArgPolicy.Allow } else { MoveArgPolicy.Deny }
     let cands: Vec<u64> = []
     let call_sites: Vec<u64> = []
     for r in 0..nr {
@@ -208,9 +224,8 @@ priv fn scratch_call_windows(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec
         if !reg_unborrowed_no_zero(c, r) || lf.val_escaped.get(r) { continue }
         let .One { site: k1 } = lf.defs[r] else { continue }
         let .One { site: k2 } = lf.uses[r] else { continue }
-        if !reg_init_non_sret(m, mut memo, ops[k1]) { continue }
         let b1 = lf.blk.get(k1); let b2 = lf.blk.get(k2)
-        if !plain_init_own(f.blocks[b1].insts[k1 - lf.start.get(b1)].ownership) { continue }
+        if !reg_init_ok(m, mut memo, ops[k1], f.blocks[b1].insts[k1 - lf.start.get(b1)].ownership, ty, sret_init) { continue }
         let ch = lf.chains.head.get(b1)
         if lf.chains.head.get(b2) != ch { continue }
         let o1 = chain_ord(lf.chains, lf.start, b1, k1)
@@ -241,7 +256,7 @@ priv fn scratch_call_windows(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec
                 .ByValue { reg, convention } => {
                     let ru = reg.to_u64()
                     if ru >= nr || !(rwin[ru] is .Local { last_k, .. } && last_k == k2) { continue }
-                    if call_arg_cell_local(abi, m.functions[row].function, i, convention, own_full) {
+                    if call_arg_cell_local(abi, m.functions[row].function, i, convention, move_policy) {
                         matched.set(ru, true)
                     } else {
                         rwin[ru] = .Skip
@@ -414,7 +429,8 @@ priv fn sret_note_call_args(
     for i in first_val..args.len() {
         let .ByValue { reg, convention } = args[i] else { continue }
         let .Some(cu) = sret_active_cand(cands, cand_of, reg) else { continue }
-        if call_arg_cell_local(abi, m.functions[row].function, i, convention, false) {
+        // Caller `push_scratch_sret_marks` runs only when `ownership_full` holds.
+        if call_arg_cell_local(abi, m.functions[row].function, i, convention, .Allow) {
             sret_note_touch(mut cands[cu], b, k)
         } else {
             cands[cu].state = .Rejected
@@ -440,7 +456,7 @@ priv fn push_scratch_sret_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: 
         let ty = f.reg_types[r]
         if !uses_reg_cell(m, mut memo, ty) || !is_aggregate_ty(m, mut memo, ty)
             || interior_mut(m, mut memo, ty) { continue }
-        if !reg_unborrowed_no_zero(c, r) || lf.val_escaped.get(r) || lf.move_args.get(r) { continue }
+        if !reg_unborrowed_no_zero(c, r) || lf.val_escaped.get(r) { continue }
         let .One { site: k_def } = lf.defs[r] else { continue }
         let b_def = lf.blk.get(k_def)
         if !(f.blocks[b_def].insts[k_def - lf.start.get(b_def)].ownership is .None) { continue }
@@ -533,8 +549,8 @@ priv fn push_scratch_sret_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: 
 /// arguments, and locally unwrapped `ScratchAlloca` `sret` results). A join or a
 /// borrowed register can access a slot outside its explicit BIR uses. H2 (`DestPlace`)
 /// and H6 (`DestField`) write into their root's alloca before the consuming
-/// instruction: start at the earliest non-`sret` definition (local init for H2,
-/// also register-returned direct calls for H6), and skip the root on `sret` defs.
+/// instruction: start at the earliest qualifying definition (local init or direct
+/// Blood call, including `sret` when `ownership_full` and not `@interior_mut`).
 priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp>, homes: FrameHomes, lf: LifetimeFacts, mut windows: Vec<SlotWindow>) -> Vec<LifetimeMark> {
     let f = c.f
     let nr = homes.regs.len()
@@ -545,6 +561,7 @@ priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp
         if h is .Join { root } { windows[root.to_u64()] = .Skip }
     }
     let own_full = ownership_full(c)
+    let sret_init = if own_full { SretInit.Allow } else { SretInit.Deny }
     let rwin = scratch_call_windows(m, mut memo, c, ops, homes, lf, own_full)
     let sret_blocked = std.buf.filled<bool>(nr, false)
     for r in 0..nr {
@@ -587,7 +604,12 @@ priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp
                 let .One { site: k } = lf.defs[r] else { return [] }
                 let b = lf.blk.get(k)
                 let ord = chain_ord(lf.chains, lf.start, b, k)
-                if elide_def || !local_init_op(ops[k]) || lf.chains.head.get(b) != chain {
+                let iown = f.blocks[b].insts[k - lf.start.get(b)].ownership
+                let init_ok = local_init_op(ops[k])
+                    || (reg_unborrowed_no_zero(c, r) && !lf.val_escaped.get(r) && !lf.move_args.get(r)
+                        && !interior_mut(m, mut memo, f.slots[s].ty)
+                        && reg_init_ok(m, mut memo, ops[k], iown, f.reg_types[r], sret_init))
+                if elide_def || !init_ok || lf.chains.head.get(b) != chain {
                     windows[s] = .Skip
                 } else if ord < first_ord {
                     windows[s] = .Local { chain, first_ord: ord, first_k: k, first_is_write, last_ord, last_k }
@@ -606,8 +628,10 @@ priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp
                 let b = lf.blk.get(site)
                 let own_ok = !owns_buf(m, f.reg_types[r], mut memo)
                     || (own_full && homes.regs[ru] is .ScratchAlloca && reg_unborrowed_no_zero(c, r) && !(lf.uses[r] is .Many))
-                let ok = reg_init_non_sret(m, mut memo, ops[site]) && !lf.val_escaped.get(r) && !lf.move_args.get(r)
-                    && own_ok && plain_init_own(f.blocks[b].insts[site - lf.start.get(b)].ownership)
+                let iown = f.blocks[b].insts[site - lf.start.get(b)].ownership
+                let ok = reg_init_ok(m, mut memo, ops[site], iown, f.reg_types[r], sret_init)
+                    && (local_init_op(ops[site]) || reg_unborrowed_no_zero(c, r))
+                    && !lf.val_escaped.get(r) && !lf.move_args.get(r) && own_ok
                 (ok, b, site, chain_ord(lf.chains, lf.start, b, site))
             }
             _ => (false, 0, 0, 0)
@@ -651,6 +675,7 @@ priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp
     }
     for r in 0..nr {
         let .Local { first_k, last_k, bytes, .. } = rwin[r] else { continue }
+        sret_blocked.set(r, true)
         marks.push(LifetimeMark { inst: first_k, edge: .Start, target: .Reg { id: r.to_u32() }, bytes })
         marks.push(LifetimeMark { inst: last_k, edge: .End, target: .Reg { id: r.to_u32() }, bytes })
     }
