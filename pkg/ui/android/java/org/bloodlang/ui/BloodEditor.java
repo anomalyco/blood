@@ -142,6 +142,7 @@ final class BloodEditor extends EditText {
         setVisibility(GONE);
         setOnEditorActionListener((v, code, event) -> {
             if (holdIme) return true;
+            if (kind == 1 && event != null && event.isShiftPressed() && !event.isCtrlPressed()) return false;
             if (action == 3 && (event == null || !event.isCtrlPressed())) return false;
             if (event == null || event.getAction() == KeyEvent.ACTION_DOWN) submit();
             return true;
@@ -809,7 +810,8 @@ final class BloodEditor extends EditText {
     @Override public boolean onKeyDown(int code, KeyEvent event) {
         if (code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER) {
             if (holdIme) return true;
-            if (action != 3 || event.isCtrlPressed()) {
+            boolean shiftNewline = kind == 1 && event.isShiftPressed() && !event.isCtrlPressed();
+            if (!shiftNewline && (action != 3 || event.isCtrlPressed())) {
                 if (event.getRepeatCount() == 0) submit();
                 return true;
             }
