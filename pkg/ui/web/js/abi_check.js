@@ -294,11 +294,17 @@ export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(imp
   for (const m of wgsl.matchAll(/@group\(0\)\s*@binding\((\d+)\)\s*var(?:<[^>]+>)?\s+(\w+)\s*:/g)) {
     bindings.set(m[2], Number(m[1]))
   }
-  for (const [k, name] of [
+  const group0Bindings = [
     ['uniforms', 'u'], ['quads', 'quads'], ['glyphs', 'glyphs'], ['clips', 'clips'],
     ['strokes', 'strokes'], ['images', 'images'], ['atlas', 'atlas'],
-    ['atlasSamp', 'atlas_samp'], ['triangles', 'triangles'],
-  ]) assert.equal(abi.BINDING[k], bindings.get(name), `WGSL binding @group(0) ${name} drift`)
+    ['atlasSamp', 'atlas_samp'], ['triangles', 'triangles'], ['targetPx', 'target_px'],
+  ]
+  for (const [k, name] of group0Bindings) {
+    assert.equal(abi.BINDING[k], bindings.get(name), `WGSL binding @group(0) ${name} drift`)
+  }
+  assert.equal(bindings.size, group0Bindings.length, 'WGSL @group(0) binding count drift')
+  assert.equal(abi.STRIDE.targetPx, 8, 'target_px uniform byte size drift')
+  assert.match(wgsl, /@group\(0\)\s*@binding\(9\)\s*var<uniform>\s+target_px\s*:\s*vec2<f32>;/, 'target_px WGSL type drift')
 
   // Verify decodeWakeup collapses flags into a single legal state (Quit wins over Now, Now over At).
   assert.deepEqual(abi.decodeWakeup(0, 0n), { kind: 'idle' })
