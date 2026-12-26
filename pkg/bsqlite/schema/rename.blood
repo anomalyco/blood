@@ -101,14 +101,161 @@ priv fn table_uses(schema: Schema, table: TableId) -> Vec<BoundUse> fails { Erro
     refs
 }
 
+/// Adds reverse edges from every candidate identifier in `sql` to `dst`.
+/// Returns `false` on `TK_BAD` so callers can fail closed.
+priv fn collect_reverse_edges(
+    sql: str, dst: u64, ids: std.SecureMap<str, u64>,
+    mut head: [Option<u64>], mut edges: Vec<(u64, Option<u64>)>,
+) -> bool {
+    let at = 0u64
+    loop {
+        let tok = lex_at(sql, at)
+        if tok.kind == TK_END { return true }
+        if tok.kind == TK_BAD { return false }
+        if is_ident_token(tok) {
+            let key = admit_fold_name(span_text(sql, tok))
+            if ids.get_cloned_str(key) is .Some(src) && src != dst {
+                // Each `dst` is scanned in one pass, so `head[src]` deduplicates `(src, dst)`.
+                let dup = head[src] is .Some(prev) && edges[prev].0 == dst
+                if !dup {
+                    let edge_id = edges.len()
+                    edges.push((dst, head[src]))
+                    head[src] = .Some(edge_id)
+                }
+            }
+        }
+        at = tok_after(tok)
+    }
+}
+
+/// Whether `sql` contains an identifier token in `names` (ASCII-folded keys).
+/// Fails closed on `TK_BAD` so a malformed fragment never bypasses the guard.
+/// String literals (`TK_STR`) are ignored because `bsqlite` accepts them only
+/// as aliases inside DML and `SELECT`, not as table or view references.
+priv fn sql_mentions_any(sql: str, names: std.SecureMap<str, ()>) -> bool {
+    let at = 0u64
+    loop {
+        let tok = lex_at(sql, at)
+        if tok.kind == TK_END { return false }
+        if tok.kind == TK_BAD { return true }
+        if is_ident_token(tok) && names.contains_str(admit_fold_name(span_text(sql, tok))) {
+            return true
+        }
+        at = tok_after(tok)
+    }
+}
+
+/// Conservative lexical closure of `table` through views and external-content
+/// FTS5 tables (stored SQL dependencies only, not runtime FK cascade actions).
+/// Indexes reverse edges in one pass and walks a BFS queue so reverse-ordered
+/// view chains stay linear in total schema SQL size.
+priv fn dependent_object_names(schema: Schema, table: str) -> std.SecureMap<str, ()> {
+    let affected = std.SecureMap.with_key<str, ()>(schema.hash_key)
+    let root = admit_fold_name(table)
+    affected.insert(root.clone(), ())
+    let n_views = schema.views.len()
+    let n_fts = schema.fts.len()
+    if n_views == 0 && n_fts == 0 { return affected }
+    let total = 1 + n_views + n_fts
+    let ids = std.SecureMap.with_key_and_capacity<str, u64>(schema.hash_key, total)
+    let folded: Vec<str> = Vec.with_capacity(total)
+    ids.insert(root.clone(), 0)
+    folded.push(move root)
+    for i in 0..n_views {
+        let key = admit_fold_name(schema.views[i].name)
+        if !ids.contains_str(key) { ids.insert(key.clone(), 1 + i) }
+        folded.push(move key)
+    }
+    for i in 0..n_fts {
+        let key = admit_fold_name(schema.fts[i].name)
+        if !ids.contains_str(key) { ids.insert(key.clone(), 1 + n_views + i) }
+        folded.push(move key)
+    }
+    let head: Vec<Option<u64>> = Vec.filled(total, Option<u64>.None)
+    let edges: Vec<(u64, Option<u64>)> = []
+    let visited: Vec<bool> = Vec.filled(total, false)
+    let queue: Vec<u64> = [0]
+    visited[0] = true
+    for i in 0..n_views {
+        let dst = 1 + i
+        let v = schema.views[i]
+        let ok = if v.sql.len() != 0 {
+            collect_reverse_edges(v.sql, dst, ids, mut head, mut edges)
+        } else {
+            collect_reverse_edges(v.definition, dst, ids, mut head, mut edges)
+        }
+        if !ok && !visited[dst] {
+            visited[dst] = true
+            queue.push(dst)
+        }
+    }
+    for i in 0..n_fts {
+        if schema.fts[i].content is .External(base) {
+            if ids.get_cloned_str(admit_fold_name(base)) is .Some(src) {
+                let dst = 1 + n_views + i
+                if src != dst {
+                    let edge_id = edges.len()
+                    edges.push((dst, head[src]))
+                    head[src] = .Some(edge_id)
+                }
+            }
+        }
+    }
+    let cursor = 0u64
+    while cursor < queue.len() {
+        let src = queue[cursor]
+        cursor += 1
+        if src != 0 { affected.insert(folded[src].clone(), ()) }
+        let cur = head[src]
+        while cur is .Some(edge_id) {
+            let (dst, prev) = edges[edge_id]
+            if !visited[dst] {
+                visited[dst] = true
+                queue.push(dst)
+            }
+            cur = prev
+        }
+    }
+    affected
+}
+
+/// Whether `rule` is attached to or lexically mentions any object in `names`.
+priv fn trigger_mentions_any(rule: TriggerRule, names: std.SecureMap<str, ()>) -> bool {
+    if names.contains_str(admit_fold_name(rule.owner)) { return true }
+    if sql_mentions_any(rule.guard, names) { return true }
+    for stmt in rule.body {
+        if sql_mentions_any(stmt, names) { return true }
+    }
+    false
+}
+
+/// Whether any stored trigger has a possible stored-SQL dependency on `table`,
+/// directly or through a view or external-content FTS5 table.
+priv fn triggers_may_reference(cat: Catalog, table: str) -> bool {
+    let .Some(objects) = cat.objects else { return true }
+    if objects.triggers.len() == 0 { return false }
+    let names = dependent_object_names(cat.schema, table)
+    for rule in objects.triggers {
+        if trigger_mentions_any(rule, names) { return true }
+    }
+    false
+}
+
 /// Write definitions have already passed admission; the additional spans
 /// are only needed by a dependency edit. View uses were bound by describe.
-priv fn resolve_objects(cat: Catalog, rows: [SchemaLine]) -> SqlObjects fails { Error } {
+priv fn resolve_objects(
+    cat: Catalog, rows: [SchemaLine], target_table: TableId, part: RefPart,
+) -> SqlObjects fails { Error } {
     let .Some(input) = cat.objects else { fail Error.Corrupt }
     if input.order.len() != rows.len { fail Error.Corrupt }
     if input.state is .Deferred && cat.schema.views.len() > 0 { fail Error.Usage }
     let ids = table_ids(input)?
     let objects = SqlObjects { triggers: input.triggers.clone(), references: input.references.clone(), order: input.order.clone(), names: input.names.clone(), joins: input.joins.clone(), state: input.state }
+    let affected = if part is .Column && input.triggers.len() != 0 {
+        dependent_object_names(cat.schema, cat.schema.tables[target_table.raw].name)
+    } else {
+        std.SecureMap.with_key<str, ()>(cat.schema.hash_key)
+    }
     for i in 0..rows.len {
         let entry = input.order[i]
         if entry.id != rows[i].id { fail Error.Corrupt }
@@ -116,8 +263,14 @@ priv fn resolve_objects(cat: Catalog, rows: [SchemaLine]) -> SqlObjects fails { 
             .Table(table) => table_uses(cat.schema, table)?,
             .Index(index) => index_uses(cat.schema, cat.schema.indexes[index.raw])?,
             // Trigger bodies need a pager-backed bind pass to track token spans;
-            // fail closed instead of emitting a delta with stale trigger SQL.
-            .Trigger => fail Error.Unsupported,
+            // fail closed unless this is a column rename with no trigger SQL match.
+            .Trigger(ti) => {
+                if ti.to_u64() >= input.triggers.len() { fail Error.Corrupt }
+                if part is .Object || trigger_mentions_any(input.triggers[ti], affected) {
+                    fail Error.Unsupported
+                }
+                continue
+            }
             .View | .Virtual => continue,
         }
         bind_uses(mut objects, ids.view_of(), entry.id, refs.view_of())?
@@ -202,7 +355,7 @@ priv fn plan_rename(cat: Catalog, rows: [SchemaLine], table: TableId, part: RefP
             fail Error.Sql { at: 0 }
         }
     } else if shadows_rowid(t, name) { fail Error.Sql { at: 0 } }
-    let objects = resolve_objects(cat, rows)?
+    let objects = resolve_objects(cat, rows, table, part)?
     let ids = table_ids(objects)?
     let target = ids[table.raw]
     let rule = AlterRule { table, dependencies: true, renamed: true, rejected: objects.state is .InvalidView }
