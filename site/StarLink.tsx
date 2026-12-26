@@ -1,5 +1,5 @@
 import {useEffect, useRef, useState} from "react"
-import {BloodNumber, BloodStamp} from "./bloodUi"
+import {BloodNumber} from "./bloodUi"
 import {mountStar} from "./Star"
 import {seed, validCount} from "./stars"
 
@@ -77,6 +77,6 @@ export function StarLink({repo}: {repo: string}) {
       </svg>
     </span>
     Star on GitHub
-    <BloodStamp className="star-count"><BloodNumber n={stars}/></BloodStamp>
+    <span className="star-count"><BloodNumber n={stars}/></span>
   </a>
 }
