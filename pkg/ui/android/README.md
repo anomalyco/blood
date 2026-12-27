@@ -18,7 +18,7 @@ Pure-Blood Android surface driver (`namespace ui.android`; `caps: []`) pairing `
 
 ## Embedding in an Activity
 
-Compile `java/org/bloodlang/ui/*.java` with the app (compile SDK 30+,
+Compile `java/org/bloodlang/ui/*.java` with the app (compile SDK 34+,
 minimum 28). With R8 use `-keep class org.bloodlang.ui.BloodView { native <methods>; }`.
 
 Use the native host manifest below without `bootstrap_android.c`. Add
@@ -51,12 +51,14 @@ Return `surface.requests` after every event. Use `blood_android_snapshot` to
 save app state for activity recreation. Losing the Surface alone keeps the
 same app and images.
 
-BloodView asks Android for the highest refresh rate at the current resolution
-during touch, fling and continuous animation. It clears the request after
-250 ms of rest. Android still applies battery saver and display preferences.
-When only a spinner or other decorative animation is running, call
-`view.setBoostAnimations(false)` on the UI thread. Touch and fling still
-request high refresh. Set it back to `true` for other animations.
+BloodView asks Android for the highest seamless refresh rate during touch,
+scroll, fling, keyboard animation and continuous animation. It clears the
+request after 3 s without input (including a stationary finger) or 750 ms
+after the last active animation or fling. Android still applies battery saver
+and display preferences. When only a spinner or other decorative animation is
+running, call `view.setBoostAnimations(false)` (safe from any thread). Touch,
+scroll, fling and keyboard animations still request high refresh. Set it back
+to `true` for other animations.
 
 The View refreshes the `reduce_motion` argument at attachment and whenever
 the window regains focus. When it is true, use instant transitions.
@@ -95,7 +97,12 @@ For a moving card, use `cmds.animate(ui.key("card"), ui.Prop.Rotation, degrees, 
 Add `Dep { name: "motion", source: .Blood }` to your `package.blood` to reference `motion.SWIFT`
 directly.
 
-The Android Vulkan host caches one rotating subtree per frame (the first nonzero angle in declaration order). Keep its contents in one layer and place it outside scrolling or clipping parents: inherited clips rotate with the card. The card, border, shadow and children rotate together. Taps use the inverse transform. At zero the ordinary path draws directly. Other hosts ignore rotation. If texture allocation fails Android draws the card unrotated.
+The Android Vulkan host caches up to four disjoint offscreen card subtrees per frame (shared with
+stretch, scroll-fade, and group-opacity cards; up to four disjoint nonzero rotations in declaration
+order take priority). Keep each card's contents in one layer and place it outside scrolling or
+clipping parents: inherited clips rotate with the card. The card, border, shadow and children rotate
+together. Taps use the inverse transform. At zero the ordinary path draws directly. Other hosts
+ignore rotation. If texture allocation fails Android draws the card unrotated.
 
 ### Callbacks from other threads
 
@@ -327,8 +334,11 @@ for app changes, including clears. Positions are UTF-8 byte offsets. Replacing
 the model directly can let late composing updates overwrite an app change.
 
 On a tick call `surface.step(model, handle)`, then `surface.overlay(id)` for
-the focused editor, then `surface.show(handle)`. Pass 1 as the editor budget
-to `surface.requests` when overlay returns true. Export
+the focused editor, then `surface.show(handle)`. Pass a non-zero editor budget
+(for example `1`) to `surface.requests` when `overlay` returns `true`, or while
+`Editor.hold_ime` is set (even if `overlay` returns `false`), so
+`REQ_WANTS_KEYBOARD` stays set. Skip `surface.overlay` while `hold_ime` is set
+if a focused field's painted text should remain visible. Export
 `blood_android_editor(handle: u64, mut out: [u8]) -> u64` like the snapshot
 callback, returning `model.entry.write(surface, id, mut out)`. The host
 queries the size first. Return zero if there is no active field.

@@ -301,6 +301,13 @@ extern void ui_metal_test_set_fail_large_glyph_alloc(UiMetal *, bool);
 extern uint32_t ui_metal_test_large_glyph_alloc_attempts(UiMetal *);
 extern void ui_metal_test_set_fail_glyph_stage(UiMetal *, bool);
 extern uint32_t ui_metal_test_glyph_stage_attempts(UiMetal *);
+extern void ui_metal_test_set_force_staged_atlas(UiMetal *, bool);
+extern bool ui_metal_test_uses_direct_atlas(UiMetal *);
+extern uint64_t ui_metal_test_atlas_blit_encoders(UiMetal *);
+extern uint64_t ui_metal_test_atlas_stage_bytes(UiMetal *);
+extern uint32_t ui_metal_test_icon_atlas_size(UiMetal *);
+extern bool ui_metal_test_last_frame_valid(UiMetal *);
+extern uint64_t ui_metal_test_icon_uploads(UiMetal *);
 extern void ui_metal_test_set_fail_color_atlas(UiMetal *, bool);
 extern uint32_t ui_metal_test_color_atlas_attempts(UiMetal *);
 extern void ui_metal_test_set_fail_raster_scratch(UiMetal *, bool);
@@ -1965,13 +1972,22 @@ static bool verify_fractional_scale_clip_seam(void) {
     }
     return ok;
 }
-static bool verify_glyph_atlas_clear(void) {
+static bool expect_direct_atlas_device(void) {
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    return dev && dev.hasUnifiedMemory && [dev supportsFamily:MTLGPUFamilyApple1];
+}
+
+static bool verify_glyph_atlas_clear_mode(bool force_staged) {
     UiMetal *m = ui_metal_create(NULL, 64, 32, 1.0f, true);
     if (!m) return false;
+    if (force_staged) ui_metal_test_set_force_staged_atlas(m, true);
+    bool direct = ui_metal_test_uses_direct_atlas(m);
+    bool want_direct = force_staged ? false : expect_direct_atlas_device();
     uint32_t usage = 0u, storage = 0u;
     bool needs_clear = true;
     uint64_t nz = 1uLL;
-    bool ok = !ui_metal_test_atlas_state(m, &usage, &storage, &needs_clear, &nz);
+    bool ok = (direct == want_direct) &&
+              !ui_metal_test_atlas_state(m, &usage, &storage, &needs_clear, &nz);
 
     TextRun tr;
     memset(&tr, 0, sizeof(tr));
@@ -1979,18 +1995,22 @@ static bool verify_glyph_atlas_clear(void) {
     tr.size_milli = 13u * 64u;
     tr.rgba[0] = tr.rgba[1] = tr.rgba[2] = tr.rgba[3] = 255u;
 
-    // First text frame with no rasterized glyphs still clears the newly created private atlas.
+    // First text frame with no rasterized glyphs still clears the newly created atlas.
     tr.byte_len = 1u;
     ok = ok && ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)" ", 1, NULL, 0, NULL, 0, false, 0) > 0;
-    const uint32_t want_usage = (uint32_t)(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+    const uint32_t want_usage = (uint32_t)(direct
+        ? MTLTextureUsageShaderRead
+        : (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget));
+    const uint32_t want_storage = (uint32_t)(direct ? MTLStorageModeShared : MTLStorageModePrivate);
     ok = ok && ui_metal_test_atlas_state(m, &usage, &storage, &needs_clear, &nz) &&
-         (usage & want_usage) == want_usage &&
-         storage == (uint32_t)MTLStorageModePrivate &&
+         (direct ? (usage == want_usage) : ((usage & want_usage) == want_usage)) &&
+         storage == want_storage &&
          !needs_clear && nz == 0uLL;
 
-    // Populate atlas texels, then trigger an atlas reset via backing-scale change.
-    tr.byte_len = 5u;
-    ok = ok && ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)"Hello", 5, NULL, 0, NULL, 0, false, 0) > 0;
+    // Populate mono and color atlas texels, then trigger an atlas reset via backing-scale change.
+    tr.byte_len = 9u;
+    const uint8_t hello_em[] = "Hello\xF0\x9F\x98\x80";
+    ok = ok && ui_metal_render(m, NULL, 0, &tr, 1, hello_em, 9, NULL, 0, NULL, 0, false, 0) > 0;
     ok = ok && ui_metal_test_atlas_state(m, NULL, NULL, &needs_clear, &nz) && !needs_clear && nz > 0uLL;
 
     ui_metal_resize(m, 64, 32, 2.0f);
@@ -2002,6 +2022,12 @@ static bool verify_glyph_atlas_clear(void) {
     ok = ok && ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)"Hi", 2, NULL, 0, NULL, 0, false, 0) > 0;
     ok = ok && ui_metal_test_atlas_state(m, NULL, NULL, &needs_clear, &nz) && !needs_clear && nz > 0uLL &&
          ui_metal_dropped_frames(m) == 0uLL;
+    if (direct) {
+        ok = ok && ui_metal_test_atlas_blit_encoders(m) == 0uLL &&
+             ui_metal_test_atlas_stage_bytes(m) == 0uLL;
+    } else {
+        ok = ok && ui_metal_test_atlas_blit_encoders(m) >= 2uLL;
+    }
 
     ui_metal_destroy(m);
     return ok;
@@ -2016,6 +2042,153 @@ static bool verify_glyph_atlas_clear(void) {
     return self.allowDrawable ? [super nextDrawable] : nil;
 }
 @end
+
+static uint32_t count_lit_bgra_rect(const uint8_t *px, uint32_t stride_w,
+                                    uint32_t x0, uint32_t w, uint32_t h) {
+    uint32_t n = 0u;
+    for (uint32_t y = 0u; y < h; y++) {
+        const uint8_t *row = px + ((size_t)y * stride_w + x0) * 4u;
+        for (uint32_t x = 0u; x < w; x++) {
+            if (row[x * 4u] > 64u || row[x * 4u + 1u] > 64u || row[x * 4u + 2u] > 64u) n++;
+        }
+    }
+    return n;
+}
+
+// Exercises unified-memory direct icon atlas growth (1024 -> 2048, including saving a rasterized
+// icon out of icon_raster_buf), the 256-icon per-frame cap, zero blit encoders / staging bytes,
+// and dropped-frame invariants.
+static bool verify_direct_atlas_grow_and_drop(void) {
+    UiMetal *m = ui_metal_create(NULL, 128, 64, 2.0f, true);
+    if (!m) return false;
+    bool want_direct = expect_direct_atlas_device();
+    if (ui_metal_test_uses_direct_atlas(m) != want_direct) {
+        ui_metal_destroy(m);
+        return false;
+    }
+    if (!want_direct) {
+        ui_metal_destroy(m);
+        return true;
+    }
+    const uint8_t sym[] = "star.fill";
+    const uint32_t sym_len = (uint32_t)(sizeof(sym) - 1u);
+    IconRun batch[20];
+    bool ok = true;
+    // 128x128 icons with 4 px gutters fit 7x7 = 49 in 1024x1024; 3x20 = 60 forces 1024 -> 2048.
+    // In batch 2, keep icon 40 (uploaded earlier in the growth frame) alone in the left half.
+    for (uint32_t b = 0u; b < 3u && ok; b++) {
+        memset(batch, 0, sizeof(batch));
+        for (uint32_t i = 0u; i < 20u; i++) {
+            uint32_t idx = b * 20u + i;
+            float rx = (b == 2u && i > 0u) ? 64.0f : 0.0f;
+            batch[i].rect = (blood_f32x4){ rx, 0.0f, 64.0f, 64.0f };
+            batch[i].byte_len = sym_len;
+            batch[i].size_milli = (uint16_t)((12u + idx) * 64u);
+            batch[i].kind = UI_ICON_SYMBOL;
+            batch[i].rgba[0] = batch[i].rgba[1] = batch[i].rgba[2] = batch[i].rgba[3] = 255u;
+        }
+        ok = ui_metal_render_frame(m, NULL, 0, NULL, 0, batch, 20u, NULL, 0, sym, sym_len,
+                                   NULL, 0, NULL, 0, NULL, 0, 0.0f, UI_METAL_FRAME_OFFSCREEN) > 0u;
+    }
+    const uint32_t pw = 256u, ph = 128u;
+    const size_t px_bytes = (size_t)pw * ph * 4u;
+    uint8_t *px = calloc(px_bytes, 1u);
+    ok = ok && px != NULL &&
+         ui_metal_test_icon_atlas_size(m) == 2048u &&
+         ui_metal_test_icon_uploads(m) == 60uLL &&
+         ui_metal_test_atlas_blit_encoders(m) == 0uLL &&
+         ui_metal_test_atlas_stage_bytes(m) == 0uLL &&
+         ui_metal_read_pixels(m, px, px_bytes) == px_bytes &&
+         count_lit_bgra_rect(px, pw, 0u, 128u, ph) > 50u;
+    // Verify both the first pre-grow icon (copied via getBytes:) and the 50th grow-triggering icon
+    // (saved from icon_raster_buf) render from the grown 2048x2048 atlas with zero new uploads.
+    const uint32_t probe_idx[2] = { 0u, 49u };
+    for (int k = 0; k < 2 && ok; k++) {
+        IconRun one = { 0 };
+        one.rect = (blood_f32x4){ 0.0f, 0.0f, 64.0f, 64.0f };
+        one.byte_len = sym_len;
+        one.size_milli = (uint16_t)((12u + probe_idx[k]) * 64u);
+        one.kind = UI_ICON_SYMBOL;
+        one.rgba[0] = one.rgba[1] = one.rgba[2] = one.rgba[3] = 255u;
+        ok = ui_metal_render_frame(m, NULL, 0, NULL, 0, &one, 1u, NULL, 0, sym, sym_len,
+                                   NULL, 0, NULL, 0, NULL, 0, 0.0f,
+                                   UI_METAL_FRAME_OFFSCREEN) > 0u &&
+             ui_metal_read_pixels(m, px, px_bytes) == px_bytes &&
+             count_lit_bgra_rect(px, pw, 0u, 128u, ph) > 50u &&
+             ui_metal_test_icon_uploads(m) == 60uLL;
+    }
+    // Direct uploads still enforce the 256-icon per-frame cap on small icons under the byte cap.
+    IconRun small[257];
+    memset(small, 0, sizeof(small));
+    for (uint32_t i = 0u; i < 257u; i++) {
+        small[i].rect = (blood_f32x4){ 0.0f, 0.0f, 8.0f, 8.0f };
+        small[i].byte_len = sym_len;
+        small[i].size_milli = (uint16_t)(512u + i);
+        small[i].kind = UI_ICON_SYMBOL;
+        small[i].rgba[0] = small[i].rgba[1] = small[i].rgba[2] = small[i].rgba[3] = 255u;
+    }
+    ok = ok && ui_metal_render_frame(m, NULL, 0, NULL, 0, small, 257u, NULL, 0, sym, sym_len,
+                                     NULL, 0, NULL, 0, NULL, 0, 0.0f,
+                                     UI_METAL_FRAME_OFFSCREEN) > 0u &&
+         ui_metal_test_icon_uploads(m) == 60uLL + 256uLL &&
+         ui_metal_render_frame(m, NULL, 0, NULL, 0, small, 257u, NULL, 0, sym, sym_len,
+                               NULL, 0, NULL, 0, NULL, 0, 0.0f,
+                               UI_METAL_FRAME_OFFSCREEN) > 0u &&
+         ui_metal_test_icon_uploads(m) == 60uLL + 257uLL &&
+         ui_metal_test_atlas_blit_encoders(m) == 0uLL;
+    free(px);
+    ui_metal_destroy(m);
+
+    // Direct dropped frame keeps already-written glyphs without re-uploading, and a dropped frame
+    // that grows the icon atlas invalidates last_frame so stale 1024-scale UVs cannot replay.
+    SmokeNilDrawableLayer *layer = [SmokeNilDrawableLayer layer];
+    UiMetal *md = ui_metal_create((__bridge void *)layer, 64, 64, 2.0f, false);
+    if (!md) return false;
+    TextRun tr = { 0 };
+    tr.rect = (blood_f32x4){ 2.0f, 2.0f, 60.0f, 28.0f };
+    tr.size_milli = 14u * 64u;
+    tr.byte_len = 2u;
+    tr.rgba[0] = tr.rgba[1] = tr.rgba[2] = tr.rgba[3] = 255u;
+    ok = ok && ui_metal_render_frame(md, NULL, 0, NULL, 0, NULL, 0, &tr, 1u,
+                                     (const uint8_t *)"Hi", 2u, NULL, 0, NULL, 0, NULL, 0,
+                                     0.0f, 0u) == 0u;
+    uint64_t up_after_drop = ui_metal_test_glyph_uploads(md);
+    layer.allowDrawable = YES;
+    ok = ok && up_after_drop == 2uLL &&
+         ui_metal_render_frame(md, NULL, 0, NULL, 0, NULL, 0, &tr, 1u,
+                               (const uint8_t *)"Hi", 2u, NULL, 0, NULL, 0, NULL, 0,
+                               0.0f, 0u) > 0u &&
+         ui_metal_test_glyph_uploads(md) == up_after_drop &&
+         ui_metal_test_last_frame_valid(md);
+    for (uint32_t b = 0u; b < 3u && ok; b++) {
+        memset(batch, 0, sizeof(batch));
+        for (uint32_t i = 0u; i < 20u; i++) {
+            uint32_t idx = b * 20u + i;
+            batch[i].rect = (blood_f32x4){ 0.0f, 0.0f, 64.0f, 64.0f };
+            batch[i].byte_len = sym_len;
+            batch[i].size_milli = (uint16_t)((12u + idx) * 64u);
+            batch[i].kind = UI_ICON_SYMBOL;
+            batch[i].rgba[0] = batch[i].rgba[1] = batch[i].rgba[2] = batch[i].rgba[3] = 255u;
+        }
+        if (b == 2u) layer.allowDrawable = NO;
+        uint64_t r = ui_metal_render_frame(md, NULL, 0, NULL, 0, batch, 20u, NULL, 0, sym, sym_len,
+                                           NULL, 0, NULL, 0, NULL, 0, 0.0f, 0u);
+        ok = (b == 2u) ? (r == 0u) : (r > 0u);
+    }
+    ok = ok && ui_metal_test_icon_atlas_size(md) == 2048u &&
+         !ui_metal_test_last_frame_valid(md) &&
+         ui_metal_test_immediate_wake_needed(md) &&
+         ui_metal_test_atlas_blit_encoders(md) == 0uLL &&
+         ui_metal_test_atlas_stage_bytes(md) == 0uLL;
+    ui_metal_destroy(md);
+    return ok;
+}
+
+static bool verify_glyph_atlas_clear(void) {
+    return verify_glyph_atlas_clear_mode(false) &&
+           verify_glyph_atlas_clear_mode(true) &&
+           verify_direct_atlas_grow_and_drop();
+}
 
 typedef struct {
     atomic_int count;
@@ -2318,15 +2491,19 @@ static bool verify_glyph_budget_and_atlas_wake(void) {
             ui_metal_set_icon_ready_cb(mf, NULL, NULL);
             ui_metal_destroy(mf);
         }
-        // A text drop burst through SmokeNilDrawableLayer leaves glyph_blit_n > 0, so every
-        // dropped frame converts it to ATLAS_RESET_OTHER before nextDrawable returns nil.
-        // The pre-commit reset must neither cancel the armed wake nor advance the backoff;
-        // the later committing frame resets shift and cancels the wake once.
-        bool burst_drop_ok = false;
-        {
+        // A text drop burst through SmokeNilDrawableLayer must arm one retry wake on the first
+        // drop (via frame_direct_upload in direct mode, or glyph_blit_n -> ATLAS_RESET_OTHER in
+        // staged mode), neither cancel it nor advance backoff on repeat drops, and cancel it once
+        // on commit. Direct mode also keeps the uploaded glyphs cached without re-uploading.
+        bool burst_drop_ok = true;
+        for (int mode = 0; mode < 2; mode++) {
+            bool force_staged = (mode == 1);
             SmokeNilDrawableLayer *burst_layer = [SmokeNilDrawableLayer layer];
             UiMetal *mb = ui_metal_create((__bridge void *)burst_layer, 128, 64, 1.0f, false);
+            if (!mb) { burst_drop_ok = false; break; }
             if (mb) {
+                if (force_staged) ui_metal_test_set_force_staged_atlas(mb, true);
+                bool direct = ui_metal_test_uses_direct_atlas(mb);
                 GlyphBudgetWakeProbe bprobe;
                 atomic_init(&bprobe.count, 0);
                 bprobe.sem = nil;
@@ -2367,11 +2544,16 @@ static bool verify_glyph_budget_and_atlas_wake(void) {
                                  ui_metal_test_atlas_wake_gen(mb) == gb_first + 1u &&
                                  ui_metal_test_drop_retry_shift(mb) == 0u &&
                                  atomic_load_explicit(&bprobe.count, memory_order_acquire) == 0;
-                burst_drop_ok = first_ok && burst_drops_ok && commit_ok;
-                if (!burst_drop_ok) {
-                    fprintf(stderr, "glyph_budget failed: burst drop first=%d/%d drops=%d commit=%d armed=%d shift=%u gen=%llu/%llu count=%d\n",
-                            first_drop ? 1 : 0, first_ok ? 1 : 0, burst_drops_ok ? 1 : 0,
-                            commit_ok ? 1 : 0, ui_metal_test_atlas_wake_armed(mb) ? 1 : 0,
+                bool cache_ok = !direct || (ui_metal_test_glyph_uploads(mb) == 2uLL &&
+                                            ui_metal_test_atlas_blit_encoders(mb) == 0uLL);
+                bool mode_ok = first_ok && burst_drops_ok && commit_ok && cache_ok;
+                burst_drop_ok = burst_drop_ok && mode_ok;
+                if (!mode_ok) {
+                    fprintf(stderr, "glyph_budget failed: burst drop mode=%d first=%d/%d drops=%d "
+                            "commit=%d cache=%d armed=%d shift=%u gen=%llu/%llu count=%d\n",
+                            mode, first_drop ? 1 : 0, first_ok ? 1 : 0, burst_drops_ok ? 1 : 0,
+                            commit_ok ? 1 : 0, cache_ok ? 1 : 0,
+                            ui_metal_test_atlas_wake_armed(mb) ? 1 : 0,
                             (unsigned)ui_metal_test_drop_retry_shift(mb),
                             (unsigned long long)ui_metal_test_atlas_wake_gen(mb),
                             (unsigned long long)(gb_first + 1u),
@@ -3000,6 +3182,7 @@ static bool verify_large_glyphs(const char *png) {
     // rasterizing after the budget instead of rasterizing every uncached shelf glyph in the frame.
     m = ui_metal_create(NULL, 400, 80, 2, true);
     if (!m) return false;
+    ui_metal_test_set_force_staged_atlas(m, true);
     const uint8_t stage_text[] = "abcdefghij";
     TextRun stage_runs[10];
     for (uint32_t i = 0; i < 10; i++) {
