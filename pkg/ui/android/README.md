@@ -47,8 +47,11 @@ setContentView(view);
 
 Each View serializes `AndroidApp.h` callbacks on its own render thread. Keep
 state there. Route inputs as usual, then call `surface.frame` only on `EV_TICK`.
-Return `surface.requests` after every event. Use `blood_android_snapshot` to
-save app state for activity recreation. Losing the Surface alone keeps the
+Return `surface.view_requests(handle, ...)` (providing `ui.AndroidViewHost`)
+so `BloodView` sleeps via `Handler.postAtTime` until the next `Cmds.after` /
+`Scene.later` timer (`>= 1 ms`) instead of spinning `Choreographer`, or return
+`surface.requests` to keep immediate frame polling. Use `blood_android_snapshot`
+to save app state for activity recreation. Losing the Surface alone keeps the
 same app and images.
 
 BloodView asks Android for the highest seamless refresh rate during touch,

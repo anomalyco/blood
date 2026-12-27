@@ -52,6 +52,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private static native byte[] editorState(long token);
     private static native byte[] save(long token);
     private static native long lastFrameWaitNs(long token);
+    private static native long nextWakeDelayNs(long token);
 
     private static final int TICK = 1, RESIZE = 2, MOVE = 3, DOWN = 4, UP = 5, SCROLL = 6;
     private static final int BLUR = 12, FOCUS = 13;
@@ -114,6 +115,14 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             if (drewThisVsync(System.nanoTime())) requestFrame();
             else drawFrame(ns);
         }
+    };
+    private static final long WAKE_UNREPORTED = -2L;
+    private static final long WAKE_NONE = -1L;
+    private static final long MAX_WAKE_DELAY_MS = 86_400_000L; // 24 h; avoids uptimeMillis overflow
+    private long wakeScheduledAtMs;
+    private final Runnable delayedWake = () -> {
+        wakeScheduledAtMs = 0L;
+        requestFrame();
     };
     private Boolean darkIcons;
     private WindowInsets edges;
@@ -1209,15 +1218,27 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     private int dispatch(Handler owner, int kind, int mods, int a, int b, long ns, byte[] bytes, boolean request) {
         int flags = event(token, kind, mods, a, b, ns, bytes, null, reduced);
+        final long wakeNs = nextWakeDelayNs(token);
+        final long wakeSampleNs = wakeNs > 0L ? System.nanoTime() : 0L;
         if ((flags & SNAPSHOT) != 0) snapshot();
         reportBack(owner, flags);
         if (kind == DOWN) {
             dragging = (flags & DRAGGING) != 0;
             scrubbing = (flags & CAPTURE) != 0;
         }
-        if (request && (flags & FRAME) != 0) main.post(() -> {
-            if (worker == owner) requestFrame();
-        });
+        if (request) {
+            if ((flags & FRAME) != 0 || wakeNs == 0L) {
+                main.post(() -> {
+                    if (worker == owner) requestFrame();
+                });
+            } else if (wakeNs != WAKE_UNREPORTED) {
+                main.post(() -> {
+                    if (worker == owner && visible && ready && !pending && !inFlight) {
+                        scheduleWake(wakeNs, wakeSampleNs);
+                    }
+                });
+            }
+        }
         return flags;
     }
 
@@ -1846,10 +1867,46 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         postVsync();
     }
 
+    private void cancelWake() {
+        if (wakeScheduledAtMs != 0L) {
+            main.removeCallbacks(delayedWake);
+            wakeScheduledAtMs = 0L;
+        }
+    }
+
+    private void scheduleWake(long wakeNs, long sampledAtNs) {
+        if (wakeNs == WAKE_UNREPORTED) return;
+        if (wakeNs == WAKE_NONE) {
+            cancelWake();
+            return;
+        }
+        if (!visible || !ready || worker == null) return;
+        if (wakeNs <= 0L) {
+            requestFrame();
+            return;
+        }
+        long elapsedNs = System.nanoTime() - sampledAtNs;
+        if (elapsedNs < 0L) elapsedNs = 0L;
+        if (elapsedNs >= wakeNs) {
+            requestFrame();
+            return;
+        }
+        long remNs = wakeNs - elapsedNs;
+        long delayMs = (remNs - 1L) / 1_000_000L + 1L;
+        if (delayMs > MAX_WAKE_DELAY_MS) delayMs = MAX_WAKE_DELAY_MS;
+        long nowMs = SystemClock.uptimeMillis();
+        long targetMs = nowMs > Long.MAX_VALUE - delayMs ? Long.MAX_VALUE : nowMs + delayMs;
+        if (targetMs == wakeScheduledAtMs) return;
+        main.removeCallbacks(delayedWake);
+        wakeScheduledAtMs = targetMs;
+        main.postAtTime(delayedWake, targetMs);
+    }
+
     /** Request a single display tick on the UI thread. */
     public void requestFrame() {
         pending = true;
         armVsync();
+        if (scheduled || deferredNs != 0) cancelWake();
     }
 
     private long frameIntervalNs() {
@@ -1954,6 +2011,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         main.removeCallbacks(releaseRate);
         main.removeCallbacks(expireTouch);
         main.removeCallbacks(flushDeferred);
+        cancelWake();
         releaseScheduledAtMs = 0L;
         holdUntilMs = 0L;
         lastTouchMoveMs = 0L;
@@ -2033,6 +2091,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             final float flingDpPerSec;
             final boolean rendered;
             final int flags;
+            final long wakeNs;
+            final long wakeSampleNs;
             try {
                 seenSeq[0] = drainInsets(owner, false);
                 boolean hadDragMove = scrolledSinceTick;
@@ -2051,6 +2111,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                     setReaderSyncDeferred(owner, true);
                 }
                 flags = rendered ? tick(ns, live) : 0;
+                wakeNs = rendered ? nextWakeDelayNs(token) : WAKE_UNREPORTED;
+                wakeSampleNs = wakeNs > 0L ? System.nanoTime() : 0L;
             } finally {
                 presented.countDown();
             }
@@ -2094,18 +2156,24 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                     inFlightImeMoving = false;
                     long missedNs = pendingVsyncNs;
                     pendingVsyncNs = 0L;
-                    boolean wantsMore = pending || (flags & FRAME) != 0 || moving || imeStepActive;
+                    boolean wantsMore = pending || (flags & FRAME) != 0 || moving || imeStepActive || wakeNs == 0L;
                     if (wantsMore) {
                         if (currentSurface && missedNs != 0L && !imeAnimating && imeAnimations == 0 && deferredNs == 0) {
+                            cancelWake();
                             boolean keepArmed = flinging || animating || imeStepActive;
                             drawFrame(missedNs);
                             if (keepArmed) armVsync();
                         } else {
                             requestFrame();
                         }
-                    } else if (scheduled) {
-                        removeVsync();
-                        scheduled = false;
+                    } else {
+                        if (scheduled) {
+                            removeVsync();
+                            scheduled = false;
+                        }
+                        if (currentSurface) {
+                            scheduleWake(wakeNs, wakeSampleNs);
+                        }
                     }
                 }
                 if (currentSurface && tree != null) reader.update(tree, density);
