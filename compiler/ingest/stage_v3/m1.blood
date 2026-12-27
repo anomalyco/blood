@@ -229,6 +229,164 @@ priv fn sv3_duplicate_fault(
     duplicate_declaration(file, d.span, label, first)
 }
 
+/// Per-file M1 row summary tallied while `cold_m1_from_surface_ex` builds `decls` (or lazily when a
+/// caller constructs `M1FileInfo` directly with `ready == false`).
+@derive(Copy)
+priv struct M1FileCounts {
+    priv privs: u64 = 0
+    priv owners: u64 = 0
+    priv exports: u64 = 0
+    priv type_owners: u64 = 0
+    priv tests: u64 = 0
+    priv claims: u64 = 0
+    priv first_claim: u64 = 0
+    priv has_trait_outs: bool = false
+    priv ready: bool = false
+}
+
+@derive(Copy)
+priv struct M1Reserve {
+    priv total: u64 = 0
+    priv privs: u64 = 0
+    priv owners: u64 = 0
+    priv exports: u64 = 0
+    priv type_owners: u64 = 0
+    priv tests: u64 = 0
+    priv synth: u64 = 0
+}
+
+priv struct M1TraitOutHint {
+    priv full: str
+    priv fixed: u64
+    priv op_outs: u64
+}
+
+/// Cap tracked multi-output traits so the fresh-stage capacity hint stays linear in declaration count.
+priv const SV3_SYNTH_HINT_MAX_TRAITS: u64 = 64
+
+priv fn sv3_row_has_trait_outs(d: M1DeclRow) -> bool {
+    d.outputs.len() > 0 || d.expand_derives.len() > 0 || d.forward_derives.len() > 0
+}
+
+/// Fold row `d` (at index `at` in `M1FileInfo.decls`) into `c`.
+priv fn sv3_note_m1_row(mut c: M1FileCounts, d: M1DeclRow, at: u64) {
+    if d.key is BindKey.Item { scope: .Private { .. }, .. } { c.privs += 1 }
+    if d.type_owner { c.type_owners += 1 }
+    if d.is_test { c.tests += 1 }
+    if d.claim is .Some {
+        if c.claims == 0 { c.first_claim = at }
+        c.claims += 1
+    }
+    if d.store_name != "" {
+        let ops_n: u64 = match d.service_ops { .Some(ops) => ops.len(), .None => 0 }
+        let rows = 1u64.saturating_add(d.reserved_members.len()).saturating_add(ops_n)
+        c.owners = c.owners.saturating_add(rows)
+        if !vis_is_private(d.store_name) { c.exports = c.exports.saturating_add(rows) }
+        if sv3_row_has_trait_outs(d) { c.has_trait_outs = true }
+    }
+}
+
+priv fn sv3_count_m1_file(info: M1FileInfo) -> M1FileCounts {
+    let c = M1FileCounts { ready: true }
+    for j in 0..info.decls.len() { sv3_note_m1_row(mut c, info.decls[j], j) }
+    c
+}
+
+priv fn sv3_path_ends_with_seg(full: str, suffix: str) -> bool {
+    let fl = full.len()
+    let sl = suffix.len()
+    if sl == 0 || fl < sl { return false }
+    if fl == sl { full == suffix }
+    else { full.byte(fl - sl - 1) == '.' && full.ends_with(suffix) }
+}
+
+priv fn sv3_inline_service_ops_len(info: M1FileInfo, item: u32) -> u64 {
+    let idx = item.to_u64()
+    if idx < info.decls.len() && info.decls[idx].item_idx == item {
+        return match info.decls[idx].service_ops { .Some(ops) => ops.len(), .None => 0 }
+    }
+    for r in info.decls {
+        if r.item_idx == item {
+            return match r.service_ops { .Some(ops) => ops.len(), .None => 0 }
+        }
+    }
+    0
+}
+
+/// Capacity hints for a fresh (`!has_base`) M1 stage: exact row counts (including reserved member
+/// names) summed from each file's `M1FileCounts`, plus a one-hop hint for synthetic derive
+/// companions so `plan_derive_companions` does not double `entries`, `used_lineages`, `privs`,
+/// `diff.changed`, or `claims.owners`. Purely a sizing hint; frozen-library traits, nested
+/// expansions, and detached `{op}` claims fall back to normal growth if they exceed it.
+priv fn sv3_m1_reserve(infos: Vec<M1FileInfo>) -> M1Reserve {
+    let out = M1Reserve {}
+    let has_claims = false
+    let traits: Vec<M1TraitOutHint> = []
+    for info in infos {
+        let c = if info.counts.ready { info.counts } else { sv3_count_m1_file(info) }
+        out.total = out.total.saturating_add(info.decls.len())
+        out.privs = out.privs.saturating_add(c.privs)
+        out.owners = out.owners.saturating_add(c.owners)
+        out.exports = out.exports.saturating_add(c.exports)
+        out.type_owners = out.type_owners.saturating_add(c.type_owners)
+        out.tests = out.tests.saturating_add(c.tests)
+        if c.claims > 0 { has_claims = true }
+        if c.has_trait_outs && traits.len() < SV3_SYNTH_HINT_MAX_TRAITS {
+            for d in info.decls {
+                if d.store_name == "" || !sv3_row_has_trait_outs(d) { continue }
+                let fixed = d.expand_derives.len().saturating_add(
+                    d.forward_derives.len().saturating_mul(FORWARD_TRAIT_COUNT),
+                )
+                let op_outs: u64 = 0
+                for o in d.outputs {
+                    if o is M1DeriveOut.Named { pattern, .. } {
+                        if blood.derive_out_has_op(pattern) { op_outs += 1 }
+                        else { fixed = fixed.saturating_add(1) }
+                    }
+                }
+                if fixed > 0 || op_outs > 0 {
+                    traits.push(M1TraitOutHint { full: vis_label(d.store_name), fixed, op_outs })
+                    if traits.len() >= SV3_SYNTH_HINT_MAX_TRAITS { break }
+                }
+            }
+        }
+    }
+    if !has_claims || traits.len() == 0 { return out }
+    // Bound worst-case over-reserve if an unqualified trait name collides with a wide `@deriver`.
+    let min_cap = std.u16.MAX.to_u64() + 1
+    let cap = if out.total > min_cap { out.total } else { min_cap }
+    for info in infos {
+        let (start, left) = if info.counts.ready {
+            (info.counts.first_claim, info.counts.claims)
+        } else {
+            (0u64, info.decls.len())
+        }
+        if left == 0 { continue }
+        for j in start..info.decls.len() {
+            let .Some(ch) = info.decls[j].claim else { continue }
+            let best_f: u64 = 0
+            let best_o: u64 = 0
+            for t in traits {
+                if !sv3_path_ends_with_seg(t.full, ch.trait_path) { continue }
+                if t.fixed > best_f { best_f = t.fixed }
+                if t.op_outs > best_o { best_o = t.op_outs }
+            }
+            let ops_n = if best_o > 0 && ch.owner is .Inline { item } {
+                sv3_inline_service_ops_len(info, item)
+            } else { 0 }
+            let add = best_f.saturating_add(best_o.saturating_mul(ops_n))
+            out.synth = out.synth.saturating_add(add)
+            if out.synth >= cap {
+                out.synth = cap
+                return out
+            }
+            left -= 1
+            if left == 0 { break }
+        }
+    }
+    out
+}
+
 /// M1 applies declared names in source order within the path-sorted files.
 /// A collision refuses the whole declaration set before any body can bind
 /// against an accidental winner. Only the first row has a lineage.
@@ -244,14 +402,22 @@ priv fn sv3_apply_m1_infos(
     workers: u64,
 ) -> (Vec<Vec<Lineage>>, Declarations) {
     let has_base = ix.entries.keys.len() > 0
-    let total_decls: u64 = 0
-    for info in infos { total_decls = total_decls + info.decls.len() }
+    let hint = if !has_base {
+        sv3_m1_reserve(infos)
+    } else {
+        let n = sv3_decl_count(infos)
+        M1Reserve { total: n, owners: n, exports: n }
+    }
+    let total_decls = hint.total
     if !has_base && total_decls > 0 {
-        ix.entries.reserve(total_decls)
-        ix.used_lineages.reserve(total_decls)
-        ix.privs.reserve(total_decls / 3 + 8)
+        let entry_cap = total_decls.saturating_add(hint.synth)
+        ix.entries.reserve(entry_cap)
+        ix.used_lineages.reserve(entry_cap)
+        if hint.privs > 0 { ix.privs.reserve(hint.privs.saturating_add(hint.synth)) }
         ix.by_file.reserve(infos.len())
-        diff.changed.reserve(total_decls)
+        if hint.type_owners > 0 { ix.type_owners.reserve(hint.type_owners.saturating_add(hint.synth)) }
+        if hint.tests > 0 { ix.test_lineages.reserve(hint.tests) }
+        diff.changed.reserve(entry_cap)
     }
     // A fresh index with an empty diff only grows `entries` until a row meets a held key, so a
     // newly seeded key cannot be in `diff.changed` yet; the dedup set is built only once one is.
@@ -261,7 +427,7 @@ priv fn sv3_apply_m1_infos(
     let own_lins: Vec<Vec<Lineage>> = Vec.with_capacity<Vec<Lineage>>(infos.len())
     let staged: Set<str> = Set.with_capacity<str>(infos.len())
     for info in infos { let _ = staged.insert(UnitOrigin.path(info.origin)) }
-    let claims = reserve_declarations(ix, staged, total_decls, mut faults)
+    let claims = reserve_declarations(ix, staged, hint.owners.saturating_add(hint.synth), hint.exports.saturating_add(hint.synth), mut faults)
     let staged_decls = StagedDecls {}
     let any_ext = pkgs_any_external(pkgs)
     for i in 0..infos.len() {
