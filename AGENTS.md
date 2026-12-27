@@ -32,7 +32,7 @@ blood build --dev blood.drive.main -o /tmp/blood-new  # omit --dev for a release
 
 Set `BLOOD_STD_STORE=0` (or empty) to disable mounting the sealed `std-store`; an invalid explicit path fails closed.
 
-**Finish & PR gate:** run `blood check`, `blood lint`, `blood-dev ci ratchet-diff --base REF --ratchet lint --scope std --scope compiler --include-advice`, and `BASE_REF=REF tools/kaizen-check --strict` (plus reaching tests, `blood build` for binaries). Use `blood rewrite` (Linux/macOS) for mechanical sweeps. Tag `pub` breaks with a column-0 `Breaking:` line in the commit and PR body. Wait for review and green CI before merging.
+**Finish & PR gate:** run `blood check`, `blood lint`, `blood-dev ci ratchet-diff --base REF --ratchet lint --scope std --scope compiler --include-advice`, and `BASE_REF=REF blood-dev kaizen --strict` (plus reaching tests, `blood build` for binaries). Use `blood rewrite` (Linux/macOS) for mechanical sweeps. Tag `pub` breaks with a column-0 `Breaking:` line in the commit and PR body. Wait for review and green CI before merging.
 
 ## Docs in the code
 
@@ -40,9 +40,9 @@ Set `BLOOD_STD_STORE=0` (or empty) to disable mounting the sealed `std-store`; a
 
 ## Invariants
 
-- **Language & tooling:** write compiler, stdlib, packages, apps, and new repo tooling/config in Blood (or data-in-Blood like `package.blood`), not new `.sh`, `.ps1`, `.py`, or heavy `.yml` (keep Actions YAML thin). Rust is confined to `bench/wasm/rust/`, `bench/1brc/rust_1brc.rs`, and `bench/scheduler-eval/rust/`; Go to `bench/scheduler-eval/go/` (excluded test oracles stay out of the public export); Python is forbidden outside `tools/kaizen-check --strict`.
+- **Language & tooling:** write compiler, stdlib, packages, apps, and new repo tooling/config in Blood (or data-in-Blood like `package.blood`), not new `.sh`, `.ps1`, `.py`, or heavy `.yml` (keep Actions YAML thin). Rust is confined to `bench/wasm/rust/`, `bench/1brc/rust_1brc.rs`, and `bench/scheduler-eval/rust/`; Go to `bench/scheduler-eval/go/` (excluded test oracles stay out of the public export); Python is forbidden (enforced by `blood-dev kaizen --strict`).
 - **Pre-alpha, zero back-compat [remove when cutting Blood 1.0]:** no `@deprecated`, compat layers, legacy wrappers, or dead enums (syntax, internal APIs, CLI flags, `B2_*` env vars, wire codecs). Delete the old path, retarget tests, and sweep callers, docs, `tools/`, and `.github/workflows/` in one commit. Keep JSON `schema_version: 1`; bump binary on-disk headers only when old local caches would misread bytes.
-  - *Allowed exceptions (`tools/kaizen-check`):* external OS/protocol/RFC/UCD parity (`kaizen:allow-compat`), or a real seed/cutover blocker (`compat: expires: YYYY-MM-DD`, <=30d, plus a GitHub `debt` issue `#N` and concrete deletion trigger on the same line — never rewrite a met trigger into vague prose).
+  - *Allowed exceptions (`blood-dev kaizen`):* external OS/protocol/RFC/UCD parity (`kaizen:allow-compat`), or a real seed/cutover blocker (`compat: expires: YYYY-MM-DD`, <=30d, plus a GitHub `debt` issue `#N` and concrete deletion trigger on the same line — never rewrite a met trigger into vague prose).
   - *Live in-tree exceptions:* `retired_verb_hint` messages for retired verbs (`edit`, `status`, `forge`, `key`, excluded from `VERB_SPECS` and rejected as `UnknownCommand`; legacy `B2_*` fallback was retired after the `v0.0.16` seed pin).
 - **One canonical thing:** one type, API, knob, and flag per concept; never put an unimplemented CLI flag in `--help` (remove when retiring, re-add when implemented).
 - **Extend the owner, never mirror locally:** if `compiler/resolve/`, `compiler/check/`, `compiler/own/`, or another owner lacks an answer or helper, extend it or stop and flag the upstream gap instead of keeping a local copy (even to avoid a cache or wire bump).
