@@ -39,6 +39,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+// Exact IID_IDXGIFactory6 from Windows SDK dxgi1_6.h (older Windows 10 SDKs such as
+// 10.0.19041.0 may not export it from dxguid.lib).
+static const GUID UI_IID_IDXGIFactory6 = {
+    0xc1b6694fu, 0xff09u, 0x44a9u, { 0xb0u, 0x3cu, 0x77u, 0x90u, 0x0au, 0x0au, 0x1du, 0x17u }
+};
+
 #define RING_COUNT            3u
 #define SWAPCHAIN_BUFFERS     3u
 #define SWAPCHAIN_MAX_LATENCY 1u
@@ -521,10 +527,10 @@ static UiWinShared *shared_create_new(bool prefer_warp, uint64_t generation) {
     UINT dxgi_flags = g_debug_layer_on ? DXGI_CREATE_FACTORY_DEBUG : 0u;
     if (env_is_one("BLOOD_UI_FORCE_WARP")) prefer_warp = true;
 
-    HRESULT hr = CreateDXGIFactory2(dxgi_flags, &IID_IDXGIFactory6, (void **)&s->factory);
+    HRESULT hr = CreateDXGIFactory2(dxgi_flags, &UI_IID_IDXGIFactory6, (void **)&s->factory);
     if (FAILED(hr) || !s->factory) {
         if (dxgi_flags != 0u) {
-            hr = CreateDXGIFactory2(0u, &IID_IDXGIFactory6, (void **)&s->factory);
+            hr = CreateDXGIFactory2(0u, &UI_IID_IDXGIFactory6, (void **)&s->factory);
         }
         if (FAILED(hr) || !s->factory) {
             shared_destroy(s);
@@ -849,19 +855,29 @@ struct UiGpu {
 #endif
 };
 
-// Call the explicit out-parameter vtable slot directly: both the Windows SDK
-// (DirectX-Headers under _WIN32) and MinGW-w64 (v10+) declare the 2-argument
-// hidden-sret signature, while MinGW-w64's COBJMACROS wrapper takes 1 argument
-// (and fails to compile without WIDL_C_INLINE_WRAPPERS).
+// Call the explicit out-parameter vtable slot directly using the Windows COM
+// hidden-sret ABI. Newer Windows SDKs and MinGW-w64 (v10+) declare this 2-argument
+// signature (while MinGW-w64's COBJMACROS wrapper takes 1 argument without
+// WIDL_C_INLINE_WRAPPERS); Windows 10 SDK 10.0.19041.0 declares the C vtable slot
+// as 1-argument returning the struct by value, so cast through void * (matching
+// GetProcAddress casts in pkg/ui/win) to match the actual ABI cleanly.
 static D3D12_CPU_DESCRIPTOR_HANDLE heap_cpu_start(ID3D12DescriptorHeap *heap) {
+    typedef D3D12_CPU_DESCRIPTOR_HANDLE *(STDMETHODCALLTYPE *UiPfnGetCpuHandle)(
+        ID3D12DescriptorHeap *, D3D12_CPU_DESCRIPTOR_HANDLE *);
     D3D12_CPU_DESCRIPTOR_HANDLE h = {0};
-    (void)heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap, &h);
+    UiPfnGetCpuHandle fn =
+        (UiPfnGetCpuHandle)(void *)heap->lpVtbl->GetCPUDescriptorHandleForHeapStart;
+    (void)fn(heap, &h);
     return h;
 }
 
 static D3D12_GPU_DESCRIPTOR_HANDLE heap_gpu_start(ID3D12DescriptorHeap *heap) {
+    typedef D3D12_GPU_DESCRIPTOR_HANDLE *(STDMETHODCALLTYPE *UiPfnGetGpuHandle)(
+        ID3D12DescriptorHeap *, D3D12_GPU_DESCRIPTOR_HANDLE *);
     D3D12_GPU_DESCRIPTOR_HANDLE h = {0};
-    (void)heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(heap, &h);
+    UiPfnGetGpuHandle fn =
+        (UiPfnGetGpuHandle)(void *)heap->lpVtbl->GetGPUDescriptorHandleForHeapStart;
+    (void)fn(heap, &h);
     return h;
 }
 

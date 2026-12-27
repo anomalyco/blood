@@ -567,7 +567,7 @@ typedef struct WinShell {
     uint16_t          consumed_keys; // Bitmask of win_consumable_key_bit() for suppressed initial presses.
     int32_t           pending_char_key;
     int32_t           pending_char_sc;
-    char              title[256];
+    char              title[UI_WIN_TITLE_CAP];
 
     // DirectComposition & D3D12
     BloodDCompDevice      *dcomp_dev;
@@ -617,8 +617,7 @@ typedef struct WinShell {
 
     // IMM32 IME staging
     UiImeCursor       ime_cursor;
-    char              ime_preedit[UI_IME_BUF_CAP];
-    uint32_t          ime_preedit_len;
+    UiImeBuf          ime_preedit;
     UiImeCommitQueue  ime_commits;
 
     // Reusable scratch buffers for lowering IconRun entries into TextRuns.
@@ -1148,19 +1147,6 @@ uint64_t ui_win_clipboard_get_utf8(uint64_t host, uint8_t *out, uint64_t out_cap
                             result = (uint64_t)got;
                             if (result < out_cap) out[result] = 0u;
                         }
-                    } else {
-                        // Truncate cleanly on a UTF-8 scalar boundary.
-                        char *tmp = malloc((size_t)need);
-                        if (tmp) {
-                            int got = WideCharToMultiByte(CP_UTF8, 0u, src, (int)wlen, tmp, need, NULL, NULL);
-                            if (got > 0) {
-                                size_t clamped = ui_utf8_clamp((const uint8_t *)tmp, (size_t)got, (size_t)out_cap);
-                                if (clamped > 0u) memcpy(out, tmp, clamped);
-                                if (clamped < (size_t)out_cap) out[clamped] = 0u;
-                                result = (uint64_t)clamped;
-                            }
-                            free(tmp);
-                        }
                     }
                 }
             }
@@ -1571,38 +1557,48 @@ static void handle_ime_composition(WinShell *s, LPARAM lp) {
     if (!himc) return;
     uint64_t ts = mono_ns();
 
+    bool result_ok = true;
     if ((lp & GCS_RESULTSTR) != 0) {
+        result_ok = false;
         LONG bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, NULL, 0u);
-        if (bytes > 0) {
+        if (bytes == 0) {
+            result_ok = true;
+        } else if (bytes > 0 && ((size_t)bytes % sizeof(wchar_t)) == 0u) {
             size_t wcount = (size_t)bytes / sizeof(wchar_t);
             wchar_t *wbuf = calloc(wcount + 1u, sizeof(wchar_t));
             if (wbuf) {
                 LONG got_b = ImmGetCompositionStringW(himc, GCS_RESULTSTR, wbuf, (DWORD)bytes);
-                if (got_b > 0) {
+                if (got_b == 0) {
+                    result_ok = true;
+                } else if (got_b > 0 && got_b <= bytes &&
+                           ((size_t)got_b % sizeof(wchar_t)) == 0u) {
                     int wc = (int)((size_t)got_b / sizeof(wchar_t));
                     int need = WideCharToMultiByte(CP_UTF8, 0u, wbuf, wc, NULL, 0, NULL, NULL);
                     if (need > 0) {
                         uint8_t *u8 = malloc((size_t)need);
                         if (u8) {
-                            int n8 = WideCharToMultiByte(CP_UTF8, 0u, wbuf, wc, (char *)u8, need, NULL, NULL);
+                            int n8 = WideCharToMultiByte(
+                                CP_UTF8, 0u, wbuf, wc, (char *)u8, need, NULL, NULL);
                             if (n8 > 0) {
                                 AcquireSRWLockExclusive(&s->mu);
-                                bool composed = s->ime_preedit_len > 0u;
-                                uint32_t queued = ui_ime_commit_queue_push(&s->ime_commits, u8, (size_t)n8);
+                                bool composed = s->ime_preedit.len > 0u;
+                                uint32_t queued = ui_ime_commit_queue_push(
+                                    &s->ime_commits, u8, (size_t)n8);
                                 if (queued > 0u) {
                                     int32_t first = (int32_t)ui_utf8_first_scalar(u8, queued);
-                                    if (!push_locked(s, (HostEvent){
+                                    if (push_locked(s, (HostEvent){
                                         .kind = UI_EV_COMMIT,
                                         .mods = composed ? UI_COMMIT_COMPOSED : 0u,
                                         .a = (int32_t)queued,
                                         .b = first,
                                         .t_ns = ts,
                                     })) {
+                                        ui_ime_buf_clear(&s->ime_preedit);
+                                        result_ok = true;
+                                    } else {
                                         ui_ime_commit_queue_unpush(&s->ime_commits);
                                     }
                                 }
-                                s->ime_preedit_len = 0u;
-                                s->ime_preedit[0] = '\0';
                                 ReleaseSRWLockExclusive(&s->mu);
                             }
                             free(u8);
@@ -1614,16 +1610,18 @@ static void handle_ime_composition(WinShell *s, LPARAM lp) {
         }
     }
 
-    if ((lp & GCS_COMPSTR) != 0) {
+    if (result_ok && (lp & GCS_COMPSTR) != 0) {
         LONG bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, NULL, 0u);
         uint32_t pre_len = 0u;
         uint32_t byte_cur = 0u;
-        if (bytes > 0) {
+        bool emit_preedit = false;
+        if (bytes > 0 && ((size_t)bytes % sizeof(wchar_t)) == 0u) {
             size_t wcount = (size_t)bytes / sizeof(wchar_t);
             wchar_t *wbuf = calloc(wcount + 1u, sizeof(wchar_t));
             if (wbuf) {
                 LONG got_b = ImmGetCompositionStringW(himc, GCS_COMPSTR, wbuf, (DWORD)bytes);
-                if (got_b > 0) {
+                if (got_b > 0 && got_b <= bytes &&
+                    ((size_t)got_b % sizeof(wchar_t)) == 0u) {
                     int wc = (int)((size_t)got_b / sizeof(wchar_t));
                     int need = WideCharToMultiByte(CP_UTF8, 0u, wbuf, wc, NULL, 0, NULL, NULL);
                     if (need > 0) {
@@ -1631,12 +1629,11 @@ static void handle_ime_composition(WinShell *s, LPARAM lp) {
                         if (u8) {
                             int n8 = WideCharToMultiByte(CP_UTF8, 0u, wbuf, wc, (char *)u8, need, NULL, NULL);
                             if (n8 > 0) {
-                                size_t clamped = ui_utf8_clamp(u8, (size_t)n8, UI_IME_BUF_CAP - 1u);
                                 AcquireSRWLockExclusive(&s->mu);
-                                if (clamped > 0u) memcpy(s->ime_preedit, u8, clamped);
-                                s->ime_preedit[clamped] = '\0';
-                                s->ime_preedit_len = (uint32_t)clamped;
-                                pre_len = s->ime_preedit_len;
+                                if (ui_ime_buf_set(&s->ime_preedit, u8, (size_t)n8)) {
+                                    pre_len = s->ime_preedit.len;
+                                    emit_preedit = true;
+                                }
                                 ReleaseSRWLockExclusive(&s->mu);
 
                                 if ((lp & GCS_CURSORPOS) != 0) {
@@ -1655,22 +1652,29 @@ static void handle_ime_composition(WinShell *s, LPARAM lp) {
                             free(u8);
                         }
                     }
+                } else if (got_b == 0) {
+                    AcquireSRWLockExclusive(&s->mu);
+                    ui_ime_buf_clear(&s->ime_preedit);
+                    ReleaseSRWLockExclusive(&s->mu);
+                    emit_preedit = true;
                 }
                 free(wbuf);
             }
-        } else {
+        } else if (bytes == 0) {
             AcquireSRWLockExclusive(&s->mu);
-            s->ime_preedit_len = 0u;
-            s->ime_preedit[0] = '\0';
+            ui_ime_buf_clear(&s->ime_preedit);
             ReleaseSRWLockExclusive(&s->mu);
+            emit_preedit = true;
         }
-        (void)push_event_shell(s, (HostEvent){
-            .kind = UI_EV_PREEDIT,
-            .mods = pre_len,
-            .a = (int32_t)byte_cur,
-            .b = (int32_t)byte_cur,
-            .t_ns = ts,
-        });
+        if (emit_preedit) {
+            (void)push_event_shell(s, (HostEvent){
+                .kind = UI_EV_PREEDIT,
+                .mods = pre_len,
+                .a = (int32_t)byte_cur,
+                .b = (int32_t)byte_cur,
+                .t_ns = ts,
+            });
+        }
     }
 
     ImmReleaseContext(s->hwnd, himc);
@@ -2605,9 +2609,8 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         case WM_IME_ENDCOMPOSITION: {
             bool had_preedit = false;
             AcquireSRWLockExclusive(&s->mu);
-            if (s->ime_preedit_len > 0u) {
-                s->ime_preedit_len = 0u;
-                s->ime_preedit[0] = '\0';
+            if (s->ime_preedit.len > 0u) {
+                ui_ime_buf_clear(&s->ime_preedit);
                 had_preedit = true;
             }
             ReleaseSRWLockExclusive(&s->mu);
@@ -2965,12 +2968,26 @@ static void clamp_window_to_work(
     }
 }
 
+// Copies up to UI_WIN_TITLE_CAP - 1 valid UTF-8 bytes (stopping at the first NUL) into dst.
+static size_t win_copy_title_utf8(char dst[UI_WIN_TITLE_CAP], const uint8_t *title, uint64_t title_len) {
+    size_t tl = 0u;
+    if (title && title_len > 0uLL) {
+        const size_t cap = (size_t)UI_WIN_TITLE_CAP - 1u;
+        size_t max_t = title_len < (uint64_t)cap ? (size_t)title_len : cap;
+        const uint8_t *nul = memchr(title, 0, max_t);
+        if (nul) max_t = (size_t)(nul - title);
+        tl = ui_utf8_clamp(title, max_t, max_t);
+        if (tl > 0u) memcpy(dst, title, tl);
+    }
+    dst[tl] = '\0';
+    return tl;
+}
+
 static bool init_windowed_surface(WinShell *s) {
     if (!win_wndclass_acquire()) return false;
 
-    wchar_t wtitle[256];
-    int tn = MultiByteToWideChar(CP_UTF8, 0u, s->title, -1, wtitle, 255);
-    if (tn <= 0) wcscpy_s(wtitle, 256u, L"Blood UI");
+    wchar_t wtitle[UI_WIN_TITLE_CAP];
+    ui_win_title_to_wide(s->title, wtitle, L"Blood UI");
 
     // Keep WS_OVERLAPPEDWINDOW (including WS_CAPTION, which CreateWindowExW adds to WS_OVERLAPPED
     // anyway): stripping WS_CAPTION after creation makes SW_MAXIMIZE cover the taskbar and drop
@@ -3250,6 +3267,8 @@ static void destroy_shell(WinShell *s, bool save_png) {
     free(s->icon_runs);
     free(s->icon_text);
     free(s->icon_clips);
+    ui_ime_buf_free(&s->ime_preedit);
+    ui_ime_commit_queue_free(&s->ime_commits);
     free(s);
 }
 
@@ -3367,6 +3386,10 @@ static void pump_win_messages(void) {
 void blood_win_wake_ui(void) {
     HANDLE ev = win_global_wake_event();
     if (ev) (void)SetEvent(ev);
+}
+
+void *blood_win_hwnd_for_host(uint64_t host) {
+    return ui_win_hwnd_for_host(host);
 }
 
 uint32_t blood_win_set_window_opacity(void *hwnd, float alpha) {
@@ -3706,15 +3729,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
     s->hcursor = LoadCursorW(NULL, IDC_ARROW);
     s->prefer_warp = env_flag_set(L"BLOOD_UI_PREFER_WARP");
 
-    size_t tl = 0u;
-    if (title && title_len > 0uLL) {
-        size_t max_t = title_len < (uint64_t)(sizeof(s->title) - 1u) ? (size_t)title_len : (sizeof(s->title) - 1u);
-        const uint8_t *nul = memchr(title, 0, max_t);
-        if (nul) max_t = (size_t)(nul - title);
-        tl = ui_utf8_clamp(title, max_t, max_t);
-        if (tl > 0u) memcpy(s->title, title, tl);
-    }
-    if (tl == 0u) {
+    if (win_copy_title_utf8(s->title, title, title_len) == 0u) {
         snprintf(s->title, sizeof(s->title), "Blood UI");
     }
 
@@ -3910,9 +3925,8 @@ uint64_t blood_ui_adopt(uint64_t host) {
     win_clear_pending_char(s);
     s->last_mods = 0u;
     s->ime_cursor = (UiImeCursor){ 0 };
-    s->ime_preedit_len = 0u;
-    s->ime_preedit[0] = '\0';
-    s->ime_commits = (UiImeCommitQueue){ 0 };
+    ui_ime_buf_free(&s->ime_preedit);
+    ui_ime_commit_queue_free(&s->ime_commits);
     bool had_pending = s->quit_pending;
     uint32_t saved_mods = s->quit_pending_mods;
     uint64_t saved_ns = s->quit_pending_ns;
@@ -4012,23 +4026,14 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
 uint64_t blood_ui_set_title(uint64_t host, const uint8_t *title, uint64_t title_len) {
     BORROW_SHELL(s, host);
     if (!s || (title_len > 0uLL && !title)) return 0uLL;
-    size_t tl = 0u;
-    if (title && title_len > 0uLL) {
-        size_t max_t = title_len < (uint64_t)(sizeof(s->title) - 1u) ? (size_t)title_len : (sizeof(s->title) - 1u);
-        const uint8_t *nul = memchr(title, 0, max_t);
-        if (nul) max_t = (size_t)(nul - title);
-        tl = ui_utf8_clamp(title, max_t, max_t);
-        if (tl > 0u) memcpy(s->title, title, tl);
-    }
-    s->title[tl] = '\0';
+    (void)win_copy_title_utf8(s->title, title, title_len);
     AcquireSRWLockShared(&s->a11y_mu);
     if (s->a11y) ui_win_a11y_set_title(s->a11y, s->title);
     ReleaseSRWLockShared(&s->a11y_mu);
     if (s->headless) return 1uLL;
     if (!s->hwnd) return 0uLL;
-    wchar_t wtitle[256];
-    int wn = tl > 0u ? MultiByteToWideChar(CP_UTF8, 0u, s->title, (int)tl, wtitle, 255) : 0;
-    wtitle[wn > 0 ? wn : 0] = L'\0';
+    wchar_t wtitle[UI_WIN_TITLE_CAP];
+    ui_win_title_to_wide(s->title, wtitle, L"");
     return SetWindowTextW(s->hwnd, wtitle) ? 1uLL : 0uLL;
 }
 
@@ -4462,7 +4467,7 @@ static const WinIconMap k_win_icon_map[] = {
     { "flame.fill",                 "\xF0\x9F\x94\xA5", "*", false },         // emoji fallback / *
     { "pin",                        "\xEE\x9C\x98", "\xE2\x80\xA2", true }, // E718 Pin / •
     { "pin.fill",                   "\xEE\xA1\x80", "\xE2\x80\xA2", true }, // E840 Pinned / •
-    { "slider.horizontal.3",        "\xEE\x9C\x9C", "=", true },               // E71C Filter / =
+    { "slider.horizontal.3",        "\xEE\xA7\xA9", "=", true },               // E9E9 Equalizer / =
     { "rectangle.split.2x1.fill",   "\xEE\xA2\xA9", "=", true },               // E8A9 ViewAll / =
     { "text.alignleft",             "\xEE\xA3\xA4", "=", true },               // E8E4 AlignLeft / =
     { "message",                    "\xEE\xA2\xBD", "\xE2\x80\xA2", true }, // E8BD Message / •
@@ -4569,6 +4574,29 @@ static const WinIconMap k_win_icon_map[] = {
     { "person.2.slash",                           "\xEE\xA3\xB8", "x",            true }, // E8F8 BlockContact / x
     { "person.2.wave.2",                          "\xEE\x9C\x96", "o",            true }, // E716 People / o
     { "timer",                                    "\xEE\xA4\x96", "o",            true }, // E916 Stopwatch / o
+    { "arrow.down.to.line",                       "\xEE\xA2\x96", "\xE2\x86\x93", true }, // E896 Download / down arrow
+    { "arrow.up.to.line",                         "\xEE\xA2\x98", "\xE2\x86\x91", true }, // E898 Upload / up arrow
+    { "arrow.left.to.line",                       "\xEE\xA9\x92", "\xE2\x86\x90", true }, // EA52 ImportMirrored / left arrow
+    { "arrow.right.to.line",                      "\xEE\xA2\xB5", "\xE2\x86\x92", true }, // E8B5 Import / right arrow
+    { "arrow.left.and.right",                     "\xEE\xA2\xAB", "\xE2\x86\x94", true }, // E8AB Switch / left-right arrow
+    { "arrow.up.left.and.arrow.down.right",       "\xEE\x9D\x80", "\xE2\xA4\xA2", true }, // E740 FullScreen / expand
+    { "equal.square",                             "\xEE\xA5\x8E", "=",            true }, // E94E CalculatorEqualTo / =
+    { "info.circle.fill",                         "\xEF\x85\xA7", "i",            true }, // F167 InfoSolid (Fluent) / i
+    { "macwindow.badge.plus",                     "\xEE\xA2\xA7", "+",            true }, // E8A7 OpenInNewWindow / +
+    { "plus.square.on.square",                    "\xEE\xB3\x88", "+",            true }, // ECC8 AddTo / +
+    { "plus.rectangle.on.rectangle",              "\xEE\xB3\x88", "+",            true }, // ECC8 AddTo / +
+    { "power",                                    "\xEE\x9F\xA8", "o",            true }, // E7E8 PowerButton / o
+    { "rectangle.split.1x2",                      "\xEE\xA4\x8E", "=",            true }, // E90E DockBottom / =
+    { "square.split.1x2",                         "\xEE\xA4\x8E", "=",            true }, // E90E DockBottom / =
+    { "rectangle.split.2x1",                      "\xEF\x95\xBC", "|",            true }, // F57C SplitVertical (Fluent) / |
+    { "square.split.2x1",                         "\xEF\x95\xBC", "|",            true }, // F57C SplitVertical (Fluent) / |
+    { "rectangle.stack",                          "\xEE\x9F\x84", "\xE2\x96\xA1", true }, // E7C4 TaskView / square
+    { "textformat",                               "\xEE\xA3\x92", "A",            true }, // E8D2 Font / A
+    { "textformat.size",                          "\xEE\xA3\xA9", "A",            true }, // E8E9 FontSize / A
+    { "textformat.size.larger",                   "\xEE\xA3\xA8", "A",            true }, // E8E8 FontIncrease / A
+    { "textformat.size.smaller",                  "\xEE\xA3\xA7", "A",            true }, // E8E7 FontDecrease / A
+    { "xmark.square",                             "\xEE\x9C\x91", "\xC3\x97",     true }, // E711 Cancel / x
+    { "xmark.rectangle",                          "\xEE\xA8\xB9", "\xC3\x97",     true }, // EA39 ErrorBadge / x
 };
 
 static void *win_ensure_buf(void *ptr, size_t *cap, size_t need, size_t elem_size) {
@@ -4649,8 +4677,8 @@ static const char *win_lookup_symbol(const uint8_t *name, uint32_t len, const Ui
 
 static uint16_t win_pack_size_milli(float pt) {
     if (!(pt >= 1.0f)) pt = 1.0f;
-    if (pt > 4095.9375f) pt = 4095.9375f;
-    long sm = lroundf(pt * 16.0f);
+    if (pt > 1023.984375f) pt = 1023.984375f;
+    long sm = lroundf(pt * 64.0f);
     if (sm < 1L) sm = 1L;
     if (sm > (long)UINT16_MAX) sm = (long)UINT16_MAX;
     return (uint16_t)sm;
@@ -4885,7 +4913,7 @@ static void win_lower_icons(
         float pt;
         if (base_kind == UI_ICON_SYMBOL && ic->size_milli != 0u) {
             float cap_pt = fmaxf(side * 0.95f, 1.0f);
-            float req_pt = (float)ic->size_milli / 16.0f;
+            float req_pt = (float)ic->size_milli / 64.0f;
             pt = req_pt < cap_pt ? req_pt : cap_pt;
         } else {
             pt = side * ((base_kind == UI_ICON_EMOJI) ? 0.65f : 0.8f);
@@ -4893,7 +4921,7 @@ static void win_lower_icons(
         if (face == 0u && side > 1.0f) {
             const uint8_t *gb = glyph ? (const uint8_t *)glyph : name;
             uint64_t gl_m = glyph ? (uint64_t)strlen(glyph) : (uint64_t)ic->byte_len;
-            float fit_pt = pt < 1.0f ? 1.0f : (pt > 4095.9375f ? 4095.9375f : pt);
+            float fit_pt = pt < 1.0f ? 1.0f : (pt > 1023.984375f ? 1023.984375f : pt);
             float adv = ui_text_measure(ui_gpu_text(s->gpu), 0.0f, gb, gl_m, fit_pt, 0u, NULL, 0u);
             if (isfinite(adv) && adv > side) pt = fit_pt * (side * 0.96f) / adv;
         }
@@ -5878,8 +5906,7 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
     deactivated = (s->ime_cursor.active != 0u && next.active == 0u);
     s->ime_cursor = next;
     if (on_owner && next.active == 0u) {
-        s->ime_preedit_len = 0u;
-        s->ime_preedit[0] = '\0';
+        ui_ime_buf_clear(&s->ime_preedit);
     }
     ReleaseSRWLockExclusive(&s->mu);
 
@@ -5904,15 +5931,10 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
 // 42. blood_ui_ime_preedit
 uint64_t blood_ui_ime_preedit(uint64_t host, uint8_t *out, uint64_t out_cap) {
     BORROW_SHELL(s, host);
-    if (!s || !out || out_cap == 0uLL) return 0uLL;
-    size_t cap = out_cap > (uint64_t)UI_IME_BUF_CAP ? (size_t)UI_IME_BUF_CAP : (size_t)out_cap;
-    uint64_t n = 0uLL;
+    if (!s || (!out && out_cap > 0uLL)) return 0uLL;
+    size_t cap = out_cap > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)out_cap;
     AcquireSRWLockShared(&s->mu);
-    if (s->ime_preedit_len > 0u) {
-        n = (uint64_t)ui_utf8_clamp((const uint8_t *)s->ime_preedit, s->ime_preedit_len, cap);
-        if (n > 0uLL) memcpy(out, s->ime_preedit, (size_t)n);
-        if (n < (uint64_t)cap) out[n] = 0u;
-    }
+    uint64_t n = (uint64_t)ui_ime_buf_read(&s->ime_preedit, out, cap);
     ReleaseSRWLockShared(&s->mu);
     return n;
 }
@@ -5920,11 +5942,10 @@ uint64_t blood_ui_ime_preedit(uint64_t host, uint8_t *out, uint64_t out_cap) {
 // 43. blood_ui_ime_commit
 uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *out, uint64_t out_cap) {
     BORROW_SHELL(s, host);
-    if (!s || !out || out_cap == 0uLL) return 0uLL;
-    size_t cap = out_cap > (uint64_t)UI_IME_BUF_CAP ? (size_t)UI_IME_BUF_CAP : (size_t)out_cap;
-    uint64_t n = 0uLL;
+    if (!s || (!out && out_cap > 0uLL)) return 0uLL;
+    size_t cap = out_cap > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)out_cap;
     AcquireSRWLockExclusive(&s->mu);
-    n = (uint64_t)ui_ime_commit_queue_pop(&s->ime_commits, out, cap);
+    uint64_t n = (uint64_t)ui_ime_commit_queue_pop(&s->ime_commits, out, cap);
     ReleaseSRWLockExclusive(&s->mu);
     return n;
 }
