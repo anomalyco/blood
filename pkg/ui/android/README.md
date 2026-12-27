@@ -47,18 +47,30 @@ setContentView(view);
 
 Each View serializes `AndroidApp.h` callbacks on its own render thread. Keep
 state there. Route inputs as usual, then call `surface.frame` only on `EV_TICK`.
-Return `surface.requests` after every event. Use `blood_android_snapshot` to
-save app state for activity recreation. Losing the Surface alone keeps the
+Return `surface.view_requests(handle, ...)` (providing `ui.AndroidViewHost`)
+so `BloodView` sleeps via `Handler.postAtTime` until the next `Cmds.after` /
+`Scene.later` timer (`>= 1 ms`) instead of spinning `Choreographer`, or return
+`surface.requests` to keep immediate frame polling. Use `blood_android_snapshot`
+to save app state for activity recreation. Losing the Surface alone keeps the
 same app and images.
 
 BloodView asks Android for the highest seamless refresh rate during touch,
-scroll, fling, keyboard animation and continuous animation. It clears the
-request after 3 s without input (including a stationary finger) or 750 ms
-after the last active animation or fling. Android still applies battery saver
-and display preferences. When only a spinner or other decorative animation is
-running, call `view.setBoostAnimations(false)` (safe from any thread). Touch,
-scroll, fling and keyboard animations still request high refresh. Set it back
-to `true` for other animations.
+scroll, fling, keyboard animation and continuous animation. On API 33+ it
+paces frames with `Choreographer.postVsyncCallback`, uses the preferred
+`FrameTimeline` deadline to tighten the ADPF target, and keeps the next vsync
+armed during active motion so a frame finishing near a vsync boundary does not
+skip a refresh; idle views schedule no callbacks. On API 36+ it listens for
+`EVENT_TYPE_DISPLAY_REFRESH_RATE`, and on adaptive refresh rate (ARR) displays
+it steps down the vote as a post-lift fling decelerates (using
+`Display.getFrameRateVelocityMapping()` on API 37+, or AOSP's 300/125 dp/s
+thresholds otherwise). On API 37+ it disables `Surface` producer throttling on
+each new surface so `Choreographer` and Vulkan fences pace presents without
+extra queue stalls. It clears the request after 3 s without input (including a
+stationary finger) or 750 ms after the last active animation or fling. Android
+still applies battery saver and display preferences. When only a spinner or
+other decorative animation is running, call `view.setBoostAnimations(false)`
+(safe from any thread). Touch, scroll, fling and keyboard animations still
+request high refresh. Set it back to `true` for other animations.
 
 The View refreshes the `reduce_motion` argument at attachment and whenever
 the window regains focus. When it is true, use instant transitions.

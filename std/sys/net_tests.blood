@@ -3531,3 +3531,315 @@ test "Net.Live: tasks receiving from one datagram socket each keep its receive t
         assert net_wait_receive_all(udp, 0, 4)? == 4
     }
 }
+
+namespace std.rt;
+
+priv fn std.net_test_wake_fd(cell: u64) -> i32 { wake_cell_fd(cell) }
+priv fn std.net_test_wake_exit() { net_wake_thread_exit() }
+priv fn std.net_test_is_managed_worker() -> bool { (tls_get(TLS_FLAGS) & MANAGED_WORKER_BITS) != 0 }
+
+namespace std.os;
+
+priv fn std.net_test_poll_armed_empty(raw: i32, events: i16, left_ms: i32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    net_poll_armed(raw, events, left_ms, 0)? is .Empty
+}
+
+namespace std;
+
+@budget(max_heap_allocs: 0)
+priv fn net_test_wake_get_no_alloc() -> u64 { net_wake_cell_get() }
+
+/// Probes `cell`'s kernel wake handle directly via `poll(2)` (POSIX) or `WSAPoll` (Windows).
+priv fn net_test_wake_probe(cell: u64, timeout_ms: i32) -> i32 {
+    if std.os.target() is .Windows {
+        let pfd = std.sys.WsaPollFd.new(net_wake_win_sock(cell), std.sys.WSA_POLLRDNORM)
+        provide { WinNetSys } { WinNetSys.wsa_poll(mut pfd, 1u32, timeout_ms) }
+    } else if std.os.target() is .Linux | .MacOs {
+        let pfd = std.os.poll_batch(net_test_wake_fd(cell), std.os.POLLIN)
+        provide { std.os.Libc } {
+            loop {
+                match (try std.os.Libc.poll(mut pfd, std.ffi.CNfds.from_u64(1), timeout_ms)) {
+                    .Ok(rc) => break rc,
+                    .Err(e) if e.code == std.os.EINTR => continue,
+                    .Err(_) => break -1,
+                }
+            }
+        }
+    } else {
+        -1
+    }
+}
+
+/// Blocks a pool worker in the platform's sliced socket wait with `began_ns = now - 2 s` (so a
+/// reverted sliced wait sleeps the full 250 ms `NET_WAIT_SLICE_MAX_NS`), cancels the scope 60 ms
+/// after the worker begins, and returns `(errno, wake_ns_after_cancel, waited_ns, armed_cell)`.
+/// Single-shot (no `min` across trials) so neither a reverted 250 ms slice (~190 ms remaining) nor
+/// a broken 1 s backstop (~940 ms remaining) can be masked.
+priv fn net_wait_blocked_cancel(fd: std.os.Fd, win_kind: u8) -> (i32, u64, u64, bool) needs { std.tasks.Tasks } {
+    let raw = fd.borrow().raw_fd()
+    let begun = std.sync.WaitFlag.new()
+    defer begun.close()
+    scope {
+        let tok = std.tasks.scope_token()
+        let waiter = fork {
+            net_test_wake_exit()
+            let btok = std.rt.enter_blocking(.Syscall)
+            defer std.rt.exit_blocking(btok)
+            let now = std.rt.monotonic_ns()
+            let began_ns = std.u64.saturating_sub(now, 2_000_000_000)
+            begun.notify_all()
+            let code = if std.os.target() is .Windows {
+                match (try win_net_wait_ready_sliced(raw, win_kind, began_ns)) {
+                    .Ok(_) => 0,
+                    .Err(e) => e.code,
+                }
+            } else {
+                provide { std.os.Libc } {
+                    match (try net_poll_wait_sliced(raw, std.os.POLLIN, .Some(now + 20_000_000_000), .Some(began_ns))) {
+                        .Ok(_) => 0,
+                        .Err(e) => e.code,
+                    }
+                }
+            }
+            let done = std.rt.monotonic_ns()
+            let armed = net_wake_tls_get() != 0
+            (code, now, done, armed)
+        }
+        // Waiting on `begun` before `join` ensures a managed pool worker runs `waiter` (not `main`)
+        // and is already parked in the kernel when `tok.cancel()` fires.
+        net_wait_until_under_way(begun)
+        let t_cancel = std.rt.monotonic_ns()
+        tok.cancel()
+        match waiter.join() {
+            .Ok((code, t0, done, armed)) => (
+                code,
+                std.u64.saturating_sub(done, t_cancel),
+                std.u64.saturating_sub(done, t0),
+                armed,
+            ),
+            .Err(_) => (-1, std.u64.MAX, 0, false),
+        }
+    }
+}
+
+/// Blocks a pool worker in `call` (`Net.Live.recv_from` / `recv`) and cancels after 60 ms.
+priv fn net_wait_call_blocked_cancel(call: NetWaitCall, fd: std.os.Fd) -> (i32, u64) needs { std.sys.Net, std.tasks.Tasks } {
+    let begun = std.sync.WaitFlag.new()
+    defer begun.close()
+    scope {
+        let tok = std.tasks.scope_token()
+        let waiter = fork {
+            begun.notify_all()
+            let code = net_wait_call(call, fd, 0)
+            (code, std.rt.monotonic_ns())
+        }
+        net_wait_until_under_way(begun)
+        let t_cancel = std.rt.monotonic_ns()
+        tok.cancel()
+        match waiter.join() {
+            .Ok((code, done)) => (code, std.u64.saturating_sub(done, t_cancel)),
+            .Err(_) => (-1, std.u64.MAX),
+        }
+    }
+}
+
+@timeout(ms: 5000)
+test "Net.Live: cancelling a blocked socket wait wakes before the 250 ms slice and 1 s backstop" {
+    if !net_wait_testable() { return }
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let udp = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move udp)
+        let (u_code, u_wake, u_waited, u_armed) = net_wait_blocked_cancel(udp, 1u8)
+        assert u_code == std.os.ECANCELED
+        assert u_armed
+        assert u_waited >= 40_000_000
+        assert u_wake < 120_000_000
+
+        let (rf_code, rf_wake) = net_wait_call_blocked_cancel(.RecvFrom, udp)
+        assert rf_code == std.os.ECANCELED && rf_wake < 120_000_000
+        // Socket stays blocking and delivers subsequent datagrams with no stale cancel signal.
+        let to = std.sys.SocketAddr.localhost(std.sys.Net.local_port(udp)?)
+        let _ = std.sys.Net.send_to(udp, to, b"ok")?
+        let rx = std.bytes.Bytes.new()
+        let info = std.sys.Net.recv_from(udp, mut rx, 16)?
+        assert info.len == 2 && rx.view_of().eq(b"ok")
+
+        let (client, server) = net_wait_pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+        let (t_code, t_wake, t_waited, t_armed) = net_wait_blocked_cancel(client, 4u8)
+        assert t_code == std.os.ECANCELED
+        assert t_armed
+        assert t_waited >= 40_000_000
+        assert t_wake < 120_000_000
+
+        let (r_code, r_wake) = net_wait_call_blocked_cancel(.Recv, client)
+        assert r_code == std.os.ECANCELED && r_wake < 120_000_000
+        let (state, _) = net_fd_block_state(client.borrow().raw_fd())
+        assert state is .Blocking
+    }
+}
+
+/// Exercises wake-cell caching, zero-alloc budget fallback, expired-deadline skip, kernel-level
+/// drain/re-arm, and teardown on the calling thread (must be a managed worker on Windows).
+priv fn net_test_wake_lifecycle(udp: std.os.Fd) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
+    net_test_wake_exit()
+    assert net_wake_tls_get() == 0
+    defer net_test_wake_exit()
+
+    // An exhausted heap-allocation budget must fall back to 0 instead of trapping.
+    assert net_test_wake_get_no_alloc() == 0
+    assert net_wake_tls_get() == 0
+
+    let raw = udp.borrow().raw_fd()
+    let to = std.sys.SocketAddr.localhost(std.sys.Net.local_port(udp)?)
+    if std.os.target() is .Windows {
+        let pin = win_socket_pin(raw)?
+        let sock = pin.handle
+        defer win_fd_unpin(move pin)
+        // Expired deadline must fail ETIMEDOUT without allocating a wake socket pair.
+        let exp_code = scope {
+            let btok = std.rt.enter_blocking(.Syscall)
+            defer std.rt.exit_blocking(btok)
+            let now = std.rt.monotonic_ns()
+            match (try win_net_try_armed(sock, std.sys.WSA_POLLRDNORM, 1u32, now, 0)) {
+                .Ok(_) => 0,
+                .Err(e) => e.code,
+            }
+        }
+        assert exp_code == std.os.ETIMEDOUT
+        assert net_wake_tls_get() == 0
+
+        // An already-ready socket must return without opening a loopback wake pair.
+        let _ = std.sys.Net.send_to(udp, to, b"r0")?
+        let rprobe = std.sys.WsaPollFd.new(sock, std.sys.WSA_POLLRDNORM)
+        assert (provide { WinNetSys } { WinNetSys.wsa_poll(mut rprobe, 1u32, 1000i32) }) > 0
+        scope {
+            let btok = std.rt.enter_blocking(.Syscall)
+            defer std.rt.exit_blocking(btok)
+            win_net_wait_ready_sliced(raw, 1u8, std.rt.monotonic_ns())?
+        }
+        assert net_wake_tls_get() == 0
+        let rx = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_from(udp, mut rx, 16)?
+
+        // An idle armed wait must take the armed path (not `.Fallback`) and install the cell.
+        let idle = scope {
+            let btok = std.rt.enter_blocking(.Syscall)
+            defer std.rt.exit_blocking(btok)
+            win_net_poll_armed(sock, std.sys.WSA_POLLRDNORM, 20i32, 0)?
+        }
+        assert idle is .Empty
+        assert net_wake_tls_get() != 0
+    } else {
+        // An expired deadline inside a live scope must not allocate a wake cell.
+        let expired = scope {
+            let btok = std.rt.enter_blocking(.Syscall)
+            defer std.rt.exit_blocking(btok)
+            let now = std.rt.monotonic_ns()
+            provide { std.os.Libc } {
+                net_poll_slice(raw, std.os.POLLIN, .Some(now), .Some(now))?
+            }
+        }
+        assert expired is .Some(false)
+        assert net_wake_tls_get() == 0
+    }
+
+    let c1 = net_wake_cell_get()
+    assert c1 != 0
+    assert net_wake_cell_get() == c1
+    assert net_wake_tls_get() == c1
+    assert !wake_cell_has_cancel(c1)
+    assert net_test_wake_probe(c1, 0) == 0
+
+    // Two trigger/drain cycles verify EV_CLEAR / eventfd / Winsock clear in the kernel and re-arm.
+    let pre_ms: i32 = if std.os.target() is .Windows { 1000 } else { 0 }
+    for _ in 0..2 {
+        std.rt.poll_cancel_wake(c1)
+        assert wake_cell_has_cancel(c1)
+        assert net_test_wake_probe(c1, pre_ms) == 1
+        assert wake_cell_drain(c1)
+        assert !wake_cell_has_cancel(c1)
+        assert net_test_wake_probe(c1, 0) == 0
+    }
+
+    if std.os.target() is .Windows {
+        let pin = win_socket_pin(raw)?
+        let sock = pin.handle
+        defer win_fd_unpin(move pin)
+        let _ = std.sys.Net.send_to(udp, to, b"hi")?
+        let ready = scope {
+            let btok = std.rt.enter_blocking(.Syscall)
+            defer std.rt.exit_blocking(btok)
+            win_net_poll_armed(sock, std.sys.WSA_POLLRDNORM, 1000i32, 0)?
+        }
+        assert ready is .Ready(_)
+    } else {
+        let idle_empty = scope {
+            let btok = std.rt.enter_blocking(.Syscall)
+            defer std.rt.exit_blocking(btok)
+            provide { std.os.Libc } {
+                net_test_poll_armed_empty(raw, std.os.POLLIN, 10)?
+            }
+        }
+        assert idle_empty
+        let _ = std.sys.Net.send_to(udp, to, b"hi")?
+        let ready = scope {
+            let btok = std.rt.enter_blocking(.Syscall)
+            defer std.rt.exit_blocking(btok)
+            let now = std.rt.monotonic_ns()
+            provide { std.os.Libc } {
+                net_poll_slice(raw, std.os.POLLIN, .Some(now + 1_000_000_000), .Some(now))?
+            }
+        }
+        assert ready is .Some(true)
+    }
+
+    net_test_wake_exit()
+    assert net_wake_tls_get() == 0
+    net_test_wake_exit()
+    assert net_wake_tls_get() == 0
+}
+
+@timeout(ms: 5000)
+test "Net.Live: thread-local cancel wake cell caches, drains, re-arms, and clears on teardown" {
+    if !net_wait_testable() { return }
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let udp = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move udp)
+        if std.os.target() is .Windows {
+            // Unmanaged Windows threads must skip caching to avoid `closesocket` in `FlsAlloc`.
+            if !net_test_is_managed_worker() {
+                assert net_wake_cell_get() == 0
+                assert net_wake_tls_get() == 0
+            }
+            let started = std.sync.WaitFlag.new()
+            defer started.close()
+            let ok = scope {
+                let w = fork {
+                    started.notify_all()
+                    assert net_test_is_managed_worker()
+                    try {
+                        net_test_wake_lifecycle(udp)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                        std.os.Errno { .. } => false,
+                    }
+                }
+                let _ = started.wait_timeout(4_000_000_000)
+                w.join() is .Ok(true)
+            }
+            assert ok
+        } else {
+            net_test_wake_lifecycle(udp)?
+            // POSIX `buf_flush` (called on `main` return and foreign-thread exit) must release a
+            // cached wake cell even when the thread's buffer cache is already empty.
+            std.rt.buf_flush()
+            let cm = net_wake_cell_get()
+            assert cm != 0
+            std.rt.buf_flush()
+            assert net_wake_tls_get() == 0
+        }
+    }
+}

@@ -340,8 +340,8 @@ git -C "$repo" add compiler/drive/cli_verdict_test.blood
 expect_fail_grep "Layer A includes compiler/drive/cli_verdict_test.blood" "cli_verdict_test.blood" --strict
 
 mkdir -p "$repo/compiler/eval"
-git -C "$repo" mv compiler/drive/cli_verdict_test.blood compiler/eval/interp_test.blood
-expect_fail_grep "Layer A scans the interpreter test runner" "compiler/eval/interp_test.blood:" --strict
+git -C "$repo" mv compiler/drive/cli_verdict_test.blood compiler/eval/test_runner.blood
+expect_fail_grep "Layer A scans the interpreter test runner" "compiler/eval/test_runner.blood:" --strict
 
 # 15. Zero-back-compat Layer B: B2_* cap enforced on uncommented prod .blood lines (cap 0); ignores
 #     hex literals, // comments, and test files; counts cli_verdict_test.blood.
@@ -1552,14 +1552,14 @@ if (cd "$repo" && sh "$tool" --strict >"$out" 2>&1); then
     no "Check #2 and #12 handle R5 scanner cases"
 else
     r5_hits=$(grep -c '^  pkg/r5_bad/copy_bad\.blood:' "$out" || true)
-    if [ "$r5_hits" = 16 ] \
+    if [ "$r5_hits" = 15 ] \
         && ! grep -qF "pkg/r5_bad/copy_bad.blood:2:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:4:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:6:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:7:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:8:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:9:" "$out" \
-        && grep -qF "pkg/r5_bad/copy_bad.blood:10:" "$out" \
+        && ! grep -qF "pkg/r5_bad/copy_bad.blood:10:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:11:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:12:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:13:" "$out" \
@@ -1661,7 +1661,7 @@ if (cd "$repo" && sh "$tool" --strict >"$out" 2>&1); then
     no "Check #2 and #12 handle R6 scanner cases"
 else
     r6_hits=$(grep -c '^  pkg/r6_bad/copy_bad\.blood:' "$out" || true)
-    if [ "$r6_hits" = 10 ] \
+    if [ "$r6_hits" = 9 ] \
         && ! grep -qF "pkg/r6_bad/copy_bad.blood:2:" "$out" \
         && grep -qF "pkg/r6_bad/copy_bad.blood:3:" "$out" \
         && grep -qF "pkg/r6_bad/copy_bad.blood:4:" "$out" \
@@ -1670,7 +1670,7 @@ else
         && grep -qF "pkg/r6_bad/copy_bad.blood:7:" "$out" \
         && grep -qF "pkg/r6_bad/copy_bad.blood:8:" "$out" \
         && grep -qF "pkg/r6_bad/copy_bad.blood:9:" "$out" \
-        && grep -qF "pkg/r6_bad/copy_bad.blood:10:" "$out" \
+        && ! grep -qF "pkg/r6_bad/copy_bad.blood:10:" "$out" \
         && grep -qF "pkg/r6_bad/copy_bad.blood:11:" "$out" \
         && grep -qF "pkg/r6_bad/copy_bad.blood:12:" "$out" \
         && ! grep -qF "Bytes	pkg/r6_zero:" "$out" \
@@ -1682,6 +1682,91 @@ else
     fi
 fi
 git -C "$repo" rm -qrf pkg/r6_zero pkg/r6_one pkg/r6_bad
+
+# Dotted `.is` (including trivia-separated `. is`) does not end `if` constructor lookahead, so
+# a following `is quote { ... }` pattern stays flagged in Checks #2 and #12 while `a.is && quote { ... } is _`
+# is stripped; `..is`, real second `is`, and fast-skip lines after `a.` remain accurate.
+mkdir -p "$repo/pkg/dotis_zero" "$repo/pkg/dotis_one" "$repo/pkg/dotis_bad"
+cat > "$repo/pkg/dotis_zero/a.blood" <<'BLOOD'
+fn dotis_ok(a: bool, x: u64, foo: u64) {
+    if a.is && quote { Bytes } is _ { }
+    if a. is && quote { Bytes } is _ { }
+    let s = "x".
+    len()
+    quote { Bytes }
+}
+BLOOD
+cat > "$repo/pkg/dotis_one/a.blood" <<'BLOOD'
+fn dotis_one(a: bool, quote: bool) {
+    if a.is && quote { 1 } is quote { Bytes } { }
+    if a. is && quote { 1 } is quote { Bytes } { }
+    if a.
+    is && quote { 1 } is quote { Bytes } { }
+    if a. /* c */ is && quote { 1 } is quote { Bytes } { }
+    if a. // c
+    is && quote { 1 } is quote { Bytes } { }
+    let s = "x".
+    len()
+    if quote { let b: Bytes = 0 }
+    let y = a.
+    // comment preserves prev_dot
+    quote { v: Bytes }
+}
+BLOOD
+printf 'fn dotis_vt(a: bool) {\n    let y = a.\013\n    quote { v: Bytes }\n    let z = a.\014// c\n    quote { v: Bytes }\n}\n' > "$repo/pkg/dotis_one/vt.blood"
+cat > "$repo/pkg/dotis_bad/copy_bad.blood" <<'BLOOD'
+fn dotis_bad(a: bool, b: bool, x: u64, y: u64, quote: bool) {
+    if a.is && quote { 1 } is quote { x.copy() } { }
+    if a. is && quote { 1 } is quote { x.copy() } { }
+    if a.
+    is && quote { 1 } is quote { x.copy() } { }
+    if a. /* c */ is && quote { 1 } is quote { x.copy() } { }
+    if a. // c
+    is && quote { 1 } is quote { x.copy() } { }
+    if match a.is { _ => b } is quote { x } | quote { y.copy() } { }
+    if match a. is { _ => b } is quote { x } | quote { y.copy() } { }
+    if match a.is { _ => b } is quote { x: quote { x.copy() } } | _ { }
+    if a.is is _ && quote { x.copy() } is _ { }
+    if a. is is _ && quote { x.copy() } is _ { }
+    if a..is && quote { x.copy() } is _ { }
+    if a.. is && quote { x.copy() } is _ { }
+    if a...is && quote { x.copy() } is _ { }
+    let s = "x".
+    len()
+    quote { x.copy() }
+    let s2 = "x".
+    len()
+    if quote { x.copy() }
+    a.
+    // comment preserves prev_dot
+    quote { x.copy() }
+}
+BLOOD
+printf 'fn dotis_bad_vt(a: bool, x: u64) {\n    let y = a.\013\n    quote { v: x.copy() }\n    let z = a.\014// c\n    quote { v: x.copy() }\n}\n' > "$repo/pkg/dotis_bad/vt_bad.blood"
+cat > "$repo/tools/symbol-ratchet.tsv" <<'TSV'
+Bytes	pkg/dotis_bad	0
+Bytes	pkg/dotis_one	8
+Bytes	pkg/dotis_zero	0
+TSV
+git -C "$repo" add pkg/dotis_zero pkg/dotis_one pkg/dotis_bad tools/symbol-ratchet.tsv
+if (cd "$repo" && sh "$tool" --strict >"$out" 2>&1); then
+    no "Check #2 and #12 handle dotted-is (incl. trivia) scanner cases"
+else
+    dotis_hits=$(grep -c '^  pkg/dotis_bad/copy_bad\.blood:' "$out" || true)
+    dotis_vt_hits=$(grep -c '^  pkg/dotis_bad/vt_bad\.blood:' "$out" || true)
+    if [ "$dotis_hits" = 15 ] \
+        && [ "$dotis_vt_hits" = 2 ] \
+        && ! grep -qF "pkg/dotis_bad/copy_bad.blood:19:" "$out" \
+        && grep -qF "pkg/dotis_bad/copy_bad.blood:22:" "$out" \
+        && ! grep -qF "Bytes	pkg/dotis_zero:" "$out" \
+        && ! grep -qF "Bytes	pkg/dotis_bad:" "$out" \
+        && grep -qF "Bytes	pkg/dotis_one: 9 (cap 8, +1)" "$out"; then
+        ok "Check #2 and #12 handle dotted-is (incl. trivia) scanner cases"
+    else
+        no "Check #2 and #12 handle dotted-is (incl. trivia) scanner cases (hits=$dotis_hits vt=$dotis_vt_hits)"
+    fi
+fi
+git -C "$repo" rm -qrf pkg/dotis_zero pkg/dotis_one pkg/dotis_bad
 
 # R7 scanner parity regressions (continued match-arm expressions vs new arm patterns,
 # constructor-enabled `is quote` patterns, and decimal/range literals in `if` `cannot_head`).
@@ -3051,7 +3136,7 @@ else
 fi
 
 # Check #16: compiler/ parity (shipped compiler modules, excluded test/manifest paths, and
-# Check #10's two reserved `*_test.blood` runner paths).
+# Check #10's reserved `*_test.blood` runner path).
 new_repo
 expect_ok_grep "Check #16 passes cleanly with no compiler files" \
     "ok   no inline test declarations in shipped compiler/ (0 file(s))" --strict
@@ -3076,7 +3161,7 @@ mkdir -p "$repo/compiler/sub" "$repo/compiler/eval" "$repo/compiler/drive"
 printf 'namespace compiler;\ntest "tracked" {}\n' > "$repo/compiler/bad.blood"
 printf 'namespace compiler;\ntest "nested" {}\n' > "$repo/compiler/sub/nested.blood"
 printf 'namespace compiler;\ntest "ws" {}\n' > "$repo/compiler/workspace.blood"
-printf 'namespace blood.eval;\ntest "runner1" {}\n' > "$repo/compiler/eval/interp_test.blood"
+printf 'namespace blood.eval;\ntest "runner1" {}\n' > "$repo/compiler/eval/test_runner.blood"
 printf 'namespace blood.drive;\ntest "runner2" {}\n' > "$repo/compiler/drive/cli_verdict_test.blood"
 printf 'namespace compiler;\ntest "other test" {}\n' > "$repo/compiler/eval/other_test.blood"
 git -C "$repo" add compiler
@@ -3089,7 +3174,7 @@ if [ "$_rc" -eq 1 ] \
     && grep -qF "compiler/bad.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
     && grep -qF "compiler/sub/nested.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
     && grep -qF "compiler/workspace.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
-    && grep -qF "compiler/eval/interp_test.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
+    && grep -qF "compiler/eval/test_runner.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
     && grep -qF "compiler/drive/cli_verdict_test.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
     && grep -qF "compiler/untracked.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
     && ! grep -qF "compiler/eval/other_test.blood" "$out" \
@@ -3387,7 +3472,7 @@ drift_repo() {
     printf '# A\n\nThe genesis.k2 file.\n' > "$repo/docs/a.md"
     printf '# Guides\n\n[x](x.md)\n\n```blood\nfn z() {}\n```\n' > "$repo/docs/guide/README.md"
     printf '# X\n\n```blood\nfn one() -> u64 {\n    1\n}\n```\n\n```blood\nPackage {\n    name: "app"\n}\n```\n' > "$repo/docs/guide/x.md"
-    printf 'namespace docs.guide.x\n\nfn one() -> u64 {\n    1\n}\n' > "$repo/docs/guide/examples.blood"
+    printf 'namespace docs.guide.x\n\nfn one() -> u64 {\n    1\n}\n' > "$repo/docs/guide/examples_tests.blood"
     printf '# id\nx\t110\tX\tAll about x\n' > "$repo/docs/guide/topics.tsv"
     printf '# Packages\n\n- `foo`: Foo\n' > "$repo/pkg/README.md"
     printf 'Package {\n    name: "foo"\n}\n' > "$repo/pkg/foo/package.blood"
@@ -3407,7 +3492,7 @@ drift_gen() {
 }
 
 drift_stale="not what compiler/drive/guide_data.blood has; run bdev gen-guide --out compiler/drive/guide_data.blood"
-drift_code="this code is not in docs/guide/examples.blood or pkg/ui/app/guide_tests.blood"
+drift_code="this code is not in docs/guide/examples_tests.blood or pkg/ui/app/guide_tests.blood"
 
 drift_repo
 expect_ok_grep "Check #18 passes a clean tree and lower-case k2 file names" "ok   docs drift (5 pages)" --strict
@@ -3495,7 +3580,7 @@ printf '# X\n<!-- include: docs/none.md -->\n' > "$repo/docs/guide/x.md"
 expect_fail_grep "Check #18 flags an include it can't read" "docs/guide/x.md:2: cannot include docs/none.md" --strict
 
 drift_repo
-sed 's/^    1$/  1/' "$repo/docs/guide/examples.blood" > "$repo/x.tmp" && mv "$repo/x.tmp" "$repo/docs/guide/examples.blood"
+sed 's/^    1$/  1/' "$repo/docs/guide/examples_tests.blood" > "$repo/x.tmp" && mv "$repo/x.tmp" "$repo/docs/guide/examples_tests.blood"
 expect_ok "Check #18 ignores indentation in guide code" --strict
 
 drift_repo
@@ -3549,7 +3634,7 @@ mkdir -p "$repo/docs/guide" "$repo/tools" "$repo/pkg/ui/app" "$repo/compiler/dri
 : > "$repo/docs/README.md"
 printf '# G\n' > "$repo/docs/guide/README.md"
 printf 'x\t110\tX\tAll about x\n' > "$repo/docs/guide/topics.tsv"
-printf 'fn z() {}\n' > "$repo/docs/guide/examples.blood"
+printf 'fn z() {}\n' > "$repo/docs/guide/examples_tests.blood"
 printf 'namespace ui.app.guide\n' > "$repo/pkg/ui/app/guide_tests.blood"
 printf 'priv const GUIDE_DOC_X: str = ""\n' > "$repo/compiler/drive/guide_data.blood"
 printf '# Packages\n' > "$repo/pkg/README.md"

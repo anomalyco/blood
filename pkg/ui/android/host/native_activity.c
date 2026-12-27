@@ -159,6 +159,8 @@ typedef struct BloodAndroidHost {
 #ifdef BLOOD_ANDROID_VIEW
     bool                        encoded, translucent;
     bool                        view_presented;
+    // -2 = not reported on this event, -1 = no timer, 0 = immediate, > 0 = relative delay ns.
+    int64_t                     next_wake_delay_ns;
     // Local references borrowed only during the JNI tick call.
     JNIEnv                     *view_env;
     jbooleanArray               surface_live;
@@ -1353,6 +1355,18 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_window_display(
     }
     (void)blood_android_unpin(s);
     return written;
+}
+
+BLOOD_ANDROID_EXPORT void blood_android_set_wake_delay(uint64_t host, int64_t delay_ns) {
+#ifdef BLOOD_ANDROID_VIEW
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (s == NULL) return;
+    s->next_wake_delay_ns = delay_ns < -1 ? -1 : delay_ns;
+    (void)blood_android_unpin(s);
+#else
+    (void)host;
+    (void)delay_ns;
+#endif
 }
 
 BLOOD_ANDROID_EXPORT uint64_t blood_ui_toggle_fullscreen(uint64_t host) {
