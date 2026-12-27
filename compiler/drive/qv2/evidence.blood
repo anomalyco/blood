@@ -670,13 +670,18 @@ priv fn qv2_catalog_lazy_collect<T>(
     paths: [str],
     skip_pkgs: Set<str>,
     map: |move V2Decl| -> T,
+    std_backing: blood.store_v2.StdBacking = blood.store_v2.StdBacking.empty(),
 ) -> Option<Vec<T>> needs { std.sys.Fs } {
     let try_eager = false
     let opened = catalog_open_lazy(cache_dir, slot, digest, mut try_eager) ?? return .None
     let CatalogLazyOpen { cat: lazy_cat, .. } = move opened
     defer { catalog_lazy_close(lazy_cat) }
-    let idx = catalog_index_open_with_offsets(cache_dir, slot, digest, lazy_cat.decl_count, lazy_cat.decls_start, lazy_cat.body_len) ?? return .None
-    let CatalogIndex { frozen, row_offsets } = move idx
+    let idx = catalog_index_open_with_offsets(
+        cache_dir, slot, digest, lazy_cat.decl_count, lazy_cat.decls_start, lazy_cat.body_len,
+    ) ?? return .None
+    let CatalogIndex { frozen: local_frozen, row_offsets } = move idx
+    let frozen = catalog_attach_std_base(mut lazy_cat, move local_frozen, std_backing)
+        ?? return .None
     defer { blood.ingest.frozen_checkout_index_close(frozen) }
     // Any pathless declaration would be invisible to the per-file walk below.
     if frozen.file_entries("").len() != 0u64 || blood.ingest.frozen_checkout_index_is_corrupt(frozen) { return .None }
@@ -705,7 +710,15 @@ priv fn qv2_catalog_lazy_collect<T>(
 /// skipped `std` declarations when `checkout_edit` left `decls` empty. Returns `.None` on any
 /// unmapped/missing/corrupt sidecar, unskipped mounted package, unnameable/empty path, pathless
 /// index row, or mismatched metadata so the caller falls back to `checkout_directory_in`.
-priv fn qv2_evidence_lazy_names(cache_dir: str, slot: CatalogSlot, digest: blood_core.ContentDigest, skip: [str], lib: QueryStd, program: blood.drive_core.PkgProgram) -> Option<Vec<blood_core.DefName>> needs { std.sys.Fs } {
+priv fn qv2_evidence_lazy_names(
+    cache_dir: str,
+    slot: CatalogSlot,
+    digest: blood_core.ContentDigest,
+    skip: [str],
+    lib: QueryStd,
+    program: blood.drive_core.PkgProgram,
+    std_backing: blood.store_v2.StdBacking = blood.store_v2.StdBacking.empty(),
+) -> Option<Vec<blood_core.DefName>> needs { std.sys.Fs } {
     // When nothing is skipped, `checkout_directory_in`'s single sequential read/verify/unpack avoids
     // opening `checkout.index` and decoding rows out of order.
     if skip.len() == 0 { return .None }
@@ -759,6 +772,7 @@ priv fn qv2_evidence_lazy_names(cache_dir: str, slot: CatalogSlot, digest: blood
     qv2_catalog_lazy_collect<blood_core.DefName>(
         cache_dir, slot, digest, paths.view_of(), skip_set,
         |move d| -> blood_core.DefName { move d.name },
+        std_backing,
     )
 }
 
@@ -798,10 +812,15 @@ priv fn qv2_evidence_members(mut owner: blood.store_v2.Session, request: blood.q
         .Roots(_) => return .None
     }
     if decls.len() == 0 && sites.reuse is .Some((digest, _)) {
-        if qv2_evidence_lazy_names(request.cache_dir, sites.reuse_slot, digest, skip.view_of(), lib, program) is .Some(names) {
+        if qv2_evidence_lazy_names(
+            request.cache_dir, sites.reuse_slot, digest, skip.view_of(), lib, program,
+            sites.reuse_backing,
+        ) is .Some(names) {
             return qv2_evidence_resolve_names(mut owner, move names)
         }
-        let table = checkout_directory_in(request.cache_dir, sites.reuse_slot, digest) ?? return .None
+        let table = checkout_directory_in(
+            request.cache_dir, sites.reuse_slot, digest, sites.reuse_backing,
+        ) ?? return .None
         return qv2_evidence_resolve_members(mut owner, table.declarations.view_of(), skip)
     }
     qv2_evidence_resolve_members(mut owner, decls, skip)
@@ -955,7 +974,15 @@ priv fn qv2_json_render(mut cs: blood.query.QuerySession, records: u64, request:
     let used_replay = resolved is .None
     let (obs, count, names) = match move resolved {
         .Some(value) => value
-        .None => try { cs.replay_evidence()? } catch {
+        .None => try {
+            // Clean incremental runs read stored BlobRef digests from verified memo leaf pages
+            // (matching qv2_fast_workspace_evidence); cold and failing runs keep the blob oracle.
+            if request.mode is .Incremental && cs.is_clean() && failures.len() == 0 {
+                cs.memo_replay_evidence()?
+            } else {
+                cs.replay_evidence()?
+            }
+        } catch {
             fault => return k2_render_query_message(k2_query_fault_kind(fault), "evidence: ${qv2_query_fault_text(fault)}", .Json)
         }
     }
@@ -1066,13 +1093,28 @@ priv fn qv2_scoped_decls_write(_cap: blood.drive.admit.WriteCap, cache_root: str
     // same-titled declaration if an untracked/empty file later disappears; both
     // `qv2_scoped_repeat_hit` and `qv2_host_roots` re-run `qv2_prepare_wanted` with live
     // `disk_files` against this subset (and verbatim `r#` / `decl.path` matches stay preserved).
+    let limit = decls.len() / 2
+    if limit == 0 { return }
     let prepared = qv2_prepare_wanted(decls.view_of(), wanted)
     let subset: Vec<V2Decl> = []
+    let min_bytes: u64 = 0
     for d in decls {
         let full = blood.declared_join(d.name.ns, d.name.label)
-        if qv2_wanted_args(d, full, prepared, .Workspace([])) { subset.push(d.clone()) }
+        if qv2_wanted_args(d, full, prepared, .Workspace([])) {
+            // Strict lower bound on `d`'s packed size (`bind.Pack` writes raw string bytes).
+            let str_bytes = std.u64.saturating_add(
+                std.u64.saturating_add(d.store_name.len(), d.name.pkg.len()),
+                std.u64.saturating_add(
+                    std.u64.saturating_add(d.name.ns.len(), d.name.label.len()),
+                    std.u64.saturating_add(d.lexical.len(), d.path.len()),
+                ),
+            )
+            min_bytes = std.u64.saturating_add(min_bytes, str_bytes)
+            if subset.len() >= limit || min_bytes > SCOPED_DECLS_MAX_BYTES { return }
+            subset.push(d.clone())
+        }
     }
-    if subset.len() == 0 || subset.len() > decls.len() / 2 { return }
+    if subset.len() == 0 { return }
     let tag = scoped_decls_slot_tag(slot)
     let bytes = blood_core.packed(ScopedDeclsEntry { catalog, slot_tag: tag, wanted: wanted.clone(), decls: move subset })
     if bytes.len() > SCOPED_DECLS_MAX_BYTES { return }

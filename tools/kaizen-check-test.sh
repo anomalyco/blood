@@ -102,30 +102,20 @@ expect_fail_grep_not() { # name present absent [extra-args...]
 
 # 1. Clean empty repo without ratchet file passes.
 new_repo
-expect_ok_grep "empty repo passes" "ok   folder shape (0 dir(s) >60, 0 prefix family(s) pinned)" --strict
+expect_ok_grep "empty repo passes" "ok   folder shape (0 prefix family(s) pinned)" --strict
 
-# 2. Exactly 40 loose files (no underscores) passes with no warning.
+# 2. >60 loose files (no underscores) passes with no warning or failure (no folder breadth cap).
 new_repo
-add_files "$repo" "pkg/foo" 40 "item"
-expect_ok "40 files passes without error" --strict
+add_files "$repo" "pkg/wide" 65 "item"
+expect_ok "65 distinct loose files passes without error" --strict
 if grep -qF "warn folder breadth" "$out"; then
-    no "40 files should not warn"
+    no "65 files should not emit breadth warning"
 else
-    ok "40 files prints no breadth warning"
+    ok "65 files prints no breadth warning"
 fi
 
-# 3. 41-60 files prints a non-fatal warning and still passes --strict.
+# 3. Excluded test/manifest/subdir files do not create prefix families.
 new_repo
-add_files "$repo" "pkg/foo" 41 "item"
-expect_ok_grep "41 files warns and passes --strict" "warn folder breadth 41-60 (1 dir(s)): pkg/foo (41)" --strict
-
-new_repo
-add_files "$repo" "pkg/foo" 60 "item"
-expect_ok_grep "60 files warns and passes --strict" "pkg/foo (60)" --strict
-
-# 4. Excluded test/manifest/subdir files do not inflate breadth or create prefix families.
-new_repo
-add_files "$repo" "pkg/foo" 40 "item"
 mkdir -p "$repo/pkg/foo/tests" "$repo/pkg/foo/std_tests" "$repo/pkg/foo/examples" "$repo/pkg/foo/refusals"
 : > "$repo/workspace.blood"
 : > "$repo/pkg/foo/package.blood"
@@ -138,39 +128,7 @@ mkdir -p "$repo/pkg/foo/tests" "$repo/pkg/foo/std_tests" "$repo/pkg/foo/examples
 : > "$repo/pkg/foo/examples/x_3.blood"
 : > "$repo/pkg/foo/refusals/x_4.blood"
 git -C "$repo" add pkg/foo
-expect_ok "excluded files do not trigger breadth or prefix" --strict
-if grep -qF "warn folder breadth" "$out"; then
-    no "excluded files should not trigger breadth warning"
-else
-    ok "excluded files stay out of 41-60 warning"
-fi
-
-# 5. 61 files without ratchet fails; pinned at 61 passes; growing to 62 fails; shrinking to 60 warns stale.
-new_repo
-add_files "$repo" "pkg/big" 61 "item"
-expect_fail_grep "61 files unlisted fails" "breadth  pkg/big: 61 loose non-test .blood files (cap 60, unlisted)" --strict
-mkdir -p "$repo/tools"
-printf 'breadth\tpkg/big\t-\t61\t# expires: 2027-01-10\n' > "$repo/tools/folder-shape-ratchet.tsv"
-git -C "$repo" add tools/folder-shape-ratchet.tsv
-expect_ok "61 files pinned with inline comment passes" --strict
-: > "$repo/pkg/big/item62.blood"
-git -C "$repo" add pkg/big/item62.blood
-expect_fail_grep "62 files exceeds cap 61" "breadth  pkg/big: 62 loose non-test .blood files (cap 61, +1)" --strict
-git -C "$repo" rm -qf pkg/big/item62.blood pkg/big/item61.blood
-expect_ok_grep "60 files with cap 61 warns stale" "breadth  pkg/big: now 60 (<= 60; delete cap 61)" --strict
-if grep -qF "warn stale folder-shape ratchet (1 entry(s))" "$out"; then
-    ok "60 files with cap 61 prints stale warn heading"
-else
-    no "60 files with cap 61 missing stale warn heading"
-fi
-
-# 6. Shrinking 63 -> 62 with cap 63 warns stale and asks to lower to 62.
-new_repo
-add_files "$repo" "pkg/big" 62 "item"
-mkdir -p "$repo/tools"
-printf 'breadth\tpkg/big\t-\t63\n' > "$repo/tools/folder-shape-ratchet.tsv"
-git -C "$repo" add tools/folder-shape-ratchet.tsv
-expect_ok_grep "62 files with cap 63 warns stale" "breadth  pkg/big: 62 loose non-test .blood files (cap 63 -> lower to 62)" --strict
+expect_ok "excluded files do not trigger prefix family" --strict
 
 # 7. Prefix family: 2 p_* passes; 3 p_* fails; single-char prefix ignored; trailing underscore ignored.
 new_repo
@@ -250,9 +208,9 @@ printf 'prefix\tpkg/b\tfoo\t3\nprefix\tpkg/a\tfoo\t3\n' > "$repo/tools/folder-sh
 git -C "$repo" add tools/folder-shape-ratchet.tsv
 expect_fail_grep "unsorted rows rejected" "out of LC_ALL=C sort order" --strict
 
-printf 'breadth\tpkg/a\t-\t60\n' > "$repo/tools/folder-shape-ratchet.tsv"
+printf 'breadth\tpkg/a\t-\t65\n' > "$repo/tools/folder-shape-ratchet.tsv"
 git -C "$repo" add tools/folder-shape-ratchet.tsv
-expect_fail_grep "breadth cap <= 60 rejected" "breadth cap must be > 60" --strict
+expect_fail_grep "breadth kind rejected" "unknown kind 'breadth' (want prefix)" --strict
 
 printf 'prefix\tpkg/a\tfoo_bar\t3\n' > "$repo/tools/folder-shape-ratchet.tsv"
 git -C "$repo" add tools/folder-shape-ratchet.tsv
@@ -3539,21 +3497,9 @@ drift_repo() {
     printf '# Packages\n\n- `foo`: Foo\n' > "$repo/pkg/README.md"
     printf 'Package {\n    name: "foo"\n}\n' > "$repo/pkg/foo/package.blood"
     printf '# cap\ndocs/README.md\t100\ndocs/a.md\t100\ndocs/guide/README.md\t100\npkg/README.md\t100\n' > "$repo/tools/docs-budget.tsv"
-    drift_gen
-    git -C "$repo" add docs tools pkg compiler
+    git -C "$repo" add docs tools pkg
 }
 
-# What `bdev gen-guide` writes for the one card.
-drift_gen() {
-    {
-        printf '        GuideTopicInfo { id: r#"x"#, title: r#"X"#, summary: r#"All about x"# },\n'
-        printf 'priv const GUIDE_DOC_X: str = r#"'
-        cat "$repo/docs/guide/x.md"
-        printf '"#\n'
-    } > "$repo/compiler/drive/guide_data.blood"
-}
-
-drift_stale="not what compiler/drive/guide_data.blood has; run bdev gen-guide --out compiler/drive/guide_data.blood"
 drift_code="this code is not in docs/guide/examples_tests.blood or pkg/ui/app/guide_tests.blood"
 
 drift_repo
@@ -3599,45 +3545,47 @@ expect_fail_grep "Check #18 flags an empty page" "docs/a.md: empty page" --stric
 
 drift_repo
 sed 's/    1/    2/' "$repo/docs/guide/x.md" > "$repo/x.tmp" && mv "$repo/x.tmp" "$repo/docs/guide/x.md"
-drift_gen
 expect_fail_grep "Check #18 flags guide code that CI doesn't compile" "docs/guide/x.md:3: $drift_code" --strict
 
 drift_repo
 printf '# X\n\n````markdown\n```blood\nfn two() {}\n```\n````\n\n~~~blood\nfn two() {}\n~~~\n\n```blood\nfn one() -> u64 {\n' > "$repo/docs/guide/x.md"
-drift_gen
 expect_fail_grep "Check #18 reads tilde fences" "docs/guide/x.md:9: $drift_code" --strict
 expect_fail_grep "Check #18 flags an unclosed code block" "docs/guide/x.md:13: unclosed code block" --strict
 expect_fail_grep "Check #18 skips code quoted in a longer fence" "docs drift (2 problem(s))" --strict
 
 drift_repo
-printf 'More.\n' >> "$repo/docs/guide/x.md"
-expect_fail_grep "Check #18 flags a card that grew" "docs/guide/x.md: $drift_stale" --strict
-sed '9,$d' "$repo/docs/guide/x.md" > "$repo/x.tmp" && mv "$repo/x.tmp" "$repo/docs/guide/x.md"
-expect_fail_grep "Check #18 flags a card that lost its end" "docs/guide/x.md: $drift_stale" --strict
+printf '// retired\n' > "$repo/compiler/drive/guide_data.blood"
+expect_fail_grep "Check #18 rejects retired guide_data.blood" "compiler/drive/guide_data.blood: retired generated file; delete it" --strict
 
 drift_repo
-git -C "$repo" rm -qf docs/guide/x.md
-printf '# Guides\n' > "$repo/docs/guide/README.md"
-printf '# id\n' > "$repo/docs/guide/topics.tsv"
-expect_fail_grep "Check #18 flags a deleted card that still ships" "docs/guide (0 cards): $drift_stale" --strict
+printf 'x\t110\tX\nBad\t0\t\t\nstd\t10\tS\tS\nx\t110\tX\tOk\nx\t110\tX\tDup\nbig\t18446744073709551616\tB\tB\nplus\t+10\tP\tP\n' > "$repo/docs/guide/topics.tsv"
+expect_fail_grep "Check #18 flags wrong topics.tsv field count" "docs/guide/topics.tsv:1: expected 4 tab-separated fields" --strict
+expect_fail_grep "Check #18 flags invalid topic id" "docs/guide/topics.tsv:2: invalid topic id 'Bad'" --strict
+expect_fail_grep "Check #18 flags invalid max_bytes" "docs/guide/topics.tsv:2: invalid max_bytes '0'" --strict
+expect_fail_grep "Check #18 flags empty title/summary" "docs/guide/topics.tsv:2: empty title or summary for 'Bad'" --strict
+expect_fail_grep "Check #18 flags reserved topic id" "docs/guide/topics.tsv:3: reserved topic id 'std'" --strict
+expect_fail_grep "Check #18 flags duplicate topic id" "docs/guide/topics.tsv:5: duplicate topic id 'x'" --strict
+expect_fail_grep "Check #18 flags overflowing max_bytes" "docs/guide/topics.tsv:6: invalid max_bytes '18446744073709551616'" --strict
+expect_fail_grep "Check #18 flags signed max_bytes" "docs/guide/topics.tsv:7: invalid max_bytes '+10'" --strict
 
 drift_repo
-printf 'x\t100\tX\tMore about x\n' > "$repo/docs/guide/topics.tsv"
-expect_fail_grep "Check #18 flags a changed summary" "docs/guide/topics.tsv:1: $drift_stale" --strict
-printf 'x\t100\tY\tAll about x\n' > "$repo/docs/guide/topics.tsv"
-expect_fail_grep "Check #18 flags a changed title" "docs/guide/topics.tsv:1: $drift_stale" --strict
+{ printf 'x\t110\tX\tAll about x\n# '; awk 'BEGIN { for (i = 0; i < 65513; i++) printf "a"; printf "\n" }'; } > "$repo/docs/guide/topics.tsv"
+expect_ok "Check #18 accepts 65536-byte topics.tsv" --strict
+printf '#' >> "$repo/docs/guide/topics.tsv"
+expect_fail_grep "Check #18 rejects 65537-byte topics.tsv" "docs/guide/topics.tsv: 65537 bytes (cap 65536)" --strict
 
 drift_repo
 printf '# X\n<!-- include: docs/a.md -->\n"#\n' > "$repo/docs/guide/x.md"
-{
-    printf 'GuideTopicInfo { id: r#"x"#, title: r#"X"#, summary: r#"All about x"# },\npriv const GUIDE_DOC_X: str = r##"# X\n'
-    cat "$repo/docs/a.md"
-    printf '"#\n"##\n'
-} > "$repo/compiler/drive/guide_data.blood"
-expect_ok "Check #18 follows an include and longer raw strings" --strict
+expect_ok "Check #18 follows an include" --strict
 printf '# X\n\n```blood\n<!-- include: docs/code.txt -->\n```\n' > "$repo/docs/guide/x.md"
 printf 'fn two() {}\n' > "$repo/docs/code.txt"
 expect_fail_grep "Check #18 reads included code" "docs/guide/x.md:3: $drift_code" --strict
+printf '```blood\nfn two() {}\n```\n' > "$repo/docs/example.txt"
+printf '# X\n<!-- include:  docs/example.txt -->\n' > "$repo/docs/guide/x.md"
+expect_fail_grep "Check #18 reads two-space include directive" "docs/guide/x.md:2: $drift_code" --strict
+printf 'decoy\n' > "$repo/docs/a.md#sec"
+printf '# X\n<!-- include: docs/a.md#sec -->\n' > "$repo/docs/guide/x.md"
+expect_fail_grep "Check #18 rejects anchored include directive" "docs/guide/x.md:2: cannot include docs/a.md#sec" --strict
 printf '# X\n<!-- include: docs/none.md -->\n' > "$repo/docs/guide/x.md"
 expect_fail_grep "Check #18 flags an include it can't read" "docs/guide/x.md:2: cannot include docs/none.md" --strict
 
@@ -3698,7 +3646,6 @@ printf '# G\n' > "$repo/docs/guide/README.md"
 printf 'x\t110\tX\tAll about x\n' > "$repo/docs/guide/topics.tsv"
 printf 'fn z() {}\n' > "$repo/docs/guide/examples_tests.blood"
 printf 'namespace ui.app.guide\n' > "$repo/pkg/ui/app/guide_tests.blood"
-printf 'priv const GUIDE_DOC_X: str = ""\n' > "$repo/compiler/drive/guide_data.blood"
 printf '# Packages\n' > "$repo/pkg/README.md"
 printf 'docs/README.md\t100\n' > "$repo/tools/docs-budget.tsv"
 git -C "$repo" add docs/README.md
@@ -3707,34 +3654,17 @@ expect_fail_grep_not "Check #18 flags an empty docs/README.md without claiming n
 drift_repo
 printf 'uses K2\n' > "$repo/docs/note.txt"
 printf '# X\n<!-- include: docs/note.txt -->\n' > "$repo/docs/guide/x.md"
-{
-    printf '        GuideTopicInfo { id: r#"x"#, title: r#"X"#, summary: r#"All about x"# },\n'
-    printf 'priv const GUIDE_DOC_X: str = r#"# X\n'
-    cat "$repo/docs/note.txt"
-    printf '"#\n'
-} > "$repo/compiler/drive/guide_data.blood"
 expect_fail_grep "Check #18 flags retired terms in an include expansion" "docs/guide/x.md:2: retired term K2" --strict
 
 drift_repo
 printf 'clean\n' > "$repo/docs/K2.txt"
 printf '# X\n<!-- include: docs/K2.txt -->\n' > "$repo/docs/guide/x.md"
-{
-    printf '        GuideTopicInfo { id: r#"x"#, title: r#"X"#, summary: r#"All about x"# },\n'
-    printf 'priv const GUIDE_DOC_X: str = r#"# X\nclean\n'
-    printf '"#\n'
-} > "$repo/compiler/drive/guide_data.blood"
 git -C "$repo" add docs
 expect_fail_grep "Check #18 flags a retired term in an include directive" "docs/guide/x.md:2: retired term K2" --strict
 
 drift_repo
 printf 'Model B\nA SystemClock.\n' > "$repo/docs/note.txt"
 printf '# X\n<!-- include: docs/note.txt -->\n' > "$repo/docs/guide/x.md"
-{
-    printf '        GuideTopicInfo { id: r#"x"#, title: r#"X"#, summary: r#"All about x"# },\n'
-    printf 'priv const GUIDE_DOC_X: str = r#"# X\n'
-    cat "$repo/docs/note.txt"
-    printf '"#\n'
-} > "$repo/compiler/drive/guide_data.blood"
 expect_fail_grep "Check #18 flags Model B in an include expansion" "docs/guide/x.md:2: retired term Model B" --strict
 expect_fail_grep "Check #18 flags SystemClock in an include expansion" "docs/guide/x.md:2: retired term SystemClock" --strict
 
