@@ -83,4 +83,5 @@ Exit code is `0` when every generated program checks and agrees on a verdict acr
 - `src/edits.blood`: curated incremental-soundness corpus and seeded multi-step edit-chain generator.
 - `src/oracle.blood`: incremental step execution, output normalization, warm-vs-oracle comparison, shrinking, bisection, and parallel runner.
 - `src/ablate.blood`: `<cache>/v1/ws`-aware cache-layer ablation, effective-environment routing checks, and `repro.json`/`replay.sh` save/load.
-- `src/tests.blood` — unit tests (`blood test`) and `--self-test` checks.
+- `src/selftest.blood`: `--self-test` checks invoked by `src/main.blood`.
+- `src/diff_fuzz_tests.blood`: unit tests (`blood test`).
