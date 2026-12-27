@@ -1074,6 +1074,330 @@ pub fn FixedSizeBinaryView.bytes_at(v: FixedSizeBinaryView, i: u64) -> [u8] from
 // ListArray, FixedSizeListArray, StructArray, DictionaryArray
 // ---------------------------------------------------------------------------
 
+@derive(Copy)
+priv enum NullabilityCheck {
+    Enforce
+    Defer
+}
+
+@derive(Copy)
+priv enum ParentMask {
+    AllValid
+    Masked(NullView)
+}
+
+@derive(Copy)
+priv enum CandidateCheck {
+    Needed
+    Proven
+}
+
+@inline(always)
+priv fn list_offset_at(offsets: [u8], is_large: bool, slot: u64) -> u64 {
+    if is_large {
+        std.bytes.load_i64_le(offsets, slot * 8u64).to_u64()
+    } else {
+        std.bytes.load_i32_le(offsets, slot * 4u64).to_u64()
+    }
+}
+
+priv fn next_valid_run(nulls: NullView, start: u64, end: u64) -> Option<(u64, u64)> {
+    let i: u64 = start
+    while i < end && !nulls.is_valid(i) {
+        i += 1u64
+    }
+    if i == end { return .None }
+    let rs: u64 = i
+    i += 1u64
+    while i < end && nulls.is_valid(i) {
+        i += 1u64
+    }
+    .Some((rs, i))
+}
+
+priv fn array_range_all_valid(a: Array, start: u64, end: u64) -> bool {
+    let span: u64 = end - start
+    let nv: NullView = match a {
+        .Null(_) => return false
+        .Boolean(x) => x.nulls_view()
+        .Primitive(x) => x.nulls_view()
+        .Binary(x) => x.nulls_view()
+        .FixedSizeBinary(x) => x.nulls_view()
+        .List(x) => x.nulls_view()
+        .FixedSizeList(x) => x.nulls_view()
+        .Struct(x) => x.nulls_view()
+        .Dictionary(x) => x.keys.nulls_view()
+    }
+    if !nv.has_bitmap() { return true }
+    count_set_bits(nv.raw_bytes(), nv.bit_offset() + start, span) == span
+}
+
+priv fn array_has_active_null(a: Array, start: u64, end: u64, mask: ParentMask) -> bool {
+    let all_null: bool = a is .Null(_) || a.null_count() == a.len()
+    match mask {
+        .AllValid => all_null || !array_range_all_valid(a, start, end)
+        .Masked(pnv) => {
+            if !pnv.has_bitmap() {
+                return all_null || !array_range_all_valid(a, start, end)
+            }
+            if all_null {
+                let bit_off: u64 = pnv.bit_offset() + start
+                return count_set_bits(pnv.raw_bytes(), bit_off, end - start) > 0u64
+            }
+            let cur: u64 = start
+            while next_valid_run(pnv, cur, end) is .Some((rs, re)) {
+                if !array_range_all_valid(a, rs, re) { return true }
+                cur = re
+            }
+            false
+        }
+    }
+}
+
+/// Return true if `a` or any nested child stores nulls in a non-nullable slot (O(schema nodes)).
+priv fn has_required_null_candidate(a: Array, nullable: bool) -> bool {
+    if !nullable && a.null_count() > 0u64 { return true }
+    match a {
+        .List(x) => has_required_null_candidate(x.values.view(), x.item_field.nullable)
+        .FixedSizeList(x) => {
+            x.list_size > 0u64
+                && has_required_null_candidate(x.values.view(), x.item_field.nullable)
+        }
+        .Struct(x) => {
+            for i in 0u64..x.fields.len() {
+                if has_required_null_candidate(x.columns[i], x.fields[i].nullable) {
+                    return true
+                }
+            }
+            false
+        }
+        .Null(_) | .Boolean(_) | .Primitive(_) | .Binary(_)
+        | .FixedSizeBinary(_) | .Dictionary(_) => false
+    }
+}
+
+@derive(Copy)
+priv enum ChildSpanMap {
+    ListOffsets { offs: [u8], is_large: bool, offset: u64 }
+    FixedStep { offset: u64, list_size: u64 }
+}
+
+@inline(always)
+priv fn map_child_span(m: ChildSpanMap, rs: u64, re: u64) -> (u64, u64) {
+    match m {
+        .ListOffsets { offs, is_large, offset } => (
+            list_offset_at(offs, is_large, offset + rs),
+            list_offset_at(offs, is_large, offset + re),
+        )
+        .FixedStep { offset, list_size } => ((offset + rs) * list_size, (offset + re) * list_size)
+    }
+}
+
+priv fn validate_mapped_child_nullability(
+    own_nulls: NullBuffer,
+    own_len: u64,
+    values: Array,
+    child_nullable: bool,
+    span_map: ChildSpanMap,
+    start: u64,
+    end: u64,
+    mask: ParentMask,
+    cand: CandidateCheck
+) fails { Error } {
+    if start == end || own_nulls.null_count() == own_len { return }
+    let (total_cs, total_ce): (u64, u64) = map_child_span(span_map, start, end)
+    if total_cs == total_ce { return }
+    if cand is .Needed && !has_required_null_candidate(values, child_nullable) {
+        return
+    }
+    let own_has_nulls: bool = own_nulls.null_count() > 0u64
+    match mask {
+        .AllValid => {
+            if !own_has_nulls {
+                validate_array_nullability_range(
+                    values, child_nullable, total_cs, total_ce, .AllValid, .Proven,
+                )?
+                return
+            }
+            let nv: NullView = own_nulls.view()
+            let cur: u64 = start
+            while next_valid_run(nv, cur, end) is .Some((rs, re)) {
+                let (cs, ce): (u64, u64) = map_child_span(span_map, rs, re)
+                validate_array_nullability_range(
+                    values, child_nullable, cs, ce, .AllValid, .Proven,
+                )?
+                cur = re
+            }
+        }
+        .Masked(pnv) => {
+            let lnv: NullView = own_nulls.view()
+            let cur: u64 = start
+            while next_valid_run(pnv, cur, end) is .Some((ps, pe)) {
+                if !own_has_nulls {
+                    let (cs, ce): (u64, u64) = map_child_span(span_map, ps, pe)
+                    validate_array_nullability_range(
+                        values, child_nullable, cs, ce, .AllValid, .Proven,
+                    )?
+                } else {
+                    let sub: u64 = ps
+                    while next_valid_run(lnv, sub, pe) is .Some((rs, re)) {
+                        let (cs, ce): (u64, u64) = map_child_span(span_map, rs, re)
+                        validate_array_nullability_range(
+                            values, child_nullable, cs, ce, .AllValid, .Proven,
+                        )?
+                        sub = re
+                    }
+                }
+                cur = pe
+            }
+        }
+    }
+}
+
+priv fn validate_list_child_nullability(
+    a: ListArray,
+    start: u64,
+    end: u64,
+    mask: ParentMask,
+    cand: CandidateCheck
+) fails { Error } {
+    let span_map: ChildSpanMap = .ListOffsets {
+        offs: a.offsets.as_bytes(),
+        is_large: a.is_large,
+        offset: a.offset,
+    }
+    validate_mapped_child_nullability(
+        a.nulls, a.len, a.values.view(), a.item_field.nullable, span_map, start, end, mask, cand,
+    )?
+}
+
+priv fn validate_fsl_child_nullability(
+    a: FixedSizeListArray,
+    start: u64,
+    end: u64,
+    mask: ParentMask,
+    cand: CandidateCheck
+) fails { Error } {
+    let span_map: ChildSpanMap = .FixedStep { offset: a.offset, list_size: a.list_size }
+    validate_mapped_child_nullability(
+        a.nulls, a.len, a.values.view(), a.item_field.nullable, span_map, start, end, mask, cand,
+    )?
+}
+
+priv fn validate_struct_children_nullability(
+    a: StructArray,
+    start: u64,
+    end: u64,
+    mask: ParentMask,
+    cand: CandidateCheck
+) fails { Error } {
+    let nf: u64 = a.fields.len()
+    if start == end || nf == 0u64 || a.nulls.null_count() == a.len { return }
+    let own_has_nulls: bool = a.nulls.null_count() > 0u64
+    let single_proven: bool = nf == 1u64 && cand is .Proven
+    for i in 0u64..nf {
+        let child_nullable: bool = a.fields[i].nullable
+        if !single_proven && !has_required_null_candidate(a.columns[i], child_nullable) {
+            continue
+        }
+        match mask {
+            .AllValid => {
+                let next_mask: ParentMask = if own_has_nulls {
+                    .Masked(a.nulls.view())
+                } else {
+                    .AllValid
+                }
+                validate_array_nullability_range(
+                    a.columns[i], child_nullable, start, end, next_mask, .Proven,
+                )?
+            }
+            .Masked(pnv) => {
+                if !own_has_nulls {
+                    validate_array_nullability_range(
+                        a.columns[i], child_nullable, start, end, .Masked(pnv), .Proven,
+                    )?
+                } else {
+                    let own_mask: ParentMask = .Masked(a.nulls.view())
+                    let cur: u64 = start
+                    while next_valid_run(pnv, cur, end) is .Some((ps, pe)) {
+                        validate_array_nullability_range(
+                            a.columns[i], child_nullable, ps, pe, own_mask, .Proven,
+                        )?
+                        cur = pe
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Validate non-nullable constraints on active rows `[start, end)` of `a` and its live children.
+/// Null ancestor rows mask child slots per the Arrow columnar format; `start <= end <= a.len()`.
+priv fn validate_array_nullability_range(
+    a: Array,
+    nullable: bool,
+    start: u64,
+    end: u64,
+    mask: ParentMask,
+    cand: CandidateCheck
+) fails { Error } {
+    if start == end { return }
+    let nc: u64 = a.null_count()
+    if !nullable && nc > 0u64 && array_has_active_null(a, start, end, mask) {
+        fail Error.NullabilityViolation
+    }
+    if a is .Null(_) || nc == a.len() { return }
+    let child_cand: CandidateCheck = if !nullable && nc > 0u64 { .Needed } else { cand }
+    match a {
+        .List(x) => validate_list_child_nullability(x, start, end, mask, child_cand)?
+        .FixedSizeList(x) => validate_fsl_child_nullability(x, start, end, mask, child_cand)?
+        .Struct(x) => validate_struct_children_nullability(x, start, end, mask, child_cand)?
+        .Null(_) | .Boolean(_) | .Primitive(_) | .Binary(_)
+        | .FixedSizeBinary(_) | .Dictionary(_) => ()
+    }
+}
+
+/// Validate non-nullable constraints across all live slots of `a` with zero allocation.
+priv fn validate_field_nullability(a: Array, nullable: bool) fails { Error } {
+    if has_required_null_candidate(a, nullable) {
+        validate_array_nullability_range(a, nullable, 0u64, a.len(), .AllValid, .Proven)?
+    }
+}
+
+priv fn list_array_from_parts(
+    move item_field: Field,
+    is_large: bool,
+    move offsets: Buffer,
+    move values: Array,
+    move nulls: NullBuffer,
+    offset: u64,
+    len: u64,
+    check: NullabilityCheck
+) -> ListArray fails { Error } {
+    if !array_matches_type(values, item_field.data_type) {
+        fail Error.TypeMismatch
+    }
+    if nulls.len() != len { fail Error.LengthMismatch }
+    if is_large {
+        validate_offsets_i64(offsets.as_bytes(), offset, len, values.len())?
+    } else {
+        validate_offsets_i32(offsets.as_bytes(), offset, len, values.len())?
+    }
+    let out: ListArray = ListArray {
+        item_field: move item_field,
+        is_large,
+        offsets: move offsets,
+        values: Box.new(move values),
+        nulls: move nulls,
+        offset,
+        len,
+    }
+    if check is .Enforce {
+        validate_list_child_nullability(out, 0u64, len, .AllValid, .Needed)?
+    }
+    out
+}
+
 pub fn ListArray.from_parts(
     move item_field: Field,
     is_large: bool,
@@ -1083,27 +1407,9 @@ pub fn ListArray.from_parts(
     offset: u64,
     len: u64
 ) -> ListArray fails { Error } {
-    if !array_matches_type(values, item_field.data_type) {
-        fail Error.TypeMismatch
-    }
-    if !item_field.nullable && values.null_count() > 0u64 {
-        fail Error.NullabilityViolation
-    }
-    if nulls.len() != len { fail Error.LengthMismatch }
-    if is_large {
-        validate_offsets_i64(offsets.as_bytes(), offset, len, values.len())?
-    } else {
-        validate_offsets_i32(offsets.as_bytes(), offset, len, values.len())?
-    }
-    ListArray {
-        item_field: move item_field,
-        is_large,
-        offsets: move offsets,
-        values: Box.new(move values),
-        nulls: move nulls,
-        offset,
-        len,
-    }
+    list_array_from_parts(
+        move item_field, is_large, move offsets, move values, move nulls, offset, len, .Enforce,
+    )?
 }
 
 @inline(always)
@@ -1181,6 +1487,36 @@ pub fn ListArray.slice(a: ListArray, offset: u64, len: u64) -> ListArray fails {
     }
 }
 
+priv fn fixed_size_list_array_from_parts(
+    move item_field: Field,
+    list_size: i32,
+    move values: Array,
+    move nulls: NullBuffer,
+    offset: u64,
+    len: u64,
+    check: NullabilityCheck
+) -> FixedSizeListArray fails { Error } {
+    if list_size < 0i32 { fail Error.InvalidSchema }
+    if !array_matches_type(values, item_field.data_type) { fail .TypeMismatch }
+    let ls: u64 = list_size.to_u64()
+    let end_rows: u64 = checked_add_u64(offset, len)?
+    let need_vals: u64 = checked_mul_u64(end_rows, ls)?
+    if values.len() < need_vals { fail Error.LengthMismatch }
+    if nulls.len() != len { fail Error.LengthMismatch }
+    let out: FixedSizeListArray = FixedSizeListArray {
+        item_field: move item_field,
+        list_size: ls,
+        values: Box.new(move values),
+        nulls: move nulls,
+        offset,
+        len,
+    }
+    if check is .Enforce {
+        validate_fsl_child_nullability(out, 0u64, len, .AllValid, .Needed)?
+    }
+    out
+}
+
 pub fn FixedSizeListArray.from_parts(
     move item_field: Field,
     list_size: i32,
@@ -1189,22 +1525,9 @@ pub fn FixedSizeListArray.from_parts(
     offset: u64,
     len: u64
 ) -> FixedSizeListArray fails { Error } {
-    if list_size < 0i32 { fail Error.InvalidSchema }
-    if !array_matches_type(values, item_field.data_type) { fail .TypeMismatch }
-    if !item_field.nullable && values.null_count() > 0u64 { fail Error.NullabilityViolation }
-    let ls: u64 = list_size.to_u64()
-    let end_rows: u64 = checked_add_u64(offset, len)?
-    let need_vals: u64 = checked_mul_u64(end_rows, ls)?
-    if values.len() < need_vals { fail Error.LengthMismatch }
-    if nulls.len() != len { fail Error.LengthMismatch }
-    FixedSizeListArray {
-        item_field: move item_field,
-        list_size: ls,
-        values: Box.new(move values),
-        nulls: move nulls,
-        offset,
-        len,
-    }
+    fixed_size_list_array_from_parts(
+        move item_field, list_size, move values, move nulls, offset, len, .Enforce,
+    )?
 }
 
 @inline(always)
@@ -1262,20 +1585,39 @@ pub fn FixedSizeListArray.slice(a: FixedSizeListArray, offset: u64, len: u64) ->
     }
 }
 
+priv fn struct_array_from_parts(
+    move fields: Vec<Field>,
+    move columns: Vec<Array>,
+    move nulls: NullBuffer,
+    len: u64,
+    check: NullabilityCheck
+) -> StructArray fails { Error } {
+    if fields.len() != columns.len() { fail Error.ColumnCountMismatch }
+    for i in 0u64..fields.len() {
+        if columns[i].len() != len { fail Error.LengthMismatch }
+        if !array_matches_type(columns[i], fields[i].data_type) { fail .TypeMismatch }
+    }
+    if nulls.len() != len { fail Error.LengthMismatch }
+    let out: StructArray = StructArray {
+        fields: move fields,
+        columns: move columns,
+        nulls: move nulls,
+        offset: 0u64,
+        len,
+    }
+    if check is .Enforce {
+        validate_struct_children_nullability(out, 0u64, len, .AllValid, .Needed)?
+    }
+    out
+}
+
 pub fn StructArray.from_parts(
     move fields: Vec<Field>,
     move columns: Vec<Array>,
     move nulls: NullBuffer,
     len: u64
 ) -> StructArray fails { Error } {
-    if fields.len() != columns.len() { fail Error.ColumnCountMismatch }
-    for i in 0u64..fields.len() {
-        if columns[i].len() != len { fail Error.LengthMismatch }
-        if !array_matches_type(columns[i], fields[i].data_type) { fail .TypeMismatch }
-        if !fields[i].nullable && columns[i].null_count() > 0u64 { fail Error.NullabilityViolation }
-    }
-    if nulls.len() != len { fail Error.LengthMismatch }
-    StructArray { fields: move fields, columns: move columns, nulls: move nulls, offset: 0u64, len }
+    struct_array_from_parts(move fields, move columns, move nulls, len, .Enforce)?
 }
 
 @inline(always)
@@ -1409,6 +1751,7 @@ pub fn DictionaryArray.from_parts(
         fail Error.TypeMismatch
     }
     validate_dict_keys(key_type, keys, values.len())?
+    validate_field_nullability(values, true)?
     DictionaryArray { key_type, ordered, keys: move keys, values: Box.new(move values) }
 }
 
