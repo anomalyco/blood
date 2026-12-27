@@ -27,22 +27,32 @@ pub struct ImplBucket { all: Vec<u16> = [], by_head: Map<u64, Vec<u16>> = Map.ne
 
 pub struct ImplTable { at: Map<u32, u64> = Map.new(), buckets: Vec<ImplBucket> = [] }
 
+priv const IMPL_TAG_NAMED: u64 = 10
+
+/// Shared `(tag, word)` encoding for non-nominal bucketed constructors, reused by both
+/// `impl_head_key` and `impl_node_ctor`.
+priv fn impl_head_tag(node: blood.TyNode) -> Option<(u64, u64)> {
+    match node {
+        .Unit => .Some((1, 0))
+        .Bool => .Some((2, 0))
+        .Str => .Some((3, 0))
+        .Int { signed, bits } => .Some((4, (if signed { 256u64 } else { 0u64 }) | bits.to_u64()))
+        .Float { bits } => .Some((5, bits.to_u64()))
+        .Slice => .Some((6, 0))
+        .Buf => .Some((7, 0))
+        .Array { len, .. } => .Some((8, len.to_u64()))
+        .Tuple { items } => .Some((9, items.len()))
+        _ => .None
+    }
+}
+
 /// The head two types must share before matching can join them: the constructor, with an int's
 /// sign and width, a float's width, an array's length, a tuple's arity or a nominal's row. None for
 /// a head that takes no bucket.
 priv fn impl_head_key(node: blood.TyNode, row: Option<u32>) -> Option<u64> {
     let (tag, word): (u64, u64) = match node {
-        blood.TyNode.Unit => (1, 0)
-        blood.TyNode.Bool => (2, 0)
-        blood.TyNode.Str => (3, 0)
-        blood.TyNode.Int { signed, bits } => (4, (if signed { 256u64 } else { 0u64 }) | bits.to_u64())
-        blood.TyNode.Float { bits } => (5, bits.to_u64())
-        blood.TyNode.Slice { .. } => (6, 0)
-        blood.TyNode.Buf { .. } => (7, 0)
-        blood.TyNode.Array { len, .. } => (8, len.to_u64())
-        blood.TyNode.Tuple { items } => (9, items.len())
-        blood.TyNode.Named { .. } => match row { .Some(value) => (10, value.to_u64()), .None => return .None }
-        _ => return .None
+        .Named => match row { .Some(value) => (IMPL_TAG_NAMED, value.to_u64()), .None => return .None }
+        _ => impl_head_tag(node) ?? return .None
     }
     .Some((tag << 56) | word)
 }
@@ -146,6 +156,321 @@ priv fn impl_match_bucket(env: Env, core_types: blood.Types, table: ImplTable, r
     found
 }
 
+/// Shared impl-selection and evidence-tree depth cap (kept at 32 to match `requires_evidence_pure`
+/// and stay below downstream per-body evidence walkers capped at 64).
+priv const IMPL_DEPTH_MAX: u32 = 32
+/// Maximum distinct DAG nodes plus edges (`V + E`) visited when building one impl query's
+/// constructor multisets (also bounds acyclic type depth without depending on visit order).
+priv const IMPL_QUERY_WORK_MAX: u64 = 4096
+/// Maximum total selection and evidence steps within one root impl proof search (shared across
+/// `select_impl_open`, `bound_solve`, `evidence_depth`, `iter_step`, `impl_call`, and dot probes).
+priv const IMPL_PROOF_WORK_MAX: u64 = 4096
+
+/// One canonical base-type constructor in an impl query. Nominals use all sixteen origin bytes,
+/// so two paths or rows naming one declaration cannot make distinct termination keys.
+@derive(Copy, Eq, Ord, std.Hash)
+priv struct ImplCtor { priv tag: u64, priv a: u64 = 0, priv b: u64 = 0, priv word: u64 = 0 }
+
+@derive(Copy, Eq)
+priv struct ImplCtorCount { priv key: ImplCtor, priv count: u64 }
+
+/// Separate sorted constructor multisets for the receiver (`self_ty`, outer `view` stripped) and
+/// each supplied trait type argument, so moving a constructor from `self_ty` into an output-like
+/// trait argument (e.g. `A<u64> for Wrap<Wrap<Leaf>>` -> `A<Wrap<u64>> for Wrap<Leaf>`) is still
+/// recognized as progress.
+priv struct ImplQuery { priv self_ms: Vec<ImplCtorCount>, priv args_ms: Vec<Option<Vec<ImplCtorCount>>> }
+
+/// An active generic impl declaration and the pieces needed to build its query multisets lazily.
+/// Frames are only compared on `same_sig_row`, so the trait identity is already fixed by `row`.
+/// Non-recursive selections leave `query` as `None`; 0-generic impls are not pushed at all.
+priv struct ImplActive {
+    priv row: u64
+    priv ty: blood.TyId
+    priv trait_args: Vec<Option<blood.TyId>>
+    priv query: Option<ImplQuery> = .None
+}
+
+/// Scoped guard for `State.impl_active` and the shared `State.impl_work` budget.
+@derive(Copy)
+priv struct ImplProofMark { priv active_len: u64, priv owns_budget: bool }
+
+/// Begin an impl-proof scope. The outermost caller starts a fresh `IMPL_PROOF_WORK_MAX` budget
+/// (keyed on `impl_work_active`, not `depth == 0`); nested callers share it and restore only
+/// `impl_active` via `defer { impl_proof_end(mut s, mark) }`.
+priv fn impl_proof_begin(mut s: State) -> ImplProofMark {
+    let owns_budget = !s.impl_work_active
+    if owns_budget {
+        s.impl_work_active = true
+        s.impl_work = 0
+    }
+    ImplProofMark { active_len: s.impl_active.len(), owns_budget }
+}
+
+priv fn impl_proof_end(mut s: State, mark: ImplProofMark) {
+    s.impl_active.truncate(mark.active_len)
+    if mark.owns_budget {
+        s.impl_work_active = false
+        s.impl_work = 0
+    }
+}
+
+priv fn impl_proof_step(mut s: State, at: blood.Site) fails { blood.Unsupported } {
+    s.impl_work += 1
+    if s.impl_work > IMPL_PROOF_WORK_MAX { fail missing(at, .ImplDepth) }
+}
+
+priv fn impl_nominal_origin(node: blood.SigNode) -> Option<blood.NominalOrigin> {
+    match node {
+        .Struct { origin, .. } | .Enum { origin, .. } | .Refined { origin, .. }
+        | .Trait { origin, .. } | .Service { origin, .. } => .Some(origin)
+        _ => .None
+    }
+}
+
+/// Pack parameter binders (2 bits each) for `Fn` / `Closure` constructor keys. Exact for up to
+/// 64 parameters; wider signatures mix all binders into two 64-bit lanes (any collision could only
+/// make termination conservatively stricter, never accept an unproved impl).
+@overflow(wrap)
+priv fn impl_binder_bits(params: [blood.SigParam]) -> (u64, u64) {
+    let a: u64 = 0
+    let b: u64 = 0
+    if params.len <= 64 {
+        for i in 0..params.len {
+            let code: u64 = match params[i].binder { .View => 0, .Mut => 1, .Move => 2 }
+            if i < 32 { a = a | (code << (i * 2)) } else { b = b | (code << ((i - 32) * 2)) }
+        }
+        return (a, b)
+    }
+    a = 0xcbf2_9ce4_8422_2325
+    b = 0x9e37_79b9_7f4a_7c15
+    for i in 0..params.len {
+        let code: u64 = match params[i].binder { .View => 1, .Mut => 2, .Move => 3 }
+        a = (a ^ code) * 0x100_0000_01b3
+        b = (b ^ (code + i)) * 0xbf58_476d_1ce4_e5b9
+    }
+    (a, b)
+}
+
+priv fn impl_node_ctor(env: Env, mut inf: InferTable, node: blood.TyNode, at: blood.Site) -> ImplCtor fails { blood.Unsupported } {
+    if impl_head_tag(node) is .Some((tag, word)) { return ImplCtor { tag, word } }
+    match node {
+        .Named { slot, .. } => {
+            let origin = impl_nominal_origin(nominal_sig_view(env, slot, at)?.node) ?? fail missing(at, .Malformed)
+            ImplCtor { tag: IMPL_TAG_NAMED, a: origin.a, b: origin.b }
+        }
+        .Never => ImplCtor { tag: 11 }
+        .Param { index } => ImplCtor { tag: 12, word: index.to_u64() }
+        .Simd { width, .. } => ImplCtor { tag: 13, word: width.to_u64() }
+        .Fn { params, .. } => {
+            let (a, b) = impl_binder_bits(params.view_of())
+            ImplCtor { tag: 14, a, b, word: params.len() }
+        }
+        .Closure { params, forwards_fails, .. } => {
+            let (a, b) = impl_binder_bits(params.view_of())
+            ImplCtor { tag: if forwards_fails { 16 } else { 15 }, a, b, word: params.len() }
+        }
+        .View => ImplCtor { tag: 17 }
+        .Mut => ImplCtor { tag: 18 }
+        .Variant { slot, variant } => {
+            let origin = impl_nominal_origin(nominal_sig_view(env, slot, at)?.node) ?? fail missing(at, .Malformed)
+            ImplCtor { tag: 19, a: origin.a, b: origin.b, word: variant.to_u64() }
+        }
+        .Infer { var } => ImplCtor { tag: 20, word: blood.Ordinal.index(InferTable.find(mut inf, var)) }
+        .Unit | .Bool | .Str | .Int | .Float | .Slice | .Buf | .Array | .Tuple => fail missing(at, .Malformed)
+    }
+}
+
+/// Compact reachable type DAG built by iterative DFS for reverse-topological multiplicity counting.
+priv struct ImplDag {
+    priv id_of: Map<u64, u64> = Map.new()
+    priv node_ty: Vec<u64> = []
+    /// `1` while active on the DFS stack (back-edge is a true cycle), `2` once finished.
+    priv color: Vec<u8> = []
+    priv kid_start: Vec<u64> = []
+    priv kid_end: Vec<u64> = []
+    /// Holds resolved `TyId` indices until DFS visits each edge, then dense `ImplDag` node ids.
+    priv flat_kids: Vec<u64> = []
+}
+
+priv fn ImplDag.discover(mut dag: ImplDag, mut inf: InferTable, types: blood.Types, ty_idx: u64, at: blood.Site, mut work: u64) -> u64 fails { blood.Unsupported } {
+    if ty_idx >= types.nodes.len() { fail missing(at, .Malformed) }
+    work += 1
+    if work > IMPL_QUERY_WORK_MAX { fail missing(at, .ImplDepth) }
+    let uid = dag.node_ty.len()
+    dag.id_of.insert(ty_idx, uid)
+    dag.node_ty.push(ty_idx)
+    dag.color.push(1)
+    let start = dag.flat_kids.len()
+    let ci: u64 = 0
+    while blood.ty_child_at(types.nodes[ty_idx], ci) is .Some(kid) {
+        work += 1
+        if work > IMPL_QUERY_WORK_MAX { fail missing(at, .ImplDepth) }
+        let rk = blood.Ordinal.index(InferTable.resolve(mut inf, types, kid))
+        if rk >= types.nodes.len() { fail missing(at, .Malformed) }
+        dag.flat_kids.push(rk)
+        ci += 1
+    }
+    dag.kid_start.push(start)
+    dag.kid_end.push(dag.flat_kids.len())
+    uid
+}
+
+/// Compute sorted constructor counts for one type DAG via iterative 3-color DFS and
+/// reverse-topological multiplicity accumulation (`O(V + E) + O(K log K)`), with checked `u64`
+/// addition. Only true cycles or out-of-range ids report `Construct.Malformed`; budget exhaustion
+/// and count overflow report `Construct.ImplDepth` independently of sibling visit order.
+priv fn impl_type_multiset(
+    env: Env,
+    mut inf: InferTable,
+    types: blood.Types,
+    root: blood.TyId,
+    at: blood.Site,
+    mut work: u64,
+) -> Vec<ImplCtorCount> fails { blood.Unsupported } {
+    let dag = ImplDag {}
+    let root_idx = blood.Ordinal.index(InferTable.resolve(mut inf, types, root))
+    let root_id = dag.discover(mut inf, types, root_idx, at, mut work)?
+    let stack: Vec<(u64, u64)> = [(root_id, dag.kid_start[root_id])]
+    let order: Vec<u64> = []
+    while stack.len() != 0 {
+        let top = stack.len() - 1
+        let (uid, cur) = stack[top]
+        if cur == dag.kid_end[uid] {
+            dag.color[uid] = 2
+            order.push(uid)
+            stack.truncate(top)
+        } else {
+            stack[top] = (uid, cur + 1)
+            let rk = dag.flat_kids[cur]
+            if dag.id_of.get_cloned(rk) is .Some(vid) {
+                if dag.color[vid] == 1 { fail missing(at, .Malformed) }
+                dag.flat_kids[cur] = vid
+            } else {
+                let vid = dag.discover(mut inf, types, rk, at, mut work)?
+                dag.flat_kids[cur] = vid
+                stack.push((vid, dag.kid_start[vid]))
+            }
+        }
+    }
+    let mult: Vec<u64> = Vec.filled(dag.node_ty.len(), 0)
+    mult[root_id] = 1
+    let counts: Map<ImplCtor, u64> = Map.new()
+    let oi = order.len()
+    while oi != 0 {
+        oi -= 1
+        let uid = order[oi]
+        let m = mult[uid]
+        let ctor = impl_node_ctor(env, mut inf, types.nodes[dag.node_ty[uid]], at)?
+        let prev = counts.get_cloned(ctor) ?? 0
+        let sum = prev.checked_add(m) ?? fail missing(at, .ImplDepth)
+        counts.insert(ctor, sum)
+        for ei in dag.kid_start[uid]..dag.kid_end[uid] {
+            let vid = dag.flat_kids[ei]
+            mult[vid] = mult[vid].checked_add(m) ?? fail missing(at, .ImplDepth)
+        }
+    }
+    let keys = counts.keys_view()
+    let vals = counts.values_view()
+    let out: Vec<ImplCtorCount> = Vec.with_capacity(keys.len)
+    for i in 0..keys.len { out.push(ImplCtorCount { key: keys[i], count: vals[i] }) }
+    out.sort_by { a, b => Ord.cmp(a.key, b.key) }
+    out
+}
+
+/// Strip outer `view` wrappers across resolved `Infer` links (matching `impl_match_bucket`).
+priv fn impl_strip_view(mut inf: InferTable, types: blood.Types, ty: blood.TyId) -> blood.TyId {
+    let cur = ty
+    for _ in 0..=types.nodes.len() {
+        let next = blood.ty_strip_view(types, InferTable.resolve(mut inf, types, cur))
+        if next == cur { return cur }
+        cur = next
+    }
+    cur
+}
+
+/// Build the per-position constructor multisets for `(self_ty, trait_args)` (Dickson-lemma product
+/// order). Runs only when an active generic impl declaration is re-entered.
+priv fn impl_query_build(env: Env, mut s: State, ty: blood.TyId, trait_args: [Option<blood.TyId>], at: blood.Site) -> ImplQuery fails { blood.Unsupported } {
+    let work: u64 = 0
+    let base_ty = impl_strip_view(mut s.elab.inf, s.b.g.types, ty)
+    let self_ms = impl_type_multiset(env, mut s.elab.inf, s.b.g.types, base_ty, at, mut work)?
+    let args_ms: Vec<Option<Vec<ImplCtorCount>>> = Vec.with_capacity(trait_args.len)
+    for arg in trait_args {
+        let ms: Option<Vec<ImplCtorCount>> = match arg {
+            .Some(t) => .Some(impl_type_multiset(env, mut s.elab.inf, s.b.g.types, t, at, mut work)?)
+            .None => .None
+        }
+        args_ms.push(ms)
+    }
+    ImplQuery { self_ms, args_ms }
+}
+
+/// Whether every count in `before` is retained in `after` (exact repeat or strict superset).
+/// Subsets and incomparable multisets may proceed.
+priv fn impl_multiset_non_decreasing(before: [ImplCtorCount], after: [ImplCtorCount]) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < before.len && j < after.len {
+        match Ord.cmp(before[i].key, after[j].key) {
+            .Less => return false
+            .Greater => j += 1
+            .Equal => {
+                if before[i].count > after[j].count { return false }
+                i += 1
+                j += 1
+            }
+        }
+    }
+    i == before.len
+}
+
+/// Whether `after` is non-decreasing in `self_ty` and every trait-argument position known (`.Some`)
+/// in both frames. Omitted (`[]`) or still-open (`.None`) trait arguments are skipped because impl
+/// matching is keyed on `(trait, self_ty)`.
+priv fn impl_query_non_decreasing(before: ImplQuery, after: ImplQuery) -> bool {
+    if !impl_multiset_non_decreasing(before.self_ms.view_of(), after.self_ms.view_of()) { return false }
+    if before.args_ms.len() != after.args_ms.len() { return true }
+    for k in 0..before.args_ms.len() {
+        if before.args_ms[k] is .Some(bm) && after.args_ms[k] is .Some(am) {
+            if !impl_multiset_non_decreasing(bm.view_of(), am.view_of()) { return false }
+        }
+    }
+    true
+}
+
+priv fn impl_active_enter(env: Env, mut s: State, row: u64, ty: blood.TyId, trait_args: [Option<blood.TyId>], at: blood.Site) fails { blood.Unsupported } {
+    let base_ty = blood.ty_strip_view(s.b.g.types, ty)
+    let repeated = for frame in s.impl_active {
+        if same_sig_row(env.sigs, frame.row.to_u32(), row.to_u32()) { break true }
+    } else { false }
+    let cached: Option<ImplQuery> = if repeated {
+        let after = impl_query_build(env, mut s, base_ty, trait_args, at)?
+        for i in 0..s.impl_active.len() {
+            if !same_sig_row(env.sigs, s.impl_active[i].row.to_u32(), row.to_u32()) { continue }
+            if s.impl_active[i].query is .None {
+                let old_ty = s.impl_active[i].ty
+                let old_args = s.impl_active[i].trait_args.clone()
+                let before = impl_query_build(env, mut s, old_ty, old_args.view_of(), at)?
+                s.impl_active[i].query = .Some(before)
+            }
+            if s.impl_active[i].query is .Some(before) && impl_query_non_decreasing(before, after) {
+                fail missing(at, .ImplDepth)
+            }
+        }
+        .Some(after)
+    } else { .None }
+    s.impl_active.push(ImplActive { row, ty: base_ty, trait_args: trait_args.to_vec(), query: cached })
+}
+
+/// Fill in the resolved trait arguments on an active frame pushed by `select_impl_open` with
+/// omitted `want = []` (used by `iter_step` and dot probes before proving the impl's bounds).
+priv fn impl_active_set_args(mut s: State, idx: u64, move trait_args: Vec<Option<blood.TyId>>) {
+    if idx < s.impl_active.len() {
+        s.impl_active[idx].trait_args = trait_args
+        s.impl_active[idx].query = .None
+    }
+}
+
 /// Result of selecting an impl given `Self` and any already-known trait arguments.
 pub enum ImplSelection { Found(ImplMatch), Missing, Open(ImplCandidate), Mismatch }
 
@@ -195,27 +520,56 @@ priv fn open_bind_count(binds: [Option<blood.TyId>]) -> u64 {
     open
 }
 
-/// A final lookup either supplies the complete trait arguments or relies on `Self` alone.
-pub fn select_impl(
-    env: Env, mut s: State, trait_: blood.SlotPath, ty: blood.TyId, want: Vec<blood.TyId>,
-    at: blood.Site,
-) -> Option<ImplMatch> fails { blood.Unsupported } {
-    let known = [Option.Some(a) for a in want]
-    match select_impl_depth(env, mut s, trait_, ty, known, at, 0)? {
+/// Collapse a selection at a final lookup site, refusing a still-open impl as `UnboundImplParam`.
+priv fn impl_selection_final(move sel: ImplSelection, at: blood.Site) -> Option<ImplMatch> fails { blood.Unsupported } {
+    match move sel {
         .Found(value) => .Some(value)
         .Missing | .Mismatch => .None
         .Open => fail missing(at, .UnboundImplParam)
     }
 }
 
+/// A final lookup either supplies the complete trait arguments or relies on `Self` alone.
+pub fn select_impl(
+    env: Env, mut s: State, trait_: blood.SlotPath, ty: blood.TyId, want: Vec<blood.TyId>,
+    at: blood.Site,
+) -> Option<ImplMatch> fails { blood.Unsupported } {
+    let known = [Option.Some(a) for a in want]
+    impl_selection_final(select_impl_depth(env, mut s, trait_, ty, known, at, 0)?, at)?
+}
+
 pub fn select_impl_depth(
     env: Env, mut s: State, trait_: blood.SlotPath, ty: blood.TyId,
     want: Vec<Option<blood.TyId>>, at: blood.Site, depth: u32,
 ) -> ImplSelection fails { blood.Unsupported } {
-    if depth > 32 { fail missing(at, .ImplDepth) }
+    let mark = impl_proof_begin(mut s)
+    defer { impl_proof_end(mut s, mark) }
+    select_impl_open(env, mut s, trait_, ty, want, at, depth)?
+}
+
+/// Select an impl and solve its generic arguments inside an enclosing `impl_proof_begin` scope.
+/// When a generic impl resolves to `.Found`, its `ImplActive` frame stays pushed until the caller's
+/// `defer { impl_proof_end(mut s, mark) }` runs (so evidence callers keep it across bound proofs);
+/// `.Missing`, `.Mismatch`, and `.Open` pop immediately, and 0-generic impls push no frame.
+priv fn select_impl_open(
+    env: Env, mut s: State, trait_: blood.SlotPath, ty: blood.TyId,
+    want: Vec<Option<blood.TyId>>, at: blood.Site, depth: u32,
+) -> ImplSelection fails { blood.Unsupported } {
+    if depth > IMPL_DEPTH_MAX { fail missing(at, .ImplDepth) }
+    impl_proof_step(mut s, at)?
     let found = match impl_match(env, mut s, trait_, ty, at)? {
-        .Some(value) => impl_solve(env, mut s, move value, want, at, depth)?
-        .None => ImplSelection.Missing
+        .Some(value) => {
+            let entry = s.impl_active.len()
+            errdefer { s.impl_active.truncate(entry) }
+            if value.binds.len() != 0 {
+                let row = row_of(env, value.slot, at)?
+                impl_active_enter(env, mut s, row, ty, want.view_of(), at)?
+            }
+            let solved = impl_solve(env, mut s, move value, want, at, depth)?
+            if !(solved is .Found) { s.impl_active.truncate(entry) }
+            solved
+        }
+        .None => .Missing
     }
     if found is .Found(value) {
         let stored = value.slot.clone()
@@ -270,6 +624,8 @@ priv fn impl_solve(
 /// lookups are never committed, so a caller that keeps reading `binds` (`infer_finish`) cannot
 /// close a call through a type the failed bound guessed or retain an uncommitted witness.
 pub fn bound_solve(env: Env, mut s: State, sig: blood.Sig, path: blood.SlotPath, mut binds: Vec<Option<blood.TyId>>, at: blood.Site, depth: u32) -> bool fails { blood.Unsupported } {
+    let mark = impl_proof_begin(mut s)
+    defer { impl_proof_end(mut s, mark) }
     let saved: Option<Vec<Option<blood.TyId>>> = Option.None
     let saved_lookups = s.impl_lookups.len()
     let fits = true
