@@ -143,6 +143,6 @@ They have no TLS 1.2 and don't check whether a certificate was revoked. They are
 ## The prebuilt standard library
 
 `blood` ships a prebuilt `std-store`. With local `std/package.blood`, commands stage `std/`, except
-POSIX unfrozen non-`std` `build`/`run` on a cold or backed private cursor matching `std/` (unbacked
-cursors and edits stay local). Elsewhere, `BLOOD_STD_STORE=DIR` fails if unreadable and
-`BLOOD_STD_STORE=0` loads no `std`; unset to restore.
+POSIX writable-store non-`std` `build`/`run` on a cold or backed private cursor matching `std/`.
+`BLOOD_STD_STORE=DIR` picks another copy; `0` stays local here and loads no `std` elsewhere (where
+unreadable `DIR` fails). Unset to restore.
