@@ -11,7 +11,7 @@ Depends only on `std` and `ui.tokens` (for `ATTR_*`, `COLOR_TAG_*`, `MOD_*`, `KE
 - `size_of<Style>() == 16`. `Style.attrs` stores only `STYLE_ATTR_MASK`
   (`bold | dim | italic | blink | reverse | hidden | strike | overline`). Underline state lives
   solely in `Style.underline: Underline` (never mirrored into `ATTR_UNDERLINE` / `ATTR_UNDERCURL`).
-- `PackedColor.raw`, `RowId.raw`, `RowGen.raw`, and `KittyFlags.bits` are `priv`.
+- `RowId.raw`, `RowGen.raw`, and `KittyFlags.bits` are `priv` (packed colors use `ui.tokens.PackedColor`).
 - `feed.blood` keeps the `u8x32` SIMD printable-ASCII fast path (`widen_ascii_cells`) and zero-alloc
   steady-state page recycling (`vt_warm_feed_zero_alloc` budget: `max_heap_allocs: 0`).
   - `feed_active` falls back to `feed_one_byte` whenever `!(p.state is .Ground)`, `utf8_need != 0`,
@@ -233,9 +233,11 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
   - `Block`: rectangular `[min(c0, c1)..=max(c0, c1)]` across `start.abs_row..=end.abs_row`, always `\n`-separated.
   - Join consecutive rows linked by `ROW_WRAP` with no `\n` (except `Block`), skip `WideTail`/`WideHead`, trim trailing
     unwrapped empty/space cells.
-- `selection_extract_html(s, sel, palette)`: HTML-escape `&`, `<`, `>`, `"`, `'` and wrap non-default styled runs
-  in `<span style="...">` using resolved hex `#rrggbb` colors from `palette` (resolving fg/bg against palette
-  `Foreground`/`Background` before swapping under `ATTR_REVERSE`; wrapped in `<pre>...</pre>`).
+- `selection_extract_html(s, sel, palette)`: HTML-escape `&`, `<`, `>`, `"`, `'` and emit every scalar `>= 0x80` as a
+  decimal numeric entity (`&#<n>;`, mapping surrogates and scalars `> 0x10FFFF` to `&#65533;`), wrapping non-default
+  styled runs in `<span style="...">` with inline CSS matching `pkg/vt/format/html.blood` and resolved hex `#rrggbb`
+  colors from `palette` (resolving fg/bg against palette `Foreground`/`Background` before swapping under
+  `ATTR_REVERSE`; wrapped in `<pre>...</pre>`).
 - `selection_evict_before(sel, evicted_rows)`: if `evicted_rows == 0`, return `.Some(sel)`.
   If `anchor.abs_row < evicted_rows || focus.abs_row < evicted_rows`, return `.None`;
   otherwise subtract `evicted_rows` from both.
@@ -283,8 +285,8 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
   - `screen_put_scalar(mut s: Screen, modes: Modes, cp_in: u32)`
   - `screen_apply_sgr(mut s: Screen, csi: CsiParams)`
   - `apply_sgr_basic(mut st: Style, code: u64)`
-  - `decode_sgr_ext_semi(kind: u64, rem: u64, a: u64, b: u64, c: u64, mut target: PackedColor) -> u64` and
-    `set_sgr_ext_color(mut st: Style, code: u64, col: PackedColor)`: shared semicolon-form extended-color
+  - `decode_sgr_ext_semi(kind: u64, rem: u64, a: u64, b: u64, c: u64, mut target: ui.tokens.PackedColor) -> u64` and
+    `set_sgr_ext_color(mut st: Style, code: u64, col: ui.tokens.PackedColor)`: shared semicolon-form extended-color
     decoder used by `parse_sgr_ext_color` (`ops.blood`) and `try_fast_csi` (`feed.blood`). Truncated
     colon-indexed forms (`38:5;1m`, `48:5;1m`, `58:5;1m`) stop the colon subparameter group at `;`,
     intentionally leaving the existing color unchanged and applying the trailing `;` attribute (unlike
@@ -326,7 +328,7 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
   6. `OSC 133 ; A / B / C / D[;exit]`: for `A`, when `s.cursor.col > 0 && s.cursor.col != s.effective_left(modes)`,
      first emit a fresh line (`CR` + `LF` respecting horizontal margins, matching `libghostty-vt`). Update `s.semantic`, call `s.invalidate_style_cache()`,
      record `PromptMark` in `s.marks`, and emit `Event.PromptMark(...)`.
-  7. Respect `modes.width_method()` via `ui.tokens.scalar_width` / `cluster_width_with` (and ZWJ/VS16/flag/GB9c width promotion
+  7. Respect `modes.width_method()` via `ui.tokens.scalar_width` / `str_width_with` (and ZWJ/VS16/flag/GB9c width promotion
      when `modes.grapheme_cluster` is true, scanning past zero-width extenders after an `InCB=Linker` for GB9c conjuncts).
      Under `?2027h`, nonzero-width `SpacingMark` scalars (e.g. Devanagari `U+093E`) remain in their own cell rather than
      collapsing `क + U+093E` into 1 cell under `WidthMethod.Unicode`, preserving `libghostty-vt` cursor advance (`काX` -> `col == 3`).
@@ -359,7 +361,7 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
   - 46-byte header: magic `BVTP`, version `1u8`, reserved `0u8`, little-endian `cols`, `rows_cap`, `start_row`, `row_count`, `epoch`.
   - Followed by live cells (`start_row..row_count`, raw `u64` LE), live `RowMeta` (`id`, `gen`,
     `flags`, `used_cols`), `StyleTable.entries` (at most `MAX_STYLE_ID + 1` entries; rejecting
-    non-canonical `PackedColor` encodings via `PackedColor.from_canonical_raw`, `attrs` bits outside
+    non-canonical `ui.tokens.PackedColor` encodings via `canonical_packed_color`, `attrs` bits outside
     `STYLE_ATTR_MASK`, invalid underline tags, a non-default entry at index `0` or any default style
     at index `>= 1`, and duplicate entries in `1..len` when rebuilding buckets via
     `StyleTable.rebuild_buckets`), `GraphemePool` (`scalars` + `spans`, at most

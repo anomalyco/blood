@@ -25,30 +25,129 @@ priv struct GlueInternIndex {
     priv rows: TableIndex = TableIndex.new()
 }
 
-pub fn glue_id(mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: AbiMemo, ty: u32) -> u64 {
-    intern_glue_indexed(mut fe.glue, mut fe.glue_index, m, mut memo, ty)
+/// Per-type ownership glue operation referenced by a unit; sets use `std.Flags8<TypeGlueOp>`.
+@derive(Copy, std.Eq, std.BitFlags)
+priv enum TypeGlueOp { Retain, Drop, BufCow, Rehome }
+
+/// Shard-cache key for one type glue operation on `tag`.
+priv fn glue_op_shard_key(op: TypeGlueOp, tag: str) -> str {
+    let pfx = match op {
+        .Retain => "tr:"
+        .Drop => "td:"
+        .BufCow => "tc:"
+        .Rehome => "th:"
+    }
+    "${pfx}${tag}"
 }
 
-priv fn intern_glue_indexed(mut ids: Vec<u32>, mut idx: GlueInternIndex, m: BirModule, mut memo: AbiMemo, ty: u32) -> u64 {
+/// Element type of a `std.Box<T>` struct, shared by glue demand walking and composite emission.
+priv fn memo_std_box_elem(m: BirModule, memo: AbiMemo, ty: u32) -> Option<u32> {
+    let BirTypeNode.Struct { def } = m.types[ty.to_u64()] else { return Option.None }
+    let Option.Some(srow) = memo_struct_row(memo, def) else { return Option.None }
+    let sd = m.structs[srow.to_u64()]
+    std_box_fields_elem(sd.fields, sd.field_ranges, m.types)
+}
+
+priv fn glue_id(mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: AbiMemo, ty: u32, op: TypeGlueOp) -> u64 {
+    intern_glue_indexed(mut fe.glue, mut fe.glue_ops, mut fe.glue_index, m, mut memo, ty, std.Flags8.of(op))
+}
+
+/// Child glue operations demanded when `ty` newly requires `added`, matching the callee edges of
+/// `write_type_glue_in` and `write_cell_disposers_in`.
+priv fn glue_child_ops(m: BirModule, mut memo: AbiMemo, ty: u32, added: std.Flags8<TypeGlueOp>) -> std.Flags8<TypeGlueOp> {
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Buf => {
+            let out = std.Flags8.empty<TypeGlueOp>()
+            if added.contains(.Retain) || added.contains(.BufCow) { out = out.with(.Retain) }
+            if added.contains(.Drop) { out = out.with(.Drop) }
+            out
+        }
+        BirTypeNode.RuntimeCell { kind, .. } => {
+            // Retain bumps only the refcount (or traps for SlabArena); only drop visits elem.
+            if !(kind is RuntimeCellKind.SlabArena) && added.contains(.Drop) { std.Flags8.of(TypeGlueOp.Drop) } else { std.Flags8.empty<TypeGlueOp>() }
+        }
+        BirTypeNode.Array | BirTypeNode.Tuple | BirTypeNode.Struct | BirTypeNode.Enum => {
+            let rd = added.intersection(std.Flags8.of(TypeGlueOp.Retain).with(.Drop))
+            if added.contains(.Rehome) && holds_inline_str(m, ty, mut memo) { rd.with(.Rehome) } else { rd }
+        }
+        _ => std.Flags8.empty<TypeGlueOp>()
+    }
+}
+
+priv fn intern_glue_child(mut ids: Vec<u32>, mut ops: Vec<std.Flags8<TypeGlueOp>>, mut idx: GlueInternIndex, m: BirModule, mut memo: AbiMemo, kid: u32, child_ops: std.Flags8<TypeGlueOp>) {
+    let own_ops = child_ops.intersection(std.Flags8.of(TypeGlueOp.Retain).with(.Drop))
+    let kops = if !own_ops.is_empty() && owns_buf(m, kid, mut memo) { own_ops } else { std.Flags8.empty<TypeGlueOp>() }
+    if child_ops.contains(.Rehome) && holds_inline_str(m, kid, mut memo) { kops = kops.with(.Rehome) }
+    if !kops.is_empty() {
+        let _ = intern_glue_indexed(mut ids, mut ops, mut idx, m, mut memo, kid, kops)
+    }
+}
+
+/// Interns `ty` in `ids` and widens `ops[id]` by `want`, propagating only newly added bits to
+/// children so recursive types terminate (at most 4 expansions per type). External pushes (assumed
+/// already transitively closed) or shrinks on `ids` resync `ops` with `std.Flags8.all()` without
+/// re-walking existing entries.
+priv fn intern_glue_indexed(mut ids: Vec<u32>, mut ops: Vec<std.Flags8<TypeGlueOp>>, mut idx: GlueInternIndex, m: BirModule, mut memo: AbiMemo, ty: u32, want: std.Flags8<TypeGlueOp>) -> u64 {
     let n = ids.len()
-    if n >= GLUE_INDEX_THRESHOLD || !idx.rows.is_empty() {
-        let id = idx.rows.intern<u32>(mut ids, ty)
-        if id < n { return id }
+    if ops.len() > n {
+        ops.truncate(n)
+    } else if ops.len() < n {
+        ops.reserve(n - ops.len())
+        while ops.len() < n { ops.push(std.Flags8.all<TypeGlueOp>()) }
+    }
+    let id: u64 = if n >= GLUE_INDEX_THRESHOLD || !idx.rows.is_empty() {
+        idx.rows.intern<u32>(mut ids, ty)
     } else {
-        for i in 0..n { if ids[i] == ty { return i } }
-        ids.push(ty)
+        let found = for i in 0..n { if ids[i] == ty { break i } } else { n }
+        if found == n { ids.push(ty) }
+        found
+    }
+    let added = if id == n {
+        ops.push(want)
+        want
+    } else {
+        let prev = ops[id]
+        let delta = want.difference(prev)
+        if delta.is_empty() { return id }
+        ops[id] = prev.union(want)
+        delta
+    }
+    if added.is_empty() { return id }
+    let child_ops = glue_child_ops(m, mut memo, ty, added)
+    if child_ops.is_empty() { return id }
+    if m.types[ty.to_u64()] is BirTypeNode.Enum { def } {
+        if memo_enum_row(memo, def) is Option.Some(at) {
+            let e = m.enums[at.to_u64()]
+            for vi in 0..e.variants.len() {
+                // Rehome never walks into recursive heap-cell variants.
+                let v_ops = if child_ops.contains(.Rehome) && is_cell(e, m, vi.to_u32()) {
+                    child_ops.without(.Rehome)
+                } else {
+                    child_ops
+                }
+                if v_ops.is_empty() { continue }
+                for f in e.variants[vi].fields {
+                    intern_glue_child(mut ids, mut ops, mut idx, m, mut memo, f.ty, v_ops)
+                }
+            }
+        }
+        return id
+    }
+    if memo_std_box_elem(m, memo, ty) is Option.Some(elem_ty) {
+        // Box<T> glue visits T directly rather than its physical buf<T> slot, and never rehomes.
+        intern_glue_child(mut ids, mut ops, mut idx, m, mut memo, elem_ty, child_ops.without(.Rehome))
+        return id
     }
     let kids = owned_children_memo(m, memo, ty)
     for j in 0..kids.len() {
-        let kid = kids[j]
-        if owns_buf(m, kid, mut memo) { let _ = intern_glue_indexed(mut ids, mut idx, m, mut memo, kid) }
+        intern_glue_child(mut ids, mut ops, mut idx, m, mut memo, kids[j], child_ops)
     }
-    n
+    id
 }
 
 pub fn glue_retain(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, ty: u32, ptr: str) fails { BodyGap } {
     if owns_buf(m, ty, mut memo.abi) {
-        let id = glue_id(mut fe, c, m, mut memo.abi, ty)
+        let id = glue_id(mut fe, c, m, mut memo.abi, ty, .Retain)
         let tag = memo_glue_tag(m, memo, id, ty)?
         let str_guarded = emit_guarded_str_glue_if_eligible(mut out, mut fe, m, memo, ty, tag, ptr, GlueOp.Retain)
         if !str_guarded && !emit_guarded_enum_glue_if_eligible(mut out, mut fe, m, mut memo, ty, tag, ptr, GlueOp.Retain) {
@@ -59,7 +158,7 @@ pub fn glue_retain(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut 
 
 /// Points the borrowed copy at `dst` back at the `str` bytes of its lender at `src` ([[rehome_borrowed_strs]]).
 pub fn glue_rehome(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, ty: u32, dst: str, src: str) fails { BodyGap } {
-    let id = glue_id(mut fe, c, m, mut memo.abi, ty)
+    let id = glue_id(mut fe, c, m, mut memo.abi, ty, .Rehome)
     let tag = memo_glue_tag(m, memo, id, ty)?
     inst_ir3(mut out, fe, "  call void @__blood_rehome_~0(ptr nonnull ~1, ptr nonnull ~2)", tag, dst, src)
 }
@@ -79,6 +178,11 @@ priv enum StrCapGuardStyle { Inline { n: u64 }, Glue }
 /// (inline, `%srcp_N` / `%sdcp_N` names, carrying `fe`'s `!dbg` metadata) and `write_type_glue_in`'s
 /// `__blood_retain_*` / `__blood_drop_*` bodies (passed `plain_frame()`, exact `%cp` / `%cap`
 /// names).
+/// Inline 16:1 branch weights matching LLVM's `cold`-call heuristic (94.12% / 5.88%) without
+/// needing reserved `!0`/`!1` nodes or propagating `cold` to callers with known-heap strings.
+priv const STR_GUARD_FAST_THEN_PROF: str = "!{!\"branch_weights\", i32 16, i32 1}"
+priv const STR_GUARD_FAST_ELSE_PROF: str = "!{!\"branch_weights\", i32 1, i32 16}"
+
 priv fn push_str_cap_guard_ir(mut out: str, fe: FnEmitter, ptr: str, sty: str, ci: u64, kind: GlueOp, style: StrCapGuardStyle, slow: str, fast: str) {
     let (cp, cap) = match (kind, style) {
         (GlueOp.Drop, StrCapGuardStyle.Inline { n }) => (ir_id("%sdcp_", n), ir_id("%sdcap_", n))
@@ -91,7 +195,10 @@ priv fn push_str_cap_guard_ir(mut out: str, fe: FnEmitter, ptr: str, sty: str, c
         GlueOp.Drop => {
             let stat = match style { StrCapGuardStyle.Inline { n } => ir_id("%sdst_", n), StrCapGuardStyle.Glue => "%stat" }
             push_ir_icmp(mut out, fe, stat, IcmpPred.Sle, "i64", cap, "0")
-            push_ir_cond_br(mut out, fe, stat, fast, slow)
+            inst_ir4(
+                mut out, fe, "  br i1 ~0, label %~1, label %~2, !prof ~3",
+                stat, fast, slow, STR_GUARD_FAST_THEN_PROF,
+            )
         }
         GlueOp.Retain => {
             let (own, bor, deep) = match style {
@@ -101,7 +208,10 @@ priv fn push_str_cap_guard_ir(mut out: str, fe: FnEmitter, ptr: str, sty: str, c
             push_ir_icmp(mut out, fe, own, IcmpPred.Sgt, "i64", cap, "0")
             push_ir_icmp(mut out, fe, bor, IcmpPred.Eq, "i64", cap, str_cap_borrowed_word())
             inst_ir3(mut out, fe, "  ~0 = or i1 ~1, ~2", deep, own, bor)
-            push_ir_cond_br(mut out, fe, deep, slow, fast)
+            inst_ir4(
+                mut out, fe, "  br i1 ~0, label %~1, label %~2, !prof ~3",
+                deep, slow, fast, STR_GUARD_FAST_ELSE_PROF,
+            )
         }
     }
 }
@@ -138,7 +248,8 @@ priv fn emit_guarded_str_glue_if_eligible(mut out: str, mut fe: FnEmitter, m: Bi
 /// borrowed `STR_CAP_BORROWED` strings (which must clone their bytes) via a two-part check
 /// (`cap > 0 || cap == STR_CAP_BORROWED`), NOT a single signed compare, skipping static
 /// `cap == 0` and other negative capacities (SSO and niches `!= STR_CAP_BORROWED`). So `None` at
-/// `STR_NICHE_FIRST`, `Some("")`, and SSO skip both ops, a borrowed `Some` drops nothing but
+/// `u64.MAX` (in `STR_NICHE_FIRST..=u64.MAX`), `Some("")`, and SSO skip both ops, a borrowed `Some`
+/// drops nothing but
 /// still retains, and a synthetic niche whose value equals `STR_CAP_BORROWED` still conservatively
 /// calls `Retain` glue while `Drop` skips every signed `cap <= 0`. Every other eligible
 /// payload-niche enum emits the inline niche-word guard via [[push_niche_live_ir]].
@@ -328,7 +439,7 @@ priv fn emit_flat_buf_drop_if_eligible(mut out: str, mut fe: FnEmitter, m: BirMo
 
 priv fn emit_drop_call(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, ty: u32, ptr: str) fails { BodyGap } {
     if emit_flat_buf_drop_if_eligible(mut out, mut fe, m, mut memo, ty, ptr)? { return }
-    let id = glue_id(mut fe, c, m, mut memo.abi, ty)
+    let id = glue_id(mut fe, c, m, mut memo.abi, ty, .Drop)
     let tag = memo_glue_tag(m, memo, id, ty)?
     let str_guarded = emit_guarded_str_glue_if_eligible(mut out, mut fe, m, memo, ty, tag, ptr, GlueOp.Drop)
     if !str_guarded && !emit_guarded_enum_glue_if_eligible(mut out, mut fe, m, mut memo, ty, tag, ptr, GlueOp.Drop) {
@@ -368,7 +479,7 @@ pub fn drop_reg(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut mem
         let ty = body_reg_ty(c, reg)
         let owned = owns_buf(m, ty, mut memo.abi)
         if owned || flags.needs_zero {
-            let ptr = "%areg_$reg"
+            let ptr = reg_cell(fe, reg)
             if owned { emit_drop_call(mut out, mut fe, c, m, mut memo, ty, ptr)? }
             if flags.needs_zero { zero_value(mut out, fe, c, m, mut memo, ty, ptr, ValueStorage.Register) }
         }
@@ -621,7 +732,7 @@ pub fn moving(fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: AbiMemo, r: u32) 
 
 pub fn mark_move(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, r: u32) {
     fe.moved.push(r)
-    if c.ownership.regs[r.to_u64()].needs_zero { zero_value(mut out, fe, c, m, mut memo, body_reg_ty(c, r), "%areg_$r", ValueStorage.Register) }
+    if c.ownership.regs[r.to_u64()].needs_zero { zero_value(mut out, fe, c, m, mut memo, body_reg_ty(c, r), reg_cell(fe, r), ValueStorage.Register) }
 }
 
 pub fn finish_copy(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, src: u32, ptr: str, movable: CopyMode) fails { BodyGap } {
@@ -671,29 +782,6 @@ priv fn replace_value(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, m
     }
 }
 
-/// Three-color DFS (`1` active on path, `2` finished) backed by `abi`'s nominal row indexes.
-priv fn type_is_cyclic_dfs_in(m: BirModule, abi: AbiMemo, ty: u32, mut state: Map<u32, u8>) -> bool {
-    if state.get_cloned(ty) is .Some(st) { return st == 1u8 }
-    let idx = ty.to_u64()
-    if idx >= m.types.len() { return false }
-    state.insert(ty, 1u8)
-    let kids = owned_children_memo(m, abi, ty)
-    if m.types[idx] is BirTypeNode.Slice { elem } { kids.push(elem) }
-    for kid in kids {
-        if type_is_cyclic_dfs_in(m, abi, kid, mut state) { return true }
-    }
-    state.insert(ty, 2u8)
-    false
-}
-
-/// Whether any cycle is reachable from `ty` through what it owns or a slice's element, using
-/// `abi`'s memoized struct and enum row indexes. Out-of-range type ids return `false`.
-priv fn type_is_cyclic_in(m: BirModule, abi: AbiMemo, ty: u32) -> bool {
-    if ty.to_u64() >= m.types.len() { return false }
-    let state: Map<u32, u8> = Map.new()
-    type_is_cyclic_dfs_in(m, abi, ty, mut state)
-}
-
 /// The generated op selects the load, never a last-use query. Loan effects have no
 /// machine instruction. Other families must reach their own lowering, not a no-op.
 /// A projected Take leaves its root occupied: the solver drops the remaining fields.
@@ -706,7 +794,7 @@ pub fn push_ownership_load(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModu
                 invalidate_union_caps(mut out, fe, at)
                 let (ptr, ty, compact) = walk_storage(mut out, mut fe, c, m, mut memo, at, false)?
                 if compact is .Some(count) {
-                    copy_c_words(mut out, mut fe, CWordCopy.Load, count, ptr, ir_id("%areg_", dst.to_u64()))
+                    copy_c_words(mut out, mut fe, CWordCopy.Load, count, ptr, reg_cell(fe, dst))
                     return
                 }
                 if place_has_union_field(at) { push_frozen_load(mut out, mut fe, c, m, mut memo, dst, ptr)? }
@@ -742,7 +830,7 @@ pub fn push_solved_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, m
             let (ptr, ty, compact) = walk_storage(mut out, mut fe, c, m, mut memo, place, true)?
             let r = operand_reg(src)
             if compact is .Some(count) {
-                copy_c_words(mut out, mut fe, CWordCopy.Store, count, ptr, ir_id("%areg_", r.to_u64()))
+                copy_c_words(mut out, mut fe, CWordCopy.Store, count, ptr, reg_cell(fe, r))
                 return
             }
             let is_replace = op is OwnershipOp.Replace

@@ -58,7 +58,7 @@ pub fn bench_sum(mut b: std.perf.Bencher) -> u64 {
 - Reuse buffers: `v.clear()`/`v.truncate(0)` keep capacity; `Vec.with_capacity<T>(n)`, `v.reserve(spare)`.
 - Hot output: `std.bytes.Bytes` (`push_byte`, `push_bytes`, `push_str`, `push_u64`, `push_hex`). Use `push_bytes(d[a..b])`, not byte by byte. `write_spare` appends without zero-filling first.
 - Repeated `s.byte(i)` on an owned `str` checks where the text lives each time; take `let b: [u8] = s` once.
-- Avoid `Vec.remove(0)` in loops (shifts the rest): use `std.VecDeque.pop_front`, a cursor, or `v.reverse()` + `v.pop()`.
+- Avoid `Vec.remove(0)` in loops (shifts the rest): use `std.VecDeque.pop_front`, a cursor, or `for x in move v`.
 - Replace loop scans with a `Map`/`Set`, sort once at the end, and move big buffers instead of cloning.
 
 ## Files and sockets
