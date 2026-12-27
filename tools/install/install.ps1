@@ -498,7 +498,7 @@ function Assert-BloodManifestDestinationsSafe {
         [AllowNull()]$Manifest
     )
 
-    foreach ($relDir in @("bin", "share", "share\blood", "share\blood\skill", "share\blood\migrations")) {
+    foreach ($relDir in @("bin", "share", "share\blood", "share\blood\skill", "share\blood\migrations", "share\blood\guide")) {
         $fullDir = [System.IO.Path]::GetFullPath((Join-Path $Root $relDir))
         Assert-BloodDestinationPathChainSafe -Root $Root -Path $fullDir -IncludePath
     }
@@ -2175,7 +2175,7 @@ function Invoke-BloodInstall {
             $podRel = ([string]$pod).Replace('/', '\').TrimEnd('\')
             if (-not [string]::IsNullOrWhiteSpace($podRel)) { [void]$priorOwnedDirSet.Add($podRel) }
         }
-        foreach ($extraName in @("skill", "migrations")) {
+        foreach ($extraName in @("skill", "migrations", "guide")) {
             $stagedExtra = Join-Path $payloadRoot "share\blood\$extraName"
             if (-not (Test-Path -LiteralPath $stagedExtra -PathType Container)) { continue }
             $extraRel = "share\blood\$extraName"
@@ -2282,7 +2282,7 @@ function Invoke-BloodInstall {
 
             # 6e. Swap optional share\blood\{skill,migrations} directories when present in the staged archive
             $swapPhase = "share-blood-extras"
-            foreach ($extraName in @("skill", "migrations")) {
+            foreach ($extraName in @("skill", "migrations", "guide")) {
                 $stagedExtra = Join-Path $payloadRoot "share\blood\$extraName"
                 if (-not (Test-Path -LiteralPath $stagedExtra -PathType Container)) { continue }
                 $liveExtra = Join-Path $liveShareBloodDir $extraName
@@ -2713,6 +2713,22 @@ function Invoke-BloodInstall {
         Write-Host "Blood $resolvedVersion installed to: $resolvedRoot"
         Write-Host "  blood.exe: $(Join-Path $liveBinDir 'blood.exe')"
         Write-Host "  std-store: $liveSlotDir"
+        foreach ($docSpec in @(
+            @{ Label = "Upgrade guide"; Rel = "migrations\UPGRADE.md" },
+            @{ Label = "API diff";      Rel = "migrations\api-diff.txt" },
+            @{ Label = "Agent skill";   Rel = "skill\SKILL.md" }
+        )) {
+            $docPath = Join-Path $liveShareBloodDir $docSpec.Rel
+            try {
+                Assert-BloodDestinationPathChainSafe -Root $resolvedRoot -Path $docPath -IncludePath
+                $docAttrs = Get-BloodAttributesOrNull -Path (Get-BloodNormalizedExtendedPath -Path $docPath)
+                if ($null -ne $docAttrs -and
+                    (($docAttrs -band [System.IO.FileAttributes]::Directory) -eq 0) -and
+                    (($docAttrs -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)) {
+                    Write-Host ("  {0}: {1}" -f $docSpec.Label, $docPath)
+                }
+            } catch {}
+        }
 
         if (-not $SkipDoctor) {
             Invoke-BloodToolchainDoctor -InstallBinDir $liveBinDir
