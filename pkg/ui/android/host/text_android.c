@@ -55,7 +55,9 @@ typedef struct {
 } TextWidth;
 
 // Font metrics that Android gave before. An empty text box asks for them in every frame.
-#define BLOOD_TEXT_METRICS 32u
+#define BLOOD_TEXT_METRICS_SETS 16u
+#define BLOOD_TEXT_METRICS_WAYS 4u
+#define BLOOD_TEXT_METRICS (BLOOD_TEXT_METRICS_SETS * BLOOD_TEXT_METRICS_WAYS)
 
 typedef struct {
     float pt; // 0 when the slot is empty
@@ -81,6 +83,7 @@ struct BloodAndroidText {
     bool encoded;
     TextWidth widths[BLOOD_TEXT_WIDTHS]; // guarded by mu
     TextMetrics metrics[BLOOD_TEXT_METRICS]; // guarded by mu
+    uint8_t metrics_hand[BLOOD_TEXT_METRICS_SETS]; // guarded by mu
 
     // Cached global references (released in `text_release_refs`).
     jclass cls_paint, cls_fm, cls_typeface, cls_rect, cls_bitmap, cls_config, cls_canvas;
@@ -843,6 +846,17 @@ float blood_android_text_measure(
     float pt = measure_size_normalize(t, size_pt);
     if (pt == 0.0f) return 0.0f;
 
+    if (text_len > 0u && text_len <= BLOOD_TEXT_WIDTH_BYTES && family_len == 0u
+        && t->mu_init && pthread_mutex_lock(&t->mu) == 0) {
+        TextWidth *hit = width_slot(t, text, text_len, pt, face, family_len);
+        if (hit != NULL && width_known(hit, text, text_len, pt, face)) {
+            float known = hit->width;
+            (void)pthread_mutex_unlock(&t->mu);
+            return known;
+        }
+        (void)pthread_mutex_unlock(&t->mu);
+    }
+
     JNIEnv *env = NULL;
     bool attached = false;
     if (!text_enter(t, &env, &attached)) return 0.0f;
@@ -882,16 +896,37 @@ bool blood_android_text_font_metrics(
     float pt = measure_size_normalize(t, size_pt);
     if (pt == 0.0f) return false;
 
+    uint32_t q = (uint32_t)(pt * 64.0f);
+    uint32_t set = ((q ^ (q >> 6u)) ^ (face * 31u)) & (BLOOD_TEXT_METRICS_SETS - 1u);
+    TextMetrics *base = &t->metrics[set * BLOOD_TEXT_METRICS_WAYS];
+    if (t->mu_init && pthread_mutex_lock(&t->mu) == 0) {
+        for (uint32_t w = 0u; w < BLOOD_TEXT_METRICS_WAYS; ++w) {
+            if (base[w].pt == pt && base[w].face == face) {
+                memcpy(out, base[w].values, sizeof(base[w].values));
+                (void)pthread_mutex_unlock(&t->mu);
+                return true;
+            }
+        }
+        (void)pthread_mutex_unlock(&t->mu);
+    }
+
     JNIEnv *env = NULL;
     bool attached = false;
     if (!text_enter(t, &env, &attached)) return false;
 
-    uint32_t size = (uint32_t)(pt * 64.0f);
-    TextMetrics *slot = &t->metrics[(size ^ (size >> 6) ^ face) % BLOOD_TEXT_METRICS];
-    if (slot->pt == pt && slot->face == face) {
-        memcpy(out, slot->values, sizeof(slot->values));
-        text_leave(t, attached);
-        return true;
+    TextMetrics *slot = NULL;
+    for (uint32_t w = 0u; w < BLOOD_TEXT_METRICS_WAYS; ++w) {
+        if (base[w].pt == pt && base[w].face == face) {
+            memcpy(out, base[w].values, sizeof(base[w].values));
+            text_leave(t, attached);
+            return true;
+        }
+        if (slot == NULL && base[w].pt == 0.0f) slot = &base[w];
+    }
+    if (slot == NULL) {
+        uint8_t hand = t->metrics_hand[set] & (BLOOD_TEXT_METRICS_WAYS - 1u);
+        slot = &base[hand];
+        t->metrics_hand[set] = (uint8_t)((hand + 1u) & (BLOOD_TEXT_METRICS_WAYS - 1u));
     }
 
     bool ok = false;
@@ -1015,6 +1050,31 @@ static bool text_ensure_scratch_array(
     return true;
 }
 
+// Pure-ASCII UTF-8 cannot contain color emoji (keycap sequences include
+// U+FE0F/U+20E3, both >= 0x80), and Canvas.drawText receives a plain String
+// with a single Paint color.
+static bool text_is_ascii(const uint8_t *text, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        if (text[i] >= 0x80u) return false;
+    }
+    return true;
+}
+
+// Skia premultiplies with SkAlpha255To256 ((c * (a + 1)) >> 8) or truncating
+// c * a / 255, and Bitmap.getPixels un-premultiplies back to straight sRGB.
+// Each step can lose under 1 LSB, so |u - c| * a <= 510 (2 * 255) for every
+// (c, a) in [0..255] x [1..255] (max 316/338 rounded, 498/506 truncated).
+static bool text_pixel_is_color(uint32_t p, uint32_t ink, bool encoded) {
+    uint32_t a = p >> 24;
+    if (a == 0u || (p & 0xffffffu) == (ink & 0xffffffu)) return false;
+    if (!encoded) return true;
+    for (unsigned shift = 0; shift < 24; shift += 8) {
+        int delta = (int)((p >> shift) & 255u) - (int)((ink >> shift) & 255u);
+        if (abs(delta) * (int)a > 510) return true;
+    }
+    return false;
+}
+
 bool blood_android_text_rasterize(
     BloodAndroidText *t, const uint8_t *text, uint64_t text_len, float size_pt,
     uint32_t face, const uint8_t *family, uint64_t family_len, float scale,
@@ -1133,6 +1193,7 @@ bool blood_android_text_rasterize_locale(
     // Compare premultiplied channels: getPixels rounds when undoing premultiplication.
     bool color = !t->encoded && ink != UINT32_MAX;
     if (!color) {
+        bool probe_color = !text_is_ascii(text, (size_t)text_len);
         alpha = malloc((size_t)total_px);
         if (!alpha) goto cleanup;
         jint chunk[BLOOD_TEXT_PIXEL_CHUNK];
@@ -1141,19 +1202,19 @@ bool blood_android_text_rasterize_locale(
             if (n > BLOOD_TEXT_PIXEL_CHUNK) n = BLOOD_TEXT_PIXEL_CHUNK;
             (*env)->GetIntArrayRegion(env, arr, (jsize)off, n, chunk);
             if (jni_clear_exc(env)) goto cleanup;
-            for (jsize k = 0; k < n; ++k) {
-                uint32_t p = (uint32_t)chunk[k];
-                alpha[off + k] = (uint8_t)(p >> 24);
-                if (!(p >> 24) || (p & 0xffffffu) == (ink & 0xffffffu)) continue;
-                if (!t->encoded) {
-                    color = true;
-                    break;
+            if (!probe_color) {
+                for (jsize k = 0; k < n; ++k) {
+                    alpha[off + (size_t)k] = (uint8_t)((uint32_t)chunk[k] >> 24);
                 }
-                for (unsigned shift = 0; shift < 24; shift += 8) {
-                    int delta = (int)((p >> shift) & 255) - (int)((ink >> shift) & 255);
-                    if (abs(delta) * (int)(p >> 24) > 255) color = true;
+            } else {
+                for (jsize k = 0; k < n; ++k) {
+                    uint32_t p = (uint32_t)chunk[k];
+                    alpha[off + (size_t)k] = (uint8_t)(p >> 24);
+                    if (text_pixel_is_color(p, ink, t->encoded)) {
+                        color = true;
+                        break;
+                    }
                 }
-                if (color) break;
             }
             off += (size_t)n;
         }
