@@ -19,8 +19,10 @@
 ///
 /// `HostLookup.resolve`, lazy `tls.TrustStore.system()`, `Poll.open`, `Poll.wait_timers`,
 /// `Waker.wake`, every `WaitFlag` wait, `WaitFlag.notify_all`, and `ClientReactorCore.shutdown`
-/// all run strictly outside the mutex. Exiting the `provide { Client.Reactor(config) }` scope
-/// (normally or via `?`) runs `defer reactor_hub_shutdown(move hub)`, closing every active,
+/// all run strictly outside the mutex. Complete response bodies already buffered with their
+/// headers are detached into `ReadyBodies` so `read_body` and `close_body` complete without waking
+/// or waiting on the leader. Exiting the `provide { Client.Reactor(config) }` scope
+/// (normally or via `?`) runs `defer reactor_hub_shutdown_tls(move hub)`, closing every active,
 /// idle, and closing socket, freeing the `Poller`, and releasing the `Waker`.
 namespace http
 
@@ -166,6 +168,7 @@ priv struct ReactorHub {
     priv stat_open_body: u64,
     priv stat_active: u64,
     priv stat_idle: u64,
+    priv ready: ReadyBodies,
     priv stat_dials: u64,
     priv stat_reuses: u64,
 }
@@ -184,6 +187,18 @@ priv enum LeadPost {
         waker: Option<std.sys.Waker>,
         done: std.sync.Shared<std.sync.WaitFlag>,
     },
+}
+
+priv enum CloseAdmit {
+    Unavailable,
+    Done(Option<ClientError>),
+    Queued(WaitId),
+}
+
+priv enum ReadAdmit {
+    Unavailable,
+    Done(Result<ClientBodyChunk, ClientError>),
+    Queued(WaitId),
 }
 
 priv enum CloseAction {
@@ -258,6 +273,7 @@ priv fn reactor_hub_new() -> std.sync.Mutex<ReactorHub> {
         stat_open_body: 0u64,
         stat_active: 0u64,
         stat_idle: 0u64,
+        ready: ready_bodies_new(),
         stat_dials: 0u64,
         stat_reuses: 0u64,
     }
@@ -366,6 +382,47 @@ priv fn reactor_share_waker(h: ReactorHub) -> Option<std.sys.Waker> {
         .Some(w) => Option.Some(w.share()),
         .None => Option.None,
     }
+}
+
+/// Closes an uncollected `Opened` body handle, routing detached slots through `ReadyBodies` and
+/// returning `true` only when a close was submitted to `core`.
+priv fn reactor_abort_uncollected_body(
+    mut h: ReactorHub,
+    mut core: ClientReactorCore,
+    move body: BodyHandle,
+    now_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ClientTls } {
+    let issuer = h.issuer
+    let .Some((slot, gen)) = BodyHandle.unpack(issuer, move body) else { return false }
+    if ready_bodies_route_close(mut h.ready, slot, gen) is .Core { ticket, .. } {
+        let tmp = BodyHandle.mint(issuer, ticket.slot, ticket.gen)
+        let _ = client_state_submit_close_with_poll_tls(
+            mut core.inner, mut core.poll, move tmp, true, now_ns,
+        )
+        return true
+    }
+    false
+}
+
+/// Detaches a just-opened response's body into `h.ready` when its full payload is already buffered
+/// in `core`, reminting the `BodyHandle` so subsequent reads and closes skip the leader.
+priv fn reactor_maybe_detach_opened(
+    mut h: ReactorHub,
+    mut core: ClientReactorCore,
+    slot: u32,
+    gen: u32,
+    move response: OpenedResponse,
+    now_ns: u64,
+) -> OpenedResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ClientTls } {
+    if !ready_bodies_can_alloc(h.ready) { return move response }
+    let .Some(detached) = client_core_take_complete_body(mut core, slot, gen, now_ns) else {
+        return move response
+    }
+    let issuer = h.issuer
+    let (status, headers, old_body) = OpenedResponse.into_parts(move response)
+    let _ = BodyHandle.unpack(issuer, move old_body)
+    let (rslot, rgen) = ready_bodies_alloc(mut h.ready, move detached)
+    OpenedResponse.new(status, move headers, BodyHandle.mint(issuer, rslot, rgen))
 }
 
 priv fn reactor_ring_waker(move w_opt: Option<std.sys.Waker>) {
@@ -494,16 +551,29 @@ priv fn reactor_waiter_valid(h: ReactorHub, wid: WaitId) -> bool {
     i < h.waiters.len_linear() && h.waiters[i].live && h.waiters[i].gen == wid.gen
 }
 
+@inline
+priv fn reactor_is_idle_timeout(err: ClientError) -> bool {
+    err is ClientError.Request { kind: RequestError.Timeout { phase: TimeoutPhase.Idle }, .. }
+}
+
+/// Whether a completed read outcome can still hold a live `BodyIdle` transport that cancellation
+/// must abort (a chunk, or a resumable `TimeoutPhase.Idle` error).
+@inline
+priv fn reactor_read_outcome_live(outcome: WaitOutcome) -> bool {
+    match outcome {
+        WaitOutcome.ReadDone { .. } => true,
+        WaitOutcome.ReadFailed { err } => reactor_is_idle_timeout(err),
+        _ => false,
+    }
+}
+
 priv fn reactor_slot_needs_progress(h: ReactorHub, idx: u64) -> bool {
     if idx >= h.waiters.len_linear() || !h.waiters[idx].live { return false }
-    match h.waiters[idx].outcome {
-        WaitOutcome.Pending => true,
-        WaitOutcome.Opened { .. } | WaitOutcome.ReadDone { .. } => h.waiters[idx].cancel_requested,
-        WaitOutcome.OpenFailed { .. }
-            | WaitOutcome.ReadFailed { .. }
-            | WaitOutcome.CloseFailed { .. }
-            | WaitOutcome.Closed => false,
+    if h.waiters[idx].outcome is WaitOutcome.Pending { return true }
+    if h.waiters[idx].outcome is WaitOutcome.Opened { .. } || reactor_read_outcome_live(h.waiters[idx].outcome) {
+        return h.waiters[idx].cancel_requested
     }
+    false
 }
 
 priv fn reactor_slot_desired_track(h: ReactorHub, idx: u64) -> WaitTrack {
@@ -701,13 +771,9 @@ priv fn reactor_waiter_is_done(h: ReactorHub, wid: WaitId) -> bool {
 priv fn reactor_waiter_needs_cancel_cmd(h: ReactorHub, wid: WaitId) -> bool {
     if !reactor_waiter_valid(h, wid) { return false }
     let i: u64 = wid.idx.to_u64()
-    match h.waiters[i].outcome {
-        WaitOutcome.Pending | WaitOutcome.Opened { .. } | WaitOutcome.ReadDone { .. } => true,
-        WaitOutcome.OpenFailed { .. }
-            | WaitOutcome.ReadFailed { .. }
-            | WaitOutcome.CloseFailed { .. }
-            | WaitOutcome.Closed => false,
-    }
+    h.waiters[i].outcome is WaitOutcome.Pending
+        || h.waiters[i].outcome is WaitOutcome.Opened { .. }
+        || reactor_read_outcome_live(h.waiters[i].outcome)
 }
 
 priv fn reactor_take_and_free_waiter(
@@ -755,7 +821,7 @@ priv fn reactor_abort_close_idle_waiter(
     wid: WaitId,
     now_ns: u64,
     mut wakes: Vec<std.sync.Shared<std.sync.WaitFlag>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ClientTls } {
     let dl_opt: Option<u64> = Option.None
     let i: u64 = 0u64
     while i < h.close_idle_waiters.len() {
@@ -783,9 +849,9 @@ priv fn reactor_abort_close_idle_waiter(
     }
     if tickets.len() > 0u64 {
         for k in 0u64..tickets.len() {
-            let _ = core.submit_cancel(tickets[k], now_ns)
+            let _ = client_state_submit_cancel_with_poll_tls(mut core.inner, mut core.poll, tickets[k], now_ns)
         }
-        reactor_flush_events(mut h, mut core, now_ns, Option.None, mut wakes)
+        reactor_flush_events_tls(mut h, mut core, now_ns, Option.None, mut wakes)
     }
     // Resolve any sibling close_idle waiters whose deadline is <= the aborted closing slots.
     let j: u64 = 0u64
@@ -809,7 +875,7 @@ priv fn reactor_fail_waiter_io(
     io_err: std.sys.IoError,
     now_ns: u64,
     mut wakes: Vec<std.sync.Shared<std.sync.WaitFlag>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ClientTls } {
     if !reactor_waiter_valid(h, wid) { return }
     let i: u64 = wid.idx.to_u64()
     if !(h.waiters[i].outcome is WaitOutcome.Pending) { return }
@@ -831,8 +897,8 @@ priv fn reactor_fail_waiter_io(
     // its deadline without cancelling unrelated active `Open`/`Read`/`close_body` slots.
     reactor_resolve_waiter(mut h, wid, move out, mut wakes)
     if ticket_opt is .Some(ticket) {
-        let _ = core.submit_cancel(ticket, now_ns)
-        reactor_flush_events(mut h, mut core, now_ns, Option.None, mut wakes)
+        let _ = client_state_submit_cancel_with_poll_tls(mut core.inner, mut core.poll, ticket, now_ns)
+        reactor_flush_events_tls(mut h, mut core, now_ns, Option.None, mut wakes)
     } else if kind is WaitKind.Ctrl {
         reactor_abort_close_idle_waiter(mut h, mut core, wid, now_ns, mut wakes)
     }
@@ -849,9 +915,19 @@ priv fn reactor_flush_events(
     imm_open: Option<WaitId>,
     mut wakes: Vec<std.sync.Shared<std.sync.WaitFlag>>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    provide { http.ClientTls.Native } { reactor_flush_events_tls(mut h, mut core, now_ns, imm_open, mut wakes) }
+}
+
+priv fn reactor_flush_events_tls(
+    mut h: ReactorHub,
+    mut core: ClientReactorCore,
+    now_ns: u64,
+    imm_open: Option<WaitId>,
+    mut wakes: Vec<std.sync.Shared<std.sync.WaitFlag>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ClientTls } {
     let issuer: BodyMintCap = h.issuer
     // Each entry is (slot, gen, close_handle): true for uncollected Opened (we unpacked BodyHandle),
-    // false for cancelled ReadDone (the caller still owns the linear BodyHandle).
+    // false for cancelled ReadDone or idle ReadFailed (caller still owns the linear BodyHandle).
     let late_aborts: Vec<(u32, u32, bool)> = []
     let evs: Vec<ReactorEvent> = core.take_events()
     Vec.drain_with<ReactorEvent>(move evs, |move ev: ReactorEvent| {
@@ -867,7 +943,12 @@ priv fn reactor_flush_events(
                             let out: WaitOutcome = reactor_cancel_outcome(WaitKind.Open, h.waiters[i].method, h.waiters[i].url)
                             reactor_resolve_waiter(mut h, wid, move out, mut wakes)
                         } else if h.waiters[i].outcome is WaitOutcome.Pending {
-                            reactor_resolve_waiter(mut h, wid, WaitOutcome.Opened { response: move response }, mut wakes)
+                            let resp = reactor_maybe_detach_opened(
+                                mut h, mut core, slot, gen, move response, now_ns,
+                            )
+                            reactor_resolve_waiter(
+                                mut h, wid, .Opened { response: move resp }, mut wakes,
+                            )
                         } else {
                             let body: BodyHandle = reactor_take_body_and_wipe_headers(move response)
                             let _ = BodyHandle.unpack(issuer, move body)
@@ -919,7 +1000,12 @@ priv fn reactor_flush_events(
             ReactorEvent.ReadFailed { slot, gen, err } => {
                 if reactor_lookup_slot(h, slot, gen, WaitKind.Read) is .Some(wid) {
                     let i: u64 = wid.idx.to_u64()
-                    if h.waiters[i].outcome is WaitOutcome.Pending {
+                    if h.waiters[i].cancel_requested && reactor_is_idle_timeout(err) {
+                        client_error_zeroize(move err)
+                        late_aborts.push((slot, gen, false))
+                        let out: WaitOutcome = reactor_cancel_outcome(WaitKind.Read, h.waiters[i].method, h.waiters[i].url)
+                        reactor_resolve_waiter(mut h, wid, move out, mut wakes)
+                    } else if h.waiters[i].outcome is WaitOutcome.Pending {
                         reactor_resolve_waiter(mut h, wid, WaitOutcome.ReadFailed { err }, mut wakes)
                     } else {
                         client_error_zeroize(move err)
@@ -942,13 +1028,13 @@ priv fn reactor_flush_events(
         let (slot, gen, close_handle): (u32, u32, bool) = late_aborts[k]
         if close_handle {
             let tmp: BodyHandle = BodyHandle.mint(issuer, slot, gen)
-            let _ = core.submit_close(move tmp, true, now_ns)
+            let _ = client_state_submit_close_with_poll_tls(mut core.inner, mut core.poll, move tmp, true, now_ns)
         } else {
-            let _ = core.submit_cancel(ReactorTicket { slot, gen }, now_ns)
+            let _ = client_state_submit_cancel_with_poll_tls(mut core.inner, mut core.poll, ReactorTicket { slot, gen }, now_ns)
         }
     }
-    if late_aborts.len() > 0u64 {
-        reactor_flush_events(mut h, mut core, now_ns, Option.None, mut wakes)
+    if late_aborts.len() > 0 || core.has_events() {
+        reactor_flush_events_tls(mut h, mut core, now_ns, .None, mut wakes)
     }
 }
 
@@ -959,6 +1045,16 @@ priv fn reactor_apply_cancel_waiter(
     now_ns: u64,
     mut wakes: Vec<std.sync.Shared<std.sync.WaitFlag>>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    provide { http.ClientTls.Native } { reactor_apply_cancel_waiter_tls(mut h, mut core, wid, now_ns, mut wakes) }
+}
+
+priv fn reactor_apply_cancel_waiter_tls(
+    mut h: ReactorHub,
+    mut core: ClientReactorCore,
+    wid: WaitId,
+    now_ns: u64,
+    mut wakes: Vec<std.sync.Shared<std.sync.WaitFlag>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ClientTls } {
     if !reactor_waiter_valid(h, wid) { return }
     let i: u64 = wid.idx.to_u64()
     reactor_mark_cancel_requested(mut h, i)
@@ -975,21 +1071,22 @@ priv fn reactor_apply_cancel_waiter(
                 let prev: WaitOutcome = reactor_take_outcome_pending(mut h, i)
                 if move prev is WaitOutcome.Opened { response } {
                     let body: BodyHandle = reactor_take_body_and_wipe_headers(move response)
-                    let _ = core.submit_close(move body, true, now_ns)
-                    reactor_flush_events(mut h, mut core, now_ns, Option.None, mut wakes)
+                    if reactor_abort_uncollected_body(mut h, mut core, move body, now_ns) {
+                        reactor_flush_events_tls(mut h, mut core, now_ns, .None, mut wakes)
+                    }
                 }
                 reactor_resolve_waiter(mut h, wid, reactor_cancel_outcome(kind, method, url), mut wakes)
                 return
             }
-            if h.waiters[i].outcome is WaitOutcome.ReadDone { .. } {
-                let _ = core.submit_cancel(ticket, now_ns)
-                reactor_flush_events(mut h, mut core, now_ns, Option.None, mut wakes)
+            if reactor_read_outcome_live(h.waiters[i].outcome) {
+                let _ = client_state_submit_cancel_with_poll_tls(mut core.inner, mut core.poll, ticket, now_ns)
+                reactor_flush_events_tls(mut h, mut core, now_ns, Option.None, mut wakes)
                 reactor_resolve_waiter(mut h, wid, reactor_cancel_outcome(kind, method, url), mut wakes)
                 return
             }
             if h.waiters[i].outcome is WaitOutcome.Pending {
-                let _ = core.submit_cancel(ticket, now_ns)
-                reactor_flush_events(mut h, mut core, now_ns, Option.None, mut wakes)
+                let _ = client_state_submit_cancel_with_poll_tls(mut core.inner, mut core.poll, ticket, now_ns)
+                reactor_flush_events_tls(mut h, mut core, now_ns, Option.None, mut wakes)
                 if reactor_waiter_valid(h, wid) && h.waiters[i].outcome is WaitOutcome.Pending {
                     reactor_resolve_waiter(mut h, wid, reactor_cancel_outcome(kind, method, url), mut wakes)
                 }
@@ -1004,10 +1101,19 @@ priv fn reactor_apply_cancel_all(
     now_ns: u64,
     mut wakes: Vec<std.sync.Shared<std.sync.WaitFlag>>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    provide { http.ClientTls.Native } { reactor_apply_cancel_all_tls(mut h, mut core, now_ns, mut wakes) }
+}
+
+priv fn reactor_apply_cancel_all_tls(
+    mut h: ReactorHub,
+    mut core: ClientReactorCore,
+    now_ns: u64,
+    mut wakes: Vec<std.sync.Shared<std.sync.WaitFlag>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ClientTls } {
     // Cancel all core slots first (before closing any uncollected `Opened` responses) so
     // `drain_deferred` sees an empty per-host wait queue and cannot promote queued requests.
-    core.cancel_all(now_ns)
-    reactor_flush_events(mut h, mut core, now_ns, Option.None, mut wakes)
+    client_state_cancel_all_with_poll_tls(mut core.inner, mut core.poll, now_ns)
+    reactor_flush_events_tls(mut h, mut core, now_ns, Option.None, mut wakes)
     let closed_any: bool = false
     let n: u64 = h.waiters.len_linear()
     for i in 0u64..n {
@@ -1020,11 +1126,12 @@ priv fn reactor_apply_cancel_all(
             let prev: WaitOutcome = reactor_take_outcome_pending(mut h, i)
             if move prev is WaitOutcome.Opened { response } {
                 let body: BodyHandle = reactor_take_body_and_wipe_headers(move response)
-                let _ = core.submit_close(move body, true, now_ns)
-                closed_any = true
+                if reactor_abort_uncollected_body(mut h, mut core, move body, now_ns) {
+                    closed_any = true
+                }
             }
             reactor_resolve_waiter(mut h, wid, reactor_cancel_outcome(WaitKind.Open, method, url), mut wakes)
-        } else if h.waiters[i].outcome is WaitOutcome.ReadDone { .. } {
+        } else if reactor_read_outcome_live(h.waiters[i].outcome) {
             let wid: WaitId = WaitId { idx: i.to_u32(), gen: h.waiters[i].gen }
             let method: Method = h.waiters[i].method
             let url: str = h.waiters[i].url.clone()
@@ -1035,8 +1142,9 @@ priv fn reactor_apply_cancel_all(
             reactor_resolve_waiter(mut h, wid, move out, mut wakes)
         }
     }
+    ready_bodies_cancel_all(mut h.ready, now_ns)
     if closed_any {
-        reactor_flush_events(mut h, mut core, now_ns, Option.None, mut wakes)
+        reactor_flush_events_tls(mut h, mut core, now_ns, Option.None, mut wakes)
     }
 }
 
@@ -1074,7 +1182,7 @@ priv fn reactor_drain_hi_cmds(
     hi: Vec<HiCmd>,
     now_ns: u64,
     mut wakes: Vec<std.sync.Shared<std.sync.WaitFlag>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ClientTls } {
     // Run `CancelAll` before individual `Cancel`/`Close` commands in the same batch so closing
     // one slot cannot release host capacity and promote a queued request ahead of `cancel_all`.
     let ran_cancel_all: bool = false
@@ -1082,7 +1190,7 @@ priv fn reactor_drain_hi_cmds(
         if hi[k] is HiCmd.CancelAll { wid } {
             if !ran_cancel_all {
                 ran_cancel_all = true
-                reactor_apply_cancel_all(mut h, mut core, now_ns, mut wakes)
+                reactor_apply_cancel_all_tls(mut h, mut core, now_ns, mut wakes)
             }
             reactor_resolve_waiter(mut h, wid, WaitOutcome.Closed, mut wakes)
         }
@@ -1091,19 +1199,34 @@ priv fn reactor_drain_hi_cmds(
         match hi[k] {
             HiCmd.CancelAll { .. } => (),
             HiCmd.Cancel { wid } => {
-                reactor_apply_cancel_waiter(mut h, mut core, wid, now_ns, mut wakes)
+                reactor_apply_cancel_waiter_tls(mut h, mut core, wid, now_ns, mut wakes)
             },
             HiCmd.Close { wid, slot, gen, abort } => {
-                let do_abort: bool = abort || (reactor_waiter_valid(h, wid) && h.waiters[wid.idx.to_u64()].cancel_requested)
-                let ticket: ReactorTicket = ReactorTicket { slot, gen }
-                let tmp: BodyHandle = BodyHandle.mint(h.issuer, slot, gen)
-                match core.submit_close(move tmp, do_abort, now_ns) {
+                let (ticket, route_abort) = match ready_bodies_route_close(mut h.ready, slot, gen) {
+                    .Closed => {
+                        reactor_resolve_waiter(mut h, wid, .Closed, mut wakes)
+                        continue
+                    },
+                    .Stale => {
+                        let err = invalid_body_handle_error(.Get, "", "stale or closed body handle")
+                        reactor_resolve_waiter(mut h, wid, .CloseFailed { err }, mut wakes)
+                        continue
+                    },
+                    .Core { ticket: ct, abort: ra } => (ct, ra),
+                }
+                let cancel_req = reactor_waiter_valid(h, wid)
+                    && h.waiters[wid.idx.to_u64()].cancel_requested
+                let do_abort = abort || route_abort || cancel_req
+                let tmp: BodyHandle = BodyHandle.mint(h.issuer, ticket.slot, ticket.gen)
+                match client_state_submit_close_with_poll_tls(
+                    mut core.inner, mut core.poll, move tmp, do_abort, now_ns,
+                ) {
                     .Ok((_, done_now)) => {
                         if reactor_waiter_valid(h, wid) {
                             h.waiters[wid.idx.to_u64()].ticket = Option.Some(ticket)
-                            reactor_bind_slot(mut h, slot, wid)
+                            reactor_bind_slot(mut h, ticket.slot, wid)
                         }
-                        reactor_flush_events(mut h, mut core, now_ns, Option.None, mut wakes)
+                        reactor_flush_events_tls(mut h, mut core, now_ns, Option.None, mut wakes)
                         if done_now && reactor_waiter_valid(h, wid) && h.waiters[wid.idx.to_u64()].outcome is WaitOutcome.Pending {
                             reactor_resolve_waiter(mut h, wid, WaitOutcome.Closed, mut wakes)
                         }
@@ -1114,8 +1237,8 @@ priv fn reactor_drain_hi_cmds(
                 }
             },
             HiCmd.CloseIdle { wid } => {
-                core.close_idle(now_ns)
-                reactor_flush_events(mut h, mut core, now_ns, Option.None, mut wakes)
+                client_state_close_idle_with_poll_tls(mut core.inner, mut core.poll, now_ns)
+                reactor_flush_events_tls(mut h, mut core, now_ns, Option.None, mut wakes)
                 if core.closing_count() == 0u64 {
                     reactor_resolve_waiter(mut h, wid, WaitOutcome.Closed, mut wakes)
                 } else {
@@ -1134,6 +1257,15 @@ priv fn reactor_drain_cmds(
     now_ns: u64,
     mut wakes: Vec<std.sync.Shared<std.sync.WaitFlag>>,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    provide { http.ClientTls.Native } { reactor_drain_cmds_tls(mut h, mut core, now_ns, mut wakes) }
+}
+
+priv fn reactor_drain_cmds_tls(
+    mut h: ReactorHub,
+    mut core: ClientReactorCore,
+    now_ns: u64,
+    mut wakes: Vec<std.sync.Shared<std.sync.WaitFlag>>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ClientTls } {
     if h.hi_cmds.len() == 0u64 && h.read_cmds.len() == 0u64 && h.open_cmds.len_linear() == 0u64 {
         return false
     }
@@ -1150,11 +1282,38 @@ priv fn reactor_drain_cmds(
         let cmd: ReadCmd = reads[k]
         if !reactor_waiter_valid(h, cmd.wid) { continue }
         let i: u64 = cmd.wid.idx.to_u64()
-        let ticket: ReactorTicket = ReactorTicket { slot: cmd.slot, gen: cmd.gen }
-        if cmd.epoch < cancel_epoch || h.waiters[i].cancel_requested {
+        let cancelled = cmd.epoch < cancel_epoch || h.waiters[i].cancel_requested
+        let ticket = match body_slot_decode(cmd.slot) {
+            .Core(slot) => ReactorTicket { slot, gen: cmd.gen },
+            .Ready(idx) => {
+                let cancel = if cancelled { ReadCancel.PreCancelled } else { ReadCancel.Active }
+                match ready_bodies_read(
+                    mut h.ready, idx, cmd.gen, cmd.max_bytes, cancel, .Some(now_ns),
+                ) {
+                    .Done(res) => {
+                        let out = match move res {
+                            .Ok(chunk) => WaitOutcome.ReadDone { chunk },
+                            .Err(err) => WaitOutcome.ReadFailed { err },
+                        }
+                        reactor_resolve_waiter(mut h, cmd.wid, move out, mut wakes)
+                        continue
+                    },
+                    .ForwardCancel(ct) => ct,
+                    .ForwardTimeout { ticket: ct, err } => {
+                        let _ = client_state_submit_cancel_with_poll_tls(
+                            mut core.inner, mut core.poll, ct, now_ns,
+                        )
+                        reactor_flush_events_tls(mut h, mut core, now_ns, .None, mut wakes)
+                        reactor_resolve_waiter(mut h, cmd.wid, .ReadFailed { err }, mut wakes)
+                        continue
+                    },
+                }
+            },
+        }
+        if cancelled {
             h.waiters[i].ticket = Option.Some(ticket)
-            let _ = core.submit_cancel(ticket, now_ns)
-            reactor_flush_events(mut h, mut core, now_ns, Option.None, mut wakes)
+            let _ = client_state_submit_cancel_with_poll_tls(mut core.inner, mut core.poll, ticket, now_ns)
+            reactor_flush_events_tls(mut h, mut core, now_ns, Option.None, mut wakes)
             if reactor_waiter_valid(h, cmd.wid) && h.waiters[i].outcome is WaitOutcome.Pending {
                 let out: WaitOutcome = reactor_cancel_outcome(WaitKind.Read, h.waiters[i].method, h.waiters[i].url)
                 reactor_resolve_waiter(mut h, cmd.wid, move out, mut wakes)
@@ -1162,13 +1321,13 @@ priv fn reactor_drain_cmds(
             continue
         }
         let tmp: BodyHandle = BodyHandle.mint(h.issuer, cmd.slot, cmd.gen)
-        let res: Result<(), ClientError> = core.submit_read(tmp, cmd.max_bytes, now_ns)
+        let res: Result<(), ClientError> = client_state_submit_read_with_poll_tls(mut core.inner, mut core.poll, tmp, cmd.max_bytes, now_ns)
         let _ = BodyHandle.unpack(h.issuer, move tmp)
         match res {
             .Ok(()) => {
                 h.waiters[i].ticket = Option.Some(ticket)
                 reactor_bind_slot(mut h, cmd.slot, cmd.wid)
-                reactor_flush_events(mut h, mut core, now_ns, Option.None, mut wakes)
+                reactor_flush_events_tls(mut h, mut core, now_ns, Option.None, mut wakes)
             },
             .Err(err) => reactor_resolve_waiter(mut h, cmd.wid, WaitOutcome.ReadFailed { err }, mut wakes),
         }
@@ -1208,9 +1367,9 @@ priv fn reactor_drain_cmds(
                 },
             }
         }
-        let ticket: ReactorTicket = core.submit_open(move prep, open_now)
+        let ticket: ReactorTicket = client_state_submit_open_with_poll_tls(mut core.inner, mut core.poll, move prep, open_now)
         if ticket.gen == 0u32 {
-            reactor_flush_events(mut h, mut core, open_now, Option.Some(wid), mut wakes)
+            reactor_flush_events_tls(mut h, mut core, open_now, Option.Some(wid), mut wakes)
             if reactor_waiter_valid(h, wid) && h.waiters[i].outcome is WaitOutcome.Pending {
                 let err: ClientError = ClientError.Request {
                     method,
@@ -1223,7 +1382,7 @@ priv fn reactor_drain_cmds(
         }
         h.waiters[i].ticket = Option.Some(ticket)
         reactor_bind_slot(mut h, ticket.slot, wid)
-        reactor_flush_events(mut h, mut core, open_now, Option.None, mut wakes)
+        reactor_flush_events_tls(mut h, mut core, open_now, Option.None, mut wakes)
     })
     true
 }
@@ -1252,6 +1411,7 @@ priv fn reactor_fail_all_for_shutdown(
     }
     h.slot_waiter.clear()
     h.close_idle_waiters.clear()
+    ready_bodies_clear(mut h.ready)
 }
 
 // ---------------------------------------------------------------------------
@@ -1277,6 +1437,20 @@ priv fn reactor_ensure_open(
     tok: std.tasks.CancelToken,
     epoch0: u64,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { ClientError } {
+    provide { http.ClientTls.Native } { reactor_ensure_open_tls(hub, cfg, method, url, orig_timeout, connect_dl, total_dl, tok, epoch0)? }
+}
+
+priv fn reactor_ensure_open_tls(
+    hub: std.sync.Mutex<ReactorHub>,
+    cfg: ClientReactorConfig,
+    method: Method,
+    url: str,
+    orig_timeout: ClientTimeout,
+    connect_dl: Option<u64>,
+    total_dl: Option<u64>,
+    tok: std.tasks.CancelToken,
+    epoch0: u64,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, ClientTls } fails { ClientError } {
     loop {
         reactor_check_cancel(method, url, tok)?
         let _ = reactor_remaining_timeout(method, url, std.sys.Clock.now(), connect_dl, total_dl, orig_timeout)?
@@ -1320,7 +1494,7 @@ priv fn reactor_ensure_open(
     let fresh_waker: std.sys.Waker = match try { Result<std.sys.Waker, std.sys.IoError>.Ok(fresh_core.waker(std.sys.WAKE_TOKEN)?) } catch { err => Result<std.sys.Waker, std.sys.IoError>.Err(err) } {
         .Ok(w) => move w,
         .Err(err) => {
-            fresh_core.shutdown()
+            client_core_shutdown_tls(move fresh_core)
             reactor_finish_init_flag(hub)
             fail map_fetch_error_for(method, url, FetchError.Network { err })
         },
@@ -1340,7 +1514,7 @@ priv fn reactor_ensure_open(
             (false, Option.Some(move df), Option.Some(ExtraCore { core: move old_core, waker: move old_waker }))
         })
     if move extra is .Some(ExtraCore { core, waker }) {
-        if move core is .Some(c) { c.shutdown() }
+        if move core is .Some(c) { client_core_shutdown_tls(move c) }
         if move waker is .Some(w) { std.sys.Waker.release(move w) }
     }
     if move done_opt is .Some(df) {
@@ -1358,9 +1532,9 @@ priv fn reactor_finish_shutdown(
     move waker_opt: Option<std.sys.Waker>,
     move wakes: Vec<std.sync.Shared<std.sync.WaitFlag>>,
     move done: std.sync.Shared<std.sync.WaitFlag>,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, ClientTls } {
     if move core_opt is .Some(c) {
-        c.shutdown()
+        client_core_shutdown_tls(move c)
     }
     if move waker_opt is .Some(w) {
         std.sys.Waker.release(move w)
@@ -1373,6 +1547,10 @@ priv fn reactor_finish_shutdown(
 }
 
 priv fn reactor_hub_close(hub: std.sync.Mutex<ReactorHub>) needs { std.sys.Net, std.sys.Poll } {
+    provide { http.ClientTls.Native } { reactor_hub_close_tls(hub) }
+}
+
+priv fn reactor_hub_close_tls(hub: std.sync.Mutex<ReactorHub>) needs { std.sys.Net, std.sys.Poll, ClientTls } {
     loop {
         let wakes: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
         let action: CloseAction = std.sync.Mutex.with<ReactorHub, CloseAction>(hub, |mut h: ReactorHub| -> CloseAction {
@@ -1443,12 +1621,13 @@ priv fn reactor_hub_close(hub: std.sync.Mutex<ReactorHub>) needs { std.sys.Net, 
     }
 }
 
-priv fn reactor_hub_drop(move h: ReactorHub) needs { std.sys.Net, std.sys.Poll } {
+priv fn reactor_hub_drop(move h: ReactorHub) needs { std.sys.Net, std.sys.Poll, ClientTls } {
     let ReactorHub {
-        issuer, core, waker, roots, init_done, shutdown_done, waiters, open_cmds, ..
+        issuer, core, waker, roots, init_done, shutdown_done, waiters, open_cmds, ready, ..
     } = move h
+    ready_bodies_clear(mut ready)
     if move core is .Some(c) {
-        c.shutdown()
+        client_core_shutdown_tls(move c)
     }
     if move waker is .Some(w) {
         std.sys.Waker.release(move w)
@@ -1468,7 +1647,11 @@ priv fn reactor_hub_drop(move h: ReactorHub) needs { std.sys.Net, std.sys.Poll }
 }
 
 priv fn reactor_hub_shutdown(move hub: std.sync.Mutex<ReactorHub>) needs { std.sys.Net, std.sys.Poll } {
-    reactor_hub_close(hub)
+    provide { http.ClientTls.Native } { reactor_hub_shutdown_tls(move hub) }
+}
+
+priv fn reactor_hub_shutdown_tls(move hub: std.sync.Mutex<ReactorHub>) needs { std.sys.Net, std.sys.Poll, ClientTls } {
+    reactor_hub_close_tls(hub)
     let h: ReactorHub = std.sync.Mutex.into_inner<ReactorHub>(move hub)
     reactor_hub_drop(move h)
 }
@@ -1506,10 +1689,10 @@ priv fn reactor_finish_lead(
     hub: std.sync.Mutex<ReactorHub>,
     move post: LeadPost,
     mut wakes: Vec<std.sync.Shared<std.sync.WaitFlag>>,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, ClientTls } {
     match move post {
         LeadPost.Continue { drop_core } => {
-            if move drop_core is .Some(unused) { unused.shutdown() }
+            if move drop_core is .Some(unused) { client_core_shutdown_tls(move unused) }
             reactor_drain_notify_wakes(mut wakes)
         },
         LeadPost.Shutdown { core: sc, waker: sw, done: sd } => {
@@ -1528,6 +1711,15 @@ priv fn reactor_wait_for(
     tok: std.tasks.CancelToken,
     check_cancel: bool,
 ) -> WaitOutcome needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    provide { http.ClientTls.Native } { reactor_wait_for_tls(hub, wid, tok, check_cancel) }
+}
+
+priv fn reactor_wait_for_tls(
+    hub: std.sync.Mutex<ReactorHub>,
+    wid: WaitId,
+    tok: std.tasks.CancelToken,
+    check_cancel: bool,
+) -> WaitOutcome needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks, ClientTls } {
     let wake_needed: bool = true
     let sent_cancel: bool = false
     let wakes: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
@@ -1564,7 +1756,7 @@ priv fn reactor_wait_for(
                 let core_opt: Option<ClientReactorCore> = std.mem.replace<Option<ClientReactorCore>>(mut h.core, Option.None)
                 if move core_opt is .Some(core) {
                     let now_ns: u64 = std.sys.Clock.now()
-                    let _ = reactor_drain_cmds(mut h, mut core, now_ns, mut wakes)
+                    let _ = reactor_drain_cmds_tls(mut h, mut core, now_ns, mut wakes)
                     reactor_resolve_close_idle_waiters(mut h, core, true, mut wakes)
                     reactor_sync_stats(mut h, core)
                     if reactor_waiter_is_done(h, wid) {
@@ -1629,7 +1821,7 @@ priv fn reactor_wait_for(
 
         match move step {
             WaitStep.Done { outcome, drop_core } => {
-                if move drop_core is .Some(unused) { unused.shutdown() }
+                if move drop_core is .Some(unused) { client_core_shutdown_tls(move unused) }
                 reactor_release_flags(move wakes)
                 reactor_release_flags(move drops)
                 return move outcome
@@ -1645,19 +1837,33 @@ priv fn reactor_wait_for(
                 } catch {
                     err => Result<u64, std.sys.IoError>.Err(err),
                 }
+                let post_cancelled = check_cancel && reactor_is_cancelled(tok)
                 let now_ns: u64 = std.sys.Clock.now()
                 let post: LeadPost = std.sync.Mutex.with<ReactorHub, LeadPost>(hub, |mut h: ReactorHub| -> LeadPost {
                     if h.closed {
                         return reactor_lead_closed(mut h, move core, mut wakes)
                     }
+                    // Record cancellation observed during wait_poll before dispatching so a
+                    // just-completed open is aborted instead of detached and pooled.
+                    if check_cancel && !sent_cancel
+                        && (post_cancelled || std.tasks.scope_cancelled()) {
+                        sent_cancel = true
+                        if reactor_waiter_valid(h, wid)
+                            && !h.waiters[wid.idx.to_u64()].cancel_requested {
+                            reactor_mark_cancel_requested(mut h, wid.idx.to_u64())
+                            if reactor_waiter_needs_cancel_cmd(h, wid) {
+                                h.hi_cmds.push(.Cancel { wid })
+                            }
+                        }
+                    }
                     // Drain commands ahead of dispatching ready events so cancels beat new work.
-                    let _ = reactor_drain_cmds(mut h, mut core, now_ns, mut wakes)
+                    let _ = reactor_drain_cmds_tls(mut h, mut core, now_ns, mut wakes)
                     let poll_err: bool = false
                     match poll_res {
                         .Ok(n_ready) => {
                             if n_ready > 0u64 {
-                                core.dispatch_ready(now_ns)
-                                reactor_flush_events(mut h, mut core, now_ns, Option.None, mut wakes)
+                                client_state_dispatch_ready_with_poll_tls(mut core.inner, mut core.poll, now_ns)
+                                reactor_flush_events_tls(mut h, mut core, now_ns, Option.None, mut wakes)
                             }
                             reactor_resolve_close_idle_waiters(mut h, core, true, mut wakes)
                         },
@@ -1824,7 +2030,7 @@ priv fn reactor_prepare_attempt(
     total_dl: Option<u64>,
     tok: std.tasks.CancelToken,
     force_fresh: bool,
-) -> PreparedOpen needs { std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } fails { ClientError } {
+) -> PreparedOpen needs { std.sys.Clock, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, ClientTls } fails { ClientError } {
     let method: Method = req.method
     let url: str = req.url.clone()
     reactor_check_cancel(method, url, tok)?
@@ -1840,13 +2046,19 @@ priv fn reactor_prepare_attempt(
     } catch {
         err => {
             reactor_check_cancel(method, url, tok)?
-            fail map_fetch_error_for(method, url, err)
+            let (phase, stage): (TimeoutPhase, FetchWireStage) = if force_fresh {
+                (.Total, .PostConnect)
+            } else {
+                (reactor_open_phase(connect_dl, total_dl), .PreWire)
+            }
+            fail map_fetch_error_with_phase(method, url, err, phase, stage)
         },
     }
     reactor_check_cancel(method, url, tok)?
     let rem_timeout: ClientTimeout = reactor_remaining_timeout(method, url, std.sys.Clock.now(), connect_dl, total_dl, req.timeout)?
     // Force a fresh dial on the single stale-pooled-socket retry without checking out another idle socket.
-    let roots_opt: Option<std.sync.Shared<tls.TrustStore>> = if parsed.scheme is http.Scheme.Https {
+    let use_platform_roots: bool = ClientTls.uses_platform_roots()
+    let roots_opt: Option<std.sync.Shared<tls.TrustStore>> = if parsed.scheme is http.Scheme.Https && !use_platform_roots {
         reactor_check_cancel(method, url, tok)?
         let loaded = try {
             reactor_load_roots(hub, method, url)?
@@ -1862,7 +2074,7 @@ priv fn reactor_prepare_attempt(
     }
     let prep_cfg: ClientReactorConfig = if force_fresh { cfg.with_max_idle_per_host(0u64) } else { cfg }
     let req_copy: ClientRequest = reactor_clone_request(req, rem_timeout)
-    prep_cfg.prepare_request_shared(move req_copy, move roots_opt, raw_addrs)?
+    prepare_request_shared_with_roots(prep_cfg, move req_copy, move roots_opt, raw_addrs, use_platform_roots)?
 }
 
 // ---------------------------------------------------------------------------
@@ -1905,22 +2117,37 @@ priv fn reactor_submit_close_inner(
     gen: u32,
     abort: bool,
     tok: std.tasks.CancelToken,
-) -> Option<ClientError> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
-    let wid_opt: Option<WaitId> = std.sync.Mutex.with<ReactorHub, Option<WaitId>>(hub, |mut h: ReactorHub| -> Option<WaitId> {
-        if h.closed { return Option.None }
-        if !h.has_leader && h.core is .None { return Option.None }
-        let wid: WaitId = reactor_alloc_waiter(mut h, WaitKind.Close, Method.Get, "")
-        h.hi_cmds.push(HiCmd.Close { wid, slot, gen, abort })
-        Option.Some(wid)
-    })
-    let .Some(wid) = wid_opt else {
-        if reactor_is_closed(hub) {
-            reactor_wait_if_shutting_down(hub)
-            return Option.None
+) -> Option<ClientError> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks, ClientTls } {
+    let do_abort = abort
+    let admit = std.sync.Mutex.with<ReactorHub, CloseAdmit>(hub, { mut h =>
+        if h.closed { return .Unavailable }
+        let ticket = match ready_bodies_route_close(mut h.ready, slot, gen) {
+            .Closed => return .Done(.None),
+            .Stale => return .Done(.Some(
+                invalid_body_handle_error(.Get, "", "stale or closed body handle"),
+            )),
+            .Core { ticket: ct, abort: route_abort } => {
+                do_abort = do_abort || route_abort
+                ct
+            },
         }
-        return Option.Some(invalid_body_handle_error(Method.Get, "", "stale or closed body handle"))
+        if !h.has_leader && h.core is .None { return .Unavailable }
+        let wid = reactor_alloc_waiter(mut h, .Close, .Get, "")
+        h.hi_cmds.push(.Close { wid, slot: ticket.slot, gen: ticket.gen, abort: do_abort })
+        .Queued(wid)
+    })
+    let wid = match move admit {
+        .Done(err) => return err,
+        .Unavailable => {
+            if reactor_is_closed(hub) {
+                reactor_wait_if_shutting_down(hub)
+                return .None
+            }
+            return .Some(invalid_body_handle_error(.Get, "", "stale or closed body handle"))
+        },
+        .Queued(w) => w,
     }
-    match reactor_wait_for(hub, wid, tok, !abort) {
+    match reactor_wait_for_tls(hub, wid, tok, !do_abort) {
         WaitOutcome.Closed => Option.None,
         WaitOutcome.CloseFailed { err } => Option.Some(err),
         other => {
@@ -1936,7 +2163,7 @@ priv fn reactor_submit_close_and_wait(
     gen: u32,
     abort: bool,
     tok: std.tasks.CancelToken,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { ClientError } {
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks, ClientTls } fails { ClientError } {
     if reactor_submit_close_inner(hub, slot, gen, abort, tok) is .Some(err) {
         fail err
     }
@@ -1952,7 +2179,7 @@ priv fn reactor_open_once(
     force_fresh: bool,
     epoch0: u64,
 ) -> Result<OpenedResponse, (ClientError, bool)>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, ClientTls } {
     let method: Method = req.method
     if reactor_hub_cancelled_now(hub, epoch0) {
         return Result.Err((reactor_cancelled_err(method, req.url), false))
@@ -1967,7 +2194,7 @@ priv fn reactor_open_once(
         return Result.Err((reactor_cancelled_err(method, req.url), false))
     }
     let ensure_res: Result<(), ClientError> = try {
-        reactor_ensure_open(hub, cfg, method, req.url, req.timeout, connect_dl, total_dl, tok, epoch0)?
+        reactor_ensure_open_tls(hub, cfg, method, req.url, req.timeout, connect_dl, total_dl, tok, epoch0)?
         Result.Ok(())
     } catch {
         err => Result.Err(err),
@@ -2012,7 +2239,7 @@ priv fn reactor_open_once(
     let .Some(wid) = wid_opt else {
         return Result.Err((reactor_cancelled_err(method, req.url), false))
     }
-    match reactor_wait_for(hub, wid, tok, true) {
+    match reactor_wait_for_tls(hub, wid, tok, true) {
         WaitOutcome.Opened { response } => {
             if reactor_is_cancelled(tok) {
                 let body: BodyHandle = reactor_take_body_and_wipe_headers(move response)
@@ -2038,6 +2265,16 @@ priv fn reactor_open(
     req: ClientRequest,
 ) -> OpenedResponse
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    fails { ClientError } {
+    provide { http.ClientTls.Native } { reactor_open_tls(hub, cfg, req)? }
+}
+
+priv fn reactor_open_tls(
+    hub: std.sync.Mutex<ReactorHub>,
+    cfg: ClientReactorConfig,
+    req: ClientRequest,
+) -> OpenedResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, ClientTls }
     fails { ClientError } {
     let (closed0, epoch0): (bool, u64) = std.sync.Mutex.with<ReactorHub, (bool, u64)>(hub, |mut h: ReactorHub| -> (bool, u64) {
         (h.closed, h.cancel_all_epoch)
@@ -2079,6 +2316,17 @@ priv fn reactor_read_body(
 ) -> ClientBodyChunk
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks }
     fails { ClientError } {
+    provide { http.ClientTls.Native } { reactor_read_body_tls(hub, _cfg, mut handle, max_bytes)? }
+}
+
+priv fn reactor_read_body_tls(
+    hub: std.sync.Mutex<ReactorHub>,
+    _cfg: ClientReactorConfig,
+    mut handle: BodyHandle,
+    max_bytes: u64,
+) -> ClientBodyChunk
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks, ClientTls }
+    fails { ClientError } {
     let issuer: BodyMintCap = reactor_hub_issuer(hub)
     let .Some((slot, gen)) = BodyHandle.parts(issuer, handle) else {
         fail invalid_body_handle_error(Method.Get, "", "body handle belongs to a different client")
@@ -2086,33 +2334,67 @@ priv fn reactor_read_body(
     let res: Result<ClientBodyChunk, ClientError> = scope {
         let tok: std.tasks.CancelToken = std.tasks.scope_token()
         let pre_cancelled: bool = reactor_is_cancelled(tok)
-        let wid_opt: Option<WaitId> = std.sync.Mutex.with<ReactorHub, Option<WaitId>>(hub, |mut h: ReactorHub| -> Option<WaitId> {
-            if h.closed || (!h.has_leader && h.core is .None) { return Option.None }
-            let wid: WaitId = reactor_alloc_waiter(mut h, WaitKind.Read, Method.Get, "")
-            let epoch: u64 = h.cancel_all_epoch
-            if pre_cancelled {
-                reactor_mark_cancel_requested(mut h, wid.idx.to_u64())
-                h.waiters[wid.idx.to_u64()].ticket = Option.Some(ReactorTicket { slot, gen })
-                h.hi_cmds.push(HiCmd.Cancel { wid })
-            } else {
-                h.read_cmds.push(ReadCmd { wid, slot, gen, max_bytes, epoch })
-            }
-            Option.Some(wid)
-        })
-        match wid_opt {
-            .None => if reactor_is_closed(hub) {
-                reactor_wait_if_shutting_down(hub)
-                Result.Err(reactor_cancelled_err(Method.Get, ""))
-            } else {
-                Result.Err(invalid_body_handle_error(Method.Get, "", "stale or closed body handle"))
-            },
-            .Some(wid) => match reactor_wait_for(hub, wid, tok, true) {
-                WaitOutcome.ReadDone { chunk } => Result.Ok(chunk),
-                WaitOutcome.ReadFailed { err } => Result.Err(err),
-                other => {
-                    reactor_drop_outcome(issuer, move other)
-                    Result.Err(reactor_cancelled_err(Method.Get, ""))
+        let timeout_err: Option<ClientError> = .None
+        let admit = std.sync.Mutex.with<ReactorHub, ReadAdmit>(hub, { mut h =>
+            if h.closed { return .Unavailable }
+            let cancelled = pre_cancelled || std.tasks.scope_cancelled()
+            let cancel_core = cancelled
+            let ticket = match body_slot_decode(slot) {
+                .Core(s) => ReactorTicket { slot: s, gen },
+                .Ready(idx) => {
+                    let cancel = if cancelled { ReadCancel.PreCancelled } else { ReadCancel.Active }
+                    match ready_bodies_read(mut h.ready, idx, gen, max_bytes, cancel, .None) {
+                        .Done(res) => return .Done(move res),
+                        .ForwardCancel(ct) => ct,
+                        .ForwardTimeout { ticket: ct, err } => {
+                            if !h.has_leader && h.core is .None {
+                                return .Done(.Err(move err))
+                            }
+                            timeout_err = .Some(move err)
+                            cancel_core = true
+                            ct
+                        },
+                    }
                 },
+            }
+            if !h.has_leader && h.core is .None { return .Unavailable }
+            let wid = reactor_alloc_waiter(mut h, .Read, .Get, "")
+            let epoch = h.cancel_all_epoch
+            if cancel_core {
+                reactor_mark_cancel_requested(mut h, wid.idx.to_u64())
+                h.waiters[wid.idx.to_u64()].ticket = .Some(ticket)
+                h.hi_cmds.push(.Cancel { wid })
+            } else {
+                h.read_cmds.push(ReadCmd {
+                    wid, slot: ticket.slot, gen: ticket.gen, max_bytes, epoch,
+                })
+            }
+            .Queued(wid)
+        })
+        match move admit {
+            .Done(result) => move result,
+            .Unavailable => if reactor_is_closed(hub) {
+                reactor_wait_if_shutting_down(hub)
+                .Err(reactor_cancelled_err(.Get, ""))
+            } else {
+                .Err(invalid_body_handle_error(.Get, "", "stale or closed body handle"))
+            },
+            .Queued(wid) => {
+                let out = reactor_wait_for_tls(hub, wid, tok, timeout_err is .None)
+                match move timeout_err {
+                    .Some(err) => {
+                        reactor_drop_outcome(issuer, move out)
+                        Result.Err(move err)
+                    },
+                    .None => match move out {
+                        WaitOutcome.ReadDone { chunk } => Result.Ok(chunk),
+                        WaitOutcome.ReadFailed { err } => Result.Err(err),
+                        other => {
+                            reactor_drop_outcome(issuer, move other)
+                            Result.Err(reactor_cancelled_err(Method.Get, ""))
+                        },
+                    },
+                }
             },
         }
     }
@@ -2127,6 +2409,14 @@ priv fn reactor_close_body(
     _cfg: ClientReactorConfig,
     move handle: BodyHandle,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { ClientError } {
+    provide { http.ClientTls.Native } { reactor_close_body_tls(hub, _cfg, move handle)? }
+}
+
+priv fn reactor_close_body_tls(
+    hub: std.sync.Mutex<ReactorHub>,
+    _cfg: ClientReactorConfig,
+    move handle: BodyHandle,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks, ClientTls } fails { ClientError } {
     let issuer: BodyMintCap = reactor_hub_issuer(hub)
     let .Some((slot, gen)) = BodyHandle.unpack(issuer, move handle) else {
         fail invalid_body_handle_error(Method.Get, "", "body handle belongs to a different client")
@@ -2151,11 +2441,19 @@ priv fn reactor_ctrl_cmd(
     hub: std.sync.Mutex<ReactorHub>,
     is_cancel_all: bool,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    provide { http.ClientTls.Native } { reactor_ctrl_cmd_tls(hub, is_cancel_all) }
+}
+
+priv fn reactor_ctrl_cmd_tls(
+    hub: std.sync.Mutex<ReactorHub>,
+    is_cancel_all: bool,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks, ClientTls } {
     let (wid_opt, init_wake): (Option<WaitId>, Option<std.sync.Shared<std.sync.WaitFlag>>) =
         std.sync.Mutex.with<ReactorHub, (Option<WaitId>, Option<std.sync.Shared<std.sync.WaitFlag>>)>(hub, |mut h: ReactorHub| -> (Option<WaitId>, Option<std.sync.Shared<std.sync.WaitFlag>>) {
             if h.closed { return (Option.None, Option.None) }
             let iw: Option<std.sync.Shared<std.sync.WaitFlag>> = if is_cancel_all {
                 h.cancel_all_epoch += 1u64
+                ready_bodies_cancel_all(mut h.ready, std.sys.Clock.now())
                 if h.initializing {
                     Option.Some(reactor_rotate_init_flag(mut h))
                 } else {
@@ -2183,7 +2481,7 @@ priv fn reactor_ctrl_cmd(
     let issuer: BodyMintCap = reactor_hub_issuer(hub)
     scope {
         let tok: std.tasks.CancelToken = std.tasks.scope_token()
-        let out: WaitOutcome = reactor_wait_for(hub, wid, tok, false)
+        let out: WaitOutcome = reactor_wait_for_tls(hub, wid, tok, false)
         reactor_drop_outcome(issuer, move out)
     }
 }
@@ -2843,11 +3141,11 @@ priv fn batch_step_leading(
     move core: ClientReactorCore,
     mut wakes: Vec<std.sync.Shared<std.sync.WaitFlag>>,
     mut drops: Vec<std.sync.Shared<std.sync.WaitFlag>>,
-) -> BatchStep needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> BatchStep needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ClientTls } {
     let now_ns: u64 = std.sys.Clock.now()
     batch_collect(mut h, mut run, reqs, mut drops)
     for _ in 0u64..BATCH_LEAD_ROUNDS {
-        if !reactor_drain_cmds(mut h, mut core, now_ns, mut wakes) { break }
+        if !reactor_drain_cmds_tls(mut h, mut core, now_ns, mut wakes) { break }
         batch_collect(mut h, mut run, reqs, mut drops)
     }
     reactor_resolve_close_idle_waiters(mut h, core, true, mut wakes)
@@ -2901,7 +3199,7 @@ priv fn batch_step(
     mut flag: std.sync.Shared<std.sync.WaitFlag>,
     mut wakes: Vec<std.sync.Shared<std.sync.WaitFlag>>,
     mut drops: Vec<std.sync.Shared<std.sync.WaitFlag>>,
-) -> BatchStep needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> BatchStep needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ClientTls } {
     if h.closed {
         run.stopped = true
         if h.has_leader || h.shutting_down {
@@ -2972,14 +3270,14 @@ priv fn batch_ensure_open(
     reqs: [ClientRequest],
     mut run: BatchRun,
     tok: std.tasks.CancelToken,
-) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } {
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, ClientTls } {
     let epoch0: u64 = run.epoch0
     loop {
         let .Some(first) = run.expire_queued(reqs, std.sys.Clock.now()) else { return true }
         let connect_dl: Option<u64> = run.items[first].connect_dl
         let total_dl: Option<u64> = run.items[first].total_dl
         let ensure_res: Result<(), ClientError> = try {
-            reactor_ensure_open(hub, cfg, reqs[first].method, reqs[first].url, reqs[first].timeout, connect_dl, total_dl, tok, epoch0)?
+            reactor_ensure_open_tls(hub, cfg, reqs[first].method, reqs[first].url, reqs[first].timeout, connect_dl, total_dl, tok, epoch0)?
             Result.Ok(())
         } catch {
             err => Result.Err(err),
@@ -3007,7 +3305,7 @@ priv fn batch_start(
     mut run: BatchRun,
     i: u64,
     tok: std.tasks.CancelToken,
-) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, ClientTls } {
     let force_fresh: bool = run.items[i].retried_stale
     let connect_dl: Option<u64> = run.items[i].connect_dl
     let total_dl: Option<u64> = run.items[i].total_dl
@@ -3060,26 +3358,37 @@ priv fn batch_start(
 priv fn batch_lead(
     hub: std.sync.Mutex<ReactorHub>,
     mut run: BatchRun,
+    reqs: [ClientRequest],
+    tok: std.tasks.CancelToken,
     move core: ClientReactorCore,
     timeout_ns: Option<u64>,
     mut wakes: Vec<std.sync.Shared<std.sync.WaitFlag>>,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    mut drops: Vec<std.sync.Shared<std.sync.WaitFlag>>,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks, ClientTls } {
     let poll_res: Result<u64, std.sys.IoError> = try {
         Result<u64, std.sys.IoError>.Ok(core.wait_poll(timeout_ns)?)
     } catch {
         err => Result<u64, std.sys.IoError>.Err(err),
     }
+    let post_cancelled = reactor_is_cancelled(tok)
     let now_ns: u64 = std.sys.Clock.now()
     let post: LeadPost = std.sync.Mutex.with<ReactorHub, LeadPost>(hub, |mut h: ReactorHub| -> LeadPost {
         if h.closed {
             return reactor_lead_closed(mut h, move core, mut wakes)
         }
-        let _ = reactor_drain_cmds(mut h, mut core, now_ns, mut wakes)
+        // Record cancellation observed during wait_poll before dispatching so a
+        // just-completed open is aborted instead of detached and pooled.
+        if !run.stopped
+            && (post_cancelled || std.tasks.scope_cancelled()
+                || h.cancel_all_epoch != run.epoch0) {
+            batch_cancel(mut h, mut run, reqs, mut drops)
+        }
+        let _ = reactor_drain_cmds_tls(mut h, mut core, now_ns, mut wakes)
         match poll_res {
             .Ok(n_ready) => {
                 if n_ready > 0u64 {
-                    core.dispatch_ready(now_ns)
-                    reactor_flush_events(mut h, mut core, now_ns, Option.None, mut wakes)
+                    client_state_dispatch_ready_with_poll_tls(mut core.inner, mut core.poll, now_ns)
+                    reactor_flush_events_tls(mut h, mut core, now_ns, Option.None, mut wakes)
                 }
                 reactor_resolve_close_idle_waiters(mut h, core, true, mut wakes)
             },
@@ -3100,10 +3409,11 @@ priv fn batch_lead(
         LeadPost.Continue { drop_core: move old_c }
     })
     reactor_finish_lead(hub, move post, mut wakes)
+    reactor_drain_release_flags(mut drops)
 }
 
-priv fn batch_drop_core(move drop_core: Option<ClientReactorCore>) needs { std.sys.Net, std.sys.Poll } {
-    if move drop_core is .Some(unused) { unused.shutdown() }
+priv fn batch_drop_core(move drop_core: Option<ClientReactorCore>) needs { std.sys.Net, std.sys.Poll, ClientTls } {
+    if move drop_core is .Some(unused) { client_core_shutdown_tls(move unused) }
 }
 
 /// Starts requests as the limits allow and drives them until every one has settled and released
@@ -3114,7 +3424,7 @@ priv fn batch_drive(
     reqs: [ClientRequest],
     mut run: BatchRun,
     tok: std.tasks.CancelToken,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, ClientTls } {
     let flag: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
     let wakes: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
     let drops: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
@@ -3130,6 +3440,7 @@ priv fn batch_drive(
         }
         let cancelled_now: bool = reactor_is_cancelled(tok)
         let step: BatchStep = std.sync.Mutex.with<ReactorHub, BatchStep>(hub, |mut h: ReactorHub| -> BatchStep {
+            if !cancelled_now && std.tasks.scope_cancelled() { cancelled_now = true }
             batch_step(mut h, mut run, reqs, cancelled_now, mut flag, mut wakes, mut drops)
         })
         reactor_drain_notify_wakes(mut wakes)
@@ -3146,7 +3457,7 @@ priv fn batch_drive(
             },
             BatchStep.Lead { core, timeout_ns } => {
                 let poll_cap: Option<u64> = reactor_min_timeout(timeout_ns, reactor_cancel_cap(tok, !cancelled_now))
-                batch_lead(hub, mut run, move core, poll_cap, mut wakes)
+                batch_lead(hub, mut run, reqs, tok, move core, poll_cap, mut wakes, mut drops)
             },
         }
     }
@@ -3164,7 +3475,7 @@ priv fn batch_execute(
     mut run: BatchRun,
     tok: std.tasks.CancelToken,
     map_key: std.crypto.SipKey,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, ClientTls } {
     let epoch0: u64 = run.epoch0
     if batch_cancelled(hub, epoch0, tok) {
         reactor_wait_if_shutting_down(hub)
@@ -3201,6 +3512,16 @@ priv fn reactor_execute_all(
     reactor_execute_all_with_caps(hub, cfg, reqs, max_in_flight, 0u64, 0u64)
 }
 
+priv fn reactor_execute_all_tls(
+    hub: std.sync.Mutex<ReactorHub>,
+    cfg: ClientReactorConfig,
+    reqs: [ClientRequest],
+    max_in_flight: u64,
+) -> Vec<Result<ClientResponse, ClientError>>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, ClientTls } {
+    reactor_execute_all_with_caps_tls(hub, cfg, reqs, max_in_flight, 0u64, 0u64)
+}
+
 /// [[reactor_execute_all]] with explicit caps on connections per origin and on buffered body bytes
 /// across the batch; `0` picks each default.
 priv fn reactor_execute_all_with_caps(
@@ -3212,6 +3533,18 @@ priv fn reactor_execute_all_with_caps(
     total_body_cap: u64,
 ) -> Vec<Result<ClientResponse, ClientError>>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    provide { http.ClientTls.Native } { reactor_execute_all_with_caps_tls(hub, cfg, reqs, max_in_flight, per_host_cap, total_body_cap) }
+}
+
+priv fn reactor_execute_all_with_caps_tls(
+    hub: std.sync.Mutex<ReactorHub>,
+    cfg: ClientReactorConfig,
+    reqs: [ClientRequest],
+    max_in_flight: u64,
+    per_host_cap: u64,
+    total_body_cap: u64,
+) -> Vec<Result<ClientResponse, ClientError>>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, ClientTls } {
     if reqs.len() == 0u64 { return [] }
     let batch_start_ns: u64 = std.sys.Clock.now()
     let (issuer, epoch0, cached_key, stopped): (BodyMintCap, u64, Option<std.crypto.SipKey>, bool) =
@@ -3288,7 +3621,9 @@ priv fn reactor_execute_all_with_caps(
 /// Each `provide { Client.Reactor(config) }` creates an isolated reactor with a unique non-zero
 /// issuer ID and fixed transport policy (`ClientReactorConfig.default()` fails closed with
 /// `allow_http: false` and `allow_private_ips: false`). Exiting the `provide` scope shuts down
-/// all active, idle, and closing sockets and closes the underlying `Poller`.
+/// all active, idle, and closing sockets and closes the underlying `Poller`. On `read_body`,
+/// `TimeoutPhase.Idle` (before `total_ms` expires) leaves the body open so callers can poll again
+/// or call `close_body`, matching [[HttpStream.next_chunk]]; `execute_all` still closes on it.
 pub layer http.Client.Reactor(config: ClientReactorConfig): Client, ClientReactorCtrl
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
     let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
@@ -3307,10 +3642,14 @@ pub layer http.Client.Reactor(config: ClientReactorConfig): Client, ClientReacto
         reactor_execute_all(hub, config, reqs, max_in_flight)
     }
     fn open_body_count() -> u64 {
-        std.sync.Mutex.with<ReactorHub, u64>(hub, |mut h: ReactorHub| -> u64 { h.stat_open_body })
+        std.sync.Mutex.with<ReactorHub, u64>(hub, { mut h =>
+            h.stat_open_body + ready_bodies_len(h.ready)
+        })
     }
     fn active_count() -> u64 {
-        std.sync.Mutex.with<ReactorHub, u64>(hub, |mut h: ReactorHub| -> u64 { h.stat_active })
+        std.sync.Mutex.with<ReactorHub, u64>(hub, { mut h =>
+            h.stat_active + ready_bodies_len(h.ready)
+        })
     }
     fn idle_count() -> u64 {
         std.sync.Mutex.with<ReactorHub, u64>(hub, |mut h: ReactorHub| -> u64 { h.stat_idle })
@@ -3332,5 +3671,57 @@ pub layer http.Client.Reactor(config: ClientReactorConfig): Client, ClientReacto
     }
     fn close() {
         reactor_hub_close(hub)
+    }
+}
+
+/// Same as [[Client.Reactor]], but drives HTTPS connections through the caller-provided
+/// [[http.ClientTls]] service instead of [[http.ClientTls.Native]].
+pub layer http.Client.ReactorWithTls(config: ClientReactorConfig): Client, ClientReactorCtrl
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, http.ClientTls } {
+    let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
+    defer reactor_hub_shutdown_tls(move hub)
+
+    fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
+        reactor_open_tls(hub, config, req)?
+    }
+    fn read_body(mut handle: BodyHandle, max_bytes: u64) -> ClientBodyChunk fails { ClientError } {
+        reactor_read_body_tls(hub, config, mut handle, max_bytes)?
+    }
+    fn close_body(move handle: BodyHandle) fails { ClientError } {
+        reactor_close_body_tls(hub, config, move handle)?
+    }
+    fn execute_all(reqs: [ClientRequest], max_in_flight: u64) -> Vec<Result<ClientResponse, ClientError>> {
+        reactor_execute_all_tls(hub, config, reqs, max_in_flight)
+    }
+    fn open_body_count() -> u64 {
+        std.sync.Mutex.with<ReactorHub, u64>(hub, { mut h =>
+            h.stat_open_body + ready_bodies_len(h.ready)
+        })
+    }
+    fn active_count() -> u64 {
+        std.sync.Mutex.with<ReactorHub, u64>(hub, { mut h =>
+            h.stat_active + ready_bodies_len(h.ready)
+        })
+    }
+    fn idle_count() -> u64 {
+        std.sync.Mutex.with<ReactorHub, u64>(hub, |mut h: ReactorHub| -> u64 { h.stat_idle })
+    }
+    fn issuer_id() -> u64 {
+        reactor_hub_issuer(hub).id()
+    }
+    fn dials() -> u64 {
+        std.sync.Mutex.with<ReactorHub, u64>(hub, |mut h: ReactorHub| -> u64 { h.stat_dials })
+    }
+    fn reuses() -> u64 {
+        std.sync.Mutex.with<ReactorHub, u64>(hub, |mut h: ReactorHub| -> u64 { h.stat_reuses })
+    }
+    fn close_idle() {
+        reactor_ctrl_cmd_tls(hub, false)
+    }
+    fn cancel_all() {
+        reactor_ctrl_cmd_tls(hub, true)
+    }
+    fn close() {
+        reactor_hub_close_tls(hub)
     }
 }
