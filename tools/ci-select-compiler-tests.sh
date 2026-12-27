@@ -804,6 +804,15 @@ while IFS= read -r f; do
     compiler/llvm/ir/unit_consts.blood) pick "compiler/llvm/llvm_consts_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood" ;;
     compiler/llvm/llvm_rt_prelude.blood|compiler/llvm/runtime/trap_sites.blood) pick "compiler/llvm/llvm_traps_tests.blood"; pick "compiler/llvm/llvm_fn_emit_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood"; pick "compiler/llvm/llvm_rt_region_tests.blood"; pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
     compiler/llvm/runtime/sigs.blood|compiler/llvm/runtime/needs.blood) pick "compiler/llvm/llvm_rt_sigs_tests.blood"; pick "compiler/llvm/llvm_r2_ssot_tests.blood"; pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
+    compiler/codegen/runtime_sigs.blood)
+      pick "compiler/check/sig_node_tests.blood"
+      pick "compiler/llvm/ffi_callback_tests.blood"
+      pick "compiler/llvm/llvm_r2_ssot_tests.blood"
+      pick "compiler/llvm/llvm_rt_sigs_tests.blood"
+      pick "compiler/llvm/llvm_sanitizer_tests.blood"
+      pick "compiler/llvm/llvm_unit_tests.blood"
+      pick "compiler/resolve/items_more_tests.blood"
+      ;;
     compiler/bir/layout_hash.blood|compiler/bir/layout_hash/*)
       if ! is_test_file "$f"; then
         pick "compiler/bir/symbol_id_tests.blood"
@@ -1012,6 +1021,9 @@ while IFS= read -r cf; do
       ;;
     std/rt/buf.blood|compiler/codegen/sites.blood|compiler/llvm/runtime/trap_sites.blood)
       pick "std/rt/io_tests.blood"
+      ;;
+    std/rt/sync.blood)
+      pick "std/rt/inj_grow_tests.blood"
       ;;
     compiler/llvm/llvm_unit_rt.blood)
       pick "compiler/llvm/llvm_preamble_tests.blood"

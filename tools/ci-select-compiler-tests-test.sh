@@ -3636,6 +3636,39 @@ compiler/llvm/llvm_sanitizer_tests.blood
 EOF
 done
 
+# Editing compiler/codegen/runtime_sigs.blood selects its sibling suite and 7
+# selected cross-directory caller suites without expanding; an unrelated codegen file does not.
+init_repo r_codegen_runtime_sigs
+put_file r_codegen_runtime_sigs compiler/codegen/runtime_sigs.blood 'fn rs() -> u32 { 1 }'
+put_file r_codegen_runtime_sigs compiler/codegen/other.blood 'fn ot() -> u32 { 1 }'
+put_file r_codegen_runtime_sigs compiler/check/sig_node_tests.blood 'test "sn" {}'
+put_file r_codegen_runtime_sigs compiler/codegen/runtime_sigs_tests.blood 'test "rs" {}'
+put_file r_codegen_runtime_sigs compiler/llvm/ffi_callback_tests.blood 'test "fc" {}'
+put_file r_codegen_runtime_sigs compiler/llvm/llvm_r2_ssot_tests.blood 'test "r2" {}'
+put_file r_codegen_runtime_sigs compiler/llvm/llvm_rt_sigs_tests.blood 'test "rt" {}'
+put_file r_codegen_runtime_sigs compiler/llvm/llvm_sanitizer_tests.blood 'test "sa" {}'
+put_file r_codegen_runtime_sigs compiler/llvm/llvm_unit_tests.blood 'test "lu" {}'
+put_file r_codegen_runtime_sigs compiler/resolve/items_more_tests.blood 'test "im" {}'
+commit_all r_codegen_runtime_sigs base
+put_file r_codegen_runtime_sigs compiler/codegen/runtime_sigs.blood 'fn rs() -> u32 { 2 }'
+commit_all r_codegen_runtime_sigs edit-runtime-sigs
+check_select r_codegen_runtime_sigs \
+  "compiler/codegen/runtime_sigs.blood selects sibling and caller suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/check/sig_node_tests.blood
+compiler/codegen/runtime_sigs_tests.blood
+compiler/llvm/ffi_callback_tests.blood
+compiler/llvm/llvm_r2_ssot_tests.blood
+compiler/llvm/llvm_rt_sigs_tests.blood
+compiler/llvm/llvm_sanitizer_tests.blood
+compiler/llvm/llvm_unit_tests.blood
+compiler/resolve/items_more_tests.blood
+EOF
+put_file r_codegen_runtime_sigs compiler/codegen/other.blood 'fn ot() -> u32 { 2 }'
+commit_all r_codegen_runtime_sigs edit-other
+check_select r_codegen_runtime_sigs "compiler/codegen/other.blood selects nothing" \
+  HEAD~1 HEAD 0 <<'EOF'
+EOF
+
 # 49. Editing compiler/eval/plan.blood, compiler/eval/plan/types.blood,
 # compiler/query/stage/sig.blood, or compiler/query/stage/expand.blood selects
 # derive_phantom_discard_e2e_tests.blood.
