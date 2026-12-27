@@ -214,7 +214,23 @@ const SCC_SAFETY_ROUNDS: u64 = 4096
 /// discards the incomplete rounds through the frame that owns the cycle.
 struct Descend { members: Vec<blood_core.Product> }
 
-enum SolvePass { Start, Signing(std.Box<NominalRows>), CheckLoans(u64), Loans, Iterate, IterateLoans, VerifyLoans }
+/// True SCCs (dependencies first) of a warm nominal `prior_ring` that split after an edit.
+priv struct SplitNominal {
+    priv groups: Vec<Vec<blood_core.Product>>
+    priv next: u64 = 0
+    priv sub: SolvePass
+}
+
+enum SolvePass {
+    Start,
+    Signing(std.Box<NominalRows>),
+    SplitSigning(std.Box<SplitNominal>),
+    CheckLoans(u64),
+    Loans,
+    Iterate,
+    IterateLoans,
+    VerifyLoans,
+}
 
 /// A paused task recorder paired with the exact publish fence it was suspended under.
 priv struct PausedRecorder {
@@ -418,17 +434,77 @@ fn solve_rounds<S: blood_core.Stage<WaveRecorder>>(mut cache: Cache, mut owner: 
     if state.pass is .Start | .Signing {
         let joint = members.len() > 1 && members[0].phase is .Contract | .Access && joint_solver(stage, owner.view().fence().head, members)
         if joint && members[0].phase is .Contract && nominal_ring(mut cache, mut owner, mut wave, members, active, mut state.pass)? { return }
-        if members.len() > 1 {
-            for member in members { state.current.insert(member, []) }
+        if !(state.pass is .SplitSigning) {
+            if members.len() > 1 {
+                for member in members { state.current.insert(member, []) }
+            }
+            if joint && members[0].phase is .Access {
+                cache.stats.ring_calls += 1
+                cache.stats.ring_attempts += members.len()
+                if members.len() > cache.stats.ring_max { cache.stats.ring_max = members.len() }
+                state.pass = .CheckLoans(0)
+            } else {
+                state.pass = .Iterate
+            }
         }
-        if joint && members[0].phase is .Access {
-            cache.stats.ring_calls += 1
-            cache.stats.ring_attempts += members.len()
-            if members.len() > cache.stats.ring_max { cache.stats.ring_max = members.len() }
-            state.pass = .CheckLoans(0)
-        } else {
-            state.pass = .Iterate
+    }
+    if state.pass is .SplitSigning {
+        let taken = std.mem.replace<SolvePass>(mut state.pass, .Start)
+        let .SplitSigning(boxed) = move taken else { fail QueryFault.Invalid }
+        let split = boxed.take()
+        while split.next < split.groups.len() {
+            let g = split.groups[split.next].clone()
+            if g.len() == 1 {
+                let member = g[0]
+                let probe = blood_core.Probe {
+                    domain: wave.domains.at(member.phase), product: member,
+                }
+                let (r, outputs) = try {
+                    attempt_task(mut cache, mut owner, mut wave, stage, probe, active, mut state)?
+                } catch {
+                    Descend { members: child } => {
+                        state.pass = .SplitSigning(std.Box.new(move split))
+                        fail Descend { members: move child }
+                    }
+                    _ => ?
+                }
+                let proposal = try {
+                    WaveRecorder.finish(move r, owner.view().fence(), probe, move outputs)?
+                } catch { fault => fail QueryFault.Read(fault) }
+                accept_task(mut cache, mut wave, member, move proposal)?
+            } else {
+                let done = try {
+                    nominal_ring(mut cache, mut owner, mut wave, g, active, mut split.sub)?
+                } catch {
+                    Descend { members: child } => {
+                        state.pass = .SplitSigning(std.Box.new(move split))
+                        fail Descend { members: move child }
+                    }
+                    _ => ?
+                }
+                if !done {
+                    // An earlier component was refused, so `ring_follow_dep` declined joint
+                    // signing on a blocked provider; iterate `g` alone to record `.Blocked`.
+                    let sub_state = SolveState { pass: .Iterate }
+                    for m in g { sub_state.current.insert(m, []) }
+                    try {
+                        solve_rounds(
+                            mut cache, mut owner, mut wave, stage, g, active, mut sub_state, width,
+                        )?
+                    } catch {
+                        Descend { members: child } => {
+                            split.sub = .Start
+                            state.pass = .SplitSigning(std.Box.new(move split))
+                            fail Descend { members: move child }
+                        }
+                        _ => ?
+                    }
+                }
+            }
+            split.next += 1
+            split.sub = .Start
         }
+        return
     }
     if state.pass is .CheckLoans(at) {
         let eligible = group_loans(mut cache, mut wave, members, active, at, mut state.pass)?
@@ -684,6 +760,7 @@ fn ring_close_slot(mut cache: Cache, mut wave: Wave, mut arena: SigArena, mut r:
     let dep = member_product(target, .Contract)
     if members.contains(dep) {
         r.peers.push(output_key(dep, .Signature))
+        r.peers.push(output_key(dep, .Fields))
         return .Ready
     }
     let first = ring_follow_dep(mut cache, mut wave, mut arena, mut r, active, own, dep, target)?
@@ -707,6 +784,7 @@ fn ring_close_slot(mut cache: Cache, mut wave: Wave, mut arena: SigArena, mut r:
         let base_dep = member_product(base_id, .Contract)
         if members.contains(base_dep) {
             r.peers.push(output_key(base_dep, .Signature))
+            r.peers.push(output_key(base_dep, .Fields))
             continue
         }
         let step = ring_follow_dep(mut cache, mut wave, mut arena, mut r, active, own, base_dep, base_id)?
@@ -772,6 +850,24 @@ fn nominal_ring(mut cache: Cache, mut owner: blood.store_v2.Session, mut wave: W
         family.recorders.push(move r)
     }
     let NominalRows { items, defs, names, visibilities, recorders, arena, .. } = move family
+    // A warm prior_ring may have split after an edit broke a back edge. Partition into true SCCs
+    // (dependencies first) so each component signs with its own arena and recorder reads.
+    let pos_of = Map.with_capacity<blood_core.Product, u64>(members.len())
+    for i in 0..members.len() { pos_of.insert(members[i], i) }
+    let adjacency = Map.new<u64, Vec<u64>>()
+    for i in 0..members.len() {
+        for peer in recorders[i].peers {
+            if pos_of.get_cloned(peer.provider) is .Some(j) && j != i {
+                adjacency.push_entry(i, j)
+            }
+        }
+    }
+    let sccs = components(adjacency, [i for i in 0..members.len()])
+    if sccs.len() > 1 {
+        let groups: Vec<Vec<blood_core.Product>> = [[members[k] for k in scc] for scc in sccs]
+        pass = .SplitSigning(std.Box.new(SplitNominal { groups, sub: .Start }))
+        return false
+    }
     sig_seal(mut arena)
     // The first demand and the old ring can start at different members.
     // Sign in binding order. Keep each recorder and admission in solve order.
