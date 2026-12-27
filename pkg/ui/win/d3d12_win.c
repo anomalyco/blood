@@ -4245,6 +4245,19 @@ bool ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t
     return g ? ui_text_register_face(g->text, face, spec, spec_len, weight) : false;
 }
 
+// last_frame stores only image IDs, so drop replay when a referenced slot changes.
+// Leave target_fresh intact so an already-rendered offscreen target stays readable.
+static void invalidate_last_frame_for_image(UiGpu *g, uint32_t img) {
+    const UiLastFrame *f = &g->last_frame;
+    if (!f->valid) return;
+    uint64_t total = (uint64_t)f->base_i + (uint64_t)f->ov_i;
+    if (total == 0uLL) return;
+    if (!g->imgs || total > g->imgs_cap) { g->last_frame.valid = false; return; }
+    for (uint64_t i = 0uLL; i < total; i++) {
+        if (g->imgs[i].image == img) { g->last_frame.valid = false; return; }
+    }
+}
+
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h) {
     if (!g || !rgba || w == 0u || h == 0u || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) return 0u;
     uint64_t need = (uint64_t)w * (uint64_t)h * 4uLL;
@@ -4265,6 +4278,7 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
     TexSlot *ts = &g->images[slot - 1u];
     if (!upload_and_bind_slot(g, ts, rgba, w, h, w * 4u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB))
         return 0u;
+    invalidate_last_frame_for_image(g, slot);
     if (ts->shadow) {
         g->image_shadow_total -= (uint64_t)ts->shadow_bytes;
         free(ts->shadow);
@@ -4287,6 +4301,7 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
 void ui_gpu_release_image(UiGpu *g, uint32_t image) {
     if (!g || image == 0u || image > MAX_IMAGES) return;
     TexSlot *ts = &g->images[image - 1u];
+    bool had = ts->tex != NULL || ts->srv_slot != 0u;
     if (ts->shadow) {
         g->image_shadow_total -= (uint64_t)ts->shadow_bytes;
         free(ts->shadow);
@@ -4294,6 +4309,7 @@ void ui_gpu_release_image(UiGpu *g, uint32_t image) {
         ts->shadow_bytes = 0u;
     }
     release_tex_slot(g, ts);
+    if (had) invalidate_last_frame_for_image(g, image);
 }
 
 bool ui_gpu_upload_external_pixels(
@@ -4309,12 +4325,18 @@ bool ui_gpu_upload_external_pixels(
     if (min_len > pixels_len) return false;
     if (!check_device_ok(g)) return false;
     DXGI_FORMAT fmt = (order == PixelOrder_Bgra8) ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-    return upload_and_bind_slot(g, &g->externals[slot - 1u], pixels, w, h, rb, fmt);
+    if (!upload_and_bind_slot(g, &g->externals[slot - 1u], pixels, w, h, rb, fmt))
+        return false;
+    invalidate_last_frame_for_image(g, UI_IMAGE_EXTERNAL | slot);
+    return true;
 }
 
 bool ui_gpu_clear_external_texture(UiGpu *g, uint32_t slot) {
     if (!g || slot == 0u || slot > UI_MAX_EXTERNAL) return false;
-    release_tex_slot(g, &g->externals[slot - 1u]);
+    TexSlot *ts = &g->externals[slot - 1u];
+    bool had = ts->tex != NULL || ts->srv_slot != 0u;
+    release_tex_slot(g, ts);
+    if (had) invalidate_last_frame_for_image(g, UI_IMAGE_EXTERNAL | slot);
     return true;
 }
 
