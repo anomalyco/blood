@@ -329,6 +329,37 @@ case $cmd in
             printf 'const %s.exclude %s\n' "$tree" "$exclude"
         fi
         ;;
+    gen-guide)
+        g_root=
+        g_out=
+        while [ $# -gt 0 ]; do
+            case $1 in
+                --root) [ $# -ge 2 ] || exit 2; g_root=$2; shift 2 ;;
+                --out) [ $# -ge 2 ] || exit 2; g_out=$2; shift 2 ;;
+                *) exit 2 ;;
+            esac
+        done
+        [ -n "$g_root" ] && [ -n "$g_out" ] && [ -d "$g_out" ] || exit 2
+        case ${STUB_BDEV_GUIDE:-ok} in
+            ok)
+                printf 'language\t500\tBlood Language\tSyntax\n' > "$g_out/topics.tsv" || exit 2
+                printf '# Blood Language\n' > "$g_out/language.md" || exit 2
+                chmod 0600 "$g_out/language.md" || exit 2
+                ;;
+            fail) exit 1 ;;
+            no-topics) printf '# Blood Language\n' > "$g_out/language.md" || exit 2 ;;
+            no-cards) printf '# empty\n' > "$g_out/topics.tsv" || exit 2 ;;
+            bad-name)
+                printf 'language\t500\tBlood Language\tSyntax\n' > "$g_out/topics.tsv" || exit 2
+                printf '# Bad\n' > "$g_out/Bad.md" || exit 2
+                ;;
+            symlink)
+                printf 'language\t500\tBlood Language\tSyntax\n' > "$g_out/topics.tsv" || exit 2
+                ln -s topics.tsv "$g_out/language.md" || exit 2
+                ;;
+            *) exit 2 ;;
+        esac
+        ;;
     release-diff)
         if [ "${1:-}" = --check ]; then
             shift
@@ -683,6 +714,8 @@ assert_ok "stage copied references/std.md" cmp -s "$share_draft/skill/references
 for skip_name in check-examples gen-errors gen-std-sig .DS_Store ._foo; do
     assert_false "stage skipped $skip_name" test -e "$share_draft/skill/$skip_name"
 done
+assert_ok "stage wrote guide/topics.tsv" test -f "$share_draft/guide/topics.tsv"
+assert_ok "stage wrote guide/language.md with mode 0644" test "$(mode_of "$share_draft/guide/language.md")" = 644
 assert_ok "stage wrote the draft UPGRADE.md placeholder" grep -qF 'Draft check build: `releases/pending/v9.8.7.md` has not been added yet.' "$share_draft/migrations/UPGRADE.md"
 printf '%s\n' '# initial release: no prior baseline' '# full API signatures are in std.sig and pkg.sig' > "$work/want-initial-diff.txt" || exit 2
 assert_ok "stage wrote the initial-release api-diff.txt" cmp -s "$share_draft/migrations/api-diff.txt" "$work/want-initial-diff.txt"
@@ -759,6 +792,154 @@ printf '# Upgrading to Blood 9.8.7\n' > "$r_up/releases/pending/v9.8.7.md" || ex
 printf '\000' >> "$r_up/releases/pending/v9.8.7.md" || exit 2
 run_bad "--stage rejects pending notes containing NUL" sh "$stage" --stage --root "$r_up" --version 9.8.7 --bdev "$bdev" --share-out "$work/up-nul-share" --readme-out "$work/up-nul/README.md" --require-upgrade
 assert_ok "NUL pending error names NUL" grep -q 'NUL' "$last_err"
+
+# Staged share/guide validation (via bdev gen-guide) and collision check
+r_guide=$(new_root guide)
+for gmode in fail no-topics no-cards bad-name symlink; do
+    run_bad "--stage rejects gen-guide mode $gmode" env STUB_BDEV_GUIDE="$gmode" sh "$stage" --stage \
+        --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+        --share-out "$work/guide-$gmode-share" --readme-out "$work/guide-$gmode/README.md"
+done
+run_bad "--stage fails when release-diff --check rejects guide/topics.tsv" env STUB_BDEV_REJECT=topics.tsv sh "$stage" --stage \
+    --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+    --share-out "$work/guide-rej-share" --readme-out "$work/guide-rej/README.md"
+assert_ok "rejected guide/topics.tsv names leak check" grep -q 'leak check failed for' "$last_err"
+run_bad "--stage refuses --readme-out inside share-out/guide" sh "$stage" --stage \
+    --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+    --share-out "$work/guide-col-share" --readme-out "$work/guide-col-share/guide/README.md"
+mkdir -p "$r_guide/docs/guide" || exit 2
+printf 'keep\t500\tKeep\tOriginal\n' > "$r_guide/docs/guide/topics.tsv" || exit 2
+printf '# Keep uncommitted\n' > "$r_guide/docs/guide/keep.md" || exit 2
+for bad_share in "$r_guide/docs" "$r_guide/docs/." "$r_guide/docs/guide" "$r_guide/releases"; do
+    run_bad "--stage refuses --share-out overlapping source ($bad_share)" sh "$stage" --stage \
+        --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+        --share-out "$bad_share" --readme-out "$work/guide-alias/README.md"
+done
+assert_ok "source docs/guide/topics.tsv survives refusal" grep -qF 'Original' "$r_guide/docs/guide/topics.tsv"
+assert_ok "source docs/guide/keep.md survives refusal" grep -qF '# Keep uncommitted' "$r_guide/docs/guide/keep.md"
+assert_false "no nested docs/guide/guide created" test -e "$r_guide/docs/guide/guide"
+mkdir -p "$work/guide-anc/guide" || exit 2
+cp -R "$r_guide" "$work/guide-anc/guide/repo" || exit 2
+run_bad "--stage refuses --share-out whose guide subdir contains --root" sh "$stage" --stage \
+    --root "$work/guide-anc/guide/repo" --version 9.8.7 --bdev "$bdev" \
+    --share-out "$work/guide-anc" --readme-out "$work/guide-alias/README.md"
+assert_ok "ancestor-overlap repo survives refusal" test -f "$work/guide-anc/guide/repo/docs/guide/keep.md"
+# Alias surviving physical-path normalization (e.g. bind mount): distinct path, identical dev:ino.
+real_stat=$(command -v stat) || exit 2
+mkdir -p "$work/stat-shim" "$work/bind-docs/guide" "$work/bind-anc/guide" || exit 2
+printf '# Bind keep\n' > "$work/bind-docs/guide/keep.md" || exit 2
+printf '# Bind anc keep\n' > "$work/bind-anc/guide/keep.md" || exit 2
+cat > "$work/stat-shim/stat" <<'EOF'
+#!/bin/sh
+if [ "$#" -ge 5 ] && [ "$4" = "--" ]; then
+    f1=$1; f2=$2; f3=$3; shift 4
+    for p in "$@"; do
+        if [ -n "${ALIAS_FROM:-}" ] && [ "$p" = "$ALIAS_FROM" ]; then
+            if [ -n "${STAT_FAKE_ID:-}" ]; then
+                printf '%s\n' "$STAT_FAKE_ID"
+                continue
+            fi
+            p=$ALIAS_TO
+        fi
+        "$REAL_STAT" "$f1" "$f2" "$f3" -- "$p" || exit $?
+    done
+    exit 0
+fi
+exec "$REAL_STAT" "$@"
+EOF
+chmod +x "$work/stat-shim/stat" || exit 2
+r_guide_phys=$(CDPATH='' cd -P -- "$r_guide" && pwd -P) || exit 2
+bind_docs_phys=$(CDPATH='' cd -P -- "$work/bind-docs" && pwd -P) || exit 2
+bind_anc_phys=$(CDPATH='' cd -P -- "$work/bind-anc" && pwd -P) || exit 2
+run_bad "--stage refuses bind-mount alias of docs/guide" env PATH="$work/stat-shim:$PATH" \
+    REAL_STAT="$real_stat" ALIAS_FROM="$bind_docs_phys/guide" ALIAS_TO="$r_guide_phys/docs/guide" \
+    sh "$stage" --stage --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+    --share-out "$bind_docs_phys" --readme-out "$work/guide-alias/README.md"
+assert_ok "bind-mount alias error names overlap" grep -qF "overlapping source directory" "$last_err"
+assert_ok "bind-mount alias guide/keep.md survives refusal" test -f "$bind_docs_phys/guide/keep.md"
+run_bad "--stage refuses --share-out nested inside bind-mount alias of docs/guide" env PATH="$work/stat-shim:$PATH" \
+    REAL_STAT="$real_stat" ALIAS_FROM="$bind_docs_phys/guide" ALIAS_TO="$r_guide_phys/docs/guide" \
+    sh "$stage" --stage --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+    --share-out "$bind_docs_phys/guide/newsub" --readme-out "$work/guide-alias/README.md"
+assert_ok "nested bind-mount alias error names overlap" grep -qF "overlapping source directory docs/guide" "$last_err"
+assert_false "no subdir created inside bind-mount alias" test -e "$bind_docs_phys/guide/newsub"
+run_bad "--stage refuses --share-out whose guide subdir aliases a source ancestor" env PATH="$work/stat-shim:$PATH" \
+    REAL_STAT="$real_stat" ALIAS_FROM="$bind_anc_phys/guide" ALIAS_TO="$r_guide_phys" \
+    sh "$stage" --stage --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+    --share-out "$bind_anc_phys" --readme-out "$work/guide-alias/README.md"
+assert_ok "bind-mount ancestor error names overlap" grep -qF "overlapping source directory" "$last_err"
+assert_ok "bind-mount ancestor guide/keep.md survives refusal" test -f "$bind_anc_phys/guide/keep.md"
+run_bad "--stage fails closed when stat reports zero inode" env PATH="$work/stat-shim:$PATH" \
+    REAL_STAT="$real_stat" STAT_FAKE_ID=1:0 ALIAS_FROM="$bind_docs_phys/guide" \
+    sh "$stage" --stage --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+    --share-out "$bind_docs_phys" --readme-out "$work/guide-alias/README.md"
+assert_ok "zero-inode refusal preserves guide/keep.md" test -f "$bind_docs_phys/guide/keep.md"
+mkdir -p "$work/bind-desc/guide/old" "$work/bind-refs" "$work/guide-sym-target" "$work/guide-sym-share" || exit 2
+printf '# Desc keep\n' > "$work/bind-desc/guide/old/keep.md" || exit 2
+printf '# Sym keep\n' > "$work/guide-sym-target/keep.md" || exit 2
+ln -s "$work/guide-sym-target" "$work/guide-sym-share/guide" || exit 2
+bind_desc_phys=$(CDPATH='' cd -P -- "$work/bind-desc" && pwd -P) || exit 2
+bind_refs_phys=$(CDPATH='' cd -P -- "$work/bind-refs" && pwd -P) || exit 2
+for alias_target in "$r_guide_phys/docs/guide" "$r_guide_phys" "$r_guide_phys/skills/blood/references"; do
+    run_bad "--stage refuses descendant alias below guide ($alias_target)" env PATH="$work/stat-shim:$PATH" \
+        REAL_STAT="$real_stat" ALIAS_FROM="$bind_desc_phys/guide/old" ALIAS_TO="$alias_target" \
+        sh "$stage" --stage --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+        --share-out "$bind_desc_phys" --readme-out "$work/guide-alias/README.md"
+    assert_ok "descendant alias error names overlap" grep -qF "overlapping source directory" "$last_err"
+    assert_ok "descendant alias sentinel survives refusal" test -f "$bind_desc_phys/guide/old/keep.md"
+done
+run_bad "--stage refuses --share-out aliasing source subdir" env PATH="$work/stat-shim:$PATH" \
+    REAL_STAT="$real_stat" ALIAS_FROM="$bind_refs_phys" ALIAS_TO="$r_guide_phys/skills/blood/references" \
+    sh "$stage" --stage --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+    --share-out "$bind_refs_phys/newsub" --readme-out "$work/guide-alias/README.md"
+assert_ok "source-subdir alias error names overlap" grep -qF "overlapping source directory skills/blood" "$last_err"
+assert_false "no subdir created inside source-subdir alias" test -e "$bind_refs_phys/newsub"
+run_bad "--stage refuses cross-filesystem mount below guide" env PATH="$work/stat-shim:$PATH" \
+    REAL_STAT="$real_stat" STAT_FAKE_ID=999999999999:42 ALIAS_FROM="$bind_desc_phys/guide/old" \
+    sh "$stage" --stage --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+    --share-out "$bind_desc_phys" --readme-out "$work/guide-alias/README.md"
+assert_ok "cross-fs error names filesystem boundary" grep -qF "crossing filesystem boundary" "$last_err"
+assert_ok "cross-fs sentinel survives refusal" test -f "$bind_desc_phys/guide/old/keep.md"
+run_bad "--stage fails closed on zero inode below guide" env PATH="$work/stat-shim:$PATH" \
+    REAL_STAT="$real_stat" STAT_FAKE_ID=1:0 ALIAS_FROM="$bind_desc_phys/guide/old" \
+    sh "$stage" --stage --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+    --share-out "$bind_desc_phys" --readme-out "$work/guide-alias/README.md"
+assert_ok "descendant zero-inode refusal preserves sentinel" test -f "$bind_desc_phys/guide/old/keep.md"
+nl_dir=$(printf '%s/guide/a\nb' "$bind_desc_phys")
+if mkdir "$nl_dir" 2>/dev/null; then
+    printf '# NL keep\n' > "$nl_dir/keep.md" || exit 2
+    run_bad "--stage refuses newline-named descendant alias below guide" env PATH="$work/stat-shim:$PATH" \
+        REAL_STAT="$real_stat" ALIAS_FROM="$nl_dir" ALIAS_TO="$r_guide_phys/docs/guide" \
+        sh "$stage" --stage --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+        --share-out "$bind_desc_phys" --readme-out "$work/guide-alias/README.md"
+    assert_ok "newline-named alias error names overlap" grep -qF "overlapping source directory" "$last_err"
+    assert_ok "newline-named alias sentinel survives refusal" test -f "$nl_dir/keep.md"
+    rm -rf -- "$nl_dir" || exit 2
+fi
+if [ "$(id -u)" -ne 0 ]; then
+    chmod 000 "$bind_desc_phys/guide/old" || exit 2
+    if ! ls "$bind_desc_phys/guide/old" >/dev/null 2>&1; then
+        run_bad "--stage fails closed on unreadable subdir below guide" sh "$stage" --stage \
+            --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+            --share-out "$bind_desc_phys" --readme-out "$work/guide-alias/README.md"
+        chmod 0755 "$bind_desc_phys/guide/old" || exit 2
+        assert_ok "unreadable subdir sentinel survives refusal" test -f "$bind_desc_phys/guide/old/keep.md"
+    else
+        chmod 0755 "$bind_desc_phys/guide/old" || exit 2
+    fi
+fi
+run_ok "--stage unlinks unrelated symlinked share-out/guide without traversing" sh "$stage" --stage \
+    --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+    --share-out "$work/guide-sym-share" --readme-out "$work/guide-sym-readme/README.md"
+assert_ok "symlink target keep.md untouched" test -f "$work/guide-sym-target/keep.md"
+assert_ok "share-out/guide replaced by real directory" test -d "$work/guide-sym-share/guide"
+assert_false "share-out/guide is no longer a symlink" test -L "$work/guide-sym-share/guide"
+mkdir -p "$work/guide-stale-share/guide" || exit 2
+printf 'stale\n' > "$work/guide-stale-share/guide/old.md" || exit 2
+run_ok "--stage clears stale share-out/guide files" sh "$stage" --stage \
+    --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+    --share-out "$work/guide-stale-share" --readme-out "$work/guide-stale/README.md"
+assert_false "stale guide/old.md removed" test -e "$work/guide-stale-share/guide/old.md"
 
 # Optional releases/migrations/to-X.Y.Z.blood staging
 r_mig=$(new_root rel-migrations)
@@ -2837,6 +3018,55 @@ EOF_GH
     assert_ok "malformed releases payload reports parse failure" grep -q 'Could not parse releases response for anomalyco/blood' "$last_err"
 else
     printf 'skip  release metadata parity and compiler-plan checks (jq not installed)\n'
+fi
+
+# Keep the Windows cold-bootstrap baseline CPU pin and strict release-check gate wired.
+win_wf=$here/../.github/workflows/windows.yml
+if [ ! -f "$win_wf" ]; then
+    printf 'skip  .github/workflows/windows.yml is absent (Windows release CPU baseline control skipped)\n'
+else
+    if awk '
+        /^  [a-zA-Z0-9_-]+:/ {
+            job = $1
+            sub(/:$/, "", job)
+            in_emit_step = 0
+            in_emit_env = 0
+            in_win_env = 0
+            next
+        }
+        /^[[:space:]]*#/ { next }
+        job == "cold-bootstrap-emit" {
+            if (/^      - name: Stage 1 \(K2\) emits x86_64-pc-windows-msvc LLVM IR/) { in_emit_step = 1; next }
+            if (in_emit_step && /^      - /) { in_emit_step = 0; in_emit_env = 0 }
+            if (in_emit_step && /^        env:/) { in_emit_env = 1; next }
+            if (in_emit_env && /^        [^ ]/) { in_emit_env = 0 }
+            if (in_emit_env && /^          BLOOD_CPU:[[:space:]]*["\047]?x86-64["\047]?[[:space:]]*$/) emit_cpu = 1
+            if (in_emit_step && /grep/ && /MANIFEST\.txt/) {
+                chk = $0
+                sub(/\|\|.*$/, "", chk)
+                if (chk ~ /-march=x86-64([^a-zA-Z0-9-]|$)/) emit_chk = 1
+            }
+        }
+        job == "cold-bootstrap-windows" {
+            if (/^    env:/) { in_win_env = 1; next }
+            if (in_win_env && /^    [^ ]/) { in_win_env = 0 }
+            if (in_win_env && /^      BLOOD_CPU:[[:space:]]*["\047]?x86-64["\047]?[[:space:]]*$/) win_cpu = 1
+        }
+        job == "cold-bootstrap-gate" {
+            if (/release-check/ && /--strict([[:space:]]|$)/ && /--name blood([[:space:]]|$)/ && /--target windows-x86_64([[:space:]]|$)/) gate_ok = 1
+        }
+        END {
+            if (emit_cpu && emit_chk && win_cpu && gate_ok) exit 0
+            printf "emit_cpu=%d emit_chk=%d win_cpu=%d gate_ok=%d\n", emit_cpu+0, emit_chk+0, win_cpu+0, gate_ok+0 > "/dev/stderr"
+            exit 1
+        }
+    ' "$win_wf" 2>"$work/win-wf.err"; then
+        pass "windows.yml cold-bootstrap pins BLOOD_CPU=x86-64 and runs the strict release gate"
+    else
+        total=$((total + 1))
+        fail=$((fail + 1))
+        printf 'FAIL  windows.yml cold-bootstrap is missing BLOOD_CPU=x86-64 or strict gate: %s\n' "$(cat "$work/win-wf.err")"
+    fi
 fi
 
 printf '\n'

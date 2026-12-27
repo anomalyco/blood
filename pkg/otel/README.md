@@ -1,8 +1,9 @@
 # otel
 
-Pure-Blood OpenTelemetry core distributed tracing SDK and OTLP trace codecs (`namespace otel`).
+Pure-Blood OpenTelemetry tracing SDK and OTLP codecs for traces, metrics and logs (`namespace otel`).
 Zero `unsafe`, zero C FFI; builds on `std` and `pkg/proto` (`deps: [proto]`).
 
+For OTLP/gRPC export of all three signals, see [`pkg/otel/grpc`](grpc/) (`otel.grpc`).
 For OTLP/HTTP export, `http.ClientHeaders` propagation adapters, and the `std.Log` sink, see [`pkg/otel/http`](http/) (`otel.http`).
 
 ## What is included
@@ -28,6 +29,11 @@ For OTLP/HTTP export, `http.ClientHeaders` propagation adapters, and the `std.Lo
 - **Interoperable OTLP trace codecs (`trace_proto.blood`, `trace_json.blood`)**:
   - Single-pass OTLP/Protobuf v1.x encoder and decoder over `pkg/proto` (`encode_spans_proto`, `encode_spans_proto_into`, `encode_export_trace_request`, `decode_export_trace_request`, `decode_export_trace_response`), including proto3 `oneof` default preservation (`false`, `0`, `0.0`, `""`), OTLP v1.3+ `Span.flags` remote bits, multi-scope `ScopeSpans` grouping, and `ExportTraceResponse` / `TracePartialSuccess` (OTLP `ExportTracePartialSuccess`).
   - OTLP/JSON v1.x encoder and response decoder (`encode_spans_json`, `encode_spans_json_into`, `decode_export_trace_response_json`) with lowerCamelCase keys, lowercase hex trace/span IDs, quoted int64/fixed64 timestamps, standard base64 `bytesValue`, and `ExportTraceResponse` / `TracePartialSuccess` decoding (supporting both quoted Proto3 int64 strings and JSON integers for `rejectedSpans`).
+- **OTLP/Protobuf metrics and logs (`metrics_proto.blood`, `logs_proto.blood`)**:
+  - `encode_export_metrics_request` supports gauges, sums and explicit-bounds histograms. Points require a non-zero `time_unix_nano`; `start_time_unix_nano` is optional. A scalar value may be omitted only with `NO_RECORDED_VALUE` (flags bit 0).
+  - Histograms may omit the distribution. Otherwise bounds must be finite and strictly increasing, with one more bucket than bounds and a bucket total equal to `count`. A zero count allows only an absent or zero sum.
+  - `encode_export_logs_request` accepts `LogRecord` bodies drawn from `AttrValue`. Records carry eight-bit trace flags and optional `std.log.TraceId` and `std.log.SpanId`. A span ID is encoded only with a trace ID.
+  - `decode_export_metrics_response` and `decode_export_logs_response` share the trace decoder for merging repeated `partial_success` messages.
 
 ## Quick start
 
@@ -70,7 +76,7 @@ blood test --release pkg/otel/
 
 ## Scope & limitations
 
-- **Tracing only**: OTLP Metrics and Logs signals are not yet implemented in core `pkg/otel`.
+- **Signals**: Metrics and logs provide request models and protobuf codecs, not recording SDKs. Exemplars, exponential histograms, summaries, and log bodies with key-value lists or heterogeneous arrays are not modeled.
 - **Transport**: Core `pkg/otel` contains no network transport. OTLP/HTTP export, retries, and `http.ClientHeaders` adapters live in [`pkg/otel/http`](http/) (`otel.http`).
 - **Batch scheduling**: `BatchProcessor` and `SharedBatchProcessor` provide explicit `should_flush`, `take_batch`, `take_batch_into`, and `take_batch_up_to_into` primitives rather than spawning a hidden background thread; callers running periodic background export drive `SharedBatchProcessor` from their own `std.tasks` scope.
 - **Propagation**: W3C Trace Context and W3C Baggage are supported; legacy B3 / Jaeger header formats are not included.
