@@ -4561,5 +4561,25 @@ check_select r_cfg_place_overlap "compiler/cfg/other.blood selects only cfg_test
 compiler/cfg/cfg_tests.blood
 EOF
 
+init_repo r_fork_suites
+put_file r_fork_suites compiler/link/rt.blood 'fn r() -> u32 { 1 }'
+put_file r_fork_suites compiler/link/fork_rt_tests.blood 'test "fr" {}'
+put_file r_fork_suites compiler/emit/direct/leaves.blood 'fn l() -> u32 { 1 }'
+put_file r_fork_suites compiler/emit/fork_opt_tests.blood 'test "fo" {}'
+put_file r_fork_suites compiler/emit/cache_key_prop_tests.blood 'test "ck" {}'
+commit_all r_fork_suites base
+
+put_file r_fork_suites compiler/link/rt.blood 'fn r() -> u32 { 2 }'
+commit_all r_fork_suites edit-rt
+check_select r_fork_suites "compiler/link/rt.blood selects fork_rt_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/link/fork_rt_tests.blood
+EOF
+
+put_file r_fork_suites compiler/emit/direct/leaves.blood 'fn l() -> u32 { 2 }'
+commit_all r_fork_suites edit-leaves
+check_select r_fork_suites "compiler/emit/direct/leaves.blood selects cache_key_prop and fork_opt tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/emit/cache_key_prop_tests.blood
+compiler/emit/fork_opt_tests.blood
+EOF
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
