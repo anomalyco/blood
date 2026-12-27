@@ -3248,8 +3248,10 @@ static uint64_t blood_ui_poll_impl(
             ? [NSDate distantPast]
             : [NSDate dateWithTimeIntervalSinceNow:(double)wait_ms / 1000.0];
 
+        bool saw_event = false;
         NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES];
         while (e) {
+            saw_event = true;
             NSEventType t = e.type;
             if (t != NSEventTypeApplicationDefined) {
                 uint64_t dst_handle = 0uLL;
@@ -3602,7 +3604,7 @@ static uint64_t blood_ui_poll_impl(
             }
             e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate distantPast] inMode:NSDefaultRunLoopMode dequeue:YES];
         }
-        [NSApp updateWindows];
+        if (saw_event) [NSApp updateWindows];
     }
 
     tl_live_poll = prev_scope;

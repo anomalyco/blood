@@ -67,10 +67,63 @@ pub fn RunDriver.after_on<Msg>(mut d: RunDriver, mut w: ui.Scene<Msg>) -> ui.eng
     d.route.after_on(mut w)
 }
 
+/// Single-window idle poll ceiling (ms) matching `ui.app.DEFAULT_IDLE_WAIT_MS`.
+/// Linux, Windows, and headless macOS cap individual waits internally at 2,000 ms.
+priv const RUN_IDLE_WAIT_MS: u64 = 60_000
+
+/// Poll ceiling (ms) while animating or disarming, matching `ui.app.ACTIVE_WAIT_MS`.
+priv const RUN_ACTIVE_WAIT_MS: u64 = 16
+
+/// Host events drained per `RunDriver` poll; one trailing slot holds a synthetic due-timer tick.
+priv const RUN_POLL_CAP: u64 = 32
+
+/// Computes the next `RunDriver` poll timeout in milliseconds, clamped to `cap_ms`.
+@budget(max_heap_allocs: 0)
+priv fn run_wait_ms<Msg>(sh: ui.Window, w: ui.Scene<Msg>, host_now_ns: u64, cap_ms: u64) -> u64 {
+    if cap_ms == 0 { return 0 }
+    let active = w.wants_frame_now()
+    // Retry deferred/backpressured submits on the active ceiling instead of spinning at 0 ms.
+    let busy = active || sh.has_pending_submit() || sh.needs_active_disarm(active)
+    let best = if busy && RUN_ACTIVE_WAIT_MS < cap_ms { RUN_ACTIVE_WAIT_MS } else { cap_ms }
+    if w.next_deadline_ns() is .Some(deadline_ns) {
+        let eff_now = if sh.is_open() && host_now_ns > w.now_ns { host_now_ns } else { w.now_ns }
+        return ui.Wakeup.wait_ms(.At { deadline_ns }, eff_now, best)
+    }
+    best
+}
+
+/// Appends one synthetic `EV_TICK` into `d.ev`'s reserved trailing slot when a `Cmds.after`
+/// timer is due at `max(w.now_ns, host_now_ns)` and no polled `EV_TICK` already covers it.
+@budget(max_heap_allocs: 0)
+priv fn queue_due_run_tick<Msg>(mut d: RunDriver, w: ui.Scene<Msg>, host_now_ns: u64) {
+    let eff_now = if host_now_ns > w.now_ns { host_now_ns } else { w.now_ns }
+    let max_due: Option<u64> = .None
+    for i in 0..w.later.len() {
+        let due = w.later[i].due_ns
+        if due <= eff_now {
+            max_due = match max_due {
+                .Some(prev) => if due > prev { .Some(due) } else { .Some(prev) }
+                .None => .Some(due)
+            }
+        }
+    }
+    let .Some(due_ns) = max_due else { return }
+    let cover_ns = if w.now_ns > due_ns { w.now_ns } else { due_ns }
+    for k in 0..d.poll_n {
+        let ev = d.ev.get(k)
+        if ev.kind == EV_TICK && ev.t_ns >= cover_ns { return }
+    }
+    if d.poll_n < d.ev.len() {
+        d.ev.set(d.poll_n, HostEvent { kind: EV_TICK, mods: 0, a: 0, b: 0, t_ns: eff_now })
+        d.poll_n += 1
+    }
+}
+
 priv fn run_present<Msg>(mut sh: ui.Window, mut w: ui.Scene<Msg>, kind: FrameKind) needs { ui.WindowHost } {
-    let active = w.wants_frame()
+    let active = w.wants_frame_now()
     if !(kind is FrameKind.Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
-        let _ = ui.present_with_anim(mut sh, mut w, kind, active, w.wants_frame_now())
+        // `Cmds.after` timers wake via poll timeout + synthetic `EV_TICK`, not the display link.
+        let _ = ui.present_with_anim(mut sh, mut w, kind, active, active)
     }
 }
 
@@ -107,10 +160,22 @@ priv fn run_advance<Msg: std.Clone>(
             return (move d, .Done)
         }
         if d.poll_i >= d.poll_n {
-            d.poll_i = 0u64
+            let pre_now = if sh.is_open() && w.later.len() > 0 { ui.WindowHost.now_ns() } else { 0 }
+            if pre_now > 0 && w.now_ns == 0 && !w.staged {
+                w.rebase_clock(pre_now)
+            }
+            let poll_ms = run_wait_ms(sh, w, pre_now, wait_ms)
+            d.poll_i = 0
             d.poll_n = {
-                let into: [HostEvent] = std.buf.slice_mut<HostEvent>(mut d.ev, 0u64, 32u64)
-                sh.poll_window(wait_ms, mut into, mut w, text)
+                let into: [HostEvent] = std.buf.slice_mut<HostEvent>(mut d.ev, 0, RUN_POLL_CAP)
+                sh.poll_window(poll_ms, mut into, mut w, text, false)
+            }
+            if sh.is_open() && w.later.len() > 0 {
+                let post_now = ui.WindowHost.now_ns()
+                if post_now > 0 && w.now_ns == 0 && !w.staged {
+                    w.rebase_clock(post_now)
+                }
+                queue_due_run_tick(mut d, w, post_now)
             }
         }
         while d.poll_i < d.poll_n {
@@ -133,7 +198,7 @@ priv fn run_advance<Msg: std.Clone>(
 
 fn RunDriver.begin_measured<Msg: std.Clone>(mut sh: ui.Window, mut w: ui.Scene<Msg>, wait_ms: u64) -> (RunDriver, Pump<Msg>) needs { ui.WindowHost, MeasureTextHost } {
     let empty_ev = HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
-    let d = RunDriver { ev: std.buf.filled<HostEvent>(32u64, empty_ev) }
+    let d = RunDriver { ev: std.buf.filled<HostEvent>(RUN_POLL_CAP + 1, empty_ev) }
     run_advance(move d, mut sh, mut w, wait_ms, true)
 }
 
@@ -195,7 +260,8 @@ namespace ui
 /// Runs the standard event loop (`poll_inputs_with` -> `step_host_with` -> `present`) using
 /// `draw` and `on` until the window closes, receives `EV_QUIT`, or `on` emits `Effect.Quit`.
 /// Handles `EV_RESIZE` (including synchronous live-resize via `poll_window`), IME, and clipboard
-/// sync automatically.
+/// sync automatically. `wait_ms` caps each poll; active frames and `Cmds.after` deadlines tighten
+/// it, and due timers fire via a synthetic `EV_TICK` without keeping the display link armed.
 @inline
 pub fn Window.run_with<S, Msg: std.Clone + std.Storable>(
     mut sh: ui.Window,
@@ -231,7 +297,9 @@ pub fn Window.run_with<S, Msg: std.Clone + std.Storable>(
 
 /// Runs the standard event loop (`poll_inputs` -> `step_host` -> `present`) until the window
 /// closes, receives `EV_QUIT`, or `App.on` emits `Effect.Quit`. Handles `EV_RESIZE` (including
-/// synchronous live-resize via `poll_window`), IME, and clipboard sync automatically.
+/// synchronous live-resize via `poll_window`), IME, and clipboard sync automatically. `wait_ms`
+/// caps each poll; active frames and `Cmds.after` deadlines tighten it, and due timers fire via a
+/// synthetic `EV_TICK` without keeping the display link armed.
 pub fn Window.run_app<A: ui.App<Msg>, Msg: std.Clone>(
     mut sh: ui.Window,
     mut w: ui.Scene<Msg>,
@@ -260,10 +328,11 @@ pub fn Window.run_app<A: ui.App<Msg>, Msg: std.Clone>(
 }
 
 /// Opens a dark `SurfaceMode.Standard` window titled `title` (`w` by `h` logical points), runs
-/// `draw` and `on` via `RunDriver` (16 ms poll wait, default scene capacity 64), closes the
-/// window on exit, and returns `0` (`2` if the window could not be opened). Pass `state` inline
-/// (`Counter {}`) or via `move`. For custom themes, surface modes, initial capacity, or reading
-/// `state` after exit, open a `Window` and `Scene` and call `Window.run_with`.
+/// `draw` and `on` via `RunDriver` (deadline-aware poll wait up to 60 s when idle, default scene
+/// capacity 64), closes the window on exit, and returns `0` (`2` if the window could not be
+/// opened). Pass `state` inline (`Counter {}`) or via `move`. For custom themes, surface modes,
+/// initial capacity, or reading `state` after exit, open a `Window` and `Scene` and call
+/// `Window.run_with`.
 @inline
 pub fn run<S, Msg: std.Clone + std.Storable>(
     title: str,
@@ -277,7 +346,7 @@ pub fn run<S, Msg: std.Clone + std.Storable>(
     if !sh.is_open() { return 2u8 }
     defer sh.close()
     let scene = ui.Scene.new<Msg>(w, h)
-    let (drv, pump) = ui.engine.RunDriver.begin(mut sh, mut scene, 16u64)
+    let (drv, pump) = ui.engine.RunDriver.begin(mut sh, mut scene, ui.engine.RUN_IDLE_WAIT_MS)
     let done = false
     defer { if !done { drv.abort(mut scene) } }
     loop {
@@ -285,7 +354,9 @@ pub fn run<S, Msg: std.Clone + std.Storable>(
             .Done => break
             .Draw => {
                 draw(state, mut scene.draft)
-                let (next_d, next_p) = ui.engine.RunDriver.after_draw(move drv, mut sh, mut scene, 16u64)
+                let (next_d, next_p) = ui.engine.RunDriver.after_draw(
+                    move drv, mut sh, mut scene, ui.engine.RUN_IDLE_WAIT_MS,
+                )
                 drv = move next_d
                 pump = move next_p
             }
