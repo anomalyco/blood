@@ -20,7 +20,7 @@ https://github.com/user-attachments/assets/57507bdd-90f0-4909-9957-9301376fa681
 > **Blood 目前处于早期 pre-alpha 阶段，后续会有大量变动，在 1.0 之前不保证向后兼容。**
 > 所有权检查器仍有[已知缺口](.github/SECURITY.md#what-blood-does-and-doesnt-protect)。密码学与 TLS 实现尚未经过审计。**请勿用于生产环境。**
 
-Blood 是一门系统编程语言，可编译为原生代码和 WebAssembly。
+Blood 是一门通用编程语言，可编译为原生代码和 WebAssembly。
 
 - **增量检查。** `blood check` 会复用之前的结果，`blood test` 会跳过结果不可能发生变化的测试。在 Blood 自身 360 万行代码中，检查一处编译器函数的单行改动耗时约 0.2 秒。
 - **易于测试。** 函数会列出自己使用的服务（如文件系统或时钟），因此测试可以替换这些服务。编译器在编译期解析服务调用。

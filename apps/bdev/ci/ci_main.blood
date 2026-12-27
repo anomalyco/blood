@@ -69,8 +69,17 @@ priv fn ci_exec_bytes_bounded(
     max_bytes: Option<u64>,
 ) -> CiBytesRun needs { std.sys.Process } {
     let cmd: std.sys.Command = ci_build_cmd(program, args, cwd, env_opt)
+    // `std.sys.run_bytes` treats `0` as `MAX_CAPTURE_BYTES`, so probe `.Some(0)` with a 1-byte cap
+    // and treat any captured stdout/stderr byte as truncation instead of lifting the limit.
+    let zero_cap: bool = max_bytes is .Some(0u64)
+    let run_limit: u64 = match max_bytes {
+        .None => 0u64,
+        .Some(0u64) => 1u64,
+        .Some(n) => n,
+    }
     try {
-        let out: std.sys.BytesOutput = std.sys.run_bytes(cmd, max_bytes ?? 0u64)?
+        let out: std.sys.BytesOutput = std.sys.run_bytes(cmd, run_limit)?
+        let had_stderr: bool = out.stderr.len() > 0u64
         let err_text: str = try { std.text.from_utf8(out.stderr)? } catch {
             std.Malformed { .. } => "non-UTF-8 stderr",
         }
@@ -82,12 +91,15 @@ priv fn ci_exec_bytes_bounded(
                 stdout: [],
                 stderr: "${program}: ${err.path}: ${err.kind}",
             },
-            .None => CiBytesRun {
-                spawned: true,
-                truncated: out.truncated || out.timed_out,
-                code: ci_exit_code(out.status),
-                stdout: out.stdout,
-                stderr: err_text,
+            .None => {
+                let over_zero: bool = zero_cap && (out.stdout.len() > 0u64 || had_stderr)
+                CiBytesRun {
+                    spawned: true,
+                    truncated: out.truncated || out.timed_out || over_zero,
+                    code: ci_exit_code(out.status),
+                    stdout: if zero_cap { [] } else { out.stdout },
+                    stderr: if zero_cap { "" } else { err_text },
+                }
             },
         }
     } catch {
@@ -102,15 +114,47 @@ pub fn ci_exec_bytes(program: str, args: [str], cwd: str, env_opt: Option<[str]>
     ci_exec_bytes_bounded(program, args, cwd, env_opt, .None)
 }
 
+/// Prepends `--no-replace-objects` so `bdev` Git calls read the same unreplaced object graph
+/// regardless of whether the caller passes an environment with `GIT_NO_REPLACE_OBJECTS`.
+priv fn ci_git_args(args: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(args.len() + 1u64)
+    out.push("--no-replace-objects")
+    for a in args { out.push(a.clone()) }
+    out
+}
+
+/// Runs `git --no-replace-objects` with `args` via [[ci_exec]].
+priv fn ci_git_exec(args: [str], cwd: str, env_opt: Option<[str]>) -> CiRun needs { std.sys.Process } {
+    let full: Vec<str> = ci_git_args(args)
+    ci_exec("git", full.view_of(), cwd, env_opt)
+}
+
+/// Runs `git --no-replace-objects` with `args`, capturing raw stdout bytes with an optional cap.
+priv fn ci_git_exec_bytes_bounded(
+    args: [str],
+    cwd: str,
+    env_opt: Option<[str]>,
+    max_bytes: Option<u64>,
+) -> CiBytesRun needs { std.sys.Process } {
+    let full: Vec<str> = ci_git_args(args)
+    ci_exec_bytes_bounded("git", full.view_of(), cwd, env_opt, max_bytes)
+}
+
+/// Runs `git --no-replace-objects` with `args`, capturing raw stdout bytes.
+priv fn ci_git_exec_bytes(args: [str], cwd: str, env_opt: Option<[str]>) -> CiBytesRun needs { std.sys.Process } {
+    ci_git_exec_bytes_bounded(args, cwd, env_opt, .None)
+}
+
 priv enum CiGitBlob {
     Missing,
     NonRegular,
     Bytes(Vec<u8>),
 }
 
-/// Reads `oid:path` from Git only when `ls-tree -z` reports a single regular-file blob (`100644`
-/// or `100755`), optionally capping `cat-file blob` pipe capture at `max_bytes` (`.None` uses the
-/// default `std.sys.run_bytes` limit).
+/// Reads repo-root-relative `oid:path` from Git only when `ls-tree --full-tree -z` reports a
+/// single matching regular-file blob (`100644` or `100755`), reading that exact blob OID with
+/// `cat-file blob`. `max_bytes` caps pipe capture (`.Some(0)` permits only empty output; `.None`
+/// uses the default `std.sys.run_bytes` limit).
 priv fn ci_git_read_regular_blob(
     root: str,
     oid: str,
@@ -118,9 +162,8 @@ priv fn ci_git_read_regular_blob(
     env_opt: Option<[str]>,
     max_bytes: Option<u64>,
 ) -> Result<CiGitBlob, str> needs { std.sys.Process } {
-    let ls: CiBytesRun = ci_exec_bytes(
-        "git",
-        ["--no-replace-objects", "-c", "core.quotepath=false", "ls-tree", "-z", oid.clone(), "--", path.clone()],
+    let ls: CiBytesRun = ci_git_exec_bytes(
+        ["-c", "core.quotepath=false", "ls-tree", "--full-tree", "-z", oid.clone(), "--", path.clone()],
         root,
         env_opt,
     )
@@ -135,11 +178,24 @@ priv fn ci_git_read_regular_blob(
     if entries.len() == 0u64 { return .Ok(.Missing) }
     if entries.len() != 1u64 { return .Ok(.NonRegular) }
     let line: str = entries[0u64]
-    if !line.starts_with("100644 ") && !line.starts_with("100755 ") { return .Ok(.NonRegular) }
+    let after_mode: str = match (try std.text.strip_prefix(line, "100644 blob ")).ok() {
+        .Some(rest) => rest,
+        .None => match (try std.text.strip_prefix(line, "100755 blob ")).ok() {
+            .Some(rest) => rest,
+            .None => return .Ok(.NonRegular),
+        },
+    }
+    let .Some(pair) = (try std.text.split_once(after_mode, "\t")).ok() else {
+        return .Err("git ls-tree parse error for ${path}: missing tab separator")
+    }
+    let blob_oid: str = pair.before
+    if pair.after != path { return .Ok(.NonRegular) }
+    if blob_oid.len() == 0u64 || blob_oid.starts_with("-") {
+        return .Err("git ls-tree parse error for ${path}: invalid blob oid")
+    }
     let spec: str = "${oid}:${path}"
-    let blob: CiBytesRun = ci_exec_bytes_bounded(
-        "git",
-        ["--no-replace-objects", "cat-file", "blob", spec.clone()],
+    let blob: CiBytesRun = ci_git_exec_bytes_bounded(
+        ["cat-file", "blob", blob_oid],
         root,
         env_opt,
         max_bytes,
@@ -347,7 +403,7 @@ pub fn ci_validate_git_ref(raw_ref: str) -> Result<(), str> {
 pub fn ci_resolve_commit_oid_env(root: str, raw_ref: str, env_opt: Option<[str]>) -> Result<str, str> needs { std.sys.Process } {
     if ci_validate_git_ref(raw_ref) is .Err(e) { return .Err(e) }
     let spec: str = "${raw_ref}^{commit}"
-    let run: CiRun = ci_exec("git", ["--no-replace-objects", "rev-parse", "--verify", "--end-of-options", spec], root, env_opt)
+    let run: CiRun = ci_git_exec(["rev-parse", "--verify", "--end-of-options", spec], root, env_opt)
     if !run.spawned || run.code != 0u64 {
         return .Err("cannot resolve commit '${raw_ref}': ${ci_first_output(run.stderr, run.stdout)}")
     }
@@ -363,36 +419,12 @@ pub fn ci_resolve_commit_oid(root: str, raw_ref: str) -> Result<str, str> needs 
     ci_resolve_commit_oid_env(root, raw_ref, .None)
 }
 
-/// Wraps `s` in POSIX single quotes (`'` escaped as `'\''`).
-pub fn ci_sh_single_quote(s: str) -> str {
-    let out: str = "'"
-    let bs: [u8] = s
-    let start: u64 = 0u64
-    let i: u64 = 0u64
-    while i < bs.len {
-        if bs[i] == '\'' {
-            if i > start { out.push(s[start..i].clone()) }
-            out.push("'\\''")
-            start = i + 1u64
-        }
-        i += 1u64
-    }
-    if start < bs.len { out.push(s[start..bs.len].clone()) }
-    out.push("'")
-    out
-}
-
-/// ASCII lowercase of one byte, leaving all other bytes unchanged.
-pub fn ci_ascii_lower(b: u8) -> u8 {
-    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
-}
-
 /// Whether `text` ends with `suffix`, comparing ASCII letters case-insensitively.
 pub fn ci_ends_with_ascii_ci(text: str, suffix: str) -> bool {
     if suffix.len > text.len { return false }
     let off: u64 = text.len - suffix.len
     for i in 0u64..suffix.len {
-        if ci_ascii_lower(text.byte(off + i)) != ci_ascii_lower(suffix.byte(i)) { return false }
+        if std.text.ascii_lower(text.byte(off + i)) != std.text.ascii_lower(suffix.byte(i)) { return false }
     }
     true
 }

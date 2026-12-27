@@ -20,7 +20,7 @@ https://github.com/user-attachments/assets/57507bdd-90f0-4909-9957-9301376fa681
 > **Blood 目前處於早期 pre-alpha 階段，後續會有大量變動，在 1.0 之前不保證向下相容。**
 > 所有權檢查器仍有[已知缺口](.github/SECURITY.md#what-blood-does-and-doesnt-protect)。密碼學與 TLS 實作尚未經過安全稽核。**請勿用於正式環境。**
 
-Blood 是一門系統程式語言，可編譯為原生程式碼與 WebAssembly。
+Blood 是一門通用程式語言，可編譯為原生程式碼與 WebAssembly。
 
 - **增量檢查。** `blood check` 會重複使用先前的結果，`blood test` 會略過結果不可能改變的測試。在 Blood 自身 360 萬行程式碼中，檢查一處編譯器函式的單行修改耗時約 0.2 秒。
 - **易於測試。** 函式會列出自己使用的服務（如檔案系統或時鐘），因此測試可以替換這些服務。編譯器會在編譯期解析服務呼叫。
