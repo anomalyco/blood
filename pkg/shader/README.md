@@ -130,9 +130,22 @@ For CPU/GPU agreement, hash with integers (the prelude's `pcg3d`), never
 ## Metal (MSL 3.x)
 
 `Shader.msl()` emits a standalone MSL 3.x module for parsed shaders (no `.GpuOnly` fallback; it fails
-with `Error` on `.GpuOnly` shaders and on emitter-only rejections such as non-finite constants or
-constant bitcasts, abstract integers outside the target 32-bit range, excessive nesting depth, or unsequenced calls sharing
-the loop budget).
+with `Error` on `.GpuOnly` shaders and on emitter-only rejections such as unsequenced calls sharing
+the loop budget, excessive MSL nesting depth, negative/wide abstract shift counts on
+multi-component swizzle writes, abstract-integer shifts with a non-foldable runtime `u32` count
+such as `1 << params.u`, or unsuffixed all-abstract-integer `vecN(...)` constructors in
+`i32`/`u32` context; type, constant-range, non-finite constant and constant-bitcast, and
+expression and statement depth checks run in `load_source`). On the CPU interpreter, those two
+`load_source`-only forms keep their existing subset behavior: abstract-integer shifts mask the
+count by 63 before materializing to `i32`, and all-abstract-integer `vecN(...)` values are built as
+`f32` lanes before converting to `i32`/`u32` (so write `1i << u` or `vec2i(1, 2)` when targeting
+MSL or needing exact 32-bit semantics). `load_source` folds abstract-integer shift counts via
+`const_int_val` (plus scalar swizzles of all-abstract-integer `vecN(...)` expressions such as
+`1 << vec2(1, 2).x`), so shift counts formed from builtin const-expressions (such as `min(2u, 3u)`
+or a local `const N: u32 = min(64u, 65u)`) are treated as runtime counts and left for a separate
+follow-up. Inferred `let`/`var` bindings of unsuffixed `vecN(1, 0)` (such as
+`let delta = vec2(1, 0); let c = vec2i(px) + delta;`) still materialize as `vecNf` and, along with
+left-hand-side shifts such as `vec2(1, 2).x << n`, are deferred to a separate follow-up.
 
 - **Bindings:** bind `pack_frame` to `[[buffer(0)]]` (`Frame`, 32 bytes) and `pack_params` to
   `[[buffer(1)]]` (`Params`, matching `Schema.size()` and field offsets, verified with `static_assert`).
