@@ -114,6 +114,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `cache` (early) | bounded LRU/TinyLFU caches with TTL/TTI and single-flight loading | pure |
 | `decimal` (early) | exact decimal arithmetic for money | pure |
 | `graph` (early) | graphs, traversals and shortest paths | pure |
+| `im` (early) | persistent maps, sets and vectors | pure |
 | `kmeans` | k-means clustering | `Scheduler` |
 | `math` | 2D and 3D vectors, matrices and quaternions | pure |
 | `math.tex` | parses and lays out LaTeX math | pure |

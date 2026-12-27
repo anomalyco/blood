@@ -71,6 +71,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `cache` (early): bounded LRU/TinyLFU caches with TTL/TTI and single-flight loading
 - `decimal` (early): exact decimal arithmetic for money
 - `graph` (early): graphs, traversals and shortest paths
+- `im` (early): persistent maps, sets and vectors
 - `kmeans`: k-means clustering
 - `math`: 2D and 3D vectors, matrices and quaternions
 - `math.tex`: parses and lays out LaTeX math

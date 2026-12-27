@@ -1,0 +1,535 @@
+/// Persistent immutable hash array mapped trie: 32-way branches with 5 hash bits per
+/// level, bitmap-compressed children and collision buckets for equal 64-bit hashes. Linear
+/// handle: `.share()` duplicates a snapshot and `.release()` disposes each handle.
+namespace im
+
+priv enum MapNode<K, V> {
+    Leaf { hash: u64, key: K, value: V },
+    Branch { bitmap: u32, children: Vec<Shared<MapNode<K, V>>> },
+    Collide { hash: u64, children: Vec<Shared<MapNode<K, V>>> },
+}
+
+priv enum MapInsertProbe<K, V> {
+    LeafReplace,
+    LeafSameHash,
+    LeafOther { old_hash: u64 },
+    BranchAbsent { bitmap: u32, pos: u64 },
+    BranchPresent { bitmap: u32, pos: u64, child: Shared<MapNode<K, V>> },
+    CollideSame { found: bool, pos: u64 },
+    CollideOther { old_hash: u64 },
+}
+
+priv enum MapRemoveProbe<K, V> {
+    Missing,
+    RemoveLeaf,
+    BranchAbsent,
+    BranchPresent { bitmap: u32, pos: u64, child: Shared<MapNode<K, V>> },
+    CollideAbsent,
+    CollidePresent { pos: u64, count: u64 },
+    CollideOther,
+}
+
+/// Persistent immutable map with structural sharing through `Shared<MapNode>`.
+pub struct Map<K, V> {
+    priv root: Option<Shared<MapNode<K, V>>>,
+    priv len: u64,
+}
+
+/// An empty map.
+pub fn Map.new<K, V>() -> Map<K, V> {
+    Map { root: .None, len: 0u64 }
+}
+
+/// Number of entries.
+pub fn Map.len<K, V>(m: Map<K, V>) -> u64 {
+    m.len
+}
+
+/// Duplicates the root handle without copying nodes.
+pub fn Map.share<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable>(m: Map<K, V>) -> Map<K, V> {
+    let r: Option<Shared<MapNode<K, V>>> = match m.root {
+        Option.Some(h) => Option.Some(h.share()),
+        Option.None => Option.None,
+    }
+    Map { root: r, len: m.len }
+}
+
+/// Strong count of the root node handle (0 when empty).
+pub fn Map.root_refs<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable>(m: Map<K, V>) -> u64 {
+    match m.root {
+        Option.Some(h) => h.strong_count(),
+        Option.None => 0u64,
+    }
+}
+
+priv fn map_slot(hash: u64, shift: u64) -> u64 {
+    (hash >> shift) & 31u64
+}
+
+priv fn map_pos_below(bitmap: u32, slot: u64) -> u64 {
+    let mask: u32 = (1u32 << slot.to_u32()) - 1u32
+    (bitmap & mask).popcount().to_u64()
+}
+
+priv fn map_release_node<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable>(move n: MapNode<K, V>) {
+    match move n {
+        MapNode.Leaf { hash, key, value } => {
+            let _ = hash
+            let _ = key
+            let _ = value
+        },
+        MapNode.Branch { bitmap, children } => {
+            let _ = bitmap
+            Vec.drain_with(move children) { move c => Shared.release_with<MapNode<K, V>>(move c, |move x: MapNode<K, V>| { map_release_node(move x) }) }
+        },
+        MapNode.Collide { hash, children } => {
+            let _ = hash
+            Vec.drain_with(move children) { move c => Shared.release_with<MapNode<K, V>>(move c, |move x: MapNode<K, V>| { map_release_node(move x) }) }
+        },
+    }
+}
+
+priv fn map_release_handle<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable>(move h: Shared<MapNode<K, V>>) {
+    Shared.release_with<MapNode<K, V>>(move h, |move n: MapNode<K, V>| { map_release_node(move n) })
+}
+
+/// Releases this handle, freeing nodes whose last reference is gone.
+pub fn Map.release<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable>(move m: Map<K, V>) {
+    let Map { root, len } = move m
+    let _ = len
+    match move root {
+        Option.Some(h) => map_release_handle<K, V>(move h),
+        Option.None => (),
+    }
+}
+
+priv fn map_make_leaf<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable>(hash: u64, move key: K, move value: V) -> Shared<MapNode<K, V>> {
+    Shared.new<MapNode<K, V>>(MapNode.Leaf { hash: hash, key: key, value: value })
+}
+
+priv fn map_merge_nodes<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable>(
+    move old: Shared<MapNode<K, V>>, old_hash: u64, new_hash: u64, shift: u64, move fresh: Shared<MapNode<K, V>>
+) -> Shared<MapNode<K, V>> {
+    let sa = map_slot(old_hash, shift)
+    let sb = map_slot(new_hash, shift)
+    if sa == sb {
+        let child = map_merge_nodes<K, V>(move old, old_hash, new_hash, shift + 5u64, move fresh)
+        let out: Vec<Shared<MapNode<K, V>>> = Vec.new_linear<Shared<MapNode<K, V>>>()
+        out.push_linear(move child)
+        Shared.new<MapNode<K, V>>(MapNode.Branch { bitmap: 1u32 << sa.to_u32(), children: out })
+    } else {
+        let out: Vec<Shared<MapNode<K, V>>> = Vec.new_linear<Shared<MapNode<K, V>>>()
+        if sa < sb {
+            out.push_linear(move old)
+            out.push_linear(move fresh)
+        } else {
+            out.push_linear(move fresh)
+            out.push_linear(move old)
+        }
+        Shared.new<MapNode<K, V>>(MapNode.Branch { bitmap: (1u32 << sa.to_u32()) | (1u32 << sb.to_u32()), children: out })
+    }
+}
+
+priv fn map_rebuild_branch<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable>(
+    move old: Shared<MapNode<K, V>>, bitmap: u32, pos: u64, span: u64, move added: Vec<Shared<MapNode<K, V>>>
+) -> Shared<MapNode<K, V>> {
+    let fresh = old.with(|n: MapNode<K, V>| -> Shared<MapNode<K, V>> {
+        match n {
+            MapNode.Branch { children, .. } => {
+                let out: Vec<Shared<MapNode<K, V>>> = Vec.new_linear<Shared<MapNode<K, V>>>()
+                let items: [Shared<MapNode<K, V>>] = Vec.view_linear(children)
+                let extra: [Shared<MapNode<K, V>>] = Vec.view_linear(added)
+                for i in 0u64..pos { out.push_linear(items[i].share()) }
+                for i in 0u64..extra.len() { out.push_linear(extra[i].share()) }
+                for i in pos..items.len() {
+                    if i >= pos + span { out.push_linear(items[i].share()) }
+                }
+                Shared.new<MapNode<K, V>>(MapNode.Branch { bitmap: bitmap, children: out })
+            },
+            MapNode.Leaf { .. } => Shared.new<MapNode<K, V>>(MapNode.Branch { bitmap: bitmap, children: Vec.new_linear<Shared<MapNode<K, V>>>() }),
+            MapNode.Collide { .. } => Shared.new<MapNode<K, V>>(MapNode.Branch { bitmap: bitmap, children: Vec.new_linear<Shared<MapNode<K, V>>>() }),
+        }
+    })
+    map_release_handle<K, V>(move old)
+    Vec.drain_with(move added) { move c => map_release_handle<K, V>(move c) }
+    fresh
+}
+
+priv fn map_insert_node<K: std.Eq + std.Portable + std.Shareable, V: std.Portable + std.Shareable>(
+    move old: Shared<MapNode<K, V>>, shift: u64, hash: u64, move key: K, move value: V
+) -> (Shared<MapNode<K, V>>, bool) {
+    let probe = old.with(|n: MapNode<K, V>| -> MapInsertProbe<K, V> {
+        match n {
+            MapNode.Leaf { hash: h, key: k, .. } => {
+                if h == hash {
+                    if k == key { MapInsertProbe.LeafReplace } else { MapInsertProbe.LeafSameHash }
+                } else { MapInsertProbe.LeafOther { old_hash: h } }
+            },
+            MapNode.Branch { bitmap, children } => {
+                let slot = map_slot(hash, shift)
+                let bit: u32 = 1u32 << slot.to_u32()
+                let pos = map_pos_below(bitmap, slot)
+                if (bitmap & bit) == 0u32 {
+                    MapInsertProbe.BranchAbsent { bitmap: bitmap, pos: pos }
+                } else {
+                    let items: [Shared<MapNode<K, V>>] = Vec.view_linear(children)
+                    MapInsertProbe.BranchPresent { bitmap: bitmap, pos: pos, child: items[pos].share() }
+                }
+            },
+            MapNode.Collide { hash: h, children } => {
+                if h != hash { MapInsertProbe.CollideOther { old_hash: h } } else {
+                    let items: [Shared<MapNode<K, V>>] = Vec.view_linear(children)
+                    let found = false
+                    let hit_pos = 0u64
+                    for i in 0u64..items.len() {
+                        let same = items[i].with(|c: MapNode<K, V>| -> bool {
+                            match c {
+                                MapNode.Leaf { key: k, .. } => k == key,
+                                MapNode.Branch { .. } => false,
+                                MapNode.Collide { .. } => false,
+                            }
+                        })
+                        if same { found = true; hit_pos = i; break () }
+                    }
+                    MapInsertProbe.CollideSame { found: found, pos: hit_pos }
+                }
+            },
+        }
+    })
+    match probe {
+        MapInsertProbe.LeafReplace => {
+            let fresh = map_make_leaf<K, V>(hash, move key, move value)
+            map_release_handle<K, V>(move old)
+            (fresh, false)
+        },
+        MapInsertProbe.LeafSameHash => {
+            let fresh = map_make_leaf<K, V>(hash, move key, move value)
+            let out: Vec<Shared<MapNode<K, V>>> = Vec.new_linear<Shared<MapNode<K, V>>>()
+            out.push_linear(move old)
+            out.push_linear(move fresh)
+            (Shared.new<MapNode<K, V>>(MapNode.Collide { hash: hash, children: out }), true)
+        },
+        MapInsertProbe.LeafOther { old_hash } => {
+            let fresh = map_make_leaf<K, V>(hash, move key, move value)
+            (map_merge_nodes<K, V>(move old, old_hash, hash, shift, move fresh), true)
+        },
+        MapInsertProbe.BranchAbsent { bitmap, pos } => {
+            let fresh = map_make_leaf<K, V>(hash, move key, move value)
+            let added: Vec<Shared<MapNode<K, V>>> = Vec.new_linear<Shared<MapNode<K, V>>>()
+            added.push_linear(fresh.share())
+            let slot = map_slot(hash, shift)
+            let new_bitmap = bitmap | (1u32 << slot.to_u32())
+            let node = map_rebuild_branch<K, V>(move old, new_bitmap, pos, 0u64, move added)
+            map_release_handle<K, V>(move fresh)
+            (node, true)
+        },
+        MapInsertProbe.BranchPresent { bitmap, pos, child } => {
+            let (new_child, added) = map_insert_node<K, V>(move child, shift + 5u64, hash, move key, move value)
+            let added_vec: Vec<Shared<MapNode<K, V>>> = Vec.new_linear<Shared<MapNode<K, V>>>()
+            added_vec.push_linear(new_child.share())
+            let node = map_rebuild_branch<K, V>(move old, bitmap, pos, 1u64, move added_vec)
+            map_release_handle<K, V>(move new_child)
+            (node, added)
+        },
+        MapInsertProbe.CollideSame { found, pos } => {
+            let fresh = map_make_leaf<K, V>(hash, move key, move value)
+            let rebuilt = old.with(|n: MapNode<K, V>| -> Shared<MapNode<K, V>> {
+                match n {
+                    MapNode.Collide { hash: h, children } => {
+                        let out: Vec<Shared<MapNode<K, V>>> = Vec.new_linear<Shared<MapNode<K, V>>>()
+                        let items: [Shared<MapNode<K, V>>] = Vec.view_linear(children)
+                        for i in 0u64..items.len() {
+                            if found && i == pos { out.push_linear(fresh.share()) } else { out.push_linear(items[i].share()) }
+                        }
+                        if !found { out.push_linear(fresh.share()) }
+                        Shared.new<MapNode<K, V>>(MapNode.Collide { hash: h, children: out })
+                    },
+                    MapNode.Leaf { .. } => fresh.share(),
+                    MapNode.Branch { bitmap, children } => Shared.new<MapNode<K, V>>(MapNode.Branch { bitmap: bitmap, children: Vec.new_linear<Shared<MapNode<K, V>>>() }),
+                }
+            })
+            map_release_handle<K, V>(move old)
+            map_release_handle<K, V>(move fresh)
+            (rebuilt, !found)
+        },
+        MapInsertProbe.CollideOther { old_hash } => {
+            let fresh = map_make_leaf<K, V>(hash, move key, move value)
+            (map_merge_nodes<K, V>(move old, old_hash, hash, shift, move fresh), true)
+        },
+    }
+}
+
+/// Returns a new map with `key` mapped to `value`, reusing unchanged subtrees.
+pub fn Map.insert<K: std.Eq + std.Hash + std.Portable + std.Shareable, V: std.Portable + std.Shareable>(
+    move m: Map<K, V>, move key: K, move value: V
+) -> Map<K, V> {
+    let hash = std.Hash.hash(key)
+    let Map { root, len } = move m
+    match move root {
+        Option.None => {
+            let fresh = map_make_leaf<K, V>(hash, move key, move value)
+            Map { root: .Some(fresh), len: len + 1u64 }
+        },
+        Option.Some(h) => {
+            let (new_root, added) = map_insert_node<K, V>(move h, 0u64, hash, move key, move value)
+            Map { root: .Some(new_root), len: if added { len + 1u64 } else { len } }
+        },
+    }
+}
+
+priv fn map_lookup_node<K: std.Eq + std.Portable + std.Shareable, V: std.Portable + std.Shareable, R: std.Storable>(
+    root: Shared<MapNode<K, V>>, key: K, hash: u64, shift: u64, f: |view V| -> R from { f }
+) -> Option<R> {
+    root.with(|n: MapNode<K, V>| -> Option<R> {
+        match n {
+            MapNode.Leaf { hash: h, key: k, value } => {
+                if h == hash && k == key { Option.Some(f(value)) } else { Option.None }
+            },
+            MapNode.Branch { bitmap, children } => {
+                let slot = map_slot(hash, shift)
+                if (bitmap & (1u32 << slot.to_u32())) == 0u32 { Option.None } else {
+                    let pos = map_pos_below(bitmap, slot)
+                    let items: [Shared<MapNode<K, V>>] = Vec.view_linear(children)
+                    map_lookup_node<K, V, R>(items[pos], key, hash, shift + 5u64, f)
+                }
+            },
+            MapNode.Collide { hash: h, children } => {
+                if h != hash { Option.None } else {
+                    let items: [Shared<MapNode<K, V>>] = Vec.view_linear(children)
+                    let out: Option<R> = .None
+                    for i in 0u64..items.len() {
+                        let hit = items[i].with(|c: MapNode<K, V>| -> Option<R> {
+                            match c {
+                                MapNode.Leaf { key: k, value, .. } => {
+                                    if k == key { Option.Some(f(value)) } else { Option.None }
+                                },
+                                MapNode.Branch { .. } => Option.None,
+                                MapNode.Collide { .. } => Option.None,
+                            }
+                        })
+                        if hit is .Some(v) { out = .Some(move v); break () }
+                    }
+                    out
+                }
+            },
+        }
+    })
+}
+
+/// Passes a borrowed `view V` for `key` to `f`, or `None` when absent.
+pub fn Map.get_with<K: std.Eq + std.Hash + std.Portable + std.Shareable, V: std.Portable + std.Shareable, R: std.Storable>(
+    m: Map<K, V>, key: K, f: |view V| -> R from { f }
+) -> Option<R> {
+    match m.root {
+        Option.Some(h) => map_lookup_node<K, V, R>(h, key, std.Hash.hash(key), 0u64, f),
+        Option.None => Option.None,
+    }
+}
+
+/// Whether `key` is mapped.
+pub fn Map.contains<K: std.Eq + std.Hash + std.Portable + std.Shareable, V: std.Portable + std.Shareable>(
+    m: Map<K, V>, key: K
+) -> bool {
+    match m.root {
+        Option.Some(h) => map_lookup_node<K, V, bool>(h, key, std.Hash.hash(key), 0u64, |_v: view V| -> bool { true }) ?? false,
+        Option.None => false,
+    }
+}
+
+
+priv fn map_remove_node<K: std.Eq + std.Portable + std.Shareable, V: std.Portable + std.Shareable>(
+    move old: Shared<MapNode<K, V>>, shift: u64, hash: u64, key: K
+) -> (Option<Shared<MapNode<K, V>>>, bool) {
+    let probe = old.with(|n: MapNode<K, V>| -> MapRemoveProbe<K, V> {
+        match n {
+            MapNode.Leaf { hash: h, key: k, .. } => {
+                if h == hash && k == key { MapRemoveProbe.RemoveLeaf } else { MapRemoveProbe.Missing }
+            },
+            MapNode.Branch { bitmap, children } => {
+                let slot = map_slot(hash, shift)
+                let bit: u32 = 1u32 << slot.to_u32()
+                if (bitmap & bit) == 0u32 { MapRemoveProbe.BranchAbsent } else {
+                    let pos = map_pos_below(bitmap, slot)
+                    let items: [Shared<MapNode<K, V>>] = Vec.view_linear(children)
+                    MapRemoveProbe.BranchPresent { bitmap: bitmap, pos: pos, child: items[pos].share() }
+                }
+            },
+            MapNode.Collide { hash: h, children } => {
+                if h != hash { MapRemoveProbe.CollideOther } else {
+                    let items: [Shared<MapNode<K, V>>] = Vec.view_linear(children)
+                    let found = false
+                    let hit_pos = 0u64
+                    for i in 0u64..items.len() {
+                        let same = items[i].with(|c: MapNode<K, V>| -> bool {
+                            match c {
+                                MapNode.Leaf { key: k, .. } => k == key,
+                                MapNode.Branch { .. } => false,
+                                MapNode.Collide { .. } => false,
+                            }
+                        })
+                        if same { found = true; hit_pos = i; break () }
+                    }
+                    if found { MapRemoveProbe.CollidePresent { pos: hit_pos, count: items.len() } } else { MapRemoveProbe.CollideAbsent }
+                }
+            },
+        }
+    })
+    match probe {
+        MapRemoveProbe.Missing | MapRemoveProbe.BranchAbsent | MapRemoveProbe.CollideAbsent | MapRemoveProbe.CollideOther => {
+            (Option.Some(old), false)
+        },
+        MapRemoveProbe.RemoveLeaf => {
+            map_release_handle<K, V>(move old)
+            (Option.None, true)
+        },
+        MapRemoveProbe.BranchPresent { bitmap, pos, child } => {
+            let slot = map_slot(hash, shift)
+            let (new_child, removed) = map_remove_node<K, V>(move child, shift + 5u64, hash, key)
+            if !removed {
+                match new_child {
+                    Option.Some(h) => map_release_handle<K, V>(move h),
+                    Option.None => (),
+                }
+                (Option.Some(old), false)
+            } else {
+                match new_child {
+                    Option.Some(h) => {
+                        let added: Vec<Shared<MapNode<K, V>>> = Vec.new_linear<Shared<MapNode<K, V>>>()
+                        added.push_linear(h.share())
+                        let node = map_rebuild_branch<K, V>(move old, bitmap, pos, 1u64, move added)
+                        map_release_handle<K, V>(move h)
+                        (Option.Some(node), true)
+                    },
+                    Option.None => {
+                        let new_bitmap = bitmap ^ (1u32 << slot.to_u32())
+                        if new_bitmap == 0u32 {
+                            map_release_handle<K, V>(move old)
+                            (Option.None, true)
+                        } else {
+                            let added: Vec<Shared<MapNode<K, V>>> = Vec.new_linear<Shared<MapNode<K, V>>>()
+                            let node = map_rebuild_branch<K, V>(move old, new_bitmap, pos, 1u64, move added)
+                            (Option.Some(node), true)
+                        }
+                    },
+                }
+            }
+        },
+        MapRemoveProbe.CollidePresent { pos, count } => {
+            if count == 1u64 {
+                map_release_handle<K, V>(move old)
+                (Option.None, true)
+            } else if count == 2u64 {
+                let remaining = old.with(|n: MapNode<K, V>| -> Shared<MapNode<K, V>> {
+                    match n {
+                        MapNode.Collide { children, .. } => {
+                            let items: [Shared<MapNode<K, V>>] = Vec.view_linear(children)
+                            let keep = if pos == 0u64 { 1u64 } else { 0u64 }
+                            items[keep].share()
+                        },
+                        MapNode.Leaf { .. } => old.share(),
+                        MapNode.Branch { .. } => old.share(),
+                    }
+                })
+                map_release_handle<K, V>(move old)
+                (Option.Some(remaining), true)
+            } else {
+                let rebuilt = old.with(|n: MapNode<K, V>| -> Shared<MapNode<K, V>> {
+                    match n {
+                        MapNode.Collide { hash: h, children } => {
+                            let out: Vec<Shared<MapNode<K, V>>> = Vec.new_linear<Shared<MapNode<K, V>>>()
+                            let items: [Shared<MapNode<K, V>>] = Vec.view_linear(children)
+                            for i in 0u64..items.len() {
+                                if i != pos { out.push_linear(items[i].share()) }
+                            }
+                            Shared.new<MapNode<K, V>>(MapNode.Collide { hash: h, children: out })
+                        },
+                        MapNode.Leaf { .. } => old.share(),
+                        MapNode.Branch { .. } => old.share(),
+                    }
+                })
+                map_release_handle<K, V>(move old)
+                (Option.Some(rebuilt), true)
+            }
+        },
+    }
+}
+
+/// Returns a map without `key`, reusing unchanged subtrees.
+pub fn Map.remove<K: std.Eq + std.Hash + std.Portable + std.Shareable, V: std.Portable + std.Shareable>(
+    move m: Map<K, V>, key: K
+) -> Map<K, V> {
+    let Map { root, len } = move m
+    match move root {
+        Option.None => Map { root: .None, len: len },
+        Option.Some(h) => {
+            let (nr, removed) = map_remove_node<K, V>(move h, 0u64, std.Hash.hash(key), key)
+            Map { root: nr, len: if removed { len - 1u64 } else { len } }
+        },
+    }
+}
+
+priv fn map_each_node<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable>(
+    root: Shared<MapNode<K, V>>, f: |view K, view V| -> () from { f }
+) {
+    root.with(|n: MapNode<K, V>| -> () {
+        match n {
+            MapNode.Leaf { key, value, .. } => f(key, value),
+            MapNode.Branch { children, .. } => {
+                let items: [Shared<MapNode<K, V>>] = Vec.view_linear(children)
+                for i in 0u64..items.len() { map_each_node<K, V>(items[i], f) }
+            },
+            MapNode.Collide { children, .. } => {
+                let items: [Shared<MapNode<K, V>>] = Vec.view_linear(children)
+                for i in 0u64..items.len() { map_each_node<K, V>(items[i], f) }
+            },
+        }
+    })
+}
+
+/// Calls `f` on each borrowed entry in trie order.
+pub fn Map.for_each<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable>(
+    m: Map<K, V>, f: |view K, view V| -> () from { f }
+) {
+    match m.root {
+        Option.Some(h) => map_each_node<K, V>(h, f),
+        Option.None => (),
+    }
+}
+
+priv fn map_shared_children<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable>(
+    root: Shared<MapNode<K, V>>
+) -> u64 {
+    root.with(|n: MapNode<K, V>| -> u64 {
+        match n {
+            MapNode.Leaf { .. } => 0u64,
+            MapNode.Branch { children, .. } => {
+                let items: [Shared<MapNode<K, V>>] = Vec.view_linear(children)
+                let total = 0u64
+                for i in 0u64..items.len() {
+                    let c = items[i]
+                    if c.strong_count() > 1u64 { total += 1u64 }
+                    total += map_shared_children<K, V>(c)
+                }
+                total
+            },
+            MapNode.Collide { children, .. } => {
+                let items: [Shared<MapNode<K, V>>] = Vec.view_linear(children)
+                let total = 0u64
+                for i in 0u64..items.len() {
+                    let c = items[i]
+                    if c.strong_count() > 1u64 { total += 1u64 }
+                    total += map_shared_children<K, V>(c)
+                }
+                total
+            },
+        }
+    })
+}
+
+/// Number of child handles still referenced by more than one owner.
+pub fn Map.shared_nodes<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable>(m: Map<K, V>) -> u64 {
+    match m.root {
+        Option.Some(h) => map_shared_children<K, V>(h),
+        Option.None => 0u64,
+    }
+}
