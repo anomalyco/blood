@@ -3560,11 +3560,16 @@ priv enum ProfRetainInit { Defer, Immediate }
 priv enum ProfSlotKind { Fresh, Tombstone }
 priv const PROF_FD_MAX: u64 = 1_048_576u64;
 priv const PROF_PID_MAX: u64 = 0x7FFF_FFFFu64;
-priv const PROF_SITE_SLOTS: u64 = 512u64;
-priv const PROF_SITE_MASK: u64 = 511u64;
-priv const PROF_SITE_OV_OFF: u64 = 16384u64;
+/// Open-addressed per-table slot count (power of two). Larger than [[PROF_EMIT_MAX_SITES]] so
+/// late-arriving heavy allocation sites are not dropped into `overflow` before top-K sorting.
+priv const PROF_SITE_SLOTS: u64 = 4096u64;
+priv const PROF_SITE_MASK: u64 = PROF_SITE_SLOTS - 1u64;
+priv const PROF_SITE_OV_OFF: u64 = PROF_SITE_SLOTS * 32u64;
 /// Parallel per-slot caller-PC region appended after the 16-byte overflow bucket (6 `u64`s = 48 B/slot).
-priv const PROF_SITE_CALLERS_OFF: u64 = 16400u64;
+priv const PROF_SITE_CALLERS_OFF: u64 = PROF_SITE_OV_OFF + 16u64;
+/// Maximum `site`/`sitec`/`live` rows emitted per table; matches `PROFILE_STATS_MAX_SITES` in
+/// `compiler/drive/profile/types_prove.blood` so the wire format stays within its 512-row cap.
+priv const PROF_EMIT_MAX_SITES: u64 = 512u64;
 priv const PROF_SITE_CALLER_STRIDE: u64 = 48u64;
 priv const PROF_SITE_TBL_BYTES: u64 = PROF_SITE_CALLERS_OFF + PROF_SITE_SLOTS * PROF_SITE_CALLER_STRIDE;
 /// 32-byte trailer appended only to per-thread `TLS_PROF_SITES` tables for sampler state and
@@ -4327,7 +4332,7 @@ priv fn prof_sample_darwin_pmu(ctl: u64) -> (u64, u64) {
 /// Adds `(add_count, add_bytes)` to the row of `(site, elem_size, c0..c5)` in the open-addressed table
 /// at `tbl` (`PROF_SITE_TBL_BYTES` bytes that started as zeros; `count == 0` is the empty sentinel so
 /// `site == 0` and `elem_size == 0` stay valid), preserving up to 6 in-image caller PCs so distinct
-/// outer callers are never collapsed into the first seen (all 0 when nobody recorded them). When all 512
+/// outer callers are never collapsed into the first seen (all 0 when nobody recorded them). When all `PROF_SITE_SLOTS`
 /// slots hold other keys, folds into the overflow bucket.
 @overflow(wrap)
 priv fn prof_table_insert(
@@ -5019,7 +5024,7 @@ priv fn rt_prof_record_alloc(addr: u64, site: u64, elem_size: u64, bytes: u64, f
 }
 
 /// Records one allocation of `bytes` bytes (`elem_size` per item) at `site` into this thread's
-/// lazily allocated 512-slot raw-host table (never re-entering instrumented `buf_alloc`).
+/// lazily allocated `PROF_SITE_SLOTS`-slot raw-host table (never re-entering instrumented `buf_alloc`).
 /// Counts, bytes, and callers are exact by default. Setting `BLOOD_PROFILE_ALLOC_SAMPLE_BYTES`
 /// to `>= 2` enables opt-in per-thread exponential byte-interval sampling for caller capture
 /// (unsampled allocations write `site` rows; sampled ones write raw `sitec` rows).
@@ -5127,7 +5132,7 @@ priv fn rt_prof_flush_scalars() {
     }
 }
 
-/// Merges all 512 slots and the overflow bucket from `src` into `dst`. When `clear_src` is `true`,
+/// Merges all `PROF_SITE_SLOTS` slots and the overflow bucket from `src` into `dst`. When `clear_src` is `true`,
 /// resets every occupied slot's count and overflow to zero (emptying the whole table cleanly).
 @overflow(wrap)
 priv fn rt_prof_merge_table(dst: u64, src: u64, clear_src: bool) {
@@ -5189,7 +5194,7 @@ pub fn rt_prof_snapshot_allocs() -> std.Option<(u64, u64)> {
 /// `STATE_BUFFER_COPIES`) and any per-site table entries together under `ROOT_PROF_LOCK` so exit
 /// never observes split scalars or scalars without their matching site table.
 /// Idempotent: never resets `STATE_HEAP_*` so `@budget` and `std.perf.heap_allocs()` stay intact.
-/// When `free_table` is `true` (thread teardown / `buf_flush`), frees the 40 KiB per-thread table
+/// When `free_table` is `true` (thread teardown / `buf_flush`), frees the `PROF_SITE_TLS_BYTES` per-thread table
 /// outside the lock. On `.Frozen` returns immediately without touching the allocator.
 @overflow(wrap)
 pub fn rt_prof_flush_thread(free_table: bool) {
@@ -5458,42 +5463,94 @@ priv fn prof_emit_overflow(mut w: ProfWriter, rows: ProfRows, count: u64, bytes:
     prof_w_byte(mut w, 10u8);
 }
 
-/// Emits up to 512 sites sorted by `bytes`, then `count`, both desc from `tbl` (destructively clearing
-/// consumed slots) while the record stays within `budget` bytes, folding overflow and truncated sites
-/// into a trailing line ([[prof_emit_overflow]]). Rows start with `live`, or with `site` (`sitec` when
-/// callers follow).
+/// Swaps slot `a` and slot `b` (32-byte row plus 48-byte caller-PC record) inside `tbl` in place.
+@overflow(wrap)
+priv fn prof_slot_swap(tbl: u64, a: u64, b: u64) {
+    if a == b { return () }
+    let oa: u64 = a << 5u64;
+    let ob: u64 = b << 5u64;
+    let k: u64 = 0u64;
+    while k < 32u64 {
+        let tmp: u64 = rt_load_u64(tbl, oa + k);
+        rt_store_u64(tbl, oa + k, rt_load_u64(tbl, ob + k));
+        rt_store_u64(tbl, ob + k, tmp);
+        k = k + 8u64;
+    }
+    let ca: u64 = PROF_SITE_CALLERS_OFF + a * PROF_SITE_CALLER_STRIDE;
+    let cb: u64 = PROF_SITE_CALLERS_OFF + b * PROF_SITE_CALLER_STRIDE;
+    k = 0u64;
+    while k < PROF_SITE_CALLER_STRIDE {
+        let tmp: u64 = rt_load_u64(tbl, ca + k);
+        rt_store_u64(tbl, ca + k, rt_load_u64(tbl, cb + k));
+        rt_store_u64(tbl, cb + k, tmp);
+        k = k + 8u64;
+    }
+}
+
+/// True when occupied slot `a` outranks slot `b` by `(bytes, count)` descending.
+@overflow(wrap)
+priv fn prof_slot_gt(tbl: u64, a: u64, b: u64) -> bool {
+    let oa: u64 = a << 5u64;
+    let ob: u64 = b << 5u64;
+    let ba: u64 = rt_load_u64(tbl, oa + 24u64);
+    let bb: u64 = rt_load_u64(tbl, ob + 24u64);
+    if ba != bb { return ba > bb }
+    rt_load_u64(tbl, oa + 16u64) > rt_load_u64(tbl, ob + 16u64)
+}
+
+/// Restores the max-heap invariant at `root` over occupied slots `0..len` in `tbl` (heap-free).
+@overflow(wrap)
+priv fn prof_heap_sift_down(tbl: u64, root: u64, len: u64) {
+    let cur: u64 = root;
+    loop {
+        let left: u64 = (cur << 1u64) + 1u64;
+        if left >= len { break }
+        let right: u64 = left + 1u64;
+        let best: u64 = if right < len && prof_slot_gt(tbl, right, left) { right } else { left };
+        if !prof_slot_gt(tbl, best, cur) { break }
+        prof_slot_swap(tbl, cur, best);
+        cur = best;
+    }
+}
+
+/// Emits up to [[PROF_EMIT_MAX_SITES]] sites sorted by `bytes`, then `count`, both desc from `tbl`
+/// (destructively clearing consumed slots via a heap-free `O(N + K log N)` in-place max-heap) while
+/// the record stays within `budget` bytes, folding overflow and truncated sites into a trailing line
+/// ([[prof_emit_overflow]]). Rows start with `live`, or with `site` (`sitec` when callers follow).
 @overflow(wrap)
 priv fn prof_emit_table(mut w: ProfWriter, tbl: u64, rows: ProfRows, budget: u64) {
     let ov_c: u64 = rt_load_u64(tbl, PROF_SITE_OV_OFF);
     let ov_b: u64 = rt_load_u64(tbl, PROF_SITE_OV_OFF + 8u64);
-    let emitted: u64 = 0u64;
-    while emitted < PROF_SITE_SLOTS {
-        let best_off: u64 = PROF_SITE_OV_OFF;
-        let best_c: u64 = 0u64;
-        let best_b: u64 = 0u64;
-        let i: u64 = 0u64;
-        while i < PROF_SITE_SLOTS {
-            let off: u64 = i << 5u64;
-            let c: u64 = rt_load_u64(tbl, off + 16u64);
-            if c != 0u64 {
-                let b: u64 = rt_load_u64(tbl, off + 24u64);
-                if best_c == 0u64 || b > best_b || (b == best_b && c > best_c) {
-                    best_off = off;
-                    best_c = c;
-                    best_b = b;
-                }
-            }
-            i = i + 1u64;
+    let n: u64 = 0u64;
+    let i: u64 = 0u64;
+    while i < PROF_SITE_SLOTS {
+        if rt_load_u64(tbl, (i << 5u64) + 16u64) != 0u64 {
+            prof_slot_swap(tbl, n, i);
+            n = n + 1u64;
         }
-        if best_c == 0u64 { break }
+        i = i + 1u64;
+    }
+    let h: u64 = n >> 1u64;
+    while h > 0u64 {
+        h = h - 1u64;
+        prof_heap_sift_down(tbl, h, n);
+    }
+    let emitted: u64 = 0u64;
+    while n > 0u64 && emitted < PROF_EMIT_MAX_SITES {
+        if !w.ok || w.total + 72u64 + PROF_OVERFLOW_ROOM > budget { break }
+        n = n - 1u64;
+        prof_slot_swap(tbl, 0u64, n);
+        if n > 1u64 { prof_heap_sift_down(tbl, 0u64, n); }
+        let best_off: u64 = n << 5u64;
         let site: u64 = rt_load_u64(tbl, best_off);
         let es: u64 = rt_load_u64(tbl, best_off + 8u64);
+        let best_c: u64 = rt_load_u64(tbl, best_off + 16u64);
+        let best_b: u64 = rt_load_u64(tbl, best_off + 24u64);
         rt_store_u64(tbl, best_off + 16u64, 0u64);
         let (fp, fl, lp, ll, eid): (u64, u64, u64, u64, i32) = prof_site_decode(site);
         let eff_fl: u64 = if fl > 0u64 { fl } else { 8u64 };
         let eff_ll: u64 = if ll > 0u64 { ll } else if eid > 0i32 { 16u64 } else { 1u64 };
-        let best_idx: u64 = best_off >> 5u64;
-        let coff: u64 = PROF_SITE_CALLERS_OFF + best_idx * PROF_SITE_CALLER_STRIDE;
+        let coff: u64 = PROF_SITE_CALLERS_OFF + n * PROF_SITE_CALLER_STRIDE;
         let has_callers: bool = rows is .Allocated && rt_load_u64(tbl, coff) != 0u64;
         let est: u64 = (if has_callers { 200u64 } else { 72u64 }) + eff_fl + eff_ll;
         if w.ok && w.total + est + PROF_OVERFLOW_ROOM <= budget {
@@ -5526,11 +5583,19 @@ priv fn prof_emit_table(mut w: ProfWriter, tbl: u64, rows: ProfRows, budget: u64
                 }
             }
             prof_w_byte(mut w, 10u8);
+            emitted = emitted + 1u64;
         } else {
             ov_c = ov_c + best_c;
             ov_b = ov_b + best_b;
         }
-        emitted = emitted + 1u64;
+    }
+    i = 0u64;
+    while i < n {
+        let off: u64 = i << 5u64;
+        ov_c = ov_c + rt_load_u64(tbl, off + 16u64);
+        ov_b = ov_b + rt_load_u64(tbl, off + 24u64);
+        rt_store_u64(tbl, off + 16u64, 0u64);
+        i = i + 1u64;
     }
     prof_emit_overflow(mut w, rows, ov_c, ov_b, budget)
 }

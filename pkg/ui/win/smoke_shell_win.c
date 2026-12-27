@@ -3418,6 +3418,7 @@ static bool test_open_title_255(void) {
 #ifdef UI_WIN_TEST
 void ui_win_test_set_backdrop_override(int mode);
 void ui_win_test_force_no_dcomp(bool enable);
+void ui_win_test_fail_next_extend_frame(bool enable);
 #endif
 
 typedef struct GlassThreadArgs {
@@ -3433,6 +3434,19 @@ static DWORD WINAPI glass_offthread_proc(LPVOID param) {
     a->ret = blood_ui_set_glass(a->host, &a->knobs, 1uLL);
     a->err = GetLastError();
     return 0u;
+}
+
+static bool run_glass_offthread(GlassThreadArgs *a, const char *label) {
+    if (!a->host) return false;
+    HANDLE th = CreateThread(NULL, 0u, glass_offthread_proc, a, 0u, NULL);
+    if (!th) return false;
+    if (WaitForSingleObject(th, 5000u) != WAIT_OBJECT_0) {
+        fprintf(stderr, "smoke_shell_win: %s worker did not finish\n", label);
+        fflush(stderr);
+        _Exit(2);
+    }
+    (void)CloseHandle(th);
+    return true;
 }
 
 static bool dwm_dark_is(HWND hw, bool want_dark) {
@@ -3488,21 +3502,19 @@ static bool test_dcomp_glass_and_theme(void) {
 
     // Windowed set_glass off the owning UI thread fails with ERROR_ACCESS_DENIED; headless stays thread-agile.
     GlassThreadArgs gta = { .host = h, .knobs = light_glass, .ret = 99uLL, .err = 0u };
-    HANDLE gth = CreateThread(NULL, 0u, glass_offthread_proc, &gta, 0u, NULL);
-    bool gth_done = gth && (WaitForSingleObject(gth, 5000u) == WAIT_OBJECT_0);
-    if (gth) (void)CloseHandle(gth);
+    bool gth_done = run_glass_offthread(&gta, "off-thread set_glass");
     uint64_t hl_ot = blood_ui_open(64uLL, 64uLL, title, sizeof(title) - 1u,
                                    UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
     GlassThreadArgs hta = { .host = hl_ot, .knobs = dark_glass, .ret = 99uLL, .err = 0u };
-    HANDLE hth = hl_ot ? CreateThread(NULL, 0u, glass_offthread_proc, &hta, 0u, NULL) : NULL;
-    bool hth_done = hth && (WaitForSingleObject(hth, 5000u) == WAIT_OBJECT_0);
-    if (hth) (void)CloseHandle(hth);
+    bool hth_done = run_glass_offthread(&hta, "headless off-thread set_glass");
     if (hl_ot) (void)blood_ui_close(hl_ot);
     bool off_thread_ok = gth_done && (gta.ret == 0uLL) && (gta.err == (DWORD)ERROR_ACCESS_DENIED)
                       && (!has_glass || (dwm_backdrop_is(hw, DWMSBT_MAINWINDOW) && dwm_dark_is(hw, true)))
                       && hth_done && (hta.ret == (has_glass ? 1uLL : 0uLL));
 
     bool dcomp_ok = true;
+    bool corner_ok = true;
+    bool corner_skipped = !has_glass;
     bool theme_ok = true;
     bool noop_ok = true;
     bool overlay_ok = true;
@@ -3614,11 +3626,15 @@ static bool test_dcomp_glass_and_theme(void) {
             HRESULT hr_cfs = DwmGetWindowAttribute(hw, DWMWA_WINDOW_CORNER_PREFERENCE, &c_fs, sizeof(c_fs));
             bool fs_exit = (blood_ui_toggle_fullscreen(h) == 1uLL);
             HRESULT hr_ca = DwmGetWindowAttribute(hw, DWMWA_WINDOW_CORNER_PREFERENCE, &c_after, sizeof(c_after));
-            bool corner_ok = (FAILED(hr_cfs) || c_fs == DWMWCP_DONOTROUND)
-                          && (FAILED(hr_ca) || c_after == DWMWCP_ROUND);
-            dcomp_ok = dcomp_ok && fs_g && fs_exit && corner_ok;
+            bool cfs_skip = (hr_cfs == E_INVALIDARG);
+            bool ca_skip = (hr_ca == E_INVALIDARG);
+            corner_ok = (cfs_skip || (SUCCEEDED(hr_cfs) && c_fs == DWMWCP_DONOTROUND))
+                     && (ca_skip || (SUCCEEDED(hr_ca) && c_after == DWMWCP_ROUND));
+            corner_skipped = corner_ok && (cfs_skip || ca_skip);
+            dcomp_ok = dcomp_ok && fs_g && fs_exit;
         } else {
             dcomp_ok = false;
+            corner_ok = false;
         }
     } else {
         dcomp_ok = (blood_ui_set_glass(h, &dark_glass, 1uLL) == 0uLL)
@@ -3626,8 +3642,31 @@ static bool test_dcomp_glass_and_theme(void) {
     }
 
     bool nodcomp_ok = true;
+    bool rollback_ok = true;
     bool pre22h2_ok = true;
 #ifdef UI_WIN_TEST
+    if (has_glass) {
+        // theme_ok above leaves h in light theme; reset to dark before testing light_glass rollback.
+        bool reset_dark = (blood_ui_set_theme(h, 0uLL) == 1uLL) && dwm_dark_is(hw, true);
+        ui_win_test_fail_next_extend_frame(true);
+        bool on_fail = (blood_ui_set_glass(h, &light_glass, 1uLL) == 0uLL);
+        ui_win_test_fail_next_extend_frame(false);
+        bool on_kept = dwm_backdrop_is(hw, DWMSBT_MAINWINDOW) && dwm_dark_is(hw, true);
+
+        bool on_ok = (blood_ui_set_glass(h, &light_glass, 1uLL) == 1uLL)
+                  && dwm_backdrop_is(hw, DWMSBT_TRANSIENTWINDOW)
+                  && dwm_dark_is(hw, false);
+
+        ui_win_test_fail_next_extend_frame(true);
+        bool off_fail = (blood_ui_set_glass(h, &off_dark, 1uLL) == 0uLL);
+        ui_win_test_fail_next_extend_frame(false);
+        bool off_kept = dwm_backdrop_is(hw, DWMSBT_TRANSIENTWINDOW) && dwm_dark_is(hw, false);
+
+        bool off_retry = (blood_ui_set_glass(h, &off_dark, 1uLL) == 1uLL)
+                      && dwm_backdrop_is(hw, DWMSBT_MAINWINDOW)
+                      && dwm_dark_is(hw, true);
+        rollback_ok = reset_dark && on_fail && on_kept && on_ok && off_fail && off_kept && off_retry;
+    }
     ui_win_test_force_no_dcomp(true);
     uint64_t nd = blood_ui_open(160uLL, 100uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
     ui_win_test_force_no_dcomp(false);
@@ -3657,20 +3696,23 @@ static bool test_dcomp_glass_and_theme(void) {
 #endif
 
     (void)blood_ui_close(h);
-    bool ok = probe_ok && args_ok && off_thread_ok && dcomp_ok && theme_ok && noop_ok && overlay_ok && panel_ok && nodcomp_ok && pre22h2_ok;
+    bool ok = probe_ok && args_ok && off_thread_ok && dcomp_ok && corner_ok && theme_ok && noop_ok && overlay_ok && panel_ok && nodcomp_ok && rollback_ok && pre22h2_ok;
+    const char *cn_s = corner_skipped ? "skip" : (corner_ok ? "1" : "0");
     const char *th_s = has_glass ? (theme_ok ? "1" : "0") : "skip";
     const char *np_s = has_glass ? (noop_ok ? "1" : "0") : "skip";
     const char *ov_s = has_glass ? (overlay_ok ? "1" : "0") : "skip";
     const char *pn_s = has_glass ? (panel_ok ? "1" : "0") : "skip";
 #ifdef UI_WIN_TEST
     const char *nd_s = nodcomp_ok ? "1" : "0";
+    const char *rb_s = has_glass ? (rollback_ok ? "1" : "0") : "skip";
     const char *p2_s = pre22h2_ok ? "1" : "0";
 #else
     const char *nd_s = "skip";
+    const char *rb_s = "skip";
     const char *p2_s = "skip";
 #endif
-    printf("smoke_shell_win[glass]: supported=%d probe=%d args=%d off_thread=%d dcomp=%d theme=%s noop=%s overlay=%s panel=%s nodcomp=%s pre22h2=%s -> %s\n",
-           has_glass, probe_ok, args_ok, off_thread_ok, dcomp_ok, th_s, np_s, ov_s, pn_s, nd_s, p2_s,
+    printf("smoke_shell_win[glass]: supported=%d probe=%d args=%d off_thread=%d dcomp=%d corner=%s theme=%s noop=%s overlay=%s panel=%s nodcomp=%s rollback=%s pre22h2=%s -> %s\n",
+           has_glass, probe_ok, args_ok, off_thread_ok, dcomp_ok, cn_s, th_s, np_s, ov_s, pn_s, nd_s, rb_s, p2_s,
            ok ? "ok" : "FAILED");
     return ok;
 }
