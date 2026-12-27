@@ -63,9 +63,11 @@ trees, `par_walk.blood` provides a descriptor-relative work-stealing walker.
   `peek_repo`, `restore_repo`; a tiered stack of rules, the last match winning.
 - `Glob` — `parse`, `matches` (taking `EntryKind`); plus `excluded`, `excluded_bytes`,
   `exclude_verdict_entry`, `allowed`, and `allowed_entry` for `-E` and `--glob` lists.
-- `glob_at`, `glob_at_bytes` (taking `CaseMode`), `glob_at_bytes_with` / `GlobOptions` — the
-  matcher itself, with optional ASCII case folding and (on `glob_at_bytes_with`) `cross_separator`
-  so `*`, `?`, and `[...]` may match `/` (with `**` collapsing to `*`).
+- `glob_at`, `glob_at_bytes` (taking `CaseMode`), `glob_at_bytes_with` / `GlobOptions`, and
+  `glob_at_plain_bytes` / `GlobstarMode`: the matcher itself, with optional ASCII case folding,
+  `cross_separator` on `glob_at_bytes_with` so `*`, `?`, and `[...]` may match `/` (with `**`
+  collapsing to `*`), and zero-allocation brace-free raw-`[u8]` pattern matching on
+  `glob_at_plain_bytes` (with opt-in `GlobstarMode.MultiStar` for whole-segment `***`+ runs).
 - `Walk` / `Options` / `Entry` — `GitIgnorePolicy`, `IgnoreOptions`, `Options.new` (`sorted = true`,
   `global_ignore`), `resolve_global_ignore`, `root_stat`, `Walk.new`, `Walk.next`, `Walk.all_errors`.
 - `RootIgnore` / `DirIgnore` — `is_ignored_entry` and `entry_verdict` (taking `EntryKind`; `Some(true)` ignored,
