@@ -394,7 +394,7 @@ priv fn reactor_abort_uncollected_body(
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let issuer = h.issuer
     let .Some((slot, gen)) = BodyHandle.unpack(issuer, move body) else { return false }
-    if ready_bodies_route_close(mut h.ready, slot, gen) is .Core(ticket) {
+    if ready_bodies_route_close(mut h.ready, slot, gen) is .Core { ticket, .. } {
         let tmp = BodyHandle.mint(issuer, ticket.slot, ticket.gen)
         let _ = core.submit_close(move tmp, true, now_ns)
         return true
@@ -1157,8 +1157,7 @@ priv fn reactor_drain_hi_cmds(
                 reactor_apply_cancel_waiter(mut h, mut core, wid, now_ns, mut wakes)
             },
             HiCmd.Close { wid, slot, gen, abort } => {
-                let do_abort: bool = abort || (reactor_waiter_valid(h, wid) && h.waiters[wid.idx.to_u64()].cancel_requested)
-                let ticket = match ready_bodies_route_close(mut h.ready, slot, gen) {
+                let (ticket, route_abort) = match ready_bodies_route_close(mut h.ready, slot, gen) {
                     .Closed => {
                         reactor_resolve_waiter(mut h, wid, .Closed, mut wakes)
                         continue
@@ -1168,8 +1167,11 @@ priv fn reactor_drain_hi_cmds(
                         reactor_resolve_waiter(mut h, wid, .CloseFailed { err }, mut wakes)
                         continue
                     },
-                    .Core(ct) => ct,
+                    .Core { ticket: ct, abort: ra } => (ct, ra),
                 }
+                let cancel_req = reactor_waiter_valid(h, wid)
+                    && h.waiters[wid.idx.to_u64()].cancel_requested
+                let do_abort = abort || route_abort || cancel_req
                 let tmp: BodyHandle = BodyHandle.mint(h.issuer, ticket.slot, ticket.gen)
                 match core.submit_close(move tmp, do_abort, now_ns) {
                     .Ok((_, done_now)) => {
@@ -1241,6 +1243,12 @@ priv fn reactor_drain_cmds(
                         continue
                     },
                     .ForwardCancel(ct) => ct,
+                    .ForwardTimeout { ticket: ct, err } => {
+                        let _ = core.submit_cancel(ct, now_ns)
+                        reactor_flush_events(mut h, mut core, now_ns, .None, mut wakes)
+                        reactor_resolve_waiter(mut h, cmd.wid, .ReadFailed { err }, mut wakes)
+                        continue
+                    },
                 }
             },
         }
@@ -2020,6 +2028,7 @@ priv fn reactor_submit_close_inner(
     abort: bool,
     tok: std.tasks.CancelToken,
 ) -> Option<ClientError> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    let do_abort = abort
     let admit = std.sync.Mutex.with<ReactorHub, CloseAdmit>(hub, { mut h =>
         if h.closed { return .Unavailable }
         let ticket = match ready_bodies_route_close(mut h.ready, slot, gen) {
@@ -2027,11 +2036,14 @@ priv fn reactor_submit_close_inner(
             .Stale => return .Done(.Some(
                 invalid_body_handle_error(.Get, "", "stale or closed body handle"),
             )),
-            .Core(ct) => ct,
+            .Core { ticket: ct, abort: route_abort } => {
+                do_abort = do_abort || route_abort
+                ct
+            },
         }
         if !h.has_leader && h.core is .None { return .Unavailable }
         let wid = reactor_alloc_waiter(mut h, .Close, .Get, "")
-        h.hi_cmds.push(.Close { wid, slot: ticket.slot, gen: ticket.gen, abort })
+        h.hi_cmds.push(.Close { wid, slot: ticket.slot, gen: ticket.gen, abort: do_abort })
         .Queued(wid)
     })
     let wid = match move admit {
@@ -2045,7 +2057,7 @@ priv fn reactor_submit_close_inner(
         },
         .Queued(w) => w,
     }
-    match reactor_wait_for(hub, wid, tok, !abort) {
+    match reactor_wait_for(hub, wid, tok, !do_abort) {
         WaitOutcome.Closed => Option.None,
         WaitOutcome.CloseFailed { err } => Option.Some(err),
         other => {
@@ -2211,9 +2223,11 @@ priv fn reactor_read_body(
     let res: Result<ClientBodyChunk, ClientError> = scope {
         let tok: std.tasks.CancelToken = std.tasks.scope_token()
         let pre_cancelled: bool = reactor_is_cancelled(tok)
+        let timeout_err: Option<ClientError> = .None
         let admit = std.sync.Mutex.with<ReactorHub, ReadAdmit>(hub, { mut h =>
             if h.closed { return .Unavailable }
             let cancelled = pre_cancelled || std.tasks.scope_cancelled()
+            let cancel_core = cancelled
             let ticket = match body_slot_decode(slot) {
                 .Core(s) => ReactorTicket { slot: s, gen },
                 .Ready(idx) => {
@@ -2221,13 +2235,21 @@ priv fn reactor_read_body(
                     match ready_bodies_read(mut h.ready, idx, gen, max_bytes, cancel, .None) {
                         .Done(res) => return .Done(move res),
                         .ForwardCancel(ct) => ct,
+                        .ForwardTimeout { ticket: ct, err } => {
+                            if !h.has_leader && h.core is .None {
+                                return .Done(.Err(move err))
+                            }
+                            timeout_err = .Some(move err)
+                            cancel_core = true
+                            ct
+                        },
                     }
                 },
             }
             if !h.has_leader && h.core is .None { return .Unavailable }
             let wid = reactor_alloc_waiter(mut h, .Read, .Get, "")
             let epoch = h.cancel_all_epoch
-            if cancelled {
+            if cancel_core {
                 reactor_mark_cancel_requested(mut h, wid.idx.to_u64())
                 h.waiters[wid.idx.to_u64()].ticket = .Some(ticket)
                 h.hi_cmds.push(.Cancel { wid })
@@ -2246,13 +2268,22 @@ priv fn reactor_read_body(
             } else {
                 .Err(invalid_body_handle_error(.Get, "", "stale or closed body handle"))
             },
-            .Queued(wid) => match reactor_wait_for(hub, wid, tok, true) {
-                WaitOutcome.ReadDone { chunk } => Result.Ok(chunk),
-                WaitOutcome.ReadFailed { err } => Result.Err(err),
-                other => {
-                    reactor_drop_outcome(issuer, move other)
-                    Result.Err(reactor_cancelled_err(Method.Get, ""))
-                },
+            .Queued(wid) => {
+                let out = reactor_wait_for(hub, wid, tok, timeout_err is .None)
+                match move timeout_err {
+                    .Some(err) => {
+                        reactor_drop_outcome(issuer, move out)
+                        Result.Err(move err)
+                    },
+                    .None => match move out {
+                        WaitOutcome.ReadDone { chunk } => Result.Ok(chunk),
+                        WaitOutcome.ReadFailed { err } => Result.Err(err),
+                        other => {
+                            reactor_drop_outcome(issuer, move other)
+                            Result.Err(reactor_cancelled_err(Method.Get, ""))
+                        },
+                    },
+                }
             },
         }
     }
