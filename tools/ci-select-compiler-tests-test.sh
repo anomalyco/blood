@@ -241,6 +241,22 @@ else
   printf 'ok   unsupported character stderr mentions refusal\n'
 fi
 
+# U+1FA78 source-file alias is rejected in-repo (git core.quotePath=true emits .\360\237\251\270").
+init_repo r10_alias
+put_file r10_alias std/crypto/ok.blood "fn a() -> u32 { 0 }"
+commit_all r10_alias init
+alias_drop=$(printf '\360\237\251\270')
+put_file r10_alias "std/crypto/x.${alias_drop}" "fn b() -> u32 { 1 }"
+commit_all r10_alias alias
+check_select r10_alias "U+1FA78 alias path exits 2" HEAD~1 HEAD 2 <<'EOF'
+EOF
+if ! grep -q 'unsupported characters' "$err"; then
+  fail=$((fail + 1))
+  printf 'FAIL U+1FA78 alias stderr: missing expected message\n' >&2
+else
+  pass=$((pass + 1))
+fi
+
 check_select_os() {
   d=$tmp/$1
   label=$2
@@ -932,6 +948,25 @@ EOF
 check_select_os r27 "host manifest: editor_drift_tests runs on --os linux" linux HEAD~5 HEAD~4 0 <<'EOF'
 compiler/syntax/editor_drift_tests.blood
 EOF
+grep '^compiler/drive/cli_tests\.blood	' "$tmp/r27.rows" > "$tmp/r27.clirow" || true
+if [ "$(wc -l < "$tmp/r27.clirow" | tr -d ' ')" -eq 1 ]; then
+  printf 'ok   live host manifest lists compiler/drive/cli_tests.blood\n'
+  pass=$((pass + 1))
+else
+  printf 'FAIL: tools/ci-host-test-inputs.tsv missing compiler/drive/cli_tests.blood row\n' >&2
+  fail=$((fail + 1))
+fi
+init_repo r27g
+put_file r27g compiler/drive/cli_tests.blood 'test "guide" {}'
+put_file r27g docs/guide/topics.tsv 'demo	500	Demo	Summary'
+mkdir -p "$tmp/r27g/tools"
+cp "$tmp/r27.clirow" "$tmp/r27g/tools/ci-host-test-inputs.tsv"
+commit_all r27g base
+put_file r27g docs/guide/foo.md '# Foo'
+commit_all r27g add-card
+check_select_os r27g "host manifest: docs/guide/ card edit selects cli_tests.blood" linux HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/cli_tests.blood
+EOF
 
 # 28. Folded prefix-family tests stay selected through plain-subfolder ancestors and stop at package boundaries.
 init_repo r28
@@ -1239,12 +1274,14 @@ init_repo r32c
 put_file r32c compiler/drive/test_run/replay.blood 'fn replay() -> u32 { 1 }'
 put_file r32c compiler/drive/qv2/staged_tests.blood 'test "s" {}'
 put_file r32c compiler/drive/test_run/concurrent_tests.blood 'test "c" {}'
+put_file r32c compiler/drive/test_run/verdicts_tests.blood 'test "v" {}'
 commit_all r32c base
 put_file r32c compiler/drive/test_run/replay.blood 'fn replay() -> u32 { 2 }'
 commit_all r32c edit
-check_select r32c "test_run/replay.blood selects qv2/staged_tests.blood and concurrent_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+check_select r32c "test_run/replay.blood selects qv2/staged_tests.blood, concurrent_tests.blood, and verdicts_tests.blood" HEAD~1 HEAD 0 <<'EOF'
 compiler/drive/qv2/staged_tests.blood
 compiler/drive/test_run/concurrent_tests.blood
+compiler/drive/test_run/verdicts_tests.blood
 EOF
 
 # 32d. Editing only compiler/drive/test_run/exec/lock.blood selects concurrent_tests.blood and plan_tests.blood.
@@ -1307,7 +1344,8 @@ put_file r34 compiler/drive/cli/eval_dx_tests.blood 'test "e" {}'
 put_file r34 compiler/drive/cli/new_tests.blood 'test "n" {}'
 put_file r34 compiler/drive/cli_tests.blood 'test "c" {}'
 put_file r34 compiler/drive/read/query_tests.blood 'test "q" {}'
-put_file r34 compiler/drive/guide_data.blood 'fn guide_data() -> u32 { 1 }'
+put_file r34 compiler/drive/packages/catalog_data.blood 'fn catalog_data() -> u32 { 1 }'
+put_file r34 compiler/drive/packages/search_tests.blood 'test "s" {}'
 put_file r34 compiler/drive/cli_parse_tests.blood 'test "cp" {}'
 put_file r34 compiler/lint/rules/unused/fails.blood 'fn fails() -> u32 { 1 }'
 put_file r34 compiler/lint/types.blood 'fn types() -> u32 { 1 }'
@@ -1323,11 +1361,10 @@ compiler/drive/cli/new_tests.blood
 compiler/drive/cli_tests.blood
 compiler/drive/read/query_tests.blood
 EOF
-put_file r34 compiler/drive/guide_data.blood 'fn guide_data() -> u32 { 2 }'
-commit_all r34 edit-guide-data
-check_select r34 "guide_data.blood selects cli_parse_tests and cli_tests" HEAD~1 HEAD 0 <<'EOF'
-compiler/drive/cli_parse_tests.blood
-compiler/drive/cli_tests.blood
+put_file r34 compiler/drive/packages/catalog_data.blood 'fn catalog_data() -> u32 { 2 }'
+commit_all r34 edit-catalog-data
+check_select r34 "catalog_data.blood selects search_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/packages/search_tests.blood
 EOF
 put_file r34 compiler/lint/rules/unused/fails.blood 'fn fails() -> u32 { 2 }'
 commit_all r34 edit-lint-rule
@@ -1365,6 +1402,7 @@ put_file r35 compiler/eval/interp.blood 'fn interp() -> u32 { 1 }'
 put_file r35 compiler/eval/audit_soundness_vm_tests.blood 'test "a" {}'
 put_file r35 compiler/eval/budget_tests.blood 'test "b" {}'
 put_file r35 compiler/eval/buf_write_tests.blood 'test "w" {}'
+put_file r35 compiler/eval/derive_meta_tests.blood 'test "dm" {}'
 put_file r35 compiler/eval/interp_tests.blood 'test "i" {}'
 put_file r35 compiler/eval/interp_edges_tests.blood 'test "e" {}'
 put_file r35 compiler/eval/interp_host_tests.blood 'test "h" {}'
@@ -1394,6 +1432,7 @@ check_select r35 "compiler/eval/value.blood selects all core VM eval suites but 
 compiler/eval/audit_soundness_vm_tests.blood
 compiler/eval/budget_tests.blood
 compiler/eval/buf_write_tests.blood
+compiler/eval/derive_meta_tests.blood
 compiler/eval/interp_edges_tests.blood
 compiler/eval/interp_host_tests.blood
 compiler/eval/interp_place_tests.blood
@@ -1412,6 +1451,7 @@ check_select r35 "compiler/eval/value/write.blood selects all core VM eval suite
 compiler/eval/audit_soundness_vm_tests.blood
 compiler/eval/budget_tests.blood
 compiler/eval/buf_write_tests.blood
+compiler/eval/derive_meta_tests.blood
 compiler/eval/interp_edges_tests.blood
 compiler/eval/interp_host_tests.blood
 compiler/eval/interp_place_tests.blood
@@ -1481,9 +1521,10 @@ compiler/eval/vm_exec_tests.blood
 EOF
 put_file r35 compiler/eval/interp.blood 'fn interp() -> u32 { 2 }'
 commit_all r35 edit-interp
-check_select r35 "compiler/eval/interp.blood selects budget, interp_edges, interp and value_gc tests" HEAD~1 HEAD 0 <<'EOF'
+check_select r35 "compiler/eval/interp.blood selects budget, interp_edges, interp_rt_cells, interp and value_gc tests" HEAD~1 HEAD 0 <<'EOF'
 compiler/eval/budget_tests.blood
 compiler/eval/interp_edges_tests.blood
+compiler/eval/interp_rt_cells_tests.blood
 compiler/eval/interp_tests.blood
 compiler/eval/value_gc_tests.blood
 EOF
@@ -1572,6 +1613,7 @@ put_file r37 compiler/llvm/ffi/cresults.blood 'fn cresults() -> u32 { 1 }'
 put_file r37 compiler/llvm/runtime/sub/thing.blood 'fn thing() -> u32 { 1 }'
 put_file r37 compiler/llvm/runtime/sub/package.blood 'package compiler.llvm.runtime.sub'
 put_file r37 compiler/llvm/ffi/trampoline_emit.blood 'fn trampoline_emit() -> u32 { 1 }'
+put_file r37 compiler/codegen/c_ffi.blood 'fn c_ffi() -> u32 { 1 }'
 put_file r37 compiler/llvm/ffi/cdylib_embed.blood 'fn cdylib_embed() -> u32 { 1 }'
 put_file r37 compiler/llvm/buf/resize.blood 'fn resize() -> u32 { 1 }'
 put_file r37 compiler/llvm/llvm_unit_entry.blood 'fn unit_entry() -> u32 { 1 }'
@@ -1704,6 +1746,12 @@ check_select r37 "llvm move: ffi/trampoline_emit.blood selects trampoline and ff
 compiler/llvm/ffi_callback_tests.blood
 compiler/llvm/llvm_trampoline_tests.blood
 EOF
+put_file r37 compiler/codegen/c_ffi.blood 'fn c_ffi() -> u32 { 2 }'
+commit_all r37 edit-codegen-c-ffi
+check_select r37 "llvm move: codegen/c_ffi.blood selects trampoline and ffi callback suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/llvm/ffi_callback_tests.blood
+compiler/llvm/llvm_trampoline_tests.blood
+EOF
 put_file r37 compiler/llvm/ffi/cdylib_embed.blood 'fn cdylib_embed() -> u32 { 2 }'
 commit_all r37 edit-ffi-cdylib-embed
 check_select r37 "llvm move: ffi/cdylib_embed.blood selects cdylib trap abi and library trap firewall suites" HEAD~1 HEAD 0 <<'EOF'
@@ -1759,7 +1807,8 @@ compiler/llvm/llvm_runtime_c_tests.blood
 EOF
 put_file r37 compiler/llvm/runtime/sigs.blood 'fn sigs() -> u32 { 2 }'
 commit_all r37 edit-runtime-sigs
-check_select r37 "llvm move: runtime/sigs.blood selects rt-sigs suite" HEAD~1 HEAD 0 <<'EOF'
+check_select r37 "llvm move: runtime/sigs.blood selects ffi_callback and rt-sigs suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/llvm/ffi_callback_tests.blood
 compiler/llvm/llvm_rt_sigs_tests.blood
 EOF
 put_file r37 compiler/llvm/llvm_rt_views.blood 'fn views() -> u32 { 2 }'
@@ -1901,7 +1950,7 @@ else
     fail=$((fail + 1))
   else
     r38_rc=0
-    find "$repo/compiler/eval" -type f \( -name '*_tests.blood' -o -name '*_test.blood' -o -name '*_spec.blood' -o -name 'tests.blood' \) ! -name 'interp_test.blood' > "$tmp/r38.files.raw" || r38_rc=$?
+    find "$repo/compiler/eval" -type f \( -name '*_tests.blood' -o -name '*_test.blood' -o -name '*_spec.blood' -o -name 'tests.blood' \) > "$tmp/r38.files.raw" || r38_rc=$?
     if [ "$r38_rc" -ne 0 ]; then
       printf 'FAIL: live drift guard find failed under compiler/eval (exit %s)\n' "$r38_rc" >&2
       fail=$((fail + 1))
@@ -1913,7 +1962,7 @@ else
       fail=$((fail + 1))
     else
       r38_rc=0
-      R38_PREFIX="$repo/" find "$repo/compiler/eval" -type f \( -name '*_tests.blood' -o -name '*_test.blood' -o -name '*_spec.blood' -o -name 'tests.blood' \) ! -name 'interp_test.blood' -exec awk '
+      R38_PREFIX="$repo/" find "$repo/compiler/eval" -type f \( -name '*_tests.blood' -o -name '*_test.blood' -o -name '*_spec.blood' -o -name 'tests.blood' \) -exec awk '
         BEGIN { prefix = ENVIRON["R38_PREFIX"] }
         FNR == NR { syms[$0] = 1; next }
         {
@@ -2011,39 +2060,39 @@ EOF
   fi
 fi
 
-# 39. Exempt production interp_test.blood is not treated as a test or host caller;
+# 39. Production test_runner.blood is not treated as a test or host caller;
 # editing it selects its *_tests sibling.
 init_repo r39
 put_file r39 compiler/eval/interp.blood 'fn interp() -> u32 { 1 }'
 put_file r39 compiler/eval/interp_tests.blood 'test "i" {}'
 put_file r39 compiler/eval/budget_tests.blood 'test "b" {}'
 put_file r39 compiler/eval/interp_edges_tests.blood 'test "e" {}'
-put_file r39 compiler/eval/interp_test.blood 'priv fn drive_copy_std(dir: str) {}
+put_file r39 compiler/eval/test_runner.blood 'priv fn drive_copy_std(dir: str) {}
 fn interp_test() -> u32 { drive_copy_std("d")? 1 }'
-put_file r39 compiler/eval/interp_test_tests.blood 'test "t" {}'
+put_file r39 compiler/eval/test_runner_tests.blood 'test "t" {}'
 commit_all r39 base
-put_file r39 compiler/eval/interp_test.blood 'priv fn drive_copy_std(dir: str) {}
+put_file r39 compiler/eval/test_runner.blood 'priv fn drive_copy_std(dir: str) {}
 fn interp_test() -> u32 { drive_copy_std("d")? 2 }'
 commit_all r39 edit
-check_select r39 "interp_test.blood edit selects interp_test_tests.blood only" HEAD~1 HEAD 0 <<'EOF'
-compiler/eval/interp_test_tests.blood
+check_select r39 "test_runner.blood edit selects test_runner_tests.blood only" HEAD~1 HEAD 0 <<'EOF'
+compiler/eval/test_runner_tests.blood
 EOF
 put_file r39 compiler/eval/interp.blood 'fn interp() -> u32 { 2 }'
 commit_all r39 edit-interp
-check_select r39 "interp.blood edit never emits exempt interp_test.blood" HEAD~1 HEAD 0 <<'EOF'
+check_select r39 "interp.blood edit never emits test_runner.blood" HEAD~1 HEAD 0 <<'EOF'
 compiler/eval/budget_tests.blood
 compiler/eval/interp_edges_tests.blood
 compiler/eval/interp_tests.blood
 EOF
 put_file r39 compiler/eval/interp.blood 'fn interp() -> u32 { 3 }'
-put_file r39 compiler/eval/interp_test.blood 'priv fn drive_copy_std(dir: str) {}
+put_file r39 compiler/eval/test_runner.blood 'priv fn drive_copy_std(dir: str) {}
 fn interp_test() -> u32 { drive_copy_std("d")? 3 }'
 commit_all r39 edit-interp-with-test
-check_select r39 "interp.blood with interp_test.blood edit never emits exempt interp_test.blood" HEAD~1 HEAD 0 <<'EOF'
+check_select r39 "interp.blood with test_runner.blood edit never emits test_runner.blood" HEAD~1 HEAD 0 <<'EOF'
 compiler/eval/budget_tests.blood
 compiler/eval/interp_edges_tests.blood
-compiler/eval/interp_test_tests.blood
 compiler/eval/interp_tests.blood
+compiler/eval/test_runner_tests.blood
 EOF
 
 # 40. Live manifest maps compiler/lint/rules/landmines.blood and pkg/verify/**/*.blood
@@ -2333,7 +2382,7 @@ compiler/drive/scalpel_tests.blood
 EOF
 
 # 43. Live selector path guard: every non-exclusion `case` source pattern and `pick` target
-# in the per-file `case $f in` block of tools/ci-select-compiler-tests.sh must exist in the
+# in the per-file `case $f in and case $cf in` block of tools/ci-select-compiler-tests.sh must exist in the
 # live tracked tree (the separate hot_sizes_tests.blood pick is checked in #45 below).
 r43_rc=0
 git -C "$repo" ls-files > "$tmp/r43.tracked" || r43_rc=$?
@@ -3348,7 +3397,7 @@ put_file r45 compiler/bir/types.blood 'fn t() -> u32 { 1 }'
 put_file r45 compiler/bir/bir_tests.blood 'test "bir" {}'
 put_file r45 compiler/bir/README.md 'doc 1'
 put_file r45 compiler/eval/value.blood 'fn v() -> u32 { 1 }'
-put_file r45 compiler/eval/interp_test.blood 'fn it() -> u32 { 1 }'
+put_file r45 compiler/eval/test_runner.blood 'fn it() -> u32 { 1 }'
 put_file r45 compiler/eval/interp_tests.blood 'test "interp" {}'
 put_file r45 compiler/query/schema.blood 'fn q() -> u32 { 1 }'
 put_file r45 compiler/query/schema_tests.blood 'test "q" {}'
@@ -3381,9 +3430,9 @@ compiler/codegen/hot_sizes_tests.blood
 compiler/eval/interp_tests.blood
 EOF
 
-put_file r45 compiler/eval/interp_test.blood 'fn it() -> u32 { 2 }'
+put_file r45 compiler/eval/test_runner.blood 'fn it() -> u32 { 2 }'
 commit_all r45 edit-eval-interp-test-src
-check_select r45 "non-test compiler/eval/interp_test.blood selects hot_sizes_tests" HEAD~1 HEAD 0 <<'EOF'
+check_select r45 "non-test compiler/eval/test_runner.blood selects hot_sizes_tests" HEAD~1 HEAD 0 <<'EOF'
 compiler/codegen/hot_sizes_tests.blood
 EOF
 
@@ -3467,6 +3516,7 @@ put_file r46 compiler/llvm/llvm_body.blood 'fn b() -> u32 { 1 }'
 put_file r46 compiler/llvm/llvm_unit/decls.blood 'fn d() -> u32 { 1 }'
 put_file r46 compiler/llvm/llvm_unit_input.blood 'fn ui() -> u32 { 1 }'
 put_file r46 compiler/codegen/sanitizer.blood 'fn cs() -> u32 { 1 }'
+put_file r46 compiler/codegen/unit_input.blood 'fn cui() -> u32 { 1 }'
 commit_all r46 base
 
 for rt_src in \
@@ -3479,7 +3529,8 @@ for rt_src in \
   compiler/llvm/llvm_body.blood \
   compiler/llvm/llvm_unit/decls.blood \
   compiler/llvm/llvm_unit_input.blood \
-  compiler/codegen/sanitizer.blood
+  compiler/codegen/sanitizer.blood \
+  compiler/codegen/unit_input.blood
 do
   put_file r46 "$rt_src" 'fn changed() -> u32 { 2 }'
   commit_all r46 "edit-$rt_src"
@@ -3487,6 +3538,36 @@ do
 compiler/llvm/llvm_sanitizer_tests.blood
 EOF
 done
+for ui_test in \
+  compiler/llvm/clmul_x86_tests.blood \
+  compiler/llvm/ffi_callback_tests.blood \
+  compiler/llvm/llvm_consts_tests.blood \
+  compiler/llvm/llvm_r2_ssot_tests.blood \
+  compiler/llvm/llvm_rt_sigs_tests.blood \
+  compiler/llvm/llvm_unit_input_tests.blood \
+  compiler/llvm/llvm_unit_keys_tests.blood \
+  compiler/llvm/llvm_unit_rt_tests.blood \
+  compiler/llvm/llvm_unit_tests.blood \
+  compiler/prove/verify_bir_unit_leaves_tests.blood
+do
+  put_file r46 "$ui_test" 'test "ui" {}'
+done
+commit_all r46 add-unit-input-suites
+put_file r46 compiler/codegen/unit_input.blood 'fn changed2() -> u32 { 3 }'
+commit_all r46 edit-codegen-unit-input
+check_select r46 "compiler/codegen/unit_input.blood selects moved unit-input suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/llvm/clmul_x86_tests.blood
+compiler/llvm/ffi_callback_tests.blood
+compiler/llvm/llvm_consts_tests.blood
+compiler/llvm/llvm_r2_ssot_tests.blood
+compiler/llvm/llvm_rt_sigs_tests.blood
+compiler/llvm/llvm_sanitizer_tests.blood
+compiler/llvm/llvm_unit_input_tests.blood
+compiler/llvm/llvm_unit_keys_tests.blood
+compiler/llvm/llvm_unit_rt_tests.blood
+compiler/llvm/llvm_unit_tests.blood
+compiler/prove/verify_bir_unit_leaves_tests.blood
+EOF
 
 # 47. Editing nominal_instances.blood, nominal.blood, plan_unit/refs_types.blood, or types.blood
 # selects nominal, generic-recursive e2e, and cdylib header suites.
@@ -3552,6 +3633,7 @@ init_repo r48
 put_file r48 compiler/bir/layout_hash.blood 'fn lh() -> u32 { 1 }'
 put_file r48 compiler/bir/layout_hash/encode.blood 'fn enc() -> u32 { 1 }'
 put_file r48 compiler/bir/layout_hash_tests.blood 'test "lh" {}'
+put_file r48 compiler/bir/symbol_id_tests.blood 'test "si" {}'
 put_file r48 compiler/emit/cache_key_prop_tests.blood 'test "ck" {}'
 put_file r48 compiler/link/repr_layout_tests.blood 'test "lr" {}'
 put_file r48 compiler/llvm/repr_layout_tests.blood 'test "vr" {}'
@@ -3564,8 +3646,9 @@ commit_all r48 base
 for lh_src in compiler/bir/layout_hash.blood compiler/bir/layout_hash/encode.blood; do
   put_file r48 "$lh_src" 'fn changed() -> u32 { 2 }'
   commit_all r48 "edit-$lh_src"
-  check_select r48 "$lh_src selects layout_hash, repr_layout, and cache_key suites" HEAD~1 HEAD 0 <<'EOF'
+  check_select r48 "$lh_src selects layout_hash, symbol_id, repr_layout, and cache_key suites" HEAD~1 HEAD 0 <<'EOF'
 compiler/bir/layout_hash_tests.blood
+compiler/bir/symbol_id_tests.blood
 compiler/emit/cache_key_prop_tests.blood
 compiler/link/repr_layout_tests.blood
 compiler/llvm/repr_layout_tests.blood
@@ -3581,25 +3664,82 @@ compiler/llvm/llvm_sanitizer_tests.blood
 EOF
 done
 
+# Editing compiler/codegen/runtime_sigs.blood selects its sibling suite and 7
+# selected cross-directory caller suites without expanding; an unrelated codegen file does not.
+init_repo r_codegen_runtime_sigs
+put_file r_codegen_runtime_sigs compiler/codegen/runtime_sigs.blood 'fn rs() -> u32 { 1 }'
+put_file r_codegen_runtime_sigs compiler/codegen/other.blood 'fn ot() -> u32 { 1 }'
+put_file r_codegen_runtime_sigs compiler/check/sig_node_tests.blood 'test "sn" {}'
+put_file r_codegen_runtime_sigs compiler/codegen/runtime_sigs_tests.blood 'test "rs" {}'
+put_file r_codegen_runtime_sigs compiler/llvm/ffi_callback_tests.blood 'test "fc" {}'
+put_file r_codegen_runtime_sigs compiler/llvm/llvm_r2_ssot_tests.blood 'test "r2" {}'
+put_file r_codegen_runtime_sigs compiler/llvm/llvm_rt_sigs_tests.blood 'test "rt" {}'
+put_file r_codegen_runtime_sigs compiler/llvm/llvm_sanitizer_tests.blood 'test "sa" {}'
+put_file r_codegen_runtime_sigs compiler/llvm/llvm_unit_tests.blood 'test "lu" {}'
+put_file r_codegen_runtime_sigs compiler/resolve/items_more_tests.blood 'test "im" {}'
+commit_all r_codegen_runtime_sigs base
+put_file r_codegen_runtime_sigs compiler/codegen/runtime_sigs.blood 'fn rs() -> u32 { 2 }'
+commit_all r_codegen_runtime_sigs edit-runtime-sigs
+check_select r_codegen_runtime_sigs \
+  "compiler/codegen/runtime_sigs.blood selects sibling and caller suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/check/sig_node_tests.blood
+compiler/codegen/runtime_sigs_tests.blood
+compiler/llvm/ffi_callback_tests.blood
+compiler/llvm/llvm_r2_ssot_tests.blood
+compiler/llvm/llvm_rt_sigs_tests.blood
+compiler/llvm/llvm_sanitizer_tests.blood
+compiler/llvm/llvm_unit_tests.blood
+compiler/resolve/items_more_tests.blood
+EOF
+put_file r_codegen_runtime_sigs compiler/codegen/other.blood 'fn ot() -> u32 { 2 }'
+commit_all r_codegen_runtime_sigs edit-other
+check_select r_codegen_runtime_sigs "compiler/codegen/other.blood selects nothing" \
+  HEAD~1 HEAD 0 <<'EOF'
+EOF
+
 # 49. Editing compiler/eval/plan.blood, compiler/eval/plan/types.blood,
 # compiler/query/stage/sig.blood, or compiler/query/stage/expand.blood selects
 # derive_phantom_discard_e2e_tests.blood.
 init_repo r49
 put_file r49 compiler/eval/plan.blood 'fn pl() -> u32 { 1 }'
 put_file r49 compiler/eval/plan/types.blood 'fn pt() -> u32 { 1 }'
+put_file r49 compiler/eval/plan/effects.blood 'fn pe() -> u32 { 1 }'
+put_file r49 compiler/eval/plan/nodes.blood 'fn pn() -> u32 { 1 }'
 put_file r49 compiler/eval/plan_tests.blood 'test "p" {}'
+put_file r49 compiler/eval/plan_type_tests.blood 'test "pt" {}'
+put_file r49 compiler/eval/plan_effect_tests.blood 'test "pe" {}'
+put_file r49 compiler/eval/plan_nodes_tests.blood 'test "pn" {}'
+put_file r49 compiler/eval/plan_nodes_more_tests.blood 'test "pnm" {}'
 put_file r49 compiler/query/stage/sig.blood 'fn sg() -> u32 { 1 }'
 put_file r49 compiler/query/stage/expand.blood 'fn ex() -> u32 { 1 }'
 put_file r49 compiler/drive/derive_phantom_discard_e2e_tests.blood 'test "dp" {}'
 commit_all r49 base
-for pl_src in compiler/eval/plan.blood compiler/eval/plan/types.blood; do
-  put_file r49 "$pl_src" 'fn changed() -> u32 { 2 }'
-  commit_all r49 "edit-$pl_src"
-  check_select r49 "$pl_src selects plan_tests and derive_phantom_discard_e2e_tests" HEAD~1 HEAD 0 <<'EOF'
+put_file r49 compiler/eval/plan.blood 'fn changed() -> u32 { 2 }'
+commit_all r49 edit-plan
+check_select r49 "compiler/eval/plan.blood selects plan_tests and derive_phantom_discard_e2e_tests" HEAD~1 HEAD 0 <<'EOF'
 compiler/drive/derive_phantom_discard_e2e_tests.blood
 compiler/eval/plan_tests.blood
 EOF
-done
+put_file r49 compiler/eval/plan/types.blood 'fn changed() -> u32 { 2 }'
+commit_all r49 edit-plan-types
+check_select r49 "compiler/eval/plan/types.blood selects plan_tests, plan_type_tests, and derive_phantom_discard_e2e_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/derive_phantom_discard_e2e_tests.blood
+compiler/eval/plan_tests.blood
+compiler/eval/plan_type_tests.blood
+EOF
+put_file r49 compiler/eval/plan/effects.blood 'fn changed() -> u32 { 2 }'
+commit_all r49 edit-plan-effects
+check_select r49 "compiler/eval/plan/effects.blood selects plan_effect_tests and plan_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/eval/plan_effect_tests.blood
+compiler/eval/plan_tests.blood
+EOF
+put_file r49 compiler/eval/plan/nodes.blood 'fn changed() -> u32 { 2 }'
+commit_all r49 edit-plan-nodes
+check_select r49 "compiler/eval/plan/nodes.blood selects plan_nodes_more_tests, plan_nodes_tests, and plan_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/eval/plan_nodes_more_tests.blood
+compiler/eval/plan_nodes_tests.blood
+compiler/eval/plan_tests.blood
+EOF
 for qs_src in compiler/query/stage/sig.blood compiler/query/stage/expand.blood; do
   put_file r49 "$qs_src" 'fn changed() -> u32 { 2 }'
   commit_all r49 "edit-$qs_src"
@@ -3621,24 +3761,38 @@ put_file r50 compiler/drive_core/toolchain/lld.blood 'fn lld() -> u32 { 1 }'
 put_file r50 compiler/drive_core/toolchain/lld_tests.blood 'test "lld" {}'
 put_file r50 compiler/drive_core/toolchain/musl.blood 'fn m() -> u32 { 1 }'
 put_file r50 compiler/drive_core/toolchain/musl_tests.blood 'test "m" {}'
+put_file r50 compiler/drive_core/toolchain/clang_config_tests.blood 'test "cc" {}'
+put_file r50 compiler/drive_core/toolchain/win_lld_tests.blood 'test "wl" {}'
 put_file r50 compiler/drive_core/toolchain/link_exec_tests.blood 'test "le" {}'
 commit_all r50 base
-for stem in compiler/drive_core/link_policy compiler/drive_core/toolchain/direct_ld; do
-  put_file r50 "${stem}.blood" 'fn changed() -> u32 { 2 }'
-  commit_all r50 "edit-$stem"
-  check_select r50 "${stem}.blood selects own suite and link_exec_tests" HEAD~1 HEAD 0 <<EOF
-${stem}_tests.blood
+put_file r50 compiler/drive_core/link_policy.blood 'fn changed() -> u32 { 2 }'
+commit_all r50 edit-link_policy
+check_select r50 "link_policy.blood selects own suite and link_exec_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive_core/link_policy_tests.blood
 compiler/drive_core/toolchain/link_exec_tests.blood
 EOF
-done
-for stem in compiler/drive_core/toolchain/link_toolchain compiler/drive_core/toolchain/lld; do
-  put_file r50 "${stem}.blood" 'fn changed() -> u32 { 2 }'
-  commit_all r50 "edit-$stem"
-  check_select r50 "${stem}.blood selects own suite and link_exec_tests" HEAD~1 HEAD 0 <<EOF
+put_file r50 compiler/drive_core/toolchain/direct_ld.blood 'fn changed() -> u32 { 2 }'
+commit_all r50 edit-direct_ld
+check_select r50 "direct_ld.blood selects direct_ld, clang_config, link_exec, and lld tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive_core/toolchain/clang_config_tests.blood
+compiler/drive_core/toolchain/direct_ld_tests.blood
 compiler/drive_core/toolchain/link_exec_tests.blood
-${stem}_tests.blood
+compiler/drive_core/toolchain/lld_tests.blood
 EOF
-done
+put_file r50 compiler/drive_core/toolchain/link_toolchain.blood 'fn changed() -> u32 { 2 }'
+commit_all r50 edit-link_toolchain
+check_select r50 "link_toolchain.blood selects clang_config, link_exec, link_toolchain, and win_lld tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive_core/toolchain/clang_config_tests.blood
+compiler/drive_core/toolchain/link_exec_tests.blood
+compiler/drive_core/toolchain/link_toolchain_tests.blood
+compiler/drive_core/toolchain/win_lld_tests.blood
+EOF
+put_file r50 compiler/drive_core/toolchain/lld.blood 'fn changed() -> u32 { 2 }'
+commit_all r50 edit-lld
+check_select r50 "lld.blood selects own suite and link_exec_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive_core/toolchain/link_exec_tests.blood
+compiler/drive_core/toolchain/lld_tests.blood
+EOF
 put_file r50 compiler/drive_core/toolchain/musl.blood 'fn changed() -> u32 { 2 }'
 commit_all r50 "edit-musl"
 check_select r50 "musl.blood selects direct_ld, link_exec, musl tests" HEAD~1 HEAD 0 <<'EOF'
@@ -3671,6 +3825,25 @@ std/sys/pal/win/tls_roots_tests.blood
 std/sys/tls_roots_tests.blood
 EOF
 done
+
+# 51b. Editing std/sys/process/spawn.blood also selects std/rt/args_tests.blood,
+# which spawns a child with cmd.env = .None and non-UTF-8 environment entries.
+init_repo r51_spawn_env
+put_file r51_spawn_env std/sys/process/spawn.blood 'fn sp() -> u32 { 1 }'
+put_file r51_spawn_env std/sys/process/spawn_tests.blood 'test "sp" {}'
+put_file r51_spawn_env std/rt/args_tests.blood 'test "a" {}'
+commit_all r51_spawn_env base
+put_file r51_spawn_env std/sys/process/spawn.blood 'fn sp() -> u32 { 2 }'
+commit_all r51_spawn_env edit-spawn
+check_select r51_spawn_env "spawn.blood selects spawn_tests and std/rt/args_tests" HEAD~1 HEAD 0 <<'EOF'
+std/rt/args_tests.blood
+std/sys/process/spawn_tests.blood
+EOF
+put_file r51_spawn_env std/sys/process/spawn_tests.blood 'test "sp2" {}'
+commit_all r51_spawn_env edit-spawn-test
+check_select r51_spawn_env "spawn_tests.blood edit stays direct-only" HEAD~1 HEAD 0 <<'EOF'
+std/sys/process/spawn_tests.blood
+EOF
 
 # 52. Editing link_proof/prove.blood, link_proof.blood, or lld.blood selects
 # compiler/emit/link_proof_compiler_path_tests.blood (while test-only edits stay direct-only).
@@ -3854,7 +4027,292 @@ commit_all r53_utf8 edit
 check_select r53_utf8 "std_pfx refuses quoted non-ASCII tracked test path" HEAD~1 HEAD 2 <<'EOF'
 EOF
 
-# 54. Fail-closed live unmapped-test ratchet over the trees owned by compiler-tests
+# 54. compiler/eval consts/schema/meta and std/ pal-win/win_process/json/rt/process mappings.
+init_repo r55
+put_file r55 compiler/eval/consts.blood 'fn c() -> u32 { 1 }'
+put_file r55 compiler/eval/consts_tests.blood 'test "c" {}'
+put_file r55 compiler/eval/consts_nominal_dag_tests.blood 'test "nd" {}'
+put_file r55 compiler/eval/consts_bake_tests.blood 'test "bk" {}'
+put_file r55 compiler/eval/schema/attrs.blood 'fn a() -> u32 { 1 }'
+put_file r55 compiler/eval/schema_tests.blood 'test "s" {}'
+put_file r55 compiler/eval/schema_attr_key_tests.blood 'test "ak" {}'
+put_file r55 compiler/eval/derive_meta_tests.blood 'test "dm" {}'
+put_file r55 compiler/eval/reflect_tests.blood 'test "rf" {}'
+put_file r55 compiler/eval/interp_host_tests.blood 'test "ih" {}'
+put_file r55 std/meta.blood 'fn m() -> u32 { 1 }'
+put_file r55 std/meta_tests.blood 'test "m" {}'
+put_file r55 std/meta/builder.blood 'fn b() -> u32 { 1 }'
+put_file r55 std/sys/pal/win/host.blood 'fn h() -> u32 { 1 }'
+put_file r55 std/sys/pal/win/host/random_tests.blood 'test "r" {}'
+put_file r55 std/sys/pal/win/fs/mutate.blood 'fn mu() -> u32 { 1 }'
+put_file r55 std/sys/pal/win/fs/paths.blood 'fn pa() -> u32 { 1 }'
+put_file r55 std/sys/pal/win/fs/extra_tests.blood 'test "e" {}'
+put_file r55 std/sys/pal/win/io_tests.blood 'test "io" {}'
+put_file r55 std/sys/pal/win/paths_tests.blood 'test "pa" {}'
+put_file r55 std/sys/win_process.blood 'fn wp() -> u32 { 1 }'
+put_file r55 std/sys/win_process/run.blood 'fn r() -> u32 { 1 }'
+put_file r55 std/sys/win_process/read_pipe.blood 'fn rp() -> u32 { 1 }'
+put_file r55 std/sys/win_process/drain_race_tests.blood 'test "dr" {}'
+put_file r55 std/sys/win_process/pipes_tests.blood 'test "pi" {}'
+put_file r55 std/sys/win_process/stream_trunc_tests.blood 'test "st" {}'
+put_file r55 std/sys/read_pipe_tests.blood 'test "rp" {}'
+put_file r55 std/sys/process.blood 'fn p() -> u32 { 1 }'
+put_file r55 std/sys/process_tests.blood 'test "p" {}'
+put_file r55 std/sys_host_tests.blood 'test "sh" {}'
+put_file r55 std/json/schema.blood 'fn js() -> u32 { 1 }'
+put_file r55 std/json/schema_tests.blood 'test "js" {}'
+put_file r55 std/json/derive_runtime_tests.blood 'test "dr" {}'
+put_file r55 std/sim/net.blood 'fn sn() -> u32 { 1 }'
+put_file r55 std/sim/net_tests.blood 'test "sn" {}'
+put_file r55 std/sim/net_edge_tests.blood 'test "se" {}'
+put_file r55 std/rt/buf.blood 'fn rb() -> u32 { 1 }'
+put_file r55 std/rt/buf_tests.blood 'test "rb" {}'
+put_file r55 std/rt/io_tests.blood 'test "io" {}'
+put_file r55 compiler/codegen/sites.blood 'fn si() -> u32 { 1 }'
+put_file r55 compiler/llvm/runtime/trap_sites.blood 'fn ts() -> u32 { 1 }'
+put_file r55 compiler/llvm/llvm_traps_tests.blood 'test "tr" {}'
+commit_all r55 base
+
+put_file r55 compiler/eval/consts.blood 'fn c() -> u32 { 2 }'
+commit_all r55 edit-consts
+check_select r55 "compiler/eval/consts.blood selects consts, consts_bake, and consts_nominal_dag tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/eval/consts_bake_tests.blood
+compiler/eval/consts_nominal_dag_tests.blood
+compiler/eval/consts_tests.blood
+EOF
+
+put_file r55 compiler/eval/schema/attrs.blood 'fn a() -> u32 { 2 }'
+commit_all r55 edit-schema-attrs
+check_select r55 "compiler/eval/schema/attrs.blood selects schema_attr_key and schema tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/eval/schema_attr_key_tests.blood
+compiler/eval/schema_tests.blood
+EOF
+
+put_file r55 std/meta.blood 'fn m() -> u32 { 2 }'
+commit_all r55 edit-std-meta
+check_select r55 "std/meta.blood selects std/meta_tests plus eval derive_meta and reflect tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/eval/derive_meta_tests.blood
+compiler/eval/reflect_tests.blood
+std/meta_tests.blood
+EOF
+
+put_file r55 std/meta/builder.blood 'fn b() -> u32 { 2 }'
+commit_all r55 edit-std-meta-builder
+check_select r55 "std/meta/builder.blood selects std/meta_tests and eval interp_host_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/eval/interp_host_tests.blood
+std/meta_tests.blood
+EOF
+
+put_file r55 std/sys/pal/win/host.blood 'fn h() -> u32 { 2 }'
+commit_all r55 edit-win-host
+check_select r55 "std/sys/pal/win/host.blood selects pal/win/host/random_tests" HEAD~1 HEAD 0 <<'EOF'
+std/sys/pal/win/host/random_tests.blood
+EOF
+
+put_file r55 std/sys/pal/win/fs/mutate.blood 'fn mu() -> u32 { 2 }'
+commit_all r55 edit-win-fs-mutate
+check_select r55 "std/sys/pal/win/fs/mutate.blood selects pal/win/io_tests" HEAD~1 HEAD 0 <<'EOF'
+std/sys/pal/win/io_tests.blood
+EOF
+
+put_file r55 std/sys/pal/win/fs/paths.blood 'fn pa() -> u32 { 2 }'
+commit_all r55 edit-win-fs-paths
+check_select r55 "std/sys/pal/win/fs/paths.blood keeps stem match paths_tests plus io_tests" HEAD~1 HEAD 0 <<'EOF'
+std/sys/pal/win/io_tests.blood
+std/sys/pal/win/paths_tests.blood
+EOF
+
+put_file r55 std/sys/pal/win/fs/extra_tests.blood 'test "e2" {}'
+commit_all r55 edit-win-fs-test
+check_select r55 "std/sys/pal/win/fs/extra_tests.blood stays direct-only" HEAD~1 HEAD 0 <<'EOF'
+std/sys/pal/win/fs/extra_tests.blood
+EOF
+
+put_file r55 std/sys/win_process.blood 'fn wp() -> u32 { 2 }'
+commit_all r55 edit-win-process-root
+check_select r55 "std/sys/win_process.blood expands win_process test suites" HEAD~1 HEAD 0 <<'EOF'
+std/sys/win_process/drain_race_tests.blood
+std/sys/win_process/pipes_tests.blood
+std/sys/win_process/stream_trunc_tests.blood
+EOF
+
+put_file r55 std/sys/win_process/run.blood 'fn r() -> u32 { 2 }'
+commit_all r55 edit-win-process-run
+check_select r55 "std/sys/win_process/run.blood expands win_process test suites" HEAD~1 HEAD 0 <<'EOF'
+std/sys/win_process/drain_race_tests.blood
+std/sys/win_process/pipes_tests.blood
+std/sys/win_process/stream_trunc_tests.blood
+EOF
+
+put_file r55 std/sys/win_process/read_pipe.blood 'fn rp() -> u32 { 2 }'
+commit_all r55 edit-win-process-read-pipe
+check_select r55 "std/sys/win_process/read_pipe.blood keeps ancestor std/sys/read_pipe_tests plus win_process suites" HEAD~1 HEAD 0 <<'EOF'
+std/sys/read_pipe_tests.blood
+std/sys/win_process/drain_race_tests.blood
+std/sys/win_process/pipes_tests.blood
+std/sys/win_process/stream_trunc_tests.blood
+EOF
+
+put_file r55 std/sys/win_process/drain_race_tests.blood 'test "dr2" {}'
+commit_all r55 edit-win-process-test
+check_select r55 "std/sys/win_process/drain_race_tests.blood stays direct-only" HEAD~1 HEAD 0 <<'EOF'
+std/sys/win_process/drain_race_tests.blood
+EOF
+
+put_file r55 std/sys/process.blood 'fn p() -> u32 { 2 }'
+commit_all r55 edit-std-sys-process
+check_select r55 "std/sys/process.blood selects process_tests and std/sys_host_tests" HEAD~1 HEAD 0 <<'EOF'
+std/sys/process_tests.blood
+std/sys_host_tests.blood
+EOF
+
+put_file r55 std/json/schema.blood 'fn js() -> u32 { 2 }'
+commit_all r55 edit-std-json-schema
+check_select r55 "std/json/schema.blood selects schema_tests and derive_runtime_tests" HEAD~1 HEAD 0 <<'EOF'
+std/json/derive_runtime_tests.blood
+std/json/schema_tests.blood
+EOF
+
+put_file r55 std/sim/net.blood 'fn sn() -> u32 { 2 }'
+commit_all r55 edit-std-sim-net
+check_select r55 "std/sim/net.blood selects net_tests and net_edge_tests" HEAD~1 HEAD 0 <<'EOF'
+std/sim/net_edge_tests.blood
+std/sim/net_tests.blood
+EOF
+
+put_file r55 std/rt/buf.blood 'fn rb() -> u32 { 2 }'
+commit_all r55 edit-std-rt-buf
+check_select r55 "std/rt/buf.blood selects buf_tests and io_tests" HEAD~1 HEAD 0 <<'EOF'
+std/rt/buf_tests.blood
+std/rt/io_tests.blood
+EOF
+
+put_file r55 compiler/codegen/sites.blood 'fn si() -> u32 { 2 }'
+commit_all r55 edit-codegen-sites
+check_select r55 "compiler/codegen/sites.blood selects std/rt/io_tests" HEAD~1 HEAD 0 <<'EOF'
+std/rt/io_tests.blood
+EOF
+
+put_file r55 compiler/llvm/runtime/trap_sites.blood 'fn ts() -> u32 { 2 }'
+commit_all r55 edit-trap-sites
+check_select r55 "compiler/llvm/runtime/trap_sites.blood selects llvm_traps_tests and std/rt/io_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/llvm/llvm_traps_tests.blood
+std/rt/io_tests.blood
+EOF
+
+# 55. check/syntax/find and bir/cfg/llvm/dev/diag/lint explicit mappings plus compiler/check 2-level folder stem walk.
+init_repo r56
+for _f in   compiler/eval/scalar.blood   compiler/cfg/emit_bir.blood   compiler/check/expr/scalar.blood   compiler/check/expr/collection.blood   compiler/check/expr/for.blood   compiler/check/sig/type_wf.blood   compiler/check/check/flow.blood   compiler/check/contracts/requires.blood   compiler/check/pattern/refutable.blood   compiler/check/provide/assert.blood   compiler/check/types/obligations/finish.blood   compiler/check/call/materialize.blood   compiler/check/types/generic.blood   compiler/check/types/infer.blood   compiler/check/types/traits/evidence.blood   compiler/resolve/pat.blood   compiler/check/pattern.blood   compiler/syntax/parse/control.blood   compiler/find/replace/template.blood   compiler/bir/symbol_id.blood   compiler/llvm/llvm_unit_rt.blood   compiler/cfg/layer_call.blood   compiler/cfg/expand_cfg/splice.blood   compiler/cfg/lower_bir/core.blood   compiler/llvm/variables.blood   compiler/dev/worker.blood   compiler/dev/cases.blood   compiler/lint/types.blood   compiler/drive/lint/fix_plan.blood   compiler/drive/lint/run.blood   compiler/diag/render/human.blood   compiler/diag/render/human_views.blood   compiler/drive/cli/views.blood   compiler/drive/lint/select.blood
+do
+  put_file r56 "$_f" 'fn f() -> u32 { 1 }'
+done
+for _tf in   compiler/eval/interp_scalar_tests.blood   compiler/check/scalar_tests.blood   compiler/check/untyped_lit_hint_tests.blood   compiler/check/untyped_lit_use_tests.blood   compiler/check/array_tests.blood   compiler/check/list_tests.blood   compiler/check/for_tests.blood   compiler/check/sig_tests.blood   compiler/check/default_generic_args_tests.blood   compiler/check/pattern_guard_tests.blood   compiler/check/obligations_tests.blood   compiler/check/aggregate_tests.blood   compiler/check/traits_tests.blood   compiler/check/pattern_bare_tests.blood   compiler/syntax/parse_pat_tests.blood   compiler/syntax/parse_let_mut_tests.blood   compiler/syntax/parse_if_chain_tests.blood   compiler/syntax/parse_while_tests.blood   compiler/syntax/parse_empty_body_tests.blood   compiler/syntax/parse_words_tests.blood   compiler/syntax/parse_repo_tests.blood   compiler/resolve/pat_bare_tests.blood   compiler/find/find_tests.blood   compiler/find/gt_index_tests.blood   compiler/find/replace/extra_tests.blood   compiler/bir/symbol_id_tests.blood   compiler/emit/cache_key_prop_tests.blood   compiler/llvm/llvm_preamble_tests.blood   compiler/llvm/llvm_sanitizer_tests.blood   compiler/llvm/llvm_unit_rt_tests.blood   compiler/cfg/lower_bir_bounds_tests.blood   compiler/cfg/lower_bir/extra_tests.blood   compiler/llvm/llvm_metadata_tests.blood   compiler/dev/channel_tests.blood   compiler/dev/cases_tests.blood   compiler/lint/fixable_tests.blood   compiler/lint/text_push_tests.blood   compiler/drive/cli/eval_dx_tests.blood   compiler/diag/scalpel_tests.blood   compiler/drive/scalpel_tests.blood
+do
+  put_file r56 "$_tf" 'test "t" {}'
+done
+put_file r56 compiler/lint/copy_rules.blood 'fn f() -> u32 { 1 }'
+put_file r56 compiler/lint/copy_rules/borrow_arg.blood 'fn f() -> u32 { 1 }'
+put_file r56 compiler/lint/copy_rules/extra_tests.blood 'test "t" {}'
+commit_all r56 base
+
+_r56_seq=0
+while IFS='|' read -r _src _want; do
+  [ -n "$_src" ] || continue
+  _r56_seq=$((_r56_seq + 1))
+  put_file r56 "$_src" "fn f() -> u32 { $((_r56_seq + 1)) }"
+  commit_all r56 "edit-$_r56_seq"
+  printf '%s\n' "$_want" | tr ' ' '\n' > "$tmp/r56.want"
+  check_select r56 "$_src selects expected suites" HEAD~1 HEAD 0 < "$tmp/r56.want"
+done <<'CASES'
+compiler/eval/scalar.blood|compiler/check/scalar_tests.blood compiler/eval/interp_scalar_tests.blood
+compiler/cfg/emit_bir.blood|compiler/check/scalar_tests.blood
+compiler/check/expr/scalar.blood|compiler/check/scalar_tests.blood compiler/check/untyped_lit_hint_tests.blood compiler/check/untyped_lit_use_tests.blood
+compiler/check/expr/collection.blood|compiler/check/array_tests.blood compiler/check/list_tests.blood
+compiler/check/expr/for.blood|compiler/check/for_tests.blood compiler/check/scalar_tests.blood
+compiler/check/sig/type_wf.blood|compiler/check/default_generic_args_tests.blood compiler/check/sig_tests.blood
+compiler/check/check/flow.blood|compiler/check/pattern_guard_tests.blood
+compiler/check/contracts/requires.blood|compiler/check/pattern_guard_tests.blood
+compiler/check/pattern/refutable.blood|compiler/check/pattern_guard_tests.blood
+compiler/check/provide/assert.blood|compiler/check/pattern_guard_tests.blood
+compiler/check/types/obligations/finish.blood|compiler/check/obligations_tests.blood compiler/check/pattern_guard_tests.blood
+compiler/check/call/materialize.blood|compiler/check/aggregate_tests.blood
+compiler/check/types/generic.blood|compiler/check/aggregate_tests.blood
+compiler/check/types/infer.blood|compiler/check/aggregate_tests.blood
+compiler/check/types/traits/evidence.blood|compiler/check/aggregate_tests.blood compiler/check/traits_tests.blood
+compiler/resolve/pat.blood|compiler/check/pattern_bare_tests.blood compiler/resolve/pat_bare_tests.blood
+compiler/check/pattern.blood|compiler/check/pattern_bare_tests.blood
+compiler/syntax/parse/control.blood|compiler/resolve/pat_bare_tests.blood compiler/syntax/parse_empty_body_tests.blood compiler/syntax/parse_if_chain_tests.blood compiler/syntax/parse_let_mut_tests.blood compiler/syntax/parse_pat_tests.blood compiler/syntax/parse_while_tests.blood compiler/syntax/parse_words_tests.blood
+compiler/find/replace/template.blood|compiler/find/find_tests.blood compiler/find/gt_index_tests.blood
+compiler/find/replace/extra_tests.blood|compiler/find/replace/extra_tests.blood
+compiler/bir/symbol_id.blood|compiler/bir/symbol_id_tests.blood compiler/emit/cache_key_prop_tests.blood compiler/llvm/llvm_preamble_tests.blood
+compiler/llvm/llvm_unit_rt.blood|compiler/llvm/llvm_preamble_tests.blood compiler/llvm/llvm_sanitizer_tests.blood compiler/llvm/llvm_unit_rt_tests.blood
+compiler/cfg/layer_call.blood|compiler/cfg/lower_bir_bounds_tests.blood
+compiler/cfg/expand_cfg/splice.blood|compiler/cfg/lower_bir_bounds_tests.blood
+compiler/cfg/lower_bir.blood|compiler/cfg/lower_bir_bounds_tests.blood
+compiler/cfg/lower_bir/core.blood|compiler/cfg/lower_bir_bounds_tests.blood
+compiler/cfg/lower_bir/extra_tests.blood|compiler/cfg/lower_bir/extra_tests.blood
+compiler/llvm/variables.blood|compiler/llvm/llvm_metadata_tests.blood
+compiler/dev/worker.blood|compiler/dev/cases_tests.blood compiler/dev/channel_tests.blood
+compiler/dev/cases.blood|compiler/dev/cases_tests.blood compiler/dev/channel_tests.blood
+compiler/lint/types.blood|compiler/drive/cli/eval_dx_tests.blood compiler/lint/fixable_tests.blood
+compiler/lint/copy_rules.blood|compiler/drive/cli/eval_dx_tests.blood compiler/lint/fixable_tests.blood
+compiler/lint/copy_rules/borrow_arg.blood|compiler/drive/cli/eval_dx_tests.blood compiler/lint/fixable_tests.blood
+compiler/lint/copy_rules/extra_tests.blood|compiler/lint/copy_rules/extra_tests.blood
+compiler/drive/lint/fix_plan.blood|compiler/lint/fixable_tests.blood
+compiler/drive/lint/run.blood|compiler/lint/fixable_tests.blood
+compiler/diag/render/human.blood|compiler/diag/scalpel_tests.blood
+compiler/diag/render/human_views.blood|compiler/diag/scalpel_tests.blood
+compiler/drive/cli/views.blood|compiler/drive/scalpel_tests.blood
+compiler/drive/lint/select.blood|compiler/lint/text_push_tests.blood
+CASES
+
+# 56. drive/drive_core/emit mappings and remaining direct-owner edges.
+init_repo r57
+for _f in   compiler/drive/cli/rewrite.blood   compiler/drive/cli/rewrite/migration.blood   compiler/drive/lint/graph.blood   compiler/drive/cli/views.blood   compiler/drive/cli.blood   compiler/drive/lint/config.blood   compiler/drive_core/toolchain/clang_config.blood   compiler/drive_core/workspace/locked_cache.blood   compiler/emit/dev/selection.blood   compiler/emit/dev/projection.blood   compiler/emit/cc_digest.blood   compiler/emit/native/probe/paths.blood   compiler/cfg/emit_bir/blocks.blood   compiler/diag/render/highlight.blood
+do
+  put_file r57 "$_f" 'fn f() -> u32 { 1 }'
+done
+for _tf in   compiler/drive/cli/rewrite/hints_tests.blood   compiler/drive/cli/rewrite/release_tests.blood   compiler/drive/rewrite_tests.blood   compiler/drive/lint/dead_tests.blood   compiler/drive/scalpel_tests.blood   compiler/drive/session/prepare_readonly_tests.blood   compiler/drive_core/toolchain/clang_config_tests.blood   compiler/drive_core/toolchain/direct_ld_tests.blood   compiler/drive_core/toolchain/link_toolchain_tests.blood   compiler/drive_core/toolchain/lld_tests.blood   compiler/drive_core/toolchain/win_lld_tests.blood   compiler/drive_core/toolchain/link_exec_tests.blood   compiler/drive_core/workspace/lock_tests.blood   compiler/drive_core/workspace/pkg_manifest_tests.blood   compiler/drive_core/workspace/ws_sibling_tests.blood   compiler/drive/packages/fetch_tests.blood   compiler/drive/packages/cli_tests.blood   compiler/emit/cc/toolcache_tests.blood   compiler/emit/link_proof_tests.blood   compiler/emit/darwin_shim_tests.blood   compiler/emit/dev/index_tests.blood   compiler/emit/dev_incremental_tests.blood   compiler/emit/cache_key_prop_tests.blood   compiler/emit/cc_tests.blood   compiler/drive/build/ref_swap_tests.blood   compiler/drive/build/incremental_diff_tests.blood   compiler/drive/build/product_tests.blood   compiler/cfg/lower_bir_bounds_tests.blood   compiler/diag/scalpel_tests.blood
+do
+  put_file r57 "$_tf" 'test "t" {}'
+done
+put_file r57 compiler/drive_core/workspace/manifest/drop_batches.blood 'fn f() -> u32 { 1 }'
+put_file r57 compiler/drive/cli/rewrite/drop_batches_tests.blood 'test "t" {}'
+put_file r57 compiler/drive_core/terminal_text.blood 'fn f() -> u32 { 1 }'
+put_file r57 compiler/diag/span_tests.blood 'test "t" {}'
+put_file r57 compiler/drive_core/snippet_tests.blood 'test "t" {}'
+put_file r57 compiler/emit/direct/receipt/verify_tests.blood 'test "t" {}'
+commit_all r57 base
+
+_r57_seq=0
+while IFS='|' read -r _src _want; do
+  [ -n "$_src" ] || continue
+  _r57_seq=$((_r57_seq + 1))
+  put_file r57 "$_src" "fn f() -> u32 { $((_r57_seq + 1)) }"
+  commit_all r57 "edit-$_r57_seq"
+  printf '%s\n' "$_want" | tr ' ' '\n' > "$tmp/r57.want"
+  check_select r57 "$_src selects expected suites" HEAD~1 HEAD 0 < "$tmp/r57.want"
+done <<'CASES'
+compiler/drive/cli/rewrite.blood|compiler/drive/cli/rewrite/drop_batches_tests.blood compiler/drive/cli/rewrite/hints_tests.blood compiler/drive/cli/rewrite/release_tests.blood compiler/drive/rewrite_tests.blood
+compiler/drive/cli/rewrite/migration.blood|compiler/drive/cli/rewrite/drop_batches_tests.blood compiler/drive/cli/rewrite/hints_tests.blood compiler/drive/cli/rewrite/release_tests.blood compiler/drive/rewrite_tests.blood
+compiler/drive_core/workspace/manifest/drop_batches.blood|compiler/drive/cli/rewrite/drop_batches_tests.blood
+compiler/drive/cli/rewrite/hints_tests.blood|compiler/drive/cli/rewrite/hints_tests.blood
+compiler/drive/lint/graph.blood|compiler/drive/lint/dead_tests.blood
+compiler/drive/cli/views.blood|compiler/drive/lint/dead_tests.blood compiler/drive/scalpel_tests.blood
+compiler/drive/cli.blood|compiler/drive/lint/dead_tests.blood
+compiler/drive/lint/config.blood|compiler/drive/session/prepare_readonly_tests.blood
+compiler/drive_core/toolchain/clang_config.blood|compiler/drive_core/toolchain/clang_config_tests.blood compiler/drive_core/toolchain/direct_ld_tests.blood compiler/drive_core/toolchain/link_exec_tests.blood compiler/drive_core/toolchain/link_toolchain_tests.blood compiler/drive_core/toolchain/lld_tests.blood compiler/drive_core/toolchain/win_lld_tests.blood compiler/emit/cc/toolcache_tests.blood compiler/emit/darwin_shim_tests.blood compiler/emit/link_proof_tests.blood
+compiler/drive_core/workspace/locked_cache.blood|compiler/drive/packages/cli_tests.blood compiler/drive/packages/fetch_tests.blood compiler/drive_core/workspace/lock_tests.blood compiler/drive_core/workspace/pkg_manifest_tests.blood compiler/drive_core/workspace/ws_sibling_tests.blood
+compiler/drive_core/terminal_text.blood|compiler/diag/scalpel_tests.blood compiler/diag/span_tests.blood compiler/drive_core/snippet_tests.blood compiler/emit/direct/receipt/verify_tests.blood
+compiler/emit/dev/selection.blood|compiler/emit/dev/index_tests.blood compiler/emit/dev_incremental_tests.blood
+compiler/emit/dev/projection.blood|compiler/emit/cache_key_prop_tests.blood compiler/emit/dev/index_tests.blood compiler/emit/dev_incremental_tests.blood
+compiler/emit/cc_digest.blood|compiler/drive/build/incremental_diff_tests.blood compiler/drive/build/ref_swap_tests.blood compiler/emit/cache_key_prop_tests.blood compiler/emit/cc_tests.blood
+compiler/emit/native/probe/paths.blood|compiler/drive/build/product_tests.blood compiler/emit/darwin_shim_tests.blood
+compiler/cfg/emit_bir/blocks.blood|compiler/cfg/lower_bir_bounds_tests.blood
+compiler/diag/render/highlight.blood|compiler/diag/scalpel_tests.blood
+CASES
+
+# 57. Fail-closed live unmapped-test ratchet over the trees owned by compiler-tests
 #     (compiler/, std/, pkg/ui/terminal/) using the real selector and sourced is_test_file()/covered().
 sed -n '/^covered() {/,/^}/p; /^is_test_file() {/,/^}/p' "$script" > "$tmp/r54.fns.sh"
 git -C "$repo" -c core.quotePath=true ls-files > "$tmp/r54.files"
@@ -3922,8 +4380,8 @@ else
     _r54_s=$(awk '/^std\// { n++ } END { print n + 0 }' "$tmp/r54.unmapped")
     _r54_t=$(awk '/^pkg\/ui\/terminal\// { n++ } END { print n + 0 }' "$tmp/r54.unmapped")
     # Ratchet ceilings (lower as more suites gain source mappings; never raise).
-    _r54_max_c=402
-    _r54_max_s=48
+    _r54_max_c=377
+    _r54_max_s=45
     _r54_max_t=3
     if [ "$_r54_c" -le "$_r54_max_c" ] && [ "$_r54_s" -le "$_r54_max_s" ] && [ "$_r54_t" -le "$_r54_max_t" ]; then
       printf 'ok   live unmapped-test ratchet (compiler=%d<=%d std=%d<=%d pkg/ui/terminal=%d<=%d)\n' \
@@ -3940,6 +4398,167 @@ else
     fi
   fi
 fi
+
+# Blobless --host-input-eres mode (runs without git or workspace-manifest.sh, matching CI scope).
+_ere_dir="$tmp/host-eres-isolated"
+mkdir -p "$_ere_dir/tools"
+cp "$script" "$_ere_dir/tools/ci-select-compiler-tests.sh"
+cat > "$_ere_dir/tools/ci-host-test-inputs.tsv" <<'EOF'
+# comment
+compiler/a_tests.blood	any	site/vendor/landing-base/src/highlight.ts,editors/**
+compiler/b_tests.blood	linux	std/**,compiler/**/*.blood
+compiler/c_tests.blood	macos	macos/only.txt
+EOF
+_ere_ok=1
+if ! (cd "$_ere_dir" && "$test_sh" tools/ci-select-compiler-tests.sh --os linux --host-input-eres) > "$_ere_dir/linux.ere" 2>"$_ere_dir/linux.err"; then
+  printf 'FAIL: --os linux --host-input-eres failed: %s\n' "$(cat "$_ere_dir/linux.err")" >&2
+  _ere_ok=0
+fi
+if [ "$_ere_ok" -eq 1 ]; then
+  printf 'site/vendor/landing-base/src/highlight.ts\0' > "$_ere_dir/m1.z"
+  printf 'compiler/sub/foo.blood\0' > "$_ere_dir/m2.z"
+  printf 'macos/only.txt\0' > "$_ere_dir/m3.z"
+  printf 'README.md\0' > "$_ere_dir/m4.z"
+  if ! LC_ALL=C grep -aqzE -f "$_ere_dir/linux.ere" -- "$_ere_dir/m1.z" || \
+     ! LC_ALL=C grep -aqzE -f "$_ere_dir/linux.ere" -- "$_ere_dir/m2.z" || \
+     LC_ALL=C grep -aqzE -f "$_ere_dir/linux.ere" -- "$_ere_dir/m3.z" || \
+     LC_ALL=C grep -aqzE -f "$_ere_dir/linux.ere" -- "$_ere_dir/m4.z"; then
+    printf 'FAIL: --os linux --host-input-eres produced unexpected EREs:\n%s\n' "$(cat "$_ere_dir/linux.ere")" >&2
+    _ere_ok=0
+  fi
+fi
+if [ "$_ere_ok" -eq 1 ]; then
+  cat > "$_ere_dir/bad.tsv" <<'EOF'
+compiler/a_tests.blood	any	./relative/path.ts
+EOF
+  _bad_rc=0
+  (cd "$_ere_dir" && "$test_sh" tools/ci-select-compiler-tests.sh --os linux --host-input-eres "$_ere_dir/bad.tsv") >/dev/null 2>&1 || _bad_rc=$?
+  if [ "$_bad_rc" -ne 2 ]; then
+    printf 'FAIL: --host-input-eres expected exit 2 on bad_relpath, got %s\n' "$_bad_rc" >&2
+    _ere_ok=0
+  fi
+fi
+if [ "$_ere_ok" -eq 1 ]; then
+  printf 'ok   --host-input-eres blobless OS-filtered ERE emission and validation\n'
+  pass=$((pass + 1))
+else
+  fail=$((fail + 1))
+fi
+
+init_repo r_ir_derive
+put_file r_ir_derive compiler/ir/codes.blood 'fn c() -> u32 { 1 }'
+put_file r_ir_derive compiler/ir/diag.blood 'fn d() -> u32 { 1 }'
+put_file r_ir_derive compiler/ir/other.blood 'fn o() -> u32 { 1 }'
+put_file r_ir_derive compiler/derive/ir_tests.blood 'test "ir" {}'
+commit_all r_ir_derive base
+
+put_file r_ir_derive compiler/ir/codes.blood 'fn c() -> u32 { 2 }'
+commit_all r_ir_derive edit-codes
+check_select r_ir_derive "compiler/ir/codes.blood selects derive/ir_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/derive/ir_tests.blood
+EOF
+
+put_file r_ir_derive compiler/ir/diag.blood 'fn d() -> u32 { 2 }'
+commit_all r_ir_derive edit-diag
+check_select r_ir_derive "compiler/ir/diag.blood selects derive/ir_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/derive/ir_tests.blood
+EOF
+
+put_file r_ir_derive compiler/ir/other.blood 'fn o() -> u32 { 2 }'
+commit_all r_ir_derive edit-other
+check_select r_ir_derive "compiler/ir/other.blood selects nothing" HEAD~1 HEAD 0 <<'EOF'
+EOF
+
+init_repo r_own_placement
+put_file r_own_placement compiler/own/types/placement.blood 'fn p() -> u32 { 1 }'
+put_file r_own_placement compiler/own/types/other.blood 'fn o() -> u32 { 1 }'
+put_file r_own_placement compiler/own/own_tests.blood 'test "o" {}'
+put_file r_own_placement compiler/cfg/emit_bir_lendable_tests.blood 'test "l" {}'
+put_file r_own_placement compiler/check/call_tests.blood 'test "c" {}'
+put_file r_own_placement compiler/check/sig_node_tests.blood 'test "s" {}'
+commit_all r_own_placement base
+
+put_file r_own_placement compiler/own/types/placement.blood 'fn p() -> u32 { 2 }'
+commit_all r_own_placement edit-placement
+check_select r_own_placement "compiler/own/types/placement.blood selects own and callers" \
+  HEAD~1 HEAD 0 <<'EOF'
+compiler/cfg/emit_bir_lendable_tests.blood
+compiler/check/call_tests.blood
+compiler/check/sig_node_tests.blood
+compiler/own/own_tests.blood
+EOF
+
+put_file r_own_placement compiler/own/types/other.blood 'fn o() -> u32 { 2 }'
+commit_all r_own_placement edit-other
+check_select r_own_placement "compiler/own/types/other.blood selects only own_tests" \
+  HEAD~1 HEAD 0 <<'EOF'
+compiler/own/own_tests.blood
+EOF
+
+init_repo r_walk_intrinsics
+put_file r_walk_intrinsics compiler/ir/intrinsics.blood 'fn i() -> u32 { 1 }'
+put_file r_walk_intrinsics compiler/ir/intrinsics_tests.blood 'test "i" {}'
+put_file r_walk_intrinsics compiler/cfg/cfg_tests.blood 'test "c" {}'
+put_file r_walk_intrinsics compiler/derive/walk.blood 'fn w() -> u32 { 1 }'
+put_file r_walk_intrinsics compiler/derive/other.blood 'fn o() -> u32 { 1 }'
+put_file r_walk_intrinsics compiler/check/cfg_passes_tests.blood 'test "cp" {}'
+put_file r_walk_intrinsics compiler/drive/cli/eval_dx_tests.blood 'test "ed" {}'
+put_file r_walk_intrinsics compiler/lint/landmines_tests.blood 'test "lm" {}'
+put_file r_walk_intrinsics compiler/lint/lint_tests.blood 'test "lt" {}'
+put_file r_walk_intrinsics compiler/lint/test_quality_tests.blood 'test "tq" {}'
+commit_all r_walk_intrinsics base
+
+put_file r_walk_intrinsics compiler/ir/intrinsics.blood 'fn i() -> u32 { 2 }'
+commit_all r_walk_intrinsics edit-intrinsics
+check_select r_walk_intrinsics "compiler/ir/intrinsics.blood selects cfg and intrinsics tests" \
+  HEAD~1 HEAD 0 <<'EOF'
+compiler/cfg/cfg_tests.blood
+compiler/ir/intrinsics_tests.blood
+EOF
+
+put_file r_walk_intrinsics compiler/derive/walk.blood 'fn w() -> u32 { 2 }'
+commit_all r_walk_intrinsics edit-walk
+check_select r_walk_intrinsics "compiler/derive/walk.blood selects mapped caller tests" \
+  HEAD~1 HEAD 0 <<'EOF'
+compiler/check/cfg_passes_tests.blood
+compiler/drive/cli/eval_dx_tests.blood
+compiler/lint/landmines_tests.blood
+compiler/lint/lint_tests.blood
+compiler/lint/test_quality_tests.blood
+EOF
+
+put_file r_walk_intrinsics compiler/derive/other.blood 'fn o() -> u32 { 2 }'
+commit_all r_walk_intrinsics edit-other
+check_select r_walk_intrinsics "compiler/derive/other.blood selects nothing" HEAD~1 HEAD 0 <<'EOF'
+EOF
+
+init_repo r_cfg_place_overlap
+put_file r_cfg_place_overlap compiler/cfg/place_overlap.blood 'fn p() -> u32 { 1 }'
+put_file r_cfg_place_overlap compiler/cfg/other.blood 'fn o() -> u32 { 1 }'
+put_file r_cfg_place_overlap compiler/cfg/cfg_tests.blood 'test "c" {}'
+put_file r_cfg_place_overlap compiler/lint/perf_rules_tests.blood 'test "pr" {}'
+put_file r_cfg_place_overlap compiler/own/place_overlap_tests.blood 'test "po" {}'
+put_file r_cfg_place_overlap compiler/own/plan_hole_tests.blood 'test "ph" {}'
+put_file r_cfg_place_overlap compiler/own/plan_tests.blood 'test "pl" {}'
+commit_all r_cfg_place_overlap base
+
+put_file r_cfg_place_overlap compiler/cfg/place_overlap.blood 'fn p() -> u32 { 2 }'
+commit_all r_cfg_place_overlap edit-place-overlap
+check_select r_cfg_place_overlap "compiler/cfg/place_overlap.blood selects cfg and caller tests" \
+  HEAD~1 HEAD 0 <<'EOF'
+compiler/cfg/cfg_tests.blood
+compiler/lint/perf_rules_tests.blood
+compiler/own/place_overlap_tests.blood
+compiler/own/plan_hole_tests.blood
+compiler/own/plan_tests.blood
+EOF
+
+put_file r_cfg_place_overlap compiler/cfg/other.blood 'fn o() -> u32 { 2 }'
+commit_all r_cfg_place_overlap edit-other
+check_select r_cfg_place_overlap "compiler/cfg/other.blood selects only cfg_tests" \
+  HEAD~1 HEAD 0 <<'EOF'
+compiler/cfg/cfg_tests.blood
+EOF
 
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

@@ -101,17 +101,14 @@ cp Beat.blood BeatSound.blood Ui.blood "$stage/pkg/preview/"
   cat >pkg/preview/package.blood <<'EOF'
 Package {
     name: "preview"
-    // Required because pkg/audio declares caps: [.Fs] for WAV file I/O; synthesis never touches Fs
-    // and the compiled wasm32 module has zero imports.
-    caps: [.Fs]
+    caps: []
     deps: [
         Dep { name: "ui", source: .Path { path: "../ui" }, allow_ffi: true },
         Dep { name: "ui.web", source: .Path { path: "../ui/web" } },
-        Dep { name: "audio", source: .Path { path: "../audio" }, caps: [.Fs] },
-        Dep { name: "audio.sfx", source: .Path { path: "../audio/sfx" }, caps: [.Fs] },
+        Dep { name: "audio", source: .Path { path: "../audio" } },
+        Dep { name: "audio.sfx", source: .Path { path: "../audio/sfx" } },
     ]
     ffi: Ffi { symbols: ["open_surface", "close_surface", "step_surface", "edit_surface", "read_surface_*", "beat_voice_frames", "render_beat_voice"] }
-    batches: [Batch { name: "preview", include: ["pkg/preview/*.blood"] }]
 }
 EOF
   # Qualify the message type in the generic preview exports. Leave the app intact.
@@ -121,8 +118,8 @@ EOF
     '"pkg/ui/tokens", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan"' \
     '"pkg/ui/web", "pkg/audio", "pkg/audio/sfx", "pkg/preview"' >workspace.blood
   blood load --stage-only .
-  blood --frozen check pkg/preview/Ui.blood pkg/preview/BeatSound.blood pkg/preview/frame.blood
-  blood --frozen build preview --cdylib --target wasm32-unknown-unknown -o beat.wasm
+  blood --read-only-store check pkg/preview/Ui.blood pkg/preview/BeatSound.blood pkg/preview/frame.blood
+  blood --read-only-store build preview --cdylib --target wasm32-unknown-unknown -o beat.wasm
 )
 cp "$stage/beat.wasm" ./wasm-bin/beat-ui.wasm
 ```

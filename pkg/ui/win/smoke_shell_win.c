@@ -52,6 +52,25 @@
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
+#ifndef DWMWA_SYSTEMBACKDROP_TYPE
+#define DWMWA_SYSTEMBACKDROP_TYPE 38
+#endif
+#ifndef DWMSBT_NONE
+#define DWMSBT_NONE 1
+#define DWMSBT_MAINWINDOW 2
+#endif
+#ifndef DWMSBT_TRANSIENTWINDOW
+#define DWMSBT_TRANSIENTWINDOW 3
+#endif
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+#ifndef DWMWCP_DONOTROUND
+#define DWMWCP_DONOTROUND 1
+#endif
+#ifndef DWMWCP_ROUND
+#define DWMWCP_ROUND 2
+#endif
 
 static const GUID TEST_IID_IUnknown =
     { 0x00000000u, 0x0000u, 0x0000u, { 0xC0u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x46u } };
@@ -265,9 +284,10 @@ static VOID CALLBACK open_visible_timer_proc(HWND hw_unused, UINT msg_unused, UI
 // -----------------------------------------------------------------------------
 static bool test_offscreen_shell_and_43_symbols(void) {
     uint64_t caps = blood_ui_capabilities();
-    bool caps_ok = (caps == UI_CAP_WIN_ALL)
+    bool has_glass = (caps & UI_CAP_GLASS) != 0uLL;
+    bool caps_ok = ((caps & ~UI_CAP_GLASS) == UI_CAP_WIN_BASE)
         && ((caps & UI_CAP_TRIS) != 0uLL)
-        && ((caps & UI_CAP_GLASS) == 0uLL)
+        && ((caps & UI_CAP_QUAD_FROST) == 0uLL)
         && ((caps & UI_CAP_HOTKEYS) != 0uLL)
         && ((caps & UI_CAP_EXTERNAL_TEX) != 0uLL)
         && ((caps & UI_CAP_SHADER_RELOAD) != 0uLL)
@@ -344,7 +364,7 @@ static bool test_offscreen_shell_and_43_symbols(void) {
                 memset(&tr, 0, sizeof(tr));
                 tr.rect = (blood_f32x4){ 0.0f, 0.0f, 64.0f, 32.0f };
                 tr.byte_len = 1u;
-                tr.size_milli = (uint16_t)(20u * 16u);
+                tr.size_milli = (uint16_t)(20u * 64u);
                 tr.face = (uint8_t)UI_FACE_USER;
                 tr.rgba[0] = 255u; tr.rgba[1] = 255u; tr.rgba[2] = 255u; tr.rgba[3] = 255u;
                 GlyphInst g_reg[4], g_ital[4];
@@ -379,7 +399,9 @@ static bool test_offscreen_shell_and_43_symbols(void) {
                && (blood_ui_clear_external_texture(host, 1uLL) == 1uLL);
 
     GlassKnobs gk = { .glass_opacity = 0.8f, .frost_opacity = 0.4f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Dark };
-    bool glass_ok = blood_ui_set_glass(host, &gk, 1uLL) == 0uLL;
+    bool glass_ok = (blood_ui_set_glass(host, &gk, 1uLL) == (has_glass ? 1uLL : 0uLL))
+                 && (blood_ui_set_glass(host, NULL, 1uLL) == 0uLL)
+                 && (blood_ui_set_glass(host, &gk, 0uLL) == 0uLL);
     bool lvl_ok = blood_ui_set_window_level(host, UI_WINDOW_LEVEL_FLOATING) == 1uLL;
     bool theme_ok = (blood_ui_set_theme(host, 0uLL) == 1uLL)
                  && (blood_ui_set_theme(host, 1uLL) == 1uLL)
@@ -1136,10 +1158,11 @@ static bool test_clipboard_utf8(void) {
     static const uint8_t title[] = "Blood Clip Owner";
     uint64_t host = blood_ui_open(128uLL, 96uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
     uint64_t orig_len = ui_win_clipboard_get_utf8(host, NULL, 0uLL);
+    uint64_t orig_got = 0uLL;
     uint8_t *orig = NULL;
     if (orig_len > 0uLL && orig_len < 1048576uLL) {
         orig = malloc((size_t)orig_len + 1u);
-        if (orig) (void)ui_win_clipboard_get_utf8(host, orig, orig_len + 1u);
+        if (orig) orig_got = ui_win_clipboard_get_utf8(host, orig, orig_len + 1u);
     }
 
     // UTF-8 with ASCII, Latin accented, CJK, and 4-byte emoji surrogate pair
@@ -1151,7 +1174,7 @@ static bool test_clipboard_utf8(void) {
     bool match = set_ok && (got == (uint64_t)plen) && (memcmp(out, payload, plen) == 0);
 
     if (orig) {
-        (void)ui_win_clipboard_set_utf8(host, orig, orig_len);
+        if (orig_got > 0uLL) (void)ui_win_clipboard_set_utf8(host, orig, orig_got);
         free(orig);
     }
     if (host != 0uLL) (void)blood_ui_close(host);
@@ -1408,6 +1431,13 @@ static bool test_live_hidden_win32_dcomp_and_leaks(void) {
         fprintf(stderr, "smoke_shell_win[win32_dcomp]: warm blood_ui_open failed\n");
         return false;
     }
+    bool has_glass = (blood_ui_capabilities() & UI_CAP_GLASS) != 0uLL;
+    if (has_glass) {
+        GlassKnobs warm_gk = { .glass_opacity = 0.7f, .frost_opacity = 0.3f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Dark };
+        GlassKnobs warm_off = { 0 };
+        (void)blood_ui_set_glass(warm, &warm_gk, 1uLL);
+        (void)blood_ui_set_glass(warm, &warm_off, 1uLL);
+    }
     (void)blood_ui_close(warm);
 
     DWORD h_before = 0u, h_after = 0u;
@@ -1426,7 +1456,10 @@ static bool test_live_hidden_win32_dcomp_and_leaks(void) {
                 && ((dm_win.flags & UI_DISPLAY_TOP_LEFT_ORIGIN) != 0u);
 
     GlassKnobs gk = { .glass_opacity = 0.7f, .frost_opacity = 0.3f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Dark };
-    bool dwm_ok = (blood_ui_set_glass(host, &gk, 1uLL) == 0uLL)
+    GlassKnobs gk_off = { 0 };
+    uint64_t want_glass_rc = has_glass ? 1uLL : 0uLL;
+    bool dwm_ok = (blood_ui_set_glass(host, &gk, 1uLL) == want_glass_rc)
+               && (blood_ui_set_glass(host, &gk_off, 1uLL) == want_glass_rc)
                && (blood_ui_set_screen_share_private(host, 1uLL) == 1uLL)
                && (blood_ui_set_screen_share_private(host, 0uLL) == 1uLL);
 
@@ -1956,6 +1989,15 @@ static bool test_pointer_leave_and_wheel(void) {
     double dpi_scale = dpi >= 48u ? (double)dpi / 96.0 : 1.0;
     HostEvent ev[16];
 
+    UINT sys_lines = 3u;
+    if (!SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0u, &sys_lines, 0u)) sys_lines = 3u;
+    UINT sys_chars = 3u;
+    if (!SystemParametersInfoW(0x006Cu /* SPI_GETWHEELSCROLLCHARS */, 0u, &sys_chars, 0u)) sys_chars = 3u;
+    RECT cr_wh = { 0 };
+    (void)GetClientRect(hw, &cr_wh);
+    uint32_t page_h_pt = (uint32_t)lroundf((float)(cr_wh.bottom - cr_wh.top) / (float)dpi_scale);
+    int32_t exp_dy = (int32_t)llround(ui_win_wheel_delta_pt(WHEEL_DELTA, (uint32_t)sys_lines, page_h_pt) * 16.0);
+
     // 1. WM_MOUSEWHEEL on a fresh untracked window emits EV_MOVE (client coords) before EV_SCROLL.
     drain_smoke_events(h);
     POINT pt = { 64, 96 };
@@ -1964,9 +2006,11 @@ static bool test_pointer_leave_and_wheel(void) {
     uint64_t n_wh = blood_ui_poll(h, 0uLL, ev, 16uLL);
     int32_t exp_x = (int32_t)llround((64.0 / dpi_scale) * 16.0);
     int32_t exp_y = (int32_t)llround((96.0 / dpi_scale) * 16.0);
-    bool wheel_ok = (n_wh >= 2uLL)
+    bool wheel_ok = (n_wh >= 1uLL)
                  && (ev[0].kind == UI_INBOX_EV_MOVE && ev[0].a == exp_x && ev[0].b == exp_y)
-                 && (ev[1].kind == UI_INBOX_EV_SCROLL && ev[1].a == 0 && ev[1].b == 24 * 16);
+                 && (exp_dy == 0
+                     ? (n_wh == 1uLL)
+                     : (n_wh >= 2uLL && ev[1].kind == UI_INBOX_EV_SCROLL && ev[1].a == 0 && ev[1].b == exp_dy));
 
     // 2. WM_MOUSELEAVE emits off-window EV_MOVE(-16, -16) when not captured, skips it during capture.
     drain_smoke_events(h);
@@ -2005,11 +2049,17 @@ static bool test_pointer_leave_and_wheel(void) {
     (void)SendMessageW(hw, WM_MOUSEHWHEEL, MAKEWPARAM(0, WHEEL_DELTA), MAKELPARAM(pt2.x, pt2.y));
     uint64_t n_hw = blood_ui_poll(h, 0uLL, ev, 16uLL);
     double es2 = (double)((float)dpi_scale * 1.25f);
+    RECT cr_hw = { 0 };
+    (void)GetClientRect(hw, &cr_hw);
+    uint32_t page_w_pt = (uint32_t)lroundf((float)(cr_hw.right - cr_hw.left) / (float)es2);
+    int32_t exp_dx = (int32_t)llround(-ui_win_wheel_delta_pt(WHEEL_DELTA, (uint32_t)sys_chars, page_w_pt) * 16.0);
     int32_t exp_x2 = (int32_t)llround((100.0 / es2) * 16.0);
     int32_t exp_y2 = (int32_t)llround((50.0 / es2) * 16.0);
-    bool hwheel_ok = (n_hw >= 2uLL)
+    bool hwheel_ok = (n_hw >= 1uLL)
                   && (ev[0].kind == UI_INBOX_EV_MOVE && ev[0].a == exp_x2 && ev[0].b == exp_y2)
-                  && (ev[1].kind == UI_INBOX_EV_SCROLL && ev[1].a == -24 * 16 && ev[1].b == 0);
+                  && (exp_dx == 0
+                      ? (n_hw == 1uLL)
+                      : (n_hw >= 2uLL && ev[1].kind == UI_INBOX_EV_SCROLL && ev[1].a == exp_dx && ev[1].b == 0));
 
     // 4. Synchronous wheel after WM_MOUSEMOVE updates pointer to the wheel's client coordinates.
     (void)blood_ui_set_ui_scale(h, 1000uLL);
@@ -2021,9 +2071,11 @@ static bool test_pointer_leave_and_wheel(void) {
     uint64_t n_tr = blood_ui_poll(h, 0uLL, ev, 16uLL);
     int32_t wh_x3 = (int32_t)llround((120.0 / dpi_scale) * 16.0);
     int32_t wh_y3 = (int32_t)llround((140.0 / dpi_scale) * 16.0);
-    bool tracked_ok = (n_tr >= 2uLL)
+    bool tracked_ok = (n_tr >= 1uLL)
                    && (ev[0].kind == UI_INBOX_EV_MOVE && ev[0].a == wh_x3 && ev[0].b == wh_y3)
-                   && (ev[1].kind == UI_INBOX_EV_SCROLL && ev[1].b == -24 * 16);
+                   && (exp_dy == 0
+                       ? (n_tr == 1uLL)
+                       : (n_tr >= 2uLL && ev[1].kind == UI_INBOX_EV_SCROLL && ev[1].b == -exp_dy));
 
     (void)blood_ui_close(h);
     WNDCLASSEXW ci;
@@ -2953,7 +3005,720 @@ static bool test_unified_titlebar_and_chrome(void) {
     return ok;
 }
 
+static uint32_t g_pre_open_appear[BLOOD_WIN_APPEARANCE_WORDS];
+static uint32_t g_pre_open_appear_n = 0u;
+
+static WNDPROC g_dpi_prev_wndproc = NULL;
+static RECT    g_dpi_suggested = { 0 };
+
+static LRESULT CALLBACK dpi_relay_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    WNDPROC prev = g_dpi_prev_wndproc;
+    if (!prev) return DefWindowProcW(hwnd, msg, wp, lp);
+    if (msg == (WM_APP + 77u)) {
+        return CallWindowProcW(prev, hwnd, WM_DPICHANGED, wp, (LPARAM)&g_dpi_suggested);
+    }
+    return CallWindowProcW(prev, hwnd, msg, wp, lp);
+}
+
+typedef struct ImeThreadArgs {
+    uint64_t    host;
+    UiImeCursor cur;
+    uint64_t    ret;
+} ImeThreadArgs;
+
+static DWORD WINAPI ime_thread_proc(LPVOID param) {
+    ImeThreadArgs *a = (ImeThreadArgs *)param;
+    a->ret = blood_ui_set_ime_cursor(a->host, &a->cur, 1uLL);
+    return 0u;
+}
+
+static bool check_f11_passthrough(uint64_t h, HWND hw) {
+    if (!h || !hw) return false;
+    drain_smoke_events(h);
+    LONG_PTR st_before = GetWindowLongPtrW(hw, GWL_STYLE);
+    LPARAM f11_dn = (LPARAM)(uintptr_t)((0x57u << 16) | 1u);
+    LPARAM f11_up = (LPARAM)(uintptr_t)(0xC0000001u | (0x57u << 16));
+    (void)SendMessageW(hw, WM_KEYDOWN, (WPARAM)VK_F11, f11_dn);
+    (void)SendMessageW(hw, WM_KEYUP, (WPARAM)VK_F11, f11_up);
+    LONG_PTR st_after = GetWindowLongPtrW(hw, GWL_STYLE);
+    HostEvent ev[16];
+    uint64_t n = blood_ui_poll(h, 0uLL, ev, 16uLL);
+    HostEvent keys[4];
+    uint64_t kn = 0uLL;
+    for (uint64_t i = 0uLL; i < n && kn < 4uLL; i++) {
+        if (ev[i].kind == UI_INBOX_EV_KEY || ev[i].kind == UI_EV_KEY_UP) keys[kn++] = ev[i];
+    }
+    return (st_before == st_after)
+        && (kn == 2uLL)
+        && (keys[0].kind == UI_INBOX_EV_KEY && keys[0].a == UI_KEY_F11 && keys[0].mods == 0u)
+        && (keys[1].kind == UI_EV_KEY_UP && keys[1].a == UI_KEY_F11 && keys[1].mods == 0u);
+}
+
+static bool hwnd_is_above(HWND upper, HWND lower) {
+    HWND cur = GetWindow(upper, GW_HWNDNEXT);
+    for (int i = 0; cur && i < 4096; i++) {
+        if (cur == lower) return true;
+        cur = GetWindow(cur, GW_HWNDNEXT);
+    }
+    return false;
+}
+
+static bool test_shell_polish(void) {
+    BYTE saved_kbd[256] = { 0 };
+    bool had_kbd = GetKeyboardState(saved_kbd) != FALSE;
+    BYTE kbd[256] = { 0 };
+    (void)SetKeyboardState(kbd);
+
+    // 1. Wheel scaling helper (lines/chars, clamp, WHEEL_PAGESCROLL, sub-WHEEL_DELTA) + live sub-notch & Shift+Wheel.
+    bool wheel_ok = (fabs(ui_win_wheel_delta_pt(0, 3u, 200u)) < 1e-9)
+                 && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, 0u, 200u)) < 1e-9)
+                 && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, 1u, 200u) - 8.0) < 1e-9)
+                 && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, 3u, 200u) - 24.0) < 1e-9)
+                 && (fabs(ui_win_wheel_delta_pt(-WHEEL_DELTA, 3u, 200u) + 24.0) < 1e-9)
+                 && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, 6u, 200u) - 48.0) < 1e-9)
+                 && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, 100u, 200u) - 800.0) < 1e-9)
+                 && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, 500u, 200u) - 800.0) < 1e-9)
+                 && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, UINT32_MAX, 200u) - 200.0) < 1e-9)
+                 && (fabs(ui_win_wheel_delta_pt(-WHEEL_DELTA, UINT32_MAX, 200u) + 200.0) < 1e-9)
+                 && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, UINT32_MAX, 0u) - 24.0) < 1e-9)
+                 && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, UINT32_MAX, 30000u) - 16384.0) < 1e-9)
+                 && (fabs(ui_win_wheel_delta_pt(30, 3u, 200u) - 6.0) < 1e-9)
+                 && (fabs(ui_win_wheel_delta_pt(-15, 3u, 200u) + 3.0) < 1e-9)
+                 && (llround(ui_win_wheel_delta_pt(1, 1u, 200u) * 16.0) == 1LL)
+                 && (llround(ui_win_wheel_delta_pt(-1, 1u, 200u) * 16.0) == -1LL);
+
+    static const uint8_t t_pol[] = "Blood Shell Polish";
+    uint64_t h = blood_ui_open(240uLL, 160uLL, t_pol, sizeof(t_pol) - 1u,
+                               UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
+    HWND hw = h ? (HWND)ui_win_hwnd_for_host(h) : NULL;
+    bool wake_ok = false;
+    bool showwin_ok = false;
+    bool ime_off_ok = false;
+    if (h && hw) {
+        UINT sys_lines = 3u;
+        if (!SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0u, &sys_lines, 0u)) sys_lines = 3u;
+        UINT dpi = GetDpiForWindow(hw);
+        float sc = dpi >= 48u ? (float)dpi / 96.0f : 1.0f;
+        RECT cr = { 0 };
+        (void)GetClientRect(hw, &cr);
+        uint32_t ph_pt = (uint32_t)lroundf((float)(cr.bottom - cr.top) / sc);
+        POINT pt = { 20, 20 };
+        (void)ClientToScreen(hw, &pt);
+        HostEvent ev[16];
+        int32_t exp_q = (int32_t)llround(ui_win_wheel_delta_pt(30, (uint32_t)sys_lines, ph_pt) * 16.0);
+        drain_smoke_events(h);
+        (void)SendMessageW(hw, WM_MOUSEWHEEL, MAKEWPARAM(0, 30), MAKELPARAM(pt.x, pt.y));
+        uint64_t nq = blood_ui_poll(h, 0uLL, ev, 16uLL);
+        bool sub_pos = (exp_q == 0) ? (nq == 1uLL)
+                     : (nq >= 2uLL && ev[1].kind == UI_INBOX_EV_SCROLL && ev[1].a == 0 && ev[1].b == exp_q);
+        drain_smoke_events(h);
+        (void)SendMessageW(hw, WM_MOUSEWHEEL, MAKEWPARAM(0, -30), MAKELPARAM(pt.x, pt.y));
+        uint64_t nn = blood_ui_poll(h, 0uLL, ev, 16uLL);
+        bool sub_neg = (exp_q == 0) ? (nn == 1uLL)
+                     : (nn >= 2uLL && ev[1].kind == UI_INBOX_EV_SCROLL && ev[1].a == 0 && ev[1].b == -exp_q);
+        kbd[VK_SHIFT] = 0x80u;
+        kbd[VK_LSHIFT] = 0x80u;
+        (void)SetKeyboardState(kbd);
+        int32_t exp_f = (int32_t)llround(ui_win_wheel_delta_pt(WHEEL_DELTA, (uint32_t)sys_lines, ph_pt) * 16.0);
+        drain_smoke_events(h);
+        (void)SendMessageW(hw, WM_MOUSEWHEEL, MAKEWPARAM(MK_SHIFT, WHEEL_DELTA), MAKELPARAM(pt.x, pt.y));
+        uint64_t ns = blood_ui_poll(h, 0uLL, ev, 16uLL);
+        bool shift_vert = (exp_f == 0) ? (ns == 1uLL)
+                        : (ns >= 2uLL && ev[1].kind == UI_INBOX_EV_SCROLL && ev[1].a == 0
+                           && ev[1].b == exp_f && (ev[1].mods & UI_MOD_SHIFT) != 0u);
+        memset(kbd, 0, sizeof(kbd));
+        (void)SetKeyboardState(kbd);
+        wheel_ok &= sub_pos && sub_neg && shift_vert;
+
+        // 2. WM_SETTINGCHANGE (ImmersiveColorSet) and WM_DWMCOLORIZATIONCOLORCHANGED push EV_TICK + wake.
+        MSG wmsg;
+        drain_smoke_events(h);
+        (void)SendMessageW(hw, WM_SETTINGCHANGE, 0u, (LPARAM)L"Environment");
+        bool env_posted = PeekMessageW(&wmsg, hw, WM_APP + 1u, WM_APP + 1u, PM_NOREMOVE) != 0;
+        uint64_t n_env = blood_ui_poll(h, 0uLL, ev, 16uLL);
+        bool env_tick = false;
+        for (uint64_t i = 0uLL; i < n_env; i++) if (ev[i].kind == UI_INBOX_EV_TICK) env_tick = true;
+
+        drain_smoke_events(h);
+        (void)SendMessageW(hw, WM_SETTINGCHANGE, 0u, (LPARAM)L"ImmersiveColorSet");
+        bool imm_posted = PeekMessageW(&wmsg, hw, WM_APP + 1u, WM_APP + 1u, PM_NOREMOVE) != 0;
+        uint64_t n_imm = blood_ui_poll(h, 0uLL, ev, 16uLL);
+        bool imm_tick = false;
+        for (uint64_t i = 0uLL; i < n_imm; i++) if (ev[i].kind == UI_INBOX_EV_TICK) imm_tick = true;
+
+        drain_smoke_events(h);
+        (void)SendMessageW(hw, WM_DWMCOLORIZATIONCOLORCHANGED, 0xFF4488CCu, TRUE);
+        bool dwm_posted = PeekMessageW(&wmsg, hw, WM_APP + 1u, WM_APP + 1u, PM_NOREMOVE) != 0;
+        uint64_t n_dwm = blood_ui_poll(h, 0uLL, ev, 16uLL);
+        bool dwm_tick = false;
+        for (uint64_t i = 0uLL; i < n_dwm; i++) if (ev[i].kind == UI_INBOX_EV_TICK) dwm_tick = true;
+        wake_ok = !env_posted && !env_tick && imm_posted && imm_tick && dwm_posted && dwm_tick;
+
+        // 3. Off-thread blood_ui_set_ime_cursor preserves active edge for the owner thread.
+        UiImeCursor ic_on = { .x = 8.0f, .y = 8.0f, .w = 2.0f, .h = 16.0f, .active = 1u };
+        UiImeCursor ic_off = { .active = 0u };
+        (void)blood_ui_set_ime_cursor(h, &ic_on, 1uLL);
+        HIMC h_ref = ImmGetContext(hw);
+        bool has_default_himc = (h_ref != NULL);
+        if (h_ref) ImmReleaseContext(hw, h_ref);
+        (void)blood_ui_set_ime_cursor(h, &ic_off, 1uLL);
+
+        ImeThreadArgs ia_on = { .host = h, .cur = ic_on, .ret = 0uLL };
+        HANDLE th_on = CreateThread(NULL, 0u, ime_thread_proc, &ia_on, 0u, NULL);
+        bool th_on_ok = th_on && WaitForSingleObject(th_on, 5000u) == WAIT_OBJECT_0;
+        if (th_on) CloseHandle(th_on);
+        HIMC h_after_off_on = ImmGetContext(hw);
+        if (h_after_off_on) ImmReleaseContext(hw, h_after_off_on);
+        (void)blood_ui_set_ime_cursor(h, &ic_on, 1uLL);
+        HIMC h_after_own_on = ImmGetContext(hw);
+        bool own_on_match = ((h_after_own_on != NULL) == has_default_himc);
+        if (h_after_own_on) ImmReleaseContext(hw, h_after_own_on);
+
+        ImeThreadArgs ia_off = { .host = h, .cur = ic_off, .ret = 0uLL };
+        HANDLE th_off = CreateThread(NULL, 0u, ime_thread_proc, &ia_off, 0u, NULL);
+        bool th_off_ok = th_off && WaitForSingleObject(th_off, 5000u) == WAIT_OBJECT_0;
+        if (th_off) CloseHandle(th_off);
+        HIMC h_after_off_off = ImmGetContext(hw);
+        bool off_off_match = ((h_after_off_off != NULL) == has_default_himc);
+        if (h_after_off_off) ImmReleaseContext(hw, h_after_off_off);
+        (void)blood_ui_set_ime_cursor(h, &ic_off, 1uLL);
+        HIMC h_after_own_off = ImmGetContext(hw);
+        if (h_after_own_off) ImmReleaseContext(hw, h_after_own_off);
+        ime_off_ok = th_on_ok && th_off_ok && (ia_on.ret == 1uLL) && (ia_off.ret == 1uLL)
+                  && (h_after_off_on == NULL) && own_on_match && off_off_match && (h_after_own_off == NULL);
+
+        // 4. WM_SHOWWINDOW (lParam == 0) syncs s->hidden without breaking DWMWA_CLOAK or set_visible.
+        bool h0 = (blood_ui_set_visible(h, 0uLL) == 0uLL);
+        (void)SendMessageW(hw, WM_SHOWWINDOW, TRUE, SW_OTHERUNZOOM);
+        bool ign_nz = (blood_ui_set_visible(h, 0uLL) == 0uLL);
+        (void)ShowWindow(hw, SW_SHOWNOACTIVATE);
+        bool ext_show = (blood_ui_set_visible(h, 0uLL) == 1uLL) && !IsWindowVisible(hw);
+        bool vis_cloak = (blood_ui_set_visible(h, 1uLL) == 1uLL);
+        DWORD c_before = 0u, c_after = 0u;
+        HRESULT hrb = DwmGetWindowAttribute(hw, 14u /* DWMWA_CLOAKED */, &c_before, sizeof(c_before));
+        (void)ShowWindow(hw, SW_HIDE);
+        bool ext_hide = (blood_ui_set_visible(h, 0uLL) == 0uLL);
+        QuadInst q = make_quad(0.0f, 0.0f, 240.0f, 160.0f, 40u, 80u, 120u);
+        (void)blood_ui_present_frame(
+            h, &q, 1uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL,
+            NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, 2uLL, 0uLL
+        );
+        bool vis_after = (blood_ui_set_visible(h, 1uLL) == 1uLL) && (IsWindowVisible(hw) != FALSE);
+        HRESULT hra = DwmGetWindowAttribute(hw, 14u /* DWMWA_CLOAKED */, &c_after, sizeof(c_after));
+        bool cloak_ok = FAILED(hrb) || FAILED(hra) || (c_before != 0u && c_after == 0u);
+        (void)blood_ui_set_visible(h, 0uLL);
+        showwin_ok = h0 && ign_nz && ext_show && vis_cloak && ext_hide && vis_after && cloak_ok;
+    } else {
+        wheel_ok = false;
+    }
+    if (h) (void)blood_ui_close(h);
+
+    // 5. WM_DPICHANGED invokes tl_win_live_fn (dropping stale EV_RESIZE) and defers re-entrant close.
+    bool dpi_live_ok = false;
+    {
+        uint64_t dh = blood_ui_open(320uLL, 200uLL, t_pol, sizeof(t_pol) - 1u,
+                                    UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
+        HWND dhw = dh ? (HWND)ui_win_hwnd_for_host(dh) : NULL;
+        if (dh && dhw) {
+            UINT cur_dpi = GetDpiForWindow(dhw);
+            UINT new_dpi = (cur_dpi == 192u) ? 144u : 192u;
+            (void)GetWindowRect(dhw, &g_dpi_suggested);
+            g_dpi_prev_wndproc = (WNDPROC)SetWindowLongPtrW(dhw, GWLP_WNDPROC, (LONG_PTR)dpi_relay_wndproc);
+            (void)blood_ui_post_event(dh, 2uLL, 0uLL, 111LL * 16LL, 222LL * 16LL);
+            (void)PostMessageW(dhw, WM_APP + 77u, MAKEWPARAM(new_dpi, new_dpi), 0);
+            WmSizeProbe sp = { 0 };
+            sp.reentry_ok = true;
+            HostEvent evs[4];
+            uint64_t rem = blood_ui_poll_live(dh, 0uLL, evs, 4uLL, live_cb_wm_size, (uint64_t)(uintptr_t)&sp);
+            bool stale_dropped = (blood_ui_poll(dh, 0uLL, evs, 4uLL) == 0uLL);
+            RECT dcr = { 0 };
+            (void)GetClientRect(dhw, &dcr);
+            float new_sc = (float)new_dpi / 96.0f;
+            int32_t exp_a = (int32_t)((uint32_t)lroundf((float)(dcr.right - dcr.left) / new_sc) * 16u);
+            int32_t exp_b = (int32_t)((uint32_t)lroundf((float)(dcr.bottom - dcr.top) / new_sc) * 16u);
+            bool live_ok = (sp.calls == 1uLL && sp.target == dh && sp.toggle_blocked && sp.reentry_ok
+                         && rem == 0uLL && stale_dropped && sp.last_a == exp_a && sp.last_b == exp_b);
+
+            UINT close_dpi = (new_dpi == 192u) ? 144u : 192u;
+            (void)PostMessageW(dhw, WM_APP + 77u, MAKEWPARAM(close_dpi, close_dpi), 0);
+            WmSizeProbe sp2 = { 0 };
+            sp2.reentry_ok = true;
+            sp2.close_target = true;
+            sp2.send_second_wm_close = true;
+            sp2.watched_hwnd = dhw;
+            uint64_t rem2 = blood_ui_poll_live(dh, 0uLL, evs, 4uLL, live_cb_wm_size, (uint64_t)(uintptr_t)&sp2);
+            bool gone = !IsWindow(dhw) && (ui_win_hwnd_for_host(dh) == NULL);
+            if (IsWindow(dhw) && g_dpi_prev_wndproc) {
+                (void)SetWindowLongPtrW(dhw, GWLP_WNDPROC, (LONG_PTR)g_dpi_prev_wndproc);
+            }
+            g_dpi_prev_wndproc = NULL;
+            dpi_live_ok = live_ok && (sp2.calls == 1uLL && sp2.target == dh && sp2.toggle_blocked
+                       && sp2.reentry_ok && sp2.second_close_consumed && sp2.closed_still_window
+                       && rem2 == 0uLL && gone);
+        }
+        if (dh) (void)blood_ui_close(dh);
+    }
+
+    // 6. VK_F11 bypass on panel, overlay, no_key, non-resizable, and BLOOD_WIN_TITLEBAR_NO_F11.
+    bool f11_ok = false;
+    {
+        uint64_t fp = blood_ui_open(160uLL, 100uLL, t_pol, sizeof(t_pol) - 1u,
+                                    UI_WINDOW_FLOATING_PANEL | UI_WINDOW_START_HIDDEN);
+        uint64_t fo = blood_ui_open(160uLL, 100uLL, t_pol, sizeof(t_pol) - 1u,
+                                    UI_WINDOW_OVERLAY_HUD | UI_WINDOW_START_HIDDEN);
+        uint64_t fn = blood_ui_open(160uLL, 100uLL, t_pol, sizeof(t_pol) - 1u,
+                                    UI_WINDOW_STANDARD | UI_WINDOW_NO_KEY | UI_WINDOW_START_HIDDEN);
+        uint64_t fx = blood_ui_open(200uLL, 120uLL, t_pol, sizeof(t_pol) - 1u,
+                                    UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
+        uint64_t fu = blood_ui_open(320uLL, 200uLL, t_pol, sizeof(t_pol) - 1u,
+                                    UI_WINDOW_STANDARD | UI_WINDOW_UNIFIED_TOOLBAR | UI_WINDOW_START_HIDDEN);
+        HWND hfx = fx ? (HWND)ui_win_hwnd_for_host(fx) : NULL;
+        HWND hfu = fu ? (HWND)ui_win_hwnd_for_host(fu) : NULL;
+        if (hfx) {
+            LONG_PTR st = GetWindowLongPtrW(hfx, GWL_STYLE);
+            (void)SetWindowLongPtrW(hfx, GWL_STYLE, st & ~(LONG_PTR)WS_THICKFRAME);
+        }
+        bool opt_set = hfu && (blood_win_set_titlebar((void *)hfu, 36.0f, BLOOD_WIN_TITLEBAR_NO_F11, NULL, 0u) == 1u);
+        bool pass_all = check_f11_passthrough(fp, fp ? (HWND)ui_win_hwnd_for_host(fp) : NULL)
+                     && check_f11_passthrough(fo, fo ? (HWND)ui_win_hwnd_for_host(fo) : NULL)
+                     && check_f11_passthrough(fn, fn ? (HWND)ui_win_hwnd_for_host(fn) : NULL)
+                     && check_f11_passthrough(fx, hfx)
+                     && opt_set && check_f11_passthrough(fu, hfu);
+        bool opt_clr = false;
+        if (hfu && blood_win_set_titlebar((void *)hfu, 36.0f, 0u, NULL, 0u) == 1u) {
+            (void)SendMessageW(hfu, WM_KEYDOWN, (WPARAM)VK_F11, 0);
+            LONG_PTR st_on = GetWindowLongPtrW(hfu, GWL_STYLE);
+            (void)SendMessageW(hfu, WM_KEYDOWN, (WPARAM)VK_F11, 0);
+            LONG_PTR st_off = GetWindowLongPtrW(hfu, GWL_STYLE);
+            opt_clr = (((DWORD)st_on & WS_OVERLAPPEDWINDOW) == 0u)
+                   && (((DWORD)st_off & WS_OVERLAPPEDWINDOW) != 0u);
+        }
+        f11_ok = pass_all && opt_clr;
+        if (fu) (void)blood_ui_close(fu);
+        if (fx) (void)blood_ui_close(fx);
+        if (fn) (void)blood_ui_close(fn);
+        if (fo) (void)blood_ui_close(fo);
+        if (fp) (void)blood_ui_close(fp);
+    }
+
+    // 7. blood_win_system_appearance bounds, pre-open lazy init, and live OS agreement.
+    bool appear_ok = false;
+    {
+        const uint32_t sentinel = 0xDEADBEEFu;
+        const uint32_t known_mask = BLOOD_WIN_APPEARANCE_APPS_LIGHT
+                                  | BLOOD_WIN_APPEARANCE_SYSTEM_LIGHT
+                                  | BLOOD_WIN_APPEARANCE_TRANSPARENCY
+                                  | BLOOD_WIN_APPEARANCE_HIGH_CONTRAST
+                                  | BLOOD_WIN_APPEARANCE_REDUCE_MOTION
+                                  | BLOOD_WIN_APPEARANCE_HAS_ACCENT
+                                  | BLOOD_WIN_APPEARANCE_HAS_PALETTE;
+        uint32_t buf[16];
+        for (size_t i = 0u; i < 16u; i++) buf[i] = sentinel;
+        bool b_null = (blood_win_system_appearance(NULL, 10u) == 0u)
+                   && (blood_win_system_appearance(buf, 0u) == 0u)
+                   && (buf[0] == sentinel);
+        bool b_1 = (blood_win_system_appearance(buf, 1u) == 1u) && (buf[1] == sentinel);
+        bool b_2 = (blood_win_system_appearance(buf, 2u) == 2u) && (buf[2] == sentinel);
+        bool b_full = (blood_win_system_appearance(buf, 16u) == BLOOD_WIN_APPEARANCE_WORDS)
+                   && (buf[BLOOD_WIN_APPEARANCE_WORDS] == sentinel)
+                   && ((buf[0] & ~known_mask) == 0u);
+        bool b_pre = (g_pre_open_appear_n == BLOOD_WIN_APPEARANCE_WORDS)
+                  && (memcmp(g_pre_open_appear, buf, sizeof(g_pre_open_appear)) == 0);
+
+        HIGHCONTRASTW hc = { 0 };
+        hc.cbSize = (UINT)sizeof(hc);
+        bool exp_hc = SystemParametersInfoW(SPI_GETHIGHCONTRAST, (UINT)sizeof(hc), &hc, 0u)
+                   && ((hc.dwFlags & HCF_HIGHCONTRASTON) != 0u);
+        BOOL anim = TRUE;
+        bool exp_rm = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0u, &anim, 0u) && !anim;
+        bool spi_ok = (((buf[0] & BLOOD_WIN_APPEARANCE_HIGH_CONTRAST) != 0u) == exp_hc)
+                   && (((buf[0] & BLOOD_WIN_APPEARANCE_REDUCE_MOTION) != 0u) == exp_rm);
+
+        bool reg_ok = true;
+        typedef LSTATUS (WINAPI *PFN_RegGet)(HKEY, LPCWSTR, LPCWSTR, DWORD, LPDWORD, PVOID, LPDWORD);
+        HMODULE adv = GetModuleHandleW(L"advapi32.dll");
+        PFN_RegGet rg = adv ? (PFN_RegGet)(void *)GetProcAddress(adv, "RegGetValueW") : NULL;
+        if (rg) {
+            DWORD acc = 0u, sz = (DWORD)sizeof(acc);
+            bool has_acc = rg(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM",
+                              L"AccentColor", 0x10u, NULL, &acc, &sz) == ERROR_SUCCESS;
+            reg_ok &= (((buf[0] & BLOOD_WIN_APPEARANCE_HAS_ACCENT) != 0u) == has_acc)
+                   && (buf[1] == (has_acc ? (uint32_t)acc : 0u));
+            uint8_t pal[32] = { 0 };
+            DWORD psz = (DWORD)sizeof(pal);
+            bool has_pal = rg(HKEY_CURRENT_USER,
+                              L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent",
+                              L"AccentPalette", 0x08u, NULL, pal, &psz) == ERROR_SUCCESS && psz == 32u;
+            reg_ok &= (((buf[0] & BLOOD_WIN_APPEARANCE_HAS_PALETTE) != 0u) == has_pal);
+            for (uint32_t i = 0u; i < 8u; i++) {
+                uint32_t want = has_pal
+                    ? ((uint32_t)pal[i * 4u] | ((uint32_t)pal[i * 4u + 1u] << 8)
+                       | ((uint32_t)pal[i * 4u + 2u] << 16) | ((uint32_t)pal[i * 4u + 3u] << 24))
+                    : 0u;
+                reg_ok &= (buf[2u + i] == want);
+            }
+        }
+        appear_ok = b_null && b_1 && b_2 && b_full && b_pre && spi_ok && reg_ok;
+    }
+
+    // 8. Non-activating FloatingPanel re-asserts HWND_TOPMOST on set_visible(1) only while topmost.
+    bool panel_top_ok = false;
+    {
+        uint64_t p1 = blood_ui_open(120uLL, 60uLL, t_pol, sizeof(t_pol) - 1u,
+                                    UI_WINDOW_FLOATING_PANEL | UI_WINDOW_START_HIDDEN);
+        uint64_t p2 = blood_ui_open(120uLL, 60uLL, t_pol, sizeof(t_pol) - 1u,
+                                    UI_WINDOW_FLOATING_PANEL | UI_WINDOW_START_HIDDEN);
+        HWND hw1 = p1 ? (HWND)ui_win_hwnd_for_host(p1) : NULL;
+        HWND hw2 = p2 ? (HWND)ui_win_hwnd_for_host(p2) : NULL;
+        if (p1 && p2 && hw1 && hw2) {
+            (void)blood_ui_set_visible(p1, 1uLL);
+            (void)blood_ui_set_visible(p2, 1uLL);
+            bool p2_first = hwnd_is_above(hw2, hw1);
+            (void)blood_ui_set_visible(p1, 1uLL);
+            bool p1_raised = hwnd_is_above(hw1, hw2)
+                          && ((GetWindowLongPtrW(hw1, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
+            (void)blood_ui_set_window_level(p1, UI_WINDOW_LEVEL_NORMAL);
+            (void)blood_ui_set_visible(p1, 1uLL);
+            bool stays_normal = ((GetWindowLongPtrW(hw1, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0);
+            panel_top_ok = p2_first && p1_raised && stays_normal;
+        }
+        if (p2) (void)blood_ui_close(p2);
+        if (p1) (void)blood_ui_close(p1);
+    }
+
+    if (had_kbd) (void)SetKeyboardState(saved_kbd);
+    bool ok = wheel_ok && dpi_live_ok && showwin_ok && f11_ok && appear_ok && wake_ok && ime_off_ok && panel_top_ok;
+    printf("smoke_shell_win[polish]: wheel=%d dpi_live=%d showwin=%d f11=%d appear=%d wake=%d ime_off=%d panel_top=%d -> %s\n",
+           wheel_ok, dpi_live_ok, showwin_ok, f11_ok, appear_ok, wake_ok, ime_off_ok, panel_top_ok,
+           ok ? "ok" : "FAILED");
+    return ok;
+}
+
+static bool test_open_title_255(void) {
+    uint8_t title[UI_WIN_TITLE_CAP - 1];
+    wchar_t want[UI_WIN_TITLE_CAP];
+    for (size_t i = 0u; i < sizeof(title); i++) {
+        title[i] = (uint8_t)('A' + (i % 26u));
+        want[i] = (wchar_t)title[i];
+    }
+    want[UI_WIN_TITLE_CAP - 1] = L'\0';
+    uint64_t h = blood_ui_open(
+        160uLL, 100uLL, title, (uint64_t)sizeof(title),
+        UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN
+    );
+    HWND hw = h ? (HWND)ui_win_hwnd_for_host(h) : NULL;
+    wchar_t got[UI_WIN_TITLE_CAP + 4] = { 0 };
+    bool ok = hw && GetWindowTextW(hw, got, (int)(sizeof(got) / sizeof(got[0]))) == UI_WIN_TITLE_CAP - 1
+           && wcscmp(got, want) == 0;
+    if (h) (void)blood_ui_close(h);
+    printf("smoke_shell_win[title255]: ok=%d -> %s\n", ok, ok ? "ok" : "FAILED");
+    return ok;
+}
+
+#ifdef UI_WIN_TEST
+void ui_win_test_set_backdrop_override(int mode);
+void ui_win_test_force_no_dcomp(bool enable);
+void ui_win_test_fail_next_extend_frame(bool enable);
+#endif
+
+typedef struct GlassThreadArgs {
+    uint64_t   host;
+    GlassKnobs knobs;
+    uint64_t   ret;
+    DWORD      err;
+} GlassThreadArgs;
+
+static DWORD WINAPI glass_offthread_proc(LPVOID param) {
+    GlassThreadArgs *a = (GlassThreadArgs *)param;
+    SetLastError(0u);
+    a->ret = blood_ui_set_glass(a->host, &a->knobs, 1uLL);
+    a->err = GetLastError();
+    return 0u;
+}
+
+static bool run_glass_offthread(GlassThreadArgs *a, const char *label) {
+    if (!a->host) return false;
+    HANDLE th = CreateThread(NULL, 0u, glass_offthread_proc, a, 0u, NULL);
+    if (!th) return false;
+    if (WaitForSingleObject(th, 5000u) != WAIT_OBJECT_0) {
+        fprintf(stderr, "smoke_shell_win: %s worker did not finish\n", label);
+        fflush(stderr);
+        _Exit(2);
+    }
+    (void)CloseHandle(th);
+    return true;
+}
+
+static bool dwm_dark_is(HWND hw, bool want_dark) {
+    BOOL v = want_dark ? FALSE : TRUE;
+    return SUCCEEDED(DwmGetWindowAttribute(hw, DWMWA_USE_IMMERSIVE_DARK_MODE, &v, sizeof(v)))
+        && ((v != FALSE) == want_dark);
+}
+
+static bool dwm_backdrop_is(HWND hw, int want_bd) {
+    int v = -99;
+    return SUCCEEDED(DwmGetWindowAttribute(hw, DWMWA_SYSTEMBACKDROP_TYPE, &v, sizeof(v)))
+        && (v == want_bd);
+}
+
+static bool test_dcomp_glass_and_theme(void) {
+    uint64_t caps = blood_ui_capabilities();
+    bool has_glass = (caps & UI_CAP_GLASS) != 0uLL;
+    bool probe_supported = false;
+    {
+        BOOL comp = FALSE;
+        if (SUCCEEDED(DwmIsCompositionEnabled(&comp)) && comp) {
+            HWND probe = CreateWindowExW(0u, L"STATIC", L"", WS_POPUP, 0, 0, 1, 1, NULL, NULL, NULL, NULL);
+            if (probe) {
+                int bd = DWMSBT_TRANSIENTWINDOW;
+                probe_supported = SUCCEEDED(DwmSetWindowAttribute(probe, DWMWA_SYSTEMBACKDROP_TYPE, &bd, sizeof(bd)));
+                DestroyWindow(probe);
+            }
+        }
+    }
+    bool probe_ok = (has_glass == probe_supported) && ((caps & UI_CAP_QUAD_FROST) == 0uLL);
+
+    static const uint8_t title[] = "Blood Glass Smoke";
+    uint64_t h = blood_ui_open(240uLL, 160uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
+    HWND hw = h != 0uLL ? (HWND)ui_win_hwnd_for_host(h) : NULL;
+    if (h == 0uLL || !hw) {
+        if (h != 0uLL) (void)blood_ui_close(h);
+        printf("smoke_shell_win[glass]: open=0 -> FAILED\n");
+        return false;
+    }
+
+    GlassKnobs off_light = { .glass_opacity = 0.0f, .frost_opacity = 0.0f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Light };
+    GlassKnobs off_dark = { .glass_opacity = 0.0f, .frost_opacity = 0.0f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Dark };
+    GlassKnobs edge_off = { .glass_opacity = 0.002f, .frost_opacity = 0.002f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Light };
+    GlassKnobs nan_off = { .glass_opacity = NAN, .frost_opacity = -INFINITY, .style = GlassStyle_Regular, .appearance = GlassAppearance_Light };
+    GlassKnobs inf_on = { .glass_opacity = INFINITY, .frost_opacity = 0.0f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Dark };
+    GlassKnobs dark_glass = { .glass_opacity = 1.0f, .frost_opacity = 0.0f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Dark };
+    GlassKnobs light_glass = { .glass_opacity = 0.8f, .frost_opacity = 0.0f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Light };
+    GlassKnobs frost_only = { .glass_opacity = 0.0f, .frost_opacity = 0.5f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Dark };
+
+    bool args_ok = (blood_ui_set_glass(0uLL, &dark_glass, 1uLL) == 0uLL)
+                && (blood_ui_set_glass(h, NULL, 1uLL) == 0uLL)
+                && (blood_ui_set_glass(h, &dark_glass, 0uLL) == 0uLL);
+
+    // Windowed set_glass off the owning UI thread fails with ERROR_ACCESS_DENIED; headless stays thread-agile.
+    GlassThreadArgs gta = { .host = h, .knobs = light_glass, .ret = 99uLL, .err = 0u };
+    bool gth_done = run_glass_offthread(&gta, "off-thread set_glass");
+    uint64_t hl_ot = blood_ui_open(64uLL, 64uLL, title, sizeof(title) - 1u,
+                                   UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+    GlassThreadArgs hta = { .host = hl_ot, .knobs = dark_glass, .ret = 99uLL, .err = 0u };
+    bool hth_done = run_glass_offthread(&hta, "headless off-thread set_glass");
+    if (hl_ot) (void)blood_ui_close(hl_ot);
+    bool off_thread_ok = gth_done && (gta.ret == 0uLL) && (gta.err == (DWORD)ERROR_ACCESS_DENIED)
+                      && (!has_glass || (dwm_backdrop_is(hw, DWMSBT_MAINWINDOW) && dwm_dark_is(hw, true)))
+                      && hth_done && (hta.ret == (has_glass ? 1uLL : 0uLL));
+
+    bool dcomp_ok = true;
+    bool corner_ok = true;
+    bool corner_skipped = !has_glass;
+    bool theme_ok = true;
+    bool noop_ok = true;
+    bool overlay_ok = true;
+    bool panel_ok = true;
+    if (has_glass) {
+        // Off / threshold / non-finite on a fresh dark window leaves DWM dark + DWMSBT_MAINWINDOW.
+        dcomp_ok = (blood_ui_set_glass(h, &off_light, 1uLL) == 1uLL)
+                && (blood_ui_set_glass(h, &edge_off, 1uLL) == 1uLL)
+                && (blood_ui_set_glass(h, &nan_off, 1uLL) == 1uLL)
+                && dwm_dark_is(hw, true)
+                && dwm_backdrop_is(hw, DWMSBT_MAINWINDOW);
+
+        // GlassKnobs.glass (frost_opacity == 0) enables DWMSBT_TRANSIENTWINDOW and overrides theme.
+        theme_ok = (blood_ui_set_theme(h, 1uLL) == 1uLL)
+                && dwm_dark_is(hw, false)
+                && (blood_ui_set_glass(h, &dark_glass, 1uLL) == 1uLL)
+                && dwm_backdrop_is(hw, DWMSBT_TRANSIENTWINDOW)
+                && dwm_dark_is(hw, true);
+
+        // set_theme while glass is active updates DWM immediately and survives WM_SETTINGCHANGE.
+        theme_ok = theme_ok
+                && (blood_ui_set_theme(h, 1uLL) == 1uLL)
+                && dwm_dark_is(hw, false);
+        (void)SendMessageW(hw, WM_SETTINGCHANGE, 0u, (LPARAM)L"ImmersiveColorSet");
+        theme_ok = theme_ok
+                && dwm_dark_is(hw, false)
+                && dwm_backdrop_is(hw, DWMSBT_TRANSIENTWINDOW);
+
+        // Redundant set_glass with matching (wants_glass, glass_dark) skips re-applying DWM attrs.
+        int sentinel_bd = DWMSBT_MAINWINDOW;
+        noop_ok = SUCCEEDED(DwmSetWindowAttribute(hw, DWMWA_SYSTEMBACKDROP_TYPE, &sentinel_bd, sizeof(sentinel_bd)))
+               && (blood_ui_set_glass(h, &light_glass, 1uLL) == 1uLL)
+               && dwm_backdrop_is(hw, DWMSBT_MAINWINDOW);
+
+        // Dark theme + light glass override -> off restores window's own dark theme + MAINWINDOW.
+        theme_ok = theme_ok
+                && (blood_ui_set_theme(h, 0uLL) == 1uLL)
+                && dwm_dark_is(hw, true)
+                && (blood_ui_set_glass(h, &light_glass, 1uLL) == 1uLL)
+                && dwm_backdrop_is(hw, DWMSBT_TRANSIENTWINDOW)
+                && dwm_dark_is(hw, false)
+                && (blood_ui_set_glass(h, &off_light, 1uLL) == 1uLL)
+                && dwm_backdrop_is(hw, DWMSBT_MAINWINDOW)
+                && dwm_dark_is(hw, true);
+
+        // Light theme + frost-only dark glass -> off (with Dark appearance) restores light theme.
+        theme_ok = theme_ok
+                && (blood_ui_set_theme(h, 1uLL) == 1uLL)
+                && (blood_ui_set_glass(h, &frost_only, 1uLL) == 1uLL)
+                && dwm_backdrop_is(hw, DWMSBT_TRANSIENTWINDOW)
+                && dwm_dark_is(hw, true)
+                && (blood_ui_set_glass(h, &off_dark, 1uLL) == 1uLL)
+                && dwm_backdrop_is(hw, DWMSBT_MAINWINDOW)
+                && dwm_dark_is(hw, false);
+
+        // Overlay HUD rejects glass activation without mutating DWM state; off stays a no-op.
+        uint64_t ov = blood_ui_open(160uLL, 80uLL, title, sizeof(title) - 1u, UI_WINDOW_OVERLAY_HUD | UI_WINDOW_START_HIDDEN);
+        HWND ov_hw = ov != 0uLL ? (HWND)ui_win_hwnd_for_host(ov) : NULL;
+        overlay_ok = (ov != 0uLL && ov_hw != NULL)
+                  && (blood_ui_set_glass(ov, &light_glass, 1uLL) == 0uLL)
+                  && dwm_backdrop_is(ov_hw, DWMSBT_NONE)
+                  && dwm_dark_is(ov_hw, true)
+                  && (blood_ui_set_glass(ov, &off_light, 1uLL) == 1uLL);
+        if (ov != 0uLL) (void)blood_ui_close(ov);
+        uint64_t ov_hl = blood_ui_open(64uLL, 64uLL, title, sizeof(title) - 1u,
+                                       UI_WINDOW_OVERLAY_HUD | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+        overlay_ok = overlay_ok
+                  && (ov_hl != 0uLL)
+                  && (blood_ui_set_glass(ov_hl, &light_glass, 1uLL) == 0uLL)
+                  && (blood_ui_set_glass(ov_hl, &off_light, 1uLL) == 1uLL);
+        if (ov_hl != 0uLL) (void)blood_ui_close(ov_hl);
+
+        // Non-overlay floating panel (WS_POPUP + DComp) starts at DWMSBT_NONE, accepts glass, and restores DWMSBT_NONE.
+        uint64_t fp = blood_ui_open(160uLL, 80uLL, title, sizeof(title) - 1u, UI_WINDOW_FLOATING_PANEL | UI_WINDOW_START_HIDDEN);
+        HWND fp_hw = fp != 0uLL ? (HWND)ui_win_hwnd_for_host(fp) : NULL;
+        panel_ok = (fp != 0uLL && fp_hw != NULL)
+                && dwm_backdrop_is(fp_hw, DWMSBT_NONE)
+                && (blood_ui_set_glass(fp, &dark_glass, 1uLL) == 1uLL)
+                && dwm_backdrop_is(fp_hw, DWMSBT_TRANSIENTWINDOW)
+                && (blood_ui_set_glass(fp, &off_dark, 1uLL) == 1uLL)
+                && dwm_backdrop_is(fp_hw, DWMSBT_NONE);
+        if (fp != 0uLL) (void)blood_ui_close(fp);
+
+        // Unified-toolbar standard window accepts glass, overrides/restores DWM dark mode, and restores MAINWINDOW.
+        uint64_t ut = blood_ui_open(240uLL, 160uLL, title, sizeof(title) - 1u,
+                                    UI_WINDOW_STANDARD | UI_WINDOW_UNIFIED_TOOLBAR | UI_WINDOW_START_HIDDEN);
+        HWND ut_hw = ut != 0uLL ? (HWND)ui_win_hwnd_for_host(ut) : NULL;
+        dcomp_ok = dcomp_ok
+                && (ut != 0uLL && ut_hw != NULL)
+                && (blood_ui_set_glass(ut, &light_glass, 1uLL) == 1uLL)
+                && dwm_backdrop_is(ut_hw, DWMSBT_TRANSIENTWINDOW)
+                && dwm_dark_is(ut_hw, false)
+                && (blood_ui_set_glass(ut, &off_light, 1uLL) == 1uLL)
+                && dwm_backdrop_is(ut_hw, DWMSBT_MAINWINDOW)
+                && dwm_dark_is(ut_hw, true);
+        if (ut != 0uLL) (void)blood_ui_close(ut);
+
+        // +INFINITY matches macOS clamp01 (activates glass); exiting fullscreen after turning glass
+        // off while fullscreen restores DWMWCP_ROUND (when DwmGetWindowAttribute supports it).
+        dcomp_ok = dcomp_ok
+                && (blood_ui_set_glass(h, &inf_on, 1uLL) == 1uLL)
+                && dwm_backdrop_is(hw, DWMSBT_TRANSIENTWINDOW)
+                && (blood_ui_set_glass(h, &off_dark, 1uLL) == 1uLL)
+                && dwm_backdrop_is(hw, DWMSBT_MAINWINDOW);
+        if (blood_ui_toggle_fullscreen(h) == 1uLL) {
+            bool fs_g = (blood_ui_set_glass(h, &dark_glass, 1uLL) == 1uLL)
+                     && (blood_ui_set_glass(h, &off_dark, 1uLL) == 1uLL);
+            int c_fs = -1, c_after = -1;
+            HRESULT hr_cfs = DwmGetWindowAttribute(hw, DWMWA_WINDOW_CORNER_PREFERENCE, &c_fs, sizeof(c_fs));
+            bool fs_exit = (blood_ui_toggle_fullscreen(h) == 1uLL);
+            HRESULT hr_ca = DwmGetWindowAttribute(hw, DWMWA_WINDOW_CORNER_PREFERENCE, &c_after, sizeof(c_after));
+            bool cfs_skip = (hr_cfs == E_INVALIDARG);
+            bool ca_skip = (hr_ca == E_INVALIDARG);
+            corner_ok = (cfs_skip || (SUCCEEDED(hr_cfs) && c_fs == DWMWCP_DONOTROUND))
+                     && (ca_skip || (SUCCEEDED(hr_ca) && c_after == DWMWCP_ROUND));
+            corner_skipped = corner_ok && (cfs_skip || ca_skip);
+            dcomp_ok = dcomp_ok && fs_g && fs_exit;
+        } else {
+            dcomp_ok = false;
+            corner_ok = false;
+        }
+    } else {
+        dcomp_ok = (blood_ui_set_glass(h, &dark_glass, 1uLL) == 0uLL)
+                && (blood_ui_set_glass(h, &off_dark, 1uLL) == 0uLL);
+    }
+
+    bool nodcomp_ok = true;
+    bool rollback_ok = true;
+    bool pre22h2_ok = true;
+#ifdef UI_WIN_TEST
+    if (has_glass) {
+        // theme_ok above leaves h in light theme; reset to dark before testing light_glass rollback.
+        bool reset_dark = (blood_ui_set_theme(h, 0uLL) == 1uLL) && dwm_dark_is(hw, true);
+        ui_win_test_fail_next_extend_frame(true);
+        bool on_fail = (blood_ui_set_glass(h, &light_glass, 1uLL) == 0uLL);
+        ui_win_test_fail_next_extend_frame(false);
+        bool on_kept = dwm_backdrop_is(hw, DWMSBT_MAINWINDOW) && dwm_dark_is(hw, true);
+
+        bool on_ok = (blood_ui_set_glass(h, &light_glass, 1uLL) == 1uLL)
+                  && dwm_backdrop_is(hw, DWMSBT_TRANSIENTWINDOW)
+                  && dwm_dark_is(hw, false);
+
+        ui_win_test_fail_next_extend_frame(true);
+        bool off_fail = (blood_ui_set_glass(h, &off_dark, 1uLL) == 0uLL);
+        ui_win_test_fail_next_extend_frame(false);
+        bool off_kept = dwm_backdrop_is(hw, DWMSBT_TRANSIENTWINDOW) && dwm_dark_is(hw, false);
+
+        bool off_retry = (blood_ui_set_glass(h, &off_dark, 1uLL) == 1uLL)
+                      && dwm_backdrop_is(hw, DWMSBT_MAINWINDOW)
+                      && dwm_dark_is(hw, true);
+        rollback_ok = reset_dark && on_fail && on_kept && on_ok && off_fail && off_kept && off_retry;
+    }
+    ui_win_test_force_no_dcomp(true);
+    uint64_t nd = blood_ui_open(160uLL, 100uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
+    ui_win_test_force_no_dcomp(false);
+    HWND nd_hw = nd != 0uLL ? (HWND)ui_win_hwnd_for_host(nd) : NULL;
+    if (nd != 0uLL && nd_hw != NULL) {
+        LONG_PTR ex = GetWindowLongPtrW(nd_hw, GWL_EXSTYLE);
+        nodcomp_ok = ((ex & WS_EX_NOREDIRECTIONBITMAP) == 0)
+                  && (blood_ui_set_glass(nd, &light_glass, 1uLL) == 0uLL)
+                  && (!has_glass || (dwm_backdrop_is(nd_hw, DWMSBT_MAINWINDOW) && dwm_dark_is(nd_hw, true)))
+                  && (blood_ui_set_glass(nd, &off_light, 1uLL) == (has_glass ? 1uLL : 0uLL));
+        (void)blood_ui_close(nd);
+    } else {
+        if (nd != 0uLL) (void)blood_ui_close(nd);
+        nodcomp_ok = false;
+    }
+
+    uint64_t hl = blood_ui_open(128uLL, 96uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+    ui_win_test_set_backdrop_override(0);
+    pre22h2_ok = (blood_ui_capabilities() == UI_CAP_WIN_BASE)
+              && (blood_ui_set_glass(h, &dark_glass, 1uLL) == 0uLL)
+              && (blood_ui_set_glass(h, &off_dark, 1uLL) == 0uLL)
+              && (hl != 0uLL)
+              && (blood_ui_set_glass(hl, &dark_glass, 1uLL) == 0uLL);
+    ui_win_test_set_backdrop_override(-1);
+    if (hl != 0uLL) (void)blood_ui_close(hl);
+    pre22h2_ok = pre22h2_ok && (blood_ui_capabilities() == caps);
+#endif
+
+    (void)blood_ui_close(h);
+    bool ok = probe_ok && args_ok && off_thread_ok && dcomp_ok && corner_ok && theme_ok && noop_ok && overlay_ok && panel_ok && nodcomp_ok && rollback_ok && pre22h2_ok;
+    const char *cn_s = corner_skipped ? "skip" : (corner_ok ? "1" : "0");
+    const char *th_s = has_glass ? (theme_ok ? "1" : "0") : "skip";
+    const char *np_s = has_glass ? (noop_ok ? "1" : "0") : "skip";
+    const char *ov_s = has_glass ? (overlay_ok ? "1" : "0") : "skip";
+    const char *pn_s = has_glass ? (panel_ok ? "1" : "0") : "skip";
+#ifdef UI_WIN_TEST
+    const char *nd_s = nodcomp_ok ? "1" : "0";
+    const char *rb_s = has_glass ? (rollback_ok ? "1" : "0") : "skip";
+    const char *p2_s = pre22h2_ok ? "1" : "0";
+#else
+    const char *nd_s = "skip";
+    const char *rb_s = "skip";
+    const char *p2_s = "skip";
+#endif
+    printf("smoke_shell_win[glass]: supported=%d probe=%d args=%d off_thread=%d dcomp=%d corner=%s theme=%s noop=%s overlay=%s panel=%s nodcomp=%s rollback=%s pre22h2=%s -> %s\n",
+           has_glass, probe_ok, args_ok, off_thread_ok, dcomp_ok, cn_s, th_s, np_s, ov_s, pn_s, nd_s, rb_s, p2_s,
+           ok ? "ok" : "FAILED");
+    return ok;
+}
+
 int main(void) {
+    g_pre_open_appear_n = blood_win_system_appearance(g_pre_open_appear, BLOOD_WIN_APPEARANCE_WORDS);
     bool ok = true;
     ok &= test_offscreen_shell_and_43_symbols();
     ok &= test_keys_and_surrogates();
@@ -2965,6 +3730,9 @@ int main(void) {
     ok &= test_pointer_leave_and_wheel();
     ok &= test_lifecycle_poll_and_dpi();
     ok &= test_unified_titlebar_and_chrome();
+    ok &= test_shell_polish();
+    ok &= test_open_title_255();
+    ok &= test_dcomp_glass_and_theme();
     printf("smoke_shell_win: overall -> %s\n", ok ? "ok" : "FAILED");
     return ok ? 0 : 1;
 }

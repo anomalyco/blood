@@ -214,7 +214,9 @@ for spec in \
     image_vs:vs_6_0 \
     image_fs:ps_6_0 \
     dcomp_vs:vs_6_0 \
-    dcomp_fs:ps_6_0
+    dcomp_fs:ps_6_0 \
+    glyph_ct_vs:vs_6_0 \
+    glyph_ct_fs:ps_6_0
 do
     entry=${spec%%:*}
     profile=${spec##*:}
