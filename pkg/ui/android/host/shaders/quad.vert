@@ -68,14 +68,25 @@ void main() {
         pt = gl_VertexIndex == 0 ? in_rect.xy : gl_VertexIndex == 1 ? in_rect.zw : in_radii.xy;
         v_fill = gl_VertexIndex == 0 ? in_fill : gl_VertexIndex == 1 ? in_second_ink : in_shadow;
     } else if (kind == STROKE) {
-        vec2 pad = vec2(in_radii.z + 2.0);
-        vec2 lo = min(in_rect.xy, min(in_rect.zw, in_radii.xy)) - pad;
-        vec2 hi = max(in_rect.xy, max(in_rect.zw, in_radii.xy)) + pad;
-        if (in_shadow.y == 2.0) {
-            lo = in_rect.xy - in_radii.x - pad;
-            hi = in_rect.xy + in_radii.x + pad;
+        float pad = in_radii.z + 1.5 / max(pc.scale, 1.0);
+        vec2 c = k_corners[gl_VertexIndex];
+        if (in_shadow.y == 0.0) {
+            vec2 ab = in_radii.xy - in_rect.xy;
+            float l2 = dot(ab, ab);
+            if (l2 > 1e-8) {
+                vec2 dir = ab * inversesqrt(l2);
+                vec2 nrm = vec2(-dir.y, dir.x);
+                pt = mix(in_rect.xy - dir * pad, in_radii.xy + dir * pad, c.x) + nrm * ((c.y * 2.0 - 1.0) * pad);
+            } else {
+                pt = mix(in_rect.xy - pad, in_rect.xy + pad, c);
+            }
+        } else if (in_shadow.y == 2.0) {
+            pt = mix(in_rect.xy - in_radii.x - pad, in_rect.xy + in_radii.x + pad, c);
+        } else {
+            vec2 lo = min(in_rect.xy, min(in_rect.zw, in_radii.xy)) - pad;
+            vec2 hi = max(in_rect.xy, max(in_rect.zw, in_radii.xy)) + pad;
+            pt = mix(lo, hi, c);
         }
-        pt = mix(lo, hi, k_corners[gl_VertexIndex]);
     } else {
         if (!(in_rect.z > 0.0 && in_rect.w > 0.0) || kind == 1u) {
             v_pt = vec2(0.0);
