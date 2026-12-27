@@ -79,10 +79,22 @@ priv fn expand_program<R: blood_core.Reads>(mut ctx: R, trait_id: blood_core.Def
 }
 
 /// Derivation reflects every reachable Contract signature, so a settled absence in that walk is a
-/// fault rather than a reason to skip the definition.
-priv fn expand_signature<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.DefId) -> FrontSigRow fails { blood_core.ReadFault } {
+/// fault rather than a reason to skip the definition. Also returns the closed `ShellValue` when
+/// the row carries qualifying `NominalShellFacts`.
+priv fn expand_signature_with_shell<R: blood_core.Reads + FrontReads>(
+    mut ctx: R, id: blood_core.DefId,
+) -> (FrontSigRow, Option<blood.ShellValue>) fails { blood_core.ReadFault } {
     let .Some(shell) = FrontReads.signature(mut ctx, id)? else { fail blood_core.ReadFault.Inconsistent }
-    if shell.facts is .Some(_) { SigsView.require_fields(mut ctx, id, shell.row)? } else { move shell.row }
+    let .Some(facts) = shell.facts else { return (move shell.row, .None) }
+    let value = shell_value(shell.row.sig, facts)
+    (SigsView.require_fields(mut ctx, id, shell.row)?, value)
+}
+
+priv fn expand_signature<R: blood_core.Reads + FrontReads>(
+    mut ctx: R, id: blood_core.DefId,
+) -> FrontSigRow fails { blood_core.ReadFault } {
+    let (row, _) = expand_signature_with_shell(mut ctx, id)?
+    row
 }
 
 /// A refusal at `Expand`, routed through the shared `expand_fault_to_fault` builder so
@@ -539,54 +551,141 @@ priv fn expand_shape_has_fields(shape: std.meta.DefShape) -> bool {
     }
 }
 
-/// Re-roots a signature's `SlotPath`s beneath `env.slot = [row]` so `TypeQuery.may_borrow` (rooted
-/// at `TypeTable.Body`) resolves both empty self-reference paths (`[] -> [0]`) and multi-hop
-/// dependency paths (`[k, ..] -> [0, k, ..]`) from `row`.
-priv fn expand_root_sig_types(types: blood.Types) -> blood.Types {
-    let prefix = blood.SlotPath { slots: [0] }
-    let nodes = Vec.with_capacity<blood.TyNode>(types.nodes.len())
-    for node in types.nodes {
-        let next: blood.TyNode = match node {
-            .Named { slot, args } => .Named { slot: blood.check.sig_prefix_path(prefix, slot), args: args.clone() }
-            .Variant { slot, variant } => .Variant { slot: blood.check.sig_prefix_path(prefix, slot), variant }
-            .Unit | .Never | .Bool | .Int | .Float | .Str | .Param | .Slice | .Array
-            | .Tuple | .Simd | .Buf | .Fn | .Closure | .View | .Mut | .Infer => node.clone()
+@derive(Copy)
+priv struct ExpandBorrowDef {
+    priv def_idx: u64
+    priv row: u32
+    priv base: u64
+    priv sig_len: u64
+}
+
+priv struct ExpandBorrowBatch {
+    priv slots: Vec<u32> = []
+    priv slot_of: Map<u32, u16> = Map.new()
+    priv rooted: blood.Types = blood.Types { nodes: [] }
+    priv intern: blood.TypeInterner = blood.TypeInterner.new()
+    priv remaps: Vec<blood.TyId> = []
+    priv defs: Vec<ExpandBorrowDef> = []
+}
+
+@derive(Copy)
+priv struct ExpandBorrowCtx {
+    priv env: view blood.Sigs
+    priv rooted: view blood.Types
+    priv remaps: view Vec<blood.TyId>
+    priv grants: view blood.own.TypeGrants
+}
+
+/// Resolves `inner` from `row` to one canonical single-slot path in `b.slots` when a slot fits,
+/// so equal nominal and generic field types across defs share one interned `TyId` in `b.rooted`.
+/// Forwarded paths, missing edges, and targets once `b.slots` fills fall back to `prefix` (`[si]`).
+priv fn expand_canon_slot(
+    env: blood.Sigs,
+    mut b: ExpandBorrowBatch,
+    row: u32,
+    prefix: blood.SlotPath,
+    inner: blood.SlotPath,
+) -> blood.SlotPath {
+    if blood.row_from(env, row, inner) is .Some(target) {
+        if b.slot_of.get_cloned(target) is .Some(ts) { return blood.SlotPath { slots: [ts] } }
+        let next = b.slots.len()
+        if blood.slot_index_fits(next) {
+            let ts = next.to_u16()
+            b.slots.push(target)
+            b.slot_of.insert(target, ts)
+            return blood.SlotPath { slots: [ts] }
         }
-        nodes.push(move next)
     }
-    blood.Types { nodes }
+    blood.check.sig_prefix_path(prefix, inner)
+}
+
+/// Interns `row`'s postorder `sig.types` into `b.rooted` (recording `sig_idx -> rooted TyId` at
+/// `b.remaps[base..]`) with canonicalized nominal slots. Empty `TypeGrants` make `TypeQ.Kind` and
+/// `TypeQ.Reference` treat `Param { index }` identically across defs, while distinct `Sig` rows
+/// keep self-recursive `FrameKey`s disjoint.
+priv fn expand_intern_sig_types(
+    env: blood.Sigs,
+    row: u32,
+    slot: u16,
+    mut b: ExpandBorrowBatch,
+) -> u64 fails { blood_core.ReadFault } {
+    let types = env.sig_view(row.to_u64()).types
+    let count = types.nodes.len()
+    if count > std.u32.MAX_U64 - b.rooted.nodes.len() { fail blood_core.ReadFault.Inconsistent }
+    let base = b.remaps.len()
+    let prefix = blood.SlotPath { slots: [slot] }
+    b.remaps.reserve(count)
+    let kids: Vec<blood.TyId> = []
+    for ni in 0..count {
+        let node = types.nodes[ni]
+        kids.clear()
+        while blood.ty_child_at(node, kids.len()) is .Some(child) {
+            let ci = blood.Ordinal.index(child)
+            if ci >= ni { fail blood_core.ReadFault.Inconsistent }
+            kids.push(b.remaps[base + ci])
+        }
+        let id = match node {
+            .Named { slot: inner, .. } => {
+                let canon = expand_canon_slot(env, mut b, row, prefix, inner)
+                blood.TypeInterner.intern(mut b.intern, mut b.rooted, .Named { slot: canon, args: kids.clone() })
+            }
+            .Variant { slot: inner, variant } => {
+                let canon = expand_canon_slot(env, mut b, row, prefix, inner)
+                blood.TypeInterner.intern(mut b.intern, mut b.rooted, .Variant { slot: canon, variant })
+            }
+            .Unit | .Never | .Bool | .Int | .Float | .Str | .Param | .Slice | .Array
+            | .Tuple | .Simd | .Buf | .Fn | .Closure | .View | .Mut | .Infer =>
+                if kids.len() == 0 { blood.TypeInterner.intern_borrowed(mut b.intern, mut b.rooted, node) }
+                else { blood.TypeInterner.intern(mut b.intern, mut b.rooted, blood.ty_with_children(node, kids)) }
+        }
+        b.remaps.push(id)
+    }
+    base
 }
 
 priv fn expand_mark_fields(
-    env: blood.Sigs,
-    rooted: blood.Types,
-    grants: blood.own.TypeGrants,
+    ctx: ExpandBorrowCtx,
     mut query: blood.own.TypeQuery,
+    mut answers: Vec<Option<bool>>,
+    entry: ExpandBorrowDef,
     sfields: Vec<blood.SigField>,
     mut fields: Vec<std.meta.Field>,
 ) fails { blood_core.ReadFault } {
     if fields.len() != sfields.len() { fail blood_core.ReadFault.Inconsistent }
     for fi in 0..fields.len() {
-        fields[fi].may_borrow = blood.own.TypeQuery.may_borrow(mut query, grants, rooted, env, sfields[fi].ty)
+        let idx = blood.Ordinal.index(sfields[fi].ty)
+        if idx >= entry.sig_len { fail blood_core.ReadFault.Inconsistent }
+        let ty = ctx.remaps[entry.base + idx]
+        let ti = blood.Ordinal.index(ty)
+        if answers[ti] is .Some(hit) {
+            fields[fi].may_borrow = hit
+            continue
+        }
+        // Warm `TypeMemo`'s per-frame `Kind` cache (which fuses `Reference` bits on closed
+        // nominal frames that allocate a slot) before asking `may_borrow`; `answers` also caches
+        // `Unsupported` fail-closed results, which `TypeMemo` does not store.
+        let warmed = try {
+            let _ = blood.own.TypeQuery.basic(mut query, ctx.grants, ctx.rooted, ctx.env, .Kind, ty)?
+            true
+        } catch { blood.Unsupported { .. } => false }
+        let hit = !warmed || blood.own.TypeQuery.may_borrow(mut query, ctx.grants, ctx.rooted, ctx.env, ty)
+        answers[ti] = .Some(hit)
+        fields[fi].may_borrow = hit
     }
 }
 
 priv fn expand_mark_shape(
-    env: blood.Sigs,
-    row: u32,
+    ctx: ExpandBorrowCtx,
+    mut query: blood.own.TypeQuery,
+    mut answers: Vec<Option<bool>>,
+    entry: ExpandBorrowDef,
     move shape: std.meta.DefShape,
 ) -> std.meta.DefShape fails { blood_core.ReadFault } {
-    let ru = row.to_u64()
-    let sig = env.sig_view(ru)
-    let grants = blood.own.TypeGrants {
-        def_hash: env.defs[ru], copy_params: [], clone_params: [], linear_params: [],
-    }
-    let rooted = expand_root_sig_types(sig.types)
-    let query = blood.own.TypeQuery.new()
+    let sig = ctx.env.sig_view(entry.row.to_u64())
     match move shape {
         .Struct { linear, fields } => {
             let .Struct { fields: sfields, .. } = sig.node else { fail blood_core.ReadFault.Inconsistent }
-            expand_mark_fields(env, rooted, grants, mut query, sfields, mut fields)?
+            expand_mark_fields(ctx, mut query, mut answers, entry, sfields, mut fields)?
             .Struct { linear, fields }
         }
         .Enum { linear, variants } => {
@@ -594,7 +693,7 @@ priv fn expand_mark_shape(
             if variants.len() != svariants.len() { fail blood_core.ReadFault.Inconsistent }
             for vi in 0..variants.len() {
                 if variants[vi].fields.len() == 0 && svariants[vi].fields.len() == 0 { continue }
-                expand_mark_fields(env, rooted, grants, mut query, svariants[vi].fields, mut variants[vi].fields)?
+                expand_mark_fields(ctx, mut query, mut answers, entry, svariants[vi].fields, mut variants[vi].fields)?
             }
             .Enum { linear, variants }
         }
@@ -602,8 +701,35 @@ priv fn expand_mark_shape(
     }
 }
 
+priv fn expand_flush_may_borrow(
+    mut seal: blood.eval.Sealed,
+    mut env: blood.Sigs,
+    mut b: ExpandBorrowBatch,
+) fails { blood_core.ReadFault } {
+    std.mem.swap(mut env.slot, mut b.slots)
+    let grants = blood.own.TypeGrants {
+        def_hash: blood.zero_hash(), copy_params: [], clone_params: [], linear_params: [],
+    }
+    let ctx = ExpandBorrowCtx { env, rooted: b.rooted, remaps: b.remaps, grants }
+    let query = blood.own.TypeQuery.new()
+    let answers: Vec<Option<bool>> = Vec.filled(b.rooted.nodes.len(), .None)
+    for entry in b.defs {
+        let shape = std.mem.replace(mut seal.schema.defs[entry.def_idx].shape, .Other)
+        seal.schema.defs[entry.def_idx].shape = expand_mark_shape(ctx, mut query, mut answers, entry, move shape)?
+    }
+    std.mem.swap(mut env.slot, mut b.slots)
+    env.slot.clear()
+    b.slots.clear()
+    b.slot_of = Map.new()
+    b.rooted.nodes.clear()
+    b.intern = blood.TypeInterner.new()
+    b.remaps.clear()
+    b.defs.clear()
+}
+
 /// Populates `std.meta.Field.may_borrow` on every reflected struct and enum in `seal.schema.defs`
-/// from the already-recorded `FrontSigRow` closure via `blood.own.TypeQuery.may_borrow`.
+/// from the already-recorded `FrontSigRow` closure, batching field-bearing defs into one interned
+/// `rooted` table and one shared `TypeQuery` (flushing whenever `env.slot` or `TyId` would fill).
 priv fn expand_populate_may_borrow(
     mut seal: blood.eval.Sealed,
     move sig_view: SigsView,
@@ -611,13 +737,29 @@ priv fn expand_populate_may_borrow(
 ) fails { blood_core.ReadFault } {
     if seal.defs.len() != seal.schema.defs.len() { fail blood_core.ReadFault.Inconsistent }
     let env = SigsView.finish(move sig_view)
+    env.slot.clear()
+    let b = ExpandBorrowBatch {}
     for i in 0..seal.schema.defs.len() {
         if !expand_shape_has_fields(seal.schema.defs[i].shape) { continue }
         let .Some(row) = row_of.get_cloned(seal.defs[i]) else { fail blood_core.ReadFault.Inconsistent }
-        env.slot = [row]
-        let shape = std.mem.replace(mut seal.schema.defs[i].shape, .Other)
-        seal.schema.defs[i].shape = expand_mark_shape(env, row, move shape)?
+        let sig_len = env.sig_view(row.to_u64()).types.nodes.len()
+        let needs_slot = !b.slot_of.contains(row) && !blood.slot_index_fits(b.slots.len())
+        if b.defs.len() > 0 && (needs_slot || sig_len > std.u32.MAX_U64 - b.rooted.nodes.len()) {
+            expand_flush_may_borrow(mut seal, mut env, mut b)?
+        }
+        let si = match b.slot_of.get_cloned(row) {
+            .Some(existing) => existing
+            .None => {
+                let next = b.slots.len().to_u16()
+                b.slots.push(row)
+                b.slot_of.insert(row, next)
+                next
+            }
+        }
+        let base = expand_intern_sig_types(env, row, si, mut b)?
+        b.defs.push(ExpandBorrowDef { def_idx: i, row, base, sig_len })
     }
+    if b.defs.len() > 0 { expand_flush_may_borrow(mut seal, mut env, mut b)? }
 }
 
 priv fn derive_impl<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.DefId, stub: MemberInput, move self_def: blood.Def, trait_id: blood_core.DefId, target_id: blood_core.DefId, move buckets: Vec<blood_core.ContentDigest>) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
@@ -709,7 +851,12 @@ priv fn derive_impl<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core
         cursor += 1
         if !seen.insert(current) { continue }
         let got: Option<FrontSigRow> = .None
-        try { got = .Some(expand_signature(mut ctx, current)?) } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+        let shell_val: Option<blood.ShellValue> = .None
+        try {
+            let (loaded, value) = expand_signature_with_shell(mut ctx, current)?
+            got = .Some(move loaded)
+            shell_val = value
+        } catch { fault => record_need(mut ctx, mut waiting, fault)? }
         let .Some(row) = got else { continue }
         // Value paths can reach constants and tests. They are
         // signature dependencies, not declarations in the schema.
@@ -725,7 +872,7 @@ priv fn derive_impl<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core
         for link in row.edges { if link is .Some(lin) { todo.push(as_id(lin)) } }
         if as_id(row.lin) != current { fail blood_core.ReadFault.Inconsistent }
         let ri = sig_view.env.push_owned_row(row.def_hash, .Definition { hi: current.hi, lo: current.lo }, move row.sig, [])
-        let _ = sigs_view_place_row(mut sig_view, current, ri, .None, move row.edges)
+        let _ = sigs_view_place_row(mut sig_view, current, ri, shell_val, move row.edges)
         row_of.insert(sig_identity(current), ri)
     }
     let trait_outputs: Vec<blood.DeriveOutSpec> = []
