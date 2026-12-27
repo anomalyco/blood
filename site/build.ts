@@ -1,15 +1,22 @@
 import {benchmarks} from "./timings"
+import {loadReleases, renderChangelogPage} from "./changelog"
 import {cp,mkdir,rm} from "node:fs/promises"
 import {resolve} from "node:path"
+import { githubStars, seed } from "./stars"
 const work="./dist/home-src",out="./dist/assets",workerOut="./dist/worker"
+// Watch builds keep the fixed seed, so a CSS-only edit leaves Home.js unchanged.
+const stars = Bun.env.WATCH === "1" ? Promise.resolve(seed) : githubStars({ CANONICAL_HOST: "blood-lang.org" }).catch(() => seed)
 await mkdir(work,{recursive:true})
+// Clear copied and generated subtrees so deleted files cannot linger, while
+// keeping the pinned benchmark receipts cached at the top of work (timings.ts).
+for(const sub of ["src","public","server"])await rm(work+"/"+sub,{recursive:true,force:true})
 await cp("./vendor/landing-base",work,{recursive:true})
 await mkdir(out,{recursive:true})
 for(const file of new Bun.Glob("*.{tsx,css}").scanSync("."))await cp(file,work+"/src/landing/"+file.split("/").pop())
 for(const file of ["footer-signature.svg","favicon.svg"])await cp(work+"/public/"+file,out+"/"+file)
 await cp("./wasm-bin/airlock.wasm",out+"/examples.wasm")
 await cp("./wasm-bin/derived.wasm",out+"/derived.wasm")
-for(const file of ["Derived.ts","Halftone.ts","Sky.ts","Scribble.ts","Vacuum.ts","Cosmos.ts","Planets.ts","Atlas.ts","SfxVoice.ts","Click.ts","Comet.ts","Jump.ts","Dance.ts","StreamSfx.ts","BeatSfx.ts","AirlockSound.ts"])await cp(file,work+"/src/landing/"+file)
+for(const file of ["Derived.ts","Halftone.ts","Sky.ts","Scribble.ts","Vacuum.ts","Cosmos.ts","Planets.ts","Atlas.ts","SfxVoice.ts","Click.ts","Comet.ts","Jump.ts","Dance.ts","StreamSfx.ts","BeatSfx.ts","AirlockSound.ts","stars.ts","Star.ts"])await cp(file,work+"/src/landing/"+file)
 // Keep the archived menu usable from this subdirectory.
 const landing=work+"/src/landing/"
 // Pin the web frame reader to the same pkg/ui revision as beat-ui.wasm, and extract the live Beat.blood excerpt.
@@ -37,18 +44,6 @@ async function adapt(file:string, transform:(text:string)=>string){
  const src=await Bun.file(landing+file).text()
  await Bun.write(landing+file,transform(src))
 }
-await adapt("sheet.tsx",text=>text.replaceAll('href={t.href}','href={"https://blood-lang.org"+t.href}')
- .replace('window.location.href = t.href','window.location.href = "https://blood-lang.org"+t.href')
- .replace(/ +const s = SPEEDS\[i\]!\n/,"")
- .replace(/ +<span className="bs-d2-x">.*\n/,"")
- .replace(/ +<span className="bs-d2-vs">[\s\S]*?(?=              <span className="bs-d2-spec">)/,"              </span>\n")
- .replace(/  \/\/ Kawaii: Hemo-chan's equip menu\.[\s\S]*?(?=  return \(\n    <div className="bs-corner")/,"")
- .replace("(kawaii ? equipMenu : specGrid)","specGrid")
- .replace("next week","more tools")
- .replaceAll('href="/"','href="#top"').replaceAll('href="/llms.txt"','href="./llms.txt"')
- .replaceAll('href="/changelog"','href="https://blood-lang.org/changelog"')
- .replace('github<OutArrow /></a>\n        <a href="./llms.txt"','github<OutArrow /></a>\n        <a href="https://discord.gg/blood-lang" {...out} onClick={close}>discord<OutArrow /></a>\n        <a href="./llms.txt"')
- .replace('rel="noopener">github</a>\n','rel="noopener">github</a> · <a href="https://discord.gg/blood-lang" target="_blank" rel="noopener">discord</a>\n'))
 // Narrow the archived Node readFile declaration for TypeScript 6.
 await adapt("requiemDsp.ts",text=>text.replace("Promise<Uint8Array>","Promise<Uint8Array<ArrayBuffer>>"))
 function mustReplace(src:string, from:string, to:string, label:string){
@@ -76,21 +71,8 @@ await adapt("bloodGroove.ts",text=>{
  t=mustReplace(t,'  window.addEventListener("keyup", onKeyUp)','  window.addEventListener("keyup", onKeyUp, true)\n  window.matchMedia?.("(prefers-reduced-motion: reduce)").addEventListener("change", () => { if (reducedMotion()) halt() })',"bloodGroove.keyup")
  return t
 })
-// Opening the audio device can block for 150 ms. Do it once the page is idle,
-// not inside the first click. It stays suspended until someone plays a sound.
-await adapt("bloodSfx.ts",text=>{
- const warmed=text.replace("  void ensureWasm()\n}",`  void ensureWasm()
-  const warm = () => { if (sfxAudible()) ensureCtx() }
-  const idle = () => window.requestIdleCallback ? window.requestIdleCallback(warm, { timeout: 2000 }) : window.setTimeout(warm, 600)
-  if (document.readyState === "complete") idle()
-  else window.addEventListener("load", idle, { once: true })
-}`)
- if(warmed===text)throw new Error("bloodSfx: warm-up")
- const voiced=warmed.replace("const scale = kind === \"tab\" ? tabGainScale : 1\n  if (scale <= 0.005) return\n  const start","if (kind === \"tab\" || kind === \"tick\") { click(ac, tabGainScale); return }\n  const scale = 1\n  const start")
- if(voiced===warmed)throw new Error("bloodSfx: click")
- return 'import {click} from "./Click"\n'+voiced
-})
 await cp(work+"/public/audio",out+"/audio",{recursive:true})
+await rm(out+"/wasm",{recursive:true,force:true})
 await cp(work+"/public/wasm",out+"/wasm",{recursive:true})
 await rm(out+"/wasm/blood_motion.wasm.publish.lock",{force:true})
 await Bun.write(landing+"results.json", JSON.stringify(await benchmarks(work)))
@@ -277,19 +259,26 @@ await adapt("BenchCharts.tsx",text=>text
  .replace('window.removeEventListener("keydown", onKey)','window.removeEventListener("blood-section", onJump)\n      window.removeEventListener("keydown", onKey)')
  .replace("aria-selected={tab === id}", "tabIndex={tab === id ? 0 : -1} aria-selected={tab === id}")
  .replace("document.activeElement.blur()", 'const list=document.activeElement.closest(\'[role="tablist"]\');requestAnimationFrame(()=>list?.querySelector<HTMLElement>(\'[role="tab"][aria-selected="true"]\')?.focus({preventScroll:true}))'))
-const define={"import.meta.env.UNIVERSE":JSON.stringify(universe),"import.meta.env.DERIVE_REV":JSON.stringify(deriveRev),"import.meta.env.INK_REV":JSON.stringify(inkRev),"import.meta.env.DEV":"false","process.env.NODE_ENV":'"production"'}
+const { stars: count, updatedAt } = await stars
+const starSeed = { BUILD_STARS: JSON.stringify({ stars: count, updatedAt }) }
+const define={...starSeed,"import.meta.env.UNIVERSE":JSON.stringify(universe),"import.meta.env.DERIVE_REV":JSON.stringify(deriveRev),"import.meta.env.INK_REV":JSON.stringify(inkRev),"import.meta.env.DEV":"false","process.env.NODE_ENV":'"production"'}
 const external=["/footer-signature.svg","/fonts/*","/wasm/*","/audio/*"]
 const relative=(text:string)=>text.replace(/(["'`( ])\/(footer-signature\.svg|(?:audio|wasm|fonts|stickers)\/)/g,"$1./$2")
 const result=await Bun.build({entrypoints:[landing+"entry.tsx"],naming:"Home.[ext]",target:"browser",minify:true,define,external,plugins:[{
  // MUTE=1 builds a staging copy that starts muted. Otherwise the page keeps the reader's saved choice.
  name:"silent staging",setup(build){
   if(Bun.env.MUTE!=="1")return
-  build.onLoad({filter:/bloodSfx\.ts$/},async args=>({contents:(await Bun.file(args.path).text()).replace("let muted = false","let muted = true").replace(/muted = window.localStorage.*$/m,"muted = true").replace("void ensureWasm()",""),loader:"ts"}))
+  build.onLoad({filter:/bloodSfx\.ts$/},async args=>{
+   let contents=await Bun.file(args.path).text()
+   contents=mustReplace(contents,"let muted = false","let muted = true","bloodSfx.muteDefault")
+   contents=mustReplace(contents,'muted = window.localStorage.getItem(MUTE_KEY) === "1"',"muted = true","bloodSfx.muteStorage")
+   return {contents,loader:"ts"}
+  })
  }
 }]})
 if(!result.success)throw new Error(result.logs.join("\n"))
 for(const item of result.outputs){
- const name=item.path.split("/").pop()
+ const name=item.path.split("/").pop()??""
  if(!["Home.js","Home.css"].includes(name))throw Error(name)
  await Bun.write(out+"/"+name,relative(await item.text()))
 }
@@ -321,6 +310,15 @@ if(watch){
  await rm(out+"/build.txt",{force:true})
 }
 await Bun.write(out+"/index.html",page)
+const changelogCss = await Bun.file("./changelog.css").text()
+const changelogJs = await Bun.file("./changelog.js").text()
+await Bun.write(out+"/changelog.css", changelogCss)
+await Bun.write(out+"/changelog.js", changelogJs)
+const releases = await loadReleases(resolve("../releases"))
+await Bun.write(out+"/changelog.html", renderChangelogPage(releases, {
+  cssHref: "./changelog.css?v=" + hash(changelogCss),
+  jsHref: "./changelog.js?v=" + hash(changelogJs),
+}))
 for (const file of ["apple-touch-icon.png", "favicon-32.png", "icon-512.png"]) {
   if (await Bun.file("./public/" + file).exists()) await cp("./public/" + file, out + "/" + file)
 }
@@ -330,6 +328,7 @@ const worker = await Bun.build({
   naming: "index.js",
   target: "browser",
   format: "esm",
+  define: starSeed,
   minify: true,
 })
 if (!worker.success) throw new Error(worker.logs.join("\n"))

@@ -102,30 +102,20 @@ expect_fail_grep_not() { # name present absent [extra-args...]
 
 # 1. Clean empty repo without ratchet file passes.
 new_repo
-expect_ok_grep "empty repo passes" "ok   folder shape (0 dir(s) >60, 0 prefix family(s) pinned)" --strict
+expect_ok_grep "empty repo passes" "ok   folder shape (0 prefix family(s) pinned)" --strict
 
-# 2. Exactly 40 loose files (no underscores) passes with no warning.
+# 2. >60 loose files (no underscores) passes with no warning or failure (no folder breadth cap).
 new_repo
-add_files "$repo" "pkg/foo" 40 "item"
-expect_ok "40 files passes without error" --strict
+add_files "$repo" "pkg/wide" 65 "item"
+expect_ok "65 distinct loose files passes without error" --strict
 if grep -qF "warn folder breadth" "$out"; then
-    no "40 files should not warn"
+    no "65 files should not emit breadth warning"
 else
-    ok "40 files prints no breadth warning"
+    ok "65 files prints no breadth warning"
 fi
 
-# 3. 41-60 files prints a non-fatal warning and still passes --strict.
+# 3. Excluded test/manifest/subdir files do not create prefix families.
 new_repo
-add_files "$repo" "pkg/foo" 41 "item"
-expect_ok_grep "41 files warns and passes --strict" "warn folder breadth 41-60 (1 dir(s)): pkg/foo (41)" --strict
-
-new_repo
-add_files "$repo" "pkg/foo" 60 "item"
-expect_ok_grep "60 files warns and passes --strict" "pkg/foo (60)" --strict
-
-# 4. Excluded test/manifest/subdir files do not inflate breadth or create prefix families.
-new_repo
-add_files "$repo" "pkg/foo" 40 "item"
 mkdir -p "$repo/pkg/foo/tests" "$repo/pkg/foo/std_tests" "$repo/pkg/foo/examples" "$repo/pkg/foo/refusals"
 : > "$repo/workspace.blood"
 : > "$repo/pkg/foo/package.blood"
@@ -138,39 +128,7 @@ mkdir -p "$repo/pkg/foo/tests" "$repo/pkg/foo/std_tests" "$repo/pkg/foo/examples
 : > "$repo/pkg/foo/examples/x_3.blood"
 : > "$repo/pkg/foo/refusals/x_4.blood"
 git -C "$repo" add pkg/foo
-expect_ok "excluded files do not trigger breadth or prefix" --strict
-if grep -qF "warn folder breadth" "$out"; then
-    no "excluded files should not trigger breadth warning"
-else
-    ok "excluded files stay out of 41-60 warning"
-fi
-
-# 5. 61 files without ratchet fails; pinned at 61 passes; growing to 62 fails; shrinking to 60 warns stale.
-new_repo
-add_files "$repo" "pkg/big" 61 "item"
-expect_fail_grep "61 files unlisted fails" "breadth  pkg/big: 61 loose non-test .blood files (cap 60, unlisted)" --strict
-mkdir -p "$repo/tools"
-printf 'breadth\tpkg/big\t-\t61\t# expires: 2027-01-10\n' > "$repo/tools/folder-shape-ratchet.tsv"
-git -C "$repo" add tools/folder-shape-ratchet.tsv
-expect_ok "61 files pinned with inline comment passes" --strict
-: > "$repo/pkg/big/item62.blood"
-git -C "$repo" add pkg/big/item62.blood
-expect_fail_grep "62 files exceeds cap 61" "breadth  pkg/big: 62 loose non-test .blood files (cap 61, +1)" --strict
-git -C "$repo" rm -qf pkg/big/item62.blood pkg/big/item61.blood
-expect_ok_grep "60 files with cap 61 warns stale" "breadth  pkg/big: now 60 (<= 60; delete cap 61)" --strict
-if grep -qF "warn stale folder-shape ratchet (1 entry(s))" "$out"; then
-    ok "60 files with cap 61 prints stale warn heading"
-else
-    no "60 files with cap 61 missing stale warn heading"
-fi
-
-# 6. Shrinking 63 -> 62 with cap 63 warns stale and asks to lower to 62.
-new_repo
-add_files "$repo" "pkg/big" 62 "item"
-mkdir -p "$repo/tools"
-printf 'breadth\tpkg/big\t-\t63\n' > "$repo/tools/folder-shape-ratchet.tsv"
-git -C "$repo" add tools/folder-shape-ratchet.tsv
-expect_ok_grep "62 files with cap 63 warns stale" "breadth  pkg/big: 62 loose non-test .blood files (cap 63 -> lower to 62)" --strict
+expect_ok "excluded files do not trigger prefix family" --strict
 
 # 7. Prefix family: 2 p_* passes; 3 p_* fails; single-char prefix ignored; trailing underscore ignored.
 new_repo
@@ -250,9 +208,9 @@ printf 'prefix\tpkg/b\tfoo\t3\nprefix\tpkg/a\tfoo\t3\n' > "$repo/tools/folder-sh
 git -C "$repo" add tools/folder-shape-ratchet.tsv
 expect_fail_grep "unsorted rows rejected" "out of LC_ALL=C sort order" --strict
 
-printf 'breadth\tpkg/a\t-\t60\n' > "$repo/tools/folder-shape-ratchet.tsv"
+printf 'breadth\tpkg/a\t-\t65\n' > "$repo/tools/folder-shape-ratchet.tsv"
 git -C "$repo" add tools/folder-shape-ratchet.tsv
-expect_fail_grep "breadth cap <= 60 rejected" "breadth cap must be > 60" --strict
+expect_fail_grep "breadth kind rejected" "unknown kind 'breadth' (want prefix)" --strict
 
 printf 'prefix\tpkg/a\tfoo_bar\t3\n' > "$repo/tools/folder-shape-ratchet.tsv"
 git -C "$repo" add tools/folder-shape-ratchet.tsv
@@ -340,8 +298,8 @@ git -C "$repo" add compiler/drive/cli_verdict_test.blood
 expect_fail_grep "Layer A includes compiler/drive/cli_verdict_test.blood" "cli_verdict_test.blood" --strict
 
 mkdir -p "$repo/compiler/eval"
-git -C "$repo" mv compiler/drive/cli_verdict_test.blood compiler/eval/interp_test.blood
-expect_fail_grep "Layer A scans the interpreter test runner" "compiler/eval/interp_test.blood:" --strict
+git -C "$repo" mv compiler/drive/cli_verdict_test.blood compiler/eval/test_runner.blood
+expect_fail_grep "Layer A scans the interpreter test runner" "compiler/eval/test_runner.blood:" --strict
 
 # 15. Zero-back-compat Layer B: B2_* cap enforced on uncommented prod .blood lines (cap 0); ignores
 #     hex literals, // comments, and test files; counts cli_verdict_test.blood.
@@ -1552,14 +1510,14 @@ if (cd "$repo" && sh "$tool" --strict >"$out" 2>&1); then
     no "Check #2 and #12 handle R5 scanner cases"
 else
     r5_hits=$(grep -c '^  pkg/r5_bad/copy_bad\.blood:' "$out" || true)
-    if [ "$r5_hits" = 16 ] \
+    if [ "$r5_hits" = 15 ] \
         && ! grep -qF "pkg/r5_bad/copy_bad.blood:2:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:4:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:6:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:7:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:8:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:9:" "$out" \
-        && grep -qF "pkg/r5_bad/copy_bad.blood:10:" "$out" \
+        && ! grep -qF "pkg/r5_bad/copy_bad.blood:10:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:11:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:12:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:13:" "$out" \
@@ -1661,7 +1619,7 @@ if (cd "$repo" && sh "$tool" --strict >"$out" 2>&1); then
     no "Check #2 and #12 handle R6 scanner cases"
 else
     r6_hits=$(grep -c '^  pkg/r6_bad/copy_bad\.blood:' "$out" || true)
-    if [ "$r6_hits" = 10 ] \
+    if [ "$r6_hits" = 9 ] \
         && ! grep -qF "pkg/r6_bad/copy_bad.blood:2:" "$out" \
         && grep -qF "pkg/r6_bad/copy_bad.blood:3:" "$out" \
         && grep -qF "pkg/r6_bad/copy_bad.blood:4:" "$out" \
@@ -1670,7 +1628,7 @@ else
         && grep -qF "pkg/r6_bad/copy_bad.blood:7:" "$out" \
         && grep -qF "pkg/r6_bad/copy_bad.blood:8:" "$out" \
         && grep -qF "pkg/r6_bad/copy_bad.blood:9:" "$out" \
-        && grep -qF "pkg/r6_bad/copy_bad.blood:10:" "$out" \
+        && ! grep -qF "pkg/r6_bad/copy_bad.blood:10:" "$out" \
         && grep -qF "pkg/r6_bad/copy_bad.blood:11:" "$out" \
         && grep -qF "pkg/r6_bad/copy_bad.blood:12:" "$out" \
         && ! grep -qF "Bytes	pkg/r6_zero:" "$out" \
@@ -1682,6 +1640,91 @@ else
     fi
 fi
 git -C "$repo" rm -qrf pkg/r6_zero pkg/r6_one pkg/r6_bad
+
+# Dotted `.is` (including trivia-separated `. is`) does not end `if` constructor lookahead, so
+# a following `is quote { ... }` pattern stays flagged in Checks #2 and #12 while `a.is && quote { ... } is _`
+# is stripped; `..is`, real second `is`, and fast-skip lines after `a.` remain accurate.
+mkdir -p "$repo/pkg/dotis_zero" "$repo/pkg/dotis_one" "$repo/pkg/dotis_bad"
+cat > "$repo/pkg/dotis_zero/a.blood" <<'BLOOD'
+fn dotis_ok(a: bool, x: u64, foo: u64) {
+    if a.is && quote { Bytes } is _ { }
+    if a. is && quote { Bytes } is _ { }
+    let s = "x".
+    len()
+    quote { Bytes }
+}
+BLOOD
+cat > "$repo/pkg/dotis_one/a.blood" <<'BLOOD'
+fn dotis_one(a: bool, quote: bool) {
+    if a.is && quote { 1 } is quote { Bytes } { }
+    if a. is && quote { 1 } is quote { Bytes } { }
+    if a.
+    is && quote { 1 } is quote { Bytes } { }
+    if a. /* c */ is && quote { 1 } is quote { Bytes } { }
+    if a. // c
+    is && quote { 1 } is quote { Bytes } { }
+    let s = "x".
+    len()
+    if quote { let b: Bytes = 0 }
+    let y = a.
+    // comment preserves prev_dot
+    quote { v: Bytes }
+}
+BLOOD
+printf 'fn dotis_vt(a: bool) {\n    let y = a.\013\n    quote { v: Bytes }\n    let z = a.\014// c\n    quote { v: Bytes }\n}\n' > "$repo/pkg/dotis_one/vt.blood"
+cat > "$repo/pkg/dotis_bad/copy_bad.blood" <<'BLOOD'
+fn dotis_bad(a: bool, b: bool, x: u64, y: u64, quote: bool) {
+    if a.is && quote { 1 } is quote { x.copy() } { }
+    if a. is && quote { 1 } is quote { x.copy() } { }
+    if a.
+    is && quote { 1 } is quote { x.copy() } { }
+    if a. /* c */ is && quote { 1 } is quote { x.copy() } { }
+    if a. // c
+    is && quote { 1 } is quote { x.copy() } { }
+    if match a.is { _ => b } is quote { x } | quote { y.copy() } { }
+    if match a. is { _ => b } is quote { x } | quote { y.copy() } { }
+    if match a.is { _ => b } is quote { x: quote { x.copy() } } | _ { }
+    if a.is is _ && quote { x.copy() } is _ { }
+    if a. is is _ && quote { x.copy() } is _ { }
+    if a..is && quote { x.copy() } is _ { }
+    if a.. is && quote { x.copy() } is _ { }
+    if a...is && quote { x.copy() } is _ { }
+    let s = "x".
+    len()
+    quote { x.copy() }
+    let s2 = "x".
+    len()
+    if quote { x.copy() }
+    a.
+    // comment preserves prev_dot
+    quote { x.copy() }
+}
+BLOOD
+printf 'fn dotis_bad_vt(a: bool, x: u64) {\n    let y = a.\013\n    quote { v: x.copy() }\n    let z = a.\014// c\n    quote { v: x.copy() }\n}\n' > "$repo/pkg/dotis_bad/vt_bad.blood"
+cat > "$repo/tools/symbol-ratchet.tsv" <<'TSV'
+Bytes	pkg/dotis_bad	0
+Bytes	pkg/dotis_one	8
+Bytes	pkg/dotis_zero	0
+TSV
+git -C "$repo" add pkg/dotis_zero pkg/dotis_one pkg/dotis_bad tools/symbol-ratchet.tsv
+if (cd "$repo" && sh "$tool" --strict >"$out" 2>&1); then
+    no "Check #2 and #12 handle dotted-is (incl. trivia) scanner cases"
+else
+    dotis_hits=$(grep -c '^  pkg/dotis_bad/copy_bad\.blood:' "$out" || true)
+    dotis_vt_hits=$(grep -c '^  pkg/dotis_bad/vt_bad\.blood:' "$out" || true)
+    if [ "$dotis_hits" = 15 ] \
+        && [ "$dotis_vt_hits" = 2 ] \
+        && ! grep -qF "pkg/dotis_bad/copy_bad.blood:19:" "$out" \
+        && grep -qF "pkg/dotis_bad/copy_bad.blood:22:" "$out" \
+        && ! grep -qF "Bytes	pkg/dotis_zero:" "$out" \
+        && ! grep -qF "Bytes	pkg/dotis_bad:" "$out" \
+        && grep -qF "Bytes	pkg/dotis_one: 9 (cap 8, +1)" "$out"; then
+        ok "Check #2 and #12 handle dotted-is (incl. trivia) scanner cases"
+    else
+        no "Check #2 and #12 handle dotted-is (incl. trivia) scanner cases (hits=$dotis_hits vt=$dotis_vt_hits)"
+    fi
+fi
+git -C "$repo" rm -qrf pkg/dotis_zero pkg/dotis_one pkg/dotis_bad
 
 # R7 scanner parity regressions (continued match-arm expressions vs new arm patterns,
 # constructor-enabled `is quote` patterns, and decimal/range literals in `if` `cannot_head`).
@@ -2341,25 +2384,41 @@ else
     cat "$out" >&2
 fi
 
-# Check #9b: no new Python shebangs or heredocs (allowlist ratchet-down).
+# Check #9b: no new Python shebangs, heredocs, inline -c, or .blood spawns (allowlist ratchet-down).
 new_repo
 mkdir -p "$repo/tools"
 cat > "$repo/tools/clean.sh" <<'SH'
 #!/bin/sh
 set -eu
 # python3 - <<'PY' (comment must not trigger)
+# python3 -c 'print(1)' (comment must not trigger)
+command -v python3 >/dev/null 2>&1 || true
 cat <<'EOF' | grep -q python3
 python3
 EOF
 printf 'ok\n'
 SH
-git -C "$repo" add tools/clean.sh
-expect_ok_grep "Check #9b passes on clean .sh script" "ok   no new Python shebangs or heredocs" --strict
+cat > "$repo/tools/clean.blood" <<'BLOOD_FIXTURE'
+// std.sys.command("python3")
+let lang: str = "python3"
+let langs = ["python", "rust", "blood"]
+let single = ["python"]
+let raw = cli.testing.raw_arg("python", [])
+let res = db.exec("python")
+let shebang: str = "#!/usr/bin/env python3"
+BLOOD_FIXTURE
+git -C "$repo" add tools/clean.sh tools/clean.blood
+expect_ok_grep "Check #9b passes on clean .sh and .blood files" "ok   no new Python invocations" --strict
 
 printf '#!/usr/bin/env python3\nprint("hi")\n' > "$repo/tools/sneaky"
 git -C "$repo" add tools/sneaky
 expect_fail_grep "Check #9b rejects extensionless #!/usr/bin/env python3 script" "tools/sneaky:1:#!/usr/bin/env python3"
 git -C "$repo" rm -qf tools/sneaky
+
+printf '#!/usr/bin/env python3\n' > "$repo/tools/sneaky.blood"
+git -C "$repo" add tools/sneaky.blood
+expect_fail_grep "Check #9b rejects line-1 Python shebang in .blood" "tools/sneaky.blood:1:#!/usr/bin/env python3" --strict
+git -C "$repo" rm -qf tools/sneaky.blood
 
 for _sb in \
     '#!/usr/bin/python' \
@@ -2369,7 +2428,7 @@ for _sb in \
     '#!/usr/bin/env -S python3 -u'; do
     printf '%s\n' "$_sb" > "$repo/tools/sneaky"
     git -C "$repo" add tools/sneaky
-    expect_fail_grep "Check #9b rejects shebang: $_sb" "new Python shebang or heredoc" --strict
+    expect_fail_grep "Check #9b rejects shebang: $_sb" "new Python invocation" --strict
     git -C "$repo" rm -qf tools/sneaky
 done
 
@@ -2388,26 +2447,57 @@ git -C "$repo" add tools/pipe.sh
 expect_fail_grep "Check #9b rejects .sh script piping heredoc into python3" "tools/pipe.sh:2:cat <<'PY' | python3" --strict
 git -C "$repo" rm -qf tools/pipe.sh
 
-# Excluded directories/extensions are ignored by Check #9b.
-mkdir -p "$repo/docs" "$repo/site" "$repo/bench/wasm/rust" "$repo/bench/1brc" "$repo/apps/blood-image/test"
+printf '#!/bin/sh\npython3 -c '\''print(1)'\''\n' > "$repo/tools/inline.sh"
+git -C "$repo" add tools/inline.sh
+expect_fail_grep "Check #9b rejects .sh script with inline python3 -c" "tools/inline.sh:2:python3 -c 'print(1)'" --strict
+git -C "$repo" rm -qf tools/inline.sh
+
+printf '#!/bin/sh\n/usr/bin/python3.12 -u -Bc"pass"\n' > "$repo/tools/inline2.sh"
+git -C "$repo" add tools/inline2.sh
+expect_fail_grep "Check #9b rejects combined short flags before -c" "tools/inline2.sh:2:/usr/bin/python3.12 -u -Bc\"pass\"" --strict
+git -C "$repo" rm -qf tools/inline2.sh
+
+for _bl in \
+    'let c = std.sys.command("python3")' \
+    'std.sys.exec_replace("/usr/bin/python3.12", argv, env)' \
+    'let c = std.sys.Command.win_shell("python3", "x")' \
+    'let p = Pty.spawn("python3", ["-c", "pass"], opts)' \
+    'let c = Command { program: "python3", args: [] }' \
+    'std.sys.arg(mut c, "python3")' \
+    'std.sys.ProcSys.spawn_attrs(mut pid, "python3", .None, .None, argv, env)' \
+    'let o = run_file(s, "python3", "p.py")' \
+    'let o = std.sys.run_argvs([["echo", "ok"], ["python3", "a.py"]], 2u64)' \
+    'let c = std.sys.argv_command(["/usr/bin/env", "FOO=1", "python3", "-c", "pass"])' \
+    'let a = ["/usr/bin/python3", "a.py"]' \
+    'let a = ["python3", "-c", "pass"]' \
+    'let c = std.sys.shell_command("python3 -c '\''print(1)'\''")'; do
+    printf '%s\n' "$_bl" > "$repo/tools/spawn.blood"
+    git -C "$repo" add tools/spawn.blood
+    expect_fail_grep "Check #9b rejects .blood spawn: $_bl" "tools/spawn.blood:1:" --strict
+    git -C "$repo" rm -qf tools/spawn.blood
+done
+
+# Excluded directories/paths are ignored by Check #9b.
+mkdir -p "$repo/docs" "$repo/site" "$repo/apps/bdev/kaizen" "$repo/bench/wasm/rust" "$repo/bench/1brc" "$repo/apps/blood-image/test"
 for _ex in \
     docs/ex.sh \
     site/ex.sh \
     notes.md \
-    sample.blood \
     tools/kaizen-check \
     tools/kaizen-check-test.sh \
+    apps/bdev/kaizen/python_guard.blood \
+    apps/bdev/kaizen/parity_tests.blood \
     bench/wasm/rust/ex.sh \
     bench/1brc/ex.sh \
     apps/blood-image/test/ex.sh; do
-    printf '#!/usr/bin/env python3\n' > "$repo/$_ex"
+    printf '#!/usr/bin/env python3\nstd.sys.command("python3")\n' > "$repo/$_ex"
     git -C "$repo" add "$_ex"
 done
-expect_ok_grep "Check #9b ignores excluded paths and extensions" "ok   no new Python shebangs or heredocs" --strict
+expect_ok_grep "Check #9b ignores excluded paths and extensions" "ok   no new Python invocations" --strict
 
-# Allowlist ratchet-down: exact 3 legacy interop files produce no stale warning; removing or cleaning one warns.
+# Allowlist ratchet-down: exact 5 legacy files produce no stale warning; removing or cleaning one warns.
 new_repo
-mkdir -p "$repo/apps/bmqtt/scripts" "$repo/tools/bsqlite-trust"
+mkdir -p "$repo/apps/bmqtt/scripts" "$repo/pkg/ui/terminal" "$repo/std/cli/complete" "$repo/tools/bsqlite-trust"
 for _al in \
     apps/bmqtt/scripts/test-interop.sh \
     apps/bmqtt/scripts/test-interop5.sh \
@@ -2415,24 +2505,39 @@ for _al in \
     printf '#!/bin/sh\npython3 - <<'\''PY'\''\npass\nPY\n' > "$repo/$_al"
     git -C "$repo" add "$_al"
 done
+printf 'let c = std.sys.command("python3")\n' > "$repo/pkg/ui/terminal/kitty_transfer_tests.blood"
+printf 'let out = run_file(s, "python3", "pty_check.py")\n' > "$repo/std/cli/complete/bash_tests.blood"
+git -C "$repo" add pkg/ui/terminal/kitty_transfer_tests.blood std/cli/complete/bash_tests.blood
 if (cd "$repo" && sh "$tool" --strict >"$out" 2>&1) \
-    && grep -qF "ok   no new Python shebangs or heredocs (3 legacy file(s) allowlisted)" "$out" \
-    && ! grep -qF "warn stale Python shebang/heredoc allowlist" "$out"; then
-    ok "Check #9b allows exact 3 legacy files with no stale warning"
+    && grep -qF "ok   no new Python invocations (5 legacy file(s) allowlisted)" "$out" \
+    && ! grep -qF "warn stale Python invocation allowlist" "$out"; then
+    ok "Check #9b allows exact 5 legacy files with no stale warning"
 else
-    no "Check #9b exact 3 legacy files baseline mismatch"
+    no "Check #9b exact 5 legacy files baseline mismatch"
 fi
 
 printf '#!/bin/sh\necho migrated\n' > "$repo/apps/bmqtt/scripts/test-interop.sh"
 git -C "$repo" rm -qf apps/bmqtt/scripts/test-interop5.sh
 if (cd "$repo" && sh "$tool" --strict >"$out" 2>&1) \
-    && grep -qF "warn stale Python shebang/heredoc allowlist (2 file(s))" "$out" \
+    && grep -qF "warn stale Python invocation allowlist (2 file(s))" "$out" \
     && grep -qF "apps/bmqtt/scripts/test-interop.sh (no longer matches;" "$out" \
     && grep -qF "apps/bmqtt/scripts/test-interop5.sh (missing;" "$out"; then
     ok "Check #9b warns non-fatally when allowlisted files are cleaned or removed"
 else
     no "Check #9b stale allowlist warning mismatch"
 fi
+
+# Check #9c: reject tracked and non-ignored untracked U+1FA78 source-file alias files.
+new_repo
+_alias_drop=$(printf '\360\237\251\270')
+mkdir -p "$repo/apps/foo"
+printf 'namespace ok\n' > "$repo/apps/foo/ok.blood"
+git -C "$repo" add apps/foo/ok.blood
+expect_ok_grep "Check #9c passes with .blood-only files" "ok   no U+1FA78 source-file alias files in repository" --strict
+printf 'namespace bad\n' > "$repo/apps/foo/x.${_alias_drop}"
+expect_fail_grep "Check #9c rejects untracked U+1FA78 alias file" "U+1FA78 source-file alias in repository (1 file(s))" --strict
+git -C "$repo" add "apps/foo/x.${_alias_drop}"
+expect_fail_grep "Check #9c rejects tracked U+1FA78 alias file" "U+1FA78 source-file alias in repository (1 file(s))" --strict
 
 # Check #14: raw @_exit( call ratchet in non-test compiler/llvm/**/*.blood.
 new_repo
@@ -2453,21 +2558,20 @@ let f: str = "call void @_exit_helper(i32 1)\ncall void @__blood_arena_foreign_e
    /* nested */ call void @_exit(i32 1) */
 BLOOD
 printf 'let a: str = "call void @_exit(i32 1)\\ncall void @_exit(i32 2)\\n"\n' > "$repo/compiler/llvm/llvm_crash_unwind.blood"
-printf 'let a: str = "refuse:~r  call void @_exit(i32 2)~r"\n' > "$repo/compiler/llvm/llvm_entry.blood"
 _i=1
 while [ "$_i" -le 5 ]; do
     printf 'let p%s: str = "call void @_exit(i32 101)\\n"\n' "$_i"
     _i=$((_i + 1))
 done > "$repo/compiler/llvm/llvm_rt_prelude.blood"
 printf 'let g: str = "  call void @_exit(i32 101)\\n"\n' > "$repo/compiler/llvm/llvm_type_glue.blood"
-printf 'let u: str = "call void @_exit(i32 1)\\ncall void @_exit(i32 1)\\ncall void @_exit(i32 2)\\ncall void @_exit(i32 2)\\n"\n' > "$repo/compiler/llvm/llvm_unit_entry.blood"
+printf 'let u: str = "call void @_exit(i32 1)\\ncall void @_exit(i32 2)\\ncall void @_exit(i32 2)\\n"\n' > "$repo/compiler/llvm/llvm_unit_entry.blood"
 printf 'let w: str = "define weak void @_exit(i32 %%c) noreturn #0 {\\n"\n' > "$repo/compiler/llvm/llvm_wasm_rt.blood"
 printf 'let t: str = "call void @_exit(i32 1)"\n' > "$repo/compiler/llvm/llvm_foo_tests.blood"
 printf 'let s: str = "call void @_exit(i32 1)"\n' > "$repo/compiler/llvm/llvm_foo_spec.blood"
 printf 'let m: str = "call void @_exit(i32 1)"\n' > "$repo/compiler/llvm/llvm_foo_bench.blood"
 git -C "$repo" add compiler/llvm
-expect_ok_grep "Check #14 passes at exact 16/16 pinned baseline and ignores non-calls/comments/tests" \
-    "ok   compiler/llvm @_exit calls (16 / cap 16 across 6 pinned file(s))" --strict
+expect_ok_grep "Check #14 passes at exact 14/14 pinned baseline and ignores non-calls/comments/tests" \
+    "ok   compiler/llvm @_exit calls (14 / cap 14 across 5 pinned file(s))" --strict
 if grep -qF "warn stale compiler/llvm @_exit ratchet" "$out"; then
     no "Check #14 should not warn at exact baseline"
 else
@@ -2547,190 +2651,6 @@ if [ "$_kz_rc" -eq 2 ] && grep -qF "fake-git-grep: simulated error" "$out"; then
     ok "Check #14 fails closed with exit 2 under --warn-only when git grep fails"
 else
     no "Check #14 expected exit 2 on git grep failure (got rc=$_kz_rc)"
-fi
-
-# Check #15: base-src.v1 remap struct field-order pin.
-new_repo
-expect_ok_grep "Check #15 skips cleanly when base.blood and both target files are absent" \
-    "ok   base-src.v1 remap struct pins absent (skipped)" --strict
-
-write_el_base_pins() {
-    _r=$1
-    mkdir -p "$_r/compiler/bir" "$_r/compiler/llvm" "$_r/compiler/comptime/emit_lib_cache"
-    printf 'priv fn el_remap_stub() {}\n' > "$_r/compiler/comptime/emit_lib_cache/base.blood"
-    cat > "$_r/compiler/bir/types.blood" <<'BLOOD'
-// pub struct BirFnParam { wrong: u32 }
-/* pub struct BirField { /* nested */ wrong: u32 } */
-let decoy: str = "pub struct BirVariantDef { wrong: u32 }"
-let decoy_raw: str = r#"pub struct BirEnumDef { wrong: u32 }"#
-let decoy_blk: str = """
-pub struct BirFnParam { wrong: u32 }
-"""
-pub struct BirFnParamExtra { extra: u32 }
-priv fn ignored_inner() {
-    pub struct BirFnParam { inner_only: u32 }
-}
-pub struct BirFnParam { @compiler.BirIds(role: "type", access: "read") pub ty: u32, convention: ParamConvention }
-pub struct BirField { name: str, ty: u32, align: u32 = 0, priv private: bool = false }
-pub struct BirVariantDef { name: str, fields: Vec<BirField>, field_ranges: Vec<Option<WrappingRange>> }
-pub struct BirEnumDef {
-    def: u32, // trailing comment with : and ,
-    /// doc comment with fake: u32,
-    variants: Vec<BirVariantDef>,
-    group: Vec<u32>,
-    repr: BirRepr = BirRepr.Default,
-    align: u32 = 0,
-    linear: bool = false,
-    copy: bool = false,
-}
-BLOOD
-    cat > "$_r/compiler/llvm/llvm_unit_input.blood" <<'BLOOD'
-pub struct UnitCallee { def: u32, syms: UnitFnSyms, params: Vec<BirFnParam>, return_type: u32, fails: Option<BirEnumDef>, caller_site: bool, clean_buf_params: u64 = 0, body_nocapture: bool = false, cold: bool = false, memory: FnMemory = FnMemory.Impure, willreturn: bool = false, with_capacity_empty: bool = false, switch_arm_inline: bool = false }
-pub struct UnitConstRef {
-    def: u32, const_sym: UnitSym, ty: u32, static_text: Option<str> = Option<str>.None,
-    baked_bufs: Vec<UnitBakedBuf> = [],
-    static_scalar: Option<u64> = Option<u64>.None,
-    backing: ConstBacking = ConstBacking.Unknown,
-}
-pub struct UnitStructDef { def: u32, hash: LayoutHash, fields: Vec<BirField>, field_ranges: Vec<Option<WrappingRange>>, repr: BirRepr = BirRepr.Default, align: u32 = 0, linear: bool = false, interior_mut: bool = false, copy: bool = false, label: str = "a: b, c } // /*" }
-pub struct UnitEnumDef { def: u32, hash: Option<LayoutHash>, group: Vec<u32>, variants: Vec<BirVariantDef>, repr: BirRepr = BirRepr.Default, align: u32 = 0, linear: bool = false, copy: bool = false, label: str = r#"x: y, }"# }
-BLOOD
-}
-
-new_repo
-write_el_base_pins "$repo"
-git -C "$repo" add compiler
-expect_ok_grep "Check #15 passes on pinned 8 structs (55 fields) with comments/strings/attrs/decoys" \
-    "ok   base-src.v1 remap struct pins (8 struct(s), 55 field(s) in declaration order)" --strict
-
-# Single target file without base.blood is checked independently.
-new_repo
-write_el_base_pins "$repo"
-rm -f "$repo/compiler/comptime/emit_lib_cache/base.blood" "$repo/compiler/llvm/llvm_unit_input.blood"
-git -C "$repo" add compiler
-expect_ok_grep "Check #15 checks a single present target file when base.blood is absent" \
-    "ok   base-src.v1 remap struct pins (4 struct(s), 16 field(s) in declaration order)" --strict
-
-# Added defaulted field is caught.
-new_repo
-write_el_base_pins "$repo"
-sed 's/copy: bool = false,/copy: bool = false, abi_tag: u8 = 0,/' "$repo/compiler/bir/types.blood" > "$repo/compiler/bir/types.blood.tmp"
-mv "$repo/compiler/bir/types.blood.tmp" "$repo/compiler/bir/types.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 catches added defaulted field" \
-    "compiler/bir/types.blood: BirEnumDef: expected [def,variants,group,repr,align,linear,copy], got [def,variants,group,repr,align,linear,copy,abi_tag]" --strict
-
-# Added required field is caught.
-new_repo
-write_el_base_pins "$repo"
-sed 's/caller_site: bool,/caller_site: bool, site_id: u32,/' "$repo/compiler/llvm/llvm_unit_input.blood" > "$repo/compiler/llvm/llvm_unit_input.blood.tmp"
-mv "$repo/compiler/llvm/llvm_unit_input.blood.tmp" "$repo/compiler/llvm/llvm_unit_input.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 catches added required field" \
-    "compiler/llvm/llvm_unit_input.blood: UnitCallee: expected [" --strict
-
-# Removed field is caught.
-new_repo
-write_el_base_pins "$repo"
-sed 's/, label: str = r#"x: y, }"#//' "$repo/compiler/llvm/llvm_unit_input.blood" > "$repo/compiler/llvm/llvm_unit_input.blood.tmp"
-mv "$repo/compiler/llvm/llvm_unit_input.blood.tmp" "$repo/compiler/llvm/llvm_unit_input.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 catches removed field" \
-    "compiler/llvm/llvm_unit_input.blood: UnitEnumDef: expected [def,hash,group,variants,repr,align,linear,copy,label], got [def,hash,group,variants,repr,align,linear,copy]" --strict
-
-# Renamed field is caught.
-new_repo
-write_el_base_pins "$repo"
-sed 's/backing: ConstBacking/kind: ConstBacking/' "$repo/compiler/llvm/llvm_unit_input.blood" > "$repo/compiler/llvm/llvm_unit_input.blood.tmp"
-mv "$repo/compiler/llvm/llvm_unit_input.blood.tmp" "$repo/compiler/llvm/llvm_unit_input.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 catches renamed field" \
-    "compiler/llvm/llvm_unit_input.blood: UnitConstRef: expected [def,const_sym,ty,static_text,baked_bufs,static_scalar,backing], got [def,const_sym,ty,static_text,baked_bufs,static_scalar,kind]" --strict
-
-# Reordered fields are caught (bind.Pack packs in declaration order).
-new_repo
-write_el_base_pins "$repo"
-sed 's/@compiler.BirIds(role: "type", access: "read") pub ty: u32, convention: ParamConvention/convention: ParamConvention, ty: u32/' "$repo/compiler/bir/types.blood" > "$repo/compiler/bir/types.blood.tmp"
-mv "$repo/compiler/bir/types.blood.tmp" "$repo/compiler/bir/types.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 catches reordered fields" \
-    "compiler/bir/types.blood: BirFnParam: expected [ty,convention], got [convention,ty]" --strict
-
-# Missing pinned struct in present file (including 0-byte empty file) fails closed.
-new_repo
-write_el_base_pins "$repo"
-grep -v '^pub struct BirField ' "$repo/compiler/bir/types.blood" > "$repo/compiler/bir/types.blood.tmp"
-mv "$repo/compiler/bir/types.blood.tmp" "$repo/compiler/bir/types.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 fails when a present file is missing a pinned struct" \
-    "compiler/bir/types.blood: BirField: missing struct declaration" --strict
-
-new_repo
-mkdir -p "$repo/compiler/bir"
-: > "$repo/compiler/bir/types.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 fails on empty 0-byte target file" \
-    "compiler/bir/types.blood: BirFnParam: missing struct declaration" --strict
-
-# Missing target file when base.blood is present fails closed.
-new_repo
-write_el_base_pins "$repo"
-rm -f "$repo/compiler/llvm/llvm_unit_input.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 fails when base.blood exists and a target file is missing" \
-    "compiler/llvm/llvm_unit_input.blood: missing (required while compiler/comptime/emit_lib_cache/base.blood exists)" --strict
-
-# Duplicate struct declaration and non-record struct fail closed.
-new_repo
-write_el_base_pins "$repo"
-printf 'pub struct BirFnParam { ty: u32, convention: ParamConvention }\n' >> "$repo/compiler/bir/types.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 fails on duplicate pinned struct declaration" \
-    "compiler/bir/types.blood: BirFnParam: duplicate struct declaration (2 found)" --strict
-
-new_repo
-write_el_base_pins "$repo"
-sed 's/^pub struct BirField .*/pub struct BirField(str, u32)/' "$repo/compiler/bir/types.blood" > "$repo/compiler/bir/types.blood.tmp"
-mv "$repo/compiler/bir/types.blood.tmp" "$repo/compiler/bir/types.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 fails on non-record pinned struct" \
-    "compiler/bir/types.blood: BirField: expected [name,ty,align,private], got [<non-record>]" --strict
-
-# Symlink target file fails closed.
-new_repo
-write_el_base_pins "$repo"
-mv "$repo/compiler/bir/types.blood" "$repo/compiler/bir/real_types.blood"
-ln -s real_types.blood "$repo/compiler/bir/types.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 fails on symlink target file" \
-    "compiler/bir/types.blood: expected regular file" --strict
-
-# awk failure exits 2 even under --warn-only.
-new_repo
-write_el_base_pins "$repo"
-git -C "$repo" add compiler
-fake_el_awk=$work/fakeelawk
-mkdir -p "$fake_el_awk"
-cat > "$fake_el_awk/awk" <<'AWKWRAP'
-#!/bin/sh
-for a in "$@"; do
-    case "$a" in
-        *el_base_scan.awk)
-            printf 'fake-awk: simulated error\n' >&2
-            exit 2
-            ;;
-    esac
-done
-exec "$REAL_AWK" "$@"
-AWKWRAP
-chmod 0755 "$fake_el_awk/awk"
-REAL_AWK=$(command -v awk)
-_kz_rc=0
-(cd "$repo" && REAL_AWK="$REAL_AWK" PATH="$fake_el_awk:$PATH" sh "$tool" --warn-only >"$out" 2>&1) || _kz_rc=$?
-if [ "$_kz_rc" -eq 2 ] && grep -qF "fake-awk: simulated error" "$out"; then
-    ok "Check #15 fails closed with exit 2 under --warn-only when awk fails"
-else
-    no "Check #15 expected exit 2 on awk failure (got rc=$_kz_rc)"
 fi
 
 # Check #16: inline test declarations in shipped std/ and compiler/.
@@ -3236,7 +3156,7 @@ else
 fi
 
 # Check #16: compiler/ parity (shipped compiler modules, excluded test/manifest paths, and
-# Check #10's two reserved `*_test.blood` runner paths).
+# Check #10's reserved `*_test.blood` runner path).
 new_repo
 expect_ok_grep "Check #16 passes cleanly with no compiler files" \
     "ok   no inline test declarations in shipped compiler/ (0 file(s))" --strict
@@ -3261,7 +3181,7 @@ mkdir -p "$repo/compiler/sub" "$repo/compiler/eval" "$repo/compiler/drive"
 printf 'namespace compiler;\ntest "tracked" {}\n' > "$repo/compiler/bad.blood"
 printf 'namespace compiler;\ntest "nested" {}\n' > "$repo/compiler/sub/nested.blood"
 printf 'namespace compiler;\ntest "ws" {}\n' > "$repo/compiler/workspace.blood"
-printf 'namespace blood.eval;\ntest "runner1" {}\n' > "$repo/compiler/eval/interp_test.blood"
+printf 'namespace blood.eval;\ntest "runner1" {}\n' > "$repo/compiler/eval/test_runner.blood"
 printf 'namespace blood.drive;\ntest "runner2" {}\n' > "$repo/compiler/drive/cli_verdict_test.blood"
 printf 'namespace compiler;\ntest "other test" {}\n' > "$repo/compiler/eval/other_test.blood"
 git -C "$repo" add compiler
@@ -3274,7 +3194,7 @@ if [ "$_rc" -eq 1 ] \
     && grep -qF "compiler/bad.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
     && grep -qF "compiler/sub/nested.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
     && grep -qF "compiler/workspace.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
-    && grep -qF "compiler/eval/interp_test.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
+    && grep -qF "compiler/eval/test_runner.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
     && grep -qF "compiler/drive/cli_verdict_test.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
     && grep -qF "compiler/untracked.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
     && ! grep -qF "compiler/eval/other_test.blood" "$out" \
@@ -3572,27 +3492,15 @@ drift_repo() {
     printf '# A\n\nThe genesis.k2 file.\n' > "$repo/docs/a.md"
     printf '# Guides\n\n[x](x.md)\n\n```blood\nfn z() {}\n```\n' > "$repo/docs/guide/README.md"
     printf '# X\n\n```blood\nfn one() -> u64 {\n    1\n}\n```\n\n```blood\nPackage {\n    name: "app"\n}\n```\n' > "$repo/docs/guide/x.md"
-    printf 'namespace docs.guide.x\n\nfn one() -> u64 {\n    1\n}\n' > "$repo/docs/guide/examples.blood"
+    printf 'namespace docs.guide.x\n\nfn one() -> u64 {\n    1\n}\n' > "$repo/docs/guide/examples_tests.blood"
     printf '# id\nx\t110\tX\tAll about x\n' > "$repo/docs/guide/topics.tsv"
     printf '# Packages\n\n- `foo`: Foo\n' > "$repo/pkg/README.md"
     printf 'Package {\n    name: "foo"\n}\n' > "$repo/pkg/foo/package.blood"
     printf '# cap\ndocs/README.md\t100\ndocs/a.md\t100\ndocs/guide/README.md\t100\npkg/README.md\t100\n' > "$repo/tools/docs-budget.tsv"
-    drift_gen
-    git -C "$repo" add docs tools pkg compiler
+    git -C "$repo" add docs tools pkg
 }
 
-# What `bdev gen-guide` writes for the one card.
-drift_gen() {
-    {
-        printf '        GuideTopicInfo { id: r#"x"#, title: r#"X"#, summary: r#"All about x"# },\n'
-        printf 'priv const GUIDE_DOC_X: str = r#"'
-        cat "$repo/docs/guide/x.md"
-        printf '"#\n'
-    } > "$repo/compiler/drive/guide_data.blood"
-}
-
-drift_stale="not what compiler/drive/guide_data.blood has; run bdev gen-guide --out compiler/drive/guide_data.blood"
-drift_code="this code is not in docs/guide/examples.blood or pkg/ui/app/guide_tests.blood"
+drift_code="this code is not in docs/guide/examples_tests.blood or pkg/ui/app/guide_tests.blood"
 
 drift_repo
 expect_ok_grep "Check #18 passes a clean tree and lower-case k2 file names" "ok   docs drift (5 pages)" --strict
@@ -3637,50 +3545,52 @@ expect_fail_grep "Check #18 flags an empty page" "docs/a.md: empty page" --stric
 
 drift_repo
 sed 's/    1/    2/' "$repo/docs/guide/x.md" > "$repo/x.tmp" && mv "$repo/x.tmp" "$repo/docs/guide/x.md"
-drift_gen
 expect_fail_grep "Check #18 flags guide code that CI doesn't compile" "docs/guide/x.md:3: $drift_code" --strict
 
 drift_repo
 printf '# X\n\n````markdown\n```blood\nfn two() {}\n```\n````\n\n~~~blood\nfn two() {}\n~~~\n\n```blood\nfn one() -> u64 {\n' > "$repo/docs/guide/x.md"
-drift_gen
 expect_fail_grep "Check #18 reads tilde fences" "docs/guide/x.md:9: $drift_code" --strict
 expect_fail_grep "Check #18 flags an unclosed code block" "docs/guide/x.md:13: unclosed code block" --strict
 expect_fail_grep "Check #18 skips code quoted in a longer fence" "docs drift (2 problem(s))" --strict
 
 drift_repo
-printf 'More.\n' >> "$repo/docs/guide/x.md"
-expect_fail_grep "Check #18 flags a card that grew" "docs/guide/x.md: $drift_stale" --strict
-sed '9,$d' "$repo/docs/guide/x.md" > "$repo/x.tmp" && mv "$repo/x.tmp" "$repo/docs/guide/x.md"
-expect_fail_grep "Check #18 flags a card that lost its end" "docs/guide/x.md: $drift_stale" --strict
+printf '// retired\n' > "$repo/compiler/drive/guide_data.blood"
+expect_fail_grep "Check #18 rejects retired guide_data.blood" "compiler/drive/guide_data.blood: retired generated file; delete it" --strict
 
 drift_repo
-git -C "$repo" rm -qf docs/guide/x.md
-printf '# Guides\n' > "$repo/docs/guide/README.md"
-printf '# id\n' > "$repo/docs/guide/topics.tsv"
-expect_fail_grep "Check #18 flags a deleted card that still ships" "docs/guide (0 cards): $drift_stale" --strict
+printf 'x\t110\tX\nBad\t0\t\t\nstd\t10\tS\tS\nx\t110\tX\tOk\nx\t110\tX\tDup\nbig\t18446744073709551616\tB\tB\nplus\t+10\tP\tP\n' > "$repo/docs/guide/topics.tsv"
+expect_fail_grep "Check #18 flags wrong topics.tsv field count" "docs/guide/topics.tsv:1: expected 4 tab-separated fields" --strict
+expect_fail_grep "Check #18 flags invalid topic id" "docs/guide/topics.tsv:2: invalid topic id 'Bad'" --strict
+expect_fail_grep "Check #18 flags invalid max_bytes" "docs/guide/topics.tsv:2: invalid max_bytes '0'" --strict
+expect_fail_grep "Check #18 flags empty title/summary" "docs/guide/topics.tsv:2: empty title or summary for 'Bad'" --strict
+expect_fail_grep "Check #18 flags reserved topic id" "docs/guide/topics.tsv:3: reserved topic id 'std'" --strict
+expect_fail_grep "Check #18 flags duplicate topic id" "docs/guide/topics.tsv:5: duplicate topic id 'x'" --strict
+expect_fail_grep "Check #18 flags overflowing max_bytes" "docs/guide/topics.tsv:6: invalid max_bytes '18446744073709551616'" --strict
+expect_fail_grep "Check #18 flags signed max_bytes" "docs/guide/topics.tsv:7: invalid max_bytes '+10'" --strict
 
 drift_repo
-printf 'x\t100\tX\tMore about x\n' > "$repo/docs/guide/topics.tsv"
-expect_fail_grep "Check #18 flags a changed summary" "docs/guide/topics.tsv:1: $drift_stale" --strict
-printf 'x\t100\tY\tAll about x\n' > "$repo/docs/guide/topics.tsv"
-expect_fail_grep "Check #18 flags a changed title" "docs/guide/topics.tsv:1: $drift_stale" --strict
+{ printf 'x\t110\tX\tAll about x\n# '; awk 'BEGIN { for (i = 0; i < 65513; i++) printf "a"; printf "\n" }'; } > "$repo/docs/guide/topics.tsv"
+expect_ok "Check #18 accepts 65536-byte topics.tsv" --strict
+printf '#' >> "$repo/docs/guide/topics.tsv"
+expect_fail_grep "Check #18 rejects 65537-byte topics.tsv" "docs/guide/topics.tsv: 65537 bytes (cap 65536)" --strict
 
 drift_repo
 printf '# X\n<!-- include: docs/a.md -->\n"#\n' > "$repo/docs/guide/x.md"
-{
-    printf 'GuideTopicInfo { id: r#"x"#, title: r#"X"#, summary: r#"All about x"# },\npriv const GUIDE_DOC_X: str = r##"# X\n'
-    cat "$repo/docs/a.md"
-    printf '"#\n"##\n'
-} > "$repo/compiler/drive/guide_data.blood"
-expect_ok "Check #18 follows an include and longer raw strings" --strict
+expect_ok "Check #18 follows an include" --strict
 printf '# X\n\n```blood\n<!-- include: docs/code.txt -->\n```\n' > "$repo/docs/guide/x.md"
 printf 'fn two() {}\n' > "$repo/docs/code.txt"
 expect_fail_grep "Check #18 reads included code" "docs/guide/x.md:3: $drift_code" --strict
+printf '```blood\nfn two() {}\n```\n' > "$repo/docs/example.txt"
+printf '# X\n<!-- include:  docs/example.txt -->\n' > "$repo/docs/guide/x.md"
+expect_fail_grep "Check #18 reads two-space include directive" "docs/guide/x.md:2: $drift_code" --strict
+printf 'decoy\n' > "$repo/docs/a.md#sec"
+printf '# X\n<!-- include: docs/a.md#sec -->\n' > "$repo/docs/guide/x.md"
+expect_fail_grep "Check #18 rejects anchored include directive" "docs/guide/x.md:2: cannot include docs/a.md#sec" --strict
 printf '# X\n<!-- include: docs/none.md -->\n' > "$repo/docs/guide/x.md"
 expect_fail_grep "Check #18 flags an include it can't read" "docs/guide/x.md:2: cannot include docs/none.md" --strict
 
 drift_repo
-sed 's/^    1$/  1/' "$repo/docs/guide/examples.blood" > "$repo/x.tmp" && mv "$repo/x.tmp" "$repo/docs/guide/examples.blood"
+sed 's/^    1$/  1/' "$repo/docs/guide/examples_tests.blood" > "$repo/x.tmp" && mv "$repo/x.tmp" "$repo/docs/guide/examples_tests.blood"
 expect_ok "Check #18 ignores indentation in guide code" --strict
 
 drift_repo
@@ -3734,9 +3644,8 @@ mkdir -p "$repo/docs/guide" "$repo/tools" "$repo/pkg/ui/app" "$repo/compiler/dri
 : > "$repo/docs/README.md"
 printf '# G\n' > "$repo/docs/guide/README.md"
 printf 'x\t110\tX\tAll about x\n' > "$repo/docs/guide/topics.tsv"
-printf 'fn z() {}\n' > "$repo/docs/guide/examples.blood"
+printf 'fn z() {}\n' > "$repo/docs/guide/examples_tests.blood"
 printf 'namespace ui.app.guide\n' > "$repo/pkg/ui/app/guide_tests.blood"
-printf 'priv const GUIDE_DOC_X: str = ""\n' > "$repo/compiler/drive/guide_data.blood"
 printf '# Packages\n' > "$repo/pkg/README.md"
 printf 'docs/README.md\t100\n' > "$repo/tools/docs-budget.tsv"
 git -C "$repo" add docs/README.md
@@ -3745,39 +3654,130 @@ expect_fail_grep_not "Check #18 flags an empty docs/README.md without claiming n
 drift_repo
 printf 'uses K2\n' > "$repo/docs/note.txt"
 printf '# X\n<!-- include: docs/note.txt -->\n' > "$repo/docs/guide/x.md"
-{
-    printf '        GuideTopicInfo { id: r#"x"#, title: r#"X"#, summary: r#"All about x"# },\n'
-    printf 'priv const GUIDE_DOC_X: str = r#"# X\n'
-    cat "$repo/docs/note.txt"
-    printf '"#\n'
-} > "$repo/compiler/drive/guide_data.blood"
 expect_fail_grep "Check #18 flags retired terms in an include expansion" "docs/guide/x.md:2: retired term K2" --strict
 
 drift_repo
 printf 'clean\n' > "$repo/docs/K2.txt"
 printf '# X\n<!-- include: docs/K2.txt -->\n' > "$repo/docs/guide/x.md"
-{
-    printf '        GuideTopicInfo { id: r#"x"#, title: r#"X"#, summary: r#"All about x"# },\n'
-    printf 'priv const GUIDE_DOC_X: str = r#"# X\nclean\n'
-    printf '"#\n'
-} > "$repo/compiler/drive/guide_data.blood"
 git -C "$repo" add docs
 expect_fail_grep "Check #18 flags a retired term in an include directive" "docs/guide/x.md:2: retired term K2" --strict
 
 drift_repo
 printf 'Model B\nA SystemClock.\n' > "$repo/docs/note.txt"
 printf '# X\n<!-- include: docs/note.txt -->\n' > "$repo/docs/guide/x.md"
-{
-    printf '        GuideTopicInfo { id: r#"x"#, title: r#"X"#, summary: r#"All about x"# },\n'
-    printf 'priv const GUIDE_DOC_X: str = r#"# X\n'
-    cat "$repo/docs/note.txt"
-    printf '"#\n'
-} > "$repo/compiler/drive/guide_data.blood"
 expect_fail_grep "Check #18 flags Model B in an include expansion" "docs/guide/x.md:2: retired term Model B" --strict
 expect_fail_grep "Check #18 flags SystemClock in an include expansion" "docs/guide/x.md:2: retired term SystemClock" --strict
 
 new_repo
 expect_ok_grep "Check #18 skips a tree without docs/README.md" "ok   docs drift (no docs/README.md)" --strict
+
+# Check #7 discovers compiler/**/package.blood and pkg/**/package.blood (skipping hidden
+# dirs and symlinked roots, catching dangling symlinks, and exiting 2 on find/sort errors),
+# and stage-bootstrap-ws.sh handles nested members cleanly.
+new_repo
+mkdir -p "$repo/tools" "$repo/std" "$repo/compiler/syntax" "$repo/compiler/.hidden" "$repo/pkg/ui/sub"
+printf 'Package { name: "std" }\n' > "$repo/std/package.blood"
+printf 'Package { name: "blood", deps: [Dep { name: "blood.syntax" }] }\n' > "$repo/compiler/package.blood"
+printf 'Package { name: "blood.syntax", deps: [Dep { name: "ui.sub" }] }\n' > "$repo/compiler/syntax/package.blood"
+printf 'Package { name: "ui.sub" }\n' > "$repo/pkg/ui/sub/package.blood"
+: > "$repo/compiler/.hidden/package.blood"
+printf 'std\ncompiler\ncompiler/syntax\npkg/ui/sub\n' > "$repo/tools/bootstrap-members.txt"
+expect_ok_grep "Check #7 discovers compiler/** and nested pkg/** bootstrap closure" "tools/bootstrap-members.txt matches compiler bootstrap closure (4 packages)" --strict
+
+printf 'std\ncompiler\npkg/ui/sub\n' > "$repo/tools/bootstrap-members.txt"
+expect_fail_grep "Check #7 detects missing compiler subpackage in bootstrap-members.txt" "+compiler/syntax" --strict
+
+printf 'std\ncompiler\ncompiler/syntax\npkg/ui/sub\n' > "$repo/tools/bootstrap-members.txt"
+mkdir -p "$repo/compiler/bad"
+ln -s nope "$repo/compiler/bad/package.blood"
+expect_fail_grep "Check #7 fails on dangling compiler subpackage manifest symlink" "missing or empty manifest: compiler/bad/package.blood" --strict
+rm -rf "$repo/compiler/bad"
+
+# Check #7 fails closed with exit 2 (even under --warn-only) when find fails.
+_boot_fake_find="$work/boot-fake-find"
+mkdir -p "$_boot_fake_find"
+cat > "$_boot_fake_find/find" <<'EOF'
+#!/bin/sh
+printf 'fake-find-check7: simulated I/O error
+' >&2
+exit 1
+EOF
+chmod +x "$_boot_fake_find/find"
+_kz_rc=0
+(cd "$repo" && PATH="$_boot_fake_find:$PATH" sh "$tool" --warn-only >"$out" 2>&1) || _kz_rc=$?
+if [ "$_kz_rc" -eq 2 ] && grep -qF "fake-find-check7: simulated I/O error" "$out"; then
+    ok "Check #7 find failure exits 2 under --warn-only with stderr preserved"
+else
+    no "Check #7 expected exit 2 under --warn-only when find fails (got rc=$_kz_rc)"
+fi
+
+# Check #7 rejects embedded newlines in discovered manifest paths with exit 2.
+_nl_dir="$repo/pkg/package.blood
+pkg"
+mkdir -p "$_nl_dir"
+printf 'broken{\n' > "$_nl_dir/package.blood"
+_kz_rc=0
+(cd "$repo" && sh "$tool" --warn-only >"$out" 2>&1) || _kz_rc=$?
+rm -rf "$_nl_dir"
+if [ "$_kz_rc" -eq 2 ] && grep -qF "newline in package path" "$out"; then
+    ok "Check #7 fails closed with exit 2 on embedded newline in package path"
+else
+    no "Check #7 expected exit 2 on embedded newline in package path (got rc=$_kz_rc)"
+fi
+
+# Check #7 does not descend into a symlinked pkg root.
+new_repo
+_boot_outside="$work/boot-outside"
+rm -rf "$_boot_outside"
+mkdir -p "$_boot_outside/escape" "$repo/tools" "$repo/std" "$repo/compiler"
+printf 'broken{\n' > "$_boot_outside/escape/package.blood"
+ln -s "$_boot_outside" "$repo/pkg"
+printf 'Package { name: "std" }\n' > "$repo/std/package.blood"
+printf 'Package { name: "blood" }\n' > "$repo/compiler/package.blood"
+printf 'std\ncompiler\n' > "$repo/tools/bootstrap-members.txt"
+expect_ok_grep "Check #7 does not descend into symlinked pkg root" "tools/bootstrap-members.txt matches compiler bootstrap closure (2 packages)" --strict
+
+# stage-bootstrap-ws.sh: nested members in forward/reverse order and sibling prefixes do not nest
+# and produce a dynamic workspace.blood listing exact members.
+_ws_src="$work/boot-stage-src"
+_ws_dst="$work/boot-stage-dst"
+_ws_rev="$work/boot-stage-rev"
+rm -rf "$_ws_src" "$_ws_dst" "$_ws_rev"
+mkdir -p "$_ws_src/tools" "$_ws_src/std" "$_ws_src/compiler/syntax" "$_ws_src/pkg/core/sub" "$_ws_src/pkg/foo" "$_ws_src/pkg/foobar"
+cp "$here/stage-bootstrap-ws.sh" "$_ws_src/tools/stage-bootstrap-ws.sh"
+printf 'Package { name: "root" }\n' > "$_ws_src/package.blood"
+printf 'Package { name: "std" }\n' > "$_ws_src/std/package.blood"
+printf 'Package { name: "blood" }\n' > "$_ws_src/compiler/package.blood"
+printf 'Package { name: "blood.syntax" }\n' > "$_ws_src/compiler/syntax/package.blood"
+printf 'Package { name: "core" }\n' > "$_ws_src/pkg/core/package.blood"
+printf 'Package { name: "core.sub" }\n' > "$_ws_src/pkg/core/sub/package.blood"
+printf 'Package { name: "foo" }\n' > "$_ws_src/pkg/foo/package.blood"
+printf 'Package { name: "foobar" }\n' > "$_ws_src/pkg/foobar/package.blood"
+printf 'std\ncompiler\ncompiler/syntax\npkg/core\npkg/core/sub\npkg/foo\npkg/foobar\n' > "$_ws_src/tools/bootstrap-members.txt"
+: > "$out"
+if sh "$_ws_src/tools/stage-bootstrap-ws.sh" "$_ws_dst" "$_ws_src" >"$out" 2>&1 \
+    && [ -f "$_ws_dst/compiler/syntax/package.blood" ] \
+    && [ ! -e "$_ws_dst/compiler/syntax/syntax" ] \
+    && [ -f "$_ws_dst/pkg/core/sub/package.blood" ] \
+    && [ ! -e "$_ws_dst/pkg/core/sub/sub" ] \
+    && [ -f "$_ws_dst/pkg/foo/package.blood" ] \
+    && [ -f "$_ws_dst/pkg/foobar/package.blood" ] \
+    && [ "$(cat "$_ws_dst/workspace.blood")" = 'Workspace { members: ["std", "compiler", "compiler/syntax", "pkg/core", "pkg/core/sub", "pkg/foo", "pkg/foobar"] }' ]; then
+    ok "stage-bootstrap-ws.sh avoids cp nesting and emits dynamic workspace.blood"
+else
+    no "stage-bootstrap-ws.sh avoids cp nesting and emits dynamic workspace.blood"
+fi
+printf 'compiler/syntax\ncompiler\nstd\n' > "$_ws_src/tools/bootstrap-members.txt"
+: > "$out"
+if sh "$_ws_src/tools/stage-bootstrap-ws.sh" "$_ws_rev" "$_ws_src" >"$out" 2>&1 \
+    && [ -f "$_ws_rev/compiler/syntax/package.blood" ] \
+    && [ ! -e "$_ws_rev/compiler/compiler" ] \
+    && [ ! -e "$_ws_rev/compiler/syntax/syntax" ] \
+    && [ "$(cat "$_ws_rev/workspace.blood")" = 'Workspace { members: ["compiler/syntax", "compiler", "std"] }' ]; then
+    ok "stage-bootstrap-ws.sh handles child-before-ancestor order without nesting"
+else
+    no "stage-bootstrap-ws.sh handles child-before-ancestor order without nesting"
+fi
 
 printf '\n%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

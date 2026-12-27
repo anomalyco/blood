@@ -233,9 +233,11 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
   - `Block`: rectangular `[min(c0, c1)..=max(c0, c1)]` across `start.abs_row..=end.abs_row`, always `\n`-separated.
   - Join consecutive rows linked by `ROW_WRAP` with no `\n` (except `Block`), skip `WideTail`/`WideHead`, trim trailing
     unwrapped empty/space cells.
-- `selection_extract_html(s, sel, palette)`: HTML-escape `&`, `<`, `>`, `"`, `'` and wrap non-default styled runs
-  in `<span style="...">` using resolved hex `#rrggbb` colors from `palette` (resolving fg/bg against palette
-  `Foreground`/`Background` before swapping under `ATTR_REVERSE`; wrapped in `<pre>...</pre>`).
+- `selection_extract_html(s, sel, palette)`: HTML-escape `&`, `<`, `>`, `"`, `'` and emit every scalar `>= 0x80` as a
+  decimal numeric entity (`&#<n>;`, mapping surrogates and scalars `> 0x10FFFF` to `&#65533;`), wrapping non-default
+  styled runs in `<span style="...">` with inline CSS matching `pkg/vt/format/html.blood` and resolved hex `#rrggbb`
+  colors from `palette` (resolving fg/bg against palette `Foreground`/`Background` before swapping under
+  `ATTR_REVERSE`; wrapped in `<pre>...</pre>`).
 - `selection_evict_before(sel, evicted_rows)`: if `evicted_rows == 0`, return `.Some(sel)`.
   If `anchor.abs_row < evicted_rows || focus.abs_row < evicted_rows`, return `.None`;
   otherwise subtract `evicted_rows` from both.
@@ -326,7 +328,7 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
   6. `OSC 133 ; A / B / C / D[;exit]`: for `A`, when `s.cursor.col > 0 && s.cursor.col != s.effective_left(modes)`,
      first emit a fresh line (`CR` + `LF` respecting horizontal margins, matching `libghostty-vt`). Update `s.semantic`, call `s.invalidate_style_cache()`,
      record `PromptMark` in `s.marks`, and emit `Event.PromptMark(...)`.
-  7. Respect `modes.width_method()` via `ui.tokens.scalar_width` / `cluster_width_with` (and ZWJ/VS16/flag/GB9c width promotion
+  7. Respect `modes.width_method()` via `ui.tokens.scalar_width` / `str_width_with` (and ZWJ/VS16/flag/GB9c width promotion
      when `modes.grapheme_cluster` is true, scanning past zero-width extenders after an `InCB=Linker` for GB9c conjuncts).
      Under `?2027h`, nonzero-width `SpacingMark` scalars (e.g. Devanagari `U+093E`) remain in their own cell rather than
      collapsing `क + U+093E` into 1 cell under `WidthMethod.Unicode`, preserving `libghostty-vt` cursor advance (`काX` -> `col == 3`).
