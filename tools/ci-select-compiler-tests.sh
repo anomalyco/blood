@@ -709,6 +709,7 @@ while IFS= read -r f; do
     compiler/dev/worker.blood) pick "compiler/dev/channel_tests.blood"; pick "compiler/dev/cases_tests.blood" ;;
     compiler/dev/cases.blood) pick "compiler/dev/channel_tests.blood" ;;
     compiler/diag/render/highlight.blood|compiler/diag/render/human.blood|compiler/diag/render/human_views.blood) pick "compiler/diag/scalpel_tests.blood" ;;
+    compiler/ir/codes.blood|compiler/ir/diag.blood) pick "compiler/derive/ir_tests.blood" ;;
     compiler/eval/schema/attrs.blood) pick "compiler/eval/schema_attr_key_tests.blood" ;;
     # compiler/eval/ has no eval_tests.blood or value_tests.blood, so value.blood and
     # value/*.blood edits otherwise select zero eval suites and miss regressions such as
@@ -764,7 +765,7 @@ while IFS= read -r f; do
     compiler/llvm/llvm_type_glue/enums_closures_runtime.blood) pick "compiler/llvm/llvm_type_glue_tests.blood"; pick "compiler/llvm/llvm_drop_drain_tests.blood"; pick "compiler/llvm/llvm_frame_bounds_tests.blood"; pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
     compiler/llvm/glue/*) pick "compiler/llvm/llvm_type_glue_tests.blood" ;;
     compiler/llvm/ffi/cresults.blood) pick "compiler/llvm/llvm_cargs_tests.blood" ;;
-    compiler/llvm/ffi/trampoline_emit.blood) pick "compiler/llvm/llvm_trampoline_tests.blood"; pick "compiler/llvm/ffi_callback_tests.blood" ;;
+    compiler/llvm/ffi/trampoline_emit.blood|compiler/codegen/c_ffi.blood) pick "compiler/llvm/llvm_trampoline_tests.blood"; pick "compiler/llvm/ffi_callback_tests.blood" ;;
     compiler/llvm/ffi/trampoline.blood|compiler/llvm/unit/export.blood) pick "compiler/llvm/ffi_callback_tests.blood" ;;
     compiler/llvm/ffi/cdylib_embed.blood) pick "compiler/llvm/cdylib_trap_abi_tests.blood"; pick "compiler/llvm/library_trap_firewall_tests.blood" ;;
     compiler/llvm/body/ops.blood) pick "compiler/llvm/llvm_fn_emit_tests.blood" ;;
@@ -788,6 +789,7 @@ while IFS= read -r f; do
     compiler/llvm/llvm_rt_views.blood) pick "compiler/llvm/llvm_rt_views_tests.blood"; pick "compiler/llvm/llvm_str_byte_tests.blood"; pick "compiler/llvm/llvm_str_push_tests.blood"; pick "compiler/llvm/llvm_rt_region_tests.blood" ;;
     compiler/llvm/llvm_crash_unwind.blood|compiler/llvm/runtime/symbolize.blood|compiler/llvm/runtime/export_frame.blood) pick "compiler/llvm/llvm_unit_unwind_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood"; pick "compiler/llvm/crash_trace_tests.blood"; pick "compiler/llvm/stack_cap_unwind_tests.blood"; pick "compiler/llvm/llvm_hot_unwind_tests.blood"; pick "compiler/llvm/llvm_mutex_unwind_tests.blood"; pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
     compiler/llvm/llvm_unit_rt.blood|compiler/llvm/llvm_unit.blood|compiler/llvm/llvm_body.blood|compiler/llvm/llvm_unit/decls.blood|compiler/llvm/llvm_unit_input.blood|compiler/codegen/sanitizer.blood) pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
+    compiler/codegen/unit_input.blood) pick "compiler/llvm/llvm_sanitizer_tests.blood"; pick "compiler/llvm/llvm_unit_input_tests.blood"; pick "compiler/llvm/llvm_unit_keys_tests.blood"; pick "compiler/llvm/llvm_consts_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood"; pick "compiler/llvm/llvm_rt_sigs_tests.blood"; pick "compiler/llvm/llvm_r2_ssot_tests.blood"; pick "compiler/llvm/llvm_unit_tests.blood"; pick "compiler/llvm/clmul_x86_tests.blood"; pick "compiler/prove/verify_bir_unit_leaves_tests.blood" ;;
     compiler/drive/qv2/import.blood) pick "compiler/drive/qv2/import_source_tests.blood" ;;
     compiler/llvm/body/wasm.blood|compiler/llvm/runtime/freestanding.blood|compiler/llvm/runtime/wasm.blood|compiler/llvm/runtime/wasm_math.blood) pick "compiler/llvm/llvm_wasm_rt_tests.blood"; pick "compiler/llvm/llvm_wasm32_tests.blood"; pick "compiler/llvm/llvm_wasm32_gep_tests.blood" ;;
     compiler/llvm/runtime/libc.blood) pick "compiler/llvm/llvm_runtime_c_tests.blood" ;;
@@ -987,7 +989,7 @@ while IFS= read -r cf; do
     compiler/llvm/llvm_unit_rt.blood)
       pick "compiler/llvm/llvm_preamble_tests.blood"
       ;;
-    compiler/llvm/runtime/sigs.blood)
+    compiler/llvm/runtime/sigs.blood|compiler/codegen/unit_input.blood)
       pick "compiler/llvm/ffi_callback_tests.blood"
       ;;
     compiler/lint/types.blood|compiler/drive/lint/fix_plan.blood|compiler/drive/lint/run.blood)
