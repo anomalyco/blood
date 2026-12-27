@@ -4581,5 +4581,27 @@ check_select r_fork_suites "compiler/emit/direct/leaves.blood selects cache_key_
 compiler/emit/cache_key_prop_tests.blood
 compiler/emit/fork_opt_tests.blood
 EOF
+init_repo r_fork_backend_suites
+put_file r_fork_backend_suites compiler/llvm/llvm_rt_glue.blood 'fn g() -> u32 { 1 }'
+put_file r_fork_backend_suites compiler/llvm/llvm_type_glue_tests.blood 'test "tg" {}'
+put_file r_fork_backend_suites compiler/llvm/fork_emit_tests.blood 'test "fe" {}'
+put_file r_fork_backend_suites compiler/eval/interp.blood 'fn i() -> u32 { 1 }'
+put_file r_fork_backend_suites compiler/eval/budget_tests.blood 'test "b" {}'
+put_file r_fork_backend_suites compiler/eval/fork_eval_tests.blood 'test "fv" {}'
+commit_all r_fork_backend_suites base
+
+put_file r_fork_backend_suites compiler/llvm/llvm_rt_glue.blood 'fn g() -> u32 { 2 }'
+commit_all r_fork_backend_suites edit-glue
+check_select r_fork_backend_suites "compiler/llvm/llvm_rt_glue.blood selects fork_emit and type_glue tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/llvm/fork_emit_tests.blood
+compiler/llvm/llvm_type_glue_tests.blood
+EOF
+
+put_file r_fork_backend_suites compiler/eval/interp.blood 'fn i() -> u32 { 2 }'
+commit_all r_fork_backend_suites edit-interp
+check_select r_fork_backend_suites "compiler/eval/interp.blood selects budget and fork_eval tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/eval/budget_tests.blood
+compiler/eval/fork_eval_tests.blood
+EOF
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

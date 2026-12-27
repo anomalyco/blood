@@ -1044,6 +1044,14 @@ while IFS= read -r cf; do
     compiler/llvm/runtime/sigs.blood|compiler/codegen/unit_input.blood)
       pick "compiler/llvm/ffi_callback_tests.blood"
       ;;
+    compiler/llvm/llvm_rt_glue.blood|compiler/llvm/llvm_body.blood|\
+    compiler/llvm/llvm_unit/decls.blood|compiler/asm/native.blood|\
+    compiler/asm/native/own.blood)
+      pick "compiler/llvm/fork_emit_tests.blood"
+      ;;
+    compiler/eval/interp.blood|compiler/eval/vm_exec.blood)
+      pick "compiler/eval/fork_eval_tests.blood"
+      ;;
     compiler/lint/types.blood|compiler/lint/copy_rules.blood|compiler/lint/copy_rules/*|\
     compiler/drive/lint/fix_plan.blood|compiler/drive/lint/run.blood)
       pick "compiler/lint/fixable_tests.blood"
