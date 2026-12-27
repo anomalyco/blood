@@ -99,6 +99,7 @@ pub struct Wave {
     served: Set<blood_core.Product> = Set.new()
     removed: Set<blood_core.DefId> = Set.new()
     reconcile: bool = false
+    profile: bool = false
     // `reserve_cold` has sized this wave's tables; a second call would only reserve again.
     reserved: bool = false
     // Digest known, payload unopened. Installation can move the frame.
@@ -1047,6 +1048,10 @@ priv fn attempt_task<S: blood_core.Stage<WaveRecorder>>(
         r.ring = move state.current
         r.programs = move wave.programs
         r.memo = move wave.memo
+        r.profile = wave.profile
+        r.access = blood.drive_core.AccessPhaseStats {}
+        r.bir_verify_ns = 0
+        let cpu0: Option<u64> = if wave.profile { std.rt.thread_cpu_ns() } else { .None }
         let producing = std.rt.monotonic_ns()
         let result = if grouped {
             try body_attempt(mut r, product, true, mut state.work)
@@ -1056,13 +1061,26 @@ priv fn attempt_task<S: blood_core.Stage<WaveRecorder>>(
             try blood_core.Stage.produce(stage, mut r, product)
         }
         let elapsed = std.rt.monotonic_ns() - producing
+        let cpu_delta: Option<u64> = if wave.profile { blood.drive_core.profile_cpu_delta_ns(cpu0, std.rt.thread_cpu_ns()) } else { .None }
         cache.stats.producer_ns += elapsed
         let code = if grouped { 0u64 } else { phase_code(product.phase) }
+        if wave.profile {
+            match cpu_delta {
+                .Some(c) => cache.stats.cpu[code] = std.u64.saturating_add(cache.stats.cpu[code], c)
+                .None => cache.stats.cpu_missing_mask = cache.stats.cpu_missing_mask | (1u64 << code)
+            }
+        }
         cache.stats.passes[code] += 1
         cache.stats.single[code] += elapsed
         if r.demands.len() > 0 {
             cache.stats.demand[code] += elapsed
             cache.stats.rerun[code] += 1
+        }
+        if wave.profile {
+            cache.stats.access.add(r.access)
+            cache.stats.bir_verify_ns = std.u64.saturating_add(cache.stats.bir_verify_ns, r.bir_verify_ns)
+            r.access = blood.drive_core.AccessPhaseStats {}
+            r.bir_verify_ns = 0
         }
         wave.computed = move r.settled
         r.settled = Map.new()
@@ -2823,6 +2841,21 @@ priv fn retire_member(mut cache: Cache, mut wave: Wave, id: blood_core.DefId) ne
     }
 }
 
+/// Pre-seed `scan.seen` with already-marked tasks without interning unseen subjects
+/// (an uninterned subject cannot own a stored memo, keeping `.ReadOnly` waves clean).
+priv fn seed_seen_tasks(
+    mut cache: Cache,
+    mut scan: ReaderScan,
+    tasks: Set<blood_core.Product>,
+) needs { std.sys.Fs } fails { CacheFault } {
+    for p in tasks.items_view() {
+        let ord = cache.ordinals.find(task_subject(p.subject, p.specialization))?
+        if ord != 0 {
+            let _ = scan.seen.insert((ord.to_u64() << 4) | phase_code(p.phase))
+        }
+    }
+}
+
 /// A selection demands only the current graph. Mark its remaining previous
 /// reverse closure, including peer sites and negative reads, without running
 /// any reader. When `settle_selection_cutoff` already scanned `wave.changed`,
@@ -2832,19 +2865,27 @@ priv fn retire_member(mut cache: Cache, mut wave: Wave, id: blood_core.DefId) ne
 priv fn mark_readers(
     mut cache: Cache,
     mut wave: Wave,
-    move direct: Option<Vec<u64>>,
+    move direct: Option<Vec<u64>> = .None,
 ) needs { std.sys.Fs } fails { CacheFault } {
-    let todo: Vec<u64> = match move direct {
-        .Some(words) => move words
-        .None => {
-            let found: Vec<u64> = []
-            for key in wave.changed.items_view() {
-                found.append_move(readers(mut cache, .Input(key))?)
+    let scan = ReaderScan {}
+    let todo: Vec<u64> = []
+    seed_seen_tasks(mut cache, mut scan, wave.affected)?
+    for p in wave.invalidated.items_view() {
+        let word = cache.ordinals.task(p)?
+        if scan.seen.insert(word) { todo.push(word) }
+    }
+    match move direct {
+        .Some(words) => {
+            for word in words {
+                if scan.seen.insert(word) { todo.push(word) }
             }
-            move found
+        }
+        .None => {
+            for key in wave.changed.items_view() {
+                readers_into(mut cache, .Input(key), mut scan, mut todo)?
+            }
         }
     }
-    for p in wave.invalidated.items_view() { todo.push(cache.ordinals.task(p)?) }
     loop {
         let task = todo.pop() ?? break
         let p = task_product(mut cache, task)?
@@ -2852,10 +2893,13 @@ priv fn mark_readers(
         let _ = wave.invalidated.insert(p)
         let probe = blood_core.Probe { product: p, domain: wave.domains.at(p.phase) }
         let .Some((at, i)) = read_memo_slot(mut cache, probe)? else { continue }
-        for peer in cache.rows[at].memos[i].peers { todo.push(peer.task.to_u64()) }
+        for peer in cache.rows[at].memos[i].peers {
+            let pw = peer.task.to_u64()
+            if scan.seen.insert(pw) { todo.push(pw) }
+        }
         let sites = output_sites(cache, task.to_u32(), cache.rows[at].memos[i])
         for site in sites {
-            todo.append_move(readers(mut cache, site)?)
+            readers_into(mut cache, site, mut scan, mut todo)?
         }
     }
 }
@@ -2884,9 +2928,15 @@ priv fn clean_for_parent(wave: Wave, reads: [blood_core.Read]) -> bool {
 /// retired `.Instance` are masked from `std.front`, blocked from `replay_std`,
 /// and retired when un-demanded.
 priv fn mark_target_readers(mut cache: Cache, mut wave: Wave, transitive: bool) needs { std.sys.Fs } fails { CacheFault } {
+    let scan = ReaderScan {}
     let todo: Vec<u64> = []
-    if cache.options_changed { todo.append_move(readers(mut cache, .Input(close_target_key()))?) }
-    if cache.instance_changed { todo.append_move(readers(mut cache, .Input(instance_target_key()))?) }
+    seed_seen_tasks(mut cache, mut scan, wave.target_affected)?
+    if cache.options_changed {
+        readers_into(mut cache, .Input(close_target_key()), mut scan, mut todo)?
+    }
+    if cache.instance_changed {
+        readers_into(mut cache, .Input(instance_target_key()), mut scan, mut todo)?
+    }
     loop {
         let task = todo.pop() ?? break
         let p = task_product(mut cache, task)?
@@ -2894,10 +2944,13 @@ priv fn mark_target_readers(mut cache: Cache, mut wave: Wave, transitive: bool) 
         if !transitive { continue }
         let probe = blood_core.Probe { product: p, domain: wave.domains.at(p.phase) }
         let .Some((at, i)) = read_memo_slot(mut cache, probe)? else { continue }
-        for peer in cache.rows[at].memos[i].peers { todo.push(peer.task.to_u64()) }
+        for peer in cache.rows[at].memos[i].peers {
+            let pw = peer.task.to_u64()
+            if scan.seen.insert(pw) { todo.push(pw) }
+        }
         let sites = output_sites(cache, task.to_u32(), cache.rows[at].memos[i])
         for site in sites {
-            todo.append_move(readers(mut cache, site)?)
+            readers_into(mut cache, site, mut scan, mut todo)?
         }
     }
 }
@@ -3086,9 +3139,9 @@ pub fn run_wave<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Cache, 
 fn run_wave_seeded<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Cache, mut owner: blood.store_v2.Session, stage: S, request: QueryRequest, bake_scope: QueryScope, bake_durable: [str], publication: Publication, move pin: blood_core.SnapshotView) -> Wave needs { std.sys.Fs } fails { QueryFault } {
     if pin.fence != cache.pin.fence || cache.pin != CacheStamp.of(owner) { fail QueryFault.Source(.Superseded) }
     cache.read_only = publication is .ReadOnly
-    cache.stats.prof.on = (provide { std.sys.SystemEnv } { std.sys.env_knob("QUERY_PROFILE") } ?? "") == "1"
+    cache.stats.prof.on = request.profile || (provide { std.sys.SystemEnv } { std.sys.env_knob("QUERY_PROFILE") } ?? "") == "1"
     let start_wave = std.rt.monotonic_ns()
-    let wave = Wave { selection: request.index is .Selection, domains: request.domains, parameters: copy_parameters(request)?, publication, admitted_fence: .Some(cache.pin.fence) }
+    let wave = Wave { selection: request.index is .Selection, profile: cache.stats.prof.on, domains: request.domains, parameters: copy_parameters(request)?, publication, admitted_fence: .Some(cache.pin.fence) }
     if request.collect_dependencies { wave.planner.pin = .Some(cache.pin) }
     let delta_empty = false
     let events_empty = false
@@ -5566,6 +5619,24 @@ priv fn frontier_work(mut stats: QueryStats, phase: blood_core.Phase, t: Ticket)
     stats.phases[b].calls += 1
     stats.phases[b].worker_ns += t.worker_ns
     stats.phases[b].pack_ns += t.pack_ns
+    stats.worker_calls = std.u64.saturating_add(stats.worker_calls, 1)
+    stats.worker_elapsed_ns = std.u64.saturating_add(stats.worker_elapsed_ns, t.worker_ns)
+    stats.pack[code] = std.u64.saturating_add(stats.pack[code], t.pack_ns)
+    stats.pack_mask = stats.pack_mask | (1u64 << code)
+    if stats.prof.on {
+        stats.access.add(t.access)
+        stats.bir_verify_ns = std.u64.saturating_add(stats.bir_verify_ns, t.bir_verify_ns)
+        match t.cpu_ns {
+            .Some(c) => {
+                stats.cpu[code] = std.u64.saturating_add(stats.cpu[code], c)
+                stats.worker_cpu_ns = std.u64.saturating_add(stats.worker_cpu_ns, c)
+            }
+            .None => {
+                stats.cpu_missing_mask = stats.cpu_missing_mask | (1u64 << code)
+                stats.worker_cpu_missing = true
+            }
+        }
+    }
     stats.single[code] += t.worker_ns
     stats.passes[code] += 1
     if t.answer is .NeedInput | .Waiting {

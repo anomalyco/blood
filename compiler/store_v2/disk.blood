@@ -164,6 +164,10 @@ pub fn Session.load_page(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.F
         false
     } catch {
         DiskFault.Corrupt => true
+        DiskFault.Unavailable => {
+            require_incarnation(s.dir, s.anchor.format)?
+            fail DiskFault.Unavailable
+        }
         _ => ?
     }
     if backing_corrupt || !s.store.pages.has(h) {
@@ -221,6 +225,19 @@ priv fn scrub_block_into(mut pages: Forest, fd: std.os.Fd, block: Block, start: 
 /// get scrubbed by this check, and staged uncommitted objects are preserved on
 /// success. A page two revisions share is walked once.
 pub fn Session.audit(mut s: Session) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    audit_session(mut s, .Unlocked)?
+}
+
+@derive(Copy, Eq)
+priv enum AuditLock {
+    Unlocked
+    SharedHeld
+}
+
+priv fn audit_session(
+    mut s: Session,
+    lock_state: AuditLock,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let durable_gen = s.anchor.fence.generation.value != 0
     errdefer {
         if durable_gen { reset_backing_state(mut s) }
@@ -261,17 +278,24 @@ pub fn Session.audit(mut s: Session) needs { std.sys.Fs } fails { DiskFault, std
     if durable_gen {
         let pack_corrupt = false
         let pack: Option<(Vec<u8>, Map<blood_core.ContentDigest, (u64, u64)>)> = try {
-            read_backing_pack(s.dir)?
+            read_backing_pack(s.dir, s.std_backing_dir)?
         } catch {
             DiskFault.Corrupt => {
                 pack_corrupt = true
                 .None
             }
+            DiskFault.Unavailable => {
+                if lock_state is .Unlocked { require_incarnation(s.dir, s.anchor.format)? }
+                fail DiskFault.Unavailable
+            }
             _ => ?
         }
-        if pack_corrupt { corrupt_or_superseded(s.dir, s.anchor.format)? }
+        if pack_corrupt {
+            if lock_state is .Unlocked { corrupt_or_superseded(s.dir, s.anchor.format)? }
+            fail DiskFault.Corrupt
+        }
         if move pack is .Some((bytes, index)) {
-            require_incarnation(s.dir, s.anchor.format)?
+            if lock_state is .Unlocked { require_incarnation(s.dir, s.anchor.format)? }
             fresh.attach(move bytes, move index)
         }
     }
@@ -291,7 +315,10 @@ pub fn Session.audit(mut s: Session) needs { std.sys.Fs } fails { DiskFault, std
             Demand { damaged: true, .. } => fail DiskFault.Corrupt
             Demand { damaged: false, .. } => true
         }
-        if scrub_missing { corrupt_or_superseded(s.dir, s.anchor.format)? }
+        if scrub_missing {
+            if lock_state is .Unlocked { corrupt_or_superseded(s.dir, s.anchor.format)? }
+            fail DiskFault.Corrupt
+        }
     }
     // Deduplicate pending objects only against durable local `fresh.objects`,
     // never against backing, so a backing-only staged blob cannot be dropped
@@ -324,6 +351,7 @@ pub fn Session.audit(mut s: Session) needs { std.sys.Fs } fails { DiskFault, std
     s.store.pages = move fresh
     if durable_gen {
         s.backing_index = .None
+        s.std_backing_index = .None
         s.verified_backing_at = .None
     }
 }
@@ -377,17 +405,43 @@ priv fn read_records(
     raw
 }
 
-pub fn recover_tip(dir: str) -> Session needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } { open_session(dir, true)? }
+/// Recover the store tip at `dir`. `backing` supplies the running toolchain's immutable
+/// `backing.pack` / `genesis.k2` directory and verification mode when `dir` holds a digest-only
+/// `backing.seal` (never resolved from `dir` itself). Under `BackingVerify.Audit`, a published
+/// `backing.seal` store is audited in full while holding the shared `$dir/owner` lock.
+pub fn recover_tip(
+    dir: str,
+    backing: StdBacking = blood.store_v2.StdBacking.empty(),
+) -> Session needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    open_session(dir, true, backing)?
+}
 
-priv fn open_session(dir: str, thin: bool) -> Session needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+priv fn open_session(
+    dir: str,
+    thin: bool,
+    backing: StdBacking = blood.store_v2.StdBacking.empty(),
+) -> Session needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let lock = lock_owner(dir, .Shared, .None)?
     defer std.sys.close_quiet(move lock)
     let ledger = std.bytes.Bytes.new()
-    session_at(dir, disk_anchor(dir)?, thin, mut ledger)?
+    let session = session_at(dir, disk_anchor(dir)?, thin, backing.dir, mut ledger)?
+    if backing.verify is .Audit && session.anchor.fence.generation.value != 0 {
+        let is_sealed = match open_backing_pin(dir)? {
+            .Absent => false
+            .Local(fd, _) => { std.sys.close_quiet(move fd); false }
+            .Sealed(_) => true
+        }
+        if is_sealed { audit_session(mut session, .SharedHeld)? }
+    }
+    session
 }
 
 priv fn session_at(
-    dir: str, anchor: Anchor, thin: bool, mut ledger: std.bytes.Bytes,
+    dir: str,
+    anchor: Anchor,
+    thin: bool,
+    std_backing_dir: Option<str>,
+    mut ledger: std.bytes.Bytes,
 ) -> Session needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let fd = read_part(dir, anchor.format, "objects")?
     defer std.sys.close_quiet(move fd)
@@ -398,7 +452,8 @@ priv fn session_at(
     let session = Session {
         dir: dir.clone(), store: move inv.store, anchor, history_len,
         base: move inv.base, directory: Directory { pages: [] }, frames: move inv.frames,
-        durable_count: inv.count, sparse, latest: inv.latest, blocks: [], reads
+        durable_count: inv.count, std_backing_dir: normalize_std_backing_dir(std_backing_dir),
+        sparse, latest: inv.latest, blocks: [], reads
     }
     let bfd: Option<std.os.Fd> = .None
     defer close_backing_fd(move bfd)

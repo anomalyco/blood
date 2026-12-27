@@ -2569,6 +2569,18 @@ else
     no "Check #9b stale allowlist warning mismatch"
 fi
 
+# Check #9c: reject tracked and non-ignored untracked U+1FA78 source-file alias files.
+new_repo
+_alias_drop=$(printf '\360\237\251\270')
+mkdir -p "$repo/apps/foo"
+printf 'namespace ok\n' > "$repo/apps/foo/ok.blood"
+git -C "$repo" add apps/foo/ok.blood
+expect_ok_grep "Check #9c passes with .blood-only files" "ok   no U+1FA78 source-file alias files in repository" --strict
+printf 'namespace bad\n' > "$repo/apps/foo/x.${_alias_drop}"
+expect_fail_grep "Check #9c rejects untracked U+1FA78 alias file" "U+1FA78 source-file alias in repository (1 file(s))" --strict
+git -C "$repo" add "apps/foo/x.${_alias_drop}"
+expect_fail_grep "Check #9c rejects tracked U+1FA78 alias file" "U+1FA78 source-file alias in repository (1 file(s))" --strict
+
 # Check #14: raw @_exit( call ratchet in non-test compiler/llvm/**/*.blood.
 new_repo
 mkdir -p "$repo/compiler/llvm/llvm_calls" "$repo/tools"

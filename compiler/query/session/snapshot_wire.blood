@@ -180,15 +180,16 @@ priv struct PendingCloseWrite {
 }
 
 /// Commit-time header of a verified `CloseManifest` frame, keyed by its BLAKE3 frame trailer digest
-/// so `close_commit_pending_write` skips re-inflating and re-unpacking the full manifest when the
-/// file on disk is unchanged. Construct only from a verified decode of the frame whose trailer is
-/// `digest`.
+/// and optional same-process `stat_fd` snapshot so `close_commit_pending_write` skips re-reading,
+/// re-inflating, and re-unpacking the full manifest when the file on disk is unchanged. Construct
+/// only from a verified decode of the frame whose trailer is `digest`; `stat` is never persisted.
 @derive(Eq)
 priv struct CloseManifest.Head {
     priv digest: blood_core.ContentDigest
     priv seal: CloseSealRef
     priv tail_digest: blood_core.ContentDigest
     priv buckets: Vec<CloseBucketRef>
+    priv stat: Option<std.sys.Stat> = .None
 }
 
 priv struct RawLazyChecked {
@@ -365,14 +366,30 @@ priv fn close_frame_decode_verified(bytes: [u8], end: u64) -> Option<Vec<u8>> {
     .None
 }
 
-/// Opens `path` once without following a final-component symlink, verifies via `stat_fd` that it
-/// is a regular file within the frame size bounds, and reads strictly `st.len` bytes from that
-/// same descriptor (probing one extra byte to reject concurrent growth and checking EOF on shrink).
-priv fn close_read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let fd = (try std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)).ok() ?? return .None
-    defer std.sys.close_quiet(move fd)
-    let st = (try std.sys.Fs.stat_fd(fd)).ok() ?? return .None
-    if !(st.kind is .File) || st.len < CLOSE_FRAME_HEADER + CLOSE_FRAME_TRAILER || st.len > QUERY_UNPACK_LIMIT { return .None }
+priv fn close_frame_stat_in_bounds(st: std.sys.Stat) -> bool {
+    st.kind is .File && st.len >= CLOSE_FRAME_HEADER + CLOSE_FRAME_TRAILER && st.len <= QUERY_UNPACK_LIMIT
+}
+
+priv fn close_manifest_stat_ok(st: std.sys.Stat) -> bool {
+    close_frame_stat_in_bounds(st) && st.nlink == 1u64 && st.file_id() is .Some(_)
+}
+
+priv fn close_manifest_stat_matches(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    close_manifest_stat_ok(a) && close_manifest_stat_ok(b) &&
+        a.file_id() == b.file_id() && a.len == b.len &&
+        a.modified == b.modified && a.changed == b.changed && a.mode == b.mode
+}
+
+priv fn close_stable_manifest_stat(fd: std.os.Fd, before: std.sys.Stat) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    if !close_manifest_stat_ok(before) { return .None }
+    let .Some(after) = (try std.sys.Fs.stat_fd(fd)).ok() else { return .None }
+    if close_manifest_stat_matches(before, after) { .Some(before) } else { .None }
+}
+
+/// Reads strictly `st.len` bytes from an already-opened descriptor (probing one extra byte to
+/// reject concurrent growth and checking EOF on shrink).
+priv fn close_read_fd_exact(fd: std.os.Fd, st: std.sys.Stat) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if !close_frame_stat_in_bounds(st) { return .None }
     let want = st.len
     let limit = want + 1u64
     let init_cap = std.num.min<u64>(limit, CLOSE_READ_PREALLOC_CAP)
@@ -385,6 +402,33 @@ priv fn close_read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     }
     if out.len() != want { return .None }
     .Some(out.into_vec())
+}
+
+/// Reads only the trailing 32-byte frame digest (plus one probe byte for concurrent growth) and
+/// confirms `stat_fd` still matches `st` after the read.
+priv fn close_trailer_matches_fd(fd: std.os.Fd, st: std.sys.Stat, want: blood_core.ContentDigest) -> bool needs { std.sys.Fs } {
+    if !close_manifest_stat_ok(st) { return false }
+    let start = st.len - CLOSE_FRAME_TRAILER
+    let limit = CLOSE_FRAME_TRAILER + 1u64
+    let out = std.bytes.Bytes.with_capacity(limit)
+    while out.len() < limit {
+        let at = start + out.len()
+        let got = (try std.sys.Fs.read_at(fd, at, limit - out.len(), mut out)).ok() ?? return false
+        if got == 0u64 { break }
+    }
+    if out.len() != CLOSE_FRAME_TRAILER { return false }
+    if blood_core.ContentDigest.load_le(out.view_of(), 0u64) != .Some(want) { return false }
+    close_stable_manifest_stat(fd, st) is .Some(_)
+}
+
+/// Opens `path` once without following a final-component symlink, verifies via `stat_fd` that it
+/// is a regular file within the frame size bounds, and reads strictly `st.len` bytes from that
+/// same descriptor (probing one extra byte to reject concurrent growth and checking EOF on shrink).
+priv fn close_read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let fd = (try std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)).ok() ?? return .None
+    defer std.sys.close_quiet(move fd)
+    let st = (try std.sys.Fs.stat_fd(fd)).ok() ?? return .None
+    close_read_fd_exact(fd, st)
 }
 
 /// Verify that `path` holds a frame matching `tag` and `expected` without inflating the payload.
@@ -401,12 +445,14 @@ priv fn close_file_matches_frame(
 priv fn close_manifest_head(
     digest: blood_core.ContentDigest,
     manifest: CloseManifest,
+    stat: Option<std.sys.Stat>,
 ) -> CloseManifest.Head {
     CloseManifest.Head {
         digest,
         seal: manifest.seal.clone(),
         tail_digest: manifest.tail_digest,
         buckets: manifest.buckets.clone(),
+        stat,
     }
 }
 
@@ -423,26 +469,50 @@ priv fn close_decode_manifest_verified(bytes: [u8], end: u64) -> Option<CloseMan
 
 priv fn close_read_manifest_with_digest(
     path: str,
-) -> Option<(CloseManifest, blood_core.ContentDigest)> needs { std.sys.Fs } {
-    let raw = close_read_file(path) ?? return .None
+) -> Option<(CloseManifest, blood_core.ContentDigest, Option<std.sys.Stat>)> needs { std.sys.Fs } {
+    let fd = (try std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)).ok() ?? return .None
+    defer std.sys.close_quiet(move fd)
+    let st = (try std.sys.Fs.stat_fd(fd)).ok() ?? return .None
+    let raw = close_read_fd_exact(fd, st) ?? return .None
+    let pinned = close_stable_manifest_stat(fd, st)
     let bytes = raw.view_of()
     let (end, digest) = close_frame_verify(CLOSE_MANIFEST_TAG, bytes, .None) ?? return .None
     let manifest = close_decode_manifest_verified(bytes, end) ?? return .None
-    .Some((move manifest, digest))
+    .Some((move manifest, digest, pinned))
 }
 
-/// Read the commit-time header of `path`. When `prior` matches the verified BLAKE3 frame digest of
-/// the bytes currently on disk, reuse `prior` without re-inflating or re-unpacking the manifest;
-/// otherwise decode and validate the full frame.
+/// Read the commit-time header of `path` from one no-follow descriptor.
+///
+/// When `prior` carries a same-process `stat` matching `stat_fd` (regular file, `nlink == 1`,
+/// non-zero `file_id`, equal `len`, `modified`, `changed`, and `mode`) and the trailing 32-byte
+/// digest still equals `prior.digest`, reuse `prior` without re-reading the payload. This relies on
+/// `close_write_manifest_atomic` replacing `m-*.bin` via `write_atomic` (a fresh inode); an
+/// in-place same-length edit preserving the trailer within one timestamp tick is not detected, and
+/// `close_cache_env_bypass` (`BLOOD_VERIFY=1|full`, `BLOOD_QUERY_V2_COLD=1`) forces a full read.
+/// Otherwise read and verify the full frame, reusing `prior` when the verified digest matches or
+/// decoding the new manifest.
 priv fn close_read_manifest_head(
     path: str,
     move prior: Option<CloseManifest.Head>,
 ) -> Option<CloseManifest.Head> needs { std.sys.Fs } {
-    let raw = close_read_file(path) ?? return .None
+    let fd = (try std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)).ok() ?? return .None
+    defer std.sys.close_quiet(move fd)
+    let st = (try std.sys.Fs.stat_fd(fd)).ok() ?? return .None
+    if !close_frame_stat_in_bounds(st) { return .None }
+    let fast = if prior is .Some(head) && head.stat is .Some(want_st) &&
+        !close_cache_env_bypass() && close_manifest_stat_matches(want_st, st) {
+        close_trailer_matches_fd(fd, st, head.digest)
+    } else { false }
+    if fast { return move prior }
+    let raw = close_read_fd_exact(fd, st) ?? return .None
+    let pinned = close_stable_manifest_stat(fd, st)
     let bytes = raw.view_of()
     let (end, digest) = close_frame_verify(CLOSE_MANIFEST_TAG, bytes, .None) ?? return .None
     if move prior is .Some(head) {
-        if head.digest == digest { return .Some(move head) }
+        if head.digest == digest {
+            head.stat = pinned
+            return .Some(move head)
+        }
     }
     let manifest = close_decode_manifest_verified(bytes, end) ?? return .None
     .Some(CloseManifest.Head {
@@ -450,6 +520,7 @@ priv fn close_read_manifest_head(
         seal: move manifest.seal,
         tail_digest: manifest.tail_digest,
         buckets: move manifest.buckets,
+        stat: pinned,
     })
 }
 
