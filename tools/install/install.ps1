@@ -498,7 +498,7 @@ function Assert-BloodManifestDestinationsSafe {
         [AllowNull()]$Manifest
     )
 
-    foreach ($relDir in @("bin", "share", "share\blood", "share\blood\skill", "share\blood\migrations")) {
+    foreach ($relDir in @("bin", "share", "share\blood", "share\blood\skill", "share\blood\migrations", "share\blood\guide")) {
         $fullDir = [System.IO.Path]::GetFullPath((Join-Path $Root $relDir))
         Assert-BloodDestinationPathChainSafe -Root $Root -Path $fullDir -IncludePath
     }
@@ -2175,7 +2175,7 @@ function Invoke-BloodInstall {
             $podRel = ([string]$pod).Replace('/', '\').TrimEnd('\')
             if (-not [string]::IsNullOrWhiteSpace($podRel)) { [void]$priorOwnedDirSet.Add($podRel) }
         }
-        foreach ($extraName in @("skill", "migrations")) {
+        foreach ($extraName in @("skill", "migrations", "guide")) {
             $stagedExtra = Join-Path $payloadRoot "share\blood\$extraName"
             if (-not (Test-Path -LiteralPath $stagedExtra -PathType Container)) { continue }
             $extraRel = "share\blood\$extraName"
@@ -2282,7 +2282,7 @@ function Invoke-BloodInstall {
 
             # 6e. Swap optional share\blood\{skill,migrations} directories when present in the staged archive
             $swapPhase = "share-blood-extras"
-            foreach ($extraName in @("skill", "migrations")) {
+            foreach ($extraName in @("skill", "migrations", "guide")) {
                 $stagedExtra = Join-Path $payloadRoot "share\blood\$extraName"
                 if (-not (Test-Path -LiteralPath $stagedExtra -PathType Container)) { continue }
                 $liveExtra = Join-Path $liveShareBloodDir $extraName
