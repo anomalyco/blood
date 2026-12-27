@@ -3629,8 +3629,8 @@ compiler/llvm/llvm_sanitizer_tests.blood
 EOF
 done
 
-# Editing compiler/codegen/runtime_sigs.blood selects its sibling suite and all
-# 7 cross-directory callers without expanding; an unrelated codegen file does not.
+# Editing compiler/codegen/runtime_sigs.blood selects its sibling suite and 7
+# selected cross-directory caller suites without expanding; an unrelated codegen file does not.
 init_repo r_codegen_runtime_sigs
 put_file r_codegen_runtime_sigs compiler/codegen/runtime_sigs.blood 'fn rs() -> u32 { 1 }'
 put_file r_codegen_runtime_sigs compiler/codegen/other.blood 'fn ot() -> u32 { 1 }'
