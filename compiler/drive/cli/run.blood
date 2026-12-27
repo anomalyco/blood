@@ -10,7 +10,7 @@ priv const RUN_WORKSPACE_KEY_DOMAIN: str = "blood.run.v1"
 priv const RUN_CURSOR_KEY_DOMAIN: str = "blood.run.cursor.v1"
 priv const RUN_OWNER_SCOPE_DOMAIN: str = "blood.run.owner.v1"
 priv const RUN_OWNER_SCOPE_HEX_LEN: u64 = 32
-priv const RUN_SCRIPT_KEY_DOMAIN: str = "blood.run.script.v4"
+priv const RUN_SCRIPT_KEY_DOMAIN: str = "blood.run.script.v5"
 priv const RUN_STD_IDENTITY_DOMAIN: str = "blood.run.std.v1"
 /// Short prefix of the full 64-hex key used only in ephemeral `.tmp-` staging directory names
 /// (paired with `std.os.temp_dir`'s random suffix) to keep nested paths under Windows `MAX_PATH`.
@@ -110,12 +110,13 @@ pub fn run_workspace_cache_key(target_entry: str, mode: RunBuildMode, target: st
     blood.Hash.hex(blood.hash_from_bytes(h.finish()))
 }
 
-/// Lock stem in `<db>/run` for the K2 cursor domain an unfrozen `blood run` opens (`--frozen`
-/// builds in a scratch directory and never calls this helper). Calls [[qv2_select_image_lane]]
-/// with `frozen = false` to mirror [[qv2_run_in_resident_body]]: an incremental `Shared` run
-/// using `qv2_native` touches only `<target_root>/image/cursor`, while every other unfrozen run
-/// uses `<target_root>/build/cursor` or borrows/opens `<db>/k2`. Always acquired before
-/// the per-key `<key>.lock`.
+/// Lock stem in `<db>/run` for the K2 cursor domain a writable-store `blood run` opens
+/// (`--read-only-store` builds in a scratch directory and never calls this helper). Calls
+/// [[qv2_select_image_lane]] with `frozen = false` to mirror [[qv2_run_in_resident_body]]: an
+/// incremental `Shared` run using `qv2_native` opens only `<target_root>/image/cursor` (after a
+/// lock-free read of `<db>/k2/HEAD` to check its branch), while every other writable-store run
+/// uses `<target_root>/build/cursor` or borrows/opens `<db>/k2`. Always acquired before the
+/// per-key `<key>.lock`.
 priv fn run_cursor_lock_key(cmd: Command, target: str) -> str needs { std.os.Libc } {
     let (_, image) = qv2_select_image_lane(false, qv2_cache_mode(), qv2_native(cmd, target), Qv2RunOpts { build_resolved: true })
     if !image { return "cursor-build" }
@@ -153,6 +154,7 @@ priv struct RunScriptKeyInput {
     priv mode: RunBuildMode
     priv std_id: blood_core.ContentDigest
     priv env_id: blood_core.ContentDigest
+    priv source_file: str
 }
 
 /// Whether environment knobs disable reading or publishing the standalone script cache.
@@ -227,7 +229,7 @@ priv fn run_script_env_identity(
 
 /// Full 64 lowercase hex digits of domain-separated, length-framed BLAKE3 for a standalone script,
 /// binding the compiler image, target, build mode, resolved `std-store` identity, build/toolchain
-/// environment identity, and script bytes.
+/// environment identity, sanitized source filename, and script bytes.
 priv fn run_script_cache_key(input: RunScriptKeyInput, file_bytes: [u8]) -> str {
     let h = std.hash.Blake3.derive_key(RUN_SCRIPT_KEY_DOMAIN)
     run_hash_str(mut h, blood.Hash.hex(input.image))
@@ -238,6 +240,7 @@ priv fn run_script_cache_key(input: RunScriptKeyInput, file_bytes: [u8]) -> str 
     run_hash_bytes(mut h, std_bytes.view_of())
     let env_bytes = blood_core.packed(input.env_id)
     run_hash_bytes(mut h, env_bytes.view_of())
+    run_hash_str(mut h, input.source_file)
     run_hash_bytes(mut h, file_bytes)
     blood.Hash.hex(blood.hash_from_bytes(h.finish()))
 }
@@ -322,6 +325,10 @@ priv fn run_script_cache_base_in(
                 }
                 let scope: blood.drive_core.CheckoutScope = if is_override { .GitWorktree } else { .Project }
                 let bin_id_dir = join_cache_subdirs(env.flavor, path, blood.emit.IDENTITY_CACHE_SUBDIRS)
+                let tc_dir = std.path.join_in(
+                    env.flavor, path, blood.drive_core.TOOLCHAIN_CACHE_LEAF,
+                )
+                let tables_dir = std.path.join_in(env.flavor, tc_dir, K2_TABLES_CACHE_SUBDIR)
                 let script_boundary = cli_checkout_boundary_for(mut disk, phys_parent, scope)
                 let cwd_boundary: Option<str> = if cwd_start is .Some(cs) {
                     let cb = cli_checkout_boundary_for(mut disk, cs, scope)
@@ -333,6 +340,19 @@ priv fn run_script_cache_base_in(
                     if boundary is .Some(root) {
                         for cand in [path.clone(), run_dir.clone(), bin_id_dir.clone()] {
                             if (try blood.drive_core.check_cache_outside_checkout(cand, root, scope)) is .Err(err) {
+                                return .Err(render_workspace_store_error(err, fmt))
+                            }
+                        }
+                        // `toolchain/k2-tables` is an optional memo: refuse only on checkout
+                        // containment (checking `toolchain` too so a bad `k2-tables` entry cannot
+                        // mask a checkout rooted at `toolchain`). Unusable or unreadable entries
+                        // are disabled safely by `guarded_std_tables_memo_dir` and
+                        // `open_private_cache_dir` (no-follow, `0o700` leaf).
+                        for opt_dir in [tc_dir.clone(), tables_dir.clone()] {
+                            let chk = try blood.drive_core.check_cache_outside_checkout(
+                                opt_dir, root, scope,
+                            )
+                            if chk is .Err(err) && err is .CacheInsideCheckout {
                                 return .Err(render_workspace_store_error(err, fmt))
                             }
                         }
@@ -1535,11 +1555,19 @@ priv fn run_relocate_fd_above_stdio(
     move fd: std.os.Fd,
 ) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
     if !std.os.linux() { return move fd }
-    let (moved, duped) = {
-        errdefer std.os.close_quiet(move fd)
-        daemon_dup_above_errno(fd.borrow().raw_fd(), 3)?
+    let raw = fd.borrow().raw_fd()
+    if raw >= 3 { return move fd }
+    let moved = loop {
+        match (try std.os.Libc.fcntl(raw, blood.dev_x64.F_DUPFD_CLOEXEC, 3)) {
+            .Ok(dup) => break dup
+            .Err(std.os.Errno { code }) => {
+                if code != std.os.EINTR {
+                    std.os.close_quiet(move fd)
+                    fail std.os.Errno { code }
+                }
+            }
+        }
     }
-    if !duped { return move fd }
     std.os.close_quiet(move fd)
     std.os.from_raw(moved)
 }
@@ -1859,8 +1887,7 @@ priv fn run_build_script(
     let loaded_lib = move lib
     try {
         provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
-            let no_daemon: Option<DaemonState> = .None
-            qv2_run_observing_cc(mut no_daemon, build_inv, stage.ws_dir, mut loaded_lib, identity, mut prof, run_opts)?
+            qv2_run_observing_cc(build_inv, stage.ws_dir, mut loaded_lib, identity, mut prof, run_opts)?
         }
     } catch {
         blood.drive_core.BackingRefused { dir, fault } => (blood.diag.CallTelemetry.fail_store(mut tel, .StdStoreRefused { refused: blood.drive_core.BackingRefused { dir, fault } }, inv.format), .None)
@@ -1936,6 +1963,7 @@ priv fn run_script_with(
                     mode,
                     std_id,
                     env_id: env.digest,
+                    source_file: compiler.sanitize_profile_path(script_path),
                 }, file_bytes.view_of())
                 (.Some((cb.clone(), key)), .Some(env))
             }
