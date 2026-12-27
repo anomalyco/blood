@@ -1285,7 +1285,7 @@ check_store() {
     # Stage any bundled std-store shared libraries before removing the unpacked store so
     # check_store_shared_libs can gate them once tb_target is resolved without re-extracting.
     : > "$tb_work/store-so.list"
-    if ! find "$tb_work/store-x/std-store" -type f -name '*.so' > "$tb_work/store-so.unsorted" 2>"$tb_work/store.err"; then
+    if ! LC_ALL=C find "$tb_work/store-x/std-store" -type f \( -name '*.so' -o -name '*.so.[0-9]*' \) > "$tb_work/store-so.unsorted" 2>"$tb_work/store.err"; then
         bad store "cannot scan unpacked std-store for shared libraries: $(head -n 1 "$tb_work/store.err")"
         return 0
     fi
@@ -1442,7 +1442,7 @@ check_elf() {
             pass) _glibc_result=ok; _glibc_detail="max GLIBC $_max <= $max_glibc" ;;
             fail) _glibc_result=bad; _glibc_detail="max GLIBC $_max > $max_glibc; link against an older glibc or ship a static binary" ;;
             none)
-                if grep -q 'Shared library: \[libc\.so' "$tb_work/ed" 2>/dev/null || [ -n "$_interp" ]; then
+                if grep -Eq 'Shared library: \[(libc\.so|libm\.so\.6\]|libdl\.so\.2\]|libpthread\.so\.0\]|librt\.so\.1\]|libresolv\.so\.2\]|libutil\.so\.1\]|ld-linux-x86-64\.so\.2\]|ld-linux-aarch64\.so\.1\])' "$tb_work/ed" 2>/dev/null || [ -n "$_interp" ]; then
                     _glibc_result=bad; _glibc_detail="$_re -V listed no GLIBC symbol versions for a dynamically linked ELF"
                 else
                     _glibc_result=ok; _glibc_detail="no GLIBC symbol versions (nothing links the C library)"
