@@ -9,8 +9,9 @@ drop-down Quick Terminal with global hotkey, real monospace font measurement, cl
 copy/paste (with configurable terminal-initiated clipboard write policy), IME preedit/cursor updates, accessibility
 flushing and polite overlay announcements, `pkg/ui/desktop` (`ui.desktop.open_url`,
 `ui.desktop.reveal_file` for local `LinkTarget.File` clicks and config reveal, and
-`ui.desktop.notify` / `ui.desktop.dismiss_notification` for single- and multi-chunk `OSC 99`
-notifications and `p=close`), shell integration (`OSC 133` prompt marks and `OSC 7` /
+`ui.desktop.notify` / `ui.desktop.dismiss_notification` for `OSC 9`, `OSC 777;notify`, and
+single- and multi-chunk `OSC 99` notifications plus `p=close`), `OSC 9;4` progress strips and
+`OSC 22` grid pointer shapes, shell integration (`OSC 133` prompt marks and `OSC 7` /
 `9;9` CWD tracking, enabled by default via `shell_integration = true`), Kitty graphics and custom-glyph GPU media sync (`sync_gpu_media` /
 `release_gpu_media`, animation deadline wakeups), double-width IME cursor sizing,
 pending-submit present retries, post-exit status banners, and optional headless 2x PNG capture.
@@ -40,7 +41,7 @@ blood build --dev bterm.main -o /tmp/bterm
 - `--allow-private-ips` — Allow loopback/private IP addresses with `--ws`
 - `--cmd <command>` — Run a non-empty shell command instead of the default/login shell (empty exits `2`)
 - `--dir <path>` — Start the shell in the given working directory
-- `--config <path>` — Load and save TOML configuration at `<path>` (interactive and `--demo`; ignored by `--ws` and non-demo `--screenshot`)
+- `--config <path>` — Load and save TOML configuration at `<path>` (interactive and `--demo`; `--ws` and non-demo `--screenshot` read only `clipboard_write`)
 - `--dark` / `--light` — Override the configured theme with Blood Dark or Blood Light
 - `--cols <n>` / `--rows <n>` — Target column/row count (default `100`x`30`; interactive windows resize after font measurement)
 - `--screenshot <path>` — Render one headless 2x PNG and exit
@@ -53,8 +54,8 @@ blood build --dev bterm.main -o /tmp/bterm
 | File | Prefix | Role |
 |---|---|---|
 | `args.blood` | `dm_` | Pure CLI parser, `VERSION`, `--auth-env` validator/resolver, and local-reveal/shell helpers |
-| `notif.blood` | `dm_` | Pure chunked `OSC 99` notification reassembly buffer |
-| `themes.blood` | `bt_` | Pure 42-theme catalog, `#RRGGBB` parser, and `light:`/`dark:` resolver |
+| `notif.blood` | `dm_` | Pure `OSC 9`/`777` normalization and chunked `OSC 99` notification reassembly buffer |
+| `themes.blood` | `bt_` | Pure 42-theme catalog and `light:`/`dark:` resolver |
 | `layout.blood` | `ly_` | Pure arena-backed split-tree and tab workspace state machine keyed by stable IDs |
 | `config.blood` | `cfg_` | Pure TOML config parser, comment-preserving editor, renderer, and Ghostty importer |
 | `config_io.blood` | `cio_` | Filesystem persistence, atomic writes, change-polling reload, and Ghostty config discovery |
@@ -72,11 +73,13 @@ blood build --dev bterm.main -o /tmp/bterm
 - **Routing (`bt_run_app` vs `dm_run_single`):** interactive local sessions and `--demo` (both
   interactive and `--screenshot`, with `--headless-mode`) run the full multi-window, multi-tab,
   split-pane host (`bt_run_app`) backed by a single multiplexed `std.sys.Poll` PTY worker on
-  POSIX (with an automatic inline polling fallback on Windows, single-worker pools, failed
-  `Poll` setup, or inline-executed forks). `--ws` (keeping strict remote lockout:
+  Linux, macOS, and Windows (ConPTY pipes poll on the worker thread with 2 ms active / 10 ms idle
+  timeouts and wake the UI via `blood_ui_post_event`, with an automatic inline polling fallback on
+  single-worker pools, failed `Poll` setup, or inline-executed forks). `--ws` (keeping strict remote lockout:
   `allow_local_reveal = false` and no local Kitty `t=f`/`t=t`/`t=s` transfers) and `--cmd --screenshot`
-  (non-demo `--screenshot`) runs use the dedicated single-pane runner (`dm_run_single`) and ignore
-  `--config`.
+  (non-demo `--screenshot`) runs use the dedicated single-pane runner (`dm_run_single`), which
+  reads only `clipboard_write` from `--config` (or the default config path) and ignores other
+  config settings.
 - **Configuration & hot-reload:** by default `bterm` loads and saves its TOML config at
   `$XDG_CONFIG_HOME/bterm/config.toml` or `~/.config/bterm/config.toml` (`%APPDATA%\bterm\config.toml`
   on Windows), or the path passed to `--config`. Interactive edits in Settings persist via
@@ -91,6 +94,12 @@ blood build --dev bterm.main -o /tmp/bterm
   font metrics (applying `font_size`, `line_height`, `cell_width`, `padding_x`, and `padding_y`)
   so the PTY grid matches the requested dimensions. On macOS, windows use `tabbed: true` so
   `Cmd+W` is delivered to the app as `EV_KEY` to close panes/tabs instead of closing the window.
+  On Windows, `bterm` links with `/SUBSYSTEM:WINDOWS` (attaching to the parent console only for
+  `--help`, `--version`, parse and fatal startup errors, and `--screenshot` when stdio is not redirected), reserves a
+  40 pt unified titlebar clear of the 138 pt host caption buttons with `HTCLIENT` cutouts for tabs
+  and actions, and registers global Quick Terminal hotkeys via Win32 virtual key codes. A multi-size
+  icon is staged at `assets/bterm.ico` for `Package.windows` once the pinned seed compiler advances
+  past `v0.0.23`.
 - **Exit behavior:** in the multi-pane host, a pane whose child exits with status `0` closes
   automatically (closing its tab if last, its window if last, and exiting when no windows remain).
   Non-zero exits keep the pane open with an inline status banner until `Enter`, `Space`, or the

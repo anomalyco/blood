@@ -47,7 +47,7 @@ from the AUR or `anomalyco/tap/<tool>` with Homebrew.
 The version is in [`compiler/ir/version.blood`](../compiler/ir/version.blood) and the tag is
 `v<version>`.
 
-1. Bump `compiler/ir/version.blood` and `BLOOD_VERSION` in `.github/workflows/windows.yml`.
+1. Bump `compiler/ir/version.blood` (`.github/workflows/windows.yml` reads it automatically).
 2. Run `sh tools/release-diff.sh`. It lists API changes, commits and breaking changes. Write
    `releases/pending/v<version>.md` from them, 4 KB at most, and check it with
    `blood-dev release-diff --check releases/pending/v<version>.md`.
@@ -111,7 +111,7 @@ it.
 - The compiler pinned in `.github/release/seed.json` builds the new one from only the packages in
   `tools/bootstrap-members.txt`, so other packages can't break that step. The archive and its checks also
   use `apps/bdev`, `pkg/tar`, `pkg/toml` and `pkg/tls`, so those four can still stop a release.
-- `tools/check-release-tarball.sh --strict` must pass on every archive.
+- `blood-dev release-check --strict` must pass on every archive.
 - `tools/build-linux-compiler-release.sh` documents the Linux build. It links against glibc 2.28,
   so `blood` needs no symbol newer than 2.27.
 
