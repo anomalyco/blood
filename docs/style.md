@@ -132,7 +132,7 @@ Every linear handle has a named acquisition and a consuming terminal op that dis
 | Kind | Acquire | Use / advance | Complete / release |
 |---|---|---|---|
 | Pure value | `new`, `empty`, `default`, `from_*` | methods | drop after last use |
-| Builder / hasher / codec | `builder`, `new` | `set_*`, `with_*` / `feed`, `step` (`std.crypto`: `update`) | `finish` (`md.Out.finish`) |
+| Builder / hasher / codec | `builder`, `new` | `set_*`, `with_*` / `feed`, `step` (`std.crypto`: `update`) | `finish` (`cbor.Encoder.finish`) |
 | File, store / client conn | `open` / `connect` | `read`, `write`, `flush` / `send`, `recv` | `close`, `abort` / `close` |
 | Server / component | `bind`, `listen` / `start` | `accept` / ops | `shutdown` / `stop`, `shutdown` |
 | Lease, lock / secret | `acquire` / `generate`, `from_*` | borrowed / restricted | `release` / `wipe` |
