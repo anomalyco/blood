@@ -61,7 +61,6 @@ usage() { awk 'NR == 1 { next } !/^#/ { exit } { sub(/^# ?/, ""); print }' "$0";
 die() { printf 'tools/ci-select-compiler-tests.sh: %s\n' "$*" >&2; exit 2; }
 is_test_file() {
   case $1 in
-    compiler/eval/interp_test.blood) return 1 ;;
     *_tests.blood|*_test.blood|*_spec.blood|*/tests.blood|*_tests.blood\"|*_test.blood\"|*_spec.blood\"|*/tests.blood\") return 0 ;;
     *) return 1 ;;
   esac
@@ -659,6 +658,12 @@ while IFS= read -r f; do
       pick "compiler/drive/packages/fetch_tests.blood"
       pick "compiler/drive/packages/cli_tests.blood"
       ;;
+    compiler/drive_core/terminal_text.blood)
+      pick "compiler/diag/scalpel_tests.blood"
+      pick "compiler/diag/span_tests.blood"
+      pick "compiler/drive_core/snippet_tests.blood"
+      pick "compiler/emit/direct/receipt/verify_tests.blood"
+      ;;
     compiler/emit/dev/selection.blood|compiler/emit/dev/projection.blood)
       pick "compiler/emit/dev/index_tests.blood"
       pick "compiler/emit/dev_incremental_tests.blood"
@@ -705,6 +710,12 @@ while IFS= read -r f; do
       if ! is_test_file "$f"; then
         pick "compiler/cfg/lower_bir_bounds_tests.blood"
       fi
+      ;;
+    compiler/cfg/place_overlap.blood)
+      pick "compiler/lint/perf_rules_tests.blood"
+      pick "compiler/own/place_overlap_tests.blood"
+      pick "compiler/own/plan_hole_tests.blood"
+      pick "compiler/own/plan_tests.blood"
       ;;
     compiler/dev/worker.blood) pick "compiler/dev/channel_tests.blood"; pick "compiler/dev/cases_tests.blood" ;;
     compiler/dev/cases.blood) pick "compiler/dev/channel_tests.blood" ;;

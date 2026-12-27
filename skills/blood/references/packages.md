@@ -183,11 +183,11 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `git.config` (early) | lexes Git config bytes | pure |
 | `jni` (early, workspace-only) | Java Native Interface bindings | `ffi` |
 | `log` | where `std.Log` output goes: stderr, files or memory | `Clock`, `Env`, `Fs`, `Stdio` |
-| `log.otlp` | sends `std.Log` output to an OpenTelemetry collector | `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `Stdio` |
 | `lua` (early) | sandboxed Lua 5.1 interpreter | pure |
 | `metrics` (early) | Prometheus counters, gauges and histograms | pure |
 | `objc` (workspace-only) | Objective-C interop | `ffi` |
-| `otel` (early) | OpenTelemetry tracing | `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
+| `otel` (early) | OpenTelemetry tracing and codecs | `Clock`, `Env`, `Random` |
+| `otel.http` (early) | OTLP/HTTP export and `std.Log` sink | `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `Stdio` |
 | `verify` | property tests, model checking and simulation | pure |
 | `walk` | walks directories, following `.gitignore` | `Env`, `Fs`, `ffi` |
 | `watch` | watches a directory tree for changes, also from C | `Clock`, `Env`, `Fs`, `ffi` |

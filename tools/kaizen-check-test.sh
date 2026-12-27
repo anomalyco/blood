@@ -340,8 +340,8 @@ git -C "$repo" add compiler/drive/cli_verdict_test.blood
 expect_fail_grep "Layer A includes compiler/drive/cli_verdict_test.blood" "cli_verdict_test.blood" --strict
 
 mkdir -p "$repo/compiler/eval"
-git -C "$repo" mv compiler/drive/cli_verdict_test.blood compiler/eval/interp_test.blood
-expect_fail_grep "Layer A scans the interpreter test runner" "compiler/eval/interp_test.blood:" --strict
+git -C "$repo" mv compiler/drive/cli_verdict_test.blood compiler/eval/test_runner.blood
+expect_fail_grep "Layer A scans the interpreter test runner" "compiler/eval/test_runner.blood:" --strict
 
 # 15. Zero-back-compat Layer B: B2_* cap enforced on uncommented prod .blood lines (cap 0); ignores
 #     hex literals, // comments, and test files; counts cli_verdict_test.blood.
@@ -3136,7 +3136,7 @@ else
 fi
 
 # Check #16: compiler/ parity (shipped compiler modules, excluded test/manifest paths, and
-# Check #10's two reserved `*_test.blood` runner paths).
+# Check #10's reserved `*_test.blood` runner path).
 new_repo
 expect_ok_grep "Check #16 passes cleanly with no compiler files" \
     "ok   no inline test declarations in shipped compiler/ (0 file(s))" --strict
@@ -3161,7 +3161,7 @@ mkdir -p "$repo/compiler/sub" "$repo/compiler/eval" "$repo/compiler/drive"
 printf 'namespace compiler;\ntest "tracked" {}\n' > "$repo/compiler/bad.blood"
 printf 'namespace compiler;\ntest "nested" {}\n' > "$repo/compiler/sub/nested.blood"
 printf 'namespace compiler;\ntest "ws" {}\n' > "$repo/compiler/workspace.blood"
-printf 'namespace blood.eval;\ntest "runner1" {}\n' > "$repo/compiler/eval/interp_test.blood"
+printf 'namespace blood.eval;\ntest "runner1" {}\n' > "$repo/compiler/eval/test_runner.blood"
 printf 'namespace blood.drive;\ntest "runner2" {}\n' > "$repo/compiler/drive/cli_verdict_test.blood"
 printf 'namespace compiler;\ntest "other test" {}\n' > "$repo/compiler/eval/other_test.blood"
 git -C "$repo" add compiler
@@ -3174,7 +3174,7 @@ if [ "$_rc" -eq 1 ] \
     && grep -qF "compiler/bad.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
     && grep -qF "compiler/sub/nested.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
     && grep -qF "compiler/workspace.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
-    && grep -qF "compiler/eval/interp_test.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
+    && grep -qF "compiler/eval/test_runner.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
     && grep -qF "compiler/drive/cli_verdict_test.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
     && grep -qF "compiler/untracked.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
     && ! grep -qF "compiler/eval/other_test.blood" "$out" \
@@ -3472,7 +3472,7 @@ drift_repo() {
     printf '# A\n\nThe genesis.k2 file.\n' > "$repo/docs/a.md"
     printf '# Guides\n\n[x](x.md)\n\n```blood\nfn z() {}\n```\n' > "$repo/docs/guide/README.md"
     printf '# X\n\n```blood\nfn one() -> u64 {\n    1\n}\n```\n\n```blood\nPackage {\n    name: "app"\n}\n```\n' > "$repo/docs/guide/x.md"
-    printf 'namespace docs.guide.x\n\nfn one() -> u64 {\n    1\n}\n' > "$repo/docs/guide/examples.blood"
+    printf 'namespace docs.guide.x\n\nfn one() -> u64 {\n    1\n}\n' > "$repo/docs/guide/examples_tests.blood"
     printf '# id\nx\t110\tX\tAll about x\n' > "$repo/docs/guide/topics.tsv"
     printf '# Packages\n\n- `foo`: Foo\n' > "$repo/pkg/README.md"
     printf 'Package {\n    name: "foo"\n}\n' > "$repo/pkg/foo/package.blood"
@@ -3492,7 +3492,7 @@ drift_gen() {
 }
 
 drift_stale="not what compiler/drive/guide_data.blood has; run bdev gen-guide --out compiler/drive/guide_data.blood"
-drift_code="this code is not in docs/guide/examples.blood or pkg/ui/app/guide_tests.blood"
+drift_code="this code is not in docs/guide/examples_tests.blood or pkg/ui/app/guide_tests.blood"
 
 drift_repo
 expect_ok_grep "Check #18 passes a clean tree and lower-case k2 file names" "ok   docs drift (5 pages)" --strict
@@ -3580,7 +3580,7 @@ printf '# X\n<!-- include: docs/none.md -->\n' > "$repo/docs/guide/x.md"
 expect_fail_grep "Check #18 flags an include it can't read" "docs/guide/x.md:2: cannot include docs/none.md" --strict
 
 drift_repo
-sed 's/^    1$/  1/' "$repo/docs/guide/examples.blood" > "$repo/x.tmp" && mv "$repo/x.tmp" "$repo/docs/guide/examples.blood"
+sed 's/^    1$/  1/' "$repo/docs/guide/examples_tests.blood" > "$repo/x.tmp" && mv "$repo/x.tmp" "$repo/docs/guide/examples_tests.blood"
 expect_ok "Check #18 ignores indentation in guide code" --strict
 
 drift_repo
@@ -3634,7 +3634,7 @@ mkdir -p "$repo/docs/guide" "$repo/tools" "$repo/pkg/ui/app" "$repo/compiler/dri
 : > "$repo/docs/README.md"
 printf '# G\n' > "$repo/docs/guide/README.md"
 printf 'x\t110\tX\tAll about x\n' > "$repo/docs/guide/topics.tsv"
-printf 'fn z() {}\n' > "$repo/docs/guide/examples.blood"
+printf 'fn z() {}\n' > "$repo/docs/guide/examples_tests.blood"
 printf 'namespace ui.app.guide\n' > "$repo/pkg/ui/app/guide_tests.blood"
 printf 'priv const GUIDE_DOC_X: str = ""\n' > "$repo/compiler/drive/guide_data.blood"
 printf '# Packages\n' > "$repo/pkg/README.md"
