@@ -596,7 +596,7 @@ pub const SPIN_SCANS: u64 = 24u64;
 
 /// Initial slot count of the lazily allocated global FIFO spill queue (the injector): a full deque
 /// or an off-pool fork lands there. An owned ring doubles on demand up to [[INJ_MAX_SLOTS]]
-/// (`262,144`); past that ceiling (or on OOM) the producer runs its fork itself
+/// (`16,384`); past that ceiling (or on OOM) the producer runs its fork itself
 /// ([[pool_inject_on]]).
 pub const QUEUE_SOFT_CAP: u64 = 4096
 /// A carrier past the token target that stays idle this long retires.
@@ -629,10 +629,14 @@ priv const INJ_DIRTY_OFF: u64 = 17480
 /// (synthetic test rings and `ring_hook` rings, never grown or passed to [[pool_ring_free]]).
 /// Guarded by `INJ_LOCK_OFF`.
 priv const INJ_CAP_OFF: u64 = 17488
-/// Hard ceiling on owned injector ring growth (`262,144` slots = 18 MiB at 72 B/slot, 27 MiB peak
-/// during the final doubling). Grown rings do not shrink on drain; past this cap (or on OOM)
-/// [[pool_inject_with]] returns `false` so the producer runs its fork inline instead of parking.
-priv const INJ_MAX_SLOTS: u64 = 1u64 << 18
+/// Hard ceiling on owned injector ring growth (`16,384` slots = 1,152 KiB at 72 B/slot: 1 MiB of
+/// slots + 128 KiB of stamps; 1,728 KiB single-grower peak on the `8,192 -> 16,384` doubling, or
+/// `576 + 1,152 * k` KiB if `k` producers race it, committed on Windows and strict-overcommit
+/// Linux). Kept L2-sized while filtered injector scans remain linear under `INJ_LOCK_OFF`; grown
+/// rings do not shrink on drain. Owned rings compact when full only if at least `cap / 4` slots are
+/// tombstones, so at least `12,289` live jobs fit before [[pool_inject_with]] returns `false` (or on
+/// OOM) and the producer runs its fork inline instead of parking.
+priv const INJ_MAX_SLOTS: u64 = 1u64 << 14
 /// Waiters parked in [[pool_park_ext_on]] right now (`u32`), isolated on its own 128-byte line
 /// (`17792..17920`) between `BLK_WAITERS_OFF` and `POOL_EXEC_LIVES_OFF` so the per-completion read
 /// in [[pool_done_wake_filtered]] stays shared while `INJ_LOCK_OFF`, `INJ_HEAD_OFF`, and
@@ -640,6 +644,8 @@ priv const INJ_MAX_SLOTS: u64 = 1u64 << 18
 /// neither off-pool nor tag-collided waiters miss wakes.
 pub const INJ_EXT_WAITERS_OFF: u64 = 17792u64;
 pub const INJ_WAIT_WAKE_OFF: u64 = 17796u64;
+/// Initial (and unowned/synthetic) injector ring slot count and mask; read a live ring's capacity
+/// through [[pool_inj_cap]] under `INJ_LOCK_OFF`.
 pub const INJ_SLOTS: u64 = QUEUE_SOFT_CAP
 pub const INJ_MASK: u64 = QUEUE_SOFT_CAP - 1
 /// Per-slot active `PoolJob.live` words for stolen, injected, and detached-worker (`me > 0`) local
@@ -8634,9 +8640,10 @@ priv enum WaitHelp {
 /// Runs one job this thread can find on `page`: its own newest, else (while it is not too deep in
 /// stolen jobs) another thread's oldest. `top` is a worker between jobs, whose sanitized runs tear
 /// its arena down after every job. A waiter on `(live, cell)` checks matching jobs across its local
-/// bottom, the injector, and active deque tops/interiors first (skipping peer deque tops/interiors
-/// when [[pool_recoverable_wait]] holds with `cell == 0`); when `help` is `.OwnOnly` or
-/// `cell != 0` (joining one boxed task), it never widens to unrelated jobs even when
+/// bottom, the injector, and active deque tops/interiors first (checking lock-free peer deques
+/// before the injector when `cell != 0` so batch-migrated jobs skip a full `INJ_LOCK_OFF` scan, and
+/// skipping peer deques when [[pool_recoverable_wait]] holds with `cell == 0`); when `help` is
+/// `.OwnOnly` or `cell != 0` (joining one boxed task), it never widens to unrelated jobs even when
 /// [[pool_carriers_full]] holds. Whether it ran one.
 @overflow(trap)
 priv fn pool_help_on(page: u64, me: u64, top: bool, live: u64, cell: u64, help: WaitHelp) -> bool {
@@ -8644,10 +8651,16 @@ priv fn pool_help_on(page: u64, me: u64, top: bool, live: u64, cell: u64, help: 
     // The awaited task/scope's own jobs first, wherever they wait; anything else only once widened.
     let mine = live == 0 || pool_owns_run(d, live, cell)
     if mine && pool_pop_run_on(page, me, d, top) { return true }
-    if live != 0 && pool_help_inj_own_on(page, me, d, live, cell, top) { return true }
     let search_peers: bool = live != 0 && (cell != 0 || !pool_recoverable_wait(live));
-    if search_peers && pool_help_steal_own_on(page, me, d, live, cell, top) { return true }
-    if search_peers && pool_help_interior_on(page, me, d, live, cell, top) { return true }
+    if cell != 0 && search_peers {
+        if pool_help_steal_own_on(page, me, d, live, cell, top) { return true }
+        if pool_help_interior_on(page, me, d, live, cell, top) { return true }
+    }
+    if live != 0 && pool_help_inj_own_on(page, me, d, live, cell, top) { return true }
+    if cell == 0 && search_peers {
+        if pool_help_steal_own_on(page, me, d, live, cell, top) { return true }
+        if pool_help_interior_on(page, me, d, live, cell, top) { return true }
+    }
     if pool_recoverable_wait(live) || (!top && pool_wait_local(page, d, live, cell, help)) {
         return false
     }
@@ -9335,9 +9348,12 @@ priv fn pool_wait_with(live: u64, cell: u64, cap: u64, help: WaitHelp) {
             {
                 continue(0, woken_ext)
             }
-        } else if pool_inj_run_on(page, live, cell, 0, POOL_MAX_SLOTS, 0, false)
-            || (live != 0 && (cell != 0 || !pool_recoverable_wait(live)) && pool_ext_help_deques_on(page, live, cell))
+        } else if (spins == 0u64 || spins >= SPIN_SCANS)
+            && (pool_inj_run_on(page, live, cell, 0, POOL_MAX_SLOTS, 0, false)
+                || (live != 0 && (cell != 0 || !pool_recoverable_wait(live)) && pool_ext_help_deques_on(page, live, cell)))
         {
+            // `pool_park_ext_on` re-checks the injector and deques after `SeqCst` if spinning exits
+            // early below, so skipping intermediate spins cannot strand matching work.
             continue(0, woken_ext)
         }
         let s0_holds: bool = !defer_s0
@@ -11060,6 +11076,16 @@ priv fn pool_inj_cap(page: u64) -> u64 {
     if c == 0 { INJ_SLOTS } else { c }
 }
 
+/// Whether a full/nearly-full injector ring should compact in place before growing, spilling, or
+/// rejecting. Owned rings require `tomb >= cap / 4` so alternating one interior take with one push
+/// stays amortized `O(1)` instead of copying the full ring per push; unowned fixed rings compact on
+/// any tombstone. Caller must hold `INJ_LOCK_OFF`.
+@inline
+@overflow(wrap)
+priv fn pool_inj_should_compact(page: u64, cap: u64, tomb: u64) -> bool {
+    tomb != 0 && (pool_ld(page + INJ_CAP_OFF) == 0 || tomb >= (cap >> 2))
+}
+
 /// Releases a candidate or retired injector ring outside `INJ_LOCK_OFF` under [[rt_try_run]].
 @overflow(wrap)
 priv fn pool_inj_free_ring(addr: u64, cap: u64, from_hook: bool) {
@@ -11093,7 +11119,9 @@ priv fn pool_inj_alloc_ring(cap: u64, ring_hook: (u64, u64, u64), out_a: u64) ->
     }
     let cand: u64 = rt_load_u64(rc_a, 0)
     let _ = std.u64.black_box(local_a)
-    if from_hook && rt == 0 && cand != 0 {
+    // Growth `ring_hook` buffers (`cap > INJ_SLOTS`) are never installed and carry no `cap` arg, so
+    // only zero initial-allocation hook buffers.
+    if from_hook && cap == INJ_SLOTS && rt == 0 && cand != 0 {
         rt = rt_try_run(rt_job_parts_fn(|| -> () {
             for wi: u64 in 0..(cap << 3) { pool_st(cand + (wi << 3), 0) }
         }))
@@ -11214,10 +11242,12 @@ priv fn pool_inj_compact_locked(page: u64, ring: u64) -> u64 {
 }
 
 /// Pushes a job into the lazily allocated injector ring on `page` and wakes or spawns a pool
-/// worker on demand. Compacts tombstones in place when full, then doubles an owned stamped ring on
-/// demand up to [[INJ_MAX_SLOTS]] (allocating and freeing outside `INJ_LOCK_OFF`); returns `false`
-/// (leaving `live` untouched) only when an unowned ring is full, [[INJ_MAX_SLOTS]] live jobs wait,
-/// or memory runs out. Takes `INJ_LOCK_OFF` via [[std.rt.mutex_lock_no_hint_at]] (no scheduler
+/// worker on demand. When full, compacts tombstones in place if [[pool_inj_should_compact]] holds
+/// (`tomb >= cap / 4` on owned rings, any tombstone on unowned rings), then doubles an owned
+/// stamped ring on demand up to [[INJ_MAX_SLOTS]] (allocating and freeing outside `INJ_LOCK_OFF`);
+/// returns `false` (leaving `live` untouched) only when an unowned ring is full, an owned ring at
+/// [[INJ_MAX_SLOTS]] spans all slots with fewer than `cap / 4` tombstones (at least `12,289` live
+/// jobs), or memory runs out. Takes `INJ_LOCK_OFF` via [[std.rt.mutex_lock_no_hint_at]] (no scheduler
 /// handoff) and runs spill allocation and ring allocation under [[rt_try_run]] firewalls so a trap
 /// before `INJ_TAIL_OFF` publication leaves `INJ_LOCK_OFF` unlocked, frees any unpublished buffers,
 /// takes the job off `live` once, and re-raises.
@@ -11276,8 +11306,10 @@ priv fn pool_inject_with(
         h = pool_ld(page + INJ_HEAD_OFF);
         t = pool_ld(page + INJ_TAIL_OFF);
         if t - h < cap { break }
-        t = pool_inj_compact_locked(page, ring);
-        if t - h < cap { break }
+        if pool_inj_should_compact(page, cap, pool_ld(page + INJ_TOMBSTONES_OFF)) {
+            t = pool_inj_compact_locked(page, ring);
+            if t - h < cap { break }
+        }
         let owned: u64 = pool_ld(page + INJ_CAP_OFF);
         if owned == 0 || owned >= INJ_MAX_SLOTS || pool_inj_stamps(page, ring) == 0 {
             std.rt.mutex_unlock_at(lock_a, owner_a);
@@ -11304,7 +11336,9 @@ priv fn pool_inject_with(
         cap = pool_inj_cap(page);
         h = pool_ld(page + INJ_HEAD_OFF);
         t = pool_ld(page + INJ_TAIL_OFF);
-        if t - h >= cap { t = pool_inj_compact_locked(page, ring) }
+        if t - h >= cap && pool_inj_should_compact(page, cap, pool_ld(page + INJ_TOMBSTONES_OFF)) {
+            t = pool_inj_compact_locked(page, ring)
+        }
         if t - h < cap {
             free_ring = cand; free_cap = new_cap; free_hook = from_hook;
             break
@@ -11531,9 +11565,13 @@ priv fn pool_spill_and_inject_on(page: u64, d: u64, live: u64, code: u64, env: u
     let mask: u64 = cap - 1;
     let ih: u64 = pool_ld(page + INJ_HEAD_OFF);
     let it: u64 = pool_ld(page + INJ_TAIL_OFF);
-    if sub_sat_u64(cap, sub_sat_u64(it, ih)) < SPILL_BATCH_MAX + 2 {
-        it = pool_inj_compact_locked(page, ring);
-        ih = pool_ld(page + INJ_HEAD_OFF);
+    let free: u64 = sub_sat_u64(cap, sub_sat_u64(it, ih));
+    if free < SPILL_BATCH_MAX + 2 {
+        let tomb: u64 = pool_ld(page + INJ_TOMBSTONES_OFF);
+        if tomb >= (SPILL_BATCH_MAX + 2) - free && pool_inj_should_compact(page, cap, tomb) {
+            it = pool_inj_compact_locked(page, ring);
+            ih = pool_ld(page + INJ_HEAD_OFF);
+        }
         if sub_sat_u64(cap, sub_sat_u64(it, ih)) < SPILL_BATCH_MAX + 2 {
             std.rt.mutex_unlock_at(lock_a, owner_a);
             if spill != 0 { let _ = rt_try_free(spill) }
@@ -11786,7 +11824,9 @@ priv fn pool_park_ext_on(
     std.sync.fence(std.sync.Ordering.SeqCst);
     if in_pool && me > 0u64 && pool_slot_holds_p_seqcst(page, me) { let _ = pool_p_release_on(page, me) }
     let over: bool = pool_waited(live, cell, cap);
-    let work: bool = if !in_pool {
+    let work: bool = if over {
+        false
+    } else if !in_pool {
         pool_inj_holds_on(page, live, cell, 0)
             || (live != 0 && (cell != 0 || !pool_recoverable_wait(live))
                 && (pool_deques_top_hold_on(page, live, cell, 0)
