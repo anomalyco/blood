@@ -46,14 +46,17 @@ struct StdProof {
     programs: Vec<StdProgram>
     summaries: blood_core.ContentDigest
     summary_size: u64
-    hints: blood_core.ContentDigest
-    hints_size: u64
+    /// Packed 32-byte-per-chunk `ChunkAuth` digest table for the trailing hint slab.
+    hints: Vec<u8>
 }
 
 priv const STD_PROOF_DOMAIN: str = "blood.query.std-proof.v6"
+priv const STD_PROOF_ENV_MAX: u64 = 4 * 1024 * 1024
+priv const STD_PROOF_HEAD_READ: u64 = 8192u64
 priv const STD_HINTS_CHUNK_LEN: u64 = blood.ingest.CHUNK_AUTH_MAX_BYTES
 
-/// Whether `open_std_hints` may lazily map a sealed toolchain `std.hints` or must verify eagerly.
+/// Whether `open_std_hints_fd` may lazily map the trailing hint slab of a sealed toolchain
+/// `std.proof` or must read and verify every chunk eagerly.
 @derive(Copy, Eq)
 priv enum StdHintsOpen {
     Eager
@@ -253,14 +256,9 @@ fn StdPrefix.check(p: StdPrefix, dir: str) needs { std.sys.Fs } fails { CacheFau
 }
 
 priv fn StdSource.read_proof(s: StdSource) -> StdProof needs { std.sys.Fs } fails { CacheFault } {
-    let (_, raw) = blood.store_v2.read_bounded("${s.dir}/std.proof", 4 * 1024 * 1024) ?? fail CacheFault.Missing
-    let proof = blood.store_v2.open_envelope<StdProof>(STD_PROOF_DOMAIN, raw) ?? fail CacheFault.Damaged
-    let p = proof.prefix
-    if s.key != proof.key || !p.valid() || proof.library.to_u64() != 2 * p.members.to_u64() + 1 || proof.library > p.intern_len { fail CacheFault.Stale }
-    if proof.root != p.memo_root || proof.hints.is_zero() { fail CacheFault.Damaged }
-    let (_, _, want_hints) = std_hints_layout(p.intern_len, p.members) ?? fail CacheFault.Damaged
-    if proof.hints_size != want_hints { fail CacheFault.Damaged }
-    let _ = std_stat("${s.dir}/std.hints", proof.hints_size)?
+    let (fd, st) = std_proof_open_fd("${s.dir}/std.proof")?
+    defer std.sys.close_quiet(move fd)
+    let (proof, _, _) = read_std_proof_header(fd, st, s.key)?
     proof
 }
 
@@ -483,10 +481,10 @@ pub fn StdSource.certify(s: StdSource, move owner: blood.store_v2.Session, reque
         fail QueryFault.Unsettled
     }
     if cache.library.to_u64() != 2 * members + 1 || !certifiable(mut cache, wave) { fail QueryFault.Cache(.Invariant) }
-    let (hints_bytes, hints_digest) = try { std_hints(cache.ordinals, members.to_u32())? }
+    let (hints_data, hints_table) = try { std_hints(cache.ordinals, members.to_u32())? }
         catch { fault => fail QueryFault.Cache(fault) }
     let summaries = summary_table(wave, members)
-    // Stage `behavior-*`, `std.hints`, and `std.front` inside `$work` until commit, fence,
+    // Stage `behavior-*` and `std.front` inside `$work` until commit, fence,
     // install, and seal checks succeed so failures never clobber a prior proof.
     if std_work_aliases_dir(work, s.dir) { fail QueryFault.Invalid }
     let staged: Vec<str> = []
@@ -512,11 +510,6 @@ pub fn StdSource.certify(s: StdSource, move owner: blood.store_v2.Session, reque
             programs.push(StdProgram { lo: id.lo, digest: blood_core.projection(out).digest, size: st.len })
         }
     }
-    let hints_path = "$work/std.hints"
-    staged.push("std.hints")
-    std.sys.Fs.write_durable(hints_path, hints_bytes, std.os.SyncMode.Stable)
-        ?? fail QueryFault.Cache(.Storage)
-    let hints_stat = std.sys.Fs.lstat(hints_path) ?? fail QueryFault.Cache(.Storage)
     let front = "$work/std.front"
     staged.push("std.front")
     std.sys.Fs.write_durable(front, summaries, std.os.SyncMode.Stable) ?? fail QueryFault.Cache(.Storage)
@@ -542,9 +535,9 @@ pub fn StdSource.certify(s: StdSource, move owner: blood.store_v2.Session, reque
     let proof = StdProof {
         key: s.key, tree: base.id(), prefix, library: seal.library, root: seal.image.root,
         programs, summaries: blood_core.digest(SUMMARY_DOMAIN, summaries), summary_size: stat.len,
-        hints: hints_digest, hints_size: hints_stat.len,
+        hints: hints_table,
     }
-    let body = blood.store_v2.envelope(STD_PROOF_DOMAIN, blood_core.packed(proof))
+    let body = std_proof_frame(proof, hints_data.view_of())
     try { std_require_dir(s.dir)? } catch { fault => fail QueryFault.Cache(fault) }
     // Rename atomically so concurrent readers of prior packs are never mutated in place.
     for name in staged.view_of() {
@@ -748,7 +741,10 @@ fn seed_std(mut cache: Cache, mut owner: blood.store_v2.Session, request: QueryR
     let start = std.rt.monotonic_ns()
     let lease_guard = (try std_proof_lease_acquire(.Some(source.dir.clone()))).ok() ?? return .None
     defer std_proof_lease_release(mut lease_guard)
-    let proof = source.read_proof() ?? return .None
+    let (proof_fd, proof_st) = std_proof_open_fd("${source.dir}/std.proof") ?? return .None
+    defer std.sys.close_quiet(move proof_fd)
+    let (proof, hints_off, hints_slots) =
+        read_std_proof_header(proof_fd, proof_st, source.key) ?? return .None
     let p = proof.prefix
     let upstream = request.upstream ?? return .None
     let (base, delta) = if request.staged_genesis is .Some(sg) {
@@ -783,16 +779,10 @@ fn seed_std(mut cache: Cache, mut owner: blood.store_v2.Session, request: QueryR
         owner.clear_backing_genesis_table()
         return .None
     }
-    let hints_mode: StdHintsOpen = if owner.std_backing_dir() is .Some(bd) &&
-        std_source_root(source.dir) == .Some(bd)
-    {
-        .TrustedInstall
-    } else {
-        .Eager
-    }
-    let .Some(hints) = open_std_hints(
-        "${source.dir}/std.hints", p.intern_len, p.members, proof.hints, proof.hints_size,
-        hints_mode,
+    let hints_mode = std_hints_open_mode(owner.std_backing_dir(), source.dir)
+    let hint_digests = std.mem.replace<Vec<u8>>(mut proof.hints, [])
+    let .Some(hints) = open_std_hints_fd(
+        proof_fd, proof_st, hints_off, hints_slots, move hint_digests, hints_mode,
     ) else {
         owner.clear_backing_genesis_table()
         ordinals.close()
@@ -956,10 +946,9 @@ needs { std.sys.Fs } fails { CacheFault } {
     }
 }
 
-/// Exact `(slots, data_len, file_len)` for `std.hints`. Dense `.Member` and `.Durable` entries
-/// occupy the first `2 * members` ordinals and are resolved directly in `std_find`, so only the
-/// remaining `intern_len - 2 * members` subjects are hashed, followed by an 8 KiB chunk-digest
-/// trailer authenticated by `StdProof.hints`.
+/// Exact `(slots, data_len, table_len)` for the trailing hint slab in `std.proof`. Dense `.Member`
+/// and `.Durable` entries occupy the first `2 * members` ordinals and are resolved directly in
+/// `std_find`, so only the remaining `intern_len - 2 * members` subjects are hashed.
 priv fn std_hints_layout(intern_len: u32, members: u32) -> Option<(u64, u64, u64)> {
     let dense = members.to_u64() * 2u64
     if intern_len.to_u64() <= dense { return .None }
@@ -970,17 +959,18 @@ priv fn std_hints_layout(intern_len: u32, members: u32) -> Option<(u64, u64, u64
     let chunks = (data_len - 1u64) / STD_HINTS_CHUNK_LEN + 1u64
     let table_len = chunks * 32u64
     if table_len > blood.codec.DERIVED_FRAME_MAX - data_len { return .None }
-    .Some((slots, data_len, data_len + table_len))
+    .Some((slots, data_len, table_len))
 }
 
 /// One cold lookup per observation must not scan an entire hint bucket from the library. Pack a
-/// direct rehash of the sole immutable frame's non-dense subjects plus its 8 KiB chunk-digest
-/// trailer and return `(file_bytes, trailer_digest)`. Every probed chunk is authenticated so a
-/// tampered zero slot cannot hide an existing ordinal, and hits are still checked via `resolve`.
+/// direct rehash of the sole immutable frame's non-dense subjects and return `(slab, digests)`
+/// where `digests` is its 8 KiB `ChunkAuth` table stored inside `StdProof.hints`. Every probed
+/// chunk is authenticated so a tampered zero slot cannot hide an existing ordinal, and hits are
+/// still checked via `resolve`.
 priv fn std_hints(
     ix: OrdinalInterner,
     members: u32,
-) -> (Vec<u8>, blood_core.ContentDigest) fails { CacheFault } {
+) -> (Vec<u8>, Vec<u8>) fails { CacheFault } {
     if ix.from_ord.len() > std.u32.MAX.to_u64() { fail CacheFault.Exhausted }
     let total = ix.from_ord.len()
     let (slots, data_len, _) = std_hints_layout(total.to_u32(), members)
@@ -1001,12 +991,18 @@ priv fn std_hints(
     let digests = blood.ingest.ChunkAuth.table(
         blood.STD_HINTS_CHUNK_DOMAIN, table.view_of(), STD_HINTS_CHUNK_LEN,
     ) ?? fail CacheFault.Invariant
-    let root = blood_core.digest(blood.STD_HINTS_DOMAIN, digests.view_of())
-    table.push_bytes(digests.view_of())
-    (move table, root)
+    (move table, move digests)
 }
 
-priv fn std_hints_read_at(fd: std.os.Fd, off: u64, len: u64) -> Option<Vec<u8>>
+/// Encode `std.proof` as `[envelope(STD_PROOF_DOMAIN, packed(proof))][hints_data]` so the header
+/// (including the `ChunkAuth` digest table) and trailing hint slab publish in one atomic write.
+priv fn std_proof_frame(proof: StdProof, hints_data: [u8]) -> Vec<u8> {
+    let body = blood.store_v2.envelope(STD_PROOF_DOMAIN, blood_core.packed(proof))
+    body.push_bytes(hints_data)
+    body
+}
+
+priv fn std_proof_read_at(fd: std.os.Fd, off: u64, len: u64) -> Option<Vec<u8>>
     needs { std.sys.Fs }
 {
     try {
@@ -1019,53 +1015,103 @@ priv fn std_hints_read_at(fd: std.os.Fd, off: u64, len: u64) -> Option<Vec<u8>>
     }
 }
 
-/// Open `std.hints` from a pinned non-symlink regular file. On Linux/macOS, when `mode` is
+priv fn std_proof_open_fd(path: str) -> (std.os.Fd, std.sys.Stat)
+    needs { std.sys.Fs } fails { CacheFault }
+{
+    let st = std.sys.Fs.lstat(path) ?? fail CacheFault.Missing
+    if !(st.kind is .File) || st.len < blood.store_v2.ENVELOPE_OVERHEAD ||
+        st.len > STD_PROOF_ENV_MAX + blood.codec.DERIVED_FRAME_MAX
+    {
+        fail CacheFault.Missing
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail CacheFault.Missing
+    (move fd, st)
+}
+
+/// Read and authenticate only the leading `StdProof` envelope (including `proof.hints`, the
+/// chunk-digest table) from an already-opened `std.proof` descriptor, returning
+/// `(proof, hints_off, hints_slots)` after verifying `st` before and after the read and checking
+/// that the trailing hint slab has the exact expected length.
+priv fn read_std_proof_header(
+    fd: std.os.Fd,
+    st: std.sys.Stat,
+    key: blood_core.ContentDigest,
+) -> (StdProof, u64, u64) needs { std.sys.Fs } fails { CacheFault } {
+    let before = std.sys.Fs.stat_fd(fd) ?? fail CacheFault.Missing
+    if !blood.store_v2.same_stat_stamp(st, before) { fail CacheFault.Damaged }
+    let head_len = std.num.min<u64>(before.len, STD_PROOF_HEAD_READ)
+    let head = std_proof_read_at(fd, 0u64, head_len) ?? fail CacheFault.Missing
+    if head.len() < blood.store_v2.ENVELOPE_OVERHEAD { fail CacheFault.Damaged }
+    let raw_len = std.bytes.load_u64_le(head, 0u64)
+    if raw_len > STD_PROOF_ENV_MAX - blood.store_v2.ENVELOPE_OVERHEAD { fail CacheFault.Damaged }
+    let env_len = raw_len + blood.store_v2.ENVELOPE_OVERHEAD
+    if env_len > before.len { fail CacheFault.Damaged }
+    let env = if env_len <= head.len() {
+        head.truncate(env_len)
+        move head
+    } else {
+        std_proof_read_at(fd, 0u64, env_len) ?? fail CacheFault.Missing
+    }
+    let proof = blood.store_v2.open_envelope<StdProof>(STD_PROOF_DOMAIN, env)
+        ?? fail CacheFault.Damaged
+    let p = proof.prefix
+    if key != proof.key || !p.valid() ||
+        proof.library.to_u64() != 2 * p.members.to_u64() + 1 ||
+        proof.library > p.intern_len
+    {
+        fail CacheFault.Stale
+    }
+    if proof.root != p.memo_root { fail CacheFault.Damaged }
+    let (slots, data_len, table_len) = std_hints_layout(p.intern_len, p.members)
+        ?? fail CacheFault.Damaged
+    if proof.hints.len() != table_len || before.len - env_len != data_len {
+        fail CacheFault.Damaged
+    }
+    let after = std.sys.Fs.stat_fd(fd) ?? fail CacheFault.Damaged
+    if !blood.store_v2.same_stat_stamp(before, after) { fail CacheFault.Damaged }
+    (move proof, env_len, slots)
+}
+
+priv fn std_hints_open_mode(backing_dir: Option<str>, source_dir: str) -> StdHintsOpen {
+    if backing_dir is .Some(bd) && std_source_root(source_dir) is .Some(sr) && sr == bd {
+        .TrustedInstall
+    } else {
+        .Eager
+    }
+}
+
+/// Open the trailing `[data_lo, st.len)` hint slab from an already-validated `std.proof`
+/// descriptor against the envelope-authenticated `digests` table. On Linux/macOS, when `mode` is
 /// `.TrustedInstall` and the file has a valid `file_id`, a non-zero mode, no group/other write bits
 /// (`blood.host.GROUP_OTHER_WRITE_MASK`), and `BLOOD_VERIFY` does not request an audit, map it
-/// read-only and authenticate only the chunk-digest trailer up front (verifying each 8 KiB chunk
-/// lazily on first probe). Otherwise read and verify every chunk eagerly from the same descriptor.
-priv fn open_std_hints(
-    path: str,
-    intern_len: u32,
-    members: u32,
-    expected: blood_core.ContentDigest,
-    expected_size: u64,
+/// read-only via [[pack_try_mmap_fd]] and verify each 8 KiB chunk lazily through
+/// [[blood.ingest.ChunkAuth]]. Otherwise read and verify every chunk eagerly from the same `fd`.
+priv fn open_std_hints_fd(
+    fd: std.os.Fd,
+    st: std.sys.Stat,
+    data_lo: u64,
+    slots: u64,
+    move digests: Vec<u8>,
     mode: StdHintsOpen,
 ) -> Option<StdHints> needs { std.sys.Fs } {
-    if expected.is_zero() { return .None }
-    let (slots, data_len, file_len) = std_hints_layout(intern_len, members)?
-    if file_len != expected_size { return .None }
-    let fd = (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)).ok()?
-    defer std.sys.close_quiet(move fd)
-    let st = (try std.sys.Fs.stat_fd(fd)).ok()?
-    if !(st.kind is .File) || st.len != file_len { return .None }
+    if !(st.kind is .File) || slots == 0u64 || data_lo >= st.len ||
+        slots > (st.len - data_lo) / 8u64
+    {
+        return .None
+    }
+    let data_len = slots * 8u64
+    if st.len - data_lo != data_len { return .None }
     let can_map = mode is .TrustedInstall && (std.os.target() is .Linux | .MacOs) &&
         st.file_id() is .Some(_) &&
         st.mode != 0u16 && (st.mode & blood.host.GROUP_OTHER_WRITE_MASK) == 0u16 &&
         !query_verify_audit()
     if can_map {
-        let mapped: Option<std.ReadMap> = try {
-            .Some(std.sys.Fs.mmap_ro_fd(fd)?)
-        } catch {
-            std.sys.IoError { kind, .. } => if pack_mmap_unsupported(kind) { .None }
-                else { return .None }
-        }
+        let .Ok(mapped) = try pack_try_mmap_fd(fd, st.len) else { return .None }
         if move mapped is .Some(map) {
-            if map.len() != file_len {
-                defer { let _ = try map.close() }
-                return .None
-            }
             if std.MmapTableBacking.from_map(move map) is .Mapped { rv } {
                 let keep = false
                 defer { if !keep { let _ = try std.rt.ReadView.close(rv) } }
-                let table_len = file_len - data_len
-                if rv.len() != file_len { return .None }
-                let digests = std_hints_read_at(fd, data_len, table_len)?
-                if digests.len() != table_len ||
-                    blood_core.digest(blood.STD_HINTS_DOMAIN, digests.view_of()) != expected
-                {
-                    return .None
-                }
+                if rv.len() != st.len { return .None }
                 let post = (try std.sys.Fs.stat_fd(fd)).ok()?
                 if !blood.store_v2.same_stat_stamp(st, post) ||
                     post.file_id() != st.file_id() ||
@@ -1073,24 +1119,23 @@ priv fn open_std_hints(
                 {
                     return .None
                 }
-                let chunks = table_len / 32u64
-                let verified = Vec.filled<u64>((chunks + 63u64) / 64u64, 0u64)
+                let auth = blood.ingest.ChunkAuth.new(
+                    blood.STD_HINTS_CHUNK_DOMAIN, data_lo, st.len,
+                    STD_HINTS_CHUNK_LEN, std.bytes.Bytes.from_vec(move digests),
+                )?
                 keep = true
-                return .Some(StdHints { rv, digests: move digests, verified: move verified, slots })
+                return .Some(StdHints { rv, auth: move auth, base: data_lo, slots })
             }
         }
     }
-    let raw = std_hints_read_at(fd, 0u64, file_len)?
+    let raw = std_proof_read_at(fd, data_lo, data_len)?
     let post = (try std.sys.Fs.stat_fd(fd)).ok()?
-    if !blood.store_v2.same_stat_stamp(st, post) || raw.len() != file_len { return .None }
-    let trailer = raw.view_of()[data_len..file_len]
-    if blood_core.digest(blood.STD_HINTS_DOMAIN, trailer) != expected { return .None }
+    if !blood.store_v2.same_stat_stamp(st, post) || raw.len() != data_len { return .None }
     if !blood.ingest.ChunkAuth.verify_all(
-        blood.STD_HINTS_CHUNK_DOMAIN, raw.view_of()[0u64..data_len], STD_HINTS_CHUNK_LEN, trailer,
+        blood.STD_HINTS_CHUNK_DOMAIN, raw.view_of(), STD_HINTS_CHUNK_LEN, digests.view_of(),
     ) {
         return .None
     }
-    raw.truncate(data_len)
     .Some(StdHints { owned: move raw, slots })
 }
 
@@ -1112,7 +1157,7 @@ fn OrdinalInterner.std_find(
     let want_hi = (hash >> 32).to_u32()
     let slot = hash % size
     for _ in 0..size {
-        let (hi, id) = std_hints_slot(mut ix.lookup, slot)?
+        let (hi, id) = std_hints_slot(ix.lookup, slot)?
         if id == 0 { return 0 }
         if id > ix.prefix { fail CacheFault.Damaged }
         if hi == want_hi && ix.resolve(id)? == .Some(subject) {
