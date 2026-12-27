@@ -154,13 +154,14 @@ priv struct RunMotion {
     auto_loose: bool = false
 }
 
-/// Sentinel stored in `ShellCore.image_invalid_seq` / `image_invalid_overflow` until the next
-/// observed `Shown.commit_seq` resolves the invalidation cutoff.
-priv const IMAGE_INVALID_PENDING: u64 = std.u64.MAX - 1
-
 /// Sentinel stored in `ShellCore.image_invalid_seq` for a released tracked slot until a later
 /// `Window.upload_image` or `Window.replace_image` reuses it.
 priv const IMAGE_INVALID_RELEASED: u64 = std.u64.MAX
+
+/// Native image slot ceiling across all `WindowHost` backends (256 on Metal/wgpu/D3D12, 1024 on
+/// Android Vulkan), pre-populated on `ShellCore.adopt_host` so releasing one retained slot stays
+/// zero-alloc without advancing `image_invalid_overflow` past unrelated post-adoption fades.
+priv const ADOPTED_IMAGE_SLOTS: u64 = 1_024
 
 /// Upper bound on per-slot tracking in `ShellCore.image_invalid_seq` (covers all native backends
 /// and grows lazily on upload; larger synthetic slot IDs fall back to `image_invalid_overflow`).
@@ -201,21 +202,11 @@ pub struct ShellCore {
     priv has_auto_loose: bool = false
     /// True while `sync_moving_run_loose` has stamped `1.0` into `fb.runs` awaiting `restore_auto_loose`.
     priv loose_applied: bool = false
-    /// `Shown.scene_id` owning `last_commit_seq` and the current invalidation watermarks
-    /// (`.None` before the first observed frame; `.Some(0)` for standalone `Shown` buffers).
-    priv last_scene_id: Option<u64> = .None
-    /// Highest `Shown.commit_seq` observed for `last_scene_id`.
-    priv last_commit_seq: u64 = 0
-    /// Per-slot (`ImageId.raw - 1`) ghost-image invalidation watermark; snapshots with
-    /// `commit_seq <= entry` are skipped when `entry > 0`.
+    /// Per-slot (`ImageId.raw - 1`) ghost-image invalidation watermark on the shared
+    /// `next_image_stamp()` clock; snapshots with `stamp <= entry` are skipped.
     priv image_invalid_seq: Vec<u64> = []
     /// Conservative invalidation watermark for slots at or beyond `image_invalid_seq.len()`.
     priv image_invalid_overflow: u64 = 0
-    /// True while any entry in `image_invalid_seq` or `image_invalid_overflow` is pending.
-    priv image_invalid_pending: bool = false
-    /// Sticky once any image write, release, or host adoption occurs so scene switches without
-    /// invalidations keep valid ghosts while `A -> 0 -> A` after an invalidation cannot resurrect.
-    priv any_image_invalidated: bool = false
 }
 
 /// Constructs a headless `ShellCore` (`handle == 0`). Live non-zero handles are only minted
@@ -304,7 +295,6 @@ pub fn ShellCore.encode(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown:
         c.ime_cursor = shown.ime_cursor
         c.ime_dirty = true
     }
-    resolve_image_invalidations(mut c, shown.scene_id, shown.commit_seq, true)
     c.fb.ensure_for(decl, shown)
     encode_gpu_filtered(
         decl, shown, c.theme, c.image_invalid_seq.view_of(), c.image_invalid_overflow, mut c.fb,
@@ -378,48 +368,55 @@ priv fn scrub_encoded_ghost_image(mut c: ShellCore, id: ui.ImageId) {
     }
 }
 
-/// Conservatively invalidates all pre-adoption ghost image snapshots on a freshly adopted host,
-/// since prior release/replace watermarks belonged to the detached `ShellCore`.
+/// Extends `c.image_invalid_seq` to at least `len` (capped at `MAX_TRACKED_IMAGE_SLOTS`), seeding
+/// new entries from `c.image_invalid_overflow`.
+priv fn core_grow_image_tracking(mut c: ShellCore, len: u64) {
+    let target = std.num.min<u64>(len, MAX_TRACKED_IMAGE_SLOTS)
+    if target <= c.image_invalid_seq.len() { return }
+    let fill = c.image_invalid_overflow
+    c.image_invalid_seq.reserve(target - c.image_invalid_seq.len())
+    while c.image_invalid_seq.len() < target {
+        c.image_invalid_seq.push(fill)
+    }
+}
+
+/// Conservatively invalidates all pre-adoption ghost image snapshots on an adopted host (since
+/// prior release/replace watermarks belonged to the detached `ShellCore`) and pre-populates
+/// `ADOPTED_IMAGE_SLOTS` entries so releasing one retained slot keeps unrelated fades alive.
 priv fn core_note_host_adopted(mut c: ShellCore) {
-    c.image_invalid_overflow = IMAGE_INVALID_PENDING
-    c.image_invalid_pending = true
-    c.any_image_invalidated = true
+    let stamp = next_image_stamp()
+    for i in 0..c.image_invalid_seq.len() {
+        if c.image_invalid_seq[i] < stamp { c.image_invalid_seq[i] = stamp }
+    }
+    if c.image_invalid_overflow < stamp { c.image_invalid_overflow = stamp }
+    core_grow_image_tracking(mut c, ADOPTED_IMAGE_SLOTS)
 }
 
 /// Marks tracked slot `id` released (pinned until reused) and scrubs queued ghosts without
 /// allocating; untracked slots (bypassing `Window.upload_image` or beyond
-/// `MAX_TRACKED_IMAGE_SLOTS`) mark `image_invalid_overflow` pending.
+/// `MAX_TRACKED_IMAGE_SLOTS`) advance `image_invalid_overflow` to a fresh stamp.
 priv fn core_note_image_release(mut c: ShellCore, id: ui.ImageId) {
     if id.is_none() || id.is_external() { return }
     let idx = id.raw.to_u64() - 1
     if idx < c.image_invalid_seq.len() {
         c.image_invalid_seq[idx] = IMAGE_INVALID_RELEASED
     } else {
-        c.image_invalid_overflow = IMAGE_INVALID_PENDING
-        c.image_invalid_pending = true
+        c.image_invalid_overflow = next_image_stamp()
     }
-    c.any_image_invalidated = true
     scrub_encoded_ghost_image(mut c, id)
 }
 
 /// Grows per-slot tracking up to `id` (bounded by `MAX_TRACKED_IMAGE_SLOTS`, seeding new entries
-/// from `image_invalid_overflow`), marks `id` pending invalidation, and scrubs queued ghosts.
+/// from `image_invalid_overflow`), stamps `id` invalidated, and scrubs queued ghosts.
 priv fn core_track_and_invalidate_image(mut c: ShellCore, id: ui.ImageId) {
     let idx = id.raw.to_u64() - 1
+    let stamp = next_image_stamp()
     if idx < MAX_TRACKED_IMAGE_SLOTS {
-        if idx >= c.image_invalid_seq.len() {
-            let fill = c.image_invalid_overflow
-            c.image_invalid_seq.reserve(idx + 1 - c.image_invalid_seq.len())
-            while c.image_invalid_seq.len() <= idx {
-                c.image_invalid_seq.push(fill)
-            }
-        }
-        c.image_invalid_seq[idx] = IMAGE_INVALID_PENDING
+        core_grow_image_tracking(mut c, idx + 1)
+        c.image_invalid_seq[idx] = stamp
     } else {
-        c.image_invalid_overflow = IMAGE_INVALID_PENDING
+        c.image_invalid_overflow = stamp
     }
-    c.image_invalid_pending = true
-    c.any_image_invalidated = true
     scrub_encoded_ghost_image(mut c, id)
 }
 
@@ -435,64 +432,6 @@ priv fn core_note_image_write(mut c: ShellCore, prev_id: ui.ImageId, out: ui.Ima
     }
 }
 
-/// Resolves pending slot invalidations for `scene_id` and advances `last_commit_seq`.
-/// `Backend.present` passes `include_current = false` (the commit just ran after any pending
-/// release/replace/upload, so its live images stay valid); direct `ShellCore.encode` passes `true`
-/// so marks recorded after an already-committed frame (including host adoption) invalidate it too.
-priv fn resolve_image_invalidations(
-    mut c: ShellCore,
-    scene_id: u64,
-    commit_seq: u64,
-    include_current: bool,
-) {
-    let switched = match c.last_scene_id {
-        .None => false
-        .Some(prev) => prev != scene_id || scene_id == 0
-    }
-    if c.last_scene_id is .None || switched {
-        c.last_scene_id = .Some(scene_id)
-        c.last_commit_seq = 0
-        if switched && c.any_image_invalidated {
-            // Each Scene has its own commit_seq clock (and standalone `scene_id == 0` buffers
-            // cannot be told apart); drop ghosts predating the handoff while keeping released
-            // tracked slots pinned until reused.
-            for i in 0..c.image_invalid_seq.len() {
-                if c.image_invalid_seq[i] != IMAGE_INVALID_RELEASED {
-                    c.image_invalid_seq[i] = IMAGE_INVALID_PENDING
-                }
-            }
-            c.image_invalid_overflow = IMAGE_INVALID_PENDING
-            c.image_invalid_pending = true
-        }
-    }
-    if c.image_invalid_pending {
-        let bound = if include_current {
-            commit_seq
-        } else if commit_seq > 0 {
-            commit_seq - 1
-        } else {
-            0
-        }
-        let cutoff = std.num.min<u64>(std.num.max<u64>(c.last_commit_seq, bound), MAX_COMMIT_SEQ)
-        for i in 0..c.image_invalid_seq.len() {
-            if c.image_invalid_seq[i] == IMAGE_INVALID_PENDING {
-                c.image_invalid_seq[i] = cutoff
-            }
-        }
-        if c.image_invalid_overflow == IMAGE_INVALID_PENDING {
-            c.image_invalid_overflow = cutoff
-        }
-        c.image_invalid_pending = false
-    }
-    if commit_seq > c.last_commit_seq {
-        c.last_commit_seq = std.num.min<u64>(commit_seq, MAX_COMMIT_SEQ)
-    }
-}
-
-priv fn core_note_image_commit(mut c: ShellCore, shown: ui.engine.Shown) {
-    resolve_image_invalidations(mut c, shown.scene_id, shown.commit_seq, false)
-}
-
 namespace ui
 
 /// Bridge for `Window.upload_image` / `Window.replace_image` without adding `ui.engine` exports.
@@ -503,11 +442,6 @@ priv fn note_window_image_write(mut c: ui.engine.ShellCore, prev_id: ui.ImageId,
 /// Zero-alloc bridge for `Window.release_image` without adding `ui.engine` exports.
 priv fn note_window_image_release(mut c: ui.engine.ShellCore, id: ui.ImageId) {
     ui.engine.core_note_image_release(mut c, id)
-}
-
-/// Bridge for `Backend.present` so pending marks resolve before a fresh commit's live images.
-priv fn note_window_image_commit(mut c: ui.engine.ShellCore, shown: ui.engine.Shown) {
-    ui.engine.core_note_image_commit(mut c, shown)
 }
 
 /// Whether an encoded onscreen frame is waiting to be presented to the host.
