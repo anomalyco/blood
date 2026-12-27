@@ -243,9 +243,14 @@
 //   or invalid host with 0; returns 1 when applied or headless, 0 when unsupported, e.g. Linux X11/Wayland).
 // - blood_ui_set_glass (UI_CAP_GLASS): sets the whole-window native backdrop (active when either
 //   glass_opacity or frost_opacity is > 0.002; turning both off restores the default backing and the
-//   window's own theme). Per-quad QUAD_FROST overlay blur is gated separately by UI_CAP_QUAD_FROST.
-//   On Windows 11 22H2+, uses DWMWA_SYSTEMBACKDROP_TYPE (DWMSBT_TRANSIENTWINDOW, opaque when unfocused)
-//   on non-overlay DirectComposition windows and returns 0 on overlays, HWND fallback, or pre-22H2.
+//   window's own theme). Per-quad QUAD_FROST overlay blur is advertised separately by UI_CAP_QUAD_FROST.
+//   On Windows, blood_ui_capabilities() probes DWMWA_SYSTEMBACKDROP_TYPE once by creating and destroying
+//   a hidden 1x1 HWND (retried if CreateWindowExW fails). On Windows 11 22H2+, blood_ui_set_glass
+//   applies DWMSBT_TRANSIENTWINDOW (opaque when unfocused) on non-overlay DirectComposition windows;
+//   calling off a windowed surface's owning UI thread returns 0 and sets ERROR_ACCESS_DENIED. Returns 0
+//   on pre-22H2 and when activating glass on overlays (windowed or headless) or the opaque HWND
+//   fallback (turning glass off there is a no-op returning 1). Non-overlay headless shells record the
+//   state and return 1 when UI_CAP_GLASS is set, from any thread when externally serialized.
 // - blood_ui_present_frame: clips is FrameBuffers.clips (StrokeInst.meta[0] / TriInst.meta[0]
 //   index it; the host appends its own text and icon clips after it).
 // - blood_ui_font_metrics: out[0..4] = ascent, descent (positive), leading, cap height in points;

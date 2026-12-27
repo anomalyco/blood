@@ -359,7 +359,7 @@ static BOOL CALLBACK win_probe_backdrop_cb(PINIT_ONCE once, PVOID param, PVOID *
     HWND probe = CreateWindowExW(
         0u, L"STATIC", L"", WS_POPUP, 0, 0, 1, 1, NULL, NULL, NULL, NULL
     );
-    if (!probe) return TRUE;
+    if (!probe) return FALSE;
     int backdrop = DWMSBT_TRANSIENTWINDOW;
     HRESULT hr = DwmSetWindowAttribute(probe, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
     DestroyWindow(probe);
@@ -373,7 +373,7 @@ static bool win_supports_system_backdrop(void) {
 #endif
     // Establish process DPI awareness before creating the one-time probe HWND.
     ensure_win_init();
-    InitOnceExecuteOnce(&g_backdrop_once, win_probe_backdrop_cb, NULL, NULL);
+    if (!InitOnceExecuteOnce(&g_backdrop_once, win_probe_backdrop_cb, NULL, NULL)) return false;
     return g_backdrop_supported;
 }
 
@@ -1236,7 +1236,7 @@ static bool apply_dwm_attributes(WinShell *s) {
     int default_backdrop = (s->is_overlay || s->is_panel) ? DWMSBT_NONE : DWMSBT_MAINWINDOW;
     int backdrop = (!s->is_overlay && s->wants_glass) ? DWMSBT_TRANSIENTWINDOW : default_backdrop;
     HRESULT hr_bd = DwmSetWindowAttribute(s->hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
-    if (s->wants_glass && FAILED(hr_bd)) return false;
+    if ((s->wants_glass || s->dwm_glass_applied) && FAILED(hr_bd)) return false;
 
     bool std_chrome = !s->is_overlay && !s->is_panel && (s->unified_toolbar || s->uses_dcomp);
     bool panel_glass = !s->is_overlay && s->is_panel && (s->wants_glass || s->dwm_glass_applied);
@@ -1251,11 +1251,14 @@ static bool apply_dwm_attributes(WinShell *s) {
             ? (s->unified_toolbar ? (MARGINS){ 0, 0, 0, 1 } : (MARGINS){ -1, -1, -1, -1 })
             : (s->wants_glass ? (MARGINS){ -1, -1, -1, -1 } : (MARGINS){ 0, 0, 0, 0 });
         HRESULT hr_m = DwmExtendFrameIntoClientArea(s->hwnd, &margins);
-        if (s->wants_glass && FAILED(hr_m)) {
-            if (!s->dwm_glass_applied) {
-                (void)DwmSetWindowAttribute(s->hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &default_backdrop, sizeof(default_backdrop));
+        if (FAILED(hr_m)) {
+            if (s->wants_glass) {
+                if (!s->dwm_glass_applied) {
+                    (void)DwmSetWindowAttribute(s->hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &default_backdrop, sizeof(default_backdrop));
+                }
+                return false;
             }
-            return false;
+            if (s->dwm_glass_applied) return false;
         }
         s->dwm_glass_applied = s->wants_glass;
     }
@@ -1796,10 +1799,7 @@ static uint64_t toggle_fullscreen_shell(WinShell *s) {
         s->nc_pressed = 0;
         s->cap_frame.valid = false;
     }
-    s->in_fullscreen_toggle = false;
-    if (s->wants_glass) {
-        (void)apply_dwm_attributes(s);
-    }
+    (void)apply_dwm_attributes(s);
     return win_shell_alive(s) ? 1uLL : 0uLL;
 }
 
@@ -5700,13 +5700,16 @@ uint64_t blood_ui_unregister_hotkey(uint64_t host, uint64_t id) {
 // tint_*, corner_radius, and style apply on macOS only.
 uint64_t blood_ui_set_glass(uint64_t host, const GlassKnobs *knobs, uint64_t count) {
     BORROW_SHELL(s, host);
-    if (!s || !knobs || count < 1uLL || !win_shell_alive(s) || !win_supports_system_backdrop()) {
+    if (!s || !knobs || count < 1uLL || !win_shell_alive(s)) return 0uLL;
+    if (ui_win_wrong_owner_thread(s->headless, (uint32_t)s->owner_tid, (uint32_t)GetCurrentThreadId())) {
+        UI_HOST_END_BORROW(s);
+        SetLastError(ERROR_ACCESS_DENIED);
         return 0uLL;
     }
-    bool next_glass = (isfinite(knobs[0].glass_opacity) && knobs[0].glass_opacity > 0.002f)
-                   || (isfinite(knobs[0].frost_opacity) && knobs[0].frost_opacity > 0.002f);
+    if (!win_supports_system_backdrop()) return 0uLL;
+    bool next_glass = (knobs[0].glass_opacity > 0.002f) || (knobs[0].frost_opacity > 0.002f);
     bool next_dark = (knobs[0].appearance != GlassAppearance_Light);
-    if (!s->headless && next_glass && (!s->uses_dcomp || s->is_overlay)) return 0uLL;
+    if (next_glass && (s->is_overlay || (!s->headless && !s->uses_dcomp))) return 0uLL;
     bool prev_glass = s->wants_glass;
     bool prev_dark = s->glass_dark;
     bool changed = (prev_glass != next_glass) || (next_glass && prev_dark != next_dark);

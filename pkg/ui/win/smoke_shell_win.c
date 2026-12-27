@@ -62,6 +62,15 @@
 #ifndef DWMSBT_TRANSIENTWINDOW
 #define DWMSBT_TRANSIENTWINDOW 3
 #endif
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+#ifndef DWMWCP_DONOTROUND
+#define DWMWCP_DONOTROUND 1
+#endif
+#ifndef DWMWCP_ROUND
+#define DWMWCP_ROUND 2
+#endif
 
 static const GUID TEST_IID_IUnknown =
     { 0x00000000u, 0x0000u, 0x0000u, { 0xC0u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x46u } };
@@ -3411,6 +3420,21 @@ void ui_win_test_set_backdrop_override(int mode);
 void ui_win_test_force_no_dcomp(bool enable);
 #endif
 
+typedef struct GlassThreadArgs {
+    uint64_t   host;
+    GlassKnobs knobs;
+    uint64_t   ret;
+    DWORD      err;
+} GlassThreadArgs;
+
+static DWORD WINAPI glass_offthread_proc(LPVOID param) {
+    GlassThreadArgs *a = (GlassThreadArgs *)param;
+    SetLastError(0u);
+    a->ret = blood_ui_set_glass(a->host, &a->knobs, 1uLL);
+    a->err = GetLastError();
+    return 0u;
+}
+
 static bool dwm_dark_is(HWND hw, bool want_dark) {
     BOOL v = want_dark ? FALSE : TRUE;
     return SUCCEEDED(DwmGetWindowAttribute(hw, DWMWA_USE_IMMERSIVE_DARK_MODE, &v, sizeof(v)))
@@ -3452,7 +3476,8 @@ static bool test_dcomp_glass_and_theme(void) {
     GlassKnobs off_light = { .glass_opacity = 0.0f, .frost_opacity = 0.0f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Light };
     GlassKnobs off_dark = { .glass_opacity = 0.0f, .frost_opacity = 0.0f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Dark };
     GlassKnobs edge_off = { .glass_opacity = 0.002f, .frost_opacity = 0.002f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Light };
-    GlassKnobs nan_off = { .glass_opacity = NAN, .frost_opacity = INFINITY, .style = GlassStyle_Regular, .appearance = GlassAppearance_Light };
+    GlassKnobs nan_off = { .glass_opacity = NAN, .frost_opacity = -INFINITY, .style = GlassStyle_Regular, .appearance = GlassAppearance_Light };
+    GlassKnobs inf_on = { .glass_opacity = INFINITY, .frost_opacity = 0.0f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Dark };
     GlassKnobs dark_glass = { .glass_opacity = 1.0f, .frost_opacity = 0.0f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Dark };
     GlassKnobs light_glass = { .glass_opacity = 0.8f, .frost_opacity = 0.0f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Light };
     GlassKnobs frost_only = { .glass_opacity = 0.0f, .frost_opacity = 0.5f, .style = GlassStyle_Regular, .appearance = GlassAppearance_Dark };
@@ -3460,6 +3485,22 @@ static bool test_dcomp_glass_and_theme(void) {
     bool args_ok = (blood_ui_set_glass(0uLL, &dark_glass, 1uLL) == 0uLL)
                 && (blood_ui_set_glass(h, NULL, 1uLL) == 0uLL)
                 && (blood_ui_set_glass(h, &dark_glass, 0uLL) == 0uLL);
+
+    // Windowed set_glass off the owning UI thread fails with ERROR_ACCESS_DENIED; headless stays thread-agile.
+    GlassThreadArgs gta = { .host = h, .knobs = light_glass, .ret = 99uLL, .err = 0u };
+    HANDLE gth = CreateThread(NULL, 0u, glass_offthread_proc, &gta, 0u, NULL);
+    bool gth_done = gth && (WaitForSingleObject(gth, 5000u) == WAIT_OBJECT_0);
+    if (gth) (void)CloseHandle(gth);
+    uint64_t hl_ot = blood_ui_open(64uLL, 64uLL, title, sizeof(title) - 1u,
+                                   UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+    GlassThreadArgs hta = { .host = hl_ot, .knobs = dark_glass, .ret = 99uLL, .err = 0u };
+    HANDLE hth = hl_ot ? CreateThread(NULL, 0u, glass_offthread_proc, &hta, 0u, NULL) : NULL;
+    bool hth_done = hth && (WaitForSingleObject(hth, 5000u) == WAIT_OBJECT_0);
+    if (hth) (void)CloseHandle(hth);
+    if (hl_ot) (void)blood_ui_close(hl_ot);
+    bool off_thread_ok = gth_done && (gta.ret == 0uLL) && (gta.err == (DWORD)ERROR_ACCESS_DENIED)
+                      && (!has_glass || (dwm_backdrop_is(hw, DWMSBT_MAINWINDOW) && dwm_dark_is(hw, true)))
+                      && hth_done && (hta.ret == (has_glass ? 1uLL : 0uLL));
 
     bool dcomp_ok = true;
     bool theme_ok = true;
@@ -3526,6 +3567,13 @@ static bool test_dcomp_glass_and_theme(void) {
                   && dwm_dark_is(ov_hw, true)
                   && (blood_ui_set_glass(ov, &off_light, 1uLL) == 1uLL);
         if (ov != 0uLL) (void)blood_ui_close(ov);
+        uint64_t ov_hl = blood_ui_open(64uLL, 64uLL, title, sizeof(title) - 1u,
+                                       UI_WINDOW_OVERLAY_HUD | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+        overlay_ok = overlay_ok
+                  && (ov_hl != 0uLL)
+                  && (blood_ui_set_glass(ov_hl, &light_glass, 1uLL) == 0uLL)
+                  && (blood_ui_set_glass(ov_hl, &off_light, 1uLL) == 1uLL);
+        if (ov_hl != 0uLL) (void)blood_ui_close(ov_hl);
 
         // Non-overlay floating panel (WS_POPUP + DComp) starts at DWMSBT_NONE, accepts glass, and restores DWMSBT_NONE.
         uint64_t fp = blood_ui_open(160uLL, 80uLL, title, sizeof(title) - 1u, UI_WINDOW_FLOATING_PANEL | UI_WINDOW_START_HIDDEN);
@@ -3551,6 +3599,27 @@ static bool test_dcomp_glass_and_theme(void) {
                 && dwm_backdrop_is(ut_hw, DWMSBT_MAINWINDOW)
                 && dwm_dark_is(ut_hw, true);
         if (ut != 0uLL) (void)blood_ui_close(ut);
+
+        // +INFINITY matches macOS clamp01 (activates glass); exiting fullscreen after turning glass
+        // off while fullscreen restores DWMWCP_ROUND (when DwmGetWindowAttribute supports it).
+        dcomp_ok = dcomp_ok
+                && (blood_ui_set_glass(h, &inf_on, 1uLL) == 1uLL)
+                && dwm_backdrop_is(hw, DWMSBT_TRANSIENTWINDOW)
+                && (blood_ui_set_glass(h, &off_dark, 1uLL) == 1uLL)
+                && dwm_backdrop_is(hw, DWMSBT_MAINWINDOW);
+        if (blood_ui_toggle_fullscreen(h) == 1uLL) {
+            bool fs_g = (blood_ui_set_glass(h, &dark_glass, 1uLL) == 1uLL)
+                     && (blood_ui_set_glass(h, &off_dark, 1uLL) == 1uLL);
+            int c_fs = -1, c_after = -1;
+            HRESULT hr_cfs = DwmGetWindowAttribute(hw, DWMWA_WINDOW_CORNER_PREFERENCE, &c_fs, sizeof(c_fs));
+            bool fs_exit = (blood_ui_toggle_fullscreen(h) == 1uLL);
+            HRESULT hr_ca = DwmGetWindowAttribute(hw, DWMWA_WINDOW_CORNER_PREFERENCE, &c_after, sizeof(c_after));
+            bool corner_ok = (FAILED(hr_cfs) || c_fs == DWMWCP_DONOTROUND)
+                          && (FAILED(hr_ca) || c_after == DWMWCP_ROUND);
+            dcomp_ok = dcomp_ok && fs_g && fs_exit && corner_ok;
+        } else {
+            dcomp_ok = false;
+        }
     } else {
         dcomp_ok = (blood_ui_set_glass(h, &dark_glass, 1uLL) == 0uLL)
                 && (blood_ui_set_glass(h, &off_dark, 1uLL) == 0uLL);
@@ -3588,16 +3657,21 @@ static bool test_dcomp_glass_and_theme(void) {
 #endif
 
     (void)blood_ui_close(h);
-    bool ok = probe_ok && args_ok && dcomp_ok && theme_ok && noop_ok && overlay_ok && panel_ok && nodcomp_ok && pre22h2_ok;
+    bool ok = probe_ok && args_ok && off_thread_ok && dcomp_ok && theme_ok && noop_ok && overlay_ok && panel_ok && nodcomp_ok && pre22h2_ok;
+    const char *th_s = has_glass ? (theme_ok ? "1" : "0") : "skip";
+    const char *np_s = has_glass ? (noop_ok ? "1" : "0") : "skip";
+    const char *ov_s = has_glass ? (overlay_ok ? "1" : "0") : "skip";
+    const char *pn_s = has_glass ? (panel_ok ? "1" : "0") : "skip";
 #ifdef UI_WIN_TEST
-    printf("smoke_shell_win[glass]: supported=%d probe=%d args=%d dcomp=%d theme=%d noop=%d overlay=%d panel=%d nodcomp=%d pre22h2=%d -> %s\n",
-           has_glass, probe_ok, args_ok, dcomp_ok, theme_ok, noop_ok, overlay_ok, panel_ok, nodcomp_ok, pre22h2_ok,
-           ok ? "ok" : "FAILED");
+    const char *nd_s = nodcomp_ok ? "1" : "0";
+    const char *p2_s = pre22h2_ok ? "1" : "0";
 #else
-    printf("smoke_shell_win[glass]: supported=%d probe=%d args=%d dcomp=%d theme=%d noop=%d overlay=%d panel=%d nodcomp=skip pre22h2=skip -> %s\n",
-           has_glass, probe_ok, args_ok, dcomp_ok, theme_ok, noop_ok, overlay_ok, panel_ok,
-           ok ? "ok" : "FAILED");
+    const char *nd_s = "skip";
+    const char *p2_s = "skip";
 #endif
+    printf("smoke_shell_win[glass]: supported=%d probe=%d args=%d off_thread=%d dcomp=%d theme=%s noop=%s overlay=%s panel=%s nodcomp=%s pre22h2=%s -> %s\n",
+           has_glass, probe_ok, args_ok, off_thread_ok, dcomp_ok, th_s, np_s, ov_s, pn_s, nd_s, p2_s,
+           ok ? "ok" : "FAILED");
     return ok;
 }
 
