@@ -161,6 +161,8 @@ typedef struct BloodAndroidHost {
     bool                        view_presented;
     // -2 = not reported on this event, -1 = no timer, 0 = immediate, > 0 = relative delay ns.
     int64_t                     next_wake_delay_ns;
+    // -1 = not reported on this event; else (hz_milli << 32) | kind (kind 0..4, hz_milli 0..1000000).
+    int64_t                     frame_rate_hint;
     // Local references borrowed only during the JNI tick call.
     JNIEnv                     *view_env;
     jbooleanArray               surface_live;
@@ -1366,6 +1368,34 @@ BLOOD_ANDROID_EXPORT void blood_android_set_wake_delay(uint64_t host, int64_t de
 #else
     (void)host;
     (void)delay_ns;
+#endif
+}
+
+BLOOD_ANDROID_EXPORT void blood_android_set_frame_rate(uint64_t host, uint32_t kind, uint32_t hz_milli) {
+#ifdef BLOOD_ANDROID_VIEW
+    const uint32_t rate_auto = 0u;
+    const uint32_t rate_fixed = 4u;
+    const uint32_t max_milli_hz = 1000000u;
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (s == NULL) return;
+    if (kind > rate_fixed) {
+        kind = rate_auto;
+        hz_milli = 0u;
+    } else if (kind == rate_fixed) {
+        if (hz_milli == 0u) {
+            kind = rate_auto;
+        } else if (hz_milli > max_milli_hz) {
+            hz_milli = max_milli_hz;
+        }
+    } else {
+        hz_milli = 0u;
+    }
+    s->frame_rate_hint = (int64_t)(((uint64_t)hz_milli << 32) | (uint64_t)kind);
+    (void)blood_android_unpin(s);
+#else
+    (void)host;
+    (void)kind;
+    (void)hz_milli;
 #endif
 }
 
