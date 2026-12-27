@@ -21,7 +21,8 @@ pub enum CloseFinishFault {
     MissingRuntimeUnit { name: str }, Unsupported { item: str, gap: blood.Unsupported }, Malformed { item: str, at: u64 },
 }
 
-/// One test case entry in a closed test batch.
+/// One test case entry in a closed test batch (field order is part of `CLOSE_CACHE_VERSION`).
+@derive(bind.Pack)
 pub struct ClosedTest {
     lin: blood.ingest.Lineage
     name: str
@@ -31,7 +32,9 @@ pub struct ClosedTest {
 
 /// What a closed program enters: its `main`, the dispatch unit of a test batch whose `cases`
 /// are in dispatch order (`close_sort_lineages` order, which `finish_closed_program` fixed), or a
-/// multi-root library export bundle with no process entry or test dispatch unit.
+/// multi-root library export bundle with no process entry or test dispatch unit. Variant and field
+/// order are part of `CLOSE_CACHE_VERSION`.
+@derive(bind.Pack)
 pub enum BundleEntry {
     Main { lineage: blood.ingest.Lineage, name: str, entry_unit: u64 }
     Tests { cases: Vec<ClosedTest>, dispatch_unit: u64 }
@@ -58,6 +61,10 @@ pub struct ClosedBundle {
     const_by_id: Map<blood.link.UnitId, u64>
     nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>
     nominal_order: Vec<blood.link.LayoutId>
+    /// Unique unit nominal instance keys in first-seen unit order (excluding const-only keys);
+    /// per-unit `LinkUnit.nominals` are cleared once collected so snapshots and emit skip
+    /// duplicates.
+    pub nominal_keys: Vec<blood.link.CanonInstKey> = []
     runtime: Vec<FinalRuntime>
     rt_by_name: Map<str, blood.link.UnitId>
     sigs: blood.Sigs
@@ -112,11 +119,18 @@ priv const RUNNER_NATIVE_TASK_SYMS: [compiler.SymbolHash; 6] = [
 
 priv const RUNNER_PARK_TIMEOUT_SYM: compiler.SymbolHash =
     compiler.symbol_hash(compiler.public_symbol("std.rt.park_u32_timeout"))
+priv const RUNNER_PARK_POINT_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.rt.park_point"))
 
 /// `std.sync.mutex_lock_slow_inner` guards its `std.rt.park_u32_timeout` call behind
 /// `std.rt.pool_host_wait_slice_ns() != 0` (always `0` under the BIR VM).
 priv const RUNNER_MUTEX_LOCK_SLOW_SYM: compiler.SymbolHash =
     compiler.symbol_hash(compiler.public_symbol("std.sync.mutex_lock_slow_inner"))
+
+/// `std.sync.sem_park_once` calls `std.rt.park_u32` and returns when
+/// `fibers || std.perf.steps() != 0`, so `std.rt.park_point` runs only natively.
+priv const RUNNER_SEM_PARK_ONCE_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.sync.sem_park_once"))
 
 /// pool_scope_link keeps the host unwinder linked with a dead call. A deterministic
 /// job reaches it only at nonzero export depth, which the VM never enters. Visiting
@@ -301,16 +315,24 @@ fn is_vm_safe_boundary(sym: compiler.SymbolHash) -> bool {
     is_rt_vm_safe_process_boundary(sym)
 }
 
-/// Whether `parent -> child` is the guarded `std.rt.park_u32_timeout` call inside
-/// `std.sync.mutex_lock_slow_inner`, which only runs when `std.rt.pool_host_wait_slice_ns()`
-/// returns non-zero (always `0` under the BIR VM, where `ROOT_POOL_PAGE` stays `0`). Skipping
-/// only this edge (without marking `child` visited) rejects any unguarded call to
-/// `park_u32_timeout` in the same graph regardless of traversal order.
+/// Whether `parent -> child` is a native-only park edge guarded off under the BIR VM:
+/// `std.sync.mutex_lock_slow_inner -> std.rt.park_u32_timeout` (runs only when
+/// `std.rt.pool_host_wait_slice_ns() != 0`, always `0` in the VM where `ROOT_POOL_PAGE` stays `0`)
+/// or `std.sync.sem_park_once -> std.rt.park_point` (runs only when
+/// `!fibers && std.perf.steps() == 0`). Skipping only this edge (without marking `child` visited)
+/// rejects any unguarded call to either park helper in the same graph regardless of traversal
+/// order.
 fn is_guarded_park_timeout_edge(parent: blood.link.UnitId, child: blood.Hash, nodes: Map<blood.Hash, FiberNode>) -> bool {
     let .Symbol { sym: psym } = parent else { return false }
-    if psym != RUNNER_MUTEX_LOCK_SLOW_SYM { return false }
+    let want = if psym == RUNNER_MUTEX_LOCK_SLOW_SYM {
+        RUNNER_PARK_TIMEOUT_SYM
+    } else if psym == RUNNER_SEM_PARK_ONCE_SYM {
+        RUNNER_PARK_POINT_SYM
+    } else {
+        return false
+    }
     match nodes.get_view(child) {
-        .Some(cn) => cn.id is .Symbol { sym: csym } && csym == RUNNER_PARK_TIMEOUT_SYM
+        .Some(cn) => cn.id is .Symbol { sym: csym } && csym == want
         .None => false
     }
 }
@@ -329,7 +351,9 @@ fn is_guarded_park_timeout_edge(parent: blood.link.UnitId, child: blood.Hash, no
 /// (`std.rt.park_u32_timeout` outside the guarded `mutex_lock_slow_inner` edge,
 /// `std.rt.pool_scope_link`, `std.rt.scope_unlink_linked`, `std.rt.vm_wait_arm`,
 /// `std.rt.vm_wait_disarm`, `std.tasks.cancel_wait_drain`, and `std.sync.chan_wait_drain`) are
-/// still skipped without setting `uses_fibers`, and clear `vm_safe` when reached.
+/// still skipped without setting `uses_fibers`, and clear `vm_safe` when reached. The guarded
+/// `sem_park_once -> std.rt.park_point` edge is likewise skipped without marking `park_point`
+/// visited.
 ///
 /// An absent `root` fails closed with `VmCaseFlags {}`; a dangling non-runtime `child` absent from
 /// `nodes` clears `vm_safe` while leaving `uses_fibers` parity with `fiber_case`.
@@ -594,24 +618,39 @@ priv fn finish_unit_ids(units: [blood.link.LinkUnit], parallel_min: u64) -> Vec<
     join_slices(move parts, units.len())
 }
 
-priv struct FinishNomSlice {
-    keys: Vec<(blood.link.LayoutId, blood.link.CanonInstKey)>
-    roots: Vec<blood.link.LayoutId>
-    err: Option<blood.Unsupported>
+/// Whether `finish_collect_nominals` also computes each unit's `close_nominal_keys_digest` before
+/// `finish_clear_unit_nominals` drops the per-unit `LinkUnit.nominals` vectors.
+@derive(Copy, Eq)
+priv enum NominalDigestMode {
+    Skip
+    Compute
 }
 
-priv fn finish_nom_slice(units: [FinalUnit], nom_defs: Set<blood.Hash>, slice: WorkSlice) -> FinishNomSlice {
+priv struct FinishNomSlice {
+    priv keys: Vec<(blood.link.LayoutId, blood.link.CanonInstKey)>
+    priv roots: Vec<blood.link.LayoutId>
+    priv digests: Vec<blood_core.ContentDigest>
+    priv err: Option<blood.Unsupported>
+}
+
+priv fn finish_nom_slice(units: [FinalUnit], nom_defs: Set<blood.Hash>, digest_mode: NominalDigestMode, slice: WorkSlice) -> FinishNomSlice {
     let keys: Vec<(blood.link.LayoutId, blood.link.CanonInstKey)> = []
     let roots: Vec<blood.link.LayoutId> = []
+    let want_digests = digest_mode is .Compute
+    let digests: Vec<blood_core.ContentDigest> = if want_digests { Vec.with_capacity(slice.hi - slice.lo) } else { [] }
+    let digest_buf: Vec<u8> = if want_digests { Vec.with_capacity<u8>(1024) } else { [] }
     let key_seen = Set.new<blood.link.LayoutId>()
     let root_seen = Set.new<blood.link.LayoutId>()
     for i in slice.lo..slice.hi {
         let cu = units[i]
+        if want_digests {
+            digests.push(close_nominal_keys_digest(cu.unit.nominals.view_of(), mut digest_buf))
+        }
         for nk in cu.unit.nominals {
             let h_res = try { Result<blood.Hash, blood.Unsupported>.Ok(blood.link.inst_hash(nk)?) } catch { e => Result<blood.Hash, blood.Unsupported>.Err(e) }
             let kh = match h_res {
                 Result.Ok(h) => blood.link.layout_id_content(h)
-                Result.Err(e) => return FinishNomSlice { keys: move keys, roots: move roots, err: .Some(e) }
+                Result.Err(e) => return FinishNomSlice { keys: move keys, roots: move roots, digests: move digests, err: .Some(e) }
             }
             if key_seen.insert(kh) { keys.push((kh, nk.clone())) }
         }
@@ -622,30 +661,33 @@ priv fn finish_nom_slice(units: [FinalUnit], nom_defs: Set<blood.Hash>, slice: W
             }
         }
     }
-    FinishNomSlice { keys: move keys, roots: move roots, err: .None }
+    FinishNomSlice { keys: move keys, roots: move roots, digests: move digests, err: .None }
 }
 
 /// Collect unique nominal instance keys and non-generic nominal root defs from `units` in exact
-/// unit order, reporting the first `inst_hash` fault deterministically.
+/// unit order, reporting the first `inst_hash` fault deterministically. Under `.Compute`, also
+/// returns each unit's `close_nominal_keys_digest` in `units` order (empty under `.Skip`).
 priv fn finish_collect_nominals(
     units: [FinalUnit],
     nom_defs: Set<blood.Hash>,
     parallel_min: u64,
+    digest_mode: NominalDigestMode,
     mut key_seen: Set<blood.link.LayoutId>,
     mut root_seen: Set<blood.link.LayoutId>,
     mut nom_keys: Vec<blood.link.CanonInstKey>,
     mut nom_roots: Vec<blood.link.LayoutId>,
-) fails { CloseFinishFault } {
+) -> Vec<blood_core.ContentDigest> fails { CloseFinishFault } {
     let parts: Vec<FinishNomSlice> = if units.len() < parallel_min {
-        [finish_nom_slice(units, nom_defs, WorkSlice { lo: 0, hi: units.len() })]
+        [finish_nom_slice(units, nom_defs, digest_mode, WorkSlice { lo: 0, hi: units.len() })]
     } else {
         provide { std.tasks.Tasks = std.tasks.PoolTasks } {
             let slices = work_slices(units.len(), std.tasks.Tasks.width())
-            std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> FinishNomSlice { finish_nom_slice(units, nom_defs, s) })
+            std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> FinishNomSlice { finish_nom_slice(units, nom_defs, digest_mode, s) })
         }
     }
+    let out_digests: Vec<blood_core.ContentDigest> = if digest_mode is .Compute { Vec.with_capacity(units.len()) } else { [] }
     for part in move parts {
-        let FinishNomSlice { keys, roots, err } = move part
+        let FinishNomSlice { keys, roots, digests, err } = move part
         if err is .Some(gap) { fail CloseFinishFault.Unsupported { item: "nominals", gap } }
         for entry in move keys {
             let (kh, nk) = move entry
@@ -654,6 +696,27 @@ priv fn finish_collect_nominals(
         for lh in move roots {
             if root_seen.insert(lh) { nom_roots.push(lh) }
         }
+        for d in move digests { out_digests.push(d) }
+    }
+    out_digests
+}
+
+/// Drop every unit's `LinkUnit.nominals` once `finish_collect_nominals` has extracted the unique
+/// program-wide keys (and optional per-unit snapshot digests), freeing them across `PoolTasks` from
+/// `parallel_min` instead of serially during shard planning.
+priv fn finish_clear_unit_nominals(mut units: Vec<FinalUnit>, parallel_min: u64) {
+    let n = units.len()
+    if n < parallel_min {
+        for i in 0..n { units[i].unit.nominals = [] }
+        return
+    }
+    let all: [FinalUnit] = units.view_of_mut()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let width = std.num.max<u64>(1, std.tasks.Tasks.width())
+        let chunk = std.num.max<u64>(1, (n + width - 1) / width)
+        std.tasks.par_for_chunks_mut<FinalUnit>(mut all, chunk, |_c: u64, mut part: [FinalUnit]| -> () {
+            for fu in mut part { fu.unit.nominals = [] }
+        })
     }
 }
 
@@ -782,6 +845,13 @@ priv fn finish_op_utf8_bits(want: u64, units: [FinalUnit], nominals: Map<blood.l
 priv fn finish_scan_unit_types(units: [FinalUnit], indices: [u64], nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>, type_want: u64, mut bad: u64) -> Option<u64> {
     let buf_flush = blood.link.rt_buf_flush_bits()
     let found = 0u64
+    let box_alloc = blood.link.rt_need_bit(blood.link.RtNeed.BoxAlloc)
+    if (type_want & box_alloc) != 0 {
+        for nom in nominals.values_view() {
+            found = found | blood.link.rt_nominal_box_bits(nom)
+            if (found & box_alloc) != 0 { break }
+        }
+    }
     for idx in indices {
         let cu = units[idx]
         for t in cu.unit.unit.types {
@@ -867,7 +937,15 @@ pub fn finish_closed_program(target: str, entry_seed: CloseEntrySeed, move units
 /// `finish_closed_program`, reusing verified `content_digest` values from `known_digests` when no
 /// twin symbol splitting ran (ignoring slot `0` for `CloseEntrySeed.Tests`). Each baked const
 /// moves into its `FinalConst` rather than copying its value nodes.
-fn finish_closed_program_with_digests(target: str, entry_seed: CloseEntrySeed, move units: Vec<blood.link.LinkUnit>, move all: blood.Sigs, syms: PureSymbolTable, move consts: Vec<blood.Baked>, rt_seeds: Vec<blood.link.RtBinding>, known_digests: Map<blood.Hash, VerifiedUnitDigest>) -> ClosedBundle fails { CloseFinishFault } {
+priv fn finish_closed_program_with_digests(target: str, entry_seed: CloseEntrySeed, move units: Vec<blood.link.LinkUnit>, move all: blood.Sigs, syms: PureSymbolTable, move consts: Vec<blood.Baked>, rt_seeds: Vec<blood.link.RtBinding>, known_digests: Map<blood.Hash, VerifiedUnitDigest>) -> ClosedBundle fails { CloseFinishFault } {
+    let (program, _) = finish_closed_program_with_nominal_digests(target, entry_seed, move units, move all, syms, move consts, rt_seeds, known_digests, .Skip)?
+    program
+}
+
+/// [[finish_closed_program_with_digests]], also returning per-unit `close_nominal_keys_digest`
+/// values indexed by `program.units` when `digest_mode` is `.Compute` (computed before clearing
+/// each unit's `LinkUnit.nominals`).
+priv fn finish_closed_program_with_nominal_digests(target: str, entry_seed: CloseEntrySeed, move units: Vec<blood.link.LinkUnit>, move all: blood.Sigs, syms: PureSymbolTable, move consts: Vec<blood.Baked>, rt_seeds: Vec<blood.link.RtBinding>, known_digests: Map<blood.Hash, VerifiedUnitDigest>, digest_mode: NominalDigestMode) -> (ClosedBundle, Vec<blood_core.ContentDigest>) fails { CloseFinishFault } {
     if compiler.target_from_triple(target) is Option.None { fail CloseFinishFault.InvalidTarget { target: target.clone() } }
     let seed = match entry_seed {
         CloseEntrySeed.Main { lineage, hash, name } => CloseEntrySeed.Main { lineage, hash, name: name.clone() }
@@ -962,7 +1040,9 @@ fn finish_closed_program_with_digests(target: str, entry_seed: CloseEntrySeed, m
         }
     }
     let nom_keys: Vec<blood.link.CanonInstKey> = []; let nom_roots: Vec<blood.link.LayoutId> = []; let root_seen = Set.new<blood.link.LayoutId>(); let key_seen = Set.new<blood.link.LayoutId>()
-    finish_collect_nominals(final_units.view_of(), nom_defs, UNIT_DIGEST_PARALLEL_MIN, mut key_seen, mut root_seen, mut nom_keys, mut nom_roots)?
+    let nominal_key_digests = finish_collect_nominals(final_units.view_of(), nom_defs, UNIT_DIGEST_PARALLEL_MIN, digest_mode, mut key_seen, mut root_seen, mut nom_keys, mut nom_roots)?
+    finish_clear_unit_nominals(mut final_units, UNIT_DIGEST_PARALLEL_MIN)
+    let unit_nom_count = nom_keys.len()
     let final_consts: Vec<FinalConst> = Vec.with_capacity<FinalConst>(consts.len()); let const_by_id = Map.with_capacity<blood.link.UnitId, u64>(consts.len())
     for c in move consts {
         let row = (def_rows.get_cloned(c.def) ?? fail CloseFinishFault.MissingConstSig { def: c.def }).to_u64()
@@ -972,6 +1052,7 @@ fn finish_closed_program_with_digests(target: str, entry_seed: CloseEntrySeed, m
         const_by_id.insert(cid, final_consts.len()); final_consts.push(FinalConst { id: cid, row, baked: c, slice })
     }
     let nom_list = try { blood.link.nominal_closure_mut(nom_roots, nom_keys, mut all, mut def_rows, blood.link.LinearPolicy.AllowWithProof)? } catch { blood.Unsupported { feature, site } => fail CloseFinishFault.Unsupported { item: "nominals", gap: blood.Unsupported { feature, site } } }
+    while nom_keys.len() > unit_nom_count { let _ = (try nom_keys.pop()).ok() ?? break }
     let nominals = Map.with_capacity<blood.link.LayoutId, blood.link.NominalLayout>(nom_list.len()); let nominal_order: Vec<blood.link.LayoutId> = Vec.with_capacity<blood.link.LayoutId>(nom_list.len())
     for n in move nom_list {
         let lh = blood.link.nominal_layout_id(n)
@@ -1015,5 +1096,5 @@ fn finish_closed_program_with_digests(target: str, entry_seed: CloseEntrySeed, m
             BundleEntry.Exports { exports: finish_closed_cases(lineages, names, out_ids, final_units, unit_by_hash)? }
         }
     }
-    ClosedBundle { target: target.clone(), entry, units: final_units, unit_by_id, unit_by_hash, consts: final_consts, const_by_id, nominals, nominal_order, runtime, rt_by_name, sigs: all, def_rows }
+    (ClosedBundle { target: target.clone(), entry, units: final_units, unit_by_id, unit_by_hash, consts: final_consts, const_by_id, nominals, nominal_order, nominal_keys: move nom_keys, runtime, rt_by_name, sigs: all, def_rows }, move nominal_key_digests)
 }
