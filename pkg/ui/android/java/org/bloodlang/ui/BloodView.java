@@ -37,6 +37,7 @@ import java.nio.ByteOrder;
 import java.util.ArrayDeque;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 
 /** Load the application's Blood library before constructing this view. */
@@ -102,7 +103,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private float imeStepHoldPx, imeStepVelPx, imeStepScale = 1f;
     private int lastEmittedImeHoldPx;
     private long imeStepLastNs;
-    private long deferredNs, lastFrameNs;
+    private long deferredNs, lastFrameNs, pendingVsyncNs;
     private final Runnable flushDeferred = () -> {
         long ns = deferredNs;
         if (ns == 0) return;
@@ -440,7 +441,11 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     @Override protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         DisplayManager displays = getContext().getSystemService(DisplayManager.class);
-        if (displays != null) displays.registerDisplayListener(this, main);
+        if (displays != null) {
+            if (Build.VERSION.SDK_INT < 36 || !DisplayApi36.registerListener(displays, main, this)) {
+                displays.registerDisplayListener(this, main);
+            }
+        }
         if (thread == null) {
             thread = new HandlerThread("BloodView");
             thread.start();
@@ -487,6 +492,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             target = surface;
             voted = 0;
             votedCompatibility = Surface.FRAME_RATE_COMPATIBILITY_DEFAULT;
+            if (Build.VERSION.SDK_INT >= 37 && surface != null && surface.isValid()) {
+                SurfaceApi37.disableProducerThrottling(surface);
+            }
         }
         refreshRate();
         updateRate();
@@ -918,7 +926,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             return;
         }
         readerSyncDeferred = deferred;
-        dispatch(owner, 263, 1, 1, deferred ? 1 : 0, System.nanoTime(), null, false);
+        dispatch(owner, 263, 1, 1, deferred ? 1 : 0, System.nanoTime(), null, !deferred);
     }
 
     private void runReaderFlush() {
@@ -1249,7 +1257,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private Surface target;
     private float voted;
     private int votedCompatibility = Surface.FRAME_RATE_COMPATIBILITY_DEFAULT;
-    private boolean touching, touchStationary, flinging, animating, rateActive, boosting, boostAnimations = true;
+    private boolean touching, touchStationary, flinging, animating, sceneAnimating, rateActive, boosting, boostAnimations = true;
+    private boolean displayArr;
+    private float displayPeakHz, flingSpeedDpPerSec;
+    private float[] velocityMap;
     private float lastTouchX, lastTouchY;
     private long lastTouchMoveMs, holdUntilMs, releaseScheduledAtMs;
     private final Runnable releaseRate = () -> {
@@ -1273,7 +1284,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     // Owned by the worker thread; desiredHintTargetNs is written on the UI thread.
     private static final long MIN_HINT_TARGET_NS = 1_000_000L;   // 1 ms (covers 240+ Hz)
     private static final long MAX_HINT_TARGET_NS = 23_333_333L;  // 0.70 * 33.33 ms (30 Hz)
-    private volatile long desiredHintTargetNs = hintTargetNs(60f);
+    private long grantedHintTargetNs = hintTargetNs(60f);
+    private volatile long desiredHintTargetNs = grantedHintTargetNs;
     private HintApi31 hint;
     private long appliedHintTargetNs;
     private long lastHintTargetUpdateNs;
@@ -1341,12 +1353,54 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         }
     }
 
+    private static final class VsyncApi33 {
+        private final Choreographer.VsyncCallback callback;
+
+        VsyncApi33(BloodView owner) {
+            this.callback = data -> {
+                long frameTimeNs = data.getFrameTimeNanos();
+                Choreographer.FrameTimeline timeline = data.getPreferredFrameTimeline();
+                long deadlineNs = timeline != null ? timeline.getDeadlineNanos() : 0L;
+                owner.onVsync(frameTimeNs, deadlineNs);
+            };
+        }
+
+        void post(Choreographer clock) {
+            clock.postVsyncCallback(callback);
+        }
+
+        void remove(Choreographer clock) {
+            clock.removeVsyncCallback(callback);
+        }
+    }
+
     private static final class DisplayApi36 {
+        private static final long EVENT_TYPE_DISPLAY_ADDED = 1L;
+        private static final long EVENT_TYPE_DISPLAY_REMOVED = 2L;
+        private static final long EVENT_TYPE_DISPLAY_CHANGED = 4L;
+        private static final long EVENT_TYPE_DISPLAY_REFRESH_RATE = 8L;
+        private static final long DISPLAY_EVENT_MASK = EVENT_TYPE_DISPLAY_ADDED
+                | EVENT_TYPE_DISPLAY_REMOVED
+                | EVENT_TYPE_DISPLAY_CHANGED
+                | EVENT_TYPE_DISPLAY_REFRESH_RATE;
         private static final java.lang.reflect.Method HAS_ARR_SUPPORT = findHasArrSupport();
+        private static final java.lang.reflect.Method REGISTER_LISTENER = findRegisterListener();
 
         private static java.lang.reflect.Method findHasArrSupport() {
             try {
                 return Display.class.getMethod("hasArrSupport");
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                return null;
+            }
+        }
+
+        private static java.lang.reflect.Method findRegisterListener() {
+            try {
+                return DisplayManager.class.getMethod(
+                        "registerDisplayListener",
+                        Executor.class,
+                        long.class,
+                        DisplayManager.DisplayListener.class);
             } catch (ReflectiveOperationException | RuntimeException ignored) {
                 return null;
             }
@@ -1358,6 +1412,102 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 return Boolean.TRUE.equals(HAS_ARR_SUPPORT.invoke(display));
             } catch (ReflectiveOperationException | RuntimeException ignored) {
                 return false;
+            }
+        }
+
+        static boolean registerListener(DisplayManager displays, Handler handler,
+                DisplayManager.DisplayListener listener) {
+            if (displays == null || REGISTER_LISTENER == null) return false;
+            try {
+                Executor executor = handler::post;
+                REGISTER_LISTENER.invoke(displays, executor, DISPLAY_EVENT_MASK, listener);
+                return true;
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                return false;
+            }
+        }
+    }
+
+    private static final class DisplayApi37 {
+        private static final java.lang.reflect.Method GET_VELOCITY_MAPPING = findVelocityMapping();
+        private static final java.lang.reflect.Method GET_DP_PER_SECOND;
+        private static final java.lang.reflect.Method GET_FRAME_PER_SECOND;
+
+        static {
+            java.lang.reflect.Method dp = null;
+            java.lang.reflect.Method fps = null;
+            try {
+                Class<?> point = Class.forName("android.view.FrameRateVelocityPoint");
+                dp = point.getMethod("getDpPerSecond");
+                fps = point.getMethod("getFramePerSecond");
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+            }
+            GET_DP_PER_SECOND = dp;
+            GET_FRAME_PER_SECOND = fps;
+        }
+
+        private static java.lang.reflect.Method findVelocityMapping() {
+            try {
+                return Display.class.getMethod("getFrameRateVelocityMapping");
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                return null;
+            }
+        }
+
+        // Returns flat [dpPerSecond, framePerSecond, ...] pairs, or null if unavailable.
+        static float[] velocityMapping(Display display) {
+            if (display == null || GET_VELOCITY_MAPPING == null
+                    || GET_DP_PER_SECOND == null || GET_FRAME_PER_SECOND == null) {
+                return null;
+            }
+            try {
+                Object raw = GET_VELOCITY_MAPPING.invoke(display);
+                if (!(raw instanceof List<?>)) return null;
+                List<?> list = (List<?>) raw;
+                int n = list.size();
+                if (n == 0 || n > 64) return null;
+                float[] out = new float[n * 2];
+                int count = 0;
+                for (int i = 0; i < n; i++) {
+                    Object item = list.get(i);
+                    if (item == null) continue;
+                    Object dpObj = GET_DP_PER_SECOND.invoke(item);
+                    Object fpsObj = GET_FRAME_PER_SECOND.invoke(item);
+                    if (!(dpObj instanceof Float) || !(fpsObj instanceof Float)) continue;
+                    float dp = (Float) dpObj;
+                    float fps = (Float) fpsObj;
+                    if (!Float.isFinite(dp) || dp < 0f || !isValidHz(fps)) continue;
+                    out[count * 2] = dp;
+                    out[count * 2 + 1] = fps;
+                    count++;
+                }
+                if (count == 0) return null;
+                if (count * 2 == out.length) return out;
+                float[] trimmed = new float[count * 2];
+                System.arraycopy(out, 0, trimmed, 0, count * 2);
+                return trimmed;
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                return null;
+            }
+        }
+    }
+
+    private static final class SurfaceApi37 {
+        private static final java.lang.reflect.Method SET_PRODUCER_THROTTLING = findSetProducerThrottling();
+
+        private static java.lang.reflect.Method findSetProducerThrottling() {
+            try {
+                return Surface.class.getMethod("setProducerThrottlingEnabled", boolean.class);
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                return null;
+            }
+        }
+
+        static void disableProducerThrottling(Surface surface) {
+            if (surface == null || SET_PRODUCER_THROTTLING == null) return;
+            try {
+                SET_PRODUCER_THROTTLING.invoke(surface, Boolean.FALSE);
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
             }
         }
     }
@@ -1422,6 +1572,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     void noteInputBoost() {
         if (!visible || !ready || target == null || Build.VERSION.SDK_INT < 30) return;
         extendHold(TOUCH_BOOST_HOLD_MS);
+        if (boosting && displayArr && isValidHz(displayPeakHz)) vote(displayPeakHz, true);
         updateRate();
     }
 
@@ -1509,6 +1660,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             if (!boosting) {
                 boosting = true;
                 refreshRate();
+            } else if (displayArr) {
+                vote(desiredVoteHz(), true);
             }
             return;
         }
@@ -1570,10 +1723,61 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         return peak > 0f ? peak : fallback;
     }
 
+    private float arrFlingFrameRate(float dpPerSec, float peak) {
+        if (!Float.isFinite(dpPerSec) || dpPerSec < 0f) dpPerSec = 0f;
+        float[] map = velocityMap;
+        if (map != null && map.length >= 2) {
+            float bestDp = -1f;
+            float bestFps = 0f;
+            float minDp = Float.POSITIVE_INFINITY;
+            float minDpFps = 0f;
+            for (int i = 0; i + 1 < map.length; i += 2) {
+                float dp = map[i];
+                float fps = map[i + 1];
+                if (dp < minDp) {
+                    minDp = dp;
+                    minDpFps = fps;
+                }
+                if ((dpPerSec > dp || dp == 0f)
+                        && (dp > bestDp || (dp == bestDp && fps > bestFps))) {
+                    bestDp = dp;
+                    bestFps = fps;
+                }
+            }
+            float chosen = bestDp >= 0f ? bestFps : minDpFps;
+            if (isValidHz(chosen)) return Math.min(chosen, peak);
+        }
+        // AOSP View.convertVelocityToFrameRate fallback (dp/s).
+        if (dpPerSec > 300f) return peak;
+        if (dpPerSec > 125f) return Math.min(80f, peak);
+        return Math.min(60f, peak);
+    }
+
+    private float desiredVoteHz() {
+        if (!isValidHz(displayPeakHz)) return 0f;
+        if (displayArr && flinging && !touching && !imeAnimating && !imeStepActive
+                && !(sceneAnimating && boostAnimations)) {
+            return arrFlingFrameRate(flingSpeedDpPerSec, displayPeakHz);
+        }
+        return displayPeakHz;
+    }
+
+    private void applyVsyncDeadline(long frameTimeNs, long deadlineNs) {
+        if (deadlineNs <= frameTimeNs) return;
+        long budgetNs = deadlineNs - frameTimeNs;
+        long deadlineTargetNs = Math.round(budgetNs * 0.70);
+        long capNs = Math.min(MAX_HINT_TARGET_NS, grantedHintTargetNs);
+        desiredHintTargetNs = Math.max(MIN_HINT_TARGET_NS, Math.min(capNs, deadlineTargetNs));
+    }
+
     private void refreshRate() {
         Display display = getDisplay();
         if (display == null) return;
         float peak = peakRefreshRate(display);
+        boolean arr = Build.VERSION.SDK_INT >= 36 && DisplayApi36.hasArrSupport(display);
+        displayPeakHz = peak;
+        displayArr = arr;
+        velocityMap = (arr && Build.VERSION.SDK_INT >= 37) ? DisplayApi37.velocityMapping(display) : null;
         float granted = display.getRefreshRate();
         if (!isValidHz(granted)) granted = Math.min(60f, peak);
         // Target the granted rate so Battery Saver and user 60 Hz caps are not
@@ -1582,7 +1786,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         float floor = Math.min(boosting ? 60f : 30f, peak);
         float targetHz = Math.max(floor, Math.min(granted, peak));
         long nextTargetNs = hintTargetNs(targetHz);
-        if (nextTargetNs != desiredHintTargetNs) {
+        if (nextTargetNs != grantedHintTargetNs) {
+            grantedHintTargetNs = nextTargetNs;
             desiredHintTargetNs = nextTargetNs;
             Handler owner = worker;
             if (Build.VERSION.SDK_INT >= 31 && owner != null) {
@@ -1590,8 +1795,12 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             }
         }
         if (boosting) {
-            boolean arr = Build.VERSION.SDK_INT >= 36 && DisplayApi36.hasArrSupport(display);
-            vote(peak, arr);
+            // Keep a stepped-down ARR vote during the post-fling hold instead of
+            // snapping back to peak on an unrelated display-changed event.
+            float hz = (arr && !isRateActive() && voted > 0f && voted < peak)
+                    ? voted
+                    : desiredVoteHz();
+            vote(hz, arr);
         }
     }
 
@@ -1621,12 +1830,26 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (display != null && display.getDisplayId() == id) refreshRate();
     }
 
+    private void postVsync() {
+        if (Build.VERSION.SDK_INT >= 33 && vsync != null) vsync.post(clock);
+        else clock.postFrameCallback(frame);
+    }
+
+    private void removeVsync() {
+        if (Build.VERSION.SDK_INT >= 33 && vsync != null) vsync.remove(clock);
+        else clock.removeFrameCallback(frame);
+    }
+
+    private void armVsync() {
+        if (!visible || !ready || scheduled || deferredNs != 0) return;
+        scheduled = true;
+        postVsync();
+    }
+
     /** Request a single display tick on the UI thread. */
     public void requestFrame() {
         pending = true;
-        if (!visible || !ready || scheduled || inFlight || deferredNs != 0) return;
-        scheduled = true;
-        clock.postFrameCallback(frame);
+        armVsync();
     }
 
     private long frameIntervalNs() {
@@ -1714,7 +1937,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         deferredNs = 0;
         main.removeCallbacks(flushDeferred);
         if (scheduled) {
-            clock.removeFrameCallback(frame);
+            removeVsync();
             scheduled = false;
         }
         // Do not shift BloodEditor synchronously here: its ViewRootImpl draw
@@ -1735,26 +1958,44 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         holdUntilMs = 0L;
         lastTouchMoveMs = 0L;
         deferredNs = 0;
+        pendingVsyncNs = 0L;
         inFlightStartNs = 0;
-        touching = touchStationary = flinging = animating = rateActive = boosting = false;
+        touching = touchStationary = flinging = animating = sceneAnimating = rateActive = boosting = false;
+        flingSpeedDpPerSec = 0f;
         vote(0f, false);
-        clock.removeFrameCallback(frame);
+        removeVsync();
         scheduled = false;
         stopTouch(false);
     }
 
-    private final Choreographer.FrameCallback frame = ns -> {
+    private final VsyncApi33 vsync = Build.VERSION.SDK_INT >= 33 ? new VsyncApi33(this) : null;
+    private final Choreographer.FrameCallback frame = ns -> onVsync(ns, 0L);
+
+    private void onVsync(long ns, long deadlineNs) {
+        scheduled = false;
+        applyVsyncDeadline(ns, deadlineNs);
+        if (!visible || !ready || worker == null) return;
+        if (inFlight) {
+            // Keep at most one pending vsync timestamp so a frame finishing
+            // just after the vsync callback can start right away instead of
+            // waiting a full extra refresh.
+            pendingVsyncNs = ns;
+            if (pending || flinging || animating || imeStepActive) armVsync();
+            return;
+        }
+        if (!pending) return;
         if (imeAnimating || imeAnimations > 0) {
             // CALLBACK_ANIMATION runs before CALLBACK_INSETS_ANIMATION inside
             // the same Choreographer.doFrame. Let onProgress trigger the draw
             // with this vsync's inset; flushDeferred runs right after doFrame
             // if an interactive drag is stationary and emits no onProgress.
-            scheduled = false;
             deferFrame(ns);
             return;
         }
+        boolean keepArmed = flinging || animating || imeStepActive;
         drawFrame(ns);
-    };
+        if (keepArmed) armVsync();
+    }
 
     private int tick(long ns, boolean[] live) {
         try {
@@ -1768,7 +2009,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         final long ns = Math.max(lastFrameNs, rawNs);
         lastFrameNs = ns;
         flushMove();
-        scheduled = pending = false;
+        pending = false;
+        pendingVsyncNs = 0L;
         inFlight = true;
         final long frameId = ++nextFrameId;
         inFlightId = frameId;
@@ -1788,6 +2030,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             final long workStartNs = System.nanoTime();
             syncHintTarget(workStartNs);
             final boolean moving;
+            final float flingDpPerSec;
             final boolean rendered;
             final int flags;
             try {
@@ -1796,6 +2039,13 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 scrolledSinceTick = false;
                 if (visible && ready) advanceFling(owner, ns, intervalNs, hadDragMove);
                 moving = coasting();
+                if (moving) {
+                    float d = density;
+                    float speedPx = (float) Math.hypot(horizontal.viewportSpeed(), vertical.viewportSpeed());
+                    flingDpPerSec = (d > 0f && Float.isFinite(d) && Float.isFinite(speedPx)) ? speedPx / d : 0f;
+                } else {
+                    flingDpPerSec = 0f;
+                }
                 rendered = visible && ready && configured;
                 if (rendered && reader.enabled && !afterTab && !readerUrgent && deferReaderForScroll()) {
                     setReaderSyncDeferred(owner, true);
@@ -1828,7 +2078,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 boolean currentSurface = visible && ready && surfaceLive == live;
                 if (currentSurface) {
                     flinging = moving;
-                    animating = pending || (flags & FRAME) != 0;
+                    flingSpeedDpPerSec = flingDpPerSec;
+                    sceneAnimating = (flags & FRAME) != 0;
+                    animating = pending || sceneAnimating;
                     updateRate();
                     editor.sync(state, density, font, mediumFont);
                     if (frameImeMoving) editor.commitImeMove(true);
@@ -1840,7 +2092,21 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                     inFlightDone = null;
                     inFlightInsetsSeq = null;
                     inFlightImeMoving = false;
-                    if (pending || (flags & FRAME) != 0 || moving || imeStepActive) requestFrame();
+                    long missedNs = pendingVsyncNs;
+                    pendingVsyncNs = 0L;
+                    boolean wantsMore = pending || (flags & FRAME) != 0 || moving || imeStepActive;
+                    if (wantsMore) {
+                        if (currentSurface && missedNs != 0L && !imeAnimating && imeAnimations == 0 && deferredNs == 0) {
+                            boolean keepArmed = flinging || animating || imeStepActive;
+                            drawFrame(missedNs);
+                            if (keepArmed) armVsync();
+                        } else {
+                            requestFrame();
+                        }
+                    } else if (scheduled) {
+                        removeVsync();
+                        scheduled = false;
+                    }
                 }
                 if (currentSurface && tree != null) reader.update(tree, density);
             });
@@ -1861,6 +2127,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         clearIntercept();
         main.removeCallbacks(expireTouch);
         touching = touchStationary = flinging = false;
+        flingSpeedDpPerSec = 0f;
         if (refresh) updateRate();
         if (latestMove != null) {
             latestMove.recycle();
@@ -2019,7 +2286,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         int phase = coasting() ? CHANGED : ENDED;
         byte[] speed = phase == ENDED ? null : speeds(horizontal.viewportSpeed(), vertical.viewportSpeed());
         int flags = dispatch(owner, SCROLL, PRECISE | phase << 19,
-                dp(nextX) - dp(flingX), dp(nextY) - dp(flingY), ns, speed);
+                dp(nextX) - dp(flingX), dp(nextY) - dp(flingY), ns, speed, !configured);
         if (phase == CHANGED && ((flags & STOP_FLING) != 0 || (flags & FRAME) == 0)) {
             finishFling(ns);
         }

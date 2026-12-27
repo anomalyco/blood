@@ -127,11 +127,11 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `git.config` (early): lexes Git config bytes
 - `jni` (early): Java Native Interface bindings
 - `log`: where `std.Log` output goes: stderr, files or memory
-- `log.otlp`: sends `std.Log` output to an OpenTelemetry collector
 - `lua` (early): sandboxed Lua 5.1 interpreter
 - `metrics` (early): Prometheus counters, gauges and histograms
 - `objc`: Objective-C interop
-- `otel` (early): OpenTelemetry tracing
+- `otel` (early): OpenTelemetry tracing and codecs
+- `otel.http` (early): OTLP/HTTP export and `std.Log` sink
 - `verify`: property tests, model checking and simulation
 - `walk`: walks directories, following `.gitignore`
 - `watch`, `watch.cabi`: watches a directory tree for changes, also from C
