@@ -34,7 +34,7 @@ Common diagnostics and CLI refusals:
 | Code | Blood says | Fix |
 |---|---|---|
 | `syntax_error` | Blood has no `/*` block comments; write each line as a `//` comment | write `//` lines, or a `///` doc above the definition |
-| `syntax_error` | `` `region` is a keyword; use `r#region` to name it `` | legacy `region` and `recur` remain reserved keywords on `dev` — write `r#region` / `r#recur` for identifiers and field names (declarations, literals, patterns) |
+| `syntax_error` | `` `region` is a keyword; use `r#region` to name it `` | `region`, `recur`, and `test` are reserved keywords; write `r#region`, `r#recur`, or `r#test` for identifiers and field names (declarations, literals, patterns) |
 | `untyped_literal` | a bare literal with no type from its slot, suffix or use | write it (`let x: u64 = 5`, or `5u64`), or make an earlier use state it |
 | `loop_arity_mismatch` | `continue(..)` passes a different number of state values than the loop holds | pass every state variable, in order |
 | `unbound_name`, `dot_call` | `<name> is not bound; did you mean <near>?` | a near name is bound (typo, wrong case, an old name): use it; the hint lists up to three |
