@@ -53,10 +53,11 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private static native byte[] save(long token);
     private static native long lastFrameWaitNs(long token);
     private static native long nextWakeDelayNs(long token);
+    private static native long frameRateHint(long token);
 
     private static final int TICK = 1, RESIZE = 2, MOVE = 3, DOWN = 4, UP = 5, SCROLL = 6;
     private static final int BLUR = 12, FOCUS = 13;
-    private static final int EDGES = 257, PINCH = 259, IME = 268;
+    private static final int EDGES = 257, PINCH = 259, IME = 268, DISPLAY_RATE = 272;
     private static final int FRAME = 1, SNAPSHOT = 4, DRAGGING = 16, BACK = 32, CAPTURE = 64;
     private static final int PREVIEW = 128, BACK_GESTURE = 267;
     private static final int BEGAN = 2, CHANGED = 3, ENDED = 5, CANCELLED = 6;
@@ -478,6 +479,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         });
         worker = owner;
         reduced = !android.animation.ValueAnimator.areAnimatorsEnabled();
+        lastReportedCurrentMilliHz = 0;
+        lastReportedPeakMilliHz = 0;
+        reportDisplayRate(displayGrantedHz, displayPeakHz);
         lastFontScale = 0;
         reportTextScale();
         reader.attach();
@@ -501,6 +505,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             target = surface;
             voted = 0;
             votedCompatibility = Surface.FRAME_RATE_COMPATIBILITY_DEFAULT;
+            lastReportedCurrentMilliHz = 0;
+            lastReportedPeakMilliHz = 0;
             if (Build.VERSION.SDK_INT >= 37 && surface != null && surface.isValid()) {
                 SurfaceApi37.disableProducerThrottling(surface);
             }
@@ -641,6 +647,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         cancelImeStep();
         editor.commitImeMove(false);
         animations = 0;
+        rateHintKind = RATE_AUTO;
+        rateHintFixedHz = 0f;
+        lastReportedCurrentMilliHz = 0;
+        lastReportedPeakMilliHz = 0;
         DisplayManager displays = getContext().getSystemService(DisplayManager.class);
         if (displays != null) displays.unregisterDisplayListener(this);
         super.onDetachedFromWindow();
@@ -1270,6 +1280,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     // UI thread. Only vote on the Vulkan surface, never change the window mode.
     private static final int FRAME_RATE_COMPATIBILITY_AT_LEAST = 2; // API 36
+    private static final long RATE_HINT_UNREPORTED = -1L;
+    private static final int RATE_AUTO = 0, RATE_LOW = 1, RATE_NORMAL = 2, RATE_HIGH = 3, RATE_FIXED = 4;
+    private static final int MAX_RATE_MILLI_HZ = 1_000_000; // 1000 Hz
     private static final long TOUCH_BOOST_HOLD_MS = 3000L;
     private static final long DRAW_IDLE_HOLD_MS = 750L;
     private static final long STATIONARY_TOUCH_TIMEOUT_MS = 3000L;
@@ -1280,7 +1293,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private int votedCompatibility = Surface.FRAME_RATE_COMPATIBILITY_DEFAULT;
     private boolean touching, touchStationary, flinging, animating, sceneAnimating, rateActive, boosting, boostAnimations = true;
     private boolean displayArr;
-    private float displayPeakHz, flingSpeedDpPerSec;
+    private float displayGrantedHz, displayPeakHz, displayNormalHz, flingSpeedDpPerSec;
+    private int rateHintKind = RATE_AUTO;
+    private float rateHintFixedHz;
+    private int lastReportedCurrentMilliHz, lastReportedPeakMilliHz;
     private float[] velocityMap;
     private float lastTouchX, lastTouchY;
     private long lastTouchMoveMs, holdUntilMs, releaseScheduledAtMs;
@@ -1404,12 +1420,22 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 | EVENT_TYPE_DISPLAY_REMOVED
                 | EVENT_TYPE_DISPLAY_CHANGED
                 | EVENT_TYPE_DISPLAY_REFRESH_RATE;
+        private static final int FRAME_RATE_CATEGORY_NORMAL = 0; // Display.FRAME_RATE_CATEGORY_NORMAL
         private static final java.lang.reflect.Method HAS_ARR_SUPPORT = findHasArrSupport();
+        private static final java.lang.reflect.Method GET_SUGGESTED_FRAME_RATE = findSuggestedFrameRate();
         private static final java.lang.reflect.Method REGISTER_LISTENER = findRegisterListener();
 
         private static java.lang.reflect.Method findHasArrSupport() {
             try {
                 return Display.class.getMethod("hasArrSupport");
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                return null;
+            }
+        }
+
+        private static java.lang.reflect.Method findSuggestedFrameRate() {
+            try {
+                return Display.class.getMethod("getSuggestedFrameRate", int.class);
             } catch (ReflectiveOperationException | RuntimeException ignored) {
                 return null;
             }
@@ -1433,6 +1459,18 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 return Boolean.TRUE.equals(HAS_ARR_SUPPORT.invoke(display));
             } catch (ReflectiveOperationException | RuntimeException ignored) {
                 return false;
+            }
+        }
+
+        static float suggestedNormalFrameRate(Display display) {
+            if (display == null || GET_SUGGESTED_FRAME_RATE == null) return 0f;
+            try {
+                Object raw = GET_SUGGESTED_FRAME_RATE.invoke(display, FRAME_RATE_CATEGORY_NORMAL);
+                if (!(raw instanceof Float)) return 0f;
+                float hz = (Float) raw;
+                return isValidHz(hz) ? hz : 0f;
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                return 0f;
             }
         }
 
@@ -1576,9 +1614,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     /**
-     * Disable high-refresh boosting while only decorative animation needs ticks.
-     * Safe to call from any thread; off-main calls are queued on this view's
-     * async main handler to stay ordered with frame completions.
+     * Disable high-refresh boosting while only decorative animation needs ticks
+     * and the scene's {@code ui.FrameRate} hint is {@code Auto}. Safe to call
+     * from any thread; off-main calls are queued on this view's async main
+     * handler to stay ordered with frame completions.
      */
     public void setBoostAnimations(boolean enabled) {
         if (android.os.Looper.myLooper() != main.getLooper()) {
@@ -1593,8 +1632,65 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     void noteInputBoost() {
         if (!visible || !ready || target == null || Build.VERSION.SDK_INT < 30) return;
         extendHold(TOUCH_BOOST_HOLD_MS);
-        if (boosting && displayArr && isValidHz(displayPeakHz)) vote(displayPeakHz, true);
+        if (boosting && displayArr && !flinging && isValidHz(displayPeakHz)) vote(displayPeakHz, true);
         updateRate();
+    }
+
+    private static int toMilliHz(float hz) {
+        if (!isValidHz(hz)) return 0;
+        double scaled = (double) hz * 1000.0;
+        if (scaled >= MAX_RATE_MILLI_HZ) return MAX_RATE_MILLI_HZ;
+        long rounded = Math.round(scaled);
+        if (rounded <= 0L) return 1;
+        return rounded > MAX_RATE_MILLI_HZ ? MAX_RATE_MILLI_HZ : (int) rounded;
+    }
+
+    private void reportDisplayRate(float currentHz, float peakHz) {
+        Handler owner = worker;
+        if (owner == null) return;
+        int curMilli = toMilliHz(currentHz);
+        int peakMilli = toMilliHz(peakHz);
+        if (curMilli <= 0 || peakMilli <= 0) return;
+        if (peakMilli < curMilli) peakMilli = curMilli;
+        if (curMilli == lastReportedCurrentMilliHz && peakMilli == lastReportedPeakMilliHz) return;
+        lastReportedCurrentMilliHz = curMilli;
+        lastReportedPeakMilliHz = peakMilli;
+        final int a = curMilli;
+        final int b = peakMilli;
+        final long ns = System.nanoTime();
+        owner.post(() -> {
+            if (worker == owner && token != 0) {
+                dispatch(owner, DISPLAY_RATE, 0, a, b, ns, null, false);
+            }
+        });
+    }
+
+    private void applyRateHint(long packed) {
+        if (packed == RATE_HINT_UNREPORTED) return;
+        if (packed < 0L) {
+            rateHintKind = RATE_AUTO;
+            rateHintFixedHz = 0f;
+            return;
+        }
+        int kind = (int) (packed & 0xFFFF_FFFFL);
+        long milli = packed >>> 32;
+        if (kind == RATE_LOW || kind == RATE_NORMAL || kind == RATE_HIGH) {
+            rateHintKind = kind;
+            rateHintFixedHz = 0f;
+        } else if (kind == RATE_FIXED && milli > 0L) {
+            if (milli > MAX_RATE_MILLI_HZ) milli = MAX_RATE_MILLI_HZ;
+            float hz = (float) (milli / 1000.0);
+            if (isValidHz(hz)) {
+                rateHintKind = RATE_FIXED;
+                rateHintFixedHz = hz;
+            } else {
+                rateHintKind = RATE_AUTO;
+                rateHintFixedHz = 0f;
+            }
+        } else {
+            rateHintKind = RATE_AUTO;
+            rateHintFixedHz = 0f;
+        }
     }
 
     private void extendHold(long durationMs) {
@@ -1658,12 +1754,50 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         }
     }
 
+    private boolean isHighAnimHint() {
+        return rateHintKind == RATE_HIGH || (rateHintKind == RATE_AUTO && boostAnimations);
+    }
+
+    private boolean isPeakAnimating() {
+        if (rateHintKind == RATE_AUTO) return animating && boostAnimations;
+        return sceneAnimating && rateHintKind == RATE_HIGH;
+    }
+
+    private float nonPeakHintHz() {
+        if (!isValidHz(displayPeakHz)) return 0f;
+        float normal = isValidHz(displayNormalHz) ? displayNormalHz : Math.min(60f, displayPeakHz);
+        if (rateHintKind == RATE_NORMAL) return normal;
+        if (rateHintKind == RATE_LOW) return Math.min(30f, normal);
+        if (rateHintKind == RATE_FIXED) return isValidHz(rateHintFixedHz) ? rateHintFixedHz : 0f;
+        return 0f;
+    }
+
+    private int nonPeakHintCompatibility(float hz) {
+        if (hz > 0f && rateHintKind == RATE_FIXED) {
+            return Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE;
+        }
+        return Surface.FRAME_RATE_COMPATIBILITY_DEFAULT;
+    }
+
+    private void applyNonPeakVote() {
+        if (sceneAnimating) {
+            float hz = nonPeakHintHz();
+            if (hz > 0f) {
+                voteWithCompatibility(hz, nonPeakHintCompatibility(hz));
+                return;
+            }
+        }
+        if (voted != 0f || votedCompatibility != Surface.FRAME_RATE_COMPATIBILITY_DEFAULT) {
+            vote(0f, false);
+        }
+    }
+
     private boolean isRateActive() {
         return (touching && !touchStationary)
                 || flinging
                 || imeAnimating
                 || imeStepActive
-                || (animating && boostAnimations);
+                || isPeakAnimating();
     }
 
     private void updateRate() {
@@ -1697,13 +1831,18 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 refreshRate();
             }
             scheduleRelease(holdUntilMs - now);
-        } else if (boosting || voted != 0f) {
+            return;
+        }
+        if (releaseScheduledAtMs != 0L) {
             main.removeCallbacks(releaseRate);
             releaseScheduledAtMs = 0L;
-            boosting = false;
-            vote(0f, false);
+        }
+        boolean wasBoosting = boosting;
+        boosting = false;
+        if (wasBoosting) {
             refreshRate();
         }
+        applyNonPeakVote();
     }
 
     private static float peakRefreshRate(Display display) {
@@ -1776,9 +1915,14 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     private float desiredVoteHz() {
         if (!isValidHz(displayPeakHz)) return 0f;
-        if (displayArr && flinging && !touching && !imeAnimating && !imeStepActive
-                && !(sceneAnimating && boostAnimations)) {
-            return arrFlingFrameRate(flingSpeedDpPerSec, displayPeakHz);
+        boolean directPeak = (touching && !touchStationary) || imeAnimating || imeStepActive;
+        if (displayArr && flinging && !directPeak && !(sceneAnimating && isHighAnimHint())) {
+            float flingHz = arrFlingFrameRate(flingSpeedDpPerSec, displayPeakHz);
+            if (sceneAnimating) {
+                float hintHz = Math.min(nonPeakHintHz(), displayPeakHz);
+                if (hintHz > flingHz) return hintHz;
+            }
+            return flingHz;
         }
         return displayPeakHz;
     }
@@ -1798,9 +1942,13 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         boolean arr = Build.VERSION.SDK_INT >= 36 && DisplayApi36.hasArrSupport(display);
         displayPeakHz = peak;
         displayArr = arr;
+        float suggestedNormal = arr ? DisplayApi36.suggestedNormalFrameRate(display) : 0f;
+        displayNormalHz = isValidHz(suggestedNormal) ? Math.min(suggestedNormal, peak) : Math.min(60f, peak);
         velocityMap = (arr && Build.VERSION.SDK_INT >= 37) ? DisplayApi37.velocityMapping(display) : null;
         float granted = display.getRefreshRate();
         if (!isValidHz(granted)) granted = Math.min(60f, peak);
+        displayGrantedHz = granted;
+        reportDisplayRate(granted, peak);
         // Target the granted rate so Battery Saver and user 60 Hz caps are not
         // over-driven, while flooring at min(60, peak) when boosting (and
         // min(30, peak) when idle) so 1-24 Hz LTPO idle states stay bounded.
@@ -1818,23 +1966,35 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (boosting) {
             // Keep a stepped-down ARR vote during the post-fling hold instead of
             // snapping back to peak on an unrelated display-changed event.
-            float hz = (arr && !isRateActive() && voted > 0f && voted < peak)
+            // Require AT_LEAST so a prior Low/Normal/Fixed vote does not cap a new boost.
+            float hz = (arr && !isRateActive()
+                    && votedCompatibility == FRAME_RATE_COMPATIBILITY_AT_LEAST
+                    && voted > 0f && voted < peak)
                     ? voted
                     : desiredVoteHz();
             vote(hz, arr);
+        } else if (visible && ready && target != null) {
+            applyNonPeakVote();
         }
     }
 
-    @android.annotation.SuppressLint("WrongConstant")
     private void vote(float hz, boolean arr) {
-        if (Build.VERSION.SDK_INT < 30 || target == null || !target.isValid()) return;
-        if (!isValidHz(hz)) hz = 0f;
         // Two arguments request seamless changes only. Use AT_LEAST (API 36) only
         // on ARR displays; MRR displays keep DEFAULT so focused apps can reach
         // appRequestRanges above primaryRanges.
-        int compatibility = (Build.VERSION.SDK_INT >= 36 && arr && hz > 0f)
+        int compatibility = (Build.VERSION.SDK_INT >= 36 && arr && isValidHz(hz))
                 ? FRAME_RATE_COMPATIBILITY_AT_LEAST
                 : Surface.FRAME_RATE_COMPATIBILITY_DEFAULT;
+        voteWithCompatibility(hz, compatibility);
+    }
+
+    @android.annotation.SuppressLint("WrongConstant")
+    private void voteWithCompatibility(float hz, int compatibility) {
+        if (Build.VERSION.SDK_INT < 30 || target == null || !target.isValid()) return;
+        if (!isValidHz(hz)) {
+            hz = 0f;
+            compatibility = Surface.FRAME_RATE_COMPATIBILITY_DEFAULT;
+        }
         if (hz == voted && compatibility == votedCompatibility) return;
         try {
             target.setFrameRate(hz, compatibility);
@@ -2093,6 +2253,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             final int flags;
             final long wakeNs;
             final long wakeSampleNs;
+            final long rateHint;
             try {
                 seenSeq[0] = drainInsets(owner, false);
                 boolean hadDragMove = scrolledSinceTick;
@@ -2113,6 +2274,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 flags = rendered ? tick(ns, live) : 0;
                 wakeNs = rendered ? nextWakeDelayNs(token) : WAKE_UNREPORTED;
                 wakeSampleNs = wakeNs > 0L ? System.nanoTime() : 0L;
+                rateHint = rendered ? frameRateHint(token) : RATE_HINT_UNREPORTED;
             } finally {
                 presented.countDown();
             }
@@ -2139,6 +2301,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 if (worker != owner) return;
                 boolean currentSurface = visible && ready && surfaceLive == live;
                 if (currentSurface) {
+                    applyRateHint(rateHint);
                     flinging = moving;
                     flingSpeedDpPerSec = flingDpPerSec;
                     sceneAnimating = (flags & FRAME) != 0;

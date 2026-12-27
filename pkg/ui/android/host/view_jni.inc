@@ -23,6 +23,7 @@ static jlong view_open(JNIEnv *env, jclass cls, jobject context, jbyteArray stat
     s->encoded = encoded;
     s->translucent = translucent;
     s->next_wake_delay_ns = -2;
+    s->frame_rate_hint = -1;
     s->frame_token = blood_android_slot_alloc(s);
     if (!s->frame_token) {
         free(s);
@@ -110,6 +111,7 @@ static jint view_event(JNIEnv *env, jclass cls, jlong token, jint kind, jint mod
     BloodAndroidHost *s = blood_android_host_from_token(token);
     if (!s) return 0;
     s->next_wake_delay_ns = -2;
+    s->frame_rate_hint = -1;
     jsize len = text ? (*env)->GetArrayLength(env, text) : 0;
     jbyte *bytes = len ? (*env)->GetByteArrayElements(env, text, NULL) : NULL;
     if (len && !bytes) return 0;
@@ -132,6 +134,7 @@ static jint view_event(JNIEnv *env, jclass cls, jlong token, jint kind, jint mod
             view_check_trap();
         }
         s->next_wake_delay_ns = -2;
+        s->frame_rate_hint = -1;
         flags = blood_android_event(s->handle, kind, mods, a, b, time_ns, reduced,
                                     (const uint8_t *)bytes, len);
         s->surface_live = NULL;
@@ -194,6 +197,18 @@ static jlong view_next_wake_delay_ns(JNIEnv *env, jclass cls, jlong token) {
     return (jlong)delay_ns;
 }
 
+// Consumes the frame-rate hint reported by the last event: -1 = not reported,
+// otherwise (hz_milli << 32) | kind (kind 0..4, hz_milli 0..1000000).
+static jlong view_frame_rate_hint(JNIEnv *env, jclass cls, jlong token) {
+    (void)env;
+    (void)cls;
+    BloodAndroidHost *s = blood_android_host_from_token((uint64_t)token);
+    if (!s) return -1;
+    int64_t hint = s->frame_rate_hint;
+    s->frame_rate_hint = -1;
+    return (jlong)hint;
+}
+
 static jbyteArray view_save(JNIEnv *env, jclass cls, jlong token) {
     (void)cls;
     return view_bytes(env, token, blood_android_snapshot);
@@ -233,6 +248,7 @@ int32_t blood_android_register_view(uint64_t java_vm) {
         {"save", "(J)[B", view_save},
         {"lastFrameWaitNs", "(J)J", view_last_frame_wait_ns},
         {"nextWakeDelayNs", "(J)J", view_next_wake_delay_ns},
+        {"frameRateHint", "(J)J", view_frame_rate_hint},
     };
     if ((*env)->RegisterNatives(env, cls, methods, sizeof(methods) / sizeof(methods[0])) != JNI_OK)
         return JNI_ERR;
