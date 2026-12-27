@@ -1552,14 +1552,14 @@ if (cd "$repo" && sh "$tool" --strict >"$out" 2>&1); then
     no "Check #2 and #12 handle R5 scanner cases"
 else
     r5_hits=$(grep -c '^  pkg/r5_bad/copy_bad\.blood:' "$out" || true)
-    if [ "$r5_hits" = 16 ] \
+    if [ "$r5_hits" = 15 ] \
         && ! grep -qF "pkg/r5_bad/copy_bad.blood:2:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:4:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:6:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:7:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:8:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:9:" "$out" \
-        && grep -qF "pkg/r5_bad/copy_bad.blood:10:" "$out" \
+        && ! grep -qF "pkg/r5_bad/copy_bad.blood:10:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:11:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:12:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:13:" "$out" \
@@ -1661,7 +1661,7 @@ if (cd "$repo" && sh "$tool" --strict >"$out" 2>&1); then
     no "Check #2 and #12 handle R6 scanner cases"
 else
     r6_hits=$(grep -c '^  pkg/r6_bad/copy_bad\.blood:' "$out" || true)
-    if [ "$r6_hits" = 10 ] \
+    if [ "$r6_hits" = 9 ] \
         && ! grep -qF "pkg/r6_bad/copy_bad.blood:2:" "$out" \
         && grep -qF "pkg/r6_bad/copy_bad.blood:3:" "$out" \
         && grep -qF "pkg/r6_bad/copy_bad.blood:4:" "$out" \
@@ -1670,7 +1670,7 @@ else
         && grep -qF "pkg/r6_bad/copy_bad.blood:7:" "$out" \
         && grep -qF "pkg/r6_bad/copy_bad.blood:8:" "$out" \
         && grep -qF "pkg/r6_bad/copy_bad.blood:9:" "$out" \
-        && grep -qF "pkg/r6_bad/copy_bad.blood:10:" "$out" \
+        && ! grep -qF "pkg/r6_bad/copy_bad.blood:10:" "$out" \
         && grep -qF "pkg/r6_bad/copy_bad.blood:11:" "$out" \
         && grep -qF "pkg/r6_bad/copy_bad.blood:12:" "$out" \
         && ! grep -qF "Bytes	pkg/r6_zero:" "$out" \
@@ -1682,6 +1682,91 @@ else
     fi
 fi
 git -C "$repo" rm -qrf pkg/r6_zero pkg/r6_one pkg/r6_bad
+
+# Dotted `.is` (including trivia-separated `. is`) does not end `if` constructor lookahead, so
+# a following `is quote { ... }` pattern stays flagged in Checks #2 and #12 while `a.is && quote { ... } is _`
+# is stripped; `..is`, real second `is`, and fast-skip lines after `a.` remain accurate.
+mkdir -p "$repo/pkg/dotis_zero" "$repo/pkg/dotis_one" "$repo/pkg/dotis_bad"
+cat > "$repo/pkg/dotis_zero/a.blood" <<'BLOOD'
+fn dotis_ok(a: bool, x: u64, foo: u64) {
+    if a.is && quote { Bytes } is _ { }
+    if a. is && quote { Bytes } is _ { }
+    let s = "x".
+    len()
+    quote { Bytes }
+}
+BLOOD
+cat > "$repo/pkg/dotis_one/a.blood" <<'BLOOD'
+fn dotis_one(a: bool, quote: bool) {
+    if a.is && quote { 1 } is quote { Bytes } { }
+    if a. is && quote { 1 } is quote { Bytes } { }
+    if a.
+    is && quote { 1 } is quote { Bytes } { }
+    if a. /* c */ is && quote { 1 } is quote { Bytes } { }
+    if a. // c
+    is && quote { 1 } is quote { Bytes } { }
+    let s = "x".
+    len()
+    if quote { let b: Bytes = 0 }
+    let y = a.
+    // comment preserves prev_dot
+    quote { v: Bytes }
+}
+BLOOD
+printf 'fn dotis_vt(a: bool) {\n    let y = a.\013\n    quote { v: Bytes }\n    let z = a.\014// c\n    quote { v: Bytes }\n}\n' > "$repo/pkg/dotis_one/vt.blood"
+cat > "$repo/pkg/dotis_bad/copy_bad.blood" <<'BLOOD'
+fn dotis_bad(a: bool, b: bool, x: u64, y: u64, quote: bool) {
+    if a.is && quote { 1 } is quote { x.copy() } { }
+    if a. is && quote { 1 } is quote { x.copy() } { }
+    if a.
+    is && quote { 1 } is quote { x.copy() } { }
+    if a. /* c */ is && quote { 1 } is quote { x.copy() } { }
+    if a. // c
+    is && quote { 1 } is quote { x.copy() } { }
+    if match a.is { _ => b } is quote { x } | quote { y.copy() } { }
+    if match a. is { _ => b } is quote { x } | quote { y.copy() } { }
+    if match a.is { _ => b } is quote { x: quote { x.copy() } } | _ { }
+    if a.is is _ && quote { x.copy() } is _ { }
+    if a. is is _ && quote { x.copy() } is _ { }
+    if a..is && quote { x.copy() } is _ { }
+    if a.. is && quote { x.copy() } is _ { }
+    if a...is && quote { x.copy() } is _ { }
+    let s = "x".
+    len()
+    quote { x.copy() }
+    let s2 = "x".
+    len()
+    if quote { x.copy() }
+    a.
+    // comment preserves prev_dot
+    quote { x.copy() }
+}
+BLOOD
+printf 'fn dotis_bad_vt(a: bool, x: u64) {\n    let y = a.\013\n    quote { v: x.copy() }\n    let z = a.\014// c\n    quote { v: x.copy() }\n}\n' > "$repo/pkg/dotis_bad/vt_bad.blood"
+cat > "$repo/tools/symbol-ratchet.tsv" <<'TSV'
+Bytes	pkg/dotis_bad	0
+Bytes	pkg/dotis_one	8
+Bytes	pkg/dotis_zero	0
+TSV
+git -C "$repo" add pkg/dotis_zero pkg/dotis_one pkg/dotis_bad tools/symbol-ratchet.tsv
+if (cd "$repo" && sh "$tool" --strict >"$out" 2>&1); then
+    no "Check #2 and #12 handle dotted-is (incl. trivia) scanner cases"
+else
+    dotis_hits=$(grep -c '^  pkg/dotis_bad/copy_bad\.blood:' "$out" || true)
+    dotis_vt_hits=$(grep -c '^  pkg/dotis_bad/vt_bad\.blood:' "$out" || true)
+    if [ "$dotis_hits" = 15 ] \
+        && [ "$dotis_vt_hits" = 2 ] \
+        && ! grep -qF "pkg/dotis_bad/copy_bad.blood:19:" "$out" \
+        && grep -qF "pkg/dotis_bad/copy_bad.blood:22:" "$out" \
+        && ! grep -qF "Bytes	pkg/dotis_zero:" "$out" \
+        && ! grep -qF "Bytes	pkg/dotis_bad:" "$out" \
+        && grep -qF "Bytes	pkg/dotis_one: 9 (cap 8, +1)" "$out"; then
+        ok "Check #2 and #12 handle dotted-is (incl. trivia) scanner cases"
+    else
+        no "Check #2 and #12 handle dotted-is (incl. trivia) scanner cases (hits=$dotis_hits vt=$dotis_vt_hits)"
+    fi
+fi
+git -C "$repo" rm -qrf pkg/dotis_zero pkg/dotis_one pkg/dotis_bad
 
 # R7 scanner parity regressions (continued match-arm expressions vs new arm patterns,
 # constructor-enabled `is quote` patterns, and decimal/range literals in `if` `cannot_head`).
@@ -3593,6 +3678,114 @@ expect_fail_grep "Check #18 flags SystemClock in an include expansion" "docs/gui
 
 new_repo
 expect_ok_grep "Check #18 skips a tree without docs/README.md" "ok   docs drift (no docs/README.md)" --strict
+
+# Check #7 discovers compiler/**/package.blood and pkg/**/package.blood (skipping hidden
+# dirs and symlinked roots, catching dangling symlinks, and exiting 2 on find/sort errors),
+# and stage-bootstrap-ws.sh handles nested members cleanly.
+new_repo
+mkdir -p "$repo/tools" "$repo/std" "$repo/compiler/syntax" "$repo/compiler/.hidden" "$repo/pkg/ui/sub"
+printf 'Package { name: "std" }\n' > "$repo/std/package.blood"
+printf 'Package { name: "blood", deps: [Dep { name: "blood.syntax" }] }\n' > "$repo/compiler/package.blood"
+printf 'Package { name: "blood.syntax", deps: [Dep { name: "ui.sub" }] }\n' > "$repo/compiler/syntax/package.blood"
+printf 'Package { name: "ui.sub" }\n' > "$repo/pkg/ui/sub/package.blood"
+: > "$repo/compiler/.hidden/package.blood"
+printf 'std\ncompiler\ncompiler/syntax\npkg/ui/sub\n' > "$repo/tools/bootstrap-members.txt"
+expect_ok_grep "Check #7 discovers compiler/** and nested pkg/** bootstrap closure" "tools/bootstrap-members.txt matches compiler bootstrap closure (4 packages)" --strict
+
+printf 'std\ncompiler\npkg/ui/sub\n' > "$repo/tools/bootstrap-members.txt"
+expect_fail_grep "Check #7 detects missing compiler subpackage in bootstrap-members.txt" "+compiler/syntax" --strict
+
+printf 'std\ncompiler\ncompiler/syntax\npkg/ui/sub\n' > "$repo/tools/bootstrap-members.txt"
+mkdir -p "$repo/compiler/bad"
+ln -s nope "$repo/compiler/bad/package.blood"
+expect_fail_grep "Check #7 fails on dangling compiler subpackage manifest symlink" "missing or empty manifest: compiler/bad/package.blood" --strict
+rm -rf "$repo/compiler/bad"
+
+# Check #7 fails closed with exit 2 (even under --warn-only) when find fails.
+_boot_fake_find="$work/boot-fake-find"
+mkdir -p "$_boot_fake_find"
+cat > "$_boot_fake_find/find" <<'EOF'
+#!/bin/sh
+printf 'fake-find-check7: simulated I/O error
+' >&2
+exit 1
+EOF
+chmod +x "$_boot_fake_find/find"
+_kz_rc=0
+(cd "$repo" && PATH="$_boot_fake_find:$PATH" sh "$tool" --warn-only >"$out" 2>&1) || _kz_rc=$?
+if [ "$_kz_rc" -eq 2 ] && grep -qF "fake-find-check7: simulated I/O error" "$out"; then
+    ok "Check #7 find failure exits 2 under --warn-only with stderr preserved"
+else
+    no "Check #7 expected exit 2 under --warn-only when find fails (got rc=$_kz_rc)"
+fi
+
+# Check #7 rejects embedded newlines in discovered manifest paths with exit 2.
+_nl_dir="$repo/pkg/package.blood
+pkg"
+mkdir -p "$_nl_dir"
+printf 'broken{\n' > "$_nl_dir/package.blood"
+_kz_rc=0
+(cd "$repo" && sh "$tool" --warn-only >"$out" 2>&1) || _kz_rc=$?
+rm -rf "$_nl_dir"
+if [ "$_kz_rc" -eq 2 ] && grep -qF "newline in package path" "$out"; then
+    ok "Check #7 fails closed with exit 2 on embedded newline in package path"
+else
+    no "Check #7 expected exit 2 on embedded newline in package path (got rc=$_kz_rc)"
+fi
+
+# Check #7 does not descend into a symlinked pkg root.
+new_repo
+_boot_outside="$work/boot-outside"
+rm -rf "$_boot_outside"
+mkdir -p "$_boot_outside/escape" "$repo/tools" "$repo/std" "$repo/compiler"
+printf 'broken{\n' > "$_boot_outside/escape/package.blood"
+ln -s "$_boot_outside" "$repo/pkg"
+printf 'Package { name: "std" }\n' > "$repo/std/package.blood"
+printf 'Package { name: "blood" }\n' > "$repo/compiler/package.blood"
+printf 'std\ncompiler\n' > "$repo/tools/bootstrap-members.txt"
+expect_ok_grep "Check #7 does not descend into symlinked pkg root" "tools/bootstrap-members.txt matches compiler bootstrap closure (2 packages)" --strict
+
+# stage-bootstrap-ws.sh: nested members in forward/reverse order and sibling prefixes do not nest
+# and produce a dynamic workspace.blood listing exact members.
+_ws_src="$work/boot-stage-src"
+_ws_dst="$work/boot-stage-dst"
+_ws_rev="$work/boot-stage-rev"
+rm -rf "$_ws_src" "$_ws_dst" "$_ws_rev"
+mkdir -p "$_ws_src/tools" "$_ws_src/std" "$_ws_src/compiler/syntax" "$_ws_src/pkg/core/sub" "$_ws_src/pkg/foo" "$_ws_src/pkg/foobar"
+cp "$here/stage-bootstrap-ws.sh" "$_ws_src/tools/stage-bootstrap-ws.sh"
+printf 'Package { name: "root" }\n' > "$_ws_src/package.blood"
+printf 'Package { name: "std" }\n' > "$_ws_src/std/package.blood"
+printf 'Package { name: "blood" }\n' > "$_ws_src/compiler/package.blood"
+printf 'Package { name: "blood.syntax" }\n' > "$_ws_src/compiler/syntax/package.blood"
+printf 'Package { name: "core" }\n' > "$_ws_src/pkg/core/package.blood"
+printf 'Package { name: "core.sub" }\n' > "$_ws_src/pkg/core/sub/package.blood"
+printf 'Package { name: "foo" }\n' > "$_ws_src/pkg/foo/package.blood"
+printf 'Package { name: "foobar" }\n' > "$_ws_src/pkg/foobar/package.blood"
+printf 'std\ncompiler\ncompiler/syntax\npkg/core\npkg/core/sub\npkg/foo\npkg/foobar\n' > "$_ws_src/tools/bootstrap-members.txt"
+: > "$out"
+if sh "$_ws_src/tools/stage-bootstrap-ws.sh" "$_ws_dst" "$_ws_src" >"$out" 2>&1 \
+    && [ -f "$_ws_dst/compiler/syntax/package.blood" ] \
+    && [ ! -e "$_ws_dst/compiler/syntax/syntax" ] \
+    && [ -f "$_ws_dst/pkg/core/sub/package.blood" ] \
+    && [ ! -e "$_ws_dst/pkg/core/sub/sub" ] \
+    && [ -f "$_ws_dst/pkg/foo/package.blood" ] \
+    && [ -f "$_ws_dst/pkg/foobar/package.blood" ] \
+    && [ "$(cat "$_ws_dst/workspace.blood")" = 'Workspace { members: ["std", "compiler", "compiler/syntax", "pkg/core", "pkg/core/sub", "pkg/foo", "pkg/foobar"] }' ]; then
+    ok "stage-bootstrap-ws.sh avoids cp nesting and emits dynamic workspace.blood"
+else
+    no "stage-bootstrap-ws.sh avoids cp nesting and emits dynamic workspace.blood"
+fi
+printf 'compiler/syntax\ncompiler\nstd\n' > "$_ws_src/tools/bootstrap-members.txt"
+: > "$out"
+if sh "$_ws_src/tools/stage-bootstrap-ws.sh" "$_ws_rev" "$_ws_src" >"$out" 2>&1 \
+    && [ -f "$_ws_rev/compiler/syntax/package.blood" ] \
+    && [ ! -e "$_ws_rev/compiler/compiler" ] \
+    && [ ! -e "$_ws_rev/compiler/syntax/syntax" ] \
+    && [ "$(cat "$_ws_rev/workspace.blood")" = 'Workspace { members: ["compiler/syntax", "compiler", "std"] }' ]; then
+    ok "stage-bootstrap-ws.sh handles child-before-ancestor order without nesting"
+else
+    no "stage-bootstrap-ws.sh handles child-before-ancestor order without nesting"
+fi
 
 printf '\n%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

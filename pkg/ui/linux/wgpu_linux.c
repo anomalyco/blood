@@ -2111,15 +2111,15 @@ void ui_gpu_destroy(UiGpu *g) {
 // Matches ui.engine.size_pt_to_milli (pkg/ui/gpu/abi.blood) for finite sizes and ft_size_milli (text_linux.c); invalid/non-finite sizes return 0.
 static uint16_t ui_linux_size_milli(float size_pt) {
     if (!(size_pt > 0.0f) || !isfinite(size_pt)) return 0u;
-    if (size_pt >= 4095.9375f) return 65535u;
-    long long sm = llround((double)size_pt * 16.0);
+    if (size_pt >= 1023.984375f) return 65535u;
+    long long sm = llround((double)size_pt * 64.0);
     if (sm < 1) sm = 1;
     return (uint16_t)sm;
 }
 
 // Matches get_font (text_linux.c) quarter-pixel sizing from size_milli.
 static uint32_t ui_linux_px_q4(uint16_t size_milli, float sc) {
-    float pt = (float)size_milli / 16.0f;
+    float pt = (float)size_milli / 64.0f;
     if (pt < 6.0f) pt = 6.0f;
     float q4 = roundf(pt * sc * 4.0f);
     return q4 < 24.0f ? 24u : (q4 > 65535.0f ? 65535u : (uint32_t)q4);
@@ -2658,10 +2658,10 @@ static bool ui_linux_measure_visible(
     UiText *t, float sc, uint8_t face, uint16_t size_milli,
     const uint8_t *s, uint32_t len, float *out_pt
 ) {
-    // Clamp size_milli >= 96 (6.0 pt, matching text_linux.c's get_font floor) so box_h = 1.5 * real_pt
-    // stays strictly below (size_milli / 16.0) * 2.2 even when caller passes size_pt <= 4.09 pt.
-    uint16_t eff_sm = size_milli < 96u ? 96u : size_milli;
-    float real_pt = (float)eff_sm / 16.0f;
+    // Clamp size_milli >= 384 (6.0 pt, matching text_linux.c's get_font floor) so box_h = 1.5 * real_pt
+    // stays strictly below (size_milli / 64.0) * 2.2 even when caller passes size_pt <= 4.09 pt.
+    uint16_t eff_sm = size_milli < 384u ? 384u : size_milli;
+    float real_pt = (float)eff_sm / 64.0f;
     double need_w = (double)len * (double)real_pt * 2.0 + 512.0;
     float box_w = need_w > 1048576.0 ? 1048576.0f : (float)need_w;
     float box_h = real_pt * 1.5f;
@@ -2715,7 +2715,7 @@ float ui_text_measure(
     float sc = (isfinite(scale) && scale >= 0.25f) ? scale : 1.0f;
     uint16_t size_milli = ui_linux_size_milli(size_pt);
     if (size_milli == 0u) return 0.0f;
-    if (size_milli < 96u) size_milli = 96u;
+    if (size_milli < 384u) size_milli = 384u;
     uint8_t face = (uint8_t)(weight < UI_FACE_SLOTS ? weight : 0u);
     if (family && family_len == 9u && memcmp(family, "monospace", 9u) == 0) {
         face = UI_FACE_MONO;
