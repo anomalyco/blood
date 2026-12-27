@@ -42,6 +42,21 @@ static UiHostTable g_shells = UI_HOST_TABLE_INIT;
 
 #define BORROW_SHELL(var, host) UI_HOST_BORROW(LinuxShell, var, &g_shells, (host))
 
+static bool match_shell_ptr(void *cand, void *ctx) { return cand == ctx; }
+
+// Pins a live, non-closing shell by pointer (caller keeps target unfreed, e.g. under
+// g_wl_clip_mu) and returns its borrow handle, or 0 if already closing or absent.
+UI_LINUX_INTERNAL uint64_t ui_linux_borrow_shell_ptr(LinuxShell *target) {
+    if (!target) return 0uLL;
+    uint64_t handle = 0uLL;
+    return ui_host_table_borrow_matching(&g_shells, match_shell_ptr, target, &handle)
+        ? handle : 0uLL;
+}
+
+UI_LINUX_INTERNAL void ui_linux_end_borrow_shell(uint64_t handle) {
+    if (handle != 0uLL) ui_host_table_end_borrow(&g_shells, handle);
+}
+
 static _Thread_local bool tl_linux_in_live_cb = false;
 
 // Leaf lock guarding the per-slot generation handle, shell pointer and synthetic resize flag, so a
@@ -749,33 +764,66 @@ static bool linux_live_drive_ticks(bool animating, int limit, bool quit_sent, bo
 static void read_cmdline(LinuxShell *s) {
     FILE *f = fopen("/proc/self/cmdline", "rb");
     if (!f) return;
-    char buf[8192];
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    buf[n] = 0;
-    const char *argv[256];
-    int argc = 0;
-    for (size_t i = 0; i < n && argc < 256; i++) {
-        argv[argc++] = buf + i;
-        while (i < n && buf[i]) i++;
+    size_t cap = 4096u;
+    size_t n = 0u;
+    char *buf = malloc(cap);
+    if (!buf) {
+        fclose(f);
+        return;
     }
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--headless-render") == 0 && i + 1 < argc) {
-            const char *arg = argv[++i];
-            int wn = snprintf(s->png_buf, sizeof(s->png_buf), "%s", arg);
-            if (wn > 0 && (size_t)wn < sizeof(s->png_buf) && n < sizeof(buf) - 1u) {
-                s->png_path = s->png_buf;
+    bool truncated = false;
+    for (;;) {
+        size_t want = cap - 1u - n;
+        size_t got = fread(buf + n, 1, want, f);
+        n += got;
+        if (got < want) {
+            if (ferror(f)) truncated = true;
+            break;
+        }
+        if (cap > SIZE_MAX / 2u) {
+            truncated = true;
+            break;
+        }
+        char *grown = realloc(buf, cap * 2u);
+        if (!grown) {
+            truncated = true;
+            break;
+        }
+        buf = grown;
+        cap *= 2u;
+    }
+    fclose(f);
+    buf[n] = '\0';
+    size_t eff_cap = truncated ? (n + 1u) : cap;
+    // Walk NUL-separated argv directly without a fixed argument-count cap; skip argv[0].
+    size_t i = 0u;
+    if (i < n) i += strlen(buf + i) + 1u;
+    while (i < n) {
+        const char *tok = buf + i;
+        i += strlen(tok) + 1u;
+        if (strcmp(tok, "--headless-render") == 0 && i < n) {
+            const char *arg = buf + i;
+            i += strlen(arg) + 1u;
+            if (linux_cmdline_arg_complete(buf, n, eff_cap, arg)) {
+                int wn = snprintf(s->png_buf, sizeof(s->png_buf), "%s", arg);
+                if (wn > 0 && (size_t)wn < sizeof(s->png_buf)) {
+                    s->png_path = s->png_buf;
+                }
             }
-        } else if (strcmp(argv[i], "--headless-daemon") == 0) {
-            s->headless_daemon = true;
-            s->custom_headless = true;
-        } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
-            const char *arg = argv[++i];
-            if (linux_cmdline_arg_complete(buf, n, sizeof(buf), arg)) {
+        } else if (strcmp(tok, "--headless-daemon") == 0) {
+            if (linux_cmdline_arg_complete(buf, n, eff_cap, tok)) {
+                s->headless_daemon = true;
+                s->custom_headless = true;
+            }
+        } else if (strcmp(tok, "--frames") == 0 && i < n) {
+            const char *arg = buf + i;
+            i += strlen(arg) + 1u;
+            if (linux_cmdline_arg_complete(buf, n, eff_cap, arg)) {
                 parse_frames_arg(arg, &s->script_len, &s->live_frame_limit);
             }
         }
     }
+    free(buf);
 }
 
 static void destroy_shell(LinuxShell *s, bool save_png);
