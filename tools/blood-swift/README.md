@@ -6,16 +6,17 @@ built by Apple's own `xcodebuild`. Nothing in the generated API is hand-written 
 schema names the surface, the compiler's header proves the ABI, and the generator emits both.
 
 This directory is an **opt-in workspace**, not a root-workspace member. The compiler resolves
-`std` from a workspace member, so build the tool from a disposable checkout layout that keeps
-`std` beside it:
+`std` and `pkg/abi` from workspace members, so build the tool from a disposable checkout layout
+that keeps `std` and `pkg/abi` beside it:
 
 ```sh
 ROOT=/path/to/fresh/blood-checkout
 WORK=$ROOT/target/apple-bindings/work/checkout
-mkdir -p "$WORK/tools"
+mkdir -p "$WORK/pkg" "$WORK/tools"
 cp -R "$ROOT/std" "$WORK/std"
+cp -R "$ROOT/pkg/abi" "$WORK/pkg/abi"
 cp -R "$ROOT/tools/blood-swift" "$WORK/tools/blood-swift"
-printf 'Workspace { members: ["std", "tools/blood-swift"] }\n' > "$WORK/workspace.blood"
+printf 'Workspace { members: ["std", "pkg/abi", "tools/blood-swift"] }\n' > "$WORK/workspace.blood"
 
 BLOOD=/path/to/blood
 $BLOOD --db $ROOT/target/db-apple load "$WORK"
