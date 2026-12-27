@@ -30,6 +30,7 @@ export BLOOD_CALLS=off
 "$BLOOD_BIN" --db "$BLOOD_DB" lint
 if [ "${SKIP_TESTS:-0}" != "1" ]; then
   "$BLOOD_BIN" --db "$BLOOD_DB" test --engine native worker/worker_tests.blood
+  "$BLOOD_BIN" --db "$BLOOD_DB" test --engine native builder/changelog_tests.blood
 fi
 
 "$BLOOD_BIN" --db "$BLOOD_DB" build bl_app.root -o target/page.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
