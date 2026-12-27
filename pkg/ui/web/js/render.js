@@ -885,20 +885,13 @@ export async function renderer(back, fail, overlay = null) {
         if (!destroyed) fail(Error('Graphics device lost. Reload to reconnect.'))
       })
       let overlayDirty = false
-      const pxDim = (px, pt, s) => Number.isFinite(px) && px > 0
-        ? px
-        : Math.max(1, Math.round((Number.isFinite(pt) && pt > 0 ? pt : 1) * (Number.isFinite(s) && s > 0 ? s : 1)))
       const draw = (frame, w, h, scale, targets = null) => {
         if (destroyed) return false
         const baseInk = targets?.baseInk ?? null
         const overlayInk = targets?.overlayInk ?? null
         const showShapes = targets?.showShapes !== false
         const showLabels = targets?.showLabels !== false
-        const basePxW = pxDim(back?.width, w, scale)
-        const basePxH = pxDim(back?.height, h, scale)
-        const ovPxW = overlay ? pxDim(overlay.width, w, scale) : basePxW
-        const ovPxH = overlay ? pxDim(overlay.height, h, scale) : basePxH
-        const prep = passApi.prepare(frame, w, h, scale, basePxW, basePxH, ovPxW, ovPxH)
+        const prep = passApi.prepare(frame, w, h, scale, back.width, back.height)
         const { part, baseFirst, ovFirst, strokePart, strokeBaseFirst, strokeOvFirst } = prep
         const baseShapes = part.baseCount + strokePart.baseCount
         const ovShapes = part.overlayCount + strokePart.overlayCount
@@ -923,12 +916,12 @@ export async function renderer(back, fail, overlay = null) {
         // canvas (drawImage) before that band's text runs, then the WebGPU canvas is cleared so it
         // does not double-show behind #labels. This leaves surface.children and the 2-context limit
         // unchanged; WebGPU<->2D compositing occurs in sRGB matching the 2D text canvas.
-        const compositeBands = (canvas, view, inkCtx, layer, runsInfo, runBuckets, isOverlay = false) => {
+        const compositeBands = (canvas, view, inkCtx, layer, runsInfo, runBuckets) => {
           const top = Math.max(layer.qMax, layer.sMax, runsInfo.maxBand)
           let pendingLo = -1
           let pendingHi = -1
           const submitRange = (lo, hi) => {
-            passApi.submitLayers(view, [{ ...layer, loBand: lo, hiBand: hi }], isOverlay)
+            passApi.submitLayers(view, [{ ...layer, loBand: lo, hiBand: hi }])
             if ((canvas.width ?? 1) > 0 && (canvas.height ?? 1) > 0) {
               inkCtx.save()
               try {
@@ -964,11 +957,11 @@ export async function renderer(back, fail, overlay = null) {
           }
           flush()
         }
-        const compositeLayer = (canvas, view, inkCtx, layer, runsInfo, runBuckets, isOverlay = false) => {
+        const compositeLayer = (canvas, view, inkCtx, layer, runsInfo, runBuckets) => {
           inkCtx.setTransform(scale, 0, 0, scale, 0, 0)
           inkCtx.clearRect(0, 0, w, h)
-          compositeBands(canvas, view, inkCtx, layer, runsInfo, runBuckets, isOverlay)
-          passApi.submitLayers(view, [], isOverlay)
+          compositeBands(canvas, view, inkCtx, layer, runsInfo, runBuckets)
+          passApi.submitLayers(view, [])
         }
         const baseRuns = baseInk ? scanRuns(frame.runs, false) : null
         const baseInterleave = needsInterleave(baseShapes, baseBandMax, baseRuns)
@@ -984,7 +977,7 @@ export async function renderer(back, fail, overlay = null) {
             passApi.encodeLayers(command, baseView, [baseLayer])
             if (hasOv || overlayDirty) {
               const ovView = overlayGpu.getCurrentTexture().createView({ format: target })
-              passApi.encodeLayers(command, ovView, [ovLayer], true)
+              passApi.encodeLayers(command, ovView, [ovLayer])
             }
             device.queue.submit([command.finish()])
             overlayDirty = hasOv
@@ -1002,13 +995,13 @@ export async function renderer(back, fail, overlay = null) {
             if (doOv) {
               const ovView = overlayGpu.getCurrentTexture().createView({ format: target })
               const ovRunBuckets = bucketRunsByBand(frame.runs, true, ovRuns)
-              compositeLayer(overlay, ovView, overlayInk, ovLayer, ovRuns, ovRunBuckets, true)
+              compositeLayer(overlay, ovView, overlayInk, ovLayer, ovRuns, ovRunBuckets)
               overlayDirty = false
             } else {
               const hasOv = ovShapes > 0
               if (hasOv || overlayDirty) {
                 const ovView = overlayGpu.getCurrentTexture().createView({ format: target })
-                passApi.submitLayers(ovView, [ovLayer], true)
+                passApi.submitLayers(ovView, [ovLayer])
                 overlayDirty = hasOv
               }
               if (overlayInk) labels(overlayInk, frame.runs, w, h, scale, 'overlay', true)
@@ -1382,30 +1375,29 @@ async function shapePass(device, code, format) {
   const targetPx = allocate(STRIDE.targetPx, GPUBufferUsage.UNIFORM)
   const targetPxBuf = new ArrayBuffer(STRIDE.targetPx)
   const targetPxF32 = new Float32Array(targetPxBuf)
-  let ovTargetPx = null, ovGroup = null, ovStrokeGroup = null, ovSplitTarget = false
   let staging = new Uint8Array(0)
-  const bind = (tp = targetPx) => device.createBindGroup({
+  const bind = () => device.createBindGroup({
     layout: pipeline.getBindGroupLayout(0),
     entries: [
       { binding: BINDING.uniforms, resource: { buffer: uniforms } },
       { binding: BINDING.quads, resource: { buffer: storage } },
       { binding: BINDING.clips, resource: { buffer: clips } },
-      { binding: BINDING.targetPx, resource: { buffer: tp } },
+      { binding: BINDING.targetPx, resource: { buffer: targetPx } },
     ],
   })
   let group = bind()
   let strokeCap = 0, strokeStorage = null, strokeStaging = new Uint8Array(0), strokeGroup = null
-  const bindStrokes = (tp = targetPx) => device.createBindGroup({
+  const bindStrokes = () => device.createBindGroup({
     layout: strokePipeline.getBindGroupLayout(0),
     entries: [
       { binding: BINDING.uniforms, resource: { buffer: uniforms } },
       { binding: BINDING.clips, resource: { buffer: clips } },
       { binding: BINDING.strokes, resource: { buffer: strokeStorage } },
-      { binding: BINDING.targetPx, resource: { buffer: tp } },
+      { binding: BINDING.targetPx, resource: { buffer: targetPx } },
     ],
   })
 
-  const prepare = (frame, width, height, scale, pxW, pxH, ovPxW = pxW, ovPxH = pxH) => {
+  const prepare = (frame, width, height, scale, pxW, pxH) => {
     const quadCount = validCount(frame.quads, frame.count, STRIDE.quad)
     const strokeCount = validCount(frame.strokes, frame.strokeCount, STRIDE.stroke)
     const fbClipCount = validCount(frame.clips, frame.clipCount, STRIDE.clip)
@@ -1450,18 +1442,6 @@ async function shapePass(device, code, format) {
     targetPxF32[0] = pxW
     targetPxF32[1] = pxH
     device.queue.writeBuffer(targetPx, 0, targetPxBuf)
-    ovSplitTarget = ovPxW !== pxW || ovPxH !== pxH
-    if (ovSplitTarget) {
-      if (!ovTargetPx) ovTargetPx = allocate(STRIDE.targetPx, GPUBufferUsage.UNIFORM)
-      if (!ovGroup || rebind) ovGroup = bind(ovTargetPx)
-      if (strokeStorage && (!ovStrokeGroup || rebindStrokes || clipsGrew)) ovStrokeGroup = bindStrokes(ovTargetPx)
-      targetPxF32[0] = ovPxW
-      targetPxF32[1] = ovPxH
-      device.queue.writeBuffer(ovTargetPx, 0, targetPxBuf)
-    } else if (ovTargetPx) {
-      if (rebind) ovGroup = null
-      if (rebindStrokes || clipsGrew) ovStrokeGroup = null
-    }
 
     const { baseFirst, ovFirst } = buildLayerOffsets(part)
     const { baseFirst: strokeBaseFirst, ovFirst: strokeOvFirst } = buildLayerOffsets(strokePart)
@@ -1508,18 +1488,17 @@ async function shapePass(device, code, format) {
     return { part, baseFirst, ovFirst, strokePart, strokeBaseFirst, strokeOvFirst }
   }
 
-  const encodeLayers = (command, view, layers, isOverlay = false) => {
+  const encodeLayers = (command, view, layers) => {
     const pass = command.beginRenderPass({ colorAttachments: [{
       view, loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store',
     }] })
-    const useOv = isOverlay && ovSplitTarget
     let activeKind = null
     let pending = null
     const flush = () => {
       if (!pending) return
       if (activeKind !== pending.kind) {
         pass.setPipeline(pending.kind === 'quad' ? pipeline : strokePipeline)
-        pass.setBindGroup(0, pending.kind === 'quad' ? (useOv ? ovGroup : group) : (useOv ? ovStrokeGroup : strokeGroup))
+        pass.setBindGroup(0, pending.kind === 'quad' ? group : strokeGroup)
         activeKind = pending.kind
       }
       pass.draw(6, pending.count, 0, pending.first)
@@ -1550,9 +1529,9 @@ async function shapePass(device, code, format) {
     pass.end()
   }
 
-  const submitLayers = (view, layers, isOverlay = false) => {
+  const submitLayers = (view, layers) => {
     const command = device.createCommandEncoder()
-    encodeLayers(command, view, layers, isOverlay)
+    encodeLayers(command, view, layers)
     device.queue.submit([command.finish()])
   }
 
@@ -1561,7 +1540,6 @@ async function shapePass(device, code, format) {
     try { storage.destroy?.() } catch {}
     try { clips.destroy?.() } catch {}
     try { targetPx.destroy?.() } catch {}
-    try { ovTargetPx?.destroy?.() } catch {}
     try { strokeStorage?.destroy?.() } catch {}
   }
   return { prepare, encodeLayers, submitLayers, destroy }

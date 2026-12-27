@@ -1275,6 +1275,7 @@ function makeMockWindow() {
   let failed = 0
   let resolveLost
   const makeWebGpuCanvas = () => ({
+    width: 100, height: 100,
     getContext(kind) {
       assert.equal(kind, 'webgpu')
       return {
@@ -2249,7 +2250,8 @@ function makeMockWindow() {
       destroy() {},
       lost: new Promise(() => {}),
     }
-    const makeCanvas = tag => ({
+    const makeCanvas = (tag, width = 640, height = 400) => ({
+      width, height,
       getContext(kind) {
         assert.equal(kind, 'webgpu')
         return {
@@ -2358,7 +2360,7 @@ function makeMockWindow() {
     // 20b. WebGPU without overlay canvas draws all quads in the single base pass.
     const single = makeMockWebGpu()
     Object.defineProperty(globalThis.navigator, 'gpu', { configurable: true, value: single.gpu })
-    const [, drawSingle, destroySingle] = await renderer(single.makeCanvas('base'), () => assert.fail('unexpected fail'), null)
+    const [, drawSingle, destroySingle] = await renderer(single.makeCanvas('base', 100, 100), () => assert.fail('unexpected fail'), null)
     drawSingle({ quads: mkQuads([[1, 0], [2, QUAD_OVERLAY], [3, 0]]), count: 3, clips: new Uint8Array(0), clipCount: 0 }, 100, 100, 1)
     assert.equal(single.submits[0][0].passes.length, 1)
     assert.deepEqual(single.submits[0][0].passes[0].draws, [[6, 3, 0, 0]])
@@ -2609,7 +2611,8 @@ function makeMockWindow() {
       destroy() {},
       lost: new Promise(() => {}),
     }
-    const makeCanvas = tag => ({
+    const makeCanvas = (tag, width = 200, height = 100) => ({
+      width, height,
       getContext(kind) {
         assert.equal(kind, 'webgpu')
         return {
@@ -2765,7 +2768,7 @@ function makeMockWindow() {
     // Single-pass WebGPU (no overlay canvas) draws compacted validCount (base then overlay).
     const single = makeMockWebGpu()
     Object.defineProperty(globalThis.navigator, 'gpu', { configurable: true, value: single.gpu })
-    const [, drawSingle, destroySingle] = await renderer(single.makeCanvas('base'), () => assert.fail('unexpected fail'), null)
+    const [, drawSingle, destroySingle] = await renderer(single.makeCanvas('base', 100, 100), () => assert.fail('unexpected fail'), null)
     const sQuads = mkQuads([
       [1, QUAD_OVERLAY | QUAD_CLIP_INDEX | (0 << 16)],
       [2, QUAD_CLIP_INDEX | (4 << 16)],
@@ -4129,7 +4132,7 @@ function makeMockWindow() {
     },
   })
   try {
-    const mkCanvas = () => ({ getContext: () => ({ configure() {}, unconfigure() {}, getCurrentTexture: () => ({ createView: () => 'v' }) }) })
+    const mkCanvas = () => ({ width: 300, height: 200, getContext: () => ({ configure() {}, unconfigure() {}, getCurrentTexture: () => ({ createView: () => 'v' }) }) })
     const [, draw, destroy] = await renderer(mkCanvas(), () => assert.fail('unexpected fail'), null)
     const readXs = w => Array.from({ length: w.size / STRIDE.quad }, (_, i) => new DataView(w.copy.buffer).getFloat32(i * STRIDE.quad, true))
 
@@ -8738,32 +8741,6 @@ function makeMockWindow() {
         assert.equal(pass.events[0].group, 1)
         assert.deepEqual(pass.events[0].args, [6, 1, 0, 0])
         destroy()
-      }
-
-      // Mismatched base/overlay canvas pixel sizes get distinct target_px uniforms and bind groups.
-      {
-        const env = makeStrokeMockGpu()
-        useGpu(env)
-        const base = Object.assign(env.makeCanvas('base'), { width: 200, height: 200 })
-        const ov = Object.assign(env.makeCanvas('ov'), { width: 100, height: 100 })
-        const [, draw, destroy] = await renderer(base, () => assert.fail('unexpected fail'), ov)
-        draw(emptyFrame({
-          quads: mkQuads([[1, 0], [2, QUAD_OVERLAY]]), count: 2,
-          strokes: mkStrokes([{ x0: 3, caps: BAND(0) }, { x0: 4, caps: BAND(0, true) }]), strokeCount: 2,
-        }), 100, 100, 2)
-        const [basePass, ovPass] = env.submits[0][0].passes
-        const bg = (pass, entry) => env.bindGroups[pass.events.find(e => e.entry === entry).group]
-        const lastTp = buf => [...new Float32Array(env.writes.findLast(w => w.bufferId === buf.id).copy.buffer)]
-        assert.deepEqual(bindingList(bg(ovPass, 'quad_vs')), [0, 1, 3, 9])
-        assert.deepEqual(bindingList(bg(ovPass, 'stroke_vs')), [0, 3, 4, 9])
-        const baseTp = resourceBuffer(bg(basePass, 'quad_vs'), 9)
-        const ovTp = resourceBuffer(bg(ovPass, 'quad_vs'), 9)
-        assert.notEqual(ovTp, baseTp)
-        assert.equal(resourceBuffer(bg(ovPass, 'stroke_vs'), 9), ovTp)
-        assert.deepEqual(lastTp(baseTp), [200, 200])
-        assert.deepEqual(lastTp(ovTp), [100, 100])
-        destroy()
-        assert.equal(ovTp.destroyed, 1)
       }
 
       // Direct ordered upload vs staged interleaved/descending reorder and OOB clip dropping.
