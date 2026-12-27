@@ -794,6 +794,7 @@ while IFS= read -r f; do
       pick "compiler/llvm/llvm_buf_emplace_tests.blood"
       pick "compiler/llvm/llvm_buf_fill_tests.blood"
       pick "compiler/llvm/buf_separate_storage_tests.blood"
+      pick "compiler/llvm/non_empty_buf_tests.blood"
       ;;
     compiler/llvm/objc/block.blood) pick "compiler/llvm/objc_ir_tests.blood"; pick "compiler/llvm/ffi_callback_tests.blood" ;;
     compiler/llvm/objc/*) pick "compiler/llvm/objc_ir_tests.blood" ;;
