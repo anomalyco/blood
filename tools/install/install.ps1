@@ -1746,7 +1746,11 @@ function Write-BloodUtf8FileAtomic {
     $bak = "$Path.bak-$([guid]::NewGuid().ToString('N'))"
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     $bytes = $utf8NoBom.GetBytes($Content)
-    if ($null -ne $Result) { $Result["Written"] = $false }
+    if ($null -ne $Result) {
+        $Result["Written"] = $false
+        $Result["Indeterminate"] = $false
+        $Result["BackupPath"] = $null
+    }
     $swapAttempted = $false
     $swapSucceeded = $false
     try {
@@ -1772,6 +1776,7 @@ function Write-BloodUtf8FileAtomic {
         $tmpExists = [System.IO.File]::Exists($tmp)
         $pathExists = [System.IO.File]::Exists($Path)
         $bakExists = [System.IO.File]::Exists($bak)
+        $indeterminate = $false
         if ($swapAttempted -and $null -ne $Result) {
             $written = $swapSucceeded
             if ((-not $written) -and (-not $tmpExists) -and $pathExists) {
@@ -1799,9 +1804,11 @@ function Write-BloodUtf8FileAtomic {
                     }
                 } catch {
                     $written = $false
+                    $indeterminate = $true
                 }
             }
             $Result["Written"] = $written
+            $Result["Indeterminate"] = $indeterminate
         }
         if ($tmpExists) {
             try { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } catch {}
@@ -1809,6 +1816,8 @@ function Write-BloodUtf8FileAtomic {
         if ($bakExists) {
             if (-not $pathExists) {
                 try { [System.IO.File]::Move($bak, $Path) } catch {}
+            } elseif ($indeterminate) {
+                if ($null -ne $Result) { $Result["BackupPath"] = $bak }
             } else {
                 try { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue } catch {}
             }
@@ -2025,7 +2034,8 @@ function Invoke-BloodInstallRollback {
 
     # 1. Restore std-store.current first so new blood invocations see the prior slot.
     if ($Context.Phase -eq "ptr") {
-        if ($null -ne $Context.CurrentPtrWrite -and $Context.CurrentPtrWrite["Written"]) {
+        $ptrMayBeWritten = ($null -ne $Context.CurrentPtrWrite) -and ([bool]$Context.CurrentPtrWrite["Written"] -or [bool]$Context.CurrentPtrWrite["Indeterminate"])
+        if ($ptrMayBeWritten) {
             try {
                 $ptrExt = ConvertTo-BloodExtendedPathSafe -Path $Context.CurrentPtrPath
                 Assert-BloodDestinationPathChainSafe -Root $Context.Root -Path $ptrExt -IncludePath
@@ -2033,6 +2043,16 @@ function Invoke-BloodInstallRollback {
                     Write-BloodUtf8FileAtomic -Path $Context.CurrentPtrPath -Content $Context.PriorCurrentContent -MaxAttempts 4
                 } elseif ($null -ne (Get-BloodAttributesOrNull -Path $ptrExt)) {
                     Remove-Item -LiteralPath $Context.CurrentPtrPath -Force -ErrorAction Stop
+                }
+                $ptrBak = $Context.CurrentPtrWrite["BackupPath"]
+                if (-not [string]::IsNullOrEmpty($ptrBak)) {
+                    try {
+                        $ptrBakExt = ConvertTo-BloodExtendedPathSafe -Path $ptrBak
+                        Assert-BloodDestinationPathChainSafe -Root $Context.Root -Path $ptrBakExt -IncludePath
+                        if ($null -ne (Get-BloodAttributesOrNull -Path $ptrBakExt)) {
+                            Remove-Item -LiteralPath $ptrBak -Force -ErrorAction SilentlyContinue
+                        }
+                    } catch {}
                 }
             } catch {
                 $Context.Clean = $false
@@ -2428,7 +2448,7 @@ function Invoke-BloodInstall {
         $movedOrphanDirPrefixes = New-Object System.Collections.Generic.List[string]
         $hadPriorCurrent = Test-Path -LiteralPath $currentPtrPath
         $priorCurrentContent = if ($hadPriorCurrent) { [System.IO.File]::ReadAllText($currentPtrPath) } else { $null }
-        $currentPtrWrite = @{ Written = $false }
+        $currentPtrWrite = @{ Written = $false; Indeterminate = $false; BackupPath = $null }
         $rollbackCtx = [pscustomobject]@{
             Root                = $resolvedRoot
             Timestamp           = $ts
@@ -2438,7 +2458,7 @@ function Invoke-BloodInstall {
             HadPriorCurrent     = $hadPriorCurrent
             PriorCurrentContent = $priorCurrentContent
             CurrentPtrWrite     = $currentPtrWrite
-            ManifestWrite       = @{ Written = $false }
+            ManifestWrite       = @{ Written = $false; Indeterminate = $false; BackupPath = $null }
             Phase               = "ptr"
             Started             = $false
             Clean               = $true
@@ -2981,8 +3001,16 @@ function Invoke-BloodInstall {
             PathUpdated   = $pathUpdated
         }
     } catch {
-        $manifestCommitted = ($null -ne $rollbackCtx -and $rollbackCtx.ManifestWrite["Written"])
-        if ($txState -eq "active" -and $manifestCommitted) { $txState = "committed" }
+        $manifestCommitted = ($null -ne $rollbackCtx -and [bool]$rollbackCtx.ManifestWrite["Written"])
+        $manifestIndeterminate = ($null -ne $rollbackCtx -and [bool]$rollbackCtx.ManifestWrite["Indeterminate"])
+        if ($txState -eq "active" -and $manifestCommitted) {
+            $txState = "committed"
+        } elseif ($txState -eq "active" -and $manifestIndeterminate) {
+            $txState = "indeterminate"
+            $bakPath = $rollbackCtx.ManifestWrite["BackupPath"]
+            $bakNote = if (-not [string]::IsNullOrEmpty($bakPath)) { " Prior manifest backup preserved at '$bakPath'." } else { "" }
+            throw "Installation failed with indeterminate manifest commit status during '$swapPhase' (could not verify '$manifestPath'; rollback was skipped to avoid diverging from a possibly committed manifest).$bakNote Inspect the manifest and retry once unlocked: $($_.Exception.Message)."
+        }
         if ($txState -eq "active" -and $null -ne $rollbackCtx) {
             $postSwapError = $_
             $rollbackClean = Invoke-BloodInstallRollback -Context $rollbackCtx -Reason "Install failed during '$swapPhase' ($($postSwapError.Exception.Message))"
@@ -2996,8 +3024,16 @@ function Invoke-BloodInstall {
         throw
     } finally {
         try {
-            $manifestCommitted = ($null -ne $rollbackCtx -and $rollbackCtx.ManifestWrite["Written"])
-            if ($txState -eq "active" -and $manifestCommitted) { $txState = "committed" }
+            $manifestCommitted = ($null -ne $rollbackCtx -and [bool]$rollbackCtx.ManifestWrite["Written"])
+            $manifestIndeterminate = ($null -ne $rollbackCtx -and [bool]$rollbackCtx.ManifestWrite["Indeterminate"])
+            if ($txState -eq "active" -and $manifestCommitted) {
+                $txState = "committed"
+            } elseif ($txState -eq "active" -and $manifestIndeterminate) {
+                $txState = "indeterminate"
+                $bakPath = $rollbackCtx.ManifestWrite["BackupPath"]
+                $bakNote = if (-not [string]::IsNullOrEmpty($bakPath)) { " Prior manifest backup preserved at '$bakPath'." } else { "" }
+                Write-Warning "Installation interrupted with indeterminate manifest commit status during '$swapPhase' (could not verify '$manifestPath'; rollback was skipped to avoid diverging from a possibly committed manifest).$bakNote" -WarningAction Continue
+            }
             if ($txState -eq "active" -and $null -ne $rollbackCtx) {
                 $rollbackClean = Invoke-BloodInstallRollback -Context $rollbackCtx -Reason "Install interrupted during '$swapPhase'"
                 $txState = "rolled-back"
