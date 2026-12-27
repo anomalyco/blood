@@ -649,6 +649,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         animations = 0;
         rateHintKind = RATE_AUTO;
         rateHintFixedHz = 0f;
+        readerMotionActive = false;
         lastReportedCurrentMilliHz = 0;
         lastReportedPeakMilliHz = 0;
         DisplayManager displays = getContext().getSystemService(DisplayManager.class);
@@ -747,7 +748,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         imeStepVelPx = 0f;
         imeStepLastNs = 0L;
         lastEmittedImeHoldPx = 0;
-        if (wasActive && imeAnimations == 0) editor.commitImeMove(false);
+        if (wasActive) {
+            if (imeAnimations == 0) editor.commitImeMove(false);
+            syncReaderMotion();
+        }
     }
 
     private void advanceImeStep(long ns) {
@@ -777,6 +781,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             imeStepHoldPx = 0f;
             imeStepVelPx = 0f;
             imeStepLastNs = 0L;
+            syncReaderMotion();
         } else {
             imeStepHoldPx = (float) x1;
             imeStepVelPx = (float) v1;
@@ -813,6 +818,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                     imeStepActive = true;
                     imeStepWaitFrame = true;
                     imeStepLastNs = 0L;
+                    syncReaderMotion();
                     editor.beginImeMove();
                     startedStep = true;
                 } else {
@@ -927,6 +933,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     // semantic tree on every 60/120 Hz scroll or animation frame.
     private static final long READER_INTERVAL_MS = 100L;
     private volatile boolean readerUrgent;
+    // Written on the UI thread (IME or peak-rate animation); read on the worker thread.
+    private volatile boolean readerMotionActive;
     // Worker thread only.
     private long lastReaderSyncMs;
     private boolean readerDirty, readerFlushScheduled, readerSyncDeferred;
@@ -934,8 +942,43 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private final Runnable flushReader = this::runReaderFlush;
 
     private boolean deferReaderForScroll() {
-        if (!(velocity != null && scrolling) && !coasting()) return false;
+        boolean draggingTouch = velocity != null && (scrolling || scrubbing);
+        if (!draggingTouch && !coasting() && !readerMotionActive) return false;
         return !isTouchExplorationEnabled();
+    }
+
+    private void syncReaderMotion() {
+        boolean active = imeAnimating || imeStepActive || isPeakAnimating();
+        if (readerMotionActive == active) return;
+        readerMotionActive = active;
+        if (!active) flushDeferredReader();
+    }
+
+    private void flushDeferredReader() {
+        if (!reader.enabled || !visible || !ready) return;
+        Handler owner = worker;
+        if (owner == null) return;
+        if (owner.getLooper().isCurrentThread()) {
+            flushDeferredReaderNow(owner);
+        } else {
+            owner.post(() -> {
+                if (worker == owner) flushDeferredReaderNow(owner);
+            });
+        }
+    }
+
+    private void flushDeferredReaderNow(Handler owner) {
+        if (!readerDirty && !readerSyncDeferred) return;
+        if (!readerUrgent && deferReaderForScroll()) return;
+        if (readerFlushScheduled) {
+            owner.removeCallbacks(flushReader);
+            readerFlushScheduled = false;
+        }
+        if (readerDirty) {
+            runReaderFlush();
+        } else {
+            setReaderSyncDeferred(owner, false);
+        }
     }
 
     private void setReaderSyncDeferred(Handler owner, boolean deferred) {
@@ -1805,6 +1848,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     private void updateRate(boolean holdOnStop) {
+        syncReaderMotion();
         if (!visible || !ready || target == null || Build.VERSION.SDK_INT < 30) return;
         if (isRateActive()) {
             rateActive = true;
@@ -2180,6 +2224,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         inFlightStartNs = 0;
         touching = touchStationary = flinging = animating = sceneAnimating = rateActive = boosting = false;
         flingSpeedDpPerSec = 0f;
+        syncReaderMotion();
         vote(0f, false);
         removeVsync();
         scheduled = false;
@@ -2369,6 +2414,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     private void cancelTouch(long ns) {
+        boolean wasDeferred = (velocity != null && (scrolling || scrubbing)) || coasting();
         if (coasting()) {
             horizontal.finish();
             vertical.finish();
@@ -2382,6 +2428,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         }
         span = 0;
         dragging = scrolling = scrubbing = scrolledSinceTick = false;
+        if (wasDeferred) flushDeferredReader();
     }
 
     // Matches android.widget.OverScroller.SplineOverScroller (and Compose's
@@ -2644,7 +2691,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (!ready) return false;
         noteTouch(e);
         if (e.getActionMasked() == MotionEvent.ACTION_MOVE && e.getPointerCount() == 1) {
-            if (latestMove != null) {
+            if (latestMove != null && latestMove.getPointerId(0) == e.getPointerId(0)) {
                 for (int i = 0; i < e.getHistorySize(); i++) {
                     latestMove.addBatch(e.getHistoricalEventTime(i), e.getHistoricalX(i),
                             e.getHistoricalY(i), e.getHistoricalPressure(i), e.getHistoricalSize(i), e.getMetaState());
@@ -2652,6 +2699,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 latestMove.addBatch(e.getEventTime(), e.getX(), e.getY(), e.getPressure(), e.getSize(), e.getMetaState());
                 return true;
             }
+            flushMove();
             latestMove = MotionEvent.obtain(e);
             requestFrame();
             return true;
@@ -2768,6 +2816,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         } else if (action == MotionEvent.ACTION_UP) {
             // A quick swipe may arrive as just DOWN and UP.
             if (finitePos && validDensity && !scrubbing && (ex != x || ey != y)) moveTouch(ex, ey, d, ns);
+            boolean wasDragging = scrolling || scrubbing;
             if (scrolling) {
                 velocity.computeCurrentVelocity(1000, config.getScaledMaximumFlingVelocity());
                 int vx = (int)velocity.getXVelocity(), vy = (int)velocity.getYVelocity();
@@ -2793,6 +2842,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             }
             velocity.recycle();
             velocity = null;
+            if (wasDragging && !coasting()) flushDeferredReaderNow(owner);
         }
     }
 
