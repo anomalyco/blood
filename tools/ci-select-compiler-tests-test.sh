@@ -3474,6 +3474,7 @@ put_file r46 compiler/llvm/llvm_body.blood 'fn b() -> u32 { 1 }'
 put_file r46 compiler/llvm/llvm_unit/decls.blood 'fn d() -> u32 { 1 }'
 put_file r46 compiler/llvm/llvm_unit_input.blood 'fn ui() -> u32 { 1 }'
 put_file r46 compiler/codegen/sanitizer.blood 'fn cs() -> u32 { 1 }'
+put_file r46 compiler/codegen/unit_input.blood 'fn cui() -> u32 { 1 }'
 commit_all r46 base
 
 for rt_src in \
@@ -3486,7 +3487,8 @@ for rt_src in \
   compiler/llvm/llvm_body.blood \
   compiler/llvm/llvm_unit/decls.blood \
   compiler/llvm/llvm_unit_input.blood \
-  compiler/codegen/sanitizer.blood
+  compiler/codegen/sanitizer.blood \
+  compiler/codegen/unit_input.blood
 do
   put_file r46 "$rt_src" 'fn changed() -> u32 { 2 }'
   commit_all r46 "edit-$rt_src"
@@ -3494,6 +3496,34 @@ do
 compiler/llvm/llvm_sanitizer_tests.blood
 EOF
 done
+for ui_test in \
+  compiler/llvm/clmul_x86_tests.blood \
+  compiler/llvm/llvm_consts_tests.blood \
+  compiler/llvm/llvm_r2_ssot_tests.blood \
+  compiler/llvm/llvm_rt_sigs_tests.blood \
+  compiler/llvm/llvm_unit_input_tests.blood \
+  compiler/llvm/llvm_unit_keys_tests.blood \
+  compiler/llvm/llvm_unit_rt_tests.blood \
+  compiler/llvm/llvm_unit_tests.blood \
+  compiler/prove/verify_bir_unit_leaves_tests.blood
+do
+  put_file r46 "$ui_test" 'test "ui" {}'
+done
+commit_all r46 add-unit-input-suites
+put_file r46 compiler/codegen/unit_input.blood 'fn changed2() -> u32 { 3 }'
+commit_all r46 edit-codegen-unit-input
+check_select r46 "compiler/codegen/unit_input.blood selects moved unit-input suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/llvm/clmul_x86_tests.blood
+compiler/llvm/llvm_consts_tests.blood
+compiler/llvm/llvm_r2_ssot_tests.blood
+compiler/llvm/llvm_rt_sigs_tests.blood
+compiler/llvm/llvm_sanitizer_tests.blood
+compiler/llvm/llvm_unit_input_tests.blood
+compiler/llvm/llvm_unit_keys_tests.blood
+compiler/llvm/llvm_unit_rt_tests.blood
+compiler/llvm/llvm_unit_tests.blood
+compiler/prove/verify_bir_unit_leaves_tests.blood
+EOF
 
 # 47. Editing nominal_instances.blood, nominal.blood, plan_unit/refs_types.blood, or types.blood
 # selects nominal, generic-recursive e2e, and cdylib header suites.
