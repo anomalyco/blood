@@ -34,14 +34,8 @@
 #include <wayland-client.h>
 #include <xcb/xcb.h>
 #include <xcb/xcbext.h>
-#if !defined(UI_LINUX_HAS_XRANDR) && defined(__has_include)
-#  if __has_include(<xcb/randr.h>)
-#    define UI_LINUX_HAS_XRANDR 1
-#    include <xcb/randr.h>
-#  endif
-#endif
-#ifndef UI_LINUX_HAS_XRANDR
-#  define UI_LINUX_HAS_XRANDR 0
+#if UI_LINUX_HAS_XRANDR
+#  include <xcb/randr.h>
 #endif
 #include <xkbcommon/xkbcommon.h>
 #include <xkbcommon/xkbcommon-compose.h>
@@ -125,6 +119,8 @@ typedef struct LinuxShell {
     char          png_buf[1024];
     int           script_step;
     int           script_len;
+    // Finite poll limit from --frames N in silent headless mode (0 = unlimited).
+    int           max_frames;
     // Live windowed --frames N limit (0 = unlimited).
     int           live_frame_limit;
     uint32_t      live_frames_presented;
@@ -220,6 +216,8 @@ typedef struct LinuxShell {
     bool              x11_xkb_shifted_caps_only;
     uint8_t           x11_xkb_ev;
     uint8_t           x11_xkb_core_dev;
+    uint8_t           x11_xkb_raw_mods;
+    uint32_t          x11_last_mods;
     xcb_atom_t        xkb_rules_names;
     xcb_keysym_t     *x11_syms;
     uint8_t           x11_min_kc;
@@ -313,6 +311,8 @@ UI_LINUX_INTERNAL void     ui_linux_wayland_gpu_dims(LinuxShell *s, float es, ui
 UI_LINUX_INTERNAL void     resize_gpu_for_shell(LinuxShell *s);
 UI_LINUX_INTERNAL void     set_size(LinuxShell *s, uint32_t w, uint32_t h);
 UI_LINUX_INTERNAL void     shell_die(LinuxShell *s);
+UI_LINUX_INTERNAL uint64_t ui_linux_borrow_shell_ptr(LinuxShell *target);
+UI_LINUX_INTERNAL void     ui_linux_end_borrow_shell(uint64_t handle);
 UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st);
 UI_LINUX_INTERNAL void     compose_reset(LinuxShell *s);
 UI_LINUX_INTERNAL void     key_down(LinuxShell *s, uint32_t key);

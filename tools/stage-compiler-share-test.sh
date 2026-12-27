@@ -3020,6 +3020,55 @@ else
     printf 'skip  release metadata parity and compiler-plan checks (jq not installed)\n'
 fi
 
+# Keep the Windows cold-bootstrap baseline CPU pin and strict release-check gate wired.
+win_wf=$here/../.github/workflows/windows.yml
+if [ ! -f "$win_wf" ]; then
+    printf 'skip  .github/workflows/windows.yml is absent (Windows release CPU baseline control skipped)\n'
+else
+    if awk '
+        /^  [a-zA-Z0-9_-]+:/ {
+            job = $1
+            sub(/:$/, "", job)
+            in_emit_step = 0
+            in_emit_env = 0
+            in_win_env = 0
+            next
+        }
+        /^[[:space:]]*#/ { next }
+        job == "cold-bootstrap-emit" {
+            if (/^      - name: Stage 1 \(K2\) emits x86_64-pc-windows-msvc LLVM IR/) { in_emit_step = 1; next }
+            if (in_emit_step && /^      - /) { in_emit_step = 0; in_emit_env = 0 }
+            if (in_emit_step && /^        env:/) { in_emit_env = 1; next }
+            if (in_emit_env && /^        [^ ]/) { in_emit_env = 0 }
+            if (in_emit_env && /^          BLOOD_CPU:[[:space:]]*["\047]?x86-64["\047]?[[:space:]]*$/) emit_cpu = 1
+            if (in_emit_step && /grep/ && /MANIFEST\.txt/) {
+                chk = $0
+                sub(/\|\|.*$/, "", chk)
+                if (chk ~ /-march=x86-64([^a-zA-Z0-9-]|$)/) emit_chk = 1
+            }
+        }
+        job == "cold-bootstrap-windows" {
+            if (/^    env:/) { in_win_env = 1; next }
+            if (in_win_env && /^    [^ ]/) { in_win_env = 0 }
+            if (in_win_env && /^      BLOOD_CPU:[[:space:]]*["\047]?x86-64["\047]?[[:space:]]*$/) win_cpu = 1
+        }
+        job == "cold-bootstrap-gate" {
+            if (/release-check/ && /--strict([[:space:]]|$)/ && /--name blood([[:space:]]|$)/ && /--target windows-x86_64([[:space:]]|$)/) gate_ok = 1
+        }
+        END {
+            if (emit_cpu && emit_chk && win_cpu && gate_ok) exit 0
+            printf "emit_cpu=%d emit_chk=%d win_cpu=%d gate_ok=%d\n", emit_cpu+0, emit_chk+0, win_cpu+0, gate_ok+0 > "/dev/stderr"
+            exit 1
+        }
+    ' "$win_wf" 2>"$work/win-wf.err"; then
+        pass "windows.yml cold-bootstrap pins BLOOD_CPU=x86-64 and runs the strict release gate"
+    else
+        total=$((total + 1))
+        fail=$((fail + 1))
+        printf 'FAIL  windows.yml cold-bootstrap is missing BLOOD_CPU=x86-64 or strict gate: %s\n' "$(cat "$work/win-wf.err")"
+    fi
+fi
+
 printf '\n'
 if [ "$fail" -gt 0 ]; then
     printf 'stage-compiler-share-test: FAILED: %s of %s check(s) failed\n' "$fail" "$total"
