@@ -57,6 +57,7 @@ priv struct CopyProjRead {
 priv enum CopyConsumerOutcome {
     None,
     Unknown,
+    StagedRead { local: u32 },
     ProjRead { read: CopyProjRead },
     Consumer { consumer: CopyConsumer },
 }
@@ -497,9 +498,24 @@ priv fn copy_paths_between_safe(
     })
 }
 
+/// Whether `target` has no known or unknown mutation (including element-writing intrinsics and
+/// closure captures) and no non-scalar `Use.Value` (which may be an implicit non-`Copy` move).
+priv fn copy_roots_quiet(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    mut w: CopyWalk,
+    mut bw: BorrowWalk,
+    mut tc_grants: Option<blood.own.TypeGrants>,
+    mut memo: Option<blood.own.TypeMemo>,
+    mut root: Vec<blood.own.StackFrame>,
+    target: CopyOrigins,
+) -> bool {
+    !copy_roots_any_mutated(subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, target)
+        && !copy_origins_any_value_use(bw, target)
+}
+
 /// Whether any op reachable after `from_oi` could mutate, move, overwrite, or capture any root of
-/// `target`. Uses `copy_roots_any_mutated` and `copy_origins_any_value_use` (for implicit
-/// non-`Copy` owner moves that lower to `Use.Value`) as a fast path to skip CFG traversal.
+/// `target`. Uses `copy_roots_quiet` as a fast path to skip CFG traversal.
 priv fn copy_roots_mutated_after(
     subject: LintSubject,
     g: blood.cfg.Cfg,
@@ -511,9 +527,7 @@ priv fn copy_roots_mutated_after(
     from_oi: u64,
     target: CopyOrigins,
 ) -> bool {
-    if !copy_roots_any_mutated(subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, target)
-        && !copy_origins_any_value_use(bw, target)
-    {
+    if copy_roots_quiet(subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, target) {
         return false
     }
     if target.unknown { return true }
@@ -913,7 +927,17 @@ priv fn copy_resolve_consumer(
             }
             match g.locals.rows[li].role {
                 .User => ()
-                .LoopSource | .PatternRoot => return fail_out
+                .LoopSource | .PatternRoot => {
+                    if policy is .ClobberCheck
+                        && p.steps.len() == 0
+                        && !bw.mutated[li]
+                        && !(g.locals.rows[li].binder is .Mut)
+                        && bw.write_off[li + 1] - bw.write_off[li] == 1
+                    {
+                        return .StagedRead { local: li.to_u32() }
+                    }
+                    return fail_out
+                }
             }
             let is_synth_local = p.steps.len() == 0
                 && !copy_scope_is_param(g, bw.scope, li)
@@ -963,7 +987,8 @@ priv fn copy_resolve_consumer(
             let us = g.uses.rows[ui]
             let uoi = blood.Ordinal.index(us.op)
             if uoi >= g.ops.rows.len() { return .Unknown }
-            let hop_borrows = path.via_lend() || us.how is .View | .Mut
+            if us.how is .Mut { return .Unknown }
+            let hop_borrows = path.via_lend() || us.how is .View
             let hop_path: CopyChainPath = if hop_borrows { CopyChainPath.Proj.with_lend() } else { .Proj }
             let site_arg: blood.cfg.Arg = .Site { site: blood.Ordinal.of(ui) }
             if copy_consumer_from_op(g, bw, uoi, site_arg, hop_path, .None, .ClobberCheck) is .Some(consumer) {
@@ -1170,6 +1195,9 @@ priv fn copy_consumer_safe(
                 }
                 .ClobberCheck => {
                     if k >= conventions.len() || conventions[k] is .Mut { return false }
+                    if copy_roots_quiet(subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, copy_roots) {
+                        return true
+                    }
                     if !consumer.path.via_lend()
                         && (conventions[k] is .Move || (conventions[k] is .View && copy_arg_is_v_small(g, consumer.arg)))
                     {
@@ -1239,6 +1267,9 @@ priv fn copy_consumer_safe(
                 }
                 .ClobberCheck => {
                     if kb is .Mut || k_writes { return false }
+                    if copy_roots_quiet(subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, copy_roots) {
+                        return true
+                    }
                     let is_borrowed = consumer.path.via_lend()
                         || !(kb is .Move)
                         || (k == 0 && blood.check.v_reads_place(row))
@@ -1340,14 +1371,15 @@ priv fn copy_is_read_borrow_arg(
     )
 }
 
-/// Whether removing a `Copy` `.clone()` at `op` (`span`) would turn a snapshot-on-the-spot into
-/// a borrowed call/intrinsic operand (or deferred projection read) whose underlying storage is
-/// mutated, moved, overwritten, or aliased along control flow to the consumer, by a sibling
-/// argument, or while a derived borrow remains live.
+/// Whether removing a `Copy` `.clone()` at `op` (`span`) would expose the source place to a direct
+/// `mut` or element-writing consumer (including a `mut` argument whose call was dropped by a later
+/// diverging argument), or turn a snapshot-on-the-spot into a borrowed operand whose underlying
+/// storage is mutated, moved, overwritten, or aliased before, at, or while the borrow stays live.
 priv fn copy_call_borrow_clobbered(
     subject: LintSubject,
     g: blood.cfg.Cfg,
     mut w: CopyWalk,
+    mut dot_idx: CopyDotIndex,
     mut bw: BorrowWalk,
     mut tc_grants: Option<blood.own.TypeGrants>,
     mut memo: Option<blood.own.TypeMemo>,
@@ -1361,18 +1393,37 @@ priv fn copy_call_borrow_clobbered(
     let .Read { dst: copy_temp, .. } = g.ops.rows[read_oi] else { return true }
     ensure_def_op(g, mut w)
     copy_ensure_borrow_walk(g, w.scope, mut bw)
+    // Resolve the consumer before any quiet-origin shortcut: a `mut` argument or mutating spill
+    // writes the copy directly even when the source place has no other writes.
+    let outcome = copy_resolve_consumer(g, bw, copy_temp, span, .ClobberCheck)
+    match outcome {
+        .None => {
+            let ti = blood.Ordinal.index(copy_temp)
+            return ti < bw.temp_uses.len()
+                && bw.temp_uses[ti] == 0
+                && copy_is_inout_arg_root(subject, mut dot_idx, span)
+        }
+        .Unknown => return true
+        .StagedRead { .. } | .ProjRead { .. } | .Consumer { .. } => ()
+    }
     let copy_roots = copy_collect_origins(
         subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, .Some(site.place), .None,
     )
-    if !copy_roots_any_mutated(subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, copy_roots)
-        && !copy_origins_any_value_use(bw, copy_roots)
-    {
-        return false
-    }
-    match copy_resolve_consumer(g, bw, copy_temp, span, .ClobberCheck) {
+    match outcome {
         .None => false
         .Unknown => true
+        .StagedRead { local } => {
+            !copy_roots_quiet(subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, copy_roots)
+                || (bw.elem_write_args.len() != 0
+                    && copy_roots_any_mutated(
+                        subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root,
+                        CopyOrigins { unknown: false, locals: [local] },
+                    ))
+        }
         .ProjRead { read } => {
+            if copy_roots_quiet(subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, copy_roots) {
+                return false
+            }
             if !copy_paths_between_safe(
                 subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root,
                 read_oi, read.op_oi, .None, copy_roots,
