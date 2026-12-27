@@ -3029,18 +3029,24 @@ function Remove-BloodFileNonRecursive {
     $skillV2 = Join-Path $extrasSrc "SKILL-v2.md"
     $migrationsV2 = Join-Path $extrasSrc "UPGRADE-v2.md"
     $apiDiffV2 = Join-Path $extrasSrc "api-diff-v2.txt"
+    $guideV1 = Join-Path $extrasSrc "topics-v1.tsv"
+    $guideV2 = Join-Path $extrasSrc "topics-v2.tsv"
     [System.IO.File]::WriteAllText($skillV1, "skill-v1`n")
     [System.IO.File]::WriteAllText($skillRefV1, "std-ref-v1`n")
     [System.IO.File]::WriteAllText($migrationsV1, "migrations-v1`n")
     [System.IO.File]::WriteAllText($skillV2, "skill-v2`n")
     [System.IO.File]::WriteAllText($migrationsV2, "migrations-v2`n")
     [System.IO.File]::WriteAllText($apiDiffV2, "api-diff-v2`n")
+    [System.IO.File]::WriteAllText($guideV1, "guide-v1`n")
+    [System.IO.File]::WriteAllText($guideV2, "guide-v2`n")
     [void](Add-ExtraEntryToZipAndResign -ZipPath $extrasZip1 -ChecksumsPath $extrasSums1 -SourceFile $skillV1 -EntryName "share/blood/skill/SKILL.md")
     [void](Add-ExtraEntryToZipAndResign -ZipPath $extrasZip1 -ChecksumsPath $extrasSums1 -SourceFile $skillRefV1 -EntryName "share/blood/skill/references/std.md")
     [void](Add-ExtraEntryToZipAndResign -ZipPath $extrasZip1 -ChecksumsPath $extrasSums1 -SourceFile $migrationsV1 -EntryName "share/blood/migrations/UPGRADE.md")
+    [void](Add-ExtraEntryToZipAndResign -ZipPath $extrasZip1 -ChecksumsPath $extrasSums1 -SourceFile $guideV1 -EntryName "share/blood/guide/topics.tsv")
     [void](Add-ExtraEntryToZipAndResign -ZipPath $extrasZip2 -ChecksumsPath $extrasSums2 -SourceFile $skillV2 -EntryName "share/blood/skill/SKILL.md")
     [void](Add-ExtraEntryToZipAndResign -ZipPath $extrasZip2 -ChecksumsPath $extrasSums2 -SourceFile $migrationsV2 -EntryName "share/blood/migrations/UPGRADE.md")
     [void](Add-ExtraEntryToZipAndResign -ZipPath $extrasZip2 -ChecksumsPath $extrasSums2 -SourceFile $apiDiffV2 -EntryName "share/blood/migrations/api-diff.txt")
+    [void](Add-ExtraEntryToZipAndResign -ZipPath $extrasZip2 -ChecksumsPath $extrasSums2 -SourceFile $guideV2 -EntryName "share/blood/guide/topics.tsv")
 
     $extrasRoot = Join-Path $WorkDir "install-share-blood-extras"
     $extrasInst1 = Invoke-PwshSubprocess -Arguments @(
@@ -3057,15 +3063,17 @@ function Remove-BloodFileNonRecursive {
     $extrasSkillFile = Join-Path $extrasRoot "share\blood\skill\SKILL.md"
     $extrasRefFile = Join-Path $extrasRoot "share\blood\skill\references\std.md"
     $extrasMigFile = Join-Path $extrasRoot "share\blood\migrations\UPGRADE.md"
+    $extrasGuideFile = Join-Path $extrasRoot "share\blood\guide\topics.tsv"
     Assert-True ((Test-Path -LiteralPath $extrasSkillFile) -and ([System.IO.File]::ReadAllText($extrasSkillFile) -eq "skill-v1`n")) "Install places share\blood\skill\SKILL.md with v1 content"
     Assert-True ((Test-Path -LiteralPath $extrasRefFile) -and ([System.IO.File]::ReadAllText($extrasRefFile) -eq "std-ref-v1`n")) "Install places nested share\blood\skill\references\std.md with v1 content"
     Assert-True ((Test-Path -LiteralPath $extrasMigFile) -and ([System.IO.File]::ReadAllText($extrasMigFile) -eq "migrations-v1`n")) "Install places share\blood\migrations\UPGRADE.md with v1 content"
+    Assert-True ((Test-Path -LiteralPath $extrasGuideFile) -and ([System.IO.File]::ReadAllText($extrasGuideFile) -eq "guide-v1`n")) "Install places share\blood\guide\topics.tsv with v1 content"
     Assert-True ($extrasInst1.Stdout -match 'Upgrade guide:.*share\\blood\\migrations\\UPGRADE\.md') "Install prints bundled Upgrade guide path"
     Assert-True ($extrasInst1.Stdout -match 'Agent skill:.*share\\blood\\skill\\SKILL\.md') "Install prints bundled Agent skill path"
     Assert-True ($extrasInst1.Stdout -notmatch 'API diff:') "Install omits absent API diff path"
     $extrasManifest1 = [System.IO.File]::ReadAllText((Join-Path $extrasRoot ".blood-install-manifest.json")) | ConvertFrom-Json
     $extrasOwnedDirs1 = @($extrasManifest1.owned_dirs)
-    Assert-True (($extrasOwnedDirs1 -contains "share\blood\skill") -and ($extrasOwnedDirs1 -contains "share\blood\migrations")) "Manifest owned_dirs contains share\blood\skill and share\blood\migrations"
+    Assert-True (($extrasOwnedDirs1 -contains "share\blood\skill") -and ($extrasOwnedDirs1 -contains "share\blood\migrations") -and ($extrasOwnedDirs1 -contains "share\blood\guide")) "Manifest owned_dirs contains share\blood\skill, migrations, and guide"
 
     $extrasInst2 = Invoke-PwshSubprocess -Arguments @(
         "-File", $installScript,
@@ -3078,10 +3086,10 @@ function Remove-BloodFileNonRecursive {
     )
     if ($extrasInst2.ExitCode -ne 0) { Write-Host "EXTRAS INSTALL 2 STDOUT: $($extrasInst2.Stdout)"; Write-Host "EXTRAS INSTALL 2 STDERR: $($extrasInst2.Stderr)" }
     Assert-True ($extrasInst2.ExitCode -eq 0) "Upgrade install over share\blood\{skill,migrations} exits 0"
-    Assert-True (([System.IO.File]::ReadAllText($extrasSkillFile) -eq "skill-v2`n") -and ([System.IO.File]::ReadAllText($extrasMigFile) -eq "migrations-v2`n")) "Upgrade replaces share\blood\{skill,migrations} files with v2 content"
+    Assert-True (([System.IO.File]::ReadAllText($extrasSkillFile) -eq "skill-v2`n") -and ([System.IO.File]::ReadAllText($extrasMigFile) -eq "migrations-v2`n") -and ([System.IO.File]::ReadAllText($extrasGuideFile) -eq "guide-v2`n")) "Upgrade replaces share\blood\{skill,migrations,guide} files with v2 content"
     Assert-True ($extrasInst2.Stdout -match 'API diff:.*share\\blood\\migrations\\api-diff\.txt') "Upgrade prints bundled API diff path"
     Assert-True (-not (Test-Path -LiteralPath $extrasRefFile)) "Upgrade cleanly replaces share\blood\skill directory (stale references\std.md removed)"
-    $extrasTombstones = @(Get-ChildItem -LiteralPath (Join-Path $extrasRoot "share\blood") -Force | Where-Object { $_.Name -match '^\.(skill|migrations)\.old-' })
+    $extrasTombstones = @(Get-ChildItem -LiteralPath (Join-Path $extrasRoot "share\blood") -Force | Where-Object { $_.Name -match '^\.(skill|migrations|guide)\.old-' })
     Assert-True ($extrasTombstones.Count -eq 0) "Upgrade leaves no .skill.old-* or .migrations.old-* tombstones"
 
     $extrasUn = Invoke-PwshSubprocess -Arguments @(

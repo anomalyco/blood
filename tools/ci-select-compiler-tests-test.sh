@@ -948,6 +948,25 @@ EOF
 check_select_os r27 "host manifest: editor_drift_tests runs on --os linux" linux HEAD~5 HEAD~4 0 <<'EOF'
 compiler/syntax/editor_drift_tests.blood
 EOF
+grep '^compiler/drive/cli_tests\.blood	' "$tmp/r27.rows" > "$tmp/r27.clirow" || true
+if [ "$(wc -l < "$tmp/r27.clirow" | tr -d ' ')" -eq 1 ]; then
+  printf 'ok   live host manifest lists compiler/drive/cli_tests.blood\n'
+  pass=$((pass + 1))
+else
+  printf 'FAIL: tools/ci-host-test-inputs.tsv missing compiler/drive/cli_tests.blood row\n' >&2
+  fail=$((fail + 1))
+fi
+init_repo r27g
+put_file r27g compiler/drive/cli_tests.blood 'test "guide" {}'
+put_file r27g docs/guide/topics.tsv 'demo	500	Demo	Summary'
+mkdir -p "$tmp/r27g/tools"
+cp "$tmp/r27.clirow" "$tmp/r27g/tools/ci-host-test-inputs.tsv"
+commit_all r27g base
+put_file r27g docs/guide/foo.md '# Foo'
+commit_all r27g add-card
+check_select_os r27g "host manifest: docs/guide/ card edit selects cli_tests.blood" linux HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/cli_tests.blood
+EOF
 
 # 28. Folded prefix-family tests stay selected through plain-subfolder ancestors and stop at package boundaries.
 init_repo r28
@@ -1325,7 +1344,6 @@ put_file r34 compiler/drive/cli/eval_dx_tests.blood 'test "e" {}'
 put_file r34 compiler/drive/cli/new_tests.blood 'test "n" {}'
 put_file r34 compiler/drive/cli_tests.blood 'test "c" {}'
 put_file r34 compiler/drive/read/query_tests.blood 'test "q" {}'
-put_file r34 compiler/drive/guide_data.blood 'fn guide_data() -> u32 { 1 }'
 put_file r34 compiler/drive/packages/catalog_data.blood 'fn catalog_data() -> u32 { 1 }'
 put_file r34 compiler/drive/packages/search_tests.blood 'test "s" {}'
 put_file r34 compiler/drive/cli_parse_tests.blood 'test "cp" {}'
@@ -1342,12 +1360,6 @@ compiler/drive/cli/eval_dx_tests.blood
 compiler/drive/cli/new_tests.blood
 compiler/drive/cli_tests.blood
 compiler/drive/read/query_tests.blood
-EOF
-put_file r34 compiler/drive/guide_data.blood 'fn guide_data() -> u32 { 2 }'
-commit_all r34 edit-guide-data
-check_select r34 "guide_data.blood selects cli_parse_tests and cli_tests" HEAD~1 HEAD 0 <<'EOF'
-compiler/drive/cli_parse_tests.blood
-compiler/drive/cli_tests.blood
 EOF
 put_file r34 compiler/drive/packages/catalog_data.blood 'fn catalog_data() -> u32 { 2 }'
 commit_all r34 edit-catalog-data
