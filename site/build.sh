@@ -4,7 +4,7 @@
 set -eu
 
 BLOOD_WEB_REPO="${BLOOD_WEB_REPO:-https://github.com/anomalyco/blood-web.git}"
-BLOOD_WEB_REV="${BLOOD_WEB_REV:-5dabcfa6075f2bbea48917e94f46b3ecaa34bf3f}"
+BLOOD_WEB_REV="${BLOOD_WEB_REV:-08b8d5e008bb57994b90a7b05db58cc712f192f3}"
 BLOOD_BIN="${BLOOD_BIN:-blood}"
 BLOOD_DB="${BLOOD_DB:-target/blood-store}"
 BASE_PATH="${BASE_PATH:-}"
