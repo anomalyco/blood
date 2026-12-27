@@ -53,14 +53,19 @@ are fallible via `fails { blas.Error }`:
 - **Euclidean norm (`snrm2`, `dnrm2`):** `blas.Ref` uses scaled sum-of-squares accumulation
   (`f64` scaled accumulation for `snrm2`, and Blue's three-bucket exact power-of-two scaling with
   Neumaier-compensated sum-of-squares accumulation and a Newton-refined square root for `dnrm2`) so very
-  large magnitudes (such as `1e30` in `f32` or `1e200` in `f64`) do not spuriously overflow, small
-  squared terms are not silently dropped when added after a larger element, and tiny/subnormal
-  magnitudes (such as `1e-30` in `f32` or `1e-200` in `f64`) do not underflow to zero. In `dnrm2`,
-  when the big bucket lands within a few ULPs of the overflow boundary, a cold, order-independent
-  192-bit fixed-point re-sum (`std.u64.mul_wide` and `std.u64.add_carry`, stepping down in
-  128-bit windows if truncated tail bits could carry) compares against the exact squared
-  round-to-nearest-even midpoints `(2^1024 - k * 2^970)^2` for `k = 1, 3, 5` (still without
-  guaranteeing 0-ULP rounding on arbitrary-length exact ties or subnormal double-rounding).
+  large magnitudes (such as `1e30` in `f32` or `1e200` in `f64`) do not spuriously overflow, `f32`
+  vectors do not stall in `f32` `ssq` accumulation (they accumulate in `f64`, though extreme lengths
+  hitting `f64` `ssq` precision can still round, and `snrm2` does not guarantee 0-ULP rounding near
+  `f32.MAX`), small squared terms are not silently dropped when added after a larger element, and
+  tiny/subnormal magnitudes (such as `1e-30` in `f32` or `1e-200` in `f64`) do not underflow to
+  zero. Because each `dnrm2` bucket accumulates already-rounded `y * y` (renormalized via
+  FastTwoSum, keeping the guard window valid for `n <= 2^52`), ordinary normal inputs can still
+  differ by 1 ULP from the correctly-rounded norm (and subnormals can double-round). When the big
+  bucket lands within a few ULPs of the overflow boundary (`DNRM2_OVF_WIN_LO..=DNRM2_OVF_WIN_HI`),
+  a cold, order-independent 192-bit fixed-point re-sum (`std.u64.mul_wide` and `std.u64.add_carry`,
+  stepping down in 128-bit windows if truncated tail bits could carry) compares against the exact
+  squared round-to-nearest-even midpoints `(2^1024 - k * 2^970)^2` for `k = 1, 3, 5` (which can
+  produce a 1-ULP non-monotonic step across `DNRM2_OVF_WIN_LO`).
   Returns `+0.0` for `n == 0` or all-zero inputs, quiet `NaN` if any element is `NaN`, and `+Inf`
   if any element is infinite and none is `NaN`.
 - **Precision:** `blas.Ref` is a straightforward reference implementation accumulating in each
