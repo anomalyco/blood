@@ -288,7 +288,7 @@ declared repr.
 cd /path/to/my_package
 ROOT=/path/to/checkout
 BLOOD=/path/to/blood
-BLOOD_STD_STORE=$ROOT/target/std-store $BLOOD --db $ROOT/target/db-apple \
+BLOOD_STD_STORE=$ROOT/target/std-store $BLOOD --db $ROOT/target/db-my-package \
   build my_package.c_entry --staticlib --emit-header $ROOT/target/apple-bindings/build/include/mymodule.h \
   -o $ROOT/target/apple-bindings/build/libmymodule-macos.a --target arm64-apple-macos15.0
 # repeat with each triple from `blood_swift targets`, writing the same header path

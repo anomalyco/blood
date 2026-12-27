@@ -493,7 +493,8 @@ vertex GlyphVOut glyph_vs(
     uint vid [[vertex_id]],
     uint iid [[instance_id]],
     device const GlyphInst *glyphs [[buffer(0)]],
-    constant FrameUniforms &u      [[buffer(1)]]
+    constant FrameUniforms &u      [[buffer(1)]],
+    constant float2 &proj_px       [[buffer(4)]]
 ) {
     device const GlyphInst &g = glyphs[iid];
     // Text at rest and every icon sit on whole pixels, where px0 is g.pos and frac and grow are
@@ -513,7 +514,10 @@ vertex GlyphVOut glyph_vs(
     float2 o = offs[vid];
     float2 px = px0 + o * sz + o * grow;
     float2 pt = px / max(u.scale, 1e-4f);
-    float2 ndc = to_ndc_pt(pt, u.viewport_pt);
+    // Project pixel-snapped glyph and icon quads against proj_px (target_px across ordinary
+    // rounding mismatches, or viewport_pt * scale on capped/divergent axes) so nearest-sampled
+    // glyph texels stay 1:1 and icons avoid 1-2 px rounding stretch.
+    float2 ndc = to_ndc_pt(px, proj_px);
     GlyphVOut out;
     out.pos = float4(ndc, 0.0f, 1.0f);
     out.uv = uv0 + o * uvs + o * grow * (uvs / max(sz, float2(1e-4f)));
