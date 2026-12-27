@@ -742,14 +742,7 @@ priv fn identical_pack_stat_with(
     expected: [u8],
     ownership: PackOwnership,
 ) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
-    if expected.len > MAX_OBJECT { return .None }
-    let st = std.sys.Fs.lstat(path)?
-    if !(st.kind is .File) || st.len != expected.len { return .None }
-    if ownership is .Private && st.nlink > 1 { return .None }
-    let .Some((fd, fd_before)) = open_verified_regular(path, st)? else { return .None }
-    let had_nlink = st.nlink != 0 || fd_before.nlink != 0
-    if ownership is .Private && (fd_before.nlink > 1 || (had_nlink && fd_before.nlink != 1)) {
-        std.sys.close_quiet(move fd)
+    let .Some((fd, st, had_nlink)) = open_owned_pack(path, expected.len, ownership)? else {
         return .None
     }
     let bytes_ok = try {
@@ -758,7 +751,8 @@ priv fn identical_pack_stat_with(
         let off: u64 = 0
         let matched = true
         while off < expected.len() {
-            let want = if expected.len() - off > std.sys.COPY_CHUNK { std.sys.COPY_CHUNK } else { expected.len() - off }
+            let rem = expected.len() - off
+            let want = if rem > std.sys.COPY_CHUNK { std.sys.COPY_CHUNK } else { rem }
             chunk.truncate(0)
             if std.sys.Fs.read_at(fd, off, want, mut chunk)? != want {
                 matched = false
@@ -772,8 +766,7 @@ priv fn identical_pack_stat_with(
         }
         if matched {
             let fd_after = std.sys.Fs.stat_fd(fd)?
-            same_stat_stamp(fd_after, st) &&
-                (!(ownership is .Private) || (fd_after.nlink <= 1 && (!had_nlink || fd_after.nlink == 1)))
+            same_stat_stamp(fd_after, st) && pack_ownership_ok(fd_after, ownership, had_nlink)
         } else {
             false
         }
@@ -781,14 +774,78 @@ priv fn identical_pack_stat_with(
         err => fail err.with_path(path)
     }
     if !bytes_ok { return .None }
-    if ownership is .Private {
-        match lstat_if_present(path)? {
-            .Some(post) if same_stat_stamp(post, st) && post.nlink <= 1 && (!had_nlink || post.nlink == 1) => .Some(post)
-            _ => .None
-        }
+    finish_owned_pack(path, st, ownership, had_nlink)?
+}
+
+@derive(Copy, Eq)
+priv enum NlinkSeen { Absent, Present }
+
+priv fn pack_ownership_ok(st: std.sys.Stat, ownership: PackOwnership, nlink: NlinkSeen) -> bool {
+    !(ownership is .Private) || (st.nlink <= 1 && (nlink is .Absent || st.nlink == 1))
+}
+
+/// Shared prologue for [[identical_pack_stat_with]] and [[read_private_pack]]: verifies `lstat`
+/// kind/length/nlink, opens via [[open_verified_regular]], and re-checks pre-read `stat_fd` nlink.
+priv fn open_owned_pack(
+    path: str, expected_len: u64, ownership: PackOwnership,
+) -> Option<(std.os.Fd, std.sys.Stat, NlinkSeen)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if expected_len > MAX_OBJECT { return .None }
+    let st = std.sys.Fs.lstat(path)?
+    if !(st.kind is .File) || st.len != expected_len { return .None }
+    if ownership is .Private && st.nlink > 1 { return .None }
+    let .Some((fd, fd_before)) = open_verified_regular(path, st)? else { return .None }
+    let nlink = if st.nlink != 0 || fd_before.nlink != 0 {
+        NlinkSeen.Present
     } else {
-        .Some(st)
+        NlinkSeen.Absent
     }
+    if !pack_ownership_ok(fd_before, ownership, nlink) {
+        std.sys.close_quiet(move fd)
+        return .None
+    }
+    .Some((move fd, st, nlink))
+}
+
+/// Shared post-close `lstat` check for [[identical_pack_stat_with]] and [[read_private_pack]].
+priv fn finish_owned_pack(
+    path: str, st: std.sys.Stat, ownership: PackOwnership, nlink: NlinkSeen,
+) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(ownership is .Private) { return .Some(st) }
+    match lstat_if_present(path)? {
+        .Some(post) if same_stat_stamp(post, st) && pack_ownership_ok(post, ownership, nlink) =>
+            .Some(post)
+        _ => .None
+    }
+}
+
+/// Read a regular file of `expected_len` bytes under the exact 4-point single-link private
+/// ownership protocol of [[identical_private_pack]], returning `.None` on any size, kind,
+/// link-count, short-read, or stat-stamp mismatch and attaching `path` to descriptor I/O errors.
+priv fn read_private_pack(
+    path: str, expected_len: u64,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some((fd, st, had_nlink)) = open_owned_pack(path, expected_len, .Private)? else {
+        return .None
+    }
+    let loaded: Option<Vec<u8>> = try {
+        defer std.sys.close_quiet(move fd)
+        let data = std.bytes.Bytes.with_capacity(expected_len)
+        if std.sys.Fs.read_at(fd, 0u64, expected_len, mut data)? != expected_len {
+            .None
+        } else {
+            let fd_after = std.sys.Fs.stat_fd(fd)?
+            if same_stat_stamp(fd_after, st) && pack_ownership_ok(fd_after, .Private, had_nlink) {
+                .Some(data.into_vec())
+            } else {
+                .None
+            }
+        }
+    } catch {
+        err => fail err.with_path(path)
+    }
+    let .Some(bytes) = move loaded else { return .None }
+    if finish_owned_pack(path, st, .Private, had_nlink)? is .None { return .None }
+    .Some(move bytes)
 }
 
 priv fn identical_pack_stat(
@@ -916,12 +973,11 @@ priv fn overlay_addresses(
     let keys = store.pages.staged()
     let local = keys[prefix..keys.len].to_vec()
     if store.pages.std_prefix is .Some(g) {
-        let std_raw = store.pages.std_raw.view_of()
         for h in roots {
-            let held = if std_raw.len != 0 {
-                (std_index_range(g, std_raw, h) ?? fail DiskFault.Corrupt) is .Some(_)
-            } else {
-                (std_index_slot(g, g.stamp.len, h) ?? fail DiskFault.Corrupt) is .Some(_)
+            let held = match store.pages.std_raw {
+                .Resident(raw) =>
+                    (std_index_range(g, raw.view_of(), h) ?? fail DiskFault.Corrupt) is .Some(_)
+                .Lazy => (std_index_slot(g, g.stamp.len, h) ?? fail DiskFault.Corrupt) is .Some(_)
             }
             if held && !local.contains(h) { local.push(h) }
         }
